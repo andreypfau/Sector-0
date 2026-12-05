@@ -2,8 +2,12 @@ package com.sector0.client.vfx;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
@@ -17,6 +21,7 @@ import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
+import net.minecraft.client.renderer.oit.OitStage;
 import org.junit.jupiter.api.Test;
 
 final class VfxPoolsTest {
@@ -154,5 +159,20 @@ final class VfxPoolsTest {
 			pool.step(dt, FLAT_FLOOR_Y_NEG60);
 		}
 		assertTrue(pool.active().isEmpty(), "expected ragdolls to despawn after 45.1s");
+	}
+
+	@Test
+	void translucentVfxPipelineDisablesDepthWriteAndSupportsOit() {
+		RenderPipeline classic = Sector0VfxRenderer.translucentNoDepthWritePipeline(null);
+		assertNotNull(classic);
+		assertSame(classic, Sector0VfxRenderer.translucentNoDepthWritePipeline(null));
+		assertFalse(classic.getDepthStencilState().writeDepth(), "classic translucent VFX must not write depth");
+		assertEquals(CompareOp.GREATER_THAN_OR_EQUAL, classic.getDepthStencilState().depthTest());
+
+		for (OitStage stage : OitStage.values()) {
+			RenderPipeline oit = Sector0VfxRenderer.translucentNoDepthWritePipeline(stage);
+			assertNotNull(oit, "expected OIT pipeline for stage " + stage);
+			assertSame(oit, Sector0VfxRenderer.translucentNoDepthWritePipeline(stage));
+		}
 	}
 }

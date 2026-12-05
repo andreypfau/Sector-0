@@ -1,7 +1,12 @@
 package com.sector0.client.vfx;
 
+import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.renderpearl.api.pipeline.BlendFunction;
+import com.mojang.renderpearl.api.pipeline.ColorTargetState;
+import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.render.InterpolationMath;
@@ -12,14 +17,22 @@ import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
 import java.util.Collection;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.OrderedSubmitNodeCollector;
 import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.oit.OitStage;
+import net.minecraft.client.renderer.pipeline.RenderPipelines;
+import net.minecraft.client.renderer.pipeline.variant.EntityRenderPipelineVariant;
+import net.minecraft.client.renderer.rendertype.RenderSetup;
+import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.Identifier;
 import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3f;
@@ -57,6 +70,28 @@ public final class Sector0VfxRenderer {
 		{ 0.20f, -0.16f, -0.40f, 0.62f},
 		{-0.24f, -0.12f,  0.38f, 0.64f}
 	};
+
+	private static final EntityRenderPipelineVariant TRANSLUCENT_CULL_NO_DEPTH_WRITE =
+		new EntityRenderPipelineVariant(
+			"sector0_translucent_cull_no_depth_write",
+			new ColorTargetState(BlendFunction.TRANSLUCENT),
+			new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, false),
+			EntityRenderPipelineVariant.Lighting.DEFAULT,
+			true,
+			true,
+			true,
+			true,
+			false,
+			false,
+			false,
+			false,
+			false
+		);
+	private static final EnumMap<OitStage, RenderPipeline> TRANSLUCENT_OIT_PIPELINES =
+		new EnumMap<>(OitStage.class);
+	private static volatile RenderPipeline translucentClassicPipeline;
+	private static final ConcurrentHashMap<Identifier, RenderType> TRANSLUCENT_NO_DEPTH_WRITE_TYPES =
+		new ConcurrentHashMap<>();
 
 	private final DecalTextureAtlas atlas;
 	private final ShellCasingPool casingPool;
@@ -146,14 +181,10 @@ public final class Sector0VfxRenderer {
 			);
 		}
 
-		if (!smokeClouds.isEmpty()) {
-			submitSmokeClouds(poseStack, collector, translucentOrder, smokeClouds, cam, flirActive, level);
-		}
-
 		if (!decals.isEmpty()) {
 			translucentOrder.submitCustomGeometry(
 				poseStack,
-				RenderTypes.entityTranslucentCull(atlas.atlasTextureId()),
+				translucentNoDepthWriteQuads(atlas.atlasTextureId()),
 				(pose, vc) -> {
 					Matrix4f mat = pose.pose();
 					Matrix3f normMat = pose.normal();
@@ -164,6 +195,10 @@ public final class Sector0VfxRenderer {
 					}
 				}
 			);
+		}
+
+		if (!smokeClouds.isEmpty()) {
+			submitSmokeClouds(poseStack, collector, translucentOrder, smokeClouds, cam, flirActive, level);
 		}
 	}
 
@@ -196,10 +231,45 @@ public final class Sector0VfxRenderer {
 		if (anyTranslucent) {
 			translucentOrder.submitCustomGeometry(
 				poseStack,
-				RenderTypes.entityTranslucentCull(atlas.solidWhiteTextureId()),
+				translucentNoDepthWriteQuads(atlas.solidWhiteTextureId()),
 				(pose, vc) -> emitSmokeBatch(pose, vc, clouds, cam, flirActive, false, level)
 			);
 		}
+	}
+
+	static RenderPipeline translucentNoDepthWritePipeline(OitStage oitStage) {
+		if (oitStage == null) {
+			RenderPipeline cached = translucentClassicPipeline;
+			if (cached != null) {
+				return cached;
+			}
+			RenderPipeline created = RenderPipelines.entity(
+				new RenderPipelines.EntityParameters(TRANSLUCENT_CULL_NO_DEPTH_WRITE, null)
+			);
+			translucentClassicPipeline = created;
+			return created;
+		}
+		synchronized (TRANSLUCENT_OIT_PIPELINES) {
+			return TRANSLUCENT_OIT_PIPELINES.computeIfAbsent(
+				oitStage,
+				stage -> RenderPipelines.entity(new RenderPipelines.EntityParameters(TRANSLUCENT_CULL_NO_DEPTH_WRITE, stage))
+			);
+		}
+	}
+
+	static RenderType translucentNoDepthWriteQuads(Identifier textureId) {
+		return TRANSLUCENT_NO_DEPTH_WRITE_TYPES.computeIfAbsent(
+			Objects.requireNonNull(textureId, "textureId"),
+			id -> RenderType.create(
+				"sector0_translucent_no_depth_write",
+				RenderSetup.builder(Sector0VfxRenderer::translucentNoDepthWritePipeline)
+					.withTexture("Sampler0", id)
+					.useLightmap()
+					.useOverlay()
+					.sortOnUpload()
+					.createRenderSetup()
+			)
+		);
 	}
 
 	private static void emitSmokeBatch(
