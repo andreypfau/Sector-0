@@ -5,6 +5,7 @@
 /client/.gradle/
 /client/build/
 /client/run/
+/client/logs/
 
 # Temporary runtime & world data
 /world/

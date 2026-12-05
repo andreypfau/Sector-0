@@ -1,0 +1,23 @@
+{
+	"schemaVersion": 1,
+	"id": "sector0",
+	"version": "${version}",
+	"name": "Sector-0 Client",
+	"description": "Thin Fabric 26.4 client for the Sector-0 military vehicle server.",
+	"license": "MIT OR Apache-2.0",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"com.sector0.client.Sector0ClientMod"
+		]
+	},
+	"mixins": [
+		"sector0.mixins.json"
+	],
+	"depends": {
+		"fabricloader": ">=0.20.0",
+		"minecraft": "26.4-snapshot-7",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

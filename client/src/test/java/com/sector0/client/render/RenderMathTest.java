@@ -1,0 +1,273 @@
+package com.sector0.client.render;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.renderpearl.api.pipeline.BlendFunction;
+import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import com.sector0.client.model.GeoModel.BakedQuad;
+import com.sector0.client.model.TrackSplineSolver;
+import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
+import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleRigSolver;
+import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.render.HeadlightProjector.LightQuad;
+import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.DetachedTurretSim;
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
+import com.sector0.client.state.VehicleClientEntity;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import net.minecraft.client.renderer.oit.OitStage;
+import net.minecraft.client.renderer.rendertype.RenderType;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
+import org.junit.jupiter.api.Test;
+
+class RenderMathTest {
+
+	@Test
+	void interpolatesAnglesAcrossPiBoundaryAlongShortestArc() {
+		float midPos = InterpolationMath.lerpAngleRad(3.10f, -3.10f, 0.5f);
+		assertTrue(Math.abs(midPos) > 3.0f, "expected wrap across pi, got " + midPos);
+
+		float midNeg = InterpolationMath.lerpAngleRad(-3.10f, 3.10f, 0.5f);
+		assertTrue(Math.abs(midNeg) > 3.0f, "expected wrap across -pi, got " + midNeg);
+
+		assertEquals(0.0f, InterpolationMath.lerpAngleRad(Float.NaN, 1.0f, 0.5f), 1e-6f);
+		assertEquals(1.0f, InterpolationMath.lerpAngleRad(1.0f, 2.0f, 0.0f), 1e-6f);
+		assertEquals(2.0f, InterpolationMath.lerpAngleRad(1.0f, 2.0f, 1.0f), 1e-6f);
+
+		Quaternionf rot90 = InterpolationMath.chassisRotationYXZ((float) (Math.PI / 2.0), 0.0f, 0.0f);
+		Vector3f fwd = rot90.transform(new Vector3f(0.0f, 0.0f, -1.0f));
+		assertEquals(-1.0f, fwd.x, 1e-5f);
+		assertEquals(0.0f, fwd.z, 1e-5f);
+
+		assertEquals(0.5f, InterpolationMath.snapshotAlpha(1000L, 1050L, 1075L), 1e-5f);
+		assertEquals(1.0f, InterpolationMath.snapshotAlpha(1000L, 1000L, 1020L), 1e-5f);
+	}
+
+	@Test
+	void preservesSubMillimeterPrecisionAtFarWorldCoordinates() {
+		double lerped = InterpolationMath.lerp(100_000.125, 100_000.625, 0.5f);
+		assertEquals(0.375, lerped - 100_000.0, 1e-6);
+	}
+
+	@Test
+	void thermalGlowTransitionsFromOffToCherryToBrightOrange() {
+		assertEquals(0.0f, ThermalGlowColor.glowAlpha(0.10f), 1e-6f);
+		assertEquals(0, ThermalGlowColor.glowArgb(0.10f));
+		assertEquals(0, ThermalGlowColor.glowArgb(0.15f));
+		assertEquals(0.0f, ThermalGlowColor.glowAlpha(Float.NaN), 1e-6f);
+		assertEquals(0, ThermalGlowColor.glowArgb(Float.NaN));
+
+		assertTrue(ThermalGlowColor.glowAlpha(0.50f) > 0.25f);
+
+		int cherry = ThermalGlowColor.glowArgb(0.40f);
+		int cherryR = (cherry >>> 16) & 0xFF;
+		int cherryG = (cherry >>> 8) & 0xFF;
+		assertTrue(cherryR > cherryG * 3, "expected red to dominate green at 0.40 heat, r=" + cherryR + " g=" + cherryG);
+
+		int hot = ThermalGlowColor.glowArgb(0.90f);
+		int hotR = (hot >>> 16) & 0xFF;
+		int hotG = (hot >>> 8) & 0xFF;
+		assertEquals(255, hotR);
+		assertTrue(hotG > 130, "expected green to rise toward bright orange at 0.90 heat, g=" + hotG);
+
+		int whiteHot = ThermalGlowColor.glowArgb(1.0f);
+		assertEquals(0xFFB84D, whiteHot & 0x00FFFFFF);
+	}
+
+	@Test
+	void detachedTurretLaunchesTumblesAndComesToRestOnFlatGround() {
+		SolidBlockQuery flatFloor = (x, y, z) -> y < -60;
+		DetachedTurretSim sim = new DetachedTurretSim(
+			10.0, -58.5, -20.0,
+			1.0f, 12.0f, -0.5f,
+			2.4f, 1.3f, -2.1f,
+			0.2f, 0.0f, 0.0f
+		);
+
+		double maxY = sim.y();
+		Quaternionf initialRot = new Quaternionf(sim.rotation());
+		boolean rotated = false;
+		for (int i = 0; i < 200; i++) {
+			sim.step(0.05f, flatFloor);
+			maxY = Math.max(maxY, sim.y());
+			if (!rotated && Math.abs(sim.rotation().dot(initialRot)) < 0.95f) {
+				rotated = true;
+			}
+			if (sim.resting()) {
+				break;
+			}
+		}
+
+		assertTrue(maxY > -53.0, "expected turret to launch upward before falling, maxY=" + maxY);
+		assertTrue(rotated, "expected turret to tumble while airborne");
+		assertTrue(sim.resting(), "expected turret to come to rest within 10s");
+		assertTrue(sim.y() >= -59.6 - 1e-4, "expected 0.4m clearance above y=-60 floor, got y=" + sim.y());
+
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(
+			1, "m1a2_sepv3_abrams", new double[] {10.0, -60.0, -20.0},
+			0f, 0f, 0f, 0.4f, 0.05f, 0f, 0f
+		), 100L);
+		world.apply(new VehicleState(
+			1, 1, new double[] {10.0, -60.0, -20.0}, new float[3],
+			0f, 0f, 0f, 0.4f, 0.05f, 0f, 0f,
+			(byte) 0, 800f, new float[7], new float[7], 0f, 0f, 0f, 0f,
+			new float[] {0f, 0f, 0f}, Optional.empty(), 1f, Optional.empty(),
+			Sector0Flags.FLAG_TURRET_DETACHED | Sector0Flags.FLAG_KNOCKED_OUT,
+			0, 0, 0, 0, 0, 0, List.of()
+		), 150L);
+		world.apply(new TurretDetach(
+			1, new double[] {10.0, -58.5, -20.0},
+			new float[] {1.0f, 12.0f, -0.5f},
+			new float[] {2.4f, 1.3f, -2.1f},
+			0.4f, 0.05f, 0.0f
+		), 160L);
+
+		VehicleClientEntity vehicle = world.vehicle(1).orElseThrow();
+		assertTrue(vehicle.isTurretDetached());
+		assertTrue(vehicle.detachedTurretSim().isPresent());
+
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(
+			assets.geo(), assets.spec(),
+			new RigPose(0.4f, 0.05f, 0f, 0f, new float[7], new float[7], 0f, 0f, vehicle.isTurretDetached())
+		);
+		assertFalse(hullBones.containsKey("turret"), "attached turret must be hidden when detached");
+
+		double initialDetachedY = vehicle.detachedTurretSim().orElseThrow().y();
+		world.tick(0.05f, flatFloor);
+		assertTrue(vehicle.detachedTurretSim().orElseThrow().y() > initialDetachedY);
+	}
+
+	@Test
+	void headlightProjectorBuildsForwardConesAndUpwardGroundPools() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(
+			assets.geo(), assets.spec(), RigPose.rest()
+		);
+		SolidBlockQuery flatGround = (x, y, z) -> y < 64;
+
+		List<LightQuad> quads = HeadlightProjector.project(
+			assets.spec().headlights(),
+			hullBones,
+			0.0, 64.0, 0.0,
+			new Quaternionf(),
+			0.0, 66.0, 4.0,
+			flatGround
+		);
+
+		assertTrue(quads.size() >= 16, "expected cone and ground pool quads, got " + quads.size());
+		boolean sawForwardCone = false;
+		boolean sawGroundPool = false;
+		for (LightQuad q : quads) {
+			if (q.z1() < -10.0f || q.z2() < -10.0f) {
+				sawForwardCone = true;
+			}
+			// Ground pools sit just above y = 64 => camRelY ~= 64 - 66 = -2.0.
+			if (Math.abs(q.y0() - (-1.975f)) < 0.05f && Math.abs(q.y1() - (-1.975f)) < 0.05f) {
+				Vector3f e1 = new Vector3f(q.x1() - q.x0(), q.y1() - q.y0(), q.z1() - q.z0());
+				Vector3f e2 = new Vector3f(q.x2() - q.x0(), q.y2() - q.y0(), q.z2() - q.z0());
+				Vector3f normal = e1.cross(e2, new Vector3f());
+				if (normal.lengthSquared() > 1e-8f) {
+					assertTrue(normal.y > 0.0f, "ground pool quad must face upward (+Y CCW), got " + normal);
+					sawGroundPool = true;
+				}
+			}
+		}
+		assertTrue(sawForwardCone, "expected forward headlight beam extending along -Z");
+		assertTrue(sawGroundPool, "expected ground illumination pool on y=64 terrain");
+	}
+
+	@Test
+	void trackLinksPreserveOutwardCcwWindingAndNormalsUnderChassisRotation() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+		float invU = 1.0f / assets.spec().unitsPerMeter();
+		Quaternionf chassisRot = InterpolationMath.chassisRotationYXZ(0.75f, -0.12f, 0.08f);
+		Matrix4f chassisMat = new Matrix4f().rotate(chassisRot);
+
+		List<TrackLinkPose> poses = TrackSplineSolver.solve(assets.spec().tracksLeft(), new float[7], 1.5f);
+		assertFalse(poses.isEmpty());
+		TrackLinkPose sample = poses.get(poses.size() / 2);
+		Matrix4f linkMat = new Matrix4f(chassisMat)
+			.scale(-invU, invU, invU)
+			.translate(sample.x(), sample.y(), sample.z())
+			.rotateX(sample.pitchRad());
+
+		for (BakedQuad quad : assets.leftLinkQuads()) {
+			Vector3f v0 = linkMat.transformPosition(new Vector3f(quad.v0().x(), quad.v0().y(), quad.v0().z()));
+			Vector3f v1 = linkMat.transformPosition(new Vector3f(quad.v1().x(), quad.v1().y(), quad.v1().z()));
+			Vector3f v2 = linkMat.transformPosition(new Vector3f(quad.v2().x(), quad.v2().y(), quad.v2().z()));
+			Vector3f cross = v1.sub(v0, new Vector3f()).cross(v2.sub(v0, new Vector3f())).normalize();
+			Vector3f normal = linkMat.transformDirection(new Vector3f(quad.nx(), quad.ny(), quad.nz())).normalize();
+			assertTrue(cross.dot(normal) > 0.99f, "track link winding/normal mismatch, dot=" + cross.dot(normal));
+		}
+
+		// Verify Sector0WorldRenderer's conformal normal matrix formula matches outward CCW cross product on hull bones.
+		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(
+			assets.geo(), assets.spec(), RigPose.rest()
+		);
+		float u = assets.spec().unitsPerMeter();
+		org.joml.Matrix3f chassisNorm = new org.joml.Matrix3f().rotate(chassisRot);
+		for (var bone : assets.geo().bones()) {
+			Matrix4f boneHullMat = hullBones.get(bone.name());
+			if (boneHullMat == null) {
+				continue;
+			}
+			Matrix4f worldMat = new Matrix4f(chassisMat).mul(boneHullMat);
+			org.joml.Matrix3f normalMat = new org.joml.Matrix3f(chassisNorm)
+				.mul(new org.joml.Matrix3f(boneHullMat))
+				.scale(u);
+			for (BakedQuad quad : bone.quads()) {
+				Vector3f v0 = worldMat.transformPosition(new Vector3f(quad.v0().x(), quad.v0().y(), quad.v0().z()));
+				Vector3f v1 = worldMat.transformPosition(new Vector3f(quad.v1().x(), quad.v1().y(), quad.v1().z()));
+				Vector3f v2 = worldMat.transformPosition(new Vector3f(quad.v2().x(), quad.v2().y(), quad.v2().z()));
+				Vector3f cross = v1.sub(v0, new Vector3f()).cross(v2.sub(v0, new Vector3f())).normalize();
+				Vector3f normal = normalMat.transform(new Vector3f(quad.nx(), quad.ny(), quad.nz()));
+				assertEquals(1.0f, normal.length(), 1e-4f);
+				assertTrue(cross.dot(normal) > 0.99f, "hull bone normal mismatch in " + bone.name());
+			}
+		}
+	}
+
+	@Test
+	void additiveNoDepthRenderTypeDisablesDepthWritesForClassicAndOitStages() {
+		RenderPipeline classic = Sector0WorldRenderer.additiveNoDepthPipeline(null);
+		assertFalse(classic.getDepthStencilState().writeDepth(), "classic additive pipeline must not write depth");
+		assertEquals(CompareOp.GREATER_THAN_OR_EQUAL, classic.getDepthStencilState().depthTest());
+		assertEquals(PrimitiveTopology.QUADS, classic.getPrimitiveTopology());
+		assertEquals(DefaultVertexFormat.POSITION_COLOR, classic.getVertexFormatBinding(0));
+		assertEquals(Optional.of(BlendFunction.LIGHTNING), classic.getColorTargetStates().getFirst().blendFunction());
+
+		for (OitStage stage : OitStage.values()) {
+			RenderPipeline oit = Sector0WorldRenderer.additiveNoDepthPipeline(stage);
+			assertTrue(oit.getShaderDefines().flags().contains("OIT_ADDITIVE"));
+			if (stage != OitStage.DEPTH_BOUNDS) {
+				assertFalse(oit.getDepthStencilState().writeDepth(), stage + " must not write depth");
+			}
+		}
+
+		RenderType rt = Sector0WorldRenderer.additiveNoDepthQuads();
+		assertTrue(rt.hasBlending());
+		assertTrue(rt.sortOnUpload());
+		assertEquals(DefaultVertexFormat.POSITION_COLOR, rt.format());
+		assertEquals(PrimitiveTopology.QUADS, rt.primitiveTopology());
+	}
+}

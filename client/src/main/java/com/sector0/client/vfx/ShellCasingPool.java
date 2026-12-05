@@ -1,0 +1,274 @@
+package com.sector0.client.vfx;
+
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
+import java.util.ArrayDeque;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Objects;
+import java.util.OptionalDouble;
+import org.joml.Quaternionf;
+
+/**
+ * Client-side pool of physical 3D ejected shell casings with gravity, tumble spin,
+ * voxel ground/wall bounce, resting settlement, and FIFO cap eviction.
+ */
+public final class ShellCasingPool {
+	public static final int MAX_CASINGS = 256;
+	public static final float LIFETIME_S = 15.0f;
+
+	private static final float GRAVITY_MPS2 = 9.81f;
+	private static final float AIR_DRAG_PER_S = 0.2f;
+	private static final float BOUNCE_RESTITUTION = 0.36f;
+	private static final float BOUNCE_MIN_VEL_MPS = 0.6f;
+	private static final float GROUND_FRICTION_PER_S = 7.5f;
+	private static final float ANGULAR_DAMPING_PER_S = 9.0f;
+	private static final float WALL_BOUNCE_RESTITUTION = 0.35f;
+	private static final float REST_LIN_SQ = 0.015f;
+	private static final float REST_ANG_SQ = 0.08f;
+
+	public static final class ShellCasing {
+		private final float caliberMm;
+		private final float clearanceM;
+		private final float lengthM;
+		private final float widthM;
+		private final int colorArgb;
+		private double prevX;
+		private double prevY;
+		private double prevZ;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private float ax;
+		private float ay;
+		private float az;
+		private final Quaternionf prevRotation;
+		private final Quaternionf rotation;
+		private float ageSeconds;
+		private boolean resting;
+
+		ShellCasing(
+			double x, double y, double z,
+			float vx, float vy, float vz,
+			float ax, float ay, float az,
+			float caliberMm
+		) {
+			this.x = Double.isFinite(x) ? x : 0.0;
+			this.y = Double.isFinite(y) ? y : 0.0;
+			this.z = Double.isFinite(z) ? z : 0.0;
+			this.prevX = this.x;
+			this.prevY = this.y;
+			this.prevZ = this.z;
+			this.vx = finiteOrZero(vx);
+			this.vy = finiteOrZero(vy);
+			this.vz = finiteOrZero(vz);
+			this.ax = ax;
+			this.ay = ay;
+			this.az = az;
+			this.caliberMm = Float.isFinite(caliberMm) && caliberMm > 0.0f ? caliberMm : 12.7f;
+			boolean largeStub = this.caliberMm >= 40.0f;
+			this.widthM = largeStub ? 0.14f : 0.042f;
+			this.lengthM = largeStub ? 0.22f : 0.125f;
+			this.clearanceM = this.widthM * 0.5f;
+			this.colorArgb = largeStub ? 0xFFC89B3C : 0xFFE6BD4C;
+			this.rotation = new Quaternionf().rotationYXZ(ax * 0.1f, ay * 0.1f, az * 0.1f).normalize();
+			this.prevRotation = new Quaternionf(this.rotation);
+		}
+
+		public float caliberMm() {
+			return caliberMm;
+		}
+
+		public float lengthM() {
+			return lengthM;
+		}
+
+		public float widthM() {
+			return widthM;
+		}
+
+		public int colorArgb() {
+			return colorArgb;
+		}
+
+		public double prevX() {
+			return prevX;
+		}
+
+		public double prevY() {
+			return prevY;
+		}
+
+		public double prevZ() {
+			return prevZ;
+		}
+
+		public double x() {
+			return x;
+		}
+
+		public double y() {
+			return y;
+		}
+
+		public double z() {
+			return z;
+		}
+
+		public float vx() {
+			return vx;
+		}
+
+		public float vy() {
+			return vy;
+		}
+
+		public float vz() {
+			return vz;
+		}
+
+		public Quaternionf prevRotation() {
+			return new Quaternionf(prevRotation);
+		}
+
+		public Quaternionf rotation() {
+			return new Quaternionf(rotation);
+		}
+
+		public float ageSeconds() {
+			return ageSeconds;
+		}
+
+		public boolean resting() {
+			return resting;
+		}
+	}
+
+	private final ArrayDeque<ShellCasing> casings = new ArrayDeque<>(MAX_CASINGS);
+	private int spawnCounter;
+
+	public void spawn(double x, double y, double z, float vx, float vy, float vz, float caliberMm) {
+		while (casings.size() >= MAX_CASINGS) {
+			casings.pollFirst();
+		}
+		int seed = ++spawnCounter;
+		float ax = ((seed * 73 % 29) - 14) * 0.85f;
+		float ay = ((seed * 41 % 23) - 11) * 0.75f;
+		float az = ((seed * 97 % 31) - 15) * 0.90f;
+		casings.addLast(new ShellCasing(x, y, z, vx, vy, vz, ax, ay, az, caliberMm));
+	}
+
+	public void step(float dt, SolidBlockQuery world) {
+		Objects.requireNonNull(world, "world");
+		if (!Float.isFinite(dt) || dt <= 0.0f || casings.isEmpty()) {
+			return;
+		}
+
+		Iterator<ShellCasing> it = casings.iterator();
+		while (it.hasNext()) {
+			ShellCasing c = it.next();
+			c.ageSeconds += dt;
+			if (c.ageSeconds >= LIFETIME_S) {
+				it.remove();
+				continue;
+			}
+			c.prevX = c.x;
+			c.prevY = c.y;
+			c.prevZ = c.z;
+			c.prevRotation.set(c.rotation);
+
+			if (c.resting) {
+				if (world.surfaceHeightBelow(c.x, c.y + 0.15, c.z, 0.35).isEmpty()) {
+					c.resting = false;
+				} else {
+					continue;
+				}
+			}
+
+			c.vy -= GRAVITY_MPS2 * dt;
+			float drag = Math.clamp(1.0f - AIR_DRAG_PER_S * dt, 0.0f, 1.0f);
+			c.vx *= drag;
+			c.vy *= drag;
+			c.vz *= drag;
+			c.x += (double) c.vx * (double) dt;
+			c.y += (double) c.vy * (double) dt;
+			c.z += (double) c.vz * (double) dt;
+
+			integrateRotation(c.rotation, c.ax, c.ay, c.az, dt);
+
+			double queryStart = Math.max(c.prevY, c.y) + 0.25;
+			double queryDrop = Math.abs(c.prevY - c.y) + 1.5;
+			OptionalDouble groundY = world.surfaceHeightBelow(c.x, queryStart, c.z, queryDrop);
+			if (groundY.isPresent()) {
+				double gy = groundY.getAsDouble();
+				double minY = gy + c.clearanceM;
+				if (c.y <= minY) {
+					c.y = minY;
+					if (c.vy < 0.0f) {
+						if (Math.abs(c.vy) < BOUNCE_MIN_VEL_MPS) {
+							c.vy = 0.0f;
+						} else {
+							c.vy = -c.vy * BOUNCE_RESTITUTION;
+						}
+					}
+					float friction = Math.clamp(1.0f - GROUND_FRICTION_PER_S * dt, 0.0f, 1.0f);
+					c.vx *= friction;
+					c.vz *= friction;
+					float angDamp = Math.clamp(1.0f - ANGULAR_DAMPING_PER_S * dt, 0.0f, 1.0f);
+					c.ax *= angDamp;
+					c.ay *= angDamp;
+					c.az *= angDamp;
+
+					float linSq = c.vx * c.vx + c.vy * c.vy + c.vz * c.vz;
+					float angSq = c.ax * c.ax + c.ay * c.ay + c.az * c.az;
+					if (c.vy == 0.0f && linSq < REST_LIN_SQ && angSq < REST_ANG_SQ) {
+						c.vx = 0.0f;
+						c.vy = 0.0f;
+						c.vz = 0.0f;
+						c.ax = 0.0f;
+						c.ay = 0.0f;
+						c.az = 0.0f;
+						c.resting = true;
+					}
+				}
+			}
+
+			int bx = (int) Math.floor(c.x);
+			int by = (int) Math.floor(c.y + 0.05);
+			int bz = (int) Math.floor(c.z);
+			boolean aboveGround = groundY.isEmpty() || (double) by >= groundY.getAsDouble();
+			if (aboveGround && world.isSolid(bx, by, bz)) {
+				c.vx *= -WALL_BOUNCE_RESTITUTION;
+				c.vz *= -WALL_BOUNCE_RESTITUTION;
+				c.x = c.prevX + (double) c.vx * (double) dt;
+				c.z = c.prevZ + (double) c.vz * (double) dt;
+			}
+		}
+	}
+
+	public List<ShellCasing> active() {
+		return List.copyOf(casings);
+	}
+
+	public void clear() {
+		casings.clear();
+	}
+
+	private static void integrateRotation(Quaternionf q, float ax, float ay, float az, float dt) {
+		float wx = ax * dt;
+		float wy = ay * dt;
+		float wz = az * dt;
+		float angle = (float) Math.sqrt(wx * wx + wy * wy + wz * wz);
+		if (angle > 1e-6f) {
+			float inv = 1.0f / angle;
+			Quaternionf delta = new Quaternionf().fromAxisAngleRad(wx * inv, wy * inv, wz * inv, angle);
+			delta.mul(q, q).normalize();
+		}
+	}
+
+	private static float finiteOrZero(float v) {
+		return Float.isFinite(v) ? v : 0.0f;
+	}
+}

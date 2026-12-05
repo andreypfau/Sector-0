@@ -1,0 +1,459 @@
+package com.sector0.client.state;
+
+import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
+import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
+import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
+import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
+import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
+import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.protocol.Sector0Messages.XRayHit;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Consumer;
+
+/**
+ * Authoritative client-side presentation mirror populated from {@code sector0:v1} server messages.
+ */
+public final class ClientWorldState {
+	public static final int MAX_DECALS = 4096;
+	public static final float XRAY_DISPLAY_DURATION_S = 5.5f;
+
+	private static final float GRAVITY_MPS2 = 9.81f;
+	private static final float SMOKE_DRAG_PER_S = 1.2f;
+	private static final float PROJECTILE_MAX_AGE_S = 10.0f;
+	private static final int MAX_PROJECTILES = 512;
+	private static final int MAX_SMOKE_CLOUDS = 256;
+	private static final int MAX_PENDING_EVENTS = 512;
+
+	public record SeatBinding(int vehicleId, String seatId) {
+		public SeatBinding {
+			Objects.requireNonNull(seatId, "seatId");
+		}
+	}
+
+	public static final class ActiveXRayHit {
+		private final XRayHit hit;
+		private final long receivedAtMs;
+		private float ageSeconds;
+
+		ActiveXRayHit(XRayHit hit, long receivedAtMs) {
+			this.hit = hit;
+			this.receivedAtMs = receivedAtMs;
+		}
+
+		public XRayHit hit() {
+			return hit;
+		}
+
+		public long receivedAtMs() {
+			return receivedAtMs;
+		}
+
+		public float ageSeconds() {
+			return ageSeconds;
+		}
+
+		public float remainingSeconds() {
+			return Math.max(0.0f, XRAY_DISPLAY_DURATION_S - ageSeconds);
+		}
+	}
+
+	public static final class ActiveProjectile {
+		private final int projectileId;
+		private final int ownerVehicleId;
+		private final String shellId;
+		private final float caliberMm;
+		private double prevX;
+		private double prevY;
+		private double prevZ;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private float ageSeconds;
+
+		ActiveProjectile(ProjectileSpawn spawn) {
+			this.projectileId = spawn.projectileId();
+			this.ownerVehicleId = spawn.ownerVehicleId();
+			this.shellId = spawn.shellId();
+			this.caliberMm = spawn.caliberMm();
+			double[] origin = spawn.origin();
+			float[] vel = spawn.velocity();
+			this.prevX = origin[0];
+			this.prevY = origin[1];
+			this.prevZ = origin[2];
+			this.x = origin[0];
+			this.y = origin[1];
+			this.z = origin[2];
+			this.vx = vel[0];
+			this.vy = vel[1];
+			this.vz = vel[2];
+		}
+
+		void step(float dt) {
+			prevX = x;
+			prevY = y;
+			prevZ = z;
+			x += vx * (double) dt;
+			y += vy * (double) dt;
+			z += vz * (double) dt;
+			vy -= GRAVITY_MPS2 * dt;
+			ageSeconds += dt;
+		}
+
+		public int projectileId() {
+			return projectileId;
+		}
+
+		public int ownerVehicleId() {
+			return ownerVehicleId;
+		}
+
+		public String shellId() {
+			return shellId;
+		}
+
+		public float caliberMm() {
+			return caliberMm;
+		}
+
+		public double prevX() {
+			return prevX;
+		}
+
+		public double prevY() {
+			return prevY;
+		}
+
+		public double prevZ() {
+			return prevZ;
+		}
+
+		public double x() {
+			return x;
+		}
+
+		public double y() {
+			return y;
+		}
+
+		public double z() {
+			return z;
+		}
+
+		public double[] pos() {
+			return new double[] {x, y, z};
+		}
+
+		public float[] velocity() {
+			return new float[] {vx, vy, vz};
+		}
+
+		public float ageSeconds() {
+			return ageSeconds;
+		}
+	}
+
+	public static final class ActiveSmokeCloud {
+		private final int cloudId;
+		private final int vehicleId;
+		private final float radiusM;
+		private final float durationS;
+		private final boolean blocksThermal;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private float remainingS;
+
+		ActiveSmokeCloud(SmokeCloud msg) {
+			this.cloudId = msg.cloudId();
+			this.vehicleId = msg.vehicleId();
+			this.radiusM = msg.radiusM();
+			this.durationS = msg.durationS();
+			this.blocksThermal = msg.blocksThermal();
+			double[] center = msg.center();
+			float[] vel = msg.velocity();
+			this.x = center[0];
+			this.y = center[1];
+			this.z = center[2];
+			this.vx = vel[0];
+			this.vy = vel[1];
+			this.vz = vel[2];
+			this.remainingS = msg.durationS();
+		}
+
+		void step(float dt) {
+			x += vx * (double) dt;
+			y += vy * (double) dt;
+			z += vz * (double) dt;
+			float drag = Math.clamp(1.0f - SMOKE_DRAG_PER_S * dt, 0.0f, 1.0f);
+			vx *= drag;
+			vy *= drag;
+			vz *= drag;
+			remainingS -= dt;
+		}
+
+		public int cloudId() {
+			return cloudId;
+		}
+
+		public int vehicleId() {
+			return vehicleId;
+		}
+
+		public float radiusM() {
+			return radiusM;
+		}
+
+		public float durationS() {
+			return durationS;
+		}
+
+		public boolean blocksThermal() {
+			return blocksThermal;
+		}
+
+		public float remainingS() {
+			return remainingS;
+		}
+
+		public float ageSeconds() {
+			return Math.max(0.0f, durationS - remainingS);
+		}
+
+		public double[] center() {
+			return new double[] {x, y, z};
+		}
+
+		public float[] velocity() {
+			return new float[] {vx, vy, vz};
+		}
+	}
+
+	private final Map<Integer, VehicleClientEntity> vehicles = new LinkedHashMap<>();
+	private final Map<Integer, ActiveProjectile> projectiles = new LinkedHashMap<>();
+	private final Map<Integer, ActiveSmokeCloud> smokeClouds = new LinkedHashMap<>();
+	private final ArrayDeque<BlockDecalEntry> decals = new ArrayDeque<>();
+	private final Map<Integer, MedicalState> medicalByEntity = new HashMap<>();
+	private final ArrayDeque<CorpseRagdoll> pendingRagdolls = new ArrayDeque<>();
+	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
+	private final ArrayDeque<ProjectileImpact> pendingImpactEvents = new ArrayDeque<>();
+	private final List<Runnable> clearListeners = new ArrayList<>();
+	private final List<Consumer<ServerMessage>> applyListeners = new ArrayList<>();
+
+	private SeatBinding localSeat;
+	private ActiveXRayHit activeXRay;
+
+	public void apply(ServerMessage msg, long nowMs) {
+		Objects.requireNonNull(msg, "msg");
+		switch (msg) {
+			case VehicleSpawn m -> vehicles.put(m.vehicleId(), new VehicleClientEntity(m, nowMs));
+			case VehicleDespawn m -> {
+				vehicles.remove(m.vehicleId());
+				if (localSeat != null && localSeat.vehicleId() == m.vehicleId()) {
+					localSeat = null;
+				}
+			}
+			case VehicleState m -> {
+				VehicleClientEntity entity = vehicles.get(m.vehicleId());
+				if (entity != null) {
+					entity.applyState(m, nowMs);
+				}
+			}
+			case ProjectileSpawn m -> {
+				putBounded(projectiles, m.projectileId(), new ActiveProjectile(m), MAX_PROJECTILES);
+				pushBounded(pendingShotEvents, m, MAX_PENDING_EVENTS);
+			}
+			case ProjectileImpact m -> {
+				projectiles.remove(m.projectileId());
+				pushBounded(pendingImpactEvents, m, MAX_PENDING_EVENTS);
+			}
+			case XRayHit m -> activeXRay = new ActiveXRayHit(m, nowMs);
+			case TurretDetach m -> {
+				VehicleClientEntity entity = vehicles.get(m.vehicleId());
+				if (entity != null) {
+					entity.applyTurretDetach(m);
+				}
+			}
+			case SmokeCloud m -> {
+				if (m.durationS() > 0.0f) {
+					putBounded(smokeClouds, m.cloudId(), new ActiveSmokeCloud(m), MAX_SMOKE_CLOUDS);
+				}
+			}
+			case BlockDecalBatch m -> {
+				for (BlockDecalEntry entry : m.decals()) {
+					pushBounded(decals, entry, MAX_DECALS);
+				}
+			}
+			case MedicalState m -> medicalByEntity.put(m.entityId(), m);
+			case CorpseRagdoll m -> pushBounded(pendingRagdolls, m, MAX_PENDING_EVENTS);
+		}
+		for (Consumer<ServerMessage> listener : applyListeners) {
+			listener.accept(msg);
+		}
+	}
+
+	public void tick(float dtSeconds) {
+		tick(dtSeconds, null);
+	}
+
+	public void tick(float dtSeconds, DetachedTurretSim.SolidBlockQuery solidWorld) {
+		if (!(dtSeconds > 0.0f && Float.isFinite(dtSeconds))) {
+			return;
+		}
+		if (solidWorld != null) {
+			for (VehicleClientEntity vehicle : vehicles.values()) {
+				vehicle.detachedTurretSim().ifPresent(sim -> sim.step(dtSeconds, solidWorld));
+			}
+		}
+		Iterator<ActiveProjectile> projIt = projectiles.values().iterator();
+		while (projIt.hasNext()) {
+			ActiveProjectile p = projIt.next();
+			p.step(dtSeconds);
+			if (p.ageSeconds() >= PROJECTILE_MAX_AGE_S) {
+				projIt.remove();
+			}
+		}
+		Iterator<ActiveSmokeCloud> smokeIt = smokeClouds.values().iterator();
+		while (smokeIt.hasNext()) {
+			ActiveSmokeCloud c = smokeIt.next();
+			c.step(dtSeconds);
+			if (c.remainingS() <= 0.0f) {
+				smokeIt.remove();
+			}
+		}
+		if (activeXRay != null) {
+			activeXRay.ageSeconds += dtSeconds;
+			if (activeXRay.ageSeconds >= XRAY_DISPLAY_DURATION_S) {
+				activeXRay = null;
+			}
+		}
+	}
+
+	public void clear() {
+		vehicles.clear();
+		projectiles.clear();
+		smokeClouds.clear();
+		decals.clear();
+		medicalByEntity.clear();
+		pendingRagdolls.clear();
+		pendingShotEvents.clear();
+		pendingImpactEvents.clear();
+		localSeat = null;
+		activeXRay = null;
+		for (Runnable listener : clearListeners) {
+			listener.run();
+		}
+	}
+
+	public void addClearListener(Runnable listener) {
+		clearListeners.add(Objects.requireNonNull(listener, "listener"));
+	}
+
+	public void addApplyListener(Consumer<ServerMessage> listener) {
+		applyListeners.add(Objects.requireNonNull(listener, "listener"));
+	}
+
+	public Optional<VehicleClientEntity> vehicle(int id) {
+		return Optional.ofNullable(vehicles.get(id));
+	}
+
+	public Collection<VehicleClientEntity> vehicles() {
+		return Collections.unmodifiableCollection(vehicles.values());
+	}
+
+	public Optional<SeatBinding> localSeat() {
+		return Optional.ofNullable(localSeat);
+	}
+
+	public void setLocalSeat(int vehicleId, String seatId) {
+		this.localSeat = new SeatBinding(vehicleId, seatId);
+	}
+
+	public void clearLocalSeat() {
+		this.localSeat = null;
+	}
+
+	public Optional<MedicalState> localMedical(int localPlayerEntityId) {
+		return Optional.ofNullable(medicalByEntity.get(localPlayerEntityId));
+	}
+
+	public Optional<ActiveXRayHit> activeXRay() {
+		return Optional.ofNullable(activeXRay);
+	}
+
+	public List<ActiveProjectile> projectiles() {
+		return List.copyOf(projectiles.values());
+	}
+
+	public List<ActiveSmokeCloud> smokeClouds() {
+		return List.copyOf(smokeClouds.values());
+	}
+
+	public Collection<BlockDecalEntry> decals() {
+		return Collections.unmodifiableCollection(decals);
+	}
+
+	public void addDecal(BlockDecalEntry entry) {
+		pushBounded(decals, Objects.requireNonNull(entry, "entry"), MAX_DECALS);
+	}
+
+	public List<CorpseRagdoll> drainPendingRagdolls() {
+		return drainQueue(pendingRagdolls);
+	}
+
+	public List<ProjectileSpawn> drainPendingShotEvents() {
+		return drainQueue(pendingShotEvents);
+	}
+
+	public List<ProjectileImpact> drainPendingImpactEvents() {
+		return drainQueue(pendingImpactEvents);
+	}
+
+	private static <T> void pushBounded(ArrayDeque<T> deque, T item, int max) {
+		while (deque.size() >= max) {
+			deque.pollFirst();
+		}
+		deque.addLast(item);
+	}
+
+	private static <K, V> void putBounded(Map<K, V> map, K key, V value, int max) {
+		if (!map.containsKey(key)) {
+			Iterator<K> it = map.keySet().iterator();
+			while (map.size() >= max && it.hasNext()) {
+				it.next();
+				it.remove();
+			}
+		}
+		map.put(key, value);
+	}
+
+	private static <T> List<T> drainQueue(ArrayDeque<T> deque) {
+		if (deque.isEmpty()) {
+			return List.of();
+		}
+		List<T> drained = List.copyOf(deque);
+		deque.clear();
+		return drained;
+	}
+}

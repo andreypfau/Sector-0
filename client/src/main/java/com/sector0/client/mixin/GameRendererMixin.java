@@ -1,0 +1,62 @@
+package com.sector0.client.mixin;
+
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.input.OpticsState;
+import java.util.List;
+import net.minecraft.client.DeltaTracker;
+import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.PlayerRenderState;
+import net.minecraft.resources.Identifier;
+import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+@Mixin(GameRenderer.class)
+public abstract class GameRendererMixin {
+	private static final Identifier FLIR_POST_EFFECT =
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "flir");
+	private static final Identifier NVG_POST_EFFECT =
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "nvg");
+
+	@Shadow
+	@Final
+	private List<Identifier> requestedPostEffects;
+
+	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("TAIL"))
+	private void sector0$applyOpticsPostEffect(DeltaTracker deltaTracker, CallbackInfo ci) {
+		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
+			return;
+		}
+		OpticsState optics = Sector0ClientMod.opticsState();
+		if (optics.isFlirActive()) {
+			if (!this.requestedPostEffects.contains(FLIR_POST_EFFECT)) {
+				this.requestedPostEffects.add(FLIR_POST_EFFECT);
+			}
+		} else if (optics.isNvgActive()) {
+			if (!this.requestedPostEffects.contains(NVG_POST_EFFECT)) {
+				this.requestedPostEffects.add(NVG_POST_EFFECT);
+			}
+		}
+	}
+
+	@Inject(
+		method = "renderItemInHand(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V",
+		at = @At("HEAD"),
+		cancellable = true
+	)
+	private void sector0$hideHandWhileSeated(
+		CameraRenderState cameraState,
+		PlayerRenderState playerState,
+		GpuTextureView depthTexture,
+		CallbackInfo ci
+	) {
+		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+			ci.cancel();
+		}
+	}
+}
