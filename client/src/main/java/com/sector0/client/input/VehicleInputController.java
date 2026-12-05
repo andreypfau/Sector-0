@@ -163,6 +163,8 @@ public final class VehicleInputController {
 
 	private int inputSeq;
 	private long lastInputSentMs = Long.MIN_VALUE;
+	private boolean lastInputWasNeutral;
+	private float[] lastAimWorld = new float[] {0.0f, 0.0f, -MAX_AIM_DISTANCE_M};
 	private int localPlayerEntityId = Integer.MIN_VALUE;
 	private int selectedAmmoSlot;
 	private boolean headlightsOn;
@@ -262,6 +264,7 @@ public final class VehicleInputController {
 		}
 
 		float[] aimWorld = input.aimWorld();
+		lastAimWorld = aimWorld;
 		if (input.lrfPingPressed() && (activeOptic == null || activeOptic.hasLrf())) {
 			sink.accept(new LrfPing(seat.vehicleId(), aimWorld));
 		}
@@ -276,6 +279,11 @@ public final class VehicleInputController {
 			float throttle = (input.forward() ? 1.0f : 0.0f) - (input.backward() ? 1.0f : 0.0f);
 			float steer = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
 			lastInputSentMs = nowMs;
+			lastInputWasNeutral = throttle == 0.0f
+				&& steer == 0.0f
+				&& !input.brake()
+				&& !input.firePrimary()
+				&& !input.fireSecondary();
 			sink.accept(new VehicleInput(
 				seat.vehicleId(),
 				++inputSeq,
@@ -285,6 +293,38 @@ public final class VehicleInputController {
 				aimWorld,
 				input.firePrimary(),
 				input.fireSecondary(),
+				selectedAmmoSlot,
+				headlightsOn,
+				stabilizerOn,
+				optics.effectiveOpticMode(),
+				optics.effectiveZoomIndex()
+			));
+		}
+	}
+
+	/**
+	 * Sends a zeroed {@link VehicleInput} (throttle=0, steer=0, brake=false, fire=false)
+	 * preserving the last aim point and toggle/optic state when a modal GUI interrupts driving.
+	 */
+	public void sendNeutralInput(int localPlayerEntityId, long nowMs) {
+		this.localPlayerEntityId = localPlayerEntityId;
+		reconcileState(localPlayerEntityId);
+		Optional<SeatBinding> seatOpt = worldState.localSeat();
+		if (seatOpt.isEmpty()) {
+			return;
+		}
+		if (!lastInputWasNeutral || lastInputSentMs == Long.MIN_VALUE || nowMs - lastInputSentMs >= INPUT_INTERVAL_MS) {
+			lastInputSentMs = nowMs;
+			lastInputWasNeutral = true;
+			sink.accept(new VehicleInput(
+				seatOpt.get().vehicleId(),
+				++inputSeq,
+				0.0f,
+				0.0f,
+				false,
+				lastAimWorld,
+				false,
+				false,
 				selectedAmmoSlot,
 				headlightsOn,
 				stabilizerOn,
@@ -463,6 +503,8 @@ public final class VehicleInputController {
 
 	private void resetControlDefaults() {
 		lastInputSentMs = Long.MIN_VALUE;
+		lastInputWasNeutral = false;
+		lastAimWorld = new float[] {0.0f, 0.0f, -MAX_AIM_DISTANCE_M};
 		selectedAmmoSlot = 0;
 		headlightsOn = false;
 		stabilizerOn = true;

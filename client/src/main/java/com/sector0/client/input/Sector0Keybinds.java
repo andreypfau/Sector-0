@@ -126,6 +126,9 @@ public final class Sector0Keybinds {
 			drainAllClicks();
 			resetEdges();
 			controller.reconcileState(player.getId());
+			if (worldState.localSeat().isPresent()) {
+				controller.sendNeutralInput(player.getId(), System.currentTimeMillis());
+			}
 			return;
 		}
 
@@ -163,6 +166,10 @@ public final class Sector0Keybinds {
 				while (client.options.keyHotbarSlots[i].consumeClick()) {
 				}
 			}
+			drainVanillaMapping(client.options.keyChat);
+			drainVanillaMapping(client.options.keyAdvancements);
+			drainVanillaMapping(client.options.keyQuickActions);
+			drainVanillaMapping(client.options.keySwapOffhand);
 		}
 
 		int scrollDelta = pendingScrollDelta;
@@ -282,6 +289,12 @@ public final class Sector0Keybinds {
 			}
 		}
 		return false;
+	}
+
+	private static void drainVanillaMapping(KeyMapping key) {
+		while (key.consumeClick()) {
+		}
+		key.setDown(false);
 	}
 
 	private static void drainAllClicks() {

@@ -377,6 +377,64 @@ class VehicleInputAndOpticsTest {
 		assertOpticsAndSeatCleared(world, optics, gunnerOptic);
 	}
 
+	@Test
+	void sendsNeutralZeroedInputWhenModalGuiOpensWhileSeated() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(spawnAbrams(VEHICLE_ID, 0.0, 64.0, 0.0), 100L);
+		world.setLocalSeat(VEHICLE_ID, "driver_main");
+
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		float[] aim = {12.5f, 66.0f, -340.0f};
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 65.0, 0.0)
+				.forward(true)
+				.right(true)
+				.brake(true)
+				.firePrimary(true)
+				.fireSecondary(true)
+				.ammoSlotRequested(1)
+				.headlightsTogglePressed(true)
+				.stabilizerTogglePressed(true)
+				.aimWorld(aim)
+				.build(),
+			1000L
+		);
+		VehicleInput held = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertEquals(1.0f, held.throttle(), 1e-6f);
+		assertTrue(held.firePrimary());
+
+		// Modal screen opens 10ms later -> must immediately zero movement/fire while preserving aim/toggles.
+		sent.clear();
+		controller.sendNeutralInput(LOCAL_PLAYER_ID, 1010L);
+		VehicleInput neutral = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertEquals(VEHICLE_ID, neutral.vehicleId());
+		assertEquals(0.0f, neutral.throttle(), 1e-6f);
+		assertEquals(0.0f, neutral.steer(), 1e-6f);
+		assertFalse(neutral.brake());
+		assertFalse(neutral.firePrimary());
+		assertFalse(neutral.fireSecondary());
+		assertEquals(aim[0], neutral.aimWorld()[0], 1e-6f);
+		assertEquals(aim[1], neutral.aimWorld()[1], 1e-6f);
+		assertEquals(aim[2], neutral.aimWorld()[2], 1e-6f);
+		assertEquals(1, neutral.selectedAmmoSlot());
+		assertTrue(neutral.headlightsOn());
+		assertFalse(neutral.stabilizerOn());
+
+		// Subsequent frame within 50ms does not duplicate; after 50ms refreshes at 20 Hz.
+		sent.clear();
+		controller.sendNeutralInput(LOCAL_PLAYER_ID, 1026L);
+		assertTrue(sent.isEmpty());
+		controller.sendNeutralInput(LOCAL_PLAYER_ID, 1060L);
+		assertEquals(1, sent.size());
+	}
+
 	private static void assertOpticsAndSeatCleared(ClientWorldState world, OpticsState optics, OpticDef optic) {
 		assertFalse(optics.firstPersonOptics());
 		assertEquals(OpticMode.NORMAL, optics.opticMode());

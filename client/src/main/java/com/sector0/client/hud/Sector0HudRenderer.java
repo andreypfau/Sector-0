@@ -221,8 +221,8 @@ public final class Sector0HudRenderer {
 			int cy = Math.round(projected.get()[1]);
 			int radiusPx = Math.round((float) ((cloud.radiusM() / Math.max(dist, 0.25f)) * focalY));
 			if (radiusPx < 2
-				|| cx + radiusPx < 0 || cx - radiusPx > screenW
-				|| cy + radiusPx < 0 || cy - radiusPx > screenH) {
+				|| (long) cx + radiusPx < 0 || (long) cx - radiusPx > screenW
+				|| (long) cy + radiusPx < 0 || (long) cy - radiusPx > screenH) {
 				continue;
 			}
 			drawFilledDisc(gfx, cx, cy, radiusPx, screenW, screenH, coreColor, rimColor);
@@ -571,8 +571,7 @@ public final class Sector0HudRenderer {
 		}
 
 		// System flags: STAB/LIGHTS/FPE/SMOKE/FLIR/NVG/LRF/FIRE/BLOWOUT
-		boolean stab = controller.isStabilizerOn() && (flags & Sector0Flags.FLAG_STABILIZER) != 0
-			|| (flags & Sector0Flags.FLAG_STABILIZER) != 0;
+		boolean stab = (flags & Sector0Flags.FLAG_STABILIZER) != 0;
 		boolean lights = (flags & Sector0Flags.FLAG_HEADLIGHTS) != 0;
 		boolean flir = optics.isFlirActive();
 		boolean nvg = optics.isNvgActive();
@@ -813,41 +812,56 @@ public final class Sector0HudRenderer {
 		int coreColor,
 		int rimColor
 	) {
-		int step = Math.max(1, radius / 32);
-		int rSq = radius * radius;
-		int coreR = Math.round(radius * 0.82f);
-		int coreRSq = coreR * coreR;
-		int minDy = Math.max(-radius, -cy);
-		int maxDy = Math.min(radius, screenH - cy - 1);
+		if (radius <= 0 || screenW <= 0 || screenH <= 0) {
+			return;
+		}
+		long maxCornerDx = Math.max(Math.abs((long) cx), Math.abs((long) screenW - cx));
+		long maxCornerDy = Math.max(Math.abs((long) cy), Math.abs((long) screenH - cy));
+		long maxCornerDistSq = maxCornerDx * maxCornerDx + maxCornerDy * maxCornerDy;
+		long coreR = Math.round(radius * 0.82f);
+		long coreRSq = coreR * coreR;
+		if (maxCornerDistSq <= coreRSq) {
+			gfx.fill(0, 0, screenW, screenH, coreColor);
+			return;
+		}
 
-		for (int dy = minDy; dy <= maxDy; dy += step) {
-			int rem = rSq - dy * dy;
-			if (rem <= 0) {
+		int step = Math.max(1, radius / 32);
+		long rSq = (long) radius * radius;
+		long minDy = Math.max(-(long) radius, -(long) cy);
+		long maxDy = Math.min((long) radius, (long) screenH - cy - 1L);
+
+		for (long dy = minDy; dy <= maxDy; dy += step) {
+			int y0 = (int) Math.clamp((long) cy + dy, 0L, (long) screenH);
+			int y1 = (int) Math.clamp((long) cy + dy + step, 0L, (long) screenH);
+			if (y1 <= y0) {
 				continue;
 			}
-			int dx = (int) Math.round(Math.sqrt(rem));
-			int lx0 = Math.max(0, cx - dx);
-			int lx1 = Math.min(screenW, cx + dx + 1);
-			int ly1 = Math.min(screenH, cy + dy + step);
-			if (lx1 <= lx0 || ly1 <= cy + dy) {
+			long rem = rSq - dy * dy;
+			if (rem <= 0L) {
 				continue;
 			}
-			int coreRem = coreRSq - dy * dy;
-			if (coreRem > 0) {
-				int cdx = (int) Math.round(Math.sqrt(coreRem));
-				int cx0 = Math.max(0, cx - cdx);
-				int cx1 = Math.min(screenW, cx + cdx + 1);
+			long dx = Math.round(Math.sqrt((double) rem));
+			int lx0 = (int) Math.clamp((long) cx - dx, 0L, (long) screenW);
+			int lx1 = (int) Math.clamp((long) cx + dx + 1L, 0L, (long) screenW);
+			if (lx1 <= lx0) {
+				continue;
+			}
+			long coreRem = coreRSq - dy * dy;
+			if (coreRem > 0L) {
+				long cdx = Math.round(Math.sqrt((double) coreRem));
+				int cx0 = (int) Math.clamp((long) cx - cdx, 0L, (long) screenW);
+				int cx1 = (int) Math.clamp((long) cx + cdx + 1L, 0L, (long) screenW);
 				if (lx0 < cx0) {
-					gfx.fill(lx0, cy + dy, cx0, ly1, rimColor);
+					gfx.fill(lx0, y0, cx0, y1, rimColor);
 				}
 				if (cx1 > cx0) {
-					gfx.fill(cx0, cy + dy, cx1, ly1, coreColor);
+					gfx.fill(cx0, y0, cx1, y1, coreColor);
 				}
 				if (lx1 > cx1) {
-					gfx.fill(cx1, cy + dy, lx1, ly1, rimColor);
+					gfx.fill(cx1, y0, lx1, y1, rimColor);
 				}
 			} else {
-				gfx.fill(lx0, cy + dy, lx1, ly1, rimColor);
+				gfx.fill(lx0, y0, lx1, y1, rimColor);
 			}
 		}
 	}
