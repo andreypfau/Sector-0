@@ -19,6 +19,7 @@ public final class VehicleClientEntity {
 	private long prevStateTimeMs;
 	private long currStateTimeMs;
 	private TurretDetach turretDetach;
+	private DetachedTurretSim detachedTurretSim;
 
 	public VehicleClientEntity(VehicleSpawn spawn, long nowMs) {
 		Objects.requireNonNull(spawn, "spawn");
@@ -91,6 +92,10 @@ public final class VehicleClientEntity {
 		return Optional.ofNullable(turretDetach);
 	}
 
+	public Optional<DetachedTurretSim> detachedTurretSim() {
+		return Optional.ofNullable(detachedTurretSim);
+	}
+
 	public boolean isTurretDetached() {
 		return (currState.flags() & Sector0Flags.FLAG_TURRET_DETACHED) != 0 || turretDetach != null;
 	}
@@ -108,5 +113,6 @@ public final class VehicleClientEntity {
 
 	public void applyTurretDetach(TurretDetach detach) {
 		this.turretDetach = Objects.requireNonNull(detach, "detach");
+		this.detachedTurretSim = DetachedTurretSim.fromMessage(detach);
 	}
 }

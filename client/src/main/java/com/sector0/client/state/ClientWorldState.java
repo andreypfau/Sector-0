@@ -309,8 +309,17 @@ public final class ClientWorldState {
 	}
 
 	public void tick(float dtSeconds) {
+		tick(dtSeconds, null);
+	}
+
+	public void tick(float dtSeconds, DetachedTurretSim.SolidBlockQuery solidWorld) {
 		if (!(dtSeconds > 0.0f && Float.isFinite(dtSeconds))) {
 			return;
+		}
+		if (solidWorld != null) {
+			for (VehicleClientEntity vehicle : vehicles.values()) {
+				vehicle.detachedTurretSim().ifPresent(sim -> sim.step(dtSeconds, solidWorld));
+			}
 		}
 		Iterator<ActiveProjectile> projIt = projectiles.values().iterator();
 		while (projIt.hasNext()) {
