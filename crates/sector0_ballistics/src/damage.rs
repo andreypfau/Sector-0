@@ -1,0 +1,1115 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use glam::{DVec3, Vec3};
+use sector0_data::ammo::{ShellDef, ShellKind};
+use sector0_data::armor::{ArmorMaterial, ArmorPlateDef, ModuleKind};
+use sector0_data::vehicle::VehicleSpec;
+use sector0_protocol::limits::{MAX_MODULE_STATES, MAX_SPALL_RAYS};
+use sector0_protocol::messages::{
+    FLAG_BLOWOUT_VENTING, FLAG_BREECH_DISABLED, FLAG_ENGINE_DISABLED, FLAG_FIRE_ACTIVE,
+    FLAG_KNOCKED_OUT, FLAG_TRANSMISSION_DISABLED, FLAG_TURRET_DETACHED, FLAG_TURRET_RING_DISABLED,
+    ImpactKind, ModuleDamageDelta, ModuleStatusEntry, SpallRay, XRayHitMsg,
+};
+
+use crate::armor_trace::{BoneWorldTransforms, trace_armor_layers, trace_obb};
+use crate::xray::build_xray_hit;
+
+/// Seconds required for an alive loader or commander to swap into a knocked-out essential seat.
+pub const CREW_SWAP_DURATION_S: f32 = 8.0;
+
+/// Seconds of active roof flame venting during an Abrams bustle blowout.
+pub const BLOWOUT_VENT_DURATION_S: f32 = 6.0;
+
+const FIRE_MODULE_DOT_PER_SEC: f32 = 8.0;
+const FIRE_CREW_DOT_PER_SEC: f32 = 4.5;
+const SPALL_MAX_RANGE_M: f32 = 3.5;
+
+/// Runtime damage state for a single internal module or crew hitbox.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleRuntimeState {
+    pub id: String,
+    pub kind: ModuleKind,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub destroyed: bool,
+    pub blowout_panel: bool,
+    pub blast_door_id: Option<String>,
+    pub ammo_capacity: u16,
+}
+
+/// Mobility multipliers derived from [`VehicleDamageState`] for `sector0_vehicle_physics`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleMobilityFactors {
+    pub engine_power_mult: f32,
+    pub max_speed_mult: f32,
+    pub can_drive: bool,
+}
+
+/// Firepower & turret multipliers derived from [`VehicleDamageState`] for `sector0_server`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleFirepowerFactors {
+    pub turret_traverse_mult: f32,
+    pub reload_time_mult: f32,
+    pub can_fire_main: bool,
+    pub can_fire_secondary: bool,
+}
+
+/// Persistent armor/module/crew/fire/ammo damage state for one spawned vehicle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleDamageState {
+    pub plate_era_charges: BTreeMap<String, u8>,
+    pub breached_blast_doors: BTreeSet<String>,
+    pub modules: Vec<ModuleRuntimeState>,
+    pub crew_swap_timer_s: Option<f32>,
+    pub fuel_fire_active: bool,
+    pub fpe_charges: u8,
+    pub blowout_venting_s: f32,
+    pub bustle_ammo_count: u16,
+    pub hull_ammo_count: u16,
+    pub knocked_out: bool,
+    pub turret_detached: bool,
+}
+
+impl VehicleDamageState {
+    /// Initializes undamaged module/crew HPs, ERA charges, FPE charges, and ammo rack counts from `spec`.
+    pub fn new(spec: &VehicleSpec) -> Self {
+        let mut plate_era_charges = BTreeMap::new();
+        for plate in &spec.armor_plates {
+            if plate.era_charges > 0 {
+                plate_era_charges.insert(plate.id.clone(), plate.era_charges);
+            }
+        }
+
+        let mut modules = Vec::with_capacity(spec.modules.len());
+        let mut bustle_ammo_count = 0_u16;
+        let mut hull_ammo_count = 0_u16;
+        for m in &spec.modules {
+            if m.kind == ModuleKind::AmmoRack {
+                if m.blowout_panel {
+                    bustle_ammo_count = bustle_ammo_count.saturating_add(m.ammo_capacity);
+                } else {
+                    hull_ammo_count = hull_ammo_count.saturating_add(m.ammo_capacity);
+                }
+            }
+            modules.push(ModuleRuntimeState {
+                id: m.id.clone(),
+                kind: m.kind,
+                hp: m.hp,
+                max_hp: m.hp,
+                destroyed: false,
+                blowout_panel: m.blowout_panel,
+                blast_door_id: m.blast_door_id.clone(),
+                ammo_capacity: m.ammo_capacity,
+            });
+        }
+
+        Self {
+            plate_era_charges,
+            breached_blast_doors: BTreeSet::new(),
+            modules,
+            crew_swap_timer_s: None,
+            fuel_fire_active: false,
+            fpe_charges: 2,
+            blowout_venting_s: 0.0,
+            bustle_ammo_count,
+            hull_ammo_count,
+            knocked_out: false,
+            turret_detached: false,
+        }
+    }
+
+    /// Finds a module or crew runtime state by ID.
+    pub fn find_module(&self, id: &str) -> Option<&ModuleRuntimeState> {
+        self.modules.iter().find(|m| m.id == id)
+    }
+
+    /// Returns remaining reactive charges on an ERA armor plate (`0` if depleted or non-ERA).
+    pub fn era_charges(&self, plate_id: &str) -> u8 {
+        self.plate_era_charges.get(plate_id).copied().unwrap_or(0)
+    }
+
+    /// Returns `true` if `door_id` has not yet been penetrated/breached.
+    pub fn is_blast_door_intact(&self, door_id: &str) -> bool {
+        !self.breached_blast_doors.contains(door_id)
+    }
+
+    /// Number of surviving crew members (`hp > 0 && !destroyed`).
+    pub fn surviving_crew_count(&self) -> u8 {
+        self.modules
+            .iter()
+            .filter(|m| m.kind.is_crew() && !m.destroyed && m.hp > 0.0)
+            .count() as u8
+    }
+
+    /// Returns `true` if at least one crew member of `kind` is alive.
+    pub fn is_crew_alive(&self, kind: ModuleKind) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.kind == kind && !m.destroyed && m.hp > 0.0)
+    }
+
+    /// Bitmask of alive crew seats (`0`: Driver, `1`: Gunner, `2`: Loader, `3`: Commander).
+    pub fn crew_alive_mask(&self) -> u8 {
+        let mut mask = 0_u8;
+        if self.is_crew_alive(ModuleKind::Driver) {
+            mask |= 1 << 0;
+        }
+        if self.is_crew_alive(ModuleKind::Gunner) {
+            mask |= 1 << 1;
+        }
+        if self.is_crew_alive(ModuleKind::Loader) {
+            mask |= 1 << 2;
+        }
+        if self.is_crew_alive(ModuleKind::Commander) {
+            mask |= 1 << 3;
+        }
+        mask
+    }
+
+    /// Encodes `VehicleStateMsg::flags` damage/system bits for `sector0_protocol`.
+    pub fn state_flags(&self) -> u16 {
+        let mut flags = 0_u16;
+        if self.fuel_fire_active {
+            flags |= FLAG_FIRE_ACTIVE;
+        }
+        if self.blowout_venting_s > 0.0 {
+            flags |= FLAG_BLOWOUT_VENTING;
+        }
+        if self.knocked_out {
+            flags |= FLAG_KNOCKED_OUT;
+        }
+        if self.turret_detached {
+            flags |= FLAG_TURRET_DETACHED;
+        }
+        if self.is_kind_destroyed(ModuleKind::Engine) {
+            flags |= FLAG_ENGINE_DISABLED;
+        }
+        if self.is_kind_destroyed(ModuleKind::Transmission) {
+            flags |= FLAG_TRANSMISSION_DISABLED;
+        }
+        if self.is_kind_destroyed(ModuleKind::Breech) {
+            flags |= FLAG_BREECH_DISABLED;
+        }
+        if self.is_kind_destroyed(ModuleKind::TurretRing)
+            || self.is_kind_destroyed(ModuleKind::TurretDrive)
+        {
+            flags |= FLAG_TURRET_RING_DISABLED;
+        }
+        flags
+    }
+
+    /// Builds `ModuleStatusEntry` snapshots capped to `MAX_MODULE_STATES` for `VehicleStateMsg`.
+    pub fn module_status_entries(&self) -> Vec<ModuleStatusEntry> {
+        self.modules
+            .iter()
+            .take(MAX_MODULE_STATES)
+            .map(|m| ModuleStatusEntry {
+                id: m.id.clone(),
+                hp_ratio: if m.max_hp > 0.0 {
+                    (m.hp / m.max_hp).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                destroyed: m.destroyed,
+            })
+            .collect()
+    }
+
+    /// Computes mobility multipliers from engine, transmission, driver, and knockout state.
+    pub fn mobility_factors(&self) -> VehicleMobilityFactors {
+        if self.knocked_out
+            || !self.is_crew_alive(ModuleKind::Driver)
+            || self.is_kind_destroyed(ModuleKind::Engine)
+            || self.is_kind_destroyed(ModuleKind::Transmission)
+        {
+            return VehicleMobilityFactors {
+                engine_power_mult: 0.0,
+                max_speed_mult: 0.0,
+                can_drive: false,
+            };
+        }
+
+        let engine_ratio = self.min_kind_hp_ratio(ModuleKind::Engine);
+        let trans_ratio = self.min_kind_hp_ratio(ModuleKind::Transmission);
+        let power_mult = if engine_ratio < 0.5 { 0.55 } else { 1.0 };
+        let speed_mult = if engine_ratio < 0.5 || trans_ratio < 0.5 {
+            0.7
+        } else {
+            1.0
+        };
+        VehicleMobilityFactors {
+            engine_power_mult: power_mult,
+            max_speed_mult: speed_mult,
+            can_drive: true,
+        }
+    }
+
+    /// Computes turret slew, reload multiplier, and firing availability from turret/crew state.
+    pub fn firepower_factors(&self) -> VehicleFirepowerFactors {
+        if self.knocked_out || self.turret_detached {
+            return VehicleFirepowerFactors {
+                turret_traverse_mult: 0.0,
+                reload_time_mult: 1.0,
+                can_fire_main: false,
+                can_fire_secondary: false,
+            };
+        }
+
+        let gunner_alive = self.is_crew_alive(ModuleKind::Gunner);
+        let loader_alive = self.is_crew_alive(ModuleKind::Loader);
+        let commander_alive = self.is_crew_alive(ModuleKind::Commander);
+        let breech_ok = !self.is_kind_destroyed(ModuleKind::Breech);
+        let ring_ok = !self.is_kind_destroyed(ModuleKind::TurretRing);
+        let drive_ok = !self.is_kind_destroyed(ModuleKind::TurretDrive);
+
+        let turret_traverse_mult = if !gunner_alive || !ring_ok || !drive_ok {
+            0.0
+        } else if self.min_kind_hp_ratio(ModuleKind::TurretDrive) < 0.5 {
+            0.5
+        } else {
+            1.0
+        };
+
+        let reload_time_mult = if loader_alive { 1.0 } else { 2.0 };
+        let can_fire_main =
+            gunner_alive && breech_ok && (self.bustle_ammo_count > 0 || self.hull_ammo_count > 0);
+        let can_fire_secondary = gunner_alive || commander_alive;
+
+        VehicleFirepowerFactors {
+            turret_traverse_mult,
+            reload_time_mult,
+            can_fire_main,
+            can_fire_secondary,
+        }
+    }
+
+    /// Consumes one main-cannon round (preferring ready-rack `bustle_ammo_count` before `hull_ammo_count`).
+    pub fn consume_main_ammo(&mut self) -> bool {
+        if self.bustle_ammo_count > 0 {
+            self.bustle_ammo_count -= 1;
+            true
+        } else if self.hull_ammo_count > 0 {
+            self.hull_ammo_count -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_kind_destroyed(&self, kind: ModuleKind) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.kind == kind && (m.destroyed || m.hp <= 0.0))
+    }
+
+    fn min_kind_hp_ratio(&self, kind: ModuleKind) -> f32 {
+        let mut min_ratio = 1.0_f32;
+        for m in &self.modules {
+            if m.kind == kind && m.max_hp > 0.0 {
+                min_ratio = min_ratio.min((m.hp / m.max_hp).clamp(0.0, 1.0));
+            }
+        }
+        min_ratio
+    }
+}
+
+/// Result returned by [`resolve_vehicle_hit`] when a projectile strikes a vehicle's armor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BallisticHitOutcome {
+    pub kind: ImpactKind,
+    pub ricochet_vel: Option<DVec3>,
+    pub xray: XRayHitMsg,
+    pub detach_turret: bool,
+    pub blowout_triggered: bool,
+    pub crew_blast_damage: f32,
+    pub knocked_out_now: bool,
+}
+
+/// Timer/DoT transitions emitted by [`step_damage_timers`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DamageTickEvents {
+    pub crew_swap_completed: bool,
+    pub fire_dot_applied: f32,
+    pub blowout_finished: bool,
+    pub knocked_out_now: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModuleRayHit {
+    module_index: usize,
+    t_enter: f32,
+    t_exit: f32,
+}
+
+/// Resolves a projectile impact against a vehicle's animated bone OBB armor, internal modules/crew,
+/// ERA depletion, spalling cone, blowout panels vs. turret toss, and compact X-ray telemetry.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_vehicle_hit(
+    spec: &VehicleSpec,
+    damage: &mut VehicleDamageState,
+    bones: &BoneWorldTransforms,
+    shell: &ShellDef,
+    ray_origin: DVec3,
+    ray_dir: DVec3,
+    impact_speed_mps: f32,
+    rng_seed: u64,
+) -> Option<BallisticHitOutcome> {
+    if !ray_origin.is_finite()
+        || !ray_dir.is_finite()
+        || ray_dir.length_squared() <= 1e-12
+        || !impact_speed_mps.is_finite()
+        || impact_speed_mps <= 0.0
+    {
+        return None;
+    }
+
+    let plate_hits = trace_armor_layers(spec, bones, ray_origin, ray_dir);
+    let first_hit = plate_hits.first()?;
+
+    let dir_d = ray_dir.normalize();
+    let dir_f = dir_d.as_vec3();
+    let mut rng = rng_seed ^ 0x9E37_79B9_7F4A_7C15;
+
+    let speed_scale = match shell.kind {
+        ShellKind::Apfsds | ShellKind::Aphe | ShellKind::Bullet => {
+            if shell.muzzle_velocity_mps.is_finite() && shell.muzzle_velocity_mps > 0.0 {
+                (impact_speed_mps / shell.muzzle_velocity_mps)
+                    .clamp(0.0, 1.5)
+                    .powf(1.4)
+            } else {
+                0.0
+            }
+        }
+        ShellKind::Heat | ShellKind::He => 1.0,
+    };
+
+    let mut remaining_pen_0 = shell.pen_0deg_mm.max(0.0) * speed_scale;
+    let entry_eff_angle =
+        (first_hit.incidence_deg - shell.normalization_deg.max(0.0)).clamp(0.0, 89.9);
+    let initial_pen_mm = remaining_pen_0 * slope_efficiency(shell, entry_eff_angle);
+
+    let entry_local = bones.world_to_hull_local(first_hit.entry_world);
+    let mut path_points = vec![entry_local];
+    let mut spall_rays: Vec<SpallRay> = Vec::new();
+    let mut touched_modules: BTreeSet<usize> = BTreeSet::new();
+
+    let was_knocked_out = damage.knocked_out;
+    let was_turret_detached = damage.turret_detached;
+
+    let mut cumulative_eff_armor = 0.0_f32;
+    let mut entered_interior = false;
+    let mut prev_exit_t: Option<f32> = None;
+    let mut prev_was_standoff = false;
+    let mut blowout_triggered = false;
+    let mut any_catastrophic = false;
+    let mut crew_blast_damage = 0.0_f32;
+    let mut ricochet_vel: Option<DVec3> = None;
+    let mut stopped_on_non_pen = false;
+
+    for (layer_idx, hit) in plate_hits.iter().enumerate() {
+        let Some(plate) = spec.armor_plates.get(hit.plate_index) else {
+            continue;
+        };
+
+        // HEAT jet loses coherence traversing spaced air gaps behind outer standoff/ERA layers.
+        if let Some(prev_t) = prev_exit_t {
+            let gap_m = (hit.t_enter - prev_t).max(0.0);
+            if shell.kind == ShellKind::Heat && prev_was_standoff && gap_m > 0.15 {
+                let atten = (1.0 - (gap_m * 0.12).min(0.45)).max(0.55);
+                remaining_pen_0 *= atten;
+            }
+            if gap_m > 0.02 {
+                let interval = trace_interior_interval(
+                    spec,
+                    damage,
+                    bones,
+                    shell,
+                    ray_origin,
+                    dir_d,
+                    dir_f,
+                    prev_t,
+                    hit.t_enter,
+                    remaining_pen_0,
+                    entered_interior,
+                    &mut rng,
+                    &mut spall_rays,
+                    &mut touched_modules,
+                );
+                remaining_pen_0 = interval.remaining_pen_0;
+                if interval.hit_any_module {
+                    entered_interior = true;
+                }
+                if interval.blowout {
+                    blowout_triggered = true;
+                }
+                if interval.catastrophic {
+                    any_catastrophic = true;
+                    crew_blast_damage += interval.blast_damage;
+                }
+            }
+        }
+
+        // Ricochet check against plate incidence angle before penetration.
+        let ricochet_p = ricochet_probability(shell, hit.incidence_deg);
+        if !entered_interior
+            && (ricochet_p >= 1.0 || (ricochet_p > 0.0 && next_unit_f32(&mut rng) < ricochet_p))
+        {
+            let refl_dir = (dir_d
+                - 2.0 * dir_d.dot(hit.normal_world.as_dvec3()) * hit.normal_world.as_dvec3())
+            .normalize_or_zero();
+            let safe_refl = if refl_dir.length_squared() > 1e-8 {
+                refl_dir
+            } else {
+                -dir_d
+            };
+            ricochet_vel = Some(safe_refl * f64::from(impact_speed_mps) * 0.72);
+            let bounce_pt = bones.world_to_hull_local(hit.entry_world);
+            if layer_idx > 0 {
+                path_points.push(bounce_pt);
+            }
+            path_points.push(bones.world_to_hull_local(hit.entry_world + safe_refl * 1.5));
+            cumulative_eff_armor =
+                effective_plate_thickness(plate, shell, damage, hit.incidence_deg);
+            break;
+        }
+
+        // ERA interaction (small arms bullets do not detonate tank ERA tiles).
+        let era_active = plate.material == ArmorMaterial::Era
+            && shell.kind != ShellKind::Bullet
+            && damage.era_charges(&plate.id) > 0;
+
+        let eff_angle = (hit.incidence_deg - shell.normalization_deg.max(0.0)).clamp(0.0, 89.9);
+        let eff_armor = effective_plate_thickness(plate, shell, damage, hit.incidence_deg);
+        let layer_pen = remaining_pen_0 * slope_efficiency(shell, eff_angle);
+
+        if era_active && let Some(charges) = damage.plate_era_charges.get_mut(&plate.id) {
+            *charges = charges.saturating_sub(1);
+        }
+
+        if layer_pen < eff_armor {
+            if !entered_interior {
+                cumulative_eff_armor = eff_armor;
+                stopped_on_non_pen = true;
+            }
+            path_points.push(bones.world_to_hull_local(hit.entry_world));
+            break;
+        }
+
+        // Plate penetrated.
+        cumulative_eff_armor += eff_armor;
+        let sf = slope_efficiency(shell, eff_angle).max(0.1);
+        remaining_pen_0 = (remaining_pen_0 - eff_armor / sf).max(0.0);
+
+        if plate.blast_door {
+            damage.breached_blast_doors.insert(plate.id.clone());
+        }
+
+        if !matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced) {
+            entered_interior = true;
+        }
+
+        path_points.push(bones.world_to_hull_local(hit.exit_world));
+        prev_exit_t = Some(hit.t_exit);
+        prev_was_standoff = matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced);
+
+        // If this is the final armor plate intersected, trace core & spall onward inside/through.
+        if layer_idx + 1 == plate_hits.len() {
+            let allow_spall = spall_rays.is_empty();
+            entered_interior = true;
+            let interval = trace_interior_interval(
+                spec,
+                damage,
+                bones,
+                shell,
+                ray_origin,
+                dir_d,
+                dir_f,
+                hit.t_exit,
+                hit.t_exit + 6.0,
+                remaining_pen_0,
+                allow_spall,
+                &mut rng,
+                &mut spall_rays,
+                &mut touched_modules,
+            );
+            if interval.blowout {
+                blowout_triggered = true;
+            }
+            if interval.catastrophic {
+                any_catastrophic = true;
+                crew_blast_damage += interval.blast_damage;
+            }
+            path_points.push(bones.world_to_hull_local(
+                hit.exit_world + dir_d * f64::from(interval.core_travel_m.max(0.35)),
+            ));
+        }
+    }
+
+    // Re-evaluate crew survival / swap timer / knockout after all damage is applied.
+    update_crew_status(damage);
+
+    let detach_turret = !was_turret_detached && damage.turret_detached;
+    let knocked_out_now = !was_knocked_out && damage.knocked_out;
+
+    let kind = if ricochet_vel.is_some() {
+        ImpactKind::Ricochet
+    } else if detach_turret || any_catastrophic {
+        ImpactKind::TurretToss
+    } else if blowout_triggered {
+        ImpactKind::Blowout
+    } else if stopped_on_non_pen || !entered_interior {
+        ImpactKind::NonPenetration
+    } else {
+        ImpactKind::Penetration
+    };
+
+    let mut module_deltas = Vec::with_capacity(touched_modules.len());
+    for idx in touched_modules {
+        if let Some(m) = damage.modules.get(idx) {
+            module_deltas.push(ModuleDamageDelta {
+                id: m.id.clone(),
+                new_hp: m.hp,
+                max_hp: m.max_hp,
+                destroyed: m.destroyed,
+            });
+        }
+    }
+
+    let xray = build_xray_hit(
+        spec,
+        bones,
+        shell,
+        kind,
+        entry_local,
+        path_points,
+        spall_rays,
+        module_deltas,
+        cumulative_eff_armor,
+        initial_pen_mm,
+        damage.knocked_out,
+    );
+
+    Some(BallisticHitOutcome {
+        kind,
+        ricochet_vel,
+        xray,
+        detach_turret,
+        blowout_triggered,
+        crew_blast_damage,
+        knocked_out_now,
+    })
+}
+
+/// Advances crew-swap countdown, fire DoT, and blowout roof venting countdown by `dt` seconds.
+pub fn step_damage_timers(damage: &mut VehicleDamageState, dt: f32) -> DamageTickEvents {
+    if !dt.is_finite() || dt <= 0.0 {
+        return DamageTickEvents::default();
+    }
+
+    let mut events = DamageTickEvents::default();
+    let was_knocked_out = damage.knocked_out;
+
+    if damage.blowout_venting_s > 0.0 {
+        damage.blowout_venting_s = (damage.blowout_venting_s - dt).max(0.0);
+        if damage.blowout_venting_s == 0.0 {
+            events.blowout_finished = true;
+        }
+    }
+
+    if damage.knocked_out {
+        damage.crew_swap_timer_s = None;
+        return events;
+    }
+
+    if damage.fuel_fire_active {
+        let mut total_dot = 0.0_f32;
+        for m in &mut damage.modules {
+            if m.destroyed || m.hp <= 0.0 {
+                continue;
+            }
+            let rate = if m.kind.is_crew() {
+                FIRE_CREW_DOT_PER_SEC
+            } else if matches!(
+                m.kind,
+                ModuleKind::Engine
+                    | ModuleKind::Transmission
+                    | ModuleKind::FuelTank
+                    | ModuleKind::Breech
+                    | ModuleKind::TurretDrive
+            ) {
+                FIRE_MODULE_DOT_PER_SEC
+            } else {
+                0.0
+            };
+            if rate > 0.0 {
+                let dmg = (rate * dt).min(m.hp);
+                m.hp = (m.hp - dmg).max(0.0);
+                if m.hp <= 0.0 {
+                    m.destroyed = true;
+                }
+                total_dot += dmg;
+            }
+        }
+        events.fire_dot_applied = total_dot;
+        update_crew_status(damage);
+        if !was_knocked_out && damage.knocked_out {
+            events.knocked_out_now = true;
+            return events;
+        }
+    }
+
+    if let Some(timer) = damage.crew_swap_timer_s {
+        let next = timer - dt;
+        if next <= 0.0 {
+            if execute_crew_swap(damage) {
+                events.crew_swap_completed = true;
+            }
+            damage.crew_swap_timer_s = None;
+            update_crew_status(damage);
+        } else {
+            damage.crew_swap_timer_s = Some(next);
+        }
+    }
+
+    events
+}
+
+/// Triggers the vehicle's Fire Prevention Equipment (FPE), extinguishing an active fuel/engine fire.
+pub fn trigger_fpe(damage: &mut VehicleDamageState) -> bool {
+    if damage.knocked_out || !damage.fuel_fire_active || damage.fpe_charges == 0 {
+        return false;
+    }
+    damage.fpe_charges -= 1;
+    damage.fuel_fire_active = false;
+    true
+}
+
+struct IntervalOutcome {
+    remaining_pen_0: f32,
+    core_travel_m: f32,
+    hit_any_module: bool,
+    blowout: bool,
+    catastrophic: bool,
+    blast_damage: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_interior_interval(
+    spec: &VehicleSpec,
+    damage: &mut VehicleDamageState,
+    bones: &BoneWorldTransforms,
+    shell: &ShellDef,
+    ray_origin: DVec3,
+    dir_d: DVec3,
+    dir_f: Vec3,
+    t_start: f32,
+    t_end: f32,
+    mut remaining_pen_0: f32,
+    allow_spall_if_empty: bool,
+    rng: &mut u64,
+    spall_rays: &mut Vec<SpallRay>,
+    touched_modules: &mut BTreeSet<usize>,
+) -> IntervalOutcome {
+    let span = (t_end - t_start).max(0.0);
+    let mut out = IntervalOutcome {
+        remaining_pen_0,
+        core_travel_m: span.min(2.0),
+        hit_any_module: false,
+        blowout: false,
+        catastrophic: false,
+        blast_damage: 0.0,
+    };
+    if span <= 1e-4 {
+        return out;
+    }
+
+    let sub_origin = ray_origin + dir_d * f64::from(t_start);
+    let core_hits = trace_modules_along_ray(spec, bones, sub_origin, dir_f, span);
+    out.hit_any_module = !core_hits.is_empty();
+
+    let core_dmg = core_damage_for_shell(shell, remaining_pen_0);
+    let mut max_travel = 0.35_f32;
+    for hit in &core_hits {
+        max_travel = max_travel.max(hit.t_exit);
+        touched_modules.insert(hit.module_index);
+        let res = apply_module_damage(damage, hit.module_index, core_dmg, shell, true, rng);
+        if res.blowout {
+            out.blowout = true;
+        }
+        if res.catastrophic {
+            out.catastrophic = true;
+            out.blast_damage += res.blast_damage;
+        }
+        let absorption =
+            module_pen_absorption(damage.modules.get(hit.module_index).map(|m| m.kind));
+        remaining_pen_0 = (remaining_pen_0 - absorption).max(0.0);
+        if remaining_pen_0 <= 1.0 {
+            break;
+        }
+    }
+    out.remaining_pen_0 = remaining_pen_0;
+    out.core_travel_m = max_travel.min(span);
+
+    // Generate spalling cone inside compartments or when modules lie along the path.
+    let spall_limit = span.min(SPALL_MAX_RANGE_M);
+    let spall_budget = (MAX_SPALL_RAYS).saturating_sub(spall_rays.len());
+    let num_spall = usize::from(shell.spall_rays).min(spall_budget);
+    if num_spall > 0 && spall_limit > 0.05 && (allow_spall_if_empty || out.hit_any_module) {
+        let half_angle_rad = (shell.spall_cone_deg * 0.65).to_radians().clamp(0.04, 1.2);
+        let cos_min = half_angle_rad.cos();
+        let up_ref = if dir_f.y.abs() < 0.9 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        let tangent = dir_f.cross(up_ref).normalize_or_zero();
+        let bitangent = dir_f.cross(tangent).normalize_or_zero();
+        let spall_dmg = spall_damage_for_shell(shell);
+        let spall_origin_local = bones.world_to_hull_local(sub_origin);
+
+        for _ in 0..num_spall {
+            let phi = next_unit_f32(rng) * std::f32::consts::TAU;
+            let cos_alpha = 1.0 - next_unit_f32(rng) * (1.0 - cos_min);
+            let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+            let spall_dir = (dir_f * cos_alpha
+                + (tangent * phi.cos() + bitangent * phi.sin()) * sin_alpha)
+                .normalize_or_zero();
+            if spall_dir.length_squared() < 1e-6 {
+                continue;
+            }
+
+            let hits = trace_modules_along_ray(spec, bones, sub_origin, spall_dir, spall_limit);
+            let end_dist = if let Some(first_mod) = hits.first() {
+                touched_modules.insert(first_mod.module_index);
+                let res = apply_module_damage(
+                    damage,
+                    first_mod.module_index,
+                    spall_dmg,
+                    shell,
+                    false,
+                    rng,
+                );
+                if res.blowout {
+                    out.blowout = true;
+                }
+                if res.catastrophic {
+                    out.catastrophic = true;
+                    out.blast_damage += res.blast_damage;
+                }
+                first_mod.t_enter.max(0.08).min(spall_limit)
+            } else {
+                spall_limit.min(2.2)
+            };
+
+            let end_world = sub_origin + spall_dir.as_dvec3() * f64::from(end_dist);
+            spall_rays.push(SpallRay {
+                origin: spall_origin_local,
+                end: bones.world_to_hull_local(end_world),
+            });
+        }
+    }
+
+    out
+}
+
+fn trace_modules_along_ray(
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    ray_origin: DVec3,
+    ray_dir_f32: Vec3,
+    max_dist: f32,
+) -> Vec<ModuleRayHit> {
+    let origin_rel = (ray_origin - bones.chassis_pos()).as_vec3();
+    let mut hits = Vec::new();
+    for (module_index, module) in spec.modules.iter().enumerate() {
+        let Some(bone_rel) = bones.relative_bone(&module.parent_bone) else {
+            continue;
+        };
+        let Some(obb) = trace_obb(
+            bone_rel,
+            module.center,
+            module.half_extents,
+            module.local_rotation_quat(),
+            origin_rel,
+            ray_dir_f32,
+            f32::NEG_INFINITY,
+        ) else {
+            continue;
+        };
+        if obb.t_enter <= max_dist && obb.t_exit >= 0.0 {
+            hits.push(ModuleRayHit {
+                module_index,
+                t_enter: obb.t_enter,
+                t_exit: obb.t_exit.min(max_dist),
+            });
+        }
+    }
+    hits.sort_by(|a, b| {
+        a.t_enter
+            .partial_cmp(&b.t_enter)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.module_index.cmp(&b.module_index))
+    });
+    hits
+}
+
+struct ModuleApplyOutcome {
+    blowout: bool,
+    catastrophic: bool,
+    blast_damage: f32,
+}
+
+fn apply_module_damage(
+    damage: &mut VehicleDamageState,
+    module_idx: usize,
+    dmg: f32,
+    shell: &ShellDef,
+    is_core: bool,
+    rng: &mut u64,
+) -> ModuleApplyOutcome {
+    let mut out = ModuleApplyOutcome {
+        blowout: false,
+        catastrophic: false,
+        blast_damage: 0.0,
+    };
+    let Some(m) = damage.modules.get_mut(module_idx) else {
+        return out;
+    };
+
+    if dmg > 0.0 && m.hp > 0.0 {
+        m.hp = (m.hp - dmg).max(0.0);
+        if m.hp <= 0.0 {
+            m.destroyed = true;
+        }
+    }
+
+    let kind = m.kind;
+    let destroyed_now = m.destroyed;
+    let hp_ratio = if m.max_hp > 0.0 { m.hp / m.max_hp } else { 0.0 };
+    let blowout_panel = m.blowout_panel;
+    let blast_door_id = m.blast_door_id.clone();
+
+    match kind {
+        ModuleKind::AmmoRack => {
+            if destroyed_now || (is_core && shell.caliber_mm >= 20.0) {
+                if blowout_panel {
+                    if damage.bustle_ammo_count > 0 {
+                        damage.bustle_ammo_count = 0;
+                        let door_intact = blast_door_id
+                            .as_deref()
+                            .is_none_or(|id| damage.is_blast_door_intact(id));
+                        if door_intact {
+                            damage.blowout_venting_s =
+                                damage.blowout_venting_s.max(BLOWOUT_VENT_DURATION_S);
+                            out.blowout = true;
+                        } else {
+                            trigger_catastrophic_detonation(damage, &mut out);
+                        }
+                    }
+                } else if damage.hull_ammo_count > 0 {
+                    damage.hull_ammo_count = 0;
+                    damage.bustle_ammo_count = 0;
+                    trigger_catastrophic_detonation(damage, &mut out);
+                }
+            }
+        }
+        ModuleKind::FuelTank => {
+            if !damage.knocked_out && !damage.fuel_fire_active {
+                let ignite = destroyed_now
+                    || (is_core
+                        && (hp_ratio <= 0.5
+                            || shell.kind == ShellKind::Heat
+                            || shell.kind == ShellKind::He))
+                    || next_unit_f32(rng) < 0.45;
+                if ignite {
+                    damage.fuel_fire_active = true;
+                }
+            }
+        }
+        ModuleKind::Engine
+            if !damage.knocked_out
+                && !damage.fuel_fire_active
+                && destroyed_now
+                && (shell.kind == ShellKind::Heat
+                    || shell.kind == ShellKind::He
+                    || next_unit_f32(rng) < 0.5) =>
+        {
+            damage.fuel_fire_active = true;
+        }
+        _ => {}
+    }
+
+    out
+}
+
+fn trigger_catastrophic_detonation(damage: &mut VehicleDamageState, out: &mut ModuleApplyOutcome) {
+    out.catastrophic = true;
+    out.blast_damage = 500.0;
+    damage.turret_detached = true;
+    damage.knocked_out = true;
+    damage.fuel_fire_active = true;
+    damage.crew_swap_timer_s = None;
+    for m in &mut damage.modules {
+        if m.kind.is_crew() {
+            m.hp = 0.0;
+            m.destroyed = true;
+        }
+    }
+}
+
+fn update_crew_status(damage: &mut VehicleDamageState) {
+    if damage.surviving_crew_count() < 2 {
+        damage.knocked_out = true;
+        damage.crew_swap_timer_s = None;
+        return;
+    }
+
+    let need_gunner = !damage.is_crew_alive(ModuleKind::Gunner);
+    let need_driver = !damage.is_crew_alive(ModuleKind::Driver);
+    let has_donor =
+        damage.is_crew_alive(ModuleKind::Loader) || damage.is_crew_alive(ModuleKind::Commander);
+
+    if (need_gunner || need_driver) && has_donor {
+        if damage.crew_swap_timer_s.is_none() {
+            damage.crew_swap_timer_s = Some(CREW_SWAP_DURATION_S);
+        }
+    } else {
+        damage.crew_swap_timer_s = None;
+    }
+}
+
+fn execute_crew_swap(damage: &mut VehicleDamageState) -> bool {
+    let target_kind = if !damage.is_crew_alive(ModuleKind::Gunner) {
+        ModuleKind::Gunner
+    } else if !damage.is_crew_alive(ModuleKind::Driver) {
+        ModuleKind::Driver
+    } else {
+        return false;
+    };
+
+    let donor_idx = damage
+        .modules
+        .iter()
+        .position(|m| m.kind == ModuleKind::Loader && !m.destroyed && m.hp > 0.0)
+        .or_else(|| {
+            damage
+                .modules
+                .iter()
+                .position(|m| m.kind == ModuleKind::Commander && !m.destroyed && m.hp > 0.0)
+        });
+    let target_idx = damage.modules.iter().position(|m| m.kind == target_kind);
+
+    let (Some(d_idx), Some(t_idx)) = (donor_idx, target_idx) else {
+        return false;
+    };
+    let donor_hp = damage.modules.get(d_idx).map(|m| m.hp).unwrap_or(0.0);
+    if donor_hp <= 0.0 {
+        return false;
+    }
+
+    if let Some(donor) = damage.modules.get_mut(d_idx) {
+        donor.hp = 0.0;
+        donor.destroyed = true;
+    }
+    if let Some(target) = damage.modules.get_mut(t_idx) {
+        target.hp = donor_hp.min(target.max_hp);
+        target.destroyed = false;
+    }
+    true
+}
+
+fn effective_plate_thickness(
+    plate: &ArmorPlateDef,
+    shell: &ShellDef,
+    damage: &VehicleDamageState,
+    incidence_deg: f32,
+) -> f32 {
+    let eff_angle = (incidence_deg - shell.normalization_deg.max(0.0)).clamp(0.0, 89.9);
+    let cos_theta = eff_angle.to_radians().cos().max(0.05);
+
+    let mult = match shell.kind {
+        ShellKind::Apfsds | ShellKind::Aphe | ShellKind::Bullet => {
+            if plate.material == ArmorMaterial::Era && damage.era_charges(&plate.id) == 0 {
+                1.0
+            } else {
+                plate.ke_mult.max(0.1)
+            }
+        }
+        ShellKind::Heat | ShellKind::He => {
+            if plate.material == ArmorMaterial::Era && damage.era_charges(&plate.id) == 0 {
+                1.0
+            } else {
+                plate.ce_mult.max(0.1)
+            }
+        }
+    };
+
+    plate.thickness_mm.max(0.0) * mult / cos_theta
+}
+
+fn slope_efficiency(shell: &ShellDef, eff_angle_deg: f32) -> f32 {
+    let s60 = if shell.pen_0deg_mm > 0.0 {
+        (2.0 * shell.pen_60deg_mm / shell.pen_0deg_mm).clamp(0.4, 1.6)
+    } else {
+        1.0
+    };
+    let t = (eff_angle_deg / 60.0).clamp(0.0, 1.25);
+    (1.0 + (s60 - 1.0) * t).max(0.4)
+}
+
+fn ricochet_probability(shell: &ShellDef, incidence_deg: f32) -> f32 {
+    if !incidence_deg.is_finite() || incidence_deg < shell.ricochet_start_deg {
+        return 0.0;
+    }
+    if incidence_deg >= shell.ricochet_guaranteed_deg {
+        return 1.0;
+    }
+    let span = (shell.ricochet_guaranteed_deg - shell.ricochet_start_deg).max(1e-4);
+    let u = ((incidence_deg - shell.ricochet_start_deg) / span).clamp(0.0, 1.0);
+    match shell.kind {
+        ShellKind::Apfsds => u * u,
+        ShellKind::Heat | ShellKind::He => u.powf(1.3),
+        ShellKind::Aphe | ShellKind::Bullet => u.powf(0.85),
+    }
+}
+
+fn core_damage_for_shell(shell: &ShellDef, remaining_pen_mm: f32) -> f32 {
+    if shell.caliber_mm < 20.0 {
+        shell.caliber_mm * 1.8 + remaining_pen_mm.max(0.0) * 0.4
+    } else {
+        80.0 + shell.caliber_mm * 1.2
+            + remaining_pen_mm.max(0.0) * 0.15
+            + shell.explosive_mass_kg.max(0.0) * 80.0
+    }
+}
+
+fn spall_damage_for_shell(shell: &ShellDef) -> f32 {
+    if shell.caliber_mm < 20.0 {
+        4.0 + shell.caliber_mm * 0.3
+    } else {
+        18.0 + shell.caliber_mm * 0.18 + shell.explosive_mass_kg.max(0.0) * 8.0
+    }
+}
+
+fn module_pen_absorption(kind: Option<ModuleKind>) -> f32 {
+    match kind {
+        Some(ModuleKind::Engine | ModuleKind::Transmission | ModuleKind::Breech) => 55.0,
+        Some(ModuleKind::TurretRing | ModuleKind::TurretDrive) => 25.0,
+        Some(_) => 12.0,
+        None => 0.0,
+    }
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn next_unit_f32(state: &mut u64) -> f32 {
+    let bits = (splitmix64(state) >> 40) as u32;
+    bits as f32 / ((1_u32 << 24) as f32)
+}

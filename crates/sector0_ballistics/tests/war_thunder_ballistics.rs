@@ -1,0 +1,593 @@
+use glam::{DVec3, Quat};
+use sector0_ballistics::{
+    BoneWorldTransforms, ProjectileState, VehicleDamageState, resolve_vehicle_hit,
+    step_damage_timers, step_projectile, trace_armor_layers, trigger_fpe,
+};
+use sector0_data::armor::ModuleKind;
+use sector0_data::geo::{GeoModel, parse_geo_json};
+use sector0_data::vehicle::{VehicleSpec, parse_vehicle_spec};
+use sector0_protocol::messages::{ImpactKind, ServerMessage};
+use sector0_protocol::{decode_server, encode_server};
+
+const ABRAMS_GEO_JSON: &str =
+    include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.geo.json");
+const ABRAMS_SECTOR0_JSON: &str =
+    include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json");
+
+fn load_abrams() -> (GeoModel, VehicleSpec) {
+    let geo = parse_geo_json(ABRAMS_GEO_JSON).expect("abrams geo should parse");
+    let spec = parse_vehicle_spec(ABRAMS_SECTOR0_JSON).expect("abrams spec should parse");
+    (geo, spec)
+}
+
+fn rest_bones(geo: &GeoModel, spec: &VehicleSpec) -> BoneWorldTransforms {
+    BoneWorldTransforms::from_vehicle_pose(
+        geo,
+        spec,
+        DVec3::ZERO,
+        Quat::IDENTITY,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    )
+}
+
+#[test]
+fn glancing_87_deg_apfsds_ricochets_cleanly_without_nan() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let mut damage = VehicleDamageState::new(&spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+
+    // Hit left bustle side (-X face at x = -(22.3 + 1.5)/16 = -1.4875 m) at 87 degrees off normal.
+    let theta = 87.0_f64.to_radians();
+    let ray_dir = DVec3::new(theta.cos(), 0.0, theta.sin()).normalize();
+    let hit_point = DVec3::new(-1.4875, 2.09375, 1.8125);
+    let ray_origin = hit_point - ray_dir * 0.45;
+
+    let layers = trace_armor_layers(&spec, &bones, ray_origin, ray_dir);
+    assert!(!layers.is_empty(), "expected ray to hit bustle_side_left");
+    assert_eq!(
+        spec.armor_plates[layers[0].plate_index].id,
+        "bustle_side_left"
+    );
+    assert!(
+        (layers[0].incidence_deg - 87.0).abs() < 0.25,
+        "expected ~87 deg incidence, got {}",
+        layers[0].incidence_deg
+    );
+
+    let outcome = resolve_vehicle_hit(
+        &spec,
+        &mut damage,
+        &bones,
+        apfsds,
+        ray_origin,
+        ray_dir,
+        apfsds.muzzle_velocity_mps,
+        42,
+    )
+    .expect("glancing hit should register");
+
+    assert_eq!(outcome.kind, ImpactKind::Ricochet);
+    let vel = outcome
+        .ricochet_vel
+        .expect("ricochet must return reflected velocity");
+    assert!(vel.is_finite() && vel.length() > 100.0);
+    assert!(vel.x < 0.0, "reflected shell should bounce back toward -X");
+    assert!(outcome.xray.effective_armor_mm.is_finite());
+    assert!(outcome.xray.penetration_mm.is_finite());
+    assert!(outcome.xray.module_deltas.is_empty());
+    assert!(!outcome.blowout_triggered);
+    assert!(!outcome.detach_turret);
+}
+
+#[test]
+fn heat_depletes_era_side_skirt_then_second_heat_penetrates_hull() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let mut damage = VehicleDamageState::new(&spec);
+    let heat = spec.find_shell("m830a1").unwrap();
+
+    assert_eq!(damage.era_charges("hull_skirt_era_left_2"), 1);
+
+    // Left ERA tile 2 is at x_geo = +28.4 -> world x = -1.775 m, y = 1.031 m, z = -1.531 m.
+    // Directly behind it is hull_side_left (x = -0.9625 m) and fuel_tank_front_left (x = -0.719 m).
+    let ray_origin = DVec3::new(-3.0, 0.94, -1.6);
+    let ray_dir = DVec3::new(1.0, 0.0, 0.0);
+
+    let layers = trace_armor_layers(&spec, &bones, ray_origin, ray_dir);
+    let hit_ids: Vec<&str> = layers
+        .iter()
+        .map(|h| spec.armor_plates[h.plate_index].id.as_str())
+        .collect();
+    assert!(hit_ids.contains(&"hull_skirt_era_left_2"));
+    assert!(hit_ids.contains(&"hull_side_left"));
+    // No duplicate hit on the same plate.
+    assert_eq!(
+        hit_ids
+            .iter()
+            .filter(|&&id| id == "hull_skirt_era_left_2")
+            .count(),
+        1
+    );
+
+    // 1st HEAT hit: stopped by active ERA tile, depletes charge 1 -> 0.
+    let first = resolve_vehicle_hit(
+        &spec,
+        &mut damage,
+        &bones,
+        heat,
+        ray_origin,
+        ray_dir,
+        heat.muzzle_velocity_mps,
+        7,
+    )
+    .expect("1st HEAT hit should resolve");
+
+    assert_eq!(first.kind, ImpactKind::NonPenetration);
+    assert_eq!(damage.era_charges("hull_skirt_era_left_2"), 0);
+    let fuel_after_first = damage.find_module("fuel_tank_front_left").unwrap();
+    assert_eq!(fuel_after_first.hp, fuel_after_first.max_hp);
+
+    // 2nd HEAT hit on the exact same spot: ERA depleted, punches through skirt and hull_side_left.
+    let second = resolve_vehicle_hit(
+        &spec,
+        &mut damage,
+        &bones,
+        heat,
+        ray_origin,
+        ray_dir,
+        heat.muzzle_velocity_mps,
+        8,
+    )
+    .expect("2nd HEAT hit should resolve");
+
+    assert_eq!(second.kind, ImpactKind::Penetration);
+    let fuel_after_second = damage.find_module("fuel_tank_front_left").unwrap();
+    assert!(
+        fuel_after_second.hp < fuel_after_second.max_hp,
+        "2nd HEAT round should penetrate hull and damage fuel tank"
+    );
+}
+
+#[test]
+fn effective_thickness_penetrates_thin_rear_and_stops_on_thick_front_cheek() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let mut damage = VehicleDamageState::new(&spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+
+    // Thin rear hull shot into transmission & engine.
+    let rear_hit = resolve_vehicle_hit(
+        &spec,
+        &mut damage,
+        &bones,
+        apfsds,
+        DVec3::new(0.0, 0.95, 5.5),
+        DVec3::new(0.0, 0.0, -1.0),
+        apfsds.muzzle_velocity_mps,
+        11,
+    )
+    .expect("rear hull shot should hit");
+    assert_eq!(rear_hit.kind, ImpactKind::Penetration);
+    assert!(!rear_hit.xray.spall_rays.is_empty());
+    assert!(damage.find_module("transmission").unwrap().destroyed);
+    assert!(damage.find_module("engine").unwrap().destroyed);
+    assert!(!damage.mobility_factors().can_drive);
+
+    // Thick front turret cheek composite shot at oblique angle.
+    let mut front_damage = VehicleDamageState::new(&spec);
+    let front_dir = DVec3::new(0.25, -0.05, 0.96).normalize();
+    let cheek_target = DVec3::new(-1.05, 2.10, -1.70);
+    let front_hit = resolve_vehicle_hit(
+        &spec,
+        &mut front_damage,
+        &bones,
+        apfsds,
+        cheek_target - front_dir * 3.0,
+        front_dir,
+        apfsds.muzzle_velocity_mps,
+        12,
+    )
+    .expect("front turret cheek shot should hit");
+
+    assert!(
+        matches!(
+            front_hit.kind,
+            ImpactKind::NonPenetration | ImpactKind::Ricochet
+        ),
+        "expected front composite cheek to stop/ricochet APFSDS, got {:?}",
+        front_hit.kind
+    );
+    assert!(front_hit.xray.module_deltas.is_empty());
+}
+
+#[test]
+fn abrams_bustle_blowout_vs_pierced_blast_door_and_hull_ammo_turret_toss() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+
+    // 1) Side shot into bustle_ammo with intact turret_blast_door -> blowout venting, crew alive, no turret toss.
+    let mut blowout_dmg = VehicleDamageState::new(&spec);
+    let initial_bustle = blowout_dmg.bustle_ammo_count;
+    assert!(initial_bustle > 0);
+
+    let blowout_hit = resolve_vehicle_hit(
+        &spec,
+        &mut blowout_dmg,
+        &bones,
+        apfsds,
+        DVec3::new(-3.0, 2.09375, 1.8125),
+        DVec3::new(1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        21,
+    )
+    .expect("bustle side shot should hit");
+
+    assert_eq!(blowout_hit.kind, ImpactKind::Blowout);
+    assert!(blowout_hit.blowout_triggered);
+    assert!(!blowout_hit.detach_turret);
+    assert!(!blowout_hit.knocked_out_now);
+    assert_eq!(blowout_hit.crew_blast_damage, 0.0);
+    assert_eq!(blowout_dmg.bustle_ammo_count, 0);
+    assert!(!blowout_dmg.turret_detached);
+    assert!(!blowout_dmg.knocked_out);
+    assert_eq!(blowout_dmg.surviving_crew_count(), 4);
+    assert!(blowout_dmg.blowout_venting_s > 0.0);
+
+    // Step through blowout venting duration; crew must stay unharmed.
+    let mut finished = false;
+    for _ in 0..200 {
+        let ev = step_damage_timers(&mut blowout_dmg, 0.05);
+        if ev.blowout_finished {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "blowout venting should finish");
+    assert_eq!(blowout_dmg.surviving_crew_count(), 4);
+
+    // 2) Shot penetrating turret_blast_door into bustle_ammo -> catastrophic turret detachment.
+    let mut pierced_dmg = VehicleDamageState::new(&spec);
+    let door_target = DVec3::new(0.0, 2.09375, 0.90625);
+    let pierced_dir = DVec3::new(0.7, 0.0, 0.7).normalize();
+    let pierced_hit = resolve_vehicle_hit(
+        &spec,
+        &mut pierced_dmg,
+        &bones,
+        apfsds,
+        door_target - pierced_dir * 3.0,
+        pierced_dir,
+        apfsds.muzzle_velocity_mps,
+        22,
+    )
+    .expect("angled turret blast door shot should hit");
+
+    assert_eq!(pierced_hit.kind, ImpactKind::TurretToss);
+    assert!(pierced_hit.detach_turret);
+    assert!(pierced_hit.knocked_out_now);
+    assert!(pierced_hit.crew_blast_damage >= 100.0);
+    assert!(pierced_dmg.turret_detached);
+    assert!(pierced_dmg.knocked_out);
+    assert!(!pierced_dmg.is_blast_door_intact("turret_blast_door"));
+
+    // 3) Shot hitting hull_ammo -> catastrophic turret detachment.
+    let mut hull_ammo_dmg = VehicleDamageState::new(&spec);
+    let hull_ammo_hit = resolve_vehicle_hit(
+        &spec,
+        &mut hull_ammo_dmg,
+        &bones,
+        apfsds,
+        DVec3::new(3.0, 0.875, 0.75),
+        DVec3::new(-1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        23,
+    )
+    .expect("hull ammo shot should hit");
+
+    assert_eq!(hull_ammo_hit.kind, ImpactKind::TurretToss);
+    assert!(hull_ammo_hit.detach_turret);
+    assert!(hull_ammo_hit.knocked_out_now);
+    assert!(hull_ammo_hit.crew_blast_damage >= 100.0);
+    assert!(hull_ammo_dmg.turret_detached);
+    assert!(hull_ammo_dmg.knocked_out);
+    assert_eq!(hull_ammo_dmg.hull_ammo_count, 0);
+}
+
+#[test]
+fn module_failures_crew_swap_knockout_and_fuel_fire_fpe() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+    let mut damage = VehicleDamageState::new(&spec);
+
+    // 1) Kill gunner via turret right-side shot (gunner is at world x=+0.50, y=1.9375, z=-0.625).
+    let hit_gunner = resolve_vehicle_hit(
+        &spec,
+        &mut damage,
+        &bones,
+        apfsds,
+        DVec3::new(3.0, 1.9375, -0.625),
+        DVec3::new(-1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        31,
+    )
+    .expect("gunner shot should hit");
+    assert_eq!(hit_gunner.kind, ImpactKind::Penetration);
+    assert!(!damage.is_crew_alive(ModuleKind::Gunner));
+    assert!(!damage.knocked_out);
+    assert!(damage.crew_swap_timer_s.is_some());
+    assert!(!damage.firepower_factors().can_fire_main);
+
+    // Step until crew swap finishes.
+    let mut swapped = false;
+    for _ in 0..400 {
+        let ev = step_damage_timers(&mut damage, 0.05);
+        if ev.crew_swap_completed {
+            swapped = true;
+            break;
+        }
+    }
+    assert!(swapped, "loader or commander should swap into gunner seat");
+    assert!(damage.crew_swap_timer_s.is_none());
+    assert!(damage.is_crew_alive(ModuleKind::Gunner));
+    assert!(damage.firepower_factors().can_fire_main);
+
+    // Kill commander and driver -> surviving crew drops below 2 -> knocked_out.
+    // Commander is at x=+0.50, y=2.0625, z=+0.0625.
+    let _ = resolve_vehicle_hit(
+        &spec,
+        &mut damage,
+        &bones,
+        apfsds,
+        DVec3::new(3.0, 2.0625, 0.0625),
+        DVec3::new(-1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        32,
+    );
+    // Driver is at x=0.0, y=0.969, z=-2.125.
+    let ko_hit = resolve_vehicle_hit(
+        &spec,
+        &mut damage,
+        &bones,
+        apfsds,
+        DVec3::new(-3.0, 0.969, -2.125),
+        DVec3::new(1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        33,
+    )
+    .expect("driver shot should hit");
+    assert!(damage.surviving_crew_count() < 2);
+    assert!(damage.knocked_out);
+    assert!(ko_hit.knocked_out_now);
+
+    // 2) Fuel tank ignition -> fire DoT -> FPE extinguishes fire.
+    let mut fire_dmg = VehicleDamageState::new(&spec);
+    let _ = resolve_vehicle_hit(
+        &spec,
+        &mut fire_dmg,
+        &bones,
+        apfsds,
+        DVec3::new(-3.0, 0.94, -1.6),
+        DVec3::new(1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        34,
+    )
+    .expect("fuel tank shot should hit");
+    assert!(fire_dmg.fuel_fire_active);
+    let driver_hp_before = fire_dmg.find_module("driver").unwrap().hp;
+    let tick_ev = step_damage_timers(&mut fire_dmg, 1.0);
+    assert!(tick_ev.fire_dot_applied > 0.0);
+    assert!(fire_dmg.find_module("driver").unwrap().hp < driver_hp_before);
+
+    let fpe_before = fire_dmg.fpe_charges;
+    assert!(trigger_fpe(&mut fire_dmg));
+    assert!(!fire_dmg.fuel_fire_active);
+    assert_eq!(fire_dmg.fpe_charges, fpe_before - 1);
+    assert!(!trigger_fpe(&mut fire_dmg));
+
+    let after_fpe = step_damage_timers(&mut fire_dmg, 1.0);
+    assert_eq!(after_fpe.fire_dot_applied, 0.0);
+}
+
+#[test]
+fn xray_hitcam_and_pose_mirroring_work_with_rotated_turret_and_world_offset() {
+    let (geo, spec) = load_abrams();
+    // Place vehicle at (500, 64, -300), rotated 90 deg hull yaw, turret yaw +90 deg (aiming hull-left = -X_hull -> world -Z).
+    let hull_pos = DVec3::new(500.0, 64.0, -300.0);
+    let hull_rot = Quat::from_rotation_y(90.0_f32.to_radians());
+    let turret_yaw = 90.0_f32.to_radians();
+    let bones = BoneWorldTransforms::from_vehicle_pose(
+        &geo, &spec, hull_pos, hull_rot, turret_yaw, 0.0, 0.0, 0.0,
+    );
+
+    // Check X-mirroring on hull_side_left: geo +X (+15.4 u) -> hull-local -X (-0.9625 m).
+    // With hull yaw +90 deg (-Z_hull -> -X_world, -X_hull -> +Z_world): hull_side_left sits at world z = -300 + 0.9625.
+    let hull_body_mat = bones.get("hull_body").expect("hull_body bone must exist");
+    let left_pt_world = hull_body_mat.transform_point3(glam::Vec3::new(15.4, 15.25, 0.0));
+    assert!(
+        (left_pt_world.z - (-300.0 + 0.9625)).abs() < 0.05,
+        "expected left hull side mirrored into world +Z under +90deg hull yaw, got {left_pt_world:?}"
+    );
+
+    // With hull yaw +90 and turret yaw +90 (total +180 deg relative to world -Z), turret faces world +Z,
+    // so bustle faces world -Z (around z = -300 - 1.8125). Shoot bustle from world +X into bustle_side_left.
+    let apfsds = spec.find_shell("m829a4").unwrap();
+    let mut damage = VehicleDamageState::new(&spec);
+    let target_world = DVec3::new(500.0, 64.0 + 2.09375, -300.0 - 1.8125);
+    let hit = resolve_vehicle_hit(
+        &spec,
+        &mut damage,
+        &bones,
+        apfsds,
+        target_world + DVec3::new(3.0, 0.0, 0.0),
+        DVec3::new(-1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        99,
+    )
+    .expect("rotated turret bustle shot should hit");
+
+    assert_eq!(hit.kind, ImpactKind::Blowout);
+    assert!(hit.xray.path_points.len() >= 2);
+    assert!(!hit.xray.spall_rays.is_empty());
+    assert!(!hit.xray.module_deltas.is_empty());
+    // Entry point in XRayHitMsg is hull-local (bounded within ~5m of vehicle origin, not 500m).
+    assert!(
+        hit.xray.entry_point[0].abs() < 6.0 && hit.xray.entry_point[2].abs() < 6.0,
+        "expected hull-local X-ray entry_point, got {:?}",
+        hit.xray.entry_point
+    );
+
+    // Must encode/decode cleanly via sector0_protocol.
+    let bytes = encode_server(&ServerMessage::XRayHit(hit.xray.clone()))
+        .expect("XRayHitMsg must satisfy sector0_protocol bounds and finite checks");
+    let decoded = decode_server(&bytes).expect("XRayHitMsg must decode cleanly");
+    assert_eq!(decoded, ServerMessage::XRayHit(hit.xray));
+}
+
+#[test]
+fn projectile_flight_and_invalid_inputs_are_safe() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+    let mut proj = ProjectileState::from_shell(
+        DVec3::new(0.0, 10.0, 0.0),
+        DVec3::new(0.0, 0.0, -1.0),
+        apfsds,
+    );
+    let v0 = proj.vel.length();
+    for _ in 0..20 {
+        step_projectile(&mut proj, 0.05);
+    }
+    assert!(proj.pos.z < -1000.0);
+    assert!(proj.pos.y < 10.0, "gravity should pull projectile down");
+    assert!(proj.vel.length() < v0, "air drag should slow projectile");
+
+    let mut damage = VehicleDamageState::new(&spec);
+    assert!(
+        resolve_vehicle_hit(
+            &spec,
+            &mut damage,
+            &bones,
+            apfsds,
+            DVec3::NAN,
+            DVec3::NEG_Z,
+            1680.0,
+            1,
+        )
+        .is_none()
+    );
+    assert!(
+        resolve_vehicle_hit(
+            &spec,
+            &mut damage,
+            &bones,
+            apfsds,
+            DVec3::ZERO,
+            DVec3::ZERO,
+            1680.0,
+            1,
+        )
+        .is_none()
+    );
+    assert!(
+        resolve_vehicle_hit(
+            &spec,
+            &mut damage,
+            &bones,
+            apfsds,
+            DVec3::new(-3.0, 1.0, 0.0),
+            DVec3::X,
+            -10.0,
+            1,
+        )
+        .is_none()
+    );
+    step_projectile(&mut proj, f32::NAN);
+    assert!(proj.pos.is_finite());
+}
+
+#[test]
+fn pose_elevation_rcws_flags_breached_door_persistence_and_turret_removal() {
+    let (geo, spec) = load_abrams();
+    let apfsds = spec.find_shell("m829a4").unwrap();
+
+    // 1) Verify gun_mantlet pitch (+15 deg up) and rcws_gun pitch (+20 deg up) + rcws_mount yaw (+90 deg left).
+    let posed = BoneWorldTransforms::from_vehicle_pose(
+        &geo,
+        &spec,
+        DVec3::ZERO,
+        Quat::IDENTITY,
+        0.0,
+        15.0_f32.to_radians(),
+        90.0_f32.to_radians(),
+        20.0_f32.to_radians(),
+    );
+    let barrel_mat = posed.get("barrel").unwrap();
+    let muzzle_world = barrel_mat.transform_point3(glam::Vec3::new(0.0, 32.8, -92.92));
+    // At 0 pitch, muzzle Y is 32.8/16 = 2.05 m; elevated +15 deg forward of mantlet pivot (-28 u) lifts muzzle +Y.
+    assert!(
+        muzzle_world.y > 2.8,
+        "expected +15 deg gun pitch to elevate muzzle Y above 2.8m, got {muzzle_world:?}"
+    );
+    let rcws_mat = posed.get("rcws_gun").unwrap();
+    let rcws_muzzle = rcws_mat.transform_point3(glam::Vec3::new(-9.6, 45.85, -21.6));
+    let rcws_pivot = rcws_mat.transform_point3(glam::Vec3::new(-9.5, 45.2, -3.5));
+    // With rcws_yaw = +90 deg (aiming left = -X) and rcws_pitch = +20 deg (up = +Y):
+    assert!(
+        rcws_muzzle.x < rcws_pivot.x - 0.5 && rcws_muzzle.y > rcws_pivot.y + 0.2,
+        "expected RCWS +90 yaw / +20 pitch to point -X and +Y, got muzzle={rcws_muzzle:?} pivot={rcws_pivot:?}"
+    );
+
+    // 2) Verify prior breach of turret_blast_door makes a subsequent side bustle shot detonate catastrophically.
+    let bones = rest_bones(&geo, &spec);
+    let mut dmg = VehicleDamageState::new(&spec);
+    // Hit turret_blast_door horizontally from left-to-right at z = 0.90625 (missing bustle_ammo at z >= 1.09).
+    let door_only = resolve_vehicle_hit(
+        &spec,
+        &mut dmg,
+        &bones,
+        apfsds,
+        DVec3::new(-3.0, 2.09375, 0.90625),
+        DVec3::new(1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        51,
+    )
+    .expect("blast door side shot should hit");
+    assert_eq!(door_only.kind, ImpactKind::Penetration);
+    assert!(!dmg.is_blast_door_intact("turret_blast_door"));
+    assert!(!dmg.turret_detached);
+
+    // Now shoot bustle_ammo cleanly from the side: breached door -> turret toss!
+    let followup = resolve_vehicle_hit(
+        &spec,
+        &mut dmg,
+        &bones,
+        apfsds,
+        DVec3::new(-3.0, 2.09375, 1.8125),
+        DVec3::new(1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        52,
+    )
+    .expect("followup bustle shot should hit");
+    assert_eq!(followup.kind, ImpactKind::TurretToss);
+    assert!(followup.detach_turret);
+    assert!(followup.knocked_out_now);
+
+    // 3) Verify state_flags, module_status_entries, and remove_bone_subtree.
+    let flags = dmg.state_flags();
+    assert_ne!(flags & sector0_protocol::messages::FLAG_TURRET_DETACHED, 0);
+    assert_ne!(flags & sector0_protocol::messages::FLAG_KNOCKED_OUT, 0);
+    assert_ne!(flags & sector0_protocol::messages::FLAG_FIRE_ACTIVE, 0);
+    assert_eq!(dmg.module_status_entries().len(), spec.modules.len());
+
+    let mut hulled_bones = rest_bones(&geo, &spec);
+    hulled_bones.remove_bone_subtree(&geo, &spec.turret.yaw_bone);
+    assert!(hulled_bones.get("hull_body").is_some());
+    assert!(hulled_bones.get("turret").is_none());
+    assert!(hulled_bones.get("bustle").is_none());
+    assert!(hulled_bones.get("barrel").is_none());
+}

@@ -39,6 +39,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sector0_ballistics"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "sector0_data",
+ "sector0_protocol",
+]
+
+[[package]]
 name = "sector0_data"
 version = "0.1.0"
 dependencies = [

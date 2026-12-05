@@ -1,0 +1,417 @@
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use glam::{DVec3, Mat4, Quat, Vec3};
+use sector0_data::geo::GeoModel;
+use sector0_data::vehicle::VehicleSpec;
+
+/// World-space transforms for every bone in a vehicle's posed skeleton.
+///
+/// Each bone matrix transforms `.geo.json` rest-pose coordinates (`16 u = 1 m`, with Bedrock's
+/// X-mirroring where left is `+X` and right is `-X`) directly into right-handed world coordinates
+/// (meters, `-X` left, `+X` right, `+Y` up, `-Z` forward).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoneWorldTransforms {
+    chassis_pos: DVec3,
+    chassis_rot: Quat,
+    turret_yaw_rad: f32,
+    turret_pitch_rad: f32,
+    rcws_yaw_rad: f32,
+    rcws_pitch_rad: f32,
+    bones: BTreeMap<String, Mat4>,
+    // Chassis-translation-subtracted matrices preserve sub-millimeter f32 precision far from origin.
+    relative_bones: BTreeMap<String, Mat4>,
+}
+
+impl BoneWorldTransforms {
+    /// Creates an empty transform map centered at the world origin.
+    pub fn new() -> Self {
+        Self {
+            chassis_pos: DVec3::ZERO,
+            chassis_rot: Quat::IDENTITY,
+            turret_yaw_rad: 0.0,
+            turret_pitch_rad: 0.0,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            bones: BTreeMap::new(),
+            relative_bones: BTreeMap::new(),
+        }
+    }
+
+    /// Converts `.geo.json` bone hierarchy + live chassis/turret/gun/RCWS pose into world space,
+    /// mirroring X from `.geo.json` convention into right-handed world space and scaling by `1 / units_per_meter`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_vehicle_pose(
+        geo: &GeoModel,
+        spec: &VehicleSpec,
+        chassis_pos: DVec3,
+        chassis_rot: Quat,
+        turret_yaw_rad: f32,
+        turret_pitch_rad: f32,
+        rcws_yaw_rad: f32,
+        rcws_pitch_rad: f32,
+    ) -> Self {
+        let safe_pos = if chassis_pos.is_finite() {
+            chassis_pos
+        } else {
+            DVec3::ZERO
+        };
+        let safe_rot = if chassis_rot.is_finite() && chassis_rot.length_squared() > 1e-8 {
+            chassis_rot.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let t_yaw = finite_or(turret_yaw_rad, 0.0);
+        let t_pitch = finite_or(turret_pitch_rad, 0.0);
+        let r_yaw = finite_or(rcws_yaw_rad, 0.0);
+        let r_pitch = finite_or(rcws_pitch_rad, 0.0);
+        let u_per_m = if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
+            spec.units_per_meter
+        } else {
+            16.0
+        };
+        let inv_u = 1.0 / u_per_m;
+
+        let mut geo_cache: Vec<Option<Mat4>> = vec![None; geo.bones.len()];
+        let mut visiting: Vec<bool> = vec![false; geo.bones.len()];
+
+        for idx in 0..geo.bones.len() {
+            resolve_geo_bone(
+                idx,
+                geo,
+                spec,
+                t_yaw,
+                t_pitch,
+                r_yaw,
+                r_pitch,
+                &mut visiting,
+                &mut geo_cache,
+            );
+        }
+
+        // Mirror X (`+X_geo` left -> `-X_world` left) and scale `u -> m`.
+        let rot_scale_mirror =
+            Mat4::from_quat(safe_rot) * Mat4::from_scale(Vec3::new(-inv_u, inv_u, inv_u));
+        let world_offset = Mat4::from_translation(safe_pos.as_vec3());
+
+        let mut bones = BTreeMap::new();
+        let mut relative_bones = BTreeMap::new();
+        for (idx, bone) in geo.bones.iter().enumerate() {
+            if let Some(m_geo) = geo_cache.get(idx).copied().flatten() {
+                let rel_mat = rot_scale_mirror * m_geo;
+                let world_mat = world_offset * rel_mat;
+                bones.insert(bone.name.clone(), world_mat);
+                relative_bones.insert(bone.name.clone(), rel_mat);
+            }
+        }
+
+        Self {
+            chassis_pos: safe_pos,
+            chassis_rot: safe_rot,
+            turret_yaw_rad: t_yaw,
+            turret_pitch_rad: t_pitch,
+            rcws_yaw_rad: r_yaw,
+            rcws_pitch_rad: r_pitch,
+            bones,
+            relative_bones,
+        }
+    }
+
+    /// Inserts or replaces a bone's world transform matrix.
+    pub fn insert(&mut self, bone_name: impl Into<String>, world_mat: Mat4) {
+        let name = bone_name.into();
+        let rel = Mat4::from_translation((-self.chassis_pos).as_vec3()) * world_mat;
+        self.bones.insert(name.clone(), world_mat);
+        self.relative_bones.insert(name, rel);
+    }
+
+    /// Removes `root_bone` and all descendant bones (e.g. after catastrophic turret detachment).
+    pub fn remove_bone_subtree(&mut self, geo: &GeoModel, root_bone: &str) {
+        let max_depth = geo.bones.len();
+        for bone in &geo.bones {
+            let mut cur = Some(bone.name.as_str());
+            let mut depth = 0;
+            while let Some(name) = cur {
+                if name == root_bone {
+                    self.bones.remove(&bone.name);
+                    self.relative_bones.remove(&bone.name);
+                    break;
+                }
+                depth += 1;
+                if depth >= max_depth {
+                    break;
+                }
+                cur = geo.find_bone(name).and_then(|b| b.parent.as_deref());
+            }
+        }
+    }
+
+    /// Returns the world `Mat4` for `bone_name`, if present.
+    pub fn get(&self, bone_name: &str) -> Option<Mat4> {
+        self.bones.get(bone_name).copied()
+    }
+
+    /// Returns the full map of bone names to world `Mat4` matrices.
+    pub fn world_bones(&self) -> &BTreeMap<String, Mat4> {
+        &self.bones
+    }
+
+    pub fn chassis_pos(&self) -> DVec3 {
+        self.chassis_pos
+    }
+
+    pub fn chassis_rot(&self) -> Quat {
+        self.chassis_rot
+    }
+
+    pub fn turret_yaw_rad(&self) -> f32 {
+        self.turret_yaw_rad
+    }
+
+    pub fn turret_pitch_rad(&self) -> f32 {
+        self.turret_pitch_rad
+    }
+
+    pub fn rcws_yaw_rad(&self) -> f32 {
+        self.rcws_yaw_rad
+    }
+
+    pub fn rcws_pitch_rad(&self) -> f32 {
+        self.rcws_pitch_rad
+    }
+
+    /// Converts a world-space point (meters) into hull-local coordinates (meters) for `XRayHitMsg`.
+    pub fn world_to_hull_local(&self, world_point: DVec3) -> [f32; 3] {
+        let rel = (world_point - self.chassis_pos).as_vec3();
+        (self.chassis_rot.inverse() * rel).to_array()
+    }
+
+    pub(crate) fn relative_bone(&self, bone_name: &str) -> Option<Mat4> {
+        self.relative_bones.get(bone_name).copied()
+    }
+}
+
+/// Ray intersection against a single armor plate OBB in world space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlateHit {
+    pub plate_index: usize,
+    pub t_enter: f32,
+    pub t_exit: f32,
+    pub entry_world: DVec3,
+    pub exit_world: DVec3,
+    pub normal_world: Vec3,
+    pub incidence_deg: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ObbHit {
+    pub t_enter: f32,
+    pub t_exit: f32,
+    pub normal_world: Vec3,
+}
+
+/// Traces a world-space ray `(ray_origin, ray_dir)` against all armor plate OBBs on `spec`,
+/// returning hits sorted along the ray by `t_enter` ascending (at most one hit per plate).
+pub fn trace_armor_layers(
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    ray_origin: DVec3,
+    ray_dir: DVec3,
+) -> Vec<PlateHit> {
+    if !ray_origin.is_finite() || !ray_dir.is_finite() || ray_dir.length_squared() <= 1e-12 {
+        return Vec::new();
+    }
+
+    let dir_d = ray_dir.normalize();
+    let dir_f = dir_d.as_vec3();
+    let origin_rel = (ray_origin - bones.chassis_pos()).as_vec3();
+
+    let mut hits = Vec::new();
+    for (plate_index, plate) in spec.armor_plates.iter().enumerate() {
+        let Some(bone_rel) = bones.relative_bone(&plate.parent_bone) else {
+            continue;
+        };
+        let Some(obb) = trace_obb(
+            bone_rel,
+            plate.center,
+            plate.half_extents,
+            plate.local_rotation_quat(),
+            origin_rel,
+            dir_f,
+            -0.05,
+        ) else {
+            continue;
+        };
+        let cos_raw = (-dir_f).dot(obb.normal_world).clamp(0.0, 1.0);
+        let incidence_deg = cos_raw.acos().to_degrees();
+
+        hits.push(PlateHit {
+            plate_index,
+            t_enter: obb.t_enter,
+            t_exit: obb.t_exit,
+            entry_world: ray_origin + dir_d * f64::from(obb.t_enter),
+            exit_world: ray_origin + dir_d * f64::from(obb.t_exit),
+            normal_world: obb.normal_world,
+            incidence_deg,
+        });
+    }
+
+    hits.sort_by(|a, b| {
+        a.t_enter
+            .partial_cmp(&b.t_enter)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.plate_index.cmp(&b.plate_index))
+    });
+    hits
+}
+
+pub(crate) fn trace_obb(
+    bone_rel_mat: Mat4,
+    center: [f32; 3],
+    half_extents: [f32; 3],
+    local_rot: Quat,
+    ray_origin_rel: Vec3,
+    ray_dir: Vec3,
+    min_t_enter: f32,
+) -> Option<ObbHit> {
+    if !center.iter().all(|v| v.is_finite())
+        || !half_extents.iter().all(|v| v.is_finite() && *v > 0.0)
+        || !local_rot.is_finite()
+    {
+        return None;
+    }
+
+    let mat = bone_rel_mat
+        * Mat4::from_translation(Vec3::from_array(center))
+        * Mat4::from_quat(local_rot);
+    if !mat.is_finite() || mat.determinant().abs() < 1e-12 {
+        return None;
+    }
+
+    let inv = mat.inverse();
+    let o_local = inv.transform_point3(ray_origin_rel);
+    let d_local = inv.transform_vector3(ray_dir);
+
+    let mut t_enter = f32::NEG_INFINITY;
+    let mut t_exit = f32::INFINITY;
+    let mut hit_axis: Option<(usize, f32)> = None;
+
+    for (axis, &h) in half_extents.iter().enumerate() {
+        let d = d_local[axis];
+        let o = o_local[axis];
+        if d.abs() < 1e-8 {
+            if o < -h || o > h {
+                return None;
+            }
+            continue;
+        }
+        let inv_d = 1.0 / d;
+        let t1 = (-h - o) * inv_d;
+        let t2 = (h - o) * inv_d;
+        let (t_min_i, sign_i, t_max_i) = if t1 <= t2 {
+            (t1, -1.0_f32, t2)
+        } else {
+            (t2, 1.0_f32, t1)
+        };
+        if t_min_i > t_enter {
+            t_enter = t_min_i;
+            hit_axis = Some((axis, sign_i));
+        }
+        t_exit = t_exit.min(t_max_i);
+        if t_enter > t_exit {
+            return None;
+        }
+    }
+
+    if t_exit <= 1e-5 || t_enter < min_t_enter {
+        return None;
+    }
+
+    let n_local = match hit_axis {
+        Some((0, s)) => Vec3::new(s, 0.0, 0.0),
+        Some((1, s)) => Vec3::new(0.0, s, 0.0),
+        Some((_, s)) => Vec3::new(0.0, 0.0, s),
+        None => return None,
+    };
+    let n_world = mat.transform_vector3(n_local).normalize_or_zero();
+    if !n_world.is_finite() || n_world.length_squared() < 1e-6 {
+        return None;
+    }
+
+    let t_enter_clamped = t_enter.max(0.0);
+    let t_exit_clamped = t_exit.max(t_enter_clamped);
+    Some(ObbHit {
+        t_enter: t_enter_clamped,
+        t_exit: t_exit_clamped,
+        normal_world: n_world,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_geo_bone(
+    idx: usize,
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    t_yaw: f32,
+    t_pitch: f32,
+    r_yaw: f32,
+    r_pitch: f32,
+    visiting: &mut [bool],
+    cache: &mut [Option<Mat4>],
+) -> Option<Mat4> {
+    if let Some(cached) = cache.get(idx).copied().flatten() {
+        return Some(cached);
+    }
+    if visiting.get(idx).copied().unwrap_or(true) {
+        return None;
+    }
+    let bone = geo.bones.get(idx)?;
+
+    if let Some(slot) = visiting.get_mut(idx) {
+        *slot = true;
+    }
+
+    let parent_mat = match bone.parent.as_deref() {
+        Some(parent_name) => {
+            let parent_idx = geo.bone_index(parent_name)?;
+            resolve_geo_bone(
+                parent_idx, geo, spec, t_yaw, t_pitch, r_yaw, r_pitch, visiting, cache,
+            )?
+        }
+        None => Mat4::IDENTITY,
+    };
+
+    if let Some(slot) = visiting.get_mut(idx) {
+        *slot = false;
+    }
+
+    let mut q_live = Quat::IDENTITY;
+    if bone.name == spec.turret.yaw_bone {
+        // World +yaw (CCW, -Z -> -X) mirrors to -yaw in `.geo.json` space.
+        q_live *= Quat::from_rotation_y(-t_yaw);
+    }
+    if bone.name == spec.turret.pitch_bone {
+        q_live *= Quat::from_rotation_x(t_pitch);
+    }
+    if spec.turret.rcws_yaw_bone.as_deref() == Some(bone.name.as_str()) {
+        q_live *= Quat::from_rotation_y(-r_yaw);
+    }
+    if spec.turret.rcws_pitch_bone.as_deref() == Some(bone.name.as_str()) {
+        q_live *= Quat::from_rotation_x(r_pitch);
+    }
+
+    let pivot = Vec3::from_array(bone.pivot);
+    let rot = q_live * bone.rotation_quat();
+    let local =
+        Mat4::from_translation(pivot) * Mat4::from_quat(rot) * Mat4::from_translation(-pivot);
+    let mat = parent_mat * local;
+
+    if let Some(slot) = cache.get_mut(idx) {
+        *slot = Some(mat);
+    }
+    Some(mat)
+}
+
+fn finite_or(val: f32, fallback: f32) -> f32 {
+    if val.is_finite() { val } else { fallback }
+}
