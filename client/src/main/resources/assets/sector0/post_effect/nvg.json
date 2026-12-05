@@ -1,0 +1,57 @@
+{
+	"targets": {
+		"swap": {}
+	},
+	"passes": [
+		{
+			"vertex_shader": "minecraft:core/screentriangle",
+			"fragment_shader": "minecraft:post/color_convolve",
+			"inputs": [
+				{
+					"sampler_name": "In",
+					"target": "minecraft:main"
+				}
+			],
+			"output": "swap",
+			"uniforms": {
+				"ColorConfig": [
+					{
+						"name": "RedMatrix",
+						"type": "vec3",
+						"value": [ 0.05, 0.14, 0.03 ]
+					},
+					{
+						"name": "GreenMatrix",
+						"type": "vec3",
+						"value": [ 0.30, 0.78, 0.16 ]
+					},
+					{
+						"name": "BlueMatrix",
+						"type": "vec3",
+						"value": [ 0.04, 0.12, 0.04 ]
+					}
+				]
+			}
+		},
+		{
+			"vertex_shader": "minecraft:core/screentriangle",
+			"fragment_shader": "minecraft:post/blit",
+			"inputs": [
+				{
+					"sampler_name": "In",
+					"target": "swap"
+				}
+			],
+			"output": "minecraft:main",
+			"uniforms": {
+				"BlitConfig": [
+					{
+						"name": "ColorModulate",
+						"type": "vec4",
+						"value": [ 1.0, 1.0, 1.0, 1.0 ]
+					}
+				]
+			}
+		}
+	]
+}

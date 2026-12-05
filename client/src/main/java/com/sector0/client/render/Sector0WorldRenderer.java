@@ -84,6 +84,79 @@ public final class Sector0WorldRenderer {
 		}
 	}
 
+	public record InterpolatedVehiclePose(
+		double x,
+		double y,
+		double z,
+		Quaternionf chassisRot,
+		float[] leftOffsets,
+		float[] rightOffsets,
+		float leftTrackDist,
+		float rightTrackDist,
+		Map<String, Matrix4f> hullBones
+	) {
+		public double[] toWorldPoint(String boneName, float[] geoPos, float fallbackYOffsetM) {
+			Vector3f local = new Vector3f(0.0f, fallbackYOffsetM, 0.0f);
+			Matrix4f bone = boneName == null ? null : hullBones.get(boneName);
+			if (bone != null && geoPos != null && geoPos.length == 3) {
+				bone.transformPosition(local.set(geoPos));
+			}
+			Vector3f worldOff = chassisRot.transform(local, new Vector3f());
+			return new double[] {x + worldOff.x, y + worldOff.y, z + worldOff.z};
+		}
+
+		public float[] toWorldDirection(String boneName, float[] geoDir) {
+			Vector3f localDir = new Vector3f(0.0f, 0.0f, -1.0f);
+			Matrix4f bone = boneName == null ? null : hullBones.get(boneName);
+			if (bone != null && geoDir != null && geoDir.length == 3) {
+				bone.transformDirection(localDir.set(geoDir));
+			}
+			Vector3f worldDir = chassisRot.transform(localDir, new Vector3f());
+			if (worldDir.lengthSquared() > 1e-8f) {
+				worldDir.normalize();
+			} else {
+				worldDir.set(0.0f, 0.0f, -1.0f);
+			}
+			return new float[] {worldDir.x, worldDir.y, worldDir.z};
+		}
+	}
+
+	public static InterpolatedVehiclePose interpolatePose(
+		VehicleClientEntity entity,
+		VehicleAssets va,
+		long nowMs
+	) {
+		VehicleState prev = entity.prevState();
+		VehicleState curr = entity.currState();
+		float alpha = InterpolationMath.snapshotAlpha(entity.prevStateTimeMs(), entity.currStateTimeMs(), nowMs);
+
+		double vx = InterpolationMath.lerp(prev.pos()[0], curr.pos()[0], alpha);
+		double vy = InterpolationMath.lerp(prev.pos()[1], curr.pos()[1], alpha);
+		double vz = InterpolationMath.lerp(prev.pos()[2], curr.pos()[2], alpha);
+
+		Quaternionf chassisRot = InterpolationMath.chassisRotationYXZ(prev.yawRad(), prev.pitchRad(), prev.rollRad())
+			.slerp(InterpolationMath.chassisRotationYXZ(curr.yawRad(), curr.pitchRad(), curr.rollRad()), alpha);
+
+		float turretYaw = InterpolationMath.lerpAngleRad(prev.turretYawRad(), curr.turretYawRad(), alpha);
+		float turretPitch = InterpolationMath.lerpAngleRad(prev.turretPitchRad(), curr.turretPitchRad(), alpha);
+		float rcwsYaw = InterpolationMath.lerpAngleRad(prev.rcwsYawRad(), curr.rcwsYawRad(), alpha);
+		float rcwsPitch = InterpolationMath.lerpAngleRad(prev.rcwsPitchRad(), curr.rcwsPitchRad(), alpha);
+
+		float[] leftOffsets = lerpFloatArray(prev.leftWheelOffsets(), curr.leftWheelOffsets(), alpha);
+		float[] rightOffsets = lerpFloatArray(prev.rightWheelOffsets(), curr.rightWheelOffsets(), alpha);
+		float leftTrackDist = InterpolationMath.lerp(prev.leftTrackDistance(), curr.leftTrackDistance(), alpha);
+		float rightTrackDist = InterpolationMath.lerp(prev.rightTrackDistance(), curr.rightTrackDistance(), alpha);
+
+		RigPose rigPose = new RigPose(
+			turretYaw, turretPitch, rcwsYaw, rcwsPitch,
+			leftOffsets, rightOffsets, leftTrackDist, rightTrackDist, entity.isTurretDetached()
+		);
+		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(va.geo(), va.spec(), rigPose);
+		return new InterpolatedVehiclePose(
+			vx, vy, vz, chassisRot, leftOffsets, rightOffsets, leftTrackDist, rightTrackDist, hullBones
+		);
+	}
+
 	private Sector0WorldRenderer() {
 	}
 
@@ -124,33 +197,15 @@ public final class Sector0WorldRenderer {
 			VehicleState prev = entity.prevState();
 			VehicleState curr = entity.currState();
 			float alpha = InterpolationMath.snapshotAlpha(entity.prevStateTimeMs(), entity.currStateTimeMs(), nowMs);
+			InterpolatedVehiclePose interp = interpolatePose(entity, va, nowMs);
+			double vx = interp.x();
+			double vy = interp.y();
+			double vz = interp.z();
+			Quaternionf chassisRot = interp.chassisRot();
+			Map<String, Matrix4f> hullBones = interp.hullBones();
 
-			double vx = InterpolationMath.lerp(prev.pos()[0], curr.pos()[0], alpha);
-			double vy = InterpolationMath.lerp(prev.pos()[1], curr.pos()[1], alpha);
-			double vz = InterpolationMath.lerp(prev.pos()[2], curr.pos()[2], alpha);
-
-			Quaternionf chassisRot = InterpolationMath.chassisRotationYXZ(prev.yawRad(), prev.pitchRad(), prev.rollRad())
-				.slerp(InterpolationMath.chassisRotationYXZ(curr.yawRad(), curr.pitchRad(), curr.rollRad()), alpha);
-
-			float turretYaw = InterpolationMath.lerpAngleRad(prev.turretYawRad(), curr.turretYawRad(), alpha);
-			float turretPitch = InterpolationMath.lerpAngleRad(prev.turretPitchRad(), curr.turretPitchRad(), alpha);
-			float rcwsYaw = InterpolationMath.lerpAngleRad(prev.rcwsYawRad(), curr.rcwsYawRad(), alpha);
-			float rcwsPitch = InterpolationMath.lerpAngleRad(prev.rcwsPitchRad(), curr.rcwsPitchRad(), alpha);
-
-			float[] leftOffsets = lerpFloatArray(prev.leftWheelOffsets(), curr.leftWheelOffsets(), alpha);
-			float[] rightOffsets = lerpFloatArray(prev.rightWheelOffsets(), curr.rightWheelOffsets(), alpha);
-			float leftTrackDist = InterpolationMath.lerp(prev.leftTrackDistance(), curr.leftTrackDistance(), alpha);
-			float rightTrackDist = InterpolationMath.lerp(prev.rightTrackDistance(), curr.rightTrackDistance(), alpha);
-
-			boolean turretDetached = entity.isTurretDetached();
-			RigPose rigPose = new RigPose(
-				turretYaw, turretPitch, rcwsYaw, rcwsPitch,
-				leftOffsets, rightOffsets, leftTrackDist, rightTrackDist, turretDetached
-			);
-
-			Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(va.geo(), va.spec(), rigPose);
-			List<TrackLinkPose> leftLinks = TrackSplineSolver.solve(va.spec().tracksLeft(), leftOffsets, leftTrackDist);
-			List<TrackLinkPose> rightLinks = TrackSplineSolver.solve(va.spec().tracksRight(), rightOffsets, rightTrackDist);
+			List<TrackLinkPose> leftLinks = TrackSplineSolver.solve(va.spec().tracksLeft(), interp.leftOffsets(), interp.leftTrackDist());
+			List<TrackLinkPose> rightLinks = TrackSplineSolver.solve(va.spec().tracksRight(), interp.rightOffsets(), interp.rightTrackDist());
 			int vehicleLight = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleWorldLight(level, vx, vy + 1.0, vz);
 			float unitsPerMeter = va.spec().unitsPerMeter();
 

@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 /**
  * Authoritative client-side presentation mirror populated from {@code sector0:v1} server messages.
@@ -258,6 +259,7 @@ public final class ClientWorldState {
 	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileImpact> pendingImpactEvents = new ArrayDeque<>();
 	private final List<Runnable> clearListeners = new ArrayList<>();
+	private final List<Consumer<ServerMessage>> applyListeners = new ArrayList<>();
 
 	private SeatBinding localSeat;
 	private ActiveXRayHit activeXRay;
@@ -305,6 +307,9 @@ public final class ClientWorldState {
 			}
 			case MedicalState m -> medicalByEntity.put(m.entityId(), m);
 			case CorpseRagdoll m -> pushBounded(pendingRagdolls, m, MAX_PENDING_EVENTS);
+		}
+		for (Consumer<ServerMessage> listener : applyListeners) {
+			listener.accept(msg);
 		}
 	}
 
@@ -363,6 +368,10 @@ public final class ClientWorldState {
 
 	public void addClearListener(Runnable listener) {
 		clearListeners.add(Objects.requireNonNull(listener, "listener"));
+	}
+
+	public void addApplyListener(Consumer<ServerMessage> listener) {
+		applyListeners.add(Objects.requireNonNull(listener, "listener"));
 	}
 
 	public Optional<VehicleClientEntity> vehicle(int id) {

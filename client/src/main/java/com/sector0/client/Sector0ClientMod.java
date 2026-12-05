@@ -1,5 +1,9 @@
 package com.sector0.client;
 
+import com.sector0.client.hud.Sector0HudRenderer;
+import com.sector0.client.input.OpticsState;
+import com.sector0.client.input.Sector0Keybinds;
+import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.render.Sector0WorldRenderer;
@@ -15,6 +19,13 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 	private static final ClientWorldState WORLD_STATE = new ClientWorldState();
 	private static final VehicleAssetRegistry ASSET_REGISTRY = new VehicleAssetRegistry();
+	private static final OpticsState OPTICS_STATE = new OpticsState();
+	private static final VehicleInputController INPUT_CONTROLLER = new VehicleInputController(
+		WORLD_STATE,
+		ASSET_REGISTRY,
+		OPTICS_STATE,
+		Sector0Network::send
+	);
 
 	public static ClientWorldState worldState() {
 		return WORLD_STATE;
@@ -24,11 +35,25 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return ASSET_REGISTRY;
 	}
 
+	public static OpticsState opticsState() {
+		return OPTICS_STATE;
+	}
+
+	public static VehicleInputController inputController() {
+		return INPUT_CONTROLLER;
+	}
+
 	@Override
 	public void onInitializeClient() {
 		Sector0Network.register(WORLD_STATE);
 		Sector0WorldRenderer.register(WORLD_STATE, ASSET_REGISTRY);
+		Sector0WorldRenderer.setFlirActiveSupplier(OPTICS_STATE::isFlirActive);
+		Sector0Keybinds.register(WORLD_STATE, ASSET_REGISTRY, INPUT_CONTROLLER);
+		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
+			if (client.player != null) {
+				INPUT_CONTROLLER.setLocalPlayerEntityId(client.player.getId());
+			}
 			if (client.level != null && !client.isPaused()) {
 				WORLD_STATE.tick(0.05f, new LevelSolidBlockQuery(client.level));
 			}
