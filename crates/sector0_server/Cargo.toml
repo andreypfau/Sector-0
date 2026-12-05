@@ -1,0 +1,71 @@
+[package]
+name = "sector0_server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy_app.workspace = true
+bevy_ecs.workspace = true
+bevy_log.workspace = true
+bevy_math.workspace = true
+bevy_time.workspace = true
+bytes.workspace = true
+glam.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+sector0_data.workspace = true
+sector0_protocol.workspace = true
+sector0_vehicle_physics.workspace = true
+sector0_ballistics.workspace = true
+sector0_medical.workspace = true
+sector0_destruct.workspace = true
+mcrs_command.workspace = true
+mcrs_minecraft_server.workspace = true
+mcrs_minecraft_engine_shared.workspace = true
+mcrs_minecraft_engine_world.workspace = true
+mcrs_minecraft_engine_player.workspace = true
+mcrs_minecraft_engine_server.workspace = true
+mcrs_minecraft_engine_block.workspace = true
+mcrs_minecraft_network.workspace = true
+mcrs_minecraft_protocol.workspace = true
+mcrs_minecraft_protocol_game.workspace = true
+mcrs_minecraft_command.workspace = true
+mcrs_minecraft_command_argument.workspace = true
+mcrs_minecraft_command_engine.workspace = true
+mcrs_minecraft_command_vanilla.workspace = true
+mcrs_minecraft_vanilla_light.workspace = true
+mcrs_minecraft_vanilla_worldgen.workspace = true
+mcrs_minecraft_server_settings.workspace = true
+mcrs_minecraft_console.workspace = true
+mcrs_minecraft_lang.workspace = true
+mcrs_minecraft_client_jar.workspace = true
+mcrs_minecraft_block.workspace = true
+mcrs_minecraft_core.workspace = true
+mcrs_minecraft_dimension.workspace = true
+mcrs_minecraft_game_mode.workspace = true
+mcrs_minecraft_keys.workspace = true
+mcrs_minecraft_pose.workspace = true
+mcrs_minecraft_resource.workspace = true
+mcrs_minecraft_simulation.workspace = true
+mcrs_minecraft_text.workspace = true
+mcrs_minecraft_volume.workspace = true
+mcrs_minecraft_wire.workspace = true
+mcrs_voxel.workspace = true
+
+[dev-dependencies]
+bevy_asset.workspace = true
+bevy_state.workspace = true
+mcrs_minecraft_assets.workspace = true
+mcrs_minecraft_chunk.workspace = true
+mcrs_minecraft_datapack.workspace = true
+mcrs_minecraft_dimension_environment.workspace = true
+mcrs_minecraft_engine.workspace = true
+mcrs_minecraft_engine_edge.workspace = true
+mcrs_minecraft_engine_host = { workspace = true, features = ["world-access"] }
+mcrs_minecraft_engine_registries.workspace = true
+mcrs_minecraft_entity_key.workspace = true
+mcrs_minecraft_heightmap.workspace = true
+mcrs_minecraft_item.workspace = true
+mcrs_minecraft_registries.workspace = true
+serde_json.workspace = true

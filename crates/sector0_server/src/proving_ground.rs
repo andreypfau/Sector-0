@@ -1,0 +1,166 @@
+use std::f32::consts::FRAC_PI_2;
+use std::ops::RangeInclusive;
+
+use bevy_app::{App, FixedUpdate, Plugin};
+use bevy_ecs::entity::Entity;
+use bevy_ecs::message::MessageWriter;
+use bevy_ecs::prelude::{
+    Commands, IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With,
+};
+use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
+use mcrs_minecraft_engine_world::tick::TickSet;
+use mcrs_minecraft_engine_world::world::dimension::Dimension;
+use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+use mcrs_minecraft_simulation::BlockUpdateFlags;
+use mcrs_voxel::{BlockPos, SectionPos};
+
+use crate::add_dimension_scoped_plugin;
+use crate::vehicle_plugin::{NextIds, VehicleCatalog, VehicleIndex, spawn_vehicle};
+
+pub const PLAYER_ABRAMS_SPAWN: [f64; 3] = [0.0, 64.0, 8.0];
+pub const TARGET_ABRAMS_SPAWN: [f64; 3] = [0.0, 64.0, -40.0];
+
+pub const FENCE_X_RANGE: RangeInclusive<i32> = -20..=-10;
+pub const FENCE_Y: i32 = 64;
+pub const FENCE_Z: i32 = -8;
+
+pub const BRICK_WALL_X_RANGE: RangeInclusive<i32> = 10..=20;
+pub const BRICK_WALL_Y_RANGE: RangeInclusive<i32> = 64..=66;
+pub const BRICK_WALL_Z: i32 = -16;
+
+#[derive(Resource, Default, Debug, Clone)]
+pub struct ProvingGroundState {
+    pub initialized: bool,
+    pub player_vehicle_id: Option<u32>,
+    pub target_vehicle_id: Option<u32>,
+}
+
+#[derive(Clone, Default)]
+pub struct Sector0ProvingGroundPlugin;
+
+impl Plugin for Sector0ProvingGroundPlugin {
+    fn build(&self, app: &mut App) {
+        add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
+            sub_app.init_resource::<ProvingGroundState>();
+            sub_app.add_systems(
+                FixedUpdate,
+                initialize_proving_ground.in_set(TickSet::Simulate),
+            );
+        });
+    }
+}
+
+pub fn proving_ground_structure_blocks() -> Vec<([i32; 3], &'static str)> {
+    let mut ops = Vec::new();
+
+    // West lane: staggered 7-wheel suspension bumps + 2-block climbable ramp + oak fence line
+    for z in [-6, -9, -12, -15] {
+        let start_x = if z % 2 == 0 { -18 } else { -15 };
+        for x in start_x..=(start_x + 4) {
+            ops.push(([x, 64, z], "minecraft:stone"));
+        }
+    }
+    for (dz, top_y) in [(0..=2, 64), (3..=5, 65)] {
+        for z_off in dz {
+            let z = -22 - z_off;
+            for x in -18..=-12 {
+                for y in 64..=top_y {
+                    ops.push(([x, y, z], "minecraft:dirt"));
+                }
+            }
+        }
+    }
+    for x in FENCE_X_RANGE {
+        ops.push(([x, FENCE_Y, FENCE_Z], "minecraft:oak_fence"));
+    }
+
+    // East lane: destructible brick wall + reinforced iron bunker backstop
+    for x in BRICK_WALL_X_RANGE {
+        for y in BRICK_WALL_Y_RANGE {
+            ops.push(([x, y, BRICK_WALL_Z], "minecraft:bricks"));
+        }
+        for y in 64..=66 {
+            ops.push(([x, y, BRICK_WALL_Z - 8], "minecraft:iron_block"));
+        }
+    }
+
+    ops
+}
+
+#[allow(clippy::too_many_arguments)]
+fn initialize_proving_ground(
+    dimension: Single<Entity, With<Dimension>>,
+    mut state: ResMut<ProvingGroundState>,
+    sections: Query<&SectionIndex>,
+    blocks: Option<Res<Blocks>>,
+    catalog: Res<VehicleCatalog>,
+    mut next_ids: ResMut<NextIds>,
+    mut index: ResMut<VehicleIndex>,
+    mut sets: MessageWriter<BlockSetRequest>,
+    mut commands: Commands,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    if state.initialized {
+        return;
+    }
+    let Some(blocks) = blocks.as_deref() else {
+        return;
+    };
+    let Ok(sec_idx) = sections.get(*dimension) else {
+        return;
+    };
+
+    // Wait until proving-ground spawn, lanes, and target sections are loaded.
+    let needed = [
+        SectionPos::new(0, 4, 0),
+        SectionPos::new(0, 4, -3),
+        SectionPos::new(1, 4, -1),
+        SectionPos::new(-2, 4, -1),
+    ];
+    if !needed.iter().all(|sp| sec_idx.blocks(*sp).is_some()) {
+        return;
+    }
+
+    for (pos, block_name) in proving_ground_structure_blocks() {
+        let Some(block_state) = blocks
+            .0
+            .default_state(block_name)
+            .or_else(|| blocks.0.default_state("minecraft:stone"))
+        else {
+            continue;
+        };
+        sets.write(BlockSetRequest {
+            dimension: *dimension,
+            pos: BlockPos::new(pos[0], pos[1], pos[2]),
+            new_state: block_state,
+            flags: BlockUpdateFlags::CLIENTS,
+            recursion_left: 0,
+        });
+    }
+
+    state.player_vehicle_id = spawn_vehicle(
+        &mut commands,
+        &catalog,
+        &mut next_ids,
+        &mut index,
+        &mut packets,
+        *dimension,
+        "m1a2_sepv3_abrams",
+        glam::DVec3::from_array(PLAYER_ABRAMS_SPAWN),
+        0.0,
+    );
+    state.target_vehicle_id = spawn_vehicle(
+        &mut commands,
+        &catalog,
+        &mut next_ids,
+        &mut index,
+        &mut packets,
+        *dimension,
+        "m1a2_sepv3_abrams",
+        glam::DVec3::from_array(TARGET_ABRAMS_SPAWN),
+        FRAC_PI_2,
+    );
+    state.initialized = true;
+}
