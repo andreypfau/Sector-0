@@ -13,21 +13,24 @@ use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_voxel::{BlockPos, SectionPos};
 
 use crate::add_dimension_scoped_plugin;
+use crate::broadcast_dim;
 use crate::vehicle_plugin::{NextIds, VehicleCatalog, VehicleIndex, spawn_vehicle};
 
-pub const PLAYER_ABRAMS_SPAWN: [f64; 3] = [0.0, 64.0, 8.0];
-pub const TARGET_ABRAMS_SPAWN: [f64; 3] = [0.0, 64.0, -40.0];
+pub const GROUND_SURFACE_Y: i32 = -60;
+pub const PLAYER_ABRAMS_SPAWN: [f64; 3] = [0.0, -60.0, 8.0];
+pub const TARGET_ABRAMS_SPAWN: [f64; 3] = [0.0, -60.0, -40.0];
 
 pub const FENCE_X_RANGE: RangeInclusive<i32> = -20..=-10;
-pub const FENCE_Y: i32 = 64;
+pub const FENCE_Y: i32 = GROUND_SURFACE_Y;
 pub const FENCE_Z: i32 = -8;
 
 pub const BRICK_WALL_X_RANGE: RangeInclusive<i32> = 10..=20;
-pub const BRICK_WALL_Y_RANGE: RangeInclusive<i32> = 64..=66;
+pub const BRICK_WALL_Y_RANGE: RangeInclusive<i32> = GROUND_SURFACE_Y..=(GROUND_SURFACE_Y + 2);
 pub const BRICK_WALL_Z: i32 = -16;
 
 #[derive(Resource, Default, Debug, Clone)]
@@ -59,14 +62,14 @@ pub fn proving_ground_structure_blocks() -> Vec<([i32; 3], &'static str)> {
     for z in [-6, -9, -12, -15] {
         let start_x = if z % 2 == 0 { -18 } else { -15 };
         for x in start_x..=(start_x + 4) {
-            ops.push(([x, 64, z], "minecraft:stone"));
+            ops.push(([x, GROUND_SURFACE_Y, z], "minecraft:stone"));
         }
     }
-    for (dz, top_y) in [(0..=2, 64), (3..=5, 65)] {
+    for (dz, top_y) in [(0..=2, GROUND_SURFACE_Y), (3..=5, GROUND_SURFACE_Y + 1)] {
         for z_off in dz {
             let z = -22 - z_off;
             for x in -18..=-12 {
-                for y in 64..=top_y {
+                for y in GROUND_SURFACE_Y..=top_y {
                     ops.push(([x, y, z], "minecraft:dirt"));
                 }
             }
@@ -81,7 +84,7 @@ pub fn proving_ground_structure_blocks() -> Vec<([i32; 3], &'static str)> {
         for y in BRICK_WALL_Y_RANGE {
             ops.push(([x, y, BRICK_WALL_Z], "minecraft:bricks"));
         }
-        for y in 64..=66 {
+        for y in GROUND_SURFACE_Y..=(GROUND_SURFACE_Y + 2) {
             ops.push(([x, y, BRICK_WALL_Z - 8], "minecraft:iron_block"));
         }
     }
@@ -92,6 +95,7 @@ pub fn proving_ground_structure_blocks() -> Vec<([i32; 3], &'static str)> {
 #[allow(clippy::too_many_arguments)]
 fn initialize_proving_ground(
     dimension: Single<Entity, With<Dimension>>,
+    label: Option<Res<DimensionLabel>>,
     mut state: ResMut<ProvingGroundState>,
     sections: Query<&SectionIndex>,
     blocks: Option<Res<Blocks>>,
@@ -112,12 +116,13 @@ fn initialize_proving_ground(
         return;
     };
 
-    // Wait until proving-ground spawn, lanes, and target sections are loaded.
+    // Wait until proving-ground spawn, lanes, and target sections (y = -60 in section_y = -4) are loaded.
+    let section_y = GROUND_SURFACE_Y >> 4;
     let needed = [
-        SectionPos::new(0, 4, 0),
-        SectionPos::new(0, 4, -3),
-        SectionPos::new(1, 4, -1),
-        SectionPos::new(-2, 4, -1),
+        SectionPos::new(0, section_y, 0),
+        SectionPos::new(0, section_y, -3),
+        SectionPos::new(1, section_y, -1),
+        SectionPos::new(-2, section_y, -1),
     ];
     if !needed.iter().all(|sp| sec_idx.blocks(*sp).is_some()) {
         return;
@@ -140,13 +145,14 @@ fn initialize_proving_ground(
         });
     }
 
+    let host_dim = broadcast_dim(*dimension, label.as_deref());
     state.player_vehicle_id = spawn_vehicle(
         &mut commands,
         &catalog,
         &mut next_ids,
         &mut index,
         &mut packets,
-        *dimension,
+        host_dim,
         "m1a2_sepv3_abrams",
         glam::DVec3::from_array(PLAYER_ABRAMS_SPAWN),
         0.0,
@@ -157,7 +163,7 @@ fn initialize_proving_ground(
         &mut next_ids,
         &mut index,
         &mut packets,
-        *dimension,
+        host_dim,
         "m1a2_sepv3_abrams",
         glam::DVec3::from_array(TARGET_ABRAMS_SPAWN),
         FRAC_PI_2,

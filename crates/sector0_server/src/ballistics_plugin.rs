@@ -10,6 +10,7 @@ use mcrs_minecraft_engine_world::session::PlayerSession;
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
+use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use sector0_ballistics::{
     BoneWorldTransforms, ProjectileState, resolve_vehicle_hit, step_projectile, trace_armor_layers,
 };
@@ -21,11 +22,11 @@ use sector0_protocol::messages::{
 };
 use sector0_vehicle_physics::spawn_detached_turret;
 
-use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{ExplosionRequest, TickBrokenBlocks, raycast_voxels};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::vehicle_plugin::{NextIds, Vehicle, VehicleCatalog, VehicleOccupant};
+use crate::{add_dimension_scoped_plugin, broadcast_dim};
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 
@@ -74,11 +75,13 @@ impl Plugin for Sector0BallisticsPlugin {
 
 fn spawn_projectiles(
     dimension: Single<Entity, With<Dimension>>,
+    label: Option<Res<DimensionLabel>>,
     mut reader: MessageReader<SpawnProjectileRequest>,
     mut next_ids: ResMut<NextIds>,
     mut active: ResMut<ActiveProjectiles>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
+    let host_dim = broadcast_dim(*dimension, label.as_deref());
     for req in reader.read() {
         let state = ProjectileState::from_shell(req.origin, req.dir, &req.shell);
         if !state.alive {
@@ -104,7 +107,7 @@ fn spawn_projectiles(
         });
         broadcast_sector0(
             &mut packets,
-            *dimension,
+            host_dim,
             &ServerMessage::ProjectileSpawn(spawn_msg),
         );
     }
@@ -205,6 +208,7 @@ type UnseatedPlayerQuery<'w, 's> = Query<
 #[allow(clippy::too_many_arguments)]
 pub fn step_projectiles(
     dimension: Single<Entity, With<Dimension>>,
+    label: Option<Res<DimensionLabel>>,
     catalog: Res<VehicleCatalog>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
@@ -219,6 +223,7 @@ pub fn step_projectiles(
 ) {
     let dt = FIXED_TICK_DT_S;
     let view = world.get(*dimension);
+    let host_dim = broadcast_dim(*dimension, label.as_deref());
 
     for proj in &mut active.0 {
         if !proj.state.alive {
@@ -331,7 +336,7 @@ pub fn step_projectiles(
                     outcome.xray.target_vehicle_id = target.id;
                     broadcast_sector0(
                         &mut packets,
-                        *dimension,
+                        host_dim,
                         &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
                             projectile_id: proj.id,
                             pos: entry_world.to_array(),
@@ -349,19 +354,13 @@ pub fn step_projectiles(
                     } else {
                         broadcast_sector0(
                             &mut packets,
-                            *dimension,
+                            host_dim,
                             &ServerMessage::XRayHit(outcome.xray),
                         );
                     }
 
                     if outcome.detach_turret {
-                        detach_vehicle_turret(
-                            &mut target,
-                            &catalog,
-                            &mut packets,
-                            *dimension,
-                            seed,
-                        );
+                        detach_vehicle_turret(&mut target, &catalog, &mut packets, host_dim, seed);
                     }
 
                     if outcome.knocked_out_now || outcome.crew_blast_damage > 0.0 {
@@ -427,7 +426,7 @@ pub fn step_projectiles(
                 });
                 broadcast_sector0(
                     &mut packets,
-                    *dimension,
+                    host_dim,
                     &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
                         projectile_id: proj.id,
                         pos: hit_pos.to_array(),
@@ -451,7 +450,7 @@ pub fn step_projectiles(
             };
             broadcast_sector0(
                 &mut packets,
-                *dimension,
+                host_dim,
                 &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
                     projectile_id: proj.id,
                     pos: vhit.pos.to_array(),

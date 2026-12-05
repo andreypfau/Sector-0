@@ -18,13 +18,15 @@ use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::session::Owner;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
+use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use mcrs_minecraft_text::{IntoText, Text};
 use sector0_ballistics::VehicleDamageState;
 use sector0_medical::{BodyZone, PlayerMedicalState};
-use sector0_protocol::messages::ServerMessage;
+use sector0_protocol::messages::{ImpactKind, ModuleDamageDelta, ServerMessage, XRayHitMsg};
 use sector0_vehicle_physics::{BarrelHeatState, TurretState};
 
 use crate::ballistics_plugin::detach_vehicle_turret;
+use crate::broadcast_dim;
 
 use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks, restore_sector_blocks};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent, build_medical_state_msg};
@@ -113,6 +115,7 @@ type S0PlayerQuery<'w, 's> = Query<
 #[derive(SystemParam)]
 struct S0World<'w, 's> {
     dimension: Single<'w, 's, Entity, With<Dimension>>,
+    label: Option<Res<'w, DimensionLabel>>,
     catalog: Res<'w, VehicleCatalog>,
     next_ids: ResMut<'w, NextIds>,
     index: ResMut<'w, VehicleIndex>,
@@ -158,6 +161,7 @@ fn run_s0_command(
 ) -> CommandResult {
     let caller_session = call.invocation.source.player;
     let dimension = *world.dimension;
+    let host_dim = broadcast_dim(dimension, world.label.as_deref());
 
     match call.branch {
         S0Branch::Spawn => {
@@ -180,7 +184,7 @@ fn run_s0_command(
                 &mut world.next_ids,
                 &mut world.index,
                 &mut world.packets,
-                dimension,
+                host_dim,
                 "m1a2_sepv3_abrams",
                 spawn_pos,
                 0.0,
@@ -208,7 +212,7 @@ fn run_s0_command(
                 world.index.0.remove(&old_id);
                 broadcast_sector0(
                     &mut world.packets,
-                    dimension,
+                    host_dim,
                     &ServerMessage::VehicleDespawn(old_id),
                 );
             }
@@ -218,7 +222,7 @@ fn run_s0_command(
                 &mut world.next_ids,
                 &mut world.index,
                 &mut world.packets,
-                dimension,
+                host_dim,
                 "m1a2_sepv3_abrams",
                 glam::DVec3::from_array(TARGET_ABRAMS_SPAWN),
                 FRAC_PI_2,
@@ -349,7 +353,11 @@ fn run_s0_command(
             if m.hp <= 0.0 {
                 m.destroyed = true;
             }
-            if target_name.eq_ignore_ascii_case("hull_ammo") && m.destroyed {
+            let mod_id = m.id.clone();
+            let mod_hp = m.hp;
+            let mod_max_hp = m.max_hp;
+            let mod_destroyed = m.destroyed;
+            if target_name.eq_ignore_ascii_case("hull_ammo") && mod_destroyed {
                 v.damage.hull_ammo_count = 0;
                 v.damage.knocked_out = true;
                 if !v.damage.turret_detached {
@@ -359,9 +367,56 @@ fn run_s0_command(
                         &mut v,
                         &world.catalog,
                         &mut world.packets,
-                        dimension,
+                        host_dim,
                         vid,
                     );
+                }
+                let entry_local = world
+                    .catalog
+                    .get(&v.spec_id)
+                    .and_then(|spec| {
+                        spec.find_module(&mod_id).map(|def| {
+                            let inv_u = 1.0 / spec.units_per_meter.max(1.0);
+                            [
+                                -def.center[0] * inv_u,
+                                def.center[1] * inv_u,
+                                def.center[2] * inv_u,
+                            ]
+                        })
+                    })
+                    .unwrap_or([0.0, 0.875, 0.75]);
+                broadcast_sector0(
+                    &mut world.packets,
+                    host_dim,
+                    &ServerMessage::XRayHit(XRayHitMsg {
+                        target_vehicle_id: v.id,
+                        target_spec_id: v.spec_id.clone(),
+                        shell_id: "s0_hit".into(),
+                        impact_kind: ImpactKind::TurretToss,
+                        target_turret_yaw_rad: v.turret.yaw_rad,
+                        target_turret_pitch_rad: v.turret.pitch_rad,
+                        entry_point: entry_local,
+                        path_points: vec![entry_local],
+                        spall_rays: Vec::new(),
+                        module_deltas: vec![ModuleDamageDelta {
+                            id: mod_id,
+                            new_hp: mod_hp,
+                            max_hp: mod_max_hp,
+                            destroyed: true,
+                        }],
+                        effective_armor_mm: 0.0,
+                        penetration_mm: 0.0,
+                        target_knocked_out: true,
+                    }),
+                );
+                for &p_entity in v.seats.values() {
+                    world.med_damage.write(PlayerMedicalDamageEvent {
+                        player: p_entity,
+                        zone: BodyZone::Thorax,
+                        damage: 450.0,
+                        is_explosive: true,
+                        impulse: [0.0, 5.0, 0.0],
+                    });
                 }
             }
             output.success(
@@ -382,7 +437,7 @@ fn run_s0_command(
                     let net_id = player_network_id(owner.0) as u32;
                     broadcast_sector0(
                         &mut world.packets,
-                        dimension,
+                        host_dim,
                         &ServerMessage::MedicalState(build_medical_state_msg(net_id, &med.0)),
                     );
                     target_veh = occ.map(|o| o.vehicle_entity);

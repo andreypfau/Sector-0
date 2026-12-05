@@ -20,6 +20,7 @@ use mcrs_minecraft_engine_world::session::Owner;
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
@@ -40,7 +41,6 @@ use sector0_vehicle_physics::{
     step_heat, step_rcws, step_turret,
 };
 
-use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::SpawnProjectileRequest;
 use crate::destruct_plugin::{
     SectorRestoreJournalRes, TickBrokenBlocks, apply_vehicle_ram, classify_block_strength,
@@ -48,6 +48,7 @@ use crate::destruct_plugin::{
 };
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
+use crate::{add_dimension_scoped_plugin, broadcast_dim};
 
 const ABRAMS_SPEC_FALLBACK: &str =
     include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json");
@@ -207,6 +208,31 @@ pub struct Vehicle {
 }
 
 impl Vehicle {
+    pub(crate) fn remove_occupant(&mut self, player: Entity, seat_id: &str) {
+        self.seats.remove(seat_id);
+        if self
+            .driver_control
+            .as_ref()
+            .is_some_and(|c| c.player == player)
+        {
+            self.driver_control = None;
+        }
+        if self
+            .gunner_control
+            .as_ref()
+            .is_some_and(|c| c.player == player)
+        {
+            self.gunner_control = None;
+        }
+        if self
+            .rcws_control
+            .as_ref()
+            .is_some_and(|c| c.player == player)
+        {
+            self.rcws_control = None;
+        }
+    }
+
     pub fn new(id: u32, spec: &VehicleSpec, pos: glam::DVec3, yaw_rad: f32) -> Self {
         let n_weapons = spec.weapons.len();
         let smoke_charges = spec.smoke_launchers.iter().map(|s| s.charges).sum();
@@ -480,31 +506,6 @@ fn default_aim_ahead(v: &Vehicle) -> glam::DVec3 {
     v.chassis.pos + fwd.as_dvec3() * 40.0 + glam::DVec3::Y * 1.5
 }
 
-fn remove_occupant_from_vehicle(vehicle: &mut Vehicle, player: Entity, seat_id: &str) {
-    vehicle.seats.remove(seat_id);
-    if vehicle
-        .driver_control
-        .as_ref()
-        .is_some_and(|c| c.player == player)
-    {
-        vehicle.driver_control = None;
-    }
-    if vehicle
-        .gunner_control
-        .as_ref()
-        .is_some_and(|c| c.player == player)
-    {
-        vehicle.gunner_control = None;
-    }
-    if vehicle
-        .rcws_control
-        .as_ref()
-        .is_some_and(|c| c.player == player)
-    {
-        vehicle.rcws_control = None;
-    }
-}
-
 fn assign_seat_control(vehicle: &mut Vehicle, player: Entity, role: SeatRole) {
     let aim = default_aim_ahead(vehicle);
     match role {
@@ -524,6 +525,7 @@ fn assign_seat_control(vehicle: &mut Vehicle, player: Entity, role: SeatRole) {
 #[allow(clippy::too_many_arguments)]
 fn process_vehicle_client_packets(
     dimension: Single<Entity, With<Dimension>>,
+    label: Option<Res<DimensionLabel>>,
     mut reader: MessageReader<Sector0ClientPacket>,
     catalog: Res<VehicleCatalog>,
     index: Res<VehicleIndex>,
@@ -537,6 +539,7 @@ fn process_vehicle_client_packets(
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
+    let host_dim = broadcast_dim(*dimension, label.as_deref());
     for pkt in reader.read() {
         match &pkt.message {
             sector0_protocol::ClientMessage::VehicleInput(msg) => {
@@ -619,6 +622,20 @@ fn process_vehicle_client_packets(
                             }
                         }
                     }
+                    for cloud in &smoke_clouds.0 {
+                        let oc = cloud.center - orig;
+                        let proj = oc.dot(dir);
+                        if proj < 0.0 {
+                            continue;
+                        }
+                        let closest = orig + dir * proj;
+                        let dist_sq = (closest - cloud.center).length_squared();
+                        let r_sq = f64::from(cloud.radius_m) * f64::from(cloud.radius_m);
+                        if dist_sq <= r_sq {
+                            let t_enter = (proj - (r_sq - dist_sq).sqrt()).max(0.0) as f32;
+                            best = best.min(t_enter);
+                        }
+                    }
                     if best.is_finite() {
                         hit_dist = Some(best);
                     }
@@ -648,9 +665,11 @@ fn process_vehicle_client_packets(
                         let d = mat
                             .transform_vector3(glam::Vec3::from_array(launcher.dir))
                             .normalize_or_zero();
-                        let center =
-                            glam::DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z))
-                                + d.as_dvec3() * 14.0;
+                        let center = glam::DVec3::new(
+                            f64::from(p.x) + f64::from(d.x) * 14.0,
+                            (f64::from(p.y) + f64::from(d.y) * 4.0).min(v.chassis.pos.y + 3.5),
+                            f64::from(p.z) + f64::from(d.z) * 14.0,
+                        );
                         let cloud_id = next_ids.alloc_smoke();
                         let msg = SmokeCloudMsg {
                             cloud_id,
@@ -670,11 +689,7 @@ fn process_vehicle_client_packets(
                             remaining_s: msg.duration_s,
                             blocks_thermal: true,
                         });
-                        broadcast_sector0(
-                            &mut packets,
-                            *dimension,
-                            &ServerMessage::SmokeCloud(msg),
-                        );
+                        broadcast_sector0(&mut packets, host_dim, &ServerMessage::SmokeCloud(msg));
                     }
                 }
             }
@@ -803,10 +818,11 @@ fn handle_seat_action(
                 let right = v.chassis.rotation() * glam::Vec3::X;
                 let hull_exit = v.chassis.pos + right.as_dvec3() * 3.0;
                 exit_pos = DVec3::new(hull_exit.x, v.chassis.pos.y, hull_exit.z);
-                remove_occupant_from_vehicle(&mut v, player, &old_seat);
+                v.remove_occupant(player, &old_seat);
             }
-            if let Ok((mut tf, _, _, _)) = players.get_mut(player) {
+            if let Ok((mut tf, mut tp_state, _, _)) = players.get_mut(player) {
                 tf.set_if_neq(tf.with_translation(exit_pos));
+                tp_state.sync(*tf);
             }
             commands.entity(player).remove::<VehicleOccupant>();
         }
@@ -867,7 +883,7 @@ fn handle_seat_action(
         let old_veh = occ.vehicle_entity;
         let old_seat = occ.seat_id.clone();
         if let Ok(mut old_v) = vehicles.get_mut(old_veh) {
-            remove_occupant_from_vehicle(&mut old_v, player, &old_seat);
+            old_v.remove_occupant(player, &old_seat);
         }
     }
 
@@ -979,6 +995,7 @@ fn collect_ram_swept_blocks(
 #[allow(clippy::too_many_arguments)]
 pub fn step_vehicles(
     dimension: Single<Entity, With<Dimension>>,
+    label: Option<Res<DimensionLabel>>,
     catalog: Res<VehicleCatalog>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
@@ -993,6 +1010,7 @@ pub fn step_vehicles(
     mut vehicles: Query<(Entity, &mut Vehicle)>,
 ) {
     let dt = FIXED_TICK_DT_S;
+    let host_dim = broadcast_dim(*dimension, label.as_deref());
     let (Some(blocks), Some(view)) = (blocks.as_deref(), world.get(*dimension)) else {
         return;
     };
@@ -1277,7 +1295,7 @@ pub fn step_vehicles(
         let state_msg = v.state_msg(spec);
         broadcast_sector0(
             &mut packets,
-            *dimension,
+            host_dim,
             &ServerMessage::VehicleState(state_msg),
         );
     }
@@ -1286,12 +1304,16 @@ pub fn step_vehicles(
 fn clamp_seated_players(
     catalog: Res<VehicleCatalog>,
     vehicles: Query<&Vehicle>,
-    mut seated: Query<(&VehicleOccupant, &mut Transform, &mut TeleportState), With<Player>>,
+    mut seated: Query<(Entity, &VehicleOccupant, &mut Transform, &mut TeleportState), With<Player>>,
 ) {
-    for (occ, mut tf, mut tp_state) in &mut seated {
+    for (player_entity, occ, mut tf, mut tp_state) in &mut seated {
         let Ok(v) = vehicles.get(occ.vehicle_entity) else {
             continue;
         };
+        // Skip players already removed from v.seats this tick (Exit/Downed) before Commands apply.
+        if v.seats.get(&occ.seat_id).copied() != Some(player_entity) {
+            continue;
+        }
         let (Some(spec), Some(geo)) = (catalog.get(&v.spec_id), catalog.geo(&v.spec_id)) else {
             continue;
         };

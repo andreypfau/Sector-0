@@ -114,7 +114,7 @@ fn serve() -> AppExit {
             seed: settings.world_seed,
             preset,
             default_game_mode: settings.default_game_mode,
-            spawn: settings.spawn.or(Some([0.0, 64.0, 12.0])),
+            spawn: settings.spawn.or(Some([0.0, -60.0, 12.0])),
             ..Default::default()
         },
         world_gen: WorldGenPlugin::default(),

@@ -10,6 +10,7 @@ use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
@@ -21,8 +22,8 @@ use sector0_protocol::messages::{
     BlockDecalBatchMsg, BlockDecalEntry, DecalKind as ProtoDecalKind, ServerMessage,
 };
 
-use crate::add_dimension_scoped_plugin;
 use crate::net_bridge::broadcast_sector0;
+use crate::{add_dimension_scoped_plugin, broadcast_dim};
 
 #[derive(Resource, Default)]
 pub struct SectorRestoreJournalRes(pub SectorRestoreJournal);
@@ -289,6 +290,7 @@ pub fn apply_vehicle_ram(
 fn process_explosions(
     mut reader: MessageReader<ExplosionRequest>,
     dimension: Single<Entity, With<Dimension>>,
+    label: Option<Res<DimensionLabel>>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
     mut journal: ResMut<SectorRestoreJournalRes>,
@@ -296,6 +298,7 @@ fn process_explosions(
     mut sets: MessageWriter<BlockSetRequest>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
+    let host_dim = broadcast_dim(*dimension, label.as_deref());
     let Some(blocks) = blocks else {
         reader.clear();
         return;
@@ -346,7 +349,7 @@ fn process_explosions(
         for chunk in batched_decals.chunks(sector0_protocol::limits::MAX_DECAL_BATCH) {
             broadcast_sector0(
                 &mut packets,
-                *dimension,
+                host_dim,
                 &ServerMessage::BlockDecalBatch(BlockDecalBatchMsg {
                     decals: chunk.to_vec(),
                 }),
