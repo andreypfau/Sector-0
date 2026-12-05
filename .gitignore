@@ -1,0 +1,24 @@
+# Rust / Cargo (keep Cargo.lock tracked)
+/target
+
+# Fabric / Gradle client
+/client/.gradle/
+/client/build/
+/client/run/
+
+# Temporary runtime & world data
+/world/
+/worlds/
+/run/
+
+# Agent tooling & worktrees
+.superpowers/
+.worktrees/
+
+# IDE & OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
