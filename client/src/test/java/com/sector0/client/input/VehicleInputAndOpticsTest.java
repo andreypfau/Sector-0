@@ -435,6 +435,107 @@ class VehicleInputAndOpticsTest {
 		assertEquals(1, sent.size());
 	}
 
+	@Test
+	void zoomCycleKeyIsGatedToFirstPersonOptics() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(spawnAbrams(VEHICLE_ID, 0.0, 64.0, 0.0), 100L);
+		world.setLocalSeat(VEHICLE_ID, "gunner_override");
+
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		assertFalse(optics.firstPersonOptics());
+		assertEquals(0, optics.zoomIndex());
+
+		// Pressing Z in 3rd-person must NOT pre-advance zoomIndex.
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 65.0, 0.0)
+				.zoomCyclePressed(true)
+				.build(),
+			1000L
+		);
+		assertFalse(optics.firstPersonOptics());
+		assertEquals(0, optics.zoomIndex());
+
+		// Entering 1st-person optics and pressing Z DOES cycle zoomIndex.
+		optics.setFirstPersonOptics(true);
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 65.0, 0.0)
+				.zoomCyclePressed(true)
+				.build(),
+			1050L
+		);
+		assertEquals(1, optics.zoomIndex());
+	}
+
+	@Test
+	void adoptsServerAmmoSlotAndStabilizerChangesWithoutRevertingOnNextInput() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(spawnAbrams(VEHICLE_ID, 10.0, 64.0, -20.0), 100L);
+		world.setLocalSeat(VEHICLE_ID, "gunner_override");
+
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(10.0, 65.0, -20.0)
+				.build(),
+			1000L
+		);
+		VehicleInput initial = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertEquals(0, initial.selectedAmmoSlot());
+		assertTrue(initial.stabilizerOn());
+
+		// Server changes selectedAmmoSlot=2 (/s0 ammo 2) and clears FLAG_STABILIZER (0).
+		VehicleState serverOverride = new VehicleState(
+			VEHICLE_ID,
+			25,
+			new double[] {10.0, 64.0, -20.0},
+			new float[] {0.0f, 0.0f, 0.0f},
+			0.0f, 0.0f, 0.0f,
+			0.0f, 0.0f, 0.0f, 0.0f,
+			(byte) 0,
+			800.0f,
+			new float[] {0f, 0f, 0f, 0f, 0f, 0f, 0f},
+			new float[] {0f, 0f, 0f, 0f, 0f, 0f, 0f},
+			0.0f, 0.0f, 0.0f, 0.0f,
+			new float[] {0.0f},
+			Optional.empty(),
+			1.0f,
+			Optional.empty(),
+			0,
+			2,
+			36, 6, 8, 2,
+			0b1111,
+			List.of()
+		);
+		world.apply(serverOverride, 1025L);
+
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(10.0, 65.0, -20.0)
+				.build(),
+			1050L
+		);
+		VehicleInput next = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertEquals(2, next.selectedAmmoSlot());
+		assertFalse(next.stabilizerOn());
+	}
+
 	private static void assertOpticsAndSeatCleared(ClientWorldState world, OpticsState optics, OpticDef optic) {
 		assertFalse(optics.firstPersonOptics());
 		assertEquals(OpticMode.NORMAL, optics.opticMode());

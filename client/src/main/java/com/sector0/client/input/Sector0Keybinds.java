@@ -311,6 +311,7 @@ public final class Sector0Keybinds {
 		while (stabilizer.consumeClick()) {}
 		while (zoomCycle.consumeClick()) {}
 		while (sensorMode.consumeClick()) {}
+		while (brake.consumeClick()) {}
 		pendingScrollDelta = 0;
 	}
 

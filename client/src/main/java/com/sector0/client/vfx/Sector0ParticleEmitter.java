@@ -228,7 +228,7 @@ public final class Sector0ParticleEmitter {
 
 		boolean engineDisabled = (curr.flags() & Sector0Flags.FLAG_ENGINE_DISABLED) != 0
 			|| findModuleHp(curr.moduleHealth(), "engine") < 0.5f;
-		if (!entity.isKnockedOut() || engineDisabled) {
+		if (!entity.isKnockedOut()) {
 			emitExhaustSmoke(level, va.spec().exhausts(), interp, curr.engineRpm(), engineDisabled);
 		}
 

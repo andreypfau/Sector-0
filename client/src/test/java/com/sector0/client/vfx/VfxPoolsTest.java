@@ -162,6 +162,60 @@ final class VfxPoolsTest {
 	}
 
 	@Test
+	void scatteredHeadReachesAndStaysAtRestAndIntactHeadSitsFlushAboveTorso() {
+		CorpseRagdollPool pool = new CorpseRagdollPool();
+		pool.spawn(new CorpseRagdoll(
+			10,
+			new double[] {0.0, -60.0, 0.0},
+			new float[] {0.0f, 0.0f, 0.0f},
+			DismembermentKind.INTACT_RAGDOLL,
+			Optional.empty(),
+			false
+		));
+		RagdollInstance intact = pool.active().get(0);
+		LimbPart intactHead = intact.limbs().stream()
+			.filter(l -> l.kind() == LimbKind.HEAD)
+			.findFirst()
+			.orElseThrow();
+		LimbPart intactTorso = intact.limbs().stream()
+			.filter(l -> l.kind() == LimbKind.TORSO)
+			.findFirst()
+			.orElseThrow();
+		double headBottom = intactHead.y() - intactHead.sizeY() * 0.5;
+		double torsoTop = intactTorso.y() + intactTorso.sizeY() * 0.5;
+		assertEquals(torsoTop, headBottom, 1e-5, "intact HEAD must sit flush atop TORSO without overlap");
+
+		pool.spawn(new CorpseRagdoll(
+			11,
+			new double[] {4.0, -60.0, 0.0},
+			new float[] {0.0f, 2.0f, 0.0f},
+			DismembermentKind.FULL_BLAST_SCATTER,
+			Optional.empty(),
+			false
+		));
+		LimbPart scatteredHead = pool.active().get(1).limbs().stream()
+			.filter(l -> l.kind() == LimbKind.HEAD)
+			.findFirst()
+			.orElseThrow();
+		float dt = 0.05f;
+		boolean reachedRest = false;
+		for (int i = 0; i < 200; i++) {
+			pool.step(dt, FLAT_FLOOR_Y_NEG60);
+			if (scatteredHead.resting()) {
+				reachedRest = true;
+				break;
+			}
+		}
+		assertTrue(reachedRest, "scattered HEAD must reach resting=true on flat ground");
+		double restedY = scatteredHead.y();
+		for (int i = 0; i < 10; i++) {
+			pool.step(dt, FLAT_FLOOR_Y_NEG60);
+			assertTrue(scatteredHead.resting(), "scattered HEAD must remain resting on tick " + i);
+			assertEquals(restedY, scatteredHead.y(), 1e-6);
+		}
+	}
+
+	@Test
 	void translucentVfxPipelineDisablesDepthWriteAndSupportsOit() {
 		RenderPipeline classic = Sector0VfxRenderer.translucentNoDepthWritePipeline(null);
 		assertNotNull(classic);

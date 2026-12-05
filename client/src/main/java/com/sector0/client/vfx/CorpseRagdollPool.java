@@ -35,7 +35,7 @@ public final class CorpseRagdollPool {
 	private static final float WALL_BOUNCE_RESTITUTION = 0.30f;
 
 	public enum LimbKind {
-		HEAD(0.50f, 0.50f, 0.50f, 0.0f, 0.38f, 0.0f, 0xFF6B7352),
+		HEAD(0.50f, 0.50f, 0.50f, 0.0f, 0.625f, 0.0f, 0xFF6B7352),
 		TORSO(0.50f, 0.75f, 0.25f, 0.0f, 0.0f, 0.0f, 0xFF4E5B3E),
 		LEFT_ARM(0.25f, 0.75f, 0.25f, -0.375f, 0.0f, 0.0f, 0xFF5D6849),
 		RIGHT_ARM(0.25f, 0.75f, 0.25f, 0.375f, 0.0f, 0.0f, 0xFF5D6849),
@@ -112,7 +112,7 @@ public final class CorpseRagdollPool {
 			this.prevZ = this.z;
 			this.prevRotation.set(this.rotation);
 			if (resting) {
-				if (world.surfaceHeightBelow(x, y + 0.25, z, 0.5).isEmpty()) {
+				if (world.surfaceHeightBelow(x, y + 0.25, z, Math.max(0.75, clearanceM + 0.5)).isEmpty()) {
 					resting = false;
 				} else {
 					return;
@@ -196,6 +196,10 @@ public final class CorpseRagdollPool {
 
 		public boolean detached() {
 			return detached;
+		}
+
+		public boolean resting() {
+			return body.resting;
 		}
 
 		public double prevX() {

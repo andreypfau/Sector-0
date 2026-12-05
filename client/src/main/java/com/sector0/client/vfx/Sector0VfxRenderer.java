@@ -34,6 +34,7 @@ import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.LightCoordsUtil;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
@@ -330,6 +331,17 @@ public final class Sector0VfxRenderer {
 		}
 		int[] b = entry.pos();
 		float[] fn = FACE_NORMALS[face];
+		if (level != null) {
+			BlockPos hostPos = new BlockPos(b[0], b[1], b[2]);
+			if (level.getBlockState(hostPos).getCollisionShape(level, hostPos).isEmpty()) {
+				return;
+			}
+			BlockPos neighborPos = hostPos.offset(Math.round(fn[0]), Math.round(fn[1]), Math.round(fn[2]));
+			BlockState neighborState = level.getBlockState(neighborPos);
+			if (neighborState.isSolidRender() || neighborState.isCollisionShapeFullBlock(level, neighborPos)) {
+				return;
+			}
+		}
 		int light = flirActive
 			? LightCoordsUtil.FULL_BRIGHT
 			: sampleLight(level, b[0] + fn[0], b[1] + fn[1], b[2] + fn[2]);

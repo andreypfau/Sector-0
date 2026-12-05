@@ -169,6 +169,10 @@ public final class VehicleInputController {
 	private int selectedAmmoSlot;
 	private boolean headlightsOn;
 	private boolean stabilizerOn = true;
+	private SeatBinding observedServerSeat;
+	private int observedServerAmmoSlot;
+	private boolean observedServerHeadlights;
+	private boolean observedServerStabilizer = true;
 	private double[] pendingExitPos;
 
 	public VehicleInputController(
@@ -230,6 +234,7 @@ public final class VehicleInputController {
 				if (!nextSeatId.equals(seat.seatId())) {
 					worldState.setLocalSeat(seat.vehicleId(), nextSeatId);
 					seat = new SeatBinding(seat.vehicleId(), nextSeatId);
+					seedObservedServerState(seat, vehicle.currState());
 					optics.clampToOptic(resolveOptic(spec, nextSeatId).orElse(null));
 					sink.accept(new SeatAction(SeatActionKind.SWITCH_SEAT, seat.vehicleId(), nextSeatId));
 				}
@@ -253,7 +258,7 @@ public final class VehicleInputController {
 		if (input.opticsTogglePressed()) {
 			optics.toggleFirstPersonOptics();
 		}
-		if (input.zoomCyclePressed()) {
+		if (input.zoomCyclePressed() && optics.firstPersonOptics()) {
 			optics.cycleZoom(activeOptic, 1);
 		}
 		if (input.scrollZoomDelta() != 0 && optics.firstPersonOptics()) {
@@ -454,11 +459,13 @@ public final class VehicleInputController {
 		String seatId = pickEntrySeatId(spec, input.shiftHeld());
 		worldState.setLocalSeat(nearest.vehicleId(), seatId);
 		resetControlDefaults();
+		SeatBinding enteredSeat = new SeatBinding(nearest.vehicleId(), seatId);
 		if (nearest.currState().tick() > 0) {
 			int flags = nearest.currState().flags();
 			headlightsOn = (flags & Sector0Flags.FLAG_HEADLIGHTS) != 0;
 			stabilizerOn = (flags & Sector0Flags.FLAG_STABILIZER) != 0;
 			selectedAmmoSlot = Math.max(0, nearest.currState().selectedAmmoSlot());
+			seedObservedServerState(enteredSeat, nearest.currState());
 		}
 		sink.accept(new SeatAction(SeatActionKind.ENTER, nearest.vehicleId(), seatId));
 	}
@@ -473,10 +480,12 @@ public final class VehicleInputController {
 			}
 			case VehicleState state -> {
 				Optional<SeatBinding> seat = worldState.localSeat();
-				if (seat.isPresent()
-					&& seat.get().vehicleId() == state.vehicleId()
-					&& (state.flags() & Sector0Flags.FLAG_KNOCKED_OUT) != 0) {
-					unseatAndReset();
+				if (seat.isPresent() && seat.get().vehicleId() == state.vehicleId()) {
+					if ((state.flags() & Sector0Flags.FLAG_KNOCKED_OUT) != 0) {
+						unseatAndReset();
+					} else {
+						syncFromServerState(seat.get(), state);
+					}
 				}
 			}
 			case MedicalState med -> {
@@ -508,6 +517,48 @@ public final class VehicleInputController {
 		selectedAmmoSlot = 0;
 		headlightsOn = false;
 		stabilizerOn = true;
+		observedServerSeat = null;
+		observedServerAmmoSlot = 0;
+		observedServerHeadlights = false;
+		observedServerStabilizer = true;
+	}
+
+	private void seedObservedServerState(SeatBinding seat, VehicleState state) {
+		if (state.tick() <= 0) {
+			observedServerSeat = null;
+			observedServerAmmoSlot = 0;
+			observedServerHeadlights = false;
+			observedServerStabilizer = true;
+			return;
+		}
+		observedServerSeat = seat;
+		observedServerAmmoSlot = Math.max(0, state.selectedAmmoSlot());
+		observedServerHeadlights = (state.flags() & Sector0Flags.FLAG_HEADLIGHTS) != 0;
+		observedServerStabilizer = (state.flags() & Sector0Flags.FLAG_STABILIZER) != 0;
+	}
+
+	private void syncFromServerState(SeatBinding seat, VehicleState state) {
+		if (!seat.equals(observedServerSeat)) {
+			observedServerSeat = seat;
+			observedServerAmmoSlot = 0;
+			observedServerHeadlights = false;
+			observedServerStabilizer = true;
+		}
+		int serverAmmo = Math.max(0, state.selectedAmmoSlot());
+		boolean serverHeadlights = (state.flags() & Sector0Flags.FLAG_HEADLIGHTS) != 0;
+		boolean serverStabilizer = (state.flags() & Sector0Flags.FLAG_STABILIZER) != 0;
+		if (serverAmmo != observedServerAmmoSlot) {
+			selectedAmmoSlot = serverAmmo;
+			observedServerAmmoSlot = serverAmmo;
+		}
+		if (serverHeadlights != observedServerHeadlights) {
+			headlightsOn = serverHeadlights;
+			observedServerHeadlights = serverHeadlights;
+		}
+		if (serverStabilizer != observedServerStabilizer) {
+			stabilizerOn = serverStabilizer;
+			observedServerStabilizer = serverStabilizer;
+		}
 	}
 
 	private VehicleSpec resolveSpec(String specId) {
