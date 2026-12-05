@@ -848,14 +848,14 @@
       "id": "smoke_launcher_left",
       "parent_bone": "smoke_left",
       "pos": [25.6, 36.8, -15.6],
-      "dir": [0.27, 0.52, -0.81],
+      "dir": [0.0, 0.0, -1.0],
       "charges": 6
     },
     {
       "id": "smoke_launcher_right",
       "parent_bone": "smoke_right",
       "pos": [-25.6, 36.8, -15.6],
-      "dir": [-0.27, 0.52, -0.81],
+      "dir": [0.0, 0.0, -1.0],
       "charges": 6
     }
   ],

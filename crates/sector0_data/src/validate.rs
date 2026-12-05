@@ -268,17 +268,30 @@ pub fn validate_vehicle_against_geo(
         "turret.angles",
         &mut errs,
     );
+    check_non_neg(
+        t.engine_deck_arc_half_deg,
+        "turret.engine_deck_arc_half_deg",
+        &mut errs,
+    );
     if t.min_pitch_deg >= t.max_pitch_deg {
         errs.push(ValidationError::InvalidConstraint {
             context: "turret.pitch_limits".into(),
             reason: "min_pitch_deg must be < max_pitch_deg".into(),
         });
     }
-    if t.rcws_yaw_bone.is_some() && t.rcws_min_pitch_deg >= t.rcws_max_pitch_deg {
-        errs.push(ValidationError::InvalidConstraint {
-            context: "turret.rcws_pitch_limits".into(),
-            reason: "rcws_min_pitch_deg must be < rcws_max_pitch_deg".into(),
-        });
+    let has_rcws = t.rcws_yaw_bone.is_some() || t.rcws_pitch_bone.is_some();
+    if has_rcws {
+        check_pos(
+            t.rcws_traverse_deg_per_sec,
+            "turret.rcws_traverse_deg_per_sec",
+            &mut errs,
+        );
+        if t.rcws_min_pitch_deg >= t.rcws_max_pitch_deg {
+            errs.push(ValidationError::InvalidConstraint {
+                context: "turret.rcws_pitch_limits".into(),
+                reason: "rcws_min_pitch_deg must be < rcws_max_pitch_deg".into(),
+            });
+        }
     }
 
     // Tracks
@@ -465,11 +478,19 @@ pub fn validate_vehicle_against_geo(
             &format!("{ctx}.explosive_mass_kg"),
             &mut errs,
         );
-        check_pos(
-            shell.blast_radius_m,
-            &format!("{ctx}.blast_radius_m"),
-            &mut errs,
-        );
+        if shell.explosive_mass_kg.is_finite() && shell.explosive_mass_kg > 0.0 {
+            check_pos(
+                shell.blast_radius_m,
+                &format!("{ctx}.blast_radius_m"),
+                &mut errs,
+            );
+        } else {
+            check_non_neg(
+                shell.blast_radius_m,
+                &format!("{ctx}.blast_radius_m"),
+                &mut errs,
+            );
+        }
         check_pos(
             shell.spall_cone_deg,
             &format!("{ctx}.spall_cone_deg"),

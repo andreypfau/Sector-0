@@ -128,4 +128,37 @@ fn abrams_spec_contains_blowout_crew_weapons_and_matching_bone_transforms() {
         outer_top_front.x > 15.0 && outer_top_front.x < 27.0,
         "unexpected cheek transformed x: {outer_top_front:?}"
     );
+
+    assert_eq!(spec.smoke_launchers.len(), 2);
+    for launcher in &spec.smoke_launchers {
+        assert_eq!(launcher.dir, [0.0, 0.0, -1.0]);
+    }
+    let smoke_l_mat = geo.rest_bone_world_transform("smoke_left").unwrap();
+    let smoke_l_world_dir = smoke_l_mat.transform_vector3(glam::Vec3::new(0.0, 0.0, -1.0));
+    assert!(smoke_l_world_dir.x > 0.1 && smoke_l_world_dir.y > 0.3 && smoke_l_world_dir.z < -0.5);
+    let smoke_r_mat = geo.rest_bone_world_transform("smoke_right").unwrap();
+    let smoke_r_world_dir = smoke_r_mat.transform_vector3(glam::Vec3::new(0.0, 0.0, -1.0));
+    assert!(smoke_r_world_dir.x < -0.1 && smoke_r_world_dir.y > 0.3 && smoke_r_world_dir.z < -0.5);
+}
+
+#[test]
+fn validates_rcws_turret_and_shell_blast_radius_rules() {
+    let (geo, mut spec) = load_abrams();
+    // Kinetic shell with serde-default explosive_mass_kg = 0.0 and blast_radius_m = 0.0 is valid.
+    spec.shells[0].explosive_mass_kg = 0.0;
+    spec.shells[0].blast_radius_m = 0.0;
+    assert!(validate_vehicle_against_geo(&spec, &geo).is_ok());
+
+    // Explosive shell with blast_radius_m == 0.0 must fail.
+    spec.shells[1].explosive_mass_kg = 2.0;
+    spec.shells[1].blast_radius_m = 0.0;
+    // RCWS pitch bone alone still enforces traverse rate > 0 and min < max pitch, plus engine_deck_arc_half_deg >= 0.
+    spec.turret.rcws_yaw_bone = None;
+    spec.turret.rcws_traverse_deg_per_sec = 0.0;
+    spec.turret.rcws_min_pitch_deg = 15.0;
+    spec.turret.rcws_max_pitch_deg = 10.0;
+    spec.turret.engine_deck_arc_half_deg = -1.0;
+
+    let errs = validate_vehicle_against_geo(&spec, &geo).unwrap_err();
+    assert_eq!(errs.len(), 4, "expected 4 validation errors, got: {errs:?}");
 }
