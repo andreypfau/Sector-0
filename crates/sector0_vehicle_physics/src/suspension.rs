@@ -63,7 +63,8 @@ pub(crate) fn solve_side_suspension(
 
     let mut out = SideSuspensionOutput::default();
     for center in &side.roadwheel_centers {
-        let local_x = center[0] / u_per_m;
+        // Bedrock `.geo.json` mirrors X (left at +X, right at -X); negate to right-handed world space (-X left, +X right).
+        let local_x = -center[0] / u_per_m;
         let local_z = center[2] / u_per_m;
         if !local_x.is_finite() || !local_z.is_finite() {
             offsets_out.push(0.0);

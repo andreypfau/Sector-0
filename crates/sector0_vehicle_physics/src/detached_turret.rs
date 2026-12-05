@@ -117,22 +117,13 @@ pub fn step_detached_turret(
     state.pitch_rad = if pitch.is_finite() { pitch } else { 0.0 };
     state.roll_rad = if roll.is_finite() { roll } else { 0.0 };
 
-    // Simple horizontal voxel bounce.
-    let bx = state.pos.x.floor() as i32;
-    let by = (state.pos.y + 0.3).floor() as i32;
-    let bz = state.pos.z.floor() as i32;
-    if world.is_solid(bx, by, bz) {
-        state.linear_vel.x *= -0.35;
-        state.linear_vel.z *= -0.35;
-        state.pos +=
-            Vec3::new(state.linear_vel.x, 0.0, state.linear_vel.z).as_dvec3() * f64::from(dt);
-    }
-
-    if let Some(ground_y) = world
+    // Resolve vertical ground support BEFORE horizontal wall bounce so landing never reflects off floor voxels.
+    let ground_y = world
         .surface_height_below(state.pos.x, state.pos.y + 1.5, state.pos.z, 3.5)
-        .filter(|y| y.is_finite())
-    {
-        let min_y = ground_y + TURRET_CONTACT_CLEARANCE_M;
+        .filter(|y| y.is_finite());
+
+    if let Some(gy) = ground_y {
+        let min_y = gy + TURRET_CONTACT_CLEARANCE_M;
         if state.pos.y <= min_y {
             state.pos.y = min_y;
             if state.linear_vel.y < 0.0 {
@@ -154,6 +145,17 @@ pub fn step_detached_turret(
                 state.resting = true;
             }
         }
+    }
+
+    // Horizontal wall bounce strictly above ground surface.
+    let bx = state.pos.x.floor() as i32;
+    let by = (state.pos.y + 0.3).floor() as i32;
+    let bz = state.pos.z.floor() as i32;
+    if ground_y.is_none_or(|gy| f64::from(by) >= gy) && world.is_solid(bx, by, bz) {
+        state.linear_vel.x *= -0.35;
+        state.linear_vel.z *= -0.35;
+        state.pos +=
+            Vec3::new(state.linear_vel.x, 0.0, state.linear_vel.z).as_dvec3() * f64::from(dt);
     }
 }
 

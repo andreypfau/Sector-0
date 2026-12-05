@@ -1,9 +1,9 @@
 use glam::{DVec3, Quat, Vec3, Vec3Swizzles};
 use sector0_data::vehicle::{VehicleSpec, parse_vehicle_spec};
 use sector0_vehicle_physics::{
-    BarrelHeatState, DriveInput, MobilityModifiers, TurretState, VehicleChassisState,
-    VoxelSolidQuery, add_shot_heat, solve_track_links, spawn_detached_turret, step_chassis,
-    step_detached_turret, step_heat, step_rcws, step_turret,
+    BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TurretState,
+    VehicleChassisState, VoxelSolidQuery, add_shot_heat, solve_track_links, spawn_detached_turret,
+    step_chassis, step_detached_turret, step_heat, step_rcws, step_turret,
 };
 
 const ABRAMS_SECTOR0_JSON: &str =
@@ -13,11 +13,12 @@ fn load_abrams() -> VehicleSpec {
     parse_vehicle_spec(ABRAMS_SECTOR0_JSON).expect("abrams .sector0.json should parse")
 }
 
-/// Analytical terrain query supporting flat ground, a 1-block step bump, and a ramp.
+/// Analytical terrain query supporting flat ground, a 1-block step bump, a ramp, and a left-side berm.
 struct TestTerrain {
     base_y: f64,
     step_z_range: Option<(f64, f64, f64)>, // (z_min, z_max, delta_y)
     ramp_z_range: Option<(f64, f64, f64)>, // (z_start_low, z_end_high, delta_y)
+    left_box_bump: Option<(f64, f64, f64, f64)>, // (x_max, z_min, z_max, delta_y)
 }
 
 impl TestTerrain {
@@ -26,10 +27,11 @@ impl TestTerrain {
             base_y,
             step_z_range: None,
             ramp_z_range: None,
+            left_box_bump: None,
         }
     }
 
-    fn height_at(&self, _x: f64, z: f64) -> f64 {
+    fn height_at(&self, x: f64, z: f64) -> f64 {
         let mut h = self.base_y;
         if let Some((z_min, z_max, dy)) = self.step_z_range
             && z >= z_min
@@ -42,6 +44,13 @@ impl TestTerrain {
         {
             let t = ((z - z_start) / (z_end - z_start)).clamp(0.0, 1.0);
             h += dy * t;
+        }
+        if let Some((x_max, z_min, z_max, dy)) = self.left_box_bump
+            && x <= x_max
+            && z >= z_min
+            && z <= z_max
+        {
+            h += dy;
         }
         h
     }
@@ -71,6 +80,7 @@ fn suspension_compresses_front_wheels_and_tilts_pitch_up_on_one_block_step() {
         base_y: 64.0,
         step_z_range: Some((-4.5, -1.5, 1.0)),
         ramp_z_range: None,
+        left_box_bump: None,
     };
     let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 2.5), 0.0);
 
@@ -134,6 +144,7 @@ fn suspension_climbs_ramp_smoothly() {
         base_y: 64.0,
         step_z_range: None,
         ramp_z_range: Some((-1.0, -11.0, 2.0)),
+        left_box_bump: None,
     };
     let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 2.0), 0.0);
     let drive = DriveInput {
@@ -275,10 +286,32 @@ fn decoupled_turret_respects_traverse_rate_stabilizer_and_engine_deck_clamp() {
         turret.yaw_rad.to_degrees()
     );
 
-    // 2. 2-axis stabilizer holds world aim pitch steady when chassis pitches +-8 deg.
+    // 2. 2-axis stabilizer holds world aim pitch steady when chassis pitches +-8 deg,
+    // while deliberate desired_aim elevation changes still respect max_elevation_deg_per_sec.
     let mut stab_turret = TurretState::default();
     let mut unstab_turret = TurretState::default();
     let aim_horizon = DVec3::new(0.0, 0.0, -100.0);
+    // Initialize stabilizer baseline on flat hull.
+    step_turret(
+        &mut stab_turret,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        aim_horizon,
+        def,
+        0.05,
+        true,
+        1.0,
+    );
+    step_turret(
+        &mut unstab_turret,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        aim_horizon,
+        def,
+        0.05,
+        false,
+        1.0,
+    );
 
     for pitch_deg in [8.0_f32, 0.0_f32, -8.0_f32, 0.0_f32] {
         let chassis_rot = Quat::from_rotation_x(pitch_deg.to_radians());
@@ -302,6 +335,25 @@ fn decoupled_turret_respects_traverse_rate_stabilizer_and_engine_deck_clamp() {
             "stabilized turret drifted on {pitch_deg} deg chassis pitch: world_pitch={world_pitch_deg} deg"
         );
     }
+
+    // Deliberate +18 deg aim change on stationary flat hull must still respect max_elevation_deg_per_sec.
+    let aim_up_18 = DVec3::new(0.0, 100.0 * 18.0_f64.to_radians().tan(), -100.0);
+    step_turret(
+        &mut stab_turret,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        aim_up_18,
+        def,
+        0.05,
+        true,
+        1.0,
+    );
+    let max_elev_step_rad = (def.max_elevation_deg_per_sec * 0.05 + 0.1).to_radians();
+    assert!(
+        stab_turret.pitch_rad > 0.005 && stab_turret.pitch_rad <= max_elev_step_rad,
+        "stabilized aim change bypassed max_elevation_deg_per_sec: pitch={} deg",
+        stab_turret.pitch_rad.to_degrees()
+    );
 
     // Without stabilizer, a sudden +8 deg chassis pitch throws world gun pitch off target.
     let pitch_up = Quat::from_rotation_x(8.0_f32.to_radians());
@@ -328,8 +380,7 @@ fn decoupled_turret_respects_traverse_rate_stabilizer_and_engine_deck_clamp() {
     let mut rear_turret = TurretState {
         yaw_rad: std::f32::consts::PI,
         pitch_rad: -5.0_f32.to_radians(),
-        rcws_yaw_rad: 0.0,
-        rcws_pitch_rad: 0.0,
+        ..Default::default()
     };
     let aim_rear_low = DVec3::new(0.0, -15.0, 100.0);
     step_turret(
@@ -348,22 +399,92 @@ fn decoupled_turret_respects_traverse_rate_stabilizer_and_engine_deck_clamp() {
         rear_turret.pitch_rad.to_degrees()
     );
 
-    // 4. Independent RCWS aim helper tracks separate target within RCWS limits.
-    let aim_high = DVec3::new(-100.0, 100.0, 0.0);
+    // 4. Decoupled main turret + independent 2nd-player RCWS aiming in the same tick.
+    let mut dual_turret = TurretState::default();
+    let p1_aim = DVec3::new(100.0, 0.0, -100.0);
+    let p2_rcws_aim = DVec3::new(-100.0, 100.0, 0.0);
+    step_turret(
+        &mut dual_turret,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        p1_aim,
+        def,
+        0.05,
+        true,
+        1.0,
+    );
+    // step_turret alone must not touch RCWS angles.
+    assert_eq!(dual_turret.rcws_yaw_rad, 0.0);
+    assert_eq!(dual_turret.rcws_pitch_rad, 0.0);
+
     for _ in 0..40 {
-        step_rcws(
-            &mut rear_turret,
+        step_turret(
+            &mut dual_turret,
             Quat::IDENTITY,
             DVec3::ZERO,
-            aim_high,
+            p1_aim,
             def,
             0.05,
             true,
             1.0,
         );
+        let yaw_before_rcws = dual_turret.yaw_rad;
+        let pitch_before_rcws = dual_turret.pitch_rad;
+        step_rcws(
+            &mut dual_turret,
+            Quat::IDENTITY,
+            DVec3::ZERO,
+            p2_rcws_aim,
+            def,
+            0.05,
+            true,
+            1.0,
+        );
+        assert_eq!(dual_turret.yaw_rad, yaw_before_rcws);
+        assert_eq!(dual_turret.pitch_rad, pitch_before_rcws);
     }
-    assert!(rear_turret.rcws_pitch_rad > 30.0_f32.to_radians());
-    assert!(rear_turret.rcws_pitch_rad <= def.rcws_max_pitch_deg.to_radians() + 1e-4);
+    assert!(dual_turret.yaw_rad < -0.5);
+    assert!(dual_turret.rcws_pitch_rad > 30.0_f32.to_radians());
+    assert!(dual_turret.rcws_pitch_rad <= def.rcws_max_pitch_deg.to_radians() + 1e-4);
+
+    // 5. Slewing yaw across a pitched hull preserves world elevation at current azimuth.
+    let pitched_hull = Quat::from_rotation_x(8.0_f32.to_radians());
+    let mut slew_turret = TurretState {
+        yaw_rad: 0.0,
+        pitch_rad: -8.0_f32.to_radians(),
+        ..Default::default()
+    };
+    step_turret(
+        &mut slew_turret,
+        pitched_hull,
+        DVec3::ZERO,
+        DVec3::new(0.0, 0.0, -100.0),
+        def,
+        0.05,
+        true,
+        1.0,
+    );
+    for _ in 0..10 {
+        step_turret(
+            &mut slew_turret,
+            pitched_hull,
+            DVec3::ZERO,
+            aim_side,
+            def,
+            0.05,
+            true,
+            1.0,
+        );
+        let gun_world = pitched_hull
+            * Quat::from_rotation_y(slew_turret.yaw_rad)
+            * Quat::from_rotation_x(slew_turret.pitch_rad)
+            * Vec3::NEG_Z;
+        let world_elev_deg = gun_world.y.asin().to_degrees();
+        assert!(
+            world_elev_deg.abs() < 1.2,
+            "barrel world elevation drifted while slewing yaw on pitched hull: {world_elev_deg} deg"
+        );
+    }
 }
 
 #[test]
@@ -504,6 +625,7 @@ fn mobility_modifiers_braking_reverse_and_two_block_wall_collision() {
         base_y: 64.0,
         step_z_range: Some((-50.0, -6.0, 2.0)),
         ramp_z_range: None,
+        left_box_bump: None,
     };
     let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
 
@@ -602,4 +724,75 @@ fn mobility_modifiers_braking_reverse_and_two_block_wall_collision() {
         );
     }
     assert!((state.yaw_rad - yaw_before).abs() > 0.1);
+}
+
+#[test]
+fn asymmetric_left_bump_compresses_left_wheels_and_rolls_right() {
+    let spec = load_abrams();
+    // Raised block strictly on world -X (tank left side) ahead of spawn so left front wheels climb it.
+    let terrain = TestTerrain {
+        base_y: 64.0,
+        step_z_range: None,
+        ramp_z_range: None,
+        left_box_bump: Some((-0.4, -4.5, -1.5, 0.35)),
+    };
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 2.0), 0.0);
+
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    let mut observed = false;
+    for _ in 0..80 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        let left_front = state.left_wheel_offsets[0].max(state.left_wheel_offsets[1]);
+        let right_front = state.right_wheel_offsets[0].max(state.right_wheel_offsets[1]);
+        if left_front > right_front + 0.5 && state.roll_rad < -0.02 {
+            observed = true;
+            break;
+        }
+    }
+    assert!(
+        observed,
+        "world -X bump must compress left wheels more than right and roll toward +X: left={:?}, right={:?}, roll={}",
+        state.left_wheel_offsets, state.right_wheel_offsets, state.roll_rad
+    );
+}
+
+#[test]
+fn detached_turret_landing_on_flat_ground_preserves_forward_velocity() {
+    let terrain = TestTerrain::flat(64.0);
+    let mut detached = DetachedTurretState {
+        pos: DVec3::new(0.0, 64.25, 0.0),
+        linear_vel: Vec3::new(0.0, -14.0, -6.0),
+        angular_vel: Vec3::new(1.5, 0.5, 0.5),
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        resting: false,
+    };
+
+    for _ in 0..80 {
+        step_detached_turret(&mut detached, &terrain, 0.05);
+        assert!(
+            detached.linear_vel.z <= 1e-5,
+            "turret falling on flat ground bounced backward: linear_vel={:?}",
+            detached.linear_vel
+        );
+    }
+    assert!(detached.resting);
+    assert!(
+        detached.pos.z < -0.5,
+        "turret should slide forward (-Z) after ground contact, z={}",
+        detached.pos.z
+    );
 }
