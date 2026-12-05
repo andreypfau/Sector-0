@@ -1,0 +1,24 @@
+package com.sector0.client.protocol;
+
+/**
+ * Exact frame and collection bounds matching {@code crates/sector0_protocol/src/{lib.rs,limits.rs}}.
+ */
+public final class Sector0Limits {
+	public static final String CHANNEL = "sector0:v1";
+	public static final int PROTOCOL_VERSION = 1;
+
+	public static final int MAX_SERVERBOUND_FRAME = 32_767;
+	public static final int MAX_CLIENTBOUND_FRAME = 262_144;
+
+	public static final int MAX_STR_LEN = 128;
+	public static final int MAX_WHEELS_PER_SIDE = 16;
+	public static final int MAX_BARREL_HEATS = 8;
+	public static final int MAX_MODULE_STATES = 64;
+	public static final int MAX_PATH_POINTS = 32;
+	public static final int MAX_SPALL_RAYS = 128;
+	public static final int MAX_MODULE_DELTAS = 64;
+	public static final int MAX_DECAL_BATCH = 2048;
+
+	private Sector0Limits() {
+	}
+}

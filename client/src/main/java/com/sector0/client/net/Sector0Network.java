@@ -1,0 +1,73 @@
+package com.sector0.client.net;
+
+import com.sector0.client.protocol.Sector0Codec;
+import com.sector0.client.protocol.Sector0Messages.ClientMessage;
+import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0ProtocolException;
+import com.sector0.client.state.ClientWorldState;
+import java.util.Objects;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.minecraft.client.Minecraft;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Registers the {@code sector0:v1} Fabric networking channel and bridges frames to {@link ClientWorldState}.
+ */
+public final class Sector0Network {
+	private static final Logger LOGGER = LoggerFactory.getLogger("sector0");
+
+	private Sector0Network() {
+	}
+
+	public static void register(ClientWorldState state) {
+		Objects.requireNonNull(state, "state");
+
+		PayloadTypeRegistry.clientboundPlay().register(Sector0Payload.TYPE, Sector0Payload.STREAM_CODEC);
+		PayloadTypeRegistry.serverboundPlay().register(Sector0Payload.TYPE, Sector0Payload.STREAM_CODEC);
+
+		ClientPlayNetworking.registerGlobalReceiver(Sector0Payload.TYPE, (payload, context) -> {
+			byte[] bytes = payload.bytes();
+			if (bytes.length == 0) {
+				return;
+			}
+			final ServerMessage msg;
+			try {
+				msg = Sector0Codec.decodeServer(bytes);
+			} catch (Sector0ProtocolException e) {
+				LOGGER.warn("Dropping malformed sector0:v1 frame ({} bytes): {}", bytes.length, e.getMessage());
+				return;
+			}
+			Runnable apply = () -> state.apply(msg, System.currentTimeMillis());
+			if (context.client().isSameThread()) {
+				apply.run();
+			} else {
+				context.client().execute(apply);
+			}
+		});
+
+		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+			if (client.isSameThread()) {
+				state.clear();
+			} else {
+				client.execute(state::clear);
+			}
+		});
+	}
+
+	public static void send(ClientMessage msg) {
+		if (Minecraft.getInstance().getConnection() == null) {
+			return;
+		}
+		final byte[] bytes;
+		try {
+			bytes = Sector0Codec.encodeClient(msg);
+		} catch (Sector0ProtocolException e) {
+			LOGGER.warn("Dropping invalid outbound sector0:v1 message: {}", e.getMessage());
+			return;
+		}
+		ClientPlayNetworking.send(new Sector0Payload(bytes));
+	}
+}
