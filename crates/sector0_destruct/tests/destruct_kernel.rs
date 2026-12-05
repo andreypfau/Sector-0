@@ -394,3 +394,86 @@ fn overhead_roof_does_not_poison_ground_surface_heightmap() {
     assert!(res.broken_blocks.contains(&[0, 62, 0]));
     assert!(!res.broken_blocks.iter().any(|p| p[1] < 61));
 }
+
+#[test]
+fn tall_brick_wall_base_hit_breaks_ground_wall_and_caps_terrain_depth() {
+    let mut world = flat_terrain_world();
+    // Tall brick wall standing on terrain at z = 0, x in -2..=2, y in 65..=70.
+    for x in -2..=2 {
+        for y in 65..=70 {
+            world.set([x, y, 0], BlockStrengthClass::BrickWall, 45);
+        }
+    }
+
+    let mut journal = SectorRestoreJournal::new();
+    let res = resolve_he_explosion(&world, &mut journal, [0.5, 65.5, 0.5], 4.5, 3);
+
+    assert!(
+        res.broken_blocks.contains(&[0, 65, 0]),
+        "ground-level wall block at y=65 must break: {:?}",
+        res.broken_blocks
+    );
+    assert_eq!(journal.original_surface_y.get(&(0, 0)), Some(&65));
+    // Subsequent blasts at same base cannot dig past original_surface_y - 3
+    // (<= 62 for wall columns at z = 0; <= 61 for open terrain).
+    world.apply_broken(&res.broken_blocks);
+    let follow_up = resolve_he_explosion(&world, &mut journal, [0.5, 64.5, 0.5], 5.5, 3);
+    assert!(
+        !follow_up
+            .broken_blocks
+            .iter()
+            .any(|p| p[1] <= 61 || (p[2] == 0 && (-2..=2).contains(&p[0]) && p[1] <= 62)),
+        "terrain beneath wall must stay depth-capped: {:?}",
+        follow_up.broken_blocks
+    );
+}
+
+#[test]
+fn floating_roof_hit_first_does_not_block_ground_cratering_below() {
+    let mut world = flat_terrain_world();
+    // Floating roof/bridge at y = 74, air at y = 65..=73, terrain at y <= 64.
+    for x in -4..=4 {
+        for z in -4..=4 {
+            world.set([x, 74, z], BlockStrengthClass::BrickWall, 45);
+        }
+    }
+
+    let mut journal = SectorRestoreJournal::new();
+    let roof_blast = resolve_he_explosion(&world, &mut journal, [0.5, 74.5, 0.5], 4.0, 3);
+    assert!(roof_blast.broken_blocks.contains(&[0, 74, 0]));
+    assert!(
+        !journal.original_surface_y.contains_key(&(0, 0)),
+        "floating roof must not pin terrain surface heightmap"
+    );
+    world.apply_broken(&roof_blast.broken_blocks);
+
+    let ground_blast = resolve_he_explosion(&world, &mut journal, [0.5, 64.5, 0.5], 4.5, 3);
+    assert!(
+        ground_blast.broken_blocks.contains(&[0, 64, 0]),
+        "ground at y=64 must crater normally after roof blast: {:?}",
+        ground_blast.broken_blocks
+    );
+    assert_eq!(journal.original_surface_y.get(&(0, 0)), Some(&64));
+    assert!(!ground_blast.broken_blocks.iter().any(|p| p[1] <= 61));
+}
+
+#[test]
+fn bounding_square_corner_columns_outside_blast_sphere_are_not_pinned() {
+    let world = flat_terrain_world();
+    let mut journal = SectorRestoreJournal::new();
+
+    // radius = 4.0 => r_ceil = 4. Corner (4, 4) has horizontal dist^2 = 32 > 16.
+    let _res = resolve_he_explosion(&world, &mut journal, [0.5, 64.5, 0.5], 4.0, 3);
+
+    assert!(journal.original_surface_y.contains_key(&(0, 0)));
+    for corner in [(4, 4), (4, -4), (-4, 4), (-4, -4), (4, 3), (-4, 3)] {
+        assert!(
+            !journal.original_surface_y.contains_key(&corner),
+            "corner {corner:?} outside blast sphere must not be pinned"
+        );
+    }
+
+    // Also verify seed_surface_y preserves first-touch semantics.
+    journal.seed_surface_y(0, 0, 99);
+    assert_eq!(journal.original_surface_y.get(&(0, 0)), Some(&64));
+}

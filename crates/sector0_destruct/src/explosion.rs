@@ -8,7 +8,6 @@ use crate::{
 const MAX_BLAST_POWER: f32 = 16.0;
 const FALLOFF_PER_BLOCK: f32 = 0.65;
 const RAY_STEP: f64 = 0.45;
-const COLUMN_SCAN_MARGIN: i32 = 8;
 
 const FACE_OFFSETS: [(u8, [i32; 3]); 6] = [
     (0, [0, -1, 0]), // Down (-Y)
@@ -30,34 +29,40 @@ fn blast_resistance(strength: BlockStrengthClass) -> f32 {
     }
 }
 
-fn find_column_surface_y(
+fn probe_grounded_surface_y(
     world: &impl DestructWorldQuery,
     x: i32,
     z: i32,
-    cy: i32,
-    top_y: i32,
-    bottom_y: i32,
+    start_y: i32,
+    r_ceil: i32,
+    max_crater_depth: i32,
 ) -> Option<i32> {
-    if world.strength([x, cy, z]) != BlockStrengthClass::Air {
-        let mut y = cy;
-        while y < top_y {
-            let next = y.saturating_add(1);
-            if world.strength([x, next, z]) == BlockStrengthClass::Air {
+    let surf_y = if world.strength([x, start_y, z]) != BlockStrengthClass::Air {
+        start_y
+    } else {
+        let min_scan = start_y.saturating_sub(r_ceil.saturating_add(1));
+        let mut y = start_y;
+        let mut found = None;
+        while y > min_scan {
+            y = y.saturating_sub(1);
+            if world.strength([x, y, z]) != BlockStrengthClass::Air {
+                found = Some(y);
                 break;
             }
-            y = next;
         }
-        return Some(y);
-    }
+        found?
+    };
 
-    let mut y = cy;
-    while y > bottom_y {
-        y = y.saturating_sub(1);
-        if world.strength([x, y, z]) != BlockStrengthClass::Air {
-            return Some(y);
+    // Floating roofs/bridges have an air gap beneath them; skip pinning so terrain below can still crater.
+    let check_bottom = surf_y.saturating_sub(max_crater_depth);
+    let mut y = check_bottom;
+    while y < surf_y {
+        if world.strength([x, y, z]) == BlockStrengthClass::Air {
+            return None;
         }
+        y = y.saturating_add(1);
     }
-    None
+    Some(surf_y)
 }
 
 fn ray_occlusion_cost(
@@ -156,22 +161,9 @@ pub fn resolve_he_explosion(
     let cy = center[1].floor() as i32;
     let cz = center[2].floor() as i32;
 
-    let scan_top = cy.saturating_add(r_ceil.saturating_add(COLUMN_SCAN_MARGIN));
-    let scan_bottom = cy.saturating_sub(
-        r_ceil
-            .saturating_add(max_crater_depth)
-            .saturating_add(COLUMN_SCAN_MARGIN),
-    );
-
     let mut candidates: Vec<(f64, [i32; 3])> = Vec::new();
     for x in cx.saturating_sub(r_ceil)..=cx.saturating_add(r_ceil) {
         for z in cz.saturating_sub(r_ceil)..=cz.saturating_add(r_ceil) {
-            if !journal.original_surface_y.contains_key(&(x, z))
-                && let Some(surf_y) = find_column_surface_y(world, x, z, cy, scan_top, scan_bottom)
-            {
-                journal.record_surface_y(x, z, surf_y);
-            }
-
             for y in cy.saturating_sub(r_ceil)..=cy.saturating_add(r_ceil) {
                 let pos = [x, y, z];
                 let d_sq = dist_sq_to_voxel(center, pos);
@@ -187,6 +179,7 @@ pub fn resolve_he_explosion(
     let mut broken_blocks = Vec::new();
     let mut broken_set = HashSet::new();
     let mut surviving_blocked = HashSet::new();
+    let mut ungrounded_cols: HashSet<(i32, i32)> = HashSet::new();
 
     for (d_sq, pos) in candidates {
         let strength = world.strength(pos);
@@ -198,8 +191,22 @@ pub fn resolve_he_explosion(
             continue;
         }
 
-        if let Some(&orig_surface_y) = journal.original_surface_y.get(&(pos[0], pos[2])) {
-            let min_breakable_exclusive = orig_surface_y.saturating_sub(max_crater_depth);
+        let col = (pos[0], pos[2]);
+        let orig_surface_y = if let Some(&y) = journal.original_surface_y.get(&col) {
+            Some(y)
+        } else if ungrounded_cols.contains(&col) {
+            None
+        } else if let Some(surf_y) =
+            probe_grounded_surface_y(world, pos[0], pos[2], cy, r_ceil, max_crater_depth)
+        {
+            Some(journal.seed_surface_y(pos[0], pos[2], surf_y))
+        } else {
+            ungrounded_cols.insert(col);
+            None
+        };
+
+        if let Some(orig_y) = orig_surface_y {
+            let min_breakable_exclusive = orig_y.saturating_sub(max_crater_depth);
             if pos[1] <= min_breakable_exclusive {
                 surviving_blocked.insert(pos);
                 continue;

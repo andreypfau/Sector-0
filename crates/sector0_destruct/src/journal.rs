@@ -12,9 +12,14 @@ impl SectorRestoreJournal {
         Self::default()
     }
 
+    /// Seeds the pre-destruction surface Y for `(x, z)` only on first touch.
+    pub fn seed_surface_y(&mut self, x: i32, z: i32, surface_y: i32) -> i32 {
+        *self.original_surface_y.entry((x, z)).or_insert(surface_y)
+    }
+
     /// Records the pre-destruction surface Y for `(x, z)` only on first touch.
     pub fn record_surface_y(&mut self, x: i32, z: i32, surface_y: i32) -> i32 {
-        *self.original_surface_y.entry((x, z)).or_insert(surface_y)
+        self.seed_surface_y(x, z, surface_y)
     }
 
     /// Records a block's original raw state ID only on its first break.
