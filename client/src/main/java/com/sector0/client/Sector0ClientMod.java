@@ -21,10 +21,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final VehicleAssetRegistry ASSET_REGISTRY = new VehicleAssetRegistry();
 	private static final OpticsState OPTICS_STATE = new OpticsState();
 	private static final VehicleInputController INPUT_CONTROLLER = new VehicleInputController(
-		WORLD_STATE,
-		ASSET_REGISTRY,
-		OPTICS_STATE,
-		Sector0Network::send
+		WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, Sector0Network::send
 	);
 
 	public static ClientWorldState worldState() {
@@ -50,6 +47,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		Sector0WorldRenderer.setFlirActiveSupplier(OPTICS_STATE::isFlirActive);
 		Sector0Keybinds.register(WORLD_STATE, ASSET_REGISTRY, INPUT_CONTROLLER);
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
+		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
 				INPUT_CONTROLLER.setLocalPlayerEntityId(client.player.getId());

@@ -33,6 +33,9 @@ class XRayProjectionTest {
 		);
 		assertEquals(0.0f, BallisticReticleMath.ballisticDropMeters(Float.NaN, 1680.0f, 0.00018f), 1e-6f);
 		assertEquals(0.0f, BallisticReticleMath.ballisticDropMeters(1000.0f, 0.0f, 0.00018f), 1e-6f);
+		float dropPx1x = BallisticReticleMath.dropPixels(1000.0f, 1680.0f, 0.00018f, 70.0f, 720);
+		float dropPx10x = BallisticReticleMath.dropPixels(1000.0f, 1680.0f, 0.00018f, 7.0f, 720);
+		assertTrue(dropPx1x > 0.5f && dropPx10x > dropPx1x * 9.0f, "Expected dropPixels to scale with zoom");
 
 		Matrix4f viewProj = new Matrix4f().perspective((float) Math.toRadians(70.0), 16.0f / 9.0f, 0.05f, 1000.0f);
 		Optional<float[]> center = BallisticReticleMath.projectWorldToScreen(
