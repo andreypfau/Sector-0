@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sector0_data",
+    "crates/sector0_protocol",
+    "crates/sector0_vehicle_physics",
+    "crates/sector0_ballistics",
+    "crates/sector0_medical",
+    "crates/sector0_destruct",
+    "crates/sector0_server",
+]
+default-members = ["crates/sector0_server"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+glam = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+bytes = "1"
+tokio = { version = "1.48", features = ["full"] }
+tracing-subscriber = "0.3"
+bevy_app = "0.20.1"
+bevy_asset = "0.20.1"
+bevy_ecs = { version = "0.20.1", features = ["debug"] }
+bevy_log = "0.20.1"
+bevy_math = "0.20.1"
+bevy_state = "0.20.1"
+bevy_time = "0.20.1"
+sector0_data = { path = "crates/sector0_data" }
+sector0_protocol = { path = "crates/sector0_protocol" }
+sector0_vehicle_physics = { path = "crates/sector0_vehicle_physics" }
+sector0_ballistics = { path = "crates/sector0_ballistics" }
+sector0_medical = { path = "crates/sector0_medical" }
+sector0_destruct = { path = "crates/sector0_destruct" }
+mcrs_command = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_assets = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_server = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_engine = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_engine_edge = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_engine_host = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_engine_shared = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_engine_world = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_engine_player = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_engine_server = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_engine_block = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_engine_registries = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_network = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
+mcrs_minecraft_protocol = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_protocol_game = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_command = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_command_argument = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_command_engine = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_command_vanilla = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_vanilla_light = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_vanilla_worldgen = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_server_settings = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_console = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_lang = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_client_jar = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_block = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
+mcrs_minecraft_item = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
+mcrs_minecraft_core = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_datapack = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_dimension = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_dimension_environment = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_entity_key = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_game_mode = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
+mcrs_minecraft_heightmap = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", default-features = false }
+mcrs_minecraft_chunk = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
+mcrs_minecraft_keys = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", default-features = false }
+mcrs_minecraft_pose = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
+mcrs_minecraft_registries = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
+mcrs_minecraft_resource = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_simulation = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_text = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_volume = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_wire = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_voxel = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }

@@ -1,0 +1,18 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+pub mod armor_trace;
+pub mod damage;
+pub mod projectile;
+pub mod xray;
+
+pub use armor_trace::{BoneWorldTransforms, PlateHit, trace_armor_layers};
+pub use damage::{
+    BLOWOUT_VENT_DURATION_S, BallisticHitOutcome, CREW_SWAP_DURATION_S, DamageTickEvents,
+    ModuleRuntimeState, VehicleDamageState, VehicleFirepowerFactors, VehicleMobilityFactors,
+    resolve_vehicle_hit, step_damage_timers, trigger_fpe,
+};
+pub use projectile::{ProjectileState, step_projectile};
+pub use xray::build_xray_hit;

@@ -1,0 +1,266 @@
+use std::f32::consts::PI;
+
+use glam::{DVec3, Quat, Vec3};
+use sector0_data::vehicle::TurretDef;
+
+/// Hull-relative yaw/pitch angles (radians) and stabilizer frame history for main turret & RCWS.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TurretState {
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub rcws_yaw_rad: f32,
+    pub rcws_pitch_rad: f32,
+    /// Previous chassis rotation seen by `step_turret` for 2-axis pitch/roll disturbance rejection.
+    pub prev_chassis_rot: Option<Quat>,
+    /// Previous turret-mounted parent rotation seen by `step_rcws`.
+    pub prev_rcws_parent_rot: Option<Quat>,
+}
+
+/// Steps ONLY the main turret (`yaw_rad`, `pitch_rad`) toward `desired_aim` in world space using
+/// War Thunder decoupled slew limits, 2-axis pitch/roll stabilization, and engine-deck clamp.
+/// Call [`step_rcws`] explicitly for the RCWS cupola.
+#[allow(clippy::too_many_arguments)]
+pub fn step_turret(
+    turret: &mut TurretState,
+    chassis_rot: Quat,
+    chassis_pos: DVec3,
+    desired_aim: DVec3,
+    def: &TurretDef,
+    dt: f32,
+    stabilizer_on: bool,
+    traverse_mult: f32,
+) {
+    if !inputs_valid(chassis_rot, chassis_pos, desired_aim, dt, traverse_mult) {
+        return;
+    }
+    sanitize_turret(turret);
+
+    let rot = chassis_rot.normalize();
+    let mult = traverse_mult.max(0.0);
+    let stab = stabilizer_on && def.has_stabilizer;
+    let deck_clamp = Some((
+        def.engine_deck_min_pitch_deg.to_radians(),
+        def.engine_deck_arc_half_deg.max(0.0).to_radians(),
+    ));
+
+    let (yaw, pitch) = step_gimbal(
+        turret.yaw_rad,
+        turret.pitch_rad,
+        &mut turret.prev_chassis_rot,
+        rot,
+        chassis_pos,
+        desired_aim,
+        def.max_traverse_deg_per_sec,
+        def.max_elevation_deg_per_sec,
+        def.min_pitch_deg,
+        def.max_pitch_deg,
+        deck_clamp,
+        dt,
+        stab,
+        mult,
+    );
+    turret.yaw_rad = yaw;
+    turret.pitch_rad = pitch;
+}
+
+/// Steps the RCWS cupola (`rcws_yaw_rad`, `rcws_pitch_rad`) toward `rcws_desired_aim`
+/// (passing driver aim when unmanned or 2nd-player aim when manned).
+#[allow(clippy::too_many_arguments)]
+pub fn step_rcws(
+    turret: &mut TurretState,
+    chassis_rot: Quat,
+    chassis_pos: DVec3,
+    rcws_desired_aim: DVec3,
+    def: &TurretDef,
+    dt: f32,
+    stabilizer_on: bool,
+    traverse_mult: f32,
+) {
+    if !inputs_valid(
+        chassis_rot,
+        chassis_pos,
+        rcws_desired_aim,
+        dt,
+        traverse_mult,
+    ) {
+        return;
+    }
+    if def.rcws_yaw_bone.is_none() && def.rcws_pitch_bone.is_none() {
+        return;
+    }
+    sanitize_turret(turret);
+
+    let rot = chassis_rot.normalize();
+    let stab = stabilizer_on && def.has_stabilizer;
+    // In `.geo.json`, `rcws_mount` is a child of `turret`.
+    let turret_world_rot = rot * Quat::from_rotation_y(turret.yaw_rad);
+    let elev_rate = def
+        .rcws_traverse_deg_per_sec
+        .max(def.max_elevation_deg_per_sec);
+    let (ryaw, rpitch) = step_gimbal(
+        turret.rcws_yaw_rad,
+        turret.rcws_pitch_rad,
+        &mut turret.prev_rcws_parent_rot,
+        turret_world_rot,
+        chassis_pos,
+        rcws_desired_aim,
+        def.rcws_traverse_deg_per_sec,
+        elev_rate,
+        def.rcws_min_pitch_deg,
+        def.rcws_max_pitch_deg,
+        None,
+        dt,
+        stab,
+        traverse_mult.max(0.0),
+    );
+    turret.rcws_yaw_rad = ryaw;
+    turret.rcws_pitch_rad = rpitch;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_gimbal(
+    cur_yaw: f32,
+    cur_pitch: f32,
+    prev_parent_rot: &mut Option<Quat>,
+    parent_rot: Quat,
+    origin_pos: DVec3,
+    desired_aim: DVec3,
+    traverse_deg_s: f32,
+    elev_deg_s: f32,
+    min_pitch_deg: f32,
+    max_pitch_deg: f32,
+    deck_clamp: Option<(f32, f32)>,
+    dt: f32,
+    stabilizer_on: bool,
+    mult: f32,
+) -> (f32, f32) {
+    let prev_rot = prev_parent_rot.unwrap_or(parent_rot);
+    *prev_parent_rot = Some(parent_rot);
+
+    let to_target = desired_aim - origin_pos;
+    if to_target.length_squared() < 1e-8 {
+        return (cur_yaw, cur_pitch);
+    }
+
+    let world_dir = to_target.normalize().as_vec3();
+    let local_dir = (parent_rot.inverse() * world_dir).normalize_or_zero();
+    if local_dir.length_squared() < 1e-6 {
+        return (cur_yaw, cur_pitch);
+    }
+
+    let desired_yaw = (-local_dir.x).atan2(-local_dir.z);
+    let max_yaw_step = traverse_deg_s.max(0.0).to_radians() * mult * dt;
+    let yaw_err = wrap_angle_pi(desired_yaw - cur_yaw);
+    let new_yaw = wrap_angle_pi(cur_yaw + yaw_err.clamp(-max_yaw_step, max_yaw_step));
+
+    let base_min = min_pitch_deg.to_radians();
+    let base_max = max_pitch_deg.to_radians().max(base_min);
+    let eff_min = match deck_clamp {
+        Some((deck_min, half_arc)) => {
+            let rear_dist = wrap_angle_pi(new_yaw - PI).abs();
+            if rear_dist <= half_arc {
+                base_min.max(deck_min).min(base_max)
+            } else {
+                base_min
+            }
+        }
+        None => base_min,
+    };
+
+    // Evaluate elevation in the post-yaw turret frame so sloped hulls preserve world elevation at new_yaw.
+    let post_yaw_rot = parent_rot * Quat::from_rotation_y(new_yaw);
+    let target_pitch = pitch_in_turret_frame(post_yaw_rot, world_dir).clamp(eff_min, base_max);
+
+    // 2-axis stabilizer rejects hull pitch/roll deltas from prev_rot before applying bounded manual slew.
+    let stabilized_pitch = if stabilizer_on && mult > 0.0 {
+        let prev_barrel_world = prev_rot
+            * Quat::from_rotation_y(cur_yaw)
+            * Quat::from_rotation_x(cur_pitch)
+            * Vec3::NEG_Z;
+        let full_stab = pitch_in_turret_frame(post_yaw_rot, prev_barrel_world);
+        let authority = mult.clamp(0.0, 1.0);
+        (cur_pitch + (full_stab - cur_pitch) * authority).clamp(eff_min, base_max)
+    } else {
+        cur_pitch.clamp(eff_min, base_max)
+    };
+
+    let manual_step = elev_deg_s.max(0.0).to_radians() * mult * dt;
+    let delta_pitch = target_pitch - stabilized_pitch;
+    let new_pitch =
+        (stabilized_pitch + delta_pitch.clamp(-manual_step, manual_step)).clamp(eff_min, base_max);
+
+    (new_yaw, new_pitch)
+}
+
+fn pitch_in_turret_frame(turret_rot: Quat, world_dir: Vec3) -> f32 {
+    let t_fwd = turret_rot * Vec3::NEG_Z;
+    let horiz_fwd = Vec3::new(t_fwd.x, 0.0, t_fwd.z);
+    let world_horiz = (world_dir.x * world_dir.x + world_dir.z * world_dir.z).sqrt();
+    let aligned_world = if horiz_fwd.length_squared() > 1e-6 && world_horiz > 1e-5 {
+        horiz_fwd.normalize() * world_horiz + Vec3::Y * world_dir.y
+    } else {
+        world_dir
+    };
+    let local = (turret_rot.inverse() * aligned_world).normalize_or_zero();
+    if local.length_squared() < 1e-6 {
+        0.0
+    } else {
+        let h = (local.x * local.x + local.z * local.z).sqrt();
+        local.y.atan2(h)
+    }
+}
+
+fn inputs_valid(
+    chassis_rot: Quat,
+    chassis_pos: DVec3,
+    desired_aim: DVec3,
+    dt: f32,
+    traverse_mult: f32,
+) -> bool {
+    dt.is_finite()
+        && dt > 0.0
+        && traverse_mult.is_finite()
+        && chassis_rot.is_finite()
+        && chassis_rot.length_squared() > 1e-8
+        && chassis_pos.is_finite()
+        && desired_aim.is_finite()
+}
+
+fn sanitize_turret(turret: &mut TurretState) {
+    if !turret.yaw_rad.is_finite() {
+        turret.yaw_rad = 0.0;
+    }
+    if !turret.pitch_rad.is_finite() {
+        turret.pitch_rad = 0.0;
+    }
+    if !turret.rcws_yaw_rad.is_finite() {
+        turret.rcws_yaw_rad = 0.0;
+    }
+    if !turret.rcws_pitch_rad.is_finite() {
+        turret.rcws_pitch_rad = 0.0;
+    }
+    if turret
+        .prev_chassis_rot
+        .is_some_and(|q| !q.is_finite() || q.length_squared() <= 1e-8)
+    {
+        turret.prev_chassis_rot = None;
+    }
+    if turret
+        .prev_rcws_parent_rot
+        .is_some_and(|q| !q.is_finite() || q.length_squared() <= 1e-8)
+    {
+        turret.prev_rcws_parent_rot = None;
+    }
+}
+
+fn wrap_angle_pi(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let two_pi = 2.0 * PI;
+    let mut a = (angle + PI).rem_euclid(two_pi) - PI;
+    if a <= -PI {
+        a += two_pi;
+    }
+    a
+}

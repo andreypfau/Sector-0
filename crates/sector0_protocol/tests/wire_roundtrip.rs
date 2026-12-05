@@ -1,0 +1,584 @@
+use sector0_protocol::limits::{
+    MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS, MAX_STR_LEN,
+    MAX_WHEELS_PER_SIDE,
+};
+use sector0_protocol::messages::*;
+use sector0_protocol::{
+    CHANNEL, PROTOCOL_VERSION, ProtocolError, decode_client, decode_server, encode_client,
+    encode_server,
+};
+
+fn sample_vehicle_input() -> VehicleInputMsg {
+    VehicleInputMsg {
+        vehicle_id: 7,
+        seq: 42,
+        throttle: 0.85,
+        steer: -0.25,
+        brake: false,
+        aim_world: [120.5, 65.25, -310.0],
+        fire_primary: true,
+        fire_secondary: false,
+        selected_ammo_slot: 1,
+        headlights_on: true,
+        stabilizer_on: true,
+        optic_mode: OpticMode::Flir,
+        optic_zoom_index: 2,
+    }
+}
+
+fn sample_vehicle_state() -> VehicleStateMsg {
+    VehicleStateMsg {
+        vehicle_id: 7,
+        tick: 1200,
+        pos: [100.125, 64.0, -250.5],
+        vel: [8.5, -0.1, -12.25],
+        yaw_rad: 0.45,
+        pitch_rad: -0.03,
+        roll_rad: 0.02,
+        turret_yaw_rad: 1.2,
+        turret_pitch_rad: 0.08,
+        rcws_yaw_rad: -0.6,
+        rcws_pitch_rad: 0.15,
+        gear: 4,
+        engine_rpm: 2150.0,
+        left_wheel_offsets: vec![-0.12, -0.08, 0.0, 0.04, 0.06, -0.02, -0.1],
+        right_wheel_offsets: vec![-0.10, -0.05, 0.02, 0.03, 0.05, 0.0, -0.08],
+        left_track_distance: 48.25,
+        right_track_distance: 49.1,
+        left_slip: 0.05,
+        right_slip: 0.08,
+        barrel_heat: vec![0.1, 0.45, 0.82],
+        lrf_distance_m: Some(1420.5),
+        reload_progress: 0.75,
+        crew_swap_timer_s: Some(4.5),
+        flags: FLAG_HEADLIGHTS | FLAG_STABILIZER | FLAG_BLOWOUT_VENTING,
+        selected_ammo_slot: 0,
+        bustle_ammo_count: 34,
+        hull_ammo_count: 6,
+        smoke_charges: 8,
+        fpe_charges: 2,
+        crew_alive_mask: 0b1111,
+        module_health: vec![
+            ModuleStatusEntry {
+                id: "engine".into(),
+                hp_ratio: 0.92,
+                destroyed: false,
+            },
+            ModuleStatusEntry {
+                id: "bustle_ammo".into(),
+                hp_ratio: 0.0,
+                destroyed: true,
+            },
+        ],
+    }
+}
+
+fn sample_xray_hit() -> XRayHitMsg {
+    XRayHitMsg {
+        target_vehicle_id: 9,
+        target_spec_id: "m1a2_sepv3_abrams".into(),
+        shell_id: "m829a4".into(),
+        impact_kind: ImpactKind::Penetration,
+        target_turret_yaw_rad: 0.35,
+        target_turret_pitch_rad: -0.04,
+        entry_point: [12.0, 28.0, -34.0],
+        path_points: vec![[12.0, 28.0, -34.0], [4.0, 26.5, -18.0], [-1.0, 25.0, -2.0]],
+        spall_rays: vec![
+            SpallRay {
+                origin: [4.0, 26.5, -18.0],
+                end: [0.5, 24.0, -6.0],
+            },
+            SpallRay {
+                origin: [4.0, 26.5, -18.0],
+                end: [7.5, 29.0, -5.0],
+            },
+        ],
+        module_deltas: vec![
+            ModuleDamageDelta {
+                id: "breech".into(),
+                new_hp: 40.0,
+                max_hp: 100.0,
+                destroyed: false,
+            },
+            ModuleDamageDelta {
+                id: "gunner".into(),
+                new_hp: 0.0,
+                max_hp: 100.0,
+                destroyed: true,
+            },
+        ],
+        effective_armor_mm: 520.0,
+        penetration_mm: 680.0,
+        target_knocked_out: false,
+    }
+}
+
+#[test]
+fn protocol_constants_match_contract() {
+    assert_eq!(CHANNEL, "sector0:v1");
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_SERVERBOUND_FRAME, 32_767);
+    assert_eq!(MAX_CLIENTBOUND_FRAME, 262_144);
+}
+
+#[test]
+fn roundtrips_every_client_message_variant() {
+    let cases = vec![
+        ClientMessage::VehicleInput(sample_vehicle_input()),
+        ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::SwitchSeat,
+            vehicle_id: 7,
+            seat_id: "rcws_mg".into(),
+        }),
+        ClientMessage::LrfPing(LrfPingMsg {
+            vehicle_id: 7,
+            aim_world: [512.0, 72.5, -1024.25],
+        }),
+        ClientMessage::SmokeDeploy,
+        ClientMessage::FireExtinguisher,
+    ];
+
+    for msg in cases {
+        let bytes = encode_client(&msg).expect("encode_client should succeed");
+        assert!(bytes.len() <= MAX_SERVERBOUND_FRAME);
+        let decoded = decode_client(&bytes).expect("decode_client should succeed");
+        assert_eq!(decoded, msg);
+    }
+}
+
+#[test]
+fn roundtrips_every_server_message_variant() {
+    let mut state_none = sample_vehicle_state();
+    state_none.lrf_distance_m = None;
+    state_none.crew_swap_timer_s = None;
+
+    let cases = vec![
+        ServerMessage::VehicleSpawn(VehicleSpawnMsg {
+            vehicle_id: 7,
+            spec_id: "m1a2_sepv3_abrams".into(),
+            pos: [10.0, 64.0, -20.0],
+            yaw_rad: 0.1,
+            pitch_rad: -0.02,
+            roll_rad: 0.01,
+            turret_yaw_rad: 0.5,
+            turret_pitch_rad: 0.05,
+            rcws_yaw_rad: -0.3,
+            rcws_pitch_rad: 0.1,
+        }),
+        ServerMessage::VehicleDespawn(7),
+        ServerMessage::VehicleState(sample_vehicle_state()),
+        ServerMessage::VehicleState(state_none),
+        ServerMessage::ProjectileSpawn(ProjectileSpawnMsg {
+            projectile_id: 99,
+            owner_vehicle_id: 7,
+            shell_id: "m829a4".into(),
+            origin: [10.5, 66.2, -23.0],
+            velocity: [0.0, 12.0, -1650.0],
+            caliber_mm: 120.0,
+        }),
+        ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+            projectile_id: 99,
+            pos: [10.5, 65.0, -820.0],
+            normal: [0.0, 0.2, 0.98],
+            kind: ImpactKind::Ricochet,
+            hit_vehicle_id: Some(9),
+        }),
+        ServerMessage::XRayHit(sample_xray_hit()),
+        ServerMessage::TurretDetach(TurretDetachMsg {
+            vehicle_id: 9,
+            pos: [10.0, 66.5, -820.0],
+            linear_vel: [1.5, 11.0, -0.8],
+            angular_vel: [2.4, 1.1, -3.2],
+            yaw_rad: 0.35,
+            pitch_rad: 0.12,
+            roll_rad: -0.25,
+        }),
+        ServerMessage::SmokeCloud(SmokeCloudMsg {
+            cloud_id: 3,
+            vehicle_id: 7,
+            center: [18.0, 66.0, -28.0],
+            velocity: [2.5, 0.5, -4.0],
+            radius_m: 6.5,
+            duration_s: 15.0,
+            blocks_thermal: true,
+        }),
+        ServerMessage::BlockDecalBatch(BlockDecalBatchMsg {
+            decals: vec![
+                BlockDecalEntry {
+                    pos: [10, 63, -820],
+                    face: 1,
+                    kind: DecalKind::BlastScorch,
+                },
+                BlockDecalEntry {
+                    pos: [11, 64, -821],
+                    face: 4,
+                    kind: DecalKind::ShrapnelChips,
+                },
+            ],
+        }),
+        ServerMessage::MedicalState(MedicalStateMsg {
+            entity_id: 101,
+            life_state: LifeStateKind::Downed,
+            bleedout_s: 45.0,
+            movement_speed_mult: 0.35,
+            aim_sway_mult: 2.2,
+            zones: [
+                ZoneHealthEntry {
+                    zone: BodyZone::Head,
+                    hp: 35.0,
+                    max_hp: 35.0,
+                    fractured: false,
+                    bleeding: false,
+                },
+                ZoneHealthEntry {
+                    zone: BodyZone::Thorax,
+                    hp: 40.0,
+                    max_hp: 85.0,
+                    fractured: false,
+                    bleeding: true,
+                },
+                ZoneHealthEntry {
+                    zone: BodyZone::Stomach,
+                    hp: 70.0,
+                    max_hp: 70.0,
+                    fractured: false,
+                    bleeding: false,
+                },
+                ZoneHealthEntry {
+                    zone: BodyZone::LeftArm,
+                    hp: 30.0,
+                    max_hp: 60.0,
+                    fractured: true,
+                    bleeding: false,
+                },
+                ZoneHealthEntry {
+                    zone: BodyZone::RightArm,
+                    hp: 60.0,
+                    max_hp: 60.0,
+                    fractured: false,
+                    bleeding: false,
+                },
+                ZoneHealthEntry {
+                    zone: BodyZone::LeftLeg,
+                    hp: 0.0,
+                    max_hp: 65.0,
+                    fractured: true,
+                    bleeding: true,
+                },
+                ZoneHealthEntry {
+                    zone: BodyZone::RightLeg,
+                    hp: 65.0,
+                    max_hp: 65.0,
+                    fractured: false,
+                    bleeding: false,
+                },
+            ],
+        }),
+        ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+            entity_id: 101,
+            pos: [10.0, 64.0, -818.0],
+            impulse: [0.0, 6.0, 12.0],
+            dismemberment: DismembermentKind::ZoneDestroyed,
+            destroyed_zone: Some(BodyZone::Head),
+            spawn_blood_pool: true,
+        }),
+    ];
+
+    for msg in cases {
+        let bytes = encode_server(&msg).expect("encode_server should succeed");
+        assert!(bytes.len() <= MAX_CLIENTBOUND_FRAME);
+        let decoded = decode_server(&bytes).expect("decode_server should succeed");
+        assert_eq!(decoded, msg);
+    }
+}
+
+#[test]
+fn golden_bytes_match_big_endian_header_for_java_parity() {
+    // Client SmokeDeploy: version=1 (0x00 0x01), discriminant=0x04
+    let smoke = encode_client(&ClientMessage::SmokeDeploy).unwrap();
+    assert_eq!(smoke, [0x00, 0x01, 0x04]);
+
+    // Client LrfPing: version=1 (0x00 0x01), discriminant=0x03, vehicle_id=0x01020304, aim=[1.0, -2.0, 0.5]
+    let lrf = encode_client(&ClientMessage::LrfPing(LrfPingMsg {
+        vehicle_id: 0x0102_0304,
+        aim_world: [1.0, -2.0, 0.5],
+    }))
+    .unwrap();
+    assert_eq!(
+        lrf,
+        [
+            0x00, 0x01, // PROTOCOL_VERSION = 1 (BE)
+            0x03, // LrfPing discriminant
+            0x01, 0x02, 0x03, 0x04, // vehicle_id (BE)
+            0x3F, 0x80, 0x00, 0x00, // 1.0f32 (BE)
+            0xC0, 0x00, 0x00, 0x00, // -2.0f32 (BE)
+            0x3F, 0x00, 0x00, 0x00, // 0.5f32 (BE)
+        ]
+    );
+
+    // Server VehicleDespawn(0x11223344): version=1, discriminant=0x02, vehicle_id=0x11223344
+    let despawn = encode_server(&ServerMessage::VehicleDespawn(0x1122_3344)).unwrap();
+    assert_eq!(despawn, [0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44]);
+}
+
+#[test]
+fn rejects_truncated_buffers_unknown_discriminants_and_wrong_version() {
+    // Empty and partial headers
+    assert_eq!(decode_client(&[]), Err(ProtocolError::UnexpectedEof));
+    assert_eq!(decode_client(&[0x00]), Err(ProtocolError::UnexpectedEof));
+    assert_eq!(
+        decode_client(&[0x00, 0x01]),
+        Err(ProtocolError::UnexpectedEof)
+    );
+    assert_eq!(decode_server(&[]), Err(ProtocolError::UnexpectedEof));
+
+    // Wrong protocol version
+    assert_eq!(
+        decode_client(&[0x00, 0x02, 0x04]),
+        Err(ProtocolError::UnsupportedVersion {
+            expected: 1,
+            got: 2
+        })
+    );
+    assert_eq!(
+        decode_server(&[0x00, 0x00, 0x02, 0, 0, 0, 1]),
+        Err(ProtocolError::UnsupportedVersion {
+            expected: 1,
+            got: 0
+        })
+    );
+
+    // Unknown discriminants
+    assert_eq!(
+        decode_client(&[0x00, 0x01, 0xFF]),
+        Err(ProtocolError::UnknownDiscriminant(0xFF))
+    );
+    assert_eq!(
+        decode_server(&[0x00, 0x01, 0x7F]),
+        Err(ProtocolError::UnknownDiscriminant(0x7F))
+    );
+
+    // Every strict prefix truncation of a complex server and client frame must return Err
+    let client_bytes = encode_client(&ClientMessage::VehicleInput(sample_vehicle_input())).unwrap();
+    for len in 0..client_bytes.len() {
+        assert!(
+            decode_client(&client_bytes[..len]).is_err(),
+            "truncated client frame len={len} should fail"
+        );
+    }
+
+    let server_bytes = encode_server(&ServerMessage::XRayHit(sample_xray_hit())).unwrap();
+    for len in 0..server_bytes.len() {
+        assert!(
+            decode_server(&server_bytes[..len]).is_err(),
+            "truncated server frame len={len} should fail"
+        );
+    }
+
+    // Trailing unread bytes rejected
+    let mut with_trailing = encode_client(&ClientMessage::SmokeDeploy).unwrap();
+    with_trailing.push(0xAA);
+    assert_eq!(
+        decode_client(&with_trailing),
+        Err(ProtocolError::TrailingBytes(1))
+    );
+}
+
+#[test]
+fn rejects_oversized_collections_and_frames_without_panic() {
+    // Oversized decal batch count encoded in raw wire bytes (u16 count = MAX_DECAL_BATCH + 1)
+    let over_decals = (MAX_DECAL_BATCH as u16) + 1;
+    let mut raw_decals = vec![0x00, 0x01, 0x09];
+    raw_decals.extend_from_slice(&over_decals.to_be_bytes());
+    assert!(matches!(
+        decode_server(&raw_decals),
+        Err(ProtocolError::LimitExceeded {
+            field: "decals",
+            ..
+        })
+    ));
+
+    // Oversized spall rays count encoded in raw wire bytes inside XRayHit
+    let mut base_xray = encode_server(&ServerMessage::XRayHit(XRayHitMsg {
+        target_vehicle_id: 1,
+        target_spec_id: "a".into(),
+        shell_id: "b".into(),
+        impact_kind: ImpactKind::Penetration,
+        target_turret_yaw_rad: 0.0,
+        target_turret_pitch_rad: 0.0,
+        entry_point: [0.0; 3],
+        path_points: vec![],
+        spall_rays: vec![],
+        module_deltas: vec![],
+        effective_armor_mm: 10.0,
+        penetration_mm: 20.0,
+        target_knocked_out: false,
+    }))
+    .unwrap();
+    // Replace spall_rays count (bytes right before trailing 2 bytes of module_deltas count and 9 bytes tail):
+    // Easier: verify encode_server rejects oversized Vecs cleanly as well.
+    let over_spall = vec![
+        SpallRay {
+            origin: [0.0; 3],
+            end: [1.0; 3]
+        };
+        MAX_SPALL_RAYS + 1
+    ];
+    let mut bad_xray = sample_xray_hit();
+    bad_xray.spall_rays = over_spall;
+    assert!(matches!(
+        encode_server(&ServerMessage::XRayHit(bad_xray)),
+        Err(ProtocolError::LimitExceeded {
+            field: "spall_rays",
+            ..
+        })
+    ));
+
+    // Craft raw XRayHit wire bytes with spall_rays len = MAX_SPALL_RAYS + 1
+    // Layout tail of base_xray: path_points_len(2=0), spall_rays_len(2=0), module_deltas_len(2=0), eff(4), pen(4), ko(1) => offset len-13..len-11
+    let spall_count_offset = base_xray.len() - 13;
+    let over_spall_u16 = (MAX_SPALL_RAYS as u16) + 1;
+    base_xray[spall_count_offset..spall_count_offset + 2]
+        .copy_from_slice(&over_spall_u16.to_be_bytes());
+    assert!(matches!(
+        decode_server(&base_xray),
+        Err(ProtocolError::LimitExceeded {
+            field: "spall_rays",
+            ..
+        })
+    ));
+
+    // Oversized string and wheel list on encode
+    let bad_seat = ClientMessage::SeatAction(SeatActionMsg {
+        kind: SeatActionKind::Enter,
+        vehicle_id: 1,
+        seat_id: "x".repeat(MAX_STR_LEN + 1),
+    });
+    assert!(matches!(
+        encode_client(&bad_seat),
+        Err(ProtocolError::LimitExceeded { .. })
+    ));
+
+    let mut bad_state = sample_vehicle_state();
+    bad_state.left_wheel_offsets = vec![0.0; MAX_WHEELS_PER_SIDE + 1];
+    assert!(matches!(
+        encode_server(&ServerMessage::VehicleState(bad_state)),
+        Err(ProtocolError::LimitExceeded { .. })
+    ));
+
+    // Oversized total frame rejected immediately
+    let too_big = vec![0u8; MAX_SERVERBOUND_FRAME + 1];
+    assert_eq!(
+        decode_client(&too_big),
+        Err(ProtocolError::FrameTooLarge {
+            len: MAX_SERVERBOUND_FRAME + 1,
+            max: MAX_SERVERBOUND_FRAME,
+        })
+    );
+
+    let too_big_srv = vec![0u8; MAX_CLIENTBOUND_FRAME + 1];
+    assert_eq!(
+        decode_server(&too_big_srv),
+        Err(ProtocolError::FrameTooLarge {
+            len: MAX_CLIENTBOUND_FRAME + 1,
+            max: MAX_CLIENTBOUND_FRAME,
+        })
+    );
+}
+
+#[test]
+fn rejects_invalid_tags_and_invalid_utf8() {
+    // Invalid bool tag (0x02) on VehicleInput.brake (offset 19)
+    let mut input_bytes =
+        encode_client(&ClientMessage::VehicleInput(sample_vehicle_input())).unwrap();
+    input_bytes[19] = 0x02;
+    assert_eq!(
+        decode_client(&input_bytes),
+        Err(ProtocolError::InvalidTag {
+            field: "brake",
+            value: 0x02,
+        })
+    );
+
+    // Invalid OpticMode enum tag (0x09) at second-to-last byte
+    let mut optic_bytes =
+        encode_client(&ClientMessage::VehicleInput(sample_vehicle_input())).unwrap();
+    let idx = optic_bytes.len() - 2;
+    optic_bytes[idx] = 0x09;
+    assert_eq!(
+        decode_client(&optic_bytes),
+        Err(ProtocolError::InvalidTag {
+            field: "optic_mode",
+            value: 0x09,
+        })
+    );
+
+    // Invalid UTF-8 in SeatAction.seat_id: version(2)+disc(1)+kind(1)+vehicle_id(4)+len(2)=10
+    let mut seat_bytes = encode_client(&ClientMessage::SeatAction(SeatActionMsg {
+        kind: SeatActionKind::Enter,
+        vehicle_id: 1,
+        seat_id: "ab".into(),
+    }))
+    .unwrap();
+    seat_bytes[10] = 0xFF;
+    seat_bytes[11] = 0xFE;
+    assert_eq!(
+        decode_client(&seat_bytes),
+        Err(ProtocolError::InvalidUtf8 { field: "seat_id" })
+    );
+
+    // Invalid Option tag on CorpseRagdoll.destroyed_zone (second-to-last byte when None)
+    let mut ragdoll_bytes = encode_server(&ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+        entity_id: 1,
+        pos: [0.0; 3],
+        impulse: [0.0; 3],
+        dismemberment: DismembermentKind::IntactRagdoll,
+        destroyed_zone: None,
+        spawn_blood_pool: false,
+    }))
+    .unwrap();
+    let opt_idx = ragdoll_bytes.len() - 2;
+    ragdoll_bytes[opt_idx] = 0x05;
+    assert_eq!(
+        decode_server(&ragdoll_bytes),
+        Err(ProtocolError::InvalidTag {
+            field: "destroyed_zone",
+            value: 0x05,
+        })
+    );
+}
+
+#[test]
+fn rejects_nan_and_infinity_in_aim_world_and_other_floats() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut msg = sample_vehicle_input();
+        msg.aim_world = [0.0, bad, 0.0];
+        assert!(matches!(
+            encode_client(&ClientMessage::VehicleInput(msg)),
+            Err(ProtocolError::NonFiniteFloat { .. })
+        ));
+    }
+
+    // Raw wire bytes containing NaN / +Inf inside VehicleInput.aim_world must fail decode_client
+    let mut valid_bytes =
+        encode_client(&ClientMessage::VehicleInput(sample_vehicle_input())).unwrap();
+    // VehicleInput layout: version(2) + disc(1) + vehicle_id(4) + seq(4) + throttle(4) + steer(4) + brake(1) = 20
+    let aim_offset = 20;
+    for bad_bits in [f32::NAN.to_be_bytes(), f32::INFINITY.to_be_bytes()] {
+        valid_bytes[aim_offset..aim_offset + 4].copy_from_slice(&bad_bits);
+        assert!(matches!(
+            decode_client(&valid_bytes),
+            Err(ProtocolError::NonFiniteFloat { .. })
+        ));
+    }
+
+    // Raw f64::NAN in VehicleState.pos must fail decode_server
+    let mut state_bytes =
+        encode_server(&ServerMessage::VehicleState(sample_vehicle_state())).unwrap();
+    // version(2) + disc(1) + vehicle_id(4) + tick(4) = 11
+    state_bytes[11..19].copy_from_slice(&f64::NAN.to_be_bytes());
+    assert!(matches!(
+        decode_server(&state_bytes),
+        Err(ProtocolError::NonFiniteFloat { .. })
+    ));
+}

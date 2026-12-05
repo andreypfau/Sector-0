@@ -1,0 +1,1902 @@
+#![recursion_limit = "256"]
+
+use std::f32::consts::FRAC_PI_2;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bevy_app::{App, TaskPoolOptions, TaskPoolPlugin};
+use bevy_asset::AssetPlugin;
+use bevy_ecs::entity::Entity;
+use bevy_ecs::message::Messages;
+use bevy_ecs::prelude::With;
+use bevy_ecs::world::World;
+use bevy_math::{DVec3, Vec2};
+use bevy_state::app::{AppExtStates, StatesPlugin};
+use bevy_state::prelude::NextState;
+use bevy_time::{Fixed, Time, TimePlugin};
+use bytes::Bytes;
+use mcrs_minecraft_assets::AppState;
+use mcrs_minecraft_assets::packs::{PackLayering, PackRoots, register_pack_sources};
+use mcrs_minecraft_block::definition::{Blocks, build_block_definitions};
+use mcrs_minecraft_chunk::ColumnHeights;
+use mcrs_minecraft_command_engine::CommandPlugin;
+use mcrs_minecraft_command_vanilla::{VanillaCommands, VanillaCommandsPlugin};
+use mcrs_minecraft_datapack::{
+    AvailablePack, Features, PackFiles, PackSelection, VANILLA_PACK, pack_stack,
+};
+use mcrs_minecraft_dimension::Dimension as DimKey;
+use mcrs_minecraft_dimension_environment::dimension_type::DimensionTypeFile;
+use mcrs_minecraft_engine::drain_dim_spawn_queue;
+use mcrs_minecraft_engine_edge::{
+    Answers, DimInputs, DimInputsPlugin, HostAnchorRef, SessionBundle, deliver_answers,
+};
+use mcrs_minecraft_engine_host::{
+    DimCells, DimCellsPlugin, DimSubAppHandle, JoinPlaced, JoinRequested, ToDim,
+};
+use mcrs_minecraft_engine_player::{PersistedSnapshotExt, PlayerPersistencePlugin};
+use mcrs_minecraft_engine_registries::install_registries;
+use mcrs_minecraft_engine_server::Placement;
+use mcrs_minecraft_engine_shared::{
+    DefaultOpLevel, GameProfile, InboundPlayerDespawn, InboundPlayerPacket, InboundPlayerSpawn,
+    OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket, PacketPayload, PacketTarget,
+    PersistedSnapshot, PlayerOpLevel,
+};
+use mcrs_minecraft_engine_world::entity::physics::Transform;
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+use mcrs_minecraft_engine_world::session::{
+    Owner, Place, PlayerSession, PlayerSessionCounter, SessionPlacement,
+};
+use mcrs_minecraft_engine_world::world::dimension::{Dimension as WorldDim, DimensionTypeConfig};
+use mcrs_minecraft_engine_world::world::storage::column::{
+    ColumnIndex, ColumnPos, ColumnSections, ColumnSlot,
+};
+use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+use mcrs_minecraft_engine_world::world::storage::section_stage::SectionStage;
+use mcrs_minecraft_engine_world::world::sub_app::{
+    DimDespawnQueue, DimSpawnQueue, DimSpawnRequest, DimensionLabel,
+};
+use mcrs_minecraft_engine_world::world_placement::WorldPlacement;
+use mcrs_minecraft_heightmap::{
+    MotionHeightmap, NoLeavesHeightmap, SolidHeightmap, SurfaceHeightmap,
+};
+use mcrs_minecraft_item::{ItemDefinitions, Items};
+use mcrs_minecraft_network::event::Trigger;
+use mcrs_minecraft_network::metrics::PacketDispatcher;
+use mcrs_minecraft_network::{ConnectionState, Instant};
+use mcrs_minecraft_protocol::packets::common;
+use mcrs_minecraft_protocol::packets::table::row_of;
+use mcrs_minecraft_protocol::uuid::Uuid;
+use mcrs_minecraft_protocol::{Bounded, Decode, Encode, Packet, RawBytes, VarInt};
+use mcrs_minecraft_protocol_game::MoveFlags;
+use mcrs_minecraft_protocol_game::serverbound::{
+    ServerboundChatCommand, ServerboundCustomPayload, ServerboundMovePlayerPos,
+    ServerboundPlayerLoaded,
+};
+use mcrs_minecraft_protocol_game::table::game_clientbound;
+use mcrs_minecraft_registries::{Declaration, Registries, Resolver};
+use mcrs_minecraft_resource::{ResourceKeyBuf, ResourceLocation, rl};
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
+
+use sector0_protocol::limits::MAX_SERVERBOUND_FRAME;
+use sector0_protocol::messages::{
+    ClientMessage, FLAG_BLOWOUT_VENTING, FLAG_TURRET_DETACHED, ImpactKind, OpticMode,
+    SeatActionKind, SeatActionMsg, ServerMessage, VehicleInputMsg,
+};
+use sector0_protocol::{PROTOCOL_VERSION, decode_server, encode_client};
+use sector0_server::Sector0ServerPlugin;
+use sector0_server::ballistics_plugin::SpawnProjectileRequest;
+use sector0_server::destruct_plugin::SectorRestoreJournalRes;
+use sector0_server::proving_ground::{
+    BRICK_WALL_X_RANGE, BRICK_WALL_Z, FENCE_X_RANGE, FENCE_Y, FENCE_Z, GROUND_SURFACE_Y,
+    PLAYER_ABRAMS_SPAWN, ProvingGroundState, TARGET_ABRAMS_SPAWN,
+};
+use sector0_server::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleOccupant};
+
+const DRIVER_UUID: Uuid = Uuid::from_u128(0x101);
+const GUNNER2_UUID: Uuid = Uuid::from_u128(0x202);
+
+fn build_test_blocks() -> Blocks {
+    let names = [
+        "minecraft:air",
+        "minecraft:bedrock",
+        "minecraft:stone",
+        "minecraft:grass_block",
+        "minecraft:dirt",
+        "minecraft:oak_fence",
+        "minecraft:bricks",
+        "minecraft:iron_block",
+    ];
+    let mut files = Vec::new();
+    for (id, name) in names.iter().enumerate() {
+        let collision = if *name == "minecraft:air" {
+            "[]"
+        } else {
+            "true"
+        };
+        let occlusion = if *name == "minecraft:air" {
+            "[]"
+        } else {
+            "true"
+        };
+        let resistance = if *name == "minecraft:bedrock" {
+            3_600_000.0
+        } else {
+            6.0
+        };
+        let replaceable = if *name == "minecraft:air" {
+            r#""minecraft:replaceable": {},"#
+        } else {
+            ""
+        };
+        let json = format!(
+            r##"{{
+              "format_version": "1.21.130",
+              "minecraft:block": {{
+                "description": {{
+                  "identifier": "{name}",
+                  "protocol_id": {id},
+                  "base_state_id": {id},
+                  "default_state_id": {id}
+                }},
+                "components": {{
+                  "minecraft:light_emission": 0,
+                  "minecraft:light_dampening": 15,
+                  "minecraft:friction": 0.6,
+                  "minecraft:map_color": "#707070",
+                  "minecraft:collision_box": {collision},
+                  "minecraft:selection_box": {collision},
+                  "minecraft:destructible_by_explosion": {{ "explosion_resistance": {resistance} }},
+                  "minecraft:redstone_conductivity": {{ "redstone_conductor": false }},
+                  "minecraft:movable": {{ "movement_type": "push_pull" }},
+                  "minecraft:instrument_sound": {{ "down": "harp" }},
+                  {replaceable}
+                  "minecraft:destructible_by_mining": true,
+                  "mcrs:use_shape_for_light_occlusion": false,
+                  "mcrs:occlusion_shape": {occlusion},
+                  "mcrs:emissive_rendering": false
+                }},
+                "permutations": []
+              }}
+            }}"##
+        );
+        files.push((format!("{name}.json"), json.into_bytes()));
+    }
+    let (defs, _) = build_block_definitions(&names, files).expect("test block definitions build");
+    Blocks(Arc::new(defs))
+}
+
+fn build_test_registries() -> Registries {
+    let declarations = vec![
+        Declaration::fixed(rl!("minecraft:block").into(), vec![]),
+        Declaration::fixed(rl!("minecraft:timeline").into(), vec![]),
+        Declaration::fixed(rl!("minecraft:world_clock").into(), vec![]),
+        Declaration::data::<DimensionTypeFile>().into(),
+    ];
+    let selected = pack_stack(
+        &PackSelection::default(),
+        &[AvailablePack::vanilla()],
+        &Features::default(),
+        true,
+    );
+    let mut files = PackFiles::default();
+    files.insert(
+        VANILLA_PACK,
+        "data/minecraft/tags/block/infiniburn_overworld.json",
+        br#"{"values": []}"#,
+    );
+    files.insert(
+        VANILLA_PACK,
+        "data/minecraft/dimension_type/overworld.json",
+        br##"{
+          "has_skylight": true,
+          "has_ceiling": false,
+          "has_ender_dragon_fight": false,
+          "coordinate_scale": 1.0,
+          "min_y": -64,
+          "height": 384,
+          "logical_height": 384,
+          "infiniburn": "#minecraft:infiniburn_overworld",
+          "ambient_light": 0.0,
+          "monster_spawn_block_light_limit": 0,
+          "monster_spawn_light_level": 7,
+          "timelines": []
+        }"##,
+    );
+    let (registries, _) = Registries::load(declarations, Arc::new(selected.stack), files)
+        .expect("minimal test registries load");
+    registries
+}
+
+struct TestServer {
+    app: App,
+    dim: Entity,
+    host_dim: Entity,
+    sub_app_dim: Entity,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin {
+            task_pool_options: TaskPoolOptions::with_num_threads(2),
+        });
+        register_pack_sources(
+            &mut app,
+            &PackRoots {
+                assets: ".".to_owned(),
+                vanilla: PathBuf::from("."),
+            },
+            PackLayering {
+                local_packs: Vec::new(),
+                builtin: |_| None,
+            },
+        );
+        app.add_plugins(AssetPlugin {
+            watch_for_changes_override: Some(false),
+            file_path: ".".to_owned(),
+            ..Default::default()
+        });
+        app.add_plugins(TimePlugin);
+        app.insert_resource(Time::<Fixed>::from_hz(20.0));
+        app.add_plugins(StatesPlugin);
+        app.add_plugins(PlayerPersistencePlugin);
+        app.init_state::<AppState>();
+
+        app.add_message::<OutboundPlayerPacket>();
+        app.add_message::<InboundPlayerPacket>();
+        app.add_message::<OutboundPlayerAttached>();
+        app.add_message::<InboundPlayerDespawn>();
+        app.add_message::<JoinRequested>();
+        app.add_message::<JoinPlaced>();
+        app.init_resource::<DimSpawnQueue>();
+        app.init_resource::<DimDespawnQueue>();
+        app.init_resource::<PlayerSessionCounter>();
+        app.insert_resource(WorldPlacement(Placement::Inline));
+        app.add_plugins((DimCellsPlugin, DimInputsPlugin));
+
+        let blocks = build_test_blocks();
+        let registries = build_test_registries();
+        let items = Items(Arc::new(ItemDefinitions::default()));
+        install_registries(app.world_mut(), registries.clone(), blocks, items);
+
+        app.add_plugins(CommandPlugin::<VanillaCommands>::new());
+        app.add_plugins(VanillaCommandsPlugin);
+        app.add_plugins(Sector0ServerPlugin);
+
+        app.insert_resource(OpList::new([OpListEntry {
+            uuid: DRIVER_UUID,
+            name: "Driver".into(),
+            level: 2,
+            bypasses_player_limit: false,
+        }]));
+        app.insert_resource(DefaultOpLevel(PlayerOpLevel(0)));
+
+        app.finish();
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Playing);
+        app.update();
+
+        // Advance host entity IDs before spawning the overworld dimension so host
+        // DimensionLabel(dim) is guaranteed distinct from sub-app WorldDim.
+        for _ in 0..16 {
+            app.world_mut().spawn_empty();
+        }
+        let dim_type = Resolver::id(
+            &registries,
+            &ResourceKeyBuf::from_location(rl!("minecraft:overworld").into()),
+        )
+        .expect("overworld dimension type exists");
+        app.world_mut()
+            .resource_mut::<DimSpawnQueue>()
+            .0
+            .push(DimSpawnRequest {
+                dimension: ResourceKeyBuf::from_location(rl!("minecraft:overworld").into()),
+                dimension_type: dim_type,
+            });
+        drain_dim_spawn_queue(&mut app);
+
+        let dim = app
+            .world()
+            .try_query::<(Entity, &DimSubAppHandle, &ResourceKeyBuf<DimKey>)>()
+            .expect("dim handle query")
+            .iter(app.world())
+            .find(|(_, _, key)| key.as_str() == "minecraft:overworld")
+            .map(|(entity, _, _)| entity)
+            .expect("overworld spawned");
+
+        let (host_dim, sub_app_dim) = {
+            let mut cells = app.world_mut().resource_mut::<DimCells>();
+            let sub = cells
+                .cell_sub_apps_mut(dim)
+                .next()
+                .expect("dim sub_app")
+                .world_mut();
+            let host_dim = sub.resource::<DimensionLabel>().0;
+            let sub_app_dim = sub
+                .query_filtered::<Entity, With<WorldDim>>()
+                .single(sub)
+                .expect("sub-app WorldDim exists");
+            (host_dim, sub_app_dim)
+        };
+        assert_eq!(host_dim, dim);
+        assert_ne!(host_dim, sub_app_dim);
+
+        let mut server = Self {
+            app,
+            dim,
+            host_dim,
+            sub_app_dim,
+        };
+        server.load_flat_columns(-2..=2, -4..=2);
+        server.ticks_all(2);
+        server
+    }
+
+    fn dim_world(&mut self) -> &mut World {
+        self.app
+            .world_mut()
+            .resource_mut::<DimCells>()
+            .into_inner()
+            .cell_sub_apps_mut(self.dim)
+            .next()
+            .expect("dim sub_app")
+            .world_mut()
+    }
+
+    fn load_flat_columns(
+        &mut self,
+        cx_range: std::ops::RangeInclusive<i32>,
+        cz_range: std::ops::RangeInclusive<i32>,
+    ) {
+        let world = self.dim_world();
+        let blocks = world.resource::<Blocks>().clone();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let dirt = blocks.default_state("minecraft:dirt").unwrap();
+        let grass = blocks.default_state("minecraft:grass_block").unwrap();
+        let bedrock = blocks.default_state("minecraft:bedrock").unwrap();
+
+        let (dimension, config) = world
+            .query_filtered::<(Entity, &DimensionTypeConfig), With<WorldDim>>()
+            .single(world)
+            .map(|(e, c)| (e, *c))
+            .unwrap();
+        let min_section = config.min_y >> 4;
+        let section_count = config.section_count as usize;
+
+        let flat_section = GROUND_SURFACE_Y >> 4;
+        for cx in cx_range {
+            for cz in cz_range.clone() {
+                let mut sections = ColumnSections::new(min_section, section_count);
+                for chunk_y in min_section..min_section + config.section_count as i32 {
+                    let states = if chunk_y < flat_section {
+                        SectionStates::homogeneous(stone)
+                    } else if chunk_y == flat_section {
+                        let mut s = SectionStates::homogeneous(BlockStateId::AIR);
+                        for lx in 0..16_u8 {
+                            for lz in 0..16_u8 {
+                                s.set(LocalPos::new(lx, 0, lz), bedrock);
+                                s.set(LocalPos::new(lx, 1, lz), dirt);
+                                s.set(LocalPos::new(lx, 2, lz), dirt);
+                                s.set(LocalPos::new(lx, 3, lz), grass);
+                            }
+                        }
+                        s
+                    } else {
+                        SectionStates::homogeneous(BlockStateId::AIR)
+                    };
+                    let section = world.spawn(SectionStage::Loaded).id();
+                    let pos = SectionPos::new(cx, chunk_y, cz);
+                    let mut index = world.get_mut::<SectionIndex>(dimension).unwrap();
+                    index.insert(pos, section);
+                    index.land(pos, section, ChunkBlocks::new(states), None, false);
+                    sections.set_loaded(chunk_y, section);
+                }
+                let mut surface = ColumnHeights::new(config.height, config.min_y);
+                for x in 0..16 {
+                    for z in 0..16 {
+                        surface.set(x, z, GROUND_SURFACE_Y);
+                    }
+                }
+                let col = world
+                    .spawn((
+                        sections,
+                        SurfaceHeightmap(surface.clone()),
+                        SolidHeightmap(surface.clone()),
+                        MotionHeightmap(surface.clone()),
+                        NoLeavesHeightmap(surface),
+                    ))
+                    .id();
+                world.get_mut::<ColumnIndex>(dimension).unwrap().insert(
+                    ColumnPos::new(cx, cz),
+                    ColumnSlot {
+                        entity: col,
+                        section_count: config.section_count,
+                    },
+                );
+            }
+        }
+    }
+
+    fn join_player(&mut self, uuid: Uuid, name: &str, pos: DVec3) -> (Entity, PlayerSession) {
+        let session = self
+            .app
+            .world_mut()
+            .resource_mut::<PlayerSessionCounter>()
+            .next();
+        let anchor = self
+            .app
+            .world_mut()
+            .spawn((
+                GameProfile {
+                    id: uuid,
+                    username: name.into(),
+                    properties: Vec::new(),
+                },
+                SessionBundle::placed(session, SessionPlacement::new(Place::Joining(self.dim), 0)),
+            ))
+            .id();
+        self.app.world_mut().spawn(HostAnchorRef(anchor));
+        let snapshot = PersistedSnapshot::joining_player(uuid, name.into(), pos, Vec2::ZERO, None);
+        let sent = self
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .send_control(
+                self.dim,
+                ToDim::Spawn(InboundPlayerSpawn {
+                    session,
+                    snapshot,
+                    dimensions: Vec::new().into(),
+                }),
+            );
+        assert!(sent);
+        self.ticks_all(2);
+        // Mark client loaded so movement packets process immediately
+        self.send_packet(session, &ServerboundPlayerLoaded);
+        self.ticks_all(1);
+        (anchor, session)
+    }
+
+    fn send_packet<P: Packet + Encode>(&mut self, session: PlayerSession, packet: &P) {
+        let mut data = Vec::new();
+        packet.encode(&mut data).unwrap();
+        let data = Bytes::from(data);
+        let trigger = PacketDispatcher::serverbound()
+            .with_play(mcrs_minecraft_engine_edge::GAME_SERVERBOUND)
+            .dispatch(ConnectionState::Game, P::ID, &data)
+            .unwrap();
+        let sent = self
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .try_send_serverbound(
+                self.dim,
+                InboundPlayerPacket {
+                    session,
+                    id: P::ID,
+                    data,
+                    trigger,
+                    acknowledged_tick: 0,
+                    arrival: Instant::now(),
+                },
+            );
+        assert!(sent.is_ok());
+    }
+
+    fn send_sector0_raw(&mut self, session: PlayerSession, payload_bytes: &[u8]) {
+        let channel: ResourceLocation<'_> = rl!("sector0:v1");
+        let pkt = ServerboundCustomPayload(common::serverbound::Payload::Raw(
+            common::serverbound::CustomPayload {
+                channel,
+                data: Bounded(RawBytes(payload_bytes)),
+            },
+        ));
+        self.send_packet(session, &pkt);
+    }
+
+    fn send_sector0_unbounded_raw(&mut self, session: PlayerSession, payload_bytes: &[u8]) {
+        let channel: ResourceLocation<'_> = rl!("sector0:v1");
+        let mut data = Vec::with_capacity(16 + payload_bytes.len());
+        channel.encode(&mut data).unwrap();
+        data.extend_from_slice(payload_bytes);
+        let id = row_of(
+            mcrs_minecraft_protocol_game::table::game_serverbound::NAMES,
+            "custom_payload",
+        )
+        .unwrap();
+        let sent = self
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .try_send_serverbound(
+                self.dim,
+                InboundPlayerPacket {
+                    session,
+                    id,
+                    data: Bytes::from(data),
+                    trigger: Some(Trigger::of::<ServerboundCustomPayload<'static>>()),
+                    acknowledged_tick: 0,
+                    arrival: Instant::now(),
+                },
+            );
+        assert!(sent.is_ok());
+    }
+
+    fn send_sector0(&mut self, session: PlayerSession, msg: &ClientMessage) {
+        let bytes = encode_client(msg).expect("client msg encodes");
+        self.send_sector0_raw(session, &bytes);
+    }
+
+    fn send_command(&mut self, session: PlayerSession, cmd: &str) {
+        self.send_packet(
+            session,
+            &ServerboundChatCommand {
+                command: Bounded(cmd),
+            },
+        );
+    }
+
+    fn ticks_all(&mut self, n: usize) -> Vec<OutboundPlayerPacket> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            self.app.update();
+            mcrs_minecraft_engine_server::runner::between_ticks(&mut self.app);
+            deliver_answers(self.app.world_mut(), Answers::All);
+            out.extend(
+                self.app
+                    .world_mut()
+                    .resource_mut::<Messages<OutboundPlayerPacket>>()
+                    .drain(),
+            );
+        }
+        out
+    }
+
+    fn player_entity(&mut self, session: PlayerSession) -> Entity {
+        let world = self.dim_world();
+        world
+            .query_filtered::<(Entity, &Owner), With<Player>>()
+            .iter(world)
+            .find(|(_, owner)| owner.0 == session)
+            .map(|(e, _)| e)
+            .expect("player exists in dim")
+    }
+
+    fn block_at(&mut self, x: i32, y: i32, z: i32) -> BlockStateId {
+        let world = self.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        let mut state: bevy_ecs::system::SystemState<
+            mcrs_minecraft_engine_world::world::storage::view::WorldView,
+        > = bevy_ecs::system::SystemState::new(world);
+        let view = state.get(world).unwrap();
+        view.get(dim)
+            .unwrap()
+            .block(BlockPos::new(x, y, z))
+            .unwrap_or(BlockStateId::AIR)
+    }
+
+    fn blocks_resource(&mut self) -> Blocks {
+        self.dim_world().resource::<Blocks>().clone()
+    }
+}
+
+fn decode_sector0_packets(packets: &[OutboundPlayerPacket]) -> Vec<ServerMessage> {
+    let custom_payload_id = row_of(game_clientbound::NAMES, "custom_payload").unwrap();
+    let mut out = Vec::new();
+    for pkt in packets {
+        match &pkt.data {
+            PacketPayload::OwnEntityState(bytes) => {
+                let mut slice = bytes.as_ref();
+                if let Ok(id) = VarInt::decode(&mut slice)
+                    && id.0 == custom_payload_id
+                    && let Ok(common::clientbound::Payload::Raw(raw)) =
+                        common::clientbound::Payload::decode(&mut slice)
+                    && raw.channel == rl!("sector0:v1")
+                {
+                    out.push(decode_server(raw.data.0.0).expect("valid server message"));
+                }
+            }
+            PacketPayload::Replication(records) => {
+                for rec in records {
+                    let mut rest: &[u8] = rec;
+                    while let Some((len_bytes, tail)) = rest.split_first_chunk::<4>() {
+                        let len = u32::from_be_bytes(*len_bytes) as usize;
+                        let (mut body, next) = tail.split_at(len);
+                        rest = next;
+                        if let Ok(id) = VarInt::decode(&mut body)
+                            && id.0 == custom_payload_id
+                            && let Ok(common::clientbound::Payload::Raw(raw)) =
+                                common::clientbound::Payload::decode(&mut body)
+                            && raw.channel == rl!("sector0:v1")
+                        {
+                            out.push(decode_server(raw.data.0.0).expect("valid server message"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) =
+        server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
+
+    let player_vid = {
+        let world = server.dim_world();
+        world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .expect("proving ground spawned player Abrams")
+    };
+
+    // Enter driver_main seat
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    // Try walking away via vanilla movement packet while seated -> must stay clamped to seat!
+    server.send_packet(
+        driver,
+        &ServerboundMovePlayerPos {
+            position: DVec3::new(100.0, ground_y, 100.0).into(),
+            flags: MoveFlags::new().with_on_ground(true),
+        },
+    );
+    server.ticks_all(1);
+    let driver_entity = server.player_entity(driver);
+    {
+        let world = server.dim_world();
+        let t = world.get::<Transform>(driver_entity).unwrap();
+        assert!(
+            t.translation.distance(DVec3::new(
+                PLAYER_ABRAMS_SPAWN[0],
+                PLAYER_ABRAMS_SPAWN[1],
+                PLAYER_ABRAMS_SPAWN[2]
+            )) < 5.0,
+            "seated player must remain clamped inside Abrams instead of rubber-banding to (100, 100): {:?}",
+            t.translation
+        );
+    }
+
+    // Drive forward for 20 ticks (1.0 s) and assert broadcast packets target DimensionLabel(host_dim)
+    let mut emitted_states = Vec::new();
+    let mut saw_host_dim_broadcast = false;
+    for seq in 1..=20 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 1.0,
+                steer: 0.0,
+                brake: false,
+                aim_world: [0.0, (ground_y + 1.0) as f32, -40.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: true,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        let pkts = server.ticks_all(1);
+        for pkt in &pkts {
+            if matches!(pkt.data, PacketPayload::Replication(_)) {
+                assert!(
+                    !matches!(pkt.target, PacketTarget::AllInDim(d) if d == server.sub_app_dim),
+                    "broadcasts must target host DimensionLabel, never sub-app WorldDim"
+                );
+                if matches!(pkt.target, PacketTarget::AllInDim(d) if d == server.host_dim) {
+                    saw_host_dim_broadcast = true;
+                }
+            }
+        }
+        for msg in decode_sector0_packets(&pkts) {
+            if let ServerMessage::VehicleState(vs) = msg
+                && vs.vehicle_id == player_vid
+            {
+                emitted_states.push(vs);
+            }
+        }
+    }
+    assert!(
+        saw_host_dim_broadcast,
+        "broadcast OutboundPlayerPackets must carry PacketTarget::AllInDim(host_dim)"
+    );
+    let last_state = emitted_states.last().expect("VehicleState emitted");
+    assert!(
+        last_state.pos[2] < PLAYER_ABRAMS_SPAWN[2] - 0.5,
+        "Abrams must move forward (-Z) on valid throttle; got z={}",
+        last_state.pos[2]
+    );
+    let pos_before_bad_input = last_state.pos;
+
+    // Review Focus #5: inject NaN aim_world, NaN throttle, truncated frame, wrong PROTOCOL_VERSION, and oversized (> MAX_SERVERBOUND_FRAME) payload
+    let build_raw_vehicle_input = |version: u16, throttle: f32, aim_x: f32| {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&version.to_be_bytes());
+        frame.push(0x01); // VehicleInput
+        frame.extend_from_slice(&player_vid.to_be_bytes());
+        frame.extend_from_slice(&99_u32.to_be_bytes());
+        frame.extend_from_slice(&throttle.to_be_bytes());
+        frame.extend_from_slice(&0.0_f32.to_be_bytes());
+        frame.push(0); // brake=false
+        frame.extend_from_slice(&aim_x.to_be_bytes());
+        frame.extend_from_slice(&((ground_y + 1.0) as f32).to_be_bytes());
+        frame.extend_from_slice(&(-40.0_f32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0]);
+        frame
+    };
+    let nan_aim_frame = build_raw_vehicle_input(PROTOCOL_VERSION, 0.0, f32::NAN);
+    let nan_throttle_frame = build_raw_vehicle_input(PROTOCOL_VERSION, f32::NAN, 0.0);
+    let wrong_version_frame = build_raw_vehicle_input(PROTOCOL_VERSION.wrapping_add(1), 1.0, 0.0);
+    let mut oversized_frame = vec![0xAA; MAX_SERVERBOUND_FRAME + 1];
+    oversized_frame[..2].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    oversized_frame[2] = 0x01;
+
+    server.send_sector0_raw(driver, &nan_aim_frame);
+    server.send_sector0_raw(driver, &nan_throttle_frame);
+    server.send_sector0_raw(driver, &wrong_version_frame);
+    server.send_sector0_raw(driver, &[0x00, 0x01, 0x01, 0xFF]); // truncated
+    server.send_sector0_unbounded_raw(driver, &oversized_frame);
+    let pkts = server.ticks_all(2);
+
+    let states_after: Vec<_> = decode_sector0_packets(&pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(vs) if vs.vehicle_id == player_vid => Some(vs),
+            _ => None,
+        })
+        .collect();
+    let latest = states_after.last().expect("vehicle still ticking");
+    assert!(latest.pos.iter().all(|v| v.is_finite()));
+    assert!(latest.turret_yaw_rad.is_finite());
+    assert!(latest.turret_pitch_rad.is_finite());
+    assert!((latest.pos[2] - pos_before_bad_input[2]).abs() < 5.0);
+}
+
+#[test]
+fn hybrid_crew_and_second_player_rcws_takeover() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
+    let (_a2, p2) = server.join_player(GUNNER2_UUID, "Gunner2", DVec3::new(2.0, ground_y, 12.0));
+
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    // Solo driver presses secondary fire (Space) -> fires coax + unmanned RCWS and heats barrels
+    let mut saw_secondary_spawn = false;
+    let mut max_rcws_heat = 0.0_f32;
+    for seq in 1..=6 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [0.0, (ground_y + 2.0) as f32, -30.0],
+                fire_primary: false,
+                fire_secondary: true,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        for msg in decode_sector0_packets(&server.ticks_all(1)) {
+            match msg {
+                ServerMessage::ProjectileSpawn(p)
+                    if p.owner_vehicle_id == player_vid
+                        && (p.shell_id == "762x51_m80" || p.shell_id == "127x99_m33") =>
+                {
+                    saw_secondary_spawn = true;
+                }
+                ServerMessage::VehicleState(vs) if vs.vehicle_id == player_vid => {
+                    if let Some(&h) = vs.barrel_heat.get(2) {
+                        max_rcws_heat = max_rcws_heat.max(h);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_secondary_spawn,
+        "solo secondary fire must fire coax/RCWS"
+    );
+    assert!(
+        max_rcws_heat > 0.0,
+        "solo secondary fire must increment unmanned RCWS barrel_heat"
+    );
+
+    // Player 2 enters rcws_mg and takes over RCWS aiming (+X right) while driver aims main turret (-Z straight)
+    server.send_sector0(
+        p2,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "rcws_mg".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    let mut latest_state = None;
+    for seq in 10..=25 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [0.0, (ground_y + 1.5) as f32, -50.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        server.send_sector0(
+            p2,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [40.0, (ground_y + 2.0) as f32, 8.0],
+                fire_primary: true,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Flir,
+                optic_zoom_index: 1,
+            }),
+        );
+        for msg in decode_sector0_packets(&server.ticks_all(1)) {
+            if let ServerMessage::VehicleState(vs) = msg
+                && vs.vehicle_id == player_vid
+            {
+                latest_state = Some(vs);
+            }
+        }
+    }
+    let state = latest_state.expect("VehicleState received");
+    assert!(
+        state.turret_yaw_rad.abs() < 0.15,
+        "driver must retain main turret straight forward (-Z): yaw={}",
+        state.turret_yaw_rad
+    );
+    assert!(
+        state.rcws_yaw_rad.abs() > 0.6,
+        "Player 2 in rcws_mg must slew RCWS independently toward +X: rcws_yaw={}",
+        state.rcws_yaw_rad
+    );
+
+    // Player 2 switches to gunner_override and slews main turret toward -X while driver keeps hull throttle
+    server.send_sector0(
+        p2,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::SwitchSeat,
+            vehicle_id: player_vid,
+            seat_id: "gunner_override".into(),
+        }),
+    );
+    server.ticks_all(1);
+    let mut override_state = None;
+    for seq in 30..=45 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 1.0,
+                steer: 0.0,
+                brake: false,
+                aim_world: [0.0, (ground_y + 1.5) as f32, -50.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        server.send_sector0(
+            p2,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [-40.0, (ground_y + 1.5) as f32, 8.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Flir,
+                optic_zoom_index: 1,
+            }),
+        );
+        for msg in decode_sector0_packets(&server.ticks_all(1)) {
+            if let ServerMessage::VehicleState(vs) = msg
+                && vs.vehicle_id == player_vid
+            {
+                override_state = Some(vs);
+            }
+        }
+    }
+    let ov = override_state.expect("VehicleState received during gunner_override");
+    assert!(
+        ov.turret_yaw_rad.abs() > 0.35,
+        "gunner_override must slew main turret independently: yaw={}",
+        ov.turret_yaw_rad
+    );
+    assert!(
+        ov.pos[2] < PLAYER_ABRAMS_SPAWN[2] - 0.5,
+        "driver_main must keep driving hull while gunner_override aims turret: z={}",
+        ov.pos[2]
+    );
+}
+
+#[test]
+fn combat_blowout_turret_toss_medical_crater_cap_and_reset() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
+    let (_a2, crew_victim) =
+        server.join_player(GUNNER2_UUID, "TargetCrew", DVec3::new(4.0, ground_y, -40.0));
+
+    let (player_vid, target_vid) = {
+        let world = server.dim_world();
+        let pg = world.resource::<ProvingGroundState>();
+        (pg.player_vehicle_id.unwrap(), pg.target_vehicle_id.unwrap())
+    };
+
+    // Seat victim inside target Abrams
+    server.send_sector0(
+        crew_victim,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: target_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    let (m829a4, m908_he, target_pos) = {
+        let world = server.dim_world();
+        let cat = world.resource::<VehicleCatalog>().clone();
+        let spec = cat.get("m1a2_sepv3_abrams").unwrap();
+        let target_pos = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == target_vid)
+            .unwrap()
+            .chassis
+            .pos;
+        (
+            spec.find_shell("m829a4").unwrap().clone(),
+            spec.find_shell("m908_he").unwrap().clone(),
+            target_pos,
+        )
+    };
+
+    // 1) Fire APFSDS into target bustle (target rotated yaw = +PI/2 so bustle is along +X/+Z depending on orientation;
+    // fire from side along -Z/+Z into target's bustle world offset!)
+    let bustle_world = {
+        let world = server.dim_world();
+        let cat = world.resource::<VehicleCatalog>().clone();
+        let geo = cat.geo("m1a2_sepv3_abrams").unwrap();
+        let spec = cat.get("m1a2_sepv3_abrams").unwrap();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == target_vid)
+            .unwrap();
+        let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
+            geo,
+            spec,
+            v.chassis.pos,
+            v.chassis.rotation(),
+            v.turret.yaw_rad,
+            v.turret.pitch_rad,
+            v.turret.rcws_yaw_rad,
+            v.turret.rcws_pitch_rad,
+        );
+        let bmat = bones.get("bustle").unwrap();
+        let pt = bmat.transform_point3(glam::Vec3::new(0.0, 33.5, 29.0));
+        glam::DVec3::new(f64::from(pt.x), f64::from(pt.y), f64::from(pt.z))
+    };
+
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4.clone(),
+            origin: bustle_world + glam::DVec3::new(0.0, 0.0, 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 42,
+        });
+    }
+    let pkts = server.ticks_all(3);
+    let msgs = decode_sector0_packets(&pkts);
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::ProjectileImpact(i)
+                if i.hit_vehicle_id == Some(target_vid) && i.kind == ImpactKind::Blowout
+        )),
+        "bustle shot must trigger Blowout: {msgs:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::TurretDetach(td) if td.vehicle_id == target_vid)),
+        "intact blast door blowout must NOT toss turret"
+    );
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleState(vs)
+                if vs.vehicle_id == target_vid
+                    && (vs.flags & FLAG_BLOWOUT_VENTING) != 0
+                    && vs.bustle_ammo_count == 0
+        )),
+        "VehicleState must reflect FLAG_BLOWOUT_VENTING and empty bustle ammo"
+    );
+
+    // 2) Fire APFSDS into target hull ammo -> TurretDetach + XRayHit + CorpseRagdoll + MedicalState
+    let hull_ammo_world = {
+        let world = server.dim_world();
+        let cat = world.resource::<VehicleCatalog>().clone();
+        let geo = cat.geo("m1a2_sepv3_abrams").unwrap();
+        let spec = cat.get("m1a2_sepv3_abrams").unwrap();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == target_vid)
+            .unwrap();
+        let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
+            geo,
+            spec,
+            v.chassis.pos,
+            v.chassis.rotation(),
+            v.turret.yaw_rad,
+            v.turret.pitch_rad,
+            v.turret.rcws_yaw_rad,
+            v.turret.rcws_pitch_rad,
+        );
+        let hmat = bones.get("hull_body").unwrap();
+        let pt = hmat.transform_point3(glam::Vec3::new(-10.0, 14.0, 12.0));
+        glam::DVec3::new(f64::from(pt.x), f64::from(pt.y), f64::from(pt.z))
+    };
+
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4,
+            origin: hull_ammo_world + glam::DVec3::new(0.0, 0.0, 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 7,
+        });
+    }
+    let pkts = server.ticks_all(3);
+    let msgs = decode_sector0_packets(&pkts);
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::TurretDetach(td) if td.vehicle_id == target_vid
+        )),
+        "hull ammo detonation must emit TurretDetach"
+    );
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::XRayHit(x) if x.target_vehicle_id == target_vid && x.target_knocked_out
+        )),
+        "hull ammo detonation must emit XRayHit with knocked_out"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, ServerMessage::MedicalState(_))),
+        "hull ammo detonation must emit MedicalState for seated occupant"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, ServerMessage::CorpseRagdoll(_))),
+        "catastrophic detonation must emit CorpseRagdoll for occupant"
+    );
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleState(vs)
+                if vs.vehicle_id == target_vid && (vs.flags & FLAG_TURRET_DETACHED) != 0
+        )),
+        "target VehicleState must set FLAG_TURRET_DETACHED"
+    );
+
+    // 3) Fire multiple HE shells into the proving ground brick wall -> capped crater + decals + /s0 reset restores
+    let wall_x = (*BRICK_WALL_X_RANGE.start() + *BRICK_WALL_X_RANGE.end()) / 2;
+    let wall_z = BRICK_WALL_Z;
+    let bedrock_y = GROUND_SURFACE_Y - 4;
+    let blocks_res = server.blocks_resource();
+    let bricks_id = blocks_res.default_state("minecraft:bricks").unwrap();
+    let bedrock_id = blocks_res.default_state("minecraft:bedrock").unwrap();
+    assert_eq!(server.block_at(wall_x, GROUND_SURFACE_Y, wall_z), bricks_id);
+
+    let mut saw_decals = false;
+    for i in 0..4 {
+        {
+            let world = server.dim_world();
+            world.write_message(SpawnProjectileRequest {
+                owner_vehicle_id: player_vid,
+                shooter_player: None,
+                shell: m908_he.clone(),
+                origin: glam::DVec3::new(
+                    f64::from(wall_x) + 0.5,
+                    f64::from(GROUND_SURFACE_Y + 1),
+                    f64::from(wall_z) + 5.0,
+                ),
+                dir: glam::DVec3::new(0.0, -0.05, -1.0).normalize(),
+                seed: 100 + i,
+            });
+        }
+        let pkts = server.ticks_all(3);
+        for m in decode_sector0_packets(&pkts) {
+            if let ServerMessage::BlockDecalBatch(batch) = m
+                && !batch.decals.is_empty()
+            {
+                saw_decals = true;
+            }
+        }
+    }
+    assert!(saw_decals, "HE blast must emit BlockDecalBatch");
+    assert_eq!(
+        server.block_at(wall_x, GROUND_SURFACE_Y, wall_z),
+        BlockStateId::AIR,
+        "HE blast must breach proving ground brick wall"
+    );
+    assert_eq!(
+        server.block_at(wall_x, bedrock_y, wall_z),
+        bedrock_id,
+        "repeated HE blasts must never break below crater depth cap / bedrock"
+    );
+    assert!(
+        server
+            .dim_world()
+            .resource::<SectorRestoreJournalRes>()
+            .0
+            .pending_restore_count()
+            > 0
+    );
+
+    // Run `/s0 reset` command and verify blocks restore from SectorRestoreJournal
+    server.send_command(driver, "s0 reset");
+    server.ticks_all(3);
+    assert_eq!(
+        server.block_at(wall_x, GROUND_SURFACE_Y, wall_z),
+        bricks_id,
+        "/s0 reset must restore destroyed brick wall blocks"
+    );
+    assert_eq!(
+        server
+            .dim_world()
+            .resource::<SectorRestoreJournalRes>()
+            .0
+            .pending_restore_count(),
+        0
+    );
+    let _ = (TARGET_ABRAMS_SPAWN, target_pos, FRAC_PI_2);
+}
+
+#[test]
+fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
+    let (_a2, non_op) =
+        server.join_player(GUNNER2_UUID, "Gunner2", DVec3::new(3.0, ground_y, 12.0));
+
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // 1) Seat driver, test LrfPing, SmokeDeploy (including smoke LRF occlusion), /s0 ammo, /s0 hit engine, FPE, /s0 repair
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    let lrf_target = [
+        TARGET_ABRAMS_SPAWN[0] as f32,
+        (TARGET_ABRAMS_SPAWN[1] + 1.5) as f32,
+        TARGET_ABRAMS_SPAWN[2] as f32,
+    ];
+    server.send_sector0(
+        driver,
+        &ClientMessage::LrfPing(sector0_protocol::messages::LrfPingMsg {
+            vehicle_id: player_vid,
+            aim_world: lrf_target,
+        }),
+    );
+    server.send_sector0(driver, &ClientMessage::SmokeDeploy);
+    let pkts = server.ticks_all(1);
+    let msgs = decode_sector0_packets(&pkts);
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, ServerMessage::SmokeCloud(c) if c.vehicle_id == player_vid)),
+        "SmokeDeploy must broadcast SmokeCloud"
+    );
+    let lrf_state = msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::VehicleState(vs) if vs.vehicle_id == player_vid => Some(vs),
+            _ => None,
+        })
+        .expect("VehicleState received");
+    assert!(
+        lrf_state
+            .lrf_distance_m
+            .is_some_and(|d| d > 35.0 && d < 60.0),
+        "LRF must measure distance to target Abrams before smoke; got {:?}",
+        lrf_state.lrf_distance_m
+    );
+    assert!(
+        lrf_state.smoke_charges < 12,
+        "SmokeDeploy must decrement smoke_charges"
+    );
+
+    // Ping LRF again through newly deployed smoke clouds -> distance must be occluded (< 25 m)
+    server.send_sector0(
+        driver,
+        &ClientMessage::LrfPing(sector0_protocol::messages::LrfPingMsg {
+            vehicle_id: player_vid,
+            aim_world: lrf_target,
+        }),
+    );
+    let smoke_lrf = decode_sector0_packets(&server.ticks_all(1))
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(vs) if vs.vehicle_id == player_vid => Some(vs),
+            _ => None,
+        })
+        .next_back()
+        .expect("VehicleState received after smoke LRF");
+    assert!(
+        smoke_lrf
+            .lrf_distance_m
+            .is_some_and(|d| d > 0.5 && d < 25.0),
+        "smoke clouds must occlude LRF reading; got {:?}",
+        smoke_lrf.lrf_distance_m
+    );
+
+    // /s0 ammo + /s0 hit + FireExtinguisher + /s0 repair
+    server.send_command(driver, "s0 ammo m908_he");
+    server.send_command(driver, "s0 hit engine 300");
+    let pkts = server.ticks_all(2);
+    let vs = decode_sector0_packets(&pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(v) if v.vehicle_id == player_vid => Some(v),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(vs.selected_ammo_slot, 2);
+    assert_ne!(
+        vs.flags & sector0_protocol::messages::FLAG_ENGINE_DISABLED,
+        0
+    );
+
+    // Activate fire manually and verify ClientMessage::FireExtinguisher extinguishes it
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.damage.fuel_fire_active = true;
+            }
+        }
+    }
+    server.send_sector0(driver, &ClientMessage::FireExtinguisher);
+    let pkts = server.ticks_all(1);
+    let vs = decode_sector0_packets(&pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(v) if v.vehicle_id == player_vid => Some(v),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(vs.flags & sector0_protocol::messages::FLAG_FIRE_ACTIVE, 0);
+
+    server.send_command(driver, "s0 repair");
+    let pkts = server.ticks_all(2);
+    let vs = decode_sector0_packets(&pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(v) if v.vehicle_id == player_vid => Some(v),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        vs.flags & sector0_protocol::messages::FLAG_ENGINE_DISABLED,
+        0
+    );
+
+    // 2) Ram through proving ground oak_fence on West lane and verify journal restore
+    let fence_x = (*FENCE_X_RANGE.start() + *FENCE_X_RANGE.end()) / 2;
+    let blocks_res = server.blocks_resource();
+    let fence_id = blocks_res.default_state("minecraft:oak_fence").unwrap();
+    assert_eq!(server.block_at(fence_x, FENCE_Y, FENCE_Z), fence_id);
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(
+                    f64::from(fence_x) + 0.5,
+                    f64::from(FENCE_Y),
+                    f64::from(FENCE_Z) + 4.5,
+                );
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -10.0);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    for seq in 30..=42 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 1.0,
+                steer: 0.0,
+                brake: false,
+                aim_world: [fence_x as f32, (GROUND_SURFACE_Y + 1) as f32, -30.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 2,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        server.ticks_all(1);
+    }
+    assert_eq!(
+        server.block_at(fence_x, FENCE_Y, FENCE_Z),
+        BlockStateId::AIR,
+        "Abrams must smash through oak_fence line cleanly"
+    );
+    server.send_command(driver, "s0 reset");
+    server.ticks_all(2);
+    assert_eq!(server.block_at(fence_x, FENCE_Y, FENCE_Z), fence_id);
+
+    // 3) Exit seat -> player must remain ~3 m outside hull across ticks; inflict Downed thorax damage via `/s0 hit thorax 85`, verify crawl clamp + Pose::Swimming + /s0 spawn, target & hit hull_ammo
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Exit,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(3);
+    let pos_before_down = {
+        let world = server.dim_world();
+        let (e, occ) = world
+            .query_filtered::<(Entity, Option<&VehicleOccupant>, &Owner), With<Player>>()
+            .iter(world)
+            .find(|(_, _, o)| o.0 == driver)
+            .map(|(e, occ, _)| (e, occ.cloned()))
+            .unwrap();
+        assert!(occ.is_none(), "VehicleOccupant must be removed on Exit");
+        let pos = world.get::<Transform>(e).unwrap().translation;
+        let v_pos = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .pos;
+        let dist_xz = ((pos.x - v_pos.x).powi(2) + (pos.z - v_pos.z).powi(2)).sqrt();
+        assert!(
+            dist_xz > 2.2,
+            "exited player must remain ~3 m outside hull across ticks (not clamped back in): dist_xz={dist_xz}, pos={pos:?}, v_pos={v_pos:?}"
+        );
+        pos
+    };
+    server.send_command(driver, "s0 hit thorax 85");
+    let pkts = server.ticks_all(2);
+    assert!(decode_sector0_packets(&pkts).iter().any(|m| matches!(
+        m,
+        ServerMessage::MedicalState(ms) if ms.life_state == sector0_protocol::messages::LifeStateKind::Downed
+    )));
+
+    server.send_packet(
+        driver,
+        &ServerboundMovePlayerPos {
+            position: DVec3::new(
+                pos_before_down.x + 3.0,
+                pos_before_down.y,
+                pos_before_down.z,
+            )
+            .into(),
+            flags: MoveFlags::new().with_on_ground(true),
+        },
+    );
+    server.ticks_all(1);
+    {
+        let world = server.dim_world();
+        let e = world
+            .query_filtered::<(Entity, &Owner), With<Player>>()
+            .iter(world)
+            .find(|(_, o)| o.0 == driver)
+            .unwrap()
+            .0;
+        let tf = world.get::<Transform>(e).unwrap();
+        let pose = world.get::<mcrs_minecraft_pose::Pose>(e).unwrap();
+        assert_eq!(*pose, mcrs_minecraft_pose::Pose::Swimming);
+        assert!(
+            (tf.translation.x - pos_before_down.x).abs() < 0.25,
+            "downed player must crawl slowly instead of running 3m/tick: {:?}",
+            tf.translation
+        );
+    }
+
+    server.send_command(driver, "s0 repair");
+    server.send_command(non_op, "s0 spawn");
+    let denied_pkts = server.ticks_all(2);
+    assert!(
+        !decode_sector0_packets(&denied_pkts)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::VehicleSpawn(_))),
+        "non-OP GUNNER2_UUID must be denied /s0 spawn"
+    );
+    server.send_command(driver, "s0 spawn");
+    let spawn_pkts = server.ticks_all(2);
+    let spawned_vid = decode_sector0_packets(&spawn_pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::VehicleSpawn(vs) => Some(vs.vehicle_id),
+            _ => None,
+        })
+        .expect("/s0 spawn must emit VehicleSpawn");
+
+    server.send_command(driver, "s0 target");
+    let target_pkts = server.ticks_all(2);
+    assert!(
+        decode_sector0_packets(&target_pkts)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::VehicleSpawn(_))),
+        "/s0 target must emit VehicleSpawn"
+    );
+
+    // Seat alive driver into freshly spawned Abrams and trigger `/s0 hit hull_ammo 500`
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: spawned_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    server.send_command(driver, "s0 hit hull_ammo 500");
+    let pkts = server.ticks_all(2);
+    let hit_msgs = decode_sector0_packets(&pkts);
+    assert!(
+        hit_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::XRayHit(x)
+                if x.target_vehicle_id == spawned_vid
+                    && x.impact_kind == ImpactKind::TurretToss
+                    && x.target_knocked_out
+        )),
+        "/s0 hit hull_ammo must emit catastrophic XRayHit"
+    );
+    assert!(
+        hit_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::TurretDetach(td) if td.vehicle_id == spawned_vid
+        )),
+        "/s0 hit hull_ammo must emit TurretDetach"
+    );
+    assert!(
+        hit_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalState(_))),
+        "/s0 hit hull_ammo must emit MedicalState for seated occupant"
+    );
+    assert!(
+        hit_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::CorpseRagdoll(_))),
+        "/s0 hit hull_ammo must emit CorpseRagdoll for killed occupant"
+    );
+    let world = server.dim_world();
+    let v = world
+        .query::<&Vehicle>()
+        .iter(world)
+        .find(|v| v.id == spawned_vid)
+        .unwrap();
+    assert!(
+        v.seats.is_empty() && v.driver_control.is_none(),
+        "killed occupant must be cleared from Vehicle::seats and driver_control immediately"
+    );
+}
+
+#[test]
+fn slow_abrams_stops_cleanly_against_three_block_iron_bunker_wall() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let bunker_x = (*BRICK_WALL_X_RANGE.start() + *BRICK_WALL_X_RANGE.end()) / 2;
+    let bunker_z = BRICK_WALL_Z - 8;
+    let (_anchor, driver) = server.join_player(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(
+            f64::from(bunker_x) + 0.5,
+            ground_y,
+            f64::from(bunker_z) - 8.0,
+        ),
+    );
+
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // Position Abrams 2.06 m north of the 3-block iron_block bunker wall facing +Z (`yaw = PI`).
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(
+                    f64::from(bunker_x) + 0.5,
+                    ground_y,
+                    f64::from(bunker_z) - 6.0,
+                );
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.yaw_rad = std::f32::consts::PI;
+            }
+        }
+    }
+
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    // Hold W (`throttle = 1.0`) directly into the 3-block iron_block wall for 45 ticks.
+    for seq in 1..=45 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 1.0,
+                steer: 0.0,
+                brake: false,
+                aim_world: [bunker_x as f32 + 0.5, (ground_y + 1.5) as f32, 0.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        server.ticks_all(1);
+    }
+
+    let blocks_res = server.blocks_resource();
+    let iron_id = blocks_res.default_state("minecraft:iron_block").unwrap();
+    for dy in 0..=2 {
+        assert_eq!(
+            server.block_at(bunker_x, GROUND_SURFACE_Y + dy, bunker_z),
+            iron_id,
+            "3-block iron_block bunker wall must remain intact at dy={dy}"
+        );
+    }
+
+    let world = server.dim_world();
+    let v = world
+        .query::<&Vehicle>()
+        .iter(world)
+        .find(|v| v.id == player_vid)
+        .unwrap();
+    assert!(
+        v.chassis.pos.z > f64::from(bunker_z) - 5.2,
+        "Abrams should have driven forward up to the iron bunker wall: pos={:?}",
+        v.chassis.pos
+    );
+    assert!(
+        v.chassis.pos.z + 3.9375 <= f64::from(bunker_z) + 0.3,
+        "Abrams must stop outside the 3-block iron wall without phasing through: pos={:?}",
+        v.chassis.pos
+    );
+    assert!(
+        (v.chassis.pos.y - ground_y).abs() < 0.35,
+        "Abrams must not climb onto the 3-block iron wall: pos={:?}",
+        v.chassis.pos
+    );
+}
+
+#[test]
+fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_blast() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
+    let (_a2, rcws_gunner) =
+        server.join_player(GUNNER2_UUID, "RcwsGunner", DVec3::new(2.0, ground_y, 12.0));
+
+    let (player_vid, target_vid) = {
+        let world = server.dim_world();
+        let pg = world.resource::<ProvingGroundState>();
+        (pg.player_vehicle_id.unwrap(), pg.target_vehicle_id.unwrap())
+    };
+
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.send_sector0(
+        rcws_gunner,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "rcws_mg".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    // 1) Aim main cannon at target Abrams hull side (~42 m muzzle-to-target) and fire via `fire_primary = true`.
+    //    With ground-level chassis_pos parallax this pitched upward and overshot above the entire tank.
+    let hull_aim = [
+        TARGET_ABRAMS_SPAWN[0] as f32,
+        (TARGET_ABRAMS_SPAWN[1] + 0.95) as f32,
+        TARGET_ABRAMS_SPAWN[2] as f32,
+    ];
+    let mut main_impacted = false;
+    let mut main_xray = false;
+    for seq in 1..=3 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: hull_aim,
+                fire_primary: seq == 3,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        let msgs = decode_sector0_packets(&server.ticks_all(1));
+        if msgs.iter().any(|m| {
+            matches!(
+                m,
+                ServerMessage::ProjectileImpact(i) if i.hit_vehicle_id == Some(target_vid)
+            )
+        }) {
+            main_impacted = true;
+        }
+        if msgs.iter().any(|m| {
+            matches!(
+                m,
+                ServerMessage::XRayHit(x) if x.target_vehicle_id == target_vid
+            )
+        }) {
+            main_xray = true;
+        }
+    }
+    assert!(
+        main_impacted,
+        "main cannon aimed at target Abrams at ~40m must impact target rather than overshooting"
+    );
+    assert!(
+        main_xray,
+        "main cannon impact must emit XRayHit for target Abrams"
+    );
+
+    // 2) Aim RCWS gunner at target Abrams turret side (`y + 1.9 m`) and fire `fire_primary = true` after settling slew.
+    let turret_aim = [
+        TARGET_ABRAMS_SPAWN[0] as f32,
+        (TARGET_ABRAMS_SPAWN[1] + 1.9) as f32,
+        TARGET_ABRAMS_SPAWN[2] as f32,
+    ];
+    let mut rcws_hit_target = false;
+    for seq in 10..=16 {
+        server.send_sector0(
+            rcws_gunner,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: turret_aim,
+                fire_primary: seq == 15,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        let msgs = decode_sector0_packets(&server.ticks_all(1));
+        if msgs.iter().any(|m| {
+            matches!(
+                m,
+                ServerMessage::ProjectileImpact(i) if i.hit_vehicle_id == Some(target_vid)
+            )
+        }) {
+            rcws_hit_target = true;
+        }
+    }
+    assert!(
+        rcws_hit_target,
+        "RCWS aimed at target Abrams at ~40m must impact target rather than overshooting"
+    );
+
+    // 3) Glancing ricochet of HE shell on target Abrams must NOT queue ExplosionRequest / crater ground below.
+    let (m908_he, target_pos, target_yaw) = {
+        let world = server.dim_world();
+        let cat = world.resource::<VehicleCatalog>().clone();
+        let spec = cat.get("m1a2_sepv3_abrams").unwrap();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == target_vid)
+            .unwrap();
+        (
+            spec.find_shell("m908_he").unwrap().clone(),
+            v.chassis.pos,
+            v.chassis.yaw_rad,
+        )
+    };
+    // Target Abrams is rotated +PI/2 around Y; aim at bustle_side_left at ~87 deg incidence angled upward (+Y)
+    // so the ricocheting HE shell deflects into open air without hitting terrain.
+    let bustle_left_pt = {
+        let world = server.dim_world();
+        let cat = world.resource::<VehicleCatalog>().clone();
+        let geo = cat.geo("m1a2_sepv3_abrams").unwrap();
+        let spec = cat.get("m1a2_sepv3_abrams").unwrap();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == target_vid)
+            .unwrap();
+        let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
+            geo,
+            spec,
+            v.chassis.pos,
+            v.chassis.rotation(),
+            v.turret.yaw_rad,
+            v.turret.pitch_rad,
+            v.turret.rcws_yaw_rad,
+            v.turret.rcws_pitch_rad,
+        );
+        let mat = bones.get("bustle").unwrap();
+        let pt = mat.transform_point3(glam::Vec3::new(23.8, 33.5, 29.0));
+        glam::DVec3::new(f64::from(pt.x), f64::from(pt.y), f64::from(pt.z))
+    };
+    let rot = glam::Quat::from_rotation_y(target_yaw);
+    let theta = 87.0_f64.to_radians();
+    let local_dir = glam::Vec3::new(theta.cos() as f32, 0.02, theta.sin() as f32).normalize();
+    let world_dir = (rot * local_dir).as_dvec3().normalize();
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m908_he,
+            origin: bustle_left_pt - world_dir * 0.8,
+            dir: world_dir,
+            seed: 55,
+        });
+    }
+    let pkts = server.ticks_all(3);
+    let msgs = decode_sector0_packets(&pkts);
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::ProjectileImpact(i)
+                if i.hit_vehicle_id == Some(target_vid) && i.kind == ImpactKind::Ricochet
+        )),
+        "glancing M908 HE shot must ricochet: {msgs:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::BlockDecalBatch(_))),
+        "ricocheting HE shell must NOT trigger an ExplosionRequest / crater decal batch"
+    );
+    let grass_id = server
+        .blocks_resource()
+        .default_state("minecraft:grass_block")
+        .unwrap();
+    assert_eq!(
+        server.block_at(
+            target_pos.x.floor() as i32,
+            GROUND_SURFACE_Y - 1,
+            target_pos.z.floor() as i32
+        ),
+        grass_id
+    );
+}
