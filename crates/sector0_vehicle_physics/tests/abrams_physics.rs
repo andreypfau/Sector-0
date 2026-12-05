@@ -1,0 +1,605 @@
+use glam::{DVec3, Quat, Vec3, Vec3Swizzles};
+use sector0_data::vehicle::{VehicleSpec, parse_vehicle_spec};
+use sector0_vehicle_physics::{
+    BarrelHeatState, DriveInput, MobilityModifiers, TurretState, VehicleChassisState,
+    VoxelSolidQuery, add_shot_heat, solve_track_links, spawn_detached_turret, step_chassis,
+    step_detached_turret, step_heat, step_rcws, step_turret,
+};
+
+const ABRAMS_SECTOR0_JSON: &str =
+    include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json");
+
+fn load_abrams() -> VehicleSpec {
+    parse_vehicle_spec(ABRAMS_SECTOR0_JSON).expect("abrams .sector0.json should parse")
+}
+
+/// Analytical terrain query supporting flat ground, a 1-block step bump, and a ramp.
+struct TestTerrain {
+    base_y: f64,
+    step_z_range: Option<(f64, f64, f64)>, // (z_min, z_max, delta_y)
+    ramp_z_range: Option<(f64, f64, f64)>, // (z_start_low, z_end_high, delta_y)
+}
+
+impl TestTerrain {
+    fn flat(base_y: f64) -> Self {
+        Self {
+            base_y,
+            step_z_range: None,
+            ramp_z_range: None,
+        }
+    }
+
+    fn height_at(&self, _x: f64, z: f64) -> f64 {
+        let mut h = self.base_y;
+        if let Some((z_min, z_max, dy)) = self.step_z_range
+            && z >= z_min
+            && z <= z_max
+        {
+            h += dy;
+        }
+        if let Some((z_start, z_end, dy)) = self.ramp_z_range
+            && ((z_start > z_end && z <= z_start) || (z_start < z_end && z >= z_start))
+        {
+            let t = ((z - z_start) / (z_end - z_start)).clamp(0.0, 1.0);
+            h += dy * t;
+        }
+        h
+    }
+}
+
+impl VoxelSolidQuery for TestTerrain {
+    fn surface_height_below(&self, x: f64, y_start: f64, z: f64, max_drop: f64) -> Option<f64> {
+        let h = self.height_at(x, z);
+        if h <= y_start && (y_start - h) <= max_drop {
+            Some(h)
+        } else {
+            None
+        }
+    }
+
+    fn is_solid(&self, bx: i32, by: i32, bz: i32) -> bool {
+        let h = self.height_at(bx as f64 + 0.5, bz as f64 + 0.5);
+        (by as f64) < h
+    }
+}
+
+#[test]
+fn suspension_compresses_front_wheels_and_tilts_pitch_up_on_one_block_step() {
+    let spec = load_abrams();
+    // 1-block (1.0 m) bump spanning z in [-4.5, -1.5] ahead of spawn at z = 2.5.
+    let terrain = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((-4.5, -1.5, 1.0)),
+        ramp_z_range: None,
+    };
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 2.5), 0.0);
+
+    // Let tank settle on flat ground first.
+    let idle = DriveInput::default();
+    for _ in 0..20 {
+        step_chassis(
+            &mut state,
+            &idle,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!((state.pos.y - 64.0).abs() < 0.25);
+    assert!(state.pitch_rad.abs() < 0.02);
+
+    // Drive forward onto the 1-block bump until front wheels sit on the step while rear remain lower.
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    let mut observed_front_compression = false;
+    for _ in 0..80 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        assert!(state.pos.is_finite());
+        assert!(state.vel.is_finite());
+        assert!(state.pitch_rad.is_finite() && state.pitch_rad.abs() < 0.8);
+        assert!(state.roll_rad.is_finite() && state.roll_rad.abs() < 0.5);
+
+        let front_l = state.left_wheel_offsets[0].max(state.left_wheel_offsets[1]);
+        let rear_l = state.left_wheel_offsets[5].max(state.left_wheel_offsets[6]);
+        let front_r = state.right_wheel_offsets[0].max(state.right_wheel_offsets[1]);
+        let rear_r = state.right_wheel_offsets[5].max(state.right_wheel_offsets[6]);
+        if front_l > rear_l + 0.5 && front_r > rear_r + 0.5 && state.pitch_rad > 0.04 {
+            observed_front_compression = true;
+            break;
+        }
+    }
+    assert!(
+        observed_front_compression,
+        "expected front wheels to compress more than rear wheels and pitch nose up on 1-block bump; state={state:?}"
+    );
+}
+
+#[test]
+fn suspension_climbs_ramp_smoothly() {
+    let spec = load_abrams();
+    let terrain = TestTerrain {
+        base_y: 64.0,
+        step_z_range: None,
+        ramp_z_range: Some((-1.0, -11.0, 2.0)),
+    };
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 2.0), 0.0);
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    for _ in 0..80 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(state.pos.z < -4.0, "tank should drive onto ramp");
+    assert!(state.pos.y > 64.4, "tank should climb ramp height");
+    assert!(state.pitch_rad > 0.05, "tank should pitch up on ramp");
+}
+
+#[test]
+fn conforming_track_links_follow_compressed_wheels_and_shift_with_travel_distance() {
+    let spec = load_abrams();
+    let side = &spec.tracks_left;
+    let neutral_offsets = vec![0.0_f32; side.roadwheel_centers.len()];
+    let links_rest = solve_track_links(side, &neutral_offsets, 0.0);
+    assert!(links_rest.len() > 60, "expected full closed loop of links");
+
+    // Loop must span both bottom roadwheel Y (~1.35 u) and top return run Y (~18.8 u).
+    let min_y = links_rest
+        .iter()
+        .map(|l| l.local_pos.y)
+        .fold(f32::INFINITY, f32::min);
+    let max_y = links_rest
+        .iter()
+        .map(|l| l.local_pos.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(min_y < 2.5 && max_y > 17.5, "min_y={min_y}, max_y={max_y}");
+
+    // Compressing wheel #2 (index 2 at z = -14.0) by +3.0 u raises bottom links near z = -14.0.
+    let mut compressed_offsets = neutral_offsets.clone();
+    compressed_offsets[2] = 3.0;
+    let links_compressed = solve_track_links(side, &compressed_offsets, 0.0);
+    let avg_y_near_wheel2 = |links: &[sector0_vehicle_physics::TrackLinkPose]| -> f32 {
+        let ys: Vec<f32> = links
+            .iter()
+            .filter(|l| l.local_pos.y < 10.0 && (l.local_pos.z - (-14.0)).abs() < 4.0)
+            .map(|l| l.local_pos.y)
+            .collect();
+        assert!(!ys.is_empty());
+        ys.iter().sum::<f32>() / ys.len() as f32
+    };
+    assert!(
+        avg_y_near_wheel2(&links_compressed) > avg_y_near_wheel2(&links_rest) + 1.5,
+        "bottom track links must conform upward to compressed wheel"
+    );
+
+    // Increasing travel_distance shifts links smoothly along the loop (top links advance toward -Z, bottom plant toward +Z).
+    let links_shifted = solve_track_links(side, &neutral_offsets, 0.8);
+    assert_eq!(links_shifted.len(), links_rest.len());
+    let top_link_idx = links_rest
+        .iter()
+        .position(|l| l.local_pos.y > 17.0 && l.local_pos.z.abs() < 10.0)
+        .expect("mid-upper link should exist");
+    let dz_top = links_shifted[top_link_idx].local_pos.z - links_rest[top_link_idx].local_pos.z;
+    assert!(
+        dz_top < -0.5 && dz_top > -1.2,
+        "upper return link should shift forward (-Z) smoothly, dz_top={dz_top}"
+    );
+}
+
+#[test]
+fn neutral_steer_spins_tracks_in_opposite_directions_and_rotates_yaw() {
+    let spec = load_abrams();
+    let terrain = TestTerrain::flat(64.0);
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+
+    let input = DriveInput {
+        throttle: 0.0,
+        steer: 1.0,
+        brake: false,
+    };
+    for _ in 0..40 {
+        step_chassis(
+            &mut state,
+            &input,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+
+    assert!(
+        state.left_track_distance * state.right_track_distance < -0.5,
+        "tracks must spin in opposite directions during neutral steer: left={}, right={}",
+        state.left_track_distance,
+        state.right_track_distance
+    );
+    assert!(
+        state.yaw_rad.abs() > 0.3,
+        "yaw should rotate cleanly during 2s neutral steer, got {}",
+        state.yaw_rad
+    );
+    assert!(
+        state.pos.xz().length() < 0.5,
+        "tank should pivot in place during neutral steer, moved to {:?}",
+        state.pos
+    );
+}
+
+#[test]
+fn decoupled_turret_respects_traverse_rate_stabilizer_and_engine_deck_clamp() {
+    let spec = load_abrams();
+    let def = &spec.turret;
+
+    // 1. Horizontal traverse speed respects max_traverse_deg_per_sec (40 deg/s).
+    let mut turret = TurretState::default();
+    let aim_side = DVec3::new(100.0, 0.0, 0.0);
+    step_turret(
+        &mut turret,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        aim_side,
+        def,
+        0.5,
+        true,
+        1.0,
+    );
+    let max_expected_rad = (def.max_traverse_deg_per_sec * 0.5 + 0.1).to_radians();
+    let min_expected_rad = (def.max_traverse_deg_per_sec * 0.5 - 1.0).to_radians();
+    assert!(
+        turret.yaw_rad.abs() <= max_expected_rad && turret.yaw_rad.abs() >= min_expected_rad,
+        "expected ~20 deg traverse in 0.5s, got {} deg",
+        turret.yaw_rad.to_degrees()
+    );
+
+    // 2. 2-axis stabilizer holds world aim pitch steady when chassis pitches +-8 deg.
+    let mut stab_turret = TurretState::default();
+    let mut unstab_turret = TurretState::default();
+    let aim_horizon = DVec3::new(0.0, 0.0, -100.0);
+
+    for pitch_deg in [8.0_f32, 0.0_f32, -8.0_f32, 0.0_f32] {
+        let chassis_rot = Quat::from_rotation_x(pitch_deg.to_radians());
+        step_turret(
+            &mut stab_turret,
+            chassis_rot,
+            DVec3::ZERO,
+            aim_horizon,
+            def,
+            0.05,
+            true,
+            1.0,
+        );
+        let world_gun_dir_stab = chassis_rot
+            * Quat::from_rotation_y(stab_turret.yaw_rad)
+            * Quat::from_rotation_x(stab_turret.pitch_rad)
+            * Vec3::NEG_Z;
+        let world_pitch_deg = world_gun_dir_stab.y.asin().to_degrees();
+        assert!(
+            world_pitch_deg.abs() < 0.5,
+            "stabilized turret drifted on {pitch_deg} deg chassis pitch: world_pitch={world_pitch_deg} deg"
+        );
+    }
+
+    // Without stabilizer, a sudden +8 deg chassis pitch throws world gun pitch off target.
+    let pitch_up = Quat::from_rotation_x(8.0_f32.to_radians());
+    step_turret(
+        &mut unstab_turret,
+        pitch_up,
+        DVec3::ZERO,
+        aim_horizon,
+        def,
+        0.05,
+        false,
+        1.0,
+    );
+    let world_gun_dir_unstab = pitch_up
+        * Quat::from_rotation_y(unstab_turret.yaw_rad)
+        * Quat::from_rotation_x(unstab_turret.pitch_rad)
+        * Vec3::NEG_Z;
+    assert!(
+        world_gun_dir_unstab.y.asin().to_degrees() > 4.0,
+        "unstabilized turret should be deflected upward by +8 deg chassis pitch"
+    );
+
+    // 3. Rear engine-deck depression clamp: pointing rear (+Z) and downward forces pitch >= +2 deg.
+    let mut rear_turret = TurretState {
+        yaw_rad: std::f32::consts::PI,
+        pitch_rad: -5.0_f32.to_radians(),
+        rcws_yaw_rad: 0.0,
+        rcws_pitch_rad: 0.0,
+    };
+    let aim_rear_low = DVec3::new(0.0, -15.0, 100.0);
+    step_turret(
+        &mut rear_turret,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        aim_rear_low,
+        def,
+        0.5,
+        true,
+        1.0,
+    );
+    assert!(
+        rear_turret.pitch_rad >= def.engine_deck_min_pitch_deg.to_radians() - 1e-4,
+        "rear barrel depression must clamp above engine deck (+2 deg), got {} deg",
+        rear_turret.pitch_rad.to_degrees()
+    );
+
+    // 4. Independent RCWS aim helper tracks separate target within RCWS limits.
+    let aim_high = DVec3::new(-100.0, 100.0, 0.0);
+    for _ in 0..40 {
+        step_rcws(
+            &mut rear_turret,
+            Quat::IDENTITY,
+            DVec3::ZERO,
+            aim_high,
+            def,
+            0.05,
+            true,
+            1.0,
+        );
+    }
+    assert!(rear_turret.rcws_pitch_rad > 30.0_f32.to_radians());
+    assert!(rear_turret.rcws_pitch_rad <= def.rcws_max_pitch_deg.to_radians() + 1e-4);
+}
+
+#[test]
+fn barrel_heat_overheats_and_cools_and_detached_turret_tumbles_to_rest() {
+    let spec = load_abrams();
+    let crows = spec.find_weapon("crows_m2").unwrap();
+    let mut heat = BarrelHeatState::default();
+
+    for _ in 0..40 {
+        add_shot_heat(&mut heat, crows.heat_per_shot);
+    }
+    assert!((heat.heat - 1.0).abs() < 1e-6);
+    assert!(heat.overheated);
+
+    // Partial cooling cools smoothly, full cooling clears overheat.
+    step_heat(&mut heat, crows.cool_rate_per_sec, 1.0);
+    assert!(heat.heat < 1.0 && heat.heat > 0.5);
+    for _ in 0..20 {
+        step_heat(&mut heat, crows.cool_rate_per_sec, 0.5);
+    }
+    assert_eq!(heat.heat, 0.0);
+    assert!(!heat.overheated);
+
+    // Detached turret launches upward, tumbles, and settles at rest on terrain.
+    let terrain = TestTerrain::flat(64.0);
+    let mut detached = spawn_detached_turret(
+        DVec3::new(0.0, 64.0, 0.0),
+        Quat::IDENTITY,
+        Vec3::new(2.0, 0.0, -3.0),
+        0.3,
+        Vec3::new(0.0, 1.45, -0.1875),
+        42,
+    );
+    assert!(detached.linear_vel.y > 5.0);
+    assert!(detached.angular_vel.length() > 1.0);
+
+    let mut max_y = detached.pos.y;
+    for _ in 0..200 {
+        step_detached_turret(&mut detached, &terrain, 0.05);
+        max_y = max_y.max(detached.pos.y);
+        assert!(detached.pos.is_finite());
+        assert!(detached.linear_vel.is_finite());
+        assert!(detached.angular_vel.is_finite());
+    }
+    assert!(
+        max_y > 68.0,
+        "detached turret should launch upward, max_y={max_y}"
+    );
+    assert!(detached.resting, "detached turret should come to rest");
+    assert!(
+        detached.pos.y >= 64.0,
+        "detached turret must rest above ground: y={}",
+        detached.pos.y
+    );
+}
+
+#[test]
+fn non_finite_inputs_zero_dt_and_empty_wheels_never_corrupt_state() {
+    let mut spec = load_abrams();
+    let terrain = TestTerrain::flat(64.0);
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(1.0, 64.0, 2.0), 0.25);
+
+    let nan_drive = DriveInput {
+        throttle: f32::NAN,
+        steer: f32::INFINITY,
+        brake: false,
+    };
+    step_chassis(
+        &mut state,
+        &nan_drive,
+        &spec,
+        &terrain,
+        0.05,
+        4,
+        MobilityModifiers::default(),
+    );
+    step_chassis(
+        &mut state,
+        &DriveInput::default(),
+        &spec,
+        &terrain,
+        0.0,
+        0,
+        MobilityModifiers::default(),
+    );
+    step_chassis(
+        &mut state,
+        &DriveInput::default(),
+        &spec,
+        &terrain,
+        f32::NAN,
+        2,
+        MobilityModifiers::default(),
+    );
+    assert!(state.pos.is_finite());
+    assert!(state.vel.is_finite());
+    assert!(state.yaw_rad.is_finite() && state.pitch_rad.is_finite() && state.roll_rad.is_finite());
+
+    let mut turret = TurretState::default();
+    step_turret(
+        &mut turret,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        DVec3::splat(f64::NAN),
+        &spec.turret,
+        0.05,
+        true,
+        1.0,
+    );
+    step_turret(
+        &mut turret,
+        Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0),
+        DVec3::ZERO,
+        DVec3::new(0.0, 0.0, -10.0),
+        &spec.turret,
+        0.0,
+        true,
+        f32::NAN,
+    );
+    assert!(turret.yaw_rad.is_finite() && turret.pitch_rad.is_finite());
+
+    // Empty wheel list in TrackSideDef must not panic.
+    spec.tracks_left.roadwheel_centers.clear();
+    let links = solve_track_links(&spec.tracks_left, &[], f32::NAN);
+    assert!(!links.is_empty());
+
+    let mut heat = BarrelHeatState::default();
+    add_shot_heat(&mut heat, f32::NAN);
+    step_heat(&mut heat, f32::INFINITY, 0.05);
+    assert!(heat.heat.is_finite());
+}
+
+#[test]
+fn mobility_modifiers_braking_reverse_and_two_block_wall_collision() {
+    let spec = load_abrams();
+    // 2-block tall solid wall starting at z <= -6.0.
+    let wall_terrain = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((-50.0, -6.0, 2.0)),
+        ramp_z_range: None,
+    };
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+
+    // 1. Disabled engine prevents forward acceleration.
+    let fwd = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    for _ in 0..20 {
+        step_chassis(
+            &mut state,
+            &fwd,
+            &spec,
+            &wall_terrain,
+            0.05,
+            4,
+            MobilityModifiers {
+                engine_power_mult: 0.0,
+                ..Default::default()
+            },
+        );
+    }
+    assert!(state.vel.length() < 0.05 && state.gear == 0);
+
+    // 2. Drive forward into 2-block wall and confirm hull stops ahead of z = -6.0.
+    for _ in 0..80 {
+        step_chassis(
+            &mut state,
+            &fwd,
+            &spec,
+            &wall_terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    let hull_half_l = spec.mobility.hull_half_extents_u[2] / spec.units_per_meter;
+    assert!(
+        state.pos.z - f64::from(hull_half_l) > -6.5,
+        "tank must stop against 2-block wall, pos.z={}",
+        state.pos.z
+    );
+
+    // 3. Reverse away, then brake to a halt.
+    let rev = DriveInput {
+        throttle: -1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    for _ in 0..30 {
+        step_chassis(
+            &mut state,
+            &rev,
+            &spec,
+            &wall_terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(state.vel.z > 1.0 && state.gear < 0);
+
+    let brake = DriveInput {
+        throttle: 0.0,
+        steer: 0.0,
+        brake: true,
+    };
+    for _ in 0..30 {
+        step_chassis(
+            &mut state,
+            &brake,
+            &spec,
+            &wall_terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(state.vel.length() < 0.1);
+
+    // 4. Broken left track induces yaw drift when driving forward.
+    let yaw_before = state.yaw_rad;
+    for _ in 0..30 {
+        step_chassis(
+            &mut state,
+            &fwd,
+            &spec,
+            &wall_terrain,
+            0.05,
+            4,
+            MobilityModifiers {
+                left_track_intact: false,
+                ..Default::default()
+            },
+        );
+    }
+    assert!((state.yaw_rad - yaw_before).abs() > 0.1);
+}
