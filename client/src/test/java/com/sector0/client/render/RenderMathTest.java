@@ -4,6 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.renderpearl.api.pipeline.BlendFunction;
+import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.TrackSplineSolver;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
@@ -23,6 +28,8 @@ import com.sector0.client.state.VehicleClientEntity;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import net.minecraft.client.renderer.oit.OitStage;
+import net.minecraft.client.renderer.rendertype.RenderType;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
@@ -238,5 +245,29 @@ class RenderMathTest {
 				assertTrue(cross.dot(normal) > 0.99f, "hull bone normal mismatch in " + bone.name());
 			}
 		}
+	}
+
+	@Test
+	void additiveNoDepthRenderTypeDisablesDepthWritesForClassicAndOitStages() {
+		RenderPipeline classic = Sector0WorldRenderer.additiveNoDepthPipeline(null);
+		assertFalse(classic.getDepthStencilState().writeDepth(), "classic additive pipeline must not write depth");
+		assertEquals(CompareOp.GREATER_THAN_OR_EQUAL, classic.getDepthStencilState().depthTest());
+		assertEquals(PrimitiveTopology.QUADS, classic.getPrimitiveTopology());
+		assertEquals(DefaultVertexFormat.POSITION_COLOR, classic.getVertexFormatBinding(0));
+		assertEquals(Optional.of(BlendFunction.LIGHTNING), classic.getColorTargetStates().getFirst().blendFunction());
+
+		for (OitStage stage : OitStage.values()) {
+			RenderPipeline oit = Sector0WorldRenderer.additiveNoDepthPipeline(stage);
+			assertTrue(oit.getShaderDefines().flags().contains("OIT_ADDITIVE"));
+			if (stage != OitStage.DEPTH_BOUNDS) {
+				assertFalse(oit.getDepthStencilState().writeDepth(), stage + " must not write depth");
+			}
+		}
+
+		RenderType rt = Sector0WorldRenderer.additiveNoDepthQuads();
+		assertTrue(rt.hasBlending());
+		assertTrue(rt.sortOnUpload());
+		assertEquals(DefaultVertexFormat.POSITION_COLOR, rt.format());
+		assertEquals(PrimitiveTopology.QUADS, rt.primitiveTopology());
 	}
 }

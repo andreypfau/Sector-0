@@ -1,7 +1,14 @@
 package com.sector0.client.render;
 
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.renderpearl.api.pipeline.BlendFunction;
+import com.mojang.renderpearl.api.pipeline.ColorTargetState;
+import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.mojang.renderpearl.api.pipeline.DepthStencilState;
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.GeoModel.BakedVertex;
@@ -21,6 +28,7 @@ import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.DetachedTurretSim;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.state.VehicleClientEntity;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -31,6 +39,10 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.OrderedSubmitNodeCollector;
 import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.oit.OitStage;
+import net.minecraft.client.renderer.pipeline.RenderPipelines;
+import net.minecraft.client.renderer.rendertype.RenderSetup;
+import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
@@ -52,6 +64,9 @@ public final class Sector0WorldRenderer {
 	private static final int TRACER_TIP_COLOR = 0xFFFFF2B8;
 	private static final int TRACER_TAIL_COLOR = 0x88FF7A14;
 
+	private static final EnumMap<OitStage, RenderPipeline> ADDITIVE_OIT_PIPELINES = new EnumMap<>(OitStage.class);
+	private static volatile RenderPipeline additiveClassicPipeline;
+	private static volatile RenderType additiveNoDepthQuads;
 	private static BooleanSupplier flirActiveSupplier = () -> false;
 
 	public static final class LevelSolidBlockQuery implements SolidBlockQuery {
@@ -167,7 +182,7 @@ public final class Sector0WorldRenderer {
 					cam.x, cam.y, cam.z, solidQuery
 				);
 				if (!lightQuads.isEmpty()) {
-					translucentOrder.submitCustomGeometry(poseStack, RenderTypes.lightning(), (pose, vc) -> {
+					translucentOrder.submitCustomGeometry(poseStack, additiveNoDepthQuads(), (pose, vc) -> {
 						Matrix4f mat = pose.pose();
 						for (LightQuad q : lightQuads) {
 							vc.addVertex(mat, q.x0(), q.y0(), q.z0()).setColor(q.c0());
@@ -181,7 +196,7 @@ public final class Sector0WorldRenderer {
 		}
 
 		if (!projectiles.isEmpty()) {
-			translucentOrder.submitCustomGeometry(poseStack, RenderTypes.lightning(), (pose, vc) -> {
+			translucentOrder.submitCustomGeometry(poseStack, additiveNoDepthQuads(), (pose, vc) -> {
 				Matrix4f mat = pose.pose();
 				for (ActiveProjectile p : projectiles) {
 					emitTracer(mat, vc, p, partialTick, cam);
@@ -451,6 +466,55 @@ public final class Sector0WorldRenderer {
 			vc.addVertex(mat, tailX + rx[next], tailY + ry[next], tailZ + rz[next]).setColor(TRACER_TAIL_COLOR);
 			vc.addVertex(mat, tailX + rx[i], tailY + ry[i], tailZ + rz[i]).setColor(TRACER_TAIL_COLOR);
 		}
+	}
+
+	static RenderPipeline additiveNoDepthPipeline(OitStage oitStage) {
+		if (oitStage == null) {
+			RenderPipeline cached = additiveClassicPipeline;
+			if (cached != null) {
+				return cached;
+			}
+			RenderPipeline created = buildAdditiveNoDepthPipeline(null);
+			additiveClassicPipeline = created;
+			return created;
+		}
+		synchronized (ADDITIVE_OIT_PIPELINES) {
+			return ADDITIVE_OIT_PIPELINES.computeIfAbsent(oitStage, Sector0WorldRenderer::buildAdditiveNoDepthPipeline);
+		}
+	}
+
+	private static RenderPipeline buildAdditiveNoDepthPipeline(OitStage oitStage) {
+		RenderPipeline.Builder builder = RenderPipeline.builder(RenderPipelines.MATRICES_FOG_SNIPPET)
+			.withVertexShader("core/rendertype_lightning")
+			.withFragmentShader("core/rendertype_lightning")
+			.withVertexBinding(0, DefaultVertexFormat.POSITION_COLOR)
+			.withPrimitiveTopology(PrimitiveTopology.QUADS)
+			.withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, false));
+		return RenderPipelines.finishDynamicPipeline(
+			builder,
+			"sector0_additive_no_depth",
+			true,
+			oitStage,
+			b -> b.withColorTargetState(new ColorTargetState(BlendFunction.LIGHTNING)),
+			b -> b.withShaderDefine("OIT_ADDITIVE"),
+			null,
+			null
+		);
+	}
+
+	static RenderType additiveNoDepthQuads() {
+		RenderType cached = additiveNoDepthQuads;
+		if (cached != null) {
+			return cached;
+		}
+		RenderType created = RenderType.create(
+			"sector0_additive_no_depth",
+			RenderSetup.builder(Sector0WorldRenderer::additiveNoDepthPipeline)
+				.sortOnUpload()
+				.createRenderSetup()
+		);
+		additiveNoDepthQuads = created;
+		return created;
 	}
 
 	private static int sampleWorldLight(ClientLevel level, double x, double y, double z) {
