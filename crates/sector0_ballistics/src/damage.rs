@@ -402,6 +402,7 @@ pub fn resolve_vehicle_hit(
     let mut prev_exit_t: Option<f32> = None;
     let mut prev_was_standoff = false;
     let mut blowout_triggered = false;
+    let mut vented_blast_doors: BTreeSet<String> = BTreeSet::new();
     let mut any_catastrophic = false;
     let mut crew_blast_damage = 0.0_f32;
     let mut ricochet_vel: Option<DVec3> = None;
@@ -413,7 +414,10 @@ pub fn resolve_vehicle_hit(
         };
 
         // HEAT jet loses coherence traversing spaced air gaps behind outer standoff/ERA layers.
-        if let Some(prev_t) = prev_exit_t {
+        if let Some(prev_hit) = layer_idx.checked_sub(1).and_then(|i| plate_hits.get(i))
+            && prev_exit_t.is_some()
+        {
+            let prev_t = prev_hit.t_exit;
             let gap_m = (hit.t_enter - prev_t).max(0.0);
             if shell.kind == ShellKind::Heat && prev_was_standoff && gap_m > 0.15 {
                 let atten = (1.0 - (gap_m * 0.12).min(0.45)).max(0.55);
@@ -430,6 +434,7 @@ pub fn resolve_vehicle_hit(
                     dir_f,
                     prev_t,
                     hit.t_enter,
+                    Some(prev_hit.plate_index),
                     remaining_pen_0,
                     entered_interior,
                     &mut rng,
@@ -442,6 +447,7 @@ pub fn resolve_vehicle_hit(
                 }
                 if interval.blowout {
                     blowout_triggered = true;
+                    vented_blast_doors.extend(interval.vented_blast_doors);
                 }
                 if interval.catastrophic {
                     any_catastrophic = true;
@@ -503,6 +509,18 @@ pub fn resolve_vehicle_hit(
 
         if plate.blast_door {
             damage.breached_blast_doors.insert(plate.id.clone());
+            if vented_blast_doors.contains(&plate.id) {
+                let mut blast_out = ModuleApplyOutcome::default();
+                trigger_catastrophic_detonation(damage, &mut blast_out);
+                any_catastrophic = true;
+                crew_blast_damage += blast_out.blast_damage;
+                blowout_triggered = false;
+                for (idx, m) in damage.modules.iter().enumerate() {
+                    if m.kind.is_crew() {
+                        touched_modules.insert(idx);
+                    }
+                }
+            }
         }
 
         if !matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced) {
@@ -527,6 +545,7 @@ pub fn resolve_vehicle_hit(
                 dir_f,
                 hit.t_exit,
                 hit.t_exit + 6.0,
+                Some(hit.plate_index),
                 remaining_pen_0,
                 allow_spall,
                 &mut rng,
@@ -535,6 +554,7 @@ pub fn resolve_vehicle_hit(
             );
             if interval.blowout {
                 blowout_triggered = true;
+                vented_blast_doors.extend(interval.vented_blast_doors);
             }
             if interval.catastrophic {
                 any_catastrophic = true;
@@ -690,6 +710,7 @@ struct IntervalOutcome {
     core_travel_m: f32,
     hit_any_module: bool,
     blowout: bool,
+    vented_blast_doors: Vec<String>,
     catastrophic: bool,
     blast_damage: f32,
 }
@@ -705,6 +726,7 @@ fn trace_interior_interval(
     dir_f: Vec3,
     t_start: f32,
     t_end: f32,
+    exited_plate_index: Option<usize>,
     mut remaining_pen_0: f32,
     allow_spall_if_empty: bool,
     rng: &mut u64,
@@ -717,6 +739,7 @@ fn trace_interior_interval(
         core_travel_m: span.min(2.0),
         hit_any_module: false,
         blowout: false,
+        vented_blast_doors: Vec::new(),
         catastrophic: false,
         blast_damage: 0.0,
     };
@@ -736,6 +759,9 @@ fn trace_interior_interval(
         let res = apply_module_damage(damage, hit.module_index, core_dmg, shell, true, rng);
         if res.blowout {
             out.blowout = true;
+            if let Some(door_id) = res.vented_blast_door {
+                out.vented_blast_doors.push(door_id);
+            }
         }
         if res.catastrophic {
             out.catastrophic = true;
@@ -766,6 +792,7 @@ fn trace_interior_interval(
         let tangent = dir_f.cross(up_ref).normalize_or_zero();
         let bitangent = dir_f.cross(tangent).normalize_or_zero();
         let spall_dmg = spall_damage_for_shell(shell);
+        let sub_origin_rel = (sub_origin - bones.chassis_pos()).as_vec3();
         let spall_origin_local = bones.world_to_hull_local(sub_origin);
 
         for _ in 0..num_spall {
@@ -779,7 +806,20 @@ fn trace_interior_interval(
                 continue;
             }
 
-            let hits = trace_modules_along_ray(spec, bones, sub_origin, spall_dir, spall_limit);
+            // Clip each spall ray against internal/adjacent armor plates (e.g. turret_blast_door).
+            let clipped_limit = nearest_armor_hit_dist(
+                spec,
+                bones,
+                sub_origin_rel,
+                spall_dir,
+                spall_limit,
+                exited_plate_index,
+            );
+            let hits = if clipped_limit > 1e-4 {
+                trace_modules_along_ray(spec, bones, sub_origin, spall_dir, clipped_limit)
+            } else {
+                Vec::new()
+            };
             let end_dist = if let Some(first_mod) = hits.first() {
                 touched_modules.insert(first_mod.module_index);
                 let res = apply_module_damage(
@@ -792,14 +832,17 @@ fn trace_interior_interval(
                 );
                 if res.blowout {
                     out.blowout = true;
+                    if let Some(door_id) = res.vented_blast_door {
+                        out.vented_blast_doors.push(door_id);
+                    }
                 }
                 if res.catastrophic {
                     out.catastrophic = true;
                     out.blast_damage += res.blast_damage;
                 }
-                first_mod.t_enter.max(0.08).min(spall_limit)
+                first_mod.t_enter.max(0.01).min(clipped_limit)
             } else {
-                spall_limit.min(2.2)
+                clipped_limit.min(2.2)
             };
 
             let end_world = sub_origin + spall_dir.as_dvec3() * f64::from(end_dist);
@@ -811,6 +854,38 @@ fn trace_interior_interval(
     }
 
     out
+}
+
+fn nearest_armor_hit_dist(
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    origin_rel: Vec3,
+    dir_f: Vec3,
+    max_dist: f32,
+    ignore_plate_index: Option<usize>,
+) -> f32 {
+    let mut nearest = max_dist;
+    for (plate_index, plate) in spec.armor_plates.iter().enumerate() {
+        if ignore_plate_index == Some(plate_index) {
+            continue;
+        }
+        let Some(bone_rel) = bones.relative_bone(&plate.parent_bone) else {
+            continue;
+        };
+        if let Some(obb) = trace_obb(
+            bone_rel,
+            plate.center,
+            plate.half_extents,
+            plate.local_rotation_quat(),
+            origin_rel,
+            dir_f,
+            -1e-3,
+        ) && obb.t_enter < nearest
+        {
+            nearest = obb.t_enter;
+        }
+    }
+    nearest
 }
 
 fn trace_modules_along_ray(
@@ -854,8 +929,10 @@ fn trace_modules_along_ray(
     hits
 }
 
+#[derive(Default)]
 struct ModuleApplyOutcome {
     blowout: bool,
+    vented_blast_door: Option<String>,
     catastrophic: bool,
     blast_damage: f32,
 }
@@ -868,11 +945,7 @@ fn apply_module_damage(
     is_core: bool,
     rng: &mut u64,
 ) -> ModuleApplyOutcome {
-    let mut out = ModuleApplyOutcome {
-        blowout: false,
-        catastrophic: false,
-        blast_damage: 0.0,
-    };
+    let mut out = ModuleApplyOutcome::default();
     let Some(m) = damage.modules.get_mut(module_idx) else {
         return out;
     };
@@ -903,6 +976,7 @@ fn apply_module_damage(
                             damage.blowout_venting_s =
                                 damage.blowout_venting_s.max(BLOWOUT_VENT_DURATION_S);
                             out.blowout = true;
+                            out.vented_blast_door = blast_door_id;
                         } else {
                             trigger_catastrophic_detonation(damage, &mut out);
                         }
@@ -946,6 +1020,7 @@ fn apply_module_damage(
 fn trigger_catastrophic_detonation(damage: &mut VehicleDamageState, out: &mut ModuleApplyOutcome) {
     out.catastrophic = true;
     out.blast_damage = 500.0;
+    damage.blowout_venting_s = 0.0;
     damage.turret_detached = true;
     damage.knocked_out = true;
     damage.fuel_fire_active = true;

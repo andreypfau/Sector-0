@@ -591,3 +591,89 @@ fn pose_elevation_rcws_flags_breached_door_persistence_and_turret_removal() {
     assert!(hulled_bones.get("bustle").is_none());
     assert!(hulled_bones.get("barrel").is_none());
 }
+
+#[test]
+fn intact_blast_door_blocks_angled_spall_from_front_bustle_side_he_and_heat() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+
+    // Fire into front edge of bustle_side_left angled slightly forward (-Z) so the main ray
+    // clears turret_blast_door (z <= 0.9625 m) while its wide spall cone fans toward commander/loader.
+    let dir = DVec3::new(0.992, 0.0, -0.125).normalize();
+    let entry_target = DVec3::new(-1.30, 2.09375, 1.24);
+    let origin = entry_target - dir * 2.0;
+
+    for shell_id in ["m908_he", "m830a1"] {
+        let shell = spec.find_shell(shell_id).unwrap();
+        for seed in 100..108 {
+            let mut dmg = VehicleDamageState::new(&spec);
+            let outcome = resolve_vehicle_hit(
+                &spec,
+                &mut dmg,
+                &bones,
+                shell,
+                origin,
+                dir,
+                shell.muzzle_velocity_mps,
+                seed,
+            )
+            .expect("front bustle side shot should hit");
+
+            assert!(
+                dmg.is_blast_door_intact("turret_blast_door"),
+                "main ray should clear turret_blast_door for {shell_id}"
+            );
+            assert!(
+                !outcome.xray.spall_rays.is_empty(),
+                "penetrating hit should emit spall rays inside bustle"
+            );
+            for ray in &outcome.xray.spall_rays {
+                assert!(
+                    ray.end[2] >= 0.84,
+                    "spall ray leaked past intact turret_blast_door/turret_side ({shell_id}, seed={seed}): {:?}",
+                    ray
+                );
+            }
+            for crew_id in ["driver", "gunner", "loader", "commander"] {
+                let c = dmg.find_module(crew_id).unwrap();
+                assert_eq!(
+                    c.hp, c.max_hp,
+                    "crew `{crew_id}` should not be hit through intact blast door ({shell_id}, seed={seed})"
+                );
+            }
+            assert_eq!(dmg.surviving_crew_count(), 4);
+        }
+    }
+}
+
+#[test]
+fn rear_to_front_bustle_apfsds_piercing_blast_door_escalates_to_turret_toss() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+    let mut dmg = VehicleDamageState::new(&spec);
+
+    // Travels rear-to-front: bustle_rear -> bustle_ammo -> turret_blast_door.
+    let outcome = resolve_vehicle_hit(
+        &spec,
+        &mut dmg,
+        &bones,
+        apfsds,
+        DVec3::new(0.0, 2.09375, 4.0),
+        DVec3::new(0.0, 0.0, -1.0),
+        apfsds.muzzle_velocity_mps,
+        77,
+    )
+    .expect("rear-to-front bustle shot should hit");
+
+    assert_eq!(outcome.kind, ImpactKind::TurretToss);
+    assert!(outcome.detach_turret);
+    assert!(outcome.knocked_out_now);
+    assert!(!outcome.blowout_triggered);
+    assert!(outcome.crew_blast_damage >= 100.0);
+    assert!(dmg.turret_detached);
+    assert!(dmg.knocked_out);
+    assert_eq!(dmg.blowout_venting_s, 0.0);
+    assert_eq!(dmg.bustle_ammo_count, 0);
+    assert!(!dmg.is_blast_door_intact("turret_blast_door"));
+}
