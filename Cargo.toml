@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sector0_data", "crates/sector0_protocol", "crates/sector0_vehicle_physics", "crates/sector0_ballistics"]
+members = ["crates/sector0_data", "crates/sector0_protocol", "crates/sector0_vehicle_physics", "crates/sector0_ballistics", "crates/sector0_medical"]
 
 [workspace.package]
 edition = "2024"
@@ -16,3 +16,4 @@ sector0_data = { path = "crates/sector0_data" }
 sector0_protocol = { path = "crates/sector0_protocol" }
 sector0_vehicle_physics = { path = "crates/sector0_vehicle_physics" }
 sector0_ballistics = { path = "crates/sector0_ballistics" }
+sector0_medical = { path = "crates/sector0_medical" }
