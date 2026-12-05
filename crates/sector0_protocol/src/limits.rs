@@ -1,0 +1,29 @@
+/// Maximum bytes allowed for a single serverbound `sector0:v1` payload.
+pub const MAX_SERVERBOUND_FRAME: usize = 32_767;
+
+/// Maximum bytes allowed for a single clientbound `sector0:v1` payload.
+pub const MAX_CLIENTBOUND_FRAME: usize = 262_144;
+
+/// Maximum UTF-8 byte length for any string identifier on the wire.
+pub const MAX_STR_LEN: usize = 128;
+
+/// Maximum roadwheel compression entries per vehicle side.
+pub const MAX_WHEELS_PER_SIDE: usize = 16;
+
+/// Maximum barrel heat entries per vehicle state message.
+pub const MAX_BARREL_HEATS: usize = 8;
+
+/// Maximum module status entries in a vehicle state snapshot.
+pub const MAX_MODULE_STATES: usize = 64;
+
+/// Maximum internal/exit trajectory vertices in an X-ray hit message.
+pub const MAX_PATH_POINTS: usize = 32;
+
+/// Maximum spall rays in an X-ray hit message.
+pub const MAX_SPALL_RAYS: usize = 128;
+
+/// Maximum module/crew damage deltas in an X-ray hit message.
+pub const MAX_MODULE_DELTAS: usize = 64;
+
+/// Maximum block decals per `BlockDecalBatchMsg`.
+pub const MAX_DECAL_BATCH: usize = 2048;

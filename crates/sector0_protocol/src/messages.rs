@@ -1,0 +1,429 @@
+use crate::codec::ProtocolError;
+
+/// Vehicle state bitflags carried in `VehicleStateMsg::flags`.
+pub const FLAG_HEADLIGHTS: u16 = 1 << 0;
+pub const FLAG_STABILIZER: u16 = 1 << 1;
+pub const FLAG_FIRE_ACTIVE: u16 = 1 << 2;
+pub const FLAG_BLOWOUT_VENTING: u16 = 1 << 3;
+pub const FLAG_KNOCKED_OUT: u16 = 1 << 4;
+pub const FLAG_TURRET_DETACHED: u16 = 1 << 5;
+pub const FLAG_ENGINE_DISABLED: u16 = 1 << 6;
+pub const FLAG_TRANSMISSION_DISABLED: u16 = 1 << 7;
+pub const FLAG_BREECH_DISABLED: u16 = 1 << 8;
+pub const FLAG_TURRET_RING_DISABLED: u16 = 1 << 9;
+
+/// Optic sensor mode requested by the client.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpticMode {
+    Normal = 0,
+    Nvg = 1,
+    Flir = 2,
+}
+
+impl TryFrom<u8> for OpticMode {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Normal),
+            1 => Ok(Self::Nvg),
+            2 => Ok(Self::Flir),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "optic_mode",
+                value,
+            }),
+        }
+    }
+}
+
+/// Seat occupancy action requested by the client.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SeatActionKind {
+    Enter = 0,
+    Exit = 1,
+    SwitchSeat = 2,
+}
+
+impl TryFrom<u8> for SeatActionKind {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Enter),
+            1 => Ok(Self::Exit),
+            2 => Ok(Self::SwitchSeat),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "seat_action_kind",
+                value,
+            }),
+        }
+    }
+}
+
+/// Terminal ballistic outcome classification.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImpactKind {
+    Penetration = 0,
+    Ricochet = 1,
+    NonPenetration = 2,
+    Blowout = 3,
+    TurretToss = 4,
+    TerrainBlast = 5,
+}
+
+impl TryFrom<u8> for ImpactKind {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Penetration),
+            1 => Ok(Self::Ricochet),
+            2 => Ok(Self::NonPenetration),
+            3 => Ok(Self::Blowout),
+            4 => Ok(Self::TurretToss),
+            5 => Ok(Self::TerrainBlast),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "impact_kind",
+                value,
+            }),
+        }
+    }
+}
+
+/// Voxel surface decal type.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecalKind {
+    BlastScorch = 0,
+    ShrapnelChips = 1,
+    TrackRut = 2,
+    BloodPool = 3,
+}
+
+impl TryFrom<u8> for DecalKind {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::BlastScorch),
+            1 => Ok(Self::ShrapnelChips),
+            2 => Ok(Self::TrackRut),
+            3 => Ok(Self::BloodPool),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "decal_kind",
+                value,
+            }),
+        }
+    }
+}
+
+/// Tarkov-style localized body zone.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BodyZone {
+    Head = 0,
+    Thorax = 1,
+    Stomach = 2,
+    LeftArm = 3,
+    RightArm = 4,
+    LeftLeg = 5,
+    RightLeg = 6,
+}
+
+impl TryFrom<u8> for BodyZone {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Head),
+            1 => Ok(Self::Thorax),
+            2 => Ok(Self::Stomach),
+            3 => Ok(Self::LeftArm),
+            4 => Ok(Self::RightArm),
+            5 => Ok(Self::LeftLeg),
+            6 => Ok(Self::RightLeg),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "body_zone",
+                value,
+            }),
+        }
+    }
+}
+
+/// Player life state over the wire.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LifeStateKind {
+    Alive = 0,
+    Downed = 1,
+    Dead = 2,
+}
+
+impl TryFrom<u8> for LifeStateKind {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Alive),
+            1 => Ok(Self::Downed),
+            2 => Ok(Self::Dead),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "life_state",
+                value,
+            }),
+        }
+    }
+}
+
+/// Ragdoll dismemberment severity on instant death.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DismembermentKind {
+    IntactRagdoll = 0,
+    ZoneDestroyed = 1,
+    FullBlastScatter = 2,
+}
+
+impl TryFrom<u8> for DismembermentKind {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::IntactRagdoll),
+            1 => Ok(Self::ZoneDestroyed),
+            2 => Ok(Self::FullBlastScatter),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "dismemberment_kind",
+                value,
+            }),
+        }
+    }
+}
+
+/// Client-to-server messages on `sector0:v1`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientMessage {
+    VehicleInput(VehicleInputMsg),
+    SeatAction(SeatActionMsg),
+    LrfPing(LrfPingMsg),
+    SmokeDeploy,
+    FireExtinguisher,
+}
+
+/// Server-to-client messages on `sector0:v1`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerMessage {
+    VehicleSpawn(VehicleSpawnMsg),
+    VehicleDespawn(u32),
+    VehicleState(VehicleStateMsg),
+    ProjectileSpawn(ProjectileSpawnMsg),
+    ProjectileImpact(ProjectileImpactMsg),
+    XRayHit(XRayHitMsg),
+    TurretDetach(TurretDetachMsg),
+    SmokeCloud(SmokeCloudMsg),
+    BlockDecalBatch(BlockDecalBatchMsg),
+    MedicalState(MedicalStateMsg),
+    CorpseRagdoll(CorpseRagdollMsg),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleInputMsg {
+    pub vehicle_id: u32,
+    pub seq: u32,
+    pub throttle: f32,
+    pub steer: f32,
+    pub brake: bool,
+    pub aim_world: [f32; 3],
+    pub fire_primary: bool,
+    pub fire_secondary: bool,
+    pub selected_ammo_slot: u8,
+    pub headlights_on: bool,
+    pub stabilizer_on: bool,
+    pub optic_mode: OpticMode,
+    pub optic_zoom_index: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatActionMsg {
+    pub kind: SeatActionKind,
+    pub vehicle_id: u32,
+    pub seat_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LrfPingMsg {
+    pub vehicle_id: u32,
+    pub aim_world: [f32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleSpawnMsg {
+    pub vehicle_id: u32,
+    pub spec_id: String,
+    pub pos: [f64; 3],
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    pub turret_yaw_rad: f32,
+    pub turret_pitch_rad: f32,
+    pub rcws_yaw_rad: f32,
+    pub rcws_pitch_rad: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleStatusEntry {
+    pub id: String,
+    pub hp_ratio: f32,
+    pub destroyed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleStateMsg {
+    pub vehicle_id: u32,
+    pub tick: u32,
+    pub pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    pub turret_yaw_rad: f32,
+    pub turret_pitch_rad: f32,
+    pub rcws_yaw_rad: f32,
+    pub rcws_pitch_rad: f32,
+    pub gear: i8,
+    pub engine_rpm: f32,
+    pub left_wheel_offsets: Vec<f32>,
+    pub right_wheel_offsets: Vec<f32>,
+    pub left_track_distance: f32,
+    pub right_track_distance: f32,
+    pub left_slip: f32,
+    pub right_slip: f32,
+    pub barrel_heat: Vec<f32>,
+    pub lrf_distance_m: Option<f32>,
+    pub reload_progress: f32,
+    pub crew_swap_timer_s: Option<f32>,
+    pub flags: u16,
+    pub selected_ammo_slot: u8,
+    pub bustle_ammo_count: u16,
+    pub hull_ammo_count: u16,
+    pub smoke_charges: u8,
+    pub fpe_charges: u8,
+    pub crew_alive_mask: u8,
+    pub module_health: Vec<ModuleStatusEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectileSpawnMsg {
+    pub projectile_id: u32,
+    pub owner_vehicle_id: u32,
+    pub shell_id: String,
+    pub origin: [f64; 3],
+    pub velocity: [f32; 3],
+    pub caliber_mm: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectileImpactMsg {
+    pub projectile_id: u32,
+    pub pos: [f64; 3],
+    pub normal: [f32; 3],
+    pub kind: ImpactKind,
+    pub hit_vehicle_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpallRay {
+    pub origin: [f32; 3],
+    pub end: [f32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleDamageDelta {
+    pub id: String,
+    pub new_hp: f32,
+    pub max_hp: f32,
+    pub destroyed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct XRayHitMsg {
+    pub target_vehicle_id: u32,
+    pub target_spec_id: String,
+    pub shell_id: String,
+    pub impact_kind: ImpactKind,
+    pub target_turret_yaw_rad: f32,
+    pub target_turret_pitch_rad: f32,
+    pub entry_point: [f32; 3],
+    pub path_points: Vec<[f32; 3]>,
+    pub spall_rays: Vec<SpallRay>,
+    pub module_deltas: Vec<ModuleDamageDelta>,
+    pub effective_armor_mm: f32,
+    pub penetration_mm: f32,
+    pub target_knocked_out: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurretDetachMsg {
+    pub vehicle_id: u32,
+    pub pos: [f64; 3],
+    pub linear_vel: [f32; 3],
+    pub angular_vel: [f32; 3],
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmokeCloudMsg {
+    pub cloud_id: u32,
+    pub vehicle_id: u32,
+    pub center: [f64; 3],
+    pub velocity: [f32; 3],
+    pub radius_m: f32,
+    pub duration_s: f32,
+    pub blocks_thermal: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockDecalEntry {
+    pub pos: [i32; 3],
+    pub face: u8,
+    pub kind: DecalKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockDecalBatchMsg {
+    pub decals: Vec<BlockDecalEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoneHealthEntry {
+    pub zone: BodyZone,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub fractured: bool,
+    pub bleeding: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MedicalStateMsg {
+    pub entity_id: u32,
+    pub life_state: LifeStateKind,
+    pub bleedout_s: f32,
+    pub movement_speed_mult: f32,
+    pub aim_sway_mult: f32,
+    pub zones: [ZoneHealthEntry; 7],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorpseRagdollMsg {
+    pub entity_id: u32,
+    pub pos: [f64; 3],
+    pub impulse: [f32; 3],
+    pub dismemberment: DismembermentKind,
+    pub destroyed_zone: Option<BodyZone>,
+    pub spawn_blood_pool: bool,
+}
