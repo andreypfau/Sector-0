@@ -28,6 +28,7 @@ import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.DetachedTurretSim;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.vfx.Sector0VfxRenderer;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -68,6 +69,7 @@ public final class Sector0WorldRenderer {
 	private static volatile RenderPipeline additiveClassicPipeline;
 	private static volatile RenderType additiveNoDepthQuads;
 	private static BooleanSupplier flirActiveSupplier = () -> false;
+	private static Sector0VfxRenderer vfxRenderer;
 
 	public static final class LevelSolidBlockQuery implements SolidBlockQuery {
 		private final ClientLevel level;
@@ -164,6 +166,10 @@ public final class Sector0WorldRenderer {
 		flirActiveSupplier = Objects.requireNonNull(supplier, "supplier");
 	}
 
+	public static void setVfxRenderer(Sector0VfxRenderer renderer) {
+		vfxRenderer = Objects.requireNonNull(renderer, "renderer");
+	}
+
 	public static void register(ClientWorldState worldState, VehicleAssetRegistry assets) {
 		Objects.requireNonNull(worldState, "worldState");
 		Objects.requireNonNull(assets, "assets");
@@ -177,20 +183,23 @@ public final class Sector0WorldRenderer {
 	) {
 		var vehicles = worldState.vehicles();
 		List<ActiveProjectile> projectiles = worldState.projectiles();
-		if (vehicles.isEmpty() && projectiles.isEmpty()) {
-			return;
-		}
-
 		Vec3 cam = ctx.levelState().cameraRenderState.pos;
 		float partialTick = Math.clamp(ctx.levelState().worldPartialTicks, 0.0f, 1.0f);
 		long nowMs = System.currentTimeMillis();
 		boolean flirActive = flirActiveSupplier.getAsBoolean();
 		ClientLevel level = Minecraft.getInstance().level;
-		SolidBlockQuery solidQuery = level != null ? new LevelSolidBlockQuery(level) : (x, y, z) -> false;
 
 		PoseStack poseStack = ctx.poseStack();
 		SubmitNodeCollector collector = ctx.submitNodeCollector();
 		OrderedSubmitNodeCollector translucentOrder = collector.order(1);
+
+		if (vfxRenderer != null) {
+			vfxRenderer.render(poseStack, collector, translucentOrder, worldState, cam, partialTick, flirActive, level);
+		}
+		if (vehicles.isEmpty() && projectiles.isEmpty()) {
+			return;
+		}
+		SolidBlockQuery solidQuery = level != null ? new LevelSolidBlockQuery(level) : (x, y, z) -> false;
 
 		for (VehicleClientEntity entity : vehicles) {
 			VehicleAssets va = assets.get(entity.specId());
