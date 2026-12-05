@@ -1242,6 +1242,8 @@ fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
     let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
+    let (_a2, non_op) =
+        server.join_player(GUNNER2_UUID, "Gunner2", DVec3::new(3.0, ground_y, 12.0));
 
     let player_vid = server
         .dim_world()
@@ -1499,6 +1501,14 @@ fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
     }
 
     server.send_command(driver, "s0 repair");
+    server.send_command(non_op, "s0 spawn");
+    let denied_pkts = server.ticks_all(2);
+    assert!(
+        !decode_sector0_packets(&denied_pkts)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::VehicleSpawn(_))),
+        "non-OP GUNNER2_UUID must be denied /s0 spawn"
+    );
     server.send_command(driver, "s0 spawn");
     let spawn_pkts = server.ticks_all(2);
     let spawned_vid = decode_sector0_packets(&spawn_pkts)
@@ -1569,5 +1579,324 @@ fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
     assert!(
         v.seats.is_empty() && v.driver_control.is_none(),
         "killed occupant must be cleared from Vehicle::seats and driver_control immediately"
+    );
+}
+
+#[test]
+fn slow_abrams_stops_cleanly_against_three_block_iron_bunker_wall() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let bunker_x = (*BRICK_WALL_X_RANGE.start() + *BRICK_WALL_X_RANGE.end()) / 2;
+    let bunker_z = BRICK_WALL_Z - 8;
+    let (_anchor, driver) = server.join_player(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(
+            f64::from(bunker_x) + 0.5,
+            ground_y,
+            f64::from(bunker_z) - 8.0,
+        ),
+    );
+
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // Position Abrams 2.06 m north of the 3-block iron_block bunker wall facing +Z (`yaw = PI`).
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(
+                    f64::from(bunker_x) + 0.5,
+                    ground_y,
+                    f64::from(bunker_z) - 6.0,
+                );
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.yaw_rad = std::f32::consts::PI;
+            }
+        }
+    }
+
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    // Hold W (`throttle = 1.0`) directly into the 3-block iron_block wall for 45 ticks.
+    for seq in 1..=45 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 1.0,
+                steer: 0.0,
+                brake: false,
+                aim_world: [bunker_x as f32 + 0.5, (ground_y + 1.5) as f32, 0.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        server.ticks_all(1);
+    }
+
+    let blocks_res = server.blocks_resource();
+    let iron_id = blocks_res.default_state("minecraft:iron_block").unwrap();
+    for dy in 0..=2 {
+        assert_eq!(
+            server.block_at(bunker_x, GROUND_SURFACE_Y + dy, bunker_z),
+            iron_id,
+            "3-block iron_block bunker wall must remain intact at dy={dy}"
+        );
+    }
+
+    let world = server.dim_world();
+    let v = world
+        .query::<&Vehicle>()
+        .iter(world)
+        .find(|v| v.id == player_vid)
+        .unwrap();
+    assert!(
+        v.chassis.pos.z > f64::from(bunker_z) - 5.2,
+        "Abrams should have driven forward up to the iron bunker wall: pos={:?}",
+        v.chassis.pos
+    );
+    assert!(
+        v.chassis.pos.z + 3.9375 <= f64::from(bunker_z) + 0.3,
+        "Abrams must stop outside the 3-block iron wall without phasing through: pos={:?}",
+        v.chassis.pos
+    );
+    assert!(
+        (v.chassis.pos.y - ground_y).abs() < 0.35,
+        "Abrams must not climb onto the 3-block iron wall: pos={:?}",
+        v.chassis.pos
+    );
+}
+
+#[test]
+fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_blast() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
+    let (_a2, rcws_gunner) =
+        server.join_player(GUNNER2_UUID, "RcwsGunner", DVec3::new(2.0, ground_y, 12.0));
+
+    let (player_vid, target_vid) = {
+        let world = server.dim_world();
+        let pg = world.resource::<ProvingGroundState>();
+        (pg.player_vehicle_id.unwrap(), pg.target_vehicle_id.unwrap())
+    };
+
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.send_sector0(
+        rcws_gunner,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "rcws_mg".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    // 1) Aim main cannon at target Abrams hull side (~42 m muzzle-to-target) and fire via `fire_primary = true`.
+    //    With ground-level chassis_pos parallax this pitched upward and overshot above the entire tank.
+    let hull_aim = [
+        TARGET_ABRAMS_SPAWN[0] as f32,
+        (TARGET_ABRAMS_SPAWN[1] + 0.95) as f32,
+        TARGET_ABRAMS_SPAWN[2] as f32,
+    ];
+    let mut main_impacted = false;
+    let mut main_xray = false;
+    for seq in 1..=3 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: hull_aim,
+                fire_primary: seq == 3,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        let msgs = decode_sector0_packets(&server.ticks_all(1));
+        if msgs.iter().any(|m| {
+            matches!(
+                m,
+                ServerMessage::ProjectileImpact(i) if i.hit_vehicle_id == Some(target_vid)
+            )
+        }) {
+            main_impacted = true;
+        }
+        if msgs.iter().any(|m| {
+            matches!(
+                m,
+                ServerMessage::XRayHit(x) if x.target_vehicle_id == target_vid
+            )
+        }) {
+            main_xray = true;
+        }
+    }
+    assert!(
+        main_impacted,
+        "main cannon aimed at target Abrams at ~40m must impact target rather than overshooting"
+    );
+    assert!(
+        main_xray,
+        "main cannon impact must emit XRayHit for target Abrams"
+    );
+
+    // 2) Aim RCWS gunner at target Abrams turret side (`y + 1.9 m`) and fire `fire_primary = true` after settling slew.
+    let turret_aim = [
+        TARGET_ABRAMS_SPAWN[0] as f32,
+        (TARGET_ABRAMS_SPAWN[1] + 1.9) as f32,
+        TARGET_ABRAMS_SPAWN[2] as f32,
+    ];
+    let mut rcws_hit_target = false;
+    for seq in 10..=16 {
+        server.send_sector0(
+            rcws_gunner,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: turret_aim,
+                fire_primary: seq == 15,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        let msgs = decode_sector0_packets(&server.ticks_all(1));
+        if msgs.iter().any(|m| {
+            matches!(
+                m,
+                ServerMessage::ProjectileImpact(i) if i.hit_vehicle_id == Some(target_vid)
+            )
+        }) {
+            rcws_hit_target = true;
+        }
+    }
+    assert!(
+        rcws_hit_target,
+        "RCWS aimed at target Abrams at ~40m must impact target rather than overshooting"
+    );
+
+    // 3) Glancing ricochet of HE shell on target Abrams must NOT queue ExplosionRequest / crater ground below.
+    let (m908_he, target_pos, target_yaw) = {
+        let world = server.dim_world();
+        let cat = world.resource::<VehicleCatalog>().clone();
+        let spec = cat.get("m1a2_sepv3_abrams").unwrap();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == target_vid)
+            .unwrap();
+        (
+            spec.find_shell("m908_he").unwrap().clone(),
+            v.chassis.pos,
+            v.chassis.yaw_rad,
+        )
+    };
+    // Target Abrams is rotated +PI/2 around Y; aim at bustle_side_left at ~87 deg incidence angled upward (+Y)
+    // so the ricocheting HE shell deflects into open air without hitting terrain.
+    let bustle_left_pt = {
+        let world = server.dim_world();
+        let cat = world.resource::<VehicleCatalog>().clone();
+        let geo = cat.geo("m1a2_sepv3_abrams").unwrap();
+        let spec = cat.get("m1a2_sepv3_abrams").unwrap();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == target_vid)
+            .unwrap();
+        let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
+            geo,
+            spec,
+            v.chassis.pos,
+            v.chassis.rotation(),
+            v.turret.yaw_rad,
+            v.turret.pitch_rad,
+            v.turret.rcws_yaw_rad,
+            v.turret.rcws_pitch_rad,
+        );
+        let mat = bones.get("bustle").unwrap();
+        let pt = mat.transform_point3(glam::Vec3::new(23.8, 33.5, 29.0));
+        glam::DVec3::new(f64::from(pt.x), f64::from(pt.y), f64::from(pt.z))
+    };
+    let rot = glam::Quat::from_rotation_y(target_yaw);
+    let theta = 87.0_f64.to_radians();
+    let local_dir = glam::Vec3::new(theta.cos() as f32, 0.02, theta.sin() as f32).normalize();
+    let world_dir = (rot * local_dir).as_dvec3().normalize();
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m908_he,
+            origin: bustle_left_pt - world_dir * 0.8,
+            dir: world_dir,
+            seed: 55,
+        });
+    }
+    let pkts = server.ticks_all(3);
+    let msgs = decode_sector0_packets(&pkts);
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::ProjectileImpact(i)
+                if i.hit_vehicle_id == Some(target_vid) && i.kind == ImpactKind::Ricochet
+        )),
+        "glancing M908 HE shot must ricochet: {msgs:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::BlockDecalBatch(_))),
+        "ricocheting HE shell must NOT trigger an ExplosionRequest / crater decal batch"
+    );
+    let grass_id = server
+        .blocks_resource()
+        .default_state("minecraft:grass_block")
+        .unwrap();
+    assert_eq!(
+        server.block_at(
+            target_pos.x.floor() as i32,
+            GROUND_SURFACE_Y - 1,
+            target_pos.z.floor() as i32
+        ),
+        grass_id
     );
 }

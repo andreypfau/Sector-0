@@ -533,8 +533,11 @@ pub fn resolve_vehicle_hit(
 
         // If this is the final armor plate intersected, trace core & spall onward inside/through.
         if layer_idx + 1 == plate_hits.len() {
-            let allow_spall = spall_rays.is_empty();
-            entered_interior = true;
+            let is_standoff = matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced);
+            let allow_spall = spall_rays.is_empty() && !is_standoff;
+            if !is_standoff {
+                entered_interior = true;
+            }
             let interval = trace_interior_interval(
                 spec,
                 damage,
@@ -552,6 +555,9 @@ pub fn resolve_vehicle_hit(
                 &mut spall_rays,
                 &mut touched_modules,
             );
+            if interval.hit_any_module {
+                entered_interior = true;
+            }
             if interval.blowout {
                 blowout_triggered = true;
                 vented_blast_doors.extend(interval.vented_blast_doors);

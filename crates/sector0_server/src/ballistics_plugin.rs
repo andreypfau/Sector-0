@@ -383,7 +383,8 @@ pub fn step_projectiles(
                         }
                     }
 
-                    if matches!(proj.shell.kind, ShellKind::He | ShellKind::Heat)
+                    if outcome.ricochet_vel.is_none()
+                        && matches!(proj.shell.kind, ShellKind::He | ShellKind::Heat)
                         && proj.shell.explosive_mass_kg > 0.25
                     {
                         explosions.write(ExplosionRequest {

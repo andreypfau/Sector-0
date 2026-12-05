@@ -677,3 +677,85 @@ fn rear_to_front_bustle_apfsds_piercing_blast_door_escalates_to_turret_toss() {
     assert_eq!(dmg.bustle_ammo_count, 0);
     assert!(!dmg.is_blast_door_intact("turret_blast_door"));
 }
+
+#[test]
+fn grazing_outer_era_or_spaced_skirt_does_not_penetrate_or_spall_open_air() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+
+    // 1) Graze ONLY outer ERA skirt (`hull_skirt_era_left_1` at x in [-1.844, -1.706], z in [-3.513, -2.363])
+    //    at ~37 deg incidence outward (-X) into open air without striking any hull plate or internal module.
+    let era_dir = DVec3::new(-0.8, 0.0, 0.6).normalize();
+    let era_origin = DVec3::new(-1.35, 1.03125, -3.20);
+    let era_layers = trace_armor_layers(&spec, &bones, era_origin, era_dir);
+    assert_eq!(era_layers.len(), 1, "expected ray to graze only ERA skirt");
+    assert_eq!(
+        spec.armor_plates[era_layers[0].plate_index].id,
+        "hull_skirt_era_left_1"
+    );
+    assert!(era_layers[0].incidence_deg < 40.0);
+
+    let mut era_dmg = VehicleDamageState::new(&spec);
+    let era_outcome = resolve_vehicle_hit(
+        &spec,
+        &mut era_dmg,
+        &bones,
+        apfsds,
+        era_origin,
+        era_dir,
+        apfsds.muzzle_velocity_mps,
+        301,
+    )
+    .expect("grazing ERA skirt hit should resolve");
+    assert_eq!(
+        era_outcome.kind,
+        ImpactKind::NonPenetration,
+        "grazing only outer ERA skirt into open air must not report Penetration"
+    );
+    assert!(
+        era_outcome.xray.spall_rays.is_empty(),
+        "grazing only outer ERA skirt must not spray open-air spall cone: {:?}",
+        era_outcome.xray.spall_rays
+    );
+    assert!(era_outcome.xray.module_deltas.is_empty());
+
+    // 2) Graze ONLY outer Spaced skirt (`hull_skirt_spaced_left_4` at x in [-1.838, -1.713], z in [1.188, 3.688]).
+    let spaced_dir = DVec3::new(-0.8, 0.0, 0.6).normalize();
+    let spaced_origin = DVec3::new(-1.35, 1.125, 3.30);
+    let spaced_layers = trace_armor_layers(&spec, &bones, spaced_origin, spaced_dir);
+    assert_eq!(
+        spaced_layers.len(),
+        1,
+        "expected ray to graze only spaced skirt"
+    );
+    assert_eq!(
+        spec.armor_plates[spaced_layers[0].plate_index].id,
+        "hull_skirt_spaced_left_4"
+    );
+    assert!(spaced_layers[0].incidence_deg < 40.0);
+
+    let mut spaced_dmg = VehicleDamageState::new(&spec);
+    let spaced_outcome = resolve_vehicle_hit(
+        &spec,
+        &mut spaced_dmg,
+        &bones,
+        apfsds,
+        spaced_origin,
+        spaced_dir,
+        apfsds.muzzle_velocity_mps,
+        302,
+    )
+    .expect("grazing spaced skirt hit should resolve");
+    assert_eq!(
+        spaced_outcome.kind,
+        ImpactKind::NonPenetration,
+        "grazing only outer spaced skirt into open air must not report Penetration"
+    );
+    assert!(
+        spaced_outcome.xray.spall_rays.is_empty(),
+        "grazing only outer spaced skirt must not spray open-air spall cone: {:?}",
+        spaced_outcome.xray.spall_rays
+    );
+    assert!(spaced_outcome.xray.module_deltas.is_empty());
+}

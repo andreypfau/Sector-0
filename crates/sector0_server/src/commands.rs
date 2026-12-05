@@ -7,6 +7,7 @@ use bevy_ecs::prelude::{Commands, In, Query, Res, ResMut, Single, With};
 use bevy_ecs::system::SystemParam;
 use mcrs_command::{ArgumentHandle, BuildError, FloatArgument, NodeId, StringArgument};
 use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_command::{CommandLevel, PermissionCheck};
 use mcrs_minecraft_command_engine::{
     AppCommandsExt, Call, CommandFailure, CommandOutput, CommandRegistrar, CommandResult, Feedback,
 };
@@ -66,7 +67,10 @@ impl Plugin for Sector0CommandsPlugin {
 fn build_s0_command(
     r: &mut CommandRegistrar<'_, VanillaCommands, S0Branch>,
 ) -> Result<S0Command, BuildError> {
-    let root = r.literal(NodeId::ROOT, "s0").id()?;
+    let root = r
+        .literal(NodeId::ROOT, "s0")
+        .requires(PermissionCheck::Require(CommandLevel::Gamemasters))
+        .id()?;
     let _ = r.literal(root, "spawn").runs(S0Branch::Spawn).id()?;
     let _ = r.literal(root, "target").runs(S0Branch::Target).id()?;
     let ammo = r.literal(root, "ammo").id()?;

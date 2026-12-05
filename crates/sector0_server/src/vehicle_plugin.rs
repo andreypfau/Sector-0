@@ -362,7 +362,7 @@ impl VoxelSolidQuery for McrsWorldVoxelQuery<'_> {
         let top_y = y_start.floor() as i32;
         let min_y = (y_start - max_drop).floor() as i32;
         for by in (min_y..=top_y).rev() {
-            if self.is_solid(bx, by, bz) {
+            if self.is_solid(bx, by, bz) && !self.is_solid(bx, by + 1, bz) {
                 let col_top = f64::from(by) + 1.0;
                 if col_top <= y_start + 1e-4 && y_start - col_top <= max_drop + 1e-4 {
                     return Some(col_top);
@@ -485,6 +485,18 @@ fn compute_vehicle_bones(geo: &GeoModel, spec: &VehicleSpec, v: &Vehicle) -> Bon
         bones.remove_bone_subtree(geo, &spec.turret.yaw_bone);
     }
     bones
+}
+
+fn bone_pivot_world(
+    geo: &GeoModel,
+    bones: &BoneWorldTransforms,
+    bone_name: &str,
+) -> Option<glam::DVec3> {
+    let bone = geo.find_bone(bone_name)?;
+    let mat = bones.get(bone_name)?;
+    let pt = mat.transform_point3(glam::Vec3::from_array(bone.pivot));
+    pt.is_finite()
+        .then(|| glam::DVec3::new(f64::from(pt.x), f64::from(pt.y), f64::from(pt.z)))
 }
 
 fn seat_world_pos(geo: &GeoModel, spec: &VehicleSpec, v: &Vehicle, seat_id: &str) -> Option<DVec3> {
@@ -1148,20 +1160,31 @@ pub fn step_vehicles(
             firepower.turret_traverse_mult
         };
 
+        let pre_bones = compute_vehicle_bones(geo, spec, &v);
+        let turret_pivot =
+            bone_pivot_world(geo, &pre_bones, &spec.turret.pitch_bone).unwrap_or(chassis_pos);
         step_turret(
             &mut v.turret,
             chassis_rot,
-            chassis_pos,
+            turret_pivot,
             turret_aim,
             &spec.turret,
             dt,
             stabilizer_on,
             firepower.turret_traverse_mult,
         );
+        let rcws_bones = compute_vehicle_bones(geo, spec, &v);
+        let rcws_pivot = spec
+            .turret
+            .rcws_pitch_bone
+            .as_deref()
+            .or(spec.turret.rcws_yaw_bone.as_deref())
+            .and_then(|name| bone_pivot_world(geo, &rcws_bones, name))
+            .unwrap_or(chassis_pos);
         step_rcws(
             &mut v.turret,
             chassis_rot,
-            chassis_pos,
+            rcws_pivot,
             rcws_aim,
             &spec.turret,
             dt,
