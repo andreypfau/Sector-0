@@ -167,6 +167,26 @@ public final class RagdollNpcManager {
 		new LocalDetailBox(0.0f, 0.40f, 0.0f, 0.07f, 0.10f, 0.07f, COL_RIB_BONE)
 	);
 
+	private static final List<LocalDetailBox> LEFT_SHOULDER_STUMP_BOXES = List.of(
+		new LocalDetailBox(0.255f, 0.24f, 0.0f, 0.07f, 0.17f, 0.17f, COL_MEAT_DARK),
+		new LocalDetailBox(0.28f, 0.24f, 0.0f, 0.05f, 0.06f, 0.06f, COL_RIB_BONE)
+	);
+
+	private static final List<LocalDetailBox> RIGHT_SHOULDER_STUMP_BOXES = List.of(
+		new LocalDetailBox(-0.255f, 0.24f, 0.0f, 0.07f, 0.17f, 0.17f, COL_MEAT_DARK),
+		new LocalDetailBox(-0.28f, 0.24f, 0.0f, 0.05f, 0.06f, 0.06f, COL_RIB_BONE)
+	);
+
+	private static final List<LocalDetailBox> LEFT_HIP_STUMP_BOXES = List.of(
+		new LocalDetailBox(0.125f, -0.375f, 0.0f, 0.17f, 0.07f, 0.17f, COL_MEAT_DARK),
+		new LocalDetailBox(0.125f, -0.398f, 0.0f, 0.06f, 0.055f, 0.06f, COL_RIB_BONE)
+	);
+
+	private static final List<LocalDetailBox> RIGHT_HIP_STUMP_BOXES = List.of(
+		new LocalDetailBox(-0.125f, -0.375f, 0.0f, 0.17f, 0.07f, 0.17f, COL_MEAT_DARK),
+		new LocalDetailBox(-0.125f, -0.398f, 0.0f, 0.06f, 0.055f, 0.06f, COL_RIB_BONE)
+	);
+
 	/**
 	 * Hollow shattered torso built from 4 jagged perimeter walls, raw inner crimson cavity edges,
 	 * and broken rib fragments framing a gaping ~0.30 x 0.42 m open central hole straight through Z.
@@ -239,6 +259,7 @@ public final class RagdollNpcManager {
 		float prevScaleX = 1.0f, prevScaleY = 1.0f, prevScaleZ = 1.0f;
 		float scaleX = 1.0f, scaleY = 1.0f, scaleZ = 1.0f;
 		boolean visible = true;
+		boolean posed;
 
 		void snapPrev() {
 			prevX = x;
@@ -259,6 +280,7 @@ public final class RagdollNpcManager {
 			this.scaleY = other.scaleY;
 			this.scaleZ = other.scaleZ;
 			this.visible = other.visible;
+			this.posed = other.posed;
 		}
 
 		public double x() { return x; }
@@ -312,6 +334,7 @@ public final class RagdollNpcManager {
 		public double x() { return x; }
 		public double y() { return y; }
 		public double z() { return z; }
+		public Quaternionf rotation() { return new Quaternionf(rot); }
 		public boolean resting() { return resting; }
 	}
 
@@ -380,6 +403,8 @@ public final class RagdollNpcManager {
 		private float ageS;
 		private float deadAgeS;
 		private boolean restingBloodPoolSpawned;
+		private int crushedZonesProcessedMask;
+		private int deathVariant;
 
 		TrackedNpc(RagdollNpcEntry initial) {
 			this.npcId = initial.npcId();
@@ -404,8 +429,9 @@ public final class RagdollNpcManager {
 		public int destroyedZonesMask() { return latestEntry.destroyedZonesMask(); }
 		public boolean hasTornTorsoCavity() {
 			return latestEntry.posture() == NpcPosture.DEAD_TORN_OPEN
-				|| (latestEntry.destroyedZonesMask() & MASK_TORSO_CAVITY) != 0;
+				&& (latestEntry.destroyedZonesMask() & MASK_TORSO_CAVITY) != 0;
 		}
+		public int deathVariant() { return deathVariant; }
 		public boolean isHeadDestroyed() {
 			return (latestEntry.destroyedZonesMask() & BIT_HEAD) != 0;
 		}
@@ -528,7 +554,11 @@ public final class RagdollNpcManager {
 			npc.deadAgeS = 0.0f;
 			npc.crushBlend = 0.0f;
 			npc.restingBloodPoolSpawned = false;
+			npc.crushedZonesProcessedMask = 0;
 		} else {
+			if (newlyCreated || prevPosture != posture) {
+				npc.deathVariant = Math.floorMod(npc.npcId * 31 + entry.eventSeq() * 17, 4);
+			}
 			npc.deadAgeS += dt;
 		}
 
@@ -569,23 +599,28 @@ public final class RagdollNpcManager {
 			case DEAD_TORN_OPEN -> solveTornOpenPose(npc, entry, groundY, dt, world);
 		}
 
-		// Spawn a growing crimson pool directly under a knocked-back blown-open corpse once it comes to rest.
-		if (posture == NpcPosture.DEAD_TORN_OPEN && !npc.restingBloodPoolSpawned && vfxPool != null) {
+		// Spawn a growing crimson pool directly under a settled knocked-back blown-open or shot-down corpse.
+		if ((posture == NpcPosture.DEAD_TORN_OPEN || posture == NpcPosture.DEAD_INTACT)
+			&& !npc.restingBloodPoolSpawned && vfxPool != null) {
 			float[] vel = entry.vel();
 			double horizSpd = Math.hypot(finiteOrZero(vel[0]), finiteOrZero(vel[2]));
 			double smoothLag = Math.hypot(tx - npc.smoothX, tz - npc.smoothZ);
 			if ((horizSpd < 0.35 && smoothLag < 0.25 && npc.deadAgeS >= 0.35f) || npc.deadAgeS >= 1.25f) {
 				LimbPose torso = npc.limbs[SoldierLimb.TORSO.index];
 				double restGy = sampleGroundY(world, torso.x, torso.y, torso.z, groundY);
+				boolean intactDead = posture == NpcPosture.DEAD_INTACT;
+				float startR = intactDead ? 0.26f : 0.45f;
+				float maxR = intactDead ? 0.92f : 1.45f;
+				float alpha = intactDead ? 0.84f : 0.94f;
 				vfxPool.spawnBloodPool(
 					torso.x, restGy + BLOOD_GROUND_EPS + 0.002, torso.z,
-					npc.smoothYaw, 0.45f, 1.45f, 2.4f, 0.94f
+					npc.smoothYaw, startR, maxR, 2.4f, alpha
 				);
 				npc.restingBloodPoolSpawned = true;
 			}
 		}
 
-		applyDestroyedLimbVisibility(npc, entry.destroyedZonesMask());
+		applyDestroyedLimbVisibility(npc, posture, entry.destroyedZonesMask());
 		stepDetachedLimbs(npc, dt, world, vfxPool);
 		stepGibs(npc, dt, world, vfxPool);
 
@@ -699,7 +734,9 @@ public final class RagdollNpcManager {
 
 		double bx = npc.smoothX;
 		double bz = npc.smoothZ;
-		boolean hadLean = npc.limbs[SoldierLimb.TORSO.index].y > groundY + 0.25 && npc.prevPosture == NpcPosture.LEANING;
+		boolean hadLean = npc.limbs[SoldierLimb.TORSO.index].posed
+			&& npc.limbs[SoldierLimb.TORSO.index].y > groundY + 0.25
+			&& npc.prevPosture == NpcPosture.LEANING;
 		if (hadLean) {
 			LimbPose torso = npc.limbs[SoldierLimb.TORSO.index];
 			LimbPose head = npc.limbs[SoldierLimb.HEAD.index];
@@ -722,19 +759,37 @@ public final class RagdollNpcManager {
 			float fallZ = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lz : (float) Math.cos(yaw);
 			float sideX = fallZ;
 			float sideZ = -fallX;
-			float jitter = ((npc.npcId * 37) & 7) * 0.04f - 0.14f;
+			int poseStyle = Math.floorMod(npc.npcId * 29 + entry.eventSeq() * 13, 4);
+			float sideBias = switch (poseStyle) {
+				case 0 -> 0.14f;
+				case 1 -> -0.22f;
+				case 2 -> 0.28f;
+				default -> -0.10f;
+			};
+			float lArmFwd = (poseStyle == 1 || poseStyle == 3) ? 0.68f : 0.34f;
+			float rArmFwd = (poseStyle == 0 || poseStyle == 2) ? 0.64f : 0.22f;
+			float legSkew = (poseStyle & 1) == 0 ? 0.14f : -0.16f;
+			float spinPush = (poseStyle == 1 ? -1.0f : (poseStyle == 2 ? 1.0f : 0.0f)) * 0.95f;
 
 			npc.nodes[N_PELVIS].set(bx, groundY + 0.62, bz, vx * 0.90f, vy, vz * 0.90f);
-			npc.nodes[N_CHEST].set(bx + fallX * 0.44, groundY + 0.86, bz + fallZ * 0.44, vx * 1.12f, vy + 0.3f, vz * 1.12f);
-			npc.nodes[N_HEAD].set(bx + fallX * 0.72, groundY + 1.02, bz + fallZ * 0.72, vx * 1.20f, vy + 0.4f, vz * 1.20f);
-			npc.nodes[N_LHAND].set(bx + fallX * 0.55 + sideX * (0.62 + jitter), groundY + 0.78, bz + fallZ * 0.55 + sideZ * (0.62 + jitter),
-				vx + sideX * 1.4f, vy + 0.5f, vz + sideZ * 1.4f);
-			npc.nodes[N_RHAND].set(bx + fallX * 0.35 - sideX * (0.68 - jitter), groundY + 0.72, bz + fallZ * 0.35 - sideZ * (0.68 - jitter),
-				vx - sideX * 1.5f, vy + 0.4f, vz - sideZ * 1.5f);
-			npc.nodes[N_LFOOT].set(bx - fallX * 0.52 + sideX * 0.22, groundY + 0.22, bz - fallZ * 0.52 + sideZ * 0.22,
-				vx * 0.65f + sideX * 0.4f, vy * 0.25f, vz * 0.65f + sideZ * 0.4f);
-			npc.nodes[N_RFOOT].set(bx - fallX * 0.46 - sideX * 0.28, groundY + 0.24, bz - fallZ * 0.46 - sideZ * 0.28,
-				vx * 0.70f - sideX * 0.5f, vy * 0.25f, vz * 0.70f - sideZ * 0.5f);
+			npc.nodes[N_CHEST].set(bx + fallX * 0.44 + sideX * (sideBias * 0.4f), groundY + 0.86,
+				bz + fallZ * 0.44 + sideZ * (sideBias * 0.4f),
+				vx * 1.12f + sideX * spinPush, vy + 0.3f, vz * 1.12f + sideZ * spinPush);
+			npc.nodes[N_HEAD].set(bx + fallX * 0.72 + sideX * (sideBias * 0.7f), groundY + 1.02,
+				bz + fallZ * 0.72 + sideZ * (sideBias * 0.7f),
+				vx * 1.20f + sideX * (spinPush * 1.2f), vy + 0.4f, vz * 1.20f + sideZ * (spinPush * 1.2f));
+			npc.nodes[N_LHAND].set(bx + fallX * lArmFwd + sideX * (0.62 + sideBias), groundY + 0.78,
+				bz + fallZ * lArmFwd + sideZ * (0.62 + sideBias),
+				vx + sideX * (1.4f + spinPush), vy + 0.5f, vz + sideZ * (1.4f + spinPush));
+			npc.nodes[N_RHAND].set(bx + fallX * rArmFwd - sideX * (0.68 - sideBias), groundY + 0.72,
+				bz + fallZ * rArmFwd - sideZ * (0.68 - sideBias),
+				vx - sideX * (1.5f - spinPush), vy + 0.4f, vz - sideZ * (1.5f - spinPush));
+			npc.nodes[N_LFOOT].set(bx - fallX * (0.50 + legSkew) + sideX * (0.24 + sideBias * 0.4f), groundY + 0.22,
+				bz - fallZ * (0.50 + legSkew) + sideZ * (0.24 + sideBias * 0.4f),
+				vx * 0.65f + sideX * 0.45f, vy * 0.25f, vz * 0.65f + sideZ * 0.45f);
+			npc.nodes[N_RFOOT].set(bx - fallX * (0.48 - legSkew) - sideX * (0.28 - sideBias * 0.4f), groundY + 0.24,
+				bz - fallZ * (0.48 - legSkew) - sideZ * (0.28 - sideBias * 0.4f),
+				vx * 0.70f - sideX * 0.50f, vy * 0.25f, vz * 0.70f - sideZ * 0.50f);
 		}
 		npc.pbdInitialized = true;
 	}
@@ -983,32 +1038,68 @@ public final class RagdollNpcManager {
 		float scaleThick = InterpolationMath.lerp(1.0f, CRUSH_SCALE_THICK, b);
 		float scaleWide = InterpolationMath.lerp(1.0f, CRUSH_SCALE_WIDE, b);
 
-		// Press squashed torso & limbs flush on groundY + 0.04 m (strictly below tank track bottom!).
-		float yaw = npc.smoothYaw;
-		Quaternionf flatRot = new Quaternionf().rotationY(yaw).rotateX((float) (Math.PI * 0.5)).normalize();
+		int mask = entry.destroyedZonesMask();
+		boolean torsoCrushed = (mask & MASK_TORSO_CAVITY) != 0 || mask == 0;
+		boolean legsCrushed = (mask & (BIT_LEFT_LEG | BIT_RIGHT_LEG)) != 0;
+		int variant = npc.deathVariant;
+		float sideSign = (variant & 1) == 0 ? 1.0f : -1.0f;
 
-		// Local Z becomes world +Y when rotated by +PI/2 around X -> squash sizeZ, widen sizeX!
-		setCrushedLimb(npc, SoldierLimb.TORSO, npc.smoothX, groundY + 0.02 + 0.15 * scaleThick, npc.smoothZ, flatRot,
-			0.0f, 0.0f, 0.0f, scaleWide, 1.05f, scaleThick);
+		// Align crushed body along server lean_dir_rad so head (+0.72m), torso (+0.10m), and legs (-0.58m)
+		// match the exact track-contact points that were rolled over!
+		float bodyYaw = finiteOrZero(entry.leanDirRad());
+		boolean faceUp = !torsoCrushed && variant >= 2;
+		float torsoRoll = torsoCrushed ? 0.0f : (sideSign * (legsCrushed ? 0.38f : 0.24f));
+		Quaternionf flatRot = faceUp
+			? new Quaternionf().rotationY(bodyYaw + (float) Math.PI).rotateX((float) (-Math.PI * 0.5)).normalize()
+			: new Quaternionf().rotationY(bodyYaw).rotateX((float) (Math.PI * 0.5)).normalize();
+		Quaternionf torsoRot = new Quaternionf(flatRot).rotateY(torsoRoll).normalize();
 
-		setCrushedLimb(npc, SoldierLimb.HEAD, npc.smoothX, groundY + 0.02 + 0.24 * scaleThick, npc.smoothZ, flatRot,
-			0.0f, 0.56f, 0.0f, scaleWide, 1.02f, scaleThick);
+		float tThick = torsoCrushed ? scaleThick : 1.0f;
+		float tWide = torsoCrushed ? scaleWide : 1.0f;
+		float armThick = torsoCrushed ? InterpolationMath.lerp(1.0f, CRUSH_SCALE_THICK + 0.18f, b) : 1.0f;
+		float armWide = torsoCrushed ? InterpolationMath.lerp(1.0f, 1.18f, b) : 1.0f;
+		float legThick = legsCrushed ? scaleThick : (torsoCrushed ? InterpolationMath.lerp(1.0f, 0.52f, b) : 1.0f);
+		float legWide = legsCrushed ? scaleWide : (torsoCrushed ? InterpolationMath.lerp(1.0f, 1.12f, b) : 1.0f);
 
-		Quaternionf lArmRot = new Quaternionf(flatRot).rotateZ(-0.45f).normalize();
-		setCrushedLimb(npc, SoldierLimb.LEFT_ARM, npc.smoothX, groundY + 0.02 + 0.12 * scaleThick, npc.smoothZ, flatRot,
-			0.46f, 0.10f, 0.0f, lArmRot, scaleWide, 1.02f, scaleThick);
+		// Keep every visible limb center <= groundY + 0.26 m (safely below tank belly & track clearance).
+		double torsoY = groundY + (torsoCrushed ? (0.02 + 0.15 * tThick) : 0.16);
+		setCrushedLimb(npc, SoldierLimb.TORSO, npc.smoothX, torsoY, npc.smoothZ, flatRot,
+			0.0f, 0.10f, 0.0f, torsoRot, tWide, torsoCrushed ? 1.05f : 1.0f, tThick);
 
-		Quaternionf rArmRot = new Quaternionf(flatRot).rotateZ(0.52f).normalize();
-		setCrushedLimb(npc, SoldierLimb.RIGHT_ARM, npc.smoothX, groundY + 0.02 + 0.12 * scaleThick, npc.smoothZ, flatRot,
-			-0.48f, 0.06f, 0.0f, rArmRot, scaleWide, 1.02f, scaleThick);
+		Quaternionf headRot = new Quaternionf(torsoRot).rotateZ(sideSign * (torsoCrushed ? 0.22f : 0.42f)).normalize();
+		double headY = groundY + (torsoCrushed ? 0.18 : 0.23);
+		setCrushedLimb(npc, SoldierLimb.HEAD, npc.smoothX, headY, npc.smoothZ, flatRot,
+			sideSign * 0.05f, 0.68f, 0.0f, headRot, 1.0f, 1.0f, 1.0f);
 
-		Quaternionf lLegRot = new Quaternionf(flatRot).rotateZ(0.18f).normalize();
-		setCrushedLimb(npc, SoldierLimb.LEFT_LEG, npc.smoothX, groundY + 0.02 + 0.135 * scaleThick, npc.smoothZ, flatRot,
-			0.22f, -0.72f, 0.0f, lLegRot, scaleWide, 1.02f, scaleThick);
+		float lArmAngle = switch (variant) {
+			case 0 -> -0.52f;
+			case 1 -> -1.05f;
+			case 2 -> -0.28f;
+			default -> -0.78f;
+		};
+		float rArmAngle = switch (variant) {
+			case 0 -> 0.58f;
+			case 1 -> 0.34f;
+			case 2 -> 1.12f;
+			default -> 0.72f;
+		};
+		Quaternionf lArmRot = new Quaternionf(flatRot).rotateZ(lArmAngle).normalize();
+		setCrushedLimb(npc, SoldierLimb.LEFT_ARM, npc.smoothX, groundY + 0.02 + 0.12 * armThick, npc.smoothZ, flatRot,
+			0.46f, 0.22f, 0.0f, lArmRot, armWide, 1.02f, armThick);
 
-		Quaternionf rLegRot = new Quaternionf(flatRot).rotateZ(-0.24f).normalize();
-		setCrushedLimb(npc, SoldierLimb.RIGHT_LEG, npc.smoothX, groundY + 0.02 + 0.135 * scaleThick, npc.smoothZ, flatRot,
-			-0.24f, -0.70f, 0.0f, rLegRot, scaleWide, 1.02f, scaleThick);
+		Quaternionf rArmRot = new Quaternionf(flatRot).rotateZ(rArmAngle).normalize();
+		setCrushedLimb(npc, SoldierLimb.RIGHT_ARM, npc.smoothX, groundY + 0.02 + 0.12 * armThick, npc.smoothZ, flatRot,
+			-0.48f, 0.18f, 0.0f, rArmRot, armWide, 1.02f, armThick);
+
+		float lLegAngle = legsCrushed ? 0.28f : (variant >= 2 ? 0.36f : 0.14f);
+		float rLegAngle = legsCrushed ? -0.32f : (variant == 1 ? -0.44f : -0.18f);
+		Quaternionf lLegRot = new Quaternionf(flatRot).rotateZ(lLegAngle).normalize();
+		setCrushedLimb(npc, SoldierLimb.LEFT_LEG, npc.smoothX, groundY + 0.02 + 0.135 * legThick, npc.smoothZ, flatRot,
+			0.22f, -0.60f, 0.0f, lLegRot, legWide, legsCrushed ? 1.06f : 1.0f, legThick);
+
+		Quaternionf rLegRot = new Quaternionf(flatRot).rotateZ(rLegAngle).normalize();
+		setCrushedLimb(npc, SoldierLimb.RIGHT_LEG, npc.smoothX, groundY + 0.02 + 0.135 * legThick, npc.smoothZ, flatRot,
+			-0.24f, -0.58f, 0.0f, rLegRot, legWide, legsCrushed ? 1.06f : 1.0f, legThick);
 	}
 
 	private void solveTornOpenPose(
@@ -1019,42 +1110,129 @@ public final class RagdollNpcManager {
 		SolidBlockQuery world
 	) {
 		npc.tornTumbleAgeS += dt;
-		// Smoothly settle face-up (supine) on the grass so the gaping hollow torso hole faces straight up!
 		float settleT = smoothstep01(npc.tornTumbleAgeS / 0.42f);
-		float yaw = npc.smoothYaw + (float) Math.PI + 0.18f * (1.0f - settleT);
-		float pitch = InterpolationMath.lerp(-0.55f, (float) (-Math.PI * 0.5), settleT);
-		float roll = (1.0f - settleT) * 0.25f;
-		Quaternionf supineRot = new Quaternionf().rotationY(yaw).rotateX(pitch).rotateZ(roll).normalize();
+		int mask = entry.destroyedZonesMask();
+		int variant = npc.deathVariant;
+		boolean hasCavity = npc.hasTornTorsoCavity();
+		boolean headOnly = !hasCavity && (mask & BIT_HEAD) != 0;
+		boolean legsOnly = !hasCavity && !headOnly && (mask & (BIT_LEFT_LEG | BIT_RIGHT_LEG)) != 0;
+		boolean armOnly = !hasCavity && !headOnly && !legsOnly && (mask & (BIT_LEFT_ARM | BIT_RIGHT_ARM)) != 0;
+
+		// Pick zone-tailored resting attitude (prone collapse vs side-flank roll vs supine hollow cavity).
+		float leanYaw = finiteOrZero(entry.leanDirRad());
+		float baseYaw = Math.abs(leanYaw) > 1e-4f ? leanYaw : npc.smoothYaw;
+		float yawJitter = (variant - 1.5f) * 0.24f;
+		float targetPitch;
+		float targetRoll;
+		float finalYaw;
+		if (hasCavity) {
+			// Supine / angled-upward so the blown-open hollow ribcage cavity faces clearly upward.
+			finalYaw = baseYaw + (float) Math.PI + yawJitter;
+			targetPitch = (float) (-Math.PI * 0.5);
+			targetRoll = switch (variant) {
+				case 0 -> 0.05f;
+				case 1 -> 0.34f;
+				case 2 -> -0.32f;
+				default -> 0.16f;
+			};
+		} else if (headOnly) {
+			// Decapitation: alternate prone face-down collapse and twisted supine/side slump.
+			boolean prone = (variant & 1) == 0;
+			finalYaw = baseYaw + (prone ? 0.0f : (float) Math.PI) + yawJitter;
+			targetPitch = prone ? (float) (Math.PI * 0.5) : (float) (-Math.PI * 0.5);
+			targetRoll = switch (variant) {
+				case 0 -> -0.18f;
+				case 1 -> 0.44f;
+				case 2 -> 0.26f;
+				default -> -0.46f;
+			};
+		} else if (legsOnly) {
+			// Legs blown off: torso drops flat/semi-twisted with intact head tilted toward the grass.
+			boolean prone = variant == 2;
+			finalYaw = baseYaw + (prone ? 0.0f : (float) Math.PI) + yawJitter * 1.2f;
+			targetPitch = prone ? (float) (Math.PI * 0.5) : (float) (-Math.PI * 0.5);
+			targetRoll = switch (variant) {
+				case 0 -> 0.38f;
+				case 1 -> -0.42f;
+				case 2 -> 0.18f;
+				default -> -0.22f;
+			};
+		} else if (armOnly) {
+			// Arm torn off: spun hard onto the opposite intact flank from lateral shoulder torque.
+			float awaySign = (mask & BIT_LEFT_ARM) != 0 ? -1.0f : 1.0f;
+			finalYaw = baseYaw + (float) Math.PI + awaySign * 0.42f + yawJitter * 0.6f;
+			targetPitch = (float) (-Math.PI * 0.5);
+			targetRoll = awaySign * (0.78f + (variant & 1) * 0.22f);
+		} else {
+			finalYaw = baseYaw + (float) Math.PI + yawJitter;
+			targetPitch = (float) (-Math.PI * 0.5);
+			targetRoll = (variant - 1.5f) * 0.22f;
+		}
+
+		float yaw = finalYaw + 0.22f * (1.0f - settleT);
+		float pitch = InterpolationMath.lerp(targetPitch * 0.35f, targetPitch, settleT);
+		float roll = InterpolationMath.lerp(targetRoll * 0.3f + 0.25f, targetRoll, settleT);
+		Quaternionf bodyRot = new Quaternionf().rotationY(yaw).rotateX(pitch).rotateZ(roll).normalize();
 
 		double liftY = (1.0 - settleT) * Math.max(0.0, Math.min(0.65, npc.tornVelY * 0.12));
-		double torsoY = groundY + 0.135 + liftY;
+		double torsoY = groundY + (armOnly ? 0.19 : 0.14) + liftY;
 
-		setLimbWorld(npc, SoldierLimb.TORSO, npc.smoothX, torsoY, npc.smoothZ, supineRot);
+		setLimbWorld(npc, SoldierLimb.TORSO, npc.smoothX, torsoY, npc.smoothZ, bodyRot);
 
-		Vector3f headOff = supineRot.transform(new Vector3f(0.0f, 0.59f, 0.0f));
+		float headTwist = switch (variant) {
+			case 0 -> 0.18f;
+			case 1 -> -0.38f;
+			case 2 -> 0.42f;
+			default -> -0.22f;
+		};
+		Vector3f headOff = bodyRot.transform(new Vector3f(0.0f, 0.59f, 0.0f));
 		setLimbWorld(npc, SoldierLimb.HEAD,
 			npc.smoothX + headOff.x, Math.max(groundY + 0.23, torsoY + headOff.y), npc.smoothZ + headOff.z,
-			new Quaternionf(supineRot).rotateZ(0.16f).normalize());
+			new Quaternionf(bodyRot).rotateZ(headTwist).normalize());
 
-		Vector3f lArmOff = supineRot.transform(new Vector3f(0.46f, 0.06f, 0.0f));
+		float lArmSplay = switch (variant) {
+			case 0 -> -0.58f;
+			case 1 -> -1.24f;
+			case 2 -> -0.32f;
+			default -> -0.92f;
+		};
+		float rArmSplay = switch (variant) {
+			case 0 -> 0.64f;
+			case 1 -> 0.34f;
+			case 2 -> 1.18f;
+			default -> 0.86f;
+		};
+		Vector3f lArmOff = bodyRot.transform(new Vector3f(0.46f, 0.06f + (variant == 1 ? 0.16f : 0.0f), 0.0f));
 		setLimbWorld(npc, SoldierLimb.LEFT_ARM,
 			npc.smoothX + lArmOff.x, Math.max(groundY + 0.11, torsoY + lArmOff.y), npc.smoothZ + lArmOff.z,
-			new Quaternionf(supineRot).rotateZ(-0.52f).normalize());
+			new Quaternionf(bodyRot).rotateZ(lArmSplay).normalize());
 
-		Vector3f rArmOff = supineRot.transform(new Vector3f(-0.48f, 0.04f, 0.0f));
+		Vector3f rArmOff = bodyRot.transform(new Vector3f(-0.48f, 0.04f + (variant == 2 ? 0.14f : 0.0f), 0.0f));
 		setLimbWorld(npc, SoldierLimb.RIGHT_ARM,
 			npc.smoothX + rArmOff.x, Math.max(groundY + 0.11, torsoY + rArmOff.y), npc.smoothZ + rArmOff.z,
-			new Quaternionf(supineRot).rotateZ(0.58f).normalize());
+			new Quaternionf(bodyRot).rotateZ(rArmSplay).normalize());
 
-		Vector3f lLegOff = supineRot.transform(new Vector3f(0.20f, -0.71f, 0.0f));
+		float lLegSplay = switch (variant) {
+			case 0 -> 0.24f;
+			case 1 -> -0.14f;
+			case 2 -> 0.46f;
+			default -> 0.12f;
+		};
+		float rLegSplay = switch (variant) {
+			case 0 -> -0.28f;
+			case 1 -> -0.48f;
+			case 2 -> 0.10f;
+			default -> -0.36f;
+		};
+		Vector3f lLegOff = bodyRot.transform(new Vector3f(0.20f, -0.71f, 0.0f));
 		setLimbWorld(npc, SoldierLimb.LEFT_LEG,
 			npc.smoothX + lLegOff.x, Math.max(groundY + 0.12, torsoY + lLegOff.y), npc.smoothZ + lLegOff.z,
-			new Quaternionf(supineRot).rotateZ(0.22f).normalize());
+			new Quaternionf(bodyRot).rotateZ(lLegSplay).normalize());
 
-		Vector3f rLegOff = supineRot.transform(new Vector3f(-0.22f, -0.70f, 0.0f));
+		Vector3f rLegOff = bodyRot.transform(new Vector3f(-0.22f, -0.70f, 0.0f));
 		setLimbWorld(npc, SoldierLimb.RIGHT_LEG,
 			npc.smoothX + rLegOff.x, Math.max(groundY + 0.12, torsoY + rLegOff.y), npc.smoothZ + rLegOff.z,
-			new Quaternionf(supineRot).rotateZ(-0.26f).normalize());
+			new Quaternionf(bodyRot).rotateZ(rLegSplay).normalize());
 	}
 
 	private void onCrushEvent(
@@ -1064,12 +1242,37 @@ public final class RagdollNpcManager {
 		Collection<VehicleClientEntity> vehicles,
 		MuzzleBlastPool vfxPool
 	) {
-		double cx = npc.smoothX;
-		double cz = npc.smoothZ;
+		int mask = entry.destroyedZonesMask();
+		int newMask = mask & ~npc.crushedZonesProcessedMask;
+		boolean firstCrush = npc.crushedZonesProcessedMask == 0;
+		if (newMask == 0 && !firstCrush) {
+			return;
+		}
+		if (newMask == 0) {
+			newMask = MASK_TORSO_CAVITY;
+		}
+		npc.crushedZonesProcessedMask |= newMask;
+
+		float leanDir = finiteOrZero(entry.leanDirRad());
+		float lx = (float) Math.sin(leanDir);
+		float lz = (float) Math.cos(leanDir);
+		double headX = npc.smoothX + lx * 0.72;
+		double headZ = npc.smoothZ + lz * 0.72;
+		double torsoX = npc.smoothX + lx * 0.10;
+		double torsoZ = npc.smoothZ + lz * 0.10;
+		double legsX = npc.smoothX - lx * 0.58;
+		double legsZ = npc.smoothZ - lz * 0.58;
+
+		boolean newHead = (newMask & BIT_HEAD) != 0;
+		boolean newTorso = (newMask & MASK_TORSO_CAVITY) != 0;
+		boolean newLegs = (newMask & (BIT_LEFT_LEG | BIT_RIGHT_LEG)) != 0;
+
+		double focusX = newHead ? headX : (newTorso ? torsoX : legsX);
+		double focusZ = newHead ? headZ : (newTorso ? torsoZ : legsZ);
 		double bloodY = groundY + BLOOD_GROUND_EPS;
 
-		// Derive track travel axis from the crushing vehicle (entry.impulse is the sideways head-pop vector).
-		VehicleClientEntity nearestVeh = findNearestVehicle(cx, cz, vehicles, 6.5);
+		// Derive track travel axis from the crushing vehicle (entry.impulse is the sideways pop vector).
+		VehicleClientEntity nearestVeh = findNearestVehicle(focusX, focusZ, vehicles, 6.5);
 		float dirX = 0.0f;
 		float dirZ = 0.0f;
 		if (nearestVeh != null) {
@@ -1106,20 +1309,20 @@ public final class RagdollNpcManager {
 		float sideZ = dirX;
 		float crushYaw = (float) Math.atan2(dirX, dirZ);
 
-		// Growing dark-crimson blood pool beneath the crushed body (0.35 m -> 1.45 m over 2.5 s).
 		if (vfxPool != null) {
-			vfxPool.spawnBloodPool(cx, bloodY, cz, crushYaw, 0.35f, 1.45f, 2.5f, 0.92f);
+			float poolMaxR = newTorso ? 1.45f : (newHead ? 1.35f : 1.18f);
+			vfxPool.spawnBloodPool(focusX, bloodY, focusZ, crushYaw, 0.34f, poolMaxR, 2.5f, 0.92f);
 
 			// Arm bloody tread prints strictly on the crushing track side, starting at the crush site.
 			if (nearestVeh != null) {
-				boolean rightTrack = isPointOnVehicleRightTrack(nearestVeh, cx, cz);
-				vfxPool.markVehicleTrackSideBloody(nearestVeh.vehicleId(), rightTrack, cx, cz, 7.5f);
+				boolean rightTrack = isPointOnVehicleRightTrack(nearestVeh, focusX, focusZ);
+				vfxPool.markVehicleTrackSideBloody(nearestVeh.vehicleId(), rightTrack, focusX, focusZ, 7.5f);
 			}
-			// Stamp immediate crimson tread smears across the crush spot.
+			// Stamp immediate crimson tread smears across the crushed body segment.
 			for (int k = 0; k < 2; k++) {
 				double offset = (k - 0.5) * 0.75;
 				vfxPool.spawnTrackMark(
-					cx + dirX * offset, bloodY + 0.002 * k, cz + dirZ * offset,
+					focusX + dirX * offset, bloodY + 0.002 * k, focusZ + dirZ * offset,
 					crushYaw, 0.62f, 0.85f,
 					0x76070C, 0.84f, MuzzleBlastPool.TRACK_MARK_LIFETIME_S
 				);
@@ -1127,10 +1330,10 @@ public final class RagdollNpcManager {
 		}
 
 		// Head explosion under tank track: burst 16 meat/skull gibs + lateral arterial blood mist & splatter!
-		if ((entry.destroyedZonesMask() & BIT_HEAD) != 0) {
+		if (newHead) {
 			LimbPose headPose = npc.limbs[SoldierLimb.HEAD.index];
-			double hx = headPose.y > groundY ? headPose.x : cx;
-			double hz = headPose.y > groundY ? headPose.z : cz;
+			double hx = headPose.posed ? headPose.x : headX;
+			double hz = headPose.posed ? headPose.z : headZ;
 			double hy = groundY + 0.18;
 
 			for (int i = 0; i < 16; i++) {
@@ -1162,7 +1365,6 @@ public final class RagdollNpcManager {
 						0.65f + nextUnit() * 0.35f
 					);
 				}
-				// Lateral arterial spray streaks shooting out from under the track.
 				float sprayYawPos = (float) Math.atan2(sideX, sideZ);
 				float sprayYawNeg = (float) Math.atan2(-sideX, -sideZ);
 				vfxPool.spawnBloodSplatter(
@@ -1172,6 +1374,42 @@ public final class RagdollNpcManager {
 				vfxPool.spawnBloodSplatter(
 					hx - sideX * 0.85, bloodY + 0.003, hz - sideZ * 0.85,
 					sprayYawNeg, 0.34f, 0.82f, 0.84f
+				);
+			}
+		}
+
+		// Torso or leg crush burst: smaller localized lateral gibs + mist & splatter at the crushed zone.
+		if (newTorso || newLegs) {
+			double gx = newTorso ? torsoX : legsX;
+			double gz = newTorso ? torsoZ : legsZ;
+			int gibCount = newTorso ? 10 : 8;
+			for (int i = 0; i < gibCount; i++) {
+				float sideSign = (i & 1) == 0 ? 1.0f : -1.0f;
+				float spd = 1.6f + nextUnit() * 2.6f;
+				float spread = (nextUnit() - 0.5f) * 1.0f;
+				int col = (i % 4 == 0) ? COL_RIB_BONE : GIB_PALETTE[i % GIB_PALETTE.length];
+				npc.gibs.add(new GibParticle(
+					gx, groundY + 0.14, gz,
+					sideX * sideSign * spd + dirX * spread,
+					0.8f + nextUnit() * 1.5f,
+					sideZ * sideSign * spd + dirZ * spread,
+					(nextUnit() - 0.5f) * 12.0f, (nextUnit() - 0.5f) * 12.0f, (nextUnit() - 0.5f) * 12.0f,
+					0.065f + nextUnit() * 0.045f, col
+				));
+			}
+			if (vfxPool != null) {
+				for (int i = 0; i < 4; i++) {
+					float sideSign = (i & 1) == 0 ? 1.0f : -1.0f;
+					float spd = 1.6f + nextUnit() * 1.8f;
+					vfxPool.spawnBloodMist(
+						gx, groundY + 0.20, gz,
+						sideX * sideSign * spd, 0.65f + nextUnit() * 0.75f, sideZ * sideSign * spd,
+						0.16f, 0.72f + nextUnit() * 0.25f, 0.55f + nextUnit() * 0.30f
+					);
+				}
+				vfxPool.spawnBloodSplatter(
+					gx + sideX * 0.68, bloodY + 0.0025, gz + sideZ * 0.68,
+					(float) Math.atan2(sideX, sideZ), 0.32f, 0.76f, 0.82f
 				);
 			}
 		}
@@ -1185,8 +1423,15 @@ public final class RagdollNpcManager {
 	) {
 		npc.tornTumbleAgeS = 0.0f;
 		npc.restingBloodPoolSpawned = false;
+		int mask = entry.destroyedZonesMask();
+		boolean hasCavity = (mask & MASK_TORSO_CAVITY) != 0;
+		boolean headOnly = !hasCavity && (mask & BIT_HEAD) != 0;
+		boolean legsOnly = !hasCavity && !headOnly && (mask & (BIT_LEFT_LEG | BIT_RIGHT_LEG)) != 0;
+
 		double cx = npc.smoothX;
-		double cy = Math.max(groundY + 0.95, npc.limbs[SoldierLimb.TORSO.index].y);
+		double defaultCy = headOnly ? (groundY + 1.62) : (legsOnly ? (groundY + 0.55) : (groundY + 1.05));
+		LimbPose torsoPose = npc.limbs[SoldierLimb.TORSO.index];
+		double cy = (hasCavity && torsoPose.posed) ? Math.max(groundY + 0.95, torsoPose.y) : defaultCy;
 		double cz = npc.smoothZ;
 		double bloodY = groundY + BLOOD_GROUND_EPS;
 
@@ -1195,7 +1440,7 @@ public final class RagdollNpcManager {
 		float iy = clampSpeed(finiteOrZero(imp[1]));
 		float iz = clampSpeed(finiteOrZero(imp[2]));
 		npc.tornVelX = ix;
-		npc.tornVelY = Math.max(1.5f, iy);
+		npc.tornVelY = Math.max(1.2f, iy);
 		npc.tornVelZ = iz;
 
 		float dirX = ix;
@@ -1210,16 +1455,19 @@ public final class RagdollNpcManager {
 		}
 		float exitYaw = (float) Math.atan2(dirX, dirZ);
 
-		// Launch any destroyed non-torso limbs as physically severed tumbling limbs leaving blood trails!
-		int mask = entry.destroyedZonesMask();
+		// Launch severed non-torso limbs as physically tumbling limbs leaving blood drag trails!
+		// Direct headshots vaporize the skull into gibs rather than launching an intact head block.
 		for (SoldierLimb limb : SoldierLimb.values()) {
 			if (limb == SoldierLimb.TORSO || (mask & limb.zoneBitMask) == 0) {
 				continue;
 			}
+			if (limb == SoldierLimb.HEAD && headOnly) {
+				continue;
+			}
 			LimbPose lp = npc.limbs[limb.index];
-			double lx = lp.y > groundY ? lp.x : cx;
-			double ly = lp.y > groundY ? lp.y : cy;
-			double lz = lp.y > groundY ? lp.z : cz;
+			double lx = lp.posed ? lp.x : cx;
+			double ly = lp.posed ? lp.y : cy;
+			double lz = lp.posed ? lp.z : cz;
 			double angle = (2.0 * Math.PI * limb.index) / 6.0 + nextUnit() * 0.6;
 			float scatterSpd = 2.8f + nextUnit() * 3.2f;
 			float lvx = ix * 0.65f + (float) Math.cos(angle) * scatterSpd;
@@ -1234,46 +1482,49 @@ public final class RagdollNpcManager {
 			));
 		}
 
-		// Dramatic burst of 24 crimson gibs from the blown-open torso cavity!
-		for (int i = 0; i < 24; i++) {
-			double theta = (2.0 * Math.PI * i) / 24.0 + nextUnit() * 0.35;
-			float radialSpd = 2.2f + nextUnit() * 4.6f;
+		// Zone-proportional burst of crimson flesh & bone gibs from the struck body zone.
+		int gibCount = hasCavity ? 24 : (legsOnly ? 18 : (headOnly ? 16 : 14));
+		for (int i = 0; i < gibCount; i++) {
+			double theta = (2.0 * Math.PI * i) / gibCount + nextUnit() * 0.35;
+			float radialSpd = 2.2f + nextUnit() * (hasCavity ? 4.6f : 3.8f);
 			float gvx = ix * 0.55f + (float) Math.cos(theta) * radialSpd;
-			float gvy = Math.max(1.4f, iy * 0.4f) + 1.4f + nextUnit() * 3.4f;
+			float gvy = Math.max(1.3f, iy * 0.4f) + (headOnly ? 1.8f : 1.3f) + nextUnit() * 3.2f;
 			float gvz = iz * 0.55f + (float) Math.sin(theta) * radialSpd;
-			float sizeM = (i % 4 == 0) ? 0.14f : (0.08f + nextUnit() * 0.05f);
-			int col = (i % 6 == 0) ? COL_RIB_BONE : GIB_PALETTE[i % GIB_PALETTE.length];
+			float sizeM = (i % 4 == 0) ? 0.13f : (0.075f + nextUnit() * 0.05f);
+			int col = (i % 5 == 0) ? COL_RIB_BONE : GIB_PALETTE[i % GIB_PALETTE.length];
 			npc.gibs.add(new GibParticle(
-				cx + (nextUnit() - 0.5f) * 0.25,
-				cy + (nextUnit() - 0.5f) * 0.25,
-				cz + (nextUnit() - 0.5f) * 0.25,
+				cx + (nextUnit() - 0.5f) * 0.24,
+				cy + (nextUnit() - 0.5f) * 0.22,
+				cz + (nextUnit() - 0.5f) * 0.24,
 				gvx, gvy, gvz,
 				(nextUnit() - 0.5f) * 16.0f, (nextUnit() - 0.5f) * 16.0f, (nextUnit() - 0.5f) * 16.0f,
 				sizeM, col
 			));
 		}
 
-		// Volumetric red blood-mist puffs + large growing pool + directional exit-trajectory spray decals!
+		// Volumetric red blood-mist puffs + growing pool + directional exit-trajectory spray decals!
 		if (vfxPool != null) {
-			for (int i = 0; i < 10; i++) {
-				double theta = (2.0 * Math.PI * i) / 10.0 + nextUnit() * 0.4;
-				float rSpd = 1.6f + nextUnit() * 2.8f;
+			int mistCount = hasCavity ? 10 : (legsOnly ? 8 : 7);
+			for (int i = 0; i < mistCount; i++) {
+				double theta = (2.0 * Math.PI * i) / mistCount + nextUnit() * 0.4;
+				float rSpd = 1.5f + nextUnit() * 2.6f;
 				vfxPool.spawnBloodMist(
 					cx, cy, cz,
-					dirX * (2.6f + nextUnit() * 2.8f) + (float) Math.cos(theta) * rSpd,
-					0.9f + nextUnit() * 1.8f,
-					dirZ * (2.6f + nextUnit() * 2.8f) + (float) Math.sin(theta) * rSpd,
-					0.28f + nextUnit() * 0.14f,
-					1.35f + nextUnit() * 0.55f,
-					0.95f + nextUnit() * 0.55f
+					dirX * (2.4f + nextUnit() * 2.6f) + (float) Math.cos(theta) * rSpd,
+					(headOnly ? 1.2f : 0.85f) + nextUnit() * 1.7f,
+					dirZ * (2.4f + nextUnit() * 2.6f) + (float) Math.sin(theta) * rSpd,
+					0.24f + nextUnit() * 0.14f,
+					1.20f + nextUnit() * 0.55f,
+					0.90f + nextUnit() * 0.55f
 				);
 			}
-			vfxPool.spawnBloodPool(cx, bloodY, cz, exitYaw, 0.42f, 1.70f, 2.5f, 0.95f);
+			vfxPool.spawnBloodPool(cx, bloodY, cz, exitYaw, 0.38f, hasCavity ? 1.70f : 1.38f, 2.5f, 0.94f);
 
 			float sideX = -dirZ;
 			float sideZ = dirX;
-			for (int i = 0; i < 5; i++) {
-				float dist = 0.85f + i * 0.58f;
+			int sprayCount = hasCavity ? 5 : 4;
+			for (int i = 0; i < sprayCount; i++) {
+				float dist = 0.78f + i * 0.56f;
 				float lat = ((i & 1) == 0 ? 1.0f : -1.0f) * (0.14f + nextUnit() * 0.35f);
 				float sprayYaw = exitYaw + (nextUnit() - 0.5f) * 0.36f;
 				vfxPool.spawnBloodSplatter(
@@ -1281,8 +1532,8 @@ public final class RagdollNpcManager {
 					bloodY + 0.0012 * (i + 1),
 					cz + dirZ * dist + sideZ * lat,
 					sprayYaw,
-					0.32f + nextUnit() * 0.24f,
-					0.72f + nextUnit() * 0.52f,
+					0.30f + nextUnit() * 0.24f,
+					0.68f + nextUnit() * 0.50f,
 					0.88f - i * 0.07f
 				);
 			}
@@ -1339,8 +1590,23 @@ public final class RagdollNpcManager {
 				dl.ay *= angDamp;
 				dl.az *= angDamp;
 
+				// Lay severed arms/legs flat onto the grass as they settle instead of freezing upright.
+				Vector3f limbUp = dl.rot.transform(new Vector3f(0.0f, 1.0f, 0.0f));
+				if (Math.abs(limbUp.y) > 0.18f) {
+					Vector3f horiz = new Vector3f(limbUp.x, 0.0f, limbUp.z);
+					if (horiz.lengthSquared() < 1e-4f) {
+						horiz.set(1.0f, 0.0f, 0.0f);
+					} else {
+						horiz.normalize();
+					}
+					Quaternionf flatAlign = new Quaternionf().rotationTo(limbUp, horiz).mul(dl.rot).normalize();
+					dl.rot.slerp(flatAlign, Math.min(1.0f, 8.0f * dt)).normalize();
+					limbUp = dl.rot.transform(new Vector3f(0.0f, 1.0f, 0.0f));
+				}
+
 				if (dl.vy == 0.0f && dl.vx * dl.vx + dl.vz * dl.vz < 0.02f
-					&& dl.ax * dl.ax + dl.ay * dl.ay + dl.az * dl.az < 0.08f) {
+					&& dl.ax * dl.ax + dl.ay * dl.ay + dl.az * dl.az < 0.08f
+					&& Math.abs(limbUp.y) <= 0.24f) {
 					dl.vx = dl.vy = dl.vz = 0.0f;
 					dl.ax = dl.ay = dl.az = 0.0f;
 					dl.resting = true;
@@ -1430,8 +1696,23 @@ public final class RagdollNpcManager {
 
 				List<LocalDetailBox> parts = detailBoxesFor(limb, tornTorso);
 				emitDetailBoxes(out, parts, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
-				if (limb == SoldierLimb.TORSO && headless) {
-					emitDetailBoxes(out, NECK_STUMP_BOXES, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+				if (limb == SoldierLimb.TORSO) {
+					int dMask = npc.destroyedZonesMask();
+					if (headless) {
+						emitDetailBoxes(out, NECK_STUMP_BOXES, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+					}
+					if (!npc.limbs[SoldierLimb.LEFT_ARM.index].visible && (dMask & BIT_LEFT_ARM) != 0) {
+						emitDetailBoxes(out, LEFT_SHOULDER_STUMP_BOXES, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+					}
+					if (!npc.limbs[SoldierLimb.RIGHT_ARM.index].visible && (dMask & BIT_RIGHT_ARM) != 0) {
+						emitDetailBoxes(out, RIGHT_SHOULDER_STUMP_BOXES, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+					}
+					if (!npc.limbs[SoldierLimb.LEFT_LEG.index].visible && (dMask & BIT_LEFT_LEG) != 0) {
+						emitDetailBoxes(out, LEFT_HIP_STUMP_BOXES, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+					}
+					if (!npc.limbs[SoldierLimb.RIGHT_LEG.index].visible && (dMask & BIT_RIGHT_LEG) != 0) {
+						emitDetailBoxes(out, RIGHT_HIP_STUMP_BOXES, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+					}
 				}
 			}
 
@@ -1483,10 +1764,14 @@ public final class RagdollNpcManager {
 		}
 	}
 
-	private static void applyDestroyedLimbVisibility(TrackedNpc npc, int destroyedMask) {
+	private static void applyDestroyedLimbVisibility(TrackedNpc npc, NpcPosture posture, int destroyedMask) {
 		for (SoldierLimb limb : SoldierLimb.values()) {
 			if (limb == SoldierLimb.TORSO) {
-				// Torso always renders (either intact or hollow blown-open ribcage!).
+				// Torso always renders (either intact, flattened, or hollow blown-open ribcage).
+				npc.limbs[limb.index].visible = true;
+			} else if (posture == NpcPosture.DEAD_CRUSHED
+				&& (limb == SoldierLimb.LEFT_LEG || limb == SoldierLimb.RIGHT_LEG)) {
+				// Track-crushed legs stay visible and pancake-flattened under the tread rather than disappearing.
 				npc.limbs[limb.index].visible = true;
 			} else {
 				npc.limbs[limb.index].visible = (destroyedMask & limb.zoneBitMask) == 0;
@@ -1565,6 +1850,7 @@ public final class RagdollNpcManager {
 		lp.z = bz + off.z;
 		lp.rot.set(baseRot).rotateYXZ(ry, rx, rz).normalize();
 		lp.scaleX = lp.scaleY = lp.scaleZ = 1.0f;
+		lp.posed = true;
 	}
 
 	private static void setLimbLocal(
@@ -1588,6 +1874,7 @@ public final class RagdollNpcManager {
 		lp.z = z;
 		lp.rot.set(rot).normalize();
 		lp.scaleX = lp.scaleY = lp.scaleZ = 1.0f;
+		lp.posed = true;
 	}
 
 	private static void setCrushedLimb(
@@ -1617,6 +1904,7 @@ public final class RagdollNpcManager {
 		lp.scaleX = scaleX;
 		lp.scaleY = scaleY;
 		lp.scaleZ = scaleZ;
+		lp.posed = true;
 	}
 
 	private static void placeLimbBetween(

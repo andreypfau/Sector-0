@@ -66,11 +66,9 @@ public abstract class MouseHandlerMixin {
 		}
 		OpticDef optic = Sector0ClientMod.inputController().currentOptic().orElse(null);
 		float zoom = optics.fovDivisor(optic);
-		if (zoom > 1.0f) {
-			double invZoom = 1.0 / zoom;
-			this.accumulatedDX *= invZoom;
-			this.accumulatedDY *= invZoom;
-		}
+		double sensScale = OpticsState.scopeSensitivityMultiplier(zoom);
+		this.accumulatedDX *= sensScale;
+		this.accumulatedDY *= sensScale;
 		if (optics.isBoresightCoupledOptic() && this.minecraft != null && this.minecraft.options != null) {
 			// Cap single-frame turn angle below the lead clamp so rapid mouse flicks can never wrap past +/-180 deg.
 			double sens = this.minecraft.options.sensitivity().get() * 0.6 + 0.2;

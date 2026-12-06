@@ -90,8 +90,8 @@ use sector0_server::Sector0ServerPlugin;
 use sector0_server::ballistics_plugin::SpawnProjectileRequest;
 use sector0_server::destruct_plugin::SectorRestoreJournalRes;
 use sector0_server::npc_plugin::{
-    PROVING_GROUND_NPC_SPAWNS, RagdollNpc, ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_RIGHT_ARM,
-    ZONE_BIT_STOMACH, ZONE_BIT_THORAX,
+    PROVING_GROUND_NPC_SPAWNS, RagdollNpc, ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_LEFT_LEG,
+    ZONE_BIT_RIGHT_ARM, ZONE_BIT_RIGHT_LEG, ZONE_BIT_STOMACH, ZONE_BIT_THORAX,
 };
 use sector0_server::proving_ground::{
     BRICK_WALL_X_RANGE, BRICK_WALL_Z, FENCE_X_RANGE, FENCE_Y, FENCE_Z, GROUND_SURFACE_Y,
@@ -3395,4 +3395,213 @@ fn ragdoll_npc_track_runover_crushes_and_pops_head_with_zero_tank_impulse() {
         "belly-straddling NPC must stay pinned on ground without jitter: {:?}",
         belly_npc.pos
     );
+}
+
+#[test]
+fn ragdoll_npc_zone_diverse_shooting_and_track_runover_deaths() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, _obs) = server.join_player_facing(
+        DRIVER_UUID,
+        "ZoneVarietyTester",
+        DVec3::new(15.0, ground_y, 10.0),
+        180.0,
+        0.0,
+    );
+
+    let (player_vid, m829a4, coax_762) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            vid,
+            spec.find_shell("m829a4").unwrap().clone(),
+            spec.find_shell("762x51_m80").unwrap().clone(),
+        )
+    };
+
+    // Place all 4 test NPCs at known clean positions facing +Z (yaw=0 -> +X is NPC left, -X is NPC right).
+    let npc_ids: Vec<u32> = {
+        let world = server.dim_world();
+        let mut ents: Vec<(Entity, u32)> = world
+            .query::<(Entity, &RagdollNpc)>()
+            .iter(world)
+            .map(|(e, n)| (e, n.npc_id))
+            .collect();
+        ents.sort_by_key(|&(_, id)| id);
+        let spots = [
+            glam::DVec3::new(-12.0, ground_y, -20.0), // [0] 120mm headshot
+            glam::DVec3::new(-6.0, ground_y, -20.0),  // [1] 120mm left-leg shot
+            glam::DVec3::new(0.0, ground_y, -20.0),   // [2] 120mm right-arm shot
+            glam::DVec3::new(1.37, ground_y, -6.0), // [3] knocked down for legs-only -> progressive head crush
+        ];
+        for ((ent, _), pos) in ents.iter().zip(spots.iter()) {
+            if let Some(mut npc) = world.get_mut::<RagdollNpc>(*ent) {
+                npc.pos = *pos;
+                npc.yaw_rad = 0.0;
+                npc.vel = glam::Vec3::ZERO;
+                npc.posture = NpcPosture::Standing;
+                npc.destroyed_zones_mask = 0;
+            }
+        }
+        ents.into_iter().map(|(_, id)| id).collect()
+    };
+
+    // 1) 120mm APFSDS headshot at y = ground_y + 1.66 -> ZONE_BIT_HEAD ONLY (intact torso, NO cavity bits!).
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4.clone(),
+            origin: glam::DVec3::new(-12.0, ground_y + 1.66, -15.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 7001,
+        });
+        // 2) 120mm APFSDS outer left-leg shot (x = -6.0 + 0.18, y = ground_y + 0.36) -> ZONE_BIT_LEFT_LEG ONLY!
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4.clone(),
+            origin: glam::DVec3::new(-5.82, ground_y + 0.36, -15.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 7002,
+        });
+        // 3) 120mm APFSDS right-arm shot (x = 0.0 - 0.30, y = ground_y + 1.18) -> ZONE_BIT_RIGHT_ARM ONLY!
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4,
+            origin: glam::DVec3::new(-0.30, ground_y + 1.18, -15.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 7003,
+        });
+    }
+    server.ticks_all(2);
+
+    let find_npc = |world: &mut World, id: u32| -> RagdollNpc {
+        world
+            .query::<&RagdollNpc>()
+            .iter(world)
+            .find(|n| n.npc_id == id)
+            .unwrap()
+            .clone()
+    };
+
+    let head_npc = find_npc(server.dim_world(), npc_ids[0]);
+    assert_eq!(head_npc.posture, NpcPosture::DeadTornOpen);
+    assert_eq!(
+        head_npc.destroyed_zones_mask, ZONE_BIT_HEAD,
+        "120mm APFSDS headshot must decapitate cleanly without hollowing torso: mask={:#04x}",
+        head_npc.destroyed_zones_mask
+    );
+
+    let leg_npc = find_npc(server.dim_world(), npc_ids[1]);
+    assert_eq!(leg_npc.posture, NpcPosture::DeadTornOpen);
+    assert_eq!(
+        leg_npc.destroyed_zones_mask, ZONE_BIT_LEFT_LEG,
+        "120mm APFSDS outer left-leg shot must sever LEFT_LEG only: mask={:#04x}",
+        leg_npc.destroyed_zones_mask
+    );
+
+    let arm_npc = find_npc(server.dim_world(), npc_ids[2]);
+    assert_eq!(arm_npc.posture, NpcPosture::DeadTornOpen);
+    assert_eq!(
+        arm_npc.destroyed_zones_mask, ZONE_BIT_RIGHT_ARM,
+        "120mm APFSDS right-arm shot must sever RIGHT_ARM only: mask={:#04x}",
+        arm_npc.destroyed_zones_mask
+    );
+
+    // 4) 7.62mm stomach vs leg shots produce distinct fall directions on DeadIntact!
+    let mut stomach_victim = RagdollNpc::new(901, glam::DVec3::new(0.0, ground_y, 0.0), 0.0);
+    let mut leg_victim = RagdollNpc::new(902, glam::DVec3::new(0.0, ground_y, 0.0), 0.0);
+    for _ in 0..4 {
+        sector0_server::npc_plugin::apply_projectile_hit_to_npc(
+            &mut stomach_victim,
+            &coax_762,
+            glam::DVec3::new(0.0, ground_y + 0.85, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            830.0,
+            8001,
+        );
+        sector0_server::npc_plugin::apply_projectile_hit_to_npc(
+            &mut leg_victim,
+            &coax_762,
+            glam::DVec3::new(0.18, ground_y + 0.35, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            830.0,
+            8001,
+        );
+    }
+    assert_eq!(stomach_victim.posture, NpcPosture::DeadIntact);
+    assert_eq!(leg_victim.posture, NpcPosture::DeadIntact);
+    let dir_diff = (stomach_victim.lean_dir_rad - leg_victim.lean_dir_rad)
+        .sin()
+        .hypot((stomach_victim.lean_dir_rad - leg_victim.lean_dir_rad).cos() - 1.0);
+    assert!(
+        dir_diff > 0.5,
+        "stomach vs leg 7.62mm kills must fall in distinct directions: stomach={}, leg={}",
+        stomach_victim.lean_dir_rad,
+        leg_victim.lean_dir_rad
+    );
+
+    // 5) Legs-only track crush: NPC #4 lies perpendicular so ONLY legs sit on right track (x=+1.37),
+    //    while torso (x=+2.05) and head (x=+2.67) lie safely outside the track!
+    {
+        let world = server.dim_world();
+        for mut n in world.query::<&mut RagdollNpc>().iter_mut(world) {
+            if n.npc_id == npc_ids[3] {
+                // lean_dir = +PI/2 -> dir = (+1, 0, 0): legs at x - 0.58 = +1.37, torso at +2.05, head at +2.67.
+                n.pos = glam::DVec3::new(1.95, ground_y, -6.0);
+                n.posture = NpcPosture::KnockedDown;
+                n.lean_dir_rad = std::f32::consts::FRAC_PI_2;
+                n.get_up_timer_s = 4.0;
+                n.vel = glam::Vec3::ZERO;
+            }
+        }
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -6.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -2.5);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    server.ticks_all(2);
+    let leg_crushed = find_npc(server.dim_world(), npc_ids[3]);
+    assert_eq!(leg_crushed.posture, NpcPosture::DeadCrushed);
+    assert_eq!(
+        leg_crushed.destroyed_zones_mask,
+        ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG,
+        "rolling track strictly over legs must crush legs ONLY without crushing torso or head: mask={:#04x}",
+        leg_crushed.destroyed_zones_mask
+    );
+    let seq_after_legs = leg_crushed.event_seq;
+
+    // Now roll right track over the same corpse's head (x = 2.67 -> shift tank x to +1.30) -> progressive head pop!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(1.30, ground_y, -6.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -2.5);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    server.ticks_all(2);
+    let head_also_crushed = find_npc(server.dim_world(), npc_ids[3]);
+    assert_ne!(
+        head_also_crushed.destroyed_zones_mask & ZONE_BIT_HEAD,
+        0,
+        "rolling onward over the corpse's head must progressively add ZONE_BIT_HEAD: mask={:#04x}",
+        head_also_crushed.destroyed_zones_mask
+    );
+    assert!(head_also_crushed.event_seq > seq_after_legs);
 }

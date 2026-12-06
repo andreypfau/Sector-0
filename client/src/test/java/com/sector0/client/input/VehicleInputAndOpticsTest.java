@@ -802,6 +802,23 @@ class VehicleInputAndOpticsTest {
 		assertEquals(0.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
 	}
 
+	@Test
+	void scalesScopeSensitivityDownAcross1x3x10xAndHandlesNonFiniteZoom() {
+		double s1x = OpticsState.scopeSensitivityMultiplier(1.0f);
+		double s3x = OpticsState.scopeSensitivityMultiplier(3.0f);
+		double s10x = OpticsState.scopeSensitivityMultiplier(10.0f);
+
+		assertTrue(s1x > 0.20 && s1x <= 0.40, "1x gunner scope must noticeably damp raw mouse speed, got " + s1x);
+		assertTrue(s3x > 0.06 && s3x < 0.14, "3x scope must slow down further, got " + s3x);
+		assertTrue(s10x > 0.015 && s10x < 0.045, "10x scope must allow fine long-range aiming, got " + s10x);
+		assertTrue(s1x > s3x && s3x > s10x, "sensitivity must decrease monotonically with magnification");
+
+		// Edge / non-finite values fall back safely to 1x damping without NaN/Inf.
+		assertEquals(s1x, OpticsState.scopeSensitivityMultiplier(0.0f), 1e-9);
+		assertEquals(s1x, OpticsState.scopeSensitivityMultiplier(-5.0f), 1e-9);
+		assertEquals(s1x, OpticsState.scopeSensitivityMultiplier(Float.NaN), 1e-9);
+	}
+
 	private static void assertOpticsAndSeatCleared(ClientWorldState world, OpticsState optics, OpticDef optic) {
 		assertFalse(optics.firstPersonOptics());
 		assertEquals(OpticMode.NORMAL, optics.opticMode());

@@ -693,6 +693,99 @@ final class VfxPoolsTest {
 		}
 	}
 
+	@Test
+	void ragdollNpcManagerDifferentiatesDeathZonesAndSelectivelyFlattensCrushedSegments() {
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+
+		// 1) DEAD_TORN_OPEN headshot (BIT_HEAD only): intact torso (NOT hollow cavity!), hidden head, neck stump + gibs.
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(
+				11, new double[] {0.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f, RagdollNpcManager.BIT_HEAD,
+				new float[] {0.0f, 1.5f, -4.5f}, 1
+			),
+			// 2) DEAD_TORN_OPEN legs-only (BIT_LEFT_LEG | BIT_RIGHT_LEG): intact torso & visible head, 2 tumbling legs!
+			new RagdollNpcEntry(
+				12, new double[] {6.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f,
+				RagdollNpcManager.BIT_LEFT_LEG | RagdollNpcManager.BIT_RIGHT_LEG,
+				new float[] {0.5f, 2.2f, -5.0f}, 1
+			),
+			// 3) DEAD_CRUSHED legs-only: ONLY legs pancake-flattened; torso & head remain un-flattened & visible!
+			new RagdollNpcEntry(
+				13, new double[] {12.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_CRUSHED, (float) (Math.PI * 0.5), 1.0f,
+				RagdollNpcManager.BIT_LEFT_LEG | RagdollNpcManager.BIT_RIGHT_LEG,
+				new float[] {0.0f, 0.0f, 1.2f}, 1
+			),
+			// 4) DEAD_INTACT settled corpse spawns a growing resting blood pool.
+			new RagdollNpcEntry(
+				14, new double[] {18.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_INTACT, 0.4f, 0.0f, 0,
+				new float[] {0.6f, 0.5f, -1.8f}, 1
+			)
+		)), 1000L);
+
+		for (int i = 0; i < 12; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+
+		TrackedNpc headshot = mgr.npc(11).orElseThrow();
+		assertFalse(headshot.hasTornTorsoCavity(), "headshot-only kill must keep torso intact (no hollow ribcage)");
+		assertFalse(headshot.limb(SoldierLimb.HEAD).visible(), "decapitated NPC must hide head");
+		assertTrue(headshot.detachedLimbs().isEmpty(), "direct headshot bursts skull into gibs rather than intact head block");
+		assertTrue(headshot.gibs().size() >= 16, "headshot must burst >= 16 skull/flesh gibs");
+
+		TrackedNpc legBlown = mgr.npc(12).orElseThrow();
+		assertFalse(legBlown.hasTornTorsoCavity(), "legs-only blowout must keep upper torso intact");
+		assertTrue(legBlown.limb(SoldierLimb.HEAD).visible(), "legs-only blowout must keep head intact");
+		assertFalse(legBlown.limb(SoldierLimb.LEFT_LEG).visible());
+		assertFalse(legBlown.limb(SoldierLimb.RIGHT_LEG).visible());
+		assertEquals(2, legBlown.detachedLimbs().size(), "both blown-off legs must tumble as detached limbs");
+
+		TrackedNpc legCrushed = mgr.npc(13).orElseThrow();
+		assertTrue(legCrushed.limb(SoldierLimb.LEFT_LEG).visible(), "track-crushed legs stay visible and squashed");
+		assertTrue(legCrushed.limb(SoldierLimb.LEFT_LEG).scaleZ() < 0.35f,
+			"crushed legs must flatten along thickness axis, got " + legCrushed.limb(SoldierLimb.LEFT_LEG).scaleZ());
+		assertEquals(1.0f, legCrushed.limb(SoldierLimb.TORSO).scaleZ(), 1e-4f,
+			"legs-only crush must keep torso un-flattened");
+		assertTrue(legCrushed.limb(SoldierLimb.HEAD).visible(), "legs-only crush must keep head visible");
+		int gibsBeforeHeadCrush = legCrushed.gibs().size();
+		assertTrue(gibsBeforeHeadCrush >= 8, "legs crush must emit localized leg gibs");
+
+		// Progressive crush: rolling onward onto head adds BIT_HEAD -> hides head & bursts 16 additional skull/flesh gibs!
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(
+				13, new double[] {12.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_CRUSHED, (float) (Math.PI * 0.5), 1.0f,
+				RagdollNpcManager.BIT_LEFT_LEG | RagdollNpcManager.BIT_RIGHT_LEG | RagdollNpcManager.BIT_HEAD,
+				new float[] {0.0f, 0.0f, 4.5f}, 2
+			)
+		)), 1700L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		assertFalse(legCrushed.limb(SoldierLimb.HEAD).visible(), "progressive head crush must hide head");
+		assertTrue(legCrushed.gibs().size() >= gibsBeforeHeadCrush + 16,
+			"progressive head crush must add 16 head-pop gibs");
+
+		// DEAD_INTACT settled corpse must spawn a resting blood pool near x = 18.
+		boolean hasIntactBloodPool = vfx.bloodDecals().stream().anyMatch(bd ->
+			Math.hypot(bd.x() - 18.0, bd.z() - 0.0) < 1.5 && bd.maxRadiusX() >= 0.85f
+		);
+		assertTrue(hasIntactBloodPool, "settled DEAD_INTACT corpse must leave a growing blood pool");
+
+		// Step detached legs to rest and verify they lay flat on the grass rather than freezing upright.
+		for (int i = 0; i < 60; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+		for (RagdollNpcManager.DetachedLimb dl : legBlown.detachedLimbs()) {
+			Vector3f up = dl.rotation().transform(new Vector3f(0.0f, 1.0f, 0.0f));
+			assertTrue(dl.resting(), "detached leg should settle cleanly to rest, y=" + dl.y() + " up=" + up);
+			assertTrue(Math.abs(up.y) <= 0.26f, "resting severed leg must lie flat on grass, |up.y|=" + Math.abs(up.y));
+		}
+	}
+
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {
 		for (CasingQuad q : quads) {
 			Vector3f e1 = new Vector3f(q.x1() - q.x0(), q.y1() - q.y0(), q.z1() - q.z0());

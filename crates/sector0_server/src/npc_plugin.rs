@@ -27,7 +27,7 @@ use crate::vehicle_plugin::{
 const FIXED_TICK_DT_S: f32 = 0.05;
 const GRAVITY_MPS2: f32 = 9.81;
 const MAX_NPC_SPEED_MPS: f32 = 12.0;
-const NPC_STANDING_HEIGHT_M: f64 = 1.80;
+const NPC_STANDING_HEIGHT_M: f64 = 1.90;
 const NPC_STANDING_RADIUS_M: f64 = 0.42;
 const NPC_DOWNED_HEIGHT_M: f64 = 0.55;
 const NPC_DOWNED_RADIUS_M: f64 = 0.52;
@@ -35,12 +35,14 @@ const STANDING_SURFACE_MARGIN_M: f32 = 0.36;
 const STANDING_CONTACT_MARGIN_M: f32 = 0.42;
 const STANDING_OVERLAP_MARGIN_M: f32 = 0.32;
 const HIGH_SPEED_KNOCKDOWN_MPS: f32 = 5.2;
+const HIGH_SPEED_RAM_LETHAL_MPS: f32 = 9.0;
 const KNOCKDOWN_GET_UP_DELAY_S: f32 = 4.0;
 const GET_UP_DURATION_S: f32 = 1.1;
 const CORPSE_LIFETIME_S: f32 = 90.0;
 const TRACK_CRUSH_MIN_SPEED_MPS: f32 = 0.35;
 const HEAD_OFFSET_ALONG_LEAN_M: f32 = 0.72;
 const TORSO_OFFSET_ALONG_LEAN_M: f32 = 0.10;
+const LEGS_OFFSET_ALONG_LEAN_M: f32 = -0.58;
 
 pub const ZONE_BIT_HEAD: u8 = 1 << 0;
 pub const ZONE_BIT_THORAX: u8 = 1 << 1;
@@ -269,16 +271,16 @@ pub fn classify_npc_hit_zone(npc: &RagdollNpc, hit_world: glam::DVec3) -> BodyZo
         if along >= 0.45 {
             return BodyZone::Head;
         }
-        if along >= -0.15 {
-            if lat > 0.24 {
+        if along >= -0.05 {
+            if lat > 0.22 {
                 return BodyZone::LeftArm;
             }
-            if lat < -0.24 {
+            if lat < -0.22 {
                 return BodyZone::RightArm;
             }
             return BodyZone::Thorax;
         }
-        if along >= -0.42 {
+        if along >= -0.35 {
             return BodyZone::Stomach;
         }
         return if lat >= 0.0 {
@@ -291,23 +293,35 @@ pub fn classify_npc_hit_zone(npc: &RagdollNpc, hit_world: glam::DVec3) -> BodyZo
     let rel_y = (hit_world.y - npc.pos.y) as f32;
     let left = glam::Vec3::new(npc.yaw_rad.cos(), 0.0, -npc.yaw_rad.sin());
     let lat = rel_xz.dot(left);
-    if rel_y >= 1.40 {
+    if rel_y >= 1.42 {
         BodyZone::Head
-    } else if rel_y >= 0.85 {
+    } else if rel_y >= 1.02 {
+        if lat > 0.22 {
+            BodyZone::LeftArm
+        } else if lat < -0.22 {
+            BodyZone::RightArm
+        } else {
+            BodyZone::Thorax
+        }
+    } else if rel_y >= 0.72 {
         if lat > 0.24 {
             BodyZone::LeftArm
         } else if lat < -0.24 {
             BodyZone::RightArm
         } else {
-            BodyZone::Thorax
+            BodyZone::Stomach
         }
-    } else if rel_y >= 0.58 {
-        BodyZone::Stomach
     } else if lat >= 0.0 {
         BodyZone::LeftLeg
     } else {
         BodyZone::RightLeg
     }
+}
+
+#[inline]
+fn rotate_xz(dir: glam::Vec3, angle_rad: f32) -> glam::Vec3 {
+    let (s, c) = angle_rad.sin_cos();
+    glam::Vec3::new(dir.x * c + dir.z * s, 0.0, -dir.x * s + dir.z * c).normalize_or_zero()
 }
 
 /// Applies a direct primary shell or MG bullet hit to a living `RagdollNpc`.
@@ -329,37 +343,138 @@ pub fn apply_projectile_hit_to_npc(
     } else {
         glam::Vec3::NEG_Z
     };
+    let hit_hash = seed
+        ^ u64::from(npc.npc_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(npc.event_seq).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ 0xBF58_476D_1CE4_E5B9;
+    let rel_xz = glam::Vec3::new(
+        (hit_world.x - npc.pos.x) as f32,
+        0.0,
+        (hit_world.z - npc.pos.z) as f32,
+    );
+    let left_vec = glam::Vec3::new(npc.yaw_rad.cos(), 0.0, -npc.yaw_rad.sin());
+    let hit_lat = rel_xz.dot(left_vec);
 
     if shell.caliber_mm >= 40.0 {
-        let mut mask = match zone {
-            BodyZone::Head => ZONE_BIT_HEAD | ZONE_BIT_THORAX,
-            BodyZone::Thorax | BodyZone::Stomach => ZONE_BIT_THORAX | ZONE_BIT_STOMACH,
-            BodyZone::LeftArm => ZONE_BIT_THORAX | ZONE_BIT_STOMACH | ZONE_BIT_LEFT_ARM,
-            BodyZone::RightArm => ZONE_BIT_THORAX | ZONE_BIT_STOMACH | ZONE_BIT_RIGHT_ARM,
+        let is_explosive = matches!(shell.kind, ShellKind::He | ShellKind::Heat);
+        let safe_speed = finite_f32(impact_speed_mps);
+        let safe_expl = finite_f32(shell.explosive_mass_kg);
+        let (mask, impulse_dir, horiz_speed, vert_speed) = match zone {
+            BodyZone::Head => {
+                // Clean decapitation: torso stays intact so headshots read distinctly from chest blowouts.
+                let mut m = ZONE_BIT_HEAD;
+                if is_explosive && (hit_hash & 1) == 0 {
+                    m |= if (hit_hash & 2) == 0 {
+                        ZONE_BIT_LEFT_ARM
+                    } else {
+                        ZONE_BIT_RIGHT_ARM
+                    };
+                }
+                let twist = (((hit_hash >> 4) & 7) as f32 / 7.0 - 0.5) * 0.45;
+                (
+                    m,
+                    rotate_xz(horiz_dir, twist),
+                    (safe_speed * 0.0045).clamp(3.2, 6.2),
+                    (1.2 + safe_expl * 0.35).clamp(1.1, 2.5),
+                )
+            }
             BodyZone::LeftLeg | BodyZone::RightLeg => {
-                ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG | ZONE_BIT_STOMACH
+                // Blow off struck leg (or both on center/HE hit) while keeping upper body & head intact.
+                let m = if is_explosive || hit_lat.abs() < 0.11 {
+                    ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG
+                } else if zone == BodyZone::LeftLeg {
+                    ZONE_BIT_LEFT_LEG
+                } else {
+                    ZONE_BIT_RIGHT_LEG
+                };
+                let spin_sign = if zone == BodyZone::LeftLeg { 1.0 } else { -1.0 };
+                (
+                    m,
+                    rotate_xz(horiz_dir, spin_sign * 0.32),
+                    (safe_speed * 0.0055).clamp(4.0, 7.6),
+                    (2.1 + safe_expl * 0.5).clamp(1.8, 3.6),
+                )
+            }
+            BodyZone::LeftArm | BodyZone::RightArm => {
+                let arm_bit = if zone == BodyZone::LeftArm {
+                    ZONE_BIT_LEFT_ARM
+                } else {
+                    ZONE_BIT_RIGHT_ARM
+                };
+                // Kinetic arm strike tears off the shoulder cleanly; HE/HEAT also rips open the upper flank.
+                let m = if is_explosive {
+                    ZONE_BIT_THORAX | arm_bit
+                } else {
+                    arm_bit
+                };
+                let spin_sign = if zone == BodyZone::LeftArm { 1.0 } else { -1.0 };
+                (
+                    m,
+                    rotate_xz(horiz_dir, spin_sign * 0.46),
+                    (safe_speed * 0.0052).clamp(3.8, 7.2),
+                    (1.5 + safe_expl * 0.4).clamp(1.3, 2.8),
+                )
+            }
+            BodyZone::Stomach => {
+                let mut m = ZONE_BIT_THORAX | ZONE_BIT_STOMACH;
+                if is_explosive {
+                    const LOWER_ADJ: [u8; 4] = [
+                        ZONE_BIT_LEFT_LEG,
+                        ZONE_BIT_RIGHT_LEG,
+                        ZONE_BIT_LEFT_ARM,
+                        ZONE_BIT_RIGHT_ARM,
+                    ];
+                    let count = 1 + ((hit_hash & 1) as usize);
+                    let start = ((hit_hash >> 8) % 4) as usize;
+                    for i in 0..count {
+                        m |= LOWER_ADJ[(start + i) % LOWER_ADJ.len()];
+                    }
+                } else if (hit_hash & 1) == 0 {
+                    m |= if (hit_hash & 2) == 0 {
+                        ZONE_BIT_LEFT_LEG
+                    } else {
+                        ZONE_BIT_RIGHT_LEG
+                    };
+                }
+                let twist = (((hit_hash >> 4) & 7) as f32 / 7.0 - 0.5) * 0.40;
+                (
+                    m,
+                    rotate_xz(horiz_dir, twist),
+                    (safe_speed * 0.0072).clamp(4.8, 9.8),
+                    (1.6 + safe_expl * 0.55).clamp(1.5, 3.8),
+                )
+            }
+            BodyZone::Thorax => {
+                let mut m = ZONE_BIT_THORAX | ZONE_BIT_STOMACH;
+                if is_explosive {
+                    const ADJACENT_LIMBS: [u8; 3] =
+                        [ZONE_BIT_LEFT_ARM, ZONE_BIT_RIGHT_ARM, ZONE_BIT_HEAD];
+                    let count = 1 + ((hit_hash & 1) as usize);
+                    let start = ((hit_hash >> 8) % 3) as usize;
+                    for i in 0..count {
+                        m |= ADJACENT_LIMBS[(start + i) % ADJACENT_LIMBS.len()];
+                    }
+                }
+                (
+                    m,
+                    horiz_dir,
+                    (safe_speed * 0.008).clamp(5.5, 11.0),
+                    (1.8 + safe_expl * 0.6).clamp(1.5, 4.0),
+                )
             }
         };
-        if matches!(shell.kind, ShellKind::He | ShellKind::Heat) {
-            const ADJACENT_LIMBS: [u8; 3] = [ZONE_BIT_LEFT_ARM, ZONE_BIT_RIGHT_ARM, ZONE_BIT_HEAD];
-            let hash = seed
-                ^ u64::from(npc.npc_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ 0xBF58_476D_1CE4_E5B9;
-            let count = 1 + ((hash & 1) as usize);
-            let start = ((hash >> 8) % 3) as usize;
-            for i in 0..count {
-                mask |= ADJACENT_LIMBS[(start + i) % ADJACENT_LIMBS.len()];
-            }
-        }
-        let horiz_speed = (finite_f32(impact_speed_mps) * 0.008).clamp(5.5, 11.0);
-        let vert_speed = (1.8 + finite_f32(shell.explosive_mass_kg) * 0.6).clamp(1.5, 4.0);
-        let impulse = horiz_dir * horiz_speed + glam::Vec3::Y * vert_speed;
+        let final_dir = if impulse_dir.length_squared() > 0.25 {
+            impulse_dir
+        } else {
+            horiz_dir
+        };
+        let impulse = clamp_vec3_len(final_dir * horiz_speed + glam::Vec3::Y * vert_speed, 11.8);
 
         npc.hp = 0.0;
         npc.posture = NpcPosture::DeadTornOpen;
         npc.destroyed_zones_mask |= mask;
         npc.anim_progress = 1.0;
-        npc.lean_dir_rad = angle_of_xz(horiz_dir);
+        npc.lean_dir_rad = angle_of_xz(final_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
         npc.corpse_age_s = 0.0;
@@ -368,23 +483,82 @@ pub fn apply_projectile_hit_to_npc(
     }
 
     let base_dmg = if shell.caliber_mm >= 12.0 { 65.0 } else { 40.0 };
-    let dmg = if zone == BodyZone::Head {
-        base_dmg * 2.0
-    } else {
-        base_dmg
+    let zone_mult = match zone {
+        BodyZone::Head => 2.0,
+        BodyZone::Thorax => 1.0,
+        BodyZone::Stomach => 0.9,
+        BodyZone::LeftArm | BodyZone::RightArm | BodyZone::LeftLeg | BodyZone::RightLeg => 0.75,
     };
+    let dmg = base_dmg * zone_mult;
     npc.hp = (npc.hp - dmg).max(0.0);
-    let kb_horiz = if shell.caliber_mm >= 12.0 { 2.8 } else { 2.0 };
-    let impulse = clamp_vec3_len(horiz_dir * kb_horiz + glam::Vec3::Y * 0.6, 3.5);
+
+    let kb_base = if shell.caliber_mm >= 12.0 { 2.8 } else { 2.0 };
+    let jitter_rad = (((hit_hash >> 5) & 15) as f32 / 15.0 - 0.5) * 0.65;
+    let (fall_dir, kb_horiz, kb_vert) = match zone {
+        BodyZone::Head => (
+            rotate_xz(horiz_dir, jitter_rad * 0.35),
+            kb_base * 1.10,
+            0.72,
+        ),
+        BodyZone::Stomach => {
+            // Gut shot: fold forward/sideways onto the ground rather than flying straight back.
+            let fold_sign = if (hit_hash & 1) == 0 { 1.0 } else { -1.0 };
+            (
+                rotate_xz(horiz_dir, fold_sign * (2.25 + jitter_rad.abs())),
+                kb_base * 0.55,
+                0.22,
+            )
+        }
+        BodyZone::LeftLeg => (
+            rotate_xz(horiz_dir, 0.95 + jitter_rad * 0.35),
+            kb_base * 0.75,
+            0.34,
+        ),
+        BodyZone::RightLeg => (
+            rotate_xz(horiz_dir, -0.95 + jitter_rad * 0.35),
+            kb_base * 0.75,
+            0.34,
+        ),
+        BodyZone::LeftArm => (
+            rotate_xz(horiz_dir, 1.15 + jitter_rad * 0.3),
+            kb_base * 0.85,
+            0.44,
+        ),
+        BodyZone::RightArm => (
+            rotate_xz(horiz_dir, -1.15 + jitter_rad * 0.3),
+            kb_base * 0.85,
+            0.44,
+        ),
+        BodyZone::Thorax => (rotate_xz(horiz_dir, jitter_rad), kb_base, 0.58),
+    };
+    let final_fall_dir = if fall_dir.length_squared() > 0.25 {
+        fall_dir
+    } else {
+        horiz_dir
+    };
+    let impulse = clamp_vec3_len(final_fall_dir * kb_horiz + glam::Vec3::Y * kb_vert, 3.5);
     npc.impulse = impulse;
     npc.vel = clamp_vec3_len(npc.vel + impulse, 3.5);
     if npc.hp <= 0.0 {
         npc.corpse_age_s = 0.0;
-        npc.lean_dir_rad = angle_of_xz(horiz_dir);
-        if shell.caliber_mm >= 12.0 && zone == BodyZone::Head {
-            npc.posture = NpcPosture::DeadTornOpen;
-            npc.destroyed_zones_mask |= ZONE_BIT_HEAD;
-            npc.anim_progress = 1.0;
+        npc.lean_dir_rad = angle_of_xz(final_fall_dir);
+        if shell.caliber_mm >= 12.0 {
+            let sever_bit = match zone {
+                BodyZone::Head => Some(ZONE_BIT_HEAD),
+                BodyZone::LeftArm => Some(ZONE_BIT_LEFT_ARM),
+                BodyZone::RightArm => Some(ZONE_BIT_RIGHT_ARM),
+                BodyZone::LeftLeg => Some(ZONE_BIT_LEFT_LEG),
+                BodyZone::RightLeg => Some(ZONE_BIT_RIGHT_LEG),
+                BodyZone::Thorax | BodyZone::Stomach => None,
+            };
+            if let Some(bit) = sever_bit {
+                npc.posture = NpcPosture::DeadTornOpen;
+                npc.destroyed_zones_mask |= bit;
+                npc.anim_progress = 1.0;
+            } else {
+                npc.posture = NpcPosture::DeadIntact;
+                npc.anim_progress = 0.0;
+            }
         } else {
             npc.posture = NpcPosture::DeadIntact;
             npc.anim_progress = 0.0;
@@ -816,15 +990,32 @@ pub fn step_ragdoll_npcs(
                         continue;
                     }
 
-                    let push_dir = if v_push > 0.2 && v_tank_xz.length_squared() > 0.04 {
+                    let base_push = if v_push > 0.2 && v_tank_xz.length_squared() > 0.04 {
                         (face_normal * 0.65 + v_tank_xz.normalize() * 0.35).normalize_or_zero()
                     } else {
                         face_normal
                     };
+                    let base_push = if base_push.length_squared() > 0.25 {
+                        base_push
+                    } else {
+                        face_normal
+                    };
+                    // Glancing hits near hull corners deflect fall direction organically off the corner.
+                    let corner_frac = if pen_x > pen_z {
+                        (p_local.x / fp.half_x.max(0.5)).clamp(-1.0, 1.0)
+                    } else {
+                        (p_local.z / fp.half_z.max(0.5)).clamp(-1.0, 1.0) * 0.5
+                    };
+                    let corner_deflect = if corner_frac.abs() > 0.35 {
+                        corner_frac * 0.42
+                    } else {
+                        0.0
+                    };
+                    let push_dir = rotate_xz(base_push, corner_deflect);
                     let push_dir = if push_dir.length_squared() > 0.25 {
                         push_dir
                     } else {
-                        face_normal
+                        base_push
                     };
                     let push_angle = angle_of_xz(push_dir);
 
@@ -840,6 +1031,22 @@ pub fn step_ragdoll_npcs(
                         npc.pos.x = pushed_world.x;
                         npc.pos.z = pushed_world.z;
                         clamp_pos_to_ground(&mut npc, voxel_query.as_ref());
+                    }
+
+                    if v_push >= HIGH_SPEED_RAM_LETHAL_MPS {
+                        let ram_speed = (v_push * 0.78).clamp(5.5, 9.0);
+                        let impulse =
+                            clamp_vec3_len(push_dir * ram_speed + glam::Vec3::Y * 1.6, 9.5);
+                        npc.hp = 0.0;
+                        npc.posture = NpcPosture::DeadIntact;
+                        npc.lean_dir_rad = push_angle;
+                        npc.anim_progress = 0.0;
+                        npc.vel = impulse;
+                        npc.impulse = impulse;
+                        npc.corpse_age_s = 0.0;
+                        npc.bump_event();
+                        active_push = true;
+                        break;
                     }
 
                     if v_push >= HIGH_SPEED_KNOCKDOWN_MPS {
@@ -890,36 +1097,22 @@ pub fn step_ragdoll_npcs(
                 let dir = lean_dir_vec(npc.lean_dir_rad);
                 let head_world = npc.pos + (dir * HEAD_OFFSET_ALONG_LEAN_M).as_dvec3();
                 let torso_world = npc.pos + (dir * TORSO_OFFSET_ALONG_LEAN_M).as_dvec3();
+                let legs_world = npc.pos + (dir * LEGS_OFFSET_ALONG_LEAN_M).as_dvec3();
 
                 let mut under_any_vehicle = false;
                 let mut crushed = false;
                 for fp in &footprints {
                     let head_local = fp.world_to_local(head_world);
                     let torso_local = fp.world_to_local(torso_world);
+                    let legs_local = fp.world_to_local(legs_world);
                     let root_local = fp.world_to_local(npc.pos);
 
                     let head_left = fp.left_track.contains_xz(head_local.x, head_local.z, 0.14);
                     let head_right = fp.right_track.contains_xz(head_local.x, head_local.z, 0.14);
-                    if (head_left || head_right)
+                    let head_hit = (head_left || head_right)
                         && head_local.y.abs() < 0.85
                         && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                            || head_local.y.abs() < 0.55)
-                    {
-                        let pop_dir = fp.outward_track_pop_dir(head_left);
-                        npc.posture = NpcPosture::DeadCrushed;
-                        npc.hp = 0.0;
-                        npc.destroyed_zones_mask |= ZONE_BIT_HEAD;
-                        npc.anim_progress = 1.0;
-                        npc.vel = glam::Vec3::ZERO;
-                        npc.impulse = pop_dir * 4.5;
-                        npc.corpse_age_s = 0.0;
-                        if let Some(gy) = ground_y {
-                            npc.pos.y = gy;
-                        }
-                        npc.bump_event();
-                        crushed = true;
-                        break;
-                    }
+                            || head_local.y.abs() < 0.55);
 
                     let torso_left = fp
                         .left_track
@@ -927,16 +1120,51 @@ pub fn step_ragdoll_npcs(
                     let torso_right =
                         fp.right_track
                             .contains_xz(torso_local.x, torso_local.z, 0.16);
-                    if (torso_left || torso_right)
+                    let torso_hit = (torso_left || torso_right)
                         && torso_local.y.abs() < 0.85
                         && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                            || torso_local.y.abs() < 0.55)
-                    {
+                            || torso_local.y.abs() < 0.55);
+
+                    let legs_left = fp.left_track.contains_xz(legs_local.x, legs_local.z, 0.15);
+                    let legs_right = fp.right_track.contains_xz(legs_local.x, legs_local.z, 0.15);
+                    let legs_hit = (legs_left || legs_right)
+                        && legs_local.y.abs() < 0.85
+                        && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
+                            || legs_local.y.abs() < 0.55);
+
+                    let mut crushed_mask = 0u8;
+                    if head_hit {
+                        crushed_mask |= ZONE_BIT_HEAD;
+                    }
+                    if torso_hit {
+                        crushed_mask |= ZONE_BIT_THORAX | ZONE_BIT_STOMACH;
+                    }
+                    if legs_hit {
+                        crushed_mask |= ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG;
+                    }
+
+                    if crushed_mask != 0 {
+                        let is_left_side = if head_hit {
+                            head_left
+                        } else if torso_hit {
+                            torso_left
+                        } else {
+                            legs_left
+                        };
+                        let pop_dir = fp.outward_track_pop_dir(is_left_side);
+                        let pop_speed = if head_hit {
+                            4.5
+                        } else if torso_hit {
+                            1.8
+                        } else {
+                            1.2
+                        };
                         npc.posture = NpcPosture::DeadCrushed;
                         npc.hp = 0.0;
+                        npc.destroyed_zones_mask |= crushed_mask;
                         npc.anim_progress = 1.0;
                         npc.vel = glam::Vec3::ZERO;
-                        npc.impulse = glam::Vec3::ZERO;
+                        npc.impulse = pop_dir * pop_speed;
                         npc.corpse_age_s = 0.0;
                         if let Some(gy) = ground_y {
                             npc.pos.y = gy;
@@ -951,7 +1179,11 @@ pub fn step_ragdoll_npcs(
                             && pt.z.abs() <= fp.half_z + 0.25
                             && pt.y.abs() < 1.8
                     };
-                    if in_hull(root_local) || in_hull(torso_local) || in_hull(head_local) {
+                    if in_hull(root_local)
+                        || in_hull(torso_local)
+                        || in_hull(head_local)
+                        || in_hull(legs_local)
+                    {
                         under_any_vehicle = true;
                         npc.vel.x *= 0.5;
                         npc.vel.z *= 0.5;
@@ -1005,60 +1237,102 @@ pub fn step_ragdoll_npcs(
             NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen => {
                 let ground_y = integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, 7.5);
                 let head_intact = (npc.destroyed_zones_mask & ZONE_BIT_HEAD) == 0;
-                if npc.posture == NpcPosture::DeadIntact || head_intact {
+                let torso_intact =
+                    (npc.destroyed_zones_mask & (ZONE_BIT_THORAX | ZONE_BIT_STOMACH)) == 0;
+                let legs_intact =
+                    (npc.destroyed_zones_mask & (ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG)) == 0;
+                if npc.posture == NpcPosture::DeadIntact
+                    || head_intact
+                    || torso_intact
+                    || legs_intact
+                {
                     let dir = lean_dir_vec(npc.lean_dir_rad);
                     let head_world = npc.pos + (dir * HEAD_OFFSET_ALONG_LEAN_M).as_dvec3();
                     let torso_world = npc.pos + (dir * TORSO_OFFSET_ALONG_LEAN_M).as_dvec3();
+                    let legs_world = npc.pos + (dir * LEGS_OFFSET_ALONG_LEAN_M).as_dvec3();
 
                     for fp in &footprints {
-                        let head_local = fp.world_to_local(head_world);
-                        let head_left = fp.left_track.contains_xz(head_local.x, head_local.z, 0.14);
-                        let head_right =
-                            fp.right_track.contains_xz(head_local.x, head_local.z, 0.14);
-                        if head_intact
-                            && (head_left || head_right)
-                            && head_local.y.abs() < 0.85
-                            && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                                || head_local.y.abs() < 0.55)
-                        {
-                            let pop_dir = fp.outward_track_pop_dir(head_left);
+                        let mut newly_crushed = 0u8;
+                        let mut head_left_flag = false;
+                        let mut torso_left_flag = false;
+                        let mut legs_left_flag = false;
+
+                        if head_intact {
+                            let head_local = fp.world_to_local(head_world);
+                            let hl = fp.left_track.contains_xz(head_local.x, head_local.z, 0.14);
+                            let hr = fp.right_track.contains_xz(head_local.x, head_local.z, 0.14);
+                            if (hl || hr)
+                                && head_local.y.abs() < 0.85
+                                && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
+                                    || head_local.y.abs() < 0.55)
+                            {
+                                newly_crushed |= ZONE_BIT_HEAD;
+                                head_left_flag = hl;
+                            }
+                        }
+
+                        if torso_intact && npc.posture != NpcPosture::DeadTornOpen {
+                            let torso_local = fp.world_to_local(torso_world);
+                            let tl = fp
+                                .left_track
+                                .contains_xz(torso_local.x, torso_local.z, 0.16);
+                            let tr = fp
+                                .right_track
+                                .contains_xz(torso_local.x, torso_local.z, 0.16);
+                            if (tl || tr)
+                                && torso_local.y.abs() < 0.85
+                                && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
+                                    || torso_local.y.abs() < 0.55)
+                            {
+                                newly_crushed |= ZONE_BIT_THORAX | ZONE_BIT_STOMACH;
+                                torso_left_flag = tl;
+                            }
+                        }
+
+                        if legs_intact && npc.posture != NpcPosture::DeadTornOpen {
+                            let legs_local = fp.world_to_local(legs_world);
+                            let ll = fp.left_track.contains_xz(legs_local.x, legs_local.z, 0.15);
+                            let lr = fp.right_track.contains_xz(legs_local.x, legs_local.z, 0.15);
+                            if (ll || lr)
+                                && legs_local.y.abs() < 0.85
+                                && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
+                                    || legs_local.y.abs() < 0.55)
+                            {
+                                newly_crushed |= ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG;
+                                legs_left_flag = ll;
+                            }
+                        }
+
+                        if newly_crushed != 0 {
+                            let head_now = (newly_crushed & ZONE_BIT_HEAD) != 0;
+                            let torso_now = (newly_crushed & ZONE_BIT_THORAX) != 0;
+                            let is_left = if head_now {
+                                head_left_flag
+                            } else if torso_now {
+                                torso_left_flag
+                            } else {
+                                legs_left_flag
+                            };
+                            let pop_dir = fp.outward_track_pop_dir(is_left);
+                            let pop_speed = if head_now {
+                                4.5
+                            } else if torso_now {
+                                1.8
+                            } else {
+                                1.2
+                            };
                             if npc.posture == NpcPosture::DeadIntact {
                                 npc.posture = NpcPosture::DeadCrushed;
                             }
-                            npc.destroyed_zones_mask |= ZONE_BIT_HEAD;
+                            npc.destroyed_zones_mask |= newly_crushed;
                             npc.anim_progress = 1.0;
                             npc.vel = glam::Vec3::ZERO;
-                            npc.impulse = pop_dir * 4.5;
+                            npc.impulse = pop_dir * pop_speed;
                             if let Some(gy) = ground_y {
                                 npc.pos.y = gy;
                             }
                             npc.bump_event();
                             break;
-                        }
-
-                        if npc.posture == NpcPosture::DeadIntact {
-                            let torso_local = fp.world_to_local(torso_world);
-                            let torso_left =
-                                fp.left_track
-                                    .contains_xz(torso_local.x, torso_local.z, 0.16);
-                            let torso_right =
-                                fp.right_track
-                                    .contains_xz(torso_local.x, torso_local.z, 0.16);
-                            if (torso_left || torso_right)
-                                && torso_local.y.abs() < 0.85
-                                && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                                    || torso_local.y.abs() < 0.55)
-                            {
-                                npc.posture = NpcPosture::DeadCrushed;
-                                npc.anim_progress = 1.0;
-                                npc.vel = glam::Vec3::ZERO;
-                                npc.impulse = glam::Vec3::ZERO;
-                                if let Some(gy) = ground_y {
-                                    npc.pos.y = gy;
-                                }
-                                npc.bump_event();
-                                break;
-                            }
                         }
                     }
                 }

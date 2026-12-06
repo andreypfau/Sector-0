@@ -44,11 +44,17 @@ public final class Sector0AudioEngine {
 	public static final float SPEED_OF_SOUND_MPS = 343.0f;
 	public static final float SOUND_DELAY_THRESHOLD_M = 30.0f;
 	public static final float TURRET_TRAVERSE_THRESHOLD_RAD_S = 0.06f;
+	public static final float TURRET_TRAVERSE_ENGAGE_RAD_S = 0.11f;
+	public static final float TURRET_TRAVERSE_SUSTAIN_RAD_S = 0.055f;
 
 	public static final long MG_THROTTLE_MS = 75L;
+	public static final long MG_CROWS_THROTTLE_MS = 115L;
 	public static final long IMPACT_THROTTLE_MS = 45L;
 
-	private static final float LOOP_ACTIVE_EPS = 0.015f;
+	private static final float LOOP_ACTIVE_EPS = 0.012f;
+	private static final float TRAVERSE_ATTACK_RATE_PER_S = 5.5f;
+	private static final float TRAVERSE_RELEASE_RATE_PER_S = 2.6f;
+	private static final float TRAVERSE_PITCH_COAST_MIN = 0.72f;
 	private static final float RELOAD_LOCK_THRESHOLD = 0.95f;
 	private static final long SMOKE_THROTTLE_MS = 120L;
 	private static final float TICK_DT_S = 0.05f;
@@ -83,12 +89,22 @@ public final class Sector0AudioEngine {
 	) {
 	}
 
+	public record TraverseEnvelopeState(
+		float volume,
+		float pitch,
+		float smoothedAngSpeed,
+		boolean engaged
+	) {
+		public static final TraverseEnvelopeState SILENT = new TraverseEnvelopeState(0.0f, 0.82f, 0.0f, false);
+	}
+
 	private static final class VehicleLoops {
 		VehicleLoopSound turbineIdle;
 		VehicleLoopSound turbineHigh;
 		VehicleLoopSound tracksRoll;
 		VehicleLoopSound turretTraverse;
 		VehicleLoopSound blowoutFire;
+		TraverseEnvelopeState traverseEnv = TraverseEnvelopeState.SILENT;
 		float lastTurretYawRad;
 		float lastTurretPitchRad;
 		boolean turretSampled;
@@ -104,6 +120,7 @@ public final class Sector0AudioEngine {
 			tracksRoll = null;
 			turretTraverse = null;
 			blowoutFire = null;
+			traverseEnv = TraverseEnvelopeState.SILENT;
 		}
 	}
 
@@ -182,6 +199,64 @@ public final class Sector0AudioEngine {
 			traverseVol, traversePitch,
 			blowoutVol
 		);
+	}
+
+	/**
+	 * Smooth hysteresis + attack/coast-down envelope for electro-hydraulic turret traverse audio.
+	 * Ignores micro-nudges below {@link #TURRET_TRAVERSE_ENGAGE_RAD_S} and gently fades volume &
+	 * coasts motor pitch down on stop so small aim corrections never cut off abruptly.
+	 */
+	public static TraverseEnvelopeState stepTraverseEnvelope(
+		TraverseEnvelopeState prev,
+		float rawTurretAngSpeedRadPerSec,
+		boolean isInsideVehicle,
+		boolean isKnockedOut,
+		float dt
+	) {
+		TraverseEnvelopeState cur = prev != null ? prev : TraverseEnvelopeState.SILENT;
+		if (isKnockedOut || !Float.isFinite(dt) || dt <= 0.0f) {
+			return TraverseEnvelopeState.SILENT;
+		}
+		float safeDt = Math.min(dt, 0.25f);
+		float safeRaw = Math.abs(finiteOrZero(rawTurretAngSpeedRadPerSec));
+		float angRate = safeRaw > cur.smoothedAngSpeed() ? 14.0f : 6.0f;
+		float angAlpha = 1.0f - (float) Math.exp(-angRate * safeDt);
+		float smoothedAng = cur.smoothedAngSpeed() + (safeRaw - cur.smoothedAngSpeed()) * angAlpha;
+
+		boolean engaged = cur.engaged()
+			? smoothedAng > TURRET_TRAVERSE_SUSTAIN_RAD_S
+			: smoothedAng >= TURRET_TRAVERSE_ENGAGE_RAD_S;
+
+		float targetVol;
+		float targetPitch;
+		if (engaged) {
+			float travNorm = Math.clamp(
+				(smoothedAng - TURRET_TRAVERSE_SUSTAIN_RAD_S) / 0.72f,
+				0.0f,
+				1.0f
+			);
+			float travGain = isInsideVehicle ? 0.56f : 0.44f;
+			// Smooth curve starting at 0.0 (no sudden step jump when gently traversing).
+			float curved = (float) Math.pow(travNorm, 0.72);
+			targetVol = curved * travGain;
+			targetPitch = 0.84f + 0.30f * travNorm;
+		} else {
+			targetVol = 0.0f;
+			targetPitch = TRAVERSE_PITCH_COAST_MIN;
+		}
+
+		float volRate = targetVol > cur.volume() ? TRAVERSE_ATTACK_RATE_PER_S : TRAVERSE_RELEASE_RATE_PER_S;
+		float volAlpha = 1.0f - (float) Math.exp(-volRate * safeDt);
+		float nextVol = cur.volume() + (targetVol - cur.volume()) * volAlpha;
+		if (!engaged && nextVol < LOOP_ACTIVE_EPS * 0.75f) {
+			nextVol = 0.0f;
+		}
+
+		float pitchRate = engaged ? 7.5f : 3.2f;
+		float pitchAlpha = 1.0f - (float) Math.exp(-pitchRate * safeDt);
+		float nextPitch = cur.pitch() + (targetPitch - cur.pitch()) * pitchAlpha;
+
+		return new TraverseEnvelopeState(nextVol, nextPitch, smoothedAng, engaged);
 	}
 
 	/**
@@ -277,6 +352,10 @@ public final class Sector0AudioEngine {
 				curr.engineRpm(), speedMps, slip, turretAngSpeed, blowoutOrFire, isInside, entity.isKnockedOut()
 			);
 
+			loops.traverseEnv = stepTraverseEnvelope(
+				loops.traverseEnv, turretAngSpeed, isInside, entity.isKnockedOut(), TICK_DT_S
+			);
+
 			double[] pos = curr.pos();
 			double sx = pos[0];
 			double sy = pos[1] + 1.25;
@@ -285,7 +364,10 @@ public final class Sector0AudioEngine {
 			loops.turbineIdle = syncLoop(soundManager, loops.turbineIdle, TURBINE_IDLE, sx, sy, sz, mix.idleVol(), mix.idlePitch());
 			loops.turbineHigh = syncLoop(soundManager, loops.turbineHigh, TURBINE_HIGH, sx, sy, sz, mix.highVol(), mix.highPitch());
 			loops.tracksRoll = syncLoop(soundManager, loops.tracksRoll, TRACKS_ROLL, sx, sy, sz, mix.tracksVol(), mix.tracksPitch());
-			loops.turretTraverse = syncLoop(soundManager, loops.turretTraverse, TURRET_TRAVERSE, sx, sy + 0.6, sz, mix.traverseVol(), mix.traversePitch());
+			loops.turretTraverse = syncLoop(
+				soundManager, loops.turretTraverse, TURRET_TRAVERSE,
+				sx, sy + 0.6, sz, loops.traverseEnv.volume(), loops.traverseEnv.pitch()
+			);
 			loops.blowoutFire = syncLoop(soundManager, loops.blowoutFire, BLOWOUT_FIRE, sx, sy + 1.4, sz, mix.blowoutVol(), 1.0f);
 		}
 
@@ -345,17 +427,18 @@ public final class Sector0AudioEngine {
 			return;
 		}
 
+		long mgThrottleMs = caliber <= 9.0f ? MG_THROTTLE_MS : MG_CROWS_THROTTLE_MS;
 		Long prevMs = lastMgSoundMsByVehicle.get(shot.ownerVehicleId());
-		if (prevMs != null && nowMs - prevMs < MG_THROTTLE_MS) {
+		if (prevMs != null && nowMs - prevMs < mgThrottleMs) {
 			return;
 		}
 		lastMgSoundMsByVehicle.put(shot.ownerVehicleId(), nowMs);
-		float pitch = 0.95f + nextJitter01() * 0.10f;
+		float pitch = 0.96f + nextJitter01() * 0.08f;
 		if (isLocalVehicle) {
-			playLocalNonPositional(soundManager, event, 0.92f, pitch);
+			playLocalNonPositional(soundManager, event, caliber <= 9.0f ? 0.90f : 1.02f, pitch);
 		} else {
 			double dist = distanceToListener(mc, origin[0], origin[1], origin[2]);
-			playPositionalDelayed(soundManager, event, 0.95f, pitch, origin[0], origin[1], origin[2], dist);
+			playPositionalDelayed(soundManager, event, caliber <= 9.0f ? 0.95f : 1.12f, pitch, origin[0], origin[1], origin[2], dist);
 		}
 	}
 
@@ -454,9 +537,11 @@ public final class Sector0AudioEngine {
 			return null;
 		}
 		if (current == null || current.isStopped() || !soundManager.isActive(current)) {
+			float startVol = Math.min(targetVol, 0.04f);
 			VehicleLoopSound created = new VehicleLoopSound(
-				event, SoundSource.PLAYERS, x, y, z, targetVol, targetPitch, false
+				event, SoundSource.PLAYERS, x, y, z, startVol, targetPitch, false
 			);
+			created.updateTarget(x, y, z, targetVol, targetPitch, false);
 			soundManager.play(created);
 			return created;
 		}

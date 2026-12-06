@@ -122,4 +122,55 @@ final class Sector0AudioEngineTest {
 		assertTrue(engine.tryAcquireImpactSoundSlot(ImpactKind.BLOWOUT, 1052L));
 		assertTrue(engine.tryAcquireImpactSoundSlot(ImpactKind.TURRET_TOSS, 1055L));
 	}
+
+	@Test
+	void smoothTraverseEnvelopeIgnoresMicroNudgesAndCoastsDownWithoutCutoff() {
+		// Micro-nudges below TURRET_TRAVERSE_ENGAGE_RAD_S (0.11 rad/s) must never trigger traverse buzz.
+		Sector0AudioEngine.TraverseEnvelopeState env = Sector0AudioEngine.TraverseEnvelopeState.SILENT;
+		for (int i = 0; i < 10; i++) {
+			env = Sector0AudioEngine.stepTraverseEnvelope(env, 0.08f, true, false, 0.05f);
+			assertFalse(env.engaged(), "micro-nudge below engage threshold must stay disengaged");
+			assertEquals(0.0f, env.volume(), 1e-5f, "micro-nudge must stay completely silent");
+		}
+
+		// Sustained slew ramps smoothly upward over multiple ticks (zero instantaneous spike).
+		env = Sector0AudioEngine.stepTraverseEnvelope(env, 0.65f, true, false, 0.05f);
+		float firstActiveVol = env.volume();
+		for (int i = 0; i < 12; i++) {
+			env = Sector0AudioEngine.stepTraverseEnvelope(env, 0.65f, true, false, 0.05f);
+		}
+		float steadyVol = env.volume();
+		float steadyPitch = env.pitch();
+		assertTrue(env.engaged());
+		assertTrue(steadyVol > 0.30f && steadyVol < 0.65f, "expected steady interior servo volume, got " + steadyVol);
+		assertTrue(firstActiveVol < steadyVol * 0.45f,
+			"attack ramp must start softly instead of jumping straight to steady volume: first=" + firstActiveVol + " steady=" + steadyVol);
+
+		// Stopping turret abruptly must coast both volume AND pitch smoothly downward (never hard-cut in 1 tick!).
+		env = Sector0AudioEngine.stepTraverseEnvelope(env, 0.0f, true, false, 0.05f);
+		assertTrue(env.volume() > steadyVol * 0.55f,
+			"first tick after stop must still be smoothly coasting down, got " + env.volume());
+		float prevVol = env.volume();
+		int coastTicks = 0;
+		for (int i = 0; i < 40; i++) {
+			env = Sector0AudioEngine.stepTraverseEnvelope(env, 0.0f, true, false, 0.05f);
+			assertTrue(env.volume() <= prevVol + 1e-5f, "coast-down must decrease monotonically");
+			prevVol = env.volume();
+			if (env.volume() > 0.0f) {
+				coastTicks++;
+			}
+		}
+		assertTrue(coastTicks >= 6, "coast-down fade must last multiple ticks to prevent abrupt cut-off, got " + coastTicks);
+		assertEquals(0.0f, env.volume(), 1e-5f, "envelope must cleanly reach 0 after coast-down");
+		assertTrue(env.pitch() < steadyPitch - 0.12f,
+			"motor pitch must drop smoothly during coast-down: steady=" + steadyPitch + " end=" + env.pitch());
+
+		// Knocked-out tank silences traverse immediately.
+		Sector0AudioEngine.TraverseEnvelopeState ko = Sector0AudioEngine.stepTraverseEnvelope(
+			new Sector0AudioEngine.TraverseEnvelopeState(0.45f, 1.05f, 0.6f, true),
+			0.65f, true, true, 0.05f
+		);
+		assertEquals(0.0f, ko.volume(), 1e-5f);
+		assertFalse(ko.engaged());
+	}
 }
