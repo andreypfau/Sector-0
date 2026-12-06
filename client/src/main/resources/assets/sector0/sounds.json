@@ -1,0 +1,50 @@
+{
+  "abrams.cannon_120mm_ext": {
+    "sounds": [{ "name": "sector0:abrams/cannon_120mm_ext", "attenuation_distance": 96 }]
+  },
+  "abrams.cannon_120mm_int": {
+    "sounds": [{ "name": "sector0:abrams/cannon_120mm_int", "attenuation_distance": 16 }]
+  },
+  "abrams.turbine_idle": {
+    "sounds": [{ "name": "sector0:abrams/turbine_idle", "attenuation_distance": 42 }]
+  },
+  "abrams.turbine_high": {
+    "sounds": [{ "name": "sector0:abrams/turbine_high", "attenuation_distance": 56 }]
+  },
+  "abrams.tracks_roll": {
+    "sounds": [{ "name": "sector0:abrams/tracks_roll", "attenuation_distance": 44 }]
+  },
+  "abrams.turret_traverse": {
+    "sounds": [{ "name": "sector0:abrams/turret_traverse", "attenuation_distance": 20 }]
+  },
+  "abrams.reload_lock": {
+    "sounds": [{ "name": "sector0:abrams/reload_lock", "attenuation_distance": 14 }]
+  },
+  "abrams.mg_coax": {
+    "sounds": [{ "name": "sector0:abrams/mg_coax", "attenuation_distance": 56 }]
+  },
+  "abrams.mg_crows": {
+    "sounds": [{ "name": "sector0:abrams/mg_crows", "attenuation_distance": 64 }]
+  },
+  "abrams.impact_pen": {
+    "sounds": [{ "name": "sector0:abrams/impact_pen", "attenuation_distance": 48 }]
+  },
+  "abrams.impact_ricochet": {
+    "sounds": [{ "name": "sector0:abrams/impact_ricochet", "attenuation_distance": 52 }]
+  },
+  "abrams.impact_nonpen": {
+    "sounds": [{ "name": "sector0:abrams/impact_nonpen", "attenuation_distance": 44 }]
+  },
+  "abrams.smoke_launch": {
+    "sounds": [{ "name": "sector0:abrams/smoke_launch", "attenuation_distance": 36 }]
+  },
+  "abrams.blowout_fire": {
+    "sounds": [{ "name": "sector0:abrams/blowout_fire", "attenuation_distance": 48 }]
+  },
+  "abrams.hatch_clank": {
+    "sounds": [{ "name": "sector0:abrams/hatch_clank", "attenuation_distance": 16 }]
+  },
+  "abrams.lrf_ping": {
+    "sounds": [{ "name": "sector0:abrams/lrf_ping", "attenuation_distance": 8 }]
+  }
+}

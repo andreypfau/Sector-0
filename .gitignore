@@ -11,6 +11,11 @@
 /world/
 /worlds/
 /run/
+/.qa-runs/
+/.qa-artifacts/
+/ops.json
+/whitelist.json
+/banned-players.json
 
 # Agent tooling & worktrees
 .superpowers/
