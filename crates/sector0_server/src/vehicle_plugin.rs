@@ -1140,21 +1140,24 @@ fn resolve_barrel_block_collision(
     let old_hits = hits_at(old_yaw, old_pitch);
 
     // 1) Resolve horizontal yaw independently so vertical elevation can still clear a low wall.
+    // When already embedded (`old_hits > 0`), only allow stepping along `delta_yaw` if hits strictly
+    // drop immediately OR a tiny local probe (+0.06 rad) drops hits while the opposite side does not
+    // (never look 20+ deg ahead, which would leap across a narrow neighboring tank and cause jitter).
     let delta_yaw = wrap_angle_pi(cand_yaw - old_yaw);
     let yaw_hits = hits_at(cand_yaw, old_pitch);
-    let yaw_escapes_wide_obstacle = old_hits > 0
+    let yaw_escapes_obstacle = old_hits > 0
         && yaw_hits <= old_hits
         && delta_yaw.abs() > 1e-4
-        && (hits_at(
-            wrap_angle_pi(old_yaw + delta_yaw.signum() * 0.22),
+        && hits_at(
+            wrap_angle_pi(old_yaw + delta_yaw.signum() * 0.06),
             old_pitch,
         ) < old_hits
-            || hits_at(
-                wrap_angle_pi(old_yaw + delta_yaw.signum() * 0.40),
-                old_pitch,
-            ) < old_hits);
+        && hits_at(
+            wrap_angle_pi(old_yaw - delta_yaw.signum() * 0.06),
+            old_pitch,
+        ) >= old_hits;
     let mut resolved_yaw =
-        if yaw_hits == 0 || (old_hits > 0 && yaw_hits < old_hits) || yaw_escapes_wide_obstacle {
+        if yaw_hits == 0 || (old_hits > 0 && yaw_hits < old_hits) || yaw_escapes_obstacle {
             cand_yaw
         } else if old_hits == 0 {
             let mut lo = 0.0_f32;
@@ -1168,11 +1171,12 @@ fn resolve_barrel_block_collision(
                     hi = mid;
                 }
             }
-            // Hold smoothly at the last clear angle (skip sub-milliradian micro-steps that jitter against wall faces).
-            if (delta_yaw * lo).abs() < 0.0015 {
+            // Hold smoothly at the last clear angle with a small hysteresis margin so pressing
+            // against walls or neighboring tanks never chatters back and forth.
+            if (delta_yaw * lo).abs() < 0.0025 {
                 old_yaw
             } else {
-                wrap_angle_pi(old_yaw + delta_yaw * lo * 0.92)
+                wrap_angle_pi(old_yaw + delta_yaw * lo * 0.88)
             }
         } else {
             old_yaw
@@ -1184,16 +1188,20 @@ fn resolve_barrel_block_collision(
     let pitch_hits = hits_at(resolved_yaw, cand_pitch);
     let min_p_lim = spec.turret.min_pitch_deg.to_radians();
     let max_p_lim = spec.turret.max_pitch_deg.to_radians();
-    let pitch_escapes_wide_obstacle = base_pitch_hits > 0
+    let pitch_escapes_obstacle = base_pitch_hits > 0
         && pitch_hits <= base_pitch_hits
         && delta_pitch.abs() > 1e-4
         && hits_at(
             resolved_yaw,
-            (old_pitch + delta_pitch.signum() * 0.16).clamp(min_p_lim, max_p_lim),
-        ) < base_pitch_hits;
+            (old_pitch + delta_pitch.signum() * 0.06).clamp(min_p_lim, max_p_lim),
+        ) < base_pitch_hits
+        && hits_at(
+            resolved_yaw,
+            (old_pitch - delta_pitch.signum() * 0.06).clamp(min_p_lim, max_p_lim),
+        ) >= base_pitch_hits;
     let mut resolved_pitch = if pitch_hits == 0
         || (base_pitch_hits > 0 && pitch_hits < base_pitch_hits)
-        || pitch_escapes_wide_obstacle
+        || pitch_escapes_obstacle
     {
         cand_pitch
     } else if base_pitch_hits == 0 {
@@ -1207,50 +1215,70 @@ fn resolve_barrel_block_collision(
                 hi = mid;
             }
         }
-        if (delta_pitch * lo).abs() < 0.0015 {
+        if (delta_pitch * lo).abs() < 0.0025 {
             old_pitch
         } else {
-            old_pitch + delta_pitch * lo * 0.92
+            old_pitch + delta_pitch * lo * 0.88
         }
     } else {
         old_pitch
     };
 
-    // 3) Passive wall deflection ONLY when actual chassis movement wedged the barrel into a block
-    // (never fire +/-0.05 rad nudges while parked pressing aim against a wall, which caused turret jitter).
-    let chassis_moving =
-        v.chassis.vel.length_squared() > 0.08 || v.chassis.angular_vel.length_squared() > 0.01;
-    let mut best_hits = hits_at(resolved_yaw, resolved_pitch);
-    if best_hits > 0 && can_deflect && chassis_moving {
-        let min_p = spec.turret.min_pitch_deg.to_radians();
-        let max_p = spec.turret.max_pitch_deg.to_radians();
-        let nudges: [(f32, f32); 10] = [
-            (0.05, 0.0),
-            (-0.05, 0.0),
-            (0.0, 0.05),
-            (0.10, 0.0),
-            (-0.10, 0.0),
-            (0.0, 0.10),
-            (0.16, 0.0),
-            (-0.16, 0.0),
-            (0.08, 0.06),
-            (-0.08, 0.06),
-        ];
-        let mut best_pose = (resolved_yaw, resolved_pitch);
-        for (dy, dp) in nudges {
-            let ty = wrap_angle_pi(resolved_yaw + dy);
-            let tp = (resolved_pitch + dp).clamp(min_p, max_p);
-            let h = hits_at(ty, tp);
-            if h < best_hits {
-                best_hits = h;
-                best_pose = (ty, tp);
-                if h == 0 {
-                    break;
+    // 3) Smooth minimal passive clearance ONLY when the barrel is currently intersecting geometry:
+    //   a) ALWAYS try minimal binary-search pitch-up FIRST (driving with a depressed barrel over
+    //      ground/bumps rides smoothly upward with ZERO yaw jerk!).
+    //   b) Only if pitch-up cannot clear AND the hull actually translated/yawed horizontally
+    //      (ignoring suspension pitch/roll wobble), slide yaw smoothly toward the nearest clear side.
+    let best_hits = hits_at(resolved_yaw, resolved_pitch);
+    if best_hits > 0 && can_deflect {
+        let lift_cap = (resolved_pitch + 0.24).min(max_p_lim);
+        if lift_cap > resolved_pitch + 1e-4 && hits_at(resolved_yaw, lift_cap) == 0 {
+            let mut lo = resolved_pitch;
+            let mut hi = lift_cap;
+            for _ in 0..6 {
+                let mid = 0.5 * (lo + hi);
+                if hits_at(resolved_yaw, mid) == 0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            resolved_pitch = hi;
+        } else {
+            let hull_horiz_moving = v.chassis.vel.x.hypot(v.chassis.vel.z) > 0.35
+                || v.chassis.angular_vel.y.abs() > 0.15;
+            if hull_horiz_moving {
+                let mut best_clear_dy: Option<f32> = None;
+                for dir in [-1.0_f32, 1.0_f32] {
+                    let probe_max = 0.18_f32;
+                    if hits_at(
+                        wrap_angle_pi(resolved_yaw + dir * probe_max),
+                        resolved_pitch,
+                    ) == 0
+                    {
+                        let mut lo = 0.0_f32;
+                        let mut hi = probe_max;
+                        for _ in 0..6 {
+                            let mid = 0.5 * (lo + hi);
+                            if hits_at(wrap_angle_pi(resolved_yaw + dir * mid), resolved_pitch) == 0
+                            {
+                                hi = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                        if best_clear_dy.is_none_or(|prev| hi < prev.abs()) {
+                            best_clear_dy = Some(dir * hi);
+                        }
+                    }
+                }
+                if let Some(dy) = best_clear_dy {
+                    // Cap passive yaw slide to normal traverse step so the turret never snaps/oscillates.
+                    let step = dy.clamp(-0.035, 0.035);
+                    resolved_yaw = wrap_angle_pi(resolved_yaw + step);
                 }
             }
         }
-        resolved_yaw = best_pose.0;
-        resolved_pitch = best_pose.1;
     }
 
     v.turret.yaw_rad = resolved_yaw;

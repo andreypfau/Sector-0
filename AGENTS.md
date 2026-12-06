@@ -13,6 +13,7 @@
 - **Visual aesthetic:** Strict pixel-art / voxel Minecraft aesthetic only (including semi-pixelated smoke/fire/shockwave/impact sprites). No photorealistic meshes, textures, or decals.
 - **Data-driven multi-tank design:** Extend `VehicleSpec` (`.sector0.json` + `.geo.json`) for new vehicles (T-90M, Leopard 2A7V, T-72B3, T-55AM, SPGs, MLRS) instead of hardcoding Abrams-specific IDs in simulation or client rendering.
 - **Realistic ballistics:** Never artificially inflate penetration or explosive mass values (`M829A4`, `M830A1`, `M908 HE`, etc.). Fix armor/fuze/overpressure physics rather than tweaking stats away from real-world values.
+- **Crew voice language (ALL nations):** Crew voice lines for every nation MUST be spoken in **Russian with that nation's accent** (e.g., USA = Russian with American accent, DE = Russian with German accent, RU = native Russian). Never mix raw English or German lines into `crew.*` sound events.
 
 ## Rust ↔ Java Lockstep Parity
 Keep these pairs strictly synchronized whenever changed:

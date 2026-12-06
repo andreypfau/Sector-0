@@ -5497,7 +5497,8 @@ fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
             "PlaytestDriver must be seated in Tank A driver_main before barrel sweep test"
         );
     }
-    for seq in 1..=35_u32 {
+    let mut tank_contact_yaws: Vec<f32> = Vec::new();
+    for seq in 1..=50_u32 {
         server.send_sector0(
             driver_session,
             &ClientMessage::VehicleInput(VehicleInputMsg {
@@ -5523,6 +5524,13 @@ fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
             }),
         );
         server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_a)
+            .unwrap();
+        tank_contact_yaws.push(va.turret.yaw_rad);
     }
     let (yaw_blocked_deg, barrel_blocked) = {
         let world = server.dim_world();
@@ -5536,6 +5544,80 @@ fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
     assert!(
         barrel_blocked && yaw_blocked_deg > 10.0 && yaw_blocked_deg < 80.0,
         "barrel sweeping into adjacent Abrams must physically stop against its hull/turret, yaw={yaw_blocked_deg:.1}, blocked={barrel_blocked}"
+    );
+    // After the 40 deg/s turret finishes sweeping ~52 deg to contact (~27 ticks), yaw must stay locked without jitter.
+    let tail_yaws = &tank_contact_yaws[32..];
+    let min_tank_yaw = tail_yaws.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_tank_yaw = tail_yaws.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (max_tank_yaw - min_tank_yaw) < 0.008,
+        "barrel held pressed against another tank must NOT jitter: min={min_tank_yaw:.4}, max={max_tank_yaw:.4}"
+    );
+
+    // 3b) Driving forward with barrel depressed down into ground must NOT jerk turret yaw left/right!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == vid_a {
+                v.chassis.pos = glam::DVec3::new(28.0, GROUND_SURFACE_Y as f64, 10.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -8.0);
+                v.chassis.pitch_rad = -0.08;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = -0.17;
+            }
+        }
+    }
+    let mut max_depressed_drive_yaw = 0.0_f32;
+    for seq in 55..=80_u32 {
+        let aim_down = {
+            let world = server.dim_world();
+            let va = world
+                .query::<&Vehicle>()
+                .iter(world)
+                .find(|v| v.id == vid_a)
+                .unwrap();
+            [
+                va.chassis.pos.x as f32,
+                (GROUND_SURFACE_Y as f32) - 4.0,
+                (va.chassis.pos.z - 12.0) as f32,
+            ]
+        };
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: vid_a,
+                seq,
+                throttle: 1.0,
+                steer: 0.0,
+                brake: false,
+                aim_world: aim_down,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_down,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_a)
+            .unwrap();
+        max_depressed_drive_yaw = max_depressed_drive_yaw.max(va.turret.yaw_rad.abs());
+    }
+    assert!(
+        max_depressed_drive_yaw < 0.015,
+        "driving forward with barrel lowered must lift pitch smoothly without jerking turret yaw (max |yaw|={max_depressed_drive_yaw:.4} rad)"
     );
 
     // 4) High-speed War Thunder ram: drive Tank A nose-first at 12 m/s into parked Tank B -> shoves Tank B smoothly & damages tracks!
@@ -5567,7 +5649,7 @@ fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
         }
         hp
     };
-    for seq in 40..=52_u32 {
+    for seq in 85..=97_u32 {
         server.send_sector0(
             driver_session,
             &ClientMessage::VehicleInput(VehicleInputMsg {

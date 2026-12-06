@@ -33,8 +33,9 @@ public final class HeadlightProjector {
 	private static final int CONE_SIDES = 10;
 	private static final float MAX_VOLUMETRIC_LEN_M = 24.0f;
 	private static final float NEAR_RADIUS_M = 0.11f;
-	private static final float LENS_CORE_RADIUS_M = 0.155f;
-	private static final float LENS_FWD_EPS_M = 0.02f;
+	private static final float LENS_HALF_W_M = 0.070f;
+	private static final float LENS_HALF_H_M = 0.043f;
+	private static final float LENS_FWD_EPS_M = 0.008f;
 	private static final float GROUND_EPS_M = 0.025f;
 	private static final int WARM_BEAM_RGB = 0xFFF5DF;
 	private static final int WARM_CORE_RGB = 0xFFFAEC;
@@ -150,7 +151,7 @@ public final class HeadlightProjector {
 			float oy = (float) (wy - camY);
 			float oz = (float) (wz - camZ);
 
-			emitLensCore(ox, oy, oz, worldDir, night, out);
+			emitLensCore(ox, oy, oz, worldDir, chassisRot, night, out);
 			if (lensOnly) {
 				continue;
 			}
@@ -222,46 +223,48 @@ public final class HeadlightProjector {
 	private static void emitLensCore(
 		float ox, float oy, float oz,
 		Vector3f forward,
+		Quaternionf chassisRot,
 		float night,
 		List<LightQuad> out
 	) {
-		Vector3f refUp = Math.abs(forward.y) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
-		Vector3f right = forward.cross(refUp, new Vector3f()).normalize();
-		Vector3f up = right.cross(forward, new Vector3f()).normalize();
-
-		float cx = ox + forward.x * LENS_FWD_EPS_M;
-		float cy = oy + forward.y * LENS_FWD_EPS_M;
-		float cz = oz + forward.z * LENS_FWD_EPS_M;
-		int centerColor = argb(0.45f + 0.50f * night, WARM_CORE_RGB);
-		int edgeColor = argb(0.06f + 0.24f * night, WARM_BEAM_RGB);
-
-		float[] rx = new float[8];
-		float[] ry = new float[8];
-		float[] rz = new float[8];
-		for (int i = 0; i < 8; i++) {
-			double theta = (2.0 * Math.PI * i) / 8.0;
-			float c = (float) Math.cos(theta) * LENS_CORE_RADIUS_M;
-			float s = (float) Math.sin(theta) * LENS_CORE_RADIUS_M;
-			rx[i] = cx + right.x * c + up.x * s;
-			ry[i] = cy + right.y * c + up.y * s;
-			rz[i] = cz + right.z * c + up.z * s;
+		// Align the rectangular glowing lamp pane strictly to the hull's front face (not tilted downward
+		// by beam pitch) and sized to fit cleanly inside the 2.4x1.5 u headlight glass behind brush guards.
+		Vector3f hullRight = chassisRot.transform(new Vector3f(1.0f, 0.0f, 0.0f)).normalize();
+		Vector3f hullUp = chassisRot.transform(new Vector3f(0.0f, 1.0f, 0.0f)).normalize();
+		Vector3f hullFwd = chassisRot.transform(new Vector3f(0.0f, 0.0f, -1.0f)).normalize();
+		if (hullFwd.dot(forward) < 0.0f) {
+			hullFwd.negate();
 		}
-		for (int k = 0; k < 8; k += 2) {
-			int k1 = (k + 1) & 7;
-			int k2 = (k + 2) & 7;
-			out.add(new LightQuad(
-				cx, cy, cz, centerColor,
-				rx[k], ry[k], rz[k], edgeColor,
-				rx[k1], ry[k1], rz[k1], edgeColor,
-				rx[k2], ry[k2], rz[k2], edgeColor
-			));
-			out.add(new LightQuad(
-				cx, cy, cz, centerColor,
-				rx[k2], ry[k2], rz[k2], edgeColor,
-				rx[k1], ry[k1], rz[k1], edgeColor,
-				rx[k], ry[k], rz[k], edgeColor
-			));
+
+		float cx = ox + hullFwd.x * LENS_FWD_EPS_M;
+		float cy = oy + hullFwd.y * LENS_FWD_EPS_M;
+		float cz = oz + hullFwd.z * LENS_FWD_EPS_M;
+		int coreCol = argb(0.58f + 0.38f * night, WARM_CORE_RGB);
+		int edgeCol = argb(0.28f + 0.34f * night, WARM_BEAM_RGB);
+
+		float[] sx = {-LENS_HALF_W_M, LENS_HALF_W_M, LENS_HALF_W_M, -LENS_HALF_W_M};
+		float[] sy = {-LENS_HALF_H_M, -LENS_HALF_H_M, LENS_HALF_H_M, LENS_HALF_H_M};
+		float[] px = new float[4];
+		float[] py = new float[4];
+		float[] pz = new float[4];
+		for (int i = 0; i < 4; i++) {
+			px[i] = cx + hullRight.x * sx[i] + hullUp.x * sy[i];
+			py[i] = cy + hullRight.y * sx[i] + hullUp.y * sy[i];
+			pz[i] = cz + hullRight.z * sx[i] + hullUp.z * sy[i];
 		}
+		// Inner crisp rectangular glass + subtle soft edge halo (two-sided so never culled from oblique angles).
+		out.add(new LightQuad(
+			px[0], py[0], pz[0], edgeCol,
+			px[1], py[1], pz[1], edgeCol,
+			px[2], py[2], pz[2], coreCol,
+			px[3], py[3], pz[3], coreCol
+		));
+		out.add(new LightQuad(
+			px[3], py[3], pz[3], coreCol,
+			px[2], py[2], pz[2], coreCol,
+			px[1], py[1], pz[1], edgeCol,
+			px[0], py[0], pz[0], edgeCol
+		));
 	}
 
 	private static void emitCone(

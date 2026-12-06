@@ -440,10 +440,11 @@ public final class Sector0Keybinds {
 		}
 
 		double startOffset = 0.0;
+		Vec3 turretPivot = null;
 		if (seat != null) {
 			if (!optics.firstPersonOptics()) {
 				// Start the 3rd-person block raycast strictly past the turret plane so walls/slopes behind the tank never hijack aim.
-				Vec3 turretPivot = resolveTurretPivot(worldState, assets, seat);
+				turretPivot = resolveTurretPivot(worldState, assets, seat);
 				if (turretPivot != null) {
 					double along = turretPivot.subtract(camPos).dot(dir);
 					startOffset = Math.max(0.0, along + 1.5);
@@ -459,6 +460,22 @@ public final class Sector0Keybinds {
 			new ClipContext(clipStart, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
 		);
 		Vec3 target = hit.getType() != HitResult.Type.MISS ? hit.getLocation() : end;
+		// When pitching the 3rd-person camera steeply down at the ground right in front of the hull,
+		// project the ground aim point at least 12 m horizontally ahead of the turret pivot along the camera
+		// azimuth so a driving tank never overtakes its own ground aim point and flips turret yaw.
+		if (turretPivot != null && hit.getType() != HitResult.Type.MISS) {
+			double hdx = target.x - turretPivot.x;
+			double hdz = target.z - turretPivot.z;
+			double horizDist = Math.hypot(hdx, hdz);
+			boolean closeGroundHit = target.y <= turretPivot.y - 1.0 && horizDist < 12.0;
+			if (closeGroundHit) {
+				double dirHoriz = Math.hypot(dir.x, dir.z);
+				if (dirHoriz > 0.08) {
+					double scale = 12.0 / dirHoriz;
+					target = turretPivot.add(dir.x * scale, dir.y * scale, dir.z * scale);
+				}
+			}
+		}
 		return VehicleInputController.sanitizeAimWorld(
 			new float[] {(float) target.x, (float) target.y, (float) target.z}
 		);
