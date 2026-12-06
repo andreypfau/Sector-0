@@ -9,6 +9,7 @@ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.TrackSplineSolver;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
@@ -21,6 +22,7 @@ import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.HeadlightProjector.LightQuad;
+import com.sector0.client.render.Sector0WorldRenderer.TracerSegment;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.DetachedTurretSim;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
@@ -56,6 +58,12 @@ class RenderMathTest {
 
 		assertEquals(0.5f, InterpolationMath.snapshotAlpha(1000L, 1050L, 1075L), 1e-5f);
 		assertEquals(1.0f, InterpolationMath.snapshotAlpha(1000L, 1000L, 1020L), 1e-5f);
+		assertEquals(0.4f, InterpolationMath.snapshotAlphaNs(100_000_000L, 150_000_000L, 120_000_000L), 1e-5f);
+		assertEquals(1.0f, InterpolationMath.snapshotAlphaNs(100_000_000L, 100_000_000L, 120_000_000L), 1e-5f);
+		assertEquals(-170.0f, InterpolationMath.wrapDegrees(190.0f), 1e-4f);
+		assertEquals(170.0f, InterpolationMath.wrapDegrees(-190.0f), 1e-4f);
+		float damp = InterpolationMath.expSmoothingAlpha(16.0f, 0.016f);
+		assertTrue(damp > 0.15f && damp < 0.35f, "expected 16 Hz 16ms damping alpha ~0.226, got " + damp);
 	}
 
 	@Test
@@ -116,7 +124,12 @@ class RenderMathTest {
 		assertTrue(maxY > -53.0, "expected turret to launch upward before falling, maxY=" + maxY);
 		assertTrue(rotated, "expected turret to tumble while airborne");
 		assertTrue(sim.resting(), "expected turret to come to rest within 10s");
-		assertTrue(sim.y() >= -59.6 - 1e-4, "expected 0.4m clearance above y=-60 floor, got y=" + sim.y());
+		for (double[] corner : sim.worldSamplePoints()) {
+			assertTrue(
+				corner[1] >= -60.0 - 0.02,
+				"all 8 OBB corners + 2 barrel points must stay above y=-60 floor, got y=" + corner[1]
+			);
+		}
 
 		ClientWorldState world = new ClientWorldState();
 		world.apply(new VehicleSpawn(
@@ -153,6 +166,29 @@ class RenderMathTest {
 		double initialDetachedY = vehicle.detachedTurretSim().orElseThrow().y();
 		world.tick(0.05f, flatFloor);
 		assertTrue(vehicle.detachedTurretSim().orElseThrow().y() > initialDetachedY);
+	}
+
+	@Test
+	void detachedTurretCollidesAllCornersAndBarrelAgainstVerticalWallWithoutSinking() {
+		// Floor at y < 0 plus vertical stone wall at x >= 4 (y >= 0).
+		SolidBlockQuery floorAndWall = (x, y, z) -> y < 0 || x >= 4;
+		DetachedTurretSim sim = new DetachedTurretSim(
+			1.5, 2.0, 0.0,
+			8.0f, 4.0f, 0.0f,
+			0.5f, 0.8f, -0.4f,
+			0.0f, 0.0f, 0.0f
+		);
+		for (int i = 0; i < 160; i++) {
+			sim.step(0.05f, floorAndWall);
+			if (sim.resting()) {
+				break;
+			}
+		}
+		assertTrue(sim.x() < 3.5, "turret center must bounce off wall at x=4, got x=" + sim.x());
+		for (double[] pt : sim.worldSamplePoints()) {
+			assertTrue(pt[1] >= -0.05, "sample point sank below floor: y=" + pt[1]);
+			assertTrue(pt[0] <= 4.15, "sample point penetrated deep into wall at x=4: x=" + pt[0]);
+		}
 	}
 
 	@Test
@@ -269,5 +305,179 @@ class RenderMathTest {
 		assertTrue(rt.sortOnUpload());
 		assertEquals(DefaultVertexFormat.POSITION_COLOR, rt.format());
 		assertEquals(PrimitiveTopology.QUADS, rt.primitiveTopology());
+	}
+
+	@Test
+	void tracerSegmentIsStrictlyForwardOnlyAndNeverExtendsBehindOrigin() {
+		// Frame 0 / 0.05 m from muzzle: must be skipped so streak never pierces barrel/camera.
+		TracerSegment tooClose = Sector0WorldRenderer.computeTracerSegment(
+			10.0, 2.0, 0.0,
+			10.0, 2.0, -0.05,
+			0.0f, 0.0f, -1680.0f,
+			120.0f
+		);
+		assertEquals(null, tooClose, "tracer within 0.12 m of muzzle must be skipped");
+
+		// 1.5 m traveled: effective length clamped to 1.5 m, tail sits at origin (never behind!).
+		TracerSegment shortShot = Sector0WorldRenderer.computeTracerSegment(
+			10.0, 2.0, 0.0,
+			10.0, 2.0, -1.5,
+			0.0f, 0.0f, -1680.0f,
+			120.0f
+		);
+		assertTrue(shortShot != null);
+		assertEquals(1.5f, shortShot.effectiveLenM(), 1e-4f);
+		assertEquals(0.0, shortShot.tailZ(), 1e-4, "tail must not extend behind origin z=0");
+
+		// 25 m traveled: uses full desired 12.0 m streak length ahead of origin.
+		TracerSegment longShot = Sector0WorldRenderer.computeTracerSegment(
+			10.0, 2.0, 0.0,
+			10.0, 2.0, -25.0,
+			0.0f, 0.0f, -1680.0f,
+			120.0f
+		);
+		assertTrue(longShot != null);
+		assertEquals(12.0f, longShot.effectiveLenM(), 1e-4f);
+		assertEquals(-13.0, longShot.tailZ(), 1e-4);
+		assertTrue(longShot.haloHalfWidthM() > longShot.coreHalfWidthM());
+
+		// Gravity-dropped trajectory: tail projection onto velocity direction must still be >= 0 from origin.
+		TracerSegment curved = Sector0WorldRenderer.computeTracerSegment(
+			0.0, 5.0, 0.0,
+			0.0, 4.7, -3.0,
+			0.0f, -60.0f, -800.0f,
+			12.7f
+		);
+		assertTrue(curved != null);
+		float spd = (float) Math.hypot(-60.0, -800.0);
+		double projTail = (curved.tailY() - 5.0) * (-60.0 / spd) + (curved.tailZ() - 0.0) * (-800.0 / spd);
+		assertTrue(projTail >= -1e-4, "tail projected behind origin plane: " + projTail);
+	}
+
+	@Test
+	void vehicleRigSolverTranslatesBarrelAndRcwsRearwardAlongRecoilWithoutMovingHullOrTurretShell() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+
+		Map<String, Matrix4f> rest = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), RigPose.rest());
+		RigPose recoiled = new RigPose(
+			0.0f, 0.0f, 0.0f, 0.0f,
+			new float[7], new float[7], 0.0f, 0.0f,
+			false, 5.5f, 0.6f, (float) (Math.PI / 2.0)
+		);
+		Map<String, Matrix4f> kicked = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), recoiled);
+
+		float[] muzzleGeo = assets.spec().findWeapon("m256_120mm").orElseThrow().muzzlePos();
+		Vector3f restMuzzle = rest.get("barrel").transformPosition(new Vector3f(muzzleGeo));
+		Vector3f kickMuzzle = kicked.get("barrel").transformPosition(new Vector3f(muzzleGeo));
+		assertEquals(5.5f / 16.0f, kickMuzzle.z - restMuzzle.z, 1e-4f, "barrel must recoil rearward (+Z)");
+		assertEquals(restMuzzle.x, kickMuzzle.x, 1e-4f);
+		assertEquals(restMuzzle.y, kickMuzzle.y, 1e-4f);
+
+		// Hull, turret_shell, and gun_mantlet must not shift when barrel recoils.
+		Vector3f hullRest = rest.get("hull_body").transformPosition(new Vector3f(0f, 15f, 0f));
+		Vector3f hullKick = kicked.get("hull_body").transformPosition(new Vector3f(0f, 15f, 0f));
+		assertEquals(0.0f, hullRest.distance(hullKick), 1e-5f);
+
+		Vector3f shellRest = rest.get("turret_shell").transformPosition(new Vector3f(0f, 32f, -10f));
+		Vector3f shellKick = kicked.get("turret_shell").transformPosition(new Vector3f(0f, 32f, -10f));
+		assertEquals(0.0f, shellRest.distance(shellKick), 1e-5f);
+
+		Vector3f mantletRest = rest.get("gun_mantlet").transformPosition(new Vector3f(0f, 32.8f, -28f));
+		Vector3f mantletKick = kicked.get("gun_mantlet").transformPosition(new Vector3f(0f, 32.8f, -28f));
+		assertEquals(0.0f, mantletRest.distance(mantletKick), 1e-5f);
+
+		// RCWS recoil translates rcws_gun rearward by 0.6 / 16 m.
+		float[] rcwsMuzzle = assets.spec().findWeapon("crows_m2").orElseThrow().muzzlePos();
+		Vector3f rcwsRest = rest.get("rcws_gun").transformPosition(new Vector3f(rcwsMuzzle));
+		Vector3f rcwsKick = kicked.get("rcws_gun").transformPosition(new Vector3f(rcwsMuzzle));
+		assertEquals(0.6f / 16.0f, rcwsKick.z - rcwsRest.z, 1e-4f);
+
+		// Elevated barrel recoils rearward AND downward along the pitched bore axis.
+		RigPose pitchedRest = new RigPose(0f, 0.3f, 0f, 0f, new float[7], new float[7], 0f, 0f, false, 0.0f, 0.0f);
+		RigPose pitchedKick = new RigPose(0f, 0.3f, 0f, 0f, new float[7], new float[7], 0f, 0f, false, 5.5f, 0.0f);
+		Vector3f p0 = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), pitchedRest)
+			.get("barrel").transformPosition(new Vector3f(muzzleGeo));
+		Vector3f p1 = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), pitchedKick)
+			.get("barrel").transformPosition(new Vector3f(muzzleGeo));
+		assertTrue(p1.z > p0.z + 0.25f && p1.y < p0.y - 0.08f, "elevated recoil must follow bore axis, p0=" + p0 + " p1=" + p1);
+	}
+
+	@Test
+	void firstPersonOpticCullingHidesObstructingBarrelRoofAndRcwsBonesPerRole() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+
+		// Gunner 1st-person hides turret shell, cheeks, mantlet, bustle, AND own 120mm barrel.
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "turret_shell"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "cheek_left"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "cheek_right"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "gun_mantlet"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "bustle"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "barrel"));
+
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "hull_body"));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "rcws_gun"));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "commander_sight"));
+
+		// Commander CITV 1st-person hides own sight housing, turret roof/cheeks/bustle, barrel, and RCWS roof clutter.
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "commander_sight", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "turret_shell", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "cheek_left", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "bustle", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "barrel", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_mount", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_gun", FirstPersonOpticRole.COMMANDER));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "hull_body", FirstPersonOpticRole.COMMANDER));
+
+		// RCWS 1st-person hides rcws_gun, rcws_mount, and rcws_base while preserving hull/turret/barrel.
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_gun", FirstPersonOpticRole.RCWS));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_mount", FirstPersonOpticRole.RCWS));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_base", FirstPersonOpticRole.RCWS));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "hull_body", FirstPersonOpticRole.RCWS));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "turret_shell", FirstPersonOpticRole.RCWS));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "barrel", FirstPersonOpticRole.RCWS));
+
+		// 3rd-person (NONE) culls nothing.
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "barrel", FirstPersonOpticRole.NONE));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "turret_shell", FirstPersonOpticRole.NONE));
+
+		assertTrue(
+			ThermalGlowColor.longitudinalBarrelHeat(0.6f, 0.72f) > ThermalGlowColor.longitudinalBarrelHeat(0.6f, 0.0f),
+			"barrel thermal gradient should glow hotter toward mid-bore/muzzle than at mantlet"
+		);
+	}
+
+	@Test
+	void chaoticLowerTankDirtWeatheringBlendsLowerGeometryUnevenlyAndLeavesTurretClean() {
+		int baseWhite = 0xFFFFFFFF;
+		int mudRgb = 0x4E3824;
+		int sandRgb = 0xC9B07A;
+
+		// Negligible dirt level returns base tint unchanged.
+		assertEquals(baseWhite, Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.01f, mudRgb, 10f, 6f, 10f, 42));
+
+		// High turret geometry (geoMidY >= 24) stays completely clean even at full dirtLevel=1.0.
+		assertEquals(baseWhite, Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 1.0f, mudRgb, 10f, 32f, -10f, 42));
+		assertEquals(baseWhite, Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 1.0f, mudRgb, 10f, 24f, 0f, 42));
+
+		// Lower track/hull geometry blends noticeably toward mud tint; lower Y gets heavier grime than upper fender.
+		int lowTrack = Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.90f, mudRgb, 20f, 4f, 10f, 42);
+		int upperFender = Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.90f, mudRgb, 20f, 20f, 10f, 42);
+		assertTrue(((lowTrack >>> 16) & 0xFF) < 220, "lower track must darken toward mud tint, argb=0x" + Integer.toHexString(lowTrack));
+		assertTrue(((lowTrack >>> 16) & 0xFF) < ((upperFender >>> 16) & 0xFF),
+			"lower track must be dirtier than upper fender");
+		assertEquals(0xFF, (lowTrack >>> 24) & 0xFF, "alpha channel must remain untouched");
+
+		// Sand tint produces warm pale-tan weathering rather than dark mud.
+		int sandTrack = Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.90f, sandRgb, 20f, 4f, 10f, 42);
+		assertTrue(((sandTrack >>> 16) & 0xFF) > ((lowTrack >>> 16) & 0xFF), "sand grime must stay brighter than dark mud");
+
+		// Chaotic spatial hash varies across neighboring lower hull patches.
+		java.util.Set<Integer> distinctTints = new java.util.HashSet<>();
+		for (int i = 0; i < 16; i++) {
+			distinctTints.add(Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.85f, mudRgb, i * 6.0f, 8.0f, i * 5.0f, 7));
+		}
+		assertTrue(distinctTints.size() >= 4, "chaotic lower-tank dirt must produce varied patches, got " + distinctTints.size());
 	}
 }

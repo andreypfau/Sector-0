@@ -14,11 +14,17 @@ import com.sector0.client.protocol.Sector0Messages.LrfPing;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.SeatAction;
 import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
@@ -45,6 +51,8 @@ import java.util.Optional;
  * Big-endian binary codec for {@code sector0:v1}, matching {@code crates/sector0_protocol/src/codec.rs}.
  */
 public final class Sector0Codec {
+	public static final int MAX_SEAT_OCCUPANTS = 16;
+	public static final int MAX_RAGDOLL_NPCS = Sector0Limits.MAX_RAGDOLL_NPCS;
 	private static final int MEDICAL_ZONES_COUNT = 7;
 
 	private Sector0Codec() {
@@ -217,6 +225,22 @@ public final class Sector0Codec {
 				w.writeOpt(m.destroyedZone(), (writer, z) -> writer.writeU8(z.wireTag()));
 				w.writeBool(m.spawnBloodPool());
 			}
+			case SeatOccupancy m -> {
+				w.writeU8(0x0C);
+				w.writeU32(m.vehicleId());
+				w.writeList("occupants", m.occupants(), MAX_SEAT_OCCUPANTS, (writer, entry) -> {
+					writer.writeStr("seat_id", entry.seatId());
+					writer.writeU32(entry.playerEntityId());
+				});
+			}
+			case RagdollNpcBatch m -> {
+				w.writeU8(0x0D);
+				encodeRagdollNpcBatch(w, m);
+			}
+			case RagdollNpcDespawn m -> {
+				w.writeU8(0x0E);
+				w.writeU32(m.npcId());
+			}
 		}
 		return w.finish();
 	}
@@ -292,6 +316,15 @@ public final class Sector0Codec {
 				r.readOpt("destroyed_zone", reader -> BodyZone.fromWire(reader.readU8())),
 				r.readBool("spawn_blood_pool")
 			);
+			case 0x0C -> new SeatOccupancy(
+				r.readU32(),
+				r.readList("occupants", MAX_SEAT_OCCUPANTS, reader -> new SeatOccupantEntry(
+					reader.readStr("seat_id"),
+					reader.readU32()
+				))
+			);
+			case 0x0D -> decodeRagdollNpcBatch(r);
+			case 0x0E -> new RagdollNpcDespawn(r.readU32());
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -473,6 +506,63 @@ public final class Sector0Codec {
 			));
 		}
 		return new MedicalState(entityId, lifeState, bleedoutS, movementSpeedMult, aimSwayMult, zones);
+	}
+
+	private static void encodeRagdollNpcBatch(Writer w, RagdollNpcBatch m) throws Sector0ProtocolException {
+		List<RagdollNpcEntry> npcs = m.npcs();
+		if (npcs.size() > MAX_RAGDOLL_NPCS) {
+			throw new Sector0ProtocolException(
+				"limit exceeded for npcs: " + npcs.size() + " > " + MAX_RAGDOLL_NPCS
+			);
+		}
+		w.writeU8(npcs.size());
+		for (RagdollNpcEntry e : npcs) {
+			w.writeU32(e.npcId());
+			w.writeVec3d("pos", e.pos());
+			w.writeVec3f("vel", e.vel());
+			w.writeF32("yaw_rad", e.yawRad());
+			w.writeU8(e.posture().wireTag());
+			w.writeF32("lean_dir_rad", e.leanDirRad());
+			w.writeF32("anim_progress", validateUnitProgress(e.animProgress()));
+			w.writeU8Checked("destroyed_zones_mask", e.destroyedZonesMask());
+			w.writeVec3f("impulse", e.impulse());
+			w.writeU16Checked("event_seq", e.eventSeq());
+		}
+	}
+
+	private static RagdollNpcBatch decodeRagdollNpcBatch(Reader r) throws Sector0ProtocolException {
+		int count = r.readU8();
+		if (count > MAX_RAGDOLL_NPCS) {
+			throw new Sector0ProtocolException(
+				"limit exceeded for npcs: " + count + " > " + MAX_RAGDOLL_NPCS
+			);
+		}
+		List<RagdollNpcEntry> npcs = new ArrayList<>(count);
+		for (int i = 0; i < count; i++) {
+			npcs.add(new RagdollNpcEntry(
+				r.readU32(),
+				r.readVec3d("pos"),
+				r.readVec3f("vel"),
+				r.readF32("yaw_rad"),
+				NpcPosture.fromWire(r.readU8()),
+				r.readF32("lean_dir_rad"),
+				validateUnitProgress(r.readF32("anim_progress")),
+				r.readU8(),
+				r.readVec3f("impulse"),
+				r.readU16()
+			));
+		}
+		return new RagdollNpcBatch(npcs);
+	}
+
+	private static float validateUnitProgress(float v) throws Sector0ProtocolException {
+		if (!Float.isFinite(v)) {
+			throw new Sector0ProtocolException("non-finite float in anim_progress");
+		}
+		if (v < 0.0f || v > 1.0f) {
+			throw new Sector0ProtocolException("out of range anim_progress: " + v);
+		}
+		return v;
 	}
 
 	@FunctionalInterface

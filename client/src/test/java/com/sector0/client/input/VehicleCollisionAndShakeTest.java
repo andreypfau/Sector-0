@@ -1,0 +1,406 @@
+package com.sector0.client.input;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.sector0.client.input.CameraShakeController.ShakeOffset;
+import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
+import com.sector0.client.render.Sector0WorldRenderer;
+import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
+import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.VehicleClientEntity;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import org.junit.jupiter.api.Test;
+
+class VehicleCollisionAndShakeTest {
+	private static final long FRAME_NS = 10_000_000_000L;
+
+	private static ClientWorldState worldWithAbrams(double x, double y, double z, float yawRad) {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(
+			new VehicleSpawn(7, "m1a2_sepv3_abrams", new double[] {x, y, z}, yawRad, 0f, 0f, 0f, 0f, 0f, 0f),
+			10_000L,
+			FRAME_NS
+		);
+		return world;
+	}
+
+	@Test
+	void rayObbBoardingEnforcesSurfaceReachFacingDirectionAndOcclusion() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = worldWithAbrams(0.0, 64.0, 0.0, 0.0f);
+		VehicleClientEntity abrams = world.vehicle(7).orElseThrow();
+		VehicleAssets va = assets.get("m1a2_sepv3_abrams");
+
+		// Side hull is at x = +/- 1.80 m. Standing at x = 4.2 m is 2.4 m from hull surface (<= 3.5 m).
+		OptionalDouble hit = VehicleCollisionHelper.rayIntersectVehicleObb(
+			4.2, 65.6, 0.0,
+			-1.0, 0.0, 0.0,
+			abrams, va, FRAME_NS, VehicleCollisionHelper.ENTER_SURFACE_REACH_M
+		);
+		assertTrue(hit.isPresent(), "expected ray-OBB hit at 2.4m from hull flank");
+		assertTrue(hit.getAsDouble() < 3.0);
+
+		// Standing at x = 6.0 m is 4.2 m from hull surface (> 3.5 m) -> rejected.
+		assertTrue(
+			VehicleCollisionHelper.rayIntersectVehicleObb(
+				6.0, 65.6, 0.0, -1.0, 0.0, 0.0,
+				abrams, va, FRAME_NS, VehicleCollisionHelper.ENTER_SURFACE_REACH_M
+			).isEmpty(),
+			"must reject boarding beyond 3.5 m OBB surface distance"
+		);
+
+		// Standing 2.0 m from flank but looking away (+X) -> rejected.
+		assertTrue(
+			VehicleCollisionHelper.rayIntersectVehicleObb(
+				3.8, 65.6, 0.0, 1.0, 0.0, 0.0,
+				abrams, va, FRAME_NS, VehicleCollisionHelper.ENTER_SURFACE_REACH_M
+			).isEmpty(),
+			"must reject boarding when looking away from vehicle"
+		);
+
+		// Standing 0.5 m from flank (inside +0.5 m inflate margin) looking 180 deg away (+X) -> strictly rejected.
+		assertTrue(
+			VehicleCollisionHelper.rayIntersectVehicleObb(
+				2.3, 65.6, 0.0, 1.0, 0.0, 0.0,
+				abrams, va, FRAME_NS, VehicleCollisionHelper.ENTER_SURFACE_REACH_M
+			).isEmpty(),
+			"must reject ultra-close back-turned boarding at 0.5 m"
+		);
+
+		// Occluded by wall -> findLookTargetVehicle returns empty.
+		Optional<VehicleClientEntity> blocked = VehicleCollisionHelper.findLookTargetVehicle(
+			4.2, 65.6, 0.0, -1.0, 0.0, 0.0,
+			world, assets, FRAME_NS, hitDist -> true
+		);
+		assertTrue(blocked.isEmpty(), "wall-occluded vehicle must not be enterable");
+
+		// Unoccluded -> returns vehicle 7.
+		Optional<VehicleClientEntity> clear = VehicleCollisionHelper.findLookTargetVehicle(
+			4.2, 65.6, 0.0, -1.0, 0.0, 0.0,
+			world, assets, FRAME_NS, hitDist -> false
+		);
+		assertEquals(7, clear.orElseThrow().vehicleId());
+	}
+
+	@Test
+	void cameraAntiClippingDetectsInteriorAndKeepsOpticPositionsClear() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = worldWithAbrams(0.0, 64.0, 0.0, 0.4f);
+		VehicleClientEntity abrams = world.vehicle(7).orElseThrow();
+		VehicleAssets va = assets.get("m1a2_sepv3_abrams");
+		InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(abrams, va, FRAME_NS);
+
+		// Center of hull and center of turret must be flagged as inside vehicle.
+		assertTrue(VehicleCollisionHelper.isPointInsideVehicle(0.0, 64.9, 0.0, pose, va.spec(), false, 0.25f));
+		assertTrue(VehicleCollisionHelper.isPointInsideVehicle(0.0, 66.0, 0.2, pose, va.spec(), false, 0.25f));
+
+		// Pushing a clipped turret-interior camera out must leave it strictly outside the vehicle OBB.
+		double[] pushed = VehicleCollisionHelper.pushPointOutsideVehicle(0.0, 66.0, 0.2, pose, va.spec(), false, 0.25f);
+		assertFalse(
+			VehicleCollisionHelper.isPointInsideVehicle(pushed[0], pushed[1], pushed[2], pose, va.spec(), false, 0.20f),
+			"pushed camera must be outside inflated vehicle OBB"
+		);
+		assertTrue(pushed[1] > 66.5, "turret pushout should lift cleanly above turret roof, got y=" + pushed[1]);
+
+		// All 3 updated Abrams 1st-person optics must sit outside uninflated hull + armor plates.
+		for (OpticDef optic : va.spec().optics()) {
+			double[] p = pose.toWorldPoint(optic.parentBone(), optic.pos(), 2.2f);
+			assertFalse(
+				VehicleCollisionHelper.isPointInsideVehicle(p[0], p[1], p[2], pose, va.spec(), false, 0.0f),
+				"optic " + optic.id() + " must sit clear of hull and armor plates, pos=" + p[0] + "," + p[1] + "," + p[2]
+			);
+		}
+	}
+
+	@Test
+	void playerCollisionBlocksTankSidesAndSupportsWalkingOnHullAndTurretRoof() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = worldWithAbrams(0.0, 64.0, 0.0, 0.0f);
+
+		// 1. Walking into the tank side (x = 1.80 m) from x = 2.20 m with player half-width 0.30 m is blocked cleanly.
+		double[] sideMove = VehicleCollisionHelper.resolvePlayerMovement(
+			1.90, 64.0, -0.30,
+			2.50, 65.8, 0.30,
+			-0.40, 0.0, 0.0,
+			0.6f, true, world, assets, FRAME_NS
+		);
+		assertTrue(sideMove[0] > -0.15, "player must not walk through hull flank, dx=" + sideMove[0]);
+
+		// 2. Falling onto the rear engine deck (top ~65.70 m) stops on deck instead of falling through hull.
+		double[] deckLand = VehicleCollisionHelper.resolvePlayerMovement(
+			-0.30, 65.75, 2.70,
+			0.30, 67.55, 3.30,
+			0.0, -0.25, 0.0,
+			0.6f, false, world, assets, FRAME_NS
+		);
+		assertTrue(deckLand[1] > -0.10, "expected player feet to land on engine deck, dy=" + deckLand[1]);
+
+		// 3. Falling onto the turret roof (top ~66.46 m) stops solidly on turret roof.
+		double[] roofLand = VehicleCollisionHelper.resolvePlayerMovement(
+			-0.30, 66.52, -0.30,
+			0.30, 68.32, 0.30,
+			0.0, -0.25, 0.0,
+			0.6f, false, world, assets, FRAME_NS
+		);
+		assertTrue(roofLand[1] > -0.10, "expected player feet to land on turret roof, dy=" + roofLand[1]);
+
+		// 4. Walking from front glacis (y=65.18, ahead of turret cheeks) onto mid-hull (y=65.45, step 0.27 <= 0.6) steps up cleanly.
+		double[] stepUp = VehicleCollisionHelper.resolvePlayerMovement(
+			-0.30, 65.18, -3.10,
+			0.30, 66.98, -2.50,
+			0.0, 0.0, 0.30,
+			0.6f, true, world, assets, FRAME_NS
+		);
+		assertTrue(stepUp[1] > 0.20, "expected smooth step-up from glacis onto mid-hull, dy=" + stepUp[1]);
+		assertTrue(stepUp[2] > 0.20, "expected forward progress while stepping up, dz=" + stepUp[2]);
+
+		// 5. Survival single-jump (peak ~1.25 m) onto 0.95 m lower fender/track ledge from side ahead of turret, then step-up onto hull.
+		double[] fenderLand = VehicleCollisionHelper.resolvePlayerMovement(
+			1.66, 65.05, -2.95,
+			2.26, 66.85, -2.35,
+			0.0, -0.25, 0.0,
+			0.6f, false, world, assets, FRAME_NS
+		);
+		assertTrue(fenderLand[1] > -0.15, "survival jump should land on ~0.95 m fender ledge (y=64.95), dy=" + fenderLand[1]);
+
+		double[] stepFromFender = VehicleCollisionHelper.resolvePlayerMovement(
+			1.66, 64.95, -2.95,
+			2.26, 66.75, -2.35,
+			-0.35, 0.0, 0.0,
+			0.6f, true, world, assets, FRAME_NS
+		);
+		assertTrue(stepFromFender[1] > 0.45, "player on 0.95 m fender ledge should auto-step onto 1.45 m mid-hull, dy=" + stepFromFender[1]);
+		assertTrue(stepFromFender[0] < -0.25, "player should advance inward onto hull while stepping up, dx=" + stepFromFender[0]);
+
+		// 6. Rotated tank (yaw = 45 deg) still solidly blocks horizontal penetration.
+		ClientWorldState rotatedWorld = worldWithAbrams(0.0, 64.0, 0.0, (float) (Math.PI / 4.0));
+		double[] rotPush = VehicleCollisionHelper.resolvePlayerMovement(
+			-0.30, 64.0, -0.30,
+			0.30, 65.8, 0.30,
+			0.0, 0.0, 0.0,
+			0.6f, true, rotatedWorld, assets, FRAME_NS
+		);
+		assertTrue(Math.hypot(rotPush[0], rotPush[2]) > 0.05, "stationary player overlapped by rotated hull must be pushed out");
+		assertTrue(Math.hypot(rotPush[0], rotPush[2]) <= 0.56, "pushout must stay bounded per tick");
+	}
+
+	@Test
+	void springArmBoxCastPreventsSolidWallClippingAtObliquePitchAndOccludesNameTagsBehindTank() {
+		// Vertical brick wall occupies z <= -15.0 (blocks at z=-16, face at z=-15.0).
+		// Orbit pivot sits at (15.5, -56.5, -13.5), looking at yaw=0, pitch=-20 deg (backDir goes toward -Z and -Y).
+		double pitchRad = Math.toRadians(-20.0);
+		double backX = 0.0;
+		double backY = Math.sin(pitchRad); // -0.342
+		double backZ = -Math.cos(pitchRad); // -0.940
+		double wallFaceZ = -15.0;
+
+		float safeDist = VehicleCollisionHelper.computeSafeSpringArmDistance(
+			15.5, -56.5, -13.5,
+			backX, backY, backZ,
+			8.5f,
+			VehicleCollisionHelper.CAMERA_BOX_MARGIN_M,
+			VehicleCollisionHelper.CAMERA_WALL_PULLBACK_M,
+			(sx, sy, sz, ex, ey, ez) -> {
+				if (sz <= wallFaceZ) {
+					return 0.0;
+				}
+				if (ez < wallFaceZ) {
+					double frac = (wallFaceZ - sz) / (ez - sz);
+					return frac * Math.sqrt((ex - sx) * (ex - sx) + (ey - sy) * (ey - sy) + (ez - sz) * (ez - sz));
+				}
+				return Double.NaN;
+			}
+		);
+		double camZ = -13.5 + backZ * safeDist;
+		assertTrue(
+			camZ >= wallFaceZ + 0.22,
+			"padded spring-arm must keep camera eye >= 0.22 m clear of brick wall at z=-15, got camZ=" + camZ
+		);
+
+		// Nametag occlusion behind 65-ton Abrams hull.
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = worldWithAbrams(0.0, 64.0, 0.0, 0.0f);
+		// Camera at z = +8, target player standing behind tank at z = -8 (head y = 65.9) -> occluded by hull/turret!
+		assertTrue(
+			VehicleCollisionHelper.isSegmentOccludedByVehicle(
+				0.0, 65.5, 8.0,
+				0.0, 65.9, -8.0,
+				world, assets, FRAME_NS
+			),
+			"nametag behind solid Abrams hull must be occluded"
+		);
+		// Target player standing beside the tank in clear view -> NOT occluded!
+		assertFalse(
+			VehicleCollisionHelper.isSegmentOccludedByVehicle(
+				0.0, 65.5, 8.0,
+				6.0, 65.9, 0.0,
+				world, assets, FRAME_NS
+			),
+			"nametag in open line of sight must remain visible"
+		);
+		// Target player standing on top of the turret roof (head y = 68.4) -> NOT occluded!
+		assertFalse(
+			VehicleCollisionHelper.isSegmentOccludedByVehicle(
+				0.0, 66.5, 8.0,
+				0.0, 68.4, 0.0,
+				world, assets, FRAME_NS
+			),
+			"nametag above turret roof must remain visible"
+		);
+	}
+
+	@Test
+	void cameraShakeRespondsToCannonFireHitsExplosionsAndDecaysCleanly() {
+		CameraShakeController shake = new CameraShakeController();
+		assertEquals(ShakeOffset.ZERO, shake.sample(0.016f));
+
+		// Gunner sight 120mm fire kicks nose upward (negative pitch) and creates stronger trauma than 3rd-person.
+		shake.onOwnCannonFire(120.0f, true);
+		float gunnerTrauma = shake.trauma();
+		ShakeOffset firstFrame = shake.sample(0.016f);
+		assertTrue(firstFrame.pitchDeg() < -0.5f, "expected upward pitch kick on 120mm shot, got " + firstFrame.pitchDeg());
+
+		shake.reset();
+		assertEquals(0.0f, shake.trauma(), 1e-6f);
+		shake.onOwnCannonFire(120.0f, false);
+		assertTrue(gunnerTrauma > shake.trauma(), "gunner sight recoil shake should be stronger than 3rd-person");
+
+		// Decays to zero after ~1s.
+		for (int i = 0; i < 80; i++) {
+			shake.sample(0.02f);
+		}
+		assertEquals(ShakeOffset.ZERO, shake.sample(0.02f));
+
+		// Penetration hit causes stronger trauma than ricochet.
+		shake.onOwnVehicleHit(ImpactKind.RICOCHET);
+		float ricochetTrauma = shake.trauma();
+		shake.reset();
+		shake.onOwnVehicleHit(ImpactKind.PENETRATION);
+		assertTrue(shake.trauma() > ricochetTrauma);
+
+		// Nearby explosion attenuates with distance and ignores >= 48 m.
+		shake.reset();
+		shake.onNearbyExplosion(60.0, 1.0f);
+		assertEquals(0.0f, shake.trauma(), 1e-6f);
+		shake.onNearbyExplosion(10.0, 0.8f);
+		assertTrue(shake.trauma() > 0.4f);
+
+		// Hard bump ignores small deltas <= 2.2 m/s and triggers above.
+		shake.reset();
+		shake.onHardBump(1.5f);
+		assertEquals(0.0f, shake.trauma(), 1e-6f);
+		shake.onHardBump(4.5f);
+		assertTrue(shake.trauma() > 0.15f);
+	}
+
+	@Test
+	void walkingIntoTurretFromMidHullDeckProducesZeroVerticalBounce() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = worldWithAbrams(0.0, 64.0, 0.0, 0.0f);
+
+		// 1. Standing on mid-hull deck (y = 65.45) beside right turret cheek and walking straight into it for 20 ticks.
+		var va = assets.get("m1a2_sepv3_abrams");
+		var veh = world.vehicles().iterator().next();
+		var pose = com.sector0.client.render.Sector0WorldRenderer.interpolatePoseNs(veh, va, FRAME_NS);
+		var turretObb = VehicleCollisionHelper.buildTurretEnvelopeObb(pose, va.spec(), false).orElseThrow();
+		double turretMaxX = turretObb.cx() + turretObb.hx();
+
+		double cx = turretMaxX + 0.32;
+		double minY = 65.45;
+		double cz = 0.0;
+		for (int tick = 0; tick < 20; tick++) {
+			double[] move = VehicleCollisionHelper.resolvePlayerMovement(
+				cx - 0.30, minY, cz - 0.30,
+				cx + 0.30, minY + 1.80, cz + 0.30,
+				-0.15, -0.0784, 0.0,
+				0.6f, true, world, assets, FRAME_NS
+			);
+			assertTrue(Math.abs(move[1]) < 1e-4, "expected zero vertical bounce at tick " + tick + ", dy=" + move[1]);
+			cx += move[0];
+			minY += move[1];
+			cz += move[2];
+			assertTrue(cx - 0.30 >= turretMaxX - 0.005, "player must not penetrate turret cheek at tick " + tick + ", minX=" + (cx - 0.30) + " turretMaxX=" + turretMaxX);
+		}
+		assertEquals(65.45, minY, 1e-4);
+
+		// 2. Walking forward along turret cheek starting near rear-deck seam (z = 1.85) while pressing into turret: zero seam bounce.
+		cx = turretMaxX + 0.32;
+		minY = 65.45;
+		cz = 1.85;
+		for (int tick = 0; tick < 20; tick++) {
+			double[] move = VehicleCollisionHelper.resolvePlayerMovement(
+				cx - 0.30, minY, cz - 0.30,
+				cx + 0.30, minY + 1.80, cz + 0.30,
+				-0.10, -0.0784, -0.08,
+				0.6f, true, world, assets, FRAME_NS
+			);
+			assertTrue(Math.abs(move[1]) < 1e-4, "expected zero vertical seam bounce at tick " + tick + ", dy=" + move[1]);
+			cx += move[0];
+			minY += move[1];
+			cz += move[2];
+			assertTrue(cx - 0.30 >= turretMaxX - 0.005, "player must slide cleanly outside turret cheek at tick " + tick + ", minX=" + (cx - 0.30));
+		}
+		assertEquals(65.45, minY, 1e-4);
+		assertTrue(cz < 0.5, "player should slide smoothly forward along the turret side, final z=" + cz);
+	}
+
+	@Test
+	void coaxMgFireAndBulletImpactsStaySubtleWithoutExplosionShake() {
+		CameraShakeController shake = new CameraShakeController();
+
+		// Continuous 7.62mm Coax MG burst stays subtle (trauma <= 0.09, zero pitch kick).
+		for (int i = 0; i < 40; i++) {
+			shake.onOwnCannonFire(7.62f, true);
+		}
+		assertTrue(shake.trauma() <= 0.09f + 1e-6f, "7.62mm coax trauma must stay subtle, got " + shake.trauma());
+		ShakeOffset coaxOffset = shake.sample(0.016f);
+		assertTrue(Math.abs(coaxOffset.pitchDeg()) < 0.05f, "7.62mm coax must not pitch-kick camera, got " + coaxOffset.pitchDeg());
+
+		// Continuous 12.7mm CROWS burst also stays subtle (trauma <= 0.09).
+		shake.reset();
+		for (int i = 0; i < 40; i++) {
+			shake.onOwnCannonFire(12.7f, true);
+		}
+		assertTrue(shake.trauma() <= 0.09f + 1e-6f, "12.7mm CROWS trauma must stay <= 0.09, got " + shake.trauma());
+
+		// Nearby bullet hits (NON_PENETRATION / RICOCHET / PENETRATION) must NEVER trigger explosion shake.
+		shake.reset();
+		shake.onNearbyImpact(8.0, ImpactKind.NON_PENETRATION);
+		shake.onNearbyImpact(8.0, ImpactKind.RICOCHET);
+		shake.onNearbyImpact(8.0, ImpactKind.PENETRATION);
+		assertEquals(0.0f, shake.trauma(), 1e-6f, "bullet impacts must not trigger nearby explosion shake");
+
+		// Explosive impacts (TERRAIN_BLAST / BLOWOUT / TURRET_TOSS) still trigger nearby blast shake.
+		shake.onNearbyImpact(10.0, ImpactKind.TERRAIN_BLAST);
+		assertTrue(shake.trauma() > 0.30f, "terrain blast should still shake nearby vehicles, got " + shake.trauma());
+
+		// Inertial camera tilt: forward accel tilts back (-pitch), sudden braking nods forward (+pitch),
+		// lateral acceleration rolls gently, and hard landing dips downward then settles back to zero.
+		shake.reset();
+		shake.updateVehicleMotion(6.0f, 4.0f, 0.0f, 0.0f, false);
+		ShakeOffset accelFrame = shake.sample(0.05f);
+		assertTrue(accelFrame.pitchDeg() < -0.1f, "forward accel should tilt camera gently up (-pitch), got " + accelFrame.pitchDeg());
+		assertTrue(accelFrame.rollDeg() > 0.05f, "rightward lateral accel should roll camera gently, got " + accelFrame.rollDeg());
+
+		shake.reset();
+		shake.updateVehicleMotion(-8.0f, 0.0f, 0.0f, 0.0f, false);
+		ShakeOffset brakeFrame = shake.sample(0.05f);
+		assertTrue(brakeFrame.pitchDeg() > 0.15f, "hard braking should nod camera forward (+pitch), got " + brakeFrame.pitchDeg());
+
+		shake.reset();
+		shake.updateVehicleMotion(0.0f, 0.0f, 0.0f, 5.0f, false);
+		ShakeOffset landFrame = shake.sample(0.04f);
+		assertTrue(landFrame.pitchDeg() > 0.20f, "landing compression should dip camera downward (+pitch), got " + landFrame.pitchDeg());
+		for (int i = 0; i < 80; i++) {
+			shake.sample(0.05f);
+		}
+		assertEquals(ShakeOffset.ZERO, shake.sample(0.05f), "inertial tilt must damp back to exact zero at rest");
+	}
+}

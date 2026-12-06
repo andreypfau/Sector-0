@@ -31,11 +31,16 @@ public final class HeadlightProjector {
 	}
 
 	private static final int CONE_SIDES = 8;
-	private static final float MAX_VOLUMETRIC_LEN_M = 20.0f;
-	private static final float NEAR_RADIUS_M = 0.09f;
+	private static final float MAX_VOLUMETRIC_LEN_M = 24.0f;
+	private static final float NEAR_RADIUS_M = 0.11f;
+	private static final float LENS_CORE_RADIUS_M = 0.165f;
+	private static final float LENS_FWD_EPS_M = 0.02f;
 	private static final float GROUND_EPS_M = 0.025f;
-	private static final int CONE_OUTER_NEAR = 0x60FFF2CF;
-	private static final int CONE_INNER_NEAR = 0x30FFF2CF;
+	private static final int LENS_CENTER_COLOR = 0xFFFFFFF2;
+	private static final int LENS_EDGE_COLOR = 0xA0FFE8B0;
+	private static final int CONE_OUTER_NEAR = 0x94FFF4D6;
+	private static final int CONE_INNER_NEAR = 0x5CFFF4D6;
+	private static final int CONE_CORE_NEAR = 0x86FFFBE8;
 	private static final int CONE_FAR_CLEAR = 0x00FFE8B8;
 	private static final int POOL_EDGE_CLEAR = 0x00FFE7B5;
 
@@ -63,7 +68,7 @@ public final class HeadlightProjector {
 			return List.of();
 		}
 
-		List<LightQuad> out = new ArrayList<>(headlights.size() * (CONE_SIDES * 2 + 4));
+		List<LightQuad> out = new ArrayList<>(headlights.size() * (CONE_SIDES * 3 + 12));
 		Vector3f localOrigin = new Vector3f();
 		Vector3f localDir = new Vector3f();
 		Vector3f worldOffset = new Vector3f();
@@ -103,12 +108,56 @@ public final class HeadlightProjector {
 			float oy = (float) (wy - camY);
 			float oz = (float) (wz - camZ);
 
+			emitLensCore(ox, oy, oz, worldDir, out);
 			emitCone(ox, oy, oz, worldDir, halfRad, Math.min(rangeM, Math.min(hitDist, MAX_VOLUMETRIC_LEN_M)), out);
 			if (hit != null) {
 				emitGroundPool(hit, rangeM, halfRad, camX, camY, camZ, terrain, out);
 			}
 		}
 		return out;
+	}
+
+	private static void emitLensCore(
+		float ox, float oy, float oz,
+		Vector3f forward,
+		List<LightQuad> out
+	) {
+		Vector3f refUp = Math.abs(forward.y) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f right = forward.cross(refUp, new Vector3f()).normalize();
+		Vector3f up = right.cross(forward, new Vector3f()).normalize();
+
+		float cx = ox + forward.x * LENS_FWD_EPS_M;
+		float cy = oy + forward.y * LENS_FWD_EPS_M;
+		float cz = oz + forward.z * LENS_FWD_EPS_M;
+
+		float[] rx = new float[8];
+		float[] ry = new float[8];
+		float[] rz = new float[8];
+		for (int i = 0; i < 8; i++) {
+			double theta = (2.0 * Math.PI * i) / 8.0;
+			float c = (float) Math.cos(theta) * LENS_CORE_RADIUS_M;
+			float s = (float) Math.sin(theta) * LENS_CORE_RADIUS_M;
+			rx[i] = cx + right.x * c + up.x * s;
+			ry[i] = cy + right.y * c + up.y * s;
+			rz[i] = cz + right.z * c + up.z * s;
+		}
+		// Front-facing octagonal glowing lens disc (both windings so bright from any forward angle).
+		for (int k = 0; k < 8; k += 2) {
+			int k1 = (k + 1) & 7;
+			int k2 = (k + 2) & 7;
+			out.add(new LightQuad(
+				cx, cy, cz, LENS_CENTER_COLOR,
+				rx[k], ry[k], rz[k], LENS_EDGE_COLOR,
+				rx[k1], ry[k1], rz[k1], LENS_EDGE_COLOR,
+				rx[k2], ry[k2], rz[k2], LENS_EDGE_COLOR
+			));
+			out.add(new LightQuad(
+				cx, cy, cz, LENS_CENTER_COLOR,
+				rx[k2], ry[k2], rz[k2], LENS_EDGE_COLOR,
+				rx[k1], ry[k1], rz[k1], LENS_EDGE_COLOR,
+				rx[k], ry[k], rz[k], LENS_EDGE_COLOR
+			));
+		}
 	}
 
 	private static void emitCone(
@@ -170,6 +219,42 @@ public final class HeadlightProjector {
 				nx[i], ny[i], nz[i], CONE_INNER_NEAR
 			));
 		}
+
+		// Richer narrow inner hot beam core extending 62% of cone length.
+		float coreLen = coneLen * 0.62f;
+		float coreFarRadius = NEAR_RADIUS_M * 0.72f + coreLen * (float) Math.tan(halfRad) * 0.24f;
+		float cfx = ox + forward.x * coreLen;
+		float cfy = oy + forward.y * coreLen;
+		float cfz = oz + forward.z * coreLen;
+		float[] cnx = new float[CONE_SIDES];
+		float[] cny = new float[CONE_SIDES];
+		float[] cnz = new float[CONE_SIDES];
+		float[] cpx = new float[CONE_SIDES];
+		float[] cpy = new float[CONE_SIDES];
+		float[] cpz = new float[CONE_SIDES];
+		for (int i = 0; i < CONE_SIDES; i++) {
+			double theta = (2.0 * Math.PI * i) / CONE_SIDES;
+			float c = (float) Math.cos(theta);
+			float s = (float) Math.sin(theta);
+			float rx = right.x * c + up.x * s;
+			float ry = right.y * c + up.y * s;
+			float rz = right.z * c + up.z * s;
+			cnx[i] = ox + rx * (NEAR_RADIUS_M * 0.65f);
+			cny[i] = oy + ry * (NEAR_RADIUS_M * 0.65f);
+			cnz[i] = oz + rz * (NEAR_RADIUS_M * 0.65f);
+			cpx[i] = cfx + rx * coreFarRadius;
+			cpy[i] = cfy + ry * coreFarRadius;
+			cpz[i] = cfz + rz * coreFarRadius;
+		}
+		for (int i = 0; i < CONE_SIDES; i++) {
+			int next = (i + 1) % CONE_SIDES;
+			out.add(new LightQuad(
+				cnx[i], cny[i], cnz[i], CONE_CORE_NEAR,
+				cpx[i], cpy[i], cpz[i], CONE_FAR_CLEAR,
+				cpx[next], cpy[next], cpz[next], CONE_FAR_CLEAR,
+				cnx[next], cny[next], cnz[next], CONE_CORE_NEAR
+			));
+		}
 	}
 
 	private static void emitGroundPool(
@@ -187,8 +272,8 @@ public final class HeadlightProjector {
 		}
 		double groundY = (double) hit.by() + 1.0;
 		float falloff = Math.clamp(1.0f - (float) hit.dist() / rangeM, 0.0f, 1.0f);
-		float alpha = Math.clamp(0.42f * falloff * falloff + 0.14f * falloff, 0.05f, 0.65f);
-		int centerColor = (Math.round(alpha * 255.0f) << 24) | 0xFFF3D4;
+		float alpha = Math.clamp(0.56f * falloff * falloff + 0.22f * falloff, 0.10f, 0.80f);
+		int centerColor = (Math.round(alpha * 255.0f) << 24) | 0xFFF5DA;
 
 		float poolRadius = Math.clamp((float) (hit.dist() * Math.tan(halfRad) * 0.65), 0.85f, 8.5f);
 		float cx = (float) (hit.x() - camX);

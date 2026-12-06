@@ -1,6 +1,8 @@
 package com.sector0.client.mixin;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.qa.QaBridgeServer;
+import com.sector0.client.qa.QaControlState;
 import net.minecraft.client.player.ClientInput;
 import net.minecraft.client.player.KeyboardInput;
 import net.minecraft.world.entity.player.Input;
@@ -17,6 +19,26 @@ public abstract class KeyboardInputMixin extends ClientInput {
 		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
 			this.keyPresses = Input.EMPTY;
 			this.moveVector = Vec2.ZERO;
+			return;
 		}
+		if (!QaBridgeServer.isActive()) {
+			return;
+		}
+		QaControlState.HeldMovement qa = QaBridgeServer.controlState().sampleMovementHolds(System.currentTimeMillis());
+		if (!qa.active()) {
+			return;
+		}
+		Input base = this.keyPresses;
+		boolean fwd = base.forward() || qa.forward();
+		boolean bwd = base.backward() || qa.backward();
+		boolean lft = base.left() || qa.left();
+		boolean rgt = base.right() || qa.right();
+		boolean jmp = base.jump() || qa.jump();
+		boolean snk = base.shift() || qa.sneak();
+		boolean spr = base.sprint() || qa.sprint();
+		this.keyPresses = new Input(fwd, bwd, lft, rgt, jmp, snk, spr);
+		float fImp = (fwd == bwd) ? 0.0f : (fwd ? 1.0f : -1.0f);
+		float lImp = (lft == rgt) ? 0.0f : (lft ? 1.0f : -1.0f);
+		this.moveVector = new Vec2(lImp, fImp).normalized();
 	}
 }

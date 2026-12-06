@@ -17,30 +17,35 @@ use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
-use mcrs_minecraft_engine_world::session::Owner;
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
-use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
+use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use mcrs_minecraft_text::{IntoText, Text};
 use sector0_ballistics::VehicleDamageState;
 use sector0_medical::{BodyZone, PlayerMedicalState};
+use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{ImpactKind, ModuleDamageDelta, ServerMessage, XRayHitMsg};
-use sector0_vehicle_physics::{BarrelHeatState, TurretState};
+use sector0_vehicle_physics::{BarrelHeatState, TurretState, VoxelSolidQuery};
 
 use crate::ballistics_plugin::detach_vehicle_turret;
-use crate::broadcast_dim;
 
 use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks, restore_sector_blocks};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent, build_medical_state_msg};
 use crate::net_bridge::broadcast_sector0;
+use crate::npc_plugin::{
+    PROVING_GROUND_NPC_SPAWNS, RagdollNpc, spawn_proving_ground_npcs, spawn_ragdoll_npc,
+};
 use crate::proving_ground::{PLAYER_ABRAMS_SPAWN, ProvingGroundState, TARGET_ABRAMS_SPAWN};
 use crate::vehicle_plugin::{
-    NextIds, Vehicle, VehicleCatalog, VehicleIndex, VehicleOccupant, spawn_vehicle,
+    McrsWorldVoxelQuery, NextIds, Vehicle, VehicleCatalog, VehicleIndex, VehicleOccupant,
+    spawn_vehicle,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum S0Branch {
     Spawn,
     Target,
+    Npc,
     Ammo,
     Reset,
     Hit,
@@ -73,6 +78,7 @@ fn build_s0_command(
         .id()?;
     let _ = r.literal(root, "spawn").runs(S0Branch::Spawn).id()?;
     let _ = r.literal(root, "target").runs(S0Branch::Target).id()?;
+    let _ = r.literal(root, "npc").runs(S0Branch::Npc).id()?;
     let ammo = r.literal(root, "ammo").id()?;
     let ammo_slot = r
         .arg(ammo, "slot_or_id", StringArgument::Word)
@@ -119,7 +125,7 @@ type S0PlayerQuery<'w, 's> = Query<
 #[derive(SystemParam)]
 struct S0World<'w, 's> {
     dimension: Single<'w, 's, Entity, With<Dimension>>,
-    label: Option<Res<'w, DimensionLabel>>,
+    world_view: WorldView<'w, 's>,
     catalog: Res<'w, VehicleCatalog>,
     next_ids: ResMut<'w, NextIds>,
     index: ResMut<'w, VehicleIndex>,
@@ -128,6 +134,7 @@ struct S0World<'w, 's> {
     tick_broken: ResMut<'w, TickBrokenBlocks>,
     blocks: Option<Res<'w, Blocks>>,
     vehicles: Query<'w, 's, (Entity, &'static mut Vehicle)>,
+    npcs: Query<'w, 's, (Entity, &'static RagdollNpc)>,
     players: S0PlayerQuery<'w, 's>,
     sets: MessageWriter<'w, BlockSetRequest>,
     med_damage: MessageWriter<'w, PlayerMedicalDamageEvent>,
@@ -165,7 +172,7 @@ fn run_s0_command(
 ) -> CommandResult {
     let caller_session = call.invocation.source.player;
     let dimension = *world.dimension;
-    let host_dim = broadcast_dim(dimension, world.label.as_deref());
+    let sessions: Vec<PlayerSession> = world.players.iter().map(|(_, o, _, _, _)| o.0).collect();
 
     match call.branch {
         S0Branch::Spawn => {
@@ -188,7 +195,7 @@ fn run_s0_command(
                 &mut world.next_ids,
                 &mut world.index,
                 &mut world.packets,
-                host_dim,
+                &sessions,
                 "m1a2_sepv3_abrams",
                 spawn_pos,
                 0.0,
@@ -216,7 +223,7 @@ fn run_s0_command(
                 world.index.0.remove(&old_id);
                 broadcast_sector0(
                     &mut world.packets,
-                    host_dim,
+                    sessions.iter().copied(),
                     &ServerMessage::VehicleDespawn(old_id),
                 );
             }
@@ -226,7 +233,7 @@ fn run_s0_command(
                 &mut world.next_ids,
                 &mut world.index,
                 &mut world.packets,
-                host_dim,
+                &sessions,
                 "m1a2_sepv3_abrams",
                 glam::DVec3::from_array(TARGET_ABRAMS_SPAWN),
                 FRAC_PI_2,
@@ -240,6 +247,66 @@ fn run_s0_command(
                 Feedback::Source,
             );
             Ok(vid as i32)
+        }
+        S0Branch::Npc => {
+            let mut existing: Vec<(Entity, u32, bool)> = world
+                .npcs
+                .iter()
+                .map(|(e, n)| (e, n.npc_id, n.is_dead()))
+                .collect();
+            if existing.len() >= MAX_RAGDOLL_NPCS {
+                // Evict oldest corpse first (or oldest NPC) so active count stays within wire batch limit.
+                existing.sort_by_key(|&(_, id, is_dead)| (!is_dead, id));
+                if let Some(&(evict_entity, evict_id, _)) = existing.first() {
+                    commands.entity(evict_entity).despawn();
+                    broadcast_sector0(
+                        &mut world.packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::RagdollNpcDespawn(evict_id),
+                    );
+                }
+            }
+            let raw_pos = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _)| o.0 == s))
+                .map_or_else(
+                    || glam::DVec3::from_array(PROVING_GROUND_NPC_SPAWNS[0].0),
+                    |(_, _, tf, _, _)| {
+                        let yaw = tf.rotation.yaw().to_radians();
+                        glam::DVec3::new(
+                            tf.translation.x - f64::from(yaw.sin()) * 5.0,
+                            tf.translation.y,
+                            tf.translation.z + f64::from(yaw.cos()) * 5.0,
+                        )
+                    },
+                );
+            let ground_y = world
+                .world_view
+                .get(dimension)
+                .zip(world.blocks.as_deref())
+                .and_then(|(dim_view, blocks_ref)| {
+                    let query = McrsWorldVoxelQuery {
+                        view: &dim_view,
+                        blocks: blocks_ref,
+                        tick_broken: Some(&world.tick_broken.0),
+                    };
+                    query.surface_height_below(raw_pos.x, raw_pos.y + 2.0, raw_pos.z, 8.0)
+                })
+                .unwrap_or(raw_pos.y);
+            let spawn_pos = glam::DVec3::new(raw_pos.x, ground_y, raw_pos.z);
+            let npc_id = spawn_ragdoll_npc(
+                &mut commands,
+                &mut world.next_ids,
+                &mut world.packets,
+                &sessions,
+                spawn_pos,
+                0.0,
+            );
+            output.success(
+                &call.invocation,
+                format!("Spawned test soldier NPC #{npc_id}").into_text(),
+                Feedback::Source,
+            );
+            Ok(npc_id as i32)
         }
         S0Branch::Ammo => {
             let slot_str = context.arg(&call.invocation, call.command.ammo_slot)?;
@@ -286,9 +353,27 @@ fn run_s0_command(
                 &mut world.sets,
                 pending.max(1),
             );
+            for (npc_entity, npc) in &world.npcs {
+                commands.entity(npc_entity).despawn();
+                broadcast_sector0(
+                    &mut world.packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::RagdollNpcDespawn(npc.npc_id),
+                );
+            }
+            let spawned_npcs = spawn_proving_ground_npcs(
+                &mut commands,
+                &mut world.next_ids,
+                &mut world.packets,
+                &sessions,
+            );
             output.success(
                 &call.invocation,
-                format!("Restored {restored} destructible blocks").into_text(),
+                format!(
+                    "Restored {restored} destructible blocks & respawned {} test NPCs",
+                    spawned_npcs.len()
+                )
+                .into_text(),
                 Feedback::SourceAndOperators,
             );
             Ok(restored as i32)
@@ -362,16 +447,15 @@ fn run_s0_command(
             let mod_max_hp = m.max_hp;
             let mod_destroyed = m.destroyed;
             if target_name.eq_ignore_ascii_case("hull_ammo") && mod_destroyed {
-                v.damage.hull_ammo_count = 0;
-                v.damage.knocked_out = true;
-                if !v.damage.turret_detached {
-                    v.damage.turret_detached = true;
+                let was_detached = v.damage.turret_detached;
+                v.damage.apply_catastrophic_detonation();
+                if !was_detached {
                     let vid = u64::from(v.id);
                     detach_vehicle_turret(
                         &mut v,
                         &world.catalog,
                         &mut world.packets,
-                        host_dim,
+                        &sessions,
                         vid,
                     );
                 }
@@ -391,7 +475,7 @@ fn run_s0_command(
                     .unwrap_or([0.0, 0.875, 0.75]);
                 broadcast_sector0(
                     &mut world.packets,
-                    host_dim,
+                    sessions.iter().copied(),
                     &ServerMessage::XRayHit(XRayHitMsg {
                         target_vehicle_id: v.id,
                         target_spec_id: v.spec_id.clone(),
@@ -441,7 +525,7 @@ fn run_s0_command(
                     let net_id = player_network_id(owner.0) as u32;
                     broadcast_sector0(
                         &mut world.packets,
-                        host_dim,
+                        sessions.iter().copied(),
                         &ServerMessage::MedicalState(build_medical_state_msg(net_id, &med.0)),
                     );
                     target_veh = occ.map(|o| o.vehicle_entity);

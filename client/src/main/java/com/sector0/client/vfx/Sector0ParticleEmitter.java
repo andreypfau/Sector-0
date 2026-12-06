@@ -18,32 +18,80 @@ import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.DetachedTurretSim;
 import com.sector0.client.state.VehicleClientEntity;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.particles.BlockParticleOption;
-import net.minecraft.core.particles.DustParticleOptions;
-import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import org.joml.Vector3f;
 
 /**
- * Client-tick VFX driver spawning block-aware track dust/mud/sparks, turbine exhaust smoke,
- * cannon muzzle blast rings, 3D shell casings, overheat wisps, fire/blowout flames, and ragdolls.
+ * Client-tick VFX driver spawning 100% custom GPU volumetric smoke, exhaust, fire, dust clouds,
+ * tumbling 3D dirt/mud/sand clods, free-oriented diagonal fading track treads, 3D shell casings,
+ * ragdolls, and dynamic off-road lower-tank dirt accumulation.
  */
 public final class Sector0ParticleEmitter {
 	private static final float TICK_DT_S = 0.05f;
-	private static final DustParticleOptions SAND_DUST = new DustParticleOptions(0xFFD8C288, 1.35f);
-	private static final DustParticleOptions MUD_DUST = new DustParticleOptions(0xFF5A412B, 1.25f);
-	private static final DustParticleOptions STONE_DUST = new DustParticleOptions(0xFF8B8E92, 1.05f);
+	private static final double TRACK_STAMP_STEP_M = 0.55;
+	private static final double TRACK_TELEPORT_RESET_M = 4.0;
+
+	private record TerrainProfile(
+		int treadRgb,
+		float treadAlpha,
+		int dustRgb,
+		int clodRgb,
+		int clodAltRgb,
+		int dirtTintRgb,
+		float dirtMult,
+		boolean markable,
+		boolean sparkable
+	) {
+	}
+
+	private record GroundSample(BlockPos pos, BlockState state, TerrainProfile profile) {
+		double surfaceY() {
+			return (double) pos.getY() + 1.0;
+		}
+	}
+
+	private static final TerrainProfile PROF_MUD = new TerrainProfile(
+		0x281B10, 0.80f, 0x4E3824, 0x3C2A1A, 0x2F2014, 0x3C2A1A, 1.55f, true, false
+	);
+	private static final TerrainProfile PROF_DIRT = new TerrainProfile(
+		0x362617, 0.74f, 0x624A32, 0x523A24, 0x422E1C, 0x4E3824, 1.10f, true, false
+	);
+	private static final TerrainProfile PROF_GRASS = new TerrainProfile(
+		0x362617, 0.68f, 0x604932, 0x4E3722, 0x4C6830, 0x4E3824, 1.00f, true, false
+	);
+	private static final TerrainProfile PROF_SAND = new TerrainProfile(
+		0x9A8252, 0.72f, 0xD6BF86, 0xCBB27A, 0xB89E66, 0xC9B07A, 1.05f, true, false
+	);
+	private static final TerrainProfile PROF_SNOW = new TerrainProfile(
+		0x9EB2C2, 0.72f, 0xE2EEF8, 0xDCE8F2, 0xC6D8E6, 0xDCE6EE, 0.95f, true, false
+	);
+	private static final TerrainProfile PROF_GRAVEL = new TerrainProfile(
+		0x504B46, 0.62f, 0x8A857E, 0x6E6A66, 0x595652, 0x5C554C, 0.65f, true, false
+	);
+	private static final TerrainProfile PROF_STONE = new TerrainProfile(
+		0x000000, 0.0f, 0x8C9096, 0x74787E, 0x5E6268, 0x000000, 0.0f, false, true
+	);
 
 	private final ClientWorldState worldState;
 	private final VehicleAssetRegistry assets;
 	private final ShellCasingPool casingPool;
 	private final CorpseRagdollPool ragdollPool;
+	private final MuzzleBlastPool muzzleBlastPool;
+	private final Map<Integer, Float> prevVelYByVehicle = new HashMap<>();
+	private final Map<Integer, Integer> prevBrokenTracksByVehicle = new HashMap<>();
+	private final Map<Long, double[]> lastTrackStampByKey = new HashMap<>();
 	private long tickCounter;
+	private int rngCounter;
+	private int trackStampSeq;
 
 	public Sector0ParticleEmitter(
 		ClientWorldState worldState,
@@ -51,10 +99,21 @@ public final class Sector0ParticleEmitter {
 		ShellCasingPool casingPool,
 		CorpseRagdollPool ragdollPool
 	) {
+		this(worldState, assets, casingPool, ragdollPool, new MuzzleBlastPool());
+	}
+
+	public Sector0ParticleEmitter(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		ShellCasingPool casingPool,
+		CorpseRagdollPool ragdollPool,
+		MuzzleBlastPool muzzleBlastPool
+	) {
 		this.worldState = Objects.requireNonNull(worldState, "worldState");
 		this.assets = Objects.requireNonNull(assets, "assets");
 		this.casingPool = Objects.requireNonNull(casingPool, "casingPool");
 		this.ragdollPool = Objects.requireNonNull(ragdollPool, "ragdollPool");
+		this.muzzleBlastPool = Objects.requireNonNull(muzzleBlastPool, "muzzleBlastPool");
 	}
 
 	public void tick(ClientLevel level) {
@@ -63,11 +122,14 @@ public final class Sector0ParticleEmitter {
 		long nowMs = System.currentTimeMillis();
 		LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(level);
 
+		// Advance existing transient flashes/sparks/smoke/clods/treads before spawning fresh ones.
+		muzzleBlastPool.step(TICK_DT_S);
+
 		for (ProjectileSpawn shot : worldState.drainPendingShotEvents()) {
-			handleShot(level, shot, nowMs);
+			handleShot(level, shot, nowMs, solidQuery);
 		}
 		for (ProjectileImpact impact : worldState.drainPendingImpactEvents()) {
-			handleImpact(level, impact);
+			handleImpact(level, impact, solidQuery);
 		}
 		for (CorpseRagdoll ragdoll : worldState.drainPendingRagdolls()) {
 			ragdollPool.spawn(ragdoll).ifPresent(worldState::addDecal);
@@ -76,12 +138,63 @@ public final class Sector0ParticleEmitter {
 		for (VehicleClientEntity entity : worldState.vehicles()) {
 			tickVehicleParticles(level, entity, nowMs);
 		}
+		// Emit wispy supersonic vapor wake along active flying cannon projectiles to highlight ballistic arc.
+		for (var proj : worldState.projectiles()) {
+			if (proj.caliberMm() >= 40.0f) {
+				double dx = proj.x() - proj.prevX();
+				double dy = proj.y() - proj.prevY();
+				double dz = proj.z() - proj.prevZ();
+				if (dx * dx + dy * dy + dz * dz >= 1.0) {
+					for (int i = 1; i <= 2; i++) {
+						double u = i * 0.45;
+						muzzleBlastPool.spawnBillboard(
+							proj.prevX() + dx * u,
+							proj.prevY() + dy * u,
+							proj.prevZ() + dz * u,
+							(nextUnit() - 0.5f) * 0.20f,
+							0.14f + nextUnit() * 0.18f,
+							(nextUnit() - 0.5f) * 0.20f,
+							1.4f, 0.08f,
+							0.14f, 0.62f + nextUnit() * 0.22f,
+							(nextUnit() - 0.5f) * 1.4f,
+							0xECEAE2, 0xBCBFC4,
+							0.36f, false, false,
+							0.75f + nextUnit() * 0.35f
+						);
+					}
+				}
+			}
+		}
+		prevVelYByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
+		prevBrokenTracksByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
+		lastTrackStampByKey.keySet().removeIf(key -> worldState.vehicle((int) (key >> 1)).isEmpty());
 
 		casingPool.step(TICK_DT_S, solidQuery);
 		ragdollPool.step(TICK_DT_S, solidQuery);
 	}
 
-	private void handleShot(ClientLevel level, ProjectileSpawn shot, long nowMs) {
+	/**
+	 * Resolves the bone space for casing ejection. Main cannons eject from the turret roof/bustle port
+	 * ({@code turret_shell} -> {@code turret} -> {@code hull}) rather than the pitching {@code barrel} bone.
+	 */
+	public static String resolveCasingEjectBone(WeaponDef weapon, InterpolatedVehiclePose interp) {
+		Objects.requireNonNull(weapon, "weapon");
+		Objects.requireNonNull(interp, "interp");
+		if (weapon.role() == WeaponRole.MAIN_CANNON) {
+			if (interp.hullBones().containsKey("turret_shell")) {
+				return "turret_shell";
+			}
+			if (interp.hullBones().containsKey("turret")) {
+				return "turret";
+			}
+			if (interp.hullBones().containsKey("hull")) {
+				return "hull";
+			}
+		}
+		return weapon.parentBone();
+	}
+
+	private void handleShot(ClientLevel level, ProjectileSpawn shot, long nowMs, LevelSolidBlockQuery solidQuery) {
 		VehicleClientEntity owner = worldState.vehicle(shot.ownerVehicleId()).orElse(null);
 		WeaponDef matchedWeapon = null;
 		if (owner != null) {
@@ -94,8 +207,9 @@ public final class Sector0ParticleEmitter {
 			}
 			if (matchedWeapon != null && matchedWeapon.casingEjectPos() != null && matchedWeapon.casingEjectDir() != null) {
 				InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(owner, va, nowMs);
-				double[] pos = interp.toWorldPoint(matchedWeapon.parentBone(), matchedWeapon.casingEjectPos(), 2.2f);
-				float[] dir = interp.toWorldDirection(matchedWeapon.parentBone(), matchedWeapon.casingEjectDir());
+				String ejectBone = resolveCasingEjectBone(matchedWeapon, interp);
+				double[] pos = interp.toWorldPoint(ejectBone, matchedWeapon.casingEjectPos(), 2.45f);
+				float[] dir = interp.toWorldDirection(ejectBone, matchedWeapon.casingEjectDir());
 				float[] vel = owner.currState().vel();
 				float ejectSpeed = shot.caliberMm() >= 40.0f ? 3.8f : 4.6f;
 				float jitter = (((tickCounter * 31L + shot.projectileId()) % 11) - 5) * 0.08f;
@@ -109,6 +223,8 @@ public final class Sector0ParticleEmitter {
 			}
 		}
 
+		muzzleBlastPool.onProjectileSpawn(shot, solidQuery);
+
 		double[] origin = shot.origin();
 		float[] svel = shot.velocity();
 		boolean mainCannon = shot.caliberMm() >= 100.0f
@@ -116,8 +232,27 @@ public final class Sector0ParticleEmitter {
 		if (mainCannon) {
 			emitMuzzleBlastRing(level, origin, svel);
 		} else {
-			level.addParticle(ParticleTypes.SMOKE, origin[0], origin[1], origin[2], 0.0, 0.04, 0.0);
-			level.addParticle(ParticleTypes.SMALL_FLAME, origin[0], origin[1], origin[2], 0.0, 0.01, 0.0);
+			// Crisp soft tan-grey MG muzzle haze + bright golden micro flash (reference video style).
+			muzzleBlastPool.spawnBillboard(
+				origin[0], origin[1], origin[2],
+				(nextUnit() - 0.5f) * 0.6f, 0.45f + nextUnit() * 0.35f, (nextUnit() - 0.5f) * 0.6f,
+				2.0f, 0.28f,
+				0.18f, 0.72f,
+				(nextUnit() - 0.5f) * 1.8f,
+				0xC6C2B4, 0x8E9296,
+				0.36f, false, true,
+				0.58f
+			);
+			muzzleBlastPool.spawnBillboard(
+				origin[0], origin[1], origin[2],
+				0.0f, 0.12f, 0.0f,
+				3.2f, 0.0f,
+				0.16f, 0.34f,
+				0.0f,
+				0xFFF4B8, 0xFF8C24,
+				0.74f, true, true,
+				0.10f
+			);
 		}
 	}
 
@@ -132,86 +267,318 @@ public final class Sector0ParticleEmitter {
 		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
 		Vector3f up = right.cross(dir, new Vector3f()).normalize();
 
-		for (int i = 0; i < 14; i++) {
-			double theta = (2.0 * Math.PI * i) / 14.0;
+		// Broad luminous warm golden muzzle-flash bloom halo (matching reference video cannon blast).
+		muzzleBlastPool.spawnBillboard(
+			origin[0] + dir.x * 0.55,
+			origin[1] + dir.y * 0.55,
+			origin[2] + dir.z * 0.55,
+			dir.x * 1.8f, dir.y * 1.8f + 0.3f, dir.z * 1.8f,
+			3.0f, 0.1f,
+			1.25f, 3.10f,
+			(nextUnit() - 0.5f) * 1.6f,
+			0xFFF6C8, 0xFFAE3C,
+			0.72f, true, true,
+			0.16f
+		);
+
+		// 12 billowing radial + forward grey-tan volumetric cannon blast smoke clouds.
+		for (int i = 0; i < 12; i++) {
+			double theta = (2.0 * Math.PI * i) / 12.0 + nextUnit() * 0.25;
 			float c = (float) Math.cos(theta);
 			float s = (float) Math.sin(theta);
-			double rx = (right.x * c + up.x * s) * 0.32 + dir.x * 0.14;
-			double ry = (right.y * c + up.y * s) * 0.32 + dir.y * 0.14;
-			double rz = (right.z * c + up.z * s) * 0.32 + dir.z * 0.14;
-			level.addParticle(
-				i % 3 == 0 ? ParticleTypes.CLOUD : ParticleTypes.CAMPFIRE_COSY_SMOKE,
-				origin[0], origin[1], origin[2], rx, ry + 0.03, rz
+			float radialSpd = 3.2f + nextUnit() * 2.2f;
+			float fwdSpd = 2.6f + nextUnit() * 3.8f;
+			float vx = (right.x * c + up.x * s) * radialSpd + dir.x * fwdSpd;
+			float vy = (right.y * c + up.y * s) * radialSpd + dir.y * fwdSpd + 0.35f;
+			float vz = (right.z * c + up.z * s) * radialSpd + dir.z * fwdSpd;
+			muzzleBlastPool.spawnBillboard(
+				origin[0] + dir.x * 0.4,
+				origin[1] + dir.y * 0.4,
+				origin[2] + dir.z * 0.4,
+				vx, vy, vz,
+				2.35f, 0.45f,
+				0.42f + nextUnit() * 0.18f,
+				2.15f + nextUnit() * 0.75f,
+				(nextUnit() - 0.5f) * 1.6f,
+				0xCDC4B2, 0x7E7C78,
+				0.72f, false, true,
+				1.65f + nextUnit() * 0.85f
 			);
 		}
+
+		// 4 blazing additive muzzle fireball billows expanding quickly ahead of the bore.
 		for (int i = 0; i < 4; i++) {
-			level.addParticle(
-				ParticleTypes.FLAME,
-				origin[0] + dir.x * 0.25,
-				origin[1] + dir.y * 0.25,
-				origin[2] + dir.z * 0.25,
-				dir.x * 0.22, dir.y * 0.22 + 0.02, dir.z * 0.22
+			float fDist = 0.35f + i * 0.45f;
+			muzzleBlastPool.spawnBillboard(
+				origin[0] + dir.x * fDist,
+				origin[1] + dir.y * fDist,
+				origin[2] + dir.z * fDist,
+				dir.x * (5.5f + i * 1.4f), dir.y * (5.5f + i * 1.4f) + 0.4f, dir.z * (5.5f + i * 1.4f),
+				4.2f, 0.5f,
+				0.34f + i * 0.08f, 1.05f + i * 0.18f,
+				(nextUnit() - 0.5f) * 3.0f,
+				0xFFF0A6, 0xE84A0C,
+				0.82f, true, true,
+				0.20f + nextUnit() * 0.08f
 			);
 		}
+
+		// Ground shockwave dust ring + flying 3D dirt/mud/sand clods below muzzle.
 		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 		for (int dy = 1; dy <= 4; dy++) {
 			cursor.set(Math.floor(origin[0]), Math.floor(origin[1]) - dy, Math.floor(origin[2]));
 			BlockState ground = level.getBlockState(cursor);
 			if (!ground.isAir()) {
-				double gy = cursor.getY() + 1.05;
-				for (int i = 0; i < 8; i++) {
-					double theta = (2.0 * Math.PI * i) / 8.0;
-					double vx = Math.cos(theta) * 0.28;
-					double vz = Math.sin(theta) * 0.28;
-					level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), origin[0], gy, origin[2], vx, 0.14, vz);
+				double gy = cursor.getY() + 1.0;
+				TerrainProfile prof = classifyTerrain(ground);
+				for (int i = 0; i < 14; i++) {
+					double theta = (2.0 * Math.PI * i) / 14.0 + nextUnit() * 0.22;
+					double cos = Math.cos(theta);
+					double sin = Math.sin(theta);
+					double startX = origin[0] + cos * 0.95;
+					double startZ = origin[2] + sin * 0.95;
+					float spd = 4.5f + nextUnit() * 3.2f;
+					muzzleBlastPool.spawnBillboard(
+						startX, gy + 0.18, startZ,
+						(float) (cos * spd), 0.75f + nextUnit() * 0.65f, (float) (sin * spd),
+						2.15f, 0.20f,
+						0.44f, 2.05f + nextUnit() * 0.6f,
+						(nextUnit() - 0.5f) * 1.4f,
+						prof.dustRgb(), prof.dustRgb(),
+						0.62f, false, false,
+						1.45f + nextUnit() * 0.65f
+					);
+					int clodCol = (i & 1) == 0 ? prof.clodRgb() : prof.clodAltRgb();
+					muzzleBlastPool.spawnDirtClod(
+						startX, gy + 0.10, startZ,
+						(float) (cos * (4.0f + nextUnit() * 3.5f)),
+						2.6f + nextUnit() * 2.8f,
+						(float) (sin * (4.0f + nextUnit() * 3.5f)),
+						gy,
+						0.06f + nextUnit() * 0.05f,
+						clodCol,
+						0.85f + nextUnit() * 0.45f
+					);
 				}
 				break;
 			}
 		}
 	}
 
-	private void handleImpact(ClientLevel level, ProjectileImpact impact) {
+	private void handleImpact(ClientLevel level, ProjectileImpact impact, LevelSolidBlockQuery solidQuery) {
+		muzzleBlastPool.onProjectileImpact(impact, solidQuery);
 		double[] pos = impact.pos();
 		float[] n = impact.normal();
 		switch (impact.kind()) {
 			case TERRAIN_BLAST -> {
-				level.addParticle(ParticleTypes.EXPLOSION, pos[0], pos[1], pos[2], 0.0, 0.0, 0.0);
-				BlockState hit = level.getBlockState(BlockPos.containing(pos[0] - n[0] * 0.3, pos[1] - n[1] * 0.3, pos[2] - n[2] * 0.3));
-				for (int i = 0; i < 10; i++) {
-					double theta = (2.0 * Math.PI * i) / 10.0;
-					double vx = n[0] * 0.18 + Math.cos(theta) * 0.22;
-					double vy = Math.max(0.08, n[1] * 0.25 + 0.15);
-					double vz = n[2] * 0.18 + Math.sin(theta) * 0.22;
-					if (!hit.isAir()) {
-						level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, hit), pos[0], pos[1], pos[2], vx, vy, vz);
-					}
-					level.addParticle(ParticleTypes.LARGE_SMOKE, pos[0], pos[1], pos[2], vx * 0.5, vy * 0.6, vz * 0.5);
-				}
-			}
-			case PENETRATION, BLOWOUT, TURRET_TOSS -> {
-				for (int i = 0; i < 8; i++) {
-					double theta = (2.0 * Math.PI * i) / 8.0;
-					level.addParticle(
-						i % 2 == 0 ? ParticleTypes.ELECTRIC_SPARK : ParticleTypes.FLAME,
-						pos[0], pos[1], pos[2],
-						n[0] * 0.2 + Math.cos(theta) * 0.15,
-						n[1] * 0.2 + 0.12,
-						n[2] * 0.2 + Math.sin(theta) * 0.15
-					);
-				}
-				level.addParticle(ParticleTypes.LARGE_SMOKE, pos[0], pos[1], pos[2], n[0] * 0.08, 0.12, n[2] * 0.08);
-			}
-			case RICOCHET, NON_PENETRATION -> {
+				BlockPos hitPos = BlockPos.containing(pos[0] - n[0] * 0.3, pos[1] - n[1] * 0.3, pos[2] - n[2] * 0.3);
+				BlockState hitState = level.getBlockState(hitPos);
+				TerrainProfile prof = hitState.isAir() ? PROF_DIRT : classifyTerrain(hitState);
+				double floorY = Math.floor(pos[1]);
+
+				// Blazing fireball core (additive).
 				for (int i = 0; i < 6; i++) {
-					double theta = (2.0 * Math.PI * i) / 6.0;
-					level.addParticle(
-						ParticleTypes.ELECTRIC_SPARK,
-						pos[0], pos[1], pos[2],
-						n[0] * 0.24 + Math.cos(theta) * 0.18,
-						n[1] * 0.24 + 0.1,
-						n[2] * 0.24 + Math.sin(theta) * 0.18
+					muzzleBlastPool.spawnBillboard(
+						pos[0] + (nextUnit() - 0.5f) * 0.5,
+						pos[1] + 0.25 + nextUnit() * 0.4,
+						pos[2] + (nextUnit() - 0.5f) * 0.5,
+						(nextUnit() - 0.5f) * 3.2f, 2.2f + nextUnit() * 3.0f, (nextUnit() - 0.5f) * 3.2f,
+						2.8f, 1.2f,
+						0.55f, 1.85f + nextUnit() * 0.5f,
+						(nextUnit() - 0.5f) * 2.4f,
+						0xFFF2AA, 0xE63E0C,
+						0.88f, true, true,
+						0.36f + nextUnit() * 0.18f
 					);
 				}
+				// Rising dark earth + explosive smoke column.
+				for (int i = 0; i < 12; i++) {
+					double theta = (2.0 * Math.PI * i) / 12.0;
+					float rSpd = 1.8f + nextUnit() * 2.8f;
+					int smokeCol = (i % 3 == 0) ? 0x2A2725 : prof.dustRgb();
+					muzzleBlastPool.spawnBillboard(
+						pos[0] + Math.cos(theta) * 0.35,
+						pos[1] + 0.20,
+						pos[2] + Math.sin(theta) * 0.35,
+						(float) Math.cos(theta) * rSpd, 2.8f + nextUnit() * 3.8f, (float) Math.sin(theta) * rSpd,
+						1.45f, 0.55f,
+						0.50f, 2.55f + nextUnit() * 0.9f,
+						(nextUnit() - 0.5f) * 1.4f,
+						smokeCol, 0x545250,
+						0.74f, false, true,
+						1.9f + nextUnit() * 1.2f
+					);
+				}
+				// 18 tumbling 3D dirt/stone debris chunks.
+				for (int i = 0; i < 18; i++) {
+					double theta = (2.0 * Math.PI * i) / 18.0 + nextUnit() * 0.25;
+					float spd = 3.2f + nextUnit() * 5.4f;
+					int clodCol = (i & 1) == 0 ? prof.clodRgb() : prof.clodAltRgb();
+					muzzleBlastPool.spawnDirtClod(
+						pos[0], pos[1] + 0.15, pos[2],
+						(float) (n[0] * 2.2 + Math.cos(theta) * spd),
+						3.8f + nextUnit() * 5.0f,
+						(float) (n[2] * 2.2 + Math.sin(theta) * spd),
+						floorY,
+						0.055f + nextUnit() * 0.065f,
+						clodCol,
+						0.95f + nextUnit() * 0.65f
+					);
+				}
+			}
+			case TURRET_TOSS -> {
+				double floorY = Math.floor(pos[1]);
+				// Towering catastrophic ammo-cookoff fireball column shooting up out of the turret ring.
+				for (int i = 0; i < 16; i++) {
+					double theta = (2.0 * Math.PI * i) / 16.0 + nextUnit() * 0.3;
+					float rSpd = 0.8f + nextUnit() * 3.4f;
+					muzzleBlastPool.spawnBillboard(
+						pos[0] + Math.cos(theta) * 0.45,
+						pos[1] + 0.15 + nextUnit() * 0.7,
+						pos[2] + Math.sin(theta) * 0.45,
+						(float) Math.cos(theta) * rSpd,
+						4.5f + nextUnit() * 6.8f,
+						(float) Math.sin(theta) * rSpd,
+						1.8f, 1.6f,
+						0.65f + nextUnit() * 0.25f,
+						2.45f + nextUnit() * 1.10f,
+						(nextUnit() - 0.5f) * 3.2f,
+						(i % 3 == 0) ? 0xFFFFE0 : 0xFFCC38,
+						0xDC2608,
+						0.94f, true, true,
+						0.58f + nextUnit() * 0.34f
+					);
+				}
+				// Dense black oil-fire mushroom plume billowing high above the hull.
+				for (int i = 0; i < 14; i++) {
+					double theta = (2.0 * Math.PI * i) / 14.0;
+					float rSpd = 1.6f + nextUnit() * 3.2f;
+					muzzleBlastPool.spawnBillboard(
+						pos[0] + Math.cos(theta) * 0.5,
+						pos[1] + 0.45,
+						pos[2] + Math.sin(theta) * 0.5,
+						(float) Math.cos(theta) * rSpd,
+						3.4f + nextUnit() * 4.4f,
+						(float) Math.sin(theta) * rSpd,
+						0.95f, 0.85f,
+						0.75f,
+						3.40f + nextUnit() * 1.25f,
+						(nextUnit() - 0.5f) * 1.4f,
+						0x181615, 0x3C3A38,
+						0.84f, false, true,
+						3.2f + nextUnit() * 1.5f
+					);
+				}
+				// Tumbling charred armor steel plates & glowing hot hull debris.
+				for (int i = 0; i < 24; i++) {
+					double theta = (2.0 * Math.PI * i) / 24.0 + nextUnit() * 0.2;
+					float spd = 4.0f + nextUnit() * 7.5f;
+					int debrisCol = (i % 4 == 0) ? 0xFF7B1C : ((i & 1) == 0 ? 0x262422 : 0x4A4640);
+					muzzleBlastPool.spawnDirtClod(
+						pos[0], pos[1] + 0.45, pos[2],
+						(float) Math.cos(theta) * spd,
+						5.5f + nextUnit() * 7.2f,
+						(float) Math.sin(theta) * spd,
+						floorY,
+						0.07f + nextUnit() * 0.08f,
+						debrisCol,
+						1.25f + nextUnit() * 0.85f
+					);
+				}
+			}
+			case BLOWOUT -> {
+				// Focused vertical propellant flame geyser venting safely through roof blowout panels.
+				for (int i = 0; i < 10; i++) {
+					muzzleBlastPool.spawnBillboard(
+						pos[0] + (nextUnit() - 0.5f) * 0.5,
+						pos[1] + 0.25 + nextUnit() * 0.6,
+						pos[2] + (nextUnit() - 0.5f) * 0.5,
+						(nextUnit() - 0.5f) * 1.4f,
+						6.5f + nextUnit() * 5.2f,
+						(nextUnit() - 0.5f) * 1.4f,
+						1.4f, 2.2f,
+						0.42f, 1.45f + nextUnit() * 0.35f,
+						(nextUnit() - 0.5f) * 3.0f,
+						0xFFF8C0, 0xF05212,
+						0.92f, true, true,
+						0.44f + nextUnit() * 0.20f
+					);
+				}
+				for (int i = 0; i < 8; i++) {
+					muzzleBlastPool.spawnBillboard(
+						pos[0] + (nextUnit() - 0.5f) * 0.45,
+						pos[1] + 0.6,
+						pos[2] + (nextUnit() - 0.5f) * 0.45,
+						(nextUnit() - 0.5f) * 1.2f,
+						4.8f + nextUnit() * 3.0f,
+						(nextUnit() - 0.5f) * 1.2f,
+						0.95f, 1.1f,
+						0.50f, 2.40f + nextUnit() * 0.6f,
+						(nextUnit() - 0.5f) * 1.5f,
+						0xDCD8CE, 0x62605C,
+						0.76f, false, true,
+						2.2f + nextUnit() * 0.9f
+					);
+				}
+			}
+			case PENETRATION -> {
+				for (int i = 0; i < 4; i++) {
+					muzzleBlastPool.spawnBillboard(
+						pos[0], pos[1], pos[2],
+						n[0] * (2.0f + nextUnit() * 2.0f) + (nextUnit() - 0.5f) * 1.6f,
+						1.2f + nextUnit() * 2.0f,
+						n[2] * (2.0f + nextUnit() * 2.0f) + (nextUnit() - 0.5f) * 1.6f,
+						2.6f, 0.8f,
+						0.28f, 0.95f,
+						(nextUnit() - 0.5f) * 2.5f,
+						0xFFE890, 0xEA4A10,
+						0.85f, true, true,
+						0.28f + nextUnit() * 0.12f
+					);
+				}
+				for (int i = 0; i < 5; i++) {
+					muzzleBlastPool.spawnBillboard(
+						pos[0], pos[1], pos[2],
+						n[0] * 1.4f + (nextUnit() - 0.5f) * 1.4f,
+						1.4f + nextUnit() * 1.6f,
+						n[2] * 1.4f + (nextUnit() - 0.5f) * 1.4f,
+						1.4f, 0.65f,
+						0.32f, 1.55f,
+						(nextUnit() - 0.5f) * 1.3f,
+						0x2C2A28, 0x5A5856,
+						0.68f, false, true,
+						1.6f + nextUnit() * 0.8f
+					);
+				}
+			}
+			case RICOCHET -> {
+				// Unmistakable white-gold glancing flash + bright metallic grazing puff.
+				for (int i = 0; i < 3; i++) {
+					muzzleBlastPool.spawnBillboard(
+						pos[0], pos[1], pos[2],
+						n[0] * (2.8f + nextUnit() * 2.4f) + (nextUnit() - 0.5f) * 1.6f,
+						n[1] * 2.4f + 0.9f + nextUnit() * 1.2f,
+						n[2] * (2.8f + nextUnit() * 2.4f) + (nextUnit() - 0.5f) * 1.6f,
+						2.8f, 0.5f,
+						0.24f, 0.88f,
+						(nextUnit() - 0.5f) * 2.6f,
+						0xFFFFD8, 0xFF9624,
+						0.92f, true, true,
+						0.24f + nextUnit() * 0.10f
+					);
+				}
+			}
+			case NON_PENETRATION -> {
+				muzzleBlastPool.spawnBillboard(
+					pos[0], pos[1], pos[2],
+					n[0] * 2.2f, n[1] * 2.2f + 0.5f, n[2] * 2.2f,
+					3.0f, 0.4f,
+					0.18f, 0.62f,
+					(nextUnit() - 0.5f) * 2.0f,
+					0xFFE49C, 0xD86820,
+					0.72f, true, true,
+					0.18f
+				);
 			}
 		}
 	}
@@ -221,15 +588,53 @@ public final class Sector0ParticleEmitter {
 		VehicleState curr = entity.currState();
 		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(entity, va, nowMs);
 
-		float[] vel = curr.vel();
-		double speedMps = Math.hypot(vel[0], vel[2]);
-		emitTrackSideParticles(level, va.spec().tracksLeft(), interp, curr.leftWheelOffsets(), curr.leftSlip(), speedMps);
-		emitTrackSideParticles(level, va.spec().tracksRight(), interp, curr.rightWheelOffsets(), curr.rightSlip(), speedMps);
+		// Dirt gradually dries/shakes off over time (3x faster when driving through water or rain).
+		boolean washed = isVehicleGettingWashed(level, curr.pos());
+		entity.decayDirt(washed ? TICK_DT_S * 3.0f : TICK_DT_S);
 
-		boolean engineDisabled = (curr.flags() & Sector0Flags.FLAG_ENGINE_DISABLED) != 0
-			|| findModuleHp(curr.moduleHealth(), "engine") < 0.5f;
-		if (!entity.isKnockedOut()) {
-			emitExhaustSmoke(level, va.spec().exhausts(), interp, curr.engineRpm(), engineDisabled);
+		boolean leftBroken = entity.isTrackDestroyed(false);
+		boolean rightBroken = entity.isTrackDestroyed(true);
+		int brokenMask = (leftBroken ? 1 : 0) | (rightBroken ? 2 : 0);
+		int prevBrokenMask = prevBrokenTracksByVehicle.getOrDefault(entity.vehicleId(), brokenMask);
+		prevBrokenTracksByVehicle.put(entity.vehicleId(), brokenMask);
+		if ((brokenMask & ~prevBrokenMask & 1) != 0) {
+			emitTrackSnapBurst(va.spec().tracksLeft(), interp);
+		}
+		if ((brokenMask & ~prevBrokenMask & 2) != 0) {
+			emitTrackSnapBurst(va.spec().tracksRight(), interp);
+		}
+
+		boolean knockedOut = entity.isKnockedOut();
+		if (!knockedOut) {
+			float[] vel = curr.vel();
+			double speedMps = Math.hypot(vel[0], vel[2]);
+			float prevVy = prevVelYByVehicle.getOrDefault(entity.vehicleId(), vel[1]);
+			prevVelYByVehicle.put(entity.vehicleId(), vel[1]);
+			if (prevVy < -2.1f && vel[1] > -0.6f) {
+				emitLandingDustBurst(level, va.spec().tracksLeft(), interp, curr.leftWheelOffsets());
+				emitLandingDustBurst(level, va.spec().tracksRight(), interp, curr.rightWheelOffsets());
+			}
+			if (!leftBroken) {
+				emitTrackSideParticles(level, va.spec().tracksLeft(), interp, curr.leftWheelOffsets(), curr.leftSlip(), speedMps);
+			}
+			if (!rightBroken) {
+				emitTrackSideParticles(level, va.spec().tracksRight(), interp, curr.rightWheelOffsets(), curr.rightSlip(), speedMps);
+			}
+
+			// Free-oriented diagonal track tread ribbons + off-road lower-tank dirt accumulation.
+			GroundSample leftGround = leftBroken ? null : stampTrackSide(level, entity.vehicleId(), false, va.spec().tracksLeft(), interp, curr.leftWheelOffsets());
+			GroundSample rightGround = rightBroken ? null : stampTrackSide(level, entity.vehicleId(), true, va.spec().tracksRight(), interp, curr.rightWheelOffsets());
+			accumulateVehicleDirt(entity, leftGround, rightGround, speedMps, curr.leftSlip(), curr.rightSlip());
+
+			boolean engineDisabled = (curr.flags() & Sector0Flags.FLAG_ENGINE_DISABLED) != 0
+				|| findModuleHp(curr.moduleHealth(), "engine") < 0.5f;
+			emitExhaustSmoke(va.spec().exhausts(), interp, curr.engineRpm(), engineDisabled);
+		} else {
+			// Dead tanks NEVER kick up wheel dust, clods, or fresh treads.
+			prevVelYByVehicle.remove(entity.vehicleId());
+			lastTrackStampByKey.remove(((long) entity.vehicleId() << 1));
+			lastTrackStampByKey.remove(((long) entity.vehicleId() << 1) | 1L);
+			emitKnockedOutWreckSmoke(entity, interp);
 		}
 
 		float[] heats = curr.barrelHeat();
@@ -238,28 +643,187 @@ public final class Sector0ParticleEmitter {
 			if (heats[i] > 0.55f && ((tickCounter + i) % 3 == 0)) {
 				WeaponDef w = weapons.get(i);
 				double[] muzzle = interp.toWorldPoint(w.parentBone(), w.muzzlePos(), 1.8f);
-				level.addParticle(ParticleTypes.SMOKE, muzzle[0], muzzle[1] + 0.05, muzzle[2], 0.0, 0.045, 0.0);
+				muzzleBlastPool.spawnBillboard(
+					muzzle[0], muzzle[1] + 0.05, muzzle[2],
+					(nextUnit() - 0.5f) * 0.25f, 0.55f + nextUnit() * 0.25f, (nextUnit() - 0.5f) * 0.25f,
+					1.4f, 0.35f,
+					0.08f, 0.36f,
+					(nextUnit() - 0.5f) * 1.2f,
+					0xB8BCB8, 0x909498,
+					0.32f, false, true,
+					0.75f
+				);
 			}
 		}
 
 		if ((curr.flags() & Sector0Flags.FLAG_FIRE_ACTIVE) != 0) {
 			double[] deck = interp.toWorldPoint("engine_deck", new float[] {0.0f, 27.0f, 48.0f}, 1.7f);
 			for (int i = 0; i < 2; i++) {
-				double ox = (((tickCounter + i) % 5) - 2) * 0.25;
-				double oz = (((tickCounter * 3 + i) % 5) - 2) * 0.25;
-				level.addParticle(ParticleTypes.FLAME, deck[0] + ox, deck[1], deck[2] + oz, 0.0, 0.09, 0.0);
+				double ox = (nextUnit() - 0.5f) * 0.9;
+				double oz = (nextUnit() - 0.5f) * 0.9;
+				muzzleBlastPool.spawnBillboard(
+					deck[0] + ox, deck[1] + 0.05, deck[2] + oz,
+					(nextUnit() - 0.5f) * 0.5f, 1.5f + nextUnit() * 1.2f, (nextUnit() - 0.5f) * 0.5f,
+					1.6f, 1.1f,
+					0.24f, 0.72f,
+					(nextUnit() - 0.5f) * 2.4f,
+					0xFFD048, 0xE8320A,
+					0.82f, true, true,
+					0.42f + nextUnit() * 0.20f
+				);
 			}
-			level.addParticle(ParticleTypes.LARGE_SMOKE, deck[0], deck[1] + 0.2, deck[2], 0.0, 0.14, 0.0);
+			if ((tickCounter & 1L) == 0L) {
+				muzzleBlastPool.spawnBillboard(
+					deck[0], deck[1] + 0.25, deck[2],
+					(nextUnit() - 0.5f) * 0.6f, 2.0f + nextUnit() * 1.0f, (nextUnit() - 0.5f) * 0.6f,
+					0.85f, 0.65f,
+					0.42f, 2.10f,
+					(nextUnit() - 0.5f) * 1.1f,
+					0x201E1C, 0x3D3B38,
+					0.74f, false, true,
+					2.4f + nextUnit() * 0.9f
+				);
+			}
 		}
 
 		if ((curr.flags() & Sector0Flags.FLAG_BLOWOUT_VENTING) != 0) {
 			double[] vent = resolveBlowoutOrigin(entity, interp);
-			for (int i = 0; i < 4; i++) {
-				double ox = (((tickCounter * 7 + i) % 5) - 2) * 0.18;
-				double oz = (((tickCounter * 11 + i) % 5) - 2) * 0.18;
-				level.addParticle(ParticleTypes.FLAME, vent[0] + ox, vent[1], vent[2] + oz, 0.0, 0.52 + i * 0.11, 0.0);
+			muzzleBlastPool.refreshBlowoutJet(entity.vehicleId(), vent[0], vent[1], vent[2]);
+			for (int i = 0; i < 3; i++) {
+				double ox = (nextUnit() - 0.5f) * 0.55;
+				double oz = (nextUnit() - 0.5f) * 0.55;
+				muzzleBlastPool.spawnBillboard(
+					vent[0] + ox, vent[1] + 0.2, vent[2] + oz,
+					(nextUnit() - 0.5f) * 0.9f, 5.8f + nextUnit() * 3.2f, (nextUnit() - 0.5f) * 0.9f,
+					1.3f, 1.8f,
+					0.36f, 1.15f,
+					(nextUnit() - 0.5f) * 3.0f,
+					0xFFF2A0, 0xF0440E,
+					0.88f, true, true,
+					0.42f + nextUnit() * 0.16f
+				);
 			}
-			level.addParticle(ParticleTypes.CAMPFIRE_SIGNAL_SMOKE, vent[0], vent[1] + 0.4, vent[2], 0.0, 0.28, 0.0);
+			muzzleBlastPool.spawnBillboard(
+				vent[0], vent[1] + 0.8, vent[2],
+				(nextUnit() - 0.5f) * 0.8f, 4.2f + nextUnit() * 1.8f, (nextUnit() - 0.5f) * 0.8f,
+				0.90f, 0.95f,
+				0.55f, 2.65f,
+				(nextUnit() - 0.5f) * 1.2f,
+				0xD8D4CC, 0x62605E,
+				0.72f, false, true,
+				2.3f + nextUnit() * 0.9f
+			);
+		}
+	}
+
+	private GroundSample stampTrackSide(
+		ClientLevel level,
+		int vehicleId,
+		boolean rightSide,
+		TrackSideDef side,
+		InterpolatedVehiclePose interp,
+		float[] wheelOffsets
+	) {
+		List<float[]> centers = side.roadwheelCenters();
+		if (centers.isEmpty()) {
+			return null;
+		}
+		int midIdx = centers.size() / 2;
+		float[] c = centers.get(midIdx);
+		float off = midIdx < wheelOffsets.length ? wheelOffsets[midIdx] : 0.0f;
+		double[] pt = interp.toWorldPoint(
+			side.rootBone(),
+			new float[] {c[0], c[1] + off - side.roadwheelRadius(), c[2]},
+			0.2f
+		);
+		GroundSample sample = findGroundSample(level, pt[0], pt[1], pt[2]);
+		long key = ((long) vehicleId << 1) | (rightSide ? 1L : 0L);
+		if (sample == null || !sample.profile().markable()) {
+			lastTrackStampByKey.remove(key);
+			return sample;
+		}
+
+		double gy = sample.surfaceY() + 0.018 + ((trackStampSeq & 3) * 0.0012);
+		double[] prev = lastTrackStampByKey.get(key);
+		if (prev == null) {
+			lastTrackStampByKey.put(key, new double[] {pt[0], gy, pt[2]});
+			return sample;
+		}
+		double dx = pt[0] - prev[0];
+		double dz = pt[2] - prev[2];
+		double dist = Math.hypot(dx, dz);
+		if (dist > TRACK_TELEPORT_RESET_M) {
+			prev[0] = pt[0];
+			prev[1] = gy;
+			prev[2] = pt[2];
+			return sample;
+		}
+		if (dist >= TRACK_STAMP_STEP_M) {
+			float yawRad = (float) Math.atan2(dx, dz);
+			double sx;
+			double sy;
+			double sz;
+			float lenM;
+			if (Math.abs(gy - prev[1]) <= 0.35) {
+				sx = (prev[0] + pt[0]) * 0.5;
+				sy = gy;
+				sz = (prev[2] + pt[2]) * 0.5;
+				lenM = Math.clamp((float) dist + 0.18f, 0.72f, 1.35f);
+			} else {
+				sx = pt[0];
+				sy = gy;
+				sz = pt[2];
+				lenM = 0.72f;
+			}
+			trackStampSeq++;
+			int treadRgb = sample.profile().treadRgb();
+			float treadAlpha = sample.profile().treadAlpha();
+			float bloodRatio = muzzleBlastPool.consumeBloodyTrackRatio(vehicleId, rightSide, sx, sz, (float) dist);
+			if (bloodRatio > 0.01f) {
+				treadRgb = lerpRgb(treadRgb, 0x72070C, bloodRatio);
+				treadAlpha = Math.max(treadAlpha, treadAlpha * (1.0f - bloodRatio) + 0.86f * bloodRatio);
+			}
+			muzzleBlastPool.spawnTrackMark(
+				sx, sy, sz,
+				yawRad,
+				0.62f, lenM,
+				treadRgb,
+				treadAlpha,
+				MuzzleBlastPool.TRACK_MARK_LIFETIME_S
+			);
+			prev[0] = pt[0];
+			prev[1] = gy;
+			prev[2] = pt[2];
+		}
+		return sample;
+	}
+
+	private static void accumulateVehicleDirt(
+		VehicleClientEntity entity,
+		GroundSample left,
+		GroundSample right,
+		double speedMps,
+		float leftSlip,
+		float rightSlip
+	) {
+		float maxSlip = Math.max(Math.abs(leftSlip), Math.abs(rightSlip));
+		float driveIntensity = (float) speedMps + maxSlip * 2.5f;
+		if (driveIntensity < 0.40f) {
+			return;
+		}
+		TerrainProfile best = null;
+		if (left != null && left.profile().dirtMult() > 0.0f) {
+			best = left.profile();
+		}
+		if (right != null && right.profile().dirtMult() > (best != null ? best.dirtMult() : 0.0f)) {
+			best = right.profile();
+		}
+		if (best == null) {
+			return;
+		}
+		float gain = Math.min(0.025f, driveIntensity * 0.0075f * best.dirtMult() * TICK_DT_S);
+		if (gain > 1e-5f) {
+			entity.accumulateDirt(gain, best.dirtTintRgb());
 		}
 	}
 
@@ -272,16 +836,18 @@ public final class Sector0ParticleEmitter {
 		double speedMps
 	) {
 		float absSlip = Math.abs(slip);
-		if (speedMps < 0.65 && absSlip < 0.18f) {
+		if (speedMps < 0.65 && absSlip < 0.16f) {
 			return;
 		}
 		List<float[]> centers = side.roadwheelCenters();
 		if (centers.isEmpty()) {
 			return;
 		}
-		int count = speedMps > 5.0 || absSlip > 0.35f ? 2 : 1;
+		float[] rearDir = interp.toWorldDirection(side.rootBone(), new float[] {0.0f, 0.28f, slip >= 0.0f ? 1.0f : -1.0f});
+		boolean heavySpin = absSlip > 0.35f;
+		int count = heavySpin ? 3 : (speedMps > 5.0 ? 2 : 1);
 		for (int k = 0; k < count; k++) {
-			int idx = (int) ((tickCounter + k * 3L) % centers.size());
+			int idx = (int) ((tickCounter + k * 2L) % centers.size());
 			float[] c = centers.get(idx);
 			float off = idx < wheelOffsets.length ? wheelOffsets[idx] : 0.0f;
 			double[] pt = interp.toWorldPoint(
@@ -289,34 +855,147 @@ public final class Sector0ParticleEmitter {
 				new float[] {c[0], c[1] + off - side.roadwheelRadius(), c[2]},
 				0.2f
 			);
-			BlockState ground = findGroundBlock(level, pt[0], pt[1], pt[2]);
-			if (ground == null) {
+			GroundSample sample = findGroundSample(level, pt[0], pt[1], pt[2]);
+			if (sample == null) {
 				continue;
 			}
-			double vx = (((tickCounter + idx) % 5) - 2) * 0.03;
-			double vy = 0.08 + Math.min(speedMps * 0.012, 0.18);
-			double vz = (((tickCounter * 3 + idx) % 5) - 2) * 0.03;
+			TerrainProfile prof = sample.profile();
+			float kickSpd = heavySpin ? (2.8f + Math.min(absSlip, 1.0f) * 3.8f) : (0.9f + (float) Math.min(speedMps * 0.28, 3.2));
+			float spreadX = (nextUnit() - 0.5f) * 1.4f;
+			float spreadZ = (nextUnit() - 0.5f) * 1.4f;
 
-			if (ground.is(BlockTags.SNOW)) {
-				level.addParticle(ParticleTypes.SNOWFLAKE, pt[0], pt[1] + 0.08, pt[2], vx, vy, vz);
-				level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), pt[0], pt[1] + 0.06, pt[2], vx, vy, vz);
-			} else if (ground.is(BlockTags.SAND)) {
-				level.addParticle(SAND_DUST, pt[0], pt[1] + 0.1, pt[2], vx, vy, vz);
-				level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), pt[0], pt[1] + 0.06, pt[2], vx, vy, vz);
-			} else if (ground.is(BlockTags.MUD) || ground.is(BlockTags.DIRT)) {
-				level.addParticle(MUD_DUST, pt[0], pt[1] + 0.1, pt[2], vx, vy, vz);
-				level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), pt[0], pt[1] + 0.06, pt[2], vx, vy, vz);
-			} else {
-				level.addParticle(STONE_DUST, pt[0], pt[1] + 0.08, pt[2], vx, vy * 0.8, vz);
-				if (absSlip > 0.25f) {
-					level.addParticle(ParticleTypes.ELECTRIC_SPARK, pt[0], pt[1] + 0.06, pt[2], vx * 2.0, vy * 1.3, vz * 2.0);
-				}
+			// Soft terrain-tinted volumetric dust cloud billowing behind track.
+			if (heavySpin || speedMps > 2.2 || (tickCounter & 1L) == 0L) {
+				muzzleBlastPool.spawnBillboard(
+					pt[0], pt[1] + 0.14, pt[2],
+					rearDir[0] * kickSpd * 0.45f + spreadX * 0.45f,
+					0.55f + Math.min((float) speedMps * 0.08f, 1.1f) + (heavySpin ? 0.65f : 0.0f),
+					rearDir[2] * kickSpd * 0.45f + spreadZ * 0.45f,
+					1.75f, 0.22f,
+					0.22f + nextUnit() * 0.10f,
+					0.95f + Math.min((float) speedMps * 0.04f, 0.55f) + (heavySpin ? 0.35f : 0.0f),
+					(nextUnit() - 0.5f) * 1.4f,
+					prof.dustRgb(), prof.dustRgb(),
+					heavySpin ? 0.58f : 0.46f,
+					false, false,
+					0.85f + nextUnit() * 0.55f
+				);
+			}
+
+			// Genuine flying 3D dirt/mud/sand/snow clods kicked upward & rearward off the track pads.
+			int clodCount = heavySpin ? 2 : 1;
+			for (int j = 0; j < clodCount; j++) {
+				int clodRgb = ((tickCounter + j + idx) & 1L) == 0L ? prof.clodRgb() : prof.clodAltRgb();
+				float clodSpd = kickSpd * (0.85f + nextUnit() * 0.65f);
+				muzzleBlastPool.spawnDirtClod(
+					pt[0] + (nextUnit() - 0.5f) * 0.25,
+					pt[1] + 0.10,
+					pt[2] + (nextUnit() - 0.5f) * 0.25,
+					rearDir[0] * clodSpd + (nextUnit() - 0.5f) * 1.8f,
+					1.8f + Math.min((float) speedMps * 0.18f, 2.6f) + (heavySpin ? 1.5f : 0.0f) + nextUnit() * 1.2f,
+					rearDir[2] * clodSpd + (nextUnit() - 0.5f) * 1.8f,
+					sample.surfaceY(),
+					0.048f + nextUnit() * 0.052f,
+					clodRgb,
+					0.65f + nextUnit() * 0.50f
+				);
+			}
+
+			// Steel-on-stone slip sparks on hard rock/concrete.
+			if (prof.sparkable() && absSlip > 0.26f) {
+				muzzleBlastPool.spawnSpark(
+					pt[0], pt[1] + 0.08, pt[2],
+					rearDir[0] * 7.5f + spreadX * 2.4f,
+					2.4f + nextUnit() * 2.2f,
+					rearDir[2] * 7.5f + spreadZ * 2.4f,
+					0.24f + nextUnit() * 0.18f,
+					0xFFE498
+				);
 			}
 		}
 	}
 
-	private void emitExhaustSmoke(
+	private void emitLandingDustBurst(
 		ClientLevel level,
+		TrackSideDef side,
+		InterpolatedVehiclePose interp,
+		float[] wheelOffsets
+	) {
+		List<float[]> centers = side.roadwheelCenters();
+		if (centers.isEmpty()) {
+			return;
+		}
+		for (int i = 0; i < centers.size(); i += 2) {
+			float[] c = centers.get(i);
+			float off = i < wheelOffsets.length ? wheelOffsets[i] : 0.0f;
+			double[] pt = interp.toWorldPoint(
+				side.rootBone(),
+				new float[] {c[0], c[1] + off - side.roadwheelRadius(), c[2]},
+				0.2f
+			);
+			GroundSample sample = findGroundSample(level, pt[0], pt[1], pt[2]);
+			if (sample == null) {
+				continue;
+			}
+			TerrainProfile prof = sample.profile();
+			float[] outDir = interp.toWorldDirection(side.rootBone(), new float[] {c[0] >= 0.0f ? 1.0f : -1.0f, 0.25f, 0.0f});
+			muzzleBlastPool.spawnBillboard(
+				pt[0], pt[1] + 0.14, pt[2],
+				outDir[0] * 3.2f, 0.9f + nextUnit() * 0.6f, outDir[2] * 3.2f,
+				1.9f, 0.18f,
+				0.35f, 1.45f,
+				(nextUnit() - 0.5f) * 1.5f,
+				prof.dustRgb(), prof.dustRgb(),
+				0.58f, false, false,
+				1.15f + nextUnit() * 0.45f
+			);
+			for (int j = 0; j < 2; j++) {
+				muzzleBlastPool.spawnDirtClod(
+					pt[0], pt[1] + 0.10, pt[2],
+					outDir[0] * (2.6f + nextUnit() * 2.2f) + (nextUnit() - 0.5f) * 1.2f,
+					2.4f + nextUnit() * 2.0f,
+					outDir[2] * (2.6f + nextUnit() * 2.2f) + (nextUnit() - 0.5f) * 1.2f,
+					sample.surfaceY(),
+					0.055f + nextUnit() * 0.05f,
+					(j & 1) == 0 ? prof.clodRgb() : prof.clodAltRgb(),
+					0.80f + nextUnit() * 0.40f
+				);
+			}
+		}
+	}
+
+	private void emitTrackSnapBurst(TrackSideDef side, InterpolatedVehiclePose interp) {
+		List<float[]> centers = side.roadwheelCenters();
+		if (centers.isEmpty()) {
+			return;
+		}
+		for (int i = 0; i < centers.size(); i += 2) {
+			float[] c = centers.get(i);
+			double[] pt = interp.toWorldPoint(side.rootBone(), new float[] {c[0], c[1] + 2.0f, c[2]}, 0.5f);
+			for (int s = 0; s < 3; s++) {
+				muzzleBlastPool.spawnSpark(
+					pt[0], pt[1], pt[2],
+					(nextUnit() - 0.5f) * 8.0f,
+					2.5f + nextUnit() * 5.0f,
+					(nextUnit() - 0.5f) * 8.0f,
+					0.35f + nextUnit() * 0.25f,
+					0xFFE498
+				);
+			}
+			muzzleBlastPool.spawnDirtClod(
+				pt[0], pt[1], pt[2],
+				(nextUnit() - 0.5f) * 4.5f,
+				2.8f + nextUnit() * 3.5f,
+				(nextUnit() - 0.5f) * 4.5f,
+				Math.floor(pt[1]),
+				0.08f,
+				0x2B2A29,
+				1.1f + nextUnit() * 0.5f
+			);
+		}
+	}
+
+	private void emitExhaustSmoke(
 		List<ExhaustDef> exhausts,
 		InterpolatedVehiclePose interp,
 		float engineRpm,
@@ -326,27 +1005,173 @@ public final class Sector0ParticleEmitter {
 			return;
 		}
 		float rpmNorm = Math.clamp(engineRpm / 3000.0f, 0.1f, 1.0f);
-		int interval = engineDamaged ? 1 : (rpmNorm > 0.55f ? 1 : 2);
+		int interval = engineDamaged ? 1 : (rpmNorm > 0.55f ? 2 : 3);
 		if ((tickCounter % interval) != 0) {
 			return;
 		}
 		for (ExhaustDef ex : exhausts) {
 			double[] pos = interp.toWorldPoint(ex.parentBone(), ex.pos(), 1.2f);
 			float[] dir = interp.toWorldDirection(ex.parentBone(), ex.dir());
-			float speed = 0.08f + rpmNorm * 0.14f;
-			level.addParticle(
-				engineDamaged ? ParticleTypes.LARGE_SMOKE : ParticleTypes.SMOKE,
+			float speed = 1.6f + rpmNorm * 2.6f;
+			int startRgb = engineDamaged ? 0x262422 : 0x5E5D5C;
+			int endRgb = engineDamaged ? 0x4E4C4A : 0x94969A;
+			float alpha = engineDamaged ? 0.66f : (0.24f + rpmNorm * 0.16f);
+			muzzleBlastPool.spawnBillboard(
 				pos[0], pos[1], pos[2],
-				dir[0] * speed, dir[1] * speed + 0.04, dir[2] * speed
+				dir[0] * speed + (nextUnit() - 0.5f) * 0.35f,
+				dir[1] * speed + 0.45f + nextUnit() * 0.25f,
+				dir[2] * speed + (nextUnit() - 0.5f) * 0.35f,
+				1.35f, 0.60f,
+				engineDamaged ? 0.24f : 0.16f,
+				engineDamaged ? 1.35f : (0.72f + rpmNorm * 0.35f),
+				(nextUnit() - 0.5f) * 1.3f,
+				startRgb, endRgb,
+				alpha, false, true,
+				engineDamaged ? 1.85f : (1.10f + rpmNorm * 0.35f)
 			);
-			if (!engineDamaged && rpmNorm > 0.72f && (tickCounter % 2 == 0)) {
-				level.addParticle(
-					ParticleTypes.WHITE_SMOKE,
-					pos[0], pos[1], pos[2],
-					dir[0] * speed * 1.1, dir[1] * speed + 0.05, dir[2] * speed * 1.1
+		}
+	}
+
+	private void emitKnockedOutWreckSmoke(VehicleClientEntity entity, InterpolatedVehiclePose interp) {
+		long phase = tickCounter + entity.vehicleId() * 5L;
+		if (entity.isTurretDetached()) {
+			// Variation 1 (Catastrophic Turret-Toss Wreck): raging open turret-ring inferno, pitch-black oil plume & embers.
+			double[] ring = interp.toWorldPoint("hull_body", new float[] {0.0f, 25.0f, 0.0f}, 1.6f);
+			if ((phase % 2) == 0) {
+				double ox = (nextUnit() - 0.5f) * 1.1;
+				double oz = (nextUnit() - 0.5f) * 1.1;
+				muzzleBlastPool.spawnBillboard(
+					ring[0] + ox, ring[1] + 0.25, ring[2] + oz,
+					(nextUnit() - 0.5f) * 0.65f, 2.7f + nextUnit() * 1.3f, (nextUnit() - 0.5f) * 0.65f,
+					0.48f, 0.65f,
+					0.62f + nextUnit() * 0.22f,
+					3.10f + nextUnit() * 1.05f,
+					(nextUnit() - 0.5f) * 1.1f,
+					0x141212, 0x343230,
+					0.84f, false, true,
+					3.8f + nextUnit() * 1.4f
 				);
 			}
+			for (int i = 0; i < 2; i++) {
+				double ox = (nextUnit() - 0.5f) * 1.05;
+				double oz = (nextUnit() - 0.5f) * 1.05;
+				muzzleBlastPool.spawnBillboard(
+					ring[0] + ox, ring[1] + 0.14, ring[2] + oz,
+					(nextUnit() - 0.5f) * 0.55f, 2.2f + nextUnit() * 1.6f, (nextUnit() - 0.5f) * 0.55f,
+					1.4f, 1.3f,
+					0.36f + nextUnit() * 0.14f, 1.05f + nextUnit() * 0.30f,
+					(nextUnit() - 0.5f) * 2.5f,
+					0xFFE064, 0xDF2808,
+					0.88f, true, true,
+					0.52f + nextUnit() * 0.26f
+				);
+			}
+			if ((phase % 4) == 0) {
+				muzzleBlastPool.spawnSpark(
+					ring[0] + (nextUnit() - 0.5f) * 0.9,
+					ring[1] + 0.35,
+					ring[2] + (nextUnit() - 0.5f) * 0.9,
+					(nextUnit() - 0.5f) * 2.6f,
+					4.5f + nextUnit() * 4.2f,
+					(nextUnit() - 0.5f) * 2.6f,
+					0.65f + nextUnit() * 0.45f,
+					0xFFE078
+				);
+			}
+			return;
 		}
+
+		// Variation 2 (Crew-KO / Engine Burn-Down Wreck, turret attached): smoldering hatches/engine deck + secondary cookoff pops.
+		if ((phase % 3) == 0) {
+			double[] deck = interp.toWorldPoint("hull_body", new float[] {0.0f, 25.0f, 26.0f}, 1.6f);
+			muzzleBlastPool.spawnBillboard(
+				deck[0] + (nextUnit() - 0.5f) * 0.9, deck[1] + 0.15, deck[2] + (nextUnit() - 0.5f) * 0.9,
+				(nextUnit() - 0.5f) * 0.45f, 1.7f + nextUnit() * 0.8f, (nextUnit() - 0.5f) * 0.45f,
+				0.60f, 0.45f,
+				0.42f + nextUnit() * 0.16f,
+				2.15f + nextUnit() * 0.75f,
+				(nextUnit() - 0.5f) * 0.9f,
+				0x242220, 0x4E4C4A,
+				0.68f, false, true,
+				3.0f + nextUnit() * 1.1f
+			);
+		}
+		if ((phase % 4) == 0) {
+			double[] hatch = interp.toWorldPoint("turret", new float[] {0.0f, 40.0f, 4.0f}, 2.4f);
+			muzzleBlastPool.spawnBillboard(
+				hatch[0] + (nextUnit() - 0.5f) * 0.55, hatch[1] + 0.08, hatch[2] + (nextUnit() - 0.5f) * 0.55,
+				(nextUnit() - 0.5f) * 0.35f, 1.3f + nextUnit() * 0.9f, (nextUnit() - 0.5f) * 0.35f,
+				1.7f, 0.9f,
+				0.22f + nextUnit() * 0.08f, 0.68f + nextUnit() * 0.22f,
+				(nextUnit() - 0.5f) * 2.0f,
+				0xFFBE38, 0xDC300A,
+				0.74f, true, true,
+				0.40f + nextUnit() * 0.20f
+			);
+		}
+		// Periodic secondary cookoff spark pops venting out of turret hatches (~every 1.8 s).
+		if ((phase % 37) == 0) {
+			double[] hatch = interp.toWorldPoint("turret", new float[] {0.0f, 41.0f, 2.0f}, 2.45f);
+			for (int i = 0; i < 8; i++) {
+				muzzleBlastPool.spawnSpark(
+					hatch[0], hatch[1], hatch[2],
+					(nextUnit() - 0.5f) * 5.2f,
+					4.0f + nextUnit() * 5.5f,
+					(nextUnit() - 0.5f) * 5.2f,
+					0.45f + nextUnit() * 0.35f,
+					(i & 1) == 0 ? 0xFFF4B8 : 0xFF8420
+				);
+			}
+			muzzleBlastPool.spawnBillboard(
+				hatch[0], hatch[1] + 0.15, hatch[2],
+				0.0f, 2.6f, 0.0f,
+				2.0f, 1.0f,
+				0.35f, 1.15f,
+				(nextUnit() - 0.5f) * 2.4f,
+				0xFFF2AA, 0xE8440E,
+				0.88f, true, true,
+				0.32f
+			);
+		}
+	}
+
+	private static boolean isVehicleGettingWashed(ClientLevel level, double[] pos) {
+		if (pos == null || pos.length < 3) {
+			return false;
+		}
+		BlockPos lower = BlockPos.containing(pos[0], pos[1] + 0.35, pos[2]);
+		if (level.getFluidState(lower).is(FluidTags.WATER)) {
+			return true;
+		}
+		BlockPos roof = BlockPos.containing(pos[0], pos[1] + 2.5, pos[2]);
+		return level.isRainingAt(roof);
+	}
+
+	private static TerrainProfile classifyTerrain(BlockState ground) {
+		if (ground.is(BlockTags.MUD)) {
+			return PROF_MUD;
+		}
+		if (ground.is(BlockTags.SAND)) {
+			return PROF_SAND;
+		}
+		if (ground.is(BlockTags.SNOW)) {
+			return PROF_SNOW;
+		}
+		if (ground.is(Blocks.GRASS_BLOCK) || ground.is(Blocks.PODZOL) || ground.is(Blocks.MYCELIUM)) {
+			return PROF_GRASS;
+		}
+		if (ground.is(BlockTags.DIRT)
+			|| ground.is(Blocks.FARMLAND)
+			|| ground.is(Blocks.DIRT_PATH)
+			|| ground.is(Blocks.CLAY)
+			|| ground.is(Blocks.SOUL_SAND)
+			|| ground.is(Blocks.SOUL_SOIL)) {
+			return PROF_DIRT;
+		}
+		if (ground.is(Blocks.GRAVEL) || ground.is(Blocks.SUSPICIOUS_GRAVEL)) {
+			return PROF_GRAVEL;
+		}
+		return PROF_STONE;
 	}
 
 	private static double[] resolveBlowoutOrigin(VehicleClientEntity entity, InterpolatedVehiclePose interp) {
@@ -357,14 +1182,18 @@ public final class Sector0ParticleEmitter {
 		return interp.toWorldPoint("bustle", new float[] {0.0f, 38.9f, 28.8f}, 2.45f);
 	}
 
-	private static BlockState findGroundBlock(ClientLevel level, double x, double y, double z) {
+	private static GroundSample findGroundSample(ClientLevel level, double x, double y, double z) {
 		BlockPos pos = BlockPos.containing(x, y - 0.25, z);
 		BlockState state = level.getBlockState(pos);
-		if (!state.isAir()) {
-			return state;
+		if (!state.isAir() && !state.getCollisionShape(level, pos).isEmpty()) {
+			return new GroundSample(pos, state, classifyTerrain(state));
 		}
-		BlockState below = level.getBlockState(pos.below());
-		return below.isAir() ? null : below;
+		BlockPos belowPos = pos.below();
+		BlockState below = level.getBlockState(belowPos);
+		if (!below.isAir() && !below.getCollisionShape(level, belowPos).isEmpty()) {
+			return new GroundSample(belowPos, below, classifyTerrain(below));
+		}
+		return null;
 	}
 
 	private static float findModuleHp(List<ModuleStatusEntry> modules, String id) {
@@ -374,5 +1203,20 @@ public final class Sector0ParticleEmitter {
 			}
 		}
 		return 1.0f;
+	}
+
+	private float nextUnit() {
+		int h = (++rngCounter) * 747796405 + 289133645;
+		h = ((h >>> ((h >>> 28) + 4)) ^ h) * 277803737;
+		h = h ^ (h >>> 22);
+		return (h & 0xFFFF) / 65535.0f;
+	}
+
+	private static int lerpRgb(int c0, int c1, float t) {
+		float cl = Math.clamp(t, 0.0f, 1.0f);
+		int r = Math.round(((c0 >>> 16) & 0xFF) + (((c1 >>> 16) & 0xFF) - ((c0 >>> 16) & 0xFF)) * cl);
+		int g = Math.round(((c0 >>> 8) & 0xFF) + (((c1 >>> 8) & 0xFF) - ((c0 >>> 8) & 0xFF)) * cl);
+		int b = Math.round((c0 & 0xFF) + ((c1 & 0xFF) - (c0 & 0xFF)) * cl);
+		return (Math.clamp(r, 0, 255) << 16) | (Math.clamp(g, 0, 255) << 8) | Math.clamp(b, 0, 255);
 	}
 }

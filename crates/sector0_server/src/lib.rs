@@ -9,11 +9,11 @@ pub mod commands;
 pub mod destruct_plugin;
 pub mod medical_plugin;
 pub mod net_bridge;
+pub mod npc_plugin;
 pub mod proving_ground;
 pub mod vehicle_plugin;
 
 use bevy_app::{App, Plugin};
-use bevy_ecs::entity::Entity;
 use mcrs_minecraft_engine_world::world::sub_app::{AddDimensionPlugins, DimensionLabel};
 
 use ballistics_plugin::Sector0BallisticsPlugin;
@@ -21,12 +21,9 @@ use commands::Sector0CommandsPlugin;
 use destruct_plugin::Sector0DestructPlugin;
 use medical_plugin::Sector0MedicalPlugin;
 use net_bridge::Sector0NetBridgePlugin;
+use npc_plugin::Sector0NpcPlugin;
 use proving_ground::Sector0ProvingGroundPlugin;
 use vehicle_plugin::Sector0VehiclePlugin;
-
-pub(crate) fn broadcast_dim(dimension: Entity, label: Option<&DimensionLabel>) -> Entity {
-    label.map_or(dimension, |l| l.0)
-}
 
 pub(crate) fn add_dimension_scoped_plugin<P: Plugin + Clone>(
     app: &mut App,
@@ -50,6 +47,7 @@ impl Plugin for Sector0ServerPlugin {
             Sector0BallisticsPlugin,
             Sector0DestructPlugin,
             Sector0MedicalPlugin,
+            Sector0NpcPlugin,
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,
         ));

@@ -3,9 +3,15 @@
 	"package": "com.sector0.client.mixin",
 	"compatibilityLevel": "JAVA_25",
 	"client": [
+		"AvatarRendererMixin",
 		"CameraMixin",
+		"EntityCollisionMixin",
+		"EntityRenderDispatcherMixin",
 		"GameRendererMixin",
+		"HudMixin",
 		"KeyboardInputMixin",
+		"LevelRendererMixin",
+		"MinecraftMixin",
 		"MouseHandlerMixin"
 	],
 	"injectors": {

@@ -182,6 +182,31 @@ public final class Sector0Messages {
 		}
 	}
 
+	public enum NpcPosture implements WireTagged {
+		STANDING(0),
+		LEANING(1),
+		KNOCKED_DOWN(2),
+		GETTING_UP(3),
+		DEAD_INTACT(4),
+		DEAD_CRUSHED(5),
+		DEAD_TORN_OPEN(6);
+
+		private final int wireTag;
+
+		NpcPosture(int wireTag) {
+			this.wireTag = wireTag;
+		}
+
+		@Override
+		public int wireTag() {
+			return wireTag;
+		}
+
+		public static NpcPosture fromWire(int raw) throws Sector0ProtocolException {
+			return fromWireTag(values(), raw, "npc_posture");
+		}
+	}
+
 	private static float[] copyVec3(float[] vec, String name) {
 		Objects.requireNonNull(vec, name);
 		if (vec.length != 3) {
@@ -337,7 +362,8 @@ public final class Sector0Messages {
 
 	public sealed interface ServerMessage permits
 		VehicleSpawn, VehicleDespawn, VehicleState, ProjectileSpawn, ProjectileImpact,
-		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll {
+		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy,
+		RagdollNpcBatch, RagdollNpcDespawn {
 	}
 
 	public record VehicleSpawn(
@@ -838,5 +864,78 @@ public final class Sector0Messages {
 			return "CorpseRagdoll[entityId=" + entityId + ", dismemberment=" + dismemberment
 				+ ", destroyedZone=" + destroyedZone + ", spawnBloodPool=" + spawnBloodPool + "]";
 		}
+	}
+
+	public record SeatOccupantEntry(String seatId, int playerEntityId) {
+		public SeatOccupantEntry {
+			Objects.requireNonNull(seatId, "seatId");
+		}
+	}
+
+	public record SeatOccupancy(int vehicleId, List<SeatOccupantEntry> occupants) implements ServerMessage {
+		public SeatOccupancy {
+			occupants = List.copyOf(Objects.requireNonNull(occupants, "occupants"));
+		}
+	}
+
+	public record RagdollNpcEntry(
+		int npcId,
+		double[] pos,
+		float[] vel,
+		float yawRad,
+		NpcPosture posture,
+		float leanDirRad,
+		float animProgress,
+		int destroyedZonesMask,
+		float[] impulse,
+		int eventSeq
+	) {
+		public RagdollNpcEntry {
+			pos = copyVec3(pos, "pos");
+			vel = copyVec3(vel, "vel");
+			Objects.requireNonNull(posture, "posture");
+			impulse = copyVec3(impulse, "impulse");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof RagdollNpcEntry other
+				&& npcId == other.npcId
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(vel, other.vel)
+				&& Float.compare(yawRad, other.yawRad) == 0
+				&& posture == other.posture
+				&& Float.compare(leanDirRad, other.leanDirRad) == 0
+				&& Float.compare(animProgress, other.animProgress) == 0
+				&& destroyedZonesMask == other.destroyedZonesMask
+				&& Arrays.equals(impulse, other.impulse)
+				&& eventSeq == other.eventSeq;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				npcId, Arrays.hashCode(pos), Arrays.hashCode(vel), yawRad,
+				posture, leanDirRad, animProgress, destroyedZonesMask,
+				Arrays.hashCode(impulse), eventSeq
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "RagdollNpcEntry[npcId=" + npcId + ", pos=" + Arrays.toString(pos)
+				+ ", posture=" + posture + ", animProgress=" + animProgress
+				+ ", destroyedZonesMask=0x" + Integer.toHexString(destroyedZonesMask)
+				+ ", eventSeq=" + eventSeq + "]";
+		}
+	}
+
+	public record RagdollNpcBatch(List<RagdollNpcEntry> npcs) implements ServerMessage {
+		public RagdollNpcBatch {
+			npcs = List.copyOf(Objects.requireNonNull(npcs, "npcs"));
+		}
+	}
+
+	public record RagdollNpcDespawn(int npcId) implements ServerMessage {
 	}
 }

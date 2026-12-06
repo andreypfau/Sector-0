@@ -25,6 +25,8 @@ pub enum ProtocolError {
     },
     #[error("non-finite float in {field}")]
     NonFiniteFloat { field: &'static str },
+    #[error("float out of range in {field}")]
+    OutOfRange { field: &'static str },
     #[error("invalid UTF-8 string in {field}")]
     InvalidUtf8 { field: &'static str },
     #[error("trailing unread bytes: {0}")]
@@ -219,6 +221,23 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             })?;
             w.write_bool(m.spawn_blood_pool);
         }
+        ServerMessage::SeatOccupancy(m) => {
+            w.write_u8(0x0C);
+            w.write_u32(m.vehicle_id);
+            w.write_slice("occupants", &m.occupants, MAX_SEAT_OCCUPANTS, |w, entry| {
+                w.write_str("seat_id", &entry.seat_id)?;
+                w.write_u32(entry.player_entity_id);
+                Ok(())
+            })?;
+        }
+        ServerMessage::RagdollNpcBatch(m) => {
+            w.write_u8(0x0D);
+            encode_ragdoll_npc_batch(&mut w, m)?;
+        }
+        ServerMessage::RagdollNpcDespawn(npc_id) => {
+            w.write_u8(0x0E);
+            w.write_u32(*npc_id);
+        }
     }
     w.finish()
 }
@@ -301,6 +320,17 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             destroyed_zone: r.read_opt("destroyed_zone", |r| BodyZone::try_from(r.read_u8()?))?,
             spawn_blood_pool: r.read_bool("spawn_blood_pool")?,
         }),
+        0x0C => ServerMessage::SeatOccupancy(SeatOccupancyMsg {
+            vehicle_id: r.read_u32()?,
+            occupants: r.read_vec("occupants", MAX_SEAT_OCCUPANTS, |r| {
+                Ok(SeatOccupantEntry {
+                    seat_id: r.read_str("seat_id")?,
+                    player_entity_id: r.read_u32()?,
+                })
+            })?,
+        }),
+        0x0D => ServerMessage::RagdollNpcBatch(decode_ragdoll_npc_batch(&mut r)?),
+        0x0E => ServerMessage::RagdollNpcDespawn(r.read_u32()?),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
     r.finish()?;
@@ -511,6 +541,88 @@ fn decode_zone(r: &mut Reader<'_>) -> Result<ZoneHealthEntry, ProtocolError> {
         fractured: r.read_bool("fractured")?,
         bleeding: r.read_bool("bleeding")?,
     })
+}
+
+fn validate_unit_progress(v: f32) -> Result<f32, ProtocolError> {
+    if !v.is_finite() {
+        return Err(ProtocolError::NonFiniteFloat {
+            field: "anim_progress",
+        });
+    }
+    if !(0.0..=1.0).contains(&v) {
+        return Err(ProtocolError::OutOfRange {
+            field: "anim_progress",
+        });
+    }
+    Ok(v)
+}
+
+fn encode_ragdoll_npc_batch(w: &mut Writer, m: &RagdollNpcBatchMsg) -> Result<(), ProtocolError> {
+    let len = m.npcs.len();
+    if len > MAX_RAGDOLL_NPCS {
+        return Err(ProtocolError::LimitExceeded {
+            field: "npcs",
+            len,
+            max: MAX_RAGDOLL_NPCS,
+        });
+    }
+    let count = u8::try_from(len).map_err(|_| ProtocolError::LimitExceeded {
+        field: "npcs",
+        len,
+        max: MAX_RAGDOLL_NPCS,
+    })?;
+    w.write_u8(count);
+    for entry in &m.npcs {
+        w.write_u32(entry.npc_id);
+        w.write_vec3_f64("pos", entry.pos)?;
+        w.write_vec3_f32("vel", entry.vel)?;
+        w.write_f32("yaw_rad", entry.yaw_rad)?;
+        w.write_u8(entry.posture as u8);
+        w.write_f32("lean_dir_rad", entry.lean_dir_rad)?;
+        let anim_progress = validate_unit_progress(entry.anim_progress)?;
+        w.write_f32("anim_progress", anim_progress)?;
+        w.write_u8(entry.destroyed_zones_mask);
+        w.write_vec3_f32("impulse", entry.impulse)?;
+        w.write_u16(entry.event_seq);
+    }
+    Ok(())
+}
+
+fn decode_ragdoll_npc_batch(r: &mut Reader<'_>) -> Result<RagdollNpcBatchMsg, ProtocolError> {
+    let count = usize::from(r.read_u8()?);
+    if count > MAX_RAGDOLL_NPCS {
+        return Err(ProtocolError::LimitExceeded {
+            field: "npcs",
+            len: count,
+            max: MAX_RAGDOLL_NPCS,
+        });
+    }
+    let mut npcs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let npc_id = r.read_u32()?;
+        let pos = r.read_vec3_f64("pos")?;
+        let vel = r.read_vec3_f32("vel")?;
+        let yaw_rad = r.read_f32("yaw_rad")?;
+        let posture = NpcPosture::try_from(r.read_u8()?)?;
+        let lean_dir_rad = r.read_f32("lean_dir_rad")?;
+        let anim_progress = validate_unit_progress(r.read_f32("anim_progress")?)?;
+        let destroyed_zones_mask = r.read_u8()?;
+        let impulse = r.read_vec3_f32("impulse")?;
+        let event_seq = r.read_u16()?;
+        npcs.push(RagdollNpcEntry {
+            npc_id,
+            pos,
+            vel,
+            yaw_rad,
+            posture,
+            lean_dir_rad,
+            anim_progress,
+            destroyed_zones_mask,
+            impulse,
+            event_seq,
+        });
+    }
+    Ok(RagdollNpcBatchMsg { npcs })
 }
 
 struct Writer {

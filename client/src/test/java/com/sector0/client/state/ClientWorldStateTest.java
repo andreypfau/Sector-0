@@ -14,9 +14,19 @@ import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
+import com.sector0.client.render.InterpolationMath;
+import com.sector0.client.state.ClientWorldState.ActiveProjectile;
+import com.sector0.client.state.ClientWorldState.RagdollNpcClientState;
+import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
@@ -204,5 +214,227 @@ class ClientWorldStateTest {
 		assertTrue(world.drainPendingShotEvents().isEmpty());
 		assertTrue(world.drainPendingImpactEvents().isEmpty());
 		assertEquals(1, clearCallbacks.get());
+	}
+
+	@Test
+	void reconcilesSeatOccupancyForLocalAndRemotePlayers() {
+		ClientWorldState world = new ClientWorldState();
+		world.setLocalPlayerEntityId(101);
+		world.apply(spawn(7), 100L);
+		world.apply(spawn(8), 100L);
+
+		assertFalse(world.isPlayerSeated(101));
+		assertFalse(world.isPlayerSeated(202));
+
+		world.apply(new SeatOccupancy(7, List.of(
+			new SeatOccupantEntry("driver_main", 101),
+			new SeatOccupantEntry("rcws_mg", 202)
+		)), 150L);
+
+		assertTrue(world.isPlayerSeated(101));
+		assertTrue(world.isPlayerSeated(202));
+		assertEquals(new ClientWorldState.SeatBinding(7, "driver_main"), world.localSeat().orElseThrow());
+		assertEquals(101, world.seatOccupants(7).get("driver_main"));
+		assertEquals(202, world.seatOccupants(7).get("rcws_mg"));
+
+		// SeatOccupancy for another vehicle must NOT disturb localSeat in vehicle 7.
+		world.apply(new SeatOccupancy(8, List.of(new SeatOccupantEntry("driver_main", 303))), 160L);
+		assertEquals(new ClientWorldState.SeatBinding(7, "driver_main"), world.localSeat().orElseThrow());
+		assertTrue(world.isPlayerSeated(303));
+
+		// Server evicts local player 101 from vehicle 7 while remote player 202 stays seated.
+		world.apply(new SeatOccupancy(7, List.of(new SeatOccupantEntry("rcws_mg", 202))), 200L);
+		assertTrue(world.localSeat().isEmpty());
+		assertFalse(world.isPlayerSeated(101));
+		assertTrue(world.isPlayerSeated(202));
+
+		// Despawning vehicle 7 clears its remote occupant tracking too.
+		world.apply(new VehicleDespawn(7), 250L);
+		assertFalse(world.isPlayerSeated(202));
+		assertTrue(world.seatOccupants(7).isEmpty());
+	}
+
+	@Test
+	void tracksProjectileOriginDistanceAndPerVehicleBarrelRecoil() {
+		ClientWorldState world = new ClientWorldState();
+		long t0Ns = 10_000_000_000L;
+		world.apply(spawn(7), 10_000L, t0Ns);
+		VehicleClientEntity veh = world.vehicle(7).orElseThrow();
+		assertEquals(0.0f, veh.barrelRecoilOffsetU(t0Ns), 1e-6f);
+
+		// 120mm cannon fire triggers main barrel recoil automatically and records projectile origin/spawnTimeNs.
+		world.apply(new ProjectileSpawn(
+			1, 7, "m829a4", new double[] {1.0, 66.0, -5.0}, new float[] {0.0f, 0.0f, -1000.0f}, 120.0f
+		), 10_050L, t0Ns + 50_000_000L);
+
+		ActiveProjectile proj = world.projectiles().getFirst();
+		assertEquals(1.0, proj.originX(), 1e-6);
+		assertEquals(66.0, proj.originY(), 1e-6);
+		assertEquals(-5.0, proj.originZ(), 1e-6);
+		assertEquals(t0Ns + 50_000_000L, proj.spawnTimeNs());
+		assertEquals(0.0, proj.distanceTraveledM(), 1e-6);
+		world.tick(0.05f);
+		assertTrue(proj.distanceTraveledM() > 45.0, "expected projectile travel >45m in 50ms");
+
+		long shotNs = t0Ns + 50_000_000L;
+		float atPeak = veh.barrelRecoilOffsetU(shotNs + 60_000_000L);
+		float midReturn = veh.barrelRecoilOffsetU(shotNs + 300_000_000L);
+		float afterDone = veh.barrelRecoilOffsetU(shotNs + 750_000_000L);
+		assertEquals(5.5f, atPeak, 0.05f);
+		assertTrue(midReturn > 0.1f && midReturn < atPeak, "expected damped return, got " + midReturn);
+		assertEquals(0.0f, afterDone, 1e-6f);
+
+		// RCWS 12.7mm fire triggers separate +0.6 u recoil without cancelling main barrel recoil.
+		world.apply(new ProjectileSpawn(
+			2, 7, "127x99_m33", new double[] {1.0, 67.0, -2.0}, new float[] {0.0f, 0.0f, -800.0f}, 12.7f
+		), 10_110L, shotNs + 60_000_000L);
+		assertEquals(5.5f, veh.barrelRecoilOffsetU(shotNs + 60_000_000L), 0.05f);
+		assertEquals(0.6f, veh.rcwsRecoilOffsetU(shotNs + 100_000_000L), 0.02f);
+		assertEquals(0.0f, veh.rcwsRecoilOffsetU(shotNs + 240_000_000L), 1e-6f);
+	}
+
+	@Test
+	void nanoTimeJitterBufferProducesMonotonicSmoothMotionUnderNetworkJitter() {
+		long baseNs = 5_000_000_000L;
+		VehicleClientEntity veh = new VehicleClientEntity(spawn(7), 5000L, baseNs);
+		// Feed 6 consecutive 20 Hz ticks moving at constant +10 m/s (+0.5 m per 50 ms tick) with +/-14 ms network jitter.
+		long[] jitterMs = {0L, 12L, -10L, 14L, -8L, 4L};
+		for (int i = 0; i < jitterMs.length; i++) {
+			int tick = 100 + i;
+			double x = 10.0 + i * 0.5;
+			long arrivalMs = 5050L + i * 50L + jitterMs[i];
+			long arrivalNs = baseNs + (50L + i * 50L + jitterMs[i]) * 1_000_000L;
+			veh.applyState(state(7, tick, x), arrivalMs, arrivalNs);
+		}
+
+		// Sample smoothly at ~120 Hz inside the buffered window (frameTimeNs - 70 ms).
+		double prevX = Double.NEGATIVE_INFINITY;
+		int advancingFrames = 0;
+		for (long offsetMs = 130L; offsetMs <= 340L; offsetMs += 8L) {
+			long frameNs = baseNs + offsetMs * 1_000_000L;
+			SnapshotBracket b = veh.sampleAtFrameNs(frameNs);
+			double x = InterpolationMath.lerp(b.prev().pos()[0], b.next().pos()[0], b.alpha());
+			assertTrue(x >= prevX - 1e-6, "jitter buffer must remain monotonic, prev=" + prevX + " curr=" + x);
+			if (x > prevX + 1e-4) {
+				advancingFrames++;
+			}
+			prevX = x;
+		}
+		assertTrue(advancingFrames >= 20, "expected continuous frame-to-frame motion without sawtooth stalls, got " + advancingFrames);
+
+		// A >250 ms network stall jump resets clock cleanly without stalling at stale snapshots.
+		long jumpNs = baseNs + 2_000_000_000L;
+		veh.applyState(state(7, 140, 50.0), 7000L, jumpNs);
+		SnapshotBracket afterJump = veh.sampleAtFrameNs(jumpNs + 100_000_000L);
+		assertEquals(50.0, afterJump.next().pos()[0], 1e-6);
+	}
+
+	@Test
+	void tracksDeadPlayersFromMedicalStateAndCorpseRagdollAndClearsOnRevive() {
+		ClientWorldState world = new ClientWorldState();
+		assertFalse(world.isEntityDead(101));
+		assertFalse(world.isEntityDead(202));
+
+		// Local or remote player marked DEAD via MedicalState is hidden immediately.
+		world.apply(new MedicalState(101, LifeStateKind.DEAD, 0.0f, 0.0f, 1.0f, List.of()), 100L);
+		assertTrue(world.isEntityDead(101));
+
+		// Remote player receiving CorpseRagdoll without prior MedicalState is also marked dead.
+		world.apply(new CorpseRagdoll(
+			202, new double[] {2.0, -60.0, 4.0}, new float[] {0.0f, 2.0f, 0.0f},
+			DismembermentKind.INTACT_RAGDOLL, Optional.empty(), true
+		), 150L);
+		assertTrue(world.isEntityDead(202));
+
+		// Healing / respawning via MedicalState(ALIVE) restores normal rendering for both.
+		world.apply(new MedicalState(101, LifeStateKind.ALIVE, 0.0f, 1.0f, 1.0f, List.of()), 200L);
+		world.apply(new MedicalState(202, LifeStateKind.ALIVE, 0.0f, 1.0f, 1.0f, List.of()), 210L);
+		assertFalse(world.isEntityDead(101));
+		assertFalse(world.isEntityDead(202));
+	}
+
+	@Test
+	void accumulatesBlendsAndDecaysVehicleDirtWeathering() {
+		VehicleClientEntity veh = new VehicleClientEntity(spawn(7), 1000L, 1_000_000_000L);
+		assertEquals(0.0f, veh.dirtLevel(), 1e-6f);
+		assertEquals(0x5A432B, veh.dirtTintRgb());
+
+		// First dirt accumulation on clean hull adopts target terrain tint (desert sand).
+		int sandRgb = 0xD2B47C;
+		int mudRgb = 0x5A432B;
+		veh.accumulateDirt(0.35f, sandRgb);
+		assertEquals(0.35f, veh.dirtLevel(), 1e-5f);
+		assertEquals(sandRgb, veh.dirtTintRgb());
+
+		// Adding equal mud blends RGB halfway between sand and mud.
+		veh.accumulateDirt(0.35f, mudRgb);
+		assertEquals(0.70f, veh.dirtLevel(), 1e-5f);
+		int blended = veh.dirtTintRgb();
+		int r = (blended >> 16) & 0xFF;
+		int g = (blended >> 8) & 0xFF;
+		int b = blended & 0xFF;
+		assertTrue(r > ((mudRgb >> 16) & 0xFF) && r < ((sandRgb >> 16) & 0xFF), "expected blended R, got " + r);
+		assertTrue(g > ((mudRgb >> 8) & 0xFF) && g < ((sandRgb >> 8) & 0xFF), "expected blended G, got " + g);
+		assertTrue(b > (mudRgb & 0xFF) && b < (sandRgb & 0xFF), "expected blended B, got " + b);
+
+		// Clamps cleanly to 1.0 and ignores bad/non-positive inputs.
+		veh.accumulateDirt(0.80f, mudRgb);
+		assertEquals(1.0f, veh.dirtLevel(), 1e-6f);
+		int beforeBadTint = veh.dirtTintRgb();
+		veh.accumulateDirt(Float.NaN, 0xFF0000);
+		veh.accumulateDirt(-0.5f, 0x00FF00);
+		veh.decayDirt(Float.NaN);
+		veh.decayDirt(-10.0f);
+		assertEquals(1.0f, veh.dirtLevel(), 1e-6f);
+		assertEquals(beforeBadTint, veh.dirtTintRgb());
+
+		// Gradual time decay (~0.0085/s) cleans back down to 0.0 and restores default mud tint.
+		veh.decayDirt(10.0f);
+		assertEquals(0.915f, veh.dirtLevel(), 1e-4f);
+		veh.decayDirt(200.0f);
+		assertEquals(0.0f, veh.dirtLevel(), 1e-6f);
+		assertEquals(0x5A432B, veh.dirtTintRgb());
+	}
+
+	@Test
+	void upsertsUpdatesDespawnsAndClearsRagdollNpcs() {
+		ClientWorldState world = new ClientWorldState();
+		assertTrue(world.ragdollNpcs().isEmpty());
+
+		RagdollNpcEntry npc1Standing = new RagdollNpcEntry(
+			10, new double[] {1.0, -60.0, -5.0}, new float[] {0f, 0f, 0f},
+			0.2f, NpcPosture.STANDING, 0.0f, 0.0f, 0, new float[3], 0
+		);
+		RagdollNpcEntry npc2Standing = new RagdollNpcEntry(
+			20, new double[] {5.0, -60.0, -10.0}, new float[] {0f, 0f, 0f},
+			1.0f, NpcPosture.STANDING, 0.0f, 0.0f, 0, new float[3], 0
+		);
+		world.apply(new RagdollNpcBatch(List.of(npc1Standing, npc2Standing)), 1000L);
+		assertEquals(2, world.ragdollNpcs().size());
+		assertEquals(NpcPosture.STANDING, world.ragdollNpc(10).orElseThrow().posture());
+
+		// Update NPC 10 to LEANING -> preserves previous snapshot and updates current state.
+		RagdollNpcEntry npc1Leaning = new RagdollNpcEntry(
+			10, new double[] {1.2, -60.0, -5.4}, new float[] {0.5f, 0f, -1.0f},
+			0.2f, NpcPosture.LEANING, 2.8f, 0.7f, 0, new float[3], 1
+		);
+		world.apply(new RagdollNpcBatch(List.of(npc1Leaning)), 1050L);
+		RagdollNpcClientState st10 = world.ragdollNpc(10).orElseThrow();
+		assertEquals(NpcPosture.STANDING, st10.prevEntry().posture());
+		assertEquals(NpcPosture.LEANING, st10.currEntry().posture());
+		assertEquals(0.7f, st10.animProgress(), 1e-6f);
+		assertEquals(1000L, st10.prevTimeMs());
+		assertEquals(1050L, st10.currTimeMs());
+
+		// Despawn NPC 10 leaves NPC 20 intact.
+		world.apply(new RagdollNpcDespawn(10), 1100L);
+		assertTrue(world.ragdollNpc(10).isEmpty());
+		assertTrue(world.ragdollNpc(20).isPresent());
+		assertEquals(1, world.ragdollNpcs().size());
+
+		// Clear on disconnect removes all remaining NPCs.
+		world.clear();
+		assertTrue(world.ragdollNpcs().isEmpty());
+		assertTrue(world.ragdollNpcMap().isEmpty());
 	}
 }

@@ -67,9 +67,9 @@ pub fn solve_track_links(
     // 2. Rear sprocket arc (bottom -> rear -> top)
     // 3. Upper sagged return run (rear +Z -> front -Z)
     // 4. Front idler arc (top -> front -> bottom)
-    let mut loop_pts: Vec<(f32, f32)> = Vec::with_capacity(side.roadwheel_centers.len() + 24);
+    let mut loop_pts: Vec<(f32, f32)> = Vec::with_capacity(side.roadwheel_centers.len() * 2 + 24);
 
-    let mut wheel_pts: Vec<(f32, f32)> = side
+    let mut wheel_pts: Vec<(f32, f32, f32)> = side
         .roadwheel_centers
         .iter()
         .enumerate()
@@ -82,7 +82,7 @@ pub fn solve_track_links(
                 .clamp(-travel_down, travel_up);
             let wz = sanitize_coord(c[2], 0.0);
             let wy = sanitize_coord(c[1], 6.0) + off;
-            (wz, wy - r_wheel)
+            (wz, wy - r_wheel, off)
         })
         .collect();
     wheel_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -91,7 +91,22 @@ pub fn solve_track_links(
         loop_pts.push((iz, iy - r_idler));
         loop_pts.push((sz, sy - r_sprocket));
     } else {
-        loop_pts.extend(wheel_pts);
+        // Mirror client TrackSplineSolver: insert catenary sag between drooped roadwheels
+        // (gaps, trenches, airborne drops) while keeping the lower run taut on flat ground.
+        let droop_norm_denom = travel_down.max(1.0);
+        for k in 0..wheel_pts.len() {
+            let (za, ya, off_a) = wheel_pts[k];
+            loop_pts.push((za, ya));
+            if k + 1 < wheel_pts.len() {
+                let (zb, yb, off_b) = wheel_pts[k + 1];
+                let droop_a = (-off_a).max(0.0) / droop_norm_denom;
+                let droop_b = (-off_b).max(0.0) / droop_norm_denom;
+                let span_sag = droop_a.min(droop_b).max(0.35 * droop_a.max(droop_b)) * 1.35;
+                if span_sag > 0.08 {
+                    loop_pts.push((0.5 * (za + zb), 0.5 * (ya + yb) - span_sag));
+                }
+            }
+        }
     }
 
     // Rear sprocket arc: angle 0 = +Z rear, +PI/2 = +Y top, -PI/2 = -Y bottom.

@@ -18,6 +18,7 @@ public final class Sector0Limits {
 	public static final int MAX_SPALL_RAYS = 128;
 	public static final int MAX_MODULE_DELTAS = 64;
 	public static final int MAX_DECAL_BATCH = 2048;
+	public static final int MAX_RAGDOLL_NPCS = 32;
 
 	private Sector0Limits() {
 	}

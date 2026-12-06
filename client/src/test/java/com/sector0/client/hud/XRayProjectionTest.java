@@ -5,7 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.hud.HudIconAtlas.MiniIcon;
 import com.sector0.client.hud.XRayProjection.DamageTier;
+import com.sector0.client.hud.XRayProjection.HitcamDamageSummary;
+import com.sector0.client.hud.XRayProjection.ModuleCallout;
 import com.sector0.client.hud.XRayProjection.ProjectedModule;
 import com.sector0.client.hud.XRayProjection.ProjectedSegment;
 import com.sector0.client.hud.XRayProjection.ProjectedXRay;
@@ -25,7 +28,7 @@ import org.junit.jupiter.api.Test;
 class XRayProjectionTest {
 
 	@Test
-	void computesBallisticDropForLrfRangeAndValidatesXRayProjection() {
+	void computesBallisticDropForLrfRangeAndValidatesXRayProjectionTimeline() {
 		float drop = BallisticReticleMath.ballisticDropMeters(1000.0f, 1680.0f, 0.00018f);
 		assertTrue(
 			drop >= 1.6f && drop <= 2.2f,
@@ -79,55 +82,193 @@ class XRayProjectionTest {
 
 		int w = XRayProjection.DEFAULT_WIDTH;
 		int h = XRayProjection.DEFAULT_HEIGHT;
-		assertEquals(140, w);
-		assertEquals(100, h);
+		assertEquals(164, w);
+		assertEquals(74, h);
 
-		Optional<ProjectedXRay> projectedOpt = XRayProjection.project(
-			hit, abrams.spec(), abrams.geo(), w, h, 1.0f
-		);
-		assertTrue(projectedOpt.isPresent());
-		ProjectedXRay projected = projectedOpt.get();
-		assertEquals(1.0f, projected.alpha(), 1e-4f);
-		assertFalse(projected.modules().isEmpty());
-		assertFalse(projected.turretOutline().isEmpty());
-		assertEquals(3, projected.pathPoints().size());
-		assertEquals(2, projected.spallRays().size());
+		XRayProjection.clearCacheForTests();
 
-		assertInBounds(projected.entryPoint()[0], projected.entryPoint()[1], w, h);
-		for (float[] pt : projected.pathPoints()) {
+		// Phase 1 (0.10 s): incoming shell streaking, spall not yet expanded, modules not yet lit up.
+		ProjectedXRay phase1 = XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 0.10f).orElseThrow();
+		assertEquals(1L, XRayProjection.cacheMissCount(), "first frame should populate static cutaway cache");
+		assertEquals(0L, XRayProjection.cacheHitCount());
+		assertEquals(1.0f, phase1.alpha(), 1e-4f);
+		assertTrue(phase1.shellProgress() > 0.2f && phase1.shellProgress() < 0.9f);
+		assertEquals(0.0f, phase1.spallProgress(), 1e-4f);
+		assertTrue(phase1.spallRays().isEmpty(), "Spall cone should not appear before 0.22 s");
+		assertEquals(0.0f, phase1.moduleRevealProgress(), 1e-4f);
+		assertInBounds(phase1.incomingStart()[0], phase1.incomingStart()[1], w, h);
+
+		// Entry flash peaks right around 0.20 s (reuses static cache with zero bone solving!).
+		ProjectedXRay impactFlash = XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 0.20f).orElseThrow();
+		assertTrue(impactFlash.entryFlashAlpha() > 0.8f, "Expected bright entry flash around 0.20 s");
+		assertEquals(1L, XRayProjection.cacheMissCount());
+		assertEquals(1L, XRayProjection.cacheHitCount());
+
+		// Phase 2 (0.40 s): spall cone actively expanding and modules sequentially lighting up.
+		ProjectedXRay phase2 = XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 0.40f).orElseThrow();
+		assertEquals(1.0f, phase2.shellProgress(), 1e-4f);
+		assertTrue(phase2.spallProgress() > 0.2f && phase2.spallProgress() < 0.8f);
+		assertEquals(2, phase2.spallRays().size());
+		assertTrue(phase2.moduleRevealProgress() > 0.0f && phase2.moduleRevealProgress() < 1.0f);
+
+		// Phase 3 (1.00 s): steady damage summary with full spall, clean cutaway, and prioritized callouts.
+		ProjectedXRay steady = XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 1.0f).orElseThrow();
+		assertEquals(1L, XRayProjection.cacheMissCount());
+		assertEquals(3L, XRayProjection.cacheHitCount());
+		assertEquals(1.0f, steady.alpha(), 1e-4f);
+		assertEquals(1.0f, steady.spallProgress(), 1e-4f);
+		assertEquals(1.0f, steady.moduleRevealProgress(), 1e-4f);
+		assertFalse(steady.cutawaySpans().isEmpty(), "Expected cached horizontal cutaway silhouette spans");
+		assertTrue(steady.barrelSegment() != null, "Expected crisp main cannon barrel segment");
+		assertFalse(steady.modules().isEmpty());
+		assertFalse(steady.hullOutline().isEmpty());
+		assertFalse(steady.turretOutline().isEmpty());
+		assertTrue(steady.hullOutline().size() <= 24, "Cutaway hull contour must stay clean, got " + steady.hullOutline().size());
+		assertTrue(steady.turretOutline().size() <= 16, "Cutaway turret contour must stay clean, got " + steady.turretOutline().size());
+		assertEquals(3, steady.pathPoints().size());
+		assertEquals(2, steady.spallRays().size());
+		assertEquals("PENETRATION", steady.verdictLabel());
+		assertEquals(4, steady.damagedCallouts().size());
+		assertEquals("BREECH", steady.damagedCallouts().get(0).tag());
+		assertEquals(DamageTier.DESTROYED, steady.damagedCallouts().get(0).tier());
+		assertEquals("GUNNER", steady.damagedCallouts().get(1).tag());
+		assertEquals("RING", steady.damagedCallouts().get(2).tag());
+		assertEquals("ENGINE", steady.damagedCallouts().get(3).tag());
+
+		// Spall rays at 0.40 s must be strictly shorter than full spall rays at 1.00 s.
+		float lenPhase2 = segLength(phase2.spallRays().getFirst());
+		float lenSteady = segLength(steady.spallRays().getFirst());
+		assertTrue(lenPhase2 < lenSteady, "Spall rays should expand over 0.22..0.60 s");
+
+		assertInBounds(steady.entryPoint()[0], steady.entryPoint()[1], w, h);
+		for (float[] pt : steady.pathPoints()) {
 			assertInBounds(pt[0], pt[1], w, h);
 		}
-		for (ProjectedSegment seg : projected.spallRays()) {
+		for (ProjectedSegment seg : steady.spallRays()) {
 			assertInBounds(seg.x0(), seg.y0(), w, h);
 			assertInBounds(seg.x1(), seg.y1(), w, h);
 		}
-		for (ProjectedModule mod : projected.modules()) {
+		for (ProjectedModule mod : steady.modules()) {
 			assertInBounds(mod.centerX() - mod.halfW(), mod.centerY() - mod.halfH(), w, h);
 			assertInBounds(mod.centerX() + mod.halfW(), mod.centerY() + mod.halfH(), w, h);
 		}
 
-		// Verify 4 damage color tiers: green > 0.7, yellow > 0.35, orange > 0.0, destroyed <= 0.0.
+		// Verify 4 damage color tiers.
 		assertEquals(DamageTier.HEALTHY, XRayProjection.classifyDamage(0.85f, false));
 		assertEquals(DamageTier.LIGHT_DAMAGE, XRayProjection.classifyDamage(0.50f, false));
 		assertEquals(DamageTier.HEAVY_DAMAGE, XRayProjection.classifyDamage(0.25f, false));
 		assertEquals(DamageTier.DESTROYED, XRayProjection.classifyDamage(0.0f, true));
-		int green = XRayProjection.moduleColorArgb(0.85f, false);
+		int healthy = XRayProjection.moduleColorArgb(0.85f, false);
 		int yellow = XRayProjection.moduleColorArgb(0.50f, false);
 		int orange = XRayProjection.moduleColorArgb(0.25f, false);
 		int destroyed = XRayProjection.moduleColorArgb(0.0f, true);
-		assertNotEquals(green, yellow);
+		assertNotEquals(healthy, yellow);
 		assertNotEquals(yellow, orange);
 		assertNotEquals(orange, destroyed);
 
-		// Verify display fade & expiry at >= 5.5 s.
-		Optional<ProjectedXRay> fading = XRayProjection.project(
-			hit, abrams.spec(), abrams.geo(), w, h, 5.0f
-		);
-		assertTrue(fading.isPresent());
-		assertTrue(fading.get().alpha() > 0.0f && fading.get().alpha() < 1.0f);
+		// Phase 4 (3.80 s): smooth fade-out over 3.40..4.00 s, expired at >= 4.00 s.
+		ProjectedXRay fading = XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 3.80f).orElseThrow();
+		assertTrue(fading.alpha() > 0.0f && fading.alpha() < 1.0f, "Expected fade at 3.80 s, got " + fading.alpha());
+		assertTrue(XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 4.00f).isEmpty());
+		assertTrue(XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 5.50f).isEmpty());
+	}
 
-		assertTrue(XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 5.5f).isEmpty());
-		assertTrue(XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 6.0f).isEmpty());
+	@Test
+	void orientsCameraToStruckSideAndComputesVerdictLabels() {
+		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
+
+		XRayHit leftSideHit = new XRayHit(
+			7, "m1a2_sepv3_abrams", "m829a4", ImpactKind.PENETRATION,
+			0.0f, 0.0f,
+			new float[] {-1.8f, 1.1f, 0.0f},
+			List.of(new float[] {-1.8f, 1.1f, 0.0f}, new float[] {0.5f, 1.1f, 0.0f}),
+			List.of(),
+			List.of(new ModuleDamageDelta("hull_ammo", 0.0f, 120.0f, true)),
+			120.0f, 700.0f, true
+		);
+		XRayHit rightSideHit = new XRayHit(
+			7, "m1a2_sepv3_abrams", "m829a4", ImpactKind.RICOCHET,
+			0.0f, 0.0f,
+			new float[] {1.8f, 1.1f, 0.0f},
+			List.of(new float[] {1.8f, 1.1f, 0.0f}, new float[] {-0.5f, 1.1f, 0.0f}),
+			List.of(),
+			List.of(),
+			820.0f, 700.0f, false
+		);
+		XRayHit crewKoHit = new XRayHit(
+			7, "m1a2_sepv3_abrams", "m829a4", ImpactKind.PENETRATION,
+			0.0f, 0.0f,
+			new float[] {0.0f, 1.6f, -2.5f},
+			List.of(new float[] {0.0f, 1.6f, -2.5f}, new float[] {0.0f, 1.5f, 0.5f}),
+			List.of(),
+			List.of(new ModuleDamageDelta("driver", 0.0f, 100.0f, true)),
+			340.0f, 700.0f, true
+		);
+
+		float leftYaw = XRayProjection.computeStruckSideViewYawRad(leftSideHit);
+		float rightYaw = XRayProjection.computeStruckSideViewYawRad(rightSideHit);
+		assertTrue(Math.sin(leftYaw) < -0.2, "Left-side hit should view from -X side, yaw=" + leftYaw);
+		assertTrue(Math.sin(rightYaw) > 0.2, "Right-side hit should view from +X side, yaw=" + rightYaw);
+		assertNotEquals(leftYaw, rightYaw, 0.5f);
+
+		assertEquals("AMMO RACK", XRayProjection.verdictLabel(leftSideHit, abrams.spec()));
+		assertEquals("RICOCHET", XRayProjection.verdictLabel(rightSideHit, abrams.spec()));
+		assertEquals("CREW KO", XRayProjection.verdictLabel(crewKoHit, abrams.spec()));
+
+		// Verify War Thunder hit-cam structured damage icon & crew summary extraction.
+		XRayHit comboHit = new XRayHit(
+			7, "m1a2_sepv3_abrams", "m829a4", ImpactKind.PENETRATION,
+			0.0f, 0.0f,
+			new float[] {0.1f, 1.8f, -2.0f},
+			List.of(new float[] {0.1f, 1.8f, -2.0f}, new float[] {0.1f, 1.7f, 1.2f}),
+			List.of(),
+			List.of(
+				new ModuleDamageDelta("engine", 20.0f, 260.0f, false),
+				new ModuleDamageDelta("breech", 0.0f, 180.0f, true),
+				new ModuleDamageDelta("driver", 0.0f, 100.0f, true),
+				new ModuleDamageDelta("gunner", 35.0f, 100.0f, false)
+			),
+			320.0f, 700.0f, false
+		);
+		HitcamDamageSummary summary = XRayProjection.extractHitcamDamageSummary(comboHit, abrams.spec());
+		assertEquals(2, summary.moduleIcons().size());
+		assertEquals(MiniIcon.BREECH, summary.moduleIcons().get(0).icon());
+		assertEquals(DamageTier.DESTROYED, summary.moduleIcons().get(0).tier());
+		assertEquals(MiniIcon.ENGINE, summary.moduleIcons().get(1).icon());
+		assertEquals(2, summary.crewEntries().size());
+		assertEquals("driver", summary.crewEntries().get(0).label());
+		assertEquals("gunner", summary.crewEntries().get(1).label());
+		assertEquals(1, summary.knockedOutCrewCount());
+
+		// Verify anti-clutter spall cap limits dense 18-ray server cones to at most 10 clean rays.
+		List<SpallRay> manyRays = new java.util.ArrayList<>(18);
+		for (int i = 0; i < 18; i++) {
+			float ang = (float) (i * 0.25 - 2.0);
+			manyRays.add(new SpallRay(
+				new float[] {0.0f, 1.8f, -1.2f},
+				new float[] {(float) Math.sin(ang) * 0.7f, 1.8f + (i % 3 - 1) * 0.15f, 0.4f}
+			));
+		}
+		XRayHit denseSpallHit = new XRayHit(
+			7, "m1a2_sepv3_abrams", "m829a4", ImpactKind.PENETRATION,
+			0.0f, 0.0f,
+			new float[] {0.0f, 1.8f, -1.8f},
+			List.of(new float[] {0.0f, 1.8f, -1.8f}, new float[] {0.0f, 1.8f, 0.5f}),
+			manyRays,
+			List.of(new ModuleDamageDelta("bustle_ammo", 0.0f, 120.0f, true)),
+			520.0f, 720.0f, true
+		);
+		ProjectedXRay capped = XRayProjection.project(
+			denseSpallHit, abrams.spec(), abrams.geo(), XRayProjection.DEFAULT_WIDTH, XRayProjection.DEFAULT_HEIGHT, 1.0f
+		).orElseThrow();
+		assertEquals(XRayProjection.MAX_SPALL_RAYS, capped.spallRays().size());
+		List<ModuleCallout> ammoCallouts = capped.damagedCallouts();
+		assertEquals(1, ammoCallouts.size());
+		assertEquals("AMMO", ammoCallouts.getFirst().tag());
+	}
+
+	private static float segLength(ProjectedSegment s) {
+		return (float) Math.hypot(s.x1() - s.x0(), s.y1() - s.y0());
 	}
 
 	private static void assertInBounds(float x, float y, int w, int h) {

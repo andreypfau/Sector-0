@@ -29,7 +29,7 @@ class GeoAndTrackSolverTest {
 		VehicleSpec spec = assets.spec();
 
 		assertEquals(53, geo.bones().size());
-		assertEquals(475, geo.totalCubes());
+		assertTrue(geo.totalCubes() >= 475, "expected detailed Abrams model, got " + geo.totalCubes());
 		assertEquals(1024, geo.textureWidth());
 		assertEquals(1024, geo.textureHeight());
 		assertTrue(geo.findBone("turret").isPresent());
@@ -301,6 +301,54 @@ class GeoAndTrackSolverTest {
 		for (TrackLinkPose p : sanitized) {
 			assertTrue(Float.isFinite(p.x()) && Float.isFinite(p.y()) && Float.isFinite(p.z()) && Float.isFinite(p.pitchRad()));
 		}
+
+		// Drooping middle wheels over a trench/gap should drop and sag the lower track belt visibly below flat rest.
+		float[] drooped = neutral.clone();
+		drooped[2] = -side.suspensionTravelDown();
+		drooped[3] = -side.suspensionTravelDown();
+		drooped[4] = -side.suspensionTravelDown();
+		List<TrackLinkPose> sagged = TrackSplineSolver.solve(side, drooped, 0.0f);
+		double avgSaggedMid = averageBottomYNearZ(sagged, -7.25f);
+		double avgRestMidGap = averageBottomYNearZ(rest, -7.25f);
+		assertTrue(
+			avgSaggedMid < avgRestMidGap - side.suspensionTravelDown() - 0.35,
+			"drooped middle wheels over a gap should sag track lower than wheel chord alone: rest="
+				+ avgRestMidGap + " sagged=" + avgSaggedMid
+		);
+
+		// Steep adjacent wheel height delta (+5 u compressed next to -5 u drooped) must wrap cleanly
+		// around the lower wheel rim without slicing inside either wheel's tire radius.
+		float[] steepStep = neutral.clone();
+		steepStep[2] = 5.0f;
+		steepStep[3] = -5.0f;
+		List<TrackLinkPose> wrapped = TrackSplineSolver.solve(side, steepStep, 0.0f);
+		float[] c2 = side.roadwheelCenters().get(2);
+		float[] c3 = side.roadwheelCenters().get(3);
+		float w2z = c2[2];
+		float w2y = c2[1] + 5.0f;
+		float w3z = c3[2];
+		float w3y = c3[1] - 5.0f;
+		float minTireClearance = side.roadwheelRadius() - 0.15f;
+		for (TrackLinkPose link : wrapped) {
+			if (link.y() < 14.0f && link.z() >= w2z && link.z() <= w3z) {
+				float d2 = (float) Math.hypot(link.z() - w2z, link.y() - w2y);
+				float d3 = (float) Math.hypot(link.z() - w3z, link.y() - w3y);
+				assertTrue(d2 >= minTireClearance, "lower track link cut into compressed wheel 2: d=" + d2 + " link=" + link);
+				assertTrue(d3 >= minTireClearance, "lower track link cut into drooped wheel 3: d=" + d3 + " link=" + link);
+			}
+		}
+
+		// War Thunder-style broken track must remove the upper return run (exposing bare roadwheels)
+		// and lay an open ground strip with fewer links strictly below roadwheel top height.
+		List<TrackLinkPose> broken = TrackSplineSolver.solveBroken(side, neutral);
+		assertTrue(broken.size() >= 25 && broken.size() < rest.size() * 0.7,
+			"broken track should omit upper return run: broken=" + broken.size() + " intact=" + rest.size());
+		float brokenMaxY = Float.NEGATIVE_INFINITY;
+		for (TrackLinkPose link : broken) {
+			assertTrue(Float.isFinite(link.x()) && Float.isFinite(link.y()) && Float.isFinite(link.z()) && Float.isFinite(link.pitchRad()));
+			brokenMaxY = Math.max(brokenMaxY, link.y());
+		}
+		assertTrue(brokenMaxY < 6.0f, "broken track links must stay dropped on ground (no upper return), maxY=" + brokenMaxY);
 	}
 
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {

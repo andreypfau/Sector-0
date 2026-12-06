@@ -2,6 +2,7 @@ package com.sector0.client.vfx;
 
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
@@ -15,6 +16,10 @@ import org.joml.Quaternionf;
 public final class ShellCasingPool {
 	public static final int MAX_CASINGS = 256;
 	public static final float LIFETIME_S = 15.0f;
+	private static final int MAX_PENDING_BOUNCES = 16;
+
+	public record CasingBounce(double x, double y, double z, float caliberMm, float impactSpeed) {
+	}
 
 	private static final float GRAVITY_MPS2 = 9.81f;
 	private static final float AIR_DRAG_PER_S = 0.2f;
@@ -69,10 +74,11 @@ public final class ShellCasingPool {
 			this.az = az;
 			this.caliberMm = Float.isFinite(caliberMm) && caliberMm > 0.0f ? caliberMm : 12.7f;
 			boolean largeStub = this.caliberMm >= 40.0f;
-			this.widthM = largeStub ? 0.14f : 0.042f;
-			this.lengthM = largeStub ? 0.22f : 0.125f;
+			// 120mm combustible-case aft steel/brass stub (~165mm dia x 115mm) vs small-caliber brass cartridge.
+			this.widthM = largeStub ? 0.165f : 0.036f;
+			this.lengthM = largeStub ? 0.115f : 0.135f;
 			this.clearanceM = this.widthM * 0.5f;
-			this.colorArgb = largeStub ? 0xFFC89B3C : 0xFFE6BD4C;
+			this.colorArgb = largeStub ? 0xFFC8A658 : 0xFFDDB652;
 			this.rotation = new Quaternionf().rotationYXZ(ax * 0.1f, ay * 0.1f, az * 0.1f).normalize();
 			this.prevRotation = new Quaternionf(this.rotation);
 		}
@@ -147,6 +153,7 @@ public final class ShellCasingPool {
 	}
 
 	private final ArrayDeque<ShellCasing> casings = new ArrayDeque<>(MAX_CASINGS);
+	private final List<CasingBounce> pendingBounces = new ArrayList<>(MAX_PENDING_BOUNCES);
 	private int spawnCounter;
 
 	public void spawn(double x, double y, double z, float vx, float vy, float vz, float caliberMm) {
@@ -207,9 +214,13 @@ public final class ShellCasingPool {
 				if (c.y <= minY) {
 					c.y = minY;
 					if (c.vy < 0.0f) {
-						if (Math.abs(c.vy) < BOUNCE_MIN_VEL_MPS) {
+						float impactSpeed = Math.abs(c.vy);
+						if (impactSpeed < BOUNCE_MIN_VEL_MPS) {
 							c.vy = 0.0f;
 						} else {
+							if (pendingBounces.size() < MAX_PENDING_BOUNCES) {
+								pendingBounces.add(new CasingBounce(c.x, c.y, c.z, c.caliberMm, impactSpeed));
+							}
 							c.vy = -c.vy * BOUNCE_RESTITUTION;
 						}
 					}
@@ -252,8 +263,18 @@ public final class ShellCasingPool {
 		return List.copyOf(casings);
 	}
 
+	public List<CasingBounce> drainBounces() {
+		if (pendingBounces.isEmpty()) {
+			return List.of();
+		}
+		List<CasingBounce> copy = List.copyOf(pendingBounces);
+		pendingBounces.clear();
+		return copy;
+	}
+
 	public void clear() {
 		casings.clear();
+		pendingBounces.clear();
 	}
 
 	private static void integrateRotation(Quaternionf q, float ax, float ay, float az, float dt) {

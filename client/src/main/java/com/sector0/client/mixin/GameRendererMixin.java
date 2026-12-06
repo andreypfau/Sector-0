@@ -3,8 +3,11 @@ package com.sector0.client.mixin;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState;
+import com.sector0.client.qa.QaBridgeServer;
+import com.sector0.client.render.Sector0WorldRenderer;
 import java.util.List;
 import net.minecraft.client.DeltaTracker;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.PlayerRenderState;
@@ -25,7 +28,16 @@ public abstract class GameRendererMixin {
 
 	@Shadow
 	@Final
+	private Minecraft minecraft;
+
+	@Shadow
+	@Final
 	private List<Identifier> requestedPostEffects;
+
+	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("HEAD"))
+	private void sector0$latchFrameTimestamp(DeltaTracker deltaTracker, CallbackInfo ci) {
+		Sector0WorldRenderer.updateFrameTimeNs();
+	}
 
 	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("TAIL"))
 	private void sector0$applyOpticsPostEffect(DeltaTracker deltaTracker, CallbackInfo ci) {
@@ -57,6 +69,13 @@ public abstract class GameRendererMixin {
 	) {
 		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
 			ci.cancel();
+		}
+	}
+
+	@Inject(method = "render()V", at = @At("TAIL"))
+	private void sector0$qaEndOfFrame(CallbackInfo ci) {
+		if (QaBridgeServer.isActive()) {
+			QaBridgeServer.onFrameRendered(this.minecraft);
 		}
 	}
 }

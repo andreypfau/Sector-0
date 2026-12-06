@@ -117,6 +117,9 @@ pub fn step_rcws(
     turret.rcws_pitch_rad = rpitch;
 }
 
+const YAW_DEADBAND_RAD: f32 = 0.0025;
+const YAW_SMOOTH_ZONE_RAD: f32 = 0.06;
+
 #[allow(clippy::too_many_arguments)]
 fn step_gimbal(
     cur_yaw: f32,
@@ -143,15 +146,44 @@ fn step_gimbal(
     }
 
     let world_dir = to_target.normalize().as_vec3();
-    let local_dir = (parent_rot.inverse() * world_dir).normalize_or_zero();
-    if local_dir.length_squared() < 1e-6 {
+    if !world_dir.is_finite() || world_dir.length_squared() < 1e-6 {
         return (cur_yaw, cur_pitch);
     }
 
-    let desired_yaw = (-local_dir.x).atan2(-local_dir.z);
+    let prev_barrel_world =
+        prev_rot * Quat::from_rotation_y(cur_yaw) * Quat::from_rotation_x(cur_pitch) * Vec3::NEG_Z;
+
+    // Stabilize azimuth using pure horizontal hull-yaw delta so pitch/roll suspension ripples
+    // never couple false left/right yaw jitter into stabilized_yaw.
+    let prev_parent_yaw = horizontal_yaw(prev_rot);
+    let cur_parent_yaw = horizontal_yaw(parent_rot);
+    let stabilized_yaw = if stabilizer_on && mult > 0.0 {
+        let yaw_delta = wrap_angle_pi(cur_parent_yaw - prev_parent_yaw);
+        let authority = mult.clamp(0.0, 1.0);
+        wrap_angle_pi(cur_yaw - yaw_delta * authority)
+    } else {
+        cur_yaw
+    };
+
+    let world_horiz_sq = world_dir.x * world_dir.x + world_dir.z * world_dir.z;
+    let desired_yaw = if world_horiz_sq > 1e-6 {
+        let world_aim_yaw = (-world_dir.x).atan2(-world_dir.z);
+        wrap_angle_pi(world_aim_yaw - cur_parent_yaw)
+    } else {
+        stabilized_yaw
+    };
+
     let max_yaw_step = traverse_deg_s.max(0.0).to_radians() * mult * dt;
-    let yaw_err = wrap_angle_pi(desired_yaw - cur_yaw);
-    let new_yaw = wrap_angle_pi(cur_yaw + yaw_err.clamp(-max_yaw_step, max_yaw_step));
+    let yaw_err = wrap_angle_pi(desired_yaw - stabilized_yaw);
+    let yaw_step = if yaw_err.abs() <= YAW_DEADBAND_RAD {
+        0.0
+    } else if yaw_err.abs() < YAW_SMOOTH_ZONE_RAD {
+        let alpha = (dt * 12.0).clamp(0.15, 0.75);
+        (yaw_err * alpha).clamp(-max_yaw_step, max_yaw_step)
+    } else {
+        yaw_err.clamp(-max_yaw_step, max_yaw_step)
+    };
+    let new_yaw = wrap_angle_pi(stabilized_yaw + yaw_step);
 
     let base_min = min_pitch_deg.to_radians();
     let base_max = max_pitch_deg.to_radians().max(base_min);
@@ -171,12 +203,7 @@ fn step_gimbal(
     let post_yaw_rot = parent_rot * Quat::from_rotation_y(new_yaw);
     let target_pitch = pitch_in_turret_frame(post_yaw_rot, world_dir).clamp(eff_min, base_max);
 
-    // 2-axis stabilizer rejects hull pitch/roll deltas from prev_rot before applying bounded manual slew.
     let stabilized_pitch = if stabilizer_on && mult > 0.0 {
-        let prev_barrel_world = prev_rot
-            * Quat::from_rotation_y(cur_yaw)
-            * Quat::from_rotation_x(cur_pitch)
-            * Vec3::NEG_Z;
         let full_stab = pitch_in_turret_frame(post_yaw_rot, prev_barrel_world);
         let authority = mult.clamp(0.0, 1.0);
         (cur_pitch + (full_stab - cur_pitch) * authority).clamp(eff_min, base_max)
@@ -190,6 +217,16 @@ fn step_gimbal(
         (stabilized_pitch + delta_pitch.clamp(-manual_step, manual_step)).clamp(eff_min, base_max);
 
     (new_yaw, new_pitch)
+}
+
+fn horizontal_yaw(rot: Quat) -> f32 {
+    let fwd = rot * Vec3::NEG_Z;
+    if fwd.x * fwd.x + fwd.z * fwd.z > 1e-6 {
+        (-fwd.x).atan2(-fwd.z)
+    } else {
+        let (yaw, _, _) = rot.to_euler(glam::EulerRot::YXZ);
+        yaw
+    }
 }
 
 fn pitch_in_turret_frame(turret_rot: Quat, world_dir: Vec3) -> f32 {

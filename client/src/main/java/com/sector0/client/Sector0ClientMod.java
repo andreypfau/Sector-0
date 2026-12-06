@@ -1,21 +1,37 @@
 package com.sector0.client;
 
+import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.hud.Sector0HudRenderer;
+import com.sector0.client.hud.VehicleXRayPipRenderer;
+import com.sector0.client.input.CameraShakeController;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.net.Sector0Network;
+import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
+import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.SeatBinding;
+import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.vfx.CorpseRagdollPool;
 import com.sector0.client.vfx.DecalTextureAtlas;
+import com.sector0.client.vfx.MuzzleBlastPool;
+import com.sector0.client.vfx.RagdollNpcManager;
 import com.sector0.client.vfx.Sector0ParticleEmitter;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.vfx.ShellCasingPool;
+import java.util.Optional;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.PictureInPictureRendererRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -25,18 +41,27 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final ClientWorldState WORLD_STATE = new ClientWorldState();
 	private static final VehicleAssetRegistry ASSET_REGISTRY = new VehicleAssetRegistry();
 	private static final OpticsState OPTICS_STATE = new OpticsState();
+	private static final CameraShakeController CAMERA_SHAKE = new CameraShakeController();
 	private static final VehicleInputController INPUT_CONTROLLER = new VehicleInputController(
 		WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, Sector0Network::send
 	);
 	private static final ShellCasingPool SHELL_CASING_POOL = new ShellCasingPool();
 	private static final CorpseRagdollPool CORPSE_RAGDOLL_POOL = new CorpseRagdollPool();
+	private static final MuzzleBlastPool MUZZLE_BLAST_POOL = new MuzzleBlastPool();
+	private static final RagdollNpcManager RAGDOLL_NPC_MANAGER = new RagdollNpcManager();
 	private static final DecalTextureAtlas DECAL_ATLAS = new DecalTextureAtlas();
 	private static final Sector0VfxRenderer VFX_RENDERER = new Sector0VfxRenderer(
-		DECAL_ATLAS, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL
+		DECAL_ATLAS, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
 	);
 	private static final Sector0ParticleEmitter PARTICLE_EMITTER = new Sector0ParticleEmitter(
-		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL
+		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL
 	);
+	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE);
+
+	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
+	private static float lastTrackedVelX;
+	private static float lastTrackedVelY;
+	private static float lastTrackedVelZ;
 
 	public static ClientWorldState worldState() {
 		return WORLD_STATE;
@@ -48,6 +73,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static OpticsState opticsState() {
 		return OPTICS_STATE;
+	}
+
+	public static CameraShakeController cameraShake() {
+		return CAMERA_SHAKE;
 	}
 
 	public static VehicleInputController inputController() {
@@ -62,26 +91,143 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return CORPSE_RAGDOLL_POOL;
 	}
 
+	public static MuzzleBlastPool muzzleBlastPool() {
+		return MUZZLE_BLAST_POOL;
+	}
+
+	public static RagdollNpcManager ragdollNpcManager() {
+		return RAGDOLL_NPC_MANAGER;
+	}
+
+	public static Sector0AudioEngine audioEngine() {
+		return AUDIO_ENGINE;
+	}
+
+	public static DecalTextureAtlas decalAtlas() {
+		return DECAL_ATLAS;
+	}
+
 	@Override
 	public void onInitializeClient() {
 		Sector0Network.register(WORLD_STATE);
 		Sector0WorldRenderer.setFlirActiveSupplier(OPTICS_STATE::isFlirActive);
+		Sector0WorldRenderer.setFirstPersonOpticRoleResolver(OPTICS_STATE::activeFirstPersonOpticRole);
 		Sector0WorldRenderer.setVfxRenderer(VFX_RENDERER);
 		Sector0WorldRenderer.register(WORLD_STATE, ASSET_REGISTRY);
 		Sector0Keybinds.register(WORLD_STATE, ASSET_REGISTRY, INPUT_CONTROLLER);
+		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.OwnTankHologramRenderer());
+		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
 		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
+		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);
+		WORLD_STATE.addClearListener(() -> {
+			lastTrackedBumpVehicleId = Integer.MIN_VALUE;
+			lastTrackedVelX = 0.0f;
+			lastTrackedVelY = 0.0f;
+			lastTrackedVelZ = 0.0f;
+		});
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
 		WORLD_STATE.addClearListener(CORPSE_RAGDOLL_POOL::clear);
+		WORLD_STATE.addClearListener(MUZZLE_BLAST_POOL::clear);
+		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
+		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
+		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
+		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
-				INPUT_CONTROLLER.setLocalPlayerEntityId(client.player.getId());
+				int entityId = client.player.getId();
+				WORLD_STATE.setLocalPlayerEntityId(entityId);
+				INPUT_CONTROLLER.setLocalPlayerEntityId(entityId);
 			}
 			if (client.level != null && !client.isPaused()) {
-				WORLD_STATE.tick(0.05f, new LevelSolidBlockQuery(client.level));
+				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
+				WORLD_STATE.tick(0.05f, solidQuery);
 				PARTICLE_EMITTER.tick(client.level);
+				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
+				AUDIO_ENGINE.tick(client);
 			}
 		});
+		QaBridgeServer.startIfEnabled();
 		LOGGER.info("Sector-0 Fabric client initialized");
+	}
+
+	private static void onServerMessageCameraShake(ServerMessage msg) {
+		Optional<SeatBinding> seatOpt = WORLD_STATE.localSeat();
+		double[] localPos = null;
+		int localVehicleId = Integer.MIN_VALUE;
+		if (seatOpt.isPresent()) {
+			localVehicleId = seatOpt.get().vehicleId();
+			VehicleClientEntity veh = WORLD_STATE.vehicle(localVehicleId).orElse(null);
+			if (veh != null) {
+				localPos = veh.currState().pos();
+			}
+		}
+
+		switch (msg) {
+			case ProjectileSpawn shot -> {
+				if (shot.ownerVehicleId() == localVehicleId) {
+					CAMERA_SHAKE.onOwnCannonFire(shot.caliberMm(), OPTICS_STATE.firstPersonOptics());
+				} else if (shot.caliberMm() >= 40.0f && localPos != null) {
+					CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, shot.origin()), 0.28f);
+				}
+			}
+			case ProjectileImpact impact -> {
+				if (impact.hitVehicleId().isPresent() && impact.hitVehicleId().get() == localVehicleId) {
+					CAMERA_SHAKE.onOwnVehicleHit(impact.kind());
+				} else if (localPos != null) {
+					CAMERA_SHAKE.onNearbyImpact(distance3d(localPos, impact.pos()), impact.kind());
+				}
+			}
+			case TurretDetach detach -> {
+				if (detach.vehicleId() == localVehicleId) {
+					CAMERA_SHAKE.onOwnVehicleHit(ImpactKind.TURRET_TOSS);
+				} else if (localPos != null) {
+					CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, detach.pos()), 0.90f);
+				}
+			}
+			case VehicleState st -> {
+				if (st.vehicleId() == localVehicleId) {
+					float vx = st.vel()[0];
+					float vy = st.vel()[1];
+					float vz = st.vel()[2];
+					if (lastTrackedBumpVehicleId == localVehicleId) {
+						float dvX = vx - lastTrackedVelX;
+						float dvY = vy - lastTrackedVelY;
+						float dvZ = vz - lastTrackedVelZ;
+						if (dvY > 2.2f) {
+							CAMERA_SHAKE.onHardBump(dvY);
+						}
+						// Project horizontal acceleration onto chassis forward (-sin, -cos) and right (cos, -sin).
+						float ax = dvX / 0.05f;
+						float az = dvZ / 0.05f;
+						float sinY = (float) Math.sin(st.yawRad());
+						float cosY = (float) Math.cos(st.yawRad());
+						float accelFwd = ax * (-sinY) + az * (-cosY);
+						float accelRight = ax * cosY + az * (-sinY);
+						if (Math.hypot(ax, az) < 40.0) {
+							CAMERA_SHAKE.updateVehicleMotion(
+								accelFwd, accelRight, vy, dvY, OPTICS_STATE.firstPersonOptics()
+							);
+						}
+					}
+					lastTrackedBumpVehicleId = localVehicleId;
+					lastTrackedVelX = vx;
+					lastTrackedVelY = vy;
+					lastTrackedVelZ = vz;
+				} else if (localVehicleId == Integer.MIN_VALUE && lastTrackedBumpVehicleId != Integer.MIN_VALUE) {
+					lastTrackedBumpVehicleId = Integer.MIN_VALUE;
+					CAMERA_SHAKE.clearMotionInertia();
+				}
+			}
+			default -> {
+			}
+		}
+	}
+
+	private static double distance3d(double[] a, double[] b) {
+		double dx = a[0] - b[0];
+		double dy = a[1] - b[1];
+		double dz = a[2] - b[2];
+		return Math.sqrt(dx * dx + dy * dy + dz * dz);
 	}
 }

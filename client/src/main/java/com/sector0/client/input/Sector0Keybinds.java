@@ -6,20 +6,26 @@ import com.sector0.client.input.VehicleInputController.InputSnapshot;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec.SeatDef;
+import com.sector0.client.qa.QaBridgeServer;
+import com.sector0.client.qa.QaControlState;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import java.util.Objects;
+import java.util.Optional;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.Camera;
+import net.minecraft.client.CameraType;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.KeyMapping.Category;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -27,7 +33,8 @@ import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3fc;
 
 /**
- * Registers Sector-0 keybindings and bridges Minecraft tick input/aim rays to {@link VehicleInputController}.
+ * Registers Sector-0 keybindings and bridges Minecraft tick input, LOS boarding rays,
+ * free-look, and turret-safe aim rays to {@link VehicleInputController}.
  */
 public final class Sector0Keybinds {
 	private static final Category CATEGORY = Category.register(
@@ -45,6 +52,7 @@ public final class Sector0Keybinds {
 	private static KeyMapping zoomCycle;
 	private static KeyMapping sensorMode;
 	private static KeyMapping brake;
+	private static KeyMapping freeLook;
 
 	private static boolean registered;
 	private static boolean prevUseDown;
@@ -72,7 +80,7 @@ public final class Sector0Keybinds {
 
 		if (!registered) {
 			enterExit = KeyMappingHelper.registerKeyMapping(
-				new KeyMapping("key.sector0.enter_exit", InputConstants.KEY_E, CATEGORY)
+				new KeyMapping("key.sector0.enter_exit", InputConstants.KEY_F, CATEGORY)
 			);
 			seatPrev = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.seat_prev", InputConstants.KEY_LBRACKET, CATEGORY)
@@ -87,7 +95,7 @@ public final class Sector0Keybinds {
 				new KeyMapping("key.sector0.smoke", InputConstants.KEY_G, CATEGORY)
 			);
 			fireExtinguisher = KeyMappingHelper.registerKeyMapping(
-				new KeyMapping("key.sector0.fpe", InputConstants.KEY_F, CATEGORY)
+				new KeyMapping("key.sector0.fpe", InputConstants.KEY_6, CATEGORY)
 			);
 			headlights = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.headlights", InputConstants.KEY_L, CATEGORY)
@@ -103,6 +111,9 @@ public final class Sector0Keybinds {
 			);
 			brake = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.brake", InputConstants.KEY_B, CATEGORY)
+			);
+			freeLook = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.free_look", InputConstants.KEY_LALT, CATEGORY)
 			);
 			registered = true;
 		}
@@ -122,31 +133,73 @@ public final class Sector0Keybinds {
 			resetEdges();
 			return;
 		}
+		long nowMs = System.currentTimeMillis();
+		if (QaBridgeServer.isActive()) {
+			QaControlState.ScreenPulse sp = QaBridgeServer.controlState().consumeScreenPulses(nowMs);
+			if (sp.closeScreen()) {
+				client.gui.setScreen(null);
+			} else if (sp.openPauseScreen()) {
+				client.gui.setScreen(new PauseScreen(true));
+			}
+			// F5 / perspective cycling stays blocked while seated so CameraType.isMirrored() can never flip aim.
+			if (sp.togglePerspective() && worldState.localSeat().isEmpty()) {
+				client.options.setCameraType(client.options.getCameraType().cycle());
+			}
+		}
 		if (client.gui.screen() != null || client.isPaused()) {
 			drainAllClicks();
 			resetEdges();
 			controller.reconcileState(player.getId());
 			if (worldState.localSeat().isPresent()) {
-				controller.sendNeutralInput(player.getId(), System.currentTimeMillis());
+				controller.sendNeutralInput(player.getId(), nowMs);
+				if (!controller.isSeatConfirmationPending()) {
+					syncSeatedPlayerPosition(worldState, assets, player);
+				}
 			}
 			return;
 		}
 
+		QaControlState.VehicleFrame qa = QaBridgeServer.isActive()
+			? QaBridgeServer.controlState().sampleVehicleTick(nowMs)
+			: QaControlState.VehicleFrame.EMPTY;
+
 		boolean seatedBefore = worldState.localSeat().isPresent();
-		boolean enterPressed = enterExit.consumeClick();
-		if (enterPressed && (seatedBefore || hasEnterableVehicleNearby(worldState, player))) {
-			while (client.options.keyInventory.consumeClick()) {
-				// Prevent vanilla inventory popup when entering/exiting a Sector-0 vehicle with E.
+		Vec3 eyePos = player.getEyePosition(1.0f);
+		Vec3 lookVec = player.getViewVector(1.0f);
+
+		int resolvedLookTargetId = -1;
+		boolean incapacitated = worldState.localMedical(player.getId())
+			.map(m -> m.lifeState() != com.sector0.client.protocol.Sector0Messages.LifeStateKind.ALIVE)
+			.orElse(false);
+		if (!seatedBefore && !incapacitated) {
+			long frameNs = Sector0WorldRenderer.frameTimeNs();
+			Optional<VehicleClientEntity> target = VehicleCollisionHelper.findLookTargetVehicle(
+				eyePos.x, eyePos.y, eyePos.z,
+				lookVec.x, lookVec.y, lookVec.z,
+				worldState, assets, frameNs,
+				hitDist -> isRayOccludedByBlock(client, player, eyePos, lookVec, hitDist)
+			);
+			if (target.isPresent()) {
+				resolvedLookTargetId = target.get().vehicleId();
+			}
+		}
+
+		boolean enterPressed = enterExit.consumeClick() || qa.enterExit();
+		if (enterPressed && (seatedBefore || resolvedLookTargetId >= 0)) {
+			while (client.options.keySwapOffhand.consumeClick()) {
+				// Prevent vanilla F offhand swap when boarding or exiting a Sector-0 vehicle.
 			}
 		}
 
 		boolean useDown = client.options.keyUse.isDown();
-		boolean shiftDown = client.options.keyShift.isDown();
-		boolean opticsToggle = (useDown && !prevUseDown) || (shiftDown && !prevShiftDown && seatedBefore && !enterPressed);
+		boolean shiftDown = client.options.keyShift.isDown() || qa.shiftHeld();
+		boolean opticsToggle = (useDown && !prevUseDown)
+			|| (shiftDown && !prevShiftDown && seatedBefore && !enterPressed)
+			|| qa.opticsToggle();
 		prevUseDown = useDown;
 		prevShiftDown = shiftDown;
 
-		int ammoSlotRequested = -1;
+		int ammoSlotRequested = qa.ammoSlot();
 		for (int i = 0; i < 3; i++) {
 			boolean down = client.options.keyHotbarSlots[i].isDown();
 			if (down && !prevAmmoSlotDown[i]) {
@@ -156,6 +209,11 @@ public final class Sector0Keybinds {
 		}
 
 		if (seatedBefore) {
+			if (client.options.getCameraType() != CameraType.FIRST_PERSON) {
+				client.options.setCameraType(CameraType.FIRST_PERSON);
+			}
+			while (client.options.keyTogglePerspective.consumeClick()) {
+			}
 			while (client.options.keyAttack.consumeClick()) {
 			}
 			while (client.options.keyUse.consumeClick()) {
@@ -175,45 +233,59 @@ public final class Sector0Keybinds {
 		int scrollDelta = pendingScrollDelta;
 		pendingScrollDelta = 0;
 
-		float[] aimWorld = computeAimWorld(client, player);
+		boolean freeLookHeld = freeLook != null && freeLook.isDown();
+		OpticsState optics = Sector0ClientMod.opticsState();
+		boolean wasBoresight = optics.isBoresightCoupledOptic();
+		float[] aimWorld = computeAimWorld(client, player, worldState, assets, optics);
 		InputSnapshot snapshot = InputSnapshot.builder()
 			.localPlayerEntityId(player.getId())
 			.playerPos(player.getX(), player.getY(), player.getZ())
-			.forward(client.options.keyUp.isDown())
-			.backward(client.options.keyDown.isDown())
-			.left(client.options.keyLeft.isDown())
-			.right(client.options.keyRight.isDown())
-			.brake(brake.isDown())
-			.firePrimary(client.options.keyAttack.isDown())
-			.fireSecondary(client.options.keyJump.isDown())
+			.eyePos(eyePos.x, eyePos.y, eyePos.z)
+			.lookDir((float) lookVec.x, (float) lookVec.y, (float) lookVec.z)
+			.explicitLookTargetVehicleId(resolvedLookTargetId)
+			.forward(client.options.keyUp.isDown() || qa.forward())
+			.backward(client.options.keyDown.isDown() || qa.backward())
+			.left(client.options.keyLeft.isDown() || qa.left())
+			.right(client.options.keyRight.isDown() || qa.right())
+			.brake(brake.isDown() || qa.brake())
+			.firePrimary(client.options.keyAttack.isDown() || qa.firePrimary())
+			.fireSecondary(client.options.keyJump.isDown() || qa.fireSecondary())
 			.enterExitPressed(enterPressed)
 			.shiftHeld(shiftDown)
-			.cycleSeatNextPressed(seatNext.consumeClick())
-			.cycleSeatPrevPressed(seatPrev.consumeClick())
-			.lrfPingPressed(lrfPing.consumeClick())
-			.smokeDeployPressed(smokeDeploy.consumeClick())
-			.fireExtinguisherPressed(fireExtinguisher.consumeClick())
-			.headlightsTogglePressed(headlights.consumeClick())
-			.stabilizerTogglePressed(stabilizer.consumeClick())
+			.cycleSeatNextPressed(seatNext.consumeClick() || qa.seatNext())
+			.cycleSeatPrevPressed(seatPrev.consumeClick() || qa.seatPrev())
+			.lrfPingPressed(lrfPing.consumeClick() || qa.lrfPing())
+			.smokeDeployPressed(smokeDeploy.consumeClick() || qa.smoke())
+			.fireExtinguisherPressed(fireExtinguisher.consumeClick() || qa.fpe())
+			.headlightsTogglePressed(headlights.consumeClick() || qa.headlights())
+			.stabilizerTogglePressed(stabilizer.consumeClick() || qa.stabilizer())
 			.ammoSlotRequested(ammoSlotRequested)
 			.opticsTogglePressed(opticsToggle)
-			.zoomCyclePressed(zoomCycle.consumeClick())
+			.zoomCyclePressed(zoomCycle.consumeClick() || qa.zoomCycle())
 			.scrollZoomDelta(scrollDelta)
-			.sensorModeTogglePressed(sensorMode.consumeClick())
+			.sensorModeTogglePressed(sensorMode.consumeClick() || qa.sensorToggle())
+			.freeLookHeld(freeLookHeld)
 			.aimWorld(aimWorld)
 			.build();
 
-		controller.tick(snapshot, System.currentTimeMillis());
+		controller.tick(snapshot, nowMs);
+
+		if (!wasBoresight && optics.firstPersonOptics()) {
+			snapPlayerLookToBoresight(worldState, assets, optics, player);
+		}
 
 		var exitPosOpt = controller.consumePendingExitPos();
 		if (exitPosOpt.isPresent()) {
 			double[] exitPos = exitPosOpt.get();
 			player.setPos(exitPos[0], exitPos[1], exitPos[2]);
-			player.setDeltaMovement(0.0, 0.0, 0.0);
+			player.setDeltaMovement(Vec3.ZERO);
+			player.resetFallDistance();
 			return;
 		}
 
-		syncSeatedPlayerPosition(worldState, assets, player);
+		if (!controller.isSeatConfirmationPending()) {
+			syncSeatedPlayerPosition(worldState, assets, player);
+		}
 	}
 
 	private static void syncSeatedPlayerPosition(
@@ -239,24 +311,81 @@ public final class Sector0Keybinds {
 		if (seatDef == null) {
 			return;
 		}
-		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(
-			vehicle, va, System.currentTimeMillis()
+		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(
+			vehicle, va, Sector0WorldRenderer.frameTimeNs()
 		);
 		double[] seatWorld = interp.toWorldPoint(seatDef.parentBone(), seatDef.seatPos(), 1.2f);
 		player.setPos(seatWorld[0], seatWorld[1], seatWorld[2]);
-		player.setDeltaMovement(0.0, 0.0, 0.0);
+		player.setDeltaMovement(Vec3.ZERO);
+		player.resetFallDistance();
 	}
 
-	private static float[] computeAimWorld(Minecraft client, LocalPlayer player) {
+	private static void snapPlayerLookToBoresight(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		OpticsState optics,
+		LocalPlayer player
+	) {
+		SeatBinding seat = worldState.localSeat().orElse(null);
+		if (seat == null) {
+			return;
+		}
+		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
+		if (vehicle == null) {
+			return;
+		}
+		VehicleAssets va;
+		try {
+			va = assets.get(vehicle.specId());
+		} catch (RuntimeException ex) {
+			return;
+		}
+		SeatDef seatDef = va.spec().findSeat(seat.seatId()).orElse(null);
+		if (seatDef == null || seatDef.opticId() == null) {
+			return;
+		}
+		var optic = va.spec().findOptic(seatDef.opticId()).orElse(null);
+		if (optic == null) {
+			return;
+		}
+		optics.setActiveSeatContext(seat.vehicleId(), optic.id(), seatDef.role());
+		if (!optics.isBoresightCoupledOptic()) {
+			return;
+		}
+		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(
+			vehicle, va, Sector0WorldRenderer.frameTimeNs()
+		);
+		float[] boreDir = interp.toWorldDirection(optic.parentBone(), new float[] {0.0f, 0.0f, -1.0f});
+		float boreYaw = (float) Math.toDegrees(Math.atan2(-boreDir[0], boreDir[2]));
+		float borePitch = Math.clamp((float) Math.toDegrees(-Math.asin(Math.clamp(boreDir[1], -1.0f, 1.0f))), -89.0f, 89.0f);
+		player.setYRot(boreYaw);
+		player.yRotO = boreYaw;
+		player.setXRot(borePitch);
+		player.xRotO = borePitch;
+		optics.setGunnerLeadDeg(0.0f, 0.0f);
+	}
+
+	private static float[] computeAimWorld(
+		Minecraft client,
+		LocalPlayer player,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		OpticsState optics
+	) {
 		Camera cam = client.gameRenderer.mainCamera();
-		Vec3 start;
+		Vec3 camPos;
 		Vec3 dir;
-		if (cam != null && cam.isInitialized()) {
-			start = cam.position();
+		SeatBinding seat = worldState.localSeat().orElse(null);
+		if (seat != null && optics.isBoresightCoupledOptic()) {
+			// Gunner/RCWS camera is locked to boresight; derive aimWorld directly from the clamped player yaw/pitch.
+			camPos = (cam != null && cam.isInitialized()) ? cam.position() : player.getEyePosition(1.0f);
+			dir = Entity.calculateViewVector(player.getXRot(), player.getYRot());
+		} else if (cam != null && cam.isInitialized()) {
+			camPos = cam.position();
 			Vector3fc fwd = cam.forwardVector();
 			dir = new Vec3(fwd.x(), fwd.y(), fwd.z());
 		} else {
-			start = player.getEyePosition(1.0f);
+			camPos = player.getEyePosition(1.0f);
 			dir = player.getViewVector(1.0f);
 		}
 		if (dir.lengthSqr() < 1e-8) {
@@ -264,9 +393,25 @@ public final class Sector0Keybinds {
 		} else {
 			dir = dir.normalize();
 		}
-		Vec3 end = start.add(dir.scale(VehicleInputController.MAX_AIM_DISTANCE_M));
+
+		double startOffset = 0.0;
+		if (seat != null) {
+			if (!optics.firstPersonOptics()) {
+				// Start the 3rd-person block raycast strictly past the turret plane so walls/slopes behind the tank never hijack aim.
+				Vec3 turretPivot = resolveTurretPivot(worldState, assets, seat);
+				if (turretPivot != null) {
+					double along = turretPivot.subtract(camPos).dot(dir);
+					startOffset = Math.max(0.0, along + 1.5);
+				}
+			} else {
+				startOffset = 1.5;
+			}
+		}
+
+		Vec3 clipStart = startOffset > 0.0 ? camPos.add(dir.scale(startOffset)) : camPos;
+		Vec3 end = camPos.add(dir.scale(VehicleInputController.MAX_AIM_DISTANCE_M));
 		BlockHitResult hit = client.level.clip(
-			new ClipContext(start, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+			new ClipContext(clipStart, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
 		);
 		Vec3 target = hit.getType() != HitResult.Type.MISS ? hit.getLocation() : end;
 		return VehicleInputController.sanitizeAimWorld(
@@ -274,21 +419,44 @@ public final class Sector0Keybinds {
 		);
 	}
 
-	private static boolean hasEnterableVehicleNearby(ClientWorldState worldState, LocalPlayer player) {
-		double rSq = VehicleInputController.ENTER_RADIUS_M * VehicleInputController.ENTER_RADIUS_M;
-		for (VehicleClientEntity veh : worldState.vehicles()) {
-			if (veh.isKnockedOut()) {
-				continue;
-			}
-			double[] p = veh.currState().pos();
-			double dx = player.getX() - p[0];
-			double dy = player.getY() - p[1];
-			double dz = player.getZ() - p[2];
-			if (dx * dx + dy * dy + dz * dz <= rSq) {
-				return true;
-			}
+	private static Vec3 resolveTurretPivot(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		SeatBinding seat
+	) {
+		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
+		if (vehicle == null) {
+			return null;
 		}
-		return false;
+		try {
+			VehicleAssets va = assets.get(vehicle.specId());
+			InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(
+				vehicle, va, Sector0WorldRenderer.frameTimeNs()
+			);
+			double[] p = interp.toWorldPoint(va.spec().turret().yawBone(), new float[] {0.0f, 36.0f, -3.0f}, 2.25f);
+			return new Vec3(p[0], p[1], p[2]);
+		} catch (RuntimeException ex) {
+			double[] p = vehicle.currState().pos();
+			return new Vec3(p[0], p[1] + 2.25, p[2]);
+		}
+	}
+
+	private static boolean isRayOccludedByBlock(
+		Minecraft client,
+		LocalPlayer player,
+		Vec3 eyePos,
+		Vec3 lookDir,
+		double vehicleHitDistM
+	) {
+		Vec3 end = eyePos.add(lookDir.scale(vehicleHitDistM));
+		BlockHitResult blockHit = client.level.clip(
+			new ClipContext(eyePos, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+		);
+		if (blockHit.getType() == HitResult.Type.MISS) {
+			return false;
+		}
+		double blockDist = blockHit.getLocation().distanceTo(eyePos);
+		return blockDist < vehicleHitDistM - 0.1;
 	}
 
 	private static void drainVanillaMapping(KeyMapping key) {
@@ -312,6 +480,7 @@ public final class Sector0Keybinds {
 		while (zoomCycle.consumeClick()) {}
 		while (sensorMode.consumeClick()) {}
 		while (brake.consumeClick()) {}
+		while (freeLook.consumeClick()) {}
 		pendingScrollDelta = 0;
 	}
 

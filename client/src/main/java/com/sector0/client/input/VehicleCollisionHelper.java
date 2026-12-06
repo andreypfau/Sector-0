@@ -1,0 +1,1127 @@
+package com.sector0.client.input;
+
+import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
+import com.sector0.client.model.VehicleSpec.WeaponDef;
+import com.sector0.client.model.VehicleSpec.WeaponRole;
+import com.sector0.client.render.Sector0WorldRenderer;
+import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
+import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.VehicleClientEntity;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
+
+/**
+ * Pure-Java oriented bounding box (OBB) geometry engine for Sector-0 vehicles:
+ * ray-OBB LOS boarding checks, camera anti-clipping containment/pushout, and
+ * solid player-AABB-vs-vehicle-OBB walking/deck-climbing/side-collision resolution.
+ */
+public final class VehicleCollisionHelper {
+	public static final double ENTER_SURFACE_REACH_M = 3.5;
+	public static final float ENTER_OBB_INFLATE_M = 0.5f;
+	public static final double ENTER_MIN_FORWARD_DOT = 0.45;
+	public static final float CAMERA_BOX_MARGIN_M = 0.28f;
+	public static final float CAMERA_WALL_PULLBACK_M = 0.25f;
+
+	private static final double VEHICLE_BROADPHASE_RADIUS_M = 12.0;
+	private static final double MAX_PUSHOUT_PER_TICK_M = 0.55;
+
+	@FunctionalInterface
+	public interface OcclusionCheck {
+		boolean isOccluded(double rayHitDistanceM);
+	}
+
+	@FunctionalInterface
+	public interface RayHitDistance {
+		/** Returns hit distance along ray from start to end, or {@code Double.NaN} / negative on miss. */
+		double cast(double startX, double startY, double startZ, double endX, double endY, double endZ);
+	}
+
+	/**
+	 * World-space oriented bounding box defined by center, orthonormal axes, and half-extents (meters).
+	 */
+	public record WorldObb(
+		double cx,
+		double cy,
+		double cz,
+		Vector3f axisX,
+		Vector3f axisY,
+		Vector3f axisZ,
+		float hx,
+		float hy,
+		float hz
+	) {
+		public WorldObb {
+			axisX = new Vector3f(Objects.requireNonNull(axisX, "axisX"));
+			axisY = new Vector3f(Objects.requireNonNull(axisY, "axisY"));
+			axisZ = new Vector3f(Objects.requireNonNull(axisZ, "axisZ"));
+		}
+
+		public boolean containsPoint(double px, double py, double pz, float inflateM) {
+			double rx = px - cx;
+			double ry = py - cy;
+			double rz = pz - cz;
+			double lx = rx * axisX.x + ry * axisX.y + rz * axisX.z;
+			double ly = rx * axisY.x + ry * axisY.y + rz * axisY.z;
+			double lz = rx * axisZ.x + ry * axisZ.y + rz * axisZ.z;
+			return Math.abs(lx) <= (double) hx + inflateM
+				&& Math.abs(ly) <= (double) hy + inflateM
+				&& Math.abs(lz) <= (double) hz + inflateM;
+		}
+
+		public double surfaceDistance(double px, double py, double pz) {
+			double rx = px - cx;
+			double ry = py - cy;
+			double rz = pz - cz;
+			double lx = rx * axisX.x + ry * axisX.y + rz * axisX.z;
+			double ly = rx * axisY.x + ry * axisY.y + rz * axisY.z;
+			double lz = rx * axisZ.x + ry * axisZ.y + rz * axisZ.z;
+			double dx = Math.max(0.0, Math.abs(lx) - hx);
+			double dy = Math.max(0.0, Math.abs(ly) - hy);
+			double dz = Math.max(0.0, Math.abs(lz) - hz);
+			return Math.sqrt(dx * dx + dy * dy + dz * dz);
+		}
+
+		public double[] closestPoint(double px, double py, double pz) {
+			double rx = px - cx;
+			double ry = py - cy;
+			double rz = pz - cz;
+			double lx = Math.clamp(rx * axisX.x + ry * axisX.y + rz * axisX.z, -(double) hx, (double) hx);
+			double ly = Math.clamp(rx * axisY.x + ry * axisY.y + rz * axisY.z, -(double) hy, (double) hy);
+			double lz = Math.clamp(rx * axisZ.x + ry * axisZ.y + rz * axisZ.z, -(double) hz, (double) hz);
+			return new double[] {
+				cx + axisX.x * lx + axisY.x * ly + axisZ.x * lz,
+				cy + axisX.y * lx + axisY.y * ly + axisZ.y * lz,
+				cz + axisX.z * lx + axisY.z * ly + axisZ.z * lz
+			};
+		}
+
+		public OptionalDouble rayIntersect(
+			double ox, double oy, double oz,
+			double dx, double dy, double dz,
+			float inflateM,
+			double maxDist
+		) {
+			double rx = ox - cx;
+			double ry = oy - cy;
+			double rz = oz - cz;
+
+			double lox = rx * axisX.x + ry * axisX.y + rz * axisX.z;
+			double loy = rx * axisY.x + ry * axisY.y + rz * axisY.z;
+			double loz = rx * axisZ.x + ry * axisZ.y + rz * axisZ.z;
+
+			double ldx = dx * axisX.x + dy * axisX.y + dz * axisX.z;
+			double ldy = dx * axisY.x + dy * axisY.y + dz * axisY.z;
+			double ldz = dx * axisZ.x + dy * axisZ.y + dz * axisZ.z;
+
+			double tMin = 0.0;
+			double tMax = maxDist;
+
+			double[] lo = {lox, loy, loz};
+			double[] ld = {ldx, ldy, ldz};
+			double[] he = {(double) hx + inflateM, (double) hy + inflateM, (double) hz + inflateM};
+
+			for (int i = 0; i < 3; i++) {
+				if (Math.abs(ld[i]) < 1e-8) {
+					if (lo[i] < -he[i] || lo[i] > he[i]) {
+						return OptionalDouble.empty();
+					}
+				} else {
+					double inv = 1.0 / ld[i];
+					double t1 = (-he[i] - lo[i]) * inv;
+					double t2 = (he[i] - lo[i]) * inv;
+					if (t1 > t2) {
+						double tmp = t1;
+						t1 = t2;
+						t2 = tmp;
+					}
+					if (t1 > tMin) {
+						tMin = t1;
+					}
+					if (t2 < tMax) {
+						tMax = t2;
+					}
+					if (tMin > tMax) {
+						return OptionalDouble.empty();
+					}
+				}
+			}
+			return OptionalDouble.of(tMin);
+		}
+
+		public double worldHalfExtentY() {
+			return Math.abs(axisX.y) * hx + Math.abs(axisY.y) * hy + Math.abs(axisZ.y) * hz;
+		}
+
+		public double topSurfaceYAt(double wx, double wz) {
+			double halfY = worldHalfExtentY();
+			if (Math.abs(axisY.y) > 0.45f) {
+				double s = axisY.y >= 0.0f ? 1.0 : -1.0;
+				double tx = cx + axisY.x * hy * s;
+				double ty = cy + axisY.y * hy * s;
+				double tz = cz + axisY.z * hy * s;
+				double y = ty - (axisY.x * (wx - tx) + axisY.z * (wz - tz)) / axisY.y;
+				return Math.clamp(y, cy - halfY, cy + halfY);
+			}
+			return cy + halfY;
+		}
+
+		public double botSurfaceYAt(double wx, double wz) {
+			double halfY = worldHalfExtentY();
+			if (Math.abs(axisY.y) > 0.45f) {
+				double s = axisY.y >= 0.0f ? -1.0 : 1.0;
+				double bx = cx + axisY.x * hy * s;
+				double by = cy + axisY.y * hy * s;
+				double bz = cz + axisY.z * hy * s;
+				double y = by - (axisY.x * (wx - bx) + axisY.z * (wz - bz)) / axisY.y;
+				return Math.clamp(y, cy - halfY, cy + halfY);
+			}
+			return cy - halfY;
+		}
+	}
+
+	private VehicleCollisionHelper() {
+	}
+
+	/**
+	 * Builds the primary hull-envelope OBB matching server boarding reach ({@code Y in [0, 2.4]}).
+	 */
+	public static WorldObb buildBoardingHullObb(InterpolatedVehiclePose pose, VehicleSpec spec) {
+		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
+		float[] he = spec.mobility().hullHalfExtentsU();
+		float hx = he[0] * invU;
+		float hz = he[2] * invU;
+		return hullLocalBoxToWorld(pose, 0.0f, 1.2f, 0.0f, hx, 1.2f, hz);
+	}
+
+	/**
+	 * Builds the chassis hull OBB matching {@code QaTelemetryCollector.isCameraInsideVehicleObb}.
+	 */
+	public static WorldObb buildChassisHullObb(InterpolatedVehiclePose pose, VehicleSpec spec) {
+		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
+		float[] he = spec.mobility().hullHalfExtentsU();
+		float hx = he[0] * invU;
+		float hy = he[1] * invU;
+		float hz = he[2] * invU;
+		return hullLocalBoxToWorld(pose, 0.0f, hy + 0.15f, 0.0f, hx, hy, hz);
+	}
+
+	/**
+	 * Computes a tight turret-envelope OBB in the turret yaw bone's frame from all turret-mounted armor plates.
+	 */
+	public static Optional<WorldObb> buildTurretEnvelopeObb(
+		InterpolatedVehiclePose pose,
+		VehicleSpec spec,
+		boolean turretDetached
+	) {
+		if (turretDetached) {
+			return Optional.empty();
+		}
+		String yawBone = spec.turret().yawBone();
+		Matrix4f turretMat = pose.hullBones().get(yawBone);
+		if (turretMat == null || Math.abs(turretMat.determinant()) < 1e-8f) {
+			return Optional.empty();
+		}
+		Matrix4f invTurret = new Matrix4f(turretMat).invert();
+		String pitchBone = spec.turret().pitchBone();
+
+		float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, minZ = Float.POSITIVE_INFINITY;
+		float maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
+		boolean found = false;
+
+		Matrix4f relMat = new Matrix4f();
+		Vector3f corner = new Vector3f();
+		Quaternionf plateRot = new Quaternionf();
+
+		for (ArmorPlateDef plate : spec.armorPlates()) {
+			String pb = plate.parentBone();
+			if (isHullBoneName(pb) || pb.equals(pitchBone)) {
+				continue;
+			}
+			Matrix4f plateBoneMat = pose.hullBones().get(pb);
+			if (plateBoneMat == null) {
+				continue;
+			}
+			invTurret.mul(plateBoneMat, relMat);
+			float[] c = plate.center();
+			float[] he = plate.halfExtents();
+			float[] rot = plate.rotationDeg();
+			boolean hasRot = rot[0] != 0.0f || rot[1] != 0.0f || rot[2] != 0.0f;
+			if (hasRot) {
+				plateRot.identity().rotationZYX(
+					(float) Math.toRadians(rot[2]),
+					(float) Math.toRadians(rot[1]),
+					(float) Math.toRadians(rot[0])
+				);
+			}
+			for (int mask = 0; mask < 8; mask++) {
+				float sx = ((mask & 1) == 0 ? -1.0f : 1.0f) * he[0];
+				float sy = ((mask & 2) == 0 ? -1.0f : 1.0f) * he[1];
+				float sz = ((mask & 4) == 0 ? -1.0f : 1.0f) * he[2];
+				corner.set(sx, sy, sz);
+				if (hasRot) {
+					plateRot.transform(corner);
+				}
+				corner.add(c[0], c[1], c[2]);
+				relMat.transformPosition(corner);
+				minX = Math.min(minX, corner.x);
+				minY = Math.min(minY, corner.y);
+				minZ = Math.min(minZ, corner.z);
+				maxX = Math.max(maxX, corner.x);
+				maxY = Math.max(maxY, corner.y);
+				maxZ = Math.max(maxZ, corner.z);
+				found = true;
+			}
+		}
+
+		if (!found) {
+			return Optional.empty();
+		}
+		float[] centerGeo = {0.5f * (minX + maxX), 0.5f * (minY + maxY), 0.5f * (minZ + maxZ)};
+		float[] halfGeo = {0.5f * (maxX - minX), 0.5f * (maxY - minY), 0.5f * (maxZ - minZ)};
+		return Optional.of(boneGeoBoxToWorld(pose, turretMat, centerGeo, halfGeo, null));
+	}
+
+	/**
+	 * Builds the stepped walkable hull OBBs (front glacis, mid hull/tracks, rear engine deck),
+	 * turret envelope OBB, and main cannon barrel OBB for solid player-vs-tank walking collision.
+	 */
+	public static List<WorldObb> buildSolidCollisionObbs(
+		InterpolatedVehiclePose pose,
+		VehicleSpec spec,
+		boolean turretDetached
+	) {
+		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
+		float[] he = spec.mobility().hullHalfExtentsU();
+		float hx = he[0] * invU;
+		float hy = he[1] * invU;
+		float hz = he[2] * invU;
+		float hullBaseTop = 2.0f * hy + 0.15f;
+
+		List<WorldObb> obbs = new ArrayList<>(6);
+
+		// Lower stepped fender/track ledge (~0.95 m) around front/sides/rear so survival players
+		// can single-jump (1.25 m) onto the hull from flat ground and step smoothly onto glacis/mid-hull.
+		float zFrontSplit = -0.60f * hz;
+		float zRearSplit = 0.53f * hz;
+
+		float frontTop = Math.min(1.18f, hullBaseTop);
+		float midTop = Math.min(1.45f, hullBaseTop);
+		float rearTop = Math.max(1.68f, hullBaseTop);
+		float fenderLedgeTop = Math.min(0.95f, frontTop - 0.10f);
+
+		obbs.add(hullBoxZRange(pose, hx + 0.24f, 0.10f, fenderLedgeTop, -(hz + 0.24f), hz + 0.24f));
+		obbs.add(hullBoxZRange(pose, hx, 0.10f, frontTop, -hz, zFrontSplit));
+		obbs.add(hullBoxZRange(pose, hx, 0.10f, midTop, zFrontSplit - 0.05f, zRearSplit + 0.05f));
+		obbs.add(hullBoxZRange(pose, hx, 0.10f, rearTop, zRearSplit, hz));
+
+		buildTurretEnvelopeObb(pose, spec, turretDetached).ifPresent(obbs::add);
+
+		if (!turretDetached) {
+			buildMainBarrelObb(pose, spec).ifPresent(obbs::add);
+		}
+		return obbs;
+	}
+
+	/**
+	 * Tests whether a world point lies inside the vehicle's hull OBB, turret envelope OBB,
+	 * or any individual armor plate OBB (each inflated by {@code marginM}).
+	 */
+	public static boolean isPointInsideVehicle(
+		double px, double py, double pz,
+		InterpolatedVehiclePose pose,
+		VehicleSpec spec,
+		boolean turretDetached,
+		float marginM
+	) {
+		if (buildChassisHullObb(pose, spec).containsPoint(px, py, pz, marginM)) {
+			return true;
+		}
+		Optional<WorldObb> turretObb = buildTurretEnvelopeObb(pose, spec, turretDetached);
+		if (turretObb.isPresent() && turretObb.get().containsPoint(px, py, pz, marginM)) {
+			return true;
+		}
+		for (ArmorPlateDef plate : spec.armorPlates()) {
+			if (turretDetached && !isHullBoneName(plate.parentBone())) {
+				continue;
+			}
+			Matrix4f boneMat = pose.hullBones().get(plate.parentBone());
+			if (boneMat == null) {
+				continue;
+			}
+			WorldObb plateObb = boneGeoBoxToWorld(pose, boneMat, plate.center(), plate.halfExtents(), plate.rotationDeg());
+			if (plateObb.containsPoint(px, py, pz, marginM)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Pushes a camera point cleanly outside the inflated hull, turret, and armor-plate OBBs.
+	 * Strongly favors lifting upward (+Y) above the turret roof when above mid-hull height.
+	 */
+	public static double[] pushPointOutsideVehicle(
+		double px, double py, double pz,
+		InterpolatedVehiclePose pose,
+		VehicleSpec spec,
+		boolean turretDetached,
+		float marginM
+	) {
+		List<WorldObb> volumes = new ArrayList<>(spec.armorPlates().size() + 2);
+		volumes.add(buildChassisHullObb(pose, spec));
+		buildTurretEnvelopeObb(pose, spec, turretDetached).ifPresent(volumes::add);
+		for (ArmorPlateDef plate : spec.armorPlates()) {
+			if (turretDetached && !isHullBoneName(plate.parentBone())) {
+				continue;
+			}
+			Matrix4f boneMat = pose.hullBones().get(plate.parentBone());
+			if (boneMat != null) {
+				volumes.add(boneGeoBoxToWorld(pose, boneMat, plate.center(), plate.halfExtents(), plate.rotationDeg()));
+			}
+		}
+
+		double cx = px;
+		double cy = py;
+		double cz = pz;
+		for (int pass = 0; pass < 4; pass++) {
+			boolean moved = false;
+			for (WorldObb obb : volumes) {
+				if (!obb.containsPoint(cx, cy, cz, marginM)) {
+					continue;
+				}
+				double rx = cx - obb.cx();
+				double ry = cy - obb.cy();
+				double rz = cz - obb.cz();
+				double lx = rx * obb.axisX().x + ry * obb.axisX().y + rz * obb.axisX().z;
+				double ly = rx * obb.axisY().x + ry * obb.axisY().y + rz * obb.axisY().z;
+				double lz = rx * obb.axisZ().x + ry * obb.axisZ().y + rz * obb.axisZ().z;
+
+				double ex = (double) obb.hx() + marginM + 0.04;
+				double ey = (double) obb.hy() + marginM + 0.04;
+				double ez = (double) obb.hz() + marginM + 0.04;
+
+				double penX = ex - Math.abs(lx);
+				double penUpY = ey - ly;
+				double penZ = ez - Math.abs(lz);
+
+				// Prefer lifting straight out the top face if it isn't hugely deeper than horizontal pushout.
+				if (obb.axisY().y > 0.5f && penUpY > 0.0 && penUpY <= Math.min(penX, penZ) + 0.8) {
+					cx += obb.axisY().x * penUpY;
+					cy += obb.axisY().y * penUpY;
+					cz += obb.axisY().z * penUpY;
+				} else if (penX <= penZ) {
+					double sign = lx >= 0.0 ? 1.0 : -1.0;
+					cx += obb.axisX().x * sign * penX;
+					cy += obb.axisX().y * sign * penX;
+					cz += obb.axisX().z * sign * penX;
+				} else {
+					double sign = lz >= 0.0 ? 1.0 : -1.0;
+					cx += obb.axisZ().x * sign * penZ;
+					cy += obb.axisZ().y * sign * penZ;
+					cz += obb.axisZ().z * sign * penZ;
+				}
+				moved = true;
+			}
+			if (!moved) {
+				break;
+			}
+		}
+		return new double[] {cx, cy, cz};
+	}
+
+	/**
+	 * Casts center + 8 corner rays of a {@code +-boxMarginM} padded box from the orbit pivot along
+	 * {@code (backDirX, backDirY, backDirZ)} and returns the minimum safe spring-arm distance after
+	 * subtracting {@code pullbackM}. Measuring each hit from its own shifted ray origin avoids the
+	 * vanilla {@code Camera.getMaxZoom} diagonal overestimate that clips into walls at oblique pitch.
+	 */
+	public static float computeSafeSpringArmDistance(
+		double pivotX, double pivotY, double pivotZ,
+		double backDirX, double backDirY, double backDirZ,
+		float desiredDistM,
+		float boxMarginM,
+		float pullbackM,
+		RayHitDistance rayCaster
+	) {
+		if (!Float.isFinite(desiredDistM) || desiredDistM <= 0.0f || rayCaster == null) {
+			return Math.max(0.0f, Float.isFinite(desiredDistM) ? desiredDistM : 0.0f);
+		}
+		double dirLenSq = backDirX * backDirX + backDirY * backDirY + backDirZ * backDirZ;
+		if (!Double.isFinite(dirLenSq) || dirLenSq < 1e-8) {
+			return desiredDistM;
+		}
+		double invLen = 1.0 / Math.sqrt(dirLenSq);
+		double dx = backDirX * invLen;
+		double dy = backDirY * invLen;
+		double dz = backDirZ * invLen;
+
+		double margin = Math.max(0.0, boxMarginM);
+		double pull = Math.max(0.0, pullbackM);
+		double castDist = desiredDistM + pull;
+		double minSafe = desiredDistM;
+
+		// Index -1 = center ray; indices 0..7 = 8 corners of padded box.
+		for (int i = -1; i < 8; i++) {
+			double ox = i < 0 ? 0.0 : (((i & 1) == 0 ? -1.0 : 1.0) * margin);
+			double oy = i < 0 ? 0.0 : ((((i >> 1) & 1) == 0 ? -1.0 : 1.0) * margin);
+			double oz = i < 0 ? 0.0 : ((((i >> 2) & 1) == 0 ? -1.0 : 1.0) * margin);
+			double sx = pivotX + ox;
+			double sy = pivotY + oy;
+			double sz = pivotZ + oz;
+			double ex = sx + dx * castDist;
+			double ey = sy + dy * castDist;
+			double ez = sz + dz * castDist;
+			double hitDist = rayCaster.cast(sx, sy, sz, ex, ey, ez);
+			if (Double.isFinite(hitDist) && hitDist >= 0.0) {
+				double safe = Math.max(0.0, hitDist - pull);
+				if (safe < minSafe) {
+					minSafe = safe;
+				}
+			}
+		}
+		return (float) Math.clamp(minSafe, 0.0, desiredDistM);
+	}
+
+	/**
+	 * Tests whether the world segment from {@code (x0,y0,z0)} to {@code (x1,y1,z1)} is blocked by
+	 * any live or wrecked vehicle's solid hull or turret OBB (used to occlude remote player nametags).
+	 */
+	public static boolean isSegmentOccludedByVehicle(
+		double x0, double y0, double z0,
+		double x1, double y1, double z1,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		long frameTimeNs
+	) {
+		double dx = x1 - x0;
+		double dy = y1 - y0;
+		double dz = z1 - z0;
+		double distSq = dx * dx + dy * dy + dz * dz;
+		if (!Double.isFinite(distSq) || distSq < 0.0625) {
+			return false;
+		}
+		double dist = Math.sqrt(distSq);
+		double ux = dx / dist;
+		double uy = dy / dist;
+		double uz = dz / dist;
+		double maxT = dist - 0.10;
+		if (maxT <= 0.15) {
+			return false;
+		}
+
+		for (VehicleClientEntity veh : worldState.vehicles()) {
+			double[] vp = veh.currState().pos();
+			// Point-to-segment broadphase reject (vehicles fit inside 8m sphere).
+			double px = vp[0] - x0;
+			double py = vp[1] + 1.4 - y0;
+			double pz = vp[2] - z0;
+			double proj = Math.clamp(px * ux + py * uy + pz * uz, 0.0, dist);
+			double cx = px - ux * proj;
+			double cy = py - uy * proj;
+			double cz = pz - uz * proj;
+			if (cx * cx + cy * cy + cz * cz > 64.0) {
+				continue;
+			}
+			VehicleAssets va;
+			try {
+				va = assets.get(veh.specId());
+			} catch (RuntimeException ex) {
+				continue;
+			}
+			InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(veh, va, frameTimeNs);
+			WorldObb hullObb = buildChassisHullObb(pose, va.spec());
+			OptionalDouble hitHull = hullObb.rayIntersect(x0, y0, z0, ux, uy, uz, 0.0f, maxT);
+			if (hitHull.isPresent() && hitHull.getAsDouble() > 0.15) {
+				return true;
+			}
+			Optional<WorldObb> turretObb = buildTurretEnvelopeObb(pose, va.spec(), veh.isTurretDetached());
+			if (turretObb.isPresent()) {
+				OptionalDouble hitTurret = turretObb.get().rayIntersect(x0, y0, z0, ux, uy, uz, 0.0f, maxT);
+				if (hitTurret.isPresent() && hitTurret.getAsDouble() > 0.15) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Tests whether an unseated player's crosshair ray targets a vehicle within {@code maxSurfaceDistM}
+	 * ({@code <= 3.5 m}) of the hull/turret OBB surface. Requires either a strict forward ray hit on
+	 * the uninflated hull/turret OBB OR a forward look dot-product {@code >= 0.45} toward the nearest
+	 * hull/turret point (never allows blind back-turned proximity boarding).
+	 */
+	public static OptionalDouble rayIntersectVehicleObb(
+		double eyeX, double eyeY, double eyeZ,
+		double dirX, double dirY, double dirZ,
+		VehicleClientEntity vehicle,
+		VehicleAssets va,
+		long frameTimeNs,
+		double maxSurfaceDistM
+	) {
+		if (vehicle == null || va == null || vehicle.isKnockedOut()) {
+			return OptionalDouble.empty();
+		}
+		double lenSq = dirX * dirX + dirY * dirY + dirZ * dirZ;
+		if (!Double.isFinite(lenSq) || lenSq < 1e-8) {
+			return OptionalDouble.empty();
+		}
+		double invLen = 1.0 / Math.sqrt(lenSq);
+		double ux = dirX * invLen;
+		double uy = dirY * invLen;
+		double uz = dirZ * invLen;
+
+		InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(vehicle, va, frameTimeNs);
+		WorldObb hullObb = buildBoardingHullObb(pose, va.spec());
+		Optional<WorldObb> turretObb = buildTurretEnvelopeObb(pose, va.spec(), vehicle.isTurretDetached());
+
+		double hullDist = hullObb.surfaceDistance(eyeX, eyeY, eyeZ);
+		double turretDist = turretObb.isPresent()
+			? turretObb.get().surfaceDistance(eyeX, eyeY, eyeZ)
+			: Double.POSITIVE_INFINITY;
+		double surfDist = Math.min(hullDist, turretDist);
+		if (surfDist > maxSurfaceDistM) {
+			return OptionalDouble.empty();
+		}
+
+		double maxRay = maxSurfaceDistM + 1.5;
+
+		// 1. Direct forward crosshair intersection with uninflated hull or turret OBB.
+		if (surfDist > 1e-4) {
+			OptionalDouble strictHull = hullObb.rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, 0.0f, maxRay);
+			OptionalDouble strictTurret = turretObb.isPresent()
+				? turretObb.get().rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, 0.0f, maxRay)
+				: OptionalDouble.empty();
+			if (strictHull.isPresent() && strictTurret.isPresent()) {
+				return OptionalDouble.of(Math.min(strictHull.getAsDouble(), strictTurret.getAsDouble()));
+			}
+			if (strictHull.isPresent()) {
+				return strictHull;
+			}
+			if (strictTurret.isPresent()) {
+				return strictTurret;
+			}
+		}
+
+		// 2. Inflated grace hit / close-range facing check: strictly requires forward look dot >= 0.45.
+		WorldObb nearestObb = turretDist < hullDist ? turretObb.get() : hullObb;
+		double[] targetPt = surfDist > 1e-4
+			? nearestObb.closestPoint(eyeX, eyeY, eyeZ)
+			: new double[] {nearestObb.cx(), nearestObb.cy(), nearestObb.cz()};
+		double toX = targetPt[0] - eyeX;
+		double toY = targetPt[1] - eyeY;
+		double toZ = targetPt[2] - eyeZ;
+		double toLenSq = toX * toX + toY * toY + toZ * toZ;
+		double forwardDot = toLenSq > 1e-8
+			? (ux * toX + uy * toY + uz * toZ) / Math.sqrt(toLenSq)
+			: -1.0;
+		if (forwardDot < ENTER_MIN_FORWARD_DOT) {
+			return OptionalDouble.empty();
+		}
+
+		OptionalDouble hitHull = hullObb.rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, ENTER_OBB_INFLATE_M, maxRay);
+		OptionalDouble hitTurret = turretObb.isPresent()
+			? turretObb.get().rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, ENTER_OBB_INFLATE_M, maxRay)
+			: OptionalDouble.empty();
+		OptionalDouble hit = (hitHull.isPresent() && hitTurret.isPresent())
+			? OptionalDouble.of(Math.min(hitHull.getAsDouble(), hitTurret.getAsDouble()))
+			: (hitHull.isPresent() ? hitHull : hitTurret);
+		if (hit.isEmpty()) {
+			return OptionalDouble.empty();
+		}
+		return OptionalDouble.of(Math.max(hit.getAsDouble(), surfDist));
+	}
+
+	/**
+	 * Finds the closest non-knocked-out vehicle targeted by the player's crosshair within
+	 * {@link #ENTER_SURFACE_REACH_M} and clear of solid-block occlusion.
+	 */
+	public static Optional<VehicleClientEntity> findLookTargetVehicle(
+		double eyeX, double eyeY, double eyeZ,
+		double dirX, double dirY, double dirZ,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		long frameTimeNs,
+		OcclusionCheck occlusionCheck
+	) {
+		if (!Double.isFinite(eyeX) || !Double.isFinite(eyeY) || !Double.isFinite(eyeZ)) {
+			return Optional.empty();
+		}
+		VehicleClientEntity best = null;
+		double bestHitDist = Double.POSITIVE_INFINITY;
+		for (VehicleClientEntity veh : worldState.vehicles()) {
+			if (veh.isKnockedOut()) {
+				continue;
+			}
+			double[] pos = veh.currState().pos();
+			double dx = eyeX - pos[0];
+			double dy = eyeY - pos[1];
+			double dz = eyeZ - pos[2];
+			if (dx * dx + dy * dy + dz * dz > VEHICLE_BROADPHASE_RADIUS_M * VEHICLE_BROADPHASE_RADIUS_M) {
+				continue;
+			}
+			VehicleAssets va;
+			try {
+				va = assets.get(veh.specId());
+			} catch (RuntimeException ex) {
+				continue;
+			}
+			OptionalDouble hitOpt = rayIntersectVehicleObb(
+				eyeX, eyeY, eyeZ, dirX, dirY, dirZ, veh, va, frameTimeNs, ENTER_SURFACE_REACH_M
+			);
+			if (hitOpt.isEmpty()) {
+				continue;
+			}
+			double hitDist = hitOpt.getAsDouble();
+			if (hitDist >= bestHitDist) {
+				continue;
+			}
+			if (occlusionCheck != null && hitDist > 0.15 && occlusionCheck.isOccluded(hitDist)) {
+				continue;
+			}
+			bestHitDist = hitDist;
+			best = veh;
+		}
+		return Optional.ofNullable(best);
+	}
+
+	/**
+	 * Resolves an unseated player AABB movement delta {@code (mx, my, mz)} against all nearby live vehicles.
+	 * Supports standing/walking on top of hull glacis, engine deck, and turret roof (with {@code maxUpStep}
+	 * climb-up) while solidly blocking horizontal passage through hull/tracks/turret sides.
+	 */
+	public static double[] resolvePlayerMovement(
+		double minX, double minY, double minZ,
+		double maxX, double maxY, double maxZ,
+		double mx, double my, double mz,
+		float maxUpStep,
+		boolean onGround,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		long frameTimeNs
+	) {
+		double curCx = 0.5 * (minX + maxX);
+		double curCy = 0.5 * (minY + maxY);
+		double curCz = 0.5 * (minZ + maxZ);
+
+		List<WorldObb> obbs = null;
+		for (VehicleClientEntity veh : worldState.vehicles()) {
+			double[] vp = veh.currState().pos();
+			double ddx = curCx - vp[0];
+			double ddy = curCy - vp[1];
+			double ddz = curCz - vp[2];
+			if (ddx * ddx + ddy * ddy + ddz * ddz > VEHICLE_BROADPHASE_RADIUS_M * VEHICLE_BROADPHASE_RADIUS_M) {
+				continue;
+			}
+			VehicleAssets va;
+			try {
+				va = assets.get(veh.specId());
+			} catch (RuntimeException ex) {
+				continue;
+			}
+			InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(veh, va, frameTimeNs);
+			if (obbs == null) {
+				obbs = new ArrayList<>(6);
+			}
+			obbs.addAll(buildSolidCollisionObbs(pose, va.spec(), veh.isTurretDetached()));
+		}
+		if (obbs == null || obbs.isEmpty()) {
+			return new double[] {mx, my, mz};
+		}
+		return resolvePlayerMovementAgainstObbs(minX, minY, minZ, maxX, maxY, maxZ, mx, my, mz, maxUpStep, onGround, obbs);
+	}
+
+	/**
+	 * Pure-math player AABB vs OBB list movement solver (directly unit-testable).
+	 */
+	public static double[] resolvePlayerMovementAgainstObbs(
+		double minX, double minY, double minZ,
+		double maxX, double maxY, double maxZ,
+		double mx, double my, double mz,
+		float maxUpStep,
+		boolean onGround,
+		List<WorldObb> obbs
+	) {
+		double pxHalf = 0.5 * (maxX - minX);
+		double pyHeight = maxY - minY;
+		double pzHalf = 0.5 * (maxZ - minZ);
+		double curCx = 0.5 * (minX + maxX);
+		double curCz = 0.5 * (minZ + maxZ);
+
+		// 1) Resolve vertical movement (landing on glacis / hull / engine deck / turret roof, or ceiling head bump).
+		//    Branch strictly on intended vertical direction (my) so upward snap on one OBB never flips later OBBs into ceiling checks.
+		double dy = my;
+		boolean supportedOnDeck = false;
+		if (my <= 0.0) {
+			double bestFloorY = Double.NaN;
+			for (WorldObb obb : obbs) {
+				if (!overlapsHorizontal(obb, curCx, minY, curCz, pxHalf, pzHalf, 1e-4)) {
+					continue;
+				}
+				double topY = obb.topSurfaceYAt(curCx, curCz);
+				if (minY >= topY - 0.10 && minY + my <= topY) {
+					if (Double.isNaN(bestFloorY) || topY > bestFloorY) {
+						bestFloorY = topY;
+					}
+				}
+			}
+			if (!Double.isNaN(bestFloorY)) {
+				double snapDy = bestFloorY - minY;
+				dy = Math.abs(snapDy) < 1e-5 ? 0.0 : snapDy;
+				supportedOnDeck = true;
+			}
+		} else {
+			for (WorldObb obb : obbs) {
+				if (!overlapsHorizontal(obb, curCx, maxY, curCz, pxHalf, pzHalf, 1e-4)) {
+					continue;
+				}
+				double botY = obb.botSurfaceYAt(curCx, curCz);
+				if (maxY <= botY + 0.08 && maxY + dy > botY) {
+					dy = Math.min(dy, botY - maxY);
+				}
+			}
+		}
+
+		double newMinY = minY + dy;
+		double newMaxY = newMinY + pyHeight;
+
+		// 2) Resolve horizontal movement against OBB sides using exact rotated-axis MTV.
+		double[] flatPos = resolveHorizontal(curCx, curCz, curCx + mx, curCz + mz, newMinY, newMaxY, pxHalf, pzHalf, obbs);
+		double dx = flatPos[0] - curCx;
+		double dz = flatPos[1] - curCz;
+
+		// Clamp pushout magnitude when standing still inside a moving vehicle to avoid teleport jitter.
+		if (mx == 0.0 && mz == 0.0) {
+			double pushLen = Math.hypot(dx, dz);
+			if (pushLen > MAX_PUSHOUT_PER_TICK_M) {
+				double scale = MAX_PUSHOUT_PER_TICK_M / pushLen;
+				dx *= scale;
+				dz *= scale;
+			}
+		}
+
+		// 3) Step-up onto walkable hull/deck ledges within maxUpStep only when the candidate ledge
+		//    produces a genuinely collision-free, supported landing with real forward progress
+		//    (pushing into a tall turret wall never lifts Y by even 1 mm).
+		boolean steppedUp = false;
+		boolean horizBlocked = Math.abs(dx - mx) > 1e-4 || Math.abs(dz - mz) > 1e-4;
+		boolean landedOrOnGround = onGround || supportedOnDeck || (my < 0.0 && dy > my + 1e-5);
+		if (horizBlocked && landedOrOnGround && maxUpStep > 0.0f && (mx != 0.0 || mz != 0.0)) {
+			double targetX = curCx + mx;
+			double targetZ = curCz + mz;
+			double flatProgress = dx * mx + dz * mz;
+			double minGain = Math.max(1e-3, 0.15 * (mx * mx + mz * mz));
+
+			double bestStepTop = Double.NaN;
+			double bestStepDx = dx;
+			double bestStepDz = dz;
+			for (WorldObb obb : obbs) {
+				double topY = obb.topSurfaceYAt(targetX, targetZ);
+				double stepDelta = topY - newMinY;
+				if (stepDelta <= 0.001 || stepDelta > (double) maxUpStep + 0.02) {
+					continue;
+				}
+				if (!overlapsHorizontal(obb, targetX, topY, targetZ, pxHalf, pzHalf, 0.0)) {
+					continue;
+				}
+				double[] stepPos = resolveHorizontal(
+					curCx, curCz, targetX, targetZ, topY, topY + pyHeight, pxHalf, pzHalf, obbs
+				);
+				if (!isHorizontallyClear(stepPos[0], stepPos[1], topY, topY + pyHeight, pxHalf, pzHalf, obbs)) {
+					continue;
+				}
+				if (!overlapsHorizontal(obb, stepPos[0], topY, stepPos[1], pxHalf, pzHalf, 1e-4)) {
+					continue;
+				}
+				double stepDx = stepPos[0] - curCx;
+				double stepDz = stepPos[1] - curCz;
+				double stepProgress = stepDx * mx + stepDz * mz;
+				if (stepProgress > flatProgress + minGain && (Double.isNaN(bestStepTop) || topY > bestStepTop)) {
+					bestStepTop = topY;
+					bestStepDx = stepDx;
+					bestStepDz = stepDz;
+				}
+			}
+			if (!Double.isNaN(bestStepTop)) {
+				dx = bestStepDx;
+				dy = bestStepTop - minY;
+				dz = bestStepDz;
+				steppedUp = true;
+			}
+		}
+
+		// 4) Track gentle hull slope after horizontal motion without snapping across step seams.
+		if (!steppedUp && supportedOnDeck && my <= 0.0 && (Math.abs(dx) > 1e-5 || Math.abs(dz) > 1e-5)) {
+			double finalX = curCx + dx;
+			double finalZ = curCz + dz;
+			double slopeFloorY = Double.NaN;
+			for (WorldObb obb : obbs) {
+				if (!overlapsHorizontal(obb, finalX, newMinY, finalZ, pxHalf, pzHalf, 1e-4)) {
+					continue;
+				}
+				double topY = obb.topSurfaceYAt(finalX, finalZ);
+				if (Math.abs(topY - newMinY) <= 0.06) {
+					if (Double.isNaN(slopeFloorY) || topY > slopeFloorY) {
+						slopeFloorY = topY;
+					}
+				}
+			}
+			if (!Double.isNaN(slopeFloorY)) {
+				double slopeDy = slopeFloorY - minY;
+				dy = Math.abs(slopeDy) < 1e-5 ? 0.0 : slopeDy;
+			}
+		}
+
+		return new double[] {dx, dy, dz};
+	}
+
+	private static boolean overlapsHorizontal(
+		WorldObb obb,
+		double px, double py, double pz,
+		double pxHalf, double pzHalf,
+		double shrink
+	) {
+		double rx = px - obb.cx();
+		double ry = py - obb.cy();
+		double rz = pz - obb.cz();
+		double lx = rx * obb.axisX().x + ry * obb.axisX().y + rz * obb.axisX().z;
+		double lz = rx * obb.axisZ().x + ry * obb.axisZ().y + rz * obb.axisZ().z;
+		double ex = (double) obb.hx() + Math.abs(obb.axisX().x) * pxHalf + Math.abs(obb.axisX().z) * pzHalf - shrink;
+		double ez = (double) obb.hz() + Math.abs(obb.axisZ().x) * pxHalf + Math.abs(obb.axisZ().z) * pzHalf - shrink;
+		return Math.abs(lx) < ex && Math.abs(lz) < ez;
+	}
+
+	private static boolean isHorizontallyClear(
+		double x, double z,
+		double footY, double headY,
+		double pxHalf, double pzHalf,
+		List<WorldObb> obbs
+	) {
+		double midY = 0.5 * (footY + headY);
+		for (WorldObb obb : obbs) {
+			double topY = obb.topSurfaceYAt(x, z);
+			double botY = obb.botSurfaceYAt(x, z);
+			if (footY >= topY - 0.04 || headY <= botY + 0.03) {
+				continue;
+			}
+			double rx = x - obb.cx();
+			double ry = midY - obb.cy();
+			double rz = z - obb.cz();
+			double lx = rx * obb.axisX().x + ry * obb.axisX().y + rz * obb.axisX().z;
+			double lz = rx * obb.axisZ().x + ry * obb.axisZ().y + rz * obb.axisZ().z;
+			double ex = (double) obb.hx() + Math.abs(obb.axisX().x) * pxHalf + Math.abs(obb.axisX().z) * pzHalf;
+			double ez = (double) obb.hz() + Math.abs(obb.axisZ().x) * pxHalf + Math.abs(obb.axisZ().z) * pzHalf;
+			if (ex - Math.abs(lx) > 2e-4 && ez - Math.abs(lz) > 2e-4) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static double[] resolveHorizontal(
+		double startX, double startZ,
+		double targetX, double targetZ,
+		double footY, double headY,
+		double pxHalf, double pzHalf,
+		List<WorldObb> obbs
+	) {
+		double tx = targetX;
+		double tz = targetZ;
+		double midY = 0.5 * (footY + headY);
+
+		for (int pass = 0; pass < 3; pass++) {
+			boolean adjusted = false;
+			for (WorldObb obb : obbs) {
+				double topY = obb.topSurfaceYAt(tx, tz);
+				double botY = obb.botSurfaceYAt(tx, tz);
+				if (footY >= topY - 0.04 || headY <= botY + 0.03) {
+					continue;
+				}
+				double rx = tx - obb.cx();
+				double ry = midY - obb.cy();
+				double rz = tz - obb.cz();
+				double lx = rx * obb.axisX().x + ry * obb.axisX().y + rz * obb.axisX().z;
+				double lz = rx * obb.axisZ().x + ry * obb.axisZ().y + rz * obb.axisZ().z;
+
+				double ex = (double) obb.hx() + Math.abs(obb.axisX().x) * pxHalf + Math.abs(obb.axisX().z) * pzHalf;
+				double ez = (double) obb.hz() + Math.abs(obb.axisZ().x) * pxHalf + Math.abs(obb.axisZ().z) * pzHalf;
+
+				double ox = ex - Math.abs(lx);
+				double oz = ez - Math.abs(lz);
+				if (ox <= 1e-5 || oz <= 1e-5) {
+					continue;
+				}
+
+				if (ox <= oz) {
+					double refL = lx;
+					if (Math.abs(refL) < 1e-6) {
+						double srx = startX - obb.cx();
+						double srz = startZ - obb.cz();
+						refL = srx * obb.axisX().x + ry * obb.axisX().y + srz * obb.axisX().z;
+					}
+					double sign = refL >= 0.0 ? 1.0 : -1.0;
+					double hLen = Math.hypot(obb.axisX().x, obb.axisX().z);
+					if (hLen > 1e-5) {
+						double push = ox + 1e-4;
+						tx += (obb.axisX().x / hLen) * sign * push;
+						tz += (obb.axisX().z / hLen) * sign * push;
+						adjusted = true;
+					}
+				} else {
+					double refL = lz;
+					if (Math.abs(refL) < 1e-6) {
+						double srx = startX - obb.cx();
+						double srz = startZ - obb.cz();
+						refL = srx * obb.axisZ().x + ry * obb.axisZ().y + srz * obb.axisZ().z;
+					}
+					double sign = refL >= 0.0 ? 1.0 : -1.0;
+					double hLen = Math.hypot(obb.axisZ().x, obb.axisZ().z);
+					if (hLen > 1e-5) {
+						double push = oz + 1e-4;
+						tx += (obb.axisZ().x / hLen) * sign * push;
+						tz += (obb.axisZ().z / hLen) * sign * push;
+						adjusted = true;
+					}
+				}
+			}
+			if (!adjusted) {
+				break;
+			}
+		}
+		return new double[] {tx, tz};
+	}
+
+	private static Optional<WorldObb> buildMainBarrelObb(InterpolatedVehiclePose pose, VehicleSpec spec) {
+		WeaponDef cannon = null;
+		for (WeaponDef w : spec.weapons()) {
+			if (w.role() == WeaponRole.MAIN_CANNON) {
+				cannon = w;
+				break;
+			}
+		}
+		if (cannon == null) {
+			return Optional.empty();
+		}
+		Matrix4f barrelMat = pose.hullBones().get(cannon.parentBone());
+		if (barrelMat == null) {
+			return Optional.empty();
+		}
+		float[] muzzle = cannon.muzzlePos();
+		float startZ = Math.min(-28.0f, muzzle[2] + 60.0f);
+		float cz = 0.5f * (startZ + muzzle[2]);
+		float hz = Math.max(4.0f, 0.5f * Math.abs(muzzle[2] - startZ));
+		float radiusU = 0.16f * Math.max(spec.unitsPerMeter(), 1.0f);
+		return Optional.of(boneGeoBoxToWorld(
+			pose,
+			barrelMat,
+			new float[] {muzzle[0], muzzle[1], cz},
+			new float[] {radiusU, radiusU, hz},
+			null
+		));
+	}
+
+	private static WorldObb hullBoxZRange(
+		InterpolatedVehiclePose pose,
+		float hx,
+		float minY, float maxY,
+		float minZ, float maxZ
+	) {
+		float cy = 0.5f * (minY + maxY);
+		float hy = 0.5f * Math.max(0.05f, maxY - minY);
+		float cz = 0.5f * (minZ + maxZ);
+		float hz = 0.5f * Math.max(0.05f, maxZ - minZ);
+		return hullLocalBoxToWorld(pose, 0.0f, cy, cz, hx, hy, hz);
+	}
+
+	private static WorldObb hullLocalBoxToWorld(
+		InterpolatedVehiclePose pose,
+		float cx, float cy, float cz,
+		float hx, float hy, float hz
+	) {
+		Quaternionf rot = pose.chassisRot();
+		Vector3f centerOff = rot.transform(new Vector3f(cx, cy, cz));
+		Vector3f ax = rot.transform(new Vector3f(1.0f, 0.0f, 0.0f)).normalize();
+		Vector3f ay = rot.transform(new Vector3f(0.0f, 1.0f, 0.0f)).normalize();
+		Vector3f az = rot.transform(new Vector3f(0.0f, 0.0f, 1.0f)).normalize();
+		return new WorldObb(
+			pose.x() + centerOff.x,
+			pose.y() + centerOff.y,
+			pose.z() + centerOff.z,
+			ax, ay, az,
+			hx, hy, hz
+		);
+	}
+
+	private static WorldObb boneGeoBoxToWorld(
+		InterpolatedVehiclePose pose,
+		Matrix4f boneHullMat,
+		float[] centerGeo,
+		float[] halfGeo,
+		float[] rotDeg
+	) {
+		Quaternionf chassisRot = pose.chassisRot();
+		Vector3f localCenter = boneHullMat.transformPosition(new Vector3f(centerGeo[0], centerGeo[1], centerGeo[2]));
+		Vector3f worldOff = chassisRot.transform(localCenter, new Vector3f());
+
+		Vector3f gx = new Vector3f(1.0f, 0.0f, 0.0f);
+		Vector3f gy = new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f gz = new Vector3f(0.0f, 0.0f, 1.0f);
+		if (rotDeg != null && (rotDeg[0] != 0.0f || rotDeg[1] != 0.0f || rotDeg[2] != 0.0f)) {
+			Quaternionf plateRot = new Quaternionf().rotationZYX(
+				(float) Math.toRadians(rotDeg[2]),
+				(float) Math.toRadians(rotDeg[1]),
+				(float) Math.toRadians(rotDeg[0])
+			);
+			plateRot.transform(gx);
+			plateRot.transform(gy);
+			plateRot.transform(gz);
+		}
+
+		boneHullMat.transformDirection(gx);
+		boneHullMat.transformDirection(gy);
+		boneHullMat.transformDirection(gz);
+
+		float scaleX = gx.length();
+		float scaleY = gy.length();
+		float scaleZ = gz.length();
+		if (scaleX > 1e-8f) gx.div(scaleX); else gx.set(1.0f, 0.0f, 0.0f);
+		if (scaleY > 1e-8f) gy.div(scaleY); else gy.set(0.0f, 1.0f, 0.0f);
+		if (scaleZ > 1e-8f) gz.div(scaleZ); else gz.set(0.0f, 0.0f, 1.0f);
+
+		chassisRot.transform(gx).normalize();
+		chassisRot.transform(gy).normalize();
+		chassisRot.transform(gz).normalize();
+
+		return new WorldObb(
+			pose.x() + worldOff.x,
+			pose.y() + worldOff.y,
+			pose.z() + worldOff.z,
+			gx, gy, gz,
+			halfGeo[0] * scaleX,
+			halfGeo[1] * scaleY,
+			halfGeo[2] * scaleZ
+		);
+	}
+
+	private static boolean isHullBoneName(String bone) {
+		return "hull_body".equals(bone)
+			|| "glacis_upper".equals(bone)
+			|| "glacis_lower".equals(bone)
+			|| "skirt_left".equals(bone)
+			|| "skirt_right".equals(bone)
+			|| "engine_deck".equals(bone)
+			|| "hull_rear".equals(bone)
+			|| "hull".equals(bone)
+			|| "tracks_left".equals(bone)
+			|| "tracks_right".equals(bone);
+	}
+}

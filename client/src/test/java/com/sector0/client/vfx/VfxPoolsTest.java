@@ -8,20 +8,45 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleRigSolver;
+import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
+import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
+import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
+import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
+import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
+import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbKind;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
+import com.sector0.client.vfx.RagdollNpcManager.LocalDetailBox;
+import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
+import com.sector0.client.vfx.RagdollNpcManager.SoldierLimb;
+import com.sector0.client.vfx.RagdollNpcManager.TrackedNpc;
+import com.sector0.client.vfx.Sector0VfxRenderer.CasingQuad;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import net.minecraft.client.renderer.oit.OitStage;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 
 final class VfxPoolsTest {
@@ -59,6 +84,8 @@ final class VfxPoolsTest {
 			}
 		}
 		assertTrue(observedUpwardAfterFall, "expected casing to bounce upward after hitting floor");
+		assertFalse(pool.drainBounces().isEmpty(), "expected bounce events to be recorded on ground impact");
+		assertTrue(pool.drainBounces().isEmpty(), "drainBounces must clear pending bounces");
 		ShellCasing settled = pool.active().getFirst();
 		assertTrue(settled.resting(), "expected casing to settle at rest within 4s");
 		assertTrue(settled.y() >= -60.0);
@@ -227,6 +254,551 @@ final class VfxPoolsTest {
 			RenderPipeline oit = Sector0VfxRenderer.translucentNoDepthWritePipeline(stage);
 			assertNotNull(oit, "expected OIT pipeline for stage " + stage);
 			assertSame(oit, Sector0VfxRenderer.translucentNoDepthWritePipeline(stage));
+		}
+
+		RenderPipeline addClassic = Sector0VfxRenderer.additiveEmissiveNoDepthWritePipeline(null);
+		assertNotNull(addClassic);
+		assertSame(addClassic, Sector0VfxRenderer.additiveEmissiveNoDepthWritePipeline(null));
+		assertFalse(addClassic.getDepthStencilState().writeDepth(), "additive emissive billboards must not write depth");
+		assertEquals(CompareOp.GREATER_THAN_OR_EQUAL, addClassic.getDepthStencilState().depthTest());
+		for (OitStage stage : OitStage.values()) {
+			RenderPipeline addOit = Sector0VfxRenderer.additiveEmissiveNoDepthWritePipeline(stage);
+			assertNotNull(addOit, "expected OIT additive emissive pipeline for stage " + stage);
+			assertSame(addOit, Sector0VfxRenderer.additiveEmissiveNoDepthWritePipeline(stage));
+		}
+	}
+
+	@Test
+	void octagonalShellCasingMeshesHaveOutwardCcwWindingAndMultiPartDetail() {
+		List<CasingQuad> stub120 = Sector0VfxRenderer.buildCasingMesh(120.0f, 0.165f, 0.115f);
+		List<CasingQuad> brass127 = Sector0VfxRenderer.buildCasingMesh(12.7f, 0.036f, 0.135f);
+
+		assertTrue(stub120.size() >= 56, "120mm stub should be multi-part octagonal mesh, got " + stub120.size());
+		assertTrue(brass127.size() >= 48, "small cartridge should be multi-part octagonal mesh, got " + brass127.size());
+
+		assertOutwardCcwCasingQuads(stub120);
+		assertOutwardCcwCasingQuads(brass127);
+
+		Set<Integer> stubColors = new HashSet<>();
+		for (CasingQuad q : stub120) {
+			stubColors.add(q.argb());
+		}
+		assertTrue(stubColors.size() >= 6, "expected shaded multi-part metallic + charred colors, got " + stubColors.size());
+	}
+
+	@Test
+	void mainCannonCasingEjectsFromTurretShellRegardlessOfBarrelPitch() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+		WeaponDef mainCannon = assets.spec().findWeapon("m256_120mm").orElseThrow();
+
+		float[] pitches = { (float) Math.toRadians(-10.0), 0.0f, (float) Math.toRadians(20.0) };
+		double expectedY = Double.NaN;
+		for (float pitch : pitches) {
+			RigPose pose = new RigPose(0.0f, pitch, 0.0f, 0.0f, new float[7], new float[7], 0.0f, 0.0f, false);
+			Map<String, Matrix4f> bones = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), pose);
+			InterpolatedVehiclePose interp = new InterpolatedVehiclePose(
+				0.0, 64.0, 0.0, new Quaternionf(), new float[7], new float[7], 0.0f, 0.0f, bones
+			);
+			String ejectBone = Sector0ParticleEmitter.resolveCasingEjectBone(mainCannon, interp);
+			assertEquals("turret_shell", ejectBone);
+			double[] pt = interp.toWorldPoint(ejectBone, mainCannon.casingEjectPos(), 2.45f);
+			if (Double.isNaN(expectedY)) {
+				expectedY = pt[1];
+			} else {
+				assertEquals(expectedY, pt[1], 1e-4, "casing eject port height must stay fixed across barrel pitch");
+			}
+			assertTrue(pt[1] > 66.2, "casing eject port must stay clear above turret roof, got y=" + pt[1]);
+		}
+	}
+
+	@Test
+	void muzzleBlastPoolSpawnsDecaysAndExpiresFlashesShockwavesSparksBlowoutAndInstantTracers() {
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		assertTrue(pool.isEmpty());
+
+		ProjectileSpawn cannonShot = new ProjectileSpawn(
+			77, 1, "m829a4",
+			new double[] {0.0, -57.5, -5.0},
+			new float[] {0.0f, 0.0f, -1680.0f},
+			120.0f
+		);
+		pool.onProjectileSpawn(cannonShot, FLAT_FLOOR_Y_NEG60);
+		assertEquals(1, pool.muzzleFlashes().size());
+		assertTrue(pool.muzzleFlashes().getFirst().mainCannon());
+		assertEquals(1, pool.shockwaveRings().size(), "120mm shot within 4m of ground must spawn shockwave ring");
+
+		// Close-range impact immediately after spawn produces molten sparks + instant forward-only tracer.
+		pool.onProjectileImpact(new ProjectileImpact(
+			77, new double[] {0.0, -57.5, -25.0}, new float[] {0.0f, 0.2f, 1.0f},
+			ImpactKind.PENETRATION, Optional.of(2)
+		), FLAT_FLOOR_Y_NEG60);
+		assertEquals(1, pool.instantTracers().size());
+		assertEquals(-5.0, pool.instantTracers().getFirst().originZ(), 1e-6);
+		assertEquals(-25.0, pool.instantTracers().getFirst().endZ(), 1e-6);
+		assertTrue(pool.sparkStreaks().size() >= 18);
+
+		// Sparks fall under gravity while advancing.
+		float initialSparkVy = pool.sparkStreaks().getFirst().vy();
+		pool.step(0.05f);
+		assertTrue(pool.sparkStreaks().getFirst().vy() < initialSparkVy, "sparks must accelerate downward under gravity");
+
+		// Boosted 120mm muzzle flash stays alive at 0.11s and expires by 0.16s (lifetime=0.13s);
+		// sweeping 120mm instant tracer + vapor wake puffs remain visible at 0.16s and expire by 0.26s.
+		assertTrue(pool.customBillboards().size() >= 3, "120mm impact should leave supersonic vapor wake puffs");
+		pool.step(0.06f);
+		assertEquals(1, pool.muzzleFlashes().size(), "120mm muzzle flash should remain visible at 0.11s");
+		pool.step(0.05f);
+		assertTrue(pool.muzzleFlashes().isEmpty());
+		assertEquals(1, pool.instantTracers().size(), "120mm sweeping instant tracer should stay visible at 0.16s");
+		pool.step(0.10f);
+		assertTrue(pool.instantTracers().isEmpty());
+		for (int i = 0; i < 20; i++) {
+			pool.step(0.05f);
+		}
+		assertTrue(pool.shockwaveRings().isEmpty());
+		assertTrue(pool.sparkStreaks().isEmpty());
+
+		// Blowout jet persists while refreshed and expires cleanly when venting ends.
+		pool.refreshBlowoutJet(1, 0.0, -57.0, 2.0);
+		assertEquals(1, pool.blowoutJets().size());
+		pool.step(0.05f);
+		assertEquals(1, pool.blowoutJets().size());
+		pool.step(0.15f);
+		assertTrue(pool.blowoutJets().isEmpty());
+		assertTrue(pool.isEmpty());
+	}
+
+	@Test
+	void proceduralSmokePuffHasOpaqueCenterAndFeatheredTransparentEdge() {
+		int size = DecalTextureAtlas.SMOKE_PUFF_PX;
+		int[] pixels = DecalTextureAtlas.generateSmokePuffPixels(size);
+		assertEquals(size * size, pixels.length);
+		int centerAlpha = (pixels[(size / 2) * size + (size / 2)] >>> 24) & 0xFF;
+		assertTrue(centerAlpha >= 180, "smoke center must be dense enough for core occlusion, got " + centerAlpha);
+		assertEquals(0, (pixels[0] >>> 24) & 0xFF, "top-left corner must be fully transparent");
+		assertEquals(0, (pixels[size - 1] >>> 24) & 0xFF, "top-right corner must be fully transparent");
+		assertEquals(0, (pixels[(size - 1) * size] >>> 24) & 0xFF, "bottom-left corner must be fully transparent");
+		// Verify smooth continuous feathered alpha values (not a 2-step hard cutout disc).
+		int midAlphaCount = 0;
+		for (int px : pixels) {
+			int a = (px >>> 24) & 0xFF;
+			if (a >= 30 && a <= 200) {
+				midAlphaCount++;
+			}
+		}
+		assertTrue(midAlphaCount > size * 6, "smoke puff must have broad smooth feathered transition, got " + midAlphaCount);
+	}
+
+	@Test
+	void trackMarksCustomBillboardsDirtClodsAndTreadTextureRespectCapsFadingAndPhysics() {
+		// 1. Procedural track tread texture: feathered transparent ends/edges + visible grouser interior.
+		int tSize = DecalTextureAtlas.TRACK_TREAD_PX;
+		int[] treadPx = DecalTextureAtlas.generateTrackTreadPixels(tSize);
+		assertEquals(tSize * tSize, treadPx.length);
+		assertEquals(0, (treadPx[0] >>> 24) & 0xFF, "tread corner must be fully transparent");
+		assertEquals(0, (treadPx[tSize / 2] >>> 24) & 0xFF, "tread front tip must feather to transparent");
+		int padAlpha = (treadPx[(tSize / 2) * tSize + (tSize / 4)] >>> 24) & 0xFF;
+		assertTrue(padAlpha >= 70, "tread rubber pad must be clearly visible, got alpha=" + padAlpha);
+
+		// 2. Diagonal TrackMarks: cap 480, full alpha until final 8s, smooth fade to 0 at 30s.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		for (int i = 0; i < 520; i++) {
+			pool.spawnTrackMark(i * 0.6, 64.018, i * 0.6, (float) (Math.PI * 0.25), 0.62f, 0.72f, 0x362617, 0.74f, 30.0f);
+		}
+		assertEquals(MuzzleBlastPool.MAX_TRACK_MARKS, pool.trackMarks().size());
+		MuzzleBlastPool.TrackMark sample = pool.trackMarks().getFirst();
+		assertEquals(0.74f, sample.currentAlpha(0.0f), 1e-4f);
+		for (int i = 0; i < 20; i++) {
+			pool.step(1.0f);
+		}
+		// At 20s (10s remaining > 8s fade window): still full alpha.
+		assertEquals(0.74f, pool.trackMarks().getFirst().currentAlpha(0.0f), 1e-4f);
+		// At 26s (4s remaining = midpoint of 8s fade window): smoothly faded to ~half alpha.
+		for (int i = 0; i < 6; i++) {
+			pool.step(1.0f);
+		}
+		float midFade = pool.trackMarks().getFirst().currentAlpha(0.0f);
+		assertTrue(midFade > 0.2f && midFade < 0.55f, "expected mid-fade track mark alpha, got " + midFade);
+		// Past 30s: all track marks expire cleanly.
+		for (int i = 0; i < 5; i++) {
+			pool.step(1.0f);
+		}
+		assertTrue(pool.trackMarks().isEmpty());
+
+		// 3. Custom volumetric billboards (translucent + additive) enforce cap 420, rise with buoyancy, and expire.
+		for (int i = 0; i < 450; i++) {
+			pool.spawnBillboard(
+				0.0, 65.0, 0.0, 0.0f, 1.5f, 0.0f,
+				0.8f, 0.6f, 0.3f, 1.8f, 1.0f,
+				0x202020, 0x444444, 0.75f, (i & 1) == 0, true, 1.5f
+			);
+		}
+		assertEquals(MuzzleBlastPool.MAX_BILLBOARDS, pool.customBillboards().size());
+		pool.step(0.25f);
+		assertTrue(pool.customBillboards().getFirst().y() > 65.2, "buoyant smoke billboard must rise");
+		for (int i = 0; i < 15; i++) {
+			pool.step(0.2f);
+		}
+		assertTrue(pool.customBillboards().isEmpty());
+
+		// 4. 3D DirtClods enforce cap 240, arc under gravity, bounce/rest above floorY, and expire.
+		for (int i = 0; i < 260; i++) {
+			pool.spawnDirtClod(0.0, 64.2, 0.0, 2.0f, 3.5f, 0.0f, 64.0, 0.08f, 0x4E3824, 1.2f);
+		}
+		assertEquals(MuzzleBlastPool.MAX_DIRT_CLODS, pool.dirtClods().size());
+		for (int i = 0; i < 16; i++) {
+			pool.step(0.05f);
+			assertTrue(pool.dirtClods().getFirst().y() >= 64.0, "dirt clod must never sink below floorY");
+		}
+		for (int i = 0; i < 15; i++) {
+			pool.step(0.1f);
+		}
+		assertTrue(pool.dirtClods().isEmpty());
+		assertTrue(pool.isEmpty());
+	}
+
+	@Test
+	void bloodSplatTextureAndBloodDecalPoolSupportGrowthCappingAndFadeout() {
+		int size = DecalTextureAtlas.BLOOD_SPLAT_PX;
+		int[] pixels = DecalTextureAtlas.generateBloodSplatPixels(size);
+		assertEquals(size * size, pixels.length);
+		int centerPx = pixels[(size / 2) * size + (size / 2)];
+		int centerAlpha = (centerPx >>> 24) & 0xFF;
+		int centerR = (centerPx >>> 16) & 0xFF;
+		int centerG = (centerPx >>> 8) & 0xFF;
+		assertTrue(centerAlpha >= 180, "blood splat core must be opaque crimson, got alpha=" + centerAlpha);
+		assertTrue(centerR > centerG * 4, "blood splat must be strongly red-dominant");
+		assertEquals(0, (pixels[0] >>> 24) & 0xFF, "blood splat corner must be transparent");
+		assertEquals(0, (pixels[size - 1] >>> 24) & 0xFF, "blood splat corner must be transparent");
+
+		int nonZeroAlpha = 0;
+		for (int px : pixels) {
+			if (((px >>> 24) & 0xFF) > 0) {
+				nonZeroAlpha++;
+			}
+		}
+		assertTrue(nonZeroAlpha > size * 8, "blood splat must cover a substantial organic interior");
+
+		// Pool cap 320, smooth growth 0.35 -> 1.45 m over 2.5 s, and 60 s lifetime with 10 s fade.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		for (int i = 0; i < 360; i++) {
+			pool.spawnBloodPool(i, -59.978, 0.0, 0.4f, 0.35f, 1.45f, 2.5f, 0.92f);
+		}
+		assertEquals(MuzzleBlastPool.MAX_BLOOD_DECALS, pool.bloodDecals().size());
+		MuzzleBlastPool.BloodDecal first = pool.bloodDecals().getFirst();
+		assertEquals(0.35f, first.currentRadiusX(0.0f), 1e-3f);
+		pool.step(1.25f);
+		float midR = pool.bloodDecals().getFirst().currentRadiusX(0.0f);
+		assertTrue(midR > 0.85f && midR < 1.35f, "expected growing blood pool radius at 1.25s, got " + midR);
+		pool.step(1.5f);
+		assertEquals(1.45f, pool.bloodDecals().getFirst().currentRadiusX(0.0f), 1e-3f);
+		assertEquals(0.92f, pool.bloodDecals().getFirst().currentAlpha(0.0f), 1e-3f);
+
+		// Advance into final 10 s fade window (age = 55 s -> 5 s remaining -> ~half alpha), then expire past 60 s.
+		for (int i = 0; i < 52; i++) {
+			pool.step(1.0f);
+		}
+		float fadingAlpha = pool.bloodDecals().getFirst().currentAlpha(0.0f);
+		assertTrue(fadingAlpha > 0.25f && fadingAlpha < 0.70f, "expected smooth fade in final 10s, got " + fadingAlpha);
+		for (int i = 0; i < 7; i++) {
+			pool.step(1.0f);
+		}
+		assertTrue(pool.bloodDecals().isEmpty());
+	}
+
+	@Test
+	void ragdollNpcManagerHandlesLeanKnockedDownGetUpCrushAndTornOpenCavity() {
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+
+		// 1) LEANING: tilts torso & head smoothly proportional to animProgress along leanDirRad without NaN.
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 0.0}, new float[3],
+			0.0f, NpcPosture.LEANING, 0.0f, 0.0f, 0, new float[3], 0
+		))), 100L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		TrackedNpc npc1 = mgr.npc(1).orElseThrow();
+		double leanZ0 = npc1.limb(SoldierLimb.HEAD).z();
+		double leanY0 = npc1.limb(SoldierLimb.HEAD).y();
+
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 0.0}, new float[3],
+			0.0f, NpcPosture.LEANING, 0.0f, 1.0f, 0, new float[3], 0
+		))), 200L);
+		for (int i = 0; i < 12; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+		double leanZ1 = npc1.limb(SoldierLimb.HEAD).z();
+		double leanY1 = npc1.limb(SoldierLimb.HEAD).y();
+		assertTrue(Double.isFinite(leanZ1) && Double.isFinite(leanY1));
+		assertTrue(leanZ1 > leanZ0 + 0.65, "LEANING along +Z (leanDir=0) must shift head forward, dz=" + (leanZ1 - leanZ0));
+		assertTrue(leanY1 < leanY0 - 0.20, "LEANING must pitch head downward as soldier tips over");
+
+		// 2) KNOCKED_DOWN: 6-part PBD ragdoll settles stably on ground across 100 ticks with zero divergence/sinking.
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 1.5}, new float[] {0.0f, 0.0f, 2.5f},
+			0.0f, NpcPosture.KNOCKED_DOWN, 0.0f, 0.0f, 0, new float[] {0.0f, 0.5f, 3.0f}, 1
+		))), 300L);
+		for (int tick = 0; tick < 100; tick++) {
+			// Slow server slide to rest after 10 ticks.
+			if (tick == 10) {
+				world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+					1, new double[] {0.0, -60.0, 2.2}, new float[3],
+					0.0f, NpcPosture.KNOCKED_DOWN, 0.0f, 0.0f, 0, new float[3], 1
+				))), 800L);
+			}
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+			for (SoldierLimb limb : SoldierLimb.values()) {
+				RagdollNpcManager.LimbPose lp = npc1.limb(limb);
+				assertTrue(Double.isFinite(lp.x()) && Double.isFinite(lp.y()) && Double.isFinite(lp.z()),
+					"PBD ragdoll produced non-finite coords for " + limb);
+				assertTrue(lp.y() >= -60.0, "ragdoll limb sank below floor: " + limb + " y=" + lp.y());
+				assertTrue(Math.abs(lp.x()) < 25.0 && Math.abs(lp.z()) < 25.0,
+					"PBD ragdoll diverged on tick " + tick);
+			}
+		}
+		double settledTorsoY = npc1.limb(SoldierLimb.TORSO).y();
+		assertTrue(settledTorsoY >= -60.0 && settledTorsoY <= -59.4,
+			"settled ragdoll torso should rest near ground, got y=" + settledTorsoY);
+
+		// 3) GETTING_UP: smoothly rises from prone (~0.35 m) back to upright (~1.67 m head center / ~1.90 m top).
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 2.2}, new float[3],
+			0.0f, NpcPosture.GETTING_UP, 0.0f, 0.0f, 0, new float[3], 2
+		))), 2000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		double headHeightStart = npc1.limb(SoldierLimb.HEAD).y() - (-60.0);
+		assertTrue(headHeightStart <= 0.65, "GETTING_UP start should be low/prone, got h=" + headHeightStart);
+
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 2.2}, new float[3],
+			0.0f, NpcPosture.GETTING_UP, 0.0f, 0.60f, 0, new float[3], 2
+		))), 2600L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		double headHeightMid = npc1.limb(SoldierLimb.HEAD).y() - (-60.0);
+
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 2.2}, new float[3],
+			0.0f, NpcPosture.GETTING_UP, 0.0f, 1.0f, 0, new float[3], 2
+		))), 3100L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		double headHeightEnd = npc1.limb(SoldierLimb.HEAD).y() - (-60.0);
+		assertTrue(headHeightMid > headHeightStart + 0.30, "expected mid-recovery rise, got " + headHeightMid);
+		assertTrue(headHeightEnd >= 1.60 && headHeightEnd <= 1.75,
+			"expected upright head center ~1.67m at animProgress=1.0, got " + headHeightEnd);
+
+		// 4) DEAD_CRUSHED + BIT_HEAD: hides head, squashes body <= 0.30 m above ground, emits gibs + growing blood pool
+		//    and stains ONLY the crushing right track starting once its mid-wheel crosses the crush spot (never 3 m behind!).
+		world.apply(new VehicleSpawn(
+			7, "m1a2_sepv3_abrams", new double[] {10.0, -60.0, 0.0},
+			0f, 0f, 0f, 0f, 0f, 0f, 0f
+		), 4000L);
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			2, new double[] {11.37, -60.0, -3.1}, new float[3],
+			0.0f, NpcPosture.DEAD_CRUSHED, 0.0f, 1.0f, RagdollNpcManager.BIT_HEAD,
+			new float[] {0.0f, 0.0f, -4.0f}, 1
+		))), 4000L);
+		for (int i = 0; i < 6; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+		TrackedNpc crushed = mgr.npc(2).orElseThrow();
+		assertFalse(crushed.limb(SoldierLimb.HEAD).visible(), "crushed NPC with BIT_HEAD must hide head");
+		assertTrue(crushed.gibs().size() >= 16, "head crush must burst >= 16 gibs, got " + crushed.gibs().size());
+		assertFalse(vfx.bloodDecals().isEmpty(), "crush must stamp growing blood pool + arterial spray");
+		assertEquals(0.0f, vfx.consumeBloodyTrackRatio(7, false, 8.63, -3.1, 0.5f), 1e-4f,
+			"non-crushing left track must remain completely clean");
+		assertEquals(0.0f, vfx.consumeBloodyTrackRatio(7, true, 11.37, 0.0, 0.5f), 1e-4f,
+			"crushing right track must NOT stain 3.1 m behind the crush site before wheel crosses corpse");
+		assertTrue(vfx.consumeBloodyTrackRatio(7, true, 11.37, -3.1, 0.5f) > 0.8f,
+			"crushing right track must stain strongly once mid-wheel reaches the crush site");
+		assertTrue(vfx.consumeBloodyTrackRatio(7, true, 11.37, -5.5, 4.0f) > 0.4f,
+			"bloody trail should remain active while driving forward from crush site");
+		float fadingTrail = vfx.consumeBloodyTrackRatio(7, true, 11.37, -9.5, 4.0f);
+		assertTrue(fadingTrail > 0.25f && fadingTrail < 0.75f,
+			"bloody trail should fade gradually across ~7.5 m, got " + fadingTrail);
+		assertEquals(0.0f, vfx.consumeBloodyTrackRatio(7, true, 11.37, -12.0, 0.5f), 1e-4f,
+			"bloody trail should clear cleanly once 7.5 m is exhausted");
+		// Verify rotated vehicle (+90 deg CCW yaw: forward = -X, right = -Z) classifies right vs left track accurately.
+		world.apply(new VehicleSpawn(
+			8, "m1a2_sepv3_abrams", new double[] {0.0, -60.0, 0.0},
+			(float) (Math.PI * 0.5), 0f, 0f, 0f, 0f, 0f, 0f
+		), 4100L);
+		var rotVeh = world.vehicle(8).orElseThrow();
+		assertTrue(RagdollNpcManager.isPointOnVehicleRightTrack(rotVeh, -2.0, -1.37),
+			"at +90 deg yaw, -Z offset is right track");
+		assertFalse(RagdollNpcManager.isPointOnVehicleRightTrack(rotVeh, -2.0, +1.37),
+			"at +90 deg yaw, +Z offset is left track");
+		for (SoldierLimb limb : SoldierLimb.values()) {
+			if (crushed.limb(limb).visible()) {
+				double h = crushed.limb(limb).y() - (-60.0);
+				assertTrue(h >= 0.0 && h <= 0.30, "crushed limb must stay flat <= 0.30m above ground: " + limb + " h=" + h);
+			}
+		}
+
+		// 5) DEAD_TORN_OPEN + (THORAX | STOMACH | LEFT_ARM | RIGHT_LEG): hollow torn torso cavity + severed limbs + blood trails!
+		// First verify torn torso local geometry leaves the central cavity completely hollow (open air at (0,0,0)!).
+		List<LocalDetailBox> tornBoxes = RagdollNpcManager.tornTorsoLocalBoxes();
+		assertTrue(tornBoxes.size() >= 10, "torn torso must be composed of multi-wall perimeter & rib fragments");
+		for (LocalDetailBox box : tornBoxes) {
+			boolean coversCenterX = Math.abs(box.cx()) < box.sx() * 0.5f + 0.08f;
+			boolean coversCenterY = Math.abs(box.cy()) < box.sy() * 0.5f + 0.16f;
+			assertFalse(coversCenterX && coversCenterY,
+				"torn torso must leave an unobstructed hollow central cavity, offending box: " + box);
+		}
+
+		MuzzleBlastPool tornVfx = new MuzzleBlastPool();
+		int tornMask = RagdollNpcManager.BIT_THORAX | RagdollNpcManager.BIT_STOMACH
+			| RagdollNpcManager.BIT_LEFT_ARM | RagdollNpcManager.BIT_RIGHT_LEG;
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			3, new double[] {20.0, -60.0, 0.0}, new float[] {0.0f, 0.0f, -2.0f},
+			0.0f, NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f, tornMask,
+			new float[] {0.5f, 3.0f, -8.0f}, 1
+		))), 5000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, tornVfx);
+		TrackedNpc torn = mgr.npc(3).orElseThrow();
+		assertTrue(torn.hasTornTorsoCavity());
+		assertTrue(torn.limb(SoldierLimb.TORSO).visible(), "blown-open torso cavity shell must remain visible");
+		assertFalse(torn.limb(SoldierLimb.LEFT_ARM).visible(), "severed LEFT_ARM must hide attached limb");
+		assertFalse(torn.limb(SoldierLimb.RIGHT_LEG).visible(), "severed RIGHT_LEG must hide attached limb");
+		assertEquals(2, torn.detachedLimbs().size(), "expected 2 tumbling detached limbs");
+		assertTrue(torn.gibs().size() >= 24, "shell blowout must burst >= 24 gibs, got " + torn.gibs().size());
+		assertTrue(tornVfx.customBillboards().size() >= 10, "shell blowout must spawn volumetric red blood-mist puffs");
+		int initialDecals = tornVfx.bloodDecals().size();
+		assertTrue(initialDecals >= 6, "shell blowout must spawn central blood pool + exit spray splatters");
+
+		// Step knocked-back blown-open corpse to rest 6 m away and verify both limb trails AND a resting blood pool under torso!
+		for (int i = 0; i < 40; i++) {
+			if (i == 8) {
+				world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+					3, new double[] {20.0, -60.0, -6.0}, new float[3],
+					0.0f, NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f, tornMask,
+					new float[] {0.5f, 3.0f, -8.0f}, 1
+				))), 5400L);
+			}
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, tornVfx);
+		}
+		assertTrue(tornVfx.bloodDecals().size() > initialDecals,
+			"bouncing severed limbs & landing gibs must stamp additional blood drag splatters");
+		boolean hasRestingTorsoPool = tornVfx.bloodDecals().stream().anyMatch(bd ->
+			Math.hypot(bd.x() - 20.0, bd.z() - (-6.0)) < 0.35 && bd.maxRadiusX() >= 1.3f
+		);
+		assertTrue(hasRestingTorsoPool,
+			"settled knocked-back blown-open corpse must spawn a growing resting blood pool directly under its torso");
+
+		// Verify collectRenderBoxes emits finite geometry for all active NPCs without crashing.
+		List<RenderBox> boxes = new ArrayList<>();
+		mgr.collectRenderBoxes(0.5f, boxes);
+		assertTrue(boxes.size() >= 50, "expected detailed multi-box soldiers + torn cavity + gibs, got " + boxes.size());
+		for (RenderBox b : boxes) {
+			assertTrue(Double.isFinite(b.x()) && Double.isFinite(b.y()) && Double.isFinite(b.z()));
+			assertTrue(b.sizeX() > 0.0f && b.sizeY() > 0.0f && b.sizeZ() > 0.0f);
+		}
+	}
+
+	@Test
+	void ragdollNpcManagerDifferentiatesDeathZonesAndSelectivelyFlattensCrushedSegments() {
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+
+		// 1) DEAD_TORN_OPEN headshot (BIT_HEAD only): intact torso (NOT hollow cavity!), hidden head, neck stump + gibs.
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(
+				11, new double[] {0.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f, RagdollNpcManager.BIT_HEAD,
+				new float[] {0.0f, 1.5f, -4.5f}, 1
+			),
+			// 2) DEAD_TORN_OPEN legs-only (BIT_LEFT_LEG | BIT_RIGHT_LEG): intact torso & visible head, 2 tumbling legs!
+			new RagdollNpcEntry(
+				12, new double[] {6.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f,
+				RagdollNpcManager.BIT_LEFT_LEG | RagdollNpcManager.BIT_RIGHT_LEG,
+				new float[] {0.5f, 2.2f, -5.0f}, 1
+			),
+			// 3) DEAD_CRUSHED legs-only: ONLY legs pancake-flattened; torso & head remain un-flattened & visible!
+			new RagdollNpcEntry(
+				13, new double[] {12.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_CRUSHED, (float) (Math.PI * 0.5), 1.0f,
+				RagdollNpcManager.BIT_LEFT_LEG | RagdollNpcManager.BIT_RIGHT_LEG,
+				new float[] {0.0f, 0.0f, 1.2f}, 1
+			),
+			// 4) DEAD_INTACT settled corpse spawns a growing resting blood pool.
+			new RagdollNpcEntry(
+				14, new double[] {18.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_INTACT, 0.4f, 0.0f, 0,
+				new float[] {0.6f, 0.5f, -1.8f}, 1
+			)
+		)), 1000L);
+
+		for (int i = 0; i < 12; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+
+		TrackedNpc headshot = mgr.npc(11).orElseThrow();
+		assertFalse(headshot.hasTornTorsoCavity(), "headshot-only kill must keep torso intact (no hollow ribcage)");
+		assertFalse(headshot.limb(SoldierLimb.HEAD).visible(), "decapitated NPC must hide head");
+		assertTrue(headshot.detachedLimbs().isEmpty(), "direct headshot bursts skull into gibs rather than intact head block");
+		assertTrue(headshot.gibs().size() >= 16, "headshot must burst >= 16 skull/flesh gibs");
+
+		TrackedNpc legBlown = mgr.npc(12).orElseThrow();
+		assertFalse(legBlown.hasTornTorsoCavity(), "legs-only blowout must keep upper torso intact");
+		assertTrue(legBlown.limb(SoldierLimb.HEAD).visible(), "legs-only blowout must keep head intact");
+		assertFalse(legBlown.limb(SoldierLimb.LEFT_LEG).visible());
+		assertFalse(legBlown.limb(SoldierLimb.RIGHT_LEG).visible());
+		assertEquals(2, legBlown.detachedLimbs().size(), "both blown-off legs must tumble as detached limbs");
+
+		TrackedNpc legCrushed = mgr.npc(13).orElseThrow();
+		assertTrue(legCrushed.limb(SoldierLimb.LEFT_LEG).visible(), "track-crushed legs stay visible and squashed");
+		assertTrue(legCrushed.limb(SoldierLimb.LEFT_LEG).scaleZ() < 0.35f,
+			"crushed legs must flatten along thickness axis, got " + legCrushed.limb(SoldierLimb.LEFT_LEG).scaleZ());
+		assertEquals(1.0f, legCrushed.limb(SoldierLimb.TORSO).scaleZ(), 1e-4f,
+			"legs-only crush must keep torso un-flattened");
+		assertTrue(legCrushed.limb(SoldierLimb.HEAD).visible(), "legs-only crush must keep head visible");
+		int gibsBeforeHeadCrush = legCrushed.gibs().size();
+		assertTrue(gibsBeforeHeadCrush >= 8, "legs crush must emit localized leg gibs");
+
+		// Progressive crush: rolling onward onto head adds BIT_HEAD -> hides head & bursts 16 additional skull/flesh gibs!
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(
+				13, new double[] {12.0, -60.0, 0.0}, new float[3],
+				0.0f, NpcPosture.DEAD_CRUSHED, (float) (Math.PI * 0.5), 1.0f,
+				RagdollNpcManager.BIT_LEFT_LEG | RagdollNpcManager.BIT_RIGHT_LEG | RagdollNpcManager.BIT_HEAD,
+				new float[] {0.0f, 0.0f, 4.5f}, 2
+			)
+		)), 1700L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		assertFalse(legCrushed.limb(SoldierLimb.HEAD).visible(), "progressive head crush must hide head");
+		assertTrue(legCrushed.gibs().size() >= gibsBeforeHeadCrush + 16,
+			"progressive head crush must add 16 head-pop gibs");
+
+		// DEAD_INTACT settled corpse must spawn a resting blood pool near x = 18.
+		boolean hasIntactBloodPool = vfx.bloodDecals().stream().anyMatch(bd ->
+			Math.hypot(bd.x() - 18.0, bd.z() - 0.0) < 1.5 && bd.maxRadiusX() >= 0.85f
+		);
+		assertTrue(hasIntactBloodPool, "settled DEAD_INTACT corpse must leave a growing blood pool");
+
+		// Step detached legs to rest and verify they lay flat on the grass rather than freezing upright.
+		for (int i = 0; i < 60; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+		for (RagdollNpcManager.DetachedLimb dl : legBlown.detachedLimbs()) {
+			Vector3f up = dl.rotation().transform(new Vector3f(0.0f, 1.0f, 0.0f));
+			assertTrue(dl.resting(), "detached leg should settle cleanly to rest, y=" + dl.y() + " up=" + up);
+			assertTrue(Math.abs(up.y) <= 0.26f, "resting severed leg must lie flat on grass, |up.y|=" + Math.abs(up.y));
+		}
+	}
+
+	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {
+		for (CasingQuad q : quads) {
+			Vector3f e1 = new Vector3f(q.x1() - q.x0(), q.y1() - q.y0(), q.z1() - q.z0());
+			Vector3f e2 = new Vector3f(q.x2() - q.x0(), q.y2() - q.y0(), q.z2() - q.z0());
+			Vector3f cross = e1.cross(e2, new Vector3f());
+			assertTrue(cross.lengthSquared() > 1e-12f, "degenerate casing quad");
+			cross.normalize();
+			Vector3f n = new Vector3f(q.nx(), q.ny(), q.nz()).normalize();
+			assertTrue(cross.dot(n) > 0.90f, "casing quad must have outward CCW winding, dot=" + cross.dot(n));
 		}
 	}
 }

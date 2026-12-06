@@ -68,12 +68,13 @@ use mcrs_minecraft_protocol::packets::common;
 use mcrs_minecraft_protocol::packets::table::row_of;
 use mcrs_minecraft_protocol::uuid::Uuid;
 use mcrs_minecraft_protocol::{Bounded, Decode, Encode, Packet, RawBytes, VarInt};
-use mcrs_minecraft_protocol_game::MoveFlags;
+use mcrs_minecraft_protocol_game::player::PlayerAction;
 use mcrs_minecraft_protocol_game::serverbound::{
     ServerboundChatCommand, ServerboundCustomPayload, ServerboundMovePlayerPos,
-    ServerboundPlayerLoaded,
+    ServerboundPlayerAction, ServerboundPlayerLoaded,
 };
 use mcrs_minecraft_protocol_game::table::game_clientbound;
+use mcrs_minecraft_protocol_game::{Direction, MoveFlags};
 use mcrs_minecraft_registries::{Declaration, Registries, Resolver};
 use mcrs_minecraft_resource::{ResourceKeyBuf, ResourceLocation, rl};
 use mcrs_minecraft_volume::BlockVolume;
@@ -81,13 +82,17 @@ use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
 
 use sector0_protocol::limits::MAX_SERVERBOUND_FRAME;
 use sector0_protocol::messages::{
-    ClientMessage, FLAG_BLOWOUT_VENTING, FLAG_TURRET_DETACHED, ImpactKind, OpticMode,
+    ClientMessage, FLAG_BLOWOUT_VENTING, FLAG_TURRET_DETACHED, ImpactKind, NpcPosture, OpticMode,
     SeatActionKind, SeatActionMsg, ServerMessage, VehicleInputMsg,
 };
 use sector0_protocol::{PROTOCOL_VERSION, decode_server, encode_client};
 use sector0_server::Sector0ServerPlugin;
 use sector0_server::ballistics_plugin::SpawnProjectileRequest;
 use sector0_server::destruct_plugin::SectorRestoreJournalRes;
+use sector0_server::npc_plugin::{
+    PROVING_GROUND_NPC_SPAWNS, RagdollNpc, ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_LEFT_LEG,
+    ZONE_BIT_RIGHT_ARM, ZONE_BIT_RIGHT_LEG, ZONE_BIT_STOMACH, ZONE_BIT_THORAX,
+};
 use sector0_server::proving_ground::{
     BRICK_WALL_X_RANGE, BRICK_WALL_Z, FENCE_X_RANGE, FENCE_Y, FENCE_Z, GROUND_SURFACE_Y,
     PLAYER_ABRAMS_SPAWN, ProvingGroundState, TARGET_ABRAMS_SPAWN,
@@ -212,8 +217,6 @@ fn build_test_registries() -> Registries {
 struct TestServer {
     app: App,
     dim: Entity,
-    host_dim: Entity,
-    sub_app_dim: Entity,
 }
 
 impl TestServer {
@@ -324,12 +327,7 @@ impl TestServer {
         assert_eq!(host_dim, dim);
         assert_ne!(host_dim, sub_app_dim);
 
-        let mut server = Self {
-            app,
-            dim,
-            host_dim,
-            sub_app_dim,
-        };
+        let mut server = Self { app, dim };
         server.load_flat_columns(-2..=2, -4..=2);
         server.ticks_all(2);
         server
@@ -421,6 +419,17 @@ impl TestServer {
     }
 
     fn join_player(&mut self, uuid: Uuid, name: &str, pos: DVec3) -> (Entity, PlayerSession) {
+        self.join_player_facing(uuid, name, pos, 0.0, 0.0)
+    }
+
+    fn join_player_facing(
+        &mut self,
+        uuid: Uuid,
+        name: &str,
+        pos: DVec3,
+        yaw_deg: f32,
+        pitch_deg: f32,
+    ) -> (Entity, PlayerSession) {
         let session = self
             .app
             .world_mut()
@@ -439,7 +448,13 @@ impl TestServer {
             ))
             .id();
         self.app.world_mut().spawn(HostAnchorRef(anchor));
-        let snapshot = PersistedSnapshot::joining_player(uuid, name.into(), pos, Vec2::ZERO, None);
+        let snapshot = PersistedSnapshot::joining_player(
+            uuid,
+            name.into(),
+            pos,
+            Vec2::new(yaw_deg, pitch_deg),
+            None,
+        );
         let sent = self
             .app
             .world_mut()
@@ -630,8 +645,13 @@ fn decode_sector0_packets(packets: &[OutboundPlayerPacket]) -> Vec<ServerMessage
 fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_anchor, driver) =
-        server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
 
     let player_vid = {
         let world = server.dim_world();
@@ -676,9 +696,11 @@ fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
         );
     }
 
-    // Drive forward for 20 ticks (1.0 s) and assert broadcast packets target DimensionLabel(host_dim)
+    // Drive forward for 20 ticks (1.0 s) and assert broadcast packets fan out via
+    // immediate `SinglePlayer` + `OwnEntityState` (never `AllInDim` / `Replication`).
     let mut emitted_states = Vec::new();
-    let mut saw_host_dim_broadcast = false;
+    let mut saw_single_player_own_state = false;
+    let mut saw_track_rut = false;
     for seq in 1..=20 {
         server.send_sector0(
             driver,
@@ -701,26 +723,43 @@ fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
         let pkts = server.ticks_all(1);
         for pkt in &pkts {
             if matches!(pkt.data, PacketPayload::Replication(_)) {
+                let s0 = decode_sector0_packets(std::slice::from_ref(pkt));
                 assert!(
-                    !matches!(pkt.target, PacketTarget::AllInDim(d) if d == server.sub_app_dim),
-                    "broadcasts must target host DimensionLabel, never sub-app WorldDim"
+                    s0.is_empty(),
+                    "Sector-0 broadcasts must never route through deferred PacketPayload::Replication"
                 );
-                if matches!(pkt.target, PacketTarget::AllInDim(d) if d == server.host_dim) {
-                    saw_host_dim_broadcast = true;
-                }
+            }
+            if matches!(pkt.target, PacketTarget::SinglePlayer(s) if s == driver)
+                && matches!(pkt.data, PacketPayload::OwnEntityState(_))
+                && !decode_sector0_packets(std::slice::from_ref(pkt)).is_empty()
+            {
+                saw_single_player_own_state = true;
             }
         }
         for msg in decode_sector0_packets(&pkts) {
-            if let ServerMessage::VehicleState(vs) = msg
-                && vs.vehicle_id == player_vid
-            {
-                emitted_states.push(vs);
+            match msg {
+                ServerMessage::VehicleState(vs) if vs.vehicle_id == player_vid => {
+                    emitted_states.push(vs);
+                }
+                ServerMessage::BlockDecalBatch(batch)
+                    if batch
+                        .decals
+                        .iter()
+                        .any(|d| d.kind == sector0_protocol::messages::DecalKind::TrackRut) =>
+                {
+                    saw_track_rut = true;
+                }
+                _ => {}
             }
         }
     }
     assert!(
-        saw_host_dim_broadcast,
-        "broadcast OutboundPlayerPackets must carry PacketTarget::AllInDim(host_dim)"
+        saw_single_player_own_state,
+        "broadcast OutboundPlayerPackets must fan out via PacketTarget::SinglePlayer + OwnEntityState"
+    );
+    assert!(
+        !saw_track_rut,
+        "server must not emit block-snapped TrackRut decals while driving (client renders smooth ribbons)"
     );
     let last_state = emitted_states.last().expect("VehicleState emitted");
     assert!(
@@ -778,8 +817,20 @@ fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
 fn hybrid_crew_and_second_player_rcws_takeover() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
-    let (_a2, p2) = server.join_player(GUNNER2_UUID, "Gunner2", DVec3::new(2.0, ground_y, 12.0));
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (_a2, p2) = server.join_player_facing(
+        GUNNER2_UUID,
+        "Gunner2",
+        DVec3::new(2.0, ground_y, 12.0),
+        145.0,
+        0.0,
+    );
 
     let player_vid = server
         .dim_world()
@@ -987,9 +1038,20 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
 fn combat_blowout_turret_toss_medical_crater_cap_and_reset() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
-    let (_a2, crew_victim) =
-        server.join_player(GUNNER2_UUID, "TargetCrew", DVec3::new(4.0, ground_y, -40.0));
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (_a2, crew_victim) = server.join_player_facing(
+        GUNNER2_UUID,
+        "TargetCrew",
+        DVec3::new(4.0, ground_y, -40.0),
+        90.0,
+        0.0,
+    );
 
     let (player_vid, target_vid) = {
         let world = server.dim_world();
@@ -1158,9 +1220,11 @@ fn combat_blowout_turret_toss_medical_crater_cap_and_reset() {
         msgs.iter().any(|m| matches!(
             m,
             ServerMessage::VehicleState(vs)
-                if vs.vehicle_id == target_vid && (vs.flags & FLAG_TURRET_DETACHED) != 0
+                if vs.vehicle_id == target_vid
+                    && (vs.flags & FLAG_TURRET_DETACHED) != 0
+                    && vs.crew_alive_mask == 0
         )),
-        "target VehicleState must set FLAG_TURRET_DETACHED"
+        "target VehicleState must set FLAG_TURRET_DETACHED and crew_alive_mask == 0"
     );
 
     // 3) Fire multiple HE shells into the proving ground brick wall -> capped crater + decals + /s0 reset restores
@@ -1241,9 +1305,20 @@ fn combat_blowout_turret_toss_medical_crater_cap_and_reset() {
 fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
-    let (_a2, non_op) =
-        server.join_player(GUNNER2_UUID, "Gunner2", DVec3::new(3.0, ground_y, 12.0));
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (_a2, non_op) = server.join_player_facing(
+        GUNNER2_UUID,
+        "Gunner2",
+        DVec3::new(3.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
 
     let player_vid = server
         .dim_world()
@@ -1398,7 +1473,7 @@ fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
             }
         }
     }
-    for seq in 30..=42 {
+    for seq in 30..=48 {
         server.send_sector0(
             driver,
             &ClientMessage::VehicleInput(VehicleInputMsg {
@@ -1570,16 +1645,64 @@ fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
             .any(|m| matches!(m, ServerMessage::CorpseRagdoll(_))),
         "/s0 hit hull_ammo must emit CorpseRagdoll for killed occupant"
     );
-    let world = server.dim_world();
-    let v = world
-        .query::<&Vehicle>()
-        .iter(world)
-        .find(|v| v.id == spawned_vid)
-        .unwrap();
+    let driver_entity = server.player_entity(driver);
+    let (wreck_pos, kia_pos) = {
+        let world = server.dim_world();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == spawned_vid)
+            .unwrap();
+        assert!(
+            v.seats.is_empty() && v.driver_control.is_none(),
+            "killed occupant must be cleared from Vehicle::seats and driver_control immediately"
+        );
+        assert_eq!(
+            v.damage.crew_alive_mask(),
+            0,
+            "/s0 hit hull_ammo turret toss must zero crew_alive_mask"
+        );
+        (
+            v.chassis.pos,
+            world.get::<Transform>(driver_entity).unwrap().translation,
+        )
+    };
+    let kia_dist_xz =
+        ((kia_pos.x - wreck_pos.x).powi(2) + (kia_pos.z - wreck_pos.z).powi(2)).sqrt();
     assert!(
-        v.seats.is_empty() && v.driver_control.is_none(),
-        "killed occupant must be cleared from Vehicle::seats and driver_control immediately"
+        kia_dist_xz > 2.2,
+        "KIA occupant ejected from turret-tossed tank must be placed clear outside hull: dist={kia_dist_xz}, kia_pos={kia_pos:?}, wreck={wreck_pos:?}"
     );
+    // KIA player must not crawl forward and must be rejected from boarding an intact tank.
+    server.send_packet(
+        driver,
+        &ServerboundMovePlayerPos {
+            position: DVec3::new(kia_pos.x + 1.5, kia_pos.y, kia_pos.z).into(),
+            flags: MoveFlags::new().with_on_ground(true),
+        },
+    );
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    {
+        let world = server.dim_world();
+        let tf = world.get::<Transform>(driver_entity).unwrap();
+        assert!(
+            (tf.translation - kia_pos).length() < 1e-4,
+            "KIA player must stay locked at death spot with zero crawl: before={kia_pos:?}, after={:?}",
+            tf.translation
+        );
+        assert!(
+            world.get::<VehicleOccupant>(driver_entity).is_none(),
+            "KIA player must be rejected from entering vehicles"
+        );
+    }
 }
 
 #[test]
@@ -1690,9 +1813,20 @@ fn slow_abrams_stops_cleanly_against_three_block_iron_bunker_wall() {
 fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_blast() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
-    let (_a2, rcws_gunner) =
-        server.join_player(GUNNER2_UUID, "RcwsGunner", DVec3::new(2.0, ground_y, 12.0));
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (_a2, rcws_gunner) = server.join_player_facing(
+        GUNNER2_UUID,
+        "RcwsGunner",
+        DVec3::new(2.0, ground_y, 12.0),
+        145.0,
+        0.0,
+    );
 
     let (player_vid, target_vid) = {
         let world = server.dim_world();
@@ -1881,6 +2015,14 @@ fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_b
         )),
         "glancing M908 HE shot must ricochet: {msgs:?}"
     );
+    let ricochet_spawns = msgs
+        .iter()
+        .filter(|m| matches!(m, ServerMessage::ProjectileSpawn(_)))
+        .count();
+    assert!(
+        ricochet_spawns >= 2,
+        "ricochet must emit a new ProjectileSpawn for the deflected tracer (got {ricochet_spawns})"
+    );
     assert!(
         !msgs
             .iter()
@@ -1898,5 +2040,1911 @@ fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_b
             target_pos.z.floor() as i32
         ),
         grass_id
+    );
+}
+
+#[test]
+fn broadcast_fanout_zero_when_empty_and_immediate_single_player_per_client_with_spawn_before_state()
+{
+    let mut server = TestServer::start();
+    // With 0 spawned players, stepping vehicles must emit ZERO Sector-0 packets.
+    let empty_pkts = server.ticks_all(3);
+    assert!(
+        decode_sector0_packets(&empty_pkts).is_empty(),
+        "must not emit Sector-0 packets when 0 players are spawned"
+    );
+
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    // Join player 1 and verify VehicleSpawn precedes VehicleState on the join tick.
+    let session1 = server
+        .app
+        .world_mut()
+        .resource_mut::<PlayerSessionCounter>()
+        .next();
+    let anchor1 = server
+        .app
+        .world_mut()
+        .spawn((
+            GameProfile {
+                id: DRIVER_UUID,
+                username: "Driver".into(),
+                properties: Vec::new(),
+            },
+            SessionBundle::placed(
+                session1,
+                SessionPlacement::new(Place::Joining(server.dim), 0),
+            ),
+        ))
+        .id();
+    server.app.world_mut().spawn(HostAnchorRef(anchor1));
+    let snapshot1 = PersistedSnapshot::joining_player(
+        DRIVER_UUID,
+        "Driver".into(),
+        DVec3::new(0.0, ground_y, 12.0),
+        Vec2::ZERO,
+        None,
+    );
+    assert!(
+        server
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .send_control(
+                server.dim,
+                ToDim::Spawn(InboundPlayerSpawn {
+                    session: session1,
+                    snapshot: snapshot1,
+                    dimensions: Vec::new().into(),
+                }),
+            )
+    );
+    let join_pkts = server.ticks_all(2);
+    let join_msgs = decode_sector0_packets(&join_pkts);
+    let first_spawn_idx = join_msgs
+        .iter()
+        .position(|m| matches!(m, ServerMessage::VehicleSpawn(_)))
+        .expect("joined player must receive VehicleSpawn");
+    let first_state_idx = join_msgs
+        .iter()
+        .position(|m| matches!(m, ServerMessage::VehicleState(_)))
+        .expect("joined player must receive VehicleState");
+    assert!(
+        first_spawn_idx < first_state_idx,
+        "VehicleSpawn ({first_spawn_idx}) must arrive BEFORE VehicleState ({first_state_idx})"
+    );
+    assert!(
+        join_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::SeatOccupancy(_))),
+        "joined player must receive initial SeatOccupancy snapshot"
+    );
+
+    // Join player 2 -> every subsequent tick must fan out SinglePlayer OwnEntityState to BOTH clients.
+    let (_a2, session2) =
+        server.join_player(GUNNER2_UUID, "Gunner2", DVec3::new(6.0, ground_y, 12.0));
+    let tick_pkts = server.ticks_all(1);
+    let mut p1_states = 0usize;
+    let mut p2_states = 0usize;
+    for pkt in &tick_pkts {
+        let decoded = decode_sector0_packets(std::slice::from_ref(pkt));
+        if decoded.is_empty() {
+            continue;
+        }
+        assert!(
+            matches!(pkt.data, PacketPayload::OwnEntityState(_)),
+            "Sector-0 packets must use non-deferred OwnEntityState"
+        );
+        match &pkt.target {
+            PacketTarget::SinglePlayer(s) if *s == session1 => p1_states += decoded.len(),
+            PacketTarget::SinglePlayer(s) if *s == session2 => p2_states += decoded.len(),
+            other => panic!("unexpected Sector-0 packet target: {other:?}"),
+        }
+    }
+    assert!(
+        p1_states >= 2 && p2_states >= 2,
+        "both players must receive fanout: p1={p1_states}, p2={p2_states}"
+    );
+}
+
+#[test]
+fn los_boarding_rejects_far_away_or_behind_wall_and_safe_exit_avoids_stone_wall() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // 1) Beyond 3.5 m OBB surface reach -> rejected.
+    let (_a1, far_player) =
+        server.join_player(DRIVER_UUID, "FarDriver", DVec3::new(0.0, ground_y, 18.0));
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    let far_entity = server.player_entity(far_player);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_none(),
+        "boarding beyond 3.5m OBB reach must be rejected"
+    );
+
+    // 2) Within 2.0 m OBB reach but behind a 3-block solid stone wall -> rejected!
+    // Place stone wall at z = 13 (x in -3..=3, y in GROUND_SURFACE_Y..=+2), player at z = 14.5 facing -Z (yaw = 180).
+    let stone_id = server
+        .blocks_resource()
+        .default_state("minecraft:stone")
+        .unwrap();
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        for x in -3..=3 {
+            for dy in 0..=2 {
+                world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(x, GROUND_SURFACE_Y + dy, 13),
+                    new_state: stone_id,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+        }
+    }
+    server.ticks_all(1);
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(far_entity).unwrap();
+        tf.translation = DVec3::new(0.0, ground_y, 14.5);
+        tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(180.0, 0.0);
+    }
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_none(),
+        "boarding through a solid stone wall must be rejected by LOS check"
+    );
+
+    // 3) Facing 180 deg away at 0.5 m from side skirt (x = 2.3 vs half_w = 1.8) -> REJECTED (no blind close-range bypass)!
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(far_entity).unwrap();
+        tf.translation = DVec3::new(2.3, ground_y, 8.0);
+        // yaw = -90 deg faces +X (180 deg away from tank at x = 0)
+        tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(-90.0, 0.0);
+    }
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "rcws_mg".into(),
+        }),
+    );
+    server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_none(),
+        "boarding 0.5m from side skirt facing 180 deg away must be rejected"
+    );
+
+    // 3b) Facing away at 1.7 m from side skirt -> also rejected!
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(far_entity).unwrap();
+        tf.translation = DVec3::new(3.5, ground_y, 8.0);
+        tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(-90.0, 0.0);
+    }
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_none(),
+        "boarding while facing away must be rejected"
+    );
+
+    // 4) Turn to face the tank (+90 deg yaw faces -X toward x = 0) -> enters cleanly and broadcasts SeatOccupancy!
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(far_entity).unwrap();
+        tf.translation = DVec3::new(3.5, ground_y, 8.0);
+        tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(90.0, 0.0);
+    }
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    let enter_pkts = server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_some(),
+        "boarding within 3.5m facing hull with clear LOS must succeed"
+    );
+    assert!(
+        decode_sector0_packets(&enter_pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::SeatOccupancy(so) if so.vehicle_id == player_vid && so.occupants.len() == 1
+        )),
+        "Enter must broadcast SeatOccupancy"
+    );
+
+    // 5) Block the right-side dismount zone (+X at x = 2..=3, z = 7..=9) with stone, then Exit -> must pick safe left side instead of trapping in stone!
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        for x in 2..=4 {
+            for z in 6..=10 {
+                for dy in 0..=2 {
+                    world.write_message(
+                        mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                            dimension: dim,
+                            pos: BlockPos::new(x, GROUND_SURFACE_Y + dy, z),
+                            new_state: stone_id,
+                            flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                            recursion_left: 0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    server.ticks_all(1);
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Exit,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    let exit_pkts = server.ticks_all(1);
+    assert!(
+        decode_sector0_packets(&exit_pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::SeatOccupancy(so) if so.vehicle_id == player_vid && so.occupants.is_empty()
+        )),
+        "Exit must broadcast empty SeatOccupancy"
+    );
+    let exit_pos = server
+        .dim_world()
+        .get::<Transform>(far_entity)
+        .unwrap()
+        .translation;
+    let bx = exit_pos.x.floor() as i32;
+    let by = exit_pos.y.floor() as i32;
+    let bz = exit_pos.z.floor() as i32;
+    assert_eq!(
+        server.block_at(bx, by, bz),
+        BlockStateId::AIR,
+        "safe exit must never place player inside solid stone wall: exit_pos={exit_pos:?}"
+    );
+    assert_eq!(
+        server.block_at(bx, by + 1, bz),
+        BlockStateId::AIR,
+        "safe exit must provide 2-block headroom: exit_pos={exit_pos:?}"
+    );
+}
+
+#[test]
+fn seated_player_inbound_mining_packets_are_authoritatively_dropped() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Miner",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // Register a real observer on `Received<ServerboundPlayerAction>` in the dim sub-app so we
+    // verify `filter_seated_player_inbound_packets` drops packets BEFORE `InboundDispatch`!
+    let action_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&action_hits);
+    server.dim_world().add_observer(
+        move |_on: bevy_ecs::observer::On<
+            mcrs_minecraft_network::event::Received<ServerboundPlayerAction>,
+        >| {
+            hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    );
+
+    let target_block = BlockPos::new(0, GROUND_SURFACE_Y - 1, 8);
+    // 1) While UNSEATED, ServerboundPlayerAction MUST pass through to observers.
+    server.send_packet(
+        driver,
+        &ServerboundPlayerAction {
+            action: PlayerAction::StartDestroyBlock,
+            pos: target_block,
+            direction: Direction::Up,
+            sequence: VarInt(1),
+        },
+    );
+    server.ticks_all(1);
+    assert_eq!(
+        action_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "unseated player mining packet must reach InboundDispatch observers"
+    );
+
+    // 2) Seat player inside Abrams.
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    let driver_entity = server.player_entity(driver);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(driver_entity)
+            .is_some()
+    );
+
+    // 3) Send ServerboundPlayerAction (StartDestroyBlock + StopDestroyBlock) while SEATED
+    //    PLUS a valid Sector-0 VehicleInput on the same tick.
+    server.send_packet(
+        driver,
+        &ServerboundPlayerAction {
+            action: PlayerAction::StartDestroyBlock,
+            pos: target_block,
+            direction: Direction::Up,
+            sequence: VarInt(2),
+        },
+    );
+    server.send_packet(
+        driver,
+        &ServerboundPlayerAction {
+            action: PlayerAction::StopDestroyBlock,
+            pos: target_block,
+            direction: Direction::Up,
+            sequence: VarInt(3),
+        },
+    );
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 1,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: [0.0, (ground_y + 2.0) as f32, -20.0],
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: true,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+        }),
+    );
+    let pkts = server.ticks_all(2);
+
+    // Observer count must remain strictly 1 (both seated mining packets dropped before InboundDispatch!),
+    // while custom_payload still processed!
+    assert_eq!(
+        action_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "seated player mining packets must be dropped before InboundDispatch observers run"
+    );
+    assert!(
+        decode_sector0_packets(&pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleState(vs)
+                if vs.vehicle_id == player_vid
+                    && (vs.flags & sector0_protocol::messages::FLAG_HEADLIGHTS) != 0
+        )),
+        "valid sector0:v1 input must still pass while vanilla mining packets are dropped"
+    );
+}
+
+#[test]
+fn tank_vs_tank_and_tank_vs_walking_player_obb_collisions_push_and_damage() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, bystander) =
+        server.join_player(DRIVER_UUID, "Bystander", DVec3::new(0.0, ground_y, 3.0));
+
+    let (player_vid, target_vid) = {
+        let world = server.dim_world();
+        let pg = world.resource::<ProvingGroundState>();
+        (pg.player_vehicle_id.unwrap(), pg.target_vehicle_id.unwrap())
+    };
+
+    // 1) Tank-vs-Tank OBB collision: place player Abrams moving toward target Abrams at z = -31.5.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -33.5);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -8.0);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    server.ticks_all(4);
+    {
+        let world = server.dim_world();
+        let mut pa = glam::DVec3::ZERO;
+        let mut pb = glam::DVec3::ZERO;
+        let mut vb_z = 0.0;
+        for v in world.query::<&Vehicle>().iter(world) {
+            if v.id == player_vid {
+                pa = v.chassis.pos;
+            } else if v.id == target_vid {
+                pb = v.chassis.pos;
+                vb_z = v.chassis.vel.z;
+            }
+        }
+        // Player Abrams (half_l=3.94) + Target Abrams rotated 90 deg (half_w=1.80) = 5.74m center distance.
+        assert!(
+            (pa.z - pb.z).abs() >= 5.2,
+            "overlapping tanks must separate along OBB MTV: pa={pa:?}, pb={pb:?}"
+        );
+        assert!(
+            vb_z < -0.5,
+            "impacted target Abrams must receive momentum impulse (-Z): vb_z={vb_z}"
+        );
+    }
+
+    // 2) Tank-vs-Walking-Player OBB collision: place moving tank right onto bystander -> pushed out + blunt damage!
+    let bystander_entity = server.player_entity(bystander);
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, 6.2);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -6.0);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    let pkts = server.ticks_all(2);
+    let bystander_pos = server
+        .dim_world()
+        .get::<Transform>(bystander_entity)
+        .unwrap()
+        .translation;
+    assert!(
+        bystander_pos.z < 2.2,
+        "moving tank must push walking player out of hull OBB: bystander_pos={bystander_pos:?}"
+    );
+    assert!(
+        decode_sector0_packets(&pkts)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalState(_))),
+        "high-speed tank impact (>= 2.5 m/s) must emit MedicalState blunt damage"
+    );
+}
+
+#[test]
+fn he_blast_splash_damages_and_knocks_back_unseated_infantry() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let wall_x = (*BRICK_WALL_X_RANGE.start() + *BRICK_WALL_X_RANGE.end()) / 2;
+    let wall_z = BRICK_WALL_Z;
+
+    // Place unseated infantry 1.5 m behind the proving ground brick wall (`wall_z - 1.5`).
+    let (_a1, victim) = server.join_player(
+        GUNNER2_UUID,
+        "BlastVictim",
+        DVec3::new(f64::from(wall_x) + 0.5, ground_y, f64::from(wall_z) - 1.5),
+    );
+    let victim_entity = server.player_entity(victim);
+    let (player_vid, m908_he) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (vid, spec.find_shell("m908_he").unwrap().clone())
+    };
+
+    // Fire 120mm M908 HE straight into the brick wall right in front of the unseated player.
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m908_he,
+            origin: glam::DVec3::new(
+                f64::from(wall_x) + 0.5,
+                ground_y + 1.0,
+                f64::from(wall_z) + 5.0,
+            ),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 908,
+        });
+    }
+    let pkts = server.ticks_all(3);
+    let s0_msgs = decode_sector0_packets(&pkts);
+
+    // 1) MedicalState + lethal / severe damage applied (wall shattered -> clear LOS at ~1.5-2.0m).
+    assert!(
+        s0_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalState(_))),
+        "120mm M908 HE detonation at 1.5 m must emit MedicalState damage"
+    );
+    let med = server
+        .dim_world()
+        .get::<sector0_server::medical_plugin::PlayerMedical>(victim_entity)
+        .unwrap()
+        .0
+        .clone();
+    assert!(
+        med.total_hp() < 260.0 || med.life_state != sector0_medical::LifeState::Alive,
+        "unseated player 1.5 m from 120mm M908 HE must suffer severe/lethal damage: state={med:?}"
+    );
+    assert_eq!(
+        med.life_state,
+        sector0_medical::LifeState::Dead,
+        "point-blank 120mm M908 HE at ~1.5m after shattering cover should kill infantry: state={med:?}"
+    );
+    assert!(
+        s0_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::CorpseRagdoll(_))),
+        "lethal HE blast must emit CorpseRagdoll"
+    );
+
+    // 2) ClientboundSetEntityMotion knockback packet emitted with clamped outward impulse (<= 12 m/s = 0.6 b/tick).
+    let motion_id = row_of(game_clientbound::NAMES, "set_entity_motion").unwrap();
+    let knockbacks: Vec<mcrs_minecraft_protocol_game::clientbound::ClientboundSetEntityMotion> =
+        pkts.iter()
+            .filter_map(|pkt| match &pkt.data {
+                PacketPayload::OwnEntityState(bytes) => {
+                    let mut slice = bytes.as_ref();
+                    let id = VarInt::decode(&mut slice).ok()?;
+                    (id.0 == motion_id)
+                        .then(|| {
+                            mcrs_minecraft_protocol_game::clientbound::ClientboundSetEntityMotion::decode(&mut slice).ok()
+                        })
+                        .flatten()
+                }
+                _ => None,
+            })
+            .collect();
+    assert!(
+        !knockbacks.is_empty(),
+        "HE blast must send ClientboundSetEntityMotion knockback to unseated infantry"
+    );
+    let kb_vel = knockbacks[0].velocity.0;
+    let kb_speed_mps = kb_vel.length() * 20.0;
+    assert!(
+        kb_speed_mps > 1.5 && kb_speed_mps <= 12.05,
+        "blast knockback must be outward and clamped <= 12 m/s, got {kb_speed_mps:.2} m/s ({kb_vel:?})"
+    );
+    assert!(
+        kb_vel.z < -0.05 && kb_vel.y > 0.02,
+        "blast knockback must push away from blast (-Z) and slightly upward (+Y), got {kb_vel:?}"
+    );
+}
+
+#[test]
+fn moving_tank_deck_carries_standing_infantry_desant() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // Stand unseated infantry on top of the Abrams rear engine deck (y = ground_y + 1.68, z = 10.2).
+    let (_a1, rider) = server.join_player(
+        GUNNER2_UUID,
+        "TankDesant",
+        DVec3::new(0.0, ground_y + 1.68, 10.2),
+    );
+    let rider_entity = server.player_entity(rider);
+
+    // Give the Abrams steady forward velocity (-Z) for 10 ticks.
+    for _ in 0..10 {
+        {
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.vel = glam::DVec3::new(0.0, 0.0, -6.0);
+                    v.chassis.yaw_rad = 0.0;
+                }
+            }
+        }
+        server.ticks_all(1);
+    }
+
+    let rider_pos = server
+        .dim_world()
+        .get::<Transform>(rider_entity)
+        .unwrap()
+        .translation;
+    let tank_pos = server
+        .dim_world()
+        .query::<&Vehicle>()
+        .iter(server.dim_world())
+        .find(|v| v.id == player_vid)
+        .unwrap()
+        .chassis
+        .pos;
+    assert!(
+        rider_pos.z < 8.5,
+        "standing infantry on moving tank deck must be carried forward (-Z): rider={rider_pos:?}, tank={tank_pos:?}"
+    );
+    assert!(
+        (rider_pos.z - (tank_pos.z + 2.2)).abs() < 1.2,
+        "rider must stay on the moving tank deck instead of sliding off: rider={rider_pos:?}, tank={tank_pos:?}"
+    );
+}
+
+#[test]
+fn physical_shrapnel_fragments_stamp_decals_and_cap_active_count() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let wall_x = (*BRICK_WALL_X_RANGE.start() + *BRICK_WALL_X_RANGE.end()) / 2;
+    let wall_z = BRICK_WALL_Z;
+
+    // Unseated player observing near the brick wall so ServerMessages fan out.
+    let (_a1, _obs) = server.join_player(
+        DRIVER_UUID,
+        "Observer",
+        DVec3::new(f64::from(wall_x) + 6.0, ground_y, f64::from(wall_z) + 6.0),
+    );
+    let (player_vid, m829a4, m908_he) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            vid,
+            spec.find_shell("m829a4").unwrap().clone(),
+            spec.find_shell("m908_he").unwrap().clone(),
+        )
+    };
+
+    // Fire 3 kinetic APFSDS rounds into the brick wall (APFSDS triggers NO ExplosionRequest,
+    // so any ShrapnelChips BlockDecalBatch comes strictly from physical shrapnel fragments!).
+    for i in 0..3 {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4.clone(),
+            origin: glam::DVec3::new(
+                f64::from(wall_x) + 0.5,
+                ground_y + 1.1,
+                f64::from(wall_z) + 4.0,
+            ),
+            dir: glam::DVec3::new(0.0, -0.05, -1.0).normalize(),
+            seed: 500 + i,
+        });
+    }
+    let pkts = server.ticks_all(8);
+    let msgs = decode_sector0_packets(&pkts);
+    let spawn_count = msgs
+        .iter()
+        .filter(|m| matches!(m, ServerMessage::ProjectileSpawn(_)))
+        .count();
+    assert_eq!(
+        spawn_count, 3,
+        "shrapnel fragments must NOT spam ProjectileSpawn packets (expected only 3 shells, got {spawn_count})"
+    );
+    let saw_shrapnel_decal = msgs.iter().any(|m| {
+        matches!(
+            m,
+            ServerMessage::BlockDecalBatch(b)
+                if b.decals
+                    .iter()
+                    .any(|d| d.kind == sector0_protocol::messages::DecalKind::ShrapnelChips)
+        )
+    });
+    assert!(
+        saw_shrapnel_decal,
+        "physical APFSDS impact shrapnel fragments must stamp ShrapnelChips decals on hit voxels"
+    );
+
+    // Rapid-fire 10 HE impacts to verify active fragments stay capped <= 96.
+    for i in 0..10 {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m908_he.clone(),
+            origin: glam::DVec3::new(
+                f64::from(wall_x) + 0.5,
+                ground_y + 2.0,
+                f64::from(wall_z) + 3.0,
+            ),
+            dir: glam::DVec3::new(0.0, -0.4, -1.0).normalize(),
+            seed: 900 + i,
+        });
+    }
+    server.ticks_all(2);
+    let frag_count = server
+        .dim_world()
+        .resource::<sector0_server::ballistics_plugin::ActiveProjectiles>()
+        .0
+        .iter()
+        .filter(|p| p.is_fragment)
+        .count();
+    assert!(
+        frag_count <= 96,
+        "active shrapnel fragments must respect MAX_ACTIVE_FRAGMENTS = 96, got {frag_count}"
+    );
+}
+
+#[test]
+fn walking_player_pushing_turret_side_from_hull_deck_gets_strictly_horizontal_pushout() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+
+    // Place unseated walking player on the Abrams mid-hull deck (`y = ground_y + 1.45`)
+    // slightly intersecting the right turret side (`x = 1.40, z = 8.0`; tank center at `(0, -60, 8)`).
+    let (_a1, walker) = server.join_player(
+        GUNNER2_UUID,
+        "DeckWalker",
+        DVec3::new(1.40, ground_y + 1.45, 8.0),
+    );
+    let walker_entity = server.player_entity(walker);
+    server.ticks_all(2);
+
+    let pos = server
+        .dim_world()
+        .get::<Transform>(walker_entity)
+        .unwrap()
+        .translation;
+    assert!(
+        pos.x > 1.70,
+        "walking player pushing into turret side from hull deck must be pushed horizontally outward: pos={pos:?}"
+    );
+    assert!(
+        (pos.y - (ground_y + 1.45)).abs() < 0.08,
+        "turret side collision must NEVER push walking player vertically upward onto turret roof: pos={pos:?}"
+    );
+}
+
+#[test]
+fn ragdoll_npc_direct_120mm_blowout_mg_headshot_and_commands() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+
+    // Newly joined player receives initial RagdollNpcBatch with all 4 proving ground test NPCs.
+    let (_a1, op_player) = server.join_player_facing(
+        DRIVER_UUID,
+        "NpcTester",
+        DVec3::new(12.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let init_pkts = server.ticks_all(1);
+    let init_msgs = decode_sector0_packets(&init_pkts);
+    let initial_batch = init_msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::RagdollNpcBatch(b) => Some(b),
+            _ => None,
+        })
+        .expect("joined player must receive initial RagdollNpcBatch");
+    assert_eq!(
+        initial_batch.npcs.len(),
+        PROVING_GROUND_NPC_SPAWNS.len(),
+        "proving ground must auto-spawn 4 test NPCs"
+    );
+    for ((expected_pos, _), entry) in PROVING_GROUND_NPC_SPAWNS
+        .iter()
+        .zip(initial_batch.npcs.iter())
+    {
+        assert_eq!(entry.posture, NpcPosture::Standing);
+        assert!(
+            (entry.pos[0] - expected_pos[0]).abs() < 0.05
+                && (entry.pos[1] - expected_pos[1]).abs() < 0.05
+                && (entry.pos[2] - expected_pos[2]).abs() < 0.05,
+            "unexpected initial NPC spawn pos: got {:?}, expected {:?}",
+            entry.pos,
+            expected_pos
+        );
+    }
+
+    let (player_vid, m829a4, m908_he, bmg_50) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            vid,
+            spec.find_shell("m829a4").unwrap().clone(),
+            spec.find_shell("m908_he").unwrap().clone(),
+            spec.find_shell("127x99_m33").unwrap().clone(),
+        )
+    };
+
+    // Scenario A1: Direct 120mm APFSDS shot into NPC #3 torso at (-5.5, -60, -22) -> DeadTornOpen + Thorax|Stomach hole!
+    let npc3_pos = PROVING_GROUND_NPC_SPAWNS[2].0;
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4,
+            origin: glam::DVec3::new(npc3_pos[0], ground_y + 1.10, npc3_pos[2] + 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 1201,
+        });
+    }
+    let apfsds_pkts = server.ticks_all(2);
+    let apfsds_msgs = decode_sector0_packets(&apfsds_pkts);
+    let npc3 = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| (n.pos.x - npc3_pos[0]).abs() < 1.5 && (n.pos.z - npc3_pos[2]).abs() < 3.0)
+        .expect("NPC #3 exists")
+        .clone();
+    assert_eq!(
+        npc3.posture,
+        NpcPosture::DeadTornOpen,
+        "120mm APFSDS direct torso hit must kill NPC into DeadTornOpen"
+    );
+    assert_eq!(
+        npc3.destroyed_zones_mask & (ZONE_BIT_THORAX | ZONE_BIT_STOMACH),
+        ZONE_BIT_THORAX | ZONE_BIT_STOMACH,
+        "120mm torso blowout must set Thorax | Stomach hole bits: mask={:#04x}",
+        npc3.destroyed_zones_mask
+    );
+    assert!(
+        npc3.impulse.is_finite()
+            && npc3.pos.is_finite()
+            && npc3.vel.is_finite()
+            && npc3.impulse.x.hypot(npc3.impulse.z) <= 11.05
+            && (1.5..=4.0).contains(&npc3.impulse.y)
+            && npc3.impulse.length() <= 12.0,
+        "120mm impulse must be finite and strictly clamped (<=11m/s horiz, 1.5..4m/s vert): {:?}",
+        npc3.impulse
+    );
+    assert!(
+        apfsds_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::RagdollNpcBatch(b)
+                if b.npcs.iter().any(|e| e.npc_id == npc3.npc_id
+                    && e.posture == NpcPosture::DeadTornOpen
+                    && e.event_seq > 0)
+        )),
+        "wire RagdollNpcBatch must broadcast DeadTornOpen update"
+    );
+
+    // Scenario A2: Direct 120mm M908 HE hit into NPC #4 chest at (6.0, -60, -24) -> DeadTornOpen + cavity + adjacent limb!
+    let npc4_pos = PROVING_GROUND_NPC_SPAWNS[3].0;
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m908_he,
+            origin: glam::DVec3::new(npc4_pos[0], ground_y + 1.05, npc4_pos[2] + 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 1202,
+        });
+    }
+    server.ticks_all(2);
+    let npc4 = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| (n.pos.x - npc4_pos[0]).abs() < 2.0 && (n.pos.z - npc4_pos[2]).abs() < 3.5)
+        .expect("NPC #4 exists")
+        .clone();
+    assert_eq!(npc4.posture, NpcPosture::DeadTornOpen);
+    assert_eq!(
+        npc4.destroyed_zones_mask & (ZONE_BIT_THORAX | ZONE_BIT_STOMACH),
+        ZONE_BIT_THORAX | ZONE_BIT_STOMACH
+    );
+    assert_ne!(
+        npc4.destroyed_zones_mask & (ZONE_BIT_LEFT_ARM | ZONE_BIT_RIGHT_ARM | ZONE_BIT_HEAD),
+        0,
+        "120mm HE direct hit must also sever at least one adjacent limb: mask={:#04x}",
+        npc4.destroyed_zones_mask
+    );
+    assert!(npc4.impulse.is_finite() && npc4.impulse.length() <= 12.0);
+
+    // `/s0 npc` spawns a fresh 5th standing NPC 5 m ahead of caller on the ground, then 12.7mm headshot pops its head!
+    server.send_command(op_player, "s0 npc");
+    server.ticks_all(2);
+    let spawned_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .max_by_key(|n| n.npc_id)
+        .expect("newly spawned NPC exists")
+        .clone();
+    assert_eq!(spawned_npc.posture, NpcPosture::Standing);
+    assert!(
+        (spawned_npc.pos.x - 12.0).abs() < 0.5
+            && (spawned_npc.pos.y - ground_y).abs() < 0.05
+            && (spawned_npc.pos.z - 7.0).abs() < 0.5,
+        "/s0 npc must spawn 5m ahead of player (yaw=180 => -Z) on the ground: pos={:?}",
+        spawned_npc.pos
+    );
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: bmg_50,
+            origin: glam::DVec3::new(spawned_npc.pos.x, ground_y + 1.62, spawned_npc.pos.z + 4.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 5050,
+        });
+    }
+    server.ticks_all(2);
+    let popped = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == spawned_npc.npc_id)
+        .expect("spawned NPC exists after headshot")
+        .clone();
+    assert_eq!(popped.posture, NpcPosture::DeadTornOpen);
+    assert_ne!(
+        popped.destroyed_zones_mask & ZONE_BIT_HEAD,
+        0,
+        "12.7mm headshot must set ZONE_BIT_HEAD"
+    );
+
+    // `/s0 reset` despawns old NPCs via RagdollNpcDespawn and respawns 4 clean Standing test NPCs.
+    let old_count = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .count();
+    assert_eq!(old_count, 5);
+    server.send_command(op_player, "s0 reset");
+    let reset_pkts = server.ticks_all(2);
+    let reset_msgs = decode_sector0_packets(&reset_pkts);
+    let despawn_count = reset_msgs
+        .iter()
+        .filter(|m| matches!(m, ServerMessage::RagdollNpcDespawn(_)))
+        .count();
+    assert_eq!(
+        despawn_count, 5,
+        "/s0 reset must emit RagdollNpcDespawn for every old NPC"
+    );
+    let fresh_npcs: Vec<RagdollNpc> = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .cloned()
+        .collect();
+    assert_eq!(fresh_npcs.len(), 4);
+    assert!(
+        fresh_npcs
+            .iter()
+            .all(|n| n.posture == NpcPosture::Standing && n.destroyed_zones_mask == 0),
+        "/s0 reset must respawn 4 clean Standing NPCs"
+    );
+}
+
+#[test]
+fn ragdoll_npc_slow_push_lean_knockdown_and_4s_get_up_zero_tank_hop() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, _obs) = server.join_player_facing(
+        DRIVER_UUID,
+        "PushTester",
+        DVec3::new(6.0, ground_y, 0.0),
+        90.0,
+        0.0,
+    );
+
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    let npc1_id = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| (n.pos.x - 0.0).abs() < 0.5 && (n.pos.z - (-5.0)).abs() < 0.5)
+        .expect("NPC #1 at (0, -60, -5) exists")
+        .npc_id;
+
+    // Position Abrams front bumper (`z - 3.94`) right in front of NPC #1 at `z = -5.0` and push gently at 2.0 m/s.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -0.65);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -2.0);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+
+    let mut saw_leaning = false;
+    let mut saw_knocked_down = false;
+    let mut max_tank_abs_vy = 0.0_f64;
+
+    for _ in 0..35 {
+        {
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.vel.z = -2.0;
+                    v.chassis.yaw_rad = 0.0;
+                }
+            }
+        }
+        server.ticks_all(1);
+        let tank_vy = server
+            .dim_world()
+            .query::<&Vehicle>()
+            .iter(server.dim_world())
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .vel
+            .y
+            .abs();
+        max_tank_abs_vy = max_tank_abs_vy.max(tank_vy);
+
+        let npc = server
+            .dim_world()
+            .query::<&RagdollNpc>()
+            .iter(server.dim_world())
+            .find(|n| n.npc_id == npc1_id)
+            .unwrap()
+            .clone();
+        if npc.posture == NpcPosture::Leaning && npc.anim_progress > 0.0 && npc.anim_progress < 1.0
+        {
+            saw_leaning = true;
+        }
+        if npc.posture == NpcPosture::KnockedDown {
+            saw_knocked_down = true;
+            break;
+        }
+    }
+
+    assert!(
+        saw_leaning,
+        "gentle push (~2 m/s) must visibly ramp Leaning with 0 < anim_progress < 1 before knockdown"
+    );
+    assert!(
+        saw_knocked_down,
+        "sustained gentle push must transition Leaning -> KnockedDown"
+    );
+    assert!(
+        max_tank_abs_vy < 0.15,
+        "tank must NEVER hop/fly when pushing NPC (strict one-way coupling): max |vy|={max_tank_abs_vy:.4}"
+    );
+
+    // Back tank cleanly away from the knocked-down NPC and wait for 4.0s recovery -> GettingUp -> Standing.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, 8.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+            }
+        }
+    }
+
+    // After 3.0s (60 ticks), NPC must still be KnockedDown (not yet past 4.0s timer).
+    server.ticks_all(60);
+    let mid_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == npc1_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        mid_npc.posture,
+        NpcPosture::KnockedDown,
+        "NPC must stay KnockedDown until 4.0s timer elapses"
+    );
+
+    // Advance across the 4.0s threshold + 1.1s GettingUp duration and verify smooth GettingUp -> Standing!
+    let mut saw_getting_up = false;
+    let mut returned_standing = false;
+    for _ in 0..60 {
+        server.ticks_all(1);
+        let npc = server
+            .dim_world()
+            .query::<&RagdollNpc>()
+            .iter(server.dim_world())
+            .find(|n| n.npc_id == npc1_id)
+            .unwrap()
+            .clone();
+        if npc.posture == NpcPosture::GettingUp {
+            saw_getting_up = true;
+        }
+        if saw_getting_up && npc.posture == NpcPosture::Standing {
+            returned_standing = true;
+            assert!(
+                (npc.pos.y - ground_y).abs() < 0.05 && npc.anim_progress == 0.0,
+                "recovered NPC must stand cleanly on ground: {npc:?}"
+            );
+            break;
+        }
+    }
+    assert!(
+        saw_getting_up,
+        "NPC must transition through GettingUp after 4.0s knockdown timer"
+    );
+    assert!(
+        returned_standing,
+        "NPC must finish GettingUp and return cleanly to Standing"
+    );
+}
+
+#[test]
+fn ragdoll_npc_track_runover_crushes_and_pops_head_with_zero_tank_impulse() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, _obs) = server.join_player_facing(
+        DRIVER_UUID,
+        "CrushTester",
+        DVec3::new(8.0, ground_y, -5.0),
+        90.0,
+        0.0,
+    );
+
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // Place NPC #1 knocked down directly in the path of the Abrams' right track (x = +1.37),
+    // and NPC #2 knocked down strictly under the center belly gap (x = 0.0) further ahead.
+    let (track_npc_id, belly_npc_id) = {
+        let world = server.dim_world();
+        let mut all_npcs: Vec<(Entity, u32)> = world
+            .query::<(Entity, &RagdollNpc)>()
+            .iter(world)
+            .map(|(e, n)| (e, n.npc_id))
+            .collect();
+        all_npcs.sort_by_key(|&(_, id)| id);
+        let (e1, id1) = all_npcs[0];
+        let (e2, id2) = all_npcs[1];
+        if let Some(mut n1) = world.get_mut::<RagdollNpc>(e1) {
+            n1.pos = glam::DVec3::new(1.37, ground_y, -5.0);
+            n1.vel = glam::Vec3::ZERO;
+            n1.posture = NpcPosture::KnockedDown;
+            n1.lean_dir_rad = std::f32::consts::PI; // head along -Z at z = -5.72
+            n1.get_up_timer_s = 4.0;
+        }
+        if let Some(mut n2) = world.get_mut::<RagdollNpc>(e2) {
+            n2.pos = glam::DVec3::new(0.0, ground_y, -11.5);
+            n2.vel = glam::Vec3::ZERO;
+            n2.posture = NpcPosture::KnockedDown;
+            n2.lean_dir_rad = std::f32::consts::PI;
+            n2.get_up_timer_s = 4.0;
+        }
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -0.5);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -3.5);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+        (id1, id2)
+    };
+
+    // Drive straight over the right-track knocked-down NPC and monitor tank vertical stability.
+    let mut max_tank_abs_vy = 0.0_f64;
+    let mut max_tank_y_dev = 0.0_f64;
+    for _ in 0..30 {
+        {
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.vel.z = -3.5;
+                    v.chassis.yaw_rad = 0.0;
+                }
+            }
+        }
+        server.ticks_all(1);
+        let chassis = server
+            .dim_world()
+            .query::<&Vehicle>()
+            .iter(server.dim_world())
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .clone();
+        max_tank_abs_vy = max_tank_abs_vy.max(chassis.vel.y.abs());
+        max_tank_y_dev = max_tank_y_dev.max((chassis.pos.y - ground_y).abs());
+    }
+
+    let crushed_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == track_npc_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        crushed_npc.posture,
+        NpcPosture::DeadCrushed,
+        "rolling right track over knocked-down NPC must crush them into DeadCrushed"
+    );
+    assert_ne!(
+        crushed_npc.destroyed_zones_mask & ZONE_BIT_HEAD,
+        0,
+        "rolling track over knocked-down NPC's head must set ZONE_BIT_HEAD: mask={:#04x}",
+        crushed_npc.destroyed_zones_mask
+    );
+    assert!(
+        (crushed_npc.pos.y - ground_y).abs() < 0.05 && crushed_npc.vel.length() < 0.05,
+        "crushed NPC must remain pinned smoothly on ground (y ≈ -60.0): pos={:?}, vel={:?}",
+        crushed_npc.pos,
+        crushed_npc.vel
+    );
+    assert!(
+        crushed_npc.impulse.is_finite() && crushed_npc.impulse.length() > 1.0,
+        "head-pop crush must emit outward lateral blood/gib impulse: {:?}",
+        crushed_npc.impulse
+    );
+    assert!(
+        max_tank_abs_vy < 0.15 && max_tank_y_dev < 0.15,
+        "66.8-ton Abrams must experience ZERO upward launch/hop over crushed NPC: max |vy|={max_tank_abs_vy:.4}, max |dy|={max_tank_y_dev:.4}"
+    );
+
+    // Park tank directly straddling the belly-gap NPC (x = 0.0, z = -11.5) and verify get-up timer stays paused!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -11.5);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    let timer_before = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == belly_npc_id)
+        .unwrap()
+        .get_up_timer_s;
+    server.ticks_all(40);
+    let belly_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == belly_npc_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        belly_npc.posture,
+        NpcPosture::KnockedDown,
+        "NPC straddling center belly gap between tracks must remain KnockedDown (not crushed or standing)"
+    );
+    assert!(
+        (belly_npc.get_up_timer_s - timer_before).abs() < 0.15,
+        "get_up_timer must pause while tank hull is parked overhead: before={timer_before}, after={}",
+        belly_npc.get_up_timer_s
+    );
+    assert!(
+        (belly_npc.pos.y - ground_y).abs() < 0.05,
+        "belly-straddling NPC must stay pinned on ground without jitter: {:?}",
+        belly_npc.pos
+    );
+}
+
+#[test]
+fn ragdoll_npc_zone_diverse_shooting_and_track_runover_deaths() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, _obs) = server.join_player_facing(
+        DRIVER_UUID,
+        "ZoneVarietyTester",
+        DVec3::new(15.0, ground_y, 10.0),
+        180.0,
+        0.0,
+    );
+
+    let (player_vid, m829a4, coax_762) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            vid,
+            spec.find_shell("m829a4").unwrap().clone(),
+            spec.find_shell("762x51_m80").unwrap().clone(),
+        )
+    };
+
+    // Place all 4 test NPCs at known clean positions facing +Z (yaw=0 -> +X is NPC left, -X is NPC right).
+    let npc_ids: Vec<u32> = {
+        let world = server.dim_world();
+        let mut ents: Vec<(Entity, u32)> = world
+            .query::<(Entity, &RagdollNpc)>()
+            .iter(world)
+            .map(|(e, n)| (e, n.npc_id))
+            .collect();
+        ents.sort_by_key(|&(_, id)| id);
+        let spots = [
+            glam::DVec3::new(-12.0, ground_y, -20.0), // [0] 120mm headshot
+            glam::DVec3::new(-6.0, ground_y, -20.0),  // [1] 120mm left-leg shot
+            glam::DVec3::new(0.0, ground_y, -20.0),   // [2] 120mm right-arm shot
+            glam::DVec3::new(1.37, ground_y, -6.0), // [3] knocked down for legs-only -> progressive head crush
+        ];
+        for ((ent, _), pos) in ents.iter().zip(spots.iter()) {
+            if let Some(mut npc) = world.get_mut::<RagdollNpc>(*ent) {
+                npc.pos = *pos;
+                npc.yaw_rad = 0.0;
+                npc.vel = glam::Vec3::ZERO;
+                npc.posture = NpcPosture::Standing;
+                npc.destroyed_zones_mask = 0;
+            }
+        }
+        ents.into_iter().map(|(_, id)| id).collect()
+    };
+
+    // 1) 120mm APFSDS headshot at y = ground_y + 1.66 -> ZONE_BIT_HEAD ONLY (intact torso, NO cavity bits!).
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4.clone(),
+            origin: glam::DVec3::new(-12.0, ground_y + 1.66, -15.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 7001,
+        });
+        // 2) 120mm APFSDS outer left-leg shot (x = -6.0 + 0.18, y = ground_y + 0.36) -> ZONE_BIT_LEFT_LEG ONLY!
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4.clone(),
+            origin: glam::DVec3::new(-5.82, ground_y + 0.36, -15.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 7002,
+        });
+        // 3) 120mm APFSDS right-arm shot (x = 0.0 - 0.30, y = ground_y + 1.18) -> ZONE_BIT_RIGHT_ARM ONLY!
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4,
+            origin: glam::DVec3::new(-0.30, ground_y + 1.18, -15.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 7003,
+        });
+    }
+    server.ticks_all(2);
+
+    let find_npc = |world: &mut World, id: u32| -> RagdollNpc {
+        world
+            .query::<&RagdollNpc>()
+            .iter(world)
+            .find(|n| n.npc_id == id)
+            .unwrap()
+            .clone()
+    };
+
+    let head_npc = find_npc(server.dim_world(), npc_ids[0]);
+    assert_eq!(head_npc.posture, NpcPosture::DeadTornOpen);
+    assert_eq!(
+        head_npc.destroyed_zones_mask, ZONE_BIT_HEAD,
+        "120mm APFSDS headshot must decapitate cleanly without hollowing torso: mask={:#04x}",
+        head_npc.destroyed_zones_mask
+    );
+
+    let leg_npc = find_npc(server.dim_world(), npc_ids[1]);
+    assert_eq!(leg_npc.posture, NpcPosture::DeadTornOpen);
+    assert_eq!(
+        leg_npc.destroyed_zones_mask, ZONE_BIT_LEFT_LEG,
+        "120mm APFSDS outer left-leg shot must sever LEFT_LEG only: mask={:#04x}",
+        leg_npc.destroyed_zones_mask
+    );
+
+    let arm_npc = find_npc(server.dim_world(), npc_ids[2]);
+    assert_eq!(arm_npc.posture, NpcPosture::DeadTornOpen);
+    assert_eq!(
+        arm_npc.destroyed_zones_mask, ZONE_BIT_RIGHT_ARM,
+        "120mm APFSDS right-arm shot must sever RIGHT_ARM only: mask={:#04x}",
+        arm_npc.destroyed_zones_mask
+    );
+
+    // 4) 7.62mm stomach vs leg shots produce distinct fall directions on DeadIntact!
+    let mut stomach_victim = RagdollNpc::new(901, glam::DVec3::new(0.0, ground_y, 0.0), 0.0);
+    let mut leg_victim = RagdollNpc::new(902, glam::DVec3::new(0.0, ground_y, 0.0), 0.0);
+    for _ in 0..4 {
+        sector0_server::npc_plugin::apply_projectile_hit_to_npc(
+            &mut stomach_victim,
+            &coax_762,
+            glam::DVec3::new(0.0, ground_y + 0.85, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            830.0,
+            8001,
+        );
+        sector0_server::npc_plugin::apply_projectile_hit_to_npc(
+            &mut leg_victim,
+            &coax_762,
+            glam::DVec3::new(0.18, ground_y + 0.35, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            830.0,
+            8001,
+        );
+    }
+    assert_eq!(stomach_victim.posture, NpcPosture::DeadIntact);
+    assert_eq!(leg_victim.posture, NpcPosture::DeadIntact);
+    let dir_diff = (stomach_victim.lean_dir_rad - leg_victim.lean_dir_rad)
+        .sin()
+        .hypot((stomach_victim.lean_dir_rad - leg_victim.lean_dir_rad).cos() - 1.0);
+    assert!(
+        dir_diff > 0.5,
+        "stomach vs leg 7.62mm kills must fall in distinct directions: stomach={}, leg={}",
+        stomach_victim.lean_dir_rad,
+        leg_victim.lean_dir_rad
+    );
+
+    // 5) Legs-only track crush: NPC #4 lies perpendicular so ONLY legs sit on right track (x=+1.37),
+    //    while torso (x=+2.05) and head (x=+2.67) lie safely outside the track!
+    {
+        let world = server.dim_world();
+        for mut n in world.query::<&mut RagdollNpc>().iter_mut(world) {
+            if n.npc_id == npc_ids[3] {
+                // lean_dir = +PI/2 -> dir = (+1, 0, 0): legs at x - 0.58 = +1.37, torso at +2.05, head at +2.67.
+                n.pos = glam::DVec3::new(1.95, ground_y, -6.0);
+                n.posture = NpcPosture::KnockedDown;
+                n.lean_dir_rad = std::f32::consts::FRAC_PI_2;
+                n.get_up_timer_s = 4.0;
+                n.vel = glam::Vec3::ZERO;
+            }
+        }
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -6.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -2.5);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    server.ticks_all(2);
+    let leg_crushed = find_npc(server.dim_world(), npc_ids[3]);
+    assert_eq!(leg_crushed.posture, NpcPosture::DeadCrushed);
+    assert_eq!(
+        leg_crushed.destroyed_zones_mask,
+        ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG,
+        "rolling track strictly over legs must crush legs ONLY without crushing torso or head: mask={:#04x}",
+        leg_crushed.destroyed_zones_mask
+    );
+    let seq_after_legs = leg_crushed.event_seq;
+
+    // Now roll right track over the same corpse's head (x = 2.67 -> shift tank x to +1.30) -> progressive head pop!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(1.30, ground_y, -6.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -2.5);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    server.ticks_all(2);
+    let head_also_crushed = find_npc(server.dim_world(), npc_ids[3]);
+    assert_ne!(
+        head_also_crushed.destroyed_zones_mask & ZONE_BIT_HEAD,
+        0,
+        "rolling onward over the corpse's head must progressively add ZONE_BIT_HEAD: mask={:#04x}",
+        head_also_crushed.destroyed_zones_mask
+    );
+    assert!(head_also_crushed.event_seq > seq_after_legs);
+}
+
+#[test]
+fn physical_barrel_blocks_turret_rotation_against_wall_and_knocks_down_npc_and_shoves_player() {
+    use sector0_medical::LifeState;
+    use sector0_server::medical_plugin::PlayerMedical;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let wall_mid_x = f64::from(*BRICK_WALL_X_RANGE.start() + *BRICK_WALL_X_RANGE.end()) * 0.5;
+    let (_driver_anchor, driver_sess) = server.join_player_facing(
+        DRIVER_UUID,
+        "BarrelDriver",
+        DVec3::new(wall_mid_x, ground_y, f64::from(BRICK_WALL_Z) + 6.0),
+        180.0,
+        0.0,
+    );
+    let (_bystander_anchor, bystander_sess) = server.join_player(
+        GUNNER2_UUID,
+        "BarrelBystander",
+        DVec3::new(20.0, ground_y, 20.0),
+    );
+    let bystander_ent = server.player_entity(bystander_sess);
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // 1) Position Abrams parallel to the built-in 3-block brick wall (`z = BRICK_WALL_Z = -16`),
+    //    facing -X (`yaw = +PI/2`) at `z = BRICK_WALL_Z + 4.0 = -12.0` (3.0 m clear of wall face
+    //    at `z = -15.0`). Command turret to rotate RIGHT (-Z) straight through the brick wall!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos =
+                    glam::DVec3::new(wall_mid_x, ground_y, f64::from(BRICK_WALL_Z) + 4.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.yaw_rad = FRAC_PI_2;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = 0.0;
+            }
+        }
+    }
+
+    server.send_sector0(
+        driver_sess,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+    assert!(
+        server
+            .dim_world()
+            .query::<&Vehicle>()
+            .iter(server.dim_world())
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .seats
+            .contains_key("driver_main"),
+        "driver must be seated before testing barrel collision"
+    );
+
+    // Aim straight into -Z (through the brick wall) for 45 ticks.
+    for seq in 1..=45_u32 {
+        server.send_sector0(
+            driver_sess,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [
+                    wall_mid_x as f32,
+                    (ground_y + 1.8) as f32,
+                    (BRICK_WALL_Z - 20) as f32,
+                ],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let blocked_yaw = server
+        .dim_world()
+        .query::<&Vehicle>()
+        .iter(server.dim_world())
+        .find(|v| v.id == player_vid)
+        .unwrap()
+        .turret
+        .yaw_rad;
+    // Rotating right from -X toward -Z drives `turret.yaw_rad` toward -PI/2 (-1.57); the brick
+    // wall at `z = BRICK_WALL_Z` must allow initial turn then arrest the barrel before clipping!
+    assert!(
+        blocked_yaw < -0.10 && blocked_yaw > -0.85,
+        "physical barrel must rotate into wall then STOP flush before clipping: yaw_rad={blocked_yaw:.3}"
+    );
+
+    // 2) Move Abrams to open ground (x=-20, z=0), place a standing Ragdoll NPC and unseated walking
+    //    Player directly inside the barrel's left-sweep arc, and sweep turret LEFT (-X) across them!
+    let npc_id = {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(-20.0, ground_y, 0.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+                v.turret = Default::default();
+                v.turret.pitch_rad = -0.02;
+            }
+        }
+        let (npc_ent, id) = world
+            .query::<(Entity, &RagdollNpc)>()
+            .iter(world)
+            .map(|(e, n)| (e, n.npc_id))
+            .min_by_key(|&(_, id)| id)
+            .unwrap();
+        if let Some(mut npc) = world.get_mut::<RagdollNpc>(npc_ent) {
+            // Barrel sweeps left (-X) at radius ~4.5 m in front of turret pivot (-20, 0).
+            npc.pos = glam::DVec3::new(-21.3, ground_y, -4.6);
+            npc.vel = glam::Vec3::ZERO;
+            npc.posture = NpcPosture::Standing;
+            npc.destroyed_zones_mask = 0;
+        }
+        if let Some(mut tf) = world.get_mut::<Transform>(bystander_ent) {
+            *tf = tf.with_translation(DVec3::new(-22.2, ground_y, -4.1));
+        }
+        id
+    };
+    let bystander_start = DVec3::new(-22.2, ground_y, -4.1);
+
+    for seq in 46..=75_u32 {
+        server.send_sector0(
+            driver_sess,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [-45.0, (ground_y + 1.8) as f32, -2.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        server.ticks_all(1);
+    }
+
+    let knocked_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == npc_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        knocked_npc.posture,
+        NpcPosture::KnockedDown,
+        "swinging physical cannon barrel must knock down standing Ragdoll NPC: {knocked_npc:?}"
+    );
+    assert!(
+        knocked_npc.get_up_timer_s > 2.0,
+        "barrel-knocked NPC must have active 4s recovery timer: {}",
+        knocked_npc.get_up_timer_s
+    );
+
+    let (bystander_pos, bystander_life) = {
+        let world = server.dim_world();
+        let tf = world.get::<Transform>(bystander_ent).unwrap().translation;
+        let med = world
+            .get::<PlayerMedical>(bystander_ent)
+            .unwrap()
+            .0
+            .life_state;
+        (tf, med)
+    };
+    let disp = (bystander_pos.x - bystander_start.x).hypot(bystander_pos.z - bystander_start.z);
+    assert!(
+        disp > 0.35,
+        "swinging physical cannon barrel must shove walking player aside: disp={disp:.3}m, pos={bystander_pos:?}"
+    );
+    assert_eq!(
+        bystander_life,
+        LifeState::Alive,
+        "barrel swipe must NOT 1-shot kill a healthy walking player: {bystander_life:?}"
+    );
+}
+
+#[test]
+fn unseated_player_survives_single_mg_bullet_and_simultaneous_coax_crows_tap() {
+    use sector0_medical::{BodyZone, LifeState};
+    use sector0_server::medical_plugin::PlayerMedical;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_target_anchor, target_sess) =
+        server.join_player(GUNNER2_UUID, "MgSurvivor", DVec3::new(0.0, ground_y, -15.0));
+    let target_ent = server.player_entity(target_sess);
+    let (player_vid, coax_762, bmg_50) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            vid,
+            spec.find_shell("762x51_m80").unwrap().clone(),
+            spec.find_shell("127x99_m33").unwrap().clone(),
+        )
+    };
+
+    // 1) Single 7.62mm headshot -> player stays Alive!
+    server.dim_world().write_message(SpawnProjectileRequest {
+        owner_vehicle_id: player_vid,
+        shooter_player: None,
+        shell: coax_762.clone(),
+        origin: glam::DVec3::new(0.0, ground_y + 1.62, -10.0),
+        dir: glam::DVec3::new(0.0, 0.0, -1.0),
+        seed: 9101,
+    });
+    server.ticks_all(2);
+    let med_after_762 = server
+        .dim_world()
+        .get::<PlayerMedical>(target_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        med_after_762.life_state,
+        LifeState::Alive,
+        "player must survive 1 single 7.62mm headshot: {med_after_762:?}"
+    );
+    assert!(
+        med_after_762.zone(BodyZone::Head).hp > 0.0 && med_after_762.zone(BodyZone::Head).hp < 35.0,
+        "7.62mm headshot must damage Head without zeroing it: {:?}",
+        med_after_762.zone(BodyZone::Head)
+    );
+
+    // 2) Reset medical state, then fire 1 single 12.7mm .50 BMG headshot -> player STILL stays Alive!
+    *server
+        .dim_world()
+        .get_mut::<PlayerMedical>(target_ent)
+        .unwrap() = PlayerMedical::default();
+    server.dim_world().write_message(SpawnProjectileRequest {
+        owner_vehicle_id: player_vid,
+        shooter_player: None,
+        shell: bmg_50.clone(),
+        origin: glam::DVec3::new(0.0, ground_y + 1.62, -10.0),
+        dir: glam::DVec3::new(0.0, 0.0, -1.0),
+        seed: 9102,
+    });
+    server.ticks_all(2);
+    let med_after_50 = server
+        .dim_world()
+        .get::<PlayerMedical>(target_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        med_after_50.life_state,
+        LifeState::Alive,
+        "player must survive 1 single 12.7mm headshot: {med_after_50:?}"
+    );
+
+    // 3) Reset medical state, then fire simultaneous Coax 7.62 + CROWS 12.7 Thorax volley -> STILL Alive!
+    *server
+        .dim_world()
+        .get_mut::<PlayerMedical>(target_ent)
+        .unwrap() = PlayerMedical::default();
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: coax_762.clone(),
+            origin: glam::DVec3::new(0.0, ground_y + 1.20, -10.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9103,
+        });
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: bmg_50,
+            origin: glam::DVec3::new(0.0, ground_y + 1.20, -10.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9104,
+        });
+    }
+    server.ticks_all(2);
+    let med_after_tap = server
+        .dim_world()
+        .get::<PlayerMedical>(target_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        med_after_tap.life_state,
+        LifeState::Alive,
+        "player must survive a single simultaneous Coax 7.62 + CROWS 12.7 Thorax tap: {med_after_tap:?}"
+    );
+
+    // 4) Sustained 7.62mm burst eventually downs the player (proving damage still accumulates).
+    for i in 0..4 {
+        server.dim_world().write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: coax_762.clone(),
+            origin: glam::DVec3::new(0.0, ground_y + 1.20, -10.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9110 + i,
+        });
+        server.ticks_all(2);
+    }
+    let med_after_burst = server
+        .dim_world()
+        .get::<PlayerMedical>(target_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_ne!(
+        med_after_burst.life_state,
+        LifeState::Alive,
+        "sustained MG burst must eventually down/kill the player: {med_after_burst:?}"
     );
 }

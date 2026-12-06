@@ -3,14 +3,20 @@ use std::collections::HashSet;
 use bevy_app::{App, FixedPreUpdate, FixedUpdate, Plugin};
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
-use bevy_ecs::prelude::{IntoScheduleConfigs, Res, ResMut, Resource, Single, With};
+use bevy_ecs::prelude::{IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With, Without};
 use mcrs_minecraft_block::definition::Blocks;
-use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_player::player_network_id;
+use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, send_own_entity_state};
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
+use mcrs_minecraft_engine_world::entity::physics::{Transform, Velocity};
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::session::Owner;
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
-use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
+use mcrs_minecraft_protocol::VarInt;
+use mcrs_minecraft_protocol_game::LpVec3;
+use mcrs_minecraft_protocol_game::clientbound::ClientboundSetEntityMotion;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
@@ -18,12 +24,16 @@ use sector0_destruct::{
     BlockStrengthClass, DecalKind, DestructWorldQuery, SectorRestoreJournal, resolve_he_explosion,
     resolve_ramming,
 };
+use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
     BlockDecalBatchMsg, BlockDecalEntry, DecalKind as ProtoDecalKind, ServerMessage,
 };
 
+use crate::add_dimension_scoped_plugin;
+use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::broadcast_sector0;
-use crate::{add_dimension_scoped_plugin, broadcast_dim};
+use crate::npc_plugin::{RagdollNpc, apply_blast_splash_to_npc};
+use crate::vehicle_plugin::VehicleOccupant;
 
 #[derive(Resource, Default)]
 pub struct SectorRestoreJournalRes(pub SectorRestoreJournal);
@@ -37,7 +47,9 @@ pub struct TickBrokenBlocks(pub HashSet<[i32; 3]>);
 pub struct ExplosionRequest {
     pub center: glam::DVec3,
     pub blast_power: f32,
+    pub blast_radius_m: f32,
     pub max_crater_depth: i32,
+    pub exclude_player: Option<Entity>,
 }
 
 #[derive(Clone, Default)]
@@ -286,19 +298,72 @@ pub fn apply_vehicle_ram(
     result.speed_loss_mps
 }
 
+type SplashPlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Owner,
+        &'static Transform,
+        &'static PlayerMedical,
+        Option<&'static mut Velocity>,
+    ),
+    (With<Player>, Without<VehicleOccupant>),
+>;
+
+fn count_occluding_voxels(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: &HashSet<[i32; 3]>,
+    from: glam::DVec3,
+    to: glam::DVec3,
+    max_count: u8,
+) -> u8 {
+    let delta = to - from;
+    let total_dist = delta.length();
+    if !total_dist.is_finite() || total_dist <= 0.25 {
+        return 0;
+    }
+    let dir = delta / total_dist;
+    let mut cursor = from + dir * 0.15;
+    let mut remaining = total_dist - 0.15;
+    let mut count = 0_u8;
+    let mut last_voxel: Option<[i32; 3]> = None;
+
+    while remaining > 0.12 && count < max_count {
+        let Some(hit) = raycast_voxels(view, blocks, Some(tick_broken), cursor, dir, remaining)
+        else {
+            break;
+        };
+        if hit.dist >= remaining - 0.12 {
+            break;
+        }
+        if last_voxel != Some(hit.voxel) {
+            count = count.saturating_add(1);
+            last_voxel = Some(hit.voxel);
+        }
+        let step = (hit.dist + 0.35).min(remaining);
+        cursor += dir * step;
+        remaining -= step;
+    }
+    count
+}
+
 #[allow(clippy::too_many_arguments)]
-fn process_explosions(
+pub(crate) fn process_explosions(
     mut reader: MessageReader<ExplosionRequest>,
     dimension: Single<Entity, With<Dimension>>,
-    label: Option<Res<DimensionLabel>>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
+    all_players: Query<&Owner, With<Player>>,
+    mut unseated_players: SplashPlayerQuery<'_, '_>,
+    mut ragdoll_npcs: Query<&mut RagdollNpc>,
     mut journal: ResMut<SectorRestoreJournalRes>,
     mut tick_broken: ResMut<TickBrokenBlocks>,
     mut sets: MessageWriter<BlockSetRequest>,
+    mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
-    let host_dim = broadcast_dim(*dimension, label.as_deref());
     let Some(blocks) = blocks else {
         reader.clear();
         return;
@@ -344,12 +409,129 @@ fn process_explosions(
                 kind,
             });
         }
+
+        // Apply radial HE/HEAT overpressure + fragmentation + knockback to unseated infantry
+        // AFTER block destruction so freshly shattered cover opens LOS cleanly.
+        if req.blast_radius_m.is_finite()
+            && req.blast_radius_m > 0.0
+            && req.blast_power.is_finite()
+            && req.blast_power > 0.0
+        {
+            let outer_radius = req.blast_radius_m * 1.5;
+            for (p_entity, owner, tf, med, velocity_opt) in &mut unseated_players {
+                if req.exclude_player == Some(p_entity) || med.0.life_state == LifeState::Dead {
+                    continue;
+                }
+                let torso_y = if matches!(med.0.life_state, LifeState::Downed { .. }) {
+                    0.45
+                } else {
+                    1.0
+                };
+                let torso = glam::DVec3::new(
+                    tf.translation.x,
+                    tf.translation.y + torso_y,
+                    tf.translation.z,
+                );
+                let delta = torso - req.center;
+                let dist = delta.length();
+                if !dist.is_finite() || dist > f64::from(outer_radius) {
+                    continue;
+                }
+                let occluding =
+                    count_occluding_voxels(&view, &blocks, &tick_broken.0, req.center, torso, 3);
+                let los_mult = match occluding {
+                    0 => 1.0_f32,
+                    1 | 2 => 0.25_f32,
+                    _ => continue,
+                };
+                let factor = (1.0 - (dist as f32) / outer_radius)
+                    .clamp(0.0, 1.0)
+                    .powf(1.4);
+                let total_dmg = req.blast_power * 68.0 * factor * los_mult;
+                if total_dmg < 1.0 {
+                    continue;
+                }
+
+                let horiz = glam::DVec3::new(delta.x, 0.0, delta.z);
+                let horiz_dir = if horiz.length_squared() > 1e-6 {
+                    horiz.normalize().as_vec3()
+                } else {
+                    glam::Vec3::Z
+                };
+                let kb_speed = (req.blast_power * 2.4 * factor * los_mult).clamp(0.0, 12.0);
+                let mut impulse_mps = horiz_dir * kb_speed;
+                impulse_mps.y = (kb_speed * 0.42).clamp(0.0, 5.5);
+                let imp_len = impulse_mps.length();
+                if imp_len > 12.0 {
+                    impulse_mps *= 12.0 / imp_len;
+                }
+                let impulse = impulse_mps.to_array();
+
+                // Minecraft entity motion uses blocks/tick (`m/s * 0.05`).
+                let vel_bpt = bevy_math::DVec3::new(
+                    f64::from(impulse[0]) * 0.05,
+                    f64::from(impulse[1]) * 0.05,
+                    f64::from(impulse[2]) * 0.05,
+                );
+                if let Some(mut vel) = velocity_opt {
+                    vel.0 += vel_bpt;
+                }
+                let motion_pkt = ClientboundSetEntityMotion {
+                    entity_id: VarInt(player_network_id(owner.0)),
+                    velocity: LpVec3(vel_bpt),
+                };
+                send_own_entity_state(&mut packets, owner.0, &motion_pkt, "blast_knockback");
+
+                // Distribute overpressure + fragmentation across limbs first, then vital zones,
+                // so limbs record bleed/fracture before vital depletion kills the player.
+                const ZONE_SHARES: [(BodyZone, f32); 6] = [
+                    (BodyZone::LeftLeg, 0.09),
+                    (BodyZone::RightLeg, 0.09),
+                    (BodyZone::LeftArm, 0.09),
+                    (BodyZone::RightArm, 0.09),
+                    (BodyZone::Thorax, 0.46),
+                    (BodyZone::Head, 0.18),
+                ];
+                for (zone, share) in ZONE_SHARES {
+                    med_damage.write(PlayerMedicalDamageEvent {
+                        player: p_entity,
+                        zone,
+                        damage: total_dmg * share,
+                        is_explosive: true,
+                        impulse,
+                    });
+                }
+            }
+
+            // Apply HE / HEAT blast splash to living ragdoll NPCs with voxel LOS occlusion.
+            for mut npc in &mut ragdoll_npcs {
+                if npc.is_dead() {
+                    continue;
+                }
+                let torso_y = if matches!(
+                    npc.posture,
+                    sector0_protocol::messages::NpcPosture::Standing
+                        | sector0_protocol::messages::NpcPosture::Leaning
+                ) {
+                    1.0
+                } else {
+                    0.45
+                };
+                let torso = glam::DVec3::new(npc.pos.x, npc.pos.y + torso_y, npc.pos.z);
+                if (torso - req.center).length() > f64::from(outer_radius) {
+                    continue;
+                }
+                let occluding =
+                    count_occluding_voxels(&view, &blocks, &tick_broken.0, req.center, torso, 3);
+                apply_blast_splash_to_npc(&mut npc, req.center, req.blast_radius_m, occluding);
+            }
+        }
     }
     if !batched_decals.is_empty() {
         for chunk in batched_decals.chunks(sector0_protocol::limits::MAX_DECAL_BATCH) {
             broadcast_sector0(
                 &mut packets,
-                host_dim,
+                all_players.iter().map(|o| o.0),
                 &ServerMessage::BlockDecalBatch(BlockDecalBatchMsg {
                     decals: chunk.to_vec(),
                 }),

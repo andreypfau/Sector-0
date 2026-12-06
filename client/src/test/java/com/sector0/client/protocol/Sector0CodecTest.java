@@ -20,11 +20,17 @@ import com.sector0.client.protocol.Sector0Messages.LrfPing;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.SeatAction;
 import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
@@ -169,6 +175,9 @@ class Sector0CodecTest {
 		assertEquals(128, Sector0Limits.MAX_SPALL_RAYS);
 		assertEquals(64, Sector0Limits.MAX_MODULE_DELTAS);
 		assertEquals(2048, Sector0Limits.MAX_DECAL_BATCH);
+		assertEquals(32, Sector0Limits.MAX_RAGDOLL_NPCS);
+		assertEquals(16, Sector0Codec.MAX_SEAT_OCCUPANTS);
+		assertEquals(32, Sector0Codec.MAX_RAGDOLL_NPCS);
 
 		assertEquals(1 << 0, Sector0Flags.FLAG_HEADLIGHTS);
 		assertEquals(1 << 9, Sector0Flags.FLAG_TURRET_RING_DISABLED);
@@ -291,7 +300,35 @@ class Sector0CodecTest {
 				DismembermentKind.INTACT_RAGDOLL,
 				Optional.empty(),
 				false
-			)
+			),
+			new SeatOccupancy(
+				7,
+				List.of(
+					new SeatOccupantEntry("driver_main", 101),
+					new SeatOccupantEntry("rcws_mg", 202)
+				)
+			),
+			new SeatOccupancy(8, List.of()),
+			new RagdollNpcBatch(List.of(
+				new RagdollNpcEntry(
+					1, new double[] {10.0, -60.0, -5.0}, new float[] {0.0f, 0.0f, 0.0f},
+					0.5f, NpcPosture.STANDING, 0.0f, 0.0f, 0, new float[] {0f, 0f, 0f}, 0
+				),
+				new RagdollNpcEntry(
+					2, new double[] {12.5, -60.0, -8.25}, new float[] {1.5f, 0.0f, -2.5f},
+					1.2f, NpcPosture.LEANING, 2.1f, 0.65f, 0, new float[] {0f, 0f, 0f}, 1
+				),
+				new RagdollNpcEntry(
+					3, new double[] {14.0, -60.0, -10.0}, new float[] {0.2f, 0.0f, -0.4f},
+					0.0f, NpcPosture.DEAD_CRUSHED, 3.14f, 1.0f, 0x01, new float[] {0f, 0.5f, -4.0f}, 3
+				),
+				new RagdollNpcEntry(
+					4, new double[] {16.0, -60.0, -12.0}, new float[] {0.0f, 1.2f, -6.0f},
+					0.25f, NpcPosture.DEAD_TORN_OPEN, 3.14f, 0.75f, 0x06, new float[] {0f, 2.0f, -9.0f}, 65535
+				)
+			)),
+			new RagdollNpcBatch(List.of()),
+			new RagdollNpcDespawn(42)
 		);
 
 		for (ServerMessage msg : serverCases) {
@@ -325,6 +362,60 @@ class Sector0CodecTest {
 			new byte[] {0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44},
 			Sector0Codec.encodeServer(new VehicleDespawn(0x1122_3344))
 		);
+
+		assertArrayEquals(
+			new byte[] {
+				0x00, 0x01, // PROTOCOL_VERSION = 1 (BE)
+				0x0C,       // SeatOccupancy discriminant
+				0x00, 0x00, 0x00, 0x07, // vehicle_id = 7
+				0x00, 0x01, // count = 1
+				0x00, 0x02, 'r', 'c', // seat_id = "rc"
+				0x00, 0x00, 0x01, 0x02 // player_entity_id = 258
+			},
+			Sector0Codec.encodeServer(new SeatOccupancy(7, List.of(new SeatOccupantEntry("rc", 258))))
+		);
+
+		assertArrayEquals(
+			new byte[] {0x00, 0x01, 0x0E, 0x01, 0x02, 0x03, 0x04},
+			Sector0Codec.encodeServer(new RagdollNpcDespawn(0x0102_0304))
+		);
+
+		byte[] npcBatch = Sector0Codec.encodeServer(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(
+				5,
+				new double[] {1.0, -60.0, -5.0},
+				new float[] {0.5f, 0.0f, -2.0f},
+				0.0f,
+				NpcPosture.DEAD_TORN_OPEN,
+				1.0f,
+				0.75f,
+				0x06,
+				new float[] {0.0f, 2.0f, -8.0f},
+				0x0012
+			)
+		)));
+		assertEquals(72, npcBatch.length);
+		ByteBuffer expectedNpc = ByteBuffer.allocate(72).order(ByteOrder.BIG_ENDIAN);
+		expectedNpc.putShort((short) 1);
+		expectedNpc.put((byte) 0x0D);
+		expectedNpc.put((byte) 0x01);
+		expectedNpc.putInt(5);
+		expectedNpc.putDouble(1.0);
+		expectedNpc.putDouble(-60.0);
+		expectedNpc.putDouble(-5.0);
+		expectedNpc.putFloat(0.5f);
+		expectedNpc.putFloat(0.0f);
+		expectedNpc.putFloat(-2.0f);
+		expectedNpc.putFloat(0.0f);
+		expectedNpc.put((byte) 6);
+		expectedNpc.putFloat(1.0f);
+		expectedNpc.putFloat(0.75f);
+		expectedNpc.put((byte) 0x06);
+		expectedNpc.putFloat(0.0f);
+		expectedNpc.putFloat(2.0f);
+		expectedNpc.putFloat(-8.0f);
+		expectedNpc.putShort((short) 0x0012);
+		assertArrayEquals(expectedNpc.array(), npcBatch);
 	}
 
 	@Test
@@ -419,6 +510,24 @@ class Sector0CodecTest {
 		};
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverDecals));
 
+		// SeatOccupancy truncation & MAX_SEAT_OCCUPANTS limit check
+		byte[] occBytes = Sector0Codec.encodeServer(
+			new SeatOccupancy(7, List.of(new SeatOccupantEntry("driver_main", 101)))
+		);
+		for (int len = 0; len < occBytes.length; len++) {
+			byte[] prefix = Arrays.copyOf(occBytes, len);
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
+		}
+		List<SeatOccupantEntry> overSeats = new ArrayList<>();
+		for (int i = 0; i < Sector0Codec.MAX_SEAT_OCCUPANTS + 1; i++) {
+			overSeats.add(new SeatOccupantEntry("s" + i, i + 1));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new SeatOccupancy(7, overSeats)));
+		byte[] rawOverSeats = new byte[] {
+			0x00, 0x01, 0x0C, 0, 0, 0, 7, 0x00, (byte) (Sector0Codec.MAX_SEAT_OCCUPANTS + 1)
+		};
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverSeats));
+
 		// Oversized spall_rays in encode & decode
 		List<SpallRay> overSpall = new ArrayList<>();
 		for (int i = 0; i < Sector0Limits.MAX_SPALL_RAYS + 1; i++) {
@@ -491,6 +600,57 @@ class Sector0CodecTest {
 			Sector0ProtocolException.class,
 			() -> Sector0Codec.decodeServer(new byte[Sector0Limits.MAX_CLIENTBOUND_FRAME + 1])
 		);
+
+		// RagdollNpcBatch (0x0D) and RagdollNpcDespawn (0x0E) validation: truncation, invalid posture, over-limit, NaN, out-of-range.
+		RagdollNpcEntry validNpc = new RagdollNpcEntry(
+			7, new double[] {0.0, -60.0, -5.0}, new float[] {0.0f, 0.0f, 0.0f},
+			0.0f, NpcPosture.LEANING, 0.5f, 0.5f, 0, new float[] {0.0f, 0.0f, 0.0f}, 1
+		);
+		byte[] npcBytes = Sector0Codec.encodeServer(new RagdollNpcBatch(List.of(validNpc)));
+		for (int len = 0; len < npcBytes.length; len++) {
+			byte[] prefix = Arrays.copyOf(npcBytes, len);
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
+		}
+		byte[] badPosture = npcBytes.clone();
+		badPosture[4 + 4 + 24 + 12 + 4] = 7; // invalid NpcPosture tag (valid: 0..6)
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badPosture));
+
+		byte[] rawOverNpcs = new byte[] {0x00, 0x01, 0x0D, (byte) (Sector0Limits.MAX_RAGDOLL_NPCS + 1)};
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverNpcs));
+		List<RagdollNpcEntry> overNpcs = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_RAGDOLL_NPCS + 1; i++) {
+			overNpcs.add(validNpc);
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new RagdollNpcBatch(overNpcs)));
+
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(1, new double[] {Double.NaN, 0, 0}, new float[3], 0f, NpcPosture.STANDING, 0f, 0f, 0, new float[3], 0)
+		))));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(1, new double[3], new float[3], 0f, NpcPosture.STANDING, 0f, 1.05f, 0, new float[3], 0)
+		))));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(1, new double[3], new float[3], 0f, NpcPosture.STANDING, 0f, -0.01f, 0, new float[3], 0)
+		))));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(1, new double[3], new float[3], 0f, NpcPosture.STANDING, 0f, 0.5f, 256, new float[3], 0)
+		))));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(1, new double[3], new float[3], 0f, NpcPosture.STANDING, 0f, 0.5f, 0, new float[3], 0x1_0000)
+		))));
+
+		byte[] rawNanNpc = npcBytes.clone();
+		ByteBuffer.wrap(rawNanNpc, 4 + 4 + 24 + 12 + 4 + 1 + 4, 4).order(ByteOrder.BIG_ENDIAN).putFloat(Float.NaN);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawNanNpc));
+		byte[] rawBadProgress = npcBytes.clone();
+		ByteBuffer.wrap(rawBadProgress, 4 + 4 + 24 + 12 + 4 + 1 + 4, 4).order(ByteOrder.BIG_ENDIAN).putFloat(1.5f);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawBadProgress));
+
+		byte[] despawnBytes = Sector0Codec.encodeServer(new RagdollNpcDespawn(9));
+		for (int len = 0; len < despawnBytes.length; len++) {
+			byte[] prefix = Arrays.copyOf(despawnBytes, len);
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
+		}
 	}
 
 	@Test

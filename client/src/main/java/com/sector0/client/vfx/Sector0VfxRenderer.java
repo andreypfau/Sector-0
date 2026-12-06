@@ -10,13 +10,26 @@ import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.render.InterpolationMath;
+import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveSmokeCloud;
 import com.sector0.client.vfx.CorpseRagdollPool.GibCube;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
+import com.sector0.client.vfx.MuzzleBlastPool.BloodDecal;
+import com.sector0.client.vfx.MuzzleBlastPool.BlowoutJet;
+import com.sector0.client.vfx.MuzzleBlastPool.CustomBillboard;
+import com.sector0.client.vfx.MuzzleBlastPool.DirtClod;
+import com.sector0.client.vfx.MuzzleBlastPool.InstantTracer;
+import com.sector0.client.vfx.MuzzleBlastPool.MuzzleFlash;
+import com.sector0.client.vfx.MuzzleBlastPool.ShockwaveRing;
+import com.sector0.client.vfx.MuzzleBlastPool.SparkStreak;
+import com.sector0.client.vfx.MuzzleBlastPool.TrackMark;
+import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Objects;
@@ -42,12 +55,29 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 /**
- * Submits 3D shell casings, articulated pixel ragdoll cuboids & crimson gibs,
- * volumetric smoke plumes (opaque in FLIR when thermal-blocking), and offset
- * exposed-face block decals into Minecraft 26.4's {@link SubmitNodeCollector}.
+ * Submits detailed multi-part octagonal 3D shell casings, articulated pixel ragdoll cuboids & crimson gibs,
+ * camera-facing procedural billowing smoke plumes (opaque in FLIR when thermal-blocking), offset
+ * exposed-face block decals, and custom additive 3D muzzle blasts/shockwaves/sparks/blowout fire jets.
  */
 public final class Sector0VfxRenderer {
 	private static final float DECAL_NORMAL_OFFSET_M = 0.008f;
+	private static final float TICK_DT_S = 0.05f;
+	private static final int CASING_SIDES = 8;
+	private static final int SHOCKWAVE_SIDES = 16;
+
+	private static final float[] OCT_COS = new float[CASING_SIDES];
+	private static final float[] OCT_SIN = new float[CASING_SIDES];
+	private static final float[] FACET_SHADE = {
+		1.08f, 1.02f, 0.92f, 0.85f, 0.88f, 0.95f, 1.04f, 1.10f
+	};
+	static {
+		for (int i = 0; i < CASING_SIDES; i++) {
+			double theta = (2.0 * Math.PI * i) / CASING_SIDES;
+			OCT_COS[i] = (float) Math.cos(theta);
+			OCT_SIN[i] = (float) Math.sin(theta);
+		}
+	}
+
 	private static final float[][] FACE_NORMALS = {
 		{ 0.0f, -1.0f,  0.0f}, // 0: Down (-Y)
 		{ 0.0f,  1.0f,  0.0f}, // 1: Up (+Y)
@@ -64,13 +94,44 @@ public final class Sector0VfxRenderer {
 		{{0, 0, 0}, {0, 0, 1}, {0, 1, 1}, {0, 1, 0}}, // West (-X)
 		{{1, 0, 0}, {1, 1, 0}, {1, 1, 1}, {1, 0, 1}}  // East (+X)
 	};
-	private static final float[][] SMOKE_LOBE_OFFSETS = {
-		{ 0.00f,  0.00f,  0.00f, 0.85f},
-		{ 0.42f,  0.18f,  0.22f, 0.68f},
-		{-0.38f,  0.24f, -0.26f, 0.66f},
-		{ 0.20f, -0.16f, -0.40f, 0.62f},
-		{-0.24f, -0.12f,  0.38f, 0.64f}
+	// {ox, oy, oz, sizeScale, swirlSpeed, thermalShade01} relative to cloud radius (12 staggered puffs).
+	private static final float[][] SMOKE_BILLBOARD_OFFSETS = {
+		{ 0.00f,  0.04f,  0.00f, 1.24f,  0.14f, 1.00f},
+		{ 0.10f,  0.12f, -0.08f, 1.18f, -0.12f, 0.98f},
+		{ 0.46f,  0.18f,  0.22f, 1.06f, -0.18f, 0.93f},
+		{-0.44f,  0.24f, -0.24f, 1.04f,  0.21f, 0.92f},
+		{ 0.24f, -0.12f, -0.46f, 1.00f, -0.15f, 0.89f},
+		{-0.28f, -0.10f,  0.44f, 1.02f,  0.16f, 0.90f},
+		{ 0.06f,  0.46f, -0.12f, 0.94f, -0.22f, 0.95f},
+		{-0.36f,  0.08f,  0.28f, 0.92f,  0.19f, 0.88f},
+		{ 0.38f,  0.32f, -0.24f, 0.90f, -0.17f, 0.91f},
+		{-0.18f,  0.40f,  0.30f, 0.86f,  0.24f, 0.87f},
+		{ 0.50f, -0.04f, -0.16f, 0.82f, -0.20f, 0.84f},
+		{-0.50f,  0.02f, -0.06f, 0.84f,  0.17f, 0.85f}
 	};
+
+	public record CasingQuad(
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		float x2, float y2, float z2,
+		float x3, float y3, float z3,
+		float nx, float ny, float nz,
+		int argb
+	) {
+	}
+
+	private record SmokeBillboard(
+		float lx, float ly, float lz,
+		float halfSize,
+		float swirlRad,
+		int colorArgb,
+		int light,
+		double distSq
+	) {
+	}
+
+	private static final List<CasingQuad> DEFAULT_LARGE_STUB_MESH = buildCasingMesh(120.0f, 0.165f, 0.115f);
+	private static final List<CasingQuad> DEFAULT_SMALL_CARTRIDGE_MESH = buildCasingMesh(12.7f, 0.036f, 0.135f);
 
 	private static final EntityRenderPipelineVariant TRANSLUCENT_CULL_NO_DEPTH_WRITE =
 		new EntityRenderPipelineVariant(
@@ -88,24 +149,68 @@ public final class Sector0VfxRenderer {
 			false,
 			false
 		);
+	private static final EntityRenderPipelineVariant ADDITIVE_EMISSIVE_NO_DEPTH_WRITE =
+		new EntityRenderPipelineVariant(
+			"sector0_additive_emissive_no_depth_write",
+			new ColorTargetState(BlendFunction.LIGHTNING),
+			new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, false),
+			EntityRenderPipelineVariant.Lighting.NONE,
+			true,
+			true,
+			true,
+			true,
+			false,
+			true,
+			false,
+			false,
+			true
+		);
 	private static final EnumMap<OitStage, RenderPipeline> TRANSLUCENT_OIT_PIPELINES =
 		new EnumMap<>(OitStage.class);
 	private static volatile RenderPipeline translucentClassicPipeline;
 	private static final ConcurrentHashMap<Identifier, RenderType> TRANSLUCENT_NO_DEPTH_WRITE_TYPES =
 		new ConcurrentHashMap<>();
+	private static final EnumMap<OitStage, RenderPipeline> ADDITIVE_EMISSIVE_OIT_PIPELINES =
+		new EnumMap<>(OitStage.class);
+	private static volatile RenderPipeline additiveEmissiveClassicPipeline;
+	private static final ConcurrentHashMap<Identifier, RenderType> ADDITIVE_EMISSIVE_NO_DEPTH_WRITE_TYPES =
+		new ConcurrentHashMap<>();
 
 	private final DecalTextureAtlas atlas;
 	private final ShellCasingPool casingPool;
 	private final CorpseRagdollPool ragdollPool;
+	private final MuzzleBlastPool muzzleBlastPool;
+	private final RagdollNpcManager ragdollNpcManager;
 
 	public Sector0VfxRenderer(
 		DecalTextureAtlas atlas,
 		ShellCasingPool casingPool,
 		CorpseRagdollPool ragdollPool
 	) {
+		this(atlas, casingPool, ragdollPool, new MuzzleBlastPool(), new RagdollNpcManager());
+	}
+
+	public Sector0VfxRenderer(
+		DecalTextureAtlas atlas,
+		ShellCasingPool casingPool,
+		CorpseRagdollPool ragdollPool,
+		MuzzleBlastPool muzzleBlastPool
+	) {
+		this(atlas, casingPool, ragdollPool, muzzleBlastPool, new RagdollNpcManager());
+	}
+
+	public Sector0VfxRenderer(
+		DecalTextureAtlas atlas,
+		ShellCasingPool casingPool,
+		CorpseRagdollPool ragdollPool,
+		MuzzleBlastPool muzzleBlastPool,
+		RagdollNpcManager ragdollNpcManager
+	) {
 		this.atlas = Objects.requireNonNull(atlas, "atlas");
 		this.casingPool = Objects.requireNonNull(casingPool, "casingPool");
 		this.ragdollPool = Objects.requireNonNull(ragdollPool, "ragdollPool");
+		this.muzzleBlastPool = Objects.requireNonNull(muzzleBlastPool, "muzzleBlastPool");
+		this.ragdollNpcManager = Objects.requireNonNull(ragdollNpcManager, "ragdollNpcManager");
 	}
 
 	public void render(
@@ -120,32 +225,54 @@ public final class Sector0VfxRenderer {
 	) {
 		List<ShellCasing> casings = casingPool.active();
 		List<RagdollInstance> ragdolls = ragdollPool.active();
+		List<DirtClod> dirtClods = muzzleBlastPool.dirtClods();
+		List<TrackMark> trackMarks = muzzleBlastPool.trackMarks();
+		List<BloodDecal> bloodDecals = muzzleBlastPool.bloodDecals();
+		List<CustomBillboard> customBillboards = muzzleBlastPool.customBillboards();
 		List<ActiveSmokeCloud> smokeClouds = worldState.smokeClouds();
 		Collection<BlockDecalEntry> decals = worldState.decals();
+		boolean hasRagdollNpcs = !ragdollNpcManager.isEmpty();
+		boolean hasAdditiveBlast = muzzleBlastPool.hasAdditiveEffects();
 
-		if (casings.isEmpty() && ragdolls.isEmpty() && smokeClouds.isEmpty() && decals.isEmpty()) {
+		if (casings.isEmpty()
+			&& ragdolls.isEmpty()
+			&& dirtClods.isEmpty()
+			&& trackMarks.isEmpty()
+			&& bloodDecals.isEmpty()
+			&& customBillboards.isEmpty()
+			&& smokeClouds.isEmpty()
+			&& decals.isEmpty()
+			&& !hasRagdollNpcs
+			&& !hasAdditiveBlast) {
 			return;
 		}
 		atlas.ensureUploaded();
 
-		if (!casings.isEmpty() || !ragdolls.isEmpty()) {
+		if (!casings.isEmpty() || !ragdolls.isEmpty() || !dirtClods.isEmpty() || hasRagdollNpcs) {
+			List<RenderBox> npcBoxes = hasRagdollNpcs ? new ArrayList<>(ragdollNpcManager.activeCount() * 24) : List.of();
+			if (hasRagdollNpcs) {
+				ragdollNpcManager.collectRenderBoxes(partialTick, npcBoxes);
+			}
 			collector.submitCustomGeometry(
 				poseStack,
 				RenderTypes.entityCutoutCull(atlas.solidWhiteTextureId()),
 				(pose, vc) -> {
 					Matrix4f basePose = pose.pose();
 					Matrix3f baseNormal = pose.normal();
+					Quaternionf clodRot = new Quaternionf();
 					for (ShellCasing c : casings) {
 						double wx = InterpolationMath.lerp(c.prevX(), c.x(), partialTick);
 						double wy = InterpolationMath.lerp(c.prevY(), c.y(), partialTick);
 						double wz = InterpolationMath.lerp(c.prevZ(), c.z(), partialTick);
 						Quaternionf rot = c.prevRotation().slerp(c.rotation(), partialTick, new Quaternionf());
 						int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, wx, wy, wz);
-						int color = flirActive ? flirHotColor(c.ageSeconds(), 8.0f, 0xFFF2F2F2, 0xFFA2A2A2) : c.colorArgb();
-						emitOrientedBox(
+						int flirOverride = flirActive
+							? flirHotColor(c.ageSeconds(), 8.0f, 0xFFF2F2F2, 0xFFA2A2A2)
+							: 0;
+						emitShellCasing(
 							vc, basePose, baseNormal,
 							(float) (wx - cam.x), (float) (wy - cam.y), (float) (wz - cam.z),
-							rot, c.widthM(), c.widthM(), c.lengthM(), color, light
+							rot, c, flirOverride, light
 						);
 					}
 					for (RagdollInstance r : ragdolls) {
@@ -178,7 +305,53 @@ public final class Sector0VfxRenderer {
 							);
 						}
 					}
+					for (RenderBox b : npcBoxes) {
+						int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, b.x(), b.y(), b.z());
+						int color = flirActive
+							? (b.livingWarm()
+								? 0xFFF2F2F2
+								: flirHotColor(b.deadAgeS(), 25.0f, 0xFFD6D6D6, 0xFF969696))
+							: b.colorArgb();
+						emitOrientedBox(
+							vc, basePose, baseNormal,
+							(float) (b.x() - cam.x), (float) (b.y() - cam.y), (float) (b.z() - cam.z),
+							b.rotation(), b.sizeX(), b.sizeY(), b.sizeZ(), color, light
+						);
+					}
+					for (DirtClod clod : dirtClods) {
+						double wx = InterpolationMath.lerp(clod.prevX(), clod.x(), partialTick);
+						double wy = InterpolationMath.lerp(clod.prevY(), clod.y(), partialTick);
+						double wz = InterpolationMath.lerp(clod.prevZ(), clod.z(), partialTick);
+						float rx = InterpolationMath.lerp(clod.prevRotX(), clod.rotX(), partialTick);
+						float ry = InterpolationMath.lerp(clod.prevRotY(), clod.rotY(), partialTick);
+						float rz = InterpolationMath.lerp(clod.prevRotZ(), clod.rotZ(), partialTick);
+						clodRot.rotationXYZ(rx, ry, rz);
+						int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, wx, wy, wz);
+						int color = flirActive ? 0xFF727272 : clod.argb();
+						float s = clod.sizeM();
+						emitOrientedBox(
+							vc, basePose, baseNormal,
+							(float) (wx - cam.x), (float) (wy - cam.y), (float) (wz - cam.z),
+							clodRot, s, s * 0.82f, s * 1.15f, color, light
+						);
+					}
 				}
+			);
+		}
+
+		if (!trackMarks.isEmpty()) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				translucentNoDepthWriteQuads(atlas.trackTreadTextureId()),
+				(pose, vc) -> emitTrackMarks(pose, vc, trackMarks, partialTick, cam, flirActive, level)
+			);
+		}
+
+		if (!bloodDecals.isEmpty()) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				translucentNoDepthWriteQuads(atlas.bloodSplatTextureId()),
+				(pose, vc) -> emitBloodDecals(pose, vc, bloodDecals, partialTick, cam, flirActive, level)
 			);
 		}
 
@@ -198,44 +371,297 @@ public final class Sector0VfxRenderer {
 			);
 		}
 
-		if (!smokeClouds.isEmpty()) {
-			submitSmokeClouds(poseStack, collector, translucentOrder, smokeClouds, cam, flirActive, level);
+		if (!smokeClouds.isEmpty() || !customBillboards.isEmpty()) {
+			submitSmokeAndBillboards(poseStack, translucentOrder, smokeClouds, customBillboards, partialTick, cam, flirActive, level);
+		}
+
+		if (hasAdditiveBlast) {
+			List<MuzzleFlash> flashes = muzzleBlastPool.muzzleFlashes();
+			List<ShockwaveRing> rings = muzzleBlastPool.shockwaveRings();
+			List<SparkStreak> sparks = muzzleBlastPool.sparkStreaks();
+			List<BlowoutJet> jets = muzzleBlastPool.blowoutJets();
+			List<InstantTracer> instantTracers = muzzleBlastPool.instantTracers();
+			double frameTimeSec = (Sector0WorldRenderer.frameTimeNs() % 3_600_000_000_000L) * 1e-9;
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				Sector0WorldRenderer.additiveNoDepthQuads(),
+				(pose, vc) -> {
+					Matrix4f mat = pose.pose();
+					for (MuzzleFlash flash : flashes) {
+						emitMuzzleFlash(mat, vc, flash, partialTick, cam);
+					}
+					for (ShockwaveRing ring : rings) {
+						emitShockwaveRing(mat, vc, ring, partialTick, cam);
+					}
+					for (SparkStreak spark : sparks) {
+						emitSparkStreak(mat, vc, spark, partialTick, cam);
+					}
+					for (BlowoutJet jet : jets) {
+						emitBlowoutJet(mat, vc, jet, frameTimeSec, cam);
+					}
+					for (InstantTracer tracer : instantTracers) {
+						emitInstantTracer(mat, vc, tracer, partialTick, cam);
+					}
+				}
+			);
 		}
 	}
 
-	private void submitSmokeClouds(
+	/**
+	 * Builds an 8-sided multi-part cylindrical 3D shell casing mesh centered around local origin along Z
+	 * ({@code -lengthM/2} rear primer base to {@code +lengthM/2} front open mouth) with outward CCW winding.
+	 */
+	public static List<CasingQuad> buildCasingMesh(float caliberMm, float widthM, float lengthM) {
+		float r = Math.max(widthM * 0.5f, 0.005f);
+		float len = Math.max(lengthM, 0.01f);
+		float z0 = -len * 0.5f;
+		float zEnd = len * 0.5f;
+		List<CasingQuad> quads = new ArrayList<>(64);
+
+		if (caliberMm >= 40.0f) {
+			// 120mm aft combustible-case spent steel/brass stub (M829A4 / M830A1).
+			float zRimEnd = z0 + len * 0.18f;
+			float zLipStart = z0 + len * 0.86f;
+			addAnnulus(quads, z0, r * 0.44f, r * 1.12f, false, 0xFFC8A658);
+			addAnnulus(quads, z0 - 0.0015f, r * 0.20f, r * 0.44f, false, 0xFF3E3428);
+			addOctDisc(quads, z0 - 0.0025f, r * 0.20f, false, 0xFF1A1614);
+			addFrustum(quads, z0, zRimEnd, r * 1.12f, r * 1.12f, 0xFFC8A658);
+			addAnnulus(quads, zRimEnd, r * 0.98f, r * 1.12f, true, 0xFF9F8448);
+			addFrustum(quads, zRimEnd, zLipStart, r * 1.00f, r * 0.96f, 0xFFB89E66);
+			addFrustum(quads, zLipStart, zEnd, r * 0.96f, r * 0.88f, 0xFF5A4E44);
+			addAnnulus(quads, zEnd, r * 0.72f, r * 0.88f, true, 0xFF4D423A);
+			addOctDisc(quads, zEnd - 0.002f, r * 0.72f, true, 0xFF181412);
+		} else {
+			// Small-caliber bottleneck brass cartridge (7.62mm / 12.7mm).
+			float zRimEnd = z0 + len * 0.10f;
+			float zShoulderStart = z0 + len * 0.68f;
+			float zNeckStart = z0 + len * 0.82f;
+			addAnnulus(quads, z0, r * 0.44f, r * 1.06f, false, 0xFFD4AD48);
+			addOctDisc(quads, z0 - 0.001f, r * 0.44f, false, 0xFFB5865E);
+			addFrustum(quads, z0, zRimEnd, r * 1.06f, r * 1.06f, 0xFFD4AD48);
+			addFrustum(quads, zRimEnd, zShoulderStart, r * 1.00f, r * 0.92f, 0xFFDDB652);
+			addFrustum(quads, zShoulderStart, zNeckStart, r * 0.92f, r * 0.60f, 0xFFC49844);
+			addFrustum(quads, zNeckStart, zEnd, r * 0.60f, r * 0.58f, 0xFFB88D3E);
+			addAnnulus(quads, zEnd, r * 0.44f, r * 0.58f, true, 0xFF9C7634);
+			addOctDisc(quads, zEnd - 0.001f, r * 0.44f, true, 0xFF161311);
+		}
+		return List.copyOf(quads);
+	}
+
+	private static void emitShellCasing(
+		VertexConsumer vc,
+		Matrix4f basePose,
+		Matrix3f baseNormal,
+		float cx, float cy, float cz,
+		Quaternionf rot,
+		ShellCasing casing,
+		int flirOverrideArgb,
+		int light
+	) {
+		List<CasingQuad> mesh = selectCasingMesh(casing);
+		Matrix4f worldMat = new Matrix4f(basePose).translate(cx, cy, cz).rotate(rot);
+		Matrix3f normMat = new Matrix3f(baseNormal).rotate(rot);
+		Vector3f pos = new Vector3f();
+		Vector3f norm = new Vector3f();
+
+		for (CasingQuad q : mesh) {
+			int color = flirOverrideArgb != 0 ? flirOverrideArgb : q.argb();
+			normMat.transform(norm.set(q.nx(), q.ny(), q.nz())).normalize();
+
+			worldMat.transformPosition(pos.set(q.x0(), q.y0(), q.z0()));
+			vc.addVertex(pos.x, pos.y, pos.z, color, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, norm.x, norm.y, norm.z);
+			worldMat.transformPosition(pos.set(q.x1(), q.y1(), q.z1()));
+			vc.addVertex(pos.x, pos.y, pos.z, color, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, norm.x, norm.y, norm.z);
+			worldMat.transformPosition(pos.set(q.x2(), q.y2(), q.z2()));
+			vc.addVertex(pos.x, pos.y, pos.z, color, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, norm.x, norm.y, norm.z);
+			worldMat.transformPosition(pos.set(q.x3(), q.y3(), q.z3()));
+			vc.addVertex(pos.x, pos.y, pos.z, color, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, norm.x, norm.y, norm.z);
+		}
+	}
+
+	private static List<CasingQuad> selectCasingMesh(ShellCasing c) {
+		if (c.caliberMm() >= 40.0f
+			&& Math.abs(c.widthM() - 0.165f) < 1e-4f
+			&& Math.abs(c.lengthM() - 0.115f) < 1e-4f) {
+			return DEFAULT_LARGE_STUB_MESH;
+		}
+		if (c.caliberMm() < 40.0f
+			&& Math.abs(c.widthM() - 0.036f) < 1e-4f
+			&& Math.abs(c.lengthM() - 0.135f) < 1e-4f) {
+			return DEFAULT_SMALL_CARTRIDGE_MESH;
+		}
+		return buildCasingMesh(c.caliberMm(), c.widthM(), c.lengthM());
+	}
+
+	private static void addFrustum(
+		List<CasingQuad> out,
+		float zA, float zB,
+		float rA, float rB,
+		int baseArgb
+	) {
+		Vector3f e1 = new Vector3f();
+		Vector3f e2 = new Vector3f();
+		Vector3f n = new Vector3f();
+		for (int i = 0; i < CASING_SIDES; i++) {
+			int next = (i + 1) & (CASING_SIDES - 1);
+			float x0 = rA * OCT_COS[i];
+			float y0 = rA * OCT_SIN[i];
+			float x1 = rA * OCT_COS[next];
+			float y1 = rA * OCT_SIN[next];
+			float x2 = rB * OCT_COS[next];
+			float y2 = rB * OCT_SIN[next];
+			float x3 = rB * OCT_COS[i];
+			float y3 = rB * OCT_SIN[i];
+
+			e1.set(x1 - x0, y1 - y0, 0.0f);
+			e2.set(x3 - x0, y3 - y0, zB - zA);
+			e1.cross(e2, n);
+			if (n.lengthSquared() > 1e-10f) {
+				n.normalize();
+			} else {
+				n.set(OCT_COS[i], OCT_SIN[i], 0.0f);
+			}
+			int shaded = shadeRgb(baseArgb, FACET_SHADE[i]);
+			out.add(new CasingQuad(
+				x0, y0, zA, x1, y1, zA, x2, y2, zB, x3, y3, zB,
+				n.x, n.y, n.z, shaded
+			));
+		}
+	}
+
+	private static void addAnnulus(
+		List<CasingQuad> out,
+		float z,
+		float rInner,
+		float rOuter,
+		boolean facePosZ,
+		int argb
+	) {
+		float nz = facePosZ ? 1.0f : -1.0f;
+		for (int i = 0; i < CASING_SIDES; i++) {
+			int next = (i + 1) & (CASING_SIDES - 1);
+			int a = facePosZ ? i : next;
+			int b = facePosZ ? next : i;
+			out.add(new CasingQuad(
+				rInner * OCT_COS[a], rInner * OCT_SIN[a], z,
+				rOuter * OCT_COS[a], rOuter * OCT_SIN[a], z,
+				rOuter * OCT_COS[b], rOuter * OCT_SIN[b], z,
+				rInner * OCT_COS[b], rInner * OCT_SIN[b], z,
+				0.0f, 0.0f, nz, argb
+			));
+		}
+	}
+
+	private static void addOctDisc(
+		List<CasingQuad> out,
+		float z,
+		float radius,
+		boolean facePosZ,
+		int argb
+	) {
+		float nz = facePosZ ? 1.0f : -1.0f;
+		for (int k = 0; k < CASING_SIDES; k += 2) {
+			int k1 = (k + 1) & (CASING_SIDES - 1);
+			int k2 = (k + 2) & (CASING_SIDES - 1);
+			if (facePosZ) {
+				out.add(new CasingQuad(
+					0.0f, 0.0f, z,
+					radius * OCT_COS[k], radius * OCT_SIN[k], z,
+					radius * OCT_COS[k1], radius * OCT_SIN[k1], z,
+					radius * OCT_COS[k2], radius * OCT_SIN[k2], z,
+					0.0f, 0.0f, nz, argb
+				));
+			} else {
+				out.add(new CasingQuad(
+					0.0f, 0.0f, z,
+					radius * OCT_COS[k2], radius * OCT_SIN[k2], z,
+					radius * OCT_COS[k1], radius * OCT_SIN[k1], z,
+					radius * OCT_COS[k], radius * OCT_SIN[k], z,
+					0.0f, 0.0f, nz, argb
+				));
+			}
+		}
+	}
+
+	private static int shadeRgb(int argb, float factor) {
+		int a = argb & 0xFF000000;
+		int r = Math.clamp(Math.round(((argb >>> 16) & 0xFF) * factor), 0, 255);
+		int g = Math.clamp(Math.round(((argb >>> 8) & 0xFF) * factor), 0, 255);
+		int b = Math.clamp(Math.round((argb & 0xFF) * factor), 0, 255);
+		return a | (r << 16) | (g << 8) | b;
+	}
+
+	private void submitSmokeAndBillboards(
 		PoseStack poseStack,
-		SubmitNodeCollector collector,
 		OrderedSubmitNodeCollector translucentOrder,
 		List<ActiveSmokeCloud> clouds,
+		List<CustomBillboard> customBillboards,
+		float partialTick,
 		Vec3 cam,
 		boolean flirActive,
 		ClientLevel level
 	) {
-		boolean anyOpaqueThermal = false;
-		boolean anyTranslucent = false;
-		for (ActiveSmokeCloud cloud : clouds) {
-			if (flirActive && cloud.blocksThermal()) {
-				anyOpaqueThermal = true;
+		boolean hasTranslucent = !clouds.isEmpty();
+		boolean hasAdditive = false;
+		for (CustomBillboard b : customBillboards) {
+			if (b.additive()) {
+				hasAdditive = true;
 			} else {
-				anyTranslucent = true;
+				hasTranslucent = true;
+			}
+			if (hasTranslucent && hasAdditive) {
+				break;
 			}
 		}
-
-		if (anyOpaqueThermal) {
-			collector.submitCustomGeometry(
-				poseStack,
-				RenderTypes.entityCutoutCull(atlas.solidWhiteTextureId()),
-				(pose, vc) -> emitSmokeBatch(pose, vc, clouds, cam, true, true, level)
-			);
-		}
-		if (anyTranslucent) {
+		if (hasTranslucent) {
 			translucentOrder.submitCustomGeometry(
 				poseStack,
-				translucentNoDepthWriteQuads(atlas.solidWhiteTextureId()),
-				(pose, vc) -> emitSmokeBatch(pose, vc, clouds, cam, flirActive, false, level)
+				translucentNoDepthWriteQuads(atlas.smokePuffTextureId()),
+				(pose, vc) -> emitSmokeBillboards(pose, vc, clouds, customBillboards, partialTick, cam, flirActive, level)
 			);
 		}
+		if (hasAdditive) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				additiveEmissiveNoDepthWriteQuads(atlas.smokePuffTextureId()),
+				(pose, vc) -> emitAdditiveBillboards(pose, vc, customBillboards, partialTick, cam, flirActive)
+			);
+		}
+	}
+
+	static RenderPipeline additiveEmissiveNoDepthWritePipeline(OitStage oitStage) {
+		if (oitStage == null) {
+			RenderPipeline cached = additiveEmissiveClassicPipeline;
+			if (cached != null) {
+				return cached;
+			}
+			RenderPipeline created = RenderPipelines.entity(
+				new RenderPipelines.EntityParameters(ADDITIVE_EMISSIVE_NO_DEPTH_WRITE, null)
+			);
+			additiveEmissiveClassicPipeline = created;
+			return created;
+		}
+		synchronized (ADDITIVE_EMISSIVE_OIT_PIPELINES) {
+			return ADDITIVE_EMISSIVE_OIT_PIPELINES.computeIfAbsent(
+				oitStage,
+				stage -> RenderPipelines.entity(new RenderPipelines.EntityParameters(ADDITIVE_EMISSIVE_NO_DEPTH_WRITE, stage))
+			);
+		}
+	}
+
+	static RenderType additiveEmissiveNoDepthWriteQuads(Identifier textureId) {
+		return ADDITIVE_EMISSIVE_NO_DEPTH_WRITE_TYPES.computeIfAbsent(
+			Objects.requireNonNull(textureId, "textureId"),
+			id -> RenderType.create(
+				"sector0_additive_emissive_no_depth_write",
+				RenderSetup.builder(Sector0VfxRenderer::additiveEmissiveNoDepthWritePipeline)
+					.withTexture("Sampler0", id)
+					.useLightmap()
+					.useOverlay()
+					.sortOnUpload()
+					.createRenderSetup()
+			)
+		);
 	}
 
 	static RenderPipeline translucentNoDepthWritePipeline(OitStage oitStage) {
@@ -273,45 +699,665 @@ public final class Sector0VfxRenderer {
 		);
 	}
 
-	private static void emitSmokeBatch(
+	private static void emitTrackMarks(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		List<TrackMark> marks,
+		float partialTick,
+		Vec3 cam,
+		boolean flirActive,
+		ClientLevel level
+	) {
+		Matrix4f mat = pose.pose();
+		Matrix3f normMat = pose.normal();
+		Vector3f norm = new Vector3f();
+		Vector3f vpos = new Vector3f();
+		normMat.transform(norm.set(0.0f, 1.0f, 0.0f)).normalize();
+
+		for (TrackMark tm : marks) {
+			float alpha = tm.currentAlpha(partialTick);
+			if (alpha <= 0.01f) {
+				continue;
+			}
+			float cx = (float) (tm.x() - cam.x);
+			float cy = (float) (tm.y() - cam.y);
+			float cz = (float) (tm.z() - cam.z);
+
+			float fx = (float) Math.sin(tm.yawRad());
+			float fz = (float) Math.cos(tm.yawRad());
+			float rx = -fz;
+			float rz = fx;
+			float hw = tm.widthM() * 0.5f;
+			float hl = tm.lengthM() * 0.5f;
+
+			int rgb = flirActive
+				? (flirHotColor(tm.ageS(), tm.lifetimeS() * 0.45f, 0xFFA2A2A2, 0xFF727272) & 0x00FFFFFF)
+				: tm.tintRgb();
+			int color = withAlpha(rgb, alpha);
+			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, tm.x(), tm.y() + 0.1, tm.z());
+
+			// Strict CCW winding when viewed from +Y so upward normal faces sky at every diagonal angle.
+			emitBillboardVertex(vc, mat, cx - rx * hw - fx * hl, cy, cz - rz * hw - fz * hl, color, 0.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx + rx * hw - fx * hl, cy, cz + rz * hw - fz * hl, color, 1.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx + rx * hw + fx * hl, cy, cz + rz * hw + fz * hl, color, 1.0f, 0.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx - rx * hw + fx * hl, cy, cz - rz * hw + fz * hl, color, 0.0f, 0.0f, light, norm, vpos);
+		}
+	}
+
+	private static void emitBloodDecals(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		List<BloodDecal> decals,
+		float partialTick,
+		Vec3 cam,
+		boolean flirActive,
+		ClientLevel level
+	) {
+		Matrix4f mat = pose.pose();
+		Matrix3f normMat = pose.normal();
+		Vector3f norm = new Vector3f();
+		Vector3f vpos = new Vector3f();
+		normMat.transform(norm.set(0.0f, 1.0f, 0.0f)).normalize();
+
+		for (BloodDecal bd : decals) {
+			float alpha = bd.currentAlpha(partialTick);
+			if (alpha <= 0.01f) {
+				continue;
+			}
+			float cx = (float) (bd.x() - cam.x);
+			float cy = (float) (bd.y() - cam.y);
+			float cz = (float) (bd.z() - cam.z);
+
+			float fx = (float) Math.sin(bd.yawRad());
+			float fz = (float) Math.cos(bd.yawRad());
+			float rx = -fz;
+			float rz = fx;
+			float hx = bd.currentRadiusX(partialTick);
+			float hz = bd.currentRadiusZ(partialTick);
+
+			int rgb = flirActive
+				? (flirHotColor(bd.ageS(), 30.0f, 0xFFDCDCDC, 0xFF989898) & 0x00FFFFFF)
+				: bd.tintRgb();
+			int color = withAlpha(rgb, alpha);
+			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, bd.x(), bd.y() + 0.1, bd.z());
+
+			emitBillboardVertex(vc, mat, cx - rx * hx - fx * hz, cy, cz - rz * hx - fz * hz, color, 0.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx + rx * hx - fx * hz, cy, cz + rz * hx - fz * hz, color, 1.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx + rx * hx + fx * hz, cy, cz + rz * hx + fz * hz, color, 1.0f, 0.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx - rx * hx + fx * hz, cy, cz - rz * hx + fz * hz, color, 0.0f, 0.0f, light, norm, vpos);
+		}
+	}
+
+	private static void emitSmokeBillboards(
 		PoseStack.Pose pose,
 		VertexConsumer vc,
 		List<ActiveSmokeCloud> clouds,
+		List<CustomBillboard> customBillboards,
+		float partialTick,
 		Vec3 cam,
 		boolean flirActive,
-		boolean opaqueThermalOnly,
 		ClientLevel level
 	) {
-		Matrix4f basePose = pose.pose();
-		Matrix3f baseNormal = pose.normal();
-		Quaternionf rot = new Quaternionf();
+		List<SmokeBillboard> sprites = new ArrayList<>(
+			clouds.size() * SMOKE_BILLBOARD_OFFSETS.length + customBillboards.size()
+		);
 		for (ActiveSmokeCloud cloud : clouds) {
-			boolean thermalOpaque = flirActive && cloud.blocksThermal();
-			if (thermalOpaque != opaqueThermalOnly) {
-				continue;
-			}
+			boolean thermalBlocking = flirActive && cloud.blocksThermal();
 			float duration = Math.max(cloud.durationS(), 0.1f);
 			float age = cloud.ageSeconds();
-			float growth = Math.clamp(0.28f + age * 0.85f, 0.28f, 1.0f);
+			float growth = Math.clamp(0.32f + age * 0.92f, 0.32f, 1.05f);
 			float fade = Math.clamp(cloud.remainingS() / (duration * 0.25f), 0.0f, 1.0f);
 			float radius = Math.max(cloud.radiusM(), 0.5f) * growth;
 
 			double[] center = cloud.center();
 			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, center[0], center[1], center[2]);
-			int alpha = thermalOpaque ? 0xFF : Math.clamp(Math.round(fade * 196.0f), 12, 196);
-			int rgb = thermalOpaque ? 0xE2E6EA : (flirActive ? 0xB8BDC2 : 0xC4C9CE);
-			int color = (alpha << 24) | rgb;
+			int baseAlpha = thermalBlocking
+				? Math.clamp(Math.round(fade * 242.0f), 16, 242)
+				: Math.clamp(Math.round(fade * 212.0f), 14, 212);
 
-			float yaw = ((cloud.cloudId() * 37) & 31) * 0.196f + age * 0.12f;
-			rot.identity().rotateY(yaw);
-			for (float[] lobe : SMOKE_LOBE_OFFSETS) {
-				float side = radius * lobe[3];
-				float lx = (float) (center[0] - cam.x) + lobe[0] * radius;
-				float ly = (float) (center[1] - cam.y) + lobe[1] * radius;
-				float lz = (float) (center[2] - cam.z) + lobe[2] * radius;
-				emitOrientedBox(vc, basePose, baseNormal, lx, ly, lz, rot, side, side, side, color, light);
+			float cloudSeedYaw = ((cloud.cloudId() * 37) & 31) * 0.196f;
+			float cosY = (float) Math.cos(cloudSeedYaw);
+			float sinY = (float) Math.sin(cloudSeedYaw);
+
+			for (int i = 0; i < SMOKE_BILLBOARD_OFFSETS.length; i++) {
+				float[] lobe = SMOKE_BILLBOARD_OFFSETS[i];
+				float ox = (lobe[0] * cosY - lobe[2] * sinY) * radius;
+				float oy = lobe[1] * radius;
+				float oz = (lobe[0] * sinY + lobe[2] * cosY) * radius;
+				float lx = (float) (center[0] - cam.x) + ox;
+				float ly = (float) (center[1] - cam.y) + oy;
+				float lz = (float) (center[2] - cam.z) + oz;
+				float halfSize = radius * lobe[3] * 0.80f;
+				float swirl = cloudSeedYaw + i * 0.95f + age * lobe[4];
+				double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+
+				int rgb;
+				int puffAlpha = baseAlpha;
+				if (thermalBlocking) {
+					int lum = Math.clamp(Math.round(0xCE + (0xF0 - 0xCE) * lobe[5]), 0xCC, 0xF2);
+					rgb = (lum << 16) | (lum << 8) | Math.min(255, lum + 2);
+					if (i >= 8) {
+						puffAlpha = Math.clamp(Math.round(baseAlpha * 0.82f), 12, 242);
+					}
+				} else if (flirActive) {
+					int lum = Math.clamp(Math.round(0xA4 + 0x1E * lobe[5]), 0x9C, 0xC6);
+					rgb = (lum << 16) | (lum << 8) | Math.min(255, lum + 4);
+				} else {
+					rgb = shadeRgb(0xFFD2D6DA, 0.92f + 0.08f * lobe[5]) & 0x00FFFFFF;
+				}
+				int color = (puffAlpha << 24) | rgb;
+				sprites.add(new SmokeBillboard(lx, ly, lz, halfSize, swirl, color, light, distSq));
 			}
 		}
+
+		for (CustomBillboard b : customBillboards) {
+			if (b.additive()) {
+				continue;
+			}
+			float age = b.ageS() + partialTick * TICK_DT_S;
+			float t = age / b.lifetimeS();
+			if (t >= 1.0f) {
+				continue;
+			}
+			float fadeIn = smoothstep01(t / 0.12f);
+			float fadeOut = 1.0f - smoothstep01((t - 0.40f) / 0.60f);
+			float alpha = b.maxAlpha() * fadeIn * fadeOut;
+			if (alpha <= 0.01f) {
+				continue;
+			}
+			double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
+			double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
+			double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
+			float lx = (float) (wx - cam.x);
+			float ly = (float) (wy - cam.y);
+			float lz = (float) (wz - cam.z);
+			float ease = 1.0f - (1.0f - t) * (1.0f - t);
+			float halfSize = b.startRadiusM() + (b.endRadiusM() - b.startRadiusM()) * ease;
+			float swirl = InterpolationMath.lerp(b.prevSpinRad(), b.spinRad(), partialTick);
+			int rgb;
+			if (flirActive) {
+				rgb = b.hotThermal()
+					? (flirHotColor(age, b.lifetimeS(), 0xFFEAEAEA, 0xFFA2A2A2) & 0x00FFFFFF)
+					: 0x949494;
+			} else {
+				rgb = lerpRgb(b.startRgb(), b.endRgb(), t);
+			}
+			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, wx, wy, wz);
+			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+			sprites.add(new SmokeBillboard(lx, ly, lz, halfSize, swirl, withAlpha(rgb, alpha), light, distSq));
+		}
+
+		// Sort back-to-front so overlapping billowing clouds, exhaust, wreck plumes, and track dust layer cleanly.
+		sprites.sort(Comparator.comparingDouble(SmokeBillboard::distSq).reversed());
+		emitSortedCameraBillboards(pose, vc, sprites);
+	}
+
+	private static void emitAdditiveBillboards(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		List<CustomBillboard> customBillboards,
+		float partialTick,
+		Vec3 cam,
+		boolean flirActive
+	) {
+		List<SmokeBillboard> sprites = new ArrayList<>(32);
+		for (CustomBillboard b : customBillboards) {
+			if (!b.additive()) {
+				continue;
+			}
+			float age = b.ageS() + partialTick * TICK_DT_S;
+			float t = age / b.lifetimeS();
+			if (t >= 1.0f) {
+				continue;
+			}
+			float fadeIn = smoothstep01(t / 0.14f);
+			float fadeOut = 1.0f - smoothstep01((t - 0.25f) / 0.75f);
+			float alpha = b.maxAlpha() * fadeIn * fadeOut;
+			if (alpha <= 0.01f) {
+				continue;
+			}
+			double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
+			double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
+			double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
+			float lx = (float) (wx - cam.x);
+			float ly = (float) (wy - cam.y);
+			float lz = (float) (wz - cam.z);
+			float ease = 1.0f - (1.0f - t) * (1.0f - t);
+			float halfSize = b.startRadiusM() + (b.endRadiusM() - b.startRadiusM()) * ease;
+			float swirl = InterpolationMath.lerp(b.prevSpinRad(), b.spinRad(), partialTick);
+			int rgb = flirActive ? 0xFFFFFF : lerpRgb(b.startRgb(), b.endRgb(), t);
+			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+			sprites.add(new SmokeBillboard(lx, ly, lz, halfSize, swirl, withAlpha(rgb, alpha), LightCoordsUtil.FULL_BRIGHT, distSq));
+		}
+		if (!sprites.isEmpty()) {
+			emitSortedCameraBillboards(pose, vc, sprites);
+		}
+	}
+
+	private static void emitSortedCameraBillboards(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		List<SmokeBillboard> sprites
+	) {
+		Matrix4f mat = pose.pose();
+		Matrix3f normMat = pose.normal();
+		Vector3f toCam = new Vector3f();
+		Vector3f refUp = new Vector3f();
+		Vector3f right = new Vector3f();
+		Vector3f up = new Vector3f();
+		Vector3f rRot = new Vector3f();
+		Vector3f uRot = new Vector3f();
+		Vector3f norm = new Vector3f();
+		Vector3f vpos = new Vector3f();
+
+		for (SmokeBillboard sb : sprites) {
+			toCam.set(-sb.lx(), -sb.ly(), -sb.lz());
+			if (toCam.lengthSquared() < 1e-6f) {
+				toCam.set(0.0f, 0.0f, 1.0f);
+			} else {
+				toCam.normalize();
+			}
+			if (Math.abs(toCam.y) > 0.95f) {
+				refUp.set(1.0f, 0.0f, 0.0f);
+			} else {
+				refUp.set(0.0f, 1.0f, 0.0f);
+			}
+			refUp.cross(toCam, right).normalize();
+			toCam.cross(right, up).normalize();
+
+			float cs = (float) Math.cos(sb.swirlRad()) * sb.halfSize();
+			float sn = (float) Math.sin(sb.swirlRad()) * sb.halfSize();
+			rRot.set(right.x * cs + up.x * sn, right.y * cs + up.y * sn, right.z * cs + up.z * sn);
+			uRot.set(-right.x * sn + up.x * cs, -right.y * sn + up.y * cs, -right.z * sn + up.z * cs);
+
+			normMat.transform(norm.set(toCam)).normalize();
+			int color = sb.colorArgb();
+			int light = sb.light();
+
+			emitBillboardVertex(vc, mat, sb.lx() - rRot.x - uRot.x, sb.ly() - rRot.y - uRot.y, sb.lz() - rRot.z - uRot.z, color, 0.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, sb.lx() + rRot.x - uRot.x, sb.ly() + rRot.y - uRot.y, sb.lz() + rRot.z - uRot.z, color, 1.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, sb.lx() + rRot.x + uRot.x, sb.ly() + rRot.y + uRot.y, sb.lz() + rRot.z + uRot.z, color, 1.0f, 0.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, sb.lx() - rRot.x + uRot.x, sb.ly() - rRot.y + uRot.y, sb.lz() - rRot.z + uRot.z, color, 0.0f, 0.0f, light, norm, vpos);
+		}
+	}
+
+	private static float smoothstep01(float x) {
+		float t = Math.clamp(x, 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
+	}
+
+	private static int lerpRgb(int c0, int c1, float t) {
+		float cl = Math.clamp(t, 0.0f, 1.0f);
+		int r = Math.round(((c0 >>> 16) & 0xFF) + (((c1 >>> 16) & 0xFF) - ((c0 >>> 16) & 0xFF)) * cl);
+		int g = Math.round(((c0 >>> 8) & 0xFF) + (((c1 >>> 8) & 0xFF) - ((c0 >>> 8) & 0xFF)) * cl);
+		int b = Math.round((c0 & 0xFF) + ((c1 & 0xFF) - (c0 & 0xFF)) * cl);
+		return (Math.clamp(r, 0, 255) << 16) | (Math.clamp(g, 0, 255) << 8) | Math.clamp(b, 0, 255);
+	}
+
+	private static void emitBillboardVertex(
+		VertexConsumer vc,
+		Matrix4f mat,
+		float x, float y, float z,
+		int argb,
+		float u, float v,
+		int light,
+		Vector3f norm,
+		Vector3f vpos
+	) {
+		mat.transformPosition(vpos.set(x, y, z));
+		vc.addVertex(vpos.x, vpos.y, vpos.z, argb, u, v, OverlayTexture.NO_OVERLAY, light, norm.x, norm.y, norm.z);
+	}
+
+	private static void emitMuzzleFlash(
+		Matrix4f mat,
+		VertexConsumer vc,
+		MuzzleFlash f,
+		float partialTick,
+		Vec3 cam
+	) {
+		float age = f.ageS() + partialTick * TICK_DT_S;
+		float t = age / Math.max(f.lifetimeS(), 0.01f);
+		if (t >= 1.0f) {
+			return;
+		}
+		float intensity = Math.clamp(1.0f - t * 0.78f, 0.0f, 1.0f);
+		float scale = 0.80f + 0.38f * (float) Math.sin(t * Math.PI * 0.65);
+
+		float ox = (float) (f.x() - cam.x);
+		float oy = (float) (f.y() - cam.y);
+		float oz = (float) (f.z() - cam.z);
+
+		Vector3f dir = new Vector3f(f.dirX(), f.dirY(), f.dirZ());
+		Vector3f refUp = Math.abs(dir.y) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
+		Vector3f up = right.cross(dir, new Vector3f()).normalize();
+
+		float len = f.lengthM() * scale;
+		float rad = f.radiusM() * scale;
+		int coreColor = withAlpha(0xFFF9CE, intensity * 0.96f);
+		int midColor = withAlpha(0xFF7A16, intensity * 0.84f);
+		int tipColor = withAlpha(0xC82008, 0.0f);
+
+		// 4 crossed double-sided longitudinal flame fins (0, 45, 90, 135 deg).
+		for (int i = 0; i < 4; i++) {
+			double ang = (Math.PI * i) / 4.0;
+			float c = (float) Math.cos(ang);
+			float s = (float) Math.sin(ang);
+			float ax = (right.x * c + up.x * s) * rad;
+			float ay = (right.y * c + up.y * s) * rad;
+			float az = (right.z * c + up.z * s) * rad;
+
+			float mx = ox + dir.x * (len * 0.45f);
+			float my = oy + dir.y * (len * 0.45f);
+			float mz = oz + dir.z * (len * 0.45f);
+			float tx = ox + dir.x * len;
+			float ty = oy + dir.y * len;
+			float tz = oz + dir.z * len;
+
+			// Base-to-mid bright white-yellow -> fiery orange fin.
+			emitDoubleSidedQuad(
+				mat, vc,
+				ox - ax * 0.40f, oy - ay * 0.40f, oz - az * 0.40f, coreColor,
+				ox + ax * 0.40f, oy + ay * 0.40f, oz + az * 0.40f, coreColor,
+				mx + ax, my + ay, mz + az, midColor,
+				mx - ax, my - ay, mz - az, midColor
+			);
+			// Mid-to-tip tapering orange -> crimson fade.
+			emitDoubleSidedQuad(
+				mat, vc,
+				mx - ax, my - ay, mz - az, midColor,
+				mx + ax, my + ay, mz + az, midColor,
+				tx + ax * 0.08f, ty + ay * 0.08f, tz + az * 0.08f, tipColor,
+				tx - ax * 0.08f, ty - ay * 0.08f, tz - az * 0.08f, tipColor
+			);
+		}
+
+		// Inner white-hot forward fireball cone.
+		float coreLen = len * 0.56f;
+		float coreRad = rad * 0.44f;
+		float cx = ox + dir.x * coreLen;
+		float cy = oy + dir.y * coreLen;
+		float cz = oz + dir.z * coreLen;
+		int hotCenter = withAlpha(0xFFFFFF, intensity);
+		int hotRim = withAlpha(0xFFD252, intensity * 0.35f);
+		for (int i = 0; i < CASING_SIDES; i++) {
+			int next = (i + 1) & (CASING_SIDES - 1);
+			float r0x = (right.x * OCT_COS[i] + up.x * OCT_SIN[i]) * coreRad;
+			float r0y = (right.y * OCT_COS[i] + up.y * OCT_SIN[i]) * coreRad;
+			float r0z = (right.z * OCT_COS[i] + up.z * OCT_SIN[i]) * coreRad;
+			float r1x = (right.x * OCT_COS[next] + up.x * OCT_SIN[next]) * coreRad;
+			float r1y = (right.y * OCT_COS[next] + up.y * OCT_SIN[next]) * coreRad;
+			float r1z = (right.z * OCT_COS[next] + up.z * OCT_SIN[next]) * coreRad;
+			emitDoubleSidedQuad(
+				mat, vc,
+				ox + r0x * 0.35f, oy + r0y * 0.35f, oz + r0z * 0.35f, hotCenter,
+				ox + r1x * 0.35f, oy + r1y * 0.35f, oz + r1z * 0.35f, hotCenter,
+				cx + r1x * 0.12f, cy + r1y * 0.12f, cz + r1z * 0.12f, hotRim,
+				cx + r0x * 0.12f, cy + r0y * 0.12f, cz + r0z * 0.12f, hotRim
+			);
+		}
+
+		// 120mm cannon side shockwave pressure petals.
+		if (f.mainCannon()) {
+			float sideR = f.sideFinRadiusM() * scale;
+			float bx = ox + dir.x * 0.35f;
+			float by = oy + dir.y * 0.35f;
+			float bz = oz + dir.z * 0.35f;
+			int petalBase = withAlpha(0xFFE699, intensity * 0.82f);
+			int petalTip = withAlpha(0xFF5A10, 0.0f);
+			for (int sgn = -1; sgn <= 1; sgn += 2) {
+				float sx = bx + right.x * sideR * sgn;
+				float sy = by + right.y * sideR * sgn;
+				float sz = bz + right.z * sideR * sgn;
+				float wx = dir.x * 0.32f;
+				float wy = dir.y * 0.32f;
+				float wz = dir.z * 0.32f;
+				emitDoubleSidedQuad(
+					mat, vc,
+					bx - wx, by - wy, bz - wz, petalBase,
+					bx + wx, by + wy, bz + wz, petalBase,
+					sx + wx * 0.25f, sy + wy * 0.25f, sz + wz * 0.25f, petalTip,
+					sx - wx * 0.25f, sy - wy * 0.25f, sz - wz * 0.25f, petalTip
+				);
+			}
+		}
+	}
+
+	private static void emitShockwaveRing(
+		Matrix4f mat,
+		VertexConsumer vc,
+		ShockwaveRing r,
+		float partialTick,
+		Vec3 cam
+	) {
+		float age = r.ageS() + partialTick * TICK_DT_S;
+		float t = age / Math.max(r.lifetimeS(), 0.01f);
+		if (t >= 1.0f) {
+			return;
+		}
+		float ease = 1.0f - (1.0f - t) * (1.0f - t);
+		float outerR = r.startRadiusM() + (r.endRadiusM() - r.startRadiusM()) * ease;
+		float band = Math.max(0.45f, outerR * 0.24f);
+		float midR = Math.max(0.15f, outerR - band * 0.42f);
+		float innerR = Math.max(0.05f, outerR - band);
+
+		float alpha = Math.clamp((1.0f - t) * (1.0f - t * 0.25f) * 0.72f, 0.0f, 0.72f);
+		int ridgeColor = withAlpha(r.baseRgb(), alpha);
+		int clearColor = r.baseRgb();
+
+		float cx = (float) (r.x() - cam.x);
+		float cy = (float) (r.y() - cam.y);
+		float cz = (float) (r.z() - cam.z);
+
+		for (int i = 0; i < SHOCKWAVE_SIDES; i++) {
+			double a0 = (2.0 * Math.PI * i) / SHOCKWAVE_SIDES;
+			double a1 = (2.0 * Math.PI * (i + 1)) / SHOCKWAVE_SIDES;
+			float c0 = (float) Math.cos(a0), s0 = (float) Math.sin(a0);
+			float c1 = (float) Math.cos(a1), s1 = (float) Math.sin(a1);
+
+			// Inner feathered apron -> bright pressure ridge.
+			emitDoubleSidedQuad(
+				mat, vc,
+				cx + c0 * innerR, cy, cz + s0 * innerR, clearColor,
+				cx + c1 * innerR, cy, cz + s1 * innerR, clearColor,
+				cx + c1 * midR, cy + 0.08f, cz + s1 * midR, ridgeColor,
+				cx + c0 * midR, cy + 0.08f, cz + s0 * midR, ridgeColor
+			);
+			// Bright pressure ridge -> outer feathered shock front.
+			emitDoubleSidedQuad(
+				mat, vc,
+				cx + c0 * midR, cy + 0.08f, cz + s0 * midR, ridgeColor,
+				cx + c1 * midR, cy + 0.08f, cz + s1 * midR, ridgeColor,
+				cx + c1 * outerR, cy, cz + s1 * outerR, clearColor,
+				cx + c0 * outerR, cy, cz + s0 * outerR, clearColor
+			);
+		}
+	}
+
+	private static void emitSparkStreak(
+		Matrix4f mat,
+		VertexConsumer vc,
+		SparkStreak s,
+		float partialTick,
+		Vec3 cam
+	) {
+		float age = s.ageS() + partialTick * TICK_DT_S;
+		float t = age / Math.max(s.lifetimeS(), 0.01f);
+		if (t >= 1.0f) {
+			return;
+		}
+		float vx = s.vx();
+		float vy = s.vy();
+		float vz = s.vz();
+		float speedSq = vx * vx + vy * vy + vz * vz;
+		if (speedSq < 1e-4f) {
+			return;
+		}
+		float speed = (float) Math.sqrt(speedSq);
+		Vector3f dir = new Vector3f(vx / speed, vy / speed, vz / speed);
+		Vector3f refUp = Math.abs(dir.y) > 0.92f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
+		Vector3f up = right.cross(dir, new Vector3f()).normalize();
+
+		float hx = (float) (InterpolationMath.lerp(s.prevX(), s.x(), partialTick) - cam.x);
+		float hy = (float) (InterpolationMath.lerp(s.prevY(), s.y(), partialTick) - cam.y);
+		float hz = (float) (InterpolationMath.lerp(s.prevZ(), s.z(), partialTick) - cam.z);
+		float streakLen = Math.clamp(speed * 0.032f, 0.14f, 0.72f);
+		float tx = hx - dir.x * streakLen;
+		float ty = hy - dir.y * streakLen;
+		float tz = hz - dir.z * streakLen;
+
+		float fade = Math.clamp(1.0f - t * t, 0.0f, 1.0f);
+		int headColor = withAlpha(s.coreRgb(), fade * 0.96f);
+		int tailColor = withAlpha(0xFF4208, 0.0f);
+		float hw = 0.024f * (0.65f + 0.35f * fade);
+
+		emitDoubleSidedQuad(
+			mat, vc,
+			hx - right.x * hw, hy - right.y * hw, hz - right.z * hw, headColor,
+			hx + right.x * hw, hy + right.y * hw, hz + right.z * hw, headColor,
+			tx + right.x * hw * 0.3f, ty + right.y * hw * 0.3f, tz + right.z * hw * 0.3f, tailColor,
+			tx - right.x * hw * 0.3f, ty - right.y * hw * 0.3f, tz - right.z * hw * 0.3f, tailColor
+		);
+		emitDoubleSidedQuad(
+			mat, vc,
+			hx - up.x * hw, hy - up.y * hw, hz - up.z * hw, headColor,
+			hx + up.x * hw, hy + up.y * hw, hz + up.z * hw, headColor,
+			tx + up.x * hw * 0.3f, ty + up.y * hw * 0.3f, tz + up.z * hw * 0.3f, tailColor,
+			tx - up.x * hw * 0.3f, ty - up.y * hw * 0.3f, tz - up.z * hw * 0.3f, tailColor
+		);
+	}
+
+	private static void emitBlowoutJet(
+		Matrix4f mat,
+		VertexConsumer vc,
+		BlowoutJet jet,
+		double frameTimeSec,
+		Vec3 cam
+	) {
+		float ox = (float) (jet.x() - cam.x);
+		float oy = (float) (jet.y() - cam.y);
+		float oz = (float) (jet.z() - cam.z);
+
+		float flicker = 0.90f + 0.14f * (float) Math.sin(frameTimeSec * 28.0 + jet.vehicleId() * 1.7)
+			+ 0.07f * (float) Math.cos(frameTimeSec * 47.0 + jet.vehicleId() * 3.1);
+		float h = jet.heightM() * flicker;
+		float rBase = jet.radiusM() * (0.92f + 0.10f * flicker);
+
+		int baseColor = 0xF2FFF6C0;
+		int midColor = 0xDCFF6B14;
+		int tipColor = 0x00C82008;
+
+		// 6 vertical roaring flame fins around the turret blowout panel axis.
+		for (int i = 0; i < 6; i++) {
+			double ang = (Math.PI * i) / 6.0 + frameTimeSec * 1.8;
+			float fx = (float) Math.cos(ang) * rBase;
+			float fz = (float) Math.sin(ang) * rBase;
+			float midH = h * 0.48f;
+			float swayX = (float) Math.sin(frameTimeSec * 16.0 + i) * 0.18f;
+			float swayZ = (float) Math.cos(frameTimeSec * 14.0 + i) * 0.18f;
+
+			emitDoubleSidedQuad(
+				mat, vc,
+				ox - fx * 0.65f, oy, oz - fz * 0.65f, baseColor,
+				ox + fx * 0.65f, oy, oz + fz * 0.65f, baseColor,
+				ox + fx + swayX * 0.4f, oy + midH, oz + fz + swayZ * 0.4f, midColor,
+				ox - fx + swayX * 0.4f, oy + midH, oz - fz + swayZ * 0.4f, midColor
+			);
+			emitDoubleSidedQuad(
+				mat, vc,
+				ox - fx + swayX * 0.4f, oy + midH, oz - fz + swayZ * 0.4f, midColor,
+				ox + fx + swayX * 0.4f, oy + midH, oz + fz + swayZ * 0.4f, midColor,
+				ox + fx * 0.16f + swayX, oy + h, oz + fz * 0.16f + swayZ, tipColor,
+				ox - fx * 0.16f + swayX, oy + h, oz - fz * 0.16f + swayZ, tipColor
+			);
+		}
+	}
+
+	private static void emitInstantTracer(
+		Matrix4f mat,
+		VertexConsumer vc,
+		InstantTracer t,
+		float partialTick,
+		Vec3 cam
+	) {
+		float age = t.ageS() + partialTick * TICK_DT_S;
+		float frac = age / Math.max(t.lifetimeS(), 0.01f);
+		if (frac >= 1.0f) {
+			return;
+		}
+		float safeCaliber = Float.isFinite(t.caliberMm()) && t.caliberMm() > 0.0f ? t.caliberMm() : 12.7f;
+		boolean cannon = safeCaliber >= 40.0f;
+
+		double ox = t.originX() - cam.x;
+		double oy = t.originY() - cam.y;
+		double oz = t.originZ() - cam.z;
+		double dx = t.endX() - t.originX();
+		double dy = t.endY() - t.originY();
+		double dz = t.endZ() - t.originZ();
+		double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (dist < 0.25) {
+			return;
+		}
+
+		// Sweep head rapidly from muzzle -> impact, then pull tail forward so even 40m shots visually fly across space.
+		float headT;
+		float tailT;
+		if (cannon) {
+			headT = Math.clamp(frac / 0.28f, 0.14f, 1.0f);
+			tailT = Math.clamp((frac - 0.16f) / 0.84f, 0.0f, Math.max(0.0f, headT - 0.10f));
+		} else {
+			headT = Math.clamp(frac / 0.42f, 0.12f, 1.0f);
+			float boltFrac = (float) Math.min(0.45, Math.max(2.6, Math.min(6.5, dist * 0.22)) / dist);
+			tailT = Math.clamp(headT - boltFrac, 0.0f, Math.max(0.0f, headT - 0.06f));
+		}
+
+		float alphaScale = Math.clamp(1.0f - frac * frac * 0.92f, 0.0f, 1.0f);
+		float coreHw;
+		float haloHw;
+		if (safeCaliber >= 90.0f) {
+			coreHw = 0.058f;
+			haloHw = 0.185f;
+		} else if (cannon) {
+			coreHw = 0.042f;
+			haloHw = 0.130f;
+		} else if (safeCaliber >= 10.0f) {
+			coreHw = 0.026f;
+			haloHw = 0.082f;
+		} else {
+			coreHw = 0.021f;
+			haloHw = 0.066f;
+		}
+		Sector0WorldRenderer.emitDualLayerTracer(
+			mat, vc,
+			(float) (ox + dx * tailT), (float) (oy + dy * tailT), (float) (oz + dz * tailT),
+			(float) (ox + dx * headT), (float) (oy + dy * headT), (float) (oz + dz * headT),
+			coreHw, haloHw, safeCaliber, t.shellId(), alphaScale
+		);
+	}
+
+	private static void emitDoubleSidedQuad(
+		Matrix4f mat,
+		VertexConsumer vc,
+		float x0, float y0, float z0, int c0,
+		float x1, float y1, float z1, int c1,
+		float x2, float y2, float z2, int c2,
+		float x3, float y3, float z3, int c3
+	) {
+		vc.addVertex(mat, x0, y0, z0).setColor(c0);
+		vc.addVertex(mat, x1, y1, z1).setColor(c1);
+		vc.addVertex(mat, x2, y2, z2).setColor(c2);
+		vc.addVertex(mat, x3, y3, z3).setColor(c3);
+
+		vc.addVertex(mat, x3, y3, z3).setColor(c3);
+		vc.addVertex(mat, x2, y2, z2).setColor(c2);
+		vc.addVertex(mat, x1, y1, z1).setColor(c1);
+		vc.addVertex(mat, x0, y0, z0).setColor(c0);
+	}
+
+	private static int withAlpha(int rgb, float alpha01) {
+		int a = Math.clamp(Math.round(Math.clamp(alpha01, 0.0f, 1.0f) * 255.0f), 0, 255);
+		return (a << 24) | (rgb & 0x00FFFFFF);
 	}
 
 	private static void emitDecalQuad(
@@ -325,6 +1371,10 @@ public final class Sector0VfxRenderer {
 		Vector3f norm,
 		Vector3f vpos
 	) {
+		if (entry.kind() == DecalKind.TRACK_RUT) {
+			// Track treads are rendered as smooth free-oriented fading TrackMark ribbons, not block-grid squares.
+			return;
+		}
 		int face = entry.face();
 		if (face < 0 || face >= 6) {
 			return;

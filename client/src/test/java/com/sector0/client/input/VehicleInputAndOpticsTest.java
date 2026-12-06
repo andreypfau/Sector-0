@@ -18,6 +18,8 @@ import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.SeatAction;
 import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleInput;
@@ -215,11 +217,11 @@ class VehicleInputAndOpticsTest {
 
 		float[] aim = {0.0f, 65.0f, -100.0f};
 
-		// Outside 12m radius -> no SeatAction emitted.
+		// Outside 3.5m OBB surface reach (z=8.0 is 4.06m from Abrams rear hull z=3.94) -> no SeatAction emitted.
 		controller.tick(
 			InputSnapshot.builder()
 				.localPlayerEntityId(LOCAL_PLAYER_ID)
-				.playerPos(0.0, 64.0, 20.0)
+				.playerPos(0.0, 64.0, 8.0)
 				.enterExitPressed(true)
 				.aimWorld(aim)
 				.build(),
@@ -227,12 +229,38 @@ class VehicleInputAndOpticsTest {
 		);
 		assertTrue(sent.isEmpty());
 		assertTrue(world.localSeat().isEmpty());
+		assertTrue(controller.enterablePrompt().isEmpty());
 
-		// E near Abrams -> driver_main.
+		// Within 3.5m surface reach (z=6.5 -> 2.56m from rear hull) but looking AWAY (+Z) -> no prompt & no enter.
 		controller.tick(
 			InputSnapshot.builder()
 				.localPlayerEntityId(LOCAL_PLAYER_ID)
-				.playerPos(0.0, 64.0, 8.0)
+				.playerPos(0.0, 64.0, 6.5)
+				.lookDir(0.0f, 0.0f, 1.0f)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {0.0f, 65.0f, 100.0f})
+				.build(),
+			1020L
+		);
+		assertTrue(sent.isEmpty());
+		assertTrue(world.localSeat().isEmpty());
+		assertTrue(controller.enterablePrompt().isEmpty());
+
+		// Looking directly at Abrams within 3.5m -> prompt shown, F enters driver_main.
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 6.5)
+				.aimWorld(aim)
+				.build(),
+			1040L
+		);
+		assertEquals("[F] Enter M1A2 SEPv3 Abrams", controller.enterablePrompt().orElseThrow());
+
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 6.5)
 				.enterExitPressed(true)
 				.aimWorld(aim)
 				.build(),
@@ -243,6 +271,7 @@ class VehicleInputAndOpticsTest {
 		assertEquals(VEHICLE_ID, enterDriver.vehicleId());
 		assertEquals("driver_main", enterDriver.seatId());
 		assertEquals("driver_main", world.localSeat().orElseThrow().seatId());
+		world.apply(new SeatOccupancy(VEHICLE_ID, List.of(new SeatOccupantEntry("driver_main", LOCAL_PLAYER_ID))), 1060L);
 
 		// Cycle all 4 seats with ']': driver_main -> rcws_mg -> gunner_override -> commander_sight -> driver_main.
 		String[] expectedCycle = {"rcws_mg", "gunner_override", "commander_sight", "driver_main"};
@@ -252,7 +281,7 @@ class VehicleInputAndOpticsTest {
 			controller.tick(
 				InputSnapshot.builder()
 					.localPlayerEntityId(LOCAL_PLAYER_ID)
-					.playerPos(0.0, 64.0, 8.0)
+					.playerPos(0.0, 64.0, 6.5)
 					.cycleSeatNextPressed(true)
 					.aimWorld(aim)
 					.build(),
@@ -263,6 +292,7 @@ class VehicleInputAndOpticsTest {
 			assertEquals(SeatActionKind.SWITCH_SEAT, switchMsg.kind());
 			assertEquals(expectedSeat, switchMsg.seatId());
 			assertEquals(expectedSeat, world.localSeat().orElseThrow().seatId());
+			world.apply(new SeatOccupancy(VEHICLE_ID, List.of(new SeatOccupantEntry(expectedSeat, LOCAL_PLAYER_ID))), t);
 		}
 
 		// '[' reverses from driver_main -> commander_sight.
@@ -270,7 +300,7 @@ class VehicleInputAndOpticsTest {
 		controller.tick(
 			InputSnapshot.builder()
 				.localPlayerEntityId(LOCAL_PLAYER_ID)
-				.playerPos(0.0, 64.0, 8.0)
+				.playerPos(0.0, 64.0, 6.5)
 				.cycleSeatPrevPressed(true)
 				.aimWorld(aim)
 				.build(),
@@ -281,12 +311,12 @@ class VehicleInputAndOpticsTest {
 		assertEquals(SeatActionKind.SWITCH_SEAT, prevMsg.kind());
 		assertEquals("commander_sight", prevMsg.seatId());
 
-		// Exit and verify Shift+E directly targets rcws_mg.
+		// Exit and verify Shift+F directly targets rcws_mg.
 		sent.clear();
 		controller.tick(
 			InputSnapshot.builder()
 				.localPlayerEntityId(LOCAL_PLAYER_ID)
-				.playerPos(0.0, 64.0, 8.0)
+				.playerPos(0.0, 64.0, 6.5)
 				.enterExitPressed(true)
 				.aimWorld(aim)
 				.build(),
@@ -294,12 +324,13 @@ class VehicleInputAndOpticsTest {
 		);
 		t += 50L;
 		assertTrue(world.localSeat().isEmpty());
+		world.apply(new SeatOccupancy(VEHICLE_ID, List.of()), t);
 
 		sent.clear();
 		controller.tick(
 			InputSnapshot.builder()
 				.localPlayerEntityId(LOCAL_PLAYER_ID)
-				.playerPos(0.0, 64.0, 8.0)
+				.playerPos(0.0, 64.0, 6.5)
 				.shiftHeld(true)
 				.enterExitPressed(true)
 				.aimWorld(aim)
@@ -311,6 +342,10 @@ class VehicleInputAndOpticsTest {
 		assertEquals(VEHICLE_ID, enterRcws.vehicleId());
 		assertEquals("rcws_mg", enterRcws.seatId());
 		assertEquals("rcws_mg", world.localSeat().orElseThrow().seatId());
+		assertTrue(controller.isSeatConfirmationPending(),
+			"must keep seatConfirmationPending true until SeatOccupancy confirms so client does not pre-teleport into hull");
+		world.apply(new SeatOccupancy(VEHICLE_ID, List.of(new SeatOccupantEntry("rcws_mg", LOCAL_PLAYER_ID))), t + 50L);
+		assertFalse(controller.isSeatConfirmationPending());
 	}
 
 	@Test
@@ -534,6 +569,254 @@ class VehicleInputAndOpticsTest {
 		VehicleInput next = assertInstanceOf(VehicleInput.class, sent.getLast());
 		assertEquals(2, next.selectedAmmoSlot());
 		assertFalse(next.stabilizerOn());
+	}
+
+	@Test
+	void emitsEveryTickWithout49msSkipAndSupportsFreeLookAndThirdPersonScrollZoom() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(spawnAbrams(VEHICLE_ID, 0.0, 64.0, 0.0), 100L);
+		world.setLocalSeat(VEHICLE_ID, "driver_main");
+
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		// 49 ms tick cadence must NEVER skip a tick (fixes 10 Hz turret stutter).
+		float[] lockedAim = {15.0f, 66.0f, -180.0f};
+		controller.tick(InputSnapshot.builder().localPlayerEntityId(LOCAL_PLAYER_ID).aimWorld(lockedAim).build(), 1000L);
+		controller.tick(InputSnapshot.builder().localPlayerEntityId(LOCAL_PLAYER_ID).aimWorld(lockedAim).build(), 1049L);
+		controller.tick(InputSnapshot.builder().localPlayerEntityId(LOCAL_PLAYER_ID).aimWorld(lockedAim).build(), 1098L);
+		controller.tick(InputSnapshot.builder().localPlayerEntityId(LOCAL_PLAYER_ID).aimWorld(lockedAim).build(), 1147L);
+		assertEquals(4, sent.size());
+
+		// Free-Look (Alt) keeps aimWorld locked on previous target even while camera looks 180 deg behind.
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.freeLookHeld(true)
+				.aimWorld(new float[] {-50.0f, 70.0f, 250.0f})
+				.scrollZoomDelta(1)
+				.build(),
+			1196L
+		);
+		assertTrue(optics.isFreeLookActive());
+		assertTrue(optics.thirdPersonOrbitDistM() < OpticsState.DEFAULT_THIRD_PERSON_DIST_M);
+		VehicleInput freeLookMsg = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertEquals(lockedAim[0], freeLookMsg.aimWorld()[0], 1e-6f);
+		assertEquals(lockedAim[2], freeLookMsg.aimWorld()[2], 1e-6f);
+
+		// Scroll zoom bounds clamp cleanly to [4.8, 12.5] m.
+		for (int i = 0; i < 20; i++) {
+			optics.adjustThirdPersonZoom(1);
+		}
+		assertEquals(OpticsState.MIN_THIRD_PERSON_DIST_M, optics.thirdPersonOrbitDistM(), 1e-5f);
+		for (int i = 0; i < 30; i++) {
+			optics.adjustThirdPersonZoom(-1);
+		}
+		assertEquals(OpticsState.MAX_THIRD_PERSON_DIST_M, optics.thirdPersonOrbitDistM(), 1e-5f);
+
+		// isLocalGunnerFirstPerson tracks gunner_primary on local vehicle only.
+		assertFalse(optics.isLocalGunnerFirstPerson(VEHICLE_ID));
+		optics.setFirstPersonOptics(true);
+		assertTrue(optics.isLocalGunnerFirstPerson(VEHICLE_ID));
+		assertFalse(optics.isLocalGunnerFirstPerson(VEHICLE_ID + 1));
+	}
+
+	@Test
+	void rollsBackRejectedOrUnconfirmedSeatEntryAndPicksFreeSeatInMultiCrew() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(spawnAbrams(VEHICLE_ID, 0.0, 64.0, 0.0), 100L);
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		float[] aim = {0.0f, 65.0f, -100.0f};
+
+		// 1. Server silently ignores ENTER -> rolls back localSeat + optics after SEAT_CONFIRM_TIMEOUT_MS.
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 6.5)
+				.enterExitPressed(true)
+				.aimWorld(aim)
+				.build(),
+			1000L
+		);
+		assertTrue(world.localSeat().isPresent());
+		optics.setFirstPersonOptics(true);
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 6.5)
+				.aimWorld(aim)
+				.build(),
+			1000L + VehicleInputController.SEAT_CONFIRM_TIMEOUT_MS + 10L
+		);
+		assertTrue(world.localSeat().isEmpty());
+		assertFalse(optics.firstPersonOptics());
+
+		// 2. Another player (202) occupies driver_main -> pressing F picks first free seat (rcws_mg).
+		world.apply(new SeatOccupancy(VEHICLE_ID, List.of(new SeatOccupantEntry("driver_main", 202))), 2000L);
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 6.5)
+				.enterExitPressed(true)
+				.aimWorld(aim)
+				.build(),
+			2050L
+		);
+		SeatAction secondCrewEnter = assertInstanceOf(SeatAction.class, sent.getFirst());
+		assertEquals("rcws_mg", secondCrewEnter.seatId());
+
+		// 3. Authoritative SeatOccupancy without local player immediately clears localSeat and optics.
+		optics.setFirstPersonOptics(true);
+		world.apply(new SeatOccupancy(VEHICLE_ID, List.of(new SeatOccupantEntry("driver_main", 202))), 2100L);
+		assertTrue(world.localSeat().isEmpty());
+		assertFalse(optics.firstPersonOptics());
+	}
+
+	@Test
+	void blocksUltraCloseBlindBackTurnedBoardingAndKiaBoardingPrompt() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(spawnAbrams(VEHICLE_ID, 0.0, 64.0, 0.0), 100L);
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		// Abrams rear hull is at z = +3.9375 m. Stand 0.5 m behind hull (z = 4.44 m) facing 180 deg away (+Z).
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 4.44)
+				.lookDir(0.0f, 0.0f, 1.0f)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {0.0f, 65.6f, 100.0f})
+				.build(),
+			1000L
+		);
+		assertTrue(controller.enterablePrompt().isEmpty(), "facing 180 deg away at 0.5m must NOT show boarding prompt");
+		assertTrue(sent.isEmpty(), "facing 180 deg away at 0.5m must NOT send SeatAction ENTER");
+		assertTrue(world.localSeat().isEmpty());
+
+		// Also verify at 0.3 m from side flank (x = 2.10 m, flank at x = 1.80 m) facing away (+X).
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(2.10, 64.0, 0.0)
+				.lookDir(1.0f, 0.0f, 0.0f)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {100.0f, 65.6f, 0.0f})
+				.build(),
+			1050L
+		);
+		assertTrue(controller.enterablePrompt().isEmpty());
+		assertTrue(sent.isEmpty());
+
+		// Turning to face the hull at 0.5 m shows prompt cleanly.
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 4.44)
+				.lookDir(0.0f, 0.0f, -1.0f)
+				.aimWorld(new float[] {0.0f, 65.6f, -100.0f})
+				.build(),
+			1100L
+		);
+		assertTrue(controller.enterablePrompt().isPresent(), "facing hull at 0.5m should show boarding prompt");
+
+		// KIA (DEAD) player facing hull directly within reach gets NO prompt and CANNOT send Enter.
+		world.apply(medicalState(LOCAL_PLAYER_ID, LifeStateKind.DEAD), 1150L);
+		assertTrue(controller.enterablePrompt().isEmpty(), "DEAD player must immediately lose boarding prompt");
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 4.44)
+				.lookDir(0.0f, 0.0f, -1.0f)
+				.explicitLookTargetVehicleId(VEHICLE_ID)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {0.0f, 65.6f, -100.0f})
+				.build(),
+			1200L
+		);
+		assertTrue(controller.enterablePrompt().isEmpty(), "DEAD player must never show boarding prompt");
+		assertTrue(sent.isEmpty(), "DEAD player must never send SeatAction ENTER");
+		assertTrue(world.localSeat().isEmpty());
+
+		// DOWNED player also cannot board or see prompt.
+		world.apply(medicalState(LOCAL_PLAYER_ID, LifeStateKind.DOWNED), 1250L);
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 4.44)
+				.lookDir(0.0f, 0.0f, -1.0f)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {0.0f, 65.6f, -100.0f})
+				.build(),
+			1300L
+		);
+		assertTrue(controller.enterablePrompt().isEmpty());
+		assertTrue(sent.isEmpty());
+	}
+
+	@Test
+	void clampsAndResetsGunnerLeadDegrees() {
+		OpticsState optics = new OpticsState();
+		assertEquals(0.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(0.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		optics.setFirstPersonOptics(true);
+		optics.setGunnerLeadDeg(45.0f, -30.0f);
+		assertEquals(18.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(-12.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		optics.setGunnerLeadDeg(-120.0f, 99.0f);
+		assertEquals(-18.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(12.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		optics.setGunnerLeadDeg(Float.NaN, Float.POSITIVE_INFINITY);
+		assertEquals(0.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(0.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		// Leaving 1st-person optics resets lead to zero immediately.
+		optics.setGunnerLeadDeg(9.5f, -4.25f);
+		assertEquals(9.5f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(-4.25f, optics.gunnerLeadPitchDeg(), 1e-6f);
+		optics.setFirstPersonOptics(false);
+		assertEquals(0.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(0.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		// resetAll() also clears lead.
+		optics.setFirstPersonOptics(true);
+		optics.setGunnerLeadDeg(-11.0f, 6.0f);
+		optics.resetAll();
+		assertEquals(0.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(0.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+	}
+
+	@Test
+	void scalesScopeSensitivityDownAcross1x3x10xAndHandlesNonFiniteZoom() {
+		double s1x = OpticsState.scopeSensitivityMultiplier(1.0f);
+		double s3x = OpticsState.scopeSensitivityMultiplier(3.0f);
+		double s10x = OpticsState.scopeSensitivityMultiplier(10.0f);
+
+		assertTrue(s1x > 0.40 && s1x <= 0.55, "1x gunner scope must noticeably damp raw mouse speed, got " + s1x);
+		assertTrue(s3x > 0.13 && s3x < 0.22, "3x scope must slow down further, got " + s3x);
+		assertTrue(s10x > 0.04 && s10x < 0.08, "10x scope must allow fine long-range aiming, got " + s10x);
+		assertTrue(s1x > s3x && s3x > s10x, "sensitivity must decrease monotonically with magnification");
+
+		// Edge / non-finite values fall back safely to 1x damping without NaN/Inf.
+		assertEquals(s1x, OpticsState.scopeSensitivityMultiplier(0.0f), 1e-9);
+		assertEquals(s1x, OpticsState.scopeSensitivityMultiplier(-5.0f), 1e-9);
+		assertEquals(s1x, OpticsState.scopeSensitivityMultiplier(Float.NaN), 1e-9);
 	}
 
 	private static void assertOpticsAndSeatCleared(ClientWorldState world, OpticsState optics, OpticDef optic) {

@@ -1,11 +1,19 @@
 package com.sector0.client.state;
 
+import com.sector0.client.protocol.Sector0Limits;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
@@ -18,12 +26,14 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -78,6 +88,11 @@ public final class ClientWorldState {
 		private final int ownerVehicleId;
 		private final String shellId;
 		private final float caliberMm;
+		private final double originX;
+		private final double originY;
+		private final double originZ;
+		private final long spawnTimeNs;
+		private final float dragCoeff;
 		private double prevX;
 		private double prevY;
 		private double prevZ;
@@ -89,13 +104,18 @@ public final class ClientWorldState {
 		private float vz;
 		private float ageSeconds;
 
-		ActiveProjectile(ProjectileSpawn spawn) {
+		ActiveProjectile(ProjectileSpawn spawn, long spawnTimeNs) {
 			this.projectileId = spawn.projectileId();
 			this.ownerVehicleId = spawn.ownerVehicleId();
 			this.shellId = spawn.shellId();
 			this.caliberMm = spawn.caliberMm();
 			double[] origin = spawn.origin();
 			float[] vel = spawn.velocity();
+			this.originX = origin[0];
+			this.originY = origin[1];
+			this.originZ = origin[2];
+			this.spawnTimeNs = spawnTimeNs;
+			this.dragCoeff = spawn.caliberMm() >= 40.0f ? 0.00018f : 0.00045f;
 			this.prevX = origin[0];
 			this.prevY = origin[1];
 			this.prevZ = origin[2];
@@ -115,6 +135,13 @@ public final class ClientWorldState {
 			y += vy * (double) dt;
 			z += vz * (double) dt;
 			vy -= GRAVITY_MPS2 * dt;
+			float speed = (float) Math.sqrt(vx * vx + vy * vy + vz * vz);
+			if (speed > 1e-3f && dragCoeff > 0.0f) {
+				float dragFactor = Math.clamp(1.0f - dragCoeff * speed * dt, 0.5f, 1.0f);
+				vx *= dragFactor;
+				vy *= dragFactor;
+				vz *= dragFactor;
+			}
 			ageSeconds += dt;
 		}
 
@@ -132,6 +159,33 @@ public final class ClientWorldState {
 
 		public float caliberMm() {
 			return caliberMm;
+		}
+
+		public double originX() {
+			return originX;
+		}
+
+		public double originY() {
+			return originY;
+		}
+
+		public double originZ() {
+			return originZ;
+		}
+
+		public long spawnTimeNs() {
+			return spawnTimeNs;
+		}
+
+		public float dragCoeff() {
+			return dragCoeff;
+		}
+
+		public double distanceTraveledM() {
+			double dx = x - originX;
+			double dy = y - originY;
+			double dz = z - originZ;
+			return Math.sqrt(dx * dx + dy * dy + dz * dz);
 		}
 
 		public double prevX() {
@@ -250,26 +304,99 @@ public final class ClientWorldState {
 		}
 	}
 
+	public static final class RagdollNpcClientState {
+		private final int npcId;
+		private RagdollNpcEntry prevEntry;
+		private RagdollNpcEntry currEntry;
+		private long prevTimeMs;
+		private long currTimeMs;
+		private long prevTimeNs;
+		private long currTimeNs;
+
+		RagdollNpcClientState(RagdollNpcEntry initial, long nowMs, long nowNs) {
+			this.npcId = initial.npcId();
+			this.prevEntry = initial;
+			this.currEntry = initial;
+			this.prevTimeMs = nowMs;
+			this.currTimeMs = nowMs;
+			this.prevTimeNs = nowNs;
+			this.currTimeNs = nowNs;
+		}
+
+		void apply(RagdollNpcEntry next, long nowMs, long nowNs) {
+			this.prevEntry = this.currEntry;
+			this.currEntry = next;
+			this.prevTimeMs = this.currTimeMs;
+			this.currTimeMs = nowMs;
+			this.prevTimeNs = this.currTimeNs;
+			this.currTimeNs = nowNs;
+		}
+
+		public int npcId() { return npcId; }
+		public RagdollNpcEntry prevEntry() { return prevEntry; }
+		public RagdollNpcEntry currEntry() { return currEntry; }
+		public long prevTimeMs() { return prevTimeMs; }
+		public long currTimeMs() { return currTimeMs; }
+		public long prevTimeNs() { return prevTimeNs; }
+		public long currTimeNs() { return currTimeNs; }
+		public double[] pos() { return currEntry.pos(); }
+		public float[] vel() { return currEntry.vel(); }
+		public float yawRad() { return currEntry.yawRad(); }
+		public NpcPosture posture() { return currEntry.posture(); }
+		public float leanDirRad() { return currEntry.leanDirRad(); }
+		public float animProgress() { return currEntry.animProgress(); }
+		public int destroyedZonesMask() { return currEntry.destroyedZonesMask(); }
+		public float[] impulse() { return currEntry.impulse(); }
+		public int eventSeq() { return currEntry.eventSeq(); }
+	}
+
 	private final Map<Integer, VehicleClientEntity> vehicles = new LinkedHashMap<>();
+	private final Map<Integer, RagdollNpcClientState> ragdollNpcs = new LinkedHashMap<>();
+	private final Map<Integer, Map<String, Integer>> seatOccupantsByVehicle = new LinkedHashMap<>();
 	private final Map<Integer, ActiveProjectile> projectiles = new LinkedHashMap<>();
 	private final Map<Integer, ActiveSmokeCloud> smokeClouds = new LinkedHashMap<>();
 	private final ArrayDeque<BlockDecalEntry> decals = new ArrayDeque<>();
 	private final Map<Integer, MedicalState> medicalByEntity = new HashMap<>();
+	private final Set<Integer> deadEntitiesWithCorpse = new HashSet<>();
 	private final ArrayDeque<CorpseRagdoll> pendingRagdolls = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileImpact> pendingImpactEvents = new ArrayDeque<>();
 	private final List<Runnable> clearListeners = new ArrayList<>();
 	private final List<Consumer<ServerMessage>> applyListeners = new ArrayList<>();
 
+	private int localPlayerEntityId = Integer.MIN_VALUE;
 	private SeatBinding localSeat;
 	private ActiveXRayHit activeXRay;
 
+	public void setLocalPlayerEntityId(int localPlayerEntityId) {
+		this.localPlayerEntityId = localPlayerEntityId;
+		if (localPlayerEntityId != Integer.MIN_VALUE && localSeat == null) {
+			for (Map.Entry<Integer, Map<String, Integer>> vehEntry : seatOccupantsByVehicle.entrySet()) {
+				for (Map.Entry<String, Integer> seatEntry : vehEntry.getValue().entrySet()) {
+					if (seatEntry.getValue() == localPlayerEntityId) {
+						this.localSeat = new SeatBinding(vehEntry.getKey(), seatEntry.getKey());
+						return;
+					}
+				}
+			}
+		}
+	}
+
+	public int localPlayerEntityId() {
+		return localPlayerEntityId;
+	}
+
 	public void apply(ServerMessage msg, long nowMs) {
+		apply(msg, nowMs, nowMs * 1_000_000L);
+	}
+
+	public void apply(ServerMessage msg, long nowMs, long nowNs) {
 		Objects.requireNonNull(msg, "msg");
 		switch (msg) {
-			case VehicleSpawn m -> vehicles.put(m.vehicleId(), new VehicleClientEntity(m, nowMs));
+			case VehicleSpawn m -> vehicles.put(m.vehicleId(), new VehicleClientEntity(m, nowMs, nowNs));
 			case VehicleDespawn m -> {
 				vehicles.remove(m.vehicleId());
+				seatOccupantsByVehicle.remove(m.vehicleId());
 				if (localSeat != null && localSeat.vehicleId() == m.vehicleId()) {
 					localSeat = null;
 				}
@@ -277,12 +404,16 @@ public final class ClientWorldState {
 			case VehicleState m -> {
 				VehicleClientEntity entity = vehicles.get(m.vehicleId());
 				if (entity != null) {
-					entity.applyState(m, nowMs);
+					entity.applyState(m, nowMs, nowNs);
 				}
 			}
 			case ProjectileSpawn m -> {
-				putBounded(projectiles, m.projectileId(), new ActiveProjectile(m), MAX_PROJECTILES);
+				putBounded(projectiles, m.projectileId(), new ActiveProjectile(m, nowNs), MAX_PROJECTILES);
 				pushBounded(pendingShotEvents, m, MAX_PENDING_EVENTS);
+				VehicleClientEntity owner = vehicles.get(m.ownerVehicleId());
+				if (owner != null) {
+					owner.triggerCannonRecoil(m.caliberMm(), nowNs);
+				}
 			}
 			case ProjectileImpact m -> {
 				projectiles.remove(m.projectileId());
@@ -305,12 +436,78 @@ public final class ClientWorldState {
 					pushBounded(decals, entry, MAX_DECALS);
 				}
 			}
-			case MedicalState m -> medicalByEntity.put(m.entityId(), m);
-			case CorpseRagdoll m -> pushBounded(pendingRagdolls, m, MAX_PENDING_EVENTS);
+			case MedicalState m -> {
+				medicalByEntity.put(m.entityId(), m);
+				if (m.lifeState() == LifeStateKind.DEAD) {
+					deadEntitiesWithCorpse.add(m.entityId());
+				} else {
+					deadEntitiesWithCorpse.remove(m.entityId());
+				}
+			}
+			case CorpseRagdoll m -> {
+				deadEntitiesWithCorpse.add(m.entityId());
+				pushBounded(pendingRagdolls, m, MAX_PENDING_EVENTS);
+			}
+			case SeatOccupancy m -> applySeatOccupancy(m);
+			case RagdollNpcBatch m -> {
+				for (RagdollNpcEntry entry : m.npcs()) {
+					RagdollNpcClientState existing = ragdollNpcs.get(entry.npcId());
+					if (existing != null) {
+						existing.apply(entry, nowMs, nowNs);
+					} else {
+						putBounded(
+							ragdollNpcs,
+							entry.npcId(),
+							new RagdollNpcClientState(entry, nowMs, nowNs),
+							Sector0Limits.MAX_RAGDOLL_NPCS
+						);
+					}
+				}
+			}
+			case RagdollNpcDespawn m -> ragdollNpcs.remove(m.npcId());
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);
 		}
+	}
+
+	private void applySeatOccupancy(SeatOccupancy msg) {
+		Map<String, Integer> map = new LinkedHashMap<>();
+		String localSeatIdInMsg = null;
+		for (SeatOccupantEntry entry : msg.occupants()) {
+			map.put(entry.seatId(), entry.playerEntityId());
+			if (localPlayerEntityId != Integer.MIN_VALUE && entry.playerEntityId() == localPlayerEntityId) {
+				localSeatIdInMsg = entry.seatId();
+			}
+		}
+		if (map.isEmpty()) {
+			seatOccupantsByVehicle.remove(msg.vehicleId());
+		} else {
+			seatOccupantsByVehicle.put(msg.vehicleId(), Collections.unmodifiableMap(map));
+		}
+		if (localPlayerEntityId != Integer.MIN_VALUE) {
+			if (localSeatIdInMsg != null) {
+				localSeat = new SeatBinding(msg.vehicleId(), localSeatIdInMsg);
+			} else if (localSeat != null && localSeat.vehicleId() == msg.vehicleId()) {
+				localSeat = null;
+			}
+		}
+	}
+
+	public Map<String, Integer> seatOccupants(int vehicleId) {
+		return seatOccupantsByVehicle.getOrDefault(vehicleId, Map.of());
+	}
+
+	public boolean isPlayerSeated(int entityId) {
+		if (localPlayerEntityId != Integer.MIN_VALUE && entityId == localPlayerEntityId && localSeat != null) {
+			return true;
+		}
+		for (Map<String, Integer> map : seatOccupantsByVehicle.values()) {
+			if (map.containsValue(entityId)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	public void tick(float dtSeconds) {
@@ -352,10 +549,13 @@ public final class ClientWorldState {
 
 	public void clear() {
 		vehicles.clear();
+		ragdollNpcs.clear();
+		seatOccupantsByVehicle.clear();
 		projectiles.clear();
 		smokeClouds.clear();
 		decals.clear();
 		medicalByEntity.clear();
+		deadEntitiesWithCorpse.clear();
 		pendingRagdolls.clear();
 		pendingShotEvents.clear();
 		pendingImpactEvents.clear();
@@ -382,6 +582,18 @@ public final class ClientWorldState {
 		return Collections.unmodifiableCollection(vehicles.values());
 	}
 
+	public Optional<RagdollNpcClientState> ragdollNpc(int npcId) {
+		return Optional.ofNullable(ragdollNpcs.get(npcId));
+	}
+
+	public Collection<RagdollNpcClientState> ragdollNpcs() {
+		return Collections.unmodifiableCollection(ragdollNpcs.values());
+	}
+
+	public Map<Integer, RagdollNpcClientState> ragdollNpcMap() {
+		return Collections.unmodifiableMap(ragdollNpcs);
+	}
+
 	public Optional<SeatBinding> localSeat() {
 		return Optional.ofNullable(localSeat);
 	}
@@ -396,6 +608,14 @@ public final class ClientWorldState {
 
 	public Optional<MedicalState> localMedical(int localPlayerEntityId) {
 		return Optional.ofNullable(medicalByEntity.get(localPlayerEntityId));
+	}
+
+	public boolean isEntityDead(int entityId) {
+		MedicalState med = medicalByEntity.get(entityId);
+		if (med != null) {
+			return med.lifeState() == LifeStateKind.DEAD;
+		}
+		return deadEntitiesWithCorpse.contains(entityId);
 	}
 
 	public Optional<ActiveXRayHit> activeXRay() {

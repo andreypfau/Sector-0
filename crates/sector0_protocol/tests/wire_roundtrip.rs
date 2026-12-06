@@ -1,6 +1,6 @@
 use sector0_protocol::limits::{
-    MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS, MAX_STR_LEN,
-    MAX_WHEELS_PER_SIDE,
+    MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_RAGDOLL_NPCS, MAX_SEAT_OCCUPANTS,
+    MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS, MAX_STR_LEN, MAX_WHEELS_PER_SIDE,
 };
 use sector0_protocol::messages::*;
 use sector0_protocol::{
@@ -282,6 +282,65 @@ fn roundtrips_every_server_message_variant() {
             destroyed_zone: Some(BodyZone::Head),
             spawn_blood_pool: true,
         }),
+        ServerMessage::SeatOccupancy(SeatOccupancyMsg {
+            vehicle_id: 7,
+            occupants: vec![
+                SeatOccupantEntry {
+                    seat_id: "driver_main".into(),
+                    player_entity_id: 101,
+                },
+                SeatOccupantEntry {
+                    seat_id: "rcws_mg".into(),
+                    player_entity_id: 202,
+                },
+            ],
+        }),
+        ServerMessage::SeatOccupancy(SeatOccupancyMsg {
+            vehicle_id: 9,
+            occupants: Vec::new(),
+        }),
+        ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+            npcs: vec![
+                RagdollNpcEntry {
+                    npc_id: 1,
+                    pos: [0.0, -60.0, -5.0],
+                    vel: [0.0, 0.0, 0.0],
+                    yaw_rad: 0.0,
+                    posture: NpcPosture::Standing,
+                    lean_dir_rad: 0.0,
+                    anim_progress: 0.0,
+                    destroyed_zones_mask: 0,
+                    impulse: [0.0, 0.0, 0.0],
+                    event_seq: 0,
+                },
+                RagdollNpcEntry {
+                    npc_id: 2,
+                    pos: [4.5, -60.0, -10.0],
+                    vel: [1.5, 0.0, -2.5],
+                    yaw_rad: 0.5,
+                    posture: NpcPosture::Leaning,
+                    lean_dir_rad: std::f32::consts::PI,
+                    anim_progress: 0.625,
+                    destroyed_zones_mask: 0,
+                    impulse: [0.0, 0.0, -2.0],
+                    event_seq: 1,
+                },
+                RagdollNpcEntry {
+                    npc_id: 3,
+                    pos: [-5.5, -60.0, -22.0],
+                    vel: [0.0, 2.5, -9.5],
+                    yaw_rad: 0.0,
+                    posture: NpcPosture::DeadTornOpen,
+                    lean_dir_rad: std::f32::consts::PI,
+                    anim_progress: 1.0,
+                    destroyed_zones_mask: (1 << 1) | (1 << 2) | (1 << 3),
+                    impulse: [0.0, 2.5, -9.5],
+                    event_seq: 4,
+                },
+            ],
+        }),
+        ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg { npcs: Vec::new() }),
+        ServerMessage::RagdollNpcDespawn(42),
     ];
 
     for msg in cases {
@@ -319,6 +378,198 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     // Server VehicleDespawn(0x11223344): version=1, discriminant=0x02, vehicle_id=0x11223344
     let despawn = encode_server(&ServerMessage::VehicleDespawn(0x1122_3344)).unwrap();
     assert_eq!(despawn, [0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44]);
+
+    // Server SeatOccupancy(0x0C): version=1, disc=0x0C, vehicle_id=7, count=1, str="ab", entity_id=0x0000002A
+    let occ = encode_server(&ServerMessage::SeatOccupancy(SeatOccupancyMsg {
+        vehicle_id: 7,
+        occupants: vec![SeatOccupantEntry {
+            seat_id: "ab".into(),
+            player_entity_id: 42,
+        }],
+    }))
+    .unwrap();
+    assert_eq!(
+        occ,
+        [
+            0x00, 0x01, // PROTOCOL_VERSION = 1
+            0x0C, // SeatOccupancy discriminant
+            0x00, 0x00, 0x00, 0x07, // vehicle_id = 7
+            0x00, 0x01, // count = 1
+            0x00, 0x02, b'a', b'b', // seat_id = "ab"
+            0x00, 0x00, 0x00, 0x2A, // player_entity_id = 42
+        ]
+    );
+
+    // Server RagdollNpcDespawn(0x01020304): version=1, disc=0x0E, npc_id=0x01020304
+    let npc_despawn = encode_server(&ServerMessage::RagdollNpcDespawn(0x0102_0304)).unwrap();
+    assert_eq!(npc_despawn, [0x00, 0x01, 0x0E, 0x01, 0x02, 0x03, 0x04]);
+
+    // Server RagdollNpcBatch(0x0D): version=1, disc=0x0D, u8 count=1, exact 68-byte BE entry
+    let npc_batch = encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+        npcs: vec![RagdollNpcEntry {
+            npc_id: 5,
+            pos: [1.0, -60.0, -5.0],
+            vel: [0.5, 0.0, -2.0],
+            yaw_rad: 0.0,
+            posture: NpcPosture::DeadTornOpen,
+            lean_dir_rad: 1.0,
+            anim_progress: 0.75,
+            destroyed_zones_mask: 0x06,
+            impulse: [0.0, 2.0, -8.0],
+            event_seq: 0x0012,
+        }],
+    }))
+    .unwrap();
+    let mut expected_npc = vec![0x00, 0x01, 0x0D, 0x01];
+    expected_npc.extend_from_slice(&5_u32.to_be_bytes());
+    for v in [1.0_f64, -60.0, -5.0] {
+        expected_npc.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [0.5_f32, 0.0, -2.0] {
+        expected_npc.extend_from_slice(&v.to_be_bytes());
+    }
+    expected_npc.extend_from_slice(&0.0_f32.to_be_bytes());
+    expected_npc.push(6); // DeadTornOpen
+    expected_npc.extend_from_slice(&1.0_f32.to_be_bytes());
+    expected_npc.extend_from_slice(&0.75_f32.to_be_bytes());
+    expected_npc.push(0x06);
+    for v in [0.0_f32, 2.0, -8.0] {
+        expected_npc.extend_from_slice(&v.to_be_bytes());
+    }
+    expected_npc.extend_from_slice(&0x0012_u16.to_be_bytes());
+    assert_eq!(npc_batch.len(), 72);
+    assert_eq!(npc_batch, expected_npc);
+}
+
+#[test]
+fn validates_ragdoll_npc_batch_limits_tags_and_floats() {
+    let valid_entry = RagdollNpcEntry {
+        npc_id: 7,
+        pos: [0.0, -60.0, -5.0],
+        vel: [0.0, 0.0, 0.0],
+        yaw_rad: 0.0,
+        posture: NpcPosture::KnockedDown,
+        lean_dir_rad: 0.5,
+        anim_progress: 0.5,
+        destroyed_zones_mask: 0x01,
+        impulse: [1.0, 2.0, -3.0],
+        event_seq: 3,
+    };
+
+    // Every NpcPosture discriminant 0..=6 roundtrips cleanly
+    for (tag, posture) in [
+        (0_u8, NpcPosture::Standing),
+        (1, NpcPosture::Leaning),
+        (2, NpcPosture::KnockedDown),
+        (3, NpcPosture::GettingUp),
+        (4, NpcPosture::DeadIntact),
+        (5, NpcPosture::DeadCrushed),
+        (6, NpcPosture::DeadTornOpen),
+    ] {
+        assert_eq!(NpcPosture::try_from(tag), Ok(posture));
+        let mut e = valid_entry;
+        e.posture = posture;
+        let msg = ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg { npcs: vec![e] });
+        let bytes = encode_server(&msg).unwrap();
+        assert_eq!(decode_server(&bytes), Ok(msg));
+    }
+
+    // Count > MAX_RAGDOLL_NPCS rejected on encode and raw wire decode
+    let over_batch = RagdollNpcBatchMsg {
+        npcs: vec![valid_entry; MAX_RAGDOLL_NPCS + 1],
+    };
+    assert!(matches!(
+        encode_server(&ServerMessage::RagdollNpcBatch(over_batch)),
+        Err(ProtocolError::LimitExceeded { field: "npcs", .. })
+    ));
+    let raw_over_count = vec![0x00, 0x01, 0x0D, (MAX_RAGDOLL_NPCS as u8) + 1];
+    assert!(matches!(
+        decode_server(&raw_over_count),
+        Err(ProtocolError::LimitExceeded { field: "npcs", .. })
+    ));
+
+    // Invalid posture tag rejected on decode (byte offset: 4 + 4 + 24 + 12 + 4 = 48)
+    let mut bad_posture = encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+        npcs: vec![valid_entry],
+    }))
+    .unwrap();
+    bad_posture[48] = 7;
+    assert_eq!(
+        decode_server(&bad_posture),
+        Err(ProtocolError::InvalidTag {
+            field: "npc_posture",
+            value: 7,
+        })
+    );
+
+    // Out-of-range anim_progress (< 0.0 or > 1.0) rejected on encode and decode
+    for bad_prog in [-0.01_f32, 1.01_f32] {
+        let mut e = valid_entry;
+        e.anim_progress = bad_prog;
+        assert_eq!(
+            encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+                npcs: vec![e],
+            })),
+            Err(ProtocolError::OutOfRange {
+                field: "anim_progress",
+            })
+        );
+        let mut raw = encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+            npcs: vec![valid_entry],
+        }))
+        .unwrap();
+        // anim_progress offset: 48 (posture) + 1 + 4 (lean_dir_rad) = 53..57
+        raw[53..57].copy_from_slice(&bad_prog.to_be_bytes());
+        assert_eq!(
+            decode_server(&raw),
+            Err(ProtocolError::OutOfRange {
+                field: "anim_progress",
+            })
+        );
+    }
+
+    // Non-finite floats (NaN / Inf) rejected in pos, vel, anim_progress, impulse
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut e = valid_entry;
+        e.anim_progress = bad;
+        assert!(matches!(
+            encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+                npcs: vec![e],
+            })),
+            Err(ProtocolError::NonFiniteFloat {
+                field: "anim_progress"
+            })
+        ));
+
+        let mut e_imp = valid_entry;
+        e_imp.impulse = [0.0, bad, 0.0];
+        assert!(matches!(
+            encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+                npcs: vec![e_imp],
+            })),
+            Err(ProtocolError::NonFiniteFloat { field: "impulse" })
+        ));
+    }
+
+    let mut raw_nan_pos = encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+        npcs: vec![valid_entry],
+    }))
+    .unwrap();
+    // pos[0] offset: 4 (header+count) + 4 (npc_id) = 8..16
+    raw_nan_pos[8..16].copy_from_slice(&f64::NAN.to_be_bytes());
+    assert_eq!(
+        decode_server(&raw_nan_pos),
+        Err(ProtocolError::NonFiniteFloat { field: "pos" })
+    );
+
+    // Prefix truncations rejected
+    let valid_bytes = encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+        npcs: vec![valid_entry],
+    }))
+    .unwrap();
+    for len in 0..valid_bytes.len() {
+        assert!(decode_server(&valid_bytes[..len]).is_err());
+    }
 }
 
 #[test]
@@ -464,6 +715,33 @@ fn rejects_oversized_collections_and_frames_without_panic() {
     assert!(matches!(
         encode_server(&ServerMessage::VehicleState(bad_state)),
         Err(ProtocolError::LimitExceeded { .. })
+    ));
+
+    // Oversized SeatOccupancy list rejected on both encode and raw wire decode
+    let over_occ = SeatOccupancyMsg {
+        vehicle_id: 1,
+        occupants: (0..=MAX_SEAT_OCCUPANTS)
+            .map(|i| SeatOccupantEntry {
+                seat_id: format!("s{i}"),
+                player_entity_id: i as u32,
+            })
+            .collect(),
+    };
+    assert!(matches!(
+        encode_server(&ServerMessage::SeatOccupancy(over_occ)),
+        Err(ProtocolError::LimitExceeded {
+            field: "occupants",
+            ..
+        })
+    ));
+    let mut raw_over_occ = vec![0x00, 0x01, 0x0C, 0, 0, 0, 1];
+    raw_over_occ.extend_from_slice(&((MAX_SEAT_OCCUPANTS as u16) + 1).to_be_bytes());
+    assert!(matches!(
+        decode_server(&raw_over_occ),
+        Err(ProtocolError::LimitExceeded {
+            field: "occupants",
+            ..
+        })
     ));
 
     // Oversized total frame rejected immediately

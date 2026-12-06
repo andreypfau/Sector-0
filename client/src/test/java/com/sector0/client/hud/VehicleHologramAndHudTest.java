@@ -1,0 +1,426 @@
+package com.sector0.client.hud;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.sector0.client.hud.HudIconAtlas.ActionIcon;
+import com.sector0.client.hud.HudIconAtlas.MiniIcon;
+import com.sector0.client.hud.Sector0HudRenderer.HudLayout;
+import com.sector0.client.hud.VehicleHologramRenderer.HealthTier;
+import com.sector0.client.hud.VehicleHologramRenderer.ProjectedHologram;
+import com.sector0.client.hud.VehicleHologramRenderer.ProjectedQuad;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.DamageVisualTier;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.InternalBox;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.ModelBounds;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.ModuleVisualState;
+import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleRigSolver;
+import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.model.VehicleSpec.ModuleKind;
+import com.sector0.client.model.VehicleSpec.WeaponDef;
+import com.sector0.client.model.VehicleSpec.WeaponRole;
+import java.util.HashMap;
+import java.util.Map;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
+import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
+import com.sector0.client.qa.QaTelemetryCollector;
+import com.sector0.client.qa.QaTelemetryCollector.HudOverlap;
+import com.sector0.client.qa.QaTelemetryCollector.HudRect;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+class VehicleHologramAndHudTest {
+
+	@Test
+	void projects3DHologramInBoundsAndRotatesTurretIndependentlyOfHull() {
+		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
+		int w = VehicleHologramRenderer.DEFAULT_WIDTH;
+		int h = VehicleHologramRenderer.DEFAULT_HEIGHT;
+
+		ProjectedHologram straight = VehicleHologramRenderer.project(
+			abrams.spec(), abrams.geo(),
+			0.0f, 0.0f,
+			List.of(), 0, 0b1111,
+			w, h
+		);
+		ProjectedHologram turned = VehicleHologramRenderer.project(
+			abrams.spec(), abrams.geo(),
+			(float) (Math.PI * 0.5), 0.2f,
+			List.of(), 0, 0b1111,
+			w, h
+		);
+
+		assertEquals(84, w);
+		assertEquals(84, h);
+		assertFalse(straight.hullQuads().isEmpty());
+		assertFalse(straight.trackQuads().isEmpty());
+		assertFalse(straight.moduleQuads().isEmpty());
+		assertFalse(straight.turretQuads().isEmpty());
+		assertFalse(straight.barrelQuads().isEmpty());
+		int totalDiagramRects = straight.hullLayerRects().size() + straight.turretLayerRects().size();
+		assertTrue(totalDiagramRects <= 28, "Top-down status diagram must stay ultra-fast (<40 draws), rects=" + totalDiagramRects);
+
+		assertAllQuadsInBounds(straight, w, h);
+		assertAllQuadsInBounds(turned, w, h);
+
+		// Hull geometry and hull-mounted modules must remain completely fixed when turret rotates.
+		float[] hullStraight = groupAverageCenter(straight.hullQuads(), "hull_core");
+		float[] hullTurned = groupAverageCenter(turned.hullQuads(), "hull_core");
+		assertEquals(hullStraight[0], hullTurned[0], 1e-4f);
+		assertEquals(hullStraight[1], hullTurned[1], 1e-4f);
+
+		float[] engineStraight = groupAverageCenter(straight.moduleQuads(), "engine");
+		float[] engineTurned = groupAverageCenter(turned.moduleQuads(), "engine");
+		assertEquals(engineStraight[0], engineTurned[0], 1e-4f);
+		assertEquals(engineStraight[1], engineTurned[1], 1e-4f);
+
+		// Rotating turret +90 deg left must significantly displace barrel, turret cheeks, and bustle_ammo.
+		float[] barrelStraight = groupAverageCenter(straight.barrelQuads(), "main_barrel");
+		float[] barrelTurned = groupAverageCenter(turned.barrelQuads(), "main_barrel");
+		double barrelShift = Math.hypot(barrelTurned[0] - barrelStraight[0], barrelTurned[1] - barrelStraight[1]);
+		assertTrue(barrelShift > 8.0, "Expected barrel to shift >8 px on 90-deg traverse, got " + barrelShift);
+
+		float[] bustleStraight = groupAverageCenter(straight.moduleQuads(), "bustle_ammo");
+		float[] bustleTurned = groupAverageCenter(turned.moduleQuads(), "bustle_ammo");
+		double bustleShift = Math.hypot(bustleTurned[0] - bustleStraight[0], bustleTurned[1] - bustleStraight[1]);
+		assertTrue(bustleShift > 4.0, "Expected turret-mounted bustle_ammo to rotate with turret, shift=" + bustleShift);
+
+		// Tightened projection padding keeps 120mm barrel strictly inside the circular backdrop pad at all yaw angles.
+		for (int deg : new int[] {0, 90, 180, 270}) {
+			ProjectedHologram hdg = VehicleHologramRenderer.project(
+				abrams.spec(), abrams.geo(), (float) Math.toRadians(deg), 0.0f, List.of(), 0, 0b1111, w, h
+			);
+			for (ProjectedQuad q : hdg.barrelQuads()) {
+				for (float y : new float[] {q.y0(), q.y1(), q.y2(), q.y3()}) {
+					assertTrue(y >= 6.0f && y <= h - 6.0f, "barrel y clipped outside backdrop at " + deg + " deg: " + y);
+				}
+				for (float x : new float[] {q.x0(), q.x1(), q.x2(), q.x3()}) {
+					assertTrue(x >= 6.0f && x <= w - 6.0f, "barrel x clipped outside backdrop at " + deg + " deg: " + x);
+				}
+			}
+		}
+	}
+
+	@Test
+	void formatsRcwsAndEmptyAmmoSlotsCleanlyAndPreventsCompassEdgeGlyphClipping() {
+		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
+		WeaponDef rcws = abrams.spec().findWeapon("crows_m2").orElseThrow();
+		assertEquals("M2HB 12.7", Sector0HudRenderer.compactRcwsLabel(rcws));
+		assertEquals("READY", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.RCWS_MG, true, false, 42));
+		assertEquals("42", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, true, false, 42));
+		assertEquals("DMG", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, true, true, 42));
+		assertEquals("---", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, false, false, 42));
+		assertEquals("0", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, false, false, 0));
+
+		// Compass edge margin check prevents clipped half-glyphs like "N|".
+		assertTrue(Sector0HudRenderer.fitsInsideCompass(103, 6, 100, 280));
+		assertFalse(Sector0HudRenderer.fitsInsideCompass(101, 6, 100, 280));
+		assertFalse(Sector0HudRenderer.fitsInsideCompass(274, 6, 100, 280));
+		assertTrue(Sector0HudRenderer.fitsInsideCompass(271, 6, 100, 280));
+	}
+
+	@Test
+	void mapsModuleAndTrackDamageTiersWithMutedNonNeonUndamagedPalette() {
+		assertEquals(HealthTier.UNDAMAGED, VehicleHologramRenderer.classifyHealth(0.95f, false));
+		assertEquals(HealthTier.LIGHT_DAMAGE, VehicleHologramRenderer.classifyHealth(0.70f, false));
+		assertEquals(HealthTier.HEAVY_DAMAGE, VehicleHologramRenderer.classifyHealth(0.25f, false));
+		assertEquals(HealthTier.DESTROYED, VehicleHologramRenderer.classifyHealth(0.0f, true));
+
+		int undamaged = VehicleHologramRenderer.moduleFillColor(HealthTier.UNDAMAGED, false);
+		int light = VehicleHologramRenderer.moduleFillColor(HealthTier.LIGHT_DAMAGE, false);
+		int heavy = VehicleHologramRenderer.moduleFillColor(HealthTier.HEAVY_DAMAGE, false);
+		int destroyed = VehicleHologramRenderer.moduleFillColor(HealthTier.DESTROYED, false);
+
+		assertNotEquals(undamaged, light);
+		assertNotEquals(light, heavy);
+		assertNotEquals(heavy, destroyed);
+
+		// Undamaged hologram modules must be muted translucent steel-slate (NOT bright neon green).
+		int uAlpha = (undamaged >>> 24) & 0xFF;
+		int uR = (undamaged >>> 16) & 0xFF;
+		int uG = (undamaged >>> 8) & 0xFF;
+		int uB = undamaged & 0xFF;
+		assertTrue(uAlpha < 0x90, "Undamaged module alpha should be translucent, got 0x" + Integer.toHexString(uAlpha));
+		assertTrue(uG - uR < 40 && uG - uB < 40, "Undamaged module must not be neon green: rgb=" + uR + "," + uG + "," + uB);
+
+		// Destroyed outline must be vivid crimson-red.
+		int dEdge = VehicleHologramRenderer.moduleOutlineColor(HealthTier.DESTROYED);
+		int dR = (dEdge >>> 16) & 0xFF;
+		int dG = (dEdge >>> 8) & 0xFF;
+		int dB = dEdge & 0xFF;
+		assertTrue(dR > 200 && dG < 80 && dB < 80, "Destroyed outline must be bright red");
+
+		// Track damage must highlight left and right tracks independently.
+		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
+		ProjectedHologram pristine = VehicleHologramRenderer.project(
+			abrams.spec(), abrams.geo(), 0.0f, 0.0f, List.of(), 0, 0b1111, 84, 84
+		);
+		ProjectedHologram trackHit = VehicleHologramRenderer.project(
+			abrams.spec(), abrams.geo(), 0.0f, 0.0f,
+			List.of(
+				new ModuleStatusEntry("left_track", 0.30f, false),
+				new ModuleStatusEntry("right_track", 0.0f, true)
+			),
+			0, 0b1111, 84, 84
+		);
+
+		assertEquals(HealthTier.UNDAMAGED, pristine.leftTrackTier());
+		assertEquals(HealthTier.UNDAMAGED, pristine.rightTrackTier());
+		assertEquals(HealthTier.HEAVY_DAMAGE, trackHit.leftTrackTier());
+		assertEquals(HealthTier.DESTROYED, trackHit.rightTrackTier());
+
+		int pristineLeftColor = firstGroupFill(pristine.trackQuads(), "left_track");
+		int damagedLeftColor = firstGroupFill(trackHit.trackQuads(), "left_track");
+		int destroyedRightColor = firstGroupFill(trackHit.trackQuads(), "right_track");
+		assertNotEquals(pristineLeftColor, damagedLeftColor);
+		assertNotEquals(damagedLeftColor, destroyedRightColor);
+	}
+
+	@Test
+	void samplesSegmentedAimingCircleWithCardinalGapsAndRadialReloadArcSweep() {
+		int cx = 320;
+		int cy = 180;
+		int r = Sector0HudRenderer.OUTER_RETICLE_RADIUS_PX;
+
+		List<int[]> ring = Sector0HudRenderer.sampleSegmentedCirclePixels(cx, cy, r);
+		assertTrue(ring.size() >= 48, "Segmented circle should have crisp arc coverage, got " + ring.size());
+
+		boolean qPP = false, qNP = false, qNN = false, qPN = false;
+		for (int[] pt : ring) {
+			int dx = pt[0] - cx;
+			int dy = pt[1] - cy;
+			double dist = Math.hypot(dx, dy);
+			assertEquals(r, dist, 1.35, "Circle point off radius");
+			// Cardinal gaps must remain open (no pixels within +/-4 px of exact cardinal axes).
+			assertFalse(Math.abs(dx) <= 4 || Math.abs(dy) <= 4,
+				"Segmented circle must keep cardinal gaps open, found dx=" + dx + " dy=" + dy);
+			if (dx > 0 && dy > 0) qPP = true;
+			if (dx < 0 && dy > 0) qNP = true;
+			if (dx < 0 && dy < 0) qNN = true;
+			if (dx > 0 && dy < 0) qPN = true;
+		}
+		assertTrue(qPP && qNP && qNN && qPN, "Segmented circle must populate all 4 diagonal quadrants");
+
+		// Reload arc sweep at 0.0, 0.5, 1.0
+		assertTrue(Sector0HudRenderer.sampleReloadArcPixels(cx, cy, 11.0f, 0.0f).isEmpty());
+
+		List<int[]> halfArc = Sector0HudRenderer.sampleReloadArcPixels(cx, cy, 11.0f, 0.5f);
+		assertFalse(halfArc.isEmpty());
+		for (int[] pt : halfArc) {
+			assertTrue(pt[0] >= cx - 1, "50% clockwise reload arc from 12 o'clock should stay on right half, x=" + pt[0]);
+		}
+
+		List<int[]> fullArc = Sector0HudRenderer.sampleReloadArcPixels(cx, cy, 11.0f, 1.0f);
+		assertTrue(fullArc.size() > halfArc.size() * 1.6, "100% reload arc must sweep full 360 deg");
+		boolean hasLeft = false;
+		boolean hasRight = false;
+		for (int[] pt : fullArc) {
+			if (pt[0] < cx - 5) hasLeft = true;
+			if (pt[0] > cx + 5) hasRight = true;
+		}
+		assertTrue(hasLeft && hasRight);
+
+		// Reload arc color progression: red (0.0) -> amber (0.95) -> ready green (1.0)
+		int c0 = Sector0HudRenderer.reloadArcColor(0.0f, false, false);
+		int c50 = Sector0HudRenderer.reloadArcColor(0.5f, false, false);
+		int c100 = Sector0HudRenderer.reloadArcColor(1.0f, false, false);
+		int cDisabled = Sector0HudRenderer.reloadArcColor(1.0f, true, false);
+		assertNotEquals(c0, c50);
+		assertNotEquals(c50, c100);
+		assertEquals(c0, cDisabled);
+	}
+
+	@Test
+	void circularScopeApertureIsAspectIndependentOnUltrawideAndLeadRingStaysInBounds() {
+		int r16x9 = Sector0HudRenderer.computeOpticsCircleRadius(1920, 1080);
+		int r21x9 = Sector0HudRenderer.computeOpticsCircleRadius(2560, 1080);
+		assertEquals(r16x9, r21x9, "Scope circle radius must depend strictly on screenH, not stretched on 21:9");
+		assertEquals(Math.round(1080 * 0.485f), r21x9);
+
+		// Center lead = screen center
+		int[] center = Sector0HudRenderer.projectGunnerLeadPixels(0.0f, 0.0f, 70.0f, 1280, 540);
+		assertEquals(640, center[0]);
+		assertEquals(270, center[1]);
+
+		// Positive yaw leads right (+X), positive pitch leads down (+Y)
+		int[] led = Sector0HudRenderer.projectGunnerLeadPixels(10.0f, 6.0f, 70.0f, 1280, 540);
+		assertTrue(led[0] > 640, "positive leadYawDeg must project right (+X), got " + led[0]);
+		assertTrue(led[1] > 270, "positive leadPitchDeg must project down (+Y), got " + led[1]);
+
+		// Extreme zoomed lead must stay clamped cleanly inside circular scope aperture
+		int[] extreme = Sector0HudRenderer.projectGunnerLeadPixels(18.0f, 12.0f, 7.0f, 1280, 540);
+		double distFromCenter = Math.hypot(extreme[0] - 640, extreme[1] - 270);
+		assertTrue(distFromCenter <= Sector0HudRenderer.computeOpticsCircleRadius(1280, 540) - 9.0,
+			"lead ring must stay inside circular aperture, dist=" + distFromCenter);
+	}
+
+	@Test
+	void hudLayoutHasZeroOverlapsAcrossAllResolutionsAndGuiScales() {
+		int[][] viewports = {
+			{427, 240},   // 1280x720 @ GUI scale 3
+			{480, 270},   // 1920x1080 @ GUI scale 4
+			{640, 360},   // 1280x720 @ GUI scale 2 & 1920x1080 @ GUI scale 3
+			{853, 360},   // 2560x1080 21:9 @ GUI scale 3
+			{960, 540},   // 1920x1080 @ GUI scale 2
+			{1280, 540},  // 2560x1080 21:9 @ GUI scale 2
+			{1280, 720},  // native 720p
+			{1920, 1080}, // native 1080p
+			{2560, 1080}  // native 21:9 ultrawide
+		};
+
+		for (int[] vp : viewports) {
+			int w = vp[0];
+			int h = vp[1];
+
+			// 1. Seated 3rd-person with X-Ray + Medical active simultaneously
+			HudLayout thirdPerson = Sector0HudRenderer.computeLayout(w, h, true, false, 0, true, true, false, 0);
+			assertNoOverlapsAndInScreen("3p " + w + "x" + h, thirdPerson, w, h);
+
+			// 2. Seated 1st-person Optics with X-Ray + Medical active simultaneously
+			HudLayout firstPerson = Sector0HudRenderer.computeLayout(w, h, true, true, 118, true, true, false, 0);
+			assertNoOverlapsAndInScreen("1p " + w + "x" + h, firstPerson, w, h);
+			assertNotNull(firstPerson.compass());
+			assertNotNull(firstPerson.opticsHeader());
+			assertTrue(
+				firstPerson.opticsHeader().y() >= firstPerson.compass().y() + firstPerson.compass().h() + 4,
+				"Optics header must sit cleanly below compass heading at " + w + "x" + h
+			);
+
+			// 3. On-foot with boarding prompt + X-Ray + Medical active simultaneously
+			HudLayout onFoot = Sector0HudRenderer.computeLayout(w, h, false, false, 0, true, true, true, 148);
+			assertNoOverlapsAndInScreen("onfoot " + w + "x" + h, onFoot, w, h);
+			assertNotNull(onFoot.enterPrompt());
+		}
+	}
+
+	@Test
+	void buildsDetailed3DXRayModulesCubicMinecraftCrewmenLiveAmmoDepletionAndHudIcons() {
+		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
+		RigPose restPose = new RigPose(0.0f, 0.0f, 0.0f, 0.0f, new float[7], new float[7], 0.0f, 0.0f, false);
+		Map<String, Matrix4f> bones = VehicleRigSolver.solveHullLocalBones(abrams.geo(), abrams.spec(), restPose);
+
+		ModelBounds bounds = VehicleXRay3DMeshBuilder.computeModelBounds(abrams.geo(), abrams.spec(), bones);
+		assertTrue(bounds.radiusM() >= 3.2f && bounds.radiusM() <= 6.8f, "Abrams 3D radius out of range: " + bounds.radiusM());
+		assertTrue(bounds.halfZ() > bounds.halfX(), "Abrams length must exceed width");
+
+		Map<String, ModuleVisualState> states = new HashMap<>();
+		states.put("gunner", new ModuleVisualState(DamageVisualTier.HEAVY, true, 1.0f));
+		states.put("engine", new ModuleVisualState(DamageVisualTier.DESTROYED, true, 1.0f));
+
+		List<InternalBox> fullAmmo = VehicleXRay3DMeshBuilder.buildInternalModules(
+			abrams.spec(), bones, states, 36, 6, true
+		);
+		List<InternalBox> lowAmmo = VehicleXRay3DMeshBuilder.buildInternalModules(
+			abrams.spec(), bones, states, 6, 1, true
+		);
+
+		long crewBoxes = fullAmmo.stream().filter(InternalBox::isCrew).count();
+		long gunnerOutlined = fullAmmo.stream()
+			.filter(b -> "gunner".equals(b.moduleId()) && b.outlineArgb() != 0)
+			.count();
+		long driverOutlined = fullAmmo.stream()
+			.filter(b -> "driver".equals(b.moduleId()) && b.outlineArgb() != 0)
+			.count();
+		long fullAmmoBoxes = fullAmmo.stream().filter(b -> b.kind() == ModuleKind.AMMO_RACK).count();
+		long lowAmmoBoxes = lowAmmo.stream().filter(b -> b.kind() == ModuleKind.AMMO_RACK).count();
+
+		assertTrue(crewBoxes >= 44, "Expected 4 multi-part cubic Minecraft seated tankers (>=44 boxes), got " + crewBoxes);
+		assertTrue(gunnerOutlined >= 8, "Damaged gunner must emit War Thunder silhouette outline boxes, got " + gunnerOutlined);
+		assertEquals(0, driverOutlined, "Intact driver must not emit damage outline");
+		assertTrue(fullAmmoBoxes > lowAmmoBoxes + 8,
+			"Depleting bustle/hull ammo must visually remove individual 3D shells (" + fullAmmoBoxes + " vs " + lowAmmoBoxes + ")");
+
+		// Fresnel X-Ray shell shading: grazing silhouette edges must be more opaque & brighter than front-facing panels.
+		int frontGlass = VehicleXRay3DMeshBuilder.computeFresnelShellColor(0x98A6B4, 0.14f, 0.48f, new Vector3f(0, 0, 1), 1.0f);
+		int edgeRim = VehicleXRay3DMeshBuilder.computeFresnelShellColor(0x98A6B4, 0.14f, 0.48f, new Vector3f(1, 0, 0), 1.0f);
+		assertTrue(((edgeRim >>> 24) & 0xFF) > ((frontGlass >>> 24) & 0xFF) + 50,
+			"Fresnel silhouette edge must be significantly more opaque than front window");
+
+		// Verify all 8 action bar icons & 8 X-Ray mini icons have clean non-empty pixel silhouettes.
+		int[] actionPx = HudIconAtlas.generateActionAtlasPixels();
+		assertEquals(HudIconAtlas.ACTION_ATLAS_W * HudIconAtlas.ACTION_ATLAS_H, actionPx.length);
+		for (ActionIcon icon : ActionIcon.values()) {
+			int opaque = 0;
+			for (int y = 0; y < HudIconAtlas.ACTION_TILE_PX; y++) {
+				for (int x = 0; x < HudIconAtlas.ACTION_TILE_PX; x++) {
+					if (((actionPx[y * HudIconAtlas.ACTION_ATLAS_W + icon.uPx() + x] >>> 24) & 0xFF) > 128) {
+						opaque++;
+					}
+				}
+			}
+			assertTrue(opaque >= 45, "Action icon " + icon + " must have clear pixel art, got " + opaque);
+			assertEquals(0, (actionPx[icon.uPx()] >>> 24) & 0xFF, "Icon " + icon + " corner must be transparent");
+		}
+
+		int[] miniPx = HudIconAtlas.generateMiniAtlasPixels();
+		assertEquals(HudIconAtlas.MINI_ATLAS_W * HudIconAtlas.MINI_ATLAS_H, miniPx.length);
+		for (MiniIcon icon : MiniIcon.values()) {
+			int opaque = 0;
+			for (int y = 0; y < HudIconAtlas.MINI_TILE_PX; y++) {
+				for (int x = 0; x < HudIconAtlas.MINI_TILE_PX; x++) {
+					if (((miniPx[y * HudIconAtlas.MINI_ATLAS_W + icon.uPx() + x] >>> 24) & 0xFF) > 128) {
+						opaque++;
+					}
+				}
+			}
+			assertTrue(opaque >= 20, "Mini X-Ray icon " + icon + " must have clear silhouette, got " + opaque);
+		}
+	}
+
+	private static void assertNoOverlapsAndInScreen(String label, HudLayout layout, int w, int h) {
+		List<HudRect> rects = layout.activeRects();
+		List<HudOverlap> overlaps = QaTelemetryCollector.findOverlaps(rects);
+		assertTrue(overlaps.isEmpty(), label + " had HUD overlaps: " + overlaps + " rects=" + rects);
+		for (HudRect r : rects) {
+			assertTrue(r.x() >= 0 && r.x() + r.w() <= w, label + " rect X out of screen: " + r);
+			assertTrue(r.y() >= 0 && r.y() + r.h() <= h, label + " rect Y out of screen: " + r);
+		}
+	}
+
+	private static void assertAllQuadsInBounds(ProjectedHologram holo, int w, int h) {
+		for (List<ProjectedQuad> list : List.of(
+			holo.trackQuads(), holo.hullQuads(), holo.moduleQuads(), holo.turretQuads(), holo.barrelQuads()
+		)) {
+			for (ProjectedQuad q : list) {
+				assertPointInBounds(q.x0(), q.y0(), w, h);
+				assertPointInBounds(q.x1(), q.y1(), w, h);
+				assertPointInBounds(q.x2(), q.y2(), w, h);
+				assertPointInBounds(q.x3(), q.y3(), w, h);
+			}
+		}
+	}
+
+	private static void assertPointInBounds(float x, float y, int w, int h) {
+		assertTrue(x >= 0.0f && x <= w, "hologram x out of [0.." + w + "]: " + x);
+		assertTrue(y >= 0.0f && y <= h, "hologram y out of [0.." + h + "]: " + y);
+	}
+
+	private static float[] groupAverageCenter(List<ProjectedQuad> quads, String groupId) {
+		float sx = 0.0f;
+		float sy = 0.0f;
+		int count = 0;
+		for (ProjectedQuad q : quads) {
+			if (groupId.equals(q.groupId())) {
+				sx += q.centerX();
+				sy += q.centerY();
+				count++;
+			}
+		}
+		assertTrue(count > 0, "Expected projected quads for group `" + groupId + "`");
+		return new float[] {sx / count, sy / count};
+	}
+
+	private static int firstGroupFill(List<ProjectedQuad> quads, String groupId) {
+		for (ProjectedQuad q : quads) {
+			if (groupId.equals(q.groupId())) {
+				return q.fillArgb();
+			}
+		}
+		throw new AssertionError("Missing quad for group `" + groupId + "`");
+	}
+}
