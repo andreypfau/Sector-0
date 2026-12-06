@@ -2,6 +2,7 @@ package com.sector0.client.audio;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -211,16 +212,39 @@ final class Sector0AudioEngineTest {
 		assertEquals(Sector0AudioEngine.COOKOFF_POP, Sector0AudioEngine.selectVehicleCueSound(VehicleCueKind.COOKOFF_POP));
 
 		Path soundsRoot = Path.of("src/main/resources/assets/sector0/sounds");
+		String soundsJson;
+		try {
+			soundsJson = Files.readString(Path.of("src/main/resources/assets/sector0/sounds.json"));
+		} catch (java.io.IOException e) {
+			throw new AssertionError("failed to read sounds.json", e);
+		}
 		for (CrewVoiceKind kind : CrewVoiceKind.values()) {
-			SoundEvent ev = Sector0AudioEngine.selectCrewVoiceSound(NationId.USA, kind);
-			assertNotNull(ev, "missing USA crew voice SoundEvent for " + kind);
-			assertEquals("sector0", ev.location().getNamespace());
-			String expectedPath = "crew.usa." + kind.name().toLowerCase();
-			assertEquals(expectedPath, ev.location().getPath());
-			Path ogg = soundsRoot.resolve("crew/usa/" + kind.name().toLowerCase() + ".ogg");
-			assertTrue(Files.exists(ogg), "missing OGG file: " + ogg.toAbsolutePath());
-			// Non-USA nations currently fall back cleanly without returning null.
-			assertNotNull(Sector0AudioEngine.selectCrewVoiceSound(NationId.RU, kind));
+			String suffix = kind.name().toLowerCase();
+			SoundEvent usa = Sector0AudioEngine.selectCrewVoiceSound(NationId.USA, kind);
+			SoundEvent ru = Sector0AudioEngine.selectCrewVoiceSound(NationId.RU, kind);
+			SoundEvent de = Sector0AudioEngine.selectCrewVoiceSound(NationId.DE, kind);
+			assertNotNull(usa, "missing USA crew voice SoundEvent for " + kind);
+			assertNotNull(ru, "missing RU crew voice SoundEvent for " + kind);
+			assertNotNull(de, "missing DE crew voice SoundEvent for " + kind);
+			assertEquals("sector0", usa.location().getNamespace());
+			assertEquals("sector0", ru.location().getNamespace());
+			assertEquals("sector0", de.location().getNamespace());
+			assertEquals("crew.usa." + suffix, usa.location().getPath());
+			assertEquals("crew.ru." + suffix, ru.location().getPath());
+			assertEquals("crew.usa." + suffix, de.location().getPath());
+			assertFalse(de.location().getPath().startsWith("crew.de."),
+				"DE must not route to raw-German crew.de.* assets");
+			assertNotEquals(usa.location(), ru.location());
+			assertTrue(Files.exists(soundsRoot.resolve("crew/usa/" + suffix + ".ogg")),
+				"missing USA OGG file for " + suffix);
+			assertFalse(soundsJson.contains("\"sector0:crew/usa/" + suffix + "_2\""),
+				"raw-English crew/usa/" + suffix + "_2 must not be referenced in sounds.json");
+			assertFalse(soundsJson.contains("\"sector0:crew/usa/" + suffix + "_3\""),
+				"raw-English crew/usa/" + suffix + "_3 must not be referenced in sounds.json");
+			for (int variant = 1; variant <= 3; variant++) {
+				assertTrue(Files.exists(soundsRoot.resolve("crew/ru/" + suffix + "_" + variant + ".ogg")),
+					"missing RU OGG file for " + suffix + "_" + variant);
+			}
 		}
 
 		String[] newSfxFiles = {
@@ -257,5 +281,19 @@ final class Sector0AudioEngineTest {
 		assertFalse(engine.tryAcquireCrewVoiceSlot(CrewVoiceKind.TARGET_DESTROYED, 12_000L));
 		// After >= 1800 ms, low-priority call is allowed again.
 		assertTrue(engine.tryAcquireCrewVoiceSlot(CrewVoiceKind.LOADED, 12_900L));
+	}
+
+	@Test
+	void cannonCaliberPitchDifferentiates100mm120mmAnd125mmCleanly() {
+		float p100 = Sector0AudioEngine.cannonCaliberPitchFactor(100.0f);
+		float p120 = Sector0AudioEngine.cannonCaliberPitchFactor(120.0f);
+		float p125 = Sector0AudioEngine.cannonCaliberPitchFactor(125.0f);
+		float p155 = Sector0AudioEngine.cannonCaliberPitchFactor(155.0f);
+
+		assertEquals(1.0f, p120, 1e-5f, "120mm baseline must keep 1.0x pitch");
+		assertTrue(p100 > p120, "100mm cannon must sound crisper (higher pitch) than 120mm: " + p100);
+		assertTrue(p125 < p120, "125mm cannon must sound deeper (lower pitch) than 120mm: " + p125);
+		assertTrue(p100 <= 1.12f && p155 >= 0.90f, "pitch factor must clamp inside [0.90, 1.12]");
+		assertEquals(1.0f, Sector0AudioEngine.cannonCaliberPitchFactor(Float.NaN), 1e-5f);
 	}
 }

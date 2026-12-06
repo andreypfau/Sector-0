@@ -22,6 +22,7 @@ use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use mcrs_minecraft_text::{IntoText, Text};
 use sector0_data::ammo::ShellKind;
+use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::{VehicleSpec, WeaponRole};
 use sector0_medical::{BodyZone, PlayerMedicalState};
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
@@ -510,10 +511,12 @@ fn run_s0_command(
                 m.destroyed = true;
             }
             let mod_id = m.id.clone();
+            let mod_kind = m.kind;
+            let mod_blowout_panel = m.blowout_panel;
             let mod_hp = m.hp;
             let mod_max_hp = m.max_hp;
             let mod_destroyed = m.destroyed;
-            if target_name.eq_ignore_ascii_case("hull_ammo") && mod_destroyed {
+            if mod_kind == ModuleKind::AmmoRack && !mod_blowout_panel && mod_destroyed {
                 let was_detached = v.damage.turret_detached;
                 v.damage.apply_catastrophic_detonation();
                 if !was_detached {

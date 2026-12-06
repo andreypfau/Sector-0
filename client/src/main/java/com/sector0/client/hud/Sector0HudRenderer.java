@@ -654,7 +654,7 @@ public final class Sector0HudRenderer {
 		boolean hk = optics.isHunterKillerActive() || (curr.flags() & Sector0Flags.FLAG_HUNTER_KILLER) != 0;
 		boolean opticsDamaged = (curr.flags() & Sector0Flags.FLAG_OPTICS_DAMAGED) != 0;
 		if (hk && !optics.firstPersonOptics()) {
-			return "CITV HUNTER-KILLER [LMB: SLEW GUN]";
+			return "CMDR HUNTER-KILLER [LMB: SLEW GUN]";
 		}
 		String sensor;
 		if (optics.isFlirActive()) {
@@ -666,11 +666,11 @@ public final class Sector0HudRenderer {
 		}
 		String opticPrefix = "";
 		if (hk) {
-			opticPrefix = "CITV HK ";
+			opticPrefix = "CMDR HK ";
 		} else if (optic != null) {
 			OpticsState.FirstPersonOpticRole role = OpticsState.classifyOpticRole(optic.id());
 			if (role == OpticsState.FirstPersonOpticRole.COMMANDER) {
-				opticPrefix = "CITV ";
+				opticPrefix = "CMDR ";
 			} else if (role == OpticsState.FirstPersonOpticRole.RCWS) {
 				opticPrefix = "RCWS ";
 			}
@@ -1335,12 +1335,21 @@ public final class Sector0HudRenderer {
 		boolean crewSwapping = curr.crewSwapTimerS().isPresent();
 		boolean compact = rect.h() < 32;
 
-		List<String> ammoIds = activeWeapon != null && !activeWeapon.ammoIds().isEmpty()
-			? activeWeapon.ammoIds()
-			: List.of("m829a4", "m830a1", "m908_he");
-		int slotCount = resolveWeaponSlotCount(ammoIds);
-		int selectedSlot = Math.clamp(curr.selectedAmmoSlot(), 0, slotCount - 1);
-		int loadedSlot = Math.clamp(curr.loadedAmmoSlot(), 0, slotCount - 1);
+		List<String> ammoIds;
+		if (activeWeapon != null && !activeWeapon.ammoIds().isEmpty()) {
+			ammoIds = activeWeapon.ammoIds();
+		} else {
+			List<String> nonBullet = new ArrayList<>();
+			for (ShellDef s : spec.shells()) {
+				if (s.kind() != ShellKind.BULLET) {
+					nonBullet.add(s.id());
+				}
+			}
+			ammoIds = nonBullet;
+		}
+		int slotCount = ammoIds.isEmpty() ? 0 : resolveWeaponSlotCount(ammoIds);
+		int selectedSlot = slotCount > 0 ? Math.clamp(curr.selectedAmmoSlot(), 0, slotCount - 1) : 0;
+		int loadedSlot = slotCount > 0 ? Math.clamp(curr.loadedAmmoSlot(), 0, slotCount - 1) : 0;
 
 		int x = rect.x();
 		int y = rect.y();
@@ -1361,7 +1370,7 @@ public final class Sector0HudRenderer {
 			boolean reloadingMg = mgRld > 0.001f && mgRld < 0.999f;
 			if (x + rcwsW <= rightEdge) {
 				drawActionSlotFrame(gfx, x, y, rcwsW, h, keyBandH, true, mag == 0 && res == 0, reloadingMg ? mgRld : 1.0f, reloadingMg ? COLOR_WARN : COLOR_READY);
-				gfx.centeredText(font, "12.7", x + rcwsW / 2, y + 1, TEXT_BRIGHT);
+				gfx.centeredText(font, formatRcwsCaliberHeader(spec, activeWeapon), x + rcwsW / 2, y + 1, TEXT_BRIGHT);
 				drawActionIcon(gfx, ActionIcon.BULLET, x + (rcwsW - iconSz) / 2, y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2), iconSz, 0xFFFFFFFF);
 				gfx.text(font, cntTxt, x + rcwsW - font.width(cntTxt) - 2, y + h - 9, reloadingMg ? COLOR_WARN : (mag == 0 ? COLOR_ALERT : COLOR_READY));
 				x += rcwsW + 2;
@@ -1376,7 +1385,10 @@ public final class Sector0HudRenderer {
 				boolean queuedNext = isNextQueuedSlot(loadedSlot, selectedSlot, i);
 				int slotAmmo = formatPerSlotCount(curr.perSlotAmmo(), i, totalAmmo);
 				String shellId = ammoIds.get(i);
-				ShellKind shellKind = spec.findShell(shellId).map(ShellDef::kind).orElseGet(() -> guessShellKind(shellId));
+				ShellKind shellKind = spec.findShell(shellId).map(ShellDef::kind).orElseGet(() -> {
+					ShellKind guessed = guessShellKind(shellId);
+					return guessed != null ? guessed : ShellKind.APFSDS;
+				});
 				ActionIcon icon = ActionIcon.forShellKind(shellKind);
 				int barCol = reloadArcColor(reload, gunFault, crewSwapping);
 
@@ -1479,7 +1491,7 @@ public final class Sector0HudRenderer {
 			x += utilW + 5;
 		}
 
-		// Compact keybind & tactical status chips (T STAB, L LGT, H ESS, C CITV, V LRF <m> [FCS], R REP)
+		// Compact keybind & tactical status chips (T STAB, L LGT, H ESS, C HK, V LRF <m> [FCS], R REP)
 		int remW = rightEdge - x;
 		if (remW >= 24) {
 			boolean stab = (flags & Sector0Flags.FLAG_STABILIZER) != 0;
@@ -1497,8 +1509,8 @@ public final class Sector0HudRenderer {
 			if (spec.mobility().hasEss()) {
 				cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "H ESS", ess ? 0xFFFFFFFF : TEXT_DIM);
 			}
-			if (hasCommanderSight(spec)) {
-				cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "C CITV", hk ? COLOR_CYAN : TEXT_DIM);
+			if (OpticsState.hasHunterKiller(spec)) {
+				cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "C HK", hk ? COLOR_CYAN : TEXT_DIM);
 			}
 
 			int cx2 = x;
@@ -1557,18 +1569,6 @@ public final class Sector0HudRenderer {
 			}
 		}
 		return -1;
-	}
-
-	private static boolean hasCommanderSight(VehicleSpec spec) {
-		if (spec == null) {
-			return false;
-		}
-		for (SeatDef s : spec.seats()) {
-			if (s.role() == SeatRole.COMMANDER_SIGHT) {
-				return true;
-			}
-		}
-		return false;
 	}
 
 	private static boolean hasDamagedRepairableModule(VehicleState curr) {
@@ -1688,7 +1688,7 @@ public final class Sector0HudRenderer {
 			case "RICOCHET", "NON-PEN", "BLOWOUT" -> COLOR_WARN;
 			default -> hit.impactKind() == ImpactKind.PENETRATION ? COLOR_READY : TEXT_BRIGHT;
 		};
-		String shellHdr = compactAmmoTag(hit.shellId());
+		String shellHdr = compactAmmoTag(spec, hit.shellId());
 		int shellW = font.width(shellHdr);
 		if (shellW + 6 + font.width(verdict) > boxW - 6) {
 			verdict = shortVerdict;
@@ -1821,7 +1821,7 @@ public final class Sector0HudRenderer {
 		}
 	}
 
-	private static Map<String, ModuleVisualState> buildLiveModuleVisualStates(
+	static Map<String, ModuleVisualState> buildLiveModuleVisualStates(
 		VehicleSpec spec,
 		List<ModuleStatusEntry> moduleHealth,
 		int flags,
@@ -1839,7 +1839,9 @@ public final class Sector0HudRenderer {
 			DamageVisualTier tier = e != null
 				? VehicleXRay3DMeshBuilder.classifyTier(e.hpRatio(), e.destroyed())
 				: DamageVisualTier.INTACT;
-			if (mod.kind() == ModuleKind.ENGINE && (flags & Sector0Flags.FLAG_ENGINE_DISABLED) != 0) {
+			if (mod.kind() == ModuleKind.ENGINE
+				&& !mod.id().toLowerCase(Locale.ROOT).contains("radiator")
+				&& (flags & Sector0Flags.FLAG_ENGINE_DISABLED) != 0) {
 				tier = DamageVisualTier.DESTROYED;
 			} else if (mod.kind() == ModuleKind.BREECH && (flags & Sector0Flags.FLAG_BREECH_DISABLED) != 0) {
 				tier = DamageVisualTier.DESTROYED;
@@ -1966,15 +1968,17 @@ public final class Sector0HudRenderer {
 	}
 
 	private static ShellKind guessShellKind(String shellId) {
-		if (shellId == null) {
-			return ShellKind.APFSDS;
+		if (shellId == null || shellId.isEmpty()) {
+			return null;
 		}
 		String lower = shellId.toLowerCase(Locale.ROOT);
-		if (lower.contains("heat") || lower.contains("m830")) return ShellKind.HEAT;
-		if (lower.contains("_he") || lower.contains("m908") || lower.endsWith("he")) return ShellKind.HE;
-		if (lower.contains("aphe")) return ShellKind.APHE;
-		if (lower.contains("762") || lower.contains("127")) return ShellKind.BULLET;
-		return ShellKind.APFSDS;
+		// Check APHE before HE so ids ending in "_aphe" do not match endsWith("he").
+		if (lower.contains("aphe") || lower.startsWith("br412")) return ShellKind.APHE;
+		if (lower.contains("heat") || lower.contains("m830") || lower.startsWith("3bk") || lower.startsWith("dm12")) return ShellKind.HEAT;
+		if (lower.contains("_he") || lower.contains("m908") || lower.endsWith("he") || lower.startsWith("3of") || lower.startsWith("of412") || lower.startsWith("dm11")) return ShellKind.HE;
+		if (lower.contains("762") || lower.contains("127") || lower.contains("145")) return ShellKind.BULLET;
+		if (lower.contains("apfsds") || lower.contains("m829") || lower.startsWith("3bm") || lower.startsWith("dm63")) return ShellKind.APFSDS;
+		return null;
 	}
 
 	private static String microShellLabel(ShellKind kind) {
@@ -2198,16 +2202,30 @@ public final class Sector0HudRenderer {
 
 	static String compactRcwsLabel(WeaponDef weapon) {
 		if (weapon == null) {
-			return "M2HB 12.7";
+			return "RCWS";
 		}
 		String id = weapon.id().toLowerCase(Locale.ROOT);
 		if (id.contains("kord")) {
 			return "KORD 12.7";
 		}
+		if (id.contains("nsvt")) {
+			return "NSVT 12.7";
+		}
+		if (id.contains("dshk")) {
+			return "DSHK 12.7";
+		}
 		if (id.contains("m2") || id.contains("crows")) {
 			return "M2HB 12.7";
 		}
 		return weapon.ammoIds().isEmpty() ? "RCWS" : "RCWS " + compactAmmoTag(weapon.ammoIds().getFirst());
+	}
+
+	static String formatRcwsCaliberHeader(VehicleSpec spec, WeaponDef weapon) {
+		ShellDef shell = resolveActiveShell(spec, weapon, 0);
+		if (shell != null && Float.isFinite(shell.caliberMm()) && shell.caliberMm() > 0.0f) {
+			return formatCaliberNumber(shell.caliberMm());
+		}
+		return "MG";
 	}
 
 	static String formatWeaponSlotCount(WeaponRole role, boolean active, boolean breechDamaged, int totalMainAmmo) {
@@ -2303,22 +2321,58 @@ public final class Sector0HudRenderer {
 	}
 
 	private static ShellDef resolveActiveShell(VehicleSpec spec, WeaponDef weapon, int slot) {
-		if (weapon == null || weapon.ammoIds().isEmpty()) {
+		if (spec == null || weapon == null || weapon.ammoIds().isEmpty()) {
 			return null;
 		}
 		int idx = Math.clamp(slot, 0, weapon.ammoIds().size() - 1);
 		return spec.findShell(weapon.ammoIds().get(idx)).orElse(null);
 	}
 
-	private static String compactAmmoTag(String shellId) {
-		return switch (shellId) {
-			case "m829a4" -> "APFSDS";
-			case "m830a1" -> "HEAT";
-			case "m908_he" -> "HE";
-			case "127x99_m33" -> "12.7";
-			case "762x51_m80" -> "7.62";
-			default -> shellId.length() > 6 ? shellId.substring(0, 6).toUpperCase(Locale.ROOT) : shellId.toUpperCase(Locale.ROOT);
-		};
+	static String compactAmmoTag(String shellId) {
+		return compactAmmoTag(null, shellId);
+	}
+
+	static String compactAmmoTag(VehicleSpec spec, String shellId) {
+		if (shellId == null || shellId.isEmpty()) {
+			return "SHELL";
+		}
+		ShellDef def = spec != null ? spec.findShell(shellId).orElse(null) : null;
+		if (def != null) {
+			if (def.kind() == ShellKind.BULLET) {
+				return formatCaliberNumber(def.caliberMm());
+			}
+			return def.kind().name();
+		}
+		String lower = shellId.toLowerCase(Locale.ROOT);
+		if (lower.startsWith("127") || lower.contains("12.7")) {
+			return "12.7";
+		}
+		if (lower.startsWith("762") || lower.contains("7.62")) {
+			return "7.62";
+		}
+		if (lower.startsWith("145") || lower.contains("14.5")) {
+			return "14.5";
+		}
+		ShellKind guessed = guessShellKind(shellId);
+		if (guessed != null) {
+			return guessed.name();
+		}
+		return shellId.length() > 6 ? shellId.substring(0, 6).toUpperCase(Locale.ROOT) : shellId.toUpperCase(Locale.ROOT);
+	}
+
+	private static String formatCaliberNumber(float cal) {
+		if (!Float.isFinite(cal) || cal <= 0.0f) {
+			return "MG";
+		}
+		int rounded = Math.round(cal);
+		if (Math.abs(cal - rounded) < 0.05f) {
+			return Integer.toString(rounded);
+		}
+		int tenths = Math.round(cal * 10.0f);
+		if (Math.abs(cal * 10.0f - tenths) < 0.05f) {
+			return String.format(Locale.ROOT, "%.1f", cal);
+		}
+		return String.format(Locale.ROOT, "%.2f", cal);
 	}
 
 	private static String formatCompactSeatLabel(SeatDef seatDef) {

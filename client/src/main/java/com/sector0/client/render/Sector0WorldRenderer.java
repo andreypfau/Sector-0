@@ -1991,11 +1991,11 @@ public final class Sector0WorldRenderer {
 		if (lower.contains("heat") || lower.contains("bk") || lower.contains("m830")) {
 			return ShellKind.HEAT;
 		}
-		if (lower.contains("_he") || lower.endsWith("he") || lower.contains("of") || lower.contains("m908")) {
-			return ShellKind.HE;
-		}
 		if (lower.contains("aphe") || lower.contains("br412")) {
 			return ShellKind.APHE;
+		}
+		if (lower.contains("_he") || lower.endsWith("he") || lower.contains("of") || lower.contains("m908")) {
+			return ShellKind.HE;
 		}
 		return ShellKind.APFSDS;
 	}

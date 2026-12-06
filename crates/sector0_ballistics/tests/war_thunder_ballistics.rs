@@ -1226,3 +1226,398 @@ fn realistic_m830a1_heat_and_m908_he_behavior_against_abrams_and_deco_tracing() 
         deco_hits.len()
     );
 }
+
+fn load_vehicle_pack(id: &str) -> (GeoModel, VehicleSpec) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/vehicles")
+        .join(id);
+    let geo_str = std::fs::read_to_string(dir.join(format!("{id}.geo.json")))
+        .unwrap_or_else(|e| panic!("failed to read {id}.geo.json: {e}"));
+    let spec_str = std::fs::read_to_string(dir.join(format!("{id}.sector0.json")))
+        .unwrap_or_else(|e| panic!("failed to read {id}.sector0.json: {e}"));
+    (
+        parse_geo_json(&geo_str).unwrap_or_else(|e| panic!("failed to parse {id} geo: {e}")),
+        parse_vehicle_spec(&spec_str).unwrap_or_else(|e| panic!("failed to parse {id} spec: {e}")),
+    )
+}
+
+fn plate_world_center(spec: &VehicleSpec, bones: &BoneWorldTransforms, plate_id: &str) -> DVec3 {
+    let plate = spec
+        .armor_plates
+        .iter()
+        .find(|p| p.id == plate_id)
+        .unwrap_or_else(|| panic!("missing armor plate `{plate_id}` in {}", spec.id));
+    let mat = bones
+        .get(&plate.parent_bone)
+        .unwrap_or_else(|| panic!("missing bone `{}` in {}", plate.parent_bone, spec.id));
+    mat.transform_point3(glam::Vec3::from_array(plate.center))
+        .as_dvec3()
+}
+
+fn module_world_center(spec: &VehicleSpec, bones: &BoneWorldTransforms, module_id: &str) -> DVec3 {
+    let module = spec
+        .find_module(module_id)
+        .unwrap_or_else(|| panic!("missing module `{module_id}` in {}", spec.id));
+    let mat = bones
+        .get(&module.parent_bone)
+        .unwrap_or_else(|| panic!("missing bone `{}` in {}", module.parent_bone, spec.id));
+    mat.transform_point3(glam::Vec3::from_array(module.center))
+        .as_dvec3()
+}
+
+#[test]
+fn t90m_relikt_era_carousel_turret_toss_bustle_blowout_and_autoloader() {
+    let (_abrams_geo, abrams_spec) = load_abrams();
+    let m830a1 = abrams_spec.find_shell("m830a1").unwrap();
+
+    let (geo, spec) = load_vehicle_pack("t90m_proryv");
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("3bm60_apfsds").unwrap();
+
+    // 1) Relikt side skirt ERA stops M830A1 HEAT (480 mm CE < 65 * 7.5 = 487.5 mm CE),
+    //    depletes its charge, then a 2nd M830A1 punches through cleanly.
+    let mut era_dmg = VehicleDamageState::new(&spec);
+    assert_eq!(
+        era_dmg.firepower_factors().reload_time_mult,
+        1.0,
+        "3-crew T-90M autoloader must keep reload_time_mult == 1.0 without a Loader seat"
+    );
+    let era_center = plate_world_center(&spec, &bones, "hull_skirt_era_left_1");
+    let ray_dir = DVec3::X;
+    let ray_origin = era_center - ray_dir * 2.0;
+
+    let hit1 = resolve_vehicle_hit(
+        &spec,
+        &mut era_dmg,
+        &bones,
+        m830a1,
+        ray_origin,
+        ray_dir,
+        m830a1.muzzle_velocity_mps,
+        901,
+    )
+    .expect("1st HEAT shot into T-90M Relikt must hit");
+    assert_eq!(hit1.kind, ImpactKind::NonPenetration);
+    assert!(hit1.era_detonated_pos.is_some());
+    assert_eq!(era_dmg.era_charges("hull_skirt_era_left_1"), 0);
+
+    let hit2 = resolve_vehicle_hit(
+        &spec,
+        &mut era_dmg,
+        &bones,
+        m830a1,
+        ray_origin,
+        ray_dir,
+        m830a1.muzzle_velocity_mps,
+        902,
+    )
+    .expect("2nd HEAT shot through depleted Relikt must hit");
+    assert_eq!(hit2.kind, ImpactKind::Penetration);
+
+    // 2) Hitting hull_carousel_ammo triggers catastrophic TurretToss.
+    let mut carousel_dmg = VehicleDamageState::new(&spec);
+    let carousel_center = module_world_center(&spec, &bones, "hull_carousel_ammo");
+    let carousel_hit = resolve_vehicle_hit(
+        &spec,
+        &mut carousel_dmg,
+        &bones,
+        apfsds,
+        carousel_center - DVec3::X * 3.0,
+        DVec3::X,
+        apfsds.muzzle_velocity_mps,
+        903,
+    )
+    .expect("side shot into T-90M hull_carousel_ammo must hit");
+    assert_eq!(carousel_hit.kind, ImpactKind::TurretToss);
+    assert!(carousel_hit.detach_turret);
+    assert!(carousel_dmg.turret_detached);
+    assert!(carousel_dmg.knocked_out);
+
+    // 3) Hitting bustle_ammo with intact turret_blast_door triggers Blowout without turret toss.
+    let mut bustle_dmg = VehicleDamageState::new(&spec);
+    let bustle_center = module_world_center(&spec, &bones, "bustle_ammo");
+    let bustle_hit = resolve_vehicle_hit(
+        &spec,
+        &mut bustle_dmg,
+        &bones,
+        apfsds,
+        bustle_center - DVec3::X * 3.0,
+        DVec3::X,
+        apfsds.muzzle_velocity_mps,
+        904,
+    )
+    .expect("side shot into T-90M bustle_ammo must hit");
+    assert_eq!(bustle_hit.kind, ImpactKind::Blowout);
+    assert!(bustle_hit.blowout_triggered);
+    assert!(!bustle_hit.detach_turret);
+    assert!(!bustle_dmg.knocked_out);
+    assert_eq!(bustle_dmg.surviving_crew_count(), 3);
+    assert_eq!(bustle_dmg.firepower_factors().reload_time_mult, 1.0);
+}
+
+#[test]
+fn leopard_2a7v_spaced_wedge_attenuates_heat_and_ammo_blowout_vs_turret_toss() {
+    let (_abrams_geo, abrams_spec) = load_abrams();
+    let m830a1 = abrams_spec.find_shell("m830a1").unwrap();
+
+    let (geo, spec) = load_vehicle_pack("leopard_2a7v");
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("dm63a1_apfsds").unwrap();
+
+    // 1) Front shot into spaced turret cheek wedge attenuates & stops M830A1 HEAT.
+    let mut wedge_dmg = VehicleDamageState::new(&spec);
+    let wedge_center = plate_world_center(&spec, &bones, "turret_cheek_wedge_left");
+    let wedge_origin = DVec3::new(wedge_center.x, wedge_center.y, wedge_center.z - 3.0);
+    let layers = trace_armor_layers(&spec, &bones, wedge_origin, DVec3::Z);
+    let layer_ids: Vec<&str> = layers
+        .iter()
+        .map(|h| spec.armor_plates[h.plate_index].id.as_str())
+        .collect();
+    assert!(
+        layer_ids.contains(&"turret_cheek_wedge_left") && layer_ids.contains(&"turret_cheek_left"),
+        "expected ray to traverse spaced wedge + composite cheek, got {layer_ids:?}"
+    );
+    let wedge_hit = resolve_vehicle_hit(
+        &spec,
+        &mut wedge_dmg,
+        &bones,
+        m830a1,
+        wedge_origin,
+        DVec3::Z,
+        m830a1.muzzle_velocity_mps,
+        911,
+    )
+    .expect("front shot into Leopard spaced wedge must hit");
+    assert_eq!(wedge_hit.kind, ImpactKind::NonPenetration);
+    assert!(
+        wedge_hit.xray.effective_armor_mm > m830a1.pen_0deg_mm,
+        "spaced wedge + composite cheek must exceed M830A1 penetration, got {} mm",
+        wedge_hit.xray.effective_armor_mm
+    );
+    assert_eq!(wedge_dmg.surviving_crew_count(), 4);
+    for m in &wedge_dmg.modules {
+        if m.kind.is_crew() || matches!(m.kind, ModuleKind::Breech | ModuleKind::AmmoRack) {
+            assert_eq!(
+                m.hp, m.max_hp,
+                "non-penetrating HEAT on Leopard wedge must not damage interior module {}",
+                m.id
+            );
+        }
+    }
+
+    // 2) Hitting hull_front_ammo triggers TurretToss.
+    let mut hull_dmg = VehicleDamageState::new(&spec);
+    let hull_ammo_center = module_world_center(&spec, &bones, "hull_front_ammo");
+    let hull_hit = resolve_vehicle_hit(
+        &spec,
+        &mut hull_dmg,
+        &bones,
+        apfsds,
+        hull_ammo_center - DVec3::X * 3.0,
+        DVec3::X,
+        apfsds.muzzle_velocity_mps,
+        912,
+    )
+    .expect("side shot into Leopard hull_front_ammo must hit");
+    assert_eq!(hull_hit.kind, ImpactKind::TurretToss);
+    assert!(hull_hit.detach_turret);
+    assert!(hull_dmg.turret_detached);
+
+    // 3) Hitting bustle_ammo with intact blast door triggers safe Blowout.
+    let mut bustle_dmg = VehicleDamageState::new(&spec);
+    let bustle_center = module_world_center(&spec, &bones, "bustle_ammo");
+    let bustle_hit = resolve_vehicle_hit(
+        &spec,
+        &mut bustle_dmg,
+        &bones,
+        apfsds,
+        bustle_center - DVec3::X * 3.0,
+        DVec3::X,
+        apfsds.muzzle_velocity_mps,
+        913,
+    )
+    .expect("side shot into Leopard bustle_ammo must hit");
+    assert_eq!(bustle_hit.kind, ImpactKind::Blowout);
+    assert!(bustle_hit.blowout_triggered);
+    assert!(!bustle_hit.detach_turret);
+    assert_eq!(bustle_dmg.surviving_crew_count(), 4);
+}
+
+#[test]
+fn t72b3_kontakt5_attenuates_heat_and_radiator_destruction_derates_without_fire_or_immobilize() {
+    let (_abrams_geo, abrams_spec) = load_abrams();
+    let m830a1 = abrams_spec.find_shell("m830a1").unwrap();
+    let (_t55_geo, t55_spec) = load_vehicle_pack("t55am");
+    let heat_100 = t55_spec.find_shell("3bk17m_heat").unwrap();
+
+    let (geo, spec) = load_vehicle_pack("t72b3");
+    let bones = rest_bones(&geo, &spec);
+    let heat_125 = spec.find_shell("3bk18m_heat").unwrap();
+
+    // 1) Kontakt-5 ERA on turret cheek attenuates & stops M830A1 HEAT and depletes ERA charge.
+    let mut cheek_dmg = VehicleDamageState::new(&spec);
+    let cheek_era_center = plate_world_center(&spec, &bones, "turret_cheek_era_left");
+    let cheek_hit = resolve_vehicle_hit(
+        &spec,
+        &mut cheek_dmg,
+        &bones,
+        m830a1,
+        cheek_era_center - DVec3::Z * 2.5,
+        DVec3::Z,
+        m830a1.muzzle_velocity_mps,
+        921,
+    )
+    .expect("front shot into T-72B3 Kontakt-5 cheek must hit");
+    assert_eq!(cheek_hit.kind, ImpactKind::NonPenetration);
+    assert!(cheek_hit.era_detonated_pos.is_some());
+    assert_eq!(cheek_dmg.era_charges("turret_cheek_era_left"), 0);
+
+    // Kontakt-5 side skirt stops 390 mm HEAT on shot 1, then depleted skirt is penetrated on shot 2.
+    let mut skirt_dmg = VehicleDamageState::new(&spec);
+    let skirt_center = plate_world_center(&spec, &bones, "hull_skirt_era_k5_left");
+    let skirt_origin = skirt_center - DVec3::X * 2.0;
+    let s1 = resolve_vehicle_hit(
+        &spec,
+        &mut skirt_dmg,
+        &bones,
+        heat_100,
+        skirt_origin,
+        DVec3::X,
+        heat_100.muzzle_velocity_mps,
+        922,
+    )
+    .expect("1st HEAT shot into T-72B3 K-5 skirt must hit");
+    assert_eq!(s1.kind, ImpactKind::NonPenetration);
+    assert!(s1.era_detonated_pos.is_some());
+    assert_eq!(skirt_dmg.era_charges("hull_skirt_era_k5_left"), 0);
+    let s2 = resolve_vehicle_hit(
+        &spec,
+        &mut skirt_dmg,
+        &bones,
+        heat_100,
+        skirt_origin,
+        DVec3::X,
+        heat_100.muzzle_velocity_mps,
+        923,
+    )
+    .expect("2nd HEAT shot through depleted K-5 skirt must hit");
+    assert_eq!(s2.kind, ImpactKind::Penetration);
+
+    // 2) Destroying `radiator` (kind: Engine) with HEAT must NOT immobilize, NOT set
+    //    FLAG_ENGINE_DISABLED, and NOT ignite a fuel fire, while derating engine_power_mult < 1.0.
+    let mut rad_dmg = VehicleDamageState::new(&spec);
+    // Aim horizontally through upper rear side at radiator height (y=20.2 u > engine top 18.4 u)
+    // and z=44.5 u (behind engine rear 42.3 u), so only radiator is destroyed while engine stays intact.
+    let rad_y = 20.2 / 16.0;
+    let rad_z = 44.5 / 16.0;
+    let rad_hit = resolve_vehicle_hit(
+        &spec,
+        &mut rad_dmg,
+        &bones,
+        heat_125,
+        DVec3::new(-3.0, rad_y, rad_z),
+        DVec3::X,
+        heat_125.muzzle_velocity_mps,
+        924,
+    )
+    .expect("side shot into T-72B3 radiator must hit");
+    assert_eq!(rad_hit.kind, ImpactKind::Penetration);
+    assert!(
+        rad_dmg.find_module("radiator").unwrap().destroyed,
+        "radiator module must be destroyed by direct HEAT jet"
+    );
+    assert!(
+        !rad_dmg.find_module("engine").unwrap().destroyed,
+        "main engine block must remain intact for isolated radiator test"
+    );
+    let mob = rad_dmg.mobility_factors();
+    assert!(
+        mob.can_drive,
+        "destroying coolant radiator alone must NOT immobilize T-72B3"
+    );
+    assert!(
+        mob.engine_power_mult < 1.0 && mob.engine_power_mult > 0.0,
+        "destroyed radiator must derate engine_power_mult, got {}",
+        mob.engine_power_mult
+    );
+    assert_eq!(
+        rad_dmg.state_flags() & sector0_protocol::messages::FLAG_ENGINE_DISABLED,
+        0,
+        "destroyed radiator must NOT set FLAG_ENGINE_DISABLED"
+    );
+    assert!(
+        !rad_dmg.fuel_fire_active,
+        "puncturing coolant radiator with HEAT must NOT ignite an engine fuel fire"
+    );
+}
+
+#[test]
+fn t55am_aphe_internal_burst_and_dead_loader_doubles_reload_time() {
+    let (geo, spec) = load_vehicle_pack("t55am");
+    let bones = rest_bones(&geo, &spec);
+    let aphe = spec.find_shell("br412d_aphe").unwrap();
+    let apfsds = spec.find_shell("3bm25_apfsds").unwrap();
+
+    // 1) BR-412D APHE penetrating side hull bursts internally after fuse delay, damaging multiple modules/crew.
+    let mut burst_dmg = VehicleDamageState::new(&spec);
+    let hit = resolve_vehicle_hit(
+        &spec,
+        &mut burst_dmg,
+        &bones,
+        aphe,
+        DVec3::new(-3.0, 13.0 / 16.0, -21.0 / 16.0),
+        DVec3::X,
+        aphe.muzzle_velocity_mps,
+        931,
+    )
+    .expect("BR-412D side hull shot on T-55AM must hit");
+    assert!(
+        matches!(hit.kind, ImpactKind::Penetration | ImpactKind::TurretToss),
+        "expected APHE penetration/detonation, got {:?}",
+        hit.kind
+    );
+    assert!(
+        hit.xray.aphe_burst_point.is_some(),
+        "BR-412D APHE must record an internal burst point"
+    );
+    assert!(
+        hit.xray.spall_rays.len() >= 12,
+        "APHE spherical burst must generate fragment rays, got {}",
+        hit.xray.spall_rays.len()
+    );
+    assert!(
+        hit.xray.module_deltas.len() >= 2,
+        "APHE internal burst must damage multiple crew/modules, got {:?}",
+        hit.xray.module_deltas
+    );
+
+    // 2) Killing T-55AM loader (4-crew manual loader) doubles reload_time_mult (~2.0).
+    let mut loader_dmg = VehicleDamageState::new(&spec);
+    assert!((loader_dmg.firepower_factors().reload_time_mult - 1.0).abs() < 1e-4);
+    let loader_center = module_world_center(&spec, &bones, "loader");
+    let loader_hit = resolve_vehicle_hit(
+        &spec,
+        &mut loader_dmg,
+        &bones,
+        apfsds,
+        DVec3::new(loader_center.x + 3.0, loader_center.y, loader_center.z),
+        DVec3::NEG_X,
+        apfsds.muzzle_velocity_mps,
+        932,
+    )
+    .expect("turret right-side shot into T-55AM loader must hit");
+    assert_eq!(loader_hit.kind, ImpactKind::Penetration);
+    assert!(
+        !loader_dmg.is_crew_alive(ModuleKind::Loader),
+        "T-55AM loader must be killed"
+    );
+    assert!(
+        !loader_dmg.knocked_out,
+        "T-55AM must stay operational (not knocked out) with 3 surviving crew"
+    );
+    assert!(
+        (loader_dmg.firepower_factors().reload_time_mult - 2.0).abs() < 1e-4,
+        "killing T-55AM loader must double reload_time_mult, got {}",
+        loader_dmg.firepower_factors().reload_time_mult
+    );
+}

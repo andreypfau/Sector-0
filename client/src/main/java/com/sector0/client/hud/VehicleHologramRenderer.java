@@ -9,6 +9,7 @@ import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -250,8 +251,8 @@ public final class VehicleHologramRenderer {
 			}
 		}
 
-		HealthTier leftTrackTier = resolveModuleTier("left_track", ModuleKind.TRANSMISSION, statusById, flags, crewAliveMask);
-		HealthTier rightTrackTier = resolveModuleTier("right_track", ModuleKind.TRANSMISSION, statusById, flags, crewAliveMask);
+		HealthTier leftTrackTier = resolveModuleTier("left_track", ModuleKind.TRANSMISSION, false, statusById, flags, crewAliveMask);
+		HealthTier rightTrackTier = resolveModuleTier("right_track", ModuleKind.TRANSMISSION, false, statusById, flags, crewAliveMask);
 
 		List<ProjectedQuad> trackQuads = new ArrayList<>(2);
 		List<ProjectedQuad> hullQuads = new ArrayList<>(2);
@@ -313,7 +314,7 @@ public final class VehicleHologramRenderer {
 			if (isTurret) {
 				continue;
 			}
-			HealthTier tier = resolveModuleTier(mod.id(), mod.kind(), statusById, flags, crewAliveMask);
+			HealthTier tier = resolveModuleTier(mod.id(), mod.kind(), mod.blowoutPanel(), statusById, flags, crewAliveMask);
 			// Skip undamaged fuel tanks to keep hull diagram ultra-clean; show them immediately when hit!
 			if (mod.kind() == ModuleKind.FUEL_TANK && tier == HealthTier.UNDAMAGED) {
 				continue;
@@ -395,7 +396,7 @@ public final class VehicleHologramRenderer {
 				if (!isTurretBone(geo, mod.parentBone(), turretRootIdx)) {
 					continue;
 				}
-				HealthTier tier = resolveModuleTier(mod.id(), mod.kind(), statusById, flags, crewAliveMask);
+				HealthTier tier = resolveModuleTier(mod.id(), mod.kind(), mod.blowoutPanel(), statusById, flags, crewAliveMask);
 				// Keep turret_drive compact or merged when undamaged so crew & breech stay crystal clear.
 				if (mod.kind() == ModuleKind.TURRET_DRIVE && tier == HealthTier.UNDAMAGED) {
 					continue;
@@ -531,27 +532,36 @@ public final class VehicleHologramRenderer {
 		return new ProjectedQuad(x0, y0, x1, y1, x2, y2, x3, y3, depth, fillArgb, edgeArgb, groupId, turretMounted);
 	}
 
-	private static HealthTier resolveModuleTier(
+	static HealthTier resolveModuleTier(
 		String id,
 		ModuleKind kind,
+		boolean blowoutPanel,
 		Map<String, ModuleStatusEntry> statusById,
 		int flags,
 		int crewAliveMask
 	) {
-		if ("engine".equals(id) && (flags & Sector0Flags.FLAG_ENGINE_DISABLED) != 0) {
+		ModuleStatusEntry entry = statusById.get(id);
+		String lowerId = id != null ? id.toLowerCase(Locale.ROOT) : "";
+		boolean isRadiator = lowerId.contains("radiator");
+		boolean isTrack = lowerId.contains("track");
+
+		// Exclude radiator modules from FLAG_ENGINE_DISABLED knockout; only force DESTROYED when no explicit alive entry is present.
+		if (kind == ModuleKind.ENGINE && !isRadiator && (flags & Sector0Flags.FLAG_ENGINE_DISABLED) != 0) {
+			if (entry == null || entry.destroyed() || entry.hpRatio() <= 0.0f) {
+				return HealthTier.DESTROYED;
+			}
+		}
+		if (kind == ModuleKind.TRANSMISSION && !isTrack && (flags & Sector0Flags.FLAG_TRANSMISSION_DISABLED) != 0) {
 			return HealthTier.DESTROYED;
 		}
-		if ("transmission".equals(id) && (flags & Sector0Flags.FLAG_TRANSMISSION_DISABLED) != 0) {
+		if (kind == ModuleKind.BREECH && (flags & Sector0Flags.FLAG_BREECH_DISABLED) != 0) {
 			return HealthTier.DESTROYED;
 		}
-		if ("breech".equals(id) && (flags & Sector0Flags.FLAG_BREECH_DISABLED) != 0) {
-			return HealthTier.DESTROYED;
-		}
-		if (("turret_ring".equals(id) || "turret_drive".equals(id))
+		if ((kind == ModuleKind.TURRET_RING || kind == ModuleKind.TURRET_DRIVE)
 			&& (flags & Sector0Flags.FLAG_TURRET_RING_DISABLED) != 0) {
 			return HealthTier.DESTROYED;
 		}
-		if ("bustle_ammo".equals(id) && (flags & Sector0Flags.FLAG_BLOWOUT_VENTING) != 0) {
+		if (kind == ModuleKind.AMMO_RACK && blowoutPanel && (flags & Sector0Flags.FLAG_BLOWOUT_VENTING) != 0) {
 			return HealthTier.DESTROYED;
 		}
 		if (kind.isCrew() && crewAliveMask >= 0) {
@@ -566,7 +576,6 @@ public final class VehicleHologramRenderer {
 				return HealthTier.DESTROYED;
 			}
 		}
-		ModuleStatusEntry entry = statusById.get(id);
 		if (entry == null) {
 			return HealthTier.UNDAMAGED;
 		}

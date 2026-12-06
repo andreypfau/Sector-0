@@ -1,6 +1,8 @@
 package com.sector0.client.input;
 
+import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.model.VehicleSpec.SeatRole;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import java.util.List;
@@ -208,10 +210,35 @@ public final class OpticsState {
 		if (lower.startsWith("commander") || lower.contains("citv") || lower.contains("peri") || lower.contains("kalina")) {
 			return FirstPersonOpticRole.COMMANDER;
 		}
-		if (lower.startsWith("rcws") || lower.contains("crows") || lower.contains("kord")) {
+		if (lower.startsWith("rcws") || lower.contains("crows") || lower.contains("kord")
+			|| lower.contains("cupola") || lower.contains("nsvt") || lower.contains("dshk")) {
 			return FirstPersonOpticRole.RCWS;
 		}
 		return FirstPersonOpticRole.GUNNER;
+	}
+
+	/**
+	 * Grants panoramic Hunter-Killer capability only when a commander optic provides FLIR or LRF
+	 * (matching Rust server: Abrams CITV, T-90M Kalina, Leopard 2A7V PERI R17A3; excludes TKN-3/TKN-1).
+	 */
+	public static boolean hasHunterKiller(VehicleSpec spec) {
+		if (spec == null) {
+			return false;
+		}
+		for (SeatDef s : spec.seats()) {
+			if (s.role() == SeatRole.COMMANDER_SIGHT && s.opticId() != null) {
+				OpticDef o = spec.findOptic(s.opticId()).orElse(null);
+				if (o != null && (o.hasFlir() || o.hasLrf())) {
+					return true;
+				}
+			}
+		}
+		for (OpticDef o : spec.optics()) {
+			if (classifyOpticRole(o.id()) == FirstPersonOpticRole.COMMANDER && (o.hasFlir() || o.hasLrf())) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	public float currentZoom(OpticDef optic) {
