@@ -679,7 +679,7 @@ public final class XRayProjection {
 		List<Vector3f> trackPts3d = buildTrackSilhouettePoints(spec, bones);
 		List<Vector3f> hullPts3d = buildHullSilhouettePoints(spec, invU);
 		List<Vector3f> turretPts3d = buildTurretSilhouettePoints(spec, bones, invU);
-		Vector3f[] barrelPts3d = buildBarrelEndpoints(spec, bones);
+		Vector3f[] barrelPts3d = buildBarrelEndpoints(spec, geo, bones);
 
 		List<Vector3f> viewSamples = new ArrayList<>(64);
 		for (Vector3f p : trackPts3d) collectViewSample(viewRot, p, viewSamples);
@@ -1025,14 +1025,17 @@ public final class XRayProjection {
 		return pts;
 	}
 
-	private static Vector3f[] buildBarrelEndpoints(VehicleSpec spec, Map<String, Matrix4f> bones) {
+	static Vector3f[] buildBarrelEndpoints(VehicleSpec spec, GeoModel geo, Map<String, Matrix4f> bones) {
 		for (WeaponDef w : spec.weapons()) {
 			if (w.role() == WeaponRole.MAIN_CANNON) {
 				Matrix4f barrelBone = bones.get(w.parentBone());
 				if (barrelBone != null) {
 					float[] mp = w.muzzlePos();
+					float breechZ = geo.findBone(w.parentBone())
+						.map(b -> b.pivot()[2])
+						.orElse(mp[2] + 64.0f);
 					Vector3f muzzle = barrelBone.transformPosition(new Vector3f(mp[0], mp[1], mp[2]));
-					Vector3f breech = barrelBone.transformPosition(new Vector3f(mp[0], mp[1], mp[2] + 64.0f));
+					Vector3f breech = barrelBone.transformPosition(new Vector3f(mp[0], mp[1], breechZ));
 					return new Vector3f[] {breech, muzzle};
 				}
 				break;

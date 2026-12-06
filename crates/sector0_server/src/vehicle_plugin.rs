@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bevy_app::{App, FixedPreUpdate, FixedUpdate, Plugin};
 use bevy_ecs::component::Component;
@@ -89,8 +89,16 @@ pub struct VehicleCatalog {
 impl VehicleCatalog {
     pub fn load_default() -> Self {
         let mut entries = HashMap::new();
-        let vehicles_root = Path::new("assets/vehicles");
-        if let Ok(read_dir) = std::fs::read_dir(vehicles_root) {
+        let vehicles_root = [
+            PathBuf::from("assets/vehicles"),
+            PathBuf::from("../../assets/vehicles"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/vehicles"),
+        ]
+        .into_iter()
+        .find(|p| p.is_dir());
+        if let Some(vehicles_root) = vehicles_root
+            && let Ok(read_dir) = std::fs::read_dir(&vehicles_root)
+        {
             for dir_entry in read_dir.flatten() {
                 let path = dir_entry.path();
                 if !path.is_dir() {
@@ -2045,11 +2053,7 @@ fn apply_vehicle_input(
     let valid_ammo_slot = usize::from(msg.selected_ammo_slot) < main_ammo_len;
     let has_ess = spec_opt.is_some_and(|s| s.mobility.has_ess);
     let has_ir_spotlight = spec_opt.is_some_and(|s| s.optics.iter().any(|o| o.has_ir_spotlight));
-    let has_commander_sight = spec_opt.is_some_and(|s| {
-        s.optics
-            .iter()
-            .any(|o| o.id.contains("commander") || o.id.contains("citv"))
-    });
+    let has_hunter_killer = spec_opt.is_some_and(has_hunter_killer);
     let aim_world = glam::DVec3::new(
         f64::from(msg.aim_world[0]),
         f64::from(msg.aim_world[1]),
@@ -2088,7 +2092,7 @@ fn apply_vehicle_input(
     }
     if controls_main || matches!(occ.role, SeatRole::CommanderSight) {
         v.ir_spotlight_on = msg.ir_spotlight_on && has_ir_spotlight;
-        let next_hk = msg.hunter_killer_active && has_commander_sight;
+        let next_hk = msg.hunter_killer_active && has_hunter_killer;
         if next_hk && !v.hunter_killer_active {
             // Latch current world turret azimuth on entering Hunter-Killer mode.
             let world_turret_fwd = v.chassis.rotation()
@@ -4111,6 +4115,29 @@ fn send_crew_voice(
     }
 }
 
+fn has_hunter_killer(spec: &VehicleSpec) -> bool {
+    let seat_hk = spec.seats.iter().any(|s| {
+        s.role == SeatRole::CommanderSight
+            && s.optic_id.as_deref().is_some_and(|oid| {
+                spec.optics
+                    .iter()
+                    .find(|o| o.id == oid)
+                    .is_some_and(|o| o.has_flir || o.has_lrf)
+            })
+    });
+    if seat_hk {
+        return true;
+    }
+    spec.optics.iter().any(|o| {
+        let lower = o.id.to_ascii_lowercase();
+        (lower.starts_with("commander")
+            || lower.contains("citv")
+            || lower.contains("peri")
+            || lower.contains("kalina"))
+            && (o.has_flir || o.has_lrf)
+    })
+}
+
 fn apply_barrel_scatter(dir: glam::DVec3, max_deg: f32, seed: u64) -> glam::DVec3 {
     let h1 = seed
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -4134,4 +4161,48 @@ fn apply_barrel_scatter(dir: glam::DVec3, max_deg: f32, seed: u64) -> glam::DVec
         f64::from(scattered.y),
         f64::from(scattered.z),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_hunter_killer_matches_java_optics_state_predicate() {
+        let catalog = VehicleCatalog::load_default();
+        assert!(has_hunter_killer(
+            catalog.get("m1a2_sepv3_abrams").expect("abrams")
+        ));
+        assert!(has_hunter_killer(catalog.get("t90m_proryv").expect("t90m")));
+        assert!(has_hunter_killer(
+            catalog.get("leopard_2a7v").expect("leopard")
+        ));
+        assert!(!has_hunter_killer(catalog.get("t72b3").expect("t72b3")));
+        let base = catalog.get("t55am").expect("t55am");
+        assert!(!has_hunter_killer(base));
+
+        // Matches non-"commander" PERI optic by name when FLIR or LRF is present.
+        let mut with_peri = base.clone();
+        let mut peri = with_peri.optics[0].clone();
+        peri.id = "peri_r17".to_string();
+        peri.has_flir = true;
+        peri.has_lrf = false;
+        with_peri.optics.push(peri);
+        assert!(has_hunter_killer(&with_peri));
+
+        // Matches arbitrary optic referenced by a CommanderSight seat when LRF/FLIR is present.
+        let mut with_seat_optic = base.clone();
+        let mut custom = with_seat_optic.optics[0].clone();
+        custom.id = "roof_panoramic".to_string();
+        custom.has_flir = false;
+        custom.has_lrf = true;
+        with_seat_optic.optics.push(custom);
+        let cmdr_seat = with_seat_optic
+            .seats
+            .iter_mut()
+            .find(|s| s.role == SeatRole::CommanderSight)
+            .expect("t55am commander seat");
+        cmdr_seat.optic_id = Some("roof_panoramic".to_string());
+        assert!(has_hunter_killer(&with_seat_optic));
+    }
 }

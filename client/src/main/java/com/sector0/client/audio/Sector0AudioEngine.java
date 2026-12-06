@@ -99,6 +99,7 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent DIESEL_HIGH = soundEvent("diesel.diesel_high");
 
 	private static final Map<CrewVoiceKind, SoundEvent> CREW_USA_SOUNDS = buildCrewVoiceMap("usa");
+	private static final Map<CrewVoiceKind, SoundEvent> CREW_RU_SOUNDS = buildCrewVoiceMap("ru");
 
 	private static Map<CrewVoiceKind, SoundEvent> buildCrewVoiceMap(String nationFolder) {
 		EnumMap<CrewVoiceKind, SoundEvent> map = new EnumMap<>(CrewVoiceKind.class);
@@ -332,6 +333,13 @@ public final class Sector0AudioEngine {
 		return caliberMm <= 9.0f ? MG_COAX : MG_CROWS;
 	}
 
+	public static float cannonCaliberPitchFactor(float caliberMm) {
+		if (!Float.isFinite(caliberMm)) {
+			return 1.0f;
+		}
+		return Math.clamp(120.0f / Math.max(40.0f, caliberMm), 0.90f, 1.12f);
+	}
+
 	public static SoundEvent selectImpactSound(ImpactKind kind) {
 		Objects.requireNonNull(kind, "kind");
 		return switch (kind) {
@@ -386,8 +394,15 @@ public final class Sector0AudioEngine {
 
 	public static SoundEvent selectCrewVoiceSound(NationId nation, CrewVoiceKind kind) {
 		Objects.requireNonNull(kind, "kind");
-		// shortcut: RU/DE crew voice packs fall back to USA until M3 adds native RU/DE voice packs
-		return CREW_USA_SOUNDS.get(kind);
+		if (nation == null) {
+			return CREW_USA_SOUNDS.get(kind);
+		}
+		return switch (nation) {
+			case USA -> CREW_USA_SOUNDS.get(kind);
+			case RU -> CREW_RU_SOUNDS.get(kind);
+			// shortcut: crew/de/*.ogg on disk are raw German (violates AGENTS.md Russian-accented rule); regenerate in Russian with German accent and switch DE to crew.de.*
+			case DE -> CREW_USA_SOUNDS.get(kind);
+		};
 	}
 
 	public static int crewVoicePriority(CrewVoiceKind kind) {
@@ -564,7 +579,7 @@ public final class Sector0AudioEngine {
 		double[] origin = shot.origin();
 
 		if (caliber >= 40.0f) {
-			float pitch = 0.97f + nextJitter01() * 0.06f;
+			float pitch = (0.97f + nextJitter01() * 0.06f) * cannonCaliberPitchFactor(caliber);
 			if (isLocalVehicle) {
 				playLocalNonPositional(soundManager, event, 1.15f, pitch);
 			} else {

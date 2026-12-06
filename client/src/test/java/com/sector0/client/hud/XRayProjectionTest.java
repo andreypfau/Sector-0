@@ -269,6 +269,21 @@ class XRayProjectionTest {
 		assertEquals("AMMO", ammoCallouts.getFirst().tag());
 	}
 
+	@Test
+	void derivesXRayBarrelBreechFromBarrelPivotForLongL55A1LeopardGun() {
+		VehicleAssets leo = new VehicleAssetRegistry().get("leopard_2a7v");
+		var bones = com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(
+			leo.geo(), leo.spec(), com.sector0.client.model.VehicleRigSolver.RigPose.rest()
+		);
+		Vector3f[] endpoints = XRayProjection.buildBarrelEndpoints(leo.spec(), leo.geo(), bones);
+		assertTrue(endpoints != null && endpoints.length == 2);
+		float barrelLenM = endpoints[0].distance(endpoints[1]);
+		// Leopard 2A7V L/55A1 barrel runs from pivot Z=-32u to muzzle Z=-114.4u => 82.4u = 5.15 m (> 4.0m old 64u hardcode!).
+		assertEquals(-32.0f / 16.0f, endpoints[0].z, 1e-3f, "breech Z must match barrel bone pivot Z");
+		assertEquals(-114.4f / 16.0f, endpoints[1].z, 1e-3f, "muzzle Z must match weapon muzzle_pos Z");
+		assertTrue(barrelLenM > 5.0f, "L/55A1 barrel length must exceed 5.0 m, got " + barrelLenM);
+	}
+
 	private static float segLength(ProjectedSegment s) {
 		return (float) Math.hypot(s.x1() - s.x0(), s.y1() - s.y0());
 	}

@@ -7,9 +7,12 @@ import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import java.util.ArrayList;
 import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
 import com.sector0.client.model.VehicleSpec.EngineKind;
 import com.sector0.client.model.VehicleSpec.ExhaustDef;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
+import com.sector0.client.model.VehicleSpec.ModuleKind;
+import com.sector0.client.model.VehicleSpec.NationId;
 import com.sector0.client.model.VehicleSpec.TrackSideDef;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
@@ -28,6 +31,7 @@ import com.sector0.client.state.DetachedTurretSim;
 import com.sector0.client.state.VehicleClientEntity;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -905,7 +909,7 @@ public final class Sector0ParticleEmitter {
 			prevRpmByVehicle.remove(entity.vehicleId());
 			lastTrackStampByKey.remove(((long) entity.vehicleId() << 1));
 			lastTrackStampByKey.remove(((long) entity.vehicleId() << 1) | 1L);
-			emitKnockedOutWreckSmoke(entity, interp);
+			emitKnockedOutWreckSmoke(entity, va.spec(), interp);
 		}
 
 		// Post-shot 2.5 s bore-evacuator smoke wisps trailing cleanly out of the main cannon muzzle.
@@ -1389,11 +1393,104 @@ public final class Sector0ParticleEmitter {
 		}
 	}
 
-	private void emitKnockedOutWreckSmoke(VehicleClientEntity entity, InterpolatedVehiclePose interp) {
+	public record WreckAnchors(
+		float[] turretRingGeo,
+		String engineDeckBone,
+		float[] engineDeckGeo,
+		String hatchBone,
+		float[] hatchGeo
+	) {
+	}
+
+	/**
+	 * Derives wreck fire, engine-deck smoke, and turret-hatch flame anchors directly from {@link VehicleSpec}
+	 * so lower-profile hulls/turrets (T-90M, T-72B3, T-55AM) never spawn floating flames at Abrams roof heights.
+	 */
+	public static WreckAnchors resolveWreckAnchors(VehicleSpec spec) {
+		if (spec == null) {
+			return new WreckAnchors(
+				new float[] {0.0f, 25.0f, 0.0f},
+				"hull_body",
+				new float[] {0.0f, 25.0f, 26.0f},
+				"turret",
+				new float[] {0.0f, 40.0f, 4.0f}
+			);
+		}
+		float[] hullHalf = spec.mobility().hullHalfExtentsU();
+		float hullDeckY = hullHalf[1] * 2.0f;
+
+		float[] ringGeo = new float[] {0.0f, hullDeckY, 0.0f};
+		for (ModuleDef m : spec.modules()) {
+			if (m.kind() == ModuleKind.TURRET_RING) {
+				float[] c = m.center();
+				float[] he = m.halfExtents();
+				ringGeo = new float[] {c[0], c[1] + he[1], c[2]};
+				break;
+			}
+		}
+
+		String engineBone = "hull_body";
+		float[] engineGeo = new float[] {0.0f, hullDeckY, hullHalf[2] * 0.55f};
+		for (ModuleDef m : spec.modules()) {
+			if (m.kind() == ModuleKind.ENGINE && !m.id().toLowerCase(Locale.ROOT).contains("radiator")) {
+				float[] c = m.center();
+				float[] he = m.halfExtents();
+				engineBone = m.parentBone();
+				engineGeo = new float[] {c[0], c[1] + he[1] + 2.5f, c[2]};
+				break;
+			}
+		}
+
+		String hatchBone = spec.turret().yawBone();
+		float[] hatchGeo = null;
+		for (ArmorPlateDef p : spec.armorPlates()) {
+			if (p.id().toLowerCase(Locale.ROOT).contains("turret_roof")) {
+				float[] c = p.center();
+				float[] he = p.halfExtents();
+				hatchBone = p.parentBone();
+				hatchGeo = new float[] {c[0], c[1] + he[1] + 1.0f, c[2]};
+				break;
+			}
+		}
+		if (hatchGeo == null) {
+			float maxCrewTopY = Float.NEGATIVE_INFINITY;
+			float crewZ = 0.0f;
+			for (ModuleDef m : spec.modules()) {
+				if (m.kind() == ModuleKind.COMMANDER || m.kind() == ModuleKind.GUNNER) {
+					float top = m.center()[1] + m.halfExtents()[1] + 2.0f;
+					if (top > maxCrewTopY) {
+						maxCrewTopY = top;
+						crewZ = m.center()[2];
+						hatchBone = m.parentBone();
+					}
+				}
+			}
+			hatchGeo = Float.isFinite(maxCrewTopY)
+				? new float[] {0.0f, maxCrewTopY, crewZ}
+				: new float[] {0.0f, hullDeckY + 12.0f, 0.0f};
+		}
+
+		return new WreckAnchors(ringGeo, engineBone, engineGeo, hatchBone, hatchGeo);
+	}
+
+	static int nationArmorDebrisRgb(NationId nation) {
+		if (nation == null) {
+			return 0xA89572;
+		}
+		return switch (nation) {
+			case USA -> 0xA89572;
+			case RU -> 0x556246;
+			case DE -> 0x58624C;
+		};
+	}
+
+	private void emitKnockedOutWreckSmoke(VehicleClientEntity entity, VehicleSpec spec, InterpolatedVehiclePose interp) {
 		long phase = tickCounter + entity.vehicleId() * 5L;
+		WreckAnchors anchors = resolveWreckAnchors(spec);
+		float invU = 1.0f / (spec != null && Float.isFinite(spec.unitsPerMeter()) && spec.unitsPerMeter() > 0.0f ? spec.unitsPerMeter() : 16.0f);
 		if (entity.isTurretDetached()) {
 			// Variation 1 (Catastrophic Turret-Toss Wreck): raging open turret-ring inferno, pitch-black oil plume & embers.
-			double[] ring = interp.toWorldPoint("hull_body", new float[] {0.0f, 25.0f, 0.0f}, 1.6f);
+			double[] ring = interp.toWorldPoint("hull_body", anchors.turretRingGeo(), anchors.turretRingGeo()[1] * invU);
 			if ((phase % 2) == 0) {
 				double ox = (nextUnit() - 0.5f) * 1.1;
 				double oz = (nextUnit() - 0.5f) * 1.1;
@@ -1440,7 +1537,7 @@ public final class Sector0ParticleEmitter {
 
 		// Variation 2 (Crew-KO / Engine Burn-Down Wreck, turret attached): smoldering hatches/engine deck + secondary cookoff pops.
 		if ((phase % 3) == 0) {
-			double[] deck = interp.toWorldPoint("hull_body", new float[] {0.0f, 25.0f, 26.0f}, 1.6f);
+			double[] deck = interp.toWorldPoint(anchors.engineDeckBone(), anchors.engineDeckGeo(), anchors.engineDeckGeo()[1] * invU);
 			muzzleBlastPool.spawnBillboard(
 				deck[0] + (nextUnit() - 0.5f) * 0.9, deck[1] + 0.15, deck[2] + (nextUnit() - 0.5f) * 0.9,
 				(nextUnit() - 0.5f) * 0.45f, 1.7f + nextUnit() * 0.8f, (nextUnit() - 0.5f) * 0.45f,
@@ -1454,7 +1551,7 @@ public final class Sector0ParticleEmitter {
 			);
 		}
 		if ((phase % 4) == 0) {
-			double[] hatch = interp.toWorldPoint("turret", new float[] {0.0f, 40.0f, 4.0f}, 2.4f);
+			double[] hatch = interp.toWorldPoint(anchors.hatchBone(), anchors.hatchGeo(), anchors.hatchGeo()[1] * invU);
 			muzzleBlastPool.spawnBillboard(
 				hatch[0] + (nextUnit() - 0.5f) * 0.55, hatch[1] + 0.08, hatch[2] + (nextUnit() - 0.5f) * 0.55,
 				(nextUnit() - 0.5f) * 0.35f, 1.3f + nextUnit() * 0.9f, (nextUnit() - 0.5f) * 0.35f,
@@ -1468,7 +1565,8 @@ public final class Sector0ParticleEmitter {
 		}
 		// Periodic secondary cookoff spark pops venting out of turret hatches (~every 1.8 s).
 		if ((phase % 37) == 0) {
-			double[] hatch = interp.toWorldPoint("turret", new float[] {0.0f, 41.0f, 2.0f}, 2.45f);
+			float[] hg = anchors.hatchGeo();
+			double[] hatch = interp.toWorldPoint(anchors.hatchBone(), new float[] {hg[0], hg[1] + 1.0f, hg[2]}, (hg[1] + 1.0f) * invU);
 			for (int i = 0; i < 8; i++) {
 				muzzleBlastPool.spawnSpark(
 					hatch[0], hatch[1], hatch[2],
@@ -1589,7 +1687,7 @@ public final class Sector0ParticleEmitter {
 			float maxDimM = Math.max(sz[0], Math.max(sz[1], sz[2])) / Math.max(va.spec().unitsPerMeter(), 1.0f);
 			float chunkSize = Math.clamp(maxDimM * 0.42f, 0.08f, 0.22f);
 			boolean darkMetal = info.parentBone().contains("smoke") || info.parentBone().equals("hull_rear");
-			int debrisRgb = darkMetal ? 0x3D3E40 : 0xA89572;
+			int debrisRgb = darkMetal ? 0x3D3E40 : nationArmorDebrisRgb(va.spec().nation());
 
 			for (int c = 0; c < 2; c++) {
 				float spd = 2.6f + nextUnit() * 3.8f;

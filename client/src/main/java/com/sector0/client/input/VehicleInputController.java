@@ -372,7 +372,7 @@ public final class VehicleInputController {
 		if (input.irSpotlightTogglePressed() && hasIrSpotlight(spec)) {
 			irSpotlightOn = !irSpotlightOn;
 		}
-		if (input.hunterKillerTogglePressed() && hasCommanderSight(spec)) {
+		if (input.hunterKillerTogglePressed() && OpticsState.hasHunterKiller(spec)) {
 			hunterKillerActive = !hunterKillerActive;
 		}
 		if (input.ammoSlotRequested() >= 0) {
@@ -977,23 +977,6 @@ public final class VehicleInputController {
 		}
 		for (OpticDef o : spec.optics()) {
 			if (o.hasIrSpotlight()) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	private static boolean hasCommanderSight(VehicleSpec spec) {
-		if (spec == null) {
-			return true;
-		}
-		for (SeatDef s : spec.seats()) {
-			if (s.role() == SeatRole.COMMANDER_SIGHT) {
-				return true;
-			}
-		}
-		for (OpticDef o : spec.optics()) {
-			if (OpticsState.classifyOpticRole(o.id()) == OpticsState.FirstPersonOpticRole.COMMANDER) {
 				return true;
 			}
 		}

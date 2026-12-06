@@ -36,6 +36,8 @@ import java.util.List;
 import java.util.Optional;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class VehicleInputAndOpticsTest {
 	private static final int LOCAL_PLAYER_ID = 101;
@@ -1063,6 +1065,126 @@ class VehicleInputAndOpticsTest {
 		double angleErrDeg = Math.toDegrees(Math.acos(Math.clamp(expectedDir.dot(actualDir), -1.0, 1.0)));
 		assertTrue(angleErrDeg < 0.01, "target >= 18 m must converge exact direction, err=" + angleErrDeg);
 		assertEquals(VehicleInputController.MAX_AIM_DISTANCE_M, convergedAim.subtract(turretPivot).length(), 0.5);
+	}
+
+	@Test
+	void classifiesCupolaMgOpticsAsRcwsAcrossAllRussianCupolaMounts() {
+		assertEquals(OpticsState.FirstPersonOpticRole.RCWS, OpticsState.classifyOpticRole("cupola_nsvt_sight"));
+		assertEquals(OpticsState.FirstPersonOpticRole.RCWS, OpticsState.classifyOpticRole("cupola_dshkm_sight"));
+		assertEquals(OpticsState.FirstPersonOpticRole.RCWS, OpticsState.classifyOpticRole("rcws_kord_sight"));
+		assertEquals(OpticsState.FirstPersonOpticRole.RCWS, OpticsState.classifyOpticRole("rcws_crows_sight"));
+		assertEquals(OpticsState.FirstPersonOpticRole.COMMANDER, OpticsState.classifyOpticRole("commander_kalina"));
+		assertEquals(OpticsState.FirstPersonOpticRole.COMMANDER, OpticsState.classifyOpticRole("commander_peri_r17"));
+		assertEquals(OpticsState.FirstPersonOpticRole.COMMANDER, OpticsState.classifyOpticRole("commander_tkn3"));
+		assertEquals(OpticsState.FirstPersonOpticRole.COMMANDER, OpticsState.classifyOpticRole("commander_tkn1"));
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+		"m1a2_sepv3_abrams, true",
+		"t90m_proryv,       true",
+		"leopard_2a7v,      true",
+		"t72b3,             false",
+		"t55am,             false"
+	})
+	void gatesHunterKillerByPanoramicCommanderFlirOrLrfCapability(String specId, boolean expectedHk) {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(20, specId, new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), 100L);
+		world.setLocalSeat(20, "driver_main");
+
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.hunterKillerTogglePressed(true)
+				.aimWorld(new float[] {0.0f, 65.0f, -150.0f})
+				.build(),
+			1000L
+		);
+		VehicleInput msg = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertEquals(expectedHk, controller.isHunterKillerActive(), "HK controller gate mismatch for " + specId);
+		assertEquals(expectedHk, msg.hunterKillerActive(), "HK packet flag mismatch for " + specId);
+		assertEquals(expectedHk, optics.isHunterKillerActive(), "HK optics state mismatch for " + specId);
+	}
+
+	@Test
+	void handlesT55AmFourSlotAmmoSwitchingAndLeopardNoRcwsWithoutNpe() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = new ClientWorldState();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		// 1) T-55AM accepts all 4 real shell slots (0..3) and rejects out-of-range slot 4.
+		world.apply(new VehicleSpawn(31, "t55am", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), 100L);
+		world.setLocalSeat(31, "driver_main");
+		for (int slot = 0; slot < 4; slot++) {
+			sent.clear();
+			controller.tick(
+				InputSnapshot.builder()
+					.localPlayerEntityId(LOCAL_PLAYER_ID)
+					.ammoSlotRequested(slot)
+					.aimWorld(new float[] {0.0f, 65.0f, -120.0f})
+					.build(),
+				1000L + slot * 50L
+			);
+			VehicleInput msg = assertInstanceOf(VehicleInput.class, sent.getLast());
+			assertEquals(slot, msg.selectedAmmoSlot(), "T-55AM must accept ammo slot " + slot);
+		}
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.ammoSlotRequested(4)
+				.aimWorld(new float[] {0.0f, 65.0f, -120.0f})
+				.build(),
+			1250L
+		);
+		assertEquals(3, assertInstanceOf(VehicleInput.class, sent.getLast()).selectedAmmoSlot(),
+			"T-55AM must ignore slot index 4");
+
+		// 2) Leopard 2A7V has NO RCWS seat (only 3 seats): Shift+F falls back cleanly to driver_main & cycles 3 seats with zero NPE.
+		world.clear();
+		world.apply(new VehicleSpawn(32, "leopard_2a7v", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), 2000L);
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 6.2)
+				.lookDir(0.0f, 0.0f, -1.0f)
+				.shiftHeld(true)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {0.0f, 65.0f, -100.0f})
+				.build(),
+			2050L
+		);
+		SeatAction leoEnter = assertInstanceOf(SeatAction.class, sent.getFirst());
+		assertEquals("driver_main", leoEnter.seatId(), "Leopard 2A7V Shift+F without RCWS must fall back to driver_main");
+		world.apply(new SeatOccupancy(32, List.of(new SeatOccupantEntry("driver_main", LOCAL_PLAYER_ID))), 2080L);
+
+		String[] leoCycle = {"gunner_override", "commander_sight", "driver_main"};
+		long t = 2100L;
+		for (String expectedSeat : leoCycle) {
+			sent.clear();
+			controller.tick(
+				InputSnapshot.builder()
+					.localPlayerEntityId(LOCAL_PLAYER_ID)
+					.cycleSeatNextPressed(true)
+					.opticsTogglePressed(true)
+					.aimWorld(new float[] {0.0f, 65.0f, -100.0f})
+					.build(),
+				t
+			);
+			t += 50L;
+			assertEquals(expectedSeat, assertInstanceOf(SeatAction.class, sent.getFirst()).seatId());
+			world.apply(new SeatOccupancy(32, List.of(new SeatOccupantEntry(expectedSeat, LOCAL_PLAYER_ID))), t);
+		}
 	}
 
 	private static void assertOpticsAndSeatCleared(ClientWorldState world, OpticsState optics, OpticDef optic) {

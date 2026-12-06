@@ -435,6 +435,7 @@ impl VehicleDamageState {
         self.modules.iter().any(|m| {
             m.kind == kind
                 && !(kind == ModuleKind::Transmission && is_track_module(&m.id))
+                && !(kind == ModuleKind::Engine && is_radiator_module(&m.id))
                 && (m.destroyed || m.hp <= 0.0)
         })
     }
@@ -1537,6 +1538,7 @@ fn apply_module_damage(
     }
 
     let kind = m.kind;
+    let is_radiator = is_radiator_module(&m.id);
     let destroyed_now = m.destroyed;
     let hp_ratio = if m.max_hp > 0.0 { m.hp / m.max_hp } else { 0.0 };
     let blowout_panel = m.blowout_panel;
@@ -1582,7 +1584,8 @@ fn apply_module_damage(
             }
         }
         ModuleKind::Engine
-            if !damage.knocked_out
+            if !is_radiator
+                && !damage.knocked_out
                 && !damage.fuel_fire_active
                 && destroyed_now
                 && (shell.kind == ShellKind::Heat
@@ -1752,6 +1755,10 @@ fn spall_damage_for_shell(shell: &ShellDef) -> f32 {
 
 fn is_track_module(id: &str) -> bool {
     id == "left_track" || id == "right_track"
+}
+
+fn is_radiator_module(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("radiator")
 }
 
 fn count_broken_tracks(damage: &VehicleDamageState) -> usize {

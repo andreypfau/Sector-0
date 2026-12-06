@@ -291,7 +291,7 @@ public final class VehicleXRay3DMeshBuilder {
 					out, mod.id(), mod.kind(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode
 				);
 				case AMMO_RACK -> {
-					float fillRatio = resolveAmmoFillRatio(mod, bustleAmmoCount, hullAmmoCount);
+					float fillRatio = resolveAmmoFillRatio(spec, mod, bustleAmmoCount, hullAmmoCount);
 					buildAmmoRackShells(out, mod.id(), worldCenter, boneRot, sx, sy, sz, fillRatio, st, hitcamMode);
 				}
 				case ENGINE -> buildEngineAssembly(out, mod.id(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode);
@@ -679,13 +679,20 @@ public final class VehicleXRay3DMeshBuilder {
 		));
 	}
 
-	private static float resolveAmmoFillRatio(ModuleDef mod, int bustleAmmoCount, int hullAmmoCount) {
-		int cap = Math.max(1, mod.ammoCapacity());
+	static float resolveAmmoFillRatio(VehicleSpec spec, ModuleDef mod, int bustleAmmoCount, int hullAmmoCount) {
 		if (bustleAmmoCount < 0 && hullAmmoCount < 0) {
 			return 1.0f;
 		}
-		String lower = mod.id().toLowerCase(Locale.ROOT);
-		int count = lower.contains("hull") ? Math.max(0, hullAmmoCount) : Math.max(0, bustleAmmoCount);
+		int groupCap = 0;
+		if (spec != null) {
+			for (ModuleDef m : spec.modules()) {
+				if (m.kind() == ModuleKind.AMMO_RACK && m.blowoutPanel() == mod.blowoutPanel()) {
+					groupCap += Math.max(0, m.ammoCapacity());
+				}
+			}
+		}
+		int cap = Math.max(1, groupCap > 0 ? groupCap : mod.ammoCapacity());
+		int count = mod.blowoutPanel() ? Math.max(0, bustleAmmoCount) : Math.max(0, hullAmmoCount);
 		return Math.clamp((float) count / (float) cap, 0.0f, 1.0f);
 	}
 

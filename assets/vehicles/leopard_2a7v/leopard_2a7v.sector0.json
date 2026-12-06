@@ -1,0 +1,1584 @@
+{
+  "id": "leopard_2a7v",
+  "display_name": "Leopard 2A7V",
+  "nation": "de",
+  "units_per_meter": 16,
+  "mobility": {
+    "mass_tons": 66.5,
+    "engine_power_hp": 1500,
+    "max_forward_speed_mps": 17.5,
+    "max_reverse_speed_mps": 8.6,
+    "neutral_steer_deg_per_sec": 34,
+    "suspension_stiffness": 295,
+    "suspension_damping": 52,
+    "hull_half_extents_u": [
+      28.6,
+      12.5,
+      61.8
+    ],
+    "engine_kind": "diesel",
+    "can_neutral_steer": true,
+    "has_ess": false
+  },
+  "turret": {
+    "yaw_bone": "turret",
+    "pitch_bone": "gun_mantlet",
+    "max_traverse_deg_per_sec": 40,
+    "max_elevation_deg_per_sec": 20,
+    "min_pitch_deg": -9,
+    "max_pitch_deg": 20,
+    "engine_deck_min_pitch_deg": 2,
+    "engine_deck_arc_half_deg": 45,
+    "has_stabilizer": true,
+    "rcws_yaw_bone": null,
+    "rcws_pitch_bone": null,
+    "rcws_traverse_deg_per_sec": 0,
+    "rcws_min_pitch_deg": 0,
+    "rcws_max_pitch_deg": 0,
+    "rcws_stabilized": false
+  },
+  "tracks_left": {
+    "root_bone": "tracks_left",
+    "belt_bone_to_hide": "track_belt_left",
+    "idler_bone": "idler_left",
+    "idler_center": [
+      21.6,
+      14.8,
+      -56
+    ],
+    "idler_radius": 4.5,
+    "sprocket_bone": "sprocket_gear_left",
+    "sprocket_center": [
+      21.6,
+      14.5,
+      54.5
+    ],
+    "sprocket_radius": 4.8,
+    "roadwheel_bones": [
+      "wheel_l1",
+      "wheel_l2",
+      "wheel_l3",
+      "wheel_l4",
+      "wheel_l5",
+      "wheel_l6",
+      "wheel_l7"
+    ],
+    "roadwheel_centers": [
+      [
+        21.6,
+        6.8,
+        -43.5
+      ],
+      [
+        21.6,
+        6.8,
+        -29.5
+      ],
+      [
+        21.6,
+        6.8,
+        -15.5
+      ],
+      [
+        21.6,
+        6.8,
+        -1.5
+      ],
+      [
+        21.6,
+        6.8,
+        12.5
+      ],
+      [
+        21.6,
+        6.8,
+        26.5
+      ],
+      [
+        21.6,
+        6.8,
+        40.5
+      ]
+    ],
+    "roadwheel_radius": 5.4,
+    "suspension_travel_up": 5.4,
+    "suspension_travel_down": 2.5,
+    "upper_sag": 0.4,
+    "link": {
+      "size": [
+        9.2,
+        1.2,
+        2.3
+      ],
+      "uv_origin": [
+        800,
+        122
+      ],
+      "uv_size": [
+        10,
+        2
+      ],
+      "link_spacing": 2.5
+    }
+  },
+  "tracks_right": {
+    "root_bone": "tracks_right",
+    "belt_bone_to_hide": "track_belt_right",
+    "idler_bone": "idler_right",
+    "idler_center": [
+      -21.6,
+      14.8,
+      -56
+    ],
+    "idler_radius": 4.5,
+    "sprocket_bone": "sprocket_gear_right",
+    "sprocket_center": [
+      -21.6,
+      14.5,
+      54.5
+    ],
+    "sprocket_radius": 4.8,
+    "roadwheel_bones": [
+      "wheel_r1",
+      "wheel_r2",
+      "wheel_r3",
+      "wheel_r4",
+      "wheel_r5",
+      "wheel_r6",
+      "wheel_r7"
+    ],
+    "roadwheel_centers": [
+      [
+        -21.6,
+        6.8,
+        -43.5
+      ],
+      [
+        -21.6,
+        6.8,
+        -29.5
+      ],
+      [
+        -21.6,
+        6.8,
+        -15.5
+      ],
+      [
+        -21.6,
+        6.8,
+        -1.5
+      ],
+      [
+        -21.6,
+        6.8,
+        12.5
+      ],
+      [
+        -21.6,
+        6.8,
+        26.5
+      ],
+      [
+        -21.6,
+        6.8,
+        40.5
+      ]
+    ],
+    "roadwheel_radius": 5.4,
+    "suspension_travel_up": 5.4,
+    "suspension_travel_down": 2.5,
+    "upper_sag": 0.4,
+    "link": {
+      "size": [
+        9.2,
+        1.2,
+        2.3
+      ],
+      "uv_origin": [
+        800,
+        122
+      ],
+      "uv_size": [
+        10,
+        2
+      ],
+      "link_spacing": 2.5
+    }
+  },
+  "armor_plates": [
+    {
+      "id": "hull_glacis_addon",
+      "parent_bone": "glacis_upper",
+      "center": [
+        0,
+        18,
+        -52.4
+      ],
+      "half_extents": [
+        15.4,
+        1.4,
+        9.4
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 130,
+      "material": "composite",
+      "ke_mult": 1.25,
+      "ce_mult": 1.65,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_glacis_upper",
+      "parent_bone": "glacis_upper",
+      "center": [
+        0,
+        15.4,
+        -48.2
+      ],
+      "half_extents": [
+        15.8,
+        1.4,
+        13.2
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 150,
+      "material": "composite",
+      "ke_mult": 1.35,
+      "ce_mult": 1.75,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_glacis_lower",
+      "parent_bone": "glacis_lower",
+      "center": [
+        0,
+        15.4,
+        -54.7
+      ],
+      "half_extents": [
+        15.6,
+        1.2,
+        6.8
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 280,
+      "material": "composite",
+      "ke_mult": 1.25,
+      "ce_mult": 1.55,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_side_left",
+      "parent_bone": "hull_body",
+      "center": [
+        15.4,
+        15.6,
+        6
+      ],
+      "half_extents": [
+        0.8,
+        7.2,
+        54
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 60,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_side_right",
+      "parent_bone": "hull_body",
+      "center": [
+        -15.4,
+        15.6,
+        6
+      ],
+      "half_extents": [
+        0.8,
+        7.2,
+        54
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 60,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_skirt_heavy_left",
+      "parent_bone": "skirt_left",
+      "center": [
+        28,
+        16.5,
+        -33
+      ],
+      "half_extents": [
+        1.6,
+        6,
+        23
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 110,
+      "material": "composite",
+      "ke_mult": 1.1,
+      "ce_mult": 1.5,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_skirt_spaced_left",
+      "parent_bone": "skirt_left",
+      "center": [
+        27.3,
+        16.8,
+        25
+      ],
+      "half_extents": [
+        1.1,
+        5.4,
+        34.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 35,
+      "material": "spaced",
+      "ke_mult": 0.9,
+      "ce_mult": 1.5,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_skirt_heavy_right",
+      "parent_bone": "skirt_right",
+      "center": [
+        -28,
+        16.5,
+        -33
+      ],
+      "half_extents": [
+        1.6,
+        6,
+        23
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 110,
+      "material": "composite",
+      "ke_mult": 1.1,
+      "ce_mult": 1.5,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_skirt_spaced_right",
+      "parent_bone": "skirt_right",
+      "center": [
+        -27.3,
+        16.8,
+        25
+      ],
+      "half_extents": [
+        1.1,
+        5.4,
+        34.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 35,
+      "material": "spaced",
+      "ke_mult": 0.9,
+      "ce_mult": 1.5,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_engine_deck_plate",
+      "parent_bone": "engine_deck",
+      "center": [
+        0,
+        24.8,
+        41
+      ],
+      "half_extents": [
+        15.6,
+        1.4,
+        19
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 35,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_rear_plate",
+      "parent_bone": "hull_rear",
+      "center": [
+        0,
+        17.4,
+        60.8
+      ],
+      "half_extents": [
+        15.8,
+        7.6,
+        1.1
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 40,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hull_belly_plate",
+      "parent_bone": "hull_body",
+      "center": [
+        0,
+        8.8,
+        6
+      ],
+      "half_extents": [
+        15.6,
+        0.7,
+        54
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 35,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "turret_cheek_wedge_left",
+      "parent_bone": "cheek_left",
+      "center": [
+        14.9,
+        33.2,
+        -34.2
+      ],
+      "half_extents": [
+        8.9,
+        3.6,
+        2.2
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 120,
+      "material": "spaced",
+      "ke_mult": 1.15,
+      "ce_mult": 1.9,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "turret_cheek_left",
+      "parent_bone": "cheek_left",
+      "center": [
+        14.9,
+        33.1,
+        -24.5
+      ],
+      "half_extents": [
+        8.9,
+        5.2,
+        4
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 480,
+      "material": "composite",
+      "ke_mult": 1.4,
+      "ce_mult": 1.85,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "turret_cheek_wedge_right",
+      "parent_bone": "cheek_right",
+      "center": [
+        -14.9,
+        33.2,
+        -34.2
+      ],
+      "half_extents": [
+        8.9,
+        3.6,
+        2.2
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 120,
+      "material": "spaced",
+      "ke_mult": 1.15,
+      "ce_mult": 1.9,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "turret_cheek_right",
+      "parent_bone": "cheek_right",
+      "center": [
+        -14.9,
+        33.1,
+        -24.5
+      ],
+      "half_extents": [
+        8.9,
+        5.2,
+        4
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 480,
+      "material": "composite",
+      "ke_mult": 1.4,
+      "ce_mult": 1.85,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "turret_mantlet_armor",
+      "parent_bone": "gun_mantlet",
+      "center": [
+        0,
+        33.1,
+        -27.5
+      ],
+      "half_extents": [
+        5.8,
+        3.5,
+        4.8
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 340,
+      "material": "composite",
+      "ke_mult": 1.2,
+      "ce_mult": 1.45,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "turret_side_armor_left",
+      "parent_bone": "turret_side_left",
+      "center": [
+        20.8,
+        33.2,
+        11.5
+      ],
+      "half_extents": [
+        2.5,
+        5.8,
+        24.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 210,
+      "material": "composite",
+      "ke_mult": 1.15,
+      "ce_mult": 1.45,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "turret_side_armor_right",
+      "parent_bone": "turret_side_right",
+      "center": [
+        -20.8,
+        33.2,
+        11.5
+      ],
+      "half_extents": [
+        2.5,
+        5.8,
+        24.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 210,
+      "material": "composite",
+      "ke_mult": 1.15,
+      "ce_mult": 1.45,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "turret_roof_plate",
+      "parent_bone": "turret_shell",
+      "center": [
+        0,
+        39.9,
+        1.5
+      ],
+      "half_extents": [
+        18,
+        0.8,
+        19.8
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 45,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "turret_blast_door",
+      "parent_bone": "turret_shell",
+      "center": [
+        0,
+        34.1,
+        22
+      ],
+      "half_extents": [
+        17,
+        5,
+        0.9
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 45,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": true
+    },
+    {
+      "id": "bustle_side_left",
+      "parent_bone": "bustle",
+      "center": [
+        19,
+        34.1,
+        33.2
+      ],
+      "half_extents": [
+        1.2,
+        5.2,
+        11.2
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 40,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "bustle_side_right",
+      "parent_bone": "bustle",
+      "center": [
+        -19,
+        34.1,
+        33.2
+      ],
+      "half_extents": [
+        1.2,
+        5.2,
+        11.2
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 40,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "bustle_rear",
+      "parent_bone": "bustle",
+      "center": [
+        0,
+        34.1,
+        44.5
+      ],
+      "half_extents": [
+        19,
+        5.2,
+        1.2
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 35,
+      "material": "rha",
+      "ke_mult": 1,
+      "ce_mult": 1,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "bustle_blowout_roof",
+      "parent_bone": "bustle",
+      "center": [
+        0,
+        39.8,
+        33
+      ],
+      "half_extents": [
+        17.5,
+        0.5,
+        9.8
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "thickness_mm": 15,
+      "material": "structural",
+      "ke_mult": 0.8,
+      "ce_mult": 0.8,
+      "era_charges": 0,
+      "blast_door": false
+    }
+  ],
+  "modules": [
+    {
+      "id": "bustle_ammo",
+      "kind": "ammo_rack",
+      "parent_bone": "bustle",
+      "center": [
+        0,
+        34.1,
+        33
+      ],
+      "half_extents": [
+        16.5,
+        4.4,
+        9.8
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 120,
+      "blowout_panel": true,
+      "blast_door_id": "turret_blast_door",
+      "ammo_capacity": 15,
+      "is_ready_rack": true
+    },
+    {
+      "id": "hull_front_ammo",
+      "kind": "ammo_rack",
+      "parent_bone": "hull_body",
+      "center": [
+        8.5,
+        15.5,
+        -34
+      ],
+      "half_extents": [
+        5.5,
+        5.2,
+        10.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 120,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 27
+    },
+    {
+      "id": "breech",
+      "kind": "breech",
+      "parent_bone": "turret_shell",
+      "center": [
+        0,
+        33.1,
+        -16
+      ],
+      "half_extents": [
+        3.2,
+        3.2,
+        5.8
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 185,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "turret_ring",
+      "kind": "turret_ring",
+      "parent_bone": "turret_shell",
+      "center": [
+        0,
+        24.8,
+        -3
+      ],
+      "half_extents": [
+        13,
+        1.2,
+        13
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 205,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "turret_drive",
+      "kind": "turret_drive",
+      "parent_bone": "turret_shell",
+      "center": [
+        -4.5,
+        28.1,
+        -4
+      ],
+      "half_extents": [
+        3,
+        2.5,
+        3.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 115,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "engine",
+      "kind": "engine",
+      "parent_bone": "hull_body",
+      "center": [
+        0,
+        16.5,
+        38
+      ],
+      "half_extents": [
+        11.8,
+        6.2,
+        13.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 265,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "transmission",
+      "kind": "transmission",
+      "parent_bone": "hull_body",
+      "center": [
+        0,
+        15.5,
+        55
+      ],
+      "half_extents": [
+        10.5,
+        5.2,
+        4.2
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 205,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "fuel_tank_left",
+      "kind": "fuel_tank",
+      "parent_bone": "hull_body",
+      "center": [
+        11.5,
+        16,
+        10
+      ],
+      "half_extents": [
+        3.4,
+        5,
+        11
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 140,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "fuel_tank_right",
+      "kind": "fuel_tank",
+      "parent_bone": "hull_body",
+      "center": [
+        -11.5,
+        16,
+        10
+      ],
+      "half_extents": [
+        3.4,
+        5,
+        11
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 140,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "driver",
+      "kind": "driver",
+      "parent_bone": "hull_body",
+      "center": [
+        -8.5,
+        16,
+        -37
+      ],
+      "half_extents": [
+        4,
+        4.8,
+        5.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 100,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "gunner",
+      "kind": "gunner",
+      "parent_bone": "turret_shell",
+      "center": [
+        -9,
+        32.1,
+        -11
+      ],
+      "half_extents": [
+        3.8,
+        5,
+        4.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 100,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "commander",
+      "kind": "commander",
+      "parent_bone": "turret_shell",
+      "center": [
+        -9,
+        34.1,
+        2
+      ],
+      "half_extents": [
+        3.8,
+        5,
+        4.5
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 100,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "loader",
+      "kind": "loader",
+      "parent_bone": "turret_shell",
+      "center": [
+        9,
+        33.1,
+        0
+      ],
+      "half_extents": [
+        3.8,
+        5,
+        5.2
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 100,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "left_track",
+      "kind": "transmission",
+      "parent_bone": "tracks_left",
+      "center": [
+        21.6,
+        6.8,
+        -1.5
+      ],
+      "half_extents": [
+        4.8,
+        5.4,
+        55
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 155,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "right_track",
+      "kind": "transmission",
+      "parent_bone": "tracks_right",
+      "center": [
+        -21.6,
+        6.8,
+        -1.5
+      ],
+      "half_extents": [
+        4.8,
+        5.4,
+        55
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "hp": 155,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "barrel_tube",
+      "kind": "cannon_barrel",
+      "parent_bone": "barrel",
+      "center": [
+        0.0,
+        33.1,
+        -72.1
+      ],
+      "half_extents": [
+        2.1,
+        2.1,
+        42.3
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "hp": 150.0,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "gunner_optics",
+      "kind": "optics",
+      "parent_bone": "turret_shell",
+      "center": [
+        -11.7,
+        39.6,
+        -19.95
+      ],
+      "half_extents": [
+        3.7,
+        2.4,
+        4.45
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "hp": 80.0,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    }
+  ],
+  "seats": [
+    {
+      "id": "driver_main",
+      "role": "driver_main",
+      "parent_bone": "hull_body",
+      "eye_pos": [
+        -8.8,
+        23.8,
+        -46
+      ],
+      "seat_pos": [
+        -8.5,
+        16,
+        -37
+      ],
+      "optic_id": "gunner_emes15"
+    },
+    {
+      "id": "gunner_override",
+      "role": "gunner_override",
+      "parent_bone": "turret_shell",
+      "eye_pos": [
+        -11.6,
+        39.6,
+        -24.6
+      ],
+      "seat_pos": [
+        -9,
+        32.1,
+        -11
+      ],
+      "optic_id": "gunner_emes15"
+    },
+    {
+      "id": "commander_sight",
+      "role": "commander_sight",
+      "parent_bone": "commander_sight",
+      "eye_pos": [
+        -11.5,
+        45.2,
+        -5.8
+      ],
+      "seat_pos": [
+        -9,
+        34.1,
+        2
+      ],
+      "optic_id": "commander_peri_r17"
+    }
+  ],
+  "optics": [
+    {
+      "id": "gunner_emes15",
+      "parent_bone": "gun_mantlet",
+      "pos": [
+        -11.6,
+        39.6,
+        -25
+      ],
+      "zoom_levels": [
+        1,
+        4,
+        12
+      ],
+      "has_flir": true,
+      "has_nvg": true,
+      "has_lrf": true,
+      "flir_gen": 3,
+      "reticle_style": "nato_leopard",
+      "has_ir_spotlight": false
+    },
+    {
+      "id": "commander_peri_r17",
+      "parent_bone": "commander_sight",
+      "pos": [
+        -11.5,
+        45.2,
+        -6
+      ],
+      "zoom_levels": [
+        1,
+        4,
+        12
+      ],
+      "has_flir": true,
+      "has_nvg": true,
+      "has_lrf": true,
+      "flir_gen": 3,
+      "reticle_style": "nato_leopard",
+      "has_ir_spotlight": false
+    }
+  ],
+  "headlights": [
+    {
+      "id": "headlight_left",
+      "parent_bone": "hull_body",
+      "pos": [
+        21.7,
+        19.5,
+        -61.9
+      ],
+      "dir": [
+        0,
+        -0.08,
+        -1
+      ],
+      "cone_deg": 36,
+      "range_m": 48
+    },
+    {
+      "id": "headlight_right",
+      "parent_bone": "hull_body",
+      "pos": [
+        -21.7,
+        19.5,
+        -61.9
+      ],
+      "dir": [
+        0,
+        -0.08,
+        -1
+      ],
+      "cone_deg": 36,
+      "range_m": 48
+    }
+  ],
+  "weapons": [
+    {
+      "id": "rh120_l55a1",
+      "display_name": "120mm Rh-120 L/55A1",
+      "role": "main_cannon",
+      "parent_bone": "barrel",
+      "muzzle_pos": [
+        0,
+        33.1,
+        -114.4
+      ],
+      "muzzle_dir": [
+        0,
+        0,
+        -1
+      ],
+      "casing_eject_pos": [
+        9,
+        42.1,
+        1
+      ],
+      "casing_eject_dir": [
+        0.4,
+        0.85,
+        0.2
+      ],
+      "heat_bone": "barrel",
+      "heat_per_shot": 0.24,
+      "cool_rate_per_sec": 0.025,
+      "reload_time_s": 6,
+      "rpm": 10,
+      "ammo_ids": [
+        "dm63a1_apfsds",
+        "dm12a1_heat",
+        "dm11_he"
+      ],
+      "seat_control": "driver_main",
+      "fire_with_secondary_when_unmanned": false,
+      "default_shell_weights": [
+        24,
+        10,
+        8
+      ]
+    },
+    {
+      "id": "coax_mg3a1",
+      "display_name": "7.62mm MG3A1 Coax",
+      "role": "coax_mg",
+      "parent_bone": "gun_mantlet",
+      "muzzle_pos": [
+        4,
+        33.1,
+        -35.6
+      ],
+      "muzzle_dir": [
+        0,
+        0,
+        -1
+      ],
+      "casing_eject_pos": null,
+      "casing_eject_dir": null,
+      "heat_bone": "gun_mantlet",
+      "heat_per_shot": 0.016,
+      "cool_rate_per_sec": 0.22,
+      "reload_time_s": 0,
+      "rpm": 1200,
+      "ammo_ids": [
+        "762x51_dm41"
+      ],
+      "seat_control": "driver_main",
+      "fire_with_secondary_when_unmanned": true,
+      "mag_capacity": 250,
+      "reserve_ammo": 2250,
+      "mag_reload_s": 5.5
+    }
+  ],
+  "shells": [
+    {
+      "id": "dm63a1_apfsds",
+      "display_name": "DM63A1 APFSDS-T",
+      "kind": "apfsds",
+      "caliber_mm": 120,
+      "mass_kg": 10.2,
+      "muzzle_velocity_mps": 1750,
+      "pen_0deg_mm": 760,
+      "pen_60deg_mm": 440,
+      "normalization_deg": 2,
+      "ricochet_start_deg": 76,
+      "ricochet_guaranteed_deg": 84,
+      "explosive_mass_kg": 0,
+      "blast_radius_m": 0.25,
+      "spall_cone_deg": 22,
+      "spall_rays": 18,
+      "drag_coeff": 0.00017
+    },
+    {
+      "id": "dm12a1_heat",
+      "display_name": "DM12A1 HEAT-MP",
+      "kind": "heat",
+      "caliber_mm": 120,
+      "mass_kg": 13.5,
+      "muzzle_velocity_mps": 1140,
+      "pen_0deg_mm": 480,
+      "pen_60deg_mm": 240,
+      "normalization_deg": 0,
+      "ricochet_start_deg": 72,
+      "ricochet_guaranteed_deg": 82,
+      "explosive_mass_kg": 2.2,
+      "blast_radius_m": 4.2,
+      "spall_cone_deg": 35,
+      "spall_rays": 24,
+      "drag_coeff": 0.00042
+    },
+    {
+      "id": "dm11_he",
+      "display_name": "DM11 HE-MP-T",
+      "kind": "he",
+      "caliber_mm": 120,
+      "mass_kg": 19,
+      "muzzle_velocity_mps": 1100,
+      "pen_0deg_mm": 65,
+      "pen_60deg_mm": 35,
+      "normalization_deg": 0,
+      "ricochet_start_deg": 78,
+      "ricochet_guaranteed_deg": 85,
+      "explosive_mass_kg": 3,
+      "blast_radius_m": 5.2,
+      "spall_cone_deg": 44,
+      "spall_rays": 20,
+      "drag_coeff": 0.00046
+    },
+    {
+      "id": "762x51_dm41",
+      "display_name": "7.62x51mm DM41",
+      "kind": "bullet",
+      "caliber_mm": 7.62,
+      "mass_kg": 0.0095,
+      "muzzle_velocity_mps": 835,
+      "pen_0deg_mm": 13,
+      "pen_60deg_mm": 6,
+      "normalization_deg": 1,
+      "ricochet_start_deg": 70,
+      "ricochet_guaranteed_deg": 82,
+      "explosive_mass_kg": 0,
+      "blast_radius_m": 0,
+      "spall_cone_deg": 10,
+      "spall_rays": 4,
+      "drag_coeff": 0.0012
+    }
+  ],
+  "smoke_launchers": [
+    {
+      "id": "smoke_left",
+      "parent_bone": "smoke_left",
+      "pos": [
+        25.6,
+        35,
+        4.5
+      ],
+      "dir": [
+        0,
+        0,
+        -1
+      ],
+      "charges": 8
+    },
+    {
+      "id": "smoke_right",
+      "parent_bone": "smoke_right",
+      "pos": [
+        -25.6,
+        35,
+        4.5
+      ],
+      "dir": [
+        0,
+        0,
+        -1
+      ],
+      "charges": 8
+    }
+  ],
+  "exhausts": [
+    {
+      "id": "exhaust_left",
+      "parent_bone": "skirt_left",
+      "pos": [
+        29,
+        17.2,
+        48.5
+      ],
+      "dir": [
+        1,
+        0.05,
+        0.2
+      ]
+    },
+    {
+      "id": "exhaust_right",
+      "parent_bone": "skirt_right",
+      "pos": [
+        -29,
+        17.2,
+        48.5
+      ],
+      "dir": [
+        -1,
+        0.05,
+        0.2
+      ]
+    }
+  ]
+}

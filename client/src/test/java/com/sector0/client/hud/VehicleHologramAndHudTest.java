@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.Map;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.qa.QaTelemetryCollector;
 import com.sector0.client.qa.QaTelemetryCollector.HudOverlap;
@@ -34,6 +35,8 @@ import com.sector0.client.qa.QaTelemetryCollector.HudRect;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class VehicleHologramAndHudTest {
 
@@ -469,8 +472,174 @@ class VehicleHologramAndHudTest {
 		optics.setFirstPersonOptics(false);
 		optics.setHunterKillerActive(true);
 		String hkHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, lrfState);
-		assertTrue(hkHdr.contains("CITV HUNTER-KILLER"), "expected CITV HUNTER-KILLER banner, got: " + hkHdr);
+		assertTrue(hkHdr.contains("CMDR HUNTER-KILLER"), "expected CMDR HUNTER-KILLER banner, got: " + hkHdr);
+		assertFalse(hkHdr.contains("CITV"), "HUD header must use nation-neutral CMDR label, got: " + hkHdr);
 		assertTrue(hkHdr.contains("SLEW"), "expected SLEW hint, got: " + hkHdr);
+	}
+
+	@Test
+	void multiTankHologramMatchesByModuleKindAndBlowoutPanelAndScalesDualHullAmmoRacks() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleAssets t72 = assets.get("t72b3");
+		VehicleAssets t55 = assets.get("t55am");
+		VehicleAssets t90 = assets.get("t90m_proryv");
+
+		// 1) T-72B3 vertical_drive (ModuleKind.TURRET_DRIVE) responds to FLAG_TURRET_RING_DISABLED.
+		ProjectedHologram t72RingDisabled = VehicleHologramRenderer.project(
+			t72.spec(), t72.geo(), 0.0f, 0.0f, List.of(),
+			Sector0Flags.FLAG_TURRET_RING_DISABLED, 0b1011, 84, 84
+		);
+		int vDriveFill = firstGroupFill(t72RingDisabled.moduleQuads(), "vertical_drive");
+		assertEquals(VehicleHologramRenderer.moduleFillColor(HealthTier.DESTROYED, false), vDriveFill,
+			"vertical_drive (TURRET_DRIVE) must show destroyed when FLAG_TURRET_RING_DISABLED is set");
+
+		// 2) T-72B3 radiator (ModuleKind.ENGINE) must NOT show dead engine knockout when main engine is disabled,
+		//    and must show LIGHT_DAMAGE yellow when radiator itself is hit while main engine stays undamaged.
+		ProjectedHologram t72EngineKo = VehicleHologramRenderer.project(
+			t72.spec(), t72.geo(), 0.0f, 0.0f, List.of(),
+			Sector0Flags.FLAG_ENGINE_DISABLED, 0b1011, 84, 84
+		);
+		assertEquals(VehicleHologramRenderer.moduleFillColor(HealthTier.DESTROYED, false),
+			firstGroupFill(t72EngineKo.moduleQuads(), "engine"));
+		assertEquals(VehicleHologramRenderer.moduleFillColor(HealthTier.UNDAMAGED, false),
+			firstGroupFill(t72EngineKo.moduleQuads(), "radiator"),
+			"intact radiator must not turn red just because main engine is disabled");
+
+		Map<String, ModuleVisualState> liveStatesEngineKo = Sector0HudRenderer.buildLiveModuleVisualStates(
+			t72.spec(), List.of(), Sector0Flags.FLAG_ENGINE_DISABLED, 0b1011
+		);
+		assertEquals(DamageVisualTier.DESTROYED, liveStatesEngineKo.get("engine").tier());
+		assertEquals(DamageVisualTier.INTACT, liveStatesEngineKo.get("radiator").tier(),
+			"live 3D HUD PiP must not mark intact radiator as DESTROYED when FLAG_ENGINE_DISABLED is set");
+
+		ProjectedHologram t72RadHit = VehicleHologramRenderer.project(
+			t72.spec(), t72.geo(), 0.0f, 0.0f,
+			List.of(
+				new ModuleStatusEntry("engine", 1.0f, false),
+				new ModuleStatusEntry("radiator", 0.65f, false)
+			),
+			0, 0b1011, 84, 84
+		);
+		assertEquals(VehicleHologramRenderer.moduleFillColor(HealthTier.UNDAMAGED, false),
+			firstGroupFill(t72RadHit.moduleQuads(), "engine"));
+		assertEquals(VehicleHologramRenderer.moduleFillColor(HealthTier.LIGHT_DAMAGE, false),
+			firstGroupFill(t72RadHit.moduleQuads(), "radiator"));
+
+		// Even if destroyed radiator sets FLAG_ENGINE_DISABLED, explicit alive main engine stays undamaged.
+		ProjectedHologram t72RadKoEngineAlive = VehicleHologramRenderer.project(
+			t72.spec(), t72.geo(), 0.0f, 0.0f,
+			List.of(
+				new ModuleStatusEntry("engine", 1.0f, false),
+				new ModuleStatusEntry("radiator", 0.0f, true)
+			),
+			Sector0Flags.FLAG_ENGINE_DISABLED, 0b1011, 84, 84
+		);
+		assertEquals(VehicleHologramRenderer.moduleFillColor(HealthTier.UNDAMAGED, false),
+			firstGroupFill(t72RadKoEngineAlive.moduleQuads(), "engine"));
+		assertEquals(VehicleHologramRenderer.moduleFillColor(HealthTier.DESTROYED, false),
+			firstGroupFill(t72RadKoEngineAlive.moduleQuads(), "radiator"));
+
+		// 3) Blowout venting only destroys blowoutPanel=true racks (never hull racks or hardcoded IDs).
+		ProjectedHologram t90Blowout = VehicleHologramRenderer.project(
+			t90.spec(), t90.geo(), 0.0f, 0.0f, List.of(),
+			Sector0Flags.FLAG_BLOWOUT_VENTING, 0b1011, 84, 84
+		);
+		assertEquals(VehicleHologramRenderer.moduleFillColor(HealthTier.DESTROYED, false),
+			firstGroupFill(t90Blowout.moduleQuads(), "bustle_ammo"));
+		assertEquals(VehicleHologramRenderer.moduleFillColor(HealthTier.UNDAMAGED, false),
+			firstGroupFill(t90Blowout.moduleQuads(), "hull_carousel_ammo"));
+		assertEquals(HealthTier.DESTROYED, VehicleHologramRenderer.resolveModuleTier(
+			"custom_ready_rack", ModuleKind.AMMO_RACK, true, Map.of(), Sector0Flags.FLAG_BLOWOUT_VENTING, 0b1111));
+		assertEquals(HealthTier.UNDAMAGED, VehicleHologramRenderer.resolveModuleTier(
+			"custom_ready_rack", ModuleKind.AMMO_RACK, false, Map.of(), Sector0Flags.FLAG_BLOWOUT_VENTING, 0b1111));
+
+		// 4) 3D X-Ray dual hull racks (T-72B3: 22 + 17 = 39; T-55AM: 18 + 24 = 42) scale cleanly in [0, 1] without overflow.
+		var t72Carousel = t72.spec().findModule("hull_carousel_ammo").orElseThrow();
+		var t72Reserve = t72.spec().findModule("hull_reserve_ammo").orElseThrow();
+		assertEquals(19.0f / 39.0f, VehicleXRay3DMeshBuilder.resolveAmmoFillRatio(t72.spec(), t72Carousel, 0, 19), 1e-4f);
+		assertEquals(19.0f / 39.0f, VehicleXRay3DMeshBuilder.resolveAmmoFillRatio(t72.spec(), t72Reserve, 0, 19), 1e-4f);
+		assertEquals(1.0f, VehicleXRay3DMeshBuilder.resolveAmmoFillRatio(t72.spec(), t72Reserve, 0, 39), 1e-4f);
+
+		RigPose t72Pose = new RigPose(0f, 0f, 0f, 0f, new float[6], new float[6], 0f, 0f, false);
+		Map<String, Matrix4f> t72Bones = VehicleRigSolver.solveHullLocalBones(t72.geo(), t72.spec(), t72Pose);
+		List<InternalBox> t72Full = VehicleXRay3DMeshBuilder.buildInternalModules(t72.spec(), t72Bones, Map.of(), 0, 39, false);
+		List<InternalBox> t72Half = VehicleXRay3DMeshBuilder.buildInternalModules(t72.spec(), t72Bones, Map.of(), 0, 19, false);
+		long reserveFull = t72Full.stream().filter(b -> "hull_reserve_ammo".equals(b.moduleId())).count();
+		long reserveHalf = t72Half.stream().filter(b -> "hull_reserve_ammo".equals(b.moduleId())).count();
+		assertTrue(reserveHalf < reserveFull,
+			"T-72B3 hull_reserve_ammo at 19/39 total hull rounds must visibly deplete (full=" + reserveFull + " half=" + reserveHalf + ")");
+
+		RigPose t55Pose = new RigPose(0f, 0f, 0f, 0f, new float[5], new float[5], 0f, 0f, false);
+		Map<String, Matrix4f> t55Bones = VehicleRigSolver.solveHullLocalBones(t55.geo(), t55.spec(), t55Pose);
+		List<InternalBox> t55Full = VehicleXRay3DMeshBuilder.buildInternalModules(t55.spec(), t55Bones, Map.of(), 0, 42, false);
+		List<InternalBox> t55Half = VehicleXRay3DMeshBuilder.buildInternalModules(t55.spec(), t55Bones, Map.of(), 0, 21, false);
+		long t55FrontFull = t55Full.stream().filter(b -> "hull_front_ammo".equals(b.moduleId())).count();
+		long t55FrontHalf = t55Half.stream().filter(b -> "hull_front_ammo".equals(b.moduleId())).count();
+		assertTrue(t55FrontHalf < t55FrontFull,
+			"T-55AM hull_front_ammo at 21/42 total hull rounds must visibly deplete (full=" + t55FrontFull + " half=" + t55FrontHalf + ")");
+
+		// 5) Neutral HUD labels, RCWS caliber headers, and non-Abrams shell tags.
+		VehicleAssets leo = assets.get("leopard_2a7v");
+		assertEquals("NSVT 12.7", Sector0HudRenderer.compactRcwsLabel(t72.spec().findWeapon("cupola_nsvt").orElseThrow()));
+		assertEquals("DSHK 12.7", Sector0HudRenderer.compactRcwsLabel(t55.spec().findWeapon("cupola_dshkm").orElseThrow()));
+		assertEquals("KORD 12.7", Sector0HudRenderer.compactRcwsLabel(t90.spec().findWeapon("rcws_kord").orElseThrow()));
+		assertEquals("12.7", Sector0HudRenderer.formatRcwsCaliberHeader(t72.spec(), t72.spec().findWeapon("cupola_nsvt").orElseThrow()));
+		assertEquals("7.62", Sector0HudRenderer.formatRcwsCaliberHeader(leo.spec(), leo.spec().findWeapon("coax_mg3a1").orElseThrow()));
+
+		assertEquals("APFSDS", Sector0HudRenderer.compactAmmoTag(t90.spec(), "3bm60_apfsds"));
+		assertEquals("HEAT", Sector0HudRenderer.compactAmmoTag(t90.spec(), "3bk29m_heat"));
+		assertEquals("APFSDS", Sector0HudRenderer.compactAmmoTag(leo.spec(), "dm63a1_apfsds"));
+		assertEquals("APHE", Sector0HudRenderer.compactAmmoTag(t55.spec(), "br412d_aphe"));
+		assertEquals("HE", Sector0HudRenderer.compactAmmoTag(t55.spec(), "of412_he"));
+		// Cross-tank Hit-Cam (target spec does not own shooter's shellId) still formats cleanly without Abrams fallback!
+		assertEquals("APFSDS", Sector0HudRenderer.compactAmmoTag(null, "3bm60_apfsds"));
+		assertEquals("APFSDS", Sector0HudRenderer.compactAmmoTag(null, "dm63a1_apfsds"));
+		assertEquals("APHE", Sector0HudRenderer.compactAmmoTag(null, "br412d_aphe"));
+		assertEquals("HE", Sector0HudRenderer.compactAmmoTag(null, "of412_he"));
+		assertEquals("HEAT", Sector0HudRenderer.compactAmmoTag(null, "3bk29m_heat"));
+		assertEquals("12.7", Sector0HudRenderer.compactAmmoTag(null, "127x108_b32"));
+
+		// Commander sight 1st-person optics header uses neutral "CMDR " (never Abrams-specific "CITV ").
+		var optics = new com.sector0.client.input.OpticsState();
+		optics.setFirstPersonOptics(true);
+		var kalina = t90.spec().findOptic("commander_kalina").orElseThrow();
+		var dummyState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			1, 10, new double[] {0, 64, 0}, new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f,
+			(byte) 0, 800f, new float[6], new float[6], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 10, 22, 8, 2, 0b1011, List.of(),
+			0, new int[0], new int[0], new int[0], new float[0], 0, 0.0f, Optional.empty()
+		);
+		String kalinaHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, kalina, dummyState);
+		assertTrue(kalinaHdr.startsWith("CMDR "), "expected neutral CMDR prefix for Kalina, got: " + kalinaHdr);
+		assertFalse(kalinaHdr.contains("CITV"));
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+		"m1a2_sepv3_abrams, 7, 36, 6",
+		"t90m_proryv,       6, 10, 22",
+		"leopard_2a7v,      7, 15, 27",
+		"t72b3,             6, 0,  39",
+		"t55am,             5, 0,  42"
+	})
+	void projects2DHologramAnd3DXRayInternalsCleanlyAcrossAllFiveTanks(
+		String specId, int wheelCount, int bustleAmmo, int hullAmmo
+	) {
+		VehicleAssets va = new VehicleAssetRegistry().get(specId);
+		int w = VehicleHologramRenderer.DEFAULT_WIDTH;
+		int h = VehicleHologramRenderer.DEFAULT_HEIGHT;
+		ProjectedHologram holo = VehicleHologramRenderer.project(
+			va.spec(), va.geo(), 0.7f, 0.0f, List.of(), 0, 0b1111, w, h
+		);
+		assertAllQuadsInBounds(holo, w, h);
+		assertFalse(holo.moduleQuads().isEmpty());
+
+		RigPose pose = new RigPose(0.5f, 0.0f, 0.0f, 0.0f, new float[wheelCount], new float[wheelCount], 0f, 0f, false);
+		Map<String, Matrix4f> bones = VehicleRigSolver.solveHullLocalBones(va.geo(), va.spec(), pose);
+		List<InternalBox> boxes = VehicleXRay3DMeshBuilder.buildInternalModules(va.spec(), bones, Map.of(), bustleAmmo, hullAmmo, false);
+		assertTrue(boxes.stream().anyMatch(b -> b.kind() == ModuleKind.AMMO_RACK), "missing 3D ammo rack on " + specId);
+		assertTrue(boxes.stream().anyMatch(b -> b.kind() == ModuleKind.CANNON_BARREL), "missing 3D barrel on " + specId);
+		assertTrue(boxes.stream().anyMatch(b -> b.kind() == ModuleKind.OPTICS), "missing 3D optics on " + specId);
 	}
 
 	private static void assertNoOverlapsAndInScreen(String label, HudLayout layout, int w, int h) {

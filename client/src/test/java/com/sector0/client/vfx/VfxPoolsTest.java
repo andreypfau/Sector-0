@@ -1023,6 +1023,30 @@ final class VfxPoolsTest {
 			"valid armor face hit must project flush onto visual steel");
 	}
 
+	@Test
+	void dynamicWreckAnchorsFitLowProfileRussianTanksAndUseNationDebrisTints() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		var abramsAnchors = Sector0ParticleEmitter.resolveWreckAnchors(assets.get("m1a2_sepv3_abrams").spec());
+		var leoAnchors = Sector0ParticleEmitter.resolveWreckAnchors(assets.get("leopard_2a7v").spec());
+		var t90Anchors = Sector0ParticleEmitter.resolveWreckAnchors(assets.get("t90m_proryv").spec());
+		var t72Anchors = Sector0ParticleEmitter.resolveWreckAnchors(assets.get("t72b3").spec());
+		var t55Anchors = Sector0ParticleEmitter.resolveWreckAnchors(assets.get("t55am").spec());
+
+		// Russian low-profile turrets (roof ~32-34 u) must anchor hatch fire well below Abrams (39.8 u) / Leopard (41.7 u).
+		assertTrue(t90Anchors.hatchGeo()[1] < 36.0f, "T-90M hatch fire must sit flush on low roof, got y=" + t90Anchors.hatchGeo()[1]);
+		assertTrue(t72Anchors.hatchGeo()[1] < 36.0f, "T-72B3 hatch fire must sit flush on low roof, got y=" + t72Anchors.hatchGeo()[1]);
+		assertTrue(t55Anchors.hatchGeo()[1] < 36.0f, "T-55AM hatch fire must sit flush on low roof, got y=" + t55Anchors.hatchGeo()[1]);
+		assertTrue(abramsAnchors.hatchGeo()[1] > 38.5f);
+		assertTrue(leoAnchors.hatchGeo()[1] > 40.5f);
+		assertTrue(t55Anchors.engineDeckGeo()[2] < abramsAnchors.engineDeckGeo()[2] - 10.0f,
+			"shorter T-55AM hull engine-deck smoke anchor must sit further forward than Abrams");
+
+		// Nation-specific deco debris base armor tints.
+		assertEquals(0xA89572, Sector0ParticleEmitter.nationArmorDebrisRgb(VehicleSpec.NationId.USA));
+		assertEquals(0x556246, Sector0ParticleEmitter.nationArmorDebrisRgb(VehicleSpec.NationId.RU));
+		assertEquals(0x58624C, Sector0ParticleEmitter.nationArmorDebrisRgb(VehicleSpec.NationId.DE));
+	}
+
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {
 		for (CasingQuad q : quads) {
 			Vector3f e1 = new Vector3f(q.x1() - q.x0(), q.y1() - q.y0(), q.z1() - q.z0());

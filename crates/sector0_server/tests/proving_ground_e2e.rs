@@ -6203,3 +6203,520 @@ fn driving_with_depressed_barrel_over_bump_has_zero_pitch_sawtooth_and_zero_yaw_
         "Scenario C setup check failed: overhead ceiling at y = GROUND_SURFACE_Y + 3 must block max_p_lim (+20 deg)"
     );
 }
+
+#[test]
+fn multi_tank_roster_catalog_spawn_neutral_steer_ess_hunter_killer_and_t55am_controls() {
+    use sector0_data::vehicle::WeaponRole;
+    use sector0_protocol::messages::{FLAG_ESS_ACTIVE, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT};
+
+    // 1) VehicleCatalog::load_default() must load all 5 MBTs cleanly.
+    let catalog = VehicleCatalog::load_default();
+    for expected_id in [
+        "m1a2_sepv3_abrams",
+        "t90m_proryv",
+        "leopard_2a7v",
+        "t72b3",
+        "t55am",
+    ] {
+        assert!(
+            catalog.get(expected_id).is_some() && catalog.geo(expected_id).is_some(),
+            "VehicleCatalog::load_default() must load `{expected_id}`, available: {:?}",
+            catalog.available_ids()
+        );
+    }
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "RosterDriver",
+        DVec3::new(-20.0, ground_y, 26.0),
+        180.0,
+        0.0,
+    );
+    let driver_entity = server.player_entity(driver);
+
+    // Test `/s0 target t90m_proryv` replaces proving ground target with T-90M.
+    server.send_command(driver, "s0 target t90m_proryv");
+    let target_pkts = server.ticks_all(2);
+    let target_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .target_vehicle_id
+        .expect("/s0 target t90m_proryv must set target_vehicle_id");
+    assert!(
+        decode_sector0_packets(&target_pkts)
+            .iter()
+            .any(|m| matches!(
+                m,
+                ServerMessage::VehicleSpawn(vs)
+                    if vs.vehicle_id == target_vid && vs.spec_id == "t90m_proryv"
+            )),
+        "/s0 target t90m_proryv must broadcast VehicleSpawn for t90m_proryv"
+    );
+
+    struct TankE2eCase {
+        id: &'static str,
+        spawn_x: f64,
+        expected_crew: u8,
+        can_neutral_steer: bool,
+        has_ess: bool,
+        has_hunter_killer: bool,
+        has_ir_spotlight: bool,
+        expected_main_slots: usize,
+        expect_no_rcws: bool,
+    }
+
+    let cases = [
+        TankE2eCase {
+            id: "t90m_proryv",
+            spawn_x: -20.0,
+            expected_crew: 3,
+            can_neutral_steer: false,
+            has_ess: true,
+            has_hunter_killer: true,
+            has_ir_spotlight: false,
+            expected_main_slots: 3,
+            expect_no_rcws: false,
+        },
+        TankE2eCase {
+            id: "leopard_2a7v",
+            spawn_x: -8.0,
+            expected_crew: 4,
+            can_neutral_steer: true,
+            has_ess: false,
+            has_hunter_killer: true,
+            has_ir_spotlight: false,
+            expected_main_slots: 3,
+            expect_no_rcws: true,
+        },
+        TankE2eCase {
+            id: "t72b3",
+            spawn_x: 10.0,
+            expected_crew: 3,
+            can_neutral_steer: false,
+            has_ess: true,
+            has_hunter_killer: false,
+            has_ir_spotlight: false,
+            expected_main_slots: 3,
+            expect_no_rcws: false,
+        },
+        TankE2eCase {
+            id: "t55am",
+            spawn_x: 24.0,
+            expected_crew: 4,
+            can_neutral_steer: false,
+            has_ess: true,
+            has_hunter_killer: false,
+            has_ir_spotlight: true,
+            expected_main_slots: 4,
+            expect_no_rcws: false,
+        },
+    ];
+
+    let mut seq = 1_u32;
+    for case in &cases {
+        // Place driver in clear flat space facing -Z so `/s0 spawn <id>` lands cleanly 6 m ahead.
+        {
+            let world = server.dim_world();
+            let mut tf = world.get_mut::<Transform>(driver_entity).unwrap();
+            tf.translation = DVec3::new(case.spawn_x, ground_y, 26.0);
+            tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(180.0, 0.0);
+        }
+        server.send_command(driver, &format!("s0 spawn {}", case.id));
+        let spawn_pkts = server.ticks_all(2);
+        let vid = decode_sector0_packets(&spawn_pkts)
+            .into_iter()
+            .find_map(|m| match m {
+                ServerMessage::VehicleSpawn(vs) if vs.spec_id == case.id => Some(vs.vehicle_id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("/s0 spawn {} must emit VehicleSpawn", case.id));
+
+        server.send_sector0(
+            driver,
+            &ClientMessage::SeatAction(SeatActionMsg {
+                kind: SeatActionKind::Enter,
+                vehicle_id: vid,
+                seat_id: "driver_main".into(),
+            }),
+        );
+        server.ticks_all(2);
+
+        // Verify crew count, main ammo slot count, and optional absence of RCWS.
+        {
+            let world = server.dim_world();
+            let spec = world.resource::<VehicleCatalog>().get(case.id).unwrap();
+            assert_eq!(
+                spec.weapons.iter().any(|w| w.role == WeaponRole::RcwsMg),
+                !case.expect_no_rcws,
+                "{}: RCWS presence mismatch",
+                case.id
+            );
+            let v = world
+                .query::<&Vehicle>()
+                .iter(world)
+                .find(|v| v.id == vid)
+                .unwrap();
+            assert_eq!(
+                v.damage.surviving_crew_count(),
+                case.expected_crew,
+                "{}: surviving crew count mismatch",
+                case.id
+            );
+            assert_eq!(
+                v.per_slot_ammo.len(),
+                case.expected_main_slots,
+                "{}: per_slot_ammo length mismatch",
+                case.id
+            );
+        }
+
+        // Neutral steer + ESS + IR spotlight test at zero speed.
+        let straight_aim = [case.spawn_x as f32, GROUND_SURFACE_Y as f32 + 2.0, -200.0];
+        let yaw_before = {
+            let world = server.dim_world();
+            world
+                .query::<&Vehicle>()
+                .iter(world)
+                .find(|v| v.id == vid)
+                .unwrap()
+                .chassis
+                .yaw_rad
+        };
+        let mut ess_smoke_seen = false;
+        let mut last_state = None;
+        for _ in 0..16 {
+            seq += 1;
+            server.send_sector0(
+                driver,
+                &ClientMessage::VehicleInput(VehicleInputMsg {
+                    vehicle_id: vid,
+                    seq,
+                    throttle: 0.0,
+                    steer: 1.0,
+                    brake: false,
+                    aim_world: straight_aim,
+                    fire_primary: false,
+                    fire_secondary: false,
+                    selected_ammo_slot: 0,
+                    headlights_on: false,
+                    stabilizer_on: true,
+                    optic_mode: OpticMode::Normal,
+                    optic_zoom_index: 0,
+                    repair_requested: false,
+                    ess_on: true,
+                    ir_spotlight_on: true,
+                    hunter_killer_active: false,
+                    commander_slew_requested: false,
+                    commander_aim_world: straight_aim,
+                }),
+            );
+            let pkts = server.ticks_all(1);
+            for msg in decode_sector0_packets(&pkts) {
+                match msg {
+                    ServerMessage::SmokeCloud(c) if c.vehicle_id == vid && !c.blocks_thermal => {
+                        ess_smoke_seen = true;
+                    }
+                    ServerMessage::VehicleState(s) if s.vehicle_id == vid => {
+                        last_state = Some(s);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let state = last_state.expect("expected VehicleState broadcast");
+        let yaw_delta = {
+            let world = server.dim_world();
+            let v = world
+                .query::<&Vehicle>()
+                .iter(world)
+                .find(|v| v.id == vid)
+                .unwrap();
+            assert_eq!(
+                v.ess_active, case.has_ess,
+                "{}: ess_active mismatch",
+                case.id
+            );
+            assert_eq!(
+                v.ir_spotlight_on, case.has_ir_spotlight,
+                "{}: ir_spotlight_on mismatch",
+                case.id
+            );
+            (v.chassis.yaw_rad - yaw_before).abs()
+        };
+        assert_eq!(
+            (state.flags & FLAG_ESS_ACTIVE) != 0,
+            case.has_ess,
+            "{}: FLAG_ESS_ACTIVE mismatch",
+            case.id
+        );
+        assert_eq!(
+            ess_smoke_seen, case.has_ess,
+            "{}: ESS smoke emission mismatch",
+            case.id
+        );
+        assert_eq!(
+            (state.flags & FLAG_IR_SPOTLIGHT) != 0,
+            case.has_ir_spotlight,
+            "{}: FLAG_IR_SPOTLIGHT mismatch",
+            case.id
+        );
+        if case.can_neutral_steer {
+            assert!(
+                yaw_delta > 0.15,
+                "{} with can_neutral_steer=true must spin hull in place, yaw_delta={yaw_delta:.4}",
+                case.id
+            );
+        } else {
+            assert!(
+                yaw_delta < 0.02,
+                "{} with can_neutral_steer=false must NOT spin hull in place at 0 speed, yaw_delta={yaw_delta:.4}",
+                case.id
+            );
+        }
+
+        // Leopard 2A7V no-RCWS safety: secondary fire fires coax cleanly without panic/error.
+        if case.expect_no_rcws {
+            seq += 1;
+            server.send_sector0(
+                driver,
+                &ClientMessage::VehicleInput(VehicleInputMsg {
+                    vehicle_id: vid,
+                    seq,
+                    throttle: 0.0,
+                    steer: 0.0,
+                    brake: true,
+                    aim_world: straight_aim,
+                    fire_primary: false,
+                    fire_secondary: true,
+                    selected_ammo_slot: 0,
+                    headlights_on: false,
+                    stabilizer_on: true,
+                    optic_mode: OpticMode::Normal,
+                    optic_zoom_index: 0,
+                    repair_requested: false,
+                    ess_on: false,
+                    ir_spotlight_on: false,
+                    hunter_killer_active: false,
+                    commander_slew_requested: false,
+                    commander_aim_world: straight_aim,
+                }),
+            );
+            let pkts = server.ticks_all(2);
+            assert!(
+                decode_sector0_packets(&pkts).iter().any(|m| matches!(
+                    m,
+                    ServerMessage::ProjectileSpawn(p)
+                        if p.owner_vehicle_id == vid && p.shell_id == "762x51_dm41"
+                )),
+                "Leopard 2A7V secondary fire without RCWS must fire coax 762x51_dm41 cleanly"
+            );
+        }
+
+        // Reset hull/turret orientation to 0 before testing Hunter-Killer gating.
+        {
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == vid {
+                    v.chassis.yaw_rad = 0.0;
+                    v.chassis.angular_vel = glam::Vec3::ZERO;
+                    v.turret.yaw_rad = 0.0;
+                    v.turret.pitch_rad = 0.0;
+                    v.turret.prev_chassis_rot = None;
+                }
+            }
+        }
+        let right_aim = [
+            case.spawn_x as f32 + 120.0,
+            GROUND_SURFACE_Y as f32 + 2.0,
+            20.0,
+        ];
+        let mut hk_state = None;
+        for step in 0..20_u32 {
+            seq += 1;
+            server.send_sector0(
+                driver,
+                &ClientMessage::VehicleInput(VehicleInputMsg {
+                    vehicle_id: vid,
+                    seq,
+                    throttle: 0.0,
+                    steer: 0.0,
+                    brake: true,
+                    aim_world: straight_aim,
+                    fire_primary: false,
+                    fire_secondary: false,
+                    selected_ammo_slot: 0,
+                    headlights_on: false,
+                    stabilizer_on: true,
+                    optic_mode: OpticMode::Normal,
+                    optic_zoom_index: 0,
+                    repair_requested: false,
+                    ess_on: false,
+                    ir_spotlight_on: false,
+                    hunter_killer_active: true,
+                    commander_slew_requested: step == 0,
+                    commander_aim_world: right_aim,
+                }),
+            );
+            let pkts = server.ticks_all(1);
+            for msg in decode_sector0_packets(&pkts) {
+                if let ServerMessage::VehicleState(s) = msg
+                    && s.vehicle_id == vid
+                {
+                    hk_state = Some(s);
+                }
+            }
+        }
+        let hk_state = hk_state.expect("expected HK VehicleState");
+        let (hk_active, turret_yaw) = {
+            let world = server.dim_world();
+            let v = world
+                .query::<&Vehicle>()
+                .iter(world)
+                .find(|v| v.id == vid)
+                .unwrap();
+            (v.hunter_killer_active, v.turret.yaw_rad)
+        };
+        if case.has_hunter_killer {
+            assert!(
+                hk_active && (hk_state.flags & FLAG_HUNTER_KILLER) != 0,
+                "{} must enable Hunter-Killer",
+                case.id
+            );
+            assert!(
+                turret_yaw < -0.35,
+                "{} must slew main turret toward commander_aim_world, yaw={turret_yaw:.3}",
+                case.id
+            );
+        } else {
+            assert!(
+                !hk_active && (hk_state.flags & FLAG_HUNTER_KILLER) == 0,
+                "{} without panoramic FLIR/LRF commander optic must reject Hunter-Killer",
+                case.id
+            );
+            assert!(
+                turret_yaw.abs() < 0.08,
+                "{} rejected Hunter-Killer must NOT slew turret to commander_aim_world, yaw={turret_yaw:.3}",
+                case.id
+            );
+        }
+
+        // T-55AM specific: 4 main ammo slots switch cleanly (`slot 1` = `br412d_aphe`) and IR spotlight toggles off cleanly.
+        if case.id == "t55am" {
+            for slot in 0_u8..4 {
+                seq += 1;
+                server.send_sector0(
+                    driver,
+                    &ClientMessage::VehicleInput(VehicleInputMsg {
+                        vehicle_id: vid,
+                        seq,
+                        throttle: 0.0,
+                        steer: 0.0,
+                        brake: true,
+                        aim_world: straight_aim,
+                        fire_primary: false,
+                        fire_secondary: false,
+                        selected_ammo_slot: slot,
+                        headlights_on: false,
+                        stabilizer_on: true,
+                        optic_mode: OpticMode::Normal,
+                        optic_zoom_index: 0,
+                        repair_requested: false,
+                        ess_on: false,
+                        ir_spotlight_on: false,
+                        hunter_killer_active: false,
+                        commander_slew_requested: false,
+                        commander_aim_world: straight_aim,
+                    }),
+                );
+                server.ticks_all(1);
+                let world = server.dim_world();
+                let v = world
+                    .query::<&Vehicle>()
+                    .iter(world)
+                    .find(|v| v.id == vid)
+                    .unwrap();
+                assert_eq!(v.selected_ammo_slot, slot, "T-55AM must accept slot {slot}");
+                assert!(
+                    !v.ir_spotlight_on,
+                    "T-55AM IR spotlight must toggle off cleanly"
+                );
+            }
+            server.send_command(driver, "s0 ammo br412d_aphe");
+            server.ticks_all(1);
+            {
+                let world = server.dim_world();
+                let mut v = world
+                    .query::<&mut Vehicle>()
+                    .iter_mut(world)
+                    .find(|v| v.id == vid)
+                    .unwrap();
+                assert_eq!(
+                    v.selected_ammo_slot, 1,
+                    "/s0 ammo br412d_aphe must select T-55AM slot 1"
+                );
+                // Simulate reload completion into queued slot 1 (`br412d_aphe`) and verify live firing.
+                v.weapon_cooldowns_s[0] = 0.04;
+            }
+            server.ticks_all(2);
+            seq += 1;
+            server.send_sector0(
+                driver,
+                &ClientMessage::VehicleInput(VehicleInputMsg {
+                    vehicle_id: vid,
+                    seq,
+                    throttle: 0.0,
+                    steer: 0.0,
+                    brake: true,
+                    aim_world: straight_aim,
+                    fire_primary: true,
+                    fire_secondary: false,
+                    selected_ammo_slot: 1,
+                    headlights_on: false,
+                    stabilizer_on: true,
+                    optic_mode: OpticMode::Normal,
+                    optic_zoom_index: 0,
+                    repair_requested: false,
+                    ess_on: false,
+                    ir_spotlight_on: false,
+                    hunter_killer_active: false,
+                    commander_slew_requested: false,
+                    commander_aim_world: straight_aim,
+                }),
+            );
+            let fire_pkts = server.ticks_all(2);
+            assert!(
+                decode_sector0_packets(&fire_pkts).iter().any(|m| matches!(
+                    m,
+                    ServerMessage::ProjectileSpawn(p)
+                        if p.owner_vehicle_id == vid && p.shell_id == "br412d_aphe"
+                )),
+                "T-55AM slot 1 must chamber and fire br412d_aphe cleanly"
+            );
+        }
+
+        // Exit vehicle before spawning next roster tank.
+        server.send_sector0(
+            driver,
+            &ClientMessage::SeatAction(SeatActionMsg {
+                kind: SeatActionKind::Exit,
+                vehicle_id: vid,
+                seat_id: String::new(),
+            }),
+        );
+        server.ticks_all(1);
+    }
+
+    // Verify `/s0 hit hull_carousel_ammo 200` on T-90M target triggers TurretToss (no hardcoded "hull_ammo").
+    server.send_command(driver, "s0 hit hull_carousel_ammo 200");
+    let hit_pkts = server.ticks_all(2);
+    assert!(
+        decode_sector0_packets(&hit_pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::XRayHit(x)
+                if x.target_vehicle_id == target_vid && x.impact_kind == ImpactKind::TurretToss
+        )),
+        "/s0 hit hull_carousel_ammo must trigger TurretToss on T-90M target"
+    );
+}
