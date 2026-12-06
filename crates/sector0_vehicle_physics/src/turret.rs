@@ -148,10 +148,28 @@ fn step_gimbal(
         return (cur_yaw, cur_pitch);
     }
 
+    let prev_barrel_world =
+        prev_rot * Quat::from_rotation_y(cur_yaw) * Quat::from_rotation_x(cur_pitch) * Vec3::NEG_Z;
+
+    // 2-axis stabilizer rejects hull yaw/pitch/roll deltas from prev_rot before applying bounded manual slew.
+    let stabilized_yaw = if stabilizer_on && mult > 0.0 {
+        let prev_in_new_parent = (parent_rot.inverse() * prev_barrel_world).normalize_or_zero();
+        if prev_in_new_parent.length_squared() > 1e-6 {
+            let held_yaw = (-prev_in_new_parent.x).atan2(-prev_in_new_parent.z);
+            let delta_comp = wrap_angle_pi(held_yaw - cur_yaw);
+            let authority = mult.clamp(0.0, 1.0);
+            wrap_angle_pi(cur_yaw + delta_comp * authority)
+        } else {
+            cur_yaw
+        }
+    } else {
+        cur_yaw
+    };
+
     let desired_yaw = (-local_dir.x).atan2(-local_dir.z);
     let max_yaw_step = traverse_deg_s.max(0.0).to_radians() * mult * dt;
-    let yaw_err = wrap_angle_pi(desired_yaw - cur_yaw);
-    let new_yaw = wrap_angle_pi(cur_yaw + yaw_err.clamp(-max_yaw_step, max_yaw_step));
+    let yaw_err = wrap_angle_pi(desired_yaw - stabilized_yaw);
+    let new_yaw = wrap_angle_pi(stabilized_yaw + yaw_err.clamp(-max_yaw_step, max_yaw_step));
 
     let base_min = min_pitch_deg.to_radians();
     let base_max = max_pitch_deg.to_radians().max(base_min);
@@ -171,12 +189,7 @@ fn step_gimbal(
     let post_yaw_rot = parent_rot * Quat::from_rotation_y(new_yaw);
     let target_pitch = pitch_in_turret_frame(post_yaw_rot, world_dir).clamp(eff_min, base_max);
 
-    // 2-axis stabilizer rejects hull pitch/roll deltas from prev_rot before applying bounded manual slew.
     let stabilized_pitch = if stabilizer_on && mult > 0.0 {
-        let prev_barrel_world = prev_rot
-            * Quat::from_rotation_y(cur_yaw)
-            * Quat::from_rotation_x(cur_pitch)
-            * Vec3::NEG_Z;
         let full_stab = pitch_in_turret_frame(post_yaw_rot, prev_barrel_world);
         let authority = mult.clamp(0.0, 1.0);
         (cur_pitch + (full_stab - cur_pitch) * authority).clamp(eff_min, base_max)

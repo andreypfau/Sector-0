@@ -10,15 +10,15 @@ use bevy_ecs::prelude::{
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
-use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_voxel::{BlockPos, SectionPos};
 
 use crate::add_dimension_scoped_plugin;
-use crate::broadcast_dim;
 use crate::vehicle_plugin::{NextIds, VehicleCatalog, VehicleIndex, spawn_vehicle};
 
 pub const GROUND_SURFACE_Y: i32 = -60;
@@ -95,9 +95,9 @@ pub fn proving_ground_structure_blocks() -> Vec<([i32; 3], &'static str)> {
 #[allow(clippy::too_many_arguments)]
 fn initialize_proving_ground(
     dimension: Single<Entity, With<Dimension>>,
-    label: Option<Res<DimensionLabel>>,
     mut state: ResMut<ProvingGroundState>,
     sections: Query<&SectionIndex>,
+    players: Query<&Owner, With<Player>>,
     blocks: Option<Res<Blocks>>,
     catalog: Res<VehicleCatalog>,
     mut next_ids: ResMut<NextIds>,
@@ -145,14 +145,14 @@ fn initialize_proving_ground(
         });
     }
 
-    let host_dim = broadcast_dim(*dimension, label.as_deref());
+    let sessions: Vec<PlayerSession> = players.iter().map(|o| o.0).collect();
     state.player_vehicle_id = spawn_vehicle(
         &mut commands,
         &catalog,
         &mut next_ids,
         &mut index,
         &mut packets,
-        host_dim,
+        &sessions,
         "m1a2_sepv3_abrams",
         glam::DVec3::from_array(PLAYER_ABRAMS_SPAWN),
         0.0,
@@ -163,7 +163,7 @@ fn initialize_proving_ground(
         &mut next_ids,
         &mut index,
         &mut packets,
-        host_dim,
+        &sessions,
         "m1a2_sepv3_abrams",
         glam::DVec3::from_array(TARGET_ABRAMS_SPAWN),
         FRAC_PI_2,

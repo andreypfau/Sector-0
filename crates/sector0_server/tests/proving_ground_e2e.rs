@@ -68,12 +68,13 @@ use mcrs_minecraft_protocol::packets::common;
 use mcrs_minecraft_protocol::packets::table::row_of;
 use mcrs_minecraft_protocol::uuid::Uuid;
 use mcrs_minecraft_protocol::{Bounded, Decode, Encode, Packet, RawBytes, VarInt};
-use mcrs_minecraft_protocol_game::MoveFlags;
+use mcrs_minecraft_protocol_game::player::PlayerAction;
 use mcrs_minecraft_protocol_game::serverbound::{
     ServerboundChatCommand, ServerboundCustomPayload, ServerboundMovePlayerPos,
-    ServerboundPlayerLoaded,
+    ServerboundPlayerAction, ServerboundPlayerLoaded,
 };
 use mcrs_minecraft_protocol_game::table::game_clientbound;
+use mcrs_minecraft_protocol_game::{Direction, MoveFlags};
 use mcrs_minecraft_registries::{Declaration, Registries, Resolver};
 use mcrs_minecraft_resource::{ResourceKeyBuf, ResourceLocation, rl};
 use mcrs_minecraft_volume::BlockVolume;
@@ -212,8 +213,6 @@ fn build_test_registries() -> Registries {
 struct TestServer {
     app: App,
     dim: Entity,
-    host_dim: Entity,
-    sub_app_dim: Entity,
 }
 
 impl TestServer {
@@ -324,12 +323,7 @@ impl TestServer {
         assert_eq!(host_dim, dim);
         assert_ne!(host_dim, sub_app_dim);
 
-        let mut server = Self {
-            app,
-            dim,
-            host_dim,
-            sub_app_dim,
-        };
+        let mut server = Self { app, dim };
         server.load_flat_columns(-2..=2, -4..=2);
         server.ticks_all(2);
         server
@@ -676,9 +670,11 @@ fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
         );
     }
 
-    // Drive forward for 20 ticks (1.0 s) and assert broadcast packets target DimensionLabel(host_dim)
+    // Drive forward for 20 ticks (1.0 s) and assert broadcast packets fan out via
+    // immediate `SinglePlayer` + `OwnEntityState` (never `AllInDim` / `Replication`).
     let mut emitted_states = Vec::new();
-    let mut saw_host_dim_broadcast = false;
+    let mut saw_single_player_own_state = false;
+    let mut saw_track_rut = false;
     for seq in 1..=20 {
         server.send_sector0(
             driver,
@@ -701,26 +697,43 @@ fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
         let pkts = server.ticks_all(1);
         for pkt in &pkts {
             if matches!(pkt.data, PacketPayload::Replication(_)) {
+                let s0 = decode_sector0_packets(std::slice::from_ref(pkt));
                 assert!(
-                    !matches!(pkt.target, PacketTarget::AllInDim(d) if d == server.sub_app_dim),
-                    "broadcasts must target host DimensionLabel, never sub-app WorldDim"
+                    s0.is_empty(),
+                    "Sector-0 broadcasts must never route through deferred PacketPayload::Replication"
                 );
-                if matches!(pkt.target, PacketTarget::AllInDim(d) if d == server.host_dim) {
-                    saw_host_dim_broadcast = true;
-                }
+            }
+            if matches!(pkt.target, PacketTarget::SinglePlayer(s) if s == driver)
+                && matches!(pkt.data, PacketPayload::OwnEntityState(_))
+                && !decode_sector0_packets(std::slice::from_ref(pkt)).is_empty()
+            {
+                saw_single_player_own_state = true;
             }
         }
         for msg in decode_sector0_packets(&pkts) {
-            if let ServerMessage::VehicleState(vs) = msg
-                && vs.vehicle_id == player_vid
-            {
-                emitted_states.push(vs);
+            match msg {
+                ServerMessage::VehicleState(vs) if vs.vehicle_id == player_vid => {
+                    emitted_states.push(vs);
+                }
+                ServerMessage::BlockDecalBatch(batch)
+                    if batch
+                        .decals
+                        .iter()
+                        .any(|d| d.kind == sector0_protocol::messages::DecalKind::TrackRut) =>
+                {
+                    saw_track_rut = true;
+                }
+                _ => {}
             }
         }
     }
     assert!(
-        saw_host_dim_broadcast,
-        "broadcast OutboundPlayerPackets must carry PacketTarget::AllInDim(host_dim)"
+        saw_single_player_own_state,
+        "broadcast OutboundPlayerPackets must fan out via PacketTarget::SinglePlayer + OwnEntityState"
+    );
+    assert!(
+        saw_track_rut,
+        "driving over grass_block must emit TrackRut decals"
     );
     let last_state = emitted_states.last().expect("VehicleState emitted");
     assert!(
@@ -1398,7 +1411,7 @@ fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
             }
         }
     }
-    for seq in 30..=42 {
+    for seq in 30..=48 {
         server.send_sector0(
             driver,
             &ClientMessage::VehicleInput(VehicleInputMsg {
@@ -1881,6 +1894,14 @@ fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_b
         )),
         "glancing M908 HE shot must ricochet: {msgs:?}"
     );
+    let ricochet_spawns = msgs
+        .iter()
+        .filter(|m| matches!(m, ServerMessage::ProjectileSpawn(_)))
+        .count();
+    assert!(
+        ricochet_spawns >= 2,
+        "ricochet must emit a new ProjectileSpawn for the deflected tracer (got {ricochet_spawns})"
+    );
     assert!(
         !msgs
             .iter()
@@ -1898,5 +1919,499 @@ fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_b
             target_pos.z.floor() as i32
         ),
         grass_id
+    );
+}
+
+#[test]
+fn broadcast_fanout_zero_when_empty_and_immediate_single_player_per_client_with_spawn_before_state()
+{
+    let mut server = TestServer::start();
+    // With 0 spawned players, stepping vehicles must emit ZERO Sector-0 packets.
+    let empty_pkts = server.ticks_all(3);
+    assert!(
+        decode_sector0_packets(&empty_pkts).is_empty(),
+        "must not emit Sector-0 packets when 0 players are spawned"
+    );
+
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    // Join player 1 and verify VehicleSpawn precedes VehicleState on the join tick.
+    let session1 = server
+        .app
+        .world_mut()
+        .resource_mut::<PlayerSessionCounter>()
+        .next();
+    let anchor1 = server
+        .app
+        .world_mut()
+        .spawn((
+            GameProfile {
+                id: DRIVER_UUID,
+                username: "Driver".into(),
+                properties: Vec::new(),
+            },
+            SessionBundle::placed(
+                session1,
+                SessionPlacement::new(Place::Joining(server.dim), 0),
+            ),
+        ))
+        .id();
+    server.app.world_mut().spawn(HostAnchorRef(anchor1));
+    let snapshot1 = PersistedSnapshot::joining_player(
+        DRIVER_UUID,
+        "Driver".into(),
+        DVec3::new(0.0, ground_y, 12.0),
+        Vec2::ZERO,
+        None,
+    );
+    assert!(
+        server
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .send_control(
+                server.dim,
+                ToDim::Spawn(InboundPlayerSpawn {
+                    session: session1,
+                    snapshot: snapshot1,
+                    dimensions: Vec::new().into(),
+                }),
+            )
+    );
+    let join_pkts = server.ticks_all(2);
+    let join_msgs = decode_sector0_packets(&join_pkts);
+    let first_spawn_idx = join_msgs
+        .iter()
+        .position(|m| matches!(m, ServerMessage::VehicleSpawn(_)))
+        .expect("joined player must receive VehicleSpawn");
+    let first_state_idx = join_msgs
+        .iter()
+        .position(|m| matches!(m, ServerMessage::VehicleState(_)))
+        .expect("joined player must receive VehicleState");
+    assert!(
+        first_spawn_idx < first_state_idx,
+        "VehicleSpawn ({first_spawn_idx}) must arrive BEFORE VehicleState ({first_state_idx})"
+    );
+    assert!(
+        join_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::SeatOccupancy(_))),
+        "joined player must receive initial SeatOccupancy snapshot"
+    );
+
+    // Join player 2 -> every subsequent tick must fan out SinglePlayer OwnEntityState to BOTH clients.
+    let (_a2, session2) =
+        server.join_player(GUNNER2_UUID, "Gunner2", DVec3::new(6.0, ground_y, 12.0));
+    let tick_pkts = server.ticks_all(1);
+    let mut p1_states = 0usize;
+    let mut p2_states = 0usize;
+    for pkt in &tick_pkts {
+        let decoded = decode_sector0_packets(std::slice::from_ref(pkt));
+        if decoded.is_empty() {
+            continue;
+        }
+        assert!(
+            matches!(pkt.data, PacketPayload::OwnEntityState(_)),
+            "Sector-0 packets must use non-deferred OwnEntityState"
+        );
+        match &pkt.target {
+            PacketTarget::SinglePlayer(s) if *s == session1 => p1_states += decoded.len(),
+            PacketTarget::SinglePlayer(s) if *s == session2 => p2_states += decoded.len(),
+            other => panic!("unexpected Sector-0 packet target: {other:?}"),
+        }
+    }
+    assert!(
+        p1_states >= 2 && p2_states >= 2,
+        "both players must receive fanout: p1={p1_states}, p2={p2_states}"
+    );
+}
+
+#[test]
+fn los_boarding_rejects_far_away_or_behind_wall_and_safe_exit_avoids_stone_wall() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // 1) Beyond 3.5 m OBB surface reach -> rejected.
+    let (_a1, far_player) =
+        server.join_player(DRIVER_UUID, "FarDriver", DVec3::new(0.0, ground_y, 18.0));
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    let far_entity = server.player_entity(far_player);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_none(),
+        "boarding beyond 3.5m OBB reach must be rejected"
+    );
+
+    // 2) Within 2.0 m OBB reach but behind a 3-block solid stone wall -> rejected!
+    // Place stone wall at z = 13 (x in -3..=3, y in GROUND_SURFACE_Y..=+2), player at z = 14.5 facing -Z (yaw = 180).
+    let stone_id = server
+        .blocks_resource()
+        .default_state("minecraft:stone")
+        .unwrap();
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        for x in -3..=3 {
+            for dy in 0..=2 {
+                world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(x, GROUND_SURFACE_Y + dy, 13),
+                    new_state: stone_id,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+        }
+    }
+    server.ticks_all(1);
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(far_entity).unwrap();
+        tf.translation = DVec3::new(0.0, ground_y, 14.5);
+        tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(180.0, 0.0);
+    }
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_none(),
+        "boarding through a solid stone wall must be rejected by LOS check"
+    );
+
+    // 3) Facing away at 1.7 m clear of inflated OBB -> rejected!
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(far_entity).unwrap();
+        tf.translation = DVec3::new(3.5, ground_y, 8.0);
+        // yaw = -90 deg faces +X (away from tank at x = 0)
+        tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(-90.0, 0.0);
+    }
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_none(),
+        "boarding while facing away outside inflated OBB must be rejected"
+    );
+
+    // 4) Turn to face the tank (+90 deg yaw faces -X toward x = 0) -> enters cleanly and broadcasts SeatOccupancy!
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(far_entity).unwrap();
+        tf.translation = DVec3::new(3.5, ground_y, 8.0);
+        tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(90.0, 0.0);
+    }
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    let enter_pkts = server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_some(),
+        "boarding within 3.5m facing hull with clear LOS must succeed"
+    );
+    assert!(
+        decode_sector0_packets(&enter_pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::SeatOccupancy(so) if so.vehicle_id == player_vid && so.occupants.len() == 1
+        )),
+        "Enter must broadcast SeatOccupancy"
+    );
+
+    // 5) Block the right-side dismount zone (+X at x = 2..=3, z = 7..=9) with stone, then Exit -> must pick safe left side instead of trapping in stone!
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        for x in 2..=4 {
+            for z in 6..=10 {
+                for dy in 0..=2 {
+                    world.write_message(
+                        mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                            dimension: dim,
+                            pos: BlockPos::new(x, GROUND_SURFACE_Y + dy, z),
+                            new_state: stone_id,
+                            flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                            recursion_left: 0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    server.ticks_all(1);
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Exit,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    let exit_pkts = server.ticks_all(1);
+    assert!(
+        decode_sector0_packets(&exit_pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::SeatOccupancy(so) if so.vehicle_id == player_vid && so.occupants.is_empty()
+        )),
+        "Exit must broadcast empty SeatOccupancy"
+    );
+    let exit_pos = server
+        .dim_world()
+        .get::<Transform>(far_entity)
+        .unwrap()
+        .translation;
+    let bx = exit_pos.x.floor() as i32;
+    let by = exit_pos.y.floor() as i32;
+    let bz = exit_pos.z.floor() as i32;
+    assert_eq!(
+        server.block_at(bx, by, bz),
+        BlockStateId::AIR,
+        "safe exit must never place player inside solid stone wall: exit_pos={exit_pos:?}"
+    );
+    assert_eq!(
+        server.block_at(bx, by + 1, bz),
+        BlockStateId::AIR,
+        "safe exit must provide 2-block headroom: exit_pos={exit_pos:?}"
+    );
+}
+
+#[test]
+fn seated_player_inbound_mining_packets_are_authoritatively_dropped() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, driver) = server.join_player(DRIVER_UUID, "Miner", DVec3::new(0.0, ground_y, 12.0));
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // Register a real observer on `Received<ServerboundPlayerAction>` in the dim sub-app so we
+    // verify `filter_seated_player_inbound_packets` drops packets BEFORE `InboundDispatch`!
+    let action_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&action_hits);
+    server.dim_world().add_observer(
+        move |_on: bevy_ecs::observer::On<
+            mcrs_minecraft_network::event::Received<ServerboundPlayerAction>,
+        >| {
+            hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    );
+
+    let target_block = BlockPos::new(0, GROUND_SURFACE_Y - 1, 8);
+    // 1) While UNSEATED, ServerboundPlayerAction MUST pass through to observers.
+    server.send_packet(
+        driver,
+        &ServerboundPlayerAction {
+            action: PlayerAction::StartDestroyBlock,
+            pos: target_block,
+            direction: Direction::Up,
+            sequence: VarInt(1),
+        },
+    );
+    server.ticks_all(1);
+    assert_eq!(
+        action_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "unseated player mining packet must reach InboundDispatch observers"
+    );
+
+    // 2) Seat player inside Abrams.
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    let driver_entity = server.player_entity(driver);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(driver_entity)
+            .is_some()
+    );
+
+    // 3) Send ServerboundPlayerAction (StartDestroyBlock + StopDestroyBlock) while SEATED
+    //    PLUS a valid Sector-0 VehicleInput on the same tick.
+    server.send_packet(
+        driver,
+        &ServerboundPlayerAction {
+            action: PlayerAction::StartDestroyBlock,
+            pos: target_block,
+            direction: Direction::Up,
+            sequence: VarInt(2),
+        },
+    );
+    server.send_packet(
+        driver,
+        &ServerboundPlayerAction {
+            action: PlayerAction::StopDestroyBlock,
+            pos: target_block,
+            direction: Direction::Up,
+            sequence: VarInt(3),
+        },
+    );
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 1,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: [0.0, (ground_y + 2.0) as f32, -20.0],
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: true,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+        }),
+    );
+    let pkts = server.ticks_all(2);
+
+    // Observer count must remain strictly 1 (both seated mining packets dropped before InboundDispatch!),
+    // while custom_payload still processed!
+    assert_eq!(
+        action_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "seated player mining packets must be dropped before InboundDispatch observers run"
+    );
+    assert!(
+        decode_sector0_packets(&pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleState(vs)
+                if vs.vehicle_id == player_vid
+                    && (vs.flags & sector0_protocol::messages::FLAG_HEADLIGHTS) != 0
+        )),
+        "valid sector0:v1 input must still pass while vanilla mining packets are dropped"
+    );
+}
+
+#[test]
+fn tank_vs_tank_and_tank_vs_walking_player_obb_collisions_push_and_damage() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, bystander) =
+        server.join_player(DRIVER_UUID, "Bystander", DVec3::new(0.0, ground_y, 3.0));
+
+    let (player_vid, target_vid) = {
+        let world = server.dim_world();
+        let pg = world.resource::<ProvingGroundState>();
+        (pg.player_vehicle_id.unwrap(), pg.target_vehicle_id.unwrap())
+    };
+
+    // 1) Tank-vs-Tank OBB collision: place player Abrams moving toward target Abrams at z = -31.5.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -33.5);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -8.0);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    server.ticks_all(4);
+    {
+        let world = server.dim_world();
+        let mut pa = glam::DVec3::ZERO;
+        let mut pb = glam::DVec3::ZERO;
+        let mut vb_z = 0.0;
+        for v in world.query::<&Vehicle>().iter(world) {
+            if v.id == player_vid {
+                pa = v.chassis.pos;
+            } else if v.id == target_vid {
+                pb = v.chassis.pos;
+                vb_z = v.chassis.vel.z;
+            }
+        }
+        // Player Abrams (half_l=3.94) + Target Abrams rotated 90 deg (half_w=1.80) = 5.74m center distance.
+        assert!(
+            (pa.z - pb.z).abs() >= 5.2,
+            "overlapping tanks must separate along OBB MTV: pa={pa:?}, pb={pb:?}"
+        );
+        assert!(
+            vb_z < -0.5,
+            "impacted target Abrams must receive momentum impulse (-Z): vb_z={vb_z}"
+        );
+    }
+
+    // 2) Tank-vs-Walking-Player OBB collision: place moving tank right onto bystander -> pushed out + blunt damage!
+    let bystander_entity = server.player_entity(bystander);
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, 6.2);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -6.0);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    let pkts = server.ticks_all(2);
+    let bystander_pos = server
+        .dim_world()
+        .get::<Transform>(bystander_entity)
+        .unwrap()
+        .translation;
+    assert!(
+        bystander_pos.z < 2.2,
+        "moving tank must push walking player out of hull OBB: bystander_pos={bystander_pos:?}"
+    );
+    assert!(
+        decode_sector0_packets(&pkts)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalState(_))),
+        "high-speed tank impact (>= 2.5 m/s) must emit MedicalState blunt damage"
     );
 }

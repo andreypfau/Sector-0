@@ -3,14 +3,15 @@ use std::collections::HashSet;
 use bevy_app::{App, FixedPreUpdate, FixedUpdate, Plugin};
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
-use bevy_ecs::prelude::{IntoScheduleConfigs, Res, ResMut, Resource, Single, With};
+use bevy_ecs::prelude::{IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::session::Owner;
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
-use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
@@ -22,8 +23,8 @@ use sector0_protocol::messages::{
     BlockDecalBatchMsg, BlockDecalEntry, DecalKind as ProtoDecalKind, ServerMessage,
 };
 
+use crate::add_dimension_scoped_plugin;
 use crate::net_bridge::broadcast_sector0;
-use crate::{add_dimension_scoped_plugin, broadcast_dim};
 
 #[derive(Resource, Default)]
 pub struct SectorRestoreJournalRes(pub SectorRestoreJournal);
@@ -290,15 +291,14 @@ pub fn apply_vehicle_ram(
 fn process_explosions(
     mut reader: MessageReader<ExplosionRequest>,
     dimension: Single<Entity, With<Dimension>>,
-    label: Option<Res<DimensionLabel>>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
+    players: Query<&Owner, With<Player>>,
     mut journal: ResMut<SectorRestoreJournalRes>,
     mut tick_broken: ResMut<TickBrokenBlocks>,
     mut sets: MessageWriter<BlockSetRequest>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
-    let host_dim = broadcast_dim(*dimension, label.as_deref());
     let Some(blocks) = blocks else {
         reader.clear();
         return;
@@ -349,7 +349,7 @@ fn process_explosions(
         for chunk in batched_decals.chunks(sector0_protocol::limits::MAX_DECAL_BATCH) {
             broadcast_sector0(
                 &mut packets,
-                host_dim,
+                players.iter().map(|o| o.0),
                 &ServerMessage::BlockDecalBatch(BlockDecalBatchMsg {
                     decals: chunk.to_vec(),
                 }),

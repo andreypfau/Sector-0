@@ -219,6 +219,15 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             })?;
             w.write_bool(m.spawn_blood_pool);
         }
+        ServerMessage::SeatOccupancy(m) => {
+            w.write_u8(0x0C);
+            w.write_u32(m.vehicle_id);
+            w.write_slice("occupants", &m.occupants, MAX_SEAT_OCCUPANTS, |w, entry| {
+                w.write_str("seat_id", &entry.seat_id)?;
+                w.write_u32(entry.player_entity_id);
+                Ok(())
+            })?;
+        }
     }
     w.finish()
 }
@@ -300,6 +309,15 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             dismemberment: DismembermentKind::try_from(r.read_u8()?)?,
             destroyed_zone: r.read_opt("destroyed_zone", |r| BodyZone::try_from(r.read_u8()?))?,
             spawn_blood_pool: r.read_bool("spawn_blood_pool")?,
+        }),
+        0x0C => ServerMessage::SeatOccupancy(SeatOccupancyMsg {
+            vehicle_id: r.read_u32()?,
+            occupants: r.read_vec("occupants", MAX_SEAT_OCCUPANTS, |r| {
+                Ok(SeatOccupantEntry {
+                    seat_id: r.read_str("seat_id")?,
+                    player_entity_id: r.read_u32()?,
+                })
+            })?,
         }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };

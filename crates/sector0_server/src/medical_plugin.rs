@@ -1,10 +1,10 @@
+use std::collections::HashMap;
+
 use bevy_app::{App, FixedUpdate, Plugin};
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
-use bevy_ecs::prelude::{
-    Commands, DetectChangesMut, IntoScheduleConfigs, Query, Res, Single, With,
-};
+use bevy_ecs::prelude::{Commands, DetectChangesMut, IntoScheduleConfigs, Query, With};
 use bevy_math::DVec3;
 use mcrs_minecraft_engine_player::{
     PoseSystems, TeleportState, player_network_id, process_movement,
@@ -12,10 +12,8 @@ use mcrs_minecraft_engine_player::{
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
-use mcrs_minecraft_engine_world::session::Owner;
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
-use mcrs_minecraft_engine_world::world::dimension::Dimension;
-use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use mcrs_minecraft_pose::Pose;
 use sector0_medical::{
     BodyZone, DismembermentKind, LifeState, PlayerMedicalState, apply_zone_damage, step_medical,
@@ -25,9 +23,9 @@ use sector0_protocol::messages::{
     LifeStateKind, MedicalStateMsg, ServerMessage, ZoneHealthEntry,
 };
 
+use crate::add_dimension_scoped_plugin;
 use crate::net_bridge::broadcast_sector0;
-use crate::vehicle_plugin::{Vehicle, VehicleOccupant};
-use crate::{add_dimension_scoped_plugin, broadcast_dim};
+use crate::vehicle_plugin::{Vehicle, VehicleOccupant, build_seat_occupancy_msg_from_lookup};
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 const BASE_WALK_SPEED_MPS: f64 = 4.35;
@@ -208,20 +206,27 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
 fn unseat_player(
     commands: &mut Commands,
     vehicles: &mut Query<&mut Vehicle>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    net_ids: &HashMap<Entity, u32>,
     player: Entity,
     occupant: Option<&VehicleOccupant>,
 ) {
     if let Some(occ) = occupant {
         if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity) {
             v.remove_occupant(player, &occ.seat_id);
+            let occ_msg = build_seat_occupancy_msg_from_lookup(&v, |e| net_ids.get(&e).copied());
+            broadcast_sector0(
+                packets,
+                sessions.iter().copied(),
+                &ServerMessage::SeatOccupancy(occ_msg),
+            );
         }
         commands.entity(player).remove::<VehicleOccupant>();
     }
 }
 
 fn step_medical_simulation(
-    dimension: Single<Entity, With<Dimension>>,
-    label: Option<Res<DimensionLabel>>,
     mut events: MessageReader<PlayerMedicalDamageEvent>,
     mut players: MedicalPlayerQuery<'_, '_>,
     mut vehicles: Query<&mut Vehicle>,
@@ -229,7 +234,11 @@ fn step_medical_simulation(
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
     let dt = FIXED_TICK_DT_S;
-    let host_dim = broadcast_dim(*dimension, label.as_deref());
+    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _, _)| o.0).collect();
+    let net_ids: HashMap<Entity, u32> = players
+        .iter()
+        .map(|(e, o, _, _, _)| (e, player_network_id(o.0) as u32))
+        .collect();
     let mut dirty_players: Vec<Entity> = Vec::new();
 
     for ev in events.read() {
@@ -242,10 +251,18 @@ fn step_medical_simulation(
             dirty_players.push(entity);
         }
         if let Some(kind) = outcome.ragdoll {
-            unseat_player(&mut commands, &mut vehicles, entity, occupant);
+            unseat_player(
+                &mut commands,
+                &mut vehicles,
+                &mut packets,
+                &sessions,
+                &net_ids,
+                entity,
+                occupant,
+            );
             broadcast_sector0(
                 &mut packets,
-                host_dim,
+                sessions.iter().copied(),
                 &ServerMessage::CorpseRagdoll(build_corpse_ragdoll_msg(
                     net_id,
                     transform.translation,
@@ -255,7 +272,15 @@ fn step_medical_simulation(
                 )),
             );
         } else if matches!(outcome.life_state, LifeState::Downed { .. }) {
-            unseat_player(&mut commands, &mut vehicles, entity, occupant);
+            unseat_player(
+                &mut commands,
+                &mut vehicles,
+                &mut packets,
+                &sessions,
+                &net_ids,
+                entity,
+                occupant,
+            );
         }
     }
 
@@ -273,11 +298,19 @@ fn step_medical_simulation(
         if prev_life != LifeState::Dead
             && let Some(kind) = ragdoll
         {
-            unseat_player(&mut commands, &mut vehicles, entity, occupant);
+            unseat_player(
+                &mut commands,
+                &mut vehicles,
+                &mut packets,
+                &sessions,
+                &net_ids,
+                entity,
+                occupant,
+            );
             let net_id = player_network_id(owner.0) as u32;
             broadcast_sector0(
                 &mut packets,
-                host_dim,
+                sessions.iter().copied(),
                 &ServerMessage::CorpseRagdoll(build_corpse_ragdoll_msg(
                     net_id,
                     transform.translation,
@@ -289,7 +322,15 @@ fn step_medical_simulation(
         } else if matches!(prev_life, LifeState::Alive)
             && matches!(med.0.life_state, LifeState::Downed { .. })
         {
-            unseat_player(&mut commands, &mut vehicles, entity, occupant);
+            unseat_player(
+                &mut commands,
+                &mut vehicles,
+                &mut packets,
+                &sessions,
+                &net_ids,
+                entity,
+                occupant,
+            );
         }
     }
 
@@ -298,7 +339,7 @@ fn step_medical_simulation(
             let net_id = player_network_id(owner.0) as u32;
             broadcast_sector0(
                 &mut packets,
-                host_dim,
+                sessions.iter().copied(),
                 &ServerMessage::MedicalState(build_medical_state_msg(net_id, &med.0)),
             );
         }

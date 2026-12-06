@@ -13,7 +13,6 @@ pub mod proving_ground;
 pub mod vehicle_plugin;
 
 use bevy_app::{App, Plugin};
-use bevy_ecs::entity::Entity;
 use mcrs_minecraft_engine_world::world::sub_app::{AddDimensionPlugins, DimensionLabel};
 
 use ballistics_plugin::Sector0BallisticsPlugin;
@@ -23,10 +22,6 @@ use medical_plugin::Sector0MedicalPlugin;
 use net_bridge::Sector0NetBridgePlugin;
 use proving_ground::Sector0ProvingGroundPlugin;
 use vehicle_plugin::Sector0VehiclePlugin;
-
-pub(crate) fn broadcast_dim(dimension: Entity, label: Option<&DimensionLabel>) -> Entity {
-    label.map_or(dimension, |l| l.0)
-}
 
 pub(crate) fn add_dimension_scoped_plugin<P: Plugin + Clone>(
     app: &mut App,

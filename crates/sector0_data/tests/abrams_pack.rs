@@ -107,9 +107,44 @@ fn abrams_spec_contains_blowout_crew_weapons_and_matching_bone_transforms() {
     assert!(!hull_ammo.blowout_panel);
     assert_eq!(spec.modules.iter().filter(|m| m.kind.is_crew()).count(), 4);
     assert_eq!(spec.seats.len(), 4);
-    assert!(spec.find_weapon("m256_120mm").is_some());
+    let main_gun = spec.find_weapon("m256_120mm").unwrap();
+    assert!((main_gun.heat_per_shot - 0.24).abs() < 1e-6);
+    assert!((main_gun.cool_rate_per_sec - 0.025).abs() < 1e-6);
     assert!(spec.find_weapon("coax_m240").is_some());
     assert!(spec.find_weapon("crows_m2").is_some());
+
+    // Verify M1C optics clearance, softer torsion-bar suspension, and track mobility modules.
+    assert!((spec.mobility.suspension_stiffness - 290.0).abs() < 1e-6);
+    assert!((spec.mobility.suspension_damping - 52.0).abs() < 1e-6);
+    assert!((spec.tracks_left.suspension_travel_up - 5.5).abs() < 1e-6);
+    assert!((spec.tracks_right.suspension_travel_up - 5.5).abs() < 1e-6);
+
+    let gunner_optic = spec
+        .optics
+        .iter()
+        .find(|o| o.id == "gunner_primary")
+        .unwrap();
+    assert_eq!(gunner_optic.parent_bone, "gun_mantlet");
+    assert_eq!(gunner_optic.pos, [-4.6, 33.0, -39.5]);
+    let citv = spec
+        .optics
+        .iter()
+        .find(|o| o.id == "commander_citv")
+        .unwrap();
+    assert_eq!(citv.pos, [11.5, 45.8, -21.5]);
+    let crows_sight = spec
+        .optics
+        .iter()
+        .find(|o| o.id == "rcws_crows_sight")
+        .unwrap();
+    assert_eq!(crows_sight.pos, [-6.85, 44.85, -10.5]);
+
+    let left_track = spec.find_module("left_track").unwrap();
+    assert_eq!(left_track.parent_bone, "tracks_left");
+    assert!((left_track.hp - 150.0).abs() < 1e-6);
+    let right_track = spec.find_module("right_track").unwrap();
+    assert_eq!(right_track.parent_bone, "tracks_right");
+    assert!((right_track.hp - 150.0).abs() < 1e-6);
 
     // Verify full parent-chain rest transform on nested cheek_left places outer edge near Blockbench world bounds.
     let cheek_mat = geo.rest_bone_world_transform("cheek_left").unwrap();

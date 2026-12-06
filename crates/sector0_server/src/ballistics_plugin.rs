@@ -6,11 +6,10 @@ use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
-use mcrs_minecraft_engine_world::session::PlayerSession;
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
-use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use sector0_ballistics::{
     BoneWorldTransforms, ProjectileState, resolve_vehicle_hit, step_projectile, trace_armor_layers,
 };
@@ -22,11 +21,11 @@ use sector0_protocol::messages::{
 };
 use sector0_vehicle_physics::spawn_detached_turret;
 
+use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{ExplosionRequest, TickBrokenBlocks, raycast_voxels};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::vehicle_plugin::{NextIds, Vehicle, VehicleCatalog, VehicleOccupant};
-use crate::{add_dimension_scoped_plugin, broadcast_dim};
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 
@@ -74,14 +73,12 @@ impl Plugin for Sector0BallisticsPlugin {
 }
 
 fn spawn_projectiles(
-    dimension: Single<Entity, With<Dimension>>,
-    label: Option<Res<DimensionLabel>>,
     mut reader: MessageReader<SpawnProjectileRequest>,
+    players: Query<&Owner, With<Player>>,
     mut next_ids: ResMut<NextIds>,
     mut active: ResMut<ActiveProjectiles>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
-    let host_dim = broadcast_dim(*dimension, label.as_deref());
     for req in reader.read() {
         let state = ProjectileState::from_shell(req.origin, req.dir, &req.shell);
         if !state.alive {
@@ -107,7 +104,7 @@ fn spawn_projectiles(
         });
         broadcast_sector0(
             &mut packets,
-            host_dim,
+            players.iter().map(|o| o.0),
             &ServerMessage::ProjectileSpawn(spawn_msg),
         );
     }
@@ -124,7 +121,7 @@ pub(crate) fn detach_vehicle_turret(
     vehicle: &mut Vehicle,
     catalog: &VehicleCatalog,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
-    dimension: Entity,
+    sessions: &[PlayerSession],
     seed: u64,
 ) {
     let offset = catalog
@@ -145,7 +142,7 @@ pub(crate) fn detach_vehicle_turret(
     vehicle.detached_turret = Some(dt_state);
     broadcast_sector0(
         packets,
-        dimension,
+        sessions.iter().copied(),
         &ServerMessage::TurretDetach(TurretDetachMsg {
             vehicle_id: vehicle.id,
             pos: dt_state.pos.to_array(),
@@ -201,29 +198,38 @@ fn ray_segment_capsule_hit(
 type UnseatedPlayerQuery<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static Transform, &'static PlayerMedical),
+    (
+        Entity,
+        &'static Owner,
+        &'static Transform,
+        &'static PlayerMedical,
+    ),
     (With<Player>, Without<VehicleOccupant>),
 >;
 
 #[allow(clippy::too_many_arguments)]
 pub fn step_projectiles(
     dimension: Single<Entity, With<Dimension>>,
-    label: Option<Res<DimensionLabel>>,
     catalog: Res<VehicleCatalog>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
     tick_broken: Res<TickBrokenBlocks>,
+    mut next_ids: ResMut<NextIds>,
     mut active: ResMut<ActiveProjectiles>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
     unseated_players: UnseatedPlayerQuery<'_, '_>,
-    seated_players: Query<(Entity, &VehicleOccupant), With<Player>>,
+    seated_players: Query<(Entity, &Owner, &VehicleOccupant), With<Player>>,
     mut explosions: MessageWriter<ExplosionRequest>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
     let dt = FIXED_TICK_DT_S;
     let view = world.get(*dimension);
-    let host_dim = broadcast_dim(*dimension, label.as_deref());
+    let sessions: Vec<PlayerSession> = unseated_players
+        .iter()
+        .map(|(_, o, _, _)| o.0)
+        .chain(seated_players.iter().map(|(_, o, _)| o.0))
+        .collect();
 
     for proj in &mut active.0 {
         if !proj.state.alive {
@@ -286,7 +292,7 @@ pub fn step_projectiles(
 
         // 3) Earliest unseated player hit.
         let mut best_player: Option<(Entity, f64)> = None;
-        for (p_entity, tf, med) in &unseated_players {
+        for (p_entity, _, tf, med) in &unseated_players {
             if med.0.life_state == LifeState::Dead {
                 continue;
             }
@@ -336,7 +342,7 @@ pub fn step_projectiles(
                     outcome.xray.target_vehicle_id = target.id;
                     broadcast_sector0(
                         &mut packets,
-                        host_dim,
+                        sessions.iter().copied(),
                         &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
                             projectile_id: proj.id,
                             pos: entry_world.to_array(),
@@ -354,13 +360,13 @@ pub fn step_projectiles(
                     } else {
                         broadcast_sector0(
                             &mut packets,
-                            host_dim,
+                            sessions.iter().copied(),
                             &ServerMessage::XRayHit(outcome.xray),
                         );
                     }
 
                     if outcome.detach_turret {
-                        detach_vehicle_turret(&mut target, &catalog, &mut packets, host_dim, seed);
+                        detach_vehicle_turret(&mut target, &catalog, &mut packets, &sessions, seed);
                     }
 
                     if outcome.knocked_out_now || outcome.crew_blast_damage > 0.0 {
@@ -370,7 +376,7 @@ pub fn step_projectiles(
                             (85.0, false)
                         };
                         let impulse = (seg_dir.as_vec3() * 4.0 + glam::Vec3::Y * 3.0).to_array();
-                        for (player_entity, occ) in &seated_players {
+                        for (player_entity, _, occ) in &seated_players {
                             if occ.vehicle_entity == veh_entity {
                                 med_damage.write(PlayerMedicalDamageEvent {
                                     player: player_entity,
@@ -397,10 +403,24 @@ pub fn step_projectiles(
                     if let Some(refl_vel) = outcome.ricochet_vel
                         && proj.bounces < 2
                     {
+                        let new_id = next_ids.alloc_projectile();
+                        proj.id = new_id;
                         proj.state.pos = entry_world + norm.as_dvec3() * 0.08;
                         proj.state.prev_pos = proj.state.pos;
                         proj.state.vel = refl_vel;
                         proj.bounces += 1;
+                        broadcast_sector0(
+                            &mut packets,
+                            sessions.iter().copied(),
+                            &ServerMessage::ProjectileSpawn(ProjectileSpawnMsg {
+                                projectile_id: new_id,
+                                owner_vehicle_id: proj.owner_vehicle_id,
+                                shell_id: proj.shell.id.clone(),
+                                origin: proj.state.pos.to_array(),
+                                velocity: proj.state.vel.as_vec3().to_array(),
+                                caliber_mm: proj.shell.caliber_mm,
+                            }),
+                        );
                     } else {
                         proj.state.alive = false;
                     }
@@ -427,7 +447,7 @@ pub fn step_projectiles(
                 });
                 broadcast_sector0(
                     &mut packets,
-                    host_dim,
+                    sessions.iter().copied(),
                     &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
                         projectile_id: proj.id,
                         pos: hit_pos.to_array(),
@@ -451,7 +471,7 @@ pub fn step_projectiles(
             };
             broadcast_sector0(
                 &mut packets,
-                host_dim,
+                sessions.iter().copied(),
                 &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
                     projectile_id: proj.id,
                     pos: vhit.pos.to_array(),

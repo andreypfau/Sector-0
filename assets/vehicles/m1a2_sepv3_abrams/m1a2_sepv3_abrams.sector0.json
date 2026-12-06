@@ -8,8 +8,8 @@
     "max_forward_speed_mps": 18.8,
     "max_reverse_speed_mps": 8.5,
     "neutral_steer_deg_per_sec": 32.0,
-    "suspension_stiffness": 420.0,
-    "suspension_damping": 38.0,
+    "suspension_stiffness": 290.0,
+    "suspension_damping": 52.0,
     "hull_half_extents_u": [28.8, 12.0, 63.0]
   },
   "turret": {
@@ -56,7 +56,7 @@
       [21.9, 6.8, 40.0]
     ],
     "roadwheel_radius": 4.9,
-    "suspension_travel_up": 3.5,
+    "suspension_travel_up": 5.5,
     "suspension_travel_down": 2.5,
     "upper_sag": 0.4,
     "link": {
@@ -94,7 +94,7 @@
       [-21.9, 6.8, 40.0]
     ],
     "roadwheel_radius": 4.9,
-    "suspension_travel_up": 3.5,
+    "suspension_travel_up": 5.5,
     "suspension_travel_down": 2.5,
     "upper_sag": 0.4,
     "link": {
@@ -612,6 +612,30 @@
       "blowout_panel": false,
       "blast_door_id": null,
       "ammo_capacity": 0
+    },
+    {
+      "id": "left_track",
+      "kind": "transmission",
+      "parent_bone": "tracks_left",
+      "center": [21.9, 6.8, -0.5],
+      "half_extents": [4.8, 5.2, 54.0],
+      "rotation_deg": [0.0, 0.0, 0.0],
+      "hp": 150.0,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "right_track",
+      "kind": "transmission",
+      "parent_bone": "tracks_right",
+      "center": [-21.9, 6.8, -0.5],
+      "half_extents": [4.8, 5.2, 54.0],
+      "rotation_deg": [0.0, 0.0, 0.0],
+      "hp": 150.0,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
     }
   ],
   "seats": [
@@ -651,8 +675,8 @@
   "optics": [
     {
       "id": "gunner_primary",
-      "parent_bone": "turret_shell",
-      "pos": [-4.6, 30.5, -34.8],
+      "parent_bone": "gun_mantlet",
+      "pos": [-4.6, 33.0, -39.5],
       "zoom_levels": [1.0, 3.0, 10.0],
       "has_flir": true,
       "has_nvg": true,
@@ -661,7 +685,7 @@
     {
       "id": "commander_citv",
       "parent_bone": "commander_sight",
-      "pos": [11.5, 42.5, -19.4],
+      "pos": [11.5, 45.8, -21.5],
       "zoom_levels": [1.0, 3.0, 10.0],
       "has_flir": true,
       "has_nvg": true,
@@ -670,7 +694,7 @@
     {
       "id": "rcws_crows_sight",
       "parent_bone": "rcws_gun",
-      "pos": [-6.85, 44.85, -8.1],
+      "pos": [-6.85, 44.85, -10.5],
       "zoom_levels": [1.0, 3.0, 6.0],
       "has_flir": true,
       "has_nvg": true,
@@ -706,8 +730,8 @@
       "casing_eject_pos": [8.5, 39.5, 2.0],
       "casing_eject_dir": [0.4, 0.85, 0.25],
       "heat_bone": "barrel",
-      "heat_per_shot": 0.14,
-      "cool_rate_per_sec": 0.08,
+      "heat_per_shot": 0.24,
+      "cool_rate_per_sec": 0.025,
       "reload_time_s": 6.0,
       "rpm": 10.0,
       "ammo_ids": ["m829a4", "m830a1", "m908_he"],

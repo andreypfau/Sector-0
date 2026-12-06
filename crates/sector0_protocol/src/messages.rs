@@ -227,6 +227,7 @@ pub enum ServerMessage {
     BlockDecalBatch(BlockDecalBatchMsg),
     MedicalState(MedicalStateMsg),
     CorpseRagdoll(CorpseRagdollMsg),
+    SeatOccupancy(SeatOccupancyMsg),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -426,4 +427,16 @@ pub struct CorpseRagdollMsg {
     pub dismemberment: DismembermentKind,
     pub destroyed_zone: Option<BodyZone>,
     pub spawn_blood_pool: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatOccupantEntry {
+    pub seat_id: String,
+    pub player_entity_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatOccupancyMsg {
+    pub vehicle_id: u32,
+    pub occupants: Vec<SeatOccupantEntry>,
 }

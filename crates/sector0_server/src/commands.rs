@@ -17,9 +17,8 @@ use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
-use mcrs_minecraft_engine_world::session::Owner;
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
-use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use mcrs_minecraft_text::{IntoText, Text};
 use sector0_ballistics::VehicleDamageState;
 use sector0_medical::{BodyZone, PlayerMedicalState};
@@ -27,7 +26,6 @@ use sector0_protocol::messages::{ImpactKind, ModuleDamageDelta, ServerMessage, X
 use sector0_vehicle_physics::{BarrelHeatState, TurretState};
 
 use crate::ballistics_plugin::detach_vehicle_turret;
-use crate::broadcast_dim;
 
 use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks, restore_sector_blocks};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent, build_medical_state_msg};
@@ -119,7 +117,6 @@ type S0PlayerQuery<'w, 's> = Query<
 #[derive(SystemParam)]
 struct S0World<'w, 's> {
     dimension: Single<'w, 's, Entity, With<Dimension>>,
-    label: Option<Res<'w, DimensionLabel>>,
     catalog: Res<'w, VehicleCatalog>,
     next_ids: ResMut<'w, NextIds>,
     index: ResMut<'w, VehicleIndex>,
@@ -165,7 +162,7 @@ fn run_s0_command(
 ) -> CommandResult {
     let caller_session = call.invocation.source.player;
     let dimension = *world.dimension;
-    let host_dim = broadcast_dim(dimension, world.label.as_deref());
+    let sessions: Vec<PlayerSession> = world.players.iter().map(|(_, o, _, _, _)| o.0).collect();
 
     match call.branch {
         S0Branch::Spawn => {
@@ -188,7 +185,7 @@ fn run_s0_command(
                 &mut world.next_ids,
                 &mut world.index,
                 &mut world.packets,
-                host_dim,
+                &sessions,
                 "m1a2_sepv3_abrams",
                 spawn_pos,
                 0.0,
@@ -216,7 +213,7 @@ fn run_s0_command(
                 world.index.0.remove(&old_id);
                 broadcast_sector0(
                     &mut world.packets,
-                    host_dim,
+                    sessions.iter().copied(),
                     &ServerMessage::VehicleDespawn(old_id),
                 );
             }
@@ -226,7 +223,7 @@ fn run_s0_command(
                 &mut world.next_ids,
                 &mut world.index,
                 &mut world.packets,
-                host_dim,
+                &sessions,
                 "m1a2_sepv3_abrams",
                 glam::DVec3::from_array(TARGET_ABRAMS_SPAWN),
                 FRAC_PI_2,
@@ -371,7 +368,7 @@ fn run_s0_command(
                         &mut v,
                         &world.catalog,
                         &mut world.packets,
-                        host_dim,
+                        &sessions,
                         vid,
                     );
                 }
@@ -391,7 +388,7 @@ fn run_s0_command(
                     .unwrap_or([0.0, 0.875, 0.75]);
                 broadcast_sector0(
                     &mut world.packets,
-                    host_dim,
+                    sessions.iter().copied(),
                     &ServerMessage::XRayHit(XRayHitMsg {
                         target_vehicle_id: v.id,
                         target_spec_id: v.spec_id.clone(),
@@ -441,7 +438,7 @@ fn run_s0_command(
                     let net_id = player_network_id(owner.0) as u32;
                     broadcast_sector0(
                         &mut world.packets,
-                        host_dim,
+                        sessions.iter().copied(),
                         &ServerMessage::MedicalState(build_medical_state_msg(net_id, &med.0)),
                     );
                     target_veh = occ.map(|o| o.vehicle_entity);

@@ -6,7 +6,7 @@ use bevy_ecs::message::{Message, MessageWriter};
 use bevy_ecs::observer::On;
 use bevy_ecs::system::Query;
 use bytes::{BufMut, Bytes, BytesMut};
-use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, PacketPayload, PacketTarget, to};
+use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, PacketPayload, to};
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_network::event::Received;
 use mcrs_minecraft_protocol::packets::common;
@@ -106,28 +106,22 @@ pub fn send_sector0_to_player(
     }
 }
 
+/// Immediately fans out a pre-encoded `sector0:v1` Play custom payload to each spawned player
+/// via `PacketTarget::SinglePlayer` + `PacketPayload::OwnEntityState` (O(1) `Bytes::clone`),
+/// bypassing MCRS's deferred replication queue and avoiding `Place::Joining` pre-Login sessions.
 pub fn broadcast_sector0(
     writer: &mut MessageWriter<OutboundPlayerPacket>,
-    dimension: Entity,
+    sessions: impl IntoIterator<Item = PlayerSession>,
     msg: &ServerMessage,
 ) {
+    let mut iter = sessions.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
     let Some(body) = encode_play_custom_payload(msg) else {
         return;
     };
-    let Ok(len) = u32::try_from(body.len()) else {
-        bevy_log::warn!(
-            len = body.len(),
-            "sector0:v1 record too large for 32-bit framing"
-        );
-        return;
-    };
-    let mut record = BytesMut::with_capacity(4 + body.len());
-    record.put_u32(len);
-    record.extend_from_slice(&body);
-    writer.write(OutboundPlayerPacket {
-        target: PacketTarget::AllInDim(dimension),
-        data: PacketPayload::Replication(vec![record.freeze()]),
-        session: PlayerSession(0),
-        epoch: 0,
-    });
+    for session in iter {
+        writer.write(to(session, PacketPayload::OwnEntityState(body.clone())));
+    }
 }

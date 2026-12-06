@@ -3,6 +3,9 @@ use sector0_data::vehicle::{TrackSideDef, VehicleSpec};
 
 use crate::suspension::{VoxelSolidQuery, solve_side_suspension};
 
+const CG_HEIGHT_M: f32 = 1.15;
+const SHIFT_DURATION_S: f32 = 0.18;
+
 /// Driver control inputs (sanitized internally against NaN/Inf).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DriveInput {
@@ -49,6 +52,8 @@ pub struct VehicleChassisState {
     pub angular_vel: Vec3,
     pub gear: i8,
     pub rpm: f32,
+    pub turbine_spool: f32,
+    pub shift_timer_s: f32,
     pub left_wheel_offsets: Vec<f32>,
     pub right_wheel_offsets: Vec<f32>,
     pub left_track_distance: f32,
@@ -71,6 +76,8 @@ impl VehicleChassisState {
             angular_vel: Vec3::ZERO,
             gear: 0,
             rpm: 750.0,
+            turbine_spool: 0.0,
+            shift_timer_s: 0.0,
             left_wheel_offsets: vec![0.0; spec.tracks_left.roadwheel_centers.len()],
             right_wheel_offsets: vec![0.0; spec.tracks_right.roadwheel_centers.len()],
             left_track_distance: 0.0,
@@ -86,8 +93,73 @@ impl VehicleChassisState {
     }
 }
 
-/// Advances chassis dynamics, 7+7 roadwheel suspension, drivetrain, neutral steer, and
-/// solid-wall collision by `dt` seconds split into at least `substeps` sub-iterations.
+struct HullInertia {
+    mass: f32,
+    half_w: f32,
+    half_h: f32,
+    half_l: f32,
+    inertia_local: Vec3,
+    inv_inertia_local: Vec3,
+}
+
+fn compute_hull_inertia(spec: &VehicleSpec, u_per_m: f32) -> HullInertia {
+    let mass = finite_or(spec.mobility.mass_tons, 50.0).max(0.5);
+    let half_ext = Vec3::from_array(spec.mobility.hull_half_extents_u) / u_per_m;
+    let half_w = half_ext.x.abs().max(0.5);
+    let half_h = half_ext.y.abs().max(0.3);
+    let half_l = half_ext.z.abs().max(1.0);
+    // Box rigid-body diagonal inertia in metric tons * m^2.
+    let i_xx = ((mass / 12.0) * (4.0 * half_h * half_h + 4.0 * half_l * half_l)).max(1.0);
+    let i_yy = ((mass / 12.0) * (4.0 * half_w * half_w + 4.0 * half_l * half_l)).max(1.0);
+    let i_zz = ((mass / 12.0) * (4.0 * half_w * half_w + 4.0 * half_h * half_h)).max(1.0);
+    HullInertia {
+        mass,
+        half_w,
+        half_h,
+        half_l,
+        inertia_local: Vec3::new(i_xx, i_yy, i_zz),
+        inv_inertia_local: Vec3::new(1.0 / i_xx, 1.0 / i_yy, 1.0 / i_zz),
+    }
+}
+
+/// Applies a weapon firing recoil impulse (`impulse_kn_s`, in kN·s = metric-ton·m/s) along `-fire_dir`
+/// through `muzzle_world`, rocking the hull backward (or rolling sideways when firing broadside).
+pub fn apply_recoil_impulse(
+    state: &mut VehicleChassisState,
+    spec: &VehicleSpec,
+    muzzle_world: DVec3,
+    fire_dir: Vec3,
+    impulse_kn_s: f32,
+) {
+    if !muzzle_world.is_finite()
+        || !fire_dir.is_finite()
+        || !impulse_kn_s.is_finite()
+        || impulse_kn_s <= 0.0
+    {
+        return;
+    }
+    let dir = fire_dir.normalize_or_zero();
+    if dir.length_squared() < 1e-6 {
+        return;
+    }
+    sanitize_state(state, spec);
+
+    let u_per_m = safe_units_per_meter(spec);
+    let hull = compute_hull_inertia(spec, u_per_m);
+    let rot = state.rotation();
+    let j_world = -dir * impulse_kn_s;
+
+    state.vel += (j_world / hull.mass).as_dvec3();
+
+    let cg_world = state.pos + (rot * Vec3::new(0.0, CG_HEIGHT_M, 0.0)).as_dvec3();
+    let r_world = (muzzle_world - cg_world).as_vec3();
+    let angular_impulse_local = rot.inverse() * r_world.cross(j_world);
+    let delta_ang_local = angular_impulse_local * hull.inv_inertia_local;
+    state.angular_vel += rot * delta_ang_local;
+}
+
+/// Advances chassis dynamics, 7+7 roadwheel torsion-bar suspension, turbine drivetrain, gearbox,
+/// neutral steer, and full OBB-vs-voxel collision by `dt` seconds split into `>= substeps` iterations.
 pub fn step_chassis(
     state: &mut VehicleChassisState,
     input: &DriveInput,
@@ -107,12 +179,9 @@ pub fn step_chassis(
     let power_mult = finite_or(mobility.engine_power_mult, 1.0).clamp(0.0, 1.0);
     let speed_mult = finite_or(mobility.max_speed_mult, 1.0).clamp(0.0, 1.0);
 
-    let u_per_m = if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
-        spec.units_per_meter
-    } else {
-        16.0
-    };
-    let mass = finite_or(spec.mobility.mass_tons, 50.0).max(0.5);
+    let u_per_m = safe_units_per_meter(spec);
+    let hull = compute_hull_inertia(spec, u_per_m);
+    let mass = hull.mass;
     let power_kw = finite_or(spec.mobility.engine_power_hp, 1000.0).max(0.0) * 0.7457 * power_mult;
     let max_fwd = finite_or(spec.mobility.max_forward_speed_mps, 15.0).max(0.5) * speed_mult;
     let max_rev = finite_or(spec.mobility.max_reverse_speed_mps, 6.0).max(0.5) * speed_mult;
@@ -120,24 +189,13 @@ pub fn step_chassis(
         .max(0.0)
         .to_radians();
 
-    let half_ext = Vec3::from_array(spec.mobility.hull_half_extents_u) / u_per_m;
-    let half_w = half_ext.x.abs().max(0.5);
-    let half_h = half_ext.y.abs().max(0.3);
-    let half_l = half_ext.z.abs().max(1.0);
-    // Box rigid-body diagonal inertia in metric tons * m^2.
-    let i_xx = (mass / 12.0) * (4.0 * half_h * half_h + 4.0 * half_l * half_l);
-    let i_yy = (mass / 12.0) * (4.0 * half_w * half_w + 4.0 * half_l * half_l);
-    let i_zz = (mass / 12.0) * (4.0 * half_w * half_w + 4.0 * half_h * half_h);
-    let inv_inertia_local = Vec3::new(
-        1.0 / i_xx.max(1.0),
-        1.0 / i_yy.max(1.0),
-        1.0 / i_zz.max(1.0),
-    );
-
     let half_gauge_m = compute_track_half_gauge(&spec.tracks_left, &spec.tracks_right, u_per_m);
+    let (front_wheel_z, rear_wheel_z) =
+        compute_wheel_z_span(&spec.tracks_left, u_per_m, hull.half_l);
     let total_wheels = (spec.tracks_left.roadwheel_centers.len()
         + spec.tracks_right.roadwheel_centers.len())
     .max(1);
+    let static_load_kn = (mass * 9.81) / (total_wheels as f32);
     let travel_up_m = (spec
         .tracks_left
         .suspension_travel_up
@@ -145,12 +203,25 @@ pub fn step_chassis(
         .max(0.0))
         / u_per_m;
 
-    // Guarantee sub-step <= 0.02 s so high spring frequencies remain rock-solid stable.
+    // Guarantee sub-step <= 0.02 s so torsion-bar spring frequencies remain rock-solid stable.
     let min_substeps = ((dt / 0.02).ceil() as u32).clamp(1, 32) as u8;
     let n_sub = substeps.max(min_substeps);
     let dt_sub = dt / f32::from(n_sub);
 
     for _ in 0..n_sub {
+        // Update turbine spool & active gear-shift torque dip timer.
+        let spool_target = if power_mult > 0.01 && !input.brake {
+            throttle.abs().max(steer.abs() * 0.45)
+        } else {
+            0.0
+        };
+        if spool_target > state.turbine_spool {
+            state.turbine_spool = (state.turbine_spool + 2.4 * dt_sub).min(spool_target);
+        } else {
+            state.turbine_spool = (state.turbine_spool - 1.2 * dt_sub).max(spool_target);
+        }
+        state.shift_timer_s = (state.shift_timer_s - dt_sub).max(0.0);
+
         let rot = state.rotation();
         let fwd = rot * Vec3::NEG_Z;
         let right = rot * Vec3::X;
@@ -165,6 +236,7 @@ pub fn step_chassis(
             state.angular_vel,
             spec.mobility.suspension_stiffness,
             spec.mobility.suspension_damping,
+            static_load_kn,
             world,
             &mut state.left_wheel_offsets,
         );
@@ -177,6 +249,7 @@ pub fn step_chassis(
             state.angular_vel,
             spec.mobility.suspension_stiffness,
             spec.mobility.suspension_damping,
+            static_load_kn,
             world,
             &mut state.right_wheel_offsets,
         );
@@ -197,7 +270,8 @@ pub fn step_chassis(
         let mut f_long_kn = 0.0_f32;
         if grounded_frac > 0.0 {
             if input.brake {
-                let stop_force = (v_fwd.abs() * mass / dt_sub).min(mass * 14.0);
+                // Heavy MBT braking (~0.80 G) pitches the nose visibly instead of instant arcade stop.
+                let stop_force = (v_fwd.abs() * mass / dt_sub).min(mass * 8.0);
                 f_long_kn -= v_fwd.signum() * stop_force * grounded_frac;
             } else if throttle.abs() > 0.01
                 && any_track_intact
@@ -207,34 +281,55 @@ pub fn step_chassis(
                 let track_mult = if both_tracks_intact { 1.0 } else { 0.45 };
                 let max_spd = if throttle >= 0.0 { max_fwd } else { max_rev }.max(0.1);
                 if throttle * v_fwd < -0.4 {
-                    f_long_kn += throttle * mass * 11.0 * grounded_frac;
+                    f_long_kn += throttle * mass * 7.8 * grounded_frac;
                 } else {
                     let ratio = (v_fwd.abs() / max_spd).clamp(0.0, 1.15);
-                    let taper = (1.0 - ratio).max(0.0);
-                    let peak_kn = (power_kw / v_fwd.abs().max(2.6)).min(mass * 7.0);
-                    f_long_kn += throttle * peak_kn * taper * track_mult * grounded_frac;
+                    let governor = ((1.0 - ratio) / 0.22).clamp(0.0, 1.0);
+                    let spool_mult = 0.72 + 0.28 * state.turbine_spool;
+                    let shift_mult = if state.shift_timer_s > 0.0 { 0.25 } else { 1.0 };
+                    let peak_kn = (power_kw / v_fwd.abs().max(7.2)).min(mass * 2.45);
+                    f_long_kn += throttle
+                        * peak_kn
+                        * governor
+                        * spool_mult
+                        * shift_mult
+                        * track_mult
+                        * grounded_frac;
                 }
             } else if v_fwd.abs() < 0.35 && steer.abs() < 0.05 {
                 // Static parking / slope hold friction when idle at very low speed.
                 let hold_force = (v_fwd.abs() * mass / dt_sub).min(mass * 5.0);
                 f_long_kn -= v_fwd.signum() * hold_force * grounded_frac;
             }
-            // Rolling + aero resistance.
-            f_long_kn -= v_fwd * mass * 0.32 * grounded_frac;
+
+            // Track-scrub speed bleed in hard turns.
+            if steer.abs() > 0.15 && v_fwd.abs() > 0.5 {
+                let speed_frac = (v_fwd.abs() / max_fwd.max(1.0)).clamp(0.2, 1.0);
+                f_long_kn -=
+                    v_fwd.signum() * mass * 0.95 * steer.abs() * speed_frac * grounded_frac;
+            }
+
+            // Rolling + aerodynamic drag calibrated to let the Abrams cruise near max_fwd.
+            f_long_kn -= v_fwd * mass * 0.042 * grounded_frac;
         }
 
         // Lateral track grip (prevents lateral sliding on flat ground and sloped turns).
         let f_lat_kn = if grounded_frac > 0.0 {
             let max_lat_stop = v_lat.abs() * mass / dt_sub;
-            -v_lat.signum() * max_lat_stop.min(mass * 16.0 * grounded_frac)
+            -v_lat.signum() * max_lat_stop.min(mass * 14.0 * grounded_frac)
         } else {
             0.0
         };
 
-        force_world += fwd * f_long_kn + right * f_lat_kn;
+        let f_traction_world = fwd * f_long_kn + right * f_lat_kn;
+        force_world += f_traction_world;
 
-        // Differential steering & neutral steer yaw torque.
+        // Differential steering & neutral steer yaw torque + CG lever-arm pitch/roll weight transfer.
         let mut torque_world = susp_l.torque_world_kn_m + susp_r.torque_world_kn_m;
+        if grounded_frac > 0.0 {
+            torque_world += (-up * CG_HEIGHT_M).cross(f_traction_world);
+        }
+
         let current_yaw_rate = state.angular_vel.dot(up);
         let mut target_yaw_rate = 0.0_f32;
         if grounded_frac > 0.0 && !input.brake && power_mult > 0.0 && speed_mult > 0.0 {
@@ -247,16 +342,17 @@ pub fn step_chassis(
                 };
                 target_yaw_rate = -broken_dir * neutral_steer_rad_s * 0.65 * throttle.signum();
             } else if both_tracks_intact && steer.abs() > 0.01 {
-                let speed_factor = if throttle.abs() < 0.05 { 1.0 } else { 0.85 };
+                let speed_t = (v_fwd.abs() / max_fwd.max(0.5)).clamp(0.0, 1.0);
+                let steer_taper = 1.0 + (0.45 - 1.0) * speed_t;
                 target_yaw_rate =
-                    -steer * neutral_steer_rad_s * speed_factor * power_mult.sqrt() * speed_mult;
+                    -steer * neutral_steer_rad_s * steer_taper * power_mult.sqrt() * speed_mult;
             }
         }
 
-        // Track yaw torque driving actual_yaw_rate -> target_yaw_rate cleanly.
+        // Heavy yaw inertia response (`i_yy * 5.0`) avoids twitchy arcade pivoting.
         let yaw_err = target_yaw_rate - current_yaw_rate;
         let yaw_gain = if grounded_frac > 0.0 {
-            i_yy * 14.0 * grounded_frac
+            hull.inertia_local.y * 5.0 * grounded_frac
         } else {
             0.0
         };
@@ -264,7 +360,11 @@ pub fn step_chassis(
 
         // Passive pitch/roll damping + mild air/ground angular stabilization.
         let ang_local = rot.inverse() * state.angular_vel;
-        let damp_local = Vec3::new(-ang_local.x * i_xx * 0.65, 0.0, -ang_local.z * i_zz * 0.65);
+        let damp_local = Vec3::new(
+            -ang_local.x * hull.inertia_local.x * 0.65,
+            0.0,
+            -ang_local.z * hull.inertia_local.z * 0.65,
+        );
         torque_world += rot * damp_local;
 
         // Semi-implicit Euler integration.
@@ -274,7 +374,7 @@ pub fn step_chassis(
         state.pos += state.vel * f64::from(dt_sub);
 
         let torque_local = rot.inverse() * torque_world;
-        let ang_acc_local = torque_local * inv_inertia_local;
+        let ang_acc_local = torque_local * hull.inv_inertia_local;
         let new_ang_vel = state.angular_vel + (rot * ang_acc_local) * dt_sub;
         state.angular_vel = new_ang_vel;
 
@@ -285,8 +385,17 @@ pub fn step_chassis(
         state.pitch_rad = pitch_next.clamp(-1.15, 1.15);
         state.roll_rad = roll_next.clamp(-1.15, 1.15);
 
-        // Belly floor clamp & solid wall collision (above 1-block step climb clearance).
-        resolve_hull_terrain_constraints(state, half_w, half_h, half_l, travel_up_m, world);
+        // Full perimeter + underside + upper-hull OBB-vs-voxel separation.
+        resolve_hull_terrain_constraints(
+            state,
+            &hull,
+            half_gauge_m,
+            front_wheel_z,
+            rear_wheel_z,
+            travel_up_m,
+            dt_sub,
+            world,
+        );
 
         // Track belt advancement in model units `u` and slip telemetry.
         let post_rot = state.rotation();
@@ -341,15 +450,104 @@ pub fn step_chassis(
     update_gear_and_rpm(state, throttle, steer, power_mult, max_fwd, max_rev);
 }
 
+fn underside_bevel_y(lz: f32, front_wheel_z: f32, rear_wheel_z: f32, half_l: f32) -> f32 {
+    if lz < front_wheel_z {
+        let span = (front_wheel_z - (-half_l)).max(0.25);
+        let t = ((front_wheel_z - lz) / span).clamp(0.0, 1.0);
+        t * 0.85
+    } else if lz > rear_wheel_z {
+        let span = (half_l - rear_wheel_z).max(0.25);
+        let t = ((lz - rear_wheel_z) / span).clamp(0.0, 1.0);
+        t * 0.80
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_hull_terrain_constraints(
     state: &mut VehicleChassisState,
-    half_w: f32,
-    half_h: f32,
-    half_l: f32,
+    hull: &HullInertia,
+    half_gauge_m: f32,
+    front_wheel_z: f32,
+    rear_wheel_z: f32,
     travel_up_m: f32,
+    dt_sub: f32,
     world: &impl VoxelSolidQuery,
 ) {
-    // Prevent chassis belly from sinking below center terrain support on sharp steps.
+    let half_w = hull.half_w;
+    let half_h = hull.half_h;
+    let half_l = hull.half_l;
+
+    // 1) Underside track + belly grid prevents either track or lower hull from sinking into steps.
+    let rot = state.rotation();
+    let x_lanes = [
+        -half_gauge_m.min(half_w * 0.9),
+        0.0,
+        half_gauge_m.min(half_w * 0.9),
+    ];
+    let z_steps: usize = 9;
+    let z_span = half_l * 0.92;
+
+    let mut max_pen_y = 0.0_f64;
+    let mut deepest_r = Vec3::ZERO;
+
+    for &lx in &x_lanes {
+        let allowed_comp = if lx.abs() < 0.1 {
+            travel_up_m * 0.85
+        } else {
+            travel_up_m
+        };
+        for zi in 0..z_steps {
+            let frac = (zi as f32) / ((z_steps - 1) as f32);
+            let lz = -z_span + frac * (2.0 * z_span);
+            let bevel_y = underside_bevel_y(lz, front_wheel_z, rear_wheel_z, half_l);
+            let r_world = rot * Vec3::new(lx, bevel_y, lz);
+            let p_world = state.pos + r_world.as_dvec3();
+            let Some(ground_y) =
+                world.surface_height_below(p_world.x, p_world.y + 1.25, p_world.z, 2.0)
+            else {
+                continue;
+            };
+            let min_y = ground_y - f64::from(allowed_comp);
+            let pen = min_y - p_world.y;
+            if pen > max_pen_y {
+                max_pen_y = pen;
+                deepest_r = r_world;
+            }
+        }
+    }
+
+    if max_pen_y > 0.0 {
+        // Bound per-substep positional lift and contact impulse so 1-block step edges never
+        // slam the opposite end of the hull or inject >2.5G upward velocity spikes.
+        let clamped_pen = max_pen_y.min(0.10) as f32;
+        let inv_m = 1.0 / hull.mass;
+        let r_cross_up = deepest_r.cross(Vec3::Y);
+        let inv_i_r_up = rot * ((rot.inverse() * r_cross_up) * hull.inv_inertia_local);
+        let inv_m_eff = inv_m + r_cross_up.dot(inv_i_r_up);
+        if inv_m_eff > 1e-6 {
+            let pos_share = inv_m / inv_m_eff;
+            state.pos.y += f64::from(clamped_pen * pos_share);
+            let delta_angle = inv_i_r_up * (clamped_pen / inv_m_eff);
+            let q_corr = (Quat::from_scaled_axis(delta_angle) * rot).normalize();
+            let (yaw_c, pitch_c, roll_c) = q_corr.to_euler(EulerRot::YXZ);
+            state.yaw_rad = yaw_c;
+            state.pitch_rad = pitch_c.clamp(-1.15, 1.15);
+            state.roll_rad = roll_c.clamp(-1.15, 1.15);
+
+            // Damp downward velocity smoothly with bounded upward impulse (<= 1.1G per substep).
+            let v_c = state.vel.as_vec3() + state.angular_vel.cross(deepest_r);
+            if v_c.y < 0.0 {
+                let max_j = hull.mass * 10.5 * dt_sub;
+                let j = (-v_c.y / inv_m_eff).min(max_j);
+                state.vel.y += f64::from(j * inv_m);
+                state.angular_vel += inv_i_r_up * j;
+            }
+        }
+    }
+
+    // Fail-safe center belly floor clamp with bounded velocity damping.
     if let Some(center_ground_y) =
         world.surface_height_below(state.pos.x, state.pos.y + 1.25, state.pos.z, 2.2)
     {
@@ -357,26 +555,27 @@ fn resolve_hull_terrain_constraints(
         if state.pos.y < min_y {
             state.pos.y = min_y;
             if state.vel.y < 0.0 {
-                state.vel.y = 0.0;
+                let dv_max = f64::from(10.5 * dt_sub);
+                state.vel.y = (state.vel.y + dv_max).min(0.0);
             }
         }
     }
 
-    // Check horizontal solid blocks at upper hull height (>= 1.25 m above local track bottom)
-    // in the rotated hull frame so 1-block steps and ramps are climbed cleanly while tall walls
-    // (>= 2 blocks) stop the chassis.
+    // 2) Full perimeter (front, rear, left, right every ~0.85 m) + upper-hull OBB-vs-voxel MTV separation.
     let rot = state.rotation();
-    let probe_y_local = 1.25_f32.min(half_h * 1.7);
-    let samples = [
-        Vec3::new(0.0, probe_y_local, -half_l),
-        Vec3::new(-half_w * 0.85, probe_y_local, -half_l * 0.85),
-        Vec3::new(half_w * 0.85, probe_y_local, -half_l * 0.85),
-        Vec3::new(0.0, probe_y_local, half_l),
-        Vec3::new(-half_w * 0.85, probe_y_local, half_l * 0.85),
-        Vec3::new(half_w * 0.85, probe_y_local, half_l * 0.85),
-    ];
+    let y_mid = 1.25_f32.min(half_h * 1.6);
+    let y_top = (half_h * 1.9).max(y_mid + 0.4);
+    let y_levels = [y_mid, y_top];
 
-    for local in samples {
+    let side_count = ((2.0 * half_l / 0.85).ceil() as usize).clamp(4, 14);
+    let end_count = ((2.0 * half_w / 0.85).ceil() as usize).clamp(3, 8);
+
+    let mut push_pos_x = 0.0_f64;
+    let mut push_neg_x = 0.0_f64;
+    let mut push_pos_z = 0.0_f64;
+    let mut push_neg_z = 0.0_f64;
+
+    let mut sample_perimeter = |local: Vec3, outward_local: Vec3| {
         let offset = rot * local;
         let wx = state.pos.x + f64::from(offset.x);
         let wy = state.pos.y + f64::from(offset.y);
@@ -384,30 +583,121 @@ fn resolve_hull_terrain_constraints(
         let bx = wx.floor() as i32;
         let by = wy.floor() as i32;
         let bz = wz.floor() as i32;
-        if world.is_solid(bx, by, bz) {
-            // If a climbable surface lies below the hull probe (e.g. 1-block step or smooth ramp),
-            // do not treat the integer voxel cell as a vertical wall.
-            let climbable = world
-                .surface_height_below(wx, wy + 0.25, wz, 1.0)
-                .is_some_and(|surf_y| surf_y <= wy + 0.1);
-            if climbable {
-                continue;
+        if !world.is_solid(bx, by, bz) {
+            return;
+        }
+        // Allow 1-block climbable terrain steps (compared against unpitched pos.y) and smooth ramps.
+        let one_block_step =
+            !world.is_solid(bx, by + 1, bz) && f64::from(by) + 1.0 <= state.pos.y + 1.28;
+        let smooth_ramp = world
+            .surface_height_below(wx, wy + 0.25, wz, 1.0)
+            .is_some_and(|surf_y| surf_y <= wy + 0.1);
+        if one_block_step || smooth_ramp {
+            return;
+        }
+
+        let outward_world = rot * outward_local;
+        let fallback_push = Vec3::new(-outward_world.x, 0.0, -outward_world.z).normalize_or_zero();
+        if let Some((px, pz)) = voxel_horiz_mtv(world, bx, by, bz, wx, wz, fallback_push) {
+            if px > 0.0 {
+                push_pos_x = push_pos_x.max(px);
+            } else {
+                push_neg_x = push_neg_x.max(-px);
             }
-            let horiz = Vec3::new(offset.x, 0.0, offset.z);
-            let len = horiz.length();
-            if len > 1e-4 {
-                let n = horiz / len;
-                state.pos.x -= f64::from(n.x) * 0.05;
-                state.pos.z -= f64::from(n.z) * 0.05;
-                let v_h = Vec3::new(state.vel.x as f32, 0.0, state.vel.z as f32);
-                let into = v_h.dot(n);
-                if into > 0.0 {
-                    state.vel.x -= f64::from(n.x * into);
-                    state.vel.z -= f64::from(n.z * into);
-                }
+            if pz > 0.0 {
+                push_pos_z = push_pos_z.max(pz);
+            } else {
+                push_neg_z = push_neg_z.max(-pz);
             }
         }
+    };
+
+    for &ly in &y_levels {
+        // Left & right full sides.
+        for i in 0..=side_count {
+            let lz = -half_l + (i as f32 / side_count as f32) * (2.0 * half_l);
+            sample_perimeter(Vec3::new(-half_w, ly, lz), Vec3::NEG_X);
+            sample_perimeter(Vec3::new(half_w, ly, lz), Vec3::X);
+        }
+        // Front & rear full faces.
+        for i in 0..=end_count {
+            let lx = -half_w + (i as f32 / end_count as f32) * (2.0 * half_w);
+            sample_perimeter(Vec3::new(lx, ly, -half_l), Vec3::NEG_Z);
+            sample_perimeter(Vec3::new(lx, ly, half_l), Vec3::Z);
+        }
     }
+
+    let push_x = (push_pos_x - push_neg_x).clamp(-0.6, 0.6);
+    let push_z = (push_pos_z - push_neg_z).clamp(-0.6, 0.6);
+    let push_len = push_x.hypot(push_z);
+    if push_len > 1e-6 {
+        state.pos.x += push_x;
+        state.pos.z += push_z;
+        let nx = push_x / push_len;
+        let nz = push_z / push_len;
+        let into = -(state.vel.x * nx + state.vel.z * nz);
+        if into > 0.0 {
+            state.vel.x += nx * into;
+            state.vel.z += nz * into;
+        }
+        // Damp angular yaw scraping into solid walls.
+        state.angular_vel.y *= 0.65;
+    }
+}
+
+fn voxel_horiz_mtv(
+    world: &impl VoxelSolidQuery,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    wx: f64,
+    wz: f64,
+    fallback_push: Vec3,
+) -> Option<(f64, f64)> {
+    const EPS: f64 = 0.002;
+    let candidates = [
+        (
+            !world.is_solid(bx - 1, by, bz),
+            -((wx - f64::from(bx)) + EPS),
+            0.0,
+        ),
+        (
+            !world.is_solid(bx + 1, by, bz),
+            (f64::from(bx + 1) - wx) + EPS,
+            0.0,
+        ),
+        (
+            !world.is_solid(bx, by, bz - 1),
+            0.0,
+            -((wz - f64::from(bz)) + EPS),
+        ),
+        (
+            !world.is_solid(bx, by, bz + 1),
+            0.0,
+            (f64::from(bz + 1) - wz) + EPS,
+        ),
+    ];
+
+    let mut best: Option<(f64, f64, f64)> = None;
+    for (open, px, pz) in candidates {
+        if !open {
+            continue;
+        }
+        let depth = px.abs().max(pz.abs());
+        if best.is_none_or(|(bd, _, _)| depth < bd) {
+            best = Some((depth, px, pz));
+        }
+    }
+    if let Some((_, px, pz)) = best {
+        return Some((px, pz));
+    }
+    if fallback_push.length_squared() > 1e-6 {
+        return Some((
+            f64::from(fallback_push.x) * 0.15,
+            f64::from(fallback_push.z) * 0.15,
+        ));
+    }
+    None
 }
 
 fn update_gear_and_rpm(
@@ -427,22 +717,56 @@ fn update_gear_and_rpm(
         return;
     }
 
-    if v_fwd < -0.25 || (throttle < -0.05 && v_fwd < 0.5) {
+    let prev_gear = state.gear;
+    let new_gear = if v_fwd < -0.25 || (throttle < -0.05 && v_fwd < 0.5) {
         let ratio = (v_fwd.abs() / max_rev.max(0.5)).clamp(0.0, 1.0);
-        state.gear = if ratio > 0.45 { -2 } else { -1 };
-        state.rpm = (900.0 + ratio * 1800.0 + throttle.abs() * 250.0).clamp(750.0, 3000.0);
+        match prev_gear {
+            -2 if ratio >= 0.38 => -2,
+            -1 if ratio > 0.50 => -2,
+            _ if ratio > 0.50 => -2,
+            _ => -1,
+        }
     } else if throttle.abs() < 0.05 && v_fwd.abs() < 0.25 && steer.abs() < 0.05 {
-        state.gear = 0;
-        state.rpm = 750.0;
+        0
     } else if steer.abs() > 0.05 && v_fwd.abs() < 0.3 {
-        state.gear = 1;
-        state.rpm = (1200.0 + steer.abs() * 1100.0).clamp(750.0, 3000.0);
+        1
     } else {
         let ratio = (v_fwd.abs() / max_fwd.max(0.5)).clamp(0.0, 1.0);
-        let gear = (1.0 + ratio * 5.0).floor().clamp(1.0, 6.0) as i8;
-        state.gear = gear;
-        let gear_band = (ratio * 6.0).fract();
-        state.rpm = (950.0 + gear_band * 1450.0 + throttle.abs() * 450.0 + ratio * 300.0)
+        const UPSHIFT: [f32; 5] = [0.16, 0.32, 0.50, 0.68, 0.85];
+        const DOWNSHIFT: [f32; 5] = [0.11, 0.25, 0.42, 0.59, 0.76];
+        let mut g = prev_gear.clamp(1, 6);
+        while g < 6 && ratio > UPSHIFT[(g - 1) as usize] {
+            g += 1;
+        }
+        while g > 1 && ratio < DOWNSHIFT[(g - 2) as usize] {
+            g -= 1;
+        }
+        g
+    };
+
+    if prev_gear != 0
+        && new_gear != 0
+        && prev_gear.signum() == new_gear.signum()
+        && new_gear != prev_gear
+    {
+        state.shift_timer_s = SHIFT_DURATION_S;
+    }
+    state.gear = new_gear;
+
+    if new_gear == 0 {
+        state.rpm = 750.0 + state.turbine_spool * 250.0;
+    } else if new_gear < 0 {
+        let ratio = (v_fwd.abs() / max_rev.max(0.5)).clamp(0.0, 1.0);
+        state.rpm = (900.0 + ratio * 1700.0 + state.turbine_spool * 350.0).clamp(750.0, 3000.0);
+    } else if steer.abs() > 0.05 && v_fwd.abs() < 0.3 {
+        state.rpm =
+            (1150.0 + steer.abs() * 1050.0 + state.turbine_spool * 200.0).clamp(750.0, 3000.0);
+    } else {
+        let ratio = (v_fwd.abs() / max_fwd.max(0.5)).clamp(0.0, 1.0);
+        let gear_idx = f32::from(new_gear - 1);
+        let band_start = gear_idx / 6.0;
+        let band_pos = ((ratio - band_start) * 6.0).clamp(0.0, 1.2);
+        state.rpm = (950.0 + band_pos * 1350.0 + state.turbine_spool * 500.0 + ratio * 250.0)
             .clamp(750.0, 3000.0);
     }
 }
@@ -466,6 +790,31 @@ fn compute_track_half_gauge(left: &TrackSideDef, right: &TrackSideDef, u_per_m: 
     }
 }
 
+fn compute_wheel_z_span(side: &TrackSideDef, u_per_m: f32, half_l: f32) -> (f32, f32) {
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for c in &side.roadwheel_centers {
+        let z = c[2] / u_per_m;
+        if z.is_finite() {
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+        }
+    }
+    if min_z.is_finite() && max_z.is_finite() && min_z < max_z {
+        (min_z, max_z)
+    } else {
+        (-half_l * 0.65, half_l * 0.65)
+    }
+}
+
+fn safe_units_per_meter(spec: &VehicleSpec) -> f32 {
+    if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
+        spec.units_per_meter
+    } else {
+        16.0
+    }
+}
+
 fn sanitize_state(state: &mut VehicleChassisState, spec: &VehicleSpec) {
     if !state.pos.is_finite() {
         state.pos = DVec3::ZERO;
@@ -482,6 +831,8 @@ fn sanitize_state(state: &mut VehicleChassisState, spec: &VehicleSpec) {
     state.left_track_distance = finite_or(state.left_track_distance, 0.0);
     state.right_track_distance = finite_or(state.right_track_distance, 0.0);
     state.rpm = finite_or(state.rpm, 750.0).clamp(0.0, 4000.0);
+    state.turbine_spool = finite_or(state.turbine_spool, 0.0).clamp(0.0, 1.0);
+    state.shift_timer_s = finite_or(state.shift_timer_s, 0.0).clamp(0.0, 1.0);
     state
         .left_wheel_offsets
         .resize(spec.tracks_left.roadwheel_centers.len(), 0.0);

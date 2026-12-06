@@ -298,15 +298,20 @@ impl VehicleDamageState {
     }
 
     fn is_kind_destroyed(&self, kind: ModuleKind) -> bool {
-        self.modules
-            .iter()
-            .any(|m| m.kind == kind && (m.destroyed || m.hp <= 0.0))
+        self.modules.iter().any(|m| {
+            m.kind == kind
+                && !(kind == ModuleKind::Transmission && is_track_module(&m.id))
+                && (m.destroyed || m.hp <= 0.0)
+        })
     }
 
     fn min_kind_hp_ratio(&self, kind: ModuleKind) -> f32 {
         let mut min_ratio = 1.0_f32;
         for m in &self.modules {
-            if m.kind == kind && m.max_hp > 0.0 {
+            if m.kind == kind
+                && !(kind == ModuleKind::Transmission && is_track_module(&m.id))
+                && m.max_hp > 0.0
+            {
                 min_ratio = min_ratio.min((m.hp / m.max_hp).clamp(0.0, 1.0));
             }
         }
@@ -656,14 +661,16 @@ pub fn step_damage_timers(damage: &mut VehicleDamageState, dt: f32) -> DamageTic
             }
             let rate = if m.kind.is_crew() {
                 FIRE_CREW_DOT_PER_SEC
-            } else if matches!(
-                m.kind,
-                ModuleKind::Engine
-                    | ModuleKind::Transmission
-                    | ModuleKind::FuelTank
-                    | ModuleKind::Breech
-                    | ModuleKind::TurretDrive
-            ) {
+            } else if !is_track_module(&m.id)
+                && matches!(
+                    m.kind,
+                    ModuleKind::Engine
+                        | ModuleKind::Transmission
+                        | ModuleKind::FuelTank
+                        | ModuleKind::Breech
+                        | ModuleKind::TurretDrive
+                )
+            {
                 FIRE_MODULE_DOT_PER_SEC
             } else {
                 0.0
@@ -773,8 +780,7 @@ fn trace_interior_interval(
             out.catastrophic = true;
             out.blast_damage += res.blast_damage;
         }
-        let absorption =
-            module_pen_absorption(damage.modules.get(hit.module_index).map(|m| m.kind));
+        let absorption = module_pen_absorption(damage.modules.get(hit.module_index));
         remaining_pen_0 = (remaining_pen_0 - absorption).max(0.0);
         if remaining_pen_0 <= 1.0 {
             break;
@@ -1173,12 +1179,21 @@ fn spall_damage_for_shell(shell: &ShellDef) -> f32 {
     }
 }
 
-fn module_pen_absorption(kind: Option<ModuleKind>) -> f32 {
-    match kind {
-        Some(ModuleKind::Engine | ModuleKind::Transmission | ModuleKind::Breech) => 55.0,
-        Some(ModuleKind::TurretRing | ModuleKind::TurretDrive) => 25.0,
-        Some(_) => 12.0,
-        None => 0.0,
+fn is_track_module(id: &str) -> bool {
+    id == "left_track" || id == "right_track"
+}
+
+fn module_pen_absorption(module: Option<&ModuleRuntimeState>) -> f32 {
+    let Some(m) = module else {
+        return 0.0;
+    };
+    if is_track_module(&m.id) {
+        return 18.0;
+    }
+    match m.kind {
+        ModuleKind::Engine | ModuleKind::Transmission | ModuleKind::Breech => 55.0,
+        ModuleKind::TurretRing | ModuleKind::TurretDrive => 25.0,
+        _ => 12.0,
     }
 }
 

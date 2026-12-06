@@ -1,6 +1,6 @@
 use sector0_protocol::limits::{
-    MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS, MAX_STR_LEN,
-    MAX_WHEELS_PER_SIDE,
+    MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_SEAT_OCCUPANTS, MAX_SERVERBOUND_FRAME,
+    MAX_SPALL_RAYS, MAX_STR_LEN, MAX_WHEELS_PER_SIDE,
 };
 use sector0_protocol::messages::*;
 use sector0_protocol::{
@@ -282,6 +282,23 @@ fn roundtrips_every_server_message_variant() {
             destroyed_zone: Some(BodyZone::Head),
             spawn_blood_pool: true,
         }),
+        ServerMessage::SeatOccupancy(SeatOccupancyMsg {
+            vehicle_id: 7,
+            occupants: vec![
+                SeatOccupantEntry {
+                    seat_id: "driver_main".into(),
+                    player_entity_id: 101,
+                },
+                SeatOccupantEntry {
+                    seat_id: "rcws_mg".into(),
+                    player_entity_id: 202,
+                },
+            ],
+        }),
+        ServerMessage::SeatOccupancy(SeatOccupancyMsg {
+            vehicle_id: 9,
+            occupants: Vec::new(),
+        }),
     ];
 
     for msg in cases {
@@ -319,6 +336,27 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     // Server VehicleDespawn(0x11223344): version=1, discriminant=0x02, vehicle_id=0x11223344
     let despawn = encode_server(&ServerMessage::VehicleDespawn(0x1122_3344)).unwrap();
     assert_eq!(despawn, [0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44]);
+
+    // Server SeatOccupancy(0x0C): version=1, disc=0x0C, vehicle_id=7, count=1, str="ab", entity_id=0x0000002A
+    let occ = encode_server(&ServerMessage::SeatOccupancy(SeatOccupancyMsg {
+        vehicle_id: 7,
+        occupants: vec![SeatOccupantEntry {
+            seat_id: "ab".into(),
+            player_entity_id: 42,
+        }],
+    }))
+    .unwrap();
+    assert_eq!(
+        occ,
+        [
+            0x00, 0x01, // PROTOCOL_VERSION = 1
+            0x0C, // SeatOccupancy discriminant
+            0x00, 0x00, 0x00, 0x07, // vehicle_id = 7
+            0x00, 0x01, // count = 1
+            0x00, 0x02, b'a', b'b', // seat_id = "ab"
+            0x00, 0x00, 0x00, 0x2A, // player_entity_id = 42
+        ]
+    );
 }
 
 #[test]
@@ -464,6 +502,33 @@ fn rejects_oversized_collections_and_frames_without_panic() {
     assert!(matches!(
         encode_server(&ServerMessage::VehicleState(bad_state)),
         Err(ProtocolError::LimitExceeded { .. })
+    ));
+
+    // Oversized SeatOccupancy list rejected on both encode and raw wire decode
+    let over_occ = SeatOccupancyMsg {
+        vehicle_id: 1,
+        occupants: (0..=MAX_SEAT_OCCUPANTS)
+            .map(|i| SeatOccupantEntry {
+                seat_id: format!("s{i}"),
+                player_entity_id: i as u32,
+            })
+            .collect(),
+    };
+    assert!(matches!(
+        encode_server(&ServerMessage::SeatOccupancy(over_occ)),
+        Err(ProtocolError::LimitExceeded {
+            field: "occupants",
+            ..
+        })
+    ));
+    let mut raw_over_occ = vec![0x00, 0x01, 0x0C, 0, 0, 0, 1];
+    raw_over_occ.extend_from_slice(&((MAX_SEAT_OCCUPANTS as u16) + 1).to_be_bytes());
+    assert!(matches!(
+        decode_server(&raw_over_occ),
+        Err(ProtocolError::LimitExceeded {
+            field: "occupants",
+            ..
+        })
     ));
 
     // Oversized total frame rejected immediately

@@ -1,9 +1,10 @@
 use glam::{DVec3, Quat, Vec3, Vec3Swizzles};
 use sector0_data::vehicle::{VehicleSpec, parse_vehicle_spec};
+use sector0_vehicle_physics::detached_turret::DETACHED_TURRET_LOCAL_POINTS;
 use sector0_vehicle_physics::{
     BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TurretState,
-    VehicleChassisState, VoxelSolidQuery, add_shot_heat, solve_track_links, spawn_detached_turret,
-    step_chassis, step_detached_turret, step_heat, step_rcws, step_turret,
+    VehicleChassisState, VoxelSolidQuery, add_shot_heat, apply_recoil_impulse, solve_track_links,
+    spawn_detached_turret, step_chassis, step_detached_turret, step_heat, step_rcws, step_turret,
 };
 
 const ABRAMS_SECTOR0_JSON: &str =
@@ -795,4 +796,303 @@ fn detached_turret_landing_on_flat_ground_preserves_forward_velocity() {
         "turret should slide forward (-Z) after ground contact, z={}",
         detached.pos.z
     );
+}
+
+#[test]
+fn one_block_stone_climb_stays_below_two_point_five_g_with_zero_static_sink_or_clipping() {
+    let spec = load_abrams();
+    // Staggered 1-block stone ridge like proving ground west lane (z in [-7.0, -6.0]).
+    let terrain = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((-7.0, -6.0, 1.0)),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 2.0), 0.0);
+
+    // Preloaded torsion-bar ride height must sit flush on flat ground (zero static sink).
+    let idle = DriveInput::default();
+    for _ in 0..40 {
+        step_chassis(
+            &mut state,
+            &idle,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        (state.pos.y - 64.0).abs() < 0.02,
+        "expected ~0 static sink on flat ground, got y={}",
+        state.pos.y
+    );
+
+    // Drive at cruise speed over the 1-block stone step and track peak vertical G and hull clearance.
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    let travel_up_m = spec.tracks_left.suspension_travel_up / spec.units_per_meter;
+    let mut prev_vy = state.vel.y;
+    let mut peak_g = 0.0_f64;
+    let mut max_y = state.pos.y;
+    let mut crossed = false;
+
+    for _ in 0..100 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        let ay = (state.vel.y - prev_vy) / 0.05;
+        peak_g = peak_g.max((ay + 9.81) / 9.81);
+        prev_vy = state.vel.y;
+        max_y = max_y.max(state.pos.y);
+
+        // Belly must never sink below local ground minus suspension travel_up.
+        let g_here = terrain.height_at(state.pos.x, state.pos.z);
+        assert!(
+            state.pos.y >= g_here - f64::from(travel_up_m) - 0.03,
+            "hull clipped below ground: pos.y={}, g_here={g_here}",
+            state.pos.y
+        );
+        if state.pos.z < -11.0 {
+            crossed = true;
+            break;
+        }
+    }
+    assert!(
+        crossed,
+        "tank must cleanly cross 1-block stone bump; z={}",
+        state.pos.z
+    );
+    assert!(
+        peak_g < 2.5,
+        "1-block stone step must never trampoline (>2.5G): peak_g={peak_g:.2}G"
+    );
+    assert!(
+        max_y < 65.4,
+        "tank must not launch airborne off 1-block stone step: max_y={max_y:.2}"
+    );
+}
+
+#[test]
+fn braking_pitches_nose_down_and_120mm_recoil_rocks_hull_forward_and_broadside() {
+    let spec = load_abrams();
+    let terrain = TestTerrain::flat(64.0);
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+
+    // Accelerate with realistic heavy MBT spool & gearbox shifts.
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    for _ in 0..80 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    let cruise_speed = state.vel.length();
+    assert!(
+        cruise_speed > 5.0 && cruise_speed < 13.0,
+        "expected realistic heavy MBT 4s launch speed (5..13 m/s), got {cruise_speed:.2} m/s"
+    );
+    assert!(state.turbine_spool > 0.9);
+    assert!(state.gear >= 2);
+
+    // Full braking must visibly dive the nose (2..4 deg -> pitch_rad < -0.025).
+    let brake = DriveInput {
+        throttle: 0.0,
+        steer: 0.0,
+        brake: true,
+    };
+    let mut min_pitch_deg = 0.0_f32;
+    for _ in 0..30 {
+        step_chassis(
+            &mut state,
+            &brake,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        min_pitch_deg = min_pitch_deg.min(state.pitch_rad.to_degrees());
+    }
+    assert!(
+        (-6.5..=-1.5).contains(&min_pitch_deg),
+        "expected visible 2..4 deg braking nose-dive, got min_pitch={min_pitch_deg:.2} deg"
+    );
+
+    // Settle, then fire 120mm straight forward -> pitches nose UP / squats rear.
+    let mut recoil_fwd = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let muzzle_fwd = DVec3::new(0.0, 66.05, -5.8);
+    apply_recoil_impulse(&mut recoil_fwd, &spec, muzzle_fwd, Vec3::NEG_Z, 30.0);
+    assert!(
+        recoil_fwd.vel.z > 0.2,
+        "forward recoil should push chassis rearward (+Z)"
+    );
+    let mut peak_pitch_deg = 0.0_f32;
+    for _ in 0..12 {
+        step_chassis(
+            &mut recoil_fwd,
+            &DriveInput::default(),
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        peak_pitch_deg = peak_pitch_deg.max(recoil_fwd.pitch_rad.to_degrees());
+    }
+    assert!(
+        peak_pitch_deg > 0.4,
+        "forward 120mm recoil must rock nose upward, got {peak_pitch_deg:.2} deg"
+    );
+
+    // Fire 120mm broadside (+X right) -> rolls chassis visibly away (-X -> +roll).
+    let mut recoil_side = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let muzzle_side = DVec3::new(5.8, 66.05, 0.0);
+    apply_recoil_impulse(&mut recoil_side, &spec, muzzle_side, Vec3::X, 30.0);
+    let mut peak_roll_deg = 0.0_f32;
+    for _ in 0..12 {
+        step_chassis(
+            &mut recoil_side,
+            &DriveInput::default(),
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        peak_roll_deg = peak_roll_deg.max(recoil_side.roll_rad.abs().to_degrees());
+    }
+    assert!(
+        peak_roll_deg > 1.0,
+        "broadside 120mm recoil must visibly roll hull, got {peak_roll_deg:.2} deg"
+    );
+}
+
+#[test]
+fn turret_yaw_stabilizer_rejects_hull_turning_disturbance() {
+    let spec = load_abrams();
+    let def = &spec.turret;
+    let aim_north = DVec3::new(0.0, 0.0, -200.0);
+
+    let mut stab = TurretState::default();
+    let mut unstab = TurretState::default();
+    step_turret(
+        &mut stab,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        aim_north,
+        def,
+        0.05,
+        true,
+        1.0,
+    );
+    step_turret(
+        &mut unstab,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        aim_north,
+        def,
+        0.05,
+        false,
+        1.0,
+    );
+
+    // Sudden 25 deg hull yaw turn in one tick exceeds 40 deg/s * 0.05s = 2 deg manual traverse:
+    // stabilized turret must immediately counter-rotate in yaw to hold world aim steady!
+    let turned_hull = Quat::from_rotation_y((-25.0_f32).to_radians());
+    step_turret(
+        &mut stab,
+        turned_hull,
+        DVec3::ZERO,
+        aim_north,
+        def,
+        0.05,
+        true,
+        1.0,
+    );
+    step_turret(
+        &mut unstab,
+        turned_hull,
+        DVec3::ZERO,
+        aim_north,
+        def,
+        0.05,
+        false,
+        1.0,
+    );
+
+    let stab_dir = turned_hull * Quat::from_rotation_y(stab.yaw_rad) * Vec3::NEG_Z;
+    let unstab_dir = turned_hull * Quat::from_rotation_y(unstab.yaw_rad) * Vec3::NEG_Z;
+    let stab_err_deg = stab_dir.x.atan2(-stab_dir.z).abs().to_degrees();
+    let unstab_err_deg = unstab_dir.x.atan2(-unstab_dir.z).abs().to_degrees();
+
+    assert!(
+        stab_err_deg < 0.5,
+        "stabilized turret must reject hull yaw turn cleanly, got drift={stab_err_deg:.2} deg"
+    );
+    assert!(
+        unstab_err_deg > 20.0,
+        "unstabilized turret should be dragged by hull turn, got drift={unstab_err_deg:.2} deg"
+    );
+}
+
+#[test]
+fn detached_turret_eight_corners_and_barrel_never_sink_into_ground_or_wall() {
+    // Ground at y = 64.0 with a 4-block vertical stone wall at z <= -4.0.
+    let terrain = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((-50.0, -4.0, 4.0)),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+    let mut detached = spawn_detached_turret(
+        DVec3::new(0.0, 64.0, 1.0),
+        Quat::IDENTITY,
+        Vec3::new(0.0, 0.0, -4.5),
+        0.2,
+        Vec3::new(0.0, 1.45, -0.1875),
+        1337,
+    );
+
+    for _ in 0..240 {
+        step_detached_turret(&mut detached, &terrain, 0.05);
+        assert!(detached.pos.is_finite());
+        assert!(detached.linear_vel.is_finite());
+        assert!(detached.angular_vel.is_finite());
+    }
+    assert!(detached.resting, "detached turret must settle to rest");
+
+    let rot = detached.rotation();
+    for (i, &lp) in DETACHED_TURRET_LOCAL_POINTS.iter().enumerate() {
+        let p = detached.pos + (rot * lp).as_dvec3();
+        assert!(
+            p.y >= 64.0 - 0.03,
+            "detached turret sample point #{i} sank below ground: p={p:?}"
+        );
+        if p.y < 67.9 {
+            assert!(
+                p.z >= -4.05,
+                "detached turret sample point #{i} clipped inside wall at z=-4: p={p:?}"
+            );
+        }
+    }
 }

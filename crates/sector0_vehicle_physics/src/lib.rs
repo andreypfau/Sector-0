@@ -10,7 +10,9 @@ pub mod suspension;
 pub mod tracks;
 pub mod turret;
 
-pub use chassis::{DriveInput, MobilityModifiers, VehicleChassisState, step_chassis};
+pub use chassis::{
+    DriveInput, MobilityModifiers, VehicleChassisState, apply_recoil_impulse, step_chassis,
+};
 pub use detached_turret::{DetachedTurretState, spawn_detached_turret, step_detached_turret};
 pub use heat::{BarrelHeatState, add_shot_heat, step_heat};
 pub use suspension::VoxelSolidQuery;

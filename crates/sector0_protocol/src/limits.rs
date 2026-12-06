@@ -27,3 +27,6 @@ pub const MAX_MODULE_DELTAS: usize = 64;
 
 /// Maximum block decals per `BlockDecalBatchMsg`.
 pub const MAX_DECAL_BATCH: usize = 2048;
+
+/// Maximum seated occupant entries per `SeatOccupancyMsg`.
+pub const MAX_SEAT_OCCUPANTS: usize = 16;
