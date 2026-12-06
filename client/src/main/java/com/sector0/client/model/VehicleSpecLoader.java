@@ -6,12 +6,15 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sector0.client.model.VehicleSpec.ArmorMaterial;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
+import com.sector0.client.model.VehicleSpec.EngineKind;
 import com.sector0.client.model.VehicleSpec.ExhaustDef;
 import com.sector0.client.model.VehicleSpec.HeadlightDef;
 import com.sector0.client.model.VehicleSpec.MobilitySpec;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.ModuleKind;
+import com.sector0.client.model.VehicleSpec.NationId;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.ReticleStyle;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.model.VehicleSpec.SeatRole;
 import com.sector0.client.model.VehicleSpec.ShellDef;
@@ -37,9 +40,12 @@ public final class VehicleSpecLoader {
 	public static VehicleSpec parse(String json) {
 		Objects.requireNonNull(json, "json");
 		JsonObject o = JsonParser.parseString(json).getAsJsonObject();
+		String nationRaw = optStr(o, "nation");
+		NationId nation = nationRaw != null ? NationId.parse(nationRaw) : NationId.USA;
 		return new VehicleSpec(
 			str(o, "id"),
 			str(o, "display_name"),
+			nation,
 			flt(o, "units_per_meter"),
 			parseMobility(obj(o, "mobility")),
 			parseTurret(obj(o, "turret")),
@@ -58,6 +64,8 @@ public final class VehicleSpecLoader {
 	}
 
 	private static MobilitySpec parseMobility(JsonObject o) {
+		String engineRaw = optStr(o, "engine_kind");
+		EngineKind engineKind = engineRaw != null ? EngineKind.parse(engineRaw) : EngineKind.DIESEL;
 		return new MobilitySpec(
 			flt(o, "mass_tons"),
 			flt(o, "engine_power_hp"),
@@ -66,7 +74,10 @@ public final class VehicleSpecLoader {
 			flt(o, "neutral_steer_deg_per_sec"),
 			flt(o, "suspension_stiffness"),
 			flt(o, "suspension_damping"),
-			vec(o, "hull_half_extents_u", 3)
+			vec(o, "hull_half_extents_u", 3),
+			engineKind,
+			optBool(o, "can_neutral_steer", true),
+			optBool(o, "has_ess", false)
 		);
 	}
 
@@ -85,7 +96,8 @@ public final class VehicleSpecLoader {
 			optStr(o, "rcws_pitch_bone"),
 			optFlt(o, "rcws_traverse_deg_per_sec", 0.0f),
 			optFlt(o, "rcws_min_pitch_deg", 0.0f),
-			optFlt(o, "rcws_max_pitch_deg", 0.0f)
+			optFlt(o, "rcws_max_pitch_deg", 0.0f),
+			optBool(o, "rcws_stabilized", true)
 		);
 	}
 
@@ -143,7 +155,8 @@ public final class VehicleSpecLoader {
 			flt(o, "hp"),
 			optBool(o, "blowout_panel", false),
 			optStr(o, "blast_door_id"),
-			optInt(o, "ammo_capacity", 0)
+			optInt(o, "ammo_capacity", 0),
+			optBool(o, "is_ready_rack", false)
 		);
 	}
 
@@ -163,14 +176,20 @@ public final class VehicleSpecLoader {
 		for (JsonElement el : arr(o, "zoom_levels")) {
 			zooms.add(finite(el.getAsFloat(), "zoom_levels"));
 		}
+		boolean hasFlir = optBool(o, "has_flir", false);
+		String reticleRaw = optStr(o, "reticle_style");
+		ReticleStyle reticle = reticleRaw != null ? ReticleStyle.parse(reticleRaw) : ReticleStyle.NATO_ABRAMS;
 		return new OpticDef(
 			str(o, "id"),
 			str(o, "parent_bone"),
 			vec(o, "pos", 3),
 			zooms,
-			optBool(o, "has_flir", false),
+			hasFlir,
 			optBool(o, "has_nvg", false),
-			optBool(o, "has_lrf", false)
+			optBool(o, "has_lrf", false),
+			optInt(o, "flir_gen", hasFlir ? 3 : 0),
+			reticle,
+			optBool(o, "has_ir_spotlight", false)
 		);
 	}
 
@@ -202,7 +221,11 @@ public final class VehicleSpecLoader {
 			flt(o, "rpm"),
 			strList(o, "ammo_ids"),
 			SeatRole.parse(str(o, "seat_control")),
-			optBool(o, "fire_with_secondary_when_unmanned", false)
+			optBool(o, "fire_with_secondary_when_unmanned", false),
+			optInt(o, "mag_capacity", 0),
+			optInt(o, "reserve_ammo", 0),
+			optFlt(o, "mag_reload_s", 0.0f),
+			optIntList(o, "default_shell_weights")
 		);
 	}
 
@@ -263,6 +286,18 @@ public final class VehicleSpecLoader {
 		List<String> out = new ArrayList<>(a.size());
 		for (JsonElement el : a) {
 			out.add(el.getAsString());
+		}
+		return out;
+	}
+
+	private static List<Integer> optIntList(JsonObject o, String key) {
+		if (!o.has(key) || o.get(key).isJsonNull()) {
+			return List.of();
+		}
+		JsonArray a = arr(o, key);
+		List<Integer> out = new ArrayList<>(a.size());
+		for (JsonElement el : a) {
+			out.add(el.getAsInt());
 		}
 		return out;
 	}

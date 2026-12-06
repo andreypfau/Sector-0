@@ -48,6 +48,8 @@ impl ArmorPlateDef {
 pub enum ModuleKind {
     AmmoRack,
     Breech,
+    CannonBarrel,
+    Optics,
     Engine,
     Transmission,
     FuelTank,
@@ -86,6 +88,8 @@ pub struct ModuleBoxDef {
     pub blast_door_id: Option<String>,
     #[serde(default)]
     pub ammo_capacity: u16,
+    #[serde(default)]
+    pub is_ready_rack: bool,
 }
 
 impl ModuleBoxDef {
