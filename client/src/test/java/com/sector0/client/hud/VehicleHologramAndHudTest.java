@@ -408,6 +408,71 @@ class VehicleHologramAndHudTest {
 			"expected 3D hologram/X-Ray geometry for OPTICS module");
 	}
 
+	@Test
+	void formatsWeaponBarFourSlotsNextBadgeMgBeltsLrfFcsAndNationReticles() {
+		// 1) Dynamic 1..4 ammo slots, per-slot counts, and [NEXT] badge logic.
+		assertEquals(3, Sector0HudRenderer.resolveWeaponSlotCount(List.of("m829a4", "m830a1", "m908_he")));
+		assertEquals(4, Sector0HudRenderer.resolveWeaponSlotCount(List.of("3bm25", "3bk17m", "of412", "br412d")));
+		assertEquals(4, Sector0HudRenderer.resolveWeaponSlotCount(List.of("a", "b", "c", "d", "e")));
+
+		int[] perSlot = {24, 10, 8, 4};
+		assertEquals(24, Sector0HudRenderer.formatPerSlotCount(perSlot, 0, 42));
+		assertEquals(8, Sector0HudRenderer.formatPerSlotCount(perSlot, 2, 42));
+		assertEquals(4, Sector0HudRenderer.formatPerSlotCount(perSlot, 3, 42));
+		assertEquals(42, Sector0HudRenderer.formatPerSlotCount(new int[0], 0, 42));
+
+		assertFalse(Sector0HudRenderer.isNextQueuedSlot(0, 0, 0));
+		assertFalse(Sector0HudRenderer.isNextQueuedSlot(0, 1, 0));
+		assertTrue(Sector0HudRenderer.isNextQueuedSlot(0, 1, 1));
+		assertFalse(Sector0HudRenderer.isNextQueuedSlot(0, 1, 2));
+
+		// 2) Coax / RCWS MG belt counter + reload progress formatting.
+		assertEquals("200/2000", Sector0HudRenderer.formatMgCounter(200, 2000, 0.0f));
+		assertEquals("100/400", Sector0HudRenderer.formatMgCounter(100, 400, 1.0f));
+		assertEquals("RLD 50%", Sector0HudRenderer.formatMgCounter(0, 1800, 0.50f));
+
+		// 3) Optics header: FLIR Gen-3 + LRF [FCS], OPTICS DMG warning, and Hunter-Killer banner.
+		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
+		var gunnerOptic = abrams.spec().findOptic("gunner_primary").orElseThrow();
+		assertEquals(com.sector0.client.model.VehicleSpec.ReticleStyle.NATO_ABRAMS,
+			Sector0HudRenderer.resolveReticleStyle(gunnerOptic));
+
+		var optics = new com.sector0.client.input.OpticsState();
+		optics.setFirstPersonOptics(true);
+		optics.cycleSensorMode(gunnerOptic); // NVG
+		optics.cycleSensorMode(gunnerOptic); // FLIR
+
+		var lrfState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			1, 50, new double[] {0, 64, 0}, new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f,
+			(byte) 0, 800f, new float[7], new float[7], 0f, 0f, 0f, 0f, new float[1],
+			Optional.of(42.0f), 1.0f, Optional.empty(),
+			com.sector0.client.protocol.Sector0Flags.FLAG_STABILIZER,
+			1, 36, 6, 8, 2, 0b1111, List.of(),
+			0, new int[] {24, 10, 8}, new int[] {0, 200, 100}, new int[] {0, 2000, 400},
+			new float[] {0f, 0f, 0f}, 0, 0.0f, Optional.of(42.0f)
+		);
+		String flirLrfHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, lrfState);
+		assertTrue(flirLrfHdr.contains("FLIR G3"), "expected FLIR G3 tag, got: " + flirLrfHdr);
+		assertTrue(flirLrfHdr.contains("42m [FCS]"), "expected LRF 42m [FCS] tag, got: " + flirLrfHdr);
+
+		var opticsDmgState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			1, 51, new double[] {0, 64, 0}, new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f,
+			(byte) 0, 800f, new float[7], new float[7], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(),
+			com.sector0.client.protocol.Sector0Flags.FLAG_OPTICS_DAMAGED,
+			0, 36, 6, 8, 2, 0b1111, List.of(),
+			0, new int[] {24, 10, 8}, new int[0], new int[0], new float[0], 0, 0.0f, Optional.empty()
+		);
+		String dmgHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, opticsDmgState);
+		assertTrue(dmgHdr.contains("OPTICS DMG"), "expected OPTICS DMG warning, got: " + dmgHdr);
+
+		optics.setFirstPersonOptics(false);
+		optics.setHunterKillerActive(true);
+		String hkHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, lrfState);
+		assertTrue(hkHdr.contains("CITV HUNTER-KILLER"), "expected CITV HUNTER-KILLER banner, got: " + hkHdr);
+		assertTrue(hkHdr.contains("SLEW"), "expected SLEW hint, got: " + hkHdr);
+	}
+
 	private static void assertNoOverlapsAndInScreen(String label, HudLayout layout, int w, int h) {
 		List<HudRect> rects = layout.activeRects();
 		List<HudOverlap> overlaps = QaTelemetryCollector.findOverlaps(rects);

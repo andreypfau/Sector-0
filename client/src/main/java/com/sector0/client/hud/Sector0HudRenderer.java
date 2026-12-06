@@ -25,6 +25,7 @@ import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.ModuleKind;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.ReticleStyle;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.model.VehicleSpec.SeatRole;
 import com.sector0.client.model.VehicleSpec.ShellDef;
@@ -205,7 +206,7 @@ public final class Sector0HudRenderer {
 				int maxOptW = xray != null
 					? Math.max(84, (xray.x() - cx - 8) * 2)
 					: Math.max(84, screenW - 180);
-				int optW = Math.clamp(opticsHeaderTextW + 12, 84, Math.min(164, maxOptW));
+				int optW = Math.clamp(opticsHeaderTextW + 12, 84, Math.min(204, maxOptW));
 				opticsHeader = new HudRect("optics_header", cx - optW / 2, 34, optW, 11);
 			}
 
@@ -218,7 +219,7 @@ public final class Sector0HudRenderer {
 
 			int barH = screenH < 280 ? 28 : 34;
 			int telRight = telemetry.x() + telemetry.w();
-			int barW = Math.min(256, Math.max(190, screenW - telRight - 14));
+			int barW = Math.min(340, Math.max(190, screenW - telRight - 14));
 			int barX = Math.max((screenW - barW) / 2, telRight + 6);
 			barX = Math.min(barX, Math.max(telRight + 6, screenW - barW - 4));
 			weaponBar = new HudRect("weapon_bar", barX, screenH - barH - 4, barW, barH);
@@ -393,6 +394,7 @@ public final class Sector0HudRenderer {
 				activeVehicleSeated = false;
 			}
 		}
+		boolean showTopStatusPill = false;
 		if (activeVehicleSeated && va != null) {
 			VehicleSpec spec = va.spec();
 			seatDef = spec.findSeat(seat.seatId()).orElse(null);
@@ -401,8 +403,14 @@ public final class Sector0HudRenderer {
 			activeOptic = seatDef != null && seatDef.opticId() != null
 				? spec.findOptic(seatDef.opticId()).orElse(null)
 				: null;
-			activeShell = resolveActiveShell(spec, activeWeapon, vehicle.currState().selectedAmmoSlot());
-			if (optics.firstPersonOptics()) {
+			int chamberedOrSel = vehicle.currState().loadedAmmoSlot() >= 0
+				? vehicle.currState().loadedAmmoSlot()
+				: vehicle.currState().selectedAmmoSlot();
+			activeShell = resolveActiveShell(spec, activeWeapon, chamberedOrSel);
+			boolean hkActive = optics.isHunterKillerActive()
+				|| (vehicle.currState().flags() & Sector0Flags.FLAG_HUNTER_KILLER) != 0;
+			showTopStatusPill = optics.firstPersonOptics() || hkActive;
+			if (showTopStatusPill) {
 				opticsHeaderStr = buildOpticsHeaderText(optics, activeOptic, vehicle.currState());
 			}
 		}
@@ -411,7 +419,7 @@ public final class Sector0HudRenderer {
 			screenW,
 			screenH,
 			activeVehicleSeated,
-			activeVehicleSeated && optics.firstPersonOptics(),
+			activeVehicleSeated && showTopStatusPill,
 			opticsHeaderStr.isEmpty() ? 0 : font.width(opticsHeaderStr),
 			xrayVisible,
 			medicalVisible,
@@ -475,6 +483,20 @@ public final class Sector0HudRenderer {
 				gfx, font, optics, activeOptic, activeShell, vehicle, curr, opticsHeaderStr,
 				layout.opticsHeader(), fovDeg, screenW, screenH
 			);
+		} else if ((optics.isHunterKillerActive() || (curr.flags() & Sector0Flags.FLAG_HUNTER_KILLER) != 0)
+			&& layout.opticsHeader() != null && !opticsHeaderStr.isEmpty()) {
+			HudRect hdr = layout.opticsHeader();
+			recordQaHudRect(hdr);
+			gfx.fill(hdr.x(), hdr.y(), hdr.x() + hdr.w(), hdr.y() + hdr.h(), PILL_BG);
+			gfx.horizontalLine(hdr.x(), hdr.x() + hdr.w() - 1, hdr.y() + hdr.h() - 1, COLOR_CYAN);
+			gfx.centeredText(font, opticsHeaderStr, hdr.x() + hdr.w() / 2, hdr.y() + 2, COLOR_CYAN);
+			// Independent commander CITV diamond crosshair at screen center in 3rd-person Hunter-Killer mode.
+			int cx = screenW / 2;
+			int cy = screenH / 2;
+			gfx.horizontalLine(cx - 10, cx - 4, cy, COLOR_CYAN);
+			gfx.horizontalLine(cx + 4, cx + 10, cy, COLOR_CYAN);
+			gfx.verticalLine(cx, cy - 10, cy - 4, COLOR_CYAN);
+			gfx.verticalLine(cx, cy + 4, cy + 10, COLOR_CYAN);
 		}
 		if (vehicle.concussionAlpha() > 0.02f) {
 			renderConcussionFlash(gfx, vehicle.concussionAlpha(), screenW, screenH);
@@ -540,10 +562,53 @@ public final class Sector0HudRenderer {
 		}
 	}
 
-	private static String buildOpticsHeaderText(OpticsState optics, OpticDef optic, VehicleState curr) {
-		String sensor = optics.isFlirActive() ? "FLIR" : (optics.isNvgActive() ? "NVG" : "DAY");
+	static int resolveWeaponSlotCount(List<String> ammoIds) {
+		if (ammoIds == null || ammoIds.isEmpty()) {
+			return 3;
+		}
+		return Math.clamp(ammoIds.size(), 1, 4);
+	}
+
+	static int formatPerSlotCount(int[] perSlotAmmo, int slotIndex, int fallbackTotal) {
+		if (perSlotAmmo != null && slotIndex >= 0 && slotIndex < perSlotAmmo.length) {
+			return Math.max(0, perSlotAmmo[slotIndex]);
+		}
+		return Math.max(0, fallbackTotal);
+	}
+
+	static boolean isNextQueuedSlot(int loadedSlot, int selectedSlot, int slotIndex) {
+		return loadedSlot != selectedSlot && slotIndex == selectedSlot;
+	}
+
+	static String formatMgCounter(int magAmmo, int reserveAmmo, float reloadProgress) {
+		if (Float.isFinite(reloadProgress) && reloadProgress > 0.001f && reloadProgress < 0.999f) {
+			return "RLD " + Math.clamp(Math.round(reloadProgress * 100.0f), 1, 99) + "%";
+		}
+		return Math.max(0, magAmmo) + "/" + Math.max(0, reserveAmmo);
+	}
+
+	static ReticleStyle resolveReticleStyle(OpticDef optic) {
+		return (optic != null && optic.reticleStyle() != null) ? optic.reticleStyle() : ReticleStyle.NATO_ABRAMS;
+	}
+
+	static String buildOpticsHeaderText(OpticsState optics, OpticDef optic, VehicleState curr) {
+		boolean hk = optics.isHunterKillerActive() || (curr.flags() & Sector0Flags.FLAG_HUNTER_KILLER) != 0;
+		boolean opticsDamaged = (curr.flags() & Sector0Flags.FLAG_OPTICS_DAMAGED) != 0;
+		if (hk && !optics.firstPersonOptics()) {
+			return "CITV HUNTER-KILLER [LMB: SLEW GUN]";
+		}
+		String sensor;
+		if (optics.isFlirActive()) {
+			sensor = OpticPostEffectController.flirProfile(optic).label();
+		} else if (optics.isNvgActive()) {
+			sensor = "NVG";
+		} else {
+			sensor = "DAY";
+		}
 		String opticPrefix = "";
-		if (optic != null) {
+		if (hk) {
+			opticPrefix = "CITV HK ";
+		} else if (optic != null) {
 			OpticsState.FirstPersonOpticRole role = OpticsState.classifyOpticRole(optic.id());
 			if (role == OpticsState.FirstPersonOpticRole.COMMANDER) {
 				opticPrefix = "CITV ";
@@ -552,10 +617,18 @@ public final class Sector0HudRenderer {
 			}
 		}
 		String zoomLabel = formatZoom(optics.currentZoom(optic));
-		String lrfHeader = curr.lrfDistanceM().isPresent()
-			? String.format(Locale.ROOT, "%.0fm", curr.lrfDistanceM().get())
-			: "----";
-		return opticPrefix + sensor + " " + zoomLabel + " | LRF " + lrfHeader;
+		String lrfHeader;
+		if (opticsDamaged) {
+			lrfHeader = "OPTICS DMG - NO LRF";
+		} else if (curr.lrfZeroM().isPresent()) {
+			lrfHeader = String.format(Locale.ROOT, "LRF %.0fm [FCS]", curr.lrfZeroM().get());
+		} else if (curr.lrfDistanceM().isPresent()) {
+			lrfHeader = String.format(Locale.ROOT, "LRF %.0fm", curr.lrfDistanceM().get());
+		} else {
+			lrfHeader = "LRF ----";
+		}
+		String suffix = hk ? " | LMB: SLEW" : "";
+		return opticPrefix + sensor + " " + zoomLabel + " | " + lrfHeader + suffix;
 	}
 
 	private static void renderOpticsOverlay(
@@ -606,6 +679,14 @@ public final class Sector0HudRenderer {
 			}
 		}
 
+		// Optics-damaged FLIR intermittent static glitch flicker.
+		boolean opticsDamaged = (curr.flags() & Sector0Flags.FLAG_OPTICS_DAMAGED) != 0;
+		if (flir && opticsDamaged && ((System.currentTimeMillis() / 90L) % 7L == 0L)) {
+			int bandY = Math.floorMod((int) (System.currentTimeMillis() * 17L), Math.max(1, screenH - 18));
+			gfx.fill(0, bandY, screenW, bandY + 6, 0x55DCE8F0);
+			gfx.fill(0, Math.min(screenH - 2, bandY + 12), screenW, Math.min(screenH, bandY + 14), 0x44060A0E);
+		}
+
 		// 1st-person firing smoke veil inside the scope aperture (0.75 s fading gun-smoke haze after cannon shot).
 		float smokeVeil = vehicle.opticSmokeVeilSec();
 		if (smokeVeil > 0.01f) {
@@ -620,25 +701,125 @@ public final class Sector0HudRenderer {
 		int apertureR = computeOpticsCircleRadius(screenW, screenH);
 		drawOpticsVignette(gfx, cx, cy, apertureR, screenW, screenH);
 
-		int reticleColor = nvg ? 0xDD4BFF7A : (flir ? 0xDDECF6FC : 0xDD28E05A);
+		ReticleStyle style = resolveReticleStyle(optic);
+		int reticleColor = resolveReticleColor(style, nvg, flir);
 		int frameColor = nvg ? 0xBB44D868 : (flir ? 0xCCD8EAF5 : 0xB898B0A0);
 		int bracketHalf = Math.max(24, Math.round(apertureR * 0.58f));
-		drawCornerBrackets(gfx, cx - bracketHalf, cy - bracketHalf, bracketHalf * 2, bracketHalf * 2, 10, frameColor);
-
-		// Horizontal stadia + mil lead hashes with subtle shadow
-		drawShadowedHLine(gfx, cx - 78, cx - 8, cy, reticleColor);
-		drawShadowedHLine(gfx, cx + 8, cx + 78, cy, reticleColor);
-		for (int offset : new int[] {-60, -40, -20, 20, 40, 60}) {
-			gfx.verticalLine(cx + offset, cy - 3, cy + 3, reticleColor);
+		if (style == ReticleStyle.NATO_ABRAMS || style == ReticleStyle.RU_SOSNA) {
+			drawCornerBrackets(gfx, cx - bracketHalf, cy - bracketHalf, bracketHalf * 2, bracketHalf * 2, 10, frameColor);
 		}
 
-		// Vertical drop line + ballistic range ticks
 		int ladderBottom = Math.max(cy + 8, Math.min(screenH - 42, cy + 94));
-		gfx.verticalLine(cx, cy - 12, cy - 5, reticleColor);
-		gfx.verticalLine(cx, cy + 5, ladderBottom, reticleColor);
+		drawNationReticleGeometry(gfx, font, style, cx, cy, ladderBottom, reticleColor, shell, fovDeg, screenH);
 
+		// LRF auto-drop / FCS zeroing indicator
+		if (!opticsDamaged && curr.lrfDistanceM().isPresent()) {
+			float lrfDist = curr.lrfDistanceM().get();
+			boolean fcsZeroed = curr.lrfZeroM().isPresent();
+			float muzzleVel = shell != null ? shell.muzzleVelocityMps() : 1680.0f;
+			float dragCoeff = shell != null ? shell.dragCoeff() : 0.00018f;
+			int lrfDropPx = fcsZeroed ? 0 : Math.round(BallisticReticleMath.dropPixels(lrfDist, muzzleVel, dragCoeff, fovDeg, screenH));
+			int ly = Math.clamp(cy + lrfDropPx, cy, ladderBottom);
+			int lrfColor = fcsZeroed ? (nvg ? 0xFFB8FF80 : COLOR_CYAN) : (nvg ? 0xFFB8FF80 : COLOR_WARN);
+			gfx.horizontalLine(cx - 12, cx - 3, ly, lrfColor);
+			gfx.horizontalLine(cx + 3, cx + 12, ly, lrfColor);
+			gfx.fill(cx - 1, ly - 1, cx + 2, ly + 2, lrfColor);
+			String lrfTag = fcsZeroed
+				? String.format(Locale.ROOT, "%.0fm FCS", lrfDist)
+				: String.format(Locale.ROOT, "%.0fm", lrfDist);
+			gfx.text(font, lrfTag, cx + 15, ly - 4, lrfColor);
+		}
+
+		if (headerRect != null && !headerText.isEmpty()) {
+			recordQaHudRect(headerRect);
+			gfx.fill(headerRect.x(), headerRect.y(), headerRect.x() + headerRect.w(), headerRect.y() + headerRect.h(), PILL_BG);
+			gfx.horizontalLine(headerRect.x(), headerRect.x() + headerRect.w() - 1, headerRect.y() + headerRect.h() - 1, opticsDamaged ? COLOR_ALERT : frameColor);
+			gfx.centeredText(font, headerText, headerRect.x() + headerRect.w() / 2, headerRect.y() + 2, opticsDamaged ? COLOR_ALERT : TEXT_BRIGHT);
+		}
+	}
+
+	private static int resolveReticleColor(ReticleStyle style, boolean nvg, boolean flir) {
+		if (nvg) {
+			return 0xDD4BFF7A;
+		}
+		if (flir) {
+			return 0xDDECF6FC;
+		}
+		return switch (style) {
+			case NATO_ABRAMS -> 0xDD28E05A;
+			case NATO_LEOPARD -> 0xDDE4EEF4;
+			case RU_SOSNA -> 0xDDFF5A38;
+			case RU_TSHSM -> 0xDDE8A030;
+		};
+	}
+
+	private static void drawNationReticleGeometry(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		ReticleStyle style,
+		int cx, int cy,
+		int ladderBottom,
+		int reticleColor,
+		ShellDef shell,
+		float fovDeg,
+		int screenH
+	) {
 		float muzzleVel = shell != null ? shell.muzzleVelocityMps() : 1680.0f;
 		float dragCoeff = shell != null ? shell.dragCoeff() : 0.00018f;
+
+		switch (style) {
+			case NATO_ABRAMS -> {
+				// US M1A2 GPS: crisp horizontal stadia + mil ticks + clean center gap + dual-side range ladder.
+				drawShadowedHLine(gfx, cx - 78, cx - 8, cy, reticleColor);
+				drawShadowedHLine(gfx, cx + 8, cx + 78, cy, reticleColor);
+				for (int offset : new int[] {-60, -40, -20, 20, 40, 60}) {
+					gfx.verticalLine(cx + offset, cy - 3, cy + 3, reticleColor);
+				}
+				gfx.verticalLine(cx, cy - 12, cy - 5, reticleColor);
+				gfx.verticalLine(cx, cy + 5, ladderBottom, reticleColor);
+			}
+			case NATO_LEOPARD -> {
+				// German EMES-15: bold outer stadia bars + sharp central triangle chevron ^ + left range ticks.
+				drawShadowedHLine(gfx, cx - 88, cx - 24, cy, reticleColor);
+				drawShadowedHLine(gfx, cx - 88, cx - 24, cy + 1, reticleColor);
+				drawShadowedHLine(gfx, cx + 24, cx + 88, cy, reticleColor);
+				drawShadowedHLine(gfx, cx + 24, cx + 88, cy + 1, reticleColor);
+				drawShadowedHLine(gfx, cx - 22, cx - 6, cy, reticleColor);
+				drawShadowedHLine(gfx, cx + 6, cx + 22, cy, reticleColor);
+				drawChevron(gfx, cx, cy, 4, reticleColor);
+				gfx.verticalLine(cx, cy + 7, ladderBottom, reticleColor);
+			}
+			case RU_SOSNA -> {
+				// Russian Sosna-U: digital bracketed chevron ^ + wide horizontal lead chevrons + stadiametric curve.
+				drawShadowedHLine(gfx, cx - 82, cx - 10, cy, reticleColor);
+				drawShadowedHLine(gfx, cx + 10, cx + 82, cy, reticleColor);
+				for (int offset : new int[] {-64, -44, -24, 24, 44, 64}) {
+					drawChevron(gfx, cx + offset, cy + 2, 2, reticleColor);
+				}
+				drawChevron(gfx, cx, cy, 5, reticleColor);
+				gfx.verticalLine(cx, cy + 8, ladderBottom, reticleColor);
+				// Bottom-right stadiametric 2.7 m tank-height rangefinder curve.
+				int sx = cx + 28;
+				int sy = Math.min(screenH - 46, cy + 52);
+				gfx.horizontalLine(sx, sx + 40, sy, reticleColor);
+				for (int i = 0; i <= 40; i += 4) {
+					int ch = Math.max(2, Math.round(14.0f / (1.0f + i * 0.09f)));
+					gfx.fill(sx + i, sy - ch, sx + i + 2, sy - ch + 1, reticleColor);
+				}
+			}
+			case RU_TSHSM -> {
+				// Classic Soviet TShSM analog sight: heavy outer T-posts + chevron-tree drop axis.
+				drawShadowedHLine(gfx, cx - 90, cx - 28, cy, reticleColor);
+				drawShadowedHLine(gfx, cx - 90, cx - 28, cy - 1, reticleColor);
+				drawShadowedHLine(gfx, cx + 28, cx + 90, cy, reticleColor);
+				drawShadowedHLine(gfx, cx + 28, cx + 90, cy - 1, reticleColor);
+				drawShadowedHLine(gfx, cx - 26, cx - 5, cy, reticleColor);
+				drawShadowedHLine(gfx, cx + 5, cx + 26, cy, reticleColor);
+				drawChevron(gfx, cx, cy, 5, reticleColor);
+				gfx.verticalLine(cx, cy + 7, ladderBottom, reticleColor);
+			}
+		}
+
 		int lastLabelY = cy + 2;
 		for (int i = 0; i < RANGE_LADDER_METERS.length; i++) {
 			int rangeM = RANGE_LADDER_METERS[i];
@@ -647,32 +828,27 @@ public final class Sector0HudRenderer {
 			if (dropPx < 6 || ty > ladderBottom - 2) {
 				continue;
 			}
-			gfx.horizontalLine(cx - 5, cx + 5, ty, reticleColor);
+			if (style == ReticleStyle.RU_TSHSM) {
+				drawChevron(gfx, cx, ty, 3, reticleColor);
+			} else {
+				gfx.horizontalLine(cx - 5, cx + 5, ty, reticleColor);
+			}
 			if (ty - lastLabelY >= 9) {
 				String tag = Integer.toString(rangeM / 100);
-				int lx = (i & 1) == 0 ? cx + 8 : cx - 8 - font.width(tag);
+				int lx = (style == ReticleStyle.NATO_LEOPARD)
+					? cx - 8 - font.width(tag)
+					: ((i & 1) == 0 ? cx + 8 : cx - 8 - font.width(tag));
 				gfx.text(font, tag, lx, ty - 4, reticleColor);
 				lastLabelY = ty;
 			}
 		}
+	}
 
-		// LRF auto-drop tick
-		if (curr.lrfDistanceM().isPresent()) {
-			float lrfDist = curr.lrfDistanceM().get();
-			int lrfDropPx = Math.round(BallisticReticleMath.dropPixels(lrfDist, muzzleVel, dragCoeff, fovDeg, screenH));
-			int ly = Math.clamp(cy + lrfDropPx, cy, ladderBottom);
-			int lrfColor = nvg ? 0xFFB8FF80 : COLOR_WARN;
-			gfx.horizontalLine(cx - 12, cx - 3, ly, lrfColor);
-			gfx.horizontalLine(cx + 3, cx + 12, ly, lrfColor);
-			gfx.fill(cx - 1, ly - 1, cx + 2, ly + 2, lrfColor);
-			gfx.text(font, String.format(Locale.ROOT, "%.0fm", lrfDist), cx + 15, ly - 4, lrfColor);
-		}
-
-		if (headerRect != null && !headerText.isEmpty()) {
-			recordQaHudRect(headerRect);
-			gfx.fill(headerRect.x(), headerRect.y(), headerRect.x() + headerRect.w(), headerRect.y() + headerRect.h(), PILL_BG);
-			gfx.horizontalLine(headerRect.x(), headerRect.x() + headerRect.w() - 1, headerRect.y() + headerRect.h() - 1, frameColor);
-			gfx.centeredText(font, headerText, headerRect.x() + headerRect.w() / 2, headerRect.y() + 2, TEXT_BRIGHT);
+	private static void drawChevron(GuiGraphicsExtractor gfx, int cx, int tipY, int size, int color) {
+		gfx.fill(cx, tipY, cx + 1, tipY + 1, color);
+		for (int d = 1; d <= size; d++) {
+			gfx.fill(cx - d, tipY + d, cx - d + 1, tipY + d + 1, color);
+			gfx.fill(cx + d, tipY + d, cx + d + 1, tipY + d + 1, color);
 		}
 	}
 
@@ -981,9 +1157,10 @@ public final class Sector0HudRenderer {
 			drawActionIcon(gfx, ActionIcon.CREW_HELMET, hx + 2, hy + hh - 13, 12, crewIconColor);
 			gfx.text(font, Integer.toString(aliveCount), hx + 15, hy + hh - 11, crewIconColor);
 
-			// Pulsing FIRE / BLOWOUT alert badge only when active
+			// Pulsing FIRE / BLOWOUT / REPAIRING badge inside hologram corner (zero extra HudRect).
 			boolean fire = (flags & Sector0Flags.FLAG_FIRE_ACTIVE) != 0;
 			boolean blowout = (flags & Sector0Flags.FLAG_BLOWOUT_VENTING) != 0;
+			boolean repairing = (flags & Sector0Flags.FLAG_REPAIRING) != 0;
 			if (fire || blowout) {
 				float pulse = 0.65f + 0.35f * (float) Math.sin(System.currentTimeMillis() * 0.012);
 				String alert = fire ? "FIRE" : "BLOWOUT";
@@ -991,6 +1168,13 @@ public final class Sector0HudRenderer {
 				int aw = font.width(alert) + 6;
 				gfx.fill(hx, hy, hx + aw, hy + 10, withAlpha(0xCC240808, pulse));
 				gfx.text(font, alert, hx + 3, hy + 1, withAlpha(baseColor, pulse));
+			} else if (repairing) {
+				float prog = Math.clamp(curr.repairProgress(), 0.0f, 1.0f);
+				String repTxt = "REP " + Math.round(prog * 100.0f) + "%";
+				int rw = Math.min(hw, Math.max(font.width(repTxt) + 6, 48));
+				gfx.fill(hx, hy, hx + rw, hy + 11, 0xCC161C22);
+				gfx.fill(hx, hy + 9, hx + Math.round(rw * prog), hy + 11, COLOR_WARN);
+				gfx.text(font, repTxt, hx + 3, hy + 1, COLOR_WARN);
 			}
 		}
 
@@ -1047,75 +1231,124 @@ public final class Sector0HudRenderer {
 
 		int flags = curr.flags();
 		int totalAmmo = curr.bustleAmmoCount() + curr.hullAmmoCount();
-		int selectedSlot = Math.clamp(curr.selectedAmmoSlot(), 0, 2);
 		float reload = Math.clamp(curr.reloadProgress(), 0.0f, 1.0f);
 		boolean breechDmg = (flags & Sector0Flags.FLAG_BREECH_DISABLED) != 0;
+		boolean barrelRupt = (flags & Sector0Flags.FLAG_BARREL_RUPTURED) != 0;
+		boolean gunFault = breechDmg || barrelRupt;
 		boolean crewSwapping = curr.crewSwapTimerS().isPresent();
 		boolean compact = rect.h() < 32;
 
 		List<String> ammoIds = activeWeapon != null && !activeWeapon.ammoIds().isEmpty()
 			? activeWeapon.ammoIds()
 			: List.of("m829a4", "m830a1", "m908_he");
-		int slotCount = Math.min(3, ammoIds.size());
+		int slotCount = resolveWeaponSlotCount(ammoIds);
+		int selectedSlot = Math.clamp(curr.selectedAmmoSlot(), 0, slotCount - 1);
+		int loadedSlot = Math.clamp(curr.loadedAmmoSlot(), 0, slotCount - 1);
 
 		int x = rect.x();
 		int y = rect.y();
 		int h = rect.h();
 		int rightEdge = rect.x() + rect.w();
-		int slotW = compact ? 28 : 34;
+		int slotW = compact ? 26 : (slotCount >= 4 ? 30 : 34);
 		int iconSz = compact ? 15 : 18;
 		int keyBandH = compact ? 8 : 9;
 
 		boolean isRcws = activeWeapon != null && activeWeapon.role() == WeaponRole.RCWS_MG;
 		if (isRcws) {
-			int rcwsW = compact ? 44 : 52;
+			int rcwsW = compact ? 52 : 62;
+			int rcwsIdx = findWeaponIndexByRole(spec, WeaponRole.RCWS_MG);
+			int mag = rcwsIdx >= 0 && rcwsIdx < curr.mgMagAmmo().length ? curr.mgMagAmmo()[rcwsIdx] : 100;
+			int res = rcwsIdx >= 0 && rcwsIdx < curr.mgReserveAmmo().length ? curr.mgReserveAmmo()[rcwsIdx] : 400;
+			float mgRld = rcwsIdx >= 0 && rcwsIdx < curr.mgReloadProgress().length ? curr.mgReloadProgress()[rcwsIdx] : 0.0f;
+			String cntTxt = formatMgCounter(mag, res, mgRld);
+			boolean reloadingMg = mgRld > 0.001f && mgRld < 0.999f;
 			if (x + rcwsW <= rightEdge) {
-				drawActionSlotFrame(gfx, x, y, rcwsW, h, keyBandH, true, false, 1.0f, COLOR_READY);
+				drawActionSlotFrame(gfx, x, y, rcwsW, h, keyBandH, true, mag == 0 && res == 0, reloadingMg ? mgRld : 1.0f, reloadingMg ? COLOR_WARN : COLOR_READY);
 				gfx.centeredText(font, "12.7", x + rcwsW / 2, y + 1, TEXT_BRIGHT);
 				drawActionIcon(gfx, ActionIcon.BULLET, x + (rcwsW - iconSz) / 2, y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2), iconSz, 0xFFFFFFFF);
-				gfx.text(font, "RDY", x + rcwsW - font.width("RDY") - 2, y + h - 9, COLOR_READY);
+				gfx.text(font, cntTxt, x + rcwsW - font.width(cntTxt) - 2, y + h - 9, reloadingMg ? COLOR_WARN : (mag == 0 ? COLOR_ALERT : COLOR_READY));
 				x += rcwsW + 2;
 			}
 		} else {
-			// War Thunder square pictorial shell slots: [1 AP], [2 HT], [3 HE]
+			// Dynamic 1..4 War Thunder pictorial shell slots: green loaded border + amber [NEXT] queue badge + per-slot counts!
 			for (int i = 0; i < slotCount; i++) {
 				if (x + slotW > rightEdge) {
 					break;
 				}
-				boolean active = i == selectedSlot || slotCount == 1;
+				boolean loaded = i == loadedSlot || slotCount == 1;
+				boolean queuedNext = isNextQueuedSlot(loadedSlot, selectedSlot, i);
+				int slotAmmo = formatPerSlotCount(curr.perSlotAmmo(), i, totalAmmo);
 				String shellId = ammoIds.get(i);
 				ShellKind shellKind = spec.findShell(shellId).map(ShellDef::kind).orElseGet(() -> guessShellKind(shellId));
 				ActionIcon icon = ActionIcon.forShellKind(shellKind);
-				int barCol = reloadArcColor(reload, breechDmg, crewSwapping);
+				int barCol = reloadArcColor(reload, gunFault, crewSwapping);
 
-				drawActionSlotFrame(gfx, x, y, slotW, h, keyBandH, active, breechDmg && active, active ? reload : 1.0f, barCol);
+				drawActionSlotFrame(
+					gfx, x, y, slotW, h, keyBandH,
+					loaded, gunFault && loaded,
+					loaded ? reload : 1.0f,
+					barCol,
+					loaded ? COLOR_READY : (queuedNext ? COLOR_WARN : 0)
+				);
 
-				// Top header: hotkey + compact shell type ("1 AP", "2 HT", "3 HE") with zero bottom collision!
 				String hdr = compact ? Integer.toString(i + 1) : (i + 1) + " " + microShellLabel(shellKind);
-				gfx.centeredText(font, hdr, x + slotW / 2, y + 1, active ? TEXT_BRIGHT : TEXT_MUTED);
+				gfx.centeredText(font, hdr, x + slotW / 2, y + 1, loaded ? TEXT_BRIGHT : (queuedNext ? COLOR_WARN : TEXT_MUTED));
 
-				// Centered crisp pictorial shell icon (shifted slightly up clear of bottom-right count)
 				int iconX = x + (slotW - iconSz) / 2;
 				int iconY = y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2);
-				int iconTint = active
-					? (totalAmmo == 0 ? 0x88FF7070 : 0xFFFFFFFF)
-					: (totalAmmo == 0 ? 0x55888888 : 0xB8DCE6EE);
+				int iconTint = loaded
+					? (slotAmmo == 0 ? 0x88FF7070 : 0xFFFFFFFF)
+					: (slotAmmo == 0 ? 0x55888888 : (queuedNext ? 0xE8FFE8A0 : 0xB8DCE6EE));
 				drawActionIcon(gfx, icon, iconX, iconY, iconSz, iconTint);
 
-				// Bottom-right shadowed ammo count (or DMG if breech broken)
-				String countTxt = formatWeaponSlotCount(WeaponRole.MAIN_CANNON, active, breechDmg, totalAmmo);
-				if (active || totalAmmo == 0) {
-					int countColor = (breechDmg && active)
-						? COLOR_ALERT
-						: (totalAmmo == 0 ? COLOR_ALERT : (totalAmmo <= 4 ? COLOR_WARN : TEXT_BRIGHT));
-					int cw = font.width(countTxt);
-					gfx.text(font, countTxt, x + slotW - cw - 2, y + h - 9, countColor);
+				if (queuedNext) {
+					gfx.text(font, "NXT", x + 2, y + keyBandH + 1, COLOR_WARN);
 				}
+
+				String countTxt = (gunFault && loaded)
+					? (barrelRupt ? "RPT" : "DMG")
+					: Integer.toString(slotAmmo);
+				int countColor = (gunFault && loaded)
+					? COLOR_ALERT
+					: (slotAmmo == 0 ? COLOR_ALERT : (slotAmmo <= 4 ? COLOR_WARN : (loaded ? TEXT_BRIGHT : TEXT_MUTED)));
+				int cw = font.width(countTxt);
+				gfx.text(font, countTxt, x + slotW - cw - 2, y + h - 9, countColor);
 				x += slotW + 2;
+			}
+
+			// Compact Coax MG belt counter slot when available and space fits cleanly.
+			int coaxIdx = findWeaponIndexByRole(spec, WeaponRole.COAX_MG);
+			int mgSlotW = compact ? 34 : 44;
+			if (coaxIdx >= 0 && coaxIdx < curr.mgMagAmmo().length && x + mgSlotW + 64 <= rightEdge) {
+				int mag = curr.mgMagAmmo()[coaxIdx];
+				int res = coaxIdx < curr.mgReserveAmmo().length ? curr.mgReserveAmmo()[coaxIdx] : 0;
+				float mgRld = coaxIdx < curr.mgReloadProgress().length ? curr.mgReloadProgress()[coaxIdx] : 0.0f;
+				boolean reloadingMg = mgRld > 0.001f && mgRld < 0.999f;
+				drawActionSlotFrame(
+					gfx, x, y, mgSlotW, h, keyBandH,
+					false, mag == 0 && res == 0,
+					reloadingMg ? mgRld : 1.0f,
+					reloadingMg ? COLOR_WARN : HAIRLINE_MUTED,
+					reloadingMg ? COLOR_WARN : 0
+				);
+				gfx.centeredText(font, "MG", x + mgSlotW / 2, y + 1, reloadingMg ? COLOR_WARN : TEXT_MUTED);
+				drawActionIcon(gfx, ActionIcon.BULLET, x + (mgSlotW - iconSz) / 2, y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2), iconSz, mag > 0 ? 0xFFEAF2F8 : 0x66888888);
+				String mgTxt = reloadingMg
+					? Math.clamp(Math.round(mgRld * 100.0f), 1, 99) + "%"
+					: (compact ? Integer.toString(mag) : formatMgCounter(mag, res, 0.0f));
+				if (font.width(mgTxt) > mgSlotW - 4) {
+					mgTxt = Integer.toString(mag);
+				}
+				gfx.text(font, mgTxt, x + mgSlotW - font.width(mgTxt) - 2, y + h - 9, reloadingMg ? COLOR_WARN : (mag == 0 ? COLOR_ALERT : TEXT_BRIGHT));
+				if (reloadingMg) {
+					int bw = Math.round(mgSlotW * Math.clamp(mgRld, 0.0f, 1.0f));
+					gfx.fill(x, y + h - 2, x + bw, y + h, COLOR_WARN);
+				}
+				x += mgSlotW + 2;
 			}
 		}
 
-		// Subtle vertical separator between shells and consumables
+		// Subtle vertical separator between weapons and consumables
 		if (x + 4 < rightEdge) {
 			gfx.verticalLine(x + 1, y + 3, y + h - 4, HAIRLINE_MUTED);
 			x += 5;
@@ -1149,50 +1382,114 @@ public final class Sector0HudRenderer {
 			x += utilW + 5;
 		}
 
-		// Compact system status micro-chips with keybind hints (T STAB, L LGT, FLIR/NVG/LRF)
+		// Compact keybind & tactical status chips (T STAB, L LGT, H ESS, C CITV, V LRF <m> [FCS], R REP)
 		int remW = rightEdge - x;
 		if (remW >= 24) {
 			boolean stab = (flags & Sector0Flags.FLAG_STABILIZER) != 0;
 			boolean lgt = (flags & Sector0Flags.FLAG_HEADLIGHTS) != 0;
+			boolean ess = (flags & Sector0Flags.FLAG_ESS_ACTIVE) != 0;
+			boolean hk = optics.isHunterKillerActive() || (flags & Sector0Flags.FLAG_HUNTER_KILLER) != 0;
+			boolean repairing = (flags & Sector0Flags.FLAG_REPAIRING) != 0;
+			boolean opticsDmg = (flags & Sector0Flags.FLAG_OPTICS_DAMAGED) != 0;
 			int row1Y = y + (compact ? 3 : 5);
 			int row2Y = y + (compact ? 15 : 19);
 
-			String stabTxt = remW >= 54 ? "T STAB" : "STB";
-			gfx.text(font, stabTxt, x, row1Y, stab ? COLOR_READY : TEXT_DIM);
-			int lgtX = x + font.width(stabTxt) + 4;
-			String lgtTxt = "L LGT";
-			boolean drewLgtTop = false;
-			if (lgtX + font.width(lgtTxt) <= rightEdge) {
-				gfx.text(font, lgtTxt, lgtX, row1Y, lgt ? COLOR_WARN : TEXT_DIM);
-				drewLgtTop = true;
+			int cx1 = x;
+			cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, remW >= 54 ? "T STAB" : "STB", stab ? COLOR_READY : TEXT_DIM);
+			cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "L LGT", lgt ? COLOR_WARN : TEXT_DIM);
+			if (spec.mobility().hasEss()) {
+				cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "H ESS", ess ? 0xFFFFFFFF : TEXT_DIM);
+			}
+			if (hasCommanderSight(spec)) {
+				cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "C CITV", hk ? COLOR_CYAN : TEXT_DIM);
 			}
 
-			String sensorTxt;
-			int sensorCol;
-			if (optics.isFlirActive()) {
-				sensorTxt = "FLIR";
-				sensorCol = COLOR_CYAN;
-			} else if (optics.isNvgActive()) {
-				sensorTxt = "NVG";
-				sensorCol = COLOR_READY;
-			} else if (optics.isFreeLookActive()) {
-				sensorTxt = "LOOK";
-				sensorCol = COLOR_WARN;
+			int cx2 = x;
+			String lrfChip;
+			int lrfCol;
+			if (opticsDmg) {
+				lrfChip = "OPT DMG";
+				lrfCol = COLOR_ALERT;
+			} else if (curr.lrfZeroM().isPresent()) {
+				lrfChip = String.format(Locale.ROOT, "V LRF %.0fm [FCS]", curr.lrfZeroM().get());
+				if (cx2 + font.width(lrfChip) > rightEdge) {
+					lrfChip = String.format(Locale.ROOT, "LRF %.0fm", curr.lrfZeroM().get());
+				}
+				lrfCol = COLOR_CYAN;
 			} else if (curr.lrfDistanceM().isPresent()) {
-				sensorTxt = "LRF";
-				sensorCol = COLOR_CYAN;
+				lrfChip = String.format(Locale.ROOT, "V LRF %.0fm", curr.lrfDistanceM().get());
+				lrfCol = COLOR_CYAN;
 			} else {
-				sensorTxt = "OPT";
-				sensorCol = TEXT_DIM;
+				lrfChip = "V LRF";
+				lrfCol = TEXT_DIM;
 			}
-			gfx.text(font, sensorTxt, x, row2Y, sensorCol);
-			if (!drewLgtTop) {
-				int lgtBotX = x + font.width(sensorTxt) + 4;
-				if (lgtBotX + font.width("LGT") <= rightEdge) {
-					gfx.text(font, "LGT", lgtBotX, row2Y, lgt ? COLOR_WARN : TEXT_DIM);
+			cx2 = drawChipIfFits(gfx, font, cx2, row2Y, rightEdge, lrfChip, lrfCol);
+
+			String repChip = repairing
+				? "R REP " + Math.round(Math.clamp(curr.repairProgress(), 0.0f, 1.0f) * 100.0f) + "%"
+				: (hasDamagedRepairableModule(curr) ? "R REP!" : "R REP");
+			int repCol = repairing ? COLOR_WARN : (hasDamagedRepairableModule(curr) ? COLOR_ORANGE : TEXT_DIM);
+			drawChipIfFits(gfx, font, cx2, row2Y, rightEdge, repChip, repCol);
+		}
+	}
+
+	private static int drawChipIfFits(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		int x, int y,
+		int rightEdge,
+		String text,
+		int color
+	) {
+		int w = font.width(text);
+		if (x + w > rightEdge) {
+			return x;
+		}
+		gfx.text(font, text, x, y, color);
+		return x + w + 5;
+	}
+
+	private static int findWeaponIndexByRole(VehicleSpec spec, WeaponRole role) {
+		if (spec == null) {
+			return -1;
+		}
+		List<WeaponDef> ws = spec.weapons();
+		for (int i = 0; i < ws.size(); i++) {
+			if (ws.get(i).role() == role) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	private static boolean hasCommanderSight(VehicleSpec spec) {
+		if (spec == null) {
+			return false;
+		}
+		for (SeatDef s : spec.seats()) {
+			if (s.role() == SeatRole.COMMANDER_SIGHT) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean hasDamagedRepairableModule(VehicleState curr) {
+		int flags = curr.flags();
+		if ((flags & (Sector0Flags.FLAG_BARREL_RUPTURED | Sector0Flags.FLAG_OPTICS_DAMAGED
+			| Sector0Flags.FLAG_BREECH_DISABLED | Sector0Flags.FLAG_ENGINE_DISABLED)) != 0) {
+			return true;
+		}
+		for (ModuleStatusEntry m : curr.moduleHealth()) {
+			if (m.destroyed() || m.hpRatio() < 0.649f) {
+				String id = m.id();
+				if (!"driver".equals(id) && !"gunner".equals(id) && !"loader".equals(id)
+					&& !"commander".equals(id) && !id.contains("ammo")) {
+					return true;
 				}
 			}
 		}
+		return false;
 	}
 
 	private static void drawActionSlotFrame(
@@ -1203,6 +1500,19 @@ public final class Sector0HudRenderer {
 		boolean alert,
 		float reload,
 		int accentColor
+	) {
+		drawActionSlotFrame(gfx, x, y, w, h, keyBandH, active, alert, reload, accentColor, 0);
+	}
+
+	private static void drawActionSlotFrame(
+		GuiGraphicsExtractor gfx,
+		int x, int y, int w, int h,
+		int keyBandH,
+		boolean active,
+		boolean alert,
+		float reload,
+		int accentColor,
+		int borderOverrideArgb
 	) {
 		int bodyBg = alert ? 0xA83A0C0E : (active ? 0xB4141F28 : 0x8C0A0F14);
 		int hdrBg = active ? 0xCC1E2C38 : 0xAA070B0F;
@@ -1224,7 +1534,9 @@ public final class Sector0HudRenderer {
 			gfx.fill(x, y + h - 2, x + w, y + h, alert ? COLOR_ALERT : COLOR_READY);
 		}
 
-		int borderColor = alert ? COLOR_ALERT : (active ? 0xF0EAF4FC : 0x70566A78);
+		int borderColor = alert
+			? COLOR_ALERT
+			: (borderOverrideArgb != 0 ? borderOverrideArgb : (active ? 0xF0EAF4FC : 0x70566A78));
 		gfx.outline(x, y, w, h, borderColor);
 		gfx.horizontalLine(x + 1, x + w - 2, y + keyBandH, 0x553A4A56);
 	}
@@ -1433,6 +1745,10 @@ public final class Sector0HudRenderer {
 			if (mod.kind() == ModuleKind.ENGINE && (flags & Sector0Flags.FLAG_ENGINE_DISABLED) != 0) {
 				tier = DamageVisualTier.DESTROYED;
 			} else if (mod.kind() == ModuleKind.BREECH && (flags & Sector0Flags.FLAG_BREECH_DISABLED) != 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.CANNON_BARREL && (flags & Sector0Flags.FLAG_BARREL_RUPTURED) != 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.OPTICS && (flags & Sector0Flags.FLAG_OPTICS_DAMAGED) != 0) {
 				tier = DamageVisualTier.DESTROYED;
 			} else if (mod.kind() == ModuleKind.DRIVER && (crewAliveMask & 0b0001) == 0) {
 				tier = DamageVisualTier.DESTROYED;
