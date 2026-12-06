@@ -307,16 +307,26 @@ public final class VehicleInputController {
 					seatConfirmationPending = true;
 					pendingSeatSinceMs = nowMs;
 					seedObservedServerState(seat, vehicle.currState());
+					SeatDef nextSeatDef = spec == null ? null : spec.findSeat(nextSeatId).orElse(null);
 					OpticDef nextOptic = resolveOptic(spec, nextSeatId).orElse(null);
-					optics.setActiveSeatContext(seat.vehicleId(), nextOptic != null ? nextOptic.id() : "");
+					optics.setActiveSeatContext(
+						seat.vehicleId(),
+						nextOptic != null ? nextOptic.id() : "",
+						nextSeatDef != null ? nextSeatDef.role() : null
+					);
 					optics.clampToOptic(nextOptic);
 					sink.accept(new SeatAction(SeatActionKind.SWITCH_SEAT, seat.vehicleId(), nextSeatId));
 				}
 			}
 		}
 
+		SeatDef activeSeatDef = spec == null ? null : spec.findSeat(seat.seatId()).orElse(null);
 		OpticDef activeOptic = resolveOptic(spec, seat.seatId()).orElse(null);
-		optics.setActiveSeatContext(seat.vehicleId(), activeOptic != null ? activeOptic.id() : "");
+		optics.setActiveSeatContext(
+			seat.vehicleId(),
+			activeOptic != null ? activeOptic.id() : "",
+			activeSeatDef != null ? activeSeatDef.role() : null
+		);
 
 		if (input.headlightsTogglePressed()) {
 			headlightsOn = !headlightsOn;
@@ -446,15 +456,22 @@ public final class VehicleInputController {
 			return;
 		}
 		VehicleSpec spec = resolveSpec(veh.get().specId());
+		SeatDef activeSeatDef = spec == null ? null : spec.findSeat(seat.get().seatId()).orElse(null);
 		OpticDef activeOptic = resolveOptic(spec, seat.get().seatId()).orElse(null);
-		optics.setActiveSeatContext(seat.get().vehicleId(), activeOptic != null ? activeOptic.id() : "");
+		optics.setActiveSeatContext(
+			seat.get().vehicleId(),
+			activeOptic != null ? activeOptic.id() : "",
+			activeSeatDef != null ? activeSeatDef.role() : null
+		);
 	}
 
 	/**
 	 * Returns the vehicle currently under the unseated player's crosshair within boarding reach and clear LOS.
 	 */
 	public Optional<VehicleClientEntity> lookTargetVehicle() {
-		if (worldState.localSeat().isPresent() || lookTargetVehicleId == null) {
+		if (worldState.localSeat().isPresent()
+			|| lookTargetVehicleId == null
+			|| isLocalPlayerIncapacitated(localPlayerEntityId)) {
 			return Optional.empty();
 		}
 		return worldState.vehicle(lookTargetVehicleId).filter(v -> !v.isKnockedOut());
@@ -560,7 +577,19 @@ public final class VehicleInputController {
 		return new float[] {(float) (dx * inv), (float) (dy * inv), (float) (dz * inv)};
 	}
 
+	private boolean isLocalPlayerIncapacitated(int entityId) {
+		if (entityId == Integer.MIN_VALUE) {
+			return false;
+		}
+		Optional<MedicalState> med = worldState.localMedical(entityId);
+		return med.isPresent() && med.get().lifeState() != LifeStateKind.ALIVE;
+	}
+
 	private void updateLookTarget(InputSnapshot input, long nowMs) {
+		if (isLocalPlayerIncapacitated(input.localPlayerEntityId())) {
+			lookTargetVehicleId = null;
+			return;
+		}
 		if (input.hasExplicitLookTarget()) {
 			lookTargetVehicleId = input.explicitLookTargetVehicleId() >= 0
 				? input.explicitLookTargetVehicleId()
@@ -577,8 +606,8 @@ public final class VehicleInputController {
 	}
 
 	private void tryEnterLookTargetVehicle(InputSnapshot input, long nowMs) {
-		Optional<MedicalState> med = worldState.localMedical(input.localPlayerEntityId());
-		if (med.isPresent() && med.get().lifeState() != LifeStateKind.ALIVE) {
+		if (isLocalPlayerIncapacitated(input.localPlayerEntityId())) {
+			lookTargetVehicleId = null;
 			return;
 		}
 		VehicleClientEntity target = lookTargetVehicle().orElse(null);
@@ -598,8 +627,13 @@ public final class VehicleInputController {
 		lookTargetVehicleId = null;
 
 		SeatBinding enteredSeat = new SeatBinding(target.vehicleId(), seatId);
+		SeatDef enteredSeatDef = spec == null ? null : spec.findSeat(seatId).orElse(null);
 		OpticDef optic = resolveOptic(spec, seatId).orElse(null);
-		optics.setActiveSeatContext(target.vehicleId(), optic != null ? optic.id() : "");
+		optics.setActiveSeatContext(
+			target.vehicleId(),
+			optic != null ? optic.id() : "",
+			enteredSeatDef != null ? enteredSeatDef.role() : null
+		);
 		if (target.currState().tick() > 0) {
 			int flags = target.currState().flags();
 			headlightsOn = (flags & Sector0Flags.FLAG_HEADLIGHTS) != 0;
@@ -648,8 +682,13 @@ public final class VehicleInputController {
 					pendingSeatSinceMs = Long.MIN_VALUE;
 					VehicleClientEntity veh = worldState.vehicle(occ.vehicleId()).orElse(null);
 					VehicleSpec spec = veh == null ? null : resolveSpec(veh.specId());
+					SeatDef seatDef = spec == null ? null : spec.findSeat(seat.get().seatId()).orElse(null);
 					OpticDef optic = resolveOptic(spec, seat.get().seatId()).orElse(null);
-					optics.setActiveSeatContext(occ.vehicleId(), optic != null ? optic.id() : "");
+					optics.setActiveSeatContext(
+						occ.vehicleId(),
+						optic != null ? optic.id() : "",
+						seatDef != null ? seatDef.role() : null
+					);
 					optics.clampToOptic(optic);
 				}
 			}
@@ -660,6 +699,7 @@ public final class VehicleInputController {
 
 	private void unseatAndReset() {
 		worldState.clearLocalSeat();
+		lookTargetVehicleId = null;
 		optics.resetAll();
 		resetControlDefaults();
 	}

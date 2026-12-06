@@ -34,7 +34,8 @@ public abstract class EntityRenderDispatcherMixin {
 		ClientWorldState worldState = Sector0ClientMod.worldState();
 		Minecraft mc = Minecraft.getInstance();
 		if ((mc != null && player == mc.player && worldState.localSeat().isPresent())
-			|| worldState.isPlayerSeated(player.getId())) {
+			|| worldState.isPlayerSeated(player.getId())
+			|| worldState.isEntityDead(player.getId())) {
 			cir.setReturnValue(false);
 		}
 	}

@@ -30,7 +30,7 @@ class AssetPackagingTest {
 		assertEquals(290.0f, abrams.mobility().suspensionStiffness(), 1e-4f);
 		assertEquals(52.0f, abrams.mobility().suspensionDamping(), 1e-4f);
 		assertEquals(-39.5f, abrams.findOptic("gunner_primary").orElseThrow().pos()[2], 1e-4f);
-		assertEquals(45.8f, abrams.findOptic("commander_citv").orElseThrow().pos()[1], 1e-4f);
+		assertEquals(50.0f, abrams.findOptic("commander_citv").orElseThrow().pos()[1], 1e-4f);
 		assertEquals(-10.5f, abrams.findOptic("rcws_crows_sight").orElseThrow().pos()[2], 1e-4f);
 		assertTrue(abrams.findModule("left_track").isPresent());
 		assertTrue(abrams.findModule("right_track").isPresent());

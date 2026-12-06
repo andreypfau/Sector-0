@@ -3,6 +3,7 @@ package com.sector0.client.state;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
@@ -20,12 +21,14 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -302,6 +305,7 @@ public final class ClientWorldState {
 	private final Map<Integer, ActiveSmokeCloud> smokeClouds = new LinkedHashMap<>();
 	private final ArrayDeque<BlockDecalEntry> decals = new ArrayDeque<>();
 	private final Map<Integer, MedicalState> medicalByEntity = new HashMap<>();
+	private final Set<Integer> deadEntitiesWithCorpse = new HashSet<>();
 	private final ArrayDeque<CorpseRagdoll> pendingRagdolls = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileImpact> pendingImpactEvents = new ArrayDeque<>();
@@ -380,8 +384,18 @@ public final class ClientWorldState {
 					pushBounded(decals, entry, MAX_DECALS);
 				}
 			}
-			case MedicalState m -> medicalByEntity.put(m.entityId(), m);
-			case CorpseRagdoll m -> pushBounded(pendingRagdolls, m, MAX_PENDING_EVENTS);
+			case MedicalState m -> {
+				medicalByEntity.put(m.entityId(), m);
+				if (m.lifeState() == LifeStateKind.DEAD) {
+					deadEntitiesWithCorpse.add(m.entityId());
+				} else {
+					deadEntitiesWithCorpse.remove(m.entityId());
+				}
+			}
+			case CorpseRagdoll m -> {
+				deadEntitiesWithCorpse.add(m.entityId());
+				pushBounded(pendingRagdolls, m, MAX_PENDING_EVENTS);
+			}
 			case SeatOccupancy m -> applySeatOccupancy(m);
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
@@ -472,6 +486,7 @@ public final class ClientWorldState {
 		smokeClouds.clear();
 		decals.clear();
 		medicalByEntity.clear();
+		deadEntitiesWithCorpse.clear();
 		pendingRagdolls.clear();
 		pendingShotEvents.clear();
 		pendingImpactEvents.clear();
@@ -512,6 +527,14 @@ public final class ClientWorldState {
 
 	public Optional<MedicalState> localMedical(int localPlayerEntityId) {
 		return Optional.ofNullable(medicalByEntity.get(localPlayerEntityId));
+	}
+
+	public boolean isEntityDead(int entityId) {
+		MedicalState med = medicalByEntity.get(entityId);
+		if (med != null) {
+			return med.lifeState() == LifeStateKind.DEAD;
+		}
+		return deadEntitiesWithCorpse.contains(entityId);
 	}
 
 	public Optional<ActiveXRayHit> activeXRay() {

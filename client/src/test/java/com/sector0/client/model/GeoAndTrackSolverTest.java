@@ -301,6 +301,20 @@ class GeoAndTrackSolverTest {
 		for (TrackLinkPose p : sanitized) {
 			assertTrue(Float.isFinite(p.x()) && Float.isFinite(p.y()) && Float.isFinite(p.z()) && Float.isFinite(p.pitchRad()));
 		}
+
+		// Drooping middle wheels over a trench/gap should drop and sag the lower track belt visibly below flat rest.
+		float[] drooped = neutral.clone();
+		drooped[2] = -side.suspensionTravelDown();
+		drooped[3] = -side.suspensionTravelDown();
+		drooped[4] = -side.suspensionTravelDown();
+		List<TrackLinkPose> sagged = TrackSplineSolver.solve(side, drooped, 0.0f);
+		double avgSaggedMid = averageBottomYNearZ(sagged, -7.25f);
+		double avgRestMidGap = averageBottomYNearZ(rest, -7.25f);
+		assertTrue(
+			avgSaggedMid < avgRestMidGap - side.suspensionTravelDown() - 0.35,
+			"drooped middle wheels over a gap should sag track lower than wheel chord alone: rest="
+				+ avgRestMidGap + " sagged=" + avgSaggedMid
+		);
 	}
 
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {

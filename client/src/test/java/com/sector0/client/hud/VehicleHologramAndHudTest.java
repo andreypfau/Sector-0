@@ -12,6 +12,8 @@ import com.sector0.client.hud.VehicleHologramRenderer.ProjectedHologram;
 import com.sector0.client.hud.VehicleHologramRenderer.ProjectedQuad;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleSpec.WeaponDef;
+import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.qa.QaTelemetryCollector;
 import com.sector0.client.qa.QaTelemetryCollector.HudOverlap;
@@ -70,6 +72,39 @@ class VehicleHologramAndHudTest {
 		float[] bustleTurned = groupAverageCenter(turned.moduleQuads(), "bustle_ammo");
 		double bustleShift = Math.hypot(bustleTurned[0] - bustleStraight[0], bustleTurned[1] - bustleStraight[1]);
 		assertTrue(bustleShift > 4.0, "Expected turret-mounted bustle_ammo to rotate with turret, shift=" + bustleShift);
+
+		// Tightened projection padding keeps 120mm barrel strictly inside the circular backdrop pad at all yaw angles.
+		for (int deg : new int[] {0, 90, 180, 270}) {
+			ProjectedHologram hdg = VehicleHologramRenderer.project(
+				abrams.spec(), abrams.geo(), (float) Math.toRadians(deg), 0.0f, List.of(), 0, 0b1111, w, h
+			);
+			for (ProjectedQuad q : hdg.barrelQuads()) {
+				for (float y : new float[] {q.y0(), q.y1(), q.y2(), q.y3()}) {
+					assertTrue(y >= 6.0f && y <= h - 6.0f, "barrel y clipped outside backdrop at " + deg + " deg: " + y);
+				}
+				for (float x : new float[] {q.x0(), q.x1(), q.x2(), q.x3()}) {
+					assertTrue(x >= 6.0f && x <= w - 6.0f, "barrel x clipped outside backdrop at " + deg + " deg: " + x);
+				}
+			}
+		}
+	}
+
+	@Test
+	void formatsRcwsAndEmptyAmmoSlotsCleanlyAndPreventsCompassEdgeGlyphClipping() {
+		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
+		WeaponDef rcws = abrams.spec().findWeapon("crows_m2").orElseThrow();
+		assertEquals("M2HB 12.7", Sector0HudRenderer.compactRcwsLabel(rcws));
+		assertEquals("READY", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.RCWS_MG, true, false, 42));
+		assertEquals("42", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, true, false, 42));
+		assertEquals("DMG", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, true, true, 42));
+		assertEquals("---", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, false, false, 42));
+		assertEquals("0", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, false, false, 0));
+
+		// Compass edge margin check prevents clipped half-glyphs like "N|".
+		assertTrue(Sector0HudRenderer.fitsInsideCompass(103, 6, 100, 280));
+		assertFalse(Sector0HudRenderer.fitsInsideCompass(101, 6, 100, 280));
+		assertFalse(Sector0HudRenderer.fitsInsideCompass(274, 6, 100, 280));
+		assertTrue(Sector0HudRenderer.fitsInsideCompass(271, 6, 100, 280));
 	}
 
 	@Test

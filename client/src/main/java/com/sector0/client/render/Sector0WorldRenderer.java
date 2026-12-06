@@ -9,6 +9,7 @@ import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
 import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.GeoModel.BakedVertex;
@@ -36,6 +37,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
@@ -74,7 +76,7 @@ public final class Sector0WorldRenderer {
 	private static volatile RenderType additiveNoDepthQuads;
 	private static volatile long currentFrameTimeNs;
 	private static BooleanSupplier flirActiveSupplier = () -> false;
-	private static IntPredicate gunnerFirstPersonPredicate = vehicleId -> false;
+	private static IntFunction<FirstPersonOpticRole> firstPersonOpticRoleResolver = vehicleId -> FirstPersonOpticRole.NONE;
 	private static Sector0VfxRenderer vfxRenderer;
 
 	public record TracerSegment(
@@ -220,8 +222,14 @@ public final class Sector0WorldRenderer {
 		flirActiveSupplier = Objects.requireNonNull(supplier, "supplier");
 	}
 
+	public static void setFirstPersonOpticRoleResolver(IntFunction<FirstPersonOpticRole> resolver) {
+		firstPersonOpticRoleResolver = Objects.requireNonNull(resolver, "resolver");
+	}
+
 	public static void setGunnerFirstPersonPredicate(IntPredicate predicate) {
-		gunnerFirstPersonPredicate = Objects.requireNonNull(predicate, "predicate");
+		Objects.requireNonNull(predicate, "predicate");
+		firstPersonOpticRoleResolver = vehicleId ->
+			predicate.test(vehicleId) ? FirstPersonOpticRole.GUNNER : FirstPersonOpticRole.NONE;
 	}
 
 	public static void setVfxRenderer(Sector0VfxRenderer renderer) {
@@ -278,7 +286,11 @@ public final class Sector0WorldRenderer {
 			int vehicleTint = entity.isKnockedOut()
 				? (flirActive ? FLIR_WRECK_TINT : CHARRED_WRECK_TINT)
 				: 0xFFFFFFFF;
-			boolean cullGunnerInterior = gunnerFirstPersonPredicate.test(entity.vehicleId());
+			FirstPersonOpticRole activeOpticRole = firstPersonOpticRoleResolver.apply(entity.vehicleId());
+			if (activeOpticRole == null) {
+				activeOpticRole = FirstPersonOpticRole.NONE;
+			}
+			final FirstPersonOpticRole cullRole = activeOpticRole;
 			float unitsPerMeter = va.spec().unitsPerMeter();
 
 			poseStack.pushPose();
@@ -289,14 +301,14 @@ public final class Sector0WorldRenderer {
 				poseStack,
 				RenderTypes.entityCutoutCull(va.textureId()),
 				(pose, vc) -> {
-					emitBones(pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint, cullGunnerInterior);
+					emitBones(pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint, cullRole);
 					emitTrackLinks(pose, vc, va.leftLinkQuads(), leftLinks, unitsPerMeter, vehicleLight, vehicleTint);
 					emitTrackLinks(pose, vc, va.rightLinkQuads(), rightLinks, unitsPerMeter, vehicleLight, vehicleTint);
 				}
 			);
 
 			submitHeatOverlays(
-				poseStack, translucentOrder, va, hullBones, prev.barrelHeat(), curr.barrelHeat(), alpha, cullGunnerInterior
+				poseStack, translucentOrder, va, hullBones, prev.barrelHeat(), curr.barrelHeat(), alpha, cullRole
 			);
 			poseStack.popPose();
 
@@ -367,9 +379,9 @@ public final class Sector0WorldRenderer {
 		collector.submitCustomGeometry(
 			poseStack,
 			RenderTypes.entityCutoutCull(va.textureId()),
-			(pose, vc) -> emitBones(pose, vc, va.geo(), turretBones, unitsPerMeter, light, tint, false)
+			(pose, vc) -> emitBones(pose, vc, va.geo(), turretBones, unitsPerMeter, light, tint, FirstPersonOpticRole.NONE)
 		);
-		submitHeatOverlays(poseStack, translucentOrder, va, turretBones, prevHeat, currHeat, stateAlpha, false);
+		submitHeatOverlays(poseStack, translucentOrder, va, turretBones, prevHeat, currHeat, stateAlpha, FirstPersonOpticRole.NONE);
 		poseStack.popPose();
 	}
 
@@ -381,7 +393,7 @@ public final class Sector0WorldRenderer {
 		float[] prevHeat,
 		float[] currHeat,
 		float alpha,
-		boolean cullGunnerInterior
+		FirstPersonOpticRole opticRole
 	) {
 		List<WeaponDef> weapons = va.spec().weapons();
 		for (int i = 0; i < weapons.size(); i++) {
@@ -390,7 +402,7 @@ public final class Sector0WorldRenderer {
 			if (heatBoneName == null) {
 				continue;
 			}
-			if (cullGunnerInterior && shouldCullBoneForGunnerFirstPerson(va.geo(), heatBoneName)) {
+			if (shouldCullBoneForFirstPersonOptic(va.geo(), heatBoneName, opticRole)) {
 				continue;
 			}
 			Matrix4f boneHullMat = bones.get(heatBoneName);
@@ -416,25 +428,57 @@ public final class Sector0WorldRenderer {
 	}
 
 	static boolean shouldCullBoneForGunnerFirstPerson(GeoModel geo, String boneName) {
-		if (boneName == null) {
+		return shouldCullBoneForFirstPersonOptic(geo, boneName, FirstPersonOpticRole.GUNNER);
+	}
+
+	static boolean shouldCullBoneForFirstPersonOptic(GeoModel geo, String boneName, FirstPersonOpticRole opticRole) {
+		if (boneName == null || opticRole == null || opticRole == FirstPersonOpticRole.NONE) {
 			return false;
 		}
-		if ("barrel".equals(boneName)
-			|| "rcws_mount".equals(boneName)
-			|| "rcws_base".equals(boneName)
-			|| "rcws_gun".equals(boneName)
-			|| "commander_sight".equals(boneName)) {
-			return false;
-		}
-		if ("turret_shell".equals(boneName)
+		return switch (opticRole) {
+			case NONE -> false;
+			case GUNNER -> isTurretInteriorOrBarrelBone(geo, boneName);
+			case COMMANDER -> isTurretInteriorOrBarrelBone(geo, boneName)
+				|| isBoneOrDescendant(geo, boneName, "commander_sight")
+				|| isRcwsBone(geo, boneName);
+			case RCWS -> isRcwsBone(geo, boneName);
+		};
+	}
+
+	private static boolean isTurretInteriorOrBarrelBone(GeoModel geo, String boneName) {
+		if ("turret".equals(boneName)
+			|| "turret_shell".equals(boneName)
 			|| "gun_mantlet".equals(boneName)
+			|| "barrel".equals(boneName)
 			|| "cheek_left".equals(boneName)
 			|| "cheek_right".equals(boneName)
 			|| "turret_bustle".equals(boneName)
+			|| "bustle".equals(boneName)
 			|| "turret_roof".equals(boneName)
 			|| "turret_top".equals(boneName)) {
 			return true;
 		}
+		return hasAncestor(geo, boneName, "turret_shell")
+			|| hasAncestor(geo, boneName, "gun_mantlet")
+			|| hasAncestor(geo, boneName, "barrel");
+	}
+
+	private static boolean isRcwsBone(GeoModel geo, String boneName) {
+		if ("rcws_mount".equals(boneName)
+			|| "rcws_base".equals(boneName)
+			|| "rcws_gun".equals(boneName)) {
+			return true;
+		}
+		return hasAncestor(geo, boneName, "rcws_mount")
+			|| hasAncestor(geo, boneName, "rcws_base")
+			|| hasAncestor(geo, boneName, "rcws_gun");
+	}
+
+	private static boolean isBoneOrDescendant(GeoModel geo, String boneName, String ancestorName) {
+		return ancestorName.equals(boneName) || hasAncestor(geo, boneName, ancestorName);
+	}
+
+	private static boolean hasAncestor(GeoModel geo, String boneName, String ancestorName) {
 		if (geo == null) {
 			return false;
 		}
@@ -445,7 +489,7 @@ public final class Sector0WorldRenderer {
 			if (parent == null) {
 				return false;
 			}
-			if ("turret_shell".equals(parent)) {
+			if (ancestorName.equals(parent)) {
 				return true;
 			}
 			idx = geo.boneIndex(parent);
@@ -461,7 +505,7 @@ public final class Sector0WorldRenderer {
 		float unitsPerMeter,
 		int packedLight,
 		int tintArgb,
-		boolean cullGunnerInterior
+		FirstPersonOpticRole opticRole
 	) {
 		Matrix4f basePose = pose.pose();
 		Matrix3f baseNormal = pose.normal();
@@ -472,7 +516,7 @@ public final class Sector0WorldRenderer {
 		Vector3f norm = new Vector3f();
 
 		for (GeoBone bone : geo.bones()) {
-			if (cullGunnerInterior && shouldCullBoneForGunnerFirstPerson(geo, bone.name())) {
+			if (shouldCullBoneForFirstPersonOptic(geo, bone.name(), opticRole)) {
 				continue;
 			}
 			Matrix4f boneHullMat = boneMats.get(bone.name());

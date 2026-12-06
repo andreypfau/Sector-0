@@ -44,6 +44,7 @@ public final class Sector0ParticleEmitter {
 	private final ShellCasingPool casingPool;
 	private final CorpseRagdollPool ragdollPool;
 	private final MuzzleBlastPool muzzleBlastPool;
+	private final java.util.Map<Integer, Float> prevVelYByVehicle = new java.util.HashMap<>();
 	private long tickCounter;
 
 	public Sector0ParticleEmitter(
@@ -91,6 +92,7 @@ public final class Sector0ParticleEmitter {
 		for (VehicleClientEntity entity : worldState.vehicles()) {
 			tickVehicleParticles(level, entity, nowMs);
 		}
+		prevVelYByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 
 		casingPool.step(TICK_DT_S, solidQuery);
 		ragdollPool.step(TICK_DT_S, solidQuery);
@@ -280,6 +282,12 @@ public final class Sector0ParticleEmitter {
 
 		float[] vel = curr.vel();
 		double speedMps = Math.hypot(vel[0], vel[2]);
+		float prevVy = prevVelYByVehicle.getOrDefault(entity.vehicleId(), vel[1]);
+		prevVelYByVehicle.put(entity.vehicleId(), vel[1]);
+		if (prevVy < -2.1f && vel[1] > -0.6f) {
+			emitLandingDustBurst(level, va.spec().tracksLeft(), interp, curr.leftWheelOffsets());
+			emitLandingDustBurst(level, va.spec().tracksRight(), interp, curr.rightWheelOffsets());
+		}
 		emitTrackSideParticles(level, va.spec().tracksLeft(), interp, curr.leftWheelOffsets(), curr.leftSlip(), speedMps);
 		emitTrackSideParticles(level, va.spec().tracksRight(), interp, curr.rightWheelOffsets(), curr.rightSlip(), speedMps);
 
@@ -287,6 +295,8 @@ public final class Sector0ParticleEmitter {
 			|| findModuleHp(curr.moduleHealth(), "engine") < 0.5f;
 		if (!entity.isKnockedOut()) {
 			emitExhaustSmoke(level, va.spec().exhausts(), interp, curr.engineRpm(), engineDisabled);
+		} else {
+			emitKnockedOutWreckSmoke(level, entity, interp);
 		}
 
 		float[] heats = curr.barrelHeat();
@@ -330,16 +340,18 @@ public final class Sector0ParticleEmitter {
 		double speedMps
 	) {
 		float absSlip = Math.abs(slip);
-		if (speedMps < 0.65 && absSlip < 0.18f) {
+		if (speedMps < 0.65 && absSlip < 0.16f) {
 			return;
 		}
 		List<float[]> centers = side.roadwheelCenters();
 		if (centers.isEmpty()) {
 			return;
 		}
-		int count = speedMps > 5.0 || absSlip > 0.35f ? 2 : 1;
+		float[] rearDir = interp.toWorldDirection(side.rootBone(), new float[] {0.0f, 0.25f, slip >= 0.0f ? 1.0f : -1.0f});
+		boolean heavySpin = absSlip > 0.35f;
+		int count = heavySpin ? 4 : (speedMps > 5.0 ? 2 : 1);
 		for (int k = 0; k < count; k++) {
-			int idx = (int) ((tickCounter + k * 3L) % centers.size());
+			int idx = (int) ((tickCounter + k * 2L) % centers.size());
 			float[] c = centers.get(idx);
 			float off = idx < wheelOffsets.length ? wheelOffsets[idx] : 0.0f;
 			double[] pt = interp.toWorldPoint(
@@ -351,9 +363,10 @@ public final class Sector0ParticleEmitter {
 			if (ground == null) {
 				continue;
 			}
-			double vx = (((tickCounter + idx) % 5) - 2) * 0.03;
-			double vy = 0.08 + Math.min(speedMps * 0.012, 0.18);
-			double vz = (((tickCounter * 3 + idx) % 5) - 2) * 0.03;
+			float kick = heavySpin ? (0.14f + Math.min(absSlip, 1.0f) * 0.22f) : 0.04f;
+			double vx = rearDir[0] * kick + (((tickCounter + idx + k) % 5) - 2) * 0.035;
+			double vy = 0.08 + Math.min(speedMps * 0.012, 0.18) + (heavySpin ? 0.12 : 0.0);
+			double vz = rearDir[2] * kick + (((tickCounter * 3 + idx + k) % 5) - 2) * 0.035;
 
 			if (ground.is(BlockTags.SNOW)) {
 				level.addParticle(ParticleTypes.SNOWFLAKE, pt[0], pt[1] + 0.08, pt[2], vx, vy, vz);
@@ -363,13 +376,45 @@ public final class Sector0ParticleEmitter {
 				level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), pt[0], pt[1] + 0.06, pt[2], vx, vy, vz);
 			} else if (ground.is(BlockTags.MUD) || ground.is(BlockTags.DIRT)) {
 				level.addParticle(MUD_DUST, pt[0], pt[1] + 0.1, pt[2], vx, vy, vz);
-				level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), pt[0], pt[1] + 0.06, pt[2], vx, vy, vz);
+				level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), pt[0], pt[1] + 0.06, pt[2], vx * 1.25, vy * 1.15, vz * 1.25);
+				if (heavySpin && (k & 1) == 0) {
+					level.addParticle(ParticleTypes.CAMPFIRE_COSY_SMOKE, pt[0], pt[1] + 0.16, pt[2], vx * 0.45, 0.06, vz * 0.45);
+				}
 			} else {
 				level.addParticle(STONE_DUST, pt[0], pt[1] + 0.08, pt[2], vx, vy * 0.8, vz);
 				if (absSlip > 0.25f) {
 					level.addParticle(ParticleTypes.ELECTRIC_SPARK, pt[0], pt[1] + 0.06, pt[2], vx * 2.0, vy * 1.3, vz * 2.0);
+					level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), pt[0], pt[1] + 0.06, pt[2], vx * 1.1, vy, vz * 1.1);
 				}
 			}
+		}
+	}
+
+	private void emitLandingDustBurst(
+		ClientLevel level,
+		TrackSideDef side,
+		InterpolatedVehiclePose interp,
+		float[] wheelOffsets
+	) {
+		List<float[]> centers = side.roadwheelCenters();
+		if (centers.isEmpty()) {
+			return;
+		}
+		for (int i = 0; i < centers.size(); i += 2) {
+			float[] c = centers.get(i);
+			float off = i < wheelOffsets.length ? wheelOffsets[i] : 0.0f;
+			double[] pt = interp.toWorldPoint(
+				side.rootBone(),
+				new float[] {c[0], c[1] + off - side.roadwheelRadius(), c[2]},
+				0.2f
+			);
+			BlockState ground = findGroundBlock(level, pt[0], pt[1], pt[2]);
+			if (ground == null) {
+				continue;
+			}
+			double sideKick = c[0] >= 0.0f ? -0.14 : 0.14;
+			level.addParticle(ParticleTypes.CAMPFIRE_COSY_SMOKE, pt[0], pt[1] + 0.1, pt[2], sideKick, 0.05, 0.0);
+			level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), pt[0], pt[1] + 0.08, pt[2], sideKick * 1.2, 0.14, 0.0);
 		}
 	}
 
@@ -404,6 +449,34 @@ public final class Sector0ParticleEmitter {
 					dir[0] * speed * 1.1, dir[1] * speed + 0.05, dir[2] * speed * 1.1
 				);
 			}
+		}
+	}
+
+	private void emitKnockedOutWreckSmoke(
+		ClientLevel level,
+		VehicleClientEntity entity,
+		InterpolatedVehiclePose interp
+	) {
+		long phase = tickCounter + entity.vehicleId() * 5L;
+		if ((phase % 2) == 0) {
+			double[] ring = interp.toWorldPoint("hull_body", new float[] {0.0f, 25.0f, 0.0f}, 1.6f);
+			double ox = (((phase * 3L) % 7) - 3) * 0.16;
+			double oz = (((phase * 5L) % 7) - 3) * 0.16;
+			level.addParticle(
+				(phase % 4) == 0 ? ParticleTypes.CAMPFIRE_COSY_SMOKE : ParticleTypes.LARGE_SMOKE,
+				ring[0] + ox, ring[1] + 0.15, ring[2] + oz,
+				ox * 0.04, 0.09, oz * 0.04
+			);
+		}
+		if ((phase % 7) == 0) {
+			double[] deck = interp.toWorldPoint("hull_body", new float[] {0.0f, 25.0f, 20.0f}, 1.6f);
+			double ox = (((phase * 7L) % 5) - 2) * 0.22;
+			double oz = (((phase * 11L) % 5) - 2) * 0.22;
+			level.addParticle(
+				(phase % 14) == 0 ? ParticleTypes.LAVA : ParticleTypes.FLAME,
+				deck[0] + ox, deck[1] + 0.10, deck[2] + oz,
+				ox * 0.05, 0.11, oz * 0.05
+			);
 		}
 	}
 

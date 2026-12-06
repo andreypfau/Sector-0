@@ -678,6 +678,91 @@ class VehicleInputAndOpticsTest {
 		assertFalse(optics.firstPersonOptics());
 	}
 
+	@Test
+	void blocksUltraCloseBlindBackTurnedBoardingAndKiaBoardingPrompt() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(spawnAbrams(VEHICLE_ID, 0.0, 64.0, 0.0), 100L);
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		// Abrams rear hull is at z = +3.9375 m. Stand 0.5 m behind hull (z = 4.44 m) facing 180 deg away (+Z).
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 4.44)
+				.lookDir(0.0f, 0.0f, 1.0f)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {0.0f, 65.6f, 100.0f})
+				.build(),
+			1000L
+		);
+		assertTrue(controller.enterablePrompt().isEmpty(), "facing 180 deg away at 0.5m must NOT show boarding prompt");
+		assertTrue(sent.isEmpty(), "facing 180 deg away at 0.5m must NOT send SeatAction ENTER");
+		assertTrue(world.localSeat().isEmpty());
+
+		// Also verify at 0.3 m from side flank (x = 2.10 m, flank at x = 1.80 m) facing away (+X).
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(2.10, 64.0, 0.0)
+				.lookDir(1.0f, 0.0f, 0.0f)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {100.0f, 65.6f, 0.0f})
+				.build(),
+			1050L
+		);
+		assertTrue(controller.enterablePrompt().isEmpty());
+		assertTrue(sent.isEmpty());
+
+		// Turning to face the hull at 0.5 m shows prompt cleanly.
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 4.44)
+				.lookDir(0.0f, 0.0f, -1.0f)
+				.aimWorld(new float[] {0.0f, 65.6f, -100.0f})
+				.build(),
+			1100L
+		);
+		assertTrue(controller.enterablePrompt().isPresent(), "facing hull at 0.5m should show boarding prompt");
+
+		// KIA (DEAD) player facing hull directly within reach gets NO prompt and CANNOT send Enter.
+		world.apply(medicalState(LOCAL_PLAYER_ID, LifeStateKind.DEAD), 1150L);
+		assertTrue(controller.enterablePrompt().isEmpty(), "DEAD player must immediately lose boarding prompt");
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 4.44)
+				.lookDir(0.0f, 0.0f, -1.0f)
+				.explicitLookTargetVehicleId(VEHICLE_ID)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {0.0f, 65.6f, -100.0f})
+				.build(),
+			1200L
+		);
+		assertTrue(controller.enterablePrompt().isEmpty(), "DEAD player must never show boarding prompt");
+		assertTrue(sent.isEmpty(), "DEAD player must never send SeatAction ENTER");
+		assertTrue(world.localSeat().isEmpty());
+
+		// DOWNED player also cannot board or see prompt.
+		world.apply(medicalState(LOCAL_PLAYER_ID, LifeStateKind.DOWNED), 1250L);
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.playerPos(0.0, 64.0, 4.44)
+				.lookDir(0.0f, 0.0f, -1.0f)
+				.enterExitPressed(true)
+				.aimWorld(new float[] {0.0f, 65.6f, -100.0f})
+				.build(),
+			1300L
+		);
+		assertTrue(controller.enterablePrompt().isEmpty());
+		assertTrue(sent.isEmpty());
+	}
+
 	private static void assertOpticsAndSeatCleared(ClientWorldState world, OpticsState optics, OpticDef optic) {
 		assertFalse(optics.firstPersonOptics());
 		assertEquals(OpticMode.NORMAL, optics.opticMode());

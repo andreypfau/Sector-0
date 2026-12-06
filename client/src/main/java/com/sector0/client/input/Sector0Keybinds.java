@@ -165,7 +165,10 @@ public final class Sector0Keybinds {
 		Vec3 lookVec = player.getViewVector(1.0f);
 
 		int resolvedLookTargetId = -1;
-		if (!seatedBefore) {
+		boolean incapacitated = worldState.localMedical(player.getId())
+			.map(m -> m.lifeState() != com.sector0.client.protocol.Sector0Messages.LifeStateKind.ALIVE)
+			.orElse(false);
+		if (!seatedBefore && !incapacitated) {
 			long frameNs = Sector0WorldRenderer.frameTimeNs();
 			Optional<VehicleClientEntity> target = VehicleCollisionHelper.findLookTargetVehicle(
 				eyePos.x, eyePos.y, eyePos.z,

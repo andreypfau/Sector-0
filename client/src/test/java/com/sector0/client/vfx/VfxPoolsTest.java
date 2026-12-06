@@ -322,10 +322,11 @@ final class VfxPoolsTest {
 		pool.step(0.05f);
 		assertTrue(pool.sparkStreaks().getFirst().vy() < initialSparkVy, "sparks must accelerate downward under gravity");
 
-		// Muzzle flash expires by 0.10s, instant tracer by 0.15s, shockwave by 0.50s, all sparks by 0.90s.
+		// Boosted 120mm muzzle flash stays alive at 0.11s and expires by 0.16s (lifetime=0.13s); instant tracer by 0.16s.
 		pool.step(0.06f);
-		assertTrue(pool.muzzleFlashes().isEmpty());
+		assertEquals(1, pool.muzzleFlashes().size(), "120mm muzzle flash should remain visible at 0.11s");
 		pool.step(0.05f);
+		assertTrue(pool.muzzleFlashes().isEmpty());
 		assertTrue(pool.instantTracers().isEmpty());
 		for (int i = 0; i < 20; i++) {
 			pool.step(0.05f);
@@ -349,10 +350,19 @@ final class VfxPoolsTest {
 		int[] pixels = DecalTextureAtlas.generateSmokePuffPixels(size);
 		assertEquals(size * size, pixels.length);
 		int centerAlpha = (pixels[(size / 2) * size + (size / 2)] >>> 24) & 0xFF;
-		assertTrue(centerAlpha >= 180, "smoke center must be dense enough for FLIR cutout blocking, got " + centerAlpha);
+		assertTrue(centerAlpha >= 180, "smoke center must be dense enough for core occlusion, got " + centerAlpha);
 		assertEquals(0, (pixels[0] >>> 24) & 0xFF, "top-left corner must be fully transparent");
 		assertEquals(0, (pixels[size - 1] >>> 24) & 0xFF, "top-right corner must be fully transparent");
 		assertEquals(0, (pixels[(size - 1) * size] >>> 24) & 0xFF, "bottom-left corner must be fully transparent");
+		// Verify smooth continuous feathered alpha values (not a 2-step hard cutout disc).
+		int midAlphaCount = 0;
+		for (int px : pixels) {
+			int a = (px >>> 24) & 0xFF;
+			if (a >= 30 && a <= 200) {
+				midAlphaCount++;
+			}
+		}
+		assertTrue(midAlphaCount > size * 6, "smoke puff must have broad smooth feathered transition, got " + midAlphaCount);
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {

@@ -3,6 +3,7 @@ package com.sector0.client.mixin;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.CameraShakeController.ShakeOffset;
 import com.sector0.client.input.OpticsState;
+import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
 import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec.OpticDef;
@@ -20,9 +21,11 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import org.spongepowered.asm.mixin.Final;
@@ -41,6 +44,7 @@ public abstract class CameraMixin {
 	private static final float MIN_CLEAR_ORBIT_ZOOM_M = 4.6f;
 	private static final float BORESIGHT_CLAMP_DEG = 4.0f;
 	private static final float CAMERA_OBB_MARGIN_M = 0.28f;
+	private static final double CAMERA_POST_CLEAR_BOX_M = 0.22;
 
 	@Shadow
 	private Entity entity;
@@ -67,6 +71,10 @@ public abstract class CameraMixin {
 	@Shadow
 	@Final
 	private Quaternionf rotation;
+
+	@Shadow
+	@Final
+	private Vector3f forwards;
 
 	@Shadow
 	@Final
@@ -165,7 +173,7 @@ public abstract class CameraMixin {
 		OpticDef optic = seatDef == null || seatDef.opticId() == null
 			? null
 			: va.spec().findOptic(seatDef.opticId()).orElse(null);
-		optics.setActiveSeatContext(seat.vehicleId(), optic != null ? optic.id() : "");
+		optics.setActiveSeatContext(seat.vehicleId(), optic != null ? optic.id() : "", seatDef != null ? seatDef.role() : null);
 
 		float viewYaw = this.entity.getViewYRot(partialTick);
 		float viewPitch = this.entity.getViewXRot(partialTick);
@@ -182,9 +190,10 @@ public abstract class CameraMixin {
 				pos = interp.toWorldPoint(null, null, 2.2f);
 			}
 
+			FirstPersonOpticRole opticRole = optics.activeFirstPersonOpticRole(seat.vehicleId());
 			float camYaw = viewYaw;
 			float camPitch = Math.clamp(viewPitch, -89.0f, 89.0f);
-			if (optic != null && ("gunner_primary".equals(optic.id()) || "rcws_crows_sight".equals(optic.id()))) {
+			if (optic != null && (opticRole == FirstPersonOpticRole.GUNNER || opticRole == FirstPersonOpticRole.RCWS)) {
 				// Lock 1st-person gun sight to stabilized weapon boresight (+/-4 deg lead) so whipping the mouse never clips inside turret cheeks.
 				float[] boreDir = interp.toWorldDirection(optic.parentBone(), new float[] {0.0f, 0.0f, -1.0f});
 				float boreYaw = (float) Math.toDegrees(Math.atan2(-boreDir[0], boreDir[2]));
@@ -193,7 +202,7 @@ public abstract class CameraMixin {
 				float dPitch = Math.clamp(viewPitch - borePitch, -BORESIGHT_CLAMP_DEG, BORESIGHT_CLAMP_DEG);
 				camYaw = boreYaw + dYaw;
 				camPitch = Math.clamp(borePitch + dPitch, -89.0f, 89.0f);
-			} else if (optic != null && "commander_citv".equals(optic.id())) {
+			} else if (optic != null && opticRole == FirstPersonOpticRole.COMMANDER) {
 				// Commander CITV is an independent 360-deg roof sight: -15 deg depression (+15 xRot) to +60 deg elevation (-60 xRot).
 				camPitch = Math.clamp(viewPitch, -60.0f, 15.0f);
 			}
@@ -236,11 +245,14 @@ public abstract class CameraMixin {
 			Math.clamp(viewPitch + shake.pitchDeg(), -89.0f, 89.0f),
 			shake.rollDeg()
 		);
-		this.setPosition(sector0$smoothPivotX, sector0$smoothPivotY, sector0$smoothPivotZ);
+		double activePivotX = sector0$smoothPivotX;
+		double activePivotY = sector0$smoothPivotY;
+		double activePivotZ = sector0$smoothPivotZ;
+		this.setPosition(activePivotX, activePivotY, activePivotZ);
 		this.detached = true;
 
 		float desiredDist = optics.thirdPersonOrbitDistM();
-		float maxZoom = this.getMaxZoom(desiredDist);
+		float maxZoom = sector0$safeOrbitZoom(activePivotX, activePivotY, activePivotZ, desiredDist);
 		this.move(-maxZoom, 0.0f, 0.0f);
 
 		boolean turretDetached = vehicle.isTurretDetached();
@@ -253,8 +265,9 @@ public abstract class CameraMixin {
 			double closeness = Math.clamp((MIN_CLEAR_ORBIT_ZOOM_M - Math.min(maxZoom, MIN_CLEAR_ORBIT_ZOOM_M)) / MIN_CLEAR_ORBIT_ZOOM_M, 0.0, 1.0);
 			double desiredLift = 0.8 + closeness * 1.0;
 			double safeLift = sector0$clampVerticalLift(sector0$smoothPivotX, sector0$smoothPivotY, sector0$smoothPivotZ, desiredLift);
-			this.setPosition(sector0$smoothPivotX, sector0$smoothPivotY + safeLift, sector0$smoothPivotZ);
-			float liftedZoom = this.getMaxZoom(desiredDist);
+			activePivotY = sector0$smoothPivotY + safeLift;
+			this.setPosition(activePivotX, activePivotY, activePivotZ);
+			float liftedZoom = sector0$safeOrbitZoom(activePivotX, activePivotY, activePivotZ, desiredDist);
 			this.move(-liftedZoom, 0.0f, 0.0f);
 
 			if (VehicleCollisionHelper.isPointInsideVehicle(
@@ -265,11 +278,14 @@ public abstract class CameraMixin {
 					this.position.x, this.position.y, this.position.z,
 					interp, va.spec(), turretDetached, CAMERA_OBB_MARGIN_M + 0.04f
 				);
-				if (!sector0$isPointSolidBlock(pushed[0], pushed[1], pushed[2])) {
+				if (!sector0$isBoxInSolidBlock(pushed[0], pushed[1], pushed[2], CAMERA_POST_CLEAR_BOX_M)) {
 					this.setPosition(pushed[0], pushed[1], pushed[2]);
 				}
 			}
 		}
+
+		// Final post-placement guard guaranteeing camera eye never rests inside a solid block.
+		sector0$ensureClearOfSolidBlocks(activePivotX, activePivotY, activePivotZ);
 	}
 
 	@Inject(method = "calculateFov(F)F", at = @At("RETURN"), cancellable = true)
@@ -302,19 +318,104 @@ public abstract class CameraMixin {
 	}
 
 	@Unique
+	private float sector0$safeOrbitZoom(double px, double py, double pz, float desiredDist) {
+		if (this.level == null) {
+			return desiredDist;
+		}
+		return VehicleCollisionHelper.computeSafeSpringArmDistance(
+			px, py, pz,
+			-this.forwards.x, -this.forwards.y, -this.forwards.z,
+			desiredDist,
+			VehicleCollisionHelper.CAMERA_BOX_MARGIN_M,
+			VehicleCollisionHelper.CAMERA_WALL_PULLBACK_M,
+			(sx, sy, sz, ex, ey, ez) -> {
+				Vec3 start = new Vec3(sx, sy, sz);
+				BlockHitResult hit = this.level.clip(
+					new ClipContext(start, new Vec3(ex, ey, ez), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this.entity)
+				);
+				return hit.getType() == HitResult.Type.MISS ? Double.NaN : hit.getLocation().distanceTo(start);
+			}
+		);
+	}
+
+	@Unique
+	private void sector0$ensureClearOfSolidBlocks(double pivotX, double pivotY, double pivotZ) {
+		if (this.level == null) {
+			return;
+		}
+		double cx = this.position.x;
+		double cy = this.position.y;
+		double cz = this.position.z;
+		if (!sector0$isBoxInSolidBlock(cx, cy, cz, CAMERA_POST_CLEAR_BOX_M)) {
+			return;
+		}
+		// Pull back toward the orbit pivot until a 0.22 m box around the eye is completely clear.
+		for (int step = 1; step <= 10; step++) {
+			double t = step / 10.0;
+			double tx = cx + (pivotX - cx) * t;
+			double ty = cy + (pivotY - cy) * t;
+			double tz = cz + (pivotZ - cz) * t;
+			if (!sector0$isBoxInSolidBlock(tx, ty, tz, CAMERA_POST_CLEAR_BOX_M)) {
+				this.setPosition(tx, ty, tz);
+				return;
+			}
+		}
+		// Fallback: nudge upward into clear air above the wall/overhang.
+		for (int step = 1; step <= 8; step++) {
+			double ty = pivotY + step * 0.25;
+			if (!sector0$isPointSolidBlock(pivotX, ty, pivotZ)) {
+				this.setPosition(pivotX, ty, pivotZ);
+				return;
+			}
+		}
+	}
+
+	@Unique
 	private double sector0$clampVerticalLift(double px, double py, double pz, double desiredLift) {
 		if (this.level == null || desiredLift <= 0.0) {
 			return desiredLift;
 		}
 		Vec3 start = new Vec3(px, py, pz);
-		Vec3 end = new Vec3(px, py + desiredLift + 0.25, pz);
+		Vec3 end = new Vec3(px, py + desiredLift + 0.28, pz);
 		BlockHitResult hit = this.level.clip(
-			new ClipContext(start, end, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, this.entity)
+			new ClipContext(start, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this.entity)
 		);
 		if (hit.getType() != HitResult.Type.MISS) {
-			return Math.max(0.0, hit.getLocation().y - py - 0.25);
+			return Math.max(0.0, hit.getLocation().y - py - 0.28);
 		}
 		return desiredLift;
+	}
+
+	@Unique
+	private boolean sector0$isBoxInSolidBlock(double x, double y, double z, double halfM) {
+		if (this.level == null) {
+			return false;
+		}
+		AABB probe = new AABB(x - halfM, y - halfM, z - halfM, x + halfM, y + halfM, z + halfM);
+		int minBx = (int) Math.floor(probe.minX);
+		int minBy = (int) Math.floor(probe.minY);
+		int minBz = (int) Math.floor(probe.minZ);
+		int maxBx = (int) Math.floor(probe.maxX);
+		int maxBy = (int) Math.floor(probe.maxY);
+		int maxBz = (int) Math.floor(probe.maxZ);
+		BlockPos.MutableBlockPos bp = new BlockPos.MutableBlockPos();
+		for (int bx = minBx; bx <= maxBx; bx++) {
+			for (int by = minBy; by <= maxBy; by++) {
+				for (int bz = minBz; bz <= maxBz; bz++) {
+					bp.set(bx, by, bz);
+					VoxelShape shape = this.level.getBlockState(bp).getCollisionShape(this.level, bp);
+					if (shape.isEmpty()) {
+						continue;
+					}
+					for (AABB box : shape.toAabbs()) {
+						if (box.move(bx, by, bz).intersects(probe)) {
+							return true;
+						}
+					}
+				}
+			}
+		}
+		return false;
 	}
 
 	@Unique
@@ -323,6 +424,15 @@ public abstract class CameraMixin {
 			return false;
 		}
 		BlockPos bp = BlockPos.containing(x, y, z);
-		return !this.level.getBlockState(bp).getCollisionShape(this.level, bp).isEmpty();
+		VoxelShape shape = this.level.getBlockState(bp).getCollisionShape(this.level, bp);
+		if (shape.isEmpty()) {
+			return false;
+		}
+		for (AABB box : shape.toAabbs()) {
+			if (box.move(bp).contains(x, y, z)) {
+				return true;
+			}
+		}
+		return false;
 	}
 }

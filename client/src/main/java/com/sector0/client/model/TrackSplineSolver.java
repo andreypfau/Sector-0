@@ -53,6 +53,7 @@ public final class TrackSplineSolver {
 
 		List<float[]> centers = side.roadwheelCenters();
 		List<ZyPoint> wheelPts = new ArrayList<>(centers.size());
+		float[] wheelOffs = new float[centers.size()];
 		for (int i = 0; i < centers.size(); i++) {
 			float rawOff = (wheelOffsets != null && i < wheelOffsets.length) ? wheelOffsets[i] : 0.0f;
 			float off = Float.isFinite(rawOff) ? Math.clamp(rawOff, -travelDown, travelUp) : 0.0f;
@@ -60,15 +61,40 @@ public final class TrackSplineSolver {
 			float wz = sanitizeCoord(c[2], 0.0f);
 			float wy = sanitizeCoord(c[1], 6.0f) + off;
 			wheelPts.add(new ZyPoint(wz, wy - rWheel));
+			wheelOffs[i] = off;
 		}
-		wheelPts.sort(Comparator.comparingDouble(ZyPoint::z));
+		Integer[] order = new Integer[wheelPts.size()];
+		for (int i = 0; i < order.length; i++) {
+			order[i] = i;
+		}
+		java.util.Arrays.sort(order, Comparator.comparingDouble(i -> wheelPts.get(i).z()));
 
-		List<ZyPoint> loopPts = new ArrayList<>(centers.size() + 24);
+		List<ZyPoint> loopPts = new ArrayList<>(centers.size() * 2 + 24);
 		if (wheelPts.isEmpty()) {
 			loopPts.add(new ZyPoint(iz, iy - rIdler));
 			loopPts.add(new ZyPoint(sz, sy - rSprocket));
 		} else {
-			loopPts.addAll(wheelPts);
+			// Insert subtle catenary sag between unsupported/drooped roadwheels (gaps, pits, airborne drops)
+			// while keeping the lower run taut on flat or compressed ground.
+			float droopNormDenom = Math.max(travelDown, 1.0f);
+			for (int k = 0; k < order.length; k++) {
+				int idxA = order[k];
+				ZyPoint ptA = wheelPts.get(idxA);
+				loopPts.add(ptA);
+				if (k + 1 < order.length) {
+					int idxB = order[k + 1];
+					ZyPoint ptB = wheelPts.get(idxB);
+					float droopA = Math.max(-wheelOffs[idxA], 0.0f) / droopNormDenom;
+					float droopB = Math.max(-wheelOffs[idxB], 0.0f) / droopNormDenom;
+					float spanSag = Math.max(Math.min(droopA, droopB), 0.35f * Math.max(droopA, droopB)) * 1.35f;
+					if (spanSag > 0.08f) {
+						loopPts.add(new ZyPoint(
+							0.5f * (ptA.z() + ptB.z()),
+							0.5f * (ptA.y() + ptB.y()) - spanSag
+						));
+					}
+				}
+			}
 		}
 
 		// Rear sprocket arc: angle 0 = +Z rear, +PI/2 = +Y top, -PI/2 = -Y bottom.

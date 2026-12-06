@@ -65,6 +65,15 @@ class VehicleCollisionAndShakeTest {
 			"must reject boarding when looking away from vehicle"
 		);
 
+		// Standing 0.5 m from flank (inside +0.5 m inflate margin) looking 180 deg away (+X) -> strictly rejected.
+		assertTrue(
+			VehicleCollisionHelper.rayIntersectVehicleObb(
+				2.3, 65.6, 0.0, 1.0, 0.0, 0.0,
+				abrams, va, FRAME_NS, VehicleCollisionHelper.ENTER_SURFACE_REACH_M
+			).isEmpty(),
+			"must reject ultra-close back-turned boarding at 0.5 m"
+		);
+
 		// Occluded by wall -> findLookTargetVehicle returns empty.
 		Optional<VehicleClientEntity> blocked = VehicleCollisionHelper.findLookTargetVehicle(
 			4.2, 65.6, 0.0, -1.0, 0.0, 0.0,
@@ -152,7 +161,25 @@ class VehicleCollisionAndShakeTest {
 		assertTrue(stepUp[1] > 0.20, "expected smooth step-up from glacis onto mid-hull, dy=" + stepUp[1]);
 		assertTrue(stepUp[2] > 0.20, "expected forward progress while stepping up, dz=" + stepUp[2]);
 
-		// 5. Rotated tank (yaw = 45 deg) still solidly blocks horizontal penetration.
+		// 5. Survival single-jump (peak ~1.25 m) onto 0.95 m lower fender/track ledge from side ahead of turret, then step-up onto hull.
+		double[] fenderLand = VehicleCollisionHelper.resolvePlayerMovement(
+			1.66, 65.05, -2.95,
+			2.26, 66.85, -2.35,
+			0.0, -0.25, 0.0,
+			0.6f, false, world, assets, FRAME_NS
+		);
+		assertTrue(fenderLand[1] > -0.15, "survival jump should land on ~0.95 m fender ledge (y=64.95), dy=" + fenderLand[1]);
+
+		double[] stepFromFender = VehicleCollisionHelper.resolvePlayerMovement(
+			1.66, 64.95, -2.95,
+			2.26, 66.75, -2.35,
+			-0.35, 0.0, 0.0,
+			0.6f, true, world, assets, FRAME_NS
+		);
+		assertTrue(stepFromFender[1] > 0.45, "player on 0.95 m fender ledge should auto-step onto 1.45 m mid-hull, dy=" + stepFromFender[1]);
+		assertTrue(stepFromFender[0] < -0.25, "player should advance inward onto hull while stepping up, dx=" + stepFromFender[0]);
+
+		// 6. Rotated tank (yaw = 45 deg) still solidly blocks horizontal penetration.
 		ClientWorldState rotatedWorld = worldWithAbrams(0.0, 64.0, 0.0, (float) (Math.PI / 4.0));
 		double[] rotPush = VehicleCollisionHelper.resolvePlayerMovement(
 			-0.30, 64.0, -0.30,
@@ -162,6 +189,71 @@ class VehicleCollisionAndShakeTest {
 		);
 		assertTrue(Math.hypot(rotPush[0], rotPush[2]) > 0.05, "stationary player overlapped by rotated hull must be pushed out");
 		assertTrue(Math.hypot(rotPush[0], rotPush[2]) <= 0.56, "pushout must stay bounded per tick");
+	}
+
+	@Test
+	void springArmBoxCastPreventsSolidWallClippingAtObliquePitchAndOccludesNameTagsBehindTank() {
+		// Vertical brick wall occupies z <= -15.0 (blocks at z=-16, face at z=-15.0).
+		// Orbit pivot sits at (15.5, -56.5, -13.5), looking at yaw=0, pitch=-20 deg (backDir goes toward -Z and -Y).
+		double pitchRad = Math.toRadians(-20.0);
+		double backX = 0.0;
+		double backY = Math.sin(pitchRad); // -0.342
+		double backZ = -Math.cos(pitchRad); // -0.940
+		double wallFaceZ = -15.0;
+
+		float safeDist = VehicleCollisionHelper.computeSafeSpringArmDistance(
+			15.5, -56.5, -13.5,
+			backX, backY, backZ,
+			8.5f,
+			VehicleCollisionHelper.CAMERA_BOX_MARGIN_M,
+			VehicleCollisionHelper.CAMERA_WALL_PULLBACK_M,
+			(sx, sy, sz, ex, ey, ez) -> {
+				if (sz <= wallFaceZ) {
+					return 0.0;
+				}
+				if (ez < wallFaceZ) {
+					double frac = (wallFaceZ - sz) / (ez - sz);
+					return frac * Math.sqrt((ex - sx) * (ex - sx) + (ey - sy) * (ey - sy) + (ez - sz) * (ez - sz));
+				}
+				return Double.NaN;
+			}
+		);
+		double camZ = -13.5 + backZ * safeDist;
+		assertTrue(
+			camZ >= wallFaceZ + 0.22,
+			"padded spring-arm must keep camera eye >= 0.22 m clear of brick wall at z=-15, got camZ=" + camZ
+		);
+
+		// Nametag occlusion behind 65-ton Abrams hull.
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = worldWithAbrams(0.0, 64.0, 0.0, 0.0f);
+		// Camera at z = +8, target player standing behind tank at z = -8 (head y = 65.9) -> occluded by hull/turret!
+		assertTrue(
+			VehicleCollisionHelper.isSegmentOccludedByVehicle(
+				0.0, 65.5, 8.0,
+				0.0, 65.9, -8.0,
+				world, assets, FRAME_NS
+			),
+			"nametag behind solid Abrams hull must be occluded"
+		);
+		// Target player standing beside the tank in clear view -> NOT occluded!
+		assertFalse(
+			VehicleCollisionHelper.isSegmentOccludedByVehicle(
+				0.0, 65.5, 8.0,
+				6.0, 65.9, 0.0,
+				world, assets, FRAME_NS
+			),
+			"nametag in open line of sight must remain visible"
+		);
+		// Target player standing on top of the turret roof (head y = 68.4) -> NOT occluded!
+		assertFalse(
+			VehicleCollisionHelper.isSegmentOccludedByVehicle(
+				0.0, 66.5, 8.0,
+				0.0, 68.4, 0.0,
+				world, assets, FRAME_NS
+			),
+			"nametag above turret roof must remain visible"
+		);
 	}
 
 	@Test

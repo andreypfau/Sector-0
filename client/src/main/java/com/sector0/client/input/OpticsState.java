@@ -1,14 +1,23 @@
 package com.sector0.client.input;
 
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.SeatRole;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Tracks 1st-person optics activation, discrete zoom step, active sensor mode (NORMAL / NVG / FLIR),
- * 3rd-person orbit zoom distance, free-look state, and active gunner sight context for interior culling.
+ * 3rd-person orbit zoom distance, free-look state, and active optic context for interior bone culling.
  */
 public final class OpticsState {
+	public enum FirstPersonOpticRole {
+		NONE,
+		GUNNER,
+		COMMANDER,
+		RCWS
+	}
+
 	public static final float DEFAULT_THIRD_PERSON_DIST_M = 8.5f;
 	public static final float MIN_THIRD_PERSON_DIST_M = 4.8f;
 	public static final float MAX_THIRD_PERSON_DIST_M = 12.5f;
@@ -21,6 +30,7 @@ public final class OpticsState {
 	private boolean freeLookActive;
 	private int activeVehicleId = Integer.MIN_VALUE;
 	private String activeOpticId = "";
+	private SeatRole activeSeatRole;
 
 	public boolean firstPersonOptics() {
 		return firstPersonOptics;
@@ -89,8 +99,13 @@ public final class OpticsState {
 	}
 
 	public void setActiveSeatContext(int vehicleId, String opticId) {
+		setActiveSeatContext(vehicleId, opticId, null);
+	}
+
+	public void setActiveSeatContext(int vehicleId, String opticId, SeatRole seatRole) {
 		this.activeVehicleId = vehicleId;
 		this.activeOpticId = opticId == null ? "" : opticId;
+		this.activeSeatRole = seatRole;
 	}
 
 	public String activeOpticId() {
@@ -98,11 +113,32 @@ public final class OpticsState {
 	}
 
 	/**
-	 * Returns true when the local player is looking through the primary gunner sight of {@code vehicleId},
-	 * allowing world rendering to cull interior turret shell / cheek / mantlet bones cleanly.
+	 * Resolves the active 1st-person optic role for {@code vehicleId} so world rendering culls
+	 * obstructing turret/barrel/roof/RCWS bones on the player's own vehicle only.
+	 */
+	public FirstPersonOpticRole activeFirstPersonOpticRole(int vehicleId) {
+		if (!firstPersonOptics || activeVehicleId != vehicleId) {
+			return FirstPersonOpticRole.NONE;
+		}
+		if (activeSeatRole != null) {
+			return switch (activeSeatRole) {
+				case COMMANDER_SIGHT -> FirstPersonOpticRole.COMMANDER;
+				case RCWS_MG -> FirstPersonOpticRole.RCWS;
+				case DRIVER_MAIN, GUNNER_OVERRIDE -> FirstPersonOpticRole.GUNNER;
+			};
+		}
+		return classifyOpticRole(activeOpticId);
+	}
+
+	public boolean isLocalFirstPersonOptic(int vehicleId) {
+		return activeFirstPersonOpticRole(vehicleId) != FirstPersonOpticRole.NONE;
+	}
+
+	/**
+	 * Returns true when the local player is looking through the primary gunner sight of {@code vehicleId}.
 	 */
 	public boolean isLocalGunnerFirstPerson(int vehicleId) {
-		return firstPersonOptics && activeVehicleId == vehicleId && "gunner_primary".equals(activeOpticId);
+		return activeFirstPersonOpticRole(vehicleId) == FirstPersonOpticRole.GUNNER;
 	}
 
 	/**
@@ -110,8 +146,25 @@ public final class OpticsState {
 	 * rather than an independent 360-degree roof sight (commander CITV).
 	 */
 	public boolean isBoresightCoupledOptic() {
-		return firstPersonOptics
-			&& ("gunner_primary".equals(activeOpticId) || "rcws_crows_sight".equals(activeOpticId));
+		if (!firstPersonOptics || activeVehicleId == Integer.MIN_VALUE) {
+			return false;
+		}
+		FirstPersonOpticRole role = activeFirstPersonOpticRole(activeVehicleId);
+		return role == FirstPersonOpticRole.GUNNER || role == FirstPersonOpticRole.RCWS;
+	}
+
+	public static FirstPersonOpticRole classifyOpticRole(String opticId) {
+		if (opticId == null || opticId.isEmpty()) {
+			return FirstPersonOpticRole.NONE;
+		}
+		String lower = opticId.toLowerCase(Locale.ROOT);
+		if (lower.startsWith("commander") || lower.contains("citv") || lower.contains("peri") || lower.contains("kalina")) {
+			return FirstPersonOpticRole.COMMANDER;
+		}
+		if (lower.startsWith("rcws") || lower.contains("crows") || lower.contains("kord")) {
+			return FirstPersonOpticRole.RCWS;
+		}
+		return FirstPersonOpticRole.GUNNER;
 	}
 
 	public float currentZoom(OpticDef optic) {
@@ -179,5 +232,6 @@ public final class OpticsState {
 		freeLookActive = false;
 		activeVehicleId = Integer.MIN_VALUE;
 		activeOpticId = "";
+		activeSeatRole = null;
 	}
 }

@@ -9,6 +9,7 @@ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.TrackSplineSolver;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
@@ -403,20 +404,43 @@ class RenderMathTest {
 	}
 
 	@Test
-	void gunnerFirstPersonCullingHidesInteriorTurretBonesWhileKeepingBarrelAndHull() {
+	void firstPersonOpticCullingHidesObstructingBarrelRoofAndRcwsBonesPerRole() {
 		VehicleAssetRegistry registry = new VehicleAssetRegistry();
 		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
 
+		// Gunner 1st-person hides turret shell, cheeks, mantlet, bustle, AND own 120mm barrel.
 		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "turret_shell"));
 		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "cheek_left"));
 		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "cheek_right"));
 		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "gun_mantlet"));
 		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "bustle"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "barrel"));
 
-		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "barrel"));
 		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "hull_body"));
 		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "rcws_gun"));
 		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "commander_sight"));
+
+		// Commander CITV 1st-person hides own sight housing, turret roof/cheeks/bustle, barrel, and RCWS roof clutter.
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "commander_sight", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "turret_shell", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "cheek_left", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "bustle", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "barrel", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_mount", FirstPersonOpticRole.COMMANDER));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_gun", FirstPersonOpticRole.COMMANDER));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "hull_body", FirstPersonOpticRole.COMMANDER));
+
+		// RCWS 1st-person hides rcws_gun, rcws_mount, and rcws_base while preserving hull/turret/barrel.
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_gun", FirstPersonOpticRole.RCWS));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_mount", FirstPersonOpticRole.RCWS));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "rcws_base", FirstPersonOpticRole.RCWS));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "hull_body", FirstPersonOpticRole.RCWS));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "turret_shell", FirstPersonOpticRole.RCWS));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "barrel", FirstPersonOpticRole.RCWS));
+
+		// 3rd-person (NONE) culls nothing.
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "barrel", FirstPersonOpticRole.NONE));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForFirstPersonOptic(assets.geo(), "turret_shell", FirstPersonOpticRole.NONE));
 
 		assertTrue(
 			ThermalGlowColor.longitudinalBarrelHeat(0.6f, 0.72f) > ThermalGlowColor.longitudinalBarrelHeat(0.6f, 0.0f),

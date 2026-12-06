@@ -23,7 +23,7 @@ public final class MuzzleBlastPool {
 	public static final int MAX_SHOCKWAVES = 32;
 	public static final int MAX_SPARKS = 256;
 	public static final int MAX_INSTANT_TRACERS = 64;
-	public static final float CANNON_FLASH_LIFETIME_S = 0.095f;
+	public static final float CANNON_FLASH_LIFETIME_S = 0.13f;
 	public static final float MG_FLASH_LIFETIME_S = 0.055f;
 	public static final float SHOCKWAVE_LIFETIME_S = 0.48f;
 	public static final float INSTANT_TRACER_LIFETIME_S = 0.11f;
@@ -290,9 +290,9 @@ public final class MuzzleBlastPool {
 			dir.normalize();
 		}
 		boolean mainCannon = Float.isFinite(caliberMm) && caliberMm >= 40.0f;
-		float lengthM = mainCannon ? 2.85f : 0.56f;
-		float radiusM = mainCannon ? 0.82f : 0.22f;
-		float sideFinM = mainCannon ? 1.55f : 0.30f;
+		float lengthM = mainCannon ? 3.25f : 0.56f;
+		float radiusM = mainCannon ? 0.95f : 0.22f;
+		float sideFinM = mainCannon ? 1.80f : 0.30f;
 		float lifetimeS = mainCannon ? CANNON_FLASH_LIFETIME_S : MG_FLASH_LIFETIME_S;
 
 		pushBounded(muzzleFlashes, new MuzzleFlash(

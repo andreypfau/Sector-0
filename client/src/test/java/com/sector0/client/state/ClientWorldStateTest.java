@@ -323,4 +323,28 @@ class ClientWorldStateTest {
 		SnapshotBracket afterJump = veh.sampleAtFrameNs(jumpNs + 100_000_000L);
 		assertEquals(50.0, afterJump.next().pos()[0], 1e-6);
 	}
+
+	@Test
+	void tracksDeadPlayersFromMedicalStateAndCorpseRagdollAndClearsOnRevive() {
+		ClientWorldState world = new ClientWorldState();
+		assertFalse(world.isEntityDead(101));
+		assertFalse(world.isEntityDead(202));
+
+		// Local or remote player marked DEAD via MedicalState is hidden immediately.
+		world.apply(new MedicalState(101, LifeStateKind.DEAD, 0.0f, 0.0f, 1.0f, List.of()), 100L);
+		assertTrue(world.isEntityDead(101));
+
+		// Remote player receiving CorpseRagdoll without prior MedicalState is also marked dead.
+		world.apply(new CorpseRagdoll(
+			202, new double[] {2.0, -60.0, 4.0}, new float[] {0.0f, 2.0f, 0.0f},
+			DismembermentKind.INTACT_RAGDOLL, Optional.empty(), true
+		), 150L);
+		assertTrue(world.isEntityDead(202));
+
+		// Healing / respawning via MedicalState(ALIVE) restores normal rendering for both.
+		world.apply(new MedicalState(101, LifeStateKind.ALIVE, 0.0f, 1.0f, 1.0f, List.of()), 200L);
+		world.apply(new MedicalState(202, LifeStateKind.ALIVE, 0.0f, 1.0f, 1.0f, List.of()), 210L);
+		assertFalse(world.isEntityDead(101));
+		assertFalse(world.isEntityDead(202));
+	}
 }

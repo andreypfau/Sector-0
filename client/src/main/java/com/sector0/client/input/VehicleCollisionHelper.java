@@ -27,6 +27,9 @@ import org.joml.Vector3f;
 public final class VehicleCollisionHelper {
 	public static final double ENTER_SURFACE_REACH_M = 3.5;
 	public static final float ENTER_OBB_INFLATE_M = 0.5f;
+	public static final double ENTER_MIN_FORWARD_DOT = 0.45;
+	public static final float CAMERA_BOX_MARGIN_M = 0.28f;
+	public static final float CAMERA_WALL_PULLBACK_M = 0.25f;
 
 	private static final double VEHICLE_BROADPHASE_RADIUS_M = 12.0;
 	private static final double MAX_PUSHOUT_PER_TICK_M = 0.55;
@@ -34,6 +37,12 @@ public final class VehicleCollisionHelper {
 	@FunctionalInterface
 	public interface OcclusionCheck {
 		boolean isOccluded(double rayHitDistanceM);
+	}
+
+	@FunctionalInterface
+	public interface RayHitDistance {
+		/** Returns hit distance along ray from start to end, or {@code Double.NaN} / negative on miss. */
+		double cast(double startX, double startY, double startZ, double endX, double endY, double endZ);
 	}
 
 	/**
@@ -79,6 +88,20 @@ public final class VehicleCollisionHelper {
 			double dy = Math.max(0.0, Math.abs(ly) - hy);
 			double dz = Math.max(0.0, Math.abs(lz) - hz);
 			return Math.sqrt(dx * dx + dy * dy + dz * dz);
+		}
+
+		public double[] closestPoint(double px, double py, double pz) {
+			double rx = px - cx;
+			double ry = py - cy;
+			double rz = pz - cz;
+			double lx = Math.clamp(rx * axisX.x + ry * axisX.y + rz * axisX.z, -(double) hx, (double) hx);
+			double ly = Math.clamp(rx * axisY.x + ry * axisY.y + rz * axisY.z, -(double) hy, (double) hy);
+			double lz = Math.clamp(rx * axisZ.x + ry * axisZ.y + rz * axisZ.z, -(double) hz, (double) hz);
+			return new double[] {
+				cx + axisX.x * lx + axisY.x * ly + axisZ.x * lz,
+				cy + axisX.y * lx + axisY.y * ly + axisZ.y * lz,
+				cz + axisX.z * lx + axisY.z * ly + axisZ.z * lz
+			};
 		}
 
 		public OptionalDouble rayIntersect(
@@ -283,17 +306,19 @@ public final class VehicleCollisionHelper {
 		float hz = he[2] * invU;
 		float hullBaseTop = 2.0f * hy + 0.15f;
 
-		List<WorldObb> obbs = new ArrayList<>(5);
+		List<WorldObb> obbs = new ArrayList<>(6);
 
-		// 3-zone stepped hull profile so a player can jump onto the lower front glacis (~1.18m),
-		// step smoothly onto mid-hull/skirts (~1.45m) ahead of the turret cheeks, then rear deck / turret roof.
+		// Lower stepped fender/track ledge (~0.95 m) around front/sides/rear so survival players
+		// can single-jump (1.25 m) onto the hull from flat ground and step smoothly onto glacis/mid-hull.
 		float zFrontSplit = -0.60f * hz;
 		float zRearSplit = 0.53f * hz;
 
 		float frontTop = Math.min(1.18f, hullBaseTop);
 		float midTop = Math.min(1.45f, hullBaseTop);
 		float rearTop = Math.max(1.68f, hullBaseTop);
+		float fenderLedgeTop = Math.min(0.95f, frontTop - 0.10f);
 
+		obbs.add(hullBoxZRange(pose, hx + 0.24f, 0.10f, fenderLedgeTop, -(hz + 0.24f), hz + 0.24f));
 		obbs.add(hullBoxZRange(pose, hx, 0.10f, frontTop, -hz, zFrontSplit));
 		obbs.add(hullBoxZRange(pose, hx, 0.10f, midTop, zFrontSplit - 0.05f, zRearSplit + 0.05f));
 		obbs.add(hullBoxZRange(pose, hx, 0.10f, rearTop, zRearSplit, hz));
@@ -414,8 +439,126 @@ public final class VehicleCollisionHelper {
 	}
 
 	/**
-	 * Tests whether an unseated player's crosshair ray hits a vehicle's inflated OBB ({@code +0.5 m})
-	 * while standing within {@code maxSurfaceDistM} ({@code <= 3.5 m}) of the hull/turret OBB surface.
+	 * Casts center + 8 corner rays of a {@code +-boxMarginM} padded box from the orbit pivot along
+	 * {@code (backDirX, backDirY, backDirZ)} and returns the minimum safe spring-arm distance after
+	 * subtracting {@code pullbackM}. Measuring each hit from its own shifted ray origin avoids the
+	 * vanilla {@code Camera.getMaxZoom} diagonal overestimate that clips into walls at oblique pitch.
+	 */
+	public static float computeSafeSpringArmDistance(
+		double pivotX, double pivotY, double pivotZ,
+		double backDirX, double backDirY, double backDirZ,
+		float desiredDistM,
+		float boxMarginM,
+		float pullbackM,
+		RayHitDistance rayCaster
+	) {
+		if (!Float.isFinite(desiredDistM) || desiredDistM <= 0.0f || rayCaster == null) {
+			return Math.max(0.0f, Float.isFinite(desiredDistM) ? desiredDistM : 0.0f);
+		}
+		double dirLenSq = backDirX * backDirX + backDirY * backDirY + backDirZ * backDirZ;
+		if (!Double.isFinite(dirLenSq) || dirLenSq < 1e-8) {
+			return desiredDistM;
+		}
+		double invLen = 1.0 / Math.sqrt(dirLenSq);
+		double dx = backDirX * invLen;
+		double dy = backDirY * invLen;
+		double dz = backDirZ * invLen;
+
+		double margin = Math.max(0.0, boxMarginM);
+		double pull = Math.max(0.0, pullbackM);
+		double castDist = desiredDistM + pull;
+		double minSafe = desiredDistM;
+
+		// Index -1 = center ray; indices 0..7 = 8 corners of padded box.
+		for (int i = -1; i < 8; i++) {
+			double ox = i < 0 ? 0.0 : (((i & 1) == 0 ? -1.0 : 1.0) * margin);
+			double oy = i < 0 ? 0.0 : ((((i >> 1) & 1) == 0 ? -1.0 : 1.0) * margin);
+			double oz = i < 0 ? 0.0 : ((((i >> 2) & 1) == 0 ? -1.0 : 1.0) * margin);
+			double sx = pivotX + ox;
+			double sy = pivotY + oy;
+			double sz = pivotZ + oz;
+			double ex = sx + dx * castDist;
+			double ey = sy + dy * castDist;
+			double ez = sz + dz * castDist;
+			double hitDist = rayCaster.cast(sx, sy, sz, ex, ey, ez);
+			if (Double.isFinite(hitDist) && hitDist >= 0.0) {
+				double safe = Math.max(0.0, hitDist - pull);
+				if (safe < minSafe) {
+					minSafe = safe;
+				}
+			}
+		}
+		return (float) Math.clamp(minSafe, 0.0, desiredDistM);
+	}
+
+	/**
+	 * Tests whether the world segment from {@code (x0,y0,z0)} to {@code (x1,y1,z1)} is blocked by
+	 * any live or wrecked vehicle's solid hull or turret OBB (used to occlude remote player nametags).
+	 */
+	public static boolean isSegmentOccludedByVehicle(
+		double x0, double y0, double z0,
+		double x1, double y1, double z1,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		long frameTimeNs
+	) {
+		double dx = x1 - x0;
+		double dy = y1 - y0;
+		double dz = z1 - z0;
+		double distSq = dx * dx + dy * dy + dz * dz;
+		if (!Double.isFinite(distSq) || distSq < 0.0625) {
+			return false;
+		}
+		double dist = Math.sqrt(distSq);
+		double ux = dx / dist;
+		double uy = dy / dist;
+		double uz = dz / dist;
+		double maxT = dist - 0.10;
+		if (maxT <= 0.15) {
+			return false;
+		}
+
+		for (VehicleClientEntity veh : worldState.vehicles()) {
+			double[] vp = veh.currState().pos();
+			// Point-to-segment broadphase reject (vehicles fit inside 8m sphere).
+			double px = vp[0] - x0;
+			double py = vp[1] + 1.4 - y0;
+			double pz = vp[2] - z0;
+			double proj = Math.clamp(px * ux + py * uy + pz * uz, 0.0, dist);
+			double cx = px - ux * proj;
+			double cy = py - uy * proj;
+			double cz = pz - uz * proj;
+			if (cx * cx + cy * cy + cz * cz > 64.0) {
+				continue;
+			}
+			VehicleAssets va;
+			try {
+				va = assets.get(veh.specId());
+			} catch (RuntimeException ex) {
+				continue;
+			}
+			InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(veh, va, frameTimeNs);
+			WorldObb hullObb = buildChassisHullObb(pose, va.spec());
+			OptionalDouble hitHull = hullObb.rayIntersect(x0, y0, z0, ux, uy, uz, 0.0f, maxT);
+			if (hitHull.isPresent() && hitHull.getAsDouble() > 0.15) {
+				return true;
+			}
+			Optional<WorldObb> turretObb = buildTurretEnvelopeObb(pose, va.spec(), veh.isTurretDetached());
+			if (turretObb.isPresent()) {
+				OptionalDouble hitTurret = turretObb.get().rayIntersect(x0, y0, z0, ux, uy, uz, 0.0f, maxT);
+				if (hitTurret.isPresent() && hitTurret.getAsDouble() > 0.15) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Tests whether an unseated player's crosshair ray targets a vehicle within {@code maxSurfaceDistM}
+	 * ({@code <= 3.5 m}) of the hull/turret OBB surface. Requires either a strict forward ray hit on
+	 * the uninflated hull/turret OBB OR a forward look dot-product {@code >= 0.45} toward the nearest
+	 * hull/turret point (never allows blind back-turned proximity boarding).
 	 */
 	public static OptionalDouble rayIntersectVehicleObb(
 		double eyeX, double eyeY, double eyeZ,
@@ -441,24 +584,61 @@ public final class VehicleCollisionHelper {
 		WorldObb hullObb = buildBoardingHullObb(pose, va.spec());
 		Optional<WorldObb> turretObb = buildTurretEnvelopeObb(pose, va.spec(), vehicle.isTurretDetached());
 
-		double surfDist = hullObb.surfaceDistance(eyeX, eyeY, eyeZ);
-		if (turretObb.isPresent()) {
-			surfDist = Math.min(surfDist, turretObb.get().surfaceDistance(eyeX, eyeY, eyeZ));
-		}
+		double hullDist = hullObb.surfaceDistance(eyeX, eyeY, eyeZ);
+		double turretDist = turretObb.isPresent()
+			? turretObb.get().surfaceDistance(eyeX, eyeY, eyeZ)
+			: Double.POSITIVE_INFINITY;
+		double surfDist = Math.min(hullDist, turretDist);
 		if (surfDist > maxSurfaceDistM) {
 			return OptionalDouble.empty();
 		}
 
 		double maxRay = maxSurfaceDistM + 1.5;
+
+		// 1. Direct forward crosshair intersection with uninflated hull or turret OBB.
+		if (surfDist > 1e-4) {
+			OptionalDouble strictHull = hullObb.rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, 0.0f, maxRay);
+			OptionalDouble strictTurret = turretObb.isPresent()
+				? turretObb.get().rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, 0.0f, maxRay)
+				: OptionalDouble.empty();
+			if (strictHull.isPresent() && strictTurret.isPresent()) {
+				return OptionalDouble.of(Math.min(strictHull.getAsDouble(), strictTurret.getAsDouble()));
+			}
+			if (strictHull.isPresent()) {
+				return strictHull;
+			}
+			if (strictTurret.isPresent()) {
+				return strictTurret;
+			}
+		}
+
+		// 2. Inflated grace hit / close-range facing check: strictly requires forward look dot >= 0.45.
+		WorldObb nearestObb = turretDist < hullDist ? turretObb.get() : hullObb;
+		double[] targetPt = surfDist > 1e-4
+			? nearestObb.closestPoint(eyeX, eyeY, eyeZ)
+			: new double[] {nearestObb.cx(), nearestObb.cy(), nearestObb.cz()};
+		double toX = targetPt[0] - eyeX;
+		double toY = targetPt[1] - eyeY;
+		double toZ = targetPt[2] - eyeZ;
+		double toLenSq = toX * toX + toY * toY + toZ * toZ;
+		double forwardDot = toLenSq > 1e-8
+			? (ux * toX + uy * toY + uz * toZ) / Math.sqrt(toLenSq)
+			: -1.0;
+		if (forwardDot < ENTER_MIN_FORWARD_DOT) {
+			return OptionalDouble.empty();
+		}
+
 		OptionalDouble hitHull = hullObb.rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, ENTER_OBB_INFLATE_M, maxRay);
 		OptionalDouble hitTurret = turretObb.isPresent()
 			? turretObb.get().rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, ENTER_OBB_INFLATE_M, maxRay)
 			: OptionalDouble.empty();
-
-		if (hitHull.isPresent() && hitTurret.isPresent()) {
-			return OptionalDouble.of(Math.min(hitHull.getAsDouble(), hitTurret.getAsDouble()));
+		OptionalDouble hit = (hitHull.isPresent() && hitTurret.isPresent())
+			? OptionalDouble.of(Math.min(hitHull.getAsDouble(), hitTurret.getAsDouble()))
+			: (hitHull.isPresent() ? hitHull : hitTurret);
+		if (hit.isEmpty()) {
+			return OptionalDouble.empty();
 		}
-		return hitHull.isPresent() ? hitHull : hitTurret;
+		return OptionalDouble.of(Math.max(hit.getAsDouble(), surfDist));
 	}
 
 	/**
@@ -639,7 +819,9 @@ public final class VehicleCollisionHelper {
 				);
 				double stepDx = stepPos[0] - curCx;
 				double stepDz = stepPos[1] - curCz;
-				if (stepDx * stepDx + stepDz * stepDz > dx * dx + dz * dz + 1e-5) {
+				double flatProgress = dx * mx + dz * mz;
+				double stepProgress = stepDx * mx + stepDz * mz;
+				if (stepProgress > flatProgress + 1e-5) {
 					dx = stepDx;
 					dy = bestStepTop - minY;
 					dz = stepDz;

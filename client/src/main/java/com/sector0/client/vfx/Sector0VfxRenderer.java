@@ -89,16 +89,20 @@ public final class Sector0VfxRenderer {
 		{{0, 0, 0}, {0, 0, 1}, {0, 1, 1}, {0, 1, 0}}, // West (-X)
 		{{1, 0, 0}, {1, 1, 0}, {1, 1, 1}, {1, 0, 1}}  // East (+X)
 	};
-	// {ox, oy, oz, sizeScale, swirlSpeed} relative to cloud radius.
+	// {ox, oy, oz, sizeScale, swirlSpeed, thermalShade01} relative to cloud radius (12 staggered puffs).
 	private static final float[][] SMOKE_BILLBOARD_OFFSETS = {
-		{ 0.00f,  0.05f,  0.00f, 1.32f,  0.14f},
-		{ 0.44f,  0.16f,  0.24f, 1.08f, -0.18f},
-		{-0.42f,  0.22f, -0.26f, 1.05f,  0.21f},
-		{ 0.22f, -0.12f, -0.44f, 1.02f, -0.15f},
-		{-0.26f, -0.10f,  0.42f, 1.04f,  0.16f},
-		{ 0.04f,  0.42f, -0.14f, 0.96f, -0.22f},
-		{-0.34f,  0.06f,  0.26f, 0.94f,  0.19f},
-		{ 0.36f,  0.28f, -0.22f, 0.92f, -0.17f}
+		{ 0.00f,  0.04f,  0.00f, 1.24f,  0.14f, 1.00f},
+		{ 0.10f,  0.12f, -0.08f, 1.18f, -0.12f, 0.98f},
+		{ 0.46f,  0.18f,  0.22f, 1.06f, -0.18f, 0.93f},
+		{-0.44f,  0.24f, -0.24f, 1.04f,  0.21f, 0.92f},
+		{ 0.24f, -0.12f, -0.46f, 1.00f, -0.15f, 0.89f},
+		{-0.28f, -0.10f,  0.44f, 1.02f,  0.16f, 0.90f},
+		{ 0.06f,  0.46f, -0.12f, 0.94f, -0.22f, 0.95f},
+		{-0.36f,  0.08f,  0.28f, 0.92f,  0.19f, 0.88f},
+		{ 0.38f,  0.32f, -0.24f, 0.90f, -0.17f, 0.91f},
+		{-0.18f,  0.40f,  0.30f, 0.86f,  0.24f, 0.87f},
+		{ 0.50f, -0.04f, -0.16f, 0.82f, -0.20f, 0.84f},
+		{-0.50f,  0.02f, -0.06f, 0.84f,  0.17f, 0.85f}
 	};
 
 	public record CasingQuad(
@@ -265,7 +269,7 @@ public final class Sector0VfxRenderer {
 		}
 
 		if (!smokeClouds.isEmpty()) {
-			submitSmokeClouds(poseStack, collector, translucentOrder, smokeClouds, cam, flirActive, level);
+			submitSmokeClouds(poseStack, translucentOrder, smokeClouds, cam, flirActive, level);
 		}
 
 		if (hasAdditiveBlast) {
@@ -486,37 +490,19 @@ public final class Sector0VfxRenderer {
 
 	private void submitSmokeClouds(
 		PoseStack poseStack,
-		SubmitNodeCollector collector,
 		OrderedSubmitNodeCollector translucentOrder,
 		List<ActiveSmokeCloud> clouds,
 		Vec3 cam,
 		boolean flirActive,
 		ClientLevel level
 	) {
-		boolean anyOpaqueThermal = false;
-		boolean anyTranslucent = false;
-		for (ActiveSmokeCloud cloud : clouds) {
-			if (flirActive && cloud.blocksThermal()) {
-				anyOpaqueThermal = true;
-			} else {
-				anyTranslucent = true;
-			}
-		}
-
-		if (anyOpaqueThermal) {
-			collector.submitCustomGeometry(
-				poseStack,
-				RenderTypes.entityCutoutCull(atlas.smokePuffTextureId()),
-				(pose, vc) -> emitSmokeBillboards(pose, vc, clouds, cam, true, true, level)
-			);
-		}
-		if (anyTranslucent) {
-			translucentOrder.submitCustomGeometry(
-				poseStack,
-				translucentNoDepthWriteQuads(atlas.smokePuffTextureId()),
-				(pose, vc) -> emitSmokeBillboards(pose, vc, clouds, cam, flirActive, false, level)
-			);
-		}
+		// Always render smoke through translucent feathered billowing clusters (never hard cutout discs);
+		// in FLIR, 12 overlapping dense thermal puffs reach >99% core opacity while keeping wispy IR edges.
+		translucentOrder.submitCustomGeometry(
+			poseStack,
+			translucentNoDepthWriteQuads(atlas.smokePuffTextureId()),
+			(pose, vc) -> emitSmokeBillboards(pose, vc, clouds, cam, flirActive, level)
+		);
 	}
 
 	static RenderPipeline translucentNoDepthWritePipeline(OitStage oitStage) {
@@ -560,15 +546,11 @@ public final class Sector0VfxRenderer {
 		List<ActiveSmokeCloud> clouds,
 		Vec3 cam,
 		boolean flirActive,
-		boolean opaqueThermalOnly,
 		ClientLevel level
 	) {
 		List<SmokeBillboard> sprites = new ArrayList<>(clouds.size() * SMOKE_BILLBOARD_OFFSETS.length);
 		for (ActiveSmokeCloud cloud : clouds) {
-			boolean thermalOpaque = flirActive && cloud.blocksThermal();
-			if (thermalOpaque != opaqueThermalOnly) {
-				continue;
-			}
+			boolean thermalBlocking = flirActive && cloud.blocksThermal();
 			float duration = Math.max(cloud.durationS(), 0.1f);
 			float age = cloud.ageSeconds();
 			float growth = Math.clamp(0.32f + age * 0.92f, 0.32f, 1.05f);
@@ -577,9 +559,9 @@ public final class Sector0VfxRenderer {
 
 			double[] center = cloud.center();
 			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, center[0], center[1], center[2]);
-			int alpha = thermalOpaque ? 0xFF : Math.clamp(Math.round(fade * 224.0f), 14, 224);
-			int rgb = thermalOpaque ? 0xECEFF2 : (flirActive ? 0xC4C9CE : 0xD2D6DA);
-			int color = (alpha << 24) | rgb;
+			int baseAlpha = thermalBlocking
+				? Math.clamp(Math.round(fade * 242.0f), 16, 242)
+				: Math.clamp(Math.round(fade * 212.0f), 14, 212);
 
 			float cloudSeedYaw = ((cloud.cloudId() * 37) & 31) * 0.196f;
 			float cosY = (float) Math.cos(cloudSeedYaw);
@@ -593,9 +575,26 @@ public final class Sector0VfxRenderer {
 				float lx = (float) (center[0] - cam.x) + ox;
 				float ly = (float) (center[1] - cam.y) + oy;
 				float lz = (float) (center[2] - cam.z) + oz;
-				float halfSize = radius * lobe[3] * 0.78f;
+				float halfSize = radius * lobe[3] * 0.80f;
 				float swirl = cloudSeedYaw + i * 0.95f + age * lobe[4];
 				double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+
+				int rgb;
+				int puffAlpha = baseAlpha;
+				if (thermalBlocking) {
+					// Rich warm-grey to hot-white thermal shading (0xCE..0xF0) across inner vs outer lobes.
+					int lum = Math.clamp(Math.round(0xCE + (0xF0 - 0xCE) * lobe[5]), 0xCC, 0xF2);
+					rgb = (lum << 16) | (lum << 8) | Math.min(255, lum + 2);
+					if (i >= 8) {
+						puffAlpha = Math.clamp(Math.round(baseAlpha * 0.82f), 12, 242);
+					}
+				} else if (flirActive) {
+					int lum = Math.clamp(Math.round(0xA4 + 0x1E * lobe[5]), 0x9C, 0xC6);
+					rgb = (lum << 16) | (lum << 8) | Math.min(255, lum + 4);
+				} else {
+					rgb = shadeRgb(0xFFD2D6DA, 0.92f + 0.08f * lobe[5]) & 0x00FFFFFF;
+				}
+				int color = (puffAlpha << 24) | rgb;
 				sprites.add(new SmokeBillboard(lx, ly, lz, halfSize, swirl, color, light, distSq));
 			}
 		}
@@ -671,8 +670,8 @@ public final class Sector0VfxRenderer {
 		if (t >= 1.0f) {
 			return;
 		}
-		float intensity = Math.clamp((1.0f - t) * (1.0f - t * 0.35f), 0.0f, 1.0f);
-		float scale = 0.72f + 0.42f * (float) Math.sin(t * Math.PI * 0.65);
+		float intensity = Math.clamp(1.0f - t * 0.78f, 0.0f, 1.0f);
+		float scale = 0.80f + 0.38f * (float) Math.sin(t * Math.PI * 0.65);
 
 		float ox = (float) (f.x() - cam.x);
 		float oy = (float) (f.y() - cam.y);

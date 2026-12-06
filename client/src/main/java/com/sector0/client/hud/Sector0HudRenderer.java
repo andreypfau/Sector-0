@@ -412,7 +412,7 @@ public final class Sector0HudRenderer {
 		float fovDeg = Math.clamp(cam.getFov(), 1.0f, 170.0f);
 
 		if (optics.isFlirActive()) {
-			renderFlirSmokeOcclusion(gfx, worldState, cam, viewProj, fovDeg, screenW, screenH);
+			renderFlirInsideSmokeVeil(gfx, worldState, cam, screenW, screenH);
 		}
 
 		if (optics.firstPersonOptics()) {
@@ -446,54 +446,39 @@ public final class Sector0HudRenderer {
 		}
 	}
 
-	private static void renderFlirSmokeOcclusion(
+	private static void renderFlirInsideSmokeVeil(
 		GuiGraphicsExtractor gfx,
 		ClientWorldState worldState,
 		Camera cam,
-		Matrix4f viewProj,
-		float fovDeg,
 		int screenW,
 		int screenH
 	) {
+		// External FLIR smoke clouds are rendered in 3D as translucent multi-puff billowing clusters
+		// by Sector0VfxRenderer; apply only a smooth full-screen haze when the camera is inside a cloud core.
 		List<ActiveSmokeCloud> clouds = worldState.smokeClouds();
 		if (clouds.isEmpty()) {
 			return;
 		}
 		Vec3 camPos = cam.position();
-		double focalY = (screenH * 0.5) / Math.tan(Math.toRadians(fovDeg * 0.5f));
-
+		float maxVeil = 0.0f;
 		for (ActiveSmokeCloud cloud : clouds) {
 			if (!cloud.blocksThermal() || cloud.remainingS() <= 0.0f) {
 				continue;
 			}
 			double[] c = cloud.center();
-			Vector3f rel = new Vector3f(
-				(float) (c[0] - camPos.x),
-				(float) (c[1] - camPos.y),
-				(float) (c[2] - camPos.z)
-			);
-			float dist = rel.length();
-			float fade = Math.clamp(cloud.remainingS(), 0.0f, 1.0f);
-			int coreColor = withAlpha(0xFFE8EDF1, fade);
-			int rimColor = withAlpha(0xFFD0D8DE, fade * 0.85f);
-
-			if (dist <= cloud.radiusM() * 1.15f) {
-				gfx.fill(0, 0, screenW, screenH, coreColor);
-				continue;
+			double dx = c[0] - camPos.x;
+			double dy = c[1] - camPos.y;
+			double dz = c[2] - camPos.z;
+			double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+			double coreR = Math.max(cloud.radiusM(), 0.5f) * 0.80;
+			if (dist < coreR) {
+				float fade = Math.clamp(cloud.remainingS() / Math.max(cloud.durationS() * 0.25f, 0.2f), 0.0f, 1.0f);
+				float depth = (float) Math.clamp(1.0 - (dist / coreR), 0.0, 1.0);
+				maxVeil = Math.max(maxVeil, fade * (0.45f + 0.50f * depth));
 			}
-			var projected = BallisticReticleMath.projectWorldToScreen(rel, viewProj, screenW, screenH);
-			if (projected.isEmpty()) {
-				continue;
-			}
-			int cx = Math.round(projected.get()[0]);
-			int cy = Math.round(projected.get()[1]);
-			int radiusPx = Math.round((float) ((cloud.radiusM() / Math.max(dist, 0.25f)) * focalY));
-			if (radiusPx < 2
-				|| (long) cx + radiusPx < 0 || (long) cx - radiusPx > screenW
-				|| (long) cy + radiusPx < 0 || (long) cy - radiusPx > screenH) {
-				continue;
-			}
-			drawFilledDisc(gfx, cx, cy, radiusPx, screenW, screenH, coreColor, rimColor);
+		}
+		if (maxVeil > 0.01f) {
+			gfx.fill(0, 0, screenW, screenH, withAlpha(0xFFE0E5EA, maxVeil));
 		}
 	}
 
@@ -501,9 +486,10 @@ public final class Sector0HudRenderer {
 		String sensor = optics.isFlirActive() ? "FLIR" : (optics.isNvgActive() ? "NVG" : "DAY");
 		String opticPrefix = "";
 		if (optic != null) {
-			if ("commander_citv".equals(optic.id())) {
+			OpticsState.FirstPersonOpticRole role = OpticsState.classifyOpticRole(optic.id());
+			if (role == OpticsState.FirstPersonOpticRole.COMMANDER) {
 				opticPrefix = "CITV ";
-			} else if ("rcws_crows_sight".equals(optic.id())) {
+			} else if (role == OpticsState.FirstPersonOpticRole.RCWS) {
 				opticPrefix = "RCWS ";
 			}
 		}
@@ -586,9 +572,6 @@ public final class Sector0HudRenderer {
 			gfx.fill(cx - 1, ly - 1, cx + 2, ly + 2, lrfColor);
 			gfx.text(font, String.format(Locale.ROOT, "%.0fm", lrfDist), cx + 15, ly - 4, lrfColor);
 		}
-
-		// Hull-vs-turret orientation mini indicator inside lower-left quadrant of sight
-		drawScopeHullOrientation(gfx, cx - 54, Math.min(cy + 36, screenH - 50), curr.turretYawRad(), frameColor);
 
 		if (headerRect != null && !headerText.isEmpty()) {
 			recordQaHudRect(headerRect);
@@ -776,7 +759,9 @@ public final class Sector0HudRenderer {
 		gfx.horizontalLine(x0, x0 + barW - 1, y0 + ribbonH, HAIRLINE_MUTED);
 
 		double pxPerDeg = barW / 120.0;
-		gfx.enableScissor(x0 + 2, y0, x0 + barW - 2, y0 + ribbonH + 1);
+		int compassLeft = x0 + 2;
+		int compassRight = x0 + barW - 2;
+		gfx.enableScissor(compassLeft, y0, compassRight, y0 + ribbonH + 1);
 		for (int deg = 0; deg < 360; deg += 15) {
 			double delta = wrapDegrees(deg - lookDeg);
 			if (Math.abs(delta) > 65.0) {
@@ -784,9 +769,16 @@ public final class Sector0HudRenderer {
 			}
 			int tx = cx + (int) Math.round(delta * pxPerDeg);
 			boolean major = (deg % 45) == 0;
-			gfx.verticalLine(tx, y0, y0 + (major ? 3 : 2), major ? TEXT_BRIGHT : TEXT_MUTED);
+			if (tx >= compassLeft + 1 && tx <= compassRight - 1) {
+				gfx.verticalLine(tx, y0, y0 + (major ? 3 : 2), major ? TEXT_BRIGHT : TEXT_MUTED);
+			}
 			if (major) {
-				gfx.centeredText(font, cardinalLabel(deg), tx, y0 + 3, deg == 0 ? COLOR_WARN : TEXT_BRIGHT);
+				String label = cardinalLabel(deg);
+				int labelW = font.width(label);
+				int labelX = tx - labelW / 2;
+				if (fitsInsideCompass(labelX, labelW, compassLeft, compassRight)) {
+					gfx.text(font, label, labelX, y0 + 3, deg == 0 ? COLOR_WARN : TEXT_BRIGHT);
+				}
 			}
 		}
 
@@ -919,46 +911,57 @@ public final class Sector0HudRenderer {
 		int h = rect.h();
 		int rightEdge = rect.x() + rect.w();
 
-		// Ammo slot pills: [1] APFSDS, [2] HEAT, [3] HE
-		for (int i = 0; i < slotCount; i++) {
-			boolean active = i == selectedSlot || slotCount == 1;
-			String shortTag = compactAmmoTag(ammoIds.get(i));
-			String top = (i + 1) + " " + shortTag;
-			int ammoSlotW = Math.clamp(font.width(top) + 6, 30, 52);
-			if (x + ammoSlotW > rightEdge) {
-				break;
+		boolean isRcws = activeWeapon != null && activeWeapon.role() == WeaponRole.RCWS_MG;
+		if (isRcws) {
+			String top = compactRcwsLabel(activeWeapon);
+			int slotW = Math.clamp(font.width(top) + 8, 46, 66);
+			if (x + slotW <= rightEdge) {
+				gfx.fill(x, y, x + slotW, y + h, PILL_ACTIVE_BG);
+				gfx.horizontalLine(x, x + slotW - 1, y, COLOR_CYAN);
+				gfx.fill(x, y + h - 2, x + slotW, y + h, COLOR_READY);
+				gfx.text(font, top, x + 4, y + 3, TEXT_BRIGHT);
+				gfx.text(font, formatWeaponSlotCount(WeaponRole.RCWS_MG, true, false, totalAmmo), x + 4, y + 13, COLOR_READY);
+				x += slotW + 2;
 			}
-			int pillBg = active ? PILL_ACTIVE_BG : PILL_BG;
-			gfx.fill(x, y, x + ammoSlotW, y + h, pillBg);
-
-			if (active) {
-				int accent = breechDmg ? COLOR_ALERT : (reload >= 0.999f ? TEXT_BRIGHT : COLOR_WARN);
-				gfx.horizontalLine(x, x + ammoSlotW - 1, y, accent);
-				int fillW = Math.round(ammoSlotW * (breechDmg ? 1.0f : reload));
-				int barCol = reloadArcColor(reload, breechDmg, curr.crewSwapTimerS().isPresent());
-				if (fillW > 0) {
-					gfx.fill(x, y + h - 2, x + fillW, y + h, barCol);
+		} else {
+			// Ammo slot pills: [1] APFSDS, [2] HEAT, [3] HE
+			for (int i = 0; i < slotCount; i++) {
+				boolean active = i == selectedSlot || slotCount == 1;
+				String shortTag = compactAmmoTag(ammoIds.get(i));
+				String top = (i + 1) + " " + shortTag;
+				int ammoSlotW = Math.clamp(font.width(top) + 6, 30, 52);
+				if (x + ammoSlotW > rightEdge) {
+					break;
 				}
-			} else {
-				gfx.horizontalLine(x, x + ammoSlotW - 1, y + h - 1, 0x44485864);
-			}
+				int pillBg = active ? PILL_ACTIVE_BG : PILL_BG;
+				gfx.fill(x, y, x + ammoSlotW, y + h, pillBg);
 
-			gfx.text(font, top, x + 3, y + 3, active ? TEXT_BRIGHT : TEXT_MUTED);
+				if (active) {
+					int accent = breechDmg ? COLOR_ALERT : (reload >= 0.999f ? TEXT_BRIGHT : COLOR_WARN);
+					gfx.horizontalLine(x, x + ammoSlotW - 1, y, accent);
+					int fillW = Math.round(ammoSlotW * (breechDmg ? 1.0f : reload));
+					int barCol = reloadArcColor(reload, breechDmg, curr.crewSwapTimerS().isPresent());
+					if (fillW > 0) {
+						gfx.fill(x, y + h - 2, x + fillW, y + h, barCol);
+					}
+				} else {
+					gfx.horizontalLine(x, x + ammoSlotW - 1, y + h - 1, 0x44485864);
+				}
 
-			String countTxt;
-			int countColor;
-			if (breechDmg && active) {
-				countTxt = "DMG";
-				countColor = COLOR_ALERT;
-			} else if (active) {
-				countTxt = Integer.toString(totalAmmo);
-				countColor = totalAmmo == 0 ? COLOR_ALERT : (totalAmmo <= 4 ? COLOR_WARN : TEXT_BRIGHT);
-			} else {
-				countTxt = totalAmmo == 0 ? "0" : "\u00B7";
-				countColor = totalAmmo == 0 ? COLOR_ALERT : TEXT_DIM;
+				gfx.text(font, top, x + 3, y + 3, active ? TEXT_BRIGHT : TEXT_MUTED);
+
+				String countTxt = formatWeaponSlotCount(WeaponRole.MAIN_CANNON, active, breechDmg, totalAmmo);
+				int countColor;
+				if (breechDmg && active) {
+					countColor = COLOR_ALERT;
+				} else if (active) {
+					countColor = totalAmmo == 0 ? COLOR_ALERT : (totalAmmo <= 4 ? COLOR_WARN : TEXT_BRIGHT);
+				} else {
+					countColor = totalAmmo == 0 ? COLOR_ALERT : TEXT_DIM;
+				}
+				gfx.text(font, countTxt, x + 3, y + 13, countColor);
+				x += ammoSlotW + 2;
 			}
-			gfx.text(font, countTxt, x + 3, y + 13, countColor);
-			x += ammoSlotW + 2;
 		}
 
 		// Hairline divider
@@ -1266,42 +1269,6 @@ public final class Sector0HudRenderer {
 		}
 	}
 
-	private static void drawScopeHullOrientation(
-		GuiGraphicsExtractor gfx,
-		int cx,
-		int cy,
-		float turretYawRad,
-		int color
-	) {
-		// Turret points straight UP; hull is rotated by -turretYawRad relative to turret sight.
-		float angle = Float.isFinite(turretYawRad) ? turretYawRad : 0.0f;
-		float cos = (float) Math.cos(angle);
-		float sin = (float) Math.sin(angle);
-		float[][] hullLocal = {
-			{-5.0f, -8.0f}, {5.0f, -8.0f}, {5.0f, 8.0f}, {-5.0f, 8.0f}
-		};
-		float[] sx = new float[4];
-		float[] sy = new float[4];
-		for (int i = 0; i < 4; i++) {
-			float lx = hullLocal[i][0];
-			float ly = hullLocal[i][1];
-			sx[i] = cx + lx * cos - ly * sin;
-			sy[i] = cy + lx * sin + ly * cos;
-		}
-		int hullCol = withAlpha(color, 0.75f);
-		for (int i = 0; i < 4; i++) {
-			int j = (i + 1) & 3;
-			drawLine(gfx, sx[i], sy[i], sx[j], sy[j], hullCol);
-		}
-		// Hull front tick
-		float fX = cx + 0.0f * cos - (-10.0f) * sin;
-		float fY = cy + 0.0f * sin + (-10.0f) * cos;
-		gfx.fill(Math.round(fX) - 1, Math.round(fY) - 1, Math.round(fX) + 2, Math.round(fY) + 2, COLOR_CYAN);
-		// Fixed turret barrel pointer (pointing UP = boresight)
-		gfx.verticalLine(cx, cy - 11, cy, color);
-		gfx.fill(cx - 1, cy - 1, cx + 2, cy + 2, color);
-	}
-
 	private static void drawPixelCurve(GuiGraphicsExtractor gfx, List<int[]> pixels, int color, boolean shadow) {
 		if (shadow) {
 			for (int[] pt : pixels) {
@@ -1318,68 +1285,35 @@ public final class Sector0HudRenderer {
 		gfx.horizontalLine(x0, x1, y, color);
 	}
 
-	private static void drawFilledDisc(
-		GuiGraphicsExtractor gfx,
-		int cx,
-		int cy,
-		int radius,
-		int screenW,
-		int screenH,
-		int coreColor,
-		int rimColor
-	) {
-		if (radius <= 0 || screenW <= 0 || screenH <= 0) {
-			return;
-		}
-		long maxCornerDx = Math.max(Math.abs((long) cx), Math.abs((long) screenW - cx));
-		long maxCornerDy = Math.max(Math.abs((long) cy), Math.abs((long) screenH - cy));
-		long maxCornerDistSq = maxCornerDx * maxCornerDx + maxCornerDy * maxCornerDy;
-		long coreR = Math.round(radius * 0.82f);
-		long coreRSq = coreR * coreR;
-		if (maxCornerDistSq <= coreRSq) {
-			gfx.fill(0, 0, screenW, screenH, coreColor);
-			return;
-		}
+	static boolean fitsInsideCompass(int labelX, int labelW, int compassLeft, int compassRight) {
+		return labelX >= compassLeft + 3 && labelX + labelW <= compassRight - 3;
+	}
 
-		int step = Math.max(1, radius / 32);
-		long rSq = (long) radius * radius;
-		long minDy = Math.max(-(long) radius, -(long) cy);
-		long maxDy = Math.min((long) radius, (long) screenH - cy - 1L);
-
-		for (long dy = minDy; dy <= maxDy; dy += step) {
-			int y0 = (int) Math.clamp((long) cy + dy, 0L, (long) screenH);
-			int y1 = (int) Math.clamp((long) cy + dy + step, 0L, (long) screenH);
-			if (y1 <= y0) {
-				continue;
-			}
-			long rem = rSq - dy * dy;
-			if (rem <= 0L) {
-				continue;
-			}
-			long dx = Math.round(Math.sqrt((double) rem));
-			int lx0 = (int) Math.clamp((long) cx - dx, 0L, (long) screenW);
-			int lx1 = (int) Math.clamp((long) cx + dx + 1L, 0L, (long) screenW);
-			if (lx1 <= lx0) {
-				continue;
-			}
-			long coreRem = coreRSq - dy * dy;
-			if (coreRem > 0L) {
-				long cdx = Math.round(Math.sqrt((double) coreRem));
-				int cx0 = (int) Math.clamp((long) cx - cdx, 0L, (long) screenW);
-				int cx1 = (int) Math.clamp((long) cx + cdx + 1L, 0L, (long) screenW);
-				if (lx0 < cx0) {
-					gfx.fill(lx0, y0, cx0, y1, rimColor);
-				}
-				if (cx1 > cx0) {
-					gfx.fill(cx0, y0, cx1, y1, coreColor);
-				}
-				if (lx1 > cx1) {
-					gfx.fill(cx1, y0, lx1, y1, rimColor);
-				}
-			} else {
-				gfx.fill(lx0, y0, lx1, y1, rimColor);
-			}
+	static String compactRcwsLabel(WeaponDef weapon) {
+		if (weapon == null) {
+			return "M2HB 12.7";
 		}
+		String id = weapon.id().toLowerCase(Locale.ROOT);
+		if (id.contains("kord")) {
+			return "KORD 12.7";
+		}
+		if (id.contains("m2") || id.contains("crows")) {
+			return "M2HB 12.7";
+		}
+		return weapon.ammoIds().isEmpty() ? "RCWS" : "RCWS " + compactAmmoTag(weapon.ammoIds().getFirst());
+	}
+
+	static String formatWeaponSlotCount(WeaponRole role, boolean active, boolean breechDamaged, int totalMainAmmo) {
+		if (role == WeaponRole.RCWS_MG) {
+			return "READY";
+		}
+		if (breechDamaged && active) {
+			return "DMG";
+		}
+		if (active) {
+			return Integer.toString(Math.max(0, totalMainAmmo));
+		}
+		return totalMainAmmo <= 0 ? "0" : "---";
 	}
 
 	private static void drawCornerBrackets(

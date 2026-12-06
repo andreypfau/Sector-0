@@ -97,7 +97,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	public void onInitializeClient() {
 		Sector0Network.register(WORLD_STATE);
 		Sector0WorldRenderer.setFlirActiveSupplier(OPTICS_STATE::isFlirActive);
-		Sector0WorldRenderer.setGunnerFirstPersonPredicate(OPTICS_STATE::isLocalGunnerFirstPerson);
+		Sector0WorldRenderer.setFirstPersonOpticRoleResolver(OPTICS_STATE::activeFirstPersonOpticRole);
 		Sector0WorldRenderer.setVfxRenderer(VFX_RENDERER);
 		Sector0WorldRenderer.register(WORLD_STATE, ASSET_REGISTRY);
 		Sector0Keybinds.register(WORLD_STATE, ASSET_REGISTRY, INPUT_CONTROLLER);

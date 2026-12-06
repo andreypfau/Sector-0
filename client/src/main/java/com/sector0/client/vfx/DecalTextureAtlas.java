@@ -107,58 +107,72 @@ public final class DecalTextureAtlas {
 	}
 
 	/**
-	 * Generates a soft-edge multi-octave billowy smoke puff sprite ({@code size x size} ARGB).
-	 * Dense opaque interior supports FLIR cutout occlusion while edges feather smoothly to alpha 0.
+	 * Generates an organic multi-lobe billowy smoke puff sprite ({@code size x size} ARGB)
+	 * with asymmetric cumulus lobes, domain-warped fBM wisps, dense core, and smooth alpha falloff.
 	 */
 	static int[] generateSmokePuffPixels(int size) {
 		int[] out = new int[size * size];
 		float inv = 1.0f / size;
-		// Overlapping cumulus lobes for organic billowy silhouette.
+		// Asymmetric overlapping cumulus lobes extending to varied radii to eliminate concentric-disc edges.
 		float[][] lobes = {
-			{ 0.00f,  0.00f, 0.56f, 1.00f},
-			{-0.22f, -0.14f, 0.42f, 0.88f},
-			{ 0.24f, -0.10f, 0.40f, 0.84f},
-			{-0.16f,  0.22f, 0.42f, 0.85f},
-			{ 0.20f,  0.18f, 0.38f, 0.80f}
+			{ 0.00f,  0.02f, 0.52f, 1.00f},
+			{-0.30f, -0.22f, 0.44f, 0.86f},
+			{ 0.34f, -0.14f, 0.40f, 0.84f},
+			{-0.26f,  0.28f, 0.42f, 0.82f},
+			{ 0.28f,  0.24f, 0.44f, 0.80f},
+			{ 0.04f, -0.38f, 0.36f, 0.78f},
+			{-0.44f,  0.04f, 0.34f, 0.74f},
+			{ 0.42f,  0.08f, 0.32f, 0.72f},
+			{-0.06f,  0.40f, 0.34f, 0.70f}
 		};
 		for (int y = 0; y < size; y++) {
 			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
 			for (int x = 0; x < size; x++) {
 				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
-				float r2 = nx * nx + ny * ny;
-				if (r2 >= 1.0f) {
+				float r = (float) Math.sqrt(nx * nx + ny * ny);
+				if (r >= 0.99f) {
 					continue;
 				}
-				float lobeField = 0.0f;
+				// Domain warp pulls lobe boundaries into swirling turbulent wisps instead of geometric circles.
+				float wx = (valueNoise(nx * 2.8f + 4.3f, ny * 2.8f + 1.9f, 107) - 0.5f) * 0.24f;
+				float wy = (valueNoise(nx * 2.8f + 11.2f, ny * 2.8f + 7.6f, 151) - 0.5f) * 0.24f;
+				float sx = nx + wx;
+				float sy = ny + wy;
+
+				float lobeSum = 0.0f;
+				float lobeMax = 0.0f;
 				for (float[] l : lobes) {
-					float dx = nx - l[0];
-					float dy = ny - l[1];
+					float dx = sx - l[0];
+					float dy = sy - l[1];
 					float d = (float) Math.sqrt(dx * dx + dy * dy) / l[2];
 					if (d < 1.0f) {
-						float w = 1.0f - d * d;
-						lobeField = Math.max(lobeField, w * w * l[3]);
+						float u = 1.0f - d * d;
+						float w = u * u * l[3];
+						lobeSum += w * 0.42f;
+						lobeMax = Math.max(lobeMax, w);
 					}
 				}
-				float n1 = valueNoise(nx * 2.6f + 7.1f, ny * 2.6f + 3.4f, 211);
-				float n2 = valueNoise(nx * 5.8f + 13.7f, ny * 5.8f + 9.2f, 353);
-				float n3 = valueNoise(nx * 11.5f + 2.3f, ny * 11.5f + 19.1f, 509);
-				float fbm = n1 * 0.55f + n2 * 0.30f + n3 * 0.15f;
+				float shape = Math.min(1.0f, lobeMax * 0.78f + lobeSum * 0.48f);
 
-				float radialMask = 1.0f - (float) Math.sqrt(r2);
-				float density = Math.clamp(lobeField * 0.92f + radialMask * 0.58f + (fbm - 0.48f) * 0.45f, 0.0f, 1.0f);
-				// Smooth feathered outer edge; alpha >= 0.65 across core so FLIR cutout blocks solidly.
-				float edgeFade = smoothstep(0.06f, 0.34f, radialMask);
-				float alphaF = Math.clamp(density * edgeFade * 1.32f, 0.0f, 0.96f);
+				float n1 = valueNoise(sx * 3.1f + 7.1f, sy * 3.1f + 3.4f, 211);
+				float n2 = valueNoise(sx * 6.4f + 13.7f, sy * 6.4f + 9.2f, 353);
+				float n3 = valueNoise(sx * 12.0f + 2.3f, sy * 12.0f + 19.1f, 509);
+				float fbm = n1 * 0.52f + n2 * 0.32f + n3 * 0.16f;
+
+				// Broad soft border taper so billowing cloud wisps feather gently without concentric rings.
+				float borderGuard = 1.0f - smoothstep(0.58f, 0.98f, r);
+				float rawDensity = shape * 1.02f + (fbm - 0.50f) * (0.52f * (1.1f - shape * 0.50f));
+				float alphaF = smoothstep(0.08f, 0.90f, rawDensity) * borderGuard * 0.95f;
 				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
 				if (a <= 2) {
 					continue;
 				}
-				// Subtle top-left cumulus self-shading (bright upper puffs, slightly cooler underbelly).
-				float lit = Math.clamp(0.84f - nx * 0.08f - ny * 0.14f + (fbm - 0.5f) * 0.16f, 0.68f, 1.0f);
-				int r = Math.clamp(Math.round(lit * 252.0f), 0, 255);
-				int g = Math.clamp(Math.round(lit * 253.0f), 0, 255);
-				int b = Math.clamp(Math.round(lit * 255.0f), 0, 255);
-				out[y * size + x] = (a << 24) | (r << 16) | (g << 8) | b;
+				// Subtle volumetric cumulus self-shading (bright sunlit crown, slightly shaded crevices).
+				float lit = Math.clamp(0.80f - nx * 0.07f - ny * 0.12f + (fbm - 0.48f) * 0.22f + shape * 0.08f, 0.64f, 1.0f);
+				int rCol = Math.clamp(Math.round(lit * 250.0f), 0, 255);
+				int gCol = Math.clamp(Math.round(lit * 252.0f), 0, 255);
+				int bCol = Math.clamp(Math.round(lit * 255.0f), 0, 255);
+				out[y * size + x] = (a << 24) | (rCol << 16) | (gCol << 8) | bCol;
 			}
 		}
 		return out;

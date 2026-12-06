@@ -120,7 +120,7 @@ public final class VehicleHologramRenderer {
 			VIEW_ROT.transform(hullPt, viewOut);
 			float persp = CAMERA_DIST_M / Math.max(CAMERA_DIST_M - viewOut.z, 3.0f);
 			float sx = width * 0.5f + (viewOut.x - midVx) * scale * persp;
-			float sy = height * 0.5f - (viewOut.y - midVy) * scale * persp;
+			float sy = height * 0.53f - (viewOut.y - midVy) * scale * persp;
 			return new float[] {
 				Math.clamp(sx, 1.0f, Math.max(1.0f, width - 2.0f)),
 				Math.clamp(sy, 1.0f, Math.max(1.0f, height - 2.0f))
@@ -371,25 +371,25 @@ public final class VehicleHologramRenderer {
 		float hy = Math.max(0.5f, Math.abs(halfU[1]) * invU);
 		float hz = Math.max(2.0f, Math.abs(halfU[2]) * invU);
 
-		// Fixed symmetric envelope including 360-deg turret/barrel sweep so hologram never jumps during rotation.
+		// Fixed symmetric envelope including full 360-deg turret/barrel sweep so hologram never clips its backdrop.
 		float barrelReach = hz + 1.2f;
 		for (WeaponDef w : spec.weapons()) {
 			if (w.role() == WeaponRole.MAIN_CANNON) {
 				float mz = Math.abs(w.muzzlePos()[2]) * invU;
-				barrelReach = Math.max(barrelReach, mz * 0.94f);
+				barrelReach = Math.max(barrelReach, mz);
 				break;
 			}
 		}
 
-		float maxR = Math.max(hx + 0.5f, barrelReach * 0.88f);
+		float maxR = Math.max(hx + 0.5f, barrelReach);
 		float minVx = Float.POSITIVE_INFINITY, maxVx = Float.NEGATIVE_INFINITY;
 		float minVy = Float.POSITIVE_INFINITY, maxVy = Float.NEGATIVE_INFINITY;
 		Vector3f tmp = new Vector3f();
 		float[][] envelope = {
 			{-maxR, 0.0f, -barrelReach},
 			{ maxR, 0.0f, -barrelReach},
-			{-maxR, 0.0f,  hz + 0.4f},
-			{ maxR, 0.0f,  hz + 0.4f},
+			{-maxR, 0.0f,  barrelReach * 0.82f},
+			{ maxR, 0.0f,  barrelReach * 0.82f},
 			{-hx,   hy * 2.0f + 1.1f, -hz},
 			{ hx,   hy * 2.0f + 1.1f,  hz}
 		};
@@ -405,8 +405,8 @@ public final class VehicleHologramRenderer {
 		}
 		float spanX = Math.max(maxVx - minVx, 1.0f);
 		float spanY = Math.max(maxVy - minVy, 1.0f);
-		float pad = 4.0f;
-		float scale = Math.min((width - 2.0f * pad) / spanX, (height - 2.0f * pad) / spanY);
+		float pad = 8.0f;
+		float scale = Math.min((width - 2.0f * pad) / spanX, (height - 2.0f * pad) / spanY) * 0.94f;
 		return new FitTransform(0.5f * (minVx + maxVx), 0.5f * (minVy + maxVy), scale, width, height);
 	}
 

@@ -197,7 +197,7 @@ function defaultJavaExecutable() {
 	return process.platform === 'win32' ? 'java.exe' : 'java';
 }
 
-function attachLogSink(child, logPath) {
+function attachLogSink(child, logPath, onLine) {
 	const tail = [];
 	const stream = fs.createWriteStream(logPath, { flags: 'a' });
 	const pushLines = chunk => {
@@ -207,6 +207,9 @@ function attachLogSink(child, logPath) {
 			tail.push(line);
 			if (tail.length > 100) {
 				tail.shift();
+			}
+			if (onLine) {
+				onLine(line);
 			}
 		}
 	};
@@ -549,7 +552,18 @@ export function createSessionManager(defaultSession) {
 		trackedPids.add(pid);
 		let exited = false;
 		let exitCode = null;
-		const logTail = attachLogSink(child, logPath);
+		let worldReadyLogged = false;
+		let scheduleReadyLogged = false;
+		const WORLD_READY_RE = /All dimensions enqueued|Listening|Proving Ground|\bready\b/i;
+		const SCHEDULE_READY_RE = /FixedUpdate schedule built|Listening|Proving Ground/i;
+		const logTail = attachLogSink(child, logPath, line => {
+			if (!worldReadyLogged && WORLD_READY_RE.test(line)) {
+				worldReadyLogged = true;
+			}
+			if (!scheduleReadyLogged && SCHEDULE_READY_RE.test(line)) {
+				scheduleReadyLogged = true;
+			}
+		});
 		child.once('exit', code => {
 			exited = true;
 			exitCode = code;
@@ -570,9 +584,26 @@ export function createSessionManager(defaultSession) {
 		};
 		servers.set(serverId, rec);
 
-		const waitMs = Number.isFinite(args.waitReadyMs) ? Math.max(500, args.waitReadyMs) : 30_000;
+		const waitMs = Number.isFinite(args.waitReadyMs) ? Math.max(500, args.waitReadyMs) : 60_000;
+		const deadline = Date.now() + waitMs;
 		try {
 			await waitForTcpPort(port, waitMs, () => exited);
+			// Wait for Cranelift JIT + worldgen initialization to finish so clients never connect mid-boot.
+			while (!worldReadyLogged && Date.now() < deadline) {
+				if (exited) {
+					throw new Error('Process exited while initializing worldgen/dimensions');
+				}
+				await sleep(150);
+			}
+			if (worldReadyLogged && !scheduleReadyLogged) {
+				const settleUntil = Math.min(deadline, Date.now() + 6500);
+				while (!scheduleReadyLogged && Date.now() < settleUntil) {
+					if (exited) {
+						throw new Error('Process exited while building server tick schedules');
+					}
+					await sleep(150);
+				}
+			}
 		} catch (err) {
 			killProcessTreeSync(pid);
 			trackedPids.delete(pid);
