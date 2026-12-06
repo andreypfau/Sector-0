@@ -708,8 +708,9 @@ fn mobility_modifiers_braking_reverse_and_two_block_wall_collision() {
     }
     assert!(state.vel.length() < 0.1);
 
-    // 4. Broken left track induces yaw drift when driving forward.
+    // 4. Broken left track pins forward travel and pivots hull toward the severed side.
     let yaw_before = state.yaw_rad;
+    let pos_before = state.pos;
     for _ in 0..30 {
         step_chassis(
             &mut state,
@@ -724,7 +725,45 @@ fn mobility_modifiers_braking_reverse_and_two_block_wall_collision() {
             },
         );
     }
-    assert!((state.yaw_rad - yaw_before).abs() > 0.1);
+    assert!(
+        (state.yaw_rad - yaw_before).abs() > 0.25,
+        "broken left track should pivot hull strongly, dyaw={}",
+        state.yaw_rad - yaw_before
+    );
+    assert!(
+        (state.pos - pos_before).xz().length() < 1.8,
+        "single broken track must prevent straight-line driving, moved={}",
+        (state.pos - pos_before).xz().length()
+    );
+
+    // 5. Both tracks broken completely immobilizes the tank (zero forward movement, zero steer pivot).
+    let mut immob = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let steer_fwd = DriveInput {
+        throttle: 1.0,
+        steer: 1.0,
+        brake: false,
+    };
+    for _ in 0..30 {
+        step_chassis(
+            &mut immob,
+            &steer_fwd,
+            &spec,
+            &TestTerrain::flat(64.0),
+            0.05,
+            4,
+            MobilityModifiers {
+                left_track_intact: false,
+                right_track_intact: false,
+                ..Default::default()
+            },
+        );
+    }
+    assert!(
+        immob.pos.xz().length() < 0.15 && immob.yaw_rad.abs() < 0.02,
+        "both tracks broken must completely immobilize tank: pos={:?} yaw={}",
+        immob.pos,
+        immob.yaw_rad
+    );
 }
 
 #[test]

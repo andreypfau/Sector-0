@@ -164,6 +164,19 @@ public final class VehicleClientEntity {
 		return (currState.flags() & Sector0Flags.FLAG_KNOCKED_OUT) != 0;
 	}
 
+	/**
+	 * Returns true when the server has reported {@code left_track} or {@code right_track} destroyed.
+	 */
+	public boolean isTrackDestroyed(boolean rightTrack) {
+		String targetId = rightTrack ? "right_track" : "left_track";
+		for (var m : currState.moduleHealth()) {
+			if (targetId.equals(m.id())) {
+				return m.destroyed() || m.hpRatio() <= 0.0f;
+			}
+		}
+		return false;
+	}
+
 	public float dirtLevel() {
 		return dirtLevel;
 	}

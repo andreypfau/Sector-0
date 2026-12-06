@@ -24,12 +24,12 @@ public final class OpticsState {
 	public static final float THIRD_PERSON_ZOOM_STEP_M = 0.75f;
 	public static final float MAX_GUNNER_LEAD_YAW_DEG = 18.0f;
 	public static final float MAX_GUNNER_LEAD_PITCH_DEG = 12.0f;
-	public static final double BASE_SCOPE_SENSITIVITY_SCALE = 0.34;
-	public static final double SCOPE_ZOOM_SENSITIVITY_EXPONENT = 1.08;
+	public static final double BASE_SCOPE_SENSITIVITY_SCALE = 0.48;
+	public static final double SCOPE_ZOOM_SENSITIVITY_EXPONENT = 0.96;
 
 	/**
-	 * Returns the mouse-delta multiplier inside 1st-person tank optics: already damped at 1x
-	 * (~0.34x) for heavy gunnery precision, scaling smoothly down at 3x (~0.104x) and 10x (~0.028x).
+	 * Returns the mouse-delta multiplier inside 1st-person tank optics: responsive yet damped at 1x
+	 * (~0.48x) for heavy gunnery precision, scaling smoothly down at 3x (~0.167x) and 10x (~0.053x).
 	 */
 	public static double scopeSensitivityMultiplier(float zoomDivisor) {
 		double safeZoom = (Float.isFinite(zoomDivisor) && zoomDivisor > 1.0f) ? zoomDivisor : 1.0;

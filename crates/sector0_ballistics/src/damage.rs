@@ -23,6 +23,7 @@ pub const BLOWOUT_VENT_DURATION_S: f32 = 6.0;
 
 const FIRE_MODULE_DOT_PER_SEC: f32 = 8.0;
 const FIRE_CREW_DOT_PER_SEC: f32 = 4.5;
+const FIRE_AMMO_COOKOFF_PER_SEC: f32 = 18.0;
 const SPALL_MAX_RANGE_M: f32 = 3.5;
 
 /// Runtime damage state for a single internal module or crew hitbox.
@@ -359,6 +360,7 @@ pub struct DamageTickEvents {
     pub fire_dot_applied: f32,
     pub blowout_finished: bool,
     pub knocked_out_now: bool,
+    pub detach_turret: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -597,7 +599,9 @@ pub fn resolve_vehicle_hit(
                     &mut touched_modules,
                 );
                 remaining_pen_0 = interval.remaining_pen_0;
-                if interval.hit_any_module {
+                // Grazing an exterior track between side skirts and main hull armor must NOT mark
+                // the shell as already inside the hull (otherwise main-plate ricochet checks are skipped).
+                if interval.hit_interior_module {
                     entered_interior = true;
                 }
                 if interval.blowout {
@@ -808,12 +812,16 @@ pub fn step_damage_timers(damage: &mut VehicleDamageState, dt: f32) -> DamageTic
 
     if damage.fuel_fire_active {
         let mut total_dot = 0.0_f32;
+        let mut ammo_cooked_off = false;
+        let has_hull_ammo = damage.hull_ammo_count > 0;
         for m in &mut damage.modules {
             if m.destroyed || m.hp <= 0.0 {
                 continue;
             }
             let rate = if m.kind.is_crew() {
                 FIRE_CREW_DOT_PER_SEC
+            } else if m.kind == ModuleKind::AmmoRack && !m.blowout_panel && has_hull_ammo {
+                FIRE_AMMO_COOKOFF_PER_SEC
             } else if !is_track_module(&m.id)
                 && matches!(
                     m.kind,
@@ -833,11 +841,23 @@ pub fn step_damage_timers(damage: &mut VehicleDamageState, dt: f32) -> DamageTic
                 m.hp = (m.hp - dmg).max(0.0);
                 if m.hp <= 0.0 {
                     m.destroyed = true;
+                    if m.kind == ModuleKind::AmmoRack && !m.blowout_panel && has_hull_ammo {
+                        ammo_cooked_off = true;
+                    }
                 }
                 total_dot += dmg;
             }
         }
         events.fire_dot_applied = total_dot;
+        if ammo_cooked_off {
+            let was_detached = damage.turret_detached;
+            damage.hull_ammo_count = 0;
+            damage.bustle_ammo_count = 0;
+            damage.apply_catastrophic_detonation();
+            events.detach_turret = !was_detached && damage.turret_detached;
+            events.knocked_out_now = !was_knocked_out && damage.knocked_out;
+            return events;
+        }
         update_crew_status(damage);
         if !was_knocked_out && damage.knocked_out {
             events.knocked_out_now = true;
@@ -875,6 +895,7 @@ struct IntervalOutcome {
     remaining_pen_0: f32,
     core_travel_m: f32,
     hit_any_module: bool,
+    hit_interior_module: bool,
     blowout: bool,
     vented_blast_doors: Vec<String>,
     catastrophic: bool,
@@ -904,6 +925,7 @@ fn trace_interior_interval(
         remaining_pen_0,
         core_travel_m: span.min(2.0),
         hit_any_module: false,
+        hit_interior_module: false,
         blowout: false,
         vented_blast_doors: Vec::new(),
         catastrophic: false,
@@ -916,6 +938,11 @@ fn trace_interior_interval(
     let sub_origin = ray_origin + dir_d * f64::from(t_start);
     let core_hits = trace_modules_along_ray(spec, bones, sub_origin, dir_f, span);
     out.hit_any_module = !core_hits.is_empty();
+    out.hit_interior_module = core_hits.iter().any(|h| {
+        spec.modules
+            .get(h.module_index)
+            .is_some_and(|m| !is_track_module(&m.id))
+    });
 
     let core_dmg = core_damage_for_shell(shell, remaining_pen_0);
     let mut max_travel = 0.35_f32;

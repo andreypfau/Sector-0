@@ -1286,14 +1286,52 @@ public final class Sector0VfxRenderer {
 		if (frac >= 1.0f) {
 			return;
 		}
-		float alphaScale = Math.clamp(1.0f - frac * frac, 0.0f, 1.0f);
 		float safeCaliber = Float.isFinite(t.caliberMm()) && t.caliberMm() > 0.0f ? t.caliberMm() : 12.7f;
-		float coreHw = Math.clamp(safeCaliber * 0.00032f, 0.016f, 0.048f);
-		float haloHw = Math.clamp(safeCaliber * 0.00085f, 0.045f, 0.135f);
+		boolean cannon = safeCaliber >= 40.0f;
+
+		double ox = t.originX() - cam.x;
+		double oy = t.originY() - cam.y;
+		double oz = t.originZ() - cam.z;
+		double dx = t.endX() - t.originX();
+		double dy = t.endY() - t.originY();
+		double dz = t.endZ() - t.originZ();
+		double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (dist < 0.25) {
+			return;
+		}
+
+		// Sweep head rapidly from muzzle -> impact, then pull tail forward so even 40m shots visually fly across space.
+		float headT;
+		float tailT;
+		if (cannon) {
+			headT = Math.clamp(frac / 0.28f, 0.14f, 1.0f);
+			tailT = Math.clamp((frac - 0.16f) / 0.84f, 0.0f, Math.max(0.0f, headT - 0.10f));
+		} else {
+			headT = Math.clamp(frac / 0.42f, 0.12f, 1.0f);
+			float boltFrac = (float) Math.min(0.45, Math.max(2.6, Math.min(6.5, dist * 0.22)) / dist);
+			tailT = Math.clamp(headT - boltFrac, 0.0f, Math.max(0.0f, headT - 0.06f));
+		}
+
+		float alphaScale = Math.clamp(1.0f - frac * frac * 0.92f, 0.0f, 1.0f);
+		float coreHw;
+		float haloHw;
+		if (safeCaliber >= 90.0f) {
+			coreHw = 0.058f;
+			haloHw = 0.185f;
+		} else if (cannon) {
+			coreHw = 0.042f;
+			haloHw = 0.130f;
+		} else if (safeCaliber >= 10.0f) {
+			coreHw = 0.026f;
+			haloHw = 0.082f;
+		} else {
+			coreHw = 0.021f;
+			haloHw = 0.066f;
+		}
 		Sector0WorldRenderer.emitDualLayerTracer(
 			mat, vc,
-			(float) (t.originX() - cam.x), (float) (t.originY() - cam.y), (float) (t.originZ() - cam.z),
-			(float) (t.endX() - cam.x), (float) (t.endY() - cam.y), (float) (t.endZ() - cam.z),
+			(float) (ox + dx * tailT), (float) (oy + dy * tailT), (float) (oz + dz * tailT),
+			(float) (ox + dx * headT), (float) (oy + dy * headT), (float) (oz + dz * headT),
 			coreHw, haloHw, safeCaliber, t.shellId(), alphaScale
 		);
 	}

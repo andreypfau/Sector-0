@@ -234,7 +234,9 @@ public final class Sector0Keybinds {
 		pendingScrollDelta = 0;
 
 		boolean freeLookHeld = freeLook != null && freeLook.isDown();
-		float[] aimWorld = computeAimWorld(client, player, worldState, assets, Sector0ClientMod.opticsState());
+		OpticsState optics = Sector0ClientMod.opticsState();
+		boolean wasBoresight = optics.isBoresightCoupledOptic();
+		float[] aimWorld = computeAimWorld(client, player, worldState, assets, optics);
 		InputSnapshot snapshot = InputSnapshot.builder()
 			.localPlayerEntityId(player.getId())
 			.playerPos(player.getX(), player.getY(), player.getZ())
@@ -267,6 +269,10 @@ public final class Sector0Keybinds {
 			.build();
 
 		controller.tick(snapshot, nowMs);
+
+		if (!wasBoresight && optics.firstPersonOptics()) {
+			snapPlayerLookToBoresight(worldState, assets, optics, player);
+		}
 
 		var exitPosOpt = controller.consumePendingExitPos();
 		if (exitPosOpt.isPresent()) {
@@ -312,6 +318,51 @@ public final class Sector0Keybinds {
 		player.setPos(seatWorld[0], seatWorld[1], seatWorld[2]);
 		player.setDeltaMovement(Vec3.ZERO);
 		player.resetFallDistance();
+	}
+
+	private static void snapPlayerLookToBoresight(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		OpticsState optics,
+		LocalPlayer player
+	) {
+		SeatBinding seat = worldState.localSeat().orElse(null);
+		if (seat == null) {
+			return;
+		}
+		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
+		if (vehicle == null) {
+			return;
+		}
+		VehicleAssets va;
+		try {
+			va = assets.get(vehicle.specId());
+		} catch (RuntimeException ex) {
+			return;
+		}
+		SeatDef seatDef = va.spec().findSeat(seat.seatId()).orElse(null);
+		if (seatDef == null || seatDef.opticId() == null) {
+			return;
+		}
+		var optic = va.spec().findOptic(seatDef.opticId()).orElse(null);
+		if (optic == null) {
+			return;
+		}
+		optics.setActiveSeatContext(seat.vehicleId(), optic.id(), seatDef.role());
+		if (!optics.isBoresightCoupledOptic()) {
+			return;
+		}
+		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(
+			vehicle, va, Sector0WorldRenderer.frameTimeNs()
+		);
+		float[] boreDir = interp.toWorldDirection(optic.parentBone(), new float[] {0.0f, 0.0f, -1.0f});
+		float boreYaw = (float) Math.toDegrees(Math.atan2(-boreDir[0], boreDir[2]));
+		float borePitch = Math.clamp((float) Math.toDegrees(-Math.asin(Math.clamp(boreDir[1], -1.0f, 1.0f))), -89.0f, 89.0f);
+		player.setYRot(boreYaw);
+		player.yRotO = boreYaw;
+		player.setXRot(borePitch);
+		player.xRotO = borePitch;
+		optics.setGunnerLeadDeg(0.0f, 0.0f);
 	}
 
 	private static float[] computeAimWorld(

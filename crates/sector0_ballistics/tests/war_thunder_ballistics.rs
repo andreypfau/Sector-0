@@ -857,3 +857,83 @@ fn abrams_side_survivability_blocks_single_heat_and_avoids_one_shot_spall_cookof
     ));
     assert_eq!(frag_dmg.surviving_crew_count(), 4);
 }
+
+#[test]
+fn front_upper_glacis_ricochets_apfsds_and_unextinguished_fire_cooks_off_hull_ammo() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+
+    // 1) Horizontal front shot hitting the steeply sloped (~80.7 deg) Abrams upper glacis ricochets upward.
+    let mut glacis_dmg = VehicleDamageState::new(&spec);
+    let glacis_hit = resolve_vehicle_hit(
+        &spec,
+        &mut glacis_dmg,
+        &bones,
+        apfsds,
+        DVec3::new(0.0, 1.28, -5.5),
+        DVec3::new(0.0, 0.0, 1.0),
+        apfsds.muzzle_velocity_mps,
+        501,
+    )
+    .expect("front upper glacis shot should hit");
+    assert_eq!(
+        glacis_hit.kind,
+        ImpactKind::Ricochet,
+        "80.7 deg upper glacis should ricochet APFSDS, got {:?}",
+        glacis_hit.kind
+    );
+    let refl = glacis_hit
+        .ricochet_vel
+        .expect("glacis ricochet must return reflected velocity");
+    assert!(
+        refl.y > 100.0 && refl.z > 0.0,
+        "upper glacis ricochet must deflect upward & aft, got {refl:?}"
+    );
+    assert_eq!(glacis_dmg.surviving_crew_count(), 4);
+
+    // 2) Unextinguished fuel fire cooks off hull_ammo into catastrophic turret detachment.
+    let mut burn_dmg = VehicleDamageState::new(&spec);
+    burn_dmg.fuel_fire_active = true;
+    let mut detached_by_fire = false;
+    for _ in 0..300 {
+        let ev = step_damage_timers(&mut burn_dmg, 0.05);
+        if ev.detach_turret {
+            detached_by_fire = true;
+            assert!(ev.knocked_out_now);
+            break;
+        }
+    }
+    assert!(
+        detached_by_fire,
+        "unextinguished fuel fire with live hull_ammo must eventually cook off and detach turret"
+    );
+    assert!(burn_dmg.turret_detached);
+    assert!(burn_dmg.knocked_out);
+    assert_eq!(burn_dmg.hull_ammo_count, 0);
+
+    // 3) Shallow angled shot grazing an outer skirt + exterior track before striking hull_side_right
+    //    at ~81 deg incidence must STILL ricochet off the main hull side instead of bypassing ricochet.
+    let mut track_ricochet_dmg = VehicleDamageState::new(&spec);
+    let theta = 81.5_f64.to_radians();
+    let angled_dir = DVec3::new(-theta.cos(), 0.0, theta.sin()).normalize();
+    let hull_side_pt = DVec3::new(0.9625, 0.72, -1.20);
+    let track_ricochet = resolve_vehicle_hit(
+        &spec,
+        &mut track_ricochet_dmg,
+        &bones,
+        apfsds,
+        hull_side_pt - angled_dir * 4.5,
+        angled_dir,
+        apfsds.muzzle_velocity_mps,
+        502,
+    )
+    .expect("angled skirt+track+hull_side shot should hit");
+    assert_eq!(
+        track_ricochet.kind,
+        ImpactKind::Ricochet,
+        "grazing exterior track must not disable hull_side ricochet at 81.5 deg, got {:?}",
+        track_ricochet.kind
+    );
+    assert_eq!(track_ricochet_dmg.surviving_crew_count(), 4);
+}

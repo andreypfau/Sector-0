@@ -343,11 +343,15 @@ final class VfxPoolsTest {
 		pool.step(0.05f);
 		assertTrue(pool.sparkStreaks().getFirst().vy() < initialSparkVy, "sparks must accelerate downward under gravity");
 
-		// Boosted 120mm muzzle flash stays alive at 0.11s and expires by 0.16s (lifetime=0.13s); instant tracer by 0.16s.
+		// Boosted 120mm muzzle flash stays alive at 0.11s and expires by 0.16s (lifetime=0.13s);
+		// sweeping 120mm instant tracer + vapor wake puffs remain visible at 0.16s and expire by 0.26s.
+		assertTrue(pool.customBillboards().size() >= 3, "120mm impact should leave supersonic vapor wake puffs");
 		pool.step(0.06f);
 		assertEquals(1, pool.muzzleFlashes().size(), "120mm muzzle flash should remain visible at 0.11s");
 		pool.step(0.05f);
 		assertTrue(pool.muzzleFlashes().isEmpty());
+		assertEquals(1, pool.instantTracers().size(), "120mm sweeping instant tracer should stay visible at 0.16s");
+		pool.step(0.10f);
 		assertTrue(pool.instantTracers().isEmpty());
 		for (int i = 0; i < 20; i++) {
 			pool.step(0.05f);

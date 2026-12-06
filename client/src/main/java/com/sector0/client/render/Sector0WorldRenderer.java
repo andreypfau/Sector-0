@@ -280,8 +280,12 @@ public final class Sector0WorldRenderer {
 			Quaternionf chassisRot = interp.chassisRot();
 			Map<String, Matrix4f> hullBones = interp.hullBones();
 
-			List<TrackLinkPose> leftLinks = TrackSplineSolver.solve(va.spec().tracksLeft(), interp.leftOffsets(), interp.leftTrackDist());
-			List<TrackLinkPose> rightLinks = TrackSplineSolver.solve(va.spec().tracksRight(), interp.rightOffsets(), interp.rightTrackDist());
+			List<TrackLinkPose> leftLinks = entity.isTrackDestroyed(false)
+				? TrackSplineSolver.solveBroken(va.spec().tracksLeft(), interp.leftOffsets())
+				: TrackSplineSolver.solve(va.spec().tracksLeft(), interp.leftOffsets(), interp.leftTrackDist());
+			List<TrackLinkPose> rightLinks = entity.isTrackDestroyed(true)
+				? TrackSplineSolver.solveBroken(va.spec().tracksRight(), interp.rightOffsets())
+				: TrackSplineSolver.solve(va.spec().tracksRight(), interp.rightOffsets(), interp.rightTrackDist());
 			int vehicleLight = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleWorldLight(level, vx, vy + 1.0, vz);
 			int vehicleTint = entity.isKnockedOut()
 				? (flirActive ? FLIR_WRECK_TINT : CHARRED_WRECK_TINT)
@@ -783,7 +787,10 @@ public final class Sector0WorldRenderer {
 			return null;
 		}
 
-		float desiredLen = Math.clamp(speed * 0.035f, 1.5f, 12.0f);
+		float safeCaliber = Float.isFinite(caliberMm) && caliberMm > 0.0f ? caliberMm : 12.7f;
+		float desiredLen = safeCaliber >= 40.0f
+			? Math.clamp(speed * 0.035f, 1.5f, 12.0f)
+			: Math.clamp(speed * 0.0085f, 2.2f, 6.8f);
 		float effectiveLen = (float) Math.min(desiredLen, Math.min(traveled, forwardDist));
 		if (effectiveLen < MIN_TRACER_TRAVELED_M) {
 			return null;
@@ -792,9 +799,21 @@ public final class Sector0WorldRenderer {
 		double tailX = tipX - dirX * effectiveLen;
 		double tailY = tipY - dirY * effectiveLen;
 		double tailZ = tipZ - dirZ * effectiveLen;
-		float safeCaliber = Float.isFinite(caliberMm) && caliberMm > 0.0f ? caliberMm : 12.7f;
-		float coreHw = Math.clamp(safeCaliber * 0.00032f, 0.016f, 0.048f);
-		float haloHw = Math.clamp(safeCaliber * 0.00085f, 0.045f, 0.135f);
+		float coreHw;
+		float haloHw;
+		if (safeCaliber >= 90.0f) {
+			coreHw = 0.058f;
+			haloHw = 0.185f;
+		} else if (safeCaliber >= 40.0f) {
+			coreHw = 0.042f;
+			haloHw = 0.130f;
+		} else if (safeCaliber >= 10.0f) {
+			coreHw = 0.026f;
+			haloHw = 0.082f;
+		} else {
+			coreHw = 0.021f;
+			haloHw = 0.066f;
+		}
 		return new TracerSegment(tailX, tailY, tailZ, tipX, tipY, tipZ, effectiveLen, coreHw, haloHw);
 	}
 
@@ -866,32 +885,69 @@ public final class Sector0WorldRenderer {
 			|| lowerId.contains("m830") || lowerId.contains("m908");
 		if (caliberMm >= 90.0f) {
 			if (isHeatOrHe) {
-				coreTip = scaleAlpha(0xFFFFF4CC, clampedAlpha);
-				coreTail = scaleAlpha(0x28FF7A14, clampedAlpha);
-				haloTip = scaleAlpha(0xDCFF6614, clampedAlpha);
+				coreTip = scaleAlpha(0xFFFFF8D8, clampedAlpha);
+				coreTail = scaleAlpha(0x56FF9224, clampedAlpha);
+				haloTip = scaleAlpha(0xEEFF6C18, clampedAlpha);
 				haloTail = 0x00D82408;
 			} else {
 				coreTip = scaleAlpha(0xFFFFFFFF, clampedAlpha);
-				coreTail = scaleAlpha(0x32FFE07A, clampedAlpha);
-				haloTip = scaleAlpha(0xD4FFB838, clampedAlpha);
-				haloTail = 0x00FF6810;
+				coreTail = scaleAlpha(0x62FFE890, clampedAlpha);
+				haloTip = scaleAlpha(0xEEFFC446, clampedAlpha);
+				haloTail = 0x00FF7014;
 			}
 		} else if (caliberMm >= 40.0f) {
-			coreTip = scaleAlpha(0xFFFFF2C8, clampedAlpha);
-			coreTail = scaleAlpha(0x26FF9020, clampedAlpha);
-			haloTip = scaleAlpha(0xD0FF7C18, clampedAlpha);
-			haloTail = 0x00D83008;
+			coreTip = scaleAlpha(0xFFFFF6D6, clampedAlpha);
+			coreTail = scaleAlpha(0x4AFFA430, clampedAlpha);
+			haloTip = scaleAlpha(0xE0FF8C24, clampedAlpha);
+			haloTail = 0x00D83808;
 		} else {
-			coreTip = scaleAlpha(0xFFFFECC0, clampedAlpha);
-			coreTail = scaleAlpha(0x22FF4818, clampedAlpha);
-			haloTip = scaleAlpha(0xDCFF3612, clampedAlpha);
-			haloTail = 0x00B81006;
+			// Crisp glowing white-yellow / warm golden-amber MG tracer bolts for high daylight readability.
+			coreTip = scaleAlpha(0xFFFFFFFF, clampedAlpha);
+			coreTail = scaleAlpha(0x58FFE89C, clampedAlpha);
+			haloTip = scaleAlpha(0xEAFFC94A, clampedAlpha);
+			haloTail = 0x00FF7414;
 		}
 
 		// Layer 1: wider luminous outer bloom halo fading cleanly to 0x00 at tail.
-		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, haloHw, haloHw * 0.42f, haloTip, haloTail);
+		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, haloHw, haloHw * 0.40f, haloTip, haloTail);
 		// Layer 2: blazing hot inner needle core.
-		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, coreHw, coreHw * 0.35f, coreTip, coreTail);
+		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, coreHw, coreHw * 0.34f, coreTip, coreTail);
+		// Layer 3: incandescent projectile head flare bulb so 120mm shells read unmistakably in mid-air flight.
+		if (caliberMm >= 40.0f) {
+			float flareR = haloHw * 1.45f;
+			float flareL = haloHw * 2.1f;
+			int flareCenter = scaleAlpha(0xFFFFFFFF, clampedAlpha);
+			int flareEdge = scaleAlpha(haloTip & 0x00FFFFFF, clampedAlpha * 0.08f);
+			emitFlareDiamond(mat, vc, tipX, tipY, tipZ, dir, right, flareL, flareR, flareCenter, flareEdge);
+			emitFlareDiamond(mat, vc, tipX, tipY, tipZ, dir, up, flareL, flareR, flareCenter, flareEdge);
+		}
+	}
+
+	private static void emitFlareDiamond(
+		Matrix4f mat,
+		VertexConsumer vc,
+		float cx, float cy, float cz,
+		Vector3f along,
+		Vector3f side,
+		float halfLen,
+		float halfRad,
+		int centerColor,
+		int edgeColor
+	) {
+		float fx = cx + along.x * halfLen, fy = cy + along.y * halfLen, fz = cz + along.z * halfLen;
+		float bx = cx - along.x * halfLen, by = cy - along.y * halfLen, bz = cz - along.z * halfLen;
+		float px = cx + side.x * halfRad, py = cy + side.y * halfRad, pz = cz + side.z * halfRad;
+		float nx = cx - side.x * halfRad, ny = cy - side.y * halfRad, nz = cz - side.z * halfRad;
+
+		vc.addVertex(mat, fx, fy, fz).setColor(edgeColor);
+		vc.addVertex(mat, px, py, pz).setColor(centerColor);
+		vc.addVertex(mat, bx, by, bz).setColor(edgeColor);
+		vc.addVertex(mat, nx, ny, nz).setColor(centerColor);
+
+		vc.addVertex(mat, nx, ny, nz).setColor(centerColor);
+		vc.addVertex(mat, bx, by, bz).setColor(edgeColor);
+		vc.addVertex(mat, px, py, pz).setColor(centerColor);
+		vc.addVertex(mat, fx, fy, fz).setColor(edgeColor);
 	}
 
 	private static void emitTaperedTube(

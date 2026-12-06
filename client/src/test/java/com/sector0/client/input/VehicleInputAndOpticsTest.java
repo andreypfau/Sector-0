@@ -808,9 +808,9 @@ class VehicleInputAndOpticsTest {
 		double s3x = OpticsState.scopeSensitivityMultiplier(3.0f);
 		double s10x = OpticsState.scopeSensitivityMultiplier(10.0f);
 
-		assertTrue(s1x > 0.20 && s1x <= 0.40, "1x gunner scope must noticeably damp raw mouse speed, got " + s1x);
-		assertTrue(s3x > 0.06 && s3x < 0.14, "3x scope must slow down further, got " + s3x);
-		assertTrue(s10x > 0.015 && s10x < 0.045, "10x scope must allow fine long-range aiming, got " + s10x);
+		assertTrue(s1x > 0.40 && s1x <= 0.55, "1x gunner scope must noticeably damp raw mouse speed, got " + s1x);
+		assertTrue(s3x > 0.13 && s3x < 0.22, "3x scope must slow down further, got " + s3x);
+		assertTrue(s10x > 0.04 && s10x < 0.08, "10x scope must allow fine long-range aiming, got " + s10x);
 		assertTrue(s1x > s3x && s3x > s10x, "sensitivity must decrease monotonically with magnification");
 
 		// Edge / non-finite values fall back safely to 1x damping without NaN/Inf.

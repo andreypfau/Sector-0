@@ -213,8 +213,9 @@ public abstract class CameraMixin {
 				float rawPitch = this.entity.getXRot();
 				float leadYaw = InterpolationMath.wrapDegrees(rawYaw - boreYaw);
 				float leadPitch = rawPitch - borePitch;
-				if (enteringBoresight && (Math.abs(leadYaw) > OpticsState.MAX_GUNNER_LEAD_YAW_DEG
-					|| Math.abs(leadPitch) > OpticsState.MAX_GUNNER_LEAD_PITCH_DEG)) {
+				// Always align entity look to current boresight on scope entry so 3rd-person camera height
+				// parallax (downward xRot) never pulls the barrel downward on the first scoped ticks.
+				if (enteringBoresight) {
 					float snappedPitch = Math.clamp(borePitch, -89.0f, 89.0f);
 					this.entity.setYRot(boreYaw);
 					this.entity.yRotO = boreYaw;

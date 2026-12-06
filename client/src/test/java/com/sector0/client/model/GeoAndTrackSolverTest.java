@@ -337,6 +337,18 @@ class GeoAndTrackSolverTest {
 				assertTrue(d3 >= minTireClearance, "lower track link cut into drooped wheel 3: d=" + d3 + " link=" + link);
 			}
 		}
+
+		// War Thunder-style broken track must remove the upper return run (exposing bare roadwheels)
+		// and lay an open ground strip with fewer links strictly below roadwheel top height.
+		List<TrackLinkPose> broken = TrackSplineSolver.solveBroken(side, neutral);
+		assertTrue(broken.size() >= 25 && broken.size() < rest.size() * 0.7,
+			"broken track should omit upper return run: broken=" + broken.size() + " intact=" + rest.size());
+		float brokenMaxY = Float.NEGATIVE_INFINITY;
+		for (TrackLinkPose link : broken) {
+			assertTrue(Float.isFinite(link.x()) && Float.isFinite(link.y()) && Float.isFinite(link.z()) && Float.isFinite(link.pitchRad()));
+			brokenMaxY = Math.max(brokenMaxY, link.y());
+		}
+		assertTrue(brokenMaxY < 6.0f, "broken track links must stay dropped on ground (no upper return), maxY=" + brokenMaxY);
 	}
 
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {

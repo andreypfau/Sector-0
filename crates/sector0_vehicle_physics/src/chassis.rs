@@ -290,7 +290,8 @@ pub fn step_chassis(
                 && power_mult > 0.0
                 && speed_mult > 0.0
             {
-                let track_mult = if both_tracks_intact { 1.0 } else { 0.45 };
+                // Single severed track pins that side into the ground: near-zero straight drive, pivots around the dead track.
+                let track_mult = if both_tracks_intact { 1.0 } else { 0.08 };
                 let max_spd = if throttle >= 0.0 { max_fwd } else { max_rev }.max(0.1);
                 if throttle * v_fwd < -0.4 {
                     f_long_kn += throttle * mass * 7.8 * traction_grip;
@@ -326,7 +327,9 @@ pub fn step_chassis(
             }
 
             // Rolling + aerodynamic drag calibrated to let the Abrams cruise near max_fwd.
-            f_long_kn -= v_fwd * mass * 0.042 * traction_grip;
+            // A severed track drags heavily across the ground, arresting forward momentum like War Thunder.
+            let drag_coeff = if both_tracks_intact { 0.042 } else { 1.85 };
+            f_long_kn -= v_fwd * mass * drag_coeff * traction_grip;
         }
 
         // Lateral track grip (prevents lateral sliding on flat ground and sloped turns).

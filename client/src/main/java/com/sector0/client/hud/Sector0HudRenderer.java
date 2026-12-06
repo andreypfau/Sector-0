@@ -1232,19 +1232,24 @@ public final class Sector0HudRenderer {
 		gfx.outline(x0, y0, boxW, totalH, withAlpha(0x78566876, alpha));
 		gfx.horizontalLine(x0 + 1, x0 + boxW - 2, boxY - 1, withAlpha(0x48384A56, alpha));
 
-		// Top War Thunder header: shell tag left + crisp verdict title centered/right
-		String verdict = formatWarThunderVerdict(XRayProjection.verdictLabel(hit, spec));
-		int verdictColor = switch (XRayProjection.verdictLabel(hit, spec)) {
+		// Top War Thunder header: shell tag left + crisp verdict title centered/right without overlap.
+		String shortVerdict = XRayProjection.verdictLabel(hit, spec);
+		String verdict = formatWarThunderVerdict(shortVerdict, hit.targetKnockedOut());
+		int verdictColor = switch (shortVerdict) {
 			case "AMMO RACK", "CREW KO", "TARGET DESTROYED" -> COLOR_ALERT;
 			case "RICOCHET", "NON-PEN", "BLOWOUT" -> COLOR_WARN;
 			default -> hit.impactKind() == ImpactKind.PENETRATION ? COLOR_READY : TEXT_BRIGHT;
 		};
 		String shellHdr = compactAmmoTag(hit.shellId());
+		int shellW = font.width(shellHdr);
+		if (shellW + 6 + font.width(verdict) > boxW - 6) {
+			verdict = shortVerdict;
+		}
 		gfx.text(font, shellHdr, x0 + 4, y0 + 2, withAlpha(TEXT_MUTED, alpha));
 		int vw = font.width(verdict);
-		int vx = Math.max(x0 + font.width(shellHdr) + 8, x0 + (boxW - vw) / 2);
+		int vx = Math.max(x0 + shellW + 6, x0 + (boxW - vw) / 2);
 		if (vx + vw > x0 + boxW - 3) {
-			vx = Math.max(x0 + 4, x0 + boxW - vw - 3);
+			vx = Math.max(x0 + shellW + 4, x0 + boxW - vw - 3);
 		}
 		gfx.text(font, verdict, vx, y0 + 2, withAlpha(verdictColor, alpha));
 
@@ -1529,9 +1534,9 @@ public final class Sector0HudRenderer {
 		};
 	}
 
-	private static String formatWarThunderVerdict(String shortVerdict) {
+	private static String formatWarThunderVerdict(String shortVerdict, boolean targetKnockedOut) {
 		return switch (shortVerdict) {
-			case "CREW KO" -> "CREW KNOCKED OUT";
+			case "CREW KO" -> targetKnockedOut ? "CREW KNOCKED OUT" : "CREW HIT";
 			case "AMMO RACK" -> "AMMO DETONATED";
 			default -> shortVerdict;
 		};

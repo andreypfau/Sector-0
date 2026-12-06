@@ -31,7 +31,8 @@ public final class MuzzleBlastPool {
 	public static final float CANNON_FLASH_LIFETIME_S = 0.13f;
 	public static final float MG_FLASH_LIFETIME_S = 0.055f;
 	public static final float SHOCKWAVE_LIFETIME_S = 0.48f;
-	public static final float INSTANT_TRACER_LIFETIME_S = 0.11f;
+	public static final float INSTANT_TRACER_LIFETIME_S = 0.14f;
+	public static final float CANNON_INSTANT_TRACER_LIFETIME_S = 0.24f;
 	public static final float TRACK_MARK_LIFETIME_S = 30.0f;
 	public static final float TRACK_MARK_FADE_S = 8.0f;
 	public static final float BLOOD_DECAL_LIFETIME_S = 60.0f;
@@ -641,11 +642,36 @@ public final class MuzzleBlastPool {
 			double dz = pos[2] - origin.oz;
 			double distSq = dx * dx + dy * dy + dz * dz;
 			if (distSq >= 0.25 * 0.25) {
+				boolean cannon = origin.caliberMm >= 40.0f;
+				float tracerLife = cannon ? CANNON_INSTANT_TRACER_LIFETIME_S : INSTANT_TRACER_LIFETIME_S;
 				pushBounded(instantTracers, new InstantTracer(
 					origin.ox, origin.oy, origin.oz,
 					pos[0], pos[1], pos[2],
-					origin.caliberMm, origin.shellId, INSTANT_TRACER_LIFETIME_S
+					origin.caliberMm, origin.shellId, tracerLife
 				), MAX_INSTANT_TRACERS);
+
+				// Spawn supersonic smoke/vapor wake puffs along short-range cannon flights so shell path reads vividly.
+				if (cannon) {
+					double dist = Math.sqrt(distSq);
+					int puffs = Math.clamp((int) Math.round(dist / 8.0), 3, 7);
+					for (int i = 1; i <= puffs; i++) {
+						double u = (double) i / (puffs + 1);
+						spawnBillboard(
+							origin.ox + dx * u,
+							origin.oy + dy * u,
+							origin.oz + dz * u,
+							(nextUnitFloat() - 0.5f) * 0.25f,
+							0.18f + nextUnitFloat() * 0.22f,
+							(nextUnitFloat() - 0.5f) * 0.25f,
+							1.5f, 0.08f,
+							0.12f, 0.58f + nextUnitFloat() * 0.20f,
+							(nextUnitFloat() - 0.5f) * 1.4f,
+							0xE6E4DC, 0xB8BABE,
+							0.34f, false, false,
+							0.65f + nextUnitFloat() * 0.35f
+						);
+					}
+				}
 			}
 		}
 
@@ -685,14 +711,27 @@ public final class MuzzleBlastPool {
 		Vector3f tangentB = normal.cross(tangentA, new Vector3f()).normalize();
 
 		int count = switch (kind) {
-			case PENETRATION, BLOWOUT, TURRET_TOSS -> 22;
-			case RICOCHET -> 18;
+			case TURRET_TOSS -> 36;
+			case RICOCHET -> 28;
+			case PENETRATION, BLOWOUT -> 22;
 			case TERRAIN_BLAST -> 16;
 			case NON_PENETRATION -> 12;
 		};
-		float minSpeed = kind == ImpactKind.RICOCHET ? 11.0f : 8.5f;
-		float maxSpeed = kind == ImpactKind.RICOCHET ? 23.0f : 19.5f;
-		float coneSpread = kind == ImpactKind.RICOCHET ? 0.95f : 0.72f;
+		float minSpeed = switch (kind) {
+			case TURRET_TOSS -> 10.0f;
+			case RICOCHET -> 13.0f;
+			default -> 8.5f;
+		};
+		float maxSpeed = switch (kind) {
+			case TURRET_TOSS -> 26.0f;
+			case RICOCHET -> 27.0f;
+			default -> 19.5f;
+		};
+		float coneSpread = switch (kind) {
+			case TURRET_TOSS -> 1.15f;
+			case RICOCHET -> 1.05f;
+			default -> 0.72f;
+		};
 
 		for (int i = 0; i < count; i++) {
 			float u0 = nextUnitFloat();

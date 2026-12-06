@@ -380,5 +380,27 @@ class VehicleCollisionAndShakeTest {
 		// Explosive impacts (TERRAIN_BLAST / BLOWOUT / TURRET_TOSS) still trigger nearby blast shake.
 		shake.onNearbyImpact(10.0, ImpactKind.TERRAIN_BLAST);
 		assertTrue(shake.trauma() > 0.30f, "terrain blast should still shake nearby vehicles, got " + shake.trauma());
+
+		// Inertial camera tilt: forward accel tilts back (-pitch), sudden braking nods forward (+pitch),
+		// lateral acceleration rolls gently, and hard landing dips downward then settles back to zero.
+		shake.reset();
+		shake.updateVehicleMotion(6.0f, 4.0f, 0.0f, 0.0f, false);
+		ShakeOffset accelFrame = shake.sample(0.05f);
+		assertTrue(accelFrame.pitchDeg() < -0.1f, "forward accel should tilt camera gently up (-pitch), got " + accelFrame.pitchDeg());
+		assertTrue(accelFrame.rollDeg() > 0.05f, "rightward lateral accel should roll camera gently, got " + accelFrame.rollDeg());
+
+		shake.reset();
+		shake.updateVehicleMotion(-8.0f, 0.0f, 0.0f, 0.0f, false);
+		ShakeOffset brakeFrame = shake.sample(0.05f);
+		assertTrue(brakeFrame.pitchDeg() > 0.15f, "hard braking should nod camera forward (+pitch), got " + brakeFrame.pitchDeg());
+
+		shake.reset();
+		shake.updateVehicleMotion(0.0f, 0.0f, 0.0f, 5.0f, false);
+		ShakeOffset landFrame = shake.sample(0.04f);
+		assertTrue(landFrame.pitchDeg() > 0.20f, "landing compression should dip camera downward (+pitch), got " + landFrame.pitchDeg());
+		for (int i = 0; i < 80; i++) {
+			shake.sample(0.05f);
+		}
+		assertEquals(ShakeOffset.ZERO, shake.sample(0.05f), "inertial tilt must damp back to exact zero at rest");
 	}
 }

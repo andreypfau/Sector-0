@@ -35,9 +35,9 @@ use sector0_data::vehicle::{SeatRole, VehicleSpec, WeaponRole, parse_vehicle_spe
 use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
-    FLAG_HEADLIGHTS, FLAG_STABILIZER, OpticMode, SeatActionKind, SeatOccupancyMsg,
-    SeatOccupantEntry, ServerMessage, SmokeCloudMsg, VehicleInputMsg, VehicleSpawnMsg,
-    VehicleStateMsg,
+    FLAG_HEADLIGHTS, FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind,
+    SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg, VehicleInputMsg,
+    VehicleSpawnMsg, VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
     BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TurretState,
@@ -1943,15 +1943,51 @@ pub fn step_vehicles(
         }
 
         let damage_events = step_damage_timers(&mut v.damage, dt);
+        if damage_events.detach_turret {
+            let cookoff_seed = u64::from(v.id)
+                .wrapping_mul(4099)
+                .wrapping_add(u64::from(v.tick_counter));
+            crate::ballistics_plugin::detach_vehicle_turret(
+                &mut v,
+                &catalog,
+                &mut packets,
+                &sessions,
+                cookoff_seed,
+            );
+            let ring_pos = v.chassis.pos + glam::DVec3::new(0.0, 1.85, 0.0);
+            broadcast_sector0(
+                &mut packets,
+                sessions.iter().copied(),
+                &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+                    projectile_id: 0,
+                    pos: ring_pos.to_array(),
+                    normal: [0.0, 1.0, 0.0],
+                    kind: ImpactKind::TurretToss,
+                    hit_vehicle_id: Some(v.id),
+                }),
+            );
+        }
         if damage_events.knocked_out_now {
             for (&player_entity, &occ_veh) in &seated_entities {
                 if occ_veh == veh_entity {
                     med_damage.write(PlayerMedicalDamageEvent {
                         player: player_entity,
                         zone: BodyZone::Thorax,
-                        damage: 85.0,
-                        is_explosive: false,
-                        impulse: [0.0, 2.0, 0.0],
+                        damage: if damage_events.detach_turret {
+                            220.0
+                        } else {
+                            85.0
+                        },
+                        is_explosive: damage_events.detach_turret,
+                        impulse: [
+                            0.0,
+                            if damage_events.detach_turret {
+                                6.5
+                            } else {
+                                2.0
+                            },
+                            0.0,
+                        ],
                     });
                 }
             }

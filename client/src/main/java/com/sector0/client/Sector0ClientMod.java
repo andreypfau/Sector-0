@@ -59,7 +59,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE);
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
+	private static float lastTrackedVelX;
 	private static float lastTrackedVelY;
+	private static float lastTrackedVelZ;
 
 	public static ClientWorldState worldState() {
 		return WORLD_STATE;
@@ -120,7 +122,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);
 		WORLD_STATE.addClearListener(() -> {
 			lastTrackedBumpVehicleId = Integer.MIN_VALUE;
+			lastTrackedVelX = 0.0f;
 			lastTrackedVelY = 0.0f;
+			lastTrackedVelZ = 0.0f;
 		});
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
 		WORLD_STATE.addClearListener(CORPSE_RAGDOLL_POOL::clear);
@@ -183,15 +187,36 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			}
 			case VehicleState st -> {
 				if (st.vehicleId() == localVehicleId) {
+					float vx = st.vel()[0];
 					float vy = st.vel()[1];
+					float vz = st.vel()[2];
 					if (lastTrackedBumpVehicleId == localVehicleId) {
+						float dvX = vx - lastTrackedVelX;
 						float dvY = vy - lastTrackedVelY;
+						float dvZ = vz - lastTrackedVelZ;
 						if (dvY > 2.2f) {
 							CAMERA_SHAKE.onHardBump(dvY);
 						}
+						// Project horizontal acceleration onto chassis forward (-sin, -cos) and right (cos, -sin).
+						float ax = dvX / 0.05f;
+						float az = dvZ / 0.05f;
+						float sinY = (float) Math.sin(st.yawRad());
+						float cosY = (float) Math.cos(st.yawRad());
+						float accelFwd = ax * (-sinY) + az * (-cosY);
+						float accelRight = ax * cosY + az * (-sinY);
+						if (Math.hypot(ax, az) < 40.0) {
+							CAMERA_SHAKE.updateVehicleMotion(
+								accelFwd, accelRight, vy, dvY, OPTICS_STATE.firstPersonOptics()
+							);
+						}
 					}
 					lastTrackedBumpVehicleId = localVehicleId;
+					lastTrackedVelX = vx;
 					lastTrackedVelY = vy;
+					lastTrackedVelZ = vz;
+				} else if (localVehicleId == Integer.MIN_VALUE && lastTrackedBumpVehicleId != Integer.MIN_VALUE) {
+					lastTrackedBumpVehicleId = Integer.MIN_VALUE;
+					CAMERA_SHAKE.clearMotionInertia();
 				}
 			}
 			default -> {

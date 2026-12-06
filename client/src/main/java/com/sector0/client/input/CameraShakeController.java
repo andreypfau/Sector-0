@@ -12,6 +12,11 @@ public final class CameraShakeController {
 	private static final float MAX_YAW_DEG = 1.25f;
 	private static final float MAX_ROLL_DEG = 2.4f;
 	private static final double EXPLOSION_MAX_RANGE_M = 48.0;
+	private static final float INERTIA_SPRING_K = 42.0f;
+	private static final float INERTIA_DAMPING = 10.5f;
+	private static final float INERTIA_TARGET_DECAY_PER_S = 5.5f;
+	private static final float MAX_INERTIA_PITCH_DEG = 3.2f;
+	private static final float MAX_INERTIA_ROLL_DEG = 2.4f;
 
 	public record ShakeOffset(float yawDeg, float pitchDeg, float rollDeg) {
 		public static final ShakeOffset ZERO = new ShakeOffset(0.0f, 0.0f, 0.0f);
@@ -29,6 +34,12 @@ public final class CameraShakeController {
 	private float kickDurationS;
 	private double timeS;
 	private int kickParity = 1;
+	private float targetInertiaPitchDeg;
+	private float targetInertiaRollDeg;
+	private float inertiaPitchDeg;
+	private float inertiaPitchVel;
+	private float inertiaRollDeg;
+	private float inertiaRollVel;
 
 	public void addTrauma(float amount) {
 		if (!Float.isFinite(amount) || amount <= 0.0f) {
@@ -137,6 +148,42 @@ public final class CameraShakeController {
 		addTrauma(bump);
 	}
 
+	/**
+	 * Feeds local-frame chassis motion to drive gentle inertial camera tilt on acceleration,
+	 * hard braking, turning, falling, and touchdown compression.
+	 */
+	public void updateVehicleMotion(
+		float accelFwdMps2,
+		float accelRightMps2,
+		float velYMps,
+		float dvYMps,
+		boolean firstPersonOptics
+	) {
+		float scale = firstPersonOptics ? 0.35f : 1.0f;
+		float safeFwd = Float.isFinite(accelFwdMps2) ? Math.clamp(accelFwdMps2, -14.0f, 12.0f) : 0.0f;
+		float safeRight = Float.isFinite(accelRightMps2) ? Math.clamp(accelRightMps2, -12.0f, 12.0f) : 0.0f;
+		float safeVy = Float.isFinite(velYMps) ? Math.clamp(velYMps, -20.0f, 10.0f) : 0.0f;
+		float safeDvY = Float.isFinite(dvYMps) ? Math.clamp(dvYMps, -15.0f, 15.0f) : 0.0f;
+
+		// Forward acceleration tilts view gently back (-pitch); sudden braking pitches forward (+pitch).
+		float longPitch = safeFwd >= 0.0f ? -safeFwd * 0.24f : -safeFwd * 0.34f;
+		// Falling raises view slightly as the hull drops away underneath.
+		float fallPitch = safeVy < -1.0f ? Math.max(-1.6f, (safeVy + 1.0f) * 0.28f) : 0.0f;
+		targetInertiaPitchDeg = Math.clamp((longPitch + fallPitch) * scale, -MAX_INERTIA_PITCH_DEG, MAX_INERTIA_PITCH_DEG);
+		targetInertiaRollDeg = Math.clamp(safeRight * 0.24f * scale, -MAX_INERTIA_ROLL_DEG, MAX_INERTIA_ROLL_DEG);
+
+		// Touchdown impulse kicks the spring downward (+pitch) for a cushioned suspension dip.
+		if (safeDvY > 1.2f) {
+			float dipVel = Math.clamp((safeDvY - 1.2f) * 5.2f * scale, 0.0f, 24.0f);
+			inertiaPitchVel = Math.min(28.0f, inertiaPitchVel + dipVel);
+		}
+	}
+
+	public void clearMotionInertia() {
+		targetInertiaPitchDeg = 0.0f;
+		targetInertiaRollDeg = 0.0f;
+	}
+
 	public void reset() {
 		trauma = 0.0f;
 		kickPitchDeg = 0.0f;
@@ -144,6 +191,12 @@ public final class CameraShakeController {
 		kickRollDeg = 0.0f;
 		kickAgeS = 0.0f;
 		kickDurationS = 0.0f;
+		targetInertiaPitchDeg = 0.0f;
+		targetInertiaRollDeg = 0.0f;
+		inertiaPitchDeg = 0.0f;
+		inertiaPitchVel = 0.0f;
+		inertiaRollDeg = 0.0f;
+		inertiaRollVel = 0.0f;
 	}
 
 	public ShakeOffset sample(float dtSeconds) {
@@ -151,6 +204,28 @@ public final class CameraShakeController {
 		timeS += dt;
 		if (trauma > 0.0f) {
 			trauma = Math.max(0.0f, trauma - TRAUMA_DECAY_PER_S * dt);
+		}
+		if (dt > 0.0f) {
+			float decay = (float) Math.exp(-INERTIA_TARGET_DECAY_PER_S * dt);
+			targetInertiaPitchDeg *= decay;
+			targetInertiaRollDeg *= decay;
+
+			float pitchAcc = (targetInertiaPitchDeg - inertiaPitchDeg) * INERTIA_SPRING_K - inertiaPitchVel * INERTIA_DAMPING;
+			inertiaPitchVel += pitchAcc * dt;
+			inertiaPitchDeg = Math.clamp(inertiaPitchDeg + inertiaPitchVel * dt, -MAX_INERTIA_PITCH_DEG, MAX_INERTIA_PITCH_DEG);
+
+			float rollAcc = (targetInertiaRollDeg - inertiaRollDeg) * INERTIA_SPRING_K - inertiaRollVel * INERTIA_DAMPING;
+			inertiaRollVel += rollAcc * dt;
+			inertiaRollDeg = Math.clamp(inertiaRollDeg + inertiaRollVel * dt, -MAX_INERTIA_ROLL_DEG, MAX_INERTIA_ROLL_DEG);
+
+			if (Math.abs(targetInertiaPitchDeg) < 1e-4f && Math.abs(inertiaPitchDeg) < 1e-4f && Math.abs(inertiaPitchVel) < 1e-3f) {
+				inertiaPitchDeg = 0.0f;
+				inertiaPitchVel = 0.0f;
+			}
+			if (Math.abs(targetInertiaRollDeg) < 1e-4f && Math.abs(inertiaRollDeg) < 1e-4f && Math.abs(inertiaRollVel) < 1e-3f) {
+				inertiaRollDeg = 0.0f;
+				inertiaRollVel = 0.0f;
+			}
 		}
 
 		float kPitch = 0.0f;
@@ -169,7 +244,8 @@ public final class CameraShakeController {
 			}
 		}
 
-		if (trauma <= 1e-4f && kPitch == 0.0f && kYaw == 0.0f && kRoll == 0.0f) {
+		if (trauma <= 1e-4f && kPitch == 0.0f && kYaw == 0.0f && kRoll == 0.0f
+			&& inertiaPitchDeg == 0.0f && inertiaRollDeg == 0.0f) {
 			return ShakeOffset.ZERO;
 		}
 
@@ -181,6 +257,10 @@ public final class CameraShakeController {
 		float tremorRoll = shake * MAX_ROLL_DEG
 			* (float) (0.65 * Math.sin(timeS * 47.0 + 2.3) + 0.35 * Math.sin(timeS * 83.0));
 
-		return new ShakeOffset(kYaw + tremorYaw, kPitch + tremorPitch, kRoll + tremorRoll);
+		return new ShakeOffset(
+			kYaw + tremorYaw,
+			kPitch + tremorPitch + inertiaPitchDeg,
+			kRoll + tremorRoll + inertiaRollDeg
+		);
 	}
 }
