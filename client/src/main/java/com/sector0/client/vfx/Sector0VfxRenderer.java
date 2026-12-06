@@ -24,6 +24,7 @@ import com.sector0.client.vfx.MuzzleBlastPool.InstantTracer;
 import com.sector0.client.vfx.MuzzleBlastPool.MuzzleFlash;
 import com.sector0.client.vfx.MuzzleBlastPool.ShockwaveRing;
 import com.sector0.client.vfx.MuzzleBlastPool.SparkStreak;
+import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import com.sector0.client.vfx.MuzzleBlastPool.TrackMark;
 import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
@@ -63,7 +64,6 @@ public final class Sector0VfxRenderer {
 	private static final float DECAL_NORMAL_OFFSET_M = 0.008f;
 	private static final float TICK_DT_S = 0.05f;
 	private static final int CASING_SIDES = 8;
-	private static final int SHOCKWAVE_SIDES = 16;
 
 	private static final float[] OCT_COS = new float[CASING_SIDES];
 	private static final float[] OCT_SIN = new float[CASING_SIDES];
@@ -124,14 +124,19 @@ public final class Sector0VfxRenderer {
 		float lx, float ly, float lz,
 		float halfSize,
 		float swirlRad,
+		float[] uv,
 		int colorArgb,
 		int light,
 		double distSq
 	) {
 	}
 
-	private static final List<CasingQuad> DEFAULT_LARGE_STUB_MESH = buildCasingMesh(120.0f, 0.165f, 0.115f);
-	private static final List<CasingQuad> DEFAULT_SMALL_CARTRIDGE_MESH = buildCasingMesh(12.7f, 0.036f, 0.135f);
+	private static final List<CasingQuad> DEFAULT_LARGE_STUB_MESH = buildCasingMesh(
+		120.0f, ShellCasingPool.LARGE_STUB_WIDTH_M, ShellCasingPool.LARGE_STUB_LENGTH_M
+	);
+	private static final List<CasingQuad> DEFAULT_SMALL_CARTRIDGE_MESH = buildCasingMesh(
+		12.7f, ShellCasingPool.SMALL_CARTRIDGE_WIDTH_M, ShellCasingPool.SMALL_CARTRIDGE_LENGTH_M
+	);
 
 	private static final EntityRenderPipelineVariant TRANSLUCENT_CULL_NO_DEPTH_WRITE =
 		new EntityRenderPipelineVariant(
@@ -382,6 +387,19 @@ public final class Sector0VfxRenderer {
 			List<BlowoutJet> jets = muzzleBlastPool.blowoutJets();
 			List<InstantTracer> instantTracers = muzzleBlastPool.instantTracers();
 			double frameTimeSec = (Sector0WorldRenderer.frameTimeNs() % 3_600_000_000_000L) * 1e-9;
+			if (!rings.isEmpty()) {
+				translucentOrder.submitCustomGeometry(
+					poseStack,
+					additiveEmissiveNoDepthWriteQuads(atlas.vfxSpriteAtlasId()),
+					(pose, vc) -> {
+						Matrix4f mat = pose.pose();
+						Matrix3f normMat = pose.normal();
+						for (ShockwaveRing ring : rings) {
+							emitPixelShockwaveRing(mat, normMat, vc, ring, partialTick, cam);
+						}
+					}
+				);
+			}
 			translucentOrder.submitCustomGeometry(
 				poseStack,
 				Sector0WorldRenderer.additiveNoDepthQuads(),
@@ -389,9 +407,6 @@ public final class Sector0VfxRenderer {
 					Matrix4f mat = pose.pose();
 					for (MuzzleFlash flash : flashes) {
 						emitMuzzleFlash(mat, vc, flash, partialTick, cam);
-					}
-					for (ShockwaveRing ring : rings) {
-						emitShockwaveRing(mat, vc, ring, partialTick, cam);
 					}
 					for (SparkStreak spark : sparks) {
 						emitSparkStreak(mat, vc, spark, partialTick, cam);
@@ -481,13 +496,13 @@ public final class Sector0VfxRenderer {
 
 	private static List<CasingQuad> selectCasingMesh(ShellCasing c) {
 		if (c.caliberMm() >= 40.0f
-			&& Math.abs(c.widthM() - 0.165f) < 1e-4f
-			&& Math.abs(c.lengthM() - 0.115f) < 1e-4f) {
+			&& Math.abs(c.widthM() - ShellCasingPool.LARGE_STUB_WIDTH_M) < 1e-4f
+			&& Math.abs(c.lengthM() - ShellCasingPool.LARGE_STUB_LENGTH_M) < 1e-4f) {
 			return DEFAULT_LARGE_STUB_MESH;
 		}
 		if (c.caliberMm() < 40.0f
-			&& Math.abs(c.widthM() - 0.036f) < 1e-4f
-			&& Math.abs(c.lengthM() - 0.135f) < 1e-4f) {
+			&& Math.abs(c.widthM() - ShellCasingPool.SMALL_CARTRIDGE_WIDTH_M) < 1e-4f
+			&& Math.abs(c.lengthM() - ShellCasingPool.SMALL_CARTRIDGE_LENGTH_M) < 1e-4f) {
 			return DEFAULT_SMALL_CARTRIDGE_MESH;
 		}
 		return buildCasingMesh(c.caliberMm(), c.widthM(), c.lengthM());
@@ -616,14 +631,14 @@ public final class Sector0VfxRenderer {
 		if (hasTranslucent) {
 			translucentOrder.submitCustomGeometry(
 				poseStack,
-				translucentNoDepthWriteQuads(atlas.smokePuffTextureId()),
+				translucentNoDepthWriteQuads(atlas.vfxSpriteAtlasId()),
 				(pose, vc) -> emitSmokeBillboards(pose, vc, clouds, customBillboards, partialTick, cam, flirActive, level)
 			);
 		}
 		if (hasAdditive) {
 			translucentOrder.submitCustomGeometry(
 				poseStack,
-				additiveEmissiveNoDepthWriteQuads(atlas.smokePuffTextureId()),
+				additiveEmissiveNoDepthWriteQuads(atlas.vfxSpriteAtlasId()),
 				(pose, vc) -> emitAdditiveBillboards(pose, vc, customBillboards, partialTick, cam, flirActive)
 			);
 		}
@@ -854,7 +869,9 @@ public final class Sector0VfxRenderer {
 					rgb = shadeRgb(0xFFD2D6DA, 0.92f + 0.08f * lobe[5]) & 0x00FFFFFF;
 				}
 				int color = (puffAlpha << 24) | rgb;
-				sprites.add(new SmokeBillboard(lx, ly, lz, halfSize, swirl, color, light, distSq));
+				sprites.add(new SmokeBillboard(
+					lx, ly, lz, halfSize, swirl, DecalTextureAtlas.vfxSmokeUvBounds(), color, light, distSq
+				));
 			}
 		}
 
@@ -892,7 +909,9 @@ public final class Sector0VfxRenderer {
 			}
 			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, wx, wy, wz);
 			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
-			sprites.add(new SmokeBillboard(lx, ly, lz, halfSize, swirl, withAlpha(rgb, alpha), light, distSq));
+			sprites.add(new SmokeBillboard(
+				lx, ly, lz, halfSize, swirl, uvForSpriteKind(b.spriteKind()), withAlpha(rgb, alpha), light, distSq
+			));
 		}
 
 		// Sort back-to-front so overlapping billowing clouds, exhaust, wreck plumes, and track dust layer cleanly.
@@ -935,11 +954,26 @@ public final class Sector0VfxRenderer {
 			float swirl = InterpolationMath.lerp(b.prevSpinRad(), b.spinRad(), partialTick);
 			int rgb = flirActive ? 0xFFFFFF : lerpRgb(b.startRgb(), b.endRgb(), t);
 			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
-			sprites.add(new SmokeBillboard(lx, ly, lz, halfSize, swirl, withAlpha(rgb, alpha), LightCoordsUtil.FULL_BRIGHT, distSq));
+			sprites.add(new SmokeBillboard(
+				lx, ly, lz, halfSize, swirl, uvForSpriteKind(b.spriteKind()),
+				withAlpha(rgb, alpha), LightCoordsUtil.FULL_BRIGHT, distSq
+			));
 		}
 		if (!sprites.isEmpty()) {
 			emitSortedCameraBillboards(pose, vc, sprites);
 		}
+	}
+
+	private static float[] uvForSpriteKind(SpriteKind kind) {
+		if (kind == null) {
+			return DecalTextureAtlas.vfxSmokeUvBounds();
+		}
+		return switch (kind) {
+			case SMOKE -> DecalTextureAtlas.vfxSmokeUvBounds();
+			case FIRE -> DecalTextureAtlas.vfxFireUvBounds();
+			case FLASH -> DecalTextureAtlas.vfxFlashUvBounds();
+			case SHOCKWAVE -> DecalTextureAtlas.vfxShockwaveUvBounds();
+		};
 	}
 
 	private static void emitSortedCameraBillboards(
@@ -981,11 +1015,13 @@ public final class Sector0VfxRenderer {
 			normMat.transform(norm.set(toCam)).normalize();
 			int color = sb.colorArgb();
 			int light = sb.light();
+			float[] uv = sb.uv();
+			float u0 = uv[0], v0 = uv[1], u1 = uv[2], v1 = uv[3];
 
-			emitBillboardVertex(vc, mat, sb.lx() - rRot.x - uRot.x, sb.ly() - rRot.y - uRot.y, sb.lz() - rRot.z - uRot.z, color, 0.0f, 1.0f, light, norm, vpos);
-			emitBillboardVertex(vc, mat, sb.lx() + rRot.x - uRot.x, sb.ly() + rRot.y - uRot.y, sb.lz() + rRot.z - uRot.z, color, 1.0f, 1.0f, light, norm, vpos);
-			emitBillboardVertex(vc, mat, sb.lx() + rRot.x + uRot.x, sb.ly() + rRot.y + uRot.y, sb.lz() + rRot.z + uRot.z, color, 1.0f, 0.0f, light, norm, vpos);
-			emitBillboardVertex(vc, mat, sb.lx() - rRot.x + uRot.x, sb.ly() - rRot.y + uRot.y, sb.lz() - rRot.z + uRot.z, color, 0.0f, 0.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, sb.lx() - rRot.x - uRot.x, sb.ly() - rRot.y - uRot.y, sb.lz() - rRot.z - uRot.z, color, u0, v1, light, norm, vpos);
+			emitBillboardVertex(vc, mat, sb.lx() + rRot.x - uRot.x, sb.ly() + rRot.y - uRot.y, sb.lz() + rRot.z - uRot.z, color, u1, v1, light, norm, vpos);
+			emitBillboardVertex(vc, mat, sb.lx() + rRot.x + uRot.x, sb.ly() + rRot.y + uRot.y, sb.lz() + rRot.z + uRot.z, color, u1, v0, light, norm, vpos);
+			emitBillboardVertex(vc, mat, sb.lx() - rRot.x + uRot.x, sb.ly() - rRot.y + uRot.y, sb.lz() - rRot.z + uRot.z, color, u0, v0, light, norm, vpos);
 		}
 	}
 
@@ -1046,9 +1082,9 @@ public final class Sector0VfxRenderer {
 		int midColor = withAlpha(0xFF7A16, intensity * 0.84f);
 		int tipColor = withAlpha(0xC82008, 0.0f);
 
-		// 4 crossed double-sided longitudinal flame fins (0, 45, 90, 135 deg).
+		// 4 crossed double-sided longitudinal flame fins rotated by per-shot rollRad for snappy variety.
 		for (int i = 0; i < 4; i++) {
-			double ang = (Math.PI * i) / 4.0;
+			double ang = (Math.PI * i) / 4.0 + f.rollRad();
 			float c = (float) Math.cos(ang);
 			float s = (float) Math.sin(ang);
 			float ax = (right.x * c + up.x * s) * rad;
@@ -1105,7 +1141,7 @@ public final class Sector0VfxRenderer {
 			);
 		}
 
-		// 120mm cannon side shockwave pressure petals.
+		// 120mm cannon side shockwave pressure petals vs snappy MG perpendicular starburst cross ("small explosion").
 		if (f.mainCannon()) {
 			float sideR = f.sideFinRadiusM() * scale;
 			float bx = ox + dir.x * 0.35f;
@@ -1128,11 +1164,41 @@ public final class Sector0VfxRenderer {
 					sx - wx * 0.25f, sy - wy * 0.25f, sz - wz * 0.25f, petalTip
 				);
 			}
+		} else {
+			float starR = f.sideFinRadiusM() * scale;
+			float bx = ox + dir.x * 0.09f;
+			float by = oy + dir.y * 0.09f;
+			float bz = oz + dir.z * 0.09f;
+			int starCenter = withAlpha(0xFFFFDE, intensity * 0.96f);
+			int starTip = withAlpha(0xFF6B14, 0.0f);
+			for (int i = 0; i < 6; i++) {
+				double ang = (Math.PI * 2.0 * i) / 6.0 + f.rollRad();
+				float c = (float) Math.cos(ang);
+				float s = (float) Math.sin(ang);
+				float rx = right.x * c + up.x * s;
+				float ry = right.y * c + up.y * s;
+				float rz = right.z * c + up.z * s;
+				float tx = -right.x * s + up.x * c;
+				float ty = -right.y * s + up.y * c;
+				float tz = -right.z * s + up.z * c;
+				float hw = starR * 0.16f;
+				float tipX = bx + rx * starR;
+				float tipY = by + ry * starR;
+				float tipZ = bz + rz * starR;
+				emitDoubleSidedQuad(
+					mat, vc,
+					bx - tx * hw, by - ty * hw, bz - tz * hw, starCenter,
+					bx + tx * hw, by + ty * hw, bz + tz * hw, starCenter,
+					tipX + tx * (hw * 0.15f), tipY + ty * (hw * 0.15f), tipZ + tz * (hw * 0.15f), starTip,
+					tipX - tx * (hw * 0.15f), tipY - ty * (hw * 0.15f), tipZ - tz * (hw * 0.15f), starTip
+				);
+			}
 		}
 	}
 
-	private static void emitShockwaveRing(
+	private static void emitPixelShockwaveRing(
 		Matrix4f mat,
+		Matrix3f normMat,
 		VertexConsumer vc,
 		ShockwaveRing r,
 		float partialTick,
@@ -1144,42 +1210,43 @@ public final class Sector0VfxRenderer {
 			return;
 		}
 		float ease = 1.0f - (1.0f - t) * (1.0f - t);
-		float outerR = r.startRadiusM() + (r.endRadiusM() - r.startRadiusM()) * ease;
-		float band = Math.max(0.45f, outerR * 0.24f);
-		float midR = Math.max(0.15f, outerR - band * 0.42f);
-		float innerR = Math.max(0.05f, outerR - band);
+		float radius = r.startRadiusM() + (r.endRadiusM() - r.startRadiusM()) * ease;
+		float alpha = Math.clamp((1.0f - t) * (1.0f - t * 0.25f) * 0.78f, 0.0f, 0.78f);
+		if (alpha <= 0.01f) {
+			return;
+		}
+		int color = withAlpha(r.baseRgb(), alpha);
+		float[] uv = DecalTextureAtlas.vfxShockwaveUvBounds();
 
-		float alpha = Math.clamp((1.0f - t) * (1.0f - t * 0.25f) * 0.72f, 0.0f, 0.72f);
-		int ridgeColor = withAlpha(r.baseRgb(), alpha);
-		int clearColor = r.baseRgb();
+		Vector3f axis = new Vector3f(r.nx(), r.ny(), r.nz());
+		if (axis.lengthSquared() < 1e-6f) {
+			axis.set(0.0f, 1.0f, 0.0f);
+		} else {
+			axis.normalize();
+		}
+		Vector3f ref = Math.abs(axis.y) > 0.92f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f right = axis.cross(ref, new Vector3f()).normalize().mul(radius);
+		Vector3f up = right.cross(axis, new Vector3f()).normalize().mul(radius);
 
 		float cx = (float) (r.x() - cam.x);
 		float cy = (float) (r.y() - cam.y);
 		float cz = (float) (r.z() - cam.z);
 
-		for (int i = 0; i < SHOCKWAVE_SIDES; i++) {
-			double a0 = (2.0 * Math.PI * i) / SHOCKWAVE_SIDES;
-			double a1 = (2.0 * Math.PI * (i + 1)) / SHOCKWAVE_SIDES;
-			float c0 = (float) Math.cos(a0), s0 = (float) Math.sin(a0);
-			float c1 = (float) Math.cos(a1), s1 = (float) Math.sin(a1);
+		Vector3f norm = normMat.transform(new Vector3f(axis)).normalize();
+		Vector3f negNorm = new Vector3f(norm).negate();
+		Vector3f vpos = new Vector3f();
+		float u0 = uv[0], v0 = uv[1], u1 = uv[2], v1 = uv[3];
 
-			// Inner feathered apron -> bright pressure ridge.
-			emitDoubleSidedQuad(
-				mat, vc,
-				cx + c0 * innerR, cy, cz + s0 * innerR, clearColor,
-				cx + c1 * innerR, cy, cz + s1 * innerR, clearColor,
-				cx + c1 * midR, cy + 0.08f, cz + s1 * midR, ridgeColor,
-				cx + c0 * midR, cy + 0.08f, cz + s0 * midR, ridgeColor
-			);
-			// Bright pressure ridge -> outer feathered shock front.
-			emitDoubleSidedQuad(
-				mat, vc,
-				cx + c0 * midR, cy + 0.08f, cz + s0 * midR, ridgeColor,
-				cx + c1 * midR, cy + 0.08f, cz + s1 * midR, ridgeColor,
-				cx + c1 * outerR, cy, cz + s1 * outerR, clearColor,
-				cx + c0 * outerR, cy, cz + s0 * outerR, clearColor
-			);
-		}
+		// Front and back faces so muzzle-axis and ground shockwaves read crisply from both sides.
+		emitBillboardVertex(vc, mat, cx - right.x - up.x, cy - right.y - up.y, cz - right.z - up.z, color, u0, v1, LightCoordsUtil.FULL_BRIGHT, norm, vpos);
+		emitBillboardVertex(vc, mat, cx + right.x - up.x, cy + right.y - up.y, cz + right.z - up.z, color, u1, v1, LightCoordsUtil.FULL_BRIGHT, norm, vpos);
+		emitBillboardVertex(vc, mat, cx + right.x + up.x, cy + right.y + up.y, cz + right.z + up.z, color, u1, v0, LightCoordsUtil.FULL_BRIGHT, norm, vpos);
+		emitBillboardVertex(vc, mat, cx - right.x + up.x, cy - right.y + up.y, cz - right.z + up.z, color, u0, v0, LightCoordsUtil.FULL_BRIGHT, norm, vpos);
+
+		emitBillboardVertex(vc, mat, cx - right.x + up.x, cy - right.y + up.y, cz - right.z + up.z, color, u0, v0, LightCoordsUtil.FULL_BRIGHT, negNorm, vpos);
+		emitBillboardVertex(vc, mat, cx + right.x + up.x, cy + right.y + up.y, cz + right.z + up.z, color, u1, v0, LightCoordsUtil.FULL_BRIGHT, negNorm, vpos);
+		emitBillboardVertex(vc, mat, cx + right.x - up.x, cy + right.y - up.y, cz + right.z - up.z, color, u1, v1, LightCoordsUtil.FULL_BRIGHT, negNorm, vpos);
+		emitBillboardVertex(vc, mat, cx - right.x - up.x, cy - right.y - up.y, cz - right.z - up.z, color, u0, v1, LightCoordsUtil.FULL_BRIGHT, negNorm, vpos);
 	}
 
 	private static void emitSparkStreak(
@@ -1324,11 +1391,11 @@ public final class Sector0VfxRenderer {
 		float coreHw;
 		float haloHw;
 		if (safeCaliber >= 90.0f) {
-			coreHw = 0.058f;
-			haloHw = 0.185f;
+			coreHw = 0.074f;
+			haloHw = 0.26f;
 		} else if (cannon) {
-			coreHw = 0.042f;
-			haloHw = 0.130f;
+			coreHw = 0.054f;
+			haloHw = 0.185f;
 		} else if (safeCaliber >= 10.0f) {
 			coreHw = 0.026f;
 			haloHw = 0.082f;

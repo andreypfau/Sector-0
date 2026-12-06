@@ -138,8 +138,8 @@ pub fn compute_ballistic_elevation_rad(
     (0.5 * sin_2theta.asin()).clamp(0.0, 0.25)
 }
 
-const YAW_DEADBAND_RAD: f32 = 0.0025;
-const YAW_SMOOTH_ZONE_RAD: f32 = 0.06;
+const YAW_DEADBAND_RAD: f32 = 0.0001;
+const YAW_SMOOTH_ZONE_RAD: f32 = 0.025;
 
 #[allow(clippy::too_many_arguments)]
 fn step_gimbal(
@@ -197,10 +197,11 @@ fn step_gimbal(
     let max_yaw_step = traverse_deg_s.max(0.0).to_radians() * mult * dt;
     let yaw_err = wrap_angle_pi(desired_yaw - stabilized_yaw);
     let yaw_step = if yaw_err.abs() <= YAW_DEADBAND_RAD {
-        0.0
+        yaw_err.clamp(-max_yaw_step, max_yaw_step)
     } else if yaw_err.abs() < YAW_SMOOTH_ZONE_RAD {
-        let alpha = (dt * 12.0).clamp(0.15, 0.75);
-        (yaw_err * alpha).clamp(-max_yaw_step, max_yaw_step)
+        let alpha = (dt * 14.0).clamp(0.25, 0.85);
+        let mag = (yaw_err.abs() * alpha).max(0.0005).min(yaw_err.abs());
+        (yaw_err.signum() * mag).clamp(-max_yaw_step, max_yaw_step)
     } else {
         yaw_err.clamp(-max_yaw_step, max_yaw_step)
     };

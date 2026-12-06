@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.sector0.client.input.VehicleCollisionHelper.WorldObb;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver;
@@ -904,6 +905,74 @@ final class VfxPoolsTest {
 		assertFalse(p0.flirAvailable());
 		assertTrue(p1.flirAvailable() && p2.flirAvailable() && p3.flirAvailable());
 		assertTrue(p1.grainAlpha() > p2.grainAlpha() && p2.grainAlpha() > p3.grainAlpha());
+	}
+
+	@Test
+	void pixelatedVfxAtlasMuzzleAxisShockwaveAndCasingObbCollisionWork() {
+		// 1) Pixelated-hybrid 64x64 VFX sprite atlas has non-empty interior in all 4 tiles & transparent corners.
+		int[] atlas = DecalTextureAtlas.generateVfxSpriteAtlasPixels();
+		int atlasPx = DecalTextureAtlas.VFX_ATLAS_PX;
+		int tilePx = DecalTextureAtlas.VFX_TILE_PX;
+		assertEquals(atlasPx * atlasPx, atlas.length);
+		for (int ty = 0; ty < 2; ty++) {
+			for (int tx = 0; tx < 2; tx++) {
+				int x0 = tx * tilePx;
+				int y0 = ty * tilePx;
+				assertEquals(0, (atlas[y0 * atlasPx + x0] >>> 24) & 0xFF,
+					"VFX tile (" + tx + "," + ty + ") top-left corner must be transparent");
+				int nonZero = 0;
+				for (int py = 0; py < tilePx; py++) {
+					for (int px = 0; px < tilePx; px++) {
+						if (((atlas[(y0 + py) * atlasPx + (x0 + px)] >>> 24) & 0xFF) >= 40) {
+							nonZero++;
+						}
+					}
+				}
+				assertTrue(nonZero >= 40, "VFX tile (" + tx + "," + ty + ") must contain visible pixels, got " + nonZero);
+			}
+		}
+
+		// 2) Main-cannon shockwave ring spawns on muzzle blast axis (ahead of muzzle, NOT below barrel on ground).
+		MuzzleBlastPool blastPool = new MuzzleBlastPool();
+		blastPool.onProjectileSpawn(new ProjectileSpawn(
+			901, 1, "m829a4",
+			new double[] { 0.0, -57.2, -5.0 },
+			new float[] { 0.0f, 0.0f, -1680.0f },
+			120.0f
+		), FLAT_FLOOR_Y_NEG60);
+		assertEquals(1, blastPool.shockwaveRings().size());
+		MuzzleBlastPool.ShockwaveRing ring = blastPool.shockwaveRings().getFirst();
+		assertEquals(-57.2, ring.y(), 0.25, "muzzle shockwave must sit on barrel axis Y, not dropped onto ground");
+		assertTrue(ring.z() < -5.3, "muzzle shockwave must sit slightly ahead of muzzle along shot direction");
+		assertTrue(Math.abs(ring.nz()) > 0.9f && Math.abs(ring.ny()) < 0.2f,
+			"muzzle shockwave normal must align with barrel axis, got ny=" + ring.ny() + " nz=" + ring.nz());
+
+		// 3) Enlarged shell casings bounce and rest on vehicle/ragdoll OBBs, then wake and fall when OBB moves away.
+		assertTrue(ShellCasingPool.LARGE_STUB_WIDTH_M >= 0.22f);
+		assertTrue(ShellCasingPool.SMALL_CARTRIDGE_WIDTH_M >= 0.055f);
+		ShellCasingPool casingPool = new ShellCasingPool();
+		casingPool.spawn(0.0, -56.6, 0.0, 0.1f, -1.2f, 0.0f, 12.7f);
+		WorldObb turretRoof = new WorldObb(
+			0.0, -58.0, 0.0,
+			new Vector3f(1.0f, 0.0f, 0.0f),
+			new Vector3f(0.0f, 1.0f, 0.0f),
+			new Vector3f(0.0f, 0.0f, 1.0f),
+			1.8f, 0.5f, 1.8f
+		);
+		List<WorldObb> colliders = List.of(turretRoof);
+		for (int i = 0; i < 60; i++) {
+			casingPool.step(0.05f, FLAT_FLOOR_Y_NEG60, colliders);
+		}
+		ShellCasing landed = casingPool.active().getFirst();
+		assertTrue(landed.y() >= -57.52, "casing must bounce/rest on top of vehicle OBB roof (y=-57.5), got y=" + landed.y());
+		assertTrue(landed.resting(), "casing should come to rest on vehicle OBB roof");
+		assertFalse(casingPool.drainBounces().isEmpty(), "casing impact against vehicle OBB should record bounce");
+
+		// Moving the tank OBB away wakes the resting casing so it falls down to ground y=-60.
+		for (int i = 0; i < 50; i++) {
+			casingPool.step(0.05f, FLAT_FLOOR_Y_NEG60, List.of());
+		}
+		assertTrue(landed.y() < -59.8, "casing must wake and drop to ground after tank OBB moves away, got y=" + landed.y());
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {

@@ -29,8 +29,15 @@ public final class MuzzleBlastPool {
 	public static final int MAX_BILLBOARDS = 420;
 	public static final int MAX_DIRT_CLODS = 240;
 	public static final float CANNON_FLASH_LIFETIME_S = 0.13f;
-	public static final float MG_FLASH_LIFETIME_S = 0.055f;
+	public static final float MG_FLASH_LIFETIME_S = 0.08f;
 	public static final float SHOCKWAVE_LIFETIME_S = 0.48f;
+
+	public enum SpriteKind {
+		SMOKE,
+		FIRE,
+		FLASH,
+		SHOCKWAVE
+	}
 	public static final float INSTANT_TRACER_LIFETIME_S = 0.14f;
 	public static final float CANNON_INSTANT_TRACER_LIFETIME_S = 0.24f;
 	public static final float TRACK_MARK_LIFETIME_S = 30.0f;
@@ -40,7 +47,6 @@ public final class MuzzleBlastPool {
 
 	private static final int MAX_TRACKED_SHOT_ORIGINS = 256;
 	private static final float SHOT_ORIGIN_TTL_S = 0.45f;
-	private static final float GROUND_SHOCKWAVE_MAX_HEIGHT_M = 4.0f;
 	private static final float SPARK_GRAVITY_MPS2 = 14.0f;
 	private static final float SPARK_DRAG_PER_S = 1.55f;
 	private static final float CLOD_GRAVITY_MPS2 = 15.2f;
@@ -58,6 +64,7 @@ public final class MuzzleBlastPool {
 		private final float radiusM;
 		private final float sideFinRadiusM;
 		private final boolean mainCannon;
+		private final float rollRad;
 		private final float lifetimeS;
 		private float ageS;
 
@@ -65,7 +72,7 @@ public final class MuzzleBlastPool {
 			double x, double y, double z,
 			float dirX, float dirY, float dirZ,
 			float lengthM, float radiusM, float sideFinRadiusM,
-			boolean mainCannon, float lifetimeS
+			boolean mainCannon, float rollRad, float lifetimeS
 		) {
 			this.x = x;
 			this.y = y;
@@ -77,6 +84,7 @@ public final class MuzzleBlastPool {
 			this.radiusM = radiusM;
 			this.sideFinRadiusM = sideFinRadiusM;
 			this.mainCannon = mainCannon;
+			this.rollRad = rollRad;
 			this.lifetimeS = lifetimeS;
 		}
 
@@ -90,6 +98,7 @@ public final class MuzzleBlastPool {
 		public float radiusM() { return radiusM; }
 		public float sideFinRadiusM() { return sideFinRadiusM; }
 		public boolean mainCannon() { return mainCannon; }
+		public float rollRad() { return rollRad; }
 		public float ageS() { return ageS; }
 		public float lifetimeS() { return lifetimeS; }
 	}
@@ -98,6 +107,9 @@ public final class MuzzleBlastPool {
 		private final double x;
 		private final double y;
 		private final double z;
+		private final float nx;
+		private final float ny;
+		private final float nz;
 		private final float startRadiusM;
 		private final float endRadiusM;
 		private final float lifetimeS;
@@ -109,9 +121,28 @@ public final class MuzzleBlastPool {
 			float startRadiusM, float endRadiusM,
 			float lifetimeS, int baseRgb
 		) {
+			this(x, y, z, 0.0f, 1.0f, 0.0f, startRadiusM, endRadiusM, lifetimeS, baseRgb);
+		}
+
+		ShockwaveRing(
+			double x, double y, double z,
+			float nx, float ny, float nz,
+			float startRadiusM, float endRadiusM,
+			float lifetimeS, int baseRgb
+		) {
 			this.x = x;
 			this.y = y;
 			this.z = z;
+			float nLen = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+			if (Float.isFinite(nLen) && nLen > 1e-5f) {
+				this.nx = nx / nLen;
+				this.ny = ny / nLen;
+				this.nz = nz / nLen;
+			} else {
+				this.nx = 0.0f;
+				this.ny = 1.0f;
+				this.nz = 0.0f;
+			}
 			this.startRadiusM = startRadiusM;
 			this.endRadiusM = endRadiusM;
 			this.lifetimeS = lifetimeS;
@@ -121,6 +152,9 @@ public final class MuzzleBlastPool {
 		public double x() { return x; }
 		public double y() { return y; }
 		public double z() { return z; }
+		public float nx() { return nx; }
+		public float ny() { return ny; }
+		public float nz() { return nz; }
 		public float startRadiusM() { return startRadiusM; }
 		public float endRadiusM() { return endRadiusM; }
 		public float ageS() { return ageS; }
@@ -401,6 +435,7 @@ public final class MuzzleBlastPool {
 		private final float maxAlpha;
 		private final boolean additive;
 		private final boolean hotThermal;
+		private final SpriteKind spriteKind;
 		private final float lifetimeS;
 		private float ageS;
 
@@ -412,6 +447,7 @@ public final class MuzzleBlastPool {
 			float initialSpinRad, float spinRateRadPerS,
 			int startRgb, int endRgb,
 			float maxAlpha, boolean additive, boolean hotThermal,
+			SpriteKind spriteKind,
 			float lifetimeS
 		) {
 			this.prevX = x;
@@ -435,6 +471,7 @@ public final class MuzzleBlastPool {
 			this.maxAlpha = Math.clamp(maxAlpha, 0.0f, 1.0f);
 			this.additive = additive;
 			this.hotThermal = hotThermal;
+			this.spriteKind = spriteKind != null ? spriteKind : (additive ? SpriteKind.FIRE : SpriteKind.SMOKE);
 			this.lifetimeS = Math.max(0.08f, lifetimeS);
 		}
 
@@ -456,6 +493,7 @@ public final class MuzzleBlastPool {
 		public float maxAlpha() { return maxAlpha; }
 		public boolean additive() { return additive; }
 		public boolean hotThermal() { return hotThermal; }
+		public SpriteKind spriteKind() { return spriteKind; }
 		public float lifetimeS() { return lifetimeS; }
 		public float ageS() { return ageS; }
 	}
@@ -610,23 +648,26 @@ public final class MuzzleBlastPool {
 			dir.normalize();
 		}
 		boolean mainCannon = Float.isFinite(caliberMm) && caliberMm >= 40.0f;
-		float lengthM = mainCannon ? 3.25f : 0.56f;
-		float radiusM = mainCannon ? 0.95f : 0.22f;
-		float sideFinM = mainCannon ? 1.80f : 0.30f;
+		float lengthM = mainCannon ? 3.25f : 0.62f;
+		float radiusM = mainCannon ? 0.95f : 0.28f;
+		float sideFinM = mainCannon ? 1.80f : 0.36f;
 		float lifetimeS = mainCannon ? CANNON_FLASH_LIFETIME_S : MG_FLASH_LIFETIME_S;
+		float rollRad = nextUnitFloat() * (float) (Math.PI * 2.0);
 
 		pushBounded(muzzleFlashes, new MuzzleFlash(
-			ox, oy, oz, dir.x, dir.y, dir.z, lengthM, radiusM, sideFinM, mainCannon, lifetimeS
+			ox, oy, oz, dir.x, dir.y, dir.z, lengthM, radiusM, sideFinM, mainCannon, rollRad, lifetimeS
 		), MAX_MUZZLE_FLASHES);
 
-		if (mainCannon && ground != null) {
-			OptionalDouble groundY = ground.surfaceHeightBelow(ox, oy, oz, GROUND_SHOCKWAVE_MAX_HEIGHT_M);
-			if (groundY.isPresent()) {
-				double gy = groundY.getAsDouble() + 0.06;
-				pushBounded(shockwaveRings, new ShockwaveRing(
-					ox, gy, oz, 1.2f, 7.2f, SHOCKWAVE_LIFETIME_S, 0xFFE2B4
-				), MAX_SHOCKWAVES);
-			}
+		if (mainCannon) {
+			// Orient cannon blast pressure wave ring right at the muzzle tip perpendicular to the barrel axis
+			// (never floating as an awkward yellow disc on the grass under the middle of the barrel).
+			pushBounded(shockwaveRings, new ShockwaveRing(
+				ox + dir.x * 0.65,
+				oy + dir.y * 0.65,
+				oz + dir.z * 0.65,
+				dir.x, dir.y, dir.z,
+				0.38f, 3.1f, 0.24f, 0xFFEED0
+			), MAX_SHOCKWAVES);
 		}
 	}
 
@@ -650,25 +691,26 @@ public final class MuzzleBlastPool {
 					origin.caliberMm, origin.shellId, tracerLife
 				), MAX_INSTANT_TRACERS);
 
-				// Spawn supersonic smoke/vapor wake puffs along short-range cannon flights so shell path reads vividly.
+				// Spawn expressive pixelated supersonic vapor wake puffs along short-range cannon flights.
 				if (cannon) {
 					double dist = Math.sqrt(distSq);
-					int puffs = Math.clamp((int) Math.round(dist / 8.0), 3, 7);
+					int puffs = Math.clamp((int) Math.round(dist / 4.2), 4, 12);
 					for (int i = 1; i <= puffs; i++) {
 						double u = (double) i / (puffs + 1);
 						spawnBillboard(
 							origin.ox + dx * u,
 							origin.oy + dy * u,
 							origin.oz + dz * u,
-							(nextUnitFloat() - 0.5f) * 0.25f,
-							0.18f + nextUnitFloat() * 0.22f,
-							(nextUnitFloat() - 0.5f) * 0.25f,
-							1.5f, 0.08f,
-							0.12f, 0.58f + nextUnitFloat() * 0.20f,
+							(nextUnitFloat() - 0.5f) * 0.28f,
+							0.20f + nextUnitFloat() * 0.24f,
+							(nextUnitFloat() - 0.5f) * 0.28f,
+							1.35f, 0.08f,
+							0.16f, 0.78f + nextUnitFloat() * 0.28f,
 							(nextUnitFloat() - 0.5f) * 1.4f,
-							0xE6E4DC, 0xB8BABE,
-							0.34f, false, false,
-							0.65f + nextUnitFloat() * 0.35f
+							0xF2EEE2, 0xA8ACB2,
+							0.48f, false, false,
+							SpriteKind.SMOKE,
+							0.95f + nextUnitFloat() * 0.40f
 						);
 					}
 				}
@@ -984,6 +1026,28 @@ public final class MuzzleBlastPool {
 		boolean hotThermal,
 		float lifetimeS
 	) {
+		spawnBillboard(
+			x, y, z, vx, vy, vz, dragPerS, buoyancyMps2,
+			startRadiusM, endRadiusM, spinRateRadPerS,
+			startRgb, endRgb, maxAlpha, additive, hotThermal,
+			additive ? SpriteKind.FIRE : SpriteKind.SMOKE,
+			lifetimeS
+		);
+	}
+
+	public void spawnBillboard(
+		double x, double y, double z,
+		float vx, float vy, float vz,
+		float dragPerS, float buoyancyMps2,
+		float startRadiusM, float endRadiusM,
+		float spinRateRadPerS,
+		int startRgb, int endRgb,
+		float maxAlpha,
+		boolean additive,
+		boolean hotThermal,
+		SpriteKind spriteKind,
+		float lifetimeS
+	) {
 		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
 			return;
 		}
@@ -996,6 +1060,7 @@ public final class MuzzleBlastPool {
 			initSpin, finiteOrZero(spinRateRadPerS),
 			startRgb, endRgb,
 			maxAlpha, additive, hotThermal,
+			spriteKind,
 			lifetimeS
 		), MAX_BILLBOARDS);
 	}

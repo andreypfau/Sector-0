@@ -398,10 +398,25 @@ public final class Sector0Keybinds {
 		Vec3 dir;
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat != null && optics.isBoresightCoupledOptic()) {
-			// Gunner/RCWS camera is locked to boresight; derive aimWorld directly from the clamped player yaw/pitch.
-			camPos = (cam != null && cam.isInitialized()) ? cam.position() : player.getEyePosition(1.0f);
+			// Gunner/RCWS camera is locked to boresight; project far along desired look direction from
+			// the matching server gimbal pivot so close walls never introduce lateral optic-to-turret
+			// parallax that prevents the turret from converging onto the white cursor dot in 10x optics.
 			dir = Entity.calculateViewVector(player.getXRot(), player.getYRot());
-		} else if (cam != null && cam.isInitialized()) {
+			if (dir.lengthSqr() < 1e-8) {
+				dir = new Vec3(0.0, 0.0, -1.0);
+			} else {
+				dir = dir.normalize();
+			}
+			Vec3 pivot = resolveBoresightPivot(worldState, assets, seat, optics);
+			Vec3 origin = pivot != null
+				? pivot
+				: ((cam != null && cam.isInitialized()) ? cam.position() : player.getEyePosition(1.0f));
+			Vec3 farTarget = origin.add(dir.scale(VehicleInputController.MAX_AIM_DISTANCE_M));
+			return VehicleInputController.sanitizeAimWorld(
+				new float[] {(float) farTarget.x, (float) farTarget.y, (float) farTarget.z}
+			);
+		}
+		if (cam != null && cam.isInitialized()) {
 			camPos = cam.position();
 			Vector3fc fwd = cam.forwardVector();
 			dir = new Vec3(fwd.x(), fwd.y(), fwd.z());
@@ -438,6 +453,46 @@ public final class Sector0Keybinds {
 		return VehicleInputController.sanitizeAimWorld(
 			new float[] {(float) target.x, (float) target.y, (float) target.z}
 		);
+	}
+
+	private static Vec3 resolveBoresightPivot(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		SeatBinding seat,
+		OpticsState optics
+	) {
+		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
+		if (vehicle == null) {
+			return null;
+		}
+		try {
+			VehicleAssets va = assets.get(vehicle.specId());
+			InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(
+				vehicle, va, Sector0WorldRenderer.frameTimeNs()
+			);
+			boolean rcws = optics.activeFirstPersonOpticRole(seat.vehicleId()) == OpticsState.FirstPersonOpticRole.RCWS;
+			String yawBone = rcws
+				? (va.spec().turret().rcwsYawBone() != null ? va.spec().turret().rcwsYawBone() : va.spec().turret().rcwsPitchBone())
+				: va.spec().turret().yawBone();
+			String pitchBone = rcws ? va.spec().turret().rcwsPitchBone() : va.spec().turret().pitchBone();
+			float[] yawPivotGeo = yawBone == null ? null : va.geo().findBone(yawBone).map(b -> b.pivot()).orElse(null);
+			if (yawPivotGeo == null) {
+				return resolveTurretPivot(worldState, assets, seat);
+			}
+			double[] yawWorld = interp.toWorldPoint(yawBone, yawPivotGeo, 2.0f);
+			float[] pitchPivotGeo = pitchBone == null ? null : va.geo().findBone(pitchBone).map(b -> b.pivot()).orElse(null);
+			if (pitchPivotGeo != null) {
+				double[] pitchWorld = interp.toWorldPoint(pitchBone, pitchPivotGeo, 2.0f);
+				org.joml.Vector3f up = interp.chassisRot().transform(new org.joml.Vector3f(0.0f, 1.0f, 0.0f));
+				double deltaH = (pitchWorld[0] - yawWorld[0]) * up.x
+					+ (pitchWorld[1] - yawWorld[1]) * up.y
+					+ (pitchWorld[2] - yawWorld[2]) * up.z;
+				return new Vec3(yawWorld[0] + up.x * deltaH, yawWorld[1] + up.y * deltaH, yawWorld[2] + up.z * deltaH);
+			}
+			return new Vec3(yawWorld[0], yawWorld[1], yawWorld[2]);
+		} catch (RuntimeException ex) {
+			return resolveTurretPivot(worldState, assets, seat);
+		}
 	}
 
 	private static Vec3 resolveTurretPivot(

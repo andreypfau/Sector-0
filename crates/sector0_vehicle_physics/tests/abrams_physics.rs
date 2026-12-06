@@ -1952,3 +1952,63 @@ fn unstabilized_rcws_does_not_compensate_hull_yaw_and_lrf_elevation_matches_drop
         sector0_vehicle_physics::compute_ballistic_elevation_rad(999_999.0, 100.0, 9.81) <= 0.25
     );
 }
+
+#[test]
+fn rolled_sixty_deg_single_track_tank_settles_flat_onto_both_tracks() {
+    let spec = load_abrams();
+    let terrain = TestTerrain::flat(64.0);
+    // Start tank tipped 60 deg laterally (~1.05 rad) slightly above flat ground (simulating ledge tip-over).
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.9, 0.0), 0.0);
+    state.roll_rad = 60.0_f32.to_radians();
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    for _ in 0..50 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        assert!(state.pos.is_finite() && state.roll_rad.is_finite());
+    }
+    assert!(
+        state.roll_rad.abs() < 0.08,
+        "tank tipped 60 deg onto one track must settle flat onto both tracks (not ride tilted at 60 deg), final roll={:.2} deg",
+        state.roll_rad.to_degrees()
+    );
+}
+
+#[test]
+fn turret_yaw_converges_sub_pixel_precisely_for_10x_gunner_optics() {
+    let spec = load_abrams();
+    let mut turret = TurretState::default();
+    let target_yaw = 12.345_f32.to_radians();
+    let aim = DVec3::new(
+        f64::from(-target_yaw.sin()) * 500.0,
+        0.0,
+        f64::from(-target_yaw.cos()) * 500.0,
+    );
+    for _ in 0..40 {
+        step_turret(
+            &mut turret,
+            Quat::IDENTITY,
+            DVec3::ZERO,
+            aim,
+            &spec.turret,
+            0.05,
+            true,
+            1.0,
+        );
+    }
+    let err_deg = (turret.yaw_rad - target_yaw).abs().to_degrees();
+    assert!(
+        err_deg < 0.015,
+        "turret must converge within 0.015 deg (<1 px at 10x zoom), got err={err_deg:.4} deg"
+    );
+}

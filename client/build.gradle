@@ -14,6 +14,15 @@ dependencies {
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
+loom {
+	runs {
+		client {
+			// Pin dev client username to an entry in repo ops.json so /s0 and /time commands work out of the box.
+			programArgs "--username", "Player375"
+		}
+	}
+}
+
 processResources {
 	inputs.property "version", project.version
 

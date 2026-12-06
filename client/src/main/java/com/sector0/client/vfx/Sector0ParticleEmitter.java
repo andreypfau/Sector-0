@@ -1,7 +1,11 @@
 package com.sector0.client.vfx;
 
+import com.sector0.client.input.VehicleCollisionHelper;
+import com.sector0.client.input.VehicleCollisionHelper.WorldObb;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
+import java.util.ArrayList;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.EngineKind;
 import com.sector0.client.model.VehicleSpec.ExhaustDef;
@@ -64,13 +68,13 @@ public final class Sector0ParticleEmitter {
 	}
 
 	private static final TerrainProfile PROF_MUD = new TerrainProfile(
-		0x281B10, 0.80f, 0x4E3824, 0x3C2A1A, 0x2F2014, 0x3C2A1A, 1.55f, true, false
+		0x281B10, 0.80f, 0x4E3824, 0x3C2A1A, 0x2F2014, 0x2B1D11, 1.75f, true, false
 	);
 	private static final TerrainProfile PROF_DIRT = new TerrainProfile(
-		0x362617, 0.74f, 0x624A32, 0x523A24, 0x422E1C, 0x4E3824, 1.10f, true, false
+		0x362617, 0.74f, 0x624A32, 0x523A24, 0x422E1C, 0x3A2816, 1.25f, true, false
 	);
 	private static final TerrainProfile PROF_GRASS = new TerrainProfile(
-		0x362617, 0.68f, 0x604932, 0x4E3722, 0x4C6830, 0x4E3824, 1.00f, true, false
+		0x362617, 0.68f, 0x604932, 0x4E3722, 0x4C6830, 0x3B2917, 1.15f, true, false
 	);
 	private static final TerrainProfile PROF_SAND = new TerrainProfile(
 		0x9A8252, 0.72f, 0xD6BF86, 0xCBB27A, 0xB89E66, 0xC9B07A, 1.05f, true, false
@@ -101,6 +105,7 @@ public final class Sector0ParticleEmitter {
 	private final ShellCasingPool casingPool;
 	private final CorpseRagdollPool ragdollPool;
 	private final MuzzleBlastPool muzzleBlastPool;
+	private final RagdollNpcManager ragdollNpcManager;
 	private final Map<Integer, Float> prevVelYByVehicle = new HashMap<>();
 	private final Map<Integer, Float> prevRpmByVehicle = new HashMap<>();
 	private final Map<Integer, Float> boreSmokeRemainingByVehicle = new HashMap<>();
@@ -126,11 +131,23 @@ public final class Sector0ParticleEmitter {
 		CorpseRagdollPool ragdollPool,
 		MuzzleBlastPool muzzleBlastPool
 	) {
+		this(worldState, assets, casingPool, ragdollPool, muzzleBlastPool, null);
+	}
+
+	public Sector0ParticleEmitter(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		ShellCasingPool casingPool,
+		CorpseRagdollPool ragdollPool,
+		MuzzleBlastPool muzzleBlastPool,
+		RagdollNpcManager ragdollNpcManager
+	) {
 		this.worldState = Objects.requireNonNull(worldState, "worldState");
 		this.assets = Objects.requireNonNull(assets, "assets");
 		this.casingPool = Objects.requireNonNull(casingPool, "casingPool");
 		this.ragdollPool = Objects.requireNonNull(ragdollPool, "ragdollPool");
 		this.muzzleBlastPool = Objects.requireNonNull(muzzleBlastPool, "muzzleBlastPool");
+		this.ragdollNpcManager = ragdollNpcManager;
 	}
 
 	public void tick(ClientLevel level) {
@@ -158,30 +175,43 @@ public final class Sector0ParticleEmitter {
 		for (VehicleClientEntity entity : worldState.vehicles()) {
 			tickVehicleParticles(level, entity, nowMs);
 		}
-		// Emit wispy supersonic vapor wake along active flying cannon projectiles to highlight ballistic arc.
+		// Emit expressive pixelated supersonic vapor wake + trailing ember along active flying tank cannon shells.
 		for (var proj : worldState.projectiles()) {
 			if (proj.caliberMm() >= 40.0f) {
 				double dx = proj.x() - proj.prevX();
 				double dy = proj.y() - proj.prevY();
 				double dz = proj.z() - proj.prevZ();
-				if (dx * dx + dy * dy + dz * dz >= 1.0) {
-					for (int i = 1; i <= 2; i++) {
-						double u = i * 0.45;
+				double stepDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+				if (stepDist >= 0.8) {
+					int puffs = Math.clamp((int) Math.round(stepDist / 4.2), 3, 10);
+					for (int i = 1; i <= puffs; i++) {
+						double u = (double) i / (puffs + 1);
 						muzzleBlastPool.spawnBillboard(
 							proj.prevX() + dx * u,
 							proj.prevY() + dy * u,
 							proj.prevZ() + dz * u,
-							(nextUnit() - 0.5f) * 0.20f,
-							0.14f + nextUnit() * 0.18f,
-							(nextUnit() - 0.5f) * 0.20f,
-							1.4f, 0.08f,
-							0.14f, 0.62f + nextUnit() * 0.22f,
+							(nextUnit() - 0.5f) * 0.25f,
+							0.16f + nextUnit() * 0.22f,
+							(nextUnit() - 0.5f) * 0.25f,
+							1.35f, 0.08f,
+							0.17f, 0.82f + nextUnit() * 0.28f,
 							(nextUnit() - 0.5f) * 1.4f,
-							0xECEAE2, 0xBCBFC4,
-							0.36f, false, false,
-							0.75f + nextUnit() * 0.35f
+							0xF2EEE2, 0xA8ACB2,
+							0.50f, false, false,
+							SpriteKind.SMOKE,
+							1.05f + nextUnit() * 0.35f
 						);
 					}
+					double invStep = 1.0 / stepDist;
+					muzzleBlastPool.spawnSpark(
+						proj.x() - dx * 0.15,
+						proj.y() - dy * 0.15,
+						proj.z() - dz * 0.15,
+						(float) (-dx * invStep * 3.2 + (nextUnit() - 0.5f) * 1.4f),
+						0.4f + nextUnit() * 0.8f,
+						(float) (-dz * invStep * 3.2 + (nextUnit() - 0.5f) * 1.4f),
+						0.18f, 0xFFDC78
+					);
 				}
 			}
 		}
@@ -191,8 +221,33 @@ public final class Sector0ParticleEmitter {
 		prevBrokenTracksByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		lastTrackStampByKey.keySet().removeIf(key -> worldState.vehicle((int) (key >> 1)).isEmpty());
 
-		casingPool.step(TICK_DT_S, solidQuery);
+		List<WorldObb> casingColliders = collectCasingSolidColliders(nowMs);
+		casingPool.step(TICK_DT_S, solidQuery, casingColliders);
 		ragdollPool.step(TICK_DT_S, solidQuery);
+	}
+
+	private List<WorldObb> collectCasingSolidColliders(long nowMs) {
+		if (casingPool.isEmpty()) {
+			return List.of();
+		}
+		List<WorldObb> out = new ArrayList<>(24);
+		for (VehicleClientEntity veh : worldState.vehicles()) {
+			try {
+				VehicleAssets va = assets.get(veh.specId());
+				InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(veh, va, nowMs);
+				out.addAll(VehicleCollisionHelper.buildSolidCollisionObbs(
+					interp, va.spec(), va.geo(), veh.isTurretDetached()
+				));
+			} catch (RuntimeException ignored) {
+			}
+		}
+		if (ragdollNpcManager != null && !ragdollNpcManager.isEmpty()) {
+			ragdollNpcManager.collectCollisionObbs(out);
+		}
+		if (!ragdollPool.active().isEmpty()) {
+			ragdollPool.collectCollisionObbs(out);
+		}
+		return out;
 	}
 
 	/**
@@ -257,27 +312,53 @@ public final class Sector0ParticleEmitter {
 				boreSmokeRemainingByVehicle.put(owner.vehicleId(), 2.5f);
 			}
 		} else {
-			// Crisp soft tan-grey MG muzzle haze + bright golden micro flash (reference video style).
+			// Punchy crisp MG muzzle burst ("small explosion"): pixel starburst flash + forward micro-sparks + smoke puff.
+			Vector3f mgDir = new Vector3f(svel[0], svel[1], svel[2]);
+			if (mgDir.lengthSquared() > 1e-4f) {
+				mgDir.normalize();
+			} else {
+				mgDir.set(0.0f, 0.0f, -1.0f);
+			}
 			muzzleBlastPool.spawnBillboard(
-				origin[0], origin[1], origin[2],
-				(nextUnit() - 0.5f) * 0.6f, 0.45f + nextUnit() * 0.35f, (nextUnit() - 0.5f) * 0.6f,
-				2.0f, 0.28f,
-				0.18f, 0.72f,
-				(nextUnit() - 0.5f) * 1.8f,
-				0xC6C2B4, 0x8E9296,
-				0.36f, false, true,
-				0.58f
-			);
-			muzzleBlastPool.spawnBillboard(
-				origin[0], origin[1], origin[2],
-				0.0f, 0.12f, 0.0f,
-				3.2f, 0.0f,
-				0.16f, 0.34f,
-				0.0f,
-				0xFFF4B8, 0xFF8C24,
-				0.74f, true, true,
+				origin[0] + mgDir.x * 0.14,
+				origin[1] + mgDir.y * 0.14,
+				origin[2] + mgDir.z * 0.14,
+				mgDir.x * 1.1f, mgDir.y * 1.1f + 0.08f, mgDir.z * 1.1f,
+				3.8f, 0.0f,
+				0.26f, 0.52f,
+				(nextUnit() - 0.5f) * 3.0f,
+				0xFFF8CC, 0xFF7B1C,
+				0.92f, true, true,
+				SpriteKind.FLASH,
 				0.10f
 			);
+			muzzleBlastPool.spawnBillboard(
+				origin[0] + mgDir.x * 0.22,
+				origin[1] + mgDir.y * 0.22,
+				origin[2] + mgDir.z * 0.22,
+				mgDir.x * 1.6f + (nextUnit() - 0.5f) * 0.65f,
+				mgDir.y * 1.6f + 0.45f + nextUnit() * 0.35f,
+				mgDir.z * 1.6f + (nextUnit() - 0.5f) * 0.65f,
+				2.1f, 0.28f,
+				0.18f, 0.78f,
+				(nextUnit() - 0.5f) * 1.8f,
+				0xD0CCC0, 0x8C9094,
+				0.44f, false, true,
+				SpriteKind.SMOKE,
+				0.62f
+			);
+			for (int i = 0; i < 2; i++) {
+				muzzleBlastPool.spawnSpark(
+					origin[0] + mgDir.x * 0.12,
+					origin[1] + mgDir.y * 0.12,
+					origin[2] + mgDir.z * 0.12,
+					mgDir.x * (6.5f + nextUnit() * 4.5f) + (nextUnit() - 0.5f) * 2.4f,
+					mgDir.y * (6.5f + nextUnit() * 4.5f) + (nextUnit() - 0.5f) * 2.4f,
+					mgDir.z * (6.5f + nextUnit() * 4.5f) + (nextUnit() - 0.5f) * 2.4f,
+					0.12f + nextUnit() * 0.06f,
+					0xFFE898
+				);
+			}
 		}
 	}
 
@@ -594,15 +675,30 @@ public final class Sector0ParticleEmitter {
 				}
 			}
 			case NON_PENETRATION -> {
+				// Crisp pixelated bullet/non-pen starburst impact flash + dust puff.
 				muzzleBlastPool.spawnBillboard(
 					pos[0], pos[1], pos[2],
-					n[0] * 2.2f, n[1] * 2.2f + 0.5f, n[2] * 2.2f,
-					3.0f, 0.4f,
-					0.18f, 0.62f,
-					(nextUnit() - 0.5f) * 2.0f,
-					0xFFE49C, 0xD86820,
-					0.72f, true, true,
-					0.18f
+					n[0] * 1.6f, n[1] * 1.6f + 0.3f, n[2] * 1.6f,
+					3.4f, 0.2f,
+					0.22f, 0.62f,
+					(nextUnit() - 0.5f) * 2.4f,
+					0xFFF2B8, 0xE66A1A,
+					0.86f, true, true,
+					SpriteKind.FLASH,
+					0.14f
+				);
+				muzzleBlastPool.spawnBillboard(
+					pos[0] + n[0] * 0.08, pos[1] + n[1] * 0.08, pos[2] + n[2] * 0.08,
+					n[0] * 1.4f + (nextUnit() - 0.5f) * 0.9f,
+					n[1] * 1.2f + 0.45f,
+					n[2] * 1.4f + (nextUnit() - 0.5f) * 0.9f,
+					1.9f, 0.22f,
+					0.18f, 0.72f,
+					(nextUnit() - 0.5f) * 1.6f,
+					0x9A968E, 0x6E6C68,
+					0.56f, false, false,
+					SpriteKind.SMOKE,
+					0.75f
 				);
 			}
 		}
@@ -724,9 +820,9 @@ public final class Sector0ParticleEmitter {
 		VehicleState curr = entity.currState();
 		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(entity, va, nowMs);
 
-		// Dirt gradually dries/shakes off over time (3x faster when driving through water or rain).
+		// Dry mud lingers on tracks/skirts for ~14 minutes; driving through water or rain washes it off briskly.
 		boolean washed = isVehicleGettingWashed(level, curr.pos());
-		entity.decayDirt(washed ? TICK_DT_S * 3.0f : TICK_DT_S);
+		entity.decayDirt(washed ? TICK_DT_S * 6.0f : TICK_DT_S * 0.14f);
 
 		boolean leftBroken = entity.isTrackDestroyed(false);
 		boolean rightBroken = entity.isTrackDestroyed(true);
@@ -995,7 +1091,7 @@ public final class Sector0ParticleEmitter {
 		if (best == null) {
 			return;
 		}
-		float gain = Math.min(0.025f, driveIntensity * 0.0075f * best.dirtMult() * TICK_DT_S);
+		float gain = Math.min(0.06f, driveIntensity * 0.028f * best.dirtMult() * TICK_DT_S);
 		if (gain > 1e-5f) {
 			entity.accumulateDirt(gain, best.dirtTintRgb());
 		}

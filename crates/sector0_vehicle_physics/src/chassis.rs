@@ -262,22 +262,40 @@ pub fn step_chassis(
 
         let grounded_total = susp_l.grounded_count + susp_r.grounded_count;
         let grounded_frac = (grounded_total as f32 / total_wheels as f32).clamp(0.0, 1.0);
-        // Track weight concentrates onto whichever roadwheels have contact (Coulomb friction),
-        // so cresting a ramp with >= 2 grounded wheels (or >= 1 per side) retains full low-gear grip.
-        let traction_grip = if grounded_total == 0 {
-            0.0
-        } else if (susp_l.grounded_count >= 1 && susp_r.grounded_count >= 1) || grounded_total >= 2
-        {
-            (grounded_total as f32 / 3.0).clamp(0.75, 1.0)
+        let both_sides_grounded = susp_l.grounded_count >= 1 && susp_r.grounded_count >= 1;
+        // Track weight concentrates onto whichever roadwheels have contact, except when severely
+        // rolled onto a single track (prevents driving sideways balanced at ~60 deg on 1 track).
+        let roll_abs = state.roll_rad.abs();
+        let roll_grip_penalty = if both_sides_grounded {
+            (1.0 - (roll_abs - 0.55).max(0.0) / 0.40).clamp(0.35, 1.0)
         } else {
-            0.45
+            (1.0 - (roll_abs - 0.18).max(0.0) / 0.30).clamp(0.05, 1.0)
         };
+        let base_traction_grip = if grounded_total == 0 {
+            0.0
+        } else if both_sides_grounded {
+            (grounded_total as f32 / 3.0).clamp(0.75, 1.0)
+        } else if grounded_total >= 2 {
+            // Single-track contact only: capped traction while tilted so the hull settles instead of riding on 1 track.
+            0.35 * roll_grip_penalty
+        } else {
+            0.25 * roll_grip_penalty
+        };
+        let traction_grip = base_traction_grip
+            * if both_sides_grounded {
+                roll_grip_penalty
+            } else {
+                1.0
+            };
         let both_tracks_intact = mobility.left_track_intact && mobility.right_track_intact;
         let any_track_intact = mobility.left_track_intact || mobility.right_track_intact;
 
         let vel_vec = state.vel.as_vec3();
         let v_fwd = vel_vec.dot(fwd);
-        let v_lat = vel_vec.dot(right);
+        // Project lateral track grip onto the horizontal ground plane so rolled hulls never convert
+        // downward gravity (`vel.y`) into upward anti-gravity lift or self-reinforcing overturning torque!
+        let right_horiz = Vec3::new(right.x, 0.0, right.z).normalize_or_zero();
+        let v_lat = vel_vec.dot(right_horiz);
 
         // Longitudinal traction force (kN).
         let mut force_world = susp_l.force_world_kn + susp_r.force_world_kn;
@@ -355,7 +373,7 @@ pub fn step_chassis(
         } else {
             fwd
         };
-        let f_traction_world = traction_fwd * f_long_kn + right * f_lat_kn;
+        let f_traction_world = traction_fwd * f_long_kn + right_horiz * f_lat_kn;
         force_world += f_traction_world;
 
         // Differential steering & neutral steer yaw torque + CG lever-arm pitch/roll weight transfer.
@@ -407,12 +425,28 @@ pub fn step_chassis(
         };
         torque_world += up * (yaw_err * yaw_gain);
 
-        // Passive pitch/roll damping + mild air/ground angular stabilization.
+        // Passive pitch/roll damping + physical gravity righting moment when tipped onto a single track.
+        // Wide-gauge 65t MBTs (3.0 m track width, low CG) cannot balance steadily at 60 deg on one track edge.
         let ang_local = rot.inverse() * state.angular_vel;
+        let mut righting_roll_torque = 0.0_f32;
+        if grounded_total > 0 && !both_sides_grounded && state.roll_rad.abs() > 0.12 {
+            let excess_roll = state.roll_rad.abs() - 0.12;
+            let righting_k = hull.inertia_local.z * (4.2 + excess_roll * 7.5);
+            righting_roll_torque = -state.roll_rad.signum() * excess_roll * righting_k;
+        } else if grounded_total > 0 && state.roll_rad.abs() > 0.42 {
+            let excess_roll = state.roll_rad.abs() - 0.42;
+            righting_roll_torque =
+                -state.roll_rad.signum() * excess_roll * hull.inertia_local.z * 6.5;
+        }
+        let roll_damp_mult = if !both_sides_grounded && state.roll_rad.abs() > 0.20 {
+            2.4
+        } else {
+            0.65
+        };
         let damp_local = Vec3::new(
             -ang_local.x * hull.inertia_local.x * 0.65,
             0.0,
-            -ang_local.z * hull.inertia_local.z * 0.65,
+            -ang_local.z * hull.inertia_local.z * roll_damp_mult + righting_roll_torque,
         );
         torque_world += rot * damp_local;
 
@@ -437,7 +471,17 @@ pub fn step_chassis(
         let (yaw_next, pitch_next, roll_next) = q_next.to_euler(EulerRot::YXZ);
         state.yaw_rad = yaw_next;
         state.pitch_rad = pitch_next.clamp(-1.15, 1.15);
-        state.roll_rad = roll_next.clamp(-1.15, 1.15);
+        // Cap lateral roll below self-sustaining 1-track balance (~39 deg) so ledge drops settle flat onto both tracks.
+        let clamped_roll = roll_next.clamp(-0.68, 0.68);
+        if (clamped_roll - roll_next).abs() > 1e-4 {
+            // Cancel outward roll angular velocity when hitting the roll stop.
+            let mut local_w = q_next.inverse() * state.angular_vel;
+            if local_w.z * roll_next.signum() > 0.0 {
+                local_w.z = 0.0;
+                state.angular_vel = q_next * local_w;
+            }
+        }
+        state.roll_rad = clamped_roll;
 
         // Full perimeter + underside + upper-hull OBB-vs-voxel separation.
         resolve_hull_terrain_constraints(
@@ -633,7 +677,7 @@ fn resolve_hull_terrain_constraints(
             let (yaw_c, pitch_c, roll_c) = q_corr.to_euler(EulerRot::YXZ);
             state.yaw_rad = yaw_c;
             state.pitch_rad = pitch_c.clamp(-1.15, 1.15);
-            state.roll_rad = roll_c.clamp(-1.15, 1.15);
+            state.roll_rad = roll_c.clamp(-0.68, 0.68);
 
             // Damp downward velocity smoothly with bounded upward impulse (<= 1.1G per substep).
             let v_c = state.vel.as_vec3() + state.angular_vel.cross(deepest_r);

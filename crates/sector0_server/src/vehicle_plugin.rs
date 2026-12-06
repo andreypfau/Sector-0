@@ -71,6 +71,9 @@ pub(crate) const BARREL_ENTITY_HALF_Y_M: f32 = 0.36;
 const BARREL_BLOCK_PROBE_RADIUS_M: f32 = 0.14;
 const BARREL_THUD_MIN_RATE_RAD_S: f32 = 0.15;
 const BARREL_THUD_COOLDOWN_S: f32 = 0.35;
+const BARREL_CLEAR_RESET_S: f32 = 0.25;
+const RCWS_BARREL_CLEARANCE_GEO: f32 = 0.45;
+const RCWS_FIRE_CHECK_DIST_M: f32 = 3.8;
 const ESS_EMIT_INTERVAL_S: f32 = 0.45;
 const MAX_ACTIVE_SMOKE_CLOUDS: usize = 48;
 const BARREL_PLAYER_KNOCK_MIN_SPEED_MPS: f32 = 2.2;
@@ -289,6 +292,8 @@ pub struct Vehicle {
     pub hunter_killer_hold_yaw_world: Option<f32>,
     pub hunter_killer_slew_target: Option<glam::DVec3>,
     pub barrel_thud_cooldown_s: f32,
+    pub barrel_wall_blocked: bool,
+    pub barrel_clear_time_s: f32,
     pub repair_active: bool,
     pub repair_elapsed_s: f32,
     pub repair_duration_s: f32,
@@ -366,6 +371,8 @@ impl Vehicle {
             hunter_killer_hold_yaw_world: None,
             hunter_killer_slew_target: None,
             barrel_thud_cooldown_s: 0.0,
+            barrel_wall_blocked: false,
+            barrel_clear_time_s: 0.0,
             repair_active: false,
             repair_elapsed_s: 0.0,
             repair_duration_s: 0.0,
@@ -409,6 +416,8 @@ impl Vehicle {
         self.hunter_killer_active = false;
         self.hunter_killer_hold_yaw_world = None;
         self.hunter_killer_slew_target = None;
+        self.barrel_wall_blocked = false;
+        self.barrel_clear_time_s = 0.0;
         self.repair_active = false;
         self.repair_elapsed_s = 0.0;
         self.repair_duration_s = 0.0;
@@ -1033,6 +1042,12 @@ fn count_barrel_block_hits(
     hits
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BarrelBlockOutcome {
+    Clear,
+    Blocked { thud: Option<(glam::DVec3, f32)> },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_barrel_block_collision(
     view: &DimensionView<'_>,
@@ -1044,9 +1059,9 @@ fn resolve_barrel_block_collision(
     old_yaw: f32,
     old_pitch: f32,
     can_deflect: bool,
-) -> Option<(glam::DVec3, f32)> {
+) -> BarrelBlockOutcome {
     if v.damage.turret_detached {
-        return None;
+        return BarrelBlockOutcome::Clear;
     }
     let chassis_pos = v.chassis.pos;
     let chassis_rot = v.chassis.rotation();
@@ -1072,7 +1087,7 @@ fn resolve_barrel_block_collision(
     let cand_yaw = v.turret.yaw_rad;
     let cand_pitch = v.turret.pitch_rad;
     if hits_at(cand_yaw, cand_pitch) == 0 {
-        return None;
+        return BarrelBlockOutcome::Clear;
     }
 
     let old_hits = hits_at(old_yaw, old_pitch);
@@ -1094,7 +1109,12 @@ fn resolve_barrel_block_collision(
                 hi = mid;
             }
         }
-        wrap_angle_pi(old_yaw + delta_yaw * lo)
+        // Hold smoothly at the last clear angle (skip sub-milliradian micro-steps that jitter against wall faces).
+        if (delta_yaw * lo).abs() < 0.0015 {
+            old_yaw
+        } else {
+            wrap_angle_pi(old_yaw + delta_yaw * lo * 0.92)
+        }
     } else {
         old_yaw
     };
@@ -1117,14 +1137,21 @@ fn resolve_barrel_block_collision(
                     hi = mid;
                 }
             }
-            old_pitch + delta_pitch * lo
+            if (delta_pitch * lo).abs() < 0.0015 {
+                old_pitch
+            } else {
+                old_pitch + delta_pitch * lo * 0.92
+            }
         } else {
             old_pitch
         };
 
-    // 3) Passive wall deflection if chassis movement wedged the barrel into a solid block.
+    // 3) Passive wall deflection ONLY when actual chassis movement wedged the barrel into a block
+    // (never fire +/-0.05 rad nudges while parked pressing aim against a wall, which caused turret jitter).
+    let chassis_moving =
+        v.chassis.vel.length_squared() > 0.08 || v.chassis.angular_vel.length_squared() > 0.01;
     let mut best_hits = hits_at(resolved_yaw, resolved_pitch);
-    if best_hits > 0 && can_deflect {
+    if best_hits > 0 && can_deflect && chassis_moving {
         let min_p = spec.turret.min_pitch_deg.to_radians();
         let max_p = spec.turret.max_pitch_deg.to_radians();
         let nudges: [(f32, f32); 10] = [
@@ -1163,7 +1190,7 @@ fn resolve_barrel_block_collision(
     let arrested_pitch = (cand_pitch - resolved_pitch).abs();
     let desired_rate = (wrap_angle_pi(cand_yaw - old_yaw).abs() + (cand_pitch - old_pitch).abs())
         / FIXED_TICK_DT_S;
-    if (arrested_yaw > 0.002 || arrested_pitch > 0.002)
+    let thud = if (arrested_yaw > 0.002 || arrested_pitch > 0.002)
         && desired_rate >= BARREL_THUD_MIN_RATE_RAD_S
     {
         let muzzle = main_barrel_world_segment_at(
@@ -1179,9 +1206,265 @@ fn resolve_barrel_block_collision(
         .map(|(_, e, _)| e)
         .unwrap_or(chassis_pos);
         let intensity = (desired_rate / 0.8).clamp(0.35, 1.0);
-        return Some((muzzle, intensity));
+        Some((muzzle, intensity))
+    } else {
+        None
+    };
+    BarrelBlockOutcome::Blocked { thud }
+}
+
+/// World-space inverse-transformed cuboid obstacle from non-RCWS `.geo.json` bones
+/// (turret roof, gunner sight doghouse, CITV, hatches, hull) for generic multi-tank RCWS clearance.
+#[derive(Debug, Clone, Copy)]
+struct SelfObstacleBox {
+    world_to_cube: glam::Mat4,
+    min: glam::Vec3,
+    max: glam::Vec3,
+}
+
+fn collect_rcws_self_obstacles(
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+) -> Vec<SelfObstacleBox> {
+    let rcws_yaw_bone = spec.turret.rcws_yaw_bone.as_deref();
+    let rcws_pitch_bone = spec.turret.rcws_pitch_bone.as_deref();
+    let mut out = Vec::new();
+    for bone in &geo.bones {
+        if rcws_yaw_bone.is_some_and(|ry| is_descendant_bone(geo, &bone.name, ry))
+            || rcws_pitch_bone.is_some_and(|rp| is_descendant_bone(geo, &bone.name, rp))
+        {
+            continue;
+        }
+        let lower = bone.name.to_ascii_lowercase();
+        if lower.contains("wheel")
+            || lower.contains("track")
+            || lower.contains("idler")
+            || lower.contains("sprocket")
+        {
+            continue;
+        }
+        let Some(bone_mat) = bones.get(&bone.name) else {
+            continue;
+        };
+        for cube in &bone.cubes {
+            let sx = cube.size[0].abs();
+            let sy = cube.size[1].abs();
+            let sz = cube.size[2].abs();
+            // Skip tiny rivets/bolts and tall thin whip radio antennas.
+            if sx.max(sy).max(sz) < 1.5 {
+                continue;
+            }
+            if sx.min(sz) < 1.5 && sy > 4.0 {
+                continue;
+            }
+            // Only upper hull, turret roof, sights, hatches, and barrel can obstruct roof-mounted RCWS.
+            let floor_cut_geo = 0.875 * spec.units_per_meter.max(1.0);
+            if cube.origin[1] + sy < floor_cut_geo {
+                continue;
+            }
+            let cube_mat = if let Some(rot_deg) = cube.rotation {
+                let p = glam::Vec3::from_array(cube.pivot.unwrap_or(bone.pivot));
+                let r = sector0_data::geo::bedrock_rotation_to_quat(rot_deg);
+                bone_mat
+                    * glam::Mat4::from_translation(p)
+                    * glam::Mat4::from_quat(r)
+                    * glam::Mat4::from_translation(-p)
+            } else {
+                bone_mat
+            };
+            let world_to_cube = cube_mat.inverse();
+            if !world_to_cube.is_finite() {
+                continue;
+            }
+            let inf = cube.inflate.max(0.0);
+            let min = glam::Vec3::new(
+                cube.origin[0] - inf,
+                cube.origin[1] - inf,
+                cube.origin[2] - inf,
+            );
+            let max = glam::Vec3::new(
+                cube.origin[0] + cube.size[0] + inf,
+                cube.origin[1] + cube.size[1] + inf,
+                cube.origin[2] + cube.size[2] + inf,
+            );
+            out.push(SelfObstacleBox {
+                world_to_cube,
+                min,
+                max,
+            });
+        }
     }
-    None
+    out
+}
+
+fn segment_hits_self_obstacles(
+    obstacles: &[SelfObstacleBox],
+    start_world: glam::Vec3,
+    end_world: glam::Vec3,
+    pad_geo: f32,
+) -> bool {
+    let pad = glam::Vec3::splat(pad_geo.max(0.0));
+    for obs in obstacles {
+        let o = obs.world_to_cube.transform_point3(start_world);
+        let e = obs.world_to_cube.transform_point3(end_world);
+        let d = e - o;
+        let len = d.length();
+        if !len.is_finite() || len < 1e-5 {
+            continue;
+        }
+        if ray_aabb_hit_dist(o, d / len, obs.min - pad, obs.max + pad, len).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn rcws_world_ray_at_pitch(
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    v: &Vehicle,
+    rcws_pitch_rad: f32,
+) -> Option<(glam::Vec3, glam::Vec3, glam::Vec3)> {
+    let rcws_w = spec.weapons.iter().find(|w| w.role == WeaponRole::RcwsMg)?;
+    let bones = BoneWorldTransforms::from_vehicle_pose(
+        geo,
+        spec,
+        v.chassis.pos,
+        v.chassis.rotation(),
+        v.turret.yaw_rad,
+        v.turret.pitch_rad,
+        v.turret.rcws_yaw_rad,
+        rcws_pitch_rad,
+    );
+    let mat = bones.get(&rcws_w.parent_bone)?;
+    let pivot_geo = spec
+        .turret
+        .rcws_pitch_bone
+        .as_deref()
+        .and_then(|n| geo.find_bone(n))
+        .or_else(|| geo.find_bone(&rcws_w.parent_bone))
+        .map(|b| glam::Vec3::from_array(b.pivot))
+        .unwrap_or(glam::Vec3::ZERO);
+    let pivot_w = mat.transform_point3(pivot_geo);
+    let muzzle_w = mat.transform_point3(glam::Vec3::from_array(rcws_w.muzzle_pos));
+    let dir_w = mat
+        .transform_vector3(glam::Vec3::from_array(rcws_w.muzzle_dir))
+        .normalize_or_zero();
+    if !pivot_w.is_finite() || !muzzle_w.is_finite() || dir_w.length_squared() < 1e-6 {
+        return None;
+    }
+    Some((pivot_w, muzzle_w, dir_w))
+}
+
+/// Elevates the RCWS gun cleanly over any own-vehicle `.geo.json` roof obstruction (sight doghouse,
+/// CITV, hatches, turret cheeks) so the roof MG never clips through its own tank.
+/// Returns `true` if the gun had to be pushed upward to clear own-vehicle geometry (inhibiting self-fire).
+fn enforce_rcws_self_clearance(
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    v: &mut Vehicle,
+    obstacles: &[SelfObstacleBox],
+) -> bool {
+    if v.damage.turret_detached || obstacles.is_empty() {
+        return false;
+    }
+    let Some((pivot_w, muzzle_w, dir_w)) =
+        rcws_world_ray_at_pitch(geo, spec, v, v.turret.rcws_pitch_rad)
+    else {
+        return false;
+    };
+    let barrel_len = (muzzle_w - pivot_w).length().max(0.5);
+    // Trace along the true bore centerline ending at `muzzle_w` (not lower trunnion pivot) so -1.3 deg 40m fire clears GPS doghouse cleanly.
+    let start_w = muzzle_w - dir_w * (barrel_len - 0.22).max(0.1);
+    let check_end_w = muzzle_w + dir_w * 0.28;
+    if !segment_hits_self_obstacles(obstacles, start_w, check_end_w, RCWS_BARREL_CLEARANCE_GEO) {
+        return false;
+    }
+
+    let max_pitch = spec.turret.rcws_max_pitch_deg.to_radians();
+    let cur_pitch = v.turret.rcws_pitch_rad;
+    if cur_pitch >= max_pitch {
+        return true;
+    }
+
+    // Find lowest non-clipping elevation above current pitch (coarse 2-deg sweep + 5-step binary refine).
+    let step_rad = 2.0_f32.to_radians();
+    let mut hi = cur_pitch;
+    let mut found_clear = false;
+    while hi < max_pitch {
+        hi = (hi + step_rad).min(max_pitch);
+        if let Some((p, m, d)) = rcws_world_ray_at_pitch(geo, spec, v, hi) {
+            let len = (m - p).length().max(0.5);
+            if !segment_hits_self_obstacles(
+                obstacles,
+                m - d * (len - 0.22).max(0.1),
+                m + d * 0.28,
+                RCWS_BARREL_CLEARANCE_GEO,
+            ) {
+                found_clear = true;
+                break;
+            }
+        }
+    }
+    if !found_clear {
+        v.turret.rcws_pitch_rad = max_pitch;
+        return true;
+    }
+    let mut lo = (hi - step_rad).max(cur_pitch);
+    for _ in 0..5 {
+        let mid = 0.5 * (lo + hi);
+        if let Some((p, m, d)) = rcws_world_ray_at_pitch(geo, spec, v, mid) {
+            let len = (m - p).length().max(0.5);
+            if segment_hits_self_obstacles(
+                obstacles,
+                m - d * (len - 0.22).max(0.1),
+                m + d * 0.28,
+                RCWS_BARREL_CLEARANCE_GEO,
+            ) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+    v.turret.rcws_pitch_rad = hi.clamp(cur_pitch, max_pitch);
+    true
+}
+
+fn is_rcws_fire_line_blocked_by_self(
+    geo: &GeoModel,
+    obstacles: &[SelfObstacleBox],
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    pivot_world: glam::DVec3,
+    muzzle_world: glam::DVec3,
+    dir_d: glam::DVec3,
+) -> bool {
+    let dir_f = dir_d.as_vec3();
+    let barrel_len = (muzzle_world - pivot_world).length().max(0.5);
+    let bore_start = muzzle_world - dir_d * (barrel_len - 0.22).max(0.1);
+    let start_f = bore_start.as_vec3();
+    let end_f = (muzzle_world + dir_d * f64::from(RCWS_FIRE_CHECK_DIST_M)).as_vec3();
+    if segment_hits_self_obstacles(obstacles, start_f, end_f, 0.20) {
+        return true;
+    }
+    let max_dist = (muzzle_world - bore_start).length() as f32 + RCWS_FIRE_CHECK_DIST_M;
+    let rcws_yaw_bone = spec.turret.rcws_yaw_bone.as_deref();
+    let rcws_pitch_bone = spec.turret.rcws_pitch_bone.as_deref();
+    trace_armor_layers(spec, bones, bore_start, dir_d)
+        .into_iter()
+        .find(|hit| {
+            // Skip any gun-shield / armored housing plate mounted on the RCWS itself.
+            let parent = spec
+                .armor_plates
+                .get(hit.plate_index)
+                .map(|p| p.parent_bone.as_str())
+                .unwrap_or("");
+            !(rcws_yaw_bone.is_some_and(|ry| is_descendant_bone(geo, parent, ry))
+                || rcws_pitch_bone.is_some_and(|rp| is_descendant_bone(geo, parent, rp)))
+        })
+        .is_some_and(|hit| hit.t_enter <= max_dist && dir_f.length_squared() > 0.5)
 }
 
 fn seat_world_pos(geo: &GeoModel, spec: &VehicleSpec, v: &Vehicle, seat_id: &str) -> Option<DVec3> {
@@ -2511,7 +2794,7 @@ pub fn step_vehicles(
             firepower.turret_traverse_mult,
         );
         let can_deflect = !v.damage.knocked_out && firepower.turret_traverse_mult > 0.0;
-        if let Some((thud_pos, thud_intensity)) = resolve_barrel_block_collision(
+        match resolve_barrel_block_collision(
             &view,
             blocks,
             &tick_broken.0,
@@ -2521,19 +2804,38 @@ pub fn step_vehicles(
             old_turret_yaw,
             old_turret_pitch,
             can_deflect,
-        ) && v.barrel_thud_cooldown_s <= 0.0
-        {
-            v.barrel_thud_cooldown_s = BARREL_THUD_COOLDOWN_S;
-            broadcast_sector0(
-                &mut packets,
-                sessions.iter().copied(),
-                &ServerMessage::VehicleCue(VehicleCueMsg {
-                    vehicle_id: v.id,
-                    kind: VehicleCueKind::BarrelBlockThud,
-                    pos: thud_pos.to_array(),
-                    intensity: thud_intensity,
-                }),
-            );
+        ) {
+            BarrelBlockOutcome::Clear => {
+                if v.barrel_wall_blocked {
+                    v.barrel_clear_time_s += dt;
+                    if v.barrel_clear_time_s >= BARREL_CLEAR_RESET_S {
+                        v.barrel_wall_blocked = false;
+                        v.barrel_clear_time_s = 0.0;
+                    }
+                }
+            }
+            BarrelBlockOutcome::Blocked { thud } => {
+                v.barrel_clear_time_s = 0.0;
+                // Rising-edge thud only: holding barrel pressed against a wall stays silent & steady.
+                if !v.barrel_wall_blocked {
+                    v.barrel_wall_blocked = true;
+                    if let Some((thud_pos, thud_intensity)) = thud
+                        && v.barrel_thud_cooldown_s <= 0.0
+                    {
+                        v.barrel_thud_cooldown_s = BARREL_THUD_COOLDOWN_S;
+                        broadcast_sector0(
+                            &mut packets,
+                            sessions.iter().copied(),
+                            &ServerMessage::VehicleCue(VehicleCueMsg {
+                                vehicle_id: v.id,
+                                kind: VehicleCueKind::BarrelBlockThud,
+                                pos: thud_pos.to_array(),
+                                intensity: thud_intensity,
+                            }),
+                        );
+                    }
+                }
+            }
         }
         v.turret_yaw_rate_rad_s = if v.damage.turret_detached {
             0.0
@@ -2541,6 +2843,11 @@ pub fn step_vehicles(
             wrap_angle_pi(v.turret.yaw_rad - old_turret_yaw) / dt
         };
         let rcws_bones = compute_vehicle_bones(geo, spec, &v);
+        let rcws_obstacles = if spec.weapons.iter().any(|w| w.role == WeaponRole::RcwsMg) {
+            collect_rcws_self_obstacles(geo, spec, &rcws_bones)
+        } else {
+            Vec::new()
+        };
         let rcws_pivot = spec
             .turret
             .rcws_yaw_bone
@@ -2569,6 +2876,7 @@ pub fn step_vehicles(
             stabilizer_on,
             rcws_mult,
         );
+        let rcws_clamped_by_self = enforce_rcws_self_clearance(geo, spec, &mut v, &rcws_obstacles);
 
         let bones = compute_vehicle_bones(geo, spec, &v);
 
@@ -2724,6 +3032,51 @@ pub fn step_vehicles(
                     continue;
                 }
             }
+            // Check muzzle transform & RCWS own-tank fire-inhibit BEFORE consuming ammo or starting cooldown.
+            let Some(bmat) = bones.get(&w.parent_bone) else {
+                continue;
+            };
+            let origin_f = bmat.transform_point3(glam::Vec3::from_array(w.muzzle_pos));
+            let dir_f = bmat
+                .transform_vector3(glam::Vec3::from_array(w.muzzle_dir))
+                .normalize_or_zero();
+            if !origin_f.is_finite() || !dir_f.is_finite() || dir_f.length_squared() < 1e-8 {
+                continue;
+            }
+            let muzzle_world = glam::DVec3::new(
+                f64::from(origin_f.x),
+                f64::from(origin_f.y),
+                f64::from(origin_f.z),
+            );
+            let dir_d =
+                glam::DVec3::new(f64::from(dir_f.x), f64::from(dir_f.y), f64::from(dir_f.z));
+            let pivot_bone = match w.role {
+                WeaponRole::RcwsMg => spec
+                    .turret
+                    .rcws_pitch_bone
+                    .as_deref()
+                    .or(spec.turret.rcws_yaw_bone.as_deref())
+                    .unwrap_or(&w.parent_bone),
+                WeaponRole::MainCannon | WeaponRole::CoaxMg => &spec.turret.pitch_bone,
+            };
+            let pivot_world_opt = bone_pivot_world(geo, &bones, pivot_bone);
+            if w.role == WeaponRole::RcwsMg
+                && (rcws_clamped_by_self
+                    || pivot_world_opt.is_some_and(|pw| {
+                        is_rcws_fire_line_blocked_by_self(
+                            geo,
+                            &rcws_obstacles,
+                            spec,
+                            &bones,
+                            pw,
+                            muzzle_world,
+                            dir_d,
+                        )
+                    }))
+            {
+                continue;
+            }
+
             let fired_main_slot = if w.role == WeaponRole::MainCannon {
                 let mut slot = v.loaded_ammo_slot;
                 if v.per_slot_ammo.get(usize::from(slot)).copied().unwrap_or(0) == 0 {
@@ -2764,38 +3117,11 @@ pub fn step_vehicles(
             let Some(shell) = shell_id.and_then(|id| spec.find_shell(id)) else {
                 continue;
             };
-            let Some(bmat) = bones.get(&w.parent_bone) else {
-                continue;
-            };
-            let origin_f = bmat.transform_point3(glam::Vec3::from_array(w.muzzle_pos));
-            let dir_f = bmat
-                .transform_vector3(glam::Vec3::from_array(w.muzzle_dir))
-                .normalize_or_zero();
-            if !origin_f.is_finite() || !dir_f.is_finite() || dir_f.length_squared() < 1e-8 {
-                continue;
-            }
-
-            let muzzle_world = glam::DVec3::new(
-                f64::from(origin_f.x),
-                f64::from(origin_f.y),
-                f64::from(origin_f.z),
-            );
-            let dir_d =
-                glam::DVec3::new(f64::from(dir_f.x), f64::from(dir_f.y), f64::from(dir_f.z));
 
             // Barrel-in-wall guard: raycast from gun pivot to muzzle so barrels poked into solid
             // walls detonate at the wall entry face instead of shooting through walls.
-            let pivot_bone = match w.role {
-                WeaponRole::RcwsMg => spec
-                    .turret
-                    .rcws_pitch_bone
-                    .as_deref()
-                    .or(spec.turret.rcws_yaw_bone.as_deref())
-                    .unwrap_or(&w.parent_bone),
-                WeaponRole::MainCannon | WeaponRole::CoaxMg => &spec.turret.pitch_bone,
-            };
             let mut spawn_origin = muzzle_world;
-            if let Some(pivot_world) = bone_pivot_world(geo, &bones, pivot_bone) {
+            if let Some(pivot_world) = pivot_world_opt {
                 let seg = muzzle_world - pivot_world;
                 let seg_len = seg.length();
                 if seg_len > 0.1 {

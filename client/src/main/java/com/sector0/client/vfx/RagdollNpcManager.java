@@ -1,5 +1,6 @@
 package com.sector0.client.vfx;
 
+import com.sector0.client.input.VehicleCollisionHelper.WorldObb;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
@@ -1662,6 +1663,44 @@ public final class RagdollNpcManager {
 					g.ax = g.ay = g.az = 0.0f;
 					g.resting = true;
 				}
+			}
+		}
+	}
+
+	/**
+	 * Collects solid oriented limb boxes for all active standing/ragdolled/dead NPCs and detached limbs
+	 * so spent shell casings physically bounce off soldiers and corpses.
+	 */
+	public void collectCollisionObbs(List<WorldObb> out) {
+		Objects.requireNonNull(out, "out");
+		for (TrackedNpc npc : npcs.values()) {
+			for (SoldierLimb limb : SoldierLimb.values()) {
+				LimbPose lp = npc.limbs[limb.index];
+				if (!lp.visible) {
+					continue;
+				}
+				Vector3f ax = lp.rot.transform(new Vector3f(1.0f, 0.0f, 0.0f));
+				Vector3f ay = lp.rot.transform(new Vector3f(0.0f, 1.0f, 0.0f));
+				Vector3f az = lp.rot.transform(new Vector3f(0.0f, 0.0f, 1.0f));
+				out.add(new WorldObb(
+					lp.x, lp.y, lp.z,
+					ax, ay, az,
+					Math.max(0.06f, limb.sizeX * lp.scaleX * 0.5f),
+					Math.max(0.06f, limb.sizeY * lp.scaleY * 0.5f),
+					Math.max(0.06f, limb.sizeZ * lp.scaleZ * 0.5f)
+				));
+			}
+			for (DetachedLimb dl : npc.detachedLimbs) {
+				Vector3f ax = dl.rot.transform(new Vector3f(1.0f, 0.0f, 0.0f));
+				Vector3f ay = dl.rot.transform(new Vector3f(0.0f, 1.0f, 0.0f));
+				Vector3f az = dl.rot.transform(new Vector3f(0.0f, 0.0f, 1.0f));
+				out.add(new WorldObb(
+					dl.x, dl.y, dl.z,
+					ax, ay, az,
+					dl.limb.sizeX * 0.5f,
+					dl.limb.sizeY * 0.5f,
+					dl.limb.sizeZ * 0.5f
+				));
 			}
 		}
 	}

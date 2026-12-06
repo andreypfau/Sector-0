@@ -5040,3 +5040,304 @@ fn moving_cancels_field_repair_and_armor_hits_broadcast_bone_local_hit_decals_an
         "armor impact must emit CrewVoice cue to shooter"
     );
 }
+
+#[test]
+fn barrel_held_against_wall_emits_single_thud_without_turret_jitter() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "WallThud",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    let tank_pos = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .pos
+    };
+
+    // Place a solid brick/stone wall right to the left-front of the barrel (+X side, z ahead of tank).
+    let stone_id = server
+        .blocks_resource()
+        .default_state("minecraft:stone")
+        .unwrap();
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        let wall_x = (tank_pos.x - 1.6).floor() as i32;
+        let z0 = (tank_pos.z - 6.5).floor() as i32;
+        let z1 = (tank_pos.z - 2.0).floor() as i32;
+        for z in z0..=z1 {
+            for dy in 0..=4 {
+                world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(wall_x, GROUND_SURFACE_Y + dy, z),
+                    new_state: stone_id,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+        }
+    }
+    server.ticks_all(2);
+
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // Continuously aim through the wall for 45 ticks (2.25 s, well past 6x cooldown intervals!).
+    let aim_into_wall = [
+        (tank_pos.x - 20.0) as f32,
+        (tank_pos.y + 2.0) as f32,
+        (tank_pos.z - 4.0) as f32,
+    ];
+    let mut thud_count = 0usize;
+    let mut yaw_samples: Vec<f32> = Vec::new();
+    for seq in 1..=45_u32 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: aim_into_wall,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_into_wall,
+            }),
+        );
+        let pkts = server.ticks_all(1);
+        for msg in decode_sector0_packets(&pkts) {
+            if let ServerMessage::VehicleCue(c) = msg
+                && c.vehicle_id == player_vid
+                && c.kind == sector0_protocol::messages::VehicleCueKind::BarrelBlockThud
+            {
+                thud_count += 1;
+            }
+        }
+        let world = server.dim_world();
+        let yaw = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .turret
+            .yaw_rad;
+        yaw_samples.push(yaw);
+    }
+
+    assert_eq!(
+        thud_count, 1,
+        "holding barrel pressed against a wall for 2.25s must emit exactly ONE impact thud, got {thud_count}"
+    );
+    // After settling against the wall (last 20 ticks), turret yaw must not jitter/oscillate!
+    let tail = &yaw_samples[25..];
+    let min_yaw = tail.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_yaw = tail.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (max_yaw - min_yaw) < 0.008,
+        "turret held against wall must not jitter: min_yaw={min_yaw:.4}, max_yaw={max_yaw:.4}"
+    );
+}
+
+#[test]
+fn rcws_elevates_above_roof_doghouse_and_inhibits_self_fire() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, gunner) = server.join_player_facing(
+        DRIVER_UUID,
+        "RcwsSafe",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    let tank_pos = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .pos
+    };
+
+    server.send_sector0(
+        gunner,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "rcws_mg".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // 1) Aim sharply downward straight forward over the GPS doghouse & turret roof while holding fire.
+    let aim_down_into_roof = [
+        (tank_pos.x + 0.6) as f32,
+        (tank_pos.y + 0.2) as f32,
+        (tank_pos.z - 5.5) as f32,
+    ];
+    let ammo_before = {
+        let world = server.dim_world();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        v.mg_mag_ammo.get(2).copied().unwrap_or(0)
+    };
+    let mut self_blocked_spawns = 0usize;
+    for seq in 1..=15_u32 {
+        server.send_sector0(
+            gunner,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: aim_down_into_roof,
+                fire_primary: true,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_down_into_roof,
+            }),
+        );
+        let pkts = server.ticks_all(1);
+        for msg in decode_sector0_packets(&pkts) {
+            if matches!(msg, ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == player_vid)
+            {
+                self_blocked_spawns += 1;
+            }
+        }
+    }
+
+    let (rcws_pitch_deg, ammo_after_down) = {
+        let world = server.dim_world();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        (
+            v.turret.rcws_pitch_rad.to_degrees(),
+            v.mg_mag_ammo.get(2).copied().unwrap_or(0),
+        )
+    };
+    assert!(
+        rcws_pitch_deg > -6.0,
+        "RCWS aiming down over forward GPS doghouse must elevate clear of roof (not clip at -15 deg), got {rcws_pitch_deg:.2} deg"
+    );
+    assert_eq!(
+        self_blocked_spawns, 0,
+        "RCWS aimed downward into own turret roof/doghouse must inhibit firing (not shoot through own tank)"
+    );
+    assert_eq!(
+        ammo_after_down, ammo_before,
+        "inhibited RCWS self-fire must not consume belt ammo"
+    );
+
+    // 2) Explicitly force rcws_pitch_rad = -14 deg into the GPS doghouse & verify fire is strictly inhibited!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.turret.rcws_yaw_rad = 0.0;
+                v.turret.rcws_pitch_rad = -14.0_f32.to_radians();
+                v.weapon_cooldowns_s.fill(0.0);
+            }
+        }
+    }
+    // Check that aiming level forward fires cleanly once clear!
+    let aim_level_forward = [
+        (tank_pos.x + 0.6) as f32,
+        (tank_pos.y + 3.0) as f32,
+        (tank_pos.z - 60.0) as f32,
+    ];
+    let mut level_spawns = 0usize;
+    for seq in 20..=26_u32 {
+        server.send_sector0(
+            gunner,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: aim_level_forward,
+                fire_primary: true,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_level_forward,
+            }),
+        );
+        let pkts = server.ticks_all(1);
+        for msg in decode_sector0_packets(&pkts) {
+            if matches!(msg, ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == player_vid)
+            {
+                level_spawns += 1;
+            }
+        }
+    }
+    assert!(
+        level_spawns > 0,
+        "RCWS aiming level forward above the GPS doghouse must fire normally"
+    );
+}

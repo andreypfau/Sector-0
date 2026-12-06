@@ -1,5 +1,6 @@
 package com.sector0.client.vfx;
 
+import com.sector0.client.input.VehicleCollisionHelper.WorldObb;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
@@ -511,6 +512,29 @@ public final class CorpseRagdollPool {
 
 	public List<RagdollInstance> active() {
 		return List.copyOf(ragdolls);
+	}
+
+	/**
+	 * Collects solid oriented limb boxes for all active corpse ragdolls so ejected shell casings
+	 * physically bounce off corpses as well as ragdoll NPCs and vehicles.
+	 */
+	public void collectCollisionObbs(List<WorldObb> out) {
+		Objects.requireNonNull(out, "out");
+		for (RagdollInstance r : ragdolls) {
+			for (LimbPart limb : r.limbs) {
+				BodyParticle b = limb.body;
+				Vector3f ax = b.rotation.transform(new Vector3f(1.0f, 0.0f, 0.0f));
+				Vector3f ay = b.rotation.transform(new Vector3f(0.0f, 1.0f, 0.0f));
+				Vector3f az = b.rotation.transform(new Vector3f(0.0f, 0.0f, 1.0f));
+				out.add(new WorldObb(
+					b.x, b.y, b.z,
+					ax, ay, az,
+					limb.kind.sizeX * 0.5f,
+					limb.kind.sizeY * 0.5f,
+					limb.kind.sizeZ * 0.5f
+				));
+			}
+		}
 	}
 
 	public void clear() {

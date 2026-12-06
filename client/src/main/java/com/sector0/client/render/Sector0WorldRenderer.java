@@ -65,6 +65,7 @@ import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.LightCoordsUtil;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
@@ -77,8 +78,6 @@ import org.joml.Vector3f;
  * {@link LevelRenderEvents#COLLECT_SUBMITS}.
  */
 public final class Sector0WorldRenderer {
-	private static final float HEAT_BONE_SCALE = 1.015f;
-	private static final float HEAT_NORMAL_PUSH_GEO = 0.03f;
 	private static final float MIN_TRACER_TRAVELED_M = 0.12f;
 	private static final int CHARRED_WRECK_TINT = 0xFF625B54;
 	private static final int FLIR_WRECK_TINT = 0xFF787878;
@@ -86,6 +85,9 @@ public final class Sector0WorldRenderer {
 	private static final EnumMap<OitStage, RenderPipeline> ADDITIVE_OIT_PIPELINES = new EnumMap<>(OitStage.class);
 	private static volatile RenderPipeline additiveClassicPipeline;
 	private static volatile RenderType additiveNoDepthQuads;
+	private static final EnumMap<OitStage, RenderPipeline> BARREL_HEAT_OIT_PIPELINES = new EnumMap<>(OitStage.class);
+	private static volatile RenderPipeline barrelHeatClassicPipeline;
+	private static volatile RenderType barrelHeatQuads;
 	private static volatile long currentFrameTimeNs;
 	private static BooleanSupplier flirActiveSupplier = () -> false;
 	private static BooleanSupplier nvgActiveSupplier = () -> false;
@@ -345,7 +347,8 @@ public final class Sector0WorldRenderer {
 				(pose, vc) -> {
 					emitBones(
 						pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint,
-						dirtLevel, dirtTintRgb, dirtSeed, cullRole, depletedEra, rupturedBone, rupturedSplitGeoZ
+						dirtLevel, dirtTintRgb, dirtSeed, va.spec().turret().yawBone(), cullRole,
+						depletedEra, rupturedBone, rupturedSplitGeoZ
 					);
 					emitTrackLinks(pose, vc, va.leftLinkQuads(), leftLinks, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed ^ 0x1A2B3C4D);
 					emitTrackLinks(pose, vc, va.rightLinkQuads(), rightLinks, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed ^ 0x5E6F7A8B);
@@ -380,7 +383,8 @@ public final class Sector0WorldRenderer {
 			}
 
 			submitHeatOverlays(
-				poseStack, translucentOrder, va, hullBones, prev.barrelHeat(), curr.barrelHeat(), alpha, cullRole
+				poseStack, translucentOrder, va, hullBones, prev.barrelHeat(), curr.barrelHeat(), alpha, cullRole,
+				rupturedBone, rupturedSplitGeoZ
 			);
 
 			if (nvgActive && (curr.flags() & Sector0Flags.FLAG_IR_SPOTLIGHT) != 0) {
@@ -394,9 +398,10 @@ public final class Sector0WorldRenderer {
 			));
 
 			if ((curr.flags() & Sector0Flags.FLAG_HEADLIGHTS) != 0 && !va.spec().headlights().isEmpty()) {
+				float nightFactor = computeHeadlightNightFactor(level, vx, vy, vz, partialTick);
 				List<LightQuad> lightQuads = HeadlightProjector.project(
 					va.spec().headlights(), hullBones, vx, vy, vz, chassisRot,
-					cam.x, cam.y, cam.z, solidQuery
+					cam.x, cam.y, cam.z, solidQuery, nightFactor
 				);
 				if (!lightQuads.isEmpty()) {
 					translucentOrder.submitCustomGeometry(poseStack, additiveNoDepthQuads(), (pose, vc) -> {
@@ -457,10 +462,13 @@ public final class Sector0WorldRenderer {
 			RenderTypes.entityCutoutCull(va.textureId()),
 			(pose, vc) -> emitBones(
 				pose, vc, va.geo(), turretBones, unitsPerMeter, light, tint,
-				0.0f, 0, 0, FirstPersonOpticRole.NONE, List.of(), null, Float.NEGATIVE_INFINITY
+				0.0f, 0, 0, null, FirstPersonOpticRole.NONE, List.of(), null, Float.NEGATIVE_INFINITY
 			)
 		);
-		submitHeatOverlays(poseStack, translucentOrder, va, turretBones, prevHeat, currHeat, stateAlpha, FirstPersonOpticRole.NONE);
+		submitHeatOverlays(
+			poseStack, translucentOrder, va, turretBones, prevHeat, currHeat, stateAlpha,
+			FirstPersonOpticRole.NONE, null, Float.NEGATIVE_INFINITY
+		);
 		poseStack.popPose();
 	}
 
@@ -472,7 +480,9 @@ public final class Sector0WorldRenderer {
 		float[] prevHeat,
 		float[] currHeat,
 		float alpha,
-		FirstPersonOpticRole opticRole
+		FirstPersonOpticRole opticRole,
+		String rupturedBone,
+		float rupturedSplitGeoZ
 	) {
 		List<WeaponDef> weapons = va.spec().weapons();
 		for (int i = 0; i < weapons.size(); i++) {
@@ -498,10 +508,13 @@ public final class Sector0WorldRenderer {
 			if (bone == null || bone.quads().isEmpty()) {
 				continue;
 			}
+			float clampMinZ = (rupturedBone != null && rupturedBone.equals(heatBoneName))
+				? rupturedSplitGeoZ
+				: Float.NEGATIVE_INFINITY;
 			translucentOrder.submitCustomGeometry(
 				poseStack,
-				additiveNoDepthQuads(),
-				(pose, vc) -> emitInflatedHeatBone(pose, vc, bone, boneHullMat, heat)
+				barrelHeatQuads(),
+				(pose, vc) -> emitExactSurfaceHeatBone(pose, vc, bone, boneHullMat, heat, clampMinZ)
 			);
 		}
 	}
@@ -592,10 +605,11 @@ public final class Sector0WorldRenderer {
 		if (!Float.isFinite(dirtLevel) || dirtLevel <= 0.02f) {
 			return baseTintArgb;
 		}
-		float hFactor = Math.clamp((24.0f - geoMidY) / 22.0f, 0.0f, 1.0f);
-		if (hFactor <= 0.001f) {
+		float hLinear = Math.clamp((24.0f - geoMidY) / 22.0f, 0.0f, 1.0f);
+		if (hLinear <= 0.001f) {
 			return baseTintArgb;
 		}
+		float hFactor = (float) Math.sqrt(hLinear);
 		int qx = (int) Math.floor(geoMidX * 0.22f);
 		int qy = (int) Math.floor(geoMidY * 0.35f);
 		int qz = (int) Math.floor(geoMidZ * 0.22f);
@@ -603,8 +617,9 @@ public final class Sector0WorldRenderer {
 		h = (h ^ (h >>> 13)) * 1274126177;
 		h = h ^ (h >>> 16);
 		float hash01 = (h & 0xFFFF) / 65535.0f;
-		float hashWeight = 0.25f + 0.75f * hash01;
-		float patchBlend = Math.clamp(dirtLevel * hFactor * hashWeight * 0.72f, 0.0f, 0.72f);
+		float hashWeight = 0.42f + 0.58f * hash01;
+		float dirtCurve = (float) Math.pow(Math.clamp(dirtLevel, 0.0f, 1.0f), 0.68);
+		float patchBlend = Math.clamp(dirtCurve * hFactor * hashWeight * 0.90f, 0.0f, 0.90f);
 		if (patchBlend <= 0.004f) {
 			return baseTintArgb;
 		}
@@ -753,10 +768,10 @@ public final class Sector0WorldRenderer {
 			return new TracerPalette(0xFFFFFFFF, 0x62FFE890, 0xEEFFC446, 0x00FF7014);
 		}
 		return switch (kind) {
-			case APFSDS -> new TracerPalette(0xFFFFFFFF, 0x62FFE890, 0xEEFFC446, 0x00FF7014);
-			case APHE -> new TracerPalette(0xFFFFF4D0, 0x5AFF9E32, 0xEEFF7828, 0x00D83008);
-			case HEAT -> new TracerPalette(0xFFFFF2CC, 0x56FF8820, 0xEEFF5C18, 0x00D82408);
-			case HE -> new TracerPalette(0xFFFFE8A8, 0x54FF7018, 0xEEFF4610, 0x00B81C06);
+			case APFSDS -> new TracerPalette(0xFFFFFFFF, 0x94FFE890, 0xF8FFC446, 0x00FF7014);
+			case APHE -> new TracerPalette(0xFFFFF4D0, 0x8CFF9E32, 0xF8FF7828, 0x00D83008);
+			case HEAT -> new TracerPalette(0xFFFFF2CC, 0x88FF8820, 0xF8FF5C18, 0x00D82408);
+			case HE -> new TracerPalette(0xFFFFE8A8, 0x86FF7018, 0xF8FF4610, 0x00B81C06);
 			case BULLET -> new TracerPalette(0xFFFFFFFF, 0x58FFE89C, 0xEAFFC94A, 0x00FF7414);
 		};
 	}
@@ -1336,6 +1351,7 @@ public final class Sector0WorldRenderer {
 		float dirtLevel,
 		int dirtTintRgb,
 		int dirtSeed,
+		String turretYawBone,
 		FirstPersonOpticRole opticRole,
 		List<ArmorPlateDef> depletedEraPlates,
 		String rupturedBarrelBone,
@@ -1364,11 +1380,14 @@ public final class Sector0WorldRenderer {
 			boneRot.set(boneHullMat);
 			normalMat.set(baseNormal).mul(boneRot).scale(unitsPerMeter);
 			boolean isRupturedBarrel = rupturedBarrelBone != null && rupturedBarrelBone.equals(bone.name());
-			if (applyDirt || hasDepletedEra || isRupturedBarrel) {
+			// Exclude turret subtree generically so low-profile future tanks (T-72/T-90/T-55) keep clean turrets.
+			boolean boneAppliesDirt = applyDirt
+				&& (turretYawBone == null || !isBoneOrDescendant(geo, bone.name(), turretYawBone));
+			if (boneAppliesDirt || hasDepletedEra || isRupturedBarrel) {
 				int boneSeed = dirtSeed ^ (bone.name().hashCode() * 0x9E3779B9);
 				emitQuadsFiltered(
 					vc, bone.name(), bone.quads(), worldMat, normalMat, packedLight, tintArgb,
-					applyDirt ? dirtLevel : 0.0f, dirtTintRgb, boneSeed,
+					boneAppliesDirt ? dirtLevel : 0.0f, dirtTintRgb, boneSeed,
 					depletedEraPlates, isRupturedBarrel ? rupturedSplitGeoZ : Float.NEGATIVE_INFINITY,
 					pos, norm
 				);
@@ -1442,12 +1461,10 @@ public final class Sector0WorldRenderer {
 				&& q.v2().z() < clampMinZ && q.v3().z() < clampMinZ) {
 				continue;
 			}
-			int quadTint = applyDirt
-				? computeChaoticDirtTint(baseTintArgb, dirtLevel, dirtTintRgb, midX, midY, midZ, boneSeed ^ ((i / 6) * 0x27D4EB2D))
-				: baseTintArgb;
+			int quadBaseTint = baseTintArgb;
 			// Keep armor panels physically intact (never delete whole skirt slabs); scorch depleted ERA subtly instead.
 			if (checkEra && isQuadOnDepletedEra(boneName, midX, midY, midZ, depletedEraPlates)) {
-				quadTint = multiplyRgb(quadTint, 0.78f);
+				quadBaseTint = multiplyRgb(quadBaseTint, 0.78f);
 			}
 			normalMat.transform(norm.set(q.nx(), q.ny(), q.nz()));
 			if (norm.lengthSquared() > 1e-8f) {
@@ -1455,10 +1472,24 @@ public final class Sector0WorldRenderer {
 			} else {
 				norm.set(0.0f, 1.0f, 0.0f);
 			}
-			emitVertexClipped(vc, worldMat, q.v0(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, packedLight, quadTint, norm, pos);
-			emitVertexClipped(vc, worldMat, q.v1(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, packedLight, quadTint, norm, pos);
-			emitVertexClipped(vc, worldMat, q.v2(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, packedLight, quadTint, norm, pos);
-			emitVertexClipped(vc, worldMat, q.v3(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, packedLight, quadTint, norm, pos);
+			float clipZ = clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY;
+			if (applyDirt) {
+				int patchSeed = boneSeed ^ ((i / 6) * 0x27D4EB2D);
+				// Evaluate lower-tank mud per vertex Y so tall skirt/glacis slabs show heavy mud at bottom tapering upward.
+				int t0 = computeChaoticDirtTint(quadBaseTint, dirtLevel, dirtTintRgb, midX, q.v0().y(), midZ, patchSeed);
+				int t1 = computeChaoticDirtTint(quadBaseTint, dirtLevel, dirtTintRgb, midX, q.v1().y(), midZ, patchSeed);
+				int t2 = computeChaoticDirtTint(quadBaseTint, dirtLevel, dirtTintRgb, midX, q.v2().y(), midZ, patchSeed);
+				int t3 = computeChaoticDirtTint(quadBaseTint, dirtLevel, dirtTintRgb, midX, q.v3().y(), midZ, patchSeed);
+				emitVertexClipped(vc, worldMat, q.v0(), clipZ, packedLight, t0, norm, pos);
+				emitVertexClipped(vc, worldMat, q.v1(), clipZ, packedLight, t1, norm, pos);
+				emitVertexClipped(vc, worldMat, q.v2(), clipZ, packedLight, t2, norm, pos);
+				emitVertexClipped(vc, worldMat, q.v3(), clipZ, packedLight, t3, norm, pos);
+			} else {
+				emitVertexClipped(vc, worldMat, q.v0(), clipZ, packedLight, quadBaseTint, norm, pos);
+				emitVertexClipped(vc, worldMat, q.v1(), clipZ, packedLight, quadBaseTint, norm, pos);
+				emitVertexClipped(vc, worldMat, q.v2(), clipZ, packedLight, quadBaseTint, norm, pos);
+				emitVertexClipped(vc, worldMat, q.v3(), clipZ, packedLight, quadBaseTint, norm, pos);
+			}
 		}
 	}
 
@@ -1528,57 +1559,59 @@ public final class Sector0WorldRenderer {
 		);
 	}
 
-	private static void emitInflatedHeatBone(
+	/**
+	 * Emits barrel thermal glow on the EXACT uninflated bone vertices using {@link CompareOp#EQUAL} depth test
+	 * and backface culling so internal intersecting prism seams and edges are 100% rejected by the depth buffer.
+	 */
+	private static void emitExactSurfaceHeatBone(
 		PoseStack.Pose pose,
 		VertexConsumer vc,
 		GeoBone bone,
 		Matrix4f boneHullMat,
-		float baseHeat
+		float baseHeat,
+		float clampMinZ
 	) {
 		List<BakedQuad> quads = bone.quads();
-		float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, minZ = Float.POSITIVE_INFINITY;
-		float maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
+		float minZ = Float.POSITIVE_INFINITY;
+		float maxZ = Float.NEGATIVE_INFINITY;
 		for (BakedQuad q : quads) {
 			for (BakedVertex v : q.vertices()) {
-				minX = Math.min(minX, v.x());
-				minY = Math.min(minY, v.y());
 				minZ = Math.min(minZ, v.z());
-				maxX = Math.max(maxX, v.x());
-				maxY = Math.max(maxY, v.y());
 				maxZ = Math.max(maxZ, v.z());
 			}
 		}
-		float cx = 0.5f * (minX + maxX);
-		float cy = 0.5f * (minY + maxY);
-		float cz = 0.5f * (minZ + maxZ);
 		float invSpanZ = 1.0f / Math.max(maxZ - minZ, 1e-3f);
+		boolean clipBarrel = Float.isFinite(clampMinZ);
 
 		Matrix4f worldMat = new Matrix4f(pose.pose()).mul(boneHullMat);
 		Vector3f pos = new Vector3f();
 		for (BakedQuad q : quads) {
-			emitInflatedVertex(vc, worldMat, q.v0(), q.nx(), q.ny(), q.nz(), cx, cy, cz, maxZ, invSpanZ, baseHeat, pos);
-			emitInflatedVertex(vc, worldMat, q.v1(), q.nx(), q.ny(), q.nz(), cx, cy, cz, maxZ, invSpanZ, baseHeat, pos);
-			emitInflatedVertex(vc, worldMat, q.v2(), q.nx(), q.ny(), q.nz(), cx, cy, cz, maxZ, invSpanZ, baseHeat, pos);
-			emitInflatedVertex(vc, worldMat, q.v3(), q.nx(), q.ny(), q.nz(), cx, cy, cz, maxZ, invSpanZ, baseHeat, pos);
+			if (clipBarrel
+				&& q.v0().z() < clampMinZ && q.v1().z() < clampMinZ
+				&& q.v2().z() < clampMinZ && q.v3().z() < clampMinZ) {
+				continue;
+			}
+			emitExactHeatVertex(vc, worldMat, q.v0(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, maxZ, invSpanZ, baseHeat, pos);
+			emitExactHeatVertex(vc, worldMat, q.v1(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, maxZ, invSpanZ, baseHeat, pos);
+			emitExactHeatVertex(vc, worldMat, q.v2(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, maxZ, invSpanZ, baseHeat, pos);
+			emitExactHeatVertex(vc, worldMat, q.v3(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, maxZ, invSpanZ, baseHeat, pos);
 		}
 	}
 
-	private static void emitInflatedVertex(
+	private static void emitExactHeatVertex(
 		VertexConsumer vc,
 		Matrix4f worldMat,
 		BakedVertex v,
-		float nx, float ny, float nz,
-		float cx, float cy, float cz,
-		float maxZ, float invSpanZ,
+		float clampMinZ,
+		float maxZ,
+		float invSpanZ,
 		float baseHeat,
 		Vector3f pos
 	) {
-		float alongBore01 = Math.clamp((maxZ - v.z()) * invSpanZ, 0.0f, 1.0f);
+		float z = Float.isFinite(clampMinZ) ? Math.max(v.z(), clampMinZ) : v.z();
+		float alongBore01 = Math.clamp((maxZ - z) * invSpanZ, 0.0f, 1.0f);
 		int argb = ThermalGlowColor.glowArgb(ThermalGlowColor.longitudinalBarrelHeat(baseHeat, alongBore01));
-		float x = cx + (v.x() - cx) * HEAT_BONE_SCALE + nx * HEAT_NORMAL_PUSH_GEO;
-		float y = cy + (v.y() - cy) * HEAT_BONE_SCALE + ny * HEAT_NORMAL_PUSH_GEO;
-		float z = cz + (v.z() - cz) * HEAT_BONE_SCALE + nz * HEAT_NORMAL_PUSH_GEO;
-		worldMat.transformPosition(pos.set(x, y, z));
+		worldMat.transformPosition(pos.set(v.x(), v.y(), z));
 		vc.addVertex(pos.x, pos.y, pos.z).setColor(argb);
 	}
 
@@ -1625,11 +1658,11 @@ public final class Sector0WorldRenderer {
 		float coreHw;
 		float haloHw;
 		if (safeCaliber >= 90.0f) {
-			coreHw = 0.058f;
-			haloHw = 0.185f;
+			coreHw = 0.074f;
+			haloHw = 0.26f;
 		} else if (safeCaliber >= 40.0f) {
-			coreHw = 0.042f;
-			haloHw = 0.130f;
+			coreHw = 0.054f;
+			haloHw = 0.185f;
 		} else if (safeCaliber >= 10.0f) {
 			coreHw = 0.026f;
 			haloHw = 0.082f;
@@ -1766,12 +1799,12 @@ public final class Sector0WorldRenderer {
 		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, haloHw, haloHw * 0.40f, haloTip, haloTail);
 		// Layer 2: blazing hot inner needle core.
 		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, coreHw, coreHw * 0.34f, coreTip, coreTail);
-		// Layer 3: incandescent projectile head flare bulb so 120mm shells read unmistakably in mid-air flight.
+		// Layer 3: incandescent projectile head flare bulb so tank shells read unmistakably in mid-air flight.
 		if (caliberMm >= 40.0f) {
-			float flareR = haloHw * 1.45f;
-			float flareL = haloHw * 2.1f;
+			float flareR = haloHw * 1.90f;
+			float flareL = haloHw * 2.75f;
 			int flareCenter = scaleAlpha(0xFFFFFFFF, clampedAlpha);
-			int flareEdge = scaleAlpha(haloTip & 0x00FFFFFF, clampedAlpha * 0.08f);
+			int flareEdge = scaleAlpha(haloTip & 0x00FFFFFF, clampedAlpha * 0.12f);
 			emitFlareDiamond(mat, vc, tipX, tipY, tipZ, dir, right, flareL, flareR, flareCenter, flareEdge);
 			emitFlareDiamond(mat, vc, tipX, tipY, tipZ, dir, up, flareL, flareR, flareCenter, flareEdge);
 		}
@@ -1886,6 +1919,82 @@ public final class Sector0WorldRenderer {
 		);
 		additiveNoDepthQuads = created;
 		return created;
+	}
+
+	static RenderPipeline barrelHeatPipeline(OitStage oitStage) {
+		if (oitStage == null) {
+			RenderPipeline cached = barrelHeatClassicPipeline;
+			if (cached != null) {
+				return cached;
+			}
+			RenderPipeline created = buildBarrelHeatPipeline(null);
+			barrelHeatClassicPipeline = created;
+			return created;
+		}
+		synchronized (BARREL_HEAT_OIT_PIPELINES) {
+			return BARREL_HEAT_OIT_PIPELINES.computeIfAbsent(oitStage, Sector0WorldRenderer::buildBarrelHeatPipeline);
+		}
+	}
+
+	private static RenderPipeline buildBarrelHeatPipeline(OitStage oitStage) {
+		// Positive Reverse-Z depth bias lifts the exact uninflated outer barrel surface by ~2 ULPs to avoid
+		// cross-shader 1-ULP speckle while still rejecting buried internal cube seams behind the opaque barrel.
+		DepthStencilState surfaceDepth = new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, false, 0.5f, 2.0f);
+		RenderPipeline.Builder builder = RenderPipeline.builder(RenderPipelines.MATRICES_FOG_SNIPPET)
+			.withVertexShader("core/rendertype_lightning")
+			.withFragmentShader("core/rendertype_lightning")
+			.withVertexBinding(0, DefaultVertexFormat.POSITION_COLOR)
+			.withPrimitiveTopology(PrimitiveTopology.QUADS)
+			.withCull(true);
+		if (oitStage == null) {
+			return builder
+				.withLocation("sector0_barrel_heat_surface")
+				.withColorTargetState(new ColorTargetState(BlendFunction.LIGHTNING))
+				.withDepthStencilState(surfaceDepth)
+				.build();
+		}
+		builder.withShaderDefine("OIT_ADDITIVE");
+		switch (oitStage) {
+			case DEPTH_BOUNDS -> builder.withSnippet(RenderPipelines.OIT_DEPTH_BOUNDS_SNIPPET);
+			case TRANSMITTANCE -> builder.withSnippet(RenderPipelines.OIT_TRANSMITTANCE_SNIPPET);
+			case ACCUMULATE -> builder.withSnippet(RenderPipelines.OIT_ACCUMULATE_SNIPPET);
+		}
+		return builder
+			.withDepthStencilState(surfaceDepth)
+			.withLocation("sector0_barrel_heat_surface_" + oitStage.name().toLowerCase(Locale.ROOT))
+			.build();
+	}
+
+	public static RenderType barrelHeatQuads() {
+		RenderType cached = barrelHeatQuads;
+		if (cached != null) {
+			return cached;
+		}
+		RenderType created = RenderType.create(
+			"sector0_barrel_heat_surface",
+			RenderSetup.builder(Sector0WorldRenderer::barrelHeatPipeline).createRenderSetup()
+		);
+		barrelHeatQuads = created;
+		return created;
+	}
+
+	/**
+	 * Computes ambient headlight beam visibility ({@code 0.0} = bright open daylight, {@code 1.0} = midnight
+	 * or dark covered garage/tunnel, with mild rain atmospheric scatter).
+	 */
+	static float computeHeadlightNightFactor(
+		ClientLevel level,
+		double vx, double vy, double vz,
+		float partialTick
+	) {
+		if (level == null || !Double.isFinite(vx) || !Double.isFinite(vy) || !Double.isFinite(vz)) {
+			return 0.5f;
+		}
+		float skyBright = 1.0f - Math.clamp(level.getSkyDarken() / 11.0f, 0.0f, 1.0f);
+		float localSky = level.getBrightness(LightLayer.SKY, BlockPos.containing(vx, vy + 1.5, vz)) / 15.0f;
+		float openDaylight = skyBright * localSky;
+		float rainScatter = Math.clamp(level.getRainLevel(partialTick) * 0.22f, 0.0f, 0.22f);
+		return Math.clamp(1.0f - openDaylight + rainScatter, 0.0f, 1.0f);
 	}
 
 	private static int sampleWorldLight(ClientLevel level, double x, double y, double z) {

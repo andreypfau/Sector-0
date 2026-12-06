@@ -314,8 +314,9 @@ public final class Sector0HudRenderer {
 		float safePitch = Float.isFinite(leadPitchDeg) ? leadPitchDeg : 0.0f;
 		float safeFov = Float.isFinite(fovDeg) ? Math.clamp(fovDeg, 1.0f, 170.0f) : 70.0f;
 		float aspect = (float) Math.max(1, screenW) / (float) Math.max(1, screenH);
-		double dx = (safeYaw / (safeFov * aspect * 0.5)) * (screenW * 0.5);
-		double dy = (safePitch / (safeFov * 0.5)) * (screenH * 0.5);
+		double tanHalfV = Math.max(1e-4, Math.tan(Math.toRadians(safeFov * 0.5)));
+		double dx = (Math.tan(Math.toRadians(Math.clamp(safeYaw, -80.0f, 80.0f))) / (tanHalfV * aspect)) * (screenW * 0.5);
+		double dy = (Math.tan(Math.toRadians(Math.clamp(safePitch, -80.0f, 80.0f))) / tanHalfV) * (screenH * 0.5);
 		double maxR = Math.max(4.0, computeOpticsCircleRadius(screenW, screenH) - 10.0);
 		double dist = Math.hypot(dx, dy);
 		if (dist > maxR && dist > 1e-6) {

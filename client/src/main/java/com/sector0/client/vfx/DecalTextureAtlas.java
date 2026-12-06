@@ -22,7 +22,9 @@ public final class DecalTextureAtlas {
 	public static final int ATLAS_PX = 32;
 	public static final int ARMOR_TILE_PX = 32;
 	public static final int ARMOR_ATLAS_PX = 64;
-	public static final int SMOKE_PUFF_PX = 64;
+	public static final int SMOKE_PUFF_PX = 32;
+	public static final int VFX_TILE_PX = 32;
+	public static final int VFX_ATLAS_PX = 64;
 	public static final int TRACK_TREAD_PX = 32;
 	public static final int BLOOD_SPLAT_PX = 64;
 
@@ -41,6 +43,10 @@ public final class DecalTextureAtlas {
 	private final Identifier smokePuffTextureId = Identifier.fromNamespaceAndPath(
 		Sector0ClientMod.MOD_ID,
 		"vfx/smoke_puff"
+	);
+	private final Identifier vfxSpriteAtlasId = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"vfx/vfx_sprite_atlas"
 	);
 	private final Identifier trackTreadTextureId = Identifier.fromNamespaceAndPath(
 		Sector0ClientMod.MOD_ID,
@@ -82,6 +88,26 @@ public final class DecalTextureAtlas {
 
 	public Identifier smokePuffTextureId() {
 		return smokePuffTextureId;
+	}
+
+	public Identifier vfxSpriteAtlasId() {
+		return vfxSpriteAtlasId;
+	}
+
+	public static float[] vfxSmokeUvBounds() {
+		return new float[] {0.0f, 0.0f, 0.5f, 0.5f};
+	}
+
+	public static float[] vfxFireUvBounds() {
+		return new float[] {0.5f, 0.0f, 1.0f, 0.5f};
+	}
+
+	public static float[] vfxFlashUvBounds() {
+		return new float[] {0.0f, 0.5f, 0.5f, 1.0f};
+	}
+
+	public static float[] vfxShockwaveUvBounds() {
+		return new float[] {0.5f, 0.5f, 1.0f, 1.0f};
 	}
 
 	public Identifier trackTreadTextureId() {
@@ -155,9 +181,24 @@ public final class DecalTextureAtlas {
 					smoke.setPixel(x, y, pixels[row + x]);
 				}
 			}
+			// Nearest-neighbor pixel-hybrid smoke (crisp Minecraft-native pixels with soft multi-alpha edges).
 			manager.register(
 				smokePuffTextureId,
-				TextureResources.from2dImage(smokePuffTextureId::toString, smoke, linearClamp)
+				TextureResources.from2dImage(smokePuffTextureId::toString, smoke, nearestClamp)
+			);
+		}
+
+		try (NativeImage vfxAtlas = new NativeImage(Format.RGBA, VFX_ATLAS_PX, VFX_ATLAS_PX, true)) {
+			int[] pixels = generateVfxSpriteAtlasPixels();
+			for (int y = 0; y < VFX_ATLAS_PX; y++) {
+				int row = y * VFX_ATLAS_PX;
+				for (int x = 0; x < VFX_ATLAS_PX; x++) {
+					vfxAtlas.setPixel(x, y, pixels[row + x]);
+				}
+			}
+			manager.register(
+				vfxSpriteAtlasId,
+				TextureResources.from2dImage(vfxSpriteAtlasId::toString, vfxAtlas, nearestClamp)
 			);
 		}
 
@@ -211,10 +252,11 @@ public final class DecalTextureAtlas {
 			{ 0.42f,  0.08f, 0.32f, 0.72f},
 			{-0.06f,  0.40f, 0.34f, 0.70f}
 		};
+		int cell = size >= 32 ? 2 : 1;
 		for (int y = 0; y < size; y++) {
-			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
+			float ny = (((y / cell) * cell + cell * 0.5f) * inv) * 2.0f - 1.0f;
 			for (int x = 0; x < size; x++) {
-				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+				float nx = (((x / cell) * cell + cell * 0.5f) * inv) * 2.0f - 1.0f;
 				float r = (float) Math.sqrt(nx * nx + ny * ny);
 				if (r >= 0.99f) {
 					continue;
@@ -245,20 +287,114 @@ public final class DecalTextureAtlas {
 				float n3 = valueNoise(sx * 12.0f + 2.3f, sy * 12.0f + 19.1f, 509);
 				float fbm = n1 * 0.52f + n2 * 0.32f + n3 * 0.16f;
 
-				// Broad soft border taper so billowing cloud wisps feather gently without concentric rings.
-				float borderGuard = 1.0f - smoothstep(0.58f, 0.98f, r);
-				float rawDensity = shape * 1.02f + (fbm - 0.50f) * (0.52f * (1.1f - shape * 0.50f));
-				float alphaF = smoothstep(0.08f, 0.90f, rawDensity) * borderGuard * 0.95f;
+				// Broad soft border taper quantized subtly so pixel-hybrid smoke clusters show crisp Minecraft pixels
+				// with smooth multi-level translucent outer wisps (matching hybrid voxel smoke reference style).
+				float borderGuard = 1.0f - smoothstep(0.18f, 0.99f, r);
+				float rawDensity = shape * 1.04f + (fbm - 0.46f) * (0.55f * (1.15f - shape * 0.40f));
+				float alphaF = smoothstep(0.02f, 0.92f, rawDensity) * borderGuard * 0.88f;
+				// 9-step pixel-art alpha banding keeps translucent feathering broad while giving distinct pixel texture.
+				alphaF = Math.round(alphaF * 9.0f) / 9.0f;
 				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
 				if (a <= 2) {
 					continue;
 				}
-				// Subtle volumetric cumulus self-shading (bright sunlit crown, slightly shaded crevices).
-				float lit = Math.clamp(0.80f - nx * 0.07f - ny * 0.12f + (fbm - 0.48f) * 0.22f + shape * 0.08f, 0.64f, 1.0f);
+				// Quantized volumetric pixel self-shading (bright crown, subtle pixel clusters).
+				float lit = Math.clamp(0.78f - nx * 0.08f - ny * 0.14f + (fbm - 0.48f) * 0.28f + shape * 0.08f, 0.60f, 1.0f);
+				lit = Math.round(lit * 7.0f) / 7.0f;
 				int rCol = Math.clamp(Math.round(lit * 250.0f), 0, 255);
 				int gCol = Math.clamp(Math.round(lit * 252.0f), 0, 255);
 				int bCol = Math.clamp(Math.round(lit * 255.0f), 0, 255);
 				out[y * size + x] = (a << 24) | (rCol << 16) | (gCol << 8) | bCol;
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Generates the 64x64 nearest-neighbor pixel-hybrid VFX sprite atlas (four 32x32 tiles):
+	 * (0,0) billowing pixel smoke/exhaust/dust puff; (1,0) jagged pixel fire/explosion burst;
+	 * (0,1) crisp radial starburst muzzle/bullet-impact flash; (1,1) stylized pixel shockwave ring.
+	 */
+	public static int[] generateVfxSpriteAtlasPixels() {
+		int[] out = new int[VFX_ATLAS_PX * VFX_ATLAS_PX];
+		int s = VFX_TILE_PX;
+		float inv = 1.0f / s;
+
+		// Tile (0,0): pixel-hybrid smoke/dust/exhaust puff.
+		int[] smoke = generateSmokePuffPixels(s);
+		for (int y = 0; y < s; y++) {
+			System.arraycopy(smoke, y * s, out, y * VFX_ATLAS_PX, s);
+		}
+
+		// Tile (1,0): jagged pixel-art fire / explosion burst (hot core + irregular flame tongues).
+		for (int y = 0; y < s; y++) {
+			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
+			for (int x = 0; x < s; x++) {
+				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+				float r = (float) Math.sqrt(nx * nx + ny * ny);
+				if (r >= 0.98f) {
+					continue;
+				}
+				float ang = (float) Math.atan2(ny, nx);
+				float spikes = (float) (Math.sin(ang * 5.0 + 0.4) * 0.14 + Math.cos(ang * 7.0 - 0.9) * 0.10);
+				float n = valueNoise(nx * 4.0f + 3.2f, ny * 4.0f + 5.7f, 419);
+				float dist = r - spikes - (n - 0.5f) * 0.24f;
+				float alphaF = (1.0f - smoothstep(0.18f, 0.88f, dist)) * (1.0f - smoothstep(0.70f, 0.98f, r));
+				alphaF = Math.round(alphaF * 7.0f) / 7.0f;
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
+				if (a <= 4) {
+					continue;
+				}
+				float hot = Math.clamp(1.0f - r * 0.72f + (n - 0.45f) * 0.30f, 0.55f, 1.0f);
+				hot = Math.round(hot * 6.0f) / 6.0f;
+				int lum = Math.clamp(Math.round(hot * 255.0f), 140, 255);
+				out[y * VFX_ATLAS_PX + (s + x)] = (a << 24) | (lum << 16) | (lum << 8) | lum;
+			}
+		}
+
+		// Tile (0,1): crisp radial starburst pixel flash (MG "small explosion" muzzle burst & bullet hits).
+		for (int y = 0; y < s; y++) {
+			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
+			for (int x = 0; x < s; x++) {
+				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+				float r = (float) Math.sqrt(nx * nx + ny * ny);
+				if (r >= 0.98f) {
+					continue;
+				}
+				float ang = (float) Math.atan2(ny, nx);
+				float star = (float) Math.pow(Math.abs(Math.cos(ang * 4.0)), 3.0) * 0.55f
+					+ (float) Math.pow(Math.abs(Math.sin(ang * 2.0 + 0.35)), 4.0) * 0.35f;
+				float core = 1.0f - smoothstep(0.06f, 0.46f, r);
+				float rays = (1.0f - smoothstep(0.10f, 0.42f + star * 0.54f, r)) * (0.45f + 0.55f * star);
+				float alphaF = Math.clamp(Math.max(core, rays) * (1.0f - smoothstep(0.78f, 0.98f, r)), 0.0f, 1.0f);
+				alphaF = Math.round(alphaF * 6.0f) / 6.0f;
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
+				if (a <= 4) {
+					continue;
+				}
+				int lum = r < 0.32f ? 255 : Math.clamp(Math.round((1.0f - r * 0.25f) * 255.0f), 190, 255);
+				out[(s + y) * VFX_ATLAS_PX + x] = (a << 24) | (lum << 16) | (lum << 8) | lum;
+			}
+		}
+
+		// Tile (1,1): pixelated-hybrid pressure shockwave ring.
+		for (int y = 0; y < s; y++) {
+			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
+			for (int x = 0; x < s; x++) {
+				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+				float r = (float) Math.sqrt(nx * nx + ny * ny);
+				if (r >= 0.98f || r < 0.40f) {
+					continue;
+				}
+				float n = valueNoise(nx * 5.0f + 9.1f, ny * 5.0f + 2.3f, 577);
+				float ringDist = Math.abs(r - (0.76f + (n - 0.5f) * 0.06f));
+				float alphaF = (1.0f - smoothstep(0.03f, 0.22f, ringDist)) * (1.0f - smoothstep(0.86f, 0.98f, r));
+				alphaF = Math.round(alphaF * 6.0f) / 6.0f;
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
+				if (a <= 4) {
+					continue;
+				}
+				out[(s + y) * VFX_ATLAS_PX + (s + x)] = (a << 24) | 0x00FFFFFF;
 			}
 		}
 		return out;

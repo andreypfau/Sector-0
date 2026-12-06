@@ -481,4 +481,67 @@ class RenderMathTest {
 		}
 		assertTrue(distinctTints.size() >= 4, "chaotic lower-tank dirt must produce varied patches, got " + distinctTints.size());
 	}
+
+	@Test
+	void barrelHeatPipelineUsesExactSurfaceDepthMatchWithoutWireframeOverlap() {
+		RenderPipeline classic = Sector0WorldRenderer.barrelHeatPipeline(null);
+		assertEquals(CompareOp.GREATER_THAN_OR_EQUAL, classic.getDepthStencilState().depthTest());
+		assertFalse(classic.getDepthStencilState().writeDepth(), "barrel heat overlay must not write depth");
+		assertTrue(classic.getDepthStencilState().depthBiasConstant() > 0.0f,
+			"barrel heat overlay must use positive Reverse-Z depth bias to prevent 1-ULP speckle");
+		assertTrue(classic.isCull(), "barrel heat overlay must cull backfaces");
+
+		// Must support every MC 26.4 OitStage without returning null (which would crash when OIT is enabled).
+		for (OitStage stage : OitStage.values()) {
+			RenderPipeline oit = Sector0WorldRenderer.barrelHeatPipeline(stage);
+			assertTrue(oit != null, "barrel heat pipeline must support OitStage " + stage);
+			assertEquals(CompareOp.GREATER_THAN_OR_EQUAL, oit.getDepthStencilState().depthTest());
+			assertFalse(oit.getDepthStencilState().writeDepth());
+			assertTrue(oit.getDepthStencilState().depthBiasConstant() > 0.0f);
+			assertTrue(oit.isCull());
+		}
+	}
+
+	@Test
+	void headlightsStaySubtleInDaylightAndSoftlyDiffusedAtNight() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(
+			assets.geo(), assets.spec(), RigPose.rest()
+		);
+		SolidBlockQuery flatGround = (x, y, z) -> y < 64;
+
+		List<LightQuad> dayQuads = HeadlightProjector.project(
+			assets.spec().headlights(), hullBones,
+			0.0, 64.0, 0.0, new Quaternionf(),
+			0.0, 66.0, 4.0, flatGround, 0.0f
+		);
+		List<LightQuad> nightQuads = HeadlightProjector.project(
+			assets.spec().headlights(), hullBones,
+			0.0, 64.0, 0.0, new Quaternionf(),
+			0.0, 66.0, 4.0, flatGround, 1.0f
+		);
+
+		int dayMaxBeamAlpha = maxBeamAlpha(dayQuads);
+		int nightMaxBeamAlpha = maxBeamAlpha(nightQuads);
+		assertTrue(dayMaxBeamAlpha <= 8,
+			"daylight headlight cone must be barely visible, got alpha=" + dayMaxBeamAlpha);
+		assertTrue(nightMaxBeamAlpha >= 24 && nightMaxBeamAlpha <= 52,
+			"night headlight beam must be softly diffused (not harsh opaque cone), got alpha=" + nightMaxBeamAlpha);
+		assertTrue(nightMaxBeamAlpha >= dayMaxBeamAlpha * 4,
+			"night headlight cone must be noticeably stronger than daylight");
+	}
+
+	private static int maxBeamAlpha(List<LightQuad> quads) {
+		int best = 0;
+		for (LightQuad q : quads) {
+			// Skip ground pool quads at camRelY ~= -1.975 and tiny lamp lens quads (< 0.4 m long).
+			boolean isGroundPool = Math.abs(q.y0() - (-1.975f)) < 0.05f && Math.abs(q.y1() - (-1.975f)) < 0.05f;
+			double len = Math.hypot(q.z2() - q.z0(), q.x2() - q.x0());
+			if (!isGroundPool && len > 0.6) {
+				best = Math.max(best, Math.max((q.c0() >>> 24) & 0xFF, (q.c2() >>> 24) & 0xFF));
+			}
+		}
+		return best;
+	}
 }
