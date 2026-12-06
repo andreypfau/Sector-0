@@ -151,6 +151,9 @@ impl VehicleDamageState {
 
     /// Bitmask of alive crew seats (`0`: Driver, `1`: Gunner, `2`: Loader, `3`: Commander).
     pub fn crew_alive_mask(&self) -> u8 {
+        if self.turret_detached {
+            return 0;
+        }
         let mut mask = 0_u8;
         if self.is_crew_alive(ModuleKind::Driver) {
             mask |= 1 << 0;
@@ -165,6 +168,24 @@ impl VehicleDamageState {
             mask |= 1 << 3;
         }
         mask
+    }
+
+    /// Applies catastrophic hull/bustle ammo cook-off: detaches turret, knocks out vehicle,
+    /// zeroes all ammo racks and crew modules, ignites hull fire, and clears crew swap.
+    pub fn apply_catastrophic_detonation(&mut self) {
+        self.bustle_ammo_count = 0;
+        self.hull_ammo_count = 0;
+        self.blowout_venting_s = 0.0;
+        self.turret_detached = true;
+        self.knocked_out = true;
+        self.fuel_fire_active = true;
+        self.crew_swap_timer_s = None;
+        for m in &mut self.modules {
+            if m.kind.is_crew() {
+                m.hp = 0.0;
+                m.destroyed = true;
+            }
+        }
     }
 
     /// Encodes `VehicleStateMsg::flags` damage/system bits for `sector0_protocol`.
@@ -520,11 +541,6 @@ pub fn resolve_vehicle_hit(
                 any_catastrophic = true;
                 crew_blast_damage += blast_out.blast_damage;
                 blowout_triggered = false;
-                for (idx, m) in damage.modules.iter().enumerate() {
-                    if m.kind.is_crew() {
-                        touched_modules.insert(idx);
-                    }
-                }
             }
         }
 
@@ -574,6 +590,14 @@ pub fn resolve_vehicle_hit(
             path_points.push(bones.world_to_hull_local(
                 hit.exit_world + dir_d * f64::from(interval.core_travel_m.max(0.35)),
             ));
+        }
+    }
+
+    if any_catastrophic {
+        for (idx, m) in damage.modules.iter().enumerate() {
+            if m.kind.is_crew() {
+                touched_modules.insert(idx);
+            }
         }
     }
 
@@ -1032,17 +1056,7 @@ fn apply_module_damage(
 fn trigger_catastrophic_detonation(damage: &mut VehicleDamageState, out: &mut ModuleApplyOutcome) {
     out.catastrophic = true;
     out.blast_damage = 500.0;
-    damage.blowout_venting_s = 0.0;
-    damage.turret_detached = true;
-    damage.knocked_out = true;
-    damage.fuel_fire_active = true;
-    damage.crew_swap_timer_s = None;
-    for m in &mut damage.modules {
-        if m.kind.is_crew() {
-            m.hp = 0.0;
-            m.destroyed = true;
-        }
-    }
+    damage.apply_catastrophic_detonation();
 }
 
 fn update_crew_status(damage: &mut VehicleDamageState) {

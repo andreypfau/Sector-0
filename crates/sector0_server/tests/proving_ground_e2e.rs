@@ -415,6 +415,17 @@ impl TestServer {
     }
 
     fn join_player(&mut self, uuid: Uuid, name: &str, pos: DVec3) -> (Entity, PlayerSession) {
+        self.join_player_facing(uuid, name, pos, 0.0, 0.0)
+    }
+
+    fn join_player_facing(
+        &mut self,
+        uuid: Uuid,
+        name: &str,
+        pos: DVec3,
+        yaw_deg: f32,
+        pitch_deg: f32,
+    ) -> (Entity, PlayerSession) {
         let session = self
             .app
             .world_mut()
@@ -433,7 +444,13 @@ impl TestServer {
             ))
             .id();
         self.app.world_mut().spawn(HostAnchorRef(anchor));
-        let snapshot = PersistedSnapshot::joining_player(uuid, name.into(), pos, Vec2::ZERO, None);
+        let snapshot = PersistedSnapshot::joining_player(
+            uuid,
+            name.into(),
+            pos,
+            Vec2::new(yaw_deg, pitch_deg),
+            None,
+        );
         let sent = self
             .app
             .world_mut()
@@ -624,8 +641,13 @@ fn decode_sector0_packets(packets: &[OutboundPlayerPacket]) -> Vec<ServerMessage
 fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_anchor, driver) =
-        server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
 
     let player_vid = {
         let world = server.dim_world();
@@ -791,8 +813,20 @@ fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
 fn hybrid_crew_and_second_player_rcws_takeover() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
-    let (_a2, p2) = server.join_player(GUNNER2_UUID, "Gunner2", DVec3::new(2.0, ground_y, 12.0));
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (_a2, p2) = server.join_player_facing(
+        GUNNER2_UUID,
+        "Gunner2",
+        DVec3::new(2.0, ground_y, 12.0),
+        145.0,
+        0.0,
+    );
 
     let player_vid = server
         .dim_world()
@@ -1000,9 +1034,20 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
 fn combat_blowout_turret_toss_medical_crater_cap_and_reset() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
-    let (_a2, crew_victim) =
-        server.join_player(GUNNER2_UUID, "TargetCrew", DVec3::new(4.0, ground_y, -40.0));
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (_a2, crew_victim) = server.join_player_facing(
+        GUNNER2_UUID,
+        "TargetCrew",
+        DVec3::new(4.0, ground_y, -40.0),
+        90.0,
+        0.0,
+    );
 
     let (player_vid, target_vid) = {
         let world = server.dim_world();
@@ -1171,9 +1216,11 @@ fn combat_blowout_turret_toss_medical_crater_cap_and_reset() {
         msgs.iter().any(|m| matches!(
             m,
             ServerMessage::VehicleState(vs)
-                if vs.vehicle_id == target_vid && (vs.flags & FLAG_TURRET_DETACHED) != 0
+                if vs.vehicle_id == target_vid
+                    && (vs.flags & FLAG_TURRET_DETACHED) != 0
+                    && vs.crew_alive_mask == 0
         )),
-        "target VehicleState must set FLAG_TURRET_DETACHED"
+        "target VehicleState must set FLAG_TURRET_DETACHED and crew_alive_mask == 0"
     );
 
     // 3) Fire multiple HE shells into the proving ground brick wall -> capped crater + decals + /s0 reset restores
@@ -1254,9 +1301,20 @@ fn combat_blowout_turret_toss_medical_crater_cap_and_reset() {
 fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
-    let (_a2, non_op) =
-        server.join_player(GUNNER2_UUID, "Gunner2", DVec3::new(3.0, ground_y, 12.0));
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (_a2, non_op) = server.join_player_facing(
+        GUNNER2_UUID,
+        "Gunner2",
+        DVec3::new(3.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
 
     let player_vid = server
         .dim_world()
@@ -1583,16 +1641,64 @@ fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
             .any(|m| matches!(m, ServerMessage::CorpseRagdoll(_))),
         "/s0 hit hull_ammo must emit CorpseRagdoll for killed occupant"
     );
-    let world = server.dim_world();
-    let v = world
-        .query::<&Vehicle>()
-        .iter(world)
-        .find(|v| v.id == spawned_vid)
-        .unwrap();
+    let driver_entity = server.player_entity(driver);
+    let (wreck_pos, kia_pos) = {
+        let world = server.dim_world();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == spawned_vid)
+            .unwrap();
+        assert!(
+            v.seats.is_empty() && v.driver_control.is_none(),
+            "killed occupant must be cleared from Vehicle::seats and driver_control immediately"
+        );
+        assert_eq!(
+            v.damage.crew_alive_mask(),
+            0,
+            "/s0 hit hull_ammo turret toss must zero crew_alive_mask"
+        );
+        (
+            v.chassis.pos,
+            world.get::<Transform>(driver_entity).unwrap().translation,
+        )
+    };
+    let kia_dist_xz =
+        ((kia_pos.x - wreck_pos.x).powi(2) + (kia_pos.z - wreck_pos.z).powi(2)).sqrt();
     assert!(
-        v.seats.is_empty() && v.driver_control.is_none(),
-        "killed occupant must be cleared from Vehicle::seats and driver_control immediately"
+        kia_dist_xz > 2.2,
+        "KIA occupant ejected from turret-tossed tank must be placed clear outside hull: dist={kia_dist_xz}, kia_pos={kia_pos:?}, wreck={wreck_pos:?}"
     );
+    // KIA player must not crawl forward and must be rejected from boarding an intact tank.
+    server.send_packet(
+        driver,
+        &ServerboundMovePlayerPos {
+            position: DVec3::new(kia_pos.x + 1.5, kia_pos.y, kia_pos.z).into(),
+            flags: MoveFlags::new().with_on_ground(true),
+        },
+    );
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+    {
+        let world = server.dim_world();
+        let tf = world.get::<Transform>(driver_entity).unwrap();
+        assert!(
+            (tf.translation - kia_pos).length() < 1e-4,
+            "KIA player must stay locked at death spot with zero crawl: before={kia_pos:?}, after={:?}",
+            tf.translation
+        );
+        assert!(
+            world.get::<VehicleOccupant>(driver_entity).is_none(),
+            "KIA player must be rejected from entering vehicles"
+        );
+    }
 }
 
 #[test]
@@ -1703,9 +1809,20 @@ fn slow_abrams_stops_cleanly_against_three_block_iron_bunker_wall() {
 fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_blast() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_a1, driver) = server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 12.0));
-    let (_a2, rcws_gunner) =
-        server.join_player(GUNNER2_UUID, "RcwsGunner", DVec3::new(2.0, ground_y, 12.0));
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (_a2, rcws_gunner) = server.join_player_facing(
+        GUNNER2_UUID,
+        "RcwsGunner",
+        DVec3::new(2.0, ground_y, 12.0),
+        145.0,
+        0.0,
+    );
 
     let (player_vid, target_vid) = {
         let world = server.dim_world();
@@ -2104,12 +2221,36 @@ fn los_boarding_rejects_far_away_or_behind_wall_and_safe_exit_avoids_stone_wall(
         "boarding through a solid stone wall must be rejected by LOS check"
     );
 
-    // 3) Facing away at 1.7 m clear of inflated OBB -> rejected!
+    // 3) Facing 180 deg away at 0.5 m from side skirt (x = 2.3 vs half_w = 1.8) -> REJECTED (no blind close-range bypass)!
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(far_entity).unwrap();
+        tf.translation = DVec3::new(2.3, ground_y, 8.0);
+        // yaw = -90 deg faces +X (180 deg away from tank at x = 0)
+        tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(-90.0, 0.0);
+    }
+    server.send_sector0(
+        far_player,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "rcws_mg".into(),
+        }),
+    );
+    server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .get::<VehicleOccupant>(far_entity)
+            .is_none(),
+        "boarding 0.5m from side skirt facing 180 deg away must be rejected"
+    );
+
+    // 3b) Facing away at 1.7 m from side skirt -> also rejected!
     {
         let world = server.dim_world();
         let mut tf = world.get_mut::<Transform>(far_entity).unwrap();
         tf.translation = DVec3::new(3.5, ground_y, 8.0);
-        // yaw = -90 deg faces +X (away from tank at x = 0)
         tf.rotation = mcrs_minecraft_engine_world::entity::physics::Rotation::new(-90.0, 0.0);
     }
     server.send_sector0(
@@ -2126,7 +2267,7 @@ fn los_boarding_rejects_far_away_or_behind_wall_and_safe_exit_avoids_stone_wall(
             .dim_world()
             .get::<VehicleOccupant>(far_entity)
             .is_none(),
-        "boarding while facing away outside inflated OBB must be rejected"
+        "boarding while facing away must be rejected"
     );
 
     // 4) Turn to face the tank (+90 deg yaw faces -X toward x = 0) -> enters cleanly and broadcasts SeatOccupancy!
@@ -2224,7 +2365,13 @@ fn los_boarding_rejects_far_away_or_behind_wall_and_safe_exit_avoids_stone_wall(
 fn seated_player_inbound_mining_packets_are_authoritatively_dropped() {
     let mut server = TestServer::start();
     let ground_y = f64::from(GROUND_SURFACE_Y);
-    let (_a1, driver) = server.join_player(DRIVER_UUID, "Miner", DVec3::new(0.0, ground_y, 12.0));
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "Miner",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
     let player_vid = server
         .dim_world()
         .resource::<ProvingGroundState>()
@@ -2413,5 +2560,168 @@ fn tank_vs_tank_and_tank_vs_walking_player_obb_collisions_push_and_damage() {
             .iter()
             .any(|m| matches!(m, ServerMessage::MedicalState(_))),
         "high-speed tank impact (>= 2.5 m/s) must emit MedicalState blunt damage"
+    );
+}
+
+#[test]
+fn he_blast_splash_damages_and_knocks_back_unseated_infantry() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let wall_x = (*BRICK_WALL_X_RANGE.start() + *BRICK_WALL_X_RANGE.end()) / 2;
+    let wall_z = BRICK_WALL_Z;
+
+    // Place unseated infantry 1.5 m behind the proving ground brick wall (`wall_z - 1.5`).
+    let (_a1, victim) = server.join_player(
+        GUNNER2_UUID,
+        "BlastVictim",
+        DVec3::new(f64::from(wall_x) + 0.5, ground_y, f64::from(wall_z) - 1.5),
+    );
+    let victim_entity = server.player_entity(victim);
+    let (player_vid, m908_he) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (vid, spec.find_shell("m908_he").unwrap().clone())
+    };
+
+    // Fire 120mm M908 HE straight into the brick wall right in front of the unseated player.
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m908_he,
+            origin: glam::DVec3::new(
+                f64::from(wall_x) + 0.5,
+                ground_y + 1.0,
+                f64::from(wall_z) + 5.0,
+            ),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 908,
+        });
+    }
+    let pkts = server.ticks_all(3);
+    let s0_msgs = decode_sector0_packets(&pkts);
+
+    // 1) MedicalState + lethal / severe damage applied (wall shattered -> clear LOS at ~1.5-2.0m).
+    assert!(
+        s0_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalState(_))),
+        "120mm M908 HE detonation at 1.5 m must emit MedicalState damage"
+    );
+    let med = server
+        .dim_world()
+        .get::<sector0_server::medical_plugin::PlayerMedical>(victim_entity)
+        .unwrap()
+        .0
+        .clone();
+    assert!(
+        med.total_hp() < 260.0 || med.life_state != sector0_medical::LifeState::Alive,
+        "unseated player 1.5 m from 120mm M908 HE must suffer severe/lethal damage: state={med:?}"
+    );
+    assert_eq!(
+        med.life_state,
+        sector0_medical::LifeState::Dead,
+        "point-blank 120mm M908 HE at ~1.5m after shattering cover should kill infantry: state={med:?}"
+    );
+    assert!(
+        s0_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::CorpseRagdoll(_))),
+        "lethal HE blast must emit CorpseRagdoll"
+    );
+
+    // 2) ClientboundSetEntityMotion knockback packet emitted with clamped outward impulse (<= 12 m/s = 0.6 b/tick).
+    let motion_id = row_of(game_clientbound::NAMES, "set_entity_motion").unwrap();
+    let knockbacks: Vec<mcrs_minecraft_protocol_game::clientbound::ClientboundSetEntityMotion> =
+        pkts.iter()
+            .filter_map(|pkt| match &pkt.data {
+                PacketPayload::OwnEntityState(bytes) => {
+                    let mut slice = bytes.as_ref();
+                    let id = VarInt::decode(&mut slice).ok()?;
+                    (id.0 == motion_id)
+                        .then(|| {
+                            mcrs_minecraft_protocol_game::clientbound::ClientboundSetEntityMotion::decode(&mut slice).ok()
+                        })
+                        .flatten()
+                }
+                _ => None,
+            })
+            .collect();
+    assert!(
+        !knockbacks.is_empty(),
+        "HE blast must send ClientboundSetEntityMotion knockback to unseated infantry"
+    );
+    let kb_vel = knockbacks[0].velocity.0;
+    let kb_speed_mps = kb_vel.length() * 20.0;
+    assert!(
+        kb_speed_mps > 1.5 && kb_speed_mps <= 12.05,
+        "blast knockback must be outward and clamped <= 12 m/s, got {kb_speed_mps:.2} m/s ({kb_vel:?})"
+    );
+    assert!(
+        kb_vel.z < -0.05 && kb_vel.y > 0.02,
+        "blast knockback must push away from blast (-Z) and slightly upward (+Y), got {kb_vel:?}"
+    );
+}
+
+#[test]
+fn moving_tank_deck_carries_standing_infantry_desant() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // Stand unseated infantry on top of the Abrams rear engine deck (y = ground_y + 1.68, z = 10.2).
+    let (_a1, rider) = server.join_player(
+        GUNNER2_UUID,
+        "TankDesant",
+        DVec3::new(0.0, ground_y + 1.68, 10.2),
+    );
+    let rider_entity = server.player_entity(rider);
+
+    // Give the Abrams steady forward velocity (-Z) for 10 ticks.
+    for _ in 0..10 {
+        {
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.vel = glam::DVec3::new(0.0, 0.0, -6.0);
+                    v.chassis.yaw_rad = 0.0;
+                }
+            }
+        }
+        server.ticks_all(1);
+    }
+
+    let rider_pos = server
+        .dim_world()
+        .get::<Transform>(rider_entity)
+        .unwrap()
+        .translation;
+    let tank_pos = server
+        .dim_world()
+        .query::<&Vehicle>()
+        .iter(server.dim_world())
+        .find(|v| v.id == player_vid)
+        .unwrap()
+        .chassis
+        .pos;
+    assert!(
+        rider_pos.z < 8.5,
+        "standing infantry on moving tank deck must be carried forward (-Z): rider={rider_pos:?}, tank={tank_pos:?}"
+    );
+    assert!(
+        (rider_pos.z - (tank_pos.z + 2.2)).abs() < 1.2,
+        "rider must stay on the moving tank deck instead of sliding off: rider={rider_pos:?}, tank={tank_pos:?}"
     );
 }

@@ -691,16 +691,6 @@ fn ray_aabb_hit_dist(
     (tmax >= 0.0).then_some(tmin.max(0.0))
 }
 
-fn ray_aabb_intersects(
-    origin: glam::Vec3,
-    dir: glam::Vec3,
-    min: glam::Vec3,
-    max: glam::Vec3,
-    max_t: f32,
-) -> bool {
-    ray_aabb_hit_dist(origin, dir, min, max, max_t).is_some()
-}
-
 fn has_clear_los_to_vehicle(
     view: &DimensionView<'_>,
     blocks: &Blocks,
@@ -744,7 +734,7 @@ fn is_two_block_dismount_clear(
     true
 }
 
-fn find_safe_exit_position(
+pub(crate) fn find_safe_exit_position(
     spec: &VehicleSpec,
     v: &Vehicle,
     view: Option<&DimensionView<'_>>,
@@ -1215,20 +1205,25 @@ fn handle_seat_action(
             let eye_world = player_pos_g + glam::DVec3::Y * PLAYER_EYE_HEIGHT_M;
             let eye_local = inv_rot * (eye_world - v.chassis.pos).as_vec3();
             let look_local = (inv_rot * look_dir).normalize_or_zero();
-            let inflated_min = obb_min - glam::Vec3::splat(0.6);
-            let inflated_max = obb_max + glam::Vec3::splat(0.6);
-            let ray_hits_inflated =
-                ray_aabb_intersects(eye_local, look_local, inflated_min, inflated_max, 4.5);
+            // Direct crosshair ray-OBB hit (un-inflated, strictly ahead of eye) OR forward-facing
+            // cone to nearest OBB point: no blind 360-degree close-range bypass.
+            let ray_hits_obb = ray_aabb_hit_dist(eye_local, look_local, obb_min, obb_max, 4.0)
+                .is_some_and(|t| t > 1e-3);
 
-            let closest_world = v.chassis.pos + (rot * closest_local).as_dvec3();
+            let nearest_obb_local = eye_local.clamp(obb_min, obb_max);
+            let nearest_obb_world = v.chassis.pos + (rot * nearest_obb_local).as_dvec3();
             let hull_center_world =
                 v.chassis.pos + (rot * glam::Vec3::new(0.0, 1.25, 0.0)).as_dvec3();
-            let to_closest = (closest_world - eye_world).as_vec3().normalize_or_zero();
-            let to_center = (hull_center_world - eye_world)
-                .as_vec3()
-                .normalize_or_zero();
-            let look_cone_ok = look_dir.dot(to_closest) >= 0.45 || look_dir.dot(to_center) >= 0.45;
-            if !ray_hits_inflated && !look_cone_ok {
+            let to_nearest_raw = (nearest_obb_world - eye_world).as_vec3();
+            let to_target = if to_nearest_raw.length_squared() > 1e-6 {
+                to_nearest_raw.normalize()
+            } else {
+                (hull_center_world - eye_world)
+                    .as_vec3()
+                    .normalize_or_zero()
+            };
+            let look_cone_ok = look_dir.dot(to_target) >= 0.45;
+            if !ray_hits_obb && !look_cone_ok {
                 return;
             }
 
@@ -1566,6 +1561,7 @@ struct VehicleCollisionSnapshot {
     vel: glam::Vec3,
     angular_vel: glam::Vec3,
     half: glam::Vec3,
+    turret_detached: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1987,7 +1983,7 @@ pub fn step_vehicles(
         }
     }
 
-    // 3) Tank-vs-Walking-Player OBB collision (deck support or horizontal pushout + blunt impact).
+    // 3) Tank-vs-Walking-Player OBB collision (deck support + tank-desant carry, or pushout + blunt impact).
     let vehicle_snapshots: Vec<VehicleCollisionSnapshot> = vehicles
         .iter()
         .filter_map(|(_, v)| {
@@ -1998,6 +1994,7 @@ pub fn step_vehicles(
                 vel: v.chassis.vel.as_vec3(),
                 angular_vel: v.chassis.angular_vel,
                 half: vehicle_hull_half_extents_m(spec),
+                turret_detached: v.damage.turret_detached,
             })
         })
         .collect();
@@ -2022,21 +2019,45 @@ pub fn step_vehicles(
             let ez = snap.half.z + PLAYER_HALF_WIDTH_M;
             if p_local.x.abs() >= ex
                 || p_local.z.abs() >= ez
-                || p_local.y >= hull_top_y
+                || p_local.y > 2.85
                 || p_local.y + player_h <= -0.1
             {
                 continue;
             }
 
-            if p_local.y >= hull_top_y - 0.35 {
-                let deck_world = snap.pos
-                    + (snap.rot * glam::Vec3::new(p_local.x, hull_top_y, p_local.z)).as_dvec3();
-                tf.set_if_neq(tf.with_translation(DVec3::new(
-                    deck_world.x,
-                    deck_world.y,
-                    deck_world.z,
-                )));
+            let support_y = if p_local.z < -0.60 * snap.half.z {
+                1.18_f32.min(hull_top_y)
+            } else if p_local.z > 0.53 * snap.half.z {
+                1.68_f32.max(hull_top_y)
             } else {
+                hull_top_y
+            };
+            let on_hull_deck = p_local.y >= support_y - 0.35 && p_local.y <= support_y + 0.35;
+            let on_turret_roof = !snap.turret_detached && p_local.y >= 2.05 && p_local.y <= 2.85;
+
+            if on_hull_deck || on_turret_roof {
+                let mut target_x = tf.translation.x;
+                let mut target_y = tf.translation.y;
+                let mut target_z = tf.translation.z;
+                if on_hull_deck && p_local.y < support_y {
+                    let deck_world = snap.pos
+                        + (snap.rot * glam::Vec3::new(p_local.x, support_y, p_local.z)).as_dvec3();
+                    target_x = deck_world.x;
+                    target_y = deck_world.y;
+                    target_z = deck_world.z;
+                }
+                let carry_dx = f64::from(snap.vel.x * dt);
+                let carry_dz = f64::from(snap.vel.z * dt);
+                if carry_dx.hypot(carry_dz) > 1e-4 {
+                    let carried =
+                        glam::DVec3::new(target_x + carry_dx, target_y, target_z + carry_dz);
+                    if is_two_block_dismount_clear(&view, blocks, &tick_broken.0, carried) {
+                        target_x = carried.x;
+                        target_z = carried.z;
+                    }
+                }
+                tf.set_if_neq(tf.with_translation(DVec3::new(target_x, target_y, target_z)));
+            } else if p_local.y < hull_top_y {
                 let pen_x = ex - p_local.x.abs();
                 let pen_z = ez - p_local.z.abs();
                 let (local_n, push_dist) = if pen_x <= pen_z {

@@ -18,6 +18,10 @@ pub(crate) struct SideSuspensionOutput {
     pub grounded_count: usize,
 }
 
+/// Maximum downward roadwheel extension rate (`u/s`) over gaps/drops so unsupported wheels
+/// droop with weighty damping rather than snapping to full extension in a single tick.
+const MAX_DROOP_RATE_U_PER_S: f32 = 45.0;
+
 /// Evaluates swept raycast torsion-bar spring-damper forces (preloaded around static ride height),
 /// virtual front idler / rear sprocket climb probes, and roadwheel compressions (in model units `u`)
 /// for one track side.
@@ -32,21 +36,23 @@ pub(crate) fn solve_side_suspension(
     stiffness_kn_m: f32,
     damping_kn_s_m: f32,
     static_load_kn: f32,
+    dt_sub: f32,
     world: &impl VoxelSolidQuery,
     offsets_out: &mut Vec<f32>,
 ) -> SideSuspensionOutput {
-    offsets_out.clear();
     let n = side.roadwheel_centers.len();
     if n == 0 || !units_per_meter.is_finite() || units_per_meter <= 0.0 {
+        offsets_out.clear();
         return SideSuspensionOutput::default();
     }
-    offsets_out.reserve(n);
+    offsets_out.resize(n, 0.0);
 
     let u_per_m = units_per_meter;
     let travel_up_u = side.suspension_travel_up.max(0.0);
     let travel_down_u = side.suspension_travel_down.max(0.0);
     let travel_up_m = travel_up_u / u_per_m;
     let travel_down_m = travel_down_u / u_per_m;
+    let max_droop_step_u = MAX_DROOP_RATE_U_PER_S * dt_sub.max(0.0);
     let wheel_radius_m = (side.roadwheel_radius.max(0.5) / u_per_m).min(0.6);
 
     // Start probes slightly above 1 block (1.25 m) so 1-block terrain steps are detected cleanly
@@ -81,12 +87,27 @@ pub(crate) fn solve_side_suspension(
         (wheel_radius_m * 0.5, 0.25_f64),
     ];
 
-    for center in &side.roadwheel_centers {
+    for (wheel_idx, center) in side.roadwheel_centers.iter().enumerate() {
+        let prev_u = offsets_out[wheel_idx];
+        let prev_u = if prev_u.is_finite() {
+            prev_u.clamp(-travel_down_u, travel_up_u)
+        } else {
+            0.0
+        };
+        let step_wheel_offset = |target_u: f32| -> f32 {
+            let clamped = target_u.clamp(-travel_down_u, travel_up_u);
+            if clamped < prev_u {
+                (prev_u - max_droop_step_u).max(clamped)
+            } else {
+                clamped
+            }
+        };
+
         // Bedrock `.geo.json` mirrors X (left at +X, right at -X); negate to right-handed world space (-X left, +X right).
         let local_x = -center[0] / u_per_m;
         let local_z = center[2] / u_per_m;
         if !local_x.is_finite() || !local_z.is_finite() {
-            offsets_out.push(0.0);
+            offsets_out[wheel_idx] = 0.0;
             continue;
         }
 
@@ -114,20 +135,19 @@ pub(crate) fn solve_side_suspension(
         }
 
         if w_sum <= 0.0 {
-            offsets_out.push(-travel_down_u);
+            offsets_out[wheel_idx] = step_wheel_offset(-travel_down_u);
             continue;
         }
         let ground_y = h_weighted / w_sum;
 
         let raw_comp_m = (ground_y - contact_rest_world.y) as f32;
         if !raw_comp_m.is_finite() || raw_comp_m < -travel_down_m {
-            offsets_out.push(-travel_down_u);
+            offsets_out[wheel_idx] = step_wheel_offset(-travel_down_u);
             continue;
         }
 
         out.grounded_count += 1;
-        let offset_u = (raw_comp_m * u_per_m).clamp(-travel_down_u, travel_up_u);
-        offsets_out.push(offset_u);
+        offsets_out[wheel_idx] = step_wheel_offset(raw_comp_m * u_per_m);
 
         let overshoot = (raw_comp_m - travel_up_m).max(0.0);
         let raw_spring = (preload_kn + k * raw_comp_m).max(0.0) + (k * 1.5) * overshoot;
@@ -225,6 +245,7 @@ fn eval_end_roller_probe(
     let v_point = linear_vel + angular_vel.cross(r_world);
     let fn_kn = (lift_kn - c * v_point.y).clamp(0.0, max_roller_kn);
     if fn_kn > 0.0 {
+        out.grounded_count += 1;
         let f_world = Vec3::new(0.0, fn_kn, 0.0);
         out.force_world_kn += f_world;
         out.torque_world_kn_m += r_world.cross(f_world);

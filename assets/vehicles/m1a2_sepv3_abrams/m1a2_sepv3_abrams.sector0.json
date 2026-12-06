@@ -56,8 +56,8 @@
       [21.9, 6.8, 40.0]
     ],
     "roadwheel_radius": 4.9,
-    "suspension_travel_up": 5.5,
-    "suspension_travel_down": 2.5,
+    "suspension_travel_up": 6.2,
+    "suspension_travel_down": 5.0,
     "upper_sag": 0.4,
     "link": {
       "size": [9.6, 1.1, 2.2],
@@ -94,8 +94,8 @@
       [-21.9, 6.8, 40.0]
     ],
     "roadwheel_radius": 4.9,
-    "suspension_travel_up": 5.5,
-    "suspension_travel_down": 2.5,
+    "suspension_travel_up": 6.2,
+    "suspension_travel_down": 5.0,
     "upper_sag": 0.4,
     "link": {
       "size": [9.6, 1.1, 2.2],
@@ -651,7 +651,7 @@
       "id": "rcws_mg",
       "role": "rcws_mg",
       "parent_bone": "rcws_gun",
-      "eye_pos": [-6.85, 44.85, -8.1],
+      "eye_pos": [-6.85, 47.6, -10.5],
       "seat_pos": [-9.5, 34.0, -3.5],
       "optic_id": "rcws_crows_sight"
     },
@@ -667,7 +667,7 @@
       "id": "commander_sight",
       "role": "commander_sight",
       "parent_bone": "commander_sight",
-      "eye_pos": [11.5, 42.5, -19.4],
+      "eye_pos": [11.5, 50.0, -15.5],
       "seat_pos": [9.0, 33.0, -5.0],
       "optic_id": "commander_citv"
     }
@@ -685,7 +685,7 @@
     {
       "id": "commander_citv",
       "parent_bone": "commander_sight",
-      "pos": [11.5, 45.8, -21.5],
+      "pos": [11.5, 50.0, -15.5],
       "zoom_levels": [1.0, 3.0, 10.0],
       "has_flir": true,
       "has_nvg": true,
@@ -694,7 +694,7 @@
     {
       "id": "rcws_crows_sight",
       "parent_bone": "rcws_gun",
-      "pos": [-6.85, 44.85, -10.5],
+      "pos": [-6.85, 47.6, -10.5],
       "zoom_levels": [1.0, 3.0, 6.0],
       "has_flir": true,
       "has_nvg": true,

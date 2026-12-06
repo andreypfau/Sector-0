@@ -272,6 +272,8 @@ fn abrams_bustle_blowout_vs_pierced_blast_door_and_hull_ammo_turret_toss() {
     assert!(pierced_hit.crew_blast_damage >= 100.0);
     assert!(pierced_dmg.turret_detached);
     assert!(pierced_dmg.knocked_out);
+    assert_eq!(pierced_dmg.crew_alive_mask(), 0);
+    assert_eq!(pierced_dmg.surviving_crew_count(), 0);
     assert!(!pierced_dmg.is_blast_door_intact("turret_blast_door"));
 
     // 3) Shot hitting hull_ammo -> catastrophic turret detachment.
@@ -295,6 +297,15 @@ fn abrams_bustle_blowout_vs_pierced_blast_door_and_hull_ammo_turret_toss() {
     assert!(hull_ammo_dmg.turret_detached);
     assert!(hull_ammo_dmg.knocked_out);
     assert_eq!(hull_ammo_dmg.hull_ammo_count, 0);
+    assert_eq!(hull_ammo_dmg.crew_alive_mask(), 0);
+    assert_eq!(hull_ammo_dmg.surviving_crew_count(), 0);
+    for crew_id in ["driver", "gunner", "loader", "commander"] {
+        let m = hull_ammo_dmg.find_module(crew_id).unwrap();
+        assert!(
+            m.destroyed && m.hp == 0.0,
+            "{crew_id} must be destroyed on turret toss"
+        );
+    }
 }
 
 #[test]

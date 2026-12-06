@@ -396,7 +396,9 @@ pub fn step_projectiles(
                         explosions.write(ExplosionRequest {
                             center: entry_world,
                             blast_power: (proj.shell.explosive_mass_kg * 1.4).clamp(2.5, 8.0),
+                            blast_radius_m: proj.shell.blast_radius_m,
                             max_crater_depth: 3,
+                            exclude_player: None,
                         });
                     }
 
@@ -445,6 +447,17 @@ pub fn step_projectiles(
                     is_explosive: proj.shell.explosive_mass_kg > 0.1,
                     impulse: (seg_dir.as_vec3() * 3.5 + glam::Vec3::Y * 1.5).to_array(),
                 });
+                if proj.shell.blast_radius_m > 0.0
+                    && (proj.shell.kind == ShellKind::He || proj.shell.explosive_mass_kg > 0.25)
+                {
+                    explosions.write(ExplosionRequest {
+                        center: hit_pos,
+                        blast_power: (proj.shell.explosive_mass_kg * 1.4).clamp(2.5, 8.0),
+                        blast_radius_m: proj.shell.blast_radius_m,
+                        max_crater_depth: 3,
+                        exclude_player: Some(p_entity),
+                    });
+                }
                 broadcast_sector0(
                     &mut packets,
                     sessions.iter().copied(),
@@ -463,7 +476,9 @@ pub fn step_projectiles(
                 explosions.write(ExplosionRequest {
                     center: vhit.pos,
                     blast_power: (proj.shell.explosive_mass_kg * 1.4).clamp(2.5, 8.0),
+                    blast_radius_m: proj.shell.blast_radius_m,
                     max_crater_depth: 3,
+                    exclude_player: None,
                 });
                 ImpactKind::TerrainBlast
             } else {

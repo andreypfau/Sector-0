@@ -1096,3 +1096,362 @@ fn detached_turret_eight_corners_and_barrel_never_sink_into_ground_or_wall() {
         }
     }
 }
+
+/// Exact voxel model of the proving ground 2-block stepped dirt ramp (`proving_ground.rs`):
+/// - Ground surface `y = -60.0` (solid blocks `by <= -61`)
+/// - Step 1 (`x in -18..=-12`, `z in -24..=-22`): solid `by = -60` (surface `-59.0`)
+/// - Step 2 (`x in -18..=-12`, `z in -27..=-25`): solid `by = -60, -59` (surface `-58.0`)
+/// - Back drop-off (`z <= -28`): drops straight back to `-60.0`.
+struct ProvingGroundDirtRamp;
+
+impl VoxelSolidQuery for ProvingGroundDirtRamp {
+    fn is_solid(&self, bx: i32, by: i32, bz: i32) -> bool {
+        if by <= -61 {
+            return true;
+        }
+        if (-18..=-12).contains(&bx) {
+            if (-24..=-22).contains(&bz) && by == -60 {
+                return true;
+            }
+            if (-27..=-25).contains(&bz) && (by == -60 || by == -59) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn surface_height_below(&self, x: f64, y_start: f64, z: f64, max_drop: f64) -> Option<f64> {
+        let bx = x.floor() as i32;
+        let bz = z.floor() as i32;
+        let top_y = y_start.floor() as i32;
+        let min_y = (y_start - max_drop).floor() as i32;
+        for by in (min_y..=top_y).rev() {
+            if self.is_solid(bx, by, bz) && !self.is_solid(bx, by + 1, bz) {
+                let col_top = f64::from(by) + 1.0;
+                if col_top <= y_start + 1e-4 && y_start - col_top <= max_drop + 1e-4 {
+                    return Some(col_top);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn abrams_climbs_crests_and_descends_two_block_stepped_dirt_ramp_without_stalling() {
+    let spec = load_abrams();
+    let ramp = ProvingGroundDirtRamp;
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+
+    // 1) Full run: climb Step 1 -> Step 2 -> crest -> drive cleanly off back edge.
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(-15.0, -60.0, -14.0), 0.0);
+    let mut max_y = state.pos.y;
+    let mut min_pitch_on_descent = 0.0_f32;
+    let mut speed_on_clear = 0.0_f64;
+    for _ in 0..220 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &ramp,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        max_y = max_y.max(state.pos.y);
+        if state.pos.z < -26.0 && state.pos.z > -32.0 {
+            min_pitch_on_descent = min_pitch_on_descent.min(state.pitch_rad);
+        }
+        if state.pos.z < -33.0 {
+            speed_on_clear = state.vel.length();
+            break;
+        }
+    }
+    assert!(
+        max_y > -58.6,
+        "Abrams must climb onto 2-block top tier (-58.0), max_y={max_y:.2}, pos={:?}",
+        state.pos
+    );
+    assert!(
+        state.pos.z < -33.0,
+        "Abrams stalled on 2-block stepped dirt ramp instead of clearing back edge: pos={:?}, vel={:?}, pitch={:.2}, gear={}, rpm={:.0}",
+        state.pos,
+        state.vel,
+        state.pitch_rad,
+        state.gear,
+        state.rpm
+    );
+    assert!(
+        speed_on_clear > 1.5,
+        "Abrams must clear back edge cleanly at > 1.5 m/s, got {speed_on_clear:.2} m/s"
+    );
+
+    // 2) Dead-stop belly-hang recovery on back drop-off (pitch = -0.28 rad, front on -60, rear on -58).
+    let mut hung = VehicleChassisState::new(&spec, DVec3::new(-15.0, -59.0, -28.0), 0.0);
+    hung.pitch_rad = -0.28;
+    let mut engaged_gear = false;
+    let mut max_recovery_speed = 0.0_f64;
+    for _ in 0..100 {
+        step_chassis(
+            &mut hung,
+            &drive,
+            &spec,
+            &ramp,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        if hung.gear >= 1 && hung.rpm > 900.0 {
+            engaged_gear = true;
+        }
+        max_recovery_speed = max_recovery_speed.max(hung.vel.length());
+        if hung.pos.z < -33.0 {
+            break;
+        }
+    }
+    assert!(
+        engaged_gear,
+        "throttle on back drop-off must engage Gear >= 1 and spool RPM: gear={}, rpm={:.0}",
+        hung.gear, hung.rpm
+    );
+    assert!(
+        hung.pos.z < -33.0 && max_recovery_speed > 1.5,
+        "Abrams stalled belly-hung on back drop-off: pos={:?}, vel={:?}, max_spd={max_recovery_speed:.2}, pitch={:.2}, gear={}, rpm={:.0}",
+        hung.pos,
+        hung.vel,
+        hung.pitch_rad,
+        hung.gear,
+        hung.rpm
+    );
+
+    // 3) Diagonal climb onto stepped dirt ramp must not bog down to a crawl.
+    let mut diag = VehicleChassisState::new(&spec, DVec3::new(-13.5, -60.0, -16.0), 0.30);
+    let mut diag_max_y = diag.pos.y;
+    for _ in 0..180 {
+        step_chassis(
+            &mut diag,
+            &drive,
+            &spec,
+            &ramp,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        diag_max_y = diag_max_y.max(diag.pos.y);
+        if diag.pos.z < -32.0 {
+            break;
+        }
+    }
+    assert!(
+        diag_max_y > -58.8 && diag.pos.z < -31.0,
+        "diagonal ramp climb bogged down: pos={:?}, vel={:?}, max_y={diag_max_y:.2}",
+        diag.pos,
+        diag.vel
+    );
+
+    // 4) Sweep slow starts and back-edge drop-offs across X/Z/yaw (spawned on the actual terrain surface)
+    // to catch any belly-hang or diagonal-ramp stall.
+    let mut stalled = Vec::new();
+    for &start_x in &[-16.2_f64, -15.0, -13.8] {
+        for &start_z in &[-21.0_f64, -24.0, -26.5, -28.0, -29.0, -30.0] {
+            for &yaw in &[-0.45_f32, -0.2, 0.0, 0.2, 0.45] {
+                let surf_y = ramp
+                    .surface_height_below(start_x, -55.0, start_z, 10.0)
+                    .unwrap_or(-60.0);
+                let mut s =
+                    VehicleChassisState::new(&spec, DVec3::new(start_x, surf_y, start_z), yaw);
+                // Settle 10 ticks first, then hold full forward throttle for 3.5s (70 ticks).
+                for _ in 0..10 {
+                    step_chassis(
+                        &mut s,
+                        &DriveInput::default(),
+                        &spec,
+                        &ramp,
+                        0.05,
+                        4,
+                        MobilityModifiers::default(),
+                    );
+                }
+                let p0 = s.pos;
+                let pitch0 = s.pitch_rad;
+                for _ in 0..70 {
+                    step_chassis(
+                        &mut s,
+                        &drive,
+                        &spec,
+                        &ramp,
+                        0.05,
+                        4,
+                        MobilityModifiers::default(),
+                    );
+                }
+                let moved = (s.pos - p0).xz().length();
+                if moved < 2.0 {
+                    stalled.push((
+                        start_x,
+                        start_z,
+                        yaw,
+                        pitch0,
+                        p0,
+                        s.pos,
+                        s.vel.length(),
+                        s.pitch_rad,
+                        s.gear,
+                        s.rpm,
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        stalled.is_empty(),
+        "found {} ramp stall cases: {stalled:?}",
+        stalled.len()
+    );
+}
+
+/// Flat ground with a deep 2-block-wide trench (`z in [-1.0, 1.0]`, floor at `base_y - 3.0`)
+/// so middle roadwheels hang unsupported while front and rear wheels remain supported.
+struct TrenchTerrain {
+    base_y: f64,
+}
+
+impl VoxelSolidQuery for TrenchTerrain {
+    fn surface_height_below(&self, _x: f64, y_start: f64, z: f64, max_drop: f64) -> Option<f64> {
+        let h = if (-1.0..=1.0).contains(&z) {
+            self.base_y - 3.0
+        } else {
+            self.base_y
+        };
+        if h <= y_start && (y_start - h) <= max_drop {
+            Some(h)
+        } else {
+            None
+        }
+    }
+
+    fn is_solid(&self, _bx: i32, by: i32, bz: i32) -> bool {
+        let z_mid = f64::from(bz) + 0.5;
+        let h = if (-1.0..=1.0).contains(&z_mid) {
+            self.base_y - 3.0
+        } else {
+            self.base_y
+        };
+        f64::from(by) < h
+    }
+}
+
+#[test]
+fn roadwheels_droop_smoothly_over_trench_with_lower_sag_and_steep_climb_triggers_wheelspin() {
+    let spec = load_abrams();
+
+    // 1) Center tank over a 2 m trench so middle roadwheels (index 3 at z = -0.5 u) hang unsupported.
+    let trench = TrenchTerrain { base_y: 64.0 };
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+
+    // After 1 tick (0.05 s), rate-limited droop (~45 u/s) must be smooth (not snapped instantly to -5.0 u).
+    step_chassis(
+        &mut state,
+        &DriveInput::default(),
+        &spec,
+        &trench,
+        0.05,
+        4,
+        MobilityModifiers::default(),
+    );
+    let mid_after_1 = state.left_wheel_offsets[3];
+    assert!(
+        mid_after_1 < -0.5 && mid_after_1 > -3.2,
+        "unsupported roadwheel must droop smoothly over 1 tick, got {mid_after_1:.2} u"
+    );
+
+    // After 10 ticks (0.5 s), middle roadwheel must reach deep droop (< -3.5 u) while front/rear stay supported.
+    for _ in 0..9 {
+        step_chassis(
+            &mut state,
+            &DriveInput::default(),
+            &spec,
+            &trench,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        state.left_wheel_offsets[3] < -3.5 && state.right_wheel_offsets[3] < -3.5,
+        "middle roadwheels over trench must droop below -3.5 u: left={:?}, right={:?}",
+        state.left_wheel_offsets,
+        state.right_wheel_offsets
+    );
+    assert!(
+        state.left_wheel_offsets[0] > -1.0 && state.left_wheel_offsets[6] > -1.0,
+        "supported front/rear roadwheels must stay near ride height: left={:?}",
+        state.left_wheel_offsets
+    );
+
+    // Lower-run catenary sag between drooped middle wheels must drop links below straight chord.
+    let flat_links = solve_track_links(&spec.tracks_left, &[0.0; 7], 0.0);
+    let droop_links = solve_track_links(&spec.tracks_left, &state.left_wheel_offsets, 0.0);
+    let min_flat_y = flat_links
+        .iter()
+        .map(|l| l.local_pos.y)
+        .fold(f32::INFINITY, f32::min);
+    let min_droop_y = droop_links
+        .iter()
+        .map(|l| l.local_pos.y)
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        min_droop_y < min_flat_y - 3.5,
+        "drooped roadwheel track loop must sag cleanly into trench: flat={min_flat_y:.2}, droop={min_droop_y:.2}"
+    );
+
+    // 2) Steep uphill ramp climb (~18 deg, sin > 0.30) must trigger wheelspin slip > 0.35
+    //    and spin track belt distance visibly faster than actual chassis ground travel.
+    let steep_ramp = TestTerrain {
+        base_y: 64.0,
+        step_z_range: None,
+        ramp_z_range: Some((2.0, -14.0, 5.2)),
+        left_box_bump: None,
+    };
+    let mut climber = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 3.0), 0.0);
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    let mut peak_slip = 0.0_f32;
+    let mut chassis_travel_m = 0.0_f64;
+    let mut prev_pos = climber.pos;
+    for _ in 0..80 {
+        step_chassis(
+            &mut climber,
+            &drive,
+            &spec,
+            &steep_ramp,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        chassis_travel_m += (climber.pos - prev_pos).length();
+        prev_pos = climber.pos;
+        peak_slip = peak_slip.max(climber.left_slip.max(climber.right_slip));
+    }
+    let track_belt_m = f64::from(climber.left_track_distance / spec.units_per_meter);
+    assert!(
+        peak_slip > 0.35,
+        "steep ramp climb must produce visible track slip > 0.35, got {peak_slip:.2}"
+    );
+    assert!(
+        track_belt_m > chassis_travel_m + 1.0,
+        "track belt must spin faster than ground travel during steep climb: belt={track_belt_m:.2}m, chassis={chassis_travel_m:.2}m"
+    );
+    assert!(
+        climber.pos.z < -4.0 && climber.pos.y > 65.5,
+        "tank must still climb steep ramp reliably without stalling: pos={:?}",
+        climber.pos
+    );
+}

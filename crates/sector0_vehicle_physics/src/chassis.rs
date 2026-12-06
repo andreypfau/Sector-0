@@ -237,6 +237,7 @@ pub fn step_chassis(
             spec.mobility.suspension_stiffness,
             spec.mobility.suspension_damping,
             static_load_kn,
+            dt_sub,
             world,
             &mut state.left_wheel_offsets,
         );
@@ -250,12 +251,23 @@ pub fn step_chassis(
             spec.mobility.suspension_stiffness,
             spec.mobility.suspension_damping,
             static_load_kn,
+            dt_sub,
             world,
             &mut state.right_wheel_offsets,
         );
 
         let grounded_total = susp_l.grounded_count + susp_r.grounded_count;
         let grounded_frac = (grounded_total as f32 / total_wheels as f32).clamp(0.0, 1.0);
+        // Track weight concentrates onto whichever roadwheels have contact (Coulomb friction),
+        // so cresting a ramp with >= 2 grounded wheels (or >= 1 per side) retains full low-gear grip.
+        let traction_grip = if grounded_total == 0 {
+            0.0
+        } else if (susp_l.grounded_count >= 1 && susp_r.grounded_count >= 1) || grounded_total >= 2
+        {
+            (grounded_total as f32 / 3.0).clamp(0.75, 1.0)
+        } else {
+            0.45
+        };
         let both_tracks_intact = mobility.left_track_intact && mobility.right_track_intact;
         let any_track_intact = mobility.left_track_intact || mobility.right_track_intact;
 
@@ -272,7 +284,7 @@ pub fn step_chassis(
             if input.brake {
                 // Heavy MBT braking (~0.80 G) pitches the nose visibly instead of instant arcade stop.
                 let stop_force = (v_fwd.abs() * mass / dt_sub).min(mass * 8.0);
-                f_long_kn -= v_fwd.signum() * stop_force * grounded_frac;
+                f_long_kn -= v_fwd.signum() * stop_force * traction_grip;
             } else if throttle.abs() > 0.01
                 && any_track_intact
                 && power_mult > 0.0
@@ -281,47 +293,58 @@ pub fn step_chassis(
                 let track_mult = if both_tracks_intact { 1.0 } else { 0.45 };
                 let max_spd = if throttle >= 0.0 { max_fwd } else { max_rev }.max(0.1);
                 if throttle * v_fwd < -0.4 {
-                    f_long_kn += throttle * mass * 7.8 * grounded_frac;
+                    f_long_kn += throttle * mass * 7.8 * traction_grip;
                 } else {
                     let ratio = (v_fwd.abs() / max_spd).clamp(0.0, 1.15);
                     let governor = ((1.0 - ratio) / 0.22).clamp(0.0, 1.0);
                     let spool_mult = 0.72 + 0.28 * state.turbine_spool;
                     let shift_mult = if state.shift_timer_s > 0.0 { 0.25 } else { 1.0 };
-                    let peak_kn = (power_kw / v_fwd.abs().max(7.2)).min(mass * 2.45);
+                    // Low-gear torque-converter multiplication gives authentic ~0.55 G breakaway
+                    // torque for climbing stepped ramps/crests while keeping 4s flat launch realistic.
+                    let low_gear_t = (1.0 - (v_fwd.abs() / 3.2).clamp(0.0, 1.0)).powi(2);
+                    let base_kn = (power_kw / v_fwd.abs().max(7.2)).min(mass * 2.45);
+                    let peak_kn = (base_kn * (1.0 + 1.35 * low_gear_t)).min(mass * 5.6);
                     f_long_kn += throttle
                         * peak_kn
                         * governor
                         * spool_mult
                         * shift_mult
                         * track_mult
-                        * grounded_frac;
+                        * traction_grip;
                 }
             } else if v_fwd.abs() < 0.35 && steer.abs() < 0.05 {
                 // Static parking / slope hold friction when idle at very low speed.
                 let hold_force = (v_fwd.abs() * mass / dt_sub).min(mass * 5.0);
-                f_long_kn -= v_fwd.signum() * hold_force * grounded_frac;
+                f_long_kn -= v_fwd.signum() * hold_force * traction_grip;
             }
 
             // Track-scrub speed bleed in hard turns.
             if steer.abs() > 0.15 && v_fwd.abs() > 0.5 {
                 let speed_frac = (v_fwd.abs() / max_fwd.max(1.0)).clamp(0.2, 1.0);
                 f_long_kn -=
-                    v_fwd.signum() * mass * 0.95 * steer.abs() * speed_frac * grounded_frac;
+                    v_fwd.signum() * mass * 0.95 * steer.abs() * speed_frac * traction_grip;
             }
 
             // Rolling + aerodynamic drag calibrated to let the Abrams cruise near max_fwd.
-            f_long_kn -= v_fwd * mass * 0.042 * grounded_frac;
+            f_long_kn -= v_fwd * mass * 0.042 * traction_grip;
         }
 
         // Lateral track grip (prevents lateral sliding on flat ground and sloped turns).
         let f_lat_kn = if grounded_frac > 0.0 {
             let max_lat_stop = v_lat.abs() * mass / dt_sub;
-            -v_lat.signum() * max_lat_stop.min(mass * 14.0 * grounded_frac)
+            -v_lat.signum() * max_lat_stop.min(mass * 14.0 * traction_grip)
         } else {
             0.0
         };
 
-        let f_traction_world = fwd * f_long_kn + right * f_lat_kn;
+        // Keep forward traction parallel to chassis forward when climbing, but avoid driving the nose
+        // downward into a drop-off lip when pitching sharply nose-down.
+        let traction_fwd = if f_long_kn * throttle >= 0.0 && fwd.y < -0.05 {
+            Vec3::new(fwd.x, fwd.y * 0.25, fwd.z).normalize_or_zero()
+        } else {
+            fwd
+        };
+        let f_traction_world = traction_fwd * f_long_kn + right * f_lat_kn;
         force_world += f_traction_world;
 
         // Differential steering & neutral steer yaw torque + CG lever-arm pitch/roll weight transfer.
@@ -425,9 +448,6 @@ pub fn step_chassis(
             }
         }
 
-        state.left_track_distance += v_left * u_per_m * dt_sub;
-        state.right_track_distance += v_right * u_per_m * dt_sub;
-
         let lat_scrub = (v_lat.abs() / 3.0).min(0.8);
         let turn_scrub = (post_yaw_rate.abs() * half_gauge_m / 1.8).min(0.75);
         let accel_slip = if throttle.abs() > 0.2 && post_v_fwd.abs() < 2.0 {
@@ -435,16 +455,61 @@ pub fn step_chassis(
         } else {
             0.0
         };
-        state.left_slip = if mobility.left_track_intact {
-            (lat_scrub + turn_scrub + accel_slip).clamp(0.0, 1.0)
+        // Steep-slope & low-contact wheelspin ("буксование") when clawing up steep ramps or pits.
+        let slope_slip = if throttle.abs() > 0.35
+            && !input.brake
+            && grounded_total > 0
+            && power_mult > 0.01
+            && speed_mult > 0.01
+            && any_track_intact
+        {
+            let climb_sin = throttle.signum() * post_fwd.y;
+            let slope_t = ((climb_sin - 0.16) / 0.24).clamp(0.0, 1.0);
+            let sparse_t = if grounded_total < 4 {
+                ((4 - grounded_total) as f32 / 3.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let terrain_load = slope_t.max(sparse_t * 0.85);
+            if terrain_load > 0.0 {
+                let low_speed_t = (1.0 - (post_v_fwd.abs() / 6.0).clamp(0.0, 1.0)).clamp(0.25, 1.0);
+                ((0.45 + 0.50 * terrain_load * low_speed_t) * throttle.abs()).clamp(0.0, 0.95)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let target_left_slip = if mobility.left_track_intact {
+            (lat_scrub + turn_scrub + accel_slip)
+                .max(slope_slip)
+                .clamp(0.0, 1.0)
         } else {
             1.0
         };
-        state.right_slip = if mobility.right_track_intact {
-            (lat_scrub + turn_scrub + accel_slip).clamp(0.0, 1.0)
+        let target_right_slip = if mobility.right_track_intact {
+            (lat_scrub + turn_scrub + accel_slip)
+                .max(slope_slip)
+                .clamp(0.0, 1.0)
         } else {
             1.0
         };
+        let slip_alpha = (10.0 * dt_sub).clamp(0.0, 1.0);
+        state.left_slip += (target_left_slip - state.left_slip) * slip_alpha;
+        state.right_slip += (target_right_slip - state.right_slip) * slip_alpha;
+
+        if slope_slip > 0.05 {
+            if mobility.left_track_intact {
+                v_left += throttle.signum() * state.left_slip * 3.8;
+            }
+            if mobility.right_track_intact {
+                v_right += throttle.signum() * state.right_slip * 3.8;
+            }
+        }
+
+        state.left_track_distance += v_left * u_per_m * dt_sub;
+        state.right_track_distance += v_right * u_per_m * dt_sub;
     }
 
     update_gear_and_rpm(state, throttle, steer, power_mult, max_fwd, max_rev);
@@ -479,14 +544,13 @@ fn resolve_hull_terrain_constraints(
     let half_h = hull.half_h;
     let half_l = hull.half_l;
 
-    // 1) Underside track + belly grid prevents either track or lower hull from sinking into steps.
+    // 1) Underside track + belly grid prevents either track or lower hull from sinking into steps,
+    // lifting cleanly upward (+Y) over ramp lips without stopping horizontal progress.
     let rot = state.rotation();
-    let x_lanes = [
-        -half_gauge_m.min(half_w * 0.9),
-        0.0,
-        half_gauge_m.min(half_w * 0.9),
-    ];
-    let z_steps: usize = 9;
+    let outer_x = half_w * 0.92;
+    let track_x = half_gauge_m.min(outer_x);
+    let x_lanes = [-outer_x, -track_x, 0.0, track_x, outer_x];
+    let z_steps: usize = 11;
     let z_span = half_l * 0.92;
 
     let mut max_pen_y = 0.0_f64;
@@ -586,12 +650,15 @@ fn resolve_hull_terrain_constraints(
         if !world.is_solid(bx, by, bz) {
             return;
         }
-        // Allow 1-block climbable terrain steps (compared against unpitched pos.y) and smooth ramps.
+        // Allow 1-block climbable terrain steps (relative to the higher of hull center or local tread)
+        // and smooth ramps so pitched/crested hulls never treat a ramp step beneath them as a wall.
+        let tread_y = state.pos.y + f64::from((rot * Vec3::new(local.x, 0.0, local.z)).y);
+        let step_ref_y = state.pos.y.max(tread_y);
         let one_block_step =
-            !world.is_solid(bx, by + 1, bz) && f64::from(by) + 1.0 <= state.pos.y + 1.28;
+            !world.is_solid(bx, by + 1, bz) && f64::from(by) + 1.0 <= step_ref_y + 1.28;
         let smooth_ramp = world
             .surface_height_below(wx, wy + 0.25, wz, 1.0)
-            .is_some_and(|surf_y| surf_y <= wy + 0.1);
+            .is_some_and(|surf_y| surf_y <= wy + 0.25);
         if one_block_step || smooth_ramp {
             return;
         }
@@ -660,38 +727,57 @@ fn voxel_horiz_mtv(
             !world.is_solid(bx - 1, by, bz),
             -((wx - f64::from(bx)) + EPS),
             0.0,
+            -1.0_f32,
+            0.0_f32,
         ),
         (
             !world.is_solid(bx + 1, by, bz),
             (f64::from(bx + 1) - wx) + EPS,
             0.0,
+            1.0_f32,
+            0.0_f32,
         ),
         (
             !world.is_solid(bx, by, bz - 1),
             0.0,
             -((wz - f64::from(bz)) + EPS),
+            0.0_f32,
+            -1.0_f32,
         ),
         (
             !world.is_solid(bx, by, bz + 1),
             0.0,
             (f64::from(bz + 1) - wz) + EPS,
+            0.0_f32,
+            1.0_f32,
         ),
     ];
 
-    let mut best: Option<(f64, f64, f64)> = None;
-    for (open, px, pz) in candidates {
+    let mut best_aligned: Option<(f64, f64, f64)> = None;
+    let mut best_any: Option<(f64, f64, f64)> = None;
+    let has_fallback = fallback_push.length_squared() > 1e-6;
+    for (open, px, pz, nx, nz) in candidates {
         if !open {
             continue;
         }
         let depth = px.abs().max(pz.abs());
-        if best.is_none_or(|(bd, _, _)| depth < bd) {
-            best = Some((depth, px, pz));
+        if best_any.is_none_or(|(bd, _, _)| depth < bd) {
+            best_any = Some((depth, px, pz));
+        }
+        if has_fallback {
+            let dot = nx * fallback_push.x + nz * fallback_push.z;
+            if dot > 0.35 && best_aligned.is_none_or(|(bd, _, _)| depth < bd) {
+                best_aligned = Some((depth, px, pz));
+            }
         }
     }
-    if let Some((_, px, pz)) = best {
+    if let Some((_, px, pz)) = best_aligned {
         return Some((px, pz));
     }
-    if fallback_push.length_squared() > 1e-6 {
+    if !has_fallback && let Some((_, px, pz)) = best_any {
+        return Some((px, pz));
+    }
+    if best_any.is_none() && has_fallback {
         return Some((
             f64::from(fallback_push.x) * 0.15,
             f64::from(fallback_push.z) * 0.15,
@@ -718,7 +804,7 @@ fn update_gear_and_rpm(
     }
 
     let prev_gear = state.gear;
-    let new_gear = if v_fwd < -0.25 || (throttle < -0.05 && v_fwd < 0.5) {
+    let new_gear = if throttle < -0.05 && v_fwd < 0.5 {
         let ratio = (v_fwd.abs() / max_rev.max(0.5)).clamp(0.0, 1.0);
         match prev_gear {
             -2 if ratio >= 0.38 => -2,
@@ -726,7 +812,22 @@ fn update_gear_and_rpm(
             _ if ratio > 0.50 => -2,
             _ => -1,
         }
-    } else if throttle.abs() < 0.05 && v_fwd.abs() < 0.25 && steer.abs() < 0.05 {
+    } else if throttle > 0.05 {
+        let ratio = (v_fwd.max(0.0) / max_fwd.max(0.5)).clamp(0.0, 1.0);
+        const UPSHIFT: [f32; 5] = [0.16, 0.32, 0.50, 0.68, 0.85];
+        const DOWNSHIFT: [f32; 5] = [0.11, 0.25, 0.42, 0.59, 0.76];
+        let mut g = prev_gear.clamp(1, 6);
+        while g < 6 && ratio > UPSHIFT[(g - 1) as usize] {
+            g += 1;
+        }
+        while g > 1 && ratio < DOWNSHIFT[(g - 2) as usize] {
+            g -= 1;
+        }
+        g
+    } else if v_fwd < -0.25 {
+        let ratio = (v_fwd.abs() / max_rev.max(0.5)).clamp(0.0, 1.0);
+        if ratio > 0.50 { -2 } else { -1 }
+    } else if v_fwd.abs() < 0.25 && steer.abs() < 0.05 {
         0
     } else if steer.abs() > 0.05 && v_fwd.abs() < 0.3 {
         1

@@ -116,8 +116,10 @@ fn abrams_spec_contains_blowout_crew_weapons_and_matching_bone_transforms() {
     // Verify M1C optics clearance, softer torsion-bar suspension, and track mobility modules.
     assert!((spec.mobility.suspension_stiffness - 290.0).abs() < 1e-6);
     assert!((spec.mobility.suspension_damping - 52.0).abs() < 1e-6);
-    assert!((spec.tracks_left.suspension_travel_up - 5.5).abs() < 1e-6);
-    assert!((spec.tracks_right.suspension_travel_up - 5.5).abs() < 1e-6);
+    assert!((spec.tracks_left.suspension_travel_up - 6.2).abs() < 1e-6);
+    assert!((spec.tracks_right.suspension_travel_up - 6.2).abs() < 1e-6);
+    assert!((spec.tracks_left.suspension_travel_down - 5.0).abs() < 1e-6);
+    assert!((spec.tracks_right.suspension_travel_down - 5.0).abs() < 1e-6);
 
     let gunner_optic = spec
         .optics
@@ -131,13 +133,16 @@ fn abrams_spec_contains_blowout_crew_weapons_and_matching_bone_transforms() {
         .iter()
         .find(|o| o.id == "commander_citv")
         .unwrap();
-    assert_eq!(citv.pos, [11.5, 45.8, -21.5]);
+    assert_eq!(citv.pos, [11.5, 50.0, -15.5]);
+    // Verify CITV anchor clears the highest CITV cap (45.2 u), RCWS (46.9 u), and front roof at +10 deg depression.
+    assert!(citv.pos[1] >= 49.5);
     let crows_sight = spec
         .optics
         .iter()
         .find(|o| o.id == "rcws_crows_sight")
         .unwrap();
-    assert_eq!(crows_sight.pos, [-6.85, 44.85, -10.5]);
+    assert_eq!(crows_sight.pos, [-6.85, 47.6, -10.5]);
+    assert!(crows_sight.pos[1] > 47.0);
 
     let left_track = spec.find_module("left_track").unwrap();
     assert_eq!(left_track.parent_bone, "tracks_left");

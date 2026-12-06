@@ -359,10 +359,9 @@ fn run_s0_command(
             let mod_max_hp = m.max_hp;
             let mod_destroyed = m.destroyed;
             if target_name.eq_ignore_ascii_case("hull_ammo") && mod_destroyed {
-                v.damage.hull_ammo_count = 0;
-                v.damage.knocked_out = true;
-                if !v.damage.turret_detached {
-                    v.damage.turret_detached = true;
+                let was_detached = v.damage.turret_detached;
+                v.damage.apply_catastrophic_detonation();
+                if !was_detached {
                     let vid = u64::from(v.id);
                     detach_vehicle_turret(
                         &mut v,
