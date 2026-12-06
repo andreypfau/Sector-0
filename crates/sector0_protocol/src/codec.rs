@@ -53,6 +53,12 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_bool(m.stabilizer_on);
             w.write_u8(m.optic_mode as u8);
             w.write_u8(m.optic_zoom_index);
+            w.write_bool(m.repair_requested);
+            w.write_bool(m.ess_on);
+            w.write_bool(m.ir_spotlight_on);
+            w.write_bool(m.hunter_killer_active);
+            w.write_bool(m.commander_slew_requested);
+            w.write_vec3_f32("commander_aim_world", m.commander_aim_world)?;
         }
         ClientMessage::SeatAction(m) => {
             w.write_u8(0x02);
@@ -97,6 +103,12 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
             stabilizer_on: r.read_bool("stabilizer_on")?,
             optic_mode: OpticMode::try_from(r.read_u8()?)?,
             optic_zoom_index: r.read_u8()?,
+            repair_requested: r.read_bool("repair_requested")?,
+            ess_on: r.read_bool("ess_on")?,
+            ir_spotlight_on: r.read_bool("ir_spotlight_on")?,
+            hunter_killer_active: r.read_bool("hunter_killer_active")?,
+            commander_slew_requested: r.read_bool("commander_slew_requested")?,
+            commander_aim_world: r.read_vec3_f32("commander_aim_world")?,
         }),
         0x02 => ClientMessage::SeatAction(SeatActionMsg {
             kind: SeatActionKind::try_from(r.read_u8()?)?,
@@ -238,6 +250,32 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(0x0E);
             w.write_u32(*npc_id);
         }
+        ServerMessage::VehicleHitDecal(m) => {
+            w.write_u8(0x0F);
+            w.write_u32(m.vehicle_id);
+            w.write_str("parent_bone", &m.parent_bone)?;
+            w.write_vec3_f32("local_pos", m.local_pos)?;
+            w.write_vec3_f32("local_normal", m.local_normal)?;
+            w.write_f32("caliber_mm", m.caliber_mm)?;
+            w.write_u8(m.kind as u8);
+        }
+        ServerMessage::VehicleCue(m) => {
+            w.write_u8(0x10);
+            w.write_u32(m.vehicle_id);
+            match m.kind {
+                VehicleCueKind::BarrelBlockThud => w.write_u8(0),
+                VehicleCueKind::EraDetonate => w.write_u8(1),
+                VehicleCueKind::TrackSnap => w.write_u8(2),
+                VehicleCueKind::ConcussionNonPen => w.write_u8(3),
+                VehicleCueKind::CookoffPop => w.write_u8(4),
+                VehicleCueKind::CrewVoice(voice) => {
+                    w.write_u8(5);
+                    w.write_u8(voice as u8);
+                }
+            }
+            w.write_vec3_f64("pos", m.pos)?;
+            w.write_f32("intensity", m.intensity)?;
+        }
     }
     w.finish()
 }
@@ -331,6 +369,40 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
         }),
         0x0D => ServerMessage::RagdollNpcBatch(decode_ragdoll_npc_batch(&mut r)?),
         0x0E => ServerMessage::RagdollNpcDespawn(r.read_u32()?),
+        0x0F => ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
+            vehicle_id: r.read_u32()?,
+            parent_bone: r.read_str("parent_bone")?,
+            local_pos: r.read_vec3_f32("local_pos")?,
+            local_normal: r.read_vec3_f32("local_normal")?,
+            caliber_mm: r.read_f32("caliber_mm")?,
+            kind: ImpactKind::try_from(r.read_u8()?)?,
+        }),
+        0x10 => {
+            let vehicle_id = r.read_u32()?;
+            let cue_tag = r.read_u8()?;
+            let kind = match cue_tag {
+                0 => VehicleCueKind::BarrelBlockThud,
+                1 => VehicleCueKind::EraDetonate,
+                2 => VehicleCueKind::TrackSnap,
+                3 => VehicleCueKind::ConcussionNonPen,
+                4 => VehicleCueKind::CookoffPop,
+                5 => VehicleCueKind::CrewVoice(CrewVoiceKind::try_from(r.read_u8()?)?),
+                value => {
+                    return Err(ProtocolError::InvalidTag {
+                        field: "vehicle_cue_kind",
+                        value,
+                    });
+                }
+            };
+            let pos = r.read_vec3_f64("pos")?;
+            let intensity = r.read_f32("intensity")?;
+            ServerMessage::VehicleCue(VehicleCueMsg {
+                vehicle_id,
+                kind,
+                pos,
+                intensity,
+            })
+        }
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
     r.finish()?;
@@ -392,7 +464,41 @@ fn encode_vehicle_state(w: &mut Writer, m: &VehicleStateMsg) -> Result<(), Proto
             w.write_bool(entry.destroyed);
             Ok(())
         },
-    )
+    )?;
+    w.write_u8(m.loaded_ammo_slot);
+    w.write_slice(
+        "per_slot_ammo",
+        &m.per_slot_ammo,
+        MAX_AMMO_SLOTS,
+        |w, &v| {
+            w.write_u16(v);
+            Ok(())
+        },
+    )?;
+    w.write_slice("mg_mag_ammo", &m.mg_mag_ammo, MAX_WEAPONS, |w, &v| {
+        w.write_u16(v);
+        Ok(())
+    })?;
+    w.write_slice(
+        "mg_reserve_ammo",
+        &m.mg_reserve_ammo,
+        MAX_WEAPONS,
+        |w, &v| {
+            w.write_u16(v);
+            Ok(())
+        },
+    )?;
+    w.write_slice(
+        "mg_reload_progress",
+        &m.mg_reload_progress,
+        MAX_WEAPONS,
+        |w, &v| w.write_f32("mg_reload_progress", v),
+    )?;
+    w.write_u32(m.era_depleted_mask);
+    w.write_f32("repair_progress", m.repair_progress)?;
+    w.write_opt(m.lrf_zero_m, |w, v| w.write_f32("lrf_zero_m", v))?;
+    w.write_u64(m.destroyed_deco_mask);
+    Ok(())
 }
 
 fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleStateMsg, ProtocolError> {
@@ -440,6 +546,17 @@ fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleStateMsg, ProtocolE
                 destroyed: r.read_bool("destroyed")?,
             })
         })?,
+        loaded_ammo_slot: r.read_u8()?,
+        per_slot_ammo: r.read_vec("per_slot_ammo", MAX_AMMO_SLOTS, |r| r.read_u16())?,
+        mg_mag_ammo: r.read_vec("mg_mag_ammo", MAX_WEAPONS, |r| r.read_u16())?,
+        mg_reserve_ammo: r.read_vec("mg_reserve_ammo", MAX_WEAPONS, |r| r.read_u16())?,
+        mg_reload_progress: r.read_vec("mg_reload_progress", MAX_WEAPONS, |r| {
+            r.read_f32("mg_reload_progress")
+        })?,
+        era_depleted_mask: r.read_u32()?,
+        repair_progress: r.read_f32("repair_progress")?,
+        lrf_zero_m: r.read_opt("lrf_zero_m", |r| r.read_f32("lrf_zero_m"))?,
+        destroyed_deco_mask: r.read_u64()?,
     })
 }
 
@@ -473,6 +590,10 @@ fn encode_xray_hit(w: &mut Writer, m: &XRayHitMsg) -> Result<(), ProtocolError> 
     w.write_f32("effective_armor_mm", m.effective_armor_mm)?;
     w.write_f32("penetration_mm", m.penetration_mm)?;
     w.write_bool(m.target_knocked_out);
+    w.write_opt(m.aphe_burst_point, |w, pt| {
+        w.write_vec3_f32("aphe_burst_point", pt)
+    })?;
+    w.write_bool(m.overpressure_kill);
     Ok(())
 }
 
@@ -505,6 +626,9 @@ fn decode_xray_hit(r: &mut Reader<'_>) -> Result<XRayHitMsg, ProtocolError> {
         effective_armor_mm: r.read_f32("effective_armor_mm")?,
         penetration_mm: r.read_f32("penetration_mm")?,
         target_knocked_out: r.read_bool("target_knocked_out")?,
+        aphe_burst_point: r
+            .read_opt("aphe_burst_point", |r| r.read_vec3_f32("aphe_burst_point"))?,
+        overpressure_kill: r.read_bool("overpressure_kill")?,
     })
 }
 
@@ -668,6 +792,10 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     fn write_i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
@@ -824,6 +952,10 @@ impl<'a> Reader<'a> {
 
     fn read_u32(&mut self) -> Result<u32, ProtocolError> {
         Ok(u32::from_be_bytes(self.read_exact::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, ProtocolError> {
+        Ok(u64::from_be_bytes(self.read_exact::<8>()?))
     }
 
     fn read_i32(&mut self) -> Result<i32, ProtocolError> {

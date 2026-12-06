@@ -202,3 +202,61 @@ fn validates_rcws_turret_and_shell_blast_radius_rules() {
     let errs = validate_vehicle_against_geo(&spec, &geo).unwrap_err();
     assert_eq!(errs.len(), 4, "expected 4 validation errors, got: {errs:?}");
 }
+
+#[test]
+fn parses_multi_tank_optional_fields_and_defaults() {
+    use sector0_data::armor::ModuleKind;
+    use sector0_data::vehicle::{EngineKind, NationId, ReticleStyle};
+
+    let (geo, spec) = load_abrams();
+    assert_eq!(spec.nation, NationId::Usa);
+    assert_eq!(spec.mobility.engine_kind, EngineKind::Turbine);
+    assert!(spec.mobility.can_neutral_steer);
+    assert!(spec.mobility.has_ess);
+    assert!(spec.turret.rcws_stabilized);
+    assert!(spec.find_module("bustle_ammo").unwrap().is_ready_rack);
+    assert!(
+        spec.modules
+            .iter()
+            .any(|m| m.kind == ModuleKind::CannonBarrel),
+        "Abrams must define a CannonBarrel hitbox module"
+    );
+    assert!(
+        spec.modules.iter().any(|m| m.kind == ModuleKind::Optics),
+        "Abrams must define a gunner Optics hitbox module"
+    );
+    let gunner = spec
+        .optics
+        .iter()
+        .find(|o| o.id == "gunner_primary")
+        .unwrap();
+    assert_eq!(gunner.flir_gen, 3);
+    assert_eq!(gunner.reticle_style, ReticleStyle::NatoAbrams);
+    assert!(!gunner.has_ir_spotlight);
+
+    let cannon = spec.find_weapon("m256_120mm").unwrap();
+    assert_eq!(cannon.default_shell_weights, vec![24, 10, 8]);
+    let coax = spec.find_weapon("coax_m240").unwrap();
+    assert_eq!(coax.mag_capacity, 200);
+    assert_eq!(coax.reserve_ammo, 2000);
+    assert!((coax.mag_reload_s - 5.5).abs() < 1e-4);
+    let crows = spec.find_weapon("crows_m2").unwrap();
+    assert_eq!(crows.mag_capacity, 100);
+    assert_eq!(crows.reserve_ammo, 400);
+    assert!((crows.mag_reload_s - 6.0).abs() < 1e-4);
+
+    // Stripping optional new fields must still deserialize cleanly with backward-compatible defaults.
+    let mut raw: serde_json::Value = serde_json::from_str(ABRAMS_SECTOR0_JSON).unwrap();
+    let obj = raw.as_object_mut().unwrap();
+    obj.remove("nation");
+    let mob = obj.get_mut("mobility").unwrap().as_object_mut().unwrap();
+    mob.remove("engine_kind");
+    mob.remove("can_neutral_steer");
+    mob.remove("has_ess");
+    let minimal: VehicleSpec = serde_json::from_value(raw).unwrap();
+    assert_eq!(minimal.nation, NationId::Usa);
+    assert_eq!(minimal.mobility.engine_kind, EngineKind::Diesel);
+    assert!(minimal.mobility.can_neutral_steer);
+    assert!(!minimal.mobility.has_ess);
+    assert!(validate_vehicle_against_geo(&minimal, &geo).is_ok());
+}

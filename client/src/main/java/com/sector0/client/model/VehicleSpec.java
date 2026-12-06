@@ -13,6 +13,7 @@ import java.util.Optional;
 public record VehicleSpec(
 	String id,
 	String displayName,
+	NationId nation,
 	float unitsPerMeter,
 	MobilitySpec mobility,
 	TurretDef turret,
@@ -31,6 +32,7 @@ public record VehicleSpec(
 	public VehicleSpec {
 		id = Objects.requireNonNull(id, "id");
 		displayName = Objects.requireNonNull(displayName, "displayName");
+		nation = nation != null ? nation : NationId.USA;
 		mobility = Objects.requireNonNull(mobility, "mobility");
 		turret = Objects.requireNonNull(turret, "turret");
 		tracksLeft = Objects.requireNonNull(tracksLeft, "tracksLeft");
@@ -108,8 +110,32 @@ public record VehicleSpec(
 		}
 	}
 
+	public enum EngineKind {
+		TURBINE, DIESEL;
+
+		public static EngineKind parse(String raw) {
+			return parseEnum(EngineKind.class, raw);
+		}
+	}
+
+	public enum NationId {
+		USA, RU, DE;
+
+		public static NationId parse(String raw) {
+			return parseEnum(NationId.class, raw);
+		}
+	}
+
+	public enum ReticleStyle {
+		NATO_ABRAMS, NATO_LEOPARD, RU_SOSNA, RU_TSHSM;
+
+		public static ReticleStyle parse(String raw) {
+			return parseEnum(ReticleStyle.class, raw);
+		}
+	}
+
 	public enum ModuleKind {
-		AMMO_RACK, BREECH, ENGINE, TRANSMISSION, FUEL_TANK, TURRET_RING, TURRET_DRIVE,
+		AMMO_RACK, BREECH, CANNON_BARREL, OPTICS, ENGINE, TRANSMISSION, FUEL_TANK, TURRET_RING, TURRET_DRIVE,
 		DRIVER, GUNNER, LOADER, COMMANDER;
 
 		public boolean isCrew() {
@@ -153,10 +179,14 @@ public record VehicleSpec(
 		float neutralSteerDegPerSec,
 		float suspensionStiffness,
 		float suspensionDamping,
-		float[] hullHalfExtentsU
+		float[] hullHalfExtentsU,
+		EngineKind engineKind,
+		boolean canNeutralSteer,
+		boolean hasEss
 	) {
 		public MobilitySpec {
 			hullHalfExtentsU = copyVec(hullHalfExtentsU, 3, "hullHalfExtentsU");
+			engineKind = engineKind != null ? engineKind : EngineKind.DIESEL;
 		}
 
 		@Override
@@ -179,7 +209,8 @@ public record VehicleSpec(
 		String rcwsPitchBone,
 		float rcwsTraverseDegPerSec,
 		float rcwsMinPitchDeg,
-		float rcwsMaxPitchDeg
+		float rcwsMaxPitchDeg,
+		boolean rcwsStabilized
 	) {
 		public TurretDef {
 			yawBone = Objects.requireNonNull(yawBone, "yawBone");
@@ -308,7 +339,8 @@ public record VehicleSpec(
 		float hp,
 		boolean blowoutPanel,
 		String blastDoorId,
-		int ammoCapacity
+		int ammoCapacity,
+		boolean isReadyRack
 	) {
 		public ModuleDef {
 			id = Objects.requireNonNull(id, "id");
@@ -369,13 +401,17 @@ public record VehicleSpec(
 		List<Float> zoomLevels,
 		boolean hasFlir,
 		boolean hasNvg,
-		boolean hasLrf
+		boolean hasLrf,
+		int flirGen,
+		ReticleStyle reticleStyle,
+		boolean hasIrSpotlight
 	) {
 		public OpticDef {
 			id = Objects.requireNonNull(id, "id");
 			parentBone = Objects.requireNonNull(parentBone, "parentBone");
 			pos = copyVec(pos, 3, "pos");
 			zoomLevels = List.copyOf(Objects.requireNonNull(zoomLevels, "zoomLevels"));
+			reticleStyle = reticleStyle != null ? reticleStyle : ReticleStyle.NATO_ABRAMS;
 		}
 
 		@Override
@@ -426,7 +462,11 @@ public record VehicleSpec(
 		float rpm,
 		List<String> ammoIds,
 		SeatRole seatControl,
-		boolean fireWithSecondaryWhenUnmanned
+		boolean fireWithSecondaryWhenUnmanned,
+		int magCapacity,
+		int reserveAmmo,
+		float magReloadS,
+		List<Integer> defaultShellWeights
 	) {
 		public WeaponDef {
 			id = Objects.requireNonNull(id, "id");
@@ -439,6 +479,7 @@ public record VehicleSpec(
 			casingEjectDir = casingEjectDir == null ? null : copyVec(casingEjectDir, 3, "casingEjectDir");
 			ammoIds = List.copyOf(Objects.requireNonNull(ammoIds, "ammoIds"));
 			seatControl = Objects.requireNonNull(seatControl, "seatControl");
+			defaultShellWeights = defaultShellWeights == null ? List.of() : List.copyOf(defaultShellWeights);
 		}
 
 		@Override

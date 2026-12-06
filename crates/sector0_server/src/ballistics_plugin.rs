@@ -13,24 +13,29 @@ use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use sector0_ballistics::{
-    BoneWorldTransforms, ProjectileState, resolve_fragment_vehicle_hit, resolve_vehicle_hit,
-    step_projectile, trace_armor_layers,
+    BoneWorldTransforms, ProjectileState, collect_blast_deco_bits, first_vehicle_surface_hit,
+    resolve_fragment_vehicle_hit, resolve_vehicle_hit, step_projectile, trace_deco_cubes,
 };
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
-    BlockDecalBatchMsg, BlockDecalEntry, DecalKind, ImpactKind, ProjectileImpactMsg,
-    ProjectileSpawnMsg, ServerMessage, TurretDetachMsg,
+    BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind, DecalKind, ImpactKind, ProjectileImpactMsg,
+    ProjectileSpawnMsg, ServerMessage, TurretDetachMsg, VehicleCueKind, VehicleCueMsg,
+    VehicleHitDecalMsg,
 };
 use sector0_vehicle_physics::spawn_detached_turret;
 
 use crate::add_dimension_scoped_plugin;
-use crate::destruct_plugin::{ExplosionRequest, TickBrokenBlocks, raycast_voxels};
+use crate::destruct_plugin::{
+    ExplosionRequest, ShieldedVehicleFootprint, TickBrokenBlocks, raycast_voxels,
+};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{RagdollNpc, apply_projectile_hit_to_npc, apply_shrapnel_hit_to_npc};
-use crate::vehicle_plugin::{NextIds, Vehicle, VehicleCatalog, VehicleOccupant};
+use crate::vehicle_plugin::{
+    NextIds, Vehicle, VehicleCatalog, VehicleOccupant, vehicle_hull_half_extents_m,
+};
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 const SHELL_MAX_AGE_S: f32 = 6.0;
@@ -594,6 +599,7 @@ pub fn step_projectiles(
 
         // Primary shell: earliest vehicle hit along swept segment using cached bones + broadphase sphere.
         let mut best_vehicle: Option<(usize, f64, glam::Vec3)> = None;
+        let mut best_deco_only: Option<(usize, sector0_ballistics::DecoCubeHit)> = None;
         for (veh_idx, veh) in cached_vehicles.iter().enumerate() {
             if proj.bounces == 0 && veh.id == proj.owner_vehicle_id {
                 continue;
@@ -606,18 +612,84 @@ pub fn step_projectiles(
             let Some(spec) = catalog.get(&veh.spec_id) else {
                 continue;
             };
-            let hits = trace_armor_layers(spec, &veh.bones, proj.state.prev_pos, seg_dir);
-            if let Some(first) = hits.first()
-                && f64::from(first.t_enter) <= seg_len
+            if let Some((t_enter, normal_world)) =
+                first_vehicle_surface_hit(spec, &veh.bones, proj.state.prev_pos, seg_dir)
+                && f64::from(t_enter) <= seg_len
             {
-                let t = f64::from(first.t_enter);
+                let t = f64::from(t_enter);
                 if best_vehicle.as_ref().is_none_or(|(_, bt, _)| t < *bt) {
-                    best_vehicle = Some((veh_idx, t, first.normal_world));
+                    best_vehicle = Some((veh_idx, t, normal_world));
+                }
+            }
+            if let Some(deco_cubes) = catalog.deco_cubes(&veh.spec_id)
+                && let Ok((_, target_ro)) = vehicles.get(veh.entity)
+            {
+                let deco_hits = trace_deco_cubes(
+                    deco_cubes,
+                    target_ro.destroyed_deco_mask,
+                    &veh.bones,
+                    proj.state.prev_pos,
+                    seg_dir,
+                    seg_len as f32,
+                );
+                if let Some(&first_deco) = deco_hits.first()
+                    && best_deco_only
+                        .as_ref()
+                        .is_none_or(|(_, bh)| first_deco.t_enter < bh.t_enter)
+                {
+                    best_deco_only = Some((veh_idx, first_deco));
                 }
             }
         }
 
         let tv = best_vehicle.as_ref().map_or(f64::INFINITY, |(_, t, _)| *t);
+
+        // Break any individual exterior decorative cubes (rack bars, smoke launchers, antennas,
+        // exhaust louvers) intersected along the shot ray BEFORE hitting armor/terrain/players.
+        let stop_before = tv.min(tw).min(tp).min(tn).min(seg_len);
+        if let Some((deco_veh_idx, first_deco)) = best_deco_only
+            && f64::from(first_deco.t_enter) <= stop_before + 0.05
+        {
+            let deco_veh = &cached_vehicles[deco_veh_idx];
+            if let Some(deco_cubes) = catalog.deco_cubes(&deco_veh.spec_id)
+                && let Ok((_, mut target)) = vehicles.get_mut(deco_veh.entity)
+            {
+                let deco_hits = trace_deco_cubes(
+                    deco_cubes,
+                    target.destroyed_deco_mask,
+                    &deco_veh.bones,
+                    proj.state.prev_pos,
+                    seg_dir,
+                    (stop_before + 0.35) as f32,
+                );
+                if proj.shell.caliber_mm < 20.0 {
+                    // MG bullets snap the first struck deco piece with metallic sparks and stop there.
+                    if let Some(&hit) = deco_hits.first()
+                        && f64::from(hit.t_enter) < tv
+                    {
+                        target.destroyed_deco_mask |= 1_u64 << hit.bit;
+                        broadcast_sector0(
+                            &mut packets,
+                            sessions.iter().copied(),
+                            &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+                                projectile_id: proj.id,
+                                pos: hit.entry_world.to_array(),
+                                normal: hit.normal_world.to_array(),
+                                kind: ImpactKind::NonPenetration,
+                                hit_vehicle_id: Some(target.id),
+                            }),
+                        );
+                        proj.state.alive = false;
+                        continue;
+                    }
+                } else {
+                    // Cannon rounds shear through every deco piece on the ray and continue unimpeded into armor/terrain.
+                    for hit in deco_hits {
+                        target.destroyed_deco_mask |= 1_u64 << hit.bit;
+                    }
+                }
+            }
+        }
 
         // Heavy APFSDS kinetic penetrators over-penetrate soft humanoid targets and continue to
         // impact armor/terrain behind them on the same tick.
@@ -662,6 +734,8 @@ pub fn step_projectiles(
                 {
                     let entry_world = proj.state.prev_pos + seg_dir * t_hit;
                     let seed = proj.seed ^ u64::from(target.id);
+                    let was_on_fire = target.damage.fuel_fire_active;
+                    let was_already_dead = target.damage.knocked_out;
 
                     if let Some(mut outcome) = resolve_vehicle_hit(
                         spec,
@@ -685,18 +759,148 @@ pub fn step_projectiles(
                                 hit_vehicle_id: Some(target.id),
                             }),
                         );
-                        if let Some(session) = proj.shooter_player {
-                            send_sector0_to_player(
-                                &mut packets,
-                                session,
-                                &ServerMessage::XRayHit(outcome.xray),
-                            );
-                        } else {
+                        if proj.shell.caliber_mm >= 20.0 {
                             broadcast_sector0(
                                 &mut packets,
                                 sessions.iter().copied(),
-                                &ServerMessage::XRayHit(outcome.xray),
+                                &ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
+                                    vehicle_id: target.id,
+                                    parent_bone: outcome.hit_plate_bone.clone(),
+                                    local_pos: outcome.hit_local_pos,
+                                    local_normal: outcome.hit_local_normal,
+                                    caliber_mm: proj.shell.caliber_mm,
+                                    kind: outcome.kind,
+                                }),
                             );
+                        }
+                        if let Some(era_pos) = outcome.era_detonated_pos {
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::VehicleCue(VehicleCueMsg {
+                                    vehicle_id: target.id,
+                                    kind: VehicleCueKind::EraDetonate,
+                                    pos: era_pos.to_array(),
+                                    intensity: 1.0,
+                                }),
+                            );
+                        }
+                        let victim_sessions: Vec<PlayerSession> = seated_players
+                            .iter()
+                            .filter(|(_, _, occ)| occ.vehicle_entity == veh_entity)
+                            .map(|(_, o, _)| o.0)
+                            .collect();
+                        if outcome.track_broken_now {
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::VehicleCue(VehicleCueMsg {
+                                    vehicle_id: target.id,
+                                    kind: VehicleCueKind::TrackSnap,
+                                    pos: entry_world.to_array(),
+                                    intensity: 1.0,
+                                }),
+                            );
+                            for &vs in &victim_sessions {
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    vs,
+                                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                                        vehicle_id: target.id,
+                                        kind: VehicleCueKind::CrewVoice(CrewVoiceKind::TrackBroken),
+                                        pos: target.chassis.pos.to_array(),
+                                        intensity: 1.0,
+                                    }),
+                                );
+                            }
+                        }
+                        if outcome.barrel_damaged_now {
+                            for &vs in &victim_sessions {
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    vs,
+                                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                                        vehicle_id: target.id,
+                                        kind: VehicleCueKind::CrewVoice(
+                                            CrewVoiceKind::BarrelDamaged,
+                                        ),
+                                        pos: target.chassis.pos.to_array(),
+                                        intensity: 1.0,
+                                    }),
+                                );
+                            }
+                        }
+                        if !was_on_fire && target.damage.fuel_fire_active {
+                            for &vs in &victim_sessions {
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    vs,
+                                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                                        vehicle_id: target.id,
+                                        kind: VehicleCueKind::CrewVoice(CrewVoiceKind::FireAlert),
+                                        pos: target.chassis.pos.to_array(),
+                                        intensity: 1.0,
+                                    }),
+                                );
+                            }
+                        }
+                        if matches!(
+                            outcome.kind,
+                            ImpactKind::NonPenetration | ImpactKind::Ricochet
+                        ) && proj.shell.caliber_mm >= 40.0
+                        {
+                            let conc_intensity = (proj.shell.caliber_mm / 120.0).clamp(0.4, 1.0);
+                            for &vs in &victim_sessions {
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    vs,
+                                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                                        vehicle_id: target.id,
+                                        kind: VehicleCueKind::ConcussionNonPen,
+                                        pos: entry_world.to_array(),
+                                        intensity: conc_intensity,
+                                    }),
+                                );
+                            }
+                        }
+                        if !was_already_dead {
+                            if let Some(session) = proj.shooter_player {
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    session,
+                                    &ServerMessage::XRayHit(outcome.xray),
+                                );
+                                if proj.shell.caliber_mm >= 20.0 {
+                                    let shooter_voice = if outcome.knocked_out_now {
+                                        CrewVoiceKind::TargetDestroyed
+                                    } else {
+                                        match outcome.kind {
+                                            ImpactKind::Penetration
+                                            | ImpactKind::Blowout
+                                            | ImpactKind::TurretToss => CrewVoiceKind::Penetration,
+                                            ImpactKind::Ricochet => CrewVoiceKind::Ricochet,
+                                            ImpactKind::NonPenetration
+                                            | ImpactKind::TerrainBlast => CrewVoiceKind::NonPen,
+                                        }
+                                    };
+                                    send_sector0_to_player(
+                                        &mut packets,
+                                        session,
+                                        &ServerMessage::VehicleCue(VehicleCueMsg {
+                                            vehicle_id: proj.owner_vehicle_id,
+                                            kind: VehicleCueKind::CrewVoice(shooter_voice),
+                                            pos: entry_world.to_array(),
+                                            intensity: 1.0,
+                                        }),
+                                    );
+                                }
+                            } else {
+                                broadcast_sector0(
+                                    &mut packets,
+                                    sessions.iter().copied(),
+                                    &ServerMessage::XRayHit(outcome.xray),
+                                );
+                            }
                         }
 
                         if outcome.detach_turret {
@@ -739,6 +943,26 @@ pub fn step_projectiles(
                             if matches!(proj.shell.kind, ShellKind::He | ShellKind::Heat)
                                 && proj.shell.explosive_mass_kg > 0.25
                             {
+                                // Localized HE/HEAT blast knocks off nearby exterior decorative parts
+                                // (bustle bars, smoke tubes, louvers) without stripping the opposite side.
+                                if let Some(deco_cubes) = catalog.deco_cubes(&veh_spec_id) {
+                                    let blast_deco = collect_blast_deco_bits(
+                                        deco_cubes,
+                                        target.destroyed_deco_mask,
+                                        &cached_vehicles[veh_idx].bones,
+                                        entry_world,
+                                        1.45,
+                                    );
+                                    target.destroyed_deco_mask |= blast_deco;
+                                }
+                                let rot = target.chassis.rotation();
+                                let right_w = rot * glam::Vec3::X;
+                                let fwd_w = rot * glam::Vec3::NEG_Z;
+                                let right_xz = glam::Vec2::new(right_w.x, right_w.z)
+                                    .normalize_or(glam::Vec2::X);
+                                let fwd_xz = glam::Vec2::new(fwd_w.x, fwd_w.z)
+                                    .normalize_or(glam::Vec2::NEG_Y);
+                                let half = vehicle_hull_half_extents_m(spec);
                                 explosions.write(ExplosionRequest {
                                     center: entry_world,
                                     blast_power: (proj.shell.explosive_mass_kg * 1.4)
@@ -746,6 +970,13 @@ pub fn step_projectiles(
                                     blast_radius_m: proj.shell.blast_radius_m,
                                     max_crater_depth: 3,
                                     exclude_player: None,
+                                    shielded_footprint: Some(ShieldedVehicleFootprint {
+                                        center_xz: [target.chassis.pos.x, target.chassis.pos.z],
+                                        right_xz: [right_xz.x, right_xz.y],
+                                        fwd_xz: [fwd_xz.x, fwd_xz.y],
+                                        half_xz: [half.x, half.z],
+                                        max_ground_y: (target.chassis.pos.y - 0.15).floor() as i32,
+                                    }),
                                 });
                             }
                             spawn_shrapnel_fragments(
@@ -813,6 +1044,7 @@ pub fn step_projectiles(
                         blast_radius_m: proj.shell.blast_radius_m,
                         max_crater_depth: 3,
                         exclude_player: None,
+                        shielded_footprint: None,
                     });
                 }
                 broadcast_sector0(
@@ -868,6 +1100,7 @@ pub fn step_projectiles(
                         blast_radius_m: proj.shell.blast_radius_m,
                         max_crater_depth: 3,
                         exclude_player: Some(p_entity),
+                        shielded_footprint: None,
                     });
                 }
                 broadcast_sector0(
@@ -891,6 +1124,7 @@ pub fn step_projectiles(
                     blast_radius_m: proj.shell.blast_radius_m,
                     max_crater_depth: 3,
                     exclude_player: None,
+                    shielded_footprint: None,
                 });
                 ImpactKind::TerrainBlast
             } else {

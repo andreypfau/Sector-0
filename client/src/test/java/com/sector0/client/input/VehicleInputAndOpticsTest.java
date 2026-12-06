@@ -7,8 +7,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.input.VehicleInputController.InputSnapshot;
 import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpecLoader;
 import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.qa.QaControlState;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
@@ -30,6 +34,7 @@ import com.sector0.client.state.ClientWorldState;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.Test;
 
 class VehicleInputAndOpticsTest {
@@ -67,7 +72,15 @@ class VehicleInputAndOpticsTest {
 			0,
 			36, 6, 8, 2,
 			0b1111,
-			List.of()
+			List.of(),
+			0,
+			new int[0],
+			new int[0],
+			new int[0],
+			new float[0],
+			0,
+			0.0f,
+			Optional.empty()
 		);
 	}
 
@@ -554,7 +567,15 @@ class VehicleInputAndOpticsTest {
 			2,
 			36, 6, 8, 2,
 			0b1111,
-			List.of()
+			List.of(),
+			2,
+			new int[0],
+			new int[0],
+			new int[0],
+			new float[0],
+			0,
+			0.0f,
+			Optional.empty()
 		);
 		world.apply(serverOverride, 1025L);
 
@@ -817,6 +838,231 @@ class VehicleInputAndOpticsTest {
 		assertEquals(s1x, OpticsState.scopeSensitivityMultiplier(0.0f), 1e-9);
 		assertEquals(s1x, OpticsState.scopeSensitivityMultiplier(-5.0f), 1e-9);
 		assertEquals(s1x, OpticsState.scopeSensitivityMultiplier(Float.NaN), 1e-9);
+	}
+
+	@Test
+	void supportsFourAmmoSlotsAndRepairEssIrSpotlightAndHunterKillerControls() throws Exception {
+		ClientWorldState world = new ClientWorldState();
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleAssets abramsAssets = assets.get("m1a2_sepv3_abrams");
+
+		// Register a synthetic 4-slot tank with IR spotlight to verify dynamic 4th ammo slot & U toggle.
+		try (var in = VehicleAssetRegistry.class.getResourceAsStream(
+			"/assets/sector0/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json"
+		)) {
+			String baseJson = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+			String fourSlotJson = baseJson
+				.replace("\"id\": \"m1a2_sepv3_abrams\"", "\"id\": \"t55am_test\"")
+				.replace("\"m908_he\"]", "\"m908_he\", \"m829a4\"]")
+				.replace("\"has_ir_spotlight\": false", "\"has_ir_spotlight\": true");
+			VehicleSpec fourSlotSpec = VehicleSpecLoader.parse(fourSlotJson);
+			assets.put("t55am_test", new VehicleAssets(
+				fourSlotSpec,
+				abramsAssets.geo(),
+				abramsAssets.leftLinkQuads(),
+				abramsAssets.rightLinkQuads(),
+				abramsAssets.textureId()
+			));
+		}
+
+		// 1) Abrams: 3 ammo slots (slot 3 ignored), R repair toggle, H ESS toggle, C Hunter-Killer + LMB slew.
+		world.apply(spawnAbrams(VEHICLE_ID, 0.0, 64.0, 0.0), 100L);
+		world.setLocalSeat(VEHICLE_ID, "driver_main");
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		float[] gunAim = {0.0f, 65.0f, -150.0f};
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.ammoSlotRequested(3)
+				.repairTogglePressed(true)
+				.essTogglePressed(true)
+				.irSpotlightTogglePressed(true)
+				.aimWorld(gunAim)
+				.build(),
+			1000L
+		);
+		VehicleInput m1 = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertEquals(0, m1.selectedAmmoSlot(), "3-slot Abrams must reject slot index 3");
+		assertTrue(m1.repairRequested(), "R must toggle repairRequested on");
+		assertTrue(m1.essOn(), "H must toggle ESS on for has_ess=true Abrams");
+		assertFalse(m1.irSpotlightOn(), "Abrams without has_ir_spotlight must not enable IR spotlight");
+
+		// Moving forward cancels repairRequested cleanly.
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.forward(true)
+				.aimWorld(gunAim)
+				.build(),
+			1050L
+		);
+		VehicleInput m2 = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertFalse(m2.repairRequested(), "WASD drive input must auto-cancel repairRequested");
+
+		// Server FLAG_REPAIRING transitioning true -> false also clears repairRequested.
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.repairTogglePressed(true)
+				.aimWorld(gunAim)
+				.build(),
+			1100L
+		);
+		assertTrue(controller.isRepairRequested());
+		world.apply(stateWithFlags(VEHICLE_ID, 23, Sector0Flags.FLAG_REPAIRING), 1120L);
+		assertTrue(controller.isRepairRequested());
+		world.apply(stateWithFlags(VEHICLE_ID, 24, 0), 1140L);
+		assertFalse(controller.isRepairRequested(), "repairRequested must clear once server finishes repairing");
+
+		// C toggles Hunter-Killer: main aimWorld stays held on gunAim while commanderAimWorld tracks new camera look;
+		// LMB rising edge triggers commanderSlewRequested without firing main cannon.
+		sent.clear();
+		float[] spottedAim = {120.0f, 65.0f, -40.0f};
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.hunterKillerTogglePressed(true)
+				.aimWorld(spottedAim)
+				.build(),
+			1200L
+		);
+		VehicleInput hkScan = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertTrue(hkScan.hunterKillerActive());
+		assertTrue(optics.isHunterKillerActive());
+		assertFalse(hkScan.commanderSlewRequested());
+		assertEquals(gunAim[0], hkScan.aimWorld()[0], 1e-4f, "main turret aimWorld must stay locked during HK scan");
+		assertEquals(spottedAim[0], hkScan.commanderAimWorld()[0], 1e-4f);
+
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.firePrimary(true)
+				.aimWorld(spottedAim)
+				.build(),
+			1250L
+		);
+		VehicleInput hkSlew = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertTrue(hkSlew.hunterKillerActive());
+		assertTrue(hkSlew.commanderSlewRequested(), "LMB rising edge in Hunter-Killer must request turret slew");
+		assertFalse(hkSlew.firePrimary(), "LMB in Hunter-Killer must slew instead of firing cannon");
+		assertEquals(spottedAim[0], hkSlew.commanderAimWorld()[0], 1e-4f);
+
+		// 2) 4-slot tank with IR spotlight accepts slot 3 and U toggle.
+		world.apply(new VehicleSpawn(
+			8, "t55am_test", new double[] {0.0, 64.0, 0.0},
+			0f, 0f, 0f, 0f, 0f, 0f, 0f
+		), 1300L);
+		world.setLocalSeat(8, "driver_main");
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.ammoSlotRequested(3)
+				.irSpotlightTogglePressed(true)
+				.aimWorld(gunAim)
+				.build(),
+			1350L
+		);
+		VehicleInput t55Msg = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertEquals(3, t55Msg.selectedAmmoSlot(), "4-slot tank must accept ammo slot 3");
+		assertTrue(t55Msg.irSpotlightOn(), "tank with has_ir_spotlight=true must toggle IR spotlight");
+
+		// 3) QaControlState accepts ammoSlot 3 and all new QA pulses.
+		QaControlState qa = new QaControlState();
+		qa.apply(
+			QaControlState.Command.builder()
+				.ammoSlot(3)
+				.repair(true)
+				.ess(true)
+				.hunterKiller(true)
+				.commanderSlew(true)
+				.irSpotlight(true)
+				.build(),
+			2000L
+		);
+		QaControlState.VehicleFrame vf = qa.sampleVehicleTick(2010L);
+		assertEquals(3, vf.ammoSlot());
+		assertTrue(vf.repair());
+		assertTrue(vf.ess());
+		assertTrue(vf.hunterKiller());
+		assertTrue(vf.commanderSlew());
+		assertTrue(vf.irSpotlight());
+	}
+
+	@Test
+	void thirdPersonAimResolutionProjectsFarSmoothlyWithoutParallaxJitter() {
+		Vec3 turretPivot = new Vec3(0.0, 66.25, 0.0);
+		Vec3 orbitPivot = new Vec3(0.0, 67.5, 0.0);
+		Vec3 movedServerPivot = new Vec3(0.0, 66.25, -1.0); // tank drove 1.0 m forward between client/server ticks
+
+		// 1) Looking steeply down at flat ground (y=64) across 10, 15, 45, 88 deg:
+		//    target must project far (~2000 m) so driving forward 1.0 m shifts server azimuth & elevation by < 0.05 deg.
+		double[] downPitchesDeg = {10.0, 15.0, 45.0, 88.0};
+		for (double downDeg : downPitchesDeg) {
+			double rad = Math.toRadians(downDeg);
+			Vec3 cleanDir = new Vec3(0.0, -Math.sin(rad), -Math.cos(rad)).normalize();
+			double tGround = (orbitPivot.y - 64.0) / Math.sin(rad);
+			Vec3 groundHit = orbitPivot.add(cleanDir.scale(tGround));
+
+			Vec3 aimWorld = Sector0Keybinds.resolveThirdPersonAimWorld(turretPivot, cleanDir, groundHit);
+			Vec3 fromClient = aimWorld.subtract(turretPivot);
+			Vec3 fromServer = aimWorld.subtract(movedServerPivot);
+
+			assertTrue(
+				fromClient.length() > VehicleInputController.MAX_AIM_DISTANCE_M - 1.0,
+				"3rd-person aim must project far (~2000 m) at downDeg=" + downDeg + ", dist=" + fromClient.length()
+			);
+			double azClient = Math.toDegrees(Math.atan2(-fromClient.x, -fromClient.z));
+			double azServer = Math.toDegrees(Math.atan2(-fromServer.x, -fromServer.z));
+			double elClient = Math.toDegrees(Math.atan2(fromClient.y, Math.hypot(fromClient.x, fromClient.z)));
+			double elServer = Math.toDegrees(Math.atan2(fromServer.y, Math.hypot(fromServer.x, fromServer.z)));
+			assertTrue(
+				Math.abs(azServer - azClient) < 0.05,
+				"azimuth shifted by " + Math.abs(azServer - azClient) + " deg on 1 m drive at downDeg=" + downDeg
+			);
+			assertTrue(
+				Math.abs(elServer - elClient) < 0.05,
+				"elevation shifted by " + Math.abs(elServer - elClient) + " deg on 1 m drive at downDeg=" + downDeg
+			);
+		}
+
+		// 2) Smooth continuity across ground hits from 2 m to 33 m (uniform 0.5 deg pitch sweep across 6..18 m / old 12 m cliff).
+		double prevPitchDeg = Double.NaN;
+		for (double downDeg = 60.0; downDeg >= 6.0; downDeg -= 0.5) {
+			double rad = Math.toRadians(downDeg);
+			Vec3 cleanDir = new Vec3(0.0, -Math.sin(rad), -Math.cos(rad)).normalize();
+			double tGround = (orbitPivot.y - 64.0) / Math.sin(rad);
+			Vec3 groundHit = orbitPivot.add(cleanDir.scale(tGround));
+			Vec3 aimWorld = Sector0Keybinds.resolveThirdPersonAimWorld(turretPivot, cleanDir, groundHit);
+			Vec3 fromTurret = aimWorld.subtract(turretPivot);
+			double pitchDeg = Math.toDegrees(Math.atan2(fromTurret.y, Math.hypot(fromTurret.x, fromTurret.z)));
+			double yawDeg = Math.toDegrees(Math.atan2(-fromTurret.x, -fromTurret.z));
+			assertEquals(0.0, yawDeg, 1e-3, "yaw must stay centered at downDeg=" + downDeg);
+			if (Double.isFinite(prevPitchDeg)) {
+				double jumpDeg = Math.abs(pitchDeg - prevPitchDeg);
+				assertTrue(
+					jumpDeg < 1.0,
+					"discontinuity in 3rd-person aim pitch at downDeg=" + downDeg + ": prev=" + prevPitchDeg + " cur=" + pitchDeg + " jump=" + jumpDeg
+				);
+			}
+			prevPitchDeg = pitchDeg;
+		}
+
+		// 3) Exact target convergence for hits at >= 18 m while still projecting far.
+		Vec3 distantTarget = new Vec3(12.0, 65.5, -35.0);
+		Vec3 lookDir = distantTarget.subtract(orbitPivot).normalize();
+		Vec3 convergedAim = Sector0Keybinds.resolveThirdPersonAimWorld(turretPivot, lookDir, distantTarget);
+		Vec3 expectedDir = distantTarget.subtract(turretPivot).normalize();
+		Vec3 actualDir = convergedAim.subtract(turretPivot).normalize();
+		double angleErrDeg = Math.toDegrees(Math.acos(Math.clamp(expectedDir.dot(actualDir), -1.0, 1.0)));
+		assertTrue(angleErrDeg < 0.01, "target >= 18 m must converge exact direction, err=" + angleErrDeg);
+		assertEquals(VehicleInputController.MAX_AIM_DISTANCE_M, convergedAim.subtract(turretPivot).length(), 0.5);
 	}
 
 	private static void assertOpticsAndSeatCleared(ClientWorldState world, OpticsState optics, OpticDef optic) {

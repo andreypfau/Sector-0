@@ -67,6 +67,11 @@ public final class VehicleInputController {
 		boolean fireExtinguisherPressed,
 		boolean headlightsTogglePressed,
 		boolean stabilizerTogglePressed,
+		boolean repairTogglePressed,
+		boolean essTogglePressed,
+		boolean hunterKillerTogglePressed,
+		boolean commanderSlewPressed,
+		boolean irSpotlightTogglePressed,
 		int ammoSlotRequested,
 		boolean opticsTogglePressed,
 		boolean zoomCyclePressed,
@@ -111,6 +116,11 @@ public final class VehicleInputController {
 			private boolean fireExtinguisherPressed;
 			private boolean headlightsTogglePressed;
 			private boolean stabilizerTogglePressed;
+			private boolean repairTogglePressed;
+			private boolean essTogglePressed;
+			private boolean hunterKillerTogglePressed;
+			private boolean commanderSlewPressed;
+			private boolean irSpotlightTogglePressed;
 			private int ammoSlotRequested = -1;
 			private boolean opticsTogglePressed;
 			private boolean zoomCyclePressed;
@@ -146,6 +156,11 @@ public final class VehicleInputController {
 			public Builder fireExtinguisherPressed(boolean v) { this.fireExtinguisherPressed = v; return this; }
 			public Builder headlightsTogglePressed(boolean v) { this.headlightsTogglePressed = v; return this; }
 			public Builder stabilizerTogglePressed(boolean v) { this.stabilizerTogglePressed = v; return this; }
+			public Builder repairTogglePressed(boolean v) { this.repairTogglePressed = v; return this; }
+			public Builder essTogglePressed(boolean v) { this.essTogglePressed = v; return this; }
+			public Builder hunterKillerTogglePressed(boolean v) { this.hunterKillerTogglePressed = v; return this; }
+			public Builder commanderSlewPressed(boolean v) { this.commanderSlewPressed = v; return this; }
+			public Builder irSpotlightTogglePressed(boolean v) { this.irSpotlightTogglePressed = v; return this; }
 			public Builder ammoSlotRequested(int v) { this.ammoSlotRequested = v; return this; }
 			public Builder opticsTogglePressed(boolean v) { this.opticsTogglePressed = v; return this; }
 			public Builder zoomCyclePressed(boolean v) { this.zoomCyclePressed = v; return this; }
@@ -188,6 +203,8 @@ public final class VehicleInputController {
 					cycleSeatNextPressed, cycleSeatPrevPressed,
 					lrfPingPressed, smokeDeployPressed, fireExtinguisherPressed,
 					headlightsTogglePressed, stabilizerTogglePressed,
+					repairTogglePressed, essTogglePressed,
+					hunterKillerTogglePressed, commanderSlewPressed, irSpotlightTogglePressed,
 					ammoSlotRequested, opticsTogglePressed, zoomCyclePressed,
 					scrollZoomDelta, sensorModeTogglePressed, freeLookHeld,
 					aimWorld, playerX, playerY, playerZ,
@@ -208,14 +225,23 @@ public final class VehicleInputController {
 	private long lastInputSentMs = Long.MIN_VALUE;
 	private boolean lastInputWasNeutral;
 	private float[] lastAimWorld = new float[] {0.0f, 0.0f, -MAX_AIM_DISTANCE_M};
+	private float[] lastCommanderAimWorld = new float[] {0.0f, 0.0f, -MAX_AIM_DISTANCE_M};
 	private int localPlayerEntityId = Integer.MIN_VALUE;
 	private int selectedAmmoSlot;
 	private boolean headlightsOn;
 	private boolean stabilizerOn = true;
+	private boolean repairRequested;
+	private boolean essOn;
+	private boolean irSpotlightOn;
+	private boolean hunterKillerActive;
+	private boolean prevFirePrimaryDown;
 	private SeatBinding observedServerSeat;
 	private int observedServerAmmoSlot;
 	private boolean observedServerHeadlights;
 	private boolean observedServerStabilizer = true;
+	private boolean observedServerRepairing;
+	private boolean observedServerEss;
+	private boolean observedServerIrSpotlight;
 	private double[] pendingExitPos;
 	private Integer lookTargetVehicleId;
 	private boolean seatConfirmationPending;
@@ -334,6 +360,21 @@ public final class VehicleInputController {
 		if (input.stabilizerTogglePressed()) {
 			stabilizerOn = !stabilizerOn;
 		}
+		if (input.repairTogglePressed()) {
+			repairRequested = !repairRequested;
+		}
+		if (input.forward() || input.backward() || input.left() || input.right()) {
+			repairRequested = false;
+		}
+		if (input.essTogglePressed() && hasEss(spec)) {
+			essOn = !essOn;
+		}
+		if (input.irSpotlightTogglePressed() && hasIrSpotlight(spec)) {
+			irSpotlightOn = !irSpotlightOn;
+		}
+		if (input.hunterKillerTogglePressed() && hasCommanderSight(spec)) {
+			hunterKillerActive = !hunterKillerActive;
+		}
 		if (input.ammoSlotRequested() >= 0) {
 			int maxSlots = mainAmmoCount(spec);
 			if (input.ammoSlotRequested() < maxSlots) {
@@ -358,16 +399,36 @@ public final class VehicleInputController {
 		}
 
 		optics.setFreeLookActive(input.freeLookHeld());
+		optics.setHunterKillerActive(hunterKillerActive);
+
+		boolean lmbRising = input.firePrimary() && !prevFirePrimaryDown;
+		prevFirePrimaryDown = input.firePrimary();
+
 		float[] aimWorld;
-		if (optics.isFreeLookActive()) {
+		float[] commanderAimWorld;
+		boolean commanderSlewRequested = false;
+		boolean effectiveFirePrimary = input.firePrimary();
+		if (hunterKillerActive) {
+			commanderAimWorld = input.aimWorld();
+			lastCommanderAimWorld = commanderAimWorld;
+			commanderSlewRequested = input.commanderSlewPressed() || lmbRising || input.lrfPingPressed();
+			if (commanderSlewRequested) {
+				lastAimWorld = commanderAimWorld;
+			}
 			aimWorld = lastAimWorld;
+			effectiveFirePrimary = false;
+		} else if (optics.isFreeLookActive()) {
+			aimWorld = lastAimWorld;
+			commanderAimWorld = aimWorld;
 		} else {
 			aimWorld = input.aimWorld();
 			lastAimWorld = aimWorld;
+			commanderAimWorld = aimWorld;
+			lastCommanderAimWorld = aimWorld;
 		}
 
 		if (input.lrfPingPressed() && (activeOptic == null || activeOptic.hasLrf())) {
-			sink.accept(new LrfPing(seat.vehicleId(), aimWorld));
+			sink.accept(new LrfPing(seat.vehicleId(), hunterKillerActive ? commanderAimWorld : aimWorld));
 		}
 		if (input.smokeDeployPressed()) {
 			sink.accept(new SmokeDeploy());
@@ -383,7 +444,7 @@ public final class VehicleInputController {
 		lastInputWasNeutral = throttle == 0.0f
 			&& steer == 0.0f
 			&& !input.brake()
-			&& !input.firePrimary()
+			&& !effectiveFirePrimary
 			&& !input.fireSecondary();
 		sink.accept(new VehicleInput(
 			seat.vehicleId(),
@@ -392,13 +453,19 @@ public final class VehicleInputController {
 			steer,
 			input.brake(),
 			aimWorld,
-			input.firePrimary(),
+			effectiveFirePrimary,
 			input.fireSecondary(),
 			selectedAmmoSlot,
 			headlightsOn,
 			stabilizerOn,
 			optics.effectiveOpticMode(),
-			optics.effectiveZoomIndex()
+			optics.effectiveZoomIndex(),
+			repairRequested,
+			essOn,
+			irSpotlightOn,
+			hunterKillerActive,
+			commanderSlewRequested,
+			commanderAimWorld
 		));
 	}
 
@@ -430,7 +497,13 @@ public final class VehicleInputController {
 				headlightsOn,
 				stabilizerOn,
 				optics.effectiveOpticMode(),
-				optics.effectiveZoomIndex()
+				optics.effectiveZoomIndex(),
+				repairRequested,
+				essOn,
+				irSpotlightOn,
+				hunterKillerActive,
+				false,
+				lastCommanderAimWorld
 			));
 		}
 	}
@@ -498,6 +571,22 @@ public final class VehicleInputController {
 
 	public boolean isStabilizerOn() {
 		return stabilizerOn;
+	}
+
+	public boolean isRepairRequested() {
+		return repairRequested;
+	}
+
+	public boolean isEssOn() {
+		return essOn;
+	}
+
+	public boolean isIrSpotlightOn() {
+		return irSpotlightOn;
+	}
+
+	public boolean isHunterKillerActive() {
+		return hunterKillerActive;
 	}
 
 	public int selectedAmmoSlot() {
@@ -642,6 +731,8 @@ public final class VehicleInputController {
 			int flags = target.currState().flags();
 			headlightsOn = (flags & Sector0Flags.FLAG_HEADLIGHTS) != 0;
 			stabilizerOn = (flags & Sector0Flags.FLAG_STABILIZER) != 0;
+			essOn = (flags & Sector0Flags.FLAG_ESS_ACTIVE) != 0;
+			irSpotlightOn = (flags & Sector0Flags.FLAG_IR_SPOTLIGHT) != 0;
 			selectedAmmoSlot = Math.max(0, target.currState().selectedAmmoSlot());
 			seedObservedServerState(enteredSeat, target.currState());
 		}
@@ -719,13 +810,22 @@ public final class VehicleInputController {
 		lastInputSentMs = Long.MIN_VALUE;
 		lastInputWasNeutral = false;
 		lastAimWorld = new float[] {0.0f, 0.0f, -MAX_AIM_DISTANCE_M};
+		lastCommanderAimWorld = new float[] {0.0f, 0.0f, -MAX_AIM_DISTANCE_M};
 		selectedAmmoSlot = 0;
 		headlightsOn = false;
 		stabilizerOn = true;
+		repairRequested = false;
+		essOn = false;
+		irSpotlightOn = false;
+		hunterKillerActive = false;
+		prevFirePrimaryDown = false;
 		observedServerSeat = null;
 		observedServerAmmoSlot = 0;
 		observedServerHeadlights = false;
 		observedServerStabilizer = true;
+		observedServerRepairing = false;
+		observedServerEss = false;
+		observedServerIrSpotlight = false;
 		seatConfirmationPending = false;
 		pendingSeatSinceMs = Long.MIN_VALUE;
 	}
@@ -736,12 +836,18 @@ public final class VehicleInputController {
 			observedServerAmmoSlot = 0;
 			observedServerHeadlights = false;
 			observedServerStabilizer = true;
+			observedServerRepairing = false;
+			observedServerEss = false;
+			observedServerIrSpotlight = false;
 			return;
 		}
 		observedServerSeat = seat;
 		observedServerAmmoSlot = Math.max(0, state.selectedAmmoSlot());
 		observedServerHeadlights = (state.flags() & Sector0Flags.FLAG_HEADLIGHTS) != 0;
 		observedServerStabilizer = (state.flags() & Sector0Flags.FLAG_STABILIZER) != 0;
+		observedServerRepairing = (state.flags() & Sector0Flags.FLAG_REPAIRING) != 0;
+		observedServerEss = (state.flags() & Sector0Flags.FLAG_ESS_ACTIVE) != 0;
+		observedServerIrSpotlight = (state.flags() & Sector0Flags.FLAG_IR_SPOTLIGHT) != 0;
 	}
 
 	private void syncFromServerState(SeatBinding seat, VehicleState state) {
@@ -750,10 +856,16 @@ public final class VehicleInputController {
 			observedServerAmmoSlot = 0;
 			observedServerHeadlights = false;
 			observedServerStabilizer = true;
+			observedServerRepairing = false;
+			observedServerEss = false;
+			observedServerIrSpotlight = false;
 		}
 		int serverAmmo = Math.max(0, state.selectedAmmoSlot());
 		boolean serverHeadlights = (state.flags() & Sector0Flags.FLAG_HEADLIGHTS) != 0;
 		boolean serverStabilizer = (state.flags() & Sector0Flags.FLAG_STABILIZER) != 0;
+		boolean serverRepairing = (state.flags() & Sector0Flags.FLAG_REPAIRING) != 0;
+		boolean serverEss = (state.flags() & Sector0Flags.FLAG_ESS_ACTIVE) != 0;
+		boolean serverIrSpotlight = (state.flags() & Sector0Flags.FLAG_IR_SPOTLIGHT) != 0;
 		if (serverAmmo != observedServerAmmoSlot) {
 			selectedAmmoSlot = serverAmmo;
 			observedServerAmmoSlot = serverAmmo;
@@ -765,6 +877,18 @@ public final class VehicleInputController {
 		if (serverStabilizer != observedServerStabilizer) {
 			stabilizerOn = serverStabilizer;
 			observedServerStabilizer = serverStabilizer;
+		}
+		if (observedServerRepairing && !serverRepairing) {
+			repairRequested = false;
+		}
+		observedServerRepairing = serverRepairing;
+		if (serverEss != observedServerEss) {
+			essOn = serverEss;
+			observedServerEss = serverEss;
+		}
+		if (serverIrSpotlight != observedServerIrSpotlight) {
+			irSpotlightOn = serverIrSpotlight;
+			observedServerIrSpotlight = serverIrSpotlight;
 		}
 	}
 
@@ -841,5 +965,38 @@ public final class VehicleInputController {
 			}
 		}
 		return 3;
+	}
+
+	private static boolean hasEss(VehicleSpec spec) {
+		return spec == null || spec.mobility().hasEss();
+	}
+
+	private static boolean hasIrSpotlight(VehicleSpec spec) {
+		if (spec == null) {
+			return false;
+		}
+		for (OpticDef o : spec.optics()) {
+			if (o.hasIrSpotlight()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean hasCommanderSight(VehicleSpec spec) {
+		if (spec == null) {
+			return true;
+		}
+		for (SeatDef s : spec.seats()) {
+			if (s.role() == SeatRole.COMMANDER_SIGHT) {
+				return true;
+			}
+		}
+		for (OpticDef o : spec.optics()) {
+			if (OpticsState.classifyOpticRole(o.id()) == OpticsState.FirstPersonOpticRole.COMMANDER) {
+				return true;
+			}
+		}
+		return false;
 	}
 }

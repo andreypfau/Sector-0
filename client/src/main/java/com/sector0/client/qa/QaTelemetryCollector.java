@@ -461,6 +461,7 @@ public final class QaTelemetryCollector {
 		optObj.addProperty("zoomIndex", optics.effectiveZoomIndex());
 		optObj.addProperty("zoomFactor", optics.currentZoom(activeOptic));
 		optObj.addProperty("fovDeg", cam != null && cam.isInitialized() ? cam.getFov() : 0.0f);
+		optObj.addProperty("hunterKiller", optics.isHunterKillerActive());
 		root.add("optics", optObj);
 
 		JsonArray vehiclesArr = new JsonArray();
@@ -484,14 +485,38 @@ public final class QaTelemetryCollector {
 			vo.addProperty("reload", st.reloadProgress());
 			JsonObject ammo = new JsonObject();
 			ammo.addProperty("slot", st.selectedAmmoSlot());
+			ammo.addProperty("loadedSlot", st.loadedAmmoSlot());
 			ammo.addProperty("bustle", st.bustleAmmoCount());
 			ammo.addProperty("hull", st.hullAmmoCount());
+			JsonArray perSlotArr = new JsonArray();
+			for (int c : st.perSlotAmmo()) {
+				perSlotArr.add(c);
+			}
+			ammo.add("perSlot", perSlotArr);
+			JsonArray mgMagArr = new JsonArray();
+			for (int c : st.mgMagAmmo()) {
+				mgMagArr.add(c);
+			}
+			ammo.add("mgMag", mgMagArr);
+			JsonArray mgResArr = new JsonArray();
+			for (int c : st.mgReserveAmmo()) {
+				mgResArr.add(c);
+			}
+			ammo.add("mgReserve", mgResArr);
 			vo.add("ammo", ammo);
 			if (st.lrfDistanceM().isPresent()) {
 				vo.addProperty("lrf", st.lrfDistanceM().get());
 			} else {
 				vo.add("lrf", JsonNull.INSTANCE);
 			}
+			if (st.lrfZeroM().isPresent()) {
+				vo.addProperty("lrfZeroM", st.lrfZeroM().get());
+			} else {
+				vo.add("lrfZeroM", JsonNull.INSTANCE);
+			}
+			vo.addProperty("eraDepletedMask", st.eraDepletedMask());
+			vo.addProperty("repairProgress", st.repairProgress());
+			vo.addProperty("hitDecals", veh.hitDecals().size());
 			vo.addProperty("smokeCharges", st.smokeCharges());
 			vo.addProperty("fpeCharges", st.fpeCharges());
 			vo.addProperty("crewAliveMask", st.crewAliveMask());

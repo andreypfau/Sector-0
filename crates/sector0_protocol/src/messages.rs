@@ -11,6 +11,12 @@ pub const FLAG_ENGINE_DISABLED: u16 = 1 << 6;
 pub const FLAG_TRANSMISSION_DISABLED: u16 = 1 << 7;
 pub const FLAG_BREECH_DISABLED: u16 = 1 << 8;
 pub const FLAG_TURRET_RING_DISABLED: u16 = 1 << 9;
+pub const FLAG_ESS_ACTIVE: u16 = 1 << 10;
+pub const FLAG_REPAIRING: u16 = 1 << 11;
+pub const FLAG_BARREL_RUPTURED: u16 = 1 << 12;
+pub const FLAG_OPTICS_DAMAGED: u16 = 1 << 13;
+pub const FLAG_IR_SPOTLIGHT: u16 = 1 << 14;
+pub const FLAG_HUNTER_KILLER: u16 = 1 << 15;
 
 /// Optic sensor mode requested by the client.
 #[repr(u8)]
@@ -236,6 +242,58 @@ impl TryFrom<u8> for NpcPosture {
     }
 }
 
+/// Tactical crew voiceover event kind.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrewVoiceKind {
+    Penetration = 0,
+    Ricochet = 1,
+    NonPen = 2,
+    TargetDestroyed = 3,
+    Loaded = 4,
+    TrackBroken = 5,
+    FireAlert = 6,
+    BarrelDamaged = 7,
+    RangeMeasured = 8,
+    RepairStarted = 9,
+    RepairDone = 10,
+}
+
+impl TryFrom<u8> for CrewVoiceKind {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Penetration),
+            1 => Ok(Self::Ricochet),
+            2 => Ok(Self::NonPen),
+            3 => Ok(Self::TargetDestroyed),
+            4 => Ok(Self::Loaded),
+            5 => Ok(Self::TrackBroken),
+            6 => Ok(Self::FireAlert),
+            7 => Ok(Self::BarrelDamaged),
+            8 => Ok(Self::RangeMeasured),
+            9 => Ok(Self::RepairStarted),
+            10 => Ok(Self::RepairDone),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "crew_voice_kind",
+                value,
+            }),
+        }
+    }
+}
+
+/// Spatial or cabin audio/VFX cue emitted by the authoritative server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VehicleCueKind {
+    BarrelBlockThud,
+    EraDetonate,
+    TrackSnap,
+    ConcussionNonPen,
+    CookoffPop,
+    CrewVoice(CrewVoiceKind),
+}
+
 /// Client-to-server messages on `sector0:v1`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMessage {
@@ -263,6 +321,8 @@ pub enum ServerMessage {
     SeatOccupancy(SeatOccupancyMsg),
     RagdollNpcBatch(RagdollNpcBatchMsg),
     RagdollNpcDespawn(u32),
+    VehicleHitDecal(VehicleHitDecalMsg),
+    VehicleCue(VehicleCueMsg),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -280,6 +340,12 @@ pub struct VehicleInputMsg {
     pub stabilizer_on: bool,
     pub optic_mode: OpticMode,
     pub optic_zoom_index: u8,
+    pub repair_requested: bool,
+    pub ess_on: bool,
+    pub ir_spotlight_on: bool,
+    pub hunter_killer_active: bool,
+    pub commander_slew_requested: bool,
+    pub commander_aim_world: [f32; 3],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,6 +415,15 @@ pub struct VehicleStateMsg {
     pub fpe_charges: u8,
     pub crew_alive_mask: u8,
     pub module_health: Vec<ModuleStatusEntry>,
+    pub loaded_ammo_slot: u8,
+    pub per_slot_ammo: Vec<u16>,
+    pub mg_mag_ammo: Vec<u16>,
+    pub mg_reserve_ammo: Vec<u16>,
+    pub mg_reload_progress: Vec<f32>,
+    pub era_depleted_mask: u32,
+    pub repair_progress: f32,
+    pub lrf_zero_m: Option<f32>,
+    pub destroyed_deco_mask: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -399,6 +474,8 @@ pub struct XRayHitMsg {
     pub effective_armor_mm: f32,
     pub penetration_mm: f32,
     pub target_knocked_out: bool,
+    pub aphe_burst_point: Option<[f32; 3]>,
+    pub overpressure_kill: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -493,4 +570,24 @@ pub struct RagdollNpcEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RagdollNpcBatchMsg {
     pub npcs: Vec<RagdollNpcEntry>,
+}
+
+/// Persistent bone-attached armor hit hole or ricochet gouge decal on a vehicle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleHitDecalMsg {
+    pub vehicle_id: u32,
+    pub parent_bone: String,
+    pub local_pos: [f32; 3],
+    pub local_normal: [f32; 3],
+    pub caliber_mm: f32,
+    pub kind: ImpactKind,
+}
+
+/// Spatial mechanical/combat cue or crew voice callout on a vehicle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleCueMsg {
+    pub vehicle_id: u32,
+    pub kind: VehicleCueKind,
+    pub pos: [f64; 3],
+    pub intensity: f32,
 }

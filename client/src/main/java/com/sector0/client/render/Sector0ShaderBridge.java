@@ -1,0 +1,399 @@
+package com.sector0.client.render;
+
+import com.mojang.blaze3d.buffers.Std140Builder;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.render.Sector0ShaderConfig.ShaderTier;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.Map;
+import java.util.Set;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.LevelTargetBundle;
+import net.minecraft.client.renderer.MappableRingBuffer;
+import net.minecraft.resources.Identifier;
+import org.joml.Matrix4f;
+
+/**
+ * Per-frame zero-allocation uniform bridge between Sector-0 world/VFX state and MC 26.4 PostPass shaders.
+ * Packs camera inverse view-projection, environment lighting, shader toggles, and up to 16 dynamic lights
+ * (diffused tank headlights, cannon/MG muzzle flashes, explosions, blowout jets, hot barrels).
+ */
+public final class Sector0ShaderBridge {
+	public static final String UNIFORM_BLOCK_NAME = "Sector0ShaderData";
+	public static final int MAX_LIGHTS = 16;
+	// 4 (InvVp) + 4 (Params0..2 + SkyColor) + 16 * 3 (LPosR, LDirC, LColI) = 56 vec4 = 896 bytes.
+	public static final int UBO_VEC4_COUNT = 56;
+	public static final int UBO_SIZE_BYTES = UBO_VEC4_COUNT * 16;
+
+	private static final int RING_BUFFER_USAGE = 130; // USAGE_UNIFORM (128) | USAGE_MAP_WRITE (2)
+	private static final Identifier CINEMA_LOW_ID = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "cinema_low");
+	private static final Identifier CINEMA_MEDIUM_ID = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "cinema_medium");
+	private static final Identifier CINEMA_HIGH_ID = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "cinema_high");
+
+	public static final class PackedLight {
+		float relX, relY, relZ, rangeM;
+		float dirX, dirY, dirZ, cosOuter; // cosOuter <= -1.5 => omnidirectional point light
+		float r, g, b, intensity;
+		float priority;
+
+		void setSpot(
+			float relX, float relY, float relZ, float rangeM,
+			float dirX, float dirY, float dirZ, float cosOuter,
+			float r, float g, float b, float intensity, float priority
+		) {
+			this.relX = relX;
+			this.relY = relY;
+			this.relZ = relZ;
+			this.rangeM = rangeM;
+			this.dirX = dirX;
+			this.dirY = dirY;
+			this.dirZ = dirZ;
+			this.cosOuter = cosOuter;
+			this.r = r;
+			this.g = g;
+			this.b = b;
+			this.intensity = intensity;
+			this.priority = priority;
+		}
+
+		void setPoint(
+			float relX, float relY, float relZ, float rangeM,
+			float r, float g, float b, float intensity, float priority
+		) {
+			setSpot(relX, relY, relZ, rangeM, 0.0f, -1.0f, 0.0f, -2.0f, r, g, b, intensity, priority);
+		}
+	}
+
+	private static final Matrix4f INV_VIEW_PROJ = new Matrix4f();
+	private static final Matrix4f TMP_VIEW_PROJ = new Matrix4f();
+	private static final PackedLight[] LIGHT_POOL = new PackedLight[64];
+	private static final PackedLight[] SORT_VIEW = new PackedLight[64];
+	private static int pendingLightCount;
+
+	private static float frameNightFactor;
+	private static float frameRainLevel;
+	private static float frameSkyR = 0.55f;
+	private static float frameSkyG = 0.68f;
+	private static float frameSkyB = 0.85f;
+	private static float frameTimeSec;
+	private static boolean frameFirstPersonOnFoot;
+	private static boolean frameHasValidCamera;
+	private static boolean frameUploaded;
+	private static boolean activeThisFrame;
+	private static Boolean irisLoadedCache;
+	private static Object irisApiInstanceCache;
+	private static java.lang.reflect.Method irisShaderInUseMethodCache;
+	private static boolean irisReflectionResolved;
+
+	private static MappableRingBuffer ringBuffer;
+	private static final Set<GpuBuffer> OWNED_RING_BUFFERS = Collections.newSetFromMap(new IdentityHashMap<>());
+
+	static {
+		for (int i = 0; i < LIGHT_POOL.length; i++) {
+			LIGHT_POOL[i] = new PackedLight();
+		}
+	}
+
+	private Sector0ShaderBridge() {
+	}
+
+	public static void beginFrame(
+		Matrix4f projectionMatrix,
+		Matrix4f viewRotationMatrix,
+		float nightFactor,
+		float rainLevel,
+		float skyR, float skyG, float skyB,
+		boolean firstPersonOnFoot
+	) {
+		pendingLightCount = 0;
+		frameUploaded = false;
+		frameNightFactor = Math.clamp(Float.isFinite(nightFactor) ? nightFactor : 0.0f, 0.0f, 1.0f);
+		frameRainLevel = Math.clamp(Float.isFinite(rainLevel) ? rainLevel : 0.0f, 0.0f, 1.0f);
+		frameSkyR = Math.clamp(Float.isFinite(skyR) ? skyR : 0.5f, 0.0f, 1.0f);
+		frameSkyG = Math.clamp(Float.isFinite(skyG) ? skyG : 0.6f, 0.0f, 1.0f);
+		frameSkyB = Math.clamp(Float.isFinite(skyB) ? skyB : 0.75f, 0.0f, 1.0f);
+		frameFirstPersonOnFoot = firstPersonOnFoot;
+		frameTimeSec = (float) ((System.nanoTime() & 0x3FFF_FFFF_FFFFL) * 1e-9);
+		if (projectionMatrix != null && viewRotationMatrix != null) {
+			TMP_VIEW_PROJ.set(projectionMatrix).mul(viewRotationMatrix);
+			float det = TMP_VIEW_PROJ.determinant();
+			if (Float.isFinite(det) && Math.abs(det) > 1e-12f) {
+				TMP_VIEW_PROJ.invert(INV_VIEW_PROJ);
+				frameHasValidCamera = true;
+			} else {
+				frameHasValidCamera = false;
+			}
+		} else {
+			frameHasValidCamera = false;
+		}
+	}
+
+	public static void addSpotLight(
+		double worldX, double worldY, double worldZ,
+		double camX, double camY, double camZ,
+		float dirX, float dirY, float dirZ,
+		float coneHalfAngleRad,
+		float rangeM,
+		float r, float g, float b,
+		float intensity
+	) {
+		if (pendingLightCount >= LIGHT_POOL.length || intensity <= 0.005f || rangeM <= 0.25f) {
+			return;
+		}
+		float rx = (float) (worldX - camX);
+		float ry = (float) (worldY - camY);
+		float rz = (float) (worldZ - camZ);
+		float distSq = rx * rx + ry * ry + rz * rz;
+		float cullR = rangeM + 48.0f;
+		if (!Float.isFinite(distSq) || distSq > cullR * cullR) {
+			return;
+		}
+		float dLen = (float) Math.sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
+		if (dLen < 1e-5f) {
+			return;
+		}
+		float cosOuter = (float) Math.cos(Math.clamp(coneHalfAngleRad, 0.08f, 1.35f));
+		float priority = (intensity * rangeM * 1.4f) / (4.0f + (float) Math.sqrt(distSq));
+		LIGHT_POOL[pendingLightCount++].setSpot(
+			rx, ry, rz, rangeM,
+			dirX / dLen, dirY / dLen, dirZ / dLen, cosOuter,
+			r, g, b, intensity, priority
+		);
+	}
+
+	public static void addPointLight(
+		double worldX, double worldY, double worldZ,
+		double camX, double camY, double camZ,
+		float rangeM,
+		float r, float g, float b,
+		float intensity
+	) {
+		if (pendingLightCount >= LIGHT_POOL.length || intensity <= 0.005f || rangeM <= 0.25f) {
+			return;
+		}
+		float rx = (float) (worldX - camX);
+		float ry = (float) (worldY - camY);
+		float rz = (float) (worldZ - camZ);
+		float distSq = rx * rx + ry * ry + rz * rz;
+		float cullR = rangeM + 56.0f;
+		if (!Float.isFinite(distSq) || distSq > cullR * cullR) {
+			return;
+		}
+		float priority = (intensity * rangeM) / (3.0f + (float) Math.sqrt(distSq));
+		LIGHT_POOL[pendingLightCount++].setPoint(rx, ry, rz, rangeM, r, g, b, intensity, priority);
+	}
+
+	public static Identifier resolveActivePostEffect(Minecraft minecraft, boolean flirActive, boolean nvgActive) {
+		if (flirActive || nvgActive || isExternalIrisShaderActive()) {
+			activeThisFrame = false;
+			return null;
+		}
+		ShaderTier tier = Sector0ShaderConfig.tier();
+		if (tier == ShaderTier.OFF) {
+			activeThisFrame = false;
+			return null;
+		}
+		if (!Sector0ShaderConfig.dynamicLightsEnabled()
+			&& !Sector0ShaderConfig.bloomEnabled()
+			&& !Sector0ShaderConfig.atmosphereEnabled()) {
+			activeThisFrame = false;
+			return null;
+		}
+		Identifier id = postEffectIdFor(tier);
+		if (minecraft != null && minecraft.getShaderManager() != null) {
+			Set<Identifier> targets = LevelTargetBundle.MAIN_TARGETS;
+			if (!minecraft.getShaderManager().isPostEffectValid(id, targets)) {
+				activeThisFrame = false;
+				return null;
+			}
+		}
+		activeThisFrame = true;
+		return id;
+	}
+
+	public static Identifier postEffectIdFor(ShaderTier tier) {
+		if (tier == null) {
+			return null;
+		}
+		return switch (tier) {
+			case OFF -> null;
+			case LOW -> CINEMA_LOW_ID;
+			case MEDIUM -> CINEMA_MEDIUM_ID;
+			case HIGH -> CINEMA_HIGH_ID;
+		};
+	}
+
+	/**
+	 * Returns true when our shader dynamic-light pass is actively lighting the world this frame,
+	 * letting {@link HeadlightProjector} suppress coarse raster ground pools and harsh cones.
+	 */
+	public static boolean hasActiveDynamicHeadlights() {
+		return activeThisFrame
+			&& Sector0ShaderConfig.tier() != ShaderTier.OFF
+			&& Sector0ShaderConfig.dynamicLightsEnabled();
+	}
+
+	public static int pendingLightCount() {
+		return pendingLightCount;
+	}
+
+	/**
+	 * Packs up to {@link #MAX_LIGHTS} highest-priority lights into the frame's std140 UBO buffer
+	 * and binds it into {@code customUniforms} under {@link #UNIFORM_BLOCK_NAME}.
+	 */
+	public static void bindPerFrameUniforms(Map<String, GpuBuffer> customUniforms) {
+		if (customUniforms == null || !customUniforms.containsKey(UNIFORM_BLOCK_NAME)) {
+			return;
+		}
+		if (ringBuffer == null) {
+			ringBuffer = new MappableRingBuffer(() -> "Sector0ShaderData", RING_BUFFER_USAGE, UBO_SIZE_BYTES);
+		}
+		if (!frameUploaded) {
+			ringBuffer.rotate();
+			GpuBuffer cur = ringBuffer.currentBuffer();
+			OWNED_RING_BUFFERS.add(cur);
+			uploadToBuffer(cur);
+			frameUploaded = true;
+		}
+		GpuBuffer activeBuf = ringBuffer.currentBuffer();
+		OWNED_RING_BUFFERS.add(activeBuf);
+		GpuBuffer previous = customUniforms.put(UNIFORM_BLOCK_NAME, activeBuf);
+		// Close the static placeholder buffer created once by PostPass constructor (never close our ring buffers).
+		if (previous != null && !OWNED_RING_BUFFERS.contains(previous)) {
+			previous.close();
+		}
+	}
+
+	public static void detachBeforePassClose(Map<String, GpuBuffer> customUniforms) {
+		if (customUniforms == null) {
+			return;
+		}
+		GpuBuffer current = customUniforms.get(UNIFORM_BLOCK_NAME);
+		if (current != null && OWNED_RING_BUFFERS.contains(current)) {
+			customUniforms.remove(UNIFORM_BLOCK_NAME);
+		}
+	}
+
+	private static void uploadToBuffer(GpuBuffer buffer) {
+		ShaderTier tier = Sector0ShaderConfig.tier();
+		int count = selectTopLights(MAX_LIGHTS);
+		float dynLightStr = (Sector0ShaderConfig.dynamicLightsEnabled() && frameHasValidCamera) ? 1.0f : 0.0f;
+		float bloomStr = (Sector0ShaderConfig.bloomEnabled() && tier.hasBloomPass())
+			? (tier == ShaderTier.HIGH ? 0.62f : 0.48f)
+			: 0.0f;
+		float hazeStr = Sector0ShaderConfig.atmosphereEnabled()
+			? (tier == ShaderTier.HIGH ? 1.0f : (tier == ShaderTier.MEDIUM ? 0.85f : 0.65f))
+			: 0.0f;
+		float tonemapStr = Sector0ShaderConfig.atmosphereEnabled() ? 1.0f : 0.0f;
+		float volSteps = (Sector0ShaderConfig.dynamicLightsEnabled() && frameHasValidCamera)
+			? tier.volumetricSteps()
+			: 0.0f;
+		float aoStr = (Sector0ShaderConfig.atmosphereEnabled() && tier.hasContactAo() && frameHasValidCamera)
+			? 0.34f
+			: 0.0f;
+
+		try (GpuBufferSlice.MappedView view = buffer.map(false, true)) {
+			Std140Builder out = Std140Builder.intoBuffer(view.data());
+			// 4 vec4s: InvViewProj columns
+			out.putVec4(INV_VIEW_PROJ.m00(), INV_VIEW_PROJ.m01(), INV_VIEW_PROJ.m02(), INV_VIEW_PROJ.m03());
+			out.putVec4(INV_VIEW_PROJ.m10(), INV_VIEW_PROJ.m11(), INV_VIEW_PROJ.m12(), INV_VIEW_PROJ.m13());
+			out.putVec4(INV_VIEW_PROJ.m20(), INV_VIEW_PROJ.m21(), INV_VIEW_PROJ.m22(), INV_VIEW_PROJ.m23());
+			out.putVec4(INV_VIEW_PROJ.m30(), INV_VIEW_PROJ.m31(), INV_VIEW_PROJ.m32(), INV_VIEW_PROJ.m33());
+			// Params0..2 + SkyColor
+			out.putVec4(frameNightFactor, frameRainLevel, (float) count, frameTimeSec);
+			out.putVec4(dynLightStr, bloomStr, hazeStr, tonemapStr);
+			out.putVec4(volSteps, aoStr, frameFirstPersonOnFoot ? 1.0f : 0.0f, 0.0f);
+			out.putVec4(frameSkyR, frameSkyG, frameSkyB, 1.0f - frameNightFactor);
+			// 16 x LPosR
+			for (int i = 0; i < MAX_LIGHTS; i++) {
+				if (i < count) {
+					PackedLight l = SORT_VIEW[i];
+					out.putVec4(l.relX, l.relY, l.relZ, l.rangeM);
+				} else {
+					out.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
+				}
+			}
+			// 16 x LDirC
+			for (int i = 0; i < MAX_LIGHTS; i++) {
+				if (i < count) {
+					PackedLight l = SORT_VIEW[i];
+					out.putVec4(l.dirX, l.dirY, l.dirZ, l.cosOuter);
+				} else {
+					out.putVec4(0.0f, -1.0f, 0.0f, -2.0f);
+				}
+			}
+			// 16 x LColI
+			for (int i = 0; i < MAX_LIGHTS; i++) {
+				if (i < count) {
+					PackedLight l = SORT_VIEW[i];
+					out.putVec4(l.r, l.g, l.b, l.intensity);
+				} else {
+					out.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
+				}
+			}
+		}
+	}
+
+	static int selectTopLights(int cap) {
+		int n = Math.min(pendingLightCount, LIGHT_POOL.length);
+		if (n == 0) {
+			return 0;
+		}
+		System.arraycopy(LIGHT_POOL, 0, SORT_VIEW, 0, n);
+		if (n > cap) {
+			Arrays.sort(SORT_VIEW, 0, n, Comparator.comparingDouble((PackedLight l) -> -l.priority));
+		}
+		return Math.min(n, cap);
+	}
+
+	public static void close() {
+		if (ringBuffer != null) {
+			try {
+				ringBuffer.close();
+			} catch (Throwable ignored) {
+			}
+			ringBuffer = null;
+		}
+		OWNED_RING_BUFFERS.clear();
+		activeThisFrame = false;
+	}
+
+	private static boolean isExternalIrisShaderActive() {
+		if (irisLoadedCache == null) {
+			boolean loaded = false;
+			try {
+				loaded = FabricLoader.getInstance().isModLoaded("iris")
+					|| FabricLoader.getInstance().isModLoaded("oculus");
+			} catch (Throwable ignored) {
+			}
+			irisLoadedCache = loaded;
+		}
+		if (!irisLoadedCache) {
+			return false;
+		}
+		if (!irisReflectionResolved) {
+			irisReflectionResolved = true;
+			try {
+				Class<?> api = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
+				irisApiInstanceCache = api.getMethod("getInstance").invoke(null);
+				irisShaderInUseMethodCache = api.getMethod("isShaderPackInUse");
+			} catch (Throwable ignored) {
+				irisApiInstanceCache = null;
+				irisShaderInUseMethodCache = null;
+			}
+		}
+		if (irisApiInstanceCache == null || irisShaderInUseMethodCache == null) {
+			return false;
+		}
+		try {
+			return Boolean.TRUE.equals(irisShaderInUseMethodCache.invoke(irisApiInstanceCache));
+		} catch (Throwable ignored) {
+			return false;
+		}
+	}
+}

@@ -8,11 +8,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.sector0.client.input.VehicleCollisionHelper.WorldObb;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver;
 import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
+import com.sector0.client.model.VehicleSpec.EngineKind;
+import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.ReticleStyle;
+import com.sector0.client.model.VehicleSpec.ShellKind;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
+import com.sector0.client.model.VehicleSpecLoader;
+import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
@@ -366,6 +375,11 @@ final class VfxPoolsTest {
 		assertEquals(1, pool.blowoutJets().size());
 		pool.step(0.15f);
 		assertTrue(pool.blowoutJets().isEmpty());
+		// Slowly-dissolving 120mm smoke wakes linger past 1.2s and expire cleanly by ~4.5s.
+		assertFalse(pool.customBillboards().isEmpty(), "gradually dissolving cannon smoke wakes should still linger at 1.4s");
+		for (int i = 0; i < 70; i++) {
+			pool.step(0.05f);
+		}
 		assertTrue(pool.isEmpty());
 	}
 
@@ -426,8 +440,8 @@ final class VfxPoolsTest {
 		}
 		assertTrue(pool.trackMarks().isEmpty());
 
-		// 3. Custom volumetric billboards (translucent + additive) enforce cap 420, rise with buoyancy, and expire.
-		for (int i = 0; i < 450; i++) {
+		// 3. Custom volumetric billboards (translucent + additive) enforce MAX_BILLBOARDS cap, rise with buoyancy, and expire.
+		for (int i = 0; i < MuzzleBlastPool.MAX_BILLBOARDS + 30; i++) {
 			pool.spawnBillboard(
 				0.0, 65.0, 0.0, 0.0f, 1.5f, 0.0f,
 				0.8f, 0.6f, 0.3f, 1.8f, 1.0f,
@@ -788,6 +802,225 @@ final class VfxPoolsTest {
 			assertTrue(dl.resting(), "detached leg should settle cleanly to rest, y=" + dl.y() + " up=" + up);
 			assertTrue(Math.abs(up.y) <= 0.26f, "resting severed leg must lie flat on grass, |up.y|=" + Math.abs(up.y));
 		}
+	}
+
+	@Test
+	void dynamicBlowoutOriginShellKindTracersEraMaskDecalCoolingAndFlirGens() throws Exception {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleAssets abrams = assets.get("m1a2_sepv3_abrams");
+
+		// 1) Dynamic blowout origin reads blowout_panel=true module instead of hardcoded "bustle" bone.
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(1, "m1a2_sepv3_abrams", new double[] {0, 64, 0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), 1000L);
+		var veh = world.vehicle(1).orElseThrow();
+		InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(veh, abrams, 1_000_000_000L);
+		double[] abramsBlowout = Sector0ParticleEmitter.resolveBlowoutOrigin(veh, abrams.spec(), pose);
+		assertTrue(abramsBlowout[1] > 65.5 && abramsBlowout[2] > 1.0, "Abrams bustle blowout should sit on rear turret roof");
+
+		String shiftedJson;
+		try (var in = VehicleAssetRegistry.class.getResourceAsStream(
+			"/assets/sector0/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json"
+		)) {
+			shiftedJson = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+				.replace("[0.0, 33.5, 29.0]", "[0.0, 42.0, 12.0]");
+		}
+		VehicleSpec shiftedSpec = VehicleSpecLoader.parse(shiftedJson);
+		double[] shiftedBlowout = Sector0ParticleEmitter.resolveBlowoutOrigin(veh, shiftedSpec, pose);
+		assertTrue(shiftedBlowout[2] < abramsBlowout[2] - 0.8, "blowout origin must follow shifted blowout_panel module");
+
+		// 2) ShellKind-driven tracer palettes differentiate APFSDS, HEAT, HE, APHE, BULLET without ID hardcodes.
+		var apfsdsPal = Sector0WorldRenderer.resolveTracerPalette(ShellKind.APFSDS, 120.0f);
+		var heatPal = Sector0WorldRenderer.resolveTracerPalette(ShellKind.HEAT, 120.0f);
+		var hePal = Sector0WorldRenderer.resolveTracerPalette(ShellKind.HE, 120.0f);
+		var aphePal = Sector0WorldRenderer.resolveTracerPalette(ShellKind.APHE, 100.0f);
+		assertTrue(apfsdsPal.haloTip() != heatPal.haloTip());
+		assertTrue(heatPal.haloTip() != hePal.haloTip());
+		assertTrue(aphePal.haloTip() != apfsdsPal.haloTip());
+
+		// 3) ERA depleted mask maps exact bits to ERA armor plates (scorched intact panels, never deleting whole slabs)
+		//    and procedural armor damage atlas produces a pitch-black hollow core + molten hot rim with zero border bleed.
+		List<ArmorPlateDef> depleted = Sector0WorldRenderer.collectDepletedEraPlates(abrams.spec(), 0b000101);
+		assertEquals(2, depleted.size());
+		assertEquals("hull_skirt_era_left_1", depleted.get(0).id());
+		assertEquals("hull_skirt_era_left_3", depleted.get(1).id());
+		assertTrue(Sector0WorldRenderer.isQuadOnDepletedEra("skirt_left", 28.4f, 15.8f, -47.0f, depleted));
+		assertFalse(Sector0WorldRenderer.isQuadOnDepletedEra("skirt_left", 28.4f, 15.8f, -24.5f, depleted),
+			"intact bit-1 ERA block must remain unscorched");
+		assertFalse(Sector0WorldRenderer.isQuadOnDepletedEra("hull_body", 28.4f, 15.8f, -47.0f, depleted));
+		int[] armorAtlas = DecalTextureAtlas.generateArmorDamageAtlasPixels();
+		assertEquals(DecalTextureAtlas.ARMOR_ATLAS_PX * DecalTextureAtlas.ARMOR_ATLAS_PX, armorAtlas.length);
+		int holeCenter = armorAtlas[16 * DecalTextureAtlas.ARMOR_ATLAS_PX + 16];
+		assertEquals(0xFF, (holeCenter >>> 24) & 0xFF, "penetration hole core must be fully opaque");
+		assertTrue(((holeCenter >>> 16) & 0xFF) < 16, "penetration hole core must be deep pitch black");
+		assertEquals(0, armorAtlas[0], "outer tile corners must stay fully transparent (no square edges)");
+		int hotRimCenter = armorAtlas[(32 + 16) * DecalTextureAtlas.ARMOR_ATLAS_PX + (32 + 16)];
+		assertEquals(0, (hotRimCenter >>> 24) & 0xFF, "hot molten rim must leave hollow black center transparent");
+		var restBones = com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(
+			abrams.geo(), abrams.spec(), com.sector0.client.model.VehicleRigSolver.RigPose.rest()
+		);
+		// Hit on turret_side_left (X=24.0u = -1.5m hull) covered by sibling bustle box (X=25.8u = -1.61m hull) must snap outward onto the outer visible box face!
+		float turretSnapM = Sector0WorldRenderer.computeOutwardHullSurfaceSnapM(
+			abrams.geo(), abrams.spec(), restBones, "turret_side_left",
+			new org.joml.Vector3f(-1.50f, 2.08f, 0.0f), new org.joml.Vector3f(-1.0f, 0.0f, 0.0f)
+		);
+		assertTrue(turretSnapM >= 0.09f && turretSnapM <= 0.17f,
+			"expected turret_side_left hit at X=-1.50m to snap onto outer bustle side box (-1.61m), got " + turretSnapM);
+		// Hit on skirt_left at X=29.3u (-1.83m) stays cleanly near outer skirt face.
+		float skirtSnapM = Sector0WorldRenderer.computeOutwardHullSurfaceSnapM(
+			abrams.geo(), abrams.spec(), restBones, "skirt_left",
+			new org.joml.Vector3f(-1.83f, 1.00f, -1.25f), new org.joml.Vector3f(-1.0f, 0.0f, 0.0f)
+		);
+		assertTrue(skirtSnapM >= 0.0f && skirtSnapM <= 0.06f,
+			"expected skirt_left hit to snap cleanly without jumping off the skirt, got " + skirtSnapM);
+
+		// 4) Cooling 3D hit decals transition bright incandescent orange -> dark ember red -> charred black soot.
+		int hotCol = Sector0WorldRenderer.computeHitDecalColorArgb(ImpactKind.PENETRATION, 0.5f, false);
+		int coolingCol = Sector0WorldRenderer.computeHitDecalColorArgb(ImpactKind.PENETRATION, 6.5f, false);
+		int coldCol = Sector0WorldRenderer.computeHitDecalColorArgb(ImpactKind.PENETRATION, 14.0f, false);
+		int ricochetCol = Sector0WorldRenderer.computeHitDecalColorArgb(ImpactKind.RICOCHET, 5.0f, false);
+		int hotR = (hotCol >>> 16) & 0xFF;
+		int coolR = (coolingCol >>> 16) & 0xFF;
+		int coldR = (coldCol >>> 16) & 0xFF;
+		assertTrue(hotR > 220 && hotR > coolR && coolR > coldR && coldR < 40,
+			"expected incandescent->red->charred cooling curve, got R=" + hotR + "," + coolR + "," + coldR);
+		assertTrue(((ricochetCol >>> 8) & 0xFF) > 160 && (ricochetCol & 0xFF) > 170,
+			"ricochet gouge must be bright bare steel");
+
+		// 5) War Thunder ruptured barrel generates 4 splayed banana-peel petals.
+		var petals = Sector0WorldRenderer.computeRupturedBarrelPetals(0.0f, 32.8f, -78.6f, -92.92f);
+		assertEquals(4, petals.size());
+
+		// 6) Diesel vs Turbine exhaust styles differ clearly in soot darkness & thermal heat signature.
+		var dieselSpike = Sector0ParticleEmitter.computeExhaustStyle(EngineKind.DIESEL, 0.85f, true, false);
+		var turbineCruise = Sector0ParticleEmitter.computeExhaustStyle(EngineKind.TURBINE, 0.85f, false, false);
+		assertTrue(((dieselSpike.startRgb() >>> 16) & 0xFF) < ((turbineCruise.startRgb() >>> 16) & 0xFF),
+			"diesel soot must be visibly darker than turbine haze");
+		assertTrue(turbineCruise.hotThermal() && !dieselSpike.hotThermal(),
+			"turbine plume must be bright-hot in FLIR while diesel smoke is cooler");
+
+		// 7) FLIR generations (0..3) scale thermal grain and availability cleanly.
+		OpticDef gen0 = new OpticDef("t55", "gun_mantlet", new float[] {0, 30, -10}, List.of(1f, 4f), false, true, false, 0, ReticleStyle.RU_TSHSM, true);
+		OpticDef gen1 = new OpticDef("g1", "gun_mantlet", new float[] {0, 30, -10}, List.of(1f, 4f), true, true, true, 1, ReticleStyle.RU_SOSNA, false);
+		OpticDef gen2 = new OpticDef("g2", "gun_mantlet", new float[] {0, 30, -10}, List.of(1f, 4f), true, true, true, 2, ReticleStyle.RU_SOSNA, false);
+		OpticDef gen3 = new OpticDef("g3", "gun_mantlet", new float[] {0, 30, -10}, List.of(1f, 4f), true, true, true, 3, ReticleStyle.NATO_ABRAMS, false);
+		var p0 = OpticPostEffectController.flirProfile(gen0);
+		var p1 = OpticPostEffectController.flirProfile(gen1);
+		var p2 = OpticPostEffectController.flirProfile(gen2);
+		var p3 = OpticPostEffectController.flirProfile(gen3);
+		assertFalse(p0.flirAvailable());
+		assertTrue(p1.flirAvailable() && p2.flirAvailable() && p3.flirAvailable());
+		assertTrue(p1.grainAlpha() > p2.grainAlpha() && p2.grainAlpha() > p3.grainAlpha());
+	}
+
+	@Test
+	void pixelatedVfxAtlasMuzzleAxisShockwaveAndCasingObbCollisionWork() {
+		// 1) Pixelated-hybrid 64x64 VFX sprite atlas has non-empty interior in all 4 tiles & transparent corners.
+		int[] atlas = DecalTextureAtlas.generateVfxSpriteAtlasPixels();
+		int atlasPx = DecalTextureAtlas.VFX_ATLAS_PX;
+		int tilePx = DecalTextureAtlas.VFX_TILE_PX;
+		assertEquals(atlasPx * atlasPx, atlas.length);
+		for (int ty = 0; ty < 2; ty++) {
+			for (int tx = 0; tx < 2; tx++) {
+				int x0 = tx * tilePx;
+				int y0 = ty * tilePx;
+				assertEquals(0, (atlas[y0 * atlasPx + x0] >>> 24) & 0xFF,
+					"VFX tile (" + tx + "," + ty + ") top-left corner must be transparent");
+				int nonZero = 0;
+				for (int py = 0; py < tilePx; py++) {
+					for (int px = 0; px < tilePx; px++) {
+						if (((atlas[(y0 + py) * atlasPx + (x0 + px)] >>> 24) & 0xFF) >= 40) {
+							nonZero++;
+						}
+					}
+				}
+				assertTrue(nonZero >= 40, "VFX tile (" + tx + "," + ty + ") must contain visible pixels, got " + nonZero);
+			}
+		}
+
+		// 2) Main-cannon shockwave ring spawns on muzzle blast axis (ahead of muzzle, NOT below barrel on ground).
+		MuzzleBlastPool blastPool = new MuzzleBlastPool();
+		blastPool.onProjectileSpawn(new ProjectileSpawn(
+			901, 1, "m829a4",
+			new double[] { 0.0, -57.2, -5.0 },
+			new float[] { 0.0f, 0.0f, -1680.0f },
+			120.0f
+		), FLAT_FLOOR_Y_NEG60);
+		assertEquals(1, blastPool.shockwaveRings().size());
+		MuzzleBlastPool.ShockwaveRing ring = blastPool.shockwaveRings().getFirst();
+		assertEquals(-57.2, ring.y(), 0.25, "muzzle shockwave must sit on barrel axis Y, not dropped onto ground");
+		assertTrue(ring.z() < -5.3, "muzzle shockwave must sit slightly ahead of muzzle along shot direction");
+		assertTrue(Math.abs(ring.nz()) > 0.9f && Math.abs(ring.ny()) < 0.2f,
+			"muzzle shockwave normal must align with barrel axis, got ny=" + ring.ny() + " nz=" + ring.nz());
+
+		// 3) Enlarged shell casings bounce and rest on vehicle/ragdoll OBBs, then wake and fall when OBB moves away.
+		assertTrue(ShellCasingPool.LARGE_STUB_WIDTH_M >= 0.22f);
+		assertTrue(ShellCasingPool.SMALL_CARTRIDGE_WIDTH_M >= 0.055f);
+		ShellCasingPool casingPool = new ShellCasingPool();
+		casingPool.spawn(0.0, -56.6, 0.0, 0.1f, -1.2f, 0.0f, 12.7f);
+		WorldObb turretRoof = new WorldObb(
+			0.0, -58.0, 0.0,
+			new Vector3f(1.0f, 0.0f, 0.0f),
+			new Vector3f(0.0f, 1.0f, 0.0f),
+			new Vector3f(0.0f, 0.0f, 1.0f),
+			1.8f, 0.5f, 1.8f
+		);
+		List<WorldObb> colliders = List.of(turretRoof);
+		for (int i = 0; i < 60; i++) {
+			casingPool.step(0.05f, FLAT_FLOOR_Y_NEG60, colliders);
+		}
+		ShellCasing landed = casingPool.active().getFirst();
+		assertTrue(landed.y() >= -57.52, "casing must bounce/rest on top of vehicle OBB roof (y=-57.5), got y=" + landed.y());
+		assertTrue(landed.resting(), "casing should come to rest on vehicle OBB roof");
+		assertFalse(casingPool.drainBounces().isEmpty(), "casing impact against vehicle OBB should record bounce");
+
+		// Moving the tank OBB away wakes the resting casing so it falls down to ground y=-60.
+		for (int i = 0; i < 50; i++) {
+			casingPool.step(0.05f, FLAT_FLOOR_Y_NEG60, List.of());
+		}
+		assertTrue(landed.y() < -59.8, "casing must wake and drop to ground after tank OBB moves away, got y=" + landed.y());
+	}
+
+	@Test
+	void craterPrunesFloatingBloodDecalsAndArmorDecalsRejectMidAirAndDecoBars() {
+		// 1) Blood decal on ground block (-61) disappears immediately once that voxel is cratered to air.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		pool.spawnBloodSplatter(2.5, -59.98, 2.5, 0.0f, 0.45f, 0.45f, 0.90f);
+		pool.spawnDirtClod(2.5, -59.95, 2.5, 0.0f, 0.0f, 0.0f, -60.0, 0.10f, 0x991111, 10.0f);
+		assertEquals(1, pool.bloodDecals().size());
+		pool.step(0.05f, FLAT_FLOOR_Y_NEG60);
+		assertEquals(1, pool.bloodDecals().size(), "blood decal over solid ground must persist");
+		double gibYBefore = pool.dirtClods().getFirst().y();
+		com.sector0.client.state.DetachedTurretSim.SolidBlockQuery crateredWorld =
+			(x, y, z) -> y < -60 && !(x == 2 && y == -61 && z == 2);
+		for (int i = 0; i < 12; i++) {
+			pool.step(0.05f, crateredWorld);
+		}
+		assertEquals(0, pool.bloodDecals().size(), "blood decal must vanish immediately when ground block underneath is broken");
+		assertTrue(pool.dirtClods().getFirst().y() < gibYBefore - 0.5,
+			"resting 3D gib/clod over newly cratered ground must fall into crater instead of hovering in mid-air");
+
+		// 2) Armor decal projection clamps onto real visible steel and rejects floating mid-air coordinates.
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets abrams = registry.get("m1a2_sepv3_abrams");
+		var restBones = com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(
+			abrams.geo(), abrams.spec(), com.sector0.client.model.VehicleRigSolver.RigPose.rest()
+		);
+		// Floating mid-air point 0.8 m above turret roof must be rejected (null).
+		var midAir = Sector0WorldRenderer.projectDecalOntoVisualFace(
+			abrams.geo(), abrams.spec(), restBones, "turret_shell",
+			new Vector3f(0.0f, 3.25f, -0.3f), new Vector3f(0.0f, 1.0f, 0.0f),
+			0.22f, 0.22f
+		);
+		assertEquals(null, midAir, "floating hit 0.8 m away from visual steel must return null instead of floating in air");
+
+		// Valid turret cheek hit projects cleanly onto real visual steel with clamped half-extents.
+		var cheekProj = Sector0WorldRenderer.projectDecalOntoVisualFace(
+			abrams.geo(), abrams.spec(), restBones, "cheek_left",
+			new Vector3f(-1.04f, 2.11f, -2.10f), new Vector3f(0.0f, 0.0f, -1.0f),
+			0.22f, 0.22f
+		);
+		assertTrue(cheekProj != null && cheekProj.maxHalfU() <= 0.221f && cheekProj.maxHalfV() <= 0.221f,
+			"valid armor face hit must project flush onto visual steel");
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {

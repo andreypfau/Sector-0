@@ -91,7 +91,7 @@ pub fn step_rcws(
     sanitize_turret(turret);
 
     let rot = chassis_rot.normalize();
-    let stab = stabilizer_on && def.has_stabilizer;
+    let stab = stabilizer_on && def.rcws_stabilized;
     // In `.geo.json`, `rcws_mount` is a child of `turret`.
     let turret_world_rot = rot * Quat::from_rotation_y(turret.yaw_rad);
     let elev_rate = def
@@ -117,8 +117,30 @@ pub fn step_rcws(
     turret.rcws_pitch_rad = rpitch;
 }
 
-const YAW_DEADBAND_RAD: f32 = 0.0025;
-const YAW_SMOOTH_ZONE_RAD: f32 = 0.06;
+/// Computes the ballistic elevation lead angle (radians, clamped `[0.0, 0.25]`) needed to compensate
+/// gravity drop over horizontal `distance_m` for a projectile with `muzzle_vel_mps`.
+pub fn compute_ballistic_elevation_rad(
+    distance_m: f32,
+    muzzle_vel_mps: f32,
+    gravity_mps2: f32,
+) -> f32 {
+    if !distance_m.is_finite()
+        || !muzzle_vel_mps.is_finite()
+        || !gravity_mps2.is_finite()
+        || distance_m <= 0.0
+        || muzzle_vel_mps <= 1.0
+        || gravity_mps2 <= 0.0
+    {
+        return 0.0;
+    }
+    let sin_2theta =
+        ((gravity_mps2 * distance_m) / (muzzle_vel_mps * muzzle_vel_mps)).clamp(0.0, 0.5);
+    (0.5 * sin_2theta.asin()).clamp(0.0, 0.25)
+}
+
+const YAW_DEADBAND_RAD: f32 = 0.0001;
+const YAW_SMOOTH_ZONE_RAD: f32 = 0.025;
+const ENGINE_DECK_RAMP_DEG: f32 = 20.0;
 
 #[allow(clippy::too_many_arguments)]
 fn step_gimbal(
@@ -176,10 +198,11 @@ fn step_gimbal(
     let max_yaw_step = traverse_deg_s.max(0.0).to_radians() * mult * dt;
     let yaw_err = wrap_angle_pi(desired_yaw - stabilized_yaw);
     let yaw_step = if yaw_err.abs() <= YAW_DEADBAND_RAD {
-        0.0
+        yaw_err.clamp(-max_yaw_step, max_yaw_step)
     } else if yaw_err.abs() < YAW_SMOOTH_ZONE_RAD {
-        let alpha = (dt * 12.0).clamp(0.15, 0.75);
-        (yaw_err * alpha).clamp(-max_yaw_step, max_yaw_step)
+        let alpha = (dt * 14.0).clamp(0.25, 0.85);
+        let mag = (yaw_err.abs() * alpha).max(0.0005).min(yaw_err.abs());
+        (yaw_err.signum() * mag).clamp(-max_yaw_step, max_yaw_step)
     } else {
         yaw_err.clamp(-max_yaw_step, max_yaw_step)
     };
@@ -187,11 +210,21 @@ fn step_gimbal(
 
     let base_min = min_pitch_deg.to_radians();
     let base_max = max_pitch_deg.to_radians().max(base_min);
+    let ramp_rad = ENGINE_DECK_RAMP_DEG.to_radians();
     let eff_min = match deck_clamp {
         Some((deck_min, half_arc)) => {
-            let rear_dist = wrap_angle_pi(new_yaw - PI).abs();
-            if rear_dist <= half_arc {
-                base_min.max(deck_min).min(base_max)
+            let deck_lim = base_min.max(deck_min).min(base_max);
+            if half_arc > 0.0 && deck_lim > base_min {
+                let rear_dist = wrap_angle_pi(new_yaw - PI).abs();
+                if rear_dist <= half_arc {
+                    deck_lim
+                } else if rear_dist < half_arc + ramp_rad {
+                    let u = (1.0 - (rear_dist - half_arc) / ramp_rad).clamp(0.0, 1.0);
+                    let s = u * u * (3.0 - 2.0 * u);
+                    base_min + (deck_lim - base_min) * s
+                } else {
+                    base_min
+                }
             } else {
                 base_min
             }

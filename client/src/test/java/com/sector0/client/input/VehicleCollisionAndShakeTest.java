@@ -5,15 +5,23 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.input.CameraShakeController.ShakeOffset;
+import com.sector0.client.input.VehicleCollisionHelper.WorldObb;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpecLoader;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleCue;
+import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
+import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.VehicleClientEntity;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import org.junit.jupiter.api.Test;
@@ -313,7 +321,7 @@ class VehicleCollisionAndShakeTest {
 		double turretMaxX = turretObb.cx() + turretObb.hx();
 
 		double cx = turretMaxX + 0.32;
-		double minY = 65.45;
+		double minY = 64.0 + (2.0 * (12.0 / 16.0) + 0.15) * 0.88;
 		double cz = 0.0;
 		for (int tick = 0; tick < 20; tick++) {
 			double[] move = VehicleCollisionHelper.resolvePlayerMovement(
@@ -328,11 +336,11 @@ class VehicleCollisionAndShakeTest {
 			cz += move[2];
 			assertTrue(cx - 0.30 >= turretMaxX - 0.005, "player must not penetrate turret cheek at tick " + tick + ", minX=" + (cx - 0.30) + " turretMaxX=" + turretMaxX);
 		}
-		assertEquals(65.45, minY, 1e-4);
+		assertEquals(64.0 + (2.0 * (12.0 / 16.0) + 0.15) * 0.88, minY, 1e-4);
 
 		// 2. Walking forward along turret cheek starting near rear-deck seam (z = 1.85) while pressing into turret: zero seam bounce.
 		cx = turretMaxX + 0.32;
-		minY = 65.45;
+		minY = 64.0 + (2.0 * (12.0 / 16.0) + 0.15) * 0.88;
 		cz = 1.85;
 		for (int tick = 0; tick < 20; tick++) {
 			double[] move = VehicleCollisionHelper.resolvePlayerMovement(
@@ -347,7 +355,7 @@ class VehicleCollisionAndShakeTest {
 			cz += move[2];
 			assertTrue(cx - 0.30 >= turretMaxX - 0.005, "player must slide cleanly outside turret cheek at tick " + tick + ", minX=" + (cx - 0.30));
 		}
-		assertEquals(65.45, minY, 1e-4);
+		assertEquals(64.0 + (2.0 * (12.0 / 16.0) + 0.15) * 0.88, minY, 1e-4);
 		assertTrue(cz < 0.5, "player should slide smoothly forward along the turret side, final z=" + cz);
 	}
 
@@ -402,5 +410,99 @@ class VehicleCollisionAndShakeTest {
 			shake.sample(0.05f);
 		}
 		assertEquals(ShakeOffset.ZERO, shake.sample(0.05f), "inertial tilt must damp back to exact zero at rest");
+	}
+
+	@Test
+	void dynamicDeckHeightsAndContinuousLongBarrelObbMatchMultiTankGeometry() throws Exception {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleAssets abrams = assets.get("m1a2_sepv3_abrams");
+
+		// Low-hull Soviet-profile hull (hy = 8.8 u -> hullBaseTop = 1.25 m) + long L/55A1 barrel (muzzle z = -140 u).
+		String lowLongJson;
+		try (var in = VehicleAssetRegistry.class.getResourceAsStream(
+			"/assets/sector0/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json"
+		)) {
+			lowLongJson = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+				.replace("\"id\": \"m1a2_sepv3_abrams\"", "\"id\": \"low_long_test\"")
+				.replace("[28.8, 12.0, 63.0]", "[26.0, 8.8, 56.0]")
+				.replace("[0.0, 32.8, -92.92]", "[0.0, 32.8, -140.0]");
+		}
+		VehicleSpec lowLongSpec = VehicleSpecLoader.parse(lowLongJson);
+		VehicleAssets lowLongAssets = new VehicleAssets(
+			lowLongSpec, abrams.geo(), abrams.leftLinkQuads(), abrams.rightLinkQuads(), abrams.textureId()
+		);
+		ClientWorldState world = new ClientWorldState();
+		world.apply(
+			new VehicleSpawn(11, "low_long_test", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+			10_000L, FRAME_NS
+		);
+		VehicleClientEntity veh = world.vehicle(11).orElseThrow();
+		InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(veh, lowLongAssets, FRAME_NS);
+
+		List<WorldObb> obbs = VehicleCollisionHelper.buildSolidCollisionObbs(pose, lowLongSpec, lowLongAssets.geo(), false);
+		assertTrue(obbs.size() >= 6, "expected 4 hull deck OBBs + turret + barrel");
+
+		// Rear engine deck OBB (index 3) must scale proportionally to hullBaseTop = 2*(8.8/16)+0.15 = 1.25 m -> 1.275 m,
+		// NOT stay stuck at the old hardcoded 1.68 m Abrams constant.
+		float hullBaseTop = 2.0f * (8.8f / 16.0f) + 0.15f;
+		WorldObb frontObb = obbs.get(1);
+		WorldObb midObb = obbs.get(2);
+		WorldObb rearObb = obbs.get(3);
+		assertEquals(64.0 + hullBaseTop * 0.72, frontObb.topSurfaceYAt(0.0, -2.5), 0.02);
+		assertEquals(64.0 + hullBaseTop * 0.88, midObb.topSurfaceYAt(0.0, 0.0), 0.02);
+		assertEquals(64.0 + hullBaseTop * 1.02, rearObb.topSurfaceYAt(0.0, 2.5), 0.02);
+		assertTrue(rearObb.topSurfaceYAt(0.0, 2.5) < 65.40, "low-hull rear deck must stay well below 65.68 m");
+
+		// Long barrel OBB (last OBB) must span continuously from barrel bone pivot all the way to muzzle (-140 u),
+		// with zero gap near the mantlet (length > 6.5 m instead of being capped at 60 u = 3.75 m).
+		WorldObb barrelObb = obbs.getLast();
+		float barrelLengthM = barrelObb.hz() * 2.0f;
+		assertTrue(barrelLengthM > 6.5f, "long L/55A1 barrel OBB must span from barrel pivot to muzzle, got len=" + barrelLengthM);
+	}
+
+	@Test
+	void vehicleEntityStoresBoundedHitDecalsAndDecaysOpticAndCueEffects() {
+		ClientWorldState world = worldWithAbrams(0.0, 64.0, 0.0, 0.0f);
+		VehicleClientEntity abrams = world.vehicle(7).orElseThrow();
+
+		// Ring buffer caps at 24 hit decals and evicts oldest cleanly.
+		for (int i = 0; i < 30; i++) {
+			world.apply(new VehicleHitDecal(
+				7,
+				"turret",
+				new float[] {0.0f, 34.0f, -20.0f - i},
+				new float[] {0.0f, 0.0f, -1.0f},
+				120.0f,
+				i % 2 == 0 ? ImpactKind.PENETRATION : ImpactKind.RICOCHET
+			), 10_000L + i * 100L, FRAME_NS + i * 100_000_000L);
+		}
+		assertEquals(VehicleClientEntity.MAX_HIT_DECALS, abrams.hitDecals().size());
+		assertEquals(-26.0f, abrams.hitDecals().getFirst().decal().localPos()[2], 1e-4f, "oldest 6 decals must be evicted");
+		assertEquals(-49.0f, abrams.hitDecals().getLast().decal().localPos()[2], 1e-4f);
+
+		// 120mm cannon shot triggers 1st-person optic smoke veil and recoil kick.
+		world.apply(new ProjectileSpawn(
+			1, 7, "m829a4",
+			new double[] {0.0, 66.0, -7.0}, new float[] {0.0f, 0.0f, -1680.0f}, 120.0f
+		), 15_000L, FRAME_NS + 5_000_000_000L);
+		assertTrue(abrams.opticSmokeVeilSec() >= 0.70f, "main cannon fire must arm optic smoke veil");
+		assertTrue(abrams.opticRecoilKickRad() >= 0.02f, "main cannon fire must arm optic recoil kick");
+
+		// VehicleCue updates transient shake/concussion state and queues for VFX/audio consumers.
+		world.apply(new VehicleCue(7, VehicleCueKind.BARREL_BLOCK_THUD, Optional.empty(), new double[] {0, 66, -7}, 0.8f), 15_100L);
+		world.apply(new VehicleCue(7, VehicleCueKind.CONCUSSION_NON_PEN, Optional.empty(), new double[] {0, 65, 0}, 0.9f), 15_150L);
+		assertTrue(abrams.barrelThudShake() > 0.5f);
+		assertTrue(abrams.concussionAlpha() > 0.5f);
+		assertEquals(2, world.drainPendingCueEvents().size());
+		assertTrue(world.drainPendingCueEvents().isEmpty());
+
+		// Ticking decays all transient timers smoothly to zero.
+		for (int i = 0; i < 60; i++) {
+			world.tick(0.05f);
+		}
+		assertEquals(0.0f, abrams.opticSmokeVeilSec(), 1e-4f);
+		assertTrue(abrams.opticRecoilKickRad() < 1e-3f);
+		assertEquals(0.0f, abrams.barrelThudShake(), 1e-4f);
+		assertEquals(0.0f, abrams.concussionAlpha(), 1e-4f);
 	}
 }

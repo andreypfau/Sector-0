@@ -4,6 +4,40 @@ use crate::DataError;
 use crate::ammo::ShellDef;
 use crate::armor::{ArmorPlateDef, ModuleBoxDef};
 
+/// Engine drivetrain family controlling spool dynamics, exhaust VFX, and sound profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    Turbine,
+    #[default]
+    Diesel,
+}
+
+/// Vehicle nation governing crew voice packs and UI branding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NationId {
+    #[default]
+    Usa,
+    Ru,
+    De,
+}
+
+/// First-person gunner sight reticle family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReticleStyle {
+    #[default]
+    NatoAbrams,
+    NatoLeopard,
+    RuSosna,
+    RuTshsm,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Crew/player seating role inside a vehicle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +73,12 @@ pub struct OpticDef {
     pub has_nvg: bool,
     #[serde(default)]
     pub has_lrf: bool,
+    #[serde(default)]
+    pub flir_gen: u8,
+    #[serde(default)]
+    pub reticle_style: ReticleStyle,
+    #[serde(default)]
+    pub has_ir_spotlight: bool,
 }
 
 /// Forward-facing vehicle headlight emitter.
@@ -74,6 +114,8 @@ pub struct TurretDef {
     pub rcws_min_pitch_deg: f32,
     #[serde(default)]
     pub rcws_max_pitch_deg: f32,
+    #[serde(default = "default_true")]
+    pub rcws_stabilized: bool,
 }
 
 /// Geometry and texture UV rectangle for one instanced pixel track link.
@@ -140,6 +182,14 @@ pub struct WeaponMountDef {
     pub seat_control: SeatRole,
     #[serde(default)]
     pub fire_with_secondary_when_unmanned: bool,
+    #[serde(default)]
+    pub mag_capacity: u16,
+    #[serde(default)]
+    pub reserve_ammo: u16,
+    #[serde(default)]
+    pub mag_reload_s: f32,
+    #[serde(default)]
+    pub default_shell_weights: Vec<u16>,
 }
 
 /// Smoke grenade discharger bank attached to the turret.
@@ -172,6 +222,12 @@ pub struct MobilitySpec {
     pub suspension_stiffness: f32,
     pub suspension_damping: f32,
     pub hull_half_extents_u: [f32; 3],
+    #[serde(default)]
+    pub engine_kind: EngineKind,
+    #[serde(default = "default_true")]
+    pub can_neutral_steer: bool,
+    #[serde(default)]
+    pub has_ess: bool,
 }
 
 /// Complete vehicle data specification exported alongside `.geo.json`.
@@ -179,6 +235,8 @@ pub struct MobilitySpec {
 pub struct VehicleSpec {
     pub id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub nation: NationId,
     pub units_per_meter: f32,
     pub mobility: MobilitySpec,
     pub turret: TurretDef,

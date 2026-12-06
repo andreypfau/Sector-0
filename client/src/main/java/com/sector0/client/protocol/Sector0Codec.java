@@ -5,6 +5,7 @@ import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
+import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
@@ -30,7 +31,10 @@ import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.VehicleCue;
+import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleInput;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
@@ -80,6 +84,12 @@ public final class Sector0Codec {
 				w.writeBool(m.stabilizerOn());
 				w.writeU8(m.opticMode().wireTag());
 				w.writeU8Checked("optic_zoom_index", m.opticZoomIndex());
+				w.writeBool(m.repairRequested());
+				w.writeBool(m.essOn());
+				w.writeBool(m.irSpotlightOn());
+				w.writeBool(m.hunterKillerActive());
+				w.writeBool(m.commanderSlewRequested());
+				w.writeVec3f("commander_aim_world", m.commanderAimWorld());
 			}
 			case SeatAction m -> {
 				w.writeU8(0x02);
@@ -116,7 +126,13 @@ public final class Sector0Codec {
 				r.readBool("headlights_on"),
 				r.readBool("stabilizer_on"),
 				OpticMode.fromWire(r.readU8()),
-				r.readU8()
+				r.readU8(),
+				r.readBool("repair_requested"),
+				r.readBool("ess_on"),
+				r.readBool("ir_spotlight_on"),
+				r.readBool("hunter_killer_active"),
+				r.readBool("commander_slew_requested"),
+				r.readVec3f("commander_aim_world")
 			);
 			case 0x02 -> new SeatAction(
 				SeatActionKind.fromWire(r.readU8()),
@@ -241,6 +257,27 @@ public final class Sector0Codec {
 				w.writeU8(0x0E);
 				w.writeU32(m.npcId());
 			}
+			case VehicleHitDecal m -> {
+				w.writeU8(0x0F);
+				w.writeU32(m.vehicleId());
+				w.writeStr("parent_bone", m.parentBone());
+				w.writeVec3f("local_pos", m.localPos());
+				w.writeVec3f("local_normal", m.localNormal());
+				w.writeF32("caliber_mm", m.caliberMm());
+				w.writeU8(m.kind().wireTag());
+			}
+			case VehicleCue m -> {
+				w.writeU8(0x10);
+				w.writeU32(m.vehicleId());
+				w.writeU8(m.kind().wireTag());
+				if (m.kind() == VehicleCueKind.CREW_VOICE) {
+					w.writeU8(m.crewVoice().orElseThrow(
+						() -> new Sector0ProtocolException("missing crew_voice_kind")
+					).wireTag());
+				}
+				w.writeVec3d("pos", m.pos());
+				w.writeF32("intensity", m.intensity());
+			}
 		}
 		return w.finish();
 	}
@@ -325,6 +362,15 @@ public final class Sector0Codec {
 			);
 			case 0x0D -> decodeRagdollNpcBatch(r);
 			case 0x0E -> new RagdollNpcDespawn(r.readU32());
+			case 0x0F -> new VehicleHitDecal(
+				r.readU32(),
+				r.readStr("parent_bone"),
+				r.readVec3f("local_pos"),
+				r.readVec3f("local_normal"),
+				r.readF32("caliber_mm"),
+				ImpactKind.fromWire(r.readU8())
+			);
+			case 0x10 -> decodeVehicleCue(r);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -376,6 +422,15 @@ public final class Sector0Codec {
 			writer.writeF32("hp_ratio", entry.hpRatio());
 			writer.writeBool(entry.destroyed());
 		});
+		w.writeU8Checked("loaded_ammo_slot", m.loadedAmmoSlot());
+		w.writeU16Array("per_slot_ammo", m.perSlotAmmo(), Sector0Limits.MAX_AMMO_SLOTS);
+		w.writeU16Array("mg_mag_ammo", m.mgMagAmmo(), Sector0Limits.MAX_WEAPONS);
+		w.writeU16Array("mg_reserve_ammo", m.mgReserveAmmo(), Sector0Limits.MAX_WEAPONS);
+		w.writeFloatArray("mg_reload_progress", "mg_reload_progress", m.mgReloadProgress(), Sector0Limits.MAX_WEAPONS);
+		w.writeU32(m.eraDepletedMask());
+		w.writeF32("repair_progress", m.repairProgress());
+		w.writeOpt(m.lrfZeroM(), (writer, v) -> writer.writeF32("lrf_zero_m", v));
+		w.writeU64(m.destroyedDecoMask());
 	}
 
 	private static VehicleState decodeVehicleState(Reader r) throws Sector0ProtocolException {
@@ -414,7 +469,16 @@ public final class Sector0Codec {
 				reader.readStr("module_id"),
 				reader.readF32("hp_ratio"),
 				reader.readBool("destroyed")
-			))
+			)),
+			r.readU8(),
+			r.readU16Array("per_slot_ammo", Sector0Limits.MAX_AMMO_SLOTS),
+			r.readU16Array("mg_mag_ammo", Sector0Limits.MAX_WEAPONS),
+			r.readU16Array("mg_reserve_ammo", Sector0Limits.MAX_WEAPONS),
+			r.readFloatArray("mg_reload_progress", "mg_reload_progress", Sector0Limits.MAX_WEAPONS),
+			r.readU32(),
+			r.readF32("repair_progress"),
+			r.readOpt("lrf_zero_m", reader -> reader.readF32("lrf_zero_m")),
+			r.readU64()
 		);
 	}
 
@@ -441,6 +505,8 @@ public final class Sector0Codec {
 		w.writeF32("effective_armor_mm", m.effectiveArmorMm());
 		w.writeF32("penetration_mm", m.penetrationMm());
 		w.writeBool(m.targetKnockedOut());
+		w.writeOpt(m.apheBurstPoint(), (writer, pt) -> writer.writeVec3f("aphe_burst_point", pt));
+		w.writeBool(m.overpressureKill());
 	}
 
 	private static XRayHit decodeXRayHit(Reader r) throws Sector0ProtocolException {
@@ -465,8 +531,21 @@ public final class Sector0Codec {
 			)),
 			r.readF32("effective_armor_mm"),
 			r.readF32("penetration_mm"),
-			r.readBool("target_knocked_out")
+			r.readBool("target_knocked_out"),
+			r.readOpt("aphe_burst_point", reader -> reader.readVec3f("aphe_burst_point")),
+			r.readBool("overpressure_kill")
 		);
+	}
+
+	private static VehicleCue decodeVehicleCue(Reader r) throws Sector0ProtocolException {
+		int vehicleId = r.readU32();
+		VehicleCueKind kind = VehicleCueKind.fromWire(r.readU8());
+		Optional<CrewVoiceKind> voice = kind == VehicleCueKind.CREW_VOICE
+			? Optional.of(CrewVoiceKind.fromWire(r.readU8()))
+			: Optional.empty();
+		double[] pos = r.readVec3d("pos");
+		float intensity = r.readF32("intensity");
+		return new VehicleCue(vehicleId, kind, voice, pos, intensity);
 	}
 
 	private static void encodeMedicalState(Writer w, MedicalState m) throws Sector0ProtocolException {
@@ -629,6 +708,11 @@ public final class Sector0Codec {
 			out.write(scratch, 0, 4);
 		}
 
+		void writeU64(long v) {
+			scratchBuf.putLong(0, v);
+			out.write(scratch, 0, 8);
+		}
+
 		void writeF32(String field, float v) throws Sector0ProtocolException {
 			if (!Float.isFinite(v)) {
 				throw new Sector0ProtocolException("non-finite float in " + field);
@@ -691,6 +775,16 @@ public final class Sector0Codec {
 			writeU16(items.length);
 			for (float v : items) {
 				writeF32(elemField, v);
+			}
+		}
+
+		void writeU16Array(String field, int[] items, int max) throws Sector0ProtocolException {
+			if (items.length > max) {
+				throw new Sector0ProtocolException("limit exceeded for " + field + ": " + items.length + " > " + max);
+			}
+			writeU16(items.length);
+			for (int v : items) {
+				writeU16Checked(field, v);
 			}
 		}
 
@@ -765,6 +859,11 @@ public final class Sector0Codec {
 			return buf.getInt();
 		}
 
+		long readU64() throws Sector0ProtocolException {
+			require(8);
+			return buf.getLong();
+		}
+
 		float readF32(String field) throws Sector0ProtocolException {
 			require(4);
 			float v = buf.getFloat();
@@ -833,6 +932,21 @@ public final class Sector0Codec {
 			float[] out = new float[len];
 			for (int i = 0; i < len; i++) {
 				out[i] = readF32(elemField);
+			}
+			return out;
+		}
+
+		int[] readU16Array(String field, int max) throws Sector0ProtocolException {
+			int len = readU16();
+			if (len > max) {
+				throw new Sector0ProtocolException("limit exceeded for " + field + ": " + len + " > " + max);
+			}
+			if (len > buf.remaining() / 2) {
+				throw new Sector0ProtocolException("unexpected end of frame");
+			}
+			int[] out = new int[len];
+			for (int i = 0; i < len; i++) {
+				out[i] = readU16();
 			}
 			return out;
 		}

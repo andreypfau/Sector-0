@@ -1,6 +1,7 @@
 {
   "id": "m1a2_sepv3_abrams",
   "display_name": "M1A2 SEPv3 Abrams",
+  "nation": "usa",
   "units_per_meter": 16.0,
   "mobility": {
     "mass_tons": 66.8,
@@ -10,7 +11,10 @@
     "neutral_steer_deg_per_sec": 32.0,
     "suspension_stiffness": 290.0,
     "suspension_damping": 52.0,
-    "hull_half_extents_u": [28.8, 12.0, 63.0]
+    "hull_half_extents_u": [28.8, 12.0, 63.0],
+    "engine_kind": "turbine",
+    "can_neutral_steer": true,
+    "has_ess": true
   },
   "turret": {
     "yaw_bone": "turret",
@@ -455,7 +459,8 @@
       "hp": 120.0,
       "blowout_panel": true,
       "blast_door_id": "turret_blast_door",
-      "ammo_capacity": 36
+      "ammo_capacity": 36,
+      "is_ready_rack": true
     },
     {
       "id": "hull_ammo",
@@ -636,6 +641,30 @@
       "blowout_panel": false,
       "blast_door_id": null,
       "ammo_capacity": 0
+    },
+    {
+      "id": "barrel_tube",
+      "kind": "cannon_barrel",
+      "parent_bone": "barrel",
+      "center": [0.0, 32.8, -62.5],
+      "half_extents": [2.2, 2.2, 30.0],
+      "rotation_deg": [0.0, 0.0, 0.0],
+      "hp": 150.0,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "gunner_optics",
+      "kind": "optics",
+      "parent_bone": "turret_shell",
+      "center": [-12.0, 39.5, -24.0],
+      "half_extents": [3.5, 3.2, 4.0],
+      "rotation_deg": [0.0, 0.0, 0.0],
+      "hp": 80.0,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
     }
   ],
   "seats": [
@@ -680,7 +709,10 @@
       "zoom_levels": [1.0, 3.0, 10.0],
       "has_flir": true,
       "has_nvg": true,
-      "has_lrf": true
+      "has_lrf": true,
+      "flir_gen": 3,
+      "reticle_style": "nato_abrams",
+      "has_ir_spotlight": false
     },
     {
       "id": "commander_citv",
@@ -689,7 +721,10 @@
       "zoom_levels": [1.0, 3.0, 10.0],
       "has_flir": true,
       "has_nvg": true,
-      "has_lrf": true
+      "has_lrf": true,
+      "flir_gen": 3,
+      "reticle_style": "nato_abrams",
+      "has_ir_spotlight": false
     },
     {
       "id": "rcws_crows_sight",
@@ -698,7 +733,10 @@
       "zoom_levels": [1.0, 3.0, 6.0],
       "has_flir": true,
       "has_nvg": true,
-      "has_lrf": true
+      "has_lrf": true,
+      "flir_gen": 3,
+      "reticle_style": "nato_abrams",
+      "has_ir_spotlight": false
     }
   ],
   "headlights": [
@@ -736,7 +774,8 @@
       "rpm": 10.0,
       "ammo_ids": ["m829a4", "m830a1", "m908_he"],
       "seat_control": "driver_main",
-      "fire_with_secondary_when_unmanned": false
+      "fire_with_secondary_when_unmanned": false,
+      "default_shell_weights": [24, 10, 8]
     },
     {
       "id": "coax_m240",
@@ -754,7 +793,10 @@
       "rpm": 750.0,
       "ammo_ids": ["762x51_m80"],
       "seat_control": "driver_main",
-      "fire_with_secondary_when_unmanned": true
+      "fire_with_secondary_when_unmanned": true,
+      "mag_capacity": 200,
+      "reserve_ammo": 2000,
+      "mag_reload_s": 5.5
     },
     {
       "id": "crows_m2",
@@ -772,7 +814,10 @@
       "rpm": 550.0,
       "ammo_ids": ["127x99_m33"],
       "seat_control": "rcws_mg",
-      "fire_with_secondary_when_unmanned": true
+      "fire_with_secondary_when_unmanned": true,
+      "mag_capacity": 100,
+      "reserve_ammo": 400,
+      "mag_reload_s": 6.0
     }
   ],
   "shells": [

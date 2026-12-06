@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use glam::{DVec3, Mat4, Quat, Vec3};
-use sector0_data::geo::GeoModel;
+use sector0_data::geo::{DestructibleDecoCube, GeoModel, bedrock_rotation_to_quat};
 use sector0_data::vehicle::VehicleSpec;
 
 /// World-space transforms for every bone in a vehicle's posed skeleton.
@@ -186,6 +186,34 @@ impl BoneWorldTransforms {
         (self.chassis_rot.inverse() * rel).to_array()
     }
 
+    /// Converts a world-space point (meters) into `.geo.json` bone-local units (`16 u = 1 m`) for decals.
+    pub fn world_to_bone_local(&self, bone_name: &str, world_point: DVec3) -> Option<[f32; 3]> {
+        let bone_rel = self.relative_bone(bone_name)?;
+        if !bone_rel.is_finite() || bone_rel.determinant().abs() < 1e-12 {
+            return None;
+        }
+        let rel = (world_point - self.chassis_pos).as_vec3();
+        let local = bone_rel.inverse().transform_point3(rel);
+        local.is_finite().then(|| local.to_array())
+    }
+
+    /// Converts a world-space unit normal into `.geo.json` bone-local direction for decals.
+    pub fn world_normal_to_bone_local(
+        &self,
+        bone_name: &str,
+        world_normal: Vec3,
+    ) -> Option<[f32; 3]> {
+        let bone_rel = self.relative_bone(bone_name)?;
+        if !bone_rel.is_finite() || bone_rel.determinant().abs() < 1e-12 {
+            return None;
+        }
+        let local = bone_rel
+            .inverse()
+            .transform_vector3(world_normal)
+            .normalize_or_zero();
+        (local.is_finite() && local.length_squared() > 1e-6).then(|| local.to_array())
+    }
+
     pub(crate) fn relative_bone(&self, bone_name: &str) -> Option<Mat4> {
         self.relative_bones.get(bone_name).copied()
     }
@@ -263,6 +291,122 @@ pub fn trace_armor_layers(
             .then_with(|| a.plate_index.cmp(&b.plate_index))
     });
     hits
+}
+
+/// Ray intersection against a single breakable exterior decorative cube in world space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecoCubeHit {
+    pub bit: u8,
+    pub t_enter: f32,
+    pub entry_world: DVec3,
+    pub normal_world: Vec3,
+}
+
+/// Traces a world-space ray against all still-intact breakable decorative cubes on a vehicle,
+/// returning hits sorted along the ray by `t_enter` ascending.
+pub fn trace_deco_cubes(
+    deco_cubes: &[DestructibleDecoCube],
+    destroyed_mask: u64,
+    bones: &BoneWorldTransforms,
+    ray_origin: DVec3,
+    ray_dir: DVec3,
+    max_dist: f32,
+) -> Vec<DecoCubeHit> {
+    if deco_cubes.is_empty()
+        || !ray_origin.is_finite()
+        || !ray_dir.is_finite()
+        || ray_dir.length_squared() <= 1e-12
+        || !max_dist.is_finite()
+        || max_dist <= 0.0
+    {
+        return Vec::new();
+    }
+    let dir_d = ray_dir.normalize();
+    let dir_f = dir_d.as_vec3();
+    let origin_rel = (ray_origin - bones.chassis_pos()).as_vec3();
+    let mut hits = Vec::new();
+
+    for dc in deco_cubes {
+        if dc.bit >= 64 || ((destroyed_mask >> dc.bit) & 1) != 0 {
+            continue;
+        }
+        let Some(bone_rel) = bones.relative_bone(&dc.parent_bone) else {
+            continue;
+        };
+        let cube_rel = deco_cube_relative_matrix(bone_rel, dc);
+        let Some(obb) = trace_obb(
+            cube_rel,
+            dc.center,
+            dc.half_extents,
+            Quat::IDENTITY,
+            origin_rel,
+            dir_f,
+            -0.02,
+        ) else {
+            continue;
+        };
+        if obb.t_enter <= max_dist {
+            hits.push(DecoCubeHit {
+                bit: dc.bit,
+                t_enter: obb.t_enter,
+                entry_world: ray_origin + dir_d * f64::from(obb.t_enter),
+                normal_world: obb.normal_world,
+            });
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        a.t_enter
+            .partial_cmp(&b.t_enter)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.bit.cmp(&b.bit))
+    });
+    hits
+}
+
+/// Returns a bitmask of intact decorative cubes whose world center falls within `radius_m`
+/// of `blast_world` (used for localized HE/HEAT blast shedding of nearby rack bars/louvers).
+pub fn collect_blast_deco_bits(
+    deco_cubes: &[DestructibleDecoCube],
+    destroyed_mask: u64,
+    bones: &BoneWorldTransforms,
+    blast_world: DVec3,
+    radius_m: f32,
+) -> u64 {
+    if deco_cubes.is_empty() || !blast_world.is_finite() || !radius_m.is_finite() || radius_m <= 0.0
+    {
+        return 0;
+    }
+    let blast_rel = (blast_world - bones.chassis_pos()).as_vec3();
+    let r_sq = radius_m * radius_m;
+    let mut mask = 0_u64;
+    for dc in deco_cubes {
+        if dc.bit >= 64 || ((destroyed_mask >> dc.bit) & 1) != 0 {
+            continue;
+        }
+        let Some(bone_rel) = bones.relative_bone(&dc.parent_bone) else {
+            continue;
+        };
+        let cube_rel = deco_cube_relative_matrix(bone_rel, dc);
+        let center_rel = cube_rel.transform_point3(Vec3::from_array(dc.center));
+        if (center_rel - blast_rel).length_squared() <= r_sq {
+            mask |= 1_u64 << dc.bit;
+        }
+    }
+    mask
+}
+
+fn deco_cube_relative_matrix(bone_rel: Mat4, dc: &DestructibleDecoCube) -> Mat4 {
+    if dc.rotation_deg[0].abs() > 1e-4
+        || dc.rotation_deg[1].abs() > 1e-4
+        || dc.rotation_deg[2].abs() > 1e-4
+    {
+        let p = Vec3::from_array(dc.pivot);
+        let q = bedrock_rotation_to_quat(dc.rotation_deg);
+        bone_rel * Mat4::from_translation(p) * Mat4::from_quat(q) * Mat4::from_translation(-p)
+    } else {
+        bone_rel
+    }
 }
 
 pub(crate) fn trace_obb(

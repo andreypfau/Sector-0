@@ -1788,3 +1788,375 @@ fn turret_yaw_stays_rock_steady_under_driving_pitch_and_roll_jitter() {
         turret.yaw_rad
     );
 }
+
+#[test]
+fn diesel_engine_responds_without_turbine_lag_and_non_neutral_steer_blocks_pivot_in_place() {
+    let turbine_spec = load_abrams();
+    let mut diesel_spec = turbine_spec.clone();
+    diesel_spec.mobility.engine_kind = sector0_data::vehicle::EngineKind::Diesel;
+    diesel_spec.mobility.can_neutral_steer = false;
+
+    let terrain = TestTerrain::flat(64.0);
+    let mut turbine_state =
+        VehicleChassisState::new(&turbine_spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let mut diesel_state = VehicleChassisState::new(&diesel_spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+
+    // Settle both tanks on flat ground first.
+    for _ in 0..15 {
+        step_chassis(
+            &mut turbine_state,
+            &DriveInput::default(),
+            &turbine_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        step_chassis(
+            &mut diesel_state,
+            &DriveInput::default(),
+            &diesel_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+
+    // Brief 0.25s launch burst: diesel must launch with higher immediate speed than spooling turbine.
+    let fwd = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    for _ in 0..5 {
+        step_chassis(
+            &mut turbine_state,
+            &fwd,
+            &turbine_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        step_chassis(
+            &mut diesel_state,
+            &fwd,
+            &diesel_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        diesel_state.vel.z.abs() > turbine_state.vel.z.abs() + 0.05,
+        "diesel must deliver snappier off-the-line torque than spooling turbine: diesel={:.3} vs turbine={:.3}",
+        diesel_state.vel.z.abs(),
+        turbine_state.vel.z.abs()
+    );
+
+    // Zero-speed steer-only input with can_neutral_steer == false must NOT pivot in place!
+    let mut stationary_diesel =
+        VehicleChassisState::new(&diesel_spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    for _ in 0..15 {
+        step_chassis(
+            &mut stationary_diesel,
+            &DriveInput::default(),
+            &diesel_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    let steer_only = DriveInput {
+        throttle: 0.0,
+        steer: 1.0,
+        brake: false,
+    };
+    for _ in 0..20 {
+        step_chassis(
+            &mut stationary_diesel,
+            &steer_only,
+            &diesel_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        stationary_diesel.yaw_rad.abs() < 0.05,
+        "tank with can_neutral_steer=false must not pivot in place at zero speed, yaw={:.3}",
+        stationary_diesel.yaw_rad
+    );
+}
+
+#[test]
+fn unstabilized_rcws_does_not_compensate_hull_yaw_and_lrf_elevation_matches_drop() {
+    let mut spec = load_abrams();
+    spec.turret.rcws_stabilized = false;
+    let def = &spec.turret;
+
+    // 1) With rcws_stabilized == false, turning the hull yaw by +30 deg drags the RCWS azimuth with it
+    //    instead of counter-rotating to hold world azimuth instantaneously on tick 1 (traverse_mult=0.05).
+    let mut turret = TurretState::default();
+    let aim = DVec3::new(0.0, 2.0, -200.0);
+    step_rcws(
+        &mut turret,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        aim,
+        def,
+        0.05,
+        true,
+        1.0,
+    );
+    let hull_turned = Quat::from_rotation_y(30.0_f32.to_radians());
+    step_rcws(
+        &mut turret,
+        hull_turned,
+        DVec3::ZERO,
+        aim,
+        def,
+        0.05,
+        true,
+        0.05,
+    );
+    assert!(
+        turret.rcws_yaw_rad.abs() < 0.05,
+        "unstabilized RCWS must NOT instantaneously counter-stabilize hull yaw jump, got rcws_yaw={:.3}",
+        turret.rcws_yaw_rad
+    );
+
+    // 2) compute_ballistic_elevation_rad matches 0.5*asin(g*d/v^2), handles invalid inputs safely,
+    //    and gives larger elevation for slow HE than fast APFSDS at 1000 m.
+    let elev_apfsds =
+        sector0_vehicle_physics::compute_ballistic_elevation_rad(1000.0, 1680.0, 9.81);
+    let elev_he = sector0_vehicle_physics::compute_ballistic_elevation_rad(1000.0, 820.0, 9.81);
+    assert!(elev_apfsds > 0.001 && elev_apfsds < 0.005);
+    assert!(
+        elev_he > elev_apfsds * 3.5,
+        "slow HE needs much higher elevation than APFSDS: he={elev_he}, ap={elev_apfsds}"
+    );
+    assert_eq!(
+        sector0_vehicle_physics::compute_ballistic_elevation_rad(f32::NAN, 1680.0, 9.81),
+        0.0
+    );
+    assert_eq!(
+        sector0_vehicle_physics::compute_ballistic_elevation_rad(1000.0, 0.0, 9.81),
+        0.0
+    );
+    assert!(
+        sector0_vehicle_physics::compute_ballistic_elevation_rad(999_999.0, 100.0, 9.81) <= 0.25
+    );
+}
+
+#[test]
+fn rolled_sixty_deg_single_track_tank_settles_flat_onto_both_tracks() {
+    let spec = load_abrams();
+    let terrain = TestTerrain::flat(64.0);
+    // Start tank tipped 60 deg laterally (~1.05 rad) slightly above flat ground (simulating ledge tip-over).
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.9, 0.0), 0.0);
+    state.roll_rad = 60.0_f32.to_radians();
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    for _ in 0..50 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        assert!(state.pos.is_finite() && state.roll_rad.is_finite());
+    }
+    assert!(
+        state.roll_rad.abs() < 0.08,
+        "tank tipped 60 deg onto one track must settle flat onto both tracks (not ride tilted at 60 deg), final roll={:.2} deg",
+        state.roll_rad.to_degrees()
+    );
+}
+
+#[test]
+fn turret_yaw_converges_sub_pixel_precisely_for_10x_gunner_optics() {
+    let spec = load_abrams();
+    let mut turret = TurretState::default();
+    let target_yaw = 12.345_f32.to_radians();
+    let aim = DVec3::new(
+        f64::from(-target_yaw.sin()) * 500.0,
+        0.0,
+        f64::from(-target_yaw.cos()) * 500.0,
+    );
+    for _ in 0..40 {
+        step_turret(
+            &mut turret,
+            Quat::IDENTITY,
+            DVec3::ZERO,
+            aim,
+            &spec.turret,
+            0.05,
+            true,
+            1.0,
+        );
+    }
+    let err_deg = (turret.yaw_rad - target_yaw).abs().to_degrees();
+    assert!(
+        err_deg < 0.015,
+        "turret must converge within 0.015 deg (<1 px at 10x zoom), got err={err_deg:.4} deg"
+    );
+}
+
+#[test]
+fn detached_turret_collides_with_hull_obb_and_is_shoved_by_live_tank() {
+    use sector0_vehicle_physics::{
+        TurretObstacleObb, resolve_vehicle_vs_detached_turret, step_detached_turret_with_obstacles,
+    };
+
+    let terrain = TestTerrain::flat(64.0);
+    // Own hull OBB at (0, 64.75, 0) with half (1.8, 0.75, 3.9) -> hull top is y = 65.5.
+    let own_hull = TurretObstacleObb {
+        center: DVec3::new(0.0, 64.75, 0.0),
+        rot: Quat::IDENTITY,
+        half: Vec3::new(1.8, 0.75, 3.9),
+    };
+    let mut detached = sector0_vehicle_physics::DetachedTurretState {
+        pos: DVec3::new(0.0, 68.5, 0.0),
+        linear_vel: Vec3::new(0.0, -2.0, 0.0),
+        angular_vel: Vec3::ZERO,
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        resting: false,
+    };
+    for _ in 0..160 {
+        step_detached_turret_with_obstacles(&mut detached, &terrain, &[own_hull], 0.05);
+    }
+    assert!(
+        detached.pos.y >= 65.45,
+        "detached turret dropped onto hull must rest/bounce atop hull (y >= 65.45), not phase through: y={:.3}",
+        detached.pos.y
+    );
+    // Bulldozing the supporting hull away must wake the perched turret so it falls to ground (never floats in mid-air).
+    for _ in 0..80 {
+        step_detached_turret_with_obstacles(&mut detached, &terrain, &[], 0.05);
+    }
+    assert!(
+        detached.pos.y < 64.5,
+        "perched detached turret must wake and fall to ground when hull underneath is moved away, got y={:.3}",
+        detached.pos.y
+    );
+
+    // Now place the resting 20-ton turret on the flat ground and drive a 66.8-ton tank into it.
+    let mut ground_turret = sector0_vehicle_physics::DetachedTurretState {
+        pos: DVec3::new(0.0, 64.0, -5.0),
+        linear_vel: Vec3::ZERO,
+        angular_vel: Vec3::ZERO,
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        resting: true,
+    };
+    let mut veh_pos = DVec3::new(0.0, 64.0, 0.5);
+    let mut veh_vel = DVec3::new(0.0, 0.0, -10.0);
+    let mut veh_ang = Vec3::ZERO;
+    let pushed = resolve_vehicle_vs_detached_turret(
+        &mut veh_pos,
+        Quat::IDENTITY,
+        Vec3::new(1.8, 0.75, 3.9),
+        66.8,
+        &mut veh_vel,
+        &mut veh_ang,
+        &mut ground_turret,
+    );
+    assert!(
+        pushed,
+        "tank hull overlapping detached turret must collide and shove it"
+    );
+    assert!(
+        !ground_turret.resting && ground_turret.linear_vel.z < -4.0,
+        "shoved detached turret must wake and gain forward velocity, got {:?}",
+        ground_turret.linear_vel
+    );
+    assert!(
+        veh_vel.z > -9.5,
+        "66.8-ton tank colliding with 20-ton turret must experience real momentum resistance, vel_z={:.2}",
+        veh_vel.z
+    );
+}
+
+#[test]
+fn rear_engine_deck_clamp_ramps_smoothly_without_single_tick_snap() {
+    let spec = load_abrams();
+    let def = &spec.turret;
+    let min_deck_rad = def.engine_deck_min_pitch_deg.to_radians();
+    let half_arc_rad = def.engine_deck_arc_half_deg.to_radians();
+
+    for sign in [1.0_f32, -1.0_f32] {
+        // Start well outside the rear deck (yaw = +-100 deg) fully depressed at -10 deg.
+        let mut turret = TurretState {
+            yaw_rad: sign * 100.0_f32.to_radians(),
+            pitch_rad: def.min_pitch_deg.to_radians(),
+            ..Default::default()
+        };
+        // Aim straight rear (+Z) and steeply downward (-12 deg) so turret slews at full 40 deg/s
+        // across the +-135 deg engine-deck boundary.
+        let aim_rear_down = DVec3::new(
+            f64::from(-sign) * 1.0,
+            -200.0 * 12.0_f64.to_radians().tan(),
+            200.0,
+        );
+        let mut prev_pitch_deg = turret.pitch_rad.to_degrees();
+        let mut max_single_tick_jump_deg = 0.0_f32;
+        let mut checked_inside_deck = false;
+
+        for tick in 0..55 {
+            step_turret(
+                &mut turret,
+                Quat::IDENTITY,
+                DVec3::ZERO,
+                aim_rear_down,
+                def,
+                0.05,
+                true,
+                1.0,
+            );
+            let cur_pitch_deg = turret.pitch_rad.to_degrees();
+            let jump_deg = (cur_pitch_deg - prev_pitch_deg).abs();
+            max_single_tick_jump_deg = max_single_tick_jump_deg.max(jump_deg);
+            prev_pitch_deg = cur_pitch_deg;
+
+            let rear_dist =
+                (turret.yaw_rad - std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI);
+            let rear_dist = if rear_dist > std::f32::consts::PI {
+                2.0 * std::f32::consts::PI - rear_dist
+            } else {
+                rear_dist
+            };
+            if rear_dist <= half_arc_rad {
+                checked_inside_deck = true;
+                assert!(
+                    turret.pitch_rad >= min_deck_rad - 1e-4,
+                    "sign={sign} tick={tick}: barrel inside rear deck (rear_dist={:.2} deg) must never clip below +2 deg, got {:.3} deg",
+                    rear_dist.to_degrees(),
+                    cur_pitch_deg
+                );
+            }
+        }
+
+        assert!(
+            checked_inside_deck,
+            "turret should have entered the rear deck arc"
+        );
+        assert!(
+            max_single_tick_jump_deg < 2.0,
+            "sign={sign}: slewing depressed barrel across +-135 deg rear deck must ramp smoothly without >2 deg single-tick snap, max jump={max_single_tick_jump_deg:.2} deg"
+        );
+    }
+}

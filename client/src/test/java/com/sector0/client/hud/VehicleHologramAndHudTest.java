@@ -32,6 +32,7 @@ import com.sector0.client.qa.QaTelemetryCollector;
 import com.sector0.client.qa.QaTelemetryCollector.HudOverlap;
 import com.sector0.client.qa.QaTelemetryCollector.HudRect;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class VehicleHologramAndHudTest {
@@ -372,6 +373,106 @@ class VehicleHologramAndHudTest {
 		}
 	}
 
+	@Test
+	void xrayVerdictPrioritizesOverpressureAndMeshBuilderHandlesBarrelAndOptics() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleAssets abrams = assets.get("m1a2_sepv3_abrams");
+
+		// Overpressure kill verdict label must surface OVERPRESSURE prominently.
+		var opHit = new com.sector0.client.protocol.Sector0Messages.XRayHit(
+			2, "m1a2_sepv3_abrams", "m908_he",
+			com.sector0.client.protocol.Sector0Messages.ImpactKind.PENETRATION,
+			0.0f, 0.0f,
+			new float[] {0.0f, 2.35f, 0.0f},
+			List.of(new float[] {0.0f, 2.35f, 0.0f}),
+			List.of(),
+			List.of(new com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta("gunner", 0.0f, 100.0f, true)),
+			35.0f, 55.0f,
+			true,
+			Optional.empty(),
+			true
+		);
+		assertEquals("OVERPRESSURE", XRayProjection.verdictLabel(opHit, abrams.spec()));
+		assertEquals("BARREL", XRayProjection.formatModuleCalloutTag("barrel_tube"));
+		assertEquals("OPTICS", XRayProjection.formatModuleCalloutTag("gunner_optics"));
+
+		// 3D X-Ray mesh builder must build boxes for CANNON_BARREL and OPTICS alongside standard modules.
+		var rigPose = new com.sector0.client.model.VehicleRigSolver.RigPose(
+			0.0f, 0.0f, 0.0f, 0.0f, new float[7], new float[7], 0.0f, 0.0f, false
+		);
+		var bones = com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(abrams.geo(), abrams.spec(), rigPose);
+		var boxes = VehicleXRay3DMeshBuilder.buildInternalModules(abrams.spec(), bones, Map.of(), 36, 6, false);
+		assertTrue(boxes.stream().anyMatch(b -> b.kind() == com.sector0.client.model.VehicleSpec.ModuleKind.CANNON_BARREL),
+			"expected 3D hologram/X-Ray geometry for CANNON_BARREL module");
+		assertTrue(boxes.stream().anyMatch(b -> b.kind() == com.sector0.client.model.VehicleSpec.ModuleKind.OPTICS),
+			"expected 3D hologram/X-Ray geometry for OPTICS module");
+	}
+
+	@Test
+	void formatsWeaponBarFourSlotsNextBadgeMgBeltsLrfFcsAndNationReticles() {
+		// 1) Dynamic 1..4 ammo slots, per-slot counts, and [NEXT] badge logic.
+		assertEquals(3, Sector0HudRenderer.resolveWeaponSlotCount(List.of("m829a4", "m830a1", "m908_he")));
+		assertEquals(4, Sector0HudRenderer.resolveWeaponSlotCount(List.of("3bm25", "3bk17m", "of412", "br412d")));
+		assertEquals(4, Sector0HudRenderer.resolveWeaponSlotCount(List.of("a", "b", "c", "d", "e")));
+
+		int[] perSlot = {24, 10, 8, 4};
+		assertEquals(24, Sector0HudRenderer.formatPerSlotCount(perSlot, 0, 42));
+		assertEquals(8, Sector0HudRenderer.formatPerSlotCount(perSlot, 2, 42));
+		assertEquals(4, Sector0HudRenderer.formatPerSlotCount(perSlot, 3, 42));
+		assertEquals(42, Sector0HudRenderer.formatPerSlotCount(new int[0], 0, 42));
+
+		assertFalse(Sector0HudRenderer.isNextQueuedSlot(0, 0, 0));
+		assertFalse(Sector0HudRenderer.isNextQueuedSlot(0, 1, 0));
+		assertTrue(Sector0HudRenderer.isNextQueuedSlot(0, 1, 1));
+		assertFalse(Sector0HudRenderer.isNextQueuedSlot(0, 1, 2));
+
+		// 2) Coax / RCWS MG belt counter + reload progress formatting.
+		assertEquals("200/2000", Sector0HudRenderer.formatMgCounter(200, 2000, 0.0f));
+		assertEquals("100/400", Sector0HudRenderer.formatMgCounter(100, 400, 1.0f));
+		assertEquals("RLD 50%", Sector0HudRenderer.formatMgCounter(0, 1800, 0.50f));
+
+		// 3) Optics header: FLIR Gen-3 + LRF [FCS], OPTICS DMG warning, and Hunter-Killer banner.
+		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
+		var gunnerOptic = abrams.spec().findOptic("gunner_primary").orElseThrow();
+		assertEquals(com.sector0.client.model.VehicleSpec.ReticleStyle.NATO_ABRAMS,
+			Sector0HudRenderer.resolveReticleStyle(gunnerOptic));
+
+		var optics = new com.sector0.client.input.OpticsState();
+		optics.setFirstPersonOptics(true);
+		optics.cycleSensorMode(gunnerOptic); // NVG
+		optics.cycleSensorMode(gunnerOptic); // FLIR
+
+		var lrfState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			1, 50, new double[] {0, 64, 0}, new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f,
+			(byte) 0, 800f, new float[7], new float[7], 0f, 0f, 0f, 0f, new float[1],
+			Optional.of(42.0f), 1.0f, Optional.empty(),
+			com.sector0.client.protocol.Sector0Flags.FLAG_STABILIZER,
+			1, 36, 6, 8, 2, 0b1111, List.of(),
+			0, new int[] {24, 10, 8}, new int[] {0, 200, 100}, new int[] {0, 2000, 400},
+			new float[] {0f, 0f, 0f}, 0, 0.0f, Optional.of(42.0f)
+		);
+		String flirLrfHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, lrfState);
+		assertTrue(flirLrfHdr.contains("FLIR G3"), "expected FLIR G3 tag, got: " + flirLrfHdr);
+		assertTrue(flirLrfHdr.contains("42m [FCS]"), "expected LRF 42m [FCS] tag, got: " + flirLrfHdr);
+
+		var opticsDmgState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			1, 51, new double[] {0, 64, 0}, new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f,
+			(byte) 0, 800f, new float[7], new float[7], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(),
+			com.sector0.client.protocol.Sector0Flags.FLAG_OPTICS_DAMAGED,
+			0, 36, 6, 8, 2, 0b1111, List.of(),
+			0, new int[] {24, 10, 8}, new int[0], new int[0], new float[0], 0, 0.0f, Optional.empty()
+		);
+		String dmgHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, opticsDmgState);
+		assertTrue(dmgHdr.contains("OPTICS DMG"), "expected OPTICS DMG warning, got: " + dmgHdr);
+
+		optics.setFirstPersonOptics(false);
+		optics.setHunterKillerActive(true);
+		String hkHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, lrfState);
+		assertTrue(hkHdr.contains("CITV HUNTER-KILLER"), "expected CITV HUNTER-KILLER banner, got: " + hkHdr);
+		assertTrue(hkHdr.contains("SLEW"), "expected SLEW hint, got: " + hkHdr);
+	}
+
 	private static void assertNoOverlapsAndInScreen(String label, HudLayout layout, int w, int h) {
 		List<HudRect> rects = layout.activeRects();
 		List<HudOverlap> overlaps = QaTelemetryCollector.findOverlaps(rects);
@@ -413,6 +514,66 @@ class VehicleHologramAndHudTest {
 		}
 		assertTrue(count > 0, "Expected projected quads for group `" + groupId + "`");
 		return new float[] {sx / count, sy / count};
+	}
+
+	@Test
+	void warThunderPenetrationPreviewAndGeoDecoCountMatchServerBallistics() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets abrams = registry.get("m1a2_sepv3_abrams");
+		assertEquals(61, abrams.geo().decoCubes().size(),
+			"Java GeoModelLoader must classify exact same 61 breakable deco cubes as Rust sector0_data");
+
+		var m830a1 = abrams.spec().findShell("m830a1").orElseThrow();
+		var m908he = abrams.spec().findShell("m908_he").orElseThrow();
+		var intactTarget = ArmorPenetrationPreview.TargetSnapshot.fromPose(
+			abrams.spec(), abrams.geo(),
+			new double[] {0.0, 0.0, 0.0}, new org.joml.Quaternionf(),
+			0.0f, 0.0f, 0.0f, 0.0f, false, 0
+		);
+
+		// 1) M830A1 on front cheek (962 mm CE) -> RED; on turret side (319 mm CE) -> GREEN!
+		var heatFront = ArmorPenetrationPreview.evaluateAimRay(
+			-1.04, 2.11, -10.0, 0.0f, 0.0f, 1.0f, 100.0, m830a1, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.RED, heatFront.verdict());
+
+		var heatSide = ArmorPenetrationPreview.evaluateAimRay(
+			-10.0, 2.0, -0.1, 1.0f, 0.0f, 0.0f, 100.0, m830a1, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.GREEN, heatSide.verdict());
+
+		// 2) M830A1 on intact front ERA skirt -> RED; once that ERA bit is depleted -> GREEN!
+		var heatEraIntact = ArmorPenetrationPreview.evaluateAimRay(
+			-10.0, 0.98, -1.5, 1.0f, 0.0f, 0.0f, 100.0, m830a1, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.RED, heatEraIntact.verdict());
+
+		var depletedTarget = ArmorPenetrationPreview.TargetSnapshot.fromPose(
+			abrams.spec(), abrams.geo(),
+			new double[] {0.0, 0.0, 0.0}, new org.joml.Quaternionf(),
+			0.0f, 0.0f, 0.0f, 0.0f, false, 0b111111
+		);
+		var heatEraDepleted = ArmorPenetrationPreview.evaluateAimRay(
+			-10.0, 0.98, -1.5, 1.0f, 0.0f, 0.0f, 100.0, m830a1, List.of(depletedTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.GREEN, heatEraDepleted.verdict());
+
+		// 3) M908 HE on mid front cheek -> RED; on gunner optics atop 45 mm roof -> GREEN!
+		var heFront = ArmorPenetrationPreview.evaluateAimRay(
+			-1.04, 2.11, -10.0, 0.0f, 0.0f, 1.0f, 100.0, m908he, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.RED, heFront.verdict());
+
+		var heOptics = ArmorPenetrationPreview.evaluateAimRay(
+			0.75, 2.47, -10.0, 0.0f, 0.0f, 1.0f, 100.0, m908he, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.GREEN, heOptics.verdict());
+
+		// 4) Miss into open sky -> NONE!
+		var miss = ArmorPenetrationPreview.evaluateAimRay(
+			0.0, 15.0, -10.0, 0.0f, 0.0f, 1.0f, 100.0, m830a1, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.NONE, miss.verdict());
 	}
 
 	private static int firstGroupFill(List<ProjectedQuad> quads, String groupId) {

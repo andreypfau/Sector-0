@@ -937,3 +937,292 @@ fn front_upper_glacis_ricochets_apfsds_and_unextinguished_fire_cooks_off_hull_am
     );
     assert_eq!(track_ricochet_dmg.surviving_crew_count(), 4);
 }
+
+#[test]
+fn three_crew_autoloader_has_no_loader_reload_penalty_and_ready_rack_drains_first() {
+    let (_geo, mut spec) = load_abrams();
+    // Simulate a 3-crew autoloader tank (e.g. T-90M): remove Loader crew module, mark hull_ammo as ready-rack carousel.
+    spec.modules
+        .retain(|m| m.kind != sector0_data::armor::ModuleKind::Loader);
+    for m in &mut spec.modules {
+        if m.id == "bustle_ammo" {
+            m.is_ready_rack = false;
+        }
+        if m.id == "hull_ammo" {
+            m.is_ready_rack = true;
+        }
+    }
+
+    let mut dmg = VehicleDamageState::new(&spec);
+    let fp = dmg.firepower_factors();
+    assert_eq!(
+        fp.reload_time_mult, 1.0,
+        "3-crew autoloader without Loader module must not receive 2x dead-loader reload penalty"
+    );
+
+    let initial_hull = dmg.hull_ammo_count;
+    let initial_bustle = dmg.bustle_ammo_count;
+    assert!(dmg.consume_main_ammo());
+    assert_eq!(
+        dmg.hull_ammo_count,
+        initial_hull - 1,
+        "ready-rack carousel (hull_ammo) must drain before reserve bustle_ammo"
+    );
+    assert_eq!(dmg.bustle_ammo_count, initial_bustle);
+}
+
+#[test]
+fn aphe_detonates_spherically_inside_compartment_and_sets_xray_burst_point() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let mut aphe = spec.find_shell("m829a4").unwrap().clone();
+    aphe.id = "br412d_aphe".into();
+    aphe.kind = sector0_data::ammo::ShellKind::Aphe;
+    aphe.caliber_mm = 100.0;
+    aphe.muzzle_velocity_mps = 887.0;
+    aphe.pen_0deg_mm = 260.0;
+    aphe.pen_60deg_mm = 105.0;
+    aphe.explosive_mass_kg = 0.16;
+
+    let mut dmg = VehicleDamageState::new(&spec);
+    // Flanking 100mm APHE shot into Abrams 80mm hull side next to driver/crew (y=0.90m, z=-1.5m).
+    let hit = resolve_vehicle_hit(
+        &spec,
+        &mut dmg,
+        &bones,
+        &aphe,
+        DVec3::new(-3.2, 0.90, -1.5),
+        DVec3::new(1.0, 0.0, 0.0),
+        aphe.muzzle_velocity_mps,
+        601,
+    )
+    .expect("flanking APHE shot into hull side should hit");
+
+    assert_eq!(hit.kind, ImpactKind::Penetration);
+    assert!(
+        hit.xray.aphe_burst_point.is_some(),
+        "penetrating APHE must populate xray.aphe_burst_point"
+    );
+    assert!(
+        hit.xray.spall_rays.len() >= 12,
+        "APHE 360-deg spherical burst must generate dense internal frag rays, got {}",
+        hit.xray.spall_rays.len()
+    );
+    assert!(
+        dmg.surviving_crew_count() < 4,
+        "APHE spherical burst inside turret must injure/knock out crew"
+    );
+}
+
+#[test]
+fn heavy_he_on_thin_roof_triggers_overpressure_crew_knockout() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let he = spec.find_shell("m908_he").unwrap();
+    let mut dmg = VehicleDamageState::new(&spec);
+
+    // Shoot straight down onto turret roof above crew compartment (thin ~38mm roof, unobstructed to crew).
+    let hit = resolve_vehicle_hit(
+        &spec,
+        &mut dmg,
+        &bones,
+        he,
+        DVec3::new(0.0, 5.0, -0.35),
+        DVec3::new(0.0, -1.0, 0.0),
+        he.muzzle_velocity_mps,
+        602,
+    )
+    .expect("top-down HE shot on turret roof should hit");
+
+    assert!(
+        hit.overpressure_kill,
+        "heavy HE (>=1.5 kg TNT) on thin crew roof must trigger overpressure_kill"
+    );
+    assert!(hit.xray.overpressure_kill);
+    assert!(dmg.knocked_out, "overpressure must knock out crew/vehicle");
+    assert_eq!(dmg.surviving_crew_count(), 0);
+}
+
+#[test]
+fn cannon_barrel_destruction_sets_ruptured_flag_and_era_hit_sets_depleted_mask() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+    let heat = spec.find_shell("m830a1").unwrap();
+
+    // 1) Direct cannon shot hitting exposed barrel_tube (y=2.05m, z=-3.8m) ruptures barrel.
+    let mut barrel_dmg = VehicleDamageState::new(&spec);
+    let barrel_hit = resolve_vehicle_hit(
+        &spec,
+        &mut barrel_dmg,
+        &bones,
+        apfsds,
+        DVec3::new(-2.0, 2.05, -3.8),
+        DVec3::new(1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        603,
+    )
+    .expect("shot into exposed cannon barrel_tube must hit");
+    assert!(barrel_hit.barrel_damaged_now);
+    assert!(barrel_dmg.firepower_factors().barrel_ruptured);
+    assert_ne!(
+        barrel_dmg.state_flags() & sector0_protocol::messages::FLAG_BARREL_RUPTURED,
+        0
+    );
+
+    // Field repair restores ruptured barrel to operational >= 65% HP and clears FLAG_BARREL_RUPTURED.
+    let repaired = barrel_dmg.repair_damaged_modules();
+    assert!(repaired >= 1);
+    assert!(!barrel_dmg.firepower_factors().barrel_ruptured);
+    assert_eq!(
+        barrel_dmg.state_flags() & sector0_protocol::messages::FLAG_BARREL_RUPTURED,
+        0
+    );
+
+    // 2) Shooting an ERA skirt sets its bit in era_depleted_mask and returns era_detonated_pos.
+    let mut era_dmg = VehicleDamageState::new(&spec);
+    assert_eq!(era_dmg.era_depleted_mask(&spec), 0);
+    let era_hit = resolve_vehicle_hit(
+        &spec,
+        &mut era_dmg,
+        &bones,
+        heat,
+        DVec3::new(3.0, 0.875, 0.75),
+        DVec3::new(-1.0, 0.0, 0.0),
+        heat.muzzle_velocity_mps,
+        604,
+    )
+    .expect("side HEAT shot should hit ERA skirt");
+    assert!(era_hit.era_detonated_pos.is_some());
+    assert_ne!(era_dmg.era_depleted_mask(&spec), 0);
+    assert!(!era_hit.hit_plate_bone.is_empty());
+}
+
+#[test]
+fn realistic_m830a1_heat_and_m908_he_behavior_against_abrams_and_deco_tracing() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let heat = spec.find_shell("m830a1").unwrap();
+    let he = spec.find_shell("m908_he").unwrap();
+
+    // 1) M830A1 HEAT-MP-T (480 mm CE) realistically CANNOT pen Abrams front composite cheek (962 mm CE).
+    let mut dmg_front = VehicleDamageState::new(&spec);
+    let cheek_hit = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_front,
+        &bones,
+        heat,
+        DVec3::new(-1.04, 2.11, -5.0),
+        DVec3::new(0.0, 0.0, 1.0),
+        heat.muzzle_velocity_mps,
+        701,
+    )
+    .expect("front cheek shot must hit");
+    assert_eq!(cheek_hit.kind, ImpactKind::NonPenetration);
+
+    // 2) M830A1 cleanly penetrates Abrams turret side (319 mm CE < 480 mm CE).
+    let mut dmg_side = VehicleDamageState::new(&spec);
+    let side_hit = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_side,
+        &bones,
+        heat,
+        DVec3::new(-4.0, 2.0, -0.1),
+        DVec3::new(1.0, 0.0, 0.0),
+        heat.muzzle_velocity_mps,
+        702,
+    )
+    .expect("turret side shot must hit");
+    assert_eq!(
+        side_hit.kind,
+        ImpactKind::Penetration,
+        "M830A1 (480mm CE) must penetrate Abrams turret side (319mm CE)"
+    );
+
+    // 3) M830A1 vs front ERA skirt: shot 1 strips ERA (non-pen), shot 2 penetrates depleted skirt + 80 mm hull side!
+    let mut dmg_era = VehicleDamageState::new(&spec);
+    let s1 = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_era,
+        &bones,
+        heat,
+        DVec3::new(-4.0, 0.98, -1.5),
+        DVec3::new(1.0, 0.0, 0.0),
+        heat.muzzle_velocity_mps,
+        703,
+    )
+    .unwrap();
+    assert_eq!(s1.kind, ImpactKind::NonPenetration);
+    assert!(s1.era_detonated_pos.is_some());
+    let s2 = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_era,
+        &bones,
+        heat,
+        DVec3::new(-4.0, 0.98, -1.5),
+        DVec3::new(1.0, 0.0, 0.0),
+        heat.muzzle_velocity_mps,
+        704,
+    )
+    .unwrap();
+    assert_eq!(
+        s2.kind,
+        ImpactKind::Penetration,
+        "second M830A1 through depleted ERA skirt must cleanly penetrate"
+    );
+
+    // 4) M908 HE (75 mm / 3.4 kg TNT) mid front cheek fails without fake overpressure (blocked by 520 mm cheek).
+    let mut dmg_he_cheek = VehicleDamageState::new(&spec);
+    let he_cheek = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_he_cheek,
+        &bones,
+        he,
+        DVec3::new(-1.04, 2.11, -5.0),
+        DVec3::new(0.0, 0.0, 1.0),
+        he.muzzle_velocity_mps,
+        705,
+    )
+    .unwrap();
+    assert_eq!(he_cheek.kind, ImpactKind::NonPenetration);
+    assert!(!he_cheek.overpressure_kill);
+
+    // 5) M908 HE hitting exposed gunner_optics directly atop the 45 mm turret roof triggers realistic overpressure!
+    let mut dmg_he_opt = VehicleDamageState::new(&spec);
+    let he_opt = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_he_opt,
+        &bones,
+        he,
+        DVec3::new(0.75, 2.47, -5.0),
+        DVec3::new(0.0, 0.0, 1.0),
+        he.muzzle_velocity_mps,
+        706,
+    )
+    .expect("shot into gunner_optics atop turret roof should hit");
+    assert!(
+        he_opt.overpressure_kill && dmg_he_opt.knocked_out,
+        "3.4 kg M908 HE detonating on gunner_optics directly over 45 mm roof must overpressure crew"
+    );
+
+    // 6) Abrams collects 61 breakable decorative cubes (<= 64) and tracing a bustle bar hits only local cube(s).
+    let deco = geo.collect_destructible_deco_cubes();
+    assert_eq!(
+        deco.len(),
+        61,
+        "Abrams should expose 61 deterministic deco bits"
+    );
+    let deco_hits = sector0_ballistics::trace_deco_cubes(
+        &deco,
+        0,
+        &bones,
+        DVec3::new(0.0, 2.15, 5.5),
+        DVec3::new(0.0, 0.0, -1.0),
+        5.0,
+    );
+    assert!(
+        !deco_hits.is_empty() && deco_hits.len() <= 4,
+        "single rear bustle shot should break only 1..4 rack bars along the ray, got {}",
+        deco_hits.len()
+    );
+}

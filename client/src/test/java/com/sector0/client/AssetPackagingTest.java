@@ -34,5 +34,12 @@ class AssetPackagingTest {
 		assertEquals(-10.5f, abrams.findOptic("rcws_crows_sight").orElseThrow().pos()[2], 1e-4f);
 		assertTrue(abrams.findModule("left_track").isPresent());
 		assertTrue(abrams.findModule("right_track").isPresent());
+		assertTrue(abrams.findModule("barrel_tube").isPresent());
+		assertTrue(abrams.findModule("gunner_optics").isPresent());
+		assertEquals(VehicleSpec.NationId.USA, abrams.nation());
+		assertEquals(VehicleSpec.EngineKind.TURBINE, abrams.mobility().engineKind());
+		assertTrue(abrams.mobility().hasEss());
+		assertEquals(200, abrams.findWeapon("coax_m240").orElseThrow().magCapacity());
+		assertEquals(3, abrams.findOptic("gunner_primary").orElseThrow().flirGen());
 	}
 }

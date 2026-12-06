@@ -65,7 +65,8 @@ class ClientWorldStateTest {
 			Optional.of(950.0f),
 			0.5f,
 			Optional.empty(),
-			0, 0, 34, 6, 8, 2, 0b1111, List.of()
+			0, 0, 34, 6, 8, 2, 0b1111, List.of(),
+			0, new int[0], new int[0], new int[0], new float[0], 0, 0f, Optional.empty()
 		);
 	}
 
@@ -102,6 +103,8 @@ class ClientWorldStateTest {
 			List.of(),
 			500f,
 			680f,
+			false,
+			Optional.empty(),
 			false
 		);
 	}

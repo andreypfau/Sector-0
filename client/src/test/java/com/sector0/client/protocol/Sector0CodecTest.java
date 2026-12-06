@@ -11,6 +11,7 @@ import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
+import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
@@ -36,7 +37,10 @@ import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.VehicleCue;
+import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleInput;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
@@ -68,7 +72,13 @@ class Sector0CodecTest {
 			true,
 			true,
 			OpticMode.FLIR,
-			2
+			2,
+			false,
+			true,
+			false,
+			true,
+			true,
+			new float[] {240.0f, 66.5f, -180.25f}
 		);
 	}
 
@@ -100,8 +110,12 @@ class Sector0CodecTest {
 			lrfDistanceM,
 			0.75f,
 			crewSwapTimerS,
-			Sector0Flags.FLAG_HEADLIGHTS | Sector0Flags.FLAG_STABILIZER | Sector0Flags.FLAG_BLOWOUT_VENTING,
-			0,
+			Sector0Flags.FLAG_HEADLIGHTS
+				| Sector0Flags.FLAG_STABILIZER
+				| Sector0Flags.FLAG_BLOWOUT_VENTING
+				| Sector0Flags.FLAG_ESS_ACTIVE
+				| Sector0Flags.FLAG_HUNTER_KILLER,
+			1,
 			34,
 			6,
 			8,
@@ -110,7 +124,15 @@ class Sector0CodecTest {
 			List.of(
 				new ModuleStatusEntry("engine", 0.92f, false),
 				new ModuleStatusEntry("bustle_ammo", 0.0f, true)
-			)
+			),
+			0,
+			new int[] {24, 10, 8},
+			new int[] {0, 185, 92},
+			new int[] {0, 1800, 300},
+			new float[] {0.0f, 0.0f, 0.45f},
+			0b0010_0101,
+			0.35f,
+			lrfDistanceM
 		);
 	}
 
@@ -138,6 +160,8 @@ class Sector0CodecTest {
 			),
 			520.0f,
 			680.0f,
+			false,
+			Optional.of(new float[] {1.5f, 25.5f, -8.0f}),
 			false
 		);
 	}
@@ -176,11 +200,19 @@ class Sector0CodecTest {
 		assertEquals(64, Sector0Limits.MAX_MODULE_DELTAS);
 		assertEquals(2048, Sector0Limits.MAX_DECAL_BATCH);
 		assertEquals(32, Sector0Limits.MAX_RAGDOLL_NPCS);
+		assertEquals(8, Sector0Limits.MAX_AMMO_SLOTS);
+		assertEquals(8, Sector0Limits.MAX_WEAPONS);
 		assertEquals(16, Sector0Codec.MAX_SEAT_OCCUPANTS);
 		assertEquals(32, Sector0Codec.MAX_RAGDOLL_NPCS);
 
 		assertEquals(1 << 0, Sector0Flags.FLAG_HEADLIGHTS);
 		assertEquals(1 << 9, Sector0Flags.FLAG_TURRET_RING_DISABLED);
+		assertEquals(1 << 10, Sector0Flags.FLAG_ESS_ACTIVE);
+		assertEquals(1 << 11, Sector0Flags.FLAG_REPAIRING);
+		assertEquals(1 << 12, Sector0Flags.FLAG_BARREL_RUPTURED);
+		assertEquals(1 << 13, Sector0Flags.FLAG_OPTICS_DAMAGED);
+		assertEquals(1 << 14, Sector0Flags.FLAG_IR_SPOTLIGHT);
+		assertEquals(1 << 15, Sector0Flags.FLAG_HUNTER_KILLER);
 		assertEquals(1 << 0, Sector0Flags.CREW_DRIVER);
 		assertEquals(1 << 1, Sector0Flags.CREW_GUNNER);
 		assertEquals(1 << 2, Sector0Flags.CREW_LOADER);
@@ -227,7 +259,16 @@ class Sector0CodecTest {
 			200,
 			250,
 			0x0F,
-			List.of()
+			List.of(),
+			255,
+			new int[] {65535},
+			new int[] {65535},
+			new int[] {65535},
+			new float[] {1.0f},
+			0xFFFF_FFFF,
+			1.0f,
+			Optional.empty(),
+			0x8000_00A5_0010_0003L
 		);
 
 		List<ServerMessage> serverCases = List.of(
@@ -328,7 +369,29 @@ class Sector0CodecTest {
 				)
 			)),
 			new RagdollNpcBatch(List.of()),
-			new RagdollNpcDespawn(42)
+			new RagdollNpcDespawn(42),
+			new VehicleHitDecal(
+				9,
+				"turret",
+				new float[] {0.45f, 1.85f, -1.2f},
+				new float[] {0.0f, 0.25f, -0.968f},
+				120.0f,
+				ImpactKind.PENETRATION
+			),
+			new VehicleCue(
+				7,
+				VehicleCueKind.ERA_DETONATE,
+				Optional.empty(),
+				new double[] {12.5, 65.0, -32.25},
+				1.0f
+			),
+			new VehicleCue(
+				7,
+				VehicleCueKind.CREW_VOICE,
+				Optional.of(CrewVoiceKind.RANGE_MEASURED),
+				new double[] {12.5, 65.0, -32.25},
+				0.85f
+			)
 		);
 
 		for (ServerMessage msg : serverCases) {
@@ -416,6 +479,58 @@ class Sector0CodecTest {
 		expectedNpc.putFloat(-8.0f);
 		expectedNpc.putShort((short) 0x0012);
 		assertArrayEquals(expectedNpc.array(), npcBatch);
+
+		// VehicleHitDecal (0x0F) golden bytes matching Rust
+		byte[] decalBytes = Sector0Codec.encodeServer(new VehicleHitDecal(
+			9, "tu", new float[] {1.0f, 2.0f, -3.0f}, new float[] {0.0f, 0.0f, -1.0f}, 120.0f, ImpactKind.RICOCHET
+		));
+		ByteBuffer expectedDecal = ByteBuffer.allocate(3 + 4 + 4 + 28 + 1).order(ByteOrder.BIG_ENDIAN);
+		expectedDecal.putShort((short) 1);
+		expectedDecal.put((byte) 0x0F);
+		expectedDecal.putInt(9);
+		expectedDecal.putShort((short) 2);
+		expectedDecal.put((byte) 't');
+		expectedDecal.put((byte) 'u');
+		expectedDecal.putFloat(1.0f);
+		expectedDecal.putFloat(2.0f);
+		expectedDecal.putFloat(-3.0f);
+		expectedDecal.putFloat(0.0f);
+		expectedDecal.putFloat(0.0f);
+		expectedDecal.putFloat(-1.0f);
+		expectedDecal.putFloat(120.0f);
+		expectedDecal.put((byte) 1);
+		assertArrayEquals(expectedDecal.array(), decalBytes);
+
+		// VehicleCue (0x10) EraDetonate golden bytes matching Rust
+		byte[] cueEra = Sector0Codec.encodeServer(new VehicleCue(
+			7, VehicleCueKind.ERA_DETONATE, Optional.empty(), new double[] {1.0, -2.0, 0.5}, 0.75f
+		));
+		ByteBuffer expectedEra = ByteBuffer.allocate(3 + 4 + 1 + 24 + 4).order(ByteOrder.BIG_ENDIAN);
+		expectedEra.putShort((short) 1);
+		expectedEra.put((byte) 0x10);
+		expectedEra.putInt(7);
+		expectedEra.put((byte) 1);
+		expectedEra.putDouble(1.0);
+		expectedEra.putDouble(-2.0);
+		expectedEra.putDouble(0.5);
+		expectedEra.putFloat(0.75f);
+		assertArrayEquals(expectedEra.array(), cueEra);
+
+		// VehicleCue (0x10) CrewVoice(RANGE_MEASURED) golden bytes matching Rust
+		byte[] cueVoice = Sector0Codec.encodeServer(new VehicleCue(
+			7, VehicleCueKind.CREW_VOICE, Optional.of(CrewVoiceKind.RANGE_MEASURED), new double[] {1.0, -2.0, 0.5}, 1.0f
+		));
+		ByteBuffer expectedVoice = ByteBuffer.allocate(3 + 4 + 2 + 24 + 4).order(ByteOrder.BIG_ENDIAN);
+		expectedVoice.putShort((short) 1);
+		expectedVoice.put((byte) 0x10);
+		expectedVoice.putInt(7);
+		expectedVoice.put((byte) 5);
+		expectedVoice.put((byte) 8);
+		expectedVoice.putDouble(1.0);
+		expectedVoice.putDouble(-2.0);
+		expectedVoice.putDouble(0.5);
+		expectedVoice.putFloat(1.0f);
+		assertArrayEquals(expectedVoice.array(), cueVoice);
 	}
 
 	@Test
@@ -467,9 +582,9 @@ class Sector0CodecTest {
 		badBool[19] = 0x02;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(badBool));
 
-		// Invalid OpticMode enum tag (99) at second-to-last byte
+		// Invalid OpticMode enum tag (99) at fixed offset 37
 		byte[] badEnum = Sector0Codec.encodeClient(sampleVehicleInput());
-		badEnum[badEnum.length - 2] = 99;
+		badEnum[37] = 99;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(badEnum));
 
 		// Invalid Optional tag (0x05) on CorpseRagdoll.destroyedZone
@@ -489,7 +604,8 @@ class Sector0CodecTest {
 		for (float bad : new float[] {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}) {
 			VehicleInput badInput = new VehicleInput(
 				1, 1, 0f, 0f, false, new float[] {0f, bad, 0f},
-				false, false, 0, false, false, OpticMode.NORMAL, 0
+				false, false, 0, false, false, OpticMode.NORMAL, 0,
+				false, false, false, false, false, new float[3]
 			);
 			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(badInput));
 		}
@@ -535,16 +651,16 @@ class Sector0CodecTest {
 		}
 		XRayHit badXRay = new XRayHit(
 			1, "a", "b", ImpactKind.PENETRATION, 0f, 0f, new float[3],
-			List.of(), overSpall, List.of(), 10f, 20f, false
+			List.of(), overSpall, List.of(), 10f, 20f, false, Optional.empty(), false
 		);
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(badXRay));
 
 		// Craft raw XRayHit wire bytes with spall_rays count = MAX_SPALL_RAYS + 1
 		byte[] baseXRay = Sector0Codec.encodeServer(new XRayHit(
 			1, "a", "b", ImpactKind.PENETRATION, 0f, 0f, new float[3],
-			List.of(), List.of(), List.of(), 10f, 20f, false
+			List.of(), List.of(), List.of(), 10f, 20f, false, Optional.empty(), false
 		));
-		int spallCountOffset = baseXRay.length - 13;
+		int spallCountOffset = baseXRay.length - 15;
 		int overSpallCount = Sector0Limits.MAX_SPALL_RAYS + 1;
 		baseXRay[spallCountOffset] = (byte) ((overSpallCount >>> 8) & 0xFF);
 		baseXRay[spallCountOffset + 1] = (byte) (overSpallCount & 0xFF);
@@ -560,7 +676,8 @@ class Sector0CodecTest {
 		assertThrows(
 			Sector0ProtocolException.class,
 			() -> Sector0Codec.encodeClient(new VehicleInput(
-				1, 1, 0f, 0f, false, new float[3], false, false, 256, false, false, OpticMode.NORMAL, 0
+				1, 1, 0f, 0f, false, new float[3], false, false, 256, false, false, OpticMode.NORMAL, 0,
+				false, false, false, false, false, new float[3]
 			))
 		);
 		assertThrows(
@@ -569,7 +686,8 @@ class Sector0CodecTest {
 				1, 1, new double[3], new float[3],
 				0f, 0f, 0f, 0f, 0f, 0f, 0f, (byte) 0, 0f,
 				new float[0], new float[0], 0f, 0f, 0f, 0f, new float[0],
-				Optional.empty(), 0f, Optional.empty(), 0x1_0000, 0, 0, 0, 0, 0, 0, List.of()
+				Optional.empty(), 0f, Optional.empty(), 0x1_0000, 0, 0, 0, 0, 0, 0, List.of(),
+				0, new int[0], new int[0], new int[0], new float[0], 0, 0f, Optional.empty()
 			))
 		);
 
@@ -587,7 +705,18 @@ class Sector0CodecTest {
 				0f, 0f, 0f, 0f, 0f, 0f, 0f, (byte) 0, 0f,
 				new float[Sector0Limits.MAX_WHEELS_PER_SIDE + 1],
 				new float[0], 0f, 0f, 0f, 0f, new float[0],
-				Optional.empty(), 0f, Optional.empty(), 0, 0, 0, 0, 0, 0, 0, List.of()
+				Optional.empty(), 0f, Optional.empty(), 0, 0, 0, 0, 0, 0, 0, List.of(),
+				0, new int[0], new int[0], new int[0], new float[0], 0, 0f, Optional.empty()
+			))
+		);
+		assertThrows(
+			Sector0ProtocolException.class,
+			() -> Sector0Codec.encodeServer(new VehicleState(
+				1, 1, new double[3], new float[3],
+				0f, 0f, 0f, 0f, 0f, 0f, 0f, (byte) 0, 0f,
+				new float[0], new float[0], 0f, 0f, 0f, 0f, new float[0],
+				Optional.empty(), 0f, Optional.empty(), 0, 0, 0, 0, 0, 0, 0, List.of(),
+				0, new int[Sector0Limits.MAX_AMMO_SLOTS + 1], new int[0], new int[0], new float[0], 0, 0f, Optional.empty()
 			))
 		);
 
@@ -651,6 +780,28 @@ class Sector0CodecTest {
 			byte[] prefix = Arrays.copyOf(despawnBytes, len);
 			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
 		}
+
+		// VehicleHitDecal (0x0F) & VehicleCue (0x10) validation
+		byte[] decalBytes = Sector0Codec.encodeServer(new VehicleHitDecal(
+			1, "hull", new float[] {0.1f, 0.2f, 0.3f}, new float[] {0f, 1f, 0f}, 120f, ImpactKind.PENETRATION
+		));
+		for (int len = 0; len < decalBytes.length; len++) {
+			byte[] prefix = Arrays.copyOf(decalBytes, len);
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
+		}
+		byte[] cueBytes = Sector0Codec.encodeServer(new VehicleCue(
+			1, VehicleCueKind.CREW_VOICE, Optional.of(CrewVoiceKind.REPAIR_DONE), new double[] {1, 2, 3}, 1.0f
+		));
+		for (int len = 0; len < cueBytes.length; len++) {
+			byte[] prefix = Arrays.copyOf(cueBytes, len);
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
+		}
+		byte[] badCueTag = cueBytes.clone();
+		badCueTag[7] = 6;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badCueTag));
+		byte[] badVoiceTag = cueBytes.clone();
+		badVoiceTag[8] = 11;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badVoiceTag));
 	}
 
 	@Test

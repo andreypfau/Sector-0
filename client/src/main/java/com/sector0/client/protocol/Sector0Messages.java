@@ -207,6 +207,59 @@ public final class Sector0Messages {
 		}
 	}
 
+	public enum CrewVoiceKind implements WireTagged {
+		PENETRATION(0),
+		RICOCHET(1),
+		NON_PEN(2),
+		TARGET_DESTROYED(3),
+		LOADED(4),
+		TRACK_BROKEN(5),
+		FIRE_ALERT(6),
+		BARREL_DAMAGED(7),
+		RANGE_MEASURED(8),
+		REPAIR_STARTED(9),
+		REPAIR_DONE(10);
+
+		private final int wireTag;
+
+		CrewVoiceKind(int wireTag) {
+			this.wireTag = wireTag;
+		}
+
+		@Override
+		public int wireTag() {
+			return wireTag;
+		}
+
+		public static CrewVoiceKind fromWire(int raw) throws Sector0ProtocolException {
+			return fromWireTag(values(), raw, "crew_voice_kind");
+		}
+	}
+
+	public enum VehicleCueKind implements WireTagged {
+		BARREL_BLOCK_THUD(0),
+		ERA_DETONATE(1),
+		TRACK_SNAP(2),
+		CONCUSSION_NON_PEN(3),
+		COOKOFF_POP(4),
+		CREW_VOICE(5);
+
+		private final int wireTag;
+
+		VehicleCueKind(int wireTag) {
+			this.wireTag = wireTag;
+		}
+
+		@Override
+		public int wireTag() {
+			return wireTag;
+		}
+
+		public static VehicleCueKind fromWire(int raw) throws Sector0ProtocolException {
+			return fromWireTag(values(), raw, "vehicle_cue_kind");
+		}
+	}
+
 	private static float[] copyVec3(float[] vec, String name) {
 		Objects.requireNonNull(vec, name);
 		if (vec.length != 3) {
@@ -279,11 +332,18 @@ public final class Sector0Messages {
 		boolean headlightsOn,
 		boolean stabilizerOn,
 		OpticMode opticMode,
-		int opticZoomIndex
+		int opticZoomIndex,
+		boolean repairRequested,
+		boolean essOn,
+		boolean irSpotlightOn,
+		boolean hunterKillerActive,
+		boolean commanderSlewRequested,
+		float[] commanderAimWorld
 	) implements ClientMessage {
 		public VehicleInput {
 			aimWorld = copyVec3(aimWorld, "aimWorld");
 			Objects.requireNonNull(opticMode, "opticMode");
+			commanderAimWorld = copyVec3(commanderAimWorld, "commanderAimWorld");
 		}
 
 		@Override
@@ -301,7 +361,13 @@ public final class Sector0Messages {
 				&& headlightsOn == other.headlightsOn
 				&& stabilizerOn == other.stabilizerOn
 				&& opticMode == other.opticMode
-				&& opticZoomIndex == other.opticZoomIndex;
+				&& opticZoomIndex == other.opticZoomIndex
+				&& repairRequested == other.repairRequested
+				&& essOn == other.essOn
+				&& irSpotlightOn == other.irSpotlightOn
+				&& hunterKillerActive == other.hunterKillerActive
+				&& commanderSlewRequested == other.commanderSlewRequested
+				&& Arrays.equals(commanderAimWorld, other.commanderAimWorld);
 		}
 
 		@Override
@@ -309,7 +375,8 @@ public final class Sector0Messages {
 			return Objects.hash(
 				vehicleId, seq, throttle, steer, brake, Arrays.hashCode(aimWorld),
 				firePrimary, fireSecondary, selectedAmmoSlot, headlightsOn,
-				stabilizerOn, opticMode, opticZoomIndex
+				stabilizerOn, opticMode, opticZoomIndex, repairRequested, essOn,
+				irSpotlightOn, hunterKillerActive, commanderSlewRequested, Arrays.hashCode(commanderAimWorld)
 			);
 		}
 
@@ -320,7 +387,10 @@ public final class Sector0Messages {
 				+ ", firePrimary=" + firePrimary + ", fireSecondary=" + fireSecondary
 				+ ", selectedAmmoSlot=" + selectedAmmoSlot + ", headlightsOn=" + headlightsOn
 				+ ", stabilizerOn=" + stabilizerOn + ", opticMode=" + opticMode
-				+ ", opticZoomIndex=" + opticZoomIndex + "]";
+				+ ", opticZoomIndex=" + opticZoomIndex + ", repairRequested=" + repairRequested
+				+ ", essOn=" + essOn + ", irSpotlightOn=" + irSpotlightOn
+				+ ", hunterKillerActive=" + hunterKillerActive + ", commanderSlewRequested=" + commanderSlewRequested
+				+ ", commanderAimWorld=" + Arrays.toString(commanderAimWorld) + "]";
 		}
 	}
 
@@ -363,7 +433,7 @@ public final class Sector0Messages {
 	public sealed interface ServerMessage permits
 		VehicleSpawn, VehicleDespawn, VehicleState, ProjectileSpawn, ProjectileImpact,
 		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy,
-		RagdollNpcBatch, RagdollNpcDespawn {
+		RagdollNpcBatch, RagdollNpcDespawn, VehicleHitDecal, VehicleCue {
 	}
 
 	public record VehicleSpawn(
@@ -453,8 +523,71 @@ public final class Sector0Messages {
 		int smokeCharges,
 		int fpeCharges,
 		int crewAliveMask,
-		List<ModuleStatusEntry> moduleHealth
+		List<ModuleStatusEntry> moduleHealth,
+		int loadedAmmoSlot,
+		int[] perSlotAmmo,
+		int[] mgMagAmmo,
+		int[] mgReserveAmmo,
+		float[] mgReloadProgress,
+		int eraDepletedMask,
+		float repairProgress,
+		Optional<Float> lrfZeroM,
+		long destroyedDecoMask
 	) implements ServerMessage {
+		public VehicleState(
+			int vehicleId,
+			int tick,
+			double[] pos,
+			float[] vel,
+			float yawRad,
+			float pitchRad,
+			float rollRad,
+			float turretYawRad,
+			float turretPitchRad,
+			float rcwsYawRad,
+			float rcwsPitchRad,
+			byte gear,
+			float engineRpm,
+			float[] leftWheelOffsets,
+			float[] rightWheelOffsets,
+			float leftTrackDistance,
+			float rightTrackDistance,
+			float leftSlip,
+			float rightSlip,
+			float[] barrelHeat,
+			Optional<Float> lrfDistanceM,
+			float reloadProgress,
+			Optional<Float> crewSwapTimerS,
+			int flags,
+			int selectedAmmoSlot,
+			int bustleAmmoCount,
+			int hullAmmoCount,
+			int smokeCharges,
+			int fpeCharges,
+			int crewAliveMask,
+			List<ModuleStatusEntry> moduleHealth,
+			int loadedAmmoSlot,
+			int[] perSlotAmmo,
+			int[] mgMagAmmo,
+			int[] mgReserveAmmo,
+			float[] mgReloadProgress,
+			int eraDepletedMask,
+			float repairProgress,
+			Optional<Float> lrfZeroM
+		) {
+			this(
+				vehicleId, tick, pos, vel, yawRad, pitchRad, rollRad,
+				turretYawRad, turretPitchRad, rcwsYawRad, rcwsPitchRad,
+				gear, engineRpm, leftWheelOffsets, rightWheelOffsets,
+				leftTrackDistance, rightTrackDistance, leftSlip, rightSlip,
+				barrelHeat, lrfDistanceM, reloadProgress, crewSwapTimerS,
+				flags, selectedAmmoSlot, bustleAmmoCount, hullAmmoCount,
+				smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
+				loadedAmmoSlot, perSlotAmmo, mgMagAmmo, mgReserveAmmo,
+				mgReloadProgress, eraDepletedMask, repairProgress, lrfZeroM, 0L
+			);
+		}
+
 		public VehicleState {
 			pos = copyVec3(pos, "pos");
 			vel = copyVec3(vel, "vel");
@@ -464,6 +597,11 @@ public final class Sector0Messages {
 			lrfDistanceM = Objects.requireNonNull(lrfDistanceM, "lrfDistanceM");
 			crewSwapTimerS = Objects.requireNonNull(crewSwapTimerS, "crewSwapTimerS");
 			moduleHealth = List.copyOf(Objects.requireNonNull(moduleHealth, "moduleHealth"));
+			perSlotAmmo = Objects.requireNonNull(perSlotAmmo, "perSlotAmmo").clone();
+			mgMagAmmo = Objects.requireNonNull(mgMagAmmo, "mgMagAmmo").clone();
+			mgReserveAmmo = Objects.requireNonNull(mgReserveAmmo, "mgReserveAmmo").clone();
+			mgReloadProgress = Objects.requireNonNull(mgReloadProgress, "mgReloadProgress").clone();
+			lrfZeroM = Objects.requireNonNull(lrfZeroM, "lrfZeroM");
 		}
 
 		@Override
@@ -499,7 +637,16 @@ public final class Sector0Messages {
 				&& smokeCharges == other.smokeCharges
 				&& fpeCharges == other.fpeCharges
 				&& crewAliveMask == other.crewAliveMask
-				&& moduleHealth.equals(other.moduleHealth);
+				&& moduleHealth.equals(other.moduleHealth)
+				&& loadedAmmoSlot == other.loadedAmmoSlot
+				&& Arrays.equals(perSlotAmmo, other.perSlotAmmo)
+				&& Arrays.equals(mgMagAmmo, other.mgMagAmmo)
+				&& Arrays.equals(mgReserveAmmo, other.mgReserveAmmo)
+				&& Arrays.equals(mgReloadProgress, other.mgReloadProgress)
+				&& eraDepletedMask == other.eraDepletedMask
+				&& Float.compare(repairProgress, other.repairProgress) == 0
+				&& lrfZeroM.equals(other.lrfZeroM)
+				&& destroyedDecoMask == other.destroyedDecoMask;
 		}
 
 		@Override
@@ -510,7 +657,10 @@ public final class Sector0Messages {
 				gear, engineRpm, Arrays.hashCode(leftWheelOffsets), Arrays.hashCode(rightWheelOffsets),
 				leftTrackDistance, rightTrackDistance, leftSlip, rightSlip, Arrays.hashCode(barrelHeat),
 				lrfDistanceM, reloadProgress, crewSwapTimerS, flags, selectedAmmoSlot,
-				bustleAmmoCount, hullAmmoCount, smokeCharges, fpeCharges, crewAliveMask, moduleHealth
+				bustleAmmoCount, hullAmmoCount, smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
+				loadedAmmoSlot, Arrays.hashCode(perSlotAmmo), Arrays.hashCode(mgMagAmmo),
+				Arrays.hashCode(mgReserveAmmo), Arrays.hashCode(mgReloadProgress),
+				eraDepletedMask, repairProgress, lrfZeroM, destroyedDecoMask
 			);
 		}
 
@@ -639,7 +789,9 @@ public final class Sector0Messages {
 		List<ModuleDamageDelta> moduleDeltas,
 		float effectiveArmorMm,
 		float penetrationMm,
-		boolean targetKnockedOut
+		boolean targetKnockedOut,
+		Optional<float[]> apheBurstPoint,
+		boolean overpressureKill
 	) implements ServerMessage {
 		public XRayHit {
 			Objects.requireNonNull(targetSpecId, "targetSpecId");
@@ -654,6 +806,8 @@ public final class Sector0Messages {
 			pathPoints = List.copyOf(copiedPath);
 			spallRays = List.copyOf(Objects.requireNonNull(spallRays, "spallRays"));
 			moduleDeltas = List.copyOf(Objects.requireNonNull(moduleDeltas, "moduleDeltas"));
+			Objects.requireNonNull(apheBurstPoint, "apheBurstPoint");
+			apheBurstPoint = apheBurstPoint.map(pt -> copyVec3(pt, "apheBurstPoint"));
 		}
 
 		@Override
@@ -671,7 +825,10 @@ public final class Sector0Messages {
 				&& moduleDeltas.equals(other.moduleDeltas)
 				&& Float.compare(effectiveArmorMm, other.effectiveArmorMm) == 0
 				&& Float.compare(penetrationMm, other.penetrationMm) == 0
-				&& targetKnockedOut == other.targetKnockedOut;
+				&& targetKnockedOut == other.targetKnockedOut
+				&& (apheBurstPoint.isEmpty() == other.apheBurstPoint.isEmpty()
+					&& (apheBurstPoint.isEmpty() || Arrays.equals(apheBurstPoint.get(), other.apheBurstPoint.get())))
+				&& overpressureKill == other.overpressureKill;
 		}
 
 		@Override
@@ -680,7 +837,8 @@ public final class Sector0Messages {
 				targetVehicleId, targetSpecId, shellId, impactKind,
 				targetTurretYawRad, targetTurretPitchRad, Arrays.hashCode(entryPoint),
 				floatListsHash(pathPoints), spallRays, moduleDeltas,
-				effectiveArmorMm, penetrationMm, targetKnockedOut
+				effectiveArmorMm, penetrationMm, targetKnockedOut,
+				apheBurstPoint.map(Arrays::hashCode).orElse(0), overpressureKill
 			);
 		}
 
@@ -937,5 +1095,86 @@ public final class Sector0Messages {
 	}
 
 	public record RagdollNpcDespawn(int npcId) implements ServerMessage {
+	}
+
+	public record VehicleHitDecal(
+		int vehicleId,
+		String parentBone,
+		float[] localPos,
+		float[] localNormal,
+		float caliberMm,
+		ImpactKind kind
+	) implements ServerMessage {
+		public VehicleHitDecal {
+			Objects.requireNonNull(parentBone, "parentBone");
+			localPos = copyVec3(localPos, "localPos");
+			localNormal = copyVec3(localNormal, "localNormal");
+			Objects.requireNonNull(kind, "kind");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof VehicleHitDecal other
+				&& vehicleId == other.vehicleId
+				&& parentBone.equals(other.parentBone)
+				&& Arrays.equals(localPos, other.localPos)
+				&& Arrays.equals(localNormal, other.localNormal)
+				&& Float.compare(caliberMm, other.caliberMm) == 0
+				&& kind == other.kind;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				vehicleId, parentBone, Arrays.hashCode(localPos), Arrays.hashCode(localNormal), caliberMm, kind
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "VehicleHitDecal[vehicleId=" + vehicleId + ", parentBone=" + parentBone
+				+ ", caliberMm=" + caliberMm + ", kind=" + kind + "]";
+		}
+	}
+
+	public record VehicleCue(
+		int vehicleId,
+		VehicleCueKind kind,
+		Optional<CrewVoiceKind> crewVoice,
+		double[] pos,
+		float intensity
+	) implements ServerMessage {
+		public VehicleCue {
+			Objects.requireNonNull(kind, "kind");
+			Objects.requireNonNull(crewVoice, "crewVoice");
+			if (kind == VehicleCueKind.CREW_VOICE && crewVoice.isEmpty()) {
+				throw new IllegalArgumentException("CREW_VOICE cue requires crewVoice");
+			}
+			if (kind != VehicleCueKind.CREW_VOICE && crewVoice.isPresent()) {
+				throw new IllegalArgumentException("non-CREW_VOICE cue must not carry crewVoice");
+			}
+			pos = copyVec3(pos, "pos");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof VehicleCue other
+				&& vehicleId == other.vehicleId
+				&& kind == other.kind
+				&& crewVoice.equals(other.crewVoice)
+				&& Arrays.equals(pos, other.pos)
+				&& Float.compare(intensity, other.intensity) == 0;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(vehicleId, kind, crewVoice, Arrays.hashCode(pos), intensity);
+		}
+
+		@Override
+		public String toString() {
+			return "VehicleCue[vehicleId=" + vehicleId + ", kind=" + kind
+				+ ", crewVoice=" + crewVoice + ", intensity=" + intensity + "]";
+		}
 	}
 }

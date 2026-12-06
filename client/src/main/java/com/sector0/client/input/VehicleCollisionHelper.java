@@ -1,5 +1,6 @@
 package com.sector0.client.input;
 
+import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec;
@@ -299,6 +300,19 @@ public final class VehicleCollisionHelper {
 		VehicleSpec spec,
 		boolean turretDetached
 	) {
+		return buildSolidCollisionObbs(pose, spec, null, turretDetached);
+	}
+
+	/**
+	 * Builds the stepped walkable hull OBBs (proportionally scaled from hull height),
+	 * turret envelope OBB, and continuous main cannon barrel OBB starting at the barrel bone pivot.
+	 */
+	public static List<WorldObb> buildSolidCollisionObbs(
+		InterpolatedVehiclePose pose,
+		VehicleSpec spec,
+		GeoModel geo,
+		boolean turretDetached
+	) {
 		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
 		float[] he = spec.mobility().hullHalfExtentsU();
 		float hx = he[0] * invU;
@@ -308,14 +322,13 @@ public final class VehicleCollisionHelper {
 
 		List<WorldObb> obbs = new ArrayList<>(6);
 
-		// Lower stepped fender/track ledge (~0.95 m) around front/sides/rear so survival players
-		// can single-jump (1.25 m) onto the hull from flat ground and step smoothly onto glacis/mid-hull.
+		// Dynamic stepped hull deck heights proportional to spec hull height (matching server vehicle_plugin.rs).
 		float zFrontSplit = -0.60f * hz;
 		float zRearSplit = 0.53f * hz;
 
-		float frontTop = Math.min(1.18f, hullBaseTop);
-		float midTop = Math.min(1.45f, hullBaseTop);
-		float rearTop = Math.max(1.68f, hullBaseTop);
+		float frontTop = hullBaseTop * 0.72f;
+		float midTop = hullBaseTop * 0.88f;
+		float rearTop = hullBaseTop * 1.02f;
 		float fenderLedgeTop = Math.min(0.95f, frontTop - 0.10f);
 
 		obbs.add(hullBoxZRange(pose, hx + 0.24f, 0.10f, fenderLedgeTop, -(hz + 0.24f), hz + 0.24f));
@@ -326,7 +339,7 @@ public final class VehicleCollisionHelper {
 		buildTurretEnvelopeObb(pose, spec, turretDetached).ifPresent(obbs::add);
 
 		if (!turretDetached) {
-			buildMainBarrelObb(pose, spec).ifPresent(obbs::add);
+			buildMainBarrelObb(pose, spec, geo).ifPresent(obbs::add);
 		}
 		return obbs;
 	}
@@ -732,7 +745,7 @@ public final class VehicleCollisionHelper {
 			if (obbs == null) {
 				obbs = new ArrayList<>(6);
 			}
-			obbs.addAll(buildSolidCollisionObbs(pose, va.spec(), veh.isTurretDetached()));
+			obbs.addAll(buildSolidCollisionObbs(pose, va.spec(), va.geo(), veh.isTurretDetached()));
 		}
 		if (obbs == null || obbs.isEmpty()) {
 			return new double[] {mx, my, mz};
@@ -1000,7 +1013,11 @@ public final class VehicleCollisionHelper {
 		return new double[] {tx, tz};
 	}
 
-	private static Optional<WorldObb> buildMainBarrelObb(InterpolatedVehiclePose pose, VehicleSpec spec) {
+	private static Optional<WorldObb> buildMainBarrelObb(
+		InterpolatedVehiclePose pose,
+		VehicleSpec spec,
+		GeoModel geo
+	) {
 		WeaponDef cannon = null;
 		for (WeaponDef w : spec.weapons()) {
 			if (w.role() == WeaponRole.MAIN_CANNON) {
@@ -1016,7 +1033,13 @@ public final class VehicleCollisionHelper {
 			return Optional.empty();
 		}
 		float[] muzzle = cannon.muzzlePos();
-		float startZ = Math.min(-28.0f, muzzle[2] + 60.0f);
+		float startZ = -28.0f;
+		if (geo != null) {
+			var bone = geo.findBone(cannon.parentBone());
+			if (bone.isPresent()) {
+				startZ = bone.get().pivot()[2];
+			}
+		}
 		float cz = 0.5f * (startZ + muzzle[2]);
 		float hz = Math.max(4.0f, 0.5f * Math.abs(muzzle[2] - startZ));
 		float radiusU = 0.16f * Math.max(spec.unitsPerMeter(), 1.0f);

@@ -14,6 +14,12 @@ public final class Sector0Flags {
 	public static final int FLAG_TRANSMISSION_DISABLED = 1 << 7;
 	public static final int FLAG_BREECH_DISABLED = 1 << 8;
 	public static final int FLAG_TURRET_RING_DISABLED = 1 << 9;
+	public static final int FLAG_ESS_ACTIVE = 1 << 10;
+	public static final int FLAG_REPAIRING = 1 << 11;
+	public static final int FLAG_BARREL_RUPTURED = 1 << 12;
+	public static final int FLAG_OPTICS_DAMAGED = 1 << 13;
+	public static final int FLAG_IR_SPOTLIGHT = 1 << 14;
+	public static final int FLAG_HUNTER_KILLER = 1 << 15;
 
 	public static final int CREW_DRIVER = 1 << 0;
 	public static final int CREW_GUNNER = 1 << 1;

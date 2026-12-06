@@ -30,19 +30,24 @@ use mcrs_voxel::BlockPos;
 use sector0_ballistics::{
     BoneWorldTransforms, VehicleDamageState, step_damage_timers, trace_armor_layers, trigger_fpe,
 };
-use sector0_data::geo::{GeoModel, parse_geo_json};
+use sector0_data::armor::ModuleKind;
+use sector0_data::geo::{DestructibleDecoCube, GeoModel, parse_geo_json};
+use sector0_data::validate::validate_vehicle_against_geo;
 use sector0_data::vehicle::{SeatRole, VehicleSpec, WeaponRole, parse_vehicle_spec};
 use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
-    FLAG_HEADLIGHTS, FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind,
-    SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg, VehicleInputMsg,
-    VehicleSpawnMsg, VehicleStateMsg,
+    CrewVoiceKind, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT,
+    FLAG_REPAIRING, FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind,
+    SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg, TurretDetachMsg,
+    VehicleCueKind, VehicleCueMsg, VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
-    BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TurretState,
-    VehicleChassisState, VoxelSolidQuery, add_shot_heat, apply_recoil_impulse, step_chassis,
-    step_detached_turret, step_heat, step_rcws, step_turret,
+    BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TURRET_OBB_CENTER,
+    TURRET_OBB_HALF, TurretObstacleObb, TurretState, VehicleChassisState, VoxelSolidQuery,
+    add_shot_heat, apply_recoil_impulse, compute_ballistic_elevation_rad,
+    resolve_vehicle_vs_detached_turret, step_chassis, step_detached_turret_with_obstacles,
+    step_heat, step_rcws, step_turret,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -60,50 +65,104 @@ const ABRAMS_GEO_FALLBACK: &str =
     include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.geo.json");
 const SEAT_ENTER_OBB_REACH_M: f64 = 3.5;
 const FIXED_TICK_DT_S: f32 = 0.05;
-const MAIN_CANNON_RECOIL_KN_S: f32 = 30.0;
 const PLAYER_EYE_HEIGHT_M: f64 = 1.62;
 const PLAYER_HALF_WIDTH_M: f32 = 0.30;
 pub(crate) const BARREL_COLLISION_RADIUS_M: f32 = 0.16;
 pub(crate) const BARREL_ENTITY_HALF_Y_M: f32 = 0.36;
 const BARREL_BLOCK_PROBE_RADIUS_M: f32 = 0.14;
+const BARREL_THUD_MIN_RATE_RAD_S: f32 = 0.15;
+const BARREL_THUD_COOLDOWN_S: f32 = 0.35;
+const BARREL_CLEAR_RESET_S: f32 = 0.25;
+const RCWS_BARREL_CLEARANCE_GEO: f32 = 0.45;
+const RCWS_FIRE_CHECK_DIST_M: f32 = 3.8;
+const ESS_EMIT_INTERVAL_S: f32 = 0.45;
+const MAX_ACTIVE_SMOKE_CLOUDS: usize = 48;
 const BARREL_PLAYER_KNOCK_MIN_SPEED_MPS: f32 = 2.2;
 const PLAYER_BLUNT_MIN_SPEED_MPS: f32 = 2.5;
 const PLAYER_IMPACT_COOLDOWN_TICKS: u32 = 10;
 
 #[derive(Resource, Clone)]
 pub struct VehicleCatalog {
-    entries: HashMap<String, (VehicleSpec, GeoModel)>,
+    entries: HashMap<String, (VehicleSpec, GeoModel, Vec<DestructibleDecoCube>)>,
 }
 
 impl VehicleCatalog {
     pub fn load_default() -> Self {
         let mut entries = HashMap::new();
-        let spec_disk =
-            Path::new("assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json");
-        let geo_disk = Path::new("assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.geo.json");
-        let spec_str = std::fs::read_to_string(spec_disk)
-            .ok()
-            .unwrap_or_else(|| ABRAMS_SPEC_FALLBACK.to_owned());
-        let geo_str = std::fs::read_to_string(geo_disk)
-            .ok()
-            .unwrap_or_else(|| ABRAMS_GEO_FALLBACK.to_owned());
-        match (parse_vehicle_spec(&spec_str), parse_geo_json(&geo_str)) {
-            (Ok(spec), Ok(geo)) => {
-                entries.insert(spec.id.clone(), (spec, geo));
+        let vehicles_root = Path::new("assets/vehicles");
+        if let Ok(read_dir) = std::fs::read_dir(vehicles_root) {
+            for dir_entry in read_dir.flatten() {
+                let path = dir_entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let spec_path = path.join(format!("{dir_name}.sector0.json"));
+                let geo_path = path.join(format!("{dir_name}.geo.json"));
+                if !spec_path.is_file() || !geo_path.is_file() {
+                    continue;
+                }
+                let (Ok(spec_str), Ok(geo_str)) = (
+                    std::fs::read_to_string(&spec_path),
+                    std::fs::read_to_string(&geo_path),
+                ) else {
+                    continue;
+                };
+                match (parse_vehicle_spec(&spec_str), parse_geo_json(&geo_str)) {
+                    (Ok(spec), Ok(geo)) => {
+                        if let Err(err) = validate_vehicle_against_geo(&spec, &geo) {
+                            bevy_log::warn!(
+                                ?err,
+                                vehicle = dir_name,
+                                "skipping vehicle failing geo validation"
+                            );
+                        } else {
+                            let deco = geo.collect_destructible_deco_cubes();
+                            entries.insert(spec.id.clone(), (spec, geo, deco));
+                        }
+                    }
+                    (Err(err), _) | (_, Err(err)) => {
+                        bevy_log::warn!(%err, vehicle = dir_name, "skipping malformed vehicle pack");
+                    }
+                }
             }
-            (Err(err), _) | (_, Err(err)) => {
-                bevy_log::error!(%err, "failed to load m1a2_sepv3_abrams vehicle definition");
+        }
+        // Always ensure embedded Abrams fallback exists when running from non-repo CWDs (e.g. unit tests).
+        if !entries.contains_key("m1a2_sepv3_abrams") {
+            match (
+                parse_vehicle_spec(ABRAMS_SPEC_FALLBACK),
+                parse_geo_json(ABRAMS_GEO_FALLBACK),
+            ) {
+                (Ok(spec), Ok(geo)) => {
+                    let deco = geo.collect_destructible_deco_cubes();
+                    entries.insert(spec.id.clone(), (spec, geo, deco));
+                }
+                (Err(err), _) | (_, Err(err)) => {
+                    bevy_log::error!(%err, "failed to load embedded m1a2_sepv3_abrams fallback");
+                }
             }
         }
         Self { entries }
     }
 
     pub fn get(&self, id: &str) -> Option<&VehicleSpec> {
-        self.entries.get(id).map(|(s, _)| s)
+        self.entries.get(id).map(|(s, _, _)| s)
     }
 
     pub fn geo(&self, id: &str) -> Option<&GeoModel> {
-        self.entries.get(id).map(|(_, g)| g)
+        self.entries.get(id).map(|(_, g, _)| g)
+    }
+
+    pub fn deco_cubes(&self, id: &str) -> Option<&[DestructibleDecoCube]> {
+        self.entries.get(id).map(|(_, _, d)| d.as_slice())
+    }
+
+    pub fn available_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids
     }
 }
 
@@ -183,6 +242,12 @@ pub struct PlayerControlSnapshot {
     pub stabilizer_on: bool,
     pub optic_mode: OpticMode,
     pub optic_zoom_index: u8,
+    pub repair_requested: bool,
+    pub ess_on: bool,
+    pub ir_spotlight_on: bool,
+    pub hunter_killer_active: bool,
+    pub commander_slew_requested: bool,
+    pub commander_aim_world: glam::DVec3,
 }
 
 impl PlayerControlSnapshot {
@@ -200,6 +265,12 @@ impl PlayerControlSnapshot {
             stabilizer_on: true,
             optic_mode: OpticMode::Normal,
             optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: aim_world,
         }
     }
 }
@@ -213,18 +284,39 @@ pub struct Vehicle {
     pub damage: VehicleDamageState,
     pub barrel_heat: Vec<BarrelHeatState>,
     pub weapon_cooldowns_s: Vec<f32>,
+    pub loaded_ammo_slot: u8,
     pub selected_ammo_slot: u8,
+    pub per_slot_ammo: Vec<u16>,
+    pub mg_mag_ammo: Vec<u16>,
+    pub mg_reserve_ammo: Vec<u16>,
+    pub mg_reload_remaining_s: Vec<f32>,
     pub headlights_on: bool,
     pub stabilizer_on: bool,
+    pub ess_active: bool,
+    pub ess_emit_timer_s: f32,
+    pub ir_spotlight_on: bool,
+    pub hunter_killer_active: bool,
+    pub hunter_killer_hold_yaw_world: Option<f32>,
+    pub hunter_killer_slew_target: Option<glam::DVec3>,
+    pub barrel_thud_cooldown_s: f32,
+    pub barrel_wall_blocked: bool,
+    pub barrel_clear_time_s: f32,
+    pub repair_active: bool,
+    pub repair_elapsed_s: f32,
+    pub repair_duration_s: f32,
+    pub wreck_cookoff_timer_s: f32,
     pub optic_mode: OpticMode,
     pub optic_zoom_index: u8,
     pub smoke_charges: u8,
     pub lrf_distance_m: Option<f32>,
+    pub lrf_zero_m: Option<f32>,
     pub seats: BTreeMap<String, Entity>,
     pub driver_control: Option<PlayerControlSnapshot>,
     pub gunner_control: Option<PlayerControlSnapshot>,
     pub rcws_control: Option<PlayerControlSnapshot>,
     pub detached_turret: Option<DetachedTurretState>,
+    pub destroyed_deco_mask: u64,
+    pub ram_impact_cooldown_s: f32,
     pub turret_yaw_rate_rad_s: f32,
     pub tick_counter: u32,
 }
@@ -258,28 +350,133 @@ impl Vehicle {
     pub fn new(id: u32, spec: &VehicleSpec, pos: glam::DVec3, yaw_rad: f32) -> Self {
         let n_weapons = spec.weapons.len();
         let smoke_charges = spec.smoke_launchers.iter().map(|s| s.charges).sum();
+        let damage = VehicleDamageState::new(spec);
+        let total_ammo = damage
+            .bustle_ammo_count
+            .saturating_add(damage.hull_ammo_count);
+        let per_slot_ammo = compute_initial_per_slot_ammo(spec, total_ammo);
+        let mg_mag_ammo = spec.weapons.iter().map(|w| w.mag_capacity).collect();
+        let mg_reserve_ammo = spec.weapons.iter().map(|w| w.reserve_ammo).collect();
         Self {
             id,
             spec_id: spec.id.clone(),
             chassis: VehicleChassisState::new(spec, pos, yaw_rad),
             turret: TurretState::default(),
-            damage: VehicleDamageState::new(spec),
+            damage,
             barrel_heat: vec![BarrelHeatState::default(); n_weapons],
             weapon_cooldowns_s: vec![0.0; n_weapons],
+            loaded_ammo_slot: 0,
             selected_ammo_slot: 0,
+            per_slot_ammo,
+            mg_mag_ammo,
+            mg_reserve_ammo,
+            mg_reload_remaining_s: vec![0.0; n_weapons],
             headlights_on: false,
             stabilizer_on: true,
+            ess_active: false,
+            ess_emit_timer_s: 0.0,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            hunter_killer_hold_yaw_world: None,
+            hunter_killer_slew_target: None,
+            barrel_thud_cooldown_s: 0.0,
+            barrel_wall_blocked: false,
+            barrel_clear_time_s: 0.0,
+            repair_active: false,
+            repair_elapsed_s: 0.0,
+            repair_duration_s: 0.0,
+            wreck_cookoff_timer_s: 3.0,
             optic_mode: OpticMode::Normal,
             optic_zoom_index: 0,
             smoke_charges,
             lrf_distance_m: None,
+            lrf_zero_m: None,
             seats: BTreeMap::new(),
             driver_control: None,
             gunner_control: None,
             rcws_control: None,
             detached_turret: None,
+            destroyed_deco_mask: 0,
+            ram_impact_cooldown_s: 0.0,
             turret_yaw_rate_rad_s: 0.0,
             tick_counter: 0,
+        }
+    }
+
+    /// Resets damage, ammo racks, per-slot counts, MG belts, and combat toggles cleanly (for `/s0 repair`).
+    pub fn reset_combat_state(&mut self, spec: &VehicleSpec) {
+        let n_weapons = spec.weapons.len();
+        self.damage = VehicleDamageState::new(spec);
+        let total_ammo = self
+            .damage
+            .bustle_ammo_count
+            .saturating_add(self.damage.hull_ammo_count);
+        self.per_slot_ammo = compute_initial_per_slot_ammo(spec, total_ammo);
+        self.loaded_ammo_slot = 0;
+        self.selected_ammo_slot = 0;
+        self.mg_mag_ammo = spec.weapons.iter().map(|w| w.mag_capacity).collect();
+        self.mg_reserve_ammo = spec.weapons.iter().map(|w| w.reserve_ammo).collect();
+        self.mg_reload_remaining_s = vec![0.0; n_weapons];
+        self.barrel_heat = vec![BarrelHeatState::default(); n_weapons];
+        self.weapon_cooldowns_s = vec![0.0; n_weapons];
+        self.detached_turret = None;
+        self.destroyed_deco_mask = 0;
+        self.ram_impact_cooldown_s = 0.0;
+        self.turret = TurretState::default();
+        self.ess_active = false;
+        self.ess_emit_timer_s = 0.0;
+        self.ir_spotlight_on = false;
+        self.hunter_killer_active = false;
+        self.hunter_killer_hold_yaw_world = None;
+        self.hunter_killer_slew_target = None;
+        self.barrel_wall_blocked = false;
+        self.barrel_clear_time_s = 0.0;
+        self.repair_active = false;
+        self.repair_elapsed_s = 0.0;
+        self.repair_duration_s = 0.0;
+        self.wreck_cookoff_timer_s = 3.0;
+        self.lrf_distance_m = None;
+        self.lrf_zero_m = None;
+    }
+
+    pub(crate) fn pick_next_nonempty_slot(&self, preferred: u8) -> Option<u8> {
+        let pref = usize::from(preferred);
+        if self.per_slot_ammo.get(pref).copied().unwrap_or(0) > 0 {
+            return Some(preferred);
+        }
+        self.per_slot_ammo
+            .iter()
+            .position(|&count| count > 0)
+            .and_then(|idx| u8::try_from(idx).ok())
+    }
+
+    pub(crate) fn reconcile_per_slot_ammo(&mut self) {
+        let total_racks = self
+            .damage
+            .bustle_ammo_count
+            .saturating_add(self.damage.hull_ammo_count);
+        let mut current_sum: u32 = self.per_slot_ammo.iter().map(|&c| u32::from(c)).sum();
+        let target = u32::from(total_racks);
+        if current_sum <= target {
+            return;
+        }
+        let mut excess = current_sum - target;
+        while excess > 0 {
+            let mut trimmed_any = false;
+            for slot in self.per_slot_ammo.iter_mut().rev() {
+                if excess == 0 {
+                    break;
+                }
+                if *slot > 0 {
+                    *slot -= 1;
+                    excess -= 1;
+                    current_sum -= 1;
+                    trimmed_any = true;
+                }
+            }
+            if !trimmed_any || current_sum == 0 {
+                break;
+            }
         }
     }
 
@@ -319,6 +516,36 @@ impl Vehicle {
         if self.stabilizer_on {
             flags |= FLAG_STABILIZER;
         }
+        if self.ess_active {
+            flags |= FLAG_ESS_ACTIVE;
+        }
+        if self.repair_active {
+            flags |= FLAG_REPAIRING;
+        }
+        if self.ir_spotlight_on {
+            flags |= FLAG_IR_SPOTLIGHT;
+        }
+        if self.hunter_killer_active {
+            flags |= FLAG_HUNTER_KILLER;
+        }
+        let repair_progress = if self.repair_active && self.repair_duration_s > 0.01 {
+            (self.repair_elapsed_s / self.repair_duration_s).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mg_reload_progress: Vec<f32> = spec
+            .weapons
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let rem = self.mg_reload_remaining_s.get(i).copied().unwrap_or(0.0);
+                if rem > 0.0 && w.mag_reload_s > 0.01 {
+                    (1.0 - rem / w.mag_reload_s).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
 
         VehicleStateMsg {
             vehicle_id: self.id,
@@ -352,8 +579,62 @@ impl Vehicle {
             fpe_charges: self.damage.fpe_charges,
             crew_alive_mask: self.damage.crew_alive_mask(),
             module_health: self.damage.module_status_entries(),
+            loaded_ammo_slot: self.loaded_ammo_slot,
+            per_slot_ammo: self.per_slot_ammo.clone(),
+            mg_mag_ammo: self.mg_mag_ammo.clone(),
+            mg_reserve_ammo: self.mg_reserve_ammo.clone(),
+            mg_reload_progress,
+            era_depleted_mask: self.damage.era_depleted_mask(spec),
+            repair_progress,
+            lrf_zero_m: self.lrf_zero_m,
+            destroyed_deco_mask: self.destroyed_deco_mask,
         }
     }
+}
+
+fn compute_initial_per_slot_ammo(spec: &VehicleSpec, total_ammo: u16) -> Vec<u16> {
+    let Some(main) = spec
+        .weapons
+        .iter()
+        .find(|w| w.role == WeaponRole::MainCannon)
+    else {
+        return Vec::new();
+    };
+    let n = main
+        .ammo_ids
+        .len()
+        .min(sector0_protocol::limits::MAX_AMMO_SLOTS);
+    if n == 0 {
+        return Vec::new();
+    }
+    if main.default_shell_weights.len() == n {
+        let weight_sum: u32 = main
+            .default_shell_weights
+            .iter()
+            .map(|&w| u32::from(w))
+            .sum();
+        if weight_sum == u32::from(total_ammo) {
+            return main.default_shell_weights.clone();
+        }
+        if weight_sum > 0 {
+            let mut out = vec![0_u16; n];
+            let mut assigned = 0_u16;
+            for (i, &w) in main.default_shell_weights.iter().enumerate() {
+                let share = (u32::from(total_ammo) * u32::from(w))
+                    .checked_div(weight_sum)
+                    .unwrap_or(0) as u16;
+                out[i] = share;
+                assigned = assigned.saturating_add(share);
+            }
+            out[0] = out[0].saturating_add(total_ammo.saturating_sub(assigned));
+            return out;
+        }
+    }
+    let base = total_ammo / (n as u16);
+    let rem = total_ammo % (n as u16);
+    let mut out = vec![base; n];
+    out[0] = out[0].saturating_add(rem);
+    out
 }
 
 pub(crate) fn build_seat_occupancy_msg_from_lookup(
@@ -687,8 +968,11 @@ pub(crate) fn main_barrel_world_segment_at(
     );
     let mat = bones.get(&cannon.parent_bone)?;
     let muzzle = cannon.muzzle_pos;
-    // Match client VehicleCollisionHelper.buildMainBarrelObb (`min(-28.0, muzzle[2] + 60.0)`).
-    let start_z = (-28.0_f32).min(muzzle[2] + 60.0);
+    // Start barrel collision directly at the barrel bone pivot so long guns (e.g. L/55A1) have zero gap.
+    let start_z = geo
+        .find_bone(&cannon.parent_bone)
+        .map(|b| b.pivot[2])
+        .unwrap_or(-28.0);
     let p_start = mat.transform_point3(glam::Vec3::new(muzzle[0], muzzle[1], start_z));
     let p_end = mat.transform_point3(glam::Vec3::from_array(muzzle));
     if !p_start.is_finite() || !p_end.is_finite() {
@@ -724,10 +1008,39 @@ pub(crate) fn vehicle_barrel_sweep_segment(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BarrelObstacleObb {
+    /// Owning vehicle ID (`0` for detached turrets so any tank's barrel collides with them).
+    owner_vehicle_id: u32,
+    center: glam::DVec3,
+    inv_rot: glam::Quat,
+    half: glam::Vec3,
+}
+
+fn point_inside_barrel_obstacles(
+    obstacles: &[BarrelObstacleObb],
+    self_vehicle_id: u32,
+    point: glam::DVec3,
+) -> bool {
+    for obs in obstacles {
+        if obs.owner_vehicle_id == self_vehicle_id {
+            continue;
+        }
+        let rel = (point - obs.center).as_vec3();
+        let loc = obs.inv_rot * rel;
+        if loc.x.abs() <= obs.half.x && loc.y.abs() <= obs.half.y && loc.z.abs() <= obs.half.z {
+            return true;
+        }
+    }
+    false
+}
+
 fn count_barrel_block_hits(
     view: &DimensionView<'_>,
     blocks: &Blocks,
     tick_broken: &HashSet<[i32; 3]>,
+    obstacles: &[BarrelObstacleObb],
+    self_vehicle_id: u32,
     start: glam::DVec3,
     end: glam::DVec3,
 ) -> u32 {
@@ -764,7 +1077,9 @@ fn count_barrel_block_hits(
             let bx = p.x.floor() as i32;
             let by = p.y.floor() as i32;
             let bz = p.z.floor() as i32;
-            if is_block_solid(view, blocks, Some(tick_broken), bx, by, bz) {
+            if is_block_solid(view, blocks, Some(tick_broken), bx, by, bz)
+                || point_inside_barrel_obstacles(obstacles, self_vehicle_id, p)
+            {
                 hits += 1;
             }
         }
@@ -772,25 +1087,36 @@ fn count_barrel_block_hits(
     hits
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BarrelBlockOutcome {
+    Clear,
+    Blocked { thud: Option<(glam::DVec3, f32)> },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_barrel_block_collision(
     view: &DimensionView<'_>,
     blocks: &Blocks,
     tick_broken: &HashSet<[i32; 3]>,
+    obstacles: &[BarrelObstacleObb],
     geo: &GeoModel,
     spec: &VehicleSpec,
     v: &mut Vehicle,
     old_yaw: f32,
     old_pitch: f32,
     can_deflect: bool,
-) {
+) -> BarrelBlockOutcome {
     if v.damage.turret_detached {
-        return;
+        return BarrelBlockOutcome::Clear;
     }
+    let self_id = v.id;
     let chassis_pos = v.chassis.pos;
     let chassis_rot = v.chassis.rotation();
     let rcws_yaw = v.turret.rcws_yaw_rad;
     let rcws_pitch = v.turret.rcws_pitch_rad;
+
+    const LIFT_CLEARANCE_MARGIN_RAD: f32 = 0.004;
+    const PITCH_STEP_HYSTERESIS_RAD: f32 = 0.010;
 
     let hits_at = |yaw: f32, pitch: f32| -> u32 {
         let Some((s, e, _)) = main_barrel_world_segment_at(
@@ -805,98 +1131,478 @@ fn resolve_barrel_block_collision(
         ) else {
             return 0;
         };
-        count_barrel_block_hits(view, blocks, tick_broken, s, e)
+        count_barrel_block_hits(view, blocks, tick_broken, obstacles, self_id, s, e)
+    };
+
+    // Binary-searches the lowest clear pitch in `[lo, max_hi]` (caller guarantees `hits_at(yaw, max_hi) == 0`)
+    // and adds `LIFT_CLEARANCE_MARGIN_RAD` only if that padded angle is still collision-free.
+    let find_clear_pitch = |yaw: f32, mut lo: f32, max_hi: f32, iters: usize| -> f32 {
+        let mut hi = max_hi;
+        for _ in 0..iters {
+            let mid = 0.5 * (lo + hi);
+            if hits_at(yaw, mid) == 0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let lifted = (hi + LIFT_CLEARANCE_MARGIN_RAD).min(max_hi);
+        if hits_at(yaw, lifted) == 0 {
+            lifted
+        } else {
+            hi
+        }
     };
 
     let cand_yaw = v.turret.yaw_rad;
     let cand_pitch = v.turret.pitch_rad;
     if hits_at(cand_yaw, cand_pitch) == 0 {
-        return;
+        return BarrelBlockOutcome::Clear;
     }
 
+    let min_p_lim = spec.turret.min_pitch_deg.to_radians();
+    let max_p_lim = spec.turret.max_pitch_deg.to_radians();
     let old_hits = hits_at(old_yaw, old_pitch);
 
-    // 1) Resolve horizontal yaw independently so vertical elevation can still clear a low wall.
-    let yaw_hits = hits_at(cand_yaw, old_pitch);
-    let mut resolved_yaw = if yaw_hits == 0 || (old_hits > 0 && yaw_hits < old_hits) {
-        cand_yaw
-    } else if old_hits == 0 {
-        let delta_yaw = wrap_angle_pi(cand_yaw - old_yaw);
-        let mut lo = 0.0_f32;
-        let mut hi = 1.0_f32;
-        for _ in 0..6 {
-            let mid = 0.5 * (lo + hi);
-            let test_yaw = wrap_angle_pi(old_yaw + delta_yaw * mid);
-            if hits_at(test_yaw, old_pitch) == 0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+    // 0) Pre-lift before yaw resolution when chassis dip/terrain grazed the depressed barrel so
+    //    Phase 1 never freezes yaw stabilization on a ground graze.
+    let (base_pitch, base_hits) = if old_hits > 0 && can_deflect && hits_at(cand_yaw, old_pitch) > 0
+    {
+        let lift_cap = (old_pitch + 0.24).min(max_p_lim);
+        if lift_cap > old_pitch + 1e-4 && hits_at(old_yaw, lift_cap) == 0 {
+            (find_clear_pitch(old_yaw, old_pitch, lift_cap, 10), 0)
+        } else {
+            (old_pitch, old_hits)
         }
-        wrap_angle_pi(old_yaw + delta_yaw * lo)
     } else {
-        old_yaw
+        (old_pitch, old_hits)
     };
 
-    // 2) Resolve gun elevation/depression independently at `resolved_yaw`.
-    let base_pitch_hits = hits_at(resolved_yaw, old_pitch);
-    let pitch_hits = hits_at(resolved_yaw, cand_pitch);
-    let mut resolved_pitch =
-        if pitch_hits == 0 || (base_pitch_hits > 0 && pitch_hits < base_pitch_hits) {
-            cand_pitch
-        } else if base_pitch_hits == 0 {
-            let delta_pitch = cand_pitch - old_pitch;
+    // 1) Resolve horizontal yaw independently so vertical elevation can still clear a low wall.
+    // When already embedded (`base_hits > 0`), only allow stepping along `delta_yaw` if hits strictly
+    // drop immediately OR a tiny local probe (+0.06 rad) drops hits while the opposite side does not
+    // (never look 20+ deg ahead, which would leap across a narrow neighboring tank and cause jitter).
+    let delta_yaw = wrap_angle_pi(cand_yaw - old_yaw);
+    let yaw_hits = hits_at(cand_yaw, base_pitch);
+    let yaw_escapes_obstacle = base_hits > 0
+        && yaw_hits <= base_hits
+        && delta_yaw.abs() > 1e-4
+        && hits_at(
+            wrap_angle_pi(old_yaw + delta_yaw.signum() * 0.06),
+            base_pitch,
+        ) < base_hits
+        && hits_at(
+            wrap_angle_pi(old_yaw - delta_yaw.signum() * 0.06),
+            base_pitch,
+        ) >= base_hits;
+    let mut resolved_yaw =
+        if yaw_hits == 0 || (base_hits > 0 && yaw_hits < base_hits) || yaw_escapes_obstacle {
+            cand_yaw
+        } else if base_hits == 0 {
             let mut lo = 0.0_f32;
             let mut hi = 1.0_f32;
             for _ in 0..6 {
                 let mid = 0.5 * (lo + hi);
-                if hits_at(resolved_yaw, old_pitch + delta_pitch * mid) == 0 {
+                let test_yaw = wrap_angle_pi(old_yaw + delta_yaw * mid);
+                if hits_at(test_yaw, base_pitch) == 0 {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
-            old_pitch + delta_pitch * lo
+            // Hold smoothly at the last clear angle with a small hysteresis margin so pressing
+            // against walls or neighboring tanks never chatters back and forth.
+            if (delta_yaw * lo).abs() < 0.0025 {
+                old_yaw
+            } else {
+                wrap_angle_pi(old_yaw + delta_yaw * lo * 0.88)
+            }
         } else {
-            old_pitch
+            old_yaw
         };
 
-    // 3) Passive wall deflection if chassis movement wedged the barrel into a solid block.
-    let mut best_hits = hits_at(resolved_yaw, resolved_pitch);
-    if best_hits > 0 && can_deflect {
-        let min_p = spec.turret.min_pitch_deg.to_radians();
-        let max_p = spec.turret.max_pitch_deg.to_radians();
-        let nudges: [(f32, f32); 10] = [
-            (0.05, 0.0),
-            (-0.05, 0.0),
-            (0.0, 0.05),
-            (0.10, 0.0),
-            (-0.10, 0.0),
-            (0.0, 0.10),
-            (0.16, 0.0),
-            (-0.16, 0.0),
-            (0.08, 0.06),
-            (-0.08, 0.06),
-        ];
-        let mut best_pose = (resolved_yaw, resolved_pitch);
-        for (dy, dp) in nudges {
-            let ty = wrap_angle_pi(resolved_yaw + dy);
-            let tp = (resolved_pitch + dp).clamp(min_p, max_p);
-            let h = hits_at(ty, tp);
-            if h < best_hits {
-                best_hits = h;
-                best_pose = (ty, tp);
-                if h == 0 {
-                    break;
+    // 2) Resolve gun elevation/depression independently at `resolved_yaw`.
+    let base_pitch_hits = hits_at(resolved_yaw, base_pitch);
+    let delta_pitch = cand_pitch - base_pitch;
+    let pitch_hits = hits_at(resolved_yaw, cand_pitch);
+    let pitch_escapes_obstacle = base_pitch_hits > 0
+        && pitch_hits <= base_pitch_hits
+        && delta_pitch.abs() > 1e-4
+        && hits_at(
+            resolved_yaw,
+            (base_pitch + delta_pitch.signum() * 0.06).clamp(min_p_lim, max_p_lim),
+        ) < base_pitch_hits
+        && hits_at(
+            resolved_yaw,
+            (base_pitch - delta_pitch.signum() * 0.06).clamp(min_p_lim, max_p_lim),
+        ) >= base_pitch_hits;
+    let mut resolved_pitch = if pitch_hits == 0
+        || (base_pitch_hits > 0 && pitch_hits < base_pitch_hits)
+        || pitch_escapes_obstacle
+    {
+        cand_pitch
+    } else if base_pitch_hits == 0 {
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..8 {
+            let mid = 0.5 * (lo + hi);
+            if hits_at(resolved_yaw, base_pitch + delta_pitch * mid) == 0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let clear_dist = (delta_pitch * lo).abs();
+        if clear_dist < PITCH_STEP_HYSTERESIS_RAD {
+            base_pitch
+        } else if delta_pitch < 0.0 {
+            let step = (clear_dist * 0.88).min((clear_dist - LIFT_CLEARANCE_MARGIN_RAD).max(0.0));
+            base_pitch - step
+        } else {
+            base_pitch + delta_pitch * lo * 0.88
+        }
+    } else {
+        base_pitch
+    };
+
+    // 3) Smooth minimal passive clearance ONLY when the barrel is currently intersecting geometry:
+    //   a) Try minimal binary-search pitch-up FIRST, probing `lift_cap` (+0.24 rad) before
+    //      `max_p_lim` so an overhead ceiling above `lift_cap` never blocks lifting into a clear
+    //      gap over a ground bump, while a taller berm still elevates over multiple ticks.
+    //   b) Only if pitch-up cannot reach a clear angle AND the hull actually translated/yawed
+    //      horizontally (ignoring suspension pitch/roll wobble), slide yaw smoothly toward clear side.
+    if can_deflect && hits_at(resolved_yaw, resolved_pitch) > 0 {
+        let lift_cap = (resolved_pitch + 0.24).min(max_p_lim);
+        let clear_bounds =
+            if lift_cap > resolved_pitch + 1e-4 && hits_at(resolved_yaw, lift_cap) == 0 {
+                Some((resolved_pitch, lift_cap))
+            } else if max_p_lim > lift_cap + 1e-4 && hits_at(resolved_yaw, max_p_lim) == 0 {
+                Some((lift_cap, max_p_lim))
+            } else {
+                None
+            };
+        if let Some((lo, hi)) = clear_bounds {
+            let target = find_clear_pitch(resolved_yaw, lo, hi, 10);
+            resolved_pitch = target.min(resolved_pitch + 0.24);
+        } else {
+            let hull_horiz_moving = v.chassis.vel.x.hypot(v.chassis.vel.z) > 0.35
+                || v.chassis.angular_vel.y.abs() > 0.15;
+            if hull_horiz_moving {
+                let mut best_clear_dy: Option<f32> = None;
+                for dir in [-1.0_f32, 1.0_f32] {
+                    let probe_max = 0.18_f32;
+                    if hits_at(
+                        wrap_angle_pi(resolved_yaw + dir * probe_max),
+                        resolved_pitch,
+                    ) == 0
+                    {
+                        let mut lo = 0.0_f32;
+                        let mut hi = probe_max;
+                        for _ in 0..6 {
+                            let mid = 0.5 * (lo + hi);
+                            if hits_at(wrap_angle_pi(resolved_yaw + dir * mid), resolved_pitch) == 0
+                            {
+                                hi = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                        if best_clear_dy.is_none_or(|prev| hi < prev.abs()) {
+                            best_clear_dy = Some(dir * hi);
+                        }
+                    }
+                }
+                if let Some(dy) = best_clear_dy {
+                    // Cap passive yaw slide to normal traverse step so the turret never snaps/oscillates.
+                    let step = dy.clamp(-0.035, 0.035);
+                    resolved_yaw = wrap_angle_pi(resolved_yaw + step);
                 }
             }
         }
-        resolved_yaw = best_pose.0;
-        resolved_pitch = best_pose.1;
     }
 
     v.turret.yaw_rad = resolved_yaw;
     v.turret.pitch_rad = resolved_pitch;
+
+    let arrested_yaw = wrap_angle_pi(cand_yaw - resolved_yaw).abs();
+    let arrested_pitch = (cand_pitch - resolved_pitch).abs();
+    let desired_rate = (wrap_angle_pi(cand_yaw - old_yaw).abs() + (cand_pitch - old_pitch).abs())
+        / FIXED_TICK_DT_S;
+    let thud = if (arrested_yaw > 0.002 || arrested_pitch > 0.002)
+        && desired_rate >= BARREL_THUD_MIN_RATE_RAD_S
+    {
+        let muzzle = main_barrel_world_segment_at(
+            geo,
+            spec,
+            chassis_pos,
+            chassis_rot,
+            resolved_yaw,
+            resolved_pitch,
+            rcws_yaw,
+            rcws_pitch,
+        )
+        .map(|(_, e, _)| e)
+        .unwrap_or(chassis_pos);
+        let intensity = (desired_rate / 0.8).clamp(0.35, 1.0);
+        Some((muzzle, intensity))
+    } else {
+        None
+    };
+    BarrelBlockOutcome::Blocked { thud }
+}
+
+/// World-space inverse-transformed cuboid obstacle from non-RCWS `.geo.json` bones
+/// (turret roof, gunner sight doghouse, CITV, hatches, hull) for generic multi-tank RCWS clearance.
+#[derive(Debug, Clone, Copy)]
+struct SelfObstacleBox {
+    world_to_cube: glam::Mat4,
+    min: glam::Vec3,
+    max: glam::Vec3,
+}
+
+fn collect_rcws_self_obstacles(
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+) -> Vec<SelfObstacleBox> {
+    let rcws_yaw_bone = spec.turret.rcws_yaw_bone.as_deref();
+    let rcws_pitch_bone = spec.turret.rcws_pitch_bone.as_deref();
+    let mut out = Vec::new();
+    for bone in &geo.bones {
+        if rcws_yaw_bone.is_some_and(|ry| is_descendant_bone(geo, &bone.name, ry))
+            || rcws_pitch_bone.is_some_and(|rp| is_descendant_bone(geo, &bone.name, rp))
+        {
+            continue;
+        }
+        let lower = bone.name.to_ascii_lowercase();
+        if lower.contains("wheel")
+            || lower.contains("track")
+            || lower.contains("idler")
+            || lower.contains("sprocket")
+        {
+            continue;
+        }
+        let Some(bone_mat) = bones.get(&bone.name) else {
+            continue;
+        };
+        for cube in &bone.cubes {
+            let sx = cube.size[0].abs();
+            let sy = cube.size[1].abs();
+            let sz = cube.size[2].abs();
+            // Skip tiny rivets/bolts and tall thin whip radio antennas.
+            if sx.max(sy).max(sz) < 1.5 {
+                continue;
+            }
+            if sx.min(sz) < 1.5 && sy > 4.0 {
+                continue;
+            }
+            // Only upper hull, turret roof, sights, hatches, and barrel can obstruct roof-mounted RCWS.
+            let floor_cut_geo = 0.875 * spec.units_per_meter.max(1.0);
+            if cube.origin[1] + sy < floor_cut_geo {
+                continue;
+            }
+            let cube_mat = if let Some(rot_deg) = cube.rotation {
+                let p = glam::Vec3::from_array(cube.pivot.unwrap_or(bone.pivot));
+                let r = sector0_data::geo::bedrock_rotation_to_quat(rot_deg);
+                bone_mat
+                    * glam::Mat4::from_translation(p)
+                    * glam::Mat4::from_quat(r)
+                    * glam::Mat4::from_translation(-p)
+            } else {
+                bone_mat
+            };
+            let world_to_cube = cube_mat.inverse();
+            if !world_to_cube.is_finite() {
+                continue;
+            }
+            let inf = cube.inflate.max(0.0);
+            let min = glam::Vec3::new(
+                cube.origin[0] - inf,
+                cube.origin[1] - inf,
+                cube.origin[2] - inf,
+            );
+            let max = glam::Vec3::new(
+                cube.origin[0] + cube.size[0] + inf,
+                cube.origin[1] + cube.size[1] + inf,
+                cube.origin[2] + cube.size[2] + inf,
+            );
+            out.push(SelfObstacleBox {
+                world_to_cube,
+                min,
+                max,
+            });
+        }
+    }
+    out
+}
+
+fn segment_hits_self_obstacles(
+    obstacles: &[SelfObstacleBox],
+    start_world: glam::Vec3,
+    end_world: glam::Vec3,
+    pad_geo: f32,
+) -> bool {
+    let pad = glam::Vec3::splat(pad_geo.max(0.0));
+    for obs in obstacles {
+        let o = obs.world_to_cube.transform_point3(start_world);
+        let e = obs.world_to_cube.transform_point3(end_world);
+        let d = e - o;
+        let len = d.length();
+        if !len.is_finite() || len < 1e-5 {
+            continue;
+        }
+        if ray_aabb_hit_dist(o, d / len, obs.min - pad, obs.max + pad, len).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn rcws_world_ray_at_pitch(
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    v: &Vehicle,
+    rcws_pitch_rad: f32,
+) -> Option<(glam::Vec3, glam::Vec3, glam::Vec3)> {
+    let rcws_w = spec.weapons.iter().find(|w| w.role == WeaponRole::RcwsMg)?;
+    let bones = BoneWorldTransforms::from_vehicle_pose(
+        geo,
+        spec,
+        v.chassis.pos,
+        v.chassis.rotation(),
+        v.turret.yaw_rad,
+        v.turret.pitch_rad,
+        v.turret.rcws_yaw_rad,
+        rcws_pitch_rad,
+    );
+    let mat = bones.get(&rcws_w.parent_bone)?;
+    let pivot_geo = spec
+        .turret
+        .rcws_pitch_bone
+        .as_deref()
+        .and_then(|n| geo.find_bone(n))
+        .or_else(|| geo.find_bone(&rcws_w.parent_bone))
+        .map(|b| glam::Vec3::from_array(b.pivot))
+        .unwrap_or(glam::Vec3::ZERO);
+    let pivot_w = mat.transform_point3(pivot_geo);
+    let muzzle_w = mat.transform_point3(glam::Vec3::from_array(rcws_w.muzzle_pos));
+    let dir_w = mat
+        .transform_vector3(glam::Vec3::from_array(rcws_w.muzzle_dir))
+        .normalize_or_zero();
+    if !pivot_w.is_finite() || !muzzle_w.is_finite() || dir_w.length_squared() < 1e-6 {
+        return None;
+    }
+    Some((pivot_w, muzzle_w, dir_w))
+}
+
+/// Elevates the RCWS gun cleanly over any own-vehicle `.geo.json` roof obstruction (sight doghouse,
+/// CITV, hatches, turret cheeks) so the roof MG never clips through its own tank.
+/// Returns `true` if the gun had to be pushed upward to clear own-vehicle geometry (inhibiting self-fire).
+fn enforce_rcws_self_clearance(
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    v: &mut Vehicle,
+    obstacles: &[SelfObstacleBox],
+) -> bool {
+    if v.damage.turret_detached || obstacles.is_empty() {
+        return false;
+    }
+    let Some((pivot_w, muzzle_w, dir_w)) =
+        rcws_world_ray_at_pitch(geo, spec, v, v.turret.rcws_pitch_rad)
+    else {
+        return false;
+    };
+    let barrel_len = (muzzle_w - pivot_w).length().max(0.5);
+    // Trace along the true bore centerline ending at `muzzle_w` (not lower trunnion pivot) so -1.3 deg 40m fire clears GPS doghouse cleanly.
+    let start_w = muzzle_w - dir_w * (barrel_len - 0.22).max(0.1);
+    let check_end_w = muzzle_w + dir_w * 0.28;
+    if !segment_hits_self_obstacles(obstacles, start_w, check_end_w, RCWS_BARREL_CLEARANCE_GEO) {
+        return false;
+    }
+
+    let max_pitch = spec.turret.rcws_max_pitch_deg.to_radians();
+    let cur_pitch = v.turret.rcws_pitch_rad;
+    if cur_pitch >= max_pitch {
+        return true;
+    }
+
+    // Find lowest non-clipping elevation above current pitch (coarse 2-deg sweep + 5-step binary refine).
+    let step_rad = 2.0_f32.to_radians();
+    let mut hi = cur_pitch;
+    let mut found_clear = false;
+    while hi < max_pitch {
+        hi = (hi + step_rad).min(max_pitch);
+        if let Some((p, m, d)) = rcws_world_ray_at_pitch(geo, spec, v, hi) {
+            let len = (m - p).length().max(0.5);
+            if !segment_hits_self_obstacles(
+                obstacles,
+                m - d * (len - 0.22).max(0.1),
+                m + d * 0.28,
+                RCWS_BARREL_CLEARANCE_GEO,
+            ) {
+                found_clear = true;
+                break;
+            }
+        }
+    }
+    if !found_clear {
+        v.turret.rcws_pitch_rad = max_pitch;
+        return true;
+    }
+    let mut lo = (hi - step_rad).max(cur_pitch);
+    for _ in 0..5 {
+        let mid = 0.5 * (lo + hi);
+        if let Some((p, m, d)) = rcws_world_ray_at_pitch(geo, spec, v, mid) {
+            let len = (m - p).length().max(0.5);
+            if segment_hits_self_obstacles(
+                obstacles,
+                m - d * (len - 0.22).max(0.1),
+                m + d * 0.28,
+                RCWS_BARREL_CLEARANCE_GEO,
+            ) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+    v.turret.rcws_pitch_rad = hi.clamp(cur_pitch, max_pitch);
+    true
+}
+
+fn is_rcws_fire_line_blocked_by_self(
+    geo: &GeoModel,
+    obstacles: &[SelfObstacleBox],
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    pivot_world: glam::DVec3,
+    muzzle_world: glam::DVec3,
+    dir_d: glam::DVec3,
+) -> bool {
+    let dir_f = dir_d.as_vec3();
+    let barrel_len = (muzzle_world - pivot_world).length().max(0.5);
+    let bore_start = muzzle_world - dir_d * (barrel_len - 0.22).max(0.1);
+    let start_f = bore_start.as_vec3();
+    let end_f = (muzzle_world + dir_d * f64::from(RCWS_FIRE_CHECK_DIST_M)).as_vec3();
+    if segment_hits_self_obstacles(obstacles, start_f, end_f, 0.20) {
+        return true;
+    }
+    let max_dist = (muzzle_world - bore_start).length() as f32 + RCWS_FIRE_CHECK_DIST_M;
+    let rcws_yaw_bone = spec.turret.rcws_yaw_bone.as_deref();
+    let rcws_pitch_bone = spec.turret.rcws_pitch_bone.as_deref();
+    trace_armor_layers(spec, bones, bore_start, dir_d)
+        .into_iter()
+        .find(|hit| {
+            // Skip any gun-shield / armored housing plate mounted on the RCWS itself.
+            let parent = spec
+                .armor_plates
+                .get(hit.plate_index)
+                .map(|p| p.parent_bone.as_str())
+                .unwrap_or("");
+            !(rcws_yaw_bone.is_some_and(|ry| is_descendant_bone(geo, parent, ry))
+                || rcws_pitch_bone.is_some_and(|rp| is_descendant_bone(geo, parent, rp)))
+        })
+        .is_some_and(|hit| hit.t_enter <= max_dist && dir_f.length_squared() > 0.5)
 }
 
 fn seat_world_pos(geo: &GeoModel, spec: &VehicleSpec, v: &Vehicle, seat_id: &str) -> Option<DVec3> {
@@ -1142,7 +1848,8 @@ fn process_vehicle_client_packets(
                         .find(|s| s.id == occ.seat_id)
                         .and_then(|s| s.optic_id.as_deref())
                         .and_then(|oid| spec.optics.iter().find(|o| o.id == oid));
-                    if optic.is_some_and(|o| o.has_lrf) {
+                    let optics_ok = !v.damage.firepower_factors().optics_damaged;
+                    if optic.is_some_and(|o| o.has_lrf) && optics_ok {
                         let o = optic
                             .and_then(|op| {
                                 bones
@@ -1213,7 +1920,23 @@ fn process_vehicle_client_packets(
                     }
                 }
                 if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity) {
-                    v.lrf_distance_m = hit_dist;
+                    let clamped_dist =
+                        hit_dist.filter(|&d| d.is_finite() && (1.0..=4000.0).contains(&d));
+                    v.lrf_distance_m = clamped_dist;
+                    v.lrf_zero_m = clamped_dist;
+                    if clamped_dist.is_some() {
+                        let cue = ServerMessage::VehicleCue(VehicleCueMsg {
+                            vehicle_id: v.id,
+                            kind: VehicleCueKind::CrewVoice(CrewVoiceKind::RangeMeasured),
+                            pos: v.chassis.pos.to_array(),
+                            intensity: 1.0,
+                        });
+                        if let Some(session) =
+                            players.get(pkt.entity).ok().map(|(_, o, _, _, _, _)| o.0)
+                        {
+                            send_sector0_to_player(&mut packets, session, &cue);
+                        }
+                    }
                 }
             }
             sector0_protocol::ClientMessage::SmokeDeploy => {
@@ -1293,6 +2016,7 @@ fn apply_vehicle_input(
     if !msg.throttle.is_finite()
         || !msg.steer.is_finite()
         || !msg.aim_world.iter().all(|v| v.is_finite())
+        || !msg.commander_aim_world.iter().all(|v| v.is_finite())
     {
         return;
     }
@@ -1314,15 +2038,27 @@ fn apply_vehicle_input(
     if v.damage.knocked_out {
         return;
     }
-    let main_ammo_len = catalog
-        .get(&v.spec_id)
+    let spec_opt = catalog.get(&v.spec_id);
+    let main_ammo_len = spec_opt
         .and_then(|s| s.weapons.iter().find(|w| w.role == WeaponRole::MainCannon))
         .map_or(0, |w| w.ammo_ids.len());
     let valid_ammo_slot = usize::from(msg.selected_ammo_slot) < main_ammo_len;
+    let has_ess = spec_opt.is_some_and(|s| s.mobility.has_ess);
+    let has_ir_spotlight = spec_opt.is_some_and(|s| s.optics.iter().any(|o| o.has_ir_spotlight));
+    let has_commander_sight = spec_opt.is_some_and(|s| {
+        s.optics
+            .iter()
+            .any(|o| o.id.contains("commander") || o.id.contains("citv"))
+    });
     let aim_world = glam::DVec3::new(
         f64::from(msg.aim_world[0]),
         f64::from(msg.aim_world[1]),
         f64::from(msg.aim_world[2]),
+    );
+    let commander_aim_world = glam::DVec3::new(
+        f64::from(msg.commander_aim_world[0]),
+        f64::from(msg.commander_aim_world[1]),
+        f64::from(msg.commander_aim_world[2]),
     );
     let snap = PlayerControlSnapshot {
         player,
@@ -1337,8 +2073,39 @@ fn apply_vehicle_input(
         stabilizer_on: msg.stabilizer_on,
         optic_mode: msg.optic_mode,
         optic_zoom_index: msg.optic_zoom_index,
+        repair_requested: msg.repair_requested,
+        ess_on: msg.ess_on,
+        ir_spotlight_on: msg.ir_spotlight_on,
+        hunter_killer_active: msg.hunter_killer_active,
+        commander_slew_requested: msg.commander_slew_requested,
+        commander_aim_world,
     };
     let gunner_occupied = v.gunner_control.is_some();
+    let controls_main = matches!(occ.role, SeatRole::GunnerOverride)
+        || (matches!(occ.role, SeatRole::DriverMain) && !gunner_occupied);
+    if matches!(occ.role, SeatRole::DriverMain) {
+        v.ess_active = msg.ess_on && has_ess && v.damage.mobility_factors().can_drive;
+    }
+    if controls_main || matches!(occ.role, SeatRole::CommanderSight) {
+        v.ir_spotlight_on = msg.ir_spotlight_on && has_ir_spotlight;
+        let next_hk = msg.hunter_killer_active && has_commander_sight;
+        if next_hk && !v.hunter_killer_active {
+            // Latch current world turret azimuth on entering Hunter-Killer mode.
+            let world_turret_fwd = v.chassis.rotation()
+                * glam::Quat::from_rotation_y(v.turret.yaw_rad)
+                * glam::Vec3::NEG_Z;
+            let world_yaw = (-world_turret_fwd.x).atan2(-world_turret_fwd.z);
+            v.hunter_killer_hold_yaw_world = Some(world_yaw);
+            v.hunter_killer_slew_target = None;
+        } else if !next_hk {
+            v.hunter_killer_hold_yaw_world = None;
+            v.hunter_killer_slew_target = None;
+        }
+        v.hunter_killer_active = next_hk;
+        if next_hk && msg.commander_slew_requested {
+            v.hunter_killer_slew_target = Some(commander_aim_world);
+        }
+    }
     match occ.role {
         SeatRole::DriverMain => {
             v.headlights_on = msg.headlights_on;
@@ -1739,12 +2506,69 @@ fn compute_turret_envelope_local(
     found.then_some((pivot_m, min_m, max_m))
 }
 
+struct TankRamOutcome {
+    clang: Option<(u32, glam::DVec3, f32)>,
+    track_snaps: [Option<(u32, glam::DVec3)>; 2],
+}
+
+fn apply_ram_kinetic_damage(
+    v: &mut Vehicle,
+    contact_world: glam::DVec3,
+    impact_energy: f32,
+    closing_speed: f32,
+) -> bool {
+    if v.damage.knocked_out || impact_energy <= 1.0 {
+        return false;
+    }
+    let inv_rot = v.chassis.rotation().inverse();
+    let local_c = inv_rot * (contact_world - v.chassis.pos).as_vec3();
+    let track_id = if local_c.x <= 0.0 {
+        "left_track"
+    } else {
+        "right_track"
+    };
+    let mut track_snapped = false;
+    for m in &mut v.damage.modules {
+        if m.id == track_id && !m.destroyed && m.hp > 0.0 {
+            let was_intact = !m.destroyed && m.hp > 0.0;
+            m.hp = (m.hp - impact_energy).max(0.0);
+            if m.hp <= 0.0 {
+                m.destroyed = true;
+                if was_intact {
+                    track_snapped = true;
+                }
+            }
+        } else if matches!(m.kind, ModuleKind::Transmission | ModuleKind::Engine)
+            && m.id != "left_track"
+            && m.id != "right_track"
+            && !m.destroyed
+            && m.hp > 0.0
+        {
+            let drivetrain_dmg = impact_energy * 0.30;
+            m.hp = (m.hp - drivetrain_dmg).max(0.0);
+            if m.hp <= 0.0 {
+                m.destroyed = true;
+            }
+        } else if closing_speed >= 10.0 && m.kind.is_crew() && !m.destroyed && m.hp > 0.0 {
+            let shock = ((closing_speed - 9.0) * 4.5).clamp(4.0, 28.0);
+            m.hp = (m.hp - shock).max(1.0);
+        }
+    }
+    track_snapped
+}
+
+/// War Thunder-style tank-vs-tank ramming & shoving:
+/// - Smooth capped Baumgarte separation (`<= 0.28 m/tick`) to eliminate jitter/teleport spikes
+/// - Heavy-steel inelastic impulse (`e = 0.08`) + tangential scraping friction + yaw spin
+/// - Sustained throttle bulldozing shove so heavy tanks push wrecks and lighter vehicles smoothly
+/// - High-speed (`>= 5.0 m/s`) mass-weighted ram damage to tracks/transmission/crew + hull rock
 fn resolve_tank_pair_obb_collision(
     a: &mut Vehicle,
     spec_a: &VehicleSpec,
     b: &mut Vehicle,
     spec_b: &VehicleSpec,
-) {
+    dt: f32,
+) -> Option<TankRamOutcome> {
     let half_a = vehicle_hull_half_extents_m(spec_a);
     let half_b = vehicle_hull_half_extents_m(spec_b);
 
@@ -1753,7 +2577,7 @@ fn resolve_tank_pair_obb_collision(
     let b_min_y = b.chassis.pos.y;
     let b_max_y = b.chassis.pos.y + f64::from(half_b.y * 2.0);
     if a_max_y <= b_min_y || b_max_y <= a_min_y {
-        return;
+        return None;
     }
 
     let rot_a = a.chassis.rotation();
@@ -1764,7 +2588,7 @@ fn resolve_tank_pair_obb_collision(
     let b_r = horiz_axis(rot_b * glam::Vec3::X);
     let b_f = horiz_axis(rot_b * glam::Vec3::NEG_Z);
     if a_r.length_squared() < 0.5 || b_r.length_squared() < 0.5 {
-        return;
+        return None;
     }
 
     let c_a = glam::Vec2::new(a.chassis.pos.x as f32, a.chassis.pos.z as f32);
@@ -1780,7 +2604,7 @@ fn resolve_tank_pair_obb_collision(
         let d = delta.dot(axis);
         let overlap = proj_a + proj_b - d.abs();
         if overlap <= 0.0 {
-            return;
+            return None;
         }
         if overlap < min_overlap {
             min_overlap = overlap;
@@ -1795,11 +2619,13 @@ fn resolve_tank_pair_obb_collision(
     let inv_sum = inv_ma + inv_mb;
 
     let n = glam::Vec3::new(best_axis.x, 0.0, best_axis.y);
-    let sep = min_overlap.min(1.5);
-    a.chassis.pos -= n.as_dvec3() * f64::from(sep * (inv_ma / inv_sum));
-    b.chassis.pos += n.as_dvec3() * f64::from(sep * (inv_mb / inv_sum));
+    const SLOP: f32 = 0.015;
+    let sep = ((min_overlap - SLOP).max(0.0) * 0.72).min(0.28);
+    if sep > 0.0 {
+        a.chassis.pos -= n.as_dvec3() * f64::from(sep * (inv_ma / inv_sum));
+        b.chassis.pos += n.as_dvec3() * f64::from(sep * (inv_mb / inv_sum));
+    }
 
-    // Contact point approximation: midpoint of clamped OBB closest points in XZ.
     let clamp_to_obb =
         |pt: glam::Vec2, c: glam::Vec2, ax_r: glam::Vec2, ax_f: glam::Vec2, hw: f32, hl: f32| {
             let rel = pt - c;
@@ -1810,6 +2636,11 @@ fn resolve_tank_pair_obb_collision(
     let q_a = clamp_to_obb(c_b, c_a, a_r, a_f, half_a.x, half_a.z);
     let q_b = clamp_to_obb(c_a, c_b, b_r, b_f, half_b.x, half_b.z);
     let contact = (q_a + q_b) * 0.5;
+    let contact_world = glam::DVec3::new(
+        f64::from(contact.x),
+        (a.chassis.pos.y + b.chassis.pos.y) * 0.5 + 1.0,
+        f64::from(contact.y),
+    );
     let r_a = glam::Vec3::new(contact.x - c_a.x, 0.0, contact.y - c_a.y);
     let r_b = glam::Vec3::new(contact.x - c_b.x, 0.0, contact.y - c_b.y);
 
@@ -1822,20 +2653,114 @@ fn resolve_tank_pair_obb_collision(
         a.chassis.vel.as_vec3() + glam::Vec3::new(0.0, a.chassis.angular_vel.y, 0.0).cross(r_a);
     let v_b =
         b.chassis.vel.as_vec3() + glam::Vec3::new(0.0, b.chassis.angular_vel.y, 0.0).cross(r_b);
-    let v_n = (v_b - v_a).dot(n);
+    let rel_v = v_b - v_a;
+    let v_n = rel_v.dot(n);
+    let closing_speed = (-v_n).max(0.0);
+
     if v_n < 0.0 {
-        const RESTITUTION: f32 = 0.15;
+        const RESTITUTION: f32 = 0.08;
         let ra_xn_y = r_a.cross(n).y;
         let rb_xn_y = r_b.cross(n).y;
         let denom = inv_ma + inv_mb + (ra_xn_y * ra_xn_y) / i_yy_a + (rb_xn_y * rb_xn_y) / i_yy_b;
         if denom > 1e-6 {
-            let j = -(1.0 + RESTITUTION) * v_n / denom;
-            a.chassis.vel -= n.as_dvec3() * f64::from(j * inv_ma);
-            b.chassis.vel += n.as_dvec3() * f64::from(j * inv_mb);
-            a.chassis.angular_vel.y -= (ra_xn_y * j) / i_yy_a;
-            b.chassis.angular_vel.y += (rb_xn_y * j) / i_yy_b;
+            let j_n = -(1.0 + RESTITUTION) * v_n / denom;
+            a.chassis.vel -= n.as_dvec3() * f64::from(j_n * inv_ma);
+            b.chassis.vel += n.as_dvec3() * f64::from(j_n * inv_mb);
+            a.chassis.angular_vel.y =
+                (a.chassis.angular_vel.y - (ra_xn_y * j_n) / i_yy_a).clamp(-1.8, 1.8);
+            b.chassis.angular_vel.y =
+                (b.chassis.angular_vel.y + (rb_xn_y * j_n) / i_yy_b).clamp(-1.8, 1.8);
+
+            // Tangential steel-on-steel scraping friction resists sideways sliding cleanly.
+            let t_vec = glam::Vec3::new(-n.z, 0.0, n.x);
+            let v_t = rel_v.dot(t_vec);
+            let ra_xt_y = r_a.cross(t_vec).y;
+            let rb_xt_y = r_b.cross(t_vec).y;
+            let denom_t =
+                inv_ma + inv_mb + (ra_xt_y * ra_xt_y) / i_yy_a + (rb_xt_y * rb_xt_y) / i_yy_b;
+            if denom_t > 1e-6 {
+                let j_t = (-v_t / denom_t).clamp(-0.32 * j_n, 0.32 * j_n);
+                a.chassis.vel -= t_vec.as_dvec3() * f64::from(j_t * inv_ma);
+                b.chassis.vel += t_vec.as_dvec3() * f64::from(j_t * inv_mb);
+                a.chassis.angular_vel.y =
+                    (a.chassis.angular_vel.y - (ra_xt_y * j_t) / i_yy_a).clamp(-1.8, 1.8);
+                b.chassis.angular_vel.y =
+                    (b.chassis.angular_vel.y + (rb_xt_y * j_t) / i_yy_b).clamp(-1.8, 1.8);
+            }
         }
     }
+
+    // Sustained War Thunder bulldozing: a mobile tank holding throttle INTO another tank transfers
+    // smooth continuous tractive push; reversing never pulls the parked target toward the reverser.
+    let mob_a = a.damage.mobility_factors();
+    let mob_b = b.damage.mobility_factors();
+    let thr_a = if !a.damage.knocked_out && !a.repair_active && mob_a.can_drive {
+        a.driver_control.as_ref().map_or(0.0, |c| c.throttle) * mob_a.engine_power_mult
+    } else {
+        0.0
+    };
+    let thr_b = if !b.damage.knocked_out && !b.repair_active && mob_b.can_drive {
+        b.driver_control.as_ref().map_or(0.0, |c| c.throttle) * mob_b.engine_power_mult
+    } else {
+        0.0
+    };
+    let drive_a_along_n = (thr_a * a_f.dot(best_axis)).max(0.0);
+    let drive_b_along_n = (thr_b * b_f.dot(-best_axis)).max(0.0);
+    let net_push = drive_a_along_n * (spec_a.mobility.engine_power_hp.max(200.0) / 1500.0)
+        - drive_b_along_n * (spec_b.mobility.engine_power_hp.max(200.0) / 1500.0);
+    if net_push.abs() > 0.12 {
+        let shove_accel = (net_push * 4.8).clamp(-5.0, 5.0);
+        let dv = shove_accel * dt;
+        // Pusher advances at reduced bulldoze speed while target yields proportionally to mass.
+        let total_m = mass_a + mass_b;
+        let dv_a = dv * (mass_a / total_m) * 0.55;
+        let dv_b = dv * (mass_a / total_m);
+        if net_push > 0.0 {
+            a.chassis.vel += n.as_dvec3() * f64::from(dv_a);
+            b.chassis.vel += n.as_dvec3() * f64::from(dv_b);
+        } else {
+            let dv_a2 = dv * (mass_b / total_m);
+            let dv_b2 = dv * (mass_b / total_m) * 0.55;
+            a.chassis.vel += n.as_dvec3() * f64::from(dv_a2);
+            b.chassis.vel += n.as_dvec3() * f64::from(dv_b2);
+        }
+    }
+
+    let mut out = TankRamOutcome {
+        clang: None,
+        track_snaps: [None, None],
+    };
+    if closing_speed >= 1.4 && (a.ram_impact_cooldown_s <= 0.0 || b.ram_impact_cooldown_s <= 0.0) {
+        // Subtle heavy-steel suspension rock along the collision axis.
+        let rock_a = (closing_speed * 0.022 * (mass_b / (mass_a + mass_b))).min(0.22);
+        let rock_b = (closing_speed * 0.022 * (mass_a / (mass_a + mass_b))).min(0.22);
+        let n_loc_a = rot_a.inverse() * n;
+        let n_loc_b = rot_b.inverse() * (-n);
+        a.chassis.angular_vel.x = (a.chassis.angular_vel.x + n_loc_a.z * rock_a).clamp(-0.6, 0.6);
+        a.chassis.angular_vel.z = (a.chassis.angular_vel.z - n_loc_a.x * rock_a).clamp(-0.6, 0.6);
+        b.chassis.angular_vel.x = (b.chassis.angular_vel.x + n_loc_b.z * rock_b).clamp(-0.6, 0.6);
+        b.chassis.angular_vel.z = (b.chassis.angular_vel.z - n_loc_b.x * rock_b).clamp(-0.6, 0.6);
+
+        let intensity = (closing_speed / 8.0).clamp(0.35, 1.0);
+        out.clang = Some((a.id, contact_world, intensity));
+        a.ram_impact_cooldown_s = 0.55;
+        b.ram_impact_cooldown_s = 0.55;
+
+        // High-speed kinetic ramming damage (>= 5.0 m/s): heavier tank inflicts heavier track/drivetrain shock.
+        if closing_speed >= 5.0 {
+            let total_m = mass_a + mass_b;
+            let excess = closing_speed - 4.0;
+            let dmg_to_b = (mass_a / total_m) * excess * 18.0;
+            let dmg_to_a = (mass_b / total_m) * excess * 18.0;
+            if apply_ram_kinetic_damage(a, contact_world, dmg_to_a, closing_speed) {
+                out.track_snaps[0] = Some((a.id, contact_world));
+            }
+            if apply_ram_kinetic_damage(b, contact_world, dmg_to_b, closing_speed) {
+                out.track_snaps[1] = Some((b.id, contact_world));
+            }
+        }
+    }
+    Some(out)
 }
 
 struct VehicleCollisionSnapshot {
@@ -1848,6 +2773,7 @@ struct VehicleCollisionSnapshot {
     turret_detached: bool,
     turret_envelope: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>,
     barrel: Option<BarrelSweepSegment>,
+    detached_turret: Option<DetachedTurretState>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1858,6 +2784,8 @@ pub fn step_vehicles(
     blocks: Option<Res<Blocks>>,
     mut journal: ResMut<SectorRestoreJournalRes>,
     mut tick_broken: ResMut<TickBrokenBlocks>,
+    mut next_ids: ResMut<NextIds>,
+    mut smoke_clouds: ResMut<SmokeClouds>,
     mut sets: MessageWriter<BlockSetRequest>,
     mut projectiles: MessageWriter<SpawnProjectileRequest>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
@@ -1883,6 +2811,54 @@ pub fn step_vehicles(
         net_ids.insert(pe, player_network_id(owner.0) as u32);
         if let Some(o) = occ {
             seated_entities.insert(pe, o.vehicle_entity);
+        }
+    }
+
+    // 0) Pre-collect world OBBs for barrel-vs-tank/detached-turret and detached-turret-vs-hull collisions.
+    let mut barrel_obstacles: Vec<BarrelObstacleObb> = Vec::new();
+    let mut hull_obstacles: Vec<TurretObstacleObb> = Vec::new();
+    for (_, v) in vehicles.iter() {
+        let Some(spec) = catalog.get(&v.spec_id) else {
+            continue;
+        };
+        let rot = v.chassis.rotation();
+        let half = vehicle_hull_half_extents_m(spec);
+        let hull_center = v.chassis.pos + (rot * glam::Vec3::new(0.0, half.y, 0.0)).as_dvec3();
+        hull_obstacles.push(TurretObstacleObb {
+            center: hull_center,
+            rot,
+            half,
+        });
+        barrel_obstacles.push(BarrelObstacleObb {
+            owner_vehicle_id: v.id,
+            center: hull_center,
+            inv_rot: rot.inverse(),
+            half,
+        });
+        if !v.damage.turret_detached
+            && let Some(geo) = catalog.geo(&v.spec_id)
+            && let Some((t_pivot, t_min, t_max)) = compute_turret_envelope_local(spec, geo)
+        {
+            let t_half = (t_max - t_min) * 0.5;
+            let t_local_c = (t_min + t_max) * 0.5 - t_pivot;
+            let t_world_rot = rot * glam::Quat::from_rotation_y(v.turret.yaw_rad);
+            let t_center = v.chassis.pos + (rot * t_pivot + t_world_rot * t_local_c).as_dvec3();
+            barrel_obstacles.push(BarrelObstacleObb {
+                owner_vehicle_id: v.id,
+                center: t_center,
+                inv_rot: t_world_rot.inverse(),
+                half: t_half,
+            });
+        }
+        if let Some(dt_state) = v.detached_turret {
+            let dt_rot = dt_state.rotation();
+            let dt_center = dt_state.pos + (dt_rot * TURRET_OBB_CENTER).as_dvec3();
+            barrel_obstacles.push(BarrelObstacleObb {
+                owner_vehicle_id: 0,
+                center: dt_center,
+                inv_rot: dt_rot.inverse(),
+                half: TURRET_OBB_HALF,
+            });
         }
     }
 
@@ -1973,7 +2949,69 @@ pub fn step_vehicles(
         } else {
             None
         };
-        let drive_input = if mob_factors.can_drive {
+        let crew_sessions: Vec<PlayerSession> = v
+            .seats
+            .values()
+            .filter_map(|pe| owner_sessions.get(pe).copied())
+            .collect();
+
+        // Field repair (`R`) state machine: requires stopped vehicle and damaged repairable modules;
+        // cancels cleanly on throttle/steer, untoggle, knockout, or empty seats without leaking HP.
+        let any_repair_req = driver_snap.as_ref().is_some_and(|s| s.repair_requested)
+            || gunner_snap.as_ref().is_some_and(|s| s.repair_requested)
+            || v.rcws_control.as_ref().is_some_and(|s| s.repair_requested);
+        let wants_move = driver_snap
+            .as_ref()
+            .is_some_and(|s| s.throttle.abs() > 0.1 || s.steer.abs() > 0.1);
+        let horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
+        if v.repair_active {
+            if v.damage.knocked_out
+                || v.seats.is_empty()
+                || !any_repair_req
+                || wants_move
+                || horiz_speed > 0.8
+            {
+                v.repair_active = false;
+                v.repair_elapsed_s = 0.0;
+                v.repair_duration_s = 0.0;
+            } else {
+                v.repair_elapsed_s += dt;
+                if v.repair_elapsed_s >= v.repair_duration_s {
+                    v.damage.repair_damaged_modules();
+                    v.repair_active = false;
+                    v.repair_elapsed_s = 0.0;
+                    v.repair_duration_s = 0.0;
+                    send_crew_voice(
+                        &mut packets,
+                        &crew_sessions,
+                        v.id,
+                        v.chassis.pos,
+                        CrewVoiceKind::RepairDone,
+                    );
+                }
+            }
+        } else if !v.damage.knocked_out
+            && !v.seats.is_empty()
+            && any_repair_req
+            && !wants_move
+            && horiz_speed < 0.5
+        {
+            let broken = v.damage.damaged_repairable_count();
+            if broken > 0 {
+                v.repair_active = true;
+                v.repair_elapsed_s = 0.0;
+                v.repair_duration_s = (10.0 + broken as f32 * 4.0).clamp(10.0, 26.0);
+                send_crew_voice(
+                    &mut packets,
+                    &crew_sessions,
+                    v.id,
+                    v.chassis.pos,
+                    CrewVoiceKind::RepairStarted,
+                );
+            }
+        }
+
+        let drive_input = if mob_factors.can_drive && !v.repair_active {
             driver_snap.as_ref().map_or(
                 DriveInput {
                     throttle: 0.0,
@@ -2003,10 +3041,33 @@ pub fn step_vehicles(
             step_chassis(&mut v.chassis, &drive_input, spec, &query, dt, 4, mobility);
         }
 
+        v.reconcile_per_slot_ammo();
+        v.barrel_thud_cooldown_s = (v.barrel_thud_cooldown_s - dt).max(0.0);
+        v.ram_impact_cooldown_s = (v.ram_impact_cooldown_s - dt).max(0.0);
+        if !mob_factors.can_drive || v.damage.knocked_out {
+            v.ess_active = false;
+        }
+
         let firepower = v.damage.firepower_factors();
-        let turret_aim = gunner_snap
+        if firepower.optics_damaged {
+            v.lrf_zero_m = None;
+        }
+        let base_turret_aim = gunner_snap
             .as_ref()
             .map_or_else(|| default_aim_ahead(&v), |s| s.aim_world);
+        let mut turret_aim = if v.hunter_killer_active {
+            if let Some(slew_target) = v.hunter_killer_slew_target {
+                slew_target
+            } else if let Some(hold_yaw) = v.hunter_killer_hold_yaw_world {
+                let dir =
+                    glam::DVec3::new(-f64::from(hold_yaw.sin()), 0.0, -f64::from(hold_yaw.cos()));
+                v.chassis.pos + dir * 100.0 + glam::DVec3::Y * 2.0
+            } else {
+                base_turret_aim
+            }
+        } else {
+            base_turret_aim
+        };
         let rcws_occupied = v.seats.iter().any(|(sid, _)| {
             spec.seats
                 .iter()
@@ -2017,7 +3078,7 @@ pub fn step_vehicles(
         } else {
             None
         };
-        let rcws_aim = rcws_snap.as_ref().map_or(turret_aim, |s| s.aim_world);
+        let rcws_aim = rcws_snap.as_ref().map_or(base_turret_aim, |s| s.aim_world);
 
         let chassis_rot = v.chassis.rotation();
         let chassis_pos = v.chassis.pos;
@@ -2042,6 +3103,30 @@ pub fn step_vehicles(
                 yaw_p + (up * delta_h).as_dvec3()
             })
             .unwrap_or(chassis_pos);
+
+        // Apply LRF FCS automatic ballistic elevation lead for the currently chambered main shell.
+        if let Some(zero_m) = v.lrf_zero_m
+            && !firepower.optics_damaged
+            && let Some(loaded_shell) = spec
+                .weapons
+                .iter()
+                .find(|w| w.role == WeaponRole::MainCannon)
+                .and_then(|w| {
+                    w.ammo_ids
+                        .get(usize::from(v.loaded_ammo_slot))
+                        .or_else(|| w.ammo_ids.first())
+                })
+                .and_then(|id| spec.find_shell(id))
+        {
+            let elev_rad =
+                compute_ballistic_elevation_rad(zero_m, loaded_shell.muzzle_velocity_mps, 9.81);
+            if elev_rad > 1e-5 {
+                let d = turret_aim - turret_pivot;
+                let delta_xz = d.x.hypot(d.z).max(1.0);
+                turret_aim.y += delta_xz * f64::from(elev_rad.tan());
+            }
+        }
+
         let old_turret_yaw = v.turret.yaw_rad;
         let old_turret_pitch = v.turret.pitch_rad;
         step_turret(
@@ -2055,23 +3140,61 @@ pub fn step_vehicles(
             firepower.turret_traverse_mult,
         );
         let can_deflect = !v.damage.knocked_out && firepower.turret_traverse_mult > 0.0;
-        resolve_barrel_block_collision(
+        match resolve_barrel_block_collision(
             &view,
             blocks,
             &tick_broken.0,
+            &barrel_obstacles,
             geo,
             spec,
             &mut v,
             old_turret_yaw,
             old_turret_pitch,
             can_deflect,
-        );
+        ) {
+            BarrelBlockOutcome::Clear => {
+                if v.barrel_wall_blocked {
+                    v.barrel_clear_time_s += dt;
+                    if v.barrel_clear_time_s >= BARREL_CLEAR_RESET_S {
+                        v.barrel_wall_blocked = false;
+                        v.barrel_clear_time_s = 0.0;
+                    }
+                }
+            }
+            BarrelBlockOutcome::Blocked { thud } => {
+                v.barrel_clear_time_s = 0.0;
+                // Rising-edge thud only: holding barrel pressed against a wall stays silent & steady.
+                if !v.barrel_wall_blocked {
+                    v.barrel_wall_blocked = true;
+                    if let Some((thud_pos, thud_intensity)) = thud
+                        && v.barrel_thud_cooldown_s <= 0.0
+                    {
+                        v.barrel_thud_cooldown_s = BARREL_THUD_COOLDOWN_S;
+                        broadcast_sector0(
+                            &mut packets,
+                            sessions.iter().copied(),
+                            &ServerMessage::VehicleCue(VehicleCueMsg {
+                                vehicle_id: v.id,
+                                kind: VehicleCueKind::BarrelBlockThud,
+                                pos: thud_pos.to_array(),
+                                intensity: thud_intensity,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
         v.turret_yaw_rate_rad_s = if v.damage.turret_detached {
             0.0
         } else {
             wrap_angle_pi(v.turret.yaw_rad - old_turret_yaw) / dt
         };
         let rcws_bones = compute_vehicle_bones(geo, spec, &v);
+        let rcws_obstacles = if spec.weapons.iter().any(|w| w.role == WeaponRole::RcwsMg) {
+            collect_rcws_self_obstacles(geo, spec, &rcws_bones)
+        } else {
+            Vec::new()
+        };
         let rcws_pivot = spec
             .turret
             .rcws_yaw_bone
@@ -2100,12 +3223,105 @@ pub fn step_vehicles(
             stabilizer_on,
             rcws_mult,
         );
+        let rcws_clamped_by_self = enforce_rcws_self_clearance(geo, spec, &mut v, &rcws_obstacles);
 
         let bones = compute_vehicle_bones(geo, spec, &v);
+
+        // ESS (Engine Smoke System): periodic white non-thermal exhaust smoke clouds.
+        if v.ess_active {
+            v.ess_emit_timer_s = (v.ess_emit_timer_s - dt).max(0.0);
+            if v.ess_emit_timer_s <= 0.0 && smoke_clouds.0.len() < MAX_ACTIVE_SMOKE_CLOUDS {
+                v.ess_emit_timer_s = ESS_EMIT_INTERVAL_S;
+                let (center, vel) = if let Some(ex) = spec.exhausts.first() {
+                    let mat = bones
+                        .get(&ex.parent_bone)
+                        .unwrap_or_else(|| glam::Mat4::from_translation(v.chassis.pos.as_vec3()));
+                    let p = mat.transform_point3(glam::Vec3::from_array(ex.pos));
+                    let d = mat
+                        .transform_vector3(glam::Vec3::from_array(ex.dir))
+                        .normalize_or_zero();
+                    (
+                        glam::DVec3::new(f64::from(p.x), f64::from(p.y) + 0.4, f64::from(p.z)),
+                        glam::Vec3::new(d.x * 1.4, 0.45, d.z * 1.4),
+                    )
+                } else {
+                    let back = v.chassis.rotation() * glam::Vec3::Z;
+                    let half = vehicle_hull_half_extents_m(spec);
+                    (
+                        v.chassis.pos + (back * (half.z + 0.4)).as_dvec3() + glam::DVec3::Y * 1.2,
+                        glam::Vec3::new(back.x * 1.4, 0.45, back.z * 1.4),
+                    )
+                };
+                let cloud_id = next_ids.alloc_smoke();
+                let msg = SmokeCloudMsg {
+                    cloud_id,
+                    vehicle_id: v.id,
+                    center: center.to_array(),
+                    velocity: vel.to_array(),
+                    radius_m: 3.4,
+                    duration_s: 7.5,
+                    blocks_thermal: false,
+                };
+                smoke_clouds.0.push(SmokeCloudEntry {
+                    cloud_id,
+                    vehicle_id: v.id,
+                    center,
+                    velocity: vel,
+                    radius_m: msg.radius_m,
+                    remaining_s: msg.duration_s,
+                    blocks_thermal: false,
+                });
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::SmokeCloud(msg),
+                );
+            }
+        } else {
+            v.ess_emit_timer_s = 0.0;
+        }
+
         for (idx, w) in spec.weapons.iter().enumerate() {
+            let prev_cd = v.weapon_cooldowns_s.get(idx).copied().unwrap_or(0.0);
             if let Some(cd) = v.weapon_cooldowns_s.get_mut(idx) {
                 *cd = (*cd - dt).max(0.0);
             }
+            let new_cd = v.weapon_cooldowns_s.get(idx).copied().unwrap_or(0.0);
+            // Honest ammo reload completion: chamber queued non-empty slot when main reload finishes.
+            if w.role == WeaponRole::MainCannon
+                && prev_cd > 0.0
+                && new_cd <= 0.0
+                && let Some(next_slot) = v.pick_next_nonempty_slot(v.selected_ammo_slot)
+            {
+                v.loaded_ammo_slot = next_slot;
+                v.selected_ammo_slot = next_slot;
+                send_crew_voice(
+                    &mut packets,
+                    &crew_sessions,
+                    v.id,
+                    v.chassis.pos,
+                    CrewVoiceKind::Loaded,
+                );
+            }
+
+            // Advance MG belt reload timers and load fresh belt from reserve on completion.
+            if w.mag_capacity > 0
+                && let Some(rem) = v.mg_reload_remaining_s.get_mut(idx)
+                && *rem > 0.0
+            {
+                *rem = (*rem - dt).max(0.0);
+                if *rem <= 0.0 {
+                    let reserve = v.mg_reserve_ammo.get(idx).copied().unwrap_or(0);
+                    let take = w.mag_capacity.min(reserve);
+                    if let Some(mag) = v.mg_mag_ammo.get_mut(idx) {
+                        *mag = take;
+                    }
+                    if let Some(res_slot) = v.mg_reserve_ammo.get_mut(idx) {
+                        *res_slot = res_slot.saturating_sub(take);
+                    }
+                }
+            }
+
             if let Some(heat) = v.barrel_heat.get_mut(idx) {
                 step_heat(heat, w.cool_rate_per_sec, dt);
             }
@@ -2140,27 +3356,30 @@ pub fn step_vehicles(
             };
             let shooter_player = shooter_entity.and_then(|pe| owner_sessions.get(&pe).copied());
 
-            let ready_cd = v.weapon_cooldowns_s.get(idx).copied().unwrap_or(1.0) <= 0.0;
+            let ready_cd = new_cd <= 0.0;
             let ready_heat = v
                 .barrel_heat
                 .get(idx)
                 .is_some_and(BarrelHeatState::can_fire);
-            if !wants_fire || !can_fire || !ready_cd || !ready_heat {
+            if v.repair_active || !wants_fire || !can_fire || !ready_cd || !ready_heat {
                 continue;
             }
-            if w.role == WeaponRole::MainCannon && !v.damage.consume_main_ammo() {
-                continue;
+            if w.role != WeaponRole::MainCannon && w.mag_capacity > 0 {
+                if v.mg_reload_remaining_s.get(idx).copied().unwrap_or(0.0) > 0.0 {
+                    continue;
+                }
+                let mag_cur = v.mg_mag_ammo.get(idx).copied().unwrap_or(0);
+                if mag_cur == 0 {
+                    let reserve = v.mg_reserve_ammo.get(idx).copied().unwrap_or(0);
+                    if reserve > 0
+                        && let Some(rem) = v.mg_reload_remaining_s.get_mut(idx)
+                    {
+                        *rem = w.mag_reload_s.max(0.5);
+                    }
+                    continue;
+                }
             }
-            let shell_id = match w.role {
-                WeaponRole::MainCannon => w
-                    .ammo_ids
-                    .get(usize::from(v.selected_ammo_slot))
-                    .or_else(|| w.ammo_ids.first()),
-                WeaponRole::CoaxMg | WeaponRole::RcwsMg => w.ammo_ids.first(),
-            };
-            let Some(shell) = shell_id.and_then(|id| spec.find_shell(id)) else {
-                continue;
-            };
+            // Check muzzle transform & RCWS own-tank fire-inhibit BEFORE consuming ammo or starting cooldown.
             let Some(bmat) = bones.get(&w.parent_bone) else {
                 continue;
             };
@@ -2171,7 +3390,6 @@ pub fn step_vehicles(
             if !origin_f.is_finite() || !dir_f.is_finite() || dir_f.length_squared() < 1e-8 {
                 continue;
             }
-
             let muzzle_world = glam::DVec3::new(
                 f64::from(origin_f.x),
                 f64::from(origin_f.y),
@@ -2179,9 +3397,6 @@ pub fn step_vehicles(
             );
             let dir_d =
                 glam::DVec3::new(f64::from(dir_f.x), f64::from(dir_f.y), f64::from(dir_f.z));
-
-            // Barrel-in-wall guard: raycast from gun pivot to muzzle so barrels poked into solid
-            // walls detonate at the wall entry face instead of shooting through walls.
             let pivot_bone = match w.role {
                 WeaponRole::RcwsMg => spec
                     .turret
@@ -2191,8 +3406,69 @@ pub fn step_vehicles(
                     .unwrap_or(&w.parent_bone),
                 WeaponRole::MainCannon | WeaponRole::CoaxMg => &spec.turret.pitch_bone,
             };
+            let pivot_world_opt = bone_pivot_world(geo, &bones, pivot_bone);
+            if w.role == WeaponRole::RcwsMg
+                && (rcws_clamped_by_self
+                    || pivot_world_opt.is_some_and(|pw| {
+                        is_rcws_fire_line_blocked_by_self(
+                            geo,
+                            &rcws_obstacles,
+                            spec,
+                            &bones,
+                            pw,
+                            muzzle_world,
+                            dir_d,
+                        )
+                    }))
+            {
+                continue;
+            }
+
+            let fired_main_slot = if w.role == WeaponRole::MainCannon {
+                let mut slot = v.loaded_ammo_slot;
+                if v.per_slot_ammo.get(usize::from(slot)).copied().unwrap_or(0) == 0 {
+                    let Some(fallback) = v.pick_next_nonempty_slot(v.selected_ammo_slot) else {
+                        continue;
+                    };
+                    slot = fallback;
+                    v.loaded_ammo_slot = fallback;
+                }
+                if !v.damage.consume_main_ammo() {
+                    continue;
+                }
+                if let Some(count) = v.per_slot_ammo.get_mut(usize::from(slot)) {
+                    *count = count.saturating_sub(1);
+                }
+                slot
+            } else {
+                if w.mag_capacity > 0
+                    && let Some(mag) = v.mg_mag_ammo.get_mut(idx)
+                {
+                    *mag = mag.saturating_sub(1);
+                    if *mag == 0
+                        && v.mg_reserve_ammo.get(idx).copied().unwrap_or(0) > 0
+                        && let Some(rem) = v.mg_reload_remaining_s.get_mut(idx)
+                    {
+                        *rem = w.mag_reload_s.max(0.5);
+                    }
+                }
+                0
+            };
+            let shell_id = match w.role {
+                WeaponRole::MainCannon => w
+                    .ammo_ids
+                    .get(usize::from(fired_main_slot))
+                    .or_else(|| w.ammo_ids.first()),
+                WeaponRole::CoaxMg | WeaponRole::RcwsMg => w.ammo_ids.first(),
+            };
+            let Some(shell) = shell_id.and_then(|id| spec.find_shell(id)) else {
+                continue;
+            };
+
+            // Barrel-in-wall guard: raycast from gun pivot to muzzle so barrels poked into solid
+            // walls detonate at the wall entry face instead of shooting through walls.
             let mut spawn_origin = muzzle_world;
-            if let Some(pivot_world) = bone_pivot_world(geo, &bones, pivot_bone) {
+            if let Some(pivot_world) = pivot_world_opt {
                 let seg = muzzle_world - pivot_world;
                 let seg_len = seg.length();
                 if seg_len > 0.1 {
@@ -2222,26 +3498,85 @@ pub fn step_vehicles(
             if let Some(heat) = v.barrel_heat.get_mut(idx) {
                 add_shot_heat(heat, w.heat_per_shot);
             }
+            let shot_seed = u64::from(v.id)
+                .wrapping_mul(1024)
+                .wrapping_add(u64::from(v.tick_counter));
+            let mut spawn_shell = shell.clone();
+            let mut fire_dir = dir_d;
             if w.role == WeaponRole::MainCannon {
-                apply_recoil_impulse(
-                    &mut v.chassis,
-                    spec,
-                    muzzle_world,
-                    dir_f,
-                    MAIN_CANNON_RECOIL_KN_S,
-                );
+                if firepower.barrel_ruptured {
+                    spawn_shell.muzzle_velocity_mps *= 0.15;
+                    spawn_shell.pen_0deg_mm *= 0.12;
+                    spawn_shell.pen_60deg_mm *= 0.12;
+                    fire_dir = apply_barrel_scatter(fire_dir, 12.0, shot_seed);
+                    // Ruptured barrel misfire damages our own breech (-45 HP).
+                    for m in &mut v.damage.modules {
+                        if m.kind == ModuleKind::Breech && m.hp > 0.0 {
+                            m.hp = (m.hp - 45.0).max(0.0);
+                            if m.hp <= 0.0 {
+                                m.destroyed = true;
+                            }
+                            break;
+                        }
+                    }
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::VehicleCue(VehicleCueMsg {
+                            vehicle_id: v.id,
+                            kind: VehicleCueKind::BarrelBlockThud,
+                            pos: muzzle_world.to_array(),
+                            intensity: 1.0,
+                        }),
+                    );
+                    send_crew_voice(
+                        &mut packets,
+                        &crew_sessions,
+                        v.id,
+                        v.chassis.pos,
+                        CrewVoiceKind::BarrelDamaged,
+                    );
+                } else if firepower.barrel_hp_ratio < 0.5 {
+                    fire_dir = apply_barrel_scatter(fire_dir, 1.8, shot_seed);
+                }
+
+                let recoil_kn_s = (spawn_shell.mass_kg * spawn_shell.muzzle_velocity_mps * 1.45
+                    / 1000.0)
+                    .clamp(12.0, 48.0);
+                apply_recoil_impulse(&mut v.chassis, spec, muzzle_world, dir_f, recoil_kn_s);
             }
 
             projectiles.write(SpawnProjectileRequest {
                 owner_vehicle_id: v.id,
                 shooter_player,
-                shell: shell.clone(),
+                shell: spawn_shell,
                 origin: spawn_origin,
-                dir: dir_d,
-                seed: u64::from(v.id)
-                    .wrapping_mul(1024)
-                    .wrapping_add(u64::from(v.tick_counter)),
+                dir: fire_dir,
+                seed: shot_seed,
             });
+        }
+
+        // Burning knocked-out wrecks periodically pop/cook-off with spark fountains every 2.5..5.0 s.
+        if v.damage.knocked_out && v.damage.fuel_fire_active {
+            v.wreck_cookoff_timer_s = (v.wreck_cookoff_timer_s - dt).max(0.0);
+            if v.wreck_cookoff_timer_s <= 0.0 {
+                let hash = u64::from(v.id)
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(u64::from(v.tick_counter));
+                let frac = ((hash >> 24) & 0xFF) as f32 / 255.0;
+                v.wreck_cookoff_timer_s = 2.5 + frac * 2.5;
+                let pop_pos = v.chassis.pos + glam::DVec3::new(0.0, 1.9, 0.0);
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                        vehicle_id: v.id,
+                        kind: VehicleCueKind::CookoffPop,
+                        pos: pop_pos.to_array(),
+                        intensity: 0.85,
+                    }),
+                );
+            }
         }
 
         let damage_events = step_damage_timers(&mut v.damage, dt);
@@ -2295,22 +3630,123 @@ pub fn step_vehicles(
             }
         }
         if let Some(mut detached) = v.detached_turret {
+            let was_resting = detached.resting;
+            // Wake perched turret immediately when its own knocked-out hull is shoved/bulldozed.
+            if detached.resting && v.chassis.vel.length_squared() > 0.04 {
+                detached.resting = false;
+            }
             let query = McrsWorldVoxelQuery {
                 view: &view,
                 blocks,
                 tick_broken: Some(&tick_broken.0),
             };
-            step_detached_turret(&mut detached, &query, dt);
+            step_detached_turret_with_obstacles(&mut detached, &query, &hull_obstacles, dt);
             v.detached_turret = Some(detached);
+            // Periodically sync moving detached turret pose after hull/obstacle bounces or on landing.
+            if (!was_resting && (detached.resting || (*tick_seq).is_multiple_of(4)))
+                || (!detached.resting && (*tick_seq).is_multiple_of(4))
+            {
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::TurretDetach(TurretDetachMsg {
+                        vehicle_id: v.id,
+                        pos: detached.pos.to_array(),
+                        linear_vel: detached.linear_vel.to_array(),
+                        angular_vel: detached.angular_vel.to_array(),
+                        yaw_rad: detached.yaw_rad,
+                        pitch_rad: detached.pitch_rad,
+                        roll_rad: detached.roll_rad,
+                    }),
+                );
+            }
         }
     }
 
-    // 2) Pairwise Tank-vs-Tank OBB SAT collision resolution.
+    // 2) Pairwise Tank-vs-Tank OBB SAT ramming + Tank-vs-Detached-Turret pushing.
+    let mut synced_turrets: Vec<(u32, DetachedTurretState)> = Vec::new();
     let mut combos = vehicles.iter_combinations_mut();
     while let Some([(_, mut va), (_, mut vb)]) = combos.fetch_next() {
         if let (Some(spec_a), Some(spec_b)) = (catalog.get(&va.spec_id), catalog.get(&vb.spec_id)) {
-            resolve_tank_pair_obb_collision(&mut va, spec_a, &mut vb, spec_b);
+            if let Some(ram) = resolve_tank_pair_obb_collision(&mut va, spec_a, &mut vb, spec_b, dt)
+            {
+                if let Some((veh_id, pos, intensity)) = ram.clang {
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::VehicleCue(VehicleCueMsg {
+                            vehicle_id: veh_id,
+                            kind: VehicleCueKind::BarrelBlockThud,
+                            pos: pos.to_array(),
+                            intensity,
+                        }),
+                    );
+                }
+                for (veh_id, pos) in ram.track_snaps.into_iter().flatten() {
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::VehicleCue(VehicleCueMsg {
+                            vehicle_id: veh_id,
+                            kind: VehicleCueKind::TrackSnap,
+                            pos: pos.to_array(),
+                            intensity: 1.0,
+                        }),
+                    );
+                }
+            }
+            // Live/moving tank A vs tank B's detached turret.
+            if let Some(mut dt_b) = vb.detached_turret {
+                let ca = &mut va.chassis;
+                let rot_a = ca.rotation();
+                let half_a = vehicle_hull_half_extents_m(spec_a);
+                if resolve_vehicle_vs_detached_turret(
+                    &mut ca.pos,
+                    rot_a,
+                    half_a,
+                    spec_a.mobility.mass_tons,
+                    &mut ca.vel,
+                    &mut ca.angular_vel,
+                    &mut dt_b,
+                ) {
+                    vb.detached_turret = Some(dt_b);
+                    synced_turrets.push((vb.id, dt_b));
+                }
+            }
+            // Live/moving tank B vs tank A's detached turret.
+            if let Some(mut dt_a) = va.detached_turret {
+                let cb = &mut vb.chassis;
+                let rot_b = cb.rotation();
+                let half_b = vehicle_hull_half_extents_m(spec_b);
+                if resolve_vehicle_vs_detached_turret(
+                    &mut cb.pos,
+                    rot_b,
+                    half_b,
+                    spec_b.mobility.mass_tons,
+                    &mut cb.vel,
+                    &mut cb.angular_vel,
+                    &mut dt_a,
+                ) {
+                    va.detached_turret = Some(dt_a);
+                    synced_turrets.push((va.id, dt_a));
+                }
+            }
         }
+    }
+    for (veh_id, dt_state) in synced_turrets {
+        broadcast_sector0(
+            &mut packets,
+            sessions.iter().copied(),
+            &ServerMessage::TurretDetach(TurretDetachMsg {
+                vehicle_id: veh_id,
+                pos: dt_state.pos.to_array(),
+                linear_vel: dt_state.linear_vel.to_array(),
+                angular_vel: dt_state.angular_vel.to_array(),
+                yaw_rad: dt_state.yaw_rad,
+                pitch_rad: dt_state.pitch_rad,
+                roll_rad: dt_state.roll_rad,
+            }),
+        );
     }
 
     // 3) Tank-vs-Walking-Player OBB collision (synced hull deck heights + strictly horizontal turret pushout).
@@ -2331,6 +3767,7 @@ pub fn step_vehicles(
                 turret_detached: v.damage.turret_detached,
                 turret_envelope,
                 barrel,
+                detached_turret: v.detached_turret,
             })
         })
         .collect();
@@ -2419,6 +3856,40 @@ pub fn step_vehicles(
                 }
             }
 
+            // 3a-bis) Solid detached blown-off turret OBB collision for walking players.
+            if let Some(dt_state) = snap.detached_turret {
+                let p_cur = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+                let dt_rot = dt_state.rotation();
+                let dt_center = dt_state.pos + (dt_rot * TURRET_OBB_CENTER).as_dvec3();
+                let p_dt = dt_rot.inverse() * (p_cur - dt_center).as_vec3();
+                let ex_dt = TURRET_OBB_HALF.x + PLAYER_HALF_WIDTH_M;
+                let ez_dt = TURRET_OBB_HALF.z + PLAYER_HALF_WIDTH_M;
+                if p_dt.x.abs() < ex_dt
+                    && p_dt.z.abs() < ez_dt
+                    && p_dt.y < TURRET_OBB_HALF.y + 0.15
+                    && p_dt.y + player_h > -TURRET_OBB_HALF.y
+                {
+                    let pen_x = ex_dt - p_dt.x.abs();
+                    let pen_z = ez_dt - p_dt.z.abs();
+                    let (loc_n, push_d) = if pen_x <= pen_z {
+                        let sx = if p_dt.x >= 0.0 { 1.0 } else { -1.0 };
+                        (glam::Vec3::new(sx, 0.0, 0.0), pen_x + 0.02)
+                    } else {
+                        let sz = if p_dt.z >= 0.0 { 1.0 } else { -1.0 };
+                        (glam::Vec3::new(0.0, 0.0, sz), pen_z + 0.02)
+                    };
+                    let world_n = dt_rot * loc_n;
+                    let horiz_n = glam::Vec3::new(world_n.x, 0.0, world_n.z).normalize_or_zero();
+                    if horiz_n.length_squared() > 0.5 {
+                        tf.set_if_neq(tf.with_translation(DVec3::new(
+                            p_cur.x + f64::from(horiz_n.x * push_d),
+                            p_cur.y,
+                            p_cur.z + f64::from(horiz_n.z * push_d),
+                        )));
+                    }
+                }
+            }
+
             let hull_base_top = snap.half.y * 2.0 + 0.15;
             let p_world = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
             let inv_rot = snap.rot.inverse();
@@ -2434,13 +3905,13 @@ pub fn step_vehicles(
                 continue;
             }
 
-            // Sync stepped deck support heights with client VehicleCollisionHelper (1.18 / 1.45 / 1.68 m).
+            // Dynamic stepped deck support heights proportional to spec hull height (matching client VehicleCollisionHelper).
             let support_y = if p_local.z < -0.60 * snap.half.z {
-                1.18_f32.min(hull_base_top)
+                hull_base_top * 0.72
             } else if p_local.z > 0.53 * snap.half.z {
-                1.68_f32.max(hull_base_top)
+                hull_base_top * 1.02
             } else {
-                1.45_f32.min(hull_base_top)
+                hull_base_top * 0.88
             };
             let on_hull_deck = p_local.y >= support_y - 0.16 && p_local.y <= support_y + 0.35;
 
@@ -2620,4 +4091,47 @@ fn step_smoke_clouds(mut clouds: ResMut<SmokeClouds>) {
         cloud.remaining_s -= dt;
     }
     clouds.0.retain(|c| c.remaining_s > 0.0);
+}
+
+fn send_crew_voice(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    crew_sessions: &[PlayerSession],
+    vehicle_id: u32,
+    pos: glam::DVec3,
+    voice: CrewVoiceKind,
+) {
+    let msg = ServerMessage::VehicleCue(VehicleCueMsg {
+        vehicle_id,
+        kind: VehicleCueKind::CrewVoice(voice),
+        pos: pos.to_array(),
+        intensity: 1.0,
+    });
+    for &session in crew_sessions {
+        send_sector0_to_player(packets, session, &msg);
+    }
+}
+
+fn apply_barrel_scatter(dir: glam::DVec3, max_deg: f32, seed: u64) -> glam::DVec3 {
+    let h1 = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    let h2 = h1
+        .wrapping_mul(0x94D0_49BB_1331_11EB)
+        .wrapping_add(0x517C_C1B7_2722_0A95);
+    let u_yaw = ((((h1 >> 32) & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0) * max_deg.to_radians();
+    let u_pitch = ((((h2 >> 32) & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0) * max_deg.to_radians();
+    let fwd = dir.as_vec3().normalize_or_zero();
+    let up_ref = if fwd.y.abs() < 0.95 {
+        glam::Vec3::Y
+    } else {
+        glam::Vec3::X
+    };
+    let right = fwd.cross(up_ref).normalize_or_zero();
+    let up = right.cross(fwd).normalize_or_zero();
+    let scattered = (fwd + right * u_yaw.tan() + up * u_pitch.tan()).normalize_or(fwd);
+    glam::DVec3::new(
+        f64::from(scattered.x),
+        f64::from(scattered.y),
+        f64::from(scattered.z),
+    )
 }

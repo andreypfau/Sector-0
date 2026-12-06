@@ -30,19 +30,18 @@ public final class HeadlightProjector {
 	) {
 	}
 
-	private static final int CONE_SIDES = 8;
+	private static final int CONE_SIDES = 10;
 	private static final float MAX_VOLUMETRIC_LEN_M = 24.0f;
 	private static final float NEAR_RADIUS_M = 0.11f;
-	private static final float LENS_CORE_RADIUS_M = 0.165f;
-	private static final float LENS_FWD_EPS_M = 0.02f;
+	private static final float LENS_HALF_W_M = 0.070f;
+	private static final float LENS_HALF_H_M = 0.043f;
+	private static final float LENS_FWD_EPS_M = 0.008f;
 	private static final float GROUND_EPS_M = 0.025f;
-	private static final int LENS_CENTER_COLOR = 0xFFFFFFF2;
-	private static final int LENS_EDGE_COLOR = 0xA0FFE8B0;
-	private static final int CONE_OUTER_NEAR = 0x94FFF4D6;
-	private static final int CONE_INNER_NEAR = 0x5CFFF4D6;
-	private static final int CONE_CORE_NEAR = 0x86FFFBE8;
-	private static final int CONE_FAR_CLEAR = 0x00FFE8B8;
-	private static final int POOL_EDGE_CLEAR = 0x00FFE7B5;
+	private static final int WARM_BEAM_RGB = 0xFFF5DF;
+	private static final int WARM_CORE_RGB = 0xFFFAEC;
+	private static final int WARM_POOL_RGB = 0xFFF3D6;
+	private static final int CONE_FAR_CLEAR = 0x00FFF2D2;
+	private static final int POOL_EDGE_CLEAR = 0x00FFF0CC;
 
 	private HeadlightProjector() {
 	}
@@ -59,6 +58,55 @@ public final class HeadlightProjector {
 		double camZ,
 		SolidBlockQuery terrain
 	) {
+		return project(
+			headlights, hullBones, vehicleX, vehicleY, vehicleZ, chassisRot,
+			camX, camY, camZ, terrain, 1.0f
+		);
+	}
+
+	/**
+	 * Projects soft diffused headlights modulated by {@code nightFactor} ({@code 0.0} = bright open daylight,
+	 * {@code 1.0} = night or dark interior). In daylight the volumetric cone nearly vanishes while the lamp
+	 * lens stays softly lit; at dusk/night a diffused multi-step beam with Fresnel edge fade and feathered
+	 * ground pool illuminates the terrain ahead without harsh opaque cone edges.
+	 */
+	public static List<LightQuad> project(
+		List<HeadlightDef> headlights,
+		Map<String, Matrix4f> hullBones,
+		double vehicleX,
+		double vehicleY,
+		double vehicleZ,
+		Quaternionf chassisRot,
+		double camX,
+		double camY,
+		double camZ,
+		SolidBlockQuery terrain,
+		float nightFactor
+	) {
+		return project(
+			headlights, hullBones, vehicleX, vehicleY, vehicleZ, chassisRot,
+			camX, camY, camZ, terrain, nightFactor, false
+		);
+	}
+
+	/**
+	 * Projects headlights in camera-relative coordinates. When {@code lensOnly} is true (Sector-0 dynamic
+	 * shader lights active), only the warm lamp lens core is rasterized while the shader lights 3D surfaces.
+	 */
+	public static List<LightQuad> project(
+		List<HeadlightDef> headlights,
+		Map<String, Matrix4f> hullBones,
+		double vehicleX,
+		double vehicleY,
+		double vehicleZ,
+		Quaternionf chassisRot,
+		double camX,
+		double camY,
+		double camZ,
+		SolidBlockQuery terrain,
+		float nightFactor,
+		boolean lensOnly
+	) {
 		Objects.requireNonNull(headlights, "headlights");
 		Objects.requireNonNull(hullBones, "hullBones");
 		Objects.requireNonNull(chassisRot, "chassisRot");
@@ -67,13 +115,15 @@ public final class HeadlightProjector {
 		if (headlights.isEmpty()) {
 			return List.of();
 		}
+		float night = Float.isFinite(nightFactor) ? Math.clamp(nightFactor, 0.0f, 1.0f) : 1.0f;
+		float beamVisibility = 0.045f + 0.955f * (night * night * 0.45f + night * 0.55f);
+		float poolVisibility = 0.05f + 0.95f * night;
 
-		List<LightQuad> out = new ArrayList<>(headlights.size() * (CONE_SIDES * 3 + 12));
+		List<LightQuad> out = new ArrayList<>(headlights.size() * (lensOnly ? 8 : (CONE_SIDES * 6 + 32)));
 		Vector3f localOrigin = new Vector3f();
 		Vector3f localDir = new Vector3f();
 		Vector3f worldOffset = new Vector3f();
 		Vector3f worldDir = new Vector3f();
-		Vector3f downHelperDir = new Vector3f();
 
 		for (HeadlightDef def : headlights) {
 			Matrix4f boneMat = hullBones.get(def.parentBone());
@@ -97,67 +147,124 @@ public final class HeadlightProjector {
 			double wz = vehicleZ + worldOffset.z;
 			chassisRot.transform(localDir, worldDir).normalize();
 
-			VoxelHit hit = raycastVoxel(wx, wy, wz, worldDir.x, worldDir.y, worldDir.z, rangeM, terrain);
-			if (hit == null) {
-				downHelperDir.set(worldDir.x, worldDir.y - 0.16f, worldDir.z).normalize();
-				hit = raycastVoxel(wx, wy, wz, downHelperDir.x, downHelperDir.y, downHelperDir.z, rangeM, terrain);
-			}
-
-			float hitDist = hit != null ? (float) hit.dist() : rangeM;
 			float ox = (float) (wx - camX);
 			float oy = (float) (wy - camY);
 			float oz = (float) (wz - camZ);
 
-			emitLensCore(ox, oy, oz, worldDir, out);
-			emitCone(ox, oy, oz, worldDir, halfRad, Math.min(rangeM, Math.min(hitDist, MAX_VOLUMETRIC_LEN_M)), out);
-			if (hit != null) {
-				emitGroundPool(hit, rangeM, halfRad, camX, camY, camZ, terrain, out);
+			emitLensCore(ox, oy, oz, worldDir, chassisRot, night, out);
+			if (lensOnly) {
+				continue;
 			}
+
+			VoxelHit wallHit = raycastVoxel(wx, wy, wz, worldDir.x, worldDir.y, worldDir.z, rangeM, terrain);
+			float maxBeamLen = wallHit != null ? (float) wallHit.dist() : rangeM;
+			emitCone(ox, oy, oz, worldDir, halfRad, Math.min(rangeM, Math.min(maxBeamLen, MAX_VOLUMETRIC_LEN_M)), beamVisibility, out);
+			emitContinuousGroundSpread(
+				wx, wy, wz, worldDir, Math.min(rangeM, Math.min(maxBeamLen, 22.0f)),
+				halfRad, camX, camY, camZ, terrain, poolVisibility, out
+			);
 		}
 		return out;
+	}
+
+	/**
+	 * Submits vehicle headlights as smooth 3D dynamic spotlights to {@link Sector0ShaderBridge}.
+	 */
+	public static void submitDynamicLights(
+		List<HeadlightDef> headlights,
+		Map<String, Matrix4f> hullBones,
+		double vehicleX, double vehicleY, double vehicleZ,
+		Quaternionf chassisRot,
+		double camX, double camY, double camZ,
+		float nightFactor
+	) {
+		if (headlights == null || headlights.isEmpty() || hullBones == null || chassisRot == null) {
+			return;
+		}
+		float night = Float.isFinite(nightFactor) ? Math.clamp(nightFactor, 0.0f, 1.0f) : 0.5f;
+		// Subtle warm daylight glint near lens; rich far-reaching diffused illumination at dusk/night/indoors.
+		float intensity = 0.08f + 1.85f * (night * night * 0.40f + night * 0.60f);
+		Vector3f localOrigin = new Vector3f();
+		Vector3f localDir = new Vector3f();
+		Vector3f worldOffset = new Vector3f();
+		Vector3f worldDir = new Vector3f();
+
+		for (HeadlightDef def : headlights) {
+			Matrix4f boneMat = hullBones.get(def.parentBone());
+			if (boneMat == null) {
+				continue;
+			}
+			boneMat.transformPosition(localOrigin.set(def.pos()));
+			boneMat.transformDirection(localDir.set(def.dir()));
+			if (localDir.lengthSquared() < 1e-8f) {
+				continue;
+			}
+			localDir.normalize();
+			chassisRot.transform(localOrigin, worldOffset);
+			chassisRot.transform(localDir, worldDir).normalize();
+
+			float rangeM = Math.clamp(Float.isFinite(def.rangeM()) ? def.rangeM() : 36.0f, 8.0f, 52.0f);
+			// Wider outer diffusion angle (real headlamps spill smoothly beyond the bright central beam).
+			float outerHalfRad = (float) Math.toRadians(Math.clamp(def.coneDeg() * 0.5f + 18.0f, 22.0f, 52.0f));
+			Sector0ShaderBridge.addSpotLight(
+				vehicleX + worldOffset.x + worldDir.x * 0.08,
+				vehicleY + worldOffset.y + worldDir.y * 0.08,
+				vehicleZ + worldOffset.z + worldDir.z * 0.08,
+				camX, camY, camZ,
+				worldDir.x, worldDir.y, worldDir.z,
+				outerHalfRad,
+				rangeM,
+				1.0f, 0.94f, 0.80f,
+				intensity
+			);
+		}
 	}
 
 	private static void emitLensCore(
 		float ox, float oy, float oz,
 		Vector3f forward,
+		Quaternionf chassisRot,
+		float night,
 		List<LightQuad> out
 	) {
-		Vector3f refUp = Math.abs(forward.y) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
-		Vector3f right = forward.cross(refUp, new Vector3f()).normalize();
-		Vector3f up = right.cross(forward, new Vector3f()).normalize();
-
-		float cx = ox + forward.x * LENS_FWD_EPS_M;
-		float cy = oy + forward.y * LENS_FWD_EPS_M;
-		float cz = oz + forward.z * LENS_FWD_EPS_M;
-
-		float[] rx = new float[8];
-		float[] ry = new float[8];
-		float[] rz = new float[8];
-		for (int i = 0; i < 8; i++) {
-			double theta = (2.0 * Math.PI * i) / 8.0;
-			float c = (float) Math.cos(theta) * LENS_CORE_RADIUS_M;
-			float s = (float) Math.sin(theta) * LENS_CORE_RADIUS_M;
-			rx[i] = cx + right.x * c + up.x * s;
-			ry[i] = cy + right.y * c + up.y * s;
-			rz[i] = cz + right.z * c + up.z * s;
+		// Align the rectangular glowing lamp pane strictly to the hull's front face (not tilted downward
+		// by beam pitch) and sized to fit cleanly inside the 2.4x1.5 u headlight glass behind brush guards.
+		Vector3f hullRight = chassisRot.transform(new Vector3f(1.0f, 0.0f, 0.0f)).normalize();
+		Vector3f hullUp = chassisRot.transform(new Vector3f(0.0f, 1.0f, 0.0f)).normalize();
+		Vector3f hullFwd = chassisRot.transform(new Vector3f(0.0f, 0.0f, -1.0f)).normalize();
+		if (hullFwd.dot(forward) < 0.0f) {
+			hullFwd.negate();
 		}
-		// Front-facing octagonal glowing lens disc (both windings so bright from any forward angle).
-		for (int k = 0; k < 8; k += 2) {
-			int k1 = (k + 1) & 7;
-			int k2 = (k + 2) & 7;
-			out.add(new LightQuad(
-				cx, cy, cz, LENS_CENTER_COLOR,
-				rx[k], ry[k], rz[k], LENS_EDGE_COLOR,
-				rx[k1], ry[k1], rz[k1], LENS_EDGE_COLOR,
-				rx[k2], ry[k2], rz[k2], LENS_EDGE_COLOR
-			));
-			out.add(new LightQuad(
-				cx, cy, cz, LENS_CENTER_COLOR,
-				rx[k2], ry[k2], rz[k2], LENS_EDGE_COLOR,
-				rx[k1], ry[k1], rz[k1], LENS_EDGE_COLOR,
-				rx[k], ry[k], rz[k], LENS_EDGE_COLOR
-			));
+
+		float cx = ox + hullFwd.x * LENS_FWD_EPS_M;
+		float cy = oy + hullFwd.y * LENS_FWD_EPS_M;
+		float cz = oz + hullFwd.z * LENS_FWD_EPS_M;
+		int coreCol = argb(0.58f + 0.38f * night, WARM_CORE_RGB);
+		int edgeCol = argb(0.28f + 0.34f * night, WARM_BEAM_RGB);
+
+		float[] sx = {-LENS_HALF_W_M, LENS_HALF_W_M, LENS_HALF_W_M, -LENS_HALF_W_M};
+		float[] sy = {-LENS_HALF_H_M, -LENS_HALF_H_M, LENS_HALF_H_M, LENS_HALF_H_M};
+		float[] px = new float[4];
+		float[] py = new float[4];
+		float[] pz = new float[4];
+		for (int i = 0; i < 4; i++) {
+			px[i] = cx + hullRight.x * sx[i] + hullUp.x * sy[i];
+			py[i] = cy + hullRight.y * sx[i] + hullUp.y * sy[i];
+			pz[i] = cz + hullRight.z * sx[i] + hullUp.z * sy[i];
 		}
+		// Inner crisp rectangular glass + subtle soft edge halo (two-sided so never culled from oblique angles).
+		out.add(new LightQuad(
+			px[0], py[0], pz[0], edgeCol,
+			px[1], py[1], pz[1], edgeCol,
+			px[2], py[2], pz[2], coreCol,
+			px[3], py[3], pz[3], coreCol
+		));
+		out.add(new LightQuad(
+			px[3], py[3], pz[3], coreCol,
+			px[2], py[2], pz[2], coreCol,
+			px[1], py[1], pz[1], edgeCol,
+			px[0], py[0], pz[0], edgeCol
+		));
 	}
 
 	private static void emitCone(
@@ -165,145 +272,231 @@ public final class HeadlightProjector {
 		Vector3f forward,
 		double halfRad,
 		float coneLen,
+		float beamVisibility,
 		List<LightQuad> out
 	) {
-		if (coneLen <= 0.25f) {
+		if (coneLen <= 0.25f || beamVisibility <= 0.005f) {
 			return;
 		}
 		Vector3f refUp = Math.abs(forward.y) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
 		Vector3f right = forward.cross(refUp, new Vector3f()).normalize();
 		Vector3f up = right.cross(forward, new Vector3f()).normalize();
 
-		float farRadius = NEAR_RADIUS_M + coneLen * (float) Math.tan(halfRad) * 0.50f;
-		float fx = ox + forward.x * coneLen;
-		float fy = oy + forward.y * coneLen;
-		float fz = oz + forward.z * coneLen;
+		float tanHalf = (float) Math.tan(halfRad);
+		// Multi-ring quadratic axial falloff + view-angle Fresnel edge fade eliminates hard yellow cone edges.
+		emitDiffusedShell(
+			ox, oy, oz, forward, right, up,
+			NEAR_RADIUS_M, NEAR_RADIUS_M + coneLen * tanHalf * 0.54f,
+			coneLen, 0.16f * beamVisibility, WARM_BEAM_RGB, out
+		);
+		emitDiffusedShell(
+			ox, oy, oz, forward, right, up,
+			NEAR_RADIUS_M * 0.65f, NEAR_RADIUS_M * 0.65f + coneLen * 0.64f * tanHalf * 0.28f,
+			coneLen * 0.64f, 0.14f * beamVisibility, WARM_CORE_RGB, out
+		);
+	}
 
-		float[] nx = new float[CONE_SIDES];
-		float[] ny = new float[CONE_SIDES];
-		float[] nz = new float[CONE_SIDES];
-		float[] px = new float[CONE_SIDES];
-		float[] py = new float[CONE_SIDES];
-		float[] pz = new float[CONE_SIDES];
+	private static void emitDiffusedShell(
+		float ox, float oy, float oz,
+		Vector3f forward,
+		Vector3f right,
+		Vector3f up,
+		float rNear,
+		float rFar,
+		float len,
+		float peakAlpha,
+		int rgb,
+		List<LightQuad> out
+	) {
+		if (peakAlpha <= 0.004f || len <= 0.25f) {
+			return;
+		}
+		float[] ringT = {0.0f, 0.20f, 0.54f, 1.0f};
+		float[] ringAlpha = {
+			peakAlpha,
+			peakAlpha * 0.52f,
+			peakAlpha * 0.16f,
+			0.0f
+		};
+		float[][] rx = new float[ringT.length][CONE_SIDES];
+		float[][] ry = new float[ringT.length][CONE_SIDES];
+		float[][] rz = new float[ringT.length][CONE_SIDES];
+		float[] dirX = new float[CONE_SIDES];
+		float[] dirY = new float[CONE_SIDES];
+		float[] dirZ = new float[CONE_SIDES];
 
 		for (int i = 0; i < CONE_SIDES; i++) {
 			double theta = (2.0 * Math.PI * i) / CONE_SIDES;
 			float c = (float) Math.cos(theta);
 			float s = (float) Math.sin(theta);
-			float rx = right.x * c + up.x * s;
-			float ry = right.y * c + up.y * s;
-			float rz = right.z * c + up.z * s;
-
-			nx[i] = ox + rx * NEAR_RADIUS_M;
-			ny[i] = oy + ry * NEAR_RADIUS_M;
-			nz[i] = oz + rz * NEAR_RADIUS_M;
-			px[i] = fx + rx * farRadius;
-			py[i] = fy + ry * farRadius;
-			pz[i] = fz + rz * farRadius;
+			dirX[i] = right.x * c + up.x * s;
+			dirY[i] = right.y * c + up.y * s;
+			dirZ[i] = right.z * c + up.z * s;
+			for (int k = 0; k < ringT.length; k++) {
+				float d = len * ringT[k];
+				float rad = rNear + (rFar - rNear) * ringT[k];
+				rx[k][i] = ox + forward.x * d + dirX[i] * rad;
+				ry[k][i] = oy + forward.y * d + dirY[i] * rad;
+				rz[k][i] = oz + forward.z * d + dirZ[i] * rad;
+			}
 		}
 
-		for (int i = 0; i < CONE_SIDES; i++) {
-			int next = (i + 1) % CONE_SIDES;
-			// Outward CCW winding when viewed from outside.
-			out.add(new LightQuad(
-				nx[i], ny[i], nz[i], CONE_OUTER_NEAR,
-				px[i], py[i], pz[i], CONE_FAR_CLEAR,
-				px[next], py[next], pz[next], CONE_FAR_CLEAR,
-				nx[next], ny[next], nz[next], CONE_OUTER_NEAR
-			));
-			// Inner face so beam remains visible when looking back toward the tank.
-			out.add(new LightQuad(
-				nx[next], ny[next], nz[next], CONE_INNER_NEAR,
-				px[next], py[next], pz[next], CONE_FAR_CLEAR,
-				px[i], py[i], pz[i], CONE_FAR_CLEAR,
-				nx[i], ny[i], nz[i], CONE_INNER_NEAR
-			));
-		}
-
-		// Richer narrow inner hot beam core extending 62% of cone length.
-		float coreLen = coneLen * 0.62f;
-		float coreFarRadius = NEAR_RADIUS_M * 0.72f + coreLen * (float) Math.tan(halfRad) * 0.24f;
-		float cfx = ox + forward.x * coreLen;
-		float cfy = oy + forward.y * coreLen;
-		float cfz = oz + forward.z * coreLen;
-		float[] cnx = new float[CONE_SIDES];
-		float[] cny = new float[CONE_SIDES];
-		float[] cnz = new float[CONE_SIDES];
-		float[] cpx = new float[CONE_SIDES];
-		float[] cpy = new float[CONE_SIDES];
-		float[] cpz = new float[CONE_SIDES];
-		for (int i = 0; i < CONE_SIDES; i++) {
-			double theta = (2.0 * Math.PI * i) / CONE_SIDES;
-			float c = (float) Math.cos(theta);
-			float s = (float) Math.sin(theta);
-			float rx = right.x * c + up.x * s;
-			float ry = right.y * c + up.y * s;
-			float rz = right.z * c + up.z * s;
-			cnx[i] = ox + rx * (NEAR_RADIUS_M * 0.65f);
-			cny[i] = oy + ry * (NEAR_RADIUS_M * 0.65f);
-			cnz[i] = oz + rz * (NEAR_RADIUS_M * 0.65f);
-			cpx[i] = cfx + rx * coreFarRadius;
-			cpy[i] = cfy + ry * coreFarRadius;
-			cpz[i] = cfz + rz * coreFarRadius;
-		}
-		for (int i = 0; i < CONE_SIDES; i++) {
-			int next = (i + 1) % CONE_SIDES;
-			out.add(new LightQuad(
-				cnx[i], cny[i], cnz[i], CONE_CORE_NEAR,
-				cpx[i], cpy[i], cpz[i], CONE_FAR_CLEAR,
-				cpx[next], cpy[next], cpz[next], CONE_FAR_CLEAR,
-				cnx[next], cny[next], cnz[next], CONE_CORE_NEAR
-			));
+		for (int k = 0; k < ringT.length - 1; k++) {
+			float a0Base = ringAlpha[k];
+			float a1Base = ringAlpha[k + 1];
+			for (int i = 0; i < CONE_SIDES; i++) {
+				int next = (i + 1) % CONE_SIDES;
+				// Camera-space Fresnel soft edge: grazing outer silhouette facets fade smoothly to zero.
+				float mx = 0.25f * (rx[k][i] + rx[k][next] + rx[k + 1][i] + rx[k + 1][next]);
+				float my = 0.25f * (ry[k][i] + ry[k][next] + ry[k + 1][i] + ry[k + 1][next]);
+				float mz = 0.25f * (rz[k][i] + rz[k][next] + rz[k + 1][i] + rz[k + 1][next]);
+				float mLen = (float) Math.sqrt(mx * mx + my * my + mz * mz);
+				float fnx = dirX[i] + dirX[next];
+				float fny = dirY[i] + dirY[next];
+				float fnz = dirZ[i] + dirZ[next];
+				float fLen = (float) Math.sqrt(fnx * fnx + fny * fny + fnz * fnz);
+				float fresnel = 0.65f;
+				if (mLen > 1e-4f && fLen > 1e-4f) {
+					float vx = -mx / mLen;
+					float vy = -my / mLen;
+					float vz = -mz / mLen;
+					// Project view direction onto the plane perpendicular to the cone axis so grazing outer
+					// silhouette facets always feather smoothly without extinguishing the beam from behind the tank.
+					float vDotFwd = vx * forward.x + vy * forward.y + vz * forward.z;
+					float px = vx - forward.x * vDotFwd;
+					float py = vy - forward.y * vDotFwd;
+					float pz = vz - forward.z * vDotFwd;
+					float pLen = (float) Math.sqrt(px * px + py * py + pz * pz);
+					if (pLen > 0.15f) {
+						float ndotvPerp = Math.abs((fnx * px + fny * py + fnz * pz) / (pLen * fLen));
+						float sideWeight = Math.clamp((pLen - 0.15f) / 0.35f, 0.0f, 1.0f);
+						float edgeFade = (float) Math.pow(Math.clamp(ndotvPerp, 0.0f, 1.0f), 1.35);
+						fresnel = 0.65f * (1.0f - sideWeight) + edgeFade * sideWeight;
+					}
+				}
+				float a0 = a0Base * fresnel;
+				float a1 = a1Base * fresnel;
+				if (a0 <= 0.003f && a1 <= 0.003f) {
+					continue;
+				}
+				int c0 = argb(a0, rgb);
+				int c1 = a1 <= 0.003f ? CONE_FAR_CLEAR : argb(a1, rgb);
+				out.add(new LightQuad(
+					rx[k][i], ry[k][i], rz[k][i], c0,
+					rx[k + 1][i], ry[k + 1][i], rz[k + 1][i], c1,
+					rx[k + 1][next], ry[k + 1][next], rz[k + 1][next], c1,
+					rx[k][next], ry[k][next], rz[k][next], c0
+				));
+				// Subtle back-side contribution so beam stays visible when viewed from ahead without doubling saturation.
+				int c0Back = argb(a0 * 0.45f, rgb);
+				int c1Back = a1 <= 0.003f ? CONE_FAR_CLEAR : argb(a1 * 0.45f, rgb);
+				out.add(new LightQuad(
+					rx[k][next], ry[k][next], rz[k][next], c0Back,
+					rx[k + 1][next], ry[k + 1][next], rz[k + 1][next], c1Back,
+					rx[k + 1][i], ry[k + 1][i], rz[k + 1][i], c1Back,
+					rx[k][i], ry[k][i], rz[k][i], c0Back
+				));
+			}
 		}
 	}
 
-	private static void emitGroundPool(
-		VoxelHit hit,
-		float rangeM,
+	/**
+	 * Projects a continuous, monotonically decaying terrain-hugging light fan starting right ahead of
+	 * the headlight ({@code 0.9 m -> maxLen}) so slight nose lift never flickers or leaves a detached far oval.
+	 */
+	private static void emitContinuousGroundSpread(
+		double wx, double wy, double wz,
+		Vector3f worldDir,
+		float maxLen,
 		double halfRad,
-		double camX,
-		double camY,
-		double camZ,
+		double camX, double camY, double camZ,
 		SolidBlockQuery terrain,
+		float poolVisibility,
 		List<LightQuad> out
 	) {
-		if (terrain.isSolid(hit.bx(), hit.by() + 1, hit.bz())) {
+		if (poolVisibility <= 0.01f || maxLen <= 1.2f) {
 			return;
 		}
-		double groundY = (double) hit.by() + 1.0;
-		float falloff = Math.clamp(1.0f - (float) hit.dist() / rangeM, 0.0f, 1.0f);
-		float alpha = Math.clamp(0.56f * falloff * falloff + 0.22f * falloff, 0.10f, 0.80f);
-		int centerColor = (Math.round(alpha * 255.0f) << 24) | 0xFFF5DA;
+		float pitchFade = Math.clamp(1.0f - Math.max(0.0f, worldDir.y - 0.02f) * 2.4f, 0.0f, 1.0f);
+		if (pitchFade <= 0.02f) {
+			return;
+		}
+		float hLen = (float) Math.hypot(worldDir.x, worldDir.z);
+		if (hLen < 1e-4f) {
+			return;
+		}
+		double fx = worldDir.x / hLen;
+		double fz = worldDir.z / hLen;
+		// Right vector in XZ plane: cross(forward, +Y) = (-fz, 0, fx).
+		double rx = -fz;
+		double rz = fx;
+		double tanHalf = Math.tan(Math.max(halfRad, 0.28));
 
-		float poolRadius = Math.clamp((float) (hit.dist() * Math.tan(halfRad) * 0.65), 0.85f, 8.5f);
-		float cx = (float) (hit.x() - camX);
-		float cy = (float) (groundY + GROUND_EPS_M - camY);
-		float cz = (float) (hit.z() - camZ);
+		float[] distFracs = {0.06f, 0.22f, 0.48f, 0.76f, 1.0f};
+		float[] axialAlpha = {0.26f, 0.22f, 0.13f, 0.05f, 0.0f};
+		int rows = distFracs.length;
+		float[] latFracs = {-1.0f, -0.45f, 0.0f, 0.45f, 1.0f};
+		float[] latAlpha = {0.0f, 0.72f, 1.0f, 0.72f, 0.0f};
+		int cols = latFracs.length;
 
-		float[] rx = new float[8];
-		float[] ry = new float[8];
-		float[] rz = new float[8];
-		for (int i = 0; i < 8; i++) {
-			double theta = (2.0 * Math.PI * i) / 8.0;
-			double worldRx = hit.x() + poolRadius * Math.cos(theta);
-			double worldRz = hit.z() - poolRadius * Math.sin(theta);
-			double rimGroundY = terrain.surfaceHeightBelow(worldRx, groundY + 1.5, worldRz, 2.5).orElse(groundY);
-			rx[i] = (float) (worldRx - camX);
-			ry[i] = (float) (rimGroundY + GROUND_EPS_M - camY);
-			rz[i] = (float) (worldRz - camZ);
+		float[][] gx = new float[rows][cols];
+		float[][] gy = new float[rows][cols];
+		float[][] gz = new float[rows][cols];
+		int[][] gc = new int[rows][cols];
+		boolean[] rowValid = new boolean[rows];
+
+		double probeTop = wy + 1.2;
+		for (int r = 0; r < rows; r++) {
+			double d = Math.max(0.85, maxLen * distFracs[r]);
+			double halfW = 0.45 + d * tanHalf * 0.78;
+			double cx = wx + fx * d;
+			double cz = wz + fz * d;
+			var centerGround = terrain.surfaceHeightBelow(cx, probeTop, cz, 5.5);
+			if (centerGround.isEmpty()) {
+				rowValid[r] = false;
+				continue;
+			}
+			rowValid[r] = true;
+			double baseY = centerGround.getAsDouble();
+			float rowBaseA = axialAlpha[r] * poolVisibility * pitchFade;
+			for (int c = 0; c < cols; c++) {
+				double px = cx + rx * (halfW * latFracs[c]);
+				double pz = cz + rz * (halfW * latFracs[c]);
+				double py = terrain.surfaceHeightBelow(px, baseY + 1.5, pz, 3.0).orElse(baseY);
+				gx[r][c] = (float) (px - camX);
+				gy[r][c] = (float) (py + GROUND_EPS_M - camY);
+				gz[r][c] = (float) (pz - camZ);
+				float a = rowBaseA * latAlpha[c];
+				gc[r][c] = a <= 0.003f ? POOL_EDGE_CLEAR : argb(a, WARM_POOL_RGB);
+			}
 		}
 
-		// 4 quads covering the 8-gon, CCW when viewed from +Y.
-		for (int k = 0; k < 8; k += 2) {
-			int k1 = (k + 1) & 7;
-			int k2 = (k + 2) & 7;
-			out.add(new LightQuad(
-				cx, cy, cz, centerColor,
-				rx[k], ry[k], rz[k], POOL_EDGE_CLEAR,
-				rx[k1], ry[k1], rz[k1], POOL_EDGE_CLEAR,
-				rx[k2], ry[k2], rz[k2], POOL_EDGE_CLEAR
-			));
+		// Strict CCW (+Y upward normal): (near-left, near-right, far-right, far-left).
+		for (int r = 0; r < rows - 1; r++) {
+			if (!rowValid[r] || !rowValid[r + 1]) {
+				continue;
+			}
+			for (int c = 0; c < cols - 1; c++) {
+				int c0 = gc[r][c];
+				int c1 = gc[r][c + 1];
+				int c2 = gc[r + 1][c + 1];
+				int c3 = gc[r + 1][c];
+				if (((c0 | c1 | c2 | c3) >>> 24) == 0) {
+					continue;
+				}
+				out.add(new LightQuad(
+					gx[r][c], gy[r][c], gz[r][c], c0,
+					gx[r][c + 1], gy[r][c + 1], gz[r][c + 1], c1,
+					gx[r + 1][c + 1], gy[r + 1][c + 1], gz[r + 1][c + 1], c2,
+					gx[r + 1][c], gy[r + 1][c], gz[r + 1][c], c3
+				));
+			}
 		}
+	}
+
+	private static int argb(float alpha01, int rgb) {
+		int a = Math.clamp(Math.round(Math.clamp(alpha01, 0.0f, 1.0f) * 255.0f), 0, 255);
+		return (a << 24) | (rgb & 0x00FFFFFF);
 	}
 
 	private static VoxelHit raycastVoxel(

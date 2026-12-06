@@ -300,6 +300,8 @@ public final class VehicleXRay3DMeshBuilder {
 				case TURRET_RING -> buildTurretRing(out, mod.id(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode);
 				case TURRET_DRIVE -> buildTurretDrive(out, mod.id(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode);
 				case FUEL_TANK -> buildFuelTank(out, mod.id(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode);
+				case CANNON_BARREL -> buildCannonBarrel(out, mod.id(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode);
+				case OPTICS -> buildOpticsAssembly(out, mod.id(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode);
 			}
 		}
 		return out;
@@ -618,6 +620,38 @@ public final class VehicleXRay3DMeshBuilder {
 			boneRot, sx * 0.98f, sy * 0.92f, Math.min(0.08f, sz * 0.12f), acc, 0, false, hi);
 		addLocalBox(out, id, ModuleKind.FUEL_TANK, center, boneRot, 0.0f, 0.0f, sz * 0.24f,
 			boneRot, sx * 0.98f, sy * 0.92f, Math.min(0.08f, sz * 0.12f), acc, 0, false, hi);
+	}
+
+	private static void buildCannonBarrel(
+		List<InternalBox> out,
+		String id,
+		Vector3f center,
+		Quaternionf boneRot,
+		float sx, float sy, float sz,
+		ModuleVisualState st,
+		boolean hitcamMode
+	) {
+		int col = resolvePartColor(COL_INTACT_ACCENT, st, hitcamMode, 1.05f);
+		int outline = resolveOutlineColor(st, hitcamMode);
+		boolean hi = st.highlightedByHit() || st.tier() != DamageVisualTier.INTACT;
+		addLocalBox(out, id, ModuleKind.CANNON_BARREL, center, boneRot, 0.0f, 0.0f, 0.0f,
+			boneRot, Math.min(sx, 0.24f), Math.min(sy, 0.24f), sz * 0.96f, col, outline, false, hi);
+	}
+
+	private static void buildOpticsAssembly(
+		List<InternalBox> out,
+		String id,
+		Vector3f center,
+		Quaternionf boneRot,
+		float sx, float sy, float sz,
+		ModuleVisualState st,
+		boolean hitcamMode
+	) {
+		int col = resolvePartColor(0xFF6CC8E0, st, hitcamMode, 1.05f);
+		int outline = resolveOutlineColor(st, hitcamMode);
+		boolean hi = st.highlightedByHit() || st.tier() != DamageVisualTier.INTACT;
+		addLocalBox(out, id, ModuleKind.OPTICS, center, boneRot, 0.0f, 0.0f, 0.0f,
+			boneRot, sx * 0.88f, sy * 0.88f, sz * 0.88f, col, outline, false, hi);
 	}
 
 	private static void addLocalBox(

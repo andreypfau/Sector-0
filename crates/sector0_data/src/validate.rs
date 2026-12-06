@@ -413,6 +413,12 @@ pub fn validate_vehicle_against_geo(
         for (idx, z) in optic.zoom_levels.iter().enumerate() {
             check_pos(*z, &format!("{ctx}.zoom_levels[{idx}]"), &mut errs);
         }
+        if optic.flir_gen > 3 {
+            errs.push(ValidationError::InvalidConstraint {
+                context: format!("{ctx}.flir_gen"),
+                reason: format!("flir_gen must be in 0..=3, got {}", optic.flir_gen),
+            });
+        }
     }
 
     // Seats
@@ -538,6 +544,19 @@ pub fn validate_vehicle_against_geo(
             &format!("{ctx}.reload_time_s"),
             &mut errs,
         );
+        check_non_neg(
+            weapon.mag_reload_s,
+            &format!("{ctx}.mag_reload_s"),
+            &mut errs,
+        );
+        if !weapon.default_shell_weights.is_empty()
+            && weapon.default_shell_weights.len() != weapon.ammo_ids.len()
+        {
+            errs.push(ValidationError::InvalidConstraint {
+                context: format!("{ctx}.default_shell_weights"),
+                reason: "length must match ammo_ids when non-empty".into(),
+            });
+        }
         check_pos(weapon.rpm, &format!("{ctx}.rpm"), &mut errs);
         if weapon.ammo_ids.is_empty() {
             errs.push(ValidationError::InvalidConstraint {

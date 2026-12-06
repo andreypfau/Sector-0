@@ -2,6 +2,7 @@ package com.sector0.client.state;
 
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.render.InterpolationMath;
+import java.util.List;
 import java.util.Objects;
 import java.util.OptionalDouble;
 import org.joml.Quaternionf;
@@ -78,6 +79,20 @@ public final class DetachedTurretSim {
 		}
 	}
 
+	/**
+	 * World-space solid vehicle hull OBB obstacle so blown-off turrets bounce off and rest cleanly
+	 * on top of their own hull or neighboring tanks instead of phasing through them.
+	 */
+	public record HullObstacleObb(
+		double cx, double cy, double cz,
+		Quaternionf rot,
+		float hx, float hy, float hz
+	) {
+		public HullObstacleObb {
+			rot = new Quaternionf(Objects.requireNonNull(rot, "rot")).normalize();
+		}
+	}
+
 	private double prevX;
 	private double prevY;
 	private double prevZ;
@@ -129,15 +144,84 @@ public final class DetachedTurretSim {
 		);
 	}
 
+	/**
+	 * Applies an authoritative server resync update (e.g. after being shoved by a live tank)
+	 * while preserving previous-tick pose for smooth frame interpolation.
+	 */
+	public void syncFromMessage(TurretDetach msg) {
+		Objects.requireNonNull(msg, "msg");
+		double[] pos = msg.pos();
+		float[] lin = msg.linearVel();
+		float[] ang = msg.angularVel();
+		this.prevX = this.x;
+		this.prevY = this.y;
+		this.prevZ = this.z;
+		this.prevRotation.set(this.rotation);
+		this.x = Double.isFinite(pos[0]) ? pos[0] : this.x;
+		this.y = Double.isFinite(pos[1]) ? pos[1] : this.y;
+		this.z = Double.isFinite(pos[2]) ? pos[2] : this.z;
+		this.vx = finiteOrZero(lin[0]);
+		this.vy = finiteOrZero(lin[1]);
+		this.vz = finiteOrZero(lin[2]);
+		this.ax = finiteOrZero(ang[0]);
+		this.ay = finiteOrZero(ang[1]);
+		this.az = finiteOrZero(ang[2]);
+		this.rotation.set(InterpolationMath.chassisRotationYXZ(msg.yawRad(), msg.pitchRad(), msg.rollRad())).normalize();
+		float linSq = vx * vx + vy * vy + vz * vz;
+		float angSq = ax * ax + ay * ay + az * az;
+		// Server writes exact zero velocities on rest; keep nudged / apex turrets awake.
+		this.resting = linSq < 1e-6f && angSq < 1e-6f;
+	}
+
+	private boolean hasRestingSupport(SolidBlockQuery world, List<HullObstacleObb> obstacles) {
+		Vector3f rWorld = new Vector3f();
+		Quaternionf invObs = new Quaternionf();
+		Vector3f pLoc = new Vector3f();
+		for (float[] lp : LOCAL_SAMPLE_POINTS) {
+			rotation.transform(rWorld.set(lp[0], lp[1], lp[2]));
+			double px = x + rWorld.x;
+			double py = y + rWorld.y;
+			double pz = z + rWorld.z;
+			OptionalDouble groundY = world.surfaceHeightBelow(px, py + 0.5, pz, 1.0);
+			if (groundY.isPresent() && Double.isFinite(groundY.getAsDouble())
+				&& groundY.getAsDouble() >= py - 0.08) {
+				return true;
+			}
+			if (obstacles != null) {
+				for (HullObstacleObb obs : obstacles) {
+					obs.rot().conjugate(invObs);
+					pLoc.set((float) (px - obs.cx()), (float) (py - obs.cy()), (float) (pz - obs.cz()));
+					invObs.transform(pLoc);
+					if (Math.abs(pLoc.x) <= obs.hx() + 0.08f
+						&& Math.abs(pLoc.y) <= obs.hy() + 0.08f
+						&& Math.abs(pLoc.z) <= obs.hz() + 0.08f) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
 	public void step(float dt, SolidBlockQuery world) {
+		step(dt, world, List.of());
+	}
+
+	public void step(float dt, SolidBlockQuery world, List<HullObstacleObb> obstacles) {
 		Objects.requireNonNull(world, "world");
 		this.prevX = this.x;
 		this.prevY = this.y;
 		this.prevZ = this.z;
 		this.prevRotation.set(this.rotation);
 
-		if (!Float.isFinite(dt) || dt <= 0.0f || resting) {
+		if (!Float.isFinite(dt) || dt <= 0.0f) {
 			return;
+		}
+		if (resting) {
+			if (hasRestingSupport(world, obstacles)) {
+				return;
+			}
+			resting = false;
 		}
 		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
 			|| !Float.isFinite(vx) || !Float.isFinite(vy) || !Float.isFinite(vz)
@@ -159,12 +243,25 @@ public final class DetachedTurretSim {
 		Vector3f bestWallRcg = new Vector3f();
 		Quaternionf deltaQ = new Quaternionf();
 		Quaternionf invRot = new Quaternionf();
+		Quaternionf invObs = new Quaternionf();
+		Vector3f pLoc = new Vector3f();
+		Vector3f obsNorm = new Vector3f();
+		Vector3f cornerW = new Vector3f();
+		Vector3f bestSideDir = new Vector3f();
+		Vector3f bestSideRcg = new Vector3f();
 
 		Vector3f[] hitR = new Vector3f[LOCAL_SAMPLE_POINTS.length];
 		for (int i = 0; i < hitR.length; i++) {
 			hitR[i] = new Vector3f();
 		}
 		double[] hitPen = new double[LOCAL_SAMPLE_POINTS.length];
+		Vector3f[] topHitRcg = new Vector3f[18];
+		Vector3f[] topHitNorm = new Vector3f[18];
+		for (int i = 0; i < topHitRcg.length; i++) {
+			topHitRcg[i] = new Vector3f();
+			topHitNorm[i] = new Vector3f();
+		}
+		double[] topHitPen = new double[18];
 
 		for (int s = 0; s < substeps; s++) {
 			if (resting) {
@@ -297,7 +394,164 @@ public final class DetachedTurretSim {
 					applyContactImpulse(invRot, bestWallRcg, bestWallDir.x, bestWallDir.y, bestWallDir.z, vn, 0.30f);
 				}
 			}
+
+			// 3) Resolve 3D OBB collisions against vehicle hulls (own hull + neighboring tanks).
+			if (obstacles != null && !obstacles.isEmpty()) {
+				double cgX = x + cgWorld.x;
+				double cgY = y + cgWorld.y;
+				double cgZ = z + cgWorld.z;
+				rotation.conjugate(invRot);
+				double maxTopPen = 0.0;
+				int topCount = 0;
+				double bestSidePen = 0.0;
+				boolean hasSideHit = false;
+
+				for (HullObstacleObb obs : obstacles) {
+					double bdx = cgX - obs.cx();
+					double bdy = cgY - obs.cy();
+					double bdz = cgZ - obs.cz();
+					double broad = Math.sqrt(obs.hx() * obs.hx() + obs.hy() * obs.hy() + obs.hz() * obs.hz()) + 5.6;
+					if (bdx * bdx + bdy * bdy + bdz * bdz > broad * broad) {
+						continue;
+					}
+					obs.rot().conjugate(invObs);
+
+					for (float[] lp : LOCAL_SAMPLE_POINTS) {
+						rotation.transform(rWorld.set(lp[0], lp[1], lp[2]));
+						double px = x + rWorld.x;
+						double py = y + rWorld.y;
+						double pz = z + rWorld.z;
+						pLoc.set((float) (px - obs.cx()), (float) (py - obs.cy()), (float) (pz - obs.cz()));
+						invObs.transform(pLoc);
+						float pen = obbPointMtv(pLoc, obs.hx(), obs.hy(), obs.hz(), obsNorm);
+						if (pen > 0.0f) {
+							obs.rot().transform(obsNorm).normalize();
+							rWorld.sub(cgWorld, rCg);
+							if (obsNorm.y > 0.5f) {
+								if (pen > maxTopPen) {
+									maxTopPen = pen;
+								}
+								if (topCount < topHitRcg.length) {
+									topHitRcg[topCount].set(rCg);
+									topHitNorm[topCount].set(obsNorm);
+									topHitPen[topCount] = pen;
+									topCount++;
+								}
+							} else if (!hasSideHit || pen > bestSidePen) {
+								hasSideHit = true;
+								bestSidePen = pen;
+								bestSideDir.set(obsNorm);
+								bestSideRcg.set(rCg);
+							}
+						}
+					}
+
+					for (float sx : new float[] {-1.0f, 1.0f}) {
+						for (float sz : new float[] {-1.0f, 1.0f}) {
+							cornerW.set(sx * obs.hx(), obs.hy(), sz * obs.hz());
+							obs.rot().transform(cornerW);
+							double cxW = obs.cx() + cornerW.x;
+							double cyW = obs.cy() + cornerW.y;
+							double czW = obs.cz() + cornerW.z;
+							pLoc.set((float) (cxW - x), (float) (cyW - y), (float) (czW - z));
+							invRot.transform(pLoc).sub(OBB_CX, OBB_CY, OBB_CZ);
+							float pen = obbPointMtv(pLoc, OBB_HX, OBB_HY, OBB_HZ, obsNorm);
+							if (pen > 0.0f) {
+								rotation.transform(obsNorm).negate().normalize();
+								rCg.set((float) (cxW - cgX), (float) (cyW - cgY), (float) (czW - cgZ));
+								if (obsNorm.y > 0.5f) {
+									if (pen > maxTopPen) {
+										maxTopPen = pen;
+									}
+									if (topCount < topHitRcg.length) {
+										topHitRcg[topCount].set(rCg);
+										topHitNorm[topCount].set(obsNorm);
+										topHitPen[topCount] = pen;
+										topCount++;
+									}
+								} else if (!hasSideHit || pen > bestSidePen) {
+									hasSideHit = true;
+									bestSidePen = pen;
+									bestSideDir.set(obsNorm);
+									bestSideRcg.set(rCg);
+								}
+							}
+						}
+					}
+				}
+
+				if (maxTopPen > 0.0) {
+					y += Math.min(maxTopPen, 0.6);
+					float maxImpactVn = 0.0f;
+					for (int i = 0; i < topCount; i++) {
+						if (topHitPen[i] + 0.05 < maxTopPen) {
+							continue;
+						}
+						contactVelocity(topHitRcg[i], vC);
+						float vn = vC.dot(topHitNorm[i]);
+						if (vn < 0.0f) {
+							maxImpactVn = Math.max(maxImpactVn, -vn);
+							float restitution = -vn < 1.1f ? 0.0f : 0.25f;
+							applyContactImpulse(
+								invRot, topHitRcg[i],
+								topHitNorm[i].x, topHitNorm[i].y, topHitNorm[i].z,
+								vn, restitution
+							);
+						}
+					}
+					float friction = Math.clamp(1.0f - 5.5f * dtSub, 0.0f, 1.0f);
+					vx *= friction;
+					vz *= friction;
+					float angDamp = maxImpactVn < 1.2f
+						? Math.clamp(1.0f - 9.0f * dtSub, 0.0f, 1.0f)
+						: Math.clamp(1.0f - 4.5f * dtSub, 0.0f, 1.0f);
+					ax *= angDamp;
+					ay *= angDamp;
+					az *= angDamp;
+					float linSq = vx * vx + vy * vy + vz * vz;
+					float angSq = ax * ax + ay * ay + az * az;
+					if (linSq < 0.05f && angSq < 0.08f) {
+						stopAtRest();
+						break;
+					}
+				}
+
+				if (hasSideHit) {
+					double clamped = Math.min(bestSidePen, 0.5);
+					x += (double) bestSideDir.x * clamped;
+					y += (double) bestSideDir.y * clamped;
+					z += (double) bestSideDir.z * clamped;
+					contactVelocity(bestSideRcg, vC);
+					float vn = vC.dot(bestSideDir);
+					if (vn < 0.0f) {
+						applyContactImpulse(
+							invRot, bestSideRcg,
+							bestSideDir.x, bestSideDir.y, bestSideDir.z,
+							vn, 0.28f
+						);
+					}
+				}
+			}
 		}
+	}
+
+	private static float obbPointMtv(Vector3f pLoc, float hx, float hy, float hz, Vector3f outLocalNorm) {
+		if (Math.abs(pLoc.x) >= hx || Math.abs(pLoc.y) >= hy || Math.abs(pLoc.z) >= hz) {
+			return 0.0f;
+		}
+		float best = hy - pLoc.y;
+		outLocalNorm.set(0.0f, 1.0f, 0.0f);
+		float d = pLoc.y + hy;
+		if (d < best) { best = d; outLocalNorm.set(0.0f, -1.0f, 0.0f); }
+		d = hx - pLoc.x;
+		if (d < best) { best = d; outLocalNorm.set(1.0f, 0.0f, 0.0f); }
+		d = pLoc.x + hx;
+		if (d < best) { best = d; outLocalNorm.set(-1.0f, 0.0f, 0.0f); }
+		d = hz - pLoc.z;
+		if (d < best) { best = d; outLocalNorm.set(0.0f, 0.0f, 1.0f); }
+		d = pLoc.z + hz;
+		if (d < best) { best = d; outLocalNorm.set(0.0f, 0.0f, -1.0f); }
+		return best + 0.004f;
 	}
 
 	/**

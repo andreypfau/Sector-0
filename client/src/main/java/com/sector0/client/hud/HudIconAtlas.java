@@ -103,11 +103,11 @@ public final class HudIconAtlas {
 			}
 			return switch (kind) {
 				case ENGINE -> ENGINE;
-				case BREECH -> BREECH;
+				case BREECH, CANNON_BARREL -> BREECH;
 				case TRANSMISSION -> TRANSMISSION;
 				case AMMO_RACK -> AMMO;
 				case FUEL_TANK -> FUEL;
-				case TURRET_RING, TURRET_DRIVE -> TURRET_RING;
+				case TURRET_RING, TURRET_DRIVE, OPTICS -> TURRET_RING;
 				case DRIVER, GUNNER, COMMANDER, LOADER -> CREW;
 			};
 		}

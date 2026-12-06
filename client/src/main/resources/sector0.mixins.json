@@ -12,7 +12,9 @@
 		"KeyboardInputMixin",
 		"LevelRendererMixin",
 		"MinecraftMixin",
-		"MouseHandlerMixin"
+		"MouseHandlerMixin",
+		"PostPassMixin",
+		"VideoSettingsScreenMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

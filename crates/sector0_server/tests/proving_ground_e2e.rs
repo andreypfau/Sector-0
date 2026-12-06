@@ -718,6 +718,12 @@ fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         let pkts = server.ticks_all(1);
@@ -868,6 +874,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         for msg in decode_sector0_packets(&server.ticks_all(1)) {
@@ -925,6 +937,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.send_sector0(
@@ -943,6 +961,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Flir,
                 optic_zoom_index: 1,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         for msg in decode_sector0_packets(&server.ticks_all(1)) {
@@ -993,6 +1017,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.send_sector0(
@@ -1011,6 +1041,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Flir,
                 optic_zoom_index: 1,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         for msg in decode_sector0_packets(&server.ticks_all(1)) {
@@ -1490,6 +1526,12 @@ fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.ticks_all(1);
@@ -1771,6 +1813,12 @@ fn slow_abrams_stops_cleanly_against_three_block_iron_bunker_wall() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.ticks_all(1);
@@ -1878,6 +1926,12 @@ fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_b
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         let msgs = decode_sector0_packets(&server.ticks_all(1));
@@ -1931,6 +1985,12 @@ fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_b
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         let msgs = decode_sector0_packets(&server.ticks_all(1));
@@ -2466,6 +2526,12 @@ fn seated_player_inbound_mining_packets_are_authoritatively_dropped() {
             stabilizer_on: true,
             optic_mode: OpticMode::Normal,
             optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
         }),
     );
     let pkts = server.ticks_all(2);
@@ -3693,6 +3759,12 @@ fn physical_barrel_blocks_turret_rotation_against_wall_and_knocks_down_npc_and_s
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.ticks_all(1);
@@ -3762,6 +3834,12 @@ fn physical_barrel_blocks_turret_rotation_against_wall_and_knocks_down_npc_and_s
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.ticks_all(1);
@@ -3946,5 +4024,2182 @@ fn unseated_player_survives_single_mg_bullet_and_simultaneous_coax_crows_tap() {
         med_after_burst.life_state,
         LifeState::Alive,
         "sustained MG burst must eventually down/kill the player: {med_after_burst:?}"
+    );
+}
+
+#[test]
+fn honest_ammo_switch_fires_chambered_shell_then_loads_queued_and_decrements_per_slot_counts() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "AmmoTester",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    let init_pkts = server.ticks_all(2);
+    let init_state = decode_sector0_packets(&init_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(init_state.loaded_ammo_slot, 0);
+    assert_eq!(init_state.selected_ammo_slot, 0);
+    assert_eq!(init_state.per_slot_ammo, vec![24, 10, 8]);
+
+    // Queue slot 1 (m830a1 HEAT) WITHOUT firing yet -> loaded_ammo_slot must STAY 0!
+    let aim = [0.0_f32, GROUND_SURFACE_Y as f32 + 2.0, -200.0];
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 1,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 1,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let queued_pkts = server.ticks_all(2);
+    let queued_state = decode_sector0_packets(&queued_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(queued_state.selected_ammo_slot, 1);
+    assert_eq!(
+        queued_state.loaded_ammo_slot, 0,
+        "switching ammo slot must NOT magically swap the chambered shell before firing"
+    );
+
+    // Fire shot #1 -> MUST discharge chambered slot 0 (`m829a4`) and decrement slot 0 count (24 -> 23)!
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 2,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: true,
+            fire_secondary: false,
+            selected_ammo_slot: 1,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let shot1_pkts = server.ticks_all(2);
+    let shot1_shell = decode_sector0_packets(&shot1_pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == player_vid => {
+                Some(p.shell_id)
+            }
+            _ => None,
+        })
+        .expect("shot 1 must spawn projectile");
+    assert_eq!(shot1_shell, "m829a4");
+
+    // Release trigger and wait for 6.0 s reload (125 ticks = 6.25 s) -> slot 1 (`m830a1`) is now chambered!
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 3,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 1,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let reloaded_pkts = server.ticks_all(125);
+    let reloaded_state = decode_sector0_packets(&reloaded_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(reloaded_state.loaded_ammo_slot, 1);
+    assert_eq!(reloaded_state.per_slot_ammo, vec![23, 10, 8]);
+
+    // Fire shot #2 -> MUST fire `m830a1` and decrement slot 1 (10 -> 9).
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 4,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: true,
+            fire_secondary: false,
+            selected_ammo_slot: 1,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let shot2_pkts = server.ticks_all(2);
+    let shot2_shell = decode_sector0_packets(&shot2_pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == player_vid => {
+                Some(p.shell_id)
+            }
+            _ => None,
+        })
+        .expect("shot 2 must spawn projectile");
+    assert_eq!(shot2_shell, "m830a1");
+}
+
+#[test]
+fn mg_belt_depletes_triggers_timed_reload_and_resumes_from_reserve() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "MgTester",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // Pre-drain Coax MG belt to 2 rounds remaining so test runs fast.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                assert_eq!(v.mg_mag_ammo.get(1).copied(), Some(200));
+                assert_eq!(v.mg_reserve_ammo.get(1).copied(), Some(2000));
+                v.mg_mag_ammo[1] = 2;
+            }
+        }
+    }
+
+    let aim = [0.0_f32, GROUND_SURFACE_Y as f32 + 2.0, -150.0];
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 1,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: true,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let drain_pkts = server.ticks_all(12);
+    let mid_state = decode_sector0_packets(&drain_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(mid_state.mg_mag_ammo[1], 0, "coax belt should hit 0");
+    assert!(
+        mid_state.mg_reload_progress[1] > 0.0 && mid_state.mg_reload_progress[1] < 1.0,
+        "coax belt must be actively reloading: {:?}",
+        mid_state.mg_reload_progress
+    );
+
+    // Wait 6.0 s (120 ticks) for 5.5 s Coax belt reload to complete from reserve.
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 2,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let done_pkts = server.ticks_all(120);
+    let done_state = decode_sector0_packets(&done_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(done_state.mg_mag_ammo[1], 200);
+    assert_eq!(done_state.mg_reserve_ammo[1], 1800);
+    assert_eq!(done_state.mg_reload_progress[1], 0.0);
+}
+
+#[test]
+fn lrf_ping_auto_zeroes_cannon_elevation_and_ess_spawns_non_thermal_smoke() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "FcsTester",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // Aim horizontally at Target Abrams (~50m away) and let gun settle without zeroing.
+    let target_aim = [
+        TARGET_ABRAMS_SPAWN[0] as f32,
+        TARGET_ABRAMS_SPAWN[1] as f32 + 1.5,
+        TARGET_ABRAMS_SPAWN[2] as f32,
+    ];
+    for seq in 1..=12 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: target_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let pitch_before = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .turret
+            .pitch_rad
+    };
+
+    // Load slow HE (820 m/s) directly and fire LRF at a far ground range (~600 m) to observe clear FCS auto-elevation.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.loaded_ammo_slot = 2;
+                v.selected_ammo_slot = 2;
+            }
+        }
+    }
+    server.send_sector0(
+        driver,
+        &ClientMessage::LrfPing(sector0_protocol::messages::LrfPingMsg {
+            vehicle_id: player_vid,
+            aim_world: [0.0, GROUND_SURFACE_Y as f32 + 1.0, -600.0],
+        }),
+    );
+    let lrf_pkts = server.ticks_all(1);
+    // Force a clean 800m FCS zero if terrain isn't loaded at -600m, or check real measured distance.
+    let lrf_state = decode_sector0_packets(&lrf_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    // Ping Target Abrams directly (~40m) and verify lrf_zero_m matches lrf_distance_m AND RangeMeasured cue emitted!
+    server.send_sector0(
+        driver,
+        &ClientMessage::LrfPing(sector0_protocol::messages::LrfPingMsg {
+            vehicle_id: player_vid,
+            aim_world: target_aim,
+        }),
+    );
+    let tgt_lrf_pkts = server.ticks_all(2);
+    let decoded_tgt = decode_sector0_packets(&tgt_lrf_pkts);
+    let tgt_state = decoded_tgt
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert!(tgt_state.lrf_distance_m.is_some());
+    assert_eq!(tgt_state.lrf_zero_m, tgt_state.lrf_distance_m);
+    assert!(decoded_tgt.iter().any(|m| matches!(
+        m,
+        ServerMessage::VehicleCue(c)
+            if c.vehicle_id == player_vid
+                && c.kind == sector0_protocol::messages::VehicleCueKind::CrewVoice(
+                    sector0_protocol::messages::CrewVoiceKind::RangeMeasured
+                )
+    )));
+    // Set 900m zero to check clear positive FCS elevation above pitch_before.
+    let _ = lrf_state;
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.lrf_zero_m = Some(900.0);
+            }
+        }
+    }
+    for seq in 20..=30 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: target_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 2,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: true,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let ess_pkts = server.ticks_all(15);
+    let pitch_after = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .turret
+            .pitch_rad
+    };
+    let expected_elev =
+        sector0_vehicle_physics::compute_ballistic_elevation_rad(900.0, 1140.0, 9.81);
+    assert!(
+        ((pitch_after - pitch_before) - expected_elev).abs() < 0.001,
+        "LRF FCS zeroing for 900m M908 HE (1140 m/s) must elevate cannon by ~{expected_elev:.4} rad: before={pitch_before:.4} after={pitch_after:.4}"
+    );
+    let ess_decoded = decode_sector0_packets(&ess_pkts);
+    assert!(
+        ess_decoded.iter().any(|m| matches!(
+            m,
+            ServerMessage::SmokeCloud(c) if c.vehicle_id == player_vid && !c.blocks_thermal
+        )),
+        "ESS active must spawn non-thermal exhaust SmokeCloud (blocks_thermal=false)"
+    );
+    assert!(
+        ess_decoded.iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleState(s)
+                if s.vehicle_id == player_vid
+                    && (s.flags & sector0_protocol::messages::FLAG_ESS_ACTIVE) != 0
+        )),
+        "VehicleState must report FLAG_ESS_ACTIVE while ESS is enabled"
+    );
+}
+
+#[test]
+fn hunter_killer_holds_main_turret_until_commander_slew_command() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "HkTester",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // Enter Hunter-Killer mode while aiming straight ahead (-Z), then look 90 deg right (+X) WITHOUT slewing.
+    let right_aim = [100.0_f32, GROUND_SURFACE_Y as f32 + 2.0, 0.0];
+    for seq in 1..=10 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: right_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: true,
+                commander_slew_requested: false,
+                commander_aim_world: right_aim,
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let yaw_held = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .turret
+            .yaw_rad
+    };
+    assert!(
+        yaw_held.abs() < 0.08,
+        "Hunter-Killer mode must hold main turret azimuth when commander scans right without slewing, yaw={yaw_held:.3}"
+    );
+
+    // Now pulse commander_slew_requested toward right_aim (+X) -> turret must slew strongly right (-yaw)!
+    for seq in 11..=35 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: right_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: true,
+                commander_slew_requested: seq == 11,
+                commander_aim_world: right_aim,
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let yaw_slewed = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .turret
+            .yaw_rad
+    };
+    assert!(
+        yaw_slewed < -0.5,
+        "commander_slew_requested must slew main turret onto commander_aim_world (+X -> negative yaw), yaw={yaw_slewed:.3}"
+    );
+}
+
+#[test]
+fn ruptured_barrel_misfires_until_field_repair_restores_barrel_and_tracks() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "RepairTester",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // Destroy cannon barrel and left track via `/s0 hit`.
+    server.send_command(driver, "s0 hit barrel_tube 200");
+    server.send_command(driver, "s0 hit left_track 250");
+    let dmg_pkts = server.ticks_all(2);
+    let dmg_state = decode_sector0_packets(&dmg_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_ne!(
+        dmg_state.flags & sector0_protocol::messages::FLAG_BARREL_RUPTURED,
+        0,
+        "destroyed barrel_tube must set FLAG_BARREL_RUPTURED"
+    );
+
+    // Attempt to fire with ruptured barrel -> shell spawns at ~0.15x velocity and damages Breech (-45 HP)!
+    let breech_before = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .damage
+            .find_module("breech")
+            .unwrap()
+            .hp
+    };
+    let aim = [0.0_f32, GROUND_SURFACE_Y as f32 + 2.0, -200.0];
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 1,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: true,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let misfire_pkts = server.ticks_all(2);
+    let misfire_proj = decode_sector0_packets(&misfire_pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == player_vid => Some(p),
+            _ => None,
+        })
+        .expect("ruptured barrel misfire should still spawn low-velocity projectile");
+    let misfire_speed = glam::Vec3::from_array(misfire_proj.velocity).length();
+    assert!(
+        misfire_speed < 400.0,
+        "ruptured barrel misfire must fire at ~0.15x velocity (<400 m/s), got {misfire_speed:.1}"
+    );
+    let breech_after = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .damage
+            .find_module("breech")
+            .unwrap()
+            .hp
+    };
+    assert!(
+        (breech_before - breech_after - 45.0).abs() < 1.0,
+        "ruptured barrel misfire must deal 45 self-damage to breech: before={breech_before} after={breech_after}"
+    );
+
+    // Engage field repair (`repair_requested = true`) while stopped -> FLAG_REPAIRING set, progress climbs,
+    // and completes restoring barrel & track to operational >= 65% HP!
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 2,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: true,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let rep_start_pkts = server.ticks_all(5);
+    let rep_start_decoded = decode_sector0_packets(&rep_start_pkts);
+    let mid_rep = rep_start_decoded
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_ne!(
+        mid_rep.flags & sector0_protocol::messages::FLAG_REPAIRING,
+        0
+    );
+    assert!(mid_rep.repair_progress > 0.0 && mid_rep.repair_progress < 1.0);
+    assert!(rep_start_decoded.iter().any(|m| matches!(
+        m,
+        ServerMessage::VehicleCue(c)
+            if c.kind == sector0_protocol::messages::VehicleCueKind::CrewVoice(
+                sector0_protocol::messages::CrewVoiceKind::RepairStarted
+            )
+    )));
+
+    // Wait up to 26 s (520 ticks) for field repair completion (3 damaged modules -> 22 s).
+    let rep_done_pkts = server.ticks_all(480);
+    let rep_done_decoded = decode_sector0_packets(&rep_done_pkts);
+    let done_state = rep_done_decoded
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        done_state.flags & sector0_protocol::messages::FLAG_REPAIRING,
+        0
+    );
+    assert_eq!(
+        done_state.flags & sector0_protocol::messages::FLAG_BARREL_RUPTURED,
+        0,
+        "field repair must clear FLAG_BARREL_RUPTURED"
+    );
+    assert!(rep_done_decoded.iter().any(|m| matches!(
+        m,
+        ServerMessage::VehicleCue(c)
+            if c.kind == sector0_protocol::messages::VehicleCueKind::CrewVoice(
+                sector0_protocol::messages::CrewVoiceKind::RepairDone
+            )
+    )));
+    let track_ok = {
+        let world = server.dim_world();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        let t = v.damage.find_module("left_track").unwrap();
+        !t.destroyed && t.hp >= t.max_hp * 0.64
+    };
+    assert!(
+        track_ok,
+        "field repair must restore broken left_track to >= 65% HP"
+    );
+}
+
+#[test]
+fn moving_cancels_field_repair_and_armor_hits_broadcast_bone_local_hit_decals_and_cues() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "DecalTester",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (player_vid, target_vid, heat_shell) = {
+        let world = server.dim_world();
+        let pg = world.resource::<ProvingGroundState>();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            pg.player_vehicle_id.unwrap(),
+            pg.target_vehicle_id.unwrap(),
+            spec.find_shell("m830a1").unwrap().clone(),
+        )
+    };
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // 1) Damage engine below 65%, start field repair, then press throttle -> repair cancels immediately without healing!
+    server.send_command(driver, "s0 hit engine 140");
+    server.ticks_all(1);
+    let engine_hp_before = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .damage
+            .find_module("engine")
+            .unwrap()
+            .hp
+    };
+    let aim = [0.0_f32, GROUND_SURFACE_Y as f32 + 2.0, -200.0];
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 1,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: true,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let repairing_pkts = server.ticks_all(4);
+    assert!(
+        decode_sector0_packets(&repairing_pkts)
+            .iter()
+            .any(|m| matches!(
+                m,
+                ServerMessage::VehicleState(s)
+                    if s.vehicle_id == player_vid
+                        && (s.flags & sector0_protocol::messages::FLAG_REPAIRING) != 0
+            ))
+    );
+
+    // Move forward -> cancels repair!
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 2,
+            throttle: 1.0,
+            steer: 0.0,
+            brake: false,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: true,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let cancelled_pkts = server.ticks_all(3);
+    let cancelled_state = decode_sector0_packets(&cancelled_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        cancelled_state.flags & sector0_protocol::messages::FLAG_REPAIRING,
+        0,
+        "throttle input must immediately cancel field repair"
+    );
+    let engine_hp_after = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .damage
+            .find_module("engine")
+            .unwrap()
+            .hp
+    };
+    assert_eq!(
+        engine_hp_after, engine_hp_before,
+        "cancelled repair must NOT leak partial HP"
+    );
+
+    // 2) Fire HEAT into Target Abrams side ERA skirt -> broadcasts VehicleHitDecal, EraDetonate cue, and shooter CrewVoice!
+    let target_pos = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == target_vid)
+            .unwrap()
+            .chassis
+            .pos
+    };
+    // Target Abrams faces +X (yaw = +FRAC_PI_2), so its left/right flanks face -Z / +Z!
+    server.dim_world().write_message(SpawnProjectileRequest {
+        owner_vehicle_id: player_vid,
+        shooter_player: Some(driver),
+        shell: heat_shell,
+        origin: glam::DVec3::new(target_pos.x - 0.75, target_pos.y + 0.90, target_pos.z + 5.0),
+        dir: glam::DVec3::new(0.0, 0.0, -1.0),
+        seed: 7701,
+    });
+    let impact_pkts = server.ticks_all(3);
+    let decoded = decode_sector0_packets(&impact_pkts);
+    assert!(
+        decoded.iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleHitDecal(d) if d.vehicle_id == target_vid && !d.parent_bone.is_empty()
+        )),
+        "tank armor impact must broadcast bone-local VehicleHitDecal"
+    );
+    assert!(
+        decoded.iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleCue(c)
+                if c.vehicle_id == target_vid
+                    && c.kind == sector0_protocol::messages::VehicleCueKind::EraDetonate
+        )),
+        "HEAT impact on ERA must broadcast EraDetonate cue"
+    );
+    assert!(
+        decoded.iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleCue(c)
+                if matches!(c.kind, sector0_protocol::messages::VehicleCueKind::CrewVoice(_))
+        )),
+        "armor impact must emit CrewVoice cue to shooter"
+    );
+}
+
+#[test]
+fn barrel_held_against_wall_emits_single_thud_without_turret_jitter() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "WallThud",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    let tank_pos = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .pos
+    };
+
+    // Place a solid brick/stone wall right to the left-front of the barrel (+X side, z ahead of tank).
+    let stone_id = server
+        .blocks_resource()
+        .default_state("minecraft:stone")
+        .unwrap();
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        let wall_x = (tank_pos.x - 1.6).floor() as i32;
+        let z0 = (tank_pos.z - 6.5).floor() as i32;
+        let z1 = (tank_pos.z - 2.0).floor() as i32;
+        for z in z0..=z1 {
+            for dy in 0..=4 {
+                world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(wall_x, GROUND_SURFACE_Y + dy, z),
+                    new_state: stone_id,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+        }
+    }
+    server.ticks_all(2);
+
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // Continuously aim through the wall for 45 ticks (2.25 s, well past 6x cooldown intervals!).
+    let aim_into_wall = [
+        (tank_pos.x - 20.0) as f32,
+        (tank_pos.y + 2.0) as f32,
+        (tank_pos.z - 4.0) as f32,
+    ];
+    let mut thud_count = 0usize;
+    let mut yaw_samples: Vec<f32> = Vec::new();
+    for seq in 1..=45_u32 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: aim_into_wall,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_into_wall,
+            }),
+        );
+        let pkts = server.ticks_all(1);
+        for msg in decode_sector0_packets(&pkts) {
+            if let ServerMessage::VehicleCue(c) = msg
+                && c.vehicle_id == player_vid
+                && c.kind == sector0_protocol::messages::VehicleCueKind::BarrelBlockThud
+            {
+                thud_count += 1;
+            }
+        }
+        let world = server.dim_world();
+        let yaw = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .turret
+            .yaw_rad;
+        yaw_samples.push(yaw);
+    }
+
+    assert_eq!(
+        thud_count, 1,
+        "holding barrel pressed against a wall for 2.25s must emit exactly ONE impact thud, got {thud_count}"
+    );
+    // After settling against the wall (last 20 ticks), turret yaw must not jitter/oscillate!
+    let tail = &yaw_samples[25..];
+    let min_yaw = tail.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_yaw = tail.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (max_yaw - min_yaw) < 0.008,
+        "turret held against wall must not jitter: min_yaw={min_yaw:.4}, max_yaw={max_yaw:.4}"
+    );
+}
+
+#[test]
+fn rcws_elevates_above_roof_doghouse_and_inhibits_self_fire() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, gunner) = server.join_player_facing(
+        DRIVER_UUID,
+        "RcwsSafe",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    let tank_pos = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .pos
+    };
+
+    server.send_sector0(
+        gunner,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "rcws_mg".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // 1) Aim sharply downward straight forward over the GPS doghouse & turret roof while holding fire.
+    let aim_down_into_roof = [
+        (tank_pos.x + 0.6) as f32,
+        (tank_pos.y + 0.2) as f32,
+        (tank_pos.z - 5.5) as f32,
+    ];
+    let ammo_before = {
+        let world = server.dim_world();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        v.mg_mag_ammo.get(2).copied().unwrap_or(0)
+    };
+    let mut self_blocked_spawns = 0usize;
+    for seq in 1..=15_u32 {
+        server.send_sector0(
+            gunner,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: aim_down_into_roof,
+                fire_primary: true,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_down_into_roof,
+            }),
+        );
+        let pkts = server.ticks_all(1);
+        for msg in decode_sector0_packets(&pkts) {
+            if matches!(msg, ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == player_vid)
+            {
+                self_blocked_spawns += 1;
+            }
+        }
+    }
+
+    let (rcws_pitch_deg, ammo_after_down) = {
+        let world = server.dim_world();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        (
+            v.turret.rcws_pitch_rad.to_degrees(),
+            v.mg_mag_ammo.get(2).copied().unwrap_or(0),
+        )
+    };
+    assert!(
+        rcws_pitch_deg > -6.0,
+        "RCWS aiming down over forward GPS doghouse must elevate clear of roof (not clip at -15 deg), got {rcws_pitch_deg:.2} deg"
+    );
+    assert_eq!(
+        self_blocked_spawns, 0,
+        "RCWS aimed downward into own turret roof/doghouse must inhibit firing (not shoot through own tank)"
+    );
+    assert_eq!(
+        ammo_after_down, ammo_before,
+        "inhibited RCWS self-fire must not consume belt ammo"
+    );
+
+    // 2) Explicitly force rcws_pitch_rad = -14 deg into the GPS doghouse & verify fire is strictly inhibited!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.turret.rcws_yaw_rad = 0.0;
+                v.turret.rcws_pitch_rad = -14.0_f32.to_radians();
+                v.weapon_cooldowns_s.fill(0.0);
+            }
+        }
+    }
+    // Check that aiming level forward fires cleanly once clear!
+    let aim_level_forward = [
+        (tank_pos.x + 0.6) as f32,
+        (tank_pos.y + 3.0) as f32,
+        (tank_pos.z - 60.0) as f32,
+    ];
+    let mut level_spawns = 0usize;
+    for seq in 20..=26_u32 {
+        server.send_sector0(
+            gunner,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: aim_level_forward,
+                fire_primary: true,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_level_forward,
+            }),
+        );
+        let pkts = server.ticks_all(1);
+        for msg in decode_sector0_packets(&pkts) {
+            if matches!(msg, ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == player_vid)
+            {
+                level_spawns += 1;
+            }
+        }
+    }
+    assert!(
+        level_spawns > 0,
+        "RCWS aiming level forward above the GPS doghouse must fire normally"
+    );
+}
+
+#[test]
+fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
+    let mut server = TestServer::start();
+    let (_shooter_anchor, shooter_session) = server.join_player_facing(
+        DRIVER_UUID,
+        "PlaytestTester",
+        DVec3::new(0.0, f64::from(GROUND_SURFACE_Y), 18.0),
+        180.0,
+        0.0,
+    );
+    server.ticks_all(2);
+
+    // Spawn two fresh Abrams tanks: Tank A (player) and Tank B (target 12 m ahead facing away so bustle rack faces us).
+    let (vid_a, vid_b, pos_b) = {
+        let world = server.dim_world();
+        let cat = world.resource::<VehicleCatalog>().clone();
+        let spec = cat.get("m1a2_sepv3_abrams").unwrap().clone();
+        let mut ids = world.resource_mut::<sector0_server::vehicle_plugin::NextIds>();
+        let id_a = ids.alloc_vehicle();
+        let id_b = ids.alloc_vehicle();
+        let p_a = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, 12.0);
+        let p_b = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, -2.0);
+        let ea = world.spawn(Vehicle::new(id_a, &spec, p_a, 0.0)).id();
+        let eb = world.spawn(Vehicle::new(id_b, &spec, p_b, 0.0)).id();
+        let mut idx = world.resource_mut::<sector0_server::vehicle_plugin::VehicleIndex>();
+        idx.0.insert(id_a, ea);
+        idx.0.insert(id_b, eb);
+        (id_a, id_b, p_b)
+    };
+    server.ticks_all(3);
+
+    // 1) Fire M908 HE straight into Tank B's rear bustle rack -> must break ONLY local deco bits,
+    //    NOT excavate ground blocks directly underneath Tank B!
+    let m908_he = {
+        let world = server.dim_world();
+        world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap()
+            .find_shell("m908_he")
+            .unwrap()
+            .clone()
+    };
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: vid_a,
+            shooter_player: Some(shooter_session),
+            shell: m908_he.clone(),
+            origin: pos_b + glam::DVec3::new(0.0, 2.15, 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9101,
+        });
+    }
+    server.ticks_all(4);
+
+    let deco_mask = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_b)
+            .unwrap()
+            .destroyed_deco_mask
+    };
+    assert!(
+        deco_mask != 0 && deco_mask.count_ones() < 40,
+        "HE hit on rear bustle rack must break only struck/nearby deco elements, mask=0x{deco_mask:X} (bits={})",
+        deco_mask.count_ones()
+    );
+    let grass_id = server
+        .blocks_resource()
+        .default_state("minecraft:grass_block")
+        .unwrap();
+    assert_eq!(
+        server.block_at(
+            pos_b.x.floor() as i32,
+            GROUND_SURFACE_Y - 1,
+            pos_b.z.floor() as i32
+        ),
+        grass_id,
+        "HE impact on target tank must NOT destroy ground blocks directly underneath the struck tank"
+    );
+
+    // 2) Mark Tank B knocked out and shoot it again -> must emit ZERO XRayHit packets!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == vid_b {
+                v.damage.knocked_out = true;
+            }
+        }
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: vid_a,
+            shooter_player: Some(shooter_session),
+            shell: m908_he,
+            origin: pos_b + glam::DVec3::new(0.0, 1.15, 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9102,
+        });
+    }
+    let dead_pkts = server.ticks_all(3);
+    let dead_msgs = decode_sector0_packets(&dead_pkts);
+    assert!(
+        !dead_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::XRayHit(_))),
+        "shooting an already knocked-out tank must NOT pop up XRayHit"
+    );
+
+    // 3) Barrel vs other tank: place Tank A next to Tank B (4.6 m apart), seat player in Tank A, and sweep barrel into Tank B!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == vid_a {
+                v.chassis.pos = glam::DVec3::new(16.6, GROUND_SURFACE_Y as f64, -2.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = 0.0;
+            }
+            if v.id == vid_b {
+                v.damage.knocked_out = false;
+                v.chassis.pos = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, -2.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+            }
+        }
+    }
+    let (_driver_anchor, driver_session) = server.join_player_facing(
+        Uuid::from_u128(0xD00D_F00D),
+        "PlaytestDriver",
+        DVec3::new(16.6, f64::from(GROUND_SURFACE_Y), 2.5),
+        180.0,
+        0.0,
+    );
+    server.send_sector0(
+        driver_session,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: vid_a,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+    {
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_a)
+            .unwrap();
+        assert!(
+            va.seats.contains_key("driver_main"),
+            "PlaytestDriver must be seated in Tank A driver_main before barrel sweep test"
+        );
+    }
+    let mut tank_contact_yaws: Vec<f32> = Vec::new();
+    for seq in 1..=50_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: vid_a,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [12.0, (GROUND_SURFACE_Y as f32) + 1.8, -2.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [12.0, (GROUND_SURFACE_Y as f32) + 1.8, -2.0],
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_a)
+            .unwrap();
+        tank_contact_yaws.push(va.turret.yaw_rad);
+    }
+    let (yaw_blocked_deg, barrel_blocked) = {
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_a)
+            .unwrap();
+        (va.turret.yaw_rad.to_degrees(), va.barrel_wall_blocked)
+    };
+    assert!(
+        barrel_blocked && yaw_blocked_deg > 10.0 && yaw_blocked_deg < 80.0,
+        "barrel sweeping into adjacent Abrams must physically stop against its hull/turret, yaw={yaw_blocked_deg:.1}, blocked={barrel_blocked}"
+    );
+    // After the 40 deg/s turret finishes sweeping ~52 deg to contact (~27 ticks), yaw must stay locked without jitter.
+    let tail_yaws = &tank_contact_yaws[32..];
+    let min_tank_yaw = tail_yaws.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_tank_yaw = tail_yaws.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (max_tank_yaw - min_tank_yaw) < 0.008,
+        "barrel held pressed against another tank must NOT jitter: min={min_tank_yaw:.4}, max={max_tank_yaw:.4}"
+    );
+
+    // 3b) Driving forward with barrel depressed down into ground must NOT jerk turret yaw left/right!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == vid_a {
+                v.chassis.pos = glam::DVec3::new(28.0, GROUND_SURFACE_Y as f64, 10.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -8.0);
+                v.chassis.pitch_rad = -0.08;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = -0.17;
+            }
+        }
+    }
+    let mut max_depressed_drive_yaw = 0.0_f32;
+    for seq in 55..=80_u32 {
+        let aim_down = {
+            let world = server.dim_world();
+            let va = world
+                .query::<&Vehicle>()
+                .iter(world)
+                .find(|v| v.id == vid_a)
+                .unwrap();
+            [
+                va.chassis.pos.x as f32,
+                (GROUND_SURFACE_Y as f32) - 4.0,
+                (va.chassis.pos.z - 12.0) as f32,
+            ]
+        };
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: vid_a,
+                seq,
+                throttle: 1.0,
+                steer: 0.0,
+                brake: false,
+                aim_world: aim_down,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_down,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_a)
+            .unwrap();
+        max_depressed_drive_yaw = max_depressed_drive_yaw.max(va.turret.yaw_rad.abs());
+    }
+    assert!(
+        max_depressed_drive_yaw < 0.015,
+        "driving forward with barrel lowered must lift pitch smoothly without jerking turret yaw (max |yaw|={max_depressed_drive_yaw:.4} rad)"
+    );
+
+    // 4) High-speed War Thunder ram: drive Tank A nose-first at 12 m/s into parked Tank B -> shoves Tank B smoothly & damages tracks!
+    let b_z_before = pos_b.z;
+    let b_track_hp_before = {
+        let world = server.dim_world();
+        let mut hp = 0.0_f32;
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == vid_a {
+                v.chassis.pos = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, 6.2);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -12.0);
+                v.turret.yaw_rad = 0.0;
+                if let Some(ctrl) = v.driver_control.as_mut() {
+                    ctrl.throttle = 1.0;
+                    ctrl.brake = false;
+                }
+            }
+            if v.id == vid_b {
+                v.chassis.pos = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, -2.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                hp = v
+                    .damage
+                    .modules
+                    .iter()
+                    .filter(|m| m.id == "left_track" || m.id == "right_track")
+                    .map(|m| m.hp)
+                    .sum();
+            }
+        }
+        hp
+    };
+    for seq in 85..=97_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: vid_a,
+                seq,
+                throttle: 1.0,
+                steer: 0.0,
+                brake: false,
+                aim_world: [12.0, (GROUND_SURFACE_Y as f32) + 1.8, -50.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [12.0, (GROUND_SURFACE_Y as f32) + 1.8, -50.0],
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let (b_z_after, b_track_hp_after) = {
+        let world = server.dim_world();
+        let vb = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_b)
+            .unwrap();
+        let hp: f32 = vb
+            .damage
+            .modules
+            .iter()
+            .filter(|m| m.id == "left_track" || m.id == "right_track")
+            .map(|m| m.hp)
+            .sum();
+        (vb.chassis.pos.z, hp)
+    };
+    assert!(
+        b_z_after < b_z_before - 0.5,
+        "high-speed ram must physically shove parked Tank B along -Z (before={b_z_before:.2}, after={b_z_after:.2})"
+    );
+    assert!(
+        b_track_hp_after < b_track_hp_before,
+        "high-speed ram must inflict kinetic track damage (before={b_track_hp_before:.1}, after={b_track_hp_after:.1})"
+    );
+}
+
+#[test]
+fn driving_with_depressed_barrel_over_bump_has_zero_pitch_sawtooth_and_zero_yaw_stutter() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver_session) = server.join_player_facing(
+        DRIVER_UUID,
+        "BumpDriver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    server.send_sector0(
+        driver_session,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    let stone_id = server
+        .blocks_resource()
+        .default_state("minecraft:stone")
+        .unwrap();
+
+    // Place three solid voxel test features in clear open proving-ground lanes:
+    // 1) A continuous 2-block-high stone shelf at x in [4..=8], y in [GROUND_SURFACE_Y..=+1], z in [-24..=12]
+    //    (top y = GROUND_SURFACE_Y + 2, right at depressed Abrams barrel height while hull drives cleanly along x = 0).
+    // 2) A narrow 2-block-high stone berm at x = -16 (x in [-16.0, -15.0]), y in [GROUND_SURFACE_Y..=+1],
+    //    z = -4 (z in [-4.0, -3.0]) for testing nose-down driving where +0.24 rad lift reduces hits
+    //    without reaching 0 yet while +-0.18 rad yaw WOULD clear the narrow post.
+    // 3) A narrow 1-block ground bump at x = -6, y = GROUND_SURFACE_Y, z = -4 directly under a
+    //    3-block-high overhead ceiling at y = GROUND_SURFACE_Y + 3 (x in [-7..=-5], z in [-5..=-3]),
+    //    where `max_p_lim` (+20 deg) hits the ceiling while `lift_cap` clears into the gap.
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        for x in 4..=8 {
+            for z in -24..=12 {
+                for dy in 0..=1 {
+                    world.write_message(
+                        mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                            dimension: dim,
+                            pos: BlockPos::new(x, GROUND_SURFACE_Y + dy, z),
+                            new_state: stone_id,
+                            flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                            recursion_left: 0,
+                        },
+                    );
+                }
+            }
+        }
+        for dy in 0..=1 {
+            world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                dimension: dim,
+                pos: BlockPos::new(-16, GROUND_SURFACE_Y + dy, -4),
+                new_state: stone_id,
+                flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                recursion_left: 0,
+            });
+        }
+        world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+            dimension: dim,
+            pos: BlockPos::new(-6, GROUND_SURFACE_Y, -4),
+            new_state: stone_id,
+            flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+            recursion_left: 0,
+        });
+        for x in -7..=-5 {
+            for z in -5..=-3 {
+                world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(x, GROUND_SURFACE_Y + 3, z),
+                    new_state: stone_id,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+        }
+    }
+    server.ticks_all(2);
+
+    // Scenario A1 (Bug B): Steady forward driving along flat ground with barrel depressed onto
+    // the solid y=66 stone shelf plus realistic subtle chassis suspension ripple (+-0.0012 rad).
+    // Clearance margin + hysteresis must absorb the ripple with ZERO pitch sawtooth reversals!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, 8.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -5.0);
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = 0.0;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = -FRAC_PI_2; // pointing +X across the shelf
+                v.turret.pitch_rad = -0.02; // starts grazing shelf so initial lift engages
+                v.turret.prev_chassis_rot = None;
+            }
+        }
+    }
+
+    let far_right_down_aim = [2000.0_f32, (ground_y as f32) - 350.0, 0.0_f32];
+    let desired_world_yaw = (-far_right_down_aim[0]).atan2(-far_right_down_aim[2]);
+    let mut steady_pitch_samples: Vec<f32> = Vec::new();
+    let mut blocked_ticks = 0usize;
+
+    for seq in 1..=26_u32 {
+        // Subtle suspension roll ripple (+-0.0012 rad) simulating rough ground driving.
+        if seq >= 5 {
+            let ripple = if seq % 2 == 0 { -0.0012 } else { 0.0012 };
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.roll_rad = ripple;
+                }
+            }
+        }
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.7,
+                steer: 0.0,
+                brake: false,
+                aim_world: far_right_down_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: far_right_down_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        if va.barrel_wall_blocked {
+            blocked_ticks += 1;
+        }
+        if seq >= 6 {
+            steady_pitch_samples.push(va.turret.pitch_rad);
+        }
+    }
+
+    assert!(
+        blocked_ticks >= 15,
+        "test must actively engage barrel-vs-voxel collision over the stone shelf, blocked_ticks={blocked_ticks}"
+    );
+
+    let mut pitch_reversals = 0usize;
+    let mut prev_nonzero_sign = 0.0_f32;
+    for pair in steady_pitch_samples.windows(2) {
+        let dp = pair[1] - pair[0];
+        if dp.abs() > 0.001 {
+            let s = dp.signum();
+            if prev_nonzero_sign != 0.0 && s != prev_nonzero_sign {
+                pitch_reversals += 1;
+            }
+            prev_nonzero_sign = s;
+        }
+    }
+    let min_p = steady_pitch_samples
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let max_p = steady_pitch_samples
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!(
+        pitch_reversals, 0,
+        "depressed barrel riding over solid bump must have ZERO pitch sawtooth reversals, got {pitch_reversals}; samples={steady_pitch_samples:?}"
+    );
+    assert!(
+        (max_p - min_p) < 0.004,
+        "depressed barrel resting on solid bump must hold steady pitch (<0.004 rad span), span={:.4} rad; samples={steady_pitch_samples:?}",
+        max_p - min_p
+    );
+
+    // Scenario A2 (Bug A): Drive + steer (`steer = 0.45`) with deeper chassis roll dips (-0.008 rad)
+    // that actively re-bury the barrel into the stone shelf (`old_hits > 0`) during turns.
+    // Pre-lift before Phase 1 must keep stabilized world yaw locked without single-tick freeze/stutter!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, 6.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -5.0);
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = 0.0;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = -FRAC_PI_2;
+                v.turret.pitch_rad = 0.02;
+                v.turret.prev_chassis_rot = None;
+                v.barrel_wall_blocked = false;
+                v.barrel_clear_time_s = 0.0;
+            }
+        }
+    }
+    let mut world_yaw_errors: Vec<f32> = Vec::new();
+    let mut a2_blocked_ticks = 0usize;
+    for seq in 30..=55_u32 {
+        if seq >= 34 && seq % 4 == 0 {
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.roll_rad -= 0.008;
+                }
+            }
+        }
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.7,
+                steer: 0.45,
+                brake: false,
+                aim_world: far_right_down_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: far_right_down_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        if va.barrel_wall_blocked {
+            a2_blocked_ticks += 1;
+        }
+        if seq >= 34 {
+            let mut world_yaw = (va.chassis.yaw_rad + va.turret.yaw_rad) - desired_world_yaw;
+            while world_yaw > std::f32::consts::PI {
+                world_yaw -= 2.0 * std::f32::consts::PI;
+            }
+            while world_yaw < -std::f32::consts::PI {
+                world_yaw += 2.0 * std::f32::consts::PI;
+            }
+            world_yaw_errors.push(world_yaw.abs());
+        }
+    }
+    assert!(
+        a2_blocked_ticks >= 5,
+        "Scenario A2 must actively engage barrel-vs-voxel collision during turns, a2_blocked_ticks={a2_blocked_ticks}"
+    );
+    let max_world_yaw_err = world_yaw_errors.iter().copied().fold(0.0_f32, f32::max);
+    assert!(
+        max_world_yaw_err < 0.012,
+        "stabilized yaw must NOT freeze/stutter when chassis dips barrel into terrain bump, max_world_yaw_err={max_world_yaw_err:.4} rad; errors={world_yaw_errors:?}"
+    );
+
+    // Scenario B (Bug C): Driving nose-down directly toward a narrow 2-block berm (x = -16, z = -4)
+    // where +0.24 rad lift reduces hits without reaching 0 on tick 1 (and +-0.18 rad yaw clears sides)
+    // -> must pitch up smoothly with ZERO lateral yaw kick!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(-15.5, ground_y, 2.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -1.5);
+                v.chassis.angular_vel = glam::Vec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = -0.10;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = -0.17;
+                v.turret.prev_chassis_rot = None;
+            }
+        }
+    }
+    let straight_down_aim = [-15.5_f32, (ground_y as f32) - 400.0, -2000.0_f32];
+    let mut max_berm_yaw = 0.0_f32;
+    let mut max_berm_world_yaw = 0.0_f32;
+    let mut berm_pitches = Vec::new();
+    let mut berm_yaws = Vec::new();
+    for seq in 60..=68_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.25,
+                steer: 0.0,
+                brake: false,
+                aim_world: straight_down_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: straight_down_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        max_berm_yaw = max_berm_yaw.max(va.turret.yaw_rad.abs());
+        max_berm_world_yaw = max_berm_world_yaw.max((va.chassis.yaw_rad + va.turret.yaw_rad).abs());
+        berm_pitches.push(va.turret.pitch_rad);
+        berm_yaws.push((va.chassis.yaw_rad, va.turret.yaw_rad));
+    }
+    assert!(
+        max_berm_yaw < 0.015 && max_berm_world_yaw < 0.015,
+        "driving nose-down into a berm must lift pitch instead of kicking turret yaw sideways, max |turret_yaw|={max_berm_yaw:.4}, max |world_yaw|={max_berm_world_yaw:.4}, yaws={berm_yaws:?}, pitches={berm_pitches:?}"
+    );
+    assert!(
+        *berm_pitches.last().unwrap() > 0.0,
+        "barrel driving into 2-block berm must elevate cleanly upward, pitches={berm_pitches:?}"
+    );
+
+    // Scenario C: 1-block ground bump (`y = GROUND_SURFACE_Y`) directly underneath a 3-block
+    // overhead ceiling (`y = GROUND_SURFACE_Y + 3`, where `max_p_lim = +20 deg` hits the ceiling).
+    // Depressed barrel must lift smoothly into the clear gap via `lift_cap` without hitting the
+    // ceiling or triggering a lateral yaw kick.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(-5.5, ground_y, 2.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -1.5);
+                v.chassis.angular_vel = glam::Vec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = -0.08;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = -0.17;
+                v.turret.prev_chassis_rot = None;
+                v.barrel_wall_blocked = false;
+                v.barrel_clear_time_s = 0.0;
+            }
+        }
+    }
+    let ceiling_down_aim = [-5.5_f32, (ground_y as f32) - 400.0, -2000.0_f32];
+    let mut c_blocked_ticks = 0usize;
+    let mut max_c_yaw = 0.0_f32;
+    let mut max_c_world_yaw = 0.0_f32;
+    let mut c_pitches = Vec::new();
+    for seq in 70..=78_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.25,
+                steer: 0.0,
+                brake: false,
+                aim_world: ceiling_down_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: ceiling_down_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        if va.barrel_wall_blocked {
+            c_blocked_ticks += 1;
+        }
+        max_c_yaw = max_c_yaw.max(va.turret.yaw_rad.abs());
+        max_c_world_yaw = max_c_world_yaw.max((va.chassis.yaw_rad + va.turret.yaw_rad).abs());
+        c_pitches.push(va.turret.pitch_rad);
+    }
+    let max_c_pitch = c_pitches.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        c_blocked_ticks >= 1,
+        "Scenario C must actively engage the 1-block ground bump under the ceiling, c_blocked_ticks={c_blocked_ticks}, pitches={c_pitches:?}"
+    );
+    assert!(
+        max_c_yaw < 0.015 && max_c_world_yaw < 0.015,
+        "ground bump under 3-block ceiling must lift into clear gap with zero yaw kick, max |turret_yaw|={max_c_yaw:.4}, max |world_yaw|={max_c_world_yaw:.4}, pitches={c_pitches:?}"
+    );
+    assert!(
+        max_c_pitch > -0.15 && max_c_pitch < 0.20,
+        "barrel must lift smoothly into clear gap below ceiling without driving to max elevation, max_c_pitch={max_c_pitch:.4}, pitches={c_pitches:?}"
+    );
+    // Confirm the ceiling at y = GROUND_SURFACE_Y + 3 actually blocks max_p_lim (+20 deg).
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(-5.5, ground_y, 2.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.pitch_rad = -0.08;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = 0.15;
+                v.turret.prev_chassis_rot = None;
+                v.barrel_wall_blocked = false;
+                v.barrel_clear_time_s = 0.0;
+            }
+        }
+    }
+    let ceiling_up_aim = [-5.5_f32, (ground_y as f32) + 800.0, -2000.0_f32];
+    let mut ceiling_blocked = false;
+    for seq in 80..=92_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: ceiling_up_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: ceiling_up_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        if va.barrel_wall_blocked {
+            ceiling_blocked = true;
+            assert!(
+                va.turret.pitch_rad < 19.5_f32.to_radians(),
+                "overhead ceiling at y = GROUND_SURFACE_Y + 3 must arrest barrel below +20 deg, got {:.4} rad",
+                va.turret.pitch_rad
+            );
+            break;
+        }
+    }
+    assert!(
+        ceiling_blocked,
+        "Scenario C setup check failed: overhead ceiling at y = GROUND_SURFACE_Y + 3 must block max_p_lim (+20 deg)"
     );
 }
