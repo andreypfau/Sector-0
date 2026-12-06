@@ -4646,3 +4646,397 @@ fn hunter_killer_holds_main_turret_until_commander_slew_command() {
         "commander_slew_requested must slew main turret onto commander_aim_world (+X -> negative yaw), yaw={yaw_slewed:.3}"
     );
 }
+
+#[test]
+fn ruptured_barrel_misfires_until_field_repair_restores_barrel_and_tracks() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "RepairTester",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // Destroy cannon barrel and left track via `/s0 hit`.
+    server.send_command(driver, "s0 hit barrel_tube 200");
+    server.send_command(driver, "s0 hit left_track 250");
+    let dmg_pkts = server.ticks_all(2);
+    let dmg_state = decode_sector0_packets(&dmg_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_ne!(
+        dmg_state.flags & sector0_protocol::messages::FLAG_BARREL_RUPTURED,
+        0,
+        "destroyed barrel_tube must set FLAG_BARREL_RUPTURED"
+    );
+
+    // Attempt to fire with ruptured barrel -> shell spawns at ~0.15x velocity and damages Breech (-45 HP)!
+    let breech_before = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .damage
+            .find_module("breech")
+            .unwrap()
+            .hp
+    };
+    let aim = [0.0_f32, GROUND_SURFACE_Y as f32 + 2.0, -200.0];
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 1,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: true,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let misfire_pkts = server.ticks_all(2);
+    let misfire_proj = decode_sector0_packets(&misfire_pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == player_vid => Some(p),
+            _ => None,
+        })
+        .expect("ruptured barrel misfire should still spawn low-velocity projectile");
+    let misfire_speed = glam::Vec3::from_array(misfire_proj.velocity).length();
+    assert!(
+        misfire_speed < 400.0,
+        "ruptured barrel misfire must fire at ~0.15x velocity (<400 m/s), got {misfire_speed:.1}"
+    );
+    let breech_after = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .damage
+            .find_module("breech")
+            .unwrap()
+            .hp
+    };
+    assert!(
+        (breech_before - breech_after - 45.0).abs() < 1.0,
+        "ruptured barrel misfire must deal 45 self-damage to breech: before={breech_before} after={breech_after}"
+    );
+
+    // Engage field repair (`repair_requested = true`) while stopped -> FLAG_REPAIRING set, progress climbs,
+    // and completes restoring barrel & track to operational >= 65% HP!
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 2,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: true,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let rep_start_pkts = server.ticks_all(5);
+    let rep_start_decoded = decode_sector0_packets(&rep_start_pkts);
+    let mid_rep = rep_start_decoded
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_ne!(
+        mid_rep.flags & sector0_protocol::messages::FLAG_REPAIRING,
+        0
+    );
+    assert!(mid_rep.repair_progress > 0.0 && mid_rep.repair_progress < 1.0);
+    assert!(rep_start_decoded.iter().any(|m| matches!(
+        m,
+        ServerMessage::VehicleCue(c)
+            if c.kind == sector0_protocol::messages::VehicleCueKind::CrewVoice(
+                sector0_protocol::messages::CrewVoiceKind::RepairStarted
+            )
+    )));
+
+    // Wait up to 26 s (520 ticks) for field repair completion (3 damaged modules -> 22 s).
+    let rep_done_pkts = server.ticks_all(480);
+    let rep_done_decoded = decode_sector0_packets(&rep_done_pkts);
+    let done_state = rep_done_decoded
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        done_state.flags & sector0_protocol::messages::FLAG_REPAIRING,
+        0
+    );
+    assert_eq!(
+        done_state.flags & sector0_protocol::messages::FLAG_BARREL_RUPTURED,
+        0,
+        "field repair must clear FLAG_BARREL_RUPTURED"
+    );
+    assert!(rep_done_decoded.iter().any(|m| matches!(
+        m,
+        ServerMessage::VehicleCue(c)
+            if c.kind == sector0_protocol::messages::VehicleCueKind::CrewVoice(
+                sector0_protocol::messages::CrewVoiceKind::RepairDone
+            )
+    )));
+    let track_ok = {
+        let world = server.dim_world();
+        let v = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        let t = v.damage.find_module("left_track").unwrap();
+        !t.destroyed && t.hp >= t.max_hp * 0.64
+    };
+    assert!(
+        track_ok,
+        "field repair must restore broken left_track to >= 65% HP"
+    );
+}
+
+#[test]
+fn moving_cancels_field_repair_and_armor_hits_broadcast_bone_local_hit_decals_and_cues() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "DecalTester",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let (player_vid, target_vid, heat_shell) = {
+        let world = server.dim_world();
+        let pg = world.resource::<ProvingGroundState>();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            pg.player_vehicle_id.unwrap(),
+            pg.target_vehicle_id.unwrap(),
+            spec.find_shell("m830a1").unwrap().clone(),
+        )
+    };
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // 1) Damage engine below 65%, start field repair, then press throttle -> repair cancels immediately without healing!
+    server.send_command(driver, "s0 hit engine 140");
+    server.ticks_all(1);
+    let engine_hp_before = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .damage
+            .find_module("engine")
+            .unwrap()
+            .hp
+    };
+    let aim = [0.0_f32, GROUND_SURFACE_Y as f32 + 2.0, -200.0];
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 1,
+            throttle: 0.0,
+            steer: 0.0,
+            brake: true,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: true,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let repairing_pkts = server.ticks_all(4);
+    assert!(
+        decode_sector0_packets(&repairing_pkts)
+            .iter()
+            .any(|m| matches!(
+                m,
+                ServerMessage::VehicleState(s)
+                    if s.vehicle_id == player_vid
+                        && (s.flags & sector0_protocol::messages::FLAG_REPAIRING) != 0
+            ))
+    );
+
+    // Move forward -> cancels repair!
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 2,
+            throttle: 1.0,
+            steer: 0.0,
+            brake: false,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: true,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let cancelled_pkts = server.ticks_all(3);
+    let cancelled_state = decode_sector0_packets(&cancelled_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        cancelled_state.flags & sector0_protocol::messages::FLAG_REPAIRING,
+        0,
+        "throttle input must immediately cancel field repair"
+    );
+    let engine_hp_after = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .damage
+            .find_module("engine")
+            .unwrap()
+            .hp
+    };
+    assert_eq!(
+        engine_hp_after, engine_hp_before,
+        "cancelled repair must NOT leak partial HP"
+    );
+
+    // 2) Fire HEAT into Target Abrams side ERA skirt -> broadcasts VehicleHitDecal, EraDetonate cue, and shooter CrewVoice!
+    let target_pos = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == target_vid)
+            .unwrap()
+            .chassis
+            .pos
+    };
+    // Target Abrams faces +X (yaw = +FRAC_PI_2), so its left/right flanks face -Z / +Z!
+    server.dim_world().write_message(SpawnProjectileRequest {
+        owner_vehicle_id: player_vid,
+        shooter_player: Some(driver),
+        shell: heat_shell,
+        origin: glam::DVec3::new(target_pos.x - 0.75, target_pos.y + 0.90, target_pos.z + 5.0),
+        dir: glam::DVec3::new(0.0, 0.0, -1.0),
+        seed: 7701,
+    });
+    let impact_pkts = server.ticks_all(3);
+    let decoded = decode_sector0_packets(&impact_pkts);
+    assert!(
+        decoded.iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleHitDecal(d) if d.vehicle_id == target_vid && !d.parent_bone.is_empty()
+        )),
+        "tank armor impact must broadcast bone-local VehicleHitDecal"
+    );
+    assert!(
+        decoded.iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleCue(c)
+                if c.vehicle_id == target_vid
+                    && c.kind == sector0_protocol::messages::VehicleCueKind::EraDetonate
+        )),
+        "HEAT impact on ERA must broadcast EraDetonate cue"
+    );
+    assert!(
+        decoded.iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleCue(c)
+                if matches!(c.kind, sector0_protocol::messages::VehicleCueKind::CrewVoice(_))
+        )),
+        "armor impact must emit CrewVoice cue to shooter"
+    );
+}

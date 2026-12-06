@@ -30,6 +30,7 @@ use mcrs_voxel::BlockPos;
 use sector0_ballistics::{
     BoneWorldTransforms, VehicleDamageState, step_damage_timers, trace_armor_layers, trigger_fpe,
 };
+use sector0_data::armor::ModuleKind;
 use sector0_data::geo::{GeoModel, parse_geo_json};
 use sector0_data::validate::validate_vehicle_against_geo;
 use sector0_data::vehicle::{SeatRole, VehicleSpec, WeaponRole, parse_vehicle_spec};
@@ -37,9 +38,9 @@ use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
     CrewVoiceKind, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT,
-    FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind, SeatOccupancyMsg,
-    SeatOccupantEntry, ServerMessage, SmokeCloudMsg, VehicleCueKind, VehicleCueMsg,
-    VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
+    FLAG_REPAIRING, FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind,
+    SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg, VehicleCueKind,
+    VehicleCueMsg, VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
     BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TurretState,
@@ -288,6 +289,10 @@ pub struct Vehicle {
     pub hunter_killer_hold_yaw_world: Option<f32>,
     pub hunter_killer_slew_target: Option<glam::DVec3>,
     pub barrel_thud_cooldown_s: f32,
+    pub repair_active: bool,
+    pub repair_elapsed_s: f32,
+    pub repair_duration_s: f32,
+    pub wreck_cookoff_timer_s: f32,
     pub optic_mode: OpticMode,
     pub optic_zoom_index: u8,
     pub smoke_charges: u8,
@@ -361,6 +366,10 @@ impl Vehicle {
             hunter_killer_hold_yaw_world: None,
             hunter_killer_slew_target: None,
             barrel_thud_cooldown_s: 0.0,
+            repair_active: false,
+            repair_elapsed_s: 0.0,
+            repair_duration_s: 0.0,
+            wreck_cookoff_timer_s: 3.0,
             optic_mode: OpticMode::Normal,
             optic_zoom_index: 0,
             smoke_charges,
@@ -400,6 +409,10 @@ impl Vehicle {
         self.hunter_killer_active = false;
         self.hunter_killer_hold_yaw_world = None;
         self.hunter_killer_slew_target = None;
+        self.repair_active = false;
+        self.repair_elapsed_s = 0.0;
+        self.repair_duration_s = 0.0;
+        self.wreck_cookoff_timer_s = 3.0;
         self.lrf_distance_m = None;
         self.lrf_zero_m = None;
     }
@@ -484,12 +497,20 @@ impl Vehicle {
         if self.ess_active {
             flags |= FLAG_ESS_ACTIVE;
         }
+        if self.repair_active {
+            flags |= FLAG_REPAIRING;
+        }
         if self.ir_spotlight_on {
             flags |= FLAG_IR_SPOTLIGHT;
         }
         if self.hunter_killer_active {
             flags |= FLAG_HUNTER_KILLER;
         }
+        let repair_progress = if self.repair_active && self.repair_duration_s > 0.01 {
+            (self.repair_elapsed_s / self.repair_duration_s).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let mg_reload_progress: Vec<f32> = spec
             .weapons
             .iter()
@@ -542,7 +563,7 @@ impl Vehicle {
             mg_reserve_ammo: self.mg_reserve_ammo.clone(),
             mg_reload_progress,
             era_depleted_mask: self.damage.era_depleted_mask(spec),
-            repair_progress: 0.0,
+            repair_progress,
             lrf_zero_m: self.lrf_zero_m,
         }
     }
@@ -2300,7 +2321,69 @@ pub fn step_vehicles(
         } else {
             None
         };
-        let drive_input = if mob_factors.can_drive {
+        let crew_sessions: Vec<PlayerSession> = v
+            .seats
+            .values()
+            .filter_map(|pe| owner_sessions.get(pe).copied())
+            .collect();
+
+        // Field repair (`R`) state machine: requires stopped vehicle and damaged repairable modules;
+        // cancels cleanly on throttle/steer, untoggle, knockout, or empty seats without leaking HP.
+        let any_repair_req = driver_snap.as_ref().is_some_and(|s| s.repair_requested)
+            || gunner_snap.as_ref().is_some_and(|s| s.repair_requested)
+            || v.rcws_control.as_ref().is_some_and(|s| s.repair_requested);
+        let wants_move = driver_snap
+            .as_ref()
+            .is_some_and(|s| s.throttle.abs() > 0.1 || s.steer.abs() > 0.1);
+        let horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
+        if v.repair_active {
+            if v.damage.knocked_out
+                || v.seats.is_empty()
+                || !any_repair_req
+                || wants_move
+                || horiz_speed > 0.8
+            {
+                v.repair_active = false;
+                v.repair_elapsed_s = 0.0;
+                v.repair_duration_s = 0.0;
+            } else {
+                v.repair_elapsed_s += dt;
+                if v.repair_elapsed_s >= v.repair_duration_s {
+                    v.damage.repair_damaged_modules();
+                    v.repair_active = false;
+                    v.repair_elapsed_s = 0.0;
+                    v.repair_duration_s = 0.0;
+                    send_crew_voice(
+                        &mut packets,
+                        &crew_sessions,
+                        v.id,
+                        v.chassis.pos,
+                        CrewVoiceKind::RepairDone,
+                    );
+                }
+            }
+        } else if !v.damage.knocked_out
+            && !v.seats.is_empty()
+            && any_repair_req
+            && !wants_move
+            && horiz_speed < 0.5
+        {
+            let broken = v.damage.damaged_repairable_count();
+            if broken > 0 {
+                v.repair_active = true;
+                v.repair_elapsed_s = 0.0;
+                v.repair_duration_s = (10.0 + broken as f32 * 4.0).clamp(10.0, 26.0);
+                send_crew_voice(
+                    &mut packets,
+                    &crew_sessions,
+                    v.id,
+                    v.chassis.pos,
+                    CrewVoiceKind::RepairStarted,
+                );
+            }
+        }
+
+        let drive_input = if mob_factors.can_drive && !v.repair_active {
             driver_snap.as_ref().map_or(
                 DriveInput {
                     throttle: 0.0,
@@ -2557,6 +2640,13 @@ pub fn step_vehicles(
             {
                 v.loaded_ammo_slot = next_slot;
                 v.selected_ammo_slot = next_slot;
+                send_crew_voice(
+                    &mut packets,
+                    &crew_sessions,
+                    v.id,
+                    v.chassis.pos,
+                    CrewVoiceKind::Loaded,
+                );
             }
 
             // Advance MG belt reload timers and load fresh belt from reserve on completion.
@@ -2616,7 +2706,7 @@ pub fn step_vehicles(
                 .barrel_heat
                 .get(idx)
                 .is_some_and(BarrelHeatState::can_fire);
-            if !wants_fire || !can_fire || !ready_cd || !ready_heat {
+            if v.repair_active || !wants_fire || !can_fire || !ready_cd || !ready_heat {
                 continue;
             }
             if w.role != WeaponRole::MainCannon && w.mag_capacity > 0 {
@@ -2735,22 +2825,85 @@ pub fn step_vehicles(
             if let Some(heat) = v.barrel_heat.get_mut(idx) {
                 add_shot_heat(heat, w.heat_per_shot);
             }
+            let shot_seed = u64::from(v.id)
+                .wrapping_mul(1024)
+                .wrapping_add(u64::from(v.tick_counter));
+            let mut spawn_shell = shell.clone();
+            let mut fire_dir = dir_d;
             if w.role == WeaponRole::MainCannon {
-                let recoil_kn_s =
-                    (shell.mass_kg * shell.muzzle_velocity_mps * 1.45 / 1000.0).clamp(12.0, 48.0);
+                if firepower.barrel_ruptured {
+                    spawn_shell.muzzle_velocity_mps *= 0.15;
+                    spawn_shell.pen_0deg_mm *= 0.12;
+                    spawn_shell.pen_60deg_mm *= 0.12;
+                    fire_dir = apply_barrel_scatter(fire_dir, 12.0, shot_seed);
+                    // Ruptured barrel misfire damages our own breech (-45 HP).
+                    for m in &mut v.damage.modules {
+                        if m.kind == ModuleKind::Breech && m.hp > 0.0 {
+                            m.hp = (m.hp - 45.0).max(0.0);
+                            if m.hp <= 0.0 {
+                                m.destroyed = true;
+                            }
+                            break;
+                        }
+                    }
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::VehicleCue(VehicleCueMsg {
+                            vehicle_id: v.id,
+                            kind: VehicleCueKind::BarrelBlockThud,
+                            pos: muzzle_world.to_array(),
+                            intensity: 1.0,
+                        }),
+                    );
+                    send_crew_voice(
+                        &mut packets,
+                        &crew_sessions,
+                        v.id,
+                        v.chassis.pos,
+                        CrewVoiceKind::BarrelDamaged,
+                    );
+                } else if firepower.barrel_hp_ratio < 0.5 {
+                    fire_dir = apply_barrel_scatter(fire_dir, 1.8, shot_seed);
+                }
+
+                let recoil_kn_s = (spawn_shell.mass_kg * spawn_shell.muzzle_velocity_mps * 1.45
+                    / 1000.0)
+                    .clamp(12.0, 48.0);
                 apply_recoil_impulse(&mut v.chassis, spec, muzzle_world, dir_f, recoil_kn_s);
             }
 
             projectiles.write(SpawnProjectileRequest {
                 owner_vehicle_id: v.id,
                 shooter_player,
-                shell: shell.clone(),
+                shell: spawn_shell,
                 origin: spawn_origin,
-                dir: dir_d,
-                seed: u64::from(v.id)
-                    .wrapping_mul(1024)
-                    .wrapping_add(u64::from(v.tick_counter)),
+                dir: fire_dir,
+                seed: shot_seed,
             });
+        }
+
+        // Burning knocked-out wrecks periodically pop/cook-off with spark fountains every 2.5..5.0 s.
+        if v.damage.knocked_out && v.damage.fuel_fire_active {
+            v.wreck_cookoff_timer_s = (v.wreck_cookoff_timer_s - dt).max(0.0);
+            if v.wreck_cookoff_timer_s <= 0.0 {
+                let hash = u64::from(v.id)
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(u64::from(v.tick_counter));
+                let frac = ((hash >> 24) & 0xFF) as f32 / 255.0;
+                v.wreck_cookoff_timer_s = 2.5 + frac * 2.5;
+                let pop_pos = v.chassis.pos + glam::DVec3::new(0.0, 1.9, 0.0);
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                        vehicle_id: v.id,
+                        kind: VehicleCueKind::CookoffPop,
+                        pos: pop_pos.to_array(),
+                        intensity: 0.85,
+                    }),
+                );
+            }
         }
 
         let damage_events = step_damage_timers(&mut v.damage, dt);
@@ -3129,4 +3282,47 @@ fn step_smoke_clouds(mut clouds: ResMut<SmokeClouds>) {
         cloud.remaining_s -= dt;
     }
     clouds.0.retain(|c| c.remaining_s > 0.0);
+}
+
+fn send_crew_voice(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    crew_sessions: &[PlayerSession],
+    vehicle_id: u32,
+    pos: glam::DVec3,
+    voice: CrewVoiceKind,
+) {
+    let msg = ServerMessage::VehicleCue(VehicleCueMsg {
+        vehicle_id,
+        kind: VehicleCueKind::CrewVoice(voice),
+        pos: pos.to_array(),
+        intensity: 1.0,
+    });
+    for &session in crew_sessions {
+        send_sector0_to_player(packets, session, &msg);
+    }
+}
+
+fn apply_barrel_scatter(dir: glam::DVec3, max_deg: f32, seed: u64) -> glam::DVec3 {
+    let h1 = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    let h2 = h1
+        .wrapping_mul(0x94D0_49BB_1331_11EB)
+        .wrapping_add(0x517C_C1B7_2722_0A95);
+    let u_yaw = ((((h1 >> 32) & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0) * max_deg.to_radians();
+    let u_pitch = ((((h2 >> 32) & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0) * max_deg.to_radians();
+    let fwd = dir.as_vec3().normalize_or_zero();
+    let up_ref = if fwd.y.abs() < 0.95 {
+        glam::Vec3::Y
+    } else {
+        glam::Vec3::X
+    };
+    let right = fwd.cross(up_ref).normalize_or_zero();
+    let up = right.cross(fwd).normalize_or_zero();
+    let scattered = (fwd + right * u_yaw.tan() + up * u_pitch.tan()).normalize_or(fwd);
+    glam::DVec3::new(
+        f64::from(scattered.x),
+        f64::from(scattered.y),
+        f64::from(scattered.z),
+    )
 }

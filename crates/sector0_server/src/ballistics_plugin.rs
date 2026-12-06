@@ -20,8 +20,9 @@ use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
-    BlockDecalBatchMsg, BlockDecalEntry, DecalKind, ImpactKind, ProjectileImpactMsg,
-    ProjectileSpawnMsg, ServerMessage, TurretDetachMsg,
+    BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind, DecalKind, ImpactKind, ProjectileImpactMsg,
+    ProjectileSpawnMsg, ServerMessage, TurretDetachMsg, VehicleCueKind, VehicleCueMsg,
+    VehicleHitDecalMsg,
 };
 use sector0_vehicle_physics::spawn_detached_turret;
 
@@ -662,6 +663,7 @@ pub fn step_projectiles(
                 {
                     let entry_world = proj.state.prev_pos + seg_dir * t_hit;
                     let seed = proj.seed ^ u64::from(target.id);
+                    let was_on_fire = target.damage.fuel_fire_active;
 
                     if let Some(mut outcome) = resolve_vehicle_hit(
                         spec,
@@ -685,12 +687,141 @@ pub fn step_projectiles(
                                 hit_vehicle_id: Some(target.id),
                             }),
                         );
+                        if proj.shell.caliber_mm >= 20.0 {
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
+                                    vehicle_id: target.id,
+                                    parent_bone: outcome.hit_plate_bone.clone(),
+                                    local_pos: outcome.hit_local_pos,
+                                    local_normal: outcome.hit_local_normal,
+                                    caliber_mm: proj.shell.caliber_mm,
+                                    kind: outcome.kind,
+                                }),
+                            );
+                        }
+                        if let Some(era_pos) = outcome.era_detonated_pos {
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::VehicleCue(VehicleCueMsg {
+                                    vehicle_id: target.id,
+                                    kind: VehicleCueKind::EraDetonate,
+                                    pos: era_pos.to_array(),
+                                    intensity: 1.0,
+                                }),
+                            );
+                        }
+                        let victim_sessions: Vec<PlayerSession> = seated_players
+                            .iter()
+                            .filter(|(_, _, occ)| occ.vehicle_entity == veh_entity)
+                            .map(|(_, o, _)| o.0)
+                            .collect();
+                        if outcome.track_broken_now {
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::VehicleCue(VehicleCueMsg {
+                                    vehicle_id: target.id,
+                                    kind: VehicleCueKind::TrackSnap,
+                                    pos: entry_world.to_array(),
+                                    intensity: 1.0,
+                                }),
+                            );
+                            for &vs in &victim_sessions {
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    vs,
+                                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                                        vehicle_id: target.id,
+                                        kind: VehicleCueKind::CrewVoice(CrewVoiceKind::TrackBroken),
+                                        pos: target.chassis.pos.to_array(),
+                                        intensity: 1.0,
+                                    }),
+                                );
+                            }
+                        }
+                        if outcome.barrel_damaged_now {
+                            for &vs in &victim_sessions {
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    vs,
+                                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                                        vehicle_id: target.id,
+                                        kind: VehicleCueKind::CrewVoice(
+                                            CrewVoiceKind::BarrelDamaged,
+                                        ),
+                                        pos: target.chassis.pos.to_array(),
+                                        intensity: 1.0,
+                                    }),
+                                );
+                            }
+                        }
+                        if !was_on_fire && target.damage.fuel_fire_active {
+                            for &vs in &victim_sessions {
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    vs,
+                                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                                        vehicle_id: target.id,
+                                        kind: VehicleCueKind::CrewVoice(CrewVoiceKind::FireAlert),
+                                        pos: target.chassis.pos.to_array(),
+                                        intensity: 1.0,
+                                    }),
+                                );
+                            }
+                        }
+                        if matches!(
+                            outcome.kind,
+                            ImpactKind::NonPenetration | ImpactKind::Ricochet
+                        ) && proj.shell.caliber_mm >= 40.0
+                        {
+                            let conc_intensity = (proj.shell.caliber_mm / 120.0).clamp(0.4, 1.0);
+                            for &vs in &victim_sessions {
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    vs,
+                                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                                        vehicle_id: target.id,
+                                        kind: VehicleCueKind::ConcussionNonPen,
+                                        pos: entry_world.to_array(),
+                                        intensity: conc_intensity,
+                                    }),
+                                );
+                            }
+                        }
                         if let Some(session) = proj.shooter_player {
                             send_sector0_to_player(
                                 &mut packets,
                                 session,
                                 &ServerMessage::XRayHit(outcome.xray),
                             );
+                            if proj.shell.caliber_mm >= 20.0 {
+                                let shooter_voice = if outcome.knocked_out_now {
+                                    CrewVoiceKind::TargetDestroyed
+                                } else {
+                                    match outcome.kind {
+                                        ImpactKind::Penetration
+                                        | ImpactKind::Blowout
+                                        | ImpactKind::TurretToss => CrewVoiceKind::Penetration,
+                                        ImpactKind::Ricochet => CrewVoiceKind::Ricochet,
+                                        ImpactKind::NonPenetration | ImpactKind::TerrainBlast => {
+                                            CrewVoiceKind::NonPen
+                                        }
+                                    }
+                                };
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    session,
+                                    &ServerMessage::VehicleCue(VehicleCueMsg {
+                                        vehicle_id: proj.owner_vehicle_id,
+                                        kind: VehicleCueKind::CrewVoice(shooter_voice),
+                                        pos: entry_world.to_array(),
+                                        intensity: 1.0,
+                                    }),
+                                );
+                            }
                         } else {
                             broadcast_sector0(
                                 &mut packets,

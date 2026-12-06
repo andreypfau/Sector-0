@@ -158,14 +158,14 @@ impl VehicleDamageState {
         mask
     }
 
-    /// Counts non-crew, non-ammo-rack modules that have taken damage and can be field-repaired.
+    /// Counts non-crew, non-ammo-rack modules below the 65% field-repair operational threshold.
     pub fn damaged_repairable_count(&self) -> usize {
         self.modules
             .iter()
             .filter(|m| {
                 !m.kind.is_crew()
                     && m.kind != ModuleKind::AmmoRack
-                    && (m.destroyed || (m.max_hp > 0.0 && m.hp < m.max_hp * 0.99))
+                    && (m.destroyed || (m.max_hp > 0.0 && m.hp < m.max_hp * 0.649))
             })
             .count()
     }
