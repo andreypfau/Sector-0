@@ -5,12 +5,22 @@ import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import java.util.List;
 
 /**
- * Tracks 1st-person optics activation, discrete zoom step, and active sensor mode (NORMAL / NVG / FLIR).
+ * Tracks 1st-person optics activation, discrete zoom step, active sensor mode (NORMAL / NVG / FLIR),
+ * 3rd-person orbit zoom distance, free-look state, and active gunner sight context for interior culling.
  */
 public final class OpticsState {
+	public static final float DEFAULT_THIRD_PERSON_DIST_M = 8.5f;
+	public static final float MIN_THIRD_PERSON_DIST_M = 4.8f;
+	public static final float MAX_THIRD_PERSON_DIST_M = 12.5f;
+	public static final float THIRD_PERSON_ZOOM_STEP_M = 0.75f;
+
 	private boolean firstPersonOptics;
 	private int zoomIndex;
 	private OpticMode opticMode = OpticMode.NORMAL;
+	private float thirdPersonOrbitDistM = DEFAULT_THIRD_PERSON_DIST_M;
+	private boolean freeLookActive;
+	private int activeVehicleId = Integer.MIN_VALUE;
+	private String activeOpticId = "";
 
 	public boolean firstPersonOptics() {
 		return firstPersonOptics;
@@ -18,10 +28,13 @@ public final class OpticsState {
 
 	public void setFirstPersonOptics(boolean firstPersonOptics) {
 		this.firstPersonOptics = firstPersonOptics;
+		if (firstPersonOptics) {
+			this.freeLookActive = false;
+		}
 	}
 
 	public void toggleFirstPersonOptics() {
-		this.firstPersonOptics = !this.firstPersonOptics;
+		setFirstPersonOptics(!this.firstPersonOptics);
 	}
 
 	public int zoomIndex() {
@@ -46,6 +59,59 @@ public final class OpticsState {
 
 	public boolean isNvgActive() {
 		return firstPersonOptics && opticMode == OpticMode.NVG;
+	}
+
+	public float thirdPersonOrbitDistM() {
+		return thirdPersonOrbitDistM;
+	}
+
+	public void setThirdPersonOrbitDistM(float distM) {
+		if (!Float.isFinite(distM)) {
+			return;
+		}
+		this.thirdPersonOrbitDistM = Math.clamp(distM, MIN_THIRD_PERSON_DIST_M, MAX_THIRD_PERSON_DIST_M);
+	}
+
+	public void adjustThirdPersonZoom(int scrollDelta) {
+		if (scrollDelta == 0) {
+			return;
+		}
+		// Scroll up (+1) zooms closer; scroll down (-1) zooms farther out.
+		setThirdPersonOrbitDistM(thirdPersonOrbitDistM - Integer.signum(scrollDelta) * THIRD_PERSON_ZOOM_STEP_M);
+	}
+
+	public boolean isFreeLookActive() {
+		return freeLookActive;
+	}
+
+	public void setFreeLookActive(boolean freeLookActive) {
+		this.freeLookActive = freeLookActive && !firstPersonOptics;
+	}
+
+	public void setActiveSeatContext(int vehicleId, String opticId) {
+		this.activeVehicleId = vehicleId;
+		this.activeOpticId = opticId == null ? "" : opticId;
+	}
+
+	public String activeOpticId() {
+		return activeOpticId;
+	}
+
+	/**
+	 * Returns true when the local player is looking through the primary gunner sight of {@code vehicleId},
+	 * allowing world rendering to cull interior turret shell / cheek / mantlet bones cleanly.
+	 */
+	public boolean isLocalGunnerFirstPerson(int vehicleId) {
+		return firstPersonOptics && activeVehicleId == vehicleId && "gunner_primary".equals(activeOpticId);
+	}
+
+	/**
+	 * Returns true when the active 1st-person optic is boresight-coupled to a gun mount (gunner or RCWS)
+	 * rather than an independent 360-degree roof sight (commander CITV).
+	 */
+	public boolean isBoresightCoupledOptic() {
+		return firstPersonOptics
+			&& ("gunner_primary".equals(activeOpticId) || "rcws_crows_sight".equals(activeOpticId));
 	}
 
 	public float currentZoom(OpticDef optic) {
@@ -109,5 +175,9 @@ public final class OpticsState {
 		firstPersonOptics = false;
 		zoomIndex = 0;
 		opticMode = OpticMode.NORMAL;
+		thirdPersonOrbitDistM = DEFAULT_THIRD_PERSON_DIST_M;
+		freeLookActive = false;
+		activeVehicleId = Integer.MIN_VALUE;
+		activeOpticId = "";
 	}
 }

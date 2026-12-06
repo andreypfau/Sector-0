@@ -1,9 +1,12 @@
 package com.sector0.client;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleSpec;
 import org.junit.jupiter.api.Test;
 
 class AssetPackagingTest {
@@ -22,5 +25,14 @@ class AssetPackagingTest {
 		}
 		assertNull(getClass().getResourceAsStream(base + "m1a2_sepv3_abrams.bbmodel"),
 			"bbmodel source backup must not be shipped inside client JAR");
+
+		VehicleSpec abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams").spec();
+		assertEquals(290.0f, abrams.mobility().suspensionStiffness(), 1e-4f);
+		assertEquals(52.0f, abrams.mobility().suspensionDamping(), 1e-4f);
+		assertEquals(-39.5f, abrams.findOptic("gunner_primary").orElseThrow().pos()[2], 1e-4f);
+		assertEquals(45.8f, abrams.findOptic("commander_citv").orElseThrow().pos()[1], 1e-4f);
+		assertEquals(-10.5f, abrams.findOptic("rcws_crows_sight").orElseThrow().pos()[2], 1e-4f);
+		assertTrue(abrams.findModule("left_track").isPresent());
+		assertTrue(abrams.findModule("right_track").isPresent());
 	}
 }

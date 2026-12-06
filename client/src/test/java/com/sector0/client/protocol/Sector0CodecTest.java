@@ -25,6 +25,8 @@ import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.SeatAction;
 import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
@@ -169,6 +171,7 @@ class Sector0CodecTest {
 		assertEquals(128, Sector0Limits.MAX_SPALL_RAYS);
 		assertEquals(64, Sector0Limits.MAX_MODULE_DELTAS);
 		assertEquals(2048, Sector0Limits.MAX_DECAL_BATCH);
+		assertEquals(16, Sector0Codec.MAX_SEAT_OCCUPANTS);
 
 		assertEquals(1 << 0, Sector0Flags.FLAG_HEADLIGHTS);
 		assertEquals(1 << 9, Sector0Flags.FLAG_TURRET_RING_DISABLED);
@@ -291,7 +294,15 @@ class Sector0CodecTest {
 				DismembermentKind.INTACT_RAGDOLL,
 				Optional.empty(),
 				false
-			)
+			),
+			new SeatOccupancy(
+				7,
+				List.of(
+					new SeatOccupantEntry("driver_main", 101),
+					new SeatOccupantEntry("rcws_mg", 202)
+				)
+			),
+			new SeatOccupancy(8, List.of())
 		);
 
 		for (ServerMessage msg : serverCases) {
@@ -324,6 +335,18 @@ class Sector0CodecTest {
 		assertArrayEquals(
 			new byte[] {0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44},
 			Sector0Codec.encodeServer(new VehicleDespawn(0x1122_3344))
+		);
+
+		assertArrayEquals(
+			new byte[] {
+				0x00, 0x01, // PROTOCOL_VERSION = 1 (BE)
+				0x0C,       // SeatOccupancy discriminant
+				0x00, 0x00, 0x00, 0x07, // vehicle_id = 7
+				0x00, 0x01, // count = 1
+				0x00, 0x02, 'r', 'c', // seat_id = "rc"
+				0x00, 0x00, 0x01, 0x02 // player_entity_id = 258
+			},
+			Sector0Codec.encodeServer(new SeatOccupancy(7, List.of(new SeatOccupantEntry("rc", 258))))
 		);
 	}
 
@@ -418,6 +441,24 @@ class Sector0CodecTest {
 			(byte) ((overDecals >>> 8) & 0xFF), (byte) (overDecals & 0xFF)
 		};
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverDecals));
+
+		// SeatOccupancy truncation & MAX_SEAT_OCCUPANTS limit check
+		byte[] occBytes = Sector0Codec.encodeServer(
+			new SeatOccupancy(7, List.of(new SeatOccupantEntry("driver_main", 101)))
+		);
+		for (int len = 0; len < occBytes.length; len++) {
+			byte[] prefix = Arrays.copyOf(occBytes, len);
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
+		}
+		List<SeatOccupantEntry> overSeats = new ArrayList<>();
+		for (int i = 0; i < Sector0Codec.MAX_SEAT_OCCUPANTS + 1; i++) {
+			overSeats.add(new SeatOccupantEntry("s" + i, i + 1));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new SeatOccupancy(7, overSeats)));
+		byte[] rawOverSeats = new byte[] {
+			0x00, 0x01, 0x0C, 0, 0, 0, 7, 0x00, (byte) (Sector0Codec.MAX_SEAT_OCCUPANTS + 1)
+		};
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverSeats));
 
 		// Oversized spall_rays in encode & decode
 		List<SpallRay> overSpall = new ArrayList<>();

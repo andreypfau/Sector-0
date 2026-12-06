@@ -337,7 +337,7 @@ public final class Sector0Messages {
 
 	public sealed interface ServerMessage permits
 		VehicleSpawn, VehicleDespawn, VehicleState, ProjectileSpawn, ProjectileImpact,
-		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll {
+		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy {
 	}
 
 	public record VehicleSpawn(
@@ -837,6 +837,18 @@ public final class Sector0Messages {
 		public String toString() {
 			return "CorpseRagdoll[entityId=" + entityId + ", dismemberment=" + dismemberment
 				+ ", destroyedZone=" + destroyedZone + ", spawnBloodPool=" + spawnBloodPool + "]";
+		}
+	}
+
+	public record SeatOccupantEntry(String seatId, int playerEntityId) {
+		public SeatOccupantEntry {
+			Objects.requireNonNull(seatId, "seatId");
+		}
+	}
+
+	public record SeatOccupancy(int vehicleId, List<SeatOccupantEntry> occupants) implements ServerMessage {
+		public SeatOccupancy {
+			occupants = List.copyOf(Objects.requireNonNull(occupants, "occupants"));
 		}
 	}
 }

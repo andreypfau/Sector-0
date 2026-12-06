@@ -19,6 +19,8 @@ import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.SeatAction;
 import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
@@ -45,6 +47,7 @@ import java.util.Optional;
  * Big-endian binary codec for {@code sector0:v1}, matching {@code crates/sector0_protocol/src/codec.rs}.
  */
 public final class Sector0Codec {
+	public static final int MAX_SEAT_OCCUPANTS = 16;
 	private static final int MEDICAL_ZONES_COUNT = 7;
 
 	private Sector0Codec() {
@@ -217,6 +220,14 @@ public final class Sector0Codec {
 				w.writeOpt(m.destroyedZone(), (writer, z) -> writer.writeU8(z.wireTag()));
 				w.writeBool(m.spawnBloodPool());
 			}
+			case SeatOccupancy m -> {
+				w.writeU8(0x0C);
+				w.writeU32(m.vehicleId());
+				w.writeList("occupants", m.occupants(), MAX_SEAT_OCCUPANTS, (writer, entry) -> {
+					writer.writeStr("seat_id", entry.seatId());
+					writer.writeU32(entry.playerEntityId());
+				});
+			}
 		}
 		return w.finish();
 	}
@@ -291,6 +302,13 @@ public final class Sector0Codec {
 				DismembermentKind.fromWire(r.readU8()),
 				r.readOpt("destroyed_zone", reader -> BodyZone.fromWire(reader.readU8())),
 				r.readBool("spawn_blood_pool")
+			);
+			case 0x0C -> new SeatOccupancy(
+				r.readU32(),
+				r.readList("occupants", MAX_SEAT_OCCUPANTS, reader -> new SeatOccupantEntry(
+					reader.readStr("seat_id"),
+					reader.readU32()
+				))
 			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};

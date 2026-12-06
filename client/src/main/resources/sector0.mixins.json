@@ -4,8 +4,12 @@
 	"compatibilityLevel": "JAVA_25",
 	"client": [
 		"CameraMixin",
+		"EntityCollisionMixin",
+		"EntityRenderDispatcherMixin",
 		"GameRendererMixin",
+		"HudMixin",
 		"KeyboardInputMixin",
+		"MinecraftMixin",
 		"MouseHandlerMixin"
 	],
 	"injectors": {

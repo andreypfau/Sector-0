@@ -15,6 +15,7 @@ import com.sector0.client.protocol.Sector0Messages.LrfPing;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.SeatAction;
 import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
@@ -26,6 +27,7 @@ import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -33,15 +35,17 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 /**
- * Pure-Java War Thunder vehicle input controller emitting 20 Hz {@link VehicleInput} frames,
- * {@link SeatAction}, {@link LrfPing}, {@link SmokeDeploy}, and {@link FireExtinguisher} messages,
- * while enforcing immediate optics/seat reset on knockout, downed/dead, despawn, exit, or disconnect.
+ * Pure-Java War Thunder vehicle input controller emitting per-tick 20 Hz {@link VehicleInput} frames,
+ * LOS/OBB-gated {@link SeatAction}, {@link LrfPing}, {@link SmokeDeploy}, and {@link FireExtinguisher},
+ * while reconciling authoritative {@link SeatOccupancy} and enforcing immediate optics/seat reset.
  */
 public final class VehicleInputController {
-	public static final double ENTER_RADIUS_M = 12.0;
+	public static final double ENTER_RADIUS_M = VehicleCollisionHelper.ENTER_SURFACE_REACH_M;
 	public static final long INPUT_INTERVAL_MS = 50L;
+	public static final long SEAT_CONFIRM_TIMEOUT_MS = 750L;
 	public static final float MAX_AIM_DISTANCE_M = 2000.0f;
 
+	private static final double DEFAULT_EYE_HEIGHT_M = 1.62;
 	private static final List<String> DEFAULT_SEAT_ORDER = List.of(
 		"driver_main", "rcws_mg", "gunner_override", "commander_sight"
 	);
@@ -68,14 +72,22 @@ public final class VehicleInputController {
 		boolean zoomCyclePressed,
 		int scrollZoomDelta,
 		boolean sensorModeTogglePressed,
+		boolean freeLookHeld,
 		float[] aimWorld,
 		double playerX,
 		double playerY,
 		double playerZ,
+		double eyeX,
+		double eyeY,
+		double eyeZ,
+		float[] lookDir,
+		boolean hasExplicitLookTarget,
+		int explicitLookTargetVehicleId,
 		int localPlayerEntityId
 	) {
 		public InputSnapshot {
 			aimWorld = sanitizeAimWorld(aimWorld);
+			lookDir = sanitizeLookDir(lookDir, eyeX, eyeY, eyeZ, aimWorld);
 		}
 
 		public static Builder builder() {
@@ -104,10 +116,18 @@ public final class VehicleInputController {
 			private boolean zoomCyclePressed;
 			private int scrollZoomDelta;
 			private boolean sensorModeTogglePressed;
+			private boolean freeLookHeld;
 			private float[] aimWorld = new float[] {0.0f, 0.0f, -MAX_AIM_DISTANCE_M};
 			private double playerX;
 			private double playerY;
 			private double playerZ;
+			private boolean eyeSet;
+			private double eyeX;
+			private double eyeY;
+			private double eyeZ;
+			private float[] lookDir;
+			private boolean hasExplicitLookTarget;
+			private int explicitLookTargetVehicleId = -1;
 			private int localPlayerEntityId;
 
 			public Builder forward(boolean v) { this.forward = v; return this; }
@@ -131,6 +151,7 @@ public final class VehicleInputController {
 			public Builder zoomCyclePressed(boolean v) { this.zoomCyclePressed = v; return this; }
 			public Builder scrollZoomDelta(int v) { this.scrollZoomDelta = v; return this; }
 			public Builder sensorModeTogglePressed(boolean v) { this.sensorModeTogglePressed = v; return this; }
+			public Builder freeLookHeld(boolean v) { this.freeLookHeld = v; return this; }
 			public Builder aimWorld(float[] v) { this.aimWorld = v; return this; }
 			public Builder playerPos(double x, double y, double z) {
 				this.playerX = x;
@@ -138,9 +159,28 @@ public final class VehicleInputController {
 				this.playerZ = z;
 				return this;
 			}
+			public Builder eyePos(double x, double y, double z) {
+				this.eyeSet = true;
+				this.eyeX = x;
+				this.eyeY = y;
+				this.eyeZ = z;
+				return this;
+			}
+			public Builder lookDir(float dx, float dy, float dz) {
+				this.lookDir = new float[] {dx, dy, dz};
+				return this;
+			}
+			public Builder explicitLookTargetVehicleId(int vehicleId) {
+				this.hasExplicitLookTarget = true;
+				this.explicitLookTargetVehicleId = vehicleId;
+				return this;
+			}
 			public Builder localPlayerEntityId(int v) { this.localPlayerEntityId = v; return this; }
 
 			public InputSnapshot build() {
+				double ex = eyeSet ? eyeX : playerX;
+				double ey = eyeSet ? eyeY : playerY + DEFAULT_EYE_HEIGHT_M;
+				double ez = eyeSet ? eyeZ : playerZ;
 				return new InputSnapshot(
 					forward, backward, left, right, brake,
 					firePrimary, fireSecondary,
@@ -149,8 +189,11 @@ public final class VehicleInputController {
 					lrfPingPressed, smokeDeployPressed, fireExtinguisherPressed,
 					headlightsTogglePressed, stabilizerTogglePressed,
 					ammoSlotRequested, opticsTogglePressed, zoomCyclePressed,
-					scrollZoomDelta, sensorModeTogglePressed,
-					aimWorld, playerX, playerY, playerZ, localPlayerEntityId
+					scrollZoomDelta, sensorModeTogglePressed, freeLookHeld,
+					aimWorld, playerX, playerY, playerZ,
+					ex, ey, ez, lookDir,
+					hasExplicitLookTarget, explicitLookTargetVehicleId,
+					localPlayerEntityId
 				);
 			}
 		}
@@ -174,6 +217,9 @@ public final class VehicleInputController {
 	private boolean observedServerHeadlights;
 	private boolean observedServerStabilizer = true;
 	private double[] pendingExitPos;
+	private Integer lookTargetVehicleId;
+	private boolean seatConfirmationPending;
+	private long pendingSeatSinceMs = Long.MIN_VALUE;
 
 	public VehicleInputController(
 		ClientWorldState worldState,
@@ -191,15 +237,30 @@ public final class VehicleInputController {
 
 	public void setLocalPlayerEntityId(int localPlayerEntityId) {
 		this.localPlayerEntityId = localPlayerEntityId;
+		this.worldState.setLocalPlayerEntityId(localPlayerEntityId);
 		reconcileState(localPlayerEntityId);
 	}
 
 	public void tick(InputSnapshot input, long nowMs) {
 		Objects.requireNonNull(input, "input");
 		this.localPlayerEntityId = input.localPlayerEntityId();
+		this.worldState.setLocalPlayerEntityId(input.localPlayerEntityId());
 		reconcileState(input.localPlayerEntityId());
 
+		if (seatConfirmationPending
+			&& worldState.localSeat().isPresent()
+			&& pendingSeatSinceMs != Long.MIN_VALUE
+			&& nowMs - pendingSeatSinceMs >= SEAT_CONFIRM_TIMEOUT_MS) {
+			unseatAndReset();
+		}
+
 		Optional<SeatBinding> seatOpt = worldState.localSeat();
+		if (seatOpt.isPresent()) {
+			lookTargetVehicleId = null;
+		} else {
+			updateLookTarget(input, nowMs);
+		}
+
 		if (input.enterExitPressed()) {
 			if (seatOpt.isPresent()) {
 				SeatBinding seat = seatOpt.get();
@@ -208,7 +269,7 @@ public final class VehicleInputController {
 				unseatAndReset();
 				return;
 			}
-			tryEnterNearestVehicle(input);
+			tryEnterLookTargetVehicle(input, nowMs);
 			return;
 		}
 
@@ -230,18 +291,32 @@ public final class VehicleInputController {
 			List<String> seatIds = seatOrderForSpec(spec);
 			int currentIdx = seatIds.indexOf(seat.seatId());
 			if (currentIdx >= 0 && seatIds.size() > 1) {
-				String nextSeatId = seatIds.get(Math.floorMod(currentIdx + step, seatIds.size()));
-				if (!nextSeatId.equals(seat.seatId())) {
+				Map<String, Integer> occupants = worldState.seatOccupants(seat.vehicleId());
+				String nextSeatId = null;
+				for (int attempt = 1; attempt < seatIds.size(); attempt++) {
+					String candidate = seatIds.get(Math.floorMod(currentIdx + step * attempt, seatIds.size()));
+					Integer occId = occupants.get(candidate);
+					if (occId == null || occId == localPlayerEntityId) {
+						nextSeatId = candidate;
+						break;
+					}
+				}
+				if (nextSeatId != null && !nextSeatId.equals(seat.seatId())) {
 					worldState.setLocalSeat(seat.vehicleId(), nextSeatId);
 					seat = new SeatBinding(seat.vehicleId(), nextSeatId);
+					seatConfirmationPending = true;
+					pendingSeatSinceMs = nowMs;
 					seedObservedServerState(seat, vehicle.currState());
-					optics.clampToOptic(resolveOptic(spec, nextSeatId).orElse(null));
+					OpticDef nextOptic = resolveOptic(spec, nextSeatId).orElse(null);
+					optics.setActiveSeatContext(seat.vehicleId(), nextOptic != null ? nextOptic.id() : "");
+					optics.clampToOptic(nextOptic);
 					sink.accept(new SeatAction(SeatActionKind.SWITCH_SEAT, seat.vehicleId(), nextSeatId));
 				}
 			}
 		}
 
 		OpticDef activeOptic = resolveOptic(spec, seat.seatId()).orElse(null);
+		optics.setActiveSeatContext(seat.vehicleId(), activeOptic != null ? activeOptic.id() : "");
 
 		if (input.headlightsTogglePressed()) {
 			headlightsOn = !headlightsOn;
@@ -261,15 +336,26 @@ public final class VehicleInputController {
 		if (input.zoomCyclePressed() && optics.firstPersonOptics()) {
 			optics.cycleZoom(activeOptic, 1);
 		}
-		if (input.scrollZoomDelta() != 0 && optics.firstPersonOptics()) {
-			optics.stepZoomClamped(activeOptic, Integer.signum(input.scrollZoomDelta()));
+		if (input.scrollZoomDelta() != 0) {
+			if (optics.firstPersonOptics()) {
+				optics.stepZoomClamped(activeOptic, Integer.signum(input.scrollZoomDelta()));
+			} else {
+				optics.adjustThirdPersonZoom(input.scrollZoomDelta());
+			}
 		}
 		if (input.sensorModeTogglePressed() && optics.firstPersonOptics()) {
 			optics.cycleSensorMode(activeOptic);
 		}
 
-		float[] aimWorld = input.aimWorld();
-		lastAimWorld = aimWorld;
+		optics.setFreeLookActive(input.freeLookHeld());
+		float[] aimWorld;
+		if (optics.isFreeLookActive()) {
+			aimWorld = lastAimWorld;
+		} else {
+			aimWorld = input.aimWorld();
+			lastAimWorld = aimWorld;
+		}
+
 		if (input.lrfPingPressed() && (activeOptic == null || activeOptic.hasLrf())) {
 			sink.accept(new LrfPing(seat.vehicleId(), aimWorld));
 		}
@@ -280,31 +366,30 @@ public final class VehicleInputController {
 			sink.accept(new FireExtinguisher());
 		}
 
-		if (lastInputSentMs == Long.MIN_VALUE || nowMs - lastInputSentMs >= INPUT_INTERVAL_MS) {
-			float throttle = (input.forward() ? 1.0f : 0.0f) - (input.backward() ? 1.0f : 0.0f);
-			float steer = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
-			lastInputSentMs = nowMs;
-			lastInputWasNeutral = throttle == 0.0f
-				&& steer == 0.0f
-				&& !input.brake()
-				&& !input.firePrimary()
-				&& !input.fireSecondary();
-			sink.accept(new VehicleInput(
-				seat.vehicleId(),
-				++inputSeq,
-				throttle,
-				steer,
-				input.brake(),
-				aimWorld,
-				input.firePrimary(),
-				input.fireSecondary(),
-				selectedAmmoSlot,
-				headlightsOn,
-				stabilizerOn,
-				optics.effectiveOpticMode(),
-				optics.effectiveZoomIndex()
-			));
-		}
+		// Emit on every client tick (20 Hz) — removing the 50 ms wall-clock gate prevents 49 ms tick skips (10 Hz stutter).
+		float throttle = (input.forward() ? 1.0f : 0.0f) - (input.backward() ? 1.0f : 0.0f);
+		float steer = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
+		lastInputSentMs = nowMs;
+		lastInputWasNeutral = throttle == 0.0f
+			&& steer == 0.0f
+			&& !input.brake()
+			&& !input.firePrimary()
+			&& !input.fireSecondary();
+		sink.accept(new VehicleInput(
+			seat.vehicleId(),
+			++inputSeq,
+			throttle,
+			steer,
+			input.brake(),
+			aimWorld,
+			input.firePrimary(),
+			input.fireSecondary(),
+			selectedAmmoSlot,
+			headlightsOn,
+			stabilizerOn,
+			optics.effectiveOpticMode(),
+			optics.effectiveZoomIndex()
+		));
 	}
 
 	/**
@@ -313,6 +398,7 @@ public final class VehicleInputController {
 	 */
 	public void sendNeutralInput(int localPlayerEntityId, long nowMs) {
 		this.localPlayerEntityId = localPlayerEntityId;
+		this.worldState.setLocalPlayerEntityId(localPlayerEntityId);
 		reconcileState(localPlayerEntityId);
 		Optional<SeatBinding> seatOpt = worldState.localSeat();
 		if (seatOpt.isEmpty()) {
@@ -340,8 +426,7 @@ public final class VehicleInputController {
 	}
 
 	/**
-	 * Enforces Review Focus #4 invariants: any knockout, non-alive medical state, or missing vehicle
-	 * immediately resets optics/FOV/FLIR and clears local seat state.
+	 * Enforces immediate optics/seat reset on knockout, non-alive medical state, or missing vehicle.
 	 */
 	public void reconcileState(int localPlayerEntityId) {
 		Optional<MedicalState> med = worldState.localMedical(localPlayerEntityId);
@@ -358,7 +443,32 @@ public final class VehicleInputController {
 		Optional<VehicleClientEntity> veh = worldState.vehicle(seat.get().vehicleId());
 		if (veh.isEmpty() || veh.get().isKnockedOut()) {
 			unseatAndReset();
+			return;
 		}
+		VehicleSpec spec = resolveSpec(veh.get().specId());
+		OpticDef activeOptic = resolveOptic(spec, seat.get().seatId()).orElse(null);
+		optics.setActiveSeatContext(seat.get().vehicleId(), activeOptic != null ? activeOptic.id() : "");
+	}
+
+	/**
+	 * Returns the vehicle currently under the unseated player's crosshair within boarding reach and clear LOS.
+	 */
+	public Optional<VehicleClientEntity> lookTargetVehicle() {
+		if (worldState.localSeat().isPresent() || lookTargetVehicleId == null) {
+			return Optional.empty();
+		}
+		return worldState.vehicle(lookTargetVehicleId).filter(v -> !v.isKnockedOut());
+	}
+
+	/**
+	 * HUD boarding prompt when looking at an enterable vehicle within reach, e.g. {@code "[F] Enter M1A2 SEPv3 Abrams"}.
+	 */
+	public Optional<String> enterablePrompt() {
+		return lookTargetVehicle().map(veh -> {
+			VehicleSpec spec = resolveSpec(veh.specId());
+			String name = spec != null ? spec.displayName() : veh.specId();
+			return "[F] Enter " + name;
+		});
 	}
 
 	public boolean isHeadlightsOn() {
@@ -405,7 +515,7 @@ public final class VehicleInputController {
 	}
 
 	/**
-	 * Computes {@code chassisPos + right * 3m} at {@code chassisPos.y} matching {@code vehicle_plugin.rs:831}.
+	 * Computes {@code chassisPos + right * 3m} at {@code chassisPos.y} matching server fallback exit offset.
 	 */
 	public static double[] computeLocalExitPosition(VehicleClientEntity vehicle) {
 		VehicleState s = vehicle.currState();
@@ -428,51 +538,84 @@ public final class VehicleInputController {
 		return new float[] {x, y, z};
 	}
 
-	private void tryEnterNearestVehicle(InputSnapshot input) {
+	private static float[] sanitizeLookDir(float[] raw, double eyeX, double eyeY, double eyeZ, float[] aimWorld) {
+		double dx;
+		double dy;
+		double dz;
+		if (raw != null && raw.length == 3
+			&& Float.isFinite(raw[0]) && Float.isFinite(raw[1]) && Float.isFinite(raw[2])) {
+			dx = raw[0];
+			dy = raw[1];
+			dz = raw[2];
+		} else {
+			dx = aimWorld[0] - eyeX;
+			dy = aimWorld[1] - eyeY;
+			dz = aimWorld[2] - eyeZ;
+		}
+		double lenSq = dx * dx + dy * dy + dz * dz;
+		if (!Double.isFinite(lenSq) || lenSq < 1e-8) {
+			return new float[] {0.0f, 0.0f, -1.0f};
+		}
+		double inv = 1.0 / Math.sqrt(lenSq);
+		return new float[] {(float) (dx * inv), (float) (dy * inv), (float) (dz * inv)};
+	}
+
+	private void updateLookTarget(InputSnapshot input, long nowMs) {
+		if (input.hasExplicitLookTarget()) {
+			lookTargetVehicleId = input.explicitLookTargetVehicleId() >= 0
+				? input.explicitLookTargetVehicleId()
+				: null;
+			return;
+		}
+		float[] dir = input.lookDir();
+		Optional<VehicleClientEntity> found = VehicleCollisionHelper.findLookTargetVehicle(
+			input.eyeX(), input.eyeY(), input.eyeZ(),
+			dir[0], dir[1], dir[2],
+			worldState, assets, nowMs * 1_000_000L, null
+		);
+		lookTargetVehicleId = found.map(VehicleClientEntity::vehicleId).orElse(null);
+	}
+
+	private void tryEnterLookTargetVehicle(InputSnapshot input, long nowMs) {
 		Optional<MedicalState> med = worldState.localMedical(input.localPlayerEntityId());
 		if (med.isPresent() && med.get().lifeState() != LifeStateKind.ALIVE) {
 			return;
 		}
-		if (!Double.isFinite(input.playerX()) || !Double.isFinite(input.playerY()) || !Double.isFinite(input.playerZ())) {
+		VehicleClientEntity target = lookTargetVehicle().orElse(null);
+		if (target == null) {
 			return;
 		}
-		VehicleClientEntity nearest = null;
-		double bestDistSq = ENTER_RADIUS_M * ENTER_RADIUS_M;
-		for (VehicleClientEntity veh : worldState.vehicles()) {
-			if (veh.isKnockedOut()) {
-				continue;
-			}
-			double[] pos = veh.currState().pos();
-			double dx = input.playerX() - pos[0];
-			double dy = input.playerY() - pos[1];
-			double dz = input.playerZ() - pos[2];
-			double dSq = dx * dx + dy * dy + dz * dz;
-			if (dSq <= bestDistSq) {
-				bestDistSq = dSq;
-				nearest = veh;
-			}
-		}
-		if (nearest == null) {
+		VehicleSpec spec = resolveSpec(target.specId());
+		Map<String, Integer> occupants = worldState.seatOccupants(target.vehicleId());
+		String seatId = pickEntrySeatId(spec, input.shiftHeld(), occupants, input.localPlayerEntityId());
+		if (seatId == null) {
 			return;
 		}
-		VehicleSpec spec = resolveSpec(nearest.specId());
-		String seatId = pickEntrySeatId(spec, input.shiftHeld());
-		worldState.setLocalSeat(nearest.vehicleId(), seatId);
+		worldState.setLocalSeat(target.vehicleId(), seatId);
 		resetControlDefaults();
-		SeatBinding enteredSeat = new SeatBinding(nearest.vehicleId(), seatId);
-		if (nearest.currState().tick() > 0) {
-			int flags = nearest.currState().flags();
+		seatConfirmationPending = true;
+		pendingSeatSinceMs = nowMs;
+		lookTargetVehicleId = null;
+
+		SeatBinding enteredSeat = new SeatBinding(target.vehicleId(), seatId);
+		OpticDef optic = resolveOptic(spec, seatId).orElse(null);
+		optics.setActiveSeatContext(target.vehicleId(), optic != null ? optic.id() : "");
+		if (target.currState().tick() > 0) {
+			int flags = target.currState().flags();
 			headlightsOn = (flags & Sector0Flags.FLAG_HEADLIGHTS) != 0;
 			stabilizerOn = (flags & Sector0Flags.FLAG_STABILIZER) != 0;
-			selectedAmmoSlot = Math.max(0, nearest.currState().selectedAmmoSlot());
-			seedObservedServerState(enteredSeat, nearest.currState());
+			selectedAmmoSlot = Math.max(0, target.currState().selectedAmmoSlot());
+			seedObservedServerState(enteredSeat, target.currState());
 		}
-		sink.accept(new SeatAction(SeatActionKind.ENTER, nearest.vehicleId(), seatId));
+		sink.accept(new SeatAction(SeatActionKind.ENTER, target.vehicleId(), seatId));
 	}
 
 	private void onServerMessage(ServerMessage msg) {
 		switch (msg) {
 			case VehicleDespawn despawn -> {
+				if (lookTargetVehicleId != null && lookTargetVehicleId == despawn.vehicleId()) {
+					lookTargetVehicleId = null;
+				}
 				if (worldState.localSeat().isEmpty()) {
 					optics.resetAll();
 					resetControlDefaults();
@@ -493,6 +636,23 @@ public final class VehicleInputController {
 					unseatAndReset();
 				}
 			}
+			case SeatOccupancy occ -> {
+				Optional<SeatBinding> seat = worldState.localSeat();
+				if (seat.isEmpty()) {
+					seatConfirmationPending = false;
+					pendingSeatSinceMs = Long.MIN_VALUE;
+					optics.resetAll();
+					resetControlDefaults();
+				} else if (seat.get().vehicleId() == occ.vehicleId()) {
+					seatConfirmationPending = false;
+					pendingSeatSinceMs = Long.MIN_VALUE;
+					VehicleClientEntity veh = worldState.vehicle(occ.vehicleId()).orElse(null);
+					VehicleSpec spec = veh == null ? null : resolveSpec(veh.specId());
+					OpticDef optic = resolveOptic(spec, seat.get().seatId()).orElse(null);
+					optics.setActiveSeatContext(occ.vehicleId(), optic != null ? optic.id() : "");
+					optics.clampToOptic(optic);
+				}
+			}
 			default -> {
 			}
 		}
@@ -508,6 +668,7 @@ public final class VehicleInputController {
 		optics.resetAll();
 		resetControlDefaults();
 		pendingExitPos = null;
+		lookTargetVehicleId = null;
 	}
 
 	private void resetControlDefaults() {
@@ -521,6 +682,8 @@ public final class VehicleInputController {
 		observedServerAmmoSlot = 0;
 		observedServerHeadlights = false;
 		observedServerStabilizer = true;
+		seatConfirmationPending = false;
+		pendingSeatSinceMs = Long.MIN_VALUE;
 	}
 
 	private void seedObservedServerState(SeatBinding seat, VehicleState state) {
@@ -569,17 +732,39 @@ public final class VehicleInputController {
 		}
 	}
 
-	private static String pickEntrySeatId(VehicleSpec spec, boolean shiftHeld) {
+	private static String pickEntrySeatId(
+		VehicleSpec spec,
+		boolean shiftHeld,
+		Map<String, Integer> occupants,
+		int localPlayerEntityId
+	) {
+		List<String> order = seatOrderForSpec(spec);
+		String preferred = null;
 		if (spec == null || spec.seats().isEmpty()) {
-			return shiftHeld ? "rcws_mg" : "driver_main";
-		}
-		SeatRole targetRole = shiftHeld ? SeatRole.RCWS_MG : SeatRole.DRIVER_MAIN;
-		for (SeatDef s : spec.seats()) {
-			if (s.role() == targetRole) {
-				return s.id();
+			preferred = shiftHeld ? "rcws_mg" : "driver_main";
+		} else {
+			SeatRole targetRole = shiftHeld ? SeatRole.RCWS_MG : SeatRole.DRIVER_MAIN;
+			for (SeatDef s : spec.seats()) {
+				if (s.role() == targetRole) {
+					preferred = s.id();
+					break;
+				}
+			}
+			if (preferred == null) {
+				preferred = spec.seats().getFirst().id();
 			}
 		}
-		return spec.seats().getFirst().id();
+		Integer prefOcc = occupants.get(preferred);
+		if (prefOcc == null || prefOcc == localPlayerEntityId) {
+			return preferred;
+		}
+		for (String candidate : order) {
+			Integer occ = occupants.get(candidate);
+			if (occ == null || occ == localPlayerEntityId) {
+				return candidate;
+			}
+		}
+		return null;
 	}
 
 	private static List<String> seatOrderForSpec(VehicleSpec spec) {

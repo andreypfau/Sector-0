@@ -1,19 +1,30 @@
 package com.sector0.client;
 
 import com.sector0.client.hud.Sector0HudRenderer;
+import com.sector0.client.input.CameraShakeController;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.net.Sector0Network;
+import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
+import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.SeatBinding;
+import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.vfx.CorpseRagdollPool;
 import com.sector0.client.vfx.DecalTextureAtlas;
 import com.sector0.client.vfx.Sector0ParticleEmitter;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.vfx.ShellCasingPool;
+import java.util.Optional;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import org.slf4j.Logger;
@@ -25,6 +36,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final ClientWorldState WORLD_STATE = new ClientWorldState();
 	private static final VehicleAssetRegistry ASSET_REGISTRY = new VehicleAssetRegistry();
 	private static final OpticsState OPTICS_STATE = new OpticsState();
+	private static final CameraShakeController CAMERA_SHAKE = new CameraShakeController();
 	private static final VehicleInputController INPUT_CONTROLLER = new VehicleInputController(
 		WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, Sector0Network::send
 	);
@@ -38,6 +50,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL
 	);
 
+	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
+	private static float lastTrackedVelY;
+
 	public static ClientWorldState worldState() {
 		return WORLD_STATE;
 	}
@@ -48,6 +63,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static OpticsState opticsState() {
 		return OPTICS_STATE;
+	}
+
+	public static CameraShakeController cameraShake() {
+		return CAMERA_SHAKE;
 	}
 
 	public static VehicleInputController inputController() {
@@ -71,17 +90,88 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		Sector0Keybinds.register(WORLD_STATE, ASSET_REGISTRY, INPUT_CONTROLLER);
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
 		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
+		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);
+		WORLD_STATE.addClearListener(() -> {
+			lastTrackedBumpVehicleId = Integer.MIN_VALUE;
+			lastTrackedVelY = 0.0f;
+		});
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
 		WORLD_STATE.addClearListener(CORPSE_RAGDOLL_POOL::clear);
+		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
-				INPUT_CONTROLLER.setLocalPlayerEntityId(client.player.getId());
+				int entityId = client.player.getId();
+				WORLD_STATE.setLocalPlayerEntityId(entityId);
+				INPUT_CONTROLLER.setLocalPlayerEntityId(entityId);
 			}
 			if (client.level != null && !client.isPaused()) {
 				WORLD_STATE.tick(0.05f, new LevelSolidBlockQuery(client.level));
 				PARTICLE_EMITTER.tick(client.level);
 			}
 		});
+		QaBridgeServer.startIfEnabled();
 		LOGGER.info("Sector-0 Fabric client initialized");
+	}
+
+	private static void onServerMessageCameraShake(ServerMessage msg) {
+		Optional<SeatBinding> seatOpt = WORLD_STATE.localSeat();
+		double[] localPos = null;
+		int localVehicleId = Integer.MIN_VALUE;
+		if (seatOpt.isPresent()) {
+			localVehicleId = seatOpt.get().vehicleId();
+			VehicleClientEntity veh = WORLD_STATE.vehicle(localVehicleId).orElse(null);
+			if (veh != null) {
+				localPos = veh.currState().pos();
+			}
+		}
+
+		switch (msg) {
+			case ProjectileSpawn shot -> {
+				if (shot.ownerVehicleId() == localVehicleId) {
+					CAMERA_SHAKE.onOwnCannonFire(shot.caliberMm(), OPTICS_STATE.firstPersonOptics());
+				} else if (shot.caliberMm() >= 40.0f && localPos != null) {
+					CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, shot.origin()), 0.28f);
+				}
+			}
+			case ProjectileImpact impact -> {
+				if (impact.hitVehicleId().isPresent() && impact.hitVehicleId().get() == localVehicleId) {
+					CAMERA_SHAKE.onOwnVehicleHit(impact.kind());
+				} else if (localPos != null) {
+					float power = impact.kind() == ImpactKind.TERRAIN_BLAST
+						|| impact.kind() == ImpactKind.TURRET_TOSS
+						|| impact.kind() == ImpactKind.BLOWOUT ? 0.60f : 0.32f;
+					CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, impact.pos()), power);
+				}
+			}
+			case TurretDetach detach -> {
+				if (detach.vehicleId() == localVehicleId) {
+					CAMERA_SHAKE.onOwnVehicleHit(ImpactKind.TURRET_TOSS);
+				} else if (localPos != null) {
+					CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, detach.pos()), 0.90f);
+				}
+			}
+			case VehicleState st -> {
+				if (st.vehicleId() == localVehicleId) {
+					float vy = st.vel()[1];
+					if (lastTrackedBumpVehicleId == localVehicleId) {
+						float dvY = vy - lastTrackedVelY;
+						if (dvY > 2.2f) {
+							CAMERA_SHAKE.onHardBump(dvY);
+						}
+					}
+					lastTrackedBumpVehicleId = localVehicleId;
+					lastTrackedVelY = vy;
+				}
+			}
+			default -> {
+			}
+		}
+	}
+
+	private static double distance3d(double[] a, double[] b) {
+		double dx = a[0] - b[0];
+		double dy = a[1] - b[1];
+		double dz = a[2] - b[2];
+		return Math.sqrt(dx * dx + dy * dy + dz * dz);
 	}
 }

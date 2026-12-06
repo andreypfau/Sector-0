@@ -56,6 +56,12 @@ class RenderMathTest {
 
 		assertEquals(0.5f, InterpolationMath.snapshotAlpha(1000L, 1050L, 1075L), 1e-5f);
 		assertEquals(1.0f, InterpolationMath.snapshotAlpha(1000L, 1000L, 1020L), 1e-5f);
+		assertEquals(0.4f, InterpolationMath.snapshotAlphaNs(100_000_000L, 150_000_000L, 120_000_000L), 1e-5f);
+		assertEquals(1.0f, InterpolationMath.snapshotAlphaNs(100_000_000L, 100_000_000L, 120_000_000L), 1e-5f);
+		assertEquals(-170.0f, InterpolationMath.wrapDegrees(190.0f), 1e-4f);
+		assertEquals(170.0f, InterpolationMath.wrapDegrees(-190.0f), 1e-4f);
+		float damp = InterpolationMath.expSmoothingAlpha(16.0f, 0.016f);
+		assertTrue(damp > 0.15f && damp < 0.35f, "expected 16 Hz 16ms damping alpha ~0.226, got " + damp);
 	}
 
 	@Test
@@ -116,7 +122,12 @@ class RenderMathTest {
 		assertTrue(maxY > -53.0, "expected turret to launch upward before falling, maxY=" + maxY);
 		assertTrue(rotated, "expected turret to tumble while airborne");
 		assertTrue(sim.resting(), "expected turret to come to rest within 10s");
-		assertTrue(sim.y() >= -59.6 - 1e-4, "expected 0.4m clearance above y=-60 floor, got y=" + sim.y());
+		for (double[] corner : sim.worldSamplePoints()) {
+			assertTrue(
+				corner[1] >= -60.0 - 0.02,
+				"all 8 OBB corners + 2 barrel points must stay above y=-60 floor, got y=" + corner[1]
+			);
+		}
 
 		ClientWorldState world = new ClientWorldState();
 		world.apply(new VehicleSpawn(
@@ -153,6 +164,29 @@ class RenderMathTest {
 		double initialDetachedY = vehicle.detachedTurretSim().orElseThrow().y();
 		world.tick(0.05f, flatFloor);
 		assertTrue(vehicle.detachedTurretSim().orElseThrow().y() > initialDetachedY);
+	}
+
+	@Test
+	void detachedTurretCollidesAllCornersAndBarrelAgainstVerticalWallWithoutSinking() {
+		// Floor at y < 0 plus vertical stone wall at x >= 4 (y >= 0).
+		SolidBlockQuery floorAndWall = (x, y, z) -> y < 0 || x >= 4;
+		DetachedTurretSim sim = new DetachedTurretSim(
+			1.5, 2.0, 0.0,
+			8.0f, 4.0f, 0.0f,
+			0.5f, 0.8f, -0.4f,
+			0.0f, 0.0f, 0.0f
+		);
+		for (int i = 0; i < 160; i++) {
+			sim.step(0.05f, floorAndWall);
+			if (sim.resting()) {
+				break;
+			}
+		}
+		assertTrue(sim.x() < 3.5, "turret center must bounce off wall at x=4, got x=" + sim.x());
+		for (double[] pt : sim.worldSamplePoints()) {
+			assertTrue(pt[1] >= -0.05, "sample point sank below floor: y=" + pt[1]);
+			assertTrue(pt[0] <= 4.15, "sample point penetrated deep into wall at x=4: x=" + pt[0]);
+		}
 	}
 
 	@Test

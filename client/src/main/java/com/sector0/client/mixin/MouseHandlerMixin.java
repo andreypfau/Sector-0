@@ -27,7 +27,7 @@ public abstract class MouseHandlerMixin {
 		),
 		cancellable = true
 	)
-	private void sector0$interceptOpticsScrollZoom(
+	private void sector0$interceptSeatedScrollZoom(
 		long window,
 		double horizontal,
 		double vertical,
@@ -36,11 +36,13 @@ public abstract class MouseHandlerMixin {
 		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
 			return;
 		}
-		if (!Sector0ClientMod.opticsState().firstPersonOptics()) {
-			return;
-		}
 		double delta = vertical != 0.0 ? vertical : -horizontal;
-		Sector0Keybinds.accumulateScroll(delta);
+		OpticsState optics = Sector0ClientMod.opticsState();
+		if (optics.firstPersonOptics()) {
+			Sector0Keybinds.accumulateScroll(delta);
+		} else if (Double.isFinite(delta) && delta != 0.0) {
+			optics.adjustThirdPersonZoom(delta > 0.0 ? 1 : -1);
+		}
 		ci.cancel();
 	}
 

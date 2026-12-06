@@ -28,6 +28,7 @@ import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.DetachedTurretSim;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import java.util.EnumMap;
 import java.util.List;
@@ -68,8 +69,20 @@ public final class Sector0WorldRenderer {
 	private static final EnumMap<OitStage, RenderPipeline> ADDITIVE_OIT_PIPELINES = new EnumMap<>(OitStage.class);
 	private static volatile RenderPipeline additiveClassicPipeline;
 	private static volatile RenderType additiveNoDepthQuads;
+	private static volatile long currentFrameTimeNs;
 	private static BooleanSupplier flirActiveSupplier = () -> false;
 	private static Sector0VfxRenderer vfxRenderer;
+
+	public static long updateFrameTimeNs() {
+		long now = System.nanoTime();
+		currentFrameTimeNs = now;
+		return now;
+	}
+
+	public static long frameTimeNs() {
+		long t = currentFrameTimeNs;
+		return t != 0L ? t : System.nanoTime();
+	}
 
 	public static final class LevelSolidBlockQuery implements SolidBlockQuery {
 		private final ClientLevel level;
@@ -125,12 +138,36 @@ public final class Sector0WorldRenderer {
 
 	public static InterpolatedVehiclePose interpolatePose(
 		VehicleClientEntity entity,
+		VehicleAssets va
+	) {
+		return interpolatePoseNs(entity, va, frameTimeNs());
+	}
+
+	public static InterpolatedVehiclePose interpolatePose(
+		VehicleClientEntity entity,
 		VehicleAssets va,
 		long nowMs
 	) {
-		VehicleState prev = entity.prevState();
-		VehicleState curr = entity.currState();
-		float alpha = InterpolationMath.snapshotAlpha(entity.prevStateTimeMs(), entity.currStateTimeMs(), nowMs);
+		long frameNs = currentFrameTimeNs != 0L ? currentFrameTimeNs : nowMs * 1_000_000L;
+		return interpolatePoseNs(entity, va, frameNs);
+	}
+
+	public static InterpolatedVehiclePose interpolatePoseNs(
+		VehicleClientEntity entity,
+		VehicleAssets va,
+		long frameTimeNs
+	) {
+		return interpolateBracket(entity, va, entity.sampleAtFrameNs(frameTimeNs));
+	}
+
+	private static InterpolatedVehiclePose interpolateBracket(
+		VehicleClientEntity entity,
+		VehicleAssets va,
+		SnapshotBracket bracket
+	) {
+		VehicleState prev = bracket.prev();
+		VehicleState curr = bracket.next();
+		float alpha = bracket.alpha();
 
 		double vx = InterpolationMath.lerp(prev.pos()[0], curr.pos()[0], alpha);
 		double vy = InterpolationMath.lerp(prev.pos()[1], curr.pos()[1], alpha);
@@ -185,7 +222,7 @@ public final class Sector0WorldRenderer {
 		List<ActiveProjectile> projectiles = worldState.projectiles();
 		Vec3 cam = ctx.levelState().cameraRenderState.pos;
 		float partialTick = Math.clamp(ctx.levelState().worldPartialTicks, 0.0f, 1.0f);
-		long nowMs = System.currentTimeMillis();
+		long frameNs = frameTimeNs();
 		boolean flirActive = flirActiveSupplier.getAsBoolean();
 		ClientLevel level = Minecraft.getInstance().level;
 
@@ -203,10 +240,11 @@ public final class Sector0WorldRenderer {
 
 		for (VehicleClientEntity entity : vehicles) {
 			VehicleAssets va = assets.get(entity.specId());
-			VehicleState prev = entity.prevState();
-			VehicleState curr = entity.currState();
-			float alpha = InterpolationMath.snapshotAlpha(entity.prevStateTimeMs(), entity.currStateTimeMs(), nowMs);
-			InterpolatedVehiclePose interp = interpolatePose(entity, va, nowMs);
+			SnapshotBracket bracket = entity.sampleAtFrameNs(frameNs);
+			VehicleState prev = bracket.prev();
+			VehicleState curr = bracket.next();
+			float alpha = bracket.alpha();
+			InterpolatedVehiclePose interp = interpolateBracket(entity, va, bracket);
 			double vx = interp.x();
 			double vy = interp.y();
 			double vz = interp.z();

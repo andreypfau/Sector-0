@@ -24,6 +24,7 @@ import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
+import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -108,6 +109,10 @@ public final class Sector0HudRenderer {
 		if (screenW <= 0 || screenH <= 0) {
 			return;
 		}
+		boolean qaActive = QaBridgeServer.isActive();
+		if (qaActive) {
+			QaBridgeServer.telemetry().beginHudFrame(screenW, screenH);
+		}
 
 		Font font = client.font;
 		SeatBinding seat = worldState.localSeat().orElse(null);
@@ -124,6 +129,9 @@ public final class Sector0HudRenderer {
 		worldState.localMedical(player.getId()).ifPresent(med ->
 			renderMedicalHud(gfx, font, med, screenW, screenH)
 		);
+		if (qaActive) {
+			QaBridgeServer.telemetry().endHudFrame();
+		}
 	}
 
 	private static void renderVehicleOverlay(
@@ -307,6 +315,7 @@ public final class Sector0HudRenderer {
 		int headerW = font.width(header) + 8;
 		gfx.fill(cx - headerW / 2, 26, cx + headerW / 2, 37, 0x8808100C);
 		gfx.centeredText(font, header, cx, 28, frameColor);
+		recordQaHudRect("optics_header", cx - headerW / 2, 26, headerW, 11);
 	}
 
 	private static void renderDualReticle(
@@ -436,6 +445,7 @@ public final class Sector0HudRenderer {
 		int boxW = font.width(hdg) + 4;
 		gfx.fill(cx - boxW / 2, y0 + h - 1, cx + boxW / 2, y0 + h + 9, 0xC0101418);
 		gfx.centeredText(font, hdg, cx, y0 + h, TEXT_BRIGHT);
+		recordQaHudRect("compass", x0, y0, barW, h + 9);
 	}
 
 	private static void renderHullAndMobility(
@@ -450,6 +460,7 @@ public final class Sector0HudRenderer {
 		int h = 84;
 		gfx.fill(x0, y0, x0 + w, y0 + h, BG_DARK);
 		gfx.outline(x0, y0, w, h, BORDER_MUTED);
+		recordQaHudRect("hull_mobility", x0, y0, w, h);
 
 		Map<String, ModuleStatusEntry> modMap = indexModules(curr.moduleHealth());
 		int flags = curr.flags();
@@ -535,6 +546,7 @@ public final class Sector0HudRenderer {
 		int y0 = screenH - 90;
 		gfx.fill(x0, y0, x0 + w, y0 + h, BG_DARK);
 		gfx.outline(x0, y0, w, h, BORDER_MUTED);
+		recordQaHudRect("weapons_systems", x0, y0, w, h);
 
 		int tx = x0 + 5;
 		String seatLabel = formatSeatLabel(seatDef);
@@ -644,6 +656,7 @@ public final class Sector0HudRenderer {
 
 		gfx.fill(x0, y0, x0 + w, y0 + totalH, withAlpha(0xC80B1014, alpha));
 		gfx.outline(x0, y0, w, totalH, withAlpha(0xFF465864, alpha));
+		recordQaHudRect("xray_hitcam", x0, y0, w, totalH);
 
 		String hdr = proj.shellId().toUpperCase(Locale.ROOT);
 		gfx.text(font, hdr, x0 + 4, y0 + 2, withAlpha(TEXT_BRIGHT, alpha));
@@ -737,6 +750,7 @@ public final class Sector0HudRenderer {
 		int h = 84;
 		gfx.fill(x0, y0, x0 + w, y0 + h, BG_DARK);
 		gfx.outline(x0, y0, w, h, downed || dead ? COLOR_ALERT : BORDER_MUTED);
+		recordQaHudRect("medical", x0, y0, w, h);
 
 		drawZoneBox(gfx, zones.get(BodyZone.HEAD), x0 + 22, y0 + 7, 10, 10);
 		drawZoneBox(gfx, zones.get(BodyZone.THORAX), x0 + 19, y0 + 19, 16, 15);
@@ -1064,6 +1078,12 @@ public final class Sector0HudRenderer {
 			case 315 -> "NW";
 			default -> Integer.toString(deg);
 		};
+	}
+
+	private static void recordQaHudRect(String name, int x, int y, int w, int h) {
+		if (QaBridgeServer.isActive()) {
+			QaBridgeServer.telemetry().recordHudRect(name, x, y, w, h);
+		}
 	}
 
 	private static int withAlpha(int argb, float alphaScale) {
