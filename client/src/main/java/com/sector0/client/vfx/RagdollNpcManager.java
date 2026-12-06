@@ -3,6 +3,7 @@ package com.sector0.client.vfx;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.RagdollNpcClientState;
@@ -378,6 +379,7 @@ public final class RagdollNpcManager {
 		private double tornVelX, tornVelY, tornVelZ;
 		private float ageS;
 		private float deadAgeS;
+		private boolean restingBloodPoolSpawned;
 
 		TrackedNpc(RagdollNpcEntry initial) {
 			this.npcId = initial.npcId();
@@ -525,6 +527,7 @@ public final class RagdollNpcManager {
 		if (npc.isLiving()) {
 			npc.deadAgeS = 0.0f;
 			npc.crushBlend = 0.0f;
+			npc.restingBloodPoolSpawned = false;
 		} else {
 			npc.deadAgeS += dt;
 		}
@@ -564,6 +567,22 @@ public final class RagdollNpcManager {
 			case GETTING_UP -> solveGettingUpPose(npc, entry, groundY);
 			case DEAD_CRUSHED -> solveCrushedPose(npc, entry, groundY, dt);
 			case DEAD_TORN_OPEN -> solveTornOpenPose(npc, entry, groundY, dt, world);
+		}
+
+		// Spawn a growing crimson pool directly under a knocked-back blown-open corpse once it comes to rest.
+		if (posture == NpcPosture.DEAD_TORN_OPEN && !npc.restingBloodPoolSpawned && vfxPool != null) {
+			float[] vel = entry.vel();
+			double horizSpd = Math.hypot(finiteOrZero(vel[0]), finiteOrZero(vel[2]));
+			double smoothLag = Math.hypot(tx - npc.smoothX, tz - npc.smoothZ);
+			if ((horizSpd < 0.35 && smoothLag < 0.25 && npc.deadAgeS >= 0.35f) || npc.deadAgeS >= 1.25f) {
+				LimbPose torso = npc.limbs[SoldierLimb.TORSO.index];
+				double restGy = sampleGroundY(world, torso.x, torso.y, torso.z, groundY);
+				vfxPool.spawnBloodPool(
+					torso.x, restGy + BLOOD_GROUND_EPS + 0.002, torso.z,
+					npc.smoothYaw, 0.45f, 1.45f, 2.4f, 0.94f
+				);
+				npc.restingBloodPoolSpawned = true;
+			}
 		}
 
 		applyDestroyedLimbVisibility(npc, entry.destroyedZonesMask());
@@ -1049,16 +1068,39 @@ public final class RagdollNpcManager {
 		double cz = npc.smoothZ;
 		double bloodY = groundY + BLOOD_GROUND_EPS;
 
-		float[] imp = entry.impulse();
-		float dirX = finiteOrZero(imp[0]);
-		float dirZ = finiteOrZero(imp[2]);
-		float dirLen = (float) Math.hypot(dirX, dirZ);
-		if (dirLen < 0.1f) {
-			dirX = (float) Math.sin(npc.smoothYaw);
-			dirZ = (float) Math.cos(npc.smoothYaw);
-		} else {
-			dirX /= dirLen;
-			dirZ /= dirLen;
+		// Derive track travel axis from the crushing vehicle (entry.impulse is the sideways head-pop vector).
+		VehicleClientEntity nearestVeh = findNearestVehicle(cx, cz, vehicles, 6.5);
+		float dirX = 0.0f;
+		float dirZ = 0.0f;
+		if (nearestVeh != null) {
+			VehicleState vs = nearestVeh.currState();
+			float[] vv = vs.vel();
+			float vLen = (float) Math.hypot(finiteOrZero(vv[0]), finiteOrZero(vv[2]));
+			if (vLen >= 0.15f) {
+				dirX = finiteOrZero(vv[0]) / vLen;
+				dirZ = finiteOrZero(vv[2]) / vLen;
+			} else {
+				Vector3f fwd = InterpolationMath.chassisRotationYXZ(vs.yawRad(), vs.pitchRad(), vs.rollRad())
+					.transform(new Vector3f(0.0f, 0.0f, -1.0f));
+				float fLen = (float) Math.hypot(fwd.x, fwd.z);
+				if (fLen >= 1e-4f) {
+					dirX = fwd.x / fLen;
+					dirZ = fwd.z / fLen;
+				}
+			}
+		}
+		if (Math.hypot(dirX, dirZ) < 0.1f) {
+			float[] imp = entry.impulse();
+			dirX = finiteOrZero(imp[0]);
+			dirZ = finiteOrZero(imp[2]);
+			float dirLen = (float) Math.hypot(dirX, dirZ);
+			if (dirLen < 0.1f) {
+				dirX = (float) Math.sin(npc.smoothYaw);
+				dirZ = (float) Math.cos(npc.smoothYaw);
+			} else {
+				dirX /= dirLen;
+				dirZ /= dirLen;
+			}
 		}
 		float sideX = -dirZ;
 		float sideZ = dirX;
@@ -1068,10 +1110,10 @@ public final class RagdollNpcManager {
 		if (vfxPool != null) {
 			vfxPool.spawnBloodPool(cx, bloodY, cz, crushYaw, 0.35f, 1.45f, 2.5f, 0.92f);
 
-			// Notify nearest rolling tank so its tracks leave bloody tread prints for ~6.5 m!
-			VehicleClientEntity nearestVeh = findNearestVehicle(cx, cz, vehicles, 6.5);
+			// Arm bloody tread prints strictly on the crushing track side, starting at the crush site.
 			if (nearestVeh != null) {
-				vfxPool.markVehicleTracksBloody(nearestVeh.vehicleId(), 6.5f);
+				boolean rightTrack = isPointOnVehicleRightTrack(nearestVeh, cx, cz);
+				vfxPool.markVehicleTrackSideBloody(nearestVeh.vehicleId(), rightTrack, cx, cz, 7.5f);
 			}
 			// Stamp immediate crimson tread smears across the crush spot.
 			for (int k = 0; k < 2; k++) {
@@ -1142,6 +1184,7 @@ public final class RagdollNpcManager {
 		MuzzleBlastPool vfxPool
 	) {
 		npc.tornTumbleAgeS = 0.0f;
+		npc.restingBloodPoolSpawned = false;
 		double cx = npc.smoothX;
 		double cy = Math.max(groundY + 0.95, npc.limbs[SoldierLimb.TORSO.index].y);
 		double cz = npc.smoothZ;
@@ -1706,6 +1749,17 @@ public final class RagdollNpcManager {
 			}
 		}
 		return best;
+	}
+
+	/**
+	 * Classifies a world XZ point against a vehicle's right-handed hull-local X axis ({@code -X} left track, {@code +X} right track).
+	 */
+	static boolean isPointOnVehicleRightTrack(VehicleClientEntity veh, double wx, double wz) {
+		VehicleState vs = veh.currState();
+		double[] vp = vs.pos();
+		Quaternionf invChassis = InterpolationMath.chassisRotationYXZ(vs.yawRad(), vs.pitchRad(), vs.rollRad()).invert();
+		Vector3f local = invChassis.transform(new Vector3f((float) (wx - vp[0]), 0.0f, (float) (wz - vp[2])));
+		return local.x >= 0.0f;
 	}
 
 	private static double sampleGroundY(SolidBlockQuery world, double x, double y, double z, double fallbackY) {

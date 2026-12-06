@@ -585,13 +585,14 @@ final class VfxPoolsTest {
 		assertTrue(headHeightEnd >= 1.60 && headHeightEnd <= 1.75,
 			"expected upright head center ~1.67m at animProgress=1.0, got " + headHeightEnd);
 
-		// 4) DEAD_CRUSHED + BIT_HEAD: hides head, squashes body <= 0.30 m above ground, emits gibs + growing blood pool + bloody tracks!
+		// 4) DEAD_CRUSHED + BIT_HEAD: hides head, squashes body <= 0.30 m above ground, emits gibs + growing blood pool
+		//    and stains ONLY the crushing right track starting once its mid-wheel crosses the crush spot (never 3 m behind!).
 		world.apply(new VehicleSpawn(
 			7, "m1a2_sepv3_abrams", new double[] {10.0, -60.0, 0.0},
 			0f, 0f, 0f, 0f, 0f, 0f, 0f
 		), 4000L);
 		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
-			2, new double[] {10.0, -60.0, 0.0}, new float[3],
+			2, new double[] {11.37, -60.0, -3.1}, new float[3],
 			0.0f, NpcPosture.DEAD_CRUSHED, 0.0f, 1.0f, RagdollNpcManager.BIT_HEAD,
 			new float[] {0.0f, 0.0f, -4.0f}, 1
 		))), 4000L);
@@ -602,7 +603,29 @@ final class VfxPoolsTest {
 		assertFalse(crushed.limb(SoldierLimb.HEAD).visible(), "crushed NPC with BIT_HEAD must hide head");
 		assertTrue(crushed.gibs().size() >= 16, "head crush must burst >= 16 gibs, got " + crushed.gibs().size());
 		assertFalse(vfx.bloodDecals().isEmpty(), "crush must stamp growing blood pool + arterial spray");
-		assertTrue(vfx.consumeBloodyTrackRatio(7, 0.5f) > 0.8f, "nearby tank must acquire bloody tracks after crush");
+		assertEquals(0.0f, vfx.consumeBloodyTrackRatio(7, false, 8.63, -3.1, 0.5f), 1e-4f,
+			"non-crushing left track must remain completely clean");
+		assertEquals(0.0f, vfx.consumeBloodyTrackRatio(7, true, 11.37, 0.0, 0.5f), 1e-4f,
+			"crushing right track must NOT stain 3.1 m behind the crush site before wheel crosses corpse");
+		assertTrue(vfx.consumeBloodyTrackRatio(7, true, 11.37, -3.1, 0.5f) > 0.8f,
+			"crushing right track must stain strongly once mid-wheel reaches the crush site");
+		assertTrue(vfx.consumeBloodyTrackRatio(7, true, 11.37, -5.5, 4.0f) > 0.4f,
+			"bloody trail should remain active while driving forward from crush site");
+		float fadingTrail = vfx.consumeBloodyTrackRatio(7, true, 11.37, -9.5, 4.0f);
+		assertTrue(fadingTrail > 0.25f && fadingTrail < 0.75f,
+			"bloody trail should fade gradually across ~7.5 m, got " + fadingTrail);
+		assertEquals(0.0f, vfx.consumeBloodyTrackRatio(7, true, 11.37, -12.0, 0.5f), 1e-4f,
+			"bloody trail should clear cleanly once 7.5 m is exhausted");
+		// Verify rotated vehicle (+90 deg CCW yaw: forward = -X, right = -Z) classifies right vs left track accurately.
+		world.apply(new VehicleSpawn(
+			8, "m1a2_sepv3_abrams", new double[] {0.0, -60.0, 0.0},
+			(float) (Math.PI * 0.5), 0f, 0f, 0f, 0f, 0f, 0f
+		), 4100L);
+		var rotVeh = world.vehicle(8).orElseThrow();
+		assertTrue(RagdollNpcManager.isPointOnVehicleRightTrack(rotVeh, -2.0, -1.37),
+			"at +90 deg yaw, -Z offset is right track");
+		assertFalse(RagdollNpcManager.isPointOnVehicleRightTrack(rotVeh, -2.0, +1.37),
+			"at +90 deg yaw, +Z offset is left track");
 		for (SoldierLimb limb : SoldierLimb.values()) {
 			if (crushed.limb(limb).visible()) {
 				double h = crushed.limb(limb).y() - (-60.0);
@@ -641,12 +664,24 @@ final class VfxPoolsTest {
 		int initialDecals = tornVfx.bloodDecals().size();
 		assertTrue(initialDecals >= 6, "shell blowout must spawn central blood pool + exit spray splatters");
 
-		// Step detached limbs & gibs until they impact ground and stamp additional blood drag trails.
+		// Step knocked-back blown-open corpse to rest 6 m away and verify both limb trails AND a resting blood pool under torso!
 		for (int i = 0; i < 40; i++) {
+			if (i == 8) {
+				world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+					3, new double[] {20.0, -60.0, -6.0}, new float[3],
+					0.0f, NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f, tornMask,
+					new float[] {0.5f, 3.0f, -8.0f}, 1
+				))), 5400L);
+			}
 			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, tornVfx);
 		}
 		assertTrue(tornVfx.bloodDecals().size() > initialDecals,
 			"bouncing severed limbs & landing gibs must stamp additional blood drag splatters");
+		boolean hasRestingTorsoPool = tornVfx.bloodDecals().stream().anyMatch(bd ->
+			Math.hypot(bd.x() - 20.0, bd.z() - (-6.0)) < 0.35 && bd.maxRadiusX() >= 1.3f
+		);
+		assertTrue(hasRestingTorsoPool,
+			"settled knocked-back blown-open corpse must spawn a growing resting blood pool directly under its torso");
 
 		// Verify collectRenderBoxes emits finite geometry for all active NPCs without crashing.
 		List<RenderBox> boxes = new ArrayList<>();

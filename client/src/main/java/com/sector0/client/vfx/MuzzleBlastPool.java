@@ -547,6 +547,20 @@ public final class MuzzleBlastPool {
 		}
 	}
 
+	private static final class BloodyTrackState {
+		final double crushX;
+		final double crushZ;
+		float remainM;
+		boolean armed;
+
+		BloodyTrackState(double crushX, double crushZ, float remainM, boolean armed) {
+			this.crushX = crushX;
+			this.crushZ = crushZ;
+			this.remainM = remainM;
+			this.armed = armed;
+		}
+	}
+
 	private final ArrayDeque<MuzzleFlash> muzzleFlashes = new ArrayDeque<>(MAX_MUZZLE_FLASHES);
 	private final ArrayDeque<ShockwaveRing> shockwaveRings = new ArrayDeque<>(MAX_SHOCKWAVES);
 	private final ArrayDeque<SparkStreak> sparkStreaks = new ArrayDeque<>(MAX_SPARKS);
@@ -554,7 +568,7 @@ public final class MuzzleBlastPool {
 	private final ArrayDeque<InstantTracer> instantTracers = new ArrayDeque<>(MAX_INSTANT_TRACERS);
 	private final ArrayDeque<TrackMark> trackMarks = new ArrayDeque<>(MAX_TRACK_MARKS);
 	private final ArrayDeque<BloodDecal> bloodDecals = new ArrayDeque<>(MAX_BLOOD_DECALS);
-	private final Map<Integer, Float> bloodyTrackRemainByVehicle = new LinkedHashMap<>();
+	private final Map<Long, BloodyTrackState> bloodyTrackByKey = new LinkedHashMap<>();
 	private final ArrayDeque<CustomBillboard> customBillboards = new ArrayDeque<>(MAX_BILLBOARDS);
 	private final ArrayDeque<DirtClod> dirtClods = new ArrayDeque<>(MAX_DIRT_CLODS);
 	private final Map<Integer, TrackedShot> recentShotOrigins = new LinkedHashMap<>();
@@ -829,26 +843,94 @@ public final class MuzzleBlastPool {
 		if (!Float.isFinite(trailDistanceM) || trailDistanceM <= 0.0f) {
 			return;
 		}
-		float existing = bloodyTrackRemainByVehicle.getOrDefault(vehicleId, 0.0f);
-		bloodyTrackRemainByVehicle.put(vehicleId, Math.max(existing, Math.clamp(trailDistanceM, 0.5f, 12.0f)));
+		float dist = Math.clamp(trailDistanceM, 0.5f, 12.0f);
+		putBloodyTrackState(vehicleId, false, Double.NaN, Double.NaN, dist, true);
+		putBloodyTrackState(vehicleId, true, Double.NaN, Double.NaN, dist, true);
 	}
 
 	/**
-	 * Consumes distance traveled by one vehicle track side and returns blood tint blend ratio in {@code [0, 1]}.
+	 * Arms bloody track staining strictly for the crushing track side, activating once that track's
+	 * stamp wheel reaches the crush site so prints never appear meters behind the corpse.
 	 */
+	public void markVehicleTrackSideBloody(
+		int vehicleId,
+		boolean rightTrack,
+		double crushX,
+		double crushZ,
+		float trailDistanceM
+	) {
+		if (!Float.isFinite(trailDistanceM) || trailDistanceM <= 0.0f
+			|| !Double.isFinite(crushX) || !Double.isFinite(crushZ)) {
+			return;
+		}
+		float dist = Math.clamp(trailDistanceM, 0.5f, 12.0f);
+		putBloodyTrackState(vehicleId, rightTrack, crushX, crushZ, dist, false);
+	}
+
+	private void putBloodyTrackState(
+		int vehicleId,
+		boolean rightTrack,
+		double crushX,
+		double crushZ,
+		float dist,
+		boolean armed
+	) {
+		long key = trackSideKey(vehicleId, rightTrack);
+		BloodyTrackState existing = bloodyTrackByKey.get(key);
+		if (existing != null && existing.armed) {
+			existing.remainM = Math.max(existing.remainM, dist);
+		} else {
+			bloodyTrackByKey.put(key, new BloodyTrackState(crushX, crushZ, dist, armed));
+		}
+	}
+
 	public float consumeBloodyTrackRatio(int vehicleId, float rolledDistM) {
-		Float rem = bloodyTrackRemainByVehicle.get(vehicleId);
-		if (rem == null || rem <= 0.0f) {
+		return consumeBloodyTrackRatio(vehicleId, false, Double.NaN, Double.NaN, rolledDistM);
+	}
+
+	/**
+	 * Consumes distance traveled by one specific vehicle track side and returns blood tint blend ratio in {@code [0, 1]}.
+	 */
+	public float consumeBloodyTrackRatio(
+		int vehicleId,
+		boolean rightTrack,
+		double stampX,
+		double stampZ,
+		float rolledDistM
+	) {
+		long key = trackSideKey(vehicleId, rightTrack);
+		BloodyTrackState st = bloodyTrackByKey.get(key);
+		if (st == null || st.remainM <= 0.0f) {
 			return 0.0f;
 		}
-		float ratio = Math.clamp(rem / 6.0f, 0.0f, 1.0f);
-		float next = rem - Math.max(0.0f, finiteOrZero(rolledDistM)) * 0.5f;
+		if (!st.armed) {
+			if (Double.isFinite(stampX) && Double.isFinite(stampZ)
+				&& Double.isFinite(st.crushX) && Double.isFinite(st.crushZ)) {
+				double dx = stampX - st.crushX;
+				double dz = stampZ - st.crushZ;
+				double distSq = dx * dx + dz * dz;
+				if (distSq > 7.0 * 7.0) {
+					bloodyTrackByKey.remove(key);
+					return 0.0f;
+				}
+				if (distSq > 1.55 * 1.55) {
+					return 0.0f;
+				}
+			}
+			st.armed = true;
+		}
+		float ratio = Math.clamp(st.remainM / 6.0f, 0.0f, 1.0f);
+		float next = st.remainM - Math.max(0.0f, finiteOrZero(rolledDistM));
 		if (next <= 0.05f) {
-			bloodyTrackRemainByVehicle.remove(vehicleId);
+			bloodyTrackByKey.remove(key);
 		} else {
-			bloodyTrackRemainByVehicle.put(vehicleId, next);
+			st.remainM = next;
 		}
 		return ratio;
+	}
+
+	private static long trackSideKey(int vehicleId, boolean rightTrack) {
+		return (((long) vehicleId) << 1) | (rightTrack ? 1L : 0L);
 	}
 
 	public void spawnBillboard(
@@ -1129,7 +1211,7 @@ public final class MuzzleBlastPool {
 		instantTracers.clear();
 		trackMarks.clear();
 		bloodDecals.clear();
-		bloodyTrackRemainByVehicle.clear();
+		bloodyTrackByKey.clear();
 		customBillboards.clear();
 		dirtClods.clear();
 		recentShotOrigins.clear();

@@ -607,7 +607,7 @@ public final class Sector0ParticleEmitter {
 			trackStampSeq++;
 			int treadRgb = sample.profile().treadRgb();
 			float treadAlpha = sample.profile().treadAlpha();
-			float bloodRatio = muzzleBlastPool.consumeBloodyTrackRatio(vehicleId, (float) dist);
+			float bloodRatio = muzzleBlastPool.consumeBloodyTrackRatio(vehicleId, rightSide, sx, sz, (float) dist);
 			if (bloodRatio > 0.01f) {
 				treadRgb = lerpRgb(treadRgb, 0x72070C, bloodRatio);
 				treadAlpha = Math.max(treadAlpha, treadAlpha * (1.0f - bloodRatio) + 0.86f * bloodRatio);
