@@ -34,6 +34,7 @@ import com.sector0.client.state.ClientWorldState;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.Test;
 
 class VehicleInputAndOpticsTest {
@@ -992,6 +993,76 @@ class VehicleInputAndOpticsTest {
 		assertTrue(vf.hunterKiller());
 		assertTrue(vf.commanderSlew());
 		assertTrue(vf.irSpotlight());
+	}
+
+	@Test
+	void thirdPersonAimResolutionProjectsFarSmoothlyWithoutParallaxJitter() {
+		Vec3 turretPivot = new Vec3(0.0, 66.25, 0.0);
+		Vec3 orbitPivot = new Vec3(0.0, 67.5, 0.0);
+		Vec3 movedServerPivot = new Vec3(0.0, 66.25, -1.0); // tank drove 1.0 m forward between client/server ticks
+
+		// 1) Looking steeply down at flat ground (y=64) across 10, 15, 45, 88 deg:
+		//    target must project far (~2000 m) so driving forward 1.0 m shifts server azimuth & elevation by < 0.05 deg.
+		double[] downPitchesDeg = {10.0, 15.0, 45.0, 88.0};
+		for (double downDeg : downPitchesDeg) {
+			double rad = Math.toRadians(downDeg);
+			Vec3 cleanDir = new Vec3(0.0, -Math.sin(rad), -Math.cos(rad)).normalize();
+			double tGround = (orbitPivot.y - 64.0) / Math.sin(rad);
+			Vec3 groundHit = orbitPivot.add(cleanDir.scale(tGround));
+
+			Vec3 aimWorld = Sector0Keybinds.resolveThirdPersonAimWorld(turretPivot, cleanDir, groundHit);
+			Vec3 fromClient = aimWorld.subtract(turretPivot);
+			Vec3 fromServer = aimWorld.subtract(movedServerPivot);
+
+			assertTrue(
+				fromClient.length() > VehicleInputController.MAX_AIM_DISTANCE_M - 1.0,
+				"3rd-person aim must project far (~2000 m) at downDeg=" + downDeg + ", dist=" + fromClient.length()
+			);
+			double azClient = Math.toDegrees(Math.atan2(-fromClient.x, -fromClient.z));
+			double azServer = Math.toDegrees(Math.atan2(-fromServer.x, -fromServer.z));
+			double elClient = Math.toDegrees(Math.atan2(fromClient.y, Math.hypot(fromClient.x, fromClient.z)));
+			double elServer = Math.toDegrees(Math.atan2(fromServer.y, Math.hypot(fromServer.x, fromServer.z)));
+			assertTrue(
+				Math.abs(azServer - azClient) < 0.05,
+				"azimuth shifted by " + Math.abs(azServer - azClient) + " deg on 1 m drive at downDeg=" + downDeg
+			);
+			assertTrue(
+				Math.abs(elServer - elClient) < 0.05,
+				"elevation shifted by " + Math.abs(elServer - elClient) + " deg on 1 m drive at downDeg=" + downDeg
+			);
+		}
+
+		// 2) Smooth continuity across ground hits from 2 m to 33 m (uniform 0.5 deg pitch sweep across 6..18 m / old 12 m cliff).
+		double prevPitchDeg = Double.NaN;
+		for (double downDeg = 60.0; downDeg >= 6.0; downDeg -= 0.5) {
+			double rad = Math.toRadians(downDeg);
+			Vec3 cleanDir = new Vec3(0.0, -Math.sin(rad), -Math.cos(rad)).normalize();
+			double tGround = (orbitPivot.y - 64.0) / Math.sin(rad);
+			Vec3 groundHit = orbitPivot.add(cleanDir.scale(tGround));
+			Vec3 aimWorld = Sector0Keybinds.resolveThirdPersonAimWorld(turretPivot, cleanDir, groundHit);
+			Vec3 fromTurret = aimWorld.subtract(turretPivot);
+			double pitchDeg = Math.toDegrees(Math.atan2(fromTurret.y, Math.hypot(fromTurret.x, fromTurret.z)));
+			double yawDeg = Math.toDegrees(Math.atan2(-fromTurret.x, -fromTurret.z));
+			assertEquals(0.0, yawDeg, 1e-3, "yaw must stay centered at downDeg=" + downDeg);
+			if (Double.isFinite(prevPitchDeg)) {
+				double jumpDeg = Math.abs(pitchDeg - prevPitchDeg);
+				assertTrue(
+					jumpDeg < 1.0,
+					"discontinuity in 3rd-person aim pitch at downDeg=" + downDeg + ": prev=" + prevPitchDeg + " cur=" + pitchDeg + " jump=" + jumpDeg
+				);
+			}
+			prevPitchDeg = pitchDeg;
+		}
+
+		// 3) Exact target convergence for hits at >= 18 m while still projecting far.
+		Vec3 distantTarget = new Vec3(12.0, 65.5, -35.0);
+		Vec3 lookDir = distantTarget.subtract(orbitPivot).normalize();
+		Vec3 convergedAim = Sector0Keybinds.resolveThirdPersonAimWorld(turretPivot, lookDir, distantTarget);
+		Vec3 expectedDir = distantTarget.subtract(turretPivot).normalize();
+		Vec3 actualDir = convergedAim.subtract(turretPivot).normalize();
+		double angleErrDeg = Math.toDegrees(Math.acos(Math.clamp(expectedDir.dot(actualDir), -1.0, 1.0)));
+		assertTrue(angleErrDeg < 0.01, "target >= 18 m must converge exact direction, err=" + angleErrDeg);
+		assertEquals(VehicleInputController.MAX_AIM_DISTANCE_M, convergedAim.subtract(turretPivot).length(), 0.5);
 	}
 
 	private static void assertOpticsAndSeatCleared(ClientWorldState world, OpticsState optics, OpticDef optic) {

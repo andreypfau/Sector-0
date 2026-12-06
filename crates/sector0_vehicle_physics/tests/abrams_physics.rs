@@ -2090,3 +2090,73 @@ fn detached_turret_collides_with_hull_obb_and_is_shoved_by_live_tank() {
         veh_vel.z
     );
 }
+
+#[test]
+fn rear_engine_deck_clamp_ramps_smoothly_without_single_tick_snap() {
+    let spec = load_abrams();
+    let def = &spec.turret;
+    let min_deck_rad = def.engine_deck_min_pitch_deg.to_radians();
+    let half_arc_rad = def.engine_deck_arc_half_deg.to_radians();
+
+    for sign in [1.0_f32, -1.0_f32] {
+        // Start well outside the rear deck (yaw = +-100 deg) fully depressed at -10 deg.
+        let mut turret = TurretState {
+            yaw_rad: sign * 100.0_f32.to_radians(),
+            pitch_rad: def.min_pitch_deg.to_radians(),
+            ..Default::default()
+        };
+        // Aim straight rear (+Z) and steeply downward (-12 deg) so turret slews at full 40 deg/s
+        // across the +-135 deg engine-deck boundary.
+        let aim_rear_down = DVec3::new(
+            f64::from(-sign) * 1.0,
+            -200.0 * 12.0_f64.to_radians().tan(),
+            200.0,
+        );
+        let mut prev_pitch_deg = turret.pitch_rad.to_degrees();
+        let mut max_single_tick_jump_deg = 0.0_f32;
+        let mut checked_inside_deck = false;
+
+        for tick in 0..55 {
+            step_turret(
+                &mut turret,
+                Quat::IDENTITY,
+                DVec3::ZERO,
+                aim_rear_down,
+                def,
+                0.05,
+                true,
+                1.0,
+            );
+            let cur_pitch_deg = turret.pitch_rad.to_degrees();
+            let jump_deg = (cur_pitch_deg - prev_pitch_deg).abs();
+            max_single_tick_jump_deg = max_single_tick_jump_deg.max(jump_deg);
+            prev_pitch_deg = cur_pitch_deg;
+
+            let rear_dist =
+                (turret.yaw_rad - std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI);
+            let rear_dist = if rear_dist > std::f32::consts::PI {
+                2.0 * std::f32::consts::PI - rear_dist
+            } else {
+                rear_dist
+            };
+            if rear_dist <= half_arc_rad {
+                checked_inside_deck = true;
+                assert!(
+                    turret.pitch_rad >= min_deck_rad - 1e-4,
+                    "sign={sign} tick={tick}: barrel inside rear deck (rear_dist={:.2} deg) must never clip below +2 deg, got {:.3} deg",
+                    rear_dist.to_degrees(),
+                    cur_pitch_deg
+                );
+            }
+        }
+
+        assert!(
+            checked_inside_deck,
+            "turret should have entered the rear deck arc"
+        );
+        assert!(
+            max_single_tick_jump_deg < 2.0,
+            "sign={sign}: slewing depressed barrel across +-135 deg rear deck must ramp smoothly without >2 deg single-tick snap, max jump={max_single_tick_jump_deg:.2} deg"
+        );
+    }
+}

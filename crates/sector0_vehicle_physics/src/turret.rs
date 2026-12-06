@@ -140,6 +140,7 @@ pub fn compute_ballistic_elevation_rad(
 
 const YAW_DEADBAND_RAD: f32 = 0.0001;
 const YAW_SMOOTH_ZONE_RAD: f32 = 0.025;
+const ENGINE_DECK_RAMP_DEG: f32 = 20.0;
 
 #[allow(clippy::too_many_arguments)]
 fn step_gimbal(
@@ -209,11 +210,21 @@ fn step_gimbal(
 
     let base_min = min_pitch_deg.to_radians();
     let base_max = max_pitch_deg.to_radians().max(base_min);
+    let ramp_rad = ENGINE_DECK_RAMP_DEG.to_radians();
     let eff_min = match deck_clamp {
         Some((deck_min, half_arc)) => {
-            let rear_dist = wrap_angle_pi(new_yaw - PI).abs();
-            if rear_dist <= half_arc {
-                base_min.max(deck_min).min(base_max)
+            let deck_lim = base_min.max(deck_min).min(base_max);
+            if half_arc > 0.0 && deck_lim > base_min {
+                let rear_dist = wrap_angle_pi(new_yaw - PI).abs();
+                if rear_dist <= half_arc {
+                    deck_lim
+                } else if rear_dist < half_arc + ramp_rad {
+                    let u = (1.0 - (rear_dist - half_arc) / ramp_rad).clamp(0.0, 1.0);
+                    let s = u * u * (3.0 - 2.0 * u);
+                    base_min + (deck_lim - base_min) * s
+                } else {
+                    base_min
+                }
             } else {
                 base_min
             }

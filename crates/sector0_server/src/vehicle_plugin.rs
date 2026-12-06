@@ -1115,6 +1115,9 @@ fn resolve_barrel_block_collision(
     let rcws_yaw = v.turret.rcws_yaw_rad;
     let rcws_pitch = v.turret.rcws_pitch_rad;
 
+    const LIFT_CLEARANCE_MARGIN_RAD: f32 = 0.004;
+    const PITCH_STEP_HYSTERESIS_RAD: f32 = 0.010;
+
     let hits_at = |yaw: f32, pitch: f32| -> u32 {
         let Some((s, e, _)) = main_barrel_world_segment_at(
             geo,
@@ -1131,41 +1134,77 @@ fn resolve_barrel_block_collision(
         count_barrel_block_hits(view, blocks, tick_broken, obstacles, self_id, s, e)
     };
 
+    // Binary-searches the lowest clear pitch in `[lo, max_hi]` (caller guarantees `hits_at(yaw, max_hi) == 0`)
+    // and adds `LIFT_CLEARANCE_MARGIN_RAD` only if that padded angle is still collision-free.
+    let find_clear_pitch = |yaw: f32, mut lo: f32, max_hi: f32, iters: usize| -> f32 {
+        let mut hi = max_hi;
+        for _ in 0..iters {
+            let mid = 0.5 * (lo + hi);
+            if hits_at(yaw, mid) == 0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let lifted = (hi + LIFT_CLEARANCE_MARGIN_RAD).min(max_hi);
+        if hits_at(yaw, lifted) == 0 {
+            lifted
+        } else {
+            hi
+        }
+    };
+
     let cand_yaw = v.turret.yaw_rad;
     let cand_pitch = v.turret.pitch_rad;
     if hits_at(cand_yaw, cand_pitch) == 0 {
         return BarrelBlockOutcome::Clear;
     }
 
+    let min_p_lim = spec.turret.min_pitch_deg.to_radians();
+    let max_p_lim = spec.turret.max_pitch_deg.to_radians();
     let old_hits = hits_at(old_yaw, old_pitch);
 
+    // 0) Pre-lift before yaw resolution when chassis dip/terrain grazed the depressed barrel so
+    //    Phase 1 never freezes yaw stabilization on a ground graze.
+    let (base_pitch, base_hits) = if old_hits > 0 && can_deflect && hits_at(cand_yaw, old_pitch) > 0
+    {
+        let lift_cap = (old_pitch + 0.24).min(max_p_lim);
+        if lift_cap > old_pitch + 1e-4 && hits_at(old_yaw, lift_cap) == 0 {
+            (find_clear_pitch(old_yaw, old_pitch, lift_cap, 10), 0)
+        } else {
+            (old_pitch, old_hits)
+        }
+    } else {
+        (old_pitch, old_hits)
+    };
+
     // 1) Resolve horizontal yaw independently so vertical elevation can still clear a low wall.
-    // When already embedded (`old_hits > 0`), only allow stepping along `delta_yaw` if hits strictly
+    // When already embedded (`base_hits > 0`), only allow stepping along `delta_yaw` if hits strictly
     // drop immediately OR a tiny local probe (+0.06 rad) drops hits while the opposite side does not
     // (never look 20+ deg ahead, which would leap across a narrow neighboring tank and cause jitter).
     let delta_yaw = wrap_angle_pi(cand_yaw - old_yaw);
-    let yaw_hits = hits_at(cand_yaw, old_pitch);
-    let yaw_escapes_obstacle = old_hits > 0
-        && yaw_hits <= old_hits
+    let yaw_hits = hits_at(cand_yaw, base_pitch);
+    let yaw_escapes_obstacle = base_hits > 0
+        && yaw_hits <= base_hits
         && delta_yaw.abs() > 1e-4
         && hits_at(
             wrap_angle_pi(old_yaw + delta_yaw.signum() * 0.06),
-            old_pitch,
-        ) < old_hits
+            base_pitch,
+        ) < base_hits
         && hits_at(
             wrap_angle_pi(old_yaw - delta_yaw.signum() * 0.06),
-            old_pitch,
-        ) >= old_hits;
+            base_pitch,
+        ) >= base_hits;
     let mut resolved_yaw =
-        if yaw_hits == 0 || (old_hits > 0 && yaw_hits < old_hits) || yaw_escapes_obstacle {
+        if yaw_hits == 0 || (base_hits > 0 && yaw_hits < base_hits) || yaw_escapes_obstacle {
             cand_yaw
-        } else if old_hits == 0 {
+        } else if base_hits == 0 {
             let mut lo = 0.0_f32;
             let mut hi = 1.0_f32;
             for _ in 0..6 {
                 let mid = 0.5 * (lo + hi);
                 let test_yaw = wrap_angle_pi(old_yaw + delta_yaw * mid);
-                if hits_at(test_yaw, old_pitch) == 0 {
+                if hits_at(test_yaw, base_pitch) == 0 {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -1183,21 +1222,19 @@ fn resolve_barrel_block_collision(
         };
 
     // 2) Resolve gun elevation/depression independently at `resolved_yaw`.
-    let base_pitch_hits = hits_at(resolved_yaw, old_pitch);
-    let delta_pitch = cand_pitch - old_pitch;
+    let base_pitch_hits = hits_at(resolved_yaw, base_pitch);
+    let delta_pitch = cand_pitch - base_pitch;
     let pitch_hits = hits_at(resolved_yaw, cand_pitch);
-    let min_p_lim = spec.turret.min_pitch_deg.to_radians();
-    let max_p_lim = spec.turret.max_pitch_deg.to_radians();
     let pitch_escapes_obstacle = base_pitch_hits > 0
         && pitch_hits <= base_pitch_hits
         && delta_pitch.abs() > 1e-4
         && hits_at(
             resolved_yaw,
-            (old_pitch + delta_pitch.signum() * 0.06).clamp(min_p_lim, max_p_lim),
+            (base_pitch + delta_pitch.signum() * 0.06).clamp(min_p_lim, max_p_lim),
         ) < base_pitch_hits
         && hits_at(
             resolved_yaw,
-            (old_pitch - delta_pitch.signum() * 0.06).clamp(min_p_lim, max_p_lim),
+            (base_pitch - delta_pitch.signum() * 0.06).clamp(min_p_lim, max_p_lim),
         ) >= base_pitch_hits;
     let mut resolved_pitch = if pitch_hits == 0
         || (base_pitch_hits > 0 && pitch_hits < base_pitch_hits)
@@ -1207,43 +1244,46 @@ fn resolve_barrel_block_collision(
     } else if base_pitch_hits == 0 {
         let mut lo = 0.0_f32;
         let mut hi = 1.0_f32;
-        for _ in 0..6 {
+        for _ in 0..8 {
             let mid = 0.5 * (lo + hi);
-            if hits_at(resolved_yaw, old_pitch + delta_pitch * mid) == 0 {
+            if hits_at(resolved_yaw, base_pitch + delta_pitch * mid) == 0 {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        if (delta_pitch * lo).abs() < 0.0025 {
-            old_pitch
+        let clear_dist = (delta_pitch * lo).abs();
+        if clear_dist < PITCH_STEP_HYSTERESIS_RAD {
+            base_pitch
+        } else if delta_pitch < 0.0 {
+            let step = (clear_dist * 0.88).min((clear_dist - LIFT_CLEARANCE_MARGIN_RAD).max(0.0));
+            base_pitch - step
         } else {
-            old_pitch + delta_pitch * lo * 0.88
+            base_pitch + delta_pitch * lo * 0.88
         }
     } else {
-        old_pitch
+        base_pitch
     };
 
     // 3) Smooth minimal passive clearance ONLY when the barrel is currently intersecting geometry:
-    //   a) ALWAYS try minimal binary-search pitch-up FIRST (driving with a depressed barrel over
-    //      ground/bumps rides smoothly upward with ZERO yaw jerk!).
-    //   b) Only if pitch-up cannot clear AND the hull actually translated/yawed horizontally
-    //      (ignoring suspension pitch/roll wobble), slide yaw smoothly toward the nearest clear side.
-    let best_hits = hits_at(resolved_yaw, resolved_pitch);
-    if best_hits > 0 && can_deflect {
+    //   a) Try minimal binary-search pitch-up FIRST, probing `lift_cap` (+0.24 rad) before
+    //      `max_p_lim` so an overhead ceiling above `lift_cap` never blocks lifting into a clear
+    //      gap over a ground bump, while a taller berm still elevates over multiple ticks.
+    //   b) Only if pitch-up cannot reach a clear angle AND the hull actually translated/yawed
+    //      horizontally (ignoring suspension pitch/roll wobble), slide yaw smoothly toward clear side.
+    if can_deflect && hits_at(resolved_yaw, resolved_pitch) > 0 {
         let lift_cap = (resolved_pitch + 0.24).min(max_p_lim);
-        if lift_cap > resolved_pitch + 1e-4 && hits_at(resolved_yaw, lift_cap) == 0 {
-            let mut lo = resolved_pitch;
-            let mut hi = lift_cap;
-            for _ in 0..6 {
-                let mid = 0.5 * (lo + hi);
-                if hits_at(resolved_yaw, mid) == 0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            resolved_pitch = hi;
+        let clear_bounds =
+            if lift_cap > resolved_pitch + 1e-4 && hits_at(resolved_yaw, lift_cap) == 0 {
+                Some((resolved_pitch, lift_cap))
+            } else if max_p_lim > lift_cap + 1e-4 && hits_at(resolved_yaw, max_p_lim) == 0 {
+                Some((lift_cap, max_p_lim))
+            } else {
+                None
+            };
+        if let Some((lo, hi)) = clear_bounds {
+            let target = find_clear_pitch(resolved_yaw, lo, hi, 10);
+            resolved_pitch = target.min(resolved_pitch + 0.24);
         } else {
             let hull_horiz_moving = v.chassis.vel.x.hypot(v.chassis.vel.z) > 0.35
                 || v.chassis.angular_vel.y.abs() > 0.15;

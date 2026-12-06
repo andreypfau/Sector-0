@@ -5701,3 +5701,505 @@ fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
         "high-speed ram must inflict kinetic track damage (before={b_track_hp_before:.1}, after={b_track_hp_after:.1})"
     );
 }
+
+#[test]
+fn driving_with_depressed_barrel_over_bump_has_zero_pitch_sawtooth_and_zero_yaw_stutter() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver_session) = server.join_player_facing(
+        DRIVER_UUID,
+        "BumpDriver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    server.send_sector0(
+        driver_session,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    let stone_id = server
+        .blocks_resource()
+        .default_state("minecraft:stone")
+        .unwrap();
+
+    // Place three solid voxel test features in clear open proving-ground lanes:
+    // 1) A continuous 2-block-high stone shelf at x in [4..=8], y in [GROUND_SURFACE_Y..=+1], z in [-24..=12]
+    //    (top y = GROUND_SURFACE_Y + 2, right at depressed Abrams barrel height while hull drives cleanly along x = 0).
+    // 2) A narrow 2-block-high stone berm at x = -16 (x in [-16.0, -15.0]), y in [GROUND_SURFACE_Y..=+1],
+    //    z = -4 (z in [-4.0, -3.0]) for testing nose-down driving where +0.24 rad lift reduces hits
+    //    without reaching 0 yet while +-0.18 rad yaw WOULD clear the narrow post.
+    // 3) A narrow 1-block ground bump at x = -6, y = GROUND_SURFACE_Y, z = -4 directly under a
+    //    3-block-high overhead ceiling at y = GROUND_SURFACE_Y + 3 (x in [-7..=-5], z in [-5..=-3]),
+    //    where `max_p_lim` (+20 deg) hits the ceiling while `lift_cap` clears into the gap.
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        for x in 4..=8 {
+            for z in -24..=12 {
+                for dy in 0..=1 {
+                    world.write_message(
+                        mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                            dimension: dim,
+                            pos: BlockPos::new(x, GROUND_SURFACE_Y + dy, z),
+                            new_state: stone_id,
+                            flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                            recursion_left: 0,
+                        },
+                    );
+                }
+            }
+        }
+        for dy in 0..=1 {
+            world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                dimension: dim,
+                pos: BlockPos::new(-16, GROUND_SURFACE_Y + dy, -4),
+                new_state: stone_id,
+                flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                recursion_left: 0,
+            });
+        }
+        world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+            dimension: dim,
+            pos: BlockPos::new(-6, GROUND_SURFACE_Y, -4),
+            new_state: stone_id,
+            flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+            recursion_left: 0,
+        });
+        for x in -7..=-5 {
+            for z in -5..=-3 {
+                world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(x, GROUND_SURFACE_Y + 3, z),
+                    new_state: stone_id,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+        }
+    }
+    server.ticks_all(2);
+
+    // Scenario A1 (Bug B): Steady forward driving along flat ground with barrel depressed onto
+    // the solid y=66 stone shelf plus realistic subtle chassis suspension ripple (+-0.0012 rad).
+    // Clearance margin + hysteresis must absorb the ripple with ZERO pitch sawtooth reversals!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, 8.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -5.0);
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = 0.0;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = -FRAC_PI_2; // pointing +X across the shelf
+                v.turret.pitch_rad = -0.02; // starts grazing shelf so initial lift engages
+                v.turret.prev_chassis_rot = None;
+            }
+        }
+    }
+
+    let far_right_down_aim = [2000.0_f32, (ground_y as f32) - 350.0, 0.0_f32];
+    let desired_world_yaw = (-far_right_down_aim[0]).atan2(-far_right_down_aim[2]);
+    let mut steady_pitch_samples: Vec<f32> = Vec::new();
+    let mut blocked_ticks = 0usize;
+
+    for seq in 1..=26_u32 {
+        // Subtle suspension roll ripple (+-0.0012 rad) simulating rough ground driving.
+        if seq >= 5 {
+            let ripple = if seq % 2 == 0 { -0.0012 } else { 0.0012 };
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.roll_rad = ripple;
+                }
+            }
+        }
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.7,
+                steer: 0.0,
+                brake: false,
+                aim_world: far_right_down_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: far_right_down_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        if va.barrel_wall_blocked {
+            blocked_ticks += 1;
+        }
+        if seq >= 6 {
+            steady_pitch_samples.push(va.turret.pitch_rad);
+        }
+    }
+
+    assert!(
+        blocked_ticks >= 15,
+        "test must actively engage barrel-vs-voxel collision over the stone shelf, blocked_ticks={blocked_ticks}"
+    );
+
+    let mut pitch_reversals = 0usize;
+    let mut prev_nonzero_sign = 0.0_f32;
+    for pair in steady_pitch_samples.windows(2) {
+        let dp = pair[1] - pair[0];
+        if dp.abs() > 0.001 {
+            let s = dp.signum();
+            if prev_nonzero_sign != 0.0 && s != prev_nonzero_sign {
+                pitch_reversals += 1;
+            }
+            prev_nonzero_sign = s;
+        }
+    }
+    let min_p = steady_pitch_samples
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let max_p = steady_pitch_samples
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!(
+        pitch_reversals, 0,
+        "depressed barrel riding over solid bump must have ZERO pitch sawtooth reversals, got {pitch_reversals}; samples={steady_pitch_samples:?}"
+    );
+    assert!(
+        (max_p - min_p) < 0.004,
+        "depressed barrel resting on solid bump must hold steady pitch (<0.004 rad span), span={:.4} rad; samples={steady_pitch_samples:?}",
+        max_p - min_p
+    );
+
+    // Scenario A2 (Bug A): Drive + steer (`steer = 0.45`) with deeper chassis roll dips (-0.008 rad)
+    // that actively re-bury the barrel into the stone shelf (`old_hits > 0`) during turns.
+    // Pre-lift before Phase 1 must keep stabilized world yaw locked without single-tick freeze/stutter!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, 6.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -5.0);
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = 0.0;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = -FRAC_PI_2;
+                v.turret.pitch_rad = 0.02;
+                v.turret.prev_chassis_rot = None;
+                v.barrel_wall_blocked = false;
+                v.barrel_clear_time_s = 0.0;
+            }
+        }
+    }
+    let mut world_yaw_errors: Vec<f32> = Vec::new();
+    let mut a2_blocked_ticks = 0usize;
+    for seq in 30..=55_u32 {
+        if seq >= 34 && seq % 4 == 0 {
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.roll_rad -= 0.008;
+                }
+            }
+        }
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.7,
+                steer: 0.45,
+                brake: false,
+                aim_world: far_right_down_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: far_right_down_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        if va.barrel_wall_blocked {
+            a2_blocked_ticks += 1;
+        }
+        if seq >= 34 {
+            let mut world_yaw = (va.chassis.yaw_rad + va.turret.yaw_rad) - desired_world_yaw;
+            while world_yaw > std::f32::consts::PI {
+                world_yaw -= 2.0 * std::f32::consts::PI;
+            }
+            while world_yaw < -std::f32::consts::PI {
+                world_yaw += 2.0 * std::f32::consts::PI;
+            }
+            world_yaw_errors.push(world_yaw.abs());
+        }
+    }
+    assert!(
+        a2_blocked_ticks >= 5,
+        "Scenario A2 must actively engage barrel-vs-voxel collision during turns, a2_blocked_ticks={a2_blocked_ticks}"
+    );
+    let max_world_yaw_err = world_yaw_errors.iter().copied().fold(0.0_f32, f32::max);
+    assert!(
+        max_world_yaw_err < 0.012,
+        "stabilized yaw must NOT freeze/stutter when chassis dips barrel into terrain bump, max_world_yaw_err={max_world_yaw_err:.4} rad; errors={world_yaw_errors:?}"
+    );
+
+    // Scenario B (Bug C): Driving nose-down directly toward a narrow 2-block berm (x = -16, z = -4)
+    // where +0.24 rad lift reduces hits without reaching 0 on tick 1 (and +-0.18 rad yaw clears sides)
+    // -> must pitch up smoothly with ZERO lateral yaw kick!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(-15.5, ground_y, 2.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -1.5);
+                v.chassis.angular_vel = glam::Vec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = -0.10;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = -0.17;
+                v.turret.prev_chassis_rot = None;
+            }
+        }
+    }
+    let straight_down_aim = [-15.5_f32, (ground_y as f32) - 400.0, -2000.0_f32];
+    let mut max_berm_yaw = 0.0_f32;
+    let mut max_berm_world_yaw = 0.0_f32;
+    let mut berm_pitches = Vec::new();
+    let mut berm_yaws = Vec::new();
+    for seq in 60..=68_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.25,
+                steer: 0.0,
+                brake: false,
+                aim_world: straight_down_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: straight_down_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        max_berm_yaw = max_berm_yaw.max(va.turret.yaw_rad.abs());
+        max_berm_world_yaw = max_berm_world_yaw.max((va.chassis.yaw_rad + va.turret.yaw_rad).abs());
+        berm_pitches.push(va.turret.pitch_rad);
+        berm_yaws.push((va.chassis.yaw_rad, va.turret.yaw_rad));
+    }
+    assert!(
+        max_berm_yaw < 0.015 && max_berm_world_yaw < 0.015,
+        "driving nose-down into a berm must lift pitch instead of kicking turret yaw sideways, max |turret_yaw|={max_berm_yaw:.4}, max |world_yaw|={max_berm_world_yaw:.4}, yaws={berm_yaws:?}, pitches={berm_pitches:?}"
+    );
+    assert!(
+        *berm_pitches.last().unwrap() > 0.0,
+        "barrel driving into 2-block berm must elevate cleanly upward, pitches={berm_pitches:?}"
+    );
+
+    // Scenario C: 1-block ground bump (`y = GROUND_SURFACE_Y`) directly underneath a 3-block
+    // overhead ceiling (`y = GROUND_SURFACE_Y + 3`, where `max_p_lim = +20 deg` hits the ceiling).
+    // Depressed barrel must lift smoothly into the clear gap via `lift_cap` without hitting the
+    // ceiling or triggering a lateral yaw kick.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(-5.5, ground_y, 2.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -1.5);
+                v.chassis.angular_vel = glam::Vec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = -0.08;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = -0.17;
+                v.turret.prev_chassis_rot = None;
+                v.barrel_wall_blocked = false;
+                v.barrel_clear_time_s = 0.0;
+            }
+        }
+    }
+    let ceiling_down_aim = [-5.5_f32, (ground_y as f32) - 400.0, -2000.0_f32];
+    let mut c_blocked_ticks = 0usize;
+    let mut max_c_yaw = 0.0_f32;
+    let mut max_c_world_yaw = 0.0_f32;
+    let mut c_pitches = Vec::new();
+    for seq in 70..=78_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.25,
+                steer: 0.0,
+                brake: false,
+                aim_world: ceiling_down_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: ceiling_down_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        if va.barrel_wall_blocked {
+            c_blocked_ticks += 1;
+        }
+        max_c_yaw = max_c_yaw.max(va.turret.yaw_rad.abs());
+        max_c_world_yaw = max_c_world_yaw.max((va.chassis.yaw_rad + va.turret.yaw_rad).abs());
+        c_pitches.push(va.turret.pitch_rad);
+    }
+    let max_c_pitch = c_pitches.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        c_blocked_ticks >= 1,
+        "Scenario C must actively engage the 1-block ground bump under the ceiling, c_blocked_ticks={c_blocked_ticks}, pitches={c_pitches:?}"
+    );
+    assert!(
+        max_c_yaw < 0.015 && max_c_world_yaw < 0.015,
+        "ground bump under 3-block ceiling must lift into clear gap with zero yaw kick, max |turret_yaw|={max_c_yaw:.4}, max |world_yaw|={max_c_world_yaw:.4}, pitches={c_pitches:?}"
+    );
+    assert!(
+        max_c_pitch > -0.15 && max_c_pitch < 0.20,
+        "barrel must lift smoothly into clear gap below ceiling without driving to max elevation, max_c_pitch={max_c_pitch:.4}, pitches={c_pitches:?}"
+    );
+    // Confirm the ceiling at y = GROUND_SURFACE_Y + 3 actually blocks max_p_lim (+20 deg).
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(-5.5, ground_y, 2.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.pitch_rad = -0.08;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = 0.15;
+                v.turret.prev_chassis_rot = None;
+                v.barrel_wall_blocked = false;
+                v.barrel_clear_time_s = 0.0;
+            }
+        }
+    }
+    let ceiling_up_aim = [-5.5_f32, (ground_y as f32) + 800.0, -2000.0_f32];
+    let mut ceiling_blocked = false;
+    for seq in 80..=92_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: ceiling_up_aim,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: ceiling_up_aim,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        if va.barrel_wall_blocked {
+            ceiling_blocked = true;
+            assert!(
+                va.turret.pitch_rad < 19.5_f32.to_radians(),
+                "overhead ceiling at y = GROUND_SURFACE_Y + 3 must arrest barrel below +20 deg, got {:.4} rad",
+                va.turret.pitch_rad
+            );
+            break;
+        }
+    }
+    assert!(
+        ceiling_blocked,
+        "Scenario C setup check failed: overhead ceiling at y = GROUND_SURFACE_Y + 3 must block max_p_lim (+20 deg)"
+    );
+}
