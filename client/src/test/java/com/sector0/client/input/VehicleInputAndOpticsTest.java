@@ -67,7 +67,15 @@ class VehicleInputAndOpticsTest {
 			0,
 			36, 6, 8, 2,
 			0b1111,
-			List.of()
+			List.of(),
+			0,
+			new int[0],
+			new int[0],
+			new int[0],
+			new float[0],
+			0,
+			0.0f,
+			Optional.empty()
 		);
 	}
 
@@ -554,7 +562,15 @@ class VehicleInputAndOpticsTest {
 			2,
 			36, 6, 8, 2,
 			0b1111,
-			List.of()
+			List.of(),
+			2,
+			new int[0],
+			new int[0],
+			new int[0],
+			new float[0],
+			0,
+			0.0f,
+			Optional.empty()
 		);
 		world.apply(serverOverride, 1025L);
 

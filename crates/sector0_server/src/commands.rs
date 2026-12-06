@@ -495,6 +495,8 @@ fn run_s0_command(
                         effective_armor_mm: 0.0,
                         penetration_mm: 0.0,
                         target_knocked_out: true,
+                        aphe_burst_point: None,
+                        overpressure_kill: false,
                     }),
                 );
                 for &p_entity in v.seats.values() {

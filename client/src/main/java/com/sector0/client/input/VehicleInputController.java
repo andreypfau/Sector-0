@@ -398,7 +398,13 @@ public final class VehicleInputController {
 			headlightsOn,
 			stabilizerOn,
 			optics.effectiveOpticMode(),
-			optics.effectiveZoomIndex()
+			optics.effectiveZoomIndex(),
+			false,
+			false,
+			false,
+			false,
+			false,
+			aimWorld
 		));
 	}
 
@@ -430,7 +436,13 @@ public final class VehicleInputController {
 				headlightsOn,
 				stabilizerOn,
 				optics.effectiveOpticMode(),
-				optics.effectiveZoomIndex()
+				optics.effectiveZoomIndex(),
+				false,
+				false,
+				false,
+				false,
+				false,
+				lastAimWorld
 			));
 		}
 	}

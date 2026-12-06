@@ -142,7 +142,8 @@ class RenderMathTest {
 			(byte) 0, 800f, new float[7], new float[7], 0f, 0f, 0f, 0f,
 			new float[] {0f, 0f, 0f}, Optional.empty(), 1f, Optional.empty(),
 			Sector0Flags.FLAG_TURRET_DETACHED | Sector0Flags.FLAG_KNOCKED_OUT,
-			0, 0, 0, 0, 0, 0, List.of()
+			0, 0, 0, 0, 0, 0, List.of(),
+			0, new int[0], new int[0], new int[0], new float[0], 0, 0f, Optional.empty()
 		), 150L);
 		world.apply(new TurretDetach(
 			1, new double[] {10.0, -58.5, -20.0},

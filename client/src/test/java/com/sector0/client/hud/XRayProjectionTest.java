@@ -77,6 +77,8 @@ class XRayProjectionTest {
 			),
 			480.0f,
 			700.0f,
+			false,
+			Optional.empty(),
 			false
 		);
 
@@ -184,7 +186,7 @@ class XRayProjectionTest {
 			List.of(new float[] {-1.8f, 1.1f, 0.0f}, new float[] {0.5f, 1.1f, 0.0f}),
 			List.of(),
 			List.of(new ModuleDamageDelta("hull_ammo", 0.0f, 120.0f, true)),
-			120.0f, 700.0f, true
+			120.0f, 700.0f, true, Optional.empty(), false
 		);
 		XRayHit rightSideHit = new XRayHit(
 			7, "m1a2_sepv3_abrams", "m829a4", ImpactKind.RICOCHET,
@@ -193,7 +195,7 @@ class XRayProjectionTest {
 			List.of(new float[] {1.8f, 1.1f, 0.0f}, new float[] {-0.5f, 1.1f, 0.0f}),
 			List.of(),
 			List.of(),
-			820.0f, 700.0f, false
+			820.0f, 700.0f, false, Optional.empty(), false
 		);
 		XRayHit crewKoHit = new XRayHit(
 			7, "m1a2_sepv3_abrams", "m829a4", ImpactKind.PENETRATION,
@@ -202,7 +204,7 @@ class XRayProjectionTest {
 			List.of(new float[] {0.0f, 1.6f, -2.5f}, new float[] {0.0f, 1.5f, 0.5f}),
 			List.of(),
 			List.of(new ModuleDamageDelta("driver", 0.0f, 100.0f, true)),
-			340.0f, 700.0f, true
+			340.0f, 700.0f, true, Optional.empty(), false
 		);
 
 		float leftYaw = XRayProjection.computeStruckSideViewYawRad(leftSideHit);
@@ -228,7 +230,7 @@ class XRayProjectionTest {
 				new ModuleDamageDelta("driver", 0.0f, 100.0f, true),
 				new ModuleDamageDelta("gunner", 35.0f, 100.0f, false)
 			),
-			320.0f, 700.0f, false
+			320.0f, 700.0f, false, Optional.empty(), false
 		);
 		HitcamDamageSummary summary = XRayProjection.extractHitcamDamageSummary(comboHit, abrams.spec());
 		assertEquals(2, summary.moduleIcons().size());
@@ -256,7 +258,7 @@ class XRayProjectionTest {
 			List.of(new float[] {0.0f, 1.8f, -1.8f}, new float[] {0.0f, 1.8f, 0.5f}),
 			manyRays,
 			List.of(new ModuleDamageDelta("bustle_ammo", 0.0f, 120.0f, true)),
-			520.0f, 720.0f, true
+			520.0f, 720.0f, true, Optional.empty(), false
 		);
 		ProjectedXRay capped = XRayProjection.project(
 			denseSpallHit, abrams.spec(), abrams.geo(), XRayProjection.DEFAULT_WIDTH, XRayProjection.DEFAULT_HEIGHT, 1.0f

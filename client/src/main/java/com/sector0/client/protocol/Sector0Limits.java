@@ -19,6 +19,8 @@ public final class Sector0Limits {
 	public static final int MAX_MODULE_DELTAS = 64;
 	public static final int MAX_DECAL_BATCH = 2048;
 	public static final int MAX_RAGDOLL_NPCS = 32;
+	public static final int MAX_AMMO_SLOTS = 8;
+	public static final int MAX_WEAPONS = 8;
 
 	private Sector0Limits() {
 	}

@@ -718,6 +718,12 @@ fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         let pkts = server.ticks_all(1);
@@ -868,6 +874,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         for msg in decode_sector0_packets(&server.ticks_all(1)) {
@@ -925,6 +937,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.send_sector0(
@@ -943,6 +961,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Flir,
                 optic_zoom_index: 1,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         for msg in decode_sector0_packets(&server.ticks_all(1)) {
@@ -993,6 +1017,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.send_sector0(
@@ -1011,6 +1041,12 @@ fn hybrid_crew_and_second_player_rcws_takeover() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Flir,
                 optic_zoom_index: 1,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         for msg in decode_sector0_packets(&server.ticks_all(1)) {
@@ -1490,6 +1526,12 @@ fn lrf_smoke_fpe_ramming_downed_crawl_and_s0_commands() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.ticks_all(1);
@@ -1771,6 +1813,12 @@ fn slow_abrams_stops_cleanly_against_three_block_iron_bunker_wall() {
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.ticks_all(1);
@@ -1878,6 +1926,12 @@ fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_b
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         let msgs = decode_sector0_packets(&server.ticks_all(1));
@@ -1931,6 +1985,12 @@ fn turret_and_rcws_aim_parallax_hit_target_abrams_at_40m_and_ricochet_he_skips_b
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         let msgs = decode_sector0_packets(&server.ticks_all(1));
@@ -2466,6 +2526,12 @@ fn seated_player_inbound_mining_packets_are_authoritatively_dropped() {
             stabilizer_on: true,
             optic_mode: OpticMode::Normal,
             optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
         }),
     );
     let pkts = server.ticks_all(2);
@@ -3693,6 +3759,12 @@ fn physical_barrel_blocks_turret_rotation_against_wall_and_knocks_down_npc_and_s
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.ticks_all(1);
@@ -3762,6 +3834,12 @@ fn physical_barrel_blocks_turret_rotation_against_wall_and_knocks_down_npc_and_s
                 stabilizer_on: true,
                 optic_mode: OpticMode::Normal,
                 optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
             }),
         );
         server.ticks_all(1);

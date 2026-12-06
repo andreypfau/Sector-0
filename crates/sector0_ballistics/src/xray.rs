@@ -56,6 +56,8 @@ pub fn build_xray_hit(
         effective_armor_mm: finite_non_neg(effective_armor_mm),
         penetration_mm: finite_non_neg(penetration_mm),
         target_knocked_out,
+        aphe_burst_point: None,
+        overpressure_kill: false,
     }
 }
 

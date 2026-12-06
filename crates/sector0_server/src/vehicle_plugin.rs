@@ -352,6 +352,14 @@ impl Vehicle {
             fpe_charges: self.damage.fpe_charges,
             crew_alive_mask: self.damage.crew_alive_mask(),
             module_health: self.damage.module_status_entries(),
+            loaded_ammo_slot: self.selected_ammo_slot,
+            per_slot_ammo: Vec::new(),
+            mg_mag_ammo: Vec::new(),
+            mg_reserve_ammo: Vec::new(),
+            mg_reload_progress: Vec::new(),
+            era_depleted_mask: 0,
+            repair_progress: 0.0,
+            lrf_zero_m: None,
         }
     }
 }

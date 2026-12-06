@@ -33,3 +33,9 @@ pub const MAX_SEAT_OCCUPANTS: usize = 16;
 
 /// Maximum ragdoll NPC entries per `RagdollNpcBatchMsg`.
 pub const MAX_RAGDOLL_NPCS: usize = 32;
+
+/// Maximum per-slot main cannon ammo counts in `VehicleStateMsg`.
+pub const MAX_AMMO_SLOTS: usize = 8;
+
+/// Maximum weapon entries (MG belts/reloads) in `VehicleStateMsg`.
+pub const MAX_WEAPONS: usize = 8;

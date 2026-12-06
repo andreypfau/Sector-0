@@ -107,7 +107,15 @@ public final class VehicleClientEntity {
 			0,
 			0,
 			0,
-			List.of()
+			List.of(),
+			0,
+			new int[0],
+			new int[0],
+			new int[0],
+			new float[0],
+			0,
+			0.0f,
+			Optional.empty()
 		);
 		this.prevState = initial;
 		this.currState = initial;

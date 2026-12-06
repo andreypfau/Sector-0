@@ -17,7 +17,9 @@ import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
@@ -465,6 +467,10 @@ public final class ClientWorldState {
 				}
 			}
 			case RagdollNpcDespawn m -> ragdollNpcs.remove(m.npcId());
+			case VehicleHitDecal ignored -> {
+			}
+			case VehicleCue ignored -> {
+			}
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);
