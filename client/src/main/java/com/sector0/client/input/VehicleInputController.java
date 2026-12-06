@@ -468,6 +468,10 @@ public final class VehicleInputController {
 	/**
 	 * Returns the vehicle currently under the unseated player's crosshair within boarding reach and clear LOS.
 	 */
+	public boolean isSeatConfirmationPending() {
+		return seatConfirmationPending;
+	}
+
 	public Optional<VehicleClientEntity> lookTargetVehicle() {
 		if (worldState.localSeat().isPresent()
 			|| lookTargetVehicleId == null

@@ -342,6 +342,10 @@ class VehicleInputAndOpticsTest {
 		assertEquals(VEHICLE_ID, enterRcws.vehicleId());
 		assertEquals("rcws_mg", enterRcws.seatId());
 		assertEquals("rcws_mg", world.localSeat().orElseThrow().seatId());
+		assertTrue(controller.isSeatConfirmationPending(),
+			"must keep seatConfirmationPending true until SeatOccupancy confirms so client does not pre-teleport into hull");
+		world.apply(new SeatOccupancy(VEHICLE_ID, List.of(new SeatOccupantEntry("rcws_mg", LOCAL_PLAYER_ID))), t + 50L);
+		assertFalse(controller.isSeatConfirmationPending());
 	}
 
 	@Test

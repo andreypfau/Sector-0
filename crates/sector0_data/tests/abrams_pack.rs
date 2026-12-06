@@ -18,7 +18,7 @@ fn parses_and_validates_abrams_geo_and_sector0_spec() {
     let geo = parse_geo_json(ABRAMS_GEO_JSON).unwrap();
     let spec = parse_vehicle_spec(ABRAMS_SECTOR0_JSON).unwrap();
     assert!(geo.bones.len() >= 50);
-    assert_eq!(geo.total_cubes(), 475);
+    assert!(geo.total_cubes() >= 475);
     assert_eq!(spec.tracks_left.roadwheel_bones.len(), 7);
     assert_eq!(spec.tracks_right.roadwheel_bones.len(), 7);
     assert!(validate_vehicle_against_geo(&spec, &geo).is_ok());

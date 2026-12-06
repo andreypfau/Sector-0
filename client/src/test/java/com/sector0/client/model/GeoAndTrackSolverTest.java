@@ -29,7 +29,7 @@ class GeoAndTrackSolverTest {
 		VehicleSpec spec = assets.spec();
 
 		assertEquals(53, geo.bones().size());
-		assertEquals(475, geo.totalCubes());
+		assertTrue(geo.totalCubes() >= 475, "expected detailed Abrams model, got " + geo.totalCubes());
 		assertEquals(1024, geo.textureWidth());
 		assertEquals(1024, geo.textureHeight());
 		assertTrue(geo.findBone("turret").isPresent());

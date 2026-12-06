@@ -151,7 +151,9 @@ public final class Sector0Keybinds {
 			controller.reconcileState(player.getId());
 			if (worldState.localSeat().isPresent()) {
 				controller.sendNeutralInput(player.getId(), nowMs);
-				syncSeatedPlayerPosition(worldState, assets, player);
+				if (!controller.isSeatConfirmationPending()) {
+					syncSeatedPlayerPosition(worldState, assets, player);
+				}
 			}
 			return;
 		}
@@ -274,7 +276,9 @@ public final class Sector0Keybinds {
 			return;
 		}
 
-		syncSeatedPlayerPosition(worldState, assets, player);
+		if (!controller.isSeatConfirmationPending()) {
+			syncSeatedPlayerPosition(worldState, assets, player);
+		}
 	}
 
 	private static void syncSeatedPlayerPosition(
