@@ -6,14 +6,27 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.hud.HudIconAtlas.ActionIcon;
+import com.sector0.client.hud.HudIconAtlas.MiniIcon;
 import com.sector0.client.hud.Sector0HudRenderer.HudLayout;
 import com.sector0.client.hud.VehicleHologramRenderer.HealthTier;
 import com.sector0.client.hud.VehicleHologramRenderer.ProjectedHologram;
 import com.sector0.client.hud.VehicleHologramRenderer.ProjectedQuad;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.DamageVisualTier;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.InternalBox;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.ModelBounds;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.ModuleVisualState;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleRigSolver;
+import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.model.VehicleSpec.ModuleKind;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
+import java.util.HashMap;
+import java.util.Map;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.qa.QaTelemetryCollector;
 import com.sector0.client.qa.QaTelemetryCollector.HudOverlap;
@@ -282,6 +295,80 @@ class VehicleHologramAndHudTest {
 			HudLayout onFoot = Sector0HudRenderer.computeLayout(w, h, false, false, 0, true, true, true, 148);
 			assertNoOverlapsAndInScreen("onfoot " + w + "x" + h, onFoot, w, h);
 			assertNotNull(onFoot.enterPrompt());
+		}
+	}
+
+	@Test
+	void buildsDetailed3DXRayModulesCubicMinecraftCrewmenLiveAmmoDepletionAndHudIcons() {
+		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
+		RigPose restPose = new RigPose(0.0f, 0.0f, 0.0f, 0.0f, new float[7], new float[7], 0.0f, 0.0f, false);
+		Map<String, Matrix4f> bones = VehicleRigSolver.solveHullLocalBones(abrams.geo(), abrams.spec(), restPose);
+
+		ModelBounds bounds = VehicleXRay3DMeshBuilder.computeModelBounds(abrams.geo(), abrams.spec(), bones);
+		assertTrue(bounds.radiusM() >= 3.2f && bounds.radiusM() <= 6.8f, "Abrams 3D radius out of range: " + bounds.radiusM());
+		assertTrue(bounds.halfZ() > bounds.halfX(), "Abrams length must exceed width");
+
+		Map<String, ModuleVisualState> states = new HashMap<>();
+		states.put("gunner", new ModuleVisualState(DamageVisualTier.HEAVY, true, 1.0f));
+		states.put("engine", new ModuleVisualState(DamageVisualTier.DESTROYED, true, 1.0f));
+
+		List<InternalBox> fullAmmo = VehicleXRay3DMeshBuilder.buildInternalModules(
+			abrams.spec(), bones, states, 36, 6, true
+		);
+		List<InternalBox> lowAmmo = VehicleXRay3DMeshBuilder.buildInternalModules(
+			abrams.spec(), bones, states, 6, 1, true
+		);
+
+		long crewBoxes = fullAmmo.stream().filter(InternalBox::isCrew).count();
+		long gunnerOutlined = fullAmmo.stream()
+			.filter(b -> "gunner".equals(b.moduleId()) && b.outlineArgb() != 0)
+			.count();
+		long driverOutlined = fullAmmo.stream()
+			.filter(b -> "driver".equals(b.moduleId()) && b.outlineArgb() != 0)
+			.count();
+		long fullAmmoBoxes = fullAmmo.stream().filter(b -> b.kind() == ModuleKind.AMMO_RACK).count();
+		long lowAmmoBoxes = lowAmmo.stream().filter(b -> b.kind() == ModuleKind.AMMO_RACK).count();
+
+		assertTrue(crewBoxes >= 44, "Expected 4 multi-part cubic Minecraft seated tankers (>=44 boxes), got " + crewBoxes);
+		assertTrue(gunnerOutlined >= 8, "Damaged gunner must emit War Thunder silhouette outline boxes, got " + gunnerOutlined);
+		assertEquals(0, driverOutlined, "Intact driver must not emit damage outline");
+		assertTrue(fullAmmoBoxes > lowAmmoBoxes + 8,
+			"Depleting bustle/hull ammo must visually remove individual 3D shells (" + fullAmmoBoxes + " vs " + lowAmmoBoxes + ")");
+
+		// Fresnel X-Ray shell shading: grazing silhouette edges must be more opaque & brighter than front-facing panels.
+		int frontGlass = VehicleXRay3DMeshBuilder.computeFresnelShellColor(0x98A6B4, 0.14f, 0.48f, new Vector3f(0, 0, 1), 1.0f);
+		int edgeRim = VehicleXRay3DMeshBuilder.computeFresnelShellColor(0x98A6B4, 0.14f, 0.48f, new Vector3f(1, 0, 0), 1.0f);
+		assertTrue(((edgeRim >>> 24) & 0xFF) > ((frontGlass >>> 24) & 0xFF) + 50,
+			"Fresnel silhouette edge must be significantly more opaque than front window");
+
+		// Verify all 8 action bar icons & 8 X-Ray mini icons have clean non-empty pixel silhouettes.
+		int[] actionPx = HudIconAtlas.generateActionAtlasPixels();
+		assertEquals(HudIconAtlas.ACTION_ATLAS_W * HudIconAtlas.ACTION_ATLAS_H, actionPx.length);
+		for (ActionIcon icon : ActionIcon.values()) {
+			int opaque = 0;
+			for (int y = 0; y < HudIconAtlas.ACTION_TILE_PX; y++) {
+				for (int x = 0; x < HudIconAtlas.ACTION_TILE_PX; x++) {
+					if (((actionPx[y * HudIconAtlas.ACTION_ATLAS_W + icon.uPx() + x] >>> 24) & 0xFF) > 128) {
+						opaque++;
+					}
+				}
+			}
+			assertTrue(opaque >= 45, "Action icon " + icon + " must have clear pixel art, got " + opaque);
+			assertEquals(0, (actionPx[icon.uPx()] >>> 24) & 0xFF, "Icon " + icon + " corner must be transparent");
+		}
+
+		int[] miniPx = HudIconAtlas.generateMiniAtlasPixels();
+		assertEquals(HudIconAtlas.MINI_ATLAS_W * HudIconAtlas.MINI_ATLAS_H, miniPx.length);
+		for (MiniIcon icon : MiniIcon.values()) {
+			int opaque = 0;
+			for (int y = 0; y < HudIconAtlas.MINI_TILE_PX; y++) {
+				for (int x = 0; x < HudIconAtlas.MINI_TILE_PX; x++) {
+					if (((miniPx[y * HudIconAtlas.MINI_ATLAS_W + icon.uPx() + x] >>> 24) & 0xFF) > 128) {
+						opaque++;
+					}
+				}
+			}
+			assertTrue(opaque >= 20, "Mini X-Ray icon " + icon + " must have clear silhouette, got " + opaque);
 		}
 	}
 

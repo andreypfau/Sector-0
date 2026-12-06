@@ -5,7 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.hud.HudIconAtlas.MiniIcon;
 import com.sector0.client.hud.XRayProjection.DamageTier;
+import com.sector0.client.hud.XRayProjection.HitcamDamageSummary;
 import com.sector0.client.hud.XRayProjection.ModuleCallout;
 import com.sector0.client.hud.XRayProjection.ProjectedModule;
 import com.sector0.client.hud.XRayProjection.ProjectedSegment;
@@ -212,6 +214,31 @@ class XRayProjectionTest {
 		assertEquals("AMMO RACK", XRayProjection.verdictLabel(leftSideHit, abrams.spec()));
 		assertEquals("RICOCHET", XRayProjection.verdictLabel(rightSideHit, abrams.spec()));
 		assertEquals("CREW KO", XRayProjection.verdictLabel(crewKoHit, abrams.spec()));
+
+		// Verify War Thunder hit-cam structured damage icon & crew summary extraction.
+		XRayHit comboHit = new XRayHit(
+			7, "m1a2_sepv3_abrams", "m829a4", ImpactKind.PENETRATION,
+			0.0f, 0.0f,
+			new float[] {0.1f, 1.8f, -2.0f},
+			List.of(new float[] {0.1f, 1.8f, -2.0f}, new float[] {0.1f, 1.7f, 1.2f}),
+			List.of(),
+			List.of(
+				new ModuleDamageDelta("engine", 20.0f, 260.0f, false),
+				new ModuleDamageDelta("breech", 0.0f, 180.0f, true),
+				new ModuleDamageDelta("driver", 0.0f, 100.0f, true),
+				new ModuleDamageDelta("gunner", 35.0f, 100.0f, false)
+			),
+			320.0f, 700.0f, false
+		);
+		HitcamDamageSummary summary = XRayProjection.extractHitcamDamageSummary(comboHit, abrams.spec());
+		assertEquals(2, summary.moduleIcons().size());
+		assertEquals(MiniIcon.BREECH, summary.moduleIcons().get(0).icon());
+		assertEquals(DamageTier.DESTROYED, summary.moduleIcons().get(0).tier());
+		assertEquals(MiniIcon.ENGINE, summary.moduleIcons().get(1).icon());
+		assertEquals(2, summary.crewEntries().size());
+		assertEquals("driver", summary.crewEntries().get(0).label());
+		assertEquals("gunner", summary.crewEntries().get(1).label());
+		assertEquals(1, summary.knockedOutCrewCount());
 
 		// Verify anti-clutter spall cap limits dense 18-ray server cones to at most 10 clean rays.
 		List<SpallRay> manyRays = new java.util.ArrayList<>(18);

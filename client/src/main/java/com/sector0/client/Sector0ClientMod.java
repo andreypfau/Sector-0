@@ -2,6 +2,7 @@ package com.sector0.client;
 
 import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.hud.Sector0HudRenderer;
+import com.sector0.client.hud.VehicleXRayPipRenderer;
 import com.sector0.client.input.CameraShakeController;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.Sector0Keybinds;
@@ -30,6 +31,7 @@ import com.sector0.client.vfx.ShellCasingPool;
 import java.util.Optional;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.PictureInPictureRendererRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -99,6 +101,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return AUDIO_ENGINE;
 	}
 
+	public static DecalTextureAtlas decalAtlas() {
+		return DECAL_ATLAS;
+	}
+
 	@Override
 	public void onInitializeClient() {
 		Sector0Network.register(WORLD_STATE);
@@ -107,6 +113,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		Sector0WorldRenderer.setVfxRenderer(VFX_RENDERER);
 		Sector0WorldRenderer.register(WORLD_STATE, ASSET_REGISTRY);
 		Sector0Keybinds.register(WORLD_STATE, ASSET_REGISTRY, INPUT_CONTROLLER);
+		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.OwnTankHologramRenderer());
+		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
 		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
 		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);

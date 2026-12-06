@@ -1,22 +1,34 @@
 package com.sector0.client.hud;
 
 import com.sector0.client.Sector0ClientMod;
-import com.sector0.client.hud.VehicleHologramRenderer.ProjectedHologram;
-import com.sector0.client.hud.XRayProjection.CutawaySpan;
-import com.sector0.client.hud.XRayProjection.ModuleCallout;
-import com.sector0.client.hud.XRayProjection.ProjectedModule;
-import com.sector0.client.hud.XRayProjection.ProjectedSegment;
-import com.sector0.client.hud.XRayProjection.ProjectedXRay;
+import com.sector0.client.hud.HudIconAtlas.ActionIcon;
+import com.sector0.client.hud.HudIconAtlas.MiniIcon;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.DamageVisualTier;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.InternalBox;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.ModelBounds;
+import com.sector0.client.hud.VehicleXRay3DMeshBuilder.ModuleVisualState;
+import com.sector0.client.hud.VehicleXRayPipRenderer.HitcamBallistics;
+import com.sector0.client.hud.VehicleXRayPipRenderer.OwnTankHologramState;
+import com.sector0.client.hud.VehicleXRayPipRenderer.SceneData;
+import com.sector0.client.hud.VehicleXRayPipRenderer.XRayHitcamState;
+import com.sector0.client.hud.XRayProjection.DamagedCrewEntry;
+import com.sector0.client.hud.XRayProjection.DamagedModuleIcon;
+import com.sector0.client.hud.XRayProjection.HitcamDamageSummary;
 import com.sector0.client.input.BallisticReticleMath;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleRigSolver;
+import com.sector0.client.model.VehicleRigSolver.RigPose;
 import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.ModuleDef;
+import com.sector0.client.model.VehicleSpec.ModuleKind;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.model.VehicleSpec.SeatRole;
 import com.sector0.client.model.VehicleSpec.ShellDef;
+import com.sector0.client.model.VehicleSpec.ShellKind;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
@@ -24,8 +36,10 @@ import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.protocol.Sector0Messages.XRayHit;
 import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaTelemetryCollector.HudRect;
@@ -38,8 +52,10 @@ import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
@@ -47,6 +63,7 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.ClipContext;
@@ -171,10 +188,11 @@ public final class Sector0HudRenderer {
 		}
 
 		if (xrayActive) {
-			int boxW = screenW < 480 ? 124 : (screenW < 540 ? 140 : XRayProjection.DEFAULT_WIDTH);
-			int boxH = screenH < 260 ? 62 : XRayProjection.DEFAULT_HEIGHT;
-			int totalH = 11 + boxH + 31;
-			int x0 = Math.max(8, screenW - boxW - 8);
+			int boxW = screenW < 480 ? 132 : (screenW < 540 ? 148 : 184);
+			int boxH = screenH < 260 ? 64 : (screenH < 320 ? 74 : 94);
+			int footerH = screenH < 260 ? 30 : 34;
+			int totalH = 12 + boxH + footerH;
+			int x0 = Math.max(8, screenW - boxW - 6);
 			xray = new HudRect("xray", x0, 34, boxW, totalH);
 		}
 
@@ -190,17 +208,16 @@ public final class Sector0HudRenderer {
 				opticsHeader = new HudRect("optics_header", cx - optW / 2, 34, optW, 11);
 			}
 
-			int telW = screenW < 520 ? 110 : 134;
+			int telW = screenW < 520 ? 108 : 134;
 			int telH = 20;
 			telemetry = new HudRect("telemetry", 8, screenH - telH - 4, telW, telH);
 
-			int holoW = screenH < 260 ? 74 : VehicleHologramRenderer.DEFAULT_WIDTH;
-			int holoH = screenH < 260 ? 74 : VehicleHologramRenderer.DEFAULT_HEIGHT;
-			hologram = new HudRect("hologram", 8, telemetry.y() - 4 - holoH, holoW, holoH);
+			int holoSize = screenH < 280 ? 76 : (screenH < 340 ? 88 : 98);
+			hologram = new HudRect("hologram", 8, telemetry.y() - 4 - holoSize, holoSize, holoSize);
 
-			int barH = 26;
+			int barH = screenH < 280 ? 28 : 34;
 			int telRight = telemetry.x() + telemetry.w();
-			int barW = Math.min(284, Math.max(180, screenW - telRight - 14));
+			int barW = Math.min(256, Math.max(190, screenW - telRight - 14));
 			int barX = Math.max((screenW - barW) / 2, telRight + 6);
 			barX = Math.min(barX, Math.max(telRight + 6, screenW - barW - 4));
 			weaponBar = new HudRect("weapon_bar", barX, screenH - barH - 4, barW, barH);
@@ -461,7 +478,7 @@ public final class Sector0HudRenderer {
 
 		renderDualReticle(gfx, client, cam, viewProj, interp, activeWeapon, curr, optics, layout.reticle(), fovDeg, screenW, screenH);
 		renderCompass(gfx, font, cam, interp, layout.compass());
-		renderHologramAndTelemetry(gfx, font, va, interp, seatDef, curr, layout.hologram(), layout.telemetry());
+		renderHologramAndTelemetry(gfx, font, cam, va, interp, seatDef, curr, layout.hologram(), layout.telemetry());
 		renderWeaponBar(gfx, font, spec, activeWeapon, curr, optics, layout.weaponBar());
 	}
 
@@ -850,6 +867,7 @@ public final class Sector0HudRenderer {
 	private static void renderHologramAndTelemetry(
 		GuiGraphicsExtractor gfx,
 		Font font,
+		Camera cam,
 		VehicleAssets va,
 		InterpolatedVehiclePose interp,
 		SeatDef seatDef,
@@ -857,22 +875,72 @@ public final class Sector0HudRenderer {
 		HudRect holoRect,
 		HudRect telRect
 	) {
+		HudIconAtlas.ensureUploaded();
 		int flags = curr.flags();
 		int crewMask = curr.tick() == 0 && curr.crewAliveMask() == 0 ? 0b1111 : curr.crewAliveMask();
+		int aliveCount = Integer.bitCount(crewMask & 0xF);
 
 		if (holoRect != null) {
 			recordQaHudRect(holoRect);
-			ProjectedHologram hologram = VehicleHologramRenderer.project(
-				va.spec(),
-				va.geo(),
-				interp.hullBones(),
-				curr.moduleHealth(),
-				flags,
-				crewMask,
-				holoRect.w(),
-				holoRect.h()
+
+			int hx = holoRect.x();
+			int hy = holoRect.y();
+			int hw = holoRect.w();
+			int hh = holoRect.h();
+
+			// Frameless ultra-soft War Thunder radial shadow vignette (3 feather bands, zero hard edge)
+			int r = Math.min(hw, hh) / 2;
+			int cx = hx + hw / 2;
+			int cy = hy + hh / 2;
+			drawSoftCircleBackdrop(gfx, cx, cy, r - 1, 0x18060A0E);
+			drawSoftCircleBackdrop(gfx, cx, cy, Math.round(r * 0.80f), 0x1C080D12);
+			drawSoftCircleBackdrop(gfx, cx, cy, Math.round(r * 0.56f), 0x180A1016);
+
+			// Rotate hull relative to camera look direction so hull angling ("diamond/ромб") & turret match WT!
+			Vector3fc camFwd = cam.forwardVector();
+			double camAzRad = Math.atan2(camFwd.x(), -camFwd.z());
+			Vector3f hullFwd = interp.chassisRot().transform(new Vector3f(0.0f, 0.0f, -1.0f));
+			double hullAzRad = Math.atan2(hullFwd.x, -hullFwd.z);
+			float viewYawRad = (float) -(hullAzRad - camAzRad);
+			float viewPitchRad = 0.76f; // ~43.5 deg high 3/4 isometric War Thunder view
+
+			VehicleSpec spec = va.spec();
+			Map<String, ModuleVisualState> visualStates = buildLiveModuleVisualStates(spec, curr.moduleHealth(), flags, crewMask);
+			DamageVisualTier leftTrackTier = resolveLiveTrackTier("left_track", curr.moduleHealth());
+			DamageVisualTier rightTrackTier = resolveLiveTrackTier("right_track", curr.moduleHealth());
+
+			List<InternalBox> internalBoxes = VehicleXRay3DMeshBuilder.buildInternalModules(
+				spec, interp.hullBones(), visualStates,
+				curr.bustleAmmoCount(), curr.hullAmmoCount(), false
 			);
-			VehicleHologramRenderer.render(gfx, hologram, holoRect.x(), holoRect.y());
+			ModelBounds bounds = VehicleXRay3DMeshBuilder.computeModelBounds(va.geo(), spec, interp.hullBones());
+			float pipScale = (Math.min(hw, hh) * 0.50f) / Math.max(2.6f, bounds.radiusM());
+
+			SceneData scene = new SceneData(
+				va,
+				interp.hullBones(),
+				interp.leftOffsets(),
+				interp.rightOffsets(),
+				interp.leftTrackDist(),
+				interp.rightTrackDist(),
+				bounds,
+				internalBoxes,
+				leftTrackTier,
+				rightTrackTier,
+				viewYawRad,
+				viewPitchRad,
+				1.0f,
+				false,
+				null
+			);
+			gfx.guiRenderState.addPicturesInPictureState(
+				new OwnTankHologramState(scene, hx, hy, hx + hw, hy + hh, pipScale, null)
+			);
+
+			// War Thunder bottom-left crew helmet icon + live crew count inside hologram corner
+			int crewIconColor = aliveCount >= 3 ? 0xFFEAF2F8 : (aliveCount >= 2 ? COLOR_WARN : COLOR_ALERT);
+			drawActionIcon(gfx, ActionIcon.CREW_HELMET, hx + 2, hy + hh - 13, 12, crewIconColor);
+			gfx.text(font, Integer.toString(aliveCount), hx + 15, hy + hh - 11, crewIconColor);
 
 			// Pulsing FIRE / BLOWOUT alert badge only when active
 			boolean fire = (flags & Sector0Flags.FLAG_FIRE_ACTIVE) != 0;
@@ -882,8 +950,8 @@ public final class Sector0HudRenderer {
 				String alert = fire ? "FIRE" : "BLOWOUT";
 				int baseColor = fire ? COLOR_ALERT : COLOR_WARN;
 				int aw = font.width(alert) + 6;
-				gfx.fill(holoRect.x(), holoRect.y(), holoRect.x() + aw, holoRect.y() + 10, withAlpha(0xC8240808, pulse));
-				gfx.text(font, alert, holoRect.x() + 3, holoRect.y() + 1, withAlpha(baseColor, pulse));
+				gfx.fill(hx, hy, hx + aw, hy + 10, withAlpha(0xCC240808, pulse));
+				gfx.text(font, alert, hx + 3, hy + 1, withAlpha(baseColor, pulse));
 			}
 		}
 
@@ -913,18 +981,11 @@ public final class Sector0HudRenderer {
 				gfx.text(font, rpm + " RPM", cursor, y1, TEXT_MUTED);
 			}
 
-			// Line 2: Seat tag + crew counter (plus crew-swap timer when active)
+			// Line 2: Seat tag (plus crew-swap timer when active; live crew count sits on hologram helmet icon)
 			String seatTag = formatCompactSeatLabel(seatDef);
-			int aliveCount = Integer.bitCount(crewMask & 0xF);
-			int crewColor = aliveCount >= 3 ? TEXT_MUTED : (aliveCount >= 2 ? COLOR_WARN : COLOR_ALERT);
 			gfx.text(font, seatTag, x, y2, COLOR_CYAN);
-			int c2 = x + font.width(seatTag);
-			gfx.text(font, sep, c2, y2, TEXT_DIM);
-			c2 += font.width(sep);
-			String crewTxt = aliveCount + "/4";
-			gfx.text(font, crewTxt, c2, y2, crewColor);
 			if (curr.crewSwapTimerS().isPresent()) {
-				c2 += font.width(crewTxt) + 4;
+				int c2 = x + font.width(seatTag) + 4;
 				gfx.text(font, String.format(Locale.ROOT, "SWP %.1fs", curr.crewSwapTimerS().get()), c2, y2, COLOR_WARN);
 			}
 		}
@@ -942,6 +1003,7 @@ public final class Sector0HudRenderer {
 		if (rect == null) {
 			return;
 		}
+		HudIconAtlas.ensureUploaded();
 		recordQaHudRect(rect);
 
 		int flags = curr.flags();
@@ -949,6 +1011,8 @@ public final class Sector0HudRenderer {
 		int selectedSlot = Math.clamp(curr.selectedAmmoSlot(), 0, 2);
 		float reload = Math.clamp(curr.reloadProgress(), 0.0f, 1.0f);
 		boolean breechDmg = (flags & Sector0Flags.FLAG_BREECH_DISABLED) != 0;
+		boolean crewSwapping = curr.crewSwapTimerS().isPresent();
+		boolean compact = rect.h() < 32;
 
 		List<String> ammoIds = activeWeapon != null && !activeWeapon.ammoIds().isEmpty()
 			? activeWeapon.ammoIds()
@@ -959,101 +1023,111 @@ public final class Sector0HudRenderer {
 		int y = rect.y();
 		int h = rect.h();
 		int rightEdge = rect.x() + rect.w();
+		int slotW = compact ? 28 : 34;
+		int iconSz = compact ? 15 : 18;
+		int keyBandH = compact ? 8 : 9;
 
 		boolean isRcws = activeWeapon != null && activeWeapon.role() == WeaponRole.RCWS_MG;
 		if (isRcws) {
-			String top = compactRcwsLabel(activeWeapon);
-			int slotW = Math.clamp(font.width(top) + 8, 46, 66);
-			if (x + slotW <= rightEdge) {
-				gfx.fill(x, y, x + slotW, y + h, PILL_ACTIVE_BG);
-				gfx.horizontalLine(x, x + slotW - 1, y, COLOR_CYAN);
-				gfx.fill(x, y + h - 2, x + slotW, y + h, COLOR_READY);
-				gfx.text(font, top, x + 4, y + 3, TEXT_BRIGHT);
-				gfx.text(font, formatWeaponSlotCount(WeaponRole.RCWS_MG, true, false, totalAmmo), x + 4, y + 13, COLOR_READY);
-				x += slotW + 2;
+			int rcwsW = compact ? 44 : 52;
+			if (x + rcwsW <= rightEdge) {
+				drawActionSlotFrame(gfx, x, y, rcwsW, h, keyBandH, true, false, 1.0f, COLOR_READY);
+				gfx.centeredText(font, "12.7", x + rcwsW / 2, y + 1, TEXT_BRIGHT);
+				drawActionIcon(gfx, ActionIcon.BULLET, x + (rcwsW - iconSz) / 2, y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2), iconSz, 0xFFFFFFFF);
+				gfx.text(font, "RDY", x + rcwsW - font.width("RDY") - 2, y + h - 9, COLOR_READY);
+				x += rcwsW + 2;
 			}
 		} else {
-			// Ammo slot pills: [1] APFSDS, [2] HEAT, [3] HE
+			// War Thunder square pictorial shell slots: [1 AP], [2 HT], [3 HE]
 			for (int i = 0; i < slotCount; i++) {
-				boolean active = i == selectedSlot || slotCount == 1;
-				String shortTag = compactAmmoTag(ammoIds.get(i));
-				String top = (i + 1) + " " + shortTag;
-				int ammoSlotW = Math.clamp(font.width(top) + 6, 30, 52);
-				if (x + ammoSlotW > rightEdge) {
+				if (x + slotW > rightEdge) {
 					break;
 				}
-				int pillBg = active ? PILL_ACTIVE_BG : PILL_BG;
-				gfx.fill(x, y, x + ammoSlotW, y + h, pillBg);
+				boolean active = i == selectedSlot || slotCount == 1;
+				String shellId = ammoIds.get(i);
+				ShellKind shellKind = spec.findShell(shellId).map(ShellDef::kind).orElseGet(() -> guessShellKind(shellId));
+				ActionIcon icon = ActionIcon.forShellKind(shellKind);
+				int barCol = reloadArcColor(reload, breechDmg, crewSwapping);
 
-				if (active) {
-					int accent = breechDmg ? COLOR_ALERT : (reload >= 0.999f ? TEXT_BRIGHT : COLOR_WARN);
-					gfx.horizontalLine(x, x + ammoSlotW - 1, y, accent);
-					int fillW = Math.round(ammoSlotW * (breechDmg ? 1.0f : reload));
-					int barCol = reloadArcColor(reload, breechDmg, curr.crewSwapTimerS().isPresent());
-					if (fillW > 0) {
-						gfx.fill(x, y + h - 2, x + fillW, y + h, barCol);
-					}
-				} else {
-					gfx.horizontalLine(x, x + ammoSlotW - 1, y + h - 1, 0x44485864);
-				}
+				drawActionSlotFrame(gfx, x, y, slotW, h, keyBandH, active, breechDmg && active, active ? reload : 1.0f, barCol);
 
-				gfx.text(font, top, x + 3, y + 3, active ? TEXT_BRIGHT : TEXT_MUTED);
+				// Top header: hotkey + compact shell type ("1 AP", "2 HT", "3 HE") with zero bottom collision!
+				String hdr = compact ? Integer.toString(i + 1) : (i + 1) + " " + microShellLabel(shellKind);
+				gfx.centeredText(font, hdr, x + slotW / 2, y + 1, active ? TEXT_BRIGHT : TEXT_MUTED);
 
+				// Centered crisp pictorial shell icon (shifted slightly up clear of bottom-right count)
+				int iconX = x + (slotW - iconSz) / 2;
+				int iconY = y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2);
+				int iconTint = active
+					? (totalAmmo == 0 ? 0x88FF7070 : 0xFFFFFFFF)
+					: (totalAmmo == 0 ? 0x55888888 : 0xB8DCE6EE);
+				drawActionIcon(gfx, icon, iconX, iconY, iconSz, iconTint);
+
+				// Bottom-right shadowed ammo count (or DMG if breech broken)
 				String countTxt = formatWeaponSlotCount(WeaponRole.MAIN_CANNON, active, breechDmg, totalAmmo);
-				int countColor;
-				if (breechDmg && active) {
-					countColor = COLOR_ALERT;
-				} else if (active) {
-					countColor = totalAmmo == 0 ? COLOR_ALERT : (totalAmmo <= 4 ? COLOR_WARN : TEXT_BRIGHT);
-				} else {
-					countColor = totalAmmo == 0 ? COLOR_ALERT : TEXT_DIM;
+				if (active || totalAmmo == 0) {
+					int countColor = (breechDmg && active)
+						? COLOR_ALERT
+						: (totalAmmo == 0 ? COLOR_ALERT : (totalAmmo <= 4 ? COLOR_WARN : TEXT_BRIGHT));
+					int cw = font.width(countTxt);
+					gfx.text(font, countTxt, x + slotW - cw - 2, y + h - 9, countColor);
 				}
-				gfx.text(font, countTxt, x + 3, y + 13, countColor);
-				x += ammoSlotW + 2;
+				x += slotW + 2;
 			}
 		}
 
-		// Hairline divider
+		// Subtle vertical separator between shells and consumables
 		if (x + 4 < rightEdge) {
 			gfx.verticalLine(x + 1, y + 3, y + h - 4, HAIRLINE_MUTED);
-			x += 4;
+			x += 5;
 		}
 
-		// Smoke & FPE compact badges
-		int utilW = 34;
+		// [G] Smoke Grenades pictorial square slot
+		int utilW = compact ? 24 : 28;
 		int smoke = curr.smokeCharges();
 		if (x + utilW <= rightEdge) {
-			gfx.fill(x, y, x + utilW, y + h, PILL_BG);
-			gfx.horizontalLine(x, x + utilW - 1, y + h - 1, smoke > 0 ? 0x668CA4B4 : 0x4438444C);
-			gfx.text(font, "G SMK", x + 2, y + 3, smoke > 0 ? TEXT_MUTED : TEXT_DIM);
-			gfx.text(font, Integer.toString(smoke), x + 2, y + 13, smoke > 0 ? TEXT_BRIGHT : TEXT_DIM);
+			drawActionSlotFrame(gfx, x, y, utilW, h, keyBandH, false, false, 1.0f, HAIRLINE_MUTED);
+			gfx.centeredText(font, "G", x + utilW / 2, y + 1, smoke > 0 ? TEXT_MUTED : TEXT_DIM);
+			int iconX = x + (utilW - iconSz) / 2;
+			int iconY = y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2);
+			drawActionIcon(gfx, ActionIcon.SMOKE, iconX, iconY, iconSz, smoke > 0 ? 0xFFEAF2F8 : 0x55707C84);
+			String sCnt = Integer.toString(smoke);
+			gfx.text(font, sCnt, x + utilW - font.width(sCnt) - 2, y + h - 9, smoke > 0 ? TEXT_BRIGHT : TEXT_DIM);
 			x += utilW + 2;
 		}
 
+		// [6] Fire Extinguisher (FPE) pictorial square slot (pulses crimson when on fire!)
 		int fpe = curr.fpeCharges();
 		boolean onFire = (flags & Sector0Flags.FLAG_FIRE_ACTIVE) != 0;
 		if (x + utilW <= rightEdge) {
-			gfx.fill(x, y, x + utilW, y + h, onFire ? 0x9C441010 : PILL_BG);
-			gfx.horizontalLine(x, x + utilW - 1, y + h - 1, onFire ? COLOR_ALERT : (fpe > 0 ? 0x668CA4B4 : COLOR_ALERT));
-			gfx.text(font, "6 FPE", x + 2, y + 3, onFire ? COLOR_WARN : (fpe > 0 ? TEXT_MUTED : COLOR_ALERT));
-			gfx.text(font, Integer.toString(fpe), x + 2, y + 13, fpe > 0 ? TEXT_BRIGHT : COLOR_ALERT);
-			x += utilW + 4;
+			drawActionSlotFrame(gfx, x, y, utilW, h, keyBandH, onFire, onFire, 1.0f, onFire ? COLOR_ALERT : HAIRLINE_MUTED);
+			gfx.centeredText(font, "6", x + utilW / 2, y + 1, onFire ? COLOR_WARN : (fpe > 0 ? TEXT_MUTED : COLOR_ALERT));
+			int iconX = x + (utilW - iconSz) / 2;
+			int iconY = y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2);
+			drawActionIcon(gfx, ActionIcon.FPE, iconX, iconY, iconSz, fpe > 0 ? 0xFFFFFFFF : 0x55886060);
+			String fCnt = Integer.toString(fpe);
+			gfx.text(font, fCnt, x + utilW - font.width(fCnt) - 2, y + h - 9, fpe > 0 ? TEXT_BRIGHT : COLOR_ALERT);
+			x += utilW + 5;
 		}
 
-		// Compact system status micro-badges with visible keybind hints (T STAB / L LGT / FLIR / NVG)
+		// Compact system status micro-chips with keybind hints (T STAB, L LGT, FLIR/NVG/LRF)
 		int remW = rightEdge - x;
 		if (remW >= 24) {
 			boolean stab = (flags & Sector0Flags.FLAG_STABILIZER) != 0;
 			boolean lgt = (flags & Sector0Flags.FLAG_HEADLIGHTS) != 0;
-			String stabLabel = "T STAB";
-			String lgtLabel = "L LGT";
-			gfx.text(font, stabLabel, x, y + 3, stab ? COLOR_READY : TEXT_DIM);
-			int lgtX = x + font.width(stabLabel) + 4;
+			int row1Y = y + (compact ? 3 : 5);
+			int row2Y = y + (compact ? 15 : 19);
+
+			String stabTxt = remW >= 54 ? "T STAB" : "STB";
+			gfx.text(font, stabTxt, x, row1Y, stab ? COLOR_READY : TEXT_DIM);
+			int lgtX = x + font.width(stabTxt) + 4;
+			String lgtTxt = "L LGT";
 			boolean drewLgtTop = false;
-			if (lgtX + font.width(lgtLabel) <= rightEdge) {
-				gfx.text(font, lgtLabel, lgtX, y + 3, lgt ? COLOR_WARN : TEXT_DIM);
+			if (lgtX + font.width(lgtTxt) <= rightEdge) {
+				gfx.text(font, lgtTxt, lgtX, row1Y, lgt ? COLOR_WARN : TEXT_DIM);
 				drewLgtTop = true;
 			}
+
 			String sensorTxt;
 			int sensorCol;
 			if (optics.isFlirActive()) {
@@ -1072,14 +1146,48 @@ public final class Sector0HudRenderer {
 				sensorTxt = "OPT";
 				sensorCol = TEXT_DIM;
 			}
-			gfx.text(font, sensorTxt, x, y + 13, sensorCol);
+			gfx.text(font, sensorTxt, x, row2Y, sensorCol);
 			if (!drewLgtTop) {
 				int lgtBotX = x + font.width(sensorTxt) + 4;
-				if (lgtBotX + font.width(lgtLabel) <= rightEdge) {
-					gfx.text(font, lgtLabel, lgtBotX, y + 13, lgt ? COLOR_WARN : TEXT_DIM);
+				if (lgtBotX + font.width("LGT") <= rightEdge) {
+					gfx.text(font, "LGT", lgtBotX, row2Y, lgt ? COLOR_WARN : TEXT_DIM);
 				}
 			}
 		}
+	}
+
+	private static void drawActionSlotFrame(
+		GuiGraphicsExtractor gfx,
+		int x, int y, int w, int h,
+		int keyBandH,
+		boolean active,
+		boolean alert,
+		float reload,
+		int accentColor
+	) {
+		int bodyBg = alert ? 0xA83A0C0E : (active ? 0xB4141F28 : 0x8C0A0F14);
+		int hdrBg = active ? 0xCC1E2C38 : 0xAA070B0F;
+		gfx.fill(x, y, x + w, y + h, bodyBg);
+		gfx.fill(x, y, x + w, y + keyBandH, hdrBg);
+
+		// Bottom-to-top translucent reload fill wipe inside the active slot (War Thunder style!)
+		if (active && !alert && reload < 0.999f) {
+			int innerH = Math.max(1, h - keyBandH - 2);
+			int fillH = Math.round(innerH * Math.clamp(reload, 0.0f, 1.0f));
+			if (fillH > 0) {
+				gfx.fill(x + 1, y + h - 2 - fillH, x + w - 1, y + h - 2, withAlpha(accentColor, 0.28f));
+			}
+			int barW = Math.round(w * Math.clamp(reload, 0.0f, 1.0f));
+			if (barW > 0) {
+				gfx.fill(x, y + h - 2, x + barW, y + h, accentColor);
+			}
+		} else if (active) {
+			gfx.fill(x, y + h - 2, x + w, y + h, alert ? COLOR_ALERT : COLOR_READY);
+		}
+
+		int borderColor = alert ? COLOR_ALERT : (active ? 0xF0EAF4FC : 0x70566A78);
+		gfx.outline(x, y, w, h, borderColor);
+		gfx.horizontalLine(x + 1, x + w - 2, y + keyBandH, 0x553A4A56);
 	}
 
 	private static void renderXRayHitcam(
@@ -1090,181 +1198,343 @@ public final class Sector0HudRenderer {
 		ActiveXRayHit active,
 		HudRect rect
 	) {
+		XRayHit hit = active.hit();
+		float age = active.ageSeconds();
+		float alpha = XRayProjection.fadeAlpha(age);
+		if (alpha <= 0.01f) {
+			return;
+		}
 		final VehicleAssets va;
 		try {
-			va = assets.get(active.hit().targetSpecId());
+			va = assets.get(hit.targetSpecId());
 		} catch (RuntimeException ex) {
 			return;
 		}
+		HudIconAtlas.ensureUploaded();
+		recordQaHudRect(rect);
+
+		VehicleSpec spec = va.spec();
 		List<ModuleStatusEntry> targetHealth = worldState
-			.vehicle(active.hit().targetVehicleId())
+			.vehicle(hit.targetVehicleId())
 			.map(v -> v.currState().moduleHealth())
 			.orElse(List.of());
 
-		int boxW = rect.w();
-		int boxH = Math.max(40, rect.h() - 42);
-		ProjectedXRay proj = XRayProjection.project(
-			active.hit(),
-			va.spec(),
-			va.geo(),
-			targetHealth,
-			boxW,
-			boxH,
-			active.ageSeconds()
-		).orElse(null);
-		if (proj == null || proj.alpha() <= 0.01f) {
-			return;
-		}
-
-		recordQaHudRect(rect);
-
-		float alpha = proj.alpha();
 		int x0 = rect.x();
 		int y0 = rect.y();
-		int boxY = y0 + 11;
+		int boxW = rect.w();
+		int footerH = rect.h() < 115 ? 30 : 34;
+		int boxH = Math.max(48, rect.h() - 12 - footerH);
+		int boxY = y0 + 12;
 		int totalH = rect.h();
 
-		// Crisp dark military cutaway card with subtle slate hairline border
-		gfx.fill(x0, y0, x0 + boxW, y0 + totalH, withAlpha(0xCC0A0F14, alpha));
-		gfx.outline(x0, y0, boxW, totalH, withAlpha(0x885A7282, alpha));
-		gfx.horizontalLine(x0 + 1, x0 + boxW - 2, boxY - 1, withAlpha(0x553C505E, alpha));
+		// Sleek dark translucent War Thunder hit-cam backdrop (no heavy chrome)
+		gfx.fill(x0, y0, x0 + boxW, y0 + totalH, withAlpha(0xB8080D12, alpha));
+		gfx.outline(x0, y0, boxW, totalH, withAlpha(0x78566876, alpha));
+		gfx.horizontalLine(x0 + 1, x0 + boxW - 2, boxY - 1, withAlpha(0x48384A56, alpha));
 
-		String hdr = proj.shellId().toUpperCase(Locale.ROOT);
-		gfx.text(font, hdr, x0 + 4, y0 + 2, withAlpha(TEXT_BRIGHT, alpha));
-
-		// Cached 2D filled cutaway silhouette bands (tracks, sloped hull, turret)
-		for (CutawaySpan span : proj.cutawaySpans()) {
-			gfx.fill(
-				x0 + span.x0(),
-				boxY + span.y0(),
-				x0 + span.x1(),
-				boxY + span.y1(),
-				withAlpha(span.argb(), alpha)
-			);
-		}
-
-		// Clean outer contour lines via single-quad GPU rotation (zero 1x1 Bresenham lag)
-		int hullEdge = withAlpha(0xCC7B92A0, alpha);
-		int turretEdge = withAlpha(0xE0A8C2D2, alpha);
-		for (ProjectedSegment seg : proj.hullOutline()) {
-			drawThickLineGpu(gfx, x0 + seg.x0(), boxY + seg.y0(), x0 + seg.x1(), boxY + seg.y1(), 1.0f, hullEdge);
-		}
-		ProjectedSegment barrel = proj.barrelSegment();
-		for (ProjectedSegment seg : proj.turretOutline()) {
-			if (seg == barrel) {
-				continue;
-			}
-			drawThickLineGpu(gfx, x0 + seg.x0(), boxY + seg.y0(), x0 + seg.x1(), boxY + seg.y1(), 1.0f, turretEdge);
-		}
-		if (barrel != null) {
-			drawThickLineGpu(
-				gfx,
-				x0 + barrel.x0(), boxY + barrel.y0(),
-				x0 + barrel.x1(), boxY + barrel.y1(),
-				2.2f, withAlpha(0xE8BFD4E0, alpha)
-			);
-		}
-
-		// Pass 1: undamaged internal modules in dim steel-slate with crisp 1px dark separator
-		int modSep = withAlpha(0xAA0C1218, alpha);
-		for (ProjectedModule mod : proj.modules()) {
-			boolean revealedHit = mod.damagedByHit() && mod.revealAlpha() > 0.02f;
-			if (revealedHit) {
-				continue;
-			}
-			int mx0 = x0 + Math.round(mod.centerX() - mod.halfW());
-			int my0 = boxY + Math.round(mod.centerY() - mod.halfH());
-			int mx1 = Math.max(mx0 + 3, x0 + Math.round(mod.centerX() + mod.halfW()));
-			int my1 = Math.max(my0 + 3, boxY + Math.round(mod.centerY() + mod.halfH()));
-			gfx.fill(mx0, my0, mx1, my1, withAlpha(0x64546878, alpha));
-			gfx.outline(mx0, my0, mx1 - mx0, my1 - my0, modSep);
-		}
-		// Pass 2: struck modules rendered ON TOP in vivid War Thunder heat colors + crisp white highlight outline
-		for (ProjectedModule mod : proj.modules()) {
-			boolean revealedHit = mod.damagedByHit() && mod.revealAlpha() > 0.02f;
-			if (!revealedHit) {
-				continue;
-			}
-			int mx0 = x0 + Math.round(mod.centerX() - mod.halfW());
-			int my0 = boxY + Math.round(mod.centerY() - mod.halfH());
-			int mx1 = Math.max(mx0 + 3, x0 + Math.round(mod.centerX() + mod.halfW()));
-			int my1 = Math.max(my0 + 3, boxY + Math.round(mod.centerY() + mod.halfH()));
-			gfx.fill(mx0, my0, mx1, my1, withAlpha(mod.colorArgb(), alpha));
-			int border = mod.revealAlpha() < 0.85f ? 0xFFFFF4A8 : 0xFFF2F8FC;
-			gfx.outline(mx0, my0, mx1 - mx0, my1 - my0, withAlpha(border, alpha));
-		}
-
-		// Expanding spall cone rays (capped at 10 clean GPU-rotated rays)
-		int spallColor = withAlpha(0xFFFF8A24, alpha);
-		for (ProjectedSegment ray : proj.spallRays()) {
-			drawThickLineGpu(gfx, x0 + ray.x0(), boxY + ray.y0(), x0 + ray.x1(), boxY + ray.y1(), 1.0f, spallColor);
-		}
-
-		// Animated incoming white shell arrow streaking to impact point (0..0.22 s)
-		float[] inc = proj.incomingStart();
-		float[] ent = proj.entryPoint();
-		float incomingProg = Math.clamp(proj.shellProgress() / 0.65f, 0.0f, 1.0f);
-		float tipX = inc[0] + (ent[0] - inc[0]) * incomingProg;
-		float tipY = inc[1] + (ent[1] - inc[1]) * incomingProg;
-		int incColor = withAlpha(0xFFF4FAFF, alpha);
-		drawThickLineGpu(gfx, x0 + inc[0], boxY + inc[1], x0 + tipX, boxY + tipY, 1.5f, incColor);
-		drawArrowHeadGpu(gfx, x0 + inc[0], boxY + inc[1], x0 + tipX, boxY + tipY, 4.0f, incColor);
-
-		// Animated crisp cyan penetration path
-		int pathColor = withAlpha(0xFF3EEBFF, alpha);
-		List<float[]> pts = proj.pathPoints();
-		for (int i = 1; i < pts.size(); i++) {
-			float[] a = pts.get(i - 1);
-			float[] b = pts.get(i);
-			drawThickLineGpu(gfx, x0 + a[0], boxY + a[1], x0 + b[0], boxY + b[1], 1.8f, pathColor);
-		}
-
-		// Golden impact star & entry flash burst
-		int ex = x0 + Math.round(ent[0]);
-		int ey = boxY + Math.round(ent[1]);
-		if (proj.entryFlashAlpha() > 0.02f) {
-			float fa = proj.entryFlashAlpha() * alpha;
-			int r = Math.max(2, Math.round(5.0f * proj.entryFlashAlpha()));
-			gfx.horizontalLine(ex - r, ex + r, ey, withAlpha(0xFFFFF4A8, fa));
-			gfx.verticalLine(ex, ey - r, ey + r, withAlpha(0xFFFFF4A8, fa));
-			gfx.fill(ex - 2, ey - 2, ex + 3, ey + 3, withAlpha(0xFFFFCA3A, fa));
-		}
-		if (incomingProg >= 0.95f) {
-			gfx.horizontalLine(ex - 2, ex + 2, ey, withAlpha(0xFFFFE044, alpha));
-			gfx.verticalLine(ex, ey - 2, ey + 2, withAlpha(0xFFFFE044, alpha));
-			gfx.fill(ex - 1, ey - 1, ex + 2, ey + 2, withAlpha(0xFFFFF4A8, alpha));
-		}
-
-		int footerY = boxY + boxH + 1;
-		gfx.horizontalLine(x0 + 1, x0 + boxW - 2, footerY - 1, withAlpha(0x553C505E, alpha));
-
-		// Named Struck-Module Callout Row (up to 4 most severely damaged modules in exact damage colors)
-		int tagCursor = x0 + 4;
-		int tagMaxX = x0 + boxW - 4;
-		if (!proj.damagedCallouts().isEmpty() && proj.moduleRevealProgress() > 0.05f) {
-			for (ModuleCallout c : proj.damagedCallouts()) {
-				int tagW = font.width(c.tag());
-				if (tagCursor + tagW > tagMaxX) {
-					break;
-				}
-				gfx.fill(tagCursor - 1, footerY, tagCursor + tagW + 1, footerY + 9, withAlpha(0x78060A0E, alpha));
-				gfx.text(font, c.tag(), tagCursor, footerY + 1, withAlpha(c.colorArgb(), alpha));
-				tagCursor += tagW + 4;
-			}
-		}
-
-		if (proj.effectiveArmorMm() > 0.0f || proj.penetrationMm() > 0.0f) {
-			String armPen = String.format(Locale.ROOT, "EFF %.0fmm / PEN %.0fmm", proj.effectiveArmorMm(), proj.penetrationMm());
-			gfx.text(font, armPen, x0 + 4, footerY + 11, withAlpha(TEXT_MUTED, alpha));
-		}
-
-		String verdict = proj.verdictLabel();
-		int verdictColor = switch (verdict) {
+		// Top War Thunder header: shell tag left + crisp verdict title centered/right
+		String verdict = formatWarThunderVerdict(XRayProjection.verdictLabel(hit, spec));
+		int verdictColor = switch (XRayProjection.verdictLabel(hit, spec)) {
 			case "AMMO RACK", "CREW KO", "TARGET DESTROYED" -> COLOR_ALERT;
 			case "RICOCHET", "NON-PEN", "BLOWOUT" -> COLOR_WARN;
-			default -> proj.impactKind() == ImpactKind.PENETRATION ? COLOR_READY : TEXT_BRIGHT;
+			default -> hit.impactKind() == ImpactKind.PENETRATION ? COLOR_READY : TEXT_BRIGHT;
 		};
-		gfx.text(font, verdict, x0 + 4, footerY + 21, withAlpha(verdictColor, alpha));
+		String shellHdr = compactAmmoTag(hit.shellId());
+		gfx.text(font, shellHdr, x0 + 4, y0 + 2, withAlpha(TEXT_MUTED, alpha));
+		int vw = font.width(verdict);
+		int vx = Math.max(x0 + font.width(shellHdr) + 8, x0 + (boxW - vw) / 2);
+		if (vx + vw > x0 + boxW - 3) {
+			vx = Math.max(x0 + 4, x0 + boxW - vw - 3);
+		}
+		gfx.text(font, verdict, vx, y0 + 2, withAlpha(verdictColor, alpha));
+
+		// Solve REAL target vehicle .geo.json rig at exact struck turret orientation!
+		RigPose targetPose = new RigPose(
+			hit.targetTurretYawRad(),
+			hit.targetTurretPitchRad(),
+			0.0f, 0.0f,
+			new float[spec.tracksLeft().roadwheelCenters().size()],
+			new float[spec.tracksRight().roadwheelCenters().size()],
+			0.0f, 0.0f,
+			false
+		);
+		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(va.geo(), spec, targetPose);
+		ModelBounds bounds = VehicleXRay3DMeshBuilder.computeModelBounds(va.geo(), spec, hullBones);
+
+		float shellProg = XRayProjection.shellProgress(age);
+		float flashAlpha = XRayProjection.entryFlashAlpha(age);
+		float spallProg = XRayProjection.spallProgress(age);
+		float modReveal = XRayProjection.moduleRevealProgress(age);
+
+		Map<String, ModuleVisualState> visualStates = buildHitcamModuleVisualStates(spec, hit, targetHealth, modReveal);
+		DamageVisualTier leftTrackTier = resolveHitcamTrackTier("left_track", hit, targetHealth, modReveal);
+		DamageVisualTier rightTrackTier = resolveHitcamTrackTier("right_track", hit, targetHealth, modReveal);
+
+		List<InternalBox> internalBoxes = VehicleXRay3DMeshBuilder.buildInternalModules(
+			spec, hullBones, visualStates, -1, -1, true
+		);
+
+		HitcamBallistics ballistics = new HitcamBallistics(
+			XRayProjection.computeIncomingStartHull(hit),
+			hit.entryPoint(),
+			hit.pathPoints(),
+			hit.spallRays(),
+			shellProg,
+			flashAlpha,
+			spallProg
+		);
+
+		float viewYawRad = -XRayProjection.computeStruckSideViewYawRad(hit);
+		float viewPitchRad = 0.24f; // ~14 deg cinematic War Thunder hit-cam side elevation
+		float pipScale = Math.min(
+			(boxW * 0.48f) / Math.max(3.2f, bounds.halfZ() * 0.96f),
+			(boxH * 0.46f) / Math.max(1.4f, bounds.halfY() * 1.18f)
+		);
+
+		SceneData hitScene = new SceneData(
+			va,
+			hullBones,
+			new float[spec.tracksLeft().roadwheelCenters().size()],
+			new float[spec.tracksRight().roadwheelCenters().size()],
+			0.0f, 0.0f,
+			bounds,
+			internalBoxes,
+			leftTrackTier,
+			rightTrackTier,
+			viewYawRad,
+			viewPitchRad,
+			alpha,
+			true,
+			ballistics
+		);
+		gfx.guiRenderState.addPicturesInPictureState(
+			new XRayHitcamState(hitScene, x0 + 1, boxY, x0 + boxW - 1, boxY + boxH, pipScale, null)
+		);
+
+		// Bottom War Thunder Damage Icon Strip (module icons bottom-left, cubic crew icons & roles bottom-right!)
+		int footerY = boxY + boxH + 1;
+		gfx.horizontalLine(x0 + 1, x0 + boxW - 2, footerY - 1, withAlpha(0x48384A56, alpha));
+
+		HitcamDamageSummary summary = XRayProjection.extractHitcamDamageSummary(hit, spec);
+		boolean revealIcons = modReveal > 0.05f;
+		int iconRowY = footerY + 1;
+
+		// Left: damaged module pictorial icons (engine, breech, trans, ammo, fuel, track, ring)
+		int modIconX = x0 + 4;
+		int maxLeftX = x0 + (boxW * 3) / 5;
+		if (revealIcons) {
+			for (DamagedModuleIcon mi : summary.moduleIcons()) {
+				if (modIconX + 12 > maxLeftX) {
+					break;
+				}
+				drawMiniIcon(gfx, mi.icon(), modIconX, iconRowY, withAlpha(mi.colorArgb(), alpha));
+				modIconX += 13;
+			}
+		}
+
+		// Right: cubic Minecraft crewman damage icons (colored orange/red for struck crew!)
+		if (revealIcons && !summary.crewEntries().isEmpty()) {
+			int count = Math.min(4, summary.crewEntries().size());
+			int crewX = x0 + boxW - 4 - count * 13;
+			for (int i = 0; i < count; i++) {
+				DamagedCrewEntry ce = summary.crewEntries().get(i);
+				drawMiniIcon(gfx, MiniIcon.CREW, crewX + i * 13, iconRowY, withAlpha(ce.colorArgb(), alpha));
+			}
+		}
+
+		// Second footer row: armor/penetration on left, struck crew roles summary on right
+		int textRowY = footerY + 15;
+		if (hit.effectiveArmorMm() > 0.0f || hit.penetrationMm() > 0.0f) {
+			String armPen = String.format(Locale.ROOT, "%.0f / %.0fmm", hit.effectiveArmorMm(), hit.penetrationMm());
+			gfx.text(font, armPen, x0 + 4, textRowY, withAlpha(TEXT_MUTED, alpha));
+		}
+		if (revealIcons && !summary.crewEntries().isEmpty()) {
+			StringBuilder sb = new StringBuilder();
+			int shown = Math.min(2, summary.crewEntries().size());
+			for (int i = 0; i < shown; i++) {
+				if (i > 0) sb.append(", ");
+				sb.append(summary.crewEntries().get(i).label());
+			}
+			if (summary.crewEntries().size() > shown) {
+				sb.append(" +").append(summary.crewEntries().size() - shown);
+			}
+			String crewList = sb.toString();
+			int cw = font.width(crewList);
+			int worstCrewCol = summary.crewEntries().getFirst().colorArgb();
+			if (x0 + boxW - cw - 4 > x0 + 62) {
+				gfx.text(font, crewList, x0 + boxW - cw - 4, textRowY, withAlpha(worstCrewCol, alpha));
+			}
+		}
+	}
+
+	private static Map<String, ModuleVisualState> buildLiveModuleVisualStates(
+		VehicleSpec spec,
+		List<ModuleStatusEntry> moduleHealth,
+		int flags,
+		int crewAliveMask
+	) {
+		Map<String, ModuleStatusEntry> byId = new HashMap<>();
+		if (moduleHealth != null) {
+			for (ModuleStatusEntry e : moduleHealth) {
+				byId.put(e.id(), e);
+			}
+		}
+		Map<String, ModuleVisualState> out = new HashMap<>();
+		for (ModuleDef mod : spec.modules()) {
+			ModuleStatusEntry e = byId.get(mod.id());
+			DamageVisualTier tier = e != null
+				? VehicleXRay3DMeshBuilder.classifyTier(e.hpRatio(), e.destroyed())
+				: DamageVisualTier.INTACT;
+			if (mod.kind() == ModuleKind.ENGINE && (flags & Sector0Flags.FLAG_ENGINE_DISABLED) != 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.BREECH && (flags & Sector0Flags.FLAG_BREECH_DISABLED) != 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.DRIVER && (crewAliveMask & 0b0001) == 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.GUNNER && (crewAliveMask & 0b0010) == 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.LOADER && (crewAliveMask & 0b0100) == 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.COMMANDER && (crewAliveMask & 0b1000) == 0) {
+				tier = DamageVisualTier.DESTROYED;
+			}
+			out.put(mod.id(), new ModuleVisualState(tier, tier != DamageVisualTier.INTACT, 1.0f));
+		}
+		return out;
+	}
+
+	private static Map<String, ModuleVisualState> buildHitcamModuleVisualStates(
+		VehicleSpec spec,
+		XRayHit hit,
+		List<ModuleStatusEntry> targetHealth,
+		float revealAlpha
+	) {
+		Map<String, ModuleStatusEntry> liveById = new HashMap<>();
+		for (ModuleStatusEntry e : targetHealth) {
+			liveById.put(e.id(), e);
+		}
+		Map<String, ModuleDamageDelta> deltaById = new HashMap<>();
+		for (ModuleDamageDelta d : hit.moduleDeltas()) {
+			deltaById.put(d.id(), d);
+		}
+		Map<String, ModuleVisualState> out = new HashMap<>();
+		for (ModuleDef mod : spec.modules()) {
+			ModuleDamageDelta d = deltaById.get(mod.id());
+			if (d != null) {
+				float ratio = d.maxHp() > 1e-4f ? Math.clamp(d.newHp() / d.maxHp(), 0.0f, 1.0f) : (d.destroyed() ? 0.0f : 1.0f);
+				DamageVisualTier tier = VehicleXRay3DMeshBuilder.classifyTier(ratio, d.destroyed());
+				if (tier == DamageVisualTier.INTACT) {
+					tier = DamageVisualTier.LIGHT;
+				}
+				out.put(mod.id(), new ModuleVisualState(tier, true, revealAlpha));
+			} else {
+				ModuleStatusEntry live = liveById.get(mod.id());
+				DamageVisualTier tier = live != null
+					? VehicleXRay3DMeshBuilder.classifyTier(live.hpRatio(), live.destroyed())
+					: DamageVisualTier.INTACT;
+				out.put(mod.id(), new ModuleVisualState(tier, false, 0.0f));
+			}
+		}
+		return out;
+	}
+
+	private static DamageVisualTier resolveLiveTrackTier(String trackId, List<ModuleStatusEntry> health) {
+		if (health == null) {
+			return DamageVisualTier.INTACT;
+		}
+		for (ModuleStatusEntry e : health) {
+			if (trackId.equals(e.id())) {
+				return VehicleXRay3DMeshBuilder.classifyTier(e.hpRatio(), e.destroyed());
+			}
+		}
+		return DamageVisualTier.INTACT;
+	}
+
+	private static DamageVisualTier resolveHitcamTrackTier(
+		String trackId,
+		XRayHit hit,
+		List<ModuleStatusEntry> health,
+		float revealAlpha
+	) {
+		if (revealAlpha > 0.05f) {
+			for (ModuleDamageDelta d : hit.moduleDeltas()) {
+				if (trackId.equals(d.id())) {
+					float ratio = d.maxHp() > 1e-4f ? Math.clamp(d.newHp() / d.maxHp(), 0.0f, 1.0f) : (d.destroyed() ? 0.0f : 1.0f);
+					DamageVisualTier tier = VehicleXRay3DMeshBuilder.classifyTier(ratio, d.destroyed());
+					return tier == DamageVisualTier.INTACT ? DamageVisualTier.LIGHT : tier;
+				}
+			}
+		}
+		return resolveLiveTrackTier(trackId, health);
+	}
+
+	private static void drawActionIcon(GuiGraphicsExtractor gfx, ActionIcon icon, int x, int y, int drawSize, int tintArgb) {
+		gfx.blit(
+			GuiPipeline.TEXTURED,
+			HudIconAtlas.actionAtlasId(),
+			x, y,
+			(float) icon.uPx(), 0.0f,
+			drawSize, drawSize,
+			HudIconAtlas.ACTION_TILE_PX, HudIconAtlas.ACTION_TILE_PX,
+			HudIconAtlas.ACTION_ATLAS_W, HudIconAtlas.ACTION_ATLAS_H,
+			tintArgb
+		);
+	}
+
+	private static void drawMiniIcon(GuiGraphicsExtractor gfx, MiniIcon icon, int x, int y, int tintArgb) {
+		gfx.blit(
+			GuiPipeline.TEXTURED,
+			HudIconAtlas.miniAtlasId(),
+			x, y,
+			(float) icon.uPx(), 0.0f,
+			HudIconAtlas.MINI_TILE_PX, HudIconAtlas.MINI_TILE_PX,
+			HudIconAtlas.MINI_TILE_PX, HudIconAtlas.MINI_TILE_PX,
+			HudIconAtlas.MINI_ATLAS_W, HudIconAtlas.MINI_ATLAS_H,
+			tintArgb
+		);
+	}
+
+	private static void drawSoftCircleBackdrop(GuiGraphicsExtractor gfx, int cx, int cy, int r, int argb) {
+		if (r <= 2) {
+			return;
+		}
+		int rSq = r * r;
+		for (int dy = -r; dy <= r; dy += 2) {
+			int dx = (int) Math.sqrt(Math.max(0, rSq - dy * dy));
+			if (dx > 0) {
+				gfx.fill(cx - dx, cy + dy, cx + dx, Math.min(cy + r + 1, cy + dy + 2), argb);
+			}
+		}
+	}
+
+	private static ShellKind guessShellKind(String shellId) {
+		if (shellId == null) {
+			return ShellKind.APFSDS;
+		}
+		String lower = shellId.toLowerCase(Locale.ROOT);
+		if (lower.contains("heat") || lower.contains("m830")) return ShellKind.HEAT;
+		if (lower.contains("_he") || lower.contains("m908") || lower.endsWith("he")) return ShellKind.HE;
+		if (lower.contains("aphe")) return ShellKind.APHE;
+		if (lower.contains("762") || lower.contains("127")) return ShellKind.BULLET;
+		return ShellKind.APFSDS;
+	}
+
+	private static String microShellLabel(ShellKind kind) {
+		return switch (kind) {
+			case APFSDS -> "AP";
+			case HEAT -> "HT";
+			case HE -> "HE";
+			case APHE -> "AH";
+			case BULLET -> "MG";
+		};
+	}
+
+	private static String formatWarThunderVerdict(String shortVerdict) {
+		return switch (shortVerdict) {
+			case "CREW KO" -> "CREW KNOCKED OUT";
+			case "AMMO RACK" -> "AMMO DETONATED";
+			default -> shortVerdict;
+		};
 	}
 
 	private static boolean shouldShowMedical(MedicalState med) {

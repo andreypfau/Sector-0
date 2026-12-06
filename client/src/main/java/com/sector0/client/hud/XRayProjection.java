@@ -77,6 +77,20 @@ public final class XRayProjection {
 	public record ModuleCallout(String id, String tag, DamageTier tier, int colorArgb) {
 	}
 
+	public record DamagedModuleIcon(HudIconAtlas.MiniIcon icon, DamageTier tier, int colorArgb) {
+	}
+
+	public record DamagedCrewEntry(String id, String label, DamageTier tier, int colorArgb) {
+	}
+
+	public record HitcamDamageSummary(
+		List<DamagedModuleIcon> moduleIcons,
+		List<DamagedCrewEntry> crewEntries,
+		int totalCrewInSpec,
+		int knockedOutCrewCount
+	) {
+	}
+
 	public record ProjectedModule(
 		String id,
 		ModuleKind kind,
@@ -388,6 +402,82 @@ public final class XRayProjection {
 		float camX = 0.80f * px + 0.60f * inX;
 		float camZ = 0.80f * pz + 0.60f * inZ;
 		return (float) Math.atan2(camX, camZ);
+	}
+
+	/**
+	 * Computes hull-local incoming streak start point {@code 1.65 m} ahead of the armor entry point along impact direction.
+	 */
+	public static float[] computeIncomingStartHull(XRayHit hit) {
+		Objects.requireNonNull(hit, "hit");
+		Vector3f entry = safeVec3(hit.entryPoint());
+		Vector3f dir = estimateImpactDirection(hit, entry);
+		return new float[] {
+			entry.x - dir.x * INCOMING_STREAK_LEN_M,
+			entry.y - dir.y * INCOMING_STREAK_LEN_M,
+			entry.z - dir.z * INCOMING_STREAK_LEN_M
+		};
+	}
+
+	/**
+	 * Extracts structured War Thunder hit-cam footer data: deduplicated damaged module icons (bottom-left)
+	 * and damaged/knocked-out crew list (bottom-right), sorted by worst damage severity first.
+	 */
+	public static HitcamDamageSummary extractHitcamDamageSummary(XRayHit hit, VehicleSpec spec) {
+		Objects.requireNonNull(hit, "hit");
+		Map<HudIconAtlas.MiniIcon, DamagedModuleIcon> bestByIcon = new java.util.LinkedHashMap<>();
+		List<DamagedCrewEntry> crewEntries = new ArrayList<>();
+		int knockedOut = 0;
+
+		for (ModuleDamageDelta d : hit.moduleDeltas()) {
+			float ratio = d.maxHp() > 1e-4f ? Math.clamp(d.newHp() / d.maxHp(), 0.0f, 1.0f) : (d.destroyed() ? 0.0f : 1.0f);
+			DamageTier tier = classifyDamage(ratio, d.destroyed());
+			if (tier == DamageTier.HEALTHY) {
+				tier = DamageTier.LIGHT_DAMAGE;
+			}
+			int color = colorForTier(tier);
+			ModuleKind kind = spec != null ? spec.findModule(d.id()).map(ModuleDef::kind).orElse(null) : null;
+			boolean isCrew = (kind != null && kind.isCrew())
+				|| "driver".equalsIgnoreCase(d.id()) || "gunner".equalsIgnoreCase(d.id())
+				|| "loader".equalsIgnoreCase(d.id()) || "commander".equalsIgnoreCase(d.id());
+			if (isCrew) {
+				if (tier == DamageTier.DESTROYED) {
+					knockedOut++;
+				}
+				crewEntries.add(new DamagedCrewEntry(d.id(), formatCrewRoleName(d.id()), tier, color));
+			} else {
+				HudIconAtlas.MiniIcon icon = HudIconAtlas.MiniIcon.forModule(d.id(), kind);
+				DamagedModuleIcon prev = bestByIcon.get(icon);
+				if (prev == null || tier.ordinal() > prev.tier().ordinal()) {
+					bestByIcon.put(icon, new DamagedModuleIcon(icon, tier, color));
+				}
+			}
+		}
+
+		List<DamagedModuleIcon> icons = new ArrayList<>(bestByIcon.values());
+		icons.sort(Comparator.comparingInt((DamagedModuleIcon m) -> m.tier().ordinal()).reversed());
+		crewEntries.sort(Comparator.comparingInt((DamagedCrewEntry c) -> c.tier().ordinal()).reversed());
+
+		int totalCrew = 0;
+		if (spec != null) {
+			for (ModuleDef m : spec.modules()) {
+				if (m.kind().isCrew()) {
+					totalCrew++;
+				}
+			}
+		}
+		return new HitcamDamageSummary(List.copyOf(icons), List.copyOf(crewEntries), Math.max(totalCrew, 4), knockedOut);
+	}
+
+	private static String formatCrewRoleName(String id) {
+		if (id == null || id.isEmpty()) {
+			return "crew";
+		}
+		String lower = id.toLowerCase(Locale.ROOT);
+		if (lower.contains("cmd") || lower.equals("commander")) return "commander";
+		if (lower.contains("gun")) return "gunner";
+		if (lower.contains("load")) return "loader";
+		if (lower.contains("drv") || lower.equals("driver")) return "driver";
+		return lower;
 	}
 
 	public static Optional<ProjectedXRay> project(
