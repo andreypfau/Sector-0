@@ -17,4 +17,4 @@ pub use detached_turret::{DetachedTurretState, spawn_detached_turret, step_detac
 pub use heat::{BarrelHeatState, add_shot_heat, step_heat};
 pub use suspension::VoxelSolidQuery;
 pub use tracks::{TrackLinkPose, solve_track_links};
-pub use turret::{TurretState, step_rcws, step_turret};
+pub use turret::{TurretState, compute_ballistic_elevation_rad, step_rcws, step_turret};

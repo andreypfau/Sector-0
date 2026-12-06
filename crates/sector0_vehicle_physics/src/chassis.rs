@@ -1,5 +1,5 @@
 use glam::{DVec3, EulerRot, Quat, Vec3};
-use sector0_data::vehicle::{TrackSideDef, VehicleSpec};
+use sector0_data::vehicle::{EngineKind, TrackSideDef, VehicleSpec};
 
 use crate::suspension::{VoxelSolidQuery, solve_side_suspension};
 
@@ -209,16 +209,20 @@ pub fn step_chassis(
     let dt_sub = dt / f32::from(n_sub);
 
     for _ in 0..n_sub {
-        // Update turbine spool & active gear-shift torque dip timer.
+        // Update engine spool & active gear-shift torque dip timer.
+        // Diesel engines respond crisply without turbine spin-up lag.
+        let is_diesel = spec.mobility.engine_kind == EngineKind::Diesel;
         let spool_target = if power_mult > 0.01 && !input.brake {
             throttle.abs().max(steer.abs() * 0.45)
         } else {
             0.0
         };
+        let (spool_up_rate, spool_down_rate) = if is_diesel { (9.0, 3.5) } else { (2.4, 1.2) };
         if spool_target > state.turbine_spool {
-            state.turbine_spool = (state.turbine_spool + 2.4 * dt_sub).min(spool_target);
+            state.turbine_spool = (state.turbine_spool + spool_up_rate * dt_sub).min(spool_target);
         } else {
-            state.turbine_spool = (state.turbine_spool - 1.2 * dt_sub).max(spool_target);
+            state.turbine_spool =
+                (state.turbine_spool - spool_down_rate * dt_sub).max(spool_target);
         }
         state.shift_timer_s = (state.shift_timer_s - dt_sub).max(0.0);
 
@@ -298,7 +302,11 @@ pub fn step_chassis(
                 } else {
                     let ratio = (v_fwd.abs() / max_spd).clamp(0.0, 1.15);
                     let governor = ((1.0 - ratio) / 0.22).clamp(0.0, 1.0);
-                    let spool_mult = 0.72 + 0.28 * state.turbine_spool;
+                    let spool_mult = if is_diesel {
+                        0.94 + 0.06 * state.turbine_spool
+                    } else {
+                        0.72 + 0.28 * state.turbine_spool
+                    };
                     let shift_mult = if state.shift_timer_s > 0.0 { 0.25 } else { 1.0 };
                     // Low-gear torque-converter multiplication gives authentic ~0.55 G breakaway
                     // torque for climbing stepped ramps/crests while keeping 4s flat launch realistic.
@@ -368,10 +376,25 @@ pub fn step_chassis(
                 };
                 target_yaw_rate = -broken_dir * neutral_steer_rad_s * 0.65 * throttle.signum();
             } else if both_tracks_intact && steer.abs() > 0.01 {
-                let speed_t = (v_fwd.abs() / max_fwd.max(0.5)).clamp(0.0, 1.0);
-                let steer_taper = 1.0 + (0.45 - 1.0) * speed_t;
-                target_yaw_rate =
-                    -steer * neutral_steer_rad_s * steer_taper * power_mult.sqrt() * speed_mult;
+                let can_pivot = spec.mobility.can_neutral_steer;
+                let stationary_no_throttle = throttle.abs() < 0.05 && v_fwd.abs() < 0.35;
+                if can_pivot || !stationary_no_throttle {
+                    let speed_t = (v_fwd.abs() / max_fwd.max(0.5)).clamp(0.0, 1.0);
+                    let steer_taper = 1.0 + (0.45 - 1.0) * speed_t;
+                    let non_pivot_scale = if can_pivot {
+                        1.0
+                    } else if throttle.abs() >= 0.05 {
+                        (v_fwd.abs() / 1.8).clamp(0.35, 1.0)
+                    } else {
+                        (v_fwd.abs() / 1.8).clamp(0.0, 1.0)
+                    };
+                    target_yaw_rate = -steer
+                        * neutral_steer_rad_s
+                        * steer_taper
+                        * non_pivot_scale
+                        * power_mult.sqrt()
+                        * speed_mult;
+                }
             }
         }
 
@@ -447,7 +470,11 @@ pub fn step_chassis(
         };
 
         // Neutral steer explicitly keeps tracks counter-rotating cleanly even on tick 1.
-        if throttle.abs() < 0.05 && steer.abs() > 0.01 && both_tracks_intact && grounded_frac > 0.0
+        if spec.mobility.can_neutral_steer
+            && throttle.abs() < 0.05
+            && steer.abs() > 0.01
+            && both_tracks_intact
+            && grounded_frac > 0.0
         {
             let pivot_v = -post_yaw_rate * half_gauge_m;
             if pivot_v.abs() > 1e-4 {

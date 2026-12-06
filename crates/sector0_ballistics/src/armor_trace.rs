@@ -186,6 +186,34 @@ impl BoneWorldTransforms {
         (self.chassis_rot.inverse() * rel).to_array()
     }
 
+    /// Converts a world-space point (meters) into `.geo.json` bone-local units (`16 u = 1 m`) for decals.
+    pub fn world_to_bone_local(&self, bone_name: &str, world_point: DVec3) -> Option<[f32; 3]> {
+        let bone_rel = self.relative_bone(bone_name)?;
+        if !bone_rel.is_finite() || bone_rel.determinant().abs() < 1e-12 {
+            return None;
+        }
+        let rel = (world_point - self.chassis_pos).as_vec3();
+        let local = bone_rel.inverse().transform_point3(rel);
+        local.is_finite().then(|| local.to_array())
+    }
+
+    /// Converts a world-space unit normal into `.geo.json` bone-local direction for decals.
+    pub fn world_normal_to_bone_local(
+        &self,
+        bone_name: &str,
+        world_normal: Vec3,
+    ) -> Option<[f32; 3]> {
+        let bone_rel = self.relative_bone(bone_name)?;
+        if !bone_rel.is_finite() || bone_rel.determinant().abs() < 1e-12 {
+            return None;
+        }
+        let local = bone_rel
+            .inverse()
+            .transform_vector3(world_normal)
+            .normalize_or_zero();
+        (local.is_finite() && local.length_squared() > 1e-6).then(|| local.to_array())
+    }
+
     pub(crate) fn relative_bone(&self, bone_name: &str) -> Option<Mat4> {
         self.relative_bones.get(bone_name).copied()
     }

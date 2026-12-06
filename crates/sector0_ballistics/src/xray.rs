@@ -19,6 +19,8 @@ pub fn build_xray_hit(
     effective_armor_mm: f32,
     penetration_mm: f32,
     target_knocked_out: bool,
+    aphe_burst_point: Option<[f32; 3]>,
+    overpressure_kill: bool,
 ) -> XRayHitMsg {
     let entry_point = sanitize3(entry_point);
 
@@ -56,8 +58,8 @@ pub fn build_xray_hit(
         effective_armor_mm: finite_non_neg(effective_armor_mm),
         penetration_mm: finite_non_neg(penetration_mm),
         target_knocked_out,
-        aphe_burst_point: None,
-        overpressure_kill: false,
+        aphe_burst_point: aphe_burst_point.map(sanitize3),
+        overpressure_kill,
     }
 }
 

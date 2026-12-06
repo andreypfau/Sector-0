@@ -1788,3 +1788,167 @@ fn turret_yaw_stays_rock_steady_under_driving_pitch_and_roll_jitter() {
         turret.yaw_rad
     );
 }
+
+#[test]
+fn diesel_engine_responds_without_turbine_lag_and_non_neutral_steer_blocks_pivot_in_place() {
+    let turbine_spec = load_abrams();
+    let mut diesel_spec = turbine_spec.clone();
+    diesel_spec.mobility.engine_kind = sector0_data::vehicle::EngineKind::Diesel;
+    diesel_spec.mobility.can_neutral_steer = false;
+
+    let terrain = TestTerrain::flat(64.0);
+    let mut turbine_state =
+        VehicleChassisState::new(&turbine_spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let mut diesel_state = VehicleChassisState::new(&diesel_spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+
+    // Settle both tanks on flat ground first.
+    for _ in 0..15 {
+        step_chassis(
+            &mut turbine_state,
+            &DriveInput::default(),
+            &turbine_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        step_chassis(
+            &mut diesel_state,
+            &DriveInput::default(),
+            &diesel_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+
+    // Brief 0.25s launch burst: diesel must launch with higher immediate speed than spooling turbine.
+    let fwd = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    for _ in 0..5 {
+        step_chassis(
+            &mut turbine_state,
+            &fwd,
+            &turbine_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        step_chassis(
+            &mut diesel_state,
+            &fwd,
+            &diesel_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        diesel_state.vel.z.abs() > turbine_state.vel.z.abs() + 0.05,
+        "diesel must deliver snappier off-the-line torque than spooling turbine: diesel={:.3} vs turbine={:.3}",
+        diesel_state.vel.z.abs(),
+        turbine_state.vel.z.abs()
+    );
+
+    // Zero-speed steer-only input with can_neutral_steer == false must NOT pivot in place!
+    let mut stationary_diesel =
+        VehicleChassisState::new(&diesel_spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    for _ in 0..15 {
+        step_chassis(
+            &mut stationary_diesel,
+            &DriveInput::default(),
+            &diesel_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    let steer_only = DriveInput {
+        throttle: 0.0,
+        steer: 1.0,
+        brake: false,
+    };
+    for _ in 0..20 {
+        step_chassis(
+            &mut stationary_diesel,
+            &steer_only,
+            &diesel_spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        stationary_diesel.yaw_rad.abs() < 0.05,
+        "tank with can_neutral_steer=false must not pivot in place at zero speed, yaw={:.3}",
+        stationary_diesel.yaw_rad
+    );
+}
+
+#[test]
+fn unstabilized_rcws_does_not_compensate_hull_yaw_and_lrf_elevation_matches_drop() {
+    let mut spec = load_abrams();
+    spec.turret.rcws_stabilized = false;
+    let def = &spec.turret;
+
+    // 1) With rcws_stabilized == false, turning the hull yaw by +30 deg drags the RCWS azimuth with it
+    //    instead of counter-rotating to hold world azimuth instantaneously on tick 1 (traverse_mult=0.05).
+    let mut turret = TurretState::default();
+    let aim = DVec3::new(0.0, 2.0, -200.0);
+    step_rcws(
+        &mut turret,
+        Quat::IDENTITY,
+        DVec3::ZERO,
+        aim,
+        def,
+        0.05,
+        true,
+        1.0,
+    );
+    let hull_turned = Quat::from_rotation_y(30.0_f32.to_radians());
+    step_rcws(
+        &mut turret,
+        hull_turned,
+        DVec3::ZERO,
+        aim,
+        def,
+        0.05,
+        true,
+        0.05,
+    );
+    assert!(
+        turret.rcws_yaw_rad.abs() < 0.05,
+        "unstabilized RCWS must NOT instantaneously counter-stabilize hull yaw jump, got rcws_yaw={:.3}",
+        turret.rcws_yaw_rad
+    );
+
+    // 2) compute_ballistic_elevation_rad matches 0.5*asin(g*d/v^2), handles invalid inputs safely,
+    //    and gives larger elevation for slow HE than fast APFSDS at 1000 m.
+    let elev_apfsds =
+        sector0_vehicle_physics::compute_ballistic_elevation_rad(1000.0, 1680.0, 9.81);
+    let elev_he = sector0_vehicle_physics::compute_ballistic_elevation_rad(1000.0, 820.0, 9.81);
+    assert!(elev_apfsds > 0.001 && elev_apfsds < 0.005);
+    assert!(
+        elev_he > elev_apfsds * 3.5,
+        "slow HE needs much higher elevation than APFSDS: he={elev_he}, ap={elev_apfsds}"
+    );
+    assert_eq!(
+        sector0_vehicle_physics::compute_ballistic_elevation_rad(f32::NAN, 1680.0, 9.81),
+        0.0
+    );
+    assert_eq!(
+        sector0_vehicle_physics::compute_ballistic_elevation_rad(1000.0, 0.0, 9.81),
+        0.0
+    );
+    assert!(
+        sector0_vehicle_physics::compute_ballistic_elevation_rad(999_999.0, 100.0, 9.81) <= 0.25
+    );
+}

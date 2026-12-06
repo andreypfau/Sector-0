@@ -91,7 +91,7 @@ pub fn step_rcws(
     sanitize_turret(turret);
 
     let rot = chassis_rot.normalize();
-    let stab = stabilizer_on && def.has_stabilizer;
+    let stab = stabilizer_on && def.rcws_stabilized;
     // In `.geo.json`, `rcws_mount` is a child of `turret`.
     let turret_world_rot = rot * Quat::from_rotation_y(turret.yaw_rad);
     let elev_rate = def
@@ -115,6 +115,27 @@ pub fn step_rcws(
     );
     turret.rcws_yaw_rad = ryaw;
     turret.rcws_pitch_rad = rpitch;
+}
+
+/// Computes the ballistic elevation lead angle (radians, clamped `[0.0, 0.25]`) needed to compensate
+/// gravity drop over horizontal `distance_m` for a projectile with `muzzle_vel_mps`.
+pub fn compute_ballistic_elevation_rad(
+    distance_m: f32,
+    muzzle_vel_mps: f32,
+    gravity_mps2: f32,
+) -> f32 {
+    if !distance_m.is_finite()
+        || !muzzle_vel_mps.is_finite()
+        || !gravity_mps2.is_finite()
+        || distance_m <= 0.0
+        || muzzle_vel_mps <= 1.0
+        || gravity_mps2 <= 0.0
+    {
+        return 0.0;
+    }
+    let sin_2theta =
+        ((gravity_mps2 * distance_m) / (muzzle_vel_mps * muzzle_vel_mps)).clamp(0.0, 0.5);
+    (0.5 * sin_2theta.asin()).clamp(0.0, 0.25)
 }
 
 const YAW_DEADBAND_RAD: f32 = 0.0025;

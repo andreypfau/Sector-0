@@ -937,3 +937,163 @@ fn front_upper_glacis_ricochets_apfsds_and_unextinguished_fire_cooks_off_hull_am
     );
     assert_eq!(track_ricochet_dmg.surviving_crew_count(), 4);
 }
+
+#[test]
+fn three_crew_autoloader_has_no_loader_reload_penalty_and_ready_rack_drains_first() {
+    let (_geo, mut spec) = load_abrams();
+    // Simulate a 3-crew autoloader tank (e.g. T-90M): remove Loader crew module, mark hull_ammo as ready-rack carousel.
+    spec.modules
+        .retain(|m| m.kind != sector0_data::armor::ModuleKind::Loader);
+    for m in &mut spec.modules {
+        if m.id == "bustle_ammo" {
+            m.is_ready_rack = false;
+        }
+        if m.id == "hull_ammo" {
+            m.is_ready_rack = true;
+        }
+    }
+
+    let mut dmg = VehicleDamageState::new(&spec);
+    let fp = dmg.firepower_factors();
+    assert_eq!(
+        fp.reload_time_mult, 1.0,
+        "3-crew autoloader without Loader module must not receive 2x dead-loader reload penalty"
+    );
+
+    let initial_hull = dmg.hull_ammo_count;
+    let initial_bustle = dmg.bustle_ammo_count;
+    assert!(dmg.consume_main_ammo());
+    assert_eq!(
+        dmg.hull_ammo_count,
+        initial_hull - 1,
+        "ready-rack carousel (hull_ammo) must drain before reserve bustle_ammo"
+    );
+    assert_eq!(dmg.bustle_ammo_count, initial_bustle);
+}
+
+#[test]
+fn aphe_detonates_spherically_inside_compartment_and_sets_xray_burst_point() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let mut aphe = spec.find_shell("m829a4").unwrap().clone();
+    aphe.id = "br412d_aphe".into();
+    aphe.kind = sector0_data::ammo::ShellKind::Aphe;
+    aphe.caliber_mm = 100.0;
+    aphe.muzzle_velocity_mps = 887.0;
+    aphe.pen_0deg_mm = 260.0;
+    aphe.pen_60deg_mm = 105.0;
+    aphe.explosive_mass_kg = 0.16;
+
+    let mut dmg = VehicleDamageState::new(&spec);
+    // Flanking 100mm APHE shot into Abrams 80mm hull side next to driver/crew (y=0.90m, z=-1.5m).
+    let hit = resolve_vehicle_hit(
+        &spec,
+        &mut dmg,
+        &bones,
+        &aphe,
+        DVec3::new(-3.2, 0.90, -1.5),
+        DVec3::new(1.0, 0.0, 0.0),
+        aphe.muzzle_velocity_mps,
+        601,
+    )
+    .expect("flanking APHE shot into hull side should hit");
+
+    assert_eq!(hit.kind, ImpactKind::Penetration);
+    assert!(
+        hit.xray.aphe_burst_point.is_some(),
+        "penetrating APHE must populate xray.aphe_burst_point"
+    );
+    assert!(
+        hit.xray.spall_rays.len() >= 12,
+        "APHE 360-deg spherical burst must generate dense internal frag rays, got {}",
+        hit.xray.spall_rays.len()
+    );
+    assert!(
+        dmg.surviving_crew_count() < 4,
+        "APHE spherical burst inside turret must injure/knock out crew"
+    );
+}
+
+#[test]
+fn heavy_he_on_thin_roof_triggers_overpressure_crew_knockout() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let he = spec.find_shell("m908_he").unwrap();
+    let mut dmg = VehicleDamageState::new(&spec);
+
+    // Shoot straight down onto turret roof above crew compartment (thin ~38mm roof, unobstructed to crew).
+    let hit = resolve_vehicle_hit(
+        &spec,
+        &mut dmg,
+        &bones,
+        he,
+        DVec3::new(0.0, 5.0, -0.35),
+        DVec3::new(0.0, -1.0, 0.0),
+        he.muzzle_velocity_mps,
+        602,
+    )
+    .expect("top-down HE shot on turret roof should hit");
+
+    assert!(
+        hit.overpressure_kill,
+        "heavy HE (>=1.5 kg TNT) on thin crew roof must trigger overpressure_kill"
+    );
+    assert!(hit.xray.overpressure_kill);
+    assert!(dmg.knocked_out, "overpressure must knock out crew/vehicle");
+    assert_eq!(dmg.surviving_crew_count(), 0);
+}
+
+#[test]
+fn cannon_barrel_destruction_sets_ruptured_flag_and_era_hit_sets_depleted_mask() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let apfsds = spec.find_shell("m829a4").unwrap();
+    let heat = spec.find_shell("m830a1").unwrap();
+
+    // 1) Direct cannon shot hitting exposed barrel_tube (y=2.05m, z=-3.8m) ruptures barrel.
+    let mut barrel_dmg = VehicleDamageState::new(&spec);
+    let barrel_hit = resolve_vehicle_hit(
+        &spec,
+        &mut barrel_dmg,
+        &bones,
+        apfsds,
+        DVec3::new(-2.0, 2.05, -3.8),
+        DVec3::new(1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        603,
+    )
+    .expect("shot into exposed cannon barrel_tube must hit");
+    assert!(barrel_hit.barrel_damaged_now);
+    assert!(barrel_dmg.firepower_factors().barrel_ruptured);
+    assert_ne!(
+        barrel_dmg.state_flags() & sector0_protocol::messages::FLAG_BARREL_RUPTURED,
+        0
+    );
+
+    // Field repair restores ruptured barrel to operational >= 65% HP and clears FLAG_BARREL_RUPTURED.
+    let repaired = barrel_dmg.repair_damaged_modules();
+    assert!(repaired >= 1);
+    assert!(!barrel_dmg.firepower_factors().barrel_ruptured);
+    assert_eq!(
+        barrel_dmg.state_flags() & sector0_protocol::messages::FLAG_BARREL_RUPTURED,
+        0
+    );
+
+    // 2) Shooting an ERA skirt sets its bit in era_depleted_mask and returns era_detonated_pos.
+    let mut era_dmg = VehicleDamageState::new(&spec);
+    assert_eq!(era_dmg.era_depleted_mask(&spec), 0);
+    let era_hit = resolve_vehicle_hit(
+        &spec,
+        &mut era_dmg,
+        &bones,
+        heat,
+        DVec3::new(3.0, 0.875, 0.75),
+        DVec3::new(-1.0, 0.0, 0.0),
+        heat.muzzle_velocity_mps,
+        604,
+    )
+    .expect("side HEAT shot should hit ERA skirt");
+    assert!(era_hit.era_detonated_pos.is_some());
+    assert_ne!(era_dmg.era_depleted_mask(&spec), 0);
+    assert!(!era_hit.hit_plate_bone.is_empty());
+}
