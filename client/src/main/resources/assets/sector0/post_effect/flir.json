@@ -18,17 +18,37 @@
 					{
 						"name": "RedMatrix",
 						"type": "vec3",
-						"value": [ 0.34, 0.66, 0.18 ]
+						"value": [ 0.88, 0.48, -0.27 ]
 					},
 					{
 						"name": "GreenMatrix",
 						"type": "vec3",
-						"value": [ 0.34, 0.66, 0.18 ]
+						"value": [ 0.88, 0.48, -0.27 ]
 					},
 					{
 						"name": "BlueMatrix",
 						"type": "vec3",
-						"value": [ 0.34, 0.66, 0.18 ]
+						"value": [ 0.88, 0.48, -0.27 ]
+					}
+				]
+			}
+		},
+		{
+			"vertex_shader": "minecraft:core/screentriangle",
+			"fragment_shader": "minecraft:post/invert",
+			"inputs": [
+				{
+					"sampler_name": "In",
+					"target": "swap"
+				}
+			],
+			"output": "minecraft:main",
+			"uniforms": {
+				"InvertConfig": [
+					{
+						"name": "InverseAmount",
+						"type": "float",
+						"value": 1.0
 					}
 				]
 			}
@@ -39,16 +59,36 @@
 			"inputs": [
 				{
 					"sampler_name": "In",
-					"target": "swap"
+					"target": "minecraft:main"
 				}
 			],
-			"output": "minecraft:main",
+			"output": "swap",
 			"uniforms": {
 				"BlitConfig": [
 					{
 						"name": "ColorModulate",
 						"type": "vec4",
-						"value": [ 1.05, 1.05, 1.08, 1.0 ]
+						"value": [ 1.52, 1.48, 1.42, 1.0 ]
+					}
+				]
+			}
+		},
+		{
+			"vertex_shader": "minecraft:core/screentriangle",
+			"fragment_shader": "minecraft:post/invert",
+			"inputs": [
+				{
+					"sampler_name": "In",
+					"target": "swap"
+				}
+			],
+			"output": "minecraft:main",
+			"uniforms": {
+				"InvertConfig": [
+					{
+						"name": "InverseAmount",
+						"type": "float",
+						"value": 1.0
 					}
 				]
 			}
