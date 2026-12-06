@@ -8,20 +8,35 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleRigSolver;
+import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
+import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
+import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbKind;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
+import com.sector0.client.vfx.Sector0VfxRenderer.CasingQuad;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import net.minecraft.client.renderer.oit.OitStage;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 
 final class VfxPoolsTest {
@@ -59,6 +74,8 @@ final class VfxPoolsTest {
 			}
 		}
 		assertTrue(observedUpwardAfterFall, "expected casing to bounce upward after hitting floor");
+		assertFalse(pool.drainBounces().isEmpty(), "expected bounce events to be recorded on ground impact");
+		assertTrue(pool.drainBounces().isEmpty(), "drainBounces must clear pending bounces");
 		ShellCasing settled = pool.active().getFirst();
 		assertTrue(settled.resting(), "expected casing to settle at rest within 4s");
 		assertTrue(settled.y() >= -60.0);
@@ -227,6 +244,126 @@ final class VfxPoolsTest {
 			RenderPipeline oit = Sector0VfxRenderer.translucentNoDepthWritePipeline(stage);
 			assertNotNull(oit, "expected OIT pipeline for stage " + stage);
 			assertSame(oit, Sector0VfxRenderer.translucentNoDepthWritePipeline(stage));
+		}
+	}
+
+	@Test
+	void octagonalShellCasingMeshesHaveOutwardCcwWindingAndMultiPartDetail() {
+		List<CasingQuad> stub120 = Sector0VfxRenderer.buildCasingMesh(120.0f, 0.165f, 0.115f);
+		List<CasingQuad> brass127 = Sector0VfxRenderer.buildCasingMesh(12.7f, 0.036f, 0.135f);
+
+		assertTrue(stub120.size() >= 56, "120mm stub should be multi-part octagonal mesh, got " + stub120.size());
+		assertTrue(brass127.size() >= 48, "small cartridge should be multi-part octagonal mesh, got " + brass127.size());
+
+		assertOutwardCcwCasingQuads(stub120);
+		assertOutwardCcwCasingQuads(brass127);
+
+		Set<Integer> stubColors = new HashSet<>();
+		for (CasingQuad q : stub120) {
+			stubColors.add(q.argb());
+		}
+		assertTrue(stubColors.size() >= 6, "expected shaded multi-part metallic + charred colors, got " + stubColors.size());
+	}
+
+	@Test
+	void mainCannonCasingEjectsFromTurretShellRegardlessOfBarrelPitch() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+		WeaponDef mainCannon = assets.spec().findWeapon("m256_120mm").orElseThrow();
+
+		float[] pitches = { (float) Math.toRadians(-10.0), 0.0f, (float) Math.toRadians(20.0) };
+		double expectedY = Double.NaN;
+		for (float pitch : pitches) {
+			RigPose pose = new RigPose(0.0f, pitch, 0.0f, 0.0f, new float[7], new float[7], 0.0f, 0.0f, false);
+			Map<String, Matrix4f> bones = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), pose);
+			InterpolatedVehiclePose interp = new InterpolatedVehiclePose(
+				0.0, 64.0, 0.0, new Quaternionf(), new float[7], new float[7], 0.0f, 0.0f, bones
+			);
+			String ejectBone = Sector0ParticleEmitter.resolveCasingEjectBone(mainCannon, interp);
+			assertEquals("turret_shell", ejectBone);
+			double[] pt = interp.toWorldPoint(ejectBone, mainCannon.casingEjectPos(), 2.45f);
+			if (Double.isNaN(expectedY)) {
+				expectedY = pt[1];
+			} else {
+				assertEquals(expectedY, pt[1], 1e-4, "casing eject port height must stay fixed across barrel pitch");
+			}
+			assertTrue(pt[1] > 66.2, "casing eject port must stay clear above turret roof, got y=" + pt[1]);
+		}
+	}
+
+	@Test
+	void muzzleBlastPoolSpawnsDecaysAndExpiresFlashesShockwavesSparksBlowoutAndInstantTracers() {
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		assertTrue(pool.isEmpty());
+
+		ProjectileSpawn cannonShot = new ProjectileSpawn(
+			77, 1, "m829a4",
+			new double[] {0.0, -57.5, -5.0},
+			new float[] {0.0f, 0.0f, -1680.0f},
+			120.0f
+		);
+		pool.onProjectileSpawn(cannonShot, FLAT_FLOOR_Y_NEG60);
+		assertEquals(1, pool.muzzleFlashes().size());
+		assertTrue(pool.muzzleFlashes().getFirst().mainCannon());
+		assertEquals(1, pool.shockwaveRings().size(), "120mm shot within 4m of ground must spawn shockwave ring");
+
+		// Close-range impact immediately after spawn produces molten sparks + instant forward-only tracer.
+		pool.onProjectileImpact(new ProjectileImpact(
+			77, new double[] {0.0, -57.5, -25.0}, new float[] {0.0f, 0.2f, 1.0f},
+			ImpactKind.PENETRATION, Optional.of(2)
+		), FLAT_FLOOR_Y_NEG60);
+		assertEquals(1, pool.instantTracers().size());
+		assertEquals(-5.0, pool.instantTracers().getFirst().originZ(), 1e-6);
+		assertEquals(-25.0, pool.instantTracers().getFirst().endZ(), 1e-6);
+		assertTrue(pool.sparkStreaks().size() >= 18);
+
+		// Sparks fall under gravity while advancing.
+		float initialSparkVy = pool.sparkStreaks().getFirst().vy();
+		pool.step(0.05f);
+		assertTrue(pool.sparkStreaks().getFirst().vy() < initialSparkVy, "sparks must accelerate downward under gravity");
+
+		// Muzzle flash expires by 0.10s, instant tracer by 0.15s, shockwave by 0.50s, all sparks by 0.90s.
+		pool.step(0.06f);
+		assertTrue(pool.muzzleFlashes().isEmpty());
+		pool.step(0.05f);
+		assertTrue(pool.instantTracers().isEmpty());
+		for (int i = 0; i < 20; i++) {
+			pool.step(0.05f);
+		}
+		assertTrue(pool.shockwaveRings().isEmpty());
+		assertTrue(pool.sparkStreaks().isEmpty());
+
+		// Blowout jet persists while refreshed and expires cleanly when venting ends.
+		pool.refreshBlowoutJet(1, 0.0, -57.0, 2.0);
+		assertEquals(1, pool.blowoutJets().size());
+		pool.step(0.05f);
+		assertEquals(1, pool.blowoutJets().size());
+		pool.step(0.15f);
+		assertTrue(pool.blowoutJets().isEmpty());
+		assertTrue(pool.isEmpty());
+	}
+
+	@Test
+	void proceduralSmokePuffHasOpaqueCenterAndFeatheredTransparentEdge() {
+		int size = DecalTextureAtlas.SMOKE_PUFF_PX;
+		int[] pixels = DecalTextureAtlas.generateSmokePuffPixels(size);
+		assertEquals(size * size, pixels.length);
+		int centerAlpha = (pixels[(size / 2) * size + (size / 2)] >>> 24) & 0xFF;
+		assertTrue(centerAlpha >= 180, "smoke center must be dense enough for FLIR cutout blocking, got " + centerAlpha);
+		assertEquals(0, (pixels[0] >>> 24) & 0xFF, "top-left corner must be fully transparent");
+		assertEquals(0, (pixels[size - 1] >>> 24) & 0xFF, "top-right corner must be fully transparent");
+		assertEquals(0, (pixels[(size - 1) * size] >>> 24) & 0xFF, "bottom-left corner must be fully transparent");
+	}
+
+	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {
+		for (CasingQuad q : quads) {
+			Vector3f e1 = new Vector3f(q.x1() - q.x0(), q.y1() - q.y0(), q.z1() - q.z0());
+			Vector3f e2 = new Vector3f(q.x2() - q.x0(), q.y2() - q.y0(), q.z2() - q.z0());
+			Vector3f cross = e1.cross(e2, new Vector3f());
+			assertTrue(cross.lengthSquared() > 1e-12f, "degenerate casing quad");
+			cross.normalize();
+			Vector3f n = new Vector3f(q.nx(), q.ny(), q.nz()).normalize();
+			assertTrue(cross.dot(n) > 0.90f, "casing quad must have outward CCW winding, dot=" + cross.dot(n));
 		}
 	}
 }

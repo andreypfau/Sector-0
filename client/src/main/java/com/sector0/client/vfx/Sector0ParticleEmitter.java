@@ -43,6 +43,7 @@ public final class Sector0ParticleEmitter {
 	private final VehicleAssetRegistry assets;
 	private final ShellCasingPool casingPool;
 	private final CorpseRagdollPool ragdollPool;
+	private final MuzzleBlastPool muzzleBlastPool;
 	private long tickCounter;
 
 	public Sector0ParticleEmitter(
@@ -51,10 +52,21 @@ public final class Sector0ParticleEmitter {
 		ShellCasingPool casingPool,
 		CorpseRagdollPool ragdollPool
 	) {
+		this(worldState, assets, casingPool, ragdollPool, new MuzzleBlastPool());
+	}
+
+	public Sector0ParticleEmitter(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		ShellCasingPool casingPool,
+		CorpseRagdollPool ragdollPool,
+		MuzzleBlastPool muzzleBlastPool
+	) {
 		this.worldState = Objects.requireNonNull(worldState, "worldState");
 		this.assets = Objects.requireNonNull(assets, "assets");
 		this.casingPool = Objects.requireNonNull(casingPool, "casingPool");
 		this.ragdollPool = Objects.requireNonNull(ragdollPool, "ragdollPool");
+		this.muzzleBlastPool = Objects.requireNonNull(muzzleBlastPool, "muzzleBlastPool");
 	}
 
 	public void tick(ClientLevel level) {
@@ -63,11 +75,14 @@ public final class Sector0ParticleEmitter {
 		long nowMs = System.currentTimeMillis();
 		LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(level);
 
+		// Advance existing transient flashes/sparks before spawning this tick's fresh ones so they keep full lifetime.
+		muzzleBlastPool.step(TICK_DT_S);
+
 		for (ProjectileSpawn shot : worldState.drainPendingShotEvents()) {
-			handleShot(level, shot, nowMs);
+			handleShot(level, shot, nowMs, solidQuery);
 		}
 		for (ProjectileImpact impact : worldState.drainPendingImpactEvents()) {
-			handleImpact(level, impact);
+			handleImpact(level, impact, solidQuery);
 		}
 		for (CorpseRagdoll ragdoll : worldState.drainPendingRagdolls()) {
 			ragdollPool.spawn(ragdoll).ifPresent(worldState::addDecal);
@@ -81,7 +96,28 @@ public final class Sector0ParticleEmitter {
 		ragdollPool.step(TICK_DT_S, solidQuery);
 	}
 
-	private void handleShot(ClientLevel level, ProjectileSpawn shot, long nowMs) {
+	/**
+	 * Resolves the bone space for casing ejection. Main cannons eject from the turret roof/bustle port
+	 * ({@code turret_shell} -> {@code turret} -> {@code hull}) rather than the pitching {@code barrel} bone.
+	 */
+	public static String resolveCasingEjectBone(WeaponDef weapon, InterpolatedVehiclePose interp) {
+		Objects.requireNonNull(weapon, "weapon");
+		Objects.requireNonNull(interp, "interp");
+		if (weapon.role() == WeaponRole.MAIN_CANNON) {
+			if (interp.hullBones().containsKey("turret_shell")) {
+				return "turret_shell";
+			}
+			if (interp.hullBones().containsKey("turret")) {
+				return "turret";
+			}
+			if (interp.hullBones().containsKey("hull")) {
+				return "hull";
+			}
+		}
+		return weapon.parentBone();
+	}
+
+	private void handleShot(ClientLevel level, ProjectileSpawn shot, long nowMs, LevelSolidBlockQuery solidQuery) {
 		VehicleClientEntity owner = worldState.vehicle(shot.ownerVehicleId()).orElse(null);
 		WeaponDef matchedWeapon = null;
 		if (owner != null) {
@@ -94,8 +130,9 @@ public final class Sector0ParticleEmitter {
 			}
 			if (matchedWeapon != null && matchedWeapon.casingEjectPos() != null && matchedWeapon.casingEjectDir() != null) {
 				InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(owner, va, nowMs);
-				double[] pos = interp.toWorldPoint(matchedWeapon.parentBone(), matchedWeapon.casingEjectPos(), 2.2f);
-				float[] dir = interp.toWorldDirection(matchedWeapon.parentBone(), matchedWeapon.casingEjectDir());
+				String ejectBone = resolveCasingEjectBone(matchedWeapon, interp);
+				double[] pos = interp.toWorldPoint(ejectBone, matchedWeapon.casingEjectPos(), 2.45f);
+				float[] dir = interp.toWorldDirection(ejectBone, matchedWeapon.casingEjectDir());
 				float[] vel = owner.currState().vel();
 				float ejectSpeed = shot.caliberMm() >= 40.0f ? 3.8f : 4.6f;
 				float jitter = (((tickCounter * 31L + shot.projectileId()) % 11) - 5) * 0.08f;
@@ -108,6 +145,8 @@ public final class Sector0ParticleEmitter {
 				);
 			}
 		}
+
+		muzzleBlastPool.onProjectileSpawn(shot, solidQuery);
 
 		double[] origin = shot.origin();
 		float[] svel = shot.velocity();
@@ -159,18 +198,36 @@ public final class Sector0ParticleEmitter {
 			BlockState ground = level.getBlockState(cursor);
 			if (!ground.isAir()) {
 				double gy = cursor.getY() + 1.05;
-				for (int i = 0; i < 8; i++) {
-					double theta = (2.0 * Math.PI * i) / 8.0;
-					double vx = Math.cos(theta) * 0.28;
-					double vz = Math.sin(theta) * 0.28;
-					level.addParticle(new BlockParticleOption(ParticleTypes.BLOCK, ground), origin[0], gy, origin[2], vx, 0.14, vz);
+				DustParticleOptions blastDust = ground.is(BlockTags.SAND)
+					? SAND_DUST
+					: ((ground.is(BlockTags.MUD) || ground.is(BlockTags.DIRT)) ? MUD_DUST : STONE_DUST);
+				// 18 radial low-hugging dust puffs + debris bursts shooting outward along ground shockwave.
+				for (int i = 0; i < 18; i++) {
+					double theta = (2.0 * Math.PI * i) / 18.0;
+					double cos = Math.cos(theta);
+					double sin = Math.sin(theta);
+					double startX = origin[0] + cos * 0.85;
+					double startZ = origin[2] + sin * 0.85;
+					level.addParticle(
+						i % 3 == 0 ? ParticleTypes.CAMPFIRE_COSY_SMOKE : blastDust,
+						startX, gy + 0.05, startZ,
+						cos * 0.42, 0.04 + (i % 3) * 0.02, sin * 0.42
+					);
+					if ((i & 1) == 0) {
+						level.addParticle(
+							new BlockParticleOption(ParticleTypes.BLOCK, ground),
+							startX, gy + 0.06, startZ,
+							cos * 0.34, 0.14, sin * 0.34
+						);
+					}
 				}
 				break;
 			}
 		}
 	}
 
-	private void handleImpact(ClientLevel level, ProjectileImpact impact) {
+	private void handleImpact(ClientLevel level, ProjectileImpact impact, LevelSolidBlockQuery solidQuery) {
+		muzzleBlastPool.onProjectileImpact(impact, solidQuery);
 		double[] pos = impact.pos();
 		float[] n = impact.normal();
 		switch (impact.kind()) {
@@ -254,6 +311,7 @@ public final class Sector0ParticleEmitter {
 
 		if ((curr.flags() & Sector0Flags.FLAG_BLOWOUT_VENTING) != 0) {
 			double[] vent = resolveBlowoutOrigin(entity, interp);
+			muzzleBlastPool.refreshBlowoutJet(entity.vehicleId(), vent[0], vent[1], vent[2]);
 			for (int i = 0; i < 4; i++) {
 				double ox = (((tickCounter * 7 + i) % 5) - 2) * 0.18;
 				double oz = (((tickCounter * 11 + i) % 5) - 2) * 0.18;

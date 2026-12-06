@@ -20,6 +20,7 @@ import net.minecraft.resources.Identifier;
 public final class DecalTextureAtlas {
 	public static final int TILE_PX = 16;
 	public static final int ATLAS_PX = 32;
+	public static final int SMOKE_PUFF_PX = 64;
 
 	private final Identifier atlasTextureId = Identifier.fromNamespaceAndPath(
 		Sector0ClientMod.MOD_ID,
@@ -29,6 +30,10 @@ public final class DecalTextureAtlas {
 		Sector0ClientMod.MOD_ID,
 		"vfx/solid_white"
 	);
+	private final Identifier smokePuffTextureId = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"vfx/smoke_puff"
+	);
 	private boolean uploaded;
 
 	public Identifier atlasTextureId() {
@@ -37,6 +42,10 @@ public final class DecalTextureAtlas {
 
 	public Identifier solidWhiteTextureId() {
 		return solidWhiteTextureId;
+	}
+
+	public Identifier smokePuffTextureId() {
+		return smokePuffTextureId;
 	}
 
 	public static float[] uvBounds(DecalKind kind) {
@@ -55,6 +64,7 @@ public final class DecalTextureAtlas {
 		}
 		TextureManager manager = Minecraft.getInstance().getTextureManager();
 		GpuSampler nearestClamp = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
+		GpuSampler linearClamp = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
 
 		try (NativeImage atlas = new NativeImage(Format.RGBA, ATLAS_PX, ATLAS_PX, true)) {
 			paintBlastScorch(atlas, 0, 0);
@@ -79,7 +89,100 @@ public final class DecalTextureAtlas {
 			);
 		}
 
+		try (NativeImage smoke = new NativeImage(Format.RGBA, SMOKE_PUFF_PX, SMOKE_PUFF_PX, true)) {
+			int[] pixels = generateSmokePuffPixels(SMOKE_PUFF_PX);
+			for (int y = 0; y < SMOKE_PUFF_PX; y++) {
+				int row = y * SMOKE_PUFF_PX;
+				for (int x = 0; x < SMOKE_PUFF_PX; x++) {
+					smoke.setPixel(x, y, pixels[row + x]);
+				}
+			}
+			manager.register(
+				smokePuffTextureId,
+				TextureResources.from2dImage(smokePuffTextureId::toString, smoke, linearClamp)
+			);
+		}
+
 		uploaded = true;
+	}
+
+	/**
+	 * Generates a soft-edge multi-octave billowy smoke puff sprite ({@code size x size} ARGB).
+	 * Dense opaque interior supports FLIR cutout occlusion while edges feather smoothly to alpha 0.
+	 */
+	static int[] generateSmokePuffPixels(int size) {
+		int[] out = new int[size * size];
+		float inv = 1.0f / size;
+		// Overlapping cumulus lobes for organic billowy silhouette.
+		float[][] lobes = {
+			{ 0.00f,  0.00f, 0.56f, 1.00f},
+			{-0.22f, -0.14f, 0.42f, 0.88f},
+			{ 0.24f, -0.10f, 0.40f, 0.84f},
+			{-0.16f,  0.22f, 0.42f, 0.85f},
+			{ 0.20f,  0.18f, 0.38f, 0.80f}
+		};
+		for (int y = 0; y < size; y++) {
+			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
+			for (int x = 0; x < size; x++) {
+				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+				float r2 = nx * nx + ny * ny;
+				if (r2 >= 1.0f) {
+					continue;
+				}
+				float lobeField = 0.0f;
+				for (float[] l : lobes) {
+					float dx = nx - l[0];
+					float dy = ny - l[1];
+					float d = (float) Math.sqrt(dx * dx + dy * dy) / l[2];
+					if (d < 1.0f) {
+						float w = 1.0f - d * d;
+						lobeField = Math.max(lobeField, w * w * l[3]);
+					}
+				}
+				float n1 = valueNoise(nx * 2.6f + 7.1f, ny * 2.6f + 3.4f, 211);
+				float n2 = valueNoise(nx * 5.8f + 13.7f, ny * 5.8f + 9.2f, 353);
+				float n3 = valueNoise(nx * 11.5f + 2.3f, ny * 11.5f + 19.1f, 509);
+				float fbm = n1 * 0.55f + n2 * 0.30f + n3 * 0.15f;
+
+				float radialMask = 1.0f - (float) Math.sqrt(r2);
+				float density = Math.clamp(lobeField * 0.92f + radialMask * 0.58f + (fbm - 0.48f) * 0.45f, 0.0f, 1.0f);
+				// Smooth feathered outer edge; alpha >= 0.65 across core so FLIR cutout blocks solidly.
+				float edgeFade = smoothstep(0.06f, 0.34f, radialMask);
+				float alphaF = Math.clamp(density * edgeFade * 1.32f, 0.0f, 0.96f);
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
+				if (a <= 2) {
+					continue;
+				}
+				// Subtle top-left cumulus self-shading (bright upper puffs, slightly cooler underbelly).
+				float lit = Math.clamp(0.84f - nx * 0.08f - ny * 0.14f + (fbm - 0.5f) * 0.16f, 0.68f, 1.0f);
+				int r = Math.clamp(Math.round(lit * 252.0f), 0, 255);
+				int g = Math.clamp(Math.round(lit * 253.0f), 0, 255);
+				int b = Math.clamp(Math.round(lit * 255.0f), 0, 255);
+				out[y * size + x] = (a << 24) | (r << 16) | (g << 8) | b;
+			}
+		}
+		return out;
+	}
+
+	private static float valueNoise(float x, float y, int salt) {
+		int x0 = (int) Math.floor(x);
+		int y0 = (int) Math.floor(y);
+		float fx = x - x0;
+		float fy = y - y0;
+		float ux = fx * fx * (3.0f - 2.0f * fx);
+		float uy = fy * fy * (3.0f - 2.0f * fy);
+		float a = (pixelHash(x0, y0, salt) & 0xFFFF) / 65535.0f;
+		float b = (pixelHash(x0 + 1, y0, salt) & 0xFFFF) / 65535.0f;
+		float c = (pixelHash(x0, y0 + 1, salt) & 0xFFFF) / 65535.0f;
+		float d = (pixelHash(x0 + 1, y0 + 1, salt) & 0xFFFF) / 65535.0f;
+		float top = a + (b - a) * ux;
+		float bot = c + (d - c) * ux;
+		return top + (bot - top) * uy;
+	}
+
+	private static float smoothstep(float edge0, float edge1, float x) {
+		float t = Math.clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
 	}
 
 	private static void paintBlastScorch(NativeImage img, int ox, int oy) {

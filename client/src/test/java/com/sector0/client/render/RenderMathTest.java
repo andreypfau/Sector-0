@@ -21,6 +21,7 @@ import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.HeadlightProjector.LightQuad;
+import com.sector0.client.render.Sector0WorldRenderer.TracerSegment;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.DetachedTurretSim;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
@@ -303,5 +304,123 @@ class RenderMathTest {
 		assertTrue(rt.sortOnUpload());
 		assertEquals(DefaultVertexFormat.POSITION_COLOR, rt.format());
 		assertEquals(PrimitiveTopology.QUADS, rt.primitiveTopology());
+	}
+
+	@Test
+	void tracerSegmentIsStrictlyForwardOnlyAndNeverExtendsBehindOrigin() {
+		// Frame 0 / 0.05 m from muzzle: must be skipped so streak never pierces barrel/camera.
+		TracerSegment tooClose = Sector0WorldRenderer.computeTracerSegment(
+			10.0, 2.0, 0.0,
+			10.0, 2.0, -0.05,
+			0.0f, 0.0f, -1680.0f,
+			120.0f
+		);
+		assertEquals(null, tooClose, "tracer within 0.12 m of muzzle must be skipped");
+
+		// 1.5 m traveled: effective length clamped to 1.5 m, tail sits at origin (never behind!).
+		TracerSegment shortShot = Sector0WorldRenderer.computeTracerSegment(
+			10.0, 2.0, 0.0,
+			10.0, 2.0, -1.5,
+			0.0f, 0.0f, -1680.0f,
+			120.0f
+		);
+		assertTrue(shortShot != null);
+		assertEquals(1.5f, shortShot.effectiveLenM(), 1e-4f);
+		assertEquals(0.0, shortShot.tailZ(), 1e-4, "tail must not extend behind origin z=0");
+
+		// 25 m traveled: uses full desired 12.0 m streak length ahead of origin.
+		TracerSegment longShot = Sector0WorldRenderer.computeTracerSegment(
+			10.0, 2.0, 0.0,
+			10.0, 2.0, -25.0,
+			0.0f, 0.0f, -1680.0f,
+			120.0f
+		);
+		assertTrue(longShot != null);
+		assertEquals(12.0f, longShot.effectiveLenM(), 1e-4f);
+		assertEquals(-13.0, longShot.tailZ(), 1e-4);
+		assertTrue(longShot.haloHalfWidthM() > longShot.coreHalfWidthM());
+
+		// Gravity-dropped trajectory: tail projection onto velocity direction must still be >= 0 from origin.
+		TracerSegment curved = Sector0WorldRenderer.computeTracerSegment(
+			0.0, 5.0, 0.0,
+			0.0, 4.7, -3.0,
+			0.0f, -60.0f, -800.0f,
+			12.7f
+		);
+		assertTrue(curved != null);
+		float spd = (float) Math.hypot(-60.0, -800.0);
+		double projTail = (curved.tailY() - 5.0) * (-60.0 / spd) + (curved.tailZ() - 0.0) * (-800.0 / spd);
+		assertTrue(projTail >= -1e-4, "tail projected behind origin plane: " + projTail);
+	}
+
+	@Test
+	void vehicleRigSolverTranslatesBarrelAndRcwsRearwardAlongRecoilWithoutMovingHullOrTurretShell() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+
+		Map<String, Matrix4f> rest = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), RigPose.rest());
+		RigPose recoiled = new RigPose(
+			0.0f, 0.0f, 0.0f, 0.0f,
+			new float[7], new float[7], 0.0f, 0.0f,
+			false, 5.5f, 0.6f, (float) (Math.PI / 2.0)
+		);
+		Map<String, Matrix4f> kicked = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), recoiled);
+
+		float[] muzzleGeo = assets.spec().findWeapon("m256_120mm").orElseThrow().muzzlePos();
+		Vector3f restMuzzle = rest.get("barrel").transformPosition(new Vector3f(muzzleGeo));
+		Vector3f kickMuzzle = kicked.get("barrel").transformPosition(new Vector3f(muzzleGeo));
+		assertEquals(5.5f / 16.0f, kickMuzzle.z - restMuzzle.z, 1e-4f, "barrel must recoil rearward (+Z)");
+		assertEquals(restMuzzle.x, kickMuzzle.x, 1e-4f);
+		assertEquals(restMuzzle.y, kickMuzzle.y, 1e-4f);
+
+		// Hull, turret_shell, and gun_mantlet must not shift when barrel recoils.
+		Vector3f hullRest = rest.get("hull_body").transformPosition(new Vector3f(0f, 15f, 0f));
+		Vector3f hullKick = kicked.get("hull_body").transformPosition(new Vector3f(0f, 15f, 0f));
+		assertEquals(0.0f, hullRest.distance(hullKick), 1e-5f);
+
+		Vector3f shellRest = rest.get("turret_shell").transformPosition(new Vector3f(0f, 32f, -10f));
+		Vector3f shellKick = kicked.get("turret_shell").transformPosition(new Vector3f(0f, 32f, -10f));
+		assertEquals(0.0f, shellRest.distance(shellKick), 1e-5f);
+
+		Vector3f mantletRest = rest.get("gun_mantlet").transformPosition(new Vector3f(0f, 32.8f, -28f));
+		Vector3f mantletKick = kicked.get("gun_mantlet").transformPosition(new Vector3f(0f, 32.8f, -28f));
+		assertEquals(0.0f, mantletRest.distance(mantletKick), 1e-5f);
+
+		// RCWS recoil translates rcws_gun rearward by 0.6 / 16 m.
+		float[] rcwsMuzzle = assets.spec().findWeapon("crows_m2").orElseThrow().muzzlePos();
+		Vector3f rcwsRest = rest.get("rcws_gun").transformPosition(new Vector3f(rcwsMuzzle));
+		Vector3f rcwsKick = kicked.get("rcws_gun").transformPosition(new Vector3f(rcwsMuzzle));
+		assertEquals(0.6f / 16.0f, rcwsKick.z - rcwsRest.z, 1e-4f);
+
+		// Elevated barrel recoils rearward AND downward along the pitched bore axis.
+		RigPose pitchedRest = new RigPose(0f, 0.3f, 0f, 0f, new float[7], new float[7], 0f, 0f, false, 0.0f, 0.0f);
+		RigPose pitchedKick = new RigPose(0f, 0.3f, 0f, 0f, new float[7], new float[7], 0f, 0f, false, 5.5f, 0.0f);
+		Vector3f p0 = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), pitchedRest)
+			.get("barrel").transformPosition(new Vector3f(muzzleGeo));
+		Vector3f p1 = VehicleRigSolver.solveHullLocalBones(assets.geo(), assets.spec(), pitchedKick)
+			.get("barrel").transformPosition(new Vector3f(muzzleGeo));
+		assertTrue(p1.z > p0.z + 0.25f && p1.y < p0.y - 0.08f, "elevated recoil must follow bore axis, p0=" + p0 + " p1=" + p1);
+	}
+
+	@Test
+	void gunnerFirstPersonCullingHidesInteriorTurretBonesWhileKeepingBarrelAndHull() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "turret_shell"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "cheek_left"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "cheek_right"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "gun_mantlet"));
+		assertTrue(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "bustle"));
+
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "barrel"));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "hull_body"));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "rcws_gun"));
+		assertFalse(Sector0WorldRenderer.shouldCullBoneForGunnerFirstPerson(assets.geo(), "commander_sight"));
+
+		assertTrue(
+			ThermalGlowColor.longitudinalBarrelHeat(0.6f, 0.72f) > ThermalGlowColor.longitudinalBarrelHeat(0.6f, 0.0f),
+			"barrel thermal gradient should glow hotter toward mid-bore/muzzle than at mantlet"
+		);
 	}
 }

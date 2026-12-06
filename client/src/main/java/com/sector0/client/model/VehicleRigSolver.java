@@ -2,6 +2,8 @@ package com.sector0.client.model;
 
 import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.VehicleSpec.TrackSideDef;
+import com.sector0.client.model.VehicleSpec.WeaponDef;
+import com.sector0.client.model.VehicleSpec.WeaponRole;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -28,11 +30,52 @@ public final class VehicleRigSolver {
 		float[] rightWheelOffsets,
 		float leftTrackDist,
 		float rightTrackDist,
-		boolean turretDetached
+		boolean turretDetached,
+		float barrelRecoilOffsetU,
+		float rcwsRecoilOffsetU,
+		float commanderSightYawRad
 	) {
 		public RigPose {
 			leftWheelOffsets = leftWheelOffsets == null ? new float[0] : leftWheelOffsets.clone();
 			rightWheelOffsets = rightWheelOffsets == null ? new float[0] : rightWheelOffsets.clone();
+		}
+
+		public RigPose(
+			float turretYawRad,
+			float turretPitchRad,
+			float rcwsYawRad,
+			float rcwsPitchRad,
+			float[] leftWheelOffsets,
+			float[] rightWheelOffsets,
+			float leftTrackDist,
+			float rightTrackDist,
+			boolean turretDetached
+		) {
+			this(
+				turretYawRad, turretPitchRad, rcwsYawRad, rcwsPitchRad,
+				leftWheelOffsets, rightWheelOffsets, leftTrackDist, rightTrackDist,
+				turretDetached, 0.0f, 0.0f, 0.0f
+			);
+		}
+
+		public RigPose(
+			float turretYawRad,
+			float turretPitchRad,
+			float rcwsYawRad,
+			float rcwsPitchRad,
+			float[] leftWheelOffsets,
+			float[] rightWheelOffsets,
+			float leftTrackDist,
+			float rightTrackDist,
+			boolean turretDetached,
+			float barrelRecoilOffsetU,
+			float rcwsRecoilOffsetU
+		) {
+			this(
+				turretYawRad, turretPitchRad, rcwsYawRad, rcwsPitchRad,
+				leftWheelOffsets, rightWheelOffsets, leftTrackDist, rightTrackDist,
+				turretDetached, barrelRecoilOffsetU, rcwsRecoilOffsetU, 0.0f
+			);
 		}
 
 		@Override
@@ -46,7 +89,9 @@ public final class VehicleRigSolver {
 		}
 
 		public static RigPose rest() {
-			return new RigPose(0.0f, 0.0f, 0.0f, 0.0f, new float[0], new float[0], 0.0f, 0.0f, false);
+			return new RigPose(
+				0.0f, 0.0f, 0.0f, 0.0f, new float[0], new float[0], 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f
+			);
 		}
 	}
 
@@ -62,6 +107,7 @@ public final class VehicleRigSolver {
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 
 		Map<String, BoneMotion> wheelMotions = buildWheelMotions(spec, pose);
+		String mainRecoilBone = resolveMainRecoilBone(spec);
 		Matrix4f[] geoCache = resolveAllGeoBones(
 			geo,
 			spec,
@@ -69,6 +115,10 @@ public final class VehicleRigSolver {
 			finiteOrZero(pose.turretPitchRad()),
 			finiteOrZero(pose.rcwsYawRad()),
 			finiteOrZero(pose.rcwsPitchRad()),
+			finiteOrZero(pose.barrelRecoilOffsetU()),
+			finiteOrZero(pose.rcwsRecoilOffsetU()),
+			finiteOrZero(pose.commanderSightYawRad()),
+			mainRecoilBone,
 			wheelMotions
 		);
 
@@ -110,7 +160,9 @@ public final class VehicleRigSolver {
 
 		float invU = 1.0f / sanitizeUnitsPerMeter(spec.unitsPerMeter());
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
-		Matrix4f[] geoCache = resolveAllGeoBones(geo, spec, 0.0f, 0.0f, 0.0f, 0.0f, Map.of());
+		Matrix4f[] geoCache = resolveAllGeoBones(
+			geo, spec, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, null, Map.of()
+		);
 		Matrix4f rootGeo = geoCache[turretRootIdx];
 		if (rootGeo == null) {
 			return Map.of();
@@ -179,13 +231,21 @@ public final class VehicleRigSolver {
 		float tPitch,
 		float rYaw,
 		float rPitch,
+		float barrelRecoilU,
+		float rcwsRecoilU,
+		float commanderSightYaw,
+		String mainRecoilBone,
 		Map<String, BoneMotion> wheelMotions
 	) {
 		int count = geo.bones().size();
 		Matrix4f[] cache = new Matrix4f[count];
 		boolean[] visiting = new boolean[count];
 		for (int i = 0; i < count; i++) {
-			resolveGeoBone(i, geo, spec, tYaw, tPitch, rYaw, rPitch, wheelMotions, visiting, cache);
+			resolveGeoBone(
+				i, geo, spec, tYaw, tPitch, rYaw, rPitch,
+				barrelRecoilU, rcwsRecoilU, commanderSightYaw, mainRecoilBone,
+				wheelMotions, visiting, cache
+			);
 		}
 		return cache;
 	}
@@ -198,6 +258,10 @@ public final class VehicleRigSolver {
 		float tPitch,
 		float rYaw,
 		float rPitch,
+		float barrelRecoilU,
+		float rcwsRecoilU,
+		float commanderSightYaw,
+		String mainRecoilBone,
 		Map<String, BoneMotion> wheelMotions,
 		boolean[] visiting,
 		Matrix4f[] cache
@@ -219,7 +283,9 @@ public final class VehicleRigSolver {
 				return null;
 			}
 			parentMat = resolveGeoBone(
-				parentIdx, geo, spec, tYaw, tPitch, rYaw, rPitch, wheelMotions, visiting, cache
+				parentIdx, geo, spec, tYaw, tPitch, rYaw, rPitch,
+				barrelRecoilU, rcwsRecoilU, commanderSightYaw, mainRecoilBone,
+				wheelMotions, visiting, cache
 			);
 			if (parentMat == null) {
 				visiting[idx] = false;
@@ -245,6 +311,9 @@ public final class VehicleRigSolver {
 		if (name.equals(spec.turret().rcwsPitchBone())) {
 			qLive.rotateX(rPitch);
 		}
+		if (commanderSightYaw != 0.0f && "commander_sight".equals(name)) {
+			qLive.rotateY(-commanderSightYaw);
+		}
 
 		float offsetY = 0.0f;
 		BoneMotion motion = wheelMotions.get(name);
@@ -255,15 +324,32 @@ public final class VehicleRigSolver {
 			}
 		}
 
+		// Recoil slides rearward along local +Z inside the bone's rotated frame (follows bore elevation).
+		float offsetZ = 0.0f;
+		if (barrelRecoilU != 0.0f && ("barrel".equals(name) || name.equals(mainRecoilBone))) {
+			offsetZ = barrelRecoilU;
+		} else if (rcwsRecoilU != 0.0f && name.equals(spec.turret().rcwsPitchBone())) {
+			offsetZ = rcwsRecoilU;
+		}
+
 		float[] pivot = bone.pivot();
 		Quaternionf totalRot = qLive.mul(bone.restRotationQuat());
 		Matrix4f local = new Matrix4f()
 			.translation(pivot[0], pivot[1] + offsetY, pivot[2])
 			.rotate(totalRot)
-			.translate(-pivot[0], -pivot[1], -pivot[2]);
+			.translate(-pivot[0], -pivot[1], -pivot[2] + offsetZ);
 		Matrix4f mat = new Matrix4f(parentMat).mul(local);
 		cache[idx] = mat;
 		return mat;
+	}
+
+	private static String resolveMainRecoilBone(VehicleSpec spec) {
+		for (WeaponDef weapon : spec.weapons()) {
+			if (weapon.role() == WeaponRole.MAIN_CANNON) {
+				return weapon.parentBone();
+			}
+		}
+		return "barrel";
 	}
 
 	private static boolean isInSubtree(GeoModel geo, int boneIdx, int rootIdx) {

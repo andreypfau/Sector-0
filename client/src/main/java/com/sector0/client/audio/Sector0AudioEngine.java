@@ -1,0 +1,528 @@
+package com.sector0.client.audio;
+
+import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
+import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
+import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
+import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.SeatBinding;
+import com.sector0.client.state.VehicleClientEntity;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import net.minecraft.client.Camera;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.client.resources.sounds.SoundInstance;
+import net.minecraft.client.resources.sounds.SoundInstance.Attenuation;
+import net.minecraft.client.sounds.SoundManager;
+import net.minecraft.resources.Identifier;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.phys.Vec3;
+
+/**
+ * Spatial military tank audio engine driving all 16 ElevenLabs Abrams SFX events:
+ * speed-of-sound delayed exterior gunfire/impacts, interior cannon/reload/LRF/hatch cues,
+ * RPM-crossfaded AGT1500 turbine loops, track clatter, turret traverse servo, and blowout fire.
+ */
+public final class Sector0AudioEngine {
+	public static final float SPEED_OF_SOUND_MPS = 343.0f;
+	public static final float SOUND_DELAY_THRESHOLD_M = 30.0f;
+	public static final float TURRET_TRAVERSE_THRESHOLD_RAD_S = 0.06f;
+
+	private static final float LOOP_ACTIVE_EPS = 0.015f;
+	private static final float RELOAD_LOCK_THRESHOLD = 0.95f;
+	private static final long MG_THROTTLE_MS = 55L;
+	private static final long SMOKE_THROTTLE_MS = 120L;
+	private static final float TICK_DT_S = 0.05f;
+
+	public static final SoundEvent CANNON_120MM_EXT = soundEvent("abrams.cannon_120mm_ext");
+	public static final SoundEvent CANNON_120MM_INT = soundEvent("abrams.cannon_120mm_int");
+	public static final SoundEvent TURBINE_IDLE = soundEvent("abrams.turbine_idle");
+	public static final SoundEvent TURBINE_HIGH = soundEvent("abrams.turbine_high");
+	public static final SoundEvent TRACKS_ROLL = soundEvent("abrams.tracks_roll");
+	public static final SoundEvent TURRET_TRAVERSE = soundEvent("abrams.turret_traverse");
+	public static final SoundEvent RELOAD_LOCK = soundEvent("abrams.reload_lock");
+	public static final SoundEvent MG_COAX = soundEvent("abrams.mg_coax");
+	public static final SoundEvent MG_CROWS = soundEvent("abrams.mg_crows");
+	public static final SoundEvent IMPACT_PEN = soundEvent("abrams.impact_pen");
+	public static final SoundEvent IMPACT_RICOCHET = soundEvent("abrams.impact_ricochet");
+	public static final SoundEvent IMPACT_NONPEN = soundEvent("abrams.impact_nonpen");
+	public static final SoundEvent SMOKE_LAUNCH = soundEvent("abrams.smoke_launch");
+	public static final SoundEvent BLOWOUT_FIRE = soundEvent("abrams.blowout_fire");
+	public static final SoundEvent HATCH_CLANK = soundEvent("abrams.hatch_clank");
+	public static final SoundEvent LRF_PING = soundEvent("abrams.lrf_ping");
+
+	public record VehicleLoopMix(
+		float idleVol,
+		float idlePitch,
+		float highVol,
+		float highPitch,
+		float tracksVol,
+		float tracksPitch,
+		float traverseVol,
+		float traversePitch,
+		float blowoutVol
+	) {
+	}
+
+	private static final class VehicleLoops {
+		VehicleLoopSound turbineIdle;
+		VehicleLoopSound turbineHigh;
+		VehicleLoopSound tracksRoll;
+		VehicleLoopSound turretTraverse;
+		VehicleLoopSound blowoutFire;
+		float lastTurretYawRad;
+		float lastTurretPitchRad;
+		boolean turretSampled;
+
+		void stopAll(SoundManager soundManager) {
+			stopOne(turbineIdle, soundManager);
+			stopOne(turbineHigh, soundManager);
+			stopOne(tracksRoll, soundManager);
+			stopOne(turretTraverse, soundManager);
+			stopOne(blowoutFire, soundManager);
+			turbineIdle = null;
+			turbineHigh = null;
+			tracksRoll = null;
+			turretTraverse = null;
+			blowoutFire = null;
+		}
+	}
+
+	private final ClientWorldState worldState;
+	private final Map<Integer, VehicleLoops> loopsByVehicle = new HashMap<>();
+	private final Map<Integer, Long> lastMgSoundMsByVehicle = new HashMap<>();
+	private final Map<Integer, Long> lastSmokeSoundMsByVehicle = new HashMap<>();
+	private final Map<Integer, Float> lastReloadByVehicle = new HashMap<>();
+	private final Map<Integer, Optional<Float>> lastLrfByVehicle = new HashMap<>();
+	private SeatBinding lastLocalSeat;
+	private int pitchJitterCounter;
+
+	public Sector0AudioEngine(ClientWorldState worldState) {
+		this.worldState = Objects.requireNonNull(worldState, "worldState");
+	}
+
+	/**
+	 * Pure-math continuous loop mixer (unit-testable without OpenAL).
+	 */
+	public static VehicleLoopMix computeLoopMix(
+		float rpm,
+		float speedMps,
+		float trackSlip,
+		float turretAngularSpeedRadPerSec,
+		boolean isBlowoutOrFire,
+		boolean isInsideVehicle,
+		boolean isKnockedOut
+	) {
+		float safeRpm = finiteOrZero(rpm);
+		float safeSpeed = Math.abs(finiteOrZero(speedMps));
+		float safeSlip = Math.abs(finiteOrZero(trackSlip));
+		float safeTurretAng = Math.abs(finiteOrZero(turretAngularSpeedRadPerSec));
+
+		float blowoutVol = isBlowoutOrFire ? (isInsideVehicle ? 0.65f : 1.0f) : 0.0f;
+		if (isKnockedOut) {
+			return new VehicleLoopMix(0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, blowoutVol);
+		}
+
+		float interiorGain = isInsideVehicle ? 0.55f : 1.0f;
+		float rpmNorm = Math.clamp((safeRpm - 750.0f) / (3000.0f - 750.0f), 0.0f, 1.0f);
+
+		float idleVol = (0.85f * (1.0f - 0.72f * rpmNorm)) * interiorGain;
+		float idlePitch = 0.88f + 0.34f * rpmNorm;
+		float highVol = (0.95f * (rpmNorm * rpmNorm * 0.55f + rpmNorm * 0.45f)) * interiorGain;
+		float highPitch = 0.78f + 0.56f * rpmNorm;
+
+		float tracksVol;
+		float tracksPitch;
+		if (safeSpeed < 0.35f && safeSlip < 0.12f) {
+			tracksVol = 0.0f;
+			tracksPitch = 0.85f;
+		} else {
+			float trackNorm = Math.clamp(Math.max(safeSpeed / 14.0f, safeSlip * 0.85f), 0.0f, 1.0f);
+			tracksVol = (0.18f + 0.78f * trackNorm) * interiorGain;
+			tracksPitch = 0.78f + 0.52f * trackNorm;
+		}
+
+		float traverseVol;
+		float traversePitch;
+		if (safeTurretAng <= TURRET_TRAVERSE_THRESHOLD_RAD_S) {
+			traverseVol = 0.0f;
+			traversePitch = 0.90f;
+		} else {
+			float travNorm = Math.clamp((safeTurretAng - TURRET_TRAVERSE_THRESHOLD_RAD_S) / 0.65f, 0.0f, 1.0f);
+			float travGain = isInsideVehicle ? 0.78f : 0.62f;
+			traverseVol = (0.16f + 0.52f * travNorm) * travGain;
+			traversePitch = 0.88f + 0.34f * travNorm;
+		}
+
+		return new VehicleLoopMix(
+			idleVol, idlePitch,
+			highVol, highPitch,
+			tracksVol, tracksPitch,
+			traverseVol, traversePitch,
+			blowoutVol
+		);
+	}
+
+	/**
+	 * Acoustic propagation delay in seconds: {@code 0 s} at {@code <= 30 m}, {@code dist / 343.0 s} beyond.
+	 */
+	public static float speedOfSoundDelaySeconds(double distanceM) {
+		if (!Double.isFinite(distanceM) || distanceM <= SOUND_DELAY_THRESHOLD_M) {
+			return 0.0f;
+		}
+		return (float) (distanceM / SPEED_OF_SOUND_MPS);
+	}
+
+	public static int speedOfSoundDelayTicks(double distanceM) {
+		return Math.clamp(Math.round(speedOfSoundDelaySeconds(distanceM) * 20.0f), 0, 120);
+	}
+
+	public static SoundEvent selectFireSound(float caliberMm, boolean isLocalSeatedVehicle) {
+		if (!Float.isFinite(caliberMm) || caliberMm >= 40.0f) {
+			return isLocalSeatedVehicle ? CANNON_120MM_INT : CANNON_120MM_EXT;
+		}
+		return caliberMm <= 9.0f ? MG_COAX : MG_CROWS;
+	}
+
+	public static SoundEvent selectImpactSound(ImpactKind kind) {
+		Objects.requireNonNull(kind, "kind");
+		return switch (kind) {
+			case PENETRATION, BLOWOUT, TURRET_TOSS, TERRAIN_BLAST -> IMPACT_PEN;
+			case RICOCHET -> IMPACT_RICOCHET;
+			case NON_PENETRATION -> IMPACT_NONPEN;
+		};
+	}
+
+	public void onServerMessage(ServerMessage msg) {
+		Objects.requireNonNull(msg, "msg");
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || mc.getSoundManager() == null) {
+			return;
+		}
+		SoundManager soundManager = mc.getSoundManager();
+		long nowMs = System.currentTimeMillis();
+
+		switch (msg) {
+			case ProjectileSpawn shot -> handleShotSound(mc, soundManager, shot, nowMs);
+			case ProjectileImpact impact -> handleImpactSound(mc, soundManager, impact);
+			case SmokeCloud cloud -> handleSmokeSound(soundManager, cloud, nowMs);
+			case SeatOccupancy occ -> checkSeatTransition(soundManager);
+			case VehicleState st -> handleVehicleStateCues(soundManager, st);
+			case VehicleDespawn despawn -> removeVehicle(despawn.vehicleId(), soundManager);
+			default -> {
+			}
+		}
+	}
+
+	public void tick(Minecraft client) {
+		if (client == null || client.level == null || client.isPaused()) {
+			return;
+		}
+		SoundManager soundManager = client.getSoundManager();
+		if (soundManager == null) {
+			return;
+		}
+
+		checkSeatTransition(soundManager);
+
+		SeatBinding localSeat = worldState.localSeat().orElse(null);
+		int localVehicleId = localSeat != null ? localSeat.vehicleId() : Integer.MIN_VALUE;
+
+		Set<Integer> seenIds = new HashSet<>();
+		for (VehicleClientEntity entity : worldState.vehicles()) {
+			int vid = entity.vehicleId();
+			seenIds.add(vid);
+			VehicleLoops loops = loopsByVehicle.computeIfAbsent(vid, k -> new VehicleLoops());
+			VehicleState curr = entity.currState();
+
+			float turretAngSpeed = 0.0f;
+			if (loops.turretSampled) {
+				float dYaw = wrapAngleRad(curr.turretYawRad() - loops.lastTurretYawRad);
+				float dPitch = wrapAngleRad(curr.turretPitchRad() - loops.lastTurretPitchRad);
+				turretAngSpeed = (float) Math.hypot(dYaw, dPitch) / TICK_DT_S;
+			}
+			loops.lastTurretYawRad = curr.turretYawRad();
+			loops.lastTurretPitchRad = curr.turretPitchRad();
+			loops.turretSampled = true;
+
+			float[] vel = curr.vel();
+			float speedMps = (float) Math.hypot(vel[0], vel[2]);
+			float slip = Math.max(Math.abs(curr.leftSlip()), Math.abs(curr.rightSlip()));
+			boolean blowoutOrFire = (curr.flags() & (Sector0Flags.FLAG_BLOWOUT_VENTING | Sector0Flags.FLAG_FIRE_ACTIVE)) != 0;
+			boolean isInside = vid == localVehicleId;
+			VehicleLoopMix mix = computeLoopMix(
+				curr.engineRpm(), speedMps, slip, turretAngSpeed, blowoutOrFire, isInside, entity.isKnockedOut()
+			);
+
+			double[] pos = curr.pos();
+			double sx = pos[0];
+			double sy = pos[1] + 1.25;
+			double sz = pos[2];
+
+			loops.turbineIdle = syncLoop(soundManager, loops.turbineIdle, TURBINE_IDLE, sx, sy, sz, mix.idleVol(), mix.idlePitch());
+			loops.turbineHigh = syncLoop(soundManager, loops.turbineHigh, TURBINE_HIGH, sx, sy, sz, mix.highVol(), mix.highPitch());
+			loops.tracksRoll = syncLoop(soundManager, loops.tracksRoll, TRACKS_ROLL, sx, sy, sz, mix.tracksVol(), mix.tracksPitch());
+			loops.turretTraverse = syncLoop(soundManager, loops.turretTraverse, TURRET_TRAVERSE, sx, sy + 0.6, sz, mix.traverseVol(), mix.traversePitch());
+			loops.blowoutFire = syncLoop(soundManager, loops.blowoutFire, BLOWOUT_FIRE, sx, sy + 1.4, sz, mix.blowoutVol(), 1.0f);
+		}
+
+		Iterator<Map.Entry<Integer, VehicleLoops>> it = loopsByVehicle.entrySet().iterator();
+		while (it.hasNext()) {
+			Map.Entry<Integer, VehicleLoops> entry = it.next();
+			if (!seenIds.contains(entry.getKey())) {
+				entry.getValue().stopAll(soundManager);
+				it.remove();
+				cleanupVehicleMaps(entry.getKey());
+			}
+		}
+	}
+
+	public void clear() {
+		Minecraft mc = Minecraft.getInstance();
+		SoundManager soundManager = mc != null ? mc.getSoundManager() : null;
+		for (VehicleLoops loops : loopsByVehicle.values()) {
+			loops.stopAll(soundManager);
+		}
+		loopsByVehicle.clear();
+		lastMgSoundMsByVehicle.clear();
+		lastSmokeSoundMsByVehicle.clear();
+		lastReloadByVehicle.clear();
+		lastLrfByVehicle.clear();
+		lastLocalSeat = null;
+	}
+
+	private void handleShotSound(Minecraft mc, SoundManager soundManager, ProjectileSpawn shot, long nowMs) {
+		SeatBinding localSeat = worldState.localSeat().orElse(null);
+		boolean isLocalVehicle = localSeat != null && localSeat.vehicleId() == shot.ownerVehicleId();
+		float caliber = shot.caliberMm();
+		SoundEvent event = selectFireSound(caliber, isLocalVehicle);
+		double[] origin = shot.origin();
+
+		if (caliber >= 40.0f) {
+			float pitch = 0.97f + nextJitter01() * 0.06f;
+			if (isLocalVehicle) {
+				playLocalNonPositional(soundManager, event, 1.15f, pitch);
+			} else {
+				double dist = distanceToListener(mc, origin[0], origin[1], origin[2]);
+				playPositionalDelayed(soundManager, event, 1.45f, pitch, origin[0], origin[1], origin[2], dist);
+			}
+			return;
+		}
+
+		long prevMs = lastMgSoundMsByVehicle.getOrDefault(shot.ownerVehicleId(), 0L);
+		if (nowMs - prevMs < MG_THROTTLE_MS) {
+			return;
+		}
+		lastMgSoundMsByVehicle.put(shot.ownerVehicleId(), nowMs);
+		float pitch = 0.95f + nextJitter01() * 0.10f;
+		if (isLocalVehicle) {
+			playLocalNonPositional(soundManager, event, 0.72f, pitch);
+		} else {
+			double dist = distanceToListener(mc, origin[0], origin[1], origin[2]);
+			playPositionalDelayed(soundManager, event, 0.95f, pitch, origin[0], origin[1], origin[2], dist);
+		}
+	}
+
+	private void handleImpactSound(Minecraft mc, SoundManager soundManager, ProjectileImpact impact) {
+		SoundEvent event = selectImpactSound(impact.kind());
+		double[] pos = impact.pos();
+		double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
+		float volume = (impact.kind() == ImpactKind.TERRAIN_BLAST
+			|| impact.kind() == ImpactKind.BLOWOUT
+			|| impact.kind() == ImpactKind.TURRET_TOSS) ? 1.25f : 0.95f;
+		float pitch = 0.94f + nextJitter01() * 0.12f;
+		playPositionalDelayed(soundManager, event, volume, pitch, pos[0], pos[1], pos[2], dist);
+	}
+
+	private void handleSmokeSound(SoundManager soundManager, SmokeCloud cloud, long nowMs) {
+		long prevMs = lastSmokeSoundMsByVehicle.getOrDefault(cloud.vehicleId(), 0L);
+		if (nowMs - prevMs < SMOKE_THROTTLE_MS) {
+			return;
+		}
+		lastSmokeSoundMsByVehicle.put(cloud.vehicleId(), nowMs);
+		double[] c = cloud.center();
+		playPositional(soundManager, SMOKE_LAUNCH, 0.92f, 0.96f + nextJitter01() * 0.08f, c[0], c[1], c[2]);
+	}
+
+	private void handleVehicleStateCues(SoundManager soundManager, VehicleState st) {
+		SeatBinding localSeat = worldState.localSeat().orElse(null);
+		if (localSeat == null || localSeat.vehicleId() != st.vehicleId()) {
+			return;
+		}
+		int vid = st.vehicleId();
+
+		Float prevReload = lastReloadByVehicle.put(vid, st.reloadProgress());
+		if (prevReload != null && prevReload < RELOAD_LOCK_THRESHOLD && st.reloadProgress() >= RELOAD_LOCK_THRESHOLD) {
+			playLocalNonPositional(soundManager, RELOAD_LOCK, 0.88f, 1.0f);
+		}
+
+		Optional<Float> prevLrf = lastLrfByVehicle.put(vid, st.lrfDistanceM());
+		if (st.lrfDistanceM().isPresent()) {
+			float currRange = st.lrfDistanceM().get();
+			boolean changed = prevLrf == null || prevLrf.isEmpty() || Math.abs(currRange - prevLrf.get()) > 0.05f;
+			if (Float.isFinite(currRange) && currRange > 0.0f && changed && prevLrf != null) {
+				playLocalNonPositional(soundManager, LRF_PING, 0.75f, 1.0f);
+			}
+		}
+	}
+
+	private void checkSeatTransition(SoundManager soundManager) {
+		SeatBinding current = worldState.localSeat().orElse(null);
+		if (!Objects.equals(current, lastLocalSeat)) {
+			boolean enteredOrExited = (current == null) != (lastLocalSeat == null)
+				|| (current != null && lastLocalSeat != null && current.vehicleId() != lastLocalSeat.vehicleId());
+			lastLocalSeat = current;
+			if (enteredOrExited) {
+				playLocalNonPositional(soundManager, HATCH_CLANK, 0.90f, 0.97f + nextJitter01() * 0.06f);
+			}
+		}
+	}
+
+	private VehicleLoopSound syncLoop(
+		SoundManager soundManager,
+		VehicleLoopSound current,
+		SoundEvent event,
+		double x, double y, double z,
+		float targetVol,
+		float targetPitch
+	) {
+		if (targetVol <= LOOP_ACTIVE_EPS) {
+			stopOne(current, soundManager);
+			return null;
+		}
+		if (current == null || current.isStopped() || !soundManager.isActive(current)) {
+			VehicleLoopSound created = new VehicleLoopSound(
+				event, SoundSource.PLAYERS, x, y, z, targetVol, targetPitch, false
+			);
+			soundManager.play(created);
+			return created;
+		}
+		current.updateTarget(x, y, z, targetVol, targetPitch, false);
+		return current;
+	}
+
+	private void removeVehicle(int vehicleId, SoundManager soundManager) {
+		VehicleLoops loops = loopsByVehicle.remove(vehicleId);
+		if (loops != null) {
+			loops.stopAll(soundManager);
+		}
+		cleanupVehicleMaps(vehicleId);
+	}
+
+	private void cleanupVehicleMaps(int vehicleId) {
+		lastMgSoundMsByVehicle.remove(vehicleId);
+		lastSmokeSoundMsByVehicle.remove(vehicleId);
+		lastReloadByVehicle.remove(vehicleId);
+		lastLrfByVehicle.remove(vehicleId);
+	}
+
+	private static void stopOne(VehicleLoopSound loop, SoundManager soundManager) {
+		if (loop != null) {
+			loop.stopLoop();
+			if (soundManager != null) {
+				soundManager.stop(loop);
+			}
+		}
+	}
+
+	private static void playLocalNonPositional(SoundManager soundManager, SoundEvent event, float volume, float pitch) {
+		SimpleSoundInstance inst = new SimpleSoundInstance(
+			event.location(),
+			SoundSource.PLAYERS,
+			volume,
+			pitch,
+			SoundInstance.createUnseededRandom(),
+			false,
+			0,
+			Attenuation.NONE,
+			0.0, 0.0, 0.0,
+			true
+		);
+		soundManager.play(inst);
+	}
+
+	private static void playPositional(
+		SoundManager soundManager,
+		SoundEvent event,
+		float volume,
+		float pitch,
+		double x, double y, double z
+	) {
+		SimpleSoundInstance inst = new SimpleSoundInstance(
+			event, SoundSource.PLAYERS, volume, pitch, SoundInstance.createUnseededRandom(), x, y, z
+		);
+		soundManager.play(inst);
+	}
+
+	private static void playPositionalDelayed(
+		SoundManager soundManager,
+		SoundEvent event,
+		float volume,
+		float pitch,
+		double x, double y, double z,
+		double distM
+	) {
+		SimpleSoundInstance inst = new SimpleSoundInstance(
+			event, SoundSource.PLAYERS, volume, pitch, SoundInstance.createUnseededRandom(), x, y, z
+		);
+		int delayTicks = speedOfSoundDelayTicks(distM);
+		if (delayTicks > 0) {
+			soundManager.playDelayed(inst, delayTicks);
+		} else {
+			soundManager.play(inst);
+		}
+	}
+
+	private static double distanceToListener(Minecraft mc, double x, double y, double z) {
+		Vec3 listener = null;
+		if (mc.gameRenderer != null) {
+			Camera cam = mc.gameRenderer.mainCamera();
+			if (cam != null && cam.isInitialized()) {
+				listener = cam.position();
+			}
+		}
+		if (listener == null && mc.player != null) {
+			listener = mc.player.position();
+		}
+		if (listener == null) {
+			return 0.0;
+		}
+		double dx = x - listener.x;
+		double dy = y - listener.y;
+		double dz = z - listener.z;
+		return Math.sqrt(dx * dx + dy * dy + dz * dz);
+	}
+
+	private float nextJitter01() {
+		int h = (++pitchJitterCounter) * 1664525 + 1013904223;
+		return ((h >>> 16) & 0xFF) / 255.0f;
+	}
+
+	private static SoundEvent soundEvent(String path) {
+		return SoundEvent.createVariableRangeEvent(Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, path));
+	}
+
+	private static float wrapAngleRad(float a) {
+		if (!Float.isFinite(a)) {
+			return 0.0f;
+		}
+		return (float) Math.atan2(Math.sin(a), Math.cos(a));
+	}
+
+	private static float finiteOrZero(float v) {
+		return Float.isFinite(v) ? v : 0.0f;
+	}
+}

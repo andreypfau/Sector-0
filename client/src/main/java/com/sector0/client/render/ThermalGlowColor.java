@@ -52,6 +52,19 @@ public final class ThermalGlowColor {
 		return (a << 24) | (r << 16) | (g << 8) | b;
 	}
 
+	/**
+	 * Modulates base barrel heat along the bore axis ({@code 0.0} at mantlet/breech to {@code 1.0} at muzzle),
+	 * peaking across the mid-bore / bore-evacuator zone and cooling toward the heavy mantlet collar.
+	 */
+	public static float longitudinalBarrelHeat(float baseHeat, float alongBore01) {
+		if (!Float.isFinite(baseHeat) || baseHeat <= 0.0f) {
+			return 0.0f;
+		}
+		float u = Float.isFinite(alongBore01) ? Math.clamp(alongBore01, 0.0f, 1.0f) : 0.5f;
+		float profile = 0.42f + 0.73f * (float) Math.sin(u * Math.PI * 0.68);
+		return Math.clamp(baseHeat * profile, 0.0f, 1.0f);
+	}
+
 	private static int lerpByte(int a, int b, float t) {
 		return Math.clamp(Math.round(a + (b - a) * Math.clamp(t, 0.0f, 1.0f)), 0, 255);
 	}

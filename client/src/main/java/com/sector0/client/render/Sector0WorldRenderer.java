@@ -32,9 +32,11 @@ import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import java.util.EnumMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntPredicate;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.minecraft.client.Minecraft;
@@ -63,15 +65,26 @@ import org.joml.Vector3f;
 public final class Sector0WorldRenderer {
 	private static final float HEAT_BONE_SCALE = 1.015f;
 	private static final float HEAT_NORMAL_PUSH_GEO = 0.03f;
-	private static final int TRACER_TIP_COLOR = 0xFFFFF2B8;
-	private static final int TRACER_TAIL_COLOR = 0x88FF7A14;
+	private static final float MIN_TRACER_TRAVELED_M = 0.12f;
+	private static final int CHARRED_WRECK_TINT = 0xFF625B54;
+	private static final int FLIR_WRECK_TINT = 0xFF787878;
 
 	private static final EnumMap<OitStage, RenderPipeline> ADDITIVE_OIT_PIPELINES = new EnumMap<>(OitStage.class);
 	private static volatile RenderPipeline additiveClassicPipeline;
 	private static volatile RenderType additiveNoDepthQuads;
 	private static volatile long currentFrameTimeNs;
 	private static BooleanSupplier flirActiveSupplier = () -> false;
+	private static IntPredicate gunnerFirstPersonPredicate = vehicleId -> false;
 	private static Sector0VfxRenderer vfxRenderer;
+
+	public record TracerSegment(
+		double tailX, double tailY, double tailZ,
+		double tipX, double tipY, double tipZ,
+		float effectiveLenM,
+		float coreHalfWidthM,
+		float haloHalfWidthM
+	) {
+	}
 
 	public static long updateFrameTimeNs() {
 		long now = System.nanoTime();
@@ -157,13 +170,14 @@ public final class Sector0WorldRenderer {
 		VehicleAssets va,
 		long frameTimeNs
 	) {
-		return interpolateBracket(entity, va, entity.sampleAtFrameNs(frameTimeNs));
+		return interpolateBracket(entity, va, entity.sampleAtFrameNs(frameTimeNs), frameTimeNs);
 	}
 
 	private static InterpolatedVehiclePose interpolateBracket(
 		VehicleClientEntity entity,
 		VehicleAssets va,
-		SnapshotBracket bracket
+		SnapshotBracket bracket,
+		long frameTimeNs
 	) {
 		VehicleState prev = bracket.prev();
 		VehicleState curr = bracket.next();
@@ -185,10 +199,13 @@ public final class Sector0WorldRenderer {
 		float[] rightOffsets = lerpFloatArray(prev.rightWheelOffsets(), curr.rightWheelOffsets(), alpha);
 		float leftTrackDist = InterpolationMath.lerp(prev.leftTrackDistance(), curr.leftTrackDistance(), alpha);
 		float rightTrackDist = InterpolationMath.lerp(prev.rightTrackDistance(), curr.rightTrackDistance(), alpha);
+		float barrelRecoilU = entity.barrelRecoilOffsetU(frameTimeNs);
+		float rcwsRecoilU = entity.rcwsRecoilOffsetU(frameTimeNs);
 
 		RigPose rigPose = new RigPose(
 			turretYaw, turretPitch, rcwsYaw, rcwsPitch,
-			leftOffsets, rightOffsets, leftTrackDist, rightTrackDist, entity.isTurretDetached()
+			leftOffsets, rightOffsets, leftTrackDist, rightTrackDist,
+			entity.isTurretDetached(), barrelRecoilU, rcwsRecoilU
 		);
 		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(va.geo(), va.spec(), rigPose);
 		return new InterpolatedVehiclePose(
@@ -201,6 +218,10 @@ public final class Sector0WorldRenderer {
 
 	public static void setFlirActiveSupplier(BooleanSupplier supplier) {
 		flirActiveSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static void setGunnerFirstPersonPredicate(IntPredicate predicate) {
+		gunnerFirstPersonPredicate = Objects.requireNonNull(predicate, "predicate");
 	}
 
 	public static void setVfxRenderer(Sector0VfxRenderer renderer) {
@@ -244,7 +265,7 @@ public final class Sector0WorldRenderer {
 			VehicleState prev = bracket.prev();
 			VehicleState curr = bracket.next();
 			float alpha = bracket.alpha();
-			InterpolatedVehiclePose interp = interpolateBracket(entity, va, bracket);
+			InterpolatedVehiclePose interp = interpolateBracket(entity, va, bracket, frameNs);
 			double vx = interp.x();
 			double vy = interp.y();
 			double vz = interp.z();
@@ -254,6 +275,10 @@ public final class Sector0WorldRenderer {
 			List<TrackLinkPose> leftLinks = TrackSplineSolver.solve(va.spec().tracksLeft(), interp.leftOffsets(), interp.leftTrackDist());
 			List<TrackLinkPose> rightLinks = TrackSplineSolver.solve(va.spec().tracksRight(), interp.rightOffsets(), interp.rightTrackDist());
 			int vehicleLight = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleWorldLight(level, vx, vy + 1.0, vz);
+			int vehicleTint = entity.isKnockedOut()
+				? (flirActive ? FLIR_WRECK_TINT : CHARRED_WRECK_TINT)
+				: 0xFFFFFFFF;
+			boolean cullGunnerInterior = gunnerFirstPersonPredicate.test(entity.vehicleId());
 			float unitsPerMeter = va.spec().unitsPerMeter();
 
 			poseStack.pushPose();
@@ -264,17 +289,19 @@ public final class Sector0WorldRenderer {
 				poseStack,
 				RenderTypes.entityCutoutCull(va.textureId()),
 				(pose, vc) -> {
-					emitBones(pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight);
-					emitTrackLinks(pose, vc, va.leftLinkQuads(), leftLinks, unitsPerMeter, vehicleLight);
-					emitTrackLinks(pose, vc, va.rightLinkQuads(), rightLinks, unitsPerMeter, vehicleLight);
+					emitBones(pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint, cullGunnerInterior);
+					emitTrackLinks(pose, vc, va.leftLinkQuads(), leftLinks, unitsPerMeter, vehicleLight, vehicleTint);
+					emitTrackLinks(pose, vc, va.rightLinkQuads(), rightLinks, unitsPerMeter, vehicleLight, vehicleTint);
 				}
 			);
 
-			submitHeatOverlays(poseStack, collector, va, hullBones, prev.barrelHeat(), curr.barrelHeat(), alpha);
+			submitHeatOverlays(
+				poseStack, translucentOrder, va, hullBones, prev.barrelHeat(), curr.barrelHeat(), alpha, cullGunnerInterior
+			);
 			poseStack.popPose();
 
 			entity.detachedTurretSim().ifPresent(turret -> submitDetachedTurret(
-				poseStack, collector, va, turret, prev.barrelHeat(), curr.barrelHeat(), alpha,
+				poseStack, collector, translucentOrder, va, turret, prev.barrelHeat(), curr.barrelHeat(), alpha,
 				partialTick, cam, flirActive, level
 			));
 
@@ -310,6 +337,7 @@ public final class Sector0WorldRenderer {
 	private static void submitDetachedTurret(
 		PoseStack poseStack,
 		SubmitNodeCollector collector,
+		OrderedSubmitNodeCollector translucentOrder,
 		VehicleAssets va,
 		DetachedTurretSim turret,
 		float[] prevHeat,
@@ -325,6 +353,7 @@ public final class Sector0WorldRenderer {
 		double tz = InterpolationMath.lerp(turret.prevZ(), turret.z(), partialTick);
 		Quaternionf rot = turret.prevRotation().slerp(turret.rotation(), partialTick, new Quaternionf());
 		int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleWorldLight(level, tx, ty + 0.5, tz);
+		int tint = flirActive ? FLIR_WRECK_TINT : CHARRED_WRECK_TINT;
 		Map<String, Matrix4f> turretBones = VehicleRigSolver.solveDetachedTurretSubtree(va.geo(), va.spec());
 		if (turretBones.isEmpty()) {
 			return;
@@ -338,20 +367,21 @@ public final class Sector0WorldRenderer {
 		collector.submitCustomGeometry(
 			poseStack,
 			RenderTypes.entityCutoutCull(va.textureId()),
-			(pose, vc) -> emitBones(pose, vc, va.geo(), turretBones, unitsPerMeter, light)
+			(pose, vc) -> emitBones(pose, vc, va.geo(), turretBones, unitsPerMeter, light, tint, false)
 		);
-		submitHeatOverlays(poseStack, collector, va, turretBones, prevHeat, currHeat, stateAlpha);
+		submitHeatOverlays(poseStack, translucentOrder, va, turretBones, prevHeat, currHeat, stateAlpha, false);
 		poseStack.popPose();
 	}
 
 	private static void submitHeatOverlays(
 		PoseStack poseStack,
-		SubmitNodeCollector collector,
+		OrderedSubmitNodeCollector translucentOrder,
 		VehicleAssets va,
 		Map<String, Matrix4f> bones,
 		float[] prevHeat,
 		float[] currHeat,
-		float alpha
+		float alpha,
+		boolean cullGunnerInterior
 	) {
 		List<WeaponDef> weapons = va.spec().weapons();
 		for (int i = 0; i < weapons.size(); i++) {
@@ -360,26 +390,67 @@ public final class Sector0WorldRenderer {
 			if (heatBoneName == null) {
 				continue;
 			}
+			if (cullGunnerInterior && shouldCullBoneForGunnerFirstPerson(va.geo(), heatBoneName)) {
+				continue;
+			}
 			Matrix4f boneHullMat = bones.get(heatBoneName);
 			if (boneHullMat == null) {
 				continue;
 			}
 			float hp = i < prevHeat.length ? prevHeat[i] : 0.0f;
 			float hc = i < currHeat.length ? currHeat[i] : 0.0f;
-			int argb = ThermalGlowColor.glowArgb(InterpolationMath.lerp(hp, hc, alpha));
-			if (argb == 0) {
+			float heat = InterpolationMath.lerp(hp, hc, alpha);
+			if (ThermalGlowColor.glowAlpha(heat) <= 0.0f) {
 				continue;
 			}
 			GeoBone bone = va.geo().findBone(heatBoneName).orElse(null);
 			if (bone == null || bone.quads().isEmpty()) {
 				continue;
 			}
-			collector.submitCustomGeometry(
+			translucentOrder.submitCustomGeometry(
 				poseStack,
-				RenderTypes.debugQuads(),
-				(pose, vc) -> emitInflatedHeatBone(pose, vc, bone, boneHullMat, argb)
+				additiveNoDepthQuads(),
+				(pose, vc) -> emitInflatedHeatBone(pose, vc, bone, boneHullMat, heat)
 			);
 		}
+	}
+
+	static boolean shouldCullBoneForGunnerFirstPerson(GeoModel geo, String boneName) {
+		if (boneName == null) {
+			return false;
+		}
+		if ("barrel".equals(boneName)
+			|| "rcws_mount".equals(boneName)
+			|| "rcws_base".equals(boneName)
+			|| "rcws_gun".equals(boneName)
+			|| "commander_sight".equals(boneName)) {
+			return false;
+		}
+		if ("turret_shell".equals(boneName)
+			|| "gun_mantlet".equals(boneName)
+			|| "cheek_left".equals(boneName)
+			|| "cheek_right".equals(boneName)
+			|| "turret_bustle".equals(boneName)
+			|| "turret_roof".equals(boneName)
+			|| "turret_top".equals(boneName)) {
+			return true;
+		}
+		if (geo == null) {
+			return false;
+		}
+		int idx = geo.boneIndex(boneName);
+		int maxDepth = geo.bones().size();
+		for (int depth = 0; depth < maxDepth && idx >= 0; depth++) {
+			String parent = geo.bones().get(idx).parent();
+			if (parent == null) {
+				return false;
+			}
+			if ("turret_shell".equals(parent)) {
+				return true;
+			}
+			idx = geo.boneIndex(parent);
+		}
+		return false;
 	}
 
 	private static void emitBones(
@@ -388,7 +459,9 @@ public final class Sector0WorldRenderer {
 		GeoModel geo,
 		Map<String, Matrix4f> boneMats,
 		float unitsPerMeter,
-		int packedLight
+		int packedLight,
+		int tintArgb,
+		boolean cullGunnerInterior
 	) {
 		Matrix4f basePose = pose.pose();
 		Matrix3f baseNormal = pose.normal();
@@ -399,6 +472,9 @@ public final class Sector0WorldRenderer {
 		Vector3f norm = new Vector3f();
 
 		for (GeoBone bone : geo.bones()) {
+			if (cullGunnerInterior && shouldCullBoneForGunnerFirstPerson(geo, bone.name())) {
+				continue;
+			}
 			Matrix4f boneHullMat = boneMats.get(bone.name());
 			if (boneHullMat == null || bone.quads().isEmpty()) {
 				continue;
@@ -407,7 +483,7 @@ public final class Sector0WorldRenderer {
 			// boneHullMat = diag(-1/u, 1/u, 1/u) * M_geo is conformal with factor 1/u; scaling by u yields unit orthogonal normals.
 			boneRot.set(boneHullMat);
 			normalMat.set(baseNormal).mul(boneRot).scale(unitsPerMeter);
-			emitQuads(vc, bone.quads(), worldMat, normalMat, packedLight, pos, norm);
+			emitQuads(vc, bone.quads(), worldMat, normalMat, packedLight, tintArgb, pos, norm);
 		}
 	}
 
@@ -417,7 +493,8 @@ public final class Sector0WorldRenderer {
 		List<BakedQuad> linkQuads,
 		List<TrackLinkPose> poses,
 		float unitsPerMeter,
-		int packedLight
+		int packedLight,
+		int tintArgb
 	) {
 		if (linkQuads.isEmpty() || poses.isEmpty()) {
 			return;
@@ -433,7 +510,7 @@ public final class Sector0WorldRenderer {
 		for (TrackLinkPose lp : poses) {
 			worldMat.set(basePose).scale(-invU, invU, invU).translate(lp.x(), lp.y(), lp.z()).rotateX(lp.pitchRad());
 			normalMat.set(baseNormal).scale(-1.0f, 1.0f, 1.0f).rotateX(lp.pitchRad());
-			emitQuads(vc, linkQuads, worldMat, normalMat, packedLight, pos, norm);
+			emitQuads(vc, linkQuads, worldMat, normalMat, packedLight, tintArgb, pos, norm);
 		}
 	}
 
@@ -443,6 +520,7 @@ public final class Sector0WorldRenderer {
 		Matrix4f worldMat,
 		Matrix3f normalMat,
 		int packedLight,
+		int tintArgb,
 		Vector3f pos,
 		Vector3f norm
 	) {
@@ -453,10 +531,10 @@ public final class Sector0WorldRenderer {
 			} else {
 				norm.set(0.0f, 1.0f, 0.0f);
 			}
-			emitVertex(vc, worldMat, q.v0(), packedLight, norm, pos);
-			emitVertex(vc, worldMat, q.v1(), packedLight, norm, pos);
-			emitVertex(vc, worldMat, q.v2(), packedLight, norm, pos);
-			emitVertex(vc, worldMat, q.v3(), packedLight, norm, pos);
+			emitVertex(vc, worldMat, q.v0(), packedLight, tintArgb, norm, pos);
+			emitVertex(vc, worldMat, q.v1(), packedLight, tintArgb, norm, pos);
+			emitVertex(vc, worldMat, q.v2(), packedLight, tintArgb, norm, pos);
+			emitVertex(vc, worldMat, q.v3(), packedLight, tintArgb, norm, pos);
 		}
 	}
 
@@ -465,13 +543,14 @@ public final class Sector0WorldRenderer {
 		Matrix4f worldMat,
 		BakedVertex v,
 		int packedLight,
+		int tintArgb,
 		Vector3f norm,
 		Vector3f pos
 	) {
 		worldMat.transformPosition(pos.set(v.x(), v.y(), v.z()));
 		vc.addVertex(
 			pos.x, pos.y, pos.z,
-			0xFFFFFFFF,
+			tintArgb,
 			v.u(), v.v(),
 			OverlayTexture.NO_OVERLAY,
 			packedLight,
@@ -484,7 +563,7 @@ public final class Sector0WorldRenderer {
 		VertexConsumer vc,
 		GeoBone bone,
 		Matrix4f boneHullMat,
-		int argb
+		float baseHeat
 	) {
 		List<BakedQuad> quads = bone.quads();
 		float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, minZ = Float.POSITIVE_INFINITY;
@@ -502,14 +581,15 @@ public final class Sector0WorldRenderer {
 		float cx = 0.5f * (minX + maxX);
 		float cy = 0.5f * (minY + maxY);
 		float cz = 0.5f * (minZ + maxZ);
+		float invSpanZ = 1.0f / Math.max(maxZ - minZ, 1e-3f);
 
 		Matrix4f worldMat = new Matrix4f(pose.pose()).mul(boneHullMat);
 		Vector3f pos = new Vector3f();
 		for (BakedQuad q : quads) {
-			emitInflatedVertex(vc, worldMat, q.v0(), q.nx(), q.ny(), q.nz(), cx, cy, cz, argb, pos);
-			emitInflatedVertex(vc, worldMat, q.v1(), q.nx(), q.ny(), q.nz(), cx, cy, cz, argb, pos);
-			emitInflatedVertex(vc, worldMat, q.v2(), q.nx(), q.ny(), q.nz(), cx, cy, cz, argb, pos);
-			emitInflatedVertex(vc, worldMat, q.v3(), q.nx(), q.ny(), q.nz(), cx, cy, cz, argb, pos);
+			emitInflatedVertex(vc, worldMat, q.v0(), q.nx(), q.ny(), q.nz(), cx, cy, cz, maxZ, invSpanZ, baseHeat, pos);
+			emitInflatedVertex(vc, worldMat, q.v1(), q.nx(), q.ny(), q.nz(), cx, cy, cz, maxZ, invSpanZ, baseHeat, pos);
+			emitInflatedVertex(vc, worldMat, q.v2(), q.nx(), q.ny(), q.nz(), cx, cy, cz, maxZ, invSpanZ, baseHeat, pos);
+			emitInflatedVertex(vc, worldMat, q.v3(), q.nx(), q.ny(), q.nz(), cx, cy, cz, maxZ, invSpanZ, baseHeat, pos);
 		}
 	}
 
@@ -519,14 +599,60 @@ public final class Sector0WorldRenderer {
 		BakedVertex v,
 		float nx, float ny, float nz,
 		float cx, float cy, float cz,
-		int argb,
+		float maxZ, float invSpanZ,
+		float baseHeat,
 		Vector3f pos
 	) {
+		float alongBore01 = Math.clamp((maxZ - v.z()) * invSpanZ, 0.0f, 1.0f);
+		int argb = ThermalGlowColor.glowArgb(ThermalGlowColor.longitudinalBarrelHeat(baseHeat, alongBore01));
 		float x = cx + (v.x() - cx) * HEAT_BONE_SCALE + nx * HEAT_NORMAL_PUSH_GEO;
 		float y = cy + (v.y() - cy) * HEAT_BONE_SCALE + ny * HEAT_NORMAL_PUSH_GEO;
 		float z = cz + (v.z() - cz) * HEAT_BONE_SCALE + nz * HEAT_NORMAL_PUSH_GEO;
 		worldMat.transformPosition(pos.set(x, y, z));
 		vc.addVertex(pos.x, pos.y, pos.z).setColor(argb);
+	}
+
+	/**
+	 * Computes a strictly forward-only tracer segment between {@code origin} and interpolated {@code tip}.
+	 * Returns {@code null} until clear of the muzzle ({@code >= 0.12 m}); tail never extends behind {@code origin}.
+	 */
+	public static TracerSegment computeTracerSegment(
+		double originX, double originY, double originZ,
+		double tipX, double tipY, double tipZ,
+		float vx, float vy, float vz,
+		float caliberMm
+	) {
+		float speedSq = vx * vx + vy * vy + vz * vz;
+		if (!Float.isFinite(speedSq) || speedSq < 1e-4f) {
+			return null;
+		}
+		float speed = (float) Math.sqrt(speedSq);
+		float dirX = vx / speed;
+		float dirY = vy / speed;
+		float dirZ = vz / speed;
+
+		double dx = tipX - originX;
+		double dy = tipY - originY;
+		double dz = tipZ - originZ;
+		double traveled = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		double forwardDist = dx * dirX + dy * dirY + dz * dirZ;
+		if (!Double.isFinite(traveled) || traveled < MIN_TRACER_TRAVELED_M || forwardDist < MIN_TRACER_TRAVELED_M) {
+			return null;
+		}
+
+		float desiredLen = Math.clamp(speed * 0.035f, 1.5f, 12.0f);
+		float effectiveLen = (float) Math.min(desiredLen, Math.min(traveled, forwardDist));
+		if (effectiveLen < MIN_TRACER_TRAVELED_M) {
+			return null;
+		}
+
+		double tailX = tipX - dirX * effectiveLen;
+		double tailY = tipY - dirY * effectiveLen;
+		double tailZ = tipZ - dirZ * effectiveLen;
+		float safeCaliber = Float.isFinite(caliberMm) && caliberMm > 0.0f ? caliberMm : 12.7f;
+		float coreHw = Math.clamp(safeCaliber * 0.00032f, 0.016f, 0.048f);
+		float haloHw = Math.clamp(safeCaliber * 0.00085f, 0.045f, 0.135f);
+		return new TracerSegment(tailX, tailY, tailZ, tipX, tipY, tipZ, effectiveLen, coreHw, haloHw);
 	}
 
 	private static void emitTracer(
@@ -537,37 +663,127 @@ public final class Sector0WorldRenderer {
 		Vec3 cam
 	) {
 		float[] vel = p.velocity();
-		float speedSq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
-		if (speedSq < 1e-4f) {
+		double tipWx = InterpolationMath.lerp(p.prevX(), p.x(), partialTick);
+		double tipWy = InterpolationMath.lerp(p.prevY(), p.y(), partialTick);
+		double tipWz = InterpolationMath.lerp(p.prevZ(), p.z(), partialTick);
+
+		TracerSegment seg = computeTracerSegment(
+			p.originX(), p.originY(), p.originZ(),
+			tipWx, tipWy, tipWz,
+			vel[0], vel[1], vel[2],
+			p.caliberMm()
+		);
+		if (seg == null) {
 			return;
 		}
-		float speed = (float) Math.sqrt(speedSq);
-		Vector3f dir = new Vector3f(vel[0] / speed, vel[1] / speed, vel[2] / speed);
+
+		emitDualLayerTracer(
+			mat, vc,
+			(float) (seg.tailX() - cam.x), (float) (seg.tailY() - cam.y), (float) (seg.tailZ() - cam.z),
+			(float) (seg.tipX() - cam.x), (float) (seg.tipY() - cam.y), (float) (seg.tipZ() - cam.z),
+			seg.coreHalfWidthM(), seg.haloHalfWidthM(),
+			p.caliberMm(), p.shellId(), 1.0f
+		);
+	}
+
+	/**
+	 * Emits a dual-layer additive tracer (hot inner needle core + wider caliber-colored luminous bloom halo)
+	 * strictly between {@code (tailX, tailY, tailZ)} and {@code (tipX, tipY, tipZ)}.
+	 */
+	public static void emitDualLayerTracer(
+		Matrix4f mat,
+		VertexConsumer vc,
+		float tailX, float tailY, float tailZ,
+		float tipX, float tipY, float tipZ,
+		float coreHw,
+		float haloHw,
+		float caliberMm,
+		String shellId,
+		float alphaScale
+	) {
+		float clampedAlpha = Math.clamp(alphaScale, 0.0f, 1.0f);
+		if (clampedAlpha <= 0.01f) {
+			return;
+		}
+		Vector3f dir = new Vector3f(tipX - tailX, tipY - tailY, tipZ - tailZ);
+		if (dir.lengthSquared() < 1e-6f) {
+			return;
+		}
+		dir.normalize();
 		Vector3f refUp = Math.abs(dir.y) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
 		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
 		Vector3f up = right.cross(dir, new Vector3f()).normalize();
 
-		float tipX = (float) (InterpolationMath.lerp(p.prevX(), p.x(), partialTick) - cam.x);
-		float tipY = (float) (InterpolationMath.lerp(p.prevY(), p.y(), partialTick) - cam.y);
-		float tipZ = (float) (InterpolationMath.lerp(p.prevZ(), p.z(), partialTick) - cam.z);
+		int coreTip;
+		int coreTail;
+		int haloTip;
+		int haloTail;
+		String lowerId = shellId == null ? "" : shellId.toLowerCase(Locale.ROOT);
+		boolean isHeatOrHe = lowerId.contains("heat") || lowerId.contains("_he")
+			|| lowerId.contains("m830") || lowerId.contains("m908");
+		if (caliberMm >= 90.0f) {
+			if (isHeatOrHe) {
+				coreTip = scaleAlpha(0xFFFFF4CC, clampedAlpha);
+				coreTail = scaleAlpha(0x28FF7A14, clampedAlpha);
+				haloTip = scaleAlpha(0xDCFF6614, clampedAlpha);
+				haloTail = 0x00D82408;
+			} else {
+				coreTip = scaleAlpha(0xFFFFFFFF, clampedAlpha);
+				coreTail = scaleAlpha(0x32FFE07A, clampedAlpha);
+				haloTip = scaleAlpha(0xD4FFB838, clampedAlpha);
+				haloTail = 0x00FF6810;
+			}
+		} else if (caliberMm >= 40.0f) {
+			coreTip = scaleAlpha(0xFFFFF2C8, clampedAlpha);
+			coreTail = scaleAlpha(0x26FF9020, clampedAlpha);
+			haloTip = scaleAlpha(0xD0FF7C18, clampedAlpha);
+			haloTail = 0x00D83008;
+		} else {
+			coreTip = scaleAlpha(0xFFFFECC0, clampedAlpha);
+			coreTail = scaleAlpha(0x22FF4818, clampedAlpha);
+			haloTip = scaleAlpha(0xDCFF3612, clampedAlpha);
+			haloTail = 0x00B81006;
+		}
 
-		float streakLen = Math.clamp(speed * 0.035f, 1.5f, 12.0f);
-		float hw = Math.clamp(p.caliberMm() * 0.0005f, 0.025f, 0.08f);
-		float tailX = tipX - dir.x * streakLen;
-		float tailY = tipY - dir.y * streakLen;
-		float tailZ = tipZ - dir.z * streakLen;
+		// Layer 1: wider luminous outer bloom halo fading cleanly to 0x00 at tail.
+		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, haloHw, haloHw * 0.42f, haloTip, haloTail);
+		// Layer 2: blazing hot inner needle core.
+		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, coreHw, coreHw * 0.35f, coreTip, coreTail);
+	}
 
-		float[] rx = { right.x * hw, up.x * hw, -right.x * hw, -up.x * hw };
-		float[] ry = { right.y * hw, up.y * hw, -right.y * hw, -up.y * hw };
-		float[] rz = { right.z * hw, up.z * hw, -right.z * hw, -up.z * hw };
+	private static void emitTaperedTube(
+		Matrix4f mat,
+		VertexConsumer vc,
+		float tailX, float tailY, float tailZ,
+		float tipX, float tipY, float tipZ,
+		Vector3f right,
+		Vector3f up,
+		float tipHw,
+		float tailHw,
+		int tipColor,
+		int tailColor
+	) {
+		float[] rxTip = { right.x * tipHw, up.x * tipHw, -right.x * tipHw, -up.x * tipHw };
+		float[] ryTip = { right.y * tipHw, up.y * tipHw, -right.y * tipHw, -up.y * tipHw };
+		float[] rzTip = { right.z * tipHw, up.z * tipHw, -right.z * tipHw, -up.z * tipHw };
+
+		float[] rxTail = { right.x * tailHw, up.x * tailHw, -right.x * tailHw, -up.x * tailHw };
+		float[] ryTail = { right.y * tailHw, up.y * tailHw, -right.y * tailHw, -up.y * tailHw };
+		float[] rzTail = { right.z * tailHw, up.z * tailHw, -right.z * tailHw, -up.z * tailHw };
 
 		for (int i = 0; i < 4; i++) {
 			int next = (i + 1) & 3;
-			vc.addVertex(mat, tipX + rx[i], tipY + ry[i], tipZ + rz[i]).setColor(TRACER_TIP_COLOR);
-			vc.addVertex(mat, tipX + rx[next], tipY + ry[next], tipZ + rz[next]).setColor(TRACER_TIP_COLOR);
-			vc.addVertex(mat, tailX + rx[next], tailY + ry[next], tailZ + rz[next]).setColor(TRACER_TAIL_COLOR);
-			vc.addVertex(mat, tailX + rx[i], tailY + ry[i], tailZ + rz[i]).setColor(TRACER_TAIL_COLOR);
+			vc.addVertex(mat, tipX + rxTip[i], tipY + ryTip[i], tipZ + rzTip[i]).setColor(tipColor);
+			vc.addVertex(mat, tipX + rxTip[next], tipY + ryTip[next], tipZ + rzTip[next]).setColor(tipColor);
+			vc.addVertex(mat, tailX + rxTail[next], tailY + ryTail[next], tailZ + rzTail[next]).setColor(tailColor);
+			vc.addVertex(mat, tailX + rxTail[i], tailY + ryTail[i], tailZ + rzTail[i]).setColor(tailColor);
 		}
+	}
+
+	private static int scaleAlpha(int argb, float factor) {
+		int a = (argb >>> 24) & 0xFF;
+		int scaled = Math.clamp(Math.round(a * factor), 0, 255);
+		return (scaled << 24) | (argb & 0x00FFFFFF);
 	}
 
 	static RenderPipeline additiveNoDepthPipeline(OitStage oitStage) {
@@ -604,7 +820,7 @@ public final class Sector0WorldRenderer {
 		);
 	}
 
-	static RenderType additiveNoDepthQuads() {
+	public static RenderType additiveNoDepthQuads() {
 		RenderType cached = additiveNoDepthQuads;
 		if (cached != null) {
 			return cached;

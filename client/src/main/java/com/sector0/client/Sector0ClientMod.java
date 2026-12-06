@@ -1,5 +1,6 @@
 package com.sector0.client;
 
+import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.hud.Sector0HudRenderer;
 import com.sector0.client.input.CameraShakeController;
 import com.sector0.client.input.OpticsState;
@@ -21,6 +22,7 @@ import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.vfx.CorpseRagdollPool;
 import com.sector0.client.vfx.DecalTextureAtlas;
+import com.sector0.client.vfx.MuzzleBlastPool;
 import com.sector0.client.vfx.Sector0ParticleEmitter;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.vfx.ShellCasingPool;
@@ -42,13 +44,15 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	);
 	private static final ShellCasingPool SHELL_CASING_POOL = new ShellCasingPool();
 	private static final CorpseRagdollPool CORPSE_RAGDOLL_POOL = new CorpseRagdollPool();
+	private static final MuzzleBlastPool MUZZLE_BLAST_POOL = new MuzzleBlastPool();
 	private static final DecalTextureAtlas DECAL_ATLAS = new DecalTextureAtlas();
 	private static final Sector0VfxRenderer VFX_RENDERER = new Sector0VfxRenderer(
-		DECAL_ATLAS, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL
+		DECAL_ATLAS, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL
 	);
 	private static final Sector0ParticleEmitter PARTICLE_EMITTER = new Sector0ParticleEmitter(
-		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL
+		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL
 	);
+	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE);
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
 	private static float lastTrackedVelY;
@@ -81,10 +85,19 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return CORPSE_RAGDOLL_POOL;
 	}
 
+	public static MuzzleBlastPool muzzleBlastPool() {
+		return MUZZLE_BLAST_POOL;
+	}
+
+	public static Sector0AudioEngine audioEngine() {
+		return AUDIO_ENGINE;
+	}
+
 	@Override
 	public void onInitializeClient() {
 		Sector0Network.register(WORLD_STATE);
 		Sector0WorldRenderer.setFlirActiveSupplier(OPTICS_STATE::isFlirActive);
+		Sector0WorldRenderer.setGunnerFirstPersonPredicate(OPTICS_STATE::isLocalGunnerFirstPerson);
 		Sector0WorldRenderer.setVfxRenderer(VFX_RENDERER);
 		Sector0WorldRenderer.register(WORLD_STATE, ASSET_REGISTRY);
 		Sector0Keybinds.register(WORLD_STATE, ASSET_REGISTRY, INPUT_CONTROLLER);
@@ -97,7 +110,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		});
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
 		WORLD_STATE.addClearListener(CORPSE_RAGDOLL_POOL::clear);
+		WORLD_STATE.addClearListener(MUZZLE_BLAST_POOL::clear);
+		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
+		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
 				int entityId = client.player.getId();
@@ -107,6 +123,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			if (client.level != null && !client.isPaused()) {
 				WORLD_STATE.tick(0.05f, new LevelSolidBlockQuery(client.level));
 				PARTICLE_EMITTER.tick(client.level);
+				AUDIO_ENGINE.tick(client);
 			}
 		});
 		QaBridgeServer.startIfEnabled();
