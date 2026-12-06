@@ -831,15 +831,41 @@ final class VfxPoolsTest {
 		assertTrue(heatPal.haloTip() != hePal.haloTip());
 		assertTrue(aphePal.haloTip() != apfsdsPal.haloTip());
 
-		// 3) ERA depleted mask maps exact bits to ERA armor plates and hides only depleted ERA quad centers.
+		// 3) ERA depleted mask maps exact bits to ERA armor plates (scorched intact panels, never deleting whole slabs)
+		//    and procedural armor damage atlas produces a pitch-black hollow core + molten hot rim with zero border bleed.
 		List<ArmorPlateDef> depleted = Sector0WorldRenderer.collectDepletedEraPlates(abrams.spec(), 0b000101);
 		assertEquals(2, depleted.size());
 		assertEquals("hull_skirt_era_left_1", depleted.get(0).id());
 		assertEquals("hull_skirt_era_left_3", depleted.get(1).id());
-		assertTrue(Sector0WorldRenderer.isQuadHiddenByDepletedEra("skirt_left", 28.4f, 15.8f, -47.0f, depleted));
-		assertFalse(Sector0WorldRenderer.isQuadHiddenByDepletedEra("skirt_left", 28.4f, 15.8f, -24.5f, depleted),
-			"intact bit-1 ERA block must remain visible");
-		assertFalse(Sector0WorldRenderer.isQuadHiddenByDepletedEra("hull_body", 28.4f, 15.8f, -47.0f, depleted));
+		assertTrue(Sector0WorldRenderer.isQuadOnDepletedEra("skirt_left", 28.4f, 15.8f, -47.0f, depleted));
+		assertFalse(Sector0WorldRenderer.isQuadOnDepletedEra("skirt_left", 28.4f, 15.8f, -24.5f, depleted),
+			"intact bit-1 ERA block must remain unscorched");
+		assertFalse(Sector0WorldRenderer.isQuadOnDepletedEra("hull_body", 28.4f, 15.8f, -47.0f, depleted));
+		int[] armorAtlas = DecalTextureAtlas.generateArmorDamageAtlasPixels();
+		assertEquals(DecalTextureAtlas.ARMOR_ATLAS_PX * DecalTextureAtlas.ARMOR_ATLAS_PX, armorAtlas.length);
+		int holeCenter = armorAtlas[16 * DecalTextureAtlas.ARMOR_ATLAS_PX + 16];
+		assertEquals(0xFF, (holeCenter >>> 24) & 0xFF, "penetration hole core must be fully opaque");
+		assertTrue(((holeCenter >>> 16) & 0xFF) < 16, "penetration hole core must be deep pitch black");
+		assertEquals(0, armorAtlas[0], "outer tile corners must stay fully transparent (no square edges)");
+		int hotRimCenter = armorAtlas[(32 + 16) * DecalTextureAtlas.ARMOR_ATLAS_PX + (32 + 16)];
+		assertEquals(0, (hotRimCenter >>> 24) & 0xFF, "hot molten rim must leave hollow black center transparent");
+		var restBones = com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(
+			abrams.geo(), abrams.spec(), com.sector0.client.model.VehicleRigSolver.RigPose.rest()
+		);
+		// Hit on turret_side_left (X=24.0u = -1.5m hull) covered by sibling bustle box (X=25.8u = -1.61m hull) must snap outward onto the outer visible box face!
+		float turretSnapM = Sector0WorldRenderer.computeOutwardHullSurfaceSnapM(
+			abrams.geo(), abrams.spec(), restBones, "turret_side_left",
+			new org.joml.Vector3f(-1.50f, 2.08f, 0.0f), new org.joml.Vector3f(-1.0f, 0.0f, 0.0f)
+		);
+		assertTrue(turretSnapM >= 0.09f && turretSnapM <= 0.17f,
+			"expected turret_side_left hit at X=-1.50m to snap onto outer bustle side box (-1.61m), got " + turretSnapM);
+		// Hit on skirt_left at X=29.3u (-1.83m) stays cleanly near outer skirt face.
+		float skirtSnapM = Sector0WorldRenderer.computeOutwardHullSurfaceSnapM(
+			abrams.geo(), abrams.spec(), restBones, "skirt_left",
+			new org.joml.Vector3f(-1.83f, 1.00f, -1.25f), new org.joml.Vector3f(-1.0f, 0.0f, 0.0f)
+		);
+		assertTrue(skirtSnapM >= 0.0f && skirtSnapM <= 0.06f,
+			"expected skirt_left hit to snap cleanly without jumping off the skirt, got " + skirtSnapM);
 
 		// 4) Cooling 3D hit decals transition bright incandescent orange -> dark ember red -> charred black soot.
 		int hotCol = Sector0WorldRenderer.computeHitDecalColorArgb(ImpactKind.PENETRATION, 0.5f, false);

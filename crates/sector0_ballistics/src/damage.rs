@@ -766,7 +766,7 @@ pub fn resolve_vehicle_hit(
     let mut aphe_burst_point: Option<[f32; 3]> = None;
     let mut overpressure_kill = false;
     let mut overpressure_detonation: Option<(usize, DVec3)> = None;
-    let mut primary_plate_hit = (
+    let primary_plate_hit = (
         first_hit.plate_index,
         first_hit.entry_world,
         first_hit.normal_world,
@@ -860,12 +860,6 @@ pub fn resolve_vehicle_hit(
             if era_detonated_pos.is_none() {
                 era_detonated_pos = Some(hit.entry_world);
             }
-        }
-
-        if !matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced)
-            && !entered_interior
-        {
-            primary_plate_hit = (hit.plate_index, hit.entry_world, hit.normal_world);
         }
 
         if layer_pen < eff_armor {

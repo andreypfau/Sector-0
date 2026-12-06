@@ -20,6 +20,8 @@ import net.minecraft.resources.Identifier;
 public final class DecalTextureAtlas {
 	public static final int TILE_PX = 16;
 	public static final int ATLAS_PX = 32;
+	public static final int ARMOR_TILE_PX = 32;
+	public static final int ARMOR_ATLAS_PX = 64;
 	public static final int SMOKE_PUFF_PX = 64;
 	public static final int TRACK_TREAD_PX = 32;
 	public static final int BLOOD_SPLAT_PX = 64;
@@ -27,6 +29,10 @@ public final class DecalTextureAtlas {
 	private final Identifier atlasTextureId = Identifier.fromNamespaceAndPath(
 		Sector0ClientMod.MOD_ID,
 		"vfx/decal_atlas"
+	);
+	private final Identifier armorDamageAtlasTextureId = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"vfx/armor_damage_atlas"
 	);
 	private final Identifier solidWhiteTextureId = Identifier.fromNamespaceAndPath(
 		Sector0ClientMod.MOD_ID,
@@ -48,6 +54,26 @@ public final class DecalTextureAtlas {
 
 	public Identifier atlasTextureId() {
 		return atlasTextureId;
+	}
+
+	public Identifier armorDamageAtlasTextureId() {
+		return armorDamageAtlasTextureId;
+	}
+
+	public static float[] armorHoleUvBounds() {
+		return new float[] {0.0f, 0.0f, 0.5f, 0.5f};
+	}
+
+	public static float[] armorCraterUvBounds() {
+		return new float[] {0.5f, 0.0f, 1.0f, 0.5f};
+	}
+
+	public static float[] armorRicochetUvBounds() {
+		return new float[] {0.0f, 0.5f, 0.5f, 1.0f};
+	}
+
+	public static float[] armorHotRimUvBounds() {
+		return new float[] {0.5f, 0.5f, 1.0f, 1.0f};
 	}
 
 	public Identifier solidWhiteTextureId() {
@@ -92,6 +118,20 @@ public final class DecalTextureAtlas {
 			manager.register(
 				atlasTextureId,
 				TextureResources.from2dImage(atlasTextureId::toString, atlas, nearestClamp)
+			);
+		}
+
+		try (NativeImage armorAtlas = new NativeImage(Format.RGBA, ARMOR_ATLAS_PX, ARMOR_ATLAS_PX, true)) {
+			int[] pixels = generateArmorDamageAtlasPixels();
+			for (int y = 0; y < ARMOR_ATLAS_PX; y++) {
+				int row = y * ARMOR_ATLAS_PX;
+				for (int x = 0; x < ARMOR_ATLAS_PX; x++) {
+					armorAtlas.setPixel(x, y, pixels[row + x]);
+				}
+			}
+			manager.register(
+				armorDamageAtlasTextureId,
+				TextureResources.from2dImage(armorDamageAtlasTextureId::toString, armorAtlas, nearestClamp)
 			);
 		}
 
@@ -457,6 +497,147 @@ public final class DecalTextureAtlas {
 				img.setPixel(ox + x, oy + y, argb);
 			}
 		}
+	}
+
+	/**
+	 * Generates a crisp pixel-art 64x64 armor damage atlas (four 32x32 tiles):
+	 * (0,0) deep jagged shell penetration breach hole with 3D inner shadow, torn steel rim, and soot;
+	 * (1,0) hammered non-penetration / ERA blast crater with scorched radial starburst;
+	 * (0,1) elongated glancing bare-metal ricochet gouge;
+	 * (1,1) jagged molten hot-rim mask (hollow center, bright torn steel lip) for cooling additive glow.
+	 */
+	public static int[] generateArmorDamageAtlasPixels() {
+		int[] out = new int[ARMOR_ATLAS_PX * ARMOR_ATLAS_PX];
+		float half = ARMOR_TILE_PX * 0.5f;
+
+		// Tile (0,0): Shell penetration hole + Tile (1,1): Matching molten hot rim
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dy = (y + 0.5f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				float dist = (float) Math.sqrt(dx * dx + dy * dy);
+				float ang = (float) Math.atan2(dy, dx);
+				int h = pixelHash(x, y, 733);
+				float jag = (float) (Math.sin(ang * 5.0 + 0.6) * 0.68 + Math.cos(ang * 9.0 - 1.1) * 0.42);
+				float raySpike = (float) Math.pow(Math.max(0.0, Math.cos(ang * 7.0 + 0.35)), 6.0) * 3.4f
+					+ (float) Math.pow(Math.max(0.0, Math.sin(ang * 11.0 - 0.8)), 8.0) * 2.4f;
+				float boreR = 5.0f + jag * 0.85f;
+				float rimR = boreR + 2.3f + ((h & 3) * 0.35f);
+				float scorchR = 11.2f + raySpike + (valueNoise(x * 0.35f, y * 0.35f, 809) - 0.5f) * 2.6f;
+
+				// Penetration breach hole pixel
+				int penArgb = 0;
+				if (dist <= boreR) {
+					// Deep hollow pitch-black core with subtle 3D inner-wall bevel (shadow top-left, lit lip bottom-right).
+					if (dist < boreR - 1.35f) {
+						penArgb = 0xFF040406;
+					} else {
+						float bevel = (dx * 0.707f + dy * 0.707f) / Math.max(dist, 0.1f);
+						int v = bevel > 0.15f ? (0x24 + (int) (bevel * 22.0f)) : (0x0A + (h & 3));
+						penArgb = 0xFF000000 | (v << 16) | (v << 8) | (v + 2);
+					}
+				} else if (dist <= rimR) {
+					// Jagged torn raw steel petals & peeled armor edge.
+					float bevel = (-dx * 0.707f - dy * 0.707f) / Math.max(dist, 0.1f);
+					boolean brightLip = (dist < boreR + 1.45f) && ((h % 5) != 0);
+					int base = brightLip ? 0x86 : 0x4E;
+					int shade = Math.clamp(base + Math.round(bevel * 28.0f) + ((h % 15) - 7), 0x24, 0xBC);
+					penArgb = 0xF8000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 6);
+				} else if (dist <= scorchR && dist < 15.2f) {
+					float t = Math.clamp((dist - rimR) / Math.max(1.0f, scorchR - rimR), 0.0f, 1.0f);
+					float fade = (1.0f - t) * (1.0f - t);
+					boolean crack = Math.abs(Math.sin(ang * 6.0 + 0.5)) < 0.075f && dist < rimR + 4.8f;
+					int alpha = crack
+						? Math.clamp(Math.round((0.55f + 0.35f * fade) * 255.0f), 70, 225)
+						: Math.clamp(Math.round(fade * 195.0f * (0.75f + 0.25f * ((h & 7) / 7.0f))), 0, 200);
+					if (alpha > 6) {
+						int shade = crack ? 0x10 : (0x18 + (h % 12));
+						penArgb = (alpha << 24) | (shade << 16) | ((shade - 1) << 8) | Math.max(0, shade - 3);
+					}
+				}
+				out[y * ARMOR_ATLAS_PX + x] = penArgb;
+
+				// Tile (1,1): Glowing molten torn steel ring around the hollow center (stays transparent inside bore).
+				float ringDist = Math.abs(dist - (boreR + 0.65f));
+				if (dist >= boreR - 0.6f && ringDist < 2.9f) {
+					float glow = (1.0f - ringDist / 2.9f);
+					float intensity = glow * glow * (0.82f + 0.18f * ((h & 7) / 7.0f));
+					int a = Math.clamp(Math.round(intensity * 255.0f), 0, 255);
+					if (a > 6) {
+						out[(ARMOR_TILE_PX + y) * ARMOR_ATLAS_PX + (ARMOR_TILE_PX + x)] = (a << 24) | 0x00FFFFFF;
+					}
+				}
+			}
+		}
+
+		// Tile (1,0): Non-penetration / ERA blast crater (dented metallic center + wide radial scorch)
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dy = (y + 0.5f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				float dist = (float) Math.sqrt(dx * dx + dy * dy);
+				float ang = (float) Math.atan2(dy, dx);
+				int h = pixelHash(x, y, 911);
+				float raySpike = (float) Math.pow(Math.max(0.0, Math.cos(ang * 8.0 + 0.2)), 5.0) * 3.8f
+					+ (float) Math.pow(Math.max(0.0, Math.sin(ang * 5.0 - 0.6)), 6.0) * 2.5f;
+				float dentR = 4.2f + (float) Math.sin(ang * 4.0) * 0.55f;
+				float scorchR = 11.8f + raySpike;
+
+				int argb = 0;
+				if (dist <= dentR) {
+					// Shallow dented hammered steel (not a black void).
+					float bevel = (dx * 0.707f + dy * 0.707f) / Math.max(dist, 0.5f);
+					int shade = Math.clamp(0x52 + Math.round(bevel * 34.0f) + ((h % 13) - 6), 0x1E, 0xA6);
+					argb = 0xFA000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 6);
+				} else if (dist <= dentR + 1.8f && (h % 3) != 0) {
+					int shade = 0x6E + (h % 26);
+					argb = 0xEA000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 5);
+				} else if (dist <= scorchR && dist < 15.3f) {
+					float t = Math.clamp((dist - dentR) / Math.max(1.0f, scorchR - dentR), 0.0f, 1.0f);
+					float fade = (1.0f - t) * (1.0f - t);
+					int alpha = Math.clamp(Math.round(fade * 208.0f * (0.72f + 0.28f * ((h & 7) / 7.0f))), 0, 210);
+					if (alpha > 6) {
+						int shade = 0x19 + (h % 11);
+						argb = (alpha << 24) | (shade << 16) | ((shade - 1) << 8) | Math.max(0, shade - 3);
+					}
+				}
+				out[y * ARMOR_ATLAS_PX + (ARMOR_TILE_PX + x)] = argb;
+			}
+		}
+
+		// Tile (0,1): Elongated glancing bare-steel ricochet scrape groove
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dy = (y + 0.5f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				int h = pixelHash(x, y, 1031);
+				float nx = dx / 13.5f;
+				float ny = dy / 4.8f;
+				float ell = (float) Math.sqrt(nx * nx + ny * ny);
+				if (ell > 1.0f) {
+					continue;
+				}
+				float core = 1.0f - ell;
+				int argb = 0;
+				if (Math.abs(dy) < 1.6f * (1.0f - Math.abs(nx) * 0.65f)) {
+					// Bright scraped bare silver steel core.
+					int shade = Math.clamp(0xB4 + Math.round(core * 46.0f) - (h % 14), 0x8C, 0xEA);
+					argb = 0xF4000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 8);
+				} else if (Math.abs(dy) < 2.9f * (1.0f - Math.abs(nx) * 0.5f)) {
+					// Dark rolled-steel shadow lip & light burn along the scrape.
+					int a = Math.clamp(Math.round(core * 210.0f), 0, 210);
+					int shade = dy > 0 ? 0x22 : 0x52;
+					argb = (a << 24) | (shade << 16) | (shade << 8) | (shade + 3);
+				} else {
+					int a = Math.clamp(Math.round(core * core * 135.0f), 0, 135);
+					if (a > 6) {
+						argb = (a << 24) | 0x001E1D1C;
+					}
+				}
+				out[(ARMOR_TILE_PX + y) * ARMOR_ATLAS_PX + x] = argb;
+			}
+		}
+		return out;
 	}
 
 	private static int pixelHash(int x, int y, int salt) {
