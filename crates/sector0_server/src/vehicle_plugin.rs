@@ -31,18 +31,21 @@ use sector0_ballistics::{
     BoneWorldTransforms, VehicleDamageState, step_damage_timers, trace_armor_layers, trigger_fpe,
 };
 use sector0_data::geo::{GeoModel, parse_geo_json};
+use sector0_data::validate::validate_vehicle_against_geo;
 use sector0_data::vehicle::{SeatRole, VehicleSpec, WeaponRole, parse_vehicle_spec};
 use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
-    FLAG_HEADLIGHTS, FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind,
-    SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg, VehicleInputMsg,
-    VehicleSpawnMsg, VehicleStateMsg,
+    CrewVoiceKind, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT,
+    FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind, SeatOccupancyMsg,
+    SeatOccupantEntry, ServerMessage, SmokeCloudMsg, VehicleCueKind, VehicleCueMsg,
+    VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
     BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TurretState,
-    VehicleChassisState, VoxelSolidQuery, add_shot_heat, apply_recoil_impulse, step_chassis,
-    step_detached_turret, step_heat, step_rcws, step_turret,
+    VehicleChassisState, VoxelSolidQuery, add_shot_heat, apply_recoil_impulse,
+    compute_ballistic_elevation_rad, step_chassis, step_detached_turret, step_heat, step_rcws,
+    step_turret,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -60,12 +63,15 @@ const ABRAMS_GEO_FALLBACK: &str =
     include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.geo.json");
 const SEAT_ENTER_OBB_REACH_M: f64 = 3.5;
 const FIXED_TICK_DT_S: f32 = 0.05;
-const MAIN_CANNON_RECOIL_KN_S: f32 = 30.0;
 const PLAYER_EYE_HEIGHT_M: f64 = 1.62;
 const PLAYER_HALF_WIDTH_M: f32 = 0.30;
 pub(crate) const BARREL_COLLISION_RADIUS_M: f32 = 0.16;
 pub(crate) const BARREL_ENTITY_HALF_Y_M: f32 = 0.36;
 const BARREL_BLOCK_PROBE_RADIUS_M: f32 = 0.14;
+const BARREL_THUD_MIN_RATE_RAD_S: f32 = 0.15;
+const BARREL_THUD_COOLDOWN_S: f32 = 0.35;
+const ESS_EMIT_INTERVAL_S: f32 = 0.45;
+const MAX_ACTIVE_SMOKE_CLOUDS: usize = 48;
 const BARREL_PLAYER_KNOCK_MIN_SPEED_MPS: f32 = 2.2;
 const PLAYER_BLUNT_MIN_SPEED_MPS: f32 = 2.5;
 const PLAYER_IMPACT_COOLDOWN_TICKS: u32 = 10;
@@ -78,21 +84,57 @@ pub struct VehicleCatalog {
 impl VehicleCatalog {
     pub fn load_default() -> Self {
         let mut entries = HashMap::new();
-        let spec_disk =
-            Path::new("assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json");
-        let geo_disk = Path::new("assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.geo.json");
-        let spec_str = std::fs::read_to_string(spec_disk)
-            .ok()
-            .unwrap_or_else(|| ABRAMS_SPEC_FALLBACK.to_owned());
-        let geo_str = std::fs::read_to_string(geo_disk)
-            .ok()
-            .unwrap_or_else(|| ABRAMS_GEO_FALLBACK.to_owned());
-        match (parse_vehicle_spec(&spec_str), parse_geo_json(&geo_str)) {
-            (Ok(spec), Ok(geo)) => {
-                entries.insert(spec.id.clone(), (spec, geo));
+        let vehicles_root = Path::new("assets/vehicles");
+        if let Ok(read_dir) = std::fs::read_dir(vehicles_root) {
+            for dir_entry in read_dir.flatten() {
+                let path = dir_entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let spec_path = path.join(format!("{dir_name}.sector0.json"));
+                let geo_path = path.join(format!("{dir_name}.geo.json"));
+                if !spec_path.is_file() || !geo_path.is_file() {
+                    continue;
+                }
+                let (Ok(spec_str), Ok(geo_str)) = (
+                    std::fs::read_to_string(&spec_path),
+                    std::fs::read_to_string(&geo_path),
+                ) else {
+                    continue;
+                };
+                match (parse_vehicle_spec(&spec_str), parse_geo_json(&geo_str)) {
+                    (Ok(spec), Ok(geo)) => {
+                        if let Err(err) = validate_vehicle_against_geo(&spec, &geo) {
+                            bevy_log::warn!(
+                                ?err,
+                                vehicle = dir_name,
+                                "skipping vehicle failing geo validation"
+                            );
+                        } else {
+                            entries.insert(spec.id.clone(), (spec, geo));
+                        }
+                    }
+                    (Err(err), _) | (_, Err(err)) => {
+                        bevy_log::warn!(%err, vehicle = dir_name, "skipping malformed vehicle pack");
+                    }
+                }
             }
-            (Err(err), _) | (_, Err(err)) => {
-                bevy_log::error!(%err, "failed to load m1a2_sepv3_abrams vehicle definition");
+        }
+        // Always ensure embedded Abrams fallback exists when running from non-repo CWDs (e.g. unit tests).
+        if !entries.contains_key("m1a2_sepv3_abrams") {
+            match (
+                parse_vehicle_spec(ABRAMS_SPEC_FALLBACK),
+                parse_geo_json(ABRAMS_GEO_FALLBACK),
+            ) {
+                (Ok(spec), Ok(geo)) => {
+                    entries.insert(spec.id.clone(), (spec, geo));
+                }
+                (Err(err), _) | (_, Err(err)) => {
+                    bevy_log::error!(%err, "failed to load embedded m1a2_sepv3_abrams fallback");
+                }
             }
         }
         Self { entries }
@@ -104,6 +146,12 @@ impl VehicleCatalog {
 
     pub fn geo(&self, id: &str) -> Option<&GeoModel> {
         self.entries.get(id).map(|(_, g)| g)
+    }
+
+    pub fn available_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids
     }
 }
 
@@ -183,6 +231,12 @@ pub struct PlayerControlSnapshot {
     pub stabilizer_on: bool,
     pub optic_mode: OpticMode,
     pub optic_zoom_index: u8,
+    pub repair_requested: bool,
+    pub ess_on: bool,
+    pub ir_spotlight_on: bool,
+    pub hunter_killer_active: bool,
+    pub commander_slew_requested: bool,
+    pub commander_aim_world: glam::DVec3,
 }
 
 impl PlayerControlSnapshot {
@@ -200,6 +254,12 @@ impl PlayerControlSnapshot {
             stabilizer_on: true,
             optic_mode: OpticMode::Normal,
             optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: aim_world,
         }
     }
 }
@@ -213,13 +273,26 @@ pub struct Vehicle {
     pub damage: VehicleDamageState,
     pub barrel_heat: Vec<BarrelHeatState>,
     pub weapon_cooldowns_s: Vec<f32>,
+    pub loaded_ammo_slot: u8,
     pub selected_ammo_slot: u8,
+    pub per_slot_ammo: Vec<u16>,
+    pub mg_mag_ammo: Vec<u16>,
+    pub mg_reserve_ammo: Vec<u16>,
+    pub mg_reload_remaining_s: Vec<f32>,
     pub headlights_on: bool,
     pub stabilizer_on: bool,
+    pub ess_active: bool,
+    pub ess_emit_timer_s: f32,
+    pub ir_spotlight_on: bool,
+    pub hunter_killer_active: bool,
+    pub hunter_killer_hold_yaw_world: Option<f32>,
+    pub hunter_killer_slew_target: Option<glam::DVec3>,
+    pub barrel_thud_cooldown_s: f32,
     pub optic_mode: OpticMode,
     pub optic_zoom_index: u8,
     pub smoke_charges: u8,
     pub lrf_distance_m: Option<f32>,
+    pub lrf_zero_m: Option<f32>,
     pub seats: BTreeMap<String, Entity>,
     pub driver_control: Option<PlayerControlSnapshot>,
     pub gunner_control: Option<PlayerControlSnapshot>,
@@ -258,21 +331,41 @@ impl Vehicle {
     pub fn new(id: u32, spec: &VehicleSpec, pos: glam::DVec3, yaw_rad: f32) -> Self {
         let n_weapons = spec.weapons.len();
         let smoke_charges = spec.smoke_launchers.iter().map(|s| s.charges).sum();
+        let damage = VehicleDamageState::new(spec);
+        let total_ammo = damage
+            .bustle_ammo_count
+            .saturating_add(damage.hull_ammo_count);
+        let per_slot_ammo = compute_initial_per_slot_ammo(spec, total_ammo);
+        let mg_mag_ammo = spec.weapons.iter().map(|w| w.mag_capacity).collect();
+        let mg_reserve_ammo = spec.weapons.iter().map(|w| w.reserve_ammo).collect();
         Self {
             id,
             spec_id: spec.id.clone(),
             chassis: VehicleChassisState::new(spec, pos, yaw_rad),
             turret: TurretState::default(),
-            damage: VehicleDamageState::new(spec),
+            damage,
             barrel_heat: vec![BarrelHeatState::default(); n_weapons],
             weapon_cooldowns_s: vec![0.0; n_weapons],
+            loaded_ammo_slot: 0,
             selected_ammo_slot: 0,
+            per_slot_ammo,
+            mg_mag_ammo,
+            mg_reserve_ammo,
+            mg_reload_remaining_s: vec![0.0; n_weapons],
             headlights_on: false,
             stabilizer_on: true,
+            ess_active: false,
+            ess_emit_timer_s: 0.0,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            hunter_killer_hold_yaw_world: None,
+            hunter_killer_slew_target: None,
+            barrel_thud_cooldown_s: 0.0,
             optic_mode: OpticMode::Normal,
             optic_zoom_index: 0,
             smoke_charges,
             lrf_distance_m: None,
+            lrf_zero_m: None,
             seats: BTreeMap::new(),
             driver_control: None,
             gunner_control: None,
@@ -280,6 +373,75 @@ impl Vehicle {
             detached_turret: None,
             turret_yaw_rate_rad_s: 0.0,
             tick_counter: 0,
+        }
+    }
+
+    /// Resets damage, ammo racks, per-slot counts, MG belts, and combat toggles cleanly (for `/s0 repair`).
+    pub fn reset_combat_state(&mut self, spec: &VehicleSpec) {
+        let n_weapons = spec.weapons.len();
+        self.damage = VehicleDamageState::new(spec);
+        let total_ammo = self
+            .damage
+            .bustle_ammo_count
+            .saturating_add(self.damage.hull_ammo_count);
+        self.per_slot_ammo = compute_initial_per_slot_ammo(spec, total_ammo);
+        self.loaded_ammo_slot = 0;
+        self.selected_ammo_slot = 0;
+        self.mg_mag_ammo = spec.weapons.iter().map(|w| w.mag_capacity).collect();
+        self.mg_reserve_ammo = spec.weapons.iter().map(|w| w.reserve_ammo).collect();
+        self.mg_reload_remaining_s = vec![0.0; n_weapons];
+        self.barrel_heat = vec![BarrelHeatState::default(); n_weapons];
+        self.weapon_cooldowns_s = vec![0.0; n_weapons];
+        self.detached_turret = None;
+        self.turret = TurretState::default();
+        self.ess_active = false;
+        self.ess_emit_timer_s = 0.0;
+        self.ir_spotlight_on = false;
+        self.hunter_killer_active = false;
+        self.hunter_killer_hold_yaw_world = None;
+        self.hunter_killer_slew_target = None;
+        self.lrf_distance_m = None;
+        self.lrf_zero_m = None;
+    }
+
+    pub(crate) fn pick_next_nonempty_slot(&self, preferred: u8) -> Option<u8> {
+        let pref = usize::from(preferred);
+        if self.per_slot_ammo.get(pref).copied().unwrap_or(0) > 0 {
+            return Some(preferred);
+        }
+        self.per_slot_ammo
+            .iter()
+            .position(|&count| count > 0)
+            .and_then(|idx| u8::try_from(idx).ok())
+    }
+
+    pub(crate) fn reconcile_per_slot_ammo(&mut self) {
+        let total_racks = self
+            .damage
+            .bustle_ammo_count
+            .saturating_add(self.damage.hull_ammo_count);
+        let mut current_sum: u32 = self.per_slot_ammo.iter().map(|&c| u32::from(c)).sum();
+        let target = u32::from(total_racks);
+        if current_sum <= target {
+            return;
+        }
+        let mut excess = current_sum - target;
+        while excess > 0 {
+            let mut trimmed_any = false;
+            for slot in self.per_slot_ammo.iter_mut().rev() {
+                if excess == 0 {
+                    break;
+                }
+                if *slot > 0 {
+                    *slot -= 1;
+                    excess -= 1;
+                    current_sum -= 1;
+                    trimmed_any = true;
+                }
+            }
+            if !trimmed_any || current_sum == 0 {
+                break;
+            }
         }
     }
 
@@ -319,6 +481,28 @@ impl Vehicle {
         if self.stabilizer_on {
             flags |= FLAG_STABILIZER;
         }
+        if self.ess_active {
+            flags |= FLAG_ESS_ACTIVE;
+        }
+        if self.ir_spotlight_on {
+            flags |= FLAG_IR_SPOTLIGHT;
+        }
+        if self.hunter_killer_active {
+            flags |= FLAG_HUNTER_KILLER;
+        }
+        let mg_reload_progress: Vec<f32> = spec
+            .weapons
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let rem = self.mg_reload_remaining_s.get(i).copied().unwrap_or(0.0);
+                if rem > 0.0 && w.mag_reload_s > 0.01 {
+                    (1.0 - rem / w.mag_reload_s).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
 
         VehicleStateMsg {
             vehicle_id: self.id,
@@ -352,16 +536,61 @@ impl Vehicle {
             fpe_charges: self.damage.fpe_charges,
             crew_alive_mask: self.damage.crew_alive_mask(),
             module_health: self.damage.module_status_entries(),
-            loaded_ammo_slot: self.selected_ammo_slot,
-            per_slot_ammo: Vec::new(),
-            mg_mag_ammo: Vec::new(),
-            mg_reserve_ammo: Vec::new(),
-            mg_reload_progress: Vec::new(),
-            era_depleted_mask: 0,
+            loaded_ammo_slot: self.loaded_ammo_slot,
+            per_slot_ammo: self.per_slot_ammo.clone(),
+            mg_mag_ammo: self.mg_mag_ammo.clone(),
+            mg_reserve_ammo: self.mg_reserve_ammo.clone(),
+            mg_reload_progress,
+            era_depleted_mask: self.damage.era_depleted_mask(spec),
             repair_progress: 0.0,
-            lrf_zero_m: None,
+            lrf_zero_m: self.lrf_zero_m,
         }
     }
+}
+
+fn compute_initial_per_slot_ammo(spec: &VehicleSpec, total_ammo: u16) -> Vec<u16> {
+    let Some(main) = spec
+        .weapons
+        .iter()
+        .find(|w| w.role == WeaponRole::MainCannon)
+    else {
+        return Vec::new();
+    };
+    let n = main
+        .ammo_ids
+        .len()
+        .min(sector0_protocol::limits::MAX_AMMO_SLOTS);
+    if n == 0 {
+        return Vec::new();
+    }
+    if main.default_shell_weights.len() == n {
+        let weight_sum: u32 = main
+            .default_shell_weights
+            .iter()
+            .map(|&w| u32::from(w))
+            .sum();
+        if weight_sum == u32::from(total_ammo) {
+            return main.default_shell_weights.clone();
+        }
+        if weight_sum > 0 {
+            let mut out = vec![0_u16; n];
+            let mut assigned = 0_u16;
+            for (i, &w) in main.default_shell_weights.iter().enumerate() {
+                let share = (u32::from(total_ammo) * u32::from(w))
+                    .checked_div(weight_sum)
+                    .unwrap_or(0) as u16;
+                out[i] = share;
+                assigned = assigned.saturating_add(share);
+            }
+            out[0] = out[0].saturating_add(total_ammo.saturating_sub(assigned));
+            return out;
+        }
+    }
+    let base = total_ammo / (n as u16);
+    let rem = total_ammo % (n as u16);
+    let mut out = vec![base; n];
+    out[0] = out[0].saturating_add(rem);
+    out
 }
 
 pub(crate) fn build_seat_occupancy_msg_from_lookup(
@@ -695,8 +924,11 @@ pub(crate) fn main_barrel_world_segment_at(
     );
     let mat = bones.get(&cannon.parent_bone)?;
     let muzzle = cannon.muzzle_pos;
-    // Match client VehicleCollisionHelper.buildMainBarrelObb (`min(-28.0, muzzle[2] + 60.0)`).
-    let start_z = (-28.0_f32).min(muzzle[2] + 60.0);
+    // Start barrel collision directly at the barrel bone pivot so long guns (e.g. L/55A1) have zero gap.
+    let start_z = geo
+        .find_bone(&cannon.parent_bone)
+        .map(|b| b.pivot[2])
+        .unwrap_or(-28.0);
     let p_start = mat.transform_point3(glam::Vec3::new(muzzle[0], muzzle[1], start_z));
     let p_end = mat.transform_point3(glam::Vec3::from_array(muzzle));
     if !p_start.is_finite() || !p_end.is_finite() {
@@ -791,9 +1023,9 @@ fn resolve_barrel_block_collision(
     old_yaw: f32,
     old_pitch: f32,
     can_deflect: bool,
-) {
+) -> Option<(glam::DVec3, f32)> {
     if v.damage.turret_detached {
-        return;
+        return None;
     }
     let chassis_pos = v.chassis.pos;
     let chassis_rot = v.chassis.rotation();
@@ -819,7 +1051,7 @@ fn resolve_barrel_block_collision(
     let cand_yaw = v.turret.yaw_rad;
     let cand_pitch = v.turret.pitch_rad;
     if hits_at(cand_yaw, cand_pitch) == 0 {
-        return;
+        return None;
     }
 
     let old_hits = hits_at(old_yaw, old_pitch);
@@ -905,6 +1137,30 @@ fn resolve_barrel_block_collision(
 
     v.turret.yaw_rad = resolved_yaw;
     v.turret.pitch_rad = resolved_pitch;
+
+    let arrested_yaw = wrap_angle_pi(cand_yaw - resolved_yaw).abs();
+    let arrested_pitch = (cand_pitch - resolved_pitch).abs();
+    let desired_rate = (wrap_angle_pi(cand_yaw - old_yaw).abs() + (cand_pitch - old_pitch).abs())
+        / FIXED_TICK_DT_S;
+    if (arrested_yaw > 0.002 || arrested_pitch > 0.002)
+        && desired_rate >= BARREL_THUD_MIN_RATE_RAD_S
+    {
+        let muzzle = main_barrel_world_segment_at(
+            geo,
+            spec,
+            chassis_pos,
+            chassis_rot,
+            resolved_yaw,
+            resolved_pitch,
+            rcws_yaw,
+            rcws_pitch,
+        )
+        .map(|(_, e, _)| e)
+        .unwrap_or(chassis_pos);
+        let intensity = (desired_rate / 0.8).clamp(0.35, 1.0);
+        return Some((muzzle, intensity));
+    }
+    None
 }
 
 fn seat_world_pos(geo: &GeoModel, spec: &VehicleSpec, v: &Vehicle, seat_id: &str) -> Option<DVec3> {
@@ -1150,7 +1406,8 @@ fn process_vehicle_client_packets(
                         .find(|s| s.id == occ.seat_id)
                         .and_then(|s| s.optic_id.as_deref())
                         .and_then(|oid| spec.optics.iter().find(|o| o.id == oid));
-                    if optic.is_some_and(|o| o.has_lrf) {
+                    let optics_ok = !v.damage.firepower_factors().optics_damaged;
+                    if optic.is_some_and(|o| o.has_lrf) && optics_ok {
                         let o = optic
                             .and_then(|op| {
                                 bones
@@ -1221,7 +1478,23 @@ fn process_vehicle_client_packets(
                     }
                 }
                 if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity) {
-                    v.lrf_distance_m = hit_dist;
+                    let clamped_dist =
+                        hit_dist.filter(|&d| d.is_finite() && (1.0..=4000.0).contains(&d));
+                    v.lrf_distance_m = clamped_dist;
+                    v.lrf_zero_m = clamped_dist;
+                    if clamped_dist.is_some() {
+                        let cue = ServerMessage::VehicleCue(VehicleCueMsg {
+                            vehicle_id: v.id,
+                            kind: VehicleCueKind::CrewVoice(CrewVoiceKind::RangeMeasured),
+                            pos: v.chassis.pos.to_array(),
+                            intensity: 1.0,
+                        });
+                        if let Some(session) =
+                            players.get(pkt.entity).ok().map(|(_, o, _, _, _, _)| o.0)
+                        {
+                            send_sector0_to_player(&mut packets, session, &cue);
+                        }
+                    }
                 }
             }
             sector0_protocol::ClientMessage::SmokeDeploy => {
@@ -1301,6 +1574,7 @@ fn apply_vehicle_input(
     if !msg.throttle.is_finite()
         || !msg.steer.is_finite()
         || !msg.aim_world.iter().all(|v| v.is_finite())
+        || !msg.commander_aim_world.iter().all(|v| v.is_finite())
     {
         return;
     }
@@ -1322,15 +1596,27 @@ fn apply_vehicle_input(
     if v.damage.knocked_out {
         return;
     }
-    let main_ammo_len = catalog
-        .get(&v.spec_id)
+    let spec_opt = catalog.get(&v.spec_id);
+    let main_ammo_len = spec_opt
         .and_then(|s| s.weapons.iter().find(|w| w.role == WeaponRole::MainCannon))
         .map_or(0, |w| w.ammo_ids.len());
     let valid_ammo_slot = usize::from(msg.selected_ammo_slot) < main_ammo_len;
+    let has_ess = spec_opt.is_some_and(|s| s.mobility.has_ess);
+    let has_ir_spotlight = spec_opt.is_some_and(|s| s.optics.iter().any(|o| o.has_ir_spotlight));
+    let has_commander_sight = spec_opt.is_some_and(|s| {
+        s.optics
+            .iter()
+            .any(|o| o.id.contains("commander") || o.id.contains("citv"))
+    });
     let aim_world = glam::DVec3::new(
         f64::from(msg.aim_world[0]),
         f64::from(msg.aim_world[1]),
         f64::from(msg.aim_world[2]),
+    );
+    let commander_aim_world = glam::DVec3::new(
+        f64::from(msg.commander_aim_world[0]),
+        f64::from(msg.commander_aim_world[1]),
+        f64::from(msg.commander_aim_world[2]),
     );
     let snap = PlayerControlSnapshot {
         player,
@@ -1345,8 +1631,39 @@ fn apply_vehicle_input(
         stabilizer_on: msg.stabilizer_on,
         optic_mode: msg.optic_mode,
         optic_zoom_index: msg.optic_zoom_index,
+        repair_requested: msg.repair_requested,
+        ess_on: msg.ess_on,
+        ir_spotlight_on: msg.ir_spotlight_on,
+        hunter_killer_active: msg.hunter_killer_active,
+        commander_slew_requested: msg.commander_slew_requested,
+        commander_aim_world,
     };
     let gunner_occupied = v.gunner_control.is_some();
+    let controls_main = matches!(occ.role, SeatRole::GunnerOverride)
+        || (matches!(occ.role, SeatRole::DriverMain) && !gunner_occupied);
+    if matches!(occ.role, SeatRole::DriverMain) {
+        v.ess_active = msg.ess_on && has_ess && v.damage.mobility_factors().can_drive;
+    }
+    if controls_main || matches!(occ.role, SeatRole::CommanderSight) {
+        v.ir_spotlight_on = msg.ir_spotlight_on && has_ir_spotlight;
+        let next_hk = msg.hunter_killer_active && has_commander_sight;
+        if next_hk && !v.hunter_killer_active {
+            // Latch current world turret azimuth on entering Hunter-Killer mode.
+            let world_turret_fwd = v.chassis.rotation()
+                * glam::Quat::from_rotation_y(v.turret.yaw_rad)
+                * glam::Vec3::NEG_Z;
+            let world_yaw = (-world_turret_fwd.x).atan2(-world_turret_fwd.z);
+            v.hunter_killer_hold_yaw_world = Some(world_yaw);
+            v.hunter_killer_slew_target = None;
+        } else if !next_hk {
+            v.hunter_killer_hold_yaw_world = None;
+            v.hunter_killer_slew_target = None;
+        }
+        v.hunter_killer_active = next_hk;
+        if next_hk && msg.commander_slew_requested {
+            v.hunter_killer_slew_target = Some(commander_aim_world);
+        }
+    }
     match occ.role {
         SeatRole::DriverMain => {
             v.headlights_on = msg.headlights_on;
@@ -1866,6 +2183,8 @@ pub fn step_vehicles(
     blocks: Option<Res<Blocks>>,
     mut journal: ResMut<SectorRestoreJournalRes>,
     mut tick_broken: ResMut<TickBrokenBlocks>,
+    mut next_ids: ResMut<NextIds>,
+    mut smoke_clouds: ResMut<SmokeClouds>,
     mut sets: MessageWriter<BlockSetRequest>,
     mut projectiles: MessageWriter<SpawnProjectileRequest>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
@@ -2011,10 +2330,32 @@ pub fn step_vehicles(
             step_chassis(&mut v.chassis, &drive_input, spec, &query, dt, 4, mobility);
         }
 
+        v.reconcile_per_slot_ammo();
+        v.barrel_thud_cooldown_s = (v.barrel_thud_cooldown_s - dt).max(0.0);
+        if !mob_factors.can_drive || v.damage.knocked_out {
+            v.ess_active = false;
+        }
+
         let firepower = v.damage.firepower_factors();
-        let turret_aim = gunner_snap
+        if firepower.optics_damaged {
+            v.lrf_zero_m = None;
+        }
+        let base_turret_aim = gunner_snap
             .as_ref()
             .map_or_else(|| default_aim_ahead(&v), |s| s.aim_world);
+        let mut turret_aim = if v.hunter_killer_active {
+            if let Some(slew_target) = v.hunter_killer_slew_target {
+                slew_target
+            } else if let Some(hold_yaw) = v.hunter_killer_hold_yaw_world {
+                let dir =
+                    glam::DVec3::new(-f64::from(hold_yaw.sin()), 0.0, -f64::from(hold_yaw.cos()));
+                v.chassis.pos + dir * 100.0 + glam::DVec3::Y * 2.0
+            } else {
+                base_turret_aim
+            }
+        } else {
+            base_turret_aim
+        };
         let rcws_occupied = v.seats.iter().any(|(sid, _)| {
             spec.seats
                 .iter()
@@ -2025,7 +2366,7 @@ pub fn step_vehicles(
         } else {
             None
         };
-        let rcws_aim = rcws_snap.as_ref().map_or(turret_aim, |s| s.aim_world);
+        let rcws_aim = rcws_snap.as_ref().map_or(base_turret_aim, |s| s.aim_world);
 
         let chassis_rot = v.chassis.rotation();
         let chassis_pos = v.chassis.pos;
@@ -2050,6 +2391,30 @@ pub fn step_vehicles(
                 yaw_p + (up * delta_h).as_dvec3()
             })
             .unwrap_or(chassis_pos);
+
+        // Apply LRF FCS automatic ballistic elevation lead for the currently chambered main shell.
+        if let Some(zero_m) = v.lrf_zero_m
+            && !firepower.optics_damaged
+            && let Some(loaded_shell) = spec
+                .weapons
+                .iter()
+                .find(|w| w.role == WeaponRole::MainCannon)
+                .and_then(|w| {
+                    w.ammo_ids
+                        .get(usize::from(v.loaded_ammo_slot))
+                        .or_else(|| w.ammo_ids.first())
+                })
+                .and_then(|id| spec.find_shell(id))
+        {
+            let elev_rad =
+                compute_ballistic_elevation_rad(zero_m, loaded_shell.muzzle_velocity_mps, 9.81);
+            if elev_rad > 1e-5 {
+                let d = turret_aim - turret_pivot;
+                let delta_xz = d.x.hypot(d.z).max(1.0);
+                turret_aim.y += delta_xz * f64::from(elev_rad.tan());
+            }
+        }
+
         let old_turret_yaw = v.turret.yaw_rad;
         let old_turret_pitch = v.turret.pitch_rad;
         step_turret(
@@ -2063,7 +2428,7 @@ pub fn step_vehicles(
             firepower.turret_traverse_mult,
         );
         let can_deflect = !v.damage.knocked_out && firepower.turret_traverse_mult > 0.0;
-        resolve_barrel_block_collision(
+        if let Some((thud_pos, thud_intensity)) = resolve_barrel_block_collision(
             &view,
             blocks,
             &tick_broken.0,
@@ -2073,7 +2438,20 @@ pub fn step_vehicles(
             old_turret_yaw,
             old_turret_pitch,
             can_deflect,
-        );
+        ) && v.barrel_thud_cooldown_s <= 0.0
+        {
+            v.barrel_thud_cooldown_s = BARREL_THUD_COOLDOWN_S;
+            broadcast_sector0(
+                &mut packets,
+                sessions.iter().copied(),
+                &ServerMessage::VehicleCue(VehicleCueMsg {
+                    vehicle_id: v.id,
+                    kind: VehicleCueKind::BarrelBlockThud,
+                    pos: thud_pos.to_array(),
+                    intensity: thud_intensity,
+                }),
+            );
+        }
         v.turret_yaw_rate_rad_s = if v.damage.turret_detached {
             0.0
         } else {
@@ -2110,10 +2488,95 @@ pub fn step_vehicles(
         );
 
         let bones = compute_vehicle_bones(geo, spec, &v);
+
+        // ESS (Engine Smoke System): periodic white non-thermal exhaust smoke clouds.
+        if v.ess_active {
+            v.ess_emit_timer_s = (v.ess_emit_timer_s - dt).max(0.0);
+            if v.ess_emit_timer_s <= 0.0 && smoke_clouds.0.len() < MAX_ACTIVE_SMOKE_CLOUDS {
+                v.ess_emit_timer_s = ESS_EMIT_INTERVAL_S;
+                let (center, vel) = if let Some(ex) = spec.exhausts.first() {
+                    let mat = bones
+                        .get(&ex.parent_bone)
+                        .unwrap_or_else(|| glam::Mat4::from_translation(v.chassis.pos.as_vec3()));
+                    let p = mat.transform_point3(glam::Vec3::from_array(ex.pos));
+                    let d = mat
+                        .transform_vector3(glam::Vec3::from_array(ex.dir))
+                        .normalize_or_zero();
+                    (
+                        glam::DVec3::new(f64::from(p.x), f64::from(p.y) + 0.4, f64::from(p.z)),
+                        glam::Vec3::new(d.x * 1.4, 0.45, d.z * 1.4),
+                    )
+                } else {
+                    let back = v.chassis.rotation() * glam::Vec3::Z;
+                    let half = vehicle_hull_half_extents_m(spec);
+                    (
+                        v.chassis.pos + (back * (half.z + 0.4)).as_dvec3() + glam::DVec3::Y * 1.2,
+                        glam::Vec3::new(back.x * 1.4, 0.45, back.z * 1.4),
+                    )
+                };
+                let cloud_id = next_ids.alloc_smoke();
+                let msg = SmokeCloudMsg {
+                    cloud_id,
+                    vehicle_id: v.id,
+                    center: center.to_array(),
+                    velocity: vel.to_array(),
+                    radius_m: 3.4,
+                    duration_s: 7.5,
+                    blocks_thermal: false,
+                };
+                smoke_clouds.0.push(SmokeCloudEntry {
+                    cloud_id,
+                    vehicle_id: v.id,
+                    center,
+                    velocity: vel,
+                    radius_m: msg.radius_m,
+                    remaining_s: msg.duration_s,
+                    blocks_thermal: false,
+                });
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::SmokeCloud(msg),
+                );
+            }
+        } else {
+            v.ess_emit_timer_s = 0.0;
+        }
+
         for (idx, w) in spec.weapons.iter().enumerate() {
+            let prev_cd = v.weapon_cooldowns_s.get(idx).copied().unwrap_or(0.0);
             if let Some(cd) = v.weapon_cooldowns_s.get_mut(idx) {
                 *cd = (*cd - dt).max(0.0);
             }
+            let new_cd = v.weapon_cooldowns_s.get(idx).copied().unwrap_or(0.0);
+            // Honest ammo reload completion: chamber queued non-empty slot when main reload finishes.
+            if w.role == WeaponRole::MainCannon
+                && prev_cd > 0.0
+                && new_cd <= 0.0
+                && let Some(next_slot) = v.pick_next_nonempty_slot(v.selected_ammo_slot)
+            {
+                v.loaded_ammo_slot = next_slot;
+                v.selected_ammo_slot = next_slot;
+            }
+
+            // Advance MG belt reload timers and load fresh belt from reserve on completion.
+            if w.mag_capacity > 0
+                && let Some(rem) = v.mg_reload_remaining_s.get_mut(idx)
+                && *rem > 0.0
+            {
+                *rem = (*rem - dt).max(0.0);
+                if *rem <= 0.0 {
+                    let reserve = v.mg_reserve_ammo.get(idx).copied().unwrap_or(0);
+                    let take = w.mag_capacity.min(reserve);
+                    if let Some(mag) = v.mg_mag_ammo.get_mut(idx) {
+                        *mag = take;
+                    }
+                    if let Some(res_slot) = v.mg_reserve_ammo.get_mut(idx) {
+                        *res_slot = res_slot.saturating_sub(take);
+                    }
+                }
+            }
+
             if let Some(heat) = v.barrel_heat.get_mut(idx) {
                 step_heat(heat, w.cool_rate_per_sec, dt);
             }
@@ -2148,7 +2611,7 @@ pub fn step_vehicles(
             };
             let shooter_player = shooter_entity.and_then(|pe| owner_sessions.get(&pe).copied());
 
-            let ready_cd = v.weapon_cooldowns_s.get(idx).copied().unwrap_or(1.0) <= 0.0;
+            let ready_cd = new_cd <= 0.0;
             let ready_heat = v
                 .barrel_heat
                 .get(idx)
@@ -2156,13 +2619,55 @@ pub fn step_vehicles(
             if !wants_fire || !can_fire || !ready_cd || !ready_heat {
                 continue;
             }
-            if w.role == WeaponRole::MainCannon && !v.damage.consume_main_ammo() {
-                continue;
+            if w.role != WeaponRole::MainCannon && w.mag_capacity > 0 {
+                if v.mg_reload_remaining_s.get(idx).copied().unwrap_or(0.0) > 0.0 {
+                    continue;
+                }
+                let mag_cur = v.mg_mag_ammo.get(idx).copied().unwrap_or(0);
+                if mag_cur == 0 {
+                    let reserve = v.mg_reserve_ammo.get(idx).copied().unwrap_or(0);
+                    if reserve > 0
+                        && let Some(rem) = v.mg_reload_remaining_s.get_mut(idx)
+                    {
+                        *rem = w.mag_reload_s.max(0.5);
+                    }
+                    continue;
+                }
             }
+            let fired_main_slot = if w.role == WeaponRole::MainCannon {
+                let mut slot = v.loaded_ammo_slot;
+                if v.per_slot_ammo.get(usize::from(slot)).copied().unwrap_or(0) == 0 {
+                    let Some(fallback) = v.pick_next_nonempty_slot(v.selected_ammo_slot) else {
+                        continue;
+                    };
+                    slot = fallback;
+                    v.loaded_ammo_slot = fallback;
+                }
+                if !v.damage.consume_main_ammo() {
+                    continue;
+                }
+                if let Some(count) = v.per_slot_ammo.get_mut(usize::from(slot)) {
+                    *count = count.saturating_sub(1);
+                }
+                slot
+            } else {
+                if w.mag_capacity > 0
+                    && let Some(mag) = v.mg_mag_ammo.get_mut(idx)
+                {
+                    *mag = mag.saturating_sub(1);
+                    if *mag == 0
+                        && v.mg_reserve_ammo.get(idx).copied().unwrap_or(0) > 0
+                        && let Some(rem) = v.mg_reload_remaining_s.get_mut(idx)
+                    {
+                        *rem = w.mag_reload_s.max(0.5);
+                    }
+                }
+                0
+            };
             let shell_id = match w.role {
                 WeaponRole::MainCannon => w
                     .ammo_ids
-                    .get(usize::from(v.selected_ammo_slot))
+                    .get(usize::from(fired_main_slot))
                     .or_else(|| w.ammo_ids.first()),
                 WeaponRole::CoaxMg | WeaponRole::RcwsMg => w.ammo_ids.first(),
             };
@@ -2231,13 +2736,9 @@ pub fn step_vehicles(
                 add_shot_heat(heat, w.heat_per_shot);
             }
             if w.role == WeaponRole::MainCannon {
-                apply_recoil_impulse(
-                    &mut v.chassis,
-                    spec,
-                    muzzle_world,
-                    dir_f,
-                    MAIN_CANNON_RECOIL_KN_S,
-                );
+                let recoil_kn_s =
+                    (shell.mass_kg * shell.muzzle_velocity_mps * 1.45 / 1000.0).clamp(12.0, 48.0);
+                apply_recoil_impulse(&mut v.chassis, spec, muzzle_world, dir_f, recoil_kn_s);
             }
 
             projectiles.write(SpawnProjectileRequest {
@@ -2442,13 +2943,13 @@ pub fn step_vehicles(
                 continue;
             }
 
-            // Sync stepped deck support heights with client VehicleCollisionHelper (1.18 / 1.45 / 1.68 m).
+            // Dynamic stepped deck support heights proportional to spec hull height (matching client VehicleCollisionHelper).
             let support_y = if p_local.z < -0.60 * snap.half.z {
-                1.18_f32.min(hull_base_top)
+                hull_base_top * 0.72
             } else if p_local.z > 0.53 * snap.half.z {
-                1.68_f32.max(hull_base_top)
+                hull_base_top * 1.02
             } else {
-                1.45_f32.min(hull_base_top)
+                hull_base_top * 0.88
             };
             let on_hull_deck = p_local.y >= support_y - 0.16 && p_local.y <= support_y + 0.35;
 

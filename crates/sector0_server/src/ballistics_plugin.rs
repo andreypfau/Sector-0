@@ -13,8 +13,8 @@ use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use sector0_ballistics::{
-    BoneWorldTransforms, ProjectileState, resolve_fragment_vehicle_hit, resolve_vehicle_hit,
-    step_projectile, trace_armor_layers,
+    BoneWorldTransforms, ProjectileState, first_vehicle_surface_hit, resolve_fragment_vehicle_hit,
+    resolve_vehicle_hit, step_projectile,
 };
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::vehicle::VehicleSpec;
@@ -606,13 +606,13 @@ pub fn step_projectiles(
             let Some(spec) = catalog.get(&veh.spec_id) else {
                 continue;
             };
-            let hits = trace_armor_layers(spec, &veh.bones, proj.state.prev_pos, seg_dir);
-            if let Some(first) = hits.first()
-                && f64::from(first.t_enter) <= seg_len
+            if let Some((t_enter, normal_world)) =
+                first_vehicle_surface_hit(spec, &veh.bones, proj.state.prev_pos, seg_dir)
+                && f64::from(t_enter) <= seg_len
             {
-                let t = f64::from(first.t_enter);
+                let t = f64::from(t_enter);
                 if best_vehicle.as_ref().is_none_or(|(_, bt, _)| t < *bt) {
-                    best_vehicle = Some((veh_idx, t, first.normal_world));
+                    best_vehicle = Some((veh_idx, t, normal_world));
                 }
             }
         }

@@ -1681,6 +1681,28 @@ fn count_broken_tracks(damage: &VehicleDamageState) -> usize {
         .count()
 }
 
+/// Returns the earliest world distance `t_enter` and surface normal where a ray strikes either
+/// an armor plate or an exposed exterior `CannonBarrel`/`Optics` module.
+pub fn first_vehicle_surface_hit(
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    ray_origin: DVec3,
+    ray_dir: DVec3,
+) -> Option<(f32, Vec3)> {
+    if !ray_origin.is_finite() || !ray_dir.is_finite() || ray_dir.length_squared() <= 1e-12 {
+        return None;
+    }
+    let dir_f = ray_dir.normalize().as_vec3();
+    let first_plate = trace_armor_layers(spec, bones, ray_origin, ray_dir)
+        .first()
+        .copied();
+    let max_t = first_plate.map_or(f32::INFINITY, |h| h.t_enter);
+    if let Some((_, ext)) = trace_exposed_exterior_module(spec, bones, ray_origin, dir_f, max_t) {
+        return Some((ext.t_enter, ext.normal_world));
+    }
+    first_plate.map(|h| (h.t_enter, h.normal_world))
+}
+
 fn trace_exposed_exterior_module(
     spec: &VehicleSpec,
     bones: &BoneWorldTransforms,

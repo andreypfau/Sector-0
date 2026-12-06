@@ -21,11 +21,12 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use mcrs_minecraft_text::{IntoText, Text};
-use sector0_ballistics::VehicleDamageState;
+use sector0_data::ammo::ShellKind;
+use sector0_data::vehicle::{VehicleSpec, WeaponRole};
 use sector0_medical::{BodyZone, PlayerMedicalState};
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{ImpactKind, ModuleDamageDelta, ServerMessage, XRayHitMsg};
-use sector0_vehicle_physics::{BarrelHeatState, TurretState, VoxelSolidQuery};
+use sector0_vehicle_physics::VoxelSolidQuery;
 
 use crate::ballistics_plugin::detach_vehicle_turret;
 
@@ -54,6 +55,8 @@ enum S0Branch {
 
 #[derive(Clone, Copy)]
 struct S0Command {
+    spawn_id: ArgumentHandle<StringArgument>,
+    target_id: ArgumentHandle<StringArgument>,
     ammo_slot: ArgumentHandle<StringArgument>,
     hit_target: ArgumentHandle<StringArgument>,
     hit_damage: ArgumentHandle<FloatArgument>,
@@ -76,8 +79,16 @@ fn build_s0_command(
         .literal(NodeId::ROOT, "s0")
         .requires(PermissionCheck::Require(CommandLevel::Gamemasters))
         .id()?;
-    let _ = r.literal(root, "spawn").runs(S0Branch::Spawn).id()?;
-    let _ = r.literal(root, "target").runs(S0Branch::Target).id()?;
+    let spawn = r.literal(root, "spawn").runs(S0Branch::Spawn).id()?;
+    let spawn_id = r
+        .arg(spawn, "vehicle_id", StringArgument::Word)
+        .runs(S0Branch::Spawn)
+        .id()?;
+    let target = r.literal(root, "target").runs(S0Branch::Target).id()?;
+    let target_id = r
+        .arg(target, "vehicle_id", StringArgument::Word)
+        .runs(S0Branch::Target)
+        .id()?;
     let _ = r.literal(root, "npc").runs(S0Branch::Npc).id()?;
     let ammo = r.literal(root, "ammo").id()?;
     let ammo_slot = r
@@ -103,6 +114,8 @@ fn build_s0_command(
         .id()?;
     let _ = r.literal(root, "repair").runs(S0Branch::Repair).id()?;
     Ok(S0Command {
+        spawn_id,
+        target_id,
         ammo_slot,
         hit_target,
         hit_damage,
@@ -141,13 +154,35 @@ struct S0World<'w, 's> {
     packets: MessageWriter<'w, OutboundPlayerPacket>,
 }
 
-fn parse_ammo_slot(arg: &str) -> Option<u8> {
-    match arg.to_ascii_lowercase().as_str() {
-        "0" | "m829a4" | "apfsds" => Some(0),
-        "1" | "m830a1" | "heat" => Some(1),
-        "2" | "m908_he" | "he" => Some(2),
-        _ => None,
+fn resolve_ammo_slot_for_spec(spec: &VehicleSpec, arg: &str) -> Option<u8> {
+    let main = spec
+        .weapons
+        .iter()
+        .find(|w| w.role == WeaponRole::MainCannon)?;
+    let lower = arg.to_ascii_lowercase();
+    if let Ok(idx) = lower.parse::<usize>()
+        && idx < main.ammo_ids.len()
+    {
+        return u8::try_from(idx).ok();
     }
+    if let Some(idx) = main
+        .ammo_ids
+        .iter()
+        .position(|id| id.eq_ignore_ascii_case(&lower))
+    {
+        return u8::try_from(idx).ok();
+    }
+    let want_kind = match lower.as_str() {
+        "apfsds" => Some(ShellKind::Apfsds),
+        "heat" => Some(ShellKind::Heat),
+        "he" => Some(ShellKind::He),
+        "aphe" => Some(ShellKind::Aphe),
+        _ => None,
+    }?;
+    main.ammo_ids
+        .iter()
+        .position(|id| spec.find_shell(id).is_some_and(|s| s.kind == want_kind))
+        .and_then(|idx| u8::try_from(idx).ok())
 }
 
 fn parse_body_zone(arg: &str) -> Option<BodyZone> {
@@ -176,6 +211,16 @@ fn run_s0_command(
 
     match call.branch {
         S0Branch::Spawn => {
+            let spec_id = context
+                .opt(&call.invocation, call.command.spawn_id)?
+                .map(|s| s.chars().collect::<String>())
+                .unwrap_or_else(|| "m1a2_sepv3_abrams".to_owned());
+            if world.catalog.get(&spec_id).is_none() {
+                let avail = world.catalog.available_ids().join(", ");
+                return Err(CommandFailure(Text::text(format!(
+                    "Unknown vehicle `{spec_id}` (available: {avail})"
+                ))));
+            }
             let spawn_pos = caller_session
                 .and_then(|s| world.players.iter().find(|(_, o, _, _, _)| o.0 == s))
                 .map_or_else(
@@ -196,20 +241,34 @@ fn run_s0_command(
                 &mut world.index,
                 &mut world.packets,
                 &sessions,
-                "m1a2_sepv3_abrams",
+                &spec_id,
                 spawn_pos,
                 0.0,
             ) else {
                 return Err(CommandFailure::failed());
             };
+            let display = world
+                .catalog
+                .get(&spec_id)
+                .map_or(spec_id.as_str(), |s| s.display_name.as_str());
             output.success(
                 &call.invocation,
-                format!("Spawned Abrams #{vid}").into_text(),
+                format!("Spawned {display} #{vid}").into_text(),
                 Feedback::Source,
             );
             Ok(vid as i32)
         }
         S0Branch::Target => {
+            let spec_id = context
+                .opt(&call.invocation, call.command.target_id)?
+                .map(|s| s.chars().collect::<String>())
+                .unwrap_or_else(|| "m1a2_sepv3_abrams".to_owned());
+            if world.catalog.get(&spec_id).is_none() {
+                let avail = world.catalog.available_ids().join(", ");
+                return Err(CommandFailure(Text::text(format!(
+                    "Unknown target vehicle `{spec_id}` (available: {avail})"
+                ))));
+            }
             if let Some(old_id) = world.pg_state.target_vehicle_id
                 && let Some(&old_entity) = world.index.0.get(&old_id)
                 && let Ok((_, mut old_v)) = world.vehicles.get_mut(old_entity)
@@ -234,16 +293,20 @@ fn run_s0_command(
                 &mut world.index,
                 &mut world.packets,
                 &sessions,
-                "m1a2_sepv3_abrams",
+                &spec_id,
                 glam::DVec3::from_array(TARGET_ABRAMS_SPAWN),
                 FRAC_PI_2,
             ) else {
                 return Err(CommandFailure::failed());
             };
             world.pg_state.target_vehicle_id = Some(vid);
+            let display = world
+                .catalog
+                .get(&spec_id)
+                .map_or(spec_id.as_str(), |s| s.display_name.as_str());
             output.success(
                 &call.invocation,
-                format!("Spawned proving ground target Abrams #{vid}").into_text(),
+                format!("Spawned proving ground target {display} #{vid}").into_text(),
                 Feedback::Source,
             );
             Ok(vid as i32)
@@ -311,11 +374,6 @@ fn run_s0_command(
         S0Branch::Ammo => {
             let slot_str = context.arg(&call.invocation, call.command.ammo_slot)?;
             let slot_text: String = slot_str.chars().collect();
-            let Some(slot) = parse_ammo_slot(&slot_text) else {
-                return Err(CommandFailure(Text::text(format!(
-                    "Unknown ammo slot or shell ID: {slot_text}"
-                ))));
-            };
             let Some(session) = caller_session else {
                 return Err(CommandFailure::failed());
             };
@@ -332,10 +390,19 @@ fn run_s0_command(
             let Ok((_, mut v)) = world.vehicles.get_mut(occ_entity) else {
                 return Err(CommandFailure::failed());
             };
+            let Some(spec) = world.catalog.get(&v.spec_id) else {
+                return Err(CommandFailure::failed());
+            };
+            let Some(slot) = resolve_ammo_slot_for_spec(spec, &slot_text) else {
+                return Err(CommandFailure(Text::text(format!(
+                    "Unknown ammo slot or shell ID `{slot_text}` for {}",
+                    spec.display_name
+                ))));
+            };
             v.selected_ammo_slot = slot;
             output.success(
                 &call.invocation,
-                format!("Selected ammo slot {slot}").into_text(),
+                format!("Queued ammo slot {slot}").into_text(),
                 Feedback::Source,
             );
             Ok(i32::from(slot))
@@ -544,11 +611,7 @@ fn run_s0_command(
                 && let Ok((_, mut v)) = world.vehicles.get_mut(veh_entity)
                 && let Some(spec) = world.catalog.get(&v.spec_id)
             {
-                v.damage = VehicleDamageState::new(spec);
-                v.barrel_heat = vec![BarrelHeatState::default(); spec.weapons.len()];
-                v.weapon_cooldowns_s = vec![0.0; spec.weapons.len()];
-                v.detached_turret = None;
-                v.turret = TurretState::default();
+                v.reset_combat_state(spec);
             }
             output.success(
                 &call.invocation,
