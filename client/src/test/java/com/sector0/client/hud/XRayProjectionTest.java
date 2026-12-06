@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.hud.XRayProjection.DamageTier;
+import com.sector0.client.hud.XRayProjection.ModuleCallout;
 import com.sector0.client.hud.XRayProjection.ProjectedModule;
 import com.sector0.client.hud.XRayProjection.ProjectedSegment;
 import com.sector0.client.hud.XRayProjection.ProjectedXRay;
@@ -79,11 +80,15 @@ class XRayProjectionTest {
 
 		int w = XRayProjection.DEFAULT_WIDTH;
 		int h = XRayProjection.DEFAULT_HEIGHT;
-		assertEquals(140, w);
-		assertEquals(100, h);
+		assertEquals(164, w);
+		assertEquals(74, h);
+
+		XRayProjection.clearCacheForTests();
 
 		// Phase 1 (0.10 s): incoming shell streaking, spall not yet expanded, modules not yet lit up.
 		ProjectedXRay phase1 = XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 0.10f).orElseThrow();
+		assertEquals(1L, XRayProjection.cacheMissCount(), "first frame should populate static cutaway cache");
+		assertEquals(0L, XRayProjection.cacheHitCount());
 		assertEquals(1.0f, phase1.alpha(), 1e-4f);
 		assertTrue(phase1.shellProgress() > 0.2f && phase1.shellProgress() < 0.9f);
 		assertEquals(0.0f, phase1.spallProgress(), 1e-4f);
@@ -91,9 +96,11 @@ class XRayProjectionTest {
 		assertEquals(0.0f, phase1.moduleRevealProgress(), 1e-4f);
 		assertInBounds(phase1.incomingStart()[0], phase1.incomingStart()[1], w, h);
 
-		// Entry flash peaks right around 0.20 s.
+		// Entry flash peaks right around 0.20 s (reuses static cache with zero bone solving!).
 		ProjectedXRay impactFlash = XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 0.20f).orElseThrow();
 		assertTrue(impactFlash.entryFlashAlpha() > 0.8f, "Expected bright entry flash around 0.20 s");
+		assertEquals(1L, XRayProjection.cacheMissCount());
+		assertEquals(1L, XRayProjection.cacheHitCount());
 
 		// Phase 2 (0.40 s): spall cone actively expanding and modules sequentially lighting up.
 		ProjectedXRay phase2 = XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 0.40f).orElseThrow();
@@ -102,17 +109,29 @@ class XRayProjectionTest {
 		assertEquals(2, phase2.spallRays().size());
 		assertTrue(phase2.moduleRevealProgress() > 0.0f && phase2.moduleRevealProgress() < 1.0f);
 
-		// Phase 3 (1.00 s): steady damage summary with full spall & final module damage tiers.
+		// Phase 3 (1.00 s): steady damage summary with full spall, clean cutaway, and prioritized callouts.
 		ProjectedXRay steady = XRayProjection.project(hit, abrams.spec(), abrams.geo(), w, h, 1.0f).orElseThrow();
+		assertEquals(1L, XRayProjection.cacheMissCount());
+		assertEquals(3L, XRayProjection.cacheHitCount());
 		assertEquals(1.0f, steady.alpha(), 1e-4f);
 		assertEquals(1.0f, steady.spallProgress(), 1e-4f);
 		assertEquals(1.0f, steady.moduleRevealProgress(), 1e-4f);
+		assertFalse(steady.cutawaySpans().isEmpty(), "Expected cached horizontal cutaway silhouette spans");
+		assertTrue(steady.barrelSegment() != null, "Expected crisp main cannon barrel segment");
 		assertFalse(steady.modules().isEmpty());
 		assertFalse(steady.hullOutline().isEmpty());
 		assertFalse(steady.turretOutline().isEmpty());
+		assertTrue(steady.hullOutline().size() <= 24, "Cutaway hull contour must stay clean, got " + steady.hullOutline().size());
+		assertTrue(steady.turretOutline().size() <= 16, "Cutaway turret contour must stay clean, got " + steady.turretOutline().size());
 		assertEquals(3, steady.pathPoints().size());
 		assertEquals(2, steady.spallRays().size());
 		assertEquals("PENETRATION", steady.verdictLabel());
+		assertEquals(4, steady.damagedCallouts().size());
+		assertEquals("BREECH", steady.damagedCallouts().get(0).tag());
+		assertEquals(DamageTier.DESTROYED, steady.damagedCallouts().get(0).tier());
+		assertEquals("GUNNER", steady.damagedCallouts().get(1).tag());
+		assertEquals("RING", steady.damagedCallouts().get(2).tag());
+		assertEquals("ENGINE", steady.damagedCallouts().get(3).tag());
 
 		// Spall rays at 0.40 s must be strictly shorter than full spall rays at 1.00 s.
 		float lenPhase2 = segLength(phase2.spallRays().getFirst());
@@ -193,6 +212,32 @@ class XRayProjectionTest {
 		assertEquals("AMMO RACK", XRayProjection.verdictLabel(leftSideHit, abrams.spec()));
 		assertEquals("RICOCHET", XRayProjection.verdictLabel(rightSideHit, abrams.spec()));
 		assertEquals("CREW KO", XRayProjection.verdictLabel(crewKoHit, abrams.spec()));
+
+		// Verify anti-clutter spall cap limits dense 18-ray server cones to at most 10 clean rays.
+		List<SpallRay> manyRays = new java.util.ArrayList<>(18);
+		for (int i = 0; i < 18; i++) {
+			float ang = (float) (i * 0.25 - 2.0);
+			manyRays.add(new SpallRay(
+				new float[] {0.0f, 1.8f, -1.2f},
+				new float[] {(float) Math.sin(ang) * 0.7f, 1.8f + (i % 3 - 1) * 0.15f, 0.4f}
+			));
+		}
+		XRayHit denseSpallHit = new XRayHit(
+			7, "m1a2_sepv3_abrams", "m829a4", ImpactKind.PENETRATION,
+			0.0f, 0.0f,
+			new float[] {0.0f, 1.8f, -1.8f},
+			List.of(new float[] {0.0f, 1.8f, -1.8f}, new float[] {0.0f, 1.8f, 0.5f}),
+			manyRays,
+			List.of(new ModuleDamageDelta("bustle_ammo", 0.0f, 120.0f, true)),
+			520.0f, 720.0f, true
+		);
+		ProjectedXRay capped = XRayProjection.project(
+			denseSpallHit, abrams.spec(), abrams.geo(), XRayProjection.DEFAULT_WIDTH, XRayProjection.DEFAULT_HEIGHT, 1.0f
+		).orElseThrow();
+		assertEquals(XRayProjection.MAX_SPALL_RAYS, capped.spallRays().size());
+		List<ModuleCallout> ammoCallouts = capped.damagedCallouts();
+		assertEquals(1, ammoCallouts.size());
+		assertEquals("AMMO", ammoCallouts.getFirst().tag());
 	}
 
 	private static float segLength(ProjectedSegment s) {

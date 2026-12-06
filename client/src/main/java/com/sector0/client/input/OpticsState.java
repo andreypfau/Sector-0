@@ -22,6 +22,8 @@ public final class OpticsState {
 	public static final float MIN_THIRD_PERSON_DIST_M = 4.8f;
 	public static final float MAX_THIRD_PERSON_DIST_M = 12.5f;
 	public static final float THIRD_PERSON_ZOOM_STEP_M = 0.75f;
+	public static final float MAX_GUNNER_LEAD_YAW_DEG = 18.0f;
+	public static final float MAX_GUNNER_LEAD_PITCH_DEG = 12.0f;
 
 	private boolean firstPersonOptics;
 	private int zoomIndex;
@@ -31,6 +33,8 @@ public final class OpticsState {
 	private int activeVehicleId = Integer.MIN_VALUE;
 	private String activeOpticId = "";
 	private SeatRole activeSeatRole;
+	private float gunnerLeadYawDeg;
+	private float gunnerLeadPitchDeg;
 
 	public boolean firstPersonOptics() {
 		return firstPersonOptics;
@@ -40,7 +44,27 @@ public final class OpticsState {
 		this.firstPersonOptics = firstPersonOptics;
 		if (firstPersonOptics) {
 			this.freeLookActive = false;
+		} else {
+			this.gunnerLeadYawDeg = 0.0f;
+			this.gunnerLeadPitchDeg = 0.0f;
 		}
+	}
+
+	public float gunnerLeadYawDeg() {
+		return gunnerLeadYawDeg;
+	}
+
+	public float gunnerLeadPitchDeg() {
+		return gunnerLeadPitchDeg;
+	}
+
+	public void setGunnerLeadDeg(float yawDeg, float pitchDeg) {
+		this.gunnerLeadYawDeg = Float.isFinite(yawDeg)
+			? Math.clamp(yawDeg, -MAX_GUNNER_LEAD_YAW_DEG, MAX_GUNNER_LEAD_YAW_DEG)
+			: 0.0f;
+		this.gunnerLeadPitchDeg = Float.isFinite(pitchDeg)
+			? Math.clamp(pitchDeg, -MAX_GUNNER_LEAD_PITCH_DEG, MAX_GUNNER_LEAD_PITCH_DEG)
+			: 0.0f;
 	}
 
 	public void toggleFirstPersonOptics() {
@@ -233,5 +257,7 @@ public final class OpticsState {
 		activeVehicleId = Integer.MIN_VALUE;
 		activeOpticId = "";
 		activeSeatRole = null;
+		gunnerLeadYawDeg = 0.0f;
+		gunnerLeadPitchDeg = 0.0f;
 	}
 }

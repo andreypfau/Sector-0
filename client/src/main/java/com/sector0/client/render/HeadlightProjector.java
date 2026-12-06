@@ -31,16 +31,16 @@ public final class HeadlightProjector {
 	}
 
 	private static final int CONE_SIDES = 8;
-	private static final float MAX_VOLUMETRIC_LEN_M = 20.0f;
-	private static final float NEAR_RADIUS_M = 0.09f;
-	private static final float LENS_CORE_RADIUS_M = 0.135f;
+	private static final float MAX_VOLUMETRIC_LEN_M = 24.0f;
+	private static final float NEAR_RADIUS_M = 0.11f;
+	private static final float LENS_CORE_RADIUS_M = 0.165f;
 	private static final float LENS_FWD_EPS_M = 0.02f;
 	private static final float GROUND_EPS_M = 0.025f;
-	private static final int LENS_CENTER_COLOR = 0xF2FFFBE8;
-	private static final int LENS_EDGE_COLOR = 0x70FFE9B8;
-	private static final int CONE_OUTER_NEAR = 0x72FFF4D6;
-	private static final int CONE_INNER_NEAR = 0x44FFF4D6;
-	private static final int CONE_CORE_NEAR = 0x62FFF9E6;
+	private static final int LENS_CENTER_COLOR = 0xFFFFFFF2;
+	private static final int LENS_EDGE_COLOR = 0xA0FFE8B0;
+	private static final int CONE_OUTER_NEAR = 0x94FFF4D6;
+	private static final int CONE_INNER_NEAR = 0x5CFFF4D6;
+	private static final int CONE_CORE_NEAR = 0x86FFFBE8;
 	private static final int CONE_FAR_CLEAR = 0x00FFE8B8;
 	private static final int POOL_EDGE_CLEAR = 0x00FFE7B5;
 
@@ -272,8 +272,8 @@ public final class HeadlightProjector {
 		}
 		double groundY = (double) hit.by() + 1.0;
 		float falloff = Math.clamp(1.0f - (float) hit.dist() / rangeM, 0.0f, 1.0f);
-		float alpha = Math.clamp(0.42f * falloff * falloff + 0.14f * falloff, 0.05f, 0.65f);
-		int centerColor = (Math.round(alpha * 255.0f) << 24) | 0xFFF3D4;
+		float alpha = Math.clamp(0.56f * falloff * falloff + 0.22f * falloff, 0.10f, 0.80f);
+		int centerColor = (Math.round(alpha * 255.0f) << 24) | 0xFFF5DA;
 
 		float poolRadius = Math.clamp((float) (hit.dist() * Math.tan(halfRad) * 0.65), 0.85f, 8.5f);
 		float cx = (float) (hit.x() - camX);

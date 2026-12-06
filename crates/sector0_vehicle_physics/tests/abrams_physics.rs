@@ -1455,3 +1455,297 @@ fn roadwheels_droop_smoothly_over_trench_with_lower_sag_and_steep_climb_triggers
         climber.pos
     );
 }
+
+#[test]
+fn circular_wheel_envelope_rises_monotonically_without_sinking_across_step_edge() {
+    let spec = load_abrams();
+    // 0.35 m step (within suspension travel_up = 0.3875 m) starting at z <= 0.0 so we can observe
+    // the exact circular wheel-rim arc without hitting the upper bump-stop clamp.
+    let step_h = 0.35_f64;
+    let terrain = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((-50.0, 0.0, step_h)),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+
+    let u_per_m = spec.units_per_meter;
+    let wheel0_local_z = spec.tracks_left.roadwheel_centers[0][2] / u_per_m;
+    let r_eff = (spec.tracks_left.roadwheel_radius + spec.tracks_left.link.size[1] * 0.5) / u_per_m;
+
+    let mut prev_off = f32::NEG_INFINITY;
+    let mut saw_partial_arc = false;
+    // Sweep wheel #0 center from z = +r_eff + 0.10 down to z = -0.05 across the step edge at z = 0.
+    for step_idx in 0..=20 {
+        let wheel_z = f64::from(r_eff) + 0.10 - (step_idx as f64) * 0.025;
+        let chassis_z = wheel_z - f64::from(wheel0_local_z);
+        let mut s = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, chassis_z), 0.0);
+        // Settle offset over 4 ticks at fixed kinematics? Step one tiny tick (0.05s) from rest:
+        step_chassis(
+            &mut s,
+            &DriveInput::default(),
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        let off_u = s.left_wheel_offsets[0];
+        assert!(
+            off_u >= prev_off - 0.15,
+            "circular envelope must rise monotonically across step edge: step={step_idx}, wheel_z={wheel_z:.3}, prev={prev_off:.2}, cur={off_u:.2}"
+        );
+        prev_off = off_u;
+
+        if wheel_z > 0.02 && wheel_z < f64::from(r_eff) - 0.02 && off_u > 0.3 && off_u < 5.2 {
+            saw_partial_arc = true;
+        }
+        // Once the wheel center reaches the step top (z <= 0), wheel bottom must NOT sink into the block!
+        if wheel_z <= -0.01 {
+            let wheel_bot_y = s.pos.y + f64::from(off_u / u_per_m);
+            assert!(
+                wheel_bot_y >= 64.0 + step_h - 0.04,
+                "wheel sank into step top: wheel_z={wheel_z:.3}, wheel_bot_y={wheel_bot_y:.3}, target={:.3}",
+                64.0 + step_h
+            );
+        }
+    }
+    assert!(
+        saw_partial_arc,
+        "expected smooth intermediate circular-arc rise before wheel center crosses step edge"
+    );
+
+    // Track-belt span clearance: place a narrow 0.30 m ridge strictly at the midpoint between
+    // roadwheel #2 (z = -14 u = -0.875 m) and roadwheel #3 (z = -0.5 u = -0.03125 m).
+    let mid_z = 0.5
+        * (spec.tracks_left.roadwheel_centers[2][2] + spec.tracks_left.roadwheel_centers[3][2])
+        / u_per_m;
+    let span_ridge = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((f64::from(mid_z) - 0.08, f64::from(mid_z) + 0.08, 0.30)),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+    let mut span_state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    for _ in 0..4 {
+        step_chassis(
+            &mut span_state,
+            &DriveInput::default(),
+            &spec,
+            &span_ridge,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        span_state.left_wheel_offsets[2] > 0.5 && span_state.left_wheel_offsets[3] > 0.5,
+        "track-belt span clearance must lift adjacent wheels over mid-span block ridge: offsets={:?}",
+        span_state.left_wheel_offsets
+    );
+}
+
+#[test]
+fn dropping_off_one_block_ledge_preserves_horizontal_speed_without_slam_stop() {
+    let spec = load_abrams();
+    // Elevated 1-block plateau for z >= -10.0 (`y = 65.0`), dropping to `y = 64.0` for z < -10.0.
+    let ledge = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((-10.0, 50.0, 1.0)),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 65.0, 12.0), 0.0);
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+
+    let mut pre_drop_speed = 0.0_f64;
+    let mut min_post_drop_speed = f64::INFINITY;
+    let mut dropped = false;
+    let mut landed_and_cleared = false;
+
+    for _ in 0..160 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &ledge,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        let horiz_speed = state.vel.xz().length();
+        if state.pos.z > -8.0 && state.pos.z < -4.0 {
+            pre_drop_speed = pre_drop_speed.max(horiz_speed);
+        }
+        if state.pos.z <= -10.0 {
+            dropped = true;
+            min_post_drop_speed = min_post_drop_speed.min(horiz_speed);
+        }
+        if state.pos.z < -18.0 && (state.pos.y - 64.0).abs() < 0.35 {
+            landed_and_cleared = true;
+            break;
+        }
+    }
+
+    assert!(
+        pre_drop_speed > 5.0,
+        "expected tank to reach >5 m/s before ledge, got {pre_drop_speed:.2} m/s"
+    );
+    assert!(
+        dropped && landed_and_cleared,
+        "tank must drive off ledge and land cleanly: pos={:?}",
+        state.pos
+    );
+    assert!(
+        min_post_drop_speed >= pre_drop_speed * 0.70,
+        "dropping off 1-block ledge must preserve >= 70% horizontal speed (no slam-stop): pre={pre_drop_speed:.2}, min_post={min_post_drop_speed:.2}"
+    );
+}
+
+/// Flat ground at `64.0` with a 1-block-deep pit (`z in [-6.0, 6.0]` at `63.0`).
+struct OneBlockPitTerrain;
+
+impl VoxelSolidQuery for OneBlockPitTerrain {
+    fn surface_height_below(&self, _x: f64, y_start: f64, z: f64, max_drop: f64) -> Option<f64> {
+        let h = if (-6.0..=6.0).contains(&z) {
+            63.0
+        } else {
+            64.0
+        };
+        if h <= y_start && (y_start - h) <= max_drop {
+            Some(h)
+        } else {
+            None
+        }
+    }
+
+    fn is_solid(&self, _bx: i32, by: i32, bz: i32) -> bool {
+        let z_mid = f64::from(bz) + 0.5;
+        let h = if (-6.0..=6.0).contains(&z_mid) {
+            63.0
+        } else {
+            64.0
+        };
+        f64::from(by) < h
+    }
+}
+
+#[test]
+fn climbing_out_of_one_block_pit_stays_planted_without_hopping() {
+    let spec = load_abrams();
+    let pit = OneBlockPitTerrain;
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 63.0, 1.0), 0.0);
+
+    for _ in 0..10 {
+        step_chassis(
+            &mut state,
+            &DriveInput::default(),
+            &spec,
+            &pit,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    let mut max_vy = 0.0_f64;
+    let mut max_y = state.pos.y;
+    let mut climbed_out = false;
+
+    for _ in 0..140 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &pit,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        max_vy = max_vy.max(state.vel.y);
+        max_y = max_y.max(state.pos.y);
+        if state.pos.z < -10.0 && (state.pos.y - 64.0).abs() < 0.25 {
+            climbed_out = true;
+            break;
+        }
+    }
+
+    assert!(
+        climbed_out,
+        "Abrams must climb smoothly out of 1-block pit: pos={:?}, vel={:?}, gear={}",
+        state.pos, state.vel, state.gear
+    );
+    assert!(
+        max_vy < 1.8,
+        "pit climb must not bounce/hop violently (max vel_y < 1.8 m/s), got {max_vy:.2} m/s"
+    );
+    assert!(
+        max_y < 64.5,
+        "pit climb must stay planted without airborne launch, got max_y={max_y:.2}"
+    );
+}
+
+#[test]
+fn turret_yaw_stays_rock_steady_under_driving_pitch_and_roll_jitter() {
+    let spec = load_abrams();
+    let def = &spec.turret;
+    let aim_target = DVec3::new(15.0, -4.0, -60.0);
+    let mut turret = TurretState::default();
+
+    // Let turret converge cleanly onto target on flat hull.
+    for _ in 0..30 {
+        step_turret(
+            &mut turret,
+            Quat::IDENTITY,
+            DVec3::ZERO,
+            aim_target,
+            def,
+            0.05,
+            true,
+            1.0,
+        );
+    }
+    let settled_yaw = turret.yaw_rad;
+
+    // Now oscillate hull pitch +-6 deg and roll +-5 deg (simulating driving over rough terrain)
+    // with constant hull yaw = 0: turret yaw must stay rock-steady without left/right jitter!
+    let mut max_yaw_delta = 0.0_f32;
+    let mut prev_yaw = settled_yaw;
+    for tick in 0..40 {
+        let phase = (tick as f32) * 0.45;
+        let pitch = (phase.sin() * 6.0).to_radians();
+        let roll = ((phase * 1.3).cos() * 5.0).to_radians();
+        let hull_rot = Quat::from_euler(glam::EulerRot::YXZ, 0.0, pitch, roll);
+        step_turret(
+            &mut turret,
+            hull_rot,
+            DVec3::ZERO,
+            aim_target,
+            def,
+            0.05,
+            true,
+            1.0,
+        );
+        max_yaw_delta = max_yaw_delta.max((turret.yaw_rad - prev_yaw).abs());
+        prev_yaw = turret.yaw_rad;
+    }
+
+    assert!(
+        max_yaw_delta < 0.003,
+        "turret yaw jittered during driving pitch/roll oscillations: max_delta={max_yaw_delta:.5} rad"
+    );
+    assert!(
+        (turret.yaw_rad - settled_yaw).abs() < 0.003,
+        "turret yaw drifted from target under pitch/roll ripples: settled={settled_yaw:.5}, cur={:.5}",
+        turret.yaw_rad
+    );
+}

@@ -154,10 +154,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				if (impact.hitVehicleId().isPresent() && impact.hitVehicleId().get() == localVehicleId) {
 					CAMERA_SHAKE.onOwnVehicleHit(impact.kind());
 				} else if (localPos != null) {
-					float power = impact.kind() == ImpactKind.TERRAIN_BLAST
-						|| impact.kind() == ImpactKind.TURRET_TOSS
-						|| impact.kind() == ImpactKind.BLOWOUT ? 0.60f : 0.32f;
-					CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, impact.pos()), power);
+					CAMERA_SHAKE.onNearbyImpact(distance3d(localPos, impact.pos()), impact.kind());
 				}
 			}
 			case TurretDetach detach -> {

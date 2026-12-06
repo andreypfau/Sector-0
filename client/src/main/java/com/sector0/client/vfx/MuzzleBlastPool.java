@@ -16,23 +16,31 @@ import org.joml.Vector3f;
 /**
  * Client-side pool of procedural 3D GPU VFX: oriented additive muzzle blast cones,
  * expanding ground blast shockwave rings, gravity-affected molten impact spark streaks,
- * vertical blowout ammunition flame jets, and brief forward-only instant-impact tracers.
+ * vertical blowout ammunition flame jets, brief forward-only instant-impact tracers,
+ * free-oriented fading track treads, custom volumetric smoke/fire/dust billboards, and 3D tumbling dirt clods.
  */
 public final class MuzzleBlastPool {
 	public static final int MAX_MUZZLE_FLASHES = 64;
 	public static final int MAX_SHOCKWAVES = 32;
 	public static final int MAX_SPARKS = 256;
 	public static final int MAX_INSTANT_TRACERS = 64;
+	public static final int MAX_TRACK_MARKS = 480;
+	public static final int MAX_BILLBOARDS = 420;
+	public static final int MAX_DIRT_CLODS = 240;
 	public static final float CANNON_FLASH_LIFETIME_S = 0.13f;
 	public static final float MG_FLASH_LIFETIME_S = 0.055f;
 	public static final float SHOCKWAVE_LIFETIME_S = 0.48f;
 	public static final float INSTANT_TRACER_LIFETIME_S = 0.11f;
+	public static final float TRACK_MARK_LIFETIME_S = 30.0f;
+	public static final float TRACK_MARK_FADE_S = 8.0f;
 
 	private static final int MAX_TRACKED_SHOT_ORIGINS = 256;
 	private static final float SHOT_ORIGIN_TTL_S = 0.45f;
 	private static final float GROUND_SHOCKWAVE_MAX_HEIGHT_M = 4.0f;
 	private static final float SPARK_GRAVITY_MPS2 = 14.0f;
 	private static final float SPARK_DRAG_PER_S = 1.55f;
+	private static final float CLOD_GRAVITY_MPS2 = 15.2f;
+	private static final float CLOD_DRAG_PER_S = 0.55f;
 	private static final float BLOWOUT_JET_REFRESH_S = 0.14f;
 
 	public static final class MuzzleFlash {
@@ -230,6 +238,211 @@ public final class MuzzleBlastPool {
 		public float lifetimeS() { return lifetimeS; }
 	}
 
+	public static final class TrackMark {
+		private final double x;
+		private final double y;
+		private final double z;
+		private final float yawRad;
+		private final float widthM;
+		private final float lengthM;
+		private final int tintRgb;
+		private final float maxAlpha;
+		private final float lifetimeS;
+		private float ageS;
+
+		TrackMark(
+			double x, double y, double z,
+			float yawRad, float widthM, float lengthM,
+			int tintRgb, float maxAlpha, float lifetimeS
+		) {
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.yawRad = yawRad;
+			this.widthM = widthM;
+			this.lengthM = lengthM;
+			this.tintRgb = tintRgb & 0x00FFFFFF;
+			this.maxAlpha = Math.clamp(maxAlpha, 0.0f, 1.0f);
+			this.lifetimeS = Math.max(0.5f, lifetimeS);
+		}
+
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float yawRad() { return yawRad; }
+		public float widthM() { return widthM; }
+		public float lengthM() { return lengthM; }
+		public int tintRgb() { return tintRgb; }
+		public float maxAlpha() { return maxAlpha; }
+		public float lifetimeS() { return lifetimeS; }
+		public float ageS() { return ageS; }
+
+		public float currentAlpha(float partialTick) {
+			float rem = lifetimeS - (ageS + partialTick * 0.05f);
+			if (rem <= 0.0f) {
+				return 0.0f;
+			}
+			float fadeSpan = Math.min(TRACK_MARK_FADE_S, lifetimeS * 0.5f);
+			if (rem >= fadeSpan) {
+				return maxAlpha;
+			}
+			float t = Math.clamp(rem / Math.max(fadeSpan, 0.05f), 0.0f, 1.0f);
+			return maxAlpha * t * t * (3.0f - 2.0f * t);
+		}
+	}
+
+	public static final class CustomBillboard {
+		private double prevX;
+		private double prevY;
+		private double prevZ;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private final float dragPerS;
+		private final float buoyancyMps2;
+		private final float startRadiusM;
+		private final float endRadiusM;
+		private float prevSpinRad;
+		private float spinRad;
+		private final float spinRateRadPerS;
+		private final int startRgb;
+		private final int endRgb;
+		private final float maxAlpha;
+		private final boolean additive;
+		private final boolean hotThermal;
+		private final float lifetimeS;
+		private float ageS;
+
+		CustomBillboard(
+			double x, double y, double z,
+			float vx, float vy, float vz,
+			float dragPerS, float buoyancyMps2,
+			float startRadiusM, float endRadiusM,
+			float initialSpinRad, float spinRateRadPerS,
+			int startRgb, int endRgb,
+			float maxAlpha, boolean additive, boolean hotThermal,
+			float lifetimeS
+		) {
+			this.prevX = x;
+			this.prevY = y;
+			this.prevZ = z;
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.vx = vx;
+			this.vy = vy;
+			this.vz = vz;
+			this.dragPerS = Math.max(0.0f, dragPerS);
+			this.buoyancyMps2 = buoyancyMps2;
+			this.startRadiusM = Math.max(0.03f, startRadiusM);
+			this.endRadiusM = Math.max(0.03f, endRadiusM);
+			this.prevSpinRad = initialSpinRad;
+			this.spinRad = initialSpinRad;
+			this.spinRateRadPerS = spinRateRadPerS;
+			this.startRgb = startRgb & 0x00FFFFFF;
+			this.endRgb = endRgb & 0x00FFFFFF;
+			this.maxAlpha = Math.clamp(maxAlpha, 0.0f, 1.0f);
+			this.additive = additive;
+			this.hotThermal = hotThermal;
+			this.lifetimeS = Math.max(0.08f, lifetimeS);
+		}
+
+		public double prevX() { return prevX; }
+		public double prevY() { return prevY; }
+		public double prevZ() { return prevZ; }
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float vx() { return vx; }
+		public float vy() { return vy; }
+		public float vz() { return vz; }
+		public float startRadiusM() { return startRadiusM; }
+		public float endRadiusM() { return endRadiusM; }
+		public float prevSpinRad() { return prevSpinRad; }
+		public float spinRad() { return spinRad; }
+		public int startRgb() { return startRgb; }
+		public int endRgb() { return endRgb; }
+		public float maxAlpha() { return maxAlpha; }
+		public boolean additive() { return additive; }
+		public boolean hotThermal() { return hotThermal; }
+		public float lifetimeS() { return lifetimeS; }
+		public float ageS() { return ageS; }
+	}
+
+	public static final class DirtClod {
+		private double prevX;
+		private double prevY;
+		private double prevZ;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private final double floorY;
+		private final float sizeM;
+		private float prevRotX;
+		private float prevRotY;
+		private float prevRotZ;
+		private float rotX;
+		private float rotY;
+		private float rotZ;
+		private float rotVelX;
+		private float rotVelY;
+		private float rotVelZ;
+		private final int argb;
+		private final float lifetimeS;
+		private float ageS;
+
+		DirtClod(
+			double x, double y, double z,
+			float vx, float vy, float vz,
+			double floorY, float sizeM,
+			float rotVelX, float rotVelY, float rotVelZ,
+			int rgb, float lifetimeS
+		) {
+			this.prevX = x;
+			this.prevY = y;
+			this.prevZ = z;
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.vx = vx;
+			this.vy = vy;
+			this.vz = vz;
+			this.floorY = floorY;
+			this.sizeM = Math.clamp(sizeM, 0.03f, 0.16f);
+			this.rotVelX = rotVelX;
+			this.rotVelY = rotVelY;
+			this.rotVelZ = rotVelZ;
+			this.argb = 0xFF000000 | (rgb & 0x00FFFFFF);
+			this.lifetimeS = Math.max(0.2f, lifetimeS);
+		}
+
+		public double prevX() { return prevX; }
+		public double prevY() { return prevY; }
+		public double prevZ() { return prevZ; }
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float vx() { return vx; }
+		public float vy() { return vy; }
+		public float vz() { return vz; }
+		public float sizeM() { return sizeM; }
+		public float prevRotX() { return prevRotX; }
+		public float prevRotY() { return prevRotY; }
+		public float prevRotZ() { return prevRotZ; }
+		public float rotX() { return rotX; }
+		public float rotY() { return rotY; }
+		public float rotZ() { return rotZ; }
+		public int argb() { return argb; }
+		public float lifetimeS() { return lifetimeS; }
+		public float ageS() { return ageS; }
+	}
+
 	private static final class TrackedShot {
 		final double ox;
 		final double oy;
@@ -252,6 +465,9 @@ public final class MuzzleBlastPool {
 	private final ArrayDeque<SparkStreak> sparkStreaks = new ArrayDeque<>(MAX_SPARKS);
 	private final Map<Integer, BlowoutJet> blowoutJets = new LinkedHashMap<>();
 	private final ArrayDeque<InstantTracer> instantTracers = new ArrayDeque<>(MAX_INSTANT_TRACERS);
+	private final ArrayDeque<TrackMark> trackMarks = new ArrayDeque<>(MAX_TRACK_MARKS);
+	private final ArrayDeque<CustomBillboard> customBillboards = new ArrayDeque<>(MAX_BILLBOARDS);
+	private final ArrayDeque<DirtClod> dirtClods = new ArrayDeque<>(MAX_DIRT_CLODS);
 	private final Map<Integer, TrackedShot> recentShotOrigins = new LinkedHashMap<>();
 	private int rngCounter;
 
@@ -415,6 +631,89 @@ public final class MuzzleBlastPool {
 		}
 	}
 
+	public void spawnTrackMark(
+		double x, double y, double z,
+		float yawRad,
+		float widthM,
+		float lengthM,
+		int tintRgb,
+		float maxAlpha,
+		float lifetimeS
+	) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z) || !Float.isFinite(yawRad)) {
+			return;
+		}
+		pushBounded(trackMarks, new TrackMark(
+			x, y, z, yawRad,
+			Math.clamp(finiteOrZero(widthM), 0.25f, 1.4f),
+			Math.clamp(finiteOrZero(lengthM), 0.30f, 1.8f),
+			tintRgb, maxAlpha, lifetimeS
+		), MAX_TRACK_MARKS);
+	}
+
+	public void spawnBillboard(
+		double x, double y, double z,
+		float vx, float vy, float vz,
+		float dragPerS, float buoyancyMps2,
+		float startRadiusM, float endRadiusM,
+		float spinRateRadPerS,
+		int startRgb, int endRgb,
+		float maxAlpha,
+		boolean additive,
+		boolean hotThermal,
+		float lifetimeS
+	) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		float initSpin = nextUnitFloat() * (float) (Math.PI * 2.0);
+		pushBounded(customBillboards, new CustomBillboard(
+			x, y, z,
+			finiteOrZero(vx), finiteOrZero(vy), finiteOrZero(vz),
+			finiteOrZero(dragPerS), finiteOrZero(buoyancyMps2),
+			finiteOrZero(startRadiusM), finiteOrZero(endRadiusM),
+			initSpin, finiteOrZero(spinRateRadPerS),
+			startRgb, endRgb,
+			maxAlpha, additive, hotThermal,
+			lifetimeS
+		), MAX_BILLBOARDS);
+	}
+
+	public void spawnDirtClod(
+		double x, double y, double z,
+		float vx, float vy, float vz,
+		double floorY,
+		float sizeM,
+		int rgb,
+		float lifetimeS
+	) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		float rvx = (nextUnitFloat() - 0.5f) * 16.0f;
+		float rvy = (nextUnitFloat() - 0.5f) * 16.0f;
+		float rvz = (nextUnitFloat() - 0.5f) * 16.0f;
+		double safeFloor = Double.isFinite(floorY) ? floorY : y - 4.0;
+		pushBounded(dirtClods, new DirtClod(
+			x, y, z,
+			finiteOrZero(vx), finiteOrZero(vy), finiteOrZero(vz),
+			safeFloor, sizeM,
+			rvx, rvy, rvz,
+			rgb, lifetimeS
+		), MAX_DIRT_CLODS);
+	}
+
+	public void spawnSpark(double x, double y, double z, float vx, float vy, float vz, float lifetimeS, int coreRgb) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		pushBounded(sparkStreaks, new SparkStreak(
+			x, y, z,
+			finiteOrZero(vx), finiteOrZero(vy), finiteOrZero(vz),
+			Math.max(0.08f, lifetimeS), coreRgb
+		), MAX_SPARKS);
+	}
+
 	public void step(float dt) {
 		if (!Float.isFinite(dt) || dt <= 0.0f) {
 			return;
@@ -485,14 +784,95 @@ public final class MuzzleBlastPool {
 				originIt.remove();
 			}
 		}
+
+		Iterator<TrackMark> trackIt = trackMarks.iterator();
+		while (trackIt.hasNext()) {
+			TrackMark tm = trackIt.next();
+			tm.ageS += dt;
+			if (tm.ageS >= tm.lifetimeS) {
+				trackIt.remove();
+			}
+		}
+
+		Iterator<CustomBillboard> bbIt = customBillboards.iterator();
+		while (bbIt.hasNext()) {
+			CustomBillboard b = bbIt.next();
+			b.ageS += dt;
+			if (b.ageS >= b.lifetimeS) {
+				bbIt.remove();
+				continue;
+			}
+			b.prevX = b.x;
+			b.prevY = b.y;
+			b.prevZ = b.z;
+			b.prevSpinRad = b.spinRad;
+			float drag = Math.clamp(1.0f - b.dragPerS * dt, 0.0f, 1.0f);
+			b.vy += b.buoyancyMps2 * dt;
+			b.vx *= drag;
+			b.vy *= drag;
+			b.vz *= drag;
+			b.x += (double) b.vx * (double) dt;
+			b.y += (double) b.vy * (double) dt;
+			b.z += (double) b.vz * (double) dt;
+			b.spinRad += b.spinRateRadPerS * dt;
+		}
+
+		float clodDrag = Math.clamp(1.0f - CLOD_DRAG_PER_S * dt, 0.0f, 1.0f);
+		Iterator<DirtClod> clodIt = dirtClods.iterator();
+		while (clodIt.hasNext()) {
+			DirtClod c = clodIt.next();
+			c.ageS += dt;
+			if (c.ageS >= c.lifetimeS) {
+				clodIt.remove();
+				continue;
+			}
+			c.prevX = c.x;
+			c.prevY = c.y;
+			c.prevZ = c.z;
+			c.prevRotX = c.rotX;
+			c.prevRotY = c.rotY;
+			c.prevRotZ = c.rotZ;
+			c.vy -= CLOD_GRAVITY_MPS2 * dt;
+			c.vx *= clodDrag;
+			c.vz *= clodDrag;
+			c.x += (double) c.vx * (double) dt;
+			c.y += (double) c.vy * (double) dt;
+			c.z += (double) c.vz * (double) dt;
+			double restY = c.floorY + c.sizeM * 0.5;
+			if (c.y < restY) {
+				c.y = restY;
+				if (c.vy < -1.1f) {
+					c.vy = -c.vy * 0.24f;
+					c.vx *= 0.55f;
+					c.vz *= 0.55f;
+				} else {
+					c.vy = 0.0f;
+					c.vx *= 0.40f;
+					c.vz *= 0.40f;
+					c.rotVelX *= 0.35f;
+					c.rotVelY *= 0.35f;
+					c.rotVelZ *= 0.35f;
+				}
+			}
+			c.rotX += c.rotVelX * dt;
+			c.rotY += c.rotVelY * dt;
+			c.rotZ += c.rotVelZ * dt;
+		}
 	}
 
 	public boolean isEmpty() {
-		return muzzleFlashes.isEmpty()
-			&& shockwaveRings.isEmpty()
-			&& sparkStreaks.isEmpty()
-			&& blowoutJets.isEmpty()
-			&& instantTracers.isEmpty();
+		return !hasAdditiveEffects()
+			&& trackMarks.isEmpty()
+			&& customBillboards.isEmpty()
+			&& dirtClods.isEmpty();
+	}
+
+	public boolean hasAdditiveEffects() {
+		return !muzzleFlashes.isEmpty()
+			|| !shockwaveRings.isEmpty()
+			|| !sparkStreaks.isEmpty()
+			|| !blowoutJets.isEmpty()
+			|| !instantTracers.isEmpty();
 	}
 
 	public List<MuzzleFlash> muzzleFlashes() {
@@ -515,12 +895,27 @@ public final class MuzzleBlastPool {
 		return List.copyOf(instantTracers);
 	}
 
+	public List<TrackMark> trackMarks() {
+		return List.copyOf(trackMarks);
+	}
+
+	public List<CustomBillboard> customBillboards() {
+		return List.copyOf(customBillboards);
+	}
+
+	public List<DirtClod> dirtClods() {
+		return List.copyOf(dirtClods);
+	}
+
 	public void clear() {
 		muzzleFlashes.clear();
 		shockwaveRings.clear();
 		sparkStreaks.clear();
 		blowoutJets.clear();
 		instantTracers.clear();
+		trackMarks.clear();
+		customBillboards.clear();
+		dirtClods.clear();
 		recentShotOrigins.clear();
 	}
 

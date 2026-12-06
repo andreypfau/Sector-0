@@ -41,9 +41,11 @@ public final class Sector0AudioEngine {
 	public static final float SOUND_DELAY_THRESHOLD_M = 30.0f;
 	public static final float TURRET_TRAVERSE_THRESHOLD_RAD_S = 0.06f;
 
+	public static final long MG_THROTTLE_MS = 75L;
+	public static final long IMPACT_THROTTLE_MS = 45L;
+
 	private static final float LOOP_ACTIVE_EPS = 0.015f;
 	private static final float RELOAD_LOCK_THRESHOLD = 0.95f;
-	private static final long MG_THROTTLE_MS = 55L;
 	private static final long SMOKE_THROTTLE_MS = 120L;
 	private static final float TICK_DT_S = 0.05f;
 
@@ -108,6 +110,7 @@ public final class Sector0AudioEngine {
 	private final Map<Integer, Float> lastReloadByVehicle = new HashMap<>();
 	private final Map<Integer, Optional<Float>> lastLrfByVehicle = new HashMap<>();
 	private SeatBinding lastLocalSeat;
+	private long lastImpactSoundMs = Long.MIN_VALUE;
 	private int pitchJitterCounter;
 
 	public Sector0AudioEngine(ClientWorldState worldState) {
@@ -217,7 +220,7 @@ public final class Sector0AudioEngine {
 
 		switch (msg) {
 			case ProjectileSpawn shot -> handleShotSound(mc, soundManager, shot, nowMs);
-			case ProjectileImpact impact -> handleImpactSound(mc, soundManager, impact);
+			case ProjectileImpact impact -> handleImpactSound(mc, soundManager, impact, nowMs);
 			case SmokeCloud cloud -> handleSmokeSound(soundManager, cloud, nowMs);
 			case SeatOccupancy occ -> checkSeatTransition(soundManager);
 			case VehicleState st -> handleVehicleStateCues(soundManager, st);
@@ -302,6 +305,18 @@ public final class Sector0AudioEngine {
 		lastReloadByVehicle.clear();
 		lastLrfByVehicle.clear();
 		lastLocalSeat = null;
+		lastImpactSoundMs = Long.MIN_VALUE;
+	}
+
+	boolean tryAcquireImpactSoundSlot(ImpactKind kind, long nowMs) {
+		if (kind == ImpactKind.TERRAIN_BLAST || kind == ImpactKind.BLOWOUT || kind == ImpactKind.TURRET_TOSS) {
+			return true;
+		}
+		if (lastImpactSoundMs != Long.MIN_VALUE && nowMs - lastImpactSoundMs < IMPACT_THROTTLE_MS) {
+			return false;
+		}
+		lastImpactSoundMs = nowMs;
+		return true;
 	}
 
 	private void handleShotSound(Minecraft mc, SoundManager soundManager, ProjectileSpawn shot, long nowMs) {
@@ -322,27 +337,32 @@ public final class Sector0AudioEngine {
 			return;
 		}
 
-		long prevMs = lastMgSoundMsByVehicle.getOrDefault(shot.ownerVehicleId(), 0L);
-		if (nowMs - prevMs < MG_THROTTLE_MS) {
+		Long prevMs = lastMgSoundMsByVehicle.get(shot.ownerVehicleId());
+		if (prevMs != null && nowMs - prevMs < MG_THROTTLE_MS) {
 			return;
 		}
 		lastMgSoundMsByVehicle.put(shot.ownerVehicleId(), nowMs);
 		float pitch = 0.95f + nextJitter01() * 0.10f;
 		if (isLocalVehicle) {
-			playLocalNonPositional(soundManager, event, 0.72f, pitch);
+			playLocalNonPositional(soundManager, event, 0.92f, pitch);
 		} else {
 			double dist = distanceToListener(mc, origin[0], origin[1], origin[2]);
 			playPositionalDelayed(soundManager, event, 0.95f, pitch, origin[0], origin[1], origin[2], dist);
 		}
 	}
 
-	private void handleImpactSound(Minecraft mc, SoundManager soundManager, ProjectileImpact impact) {
+	private void handleImpactSound(Minecraft mc, SoundManager soundManager, ProjectileImpact impact, long nowMs) {
+		if (!tryAcquireImpactSoundSlot(impact.kind(), nowMs)) {
+			return;
+		}
 		SoundEvent event = selectImpactSound(impact.kind());
 		double[] pos = impact.pos();
 		double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
-		float volume = (impact.kind() == ImpactKind.TERRAIN_BLAST
-			|| impact.kind() == ImpactKind.BLOWOUT
-			|| impact.kind() == ImpactKind.TURRET_TOSS) ? 1.25f : 0.95f;
+		float volume = switch (impact.kind()) {
+			case TERRAIN_BLAST, BLOWOUT, TURRET_TOSS -> 1.25f;
+			case PENETRATION, RICOCHET -> 0.78f;
+			case NON_PENETRATION -> 0.68f;
+		};
 		float pitch = 0.94f + nextJitter01() * 0.12f;
 		playPositionalDelayed(soundManager, event, volume, pitch, pos[0], pos[1], pos[2], dist);
 	}

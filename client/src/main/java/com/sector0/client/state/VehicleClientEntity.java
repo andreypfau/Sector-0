@@ -30,6 +30,9 @@ public final class VehicleClientEntity {
 	private static final float RCWS_RECOIL_KICK_MS = 40.0f;
 	private static final float RCWS_RECOIL_RETURN_MS = 120.0f;
 
+	public static final int DEFAULT_DIRT_TINT_RGB = 0x5A432B;
+	private static final float DIRT_DECAY_PER_S = 0.0085f;
+
 	public record TimedSnapshot(VehicleState state, long timelineNs) {
 		public TimedSnapshot {
 			Objects.requireNonNull(state, "state");
@@ -62,6 +65,8 @@ public final class VehicleClientEntity {
 	private boolean mainRecoilActive;
 	private long rcwsRecoilStartNs;
 	private boolean rcwsRecoilActive;
+	private float dirtLevel;
+	private int dirtTintRgb = DEFAULT_DIRT_TINT_RGB;
 
 	public VehicleClientEntity(VehicleSpawn spawn, long nowMs) {
 		this(spawn, nowMs, nowMs * 1_000_000L);
@@ -157,6 +162,43 @@ public final class VehicleClientEntity {
 
 	public boolean isKnockedOut() {
 		return (currState.flags() & Sector0Flags.FLAG_KNOCKED_OUT) != 0;
+	}
+
+	public float dirtLevel() {
+		return dirtLevel;
+	}
+
+	public int dirtTintRgb() {
+		return dirtTintRgb;
+	}
+
+	public void accumulateDirt(float amount, int targetTintRgb) {
+		if (!Float.isFinite(amount) || amount <= 0.0f) {
+			return;
+		}
+		int target = targetTintRgb & 0xFFFFFF;
+		float blend = Math.clamp(amount / Math.max(dirtLevel + amount, 1e-4f), 0.0f, 1.0f);
+		int r0 = (dirtTintRgb >> 16) & 0xFF;
+		int g0 = (dirtTintRgb >> 8) & 0xFF;
+		int b0 = dirtTintRgb & 0xFF;
+		int r1 = (target >> 16) & 0xFF;
+		int g1 = (target >> 8) & 0xFF;
+		int b1 = target & 0xFF;
+		int r = Math.clamp(Math.round(r0 + (r1 - r0) * blend), 0, 255);
+		int g = Math.clamp(Math.round(g0 + (g1 - g0) * blend), 0, 255);
+		int b = Math.clamp(Math.round(b0 + (b1 - b0) * blend), 0, 255);
+		this.dirtTintRgb = (r << 16) | (g << 8) | b;
+		this.dirtLevel = Math.clamp(this.dirtLevel + amount, 0.0f, 1.0f);
+	}
+
+	public void decayDirt(float dtSeconds) {
+		if (!Float.isFinite(dtSeconds) || dtSeconds <= 0.0f || this.dirtLevel <= 0.0f) {
+			return;
+		}
+		this.dirtLevel = Math.max(0.0f, this.dirtLevel - DIRT_DECAY_PER_S * dtSeconds);
+		if (this.dirtLevel == 0.0f) {
+			this.dirtTintRgb = DEFAULT_DIRT_TINT_RGB;
+		}
 	}
 
 	public void applyState(VehicleState next, long nowMs) {

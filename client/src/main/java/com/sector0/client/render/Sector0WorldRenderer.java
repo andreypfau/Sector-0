@@ -286,6 +286,9 @@ public final class Sector0WorldRenderer {
 			int vehicleTint = entity.isKnockedOut()
 				? (flirActive ? FLIR_WRECK_TINT : CHARRED_WRECK_TINT)
 				: 0xFFFFFFFF;
+			float dirtLevel = (!flirActive && !entity.isKnockedOut()) ? entity.dirtLevel() : 0.0f;
+			int dirtTintRgb = entity.dirtTintRgb();
+			int dirtSeed = entity.vehicleId() * 0x45D9F3B;
 			FirstPersonOpticRole activeOpticRole = firstPersonOpticRoleResolver.apply(entity.vehicleId());
 			if (activeOpticRole == null) {
 				activeOpticRole = FirstPersonOpticRole.NONE;
@@ -301,9 +304,9 @@ public final class Sector0WorldRenderer {
 				poseStack,
 				RenderTypes.entityCutoutCull(va.textureId()),
 				(pose, vc) -> {
-					emitBones(pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint, cullRole);
-					emitTrackLinks(pose, vc, va.leftLinkQuads(), leftLinks, unitsPerMeter, vehicleLight, vehicleTint);
-					emitTrackLinks(pose, vc, va.rightLinkQuads(), rightLinks, unitsPerMeter, vehicleLight, vehicleTint);
+					emitBones(pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed, cullRole);
+					emitTrackLinks(pose, vc, va.leftLinkQuads(), leftLinks, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed ^ 0x1A2B3C4D);
+					emitTrackLinks(pose, vc, va.rightLinkQuads(), rightLinks, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed ^ 0x5E6F7A8B);
 				}
 			);
 
@@ -379,7 +382,7 @@ public final class Sector0WorldRenderer {
 		collector.submitCustomGeometry(
 			poseStack,
 			RenderTypes.entityCutoutCull(va.textureId()),
-			(pose, vc) -> emitBones(pose, vc, va.geo(), turretBones, unitsPerMeter, light, tint, FirstPersonOpticRole.NONE)
+			(pose, vc) -> emitBones(pose, vc, va.geo(), turretBones, unitsPerMeter, light, tint, 0.0f, 0, 0, FirstPersonOpticRole.NONE)
 		);
 		submitHeatOverlays(poseStack, translucentOrder, va, turretBones, prevHeat, currHeat, stateAlpha, FirstPersonOpticRole.NONE);
 		poseStack.popPose();
@@ -497,6 +500,51 @@ public final class Sector0WorldRenderer {
 		return false;
 	}
 
+	/**
+	 * Blends a lower-tank cube/link ARGB tint chaotically toward {@code dirtTintRgb} based on geo height
+	 * ({@code hFactor = clamp((24 - geoMidY) / 22, 0, 1)}) and a deterministic spatial/cube hash ({@code 0.25..1.0}).
+	 */
+	static int computeChaoticDirtTint(
+		int baseTintArgb,
+		float dirtLevel,
+		int dirtTintRgb,
+		float geoMidX,
+		float geoMidY,
+		float geoMidZ,
+		int seedHash
+	) {
+		if (!Float.isFinite(dirtLevel) || dirtLevel <= 0.02f) {
+			return baseTintArgb;
+		}
+		float hFactor = Math.clamp((24.0f - geoMidY) / 22.0f, 0.0f, 1.0f);
+		if (hFactor <= 0.001f) {
+			return baseTintArgb;
+		}
+		int qx = (int) Math.floor(geoMidX * 0.22f);
+		int qy = (int) Math.floor(geoMidY * 0.35f);
+		int qz = (int) Math.floor(geoMidZ * 0.22f);
+		int h = seedHash ^ (qx * 374761393) ^ (qy * 668265263) ^ (qz * 1442695041);
+		h = (h ^ (h >>> 13)) * 1274126177;
+		h = h ^ (h >>> 16);
+		float hash01 = (h & 0xFFFF) / 65535.0f;
+		float hashWeight = 0.25f + 0.75f * hash01;
+		float patchBlend = Math.clamp(dirtLevel * hFactor * hashWeight * 0.72f, 0.0f, 0.72f);
+		if (patchBlend <= 0.004f) {
+			return baseTintArgb;
+		}
+		int a = baseTintArgb & 0xFF000000;
+		int br = (baseTintArgb >>> 16) & 0xFF;
+		int bg = (baseTintArgb >>> 8) & 0xFF;
+		int bb = baseTintArgb & 0xFF;
+		int dr = (dirtTintRgb >>> 16) & 0xFF;
+		int dg = (dirtTintRgb >>> 8) & 0xFF;
+		int db = dirtTintRgb & 0xFF;
+		int r = Math.clamp(Math.round(br + (dr - br) * patchBlend), 0, 255);
+		int g = Math.clamp(Math.round(bg + (dg - bg) * patchBlend), 0, 255);
+		int b = Math.clamp(Math.round(bb + (db - bb) * patchBlend), 0, 255);
+		return a | (r << 16) | (g << 8) | b;
+	}
+
 	private static void emitBones(
 		PoseStack.Pose pose,
 		VertexConsumer vc,
@@ -505,6 +553,9 @@ public final class Sector0WorldRenderer {
 		float unitsPerMeter,
 		int packedLight,
 		int tintArgb,
+		float dirtLevel,
+		int dirtTintRgb,
+		int dirtSeed,
 		FirstPersonOpticRole opticRole
 	) {
 		Matrix4f basePose = pose.pose();
@@ -514,6 +565,7 @@ public final class Sector0WorldRenderer {
 		Matrix3f boneRot = new Matrix3f();
 		Vector3f pos = new Vector3f();
 		Vector3f norm = new Vector3f();
+		boolean applyDirt = dirtLevel > 0.02f;
 
 		for (GeoBone bone : geo.bones()) {
 			if (shouldCullBoneForFirstPersonOptic(geo, bone.name(), opticRole)) {
@@ -527,7 +579,12 @@ public final class Sector0WorldRenderer {
 			// boneHullMat = diag(-1/u, 1/u, 1/u) * M_geo is conformal with factor 1/u; scaling by u yields unit orthogonal normals.
 			boneRot.set(boneHullMat);
 			normalMat.set(baseNormal).mul(boneRot).scale(unitsPerMeter);
-			emitQuads(vc, bone.quads(), worldMat, normalMat, packedLight, tintArgb, pos, norm);
+			if (applyDirt) {
+				int boneSeed = dirtSeed ^ (bone.name().hashCode() * 0x9E3779B9);
+				emitQuadsWithDirt(vc, bone.quads(), worldMat, normalMat, packedLight, tintArgb, dirtLevel, dirtTintRgb, boneSeed, pos, norm);
+			} else {
+				emitQuads(vc, bone.quads(), worldMat, normalMat, packedLight, tintArgb, pos, norm);
+			}
 		}
 	}
 
@@ -538,7 +595,10 @@ public final class Sector0WorldRenderer {
 		List<TrackLinkPose> poses,
 		float unitsPerMeter,
 		int packedLight,
-		int tintArgb
+		int tintArgb,
+		float dirtLevel,
+		int dirtTintRgb,
+		int dirtSeed
 	) {
 		if (linkQuads.isEmpty() || poses.isEmpty()) {
 			return;
@@ -550,11 +610,50 @@ public final class Sector0WorldRenderer {
 		Matrix3f normalMat = new Matrix3f();
 		Vector3f pos = new Vector3f();
 		Vector3f norm = new Vector3f();
+		boolean applyDirt = dirtLevel > 0.02f;
 
-		for (TrackLinkPose lp : poses) {
+		for (int i = 0; i < poses.size(); i++) {
+			TrackLinkPose lp = poses.get(i);
 			worldMat.set(basePose).scale(-invU, invU, invU).translate(lp.x(), lp.y(), lp.z()).rotateX(lp.pitchRad());
 			normalMat.set(baseNormal).scale(-1.0f, 1.0f, 1.0f).rotateX(lp.pitchRad());
-			emitQuads(vc, linkQuads, worldMat, normalMat, packedLight, tintArgb, pos, norm);
+			int linkTint = applyDirt
+				? computeChaoticDirtTint(tintArgb, dirtLevel, dirtTintRgb, lp.x(), lp.y(), lp.z(), dirtSeed + i * 31)
+				: tintArgb;
+			emitQuads(vc, linkQuads, worldMat, normalMat, packedLight, linkTint, pos, norm);
+		}
+	}
+
+	private static void emitQuadsWithDirt(
+		VertexConsumer vc,
+		List<BakedQuad> quads,
+		Matrix4f worldMat,
+		Matrix3f normalMat,
+		int packedLight,
+		int baseTintArgb,
+		float dirtLevel,
+		int dirtTintRgb,
+		int boneSeed,
+		Vector3f pos,
+		Vector3f norm
+	) {
+		for (int i = 0; i < quads.size(); i++) {
+			BakedQuad q = quads.get(i);
+			float midX = 0.25f * (q.v0().x() + q.v1().x() + q.v2().x() + q.v3().x());
+			float midY = 0.25f * (q.v0().y() + q.v1().y() + q.v2().y() + q.v3().y());
+			float midZ = 0.25f * (q.v0().z() + q.v1().z() + q.v2().z() + q.v3().z());
+			int quadTint = computeChaoticDirtTint(
+				baseTintArgb, dirtLevel, dirtTintRgb, midX, midY, midZ, boneSeed ^ ((i / 6) * 0x27D4EB2D)
+			);
+			normalMat.transform(norm.set(q.nx(), q.ny(), q.nz()));
+			if (norm.lengthSquared() > 1e-8f) {
+				norm.normalize();
+			} else {
+				norm.set(0.0f, 1.0f, 0.0f);
+			}
+			emitVertex(vc, worldMat, q.v0(), packedLight, quadTint, norm, pos);
+			emitVertex(vc, worldMat, q.v1(), packedLight, quadTint, norm, pos);
+			emitVertex(vc, worldMat, q.v2(), packedLight, quadTint, norm, pos);
+			emitVertex(vc, worldMat, q.v3(), packedLight, quadTint, norm, pos);
 		}
 	}
 

@@ -754,8 +754,8 @@ fn payload_bridge_moves_abrams_clamps_seat_and_rejects_nan_inputs() {
         "broadcast OutboundPlayerPackets must fan out via PacketTarget::SinglePlayer + OwnEntityState"
     );
     assert!(
-        saw_track_rut,
-        "driving over grass_block must emit TrackRut decals"
+        !saw_track_rut,
+        "server must not emit block-snapped TrackRut decals while driving (client renders smooth ribbons)"
     );
     let last_state = emitted_states.last().expect("VehicleState emitted");
     assert!(
@@ -2723,5 +2723,136 @@ fn moving_tank_deck_carries_standing_infantry_desant() {
     assert!(
         (rider_pos.z - (tank_pos.z + 2.2)).abs() < 1.2,
         "rider must stay on the moving tank deck instead of sliding off: rider={rider_pos:?}, tank={tank_pos:?}"
+    );
+}
+
+#[test]
+fn physical_shrapnel_fragments_stamp_decals_and_cap_active_count() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let wall_x = (*BRICK_WALL_X_RANGE.start() + *BRICK_WALL_X_RANGE.end()) / 2;
+    let wall_z = BRICK_WALL_Z;
+
+    // Unseated player observing near the brick wall so ServerMessages fan out.
+    let (_a1, _obs) = server.join_player(
+        DRIVER_UUID,
+        "Observer",
+        DVec3::new(f64::from(wall_x) + 6.0, ground_y, f64::from(wall_z) + 6.0),
+    );
+    let (player_vid, m829a4, m908_he) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            vid,
+            spec.find_shell("m829a4").unwrap().clone(),
+            spec.find_shell("m908_he").unwrap().clone(),
+        )
+    };
+
+    // Fire 3 kinetic APFSDS rounds into the brick wall (APFSDS triggers NO ExplosionRequest,
+    // so any ShrapnelChips BlockDecalBatch comes strictly from physical shrapnel fragments!).
+    for i in 0..3 {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4.clone(),
+            origin: glam::DVec3::new(
+                f64::from(wall_x) + 0.5,
+                ground_y + 1.1,
+                f64::from(wall_z) + 4.0,
+            ),
+            dir: glam::DVec3::new(0.0, -0.05, -1.0).normalize(),
+            seed: 500 + i,
+        });
+    }
+    let pkts = server.ticks_all(8);
+    let msgs = decode_sector0_packets(&pkts);
+    let spawn_count = msgs
+        .iter()
+        .filter(|m| matches!(m, ServerMessage::ProjectileSpawn(_)))
+        .count();
+    assert_eq!(
+        spawn_count, 3,
+        "shrapnel fragments must NOT spam ProjectileSpawn packets (expected only 3 shells, got {spawn_count})"
+    );
+    let saw_shrapnel_decal = msgs.iter().any(|m| {
+        matches!(
+            m,
+            ServerMessage::BlockDecalBatch(b)
+                if b.decals
+                    .iter()
+                    .any(|d| d.kind == sector0_protocol::messages::DecalKind::ShrapnelChips)
+        )
+    });
+    assert!(
+        saw_shrapnel_decal,
+        "physical APFSDS impact shrapnel fragments must stamp ShrapnelChips decals on hit voxels"
+    );
+
+    // Rapid-fire 10 HE impacts to verify active fragments stay capped <= 96.
+    for i in 0..10 {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m908_he.clone(),
+            origin: glam::DVec3::new(
+                f64::from(wall_x) + 0.5,
+                ground_y + 2.0,
+                f64::from(wall_z) + 3.0,
+            ),
+            dir: glam::DVec3::new(0.0, -0.4, -1.0).normalize(),
+            seed: 900 + i,
+        });
+    }
+    server.ticks_all(2);
+    let frag_count = server
+        .dim_world()
+        .resource::<sector0_server::ballistics_plugin::ActiveProjectiles>()
+        .0
+        .iter()
+        .filter(|p| p.is_fragment)
+        .count();
+    assert!(
+        frag_count <= 96,
+        "active shrapnel fragments must respect MAX_ACTIVE_FRAGMENTS = 96, got {frag_count}"
+    );
+}
+
+#[test]
+fn walking_player_pushing_turret_side_from_hull_deck_gets_strictly_horizontal_pushout() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+
+    // Place unseated walking player on the Abrams mid-hull deck (`y = ground_y + 1.45`)
+    // slightly intersecting the right turret side (`x = 1.40, z = 8.0`; tank center at `(0, -60, 8)`).
+    let (_a1, walker) = server.join_player(
+        GUNNER2_UUID,
+        "DeckWalker",
+        DVec3::new(1.40, ground_y + 1.45, 8.0),
+    );
+    let walker_entity = server.player_entity(walker);
+    server.ticks_all(2);
+
+    let pos = server
+        .dim_world()
+        .get::<Transform>(walker_entity)
+        .unwrap()
+        .translation;
+    assert!(
+        pos.x > 1.70,
+        "walking player pushing into turret side from hull deck must be pushed horizontally outward: pos={pos:?}"
+    );
+    assert!(
+        (pos.y - (ground_y + 1.45)).abs() < 0.08,
+        "turret side collision must NEVER push walking player vertically upward onto turret roof: pos={pos:?}"
     );
 }

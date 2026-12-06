@@ -1,11 +1,13 @@
 package com.sector0.client.audio;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.audio.Sector0AudioEngine.VehicleLoopMix;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.state.ClientWorldState;
 import net.minecraft.sounds.SoundEvent;
 import org.junit.jupiter.api.Test;
 
@@ -102,5 +104,22 @@ final class Sector0AudioEngineTest {
 			assertEquals("sector0", ev.location().getNamespace());
 			assertTrue(ev.location().getPath().startsWith("abrams."), "unexpected sound path: " + ev.location());
 		}
+	}
+
+	@Test
+	void throttlesRapidBulletImpactsWhileKeepingExplosionsImmediate() {
+		assertEquals(75L, Sector0AudioEngine.MG_THROTTLE_MS);
+		assertEquals(45L, Sector0AudioEngine.IMPACT_THROTTLE_MS);
+
+		Sector0AudioEngine engine = new Sector0AudioEngine(new ClientWorldState());
+		assertTrue(engine.tryAcquireImpactSoundSlot(ImpactKind.NON_PENETRATION, 1000L));
+		assertFalse(engine.tryAcquireImpactSoundSlot(ImpactKind.NON_PENETRATION, 1020L));
+		assertFalse(engine.tryAcquireImpactSoundSlot(ImpactKind.RICOCHET, 1044L));
+		assertTrue(engine.tryAcquireImpactSoundSlot(ImpactKind.PENETRATION, 1045L));
+
+		// Heavy explosive impacts bypass the rapid bullet throttle.
+		assertTrue(engine.tryAcquireImpactSoundSlot(ImpactKind.TERRAIN_BLAST, 1050L));
+		assertTrue(engine.tryAcquireImpactSoundSlot(ImpactKind.BLOWOUT, 1052L));
+		assertTrue(engine.tryAcquireImpactSoundSlot(ImpactKind.TURRET_TOSS, 1055L));
 	}
 }

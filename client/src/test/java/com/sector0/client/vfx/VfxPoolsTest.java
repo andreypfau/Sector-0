@@ -245,6 +245,17 @@ final class VfxPoolsTest {
 			assertNotNull(oit, "expected OIT pipeline for stage " + stage);
 			assertSame(oit, Sector0VfxRenderer.translucentNoDepthWritePipeline(stage));
 		}
+
+		RenderPipeline addClassic = Sector0VfxRenderer.additiveEmissiveNoDepthWritePipeline(null);
+		assertNotNull(addClassic);
+		assertSame(addClassic, Sector0VfxRenderer.additiveEmissiveNoDepthWritePipeline(null));
+		assertFalse(addClassic.getDepthStencilState().writeDepth(), "additive emissive billboards must not write depth");
+		assertEquals(CompareOp.GREATER_THAN_OR_EQUAL, addClassic.getDepthStencilState().depthTest());
+		for (OitStage stage : OitStage.values()) {
+			RenderPipeline addOit = Sector0VfxRenderer.additiveEmissiveNoDepthWritePipeline(stage);
+			assertNotNull(addOit, "expected OIT additive emissive pipeline for stage " + stage);
+			assertSame(addOit, Sector0VfxRenderer.additiveEmissiveNoDepthWritePipeline(stage));
+		}
 	}
 
 	@Test
@@ -363,6 +374,74 @@ final class VfxPoolsTest {
 			}
 		}
 		assertTrue(midAlphaCount > size * 6, "smoke puff must have broad smooth feathered transition, got " + midAlphaCount);
+	}
+
+	@Test
+	void trackMarksCustomBillboardsDirtClodsAndTreadTextureRespectCapsFadingAndPhysics() {
+		// 1. Procedural track tread texture: feathered transparent ends/edges + visible grouser interior.
+		int tSize = DecalTextureAtlas.TRACK_TREAD_PX;
+		int[] treadPx = DecalTextureAtlas.generateTrackTreadPixels(tSize);
+		assertEquals(tSize * tSize, treadPx.length);
+		assertEquals(0, (treadPx[0] >>> 24) & 0xFF, "tread corner must be fully transparent");
+		assertEquals(0, (treadPx[tSize / 2] >>> 24) & 0xFF, "tread front tip must feather to transparent");
+		int padAlpha = (treadPx[(tSize / 2) * tSize + (tSize / 4)] >>> 24) & 0xFF;
+		assertTrue(padAlpha >= 70, "tread rubber pad must be clearly visible, got alpha=" + padAlpha);
+
+		// 2. Diagonal TrackMarks: cap 480, full alpha until final 8s, smooth fade to 0 at 30s.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		for (int i = 0; i < 520; i++) {
+			pool.spawnTrackMark(i * 0.6, 64.018, i * 0.6, (float) (Math.PI * 0.25), 0.62f, 0.72f, 0x362617, 0.74f, 30.0f);
+		}
+		assertEquals(MuzzleBlastPool.MAX_TRACK_MARKS, pool.trackMarks().size());
+		MuzzleBlastPool.TrackMark sample = pool.trackMarks().getFirst();
+		assertEquals(0.74f, sample.currentAlpha(0.0f), 1e-4f);
+		for (int i = 0; i < 20; i++) {
+			pool.step(1.0f);
+		}
+		// At 20s (10s remaining > 8s fade window): still full alpha.
+		assertEquals(0.74f, pool.trackMarks().getFirst().currentAlpha(0.0f), 1e-4f);
+		// At 26s (4s remaining = midpoint of 8s fade window): smoothly faded to ~half alpha.
+		for (int i = 0; i < 6; i++) {
+			pool.step(1.0f);
+		}
+		float midFade = pool.trackMarks().getFirst().currentAlpha(0.0f);
+		assertTrue(midFade > 0.2f && midFade < 0.55f, "expected mid-fade track mark alpha, got " + midFade);
+		// Past 30s: all track marks expire cleanly.
+		for (int i = 0; i < 5; i++) {
+			pool.step(1.0f);
+		}
+		assertTrue(pool.trackMarks().isEmpty());
+
+		// 3. Custom volumetric billboards (translucent + additive) enforce cap 420, rise with buoyancy, and expire.
+		for (int i = 0; i < 450; i++) {
+			pool.spawnBillboard(
+				0.0, 65.0, 0.0, 0.0f, 1.5f, 0.0f,
+				0.8f, 0.6f, 0.3f, 1.8f, 1.0f,
+				0x202020, 0x444444, 0.75f, (i & 1) == 0, true, 1.5f
+			);
+		}
+		assertEquals(MuzzleBlastPool.MAX_BILLBOARDS, pool.customBillboards().size());
+		pool.step(0.25f);
+		assertTrue(pool.customBillboards().getFirst().y() > 65.2, "buoyant smoke billboard must rise");
+		for (int i = 0; i < 15; i++) {
+			pool.step(0.2f);
+		}
+		assertTrue(pool.customBillboards().isEmpty());
+
+		// 4. 3D DirtClods enforce cap 240, arc under gravity, bounce/rest above floorY, and expire.
+		for (int i = 0; i < 260; i++) {
+			pool.spawnDirtClod(0.0, 64.2, 0.0, 2.0f, 3.5f, 0.0f, 64.0, 0.08f, 0x4E3824, 1.2f);
+		}
+		assertEquals(MuzzleBlastPool.MAX_DIRT_CLODS, pool.dirtClods().size());
+		for (int i = 0; i < 16; i++) {
+			pool.step(0.05f);
+			assertTrue(pool.dirtClods().getFirst().y() >= 64.0, "dirt clod must never sink below floorY");
+		}
+		for (int i = 0; i < 15; i++) {
+			pool.step(0.1f);
+		}
+		assertTrue(pool.dirtClods().isEmpty());
+		assertTrue(pool.isEmpty());
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {

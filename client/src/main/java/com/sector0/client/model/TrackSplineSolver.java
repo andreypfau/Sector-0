@@ -75,7 +75,7 @@ public final class TrackSplineSolver {
 			loopPts.add(new ZyPoint(sz, sy - rSprocket));
 		} else {
 			// Insert subtle catenary sag between unsupported/drooped roadwheels (gaps, pits, airborne drops)
-			// while keeping the lower run taut on flat or compressed ground.
+			// and a convex rim-wrap point across steep wheel height deltas so the belt hugs the lower wheel rim.
 			float droopNormDenom = Math.max(travelDown, 1.0f);
 			for (int k = 0; k < order.length; k++) {
 				int idxA = order[k];
@@ -84,10 +84,39 @@ public final class TrackSplineSolver {
 				if (k + 1 < order.length) {
 					int idxB = order[k + 1];
 					ZyPoint ptB = wheelPts.get(idxB);
+					float dz = ptB.z() - ptA.z();
+					float dy = ptB.y() - ptA.y();
+					float absDy = Math.abs(dy);
 					float droopA = Math.max(-wheelOffs[idxA], 0.0f) / droopNormDenom;
 					float droopB = Math.max(-wheelOffs[idxB], 0.0f) / droopNormDenom;
 					float spanSag = Math.max(Math.min(droopA, droopB), 0.35f * Math.max(droopA, droopB)) * 1.35f;
-					if (spanSag > 0.08f) {
+
+					if (dz > 1e-3f && absDy > 1.0f) {
+						float spanLen = (float) Math.hypot(dz, dy);
+						float wrapOffsetZ = Math.min(rWheel * absDy / spanLen, dz * 0.35f);
+						float sinAlpha = Math.clamp(wrapOffsetZ / rWheel, 0.0f, 0.92f);
+						float wrapLiftY = rWheel * (1.0f - (float) Math.sqrt(1.0f - sinAlpha * sinAlpha));
+						float effectiveSag = spanSag * Math.clamp(1.0f - absDy / Math.max(dz, 1.0f), 0.25f, 1.0f);
+						if (dy < 0.0f) {
+							ZyPoint wrapB = new ZyPoint(ptB.z() - wrapOffsetZ, ptB.y() + wrapLiftY);
+							if (effectiveSag > 0.08f) {
+								loopPts.add(new ZyPoint(
+									0.5f * (ptA.z() + wrapB.z()),
+									0.5f * (ptA.y() + wrapB.y()) - effectiveSag
+								));
+							}
+							loopPts.add(wrapB);
+						} else {
+							ZyPoint wrapA = new ZyPoint(ptA.z() + wrapOffsetZ, ptA.y() + wrapLiftY);
+							loopPts.add(wrapA);
+							if (effectiveSag > 0.08f) {
+								loopPts.add(new ZyPoint(
+									0.5f * (wrapA.z() + ptB.z()),
+									0.5f * (wrapA.y() + ptB.y()) - effectiveSag
+								));
+							}
+						}
+					} else if (spanSag > 0.08f) {
 						loopPts.add(new ZyPoint(
 							0.5f * (ptA.z() + ptB.z()),
 							0.5f * (ptA.y() + ptB.y()) - spanSag

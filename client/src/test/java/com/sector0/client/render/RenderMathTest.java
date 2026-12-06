@@ -447,4 +447,37 @@ class RenderMathTest {
 			"barrel thermal gradient should glow hotter toward mid-bore/muzzle than at mantlet"
 		);
 	}
+
+	@Test
+	void chaoticLowerTankDirtWeatheringBlendsLowerGeometryUnevenlyAndLeavesTurretClean() {
+		int baseWhite = 0xFFFFFFFF;
+		int mudRgb = 0x4E3824;
+		int sandRgb = 0xC9B07A;
+
+		// Negligible dirt level returns base tint unchanged.
+		assertEquals(baseWhite, Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.01f, mudRgb, 10f, 6f, 10f, 42));
+
+		// High turret geometry (geoMidY >= 24) stays completely clean even at full dirtLevel=1.0.
+		assertEquals(baseWhite, Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 1.0f, mudRgb, 10f, 32f, -10f, 42));
+		assertEquals(baseWhite, Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 1.0f, mudRgb, 10f, 24f, 0f, 42));
+
+		// Lower track/hull geometry blends noticeably toward mud tint; lower Y gets heavier grime than upper fender.
+		int lowTrack = Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.90f, mudRgb, 20f, 4f, 10f, 42);
+		int upperFender = Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.90f, mudRgb, 20f, 20f, 10f, 42);
+		assertTrue(((lowTrack >>> 16) & 0xFF) < 220, "lower track must darken toward mud tint, argb=0x" + Integer.toHexString(lowTrack));
+		assertTrue(((lowTrack >>> 16) & 0xFF) < ((upperFender >>> 16) & 0xFF),
+			"lower track must be dirtier than upper fender");
+		assertEquals(0xFF, (lowTrack >>> 24) & 0xFF, "alpha channel must remain untouched");
+
+		// Sand tint produces warm pale-tan weathering rather than dark mud.
+		int sandTrack = Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.90f, sandRgb, 20f, 4f, 10f, 42);
+		assertTrue(((sandTrack >>> 16) & 0xFF) > ((lowTrack >>> 16) & 0xFF), "sand grime must stay brighter than dark mud");
+
+		// Chaotic spatial hash varies across neighboring lower hull patches.
+		java.util.Set<Integer> distinctTints = new java.util.HashSet<>();
+		for (int i = 0; i < 16; i++) {
+			distinctTints.add(Sector0WorldRenderer.computeChaoticDirtTint(baseWhite, 0.85f, mudRgb, i * 6.0f, 8.0f, i * 5.0f, 7));
+		}
+		assertTrue(distinctTints.size() >= 4, "chaotic lower-tank dirt must produce varied patches, got " + distinctTints.size());
+	}
 }

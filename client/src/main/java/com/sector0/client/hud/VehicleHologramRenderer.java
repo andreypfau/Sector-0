@@ -1,79 +1,57 @@
 package com.sector0.client.hud;
 
 import com.sector0.client.model.GeoModel;
-import com.sector0.client.model.GeoModel.BakedQuad;
-import com.sector0.client.model.GeoModel.BakedVertex;
-import com.sector0.client.model.GeoModel.GeoBone;
-import com.sector0.client.model.VehicleRigSolver;
-import com.sector0.client.model.VehicleRigSolver.RigPose;
 import com.sector0.client.model.VehicleSpec;
-import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.ModuleKind;
-import com.sector0.client.model.VehicleSpec.TrackSideDef;
-import com.sector0.client.model.VehicleSpec.WeaponDef;
-import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import org.joml.Matrix4f;
-import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 /**
- * Data-driven 3D-projected War Thunder tank status hologram built from {@link VehicleSpec},
- * {@link GeoModel}, and live posed hull-local bone transforms (rotating turret, elevating barrel,
- * track damage tinting, and internal module damage states).
+ * Ultra-fast War Thunder top-down cutaway tank status diagram built from {@link VehicleSpec}
+ * and live turret yaw. Uses GPU 2D matrix rotation ({@code GuiGraphicsExtractor.pose()}) for the
+ * turret, barrel, and turret modules — zero software scanline rasterization (&lt; 40 GUI draw calls).
  */
 public final class VehicleHologramRenderer {
-	public static final int DEFAULT_WIDTH = 96;
-	public static final int DEFAULT_HEIGHT = 88;
+	public static final int DEFAULT_WIDTH = 84;
+	public static final int DEFAULT_HEIGHT = 84;
 
-	// Elevated 3/4 top-down camera: hull front (-Z) points up, left track (-X) left, subtle yaw for 3D depth.
-	private static final Quaternionf VIEW_ROT = new Quaternionf()
-		.rotateX((float) Math.toRadians(54.0))
-		.rotateY((float) Math.toRadians(14.0));
-	private static final float CAMERA_DIST_M = 18.0f;
-	private static final Vector3f LIGHT_DIR = new Vector3f(-0.32f, 0.54f, 0.78f).normalize();
+	// Crisp high-contrast military cutaway palette (muted steel-slate when undamaged, vivid heat colors when hit).
+	private static final int BACKDROP_OUTER_ARGB = 0x5A070C10;
+	private static final int BACKDROP_INNER_ARGB = 0x7A0B1117;
 
-	// Refined military slate-cyan ghost palette (never neon green when undamaged).
-	private static final int HULL_FILL_ARGB = 0x387FAAC0;
-	private static final int HULL_EDGE_ARGB = 0x7A7AA6BA;
-	private static final int TURRET_FILL_ARGB = 0x428EBAD0;
-	private static final int TURRET_EDGE_ARGB = 0xA89EC8DC;
-	private static final int BARREL_FILL_ARGB = 0x78A8C8D8;
-	private static final int BARREL_EDGE_ARGB = 0xD4CFE4EE;
+	private static final int HULL_FILL_ARGB = 0x96141C22;
+	private static final int HULL_NOSE_FILL_ARGB = 0xA81A242C;
+	private static final int HULL_EDGE_ARGB = 0xCC7B92A0;
 
-	private static final int TRACK_UNDAMAGED_FILL = 0x526D8694;
-	private static final int TRACK_UNDAMAGED_EDGE = 0x908AA6B4;
+	private static final int TURRET_FILL_ARGB = 0xB81E2B35;
+	private static final int TURRET_EDGE_ARGB = 0xE0A8C2D2;
+	private static final int BARREL_FILL_ARGB = 0xECBFD4E0;
+	private static final int BARREL_EDGE_ARGB = 0xFF425460;
 
-	private static final int MOD_UNDAMAGED_FILL = 0x468AA0AE;
-	private static final int MOD_UNDAMAGED_CREW_FILL = 0x629AB2C0;
-	private static final int MOD_UNDAMAGED_EDGE = 0x789DB4C2;
+	private static final int TRACK_UNDAMAGED_FILL = 0x783E505C;
+	private static final int TRACK_UNDAMAGED_EDGE = 0xCC7B92A0;
 
-	private static final int MOD_LIGHT_FILL = 0xDCE8C840;
-	private static final int MOD_LIGHT_EDGE = 0xFFF5DF70;
+	private static final int MOD_UNDAMAGED_FILL = 0x66586C7A;
+	private static final int MOD_UNDAMAGED_CREW_FILL = 0x786A8090;
+	private static final int MOD_UNDAMAGED_EDGE = 0x88303E48;
 
-	private static final int MOD_HEAVY_FILL = 0xECE86A28;
-	private static final int MOD_HEAVY_EDGE = 0xFFFF9650;
+	private static final int MOD_LIGHT_FILL = 0xE8F0CE38;
+	private static final int MOD_LIGHT_EDGE = 0xFFFFEB84;
 
-	private static final int MOD_DESTROYED_FILL = 0xEA301014;
+	private static final int MOD_HEAVY_FILL = 0xF0F27A22;
+	private static final int MOD_HEAVY_EDGE = 0xFFFFA860;
+
+	private static final int MOD_DESTROYED_FILL = 0xEE341014;
 	private static final int MOD_DESTROYED_EDGE = 0xFFE83838;
-
-	private static final int[][] BOX_FACES = {
-		{2, 6, 7, 3}, // +Y top
-		{0, 1, 5, 4}, // -Y bottom
-		{0, 2, 3, 1}, // -Z front
-		{5, 7, 6, 4}, // +Z rear
-		{4, 6, 2, 0}, // -X left
-		{1, 3, 7, 5}  // +X right
-	};
 
 	public enum HealthTier {
 		UNDAMAGED,
@@ -102,6 +80,18 @@ public final class VehicleHologramRenderer {
 		}
 	}
 
+	/**
+	 * Axis-aligned rectangle in either diagram space (hull/tracks) or turret-pivot local space (rotated on GPU).
+	 */
+	public record DiagramRect(
+		int x0, int y0,
+		int x1, int y1,
+		int fillArgb,
+		int edgeArgb,
+		boolean drawOutline
+	) {
+	}
+
 	public record ProjectedHologram(
 		int width,
 		int height,
@@ -111,21 +101,14 @@ public final class VehicleHologramRenderer {
 		List<ProjectedQuad> turretQuads,
 		List<ProjectedQuad> barrelQuads,
 		HealthTier leftTrackTier,
-		HealthTier rightTrackTier
+		HealthTier rightTrackTier,
+		float turretPivotX,
+		float turretPivotY,
+		float turretYawRad,
+		boolean turretDetached,
+		List<DiagramRect> hullLayerRects,
+		List<DiagramRect> turretLayerRects
 	) {
-	}
-
-	private record FitTransform(float midVx, float midVy, float scale, int width, int height) {
-		float[] project(Vector3f hullPt, Vector3f viewOut) {
-			VIEW_ROT.transform(hullPt, viewOut);
-			float persp = CAMERA_DIST_M / Math.max(CAMERA_DIST_M - viewOut.z, 3.0f);
-			float sx = width * 0.5f + (viewOut.x - midVx) * scale * persp;
-			float sy = height * 0.53f - (viewOut.y - midVy) * scale * persp;
-			return new float[] {
-				Math.clamp(sx, 1.0f, Math.max(1.0f, width - 2.0f)),
-				Math.clamp(sy, 1.0f, Math.max(1.0f, height - 2.0f))
-			};
-		}
 	}
 
 	private VehicleHologramRenderer() {
@@ -181,7 +164,7 @@ public final class VehicleHologramRenderer {
 	}
 
 	/**
-	 * Pure-Java 3D projection entry point solving turret/gun bones directly from angles (ideal for unit tests).
+	 * Pure-Java top-down cutaway projection entry point from explicit turret angles.
 	 */
 	public static ProjectedHologram project(
 		VehicleSpec spec,
@@ -197,19 +180,11 @@ public final class VehicleHologramRenderer {
 		Objects.requireNonNull(spec, "spec");
 		Objects.requireNonNull(geo, "geo");
 		boolean detached = (flags & Sector0Flags.FLAG_TURRET_DETACHED) != 0;
-		RigPose pose = new RigPose(
-			turretYawRad, turretPitchRad,
-			0.0f, 0.0f,
-			new float[0], new float[0],
-			0.0f, 0.0f,
-			detached
-		);
-		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(geo, spec, pose);
-		return project(spec, geo, hullBones, moduleHealth, flags, crewAliveMask, width, height);
+		return buildTopDownCutaway(spec, geo, turretYawRad, detached, moduleHealth, flags, crewAliveMask, width, height);
 	}
 
 	/**
-	 * Projects the live vehicle silhouette and internal damage modules from already-solved hull-local bones.
+	 * Projects the live top-down cutaway status diagram from already-solved hull-local bones.
 	 */
 	public static ProjectedHologram project(
 		VehicleSpec spec,
@@ -224,11 +199,49 @@ public final class VehicleHologramRenderer {
 		Objects.requireNonNull(spec, "spec");
 		Objects.requireNonNull(geo, "geo");
 		Objects.requireNonNull(hullBones, "hullBones");
-		int safeW = Math.max(16, width);
-		int safeH = Math.max(16, height);
+		boolean detached = (flags & Sector0Flags.FLAG_TURRET_DETACHED) != 0;
+		float turretYawRad = extractTurretYawRad(spec, hullBones);
+		return buildTopDownCutaway(spec, geo, turretYawRad, detached, moduleHealth, flags, crewAliveMask, width, height);
+	}
 
+	private static float extractTurretYawRad(VehicleSpec spec, Map<String, Matrix4f> hullBones) {
+		Matrix4f yawBone = hullBones.get(spec.turret().yawBone());
+		if (yawBone == null) {
+			return 0.0f;
+		}
+		Vector3f fwd = yawBone.transformDirection(new Vector3f(0.0f, 0.0f, -1.0f));
+		if (fwd.x * fwd.x + fwd.z * fwd.z < 1e-8f) {
+			return 0.0f;
+		}
+		return (float) Math.atan2(-fwd.x, -fwd.z);
+	}
+
+	private static ProjectedHologram buildTopDownCutaway(
+		VehicleSpec spec,
+		GeoModel geo,
+		float turretYawRad,
+		boolean turretDetached,
+		List<ModuleStatusEntry> moduleHealth,
+		int flags,
+		int crewAliveMask,
+		int width,
+		int height
+	) {
+		int safeW = Math.max(32, width);
+		int safeH = Math.max(32, height);
 		float invU = 1.0f / (Float.isFinite(spec.unitsPerMeter()) && spec.unitsPerMeter() > 0.0f ? spec.unitsPerMeter() : 16.0f);
-		FitTransform fit = computeFixedFit(spec, invU, safeW, safeH);
+
+		float[] halfU = spec.mobility().hullHalfExtentsU();
+		float hx = Math.max(1.1f, Math.abs(halfU[0]) * invU);
+		float hz = Math.max(2.0f, Math.abs(halfU[2]) * invU);
+
+		float cx = safeW * 0.5f;
+		float cy = safeH * 0.52f;
+		float margin = 7.0f;
+		float maxRadiusPx = Math.max(12.0f, Math.min(cx - margin, Math.min(cy - margin, safeH - margin - cy)));
+		// Uniform top-down scale so hull + full 360-deg turret/barrel sweep always stay inside safe margin.
+		float visualReachM = Math.max(hx + 0.6f, hz * 1.14f);
+		float scale = maxRadiusPx / visualReachM;
 
 		Map<String, ModuleStatusEntry> statusById = new HashMap<>();
 		if (moduleHealth != null) {
@@ -240,86 +253,191 @@ public final class VehicleHologramRenderer {
 		HealthTier leftTrackTier = resolveModuleTier("left_track", ModuleKind.TRANSMISSION, statusById, flags, crewAliveMask);
 		HealthTier rightTrackTier = resolveModuleTier("right_track", ModuleKind.TRANSMISSION, statusById, flags, crewAliveMask);
 
-		List<ProjectedQuad> trackQuads = new ArrayList<>();
-		emitTrackBox(spec.tracksLeft(), hullBones, fit, leftTrackTier, "left_track", trackQuads);
-		emitTrackBox(spec.tracksRight(), hullBones, fit, rightTrackTier, "right_track", trackQuads);
+		List<ProjectedQuad> trackQuads = new ArrayList<>(2);
+		List<ProjectedQuad> hullQuads = new ArrayList<>(2);
+		List<ProjectedQuad> moduleQuads = new ArrayList<>(14);
+		List<ProjectedQuad> turretQuads = new ArrayList<>(3);
+		List<ProjectedQuad> barrelQuads = new ArrayList<>(1);
+		List<DiagramRect> hullLayerRects = new ArrayList<>(12);
+		List<DiagramRect> turretLayerRects = new ArrayList<>(12);
 
-		List<ProjectedQuad> hullQuads = new ArrayList<>();
-		List<ProjectedQuad> turretQuads = new ArrayList<>();
-		emitHullCoreBox(spec, invU, fit, hullQuads);
+		// 1. Crisp hull & track silhouette proportions (hull-forward UP = -Y).
+		float hullInnerHw = Math.max(7.0f, hx * 0.66f * scale);
+		float hullHh = Math.max(14.0f, hz * 0.90f * scale);
+		float trackW = Math.clamp(hx * 0.28f * scale, 3.5f, 5.5f);
+		float trackGap = 1.2f;
+		float trackHh = hullHh * 0.94f;
+
+		int leftTx0 = Math.round(cx - hullInnerHw - trackGap - trackW);
+		int leftTx1 = Math.round(cx - hullInnerHw - trackGap);
+		int rightTx0 = Math.round(cx + hullInnerHw + trackGap);
+		int rightTx1 = Math.round(cx + hullInnerHw + trackGap + trackW);
+		int trackY0 = Math.round(cy - trackHh);
+		int trackY1 = Math.round(cy + trackHh);
+
+		int lFill = trackFillColor(leftTrackTier);
+		int lEdge = trackOutlineColor(leftTrackTier);
+		int rFill = trackFillColor(rightTrackTier);
+		int rEdge = trackOutlineColor(rightTrackTier);
+		hullLayerRects.add(new DiagramRect(leftTx0, trackY0, leftTx1, trackY1, lFill, lEdge, true));
+		hullLayerRects.add(new DiagramRect(rightTx0, trackY0, rightTx1, trackY1, rFill, rEdge, true));
+		trackQuads.add(axisQuad(leftTx0, trackY0, leftTx1, trackY1, 0.0f, lFill, lEdge, "left_track", false));
+		trackQuads.add(axisQuad(rightTx0, trackY0, rightTx1, trackY1, 0.0f, rFill, rEdge, "right_track", false));
+
+		// Main armored hull body + sloped glacis front bevel.
+		int hullX0 = Math.round(cx - hullInnerHw);
+		int hullX1 = Math.round(cx + hullInnerHw);
+		int hullY0 = Math.round(cy - hullHh);
+		int hullY1 = Math.round(cy + hullHh);
+		int glacisY1 = hullY0 + Math.max(5, Math.round(hullHh * 0.24f));
+		hullLayerRects.add(new DiagramRect(hullX0, hullY0, hullX1, hullY1, HULL_FILL_ARGB, HULL_EDGE_ARGB, true));
+		hullLayerRects.add(new DiagramRect(hullX0 + 1, hullY0 + 1, hullX1 - 1, glacisY1, HULL_NOSE_FILL_ARGB, 0, false));
+		hullQuads.add(axisQuad(hullX0, hullY0, hullX1, hullY1, 1.0f, HULL_FILL_ARGB, HULL_EDGE_ARGB, "hull_core", false));
+
+		// Turret pivot (top-down center of turret ring, slightly forward of hull center).
+		float turretPivotZ = resolveTurretPivotZ(spec, geo, invU);
+		float turretPivotX = cx;
+		float pivotInset = Math.min(10.0f, Math.max(2.0f, (hullY1 - hullY0) * 0.30f));
+		float turretPivotY = Math.clamp(cy + turretPivotZ * scale, hullY0 + pivotInset, hullY1 - pivotInset);
 
 		int turretRootIdx = geo.boneIndex(spec.turret().yawBone());
-		boolean turretDetached = (flags & Sector0Flags.FLAG_TURRET_DETACHED) != 0;
+		float cosRot = (float) Math.cos(-turretYawRad);
+		float sinRot = (float) Math.sin(-turretYawRad);
 
-		for (ArmorPlateDef plate : spec.armorPlates()) {
-			if (plate.blastDoor() || plate.id().contains("belly")) {
-				continue;
-			}
-			boolean isTurret = isTurretBone(geo, plate.parentBone(), turretRootIdx);
-			if (isTurret && turretDetached) {
-				continue;
-			}
-			Matrix4f bone = hullBones.get(plate.parentBone());
-			if (bone == null) {
-				continue;
-			}
-			int fill = isTurret ? TURRET_FILL_ARGB : HULL_FILL_ARGB;
-			int edge = isTurret ? TURRET_EDGE_ARGB : HULL_EDGE_ARGB;
-			emitOrientedBox(
-				bone,
-				plate.center(),
-				plate.halfExtents(),
-				plate.rotationDeg(),
-				fit,
-				fill,
-				edge,
-				plate.id(),
-				isTurret,
-				isTurret ? turretQuads : hullQuads
-			);
-		}
-
-		List<ProjectedQuad> moduleQuads = new ArrayList<>();
+		// 2. Internal Hull Modules (clearly separated inside hull cutaway).
 		for (ModuleDef mod : spec.modules()) {
 			if ("left_track".equals(mod.id()) || "right_track".equals(mod.id())) {
 				continue;
 			}
 			boolean isTurret = isTurretBone(geo, mod.parentBone(), turretRootIdx);
-			if (isTurret && turretDetached) {
-				continue;
-			}
-			Matrix4f bone = hullBones.get(mod.parentBone());
-			if (bone == null) {
+			if (isTurret) {
 				continue;
 			}
 			HealthTier tier = resolveModuleTier(mod.id(), mod.kind(), statusById, flags, crewAliveMask);
+			// Skip undamaged fuel tanks to keep hull diagram ultra-clean; show them immediately when hit!
+			if (mod.kind() == ModuleKind.FUEL_TANK && tier == HealthTier.UNDAMAGED) {
+				continue;
+			}
+			float maxModHw = Math.max(1.5f, (hullX1 - hullX0) * 0.5f - 2.0f);
+			float maxModHh = Math.max(1.5f, (hullY1 - hullY0) * 0.5f - 2.0f);
+			float mx = cx - mod.center()[0] * invU * scale;
+			float my = cy + mod.center()[2] * invU * scale;
+			float mhw = Math.clamp(Math.abs(mod.halfExtents()[0]) * invU * scale * 0.80f, Math.min(2.0f, maxModHw), maxModHw);
+			float mhh = Math.clamp(Math.abs(mod.halfExtents()[2]) * invU * scale * 0.72f, Math.min(2.0f, maxModHh), Math.min(6.0f, maxModHh));
+			mx = Math.clamp(mx, hullX0 + 1.5f + mhw, hullX1 - 1.5f - mhw);
+			my = Math.clamp(my, hullY0 + 1.5f + mhh, hullY1 - 1.5f - mhh);
+
 			int fill = moduleFillColor(tier, mod.kind().isCrew());
 			int edge = moduleOutlineColor(tier);
-			emitOrientedBox(
-				bone,
-				mod.center(),
-				mod.halfExtents(),
-				mod.rotationDeg(),
-				fit,
-				fill,
-				edge,
-				mod.id(),
-				isTurret,
-				moduleQuads
-			);
+			int rx0 = Math.round(mx - mhw);
+			int ry0 = Math.round(my - mhh);
+			int rx1 = Math.max(rx0 + 3, Math.round(mx + mhw));
+			int ry1 = Math.max(ry0 + 3, Math.round(my + mhh));
+			hullLayerRects.add(new DiagramRect(rx0, ry0, rx1, ry1, fill, edge, tier != HealthTier.UNDAMAGED));
+			moduleQuads.add(axisQuad(rx0, ry0, rx1, ry1, 2.0f, fill, edge, mod.id(), false));
 		}
 
-		List<ProjectedQuad> barrelQuads = new ArrayList<>();
+		// 3. Live-Rotating Crisp Turret, Barrel & Turret Modules (drawn inside ONE GPU rotate matrix).
 		if (!turretDetached) {
-			emitCannonBarrel(spec, geo, hullBones, fit, barrelQuads);
-		}
+			float turretHw = Math.clamp(hullInnerHw * 0.92f, 6.5f, 10.5f);
+			float turretFront = Math.clamp(hullHh * 0.42f, 8.0f, 12.5f);
+			float turretRear = Math.clamp(hullHh * 0.66f, 11.0f, 18.0f);
+			float cheekHw = turretHw * 0.74f;
 
-		Comparator<ProjectedQuad> backToFront = Comparator.comparingDouble(ProjectedQuad::depth);
-		trackQuads.sort(backToFront);
-		hullQuads.sort(backToFront);
-		moduleQuads.sort(backToFront);
-		turretQuads.sort(backToFront);
-		barrelQuads.sort(backToFront);
+			// Rear bustle + main turret body + tapered front cheek wedge.
+			int tBodyX0 = Math.round(-turretHw);
+			int tBodyX1 = Math.round(turretHw);
+			int tBodyY0 = Math.round(-turretFront * 0.65f);
+			int tBodyY1 = Math.round(turretRear);
+			turretLayerRects.add(new DiagramRect(tBodyX0, tBodyY0, tBodyX1, tBodyY1, TURRET_FILL_ARGB, TURRET_EDGE_ARGB, true));
+			turretQuads.add(rotatedQuad(
+				turretPivotX, turretPivotY, cosRot, sinRot,
+				tBodyX0, tBodyY0, tBodyX1, tBodyY1, 3.0f, TURRET_FILL_ARGB, TURRET_EDGE_ARGB, "turret_body", true
+			));
+
+			int tCheekX0 = Math.round(-cheekHw);
+			int tCheekX1 = Math.round(cheekHw);
+			int tCheekY0 = Math.round(-turretFront);
+			int tCheekY1 = tBodyY0 + 1;
+			turretLayerRects.add(new DiagramRect(tCheekX0, tCheekY0, tCheekX1, tCheekY1, TURRET_FILL_ARGB, TURRET_EDGE_ARGB, true));
+			turretQuads.add(rotatedQuad(
+				turretPivotX, turretPivotY, cosRot, sinRot,
+				tCheekX0, tCheekY0, tCheekX1, tCheekY1, 3.1f, TURRET_FILL_ARGB, TURRET_EDGE_ARGB, "turret_cheeks", true
+			));
+
+			// Crisp 120mm gun barrel guaranteed inside [6..w-6] x [6..h-6] for every yaw angle 0..360 deg.
+			float maxSafeTip = Math.max(
+				4.0f,
+				Math.min(
+					Math.min(turretPivotX - 6.5f, safeW - 6.5f - turretPivotX),
+					Math.min(turretPivotY - 6.5f, safeH - 6.5f - turretPivotY)
+				)
+			);
+			float minBarrelTip = Math.min(turretFront + 6.0f, maxSafeTip);
+			float barrelTipLen = Math.clamp(hullHh * 1.12f, minBarrelTip, maxSafeTip);
+			int bX0 = -1;
+			int bX1 = 2;
+			int bY0 = Math.round(-barrelTipLen);
+			int bY1 = Math.round(-turretFront * 0.72f);
+			// Dark sleeve + bright steel gun barrel core (2 crisp GPU quads).
+			turretLayerRects.add(new DiagramRect(bX0 - 1, bY0, bX1 + 1, bY1, BARREL_EDGE_ARGB, 0, false));
+			turretLayerRects.add(new DiagramRect(bX0, bY0, bX1, bY1, BARREL_FILL_ARGB, 0, false));
+			barrelQuads.add(rotatedQuad(
+				turretPivotX, turretPivotY, cosRot, sinRot,
+				bX0, bY0, bX1, bY1, 4.0f, BARREL_FILL_ARGB, BARREL_EDGE_ARGB, "main_barrel", true
+			));
+
+			// Internal turret modules in turret-pivot local space.
+			for (ModuleDef mod : spec.modules()) {
+				if ("left_track".equals(mod.id()) || "right_track".equals(mod.id())) {
+					continue;
+				}
+				if (!isTurretBone(geo, mod.parentBone(), turretRootIdx)) {
+					continue;
+				}
+				HealthTier tier = resolveModuleTier(mod.id(), mod.kind(), statusById, flags, crewAliveMask);
+				// Keep turret_drive compact or merged when undamaged so crew & breech stay crystal clear.
+				if (mod.kind() == ModuleKind.TURRET_DRIVE && tier == HealthTier.UNDAMAGED) {
+					continue;
+				}
+				float lx = -mod.center()[0] * invU * scale;
+				float ly = (mod.center()[2] * invU - turretPivotZ) * scale;
+				float lhw;
+				float lhh;
+				if (mod.kind() == ModuleKind.AMMO_RACK) {
+					lhw = Math.clamp(turretHw - 2.2f, 3.0f, 7.0f);
+					lhh = Math.clamp(Math.abs(mod.halfExtents()[2]) * invU * scale * 0.65f, 2.2f, 4.2f);
+				} else if (mod.kind() == ModuleKind.TURRET_RING) {
+					lhw = Math.clamp(turretHw * 0.42f, 2.5f, 4.0f);
+					lhh = 2.0f;
+				} else if (mod.kind() == ModuleKind.BREECH) {
+					lhw = 2.0f;
+					lhh = 3.2f;
+				} else {
+					// Crew pips (gunner, commander, loader)
+					lhw = 2.0f;
+					lhh = 2.0f;
+				}
+				float maxLhw = Math.max(1.5f, turretHw - 1.5f);
+				float maxLhh = Math.max(1.5f, (turretFront + turretRear) * 0.5f - 1.5f);
+				lhw = Math.min(lhw, maxLhw);
+				lhh = Math.min(lhh, maxLhh);
+				lx = Math.clamp(lx, -turretHw + 1.5f + lhw, turretHw - 1.5f - lhw);
+				ly = Math.clamp(ly, -turretFront + 1.5f + lhh, turretRear - 1.5f - lhh);
+
+				int fill = moduleFillColor(tier, mod.kind().isCrew());
+				int edge = moduleOutlineColor(tier);
+				int rx0 = Math.round(lx - lhw);
+				int ry0 = Math.round(ly - lhh);
+				int rx1 = Math.max(rx0 + 3, Math.round(lx + lhw));
+				int ry1 = Math.max(ry0 + 3, Math.round(ly + lhh));
+				turretLayerRects.add(new DiagramRect(rx0, ry0, rx1, ry1, fill, edge, tier != HealthTier.UNDAMAGED));
+				moduleQuads.add(rotatedQuad(
+					turretPivotX, turretPivotY, cosRot, sinRot,
+					rx0, ry0, rx1, ry1, 3.5f, fill, edge, mod.id(), true
+				));
+			}
+		}
 
 		return new ProjectedHologram(
 			safeW,
@@ -330,12 +448,19 @@ public final class VehicleHologramRenderer {
 			List.copyOf(turretQuads),
 			List.copyOf(barrelQuads),
 			leftTrackTier,
-			rightTrackTier
+			rightTrackTier,
+			turretPivotX,
+			turretPivotY,
+			turretYawRad,
+			turretDetached,
+			List.copyOf(hullLayerRects),
+			List.copyOf(turretLayerRects)
 		);
 	}
 
 	/**
-	 * Renders a frameless 3D-projected tank hologram into {@link GuiGraphicsExtractor} at {@code (x0, y0)}.
+	 * Renders the ultra-fast top-down cutaway tank status diagram in &lt; 40 GPU draw calls
+	 * (zero software scanlines, zero Bresenham loops).
 	 */
 	public static void render(GuiGraphicsExtractor gfx, ProjectedHologram hologram, int x0, int y0) {
 		if (hologram == null) {
@@ -344,311 +469,66 @@ public final class VehicleHologramRenderer {
 		int w = hologram.width();
 		int h = hologram.height();
 
-		// Subtle frameless radial shadow footprint so the 3D hologram stays legible over bright terrain.
-		drawSoftBackdrop(gfx, x0, y0, w, h);
+		// Clean translucent chamfered backing pad (3 GPU quads, zero boxy frame).
+		gfx.fill(x0 + 6, y0 + 2, x0 + w - 6, y0 + h - 2, BACKDROP_OUTER_ARGB);
+		gfx.fill(x0 + 2, y0 + 6, x0 + w - 2, y0 + h - 6, BACKDROP_OUTER_ARGB);
+		gfx.fill(x0 + 6, y0 + 6, x0 + w - 6, y0 + h - 6, BACKDROP_INNER_ARGB);
 
-		drawQuads(gfx, hologram.trackQuads(), x0, y0, w, h);
-		drawQuads(gfx, hologram.hullQuads(), x0, y0, w, h);
-
-		// Draw hull modules inside the ghost hull first, then turret ghost, then turret modules & barrel on top.
-		for (ProjectedQuad q : hologram.moduleQuads()) {
-			if (!q.turretMounted()) {
-				rasterizeQuad(gfx, q, x0, y0, w, h);
+		// Axis-aligned hull cutaway, left/right tracks, and internal hull modules.
+		for (DiagramRect r : hologram.hullLayerRects()) {
+			if ((r.fillArgb() >>> 24) > 0) {
+				gfx.fill(x0 + r.x0(), y0 + r.y0(), x0 + r.x1(), y0 + r.y1(), r.fillArgb());
 			}
-		}
-		drawQuads(gfx, hologram.turretQuads(), x0, y0, w, h);
-		for (ProjectedQuad q : hologram.moduleQuads()) {
-			if (q.turretMounted()) {
-				rasterizeQuad(gfx, q, x0, y0, w, h);
-			}
-		}
-		drawQuads(gfx, hologram.barrelQuads(), x0, y0, w, h);
-	}
-
-	private static FitTransform computeFixedFit(VehicleSpec spec, float invU, int width, int height) {
-		float[] halfU = spec.mobility().hullHalfExtentsU();
-		float hx = Math.max(1.2f, Math.abs(halfU[0]) * invU);
-		float hy = Math.max(0.5f, Math.abs(halfU[1]) * invU);
-		float hz = Math.max(2.0f, Math.abs(halfU[2]) * invU);
-
-		// Fixed symmetric envelope including full 360-deg turret/barrel sweep so hologram never clips its backdrop.
-		float barrelReach = hz + 1.2f;
-		for (WeaponDef w : spec.weapons()) {
-			if (w.role() == WeaponRole.MAIN_CANNON) {
-				float mz = Math.abs(w.muzzlePos()[2]) * invU;
-				barrelReach = Math.max(barrelReach, mz);
-				break;
+			if (r.drawOutline() && (r.edgeArgb() >>> 24) > 0) {
+				gfx.outline(x0 + r.x0(), y0 + r.y0(), Math.max(1, r.x1() - r.x0()), Math.max(1, r.y1() - r.y0()), r.edgeArgb());
 			}
 		}
 
-		float maxR = Math.max(hx + 0.5f, barrelReach);
-		float minVx = Float.POSITIVE_INFINITY, maxVx = Float.NEGATIVE_INFINITY;
-		float minVy = Float.POSITIVE_INFINITY, maxVy = Float.NEGATIVE_INFINITY;
-		Vector3f tmp = new Vector3f();
-		float[][] envelope = {
-			{-maxR, 0.0f, -barrelReach},
-			{ maxR, 0.0f, -barrelReach},
-			{-maxR, 0.0f,  barrelReach * 0.82f},
-			{ maxR, 0.0f,  barrelReach * 0.82f},
-			{-hx,   hy * 2.0f + 1.1f, -hz},
-			{ hx,   hy * 2.0f + 1.1f,  hz}
-		};
-		for (float[] p : envelope) {
-			VIEW_ROT.transform(tmp.set(p[0], p[1], p[2]));
-			float persp = CAMERA_DIST_M / Math.max(CAMERA_DIST_M - tmp.z, 3.0f);
-			float px = tmp.x * persp;
-			float py = tmp.y * persp;
-			minVx = Math.min(minVx, px);
-			maxVx = Math.max(maxVx, px);
-			minVy = Math.min(minVy, py);
-			maxVy = Math.max(maxVy, py);
-		}
-		float spanX = Math.max(maxVx - minVx, 1.0f);
-		float spanY = Math.max(maxVy - minVy, 1.0f);
-		float pad = 8.0f;
-		float scale = Math.min((width - 2.0f * pad) / spanX, (height - 2.0f * pad) / spanY) * 0.94f;
-		return new FitTransform(0.5f * (minVx + maxVx), 0.5f * (minVy + maxVy), scale, width, height);
-	}
-
-	private static void emitTrackBox(
-		TrackSideDef side,
-		Map<String, Matrix4f> hullBones,
-		FitTransform fit,
-		HealthTier tier,
-		String groupId,
-		List<ProjectedQuad> out
-	) {
-		Matrix4f bone = hullBones.get(side.rootBone());
-		if (bone == null) {
-			bone = hullBones.get("hull_body");
-		}
-		if (bone == null) {
-			return;
-		}
-		float minX = Float.POSITIVE_INFINITY, maxX = Float.NEGATIVE_INFINITY;
-		float minY = Float.POSITIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
-		float minZ = Float.POSITIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
-		List<float[]> pts = new ArrayList<>(side.roadwheelCenters().size() + 2);
-		pts.add(side.idlerCenter());
-		pts.add(side.sprocketCenter());
-		pts.addAll(side.roadwheelCenters());
-		for (float[] p : pts) {
-			minX = Math.min(minX, p[0]);
-			maxX = Math.max(maxX, p[0]);
-			minY = Math.min(minY, p[1]);
-			maxY = Math.max(maxY, p[1]);
-			minZ = Math.min(minZ, p[2]);
-			maxZ = Math.max(maxZ, p[2]);
-		}
-		if (!Float.isFinite(minX)) {
-			return;
-		}
-		float halfW = Math.max(2.5f, side.link().size()[0] * 0.5f);
-		float rad = Math.max(3.0f, side.roadwheelRadius());
-		float[] center = {0.5f * (minX + maxX), 0.5f * (minY + maxY), 0.5f * (minZ + maxZ)};
-		float[] half = {0.5f * (maxX - minX) + halfW, 0.5f * (maxY - minY) + rad * 0.85f, 0.5f * (maxZ - minZ) + rad};
-		emitOrientedBox(
-			bone, center, half, new float[3], fit,
-			trackFillColor(tier), trackOutlineColor(tier), groupId, false, out
-		);
-	}
-
-	private static void emitHullCoreBox(VehicleSpec spec, float invU, FitTransform fit, List<ProjectedQuad> out) {
-		float[] halfU = spec.mobility().hullHalfExtentsU();
-		float hx = Math.max(0.6f, Math.abs(halfU[0]) * invU * 0.62f);
-		float hy = Math.max(0.35f, Math.abs(halfU[1]) * invU * 0.72f);
-		float hz = Math.max(1.2f, Math.abs(halfU[2]) * invU * 0.92f);
-		emitHullMeterBox(
-			new Vector3f(0.0f, hy + 0.45f, 0.1f),
-			new Vector3f(hx, hy, hz),
-			fit,
-			HULL_FILL_ARGB,
-			HULL_EDGE_ARGB,
-			"hull_core",
-			false,
-			out
-		);
-	}
-
-	private static void emitCannonBarrel(
-		VehicleSpec spec,
-		GeoModel geo,
-		Map<String, Matrix4f> hullBones,
-		FitTransform fit,
-		List<ProjectedQuad> out
-	) {
-		for (WeaponDef w : spec.weapons()) {
-			if (w.role() != WeaponRole.MAIN_CANNON) {
-				continue;
-			}
-			Matrix4f boneMat = hullBones.get(w.parentBone());
-			if (boneMat == null) {
-				return;
-			}
-			float[] center;
-			float[] half;
-			GeoBone barrelGeo = geo.findBone(w.parentBone()).orElse(null);
-			if (barrelGeo != null && !barrelGeo.quads().isEmpty()) {
-				float minX = Float.POSITIVE_INFINITY, maxX = Float.NEGATIVE_INFINITY;
-				float minY = Float.POSITIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
-				float minZ = Float.POSITIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
-				for (BakedQuad q : barrelGeo.quads()) {
-					for (BakedVertex v : q.vertices()) {
-						minX = Math.min(minX, v.x());
-						maxX = Math.max(maxX, v.x());
-						minY = Math.min(minY, v.y());
-						maxY = Math.max(maxY, v.y());
-						minZ = Math.min(minZ, v.z());
-						maxZ = Math.max(maxZ, v.z());
-					}
+		// Live-rotating turret silhouette, barrel, and internal turret modules in a single GPU rotation transform.
+		if (!hologram.turretDetached() && !hologram.turretLayerRects().isEmpty()) {
+			gfx.pose().pushMatrix();
+			gfx.pose().translate(x0 + hologram.turretPivotX(), y0 + hologram.turretPivotY());
+			gfx.pose().rotate(-hologram.turretYawRad());
+			for (DiagramRect r : hologram.turretLayerRects()) {
+				if ((r.fillArgb() >>> 24) > 0) {
+					gfx.fill(r.x0(), r.y0(), r.x1(), r.y1(), r.fillArgb());
 				}
-				center = new float[] {0.5f * (minX + maxX), 0.5f * (minY + maxY), 0.5f * (minZ + maxZ)};
-				half = new float[] {
-					Math.max(1.8f, 0.5f * (maxX - minX) * 0.75f),
-					Math.max(1.8f, 0.5f * (maxY - minY) * 0.75f),
-					Math.max(4.0f, 0.5f * (maxZ - minZ))
-				};
-			} else {
-				float[] mp = w.muzzlePos();
-				float startZ = mp[2] + 55.0f;
-				center = new float[] {mp[0], mp[1], 0.5f * (mp[2] + startZ)};
-				half = new float[] {2.0f, 2.0f, Math.max(4.0f, Math.abs(startZ - mp[2]) * 0.5f)};
-			}
-			emitOrientedBox(
-				boneMat, center, half, new float[3], fit,
-				BARREL_FILL_ARGB, BARREL_EDGE_ARGB, "main_barrel", true, out
-			);
-			return;
-		}
-	}
-
-	private static void emitOrientedBox(
-		Matrix4f boneMat,
-		float[] center,
-		float[] half,
-		float[] rotDeg,
-		FitTransform fit,
-		int fillArgb,
-		int edgeArgb,
-		String groupId,
-		boolean turretMounted,
-		List<ProjectedQuad> out
-	) {
-		Quaternionf localRot = null;
-		if (rotDeg != null && (rotDeg[0] != 0.0f || rotDeg[1] != 0.0f || rotDeg[2] != 0.0f)) {
-			localRot = new Quaternionf().rotationZYX(
-				(float) Math.toRadians(rotDeg[2]),
-				(float) Math.toRadians(rotDeg[1]),
-				(float) Math.toRadians(rotDeg[0])
-			);
-		}
-
-		Vector3f[] hullCorners = new Vector3f[8];
-		int idx = 0;
-		for (int sz = -1; sz <= 1; sz += 2) {
-			for (int sy = -1; sy <= 1; sy += 2) {
-				for (int sx = -1; sx <= 1; sx += 2) {
-					Vector3f p = new Vector3f(sx * half[0], sy * half[1], sz * half[2]);
-					if (localRot != null) {
-						localRot.transform(p);
-					}
-					p.add(center[0], center[1], center[2]);
-					boneMat.transformPosition(p);
-					hullCorners[idx++] = p;
+				if (r.drawOutline() && (r.edgeArgb() >>> 24) > 0) {
+					gfx.outline(r.x0(), r.y0(), Math.max(1, r.x1() - r.x0()), Math.max(1, r.y1() - r.y0()), r.edgeArgb());
 				}
 			}
+			gfx.pose().popMatrix();
 		}
-		emitVisibleFaces(hullCorners, fit, fillArgb, edgeArgb, groupId, turretMounted, out);
 	}
 
-	private static void emitHullMeterBox(
-		Vector3f center,
-		Vector3f half,
-		FitTransform fit,
-		int fillArgb,
-		int edgeArgb,
-		String groupId,
-		boolean turretMounted,
-		List<ProjectedQuad> out
-	) {
-		Vector3f[] hullCorners = new Vector3f[8];
-		int idx = 0;
-		for (int sz = -1; sz <= 1; sz += 2) {
-			for (int sy = -1; sy <= 1; sy += 2) {
-				for (int sx = -1; sx <= 1; sx += 2) {
-					hullCorners[idx++] = new Vector3f(
-						center.x + sx * half.x,
-						center.y + sy * half.y,
-						center.z + sz * half.z
-					);
-				}
-			}
-		}
-		emitVisibleFaces(hullCorners, fit, fillArgb, edgeArgb, groupId, turretMounted, out);
+	private static float resolveTurretPivotZ(VehicleSpec spec, GeoModel geo, float invU) {
+		return geo.findBone(spec.turret().yawBone())
+			.map(b -> b.pivot()[2] * invU)
+			.orElse(-0.18f);
 	}
 
-	private static void emitVisibleFaces(
-		Vector3f[] hullCorners,
-		FitTransform fit,
-		int fillArgb,
-		int edgeArgb,
-		String groupId,
-		boolean turretMounted,
-		List<ProjectedQuad> out
+	private static ProjectedQuad axisQuad(
+		float x0, float y0, float x1, float y1,
+		float depth, int fillArgb, int edgeArgb, String groupId, boolean turretMounted
 	) {
-		Vector3f[] viewPts = new Vector3f[8];
-		float[][] screenPts = new float[8][];
-		Vector3f boxCenter = new Vector3f();
-		for (int i = 0; i < 8; i++) {
-			viewPts[i] = new Vector3f();
-			screenPts[i] = fit.project(hullCorners[i], viewPts[i]);
-			boxCenter.add(viewPts[i]);
-		}
-		boxCenter.mul(0.125f);
+		return new ProjectedQuad(x0, y0, x1, y0, x1, y1, x0, y1, depth, fillArgb, edgeArgb, groupId, turretMounted);
+	}
 
-		Vector3f e1 = new Vector3f();
-		Vector3f e2 = new Vector3f();
-		Vector3f normal = new Vector3f();
-		Vector3f faceCenter = new Vector3f();
-		Vector3f toFace = new Vector3f();
-
-		for (int[] f : BOX_FACES) {
-			Vector3f v0 = viewPts[f[0]];
-			Vector3f v1 = viewPts[f[1]];
-			Vector3f v2 = viewPts[f[2]];
-			Vector3f v3 = viewPts[f[3]];
-
-			v1.sub(v0, e1);
-			v2.sub(v0, e2);
-			e1.cross(e2, normal);
-			float lenSq = normal.lengthSquared();
-			if (lenSq < 1e-10f) {
-				continue;
-			}
-			normal.mul((float) (1.0 / Math.sqrt(lenSq)));
-
-			faceCenter.set(v0).add(v1).add(v2).add(v3).mul(0.25f);
-			faceCenter.sub(boxCenter, toFace);
-			// Ensure outward normal regardless of X-mirror handedness inversion.
-			if (normal.dot(toFace) < 0.0f) {
-				normal.negate();
-			}
-			if (normal.z <= 0.02f) {
-				continue;
-			}
-
-			float shade = 0.62f + 0.38f * Math.max(0.0f, normal.dot(LIGHT_DIR));
-			int shadedFill = shadeArgb(fillArgb, shade);
-			int shadedEdge = shadeArgb(edgeArgb, 0.80f + 0.20f * shade);
-			float[] s0 = screenPts[f[0]];
-			float[] s1 = screenPts[f[1]];
-			float[] s2 = screenPts[f[2]];
-			float[] s3 = screenPts[f[3]];
-			out.add(new ProjectedQuad(
-				s0[0], s0[1], s1[0], s1[1], s2[0], s2[1], s3[0], s3[1],
-				faceCenter.z, shadedFill, shadedEdge, groupId, turretMounted
-			));
-		}
+	private static ProjectedQuad rotatedQuad(
+		float px, float py,
+		float cos, float sin,
+		float lx0, float ly0, float lx1, float ly1,
+		float depth, int fillArgb, int edgeArgb, String groupId, boolean turretMounted
+	) {
+		float x0 = px + lx0 * cos - ly0 * sin;
+		float y0 = py + lx0 * sin + ly0 * cos;
+		float x1 = px + lx1 * cos - ly0 * sin;
+		float y1 = py + lx1 * sin + ly0 * cos;
+		float x2 = px + lx1 * cos - ly1 * sin;
+		float y2 = py + lx1 * sin + ly1 * cos;
+		float x3 = px + lx0 * cos - ly1 * sin;
+		float y3 = py + lx0 * sin + ly1 * cos;
+		return new ProjectedQuad(x0, y0, x1, y1, x2, y2, x3, y3, depth, fillArgb, edgeArgb, groupId, turretMounted);
 	}
 
 	private static HealthTier resolveModuleTier(
@@ -707,120 +587,5 @@ public final class VehicleHologramRenderer {
 			cur = parent == null ? -1 : geo.boneIndex(parent);
 		}
 		return false;
-	}
-
-	private static void drawSoftBackdrop(GuiGraphicsExtractor gfx, int x0, int y0, int w, int h) {
-		// Soft elliptical shadow pad (no heavy border box) for contrast against bright snow/sand.
-		float cx = w * 0.5f;
-		float cy = h * 0.53f;
-		float rx = w * 0.44f;
-		float ry = h * 0.42f;
-		int step = 2;
-		for (int dy = (int) -ry; dy <= (int) ry; dy += step) {
-			float ny = dy / ry;
-			float rem = 1.0f - ny * ny;
-			if (rem <= 0.0f) {
-				continue;
-			}
-			float span = rx * (float) Math.sqrt(rem);
-			int lx = x0 + Math.clamp(Math.round(cx - span), 0, w);
-			int rxPx = x0 + Math.clamp(Math.round(cx + span), 0, w);
-			int ly = y0 + Math.clamp(Math.round(cy + dy), 0, h);
-			int ly1 = y0 + Math.clamp(Math.round(cy + dy + step), 0, h);
-			if (rxPx > lx && ly1 > ly) {
-				gfx.fill(lx, ly, rxPx, ly1, 0x26060A0E);
-			}
-		}
-	}
-
-	private static void drawQuads(GuiGraphicsExtractor gfx, List<ProjectedQuad> quads, int x0, int y0, int w, int h) {
-		for (ProjectedQuad q : quads) {
-			rasterizeQuad(gfx, q, x0, y0, w, h);
-		}
-	}
-
-	private static void rasterizeQuad(GuiGraphicsExtractor gfx, ProjectedQuad q, int x0, int y0, int w, int h) {
-		float[] xs = {q.x0(), q.x1(), q.x2(), q.x3()};
-		float[] ys = {q.y0(), q.y1(), q.y2(), q.y3()};
-
-		float minYf = Math.min(Math.min(ys[0], ys[1]), Math.min(ys[2], ys[3]));
-		float maxYf = Math.max(Math.max(ys[0], ys[1]), Math.max(ys[2], ys[3]));
-		int yStart = Math.clamp((int) Math.floor(minYf), 0, h - 1);
-		int yEnd = Math.clamp((int) Math.ceil(maxYf), 0, h - 1);
-
-		if ((q.fillArgb() >>> 24) > 0) {
-			for (int y = yStart; y <= yEnd; y++) {
-				float scanY = y + 0.5f;
-				float minX = Float.POSITIVE_INFINITY;
-				float maxX = Float.NEGATIVE_INFINITY;
-				for (int i = 0; i < 4; i++) {
-					int j = (i + 1) & 3;
-					float ay = ys[i];
-					float by = ys[j];
-					if ((ay <= scanY && by > scanY) || (by <= scanY && ay > scanY)) {
-						float t = (scanY - ay) / (by - ay);
-						float ix = xs[i] + t * (xs[j] - xs[i]);
-						minX = Math.min(minX, ix);
-						maxX = Math.max(maxX, ix);
-					}
-				}
-				if (minX <= maxX) {
-					int lx = Math.clamp(Math.round(minX), 0, w - 1);
-					int rx = Math.clamp(Math.round(maxX), 0, w - 1);
-					if (rx >= lx) {
-						gfx.fill(x0 + lx, y0 + y, x0 + rx + 1, y0 + y + 1, q.fillArgb());
-					}
-				}
-			}
-		}
-
-		if ((q.edgeArgb() >>> 24) > 0) {
-			for (int i = 0; i < 4; i++) {
-				int j = (i + 1) & 3;
-				drawClippedLine(gfx, x0, y0, w, h, xs[i], ys[i], xs[j], ys[j], q.edgeArgb());
-			}
-		}
-	}
-
-	private static void drawClippedLine(
-		GuiGraphicsExtractor gfx,
-		int x0, int y0, int w, int h,
-		float fx0, float fy0, float fx1, float fy1,
-		int argb
-	) {
-		int ax = Math.clamp(Math.round(fx0), 0, w - 1);
-		int ay = Math.clamp(Math.round(fy0), 0, h - 1);
-		int bx = Math.clamp(Math.round(fx1), 0, w - 1);
-		int by = Math.clamp(Math.round(fy1), 0, h - 1);
-
-		int dx = Math.abs(bx - ax);
-		int dy = Math.abs(by - ay);
-		int sx = ax < bx ? 1 : -1;
-		int sy = ay < by ? 1 : -1;
-		int err = dx - dy;
-
-		while (true) {
-			gfx.fill(x0 + ax, y0 + ay, x0 + ax + 1, y0 + ay + 1, argb);
-			if (ax == bx && ay == by) {
-				break;
-			}
-			int e2 = 2 * err;
-			if (e2 > -dy) {
-				err -= dy;
-				ax += sx;
-			}
-			if (e2 < dx) {
-				err += dx;
-				ay += sy;
-			}
-		}
-	}
-
-	private static int shadeArgb(int argb, float factor) {
-		int a = (argb >>> 24) & 0xFF;
-		int r = Math.clamp(Math.round(((argb >>> 16) & 0xFF) * factor), 0, 255);
-		int g = Math.clamp(Math.round(((argb >>> 8) & 0xFF) * factor), 0, 255);
-		int b = Math.clamp(Math.round((argb & 0xFF) * factor), 0, 255);
-		return (a << 24) | (r << 16) | (g << 8) | b;
 	}
 }

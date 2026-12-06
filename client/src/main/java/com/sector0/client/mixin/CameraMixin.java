@@ -42,7 +42,6 @@ public abstract class CameraMixin {
 	private static final float DOWNED_EYE_HEIGHT_M = 0.55f;
 	private static final float PIVOT_DAMPING_HZ = 16.0f;
 	private static final float MIN_CLEAR_ORBIT_ZOOM_M = 4.6f;
-	private static final float BORESIGHT_CLAMP_DEG = 4.0f;
 	private static final float CAMERA_OBB_MARGIN_M = 0.28f;
 	private static final double CAMERA_POST_CLEAR_BOX_M = 0.22;
 
@@ -117,6 +116,9 @@ public abstract class CameraMixin {
 	@Unique
 	private String sector0$lastSeatId = "";
 
+	@Unique
+	private boolean sector0$wasInBoresightOptic;
+
 	@Inject(method = "tick()V", at = @At("TAIL"))
 	private void sector0$applyDownedCrawlEyeHeight(CallbackInfo ci) {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
@@ -143,11 +145,15 @@ public abstract class CameraMixin {
 			sector0$hasSmoothPivot = false;
 			sector0$lastVehicleId = Integer.MIN_VALUE;
 			sector0$lastSeatId = "";
+			sector0$wasInBoresightOptic = false;
+			Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
 			return;
 		}
 		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
 		if (vehicle == null || vehicle.isKnockedOut()) {
 			sector0$hasSmoothPivot = false;
+			sector0$wasInBoresightOptic = false;
+			Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
 			return;
 		}
 		final VehicleAssets va;
@@ -194,17 +200,54 @@ public abstract class CameraMixin {
 			float camYaw = viewYaw;
 			float camPitch = Math.clamp(viewPitch, -89.0f, 89.0f);
 			if (optic != null && (opticRole == FirstPersonOpticRole.GUNNER || opticRole == FirstPersonOpticRole.RCWS)) {
-				// Lock 1st-person gun sight to stabilized weapon boresight (+/-4 deg lead) so whipping the mouse never clips inside turret cheeks.
+				// Lock 1st-person gun sight to the stabilized boresight axis and clamp player aim lead
+				// directly to +/-18 deg yaw / +/-12 deg pitch so mouse movement can never wind past +/-180 deg.
 				float[] boreDir = interp.toWorldDirection(optic.parentBone(), new float[] {0.0f, 0.0f, -1.0f});
 				float boreYaw = (float) Math.toDegrees(Math.atan2(-boreDir[0], boreDir[2]));
 				float borePitch = (float) Math.toDegrees(-Math.asin(Math.clamp(boreDir[1], -1.0f, 1.0f)));
-				float dYaw = Math.clamp(InterpolationMath.wrapDegrees(viewYaw - boreYaw), -BORESIGHT_CLAMP_DEG, BORESIGHT_CLAMP_DEG);
-				float dPitch = Math.clamp(viewPitch - borePitch, -BORESIGHT_CLAMP_DEG, BORESIGHT_CLAMP_DEG);
-				camYaw = boreYaw + dYaw;
-				camPitch = Math.clamp(borePitch + dPitch, -89.0f, 89.0f);
-			} else if (optic != null && opticRole == FirstPersonOpticRole.COMMANDER) {
-				// Commander CITV is an independent 360-deg roof sight: -15 deg depression (+15 xRot) to +60 deg elevation (-60 xRot).
-				camPitch = Math.clamp(viewPitch, -60.0f, 15.0f);
+
+				boolean enteringBoresight = !sector0$wasInBoresightOptic || seatChanged;
+				sector0$wasInBoresightOptic = true;
+
+				float rawYaw = this.entity.getYRot();
+				float rawPitch = this.entity.getXRot();
+				float leadYaw = InterpolationMath.wrapDegrees(rawYaw - boreYaw);
+				float leadPitch = rawPitch - borePitch;
+				if (enteringBoresight && (Math.abs(leadYaw) > OpticsState.MAX_GUNNER_LEAD_YAW_DEG
+					|| Math.abs(leadPitch) > OpticsState.MAX_GUNNER_LEAD_PITCH_DEG)) {
+					float snappedPitch = Math.clamp(borePitch, -89.0f, 89.0f);
+					this.entity.setYRot(boreYaw);
+					this.entity.yRotO = boreYaw;
+					this.entity.setXRot(snappedPitch);
+					this.entity.xRotO = snappedPitch;
+					leadYaw = 0.0f;
+					leadPitch = 0.0f;
+				}
+
+				float clampedLeadYaw = Math.clamp(leadYaw, -OpticsState.MAX_GUNNER_LEAD_YAW_DEG, OpticsState.MAX_GUNNER_LEAD_YAW_DEG);
+				float clampedLeadPitch = Math.clamp(leadPitch, -OpticsState.MAX_GUNNER_LEAD_PITCH_DEG, OpticsState.MAX_GUNNER_LEAD_PITCH_DEG);
+				if (Math.abs(leadYaw - clampedLeadYaw) > 1e-3f) {
+					float snappedYaw = boreYaw + clampedLeadYaw;
+					this.entity.setYRot(snappedYaw);
+					this.entity.yRotO = snappedYaw;
+				}
+				float clampedPitchWorld = Math.clamp(borePitch + clampedLeadPitch, -89.0f, 89.0f);
+				if (Math.abs(this.entity.getXRot() - clampedPitchWorld) > 1e-3f) {
+					this.entity.setXRot(clampedPitchWorld);
+					this.entity.xRotO = clampedPitchWorld;
+					clampedLeadPitch = clampedPitchWorld - borePitch;
+				}
+				optics.setGunnerLeadDeg(clampedLeadYaw, clampedLeadPitch);
+
+				camYaw = boreYaw;
+				camPitch = Math.clamp(borePitch, -89.0f, 89.0f);
+			} else {
+				sector0$wasInBoresightOptic = false;
+				optics.setGunnerLeadDeg(0.0f, 0.0f);
+				if (optic != null && opticRole == FirstPersonOpticRole.COMMANDER) {
+					// Commander CITV is an independent 360-deg roof sight: -15 deg depression (+15 xRot) to +60 deg elevation (-60 xRot).
+					camPitch = Math.clamp(viewPitch, -60.0f, 15.0f);
+				}
 			}
 
 			sector0$applyRotationWithRoll(camYaw + shake.yawDeg(), Math.clamp(camPitch + shake.pitchDeg(), -89.5f, 89.5f), shake.rollDeg());
@@ -212,6 +255,8 @@ public abstract class CameraMixin {
 			this.detached = false;
 			return;
 		}
+		sector0$wasInBoresightOptic = false;
+		optics.setGunnerLeadDeg(0.0f, 0.0f);
 
 		// 3rd-person orbit: raised pivot cleanly above turret/RCWS with smooth ~16 Hz exponential damping.
 		double[] targetPivot = interp.toWorldPoint(

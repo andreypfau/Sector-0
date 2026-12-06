@@ -368,6 +368,135 @@ struct ModuleRayHit {
     t_exit: f32,
 }
 
+/// Lightweight result returned by [`resolve_fragment_vehicle_hit`] for ballistic shrapnel fragments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FragmentVehicleHit {
+    pub t_enter: f32,
+    pub entry_world: DVec3,
+    pub normal_world: Vec3,
+    pub kind: ImpactKind,
+}
+
+/// Resolves a lightweight ballistic shrapnel fragment against a vehicle's tracks and armor plates.
+/// Never triggers X-ray popups, ammo rack detonations, or crew kills behind armor; deals only
+/// light chip damage (`4..12 HP`) to exposed tracks or thin non-ammo exterior modules behind `< 30 mm` armor.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_fragment_vehicle_hit(
+    spec: &VehicleSpec,
+    damage: &mut VehicleDamageState,
+    bones: &BoneWorldTransforms,
+    ray_origin: DVec3,
+    ray_dir: DVec3,
+    max_dist: f32,
+    rng_seed: u64,
+) -> Option<FragmentVehicleHit> {
+    if !ray_origin.is_finite()
+        || !ray_dir.is_finite()
+        || ray_dir.length_squared() <= 1e-12
+        || !max_dist.is_finite()
+        || max_dist <= 0.0
+    {
+        return None;
+    }
+
+    let dir_d = ray_dir.normalize();
+    let dir_f = dir_d.as_vec3();
+    let origin_rel = (ray_origin - bones.chassis_pos()).as_vec3();
+
+    // Check exposed exterior track modules first.
+    let mut best_track: Option<(usize, f32, Vec3)> = None;
+    for (idx, module) in spec.modules.iter().enumerate() {
+        if !is_track_module(&module.id) {
+            continue;
+        }
+        let Some(bone_rel) = bones.relative_bone(&module.parent_bone) else {
+            continue;
+        };
+        if let Some(obb) = trace_obb(
+            bone_rel,
+            module.center,
+            module.half_extents,
+            module.local_rotation_quat(),
+            origin_rel,
+            dir_f,
+            -0.02,
+        ) && obb.t_enter <= max_dist
+            && best_track.is_none_or(|(_, bt, _)| obb.t_enter < bt)
+        {
+            best_track = Some((idx, obb.t_enter, obb.normal_world));
+        }
+    }
+
+    let plate_hits = trace_armor_layers(spec, bones, ray_origin, dir_d);
+    let first_plate = plate_hits.first().filter(|h| h.t_enter <= max_dist);
+
+    let mut rng = rng_seed ^ 0x517C_C1B7_2722_0A95;
+    let chip_dmg = 4.0 + next_unit_f32(&mut rng) * 8.0;
+
+    let t_track = best_track.map_or(f32::INFINITY, |(_, t, _)| t);
+    let t_plate = first_plate.map_or(f32::INFINITY, |h| h.t_enter);
+    if !t_track.is_finite() && !t_plate.is_finite() {
+        return None;
+    }
+
+    if t_track <= t_plate
+        && let Some((mod_idx, t_enter, normal_world)) = best_track
+    {
+        if let Some(m) = damage.modules.get_mut(mod_idx)
+            && !m.destroyed
+            && m.hp > 0.0
+        {
+            m.hp = (m.hp - chip_dmg).max(0.0);
+            if m.hp <= 0.0 {
+                m.destroyed = true;
+            }
+        }
+        return Some(FragmentVehicleHit {
+            t_enter,
+            entry_world: ray_origin + dir_d * f64::from(t_enter),
+            normal_world,
+            kind: ImpactKind::NonPenetration,
+        });
+    }
+
+    let hit = first_plate?;
+    if let Some(plate) = spec.armor_plates.get(hit.plate_index)
+        && plate.thickness_mm < 30.0
+    {
+        let sub_origin = ray_origin + dir_d * f64::from(hit.t_exit);
+        let mods = trace_modules_along_ray(spec, bones, sub_origin, dir_f, 0.8);
+        for mh in mods {
+            if let Some(m) = damage.modules.get_mut(mh.module_index)
+                && !m.destroyed
+                && m.hp > 0.0
+                && (is_track_module(&m.id)
+                    || matches!(
+                        m.kind,
+                        ModuleKind::Engine | ModuleKind::Transmission | ModuleKind::TurretDrive
+                    ))
+            {
+                m.hp = (m.hp - chip_dmg).max(0.0);
+                if m.hp <= 0.0 {
+                    m.destroyed = true;
+                }
+                break;
+            }
+        }
+    }
+
+    let kind = if hit.incidence_deg > 55.0 {
+        ImpactKind::Ricochet
+    } else {
+        ImpactKind::NonPenetration
+    };
+    Some(FragmentVehicleHit {
+        t_enter: hit.t_enter,
+        entry_world: hit.entry_world,
+        normal_world: hit.normal_world,
+        kind,
+    })
+}
+
 /// Resolves a projectile impact against a vehicle's animated bone OBB armor, internal modules/crew,
 /// ERA depletion, spalling cone, blowout panels vs. turret toss, and compact X-ray telemetry.
 #[allow(clippy::too_many_arguments)]
@@ -1001,7 +1130,8 @@ fn apply_module_damage(
 
     match kind {
         ModuleKind::AmmoRack => {
-            if destroyed_now || (is_core && shell.caliber_mm >= 20.0) {
+            let critical_core = is_core && shell.caliber_mm >= 20.0 && hp_ratio <= 0.15;
+            if destroyed_now || critical_core {
                 if blowout_panel {
                     if damage.bustle_ammo_count > 0 {
                         damage.bustle_ammo_count = 0;
@@ -1189,7 +1319,7 @@ fn spall_damage_for_shell(shell: &ShellDef) -> f32 {
     if shell.caliber_mm < 20.0 {
         4.0 + shell.caliber_mm * 0.3
     } else {
-        18.0 + shell.caliber_mm * 0.18 + shell.explosive_mass_kg.max(0.0) * 8.0
+        (18.0 + shell.caliber_mm * 0.18 + shell.explosive_mass_kg.max(0.0) * 8.0) * 0.65
     }
 }
 

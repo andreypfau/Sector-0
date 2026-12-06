@@ -21,6 +21,7 @@ public final class DecalTextureAtlas {
 	public static final int TILE_PX = 16;
 	public static final int ATLAS_PX = 32;
 	public static final int SMOKE_PUFF_PX = 64;
+	public static final int TRACK_TREAD_PX = 32;
 
 	private final Identifier atlasTextureId = Identifier.fromNamespaceAndPath(
 		Sector0ClientMod.MOD_ID,
@@ -34,6 +35,10 @@ public final class DecalTextureAtlas {
 		Sector0ClientMod.MOD_ID,
 		"vfx/smoke_puff"
 	);
+	private final Identifier trackTreadTextureId = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"vfx/track_tread"
+	);
 	private boolean uploaded;
 
 	public Identifier atlasTextureId() {
@@ -46,6 +51,10 @@ public final class DecalTextureAtlas {
 
 	public Identifier smokePuffTextureId() {
 		return smokePuffTextureId;
+	}
+
+	public Identifier trackTreadTextureId() {
+		return trackTreadTextureId;
 	}
 
 	public static float[] uvBounds(DecalKind kind) {
@@ -100,6 +109,20 @@ public final class DecalTextureAtlas {
 			manager.register(
 				smokePuffTextureId,
 				TextureResources.from2dImage(smokePuffTextureId::toString, smoke, linearClamp)
+			);
+		}
+
+		try (NativeImage tread = new NativeImage(Format.RGBA, TRACK_TREAD_PX, TRACK_TREAD_PX, true)) {
+			int[] pixels = generateTrackTreadPixels(TRACK_TREAD_PX);
+			for (int y = 0; y < TRACK_TREAD_PX; y++) {
+				int row = y * TRACK_TREAD_PX;
+				for (int x = 0; x < TRACK_TREAD_PX; x++) {
+					tread.setPixel(x, y, pixels[row + x]);
+				}
+			}
+			manager.register(
+				trackTreadTextureId,
+				TextureResources.from2dImage(trackTreadTextureId::toString, tread, linearClamp)
 			);
 		}
 
@@ -173,6 +196,51 @@ public final class DecalTextureAtlas {
 				int gCol = Math.clamp(Math.round(lit * 252.0f), 0, 255);
 				int bCol = Math.clamp(Math.round(lit * 255.0f), 0, 255);
 				out[y * size + x] = (a << 24) | (rCol << 16) | (gCol << 8) | bCol;
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Generates a terrain-tintable rubber-pad chevron track tread sprite ({@code size x size} ARGB)
+	 * with twin track-pad blocks, subtle chevron grouser relief, and feathered front/back ends
+	 * so arbitrarily oriented diagonal track segments blend into a continuous ribbon.
+	 */
+	static int[] generateTrackTreadPixels(int size) {
+		int[] out = new int[size * size];
+		float inv = 1.0f / size;
+		for (int y = 0; y < size; y++) {
+			float v = (y + 0.5f) * inv;
+			float endFeather = smoothstep(0.0f, 0.16f, v) * (1.0f - smoothstep(0.84f, 1.0f, v));
+			if (endFeather <= 0.005f) {
+				continue;
+			}
+			for (int x = 0; x < size; x++) {
+				float u = (x + 0.5f) * inv;
+				float ax = Math.abs(u * 2.0f - 1.0f);
+				float sideFeather = 1.0f - smoothstep(0.78f, 0.98f, ax);
+				if (sideFeather <= 0.005f) {
+					continue;
+				}
+				// Twin rubber-pad tracks with central guide-horn trough.
+				float centerGroove = smoothstep(0.04f, 0.16f, ax);
+				float padMask = (0.35f + 0.65f * centerGroove) * sideFeather;
+
+				// 4 angled chevron grouser bars per segment.
+				float chevron = v * 4.0f + ax * 0.32f;
+				float frac = chevron - (float) Math.floor(chevron);
+				float grouser = (frac < 0.54f) ? 1.0f : 0.34f;
+				float grain = 0.88f + 0.12f * ((pixelHash(x, y, 277) & 0xFF) / 255.0f);
+
+				float alphaF = endFeather * padMask * (0.28f + 0.62f * grouser) * grain;
+				int a = Math.clamp(Math.round(alphaF * 235.0f), 0, 235);
+				if (a <= 3) {
+					continue;
+				}
+				// Deep pressed grousers are slightly darker than raised soil ridges (multiplied by terrain vertex tint).
+				float shade = (grouser > 0.6f ? 0.82f : 1.0f) * grain;
+				int lum = Math.clamp(Math.round(shade * 255.0f), 140, 255);
+				out[y * size + x] = (a << 24) | (lum << 16) | (lum << 8) | lum;
 			}
 		}
 		return out;

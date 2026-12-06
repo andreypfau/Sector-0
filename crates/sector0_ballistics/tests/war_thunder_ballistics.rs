@@ -770,3 +770,90 @@ fn grazing_outer_era_or_spaced_skirt_does_not_penetrate_or_spall_open_air() {
     );
     assert!(spaced_outcome.xray.module_deltas.is_empty());
 }
+
+#[test]
+fn abrams_side_survivability_blocks_single_heat_and_avoids_one_shot_spall_cookoff() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let heat = spec.find_shell("m830a1").unwrap();
+    let apfsds = spec.find_shell("m829a4").unwrap();
+
+    // 1) Side HEAT shot aimed across mid-hull ERA right above hull_ammo (z = 12 u = 0.75 m, y = 14 u = 0.875 m)
+    //    must be stopped by hull_skirt_era_right_3 rather than leaking through a gap to 1-shot hull_ammo.
+    let mut heat_dmg = VehicleDamageState::new(&spec);
+    let heat_hit = resolve_vehicle_hit(
+        &spec,
+        &mut heat_dmg,
+        &bones,
+        heat,
+        DVec3::new(3.0, 0.875, 0.75),
+        DVec3::new(-1.0, 0.0, 0.0),
+        heat.muzzle_velocity_mps,
+        401,
+    )
+    .expect("side HEAT shot should hit ERA skirt");
+    assert_eq!(heat_hit.kind, ImpactKind::NonPenetration);
+    assert!(!heat_dmg.knocked_out);
+    assert!(!heat_dmg.turret_detached);
+    assert_eq!(heat_dmg.find_module("hull_ammo").unwrap().hp, 185.0);
+
+    // 2) Single penetrating APFSDS side-hull shot into center hull (z = 0.0, missing hull_ammo at z in [0.41, 1.09])
+    //    must damage modules/crew realistically WITHOUT instant 1-shot knockout or turret toss.
+    let mut center_dmg = VehicleDamageState::new(&spec);
+    let center_hit = resolve_vehicle_hit(
+        &spec,
+        &mut center_dmg,
+        &bones,
+        apfsds,
+        DVec3::new(3.0, 1.0, 0.0),
+        DVec3::new(-1.0, 0.0, 0.0),
+        apfsds.muzzle_velocity_mps,
+        402,
+    )
+    .expect("center hull APFSDS shot should hit");
+    assert_eq!(center_hit.kind, ImpactKind::Penetration);
+    assert!(
+        !center_dmg.knocked_out && !center_dmg.turret_detached,
+        "single center-hull APFSDS missing hull_ammo must not 1-shot kill Abrams: crew={}, ammo_hp={}",
+        center_dmg.surviving_crew_count(),
+        center_dmg.find_module("hull_ammo").unwrap().hp
+    );
+
+    // 3) Lightweight ballistic shrapnel fragments chip exposed tracks (4..12 HP) and bounce off heavy armor.
+    let mut frag_dmg = VehicleDamageState::new(&spec);
+    let track_before = frag_dmg.find_module("right_track").unwrap().hp;
+    let track_frag = sector0_ballistics::resolve_fragment_vehicle_hit(
+        &spec,
+        &mut frag_dmg,
+        &bones,
+        DVec3::new(3.0, 0.42, 0.0),
+        DVec3::new(-1.0, 0.0, 0.0),
+        4.0,
+        403,
+    )
+    .expect("shrapnel fragment aimed at exposed lower track should hit");
+    assert_eq!(track_frag.kind, ImpactKind::NonPenetration);
+    let track_loss = track_before - frag_dmg.find_module("right_track").unwrap().hp;
+    assert!(
+        (4.0..=12.0).contains(&track_loss),
+        "track shrapnel chip damage must be 4..12 HP, got {track_loss}"
+    );
+    assert!(!frag_dmg.knocked_out && !frag_dmg.turret_detached);
+
+    // Shrapnel fragment hitting thick composite turret cheek deals ZERO internal damage.
+    let cheek_frag = sector0_ballistics::resolve_fragment_vehicle_hit(
+        &spec,
+        &mut frag_dmg,
+        &bones,
+        DVec3::new(-1.05, 2.10, -4.0),
+        DVec3::new(0.0, 0.0, 1.0),
+        4.0,
+        404,
+    )
+    .expect("shrapnel fragment aimed at turret cheek should hit");
+    assert!(matches!(
+        cheek_frag.kind,
+        ImpactKind::NonPenetration | ImpactKind::Ricochet
+    ));
+    assert_eq!(frag_dmg.surviving_crew_count(), 4);
+}

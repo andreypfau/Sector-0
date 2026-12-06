@@ -390,9 +390,14 @@ pub fn step_chassis(
         );
         torque_world += rot * damp_local;
 
-        // Semi-implicit Euler integration.
+        // Semi-implicit Euler integration with bounded upward launch gain (<= 0.35 m/s per 0.05s tick)
+        // so step climbs & pit exits stay heavy and planted without hopping.
         let lin_acc = force_world / mass;
-        let new_vel = vel_vec + lin_acc * dt_sub;
+        let mut new_vel = vel_vec + lin_acc * dt_sub;
+        let max_up_vel_y = vel_vec.y.max(0.0) + 7.0 * dt_sub;
+        if new_vel.y > max_up_vel_y {
+            new_vel.y = max_up_vel_y;
+        }
         state.vel = new_vel.as_dvec3();
         state.pos += state.vel * f64::from(dt_sub);
 
@@ -650,16 +655,21 @@ fn resolve_hull_terrain_constraints(
         if !world.is_solid(bx, by, bz) {
             return;
         }
-        // Allow 1-block climbable terrain steps (relative to the higher of hull center or local tread)
-        // and smooth ramps so pitched/crested hulls never treat a ramp step beneath them as a wall.
+        // Allow flat ground beneath a nose-down drop AND 1-block climbable terrain steps
+        // (checking the full solid column top up to +3 blocks so submerged floor/step blocks
+        // never trigger a horizontal wall slam-stop) plus smooth analytical ramps.
         let tread_y = state.pos.y + f64::from((rot * Vec3::new(local.x, 0.0, local.z)).y);
         let step_ref_y = state.pos.y.max(tread_y);
-        let one_block_step =
-            !world.is_solid(bx, by + 1, bz) && f64::from(by) + 1.0 <= step_ref_y + 1.28;
+        let mut col_top_by = by + 1;
+        while col_top_by < by + 4 && world.is_solid(bx, col_top_by, bz) {
+            col_top_by += 1;
+        }
+        let climbable_column =
+            !world.is_solid(bx, col_top_by, bz) && f64::from(col_top_by) <= step_ref_y + 1.25;
         let smooth_ramp = world
             .surface_height_below(wx, wy + 0.25, wz, 1.0)
             .is_some_and(|surf_y| surf_y <= wy + 0.25);
-        if one_block_step || smooth_ramp {
+        if climbable_column || smooth_ramp {
             return;
         }
 

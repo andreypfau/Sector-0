@@ -35,9 +35,9 @@ use sector0_data::vehicle::{SeatRole, VehicleSpec, WeaponRole, parse_vehicle_spe
 use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
-    BlockDecalBatchMsg, BlockDecalEntry, DecalKind, FLAG_HEADLIGHTS, FLAG_STABILIZER, OpticMode,
-    SeatActionKind, SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg,
-    VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
+    FLAG_HEADLIGHTS, FLAG_STABILIZER, OpticMode, SeatActionKind, SeatOccupancyMsg,
+    SeatOccupantEntry, ServerMessage, SmokeCloudMsg, VehicleInputMsg, VehicleSpawnMsg,
+    VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
     BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TurretState,
@@ -213,8 +213,6 @@ pub struct Vehicle {
     pub gunner_control: Option<PlayerControlSnapshot>,
     pub rcws_control: Option<PlayerControlSnapshot>,
     pub detached_turret: Option<DetachedTurretState>,
-    pub last_left_rut: Option<[i32; 3]>,
-    pub last_right_rut: Option<[i32; 3]>,
     pub tick_counter: u32,
 }
 
@@ -267,8 +265,6 @@ impl Vehicle {
             gunner_control: None,
             rcws_control: None,
             detached_turret: None,
-            last_left_rut: None,
-            last_right_rut: None,
             tick_counter: 0,
         }
     }
@@ -1364,12 +1360,20 @@ fn collect_ram_swept_blocks(
                     strength,
                     BlockStrengthClass::Fragile | BlockStrengthClass::WoodFence
                 );
-                // 1-block climbable terrain bumps/ramps with air above are handled by torsion-bar suspension.
-                if !always_rammable
-                    && !is_block_solid(view, blocks, Some(tick_broken), x, by + 1, z)
-                    && f64::from(by) + 1.0 <= climb_ref_y + 1.35
-                {
-                    continue;
+                // 1-block climbable terrain bumps/ramps & flat ground beneath a nose-down drop are
+                // handled by torsion-bar suspension; only genuine multi-block walls engage ramming.
+                if !always_rammable {
+                    let mut col_top_by = by + 1;
+                    while col_top_by < by + 4
+                        && is_block_solid(view, blocks, Some(tick_broken), x, col_top_by, z)
+                    {
+                        col_top_by += 1;
+                    }
+                    if !is_block_solid(view, blocks, Some(tick_broken), x, col_top_by, z)
+                        && f64::from(col_top_by) <= climb_ref_y + 1.35
+                    {
+                        continue;
+                    }
                 }
                 candidates.push((progress, by, [x, by, z]));
             }
@@ -1379,81 +1383,70 @@ fn collect_ram_swept_blocks(
     candidates.into_iter().map(|(_, _, pos)| pos).collect()
 }
 
-fn is_soft_ground_block(blocks: &Blocks, state_id: mcrs_voxel::BlockStateId) -> bool {
-    let Some(entry) = blocks.0.owner(state_id) else {
-        return false;
-    };
-    matches!(
-        entry.identifier.path(),
-        "grass_block"
-            | "dirt"
-            | "coarse_dirt"
-            | "sand"
-            | "red_sand"
-            | "mud"
-            | "snow"
-            | "snow_block"
-            | "gravel"
-            | "podzol"
-            | "rooted_dirt"
-    )
+fn is_descendant_bone(geo: &GeoModel, bone_name: &str, ancestor: &str) -> bool {
+    let mut cur = Some(bone_name);
+    let max_depth = geo.bones.len();
+    for _ in 0..max_depth {
+        let Some(name) = cur else {
+            return false;
+        };
+        if name == ancestor {
+            return true;
+        }
+        cur = geo.find_bone(name).and_then(|b| b.parent.as_deref());
+    }
+    false
 }
 
-fn sample_track_rut(
+/// Computes the turret envelope `(pivot_m, min_m, max_m)` in right-handed hull-local meters
+/// at `turret_yaw = 0`, matching client `VehicleCollisionHelper.buildTurretEnvelopeObb`.
+fn compute_turret_envelope_local(
     spec: &VehicleSpec,
-    v: &mut Vehicle,
-    view: &DimensionView<'_>,
-    blocks: &Blocks,
-    tick_broken: &HashSet<[i32; 3]>,
-    decals_out: &mut Vec<BlockDecalEntry>,
-) {
-    if v.chassis.vel.length() < 0.6 {
-        return;
-    }
-    let u_per_m = spec.units_per_meter.max(1.0);
-    let half_gauge = spec
-        .tracks_left
-        .roadwheel_centers
-        .first()
-        .map_or(1.35, |c| c[0].abs() / u_per_m);
-    let rot = v.chassis.rotation();
-    let query = McrsWorldVoxelQuery {
-        view,
-        blocks,
-        tick_broken: Some(tick_broken),
-    };
+    geo: &GeoModel,
+) -> Option<(glam::Vec3, glam::Vec3, glam::Vec3)> {
+    let inv_u = 1.0 / spec.units_per_meter.max(1.0);
+    let yaw_bone = &spec.turret.yaw_bone;
+    let pitch_bone = &spec.turret.pitch_bone;
+    let pivot_geo = geo.find_bone(yaw_bone)?.pivot;
+    let pivot_m = glam::Vec3::new(
+        -pivot_geo[0] * inv_u,
+        pivot_geo[1] * inv_u,
+        pivot_geo[2] * inv_u,
+    );
 
-    for (is_left, local_x) in [(true, -half_gauge), (false, half_gauge)] {
-        let p = v.chassis.pos + (rot * glam::Vec3::new(local_x, 0.0, 0.5)).as_dvec3();
-        let Some(surf_y) = query.surface_height_below(p.x, p.y + 0.6, p.z, 1.0) else {
-            continue;
-        };
-        let block_pos = [
-            p.x.floor() as i32,
-            (surf_y - 0.5).floor() as i32,
-            p.z.floor() as i32,
-        ];
-        let last_slot = if is_left {
-            &mut v.last_left_rut
-        } else {
-            &mut v.last_right_rut
-        };
-        if *last_slot == Some(block_pos) {
+    let mut min_m = glam::Vec3::splat(f32::INFINITY);
+    let mut max_m = glam::Vec3::splat(f32::NEG_INFINITY);
+    let mut found = false;
+
+    for plate in &spec.armor_plates {
+        if plate.parent_bone == *pitch_bone
+            || !is_descendant_bone(geo, &plate.parent_bone, yaw_bone)
+        {
             continue;
         }
-        let Ok(state_id) = view.block(BlockPos::new(block_pos[0], block_pos[1], block_pos[2]))
-        else {
+        let Some(bone_mat) = geo.rest_bone_world_transform(&plate.parent_bone) else {
             continue;
         };
-        if is_soft_ground_block(blocks, state_id) {
-            *last_slot = Some(block_pos);
-            decals_out.push(BlockDecalEntry {
-                pos: block_pos,
-                face: 1, // Up (+Y)
-                kind: DecalKind::TrackRut,
-            });
+        let c = glam::Vec3::from_array(plate.center);
+        let he = glam::Vec3::from_array(plate.half_extents);
+        let rot = plate.local_rotation_quat();
+        for mask in 0..8_u8 {
+            let sx = if (mask & 1) == 0 { -he.x } else { he.x };
+            let sy = if (mask & 2) == 0 { -he.y } else { he.y };
+            let sz = if (mask & 4) == 0 { -he.z } else { he.z };
+            let corner_geo = bone_mat.transform_point3(c + rot * glam::Vec3::new(sx, sy, sz));
+            let pt_m = glam::Vec3::new(
+                -corner_geo.x * inv_u,
+                corner_geo.y * inv_u,
+                corner_geo.z * inv_u,
+            );
+            min_m = min_m.min(pt_m);
+            max_m = max_m.max(pt_m);
+            found = true;
         }
     }
+
+    found.then_some((pivot_m, min_m, max_m))
 }
 
 fn resolve_tank_pair_obb_collision(
@@ -1561,7 +1554,9 @@ struct VehicleCollisionSnapshot {
     vel: glam::Vec3,
     angular_vel: glam::Vec3,
     half: glam::Vec3,
+    turret_yaw_rad: f32,
     turret_detached: bool,
+    turret_envelope: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1600,9 +1595,7 @@ pub fn step_vehicles(
         }
     }
 
-    let mut track_rut_decals: Vec<BlockDecalEntry> = Vec::new();
-
-    // 1) Per-vehicle simulation: ramming, chassis suspension/drivetrain, turret, weapons, ruts, timers.
+    // 1) Per-vehicle simulation: ramming, chassis suspension/drivetrain, turret, weapons, timers.
     for (veh_entity, mut v) in &mut vehicles {
         let prev_seat_count = v.seats.len();
         v.seats.retain(|_, pe| seated_entities.contains_key(pe));
@@ -1718,15 +1711,6 @@ pub fn step_vehicles(
             };
             step_chassis(&mut v.chassis, &drive_input, spec, &query, dt, 4, mobility);
         }
-
-        sample_track_rut(
-            spec,
-            &mut v,
-            &view,
-            blocks,
-            &tick_broken.0,
-            &mut track_rut_decals,
-        );
 
         let firepower = v.damage.firepower_factors();
         let turret_aim = gunner_snap
@@ -1983,18 +1967,23 @@ pub fn step_vehicles(
         }
     }
 
-    // 3) Tank-vs-Walking-Player OBB collision (deck support + tank-desant carry, or pushout + blunt impact).
+    // 3) Tank-vs-Walking-Player OBB collision (synced hull deck heights + strictly horizontal turret pushout).
     let vehicle_snapshots: Vec<VehicleCollisionSnapshot> = vehicles
         .iter()
         .filter_map(|(_, v)| {
             let spec = catalog.get(&v.spec_id)?;
+            let turret_envelope = catalog
+                .geo(&v.spec_id)
+                .and_then(|geo| compute_turret_envelope_local(spec, geo));
             Some(VehicleCollisionSnapshot {
                 pos: v.chassis.pos,
                 rot: v.chassis.rotation(),
                 vel: v.chassis.vel.as_vec3(),
                 angular_vel: v.chassis.angular_vel,
                 half: vehicle_hull_half_extents_m(spec),
+                turret_yaw_rad: v.turret.yaw_rad,
                 turret_detached: v.damage.turret_detached,
+                turret_envelope,
             })
         })
         .collect();
@@ -2010,7 +1999,7 @@ pub fn step_vehicles(
         };
 
         for snap in &vehicle_snapshots {
-            let hull_top_y = snap.half.y * 2.0;
+            let hull_base_top = snap.half.y * 2.0 + 0.15;
             let p_world = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
             let inv_rot = snap.rot.inverse();
             let p_local = inv_rot * (p_world - snap.pos).as_vec3();
@@ -2019,32 +2008,81 @@ pub fn step_vehicles(
             let ez = snap.half.z + PLAYER_HALF_WIDTH_M;
             if p_local.x.abs() >= ex
                 || p_local.z.abs() >= ez
-                || p_local.y > 2.85
+                || p_local.y > 2.95
                 || p_local.y + player_h <= -0.1
             {
                 continue;
             }
 
+            // Sync stepped deck support heights with client VehicleCollisionHelper (1.18 / 1.45 / 1.68 m).
             let support_y = if p_local.z < -0.60 * snap.half.z {
-                1.18_f32.min(hull_top_y)
+                1.18_f32.min(hull_base_top)
             } else if p_local.z > 0.53 * snap.half.z {
-                1.68_f32.max(hull_top_y)
+                1.68_f32.max(hull_base_top)
             } else {
-                hull_top_y
+                1.45_f32.min(hull_base_top)
             };
-            let on_hull_deck = p_local.y >= support_y - 0.35 && p_local.y <= support_y + 0.35;
-            let on_turret_roof = !snap.turret_detached && p_local.y >= 2.05 && p_local.y <= 2.85;
+            let on_hull_deck = p_local.y >= support_y - 0.16 && p_local.y <= support_y + 0.35;
+
+            // Evaluate turret envelope separately: players pushing against the turret side from
+            // the hull deck are pushed STRICTLY HORIZONTALLY (never lifted vertically onto the turret).
+            let mut on_turret_roof = false;
+            let mut turret_horiz_push: Option<glam::Vec3> = None;
+            if !snap.turret_detached
+                && let Some((t_pivot, t_min, t_max)) = snap.turret_envelope
+            {
+                let t_rot = glam::Quat::from_rotation_y(snap.turret_yaw_rad);
+                let p_turret = t_rot.inverse() * (p_local - t_pivot) + t_pivot;
+                let tx_min = t_min.x - PLAYER_HALF_WIDTH_M;
+                let tx_max = t_max.x + PLAYER_HALF_WIDTH_M;
+                let tz_min = t_min.z - PLAYER_HALF_WIDTH_M;
+                let tz_max = t_max.z + PLAYER_HALF_WIDTH_M;
+                let in_turret_xz = p_turret.x > tx_min
+                    && p_turret.x < tx_max
+                    && p_turret.z > tz_min
+                    && p_turret.z < tz_max;
+                if in_turret_xz {
+                    if p_local.y >= t_max.y - 0.16 && p_local.y <= t_max.y + 0.40 {
+                        on_turret_roof = true;
+                    } else if p_local.y < t_max.y - 0.16 && p_local.y + player_h > t_min.y + 0.05 {
+                        let pen_neg_x = p_turret.x - tx_min;
+                        let pen_pos_x = tx_max - p_turret.x;
+                        let pen_neg_z = p_turret.z - tz_min;
+                        let pen_pos_z = tz_max - p_turret.z;
+                        let candidates = [
+                            (pen_neg_x, glam::Vec3::NEG_X),
+                            (pen_pos_x, glam::Vec3::X),
+                            (pen_neg_z, glam::Vec3::NEG_Z),
+                            (pen_pos_z, glam::Vec3::Z),
+                        ];
+                        if let Some((min_pen, local_axis)) =
+                            candidates.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))
+                        {
+                            let world_n = snap.rot * (t_rot * local_axis);
+                            let horiz_n =
+                                glam::Vec3::new(world_n.x, 0.0, world_n.z).normalize_or_zero();
+                            if horiz_n.length_squared() > 0.5 {
+                                turret_horiz_push = Some(horiz_n * (min_pen + 0.02));
+                            }
+                        }
+                    }
+                }
+            }
 
             if on_hull_deck || on_turret_roof {
                 let mut target_x = tf.translation.x;
                 let mut target_y = tf.translation.y;
                 let mut target_z = tf.translation.z;
-                if on_hull_deck && p_local.y < support_y {
+                if on_hull_deck && turret_horiz_push.is_none() && p_local.y < support_y {
                     let deck_world = snap.pos
                         + (snap.rot * glam::Vec3::new(p_local.x, support_y, p_local.z)).as_dvec3();
                     target_x = deck_world.x;
                     target_y = deck_world.y;
                     target_z = deck_world.z;
+                }
+                if let Some(push) = turret_horiz_push {
+                    target_x += f64::from(push.x);
+                    target_z += f64::from(push.z);
                 }
                 let carry_dx = f64::from(snap.vel.x * dt);
                 let carry_dz = f64::from(snap.vel.z * dt);
@@ -2057,7 +2095,15 @@ pub fn step_vehicles(
                     }
                 }
                 tf.set_if_neq(tf.with_translation(DVec3::new(target_x, target_y, target_z)));
-            } else if p_local.y < hull_top_y {
+            } else if let Some(push) = turret_horiz_push {
+                // Mid-air alongside turret wall: push strictly horizontally, never upward onto turret roof.
+                let pushed = DVec3::new(
+                    tf.translation.x + f64::from(push.x),
+                    tf.translation.y,
+                    tf.translation.z + f64::from(push.z),
+                );
+                tf.set_if_neq(tf.with_translation(pushed));
+            } else if p_local.y < support_y - 0.16 {
                 let pen_x = ex - p_local.x.abs();
                 let pen_z = ez - p_local.z.abs();
                 let (local_n, push_dist) = if pen_x <= pen_z {
@@ -2103,18 +2149,7 @@ pub fn step_vehicles(
         }
     }
 
-    // 4) Broadcast batched TrackRut decals and post-collision VehicleState snapshots.
-    if !track_rut_decals.is_empty() {
-        for chunk in track_rut_decals.chunks(sector0_protocol::limits::MAX_DECAL_BATCH) {
-            broadcast_sector0(
-                &mut packets,
-                sessions.iter().copied(),
-                &ServerMessage::BlockDecalBatch(BlockDecalBatchMsg {
-                    decals: chunk.to_vec(),
-                }),
-            );
-        }
-    }
+    // 4) Broadcast post-collision VehicleState snapshots.
     for (_, v) in &vehicles {
         if let Some(spec) = catalog.get(&v.spec_id) {
             broadcast_sector0(

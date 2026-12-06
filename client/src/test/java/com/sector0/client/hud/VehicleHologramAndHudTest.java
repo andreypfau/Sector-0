@@ -42,11 +42,15 @@ class VehicleHologramAndHudTest {
 			w, h
 		);
 
+		assertEquals(84, w);
+		assertEquals(84, h);
 		assertFalse(straight.hullQuads().isEmpty());
 		assertFalse(straight.trackQuads().isEmpty());
 		assertFalse(straight.moduleQuads().isEmpty());
 		assertFalse(straight.turretQuads().isEmpty());
 		assertFalse(straight.barrelQuads().isEmpty());
+		int totalDiagramRects = straight.hullLayerRects().size() + straight.turretLayerRects().size();
+		assertTrue(totalDiagramRects <= 28, "Top-down status diagram must stay ultra-fast (<40 draws), rects=" + totalDiagramRects);
 
 		assertAllQuadsInBounds(straight, w, h);
 		assertAllQuadsInBounds(turned, w, h);
@@ -141,7 +145,7 @@ class VehicleHologramAndHudTest {
 		// Track damage must highlight left and right tracks independently.
 		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
 		ProjectedHologram pristine = VehicleHologramRenderer.project(
-			abrams.spec(), abrams.geo(), 0.0f, 0.0f, List.of(), 0, 0b1111, 96, 88
+			abrams.spec(), abrams.geo(), 0.0f, 0.0f, List.of(), 0, 0b1111, 84, 84
 		);
 		ProjectedHologram trackHit = VehicleHologramRenderer.project(
 			abrams.spec(), abrams.geo(), 0.0f, 0.0f,
@@ -149,7 +153,7 @@ class VehicleHologramAndHudTest {
 				new ModuleStatusEntry("left_track", 0.30f, false),
 				new ModuleStatusEntry("right_track", 0.0f, true)
 			),
-			0, 0b1111, 96, 88
+			0, 0b1111, 84, 84
 		);
 
 		assertEquals(HealthTier.UNDAMAGED, pristine.leftTrackTier());
@@ -219,14 +223,41 @@ class VehicleHologramAndHudTest {
 	}
 
 	@Test
+	void circularScopeApertureIsAspectIndependentOnUltrawideAndLeadRingStaysInBounds() {
+		int r16x9 = Sector0HudRenderer.computeOpticsCircleRadius(1920, 1080);
+		int r21x9 = Sector0HudRenderer.computeOpticsCircleRadius(2560, 1080);
+		assertEquals(r16x9, r21x9, "Scope circle radius must depend strictly on screenH, not stretched on 21:9");
+		assertEquals(Math.round(1080 * 0.485f), r21x9);
+
+		// Center lead = screen center
+		int[] center = Sector0HudRenderer.projectGunnerLeadPixels(0.0f, 0.0f, 70.0f, 1280, 540);
+		assertEquals(640, center[0]);
+		assertEquals(270, center[1]);
+
+		// Positive yaw leads right (+X), positive pitch leads down (+Y)
+		int[] led = Sector0HudRenderer.projectGunnerLeadPixels(10.0f, 6.0f, 70.0f, 1280, 540);
+		assertTrue(led[0] > 640, "positive leadYawDeg must project right (+X), got " + led[0]);
+		assertTrue(led[1] > 270, "positive leadPitchDeg must project down (+Y), got " + led[1]);
+
+		// Extreme zoomed lead must stay clamped cleanly inside circular scope aperture
+		int[] extreme = Sector0HudRenderer.projectGunnerLeadPixels(18.0f, 12.0f, 7.0f, 1280, 540);
+		double distFromCenter = Math.hypot(extreme[0] - 640, extreme[1] - 270);
+		assertTrue(distFromCenter <= Sector0HudRenderer.computeOpticsCircleRadius(1280, 540) - 9.0,
+			"lead ring must stay inside circular aperture, dist=" + distFromCenter);
+	}
+
+	@Test
 	void hudLayoutHasZeroOverlapsAcrossAllResolutionsAndGuiScales() {
 		int[][] viewports = {
 			{427, 240},   // 1280x720 @ GUI scale 3
 			{480, 270},   // 1920x1080 @ GUI scale 4
 			{640, 360},   // 1280x720 @ GUI scale 2 & 1920x1080 @ GUI scale 3
+			{853, 360},   // 2560x1080 21:9 @ GUI scale 3
 			{960, 540},   // 1920x1080 @ GUI scale 2
+			{1280, 540},  // 2560x1080 21:9 @ GUI scale 2
 			{1280, 720},  // native 720p
-			{1920, 1080}  // native 1080p
+			{1920, 1080}, // native 1080p
+			{2560, 1080}  // native 21:9 ultrawide
 		};
 
 		for (int[] vp : viewports) {

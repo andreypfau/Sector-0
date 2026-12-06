@@ -17,10 +17,13 @@ import com.sector0.client.vfx.CorpseRagdollPool.GibCube;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
 import com.sector0.client.vfx.MuzzleBlastPool.BlowoutJet;
+import com.sector0.client.vfx.MuzzleBlastPool.CustomBillboard;
+import com.sector0.client.vfx.MuzzleBlastPool.DirtClod;
 import com.sector0.client.vfx.MuzzleBlastPool.InstantTracer;
 import com.sector0.client.vfx.MuzzleBlastPool.MuzzleFlash;
 import com.sector0.client.vfx.MuzzleBlastPool.ShockwaveRing;
 import com.sector0.client.vfx.MuzzleBlastPool.SparkStreak;
+import com.sector0.client.vfx.MuzzleBlastPool.TrackMark;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -144,10 +147,31 @@ public final class Sector0VfxRenderer {
 			false,
 			false
 		);
+	private static final EntityRenderPipelineVariant ADDITIVE_EMISSIVE_NO_DEPTH_WRITE =
+		new EntityRenderPipelineVariant(
+			"sector0_additive_emissive_no_depth_write",
+			new ColorTargetState(BlendFunction.LIGHTNING),
+			new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, false),
+			EntityRenderPipelineVariant.Lighting.NONE,
+			true,
+			true,
+			true,
+			true,
+			false,
+			true,
+			false,
+			false,
+			true
+		);
 	private static final EnumMap<OitStage, RenderPipeline> TRANSLUCENT_OIT_PIPELINES =
 		new EnumMap<>(OitStage.class);
 	private static volatile RenderPipeline translucentClassicPipeline;
 	private static final ConcurrentHashMap<Identifier, RenderType> TRANSLUCENT_NO_DEPTH_WRITE_TYPES =
+		new ConcurrentHashMap<>();
+	private static final EnumMap<OitStage, RenderPipeline> ADDITIVE_EMISSIVE_OIT_PIPELINES =
+		new EnumMap<>(OitStage.class);
+	private static volatile RenderPipeline additiveEmissiveClassicPipeline;
+	private static final ConcurrentHashMap<Identifier, RenderType> ADDITIVE_EMISSIVE_NO_DEPTH_WRITE_TYPES =
 		new ConcurrentHashMap<>();
 
 	private final DecalTextureAtlas atlas;
@@ -187,22 +211,33 @@ public final class Sector0VfxRenderer {
 	) {
 		List<ShellCasing> casings = casingPool.active();
 		List<RagdollInstance> ragdolls = ragdollPool.active();
+		List<DirtClod> dirtClods = muzzleBlastPool.dirtClods();
+		List<TrackMark> trackMarks = muzzleBlastPool.trackMarks();
+		List<CustomBillboard> customBillboards = muzzleBlastPool.customBillboards();
 		List<ActiveSmokeCloud> smokeClouds = worldState.smokeClouds();
 		Collection<BlockDecalEntry> decals = worldState.decals();
-		boolean hasAdditiveBlast = !muzzleBlastPool.isEmpty();
+		boolean hasAdditiveBlast = muzzleBlastPool.hasAdditiveEffects();
 
-		if (casings.isEmpty() && ragdolls.isEmpty() && smokeClouds.isEmpty() && decals.isEmpty() && !hasAdditiveBlast) {
+		if (casings.isEmpty()
+			&& ragdolls.isEmpty()
+			&& dirtClods.isEmpty()
+			&& trackMarks.isEmpty()
+			&& customBillboards.isEmpty()
+			&& smokeClouds.isEmpty()
+			&& decals.isEmpty()
+			&& !hasAdditiveBlast) {
 			return;
 		}
 		atlas.ensureUploaded();
 
-		if (!casings.isEmpty() || !ragdolls.isEmpty()) {
+		if (!casings.isEmpty() || !ragdolls.isEmpty() || !dirtClods.isEmpty()) {
 			collector.submitCustomGeometry(
 				poseStack,
 				RenderTypes.entityCutoutCull(atlas.solidWhiteTextureId()),
 				(pose, vc) -> {
 					Matrix4f basePose = pose.pose();
 					Matrix3f baseNormal = pose.normal();
+					Quaternionf clodRot = new Quaternionf();
 					for (ShellCasing c : casings) {
 						double wx = InterpolationMath.lerp(c.prevX(), c.x(), partialTick);
 						double wy = InterpolationMath.lerp(c.prevY(), c.y(), partialTick);
@@ -248,7 +283,32 @@ public final class Sector0VfxRenderer {
 							);
 						}
 					}
+					for (DirtClod clod : dirtClods) {
+						double wx = InterpolationMath.lerp(clod.prevX(), clod.x(), partialTick);
+						double wy = InterpolationMath.lerp(clod.prevY(), clod.y(), partialTick);
+						double wz = InterpolationMath.lerp(clod.prevZ(), clod.z(), partialTick);
+						float rx = InterpolationMath.lerp(clod.prevRotX(), clod.rotX(), partialTick);
+						float ry = InterpolationMath.lerp(clod.prevRotY(), clod.rotY(), partialTick);
+						float rz = InterpolationMath.lerp(clod.prevRotZ(), clod.rotZ(), partialTick);
+						clodRot.rotationXYZ(rx, ry, rz);
+						int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, wx, wy, wz);
+						int color = flirActive ? 0xFF727272 : clod.argb();
+						float s = clod.sizeM();
+						emitOrientedBox(
+							vc, basePose, baseNormal,
+							(float) (wx - cam.x), (float) (wy - cam.y), (float) (wz - cam.z),
+							clodRot, s, s * 0.82f, s * 1.15f, color, light
+						);
+					}
 				}
+			);
+		}
+
+		if (!trackMarks.isEmpty()) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				translucentNoDepthWriteQuads(atlas.trackTreadTextureId()),
+				(pose, vc) -> emitTrackMarks(pose, vc, trackMarks, partialTick, cam, flirActive, level)
 			);
 		}
 
@@ -268,8 +328,8 @@ public final class Sector0VfxRenderer {
 			);
 		}
 
-		if (!smokeClouds.isEmpty()) {
-			submitSmokeClouds(poseStack, translucentOrder, smokeClouds, cam, flirActive, level);
+		if (!smokeClouds.isEmpty() || !customBillboards.isEmpty()) {
+			submitSmokeAndBillboards(poseStack, translucentOrder, smokeClouds, customBillboards, partialTick, cam, flirActive, level);
 		}
 
 		if (hasAdditiveBlast) {
@@ -488,20 +548,76 @@ public final class Sector0VfxRenderer {
 		return a | (r << 16) | (g << 8) | b;
 	}
 
-	private void submitSmokeClouds(
+	private void submitSmokeAndBillboards(
 		PoseStack poseStack,
 		OrderedSubmitNodeCollector translucentOrder,
 		List<ActiveSmokeCloud> clouds,
+		List<CustomBillboard> customBillboards,
+		float partialTick,
 		Vec3 cam,
 		boolean flirActive,
 		ClientLevel level
 	) {
-		// Always render smoke through translucent feathered billowing clusters (never hard cutout discs);
-		// in FLIR, 12 overlapping dense thermal puffs reach >99% core opacity while keeping wispy IR edges.
-		translucentOrder.submitCustomGeometry(
-			poseStack,
-			translucentNoDepthWriteQuads(atlas.smokePuffTextureId()),
-			(pose, vc) -> emitSmokeBillboards(pose, vc, clouds, cam, flirActive, level)
+		boolean hasTranslucent = !clouds.isEmpty();
+		boolean hasAdditive = false;
+		for (CustomBillboard b : customBillboards) {
+			if (b.additive()) {
+				hasAdditive = true;
+			} else {
+				hasTranslucent = true;
+			}
+			if (hasTranslucent && hasAdditive) {
+				break;
+			}
+		}
+		if (hasTranslucent) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				translucentNoDepthWriteQuads(atlas.smokePuffTextureId()),
+				(pose, vc) -> emitSmokeBillboards(pose, vc, clouds, customBillboards, partialTick, cam, flirActive, level)
+			);
+		}
+		if (hasAdditive) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				additiveEmissiveNoDepthWriteQuads(atlas.smokePuffTextureId()),
+				(pose, vc) -> emitAdditiveBillboards(pose, vc, customBillboards, partialTick, cam, flirActive)
+			);
+		}
+	}
+
+	static RenderPipeline additiveEmissiveNoDepthWritePipeline(OitStage oitStage) {
+		if (oitStage == null) {
+			RenderPipeline cached = additiveEmissiveClassicPipeline;
+			if (cached != null) {
+				return cached;
+			}
+			RenderPipeline created = RenderPipelines.entity(
+				new RenderPipelines.EntityParameters(ADDITIVE_EMISSIVE_NO_DEPTH_WRITE, null)
+			);
+			additiveEmissiveClassicPipeline = created;
+			return created;
+		}
+		synchronized (ADDITIVE_EMISSIVE_OIT_PIPELINES) {
+			return ADDITIVE_EMISSIVE_OIT_PIPELINES.computeIfAbsent(
+				oitStage,
+				stage -> RenderPipelines.entity(new RenderPipelines.EntityParameters(ADDITIVE_EMISSIVE_NO_DEPTH_WRITE, stage))
+			);
+		}
+	}
+
+	static RenderType additiveEmissiveNoDepthWriteQuads(Identifier textureId) {
+		return ADDITIVE_EMISSIVE_NO_DEPTH_WRITE_TYPES.computeIfAbsent(
+			Objects.requireNonNull(textureId, "textureId"),
+			id -> RenderType.create(
+				"sector0_additive_emissive_no_depth_write",
+				RenderSetup.builder(Sector0VfxRenderer::additiveEmissiveNoDepthWritePipeline)
+					.withTexture("Sampler0", id)
+					.useLightmap()
+					.useOverlay()
+					.sortOnUpload()
+					.createRenderSetup()
+			)
 		);
 	}
 
@@ -540,15 +656,64 @@ public final class Sector0VfxRenderer {
 		);
 	}
 
-	private static void emitSmokeBillboards(
+	private static void emitTrackMarks(
 		PoseStack.Pose pose,
 		VertexConsumer vc,
-		List<ActiveSmokeCloud> clouds,
+		List<TrackMark> marks,
+		float partialTick,
 		Vec3 cam,
 		boolean flirActive,
 		ClientLevel level
 	) {
-		List<SmokeBillboard> sprites = new ArrayList<>(clouds.size() * SMOKE_BILLBOARD_OFFSETS.length);
+		Matrix4f mat = pose.pose();
+		Matrix3f normMat = pose.normal();
+		Vector3f norm = new Vector3f();
+		Vector3f vpos = new Vector3f();
+		normMat.transform(norm.set(0.0f, 1.0f, 0.0f)).normalize();
+
+		for (TrackMark tm : marks) {
+			float alpha = tm.currentAlpha(partialTick);
+			if (alpha <= 0.01f) {
+				continue;
+			}
+			float cx = (float) (tm.x() - cam.x);
+			float cy = (float) (tm.y() - cam.y);
+			float cz = (float) (tm.z() - cam.z);
+
+			float fx = (float) Math.sin(tm.yawRad());
+			float fz = (float) Math.cos(tm.yawRad());
+			float rx = -fz;
+			float rz = fx;
+			float hw = tm.widthM() * 0.5f;
+			float hl = tm.lengthM() * 0.5f;
+
+			int rgb = flirActive
+				? (flirHotColor(tm.ageS(), tm.lifetimeS() * 0.45f, 0xFFA2A2A2, 0xFF727272) & 0x00FFFFFF)
+				: tm.tintRgb();
+			int color = withAlpha(rgb, alpha);
+			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, tm.x(), tm.y() + 0.1, tm.z());
+
+			// Strict CCW winding when viewed from +Y so upward normal faces sky at every diagonal angle.
+			emitBillboardVertex(vc, mat, cx - rx * hw - fx * hl, cy, cz - rz * hw - fz * hl, color, 0.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx + rx * hw - fx * hl, cy, cz + rz * hw - fz * hl, color, 1.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx + rx * hw + fx * hl, cy, cz + rz * hw + fz * hl, color, 1.0f, 0.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx - rx * hw + fx * hl, cy, cz - rz * hw + fz * hl, color, 0.0f, 0.0f, light, norm, vpos);
+		}
+	}
+
+	private static void emitSmokeBillboards(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		List<ActiveSmokeCloud> clouds,
+		List<CustomBillboard> customBillboards,
+		float partialTick,
+		Vec3 cam,
+		boolean flirActive,
+		ClientLevel level
+	) {
+		List<SmokeBillboard> sprites = new ArrayList<>(
+			clouds.size() * SMOKE_BILLBOARD_OFFSETS.length + customBillboards.size()
+		);
 		for (ActiveSmokeCloud cloud : clouds) {
 			boolean thermalBlocking = flirActive && cloud.blocksThermal();
 			float duration = Math.max(cloud.durationS(), 0.1f);
@@ -582,7 +747,6 @@ public final class Sector0VfxRenderer {
 				int rgb;
 				int puffAlpha = baseAlpha;
 				if (thermalBlocking) {
-					// Rich warm-grey to hot-white thermal shading (0xCE..0xF0) across inner vs outer lobes.
 					int lum = Math.clamp(Math.round(0xCE + (0xF0 - 0xCE) * lobe[5]), 0xCC, 0xF2);
 					rgb = (lum << 16) | (lum << 8) | Math.min(255, lum + 2);
 					if (i >= 8) {
@@ -599,9 +763,95 @@ public final class Sector0VfxRenderer {
 			}
 		}
 
-		// Sort back-to-front so overlapping billowing clouds layer cleanly.
-		sprites.sort(Comparator.comparingDouble(SmokeBillboard::distSq).reversed());
+		for (CustomBillboard b : customBillboards) {
+			if (b.additive()) {
+				continue;
+			}
+			float age = b.ageS() + partialTick * TICK_DT_S;
+			float t = age / b.lifetimeS();
+			if (t >= 1.0f) {
+				continue;
+			}
+			float fadeIn = smoothstep01(t / 0.12f);
+			float fadeOut = 1.0f - smoothstep01((t - 0.40f) / 0.60f);
+			float alpha = b.maxAlpha() * fadeIn * fadeOut;
+			if (alpha <= 0.01f) {
+				continue;
+			}
+			double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
+			double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
+			double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
+			float lx = (float) (wx - cam.x);
+			float ly = (float) (wy - cam.y);
+			float lz = (float) (wz - cam.z);
+			float ease = 1.0f - (1.0f - t) * (1.0f - t);
+			float halfSize = b.startRadiusM() + (b.endRadiusM() - b.startRadiusM()) * ease;
+			float swirl = InterpolationMath.lerp(b.prevSpinRad(), b.spinRad(), partialTick);
+			int rgb;
+			if (flirActive) {
+				rgb = b.hotThermal()
+					? (flirHotColor(age, b.lifetimeS(), 0xFFEAEAEA, 0xFFA2A2A2) & 0x00FFFFFF)
+					: 0x949494;
+			} else {
+				rgb = lerpRgb(b.startRgb(), b.endRgb(), t);
+			}
+			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, wx, wy, wz);
+			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+			sprites.add(new SmokeBillboard(lx, ly, lz, halfSize, swirl, withAlpha(rgb, alpha), light, distSq));
+		}
 
+		// Sort back-to-front so overlapping billowing clouds, exhaust, wreck plumes, and track dust layer cleanly.
+		sprites.sort(Comparator.comparingDouble(SmokeBillboard::distSq).reversed());
+		emitSortedCameraBillboards(pose, vc, sprites);
+	}
+
+	private static void emitAdditiveBillboards(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		List<CustomBillboard> customBillboards,
+		float partialTick,
+		Vec3 cam,
+		boolean flirActive
+	) {
+		List<SmokeBillboard> sprites = new ArrayList<>(32);
+		for (CustomBillboard b : customBillboards) {
+			if (!b.additive()) {
+				continue;
+			}
+			float age = b.ageS() + partialTick * TICK_DT_S;
+			float t = age / b.lifetimeS();
+			if (t >= 1.0f) {
+				continue;
+			}
+			float fadeIn = smoothstep01(t / 0.14f);
+			float fadeOut = 1.0f - smoothstep01((t - 0.25f) / 0.75f);
+			float alpha = b.maxAlpha() * fadeIn * fadeOut;
+			if (alpha <= 0.01f) {
+				continue;
+			}
+			double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
+			double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
+			double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
+			float lx = (float) (wx - cam.x);
+			float ly = (float) (wy - cam.y);
+			float lz = (float) (wz - cam.z);
+			float ease = 1.0f - (1.0f - t) * (1.0f - t);
+			float halfSize = b.startRadiusM() + (b.endRadiusM() - b.startRadiusM()) * ease;
+			float swirl = InterpolationMath.lerp(b.prevSpinRad(), b.spinRad(), partialTick);
+			int rgb = flirActive ? 0xFFFFFF : lerpRgb(b.startRgb(), b.endRgb(), t);
+			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+			sprites.add(new SmokeBillboard(lx, ly, lz, halfSize, swirl, withAlpha(rgb, alpha), LightCoordsUtil.FULL_BRIGHT, distSq));
+		}
+		if (!sprites.isEmpty()) {
+			emitSortedCameraBillboards(pose, vc, sprites);
+		}
+	}
+
+	private static void emitSortedCameraBillboards(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		List<SmokeBillboard> sprites
+	) {
 		Matrix4f mat = pose.pose();
 		Matrix3f normMat = pose.normal();
 		Vector3f toCam = new Vector3f();
@@ -642,6 +892,19 @@ public final class Sector0VfxRenderer {
 			emitBillboardVertex(vc, mat, sb.lx() + rRot.x + uRot.x, sb.ly() + rRot.y + uRot.y, sb.lz() + rRot.z + uRot.z, color, 1.0f, 0.0f, light, norm, vpos);
 			emitBillboardVertex(vc, mat, sb.lx() - rRot.x + uRot.x, sb.ly() - rRot.y + uRot.y, sb.lz() - rRot.z + uRot.z, color, 0.0f, 0.0f, light, norm, vpos);
 		}
+	}
+
+	private static float smoothstep01(float x) {
+		float t = Math.clamp(x, 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
+	}
+
+	private static int lerpRgb(int c0, int c1, float t) {
+		float cl = Math.clamp(t, 0.0f, 1.0f);
+		int r = Math.round(((c0 >>> 16) & 0xFF) + (((c1 >>> 16) & 0xFF) - ((c0 >>> 16) & 0xFF)) * cl);
+		int g = Math.round(((c0 >>> 8) & 0xFF) + (((c1 >>> 8) & 0xFF) - ((c0 >>> 8) & 0xFF)) * cl);
+		int b = Math.round((c0 & 0xFF) + ((c1 & 0xFF) - (c0 & 0xFF)) * cl);
+		return (Math.clamp(r, 0, 255) << 16) | (Math.clamp(g, 0, 255) << 8) | Math.clamp(b, 0, 255);
 	}
 
 	private static void emitBillboardVertex(
@@ -983,6 +1246,10 @@ public final class Sector0VfxRenderer {
 		Vector3f norm,
 		Vector3f vpos
 	) {
+		if (entry.kind() == DecalKind.TRACK_RUT) {
+			// Track treads are rendered as smooth free-oriented fading TrackMark ribbons, not block-grid squares.
+			return;
+		}
 		int face = entry.face();
 		if (face < 0 || face >= 6) {
 			return;

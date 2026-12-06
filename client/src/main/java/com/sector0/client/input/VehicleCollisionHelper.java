@@ -758,18 +758,33 @@ public final class VehicleCollisionHelper {
 		double curCz = 0.5 * (minZ + maxZ);
 
 		// 1) Resolve vertical movement (landing on glacis / hull / engine deck / turret roof, or ceiling head bump).
+		//    Branch strictly on intended vertical direction (my) so upward snap on one OBB never flips later OBBs into ceiling checks.
 		double dy = my;
-		for (WorldObb obb : obbs) {
-			if (!overlapsHorizontal(obb, curCx, minY + 0.5 * pyHeight, curCz, pxHalf, pzHalf, 1e-4)) {
-				continue;
-			}
-			double topY = obb.topSurfaceYAt(curCx, curCz);
-			double botY = obb.botSurfaceYAt(curCx, curCz);
-			if (dy <= 0.0) {
-				if (minY >= topY - 0.14 && minY + dy < topY) {
-					dy = Math.max(dy, topY - minY);
+		boolean supportedOnDeck = false;
+		if (my <= 0.0) {
+			double bestFloorY = Double.NaN;
+			for (WorldObb obb : obbs) {
+				if (!overlapsHorizontal(obb, curCx, minY, curCz, pxHalf, pzHalf, 1e-4)) {
+					continue;
 				}
-			} else {
+				double topY = obb.topSurfaceYAt(curCx, curCz);
+				if (minY >= topY - 0.10 && minY + my <= topY) {
+					if (Double.isNaN(bestFloorY) || topY > bestFloorY) {
+						bestFloorY = topY;
+					}
+				}
+			}
+			if (!Double.isNaN(bestFloorY)) {
+				double snapDy = bestFloorY - minY;
+				dy = Math.abs(snapDy) < 1e-5 ? 0.0 : snapDy;
+				supportedOnDeck = true;
+			}
+		} else {
+			for (WorldObb obb : obbs) {
+				if (!overlapsHorizontal(obb, curCx, maxY, curCz, pxHalf, pzHalf, 1e-4)) {
+					continue;
+				}
+				double botY = obb.botSurfaceYAt(curCx, curCz);
 				if (maxY <= botY + 0.08 && maxY + dy > botY) {
 					dy = Math.min(dy, botY - maxY);
 				}
@@ -794,38 +809,75 @@ public final class VehicleCollisionHelper {
 			}
 		}
 
-		// 3) Step-up onto walkable hull/deck ledges within maxUpStep (e.g. glacis -> mid-hull -> engine deck).
+		// 3) Step-up onto walkable hull/deck ledges within maxUpStep only when the candidate ledge
+		//    produces a genuinely collision-free, supported landing with real forward progress
+		//    (pushing into a tall turret wall never lifts Y by even 1 mm).
+		boolean steppedUp = false;
 		boolean horizBlocked = Math.abs(dx - mx) > 1e-4 || Math.abs(dz - mz) > 1e-4;
-		boolean landedOrOnGround = onGround || (my < 0.0 && dy > my + 1e-5);
+		boolean landedOrOnGround = onGround || supportedOnDeck || (my < 0.0 && dy > my + 1e-5);
 		if (horizBlocked && landedOrOnGround && maxUpStep > 0.0f && (mx != 0.0 || mz != 0.0)) {
 			double targetX = curCx + mx;
 			double targetZ = curCz + mz;
+			double flatProgress = dx * mx + dz * mz;
+			double minGain = Math.max(1e-3, 0.15 * (mx * mx + mz * mz));
+
 			double bestStepTop = Double.NaN;
+			double bestStepDx = dx;
+			double bestStepDz = dz;
 			for (WorldObb obb : obbs) {
-				if (!overlapsHorizontal(obb, targetX, newMinY + 0.5 * pyHeight, targetZ, pxHalf, pzHalf, 0.0)) {
-					continue;
-				}
 				double topY = obb.topSurfaceYAt(targetX, targetZ);
 				double stepDelta = topY - newMinY;
-				if (stepDelta > 1e-4 && stepDelta <= (double) maxUpStep + 0.02) {
-					if (Double.isNaN(bestStepTop) || topY > bestStepTop) {
-						bestStepTop = topY;
-					}
+				if (stepDelta <= 0.001 || stepDelta > (double) maxUpStep + 0.02) {
+					continue;
+				}
+				if (!overlapsHorizontal(obb, targetX, topY, targetZ, pxHalf, pzHalf, 0.0)) {
+					continue;
+				}
+				double[] stepPos = resolveHorizontal(
+					curCx, curCz, targetX, targetZ, topY, topY + pyHeight, pxHalf, pzHalf, obbs
+				);
+				if (!isHorizontallyClear(stepPos[0], stepPos[1], topY, topY + pyHeight, pxHalf, pzHalf, obbs)) {
+					continue;
+				}
+				if (!overlapsHorizontal(obb, stepPos[0], topY, stepPos[1], pxHalf, pzHalf, 1e-4)) {
+					continue;
+				}
+				double stepDx = stepPos[0] - curCx;
+				double stepDz = stepPos[1] - curCz;
+				double stepProgress = stepDx * mx + stepDz * mz;
+				if (stepProgress > flatProgress + minGain && (Double.isNaN(bestStepTop) || topY > bestStepTop)) {
+					bestStepTop = topY;
+					bestStepDx = stepDx;
+					bestStepDz = stepDz;
 				}
 			}
 			if (!Double.isNaN(bestStepTop)) {
-				double[] stepPos = resolveHorizontal(
-					curCx, curCz, targetX, targetZ, bestStepTop, bestStepTop + pyHeight, pxHalf, pzHalf, obbs
-				);
-				double stepDx = stepPos[0] - curCx;
-				double stepDz = stepPos[1] - curCz;
-				double flatProgress = dx * mx + dz * mz;
-				double stepProgress = stepDx * mx + stepDz * mz;
-				if (stepProgress > flatProgress + 1e-5) {
-					dx = stepDx;
-					dy = bestStepTop - minY;
-					dz = stepDz;
+				dx = bestStepDx;
+				dy = bestStepTop - minY;
+				dz = bestStepDz;
+				steppedUp = true;
+			}
+		}
+
+		// 4) Track gentle hull slope after horizontal motion without snapping across step seams.
+		if (!steppedUp && supportedOnDeck && my <= 0.0 && (Math.abs(dx) > 1e-5 || Math.abs(dz) > 1e-5)) {
+			double finalX = curCx + dx;
+			double finalZ = curCz + dz;
+			double slopeFloorY = Double.NaN;
+			for (WorldObb obb : obbs) {
+				if (!overlapsHorizontal(obb, finalX, newMinY, finalZ, pxHalf, pzHalf, 1e-4)) {
+					continue;
 				}
+				double topY = obb.topSurfaceYAt(finalX, finalZ);
+				if (Math.abs(topY - newMinY) <= 0.06) {
+					if (Double.isNaN(slopeFloorY) || topY > slopeFloorY) {
+						slopeFloorY = topY;
+					}
+				}
+			}
+			if (!Double.isNaN(slopeFloorY)) {
+				double slopeDy = slopeFloorY - minY;
+				dy = Math.abs(slopeDy) < 1e-5 ? 0.0 : slopeDy;
 			}
 		}
 
@@ -848,6 +900,33 @@ public final class VehicleCollisionHelper {
 		return Math.abs(lx) < ex && Math.abs(lz) < ez;
 	}
 
+	private static boolean isHorizontallyClear(
+		double x, double z,
+		double footY, double headY,
+		double pxHalf, double pzHalf,
+		List<WorldObb> obbs
+	) {
+		double midY = 0.5 * (footY + headY);
+		for (WorldObb obb : obbs) {
+			double topY = obb.topSurfaceYAt(x, z);
+			double botY = obb.botSurfaceYAt(x, z);
+			if (footY >= topY - 0.04 || headY <= botY + 0.03) {
+				continue;
+			}
+			double rx = x - obb.cx();
+			double ry = midY - obb.cy();
+			double rz = z - obb.cz();
+			double lx = rx * obb.axisX().x + ry * obb.axisX().y + rz * obb.axisX().z;
+			double lz = rx * obb.axisZ().x + ry * obb.axisZ().y + rz * obb.axisZ().z;
+			double ex = (double) obb.hx() + Math.abs(obb.axisX().x) * pxHalf + Math.abs(obb.axisX().z) * pzHalf;
+			double ez = (double) obb.hz() + Math.abs(obb.axisZ().x) * pxHalf + Math.abs(obb.axisZ().z) * pzHalf;
+			if (ex - Math.abs(lx) > 2e-4 && ez - Math.abs(lz) > 2e-4) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private static double[] resolveHorizontal(
 		double startX, double startZ,
 		double targetX, double targetZ,
@@ -864,7 +943,7 @@ public final class VehicleCollisionHelper {
 			for (WorldObb obb : obbs) {
 				double topY = obb.topSurfaceYAt(tx, tz);
 				double botY = obb.botSurfaceYAt(tx, tz);
-				if (footY >= topY - 0.03 || headY <= botY + 0.03) {
+				if (footY >= topY - 0.04 || headY <= botY + 0.03) {
 					continue;
 				}
 				double rx = tx - obb.cx();

@@ -315,6 +315,28 @@ class GeoAndTrackSolverTest {
 			"drooped middle wheels over a gap should sag track lower than wheel chord alone: rest="
 				+ avgRestMidGap + " sagged=" + avgSaggedMid
 		);
+
+		// Steep adjacent wheel height delta (+5 u compressed next to -5 u drooped) must wrap cleanly
+		// around the lower wheel rim without slicing inside either wheel's tire radius.
+		float[] steepStep = neutral.clone();
+		steepStep[2] = 5.0f;
+		steepStep[3] = -5.0f;
+		List<TrackLinkPose> wrapped = TrackSplineSolver.solve(side, steepStep, 0.0f);
+		float[] c2 = side.roadwheelCenters().get(2);
+		float[] c3 = side.roadwheelCenters().get(3);
+		float w2z = c2[2];
+		float w2y = c2[1] + 5.0f;
+		float w3z = c3[2];
+		float w3y = c3[1] - 5.0f;
+		float minTireClearance = side.roadwheelRadius() - 0.15f;
+		for (TrackLinkPose link : wrapped) {
+			if (link.y() < 14.0f && link.z() >= w2z && link.z() <= w3z) {
+				float d2 = (float) Math.hypot(link.z() - w2z, link.y() - w2y);
+				float d3 = (float) Math.hypot(link.z() - w3z, link.y() - w3y);
+				assertTrue(d2 >= minTireClearance, "lower track link cut into compressed wheel 2: d=" + d2 + " link=" + link);
+				assertTrue(d3 >= minTireClearance, "lower track link cut into drooped wheel 3: d=" + d3 + " link=" + link);
+			}
+		}
 	}
 
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {

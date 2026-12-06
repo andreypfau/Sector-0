@@ -299,4 +299,86 @@ class VehicleCollisionAndShakeTest {
 		shake.onHardBump(4.5f);
 		assertTrue(shake.trauma() > 0.15f);
 	}
+
+	@Test
+	void walkingIntoTurretFromMidHullDeckProducesZeroVerticalBounce() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = worldWithAbrams(0.0, 64.0, 0.0, 0.0f);
+
+		// 1. Standing on mid-hull deck (y = 65.45) beside right turret cheek and walking straight into it for 20 ticks.
+		var va = assets.get("m1a2_sepv3_abrams");
+		var veh = world.vehicles().iterator().next();
+		var pose = com.sector0.client.render.Sector0WorldRenderer.interpolatePoseNs(veh, va, FRAME_NS);
+		var turretObb = VehicleCollisionHelper.buildTurretEnvelopeObb(pose, va.spec(), false).orElseThrow();
+		double turretMaxX = turretObb.cx() + turretObb.hx();
+
+		double cx = turretMaxX + 0.32;
+		double minY = 65.45;
+		double cz = 0.0;
+		for (int tick = 0; tick < 20; tick++) {
+			double[] move = VehicleCollisionHelper.resolvePlayerMovement(
+				cx - 0.30, minY, cz - 0.30,
+				cx + 0.30, minY + 1.80, cz + 0.30,
+				-0.15, -0.0784, 0.0,
+				0.6f, true, world, assets, FRAME_NS
+			);
+			assertTrue(Math.abs(move[1]) < 1e-4, "expected zero vertical bounce at tick " + tick + ", dy=" + move[1]);
+			cx += move[0];
+			minY += move[1];
+			cz += move[2];
+			assertTrue(cx - 0.30 >= turretMaxX - 0.005, "player must not penetrate turret cheek at tick " + tick + ", minX=" + (cx - 0.30) + " turretMaxX=" + turretMaxX);
+		}
+		assertEquals(65.45, minY, 1e-4);
+
+		// 2. Walking forward along turret cheek starting near rear-deck seam (z = 1.85) while pressing into turret: zero seam bounce.
+		cx = turretMaxX + 0.32;
+		minY = 65.45;
+		cz = 1.85;
+		for (int tick = 0; tick < 20; tick++) {
+			double[] move = VehicleCollisionHelper.resolvePlayerMovement(
+				cx - 0.30, minY, cz - 0.30,
+				cx + 0.30, minY + 1.80, cz + 0.30,
+				-0.10, -0.0784, -0.08,
+				0.6f, true, world, assets, FRAME_NS
+			);
+			assertTrue(Math.abs(move[1]) < 1e-4, "expected zero vertical seam bounce at tick " + tick + ", dy=" + move[1]);
+			cx += move[0];
+			minY += move[1];
+			cz += move[2];
+			assertTrue(cx - 0.30 >= turretMaxX - 0.005, "player must slide cleanly outside turret cheek at tick " + tick + ", minX=" + (cx - 0.30));
+		}
+		assertEquals(65.45, minY, 1e-4);
+		assertTrue(cz < 0.5, "player should slide smoothly forward along the turret side, final z=" + cz);
+	}
+
+	@Test
+	void coaxMgFireAndBulletImpactsStaySubtleWithoutExplosionShake() {
+		CameraShakeController shake = new CameraShakeController();
+
+		// Continuous 7.62mm Coax MG burst stays subtle (trauma <= 0.09, zero pitch kick).
+		for (int i = 0; i < 40; i++) {
+			shake.onOwnCannonFire(7.62f, true);
+		}
+		assertTrue(shake.trauma() <= 0.09f + 1e-6f, "7.62mm coax trauma must stay subtle, got " + shake.trauma());
+		ShakeOffset coaxOffset = shake.sample(0.016f);
+		assertTrue(Math.abs(coaxOffset.pitchDeg()) < 0.05f, "7.62mm coax must not pitch-kick camera, got " + coaxOffset.pitchDeg());
+
+		// Continuous 12.7mm CROWS burst also stays subtle (trauma <= 0.09).
+		shake.reset();
+		for (int i = 0; i < 40; i++) {
+			shake.onOwnCannonFire(12.7f, true);
+		}
+		assertTrue(shake.trauma() <= 0.09f + 1e-6f, "12.7mm CROWS trauma must stay <= 0.09, got " + shake.trauma());
+
+		// Nearby bullet hits (NON_PENETRATION / RICOCHET / PENETRATION) must NEVER trigger explosion shake.
+		shake.reset();
+		shake.onNearbyImpact(8.0, ImpactKind.NON_PENETRATION);
+		shake.onNearbyImpact(8.0, ImpactKind.RICOCHET);
+		shake.onNearbyImpact(8.0, ImpactKind.PENETRATION);
+		assertEquals(0.0f, shake.trauma(), 1e-6f, "bullet impacts must not trigger nearby explosion shake");
+
+		// Explosive impacts (TERRAIN_BLAST / BLOWOUT / TURRET_TOSS) still trigger nearby blast shake.
+		shake.onNearbyImpact(10.0, ImpactKind.TERRAIN_BLAST);
+		assertTrue(shake.trauma() > 0.30f, "terrain blast should still shake nearby vehicles, got " + shake.trauma());
+	}
 }

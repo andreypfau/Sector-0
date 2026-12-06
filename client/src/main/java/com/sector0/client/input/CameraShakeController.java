@@ -54,16 +54,31 @@ public final class CameraShakeController {
 			kickRollDeg = kickParity * (firstPersonOptics ? 0.70f : 0.42f);
 			kickAgeS = 0.0f;
 			kickDurationS = 0.28f;
-		} else if (caliberMm >= 10.0f) {
-			float target = Math.min(0.32f, trauma + (firstPersonOptics ? 0.09f : 0.05f));
+		} else if (caliberMm >= 15.0f) {
+			float target = Math.min(0.28f, trauma + (firstPersonOptics ? 0.08f : 0.05f));
 			trauma = Math.max(trauma, target);
 			if (kickDurationS <= 0.0f || kickAgeS >= kickDurationS) {
-				kickPitchDeg = firstPersonOptics ? -0.18f : -0.10f;
-				kickYawDeg = kickParity * 0.06f;
-				kickRollDeg = kickParity * 0.08f;
+				kickPitchDeg = firstPersonOptics ? -0.14f : -0.08f;
+				kickYawDeg = kickParity * 0.05f;
+				kickRollDeg = kickParity * 0.07f;
 				kickAgeS = 0.0f;
-				kickDurationS = 0.09f;
+				kickDurationS = 0.08f;
 			}
+		} else if (caliberMm >= 10.0f) {
+			// 12.7mm heavy MG: subtle micro-vibration only (capped <= 0.09 trauma).
+			float cap = firstPersonOptics ? 0.09f : 0.065f;
+			trauma = Math.max(trauma, Math.min(cap, trauma + 0.035f));
+			if (kickDurationS <= 0.0f || kickAgeS >= kickDurationS) {
+				kickPitchDeg = -0.04f;
+				kickYawDeg = kickParity * 0.015f;
+				kickRollDeg = kickParity * 0.02f;
+				kickAgeS = 0.0f;
+				kickDurationS = 0.05f;
+			}
+		} else {
+			// 7.62mm coax MG: ultra-subtle tactile rumble with zero pitch kick.
+			float cap = firstPersonOptics ? 0.06f : 0.04f;
+			trauma = Math.max(trauma, Math.min(cap, trauma + 0.025f));
 		}
 	}
 
@@ -91,6 +106,15 @@ public final class CameraShakeController {
 				kickDurationS = 0.22f;
 			}
 			case TERRAIN_BLAST -> addTrauma(0.40f);
+		}
+	}
+
+	public void onNearbyImpact(double distanceM, ImpactKind kind) {
+		// Only explosive/catastrophic impacts shake nearby vehicles; bullet hits must not trigger blast shake.
+		if (kind == ImpactKind.TERRAIN_BLAST
+			|| kind == ImpactKind.TURRET_TOSS
+			|| kind == ImpactKind.BLOWOUT) {
+			onNearbyExplosion(distanceM, 0.60f);
 		}
 	}
 

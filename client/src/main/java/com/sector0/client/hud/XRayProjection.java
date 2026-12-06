@@ -7,6 +7,7 @@ import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.ModuleKind;
+import com.sector0.client.model.VehicleSpec.TrackSideDef;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
@@ -17,24 +18,30 @@ import com.sector0.client.protocol.Sector0Messages.XRayHit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 /**
- * Pure-Java animated 3D-to-2D X-ray hitcam projector orienting the camera toward the struck side
- * orthogonal to the shell trajectory and driving War Thunder's 4.0 s penetration timeline:
- * incoming shell + flash (0..0.22 s), expanding spall cone (0.22..0.60 s), sequential module
- * damage reveal (0.30..0.85 s), steady summary (0.85..3.40 s), and smooth fade-out (3.40..4.00 s).
+ * Pure-Java cached 3D-to-2D X-ray hitcam projector orienting the camera toward the struck side
+ * nearly orthogonal to the shell trajectory and building a clean military cutaway silhouette
+ * (track run, sloped hull/glacis, rotated turret, barrel, separated internal modules, impact vector,
+ * and up to 10 crisp spall rays). Static 3D bone solving and silhouette projection are cached ONCE
+ * per {@link XRayHit} instance + viewport size so subsequent frames cost &lt; 0.01 ms.
  */
 public final class XRayProjection {
-	public static final int DEFAULT_WIDTH = 140;
-	public static final int DEFAULT_HEIGHT = 100;
+	public static final int DEFAULT_WIDTH = 164;
+	public static final int DEFAULT_HEIGHT = 74;
 	public static final float DISPLAY_DURATION_S = 4.0f;
+	public static final int MAX_SPALL_RAYS = 10;
+	public static final int MAX_DAMAGED_CALLOUTS = 4;
 
 	private static final float SHELL_END_S = 0.22f;
 	private static final float SPALL_START_S = 0.22f;
@@ -42,14 +49,14 @@ public final class XRayProjection {
 	private static final float MODULE_REVEAL_START_S = 0.30f;
 	private static final float MODULE_REVEAL_END_S = 0.85f;
 	private static final float FADE_START_S = 3.40f;
-	private static final float BOX_PADDING_PX = 6.0f;
-	private static final float INCOMING_STREAK_LEN_M = 1.85f;
+	private static final float BOX_PADDING_PX = 5.0f;
+	private static final float INCOMING_STREAK_LEN_M = 1.65f;
+	private static final int CUTAWAY_BAND_STEP_PX = 2;
+	private static final int CACHE_CAPACITY = 4;
 
-	private static final int[][] BOX_EDGES = {
-		{0, 1}, {1, 3}, {3, 2}, {2, 0},
-		{4, 5}, {5, 7}, {7, 6}, {6, 4},
-		{0, 4}, {1, 5}, {2, 6}, {3, 7}
-	};
+	private static final int TRACK_FILL_ARGB = 0x7A1A232A;
+	private static final int HULL_FILL_ARGB = 0x8615222C;
+	private static final int TURRET_FILL_ARGB = 0x941E303E;
 
 	public enum DamageTier {
 		HEALTHY,
@@ -59,6 +66,15 @@ public final class XRayProjection {
 	}
 
 	public record ProjectedSegment(float x0, float y0, float x1, float y1) {
+	}
+
+	/**
+	 * Cached horizontal fill band inside the cutaway viewport (relative pixel coordinates).
+	 */
+	public record CutawaySpan(int x0, int x1, int y0, int y1, int argb) {
+	}
+
+	public record ModuleCallout(String id, String tag, DamageTier tier, int colorArgb) {
 	}
 
 	public record ProjectedModule(
@@ -86,9 +102,12 @@ public final class XRayProjection {
 		float entryFlashAlpha,
 		float spallProgress,
 		float moduleRevealProgress,
+		List<CutawaySpan> cutawaySpans,
 		List<ProjectedSegment> hullOutline,
 		List<ProjectedSegment> turretOutline,
+		ProjectedSegment barrelSegment,
 		List<ProjectedModule> modules,
+		List<ModuleCallout> damagedCallouts,
 		float[] incomingStart,
 		float[] entryPoint,
 		List<float[]> pathPoints,
@@ -102,21 +121,82 @@ public final class XRayProjection {
 	) {
 	}
 
-	private record Segment3D(Vector3f a, Vector3f b) {
+	private record CachedModuleGeometry(
+		String id,
+		ModuleKind kind,
+		float cx,
+		float cy,
+		float halfW,
+		float halfH,
+		boolean damagedByHit,
+		float deltaHpRatio,
+		boolean deltaDestroyed,
+		int hitRank,
+		int hitCount
+	) {
+	}
+
+	private record StaticXRayCache(
+		XRayHit hitRef,
+		VehicleSpec specRef,
+		GeoModel geoRef,
+		int width,
+		int height,
+		float viewYawRad,
+		List<CutawaySpan> cutawaySpans,
+		List<ProjectedSegment> hullOutline,
+		List<ProjectedSegment> turretOutline,
+		ProjectedSegment barrelSegment,
+		List<CachedModuleGeometry> modules,
+		List<ModuleCallout> damagedCallouts,
+		float[] incomingStart,
+		float[] entryPoint,
+		List<float[]> fullPath2d,
+		List<ProjectedSegment> fullSpall2d,
+		String verdictLabel
+	) {
 	}
 
 	private record ModuleRecord(
 		ModuleDef def,
 		Vector3f centerHull,
 		Vector3f halfHull,
-		float hpRatio,
-		boolean destroyed,
+		float deltaHpRatio,
+		boolean deltaDestroyed,
 		boolean damagedByHit,
 		float distFromEntry
 	) {
 	}
 
+	private static final StaticXRayCache[] CACHE = new StaticXRayCache[CACHE_CAPACITY];
+	private static int cacheCursor;
+	private static long cacheHits;
+	private static long cacheMisses;
+
 	private XRayProjection() {
+	}
+
+	static void clearCacheForTests() {
+		synchronized (CACHE) {
+			for (int i = 0; i < CACHE.length; i++) {
+				CACHE[i] = null;
+			}
+			cacheCursor = 0;
+			cacheHits = 0L;
+			cacheMisses = 0L;
+		}
+	}
+
+	static long cacheHitCount() {
+		synchronized (CACHE) {
+			return cacheHits;
+		}
+	}
+
+	static long cacheMissCount() {
+		synchronized (CACHE) {
+			return cacheMisses;
+		}
 	}
 
 	public static boolean isExpired(float ageSeconds) {
@@ -182,15 +262,38 @@ public final class XRayProjection {
 
 	public static int colorForTier(DamageTier tier) {
 		return switch (tier) {
-			case HEALTHY -> 0xFF568E7A;
-			case LIGHT_DAMAGE -> 0xFFE8C840;
-			case HEAVY_DAMAGE -> 0xFFF07428;
-			case DESTROYED -> 0xFFC82428;
+			case HEALTHY -> 0xFF546878;
+			case LIGHT_DAMAGE -> 0xFFF0CE38;
+			case HEAVY_DAMAGE -> 0xFFF27A22;
+			case DESTROYED -> 0xFFE42A2E;
 		};
 	}
 
 	public static int moduleColorArgb(float hpRatio, boolean destroyed) {
 		return colorForTier(classifyDamage(hpRatio, destroyed));
+	}
+
+	/**
+	 * Formats a concise tactical tag for struck-module callouts below the cutaway.
+	 */
+	public static String formatModuleCalloutTag(String moduleId) {
+		if (moduleId == null || moduleId.isEmpty()) {
+			return "MOD";
+		}
+		String lower = moduleId.toLowerCase(Locale.ROOT);
+		if (lower.equals("breech")) return "BREECH";
+		if (lower.equals("gunner")) return "GUNNER";
+		if (lower.equals("commander")) return "CMDR";
+		if (lower.equals("loader")) return "LOADER";
+		if (lower.equals("driver")) return "DRIVER";
+		if (lower.equals("engine")) return "ENGINE";
+		if (lower.equals("transmission")) return "TRANS";
+		if (lower.equals("turret_ring") || lower.equals("turret_drive")) return "RING";
+		if (lower.contains("ammo")) return "AMMO";
+		if (lower.contains("fuel")) return "FUEL";
+		if (lower.contains("track")) return "TRACK";
+		String upper = moduleId.toUpperCase(Locale.ROOT);
+		return upper.length() > 6 ? upper.substring(0, 6) : upper;
 	}
 
 	/**
@@ -252,7 +355,6 @@ public final class XRayProjection {
 		float tz = dir.z;
 		float hLen = (float) Math.hypot(tx, tz);
 		if (hLen < 1e-4f) {
-			// Vertical hit: fall back to viewing from the struck quadrant of entry.
 			tx = -entry.x;
 			tz = -entry.z;
 			hLen = (float) Math.hypot(tx, tz);
@@ -265,7 +367,6 @@ public final class XRayProjection {
 		tx /= hLen;
 		tz /= hLen;
 
-		// Incoming vector points back toward the striker (struck side); perpendicular shows full path length.
 		float inX = -tx;
 		float inZ = -tz;
 		float pLeftX = -tz;
@@ -280,7 +381,6 @@ public final class XRayProjection {
 			px = dotLeft >= 0.0f ? pLeftX : pRightX;
 			pz = dotLeft >= 0.0f ? pLeftZ : pRightZ;
 		} else {
-			// Centerline front/rear hit: bias toward front-quarter / right-quarter for stable 3/4 view.
 			px = pRightX;
 			pz = pRightZ;
 		}
@@ -317,15 +417,153 @@ public final class XRayProjection {
 			return Optional.empty();
 		}
 
+		StaticXRayCache cached = getOrBuildStaticCache(hit, spec, geo, width, height);
+
 		float alpha = fadeAlpha(ageSeconds);
 		float shellProg = shellProgress(ageSeconds);
 		float flashAlpha = entryFlashAlpha(ageSeconds);
 		float spallProg = spallProgress(ageSeconds);
 		float modRevealProg = moduleRevealProgress(ageSeconds);
 
+		Map<String, ModuleStatusEntry> statusById = null;
+		if (vehicleModuleHealth != null && !vehicleModuleHealth.isEmpty()) {
+			statusById = new HashMap<>(vehicleModuleHealth.size() * 2);
+			for (ModuleStatusEntry entry : vehicleModuleHealth) {
+				statusById.put(entry.id(), entry);
+			}
+		}
+
+		List<ProjectedModule> modules = new ArrayList<>(cached.modules().size());
+		for (CachedModuleGeometry m : cached.modules()) {
+			float hpRatio;
+			boolean destroyed;
+			if (m.damagedByHit()) {
+				hpRatio = m.deltaHpRatio();
+				destroyed = m.deltaDestroyed();
+			} else if (statusById != null) {
+				ModuleStatusEntry st = statusById.get(m.id());
+				if (st != null) {
+					hpRatio = Math.clamp(st.hpRatio(), 0.0f, 1.0f);
+					destroyed = st.destroyed() || hpRatio <= 0.0f;
+				} else {
+					hpRatio = 1.0f;
+					destroyed = false;
+				}
+			} else {
+				hpRatio = 1.0f;
+				destroyed = false;
+			}
+
+			DamageTier finalTier = classifyDamage(hpRatio, destroyed);
+			int modColor;
+			float modReveal;
+			if (m.damagedByHit()) {
+				float startT = MODULE_REVEAL_START_S + 0.30f * ((float) m.hitRank() / m.hitCount());
+				modReveal = Math.clamp((ageSeconds - startT) / 0.25f, 0.0f, 1.0f);
+				modColor = animatedDamageColor(finalTier, modReveal);
+			} else {
+				modReveal = 1.0f;
+				modColor = colorForTier(finalTier);
+			}
+
+			modules.add(new ProjectedModule(
+				m.id(),
+				m.kind(),
+				m.cx(), m.cy(), m.halfW(), m.halfH(),
+				hpRatio,
+				destroyed,
+				m.damagedByHit(),
+				finalTier,
+				modColor,
+				modReveal
+			));
+		}
+
+		List<float[]> animatedPath2d = sliceAnimatedPath(cached.fullPath2d(), ageSeconds);
+		List<ProjectedSegment> animatedSpall2d;
+		if (spallProg <= 0.0f || cached.fullSpall2d().isEmpty()) {
+			animatedSpall2d = List.of();
+		} else if (spallProg >= 0.999f) {
+			animatedSpall2d = cached.fullSpall2d();
+		} else {
+			List<ProjectedSegment> scaled = new ArrayList<>(cached.fullSpall2d().size());
+			for (ProjectedSegment seg : cached.fullSpall2d()) {
+				float tx = seg.x0() + (seg.x1() - seg.x0()) * spallProg;
+				float ty = seg.y0() + (seg.y1() - seg.y0()) * spallProg;
+				scaled.add(new ProjectedSegment(seg.x0(), seg.y0(), tx, ty));
+			}
+			animatedSpall2d = List.copyOf(scaled);
+		}
+
+		return Optional.of(new ProjectedXRay(
+			width,
+			height,
+			alpha,
+			cached.viewYawRad(),
+			shellProg,
+			flashAlpha,
+			spallProg,
+			modRevealProg,
+			cached.cutawaySpans(),
+			cached.hullOutline(),
+			cached.turretOutline(),
+			cached.barrelSegment(),
+			List.copyOf(modules),
+			cached.damagedCallouts(),
+			cached.incomingStart(),
+			cached.entryPoint(),
+			animatedPath2d,
+			animatedSpall2d,
+			hit.shellId(),
+			hit.impactKind(),
+			cached.verdictLabel(),
+			hit.effectiveArmorMm(),
+			hit.penetrationMm(),
+			hit.targetKnockedOut()
+		));
+	}
+
+	private static StaticXRayCache getOrBuildStaticCache(
+		XRayHit hit,
+		VehicleSpec spec,
+		GeoModel geo,
+		int width,
+		int height
+	) {
+		synchronized (CACHE) {
+			for (StaticXRayCache entry : CACHE) {
+				if (entry != null
+					&& entry.hitRef() == hit
+					&& entry.specRef() == spec
+					&& entry.geoRef() == geo
+					&& entry.width() == width
+					&& entry.height() == height) {
+					cacheHits++;
+					return entry;
+				}
+			}
+		}
+
+		StaticXRayCache built = buildStaticCache(hit, spec, geo, width, height);
+		synchronized (CACHE) {
+			cacheMisses++;
+			CACHE[cacheCursor] = built;
+			cacheCursor = (cacheCursor + 1) % CACHE_CAPACITY;
+		}
+		return built;
+	}
+
+	private static StaticXRayCache buildStaticCache(
+		XRayHit hit,
+		VehicleSpec spec,
+		GeoModel geo,
+		int width,
+		int height
+	) {
 		float viewYawRad = computeStruckSideViewYawRad(hit);
+		// Slight 12-deg elevation keeps cutaway silhouette readable with clear vertical hull/turret separation.
 		Quaternionf viewRot = new Quaternionf()
-			.rotateX((float) Math.toRadians(20.0))
+			.rotateX((float) Math.toRadians(12.0))
 			.rotateY(-viewYawRad);
 
 		float u = Float.isFinite(spec.unitsPerMeter()) && spec.unitsPerMeter() > 0.0f
@@ -343,28 +581,23 @@ public final class XRayProjection {
 		);
 		Map<String, Matrix4f> bones = VehicleRigSolver.solveHullLocalBones(geo, spec, targetPose);
 
-		// Collect 3D hull-local wireframe segments & modules to compute uniform viewport fit.
-		List<Vector3f> viewSamples = new ArrayList<>();
-		List<Segment3D> hullSegs3d = buildHullSegments(spec, bones, invU);
-		List<Segment3D> turretSegs3d = buildTurretSegments(spec, bones, invU);
-		for (Segment3D s : hullSegs3d) {
-			collectViewSample(viewRot, s.a(), viewSamples);
-			collectViewSample(viewRot, s.b(), viewSamples);
-		}
-		for (Segment3D s : turretSegs3d) {
-			collectViewSample(viewRot, s.a(), viewSamples);
-			collectViewSample(viewRot, s.b(), viewSamples);
+		List<Vector3f> trackPts3d = buildTrackSilhouettePoints(spec, bones);
+		List<Vector3f> hullPts3d = buildHullSilhouettePoints(spec, invU);
+		List<Vector3f> turretPts3d = buildTurretSilhouettePoints(spec, bones, invU);
+		Vector3f[] barrelPts3d = buildBarrelEndpoints(spec, bones);
+
+		List<Vector3f> viewSamples = new ArrayList<>(64);
+		for (Vector3f p : trackPts3d) collectViewSample(viewRot, p, viewSamples);
+		for (Vector3f p : hullPts3d) collectViewSample(viewRot, p, viewSamples);
+		for (Vector3f p : turretPts3d) collectViewSample(viewRot, p, viewSamples);
+		if (barrelPts3d != null) {
+			collectViewSample(viewRot, barrelPts3d[0], viewSamples);
+			collectViewSample(viewRot, barrelPts3d[1], viewSamples);
 		}
 
 		Map<String, ModuleDamageDelta> deltasById = new HashMap<>();
 		for (ModuleDamageDelta delta : hit.moduleDeltas()) {
 			deltasById.put(delta.id(), delta);
-		}
-		Map<String, ModuleStatusEntry> statusById = new HashMap<>();
-		if (vehicleModuleHealth != null) {
-			for (ModuleStatusEntry entry : vehicleModuleHealth) {
-				statusById.put(entry.id(), entry);
-			}
 		}
 
 		Vector3f entry3d = safeVec3(hit.entryPoint());
@@ -391,24 +624,15 @@ public final class XRayProjection {
 				Math.abs(mod.halfExtents()[2]) * invU
 			);
 			collectViewSample(viewRot, center, viewSamples);
-			collectViewSample(viewRot, new Vector3f(center.x - half.x, center.y - half.y, center.z - half.z), viewSamples);
-			collectViewSample(viewRot, new Vector3f(center.x + half.x, center.y + half.y, center.z + half.z), viewSamples);
 
 			ModuleDamageDelta delta = deltasById.get(mod.id());
-			ModuleStatusEntry status = statusById.get(mod.id());
-			float hpRatio;
-			boolean destroyed;
+			float hpRatio = 1.0f;
+			boolean destroyed = false;
 			boolean damagedByHit = delta != null;
 			if (delta != null) {
 				float maxHp = delta.maxHp() > 1e-4f ? delta.maxHp() : Math.max(mod.hp(), 1.0f);
 				hpRatio = Math.clamp(delta.newHp() / maxHp, 0.0f, 1.0f);
 				destroyed = delta.destroyed() || hpRatio <= 0.0f;
-			} else if (status != null) {
-				hpRatio = Math.clamp(status.hpRatio(), 0.0f, 1.0f);
-				destroyed = status.destroyed() || hpRatio <= 0.0f;
-			} else {
-				hpRatio = 1.0f;
-				destroyed = false;
 			}
 			modRecords.add(new ModuleRecord(mod, center, half, hpRatio, destroyed, damagedByHit, center.distance(entry3d)));
 		}
@@ -421,11 +645,16 @@ public final class XRayProjection {
 			path3d.add(v);
 			collectViewSample(viewRot, v, viewSamples);
 		}
-		List<Segment3D> fullSpall3d = new ArrayList<>(hit.spallRays().size());
-		for (SpallRay ray : hit.spallRays()) {
+
+		List<SpallRay> rawSpall = hit.spallRays();
+		int spallTake = Math.min(rawSpall.size(), MAX_SPALL_RAYS);
+		List<Vector3f[]> spall3d = new ArrayList<>(spallTake);
+		for (int i = 0; i < spallTake; i++) {
+			int srcIdx = spallTake == rawSpall.size() ? i : (i * rawSpall.size()) / spallTake;
+			SpallRay ray = rawSpall.get(srcIdx);
 			Vector3f o = safeVec3(ray.origin());
 			Vector3f e = safeVec3(ray.end());
-			fullSpall3d.add(new Segment3D(o, e));
+			spall3d.add(new Vector3f[] {o, e});
 			collectViewSample(viewRot, o, viewSamples);
 			collectViewSample(viewRot, e, viewSamples);
 		}
@@ -446,17 +675,37 @@ public final class XRayProjection {
 		}
 		float spanVx = Math.max(maxVx - minVx, 0.5f);
 		float spanVy = Math.max(maxVy - minVy, 0.5f);
-		float pad = Math.min(BOX_PADDING_PX, Math.min(width, height) * 0.2f);
+		float pad = Math.min(BOX_PADDING_PX, Math.min(width, height) * 0.16f);
 		float innerW = Math.max(1.0f, width - 2.0f * pad);
 		float innerH = Math.max(1.0f, height - 2.0f * pad);
 		float scale = Math.min(innerW / spanVx, innerH / spanVy);
 		float midVx = 0.5f * (minVx + maxVx);
 		float midVy = 0.5f * (minVy + maxVy);
 
-		List<ProjectedSegment> hullOutline = projectSegments(viewRot, hullSegs3d, midVx, midVy, scale, width, height);
-		List<ProjectedSegment> turretOutline = projectSegments(viewRot, turretSegs3d, midVx, midVy, scale, width, height);
+		// Build clean 2D convex outer contours + cached 2px horizontal cutaway fill bands (zero internal wireframe soup).
+		List<float[]> trackPoly = convexHull2d(projectPoints(viewRot, trackPts3d, midVx, midVy, scale, width, height));
+		List<float[]> hullPoly = convexHull2d(projectPoints(viewRot, hullPts3d, midVx, midVy, scale, width, height));
+		List<float[]> turretPoly = convexHull2d(projectPoints(viewRot, turretPts3d, midVx, midVy, scale, width, height));
 
-		// Rank hit modules by distance from impact entry for sequential yellow -> orange -> red/black reveal.
+		List<CutawaySpan> cutawaySpans = new ArrayList<>(40);
+		rasterizePolygonSpans(trackPoly, width, height, TRACK_FILL_ARGB, cutawaySpans);
+		rasterizePolygonSpans(hullPoly, width, height, HULL_FILL_ARGB, cutawaySpans);
+		rasterizePolygonSpans(turretPoly, width, height, TURRET_FILL_ARGB, cutawaySpans);
+
+		List<ProjectedSegment> hullOutline = new ArrayList<>(16);
+		appendPolygonEdges(trackPoly, hullOutline);
+		appendPolygonEdges(hullPoly, hullOutline);
+
+		List<ProjectedSegment> turretOutline = new ArrayList<>(12);
+		appendPolygonEdges(turretPoly, turretOutline);
+		ProjectedSegment barrelSegment = null;
+		if (barrelPts3d != null) {
+			float[] b0 = projectPoint(viewRot, barrelPts3d[0], midVx, midVy, scale, width, height);
+			float[] b1 = projectPoint(viewRot, barrelPts3d[1], midVx, midVy, scale, width, height);
+			barrelSegment = new ProjectedSegment(b0[0], b0[1], b1[0], b1[1]);
+			turretOutline.add(barrelSegment);
+		}
+
 		List<ModuleRecord> hitModsSorted = modRecords.stream()
 			.filter(ModuleRecord::damagedByHit)
 			.sorted(Comparator.comparingDouble(ModuleRecord::distFromEntry))
@@ -467,7 +716,7 @@ public final class XRayProjection {
 		}
 		int hitCount = Math.max(1, hitModsSorted.size());
 
-		List<ProjectedModule> modules = new ArrayList<>(modRecords.size());
+		List<CachedModuleGeometry> cachedModules = new ArrayList<>(modRecords.size());
 		for (ModuleRecord rec : modRecords) {
 			float[] c = projectPoint(viewRot, rec.centerHull(), midVx, midVy, scale, width, height);
 			float[] corner = projectPoint(
@@ -476,36 +725,28 @@ public final class XRayProjection {
 				midVx, midVy, scale, width, height
 			);
 			float maxExt = Math.max(Math.abs(rec.halfHull().x), Math.max(Math.abs(rec.halfHull().y), Math.abs(rec.halfHull().z))) * scale;
-			float hw = Math.clamp(Math.max(Math.abs(corner[0] - c[0]), maxExt * 0.65f), 2.5f, Math.max(2.5f, width * 0.25f));
-			float hh = Math.clamp(Math.max(Math.abs(corner[1] - c[1]), maxExt * 0.55f), 2.5f, Math.max(2.5f, height * 0.25f));
+			// Compact well-separated module blocks so neighboring internals never blur into a blob.
+			float maxHw = Math.max(2.5f, Math.min(11.0f, width * 0.16f));
+			float maxHh = Math.max(2.5f, Math.min(8.5f, height * 0.18f));
+			float hw = Math.clamp(Math.max(Math.abs(corner[0] - c[0]) * 0.85f, maxExt * 0.52f), 2.5f, maxHw);
+			float hh = Math.clamp(Math.max(Math.abs(corner[1] - c[1]) * 0.85f, maxExt * 0.45f), 2.5f, maxHh);
 			float cx = Math.clamp(c[0], hw, Math.max(hw, width - hw));
 			float cy = Math.clamp(c[1], hh, Math.max(hh, height - hh));
-
-			DamageTier finalTier = classifyDamage(rec.hpRatio(), rec.destroyed());
-			int modColor;
-			float modReveal;
-			if (rec.damagedByHit()) {
-				int rank = hitOrder.getOrDefault(rec.def().id(), 0);
-				float startT = MODULE_REVEAL_START_S + 0.30f * ((float) rank / hitCount);
-				modReveal = Math.clamp((ageSeconds - startT) / 0.25f, 0.0f, 1.0f);
-				modColor = animatedDamageColor(finalTier, modReveal);
-			} else {
-				modReveal = 1.0f;
-				modColor = colorForTier(finalTier);
-			}
-
-			modules.add(new ProjectedModule(
+			int rank = hitOrder.getOrDefault(rec.def().id(), 0);
+			cachedModules.add(new CachedModuleGeometry(
 				rec.def().id(),
 				rec.def().kind(),
 				cx, cy, hw, hh,
-				rec.hpRatio(),
-				rec.destroyed(),
 				rec.damagedByHit(),
-				finalTier,
-				modColor,
-				modReveal
+				rec.deltaHpRatio(),
+				rec.deltaDestroyed(),
+				rank,
+				hitCount
 			));
 		}
+
+		// Build prioritized callouts for up to 4 most severely damaged modules from this hit.
+		List<ModuleCallout> callouts = buildDamagedCallouts(hit, spec);
 
 		float[] incoming2d = projectPoint(viewRot, incomingStart3d, midVx, midVy, scale, width, height);
 		float[] entry2d = projectPoint(viewRot, entry3d, midVx, midVy, scale, width, height);
@@ -514,43 +755,307 @@ public final class XRayProjection {
 		for (Vector3f pt : path3d) {
 			fullPath2d.add(projectPoint(viewRot, pt, midVx, midVy, scale, width, height));
 		}
-		List<float[]> animatedPath2d = sliceAnimatedPath(fullPath2d, ageSeconds);
 
-		List<ProjectedSegment> spall2d;
-		if (spallProg <= 0.0f) {
-			spall2d = List.of();
-		} else {
-			List<Segment3D> animatedSpall3d = new ArrayList<>(fullSpall3d.size());
-			for (Segment3D ray : fullSpall3d) {
-				Vector3f tip = new Vector3f(ray.a()).lerp(ray.b(), spallProg);
-				animatedSpall3d.add(new Segment3D(ray.a(), tip));
-			}
-			spall2d = projectSegments(viewRot, animatedSpall3d, midVx, midVy, scale, width, height);
+		List<ProjectedSegment> fullSpall2d = new ArrayList<>(spall3d.size());
+		for (Vector3f[] ray : spall3d) {
+			float[] a = projectPoint(viewRot, ray[0], midVx, midVy, scale, width, height);
+			float[] b = projectPoint(viewRot, ray[1], midVx, midVy, scale, width, height);
+			fullSpall2d.add(new ProjectedSegment(a[0], a[1], b[0], b[1]));
 		}
 
-		return Optional.of(new ProjectedXRay(
+		return new StaticXRayCache(
+			hit,
+			spec,
+			geo,
 			width,
 			height,
-			alpha,
 			viewYawRad,
-			shellProg,
-			flashAlpha,
-			spallProg,
-			modRevealProg,
-			hullOutline,
-			turretOutline,
-			List.copyOf(modules),
+			List.copyOf(cutawaySpans),
+			List.copyOf(hullOutline),
+			List.copyOf(turretOutline),
+			barrelSegment,
+			List.copyOf(cachedModules),
+			callouts,
 			incoming2d,
 			entry2d,
-			animatedPath2d,
-			spall2d,
-			hit.shellId(),
-			hit.impactKind(),
-			verdictLabel(hit, spec),
-			hit.effectiveArmorMm(),
-			hit.penetrationMm(),
-			hit.targetKnockedOut()
-		));
+			List.copyOf(fullPath2d),
+			List.copyOf(fullSpall2d),
+			verdictLabel(hit, spec)
+		);
+	}
+
+	private static List<ModuleCallout> buildDamagedCallouts(XRayHit hit, VehicleSpec spec) {
+		if (hit.moduleDeltas().isEmpty()) {
+			return List.of();
+		}
+		List<ModuleDamageDelta> sorted = new ArrayList<>(hit.moduleDeltas());
+		sorted.sort((a, b) -> {
+			float ra = a.destroyed() ? -1.0f : (a.maxHp() > 1e-4f ? a.newHp() / a.maxHp() : 1.0f);
+			float rb = b.destroyed() ? -1.0f : (b.maxHp() > 1e-4f ? b.newHp() / b.maxHp() : 1.0f);
+			return Float.compare(ra, rb);
+		});
+
+		List<ModuleCallout> out = new ArrayList<>(MAX_DAMAGED_CALLOUTS);
+		Set<String> seenTags = new LinkedHashSet<>();
+		for (ModuleDamageDelta d : sorted) {
+			float maxHp = d.maxHp() > 1e-4f
+				? d.maxHp()
+				: spec.findModule(d.id()).map(ModuleDef::hp).orElse(100.0f);
+			float ratio = Math.clamp(d.newHp() / Math.max(maxHp, 1.0f), 0.0f, 1.0f);
+			boolean destroyed = d.destroyed() || ratio <= 0.0f;
+			DamageTier tier = classifyDamage(ratio, destroyed);
+			if (tier == DamageTier.HEALTHY && !destroyed) {
+				// Still show lightly chipped hit modules in yellow if hit explicitly damaged them.
+				tier = DamageTier.LIGHT_DAMAGE;
+			}
+			String tag = formatModuleCalloutTag(d.id());
+			if (!seenTags.add(tag)) {
+				continue;
+			}
+			out.add(new ModuleCallout(d.id(), tag, tier, colorForTier(tier)));
+			if (out.size() >= MAX_DAMAGED_CALLOUTS) {
+				break;
+			}
+		}
+		return List.copyOf(out);
+	}
+
+	private static List<Vector3f> buildTrackSilhouettePoints(VehicleSpec spec, Map<String, Matrix4f> bones) {
+		List<Vector3f> pts = new ArrayList<>(16);
+		appendTrackSidePoints(spec.tracksLeft(), bones, pts);
+		appendTrackSidePoints(spec.tracksRight(), bones, pts);
+		return pts;
+	}
+
+	private static void appendTrackSidePoints(TrackSideDef side, Map<String, Matrix4f> bones, List<Vector3f> out) {
+		Matrix4f bone = bones.get(side.rootBone());
+		if (bone == null) {
+			bone = bones.get("hull_body");
+		}
+		if (bone == null) {
+			return;
+		}
+		float r = Math.max(3.0f, side.roadwheelRadius());
+		float[] idler = side.idlerCenter();
+		float[] sprocket = side.sprocketCenter();
+		out.add(bone.transformPosition(new Vector3f(idler[0], idler[1] + side.idlerRadius() * 0.7f, idler[2] - side.idlerRadius())));
+		out.add(bone.transformPosition(new Vector3f(idler[0], idler[1] - side.idlerRadius() * 0.6f, idler[2] - side.idlerRadius() * 0.5f)));
+		out.add(bone.transformPosition(new Vector3f(sprocket[0], sprocket[1] + side.sprocketRadius() * 0.7f, sprocket[2] + side.sprocketRadius())));
+		out.add(bone.transformPosition(new Vector3f(sprocket[0], sprocket[1] - side.sprocketRadius() * 0.6f, sprocket[2] + side.sprocketRadius() * 0.5f)));
+		List<float[]> wheels = side.roadwheelCenters();
+		if (!wheels.isEmpty()) {
+			float[] first = wheels.getFirst();
+			float[] last = wheels.getLast();
+			out.add(bone.transformPosition(new Vector3f(first[0], first[1] - r, first[2])));
+			out.add(bone.transformPosition(new Vector3f(last[0], last[1] - r, last[2])));
+		}
+	}
+
+	private static List<Vector3f> buildHullSilhouettePoints(VehicleSpec spec, float invU) {
+		float[] halfU = spec.mobility().hullHalfExtentsU();
+		float hx = Math.max(0.7f, Math.abs(halfU[0]) * invU * 0.88f);
+		float hy = Math.max(0.35f, Math.abs(halfU[1]) * invU);
+		float hz = Math.max(1.2f, Math.abs(halfU[2]) * invU);
+
+		float yBelly = 0.45f;
+		float yNose = yBelly + hy * 0.62f;
+		float yDeck = yBelly + hy * 1.48f;
+		float zGlacisTop = -hz * 0.62f;
+
+		// Authentic sloped-glacis tank hull side-profile extruded across left/right sides.
+		float[][] profileYZ = {
+			{yBelly, -hz * 0.80f},
+			{yNose,  -hz},
+			{yDeck,   zGlacisTop},
+			{yDeck,   hz * 0.96f},
+			{yBelly + hy * 0.20f, hz},
+			{yBelly,  hz * 0.84f}
+		};
+		List<Vector3f> pts = new ArrayList<>(profileYZ.length * 2);
+		for (float[] yz : profileYZ) {
+			pts.add(new Vector3f(-hx, yz[0], yz[1]));
+			pts.add(new Vector3f( hx, yz[0], yz[1]));
+		}
+		return pts;
+	}
+
+	private static List<Vector3f> buildTurretSilhouettePoints(
+		VehicleSpec spec,
+		Map<String, Matrix4f> bones,
+		float invU
+	) {
+		List<Vector3f> pts = new ArrayList<>(24);
+		Matrix4f yawBone = bones.get(spec.turret().yawBone());
+		if (yawBone == null) {
+			return pts;
+		}
+		for (ArmorPlateDef p : spec.armorPlates()) {
+			if (p.blastDoor()) {
+				continue;
+			}
+			if (!p.id().startsWith("turret_") && !p.id().startsWith("bustle_")) {
+				continue;
+			}
+			Matrix4f bone = bones.get(p.parentBone());
+			if (bone == null) {
+				continue;
+			}
+			float[] c = p.center();
+			float[] h = p.halfExtents();
+			for (int sx = -1; sx <= 1; sx += 2) {
+				for (int sy = -1; sy <= 1; sy += 2) {
+					for (int sz = -1; sz <= 1; sz += 2) {
+						pts.add(bone.transformPosition(new Vector3f(
+							c[0] + sx * h[0],
+							c[1] + sy * h[1],
+							c[2] + sz * h[2]
+						)));
+					}
+				}
+			}
+		}
+		if (pts.isEmpty()) {
+			float[] halfU = spec.mobility().hullHalfExtentsU();
+			float hx = Math.max(0.5f, Math.abs(halfU[0]) * invU * 0.55f);
+			float hz = Math.max(0.8f, Math.abs(halfU[2]) * invU * 0.48f);
+			float y0 = 1.6f;
+			float y1 = 2.4f;
+			for (int sx = -1; sx <= 1; sx += 2) {
+				for (int sz = -1; sz <= 1; sz += 2) {
+					pts.add(new Vector3f(sx * hx, y0, sz * hz));
+					pts.add(new Vector3f(sx * hx * 0.85f, y1, sz * hz * 0.9f));
+				}
+			}
+		}
+		return pts;
+	}
+
+	private static Vector3f[] buildBarrelEndpoints(VehicleSpec spec, Map<String, Matrix4f> bones) {
+		for (WeaponDef w : spec.weapons()) {
+			if (w.role() == WeaponRole.MAIN_CANNON) {
+				Matrix4f barrelBone = bones.get(w.parentBone());
+				if (barrelBone != null) {
+					float[] mp = w.muzzlePos();
+					Vector3f muzzle = barrelBone.transformPosition(new Vector3f(mp[0], mp[1], mp[2]));
+					Vector3f breech = barrelBone.transformPosition(new Vector3f(mp[0], mp[1], mp[2] + 64.0f));
+					return new Vector3f[] {breech, muzzle};
+				}
+				break;
+			}
+		}
+		return null;
+	}
+
+	private static List<float[]> projectPoints(
+		Quaternionf viewRot,
+		List<Vector3f> pts,
+		float midVx,
+		float midVy,
+		float scale,
+		int width,
+		int height
+	) {
+		List<float[]> out = new ArrayList<>(pts.size());
+		for (Vector3f p : pts) {
+			out.add(projectPoint(viewRot, p, midVx, midVy, scale, width, height));
+		}
+		return out;
+	}
+
+	/**
+	 * Computes a clean 2D convex outer contour via Andrew's monotone chain (deduplicated).
+	 */
+	private static List<float[]> convexHull2d(List<float[]> pts) {
+		if (pts.size() <= 3) {
+			return pts;
+		}
+		List<float[]> sorted = new ArrayList<>(pts);
+		sorted.sort((a, b) -> {
+			int cmp = Float.compare(a[0], b[0]);
+			return cmp != 0 ? cmp : Float.compare(a[1], b[1]);
+		});
+
+		List<float[]> lower = new ArrayList<>(sorted.size());
+		for (float[] p : sorted) {
+			while (lower.size() >= 2 && cross2d(lower.get(lower.size() - 2), lower.get(lower.size() - 1), p) <= 0.0f) {
+				lower.remove(lower.size() - 1);
+			}
+			lower.add(p);
+		}
+		List<float[]> upper = new ArrayList<>(sorted.size());
+		for (int i = sorted.size() - 1; i >= 0; i--) {
+			float[] p = sorted.get(i);
+			while (upper.size() >= 2 && cross2d(upper.get(upper.size() - 2), upper.get(upper.size() - 1), p) <= 0.0f) {
+				upper.remove(upper.size() - 1);
+			}
+			upper.add(p);
+		}
+		lower.remove(lower.size() - 1);
+		upper.remove(upper.size() - 1);
+		lower.addAll(upper);
+		return lower;
+	}
+
+	private static float cross2d(float[] o, float[] a, float[] b) {
+		return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+	}
+
+	private static void appendPolygonEdges(List<float[]> poly, List<ProjectedSegment> out) {
+		int n = poly.size();
+		if (n < 2) {
+			return;
+		}
+		for (int i = 0; i < n; i++) {
+			float[] a = poly.get(i);
+			float[] b = poly.get((i + 1) % n);
+			if (Math.hypot(b[0] - a[0], b[1] - a[1]) >= 1.25f) {
+				out.add(new ProjectedSegment(a[0], a[1], b[0], b[1]));
+			}
+		}
+	}
+
+	private static void rasterizePolygonSpans(
+		List<float[]> poly,
+		int width,
+		int height,
+		int argb,
+		List<CutawaySpan> out
+	) {
+		int n = poly.size();
+		if (n < 3) {
+			return;
+		}
+		float minY = Float.POSITIVE_INFINITY;
+		float maxY = Float.NEGATIVE_INFINITY;
+		for (float[] p : poly) {
+			minY = Math.min(minY, p[1]);
+			maxY = Math.max(maxY, p[1]);
+		}
+		int yStart = Math.clamp((int) Math.floor(minY), 0, height - 1);
+		int yEnd = Math.clamp((int) Math.ceil(maxY), 0, height - 1);
+		for (int y = yStart; y <= yEnd; y += CUTAWAY_BAND_STEP_PX) {
+			int y1 = Math.min(height, y + CUTAWAY_BAND_STEP_PX);
+			float scanY = 0.5f * (y + y1);
+			float minX = Float.POSITIVE_INFINITY;
+			float maxX = Float.NEGATIVE_INFINITY;
+			for (int i = 0; i < n; i++) {
+				float[] a = poly.get(i);
+				float[] b = poly.get((i + 1) % n);
+				if ((a[1] <= scanY && b[1] > scanY) || (b[1] <= scanY && a[1] > scanY)) {
+					float t = (scanY - a[1]) / (b[1] - a[1]);
+					float ix = a[0] + t * (b[0] - a[0]);
+					minX = Math.min(minX, ix);
+					maxX = Math.max(maxX, ix);
+				}
+			}
+			if (minX < maxX) {
+				int lx = Math.clamp(Math.round(minX), 0, width);
+				int rx = Math.clamp(Math.round(maxX), 0, width);
+				if (rx > lx) {
+					out.add(new CutawaySpan(lx, rx, y, y1, argb));
+				}
+			}
+		}
 	}
 
 	private static int animatedDamageColor(DamageTier finalTier, float reveal) {
@@ -560,7 +1065,6 @@ public final class XRayProjection {
 		if (reveal >= 0.99f || finalTier == DamageTier.HEALTHY) {
 			return colorForTier(finalTier);
 		}
-		// Escalate sequentially yellow -> orange -> red/black capped at the module's final tier.
 		if (finalTier == DamageTier.LIGHT_DAMAGE) {
 			return lerpArgb(colorForTier(DamageTier.HEALTHY), colorForTier(DamageTier.LIGHT_DAMAGE), reveal);
 		}
@@ -570,7 +1074,6 @@ public final class XRayProjection {
 			}
 			return lerpArgb(colorForTier(DamageTier.LIGHT_DAMAGE), colorForTier(DamageTier.HEAVY_DAMAGE), (reveal - 0.5f) * 2.0f);
 		}
-		// DESTROYED: yellow (0..0.35) -> orange (0.35..0.70) -> crimson/black (0.70..1.0)
 		if (reveal < 0.35f) {
 			return lerpArgb(colorForTier(DamageTier.HEALTHY), colorForTier(DamageTier.LIGHT_DAMAGE), reveal / 0.35f);
 		}
@@ -582,15 +1085,14 @@ public final class XRayProjection {
 
 	private static List<float[]> sliceAnimatedPath(List<float[]> fullPath, float ageSeconds) {
 		if (fullPath.size() <= 1) {
-			return List.copyOf(fullPath);
+			return fullPath;
 		}
-		// Internal path begins after incoming shell touches armor (~0.14 s) and completes by 0.38 s.
 		float internalProg = Math.clamp((ageSeconds - 0.14f) / 0.24f, 0.0f, 1.0f);
 		if (internalProg <= 0.0f) {
 			return List.of(fullPath.getFirst());
 		}
 		if (internalProg >= 1.0f) {
-			return List.copyOf(fullPath);
+			return fullPath;
 		}
 		int segCount = fullPath.size() - 1;
 		float scaled = internalProg * segCount;
@@ -632,191 +1134,6 @@ public final class XRayProjection {
 			return inward.normalize();
 		}
 		return new Vector3f(0.0f, 0.0f, 1.0f);
-	}
-
-	private static List<Segment3D> buildHullSegments(VehicleSpec spec, Map<String, Matrix4f> bones, float invU) {
-		List<Segment3D> out = new ArrayList<>();
-		float[] halfU = spec.mobility().hullHalfExtentsU();
-		float hx = Math.max(0.5f, Math.abs(halfU[0]) * invU);
-		float hy = Math.max(0.3f, Math.abs(halfU[1]) * invU);
-		float hz = Math.max(1.0f, Math.abs(halfU[2]) * invU);
-		out.addAll(boxSegments(new Matrix4f(), new Vector3f(0.0f, hy + 0.35f, 0.0f), new Vector3f(hx, hy, hz)));
-
-		// Add real sloped hull plates (glacis, rear, engine deck) from VehicleSpec for authentic silhouette.
-		for (ArmorPlateDef p : spec.armorPlates()) {
-			if (!p.id().contains("glacis") && !p.id().contains("engine_deck")) {
-				continue;
-			}
-			Matrix4f bone = bones.get(p.parentBone());
-			if (bone != null) {
-				out.addAll(plateSegments(bone, p));
-			}
-		}
-		return out;
-	}
-
-	private static List<Segment3D> buildTurretSegments(
-		VehicleSpec spec,
-		Map<String, Matrix4f> bones,
-		float invU
-	) {
-		List<Segment3D> out = new ArrayList<>();
-		Matrix4f yawBone = bones.get(spec.turret().yawBone());
-		if (yawBone == null) {
-			return out;
-		}
-
-		boolean addedPlates = false;
-		for (ArmorPlateDef p : spec.armorPlates()) {
-			if (p.blastDoor()) {
-				continue;
-			}
-			if (!p.id().startsWith("turret_cheek") && !p.id().startsWith("turret_mantlet")
-				&& !p.id().startsWith("turret_side") && !p.id().startsWith("bustle_rear")) {
-				continue;
-			}
-			Matrix4f plateBone = bones.get(p.parentBone());
-			if (plateBone != null) {
-				out.addAll(plateSegments(plateBone, p));
-				addedPlates = true;
-			}
-		}
-
-		// Fallback AABB if a synthetic vehicle has differently named turret plates.
-		if (!addedPlates) {
-			float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, minZ = Float.POSITIVE_INFINITY;
-			float maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
-			Matrix4f invYaw = new Matrix4f(yawBone).invert();
-			boolean foundPlate = false;
-			for (ArmorPlateDef p : spec.armorPlates()) {
-				if (!p.id().startsWith("turret_") && !p.id().startsWith("bustle_")) {
-					continue;
-				}
-				Matrix4f plateBone = bones.get(p.parentBone());
-				if (plateBone == null) {
-					continue;
-				}
-				foundPlate = true;
-				float[] c = p.center();
-				float[] h = p.halfExtents();
-				for (int sx = -1; sx <= 1; sx += 2) {
-					for (int sy = -1; sy <= 1; sy += 2) {
-						for (int sz = -1; sz <= 1; sz += 2) {
-							Vector3f pt = plateBone.transformPosition(
-								new Vector3f(c[0] + sx * h[0], c[1] + sy * h[1], c[2] + sz * h[2])
-							);
-							invYaw.transformPosition(pt);
-							minX = Math.min(minX, pt.x);
-							minY = Math.min(minY, pt.y);
-							minZ = Math.min(minZ, pt.z);
-							maxX = Math.max(maxX, pt.x);
-							maxY = Math.max(maxY, pt.y);
-							maxZ = Math.max(maxZ, pt.z);
-						}
-					}
-				}
-			}
-			if (foundPlate) {
-				Vector3f[] corners = new Vector3f[8];
-				int idx = 0;
-				for (int ix = 0; ix < 2; ix++) {
-					for (int iy = 0; iy < 2; iy++) {
-						for (int iz = 0; iz < 2; iz++) {
-							corners[idx++] = yawBone.transformPosition(new Vector3f(
-								ix == 0 ? minX : maxX,
-								iy == 0 ? minY : maxY,
-								iz == 0 ? minZ : maxZ
-							));
-						}
-					}
-				}
-				for (int[] edge : BOX_EDGES) {
-					out.add(new Segment3D(new Vector3f(corners[edge[0]]), new Vector3f(corners[edge[1]])));
-				}
-			}
-		}
-
-		for (WeaponDef w : spec.weapons()) {
-			if (w.role() == WeaponRole.MAIN_CANNON) {
-				Matrix4f barrelBone = bones.get(w.parentBone());
-				if (barrelBone != null) {
-					Vector3f muzzle = barrelBone.transformPosition(new Vector3f(w.muzzlePos()));
-					Vector3f breech = barrelBone.transformPosition(new Vector3f(0.0f, w.muzzlePos()[1], -15.0f));
-					out.add(new Segment3D(breech, muzzle));
-				}
-				break;
-			}
-		}
-		return out;
-	}
-
-	private static List<Segment3D> plateSegments(Matrix4f boneMat, ArmorPlateDef plate) {
-		float[] c = plate.center();
-		float[] h = plate.halfExtents();
-		float[] rot = plate.rotationDeg();
-		Quaternionf localRot = (rot[0] != 0.0f || rot[1] != 0.0f || rot[2] != 0.0f)
-			? new Quaternionf().rotationZYX(
-				(float) Math.toRadians(rot[2]),
-				(float) Math.toRadians(rot[1]),
-				(float) Math.toRadians(rot[0])
-			)
-			: null;
-		Vector3f[] corners = new Vector3f[8];
-		int idx = 0;
-		for (int ix = -1; ix <= 1; ix += 2) {
-			for (int iy = -1; iy <= 1; iy += 2) {
-				for (int iz = -1; iz <= 1; iz += 2) {
-					Vector3f pt = new Vector3f(ix * h[0], iy * h[1], iz * h[2]);
-					if (localRot != null) {
-						localRot.transform(pt);
-					}
-					pt.add(c[0], c[1], c[2]);
-					corners[idx++] = boneMat.transformPosition(pt);
-				}
-			}
-		}
-		List<Segment3D> segs = new ArrayList<>(BOX_EDGES.length);
-		for (int[] e : BOX_EDGES) {
-			segs.add(new Segment3D(new Vector3f(corners[e[0]]), new Vector3f(corners[e[1]])));
-		}
-		return segs;
-	}
-
-	private static List<Segment3D> boxSegments(Matrix4f mat, Vector3f center, Vector3f half) {
-		Vector3f[] corners = new Vector3f[8];
-		int idx = 0;
-		for (int ix = -1; ix <= 1; ix += 2) {
-			for (int iy = -1; iy <= 1; iy += 2) {
-				for (int iz = -1; iz <= 1; iz += 2) {
-					corners[idx++] = mat.transformPosition(
-						new Vector3f(center.x + ix * half.x, center.y + iy * half.y, center.z + iz * half.z)
-					);
-				}
-			}
-		}
-		List<Segment3D> segs = new ArrayList<>(BOX_EDGES.length);
-		for (int[] e : BOX_EDGES) {
-			segs.add(new Segment3D(new Vector3f(corners[e[0]]), new Vector3f(corners[e[1]])));
-		}
-		return segs;
-	}
-
-	private static List<ProjectedSegment> projectSegments(
-		Quaternionf viewRot,
-		List<Segment3D> segs,
-		float midVx,
-		float midVy,
-		float scale,
-		int width,
-		int height
-	) {
-		List<ProjectedSegment> out = new ArrayList<>(segs.size());
-		for (Segment3D seg : segs) {
-			float[] a = projectPoint(viewRot, seg.a(), midVx, midVy, scale, width, height);
-			float[] b = projectPoint(viewRot, seg.b(), midVx, midVy, scale, width, height);
-			out.add(new ProjectedSegment(a[0], a[1], b[0], b[1]));
-		}
-		return List.copyOf(out);
 	}
 
 	private static void collectViewSample(Quaternionf viewRot, Vector3f hullPt, List<Vector3f> out) {

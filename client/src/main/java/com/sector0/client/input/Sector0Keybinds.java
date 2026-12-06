@@ -25,6 +25,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -304,7 +305,9 @@ public final class Sector0Keybinds {
 		if (seatDef == null) {
 			return;
 		}
-		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(vehicle, va);
+		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(
+			vehicle, va, Sector0WorldRenderer.frameTimeNs()
+		);
 		double[] seatWorld = interp.toWorldPoint(seatDef.parentBone(), seatDef.seatPos(), 1.2f);
 		player.setPos(seatWorld[0], seatWorld[1], seatWorld[2]);
 		player.setDeltaMovement(Vec3.ZERO);
@@ -323,9 +326,9 @@ public final class Sector0Keybinds {
 		Vec3 dir;
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat != null && optics.isBoresightCoupledOptic()) {
-			// Gunner/RCWS camera is clamped to boresight +/-4 deg, so use the player's unconstrained view vector to steer aimWorld.
+			// Gunner/RCWS camera is locked to boresight; derive aimWorld directly from the clamped player yaw/pitch.
 			camPos = (cam != null && cam.isInitialized()) ? cam.position() : player.getEyePosition(1.0f);
-			dir = player.getViewVector(1.0f);
+			dir = Entity.calculateViewVector(player.getXRot(), player.getYRot());
 		} else if (cam != null && cam.isInitialized()) {
 			camPos = cam.position();
 			Vector3fc fwd = cam.forwardVector();
@@ -376,7 +379,9 @@ public final class Sector0Keybinds {
 		}
 		try {
 			VehicleAssets va = assets.get(vehicle.specId());
-			InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(vehicle, va);
+			InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(
+				vehicle, va, Sector0WorldRenderer.frameTimeNs()
+			);
 			double[] p = interp.toWorldPoint(va.spec().turret().yawBone(), new float[] {0.0f, 36.0f, -3.0f}, 2.25f);
 			return new Vec3(p[0], p[1], p[2]);
 		} catch (RuntimeException ex) {

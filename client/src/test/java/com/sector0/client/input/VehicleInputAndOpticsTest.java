@@ -767,6 +767,41 @@ class VehicleInputAndOpticsTest {
 		assertTrue(sent.isEmpty());
 	}
 
+	@Test
+	void clampsAndResetsGunnerLeadDegrees() {
+		OpticsState optics = new OpticsState();
+		assertEquals(0.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(0.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		optics.setFirstPersonOptics(true);
+		optics.setGunnerLeadDeg(45.0f, -30.0f);
+		assertEquals(18.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(-12.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		optics.setGunnerLeadDeg(-120.0f, 99.0f);
+		assertEquals(-18.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(12.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		optics.setGunnerLeadDeg(Float.NaN, Float.POSITIVE_INFINITY);
+		assertEquals(0.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(0.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		// Leaving 1st-person optics resets lead to zero immediately.
+		optics.setGunnerLeadDeg(9.5f, -4.25f);
+		assertEquals(9.5f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(-4.25f, optics.gunnerLeadPitchDeg(), 1e-6f);
+		optics.setFirstPersonOptics(false);
+		assertEquals(0.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(0.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+
+		// resetAll() also clears lead.
+		optics.setFirstPersonOptics(true);
+		optics.setGunnerLeadDeg(-11.0f, 6.0f);
+		optics.resetAll();
+		assertEquals(0.0f, optics.gunnerLeadYawDeg(), 1e-6f);
+		assertEquals(0.0f, optics.gunnerLeadPitchDeg(), 1e-6f);
+	}
+
 	private static void assertOpticsAndSeatCleared(ClientWorldState world, OpticsState optics, OpticDef optic) {
 		assertFalse(optics.firstPersonOptics());
 		assertEquals(OpticMode.NORMAL, optics.opticMode());

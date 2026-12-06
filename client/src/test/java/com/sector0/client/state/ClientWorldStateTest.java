@@ -347,4 +347,47 @@ class ClientWorldStateTest {
 		assertFalse(world.isEntityDead(101));
 		assertFalse(world.isEntityDead(202));
 	}
+
+	@Test
+	void accumulatesBlendsAndDecaysVehicleDirtWeathering() {
+		VehicleClientEntity veh = new VehicleClientEntity(spawn(7), 1000L, 1_000_000_000L);
+		assertEquals(0.0f, veh.dirtLevel(), 1e-6f);
+		assertEquals(0x5A432B, veh.dirtTintRgb());
+
+		// First dirt accumulation on clean hull adopts target terrain tint (desert sand).
+		int sandRgb = 0xD2B47C;
+		int mudRgb = 0x5A432B;
+		veh.accumulateDirt(0.35f, sandRgb);
+		assertEquals(0.35f, veh.dirtLevel(), 1e-5f);
+		assertEquals(sandRgb, veh.dirtTintRgb());
+
+		// Adding equal mud blends RGB halfway between sand and mud.
+		veh.accumulateDirt(0.35f, mudRgb);
+		assertEquals(0.70f, veh.dirtLevel(), 1e-5f);
+		int blended = veh.dirtTintRgb();
+		int r = (blended >> 16) & 0xFF;
+		int g = (blended >> 8) & 0xFF;
+		int b = blended & 0xFF;
+		assertTrue(r > ((mudRgb >> 16) & 0xFF) && r < ((sandRgb >> 16) & 0xFF), "expected blended R, got " + r);
+		assertTrue(g > ((mudRgb >> 8) & 0xFF) && g < ((sandRgb >> 8) & 0xFF), "expected blended G, got " + g);
+		assertTrue(b > (mudRgb & 0xFF) && b < (sandRgb & 0xFF), "expected blended B, got " + b);
+
+		// Clamps cleanly to 1.0 and ignores bad/non-positive inputs.
+		veh.accumulateDirt(0.80f, mudRgb);
+		assertEquals(1.0f, veh.dirtLevel(), 1e-6f);
+		int beforeBadTint = veh.dirtTintRgb();
+		veh.accumulateDirt(Float.NaN, 0xFF0000);
+		veh.accumulateDirt(-0.5f, 0x00FF00);
+		veh.decayDirt(Float.NaN);
+		veh.decayDirt(-10.0f);
+		assertEquals(1.0f, veh.dirtLevel(), 1e-6f);
+		assertEquals(beforeBadTint, veh.dirtTintRgb());
+
+		// Gradual time decay (~0.0085/s) cleans back down to 0.0 and restores default mud tint.
+		veh.decayDirt(10.0f);
+		assertEquals(0.915f, veh.dirtLevel(), 1e-4f);
+		veh.decayDirt(200.0f);
+		assertEquals(0.0f, veh.dirtLevel(), 1e-6f);
+		assertEquals(0x5A432B, veh.dirtTintRgb());
+	}
 }
