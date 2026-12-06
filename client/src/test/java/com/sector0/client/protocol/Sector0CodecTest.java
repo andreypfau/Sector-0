@@ -267,7 +267,8 @@ class Sector0CodecTest {
 			new float[] {1.0f},
 			0xFFFF_FFFF,
 			1.0f,
-			Optional.empty()
+			Optional.empty(),
+			0x8000_00A5_0010_0003L
 		);
 
 		List<ServerMessage> serverCases = List.of(

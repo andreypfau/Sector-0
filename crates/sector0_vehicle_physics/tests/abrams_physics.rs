@@ -2012,3 +2012,81 @@ fn turret_yaw_converges_sub_pixel_precisely_for_10x_gunner_optics() {
         "turret must converge within 0.015 deg (<1 px at 10x zoom), got err={err_deg:.4} deg"
     );
 }
+
+#[test]
+fn detached_turret_collides_with_hull_obb_and_is_shoved_by_live_tank() {
+    use sector0_vehicle_physics::{
+        TurretObstacleObb, resolve_vehicle_vs_detached_turret, step_detached_turret_with_obstacles,
+    };
+
+    let terrain = TestTerrain::flat(64.0);
+    // Own hull OBB at (0, 64.75, 0) with half (1.8, 0.75, 3.9) -> hull top is y = 65.5.
+    let own_hull = TurretObstacleObb {
+        center: DVec3::new(0.0, 64.75, 0.0),
+        rot: Quat::IDENTITY,
+        half: Vec3::new(1.8, 0.75, 3.9),
+    };
+    let mut detached = sector0_vehicle_physics::DetachedTurretState {
+        pos: DVec3::new(0.0, 68.5, 0.0),
+        linear_vel: Vec3::new(0.0, -2.0, 0.0),
+        angular_vel: Vec3::ZERO,
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        resting: false,
+    };
+    for _ in 0..160 {
+        step_detached_turret_with_obstacles(&mut detached, &terrain, &[own_hull], 0.05);
+    }
+    assert!(
+        detached.pos.y >= 65.45,
+        "detached turret dropped onto hull must rest/bounce atop hull (y >= 65.45), not phase through: y={:.3}",
+        detached.pos.y
+    );
+    // Bulldozing the supporting hull away must wake the perched turret so it falls to ground (never floats in mid-air).
+    for _ in 0..80 {
+        step_detached_turret_with_obstacles(&mut detached, &terrain, &[], 0.05);
+    }
+    assert!(
+        detached.pos.y < 64.5,
+        "perched detached turret must wake and fall to ground when hull underneath is moved away, got y={:.3}",
+        detached.pos.y
+    );
+
+    // Now place the resting 20-ton turret on the flat ground and drive a 66.8-ton tank into it.
+    let mut ground_turret = sector0_vehicle_physics::DetachedTurretState {
+        pos: DVec3::new(0.0, 64.0, -5.0),
+        linear_vel: Vec3::ZERO,
+        angular_vel: Vec3::ZERO,
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        resting: true,
+    };
+    let mut veh_pos = DVec3::new(0.0, 64.0, 0.5);
+    let mut veh_vel = DVec3::new(0.0, 0.0, -10.0);
+    let mut veh_ang = Vec3::ZERO;
+    let pushed = resolve_vehicle_vs_detached_turret(
+        &mut veh_pos,
+        Quat::IDENTITY,
+        Vec3::new(1.8, 0.75, 3.9),
+        66.8,
+        &mut veh_vel,
+        &mut veh_ang,
+        &mut ground_turret,
+    );
+    assert!(
+        pushed,
+        "tank hull overlapping detached turret must collide and shove it"
+    );
+    assert!(
+        !ground_turret.resting && ground_turret.linear_vel.z < -4.0,
+        "shoved detached turret must wake and gain forward velocity, got {:?}",
+        ground_turret.linear_vel
+    );
+    assert!(
+        veh_vel.z > -9.5,
+        "66.8-ton tank colliding with 20-ton turret must experience real momentum resistance, vel_z={:.2}",
+        veh_vel.z
+    );
+}

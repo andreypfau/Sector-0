@@ -516,6 +516,66 @@ class VehicleHologramAndHudTest {
 		return new float[] {sx / count, sy / count};
 	}
 
+	@Test
+	void warThunderPenetrationPreviewAndGeoDecoCountMatchServerBallistics() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets abrams = registry.get("m1a2_sepv3_abrams");
+		assertEquals(61, abrams.geo().decoCubes().size(),
+			"Java GeoModelLoader must classify exact same 61 breakable deco cubes as Rust sector0_data");
+
+		var m830a1 = abrams.spec().findShell("m830a1").orElseThrow();
+		var m908he = abrams.spec().findShell("m908_he").orElseThrow();
+		var intactTarget = ArmorPenetrationPreview.TargetSnapshot.fromPose(
+			abrams.spec(), abrams.geo(),
+			new double[] {0.0, 0.0, 0.0}, new org.joml.Quaternionf(),
+			0.0f, 0.0f, 0.0f, 0.0f, false, 0
+		);
+
+		// 1) M830A1 on front cheek (962 mm CE) -> RED; on turret side (319 mm CE) -> GREEN!
+		var heatFront = ArmorPenetrationPreview.evaluateAimRay(
+			-1.04, 2.11, -10.0, 0.0f, 0.0f, 1.0f, 100.0, m830a1, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.RED, heatFront.verdict());
+
+		var heatSide = ArmorPenetrationPreview.evaluateAimRay(
+			-10.0, 2.0, -0.1, 1.0f, 0.0f, 0.0f, 100.0, m830a1, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.GREEN, heatSide.verdict());
+
+		// 2) M830A1 on intact front ERA skirt -> RED; once that ERA bit is depleted -> GREEN!
+		var heatEraIntact = ArmorPenetrationPreview.evaluateAimRay(
+			-10.0, 0.98, -1.5, 1.0f, 0.0f, 0.0f, 100.0, m830a1, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.RED, heatEraIntact.verdict());
+
+		var depletedTarget = ArmorPenetrationPreview.TargetSnapshot.fromPose(
+			abrams.spec(), abrams.geo(),
+			new double[] {0.0, 0.0, 0.0}, new org.joml.Quaternionf(),
+			0.0f, 0.0f, 0.0f, 0.0f, false, 0b111111
+		);
+		var heatEraDepleted = ArmorPenetrationPreview.evaluateAimRay(
+			-10.0, 0.98, -1.5, 1.0f, 0.0f, 0.0f, 100.0, m830a1, List.of(depletedTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.GREEN, heatEraDepleted.verdict());
+
+		// 3) M908 HE on mid front cheek -> RED; on gunner optics atop 45 mm roof -> GREEN!
+		var heFront = ArmorPenetrationPreview.evaluateAimRay(
+			-1.04, 2.11, -10.0, 0.0f, 0.0f, 1.0f, 100.0, m908he, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.RED, heFront.verdict());
+
+		var heOptics = ArmorPenetrationPreview.evaluateAimRay(
+			0.75, 2.47, -10.0, 0.0f, 0.0f, 1.0f, 100.0, m908he, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.GREEN, heOptics.verdict());
+
+		// 4) Miss into open sky -> NONE!
+		var miss = ArmorPenetrationPreview.evaluateAimRay(
+			0.0, 15.0, -10.0, 0.0f, 0.0f, 1.0f, 100.0, m830a1, List.of(intactTarget)
+		);
+		assertEquals(ArmorPenetrationPreview.PenVerdict.NONE, miss.verdict());
+	}
+
 	private static int firstGroupFill(List<ProjectedQuad> quads, String groupId) {
 		for (ProjectedQuad q : quads) {
 			if (groupId.equals(q.groupId())) {

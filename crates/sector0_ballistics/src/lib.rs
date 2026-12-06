@@ -8,7 +8,10 @@ pub mod damage;
 pub mod projectile;
 pub mod xray;
 
-pub use armor_trace::{BoneWorldTransforms, PlateHit, trace_armor_layers};
+pub use armor_trace::{
+    BoneWorldTransforms, DecoCubeHit, PlateHit, collect_blast_deco_bits, trace_armor_layers,
+    trace_deco_cubes,
+};
 pub use damage::{
     BLOWOUT_VENT_DURATION_S, BallisticHitOutcome, CREW_SWAP_DURATION_S, DamageTickEvents,
     FragmentVehicleHit, ModuleRuntimeState, VehicleDamageState, VehicleFirepowerFactors,

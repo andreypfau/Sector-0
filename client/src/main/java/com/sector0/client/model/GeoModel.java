@@ -14,8 +14,19 @@ public record GeoModel(
 	String identifier,
 	int textureWidth,
 	int textureHeight,
-	List<GeoBone> bones
+	List<GeoBone> bones,
+	List<DecoCubeInfo> decoCubes
 ) {
+	public GeoModel(
+		String formatVersion,
+		String identifier,
+		int textureWidth,
+		int textureHeight,
+		List<GeoBone> bones
+	) {
+		this(formatVersion, identifier, textureWidth, textureHeight, bones, List.of());
+	}
+
 	public GeoModel {
 		formatVersion = Objects.requireNonNull(formatVersion, "formatVersion");
 		identifier = Objects.requireNonNull(identifier, "identifier");
@@ -23,6 +34,38 @@ public record GeoModel(
 			throw new IllegalArgumentException("texture dimensions must be positive");
 		}
 		bones = List.copyOf(Objects.requireNonNull(bones, "bones"));
+		decoCubes = decoCubes == null ? List.of() : List.copyOf(decoCubes);
+	}
+
+	public Optional<DecoCubeInfo> findDecoCube(int bit) {
+		if (bit < 0 || bit >= decoCubes.size()) {
+			return Optional.empty();
+		}
+		DecoCubeInfo info = decoCubes.get(bit);
+		return info.bit() == bit ? Optional.of(info) : Optional.empty();
+	}
+
+	public record DecoCubeInfo(
+		int bit,
+		String parentBone,
+		float[] centerGeo,
+		float[] sizeGeo
+	) {
+		public DecoCubeInfo {
+			parentBone = Objects.requireNonNull(parentBone, "parentBone");
+			centerGeo = copyVec3(centerGeo, "centerGeo");
+			sizeGeo = copyVec3(sizeGeo, "sizeGeo");
+		}
+
+		@Override
+		public float[] centerGeo() {
+			return centerGeo.clone();
+		}
+
+		@Override
+		public float[] sizeGeo() {
+			return sizeGeo.clone();
+		}
 	}
 
 	public Optional<GeoBone> findBone(String name) {
@@ -67,8 +110,21 @@ public record GeoModel(
 		BakedVertex v3,
 		float nx,
 		float ny,
-		float nz
+		float nz,
+		int decoBit
 	) {
+		public BakedQuad(
+			BakedVertex v0,
+			BakedVertex v1,
+			BakedVertex v2,
+			BakedVertex v3,
+			float nx,
+			float ny,
+			float nz
+		) {
+			this(v0, v1, v2, v3, nx, ny, nz, -1);
+		}
+
 		public BakedQuad {
 			Objects.requireNonNull(v0, "v0");
 			Objects.requireNonNull(v1, "v1");

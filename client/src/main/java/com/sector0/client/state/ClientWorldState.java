@@ -1,6 +1,12 @@
 package com.sector0.client.state;
 
+import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.protocol.Sector0Limits;
+import com.sector0.client.render.InterpolationMath;
+import com.sector0.client.state.DetachedTurretSim.HullObstacleObb;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
@@ -422,7 +428,13 @@ public final class ClientWorldState {
 				projectiles.remove(m.projectileId());
 				pushBounded(pendingImpactEvents, m, MAX_PENDING_EVENTS);
 			}
-			case XRayHit m -> activeXRay = new ActiveXRayHit(m, nowMs);
+			case XRayHit m -> {
+				VehicleClientEntity target = vehicles.get(m.targetVehicleId());
+				// Suppress X-ray popups for subsequent hits on an already knocked-out wreck.
+				if (target == null || !target.isKnockedOut()) {
+					activeXRay = new ActiveXRayHit(m, nowMs);
+				}
+			}
 			case TurretDetach m -> {
 				VehicleClientEntity entity = vehicles.get(m.vehicleId());
 				if (entity != null) {
@@ -532,17 +544,64 @@ public final class ClientWorldState {
 	}
 
 	public void tick(float dtSeconds) {
-		tick(dtSeconds, null);
+		tick(dtSeconds, null, null);
 	}
 
 	public void tick(float dtSeconds, DetachedTurretSim.SolidBlockQuery solidWorld) {
+		tick(dtSeconds, solidWorld, null);
+	}
+
+	public void tick(
+		float dtSeconds,
+		DetachedTurretSim.SolidBlockQuery solidWorld,
+		VehicleAssetRegistry assets
+	) {
 		if (!(dtSeconds > 0.0f && Float.isFinite(dtSeconds))) {
 			return;
 		}
+		List<HullObstacleObb> hullObstacles = List.of();
+		if (solidWorld != null) {
+			boolean anyDetached = false;
+			for (VehicleClientEntity v : vehicles.values()) {
+				if (v.detachedTurretSim().isPresent()) {
+					anyDetached = true;
+					break;
+				}
+			}
+			if (anyDetached) {
+				hullObstacles = new ArrayList<>(vehicles.size());
+				Vector3f upHalf = new Vector3f();
+				for (VehicleClientEntity v : vehicles.values()) {
+					VehicleState st = v.currState();
+					float hx = 1.80f;
+					float hy = 0.75f;
+					float hz = 3.94f;
+					if (assets != null) {
+						try {
+							VehicleSpec spec = assets.get(v.specId()).spec();
+							float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
+							float[] he = spec.mobility().hullHalfExtentsU();
+							hx = Math.max(0.5f, Math.abs(he[0]) * invU);
+							hy = Math.max(0.3f, Math.abs(he[1]) * invU);
+							hz = Math.max(1.0f, Math.abs(he[2]) * invU);
+						} catch (RuntimeException ignored) {
+						}
+					}
+					Quaternionf rot = InterpolationMath.chassisRotationYXZ(st.yawRad(), st.pitchRad(), st.rollRad());
+					rot.transform(upHalf.set(0.0f, hy, 0.0f));
+					double[] pos = st.pos();
+					hullObstacles.add(new HullObstacleObb(
+						pos[0] + upHalf.x, pos[1] + upHalf.y, pos[2] + upHalf.z,
+						rot, hx, hy, hz
+					));
+				}
+			}
+		}
+		final List<HullObstacleObb> obstacles = hullObstacles;
 		for (VehicleClientEntity vehicle : vehicles.values()) {
 			vehicle.tickEffects(dtSeconds);
 			if (solidWorld != null) {
-				vehicle.detachedTurretSim().ifPresent(sim -> sim.step(dtSeconds, solidWorld));
+				vehicle.detachedTurretSim().ifPresent(sim -> sim.step(dtSeconds, solidWorld, obstacles));
 			}
 		}
 		Iterator<ActiveProjectile> projIt = projectiles.values().iterator();

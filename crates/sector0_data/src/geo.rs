@@ -121,6 +121,58 @@ impl GeoCube {
     }
 }
 
+/// Maximum number of individually breakable decorative cubes tracked per vehicle (`u64` bitmask).
+pub const MAX_DESTRUCTIBLE_DECO_CUBES: usize = 64;
+
+/// A single breakable exterior decorative cube (bustle rack bar, smoke launcher, antenna, louver).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DestructibleDecoCube {
+    pub bit: u8,
+    pub parent_bone: String,
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+    pub pivot: [f32; 3],
+    pub rotation_deg: [f32; 3],
+}
+
+/// Deterministic predicate matching breakable exterior decorative `.geo.json` cubes across all vehicles.
+/// Must stay bit-for-bit aligned with client `GeoModelLoader.isDestructibleDecoCube`.
+pub fn is_destructible_deco_cube(bone_name: &str, cube: &GeoCube) -> bool {
+    let lower = bone_name.to_ascii_lowercase();
+    if lower.contains("wheel")
+        || lower.contains("track")
+        || lower.contains("idler")
+        || lower.contains("sprocket")
+        || lower.contains("barrel")
+        || lower.contains("rcws")
+    {
+        return false;
+    }
+    let sx = cube.size[0].abs();
+    let sy = cube.size[1].abs();
+    let sz = cube.size[2].abs();
+    if sx.max(sy).max(sz) < 0.25 {
+        return false;
+    }
+    let bone_deco = lower.contains("rack")
+        || lower.contains("stowage")
+        || lower.contains("smoke_")
+        || lower.contains("cage")
+        || lower.contains("basket")
+        || lower.contains("antenna")
+        || lower.contains("spare")
+        || lower.contains("fuel_drum")
+        || lower.contains("louver")
+        || lower.contains("fender");
+    let whip_antenna = sx.max(sz) <= 1.25 && sy >= 5.0;
+    let rear_louver = lower == "hull_rear"
+        && sx >= 4.0
+        && sy <= 0.95
+        && sz <= 1.6
+        && (cube.origin[2] + sz) > 63.5;
+    bone_deco || whip_antenna || rear_louver
+}
+
 impl GeoModel {
     /// Finds a bone by exact name.
     pub fn find_bone(&self, name: &str) -> Option<&GeoBone> {
@@ -135,6 +187,45 @@ impl GeoModel {
     /// Total number of cubes across all bones in the model.
     pub fn total_cubes(&self) -> usize {
         self.bones.iter().map(|b| b.cubes.len()).sum()
+    }
+
+    /// Collects up to `MAX_DESTRUCTIBLE_DECO_CUBES` individually breakable exterior cubes
+    /// in deterministic `(bone_index, cube_index)` order matching the client renderer's `u64` mask.
+    pub fn collect_destructible_deco_cubes(&self) -> Vec<DestructibleDecoCube> {
+        let mut out = Vec::new();
+        for bone in &self.bones {
+            for cube in &bone.cubes {
+                if out.len() >= MAX_DESTRUCTIBLE_DECO_CUBES {
+                    return out;
+                }
+                if !is_destructible_deco_cube(&bone.name, cube) {
+                    continue;
+                }
+                let inf = cube.inflate.max(0.0);
+                let sx = cube.size[0].abs() + inf * 2.0;
+                let sy = cube.size[1].abs() + inf * 2.0;
+                let sz = cube.size[2].abs() + inf * 2.0;
+                let center = [
+                    cube.origin[0] + cube.size[0] * 0.5,
+                    cube.origin[1] + cube.size[1] * 0.5,
+                    cube.origin[2] + cube.size[2] * 0.5,
+                ];
+                let half_extents = [
+                    (sx * 0.5).max(0.25),
+                    (sy * 0.5).max(0.25),
+                    (sz * 0.5).max(0.25),
+                ];
+                out.push(DestructibleDecoCube {
+                    bit: out.len() as u8,
+                    parent_bone: bone.name.clone(),
+                    center,
+                    half_extents,
+                    pivot: cube.pivot.unwrap_or(bone.pivot),
+                    rotation_deg: cube.rotation.unwrap_or([0.0; 3]),
+                });
+            }
+        }
+        out
     }
 
     /// Computes the rest-pose model-space skinning matrix `T(pivot) * R * T(-pivot)` composed

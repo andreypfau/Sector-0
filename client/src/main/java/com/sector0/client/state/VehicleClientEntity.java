@@ -250,6 +250,11 @@ public final class VehicleClientEntity {
 		Objects.requireNonNull(next, "next");
 		this.prevState = this.currState;
 		this.currState = next;
+		if ((next.flags() & Sector0Flags.FLAG_TURRET_DETACHED) == 0
+			&& (this.prevState.flags() & Sector0Flags.FLAG_TURRET_DETACHED) != 0) {
+			this.turretDetach = null;
+			this.detachedTurretSim = null;
+		}
 		this.prevStateTimeMs = this.currStateTimeMs;
 		this.currStateTimeMs = nowMs;
 
@@ -413,8 +418,13 @@ public final class VehicleClientEntity {
 	}
 
 	public void applyTurretDetach(TurretDetach detach) {
-		this.turretDetach = Objects.requireNonNull(detach, "detach");
-		this.detachedTurretSim = DetachedTurretSim.fromMessage(detach);
+		Objects.requireNonNull(detach, "detach");
+		this.turretDetach = detach;
+		if (this.detachedTurretSim != null) {
+			this.detachedTurretSim.syncFromMessage(detach);
+		} else {
+			this.detachedTurretSim = DetachedTurretSim.fromMessage(detach);
+		}
 	}
 
 	private static float evaluateRecoilCurve(

@@ -430,7 +430,7 @@ public final class Sector0HudRenderer {
 
 		if (activeVehicleSeated && va != null) {
 			renderVehicleOverlay(
-				gfx, client, font, worldState, va, optics, seatDef, activeOptic, activeWeapon, activeShell,
+				gfx, client, font, worldState, assets, va, optics, seatDef, activeOptic, activeWeapon, activeShell,
 				vehicle, opticsHeaderStr, layout, screenW, screenH
 			);
 		} else if (enterPromptText != null && layout.enterPrompt() != null) {
@@ -453,6 +453,7 @@ public final class Sector0HudRenderer {
 		Minecraft client,
 		Font font,
 		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
 		VehicleAssets va,
 		OpticsState optics,
 		SeatDef seatDef,
@@ -467,7 +468,8 @@ public final class Sector0HudRenderer {
 	) {
 		VehicleSpec spec = va.spec();
 		VehicleState curr = vehicle.currState();
-		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(vehicle, va, Sector0WorldRenderer.frameTimeNs());
+		long frameNs = Sector0WorldRenderer.frameTimeNs();
+		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(vehicle, va, frameNs);
 		Camera cam = client.gameRenderer.mainCamera();
 		if (cam == null || !cam.isInitialized()) {
 			return;
@@ -479,10 +481,36 @@ public final class Sector0HudRenderer {
 			renderFlirInsideSmokeVeil(gfx, worldState, cam, screenW, screenH);
 		}
 
+		// War Thunder dynamic penetration preview along the live gun boresight against alive enemy tanks.
+		ArmorPenetrationPreview.PreviewResult penPreview = ArmorPenetrationPreview.PreviewResult.MISS;
+		if (activeWeapon != null && activeShell != null && !vehicle.isTurretDetached()) {
+			double[] muzzle = interp.toWorldPoint(activeWeapon.parentBone(), activeWeapon.muzzlePos(), 1.8f);
+			float[] barrelDir = interp.toWorldDirection(activeWeapon.parentBone(), activeWeapon.muzzleDir());
+			Vec3 muzzleVec = new Vec3(muzzle[0], muzzle[1], muzzle[2]);
+			Vec3 dirVec = new Vec3(barrelDir[0], barrelDir[1], barrelDir[2]);
+			double maxTrace = 320.0;
+			BlockHitResult terrainHit = client.level.clip(
+				new ClipContext(muzzleVec, muzzleVec.add(dirVec.scale(maxTrace)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, client.player)
+			);
+			double penMaxDist = terrainHit.getType() != HitResult.Type.MISS
+				? muzzleVec.distanceTo(terrainHit.getLocation()) + 0.25
+				: maxTrace;
+			List<ArmorPenetrationPreview.TargetSnapshot> targets = collectAlivePenTargets(
+				worldState, assets, vehicle.vehicleId(), frameNs
+			);
+			if (!targets.isEmpty()) {
+				penPreview = ArmorPenetrationPreview.evaluateAimRay(
+					muzzle[0], muzzle[1], muzzle[2],
+					barrelDir[0], barrelDir[1], barrelDir[2],
+					penMaxDist, activeShell, targets
+				);
+			}
+		}
+
 		if (optics.firstPersonOptics()) {
 			renderOpticsOverlay(
 				gfx, font, optics, activeOptic, activeShell, vehicle, curr, opticsHeaderStr,
-				layout.opticsHeader(), fovDeg, screenW, screenH
+				layout.opticsHeader(), penPreview, fovDeg, screenW, screenH
 			);
 		} else if ((optics.isHunterKillerActive() || (curr.flags() & Sector0Flags.FLAG_HUNTER_KILLER) != 0)
 			&& layout.opticsHeader() != null && !opticsHeaderStr.isEmpty()) {
@@ -503,10 +531,40 @@ public final class Sector0HudRenderer {
 			renderConcussionFlash(gfx, vehicle.concussionAlpha(), screenW, screenH);
 		}
 
-		renderDualReticle(gfx, client, cam, viewProj, interp, activeWeapon, curr, optics, layout.reticle(), fovDeg, screenW, screenH);
+		renderDualReticle(gfx, client, cam, viewProj, interp, activeWeapon, curr, optics, layout.reticle(), penPreview, fovDeg, screenW, screenH);
 		renderCompass(gfx, font, cam, interp, layout.compass());
 		renderHologramAndTelemetry(gfx, font, cam, va, interp, seatDef, curr, layout.hologram(), layout.telemetry());
 		renderWeaponBar(gfx, font, spec, activeWeapon, curr, optics, layout.weaponBar());
+	}
+
+	private static List<ArmorPenetrationPreview.TargetSnapshot> collectAlivePenTargets(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		int selfVehicleId,
+		long frameNs
+	) {
+		List<ArmorPenetrationPreview.TargetSnapshot> targets = null;
+		for (VehicleClientEntity other : worldState.vehicles()) {
+			if (other.vehicleId() == selfVehicleId || other.isKnockedOut()) {
+				continue;
+			}
+			try {
+				VehicleAssets ova = assets.get(other.specId());
+				InterpolatedVehiclePose oPose = Sector0WorldRenderer.interpolatePoseNs(other, ova, frameNs);
+				if (targets == null) {
+					targets = new ArrayList<>(4);
+				}
+				targets.add(new ArmorPenetrationPreview.TargetSnapshot(
+					ova.spec(), ova.geo(),
+					oPose.x(), oPose.y(), oPose.z(),
+					oPose.chassisRot(),
+					oPose.hullBones(),
+					other.currState().eraDepletedMask()
+				));
+			} catch (RuntimeException ignored) {
+			}
+		}
+		return targets == null ? List.of() : targets;
 	}
 
 	private static void renderEnterPrompt(GuiGraphicsExtractor gfx, Font font, String prompt, HudRect rect) {
@@ -642,6 +700,7 @@ public final class Sector0HudRenderer {
 		VehicleState curr,
 		String headerText,
 		HudRect headerRect,
+		ArmorPenetrationPreview.PreviewResult penPreview,
 		float fovDeg,
 		int screenW,
 		int screenH
@@ -712,6 +771,15 @@ public final class Sector0HudRenderer {
 
 		int ladderBottom = Math.max(cy + 8, Math.min(screenH - 42, cy + 94));
 		drawNationReticleGeometry(gfx, font, style, cx, cy, ladderBottom, reticleColor, shell, fovDeg, screenH);
+
+		// War Thunder penetration indicator center cross inside 1st-person boresight gunner optics (not CITV / disabled gun).
+		boolean gunDisabled = vehicle.isTurretDetached()
+			|| (curr.flags() & (Sector0Flags.FLAG_BREECH_DISABLED | Sector0Flags.FLAG_BARREL_RUPTURED | Sector0Flags.FLAG_TURRET_RING_DISABLED)) != 0;
+		if (!gunDisabled && optics.isBoresightCoupledOptic()
+			&& penPreview != null && penPreview.verdict() != ArmorPenetrationPreview.PenVerdict.NONE) {
+			int penCol = ArmorPenetrationPreview.colorForVerdict(penPreview.verdict(), reticleColor);
+			drawPenetrationCrossPip(gfx, cx, cy, penCol);
+		}
 
 		// LRF auto-drop / FCS zeroing indicator
 		if (!opticsDamaged && curr.lrfDistanceM().isPresent()) {
@@ -863,6 +931,7 @@ public final class Sector0HudRenderer {
 		VehicleState curr,
 		OpticsState optics,
 		HudRect reticleRect,
+		ArmorPenetrationPreview.PreviewResult penPreview,
 		float fovDeg,
 		int screenW,
 		int screenH
@@ -973,20 +1042,47 @@ public final class Sector0HudRenderer {
 			return;
 		}
 
-		// Inner segmented lagging gun circle
-		int innerRingColor = occluded ? 0xD8F2BE38 : (reload >= 0.999f && !disabled && !swapping ? 0xC8D8EEF6 : 0x8090A4B0);
+		// Inner segmented lagging gun circle (tinted subtly toward penetration verdict when aimed at an alive enemy tank)
+		boolean hasPenVerdict = !disabled && !occluded && penPreview != null
+			&& penPreview.verdict() != ArmorPenetrationPreview.PenVerdict.NONE;
+		int penColor = hasPenVerdict
+			? ArmorPenetrationPreview.colorForVerdict(penPreview.verdict(), COLOR_READY)
+			: COLOR_READY;
+		int innerRingColor = hasPenVerdict
+			? withAlpha(penColor, 0.90f)
+			: (occluded ? 0xD8F2BE38 : (reload >= 0.999f && !disabled && !swapping ? 0xC8D8EEF6 : 0x8090A4B0));
 		drawPixelCurve(gfx, sampleSegmentedCirclePixels(gx, gy, INNER_RETICLE_RADIUS_PX), innerRingColor, true);
 
 		// Radial circular reload arc around inner gun circle
 		drawReloadArcIndicator(gfx, gx, gy, RELOAD_ARC_RADIUS_PX, reload, reloadColor, readyPulse, disabled || swapping);
 
-		// Crisp inner center cross pip
-		int pipColor = disabled ? COLOR_ALERT : (occluded ? COLOR_WARN : (reload >= 0.999f && !swapping ? COLOR_READY : reloadColor));
-		gfx.horizontalLine(gx - 4, gx - 2, gy, pipColor);
-		gfx.horizontalLine(gx + 2, gx + 4, gy, pipColor);
-		gfx.verticalLine(gx, gy - 4, gy - 2, pipColor);
-		gfx.verticalLine(gx, gy + 2, gy + 4, pipColor);
-		gfx.fill(gx, gy, gx + 1, gy + 1, pipColor);
+		// Crisp inner center cross pip colored by War Thunder penetration verdict (Green / Yellow / Red)
+		if (hasPenVerdict) {
+			drawPenetrationCrossPip(gfx, gx, gy, penColor);
+		} else {
+			int pipColor = disabled ? COLOR_ALERT : (occluded ? COLOR_WARN : (reload >= 0.999f && !swapping ? COLOR_READY : reloadColor));
+			gfx.horizontalLine(gx - 4, gx - 2, gy, pipColor);
+			gfx.horizontalLine(gx + 2, gx + 4, gy, pipColor);
+			gfx.verticalLine(gx, gy - 4, gy - 2, pipColor);
+			gfx.verticalLine(gx, gy + 2, gy + 4, pipColor);
+			gfx.fill(gx, gy, gx + 1, gy + 1, pipColor);
+		}
+	}
+
+	private static void drawPenetrationCrossPip(GuiGraphicsExtractor gfx, int cx, int cy, int color) {
+		gfx.horizontalLine(cx - 5, cx - 1, cy - 1, SHADOW_STROKE);
+		gfx.horizontalLine(cx - 5, cx - 1, cy + 1, SHADOW_STROKE);
+		gfx.horizontalLine(cx + 1, cx + 5, cy - 1, SHADOW_STROKE);
+		gfx.horizontalLine(cx + 1, cx + 5, cy + 1, SHADOW_STROKE);
+		gfx.verticalLine(cx - 1, cy - 5, cy - 1, SHADOW_STROKE);
+		gfx.verticalLine(cx + 1, cy - 5, cy - 1, SHADOW_STROKE);
+		gfx.verticalLine(cx - 1, cy + 1, cy + 5, SHADOW_STROKE);
+		gfx.verticalLine(cx + 1, cy + 1, cy + 5, SHADOW_STROKE);
+		gfx.horizontalLine(cx - 5, cx - 2, cy, color);
+		gfx.horizontalLine(cx + 2, cx + 5, cy, color);
+		gfx.verticalLine(cx, cy - 5, cy - 2, color);
+		gfx.verticalLine(cx, cy + 2, cy + 5, color);
+		gfx.fill(cx, cy, cx + 1, cy + 1, color);
 	}
 
 	private static void drawReloadArcIndicator(

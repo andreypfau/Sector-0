@@ -1097,3 +1097,132 @@ fn cannon_barrel_destruction_sets_ruptured_flag_and_era_hit_sets_depleted_mask()
     assert_ne!(era_dmg.era_depleted_mask(&spec), 0);
     assert!(!era_hit.hit_plate_bone.is_empty());
 }
+
+#[test]
+fn realistic_m830a1_heat_and_m908_he_behavior_against_abrams_and_deco_tracing() {
+    let (geo, spec) = load_abrams();
+    let bones = rest_bones(&geo, &spec);
+    let heat = spec.find_shell("m830a1").unwrap();
+    let he = spec.find_shell("m908_he").unwrap();
+
+    // 1) M830A1 HEAT-MP-T (480 mm CE) realistically CANNOT pen Abrams front composite cheek (962 mm CE).
+    let mut dmg_front = VehicleDamageState::new(&spec);
+    let cheek_hit = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_front,
+        &bones,
+        heat,
+        DVec3::new(-1.04, 2.11, -5.0),
+        DVec3::new(0.0, 0.0, 1.0),
+        heat.muzzle_velocity_mps,
+        701,
+    )
+    .expect("front cheek shot must hit");
+    assert_eq!(cheek_hit.kind, ImpactKind::NonPenetration);
+
+    // 2) M830A1 cleanly penetrates Abrams turret side (319 mm CE < 480 mm CE).
+    let mut dmg_side = VehicleDamageState::new(&spec);
+    let side_hit = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_side,
+        &bones,
+        heat,
+        DVec3::new(-4.0, 2.0, -0.1),
+        DVec3::new(1.0, 0.0, 0.0),
+        heat.muzzle_velocity_mps,
+        702,
+    )
+    .expect("turret side shot must hit");
+    assert_eq!(
+        side_hit.kind,
+        ImpactKind::Penetration,
+        "M830A1 (480mm CE) must penetrate Abrams turret side (319mm CE)"
+    );
+
+    // 3) M830A1 vs front ERA skirt: shot 1 strips ERA (non-pen), shot 2 penetrates depleted skirt + 80 mm hull side!
+    let mut dmg_era = VehicleDamageState::new(&spec);
+    let s1 = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_era,
+        &bones,
+        heat,
+        DVec3::new(-4.0, 0.98, -1.5),
+        DVec3::new(1.0, 0.0, 0.0),
+        heat.muzzle_velocity_mps,
+        703,
+    )
+    .unwrap();
+    assert_eq!(s1.kind, ImpactKind::NonPenetration);
+    assert!(s1.era_detonated_pos.is_some());
+    let s2 = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_era,
+        &bones,
+        heat,
+        DVec3::new(-4.0, 0.98, -1.5),
+        DVec3::new(1.0, 0.0, 0.0),
+        heat.muzzle_velocity_mps,
+        704,
+    )
+    .unwrap();
+    assert_eq!(
+        s2.kind,
+        ImpactKind::Penetration,
+        "second M830A1 through depleted ERA skirt must cleanly penetrate"
+    );
+
+    // 4) M908 HE (75 mm / 3.4 kg TNT) mid front cheek fails without fake overpressure (blocked by 520 mm cheek).
+    let mut dmg_he_cheek = VehicleDamageState::new(&spec);
+    let he_cheek = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_he_cheek,
+        &bones,
+        he,
+        DVec3::new(-1.04, 2.11, -5.0),
+        DVec3::new(0.0, 0.0, 1.0),
+        he.muzzle_velocity_mps,
+        705,
+    )
+    .unwrap();
+    assert_eq!(he_cheek.kind, ImpactKind::NonPenetration);
+    assert!(!he_cheek.overpressure_kill);
+
+    // 5) M908 HE hitting exposed gunner_optics directly atop the 45 mm turret roof triggers realistic overpressure!
+    let mut dmg_he_opt = VehicleDamageState::new(&spec);
+    let he_opt = resolve_vehicle_hit(
+        &spec,
+        &mut dmg_he_opt,
+        &bones,
+        he,
+        DVec3::new(0.75, 2.47, -5.0),
+        DVec3::new(0.0, 0.0, 1.0),
+        he.muzzle_velocity_mps,
+        706,
+    )
+    .expect("shot into gunner_optics atop turret roof should hit");
+    assert!(
+        he_opt.overpressure_kill && dmg_he_opt.knocked_out,
+        "3.4 kg M908 HE detonating on gunner_optics directly over 45 mm roof must overpressure crew"
+    );
+
+    // 6) Abrams collects 61 breakable decorative cubes (<= 64) and tracing a bustle bar hits only local cube(s).
+    let deco = geo.collect_destructible_deco_cubes();
+    assert_eq!(
+        deco.len(),
+        61,
+        "Abrams should expose 61 deterministic deco bits"
+    );
+    let deco_hits = sector0_ballistics::trace_deco_cubes(
+        &deco,
+        0,
+        &bones,
+        DVec3::new(0.0, 2.15, 5.5),
+        DVec3::new(0.0, 0.0, -1.0),
+        5.0,
+    );
+    assert!(
+        !deco_hits.is_empty() && deco_hits.len() <= 4,
+        "single rear bustle shot should break only 1..4 rack bars along the ray, got {}",
+        deco_hits.len()
+    );
+}

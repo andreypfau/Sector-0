@@ -496,7 +496,9 @@ fn encode_vehicle_state(w: &mut Writer, m: &VehicleStateMsg) -> Result<(), Proto
     )?;
     w.write_u32(m.era_depleted_mask);
     w.write_f32("repair_progress", m.repair_progress)?;
-    w.write_opt(m.lrf_zero_m, |w, v| w.write_f32("lrf_zero_m", v))
+    w.write_opt(m.lrf_zero_m, |w, v| w.write_f32("lrf_zero_m", v))?;
+    w.write_u64(m.destroyed_deco_mask);
+    Ok(())
 }
 
 fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleStateMsg, ProtocolError> {
@@ -554,6 +556,7 @@ fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleStateMsg, ProtocolE
         era_depleted_mask: r.read_u32()?,
         repair_progress: r.read_f32("repair_progress")?,
         lrf_zero_m: r.read_opt("lrf_zero_m", |r| r.read_f32("lrf_zero_m"))?,
+        destroyed_deco_mask: r.read_u64()?,
     })
 }
 
@@ -789,6 +792,10 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     fn write_i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
@@ -945,6 +952,10 @@ impl<'a> Reader<'a> {
 
     fn read_u32(&mut self) -> Result<u32, ProtocolError> {
         Ok(u32::from_be_bytes(self.read_exact::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, ProtocolError> {
+        Ok(u64::from_be_bytes(self.read_exact::<8>()?))
     }
 
     fn read_i32(&mut self) -> Result<i32, ProtocolError> {

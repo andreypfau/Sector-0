@@ -375,6 +375,11 @@ final class VfxPoolsTest {
 		assertEquals(1, pool.blowoutJets().size());
 		pool.step(0.15f);
 		assertTrue(pool.blowoutJets().isEmpty());
+		// Slowly-dissolving 120mm smoke wakes linger past 1.2s and expire cleanly by ~4.5s.
+		assertFalse(pool.customBillboards().isEmpty(), "gradually dissolving cannon smoke wakes should still linger at 1.4s");
+		for (int i = 0; i < 70; i++) {
+			pool.step(0.05f);
+		}
 		assertTrue(pool.isEmpty());
 	}
 
@@ -435,8 +440,8 @@ final class VfxPoolsTest {
 		}
 		assertTrue(pool.trackMarks().isEmpty());
 
-		// 3. Custom volumetric billboards (translucent + additive) enforce cap 420, rise with buoyancy, and expire.
-		for (int i = 0; i < 450; i++) {
+		// 3. Custom volumetric billboards (translucent + additive) enforce MAX_BILLBOARDS cap, rise with buoyancy, and expire.
+		for (int i = 0; i < MuzzleBlastPool.MAX_BILLBOARDS + 30; i++) {
 			pool.spawnBillboard(
 				0.0, 65.0, 0.0, 0.0f, 1.5f, 0.0f,
 				0.8f, 0.6f, 0.3f, 1.8f, 1.0f,
@@ -973,6 +978,49 @@ final class VfxPoolsTest {
 			casingPool.step(0.05f, FLAT_FLOOR_Y_NEG60, List.of());
 		}
 		assertTrue(landed.y() < -59.8, "casing must wake and drop to ground after tank OBB moves away, got y=" + landed.y());
+	}
+
+	@Test
+	void craterPrunesFloatingBloodDecalsAndArmorDecalsRejectMidAirAndDecoBars() {
+		// 1) Blood decal on ground block (-61) disappears immediately once that voxel is cratered to air.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		pool.spawnBloodSplatter(2.5, -59.98, 2.5, 0.0f, 0.45f, 0.45f, 0.90f);
+		pool.spawnDirtClod(2.5, -59.95, 2.5, 0.0f, 0.0f, 0.0f, -60.0, 0.10f, 0x991111, 10.0f);
+		assertEquals(1, pool.bloodDecals().size());
+		pool.step(0.05f, FLAT_FLOOR_Y_NEG60);
+		assertEquals(1, pool.bloodDecals().size(), "blood decal over solid ground must persist");
+		double gibYBefore = pool.dirtClods().getFirst().y();
+		com.sector0.client.state.DetachedTurretSim.SolidBlockQuery crateredWorld =
+			(x, y, z) -> y < -60 && !(x == 2 && y == -61 && z == 2);
+		for (int i = 0; i < 12; i++) {
+			pool.step(0.05f, crateredWorld);
+		}
+		assertEquals(0, pool.bloodDecals().size(), "blood decal must vanish immediately when ground block underneath is broken");
+		assertTrue(pool.dirtClods().getFirst().y() < gibYBefore - 0.5,
+			"resting 3D gib/clod over newly cratered ground must fall into crater instead of hovering in mid-air");
+
+		// 2) Armor decal projection clamps onto real visible steel and rejects floating mid-air coordinates.
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets abrams = registry.get("m1a2_sepv3_abrams");
+		var restBones = com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(
+			abrams.geo(), abrams.spec(), com.sector0.client.model.VehicleRigSolver.RigPose.rest()
+		);
+		// Floating mid-air point 0.8 m above turret roof must be rejected (null).
+		var midAir = Sector0WorldRenderer.projectDecalOntoVisualFace(
+			abrams.geo(), abrams.spec(), restBones, "turret_shell",
+			new Vector3f(0.0f, 3.25f, -0.3f), new Vector3f(0.0f, 1.0f, 0.0f),
+			0.22f, 0.22f
+		);
+		assertEquals(null, midAir, "floating hit 0.8 m away from visual steel must return null instead of floating in air");
+
+		// Valid turret cheek hit projects cleanly onto real visual steel with clamped half-extents.
+		var cheekProj = Sector0WorldRenderer.projectDecalOntoVisualFace(
+			abrams.geo(), abrams.spec(), restBones, "cheek_left",
+			new Vector3f(-1.04f, 2.11f, -2.10f), new Vector3f(0.0f, 0.0f, -1.0f),
+			0.22f, 0.22f
+		);
+		assertTrue(cheekProj != null && cheekProj.maxHalfU() <= 0.221f && cheekProj.maxHalfV() <= 0.221f,
+			"valid armor face hit must project flush onto visual steel");
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {

@@ -884,8 +884,11 @@ public final class Sector0VfxRenderer {
 			if (t >= 1.0f) {
 				continue;
 			}
-			float fadeIn = smoothstep01(t / 0.12f);
-			float fadeOut = 1.0f - smoothstep01((t - 0.40f) / 0.60f);
+			float fadeIn = smoothstep01(t / 0.10f);
+			// Gradual power dissipation curve so smoke plumes and shell trails dissolve organically down to 0
+			// instead of holding dense alpha and snapping off abruptly at end-of-life.
+			float rem = Math.clamp((1.0f - t) / 0.85f, 0.0f, 1.0f);
+			float fadeOut = (float) Math.pow(rem, 1.85);
 			float alpha = b.maxAlpha() * fadeIn * fadeOut;
 			if (alpha <= 0.01f) {
 				continue;
@@ -1387,7 +1390,9 @@ public final class Sector0VfxRenderer {
 			tailT = Math.clamp(headT - boltFrac, 0.0f, Math.max(0.0f, headT - 0.06f));
 		}
 
-		float alphaScale = Math.clamp(1.0f - frac * frac * 0.92f, 0.0f, 1.0f);
+		float rem = Math.clamp(1.0f - frac, 0.0f, 1.0f);
+		float alphaScale = rem * rem * (3.0f - 2.0f * rem);
+		float settleY = -frac * frac * (cannon ? 0.16f : 0.08f);
 		float coreHw;
 		float haloHw;
 		if (safeCaliber >= 90.0f) {
@@ -1405,8 +1410,8 @@ public final class Sector0VfxRenderer {
 		}
 		Sector0WorldRenderer.emitDualLayerTracer(
 			mat, vc,
-			(float) (ox + dx * tailT), (float) (oy + dy * tailT), (float) (oz + dz * tailT),
-			(float) (ox + dx * headT), (float) (oy + dy * headT), (float) (oz + dz * headT),
+			(float) (ox + dx * tailT), (float) (oy + dy * tailT + settleY), (float) (oz + dz * tailT),
+			(float) (ox + dx * headT), (float) (oy + dy * headT + settleY * 0.5f), (float) (oz + dz * headT),
 			coreHw, haloHw, safeCaliber, t.shellId(), alphaScale
 		);
 	}

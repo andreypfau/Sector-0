@@ -82,6 +82,30 @@ public final class HeadlightProjector {
 		SolidBlockQuery terrain,
 		float nightFactor
 	) {
+		return project(
+			headlights, hullBones, vehicleX, vehicleY, vehicleZ, chassisRot,
+			camX, camY, camZ, terrain, nightFactor, false
+		);
+	}
+
+	/**
+	 * Projects headlights in camera-relative coordinates. When {@code lensOnly} is true (Sector-0 dynamic
+	 * shader lights active), only the warm lamp lens core is rasterized while the shader lights 3D surfaces.
+	 */
+	public static List<LightQuad> project(
+		List<HeadlightDef> headlights,
+		Map<String, Matrix4f> hullBones,
+		double vehicleX,
+		double vehicleY,
+		double vehicleZ,
+		Quaternionf chassisRot,
+		double camX,
+		double camY,
+		double camZ,
+		SolidBlockQuery terrain,
+		float nightFactor,
+		boolean lensOnly
+	) {
 		Objects.requireNonNull(headlights, "headlights");
 		Objects.requireNonNull(hullBones, "hullBones");
 		Objects.requireNonNull(chassisRot, "chassisRot");
@@ -92,14 +116,13 @@ public final class HeadlightProjector {
 		}
 		float night = Float.isFinite(nightFactor) ? Math.clamp(nightFactor, 0.0f, 1.0f) : 1.0f;
 		float beamVisibility = 0.045f + 0.955f * (night * night * 0.45f + night * 0.55f);
-		float poolVisibility = 0.07f + 0.93f * night;
+		float poolVisibility = 0.05f + 0.95f * night;
 
-		List<LightQuad> out = new ArrayList<>(headlights.size() * (CONE_SIDES * 6 + 24));
+		List<LightQuad> out = new ArrayList<>(headlights.size() * (lensOnly ? 8 : (CONE_SIDES * 6 + 32)));
 		Vector3f localOrigin = new Vector3f();
 		Vector3f localDir = new Vector3f();
 		Vector3f worldOffset = new Vector3f();
 		Vector3f worldDir = new Vector3f();
-		Vector3f downHelperDir = new Vector3f();
 
 		for (HeadlightDef def : headlights) {
 			Matrix4f boneMat = hullBones.get(def.parentBone());
@@ -123,24 +146,77 @@ public final class HeadlightProjector {
 			double wz = vehicleZ + worldOffset.z;
 			chassisRot.transform(localDir, worldDir).normalize();
 
-			VoxelHit hit = raycastVoxel(wx, wy, wz, worldDir.x, worldDir.y, worldDir.z, rangeM, terrain);
-			if (hit == null) {
-				downHelperDir.set(worldDir.x, worldDir.y - 0.16f, worldDir.z).normalize();
-				hit = raycastVoxel(wx, wy, wz, downHelperDir.x, downHelperDir.y, downHelperDir.z, rangeM, terrain);
-			}
-
-			float hitDist = hit != null ? (float) hit.dist() : rangeM;
 			float ox = (float) (wx - camX);
 			float oy = (float) (wy - camY);
 			float oz = (float) (wz - camZ);
 
 			emitLensCore(ox, oy, oz, worldDir, night, out);
-			emitCone(ox, oy, oz, worldDir, halfRad, Math.min(rangeM, Math.min(hitDist, MAX_VOLUMETRIC_LEN_M)), beamVisibility, out);
-			if (hit != null) {
-				emitGroundPool(hit, rangeM, halfRad, camX, camY, camZ, terrain, poolVisibility, out);
+			if (lensOnly) {
+				continue;
 			}
+
+			VoxelHit wallHit = raycastVoxel(wx, wy, wz, worldDir.x, worldDir.y, worldDir.z, rangeM, terrain);
+			float maxBeamLen = wallHit != null ? (float) wallHit.dist() : rangeM;
+			emitCone(ox, oy, oz, worldDir, halfRad, Math.min(rangeM, Math.min(maxBeamLen, MAX_VOLUMETRIC_LEN_M)), beamVisibility, out);
+			emitContinuousGroundSpread(
+				wx, wy, wz, worldDir, Math.min(rangeM, Math.min(maxBeamLen, 22.0f)),
+				halfRad, camX, camY, camZ, terrain, poolVisibility, out
+			);
 		}
 		return out;
+	}
+
+	/**
+	 * Submits vehicle headlights as smooth 3D dynamic spotlights to {@link Sector0ShaderBridge}.
+	 */
+	public static void submitDynamicLights(
+		List<HeadlightDef> headlights,
+		Map<String, Matrix4f> hullBones,
+		double vehicleX, double vehicleY, double vehicleZ,
+		Quaternionf chassisRot,
+		double camX, double camY, double camZ,
+		float nightFactor
+	) {
+		if (headlights == null || headlights.isEmpty() || hullBones == null || chassisRot == null) {
+			return;
+		}
+		float night = Float.isFinite(nightFactor) ? Math.clamp(nightFactor, 0.0f, 1.0f) : 0.5f;
+		// Subtle warm daylight glint near lens; rich far-reaching diffused illumination at dusk/night/indoors.
+		float intensity = 0.08f + 1.85f * (night * night * 0.40f + night * 0.60f);
+		Vector3f localOrigin = new Vector3f();
+		Vector3f localDir = new Vector3f();
+		Vector3f worldOffset = new Vector3f();
+		Vector3f worldDir = new Vector3f();
+
+		for (HeadlightDef def : headlights) {
+			Matrix4f boneMat = hullBones.get(def.parentBone());
+			if (boneMat == null) {
+				continue;
+			}
+			boneMat.transformPosition(localOrigin.set(def.pos()));
+			boneMat.transformDirection(localDir.set(def.dir()));
+			if (localDir.lengthSquared() < 1e-8f) {
+				continue;
+			}
+			localDir.normalize();
+			chassisRot.transform(localOrigin, worldOffset);
+			chassisRot.transform(localDir, worldDir).normalize();
+
+			float rangeM = Math.clamp(Float.isFinite(def.rangeM()) ? def.rangeM() : 36.0f, 8.0f, 52.0f);
+			// Wider outer diffusion angle (real headlamps spill smoothly beyond the bright central beam).
+			float outerHalfRad = (float) Math.toRadians(Math.clamp(def.coneDeg() * 0.5f + 18.0f, 22.0f, 52.0f));
+			Sector0ShaderBridge.addSpotLight(
+				vehicleX + worldOffset.x + worldDir.x * 0.08,
+				vehicleY + worldOffset.y + worldDir.y * 0.08,
+				vehicleZ + worldOffset.z + worldDir.z * 0.08,
+				camX, camY, camZ,
+				worldDir.x, worldDir.y, worldDir.z,
+				outerHalfRad,
+				rangeM,
+				1.0f, 0.94f, 0.80f,
+				intensity
+			);
+		}
 	}
 
 	private static void emitLensCore(
@@ -321,73 +397,97 @@ public final class HeadlightProjector {
 		}
 	}
 
-	private static void emitGroundPool(
-		VoxelHit hit,
-		float rangeM,
+	/**
+	 * Projects a continuous, monotonically decaying terrain-hugging light fan starting right ahead of
+	 * the headlight ({@code 0.9 m -> maxLen}) so slight nose lift never flickers or leaves a detached far oval.
+	 */
+	private static void emitContinuousGroundSpread(
+		double wx, double wy, double wz,
+		Vector3f worldDir,
+		float maxLen,
 		double halfRad,
-		double camX,
-		double camY,
-		double camZ,
+		double camX, double camY, double camZ,
 		SolidBlockQuery terrain,
 		float poolVisibility,
 		List<LightQuad> out
 	) {
-		if (terrain.isSolid(hit.bx(), hit.by() + 1, hit.bz()) || poolVisibility <= 0.01f) {
+		if (poolVisibility <= 0.01f || maxLen <= 1.2f) {
 			return;
 		}
-		double groundY = (double) hit.by() + 1.0;
-		float falloff = Math.clamp(1.0f - (float) hit.dist() / rangeM, 0.0f, 1.0f);
-		float baseAlpha = Math.clamp((0.36f * falloff * falloff + 0.14f * falloff) * poolVisibility, 0.01f, 0.48f);
-		int centerColor = argb(baseAlpha, WARM_POOL_RGB);
-		int midColor = argb(baseAlpha * 0.36f, WARM_POOL_RGB);
+		float pitchFade = Math.clamp(1.0f - Math.max(0.0f, worldDir.y - 0.02f) * 2.4f, 0.0f, 1.0f);
+		if (pitchFade <= 0.02f) {
+			return;
+		}
+		float hLen = (float) Math.hypot(worldDir.x, worldDir.z);
+		if (hLen < 1e-4f) {
+			return;
+		}
+		double fx = worldDir.x / hLen;
+		double fz = worldDir.z / hLen;
+		// Right vector in XZ plane: cross(forward, +Y) = (-fz, 0, fx).
+		double rx = -fz;
+		double rz = fx;
+		double tanHalf = Math.tan(Math.max(halfRad, 0.28));
 
-		float innerRadius = Math.clamp((float) (hit.dist() * Math.tan(halfRad) * 0.42), 0.70f, 5.2f);
-		float outerRadius = Math.clamp((float) (hit.dist() * Math.tan(halfRad) * 0.88), 1.45f, 10.5f);
-		float cx = (float) (hit.x() - camX);
-		float cy = (float) (groundY + GROUND_EPS_M - camY);
-		float cz = (float) (hit.z() - camZ);
+		float[] distFracs = {0.06f, 0.22f, 0.48f, 0.76f, 1.0f};
+		float[] axialAlpha = {0.26f, 0.22f, 0.13f, 0.05f, 0.0f};
+		int rows = distFracs.length;
+		float[] latFracs = {-1.0f, -0.45f, 0.0f, 0.45f, 1.0f};
+		float[] latAlpha = {0.0f, 0.72f, 1.0f, 0.72f, 0.0f};
+		int cols = latFracs.length;
 
-		float[] ix = new float[8], iy = new float[8], iz = new float[8];
-		float[] ox = new float[8], oy = new float[8], oz = new float[8];
-		for (int i = 0; i < 8; i++) {
-			double theta = (2.0 * Math.PI * i) / 8.0;
-			double cos = Math.cos(theta);
-			double sin = Math.sin(theta);
+		float[][] gx = new float[rows][cols];
+		float[][] gy = new float[rows][cols];
+		float[][] gz = new float[rows][cols];
+		int[][] gc = new int[rows][cols];
+		boolean[] rowValid = new boolean[rows];
 
-			double wix = hit.x() + innerRadius * cos;
-			double wiz = hit.z() - innerRadius * sin;
-			double igy = terrain.surfaceHeightBelow(wix, groundY + 1.5, wiz, 2.5).orElse(groundY);
-			ix[i] = (float) (wix - camX);
-			iy[i] = (float) (igy + GROUND_EPS_M - camY);
-			iz[i] = (float) (wiz - camZ);
-
-			double wox = hit.x() + outerRadius * cos;
-			double woz = hit.z() - outerRadius * sin;
-			double ogy = terrain.surfaceHeightBelow(wox, groundY + 1.5, woz, 2.5).orElse(groundY);
-			ox[i] = (float) (wox - camX);
-			oy[i] = (float) (ogy + GROUND_EPS_M - camY);
-			oz[i] = (float) (woz - camZ);
+		double probeTop = wy + 1.2;
+		for (int r = 0; r < rows; r++) {
+			double d = Math.max(0.85, maxLen * distFracs[r]);
+			double halfW = 0.45 + d * tanHalf * 0.78;
+			double cx = wx + fx * d;
+			double cz = wz + fz * d;
+			var centerGround = terrain.surfaceHeightBelow(cx, probeTop, cz, 5.5);
+			if (centerGround.isEmpty()) {
+				rowValid[r] = false;
+				continue;
+			}
+			rowValid[r] = true;
+			double baseY = centerGround.getAsDouble();
+			float rowBaseA = axialAlpha[r] * poolVisibility * pitchFade;
+			for (int c = 0; c < cols; c++) {
+				double px = cx + rx * (halfW * latFracs[c]);
+				double pz = cz + rz * (halfW * latFracs[c]);
+				double py = terrain.surfaceHeightBelow(px, baseY + 1.5, pz, 3.0).orElse(baseY);
+				gx[r][c] = (float) (px - camX);
+				gy[r][c] = (float) (py + GROUND_EPS_M - camY);
+				gz[r][c] = (float) (pz - camZ);
+				float a = rowBaseA * latAlpha[c];
+				gc[r][c] = a <= 0.003f ? POOL_EDGE_CLEAR : argb(a, WARM_POOL_RGB);
+			}
 		}
 
-		// Inner warm pool core + outer soft-feathered apron, strict CCW (+Y upward normal).
-		for (int k = 0; k < 8; k += 2) {
-			int k1 = (k + 1) & 7;
-			int k2 = (k + 2) & 7;
-			out.add(new LightQuad(
-				cx, cy, cz, centerColor,
-				ix[k], iy[k], iz[k], midColor,
-				ix[k1], iy[k1], iz[k1], midColor,
-				ix[k2], iy[k2], iz[k2], midColor
-			));
-		}
-		for (int i = 0; i < 8; i++) {
-			int next = (i + 1) & 7;
-			out.add(new LightQuad(
-				ix[i], iy[i], iz[i], midColor,
-				ox[i], oy[i], oz[i], POOL_EDGE_CLEAR,
-				ox[next], oy[next], oz[next], POOL_EDGE_CLEAR,
-				ix[next], iy[next], iz[next], midColor
-			));
+		// Strict CCW (+Y upward normal): (near-left, near-right, far-right, far-left).
+		for (int r = 0; r < rows - 1; r++) {
+			if (!rowValid[r] || !rowValid[r + 1]) {
+				continue;
+			}
+			for (int c = 0; c < cols - 1; c++) {
+				int c0 = gc[r][c];
+				int c1 = gc[r][c + 1];
+				int c2 = gc[r + 1][c + 1];
+				int c3 = gc[r + 1][c];
+				if (((c0 | c1 | c2 | c3) >>> 24) == 0) {
+					continue;
+				}
+				out.add(new LightQuad(
+					gx[r][c], gy[r][c], gz[r][c], c0,
+					gx[r][c + 1], gy[r][c + 1], gz[r][c + 1], c1,
+					gx[r + 1][c + 1], gy[r + 1][c + 1], gz[r + 1][c + 1], c2,
+					gx[r + 1][c], gy[r + 1][c], gz[r + 1][c], c3
+				));
+			}
 		}
 	}
 

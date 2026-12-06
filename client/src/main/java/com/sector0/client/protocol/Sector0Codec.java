@@ -430,6 +430,7 @@ public final class Sector0Codec {
 		w.writeU32(m.eraDepletedMask());
 		w.writeF32("repair_progress", m.repairProgress());
 		w.writeOpt(m.lrfZeroM(), (writer, v) -> writer.writeF32("lrf_zero_m", v));
+		w.writeU64(m.destroyedDecoMask());
 	}
 
 	private static VehicleState decodeVehicleState(Reader r) throws Sector0ProtocolException {
@@ -476,7 +477,8 @@ public final class Sector0Codec {
 			r.readFloatArray("mg_reload_progress", "mg_reload_progress", Sector0Limits.MAX_WEAPONS),
 			r.readU32(),
 			r.readF32("repair_progress"),
-			r.readOpt("lrf_zero_m", reader -> reader.readF32("lrf_zero_m"))
+			r.readOpt("lrf_zero_m", reader -> reader.readF32("lrf_zero_m")),
+			r.readU64()
 		);
 	}
 
@@ -706,6 +708,11 @@ public final class Sector0Codec {
 			out.write(scratch, 0, 4);
 		}
 
+		void writeU64(long v) {
+			scratchBuf.putLong(0, v);
+			out.write(scratch, 0, 8);
+		}
+
 		void writeF32(String field, float v) throws Sector0ProtocolException {
 			if (!Float.isFinite(v)) {
 				throw new Sector0ProtocolException("non-finite float in " + field);
@@ -850,6 +857,11 @@ public final class Sector0Codec {
 		int readU32() throws Sector0ProtocolException {
 			require(4);
 			return buf.getInt();
+		}
+
+		long readU64() throws Sector0ProtocolException {
+			require(8);
+			return buf.getLong();
 		}
 
 		float readF32(String field) throws Sector0ProtocolException {

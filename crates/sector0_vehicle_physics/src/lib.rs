@@ -13,7 +13,11 @@ pub mod turret;
 pub use chassis::{
     DriveInput, MobilityModifiers, VehicleChassisState, apply_recoil_impulse, step_chassis,
 };
-pub use detached_turret::{DetachedTurretState, spawn_detached_turret, step_detached_turret};
+pub use detached_turret::{
+    DetachedTurretState, TURRET_MASS_TONS, TURRET_OBB_CENTER, TURRET_OBB_HALF, TurretObstacleObb,
+    resolve_vehicle_vs_detached_turret, spawn_detached_turret, step_detached_turret,
+    step_detached_turret_with_obstacles,
+};
 pub use heat::{BarrelHeatState, add_shot_heat, step_heat};
 pub use suspension::VoxelSolidQuery;
 pub use tracks::{TrackLinkPose, solve_track_links};

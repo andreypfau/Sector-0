@@ -31,7 +31,7 @@ use sector0_ballistics::{
     BoneWorldTransforms, VehicleDamageState, step_damage_timers, trace_armor_layers, trigger_fpe,
 };
 use sector0_data::armor::ModuleKind;
-use sector0_data::geo::{GeoModel, parse_geo_json};
+use sector0_data::geo::{DestructibleDecoCube, GeoModel, parse_geo_json};
 use sector0_data::validate::validate_vehicle_against_geo;
 use sector0_data::vehicle::{SeatRole, VehicleSpec, WeaponRole, parse_vehicle_spec};
 use sector0_destruct::BlockStrengthClass;
@@ -39,14 +39,15 @@ use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
     CrewVoiceKind, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT,
     FLAG_REPAIRING, FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind,
-    SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg, VehicleCueKind,
-    VehicleCueMsg, VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
+    SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg, TurretDetachMsg,
+    VehicleCueKind, VehicleCueMsg, VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
-    BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TurretState,
-    VehicleChassisState, VoxelSolidQuery, add_shot_heat, apply_recoil_impulse,
-    compute_ballistic_elevation_rad, step_chassis, step_detached_turret, step_heat, step_rcws,
-    step_turret,
+    BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TURRET_OBB_CENTER,
+    TURRET_OBB_HALF, TurretObstacleObb, TurretState, VehicleChassisState, VoxelSolidQuery,
+    add_shot_heat, apply_recoil_impulse, compute_ballistic_elevation_rad,
+    resolve_vehicle_vs_detached_turret, step_chassis, step_detached_turret_with_obstacles,
+    step_heat, step_rcws, step_turret,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -82,7 +83,7 @@ const PLAYER_IMPACT_COOLDOWN_TICKS: u32 = 10;
 
 #[derive(Resource, Clone)]
 pub struct VehicleCatalog {
-    entries: HashMap<String, (VehicleSpec, GeoModel)>,
+    entries: HashMap<String, (VehicleSpec, GeoModel, Vec<DestructibleDecoCube>)>,
 }
 
 impl VehicleCatalog {
@@ -118,7 +119,8 @@ impl VehicleCatalog {
                                 "skipping vehicle failing geo validation"
                             );
                         } else {
-                            entries.insert(spec.id.clone(), (spec, geo));
+                            let deco = geo.collect_destructible_deco_cubes();
+                            entries.insert(spec.id.clone(), (spec, geo, deco));
                         }
                     }
                     (Err(err), _) | (_, Err(err)) => {
@@ -134,7 +136,8 @@ impl VehicleCatalog {
                 parse_geo_json(ABRAMS_GEO_FALLBACK),
             ) {
                 (Ok(spec), Ok(geo)) => {
-                    entries.insert(spec.id.clone(), (spec, geo));
+                    let deco = geo.collect_destructible_deco_cubes();
+                    entries.insert(spec.id.clone(), (spec, geo, deco));
                 }
                 (Err(err), _) | (_, Err(err)) => {
                     bevy_log::error!(%err, "failed to load embedded m1a2_sepv3_abrams fallback");
@@ -145,11 +148,15 @@ impl VehicleCatalog {
     }
 
     pub fn get(&self, id: &str) -> Option<&VehicleSpec> {
-        self.entries.get(id).map(|(s, _)| s)
+        self.entries.get(id).map(|(s, _, _)| s)
     }
 
     pub fn geo(&self, id: &str) -> Option<&GeoModel> {
-        self.entries.get(id).map(|(_, g)| g)
+        self.entries.get(id).map(|(_, g, _)| g)
+    }
+
+    pub fn deco_cubes(&self, id: &str) -> Option<&[DestructibleDecoCube]> {
+        self.entries.get(id).map(|(_, _, d)| d.as_slice())
     }
 
     pub fn available_ids(&self) -> Vec<&str> {
@@ -308,6 +315,8 @@ pub struct Vehicle {
     pub gunner_control: Option<PlayerControlSnapshot>,
     pub rcws_control: Option<PlayerControlSnapshot>,
     pub detached_turret: Option<DetachedTurretState>,
+    pub destroyed_deco_mask: u64,
+    pub ram_impact_cooldown_s: f32,
     pub turret_yaw_rate_rad_s: f32,
     pub tick_counter: u32,
 }
@@ -387,6 +396,8 @@ impl Vehicle {
             gunner_control: None,
             rcws_control: None,
             detached_turret: None,
+            destroyed_deco_mask: 0,
+            ram_impact_cooldown_s: 0.0,
             turret_yaw_rate_rad_s: 0.0,
             tick_counter: 0,
         }
@@ -409,6 +420,8 @@ impl Vehicle {
         self.barrel_heat = vec![BarrelHeatState::default(); n_weapons];
         self.weapon_cooldowns_s = vec![0.0; n_weapons];
         self.detached_turret = None;
+        self.destroyed_deco_mask = 0;
+        self.ram_impact_cooldown_s = 0.0;
         self.turret = TurretState::default();
         self.ess_active = false;
         self.ess_emit_timer_s = 0.0;
@@ -574,6 +587,7 @@ impl Vehicle {
             era_depleted_mask: self.damage.era_depleted_mask(spec),
             repair_progress,
             lrf_zero_m: self.lrf_zero_m,
+            destroyed_deco_mask: self.destroyed_deco_mask,
         }
     }
 }
@@ -994,10 +1008,39 @@ pub(crate) fn vehicle_barrel_sweep_segment(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BarrelObstacleObb {
+    /// Owning vehicle ID (`0` for detached turrets so any tank's barrel collides with them).
+    owner_vehicle_id: u32,
+    center: glam::DVec3,
+    inv_rot: glam::Quat,
+    half: glam::Vec3,
+}
+
+fn point_inside_barrel_obstacles(
+    obstacles: &[BarrelObstacleObb],
+    self_vehicle_id: u32,
+    point: glam::DVec3,
+) -> bool {
+    for obs in obstacles {
+        if obs.owner_vehicle_id == self_vehicle_id {
+            continue;
+        }
+        let rel = (point - obs.center).as_vec3();
+        let loc = obs.inv_rot * rel;
+        if loc.x.abs() <= obs.half.x && loc.y.abs() <= obs.half.y && loc.z.abs() <= obs.half.z {
+            return true;
+        }
+    }
+    false
+}
+
 fn count_barrel_block_hits(
     view: &DimensionView<'_>,
     blocks: &Blocks,
     tick_broken: &HashSet<[i32; 3]>,
+    obstacles: &[BarrelObstacleObb],
+    self_vehicle_id: u32,
     start: glam::DVec3,
     end: glam::DVec3,
 ) -> u32 {
@@ -1034,7 +1077,9 @@ fn count_barrel_block_hits(
             let bx = p.x.floor() as i32;
             let by = p.y.floor() as i32;
             let bz = p.z.floor() as i32;
-            if is_block_solid(view, blocks, Some(tick_broken), bx, by, bz) {
+            if is_block_solid(view, blocks, Some(tick_broken), bx, by, bz)
+                || point_inside_barrel_obstacles(obstacles, self_vehicle_id, p)
+            {
                 hits += 1;
             }
         }
@@ -1053,6 +1098,7 @@ fn resolve_barrel_block_collision(
     view: &DimensionView<'_>,
     blocks: &Blocks,
     tick_broken: &HashSet<[i32; 3]>,
+    obstacles: &[BarrelObstacleObb],
     geo: &GeoModel,
     spec: &VehicleSpec,
     v: &mut Vehicle,
@@ -1063,6 +1109,7 @@ fn resolve_barrel_block_collision(
     if v.damage.turret_detached {
         return BarrelBlockOutcome::Clear;
     }
+    let self_id = v.id;
     let chassis_pos = v.chassis.pos;
     let chassis_rot = v.chassis.rotation();
     let rcws_yaw = v.turret.rcws_yaw_rad;
@@ -1081,7 +1128,7 @@ fn resolve_barrel_block_collision(
         ) else {
             return 0;
         };
-        count_barrel_block_hits(view, blocks, tick_broken, s, e)
+        count_barrel_block_hits(view, blocks, tick_broken, obstacles, self_id, s, e)
     };
 
     let cand_yaw = v.turret.yaw_rad;
@@ -1093,58 +1140,81 @@ fn resolve_barrel_block_collision(
     let old_hits = hits_at(old_yaw, old_pitch);
 
     // 1) Resolve horizontal yaw independently so vertical elevation can still clear a low wall.
+    let delta_yaw = wrap_angle_pi(cand_yaw - old_yaw);
     let yaw_hits = hits_at(cand_yaw, old_pitch);
-    let mut resolved_yaw = if yaw_hits == 0 || (old_hits > 0 && yaw_hits < old_hits) {
-        cand_yaw
-    } else if old_hits == 0 {
-        let delta_yaw = wrap_angle_pi(cand_yaw - old_yaw);
-        let mut lo = 0.0_f32;
-        let mut hi = 1.0_f32;
-        for _ in 0..6 {
-            let mid = 0.5 * (lo + hi);
-            let test_yaw = wrap_angle_pi(old_yaw + delta_yaw * mid);
-            if hits_at(test_yaw, old_pitch) == 0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        // Hold smoothly at the last clear angle (skip sub-milliradian micro-steps that jitter against wall faces).
-        if (delta_yaw * lo).abs() < 0.0015 {
-            old_yaw
-        } else {
-            wrap_angle_pi(old_yaw + delta_yaw * lo * 0.92)
-        }
-    } else {
-        old_yaw
-    };
-
-    // 2) Resolve gun elevation/depression independently at `resolved_yaw`.
-    let base_pitch_hits = hits_at(resolved_yaw, old_pitch);
-    let pitch_hits = hits_at(resolved_yaw, cand_pitch);
-    let mut resolved_pitch =
-        if pitch_hits == 0 || (base_pitch_hits > 0 && pitch_hits < base_pitch_hits) {
-            cand_pitch
-        } else if base_pitch_hits == 0 {
-            let delta_pitch = cand_pitch - old_pitch;
+    let yaw_escapes_wide_obstacle = old_hits > 0
+        && yaw_hits <= old_hits
+        && delta_yaw.abs() > 1e-4
+        && (hits_at(
+            wrap_angle_pi(old_yaw + delta_yaw.signum() * 0.22),
+            old_pitch,
+        ) < old_hits
+            || hits_at(
+                wrap_angle_pi(old_yaw + delta_yaw.signum() * 0.40),
+                old_pitch,
+            ) < old_hits);
+    let mut resolved_yaw =
+        if yaw_hits == 0 || (old_hits > 0 && yaw_hits < old_hits) || yaw_escapes_wide_obstacle {
+            cand_yaw
+        } else if old_hits == 0 {
             let mut lo = 0.0_f32;
             let mut hi = 1.0_f32;
             for _ in 0..6 {
                 let mid = 0.5 * (lo + hi);
-                if hits_at(resolved_yaw, old_pitch + delta_pitch * mid) == 0 {
+                let test_yaw = wrap_angle_pi(old_yaw + delta_yaw * mid);
+                if hits_at(test_yaw, old_pitch) == 0 {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
-            if (delta_pitch * lo).abs() < 0.0015 {
-                old_pitch
+            // Hold smoothly at the last clear angle (skip sub-milliradian micro-steps that jitter against wall faces).
+            if (delta_yaw * lo).abs() < 0.0015 {
+                old_yaw
             } else {
-                old_pitch + delta_pitch * lo * 0.92
+                wrap_angle_pi(old_yaw + delta_yaw * lo * 0.92)
             }
         } else {
-            old_pitch
+            old_yaw
         };
+
+    // 2) Resolve gun elevation/depression independently at `resolved_yaw`.
+    let base_pitch_hits = hits_at(resolved_yaw, old_pitch);
+    let delta_pitch = cand_pitch - old_pitch;
+    let pitch_hits = hits_at(resolved_yaw, cand_pitch);
+    let min_p_lim = spec.turret.min_pitch_deg.to_radians();
+    let max_p_lim = spec.turret.max_pitch_deg.to_radians();
+    let pitch_escapes_wide_obstacle = base_pitch_hits > 0
+        && pitch_hits <= base_pitch_hits
+        && delta_pitch.abs() > 1e-4
+        && hits_at(
+            resolved_yaw,
+            (old_pitch + delta_pitch.signum() * 0.16).clamp(min_p_lim, max_p_lim),
+        ) < base_pitch_hits;
+    let mut resolved_pitch = if pitch_hits == 0
+        || (base_pitch_hits > 0 && pitch_hits < base_pitch_hits)
+        || pitch_escapes_wide_obstacle
+    {
+        cand_pitch
+    } else if base_pitch_hits == 0 {
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..6 {
+            let mid = 0.5 * (lo + hi);
+            if hits_at(resolved_yaw, old_pitch + delta_pitch * mid) == 0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if (delta_pitch * lo).abs() < 0.0015 {
+            old_pitch
+        } else {
+            old_pitch + delta_pitch * lo * 0.92
+        }
+    } else {
+        old_pitch
+    };
 
     // 3) Passive wall deflection ONLY when actual chassis movement wedged the barrel into a block
     // (never fire +/-0.05 rad nudges while parked pressing aim against a wall, which caused turret jitter).
@@ -2368,12 +2438,69 @@ fn compute_turret_envelope_local(
     found.then_some((pivot_m, min_m, max_m))
 }
 
+struct TankRamOutcome {
+    clang: Option<(u32, glam::DVec3, f32)>,
+    track_snaps: [Option<(u32, glam::DVec3)>; 2],
+}
+
+fn apply_ram_kinetic_damage(
+    v: &mut Vehicle,
+    contact_world: glam::DVec3,
+    impact_energy: f32,
+    closing_speed: f32,
+) -> bool {
+    if v.damage.knocked_out || impact_energy <= 1.0 {
+        return false;
+    }
+    let inv_rot = v.chassis.rotation().inverse();
+    let local_c = inv_rot * (contact_world - v.chassis.pos).as_vec3();
+    let track_id = if local_c.x <= 0.0 {
+        "left_track"
+    } else {
+        "right_track"
+    };
+    let mut track_snapped = false;
+    for m in &mut v.damage.modules {
+        if m.id == track_id && !m.destroyed && m.hp > 0.0 {
+            let was_intact = !m.destroyed && m.hp > 0.0;
+            m.hp = (m.hp - impact_energy).max(0.0);
+            if m.hp <= 0.0 {
+                m.destroyed = true;
+                if was_intact {
+                    track_snapped = true;
+                }
+            }
+        } else if matches!(m.kind, ModuleKind::Transmission | ModuleKind::Engine)
+            && m.id != "left_track"
+            && m.id != "right_track"
+            && !m.destroyed
+            && m.hp > 0.0
+        {
+            let drivetrain_dmg = impact_energy * 0.30;
+            m.hp = (m.hp - drivetrain_dmg).max(0.0);
+            if m.hp <= 0.0 {
+                m.destroyed = true;
+            }
+        } else if closing_speed >= 10.0 && m.kind.is_crew() && !m.destroyed && m.hp > 0.0 {
+            let shock = ((closing_speed - 9.0) * 4.5).clamp(4.0, 28.0);
+            m.hp = (m.hp - shock).max(1.0);
+        }
+    }
+    track_snapped
+}
+
+/// War Thunder-style tank-vs-tank ramming & shoving:
+/// - Smooth capped Baumgarte separation (`<= 0.28 m/tick`) to eliminate jitter/teleport spikes
+/// - Heavy-steel inelastic impulse (`e = 0.08`) + tangential scraping friction + yaw spin
+/// - Sustained throttle bulldozing shove so heavy tanks push wrecks and lighter vehicles smoothly
+/// - High-speed (`>= 5.0 m/s`) mass-weighted ram damage to tracks/transmission/crew + hull rock
 fn resolve_tank_pair_obb_collision(
     a: &mut Vehicle,
     spec_a: &VehicleSpec,
     b: &mut Vehicle,
     spec_b: &VehicleSpec,
-) {
+    dt: f32,
+) -> Option<TankRamOutcome> {
     let half_a = vehicle_hull_half_extents_m(spec_a);
     let half_b = vehicle_hull_half_extents_m(spec_b);
 
@@ -2382,7 +2509,7 @@ fn resolve_tank_pair_obb_collision(
     let b_min_y = b.chassis.pos.y;
     let b_max_y = b.chassis.pos.y + f64::from(half_b.y * 2.0);
     if a_max_y <= b_min_y || b_max_y <= a_min_y {
-        return;
+        return None;
     }
 
     let rot_a = a.chassis.rotation();
@@ -2393,7 +2520,7 @@ fn resolve_tank_pair_obb_collision(
     let b_r = horiz_axis(rot_b * glam::Vec3::X);
     let b_f = horiz_axis(rot_b * glam::Vec3::NEG_Z);
     if a_r.length_squared() < 0.5 || b_r.length_squared() < 0.5 {
-        return;
+        return None;
     }
 
     let c_a = glam::Vec2::new(a.chassis.pos.x as f32, a.chassis.pos.z as f32);
@@ -2409,7 +2536,7 @@ fn resolve_tank_pair_obb_collision(
         let d = delta.dot(axis);
         let overlap = proj_a + proj_b - d.abs();
         if overlap <= 0.0 {
-            return;
+            return None;
         }
         if overlap < min_overlap {
             min_overlap = overlap;
@@ -2424,11 +2551,13 @@ fn resolve_tank_pair_obb_collision(
     let inv_sum = inv_ma + inv_mb;
 
     let n = glam::Vec3::new(best_axis.x, 0.0, best_axis.y);
-    let sep = min_overlap.min(1.5);
-    a.chassis.pos -= n.as_dvec3() * f64::from(sep * (inv_ma / inv_sum));
-    b.chassis.pos += n.as_dvec3() * f64::from(sep * (inv_mb / inv_sum));
+    const SLOP: f32 = 0.015;
+    let sep = ((min_overlap - SLOP).max(0.0) * 0.72).min(0.28);
+    if sep > 0.0 {
+        a.chassis.pos -= n.as_dvec3() * f64::from(sep * (inv_ma / inv_sum));
+        b.chassis.pos += n.as_dvec3() * f64::from(sep * (inv_mb / inv_sum));
+    }
 
-    // Contact point approximation: midpoint of clamped OBB closest points in XZ.
     let clamp_to_obb =
         |pt: glam::Vec2, c: glam::Vec2, ax_r: glam::Vec2, ax_f: glam::Vec2, hw: f32, hl: f32| {
             let rel = pt - c;
@@ -2439,6 +2568,11 @@ fn resolve_tank_pair_obb_collision(
     let q_a = clamp_to_obb(c_b, c_a, a_r, a_f, half_a.x, half_a.z);
     let q_b = clamp_to_obb(c_a, c_b, b_r, b_f, half_b.x, half_b.z);
     let contact = (q_a + q_b) * 0.5;
+    let contact_world = glam::DVec3::new(
+        f64::from(contact.x),
+        (a.chassis.pos.y + b.chassis.pos.y) * 0.5 + 1.0,
+        f64::from(contact.y),
+    );
     let r_a = glam::Vec3::new(contact.x - c_a.x, 0.0, contact.y - c_a.y);
     let r_b = glam::Vec3::new(contact.x - c_b.x, 0.0, contact.y - c_b.y);
 
@@ -2451,20 +2585,114 @@ fn resolve_tank_pair_obb_collision(
         a.chassis.vel.as_vec3() + glam::Vec3::new(0.0, a.chassis.angular_vel.y, 0.0).cross(r_a);
     let v_b =
         b.chassis.vel.as_vec3() + glam::Vec3::new(0.0, b.chassis.angular_vel.y, 0.0).cross(r_b);
-    let v_n = (v_b - v_a).dot(n);
+    let rel_v = v_b - v_a;
+    let v_n = rel_v.dot(n);
+    let closing_speed = (-v_n).max(0.0);
+
     if v_n < 0.0 {
-        const RESTITUTION: f32 = 0.15;
+        const RESTITUTION: f32 = 0.08;
         let ra_xn_y = r_a.cross(n).y;
         let rb_xn_y = r_b.cross(n).y;
         let denom = inv_ma + inv_mb + (ra_xn_y * ra_xn_y) / i_yy_a + (rb_xn_y * rb_xn_y) / i_yy_b;
         if denom > 1e-6 {
-            let j = -(1.0 + RESTITUTION) * v_n / denom;
-            a.chassis.vel -= n.as_dvec3() * f64::from(j * inv_ma);
-            b.chassis.vel += n.as_dvec3() * f64::from(j * inv_mb);
-            a.chassis.angular_vel.y -= (ra_xn_y * j) / i_yy_a;
-            b.chassis.angular_vel.y += (rb_xn_y * j) / i_yy_b;
+            let j_n = -(1.0 + RESTITUTION) * v_n / denom;
+            a.chassis.vel -= n.as_dvec3() * f64::from(j_n * inv_ma);
+            b.chassis.vel += n.as_dvec3() * f64::from(j_n * inv_mb);
+            a.chassis.angular_vel.y =
+                (a.chassis.angular_vel.y - (ra_xn_y * j_n) / i_yy_a).clamp(-1.8, 1.8);
+            b.chassis.angular_vel.y =
+                (b.chassis.angular_vel.y + (rb_xn_y * j_n) / i_yy_b).clamp(-1.8, 1.8);
+
+            // Tangential steel-on-steel scraping friction resists sideways sliding cleanly.
+            let t_vec = glam::Vec3::new(-n.z, 0.0, n.x);
+            let v_t = rel_v.dot(t_vec);
+            let ra_xt_y = r_a.cross(t_vec).y;
+            let rb_xt_y = r_b.cross(t_vec).y;
+            let denom_t =
+                inv_ma + inv_mb + (ra_xt_y * ra_xt_y) / i_yy_a + (rb_xt_y * rb_xt_y) / i_yy_b;
+            if denom_t > 1e-6 {
+                let j_t = (-v_t / denom_t).clamp(-0.32 * j_n, 0.32 * j_n);
+                a.chassis.vel -= t_vec.as_dvec3() * f64::from(j_t * inv_ma);
+                b.chassis.vel += t_vec.as_dvec3() * f64::from(j_t * inv_mb);
+                a.chassis.angular_vel.y =
+                    (a.chassis.angular_vel.y - (ra_xt_y * j_t) / i_yy_a).clamp(-1.8, 1.8);
+                b.chassis.angular_vel.y =
+                    (b.chassis.angular_vel.y + (rb_xt_y * j_t) / i_yy_b).clamp(-1.8, 1.8);
+            }
         }
     }
+
+    // Sustained War Thunder bulldozing: a mobile tank holding throttle INTO another tank transfers
+    // smooth continuous tractive push; reversing never pulls the parked target toward the reverser.
+    let mob_a = a.damage.mobility_factors();
+    let mob_b = b.damage.mobility_factors();
+    let thr_a = if !a.damage.knocked_out && !a.repair_active && mob_a.can_drive {
+        a.driver_control.as_ref().map_or(0.0, |c| c.throttle) * mob_a.engine_power_mult
+    } else {
+        0.0
+    };
+    let thr_b = if !b.damage.knocked_out && !b.repair_active && mob_b.can_drive {
+        b.driver_control.as_ref().map_or(0.0, |c| c.throttle) * mob_b.engine_power_mult
+    } else {
+        0.0
+    };
+    let drive_a_along_n = (thr_a * a_f.dot(best_axis)).max(0.0);
+    let drive_b_along_n = (thr_b * b_f.dot(-best_axis)).max(0.0);
+    let net_push = drive_a_along_n * (spec_a.mobility.engine_power_hp.max(200.0) / 1500.0)
+        - drive_b_along_n * (spec_b.mobility.engine_power_hp.max(200.0) / 1500.0);
+    if net_push.abs() > 0.12 {
+        let shove_accel = (net_push * 4.8).clamp(-5.0, 5.0);
+        let dv = shove_accel * dt;
+        // Pusher advances at reduced bulldoze speed while target yields proportionally to mass.
+        let total_m = mass_a + mass_b;
+        let dv_a = dv * (mass_a / total_m) * 0.55;
+        let dv_b = dv * (mass_a / total_m);
+        if net_push > 0.0 {
+            a.chassis.vel += n.as_dvec3() * f64::from(dv_a);
+            b.chassis.vel += n.as_dvec3() * f64::from(dv_b);
+        } else {
+            let dv_a2 = dv * (mass_b / total_m);
+            let dv_b2 = dv * (mass_b / total_m) * 0.55;
+            a.chassis.vel += n.as_dvec3() * f64::from(dv_a2);
+            b.chassis.vel += n.as_dvec3() * f64::from(dv_b2);
+        }
+    }
+
+    let mut out = TankRamOutcome {
+        clang: None,
+        track_snaps: [None, None],
+    };
+    if closing_speed >= 1.4 && (a.ram_impact_cooldown_s <= 0.0 || b.ram_impact_cooldown_s <= 0.0) {
+        // Subtle heavy-steel suspension rock along the collision axis.
+        let rock_a = (closing_speed * 0.022 * (mass_b / (mass_a + mass_b))).min(0.22);
+        let rock_b = (closing_speed * 0.022 * (mass_a / (mass_a + mass_b))).min(0.22);
+        let n_loc_a = rot_a.inverse() * n;
+        let n_loc_b = rot_b.inverse() * (-n);
+        a.chassis.angular_vel.x = (a.chassis.angular_vel.x + n_loc_a.z * rock_a).clamp(-0.6, 0.6);
+        a.chassis.angular_vel.z = (a.chassis.angular_vel.z - n_loc_a.x * rock_a).clamp(-0.6, 0.6);
+        b.chassis.angular_vel.x = (b.chassis.angular_vel.x + n_loc_b.z * rock_b).clamp(-0.6, 0.6);
+        b.chassis.angular_vel.z = (b.chassis.angular_vel.z - n_loc_b.x * rock_b).clamp(-0.6, 0.6);
+
+        let intensity = (closing_speed / 8.0).clamp(0.35, 1.0);
+        out.clang = Some((a.id, contact_world, intensity));
+        a.ram_impact_cooldown_s = 0.55;
+        b.ram_impact_cooldown_s = 0.55;
+
+        // High-speed kinetic ramming damage (>= 5.0 m/s): heavier tank inflicts heavier track/drivetrain shock.
+        if closing_speed >= 5.0 {
+            let total_m = mass_a + mass_b;
+            let excess = closing_speed - 4.0;
+            let dmg_to_b = (mass_a / total_m) * excess * 18.0;
+            let dmg_to_a = (mass_b / total_m) * excess * 18.0;
+            if apply_ram_kinetic_damage(a, contact_world, dmg_to_a, closing_speed) {
+                out.track_snaps[0] = Some((a.id, contact_world));
+            }
+            if apply_ram_kinetic_damage(b, contact_world, dmg_to_b, closing_speed) {
+                out.track_snaps[1] = Some((b.id, contact_world));
+            }
+        }
+    }
+    Some(out)
 }
 
 struct VehicleCollisionSnapshot {
@@ -2477,6 +2705,7 @@ struct VehicleCollisionSnapshot {
     turret_detached: bool,
     turret_envelope: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>,
     barrel: Option<BarrelSweepSegment>,
+    detached_turret: Option<DetachedTurretState>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2514,6 +2743,54 @@ pub fn step_vehicles(
         net_ids.insert(pe, player_network_id(owner.0) as u32);
         if let Some(o) = occ {
             seated_entities.insert(pe, o.vehicle_entity);
+        }
+    }
+
+    // 0) Pre-collect world OBBs for barrel-vs-tank/detached-turret and detached-turret-vs-hull collisions.
+    let mut barrel_obstacles: Vec<BarrelObstacleObb> = Vec::new();
+    let mut hull_obstacles: Vec<TurretObstacleObb> = Vec::new();
+    for (_, v) in vehicles.iter() {
+        let Some(spec) = catalog.get(&v.spec_id) else {
+            continue;
+        };
+        let rot = v.chassis.rotation();
+        let half = vehicle_hull_half_extents_m(spec);
+        let hull_center = v.chassis.pos + (rot * glam::Vec3::new(0.0, half.y, 0.0)).as_dvec3();
+        hull_obstacles.push(TurretObstacleObb {
+            center: hull_center,
+            rot,
+            half,
+        });
+        barrel_obstacles.push(BarrelObstacleObb {
+            owner_vehicle_id: v.id,
+            center: hull_center,
+            inv_rot: rot.inverse(),
+            half,
+        });
+        if !v.damage.turret_detached
+            && let Some(geo) = catalog.geo(&v.spec_id)
+            && let Some((t_pivot, t_min, t_max)) = compute_turret_envelope_local(spec, geo)
+        {
+            let t_half = (t_max - t_min) * 0.5;
+            let t_local_c = (t_min + t_max) * 0.5 - t_pivot;
+            let t_world_rot = rot * glam::Quat::from_rotation_y(v.turret.yaw_rad);
+            let t_center = v.chassis.pos + (rot * t_pivot + t_world_rot * t_local_c).as_dvec3();
+            barrel_obstacles.push(BarrelObstacleObb {
+                owner_vehicle_id: v.id,
+                center: t_center,
+                inv_rot: t_world_rot.inverse(),
+                half: t_half,
+            });
+        }
+        if let Some(dt_state) = v.detached_turret {
+            let dt_rot = dt_state.rotation();
+            let dt_center = dt_state.pos + (dt_rot * TURRET_OBB_CENTER).as_dvec3();
+            barrel_obstacles.push(BarrelObstacleObb {
+                owner_vehicle_id: 0,
+                center: dt_center,
+                inv_rot: dt_rot.inverse(),
+                half: TURRET_OBB_HALF,
+            });
         }
     }
 
@@ -2698,6 +2975,7 @@ pub fn step_vehicles(
 
         v.reconcile_per_slot_ammo();
         v.barrel_thud_cooldown_s = (v.barrel_thud_cooldown_s - dt).max(0.0);
+        v.ram_impact_cooldown_s = (v.ram_impact_cooldown_s - dt).max(0.0);
         if !mob_factors.can_drive || v.damage.knocked_out {
             v.ess_active = false;
         }
@@ -2798,6 +3076,7 @@ pub fn step_vehicles(
             &view,
             blocks,
             &tick_broken.0,
+            &barrel_obstacles,
             geo,
             spec,
             &mut v,
@@ -3283,22 +3562,123 @@ pub fn step_vehicles(
             }
         }
         if let Some(mut detached) = v.detached_turret {
+            let was_resting = detached.resting;
+            // Wake perched turret immediately when its own knocked-out hull is shoved/bulldozed.
+            if detached.resting && v.chassis.vel.length_squared() > 0.04 {
+                detached.resting = false;
+            }
             let query = McrsWorldVoxelQuery {
                 view: &view,
                 blocks,
                 tick_broken: Some(&tick_broken.0),
             };
-            step_detached_turret(&mut detached, &query, dt);
+            step_detached_turret_with_obstacles(&mut detached, &query, &hull_obstacles, dt);
             v.detached_turret = Some(detached);
+            // Periodically sync moving detached turret pose after hull/obstacle bounces or on landing.
+            if (!was_resting && (detached.resting || (*tick_seq).is_multiple_of(4)))
+                || (!detached.resting && (*tick_seq).is_multiple_of(4))
+            {
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::TurretDetach(TurretDetachMsg {
+                        vehicle_id: v.id,
+                        pos: detached.pos.to_array(),
+                        linear_vel: detached.linear_vel.to_array(),
+                        angular_vel: detached.angular_vel.to_array(),
+                        yaw_rad: detached.yaw_rad,
+                        pitch_rad: detached.pitch_rad,
+                        roll_rad: detached.roll_rad,
+                    }),
+                );
+            }
         }
     }
 
-    // 2) Pairwise Tank-vs-Tank OBB SAT collision resolution.
+    // 2) Pairwise Tank-vs-Tank OBB SAT ramming + Tank-vs-Detached-Turret pushing.
+    let mut synced_turrets: Vec<(u32, DetachedTurretState)> = Vec::new();
     let mut combos = vehicles.iter_combinations_mut();
     while let Some([(_, mut va), (_, mut vb)]) = combos.fetch_next() {
         if let (Some(spec_a), Some(spec_b)) = (catalog.get(&va.spec_id), catalog.get(&vb.spec_id)) {
-            resolve_tank_pair_obb_collision(&mut va, spec_a, &mut vb, spec_b);
+            if let Some(ram) = resolve_tank_pair_obb_collision(&mut va, spec_a, &mut vb, spec_b, dt)
+            {
+                if let Some((veh_id, pos, intensity)) = ram.clang {
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::VehicleCue(VehicleCueMsg {
+                            vehicle_id: veh_id,
+                            kind: VehicleCueKind::BarrelBlockThud,
+                            pos: pos.to_array(),
+                            intensity,
+                        }),
+                    );
+                }
+                for (veh_id, pos) in ram.track_snaps.into_iter().flatten() {
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::VehicleCue(VehicleCueMsg {
+                            vehicle_id: veh_id,
+                            kind: VehicleCueKind::TrackSnap,
+                            pos: pos.to_array(),
+                            intensity: 1.0,
+                        }),
+                    );
+                }
+            }
+            // Live/moving tank A vs tank B's detached turret.
+            if let Some(mut dt_b) = vb.detached_turret {
+                let ca = &mut va.chassis;
+                let rot_a = ca.rotation();
+                let half_a = vehicle_hull_half_extents_m(spec_a);
+                if resolve_vehicle_vs_detached_turret(
+                    &mut ca.pos,
+                    rot_a,
+                    half_a,
+                    spec_a.mobility.mass_tons,
+                    &mut ca.vel,
+                    &mut ca.angular_vel,
+                    &mut dt_b,
+                ) {
+                    vb.detached_turret = Some(dt_b);
+                    synced_turrets.push((vb.id, dt_b));
+                }
+            }
+            // Live/moving tank B vs tank A's detached turret.
+            if let Some(mut dt_a) = va.detached_turret {
+                let cb = &mut vb.chassis;
+                let rot_b = cb.rotation();
+                let half_b = vehicle_hull_half_extents_m(spec_b);
+                if resolve_vehicle_vs_detached_turret(
+                    &mut cb.pos,
+                    rot_b,
+                    half_b,
+                    spec_b.mobility.mass_tons,
+                    &mut cb.vel,
+                    &mut cb.angular_vel,
+                    &mut dt_a,
+                ) {
+                    va.detached_turret = Some(dt_a);
+                    synced_turrets.push((va.id, dt_a));
+                }
+            }
         }
+    }
+    for (veh_id, dt_state) in synced_turrets {
+        broadcast_sector0(
+            &mut packets,
+            sessions.iter().copied(),
+            &ServerMessage::TurretDetach(TurretDetachMsg {
+                vehicle_id: veh_id,
+                pos: dt_state.pos.to_array(),
+                linear_vel: dt_state.linear_vel.to_array(),
+                angular_vel: dt_state.angular_vel.to_array(),
+                yaw_rad: dt_state.yaw_rad,
+                pitch_rad: dt_state.pitch_rad,
+                roll_rad: dt_state.roll_rad,
+            }),
+        );
     }
 
     // 3) Tank-vs-Walking-Player OBB collision (synced hull deck heights + strictly horizontal turret pushout).
@@ -3319,6 +3699,7 @@ pub fn step_vehicles(
                 turret_detached: v.damage.turret_detached,
                 turret_envelope,
                 barrel,
+                detached_turret: v.detached_turret,
             })
         })
         .collect();
@@ -3403,6 +3784,40 @@ pub fn step_vehicles(
                                 });
                             }
                         }
+                    }
+                }
+            }
+
+            // 3a-bis) Solid detached blown-off turret OBB collision for walking players.
+            if let Some(dt_state) = snap.detached_turret {
+                let p_cur = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+                let dt_rot = dt_state.rotation();
+                let dt_center = dt_state.pos + (dt_rot * TURRET_OBB_CENTER).as_dvec3();
+                let p_dt = dt_rot.inverse() * (p_cur - dt_center).as_vec3();
+                let ex_dt = TURRET_OBB_HALF.x + PLAYER_HALF_WIDTH_M;
+                let ez_dt = TURRET_OBB_HALF.z + PLAYER_HALF_WIDTH_M;
+                if p_dt.x.abs() < ex_dt
+                    && p_dt.z.abs() < ez_dt
+                    && p_dt.y < TURRET_OBB_HALF.y + 0.15
+                    && p_dt.y + player_h > -TURRET_OBB_HALF.y
+                {
+                    let pen_x = ex_dt - p_dt.x.abs();
+                    let pen_z = ez_dt - p_dt.z.abs();
+                    let (loc_n, push_d) = if pen_x <= pen_z {
+                        let sx = if p_dt.x >= 0.0 { 1.0 } else { -1.0 };
+                        (glam::Vec3::new(sx, 0.0, 0.0), pen_x + 0.02)
+                    } else {
+                        let sz = if p_dt.z >= 0.0 { 1.0 } else { -1.0 };
+                        (glam::Vec3::new(0.0, 0.0, sz), pen_z + 0.02)
+                    };
+                    let world_n = dt_rot * loc_n;
+                    let horiz_n = glam::Vec3::new(world_n.x, 0.0, world_n.z).normalize_or_zero();
+                    if horiz_n.length_squared() > 0.5 {
+                        tf.set_if_neq(tf.with_translation(DVec3::new(
+                            p_cur.x + f64::from(horiz_n.x * push_d),
+                            p_cur.y,
+                            p_cur.z + f64::from(horiz_n.z * push_d),
+                        )));
                     }
                 }
             }

@@ -17,6 +17,7 @@ import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.qa.QaBridgeServer;
+import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
@@ -29,8 +30,11 @@ import com.sector0.client.vfx.RagdollNpcManager;
 import com.sector0.client.vfx.Sector0ParticleEmitter;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.vfx.ShellCasingPool;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.PictureInPictureRendererRegistry;
 import org.slf4j.Logger;
@@ -63,6 +67,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static float lastTrackedVelX;
 	private static float lastTrackedVelY;
 	private static float lastTrackedVelZ;
+	private static final Set<Integer> DETACHED_TURRET_SHAKE_SEEN = new HashSet<>();
 
 	public static ClientWorldState worldState() {
 		return WORLD_STATE;
@@ -127,6 +132,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			lastTrackedVelX = 0.0f;
 			lastTrackedVelY = 0.0f;
 			lastTrackedVelZ = 0.0f;
+			DETACHED_TURRET_SHAKE_SEEN.clear();
 		});
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
 		WORLD_STATE.addClearListener(CORPSE_RAGDOLL_POOL::clear);
@@ -143,12 +149,13 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			}
 			if (client.level != null && !client.isPaused()) {
 				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
-				WORLD_STATE.tick(0.05f, solidQuery);
+				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
 				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				PARTICLE_EMITTER.tick(client.level);
 				AUDIO_ENGINE.tick(client);
 			}
 		});
+		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> Sector0ShaderBridge.close());
 		QaBridgeServer.startIfEnabled();
 		LOGGER.info("Sector-0 Fabric client initialized");
 	}
@@ -181,12 +188,17 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				}
 			}
 			case TurretDetach detach -> {
-				if (detach.vehicleId() == localVehicleId) {
-					CAMERA_SHAKE.onOwnVehicleHit(ImpactKind.TURRET_TOSS);
-				} else if (localPos != null) {
-					CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, detach.pos()), 0.90f);
+				// Only trigger blast camera shake on initial turret toss, not subsequent physics sync updates.
+				if (DETACHED_TURRET_SHAKE_SEEN.add(detach.vehicleId())) {
+					if (detach.vehicleId() == localVehicleId) {
+						CAMERA_SHAKE.onOwnVehicleHit(ImpactKind.TURRET_TOSS);
+					} else if (localPos != null) {
+						CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, detach.pos()), 0.90f);
+					}
 				}
 			}
+			case com.sector0.client.protocol.Sector0Messages.VehicleDespawn despawn ->
+				DETACHED_TURRET_SHAKE_SEEN.remove(despawn.vehicleId());
 			case VehicleCue cue -> {
 				if (localPos != null) {
 					switch (cue.kind()) {
@@ -208,6 +220,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				}
 			}
 			case VehicleState st -> {
+				if ((st.flags() & com.sector0.client.protocol.Sector0Flags.FLAG_TURRET_DETACHED) == 0) {
+					DETACHED_TURRET_SHAKE_SEEN.remove(st.vehicleId());
+				}
 				if (st.vehicleId() == localVehicleId) {
 					float vx = st.vel()[0];
 					float vy = st.vel()[1];

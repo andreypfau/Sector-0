@@ -5341,3 +5341,281 @@ fn rcws_elevates_above_roof_doghouse_and_inhibits_self_fire() {
         "RCWS aiming level forward above the GPS doghouse must fire normally"
     );
 }
+
+#[test]
+fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
+    let mut server = TestServer::start();
+    let (_shooter_anchor, shooter_session) = server.join_player_facing(
+        DRIVER_UUID,
+        "PlaytestTester",
+        DVec3::new(0.0, f64::from(GROUND_SURFACE_Y), 18.0),
+        180.0,
+        0.0,
+    );
+    server.ticks_all(2);
+
+    // Spawn two fresh Abrams tanks: Tank A (player) and Tank B (target 12 m ahead facing away so bustle rack faces us).
+    let (vid_a, vid_b, pos_b) = {
+        let world = server.dim_world();
+        let cat = world.resource::<VehicleCatalog>().clone();
+        let spec = cat.get("m1a2_sepv3_abrams").unwrap().clone();
+        let mut ids = world.resource_mut::<sector0_server::vehicle_plugin::NextIds>();
+        let id_a = ids.alloc_vehicle();
+        let id_b = ids.alloc_vehicle();
+        let p_a = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, 12.0);
+        let p_b = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, -2.0);
+        let ea = world.spawn(Vehicle::new(id_a, &spec, p_a, 0.0)).id();
+        let eb = world.spawn(Vehicle::new(id_b, &spec, p_b, 0.0)).id();
+        let mut idx = world.resource_mut::<sector0_server::vehicle_plugin::VehicleIndex>();
+        idx.0.insert(id_a, ea);
+        idx.0.insert(id_b, eb);
+        (id_a, id_b, p_b)
+    };
+    server.ticks_all(3);
+
+    // 1) Fire M908 HE straight into Tank B's rear bustle rack -> must break ONLY local deco bits,
+    //    NOT excavate ground blocks directly underneath Tank B!
+    let m908_he = {
+        let world = server.dim_world();
+        world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap()
+            .find_shell("m908_he")
+            .unwrap()
+            .clone()
+    };
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: vid_a,
+            shooter_player: Some(shooter_session),
+            shell: m908_he.clone(),
+            origin: pos_b + glam::DVec3::new(0.0, 2.15, 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9101,
+        });
+    }
+    server.ticks_all(4);
+
+    let deco_mask = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_b)
+            .unwrap()
+            .destroyed_deco_mask
+    };
+    assert!(
+        deco_mask != 0 && deco_mask.count_ones() < 40,
+        "HE hit on rear bustle rack must break only struck/nearby deco elements, mask=0x{deco_mask:X} (bits={})",
+        deco_mask.count_ones()
+    );
+    let grass_id = server
+        .blocks_resource()
+        .default_state("minecraft:grass_block")
+        .unwrap();
+    assert_eq!(
+        server.block_at(
+            pos_b.x.floor() as i32,
+            GROUND_SURFACE_Y - 1,
+            pos_b.z.floor() as i32
+        ),
+        grass_id,
+        "HE impact on target tank must NOT destroy ground blocks directly underneath the struck tank"
+    );
+
+    // 2) Mark Tank B knocked out and shoot it again -> must emit ZERO XRayHit packets!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == vid_b {
+                v.damage.knocked_out = true;
+            }
+        }
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: vid_a,
+            shooter_player: Some(shooter_session),
+            shell: m908_he,
+            origin: pos_b + glam::DVec3::new(0.0, 1.15, 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9102,
+        });
+    }
+    let dead_pkts = server.ticks_all(3);
+    let dead_msgs = decode_sector0_packets(&dead_pkts);
+    assert!(
+        !dead_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::XRayHit(_))),
+        "shooting an already knocked-out tank must NOT pop up XRayHit"
+    );
+
+    // 3) Barrel vs other tank: place Tank A next to Tank B (4.6 m apart), seat player in Tank A, and sweep barrel into Tank B!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == vid_a {
+                v.chassis.pos = glam::DVec3::new(16.6, GROUND_SURFACE_Y as f64, -2.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = 0.0;
+            }
+            if v.id == vid_b {
+                v.damage.knocked_out = false;
+                v.chassis.pos = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, -2.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+            }
+        }
+    }
+    let (_driver_anchor, driver_session) = server.join_player_facing(
+        Uuid::from_u128(0xD00D_F00D),
+        "PlaytestDriver",
+        DVec3::new(16.6, f64::from(GROUND_SURFACE_Y), 2.5),
+        180.0,
+        0.0,
+    );
+    server.send_sector0(
+        driver_session,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: vid_a,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+    {
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_a)
+            .unwrap();
+        assert!(
+            va.seats.contains_key("driver_main"),
+            "PlaytestDriver must be seated in Tank A driver_main before barrel sweep test"
+        );
+    }
+    for seq in 1..=35_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: vid_a,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [12.0, (GROUND_SURFACE_Y as f32) + 1.8, -2.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [12.0, (GROUND_SURFACE_Y as f32) + 1.8, -2.0],
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let (yaw_blocked_deg, barrel_blocked) = {
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_a)
+            .unwrap();
+        (va.turret.yaw_rad.to_degrees(), va.barrel_wall_blocked)
+    };
+    assert!(
+        barrel_blocked && yaw_blocked_deg > 10.0 && yaw_blocked_deg < 80.0,
+        "barrel sweeping into adjacent Abrams must physically stop against its hull/turret, yaw={yaw_blocked_deg:.1}, blocked={barrel_blocked}"
+    );
+
+    // 4) High-speed War Thunder ram: drive Tank A nose-first at 12 m/s into parked Tank B -> shoves Tank B smoothly & damages tracks!
+    let b_z_before = pos_b.z;
+    let b_track_hp_before = {
+        let world = server.dim_world();
+        let mut hp = 0.0_f32;
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == vid_a {
+                v.chassis.pos = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, 6.2);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -12.0);
+                v.turret.yaw_rad = 0.0;
+                if let Some(ctrl) = v.driver_control.as_mut() {
+                    ctrl.throttle = 1.0;
+                    ctrl.brake = false;
+                }
+            }
+            if v.id == vid_b {
+                v.chassis.pos = glam::DVec3::new(12.0, GROUND_SURFACE_Y as f64, -2.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                hp = v
+                    .damage
+                    .modules
+                    .iter()
+                    .filter(|m| m.id == "left_track" || m.id == "right_track")
+                    .map(|m| m.hp)
+                    .sum();
+            }
+        }
+        hp
+    };
+    for seq in 40..=52_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: vid_a,
+                seq,
+                throttle: 1.0,
+                steer: 0.0,
+                brake: false,
+                aim_world: [12.0, (GROUND_SURFACE_Y as f32) + 1.8, -50.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [12.0, (GROUND_SURFACE_Y as f32) + 1.8, -50.0],
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let (b_z_after, b_track_hp_after) = {
+        let world = server.dim_world();
+        let vb = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == vid_b)
+            .unwrap();
+        let hp: f32 = vb
+            .damage
+            .modules
+            .iter()
+            .filter(|m| m.id == "left_track" || m.id == "right_track")
+            .map(|m| m.hp)
+            .sum();
+        (vb.chassis.pos.z, hp)
+    };
+    assert!(
+        b_z_after < b_z_before - 0.5,
+        "high-speed ram must physically shove parked Tank B along -Z (before={b_z_before:.2}, after={b_z_after:.2})"
+    );
+    assert!(
+        b_track_hp_after < b_track_hp_before,
+        "high-speed ram must inflict kinetic track damage (before={b_track_hp_before:.1}, after={b_track_hp_after:.1})"
+    );
+}

@@ -88,6 +88,7 @@ fn sample_vehicle_state() -> VehicleStateMsg {
         era_depleted_mask: 0b0010_0101,
         repair_progress: 0.35,
         lrf_zero_m: Some(1420.5),
+        destroyed_deco_mask: 0x0000_00A5_0010_0003,
     }
 }
 

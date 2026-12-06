@@ -532,6 +532,70 @@ class RenderMathTest {
 			"night headlight cone must be noticeably stronger than daylight");
 	}
 
+	@Test
+	void headlightsStayPitchStableWithoutDetachedFarOvalAndLensOnlySuppressesRasterBeam() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets assets = registry.get("m1a2_sepv3_abrams");
+		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(
+			assets.geo(), assets.spec(), RigPose.rest()
+		);
+		SolidBlockQuery flatGround = (x, y, z) -> y < 64;
+
+		// Slight nose-up pitch (+5 deg): must still emit smooth continuous ground quads without flickering out!
+		Quaternionf pitchedUp = InterpolationMath.chassisRotationYXZ(0.0f, (float) Math.toRadians(5.0), 0.0f);
+		List<LightQuad> pitchedQuads = HeadlightProjector.project(
+			assets.spec().headlights(), hullBones,
+			0.0, 64.0, 0.0, pitchedUp,
+			0.0, 66.0, 4.0, flatGround, 1.0f, false
+		);
+		boolean hasNearGroundStrip = false;
+		for (LightQuad q : pitchedQuads) {
+			if (Math.abs(q.y0() - (-1.975f)) < 0.05f && q.z0() > -12.0f) {
+				hasNearGroundStrip = true;
+			}
+		}
+		assertTrue(hasNearGroundStrip, "slight nose-up pitch must keep continuous near-hull ground diffusion without blinking");
+
+		// Shader-active lensOnly=true must suppress raster ground/cone quads and keep only compact lamp lens discs.
+		List<LightQuad> fullNight = HeadlightProjector.project(
+			assets.spec().headlights(), hullBones,
+			0.0, 64.0, 0.0, new Quaternionf(),
+			0.0, 66.0, 4.0, flatGround, 1.0f, false
+		);
+		List<LightQuad> lensOnly = HeadlightProjector.project(
+			assets.spec().headlights(), hullBones,
+			0.0, 64.0, 0.0, new Quaternionf(),
+			0.0, 66.0, 4.0, flatGround, 1.0f, true
+		);
+		assertTrue(!lensOnly.isEmpty() && lensOnly.size() < fullNight.size() / 2,
+			"lensOnly mode must suppress raster cones/ground strips (lensOnly=" + lensOnly.size() + ", full=" + fullNight.size() + ")");
+		for (LightQuad q : lensOnly) {
+			assertTrue(Math.hypot(q.z2() - q.z0(), q.x2() - q.x0()) < 0.6,
+				"lensOnly mode must not emit long beam cones or ground pools");
+		}
+
+		// Sector0ShaderBridge yields cleanly to FLIR/NVG and tracks pending dynamic lights cleanly.
+		assertEquals(
+			null,
+			com.sector0.client.render.Sector0ShaderBridge.resolveActivePostEffect(null, true, false),
+			"Sector0ShaderBridge must yield when FLIR is active"
+		);
+		assertEquals(
+			null,
+			com.sector0.client.render.Sector0ShaderBridge.resolveActivePostEffect(null, false, true),
+			"Sector0ShaderBridge must yield when NVG is active"
+		);
+		com.sector0.client.render.Sector0ShaderBridge.beginFrame(
+			new Matrix4f(), new Matrix4f(), 1.0f, 0.0f, 0.1f, 0.12f, 0.18f, false
+		);
+		for (int i = 0; i < 24; i++) {
+			com.sector0.client.render.Sector0ShaderBridge.addPointLight(
+				i * 2.0, 65.0, -5.0, 0.0, 66.0, 0.0, 10.0f, 1.0f, 0.8f, 0.4f, 0.5f + i * 0.05f
+			);
+		}
+		assertEquals(24, com.sector0.client.render.Sector0ShaderBridge.pendingLightCount());
+	}
+
 	private static int maxBeamAlpha(List<LightQuad> quads) {
 		int best = 0;
 		for (LightQuad q : quads) {

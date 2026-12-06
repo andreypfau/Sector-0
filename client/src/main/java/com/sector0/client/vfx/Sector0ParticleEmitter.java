@@ -110,6 +110,7 @@ public final class Sector0ParticleEmitter {
 	private final Map<Integer, Float> prevRpmByVehicle = new HashMap<>();
 	private final Map<Integer, Float> boreSmokeRemainingByVehicle = new HashMap<>();
 	private final Map<Integer, Integer> prevBrokenTracksByVehicle = new HashMap<>();
+	private final Map<Integer, Long> prevDestroyedDecoMaskByVehicle = new HashMap<>();
 	private final Map<Long, double[]> lastTrackStampByKey = new HashMap<>();
 	private long tickCounter;
 	private int rngCounter;
@@ -156,8 +157,8 @@ public final class Sector0ParticleEmitter {
 		long nowMs = System.currentTimeMillis();
 		LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(level);
 
-		// Advance existing transient flashes/sparks/smoke/clods/treads before spawning fresh ones.
-		muzzleBlastPool.step(TICK_DT_S);
+		// Advance existing transient flashes/sparks/smoke/clods/treads and prune floating blood/treads over craters.
+		muzzleBlastPool.step(TICK_DT_S, solidQuery);
 
 		for (ProjectileSpawn shot : worldState.drainPendingShotEvents()) {
 			handleShot(level, shot, nowMs, solidQuery);
@@ -175,31 +176,31 @@ public final class Sector0ParticleEmitter {
 		for (VehicleClientEntity entity : worldState.vehicles()) {
 			tickVehicleParticles(level, entity, nowMs);
 		}
-		// Emit expressive pixelated supersonic vapor wake + trailing ember along active flying tank cannon shells.
+		// Emit gradually settling & dissolving pixelated vapor wakes along active cannon shells AND MG bullets.
 		for (var proj : worldState.projectiles()) {
+			double dx = proj.x() - proj.prevX();
+			double dy = proj.y() - proj.prevY();
+			double dz = proj.z() - proj.prevZ();
+			double stepDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
 			if (proj.caliberMm() >= 40.0f) {
-				double dx = proj.x() - proj.prevX();
-				double dy = proj.y() - proj.prevY();
-				double dz = proj.z() - proj.prevZ();
-				double stepDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
 				if (stepDist >= 0.8) {
-					int puffs = Math.clamp((int) Math.round(stepDist / 4.2), 3, 10);
+					int puffs = Math.clamp((int) Math.round(stepDist / 4.0), 3, 10);
 					for (int i = 1; i <= puffs; i++) {
 						double u = (double) i / (puffs + 1);
 						muzzleBlastPool.spawnBillboard(
 							proj.prevX() + dx * u,
 							proj.prevY() + dy * u,
 							proj.prevZ() + dz * u,
-							(nextUnit() - 0.5f) * 0.25f,
-							0.16f + nextUnit() * 0.22f,
-							(nextUnit() - 0.5f) * 0.25f,
-							1.35f, 0.08f,
-							0.17f, 0.82f + nextUnit() * 0.28f,
-							(nextUnit() - 0.5f) * 1.4f,
-							0xF2EEE2, 0xA8ACB2,
-							0.50f, false, false,
+							(nextUnit() - 0.5f) * 0.22f,
+							0.06f + nextUnit() * 0.12f,
+							(nextUnit() - 0.5f) * 0.22f,
+							0.95f, -0.14f,
+							0.17f, 1.35f + nextUnit() * 0.42f,
+							(nextUnit() - 0.5f) * 0.85f,
+							0xF0ECE0, 0x9CA2AA,
+							0.45f, false, false,
 							SpriteKind.SMOKE,
-							1.05f + nextUnit() * 0.35f
+							2.90f + nextUnit() * 1.25f
 						);
 					}
 					double invStep = 1.0 / stepDist;
@@ -213,12 +214,33 @@ public final class Sector0ParticleEmitter {
 						0.18f, 0xFFDC78
 					);
 				}
+			} else if (stepDist >= 1.8) {
+				int puffs = Math.clamp((int) Math.round(stepDist / 7.0), 1, 4);
+				for (int i = 1; i <= puffs; i++) {
+					double u = (double) i / (puffs + 1);
+					muzzleBlastPool.spawnBillboard(
+						proj.prevX() + dx * u,
+						proj.prevY() + dy * u,
+						proj.prevZ() + dz * u,
+						(nextUnit() - 0.5f) * 0.12f,
+						0.02f + nextUnit() * 0.05f,
+						(nextUnit() - 0.5f) * 0.12f,
+						1.15f, -0.16f,
+						0.055f, 0.34f + nextUnit() * 0.12f,
+						(nextUnit() - 0.5f) * 0.70f,
+						0xE6E4DC, 0x90969E,
+						0.22f, false, false,
+						SpriteKind.SMOKE,
+						1.45f + nextUnit() * 0.70f
+					);
+				}
 			}
 		}
 		prevVelYByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		prevRpmByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		boreSmokeRemainingByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		prevBrokenTracksByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
+		prevDestroyedDecoMaskByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		lastTrackStampByKey.keySet().removeIf(key -> worldState.vehicle((int) (key >> 1)).isEmpty());
 
 		List<WorldObb> casingColliders = collectCasingSolidColliders(nowMs);
@@ -834,6 +856,15 @@ public final class Sector0ParticleEmitter {
 		}
 		if ((brokenMask & ~prevBrokenMask & 2) != 0) {
 			emitTrackSnapBurst(va.spec().tracksRight(), interp);
+		}
+
+		// Spawn flying 3D debris & metallic shearing sparks for each newly shot-off exterior decorative cube.
+		long currDecoMask = curr.destroyedDecoMask();
+		long prevDecoMask = prevDestroyedDecoMaskByVehicle.getOrDefault(entity.vehicleId(), currDecoMask);
+		prevDestroyedDecoMaskByVehicle.put(entity.vehicleId(), currDecoMask);
+		long newlyBrokenDeco = currDecoMask & ~prevDecoMask;
+		if (newlyBrokenDeco != 0L) {
+			emitBrokenDecoDebris(va, interp, newlyBrokenDeco, curr.pos());
 		}
 
 		boolean knockedOut = entity.isKnockedOut();
@@ -1528,6 +1559,72 @@ public final class Sector0ParticleEmitter {
 			return interp.toWorldPoint(spec.turret().yawBone(), new float[] {0.0f, 38.0f, 16.0f}, 2.45f);
 		}
 		return interp.toWorldPoint("bustle", new float[] {0.0f, 38.9f, 28.8f}, 2.45f);
+	}
+
+	private void emitBrokenDecoDebris(
+		VehicleAssets va,
+		InterpolatedVehiclePose interp,
+		long newlyBrokenMask,
+		double[] vehPos
+	) {
+		long bits = newlyBrokenMask;
+		double floorY = vehPos[1];
+		int emittedPieces = 0;
+		while (bits != 0L && emittedPieces < 12) {
+			int bit = Long.numberOfTrailingZeros(bits);
+			bits &= (bits - 1L);
+			var opt = va.geo().findDecoCube(bit);
+			if (opt.isEmpty()) {
+				continue;
+			}
+			emittedPieces++;
+			var info = opt.get();
+			double[] wp = interp.toWorldPoint(info.parentBone(), info.centerGeo(), 1.9f);
+			float dx = (float) (wp[0] - vehPos[0]);
+			float dz = (float) (wp[2] - vehPos[2]);
+			float horizLen = (float) Math.hypot(dx, dz);
+			float outX = horizLen > 0.1f ? dx / horizLen : (nextUnit() - 0.5f) * 2.0f;
+			float outZ = horizLen > 0.1f ? dz / horizLen : (nextUnit() - 0.5f) * 2.0f;
+			float[] sz = info.sizeGeo();
+			float maxDimM = Math.max(sz[0], Math.max(sz[1], sz[2])) / Math.max(va.spec().unitsPerMeter(), 1.0f);
+			float chunkSize = Math.clamp(maxDimM * 0.42f, 0.08f, 0.22f);
+			boolean darkMetal = info.parentBone().contains("smoke") || info.parentBone().equals("hull_rear");
+			int debrisRgb = darkMetal ? 0x3D3E40 : 0xA89572;
+
+			for (int c = 0; c < 2; c++) {
+				float spd = 2.6f + nextUnit() * 3.8f;
+				muzzleBlastPool.spawnDirtClod(
+					wp[0], wp[1], wp[2],
+					outX * spd + (nextUnit() - 0.5f) * 2.4f,
+					2.2f + nextUnit() * 3.4f,
+					outZ * spd + (nextUnit() - 0.5f) * 2.4f,
+					floorY,
+					chunkSize * (c == 0 ? 1.0f : 0.65f),
+					c == 0 ? debrisRgb : 0x524A3E,
+					1.65f + nextUnit() * 0.85f
+				);
+			}
+			for (int s = 0; s < 5; s++) {
+				muzzleBlastPool.spawnSpark(
+					wp[0], wp[1], wp[2],
+					outX * (3.2f + nextUnit() * 4.5f) + (nextUnit() - 0.5f) * 3.0f,
+					1.4f + nextUnit() * 3.2f,
+					outZ * (3.2f + nextUnit() * 4.5f) + (nextUnit() - 0.5f) * 3.0f,
+					0.24f + nextUnit() * 0.22f,
+					(s & 1) == 0 ? 0xFFE698 : 0xFF9C38
+				);
+			}
+			muzzleBlastPool.spawnBillboard(
+				wp[0], wp[1], wp[2],
+				outX * 0.9f, 0.55f + nextUnit() * 0.35f, outZ * 0.9f,
+				2.0f, 0.15f,
+				0.14f, 0.52f,
+				(nextUnit() - 0.5f) * 2.2f,
+				0x8E8980, 0x62605C,
+				0.38f, false, false,
+				0.95f + nextUnit() * 0.45f
+			);
+		}
 	}
 
 	private static GroundSample findGroundSample(ClientLevel level, double x, double y, double z) {

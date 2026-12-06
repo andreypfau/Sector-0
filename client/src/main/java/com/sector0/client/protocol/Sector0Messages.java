@@ -531,8 +531,63 @@ public final class Sector0Messages {
 		float[] mgReloadProgress,
 		int eraDepletedMask,
 		float repairProgress,
-		Optional<Float> lrfZeroM
+		Optional<Float> lrfZeroM,
+		long destroyedDecoMask
 	) implements ServerMessage {
+		public VehicleState(
+			int vehicleId,
+			int tick,
+			double[] pos,
+			float[] vel,
+			float yawRad,
+			float pitchRad,
+			float rollRad,
+			float turretYawRad,
+			float turretPitchRad,
+			float rcwsYawRad,
+			float rcwsPitchRad,
+			byte gear,
+			float engineRpm,
+			float[] leftWheelOffsets,
+			float[] rightWheelOffsets,
+			float leftTrackDistance,
+			float rightTrackDistance,
+			float leftSlip,
+			float rightSlip,
+			float[] barrelHeat,
+			Optional<Float> lrfDistanceM,
+			float reloadProgress,
+			Optional<Float> crewSwapTimerS,
+			int flags,
+			int selectedAmmoSlot,
+			int bustleAmmoCount,
+			int hullAmmoCount,
+			int smokeCharges,
+			int fpeCharges,
+			int crewAliveMask,
+			List<ModuleStatusEntry> moduleHealth,
+			int loadedAmmoSlot,
+			int[] perSlotAmmo,
+			int[] mgMagAmmo,
+			int[] mgReserveAmmo,
+			float[] mgReloadProgress,
+			int eraDepletedMask,
+			float repairProgress,
+			Optional<Float> lrfZeroM
+		) {
+			this(
+				vehicleId, tick, pos, vel, yawRad, pitchRad, rollRad,
+				turretYawRad, turretPitchRad, rcwsYawRad, rcwsPitchRad,
+				gear, engineRpm, leftWheelOffsets, rightWheelOffsets,
+				leftTrackDistance, rightTrackDistance, leftSlip, rightSlip,
+				barrelHeat, lrfDistanceM, reloadProgress, crewSwapTimerS,
+				flags, selectedAmmoSlot, bustleAmmoCount, hullAmmoCount,
+				smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
+				loadedAmmoSlot, perSlotAmmo, mgMagAmmo, mgReserveAmmo,
+				mgReloadProgress, eraDepletedMask, repairProgress, lrfZeroM, 0L
+			);
+		}
+
 		public VehicleState {
 			pos = copyVec3(pos, "pos");
 			vel = copyVec3(vel, "vel");
@@ -590,7 +645,8 @@ public final class Sector0Messages {
 				&& Arrays.equals(mgReloadProgress, other.mgReloadProgress)
 				&& eraDepletedMask == other.eraDepletedMask
 				&& Float.compare(repairProgress, other.repairProgress) == 0
-				&& lrfZeroM.equals(other.lrfZeroM);
+				&& lrfZeroM.equals(other.lrfZeroM)
+				&& destroyedDecoMask == other.destroyedDecoMask;
 		}
 
 		@Override
@@ -604,7 +660,7 @@ public final class Sector0Messages {
 				bustleAmmoCount, hullAmmoCount, smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
 				loadedAmmoSlot, Arrays.hashCode(perSlotAmmo), Arrays.hashCode(mgMagAmmo),
 				Arrays.hashCode(mgReserveAmmo), Arrays.hashCode(mgReloadProgress),
-				eraDepletedMask, repairProgress, lrfZeroM
+				eraDepletedMask, repairProgress, lrfZeroM, destroyedDecoMask
 			);
 		}
 

@@ -5,6 +5,7 @@ import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
+import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.List;
@@ -43,18 +44,27 @@ public abstract class GameRendererMixin {
 
 	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("TAIL"))
 	private void sector0$applyOpticsPostEffect(DeltaTracker deltaTracker, CallbackInfo ci) {
-		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
-			return;
-		}
-		OpticsState optics = Sector0ClientMod.opticsState();
-		OpticDef activeOptic = Sector0ClientMod.inputController().currentOptic().orElse(null);
-		if (optics.isFlirActive() && OpticPostEffectController.flirProfile(activeOptic).flirAvailable()) {
-			if (!this.requestedPostEffects.contains(FLIR_POST_EFFECT)) {
-				this.requestedPostEffects.add(FLIR_POST_EFFECT);
+		boolean flirActive = false;
+		boolean nvgActive = false;
+		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+			OpticsState optics = Sector0ClientMod.opticsState();
+			OpticDef activeOptic = Sector0ClientMod.inputController().currentOptic().orElse(null);
+			if (optics.isFlirActive() && OpticPostEffectController.flirProfile(activeOptic).flirAvailable()) {
+				flirActive = true;
+				if (!this.requestedPostEffects.contains(FLIR_POST_EFFECT)) {
+					this.requestedPostEffects.add(FLIR_POST_EFFECT);
+				}
+			} else if (optics.isNvgActive()) {
+				nvgActive = true;
+				if (!this.requestedPostEffects.contains(NVG_POST_EFFECT)) {
+					this.requestedPostEffects.add(NVG_POST_EFFECT);
+				}
 			}
-		} else if (optics.isNvgActive()) {
-			if (!this.requestedPostEffects.contains(NVG_POST_EFFECT)) {
-				this.requestedPostEffects.add(NVG_POST_EFFECT);
+		}
+		if (this.minecraft.level != null) {
+			Identifier cinema = Sector0ShaderBridge.resolveActivePostEffect(this.minecraft, flirActive, nvgActive);
+			if (cinema != null && !this.requestedPostEffects.contains(cinema)) {
+				this.requestedPostEffects.add(cinema);
 			}
 		}
 	}

@@ -423,6 +423,7 @@ pub struct VehicleStateMsg {
     pub era_depleted_mask: u32,
     pub repair_progress: f32,
     pub lrf_zero_m: Option<f32>,
+    pub destroyed_deco_mask: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]

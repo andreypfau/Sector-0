@@ -26,7 +26,7 @@ public final class MuzzleBlastPool {
 	public static final int MAX_INSTANT_TRACERS = 64;
 	public static final int MAX_TRACK_MARKS = 480;
 	public static final int MAX_BLOOD_DECALS = 320;
-	public static final int MAX_BILLBOARDS = 420;
+	public static final int MAX_BILLBOARDS = 840;
 	public static final int MAX_DIRT_CLODS = 240;
 	public static final float CANNON_FLASH_LIFETIME_S = 0.13f;
 	public static final float MG_FLASH_LIFETIME_S = 0.08f;
@@ -508,7 +508,7 @@ public final class MuzzleBlastPool {
 		private float vx;
 		private float vy;
 		private float vz;
-		private final double floorY;
+		private double floorY;
 		private final float sizeM;
 		private float prevRotX;
 		private float prevRotY;
@@ -691,26 +691,46 @@ public final class MuzzleBlastPool {
 					origin.caliberMm, origin.shellId, tracerLife
 				), MAX_INSTANT_TRACERS);
 
-				// Spawn expressive pixelated supersonic vapor wake puffs along short-range cannon flights.
+				// Spawn gradually settling & dissolving pixel smoke wake puffs along both cannon AND bullet flights.
+				double dist = Math.sqrt(distSq);
 				if (cannon) {
-					double dist = Math.sqrt(distSq);
-					int puffs = Math.clamp((int) Math.round(dist / 4.2), 4, 12);
+					int puffs = Math.clamp((int) Math.round(dist / 3.8), 5, 14);
 					for (int i = 1; i <= puffs; i++) {
 						double u = (double) i / (puffs + 1);
 						spawnBillboard(
 							origin.ox + dx * u,
 							origin.oy + dy * u,
 							origin.oz + dz * u,
-							(nextUnitFloat() - 0.5f) * 0.28f,
-							0.20f + nextUnitFloat() * 0.24f,
-							(nextUnitFloat() - 0.5f) * 0.28f,
-							1.35f, 0.08f,
-							0.16f, 0.78f + nextUnitFloat() * 0.28f,
-							(nextUnitFloat() - 0.5f) * 1.4f,
-							0xF2EEE2, 0xA8ACB2,
-							0.48f, false, false,
+							(nextUnitFloat() - 0.5f) * 0.24f,
+							0.08f + nextUnitFloat() * 0.14f,
+							(nextUnitFloat() - 0.5f) * 0.24f,
+							0.95f, -0.14f,
+							0.17f, 1.32f + nextUnitFloat() * 0.42f,
+							(nextUnitFloat() - 0.5f) * 0.85f,
+							0xF0ECE0, 0x9CA2AA,
+							0.44f, false, false,
 							SpriteKind.SMOKE,
-							0.95f + nextUnitFloat() * 0.40f
+							2.80f + nextUnitFloat() * 1.25f
+						);
+					}
+				} else if (dist >= 2.0) {
+					int puffs = Math.clamp((int) Math.round(dist / 6.5), 2, 7);
+					for (int i = 1; i <= puffs; i++) {
+						double u = (double) i / (puffs + 1);
+						spawnBillboard(
+							origin.ox + dx * u,
+							origin.oy + dy * u,
+							origin.oz + dz * u,
+							(nextUnitFloat() - 0.5f) * 0.14f,
+							0.02f + nextUnitFloat() * 0.06f,
+							(nextUnitFloat() - 0.5f) * 0.14f,
+							1.15f, -0.16f,
+							0.055f, 0.34f + nextUnitFloat() * 0.12f,
+							(nextUnitFloat() - 0.5f) * 0.70f,
+							0xE6E4DC, 0x90969E,
+							0.24f, false, false,
+							SpriteKind.SMOKE,
+							1.45f + nextUnitFloat() * 0.75f
 						);
 					}
 				}
@@ -1101,6 +1121,14 @@ public final class MuzzleBlastPool {
 	}
 
 	public void step(float dt) {
+		step(dt, null);
+	}
+
+	/**
+	 * Advances all transient VFX pools. When {@code world} is provided, removes any ground blood decals
+	 * or track marks whose supporting block underneath has been destroyed so they never float over craters.
+	 */
+	public void step(float dt, SolidBlockQuery world) {
 		if (!Float.isFinite(dt) || dt <= 0.0f) {
 			return;
 		}
@@ -1175,7 +1203,7 @@ public final class MuzzleBlastPool {
 		while (trackIt.hasNext()) {
 			TrackMark tm = trackIt.next();
 			tm.ageS += dt;
-			if (tm.ageS >= tm.lifetimeS) {
+			if (tm.ageS >= tm.lifetimeS || !hasSolidSupportBelow(world, tm.x, tm.y, tm.z)) {
 				trackIt.remove();
 			}
 		}
@@ -1184,7 +1212,7 @@ public final class MuzzleBlastPool {
 		while (bloodIt.hasNext()) {
 			BloodDecal bd = bloodIt.next();
 			bd.ageS += dt;
-			if (bd.ageS >= bd.lifetimeS) {
+			if (bd.ageS >= bd.lifetimeS || !hasSolidSupportBelow(world, bd.x, bd.y, bd.z)) {
 				bloodIt.remove();
 			}
 		}
@@ -1233,7 +1261,17 @@ public final class MuzzleBlastPool {
 			c.x += (double) c.vx * (double) dt;
 			c.y += (double) c.vy * (double) dt;
 			c.z += (double) c.vz * (double) dt;
-			double restY = c.floorY + c.sizeM * 0.5;
+			double floorY = c.floorY;
+			if (world != null) {
+				OptionalDouble surface = world.surfaceHeightBelow(c.x, c.y + 0.15, c.z, 6.0);
+				if (surface.isPresent()) {
+					floorY = surface.getAsDouble();
+					c.floorY = floorY;
+				} else {
+					floorY = c.y - 6.0;
+				}
+			}
+			double restY = floorY + c.sizeM * 0.5;
 			if (c.y < restY) {
 				c.y = restY;
 				if (c.vy < -1.1f) {
@@ -1319,6 +1357,16 @@ public final class MuzzleBlastPool {
 		customBillboards.clear();
 		dirtClods.clear();
 		recentShotOrigins.clear();
+	}
+
+	private static boolean hasSolidSupportBelow(SolidBlockQuery world, double x, double y, double z) {
+		if (world == null) {
+			return true;
+		}
+		int bx = (int) Math.floor(x);
+		int by = (int) Math.floor(y - 0.10);
+		int bz = (int) Math.floor(z);
+		return world.isSolid(bx, by, bz);
 	}
 
 	private float nextUnitFloat() {

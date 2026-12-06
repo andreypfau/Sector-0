@@ -2,6 +2,7 @@ package com.sector0.client.input;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.hud.Sector0ShadersScreen;
 import com.sector0.client.input.VehicleInputController.InputSnapshot;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
@@ -57,6 +58,7 @@ public final class Sector0Keybinds {
 	private static KeyMapping essSmoke;
 	private static KeyMapping hunterKiller;
 	private static KeyMapping irSpotlight;
+	private static KeyMapping shadersMenu;
 
 	private static boolean registered;
 	private static boolean prevUseDown;
@@ -131,6 +133,9 @@ public final class Sector0Keybinds {
 			irSpotlight = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.ir_spotlight", InputConstants.KEY_U, CATEGORY)
 			);
+			shadersMenu = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.shaders_menu", InputConstants.KEY_F8, CATEGORY)
+			);
 			registered = true;
 		}
 
@@ -172,6 +177,10 @@ public final class Sector0Keybinds {
 					syncSeatedPlayerPosition(worldState, assets, player);
 				}
 			}
+			return;
+		}
+		if (shadersMenu != null && shadersMenu.consumeClick()) {
+			client.gui.setScreen(new Sector0ShadersScreen(null));
 			return;
 		}
 
@@ -561,6 +570,9 @@ public final class Sector0Keybinds {
 		while (essSmoke.consumeClick()) {}
 		while (hunterKiller.consumeClick()) {}
 		while (irSpotlight.consumeClick()) {}
+		if (shadersMenu != null) {
+			while (shadersMenu.consumeClick()) {}
+		}
 		pendingScrollDelta = 0;
 	}
 
