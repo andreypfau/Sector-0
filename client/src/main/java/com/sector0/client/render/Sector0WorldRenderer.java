@@ -9,6 +9,7 @@ import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
 import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.BakedQuad;
@@ -20,8 +21,17 @@ import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver;
 import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.ArmorMaterial;
+import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
+import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.ShellDef;
+import com.sector0.client.model.VehicleSpec.ShellKind;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
+import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.HeadlightProjector.LightQuad;
 import com.sector0.client.state.ClientWorldState;
@@ -30,7 +40,9 @@ import com.sector0.client.state.DetachedTurretSim;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
+import com.sector0.client.state.VehicleClientEntity.TimedHitDecal;
 import com.sector0.client.vfx.Sector0VfxRenderer;
+import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
@@ -76,8 +88,15 @@ public final class Sector0WorldRenderer {
 	private static volatile RenderType additiveNoDepthQuads;
 	private static volatile long currentFrameTimeNs;
 	private static BooleanSupplier flirActiveSupplier = () -> false;
+	private static BooleanSupplier nvgActiveSupplier = () -> false;
 	private static IntFunction<FirstPersonOpticRole> firstPersonOpticRoleResolver = vehicleId -> FirstPersonOpticRole.NONE;
 	private static Sector0VfxRenderer vfxRenderer;
+
+	public record TracerPalette(int coreTip, int coreTail, int haloTip, int haloTail) {
+	}
+
+	public record RupturedPetal(float[][] rootQuad, float[][] tipQuad) {
+	}
 
 	public record TracerSegment(
 		double tailX, double tailY, double tailZ,
@@ -253,6 +272,7 @@ public final class Sector0WorldRenderer {
 		float partialTick = Math.clamp(ctx.levelState().worldPartialTicks, 0.0f, 1.0f);
 		long frameNs = frameTimeNs();
 		boolean flirActive = flirActiveSupplier.getAsBoolean();
+		boolean nvgActive = nvgActiveSupplier.getAsBoolean();
 		ClientLevel level = Minecraft.getInstance().level;
 
 		PoseStack poseStack = ctx.poseStack();
@@ -299,6 +319,21 @@ public final class Sector0WorldRenderer {
 			}
 			final FirstPersonOpticRole cullRole = activeOpticRole;
 			float unitsPerMeter = va.spec().unitsPerMeter();
+			List<ArmorPlateDef> depletedEra = collectDepletedEraPlates(va.spec(), curr.eraDepletedMask());
+			boolean barrelRuptured = (curr.flags() & Sector0Flags.FLAG_BARREL_RUPTURED) != 0;
+			WeaponDef mainCannon = findMainCannon(va.spec());
+			final String rupturedBone;
+			final float rupturedSplitGeoZ;
+			if (barrelRuptured && mainCannon != null
+				&& !shouldCullBoneForFirstPersonOptic(va.geo(), mainCannon.parentBone(), cullRole)) {
+				rupturedBone = mainCannon.parentBone();
+				float pivotZ = va.geo().findBone(rupturedBone).map(b -> b.pivot()[2]).orElse(-28.0f);
+				float muzzleZ = mainCannon.muzzlePos()[2];
+				rupturedSplitGeoZ = muzzleZ + (pivotZ - muzzleZ) * 0.22f;
+			} else {
+				rupturedBone = null;
+				rupturedSplitGeoZ = Float.NEGATIVE_INFINITY;
+			}
 
 			poseStack.pushPose();
 			poseStack.translate(vx - cam.x, vy - cam.y, vz - cam.z);
@@ -308,15 +343,49 @@ public final class Sector0WorldRenderer {
 				poseStack,
 				RenderTypes.entityCutoutCull(va.textureId()),
 				(pose, vc) -> {
-					emitBones(pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed, cullRole);
+					emitBones(
+						pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint,
+						dirtLevel, dirtTintRgb, dirtSeed, cullRole, depletedEra, rupturedBone, rupturedSplitGeoZ
+					);
 					emitTrackLinks(pose, vc, va.leftLinkQuads(), leftLinks, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed ^ 0x1A2B3C4D);
 					emitTrackLinks(pose, vc, va.rightLinkQuads(), rightLinks, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed ^ 0x5E6F7A8B);
 				}
 			);
 
+			if (rupturedBone != null) {
+				Matrix4f barrelHullMat = hullBones.get(rupturedBone);
+				if (barrelHullMat != null) {
+					Sector0ClientMod.decalAtlas().ensureUploaded();
+					List<RupturedPetal> petals = computeRupturedBarrelPetals(
+						mainCannon.muzzlePos()[0], mainCannon.muzzlePos()[1], rupturedSplitGeoZ, mainCannon.muzzlePos()[2]
+					);
+					int outerPetalCol = flirActive ? 0xFFE6E6E6 : 0xFF282523;
+					int innerPetalCol = flirActive ? 0xFFFFFFFF : 0xFF4A3C34;
+					collector.submitCustomGeometry(
+						poseStack,
+						RenderTypes.entityCutoutCull(Sector0ClientMod.decalAtlas().solidWhiteTextureId()),
+						(pose, vc) -> emitRupturedBarrelPetals(
+							pose, vc, barrelHullMat, petals, vehicleLight, outerPetalCol, innerPetalCol
+						)
+					);
+				}
+			}
+
+			List<TimedHitDecal> vehicleDecals = entity.hitDecals();
+			if (!vehicleDecals.isEmpty()) {
+				submitVehicleHitDecals(
+					poseStack, collector, translucentOrder, va.geo(), hullBones, vehicleDecals,
+					frameNs, vehicleLight, flirActive, cullRole
+				);
+			}
+
 			submitHeatOverlays(
 				poseStack, translucentOrder, va, hullBones, prev.barrelHeat(), curr.barrelHeat(), alpha, cullRole
 			);
+
+			if (nvgActive && (curr.flags() & Sector0Flags.FLAG_IR_SPOTLIGHT) != 0) {
+				submitIrSpotlightNvgGlare(poseStack, translucentOrder, va.spec(), hullBones, cullRole);
+			}
 			poseStack.popPose();
 
 			entity.detachedTurretSim().ifPresent(turret -> submitDetachedTurret(
@@ -347,7 +416,7 @@ public final class Sector0WorldRenderer {
 			translucentOrder.submitCustomGeometry(poseStack, additiveNoDepthQuads(), (pose, vc) -> {
 				Matrix4f mat = pose.pose();
 				for (ActiveProjectile p : projectiles) {
-					emitTracer(mat, vc, p, partialTick, cam);
+					emitTracer(mat, vc, p, worldState, assets, partialTick, cam);
 				}
 			});
 		}
@@ -386,7 +455,10 @@ public final class Sector0WorldRenderer {
 		collector.submitCustomGeometry(
 			poseStack,
 			RenderTypes.entityCutoutCull(va.textureId()),
-			(pose, vc) -> emitBones(pose, vc, va.geo(), turretBones, unitsPerMeter, light, tint, 0.0f, 0, 0, FirstPersonOpticRole.NONE)
+			(pose, vc) -> emitBones(
+				pose, vc, va.geo(), turretBones, unitsPerMeter, light, tint,
+				0.0f, 0, 0, FirstPersonOpticRole.NONE, List.of(), null, Float.NEGATIVE_INFINITY
+			)
 		);
 		submitHeatOverlays(poseStack, translucentOrder, va, turretBones, prevHeat, currHeat, stateAlpha, FirstPersonOpticRole.NONE);
 		poseStack.popPose();
@@ -549,6 +621,447 @@ public final class Sector0WorldRenderer {
 		return a | (r << 16) | (g << 8) | b;
 	}
 
+	public static void setNvgActiveSupplier(BooleanSupplier supplier) {
+		nvgActiveSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static List<ArmorPlateDef> collectDepletedEraPlates(VehicleSpec spec, int eraDepletedMask) {
+		if (spec == null || eraDepletedMask == 0) {
+			return List.of();
+		}
+		List<ArmorPlateDef> depleted = new ArrayList<>(6);
+		int eraIdx = 0;
+		for (ArmorPlateDef plate : spec.armorPlates()) {
+			if (plate.material() == ArmorMaterial.ERA && plate.eraCharges() > 0) {
+				if (eraIdx < 32 && (eraDepletedMask & (1 << eraIdx)) != 0) {
+					depleted.add(plate);
+				}
+				eraIdx++;
+			}
+		}
+		return depleted;
+	}
+
+	public static boolean isQuadHiddenByDepletedEra(
+		String boneName,
+		float midX,
+		float midY,
+		float midZ,
+		List<ArmorPlateDef> depletedEraPlates
+	) {
+		if (boneName == null || depletedEraPlates == null || depletedEraPlates.isEmpty()) {
+			return false;
+		}
+		for (ArmorPlateDef plate : depletedEraPlates) {
+			if (!boneName.equals(plate.parentBone())) {
+				continue;
+			}
+			float[] c = plate.center();
+			float[] he = plate.halfExtents();
+			if (Math.abs(midX - c[0]) <= he[0] + 0.8f
+				&& Math.abs(midY - c[1]) <= he[1] + 0.9f
+				&& Math.abs(midZ - c[2]) <= he[2] + 0.8f) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Computes cooling 3D armor hit-decal core ARGB: incandescent orange (0..4s) -> dark ember red (4..10s)
+	 * -> charred soot crater (>=10s), or bright scratched bare steel for ricochet gouges.
+	 */
+	public static int computeHitDecalColorArgb(ImpactKind kind, float ageSeconds, boolean flirActive) {
+		float age = Float.isFinite(ageSeconds) && ageSeconds >= 0.0f ? ageSeconds : 0.0f;
+		if (kind == ImpactKind.RICOCHET) {
+			if (flirActive) {
+				float cool = Math.clamp(age / 8.0f, 0.0f, 1.0f);
+				return lerpArgb(0xFFE8E8E8, 0xFF8C8C8C, cool);
+			}
+			float cool = Math.clamp(age / 2.2f, 0.0f, 1.0f);
+			return lerpArgb(0xFFFFD88A, 0xFFB8C4D0, cool);
+		}
+		if (flirActive) {
+			float cool = Math.clamp(age / 15.0f, 0.0f, 1.0f);
+			return lerpArgb(0xFFFAFAFA, 0xFF727272, cool);
+		}
+		if (age < 4.0f) {
+			return lerpArgb(0xFFFFC038, 0xFFE84210, age / 4.0f);
+		}
+		if (age < 10.0f) {
+			return lerpArgb(0xFFE84210, 0xFF28100C, (age - 4.0f) / 6.0f);
+		}
+		return 0xFF141212;
+	}
+
+	/**
+	 * Builds 4 jagged splayed War Thunder "banana-peel" ruptured steel strips in barrel bone geo units.
+	 */
+	public static List<RupturedPetal> computeRupturedBarrelPetals(
+		float muzzleX,
+		float muzzleY,
+		float splitZ,
+		float muzzleZ
+	) {
+		float len = Math.max(8.0f, Math.abs(muzzleZ - splitZ));
+		float baseR = 2.0f;
+		float midR = 5.4f;
+		float tipR = 8.4f;
+		float midZ = splitZ - len * 0.48f;
+		float tipZ = splitZ - len * 0.72f;
+		float rootHalfW = 1.35f;
+		float midHalfW = 1.15f;
+		float tipHalfW = 0.55f;
+
+		List<RupturedPetal> petals = new ArrayList<>(4);
+		for (int i = 0; i < 4; i++) {
+			double ang = Math.toRadians(45.0 + i * 90.0);
+			float rx = (float) Math.cos(ang);
+			float ry = (float) Math.sin(ang);
+			float tx = -ry;
+			float ty = rx;
+
+			float rCx = muzzleX + rx * baseR;
+			float rCy = muzzleY + ry * baseR;
+			float mCx = muzzleX + rx * midR;
+			float mCy = muzzleY + ry * midR;
+			float tCx = muzzleX + rx * tipR;
+			float tCy = muzzleY + ry * tipR;
+
+			float[][] rootQuad = {
+				{rCx - tx * rootHalfW, rCy - ty * rootHalfW, splitZ},
+				{rCx + tx * rootHalfW, rCy + ty * rootHalfW, splitZ},
+				{mCx + tx * midHalfW, mCy + ty * midHalfW, midZ},
+				{mCx - tx * midHalfW, mCy - ty * midHalfW, midZ}
+			};
+			float[][] tipQuad = {
+				{mCx - tx * midHalfW, mCy - ty * midHalfW, midZ},
+				{mCx + tx * midHalfW, mCy + ty * midHalfW, midZ},
+				{tCx + tx * tipHalfW, tCy + ty * tipHalfW, tipZ},
+				{tCx - tx * tipHalfW, tCy - ty * tipHalfW, tipZ}
+			};
+			petals.add(new RupturedPetal(rootQuad, tipQuad));
+		}
+		return List.copyOf(petals);
+	}
+
+	public static TracerPalette resolveTracerPalette(ShellKind kind, float caliberMm) {
+		if (caliberMm < 40.0f || kind == ShellKind.BULLET) {
+			return new TracerPalette(0xFFFFFFFF, 0x58FFE89C, 0xEAFFC94A, 0x00FF7414);
+		}
+		if (kind == null) {
+			return new TracerPalette(0xFFFFFFFF, 0x62FFE890, 0xEEFFC446, 0x00FF7014);
+		}
+		return switch (kind) {
+			case APFSDS -> new TracerPalette(0xFFFFFFFF, 0x62FFE890, 0xEEFFC446, 0x00FF7014);
+			case APHE -> new TracerPalette(0xFFFFF4D0, 0x5AFF9E32, 0xEEFF7828, 0x00D83008);
+			case HEAT -> new TracerPalette(0xFFFFF2CC, 0x56FF8820, 0xEEFF5C18, 0x00D82408);
+			case HE -> new TracerPalette(0xFFFFE8A8, 0x54FF7018, 0xEEFF4610, 0x00B81C06);
+			case BULLET -> new TracerPalette(0xFFFFFFFF, 0x58FFE89C, 0xEAFFC94A, 0x00FF7414);
+		};
+	}
+
+	private static WeaponDef findMainCannon(VehicleSpec spec) {
+		for (WeaponDef w : spec.weapons()) {
+			if (w.role() == WeaponRole.MAIN_CANNON) {
+				return w;
+			}
+		}
+		return null;
+	}
+
+	private static void emitRupturedBarrelPetals(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		Matrix4f barrelHullMat,
+		List<RupturedPetal> petals,
+		int packedLight,
+		int outerArgb,
+		int innerArgb
+	) {
+		Matrix4f worldMat = new Matrix4f(pose.pose()).mul(barrelHullMat);
+		Vector3f p0 = new Vector3f();
+		Vector3f p1 = new Vector3f();
+		Vector3f p2 = new Vector3f();
+		Vector3f p3 = new Vector3f();
+		Vector3f e1 = new Vector3f();
+		Vector3f e2 = new Vector3f();
+		Vector3f n = new Vector3f();
+		for (RupturedPetal petal : petals) {
+			emitDoubleSidedGeoQuad(vc, worldMat, petal.rootQuad(), outerArgb, innerArgb, packedLight, p0, p1, p2, p3, e1, e2, n);
+			emitDoubleSidedGeoQuad(vc, worldMat, petal.tipQuad(), outerArgb, innerArgb, packedLight, p0, p1, p2, p3, e1, e2, n);
+		}
+	}
+
+	private static void emitDoubleSidedGeoQuad(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		float[][] q,
+		int frontArgb,
+		int backArgb,
+		int light,
+		Vector3f p0, Vector3f p1, Vector3f p2, Vector3f p3,
+		Vector3f e1, Vector3f e2, Vector3f n
+	) {
+		worldMat.transformPosition(p0.set(q[0][0], q[0][1], q[0][2]));
+		worldMat.transformPosition(p1.set(q[1][0], q[1][1], q[1][2]));
+		worldMat.transformPosition(p2.set(q[2][0], q[2][1], q[2][2]));
+		worldMat.transformPosition(p3.set(q[3][0], q[3][1], q[3][2]));
+		e1.set(p1).sub(p0);
+		e2.set(p2).sub(p0);
+		n.set(e1).cross(e2);
+		if (n.lengthSquared() > 1e-8f) {
+			n.normalize();
+		} else {
+			n.set(0.0f, 1.0f, 0.0f);
+		}
+		vc.addVertex(p0.x, p0.y, p0.z, frontArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, n.x, n.y, n.z);
+		vc.addVertex(p1.x, p1.y, p1.z, frontArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, n.x, n.y, n.z);
+		vc.addVertex(p2.x, p2.y, p2.z, frontArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, n.x, n.y, n.z);
+		vc.addVertex(p3.x, p3.y, p3.z, frontArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, n.x, n.y, n.z);
+		// Opposite face for crisp double-sided bent steel strips.
+		vc.addVertex(p3.x, p3.y, p3.z, backArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, -n.x, -n.y, -n.z);
+		vc.addVertex(p2.x, p2.y, p2.z, backArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, -n.x, -n.y, -n.z);
+		vc.addVertex(p1.x, p1.y, p1.z, backArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, -n.x, -n.y, -n.z);
+		vc.addVertex(p0.x, p0.y, p0.z, backArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, -n.x, -n.y, -n.z);
+	}
+
+	private static void submitVehicleHitDecals(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		OrderedSubmitNodeCollector translucentOrder,
+		GeoModel geo,
+		Map<String, Matrix4f> hullBones,
+		List<TimedHitDecal> decals,
+		long frameNs,
+		int vehicleLight,
+		boolean flirActive,
+		FirstPersonOpticRole cullRole
+	) {
+		Sector0ClientMod.decalAtlas().ensureUploaded();
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityCutoutCull(Sector0ClientMod.decalAtlas().solidWhiteTextureId()),
+			(pose, vc) -> {
+				Matrix4f basePose = pose.pose();
+				Vector3f center = new Vector3f();
+				Vector3f normal = new Vector3f();
+				Vector3f t1 = new Vector3f();
+				Vector3f t2 = new Vector3f();
+				Vector3f v = new Vector3f();
+				for (TimedHitDecal td : decals) {
+					VehicleHitDecal d = td.decal();
+					if (shouldCullBoneForFirstPersonOptic(geo, d.parentBone(), cullRole)) {
+						continue;
+					}
+					Matrix4f bm = hullBones.get(d.parentBone());
+					if (bm == null) {
+						continue;
+					}
+					float age = td.ageSeconds(frameNs);
+					bm.transformPosition(center.set(d.localPos()));
+					bm.transformDirection(normal.set(d.localNormal()));
+					if (normal.lengthSquared() < 1e-8f) {
+						normal.set(0.0f, 1.0f, 0.0f);
+					} else {
+						normal.normalize();
+					}
+					buildTangentBasis(normal, t1, t2);
+					float baseR = Math.clamp(d.caliberMm() * 0.0014f, 0.06f, 0.24f);
+					boolean ricochet = d.kind() == ImpactKind.RICOCHET;
+					float halfU = ricochet ? baseR * 2.4f : baseR * 1.15f;
+					float halfV = ricochet ? baseR * 0.42f : baseR * 1.15f;
+					int coreCol = computeHitDecalColorArgb(d.kind(), age, flirActive);
+					int rimCol = ricochet ? coreCol : (flirActive ? 0xFFA4A4A4 : 0xFF1C1918);
+					int light = (!ricochet && age < 9.0f) || flirActive ? LightCoordsUtil.FULL_BRIGHT : vehicleLight;
+
+					// Outer scorched armor rim (or full ricochet gouge) offset 1.4 cm clear of armor plate.
+					emitDecalPatch(vc, basePose, center, normal, t1, t2, 0.014f, halfU, halfV, rimCol, light, v);
+					if (!ricochet) {
+						emitDecalPatch(vc, basePose, center, normal, t1, t2, 0.018f, baseR * 0.62f, baseR * 0.62f, coreCol, light, v);
+					}
+				}
+			}
+		);
+
+		// Hot incandescent ember glow on fresh penetration / non-pen hits (0..10s).
+		boolean anyHot = false;
+		for (TimedHitDecal td : decals) {
+			if (td.decal().kind() != ImpactKind.RICOCHET && td.ageSeconds(frameNs) < 10.0f) {
+				anyHot = true;
+				break;
+			}
+		}
+		if (anyHot) {
+			translucentOrder.submitCustomGeometry(poseStack, additiveNoDepthQuads(), (pose, vc) -> {
+				Matrix4f basePose = pose.pose();
+				Vector3f center = new Vector3f();
+				Vector3f normal = new Vector3f();
+				Vector3f t1 = new Vector3f();
+				Vector3f t2 = new Vector3f();
+				Vector3f v = new Vector3f();
+				for (TimedHitDecal td : decals) {
+					VehicleHitDecal d = td.decal();
+					if (d.kind() == ImpactKind.RICOCHET || shouldCullBoneForFirstPersonOptic(geo, d.parentBone(), cullRole)) {
+						continue;
+					}
+					float age = td.ageSeconds(frameNs);
+					if (age >= 10.0f) {
+						continue;
+					}
+					Matrix4f bm = hullBones.get(d.parentBone());
+					if (bm == null) {
+						continue;
+					}
+					bm.transformPosition(center.set(d.localPos()));
+					bm.transformDirection(normal.set(d.localNormal()));
+					if (normal.lengthSquared() < 1e-8f) {
+						normal.set(0.0f, 1.0f, 0.0f);
+					} else {
+						normal.normalize();
+					}
+					buildTangentBasis(normal, t1, t2);
+					float heatAlpha = Math.clamp(1.0f - age / 10.0f, 0.0f, 1.0f) * 0.85f;
+					float r = Math.clamp(d.caliberMm() * 0.0014f, 0.06f, 0.24f) * (0.85f + 0.30f * heatAlpha);
+					int glowCol = scaleAlpha(computeHitDecalColorArgb(d.kind(), age, flirActive), heatAlpha);
+					emitDecalGlowQuad(vc, basePose, center, normal, t1, t2, 0.022f, r, glowCol, v);
+				}
+			});
+		}
+	}
+
+	private static void submitIrSpotlightNvgGlare(
+		PoseStack poseStack,
+		OrderedSubmitNodeCollector translucentOrder,
+		VehicleSpec spec,
+		Map<String, Matrix4f> hullBones,
+		FirstPersonOpticRole cullRole
+	) {
+		String boneName = spec.turret().pitchBone();
+		float[] geoPos = {10.0f, 36.0f, -26.0f};
+		for (OpticDef o : spec.optics()) {
+			if (o.hasIrSpotlight()) {
+				boneName = o.parentBone();
+				geoPos = o.pos();
+				break;
+			}
+		}
+		if (cullRole != FirstPersonOpticRole.NONE) {
+			return;
+		}
+		Matrix4f bm = hullBones.get(boneName);
+		if (bm == null) {
+			return;
+		}
+		Vector3f origin = bm.transformPosition(new Vector3f(geoPos[0], geoPos[1], geoPos[2]));
+		Vector3f fwd = bm.transformDirection(new Vector3f(0.0f, 0.0f, -1.0f)).normalize();
+		Vector3f right = new Vector3f();
+		Vector3f up = new Vector3f();
+		buildTangentBasis(fwd, right, up);
+		translucentOrder.submitCustomGeometry(poseStack, additiveNoDepthQuads(), (pose, vc) -> {
+			Matrix4f mat = pose.pose();
+			emitFlareDiamond(mat, vc, origin.x, origin.y, origin.z, right, up, 0.65f, 0.65f, 0xFFCCFFE0, 0x0024FF68);
+			emitTaperedTube(
+				mat, vc,
+				origin.x, origin.y, origin.z,
+				origin.x + fwd.x * 16.0f, origin.y + fwd.y * 16.0f, origin.z + fwd.z * 16.0f,
+				right, up, 1.8f, 0.16f, 0x0018FF50, 0x5570FF98
+			);
+		});
+	}
+
+	private static void buildTangentBasis(Vector3f normal, Vector3f t1, Vector3f t2) {
+		Vector3f ref = Math.abs(normal.y) > 0.9f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		t1.set(normal).cross(ref).normalize();
+		t2.set(normal).cross(t1).normalize();
+	}
+
+	private static void emitDecalPatch(
+		VertexConsumer vc,
+		Matrix4f mat,
+		Vector3f center,
+		Vector3f normal,
+		Vector3f t1,
+		Vector3f t2,
+		float offsetM,
+		float hu,
+		float hv,
+		int argb,
+		int light,
+		Vector3f tmp
+	) {
+		float cx = center.x + normal.x * offsetM;
+		float cy = center.y + normal.y * offsetM;
+		float cz = center.z + normal.z * offsetM;
+		float[] sx = {-1f, 1f, 1f, -1f};
+		float[] sy = {-1f, -1f, 1f, 1f};
+		for (int i = 0; i < 4; i++) {
+			tmp.set(
+				cx + t1.x * sx[i] * hu + t2.x * sy[i] * hv,
+				cy + t1.y * sx[i] * hu + t2.y * sy[i] * hv,
+				cz + t1.z * sx[i] * hu + t2.z * sy[i] * hv
+			);
+			mat.transformPosition(tmp);
+			vc.addVertex(tmp.x, tmp.y, tmp.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, normal.x, normal.y, normal.z);
+		}
+		for (int i = 3; i >= 0; i--) {
+			tmp.set(
+				cx + t1.x * sx[i] * hu + t2.x * sy[i] * hv,
+				cy + t1.y * sx[i] * hu + t2.y * sy[i] * hv,
+				cz + t1.z * sx[i] * hu + t2.z * sy[i] * hv
+			);
+			mat.transformPosition(tmp);
+			vc.addVertex(tmp.x, tmp.y, tmp.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, -normal.x, -normal.y, -normal.z);
+		}
+	}
+
+	private static void emitDecalGlowQuad(
+		VertexConsumer vc,
+		Matrix4f mat,
+		Vector3f center,
+		Vector3f normal,
+		Vector3f t1,
+		Vector3f t2,
+		float offsetM,
+		float r,
+		int argb,
+		Vector3f tmp
+	) {
+		float cx = center.x + normal.x * offsetM;
+		float cy = center.y + normal.y * offsetM;
+		float cz = center.z + normal.z * offsetM;
+		float[] sx = {-1f, 1f, 1f, -1f};
+		float[] sy = {-1f, -1f, 1f, 1f};
+		for (int i = 0; i < 4; i++) {
+			tmp.set(
+				cx + t1.x * sx[i] * r + t2.x * sy[i] * r,
+				cy + t1.y * sx[i] * r + t2.y * sy[i] * r,
+				cz + t1.z * sx[i] * r + t2.z * sy[i] * r
+			);
+			mat.transformPosition(tmp);
+			vc.addVertex(tmp.x, tmp.y, tmp.z).setColor(argb);
+		}
+		for (int i = 3; i >= 0; i--) {
+			tmp.set(
+				cx + t1.x * sx[i] * r + t2.x * sy[i] * r,
+				cy + t1.y * sx[i] * r + t2.y * sy[i] * r,
+				cz + t1.z * sx[i] * r + t2.z * sy[i] * r
+			);
+			mat.transformPosition(tmp);
+			vc.addVertex(tmp.x, tmp.y, tmp.z).setColor(argb);
+		}
+	}
+
+	private static int lerpArgb(int c0, int c1, float t) {
+		float ct = Math.clamp(t, 0.0f, 1.0f);
+		int a = Math.round(((c0 >>> 24) & 0xFF) + (((c1 >>> 24) & 0xFF) - ((c0 >>> 24) & 0xFF)) * ct);
+		int r = Math.round(((c0 >>> 16) & 0xFF) + (((c1 >>> 16) & 0xFF) - ((c0 >>> 16) & 0xFF)) * ct);
+		int g = Math.round(((c0 >>> 8) & 0xFF) + (((c1 >>> 8) & 0xFF) - ((c0 >>> 8) & 0xFF)) * ct);
+		int b = Math.round((c0 & 0xFF) + ((c1 & 0xFF) - (c0 & 0xFF)) * ct);
+		return (Math.clamp(a, 0, 255) << 24) | (Math.clamp(r, 0, 255) << 16)
+			| (Math.clamp(g, 0, 255) << 8) | Math.clamp(b, 0, 255);
+	}
+
 	private static void emitBones(
 		PoseStack.Pose pose,
 		VertexConsumer vc,
@@ -560,7 +1073,10 @@ public final class Sector0WorldRenderer {
 		float dirtLevel,
 		int dirtTintRgb,
 		int dirtSeed,
-		FirstPersonOpticRole opticRole
+		FirstPersonOpticRole opticRole,
+		List<ArmorPlateDef> depletedEraPlates,
+		String rupturedBarrelBone,
+		float rupturedSplitGeoZ
 	) {
 		Matrix4f basePose = pose.pose();
 		Matrix3f baseNormal = pose.normal();
@@ -570,6 +1086,7 @@ public final class Sector0WorldRenderer {
 		Vector3f pos = new Vector3f();
 		Vector3f norm = new Vector3f();
 		boolean applyDirt = dirtLevel > 0.02f;
+		boolean hasDepletedEra = depletedEraPlates != null && !depletedEraPlates.isEmpty();
 
 		for (GeoBone bone : geo.bones()) {
 			if (shouldCullBoneForFirstPersonOptic(geo, bone.name(), opticRole)) {
@@ -583,9 +1100,15 @@ public final class Sector0WorldRenderer {
 			// boneHullMat = diag(-1/u, 1/u, 1/u) * M_geo is conformal with factor 1/u; scaling by u yields unit orthogonal normals.
 			boneRot.set(boneHullMat);
 			normalMat.set(baseNormal).mul(boneRot).scale(unitsPerMeter);
-			if (applyDirt) {
+			boolean isRupturedBarrel = rupturedBarrelBone != null && rupturedBarrelBone.equals(bone.name());
+			if (applyDirt || hasDepletedEra || isRupturedBarrel) {
 				int boneSeed = dirtSeed ^ (bone.name().hashCode() * 0x9E3779B9);
-				emitQuadsWithDirt(vc, bone.quads(), worldMat, normalMat, packedLight, tintArgb, dirtLevel, dirtTintRgb, boneSeed, pos, norm);
+				emitQuadsFiltered(
+					vc, bone.name(), bone.quads(), worldMat, normalMat, packedLight, tintArgb,
+					applyDirt ? dirtLevel : 0.0f, dirtTintRgb, boneSeed,
+					depletedEraPlates, isRupturedBarrel ? rupturedSplitGeoZ : Float.NEGATIVE_INFINITY,
+					pos, norm
+				);
 			} else {
 				emitQuads(vc, bone.quads(), worldMat, normalMat, packedLight, tintArgb, pos, norm);
 			}
@@ -627,8 +1150,9 @@ public final class Sector0WorldRenderer {
 		}
 	}
 
-	private static void emitQuadsWithDirt(
+	private static void emitQuadsFiltered(
 		VertexConsumer vc,
+		String boneName,
 		List<BakedQuad> quads,
 		Matrix4f worldMat,
 		Matrix3f normalMat,
@@ -637,28 +1161,63 @@ public final class Sector0WorldRenderer {
 		float dirtLevel,
 		int dirtTintRgb,
 		int boneSeed,
+		List<ArmorPlateDef> depletedEraPlates,
+		float clampMinZ,
 		Vector3f pos,
 		Vector3f norm
 	) {
+		boolean checkEra = depletedEraPlates != null && !depletedEraPlates.isEmpty();
+		boolean clipBarrel = Float.isFinite(clampMinZ);
+		boolean applyDirt = dirtLevel > 0.02f;
 		for (int i = 0; i < quads.size(); i++) {
 			BakedQuad q = quads.get(i);
 			float midX = 0.25f * (q.v0().x() + q.v1().x() + q.v2().x() + q.v3().x());
 			float midY = 0.25f * (q.v0().y() + q.v1().y() + q.v2().y() + q.v3().y());
 			float midZ = 0.25f * (q.v0().z() + q.v1().z() + q.v2().z() + q.v3().z());
-			int quadTint = computeChaoticDirtTint(
-				baseTintArgb, dirtLevel, dirtTintRgb, midX, midY, midZ, boneSeed ^ ((i / 6) * 0x27D4EB2D)
-			);
+			if (checkEra && isQuadHiddenByDepletedEra(boneName, midX, midY, midZ, depletedEraPlates)) {
+				continue;
+			}
+			if (clipBarrel
+				&& q.v0().z() < clampMinZ && q.v1().z() < clampMinZ
+				&& q.v2().z() < clampMinZ && q.v3().z() < clampMinZ) {
+				continue;
+			}
+			int quadTint = applyDirt
+				? computeChaoticDirtTint(baseTintArgb, dirtLevel, dirtTintRgb, midX, midY, midZ, boneSeed ^ ((i / 6) * 0x27D4EB2D))
+				: baseTintArgb;
 			normalMat.transform(norm.set(q.nx(), q.ny(), q.nz()));
 			if (norm.lengthSquared() > 1e-8f) {
 				norm.normalize();
 			} else {
 				norm.set(0.0f, 1.0f, 0.0f);
 			}
-			emitVertex(vc, worldMat, q.v0(), packedLight, quadTint, norm, pos);
-			emitVertex(vc, worldMat, q.v1(), packedLight, quadTint, norm, pos);
-			emitVertex(vc, worldMat, q.v2(), packedLight, quadTint, norm, pos);
-			emitVertex(vc, worldMat, q.v3(), packedLight, quadTint, norm, pos);
+			emitVertexClipped(vc, worldMat, q.v0(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, packedLight, quadTint, norm, pos);
+			emitVertexClipped(vc, worldMat, q.v1(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, packedLight, quadTint, norm, pos);
+			emitVertexClipped(vc, worldMat, q.v2(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, packedLight, quadTint, norm, pos);
+			emitVertexClipped(vc, worldMat, q.v3(), clipBarrel ? clampMinZ : Float.NEGATIVE_INFINITY, packedLight, quadTint, norm, pos);
 		}
+	}
+
+	private static void emitVertexClipped(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		BakedVertex v,
+		float clampMinZ,
+		int packedLight,
+		int tintArgb,
+		Vector3f norm,
+		Vector3f pos
+	) {
+		float z = Float.isFinite(clampMinZ) ? Math.max(v.z(), clampMinZ) : v.z();
+		worldMat.transformPosition(pos.set(v.x(), v.y(), z));
+		vc.addVertex(
+			pos.x, pos.y, pos.z,
+			tintArgb,
+			v.u(), v.v(),
+			OverlayTexture.NO_OVERLAY,
+			packedLight,
+			norm.x, norm.y, norm.z
+		);
 	}
 
 	private static void emitQuads(
@@ -821,6 +1380,8 @@ public final class Sector0WorldRenderer {
 		Matrix4f mat,
 		VertexConsumer vc,
 		ActiveProjectile p,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
 		float partialTick,
 		Vec3 cam
 	) {
@@ -838,18 +1399,72 @@ public final class Sector0WorldRenderer {
 		if (seg == null) {
 			return;
 		}
+		ShellKind shellKind = resolveProjectileShellKind(p, worldState, assets);
 
 		emitDualLayerTracer(
 			mat, vc,
 			(float) (seg.tailX() - cam.x), (float) (seg.tailY() - cam.y), (float) (seg.tailZ() - cam.z),
 			(float) (seg.tipX() - cam.x), (float) (seg.tipY() - cam.y), (float) (seg.tipZ() - cam.z),
 			seg.coreHalfWidthM(), seg.haloHalfWidthM(),
-			p.caliberMm(), p.shellId(), 1.0f
+			p.caliberMm(), p.shellId(), shellKind, 1.0f
+		);
+	}
+
+	private static ShellKind resolveProjectileShellKind(
+		ActiveProjectile p,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets
+	) {
+		VehicleClientEntity owner = worldState.vehicle(p.ownerVehicleId()).orElse(null);
+		if (owner != null) {
+			try {
+				VehicleSpec spec = assets.get(owner.specId()).spec();
+				ShellDef shell = spec.findShell(p.shellId()).orElse(null);
+				if (shell != null) {
+					return shell.kind();
+				}
+			} catch (RuntimeException ignored) {
+			}
+		}
+		return inferShellKindFallback(p.shellId(), p.caliberMm());
+	}
+
+	private static ShellKind inferShellKindFallback(String shellId, float caliberMm) {
+		if (caliberMm < 40.0f) {
+			return ShellKind.BULLET;
+		}
+		String lower = shellId == null ? "" : shellId.toLowerCase(Locale.ROOT);
+		if (lower.contains("heat") || lower.contains("bk") || lower.contains("m830")) {
+			return ShellKind.HEAT;
+		}
+		if (lower.contains("_he") || lower.endsWith("he") || lower.contains("of") || lower.contains("m908")) {
+			return ShellKind.HE;
+		}
+		if (lower.contains("aphe") || lower.contains("br412")) {
+			return ShellKind.APHE;
+		}
+		return ShellKind.APFSDS;
+	}
+
+	public static void emitDualLayerTracer(
+		Matrix4f mat,
+		VertexConsumer vc,
+		float tailX, float tailY, float tailZ,
+		float tipX, float tipY, float tipZ,
+		float coreHw,
+		float haloHw,
+		float caliberMm,
+		String shellId,
+		float alphaScale
+	) {
+		emitDualLayerTracer(
+			mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ,
+			coreHw, haloHw, caliberMm, shellId, inferShellKindFallback(shellId, caliberMm), alphaScale
 		);
 	}
 
 	/**
-	 * Emits a dual-layer additive tracer (hot inner needle core + wider caliber-colored luminous bloom halo)
+	 * Emits a dual-layer additive tracer (hot inner needle core + wider {@link ShellKind}-colored luminous bloom halo)
 	 * strictly between {@code (tailX, tailY, tailZ)} and {@code (tipX, tipY, tipZ)}.
 	 */
 	public static void emitDualLayerTracer(
@@ -861,6 +1476,7 @@ public final class Sector0WorldRenderer {
 		float haloHw,
 		float caliberMm,
 		String shellId,
+		ShellKind shellKind,
 		float alphaScale
 	) {
 		float clampedAlpha = Math.clamp(alphaScale, 0.0f, 1.0f);
@@ -876,37 +1492,11 @@ public final class Sector0WorldRenderer {
 		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
 		Vector3f up = right.cross(dir, new Vector3f()).normalize();
 
-		int coreTip;
-		int coreTail;
-		int haloTip;
-		int haloTail;
-		String lowerId = shellId == null ? "" : shellId.toLowerCase(Locale.ROOT);
-		boolean isHeatOrHe = lowerId.contains("heat") || lowerId.contains("_he")
-			|| lowerId.contains("m830") || lowerId.contains("m908");
-		if (caliberMm >= 90.0f) {
-			if (isHeatOrHe) {
-				coreTip = scaleAlpha(0xFFFFF8D8, clampedAlpha);
-				coreTail = scaleAlpha(0x56FF9224, clampedAlpha);
-				haloTip = scaleAlpha(0xEEFF6C18, clampedAlpha);
-				haloTail = 0x00D82408;
-			} else {
-				coreTip = scaleAlpha(0xFFFFFFFF, clampedAlpha);
-				coreTail = scaleAlpha(0x62FFE890, clampedAlpha);
-				haloTip = scaleAlpha(0xEEFFC446, clampedAlpha);
-				haloTail = 0x00FF7014;
-			}
-		} else if (caliberMm >= 40.0f) {
-			coreTip = scaleAlpha(0xFFFFF6D6, clampedAlpha);
-			coreTail = scaleAlpha(0x4AFFA430, clampedAlpha);
-			haloTip = scaleAlpha(0xE0FF8C24, clampedAlpha);
-			haloTail = 0x00D83808;
-		} else {
-			// Crisp glowing white-yellow / warm golden-amber MG tracer bolts for high daylight readability.
-			coreTip = scaleAlpha(0xFFFFFFFF, clampedAlpha);
-			coreTail = scaleAlpha(0x58FFE89C, clampedAlpha);
-			haloTip = scaleAlpha(0xEAFFC94A, clampedAlpha);
-			haloTail = 0x00FF7414;
-		}
+		TracerPalette pal = resolveTracerPalette(shellKind, caliberMm);
+		int coreTip = scaleAlpha(pal.coreTip(), clampedAlpha);
+		int coreTail = scaleAlpha(pal.coreTail(), clampedAlpha);
+		int haloTip = scaleAlpha(pal.haloTip(), clampedAlpha);
+		int haloTail = pal.haloTail();
 
 		// Layer 1: wider luminous outer bloom halo fading cleanly to 0x00 at tail.
 		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, haloHw, haloHw * 0.40f, haloTip, haloTail);

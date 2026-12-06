@@ -2,7 +2,10 @@ package com.sector0.client.vfx;
 
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.EngineKind;
 import com.sector0.client.model.VehicleSpec.ExhaustDef;
+import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.TrackSideDef;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
@@ -11,6 +14,7 @@ import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
@@ -81,12 +85,25 @@ public final class Sector0ParticleEmitter {
 		0x000000, 0.0f, 0x8C9096, 0x74787E, 0x5E6268, 0x000000, 0.0f, false, true
 	);
 
+	public record ExhaustStyle(
+		int startRgb,
+		int endRgb,
+		float alpha,
+		float startRadiusM,
+		float endRadiusM,
+		float lifetimeS,
+		boolean hotThermal
+	) {
+	}
+
 	private final ClientWorldState worldState;
 	private final VehicleAssetRegistry assets;
 	private final ShellCasingPool casingPool;
 	private final CorpseRagdollPool ragdollPool;
 	private final MuzzleBlastPool muzzleBlastPool;
 	private final Map<Integer, Float> prevVelYByVehicle = new HashMap<>();
+	private final Map<Integer, Float> prevRpmByVehicle = new HashMap<>();
+	private final Map<Integer, Float> boreSmokeRemainingByVehicle = new HashMap<>();
 	private final Map<Integer, Integer> prevBrokenTracksByVehicle = new HashMap<>();
 	private final Map<Long, double[]> lastTrackStampByKey = new HashMap<>();
 	private long tickCounter;
@@ -131,6 +148,9 @@ public final class Sector0ParticleEmitter {
 		for (ProjectileImpact impact : worldState.drainPendingImpactEvents()) {
 			handleImpact(level, impact, solidQuery);
 		}
+		for (VehicleCue cue : worldState.drainPendingCueEvents()) {
+			handleVehicleCue(cue);
+		}
 		for (CorpseRagdoll ragdoll : worldState.drainPendingRagdolls()) {
 			ragdollPool.spawn(ragdoll).ifPresent(worldState::addDecal);
 		}
@@ -166,6 +186,8 @@ public final class Sector0ParticleEmitter {
 			}
 		}
 		prevVelYByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
+		prevRpmByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
+		boreSmokeRemainingByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		prevBrokenTracksByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		lastTrackStampByKey.keySet().removeIf(key -> worldState.vehicle((int) (key >> 1)).isEmpty());
 
@@ -231,6 +253,9 @@ public final class Sector0ParticleEmitter {
 			|| (matchedWeapon != null && matchedWeapon.role() == WeaponRole.MAIN_CANNON);
 		if (mainCannon) {
 			emitMuzzleBlastRing(level, origin, svel);
+			if (owner != null) {
+				boreSmokeRemainingByVehicle.put(owner.vehicleId(), 2.5f);
+			}
 		} else {
 			// Crisp soft tan-grey MG muzzle haze + bright golden micro flash (reference video style).
 			muzzleBlastPool.spawnBillboard(
@@ -583,6 +608,117 @@ public final class Sector0ParticleEmitter {
 		}
 	}
 
+	private void handleVehicleCue(VehicleCue cue) {
+		double[] p = cue.pos();
+		double floorY = Math.floor(p[1]);
+		switch (cue.kind()) {
+			case ERA_DETONATE -> {
+				// Blazing orange ERA counter-blast + 12 flying dark-olive pixel ERA bricks + white explosive puff + sparks.
+				for (int i = 0; i < 4; i++) {
+					muzzleBlastPool.spawnBillboard(
+						p[0] + (nextUnit() - 0.5f) * 0.25,
+						p[1] + (nextUnit() - 0.5f) * 0.25,
+						p[2] + (nextUnit() - 0.5f) * 0.25,
+						(nextUnit() - 0.5f) * 2.5f, 1.2f + nextUnit() * 1.8f, (nextUnit() - 0.5f) * 2.5f,
+						3.0f, 0.8f,
+						0.35f, 1.45f,
+						(nextUnit() - 0.5f) * 3.0f,
+						0xFFF2AA, 0xF05212,
+						0.90f, true, true,
+						0.24f + nextUnit() * 0.10f
+					);
+				}
+				for (int i = 0; i < 6; i++) {
+					muzzleBlastPool.spawnBillboard(
+						p[0], p[1] + 0.1, p[2],
+						(nextUnit() - 0.5f) * 3.4f, 1.5f + nextUnit() * 1.8f, (nextUnit() - 0.5f) * 3.4f,
+						1.6f, 0.5f,
+						0.36f, 1.80f,
+						(nextUnit() - 0.5f) * 1.6f,
+						0xE8E6E0, 0x9C9C98,
+						0.78f, false, true,
+						1.65f + nextUnit() * 0.65f
+					);
+				}
+				for (int i = 0; i < 12; i++) {
+					double theta = (2.0 * Math.PI * i) / 12.0 + nextUnit() * 0.25;
+					float spd = 3.5f + nextUnit() * 5.0f;
+					int brickCol = (i & 1) == 0 ? 0x3C4432 : 0x262422;
+					muzzleBlastPool.spawnDirtClod(
+						p[0], p[1], p[2],
+						(float) Math.cos(theta) * spd, 2.8f + nextUnit() * 4.2f, (float) Math.sin(theta) * spd,
+						floorY, 0.06f + nextUnit() * 0.05f, brickCol, 0.95f + nextUnit() * 0.55f
+					);
+				}
+				for (int i = 0; i < 10; i++) {
+					muzzleBlastPool.spawnSpark(
+						p[0], p[1], p[2],
+						(nextUnit() - 0.5f) * 9.0f, 2.0f + nextUnit() * 5.0f, (nextUnit() - 0.5f) * 9.0f,
+						0.32f + nextUnit() * 0.24f, 0xFFE698
+					);
+				}
+			}
+			case BARREL_BLOCK_THUD -> {
+				for (int i = 0; i < 6; i++) {
+					muzzleBlastPool.spawnSpark(
+						p[0], p[1], p[2],
+						(nextUnit() - 0.5f) * 4.2f, 1.2f + nextUnit() * 2.4f, (nextUnit() - 0.5f) * 4.2f,
+						0.22f + nextUnit() * 0.16f, 0xFFE4A0
+					);
+				}
+				for (int i = 0; i < 3; i++) {
+					muzzleBlastPool.spawnBillboard(
+						p[0], p[1], p[2],
+						(nextUnit() - 0.5f) * 1.4f, 0.4f + nextUnit() * 0.6f, (nextUnit() - 0.5f) * 1.4f,
+						1.8f, 0.2f,
+						0.16f, 0.72f,
+						(nextUnit() - 0.5f) * 1.5f,
+						0xA09C96, 0x7A7874,
+						0.50f, false, false,
+						0.70f + nextUnit() * 0.30f
+					);
+				}
+			}
+			case COOKOFF_POP -> {
+				for (int i = 0; i < 14; i++) {
+					muzzleBlastPool.spawnSpark(
+						p[0], p[1], p[2],
+						(nextUnit() - 0.5f) * 6.5f, 4.8f + nextUnit() * 6.5f, (nextUnit() - 0.5f) * 6.5f,
+						0.50f + nextUnit() * 0.40f, (i & 1) == 0 ? 0xFFF4B8 : 0xFF8820
+					);
+				}
+				for (int i = 0; i < 6; i++) {
+					muzzleBlastPool.spawnDirtClod(
+						p[0], p[1] + 0.1, p[2],
+						(nextUnit() - 0.5f) * 4.8f, 4.5f + nextUnit() * 5.2f, (nextUnit() - 0.5f) * 4.8f,
+						floorY, 0.05f + nextUnit() * 0.04f, 0xFF7B1C, 0.90f + nextUnit() * 0.50f
+					);
+				}
+				muzzleBlastPool.spawnBillboard(
+					p[0], p[1] + 0.2, p[2],
+					0.0f, 3.2f, 0.0f,
+					1.9f, 1.1f,
+					0.40f, 1.35f,
+					(nextUnit() - 0.5f) * 2.5f,
+					0xFFF2AA, 0xE8440E,
+					0.90f, true, true,
+					0.34f
+				);
+			}
+			case TRACK_SNAP -> {
+				for (int i = 0; i < 8; i++) {
+					muzzleBlastPool.spawnSpark(
+						p[0], p[1], p[2],
+						(nextUnit() - 0.5f) * 7.0f, 2.2f + nextUnit() * 4.2f, (nextUnit() - 0.5f) * 7.0f,
+						0.30f + nextUnit() * 0.22f, 0xFFE498
+					);
+				}
+			}
+			default -> {
+			}
+		}
+	}
+
 	private void tickVehicleParticles(ClientLevel level, VehicleClientEntity entity, long nowMs) {
 		VehicleAssets va = assets.get(entity.specId());
 		VehicleState curr = entity.currState();
@@ -628,13 +764,51 @@ public final class Sector0ParticleEmitter {
 
 			boolean engineDisabled = (curr.flags() & Sector0Flags.FLAG_ENGINE_DISABLED) != 0
 				|| findModuleHp(curr.moduleHealth(), "engine") < 0.5f;
-			emitExhaustSmoke(va.spec().exhausts(), interp, curr.engineRpm(), engineDisabled);
+			float prevRpm = prevRpmByVehicle.getOrDefault(entity.vehicleId(), curr.engineRpm());
+			prevRpmByVehicle.put(entity.vehicleId(), curr.engineRpm());
+			boolean throttleSpike = (curr.engineRpm() - prevRpm) > 90.0f || curr.engineRpm() > 2100.0f;
+			emitExhaustSmoke(
+				va.spec().exhausts(), interp, va.spec().mobility().engineKind(),
+				curr.engineRpm(), throttleSpike, engineDisabled,
+				(curr.flags() & Sector0Flags.FLAG_ESS_ACTIVE) != 0
+			);
 		} else {
 			// Dead tanks NEVER kick up wheel dust, clods, or fresh treads.
 			prevVelYByVehicle.remove(entity.vehicleId());
+			prevRpmByVehicle.remove(entity.vehicleId());
 			lastTrackStampByKey.remove(((long) entity.vehicleId() << 1));
 			lastTrackStampByKey.remove(((long) entity.vehicleId() << 1) | 1L);
 			emitKnockedOutWreckSmoke(entity, interp);
+		}
+
+		// Post-shot 2.5 s bore-evacuator smoke wisps trailing cleanly out of the main cannon muzzle.
+		Float boreRem = boreSmokeRemainingByVehicle.get(entity.vehicleId());
+		if (boreRem != null && boreRem > 0.0f) {
+			float nextRem = boreRem - TICK_DT_S;
+			if (nextRem <= 0.0f) {
+				boreSmokeRemainingByVehicle.remove(entity.vehicleId());
+			} else {
+				boreSmokeRemainingByVehicle.put(entity.vehicleId(), nextRem);
+				if ((tickCounter & 1L) == 0L) {
+					for (WeaponDef w : va.spec().weapons()) {
+						if (w.role() == WeaponRole.MAIN_CANNON) {
+							double[] muzzle = interp.toWorldPoint(w.parentBone(), w.muzzlePos(), 1.9f);
+							float fade = Math.clamp(nextRem / 2.5f, 0.15f, 1.0f);
+							muzzleBlastPool.spawnBillboard(
+								muzzle[0], muzzle[1] + 0.04, muzzle[2],
+								(nextUnit() - 0.5f) * 0.30f, 0.55f + nextUnit() * 0.30f, (nextUnit() - 0.5f) * 0.30f,
+								1.5f, 0.30f,
+								0.10f, 0.52f,
+								(nextUnit() - 0.5f) * 1.4f,
+								0xD0CCC2, 0x989A9E,
+								0.40f * fade, false, true,
+								1.05f
+							);
+							break;
+						}
+					}
+				}
+			}
 		}
 
 		float[] heats = curr.barrelHeat();
@@ -687,7 +861,7 @@ public final class Sector0ParticleEmitter {
 		}
 
 		if ((curr.flags() & Sector0Flags.FLAG_BLOWOUT_VENTING) != 0) {
-			double[] vent = resolveBlowoutOrigin(entity, interp);
+			double[] vent = resolveBlowoutOrigin(entity, va.spec(), interp);
 			muzzleBlastPool.refreshBlowoutJet(entity.vehicleId(), vent[0], vent[1], vent[2]);
 			for (int i = 0; i < 3; i++) {
 				double ox = (nextUnit() - 0.5f) * 0.55;
@@ -995,39 +1169,95 @@ public final class Sector0ParticleEmitter {
 		}
 	}
 
+	/**
+	 * Computes engine-kind-specific exhaust plume style:
+	 * {@link EngineKind#DIESEL} emits dark carbon soot puffs (especially on throttle spikes) with cooler FLIR signature,
+	 * while {@link EngineKind#TURBINE} emits light translucent shimmer haze with bright-hot FLIR exhaust signature.
+	 */
+	public static ExhaustStyle computeExhaustStyle(
+		EngineKind engineKind,
+		float rpmNorm,
+		boolean throttleSpike,
+		boolean engineDamaged
+	) {
+		float clampedRpm = Math.clamp(rpmNorm, 0.05f, 1.0f);
+		if (engineDamaged) {
+			return new ExhaustStyle(0x262422, 0x4E4C4A, 0.66f, 0.24f, 1.35f, 1.85f, true);
+		}
+		if (engineKind == EngineKind.DIESEL) {
+			int startRgb = throttleSpike ? 0x1E1C1A : 0x363432;
+			int endRgb = throttleSpike ? 0x4C4A48 : 0x6A6866;
+			float alpha = throttleSpike ? (0.48f + clampedRpm * 0.22f) : (0.28f + clampedRpm * 0.16f);
+			return new ExhaustStyle(
+				startRgb, endRgb, alpha,
+				throttleSpike ? 0.22f : 0.16f,
+				throttleSpike ? 1.25f : (0.82f + clampedRpm * 0.35f),
+				throttleSpike ? 1.65f : (1.20f + clampedRpm * 0.35f),
+				false
+			);
+		}
+		// Gas turbine: faint light-grey heat shimmer in DAY, bright hot plume in FLIR!
+		return new ExhaustStyle(
+			0x8C9096, 0xB6BAC0,
+			0.16f + clampedRpm * 0.10f,
+			0.15f,
+			0.70f + clampedRpm * 0.35f,
+			0.95f + clampedRpm * 0.30f,
+			true
+		);
+	}
+
 	private void emitExhaustSmoke(
 		List<ExhaustDef> exhausts,
 		InterpolatedVehiclePose interp,
+		EngineKind engineKind,
 		float engineRpm,
-		boolean engineDamaged
+		boolean throttleSpike,
+		boolean engineDamaged,
+		boolean essActive
 	) {
 		if (exhausts.isEmpty()) {
 			return;
 		}
 		float rpmNorm = Math.clamp(engineRpm / 3000.0f, 0.1f, 1.0f);
-		int interval = engineDamaged ? 1 : (rpmNorm > 0.55f ? 2 : 3);
+		int interval = (engineDamaged || essActive) ? 1 : (throttleSpike || rpmNorm > 0.55f ? 2 : 3);
 		if ((tickCounter % interval) != 0) {
 			return;
 		}
+		ExhaustStyle style = computeExhaustStyle(engineKind, rpmNorm, throttleSpike, engineDamaged);
 		for (ExhaustDef ex : exhausts) {
 			double[] pos = interp.toWorldPoint(ex.parentBone(), ex.pos(), 1.2f);
 			float[] dir = interp.toWorldDirection(ex.parentBone(), ex.dir());
+			if (essActive) {
+				// Dense white non-thermal diesel-fuel ESS smoke plume streaming straight out of the exhaust vents.
+				float essSpd = 2.6f + rpmNorm * 2.2f;
+				muzzleBlastPool.spawnBillboard(
+					pos[0], pos[1], pos[2],
+					dir[0] * essSpd + (nextUnit() - 0.5f) * 0.7f,
+					dir[1] * essSpd + 0.55f + nextUnit() * 0.35f,
+					dir[2] * essSpd + (nextUnit() - 0.5f) * 0.7f,
+					0.85f, 0.30f,
+					0.45f, 2.35f + nextUnit() * 0.65f,
+					(nextUnit() - 0.5f) * 1.4f,
+					0xF0F2EC, 0xD8DCD6,
+					0.74f, false, false,
+					2.8f + nextUnit() * 1.0f
+				);
+				continue;
+			}
 			float speed = 1.6f + rpmNorm * 2.6f;
-			int startRgb = engineDamaged ? 0x262422 : 0x5E5D5C;
-			int endRgb = engineDamaged ? 0x4E4C4A : 0x94969A;
-			float alpha = engineDamaged ? 0.66f : (0.24f + rpmNorm * 0.16f);
 			muzzleBlastPool.spawnBillboard(
 				pos[0], pos[1], pos[2],
 				dir[0] * speed + (nextUnit() - 0.5f) * 0.35f,
 				dir[1] * speed + 0.45f + nextUnit() * 0.25f,
 				dir[2] * speed + (nextUnit() - 0.5f) * 0.35f,
 				1.35f, 0.60f,
-				engineDamaged ? 0.24f : 0.16f,
-				engineDamaged ? 1.35f : (0.72f + rpmNorm * 0.35f),
+				style.startRadiusM(),
+				style.endRadiusM(),
 				(nextUnit() - 0.5f) * 1.3f,
-				startRgb, endRgb,
-				alpha, false, true,
-				engineDamaged ? 1.85f : (1.10f + rpmNorm * 0.35f)
+				style.startRgb(), style.endRgb(),
+				style.alpha(), false, style.hotThermal(),
+				style.lifetimeS()
 			);
 		}
 	}
@@ -1174,10 +1404,32 @@ public final class Sector0ParticleEmitter {
 		return PROF_STONE;
 	}
 
-	private static double[] resolveBlowoutOrigin(VehicleClientEntity entity, InterpolatedVehiclePose interp) {
+	/**
+	 * Resolves the world-space blowout vent origin dynamically from the vehicle's {@code blowout_panel == true}
+	 * ammo module (zero hardcoded bone names).
+	 */
+	public static double[] resolveBlowoutOrigin(
+		VehicleClientEntity entity,
+		VehicleSpec spec,
+		InterpolatedVehiclePose interp
+	) {
 		DetachedTurretSim detached = entity.detachedTurretSim().orElse(null);
 		if (detached != null) {
 			return new double[] {detached.x(), detached.y() + 0.85, detached.z()};
+		}
+		if (spec != null) {
+			for (ModuleDef m : spec.modules()) {
+				if (m.blowoutPanel()) {
+					float[] c = m.center();
+					float[] he = m.halfExtents();
+					return interp.toWorldPoint(
+						m.parentBone(),
+						new float[] {c[0], c[1] + he[1] + 2.0f, c[2]},
+						2.45f
+					);
+				}
+			}
+			return interp.toWorldPoint(spec.turret().yawBone(), new float[] {0.0f, 38.0f, 16.0f}, 2.45f);
 		}
 		return interp.toWorldPoint("bustle", new float[] {0.0f, 38.9f, 28.8f}, 2.45f);
 	}

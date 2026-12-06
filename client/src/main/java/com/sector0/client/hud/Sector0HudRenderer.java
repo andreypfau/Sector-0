@@ -50,6 +50,7 @@ import com.sector0.client.state.ClientWorldState.ActiveSmokeCloud;
 import com.sector0.client.state.ClientWorldState.ActiveXRayHit;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -471,9 +472,12 @@ public final class Sector0HudRenderer {
 
 		if (optics.firstPersonOptics()) {
 			renderOpticsOverlay(
-				gfx, font, optics, activeOptic, activeShell, curr, opticsHeaderStr,
+				gfx, font, optics, activeOptic, activeShell, vehicle, curr, opticsHeaderStr,
 				layout.opticsHeader(), fovDeg, screenW, screenH
 			);
+		}
+		if (vehicle.concussionAlpha() > 0.02f) {
+			renderConcussionFlash(gfx, vehicle.concussionAlpha(), screenW, screenH);
 		}
 
 		renderDualReticle(gfx, client, cam, viewProj, interp, activeWeapon, curr, optics, layout.reticle(), fovDeg, screenW, screenH);
@@ -560,6 +564,7 @@ public final class Sector0HudRenderer {
 		OpticsState optics,
 		OpticDef optic,
 		ShellDef shell,
+		VehicleClientEntity vehicle,
 		VehicleState curr,
 		String headerText,
 		HudRect headerRect,
@@ -573,6 +578,40 @@ public final class Sector0HudRenderer {
 			for (int y = 0; y < screenH; y += 3) {
 				gfx.fill(0, y, screenW, y + 1, 0x16001A08);
 			}
+			float irBoost = OpticPostEffectController.ownNvgSpotlightBoostAlpha(
+				true, (curr.flags() & Sector0Flags.FLAG_IR_SPOTLIGHT) != 0
+			);
+			if (irBoost > 0.01f) {
+				gfx.fill(0, 0, screenW, screenH, withAlpha(0xFF42FF70, irBoost));
+			}
+		}
+		if (flir) {
+			var flirProf = OpticPostEffectController.flirProfile(optic);
+			if (flirProf.scanlineStepPx() > 0 && flirProf.scanlineAlpha() > 0) {
+				int lineCol = (flirProf.scanlineAlpha() << 24) | 0x060A0E;
+				for (int y = 0; y < screenH; y += flirProf.scanlineStepPx()) {
+					gfx.fill(0, y, screenW, y + 1, lineCol);
+				}
+			}
+			if (flirProf.grainAlpha() > 0.05f) {
+				int bandH = Math.max(2, 5 - flirProf.gen());
+				long phase = (System.currentTimeMillis() / 45L);
+				int grainCol = withAlpha(0xFFD8E4EC, flirProf.grainAlpha() * 0.45f);
+				for (int i = 0; i < 18; i++) {
+					int h = (int) ((phase * 1103515245L + i * 2654435761L) >>> 16);
+					int gy = Math.floorMod(h, Math.max(1, screenH - bandH));
+					int gx = Math.floorMod(h * 31, Math.max(1, screenW - 24));
+					gfx.fill(gx, gy, gx + 18 + (i & 7) * 4, gy + bandH, grainCol);
+				}
+			}
+		}
+
+		// 1st-person firing smoke veil inside the scope aperture (0.75 s fading gun-smoke haze after cannon shot).
+		float smokeVeil = vehicle.opticSmokeVeilSec();
+		if (smokeVeil > 0.01f) {
+			float veilAlpha = Math.clamp(smokeVeil / 0.75f, 0.0f, 1.0f) * 0.42f;
+			int veilRgb = flir ? 0xFFE8EEF2 : (nvg ? 0xFF70D884 : 0xFFC8C2B4);
+			gfx.fill(0, 0, screenW, screenH, withAlpha(veilRgb, veilAlpha));
 		}
 
 		int cx = screenW / 2;
@@ -1236,7 +1275,7 @@ public final class Sector0HudRenderer {
 		String shortVerdict = XRayProjection.verdictLabel(hit, spec);
 		String verdict = formatWarThunderVerdict(shortVerdict, hit.targetKnockedOut());
 		int verdictColor = switch (shortVerdict) {
-			case "AMMO RACK", "CREW KO", "TARGET DESTROYED" -> COLOR_ALERT;
+			case "AMMO RACK", "CREW KO", "TARGET DESTROYED", "OVERPRESSURE" -> COLOR_ALERT;
 			case "RICOCHET", "NON-PEN", "BLOWOUT" -> COLOR_WARN;
 			default -> hit.impactKind() == ImpactKind.PENETRATION ? COLOR_READY : TEXT_BRIGHT;
 		};
@@ -1284,6 +1323,7 @@ public final class Sector0HudRenderer {
 			hit.entryPoint(),
 			hit.pathPoints(),
 			hit.spallRays(),
+			hit.apheBurstPoint().orElse(null),
 			shellProg,
 			flashAlpha,
 			spallProg
@@ -1538,8 +1578,18 @@ public final class Sector0HudRenderer {
 		return switch (shortVerdict) {
 			case "CREW KO" -> targetKnockedOut ? "CREW KNOCKED OUT" : "CREW HIT";
 			case "AMMO RACK" -> "AMMO DETONATED";
+			case "OVERPRESSURE" -> "OVERPRESSURE";
 			default -> shortVerdict;
 		};
+	}
+
+	private static void renderConcussionFlash(GuiGraphicsExtractor gfx, float alpha, int screenW, int screenH) {
+		int edge = Math.max(8, Math.min(screenW, screenH) / 14);
+		int col = withAlpha(0xFF9E8C72, Math.clamp(alpha * 0.42f, 0.0f, 0.45f));
+		gfx.fill(0, 0, screenW, edge, col);
+		gfx.fill(0, screenH - edge, screenW, screenH, col);
+		gfx.fill(0, edge, edge, screenH - edge, col);
+		gfx.fill(screenW - edge, edge, screenW, screenH - edge, col);
 	}
 
 	private static boolean shouldShowMedical(MedicalState med) {

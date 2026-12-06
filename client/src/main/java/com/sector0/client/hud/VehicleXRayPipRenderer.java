@@ -108,6 +108,7 @@ public final class VehicleXRayPipRenderer {
 		float[] entryHull,
 		List<float[]> pathHull,
 		List<SpallRay> spallRaysHull,
+		float[] apheBurstHull,
 		float shellProgress,
 		float entryFlashAlpha,
 		float spallProgress
@@ -621,7 +622,18 @@ public final class VehicleXRayPipRenderer {
 			}
 		}
 
-		// 4. Armor entry golden-red starburst impact flash!
+		// 4. APHE internal explosive burst sphere (360-deg fiery core expanding inside fighting compartment!)
+		float[] aphe = bal.apheBurstHull();
+		if (aphe != null && aphe.length == 3 && bal.spallProgress() > 0.01f) {
+			float burstR = 0.18f + 0.42f * bal.spallProgress();
+			float burstAlpha = Math.clamp(1.15f - 0.55f * bal.spallProgress(), 0.25f, 1.0f) * masterAlpha;
+			emitStarburst3D(mat, vc, aphe[0], aphe[1], aphe[2], burstR * 1.35f,
+				applyAlpha(0xFFFFF8C0, burstAlpha), applyAlpha(0x00FF3808, burstAlpha));
+			emitStarburst3D(mat, vc, aphe[0], aphe[1], aphe[2], burstR * 0.72f,
+				applyAlpha(0xFFFFFFFF, burstAlpha), applyAlpha(0x88FF9620, burstAlpha));
+		}
+
+		// 5. Armor entry golden-red starburst impact flash!
 		float flashR = 0.16f + 0.36f * bal.entryFlashAlpha();
 		float flashAlpha = Math.max(inProg >= 0.92f ? 0.65f : 0.0f, bal.entryFlashAlpha()) * masterAlpha;
 		if (flashAlpha > 0.02f) {

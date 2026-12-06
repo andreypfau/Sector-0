@@ -306,6 +306,8 @@ public final class XRayProjection {
 		if (lower.contains("ammo")) return "AMMO";
 		if (lower.contains("fuel")) return "FUEL";
 		if (lower.contains("track")) return "TRACK";
+		if (lower.contains("barrel")) return "BARREL";
+		if (lower.contains("optic") || lower.contains("sight")) return "OPTICS";
 		String upper = moduleId.toUpperCase(Locale.ROOT);
 		return upper.length() > 6 ? upper.substring(0, 6) : upper;
 	}
@@ -320,6 +322,9 @@ public final class XRayProjection {
 		}
 		if (hit.impactKind() == ImpactKind.BLOWOUT) {
 			return "BLOWOUT";
+		}
+		if (hit.overpressureKill()) {
+			return "OVERPRESSURE";
 		}
 		boolean ammoDestroyed = false;
 		boolean crewDestroyed = false;

@@ -811,9 +811,15 @@ public final class Sector0VfxRenderer {
 
 			double[] center = cloud.center();
 			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, center[0], center[1], center[2]);
-			int baseAlpha = thermalBlocking
-				? Math.clamp(Math.round(fade * 242.0f), 16, 242)
-				: Math.clamp(Math.round(fade * 212.0f), 14, 212);
+			int baseAlpha;
+			if (thermalBlocking) {
+				baseAlpha = Math.clamp(Math.round(fade * 242.0f), 16, 242);
+			} else if (flirActive) {
+				// Non-thermal ESS smoke is nearly transparent through FLIR thermal imagers!
+				baseAlpha = Math.clamp(Math.round(fade * 24.0f), 4, 24);
+			} else {
+				baseAlpha = Math.clamp(Math.round(fade * (cloud.blocksThermal() ? 212.0f : 228.0f)), 14, 228);
+			}
 
 			float cloudSeedYaw = ((cloud.cloudId() * 37) & 31) * 0.196f;
 			float cosY = (float) Math.cos(cloudSeedYaw);
@@ -840,8 +846,10 @@ public final class Sector0VfxRenderer {
 						puffAlpha = Math.clamp(Math.round(baseAlpha * 0.82f), 12, 242);
 					}
 				} else if (flirActive) {
-					int lum = Math.clamp(Math.round(0xA4 + 0x1E * lobe[5]), 0x9C, 0xC6);
-					rgb = (lum << 16) | (lum << 8) | Math.min(255, lum + 4);
+					rgb = 0x585C60;
+				} else if (!cloud.blocksThermal()) {
+					// Dense bright white-cream ESS diesel vapor trail in daylight/NVG.
+					rgb = shadeRgb(0xFFECEEE8, 0.94f + 0.06f * lobe[5]) & 0x00FFFFFF;
 				} else {
 					rgb = shadeRgb(0xFFD2D6DA, 0.92f + 0.08f * lobe[5]) & 0x00FFFFFF;
 				}

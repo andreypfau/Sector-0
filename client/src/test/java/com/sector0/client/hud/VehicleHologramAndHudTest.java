@@ -32,6 +32,7 @@ import com.sector0.client.qa.QaTelemetryCollector;
 import com.sector0.client.qa.QaTelemetryCollector.HudOverlap;
 import com.sector0.client.qa.QaTelemetryCollector.HudRect;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class VehicleHologramAndHudTest {
@@ -370,6 +371,41 @@ class VehicleHologramAndHudTest {
 			}
 			assertTrue(opaque >= 20, "Mini X-Ray icon " + icon + " must have clear silhouette, got " + opaque);
 		}
+	}
+
+	@Test
+	void xrayVerdictPrioritizesOverpressureAndMeshBuilderHandlesBarrelAndOptics() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleAssets abrams = assets.get("m1a2_sepv3_abrams");
+
+		// Overpressure kill verdict label must surface OVERPRESSURE prominently.
+		var opHit = new com.sector0.client.protocol.Sector0Messages.XRayHit(
+			2, "m1a2_sepv3_abrams", "m908_he",
+			com.sector0.client.protocol.Sector0Messages.ImpactKind.PENETRATION,
+			0.0f, 0.0f,
+			new float[] {0.0f, 2.35f, 0.0f},
+			List.of(new float[] {0.0f, 2.35f, 0.0f}),
+			List.of(),
+			List.of(new com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta("gunner", 0.0f, 100.0f, true)),
+			35.0f, 55.0f,
+			true,
+			Optional.empty(),
+			true
+		);
+		assertEquals("OVERPRESSURE", XRayProjection.verdictLabel(opHit, abrams.spec()));
+		assertEquals("BARREL", XRayProjection.formatModuleCalloutTag("barrel_tube"));
+		assertEquals("OPTICS", XRayProjection.formatModuleCalloutTag("gunner_optics"));
+
+		// 3D X-Ray mesh builder must build boxes for CANNON_BARREL and OPTICS alongside standard modules.
+		var rigPose = new com.sector0.client.model.VehicleRigSolver.RigPose(
+			0.0f, 0.0f, 0.0f, 0.0f, new float[7], new float[7], 0.0f, 0.0f, false
+		);
+		var bones = com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(abrams.geo(), abrams.spec(), rigPose);
+		var boxes = VehicleXRay3DMeshBuilder.buildInternalModules(abrams.spec(), bones, Map.of(), 36, 6, false);
+		assertTrue(boxes.stream().anyMatch(b -> b.kind() == com.sector0.client.model.VehicleSpec.ModuleKind.CANNON_BARREL),
+			"expected 3D hologram/X-Ray geometry for CANNON_BARREL module");
+		assertTrue(boxes.stream().anyMatch(b -> b.kind() == com.sector0.client.model.VehicleSpec.ModuleKind.OPTICS),
+			"expected 3D hologram/X-Ray geometry for OPTICS module");
 	}
 
 	private static void assertNoOverlapsAndInScreen(String label, HudLayout layout, int w, int h) {

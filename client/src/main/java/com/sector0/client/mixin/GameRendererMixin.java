@@ -3,8 +3,10 @@ package com.sector0.client.mixin;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState;
+import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.render.Sector0WorldRenderer;
+import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.List;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
@@ -45,7 +47,8 @@ public abstract class GameRendererMixin {
 			return;
 		}
 		OpticsState optics = Sector0ClientMod.opticsState();
-		if (optics.isFlirActive()) {
+		OpticDef activeOptic = Sector0ClientMod.inputController().currentOptic().orElse(null);
+		if (optics.isFlirActive() && OpticPostEffectController.flirProfile(activeOptic).flirAvailable()) {
 			if (!this.requestedPostEffects.contains(FLIR_POST_EFFECT)) {
 				this.requestedPostEffects.add(FLIR_POST_EFFECT);
 			}

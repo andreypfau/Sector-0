@@ -12,7 +12,15 @@ import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver;
 import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
+import com.sector0.client.model.VehicleSpec.EngineKind;
+import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.ReticleStyle;
+import com.sector0.client.model.VehicleSpec.ShellKind;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
+import com.sector0.client.model.VehicleSpecLoader;
+import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
@@ -788,6 +796,88 @@ final class VfxPoolsTest {
 			assertTrue(dl.resting(), "detached leg should settle cleanly to rest, y=" + dl.y() + " up=" + up);
 			assertTrue(Math.abs(up.y) <= 0.26f, "resting severed leg must lie flat on grass, |up.y|=" + Math.abs(up.y));
 		}
+	}
+
+	@Test
+	void dynamicBlowoutOriginShellKindTracersEraMaskDecalCoolingAndFlirGens() throws Exception {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleAssets abrams = assets.get("m1a2_sepv3_abrams");
+
+		// 1) Dynamic blowout origin reads blowout_panel=true module instead of hardcoded "bustle" bone.
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(1, "m1a2_sepv3_abrams", new double[] {0, 64, 0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), 1000L);
+		var veh = world.vehicle(1).orElseThrow();
+		InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(veh, abrams, 1_000_000_000L);
+		double[] abramsBlowout = Sector0ParticleEmitter.resolveBlowoutOrigin(veh, abrams.spec(), pose);
+		assertTrue(abramsBlowout[1] > 65.5 && abramsBlowout[2] > 1.0, "Abrams bustle blowout should sit on rear turret roof");
+
+		String shiftedJson;
+		try (var in = VehicleAssetRegistry.class.getResourceAsStream(
+			"/assets/sector0/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json"
+		)) {
+			shiftedJson = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+				.replace("[0.0, 33.5, 29.0]", "[0.0, 42.0, 12.0]");
+		}
+		VehicleSpec shiftedSpec = VehicleSpecLoader.parse(shiftedJson);
+		double[] shiftedBlowout = Sector0ParticleEmitter.resolveBlowoutOrigin(veh, shiftedSpec, pose);
+		assertTrue(shiftedBlowout[2] < abramsBlowout[2] - 0.8, "blowout origin must follow shifted blowout_panel module");
+
+		// 2) ShellKind-driven tracer palettes differentiate APFSDS, HEAT, HE, APHE, BULLET without ID hardcodes.
+		var apfsdsPal = Sector0WorldRenderer.resolveTracerPalette(ShellKind.APFSDS, 120.0f);
+		var heatPal = Sector0WorldRenderer.resolveTracerPalette(ShellKind.HEAT, 120.0f);
+		var hePal = Sector0WorldRenderer.resolveTracerPalette(ShellKind.HE, 120.0f);
+		var aphePal = Sector0WorldRenderer.resolveTracerPalette(ShellKind.APHE, 100.0f);
+		assertTrue(apfsdsPal.haloTip() != heatPal.haloTip());
+		assertTrue(heatPal.haloTip() != hePal.haloTip());
+		assertTrue(aphePal.haloTip() != apfsdsPal.haloTip());
+
+		// 3) ERA depleted mask maps exact bits to ERA armor plates and hides only depleted ERA quad centers.
+		List<ArmorPlateDef> depleted = Sector0WorldRenderer.collectDepletedEraPlates(abrams.spec(), 0b000101);
+		assertEquals(2, depleted.size());
+		assertEquals("hull_skirt_era_left_1", depleted.get(0).id());
+		assertEquals("hull_skirt_era_left_3", depleted.get(1).id());
+		assertTrue(Sector0WorldRenderer.isQuadHiddenByDepletedEra("skirt_left", 28.4f, 15.8f, -47.0f, depleted));
+		assertFalse(Sector0WorldRenderer.isQuadHiddenByDepletedEra("skirt_left", 28.4f, 15.8f, -24.5f, depleted),
+			"intact bit-1 ERA block must remain visible");
+		assertFalse(Sector0WorldRenderer.isQuadHiddenByDepletedEra("hull_body", 28.4f, 15.8f, -47.0f, depleted));
+
+		// 4) Cooling 3D hit decals transition bright incandescent orange -> dark ember red -> charred black soot.
+		int hotCol = Sector0WorldRenderer.computeHitDecalColorArgb(ImpactKind.PENETRATION, 0.5f, false);
+		int coolingCol = Sector0WorldRenderer.computeHitDecalColorArgb(ImpactKind.PENETRATION, 6.5f, false);
+		int coldCol = Sector0WorldRenderer.computeHitDecalColorArgb(ImpactKind.PENETRATION, 14.0f, false);
+		int ricochetCol = Sector0WorldRenderer.computeHitDecalColorArgb(ImpactKind.RICOCHET, 5.0f, false);
+		int hotR = (hotCol >>> 16) & 0xFF;
+		int coolR = (coolingCol >>> 16) & 0xFF;
+		int coldR = (coldCol >>> 16) & 0xFF;
+		assertTrue(hotR > 220 && hotR > coolR && coolR > coldR && coldR < 40,
+			"expected incandescent->red->charred cooling curve, got R=" + hotR + "," + coolR + "," + coldR);
+		assertTrue(((ricochetCol >>> 8) & 0xFF) > 160 && (ricochetCol & 0xFF) > 170,
+			"ricochet gouge must be bright bare steel");
+
+		// 5) War Thunder ruptured barrel generates 4 splayed banana-peel petals.
+		var petals = Sector0WorldRenderer.computeRupturedBarrelPetals(0.0f, 32.8f, -78.6f, -92.92f);
+		assertEquals(4, petals.size());
+
+		// 6) Diesel vs Turbine exhaust styles differ clearly in soot darkness & thermal heat signature.
+		var dieselSpike = Sector0ParticleEmitter.computeExhaustStyle(EngineKind.DIESEL, 0.85f, true, false);
+		var turbineCruise = Sector0ParticleEmitter.computeExhaustStyle(EngineKind.TURBINE, 0.85f, false, false);
+		assertTrue(((dieselSpike.startRgb() >>> 16) & 0xFF) < ((turbineCruise.startRgb() >>> 16) & 0xFF),
+			"diesel soot must be visibly darker than turbine haze");
+		assertTrue(turbineCruise.hotThermal() && !dieselSpike.hotThermal(),
+			"turbine plume must be bright-hot in FLIR while diesel smoke is cooler");
+
+		// 7) FLIR generations (0..3) scale thermal grain and availability cleanly.
+		OpticDef gen0 = new OpticDef("t55", "gun_mantlet", new float[] {0, 30, -10}, List.of(1f, 4f), false, true, false, 0, ReticleStyle.RU_TSHSM, true);
+		OpticDef gen1 = new OpticDef("g1", "gun_mantlet", new float[] {0, 30, -10}, List.of(1f, 4f), true, true, true, 1, ReticleStyle.RU_SOSNA, false);
+		OpticDef gen2 = new OpticDef("g2", "gun_mantlet", new float[] {0, 30, -10}, List.of(1f, 4f), true, true, true, 2, ReticleStyle.RU_SOSNA, false);
+		OpticDef gen3 = new OpticDef("g3", "gun_mantlet", new float[] {0, 30, -10}, List.of(1f, 4f), true, true, true, 3, ReticleStyle.NATO_ABRAMS, false);
+		var p0 = OpticPostEffectController.flirProfile(gen0);
+		var p1 = OpticPostEffectController.flirProfile(gen1);
+		var p2 = OpticPostEffectController.flirProfile(gen2);
+		var p3 = OpticPostEffectController.flirProfile(gen3);
+		assertFalse(p0.flirAvailable());
+		assertTrue(p1.flirAvailable() && p2.flirAvailable() && p3.flirAvailable());
+		assertTrue(p1.grainAlpha() > p2.grainAlpha() && p2.grainAlpha() > p3.grainAlpha());
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {
