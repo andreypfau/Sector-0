@@ -187,9 +187,18 @@ public abstract class CameraMixin {
 
 		if (optics.firstPersonOptics()) {
 			sector0$hasSmoothPivot = false;
+			OpticDef renderOptic = optic;
+			if (optics.isHunterKillerActive()) {
+				for (OpticDef cand : va.spec().optics()) {
+					if (OpticsState.classifyOpticRole(cand.id()) == FirstPersonOpticRole.COMMANDER) {
+						renderOptic = cand;
+						break;
+					}
+				}
+			}
 			double[] pos;
-			if (optic != null) {
-				pos = interp.toWorldPoint(optic.parentBone(), optic.pos(), 2.2f);
+			if (renderOptic != null) {
+				pos = interp.toWorldPoint(renderOptic.parentBone(), renderOptic.pos(), 2.2f);
 			} else if (seatDef != null) {
 				pos = interp.toWorldPoint(seatDef.parentBone(), seatDef.eyePos(), 2.2f);
 			} else {
@@ -199,10 +208,10 @@ public abstract class CameraMixin {
 			FirstPersonOpticRole opticRole = optics.activeFirstPersonOpticRole(seat.vehicleId());
 			float camYaw = viewYaw;
 			float camPitch = Math.clamp(viewPitch, -89.0f, 89.0f);
-			if (optic != null && (opticRole == FirstPersonOpticRole.GUNNER || opticRole == FirstPersonOpticRole.RCWS)) {
+			if (renderOptic != null && (opticRole == FirstPersonOpticRole.GUNNER || opticRole == FirstPersonOpticRole.RCWS)) {
 				// Lock 1st-person gun sight to the stabilized boresight axis and clamp player aim lead
 				// directly to +/-18 deg yaw / +/-12 deg pitch so mouse movement can never wind past +/-180 deg.
-				float[] boreDir = interp.toWorldDirection(optic.parentBone(), new float[] {0.0f, 0.0f, -1.0f});
+				float[] boreDir = interp.toWorldDirection(renderOptic.parentBone(), new float[] {0.0f, 0.0f, -1.0f});
 				float boreYaw = (float) Math.toDegrees(Math.atan2(-boreDir[0], boreDir[2]));
 				float borePitch = (float) Math.toDegrees(-Math.asin(Math.clamp(boreDir[1], -1.0f, 1.0f)));
 
@@ -245,13 +254,18 @@ public abstract class CameraMixin {
 			} else {
 				sector0$wasInBoresightOptic = false;
 				optics.setGunnerLeadDeg(0.0f, 0.0f);
-				if (optic != null && opticRole == FirstPersonOpticRole.COMMANDER) {
+				if (renderOptic != null && opticRole == FirstPersonOpticRole.COMMANDER) {
 					// Commander CITV is an independent 360-deg roof sight: -15 deg depression (+15 xRot) to +60 deg elevation (-60 xRot).
 					camPitch = Math.clamp(viewPitch, -60.0f, 15.0f);
 				}
 			}
 
-			sector0$applyRotationWithRoll(camYaw + shake.yawDeg(), Math.clamp(camPitch + shake.pitchDeg(), -89.5f, 89.5f), shake.rollDeg());
+			float recoilKickDeg = (float) Math.toDegrees(vehicle.opticRecoilKickRad());
+			sector0$applyRotationWithRoll(
+				camYaw + shake.yawDeg(),
+				Math.clamp(camPitch - recoilKickDeg + shake.pitchDeg(), -89.5f, 89.5f),
+				shake.rollDeg()
+			);
 			this.setPosition(pos[0], pos[1], pos[2]);
 			this.detached = false;
 			return;

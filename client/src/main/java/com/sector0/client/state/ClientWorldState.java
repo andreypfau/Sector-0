@@ -363,6 +363,7 @@ public final class ClientWorldState {
 	private final ArrayDeque<CorpseRagdoll> pendingRagdolls = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileImpact> pendingImpactEvents = new ArrayDeque<>();
+	private final ArrayDeque<VehicleCue> pendingCueEvents = new ArrayDeque<>();
 	private final List<Runnable> clearListeners = new ArrayList<>();
 	private final List<Consumer<ServerMessage>> applyListeners = new ArrayList<>();
 
@@ -467,9 +468,23 @@ public final class ClientWorldState {
 				}
 			}
 			case RagdollNpcDespawn m -> ragdollNpcs.remove(m.npcId());
-			case VehicleHitDecal ignored -> {
+			case VehicleHitDecal m -> {
+				VehicleClientEntity entity = vehicles.get(m.vehicleId());
+				if (entity != null) {
+					entity.addHitDecal(m, nowNs);
+				}
 			}
-			case VehicleCue ignored -> {
+			case VehicleCue m -> {
+				pushBounded(pendingCueEvents, m, MAX_PENDING_EVENTS);
+				VehicleClientEntity entity = vehicles.get(m.vehicleId());
+				if (entity != null) {
+					switch (m.kind()) {
+						case BARREL_BLOCK_THUD -> entity.triggerBarrelThud(m.intensity());
+						case CONCUSSION_NON_PEN -> entity.triggerConcussion(m.intensity());
+						default -> {
+						}
+					}
+				}
 			}
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
@@ -524,8 +539,9 @@ public final class ClientWorldState {
 		if (!(dtSeconds > 0.0f && Float.isFinite(dtSeconds))) {
 			return;
 		}
-		if (solidWorld != null) {
-			for (VehicleClientEntity vehicle : vehicles.values()) {
+		for (VehicleClientEntity vehicle : vehicles.values()) {
+			vehicle.tickEffects(dtSeconds);
+			if (solidWorld != null) {
 				vehicle.detachedTurretSim().ifPresent(sim -> sim.step(dtSeconds, solidWorld));
 			}
 		}
@@ -565,6 +581,7 @@ public final class ClientWorldState {
 		pendingRagdolls.clear();
 		pendingShotEvents.clear();
 		pendingImpactEvents.clear();
+		pendingCueEvents.clear();
 		localSeat = null;
 		activeXRay = null;
 		for (Runnable listener : clearListeners) {
@@ -654,6 +671,10 @@ public final class ClientWorldState {
 
 	public List<ProjectileImpact> drainPendingImpactEvents() {
 		return drainQueue(pendingImpactEvents);
+	}
+
+	public List<VehicleCue> drainPendingCueEvents() {
+		return drainQueue(pendingCueEvents);
 	}
 
 	private static <T> void pushBounded(ArrayDeque<T> deque, T item, int max) {

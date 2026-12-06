@@ -2,9 +2,11 @@ package com.sector0.client.state;
 
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.InterpolationMath;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -32,6 +34,19 @@ public final class VehicleClientEntity {
 
 	public static final int DEFAULT_DIRT_TINT_RGB = 0x5A432B;
 	private static final float DIRT_DECAY_PER_S = 0.0085f;
+	public static final int MAX_HIT_DECALS = 24;
+	private static final float OPTIC_SMOKE_VEIL_DURATION_S = 0.75f;
+	private static final float OPTIC_RECOIL_KICK_RAD = 0.032f;
+
+	public record TimedHitDecal(VehicleHitDecal decal, long createdAtNs) {
+		public TimedHitDecal {
+			Objects.requireNonNull(decal, "decal");
+		}
+
+		public float ageSeconds(long nowNs) {
+			return Math.max(0.0f, (float) ((nowNs - createdAtNs) * 1e-9));
+		}
+	}
 
 	public record TimedSnapshot(VehicleState state, long timelineNs) {
 		public TimedSnapshot {
@@ -67,6 +82,11 @@ public final class VehicleClientEntity {
 	private boolean rcwsRecoilActive;
 	private float dirtLevel;
 	private int dirtTintRgb = DEFAULT_DIRT_TINT_RGB;
+	private final ArrayDeque<TimedHitDecal> hitDecals = new ArrayDeque<>(MAX_HIT_DECALS);
+	private float opticSmokeVeilSec;
+	private float opticRecoilKickRad;
+	private float barrelThudShake;
+	private float concussionAlpha;
 
 	public VehicleClientEntity(VehicleSpawn spawn, long nowMs) {
 		this(spawn, nowMs, nowMs * 1_000_000L);
@@ -305,9 +325,70 @@ public final class VehicleClientEntity {
 		if (caliberMm >= 40.0f) {
 			this.mainRecoilStartNs = nowNs;
 			this.mainRecoilActive = true;
+			this.opticSmokeVeilSec = OPTIC_SMOKE_VEIL_DURATION_S;
+			this.opticRecoilKickRad = OPTIC_RECOIL_KICK_RAD;
 		} else {
 			this.rcwsRecoilStartNs = nowNs;
 			this.rcwsRecoilActive = true;
+		}
+	}
+
+	public void addHitDecal(VehicleHitDecal decal, long nowNs) {
+		Objects.requireNonNull(decal, "decal");
+		while (hitDecals.size() >= MAX_HIT_DECALS) {
+			hitDecals.pollFirst();
+		}
+		hitDecals.addLast(new TimedHitDecal(decal, nowNs));
+	}
+
+	public List<TimedHitDecal> hitDecals() {
+		return List.copyOf(hitDecals);
+	}
+
+	public float opticSmokeVeilSec() {
+		return opticSmokeVeilSec;
+	}
+
+	public float opticRecoilKickRad() {
+		return opticRecoilKickRad;
+	}
+
+	public float barrelThudShake() {
+		return barrelThudShake;
+	}
+
+	public float concussionAlpha() {
+		return concussionAlpha;
+	}
+
+	public void triggerBarrelThud(float intensity) {
+		float clamped = Float.isFinite(intensity) ? Math.clamp(intensity, 0.25f, 1.0f) : 0.6f;
+		this.barrelThudShake = Math.max(this.barrelThudShake, clamped);
+	}
+
+	public void triggerConcussion(float intensity) {
+		float clamped = Float.isFinite(intensity) ? Math.clamp(intensity, 0.35f, 1.0f) : 0.7f;
+		this.concussionAlpha = Math.max(this.concussionAlpha, clamped);
+	}
+
+	public void tickEffects(float dtSeconds) {
+		if (!Float.isFinite(dtSeconds) || dtSeconds <= 0.0f) {
+			return;
+		}
+		if (opticSmokeVeilSec > 0.0f) {
+			opticSmokeVeilSec = Math.max(0.0f, opticSmokeVeilSec - dtSeconds);
+		}
+		if (opticRecoilKickRad > 0.0f) {
+			opticRecoilKickRad *= (float) Math.exp(-8.5 * dtSeconds);
+			if (opticRecoilKickRad < 1e-4f) {
+				opticRecoilKickRad = 0.0f;
+			}
+		}
+		if (barrelThudShake > 0.0f) {
+			barrelThudShake = Math.max(0.0f, barrelThudShake - dtSeconds * 2.8f);
+		}
+		if (concussionAlpha > 0.0f) {
+			concussionAlpha = Math.max(0.0f, concussionAlpha - dtSeconds * 0.75f);
 		}
 	}
 

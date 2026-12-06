@@ -43,6 +43,15 @@ public final class VehicleAssetRegistry {
 		return cache.computeIfAbsent(specId, VehicleAssetRegistry::loadFromClasspath);
 	}
 
+	public void put(String specId, VehicleAssets assets) {
+		Objects.requireNonNull(specId, "specId");
+		Objects.requireNonNull(assets, "assets");
+		if (!SAFE_ID.matcher(specId).matches() || specId.contains("..")) {
+			throw new IllegalArgumentException("invalid specId: " + specId);
+		}
+		cache.put(specId, assets);
+	}
+
 	private static VehicleAssets loadFromClasspath(String specId) {
 		String base = "/assets/" + Sector0ClientMod.MOD_ID + "/vehicles/" + specId + "/" + specId;
 		VehicleSpec spec = VehicleSpecLoader.parse(readUtf8(base + ".sector0.json"));

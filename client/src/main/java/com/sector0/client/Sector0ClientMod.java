@@ -14,6 +14,7 @@ import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.render.Sector0WorldRenderer;
@@ -183,6 +184,26 @@ public final class Sector0ClientMod implements ClientModInitializer {
 					CAMERA_SHAKE.onOwnVehicleHit(ImpactKind.TURRET_TOSS);
 				} else if (localPos != null) {
 					CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, detach.pos()), 0.90f);
+				}
+			}
+			case VehicleCue cue -> {
+				if (localPos != null) {
+					switch (cue.kind()) {
+						case BARREL_BLOCK_THUD -> {
+							if (cue.vehicleId() == localVehicleId) {
+								CAMERA_SHAKE.onHardBump(2.4f + cue.intensity() * 1.2f);
+							}
+						}
+						case ERA_DETONATE -> CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, cue.pos()), 0.55f);
+						case COOKOFF_POP -> CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, cue.pos()), 0.35f);
+						case CONCUSSION_NON_PEN -> {
+							if (cue.vehicleId() == localVehicleId) {
+								CAMERA_SHAKE.onHardBump(3.2f + cue.intensity() * 1.4f);
+							}
+						}
+						default -> {
+						}
+					}
 				}
 			}
 			case VehicleState st -> {

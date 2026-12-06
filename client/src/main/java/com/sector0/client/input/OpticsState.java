@@ -41,6 +41,7 @@ public final class OpticsState {
 	private OpticMode opticMode = OpticMode.NORMAL;
 	private float thirdPersonOrbitDistM = DEFAULT_THIRD_PERSON_DIST_M;
 	private boolean freeLookActive;
+	private boolean hunterKillerActive;
 	private int activeVehicleId = Integer.MIN_VALUE;
 	private String activeOpticId = "";
 	private SeatRole activeSeatRole;
@@ -133,6 +134,14 @@ public final class OpticsState {
 		this.freeLookActive = freeLookActive && !firstPersonOptics;
 	}
 
+	public boolean isHunterKillerActive() {
+		return hunterKillerActive;
+	}
+
+	public void setHunterKillerActive(boolean hunterKillerActive) {
+		this.hunterKillerActive = hunterKillerActive;
+	}
+
 	public void setActiveSeatContext(int vehicleId, String opticId) {
 		setActiveSeatContext(vehicleId, opticId, null);
 	}
@@ -154,6 +163,9 @@ public final class OpticsState {
 	public FirstPersonOpticRole activeFirstPersonOpticRole(int vehicleId) {
 		if (!firstPersonOptics || activeVehicleId != vehicleId) {
 			return FirstPersonOpticRole.NONE;
+		}
+		if (hunterKillerActive) {
+			return FirstPersonOpticRole.COMMANDER;
 		}
 		if (activeSeatRole != null) {
 			return switch (activeSeatRole) {
@@ -265,6 +277,7 @@ public final class OpticsState {
 		opticMode = OpticMode.NORMAL;
 		thirdPersonOrbitDistM = DEFAULT_THIRD_PERSON_DIST_M;
 		freeLookActive = false;
+		hunterKillerActive = false;
 		activeVehicleId = Integer.MIN_VALUE;
 		activeOpticId = "";
 		activeSeatRole = null;

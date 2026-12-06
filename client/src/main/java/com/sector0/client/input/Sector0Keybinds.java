@@ -53,11 +53,15 @@ public final class Sector0Keybinds {
 	private static KeyMapping sensorMode;
 	private static KeyMapping brake;
 	private static KeyMapping freeLook;
+	private static KeyMapping fieldRepair;
+	private static KeyMapping essSmoke;
+	private static KeyMapping hunterKiller;
+	private static KeyMapping irSpotlight;
 
 	private static boolean registered;
 	private static boolean prevUseDown;
 	private static boolean prevShiftDown;
-	private static final boolean[] prevAmmoSlotDown = new boolean[3];
+	private static final boolean[] prevAmmoSlotDown = new boolean[4];
 	private static int pendingScrollDelta;
 
 	private Sector0Keybinds() {
@@ -114,6 +118,18 @@ public final class Sector0Keybinds {
 			);
 			freeLook = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.free_look", InputConstants.KEY_LALT, CATEGORY)
+			);
+			fieldRepair = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.repair", InputConstants.KEY_R, CATEGORY)
+			);
+			essSmoke = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.ess", InputConstants.KEY_H, CATEGORY)
+			);
+			hunterKiller = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.hunter_killer", InputConstants.KEY_C, CATEGORY)
+			);
+			irSpotlight = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.ir_spotlight", InputConstants.KEY_U, CATEGORY)
 			);
 			registered = true;
 		}
@@ -200,7 +216,7 @@ public final class Sector0Keybinds {
 		prevShiftDown = shiftDown;
 
 		int ammoSlotRequested = qa.ammoSlot();
-		for (int i = 0; i < 3; i++) {
+		for (int i = 0; i < prevAmmoSlotDown.length; i++) {
 			boolean down = client.options.keyHotbarSlots[i].isDown();
 			if (down && !prevAmmoSlotDown[i]) {
 				ammoSlotRequested = i;
@@ -220,7 +236,7 @@ public final class Sector0Keybinds {
 			}
 			while (client.options.keyJump.consumeClick()) {
 			}
-			for (int i = 0; i < 3; i++) {
+			for (int i = 0; i < prevAmmoSlotDown.length; i++) {
 				while (client.options.keyHotbarSlots[i].consumeClick()) {
 				}
 			}
@@ -259,6 +275,11 @@ public final class Sector0Keybinds {
 			.fireExtinguisherPressed(fireExtinguisher.consumeClick() || qa.fpe())
 			.headlightsTogglePressed(headlights.consumeClick() || qa.headlights())
 			.stabilizerTogglePressed(stabilizer.consumeClick() || qa.stabilizer())
+			.repairTogglePressed(fieldRepair.consumeClick() || qa.repair())
+			.essTogglePressed(essSmoke.consumeClick() || qa.ess())
+			.hunterKillerTogglePressed(hunterKiller.consumeClick() || qa.hunterKiller())
+			.commanderSlewPressed(qa.commanderSlew())
+			.irSpotlightTogglePressed(irSpotlight.consumeClick() || qa.irSpotlight())
 			.ammoSlotRequested(ammoSlotRequested)
 			.opticsTogglePressed(opticsToggle)
 			.zoomCyclePressed(zoomCycle.consumeClick() || qa.zoomCycle())
@@ -270,7 +291,7 @@ public final class Sector0Keybinds {
 
 		controller.tick(snapshot, nowMs);
 
-		if (!wasBoresight && optics.firstPersonOptics()) {
+		if (!wasBoresight && optics.isBoresightCoupledOptic()) {
 			snapPlayerLookToBoresight(worldState, assets, optics, player);
 		}
 
@@ -481,6 +502,10 @@ public final class Sector0Keybinds {
 		while (sensorMode.consumeClick()) {}
 		while (brake.consumeClick()) {}
 		while (freeLook.consumeClick()) {}
+		while (fieldRepair.consumeClick()) {}
+		while (essSmoke.consumeClick()) {}
+		while (hunterKiller.consumeClick()) {}
+		while (irSpotlight.consumeClick()) {}
 		pendingScrollDelta = 0;
 	}
 

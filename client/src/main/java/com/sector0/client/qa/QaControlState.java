@@ -37,6 +37,11 @@ public final class QaControlState {
 		boolean fpe,
 		boolean headlights,
 		boolean stabilizer,
+		boolean repair,
+		boolean ess,
+		boolean hunterKiller,
+		boolean commanderSlew,
+		boolean irSpotlight,
 		Integer ammoSlot,
 		boolean togglePerspective,
 		boolean openPauseScreen,
@@ -80,6 +85,11 @@ public final class QaControlState {
 			private boolean fpe;
 			private boolean headlights;
 			private boolean stabilizer;
+			private boolean repair;
+			private boolean ess;
+			private boolean hunterKiller;
+			private boolean commanderSlew;
+			private boolean irSpotlight;
 			private Integer ammoSlot;
 			private boolean togglePerspective;
 			private boolean openPauseScreen;
@@ -111,6 +121,11 @@ public final class QaControlState {
 			public Builder fpe(boolean v) { this.fpe = v; return this; }
 			public Builder headlights(boolean v) { this.headlights = v; return this; }
 			public Builder stabilizer(boolean v) { this.stabilizer = v; return this; }
+			public Builder repair(boolean v) { this.repair = v; return this; }
+			public Builder ess(boolean v) { this.ess = v; return this; }
+			public Builder hunterKiller(boolean v) { this.hunterKiller = v; return this; }
+			public Builder commanderSlew(boolean v) { this.commanderSlew = v; return this; }
+			public Builder irSpotlight(boolean v) { this.irSpotlight = v; return this; }
 			public Builder ammoSlot(Integer v) { this.ammoSlot = v; return this; }
 			public Builder togglePerspective(boolean v) { this.togglePerspective = v; return this; }
 			public Builder openPauseScreen(boolean v) { this.openPauseScreen = v; return this; }
@@ -124,7 +139,8 @@ public final class QaControlState {
 					firePrimary, fireSecondary, shiftHeld,
 					enterExit, seatNext, seatPrev,
 					opticsToggle, zoomCycle, sensorToggle,
-					lrfPing, smoke, fpe, headlights, stabilizer, ammoSlot,
+					lrfPing, smoke, fpe, headlights, stabilizer,
+					repair, ess, hunterKiller, commanderSlew, irSpotlight, ammoSlot,
 					togglePerspective, openPauseScreen, closeScreen, clear
 				);
 			}
@@ -168,11 +184,17 @@ public final class QaControlState {
 		boolean fpe,
 		boolean headlights,
 		boolean stabilizer,
+		boolean repair,
+		boolean ess,
+		boolean hunterKiller,
+		boolean commanderSlew,
+		boolean irSpotlight,
 		int ammoSlot
 	) {
 		public static final VehicleFrame EMPTY = new VehicleFrame(
 			false, false, false, false, false, false, false, false,
-			false, false, false, false, false, false, false, false, false, false, false, -1
+			false, false, false, false, false, false, false, false, false, false, false,
+			false, false, false, false, false, -1
 		);
 	}
 
@@ -202,6 +224,11 @@ public final class QaControlState {
 	private boolean pulseFpe;
 	private boolean pulseHeadlights;
 	private boolean pulseStabilizer;
+	private boolean pulseRepair;
+	private boolean pulseEss;
+	private boolean pulseHunterKiller;
+	private boolean pulseCommanderSlew;
+	private boolean pulseIrSpotlight;
 	private int pulseAmmoSlot = -1;
 	private boolean pulseTogglePerspective;
 	private boolean pulseOpenPauseScreen;
@@ -266,7 +293,12 @@ public final class QaControlState {
 		this.pulseFpe |= cmd.fpe();
 		this.pulseHeadlights |= cmd.headlights();
 		this.pulseStabilizer |= cmd.stabilizer();
-		if (cmd.ammoSlot() != null && cmd.ammoSlot() >= 0 && cmd.ammoSlot() <= 2) {
+		this.pulseRepair |= cmd.repair();
+		this.pulseEss |= cmd.ess();
+		this.pulseHunterKiller |= cmd.hunterKiller();
+		this.pulseCommanderSlew |= cmd.commanderSlew();
+		this.pulseIrSpotlight |= cmd.irSpotlight();
+		if (cmd.ammoSlot() != null && cmd.ammoSlot() >= 0 && cmd.ammoSlot() <= 7) {
 			this.pulseAmmoSlot = cmd.ammoSlot();
 		}
 		this.pulseTogglePerspective |= cmd.togglePerspective();
@@ -327,6 +359,11 @@ public final class QaControlState {
 				pulseFpe,
 				pulseHeadlights,
 				pulseStabilizer,
+				pulseRepair,
+				pulseEss,
+				pulseHunterKiller,
+				pulseCommanderSlew,
+				pulseIrSpotlight,
 				pulseAmmoSlot
 			);
 			clearVehiclePulsesLocked();
@@ -368,6 +405,7 @@ public final class QaControlState {
 		return pulseEnterExit || pulseSeatNext || pulseSeatPrev
 			|| pulseOpticsToggle || pulseZoomCycle || pulseSensorToggle
 			|| pulseLrfPing || pulseSmoke || pulseFpe || pulseHeadlights || pulseStabilizer
+			|| pulseRepair || pulseEss || pulseHunterKiller || pulseCommanderSlew || pulseIrSpotlight
 			|| pulseAmmoSlot >= 0
 			|| pulseTogglePerspective || pulseOpenPauseScreen || pulseCloseScreen;
 	}
@@ -399,6 +437,11 @@ public final class QaControlState {
 		pulseFpe = false;
 		pulseHeadlights = false;
 		pulseStabilizer = false;
+		pulseRepair = false;
+		pulseEss = false;
+		pulseHunterKiller = false;
+		pulseCommanderSlew = false;
+		pulseIrSpotlight = false;
 		pulseAmmoSlot = -1;
 	}
 
