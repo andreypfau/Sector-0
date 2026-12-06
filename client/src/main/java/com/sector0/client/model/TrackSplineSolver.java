@@ -95,8 +95,10 @@ public final class TrackSplineSolver {
 						float spanLen = (float) Math.hypot(dz, dy);
 						float wrapOffsetZ = Math.min(rWheel * absDy / spanLen, dz * 0.35f);
 						float sinAlpha = Math.clamp(wrapOffsetZ / rWheel, 0.0f, 0.92f);
-						float wrapLiftY = rWheel * (1.0f - (float) Math.sqrt(1.0f - sinAlpha * sinAlpha));
-						float effectiveSag = spanSag * Math.clamp(1.0f - absDy / Math.max(dz, 1.0f), 0.25f, 1.0f);
+						float wrapLiftY = Math.min(rWheel * (1.0f - (float) Math.sqrt(1.0f - sinAlpha * sinAlpha)), absDy * 0.45f);
+						float effectiveSag = absDy > 2.5f
+							? 0.0f
+							: spanSag * Math.clamp(1.0f - absDy / Math.max(dz, 1.0f), 0.0f, 1.0f);
 						if (dy < 0.0f) {
 							ZyPoint wrapB = new ZyPoint(ptB.z() - wrapOffsetZ, ptB.y() + wrapLiftY);
 							if (effectiveSag > 0.08f) {

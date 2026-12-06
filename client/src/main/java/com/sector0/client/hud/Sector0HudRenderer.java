@@ -1372,7 +1372,7 @@ public final class Sector0HudRenderer {
 		int screenH
 	) {
 		// Deep jet-black true circular scope mask (1px strips, smooth curve, solid black 21:9 ultrawide wings) + 2px bevel ring.
-		int maskColor = 0xF6030508;
+		int maskColor = 0xFF020305;
 		int bevelOuter = 0xC41A242D;
 		int bevelInner = 0x7A485E6E;
 
