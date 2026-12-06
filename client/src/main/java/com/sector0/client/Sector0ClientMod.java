@@ -57,7 +57,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final Sector0ParticleEmitter PARTICLE_EMITTER = new Sector0ParticleEmitter(
 		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL
 	);
-	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE);
+	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE, ASSET_REGISTRY);
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
 	private static float lastTrackedVelX;

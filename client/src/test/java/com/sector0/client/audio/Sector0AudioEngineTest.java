@@ -6,8 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.audio.Sector0AudioEngine.VehicleLoopMix;
+import com.sector0.client.model.VehicleSpec.EngineKind;
+import com.sector0.client.model.VehicleSpec.NationId;
+import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.state.ClientWorldState;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import net.minecraft.sounds.SoundEvent;
 import org.junit.jupiter.api.Test;
 
@@ -178,5 +184,78 @@ final class Sector0AudioEngineTest {
 		);
 		assertEquals(0.0f, ko.volume(), 1e-5f);
 		assertFalse(ko.engaged());
+	}
+
+	@Test
+	void selectsDieselVsTurbineEngineLoopsAutoloaderReloadAndRepairLoop() {
+		assertEquals(Sector0AudioEngine.TURBINE_IDLE, Sector0AudioEngine.selectEngineIdleSound(EngineKind.TURBINE));
+		assertEquals(Sector0AudioEngine.TURBINE_HIGH, Sector0AudioEngine.selectEngineHighSound(EngineKind.TURBINE));
+		assertEquals(Sector0AudioEngine.DIESEL_IDLE, Sector0AudioEngine.selectEngineIdleSound(EngineKind.DIESEL));
+		assertEquals(Sector0AudioEngine.DIESEL_HIGH, Sector0AudioEngine.selectEngineHighSound(EngineKind.DIESEL));
+
+		assertEquals(Sector0AudioEngine.RELOAD_LOCK, Sector0AudioEngine.selectReloadSound(true));
+		assertEquals(Sector0AudioEngine.RELOAD_AUTOLOADER, Sector0AudioEngine.selectReloadSound(false));
+
+		assertEquals(0.0f, Sector0AudioEngine.computeFieldRepairVolume(false, true, false), 1e-5f);
+		assertTrue(Sector0AudioEngine.computeFieldRepairVolume(true, true, false) > 0.5f);
+		assertTrue(Sector0AudioEngine.computeFieldRepairVolume(true, false, false) > 0.5f);
+		assertEquals(0.0f, Sector0AudioEngine.computeFieldRepairVolume(true, true, true), 1e-5f);
+	}
+
+	@Test
+	void mapsAllVehicleCuesAndUsaCrewVoicesAndAllAssetsExistOnDisk() {
+		assertEquals(Sector0AudioEngine.BARREL_THUD, Sector0AudioEngine.selectVehicleCueSound(VehicleCueKind.BARREL_BLOCK_THUD));
+		assertEquals(Sector0AudioEngine.ERA_DETONATE, Sector0AudioEngine.selectVehicleCueSound(VehicleCueKind.ERA_DETONATE));
+		assertEquals(Sector0AudioEngine.TRACK_SNAP, Sector0AudioEngine.selectVehicleCueSound(VehicleCueKind.TRACK_SNAP));
+		assertEquals(Sector0AudioEngine.CONCUSSION_RING, Sector0AudioEngine.selectVehicleCueSound(VehicleCueKind.CONCUSSION_NON_PEN));
+		assertEquals(Sector0AudioEngine.COOKOFF_POP, Sector0AudioEngine.selectVehicleCueSound(VehicleCueKind.COOKOFF_POP));
+
+		Path soundsRoot = Path.of("src/main/resources/assets/sector0/sounds");
+		for (CrewVoiceKind kind : CrewVoiceKind.values()) {
+			SoundEvent ev = Sector0AudioEngine.selectCrewVoiceSound(NationId.USA, kind);
+			assertNotNull(ev, "missing USA crew voice SoundEvent for " + kind);
+			assertEquals("sector0", ev.location().getNamespace());
+			String expectedPath = "crew.usa." + kind.name().toLowerCase();
+			assertEquals(expectedPath, ev.location().getPath());
+			Path ogg = soundsRoot.resolve("crew/usa/" + kind.name().toLowerCase() + ".ogg");
+			assertTrue(Files.exists(ogg), "missing OGG file: " + ogg.toAbsolutePath());
+			// Non-USA nations currently fall back cleanly without returning null.
+			assertNotNull(Sector0AudioEngine.selectCrewVoiceSound(NationId.RU, kind));
+		}
+
+		String[] newSfxFiles = {
+			"abrams/barrel_thud.ogg",
+			"abrams/track_snap.ogg",
+			"abrams/field_repair.ogg",
+			"abrams/concussion_ring.ogg",
+			"abrams/cookoff_pop.ogg",
+			"abrams/era_detonate.ogg",
+			"abrams/reload_autoloader.ogg",
+			"diesel/diesel_idle.ogg",
+			"diesel/diesel_high.ogg"
+		};
+		for (String rel : newSfxFiles) {
+			assertTrue(Files.exists(soundsRoot.resolve(rel)), "missing OGG file: " + rel);
+		}
+	}
+
+	@Test
+	void crewVoiceCooldownPreventsSpamAndAllowsHigherPriorityPreemption() {
+		Sector0AudioEngine engine = new Sector0AudioEngine(new ClientWorldState());
+
+		// Low-priority LOADED plays immediately.
+		assertTrue(engine.tryAcquireCrewVoiceSlot(CrewVoiceKind.LOADED, 10_000L));
+		// Another low-priority call within 1.8 s is blocked.
+		assertFalse(engine.tryAcquireCrewVoiceSlot(CrewVoiceKind.RANGE_MEASURED, 10_500L));
+		// Medium-priority PENETRATION preempts low-priority LOADED within cooldown.
+		assertTrue(engine.tryAcquireCrewVoiceSlot(CrewVoiceKind.PENETRATION, 10_600L));
+		// Equal-priority RICOCHET within cooldown is blocked.
+		assertFalse(engine.tryAcquireCrewVoiceSlot(CrewVoiceKind.RICOCHET, 11_000L));
+		// High-priority FIRE_ALERT preempts medium-priority within cooldown.
+		assertTrue(engine.tryAcquireCrewVoiceSlot(CrewVoiceKind.FIRE_ALERT, 11_100L));
+		// Another high-priority call within 1.8 s of FIRE_ALERT is blocked (equal priority).
+		assertFalse(engine.tryAcquireCrewVoiceSlot(CrewVoiceKind.TARGET_DESTROYED, 12_000L));
+		// After >= 1800 ms, low-priority call is allowed again.
+		assertTrue(engine.tryAcquireCrewVoiceSlot(CrewVoiceKind.LOADED, 12_900L));
 	}
 }

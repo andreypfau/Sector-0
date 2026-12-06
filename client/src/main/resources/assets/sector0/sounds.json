@@ -49,5 +49,65 @@
   },
   "abrams.lrf_ping": {
     "sounds": [{ "name": "sector0:abrams/lrf_ping", "attenuation_distance": 8 }]
+  },
+  "abrams.barrel_thud": {
+    "sounds": [{ "name": "sector0:abrams/barrel_thud", "attenuation_distance": 32 }]
+  },
+  "abrams.track_snap": {
+    "sounds": [{ "name": "sector0:abrams/track_snap", "attenuation_distance": 44 }]
+  },
+  "abrams.field_repair": {
+    "sounds": [{ "name": "sector0:abrams/field_repair", "attenuation_distance": 28 }]
+  },
+  "abrams.concussion_ring": {
+    "sounds": [{ "name": "sector0:abrams/concussion_ring", "attenuation_distance": 12 }]
+  },
+  "abrams.cookoff_pop": {
+    "sounds": [{ "name": "sector0:abrams/cookoff_pop", "attenuation_distance": 52 }]
+  },
+  "abrams.era_detonate": {
+    "sounds": [{ "name": "sector0:abrams/era_detonate", "attenuation_distance": 64 }]
+  },
+  "abrams.reload_autoloader": {
+    "sounds": [{ "name": "sector0:abrams/reload_autoloader", "attenuation_distance": 14 }]
+  },
+  "diesel.diesel_idle": {
+    "sounds": [{ "name": "sector0:diesel/diesel_idle", "attenuation_distance": 42 }]
+  },
+  "diesel.diesel_high": {
+    "sounds": [{ "name": "sector0:diesel/diesel_high", "attenuation_distance": 56 }]
+  },
+  "crew.usa.penetration": {
+    "sounds": [{ "name": "sector0:crew/usa/penetration", "attenuation_distance": 8 }]
+  },
+  "crew.usa.ricochet": {
+    "sounds": [{ "name": "sector0:crew/usa/ricochet", "attenuation_distance": 8 }]
+  },
+  "crew.usa.non_pen": {
+    "sounds": [{ "name": "sector0:crew/usa/non_pen", "attenuation_distance": 8 }]
+  },
+  "crew.usa.target_destroyed": {
+    "sounds": [{ "name": "sector0:crew/usa/target_destroyed", "attenuation_distance": 8 }]
+  },
+  "crew.usa.loaded": {
+    "sounds": [{ "name": "sector0:crew/usa/loaded", "attenuation_distance": 8 }]
+  },
+  "crew.usa.track_broken": {
+    "sounds": [{ "name": "sector0:crew/usa/track_broken", "attenuation_distance": 8 }]
+  },
+  "crew.usa.fire_alert": {
+    "sounds": [{ "name": "sector0:crew/usa/fire_alert", "attenuation_distance": 8 }]
+  },
+  "crew.usa.barrel_damaged": {
+    "sounds": [{ "name": "sector0:crew/usa/barrel_damaged", "attenuation_distance": 8 }]
+  },
+  "crew.usa.range_measured": {
+    "sounds": [{ "name": "sector0:crew/usa/range_measured", "attenuation_distance": 8 }]
+  },
+  "crew.usa.repair_started": {
+    "sounds": [{ "name": "sector0:crew/usa/repair_started", "attenuation_distance": 8 }]
+  },
+  "crew.usa.repair_done": {
+    "sounds": [{ "name": "sector0:crew/usa/repair_done", "attenuation_distance": 8 }]
   }
 }
