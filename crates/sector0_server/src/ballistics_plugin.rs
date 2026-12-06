@@ -437,7 +437,7 @@ pub fn step_projectiles(
         };
 
         // Earliest unseated player hit.
-        let mut best_player: Option<(Entity, f64)> = None;
+        let mut best_player: Option<(Entity, f64, glam::DVec3)> = None;
         for (p_entity, _, tf, med) in &unseated_players {
             if med.0.life_state == LifeState::Dead {
                 continue;
@@ -454,9 +454,13 @@ pub fn step_projectiles(
                 tf.translation,
                 h,
                 0.38,
-            ) && best_player.as_ref().is_none_or(|(_, pt)| t < *pt)
+            ) && best_player.as_ref().is_none_or(|(_, pt, _)| t < *pt)
             {
-                best_player = Some((p_entity, t));
+                best_player = Some((
+                    p_entity,
+                    t,
+                    glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
+                ));
             }
         }
 
@@ -484,7 +488,7 @@ pub fn step_projectiles(
         }
 
         let tw = best_voxel.as_ref().map_or(f64::INFINITY, |h| h.dist);
-        let tp = best_player.as_ref().map_or(f64::INFINITY, |(_, t)| *t);
+        let tp = best_player.as_ref().map_or(f64::INFINITY, |(_, t, _)| *t);
         let tn = best_npc.as_ref().map_or(f64::INFINITY, |(_, t)| *t);
 
         if proj.is_fragment {
@@ -549,7 +553,7 @@ pub fn step_projectiles(
                         proj.state.alive = false;
                     }
                 } else if tp <= tw && tp.is_finite() {
-                    if let Some((p_entity, _)) = best_player {
+                    if let Some((p_entity, _, _)) = best_player {
                         let mut rng = proj.seed ^ 0x9E37_79B9_7F4A_7C15;
                         let zone = match splitmix64(&mut rng) % 100 {
                             0..=29 => BodyZone::Thorax,
@@ -825,18 +829,32 @@ pub fn step_projectiles(
                 proj.state.alive = false;
             }
         } else if tp <= tw && tp.is_finite() {
-            if let Some((p_entity, t_hit)) = best_player {
+            if let Some((p_entity, t_hit, p_foot)) = best_player {
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
+                let rel_y = (hit_pos.y - p_foot.y) as f32;
+                let hit_zone = if rel_y >= 1.42 {
+                    BodyZone::Head
+                } else if rel_y >= 0.98 {
+                    BodyZone::Thorax
+                } else if rel_y >= 0.72 {
+                    BodyZone::Stomach
+                } else if hit_pos.x >= p_foot.x {
+                    BodyZone::LeftLeg
+                } else {
+                    BodyZone::RightLeg
+                };
+                // Players must NEVER die or get downed from 1 single MG bullet (even Head = 35 HP
+                // or a simultaneous Coax 7.62 + CROWS 12.7 tap on Thorax = 85 HP); 20mm+ cannons stay lethal.
                 let base_dmg = if proj.shell.caliber_mm >= 20.0 {
                     250.0
                 } else if proj.shell.caliber_mm >= 12.0 {
-                    65.0
+                    26.0
                 } else {
-                    40.0
+                    16.0
                 };
                 med_damage.write(PlayerMedicalDamageEvent {
                     player: p_entity,
-                    zone: BodyZone::Thorax,
+                    zone: hit_zone,
                     damage: base_dmg,
                     is_explosive: proj.shell.explosive_mass_kg > 0.1,
                     impulse: (seg_dir.as_vec3() * 3.5 + glam::Vec3::Y * 1.5).to_array(),

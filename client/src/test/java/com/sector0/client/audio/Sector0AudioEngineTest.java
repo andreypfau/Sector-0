@@ -15,9 +15,9 @@ final class Sector0AudioEngineTest {
 
 	@Test
 	void turbineLoopsCrossfadeFromIdleToHighAcross750To3000Rpm() {
-		VehicleLoopMix idle = Sector0AudioEngine.computeLoopMix(750.0f, 0.0f, 0.0f, 0.0f, false, false, false);
-		VehicleLoopMix mid = Sector0AudioEngine.computeLoopMix(1875.0f, 6.0f, 0.0f, 0.0f, false, false, false);
-		VehicleLoopMix high = Sector0AudioEngine.computeLoopMix(3000.0f, 16.0f, 0.0f, 0.0f, false, false, false);
+		VehicleLoopMix idle = Sector0AudioEngine.computeLoopMix(750.0f, 0.0f, 0.0f, 0.0f, false, false, false, false);
+		VehicleLoopMix mid = Sector0AudioEngine.computeLoopMix(1875.0f, 6.0f, 0.0f, 0.0f, false, false, false, false);
+		VehicleLoopMix high = Sector0AudioEngine.computeLoopMix(3000.0f, 16.0f, 0.0f, 0.0f, false, false, false, false);
 
 		assertTrue(idle.idleVol() > 0.75f, "expected strong idle rumble at 750 RPM");
 		assertEquals(0.0f, idle.highVol(), 1e-5f, "high turbine whine should be silent at 750 RPM");
@@ -30,34 +30,39 @@ final class Sector0AudioEngineTest {
 
 	@Test
 	void tracksAndTurretTraverseScaleAboveActivationThresholds() {
-		VehicleLoopMix parked = Sector0AudioEngine.computeLoopMix(800.0f, 0.0f, 0.0f, 0.02f, false, false, false);
+		VehicleLoopMix parked = Sector0AudioEngine.computeLoopMix(800.0f, 0.0f, 0.0f, 0.02f, false, false, false, false);
 		assertEquals(0.0f, parked.tracksVol(), 1e-5f);
 		assertEquals(0.0f, parked.traverseVol(), 1e-5f, "micro-jitter below threshold must stay silent");
 
-		VehicleLoopMix moving = Sector0AudioEngine.computeLoopMix(2200.0f, 12.0f, 0.05f, 0.55f, false, false, false);
+		VehicleLoopMix moving = Sector0AudioEngine.computeLoopMix(2200.0f, 12.0f, 0.05f, 0.55f, false, false, false, false);
 		assertTrue(moving.tracksVol() > 0.70f, "moving tank must have loud track clatter");
 		assertTrue(moving.tracksPitch() > parked.tracksPitch());
-		assertTrue(moving.traverseVol() > 0.30f, "active turret slew must drive traverse loop");
+		assertTrue(moving.traverseVol() > 0.15f, "active turret slew must drive traverse loop");
 
-		VehicleLoopMix slipping = Sector0AudioEngine.computeLoopMix(1800.0f, 0.2f, 0.65f, 0.0f, false, false, false);
+		VehicleLoopMix slipping = Sector0AudioEngine.computeLoopMix(1800.0f, 0.2f, 0.65f, 0.0f, false, false, false, false);
 		assertTrue(slipping.tracksVol() > 0.45f, "neutral steer track slip must drive track clatter");
 	}
 
 	@Test
 	void interiorMufflingAttenuatesExteriorLoopsAndKnockoutKeepsBlowoutFireAlive() {
-		VehicleLoopMix ext = Sector0AudioEngine.computeLoopMix(2000.0f, 10.0f, 0.1f, 0.4f, false, false, false);
-		VehicleLoopMix interior = Sector0AudioEngine.computeLoopMix(2000.0f, 10.0f, 0.1f, 0.4f, false, true, false);
+		VehicleLoopMix ext = Sector0AudioEngine.computeLoopMix(2000.0f, 10.0f, 0.1f, 0.4f, false, false, false, false);
+		VehicleLoopMix interior = Sector0AudioEngine.computeLoopMix(2000.0f, 10.0f, 0.1f, 0.4f, false, false, true, false);
 
 		assertTrue(interior.idleVol() < ext.idleVol(), "interior must attenuate idle loop");
 		assertTrue(interior.highVol() < ext.highVol(), "interior must attenuate high turbine loop");
 		assertTrue(interior.tracksVol() < ext.tracksVol(), "interior must attenuate tracks loop");
 
-		VehicleLoopMix knockedOutBurn = Sector0AudioEngine.computeLoopMix(2500.0f, 5.0f, 0.3f, 0.5f, true, false, true);
+		VehicleLoopMix knockedOutBurn = Sector0AudioEngine.computeLoopMix(2500.0f, 5.0f, 0.3f, 0.5f, false, true, false, true);
 		assertEquals(0.0f, knockedOutBurn.idleVol(), 1e-5f);
 		assertEquals(0.0f, knockedOutBurn.highVol(), 1e-5f);
 		assertEquals(0.0f, knockedOutBurn.tracksVol(), 1e-5f);
 		assertEquals(0.0f, knockedOutBurn.traverseVol(), 1e-5f);
-		assertTrue(knockedOutBurn.blowoutVol() >= 0.9f, "blowout fire must continue roaring on knocked-out wreck");
+		assertEquals(0.0f, knockedOutBurn.blowoutVol(), 1e-5f, "destroyed burning wreck without blowout must not blast blowout roar");
+		assertTrue(knockedOutBurn.wreckFireVol() >= 0.65f, "wreck fire loop must crackle on knocked-out burning tank");
+
+		VehicleLoopMix activeBlowout = Sector0AudioEngine.computeLoopMix(1200.0f, 0.0f, 0.0f, 0.0f, true, false, false, false);
+		assertTrue(activeBlowout.blowoutVol() >= 0.80f, "blowout venting must play blowout roar");
+		assertEquals(0.0f, activeBlowout.wreckFireVol(), 1e-5f);
 	}
 
 	@Test
@@ -96,6 +101,7 @@ final class Sector0AudioEngineTest {
 			Sector0AudioEngine.IMPACT_NONPEN,
 			Sector0AudioEngine.SMOKE_LAUNCH,
 			Sector0AudioEngine.BLOWOUT_FIRE,
+			Sector0AudioEngine.WRECK_FIRE,
 			Sector0AudioEngine.HATCH_CLANK,
 			Sector0AudioEngine.LRF_PING
 		};
@@ -142,7 +148,7 @@ final class Sector0AudioEngineTest {
 		float steadyVol = env.volume();
 		float steadyPitch = env.pitch();
 		assertTrue(env.engaged());
-		assertTrue(steadyVol > 0.30f && steadyVol < 0.65f, "expected steady interior servo volume, got " + steadyVol);
+		assertTrue(steadyVol > 0.20f && steadyVol < 0.50f, "expected smooth subtle interior servo volume, got " + steadyVol);
 		assertTrue(firstActiveVol < steadyVol * 0.45f,
 			"attack ramp must start softly instead of jumping straight to steady volume: first=" + firstActiveVol + " steady=" + steadyVol);
 

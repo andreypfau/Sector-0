@@ -73,6 +73,7 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent IMPACT_NONPEN = soundEvent("abrams.impact_nonpen");
 	public static final SoundEvent SMOKE_LAUNCH = soundEvent("abrams.smoke_launch");
 	public static final SoundEvent BLOWOUT_FIRE = soundEvent("abrams.blowout_fire");
+	public static final SoundEvent WRECK_FIRE = soundEvent("abrams.wreck_fire");
 	public static final SoundEvent HATCH_CLANK = soundEvent("abrams.hatch_clank");
 	public static final SoundEvent LRF_PING = soundEvent("abrams.lrf_ping");
 
@@ -85,7 +86,8 @@ public final class Sector0AudioEngine {
 		float tracksPitch,
 		float traverseVol,
 		float traversePitch,
-		float blowoutVol
+		float blowoutVol,
+		float wreckFireVol
 	) {
 	}
 
@@ -104,6 +106,7 @@ public final class Sector0AudioEngine {
 		VehicleLoopSound tracksRoll;
 		VehicleLoopSound turretTraverse;
 		VehicleLoopSound blowoutFire;
+		VehicleLoopSound wreckFire;
 		TraverseEnvelopeState traverseEnv = TraverseEnvelopeState.SILENT;
 		float lastTurretYawRad;
 		float lastTurretPitchRad;
@@ -115,11 +118,13 @@ public final class Sector0AudioEngine {
 			stopOne(tracksRoll, soundManager);
 			stopOne(turretTraverse, soundManager);
 			stopOne(blowoutFire, soundManager);
+			stopOne(wreckFire, soundManager);
 			turbineIdle = null;
 			turbineHigh = null;
 			tracksRoll = null;
 			turretTraverse = null;
 			blowoutFire = null;
+			wreckFire = null;
 			traverseEnv = TraverseEnvelopeState.SILENT;
 		}
 	}
@@ -147,7 +152,8 @@ public final class Sector0AudioEngine {
 		float speedMps,
 		float trackSlip,
 		float turretAngularSpeedRadPerSec,
-		boolean isBlowoutOrFire,
+		boolean isBlowoutVenting,
+		boolean isFireActive,
 		boolean isInsideVehicle,
 		boolean isKnockedOut
 	) {
@@ -156,9 +162,10 @@ public final class Sector0AudioEngine {
 		float safeSlip = Math.abs(finiteOrZero(trackSlip));
 		float safeTurretAng = Math.abs(finiteOrZero(turretAngularSpeedRadPerSec));
 
-		float blowoutVol = isBlowoutOrFire ? (isInsideVehicle ? 0.65f : 1.0f) : 0.0f;
+		float blowoutVol = isBlowoutVenting ? (isInsideVehicle ? 0.55f : 0.85f) : 0.0f;
+		float wreckFireVol = isFireActive ? (isInsideVehicle ? 0.48f : 0.74f) : 0.0f;
 		if (isKnockedOut) {
-			return new VehicleLoopMix(0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, blowoutVol);
+			return new VehicleLoopMix(0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, blowoutVol, wreckFireVol);
 		}
 
 		float interiorGain = isInsideVehicle ? 0.55f : 1.0f;
@@ -187,9 +194,9 @@ public final class Sector0AudioEngine {
 			traversePitch = 0.90f;
 		} else {
 			float travNorm = Math.clamp((safeTurretAng - TURRET_TRAVERSE_THRESHOLD_RAD_S) / 0.65f, 0.0f, 1.0f);
-			float travGain = isInsideVehicle ? 0.78f : 0.62f;
-			traverseVol = (0.16f + 0.52f * travNorm) * travGain;
-			traversePitch = 0.88f + 0.34f * travNorm;
+			float travGain = isInsideVehicle ? 0.46f : 0.34f;
+			traverseVol = (0.12f + 0.56f * travNorm) * travGain;
+			traversePitch = 0.86f + 0.22f * travNorm;
 		}
 
 		return new VehicleLoopMix(
@@ -197,7 +204,7 @@ public final class Sector0AudioEngine {
 			highVol, highPitch,
 			tracksVol, tracksPitch,
 			traverseVol, traversePitch,
-			blowoutVol
+			blowoutVol, wreckFireVol
 		);
 	}
 
@@ -235,11 +242,11 @@ public final class Sector0AudioEngine {
 				0.0f,
 				1.0f
 			);
-			float travGain = isInsideVehicle ? 0.56f : 0.44f;
+			float travGain = isInsideVehicle ? 0.42f : 0.30f;
 			// Smooth curve starting at 0.0 (no sudden step jump when gently traversing).
-			float curved = (float) Math.pow(travNorm, 0.72);
+			float curved = (float) Math.pow(travNorm, 0.76);
 			targetVol = curved * travGain;
-			targetPitch = 0.84f + 0.30f * travNorm;
+			targetPitch = 0.86f + 0.22f * travNorm;
 		} else {
 			targetVol = 0.0f;
 			targetPitch = TRAVERSE_PITCH_COAST_MIN;
@@ -346,10 +353,11 @@ public final class Sector0AudioEngine {
 			float[] vel = curr.vel();
 			float speedMps = (float) Math.hypot(vel[0], vel[2]);
 			float slip = Math.max(Math.abs(curr.leftSlip()), Math.abs(curr.rightSlip()));
-			boolean blowoutOrFire = (curr.flags() & (Sector0Flags.FLAG_BLOWOUT_VENTING | Sector0Flags.FLAG_FIRE_ACTIVE)) != 0;
+			boolean blowoutVenting = (curr.flags() & Sector0Flags.FLAG_BLOWOUT_VENTING) != 0;
+			boolean fireActive = (curr.flags() & Sector0Flags.FLAG_FIRE_ACTIVE) != 0;
 			boolean isInside = vid == localVehicleId;
 			VehicleLoopMix mix = computeLoopMix(
-				curr.engineRpm(), speedMps, slip, turretAngSpeed, blowoutOrFire, isInside, entity.isKnockedOut()
+				curr.engineRpm(), speedMps, slip, turretAngSpeed, blowoutVenting, fireActive, isInside, entity.isKnockedOut()
 			);
 
 			loops.traverseEnv = stepTraverseEnvelope(
@@ -369,6 +377,7 @@ public final class Sector0AudioEngine {
 				sx, sy + 0.6, sz, loops.traverseEnv.volume(), loops.traverseEnv.pitch()
 			);
 			loops.blowoutFire = syncLoop(soundManager, loops.blowoutFire, BLOWOUT_FIRE, sx, sy + 1.4, sz, mix.blowoutVol(), 1.0f);
+			loops.wreckFire = syncLoop(soundManager, loops.wreckFire, WRECK_FIRE, sx, sy + 1.1, sz, mix.wreckFireVol(), 1.0f);
 		}
 
 		Iterator<Map.Entry<Integer, VehicleLoops>> it = loopsByVehicle.entrySet().iterator();

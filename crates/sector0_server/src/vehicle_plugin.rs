@@ -63,6 +63,10 @@ const FIXED_TICK_DT_S: f32 = 0.05;
 const MAIN_CANNON_RECOIL_KN_S: f32 = 30.0;
 const PLAYER_EYE_HEIGHT_M: f64 = 1.62;
 const PLAYER_HALF_WIDTH_M: f32 = 0.30;
+pub(crate) const BARREL_COLLISION_RADIUS_M: f32 = 0.16;
+pub(crate) const BARREL_ENTITY_HALF_Y_M: f32 = 0.36;
+const BARREL_BLOCK_PROBE_RADIUS_M: f32 = 0.14;
+const BARREL_PLAYER_KNOCK_MIN_SPEED_MPS: f32 = 2.2;
 const PLAYER_BLUNT_MIN_SPEED_MPS: f32 = 2.5;
 const PLAYER_IMPACT_COOLDOWN_TICKS: u32 = 10;
 
@@ -221,6 +225,7 @@ pub struct Vehicle {
     pub gunner_control: Option<PlayerControlSnapshot>,
     pub rcws_control: Option<PlayerControlSnapshot>,
     pub detached_turret: Option<DetachedTurretState>,
+    pub turret_yaw_rate_rad_s: f32,
     pub tick_counter: u32,
 }
 
@@ -273,6 +278,7 @@ impl Vehicle {
             gunner_control: None,
             rcws_control: None,
             detached_turret: None,
+            turret_yaw_rate_rad_s: 0.0,
             tick_counter: 0,
         }
     }
@@ -615,6 +621,282 @@ fn bone_pivot_world(
     let pt = mat.transform_point3(glam::Vec3::from_array(bone.pivot));
     pt.is_finite()
         .then(|| glam::DVec3::new(f64::from(pt.x), f64::from(pt.y), f64::from(pt.z)))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BarrelSweepSegment {
+    pub start: glam::DVec3,
+    pub end: glam::DVec3,
+    pub turret_pivot: glam::DVec3,
+    pub turret_yaw_rate_rad_s: f32,
+}
+
+fn wrap_angle_pi(mut angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    while angle > std::f32::consts::PI {
+        angle -= std::f32::consts::TAU;
+    }
+    while angle < -std::f32::consts::PI {
+        angle += std::f32::consts::TAU;
+    }
+    angle
+}
+
+pub(crate) fn closest_point_on_segment_xz(
+    a: glam::DVec3,
+    b: glam::DVec3,
+    p: glam::DVec3,
+) -> (glam::DVec3, f64) {
+    let ab_x = b.x - a.x;
+    let ab_z = b.z - a.z;
+    let denom = ab_x * ab_x + ab_z * ab_z;
+    let t = if denom > 1e-8 {
+        (((p.x - a.x) * ab_x + (p.z - a.z) * ab_z) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (a.lerp(b, t), t)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn main_barrel_world_segment_at(
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    chassis_pos: glam::DVec3,
+    chassis_rot: glam::Quat,
+    turret_yaw_rad: f32,
+    turret_pitch_rad: f32,
+    rcws_yaw_rad: f32,
+    rcws_pitch_rad: f32,
+) -> Option<(glam::DVec3, glam::DVec3, glam::DVec3)> {
+    let cannon = spec
+        .weapons
+        .iter()
+        .find(|w| w.role == WeaponRole::MainCannon)?;
+    let bones = BoneWorldTransforms::from_vehicle_pose(
+        geo,
+        spec,
+        chassis_pos,
+        chassis_rot,
+        turret_yaw_rad,
+        turret_pitch_rad,
+        rcws_yaw_rad,
+        rcws_pitch_rad,
+    );
+    let mat = bones.get(&cannon.parent_bone)?;
+    let muzzle = cannon.muzzle_pos;
+    // Match client VehicleCollisionHelper.buildMainBarrelObb (`min(-28.0, muzzle[2] + 60.0)`).
+    let start_z = (-28.0_f32).min(muzzle[2] + 60.0);
+    let p_start = mat.transform_point3(glam::Vec3::new(muzzle[0], muzzle[1], start_z));
+    let p_end = mat.transform_point3(glam::Vec3::from_array(muzzle));
+    if !p_start.is_finite() || !p_end.is_finite() {
+        return None;
+    }
+    let turret_pivot = bone_pivot_world(geo, &bones, &spec.turret.yaw_bone).unwrap_or(chassis_pos);
+    Some((p_start.as_dvec3(), p_end.as_dvec3(), turret_pivot))
+}
+
+pub(crate) fn vehicle_barrel_sweep_segment(
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    v: &Vehicle,
+) -> Option<BarrelSweepSegment> {
+    if v.damage.turret_detached {
+        return None;
+    }
+    let (start, end, turret_pivot) = main_barrel_world_segment_at(
+        geo,
+        spec,
+        v.chassis.pos,
+        v.chassis.rotation(),
+        v.turret.yaw_rad,
+        v.turret.pitch_rad,
+        v.turret.rcws_yaw_rad,
+        v.turret.rcws_pitch_rad,
+    )?;
+    Some(BarrelSweepSegment {
+        start,
+        end,
+        turret_pivot,
+        turret_yaw_rate_rad_s: v.turret_yaw_rate_rad_s,
+    })
+}
+
+fn count_barrel_block_hits(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: &HashSet<[i32; 3]>,
+    start: glam::DVec3,
+    end: glam::DVec3,
+) -> u32 {
+    let seg = end - start;
+    let len = seg.length();
+    if !len.is_finite() || len < 0.1 {
+        return 0;
+    }
+    let dir = (seg / len).as_vec3();
+    let ref_up = if dir.y.abs() < 0.95 {
+        glam::Vec3::Y
+    } else {
+        glam::Vec3::X
+    };
+    let side = dir.cross(ref_up).normalize_or_zero();
+    let perp_up = side.cross(dir).normalize_or_zero();
+    let r = f64::from(BARREL_BLOCK_PROBE_RADIUS_M);
+    let offsets = [
+        glam::DVec3::ZERO,
+        side.as_dvec3() * r,
+        -side.as_dvec3() * r,
+        perp_up.as_dvec3() * r,
+        -perp_up.as_dvec3() * r,
+    ];
+
+    let steps = ((len / 0.22).ceil() as usize).clamp(8, 28);
+    let mut hits = 0_u32;
+    for i in 1..=steps {
+        // Skip t=0 (mantlet face) so the turret cheek never snags against overhead foliage/roof edges.
+        let t = 0.08 + 0.92 * (i as f64 / steps as f64);
+        let c = start.lerp(end, t);
+        for off in &offsets {
+            let p = c + *off;
+            let bx = p.x.floor() as i32;
+            let by = p.y.floor() as i32;
+            let bz = p.z.floor() as i32;
+            if is_block_solid(view, blocks, Some(tick_broken), bx, by, bz) {
+                hits += 1;
+            }
+        }
+    }
+    hits
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_barrel_block_collision(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: &HashSet<[i32; 3]>,
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    v: &mut Vehicle,
+    old_yaw: f32,
+    old_pitch: f32,
+    can_deflect: bool,
+) {
+    if v.damage.turret_detached {
+        return;
+    }
+    let chassis_pos = v.chassis.pos;
+    let chassis_rot = v.chassis.rotation();
+    let rcws_yaw = v.turret.rcws_yaw_rad;
+    let rcws_pitch = v.turret.rcws_pitch_rad;
+
+    let hits_at = |yaw: f32, pitch: f32| -> u32 {
+        let Some((s, e, _)) = main_barrel_world_segment_at(
+            geo,
+            spec,
+            chassis_pos,
+            chassis_rot,
+            yaw,
+            pitch,
+            rcws_yaw,
+            rcws_pitch,
+        ) else {
+            return 0;
+        };
+        count_barrel_block_hits(view, blocks, tick_broken, s, e)
+    };
+
+    let cand_yaw = v.turret.yaw_rad;
+    let cand_pitch = v.turret.pitch_rad;
+    if hits_at(cand_yaw, cand_pitch) == 0 {
+        return;
+    }
+
+    let old_hits = hits_at(old_yaw, old_pitch);
+
+    // 1) Resolve horizontal yaw independently so vertical elevation can still clear a low wall.
+    let yaw_hits = hits_at(cand_yaw, old_pitch);
+    let mut resolved_yaw = if yaw_hits == 0 || (old_hits > 0 && yaw_hits < old_hits) {
+        cand_yaw
+    } else if old_hits == 0 {
+        let delta_yaw = wrap_angle_pi(cand_yaw - old_yaw);
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..6 {
+            let mid = 0.5 * (lo + hi);
+            let test_yaw = wrap_angle_pi(old_yaw + delta_yaw * mid);
+            if hits_at(test_yaw, old_pitch) == 0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        wrap_angle_pi(old_yaw + delta_yaw * lo)
+    } else {
+        old_yaw
+    };
+
+    // 2) Resolve gun elevation/depression independently at `resolved_yaw`.
+    let base_pitch_hits = hits_at(resolved_yaw, old_pitch);
+    let pitch_hits = hits_at(resolved_yaw, cand_pitch);
+    let mut resolved_pitch =
+        if pitch_hits == 0 || (base_pitch_hits > 0 && pitch_hits < base_pitch_hits) {
+            cand_pitch
+        } else if base_pitch_hits == 0 {
+            let delta_pitch = cand_pitch - old_pitch;
+            let mut lo = 0.0_f32;
+            let mut hi = 1.0_f32;
+            for _ in 0..6 {
+                let mid = 0.5 * (lo + hi);
+                if hits_at(resolved_yaw, old_pitch + delta_pitch * mid) == 0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            old_pitch + delta_pitch * lo
+        } else {
+            old_pitch
+        };
+
+    // 3) Passive wall deflection if chassis movement wedged the barrel into a solid block.
+    let mut best_hits = hits_at(resolved_yaw, resolved_pitch);
+    if best_hits > 0 && can_deflect {
+        let min_p = spec.turret.min_pitch_deg.to_radians();
+        let max_p = spec.turret.max_pitch_deg.to_radians();
+        let nudges: [(f32, f32); 10] = [
+            (0.05, 0.0),
+            (-0.05, 0.0),
+            (0.0, 0.05),
+            (0.10, 0.0),
+            (-0.10, 0.0),
+            (0.0, 0.10),
+            (0.16, 0.0),
+            (-0.16, 0.0),
+            (0.08, 0.06),
+            (-0.08, 0.06),
+        ];
+        let mut best_pose = (resolved_yaw, resolved_pitch);
+        for (dy, dp) in nudges {
+            let ty = wrap_angle_pi(resolved_yaw + dy);
+            let tp = (resolved_pitch + dp).clamp(min_p, max_p);
+            let h = hits_at(ty, tp);
+            if h < best_hits {
+                best_hits = h;
+                best_pose = (ty, tp);
+                if h == 0 {
+                    break;
+                }
+            }
+        }
+        resolved_yaw = best_pose.0;
+        resolved_pitch = best_pose.1;
+    }
+
+    v.turret.yaw_rad = resolved_yaw;
+    v.turret.pitch_rad = resolved_pitch;
 }
 
 fn seat_world_pos(geo: &GeoModel, spec: &VehicleSpec, v: &Vehicle, seat_id: &str) -> Option<DVec3> {
@@ -1565,6 +1847,7 @@ struct VehicleCollisionSnapshot {
     turret_yaw_rad: f32,
     turret_detached: bool,
     turret_envelope: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>,
+    barrel: Option<BarrelSweepSegment>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1759,6 +2042,8 @@ pub fn step_vehicles(
                 yaw_p + (up * delta_h).as_dvec3()
             })
             .unwrap_or(chassis_pos);
+        let old_turret_yaw = v.turret.yaw_rad;
+        let old_turret_pitch = v.turret.pitch_rad;
         step_turret(
             &mut v.turret,
             chassis_rot,
@@ -1769,6 +2054,23 @@ pub fn step_vehicles(
             stabilizer_on,
             firepower.turret_traverse_mult,
         );
+        let can_deflect = !v.damage.knocked_out && firepower.turret_traverse_mult > 0.0;
+        resolve_barrel_block_collision(
+            &view,
+            blocks,
+            &tick_broken.0,
+            geo,
+            spec,
+            &mut v,
+            old_turret_yaw,
+            old_turret_pitch,
+            can_deflect,
+        );
+        v.turret_yaw_rate_rad_s = if v.damage.turret_detached {
+            0.0
+        } else {
+            wrap_angle_pi(v.turret.yaw_rad - old_turret_yaw) / dt
+        };
         let rcws_bones = compute_vehicle_bones(geo, spec, &v);
         let rcws_pivot = spec
             .turret
@@ -2016,9 +2318,9 @@ pub fn step_vehicles(
         .iter()
         .filter_map(|(_, v)| {
             let spec = catalog.get(&v.spec_id)?;
-            let turret_envelope = catalog
-                .geo(&v.spec_id)
-                .and_then(|geo| compute_turret_envelope_local(spec, geo));
+            let geo = catalog.geo(&v.spec_id);
+            let turret_envelope = geo.and_then(|g| compute_turret_envelope_local(spec, g));
+            let barrel = geo.and_then(|g| vehicle_barrel_sweep_segment(g, spec, v));
             Some(VehicleCollisionSnapshot {
                 pos: v.chassis.pos,
                 rot: v.chassis.rotation(),
@@ -2028,6 +2330,7 @@ pub fn step_vehicles(
                 turret_yaw_rad: v.turret.yaw_rad,
                 turret_detached: v.damage.turret_detached,
                 turret_envelope,
+                barrel,
             })
         })
         .collect();
@@ -2043,6 +2346,79 @@ pub fn step_vehicles(
         };
 
         for snap in &vehicle_snapshots {
+            // 3a) Physical cannon barrel collision runs BEFORE hull-OBB early-out because the main
+            // barrel protrudes ~2.2 m beyond the hull bounding box.
+            if let Some(barrel) = snap.barrel {
+                let p_cur = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+                let (q, _) = closest_point_on_segment_xz(barrel.start, barrel.end, p_cur);
+                let half_y = if player_h >= 1.5 {
+                    f64::from(BARREL_ENTITY_HALF_Y_M)
+                } else {
+                    f64::from(BARREL_COLLISION_RADIUS_M)
+                };
+                if q.y + half_y >= p_cur.y && q.y - half_y <= p_cur.y + f64::from(player_h) {
+                    let dx = p_cur.x - q.x;
+                    let dz = p_cur.z - q.z;
+                    let dist = dx.hypot(dz);
+                    let contact_r = f64::from(BARREL_COLLISION_RADIUS_M + PLAYER_HALF_WIDTH_M);
+                    if dist < contact_r {
+                        let r_chassis = (q - snap.pos).as_vec3();
+                        let r_turret = (q - barrel.turret_pivot).as_vec3();
+                        let turret_up = snap.rot * glam::Vec3::Y;
+                        let v_barrel = snap.vel
+                            + snap.angular_vel.cross(r_chassis)
+                            + (turret_up * barrel.turret_yaw_rate_rad_s).cross(r_turret);
+                        let v_horiz = glam::Vec3::new(v_barrel.x, 0.0, v_barrel.z);
+                        let sweep_speed = v_horiz.length();
+
+                        let push_n = if dist > 1e-4 {
+                            glam::Vec3::new((dx / dist) as f32, 0.0, (dz / dist) as f32)
+                        } else if sweep_speed > 0.05 {
+                            v_horiz / sweep_speed
+                        } else {
+                            let b_dir = (barrel.end - barrel.start).as_vec3();
+                            glam::Vec3::new(-b_dir.z, 0.0, b_dir.x).normalize_or(glam::Vec3::X)
+                        };
+                        let sweep_dir = if sweep_speed > 0.25 {
+                            let v_dir = v_horiz / sweep_speed;
+                            (v_dir * 0.72 + push_n * 0.28).normalize_or(push_n)
+                        } else {
+                            push_n
+                        };
+                        let push_out = (contact_r - dist + 0.04)
+                            + f64::from((sweep_speed * dt * 1.35).min(0.42));
+                        let pushed = glam::DVec3::new(
+                            p_cur.x + f64::from(sweep_dir.x) * push_out,
+                            p_cur.y,
+                            p_cur.z + f64::from(sweep_dir.z) * push_out,
+                        );
+                        if is_two_block_dismount_clear(&view, blocks, &tick_broken.0, pushed) {
+                            tf.set_if_neq(
+                                tf.with_translation(DVec3::new(pushed.x, pushed.y, pushed.z)),
+                            );
+                        }
+                        if sweep_speed >= BARREL_PLAYER_KNOCK_MIN_SPEED_MPS {
+                            let ready_tick = impact_cooldowns.get(&p_entity).copied().unwrap_or(0);
+                            if *tick_seq >= ready_tick {
+                                impact_cooldowns.insert(
+                                    p_entity,
+                                    tick_seq.wrapping_add(PLAYER_IMPACT_COOLDOWN_TICKS),
+                                );
+                                med_damage.write(PlayerMedicalDamageEvent {
+                                    player: p_entity,
+                                    zone: BodyZone::Thorax,
+                                    damage: (sweep_speed * 4.5).clamp(8.0, 20.0),
+                                    is_explosive: false,
+                                    impulse: (sweep_dir * sweep_speed.clamp(2.5, 6.0)
+                                        + glam::Vec3::Y * 1.2)
+                                        .to_array(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             let hull_base_top = snap.half.y * 2.0 + 0.15;
             let p_world = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
             let inv_rot = snap.rot.inverse();

@@ -41,6 +41,9 @@
   "abrams.blowout_fire": {
     "sounds": [{ "name": "sector0:abrams/blowout_fire", "attenuation_distance": 48 }]
   },
+  "abrams.wreck_fire": {
+    "sounds": [{ "name": "sector0:abrams/wreck_fire", "attenuation_distance": 44 }]
+  },
   "abrams.hatch_clank": {
     "sounds": [{ "name": "sector0:abrams/hatch_clank", "attenuation_distance": 16 }]
   },

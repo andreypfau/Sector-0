@@ -21,7 +21,9 @@ use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid};
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::vehicle_plugin::{
-    McrsWorldVoxelQuery, NextIds, Vehicle, VehicleCatalog, vehicle_hull_half_extents_m,
+    BARREL_COLLISION_RADIUS_M, BARREL_ENTITY_HALF_Y_M, BarrelSweepSegment, McrsWorldVoxelQuery,
+    NextIds, Vehicle, VehicleCatalog, closest_point_on_segment_xz, vehicle_barrel_sweep_segment,
+    vehicle_hull_half_extents_m,
 };
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -482,7 +484,7 @@ pub fn apply_projectile_hit_to_npc(
         return;
     }
 
-    let base_dmg = if shell.caliber_mm >= 12.0 { 65.0 } else { 40.0 };
+    let base_dmg = if shell.caliber_mm >= 12.0 { 52.0 } else { 34.0 };
     let zone_mult = match zone {
         BodyZone::Head => 2.0,
         BodyZone::Thorax => 1.0,
@@ -741,10 +743,15 @@ struct VehicleFootprint {
     half_z: f32,
     left_track: TrackBand,
     right_track: TrackBand,
+    barrel: Option<BarrelSweepSegment>,
 }
 
 impl VehicleFootprint {
-    fn from_vehicle(v: &Vehicle, spec: &VehicleSpec) -> Self {
+    fn from_vehicle(
+        v: &Vehicle,
+        spec: &VehicleSpec,
+        geo: Option<&sector0_data::geo::GeoModel>,
+    ) -> Self {
         let half = vehicle_hull_half_extents_m(spec);
         let rot = v.chassis.rotation();
         let vel = v.chassis.vel.as_vec3();
@@ -760,6 +767,7 @@ impl VehicleFootprint {
             half_z: half.z,
             left_track: TrackBand::from_side(&spec.tracks_left, u_per_m),
             right_track: TrackBand::from_side(&spec.tracks_right, u_per_m),
+            barrel: geo.and_then(|g| vehicle_barrel_sweep_segment(g, spec, v)),
         }
     }
 
@@ -921,7 +929,11 @@ pub fn step_ragdoll_npcs(
         .iter()
         .filter_map(|v| {
             let spec = catalog.get(&v.spec_id)?;
-            Some(VehicleFootprint::from_vehicle(v, spec))
+            Some(VehicleFootprint::from_vehicle(
+                v,
+                spec,
+                catalog.geo(&v.spec_id),
+            ))
         })
         .collect();
 
@@ -936,6 +948,101 @@ pub fn step_ragdoll_npcs(
 
                 let mut active_push = false;
                 for fp in &footprints {
+                    // Physical cannon barrel contact runs BEFORE hull-OBB check so the protruding
+                    // gun tube shoves and knocks down standing/leaning NPCs on turret swing!
+                    if let Some(barrel) = fp.barrel {
+                        let (q, _) = closest_point_on_segment_xz(barrel.start, barrel.end, npc.pos);
+                        let half_y = f64::from(BARREL_ENTITY_HALF_Y_M);
+                        if q.y + half_y >= npc.pos.y + 0.05
+                            && q.y - half_y <= npc.pos.y + NPC_STANDING_HEIGHT_M
+                        {
+                            let dx = npc.pos.x - q.x;
+                            let dz = npc.pos.z - q.z;
+                            let dist = dx.hypot(dz);
+                            let surface_r = f64::from(BARREL_COLLISION_RADIUS_M) + 0.34;
+                            let contact_r = surface_r + 0.14;
+                            if dist < contact_r {
+                                let r_chassis = (q - fp.pos).as_vec3();
+                                let r_turret = (q - barrel.turret_pivot).as_vec3();
+                                let turret_up = fp.rot * glam::Vec3::Y;
+                                let v_barrel = fp.vel
+                                    + fp.angular_vel.cross(r_chassis)
+                                    + (turret_up * barrel.turret_yaw_rate_rad_s).cross(r_turret);
+                                let v_horiz = glam::Vec3::new(v_barrel.x, 0.0, v_barrel.z);
+                                let sweep_speed = v_horiz.length();
+
+                                let b_axis = glam::Vec3::new(
+                                    (barrel.end.x - barrel.start.x) as f32,
+                                    0.0,
+                                    (barrel.end.z - barrel.start.z) as f32,
+                                )
+                                .normalize_or(glam::Vec3::NEG_Z);
+                                let v_perp = v_horiz - b_axis * v_horiz.dot(b_axis);
+                                let lateral_speed = v_perp.length();
+
+                                let out_n = if dist > 1e-4 {
+                                    glam::Vec3::new((dx / dist) as f32, 0.0, (dz / dist) as f32)
+                                } else if sweep_speed > 0.05 {
+                                    v_horiz / sweep_speed
+                                } else {
+                                    glam::Vec3::new(-b_axis.z, 0.0, b_axis.x)
+                                        .normalize_or(glam::Vec3::X)
+                                };
+                                let push_dir = if sweep_speed > 0.25 {
+                                    ((v_horiz / sweep_speed) * 0.75 + out_n * 0.25)
+                                        .normalize_or(out_n)
+                                } else {
+                                    out_n
+                                };
+                                if dist < surface_r {
+                                    let push_out = surface_r - dist;
+                                    npc.pos.x += f64::from(out_n.x) * push_out;
+                                    npc.pos.z += f64::from(out_n.z) * push_out;
+                                    clamp_pos_to_ground(&mut npc, voxel_query.as_ref());
+                                }
+
+                                // Lateral barrel sweeps (swinging turret/hull) immediately knock
+                                // standing NPCs down; slow straight-ahead tip nudges lean first.
+                                if lateral_speed >= 0.85 || sweep_speed >= HIGH_SPEED_KNOCKDOWN_MPS
+                                {
+                                    let knock_speed = (sweep_speed * 0.95).clamp(2.2, 5.2);
+                                    let impulse = clamp_vec3_len(
+                                        push_dir * knock_speed + glam::Vec3::Y * 0.85,
+                                        5.6,
+                                    );
+                                    npc.posture = NpcPosture::KnockedDown;
+                                    npc.get_up_timer_s = KNOCKDOWN_GET_UP_DELAY_S;
+                                    npc.lean_dir_rad = angle_of_xz(push_dir);
+                                    npc.anim_progress = 0.0;
+                                    npc.vel = impulse;
+                                    npc.impulse = impulse;
+                                    npc.bump_event();
+                                    active_push = true;
+                                    break;
+                                } else if sweep_speed >= 0.18 {
+                                    npc.posture = NpcPosture::Leaning;
+                                    npc.lean_dir_rad = angle_of_xz(push_dir);
+                                    npc.anim_progress = (npc.anim_progress
+                                        + (0.55 + sweep_speed * 0.45) * dt)
+                                        .min(1.0);
+                                    let slide_vel = push_dir * sweep_speed.clamp(0.2, 3.0);
+                                    npc.vel = glam::Vec3::new(slide_vel.x, 0.0, slide_vel.z);
+                                    npc.impulse = npc.vel;
+                                    active_push = true;
+                                    if npc.anim_progress >= 1.0 {
+                                        npc.posture = NpcPosture::KnockedDown;
+                                        npc.get_up_timer_s = KNOCKDOWN_GET_UP_DELAY_S;
+                                        npc.anim_progress = 0.0;
+                                        npc.vel = push_dir * 1.6;
+                                        npc.impulse = npc.vel;
+                                        npc.bump_event();
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
                     let p_local = fp.world_to_local(npc.pos);
                     let contact_x = fp.half_x + STANDING_CONTACT_MARGIN_M;
                     let contact_z = fp.half_z + STANDING_CONTACT_MARGIN_M;

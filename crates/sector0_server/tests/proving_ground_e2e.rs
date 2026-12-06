@@ -3605,3 +3605,346 @@ fn ragdoll_npc_zone_diverse_shooting_and_track_runover_deaths() {
     );
     assert!(head_also_crushed.event_seq > seq_after_legs);
 }
+
+#[test]
+fn physical_barrel_blocks_turret_rotation_against_wall_and_knocks_down_npc_and_shoves_player() {
+    use sector0_medical::LifeState;
+    use sector0_server::medical_plugin::PlayerMedical;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let wall_mid_x = f64::from(*BRICK_WALL_X_RANGE.start() + *BRICK_WALL_X_RANGE.end()) * 0.5;
+    let (_driver_anchor, driver_sess) = server.join_player_facing(
+        DRIVER_UUID,
+        "BarrelDriver",
+        DVec3::new(wall_mid_x, ground_y, f64::from(BRICK_WALL_Z) + 6.0),
+        180.0,
+        0.0,
+    );
+    let (_bystander_anchor, bystander_sess) = server.join_player(
+        GUNNER2_UUID,
+        "BarrelBystander",
+        DVec3::new(20.0, ground_y, 20.0),
+    );
+    let bystander_ent = server.player_entity(bystander_sess);
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // 1) Position Abrams parallel to the built-in 3-block brick wall (`z = BRICK_WALL_Z = -16`),
+    //    facing -X (`yaw = +PI/2`) at `z = BRICK_WALL_Z + 4.0 = -12.0` (3.0 m clear of wall face
+    //    at `z = -15.0`). Command turret to rotate RIGHT (-Z) straight through the brick wall!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos =
+                    glam::DVec3::new(wall_mid_x, ground_y, f64::from(BRICK_WALL_Z) + 4.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.yaw_rad = FRAC_PI_2;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = 0.0;
+            }
+        }
+    }
+
+    server.send_sector0(
+        driver_sess,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+    assert!(
+        server
+            .dim_world()
+            .query::<&Vehicle>()
+            .iter(server.dim_world())
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .seats
+            .contains_key("driver_main"),
+        "driver must be seated before testing barrel collision"
+    );
+
+    // Aim straight into -Z (through the brick wall) for 45 ticks.
+    for seq in 1..=45_u32 {
+        server.send_sector0(
+            driver_sess,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [
+                    wall_mid_x as f32,
+                    (ground_y + 1.8) as f32,
+                    (BRICK_WALL_Z - 20) as f32,
+                ],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let blocked_yaw = server
+        .dim_world()
+        .query::<&Vehicle>()
+        .iter(server.dim_world())
+        .find(|v| v.id == player_vid)
+        .unwrap()
+        .turret
+        .yaw_rad;
+    // Rotating right from -X toward -Z drives `turret.yaw_rad` toward -PI/2 (-1.57); the brick
+    // wall at `z = BRICK_WALL_Z` must allow initial turn then arrest the barrel before clipping!
+    assert!(
+        blocked_yaw < -0.10 && blocked_yaw > -0.85,
+        "physical barrel must rotate into wall then STOP flush before clipping: yaw_rad={blocked_yaw:.3}"
+    );
+
+    // 2) Move Abrams to open ground (x=-20, z=0), place a standing Ragdoll NPC and unseated walking
+    //    Player directly inside the barrel's left-sweep arc, and sweep turret LEFT (-X) across them!
+    let npc_id = {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(-20.0, ground_y, 0.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+                v.turret = Default::default();
+                v.turret.pitch_rad = -0.02;
+            }
+        }
+        let (npc_ent, id) = world
+            .query::<(Entity, &RagdollNpc)>()
+            .iter(world)
+            .map(|(e, n)| (e, n.npc_id))
+            .min_by_key(|&(_, id)| id)
+            .unwrap();
+        if let Some(mut npc) = world.get_mut::<RagdollNpc>(npc_ent) {
+            // Barrel sweeps left (-X) at radius ~4.5 m in front of turret pivot (-20, 0).
+            npc.pos = glam::DVec3::new(-21.3, ground_y, -4.6);
+            npc.vel = glam::Vec3::ZERO;
+            npc.posture = NpcPosture::Standing;
+            npc.destroyed_zones_mask = 0;
+        }
+        if let Some(mut tf) = world.get_mut::<Transform>(bystander_ent) {
+            *tf = tf.with_translation(DVec3::new(-22.2, ground_y, -4.1));
+        }
+        id
+    };
+    let bystander_start = DVec3::new(-22.2, ground_y, -4.1);
+
+    for seq in 46..=75_u32 {
+        server.send_sector0(
+            driver_sess,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: [-45.0, (ground_y + 1.8) as f32, -2.0],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+            }),
+        );
+        server.ticks_all(1);
+    }
+
+    let knocked_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == npc_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        knocked_npc.posture,
+        NpcPosture::KnockedDown,
+        "swinging physical cannon barrel must knock down standing Ragdoll NPC: {knocked_npc:?}"
+    );
+    assert!(
+        knocked_npc.get_up_timer_s > 2.0,
+        "barrel-knocked NPC must have active 4s recovery timer: {}",
+        knocked_npc.get_up_timer_s
+    );
+
+    let (bystander_pos, bystander_life) = {
+        let world = server.dim_world();
+        let tf = world.get::<Transform>(bystander_ent).unwrap().translation;
+        let med = world
+            .get::<PlayerMedical>(bystander_ent)
+            .unwrap()
+            .0
+            .life_state;
+        (tf, med)
+    };
+    let disp = (bystander_pos.x - bystander_start.x).hypot(bystander_pos.z - bystander_start.z);
+    assert!(
+        disp > 0.35,
+        "swinging physical cannon barrel must shove walking player aside: disp={disp:.3}m, pos={bystander_pos:?}"
+    );
+    assert_eq!(
+        bystander_life,
+        LifeState::Alive,
+        "barrel swipe must NOT 1-shot kill a healthy walking player: {bystander_life:?}"
+    );
+}
+
+#[test]
+fn unseated_player_survives_single_mg_bullet_and_simultaneous_coax_crows_tap() {
+    use sector0_medical::{BodyZone, LifeState};
+    use sector0_server::medical_plugin::PlayerMedical;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_target_anchor, target_sess) =
+        server.join_player(GUNNER2_UUID, "MgSurvivor", DVec3::new(0.0, ground_y, -15.0));
+    let target_ent = server.player_entity(target_sess);
+    let (player_vid, coax_762, bmg_50) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            vid,
+            spec.find_shell("762x51_m80").unwrap().clone(),
+            spec.find_shell("127x99_m33").unwrap().clone(),
+        )
+    };
+
+    // 1) Single 7.62mm headshot -> player stays Alive!
+    server.dim_world().write_message(SpawnProjectileRequest {
+        owner_vehicle_id: player_vid,
+        shooter_player: None,
+        shell: coax_762.clone(),
+        origin: glam::DVec3::new(0.0, ground_y + 1.62, -10.0),
+        dir: glam::DVec3::new(0.0, 0.0, -1.0),
+        seed: 9101,
+    });
+    server.ticks_all(2);
+    let med_after_762 = server
+        .dim_world()
+        .get::<PlayerMedical>(target_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        med_after_762.life_state,
+        LifeState::Alive,
+        "player must survive 1 single 7.62mm headshot: {med_after_762:?}"
+    );
+    assert!(
+        med_after_762.zone(BodyZone::Head).hp > 0.0 && med_after_762.zone(BodyZone::Head).hp < 35.0,
+        "7.62mm headshot must damage Head without zeroing it: {:?}",
+        med_after_762.zone(BodyZone::Head)
+    );
+
+    // 2) Reset medical state, then fire 1 single 12.7mm .50 BMG headshot -> player STILL stays Alive!
+    *server
+        .dim_world()
+        .get_mut::<PlayerMedical>(target_ent)
+        .unwrap() = PlayerMedical::default();
+    server.dim_world().write_message(SpawnProjectileRequest {
+        owner_vehicle_id: player_vid,
+        shooter_player: None,
+        shell: bmg_50.clone(),
+        origin: glam::DVec3::new(0.0, ground_y + 1.62, -10.0),
+        dir: glam::DVec3::new(0.0, 0.0, -1.0),
+        seed: 9102,
+    });
+    server.ticks_all(2);
+    let med_after_50 = server
+        .dim_world()
+        .get::<PlayerMedical>(target_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        med_after_50.life_state,
+        LifeState::Alive,
+        "player must survive 1 single 12.7mm headshot: {med_after_50:?}"
+    );
+
+    // 3) Reset medical state, then fire simultaneous Coax 7.62 + CROWS 12.7 Thorax volley -> STILL Alive!
+    *server
+        .dim_world()
+        .get_mut::<PlayerMedical>(target_ent)
+        .unwrap() = PlayerMedical::default();
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: coax_762.clone(),
+            origin: glam::DVec3::new(0.0, ground_y + 1.20, -10.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9103,
+        });
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: bmg_50,
+            origin: glam::DVec3::new(0.0, ground_y + 1.20, -10.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9104,
+        });
+    }
+    server.ticks_all(2);
+    let med_after_tap = server
+        .dim_world()
+        .get::<PlayerMedical>(target_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        med_after_tap.life_state,
+        LifeState::Alive,
+        "player must survive a single simultaneous Coax 7.62 + CROWS 12.7 Thorax tap: {med_after_tap:?}"
+    );
+
+    // 4) Sustained 7.62mm burst eventually downs the player (proving damage still accumulates).
+    for i in 0..4 {
+        server.dim_world().write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: coax_762.clone(),
+            origin: glam::DVec3::new(0.0, ground_y + 1.20, -10.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 9110 + i,
+        });
+        server.ticks_all(2);
+    }
+    let med_after_burst = server
+        .dim_world()
+        .get::<PlayerMedical>(target_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_ne!(
+        med_after_burst.life_state,
+        LifeState::Alive,
+        "sustained MG burst must eventually down/kill the player: {med_after_burst:?}"
+    );
+}
