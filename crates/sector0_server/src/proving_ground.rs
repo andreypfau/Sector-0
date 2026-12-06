@@ -19,6 +19,7 @@ use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_voxel::{BlockPos, SectionPos};
 
 use crate::add_dimension_scoped_plugin;
+use crate::npc_plugin::spawn_proving_ground_npcs;
 use crate::vehicle_plugin::{NextIds, VehicleCatalog, VehicleIndex, spawn_vehicle};
 
 pub const GROUND_SURFACE_Y: i32 = -60;
@@ -168,5 +169,6 @@ fn initialize_proving_ground(
         glam::DVec3::from_array(TARGET_ABRAMS_SPAWN),
         FRAC_PI_2,
     );
+    let _ = spawn_proving_ground_npcs(&mut commands, &mut next_ids, &mut packets, &sessions);
     state.initialized = true;
 }

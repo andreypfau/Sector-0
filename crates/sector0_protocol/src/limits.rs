@@ -30,3 +30,6 @@ pub const MAX_DECAL_BATCH: usize = 2048;
 
 /// Maximum seated occupant entries per `SeatOccupancyMsg`.
 pub const MAX_SEAT_OCCUPANTS: usize = 16;
+
+/// Maximum ragdoll NPC entries per `RagdollNpcBatchMsg`.
+pub const MAX_RAGDOLL_NPCS: usize = 32;

@@ -32,6 +32,7 @@ use sector0_protocol::messages::{
 use crate::add_dimension_scoped_plugin;
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::broadcast_sector0;
+use crate::npc_plugin::{RagdollNpc, apply_blast_splash_to_npc};
 use crate::vehicle_plugin::VehicleOccupant;
 
 #[derive(Resource, Default)]
@@ -356,6 +357,7 @@ pub(crate) fn process_explosions(
     blocks: Option<Res<Blocks>>,
     all_players: Query<&Owner, With<Player>>,
     mut unseated_players: SplashPlayerQuery<'_, '_>,
+    mut ragdoll_npcs: Query<&mut RagdollNpc>,
     mut journal: ResMut<SectorRestoreJournalRes>,
     mut tick_broken: ResMut<TickBrokenBlocks>,
     mut sets: MessageWriter<BlockSetRequest>,
@@ -499,6 +501,29 @@ pub(crate) fn process_explosions(
                         impulse,
                     });
                 }
+            }
+
+            // Apply HE / HEAT blast splash to living ragdoll NPCs with voxel LOS occlusion.
+            for mut npc in &mut ragdoll_npcs {
+                if npc.is_dead() {
+                    continue;
+                }
+                let torso_y = if matches!(
+                    npc.posture,
+                    sector0_protocol::messages::NpcPosture::Standing
+                        | sector0_protocol::messages::NpcPosture::Leaning
+                ) {
+                    1.0
+                } else {
+                    0.45
+                };
+                let torso = glam::DVec3::new(npc.pos.x, npc.pos.y + torso_y, npc.pos.z);
+                if (torso - req.center).length() > f64::from(outer_radius) {
+                    continue;
+                }
+                let occluding =
+                    count_occluding_voxels(&view, &blocks, &tick_broken.0, req.center, torso, 3);
+                apply_blast_splash_to_npc(&mut npc, req.center, req.blast_radius_m, occluding);
             }
         }
     }

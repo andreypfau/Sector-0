@@ -23,6 +23,7 @@ import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.vfx.CorpseRagdollPool;
 import com.sector0.client.vfx.DecalTextureAtlas;
 import com.sector0.client.vfx.MuzzleBlastPool;
+import com.sector0.client.vfx.RagdollNpcManager;
 import com.sector0.client.vfx.Sector0ParticleEmitter;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.vfx.ShellCasingPool;
@@ -45,9 +46,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final ShellCasingPool SHELL_CASING_POOL = new ShellCasingPool();
 	private static final CorpseRagdollPool CORPSE_RAGDOLL_POOL = new CorpseRagdollPool();
 	private static final MuzzleBlastPool MUZZLE_BLAST_POOL = new MuzzleBlastPool();
+	private static final RagdollNpcManager RAGDOLL_NPC_MANAGER = new RagdollNpcManager();
 	private static final DecalTextureAtlas DECAL_ATLAS = new DecalTextureAtlas();
 	private static final Sector0VfxRenderer VFX_RENDERER = new Sector0VfxRenderer(
-		DECAL_ATLAS, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL
+		DECAL_ATLAS, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
 	);
 	private static final Sector0ParticleEmitter PARTICLE_EMITTER = new Sector0ParticleEmitter(
 		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL
@@ -89,6 +91,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return MUZZLE_BLAST_POOL;
 	}
 
+	public static RagdollNpcManager ragdollNpcManager() {
+		return RAGDOLL_NPC_MANAGER;
+	}
+
 	public static Sector0AudioEngine audioEngine() {
 		return AUDIO_ENGINE;
 	}
@@ -111,6 +117,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
 		WORLD_STATE.addClearListener(CORPSE_RAGDOLL_POOL::clear);
 		WORLD_STATE.addClearListener(MUZZLE_BLAST_POOL::clear);
+		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
 		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
@@ -121,8 +128,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				INPUT_CONTROLLER.setLocalPlayerEntityId(entityId);
 			}
 			if (client.level != null && !client.isPaused()) {
-				WORLD_STATE.tick(0.05f, new LevelSolidBlockQuery(client.level));
+				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
+				WORLD_STATE.tick(0.05f, solidQuery);
 				PARTICLE_EMITTER.tick(client.level);
+				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				AUDIO_ENGINE.tick(client);
 			}
 		});

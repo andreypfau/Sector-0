@@ -108,6 +108,7 @@ pub struct NextIds {
     vehicle: u32,
     projectile: u32,
     smoke: u32,
+    npc: u32,
 }
 
 impl Default for NextIds {
@@ -116,6 +117,7 @@ impl Default for NextIds {
             vehicle: 1,
             projectile: 1,
             smoke: 1,
+            npc: 1,
         }
     }
 }
@@ -136,6 +138,12 @@ impl NextIds {
     pub fn alloc_smoke(&mut self) -> u32 {
         let id = self.smoke;
         self.smoke = self.smoke.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn alloc_npc(&mut self) -> u32 {
+        let id = self.npc;
+        self.npc = self.npc.wrapping_add(1).max(1);
         id
     }
 }
@@ -644,7 +652,7 @@ fn assign_seat_control(vehicle: &mut Vehicle, player: Entity, role: SeatRole) {
     }
 }
 
-fn vehicle_hull_half_extents_m(spec: &VehicleSpec) -> glam::Vec3 {
+pub(crate) fn vehicle_hull_half_extents_m(spec: &VehicleSpec) -> glam::Vec3 {
     let u_per_m = spec.units_per_meter.max(1.0);
     let half = glam::Vec3::from_array(spec.mobility.hull_half_extents_u) / u_per_m;
     glam::Vec3::new(

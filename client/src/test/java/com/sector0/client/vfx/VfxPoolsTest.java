@@ -19,15 +19,25 @@ import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
+import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbKind;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
+import com.sector0.client.vfx.RagdollNpcManager.LocalDetailBox;
+import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
+import com.sector0.client.vfx.RagdollNpcManager.SoldierLimb;
+import com.sector0.client.vfx.RagdollNpcManager.TrackedNpc;
 import com.sector0.client.vfx.Sector0VfxRenderer.CasingQuad;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -442,6 +452,210 @@ final class VfxPoolsTest {
 		}
 		assertTrue(pool.dirtClods().isEmpty());
 		assertTrue(pool.isEmpty());
+	}
+
+	@Test
+	void bloodSplatTextureAndBloodDecalPoolSupportGrowthCappingAndFadeout() {
+		int size = DecalTextureAtlas.BLOOD_SPLAT_PX;
+		int[] pixels = DecalTextureAtlas.generateBloodSplatPixels(size);
+		assertEquals(size * size, pixels.length);
+		int centerPx = pixels[(size / 2) * size + (size / 2)];
+		int centerAlpha = (centerPx >>> 24) & 0xFF;
+		int centerR = (centerPx >>> 16) & 0xFF;
+		int centerG = (centerPx >>> 8) & 0xFF;
+		assertTrue(centerAlpha >= 180, "blood splat core must be opaque crimson, got alpha=" + centerAlpha);
+		assertTrue(centerR > centerG * 4, "blood splat must be strongly red-dominant");
+		assertEquals(0, (pixels[0] >>> 24) & 0xFF, "blood splat corner must be transparent");
+		assertEquals(0, (pixels[size - 1] >>> 24) & 0xFF, "blood splat corner must be transparent");
+
+		int nonZeroAlpha = 0;
+		for (int px : pixels) {
+			if (((px >>> 24) & 0xFF) > 0) {
+				nonZeroAlpha++;
+			}
+		}
+		assertTrue(nonZeroAlpha > size * 8, "blood splat must cover a substantial organic interior");
+
+		// Pool cap 320, smooth growth 0.35 -> 1.45 m over 2.5 s, and 60 s lifetime with 10 s fade.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		for (int i = 0; i < 360; i++) {
+			pool.spawnBloodPool(i, -59.978, 0.0, 0.4f, 0.35f, 1.45f, 2.5f, 0.92f);
+		}
+		assertEquals(MuzzleBlastPool.MAX_BLOOD_DECALS, pool.bloodDecals().size());
+		MuzzleBlastPool.BloodDecal first = pool.bloodDecals().getFirst();
+		assertEquals(0.35f, first.currentRadiusX(0.0f), 1e-3f);
+		pool.step(1.25f);
+		float midR = pool.bloodDecals().getFirst().currentRadiusX(0.0f);
+		assertTrue(midR > 0.85f && midR < 1.35f, "expected growing blood pool radius at 1.25s, got " + midR);
+		pool.step(1.5f);
+		assertEquals(1.45f, pool.bloodDecals().getFirst().currentRadiusX(0.0f), 1e-3f);
+		assertEquals(0.92f, pool.bloodDecals().getFirst().currentAlpha(0.0f), 1e-3f);
+
+		// Advance into final 10 s fade window (age = 55 s -> 5 s remaining -> ~half alpha), then expire past 60 s.
+		for (int i = 0; i < 52; i++) {
+			pool.step(1.0f);
+		}
+		float fadingAlpha = pool.bloodDecals().getFirst().currentAlpha(0.0f);
+		assertTrue(fadingAlpha > 0.25f && fadingAlpha < 0.70f, "expected smooth fade in final 10s, got " + fadingAlpha);
+		for (int i = 0; i < 7; i++) {
+			pool.step(1.0f);
+		}
+		assertTrue(pool.bloodDecals().isEmpty());
+	}
+
+	@Test
+	void ragdollNpcManagerHandlesLeanKnockedDownGetUpCrushAndTornOpenCavity() {
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+
+		// 1) LEANING: tilts torso & head smoothly proportional to animProgress along leanDirRad without NaN.
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 0.0}, new float[3],
+			0.0f, NpcPosture.LEANING, 0.0f, 0.0f, 0, new float[3], 0
+		))), 100L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		TrackedNpc npc1 = mgr.npc(1).orElseThrow();
+		double leanZ0 = npc1.limb(SoldierLimb.HEAD).z();
+		double leanY0 = npc1.limb(SoldierLimb.HEAD).y();
+
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 0.0}, new float[3],
+			0.0f, NpcPosture.LEANING, 0.0f, 1.0f, 0, new float[3], 0
+		))), 200L);
+		for (int i = 0; i < 12; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+		double leanZ1 = npc1.limb(SoldierLimb.HEAD).z();
+		double leanY1 = npc1.limb(SoldierLimb.HEAD).y();
+		assertTrue(Double.isFinite(leanZ1) && Double.isFinite(leanY1));
+		assertTrue(leanZ1 > leanZ0 + 0.65, "LEANING along +Z (leanDir=0) must shift head forward, dz=" + (leanZ1 - leanZ0));
+		assertTrue(leanY1 < leanY0 - 0.20, "LEANING must pitch head downward as soldier tips over");
+
+		// 2) KNOCKED_DOWN: 6-part PBD ragdoll settles stably on ground across 100 ticks with zero divergence/sinking.
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 1.5}, new float[] {0.0f, 0.0f, 2.5f},
+			0.0f, NpcPosture.KNOCKED_DOWN, 0.0f, 0.0f, 0, new float[] {0.0f, 0.5f, 3.0f}, 1
+		))), 300L);
+		for (int tick = 0; tick < 100; tick++) {
+			// Slow server slide to rest after 10 ticks.
+			if (tick == 10) {
+				world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+					1, new double[] {0.0, -60.0, 2.2}, new float[3],
+					0.0f, NpcPosture.KNOCKED_DOWN, 0.0f, 0.0f, 0, new float[3], 1
+				))), 800L);
+			}
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+			for (SoldierLimb limb : SoldierLimb.values()) {
+				RagdollNpcManager.LimbPose lp = npc1.limb(limb);
+				assertTrue(Double.isFinite(lp.x()) && Double.isFinite(lp.y()) && Double.isFinite(lp.z()),
+					"PBD ragdoll produced non-finite coords for " + limb);
+				assertTrue(lp.y() >= -60.0, "ragdoll limb sank below floor: " + limb + " y=" + lp.y());
+				assertTrue(Math.abs(lp.x()) < 25.0 && Math.abs(lp.z()) < 25.0,
+					"PBD ragdoll diverged on tick " + tick);
+			}
+		}
+		double settledTorsoY = npc1.limb(SoldierLimb.TORSO).y();
+		assertTrue(settledTorsoY >= -60.0 && settledTorsoY <= -59.4,
+			"settled ragdoll torso should rest near ground, got y=" + settledTorsoY);
+
+		// 3) GETTING_UP: smoothly rises from prone (~0.35 m) back to upright (~1.67 m head center / ~1.90 m top).
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 2.2}, new float[3],
+			0.0f, NpcPosture.GETTING_UP, 0.0f, 0.0f, 0, new float[3], 2
+		))), 2000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		double headHeightStart = npc1.limb(SoldierLimb.HEAD).y() - (-60.0);
+		assertTrue(headHeightStart <= 0.65, "GETTING_UP start should be low/prone, got h=" + headHeightStart);
+
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 2.2}, new float[3],
+			0.0f, NpcPosture.GETTING_UP, 0.0f, 0.60f, 0, new float[3], 2
+		))), 2600L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		double headHeightMid = npc1.limb(SoldierLimb.HEAD).y() - (-60.0);
+
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			1, new double[] {0.0, -60.0, 2.2}, new float[3],
+			0.0f, NpcPosture.GETTING_UP, 0.0f, 1.0f, 0, new float[3], 2
+		))), 3100L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		double headHeightEnd = npc1.limb(SoldierLimb.HEAD).y() - (-60.0);
+		assertTrue(headHeightMid > headHeightStart + 0.30, "expected mid-recovery rise, got " + headHeightMid);
+		assertTrue(headHeightEnd >= 1.60 && headHeightEnd <= 1.75,
+			"expected upright head center ~1.67m at animProgress=1.0, got " + headHeightEnd);
+
+		// 4) DEAD_CRUSHED + BIT_HEAD: hides head, squashes body <= 0.30 m above ground, emits gibs + growing blood pool + bloody tracks!
+		world.apply(new VehicleSpawn(
+			7, "m1a2_sepv3_abrams", new double[] {10.0, -60.0, 0.0},
+			0f, 0f, 0f, 0f, 0f, 0f, 0f
+		), 4000L);
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			2, new double[] {10.0, -60.0, 0.0}, new float[3],
+			0.0f, NpcPosture.DEAD_CRUSHED, 0.0f, 1.0f, RagdollNpcManager.BIT_HEAD,
+			new float[] {0.0f, 0.0f, -4.0f}, 1
+		))), 4000L);
+		for (int i = 0; i < 6; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+		TrackedNpc crushed = mgr.npc(2).orElseThrow();
+		assertFalse(crushed.limb(SoldierLimb.HEAD).visible(), "crushed NPC with BIT_HEAD must hide head");
+		assertTrue(crushed.gibs().size() >= 16, "head crush must burst >= 16 gibs, got " + crushed.gibs().size());
+		assertFalse(vfx.bloodDecals().isEmpty(), "crush must stamp growing blood pool + arterial spray");
+		assertTrue(vfx.consumeBloodyTrackRatio(7, 0.5f) > 0.8f, "nearby tank must acquire bloody tracks after crush");
+		for (SoldierLimb limb : SoldierLimb.values()) {
+			if (crushed.limb(limb).visible()) {
+				double h = crushed.limb(limb).y() - (-60.0);
+				assertTrue(h >= 0.0 && h <= 0.30, "crushed limb must stay flat <= 0.30m above ground: " + limb + " h=" + h);
+			}
+		}
+
+		// 5) DEAD_TORN_OPEN + (THORAX | STOMACH | LEFT_ARM | RIGHT_LEG): hollow torn torso cavity + severed limbs + blood trails!
+		// First verify torn torso local geometry leaves the central cavity completely hollow (open air at (0,0,0)!).
+		List<LocalDetailBox> tornBoxes = RagdollNpcManager.tornTorsoLocalBoxes();
+		assertTrue(tornBoxes.size() >= 10, "torn torso must be composed of multi-wall perimeter & rib fragments");
+		for (LocalDetailBox box : tornBoxes) {
+			boolean coversCenterX = Math.abs(box.cx()) < box.sx() * 0.5f + 0.08f;
+			boolean coversCenterY = Math.abs(box.cy()) < box.sy() * 0.5f + 0.16f;
+			assertFalse(coversCenterX && coversCenterY,
+				"torn torso must leave an unobstructed hollow central cavity, offending box: " + box);
+		}
+
+		MuzzleBlastPool tornVfx = new MuzzleBlastPool();
+		int tornMask = RagdollNpcManager.BIT_THORAX | RagdollNpcManager.BIT_STOMACH
+			| RagdollNpcManager.BIT_LEFT_ARM | RagdollNpcManager.BIT_RIGHT_LEG;
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			3, new double[] {20.0, -60.0, 0.0}, new float[] {0.0f, 0.0f, -2.0f},
+			0.0f, NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f, tornMask,
+			new float[] {0.5f, 3.0f, -8.0f}, 1
+		))), 5000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, tornVfx);
+		TrackedNpc torn = mgr.npc(3).orElseThrow();
+		assertTrue(torn.hasTornTorsoCavity());
+		assertTrue(torn.limb(SoldierLimb.TORSO).visible(), "blown-open torso cavity shell must remain visible");
+		assertFalse(torn.limb(SoldierLimb.LEFT_ARM).visible(), "severed LEFT_ARM must hide attached limb");
+		assertFalse(torn.limb(SoldierLimb.RIGHT_LEG).visible(), "severed RIGHT_LEG must hide attached limb");
+		assertEquals(2, torn.detachedLimbs().size(), "expected 2 tumbling detached limbs");
+		assertTrue(torn.gibs().size() >= 24, "shell blowout must burst >= 24 gibs, got " + torn.gibs().size());
+		assertTrue(tornVfx.customBillboards().size() >= 10, "shell blowout must spawn volumetric red blood-mist puffs");
+		int initialDecals = tornVfx.bloodDecals().size();
+		assertTrue(initialDecals >= 6, "shell blowout must spawn central blood pool + exit spray splatters");
+
+		// Step detached limbs & gibs until they impact ground and stamp additional blood drag trails.
+		for (int i = 0; i < 40; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, tornVfx);
+		}
+		assertTrue(tornVfx.bloodDecals().size() > initialDecals,
+			"bouncing severed limbs & landing gibs must stamp additional blood drag splatters");
+
+		// Verify collectRenderBoxes emits finite geometry for all active NPCs without crashing.
+		List<RenderBox> boxes = new ArrayList<>();
+		mgr.collectRenderBoxes(0.5f, boxes);
+		assertTrue(boxes.size() >= 50, "expected detailed multi-box soldiers + torn cavity + gibs, got " + boxes.size());
+		for (RenderBox b : boxes) {
+			assertTrue(Double.isFinite(b.x()) && Double.isFinite(b.y()) && Double.isFinite(b.z()));
+			assertTrue(b.sizeX() > 0.0f && b.sizeY() > 0.0f && b.sizeZ() > 0.0f);
+		}
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {

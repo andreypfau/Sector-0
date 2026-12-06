@@ -1,0 +1,1754 @@
+package com.sector0.client.vfx;
+
+import com.sector0.client.protocol.Sector0Messages.BodyZone;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.render.InterpolationMath;
+import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.RagdollNpcClientState;
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
+import com.sector0.client.state.VehicleClientEntity;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.Set;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
+
+/**
+ * Manages smooth interpolated rendering, unconditionally stable 7-node Position-Based Dynamics
+ * (PBD) 6-part articulated humanoid ragdolls, tank-shove leaning, 4-stage procedural get-up
+ * recovery, track crushing with head explosion, hollow torn-open torso cavities, severed
+ * tumbling limbs with blood drag trails, crimson gibs, and growing blood pools.
+ */
+public final class RagdollNpcManager {
+	public static final int BIT_HEAD = 1 << BodyZone.HEAD.wireTag();
+	public static final int BIT_THORAX = 1 << BodyZone.THORAX.wireTag();
+	public static final int BIT_STOMACH = 1 << BodyZone.STOMACH.wireTag();
+	public static final int BIT_LEFT_ARM = 1 << BodyZone.LEFT_ARM.wireTag();
+	public static final int BIT_RIGHT_ARM = 1 << BodyZone.RIGHT_ARM.wireTag();
+	public static final int BIT_LEFT_LEG = 1 << BodyZone.LEFT_LEG.wireTag();
+	public static final int BIT_RIGHT_LEG = 1 << BodyZone.RIGHT_LEG.wireTag();
+	public static final int MASK_TORSO_CAVITY = BIT_THORAX | BIT_STOMACH;
+
+	public static final float MAX_LEAN_RAD = 0.85f;
+	public static final float CRUSH_SCALE_THICK = 0.24f;
+	public static final float CRUSH_SCALE_WIDE = 1.32f;
+
+	private static final float GRAVITY_MPS2 = 9.81f;
+	private static final float MAX_NODE_SPEED_MPS = 12.0f;
+	private static final float TELEPORT_SNAP_DIST_M = 6.0f;
+	private static final float UNDER_TANK_CLEARANCE_Y = 0.34f;
+	private static final float BLOOD_GROUND_EPS = 0.022f;
+	private static final int PBD_SUBSTEPS = 2;
+	private static final int PBD_CONSTRAINT_ITERS = 3;
+
+	// Soldier proportions (total standing height ~1.90 m, feet planted cleanly at y = pos.y).
+	private static final float LEG_LEN = 0.72f;
+	private static final float TORSO_LEN = 0.72f;
+	private static final float ARM_LEN = 0.68f;
+	private static final float HEAD_SIZE = 0.46f;
+	private static final float HIP_HALF_X = 0.125f;
+	private static final float SHOULDER_HALF_X = 0.35f;
+	private static final float HIP_Y = LEG_LEN;                  // 0.72 m
+	private static final float TORSO_CENTER_Y = HIP_Y + 0.36f;   // 1.08 m
+	private static final float SHOULDER_Y = HIP_Y + TORSO_LEN;   // 1.44 m
+	private static final float HEAD_CENTER_Y = SHOULDER_Y + 0.23f; // 1.67 m
+
+	// PBD skeleton node indices.
+	private static final int N_PELVIS = 0;
+	private static final int N_CHEST = 1;
+	private static final int N_HEAD = 2;
+	private static final int N_LHAND = 3;
+	private static final int N_RHAND = 4;
+	private static final int N_LFOOT = 5;
+	private static final int N_RFOOT = 6;
+	private static final int NODE_COUNT = 7;
+
+	private static final float[] NODE_CLEARANCE = {
+		0.14f, // PELVIS
+		0.15f, // CHEST
+		0.23f, // HEAD
+		0.11f, // LHAND
+		0.11f, // RHAND
+		0.12f, // LFOOT
+		0.12f  // RFOOT
+	};
+
+	// Soldier tactical palette (olive drab uniform, tan/khaki chest rig, black boots/gloves, gore crimson).
+	private static final int COL_SKIN = 0xFFD4AC8B;
+	private static final int COL_HELMET = 0xFF4B593B;
+	private static final int COL_HELMET_DARK = 0xFF3E4A31;
+	private static final int COL_VISOR = 0xFF1F2428;
+	private static final int COL_UNIFORM = 0xFF4A583B;
+	private static final int COL_SLEEVE = 0xFF536142;
+	private static final int COL_SHOULDER = 0xFF5D6A4A;
+	private static final int COL_PANTS = 0xFF3E4533;
+	private static final int COL_VEST = 0xFF7B6E52;
+	private static final int COL_BELT = 0xFF343A2C;
+	private static final int COL_GLOVE = 0xFF282B2A;
+	private static final int COL_BOOT = 0xFF222424;
+	private static final int COL_KNEEPAD = 0xFF2D312B;
+	private static final int COL_TORN_FLANK = 0xFF4C221E;
+	private static final int COL_MEAT_DARK = 0xFF68070B;
+	private static final int COL_MEAT_RAW = 0xFF8C0D13;
+	private static final int COL_RIB_BONE = 0xFFD8B8AC;
+	private static final int[] GIB_PALETTE = { 0xFF8C0D12, 0xFFB0141A, 0xFF6B080B, 0xFF5A0609 };
+
+	public enum SoldierLimb {
+		HEAD(0, 0.46f, 0.46f, 0.46f, BIT_HEAD),
+		TORSO(1, 0.48f, 0.72f, 0.26f, MASK_TORSO_CAVITY),
+		LEFT_ARM(2, 0.22f, 0.68f, 0.22f, BIT_LEFT_ARM),
+		RIGHT_ARM(3, 0.22f, 0.68f, 0.22f, BIT_RIGHT_ARM),
+		LEFT_LEG(4, 0.23f, 0.72f, 0.23f, BIT_LEFT_LEG),
+		RIGHT_LEG(5, 0.23f, 0.72f, 0.23f, BIT_RIGHT_LEG);
+
+		public final int index;
+		public final float sizeX;
+		public final float sizeY;
+		public final float sizeZ;
+		public final int zoneBitMask;
+
+		SoldierLimb(int index, float sizeX, float sizeY, float sizeZ, int zoneBitMask) {
+			this.index = index;
+			this.sizeX = sizeX;
+			this.sizeY = sizeY;
+			this.sizeZ = sizeZ;
+			this.zoneBitMask = zoneBitMask;
+		}
+	}
+
+	/**
+	 * Local-space box sub-part defining multi-box soldier detail or hollow torn-torso walls.
+	 */
+	public record LocalDetailBox(float cx, float cy, float cz, float sx, float sy, float sz, int colorArgb) {
+	}
+
+	/**
+	 * World-space oriented box submitted directly to {@link Sector0VfxRenderer}.
+	 */
+	public record RenderBox(
+		double x,
+		double y,
+		double z,
+		Quaternionf rotation,
+		float sizeX,
+		float sizeY,
+		float sizeZ,
+		int colorArgb,
+		boolean livingWarm,
+		float deadAgeS
+	) {
+	}
+
+	private static final List<LocalDetailBox> HEAD_BOXES = List.of(
+		new LocalDetailBox(0.0f, -0.01f, 0.0f, 0.44f, 0.44f, 0.44f, COL_SKIN),
+		new LocalDetailBox(0.0f, 0.13f, -0.01f, 0.48f, 0.21f, 0.48f, COL_HELMET),
+		new LocalDetailBox(0.0f, 0.01f, -0.11f, 0.48f, 0.17f, 0.27f, COL_HELMET_DARK),
+		new LocalDetailBox(0.0f, 0.03f, 0.205f, 0.41f, 0.11f, 0.06f, COL_VISOR)
+	);
+
+	private static final List<LocalDetailBox> INTACT_TORSO_BOXES = List.of(
+		new LocalDetailBox(0.0f, 0.0f, 0.0f, 0.48f, 0.72f, 0.26f, COL_UNIFORM),
+		new LocalDetailBox(0.0f, 0.05f, 0.0f, 0.42f, 0.46f, 0.30f, COL_VEST),
+		new LocalDetailBox(0.0f, -0.27f, 0.0f, 0.50f, 0.12f, 0.29f, COL_BELT)
+	);
+
+	private static final List<LocalDetailBox> NECK_STUMP_BOXES = List.of(
+		new LocalDetailBox(0.0f, 0.38f, 0.0f, 0.19f, 0.09f, 0.19f, COL_MEAT_DARK),
+		new LocalDetailBox(0.0f, 0.40f, 0.0f, 0.07f, 0.10f, 0.07f, COL_RIB_BONE)
+	);
+
+	/**
+	 * Hollow shattered torso built from 4 jagged perimeter walls, raw inner crimson cavity edges,
+	 * and broken rib fragments framing a gaping ~0.30 x 0.42 m open central hole straight through Z.
+	 */
+	private static final List<LocalDetailBox> TORN_TORSO_BOXES = List.of(
+		// Upper collarbone / shoulders bridge (Y in [+0.21, +0.36])
+		new LocalDetailBox(0.0f, 0.285f, 0.0f, 0.48f, 0.15f, 0.26f, COL_UNIFORM),
+		new LocalDetailBox(0.0f, 0.215f, 0.0f, 0.32f, 0.040f, 0.265f, COL_MEAT_DARK),
+		new LocalDetailBox(-0.175f, 0.295f, 0.135f, 0.12f, 0.11f, 0.03f, COL_VEST),
+		new LocalDetailBox(0.175f, 0.295f, 0.135f, 0.12f, 0.11f, 0.03f, COL_VEST),
+		// Lower bloody pelvis / waist bridge (Y in [-0.36, -0.21])
+		new LocalDetailBox(0.0f, -0.285f, 0.0f, 0.48f, 0.15f, 0.26f, COL_PANTS),
+		new LocalDetailBox(0.0f, -0.31f, 0.0f, 0.50f, 0.09f, 0.28f, COL_BELT),
+		new LocalDetailBox(0.0f, -0.215f, 0.0f, 0.32f, 0.040f, 0.265f, COL_MEAT_DARK),
+		// Left torn rib / flank strip (X in [-0.24, -0.15], Y in [-0.21, +0.21])
+		new LocalDetailBox(-0.195f, 0.0f, 0.0f, 0.09f, 0.42f, 0.26f, COL_TORN_FLANK),
+		new LocalDetailBox(-0.155f, 0.0f, 0.0f, 0.030f, 0.42f, 0.245f, COL_MEAT_RAW),
+		// Right torn rib / flank strip (X in [+0.15, +0.24], Y in [-0.21, +0.21])
+		new LocalDetailBox(0.195f, 0.0f, 0.0f, 0.09f, 0.42f, 0.26f, COL_TORN_FLANK),
+		new LocalDetailBox(0.155f, 0.0f, 0.0f, 0.030f, 0.42f, 0.245f, COL_MEAT_RAW),
+		// Jagged broken rib tips framing the gaping central opening (central [-0.10, +0.10] x [-0.19, +0.19] is 100% open!)
+		new LocalDetailBox(-0.125f, 0.11f, -0.02f, 0.045f, 0.026f, 0.048f, COL_RIB_BONE),
+		new LocalDetailBox(-0.122f, 0.01f, 0.01f, 0.042f, 0.024f, 0.046f, COL_RIB_BONE),
+		new LocalDetailBox(-0.128f, -0.09f, -0.01f, 0.046f, 0.026f, 0.046f, COL_RIB_BONE),
+		new LocalDetailBox(0.125f, 0.10f, -0.01f, 0.045f, 0.026f, 0.048f, COL_RIB_BONE),
+		new LocalDetailBox(0.122f, -0.01f, 0.02f, 0.042f, 0.024f, 0.046f, COL_RIB_BONE),
+		new LocalDetailBox(0.128f, -0.10f, -0.02f, 0.046f, 0.026f, 0.046f, COL_RIB_BONE)
+	);
+
+	private static final List<LocalDetailBox> ARM_BOXES = List.of(
+		new LocalDetailBox(0.0f, 0.27f, 0.0f, 0.24f, 0.14f, 0.24f, COL_SHOULDER),
+		new LocalDetailBox(0.0f, 0.02f, 0.0f, 0.22f, 0.46f, 0.22f, COL_SLEEVE),
+		new LocalDetailBox(0.0f, -0.25f, 0.0f, 0.21f, 0.18f, 0.21f, COL_GLOVE)
+	);
+
+	private static final List<LocalDetailBox> LEG_BOXES = List.of(
+		new LocalDetailBox(0.0f, 0.10f, 0.0f, 0.23f, 0.52f, 0.23f, COL_PANTS),
+		new LocalDetailBox(0.0f, 0.02f, 0.11f, 0.24f, 0.12f, 0.05f, COL_KNEEPAD),
+		new LocalDetailBox(0.0f, -0.26f, 0.02f, 0.24f, 0.20f, 0.27f, COL_BOOT)
+	);
+
+	public static List<LocalDetailBox> tornTorsoLocalBoxes() {
+		return TORN_TORSO_BOXES;
+	}
+
+	private static final class PbdNode {
+		double x, y, z;
+		float vx, vy, vz;
+		final float clearance;
+
+		PbdNode(float clearance) {
+			this.clearance = clearance;
+		}
+
+		void set(double x, double y, double z, float vx, float vy, float vz) {
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.vx = vx;
+			this.vy = vy;
+			this.vz = vz;
+		}
+	}
+
+	public static final class LimbPose {
+		double prevX, prevY, prevZ;
+		double x, y, z;
+		final Quaternionf prevRot = new Quaternionf();
+		final Quaternionf rot = new Quaternionf();
+		float prevScaleX = 1.0f, prevScaleY = 1.0f, prevScaleZ = 1.0f;
+		float scaleX = 1.0f, scaleY = 1.0f, scaleZ = 1.0f;
+		boolean visible = true;
+
+		void snapPrev() {
+			prevX = x;
+			prevY = y;
+			prevZ = z;
+			prevRot.set(rot);
+			prevScaleX = scaleX;
+			prevScaleY = scaleY;
+			prevScaleZ = scaleZ;
+		}
+
+		void copyFrom(LimbPose other) {
+			this.x = other.x;
+			this.y = other.y;
+			this.z = other.z;
+			this.rot.set(other.rot);
+			this.scaleX = other.scaleX;
+			this.scaleY = other.scaleY;
+			this.scaleZ = other.scaleZ;
+			this.visible = other.visible;
+		}
+
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public Quaternionf rotation() { return new Quaternionf(rot); }
+		public float scaleX() { return scaleX; }
+		public float scaleY() { return scaleY; }
+		public float scaleZ() { return scaleZ; }
+		public boolean visible() { return visible; }
+	}
+
+	public static final class DetachedLimb {
+		final SoldierLimb limb;
+		double prevX, prevY, prevZ;
+		double x, y, z;
+		float vx, vy, vz;
+		float ax, ay, az;
+		final Quaternionf prevRot = new Quaternionf();
+		final Quaternionf rot = new Quaternionf();
+		final float clearance;
+		boolean resting;
+		float dragTrailDistM;
+
+		DetachedLimb(
+			SoldierLimb limb,
+			double x, double y, double z,
+			float vx, float vy, float vz,
+			float ax, float ay, float az,
+			Quaternionf initialRot
+		) {
+			this.limb = limb;
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.prevX = x;
+			this.prevY = y;
+			this.prevZ = z;
+			this.vx = clampSpeed(vx);
+			this.vy = clampSpeed(vy);
+			this.vz = clampSpeed(vz);
+			this.ax = finiteOrZero(ax);
+			this.ay = finiteOrZero(ay);
+			this.az = finiteOrZero(az);
+			this.rot.set(initialRot).normalize();
+			this.prevRot.set(this.rot);
+			this.clearance = Math.min(limb.sizeX, Math.min(limb.sizeY, limb.sizeZ)) * 0.5f;
+		}
+
+		public SoldierLimb limb() { return limb; }
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public boolean resting() { return resting; }
+	}
+
+	public static final class GibParticle {
+		double prevX, prevY, prevZ;
+		double x, y, z;
+		float vx, vy, vz;
+		float ax, ay, az;
+		final Quaternionf prevRot = new Quaternionf();
+		final Quaternionf rot = new Quaternionf();
+		final float sizeM;
+		final int colorArgb;
+		boolean resting;
+		boolean landedBloodStamped;
+
+		GibParticle(
+			double x, double y, double z,
+			float vx, float vy, float vz,
+			float ax, float ay, float az,
+			float sizeM,
+			int colorArgb
+		) {
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.prevX = x;
+			this.prevY = y;
+			this.prevZ = z;
+			this.vx = clampSpeed(vx);
+			this.vy = clampSpeed(vy);
+			this.vz = clampSpeed(vz);
+			this.ax = finiteOrZero(ax);
+			this.ay = finiteOrZero(ay);
+			this.az = finiteOrZero(az);
+			this.sizeM = sizeM;
+			this.colorArgb = colorArgb;
+		}
+
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float sizeM() { return sizeM; }
+		public int colorArgb() { return colorArgb; }
+		public boolean resting() { return resting; }
+	}
+
+	public static final class TrackedNpc {
+		private final int npcId;
+		private final PbdNode[] nodes = new PbdNode[NODE_COUNT];
+		private final LimbPose[] limbs = new LimbPose[SoldierLimb.values().length];
+		private final LimbPose[] getUpStart = new LimbPose[SoldierLimb.values().length];
+		private final List<DetachedLimb> detachedLimbs = new ArrayList<>();
+		private final List<GibParticle> gibs = new ArrayList<>();
+
+		private RagdollNpcEntry latestEntry;
+		private NpcPosture prevPosture;
+		private int lastEventSeq = -1;
+		private boolean pbdInitialized;
+		private boolean getUpSnapshotValid;
+		private double smoothX, smoothY, smoothZ;
+		private float smoothYaw;
+		private float smoothLeanProgress;
+		private float crushBlend;
+		private float tornTumbleAgeS;
+		private double tornVelX, tornVelY, tornVelZ;
+		private float ageS;
+		private float deadAgeS;
+
+		TrackedNpc(RagdollNpcEntry initial) {
+			this.npcId = initial.npcId();
+			this.latestEntry = initial;
+			this.prevPosture = initial.posture();
+			for (int i = 0; i < NODE_COUNT; i++) {
+				nodes[i] = new PbdNode(NODE_CLEARANCE[i]);
+			}
+			for (int i = 0; i < limbs.length; i++) {
+				limbs[i] = new LimbPose();
+				getUpStart[i] = new LimbPose();
+			}
+			double[] p = initial.pos();
+			this.smoothX = finiteDouble(p[0]);
+			this.smoothY = finiteDouble(p[1]);
+			this.smoothZ = finiteDouble(p[2]);
+			this.smoothYaw = finiteOrZero(initial.yawRad());
+		}
+
+		public int npcId() { return npcId; }
+		public NpcPosture posture() { return latestEntry.posture(); }
+		public int destroyedZonesMask() { return latestEntry.destroyedZonesMask(); }
+		public boolean hasTornTorsoCavity() {
+			return latestEntry.posture() == NpcPosture.DEAD_TORN_OPEN
+				|| (latestEntry.destroyedZonesMask() & MASK_TORSO_CAVITY) != 0;
+		}
+		public boolean isHeadDestroyed() {
+			return (latestEntry.destroyedZonesMask() & BIT_HEAD) != 0;
+		}
+		public LimbPose limb(SoldierLimb limb) { return limbs[limb.index]; }
+		public List<DetachedLimb> detachedLimbs() { return List.copyOf(detachedLimbs); }
+		public List<GibParticle> gibs() { return List.copyOf(gibs); }
+		public float deadAgeS() { return deadAgeS; }
+		public boolean isLiving() {
+			return switch (latestEntry.posture()) {
+				case STANDING, LEANING, KNOCKED_DOWN, GETTING_UP -> true;
+				case DEAD_INTACT, DEAD_CRUSHED, DEAD_TORN_OPEN -> false;
+			};
+		}
+	}
+
+	private final Map<Integer, TrackedNpc> npcs = new LinkedHashMap<>();
+	private int rngCounter;
+
+	public boolean isEmpty() {
+		return npcs.isEmpty();
+	}
+
+	public int activeCount() {
+		return npcs.size();
+	}
+
+	public Optional<TrackedNpc> npc(int npcId) {
+		return Optional.ofNullable(npcs.get(npcId));
+	}
+
+	public Collection<TrackedNpc> activeNpcs() {
+		return List.copyOf(npcs.values());
+	}
+
+	public void clear() {
+		npcs.clear();
+	}
+
+	public void tick(
+		float dt,
+		ClientWorldState worldState,
+		SolidBlockQuery world,
+		MuzzleBlastPool vfxPool
+	) {
+		Objects.requireNonNull(worldState, "worldState");
+		Objects.requireNonNull(world, "world");
+		if (!Float.isFinite(dt) || dt <= 0.0f) {
+			return;
+		}
+		float clampedDt = Math.min(dt, 0.1f);
+		Collection<RagdollNpcClientState> synced = worldState.ragdollNpcs();
+		Collection<VehicleClientEntity> vehicles = worldState.vehicles();
+
+		Set<Integer> seenIds = new HashSet<>(synced.size() * 2);
+		for (RagdollNpcClientState state : synced) {
+			RagdollNpcEntry entry = state.currEntry();
+			seenIds.add(entry.npcId());
+			TrackedNpc npc = npcs.get(entry.npcId());
+			boolean newlyCreated = false;
+			if (npc == null) {
+				npc = new TrackedNpc(entry);
+				npcs.put(entry.npcId(), npc);
+				newlyCreated = true;
+			}
+			stepNpc(npc, entry, newlyCreated, clampedDt, vehicles, world, vfxPool);
+		}
+
+		Iterator<Integer> it = npcs.keySet().iterator();
+		while (it.hasNext()) {
+			if (!seenIds.contains(it.next())) {
+				it.remove();
+			}
+		}
+	}
+
+	private void stepNpc(
+		TrackedNpc npc,
+		RagdollNpcEntry entry,
+		boolean newlyCreated,
+		float dt,
+		Collection<VehicleClientEntity> vehicles,
+		SolidBlockQuery world,
+		MuzzleBlastPool vfxPool
+	) {
+		for (LimbPose lp : npc.limbs) {
+			lp.snapPrev();
+		}
+
+		double[] targetPos = entry.pos();
+		double tx = finiteDouble(targetPos[0]);
+		double ty = finiteDouble(targetPos[1]);
+		double tz = finiteDouble(targetPos[2]);
+		float targetYaw = finiteOrZero(entry.yawRad());
+
+		double jumpDist = Math.hypot(tx - npc.smoothX, tz - npc.smoothZ);
+		if (newlyCreated || jumpDist > TELEPORT_SNAP_DIST_M || Math.abs(ty - npc.smoothY) > TELEPORT_SNAP_DIST_M) {
+			npc.smoothX = tx;
+			npc.smoothY = ty;
+			npc.smoothZ = tz;
+			npc.smoothYaw = targetYaw;
+			npc.pbdInitialized = false;
+		} else {
+			float posAlpha = InterpolationMath.expSmoothingAlpha(18.0f, dt);
+			npc.smoothX = InterpolationMath.lerp(npc.smoothX, tx, posAlpha);
+			npc.smoothY = InterpolationMath.lerp(npc.smoothY, ty, posAlpha);
+			npc.smoothZ = InterpolationMath.lerp(npc.smoothZ, tz, posAlpha);
+			npc.smoothYaw = InterpolationMath.lerpAngleRad(npc.smoothYaw, targetYaw, posAlpha);
+		}
+
+		double groundY = sampleGroundY(world, npc.smoothX, npc.smoothY, npc.smoothZ, ty);
+		NpcPosture prevPosture = npc.prevPosture;
+		NpcPosture posture = entry.posture();
+		boolean postureChanged = !newlyCreated && prevPosture != posture;
+		boolean newEvent = (entry.eventSeq() != npc.lastEventSeq)
+			&& (npc.lastEventSeq >= 0 || posture == NpcPosture.DEAD_CRUSHED || posture == NpcPosture.DEAD_TORN_OPEN);
+
+		npc.latestEntry = entry;
+		npc.ageS += dt;
+		if (npc.isLiving()) {
+			npc.deadAgeS = 0.0f;
+			npc.crushBlend = 0.0f;
+		} else {
+			npc.deadAgeS += dt;
+		}
+
+		// Handle posture transitions cleanly before solving current frame.
+		if (posture == NpcPosture.KNOCKED_DOWN || posture == NpcPosture.DEAD_INTACT) {
+			if (!npc.pbdInitialized || (postureChanged && prevPosture != NpcPosture.KNOCKED_DOWN)) {
+				initPbdFromCurrentPose(npc, entry, groundY);
+			}
+		} else {
+			if (posture == NpcPosture.GETTING_UP && (postureChanged || !npc.getUpSnapshotValid)) {
+				captureGetUpStartPose(npc, groundY);
+			}
+			if (posture == NpcPosture.STANDING || posture == NpcPosture.LEANING) {
+				npc.pbdInitialized = false;
+				npc.getUpSnapshotValid = false;
+			}
+		}
+
+		// Fire one-shot gore, detached limbs, blood pools, splatters, blood mist, and bloody tracks on eventSeq transitions.
+		if (newEvent || (postureChanged && (posture == NpcPosture.DEAD_CRUSHED || posture == NpcPosture.DEAD_TORN_OPEN))) {
+			if (posture == NpcPosture.DEAD_CRUSHED) {
+				onCrushEvent(npc, entry, groundY, vehicles, vfxPool);
+			} else if (posture == NpcPosture.DEAD_TORN_OPEN) {
+				onTornOpenEvent(npc, entry, groundY, vfxPool);
+			}
+		}
+		npc.lastEventSeq = entry.eventSeq();
+		npc.prevPosture = posture;
+
+		boolean underTank = isUnderAnyVehicle(npc.smoothX, npc.smoothZ, vehicles);
+
+		switch (posture) {
+			case STANDING -> solveStandingPose(npc, groundY);
+			case LEANING -> solveLeaningPose(npc, entry, groundY, dt);
+			case KNOCKED_DOWN, DEAD_INTACT -> solvePbdRagdoll(npc, entry, groundY, underTank, dt, world);
+			case GETTING_UP -> solveGettingUpPose(npc, entry, groundY);
+			case DEAD_CRUSHED -> solveCrushedPose(npc, entry, groundY, dt);
+			case DEAD_TORN_OPEN -> solveTornOpenPose(npc, entry, groundY, dt, world);
+		}
+
+		applyDestroyedLimbVisibility(npc, entry.destroyedZonesMask());
+		stepDetachedLimbs(npc, dt, world, vfxPool);
+		stepGibs(npc, dt, world, vfxPool);
+
+		if (newlyCreated) {
+			for (LimbPose lp : npc.limbs) {
+				lp.snapPrev();
+			}
+		}
+	}
+
+	private void solveStandingPose(TrackedNpc npc, double groundY) {
+		npc.smoothLeanProgress = 0.0f;
+		float yaw = npc.smoothYaw;
+		float breath = (float) Math.sin(npc.ageS * 2.3f + npc.npcId * 1.1f) * 0.014f;
+		Quaternionf baseRot = new Quaternionf().rotationY(yaw);
+
+		setLimbLocal(npc, SoldierLimb.TORSO, npc.smoothX, groundY, npc.smoothZ, baseRot,
+			0.0f, TORSO_CENTER_Y + breath, 0.0f, 0.0f, 0.0f, 0.0f);
+		setLimbLocal(npc, SoldierLimb.HEAD, npc.smoothX, groundY, npc.smoothZ, baseRot,
+			0.0f, HEAD_CENTER_Y + breath * 1.15f, 0.0f, 0.0f, (float) Math.sin(npc.ageS * 0.9f + npc.npcId) * 0.06f, 0.0f);
+		setLimbLocal(npc, SoldierLimb.LEFT_ARM, npc.smoothX, groundY, npc.smoothZ, baseRot,
+			SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f + breath, 0.0f, 0.04f, 0.0f, -0.07f);
+		setLimbLocal(npc, SoldierLimb.RIGHT_ARM, npc.smoothX, groundY, npc.smoothZ, baseRot,
+			-SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f + breath, 0.0f, -0.04f, 0.0f, 0.07f);
+		setLimbLocal(npc, SoldierLimb.LEFT_LEG, npc.smoothX, groundY, npc.smoothZ, baseRot,
+			HIP_HALF_X, LEG_LEN * 0.5f, 0.0f, 0.0f, 0.0f, 0.0f);
+		setLimbLocal(npc, SoldierLimb.RIGHT_LEG, npc.smoothX, groundY, npc.smoothZ, baseRot,
+			-HIP_HALF_X, LEG_LEN * 0.5f, 0.0f, 0.0f, 0.0f, 0.0f);
+	}
+
+	private void solveLeaningPose(TrackedNpc npc, RagdollNpcEntry entry, double groundY, float dt) {
+		float targetProg = Math.clamp(finiteOrZero(entry.animProgress()), 0.0f, 1.0f);
+		float alpha = InterpolationMath.expSmoothingAlpha(16.0f, dt);
+		npc.smoothLeanProgress = InterpolationMath.lerp(npc.smoothLeanProgress, targetProg, alpha);
+		float p = npc.smoothLeanProgress;
+
+		float leanDir = finiteOrZero(entry.leanDirRad());
+		float leanAngle = p * MAX_LEAN_RAD;
+		// Matches server lean_dir_vec(angle) = (sin(angle), 0, cos(angle)).
+		float lx = (float) Math.sin(leanDir);
+		float lz = (float) Math.cos(leanDir);
+
+		// Tipping world +Y toward (lx, 0, lz) pivots cleanly from the ankles around axis (lz, 0, -lx).
+		Quaternionf leanTilt = new Quaternionf().fromAxisAngleRad(lz, 0.0f, -lx, leanAngle);
+		Quaternionf yawQ = new Quaternionf().rotationY(npc.smoothYaw);
+		Quaternionf upperWorldRot = new Quaternionf(leanTilt).mul(yawQ).normalize();
+
+		// Pivot upper body from feet on the ground so torso & head lean away from the pushing tank hull.
+		Vector3f torsoPivot = upperWorldRot.transform(new Vector3f(0.0f, TORSO_CENTER_Y, 0.0f));
+		setLimbWorld(npc, SoldierLimb.TORSO,
+			npc.smoothX + torsoPivot.x, Math.max(groundY + 0.28, groundY + torsoPivot.y), npc.smoothZ + torsoPivot.z,
+			upperWorldRot);
+
+		Quaternionf headExtra = new Quaternionf().rotationX(0.18f * p);
+		Quaternionf headRot = new Quaternionf(upperWorldRot).mul(headExtra).normalize();
+		Vector3f headPivot = upperWorldRot.transform(new Vector3f(0.0f, HEAD_CENTER_Y, 0.0f));
+		setLimbWorld(npc, SoldierLimb.HEAD,
+			npc.smoothX + headPivot.x, Math.max(groundY + 0.35, groundY + headPivot.y), npc.smoothZ + headPivot.z,
+			headRot);
+
+		// Instinctive bracing arms flailing backward/outward against the oncoming tank.
+		Vector3f lShoulder = upperWorldRot.transform(new Vector3f(SHOULDER_HALF_X, SHOULDER_Y, 0.0f));
+		Quaternionf lArmRot = new Quaternionf(upperWorldRot).rotateX(0.78f * p).rotateZ(-0.58f * p).normalize();
+		Vector3f lArmOff = lArmRot.transform(new Vector3f(0.0f, -ARM_LEN * 0.5f, 0.0f));
+		setLimbWorld(npc, SoldierLimb.LEFT_ARM,
+			npc.smoothX + lShoulder.x + lArmOff.x,
+			Math.max(groundY + 0.14, groundY + lShoulder.y + lArmOff.y),
+			npc.smoothZ + lShoulder.z + lArmOff.z,
+			lArmRot);
+
+		Vector3f rShoulder = upperWorldRot.transform(new Vector3f(-SHOULDER_HALF_X, SHOULDER_Y, 0.0f));
+		Quaternionf rArmRot = new Quaternionf(upperWorldRot).rotateX(0.62f * p).rotateZ(0.66f * p).normalize();
+		Vector3f rArmOff = rArmRot.transform(new Vector3f(0.0f, -ARM_LEN * 0.5f, 0.0f));
+		setLimbWorld(npc, SoldierLimb.RIGHT_ARM,
+			npc.smoothX + rShoulder.x + rArmOff.x,
+			Math.max(groundY + 0.14, groundY + rShoulder.y + rArmOff.y),
+			npc.smoothZ + rShoulder.z + rArmOff.z,
+			rArmRot);
+
+		// Asymmetric stumbling stride: one foot plants rearward to brace, the other steps along leanDir.
+		Vector3f hipCenter = upperWorldRot.transform(new Vector3f(0.0f, HIP_Y, 0.0f));
+		Vector3f leftVec = yawQ.transform(new Vector3f(1.0f, 0.0f, 0.0f));
+		double lHipX = npc.smoothX + hipCenter.x + leftVec.x * HIP_HALF_X;
+		double lHipY = Math.max(groundY + 0.25, groundY + hipCenter.y);
+		double lHipZ = npc.smoothZ + hipCenter.z + leftVec.z * HIP_HALF_X;
+		double lFootX = npc.smoothX + leftVec.x * (HIP_HALF_X + 0.06f * p) - lx * (0.20f * p);
+		double lFootZ = npc.smoothZ + leftVec.z * (HIP_HALF_X + 0.06f * p) - lz * (0.20f * p);
+		placeLimbBetween(npc, SoldierLimb.LEFT_LEG, lHipX, lHipY, lHipZ, lFootX, groundY + 0.04, lFootZ, leftVec);
+
+		double rHipX = npc.smoothX + hipCenter.x - leftVec.x * HIP_HALF_X;
+		double rHipY = Math.max(groundY + 0.25, groundY + hipCenter.y);
+		double rHipZ = npc.smoothZ + hipCenter.z - leftVec.z * HIP_HALF_X;
+		double rFootX = npc.smoothX - leftVec.x * (HIP_HALF_X + 0.08f * p) + lx * (0.34f * p);
+		double rFootZ = npc.smoothZ - leftVec.z * (HIP_HALF_X + 0.08f * p) + lz * (0.34f * p);
+		placeLimbBetween(npc, SoldierLimb.RIGHT_LEG, rHipX, rHipY, rHipZ, rFootX, groundY + 0.05, rFootZ, leftVec);
+	}
+
+	private void initPbdFromCurrentPose(TrackedNpc npc, RagdollNpcEntry entry, double groundY) {
+		float yaw = npc.smoothYaw;
+		float leanDir = finiteOrZero(entry.leanDirRad());
+		float lx = (float) Math.sin(leanDir);
+		float lz = (float) Math.cos(leanDir);
+		float leftX = lz;
+		float leftZ = -lx;
+
+		float[] vel = entry.vel();
+		float[] imp = entry.impulse();
+		float vx = clampSpeed(finiteOrZero(vel[0]) + finiteOrZero(imp[0]) * 0.45f);
+		float vy = clampSpeed(Math.max(-1.0f, finiteOrZero(vel[1]) + finiteOrZero(imp[1]) * 0.35f));
+		float vz = clampSpeed(finiteOrZero(vel[2]) + finiteOrZero(imp[2]) * 0.45f);
+
+		double bx = npc.smoothX;
+		double bz = npc.smoothZ;
+		boolean hadLean = npc.limbs[SoldierLimb.TORSO.index].y > groundY + 0.25 && npc.prevPosture == NpcPosture.LEANING;
+		if (hadLean) {
+			LimbPose torso = npc.limbs[SoldierLimb.TORSO.index];
+			LimbPose head = npc.limbs[SoldierLimb.HEAD.index];
+			LimbPose lArm = npc.limbs[SoldierLimb.LEFT_ARM.index];
+			LimbPose rArm = npc.limbs[SoldierLimb.RIGHT_ARM.index];
+			LimbPose lLeg = npc.limbs[SoldierLimb.LEFT_LEG.index];
+			LimbPose rLeg = npc.limbs[SoldierLimb.RIGHT_LEG.index];
+
+			Vector3f tUp = torso.rot.transform(new Vector3f(0.0f, 1.0f, 0.0f));
+			npc.nodes[N_PELVIS].set(torso.x - tUp.x * 0.34, Math.max(groundY + 0.16, torso.y - tUp.y * 0.34), torso.z - tUp.z * 0.34, vx * 0.85f, vy, vz * 0.85f);
+			npc.nodes[N_CHEST].set(torso.x + tUp.x * 0.34, Math.max(groundY + 0.20, torso.y + tUp.y * 0.34), torso.z + tUp.z * 0.34, vx * 1.10f, vy + 0.4f, vz * 1.10f);
+			npc.nodes[N_HEAD].set(head.x, Math.max(groundY + 0.24, head.y), head.z, vx * 1.18f, vy + 0.5f, vz * 1.18f);
+			npc.nodes[N_LHAND].set(lArm.x + leftX * 0.22, Math.max(groundY + 0.14, lArm.y), lArm.z + leftZ * 0.22, vx + leftX * 1.1f, vy + 0.5f, vz + leftZ * 1.1f);
+			npc.nodes[N_RHAND].set(rArm.x - leftX * 0.22, Math.max(groundY + 0.14, rArm.y), rArm.z - leftZ * 0.22, vx - leftX * 1.1f, vy + 0.4f, vz - leftZ * 1.1f);
+			npc.nodes[N_LFOOT].set(lLeg.x, Math.max(groundY + 0.13, lLeg.y - 0.32), lLeg.z, vx * 0.5f, vy * 0.3f, vz * 0.5f);
+			npc.nodes[N_RFOOT].set(rLeg.x, Math.max(groundY + 0.13, rLeg.y - 0.32), rLeg.z, vx * 0.6f, vy * 0.3f, vz * 0.6f);
+		} else {
+			// Initialize falling into a natural asymmetric sprawl with head along lean_dir_vec(leanDir).
+			float fallX = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lx : (float) Math.sin(yaw);
+			float fallZ = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lz : (float) Math.cos(yaw);
+			float sideX = fallZ;
+			float sideZ = -fallX;
+			float jitter = ((npc.npcId * 37) & 7) * 0.04f - 0.14f;
+
+			npc.nodes[N_PELVIS].set(bx, groundY + 0.62, bz, vx * 0.90f, vy, vz * 0.90f);
+			npc.nodes[N_CHEST].set(bx + fallX * 0.44, groundY + 0.86, bz + fallZ * 0.44, vx * 1.12f, vy + 0.3f, vz * 1.12f);
+			npc.nodes[N_HEAD].set(bx + fallX * 0.72, groundY + 1.02, bz + fallZ * 0.72, vx * 1.20f, vy + 0.4f, vz * 1.20f);
+			npc.nodes[N_LHAND].set(bx + fallX * 0.55 + sideX * (0.62 + jitter), groundY + 0.78, bz + fallZ * 0.55 + sideZ * (0.62 + jitter),
+				vx + sideX * 1.4f, vy + 0.5f, vz + sideZ * 1.4f);
+			npc.nodes[N_RHAND].set(bx + fallX * 0.35 - sideX * (0.68 - jitter), groundY + 0.72, bz + fallZ * 0.35 - sideZ * (0.68 - jitter),
+				vx - sideX * 1.5f, vy + 0.4f, vz - sideZ * 1.5f);
+			npc.nodes[N_LFOOT].set(bx - fallX * 0.52 + sideX * 0.22, groundY + 0.22, bz - fallZ * 0.52 + sideZ * 0.22,
+				vx * 0.65f + sideX * 0.4f, vy * 0.25f, vz * 0.65f + sideZ * 0.4f);
+			npc.nodes[N_RFOOT].set(bx - fallX * 0.46 - sideX * 0.28, groundY + 0.24, bz - fallZ * 0.46 - sideZ * 0.28,
+				vx * 0.70f - sideX * 0.5f, vy * 0.25f, vz * 0.70f - sideZ * 0.5f);
+		}
+		npc.pbdInitialized = true;
+	}
+
+	private void solvePbdRagdoll(
+		TrackedNpc npc,
+		RagdollNpcEntry entry,
+		double fallbackGroundY,
+		boolean underTank,
+		float dt,
+		SolidBlockQuery world
+	) {
+		float dtSub = dt / PBD_SUBSTEPS;
+		float[] srvVel = entry.vel();
+		float svx = clampSpeed(finiteOrZero(srvVel[0]));
+		float svz = clampSpeed(finiteOrZero(srvVel[2]));
+
+		double[] preX = new double[NODE_COUNT];
+		double[] preY = new double[NODE_COUNT];
+		double[] preZ = new double[NODE_COUNT];
+		double[] groundPerNode = new double[NODE_COUNT];
+
+		for (int sub = 0; sub < PBD_SUBSTEPS; sub++) {
+			for (int i = 0; i < NODE_COUNT; i++) {
+				PbdNode n = npc.nodes[i];
+				preX[i] = n.x;
+				preY[i] = n.y;
+				preZ[i] = n.z;
+
+				n.vy -= GRAVITY_MPS2 * dtSub;
+				n.vx *= 0.96f;
+				n.vy *= 0.96f;
+				n.vz *= 0.96f;
+				n.vx = clampSpeed(n.vx);
+				n.vy = clampSpeed(n.vy);
+				n.vz = clampSpeed(n.vz);
+
+				n.x += n.vx * dtSub;
+				n.y += n.vy * dtSub;
+				n.z += n.vz * dtSub;
+				groundPerNode[i] = sampleGroundY(world, n.x, n.y, n.z, fallbackGroundY);
+			}
+
+			// Softly anchor pelvis XZ to authoritative server position so ragdoll tracks tank shove smoothly.
+			PbdNode pelvis = npc.nodes[N_PELVIS];
+			double pullDx = npc.smoothX - pelvis.x;
+			double pullDz = npc.smoothZ - pelvis.z;
+			double shiftX = Math.clamp(pullDx * 0.32, -0.35, 0.35);
+			double shiftZ = Math.clamp(pullDz * 0.32, -0.35, 0.35);
+			pelvis.x += shiftX;
+			pelvis.z += shiftZ;
+			// Carry upper/lower nodes partially so server slide doesn't stretch the skeleton.
+			for (int i = 1; i < NODE_COUNT; i++) {
+				npc.nodes[i].x += shiftX * 0.55;
+				npc.nodes[i].z += shiftZ * 0.55;
+			}
+
+			// 3-iteration unconditionally stable soft PBD distance & anti-collapse constraints.
+			for (int iter = 0; iter < PBD_CONSTRAINT_ITERS; iter++) {
+				enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_CHEST], 0.66, 0.85, 0.50);
+				enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_HEAD], 0.34, 0.85, 0.30);
+				enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_LHAND], 0.72, 0.72, 0.25);
+				enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_RHAND], 0.72, 0.72, 0.25);
+				enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_LFOOT], 0.72, 0.75, 0.25);
+				enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_RFOOT], 0.72, 0.75, 0.25);
+
+				// Keep splayed limbs organically separated (never collapses into a stick or crumpled ball).
+				enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_HEAD], 0.82, 0.65);
+				enforceMinDistance(npc.nodes[N_LFOOT], npc.nodes[N_RFOOT], 0.34, 0.45);
+				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_RHAND], 0.68, 0.45);
+				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_LFOOT], 0.55, 0.30);
+				enforceMinDistance(npc.nodes[N_RHAND], npc.nodes[N_RFOOT], 0.55, 0.30);
+
+				// Enforce ground & under-tank belly clearance inside every iteration.
+				for (int i = 0; i < NODE_COUNT; i++) {
+					PbdNode n = npc.nodes[i];
+					double minY = groundPerNode[i] + n.clearance;
+					if (n.y < minY) {
+						n.y = minY;
+					}
+					if (underTank) {
+						double maxY = Math.max(minY, groundPerNode[i] + UNDER_TANK_CLEARANCE_Y);
+						if (n.y > maxY) {
+							n.y = maxY;
+						}
+					}
+				}
+			}
+
+			// Derive damped PBD velocities with strong ground friction + sleep threshold (ZERO jitter!).
+			float invDt = 1.0f / dtSub;
+			for (int i = 0; i < NODE_COUNT; i++) {
+				PbdNode n = npc.nodes[i];
+				double minY = groundPerNode[i] + n.clearance;
+				boolean onGround = n.y <= minY + 0.018;
+				if (n.y < minY) {
+					n.y = minY;
+				}
+				float nvx = (float) ((n.x - preX[i]) * invDt) * 0.94f;
+				float nvy = (float) ((n.y - preY[i]) * invDt) * 0.94f;
+				float nvz = (float) ((n.z - preZ[i]) * invDt) * 0.94f;
+				if (onGround) {
+					nvx = InterpolationMath.lerp(nvx, svx, 0.18f) * 0.70f;
+					nvz = InterpolationMath.lerp(nvz, svz, 0.18f) * 0.70f;
+					if (nvy < 0.0f) {
+						nvy = 0.0f;
+					} else {
+						nvy *= 0.25f;
+					}
+					if (nvx * nvx + nvy * nvy + nvz * nvz < 0.015f) {
+						nvx = 0.0f;
+						nvy = 0.0f;
+						nvz = 0.0f;
+					}
+				}
+				n.vx = clampSpeed(nvx);
+				n.vy = clampSpeed(nvy);
+				n.vz = clampSpeed(nvz);
+			}
+		}
+
+		// Map the 7 solved PBD nodes onto the 6 articulated soldier limbs!
+		PbdNode pelvis = npc.nodes[N_PELVIS];
+		PbdNode chest = npc.nodes[N_CHEST];
+		PbdNode head = npc.nodes[N_HEAD];
+		PbdNode lHand = npc.nodes[N_LHAND];
+		PbdNode rHand = npc.nodes[N_RHAND];
+		PbdNode lFoot = npc.nodes[N_LFOOT];
+		PbdNode rFoot = npc.nodes[N_RFOOT];
+
+		Vector3f spine = new Vector3f(
+			(float) (chest.x - pelvis.x),
+			(float) (chest.y - pelvis.y),
+			(float) (chest.z - pelvis.z)
+		);
+		if (spine.lengthSquared() < 1e-6f) {
+			spine.set((float) Math.sin(npc.smoothYaw), 0.0f, (float) Math.cos(npc.smoothYaw));
+		} else {
+			spine.normalize();
+		}
+		Vector3f lateralHint = new Vector3f(
+			(float) (lHand.x - rHand.x),
+			(float) (lHand.y - rHand.y),
+			(float) (lHand.z - rHand.z)
+		);
+		if (lateralHint.lengthSquared() < 1e-4f) {
+			lateralHint.set((float) Math.cos(npc.smoothYaw), 0.0f, -(float) Math.sin(npc.smoothYaw));
+		}
+
+		Quaternionf torsoRot = buildLimbBasis(spine, lateralHint);
+		Vector3f leftAxis = torsoRot.transform(new Vector3f(1.0f, 0.0f, 0.0f)).normalize();
+
+		double torsoCx = 0.5 * (pelvis.x + chest.x);
+		double torsoCy = Math.max(fallbackGroundY + 0.14, 0.5 * (pelvis.y + chest.y));
+		double torsoCz = 0.5 * (pelvis.z + chest.z);
+		setLimbWorld(npc, SoldierLimb.TORSO, torsoCx, torsoCy, torsoCz, torsoRot);
+
+		Vector3f neckDir = new Vector3f(
+			(float) (head.x - chest.x),
+			(float) (head.y - chest.y),
+			(float) (head.z - chest.z)
+		);
+		Quaternionf headRot = neckDir.lengthSquared() > 1e-5f
+			? buildLimbBasis(neckDir.normalize(), leftAxis)
+			: new Quaternionf(torsoRot);
+		setLimbWorld(npc, SoldierLimb.HEAD, head.x, Math.max(fallbackGroundY + 0.23, head.y), head.z, headRot);
+
+		double lShX = chest.x + leftAxis.x * SHOULDER_HALF_X;
+		double lShY = chest.y + leftAxis.y * SHOULDER_HALF_X;
+		double lShZ = chest.z + leftAxis.z * SHOULDER_HALF_X;
+		placeLimbBetween(npc, SoldierLimb.LEFT_ARM, lShX, lShY, lShZ, lHand.x, lHand.y, lHand.z, leftAxis);
+
+		double rShX = chest.x - leftAxis.x * SHOULDER_HALF_X;
+		double rShY = chest.y - leftAxis.y * SHOULDER_HALF_X;
+		double rShZ = chest.z - leftAxis.z * SHOULDER_HALF_X;
+		placeLimbBetween(npc, SoldierLimb.RIGHT_ARM, rShX, rShY, rShZ, rHand.x, rHand.y, rHand.z, leftAxis);
+
+		double lHipX = pelvis.x + leftAxis.x * HIP_HALF_X;
+		double lHipY = pelvis.y + leftAxis.y * HIP_HALF_X;
+		double lHipZ = pelvis.z + leftAxis.z * HIP_HALF_X;
+		placeLimbBetween(npc, SoldierLimb.LEFT_LEG, lHipX, lHipY, lHipZ, lFoot.x, lFoot.y, lFoot.z, leftAxis);
+
+		double rHipX = pelvis.x - leftAxis.x * HIP_HALF_X;
+		double rHipY = pelvis.y - leftAxis.y * HIP_HALF_X;
+		double rHipZ = pelvis.z - leftAxis.z * HIP_HALF_X;
+		placeLimbBetween(npc, SoldierLimb.RIGHT_LEG, rHipX, rHipY, rHipZ, rFoot.x, rFoot.y, rFoot.z, leftAxis);
+	}
+
+	private void captureGetUpStartPose(TrackedNpc npc, double groundY) {
+		if (npc.pbdInitialized) {
+			for (int i = 0; i < npc.limbs.length; i++) {
+				npc.getUpStart[i].copyFrom(npc.limbs[i]);
+			}
+		} else {
+			// Default prone starting pose if spawned directly into GETTING_UP.
+			LimbPose[] prone = computeProneRecoveryPose(npc.smoothX, groundY, npc.smoothZ, npc.smoothYaw);
+			for (int i = 0; i < npc.limbs.length; i++) {
+				npc.getUpStart[i].copyFrom(prone[i]);
+			}
+		}
+		npc.getUpSnapshotValid = true;
+	}
+
+	private void solveGettingUpPose(TrackedNpc npc, RagdollNpcEntry entry, double groundY) {
+		float p = Math.clamp(finiteOrZero(entry.animProgress()), 0.0f, 1.0f);
+		double bx = npc.smoothX;
+		double bz = npc.smoothZ;
+		float yaw = npc.smoothYaw;
+
+		LimbPose[] stageA;
+		LimbPose[] stageB;
+		float u;
+		if (p <= 0.35f) {
+			// Stage 1 (0.00..0.35): roll chest prone/angled, tuck knees, plant arms on ground.
+			u = smoothstep01(p / 0.35f);
+			stageA = npc.getUpStart;
+			stageB = computeAllFoursPose(bx, groundY, bz, yaw);
+		} else if (p <= 0.75f) {
+			// Stage 2 (0.35..0.75): push torso upward onto crouched knee/feet stance.
+			u = smoothstep01((p - 0.35f) / 0.40f);
+			stageA = computeAllFoursPose(bx, groundY, bz, yaw);
+			stageB = computeCrouchedRisePose(bx, groundY, bz, yaw);
+		} else {
+			// Stage 3 (0.75..1.00): rise smoothly upright into standing posture.
+			u = smoothstep01((p - 0.75f) / 0.25f);
+			stageA = computeCrouchedRisePose(bx, groundY, bz, yaw);
+			stageB = computeStandingPoseArray(bx, groundY, bz, yaw);
+		}
+
+		Quaternionf blendedRot = new Quaternionf();
+		for (SoldierLimb limb : SoldierLimb.values()) {
+			int idx = limb.index;
+			LimbPose a = stageA[idx];
+			LimbPose b = stageB[idx];
+			double x = InterpolationMath.lerp(a.x, b.x, u);
+			double y = Math.max(groundY + 0.11, InterpolationMath.lerp(a.y, b.y, u));
+			double z = InterpolationMath.lerp(a.z, b.z, u);
+			a.rot.slerp(b.rot, u, blendedRot).normalize();
+			setLimbWorld(npc, limb, x, y, z, blendedRot);
+		}
+	}
+
+	private void solveCrushedPose(TrackedNpc npc, RagdollNpcEntry entry, double groundY, float dt) {
+		npc.crushBlend = Math.min(1.0f, npc.crushBlend + dt / 0.18f);
+		float b = smoothstep01(npc.crushBlend);
+		float scaleThick = InterpolationMath.lerp(1.0f, CRUSH_SCALE_THICK, b);
+		float scaleWide = InterpolationMath.lerp(1.0f, CRUSH_SCALE_WIDE, b);
+
+		// Press squashed torso & limbs flush on groundY + 0.04 m (strictly below tank track bottom!).
+		float yaw = npc.smoothYaw;
+		Quaternionf flatRot = new Quaternionf().rotationY(yaw).rotateX((float) (Math.PI * 0.5)).normalize();
+
+		// Local Z becomes world +Y when rotated by +PI/2 around X -> squash sizeZ, widen sizeX!
+		setCrushedLimb(npc, SoldierLimb.TORSO, npc.smoothX, groundY + 0.02 + 0.15 * scaleThick, npc.smoothZ, flatRot,
+			0.0f, 0.0f, 0.0f, scaleWide, 1.05f, scaleThick);
+
+		setCrushedLimb(npc, SoldierLimb.HEAD, npc.smoothX, groundY + 0.02 + 0.24 * scaleThick, npc.smoothZ, flatRot,
+			0.0f, 0.56f, 0.0f, scaleWide, 1.02f, scaleThick);
+
+		Quaternionf lArmRot = new Quaternionf(flatRot).rotateZ(-0.45f).normalize();
+		setCrushedLimb(npc, SoldierLimb.LEFT_ARM, npc.smoothX, groundY + 0.02 + 0.12 * scaleThick, npc.smoothZ, flatRot,
+			0.46f, 0.10f, 0.0f, lArmRot, scaleWide, 1.02f, scaleThick);
+
+		Quaternionf rArmRot = new Quaternionf(flatRot).rotateZ(0.52f).normalize();
+		setCrushedLimb(npc, SoldierLimb.RIGHT_ARM, npc.smoothX, groundY + 0.02 + 0.12 * scaleThick, npc.smoothZ, flatRot,
+			-0.48f, 0.06f, 0.0f, rArmRot, scaleWide, 1.02f, scaleThick);
+
+		Quaternionf lLegRot = new Quaternionf(flatRot).rotateZ(0.18f).normalize();
+		setCrushedLimb(npc, SoldierLimb.LEFT_LEG, npc.smoothX, groundY + 0.02 + 0.135 * scaleThick, npc.smoothZ, flatRot,
+			0.22f, -0.72f, 0.0f, lLegRot, scaleWide, 1.02f, scaleThick);
+
+		Quaternionf rLegRot = new Quaternionf(flatRot).rotateZ(-0.24f).normalize();
+		setCrushedLimb(npc, SoldierLimb.RIGHT_LEG, npc.smoothX, groundY + 0.02 + 0.135 * scaleThick, npc.smoothZ, flatRot,
+			-0.24f, -0.70f, 0.0f, rLegRot, scaleWide, 1.02f, scaleThick);
+	}
+
+	private void solveTornOpenPose(
+		TrackedNpc npc,
+		RagdollNpcEntry entry,
+		double groundY,
+		float dt,
+		SolidBlockQuery world
+	) {
+		npc.tornTumbleAgeS += dt;
+		// Smoothly settle face-up (supine) on the grass so the gaping hollow torso hole faces straight up!
+		float settleT = smoothstep01(npc.tornTumbleAgeS / 0.42f);
+		float yaw = npc.smoothYaw + (float) Math.PI + 0.18f * (1.0f - settleT);
+		float pitch = InterpolationMath.lerp(-0.55f, (float) (-Math.PI * 0.5), settleT);
+		float roll = (1.0f - settleT) * 0.25f;
+		Quaternionf supineRot = new Quaternionf().rotationY(yaw).rotateX(pitch).rotateZ(roll).normalize();
+
+		double liftY = (1.0 - settleT) * Math.max(0.0, Math.min(0.65, npc.tornVelY * 0.12));
+		double torsoY = groundY + 0.135 + liftY;
+
+		setLimbWorld(npc, SoldierLimb.TORSO, npc.smoothX, torsoY, npc.smoothZ, supineRot);
+
+		Vector3f headOff = supineRot.transform(new Vector3f(0.0f, 0.59f, 0.0f));
+		setLimbWorld(npc, SoldierLimb.HEAD,
+			npc.smoothX + headOff.x, Math.max(groundY + 0.23, torsoY + headOff.y), npc.smoothZ + headOff.z,
+			new Quaternionf(supineRot).rotateZ(0.16f).normalize());
+
+		Vector3f lArmOff = supineRot.transform(new Vector3f(0.46f, 0.06f, 0.0f));
+		setLimbWorld(npc, SoldierLimb.LEFT_ARM,
+			npc.smoothX + lArmOff.x, Math.max(groundY + 0.11, torsoY + lArmOff.y), npc.smoothZ + lArmOff.z,
+			new Quaternionf(supineRot).rotateZ(-0.52f).normalize());
+
+		Vector3f rArmOff = supineRot.transform(new Vector3f(-0.48f, 0.04f, 0.0f));
+		setLimbWorld(npc, SoldierLimb.RIGHT_ARM,
+			npc.smoothX + rArmOff.x, Math.max(groundY + 0.11, torsoY + rArmOff.y), npc.smoothZ + rArmOff.z,
+			new Quaternionf(supineRot).rotateZ(0.58f).normalize());
+
+		Vector3f lLegOff = supineRot.transform(new Vector3f(0.20f, -0.71f, 0.0f));
+		setLimbWorld(npc, SoldierLimb.LEFT_LEG,
+			npc.smoothX + lLegOff.x, Math.max(groundY + 0.12, torsoY + lLegOff.y), npc.smoothZ + lLegOff.z,
+			new Quaternionf(supineRot).rotateZ(0.22f).normalize());
+
+		Vector3f rLegOff = supineRot.transform(new Vector3f(-0.22f, -0.70f, 0.0f));
+		setLimbWorld(npc, SoldierLimb.RIGHT_LEG,
+			npc.smoothX + rLegOff.x, Math.max(groundY + 0.12, torsoY + rLegOff.y), npc.smoothZ + rLegOff.z,
+			new Quaternionf(supineRot).rotateZ(-0.26f).normalize());
+	}
+
+	private void onCrushEvent(
+		TrackedNpc npc,
+		RagdollNpcEntry entry,
+		double groundY,
+		Collection<VehicleClientEntity> vehicles,
+		MuzzleBlastPool vfxPool
+	) {
+		double cx = npc.smoothX;
+		double cz = npc.smoothZ;
+		double bloodY = groundY + BLOOD_GROUND_EPS;
+
+		float[] imp = entry.impulse();
+		float dirX = finiteOrZero(imp[0]);
+		float dirZ = finiteOrZero(imp[2]);
+		float dirLen = (float) Math.hypot(dirX, dirZ);
+		if (dirLen < 0.1f) {
+			dirX = (float) Math.sin(npc.smoothYaw);
+			dirZ = (float) Math.cos(npc.smoothYaw);
+		} else {
+			dirX /= dirLen;
+			dirZ /= dirLen;
+		}
+		float sideX = -dirZ;
+		float sideZ = dirX;
+		float crushYaw = (float) Math.atan2(dirX, dirZ);
+
+		// Growing dark-crimson blood pool beneath the crushed body (0.35 m -> 1.45 m over 2.5 s).
+		if (vfxPool != null) {
+			vfxPool.spawnBloodPool(cx, bloodY, cz, crushYaw, 0.35f, 1.45f, 2.5f, 0.92f);
+
+			// Notify nearest rolling tank so its tracks leave bloody tread prints for ~6.5 m!
+			VehicleClientEntity nearestVeh = findNearestVehicle(cx, cz, vehicles, 6.5);
+			if (nearestVeh != null) {
+				vfxPool.markVehicleTracksBloody(nearestVeh.vehicleId(), 6.5f);
+			}
+			// Stamp immediate crimson tread smears across the crush spot.
+			for (int k = 0; k < 2; k++) {
+				double offset = (k - 0.5) * 0.75;
+				vfxPool.spawnTrackMark(
+					cx + dirX * offset, bloodY + 0.002 * k, cz + dirZ * offset,
+					crushYaw, 0.62f, 0.85f,
+					0x76070C, 0.84f, MuzzleBlastPool.TRACK_MARK_LIFETIME_S
+				);
+			}
+		}
+
+		// Head explosion under tank track: burst 16 meat/skull gibs + lateral arterial blood mist & splatter!
+		if ((entry.destroyedZonesMask() & BIT_HEAD) != 0) {
+			LimbPose headPose = npc.limbs[SoldierLimb.HEAD.index];
+			double hx = headPose.y > groundY ? headPose.x : cx;
+			double hz = headPose.y > groundY ? headPose.z : cz;
+			double hy = groundY + 0.18;
+
+			for (int i = 0; i < 16; i++) {
+				float sideSign = (i & 1) == 0 ? 1.0f : -1.0f;
+				float spread = (nextUnit() - 0.5f) * 1.4f;
+				float spd = 2.6f + nextUnit() * 4.4f;
+				float gvx = sideX * sideSign * spd + dirX * spread;
+				float gvy = 1.2f + nextUnit() * 2.4f;
+				float gvz = sideZ * sideSign * spd + dirZ * spread;
+				float sizeM = (i % 4 == 0) ? 0.12f : (0.075f + nextUnit() * 0.045f);
+				int col = (i % 5 == 0) ? COL_RIB_BONE : GIB_PALETTE[i % GIB_PALETTE.length];
+				npc.gibs.add(new GibParticle(
+					hx, hy, hz, gvx, gvy, gvz,
+					(nextUnit() - 0.5f) * 14.0f, (nextUnit() - 0.5f) * 14.0f, (nextUnit() - 0.5f) * 14.0f,
+					sizeM, col
+				));
+			}
+
+			if (vfxPool != null) {
+				for (int i = 0; i < 6; i++) {
+					float sideSign = (i & 1) == 0 ? 1.0f : -1.0f;
+					float spd = 2.4f + nextUnit() * 2.8f;
+					vfxPool.spawnBloodMist(
+						hx, hy + 0.06, hz,
+						sideX * sideSign * spd + (nextUnit() - 0.5f) * 0.8f,
+						0.85f + nextUnit() * 1.1f,
+						sideZ * sideSign * spd + (nextUnit() - 0.5f) * 0.8f,
+						0.18f, 0.85f + nextUnit() * 0.35f,
+						0.65f + nextUnit() * 0.35f
+					);
+				}
+				// Lateral arterial spray streaks shooting out from under the track.
+				float sprayYawPos = (float) Math.atan2(sideX, sideZ);
+				float sprayYawNeg = (float) Math.atan2(-sideX, -sideZ);
+				vfxPool.spawnBloodSplatter(
+					hx + sideX * 0.85, bloodY + 0.002, hz + sideZ * 0.85,
+					sprayYawPos, 0.38f, 0.92f, 0.88f
+				);
+				vfxPool.spawnBloodSplatter(
+					hx - sideX * 0.85, bloodY + 0.003, hz - sideZ * 0.85,
+					sprayYawNeg, 0.34f, 0.82f, 0.84f
+				);
+			}
+		}
+	}
+
+	private void onTornOpenEvent(
+		TrackedNpc npc,
+		RagdollNpcEntry entry,
+		double groundY,
+		MuzzleBlastPool vfxPool
+	) {
+		npc.tornTumbleAgeS = 0.0f;
+		double cx = npc.smoothX;
+		double cy = Math.max(groundY + 0.95, npc.limbs[SoldierLimb.TORSO.index].y);
+		double cz = npc.smoothZ;
+		double bloodY = groundY + BLOOD_GROUND_EPS;
+
+		float[] imp = entry.impulse();
+		float ix = clampSpeed(finiteOrZero(imp[0]));
+		float iy = clampSpeed(finiteOrZero(imp[1]));
+		float iz = clampSpeed(finiteOrZero(imp[2]));
+		npc.tornVelX = ix;
+		npc.tornVelY = Math.max(1.5f, iy);
+		npc.tornVelZ = iz;
+
+		float dirX = ix;
+		float dirZ = iz;
+		float dirLen = (float) Math.hypot(dirX, dirZ);
+		if (dirLen < 0.2f) {
+			dirX = (float) Math.sin(npc.smoothYaw);
+			dirZ = (float) Math.cos(npc.smoothYaw);
+		} else {
+			dirX /= dirLen;
+			dirZ /= dirLen;
+		}
+		float exitYaw = (float) Math.atan2(dirX, dirZ);
+
+		// Launch any destroyed non-torso limbs as physically severed tumbling limbs leaving blood trails!
+		int mask = entry.destroyedZonesMask();
+		for (SoldierLimb limb : SoldierLimb.values()) {
+			if (limb == SoldierLimb.TORSO || (mask & limb.zoneBitMask) == 0) {
+				continue;
+			}
+			LimbPose lp = npc.limbs[limb.index];
+			double lx = lp.y > groundY ? lp.x : cx;
+			double ly = lp.y > groundY ? lp.y : cy;
+			double lz = lp.y > groundY ? lp.z : cz;
+			double angle = (2.0 * Math.PI * limb.index) / 6.0 + nextUnit() * 0.6;
+			float scatterSpd = 2.8f + nextUnit() * 3.2f;
+			float lvx = ix * 0.65f + (float) Math.cos(angle) * scatterSpd;
+			float lvy = Math.max(2.2f, iy * 0.55f + 2.4f) + nextUnit() * 1.6f;
+			float lvz = iz * 0.65f + (float) Math.sin(angle) * scatterSpd;
+			npc.detachedLimbs.add(new DetachedLimb(
+				limb, lx, ly, lz, lvx, lvy, lvz,
+				(nextUnit() - 0.5f) * 14.0f,
+				(nextUnit() - 0.5f) * 12.0f,
+				(nextUnit() - 0.5f) * 14.0f,
+				lp.rot
+			));
+		}
+
+		// Dramatic burst of 24 crimson gibs from the blown-open torso cavity!
+		for (int i = 0; i < 24; i++) {
+			double theta = (2.0 * Math.PI * i) / 24.0 + nextUnit() * 0.35;
+			float radialSpd = 2.2f + nextUnit() * 4.6f;
+			float gvx = ix * 0.55f + (float) Math.cos(theta) * radialSpd;
+			float gvy = Math.max(1.4f, iy * 0.4f) + 1.4f + nextUnit() * 3.4f;
+			float gvz = iz * 0.55f + (float) Math.sin(theta) * radialSpd;
+			float sizeM = (i % 4 == 0) ? 0.14f : (0.08f + nextUnit() * 0.05f);
+			int col = (i % 6 == 0) ? COL_RIB_BONE : GIB_PALETTE[i % GIB_PALETTE.length];
+			npc.gibs.add(new GibParticle(
+				cx + (nextUnit() - 0.5f) * 0.25,
+				cy + (nextUnit() - 0.5f) * 0.25,
+				cz + (nextUnit() - 0.5f) * 0.25,
+				gvx, gvy, gvz,
+				(nextUnit() - 0.5f) * 16.0f, (nextUnit() - 0.5f) * 16.0f, (nextUnit() - 0.5f) * 16.0f,
+				sizeM, col
+			));
+		}
+
+		// Volumetric red blood-mist puffs + large growing pool + directional exit-trajectory spray decals!
+		if (vfxPool != null) {
+			for (int i = 0; i < 10; i++) {
+				double theta = (2.0 * Math.PI * i) / 10.0 + nextUnit() * 0.4;
+				float rSpd = 1.6f + nextUnit() * 2.8f;
+				vfxPool.spawnBloodMist(
+					cx, cy, cz,
+					dirX * (2.6f + nextUnit() * 2.8f) + (float) Math.cos(theta) * rSpd,
+					0.9f + nextUnit() * 1.8f,
+					dirZ * (2.6f + nextUnit() * 2.8f) + (float) Math.sin(theta) * rSpd,
+					0.28f + nextUnit() * 0.14f,
+					1.35f + nextUnit() * 0.55f,
+					0.95f + nextUnit() * 0.55f
+				);
+			}
+			vfxPool.spawnBloodPool(cx, bloodY, cz, exitYaw, 0.42f, 1.70f, 2.5f, 0.95f);
+
+			float sideX = -dirZ;
+			float sideZ = dirX;
+			for (int i = 0; i < 5; i++) {
+				float dist = 0.85f + i * 0.58f;
+				float lat = ((i & 1) == 0 ? 1.0f : -1.0f) * (0.14f + nextUnit() * 0.35f);
+				float sprayYaw = exitYaw + (nextUnit() - 0.5f) * 0.36f;
+				vfxPool.spawnBloodSplatter(
+					cx + dirX * dist + sideX * lat,
+					bloodY + 0.0012 * (i + 1),
+					cz + dirZ * dist + sideZ * lat,
+					sprayYaw,
+					0.32f + nextUnit() * 0.24f,
+					0.72f + nextUnit() * 0.52f,
+					0.88f - i * 0.07f
+				);
+			}
+		}
+	}
+
+	private void stepDetachedLimbs(TrackedNpc npc, float dt, SolidBlockQuery world, MuzzleBlastPool vfxPool) {
+		for (DetachedLimb dl : npc.detachedLimbs) {
+			dl.prevX = dl.x;
+			dl.prevY = dl.y;
+			dl.prevZ = dl.z;
+			dl.prevRot.set(dl.rot);
+			if (dl.resting) {
+				continue;
+			}
+			dl.vy -= GRAVITY_MPS2 * dt;
+			float airDrag = Math.clamp(1.0f - 0.28f * dt, 0.0f, 1.0f);
+			dl.vx *= airDrag;
+			dl.vy *= airDrag;
+			dl.vz *= airDrag;
+			dl.x += dl.vx * dt;
+			dl.y += dl.vy * dt;
+			dl.z += dl.vz * dt;
+			integrateRotation(dl.rot, dl.ax, dl.ay, dl.az, dt);
+
+			double gy = sampleGroundY(world, dl.x, dl.y, dl.z, npc.smoothY);
+			double minY = gy + dl.clearance;
+			if (dl.y <= minY) {
+				boolean bounced = dl.vy < -1.1f;
+				dl.y = minY;
+				if (bounced) {
+					dl.vy = -dl.vy * 0.24f;
+				} else {
+					dl.vy = 0.0f;
+				}
+				float horizSpd = (float) Math.hypot(dl.vx, dl.vz);
+				dl.dragTrailDistM += horizSpd * dt;
+				if (vfxPool != null && (bounced || (horizSpd > 0.9f && dl.dragTrailDistM >= 0.42f))) {
+					dl.dragTrailDistM = 0.0f;
+					float slideYaw = horizSpd > 0.1f ? (float) Math.atan2(dl.vx, dl.vz) : npc.smoothYaw;
+					vfxPool.spawnBloodSplatter(
+						dl.x, gy + BLOOD_GROUND_EPS + 0.002, dl.z,
+						slideYaw,
+						0.22f, Math.clamp(0.32f + horizSpd * 0.09f, 0.32f, 0.78f),
+						0.80f
+					);
+				}
+
+				float friction = Math.clamp(1.0f - 7.5f * dt, 0.0f, 1.0f);
+				dl.vx *= friction;
+				dl.vz *= friction;
+				float angDamp = Math.clamp(1.0f - 8.5f * dt, 0.0f, 1.0f);
+				dl.ax *= angDamp;
+				dl.ay *= angDamp;
+				dl.az *= angDamp;
+
+				if (dl.vy == 0.0f && dl.vx * dl.vx + dl.vz * dl.vz < 0.02f
+					&& dl.ax * dl.ax + dl.ay * dl.ay + dl.az * dl.az < 0.08f) {
+					dl.vx = dl.vy = dl.vz = 0.0f;
+					dl.ax = dl.ay = dl.az = 0.0f;
+					dl.resting = true;
+				}
+			}
+		}
+	}
+
+	private void stepGibs(TrackedNpc npc, float dt, SolidBlockQuery world, MuzzleBlastPool vfxPool) {
+		for (GibParticle g : npc.gibs) {
+			g.prevX = g.x;
+			g.prevY = g.y;
+			g.prevZ = g.z;
+			g.prevRot.set(g.rot);
+			if (g.resting) {
+				continue;
+			}
+			g.vy -= GRAVITY_MPS2 * dt;
+			float airDrag = Math.clamp(1.0f - 0.30f * dt, 0.0f, 1.0f);
+			g.vx *= airDrag;
+			g.vy *= airDrag;
+			g.vz *= airDrag;
+			g.x += g.vx * dt;
+			g.y += g.vy * dt;
+			g.z += g.vz * dt;
+			integrateRotation(g.rot, g.ax, g.ay, g.az, dt);
+
+			double gy = sampleGroundY(world, g.x, g.y, g.z, npc.smoothY);
+			double minY = gy + g.sizeM * 0.5;
+			if (g.y <= minY) {
+				g.y = minY;
+				if (!g.landedBloodStamped && vfxPool != null) {
+					g.landedBloodStamped = true;
+					float gibYaw = (float) Math.atan2(g.vx, g.vz);
+					vfxPool.spawnBloodSplatter(
+						g.x, gy + BLOOD_GROUND_EPS + 0.0015, g.z,
+						gibYaw, 0.14f + g.sizeM, 0.18f + g.sizeM * 1.4f, 0.72f
+					);
+				}
+				if (g.vy < -0.9f) {
+					g.vy = -g.vy * 0.22f;
+				} else {
+					g.vy = 0.0f;
+				}
+				float friction = Math.clamp(1.0f - 8.5f * dt, 0.0f, 1.0f);
+				g.vx *= friction;
+				g.vz *= friction;
+				g.ax *= friction;
+				g.ay *= friction;
+				g.az *= friction;
+				if (g.vy == 0.0f && g.vx * g.vx + g.vz * g.vz < 0.02f) {
+					g.vx = g.vy = g.vz = 0.0f;
+					g.ax = g.ay = g.az = 0.0f;
+					g.resting = true;
+				}
+			}
+		}
+	}
+
+	/**
+	 * Collects all interpolated multi-part voxel soldier boxes, torn-torso cavity walls,
+	 * neck stumps, severed detached limbs, and crimson gibs for the current render frame.
+	 */
+	public void collectRenderBoxes(float partialTick, List<RenderBox> out) {
+		Objects.requireNonNull(out, "out");
+		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
+		Vector3f localOff = new Vector3f();
+
+		for (TrackedNpc npc : npcs.values()) {
+			boolean warm = npc.isLiving();
+			float deadAge = npc.deadAgeS;
+			boolean tornTorso = npc.hasTornTorsoCavity();
+			boolean headless = npc.isHeadDestroyed();
+
+			for (SoldierLimb limb : SoldierLimb.values()) {
+				LimbPose lp = npc.limbs[limb.index];
+				if (!lp.visible) {
+					continue;
+				}
+				double lx = InterpolationMath.lerp(lp.prevX, lp.x, pt);
+				double ly = InterpolationMath.lerp(lp.prevY, lp.y, pt);
+				double lz = InterpolationMath.lerp(lp.prevZ, lp.z, pt);
+				Quaternionf rot = lp.prevRot.slerp(lp.rot, pt, new Quaternionf()).normalize();
+				float sx = InterpolationMath.lerp(lp.prevScaleX, lp.scaleX, pt);
+				float sy = InterpolationMath.lerp(lp.prevScaleY, lp.scaleY, pt);
+				float sz = InterpolationMath.lerp(lp.prevScaleZ, lp.scaleZ, pt);
+
+				List<LocalDetailBox> parts = detailBoxesFor(limb, tornTorso);
+				emitDetailBoxes(out, parts, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+				if (limb == SoldierLimb.TORSO && headless) {
+					emitDetailBoxes(out, NECK_STUMP_BOXES, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+				}
+			}
+
+			for (DetachedLimb dl : npc.detachedLimbs) {
+				double lx = InterpolationMath.lerp(dl.prevX, dl.x, pt);
+				double ly = InterpolationMath.lerp(dl.prevY, dl.y, pt);
+				double lz = InterpolationMath.lerp(dl.prevZ, dl.z, pt);
+				Quaternionf rot = dl.prevRot.slerp(dl.rot, pt, new Quaternionf()).normalize();
+				emitDetailBoxes(out, detailBoxesFor(dl.limb, false), lx, ly, lz, rot, 1.0f, 1.0f, 1.0f, false, deadAge, localOff);
+			}
+
+			for (GibParticle g : npc.gibs) {
+				double gx = InterpolationMath.lerp(g.prevX, g.x, pt);
+				double gy = InterpolationMath.lerp(g.prevY, g.y, pt);
+				double gz = InterpolationMath.lerp(g.prevZ, g.z, pt);
+				Quaternionf rot = g.prevRot.slerp(g.rot, pt, new Quaternionf()).normalize();
+				out.add(new RenderBox(gx, gy, gz, rot, g.sizeM, g.sizeM * 0.85f, g.sizeM * 1.1f, g.colorArgb, false, deadAge));
+			}
+		}
+	}
+
+	private static List<LocalDetailBox> detailBoxesFor(SoldierLimb limb, boolean tornTorso) {
+		return switch (limb) {
+			case HEAD -> HEAD_BOXES;
+			case TORSO -> tornTorso ? TORN_TORSO_BOXES : INTACT_TORSO_BOXES;
+			case LEFT_ARM, RIGHT_ARM -> ARM_BOXES;
+			case LEFT_LEG, RIGHT_LEG -> LEG_BOXES;
+		};
+	}
+
+	private static void emitDetailBoxes(
+		List<RenderBox> out,
+		List<LocalDetailBox> parts,
+		double baseX, double baseY, double baseZ,
+		Quaternionf rot,
+		float scaleX, float scaleY, float scaleZ,
+		boolean warm,
+		float deadAgeS,
+		Vector3f scratch
+	) {
+		for (LocalDetailBox p : parts) {
+			rot.transform(scratch.set(p.cx() * scaleX, p.cy() * scaleY, p.cz() * scaleZ));
+			out.add(new RenderBox(
+				baseX + scratch.x, baseY + scratch.y, baseZ + scratch.z,
+				rot,
+				p.sx() * scaleX, p.sy() * scaleY, p.sz() * scaleZ,
+				p.colorArgb(), warm, deadAgeS
+			));
+		}
+	}
+
+	private static void applyDestroyedLimbVisibility(TrackedNpc npc, int destroyedMask) {
+		for (SoldierLimb limb : SoldierLimb.values()) {
+			if (limb == SoldierLimb.TORSO) {
+				// Torso always renders (either intact or hollow blown-open ribcage!).
+				npc.limbs[limb.index].visible = true;
+			} else {
+				npc.limbs[limb.index].visible = (destroyedMask & limb.zoneBitMask) == 0;
+			}
+		}
+	}
+
+	private static LimbPose[] computeProneRecoveryPose(double bx, double gy, double bz, float yaw) {
+		LimbPose[] out = newPoseArray();
+		Quaternionf flat = new Quaternionf().rotationY(yaw).rotateX((float) (-Math.PI * 0.5)).normalize();
+		setPoseLocal(out[SoldierLimb.TORSO.index], bx, gy + 0.16, bz, flat, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.HEAD.index], bx, gy + 0.23, bz, flat, 0.0f, 0.58f, 0.0f, 0.0f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.LEFT_ARM.index], bx, gy + 0.13, bz, flat, -0.44f, 0.12f, 0.0f, 0.0f, 0.0f, 0.35f);
+		setPoseLocal(out[SoldierLimb.RIGHT_ARM.index], bx, gy + 0.13, bz, flat, 0.44f, 0.12f, 0.0f, 0.0f, 0.0f, -0.35f);
+		setPoseLocal(out[SoldierLimb.LEFT_LEG.index], bx, gy + 0.14, bz, flat, -0.18f, -0.70f, 0.0f, 0.0f, 0.0f, -0.14f);
+		setPoseLocal(out[SoldierLimb.RIGHT_LEG.index], bx, gy + 0.14, bz, flat, 0.18f, -0.70f, 0.0f, 0.0f, 0.0f, 0.14f);
+		return out;
+	}
+
+	private static LimbPose[] computeAllFoursPose(double bx, double gy, double bz, float yaw) {
+		LimbPose[] out = newPoseArray();
+		Quaternionf yawQ = new Quaternionf().rotationY(yaw);
+		// Chest rolled face-down angled ~18 deg above grass, arms planted pushing off ground, knees tucked.
+		setPoseLocal(out[SoldierLimb.TORSO.index], bx, gy, bz, yawQ, 0.0f, 0.44f, 0.0f, 1.28f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.HEAD.index], bx, gy, bz, yawQ, 0.0f, 0.56f, 0.52f, 0.42f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.LEFT_ARM.index], bx, gy, bz, yawQ, 0.34f, 0.30f, 0.34f, -0.15f, 0.0f, -0.10f);
+		setPoseLocal(out[SoldierLimb.RIGHT_ARM.index], bx, gy, bz, yawQ, -0.34f, 0.30f, 0.34f, -0.15f, 0.0f, 0.10f);
+		setPoseLocal(out[SoldierLimb.LEFT_LEG.index], bx, gy, bz, yawQ, 0.16f, 0.24f, -0.34f, 0.85f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.RIGHT_LEG.index], bx, gy, bz, yawQ, -0.16f, 0.24f, -0.32f, 0.78f, 0.0f, 0.0f);
+		return out;
+	}
+
+	private static LimbPose[] computeCrouchedRisePose(double bx, double gy, double bz, float yaw) {
+		LimbPose[] out = newPoseArray();
+		Quaternionf yawQ = new Quaternionf().rotationY(yaw);
+		// Pushing upright onto crouched knee/feet stance.
+		setPoseLocal(out[SoldierLimb.TORSO.index], bx, gy, bz, yawQ, 0.0f, 0.84f, 0.06f, 0.46f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.HEAD.index], bx, gy, bz, yawQ, 0.0f, 1.32f, 0.22f, 0.12f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.LEFT_ARM.index], bx, gy, bz, yawQ, 0.35f, 0.82f, 0.22f, 0.48f, 0.0f, -0.14f);
+		setPoseLocal(out[SoldierLimb.RIGHT_ARM.index], bx, gy, bz, yawQ, -0.35f, 0.82f, 0.20f, 0.42f, 0.0f, 0.14f);
+		setPoseLocal(out[SoldierLimb.LEFT_LEG.index], bx, gy, bz, yawQ, 0.15f, 0.35f, 0.12f, -0.36f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.RIGHT_LEG.index], bx, gy, bz, yawQ, -0.15f, 0.34f, -0.16f, 0.34f, 0.0f, 0.0f);
+		return out;
+	}
+
+	private static LimbPose[] computeStandingPoseArray(double bx, double gy, double bz, float yaw) {
+		LimbPose[] out = newPoseArray();
+		Quaternionf yawQ = new Quaternionf().rotationY(yaw);
+		setPoseLocal(out[SoldierLimb.TORSO.index], bx, gy, bz, yawQ, 0.0f, TORSO_CENTER_Y, 0.0f, 0.0f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.HEAD.index], bx, gy, bz, yawQ, 0.0f, HEAD_CENTER_Y, 0.0f, 0.0f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.LEFT_ARM.index], bx, gy, bz, yawQ, SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f, 0.0f, 0.0f, 0.0f, -0.06f);
+		setPoseLocal(out[SoldierLimb.RIGHT_ARM.index], bx, gy, bz, yawQ, -SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f, 0.0f, 0.0f, 0.0f, 0.06f);
+		setPoseLocal(out[SoldierLimb.LEFT_LEG.index], bx, gy, bz, yawQ, HIP_HALF_X, LEG_LEN * 0.5f, 0.0f, 0.0f, 0.0f, 0.0f);
+		setPoseLocal(out[SoldierLimb.RIGHT_LEG.index], bx, gy, bz, yawQ, -HIP_HALF_X, LEG_LEN * 0.5f, 0.0f, 0.0f, 0.0f, 0.0f);
+		return out;
+	}
+
+	private static LimbPose[] newPoseArray() {
+		LimbPose[] arr = new LimbPose[SoldierLimb.values().length];
+		for (int i = 0; i < arr.length; i++) {
+			arr[i] = new LimbPose();
+		}
+		return arr;
+	}
+
+	private static void setPoseLocal(
+		LimbPose lp,
+		double bx, double by, double bz,
+		Quaternionf baseRot,
+		float lx, float ly, float lz,
+		float rx, float ry, float rz
+	) {
+		Vector3f off = baseRot.transform(new Vector3f(lx, ly, lz));
+		lp.x = bx + off.x;
+		lp.y = by + off.y;
+		lp.z = bz + off.z;
+		lp.rot.set(baseRot).rotateYXZ(ry, rx, rz).normalize();
+		lp.scaleX = lp.scaleY = lp.scaleZ = 1.0f;
+	}
+
+	private static void setLimbLocal(
+		TrackedNpc npc, SoldierLimb limb,
+		double bx, double by, double bz,
+		Quaternionf baseRot,
+		float lx, float ly, float lz,
+		float rx, float ry, float rz
+	) {
+		setPoseLocal(npc.limbs[limb.index], bx, by, bz, baseRot, lx, ly, lz, rx, ry, rz);
+	}
+
+	private static void setLimbWorld(
+		TrackedNpc npc, SoldierLimb limb,
+		double x, double y, double z,
+		Quaternionf rot
+	) {
+		LimbPose lp = npc.limbs[limb.index];
+		lp.x = x;
+		lp.y = y;
+		lp.z = z;
+		lp.rot.set(rot).normalize();
+		lp.scaleX = lp.scaleY = lp.scaleZ = 1.0f;
+	}
+
+	private static void setCrushedLimb(
+		TrackedNpc npc, SoldierLimb limb,
+		double bx, double by, double bz,
+		Quaternionf frameRot,
+		float lx, float ly, float lz,
+		float scaleX, float scaleY, float scaleZ
+	) {
+		setCrushedLimb(npc, limb, bx, by, bz, frameRot, lx, ly, lz, frameRot, scaleX, scaleY, scaleZ);
+	}
+
+	private static void setCrushedLimb(
+		TrackedNpc npc, SoldierLimb limb,
+		double bx, double by, double bz,
+		Quaternionf frameRot,
+		float lx, float ly, float lz,
+		Quaternionf limbRot,
+		float scaleX, float scaleY, float scaleZ
+	) {
+		Vector3f off = frameRot.transform(new Vector3f(lx, ly, lz));
+		LimbPose lp = npc.limbs[limb.index];
+		lp.x = bx + off.x;
+		lp.y = by;
+		lp.z = bz + off.z;
+		lp.rot.set(limbRot).normalize();
+		lp.scaleX = scaleX;
+		lp.scaleY = scaleY;
+		lp.scaleZ = scaleZ;
+	}
+
+	private static void placeLimbBetween(
+		TrackedNpc npc,
+		SoldierLimb limb,
+		double topX, double topY, double topZ,
+		double botX, double botY, double botZ,
+		Vector3f rightHint
+	) {
+		Vector3f upAxis = new Vector3f(
+			(float) (topX - botX),
+			(float) (topY - botY),
+			(float) (topZ - botZ)
+		);
+		if (upAxis.lengthSquared() < 1e-6f) {
+			upAxis.set(0.0f, 1.0f, 0.0f);
+		} else {
+			upAxis.normalize();
+		}
+		Quaternionf rot = buildLimbBasis(upAxis, rightHint);
+		setLimbWorld(npc, limb, 0.5 * (topX + botX), 0.5 * (topY + botY), 0.5 * (topZ + botZ), rot);
+	}
+
+	/**
+	 * Builds an orthonormal right-handed rotation whose local {@code +Y} aligns with {@code upAxis}
+	 * and whose local {@code +X} aligns as closely as possible with {@code rightHint}.
+	 */
+	private static Quaternionf buildLimbBasis(Vector3f upAxis, Vector3f rightHint) {
+		Vector3f y = new Vector3f(upAxis);
+		if (y.lengthSquared() < 1e-6f) {
+			y.set(0.0f, 1.0f, 0.0f);
+		} else {
+			y.normalize();
+		}
+		Vector3f x = new Vector3f(rightHint);
+		float dot = x.dot(y);
+		x.fma(-dot, y);
+		if (x.lengthSquared() < 1e-5f) {
+			if (Math.abs(y.y) < 0.9f) {
+				x.set(0.0f, 1.0f, 0.0f).cross(y);
+			} else {
+				x.set(1.0f, 0.0f, 0.0f);
+			}
+		}
+		x.normalize();
+		Vector3f z = x.cross(y, new Vector3f()).normalize();
+		// Re-orthogonalize X = Y x Z to guarantee det = +1.
+		y.cross(z, x).normalize();
+		return new org.joml.Matrix3f(
+			x.x, x.y, x.z,
+			y.x, y.y, y.z,
+			z.x, z.y, z.z
+		).getNormalizedRotation(new Quaternionf()).normalize();
+	}
+
+	private static void enforceDistance(PbdNode a, PbdNode b, double restLen, double stiffness, double weightA) {
+		double dx = b.x - a.x;
+		double dy = b.y - a.y;
+		double dz = b.z - a.z;
+		double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (dist < 1e-6) {
+			return;
+		}
+		double err = (dist - restLen) * stiffness / dist;
+		double weightB = 1.0 - weightA;
+		a.x += dx * err * weightA;
+		a.y += dy * err * weightA;
+		a.z += dz * err * weightA;
+		b.x -= dx * err * weightB;
+		b.y -= dy * err * weightB;
+		b.z -= dz * err * weightB;
+	}
+
+	private static void enforceMinDistance(PbdNode a, PbdNode b, double minLen, double stiffness) {
+		double dx = b.x - a.x;
+		double dy = b.y - a.y;
+		double dz = b.z - a.z;
+		double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (dist >= minLen || dist < 1e-6) {
+			return;
+		}
+		double corr = (minLen - dist) * stiffness * 0.5 / dist;
+		a.x -= dx * corr;
+		a.y -= dy * corr;
+		a.z -= dz * corr;
+		b.x += dx * corr;
+		b.y += dy * corr;
+		b.z += dz * corr;
+	}
+
+	private static boolean isUnderAnyVehicle(double x, double z, Collection<VehicleClientEntity> vehicles) {
+		if (vehicles == null || vehicles.isEmpty()) {
+			return false;
+		}
+		for (VehicleClientEntity veh : vehicles) {
+			double[] vp = veh.currState().pos();
+			double dx = x - vp[0];
+			double dz = z - vp[2];
+			if (dx * dx + dz * dz > 5.2 * 5.2) {
+				continue;
+			}
+			float yaw = veh.currState().yawRad();
+			float cos = (float) Math.cos(yaw);
+			float sin = (float) Math.sin(yaw);
+			double localX = dx * cos - dz * sin;
+			double localZ = dx * sin + dz * cos;
+			if (Math.abs(localX) <= 2.05 && Math.abs(localZ) <= 4.15) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static VehicleClientEntity findNearestVehicle(
+		double x, double z, Collection<VehicleClientEntity> vehicles, double maxDistM
+	) {
+		if (vehicles == null || vehicles.isEmpty()) {
+			return null;
+		}
+		VehicleClientEntity best = null;
+		double bestSq = maxDistM * maxDistM;
+		for (VehicleClientEntity veh : vehicles) {
+			double[] vp = veh.currState().pos();
+			double dx = x - vp[0];
+			double dz = z - vp[2];
+			double dSq = dx * dx + dz * dz;
+			if (dSq <= bestSq) {
+				bestSq = dSq;
+				best = veh;
+			}
+		}
+		return best;
+	}
+
+	private static double sampleGroundY(SolidBlockQuery world, double x, double y, double z, double fallbackY) {
+		if (world == null) {
+			return fallbackY;
+		}
+		OptionalDouble gy = world.surfaceHeightBelow(x, Math.max(y, fallbackY) + 1.25, z, 3.0);
+		return gy.isPresent() && Double.isFinite(gy.getAsDouble()) ? gy.getAsDouble() : fallbackY;
+	}
+
+	private static void integrateRotation(Quaternionf q, float ax, float ay, float az, float dt) {
+		float wx = ax * dt;
+		float wy = ay * dt;
+		float wz = az * dt;
+		float angle = (float) Math.sqrt(wx * wx + wy * wy + wz * wz);
+		if (angle > 1e-6f) {
+			float inv = 1.0f / angle;
+			Quaternionf delta = new Quaternionf().fromAxisAngleRad(wx * inv, wy * inv, wz * inv, angle);
+			delta.mul(q, q).normalize();
+		}
+	}
+
+	private float nextUnit() {
+		int h = (++rngCounter) * 747796405 + 289133645;
+		h = ((h >>> ((h >>> 28) + 4)) ^ h) * 277803737;
+		h = h ^ (h >>> 22);
+		return (h & 0xFFFF) / 65535.0f;
+	}
+
+	private static float smoothstep01(float x) {
+		float t = Math.clamp(x, 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
+	}
+
+	private static float clampSpeed(float v) {
+		return Float.isFinite(v) ? Math.clamp(v, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS) : 0.0f;
+	}
+
+	private static float finiteOrZero(float v) {
+		return Float.isFinite(v) ? v : 0.0f;
+	}
+
+	private static double finiteDouble(double v) {
+		return Double.isFinite(v) ? v : 0.0;
+	}
+}

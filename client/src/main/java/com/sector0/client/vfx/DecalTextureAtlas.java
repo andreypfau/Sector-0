@@ -22,6 +22,7 @@ public final class DecalTextureAtlas {
 	public static final int ATLAS_PX = 32;
 	public static final int SMOKE_PUFF_PX = 64;
 	public static final int TRACK_TREAD_PX = 32;
+	public static final int BLOOD_SPLAT_PX = 64;
 
 	private final Identifier atlasTextureId = Identifier.fromNamespaceAndPath(
 		Sector0ClientMod.MOD_ID,
@@ -39,6 +40,10 @@ public final class DecalTextureAtlas {
 		Sector0ClientMod.MOD_ID,
 		"vfx/track_tread"
 	);
+	private final Identifier bloodSplatTextureId = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"vfx/blood_splat"
+	);
 	private boolean uploaded;
 
 	public Identifier atlasTextureId() {
@@ -55,6 +60,10 @@ public final class DecalTextureAtlas {
 
 	public Identifier trackTreadTextureId() {
 		return trackTreadTextureId;
+	}
+
+	public Identifier bloodSplatTextureId() {
+		return bloodSplatTextureId;
 	}
 
 	public static float[] uvBounds(DecalKind kind) {
@@ -123,6 +132,20 @@ public final class DecalTextureAtlas {
 			manager.register(
 				trackTreadTextureId,
 				TextureResources.from2dImage(trackTreadTextureId::toString, tread, linearClamp)
+			);
+		}
+
+		try (NativeImage blood = new NativeImage(Format.RGBA, BLOOD_SPLAT_PX, BLOOD_SPLAT_PX, true)) {
+			int[] pixels = generateBloodSplatPixels(BLOOD_SPLAT_PX);
+			for (int y = 0; y < BLOOD_SPLAT_PX; y++) {
+				int row = y * BLOOD_SPLAT_PX;
+				for (int x = 0; x < BLOOD_SPLAT_PX; x++) {
+					blood.setPixel(x, y, pixels[row + x]);
+				}
+			}
+			manager.register(
+				bloodSplatTextureId,
+				TextureResources.from2dImage(bloodSplatTextureId::toString, blood, linearClamp)
 			);
 		}
 
@@ -241,6 +264,84 @@ public final class DecalTextureAtlas {
 				float shade = (grouser > 0.6f ? 0.82f : 1.0f) * grain;
 				int lum = Math.clamp(Math.round(shade * 255.0f), 140, 255);
 				out[y * size + x] = (a << 24) | (lum << 16) | (lum << 8) | lum;
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Generates an organic multi-lobe blood pool and splatter sprite ({@code size x size} ARGB)
+	 * with a dark coagulated crimson core ({@code 0xFF560508}), rich arterial edges ({@code 0xFF9C0E14}),
+	 * irregular outer splash droplets, and feathered alpha fading cleanly to zero at all borders.
+	 */
+	static int[] generateBloodSplatPixels(int size) {
+		int[] out = new int[size * size];
+		float inv = 1.0f / size;
+		// Asymmetric puddle lobes + outer satellite splash droplets.
+		float[][] lobes = {
+			{ 0.00f,  0.00f, 0.56f, 1.00f},
+			{-0.26f, -0.18f, 0.42f, 0.88f},
+			{ 0.30f, -0.12f, 0.38f, 0.86f},
+			{-0.18f,  0.28f, 0.40f, 0.84f},
+			{ 0.24f,  0.24f, 0.36f, 0.82f},
+			{ 0.05f, -0.38f, 0.30f, 0.76f},
+			{-0.42f,  0.08f, 0.28f, 0.72f},
+			{ 0.44f,  0.06f, 0.26f, 0.70f},
+			// Outer micro splatter droplets for directional realism.
+			{ 0.66f, -0.30f, 0.12f, 0.68f},
+			{-0.64f, -0.34f, 0.11f, 0.65f},
+			{ 0.58f,  0.46f, 0.10f, 0.64f},
+			{-0.56f,  0.50f, 0.13f, 0.66f},
+			{ 0.12f, -0.70f, 0.11f, 0.64f},
+			{-0.14f,  0.70f, 0.10f, 0.62f}
+		};
+		for (int y = 0; y < size; y++) {
+			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
+			for (int x = 0; x < size; x++) {
+				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+				float r = (float) Math.sqrt(nx * nx + ny * ny);
+				if (r >= 0.98f) {
+					continue;
+				}
+				float wx = (valueNoise(nx * 3.4f + 5.1f, ny * 3.4f + 2.7f, 613) - 0.5f) * 0.22f;
+				float wy = (valueNoise(nx * 3.4f + 13.4f, ny * 3.4f + 8.3f, 709) - 0.5f) * 0.22f;
+				float sx = nx + wx;
+				float sy = ny + wy;
+
+				float lobeMax = 0.0f;
+				float lobeSum = 0.0f;
+				for (int i = 0; i < lobes.length; i++) {
+					float[] l = lobes[i];
+					float dx = sx - l[0];
+					float dy = sy - l[1];
+					float d = (float) Math.sqrt(dx * dx + dy * dy) / l[2];
+					if (d < 1.0f) {
+						float u = 1.0f - d * d;
+						float w = u * u * l[3];
+						lobeMax = Math.max(lobeMax, w);
+						if (i < 8) {
+							lobeSum += w * 0.34f;
+						}
+					}
+				}
+				float shape = Math.min(1.0f, lobeMax * 0.86f + lobeSum * 0.42f);
+				float n1 = valueNoise(sx * 4.2f + 1.7f, sy * 4.2f + 6.9f, 821);
+				float n2 = valueNoise(sx * 9.5f + 9.3f, sy * 9.5f + 4.1f, 947);
+				float fbm = n1 * 0.65f + n2 * 0.35f;
+
+				float borderGuard = 1.0f - smoothstep(0.74f, 0.97f, r);
+				float density = shape * 1.12f + (fbm - 0.50f) * 0.32f;
+				float alphaF = smoothstep(0.14f, 0.58f, density) * borderGuard * 0.94f;
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
+				if (a <= 3) {
+					continue;
+				}
+				// Coagulated dark crimson center (#560508) blending to rich arterial red edges (#9C0E14).
+				float edgeFactor = Math.clamp(1.0f - smoothstep(0.10f, 0.82f, shape) + (fbm - 0.5f) * 0.28f, 0.0f, 1.0f);
+				int rCol = Math.clamp(Math.round(0x56 + (0x9C - 0x56) * edgeFactor), 0x42, 0xAC);
+				int gCol = Math.clamp(Math.round(0x05 + (0x0E - 0x05) * edgeFactor), 0x03, 0x16);
+				int bCol = Math.clamp(Math.round(0x08 + (0x14 - 0x08) * edgeFactor), 0x05, 0x1E);
+				out[y * size + x] = (a << 24) | (rCol << 16) | (gCol << 8) | bCol;
 			}
 		}
 		return out;

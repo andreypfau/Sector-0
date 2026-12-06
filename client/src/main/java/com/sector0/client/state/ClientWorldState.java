@@ -1,12 +1,17 @@
 package com.sector0.client.state;
 
+import com.sector0.client.protocol.Sector0Limits;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
@@ -299,7 +304,54 @@ public final class ClientWorldState {
 		}
 	}
 
+	public static final class RagdollNpcClientState {
+		private final int npcId;
+		private RagdollNpcEntry prevEntry;
+		private RagdollNpcEntry currEntry;
+		private long prevTimeMs;
+		private long currTimeMs;
+		private long prevTimeNs;
+		private long currTimeNs;
+
+		RagdollNpcClientState(RagdollNpcEntry initial, long nowMs, long nowNs) {
+			this.npcId = initial.npcId();
+			this.prevEntry = initial;
+			this.currEntry = initial;
+			this.prevTimeMs = nowMs;
+			this.currTimeMs = nowMs;
+			this.prevTimeNs = nowNs;
+			this.currTimeNs = nowNs;
+		}
+
+		void apply(RagdollNpcEntry next, long nowMs, long nowNs) {
+			this.prevEntry = this.currEntry;
+			this.currEntry = next;
+			this.prevTimeMs = this.currTimeMs;
+			this.currTimeMs = nowMs;
+			this.prevTimeNs = this.currTimeNs;
+			this.currTimeNs = nowNs;
+		}
+
+		public int npcId() { return npcId; }
+		public RagdollNpcEntry prevEntry() { return prevEntry; }
+		public RagdollNpcEntry currEntry() { return currEntry; }
+		public long prevTimeMs() { return prevTimeMs; }
+		public long currTimeMs() { return currTimeMs; }
+		public long prevTimeNs() { return prevTimeNs; }
+		public long currTimeNs() { return currTimeNs; }
+		public double[] pos() { return currEntry.pos(); }
+		public float[] vel() { return currEntry.vel(); }
+		public float yawRad() { return currEntry.yawRad(); }
+		public NpcPosture posture() { return currEntry.posture(); }
+		public float leanDirRad() { return currEntry.leanDirRad(); }
+		public float animProgress() { return currEntry.animProgress(); }
+		public int destroyedZonesMask() { return currEntry.destroyedZonesMask(); }
+		public float[] impulse() { return currEntry.impulse(); }
+		public int eventSeq() { return currEntry.eventSeq(); }
+	}
+
 	private final Map<Integer, VehicleClientEntity> vehicles = new LinkedHashMap<>();
+	private final Map<Integer, RagdollNpcClientState> ragdollNpcs = new LinkedHashMap<>();
 	private final Map<Integer, Map<String, Integer>> seatOccupantsByVehicle = new LinkedHashMap<>();
 	private final Map<Integer, ActiveProjectile> projectiles = new LinkedHashMap<>();
 	private final Map<Integer, ActiveSmokeCloud> smokeClouds = new LinkedHashMap<>();
@@ -397,6 +449,22 @@ public final class ClientWorldState {
 				pushBounded(pendingRagdolls, m, MAX_PENDING_EVENTS);
 			}
 			case SeatOccupancy m -> applySeatOccupancy(m);
+			case RagdollNpcBatch m -> {
+				for (RagdollNpcEntry entry : m.npcs()) {
+					RagdollNpcClientState existing = ragdollNpcs.get(entry.npcId());
+					if (existing != null) {
+						existing.apply(entry, nowMs, nowNs);
+					} else {
+						putBounded(
+							ragdollNpcs,
+							entry.npcId(),
+							new RagdollNpcClientState(entry, nowMs, nowNs),
+							Sector0Limits.MAX_RAGDOLL_NPCS
+						);
+					}
+				}
+			}
+			case RagdollNpcDespawn m -> ragdollNpcs.remove(m.npcId());
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);
@@ -481,6 +549,7 @@ public final class ClientWorldState {
 
 	public void clear() {
 		vehicles.clear();
+		ragdollNpcs.clear();
 		seatOccupantsByVehicle.clear();
 		projectiles.clear();
 		smokeClouds.clear();
@@ -511,6 +580,18 @@ public final class ClientWorldState {
 
 	public Collection<VehicleClientEntity> vehicles() {
 		return Collections.unmodifiableCollection(vehicles.values());
+	}
+
+	public Optional<RagdollNpcClientState> ragdollNpc(int npcId) {
+		return Optional.ofNullable(ragdollNpcs.get(npcId));
+	}
+
+	public Collection<RagdollNpcClientState> ragdollNpcs() {
+		return Collections.unmodifiableCollection(ragdollNpcs.values());
+	}
+
+	public Map<Integer, RagdollNpcClientState> ragdollNpcMap() {
+		return Collections.unmodifiableMap(ragdollNpcs);
 	}
 
 	public Optional<SeatBinding> localSeat() {

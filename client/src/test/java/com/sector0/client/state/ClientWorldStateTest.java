@@ -14,13 +14,18 @@ import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
+import com.sector0.client.state.ClientWorldState.RagdollNpcClientState;
 import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
@@ -389,5 +394,47 @@ class ClientWorldStateTest {
 		veh.decayDirt(200.0f);
 		assertEquals(0.0f, veh.dirtLevel(), 1e-6f);
 		assertEquals(0x5A432B, veh.dirtTintRgb());
+	}
+
+	@Test
+	void upsertsUpdatesDespawnsAndClearsRagdollNpcs() {
+		ClientWorldState world = new ClientWorldState();
+		assertTrue(world.ragdollNpcs().isEmpty());
+
+		RagdollNpcEntry npc1Standing = new RagdollNpcEntry(
+			10, new double[] {1.0, -60.0, -5.0}, new float[] {0f, 0f, 0f},
+			0.2f, NpcPosture.STANDING, 0.0f, 0.0f, 0, new float[3], 0
+		);
+		RagdollNpcEntry npc2Standing = new RagdollNpcEntry(
+			20, new double[] {5.0, -60.0, -10.0}, new float[] {0f, 0f, 0f},
+			1.0f, NpcPosture.STANDING, 0.0f, 0.0f, 0, new float[3], 0
+		);
+		world.apply(new RagdollNpcBatch(List.of(npc1Standing, npc2Standing)), 1000L);
+		assertEquals(2, world.ragdollNpcs().size());
+		assertEquals(NpcPosture.STANDING, world.ragdollNpc(10).orElseThrow().posture());
+
+		// Update NPC 10 to LEANING -> preserves previous snapshot and updates current state.
+		RagdollNpcEntry npc1Leaning = new RagdollNpcEntry(
+			10, new double[] {1.2, -60.0, -5.4}, new float[] {0.5f, 0f, -1.0f},
+			0.2f, NpcPosture.LEANING, 2.8f, 0.7f, 0, new float[3], 1
+		);
+		world.apply(new RagdollNpcBatch(List.of(npc1Leaning)), 1050L);
+		RagdollNpcClientState st10 = world.ragdollNpc(10).orElseThrow();
+		assertEquals(NpcPosture.STANDING, st10.prevEntry().posture());
+		assertEquals(NpcPosture.LEANING, st10.currEntry().posture());
+		assertEquals(0.7f, st10.animProgress(), 1e-6f);
+		assertEquals(1000L, st10.prevTimeMs());
+		assertEquals(1050L, st10.currTimeMs());
+
+		// Despawn NPC 10 leaves NPC 20 intact.
+		world.apply(new RagdollNpcDespawn(10), 1100L);
+		assertTrue(world.ragdollNpc(10).isEmpty());
+		assertTrue(world.ragdollNpc(20).isPresent());
+		assertEquals(1, world.ragdollNpcs().size());
+
+		// Clear on disconnect removes all remaining NPCs.
+		world.clear();
+		assertTrue(world.ragdollNpcs().isEmpty());
+		assertTrue(world.ragdollNpcMap().isEmpty());
 	}
 }

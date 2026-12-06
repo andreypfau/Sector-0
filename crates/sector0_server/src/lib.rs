@@ -9,6 +9,7 @@ pub mod commands;
 pub mod destruct_plugin;
 pub mod medical_plugin;
 pub mod net_bridge;
+pub mod npc_plugin;
 pub mod proving_ground;
 pub mod vehicle_plugin;
 
@@ -20,6 +21,7 @@ use commands::Sector0CommandsPlugin;
 use destruct_plugin::Sector0DestructPlugin;
 use medical_plugin::Sector0MedicalPlugin;
 use net_bridge::Sector0NetBridgePlugin;
+use npc_plugin::Sector0NpcPlugin;
 use proving_ground::Sector0ProvingGroundPlugin;
 use vehicle_plugin::Sector0VehiclePlugin;
 
@@ -45,6 +47,7 @@ impl Plugin for Sector0ServerPlugin {
             Sector0BallisticsPlugin,
             Sector0DestructPlugin,
             Sector0MedicalPlugin,
+            Sector0NpcPlugin,
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,
         ));

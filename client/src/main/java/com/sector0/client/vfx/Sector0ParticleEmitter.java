@@ -605,12 +605,19 @@ public final class Sector0ParticleEmitter {
 				lenM = 0.72f;
 			}
 			trackStampSeq++;
+			int treadRgb = sample.profile().treadRgb();
+			float treadAlpha = sample.profile().treadAlpha();
+			float bloodRatio = muzzleBlastPool.consumeBloodyTrackRatio(vehicleId, (float) dist);
+			if (bloodRatio > 0.01f) {
+				treadRgb = lerpRgb(treadRgb, 0x72070C, bloodRatio);
+				treadAlpha = Math.max(treadAlpha, treadAlpha * (1.0f - bloodRatio) + 0.86f * bloodRatio);
+			}
 			muzzleBlastPool.spawnTrackMark(
 				sx, sy, sz,
 				yawRad,
 				0.62f, lenM,
-				sample.profile().treadRgb(),
-				sample.profile().treadAlpha(),
+				treadRgb,
+				treadAlpha,
 				MuzzleBlastPool.TRACK_MARK_LIFETIME_S
 			);
 			prev[0] = pt[0];
@@ -935,5 +942,13 @@ public final class Sector0ParticleEmitter {
 		h = ((h >>> ((h >>> 28) + 4)) ^ h) * 277803737;
 		h = h ^ (h >>> 22);
 		return (h & 0xFFFF) / 65535.0f;
+	}
+
+	private static int lerpRgb(int c0, int c1, float t) {
+		float cl = Math.clamp(t, 0.0f, 1.0f);
+		int r = Math.round(((c0 >>> 16) & 0xFF) + (((c1 >>> 16) & 0xFF) - ((c0 >>> 16) & 0xFF)) * cl);
+		int g = Math.round(((c0 >>> 8) & 0xFF) + (((c1 >>> 8) & 0xFF) - ((c0 >>> 8) & 0xFF)) * cl);
+		int b = Math.round((c0 & 0xFF) + ((c1 & 0xFF) - (c0 & 0xFF)) * cl);
+		return (Math.clamp(r, 0, 255) << 16) | (Math.clamp(g, 0, 255) << 8) | Math.clamp(b, 0, 255);
 	}
 }

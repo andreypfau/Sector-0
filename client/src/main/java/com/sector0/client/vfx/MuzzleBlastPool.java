@@ -25,6 +25,7 @@ public final class MuzzleBlastPool {
 	public static final int MAX_SPARKS = 256;
 	public static final int MAX_INSTANT_TRACERS = 64;
 	public static final int MAX_TRACK_MARKS = 480;
+	public static final int MAX_BLOOD_DECALS = 320;
 	public static final int MAX_BILLBOARDS = 420;
 	public static final int MAX_DIRT_CLODS = 240;
 	public static final float CANNON_FLASH_LIFETIME_S = 0.13f;
@@ -33,6 +34,8 @@ public final class MuzzleBlastPool {
 	public static final float INSTANT_TRACER_LIFETIME_S = 0.11f;
 	public static final float TRACK_MARK_LIFETIME_S = 30.0f;
 	public static final float TRACK_MARK_FADE_S = 8.0f;
+	public static final float BLOOD_DECAL_LIFETIME_S = 60.0f;
+	public static final float BLOOD_DECAL_FADE_S = 10.0f;
 
 	private static final int MAX_TRACKED_SHOT_ORIGINS = 256;
 	private static final float SHOT_ORIGIN_TTL_S = 0.45f;
@@ -291,6 +294,90 @@ public final class MuzzleBlastPool {
 		}
 	}
 
+	public static final class BloodDecal {
+		private final double x;
+		private final double y;
+		private final double z;
+		private final float yawRad;
+		private final float startRadiusX;
+		private final float maxRadiusX;
+		private final float startRadiusZ;
+		private final float maxRadiusZ;
+		private final float growDurationS;
+		private final int tintRgb;
+		private final float maxAlpha;
+		private final float lifetimeS;
+		private float ageS;
+
+		BloodDecal(
+			double x, double y, double z,
+			float yawRad,
+			float startRadiusX, float maxRadiusX,
+			float startRadiusZ, float maxRadiusZ,
+			float growDurationS,
+			int tintRgb,
+			float maxAlpha,
+			float lifetimeS
+		) {
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.yawRad = yawRad;
+			this.startRadiusX = Math.max(0.06f, startRadiusX);
+			this.maxRadiusX = Math.max(this.startRadiusX, maxRadiusX);
+			this.startRadiusZ = Math.max(0.06f, startRadiusZ);
+			this.maxRadiusZ = Math.max(this.startRadiusZ, maxRadiusZ);
+			this.growDurationS = Math.max(0.0f, growDurationS);
+			this.tintRgb = tintRgb & 0x00FFFFFF;
+			this.maxAlpha = Math.clamp(maxAlpha, 0.0f, 1.0f);
+			this.lifetimeS = Math.max(1.0f, lifetimeS);
+		}
+
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float yawRad() { return yawRad; }
+		public float startRadiusX() { return startRadiusX; }
+		public float maxRadiusX() { return maxRadiusX; }
+		public float startRadiusZ() { return startRadiusZ; }
+		public float maxRadiusZ() { return maxRadiusZ; }
+		public float growDurationS() { return growDurationS; }
+		public int tintRgb() { return tintRgb; }
+		public float maxAlpha() { return maxAlpha; }
+		public float lifetimeS() { return lifetimeS; }
+		public float ageS() { return ageS; }
+
+		public float currentRadiusX(float partialTick) {
+			return lerpGrowth(startRadiusX, maxRadiusX, partialTick);
+		}
+
+		public float currentRadiusZ(float partialTick) {
+			return lerpGrowth(startRadiusZ, maxRadiusZ, partialTick);
+		}
+
+		private float lerpGrowth(float start, float max, float partialTick) {
+			if (growDurationS <= 1e-4f || max <= start) {
+				return max;
+			}
+			float g = Math.clamp((ageS + partialTick * 0.05f) / growDurationS, 0.0f, 1.0f);
+			float ease = 1.0f - (1.0f - g) * (1.0f - g);
+			return start + (max - start) * ease;
+		}
+
+		public float currentAlpha(float partialTick) {
+			float rem = lifetimeS - (ageS + partialTick * 0.05f);
+			if (rem <= 0.0f) {
+				return 0.0f;
+			}
+			float fadeSpan = Math.min(BLOOD_DECAL_FADE_S, lifetimeS * 0.5f);
+			if (rem >= fadeSpan) {
+				return maxAlpha;
+			}
+			float t = Math.clamp(rem / Math.max(fadeSpan, 0.05f), 0.0f, 1.0f);
+			return maxAlpha * t * t * (3.0f - 2.0f * t);
+		}
+	}
+
 	public static final class CustomBillboard {
 		private double prevX;
 		private double prevY;
@@ -466,6 +553,8 @@ public final class MuzzleBlastPool {
 	private final Map<Integer, BlowoutJet> blowoutJets = new LinkedHashMap<>();
 	private final ArrayDeque<InstantTracer> instantTracers = new ArrayDeque<>(MAX_INSTANT_TRACERS);
 	private final ArrayDeque<TrackMark> trackMarks = new ArrayDeque<>(MAX_TRACK_MARKS);
+	private final ArrayDeque<BloodDecal> bloodDecals = new ArrayDeque<>(MAX_BLOOD_DECALS);
+	private final Map<Integer, Float> bloodyTrackRemainByVehicle = new LinkedHashMap<>();
 	private final ArrayDeque<CustomBillboard> customBillboards = new ArrayDeque<>(MAX_BILLBOARDS);
 	private final ArrayDeque<DirtClod> dirtClods = new ArrayDeque<>(MAX_DIRT_CLODS);
 	private final Map<Integer, TrackedShot> recentShotOrigins = new LinkedHashMap<>();
@@ -651,6 +740,117 @@ public final class MuzzleBlastPool {
 		), MAX_TRACK_MARKS);
 	}
 
+	public void spawnBloodPool(
+		double x, double y, double z,
+		float yawRad,
+		float startRadiusM,
+		float maxRadiusM,
+		float growDurationS,
+		float maxAlpha
+	) {
+		spawnBloodDecal(
+			x, y, z, yawRad,
+			startRadiusM, maxRadiusM,
+			startRadiusM, maxRadiusM,
+			growDurationS,
+			0xFFFFFF,
+			maxAlpha,
+			BLOOD_DECAL_LIFETIME_S
+		);
+	}
+
+	public void spawnBloodSplatter(
+		double x, double y, double z,
+		float yawRad,
+		float radiusXM,
+		float radiusZM,
+		float maxAlpha
+	) {
+		spawnBloodDecal(
+			x, y, z, yawRad,
+			radiusXM, radiusXM,
+			radiusZM, radiusZM,
+			0.0f,
+			0xFFFFFF,
+			maxAlpha,
+			BLOOD_DECAL_LIFETIME_S
+		);
+	}
+
+	public void spawnBloodDecal(
+		double x, double y, double z,
+		float yawRad,
+		float startRadiusX, float maxRadiusX,
+		float startRadiusZ, float maxRadiusZ,
+		float growDurationS,
+		int tintRgb,
+		float maxAlpha,
+		float lifetimeS
+	) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z) || !Float.isFinite(yawRad)) {
+			return;
+		}
+		float sx = Math.clamp(finiteOrZero(startRadiusX), 0.08f, 2.8f);
+		float mx = Math.clamp(finiteOrZero(maxRadiusX), sx, 3.2f);
+		float sz = Math.clamp(finiteOrZero(startRadiusZ), 0.08f, 3.8f);
+		float mz = Math.clamp(finiteOrZero(maxRadiusZ), sz, 4.2f);
+		pushBounded(bloodDecals, new BloodDecal(
+			x, y, z, yawRad,
+			sx, mx, sz, mz,
+			Math.clamp(finiteOrZero(growDurationS), 0.0f, 10.0f),
+			tintRgb,
+			maxAlpha,
+			lifetimeS
+		), MAX_BLOOD_DECALS);
+	}
+
+	public void spawnBloodMist(
+		double x, double y, double z,
+		float vx, float vy, float vz,
+		float startRadiusM,
+		float endRadiusM,
+		float lifetimeS
+	) {
+		spawnBillboard(
+			x, y, z,
+			vx, vy, vz,
+			2.6f, -0.35f,
+			startRadiusM, endRadiusM,
+			(nextUnitFloat() - 0.5f) * 2.2f,
+			0x9E0E14, 0x520609,
+			0.74f,
+			false,
+			true,
+			lifetimeS
+		);
+	}
+
+	public void markVehicleTracksBloody(int vehicleId, float trailDistanceM) {
+		if (!Float.isFinite(trailDistanceM) || trailDistanceM <= 0.0f) {
+			return;
+		}
+		float existing = bloodyTrackRemainByVehicle.getOrDefault(vehicleId, 0.0f);
+		bloodyTrackRemainByVehicle.put(vehicleId, Math.max(existing, Math.clamp(trailDistanceM, 0.5f, 12.0f)));
+	}
+
+	/**
+	 * Consumes distance traveled by one vehicle track side and returns blood tint blend ratio in {@code [0, 1]}.
+	 */
+	public float consumeBloodyTrackRatio(int vehicleId, float rolledDistM) {
+		Float rem = bloodyTrackRemainByVehicle.get(vehicleId);
+		if (rem == null || rem <= 0.0f) {
+			return 0.0f;
+		}
+		float ratio = Math.clamp(rem / 6.0f, 0.0f, 1.0f);
+		float next = rem - Math.max(0.0f, finiteOrZero(rolledDistM)) * 0.5f;
+		if (next <= 0.05f) {
+			bloodyTrackRemainByVehicle.remove(vehicleId);
+		} else {
+			bloodyTrackRemainByVehicle.put(vehicleId, next);
+		}
+		return ratio;
+	}
+
 	public void spawnBillboard(
 		double x, double y, double z,
 		float vx, float vy, float vz,
@@ -794,6 +994,15 @@ public final class MuzzleBlastPool {
 			}
 		}
 
+		Iterator<BloodDecal> bloodIt = bloodDecals.iterator();
+		while (bloodIt.hasNext()) {
+			BloodDecal bd = bloodIt.next();
+			bd.ageS += dt;
+			if (bd.ageS >= bd.lifetimeS) {
+				bloodIt.remove();
+			}
+		}
+
 		Iterator<CustomBillboard> bbIt = customBillboards.iterator();
 		while (bbIt.hasNext()) {
 			CustomBillboard b = bbIt.next();
@@ -863,6 +1072,7 @@ public final class MuzzleBlastPool {
 	public boolean isEmpty() {
 		return !hasAdditiveEffects()
 			&& trackMarks.isEmpty()
+			&& bloodDecals.isEmpty()
 			&& customBillboards.isEmpty()
 			&& dirtClods.isEmpty();
 	}
@@ -899,6 +1109,10 @@ public final class MuzzleBlastPool {
 		return List.copyOf(trackMarks);
 	}
 
+	public List<BloodDecal> bloodDecals() {
+		return List.copyOf(bloodDecals);
+	}
+
 	public List<CustomBillboard> customBillboards() {
 		return List.copyOf(customBillboards);
 	}
@@ -914,6 +1128,8 @@ public final class MuzzleBlastPool {
 		blowoutJets.clear();
 		instantTracers.clear();
 		trackMarks.clear();
+		bloodDecals.clear();
+		bloodyTrackRemainByVehicle.clear();
 		customBillboards.clear();
 		dirtClods.clear();
 		recentShotOrigins.clear();

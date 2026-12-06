@@ -16,6 +16,7 @@ import com.sector0.client.state.ClientWorldState.ActiveSmokeCloud;
 import com.sector0.client.vfx.CorpseRagdollPool.GibCube;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
+import com.sector0.client.vfx.MuzzleBlastPool.BloodDecal;
 import com.sector0.client.vfx.MuzzleBlastPool.BlowoutJet;
 import com.sector0.client.vfx.MuzzleBlastPool.CustomBillboard;
 import com.sector0.client.vfx.MuzzleBlastPool.DirtClod;
@@ -24,6 +25,7 @@ import com.sector0.client.vfx.MuzzleBlastPool.MuzzleFlash;
 import com.sector0.client.vfx.MuzzleBlastPool.ShockwaveRing;
 import com.sector0.client.vfx.MuzzleBlastPool.SparkStreak;
 import com.sector0.client.vfx.MuzzleBlastPool.TrackMark;
+import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -178,13 +180,14 @@ public final class Sector0VfxRenderer {
 	private final ShellCasingPool casingPool;
 	private final CorpseRagdollPool ragdollPool;
 	private final MuzzleBlastPool muzzleBlastPool;
+	private final RagdollNpcManager ragdollNpcManager;
 
 	public Sector0VfxRenderer(
 		DecalTextureAtlas atlas,
 		ShellCasingPool casingPool,
 		CorpseRagdollPool ragdollPool
 	) {
-		this(atlas, casingPool, ragdollPool, new MuzzleBlastPool());
+		this(atlas, casingPool, ragdollPool, new MuzzleBlastPool(), new RagdollNpcManager());
 	}
 
 	public Sector0VfxRenderer(
@@ -193,10 +196,21 @@ public final class Sector0VfxRenderer {
 		CorpseRagdollPool ragdollPool,
 		MuzzleBlastPool muzzleBlastPool
 	) {
+		this(atlas, casingPool, ragdollPool, muzzleBlastPool, new RagdollNpcManager());
+	}
+
+	public Sector0VfxRenderer(
+		DecalTextureAtlas atlas,
+		ShellCasingPool casingPool,
+		CorpseRagdollPool ragdollPool,
+		MuzzleBlastPool muzzleBlastPool,
+		RagdollNpcManager ragdollNpcManager
+	) {
 		this.atlas = Objects.requireNonNull(atlas, "atlas");
 		this.casingPool = Objects.requireNonNull(casingPool, "casingPool");
 		this.ragdollPool = Objects.requireNonNull(ragdollPool, "ragdollPool");
 		this.muzzleBlastPool = Objects.requireNonNull(muzzleBlastPool, "muzzleBlastPool");
+		this.ragdollNpcManager = Objects.requireNonNull(ragdollNpcManager, "ragdollNpcManager");
 	}
 
 	public void render(
@@ -213,24 +227,32 @@ public final class Sector0VfxRenderer {
 		List<RagdollInstance> ragdolls = ragdollPool.active();
 		List<DirtClod> dirtClods = muzzleBlastPool.dirtClods();
 		List<TrackMark> trackMarks = muzzleBlastPool.trackMarks();
+		List<BloodDecal> bloodDecals = muzzleBlastPool.bloodDecals();
 		List<CustomBillboard> customBillboards = muzzleBlastPool.customBillboards();
 		List<ActiveSmokeCloud> smokeClouds = worldState.smokeClouds();
 		Collection<BlockDecalEntry> decals = worldState.decals();
+		boolean hasRagdollNpcs = !ragdollNpcManager.isEmpty();
 		boolean hasAdditiveBlast = muzzleBlastPool.hasAdditiveEffects();
 
 		if (casings.isEmpty()
 			&& ragdolls.isEmpty()
 			&& dirtClods.isEmpty()
 			&& trackMarks.isEmpty()
+			&& bloodDecals.isEmpty()
 			&& customBillboards.isEmpty()
 			&& smokeClouds.isEmpty()
 			&& decals.isEmpty()
+			&& !hasRagdollNpcs
 			&& !hasAdditiveBlast) {
 			return;
 		}
 		atlas.ensureUploaded();
 
-		if (!casings.isEmpty() || !ragdolls.isEmpty() || !dirtClods.isEmpty()) {
+		if (!casings.isEmpty() || !ragdolls.isEmpty() || !dirtClods.isEmpty() || hasRagdollNpcs) {
+			List<RenderBox> npcBoxes = hasRagdollNpcs ? new ArrayList<>(ragdollNpcManager.activeCount() * 24) : List.of();
+			if (hasRagdollNpcs) {
+				ragdollNpcManager.collectRenderBoxes(partialTick, npcBoxes);
+			}
 			collector.submitCustomGeometry(
 				poseStack,
 				RenderTypes.entityCutoutCull(atlas.solidWhiteTextureId()),
@@ -283,6 +305,19 @@ public final class Sector0VfxRenderer {
 							);
 						}
 					}
+					for (RenderBox b : npcBoxes) {
+						int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, b.x(), b.y(), b.z());
+						int color = flirActive
+							? (b.livingWarm()
+								? 0xFFF2F2F2
+								: flirHotColor(b.deadAgeS(), 25.0f, 0xFFD6D6D6, 0xFF969696))
+							: b.colorArgb();
+						emitOrientedBox(
+							vc, basePose, baseNormal,
+							(float) (b.x() - cam.x), (float) (b.y() - cam.y), (float) (b.z() - cam.z),
+							b.rotation(), b.sizeX(), b.sizeY(), b.sizeZ(), color, light
+						);
+					}
 					for (DirtClod clod : dirtClods) {
 						double wx = InterpolationMath.lerp(clod.prevX(), clod.x(), partialTick);
 						double wy = InterpolationMath.lerp(clod.prevY(), clod.y(), partialTick);
@@ -309,6 +344,14 @@ public final class Sector0VfxRenderer {
 				poseStack,
 				translucentNoDepthWriteQuads(atlas.trackTreadTextureId()),
 				(pose, vc) -> emitTrackMarks(pose, vc, trackMarks, partialTick, cam, flirActive, level)
+			);
+		}
+
+		if (!bloodDecals.isEmpty()) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				translucentNoDepthWriteQuads(atlas.bloodSplatTextureId()),
+				(pose, vc) -> emitBloodDecals(pose, vc, bloodDecals, partialTick, cam, flirActive, level)
 			);
 		}
 
@@ -698,6 +741,50 @@ public final class Sector0VfxRenderer {
 			emitBillboardVertex(vc, mat, cx + rx * hw - fx * hl, cy, cz + rz * hw - fz * hl, color, 1.0f, 1.0f, light, norm, vpos);
 			emitBillboardVertex(vc, mat, cx + rx * hw + fx * hl, cy, cz + rz * hw + fz * hl, color, 1.0f, 0.0f, light, norm, vpos);
 			emitBillboardVertex(vc, mat, cx - rx * hw + fx * hl, cy, cz - rz * hw + fz * hl, color, 0.0f, 0.0f, light, norm, vpos);
+		}
+	}
+
+	private static void emitBloodDecals(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		List<BloodDecal> decals,
+		float partialTick,
+		Vec3 cam,
+		boolean flirActive,
+		ClientLevel level
+	) {
+		Matrix4f mat = pose.pose();
+		Matrix3f normMat = pose.normal();
+		Vector3f norm = new Vector3f();
+		Vector3f vpos = new Vector3f();
+		normMat.transform(norm.set(0.0f, 1.0f, 0.0f)).normalize();
+
+		for (BloodDecal bd : decals) {
+			float alpha = bd.currentAlpha(partialTick);
+			if (alpha <= 0.01f) {
+				continue;
+			}
+			float cx = (float) (bd.x() - cam.x);
+			float cy = (float) (bd.y() - cam.y);
+			float cz = (float) (bd.z() - cam.z);
+
+			float fx = (float) Math.sin(bd.yawRad());
+			float fz = (float) Math.cos(bd.yawRad());
+			float rx = -fz;
+			float rz = fx;
+			float hx = bd.currentRadiusX(partialTick);
+			float hz = bd.currentRadiusZ(partialTick);
+
+			int rgb = flirActive
+				? (flirHotColor(bd.ageS(), 30.0f, 0xFFDCDCDC, 0xFF989898) & 0x00FFFFFF)
+				: bd.tintRgb();
+			int color = withAlpha(rgb, alpha);
+			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, bd.x(), bd.y() + 0.1, bd.z());
+
+			emitBillboardVertex(vc, mat, cx - rx * hx - fx * hz, cy, cz - rz * hx - fz * hz, color, 0.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx + rx * hx - fx * hz, cy, cz + rz * hx - fz * hz, color, 1.0f, 1.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx + rx * hx + fx * hz, cy, cz + rz * hx + fz * hz, color, 1.0f, 0.0f, light, norm, vpos);
+			emitBillboardVertex(vc, mat, cx - rx * hx + fx * hz, cy, cz - rz * hx + fz * hz, color, 0.0f, 0.0f, light, norm, vpos);
 		}
 	}
 

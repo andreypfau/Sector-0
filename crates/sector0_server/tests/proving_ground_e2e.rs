@@ -82,13 +82,17 @@ use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
 
 use sector0_protocol::limits::MAX_SERVERBOUND_FRAME;
 use sector0_protocol::messages::{
-    ClientMessage, FLAG_BLOWOUT_VENTING, FLAG_TURRET_DETACHED, ImpactKind, OpticMode,
+    ClientMessage, FLAG_BLOWOUT_VENTING, FLAG_TURRET_DETACHED, ImpactKind, NpcPosture, OpticMode,
     SeatActionKind, SeatActionMsg, ServerMessage, VehicleInputMsg,
 };
 use sector0_protocol::{PROTOCOL_VERSION, decode_server, encode_client};
 use sector0_server::Sector0ServerPlugin;
 use sector0_server::ballistics_plugin::SpawnProjectileRequest;
 use sector0_server::destruct_plugin::SectorRestoreJournalRes;
+use sector0_server::npc_plugin::{
+    PROVING_GROUND_NPC_SPAWNS, RagdollNpc, ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_RIGHT_ARM,
+    ZONE_BIT_STOMACH, ZONE_BIT_THORAX,
+};
 use sector0_server::proving_ground::{
     BRICK_WALL_X_RANGE, BRICK_WALL_Z, FENCE_X_RANGE, FENCE_Y, FENCE_Z, GROUND_SURFACE_Y,
     PLAYER_ABRAMS_SPAWN, ProvingGroundState, TARGET_ABRAMS_SPAWN,
@@ -2854,5 +2858,541 @@ fn walking_player_pushing_turret_side_from_hull_deck_gets_strictly_horizontal_pu
     assert!(
         (pos.y - (ground_y + 1.45)).abs() < 0.08,
         "turret side collision must NEVER push walking player vertically upward onto turret roof: pos={pos:?}"
+    );
+}
+
+#[test]
+fn ragdoll_npc_direct_120mm_blowout_mg_headshot_and_commands() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+
+    // Newly joined player receives initial RagdollNpcBatch with all 4 proving ground test NPCs.
+    let (_a1, op_player) = server.join_player_facing(
+        DRIVER_UUID,
+        "NpcTester",
+        DVec3::new(12.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let init_pkts = server.ticks_all(1);
+    let init_msgs = decode_sector0_packets(&init_pkts);
+    let initial_batch = init_msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::RagdollNpcBatch(b) => Some(b),
+            _ => None,
+        })
+        .expect("joined player must receive initial RagdollNpcBatch");
+    assert_eq!(
+        initial_batch.npcs.len(),
+        PROVING_GROUND_NPC_SPAWNS.len(),
+        "proving ground must auto-spawn 4 test NPCs"
+    );
+    for ((expected_pos, _), entry) in PROVING_GROUND_NPC_SPAWNS
+        .iter()
+        .zip(initial_batch.npcs.iter())
+    {
+        assert_eq!(entry.posture, NpcPosture::Standing);
+        assert!(
+            (entry.pos[0] - expected_pos[0]).abs() < 0.05
+                && (entry.pos[1] - expected_pos[1]).abs() < 0.05
+                && (entry.pos[2] - expected_pos[2]).abs() < 0.05,
+            "unexpected initial NPC spawn pos: got {:?}, expected {:?}",
+            entry.pos,
+            expected_pos
+        );
+    }
+
+    let (player_vid, m829a4, m908_he, bmg_50) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .unwrap();
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .unwrap();
+        (
+            vid,
+            spec.find_shell("m829a4").unwrap().clone(),
+            spec.find_shell("m908_he").unwrap().clone(),
+            spec.find_shell("127x99_m33").unwrap().clone(),
+        )
+    };
+
+    // Scenario A1: Direct 120mm APFSDS shot into NPC #3 torso at (-5.5, -60, -22) -> DeadTornOpen + Thorax|Stomach hole!
+    let npc3_pos = PROVING_GROUND_NPC_SPAWNS[2].0;
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m829a4,
+            origin: glam::DVec3::new(npc3_pos[0], ground_y + 1.10, npc3_pos[2] + 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 1201,
+        });
+    }
+    let apfsds_pkts = server.ticks_all(2);
+    let apfsds_msgs = decode_sector0_packets(&apfsds_pkts);
+    let npc3 = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| (n.pos.x - npc3_pos[0]).abs() < 1.5 && (n.pos.z - npc3_pos[2]).abs() < 3.0)
+        .expect("NPC #3 exists")
+        .clone();
+    assert_eq!(
+        npc3.posture,
+        NpcPosture::DeadTornOpen,
+        "120mm APFSDS direct torso hit must kill NPC into DeadTornOpen"
+    );
+    assert_eq!(
+        npc3.destroyed_zones_mask & (ZONE_BIT_THORAX | ZONE_BIT_STOMACH),
+        ZONE_BIT_THORAX | ZONE_BIT_STOMACH,
+        "120mm torso blowout must set Thorax | Stomach hole bits: mask={:#04x}",
+        npc3.destroyed_zones_mask
+    );
+    assert!(
+        npc3.impulse.is_finite()
+            && npc3.pos.is_finite()
+            && npc3.vel.is_finite()
+            && npc3.impulse.x.hypot(npc3.impulse.z) <= 11.05
+            && (1.5..=4.0).contains(&npc3.impulse.y)
+            && npc3.impulse.length() <= 12.0,
+        "120mm impulse must be finite and strictly clamped (<=11m/s horiz, 1.5..4m/s vert): {:?}",
+        npc3.impulse
+    );
+    assert!(
+        apfsds_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::RagdollNpcBatch(b)
+                if b.npcs.iter().any(|e| e.npc_id == npc3.npc_id
+                    && e.posture == NpcPosture::DeadTornOpen
+                    && e.event_seq > 0)
+        )),
+        "wire RagdollNpcBatch must broadcast DeadTornOpen update"
+    );
+
+    // Scenario A2: Direct 120mm M908 HE hit into NPC #4 chest at (6.0, -60, -24) -> DeadTornOpen + cavity + adjacent limb!
+    let npc4_pos = PROVING_GROUND_NPC_SPAWNS[3].0;
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: m908_he,
+            origin: glam::DVec3::new(npc4_pos[0], ground_y + 1.05, npc4_pos[2] + 6.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 1202,
+        });
+    }
+    server.ticks_all(2);
+    let npc4 = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| (n.pos.x - npc4_pos[0]).abs() < 2.0 && (n.pos.z - npc4_pos[2]).abs() < 3.5)
+        .expect("NPC #4 exists")
+        .clone();
+    assert_eq!(npc4.posture, NpcPosture::DeadTornOpen);
+    assert_eq!(
+        npc4.destroyed_zones_mask & (ZONE_BIT_THORAX | ZONE_BIT_STOMACH),
+        ZONE_BIT_THORAX | ZONE_BIT_STOMACH
+    );
+    assert_ne!(
+        npc4.destroyed_zones_mask & (ZONE_BIT_LEFT_ARM | ZONE_BIT_RIGHT_ARM | ZONE_BIT_HEAD),
+        0,
+        "120mm HE direct hit must also sever at least one adjacent limb: mask={:#04x}",
+        npc4.destroyed_zones_mask
+    );
+    assert!(npc4.impulse.is_finite() && npc4.impulse.length() <= 12.0);
+
+    // `/s0 npc` spawns a fresh 5th standing NPC 5 m ahead of caller on the ground, then 12.7mm headshot pops its head!
+    server.send_command(op_player, "s0 npc");
+    server.ticks_all(2);
+    let spawned_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .max_by_key(|n| n.npc_id)
+        .expect("newly spawned NPC exists")
+        .clone();
+    assert_eq!(spawned_npc.posture, NpcPosture::Standing);
+    assert!(
+        (spawned_npc.pos.x - 12.0).abs() < 0.5
+            && (spawned_npc.pos.y - ground_y).abs() < 0.05
+            && (spawned_npc.pos.z - 7.0).abs() < 0.5,
+        "/s0 npc must spawn 5m ahead of player (yaw=180 => -Z) on the ground: pos={:?}",
+        spawned_npc.pos
+    );
+    {
+        let world = server.dim_world();
+        world.write_message(SpawnProjectileRequest {
+            owner_vehicle_id: player_vid,
+            shooter_player: None,
+            shell: bmg_50,
+            origin: glam::DVec3::new(spawned_npc.pos.x, ground_y + 1.62, spawned_npc.pos.z + 4.0),
+            dir: glam::DVec3::new(0.0, 0.0, -1.0),
+            seed: 5050,
+        });
+    }
+    server.ticks_all(2);
+    let popped = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == spawned_npc.npc_id)
+        .expect("spawned NPC exists after headshot")
+        .clone();
+    assert_eq!(popped.posture, NpcPosture::DeadTornOpen);
+    assert_ne!(
+        popped.destroyed_zones_mask & ZONE_BIT_HEAD,
+        0,
+        "12.7mm headshot must set ZONE_BIT_HEAD"
+    );
+
+    // `/s0 reset` despawns old NPCs via RagdollNpcDespawn and respawns 4 clean Standing test NPCs.
+    let old_count = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .count();
+    assert_eq!(old_count, 5);
+    server.send_command(op_player, "s0 reset");
+    let reset_pkts = server.ticks_all(2);
+    let reset_msgs = decode_sector0_packets(&reset_pkts);
+    let despawn_count = reset_msgs
+        .iter()
+        .filter(|m| matches!(m, ServerMessage::RagdollNpcDespawn(_)))
+        .count();
+    assert_eq!(
+        despawn_count, 5,
+        "/s0 reset must emit RagdollNpcDespawn for every old NPC"
+    );
+    let fresh_npcs: Vec<RagdollNpc> = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .cloned()
+        .collect();
+    assert_eq!(fresh_npcs.len(), 4);
+    assert!(
+        fresh_npcs
+            .iter()
+            .all(|n| n.posture == NpcPosture::Standing && n.destroyed_zones_mask == 0),
+        "/s0 reset must respawn 4 clean Standing NPCs"
+    );
+}
+
+#[test]
+fn ragdoll_npc_slow_push_lean_knockdown_and_4s_get_up_zero_tank_hop() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, _obs) = server.join_player_facing(
+        DRIVER_UUID,
+        "PushTester",
+        DVec3::new(6.0, ground_y, 0.0),
+        90.0,
+        0.0,
+    );
+
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+    let npc1_id = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| (n.pos.x - 0.0).abs() < 0.5 && (n.pos.z - (-5.0)).abs() < 0.5)
+        .expect("NPC #1 at (0, -60, -5) exists")
+        .npc_id;
+
+    // Position Abrams front bumper (`z - 3.94`) right in front of NPC #1 at `z = -5.0` and push gently at 2.0 m/s.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -0.65);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -2.0);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+
+    let mut saw_leaning = false;
+    let mut saw_knocked_down = false;
+    let mut max_tank_abs_vy = 0.0_f64;
+
+    for _ in 0..35 {
+        {
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.vel.z = -2.0;
+                    v.chassis.yaw_rad = 0.0;
+                }
+            }
+        }
+        server.ticks_all(1);
+        let tank_vy = server
+            .dim_world()
+            .query::<&Vehicle>()
+            .iter(server.dim_world())
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .vel
+            .y
+            .abs();
+        max_tank_abs_vy = max_tank_abs_vy.max(tank_vy);
+
+        let npc = server
+            .dim_world()
+            .query::<&RagdollNpc>()
+            .iter(server.dim_world())
+            .find(|n| n.npc_id == npc1_id)
+            .unwrap()
+            .clone();
+        if npc.posture == NpcPosture::Leaning && npc.anim_progress > 0.0 && npc.anim_progress < 1.0
+        {
+            saw_leaning = true;
+        }
+        if npc.posture == NpcPosture::KnockedDown {
+            saw_knocked_down = true;
+            break;
+        }
+    }
+
+    assert!(
+        saw_leaning,
+        "gentle push (~2 m/s) must visibly ramp Leaning with 0 < anim_progress < 1 before knockdown"
+    );
+    assert!(
+        saw_knocked_down,
+        "sustained gentle push must transition Leaning -> KnockedDown"
+    );
+    assert!(
+        max_tank_abs_vy < 0.15,
+        "tank must NEVER hop/fly when pushing NPC (strict one-way coupling): max |vy|={max_tank_abs_vy:.4}"
+    );
+
+    // Back tank cleanly away from the knocked-down NPC and wait for 4.0s recovery -> GettingUp -> Standing.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, 8.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+            }
+        }
+    }
+
+    // After 3.0s (60 ticks), NPC must still be KnockedDown (not yet past 4.0s timer).
+    server.ticks_all(60);
+    let mid_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == npc1_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        mid_npc.posture,
+        NpcPosture::KnockedDown,
+        "NPC must stay KnockedDown until 4.0s timer elapses"
+    );
+
+    // Advance across the 4.0s threshold + 1.1s GettingUp duration and verify smooth GettingUp -> Standing!
+    let mut saw_getting_up = false;
+    let mut returned_standing = false;
+    for _ in 0..60 {
+        server.ticks_all(1);
+        let npc = server
+            .dim_world()
+            .query::<&RagdollNpc>()
+            .iter(server.dim_world())
+            .find(|n| n.npc_id == npc1_id)
+            .unwrap()
+            .clone();
+        if npc.posture == NpcPosture::GettingUp {
+            saw_getting_up = true;
+        }
+        if saw_getting_up && npc.posture == NpcPosture::Standing {
+            returned_standing = true;
+            assert!(
+                (npc.pos.y - ground_y).abs() < 0.05 && npc.anim_progress == 0.0,
+                "recovered NPC must stand cleanly on ground: {npc:?}"
+            );
+            break;
+        }
+    }
+    assert!(
+        saw_getting_up,
+        "NPC must transition through GettingUp after 4.0s knockdown timer"
+    );
+    assert!(
+        returned_standing,
+        "NPC must finish GettingUp and return cleanly to Standing"
+    );
+}
+
+#[test]
+fn ragdoll_npc_track_runover_crushes_and_pops_head_with_zero_tank_impulse() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_a1, _obs) = server.join_player_facing(
+        DRIVER_UUID,
+        "CrushTester",
+        DVec3::new(8.0, ground_y, -5.0),
+        90.0,
+        0.0,
+    );
+
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    // Place NPC #1 knocked down directly in the path of the Abrams' right track (x = +1.37),
+    // and NPC #2 knocked down strictly under the center belly gap (x = 0.0) further ahead.
+    let (track_npc_id, belly_npc_id) = {
+        let world = server.dim_world();
+        let mut all_npcs: Vec<(Entity, u32)> = world
+            .query::<(Entity, &RagdollNpc)>()
+            .iter(world)
+            .map(|(e, n)| (e, n.npc_id))
+            .collect();
+        all_npcs.sort_by_key(|&(_, id)| id);
+        let (e1, id1) = all_npcs[0];
+        let (e2, id2) = all_npcs[1];
+        if let Some(mut n1) = world.get_mut::<RagdollNpc>(e1) {
+            n1.pos = glam::DVec3::new(1.37, ground_y, -5.0);
+            n1.vel = glam::Vec3::ZERO;
+            n1.posture = NpcPosture::KnockedDown;
+            n1.lean_dir_rad = std::f32::consts::PI; // head along -Z at z = -5.72
+            n1.get_up_timer_s = 4.0;
+        }
+        if let Some(mut n2) = world.get_mut::<RagdollNpc>(e2) {
+            n2.pos = glam::DVec3::new(0.0, ground_y, -11.5);
+            n2.vel = glam::Vec3::ZERO;
+            n2.posture = NpcPosture::KnockedDown;
+            n2.lean_dir_rad = std::f32::consts::PI;
+            n2.get_up_timer_s = 4.0;
+        }
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -0.5);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -3.5);
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+        (id1, id2)
+    };
+
+    // Drive straight over the right-track knocked-down NPC and monitor tank vertical stability.
+    let mut max_tank_abs_vy = 0.0_f64;
+    let mut max_tank_y_dev = 0.0_f64;
+    for _ in 0..30 {
+        {
+            let world = server.dim_world();
+            for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+                if v.id == player_vid {
+                    v.chassis.vel.z = -3.5;
+                    v.chassis.yaw_rad = 0.0;
+                }
+            }
+        }
+        server.ticks_all(1);
+        let chassis = server
+            .dim_world()
+            .query::<&Vehicle>()
+            .iter(server.dim_world())
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .clone();
+        max_tank_abs_vy = max_tank_abs_vy.max(chassis.vel.y.abs());
+        max_tank_y_dev = max_tank_y_dev.max((chassis.pos.y - ground_y).abs());
+    }
+
+    let crushed_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == track_npc_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        crushed_npc.posture,
+        NpcPosture::DeadCrushed,
+        "rolling right track over knocked-down NPC must crush them into DeadCrushed"
+    );
+    assert_ne!(
+        crushed_npc.destroyed_zones_mask & ZONE_BIT_HEAD,
+        0,
+        "rolling track over knocked-down NPC's head must set ZONE_BIT_HEAD: mask={:#04x}",
+        crushed_npc.destroyed_zones_mask
+    );
+    assert!(
+        (crushed_npc.pos.y - ground_y).abs() < 0.05 && crushed_npc.vel.length() < 0.05,
+        "crushed NPC must remain pinned smoothly on ground (y ≈ -60.0): pos={:?}, vel={:?}",
+        crushed_npc.pos,
+        crushed_npc.vel
+    );
+    assert!(
+        crushed_npc.impulse.is_finite() && crushed_npc.impulse.length() > 1.0,
+        "head-pop crush must emit outward lateral blood/gib impulse: {:?}",
+        crushed_npc.impulse
+    );
+    assert!(
+        max_tank_abs_vy < 0.15 && max_tank_y_dev < 0.15,
+        "66.8-ton Abrams must experience ZERO upward launch/hop over crushed NPC: max |vy|={max_tank_abs_vy:.4}, max |dy|={max_tank_y_dev:.4}"
+    );
+
+    // Park tank directly straddling the belly-gap NPC (x = 0.0, z = -11.5) and verify get-up timer stays paused!
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, -11.5);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+            }
+        }
+    }
+    let timer_before = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == belly_npc_id)
+        .unwrap()
+        .get_up_timer_s;
+    server.ticks_all(40);
+    let belly_npc = server
+        .dim_world()
+        .query::<&RagdollNpc>()
+        .iter(server.dim_world())
+        .find(|n| n.npc_id == belly_npc_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        belly_npc.posture,
+        NpcPosture::KnockedDown,
+        "NPC straddling center belly gap between tracks must remain KnockedDown (not crushed or standing)"
+    );
+    assert!(
+        (belly_npc.get_up_timer_s - timer_before).abs() < 0.15,
+        "get_up_timer must pause while tank hull is parked overhead: before={timer_before}, after={}",
+        belly_npc.get_up_timer_s
+    );
+    assert!(
+        (belly_npc.pos.y - ground_y).abs() < 0.05,
+        "belly-straddling NPC must stay pinned on ground without jitter: {:?}",
+        belly_npc.pos
     );
 }

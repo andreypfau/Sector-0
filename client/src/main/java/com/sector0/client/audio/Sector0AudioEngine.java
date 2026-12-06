@@ -3,8 +3,12 @@ package com.sector0.client.audio;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
@@ -109,6 +113,7 @@ public final class Sector0AudioEngine {
 	private final Map<Integer, Long> lastSmokeSoundMsByVehicle = new HashMap<>();
 	private final Map<Integer, Float> lastReloadByVehicle = new HashMap<>();
 	private final Map<Integer, Optional<Float>> lastLrfByVehicle = new HashMap<>();
+	private final Map<Integer, Integer> lastNpcEventSeqById = new HashMap<>();
 	private SeatBinding lastLocalSeat;
 	private long lastImpactSoundMs = Long.MIN_VALUE;
 	private int pitchJitterCounter;
@@ -225,6 +230,8 @@ public final class Sector0AudioEngine {
 			case SeatOccupancy occ -> checkSeatTransition(soundManager);
 			case VehicleState st -> handleVehicleStateCues(soundManager, st);
 			case VehicleDespawn despawn -> removeVehicle(despawn.vehicleId(), soundManager);
+			case RagdollNpcBatch batch -> handleRagdollNpcAudio(mc, soundManager, batch, nowMs);
+			case RagdollNpcDespawn despawn -> lastNpcEventSeqById.remove(despawn.npcId());
 			default -> {
 			}
 		}
@@ -304,6 +311,7 @@ public final class Sector0AudioEngine {
 		lastSmokeSoundMsByVehicle.clear();
 		lastReloadByVehicle.clear();
 		lastLrfByVehicle.clear();
+		lastNpcEventSeqById.clear();
 		lastLocalSeat = null;
 		lastImpactSoundMs = Long.MIN_VALUE;
 	}
@@ -375,6 +383,28 @@ public final class Sector0AudioEngine {
 		lastSmokeSoundMsByVehicle.put(cloud.vehicleId(), nowMs);
 		double[] c = cloud.center();
 		playPositional(soundManager, SMOKE_LAUNCH, 0.92f, 0.96f + nextJitter01() * 0.08f, c[0], c[1], c[2]);
+	}
+
+	private void handleRagdollNpcAudio(Minecraft mc, SoundManager soundManager, RagdollNpcBatch batch, long nowMs) {
+		for (RagdollNpcEntry entry : batch.npcs()) {
+			Integer prevSeq = lastNpcEventSeqById.put(entry.npcId(), entry.eventSeq());
+			NpcPosture posture = entry.posture();
+			if (posture != NpcPosture.DEAD_CRUSHED && posture != NpcPosture.DEAD_TORN_OPEN) {
+				continue;
+			}
+			if (prevSeq != null && prevSeq == entry.eventSeq()) {
+				continue;
+			}
+			if (!tryAcquireImpactSoundSlot(ImpactKind.PENETRATION, nowMs)) {
+				continue;
+			}
+			double[] pos = entry.pos();
+			double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
+			boolean crushed = posture == NpcPosture.DEAD_CRUSHED;
+			float volume = crushed ? 0.62f : 0.80f;
+			float pitch = (crushed ? 0.68f : 0.84f) + nextJitter01() * 0.10f;
+			playPositionalDelayed(soundManager, IMPACT_PEN, volume, pitch, pos[0], pos[1], pos[2], dist);
+		}
 	}
 
 	private void handleVehicleStateCues(SoundManager soundManager, VehicleState st) {

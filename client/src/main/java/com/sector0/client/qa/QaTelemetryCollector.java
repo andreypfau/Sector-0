@@ -11,10 +11,12 @@ import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.RagdollNpcClientState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import java.io.IOException;
@@ -502,6 +504,23 @@ public final class QaTelemetryCollector {
 			vehiclesArr.add(vo);
 		}
 		root.add("vehicles", vehiclesArr);
+
+		JsonArray npcsArr = new JsonArray();
+		for (RagdollNpcClientState npc : worldState.ragdollNpcs()) {
+			RagdollNpcEntry e = npc.currEntry();
+			JsonObject no = new JsonObject();
+			no.addProperty("id", e.npcId());
+			no.add("pos", vec3(e.pos()[0], e.pos()[1], e.pos()[2]));
+			no.add("vel", vec3(e.vel()[0], e.vel()[1], e.vel()[2]));
+			no.addProperty("yaw", e.yawRad());
+			no.addProperty("posture", e.posture().name());
+			no.addProperty("leanDir", e.leanDirRad());
+			no.addProperty("animProgress", e.animProgress());
+			no.addProperty("destroyedZonesMask", e.destroyedZonesMask());
+			no.addProperty("eventSeq", e.eventSeq());
+			npcsArr.add(no);
+		}
+		root.add("npcs", npcsArr);
 
 		JsonObject camObj = new JsonObject();
 		boolean camInit = cam != null && cam.isInitialized();

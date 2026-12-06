@@ -203,6 +203,39 @@ impl TryFrom<u8> for DismembermentKind {
     }
 }
 
+/// Authoritative posture / ragdoll animation state for a humanoid test NPC.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NpcPosture {
+    Standing = 0,
+    Leaning = 1,
+    KnockedDown = 2,
+    GettingUp = 3,
+    DeadIntact = 4,
+    DeadCrushed = 5,
+    DeadTornOpen = 6,
+}
+
+impl TryFrom<u8> for NpcPosture {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Standing),
+            1 => Ok(Self::Leaning),
+            2 => Ok(Self::KnockedDown),
+            3 => Ok(Self::GettingUp),
+            4 => Ok(Self::DeadIntact),
+            5 => Ok(Self::DeadCrushed),
+            6 => Ok(Self::DeadTornOpen),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "npc_posture",
+                value,
+            }),
+        }
+    }
+}
+
 /// Client-to-server messages on `sector0:v1`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMessage {
@@ -228,6 +261,8 @@ pub enum ServerMessage {
     MedicalState(MedicalStateMsg),
     CorpseRagdoll(CorpseRagdollMsg),
     SeatOccupancy(SeatOccupancyMsg),
+    RagdollNpcBatch(RagdollNpcBatchMsg),
+    RagdollNpcDespawn(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -439,4 +474,23 @@ pub struct SeatOccupantEntry {
 pub struct SeatOccupancyMsg {
     pub vehicle_id: u32,
     pub occupants: Vec<SeatOccupantEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RagdollNpcEntry {
+    pub npc_id: u32,
+    pub pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub yaw_rad: f32,
+    pub posture: NpcPosture,
+    pub lean_dir_rad: f32,
+    pub anim_progress: f32,
+    pub destroyed_zones_mask: u8,
+    pub impulse: [f32; 3],
+    pub event_seq: u16,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RagdollNpcBatchMsg {
+    pub npcs: Vec<RagdollNpcEntry>,
 }

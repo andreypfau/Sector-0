@@ -29,6 +29,7 @@ use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{ExplosionRequest, TickBrokenBlocks, raycast_voxels};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
+use crate::npc_plugin::{RagdollNpc, apply_projectile_hit_to_npc, apply_shrapnel_hit_to_npc};
 use crate::vehicle_plugin::{NextIds, Vehicle, VehicleCatalog, VehicleOccupant};
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -350,6 +351,7 @@ pub fn step_projectiles(
     mut next_ids: ResMut<NextIds>,
     mut active: ResMut<ActiveProjectiles>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
+    mut ragdoll_npcs: Query<(Entity, &mut RagdollNpc)>,
     unseated_players: UnseatedPlayerQuery<'_, '_>,
     seated_players: Query<(Entity, &Owner, &VehicleOccupant), With<Player>>,
     mut explosions: MessageWriter<ExplosionRequest>,
@@ -458,12 +460,36 @@ pub fn step_projectiles(
             }
         }
 
+        // Earliest living ragdoll NPC hit (standing/leaning or downed capsule).
+        let is_heavy_apfsds = !proj.is_fragment
+            && proj.shell.kind == ShellKind::Apfsds
+            && proj.shell.caliber_mm >= 40.0;
+        let mut best_npc: Option<(Entity, f64)> = None;
+        let mut apfsds_npc_hits: Vec<(Entity, f64)> = Vec::new();
+        for (n_entity, npc) in &ragdoll_npcs {
+            if npc.is_dead() {
+                continue;
+            }
+            let (h, r) = npc.capsule_dimensions();
+            let foot = bevy_math::DVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
+            if let Some(t) =
+                ray_segment_capsule_hit(proj.state.prev_pos, seg_dir, seg_len, foot, h, r)
+            {
+                if is_heavy_apfsds {
+                    apfsds_npc_hits.push((n_entity, t));
+                } else if best_npc.as_ref().is_none_or(|(_, nt)| t < *nt) {
+                    best_npc = Some((n_entity, t));
+                }
+            }
+        }
+
         let tw = best_voxel.as_ref().map_or(f64::INFINITY, |h| h.dist);
         let tp = best_player.as_ref().map_or(f64::INFINITY, |(_, t)| *t);
+        let tn = best_npc.as_ref().map_or(f64::INFINITY, |(_, t)| *t);
 
         if proj.is_fragment {
             // Lightweight physical shrapnel fragment: never triggers explosions, X-ray popups, or recursive fragments.
-            let max_veh_dist = seg_len.min(tw).min(tp);
+            let max_veh_dist = seg_len.min(tw).min(tp).min(tn);
             let mut broadphase_hits: Vec<(f64, usize)> = Vec::new();
             for (veh_idx, veh) in cached_vehicles.iter().enumerate() {
                 if proj.state.age_s <= dt * 1.5 && proj.ignore_vehicle_id == Some(veh.id) {
@@ -513,7 +539,16 @@ pub fn step_projectiles(
             }
 
             if !hit_vehicle {
-                if tp <= tw && tp.is_finite() {
+                if tn <= tp && tn <= tw && tn.is_finite() {
+                    if let Some((n_entity, _)) = best_npc
+                        && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
+                    {
+                        let mut rng = proj.seed ^ 0x9E37_79B9_7F4A_7C15;
+                        let dmg = 18.0 + next_unit_f32(&mut rng) * 16.0;
+                        apply_shrapnel_hit_to_npc(&mut npc, seg_dir, dmg);
+                        proj.state.alive = false;
+                    }
+                } else if tp <= tw && tp.is_finite() {
                     if let Some((p_entity, _)) = best_player {
                         let mut rng = proj.seed ^ 0x9E37_79B9_7F4A_7C15;
                         let zone = match splitmix64(&mut rng) % 100 {
@@ -580,7 +615,41 @@ pub fn step_projectiles(
 
         let tv = best_vehicle.as_ref().map_or(f64::INFINITY, |(_, t, _)| *t);
 
-        if tv <= tw && tv <= tp && tv.is_finite() {
+        // Heavy APFSDS kinetic penetrators over-penetrate soft humanoid targets and continue to
+        // impact armor/terrain behind them on the same tick.
+        if !apfsds_npc_hits.is_empty() {
+            let stop_t = tv.min(tw).min(tp);
+            apfsds_npc_hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (n_entity, t_hit) in apfsds_npc_hits {
+                if t_hit > stop_t {
+                    break;
+                }
+                if let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity) {
+                    let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
+                    apply_projectile_hit_to_npc(
+                        &mut npc,
+                        &proj.shell,
+                        hit_pos,
+                        seg_dir,
+                        impact_speed.max(1.0),
+                        proj.seed,
+                    );
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+                            projectile_id: proj.id,
+                            pos: hit_pos.to_array(),
+                            normal: (-seg_dir).as_vec3().to_array(),
+                            kind: ImpactKind::Penetration,
+                            hit_vehicle_id: None,
+                        }),
+                    );
+                }
+            }
+        }
+
+        if tv <= tw && tv <= tp && tv <= tn && tv.is_finite() {
             if let Some((veh_idx, t_hit, norm)) = best_vehicle {
                 let veh_entity = cached_vehicles[veh_idx].entity;
                 let veh_spec_id = cached_vehicles[veh_idx].spec_id.clone();
@@ -716,6 +785,44 @@ pub fn step_projectiles(
                         proj.state.alive = false;
                     }
                 }
+            }
+        } else if tn <= tw && tn <= tp && tn.is_finite() {
+            if let Some((n_entity, t_hit)) = best_npc
+                && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
+            {
+                let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
+                apply_projectile_hit_to_npc(
+                    &mut npc,
+                    &proj.shell,
+                    hit_pos,
+                    seg_dir,
+                    impact_speed.max(1.0),
+                    proj.seed,
+                );
+                if proj.shell.blast_radius_m > 0.0
+                    && (matches!(proj.shell.kind, ShellKind::He | ShellKind::Heat)
+                        || proj.shell.explosive_mass_kg > 0.25)
+                {
+                    explosions.write(ExplosionRequest {
+                        center: hit_pos,
+                        blast_power: (proj.shell.explosive_mass_kg * 1.4).clamp(2.5, 8.0),
+                        blast_radius_m: proj.shell.blast_radius_m,
+                        max_crater_depth: 3,
+                        exclude_player: None,
+                    });
+                }
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+                        projectile_id: proj.id,
+                        pos: hit_pos.to_array(),
+                        normal: (-seg_dir).as_vec3().to_array(),
+                        kind: ImpactKind::Penetration,
+                        hit_vehicle_id: None,
+                    }),
+                );
+                proj.state.alive = false;
             }
         } else if tp <= tw && tp.is_finite() {
             if let Some((p_entity, t_hit)) = best_player {
