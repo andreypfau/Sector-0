@@ -14,6 +14,8 @@ import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.RadioStateSync;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
@@ -424,5 +426,71 @@ class RadioInteractionResolverTest {
 		Vector3f transformedUp = upTilt.transform(new Vector3f(0.0f, 1.0f, 0.0f));
 		assertTrue(transformedUp.isFinite());
 		assertEquals(-1.0f, transformedUp.y, 1e-4f);
+	}
+
+	@Test
+	void suppressesPlacementSilhouetteWhenOccludedByWallOrPlayerIncapacitated() {
+		VehicleAssetRegistry vehicleAssets = new VehicleAssetRegistry();
+		ClientWorldState world = new ClientWorldState();
+		long nowMs = 1_000L;
+		long nowNs = 1_000_000_000L;
+		world.apply(new VehicleSpawn(21, "bm21_grad", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), nowMs, nowNs);
+		RadioClientState radio = new RadioClientState();
+
+		// Unobstructed alive player looking downward from y = 68.5 onto bm21_grad cab/hood (~2.1 m away).
+		world.apply(new MedicalState(77, LifeStateKind.ALIVE, 100.0f, 1.0f, 0.0f, List.of()), nowMs, nowNs);
+		assertFalse(RadioInteractionResolver.isIncapacitated(world, 77));
+
+		Optional<VehicleMountHit> clearHit = RadioInteractionResolver.resolvePlacementSilhouette(
+			false,
+			RadioInteractionResolver.isIncapacitated(world, 77),
+			EquipmentAssetRegistry.ID_EW_JAMMER_DOME,
+			0.0, 68.5, -2.5,
+			0.0, -1.0, 0.0,
+			world, vehicleAssets, radio, nowNs,
+			Double.POSITIVE_INFINITY
+		);
+		assertTrue(clearHit.isPresent(), "alive unobstructed player holding EW jammer must see placement silhouette");
+		double hitDist = clearHit.get().distanceM();
+
+		// Solid wall strictly behind the vehicle (hitDist + 0.5 m) still allows preview.
+		assertTrue(RadioInteractionResolver.resolvePlacementSilhouette(
+			false, false, EquipmentAssetRegistry.ID_EW_JAMMER_DOME,
+			0.0, 68.5, -2.5, 0.0, -1.0, 0.0,
+			world, vehicleAssets, radio, nowNs, hitDist + 0.5
+		).isPresent(), "wall behind vehicle must not suppress silhouette");
+
+		// Solid wall strictly in front of vehicle (hitDist - 0.5 m) or touching eye (0.0 m) suppresses silhouette.
+		assertTrue(RadioInteractionResolver.resolvePlacementSilhouette(
+			false, false, EquipmentAssetRegistry.ID_EW_JAMMER_DOME,
+			0.0, 68.5, -2.5, 0.0, -1.0, 0.0,
+			world, vehicleAssets, radio, nowNs, Math.max(0.25, hitDist - 0.5)
+		).isEmpty(), "wall closer than vehicle surface must suppress EW placement silhouette");
+		assertTrue(RadioInteractionResolver.resolvePlacementSilhouette(
+			false, false, EquipmentAssetRegistry.ID_EW_JAMMER_DOME,
+			0.0, 68.5, -2.5, 0.0, -1.0, 0.0,
+			world, vehicleAssets, radio, nowNs, 0.0
+		).isEmpty(), "zero-distance collider block must suppress EW placement silhouette");
+
+		// Downed / Dead player never sees placement silhouette even with unobstructed LOS.
+		world.apply(new MedicalState(77, LifeStateKind.DOWNED, 25.0f, 0.3f, 0.0f, List.of()), nowMs + 50L, nowNs + 50_000_000L);
+		assertTrue(RadioInteractionResolver.isIncapacitated(world, 77));
+		assertTrue(RadioInteractionResolver.resolvePlacementSilhouette(
+			false,
+			RadioInteractionResolver.isIncapacitated(world, 77),
+			EquipmentAssetRegistry.ID_EW_JAMMER_DOME,
+			0.0, 68.5, -2.5, 0.0, -1.0, 0.0,
+			world, vehicleAssets, radio, nowNs + 50_000_000L, Double.POSITIVE_INFINITY
+		).isEmpty(), "downed player must never see magnetic EW placement silhouette");
+
+		world.apply(new MedicalState(77, LifeStateKind.DEAD, 0.0f, 0.0f, 0.0f, List.of()), nowMs + 100L, nowNs + 100_000_000L);
+		assertTrue(RadioInteractionResolver.isIncapacitated(world, 77));
+		assertTrue(RadioInteractionResolver.resolvePlacementSilhouette(
+			false,
+			RadioInteractionResolver.isIncapacitated(world, 77),
+			EquipmentAssetRegistry.ID_EW_JAMMER_DOME,
+			0.0, 68.5, -2.5, 0.0, -1.0, 0.0,
+			world, vehicleAssets, radio, nowNs + 100_000_000L, Double.POSITIVE_INFINITY
+		).isEmpty(), "dead player must never see magnetic EW placement silhouette");
 	}
 }

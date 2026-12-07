@@ -11,6 +11,7 @@ import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
 import com.sector0.client.model.VehicleSpec.CabRadioDef;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -200,6 +201,44 @@ public final class RadioInteractionResolver {
 			return new InteractFResolution(InteractFAction.PICKUP_WORLD_EW, -1, targetWorldJammerId);
 		}
 		return new InteractFResolution(InteractFAction.FALLBACK_CAB_DOORS, -1, -1);
+	}
+
+	/**
+	 * Resolves whether the given player is incapacitated ({@code DOWNED} or {@code DEAD}).
+	 */
+	public static boolean isIncapacitated(ClientWorldState worldState, int playerEntityId) {
+		if (worldState == null) {
+			return false;
+		}
+		return worldState.localMedical(playerEntityId)
+			.map(m -> m.lifeState() != LifeStateKind.ALIVE)
+			.orElse(false);
+	}
+
+	/**
+	 * Resolves the magnetic EW vehicle-mount preview for an on-foot, alive player holding {@code ew_jammer_dome},
+	 * respecting solid block occlusion ({@code maxBlockDistM}).
+	 */
+	public static Optional<VehicleMountHit> resolvePlacementSilhouette(
+		boolean seated,
+		boolean incapacitated,
+		String heldItemId,
+		double eyeX, double eyeY, double eyeZ,
+		double dirX, double dirY, double dirZ,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		RadioClientState radioState,
+		long frameTimeNs,
+		double maxBlockDistM
+	) {
+		if (seated || incapacitated || !EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(heldItemId)) {
+			return Optional.empty();
+		}
+		return raycastVehicleMountSurface(
+			eyeX, eyeY, eyeZ, dirX, dirY, dirZ,
+			worldState, assets, radioState, frameTimeNs,
+			EW_MOUNT_MAX_DIST_M, maxBlockDistM
+		);
 	}
 
 	/**
@@ -476,6 +515,9 @@ public final class RadioInteractionResolver {
 		double uy = dirY * invLen;
 		double uz = dirZ * invLen;
 
+		if (Double.isFinite(maxBlockDistM) && maxBlockDistM >= 0.0 && maxBlockDistM <= 1e-4) {
+			return Optional.empty();
+		}
 		double bestDist = Double.isFinite(maxBlockDistM) && maxBlockDistM > 0.0
 			? Math.min(maxDistM, maxBlockDistM)
 			: maxDistM;

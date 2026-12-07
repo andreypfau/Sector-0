@@ -340,9 +340,7 @@ public final class Sector0Keybinds {
 		Vec3 eyePos = player.getEyePosition(1.0f);
 		Vec3 lookVec = player.getViewVector(1.0f);
 
-		boolean incapacitated = worldState.localMedical(player.getId())
-			.map(m -> m.lifeState() != com.sector0.client.protocol.Sector0Messages.LifeStateKind.ALIVE)
-			.orElse(false);
+		boolean incapacitated = RadioInteractionResolver.isIncapacitated(worldState, player.getId());
 
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
 		boolean canPtt = !incapacitated && radioState.handheldPresent() && radioState.handheldPower();
@@ -401,10 +399,12 @@ public final class Sector0Keybinds {
 				targetWorldJammerId = aimedJammer.get().jammerId();
 			}
 			if (holdingEwJammerOnFoot) {
-				ewMountHit = RadioInteractionResolver.raycastVehicleMountSurface(
+				ewMountHit = RadioInteractionResolver.resolvePlacementSilhouette(
+					false,
+					false,
+					heldItemId,
 					eyePos.x, eyePos.y, eyePos.z, lookVec.x, lookVec.y, lookVec.z,
-					worldState, assets, radioState, frameNs,
-					RadioInteractionResolver.EW_MOUNT_MAX_DIST_M, blockHitDist
+					worldState, assets, radioState, frameNs, blockHitDist
 				).orElse(null);
 				if (ewMountHit == null && shortClip.getType() != HitResult.Type.MISS) {
 					double gDist = shortClip.getLocation().distanceTo(eyePos);

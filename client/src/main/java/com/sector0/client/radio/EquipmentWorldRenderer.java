@@ -29,7 +29,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.player.PlayerModel;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.FirstPersonHandsAndItemsRenderer;
-import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.OrderedSubmitNodeCollector;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.player.AvatarRenderer;
@@ -46,7 +45,10 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
@@ -607,24 +609,36 @@ public final class EquipmentWorldRenderer {
 			}
 		}
 
-		// Translucent green magnetic placement silhouette when unseated player holds ew_jammer_dome looking at a vehicle <= 3.8 m.
+		// Translucent green magnetic placement silhouette when unseated, alive player holds ew_jammer_dome looking at a vehicle <= 3.8 m.
 		Minecraft mc = Minecraft.getInstance();
-		if (mc != null && mc.player != null && worldState.localSeat().isEmpty()) {
+		ClientLevel clipLevel = level != null ? level : (mc != null ? mc.level : null);
+		if (mc != null && mc.player != null && clipLevel != null && worldState.localSeat().isEmpty()) {
 			String heldId = EquipmentAssetRegistry.resolveEquippedId(mc.player.getMainHandItem(), mc.player.getOffhandItem()).orElse(null);
-			if (EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(heldId)) {
-				VehicleMountHit preview = RadioInteractionResolver.raycastVehicleMountSurface(
-					mc.player.getEyePosition(1.0f).x,
-					mc.player.getEyePosition(1.0f).y,
-					mc.player.getEyePosition(1.0f).z,
-					mc.player.getViewVector(1.0f).x,
-					mc.player.getViewVector(1.0f).y,
-					mc.player.getViewVector(1.0f).z,
+			boolean incapacitated = RadioInteractionResolver.isIncapacitated(worldState, mc.player.getId());
+			if (!incapacitated && EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(heldId)) {
+				Vec3 eyePos = mc.player.getEyePosition(1.0f);
+				Vec3 lookVec = mc.player.getViewVector(1.0f);
+				BlockHitResult blockClip = clipLevel.clip(new ClipContext(
+					eyePos,
+					eyePos.add(lookVec.scale(RadioInteractionResolver.EW_MOUNT_MAX_DIST_M)),
+					ClipContext.Block.COLLIDER,
+					ClipContext.Fluid.NONE,
+					mc.player
+				));
+				double maxBlockDistM = blockClip.getType() != HitResult.Type.MISS
+					? blockClip.getLocation().distanceTo(eyePos)
+					: Double.POSITIVE_INFINITY;
+				VehicleMountHit preview = RadioInteractionResolver.resolvePlacementSilhouette(
+					false,
+					false,
+					heldId,
+					eyePos.x, eyePos.y, eyePos.z,
+					lookVec.x, lookVec.y, lookVec.z,
 					worldState,
 					vehicleAssets,
 					radioState,
 					frameNs,
-					RadioInteractionResolver.EW_MOUNT_MAX_DIST_M,
-					Double.POSITIVE_INFINITY
+					maxBlockDistM
 				).orElse(null);
 				if (preview != null) {
 					submitPlacementSilhouette(poseStack, translucentOrder, preview, cam, nowMs);
