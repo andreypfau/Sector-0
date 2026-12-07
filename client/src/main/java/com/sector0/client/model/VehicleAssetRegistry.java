@@ -56,20 +56,24 @@ public final class VehicleAssetRegistry {
 		String base = "/assets/" + Sector0ClientMod.MOD_ID + "/vehicles/" + specId + "/" + specId;
 		VehicleSpec spec = VehicleSpecLoader.parse(readUtf8(base + ".sector0.json"));
 		GeoModel geo = GeoModelLoader.parse(readUtf8(base + ".geo.json"));
-		List<BakedQuad> leftQuads = GeoModelLoader.bakeBoxQuads(
-			spec.tracksLeft().link().size(),
-			spec.tracksLeft().link().uvOrigin(),
-			spec.tracksLeft().link().uvSize(),
-			geo.textureWidth(),
-			geo.textureHeight()
-		);
-		List<BakedQuad> rightQuads = GeoModelLoader.bakeBoxQuads(
-			spec.tracksRight().link().size(),
-			spec.tracksRight().link().uvOrigin(),
-			spec.tracksRight().link().uvSize(),
-			geo.textureWidth(),
-			geo.textureHeight()
-		);
+		List<BakedQuad> leftQuads = spec.tracksLeft() != null
+			? GeoModelLoader.bakeBoxQuads(
+				spec.tracksLeft().link().size(),
+				spec.tracksLeft().link().uvOrigin(),
+				spec.tracksLeft().link().uvSize(),
+				geo.textureWidth(),
+				geo.textureHeight()
+			)
+			: List.of();
+		List<BakedQuad> rightQuads = spec.tracksRight() != null
+			? GeoModelLoader.bakeBoxQuads(
+				spec.tracksRight().link().size(),
+				spec.tracksRight().link().uvOrigin(),
+				spec.tracksRight().link().uvSize(),
+				geo.textureWidth(),
+				geo.textureHeight()
+			)
+			: List.of();
 		Identifier textureId = Identifier.fromNamespaceAndPath(
 			Sector0ClientMod.MOD_ID,
 			"vehicles/" + specId + "/" + specId + ".png"

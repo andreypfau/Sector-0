@@ -10,8 +10,8 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
-use sector0_data::ammo::{ShellDef, ShellKind};
-use sector0_data::vehicle::{TrackSideDef, VehicleSpec};
+use sector0_data::ammo::ShellDef;
+use sector0_data::vehicle::{TrackSideDef, VehicleSpec, WheelSide};
 use sector0_medical::BodyZone;
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{NpcPosture, RagdollNpcBatchMsg, RagdollNpcEntry, ServerMessage};
@@ -358,7 +358,7 @@ pub fn apply_projectile_hit_to_npc(
     let hit_lat = rel_xz.dot(left_vec);
 
     if shell.caliber_mm >= 40.0 {
-        let is_explosive = matches!(shell.kind, ShellKind::He | ShellKind::Heat);
+        let is_explosive = shell.kind.is_explosive();
         let safe_speed = finite_f32(impact_speed_mps);
         let safe_expl = finite_f32(shell.explosive_mass_kg);
         let (mask, impulse_dir, horiz_speed, vert_speed) = match zone {
@@ -684,6 +684,55 @@ struct TrackBand {
 }
 
 impl TrackBand {
+    fn empty() -> Self {
+        Self {
+            min_x: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            min_z: f32::INFINITY,
+            max_z: f32::NEG_INFINITY,
+        }
+    }
+
+    fn from_spec_side(spec: &VehicleSpec, side: WheelSide, u_per_m: f32) -> Self {
+        let track = match side {
+            WheelSide::Left => spec.tracks_left.as_ref(),
+            WheelSide::Right => spec.tracks_right.as_ref(),
+        };
+        if let Some(track) = track {
+            return Self::from_side(track, u_per_m);
+        }
+        let Some(wheeled) = spec.wheeled.as_ref() else {
+            return Self::empty();
+        };
+        let inv_u = 1.0 / u_per_m.max(1.0);
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for w in wheeled.wheels.iter().filter(|w| w.side == side) {
+            let lx = -w.center[0] * inv_u;
+            let lz = w.center[2] * inv_u;
+            if !lx.is_finite() || !lz.is_finite() {
+                continue;
+            }
+            let half_w = (w.width_u.abs() * 0.5 * inv_u).clamp(0.15, 0.65);
+            let rad_z = (w.radius_u.abs() * inv_u).clamp(0.15, 1.0);
+            min_x = min_x.min(lx - half_w);
+            max_x = max_x.max(lx + half_w);
+            min_z = min_z.min(lz - rad_z);
+            max_z = max_z.max(lz + rad_z);
+        }
+        if !min_x.is_finite() {
+            return Self::empty();
+        }
+        Self {
+            min_x,
+            max_x,
+            min_z,
+            max_z,
+        }
+    }
+
     fn from_side(side: &TrackSideDef, u_per_m: f32) -> Self {
         let inv_u = 1.0 / u_per_m.max(1.0);
         let half_w = (side.link.size[0].abs() * 0.5 * inv_u).clamp(0.20, 0.65);
@@ -709,12 +758,7 @@ impl TrackBand {
             }
         }
         if !min_cx.is_finite() {
-            return Self {
-                min_x: 0.0,
-                max_x: 0.0,
-                min_z: 0.0,
-                max_z: 0.0,
-            };
+            return Self::empty();
         }
         Self {
             min_x: min_cx - half_w,
@@ -765,8 +809,8 @@ impl VehicleFootprint {
             horiz_speed: vel.x.hypot(vel.z),
             half_x: half.x,
             half_z: half.z,
-            left_track: TrackBand::from_side(&spec.tracks_left, u_per_m),
-            right_track: TrackBand::from_side(&spec.tracks_right, u_per_m),
+            left_track: TrackBand::from_spec_side(spec, WheelSide::Left, u_per_m),
+            right_track: TrackBand::from_spec_side(spec, WheelSide::Right, u_per_m),
             barrel: geo.and_then(|g| vehicle_barrel_sweep_segment(g, spec, v)),
         }
     }

@@ -59,6 +59,10 @@ pub enum ModuleKind {
     Gunner,
     Loader,
     Commander,
+    WheelTire,
+    RocketPod,
+    StabilizerJack,
+    FireControlComputer,
 }
 
 impl ModuleKind {

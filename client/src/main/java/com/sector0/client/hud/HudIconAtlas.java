@@ -63,9 +63,10 @@ public final class HudIconAtlas {
 			return switch (kind) {
 				case APFSDS -> APFSDS;
 				case HEAT -> HEAT;
-				case HE -> HE;
+				case HE, ROCKET, GUIDED_ROCKET, GUIDED_ARTILLERY -> HE;
 				case APHE -> APHE;
 				case BULLET -> BULLET;
+				case SMOKE_SHELL -> SMOKE;
 			};
 		}
 	}
@@ -104,10 +105,11 @@ public final class HudIconAtlas {
 			return switch (kind) {
 				case ENGINE -> ENGINE;
 				case BREECH, CANNON_BARREL -> BREECH;
-				case TRANSMISSION -> TRANSMISSION;
-				case AMMO_RACK -> AMMO;
+				case TRANSMISSION, STABILIZER_JACK -> TRANSMISSION;
+				case AMMO_RACK, ROCKET_POD -> AMMO;
 				case FUEL_TANK -> FUEL;
-				case TURRET_RING, TURRET_DRIVE, OPTICS -> TURRET_RING;
+				case WHEEL_TIRE -> TRACK;
+				case TURRET_RING, TURRET_DRIVE, OPTICS, FIRE_CONTROL_COMPUTER -> TURRET_RING;
 				case DRIVER, GUNNER, COMMANDER, LOADER -> CREW;
 			};
 		}

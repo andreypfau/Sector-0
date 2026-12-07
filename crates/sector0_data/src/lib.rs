@@ -9,6 +9,14 @@ pub mod geo;
 pub mod validate;
 pub mod vehicle;
 
+pub use ammo::{GuidanceDef, GuidanceMode, PropellantChargeDef, RocketMotorDef, ShellKind};
+pub use armor::ModuleKind;
+pub use vehicle::{
+    BackblastDef, CabExclusionZoneDef, ChassisKind, DeployBoneAnimDef, DeployKind, DeploySpec,
+    IndirectFireSpec, MlrsFireMode, PodReloadDef, PodReloadMode, ReticleStyle, RocketPodGridDef,
+    VehicleClass, WeaponRole, WheelDef, WheelSide, WheeledChassisDef,
+};
+
 use thiserror::Error;
 
 /// Errors returned while parsing `.geo.json` or `.sector0.json` vehicle packs.

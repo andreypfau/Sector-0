@@ -18,6 +18,18 @@ pub const FLAG_OPTICS_DAMAGED: u16 = 1 << 13;
 pub const FLAG_IR_SPOTLIGHT: u16 = 1 << 14;
 pub const FLAG_HUNTER_KILLER: u16 = 1 << 15;
 
+/// Extended vehicle state bitflags carried in `VehicleStateMsg::ext_flags`.
+pub const EXT_FLAG_DEPLOYING: u16 = 1 << 0;
+pub const EXT_FLAG_DEPLOYED: u16 = 1 << 1;
+pub const EXT_FLAG_UNDEPLOYING: u16 = 1 << 2;
+pub const EXT_FLAG_CAB_HAZARD: u16 = 1 << 3;
+pub const EXT_FLAG_MRSI_ACTIVE: u16 = 1 << 4;
+pub const EXT_FLAG_SALVO_ACTIVE: u16 = 1 << 5;
+pub const EXT_FLAG_POD_RELOADING: u16 = 1 << 6;
+pub const EXT_FLAG_FCC_DISABLED: u16 = 1 << 7;
+pub const EXT_FLAG_JACK_DISABLED: u16 = 1 << 8;
+pub const EXT_FLAG_POD_DISABLED: u16 = 1 << 9;
+
 /// Optic sensor mode requested by the client.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -257,6 +269,13 @@ pub enum CrewVoiceKind {
     RangeMeasured = 8,
     RepairStarted = 9,
     RepairDone = 10,
+    Deploying = 11,
+    Deployed = 12,
+    SalvoAway = 13,
+    TargetBlocked = 14,
+    CabHazard = 15,
+    PodReloading = 16,
+    TireBlown = 17,
 }
 
 impl TryFrom<u8> for CrewVoiceKind {
@@ -275,6 +294,13 @@ impl TryFrom<u8> for CrewVoiceKind {
             8 => Ok(Self::RangeMeasured),
             9 => Ok(Self::RepairStarted),
             10 => Ok(Self::RepairDone),
+            11 => Ok(Self::Deploying),
+            12 => Ok(Self::Deployed),
+            13 => Ok(Self::SalvoAway),
+            14 => Ok(Self::TargetBlocked),
+            15 => Ok(Self::CabHazard),
+            16 => Ok(Self::PodReloading),
+            17 => Ok(Self::TireBlown),
             _ => Err(ProtocolError::InvalidTag {
                 field: "crew_voice_kind",
                 value,
@@ -302,6 +328,12 @@ pub enum ClientMessage {
     LrfPing(LrfPingMsg),
     SmokeDeploy,
     FireExtinguisher,
+    DeployToggle(DeployToggleMsg),
+    IndirectAimRequest(IndirectAimRequestMsg),
+    IndirectFireOrder(IndirectFireOrderMsg),
+    ManualQuadrantInput(ManualQuadrantInputMsg),
+    SpotTargetRequest(SpotTargetRequestMsg),
+    MapTilesRequest(MapTilesRequestMsg),
 }
 
 /// Server-to-client messages on `sector0:v1`.
@@ -323,6 +355,12 @@ pub enum ServerMessage {
     RagdollNpcDespawn(u32),
     VehicleHitDecal(VehicleHitDecalMsg),
     VehicleCue(VehicleCueMsg),
+    IndirectSolution(IndirectSolutionMsg),
+    TacticalMapSnapshot(TacticalMapSnapshotMsg),
+    ProjectileUpdateBatch(ProjectileUpdateBatchMsg),
+    BackblastEvent(BackblastEventMsg),
+    SpotFeedback(SpotFeedbackMsg),
+    MapTileChunk(MapTileChunkMsg),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -373,6 +411,7 @@ pub struct VehicleSpawnMsg {
     pub turret_pitch_rad: f32,
     pub rcws_yaw_rad: f32,
     pub rcws_pitch_rad: f32,
+    pub team_id: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -424,6 +463,12 @@ pub struct VehicleStateMsg {
     pub repair_progress: f32,
     pub lrf_zero_m: Option<f32>,
     pub destroyed_deco_mask: u64,
+    pub ext_flags: u16,
+    pub deploy_progress: f32,
+    pub steer_angle_rad: f32,
+    pub pod_reload_progress: f32,
+    pub active_charge_index: u8,
+    pub remaining_salvo_rounds: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -434,6 +479,13 @@ pub struct ProjectileSpawnMsg {
     pub origin: [f64; 3],
     pub velocity: [f32; 3],
     pub caliber_mm: f32,
+    pub drag_coeff: f32,
+    pub motor_burn_s: f32,
+    pub motor_accel_mps2: f32,
+    /// `0 = None`, `1 = GpsTerminalPn`, `2 = LaserDesignatorPn`.
+    pub guidance_mode: u8,
+    pub projectile_model_id: String,
+    pub render_scale: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -590,4 +642,176 @@ pub struct VehicleCueMsg {
     pub kind: VehicleCueKind,
     pub pos: [f64; 3],
     pub intensity: f32,
+}
+
+/// Request to deploy or undeploy a vehicle's stabilizer spades/outriggers (`0x06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeployToggleMsg {
+    pub vehicle_id: u32,
+    pub deploy: bool,
+}
+
+/// Indirect fire aim calculation request from the tactical satellite map (`0x07`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndirectAimRequestMsg {
+    pub vehicle_id: u32,
+    /// `0 = SpgPoint`, `1 = SpgMrsi`, `2 = MlrsArea`, `3 = MlrsCreepingLine`, `4 = MlrsMultiTarget`.
+    pub mode: u8,
+    /// `0 = Low`, `1 = High`.
+    pub arc: u8,
+    /// `0..=7` explicit propellant charge index, or `0xFF` for Auto.
+    pub charge_index: u8,
+    pub mrsi_rounds: u8,
+    pub salvo_count: u8,
+    pub zone_radius_m: f32,
+    pub target_a: [f64; 3],
+    pub target_b: Option<[f64; 3]>,
+    pub extra_targets: Vec<[f64; 3]>,
+}
+
+/// Indirect fire execution, cancellation, or pod reload order (`0x08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndirectFireOrderMsg {
+    pub vehicle_id: u32,
+    /// `0 = Execute`, `1 = Cancel`, `2 = ReloadPod`.
+    pub action: u8,
+}
+
+/// Manual quadrant elevation/azimuth and charge/arc/salvo input in direct/non-map mode (`0x09`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManualQuadrantInputMsg {
+    pub vehicle_id: u32,
+    /// `0..=7` explicit propellant charge index, or `0xFF` for Auto.
+    pub charge_index: u8,
+    /// `0 = Low`, `1 = High`.
+    pub arc: u8,
+    pub salvo_count: u8,
+    pub azimuth_delta_rad: f32,
+    pub elevation_delta_rad: f32,
+}
+
+/// Active manual target spotting raycast request (`0x0A`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpotTargetRequestMsg {
+    pub eye_pos: [f64; 3],
+    pub look_dir: [f32; 3],
+    pub flags: u8,
+}
+
+/// Single satellite surface tile request entry in `MapTilesRequestMsg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapTileRequestEntry {
+    pub tile_x: i32,
+    pub tile_z: i32,
+    pub known_revision: u32,
+}
+
+/// Request missing or outdated satellite terrain tiles (`0x0B`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapTilesRequestMsg {
+    pub tiles: Vec<MapTileRequestEntry>,
+}
+
+/// Scheduled shot entry within an MRSI sequence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MrsiRoundPlan {
+    pub charge_idx: u8,
+    pub pitch_rad: f32,
+    pub fire_delay_s: f32,
+    pub flight_time_s: f32,
+}
+
+/// Ballistic indirect-fire solver result sent to vehicle crew (`0x11`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndirectSolutionMsg {
+    pub vehicle_id: u32,
+    pub feasible: bool,
+    /// `0..=7` (`0=Ok, 1=OutOfRange, 2=TooCloseForArc, 3=PitchLimit, 4=YawLimit, 5=CabHazard, 6=FccDisabled, 7=NotDeployed`).
+    pub reject_reason: u8,
+    pub resolved_charge: u8,
+    pub target_yaw_rad: f32,
+    pub target_pitch_rad: f32,
+    pub flight_time_s: f32,
+    pub apex_y: f32,
+    pub disp_long_m: f32,
+    pub disp_lat_m: f32,
+    pub aim_bloom: f32,
+    pub obstacle_hit: Option<[f64; 3]>,
+    pub mrsi_schedule: Vec<MrsiRoundPlan>,
+    pub salvo_first_impact_s: f32,
+    pub salvo_last_impact_s: f32,
+}
+
+/// Unit position and heading blip on the tactical artillery map.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapBlip {
+    pub id: u32,
+    pub team: u8,
+    pub unit_kind: u8,
+    pub pos: [f64; 3],
+    pub yaw_rad: f32,
+    pub remaining_s: f32,
+}
+
+/// Active friendly laser designator spot on the tactical artillery map.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaserSpotBlip {
+    pub spotter_id: u32,
+    pub pos: [f64; 3],
+    pub remaining_s: f32,
+}
+
+/// Periodic snapshot of allied units, spotted enemies, and laser spots (`0x12`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TacticalMapSnapshotMsg {
+    pub server_tick: u32,
+    pub blips: Vec<MapBlip>,
+    pub laser_spots: Vec<LaserSpotBlip>,
+}
+
+/// Authoritative position/velocity update for a guided projectile in flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectileUpdateEntry {
+    pub projectile_id: u32,
+    pub pos: [f64; 3],
+    pub vel: [f32; 3],
+    /// `0 = Boost`, `1 = Midcourse`, `2 = TerminalDive`.
+    pub flight_phase: u8,
+}
+
+/// Batched trajectory updates for active guided rockets and shells (`0x13`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectileUpdateBatchMsg {
+    pub updates: Vec<ProjectileUpdateEntry>,
+}
+
+/// Rocket launcher backblast cone VFX/audio trigger (`0x14`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackblastEventMsg {
+    pub vehicle_id: u32,
+    pub origin: [f64; 3],
+    pub dir: [f32; 3],
+    pub length_m: f32,
+    pub half_angle_deg: f32,
+    pub intensity: f32,
+}
+
+/// Immediate response to a client `SpotTargetRequestMsg` (`0x15`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpotFeedbackMsg {
+    pub hit: bool,
+    pub cooldown_s: f32,
+    pub target_id: Option<u32>,
+    pub target_pos: Option<[f64; 3]>,
+}
+
+/// Compressed satellite terrain surface tile chunk (`0x16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapTileChunkMsg {
+    pub tile_x: i32,
+    pub tile_z: i32,
+    pub revision: u32,
+    pub step_blocks: u8,
+    pub side_cells: u8,
+    pub zlib_payload: Vec<u8>,
 }

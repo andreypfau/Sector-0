@@ -960,7 +960,7 @@ public final class VehicleInputController {
 			return 3;
 		}
 		for (WeaponDef w : spec.weapons()) {
-			if (w.role() == WeaponRole.MAIN_CANNON) {
+			if (w.role().isPrimary()) {
 				return Math.max(1, w.ammoIds().size());
 			}
 		}

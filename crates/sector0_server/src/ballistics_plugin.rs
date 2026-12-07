@@ -16,7 +16,7 @@ use sector0_ballistics::{
     BoneWorldTransforms, ProjectileState, collect_blast_deco_bits, first_vehicle_surface_hit,
     resolve_fragment_vehicle_hit, resolve_vehicle_hit, step_projectile, trace_deco_cubes,
 };
-use sector0_data::ammo::{ShellDef, ShellKind};
+use sector0_data::ammo::{GuidanceMode, ShellDef, ShellKind};
 use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
@@ -89,6 +89,44 @@ impl Plugin for Sector0BallisticsPlugin {
     }
 }
 
+fn build_projectile_spawn_msg(
+    projectile_id: u32,
+    owner_vehicle_id: u32,
+    shell: &ShellDef,
+    origin: [f64; 3],
+    velocity: [f32; 3],
+    is_ricochet: bool,
+) -> ProjectileSpawnMsg {
+    let (motor_burn_s, motor_accel_mps2, guidance_mode) = if is_ricochet {
+        (0.0, 0.0, 0)
+    } else {
+        let (burn, accel) = shell
+            .rocket_motor
+            .as_ref()
+            .map_or((0.0, 0.0), |m| (m.burn_time_s, m.thrust_accel_mps2));
+        let guidance = match shell.guidance.as_ref().map(|g| g.mode) {
+            Some(GuidanceMode::GpsTerminalPn) => 1,
+            Some(GuidanceMode::LaserDesignatorPn) => 2,
+            Some(GuidanceMode::None) | None => 0,
+        };
+        (burn, accel, guidance)
+    };
+    ProjectileSpawnMsg {
+        projectile_id,
+        owner_vehicle_id,
+        shell_id: shell.id.clone(),
+        origin,
+        velocity,
+        caliber_mm: shell.caliber_mm,
+        drag_coeff: shell.drag_coeff,
+        motor_burn_s,
+        motor_accel_mps2,
+        guidance_mode,
+        projectile_model_id: shell.projectile_model_id.clone().unwrap_or_default(),
+        render_scale: shell.projectile_render_scale,
+    }
+}
+
 fn spawn_projectiles(
     mut reader: MessageReader<SpawnProjectileRequest>,
     players: Query<&Owner, With<Player>>,
@@ -102,14 +140,14 @@ fn spawn_projectiles(
             continue;
         }
         let id = next_ids.alloc_projectile();
-        let spawn_msg = ProjectileSpawnMsg {
-            projectile_id: id,
-            owner_vehicle_id: req.owner_vehicle_id,
-            shell_id: req.shell.id.clone(),
-            origin: state.pos.to_array(),
-            velocity: state.vel.as_vec3().to_array(),
-            caliber_mm: req.shell.caliber_mm,
-        };
+        let spawn_msg = build_projectile_spawn_msg(
+            id,
+            req.owner_vehicle_id,
+            &req.shell,
+            state.pos.to_array(),
+            state.vel.as_vec3().to_array(),
+            false,
+        );
         active.0.push(ActiveProjectile {
             id,
             owner_vehicle_id: req.owner_vehicle_id,
@@ -288,10 +326,13 @@ fn spawn_shrapnel_fragments(
     out: &mut Vec<ActiveProjectile>,
 ) {
     let (base_count, min_spd, max_spd, drag) = match shell.kind {
-        ShellKind::He => (14_usize, 240.0_f32, 380.0_f32, 0.008_f32),
+        ShellKind::He
+        | ShellKind::Rocket
+        | ShellKind::GuidedRocket
+        | ShellKind::GuidedArtillery => (14_usize, 240.0_f32, 380.0_f32, 0.008_f32),
         ShellKind::Heat => (8_usize, 200.0_f32, 320.0_f32, 0.008_f32),
         ShellKind::Apfsds | ShellKind::Aphe => (4_usize, 180.0_f32, 260.0_f32, 0.009_f32),
-        ShellKind::Bullet => return,
+        ShellKind::Bullet | ShellKind::SmokeShell => return,
     };
     let budget = MAX_ACTIVE_FRAGMENTS.saturating_sub(existing_fragments + out.len());
     let count = base_count.min(budget);
@@ -940,8 +981,7 @@ pub fn step_projectiles(
                         }
 
                         if outcome.ricochet_vel.is_none() {
-                            if matches!(proj.shell.kind, ShellKind::He | ShellKind::Heat)
-                                && proj.shell.explosive_mass_kg > 0.25
+                            if proj.shell.kind.is_explosive() && proj.shell.explosive_mass_kg > 0.25
                             {
                                 // Localized HE/HEAT blast knocks off nearby exterior decorative parts
                                 // (bustle bars, smoke tubes, louvers) without stripping the opposite side.
@@ -1004,14 +1044,14 @@ pub fn step_projectiles(
                             broadcast_sector0(
                                 &mut packets,
                                 sessions.iter().copied(),
-                                &ServerMessage::ProjectileSpawn(ProjectileSpawnMsg {
-                                    projectile_id: new_id,
-                                    owner_vehicle_id: proj.owner_vehicle_id,
-                                    shell_id: proj.shell.id.clone(),
-                                    origin: proj.state.pos.to_array(),
-                                    velocity: proj.state.vel.as_vec3().to_array(),
-                                    caliber_mm: proj.shell.caliber_mm,
-                                }),
+                                &ServerMessage::ProjectileSpawn(build_projectile_spawn_msg(
+                                    new_id,
+                                    proj.owner_vehicle_id,
+                                    &proj.shell,
+                                    proj.state.pos.to_array(),
+                                    proj.state.vel.as_vec3().to_array(),
+                                    true,
+                                )),
                             );
                         } else {
                             proj.state.alive = false;
@@ -1035,7 +1075,7 @@ pub fn step_projectiles(
                     proj.seed,
                 );
                 if proj.shell.blast_radius_m > 0.0
-                    && (matches!(proj.shell.kind, ShellKind::He | ShellKind::Heat)
+                    && ((proj.shell.kind.is_explosive() && proj.shell.kind != ShellKind::Aphe)
                         || proj.shell.explosive_mass_kg > 0.25)
                 {
                     explosions.write(ExplosionRequest {
@@ -1092,7 +1132,13 @@ pub fn step_projectiles(
                     impulse: (seg_dir.as_vec3() * 3.5 + glam::Vec3::Y * 1.5).to_array(),
                 });
                 if proj.shell.blast_radius_m > 0.0
-                    && (proj.shell.kind == ShellKind::He || proj.shell.explosive_mass_kg > 0.25)
+                    && (matches!(
+                        proj.shell.kind,
+                        ShellKind::He
+                            | ShellKind::Rocket
+                            | ShellKind::GuidedRocket
+                            | ShellKind::GuidedArtillery
+                    ) || proj.shell.explosive_mass_kg > 0.25)
                 {
                     explosions.write(ExplosionRequest {
                         center: hit_pos,
@@ -1117,7 +1163,14 @@ pub fn step_projectiles(
                 proj.state.alive = false;
             }
         } else if let Some(vhit) = best_voxel {
-            let kind = if proj.shell.kind == ShellKind::He || proj.shell.explosive_mass_kg > 0.25 {
+            let kind = if matches!(
+                proj.shell.kind,
+                ShellKind::He
+                    | ShellKind::Rocket
+                    | ShellKind::GuidedRocket
+                    | ShellKind::GuidedArtillery
+            ) || proj.shell.explosive_mass_kg > 0.25
+            {
                 explosions.write(ExplosionRequest {
                     center: vhit.pos,
                     blast_power: (proj.shell.explosive_mass_kg * 1.4).clamp(2.5, 8.0),

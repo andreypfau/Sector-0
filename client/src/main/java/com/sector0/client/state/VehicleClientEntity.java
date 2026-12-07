@@ -63,6 +63,7 @@ public final class VehicleClientEntity {
 
 	private final int vehicleId;
 	private final String specId;
+	private final int teamId;
 	private final TimedSnapshot[] ring = new TimedSnapshot[SNAPSHOT_CAPACITY];
 	private int ringHead;
 	private int ringSize;
@@ -96,6 +97,7 @@ public final class VehicleClientEntity {
 		Objects.requireNonNull(spawn, "spawn");
 		this.vehicleId = spawn.vehicleId();
 		this.specId = spawn.specId();
+		this.teamId = spawn.teamId();
 		VehicleState initial = new VehicleState(
 			spawn.vehicleId(),
 			0,
@@ -150,6 +152,34 @@ public final class VehicleClientEntity {
 
 	public String specId() {
 		return specId;
+	}
+
+	public int teamId() {
+		return teamId;
+	}
+
+	public int extFlags() {
+		return currState.extFlags();
+	}
+
+	public float deployProgress() {
+		return currState.deployProgress();
+	}
+
+	public float steerAngleRad() {
+		return currState.steerAngleRad();
+	}
+
+	public float podReloadProgress() {
+		return currState.podReloadProgress();
+	}
+
+	public int activeChargeIndex() {
+		return currState.activeChargeIndex();
+	}
+
+	public int remainingSalvoRounds() {
+		return currState.remainingSalvoRounds();
 	}
 
 	public VehicleState prevState() {

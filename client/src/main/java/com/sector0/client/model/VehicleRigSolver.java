@@ -122,8 +122,8 @@ public final class VehicleRigSolver {
 			wheelMotions
 		);
 
-		String hideLeft = spec.tracksLeft().beltBoneToHide();
-		String hideRight = spec.tracksRight().beltBoneToHide();
+		String hideLeft = spec.tracksLeft() != null ? spec.tracksLeft().beltBoneToHide() : null;
+		String hideRight = spec.tracksRight() != null ? spec.tracksRight().beltBoneToHide() : null;
 		int turretRootIdx = pose.turretDetached() ? geo.boneIndex(spec.turret().yawBone()) : -1;
 
 		List<GeoBone> bones = geo.bones();
@@ -176,8 +176,8 @@ public final class VehicleRigSolver {
 			.translation(-pivotHullM.x, -pivotHullM.y, -pivotHullM.z)
 			.mul(mirrorScale);
 
-		String hideLeft = spec.tracksLeft().beltBoneToHide();
-		String hideRight = spec.tracksRight().beltBoneToHide();
+		String hideLeft = spec.tracksLeft() != null ? spec.tracksLeft().beltBoneToHide() : null;
+		String hideRight = spec.tracksRight() != null ? spec.tracksRight().beltBoneToHide() : null;
 
 		List<GeoBone> bones = geo.bones();
 		Map<String, Matrix4f> out = new LinkedHashMap<>();
@@ -208,6 +208,9 @@ public final class VehicleRigSolver {
 		float[] offsets,
 		float trackDist
 	) {
+		if (side == null) {
+			return;
+		}
 		float dist = finiteOrZero(trackDist);
 		float travelUp = Float.isFinite(side.suspensionTravelUp()) ? Math.max(side.suspensionTravelUp(), 0.0f) : 0.0f;
 		float travelDown = Float.isFinite(side.suspensionTravelDown()) ? Math.max(side.suspensionTravelDown(), 0.0f) : 0.0f;
@@ -326,7 +329,7 @@ public final class VehicleRigSolver {
 
 		// Recoil slides rearward along local +Z inside the bone's rotated frame (follows bore elevation).
 		float offsetZ = 0.0f;
-		if (barrelRecoilU != 0.0f && ("barrel".equals(name) || name.equals(mainRecoilBone))) {
+		if (barrelRecoilU != 0.0f && mainRecoilBone != null && ("barrel".equals(name) || name.equals(mainRecoilBone))) {
 			offsetZ = barrelRecoilU;
 		} else if (rcwsRecoilU != 0.0f && name.equals(spec.turret().rcwsPitchBone())) {
 			offsetZ = rcwsRecoilU;
@@ -345,11 +348,11 @@ public final class VehicleRigSolver {
 
 	private static String resolveMainRecoilBone(VehicleSpec spec) {
 		for (WeaponDef weapon : spec.weapons()) {
-			if (weapon.role() == WeaponRole.MAIN_CANNON) {
+			if (weapon.role().hasBarrelRecoil()) {
 				return weapon.parentBone();
 			}
 		}
-		return "barrel";
+		return null;
 	}
 
 	private static boolean isInSubtree(GeoModel geo, int boneIdx, int rootIdx) {

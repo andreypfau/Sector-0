@@ -283,12 +283,12 @@ public final class VehicleXRayPipRenderer {
 		}
 
 		// Order 2: Real .geo.json vehicle exterior + live track links rendered with War Thunder Fresnel translucency!
-		List<TrackLinkPose> leftLinks = TrackSplineSolver.solve(
-			spec.tracksLeft(), scene.leftWheelOffsets(), scene.leftTrackDist()
-		);
-		List<TrackLinkPose> rightLinks = TrackSplineSolver.solve(
-			spec.tracksRight(), scene.rightWheelOffsets(), scene.rightTrackDist()
-		);
+		List<TrackLinkPose> leftLinks = spec.tracksLeft() != null
+			? TrackSplineSolver.solve(spec.tracksLeft(), scene.leftWheelOffsets(), scene.leftTrackDist())
+			: List.of();
+		List<TrackLinkPose> rightLinks = spec.tracksRight() != null
+			? TrackSplineSolver.solve(spec.tracksRight(), scene.rightWheelOffsets(), scene.rightTrackDist())
+			: List.of();
 		collector.order(2).submitCustomGeometry(poseStack, xrayShellType(whiteTex), (pose, vc) -> {
 			emitGeoXRayShell(
 				pose, vc, geo, spec, scene.hullBones(), unitsPerMeter,
@@ -413,10 +413,10 @@ public final class VehicleXRayPipRenderer {
 		Vector3f pos = new Vector3f();
 		Vector3f viewNorm = new Vector3f();
 
-		String leftTrackRoot = spec.tracksLeft().rootBone();
-		String rightTrackRoot = spec.tracksRight().rootBone();
-		String hideLeft = spec.tracksLeft().beltBoneToHide();
-		String hideRight = spec.tracksRight().beltBoneToHide();
+		String leftTrackRoot = spec.tracksLeft() != null ? spec.tracksLeft().rootBone() : null;
+		String rightTrackRoot = spec.tracksRight() != null ? spec.tracksRight().rootBone() : null;
+		String hideLeft = spec.tracksLeft() != null ? spec.tracksLeft().beltBoneToHide() : null;
+		String hideRight = spec.tracksRight() != null ? spec.tracksRight().beltBoneToHide() : null;
 
 		for (GeoBone bone : geo.bones()) {
 			String name = bone.name();

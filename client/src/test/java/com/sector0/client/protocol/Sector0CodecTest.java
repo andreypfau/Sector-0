@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.net.Sector0Payload;
+import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
@@ -13,18 +14,31 @@ import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
+import com.sector0.client.protocol.Sector0Messages.DeployToggle;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.IndirectAimRequest;
+import com.sector0.client.protocol.Sector0Messages.IndirectFireOrder;
+import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
+import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.LrfPing;
+import com.sector0.client.protocol.Sector0Messages.ManualQuadrantInput;
+import com.sector0.client.protocol.Sector0Messages.MapBlip;
+import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
+import com.sector0.client.protocol.Sector0Messages.MapTileRequestEntry;
+import com.sector0.client.protocol.Sector0Messages.MapTilesRequest;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
+import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateEntry;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
@@ -36,6 +50,9 @@ import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
+import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
+import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
+import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
@@ -132,7 +149,14 @@ class Sector0CodecTest {
 			new float[] {0.0f, 0.0f, 0.45f},
 			0b0010_0101,
 			0.35f,
-			lrfDistanceM
+			lrfDistanceM,
+			0x0000_00A5_0010_0003L,
+			Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_MRSI_ACTIVE | Sector0Flags.EXT_FLAG_CAB_HAZARD,
+			1.0f,
+			-0.35f,
+			0.4f,
+			2,
+			3
 		);
 	}
 
@@ -188,7 +212,7 @@ class Sector0CodecTest {
 	@Test
 	void constantsAndFlagsMatchContract() {
 		assertEquals("sector0:v1", Sector0Limits.CHANNEL);
-		assertEquals(1, Sector0Limits.PROTOCOL_VERSION);
+		assertEquals(2, Sector0Limits.PROTOCOL_VERSION);
 		assertEquals(32_767, Sector0Limits.MAX_SERVERBOUND_FRAME);
 		assertEquals(262_144, Sector0Limits.MAX_CLIENTBOUND_FRAME);
 		assertEquals(128, Sector0Limits.MAX_STR_LEN);
@@ -202,6 +226,14 @@ class Sector0CodecTest {
 		assertEquals(32, Sector0Limits.MAX_RAGDOLL_NPCS);
 		assertEquals(8, Sector0Limits.MAX_AMMO_SLOTS);
 		assertEquals(8, Sector0Limits.MAX_WEAPONS);
+		assertEquals(6, Sector0Limits.MAX_EXTRA_TARGETS);
+		assertEquals(4, Sector0Limits.MAX_MRSI_ROUNDS);
+		assertEquals(64, Sector0Limits.MAX_MAP_BLIPS);
+		assertEquals(16, Sector0Limits.MAX_LASER_SPOTS);
+		assertEquals(32, Sector0Limits.MAX_GUIDED_UPDATES);
+		assertEquals(16, Sector0Limits.MAX_MAP_TILE_REQUESTS);
+		assertEquals(16_384, Sector0Limits.MAX_MAP_TILE_BYTES);
+		assertEquals(64, Sector0Limits.MAX_ORDNANCE_ID_LEN);
 		assertEquals(16, Sector0Codec.MAX_SEAT_OCCUPANTS);
 		assertEquals(32, Sector0Codec.MAX_RAGDOLL_NPCS);
 
@@ -213,6 +245,16 @@ class Sector0CodecTest {
 		assertEquals(1 << 13, Sector0Flags.FLAG_OPTICS_DAMAGED);
 		assertEquals(1 << 14, Sector0Flags.FLAG_IR_SPOTLIGHT);
 		assertEquals(1 << 15, Sector0Flags.FLAG_HUNTER_KILLER);
+		assertEquals(1 << 0, Sector0Flags.EXT_FLAG_DEPLOYING);
+		assertEquals(1 << 1, Sector0Flags.EXT_FLAG_DEPLOYED);
+		assertEquals(1 << 2, Sector0Flags.EXT_FLAG_UNDEPLOYING);
+		assertEquals(1 << 3, Sector0Flags.EXT_FLAG_CAB_HAZARD);
+		assertEquals(1 << 4, Sector0Flags.EXT_FLAG_MRSI_ACTIVE);
+		assertEquals(1 << 5, Sector0Flags.EXT_FLAG_SALVO_ACTIVE);
+		assertEquals(1 << 6, Sector0Flags.EXT_FLAG_POD_RELOADING);
+		assertEquals(1 << 7, Sector0Flags.EXT_FLAG_FCC_DISABLED);
+		assertEquals(1 << 8, Sector0Flags.EXT_FLAG_JACK_DISABLED);
+		assertEquals(1 << 9, Sector0Flags.EXT_FLAG_POD_DISABLED);
 		assertEquals(1 << 0, Sector0Flags.CREW_DRIVER);
 		assertEquals(1 << 1, Sector0Flags.CREW_GUNNER);
 		assertEquals(1 << 2, Sector0Flags.CREW_LOADER);
@@ -226,7 +268,31 @@ class Sector0CodecTest {
 			new SeatAction(SeatActionKind.SWITCH_SEAT, 7, "rcws_mg"),
 			new LrfPing(7, new float[] {512.0f, 72.5f, -1024.25f}),
 			new SmokeDeploy(),
-			new FireExtinguisher()
+			new FireExtinguisher(),
+			new DeployToggle(7, true),
+			new DeployToggle(7, false),
+			new IndirectAimRequest(
+				7, 4, 1, 0xFF, 3, 6, 45.0f,
+				new double[] {500.0, 64.0, -800.5},
+				Optional.of(new double[] {620.0, 64.0, -850.0}),
+				List.of(new double[] {510.25, 65.0, -810.5}, new double[] {520.5, 66.0, -820.75})
+			),
+			new IndirectAimRequest(
+				9, 0, 0, 2, 0, 1, 0.0f,
+				new double[] {100.0, -60.0, -300.0},
+				Optional.empty(),
+				List.of()
+			),
+			new IndirectFireOrder(7, 0),
+			new IndirectFireOrder(7, 2),
+			new ManualQuadrantInput(7, 2, 1, 12, 0.125f, -0.0625f),
+			new ManualQuadrantInput(7, 0xFF, 0, 1, 0.0f, 0.0f),
+			new SpotTargetRequest(new double[] {10.25, 68.5, -15.75}, new float[] {0.0f, -0.25f, -1.0f}, 0x01),
+			new MapTilesRequest(List.of(
+				new MapTileRequestEntry(-2, 3, 0),
+				new MapTileRequestEntry(0, -1, 42)
+			)),
+			new MapTilesRequest(List.of())
 		);
 
 		for (ClientMessage msg : clientCases) {
@@ -234,6 +300,10 @@ class Sector0CodecTest {
 			assertTrue(bytes.length <= Sector0Limits.MAX_SERVERBOUND_FRAME);
 			ClientMessage decoded = Sector0Codec.decodeClient(bytes);
 			assertEquals(msg, decoded);
+			for (int len = 0; len < bytes.length; len++) {
+				byte[] prefix = Arrays.copyOf(bytes, len);
+				assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(prefix));
+			}
 		}
 
 		// Include high-bit unsigned values (u16=0xFFFF, u8=0xFF, u32=0x80000001) and negative i8 gear.
@@ -268,7 +338,13 @@ class Sector0CodecTest {
 			0xFFFF_FFFF,
 			1.0f,
 			Optional.empty(),
-			0x8000_00A5_0010_0003L
+			0x8000_00A5_0010_0003L,
+			0xFFFF,
+			1.0f,
+			-0.55f,
+			0.75f,
+			255,
+			40
 		);
 
 		List<ServerMessage> serverCases = List.of(
@@ -276,7 +352,8 @@ class Sector0CodecTest {
 				7,
 				"m1a2_sepv3_abrams",
 				new double[] {10.0, 64.0, -20.0},
-				0.1f, -0.02f, 0.01f, 0.5f, 0.05f, -0.3f, 0.1f
+				0.1f, -0.02f, 0.01f, 0.5f, 0.05f, -0.3f, 0.1f,
+				2
 			),
 			new VehicleDespawn(7),
 			sampleVehicleState(Optional.of(1420.5f), Optional.of(4.5f)),
@@ -288,7 +365,27 @@ class Sector0CodecTest {
 				"m829a4",
 				new double[] {10.5, 66.2, -23.0},
 				new float[] {0.0f, 12.0f, -1650.0f},
-				120.0f
+				120.0f,
+				0.00018f,
+				0.0f,
+				0.0f,
+				0,
+				"apfsds_120_125",
+				1.35f
+			),
+			new ProjectileSpawn(
+				100,
+				8,
+				"m31_227_gmlrs",
+				new double[] {10.5, 66.25, -23.0},
+				new float[] {0.0f, 24.0f, -18.5f},
+				227.0f,
+				0.00032f,
+				2.8f,
+				72.0f,
+				1,
+				"",
+				1.0f
 			),
 			new ProjectileImpact(
 				99,
@@ -391,7 +488,46 @@ class Sector0CodecTest {
 				Optional.of(CrewVoiceKind.RANGE_MEASURED),
 				new double[] {12.5, 65.0, -32.25},
 				0.85f
-			)
+			),
+			new VehicleCue(
+				7,
+				VehicleCueKind.CREW_VOICE,
+				Optional.of(CrewVoiceKind.TIRE_BLOWN),
+				new double[] {12.5, 65.0, -32.25},
+				0.90f
+			),
+			new IndirectSolution(
+				7, true, 0, 2, 0.75f, 0.92f, 18.6f, 245.5f, 4.2f, 3.1f, 1.15f,
+				Optional.of(new double[] {220.5, 92.0, -410.25}),
+				List.of(
+					new MrsiRoundPlan(1, 1.0f, 0.0f, 18.6f),
+					new MrsiRoundPlan(2, 0.42f, 9.3f, 9.3f)
+				),
+				18.6f, 28.4f
+			),
+			new IndirectSolution(
+				9, false, 7, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f,
+				Optional.empty(), List.of(), 0.0f, 0.0f
+			),
+			new TacticalMapSnapshot(
+				2400,
+				List.of(
+					new MapBlip(7, 1, 2, new double[] {10.0, 64.0, -20.0}, 0.25f, 0.0f),
+					new MapBlip(9, 2, 1, new double[] {450.0, 64.0, -780.5}, -1.5f, 7.5f)
+				),
+				List.of(new LaserSpotBlip(101, new double[] {450.25, 65.5, -780.75}, 6.25f))
+			),
+			new TacticalMapSnapshot(2401, List.of(), List.of()),
+			new ProjectileUpdateBatch(List.of(
+				new ProjectileUpdateEntry(99, new double[] {150.5, 180.25, -420.75}, new float[] {25.0f, -40.5f, -95.25f}, 2),
+				new ProjectileUpdateEntry(100, new double[] {12.0, 75.0, -45.0}, new float[] {0.0f, 35.0f, -60.0f}, 0)
+			)),
+			new ProjectileUpdateBatch(List.of()),
+			new BackblastEvent(7, new double[] {10.0, 66.5, -16.25}, new float[] {0.0f, -0.25f, 1.0f}, 18.0f, 28.0f, 1.0f),
+			new SpotFeedback(true, 5.0f, Optional.of(9), Optional.of(new double[] {450.0, 65.5, -780.5})),
+			new SpotFeedback(false, 5.0f, Optional.empty(), Optional.empty()),
+			new MapTileChunk(-2, 3, 5, 1, 64, new byte[] {0x78, (byte) 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}),
+			new MapTileChunk(0, 0, 0, 2, 64, new byte[0])
 		);
 
 		for (ServerMessage msg : serverCases) {
@@ -400,18 +536,23 @@ class Sector0CodecTest {
 			ServerMessage decoded = Sector0Codec.decodeServer(bytes);
 			assertEquals(msg, decoded);
 		}
+		// Roundtrip every CrewVoiceKind (0..17)
+		for (CrewVoiceKind voice : CrewVoiceKind.values()) {
+			VehicleCue cue = new VehicleCue(7, VehicleCueKind.CREW_VOICE, Optional.of(voice), new double[] {1, 2, 3}, 1.0f);
+			assertEquals(cue, Sector0Codec.decodeServer(Sector0Codec.encodeServer(cue)));
+		}
 	}
 
 	@Test
 	void matchesRustGoldenWireBytes() throws Exception {
 		assertArrayEquals(
-			new byte[] {0x00, 0x01, 0x04},
+			new byte[] {0x00, 0x02, 0x04},
 			Sector0Codec.encodeClient(new SmokeDeploy())
 		);
 
 		assertArrayEquals(
 			new byte[] {
-				0x00, 0x01, // PROTOCOL_VERSION = 1 (BE)
+				0x00, 0x02, // PROTOCOL_VERSION = 2 (BE)
 				0x03,       // LrfPing discriminant
 				0x01, 0x02, 0x03, 0x04, // vehicle_id (BE)
 				0x3F, (byte) 0x80, 0x00, 0x00, // 1.0f (BE)
@@ -422,13 +563,23 @@ class Sector0CodecTest {
 		);
 
 		assertArrayEquals(
-			new byte[] {0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44},
+			new byte[] {0x00, 0x02, 0x06, 0x00, 0x00, 0x00, 0x07, 0x01},
+			Sector0Codec.encodeClient(new DeployToggle(7, true))
+		);
+
+		assertArrayEquals(
+			new byte[] {0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x07, 0x02},
+			Sector0Codec.encodeClient(new IndirectFireOrder(7, 2))
+		);
+
+		assertArrayEquals(
+			new byte[] {0x00, 0x02, 0x02, 0x11, 0x22, 0x33, 0x44},
 			Sector0Codec.encodeServer(new VehicleDespawn(0x1122_3344))
 		);
 
 		assertArrayEquals(
 			new byte[] {
-				0x00, 0x01, // PROTOCOL_VERSION = 1 (BE)
+				0x00, 0x02, // PROTOCOL_VERSION = 2 (BE)
 				0x0C,       // SeatOccupancy discriminant
 				0x00, 0x00, 0x00, 0x07, // vehicle_id = 7
 				0x00, 0x01, // count = 1
@@ -439,7 +590,7 @@ class Sector0CodecTest {
 		);
 
 		assertArrayEquals(
-			new byte[] {0x00, 0x01, 0x0E, 0x01, 0x02, 0x03, 0x04},
+			new byte[] {0x00, 0x02, 0x0E, 0x01, 0x02, 0x03, 0x04},
 			Sector0Codec.encodeServer(new RagdollNpcDespawn(0x0102_0304))
 		);
 
@@ -459,7 +610,7 @@ class Sector0CodecTest {
 		)));
 		assertEquals(72, npcBatch.length);
 		ByteBuffer expectedNpc = ByteBuffer.allocate(72).order(ByteOrder.BIG_ENDIAN);
-		expectedNpc.putShort((short) 1);
+		expectedNpc.putShort((short) 2);
 		expectedNpc.put((byte) 0x0D);
 		expectedNpc.put((byte) 0x01);
 		expectedNpc.putInt(5);
@@ -485,7 +636,7 @@ class Sector0CodecTest {
 			9, "tu", new float[] {1.0f, 2.0f, -3.0f}, new float[] {0.0f, 0.0f, -1.0f}, 120.0f, ImpactKind.RICOCHET
 		));
 		ByteBuffer expectedDecal = ByteBuffer.allocate(3 + 4 + 4 + 28 + 1).order(ByteOrder.BIG_ENDIAN);
-		expectedDecal.putShort((short) 1);
+		expectedDecal.putShort((short) 2);
 		expectedDecal.put((byte) 0x0F);
 		expectedDecal.putInt(9);
 		expectedDecal.putShort((short) 2);
@@ -506,7 +657,7 @@ class Sector0CodecTest {
 			7, VehicleCueKind.ERA_DETONATE, Optional.empty(), new double[] {1.0, -2.0, 0.5}, 0.75f
 		));
 		ByteBuffer expectedEra = ByteBuffer.allocate(3 + 4 + 1 + 24 + 4).order(ByteOrder.BIG_ENDIAN);
-		expectedEra.putShort((short) 1);
+		expectedEra.putShort((short) 2);
 		expectedEra.put((byte) 0x10);
 		expectedEra.putInt(7);
 		expectedEra.put((byte) 1);
@@ -521,7 +672,7 @@ class Sector0CodecTest {
 			7, VehicleCueKind.CREW_VOICE, Optional.of(CrewVoiceKind.RANGE_MEASURED), new double[] {1.0, -2.0, 0.5}, 1.0f
 		));
 		ByteBuffer expectedVoice = ByteBuffer.allocate(3 + 4 + 2 + 24 + 4).order(ByteOrder.BIG_ENDIAN);
-		expectedVoice.putShort((short) 1);
+		expectedVoice.putShort((short) 2);
 		expectedVoice.put((byte) 0x10);
 		expectedVoice.putInt(7);
 		expectedVoice.put((byte) 5);
@@ -531,6 +682,21 @@ class Sector0CodecTest {
 		expectedVoice.putDouble(0.5);
 		expectedVoice.putFloat(1.0f);
 		assertArrayEquals(expectedVoice.array(), cueVoice);
+
+		// MapTileChunk (0x16) golden bytes matching Rust
+		byte[] tileBytes = Sector0Codec.encodeServer(new MapTileChunk(-1, 2, 7, 2, 64, new byte[] {0x78, (byte) 0x9C}));
+		ByteBuffer expectedTile = ByteBuffer.allocate(3 + 4 + 4 + 4 + 1 + 1 + 2 + 2).order(ByteOrder.BIG_ENDIAN);
+		expectedTile.putShort((short) 2);
+		expectedTile.put((byte) 0x16);
+		expectedTile.putInt(-1);
+		expectedTile.putInt(2);
+		expectedTile.putInt(7);
+		expectedTile.put((byte) 2);
+		expectedTile.put((byte) 64);
+		expectedTile.putShort((short) 2);
+		expectedTile.put((byte) 0x78);
+		expectedTile.put((byte) 0x9C);
+		assertArrayEquals(expectedTile.array(), tileBytes);
 	}
 
 	@Test
@@ -568,14 +734,19 @@ class Sector0CodecTest {
 		withTrailing[smoke.length] = (byte) 0xAA;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(withTrailing));
 
-		// Wrong version & unknown discriminant
-		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, 0x04}));
+		// Wrong version (including v1 rejection) & unknown discriminant
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x01, 0x04}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x03, 0x04}));
+		assertThrows(
+			Sector0ProtocolException.class,
+			() -> Sector0Codec.decodeServer(new byte[] {0x00, 0x01, 0x02, 0, 0, 0, 1})
+		);
 		assertThrows(
 			Sector0ProtocolException.class,
 			() -> Sector0Codec.decodeServer(new byte[] {0x00, 0x00, 0x02, 0, 0, 0, 1})
 		);
-		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x01, (byte) 0xFF}));
-		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x01, 0x7F}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, (byte) 0xFF}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x02, 0x7F}));
 
 		// Invalid bool byte (0x02) on VehicleInput.brake (offset 19)
 		byte[] badBool = Sector0Codec.encodeClient(sampleVehicleInput());
@@ -621,7 +792,7 @@ class Sector0CodecTest {
 		// Oversized decals count (MAX_DECAL_BATCH + 1) in short raw frame (no OOM)
 		int overDecals = Sector0Limits.MAX_DECAL_BATCH + 1;
 		byte[] rawOverDecals = new byte[] {
-			0x00, 0x01, 0x09,
+			0x00, 0x02, 0x09,
 			(byte) ((overDecals >>> 8) & 0xFF), (byte) (overDecals & 0xFF)
 		};
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverDecals));
@@ -640,7 +811,7 @@ class Sector0CodecTest {
 		}
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new SeatOccupancy(7, overSeats)));
 		byte[] rawOverSeats = new byte[] {
-			0x00, 0x01, 0x0C, 0, 0, 0, 7, 0x00, (byte) (Sector0Codec.MAX_SEAT_OCCUPANTS + 1)
+			0x00, 0x02, 0x0C, 0, 0, 0, 7, 0x00, (byte) (Sector0Codec.MAX_SEAT_OCCUPANTS + 1)
 		};
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverSeats));
 
@@ -744,7 +915,7 @@ class Sector0CodecTest {
 		badPosture[4 + 4 + 24 + 12 + 4] = 7; // invalid NpcPosture tag (valid: 0..6)
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badPosture));
 
-		byte[] rawOverNpcs = new byte[] {0x00, 0x01, 0x0D, (byte) (Sector0Limits.MAX_RAGDOLL_NPCS + 1)};
+		byte[] rawOverNpcs = new byte[] {0x00, 0x02, 0x0D, (byte) (Sector0Limits.MAX_RAGDOLL_NPCS + 1)};
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverNpcs));
 		List<RagdollNpcEntry> overNpcs = new ArrayList<>();
 		for (int i = 0; i < Sector0Limits.MAX_RAGDOLL_NPCS + 1; i++) {
@@ -800,8 +971,199 @@ class Sector0CodecTest {
 		badCueTag[7] = 6;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badCueTag));
 		byte[] badVoiceTag = cueBytes.clone();
-		badVoiceTag[8] = 11;
+		badVoiceTag[8] = 18;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badVoiceTag));
+	}
+
+	@Test
+	void validatesProtocolV2CapsTagsRangesAndNonFiniteFloats() throws Exception {
+		// 0x01 VehicleSpawn: team_id > 255
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new VehicleSpawn(
+			1, "pzh_2000", new double[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f, 256
+		)));
+
+		// 0x03 VehicleState: deployProgress / podReloadProgress out of [0,1] or NaN
+		for (float bad : new float[] {-0.01f, 1.01f, Float.NaN, Float.POSITIVE_INFINITY}) {
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new VehicleState(
+				1, 1, new double[3], new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f, (byte) 0, 0f,
+				new float[0], new float[0], 0f, 0f, 0f, 0f, new float[0],
+				Optional.empty(), 0f, Optional.empty(), 0, 0, 0, 0, 0, 0, 0, List.of(),
+				0, new int[0], new int[0], new int[0], new float[0], 0, 0f, Optional.empty(), 0L,
+				0, bad, 0f, 0f, 0, 0
+			)));
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new VehicleState(
+				1, 1, new double[3], new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f, (byte) 0, 0f,
+				new float[0], new float[0], 0f, 0f, 0f, 0f, new float[0],
+				Optional.empty(), 0f, Optional.empty(), 0, 0, 0, 0, 0, 0, 0, List.of(),
+				0, new int[0], new int[0], new int[0], new float[0], 0, 0f, Optional.empty(), 0L,
+				0, 0f, 0f, bad, 0, 0
+			)));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new VehicleState(
+			1, 1, new double[3], new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f, (byte) 0, 0f,
+			new float[0], new float[0], 0f, 0f, 0f, 0f, new float[0],
+			Optional.empty(), 0f, Optional.empty(), 0, 0, 0, 0, 0, 0, 0, List.of(),
+			0, new int[0], new int[0], new int[0], new float[0], 0, 0f, Optional.empty(), 0L,
+			0, 0f, Float.NaN, 0f, 0, 0
+		)));
+
+		// 0x04 ProjectileSpawn: negative drag/burn/accel, guidanceMode > 2, modelId > 64, renderScale <= 0
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileSpawn(
+			1, 1, "s", new double[3], new float[3], 155f, -0.001f, 0f, 0f, 0, "", 1f
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileSpawn(
+			1, 1, "s", new double[3], new float[3], 155f, 0f, -0.1f, 0f, 0, "", 1f
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileSpawn(
+			1, 1, "s", new double[3], new float[3], 155f, 0f, 0f, -1f, 0, "", 1f
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileSpawn(
+			1, 1, "s", new double[3], new float[3], 155f, 0f, 0f, 0f, 3, "", 1f
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileSpawn(
+			1, 1, "s", new double[3], new float[3], 155f, 0f, 0f, 0f, 0,
+			"x".repeat(Sector0Limits.MAX_ORDNANCE_ID_LEN + 1), 1f
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileSpawn(
+			1, 1, "s", new double[3], new float[3], 155f, 0f, 0f, 0f, 0, "", 0.0f
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileSpawn(
+			1, 1, "s", new double[3], new float[3], 155f, 0f, 0f, 0f, 0, "", Float.NaN
+		)));
+
+		// 0x07 IndirectAimRequest: mode > 4, arc > 1, chargeIndex = 8, mrsiRounds > 4, zoneRadiusM < 0, extraTargets > 6, NaN
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new IndirectAimRequest(
+			1, 5, 0, 0, 0, 1, 0f, new double[3], Optional.empty(), List.of()
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new IndirectAimRequest(
+			1, 0, 2, 0, 0, 1, 0f, new double[3], Optional.empty(), List.of()
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new IndirectAimRequest(
+			1, 0, 0, 8, 0, 1, 0f, new double[3], Optional.empty(), List.of()
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new IndirectAimRequest(
+			1, 0, 0, 0, Sector0Limits.MAX_MRSI_ROUNDS + 1, 1, 0f, new double[3], Optional.empty(), List.of()
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new IndirectAimRequest(
+			1, 0, 0, 0, 0, 1, -1.0f, new double[3], Optional.empty(), List.of()
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new IndirectAimRequest(
+			1, 0, 0, 0, 0, 1, Float.NaN, new double[3], Optional.empty(), List.of()
+		)));
+		List<double[]> overTargets = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_EXTRA_TARGETS + 1; i++) {
+			overTargets.add(new double[] {i, 64.0, -100.0});
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new IndirectAimRequest(
+			1, 4, 0, 0xFF, 0, 6, 0f, new double[3], Optional.empty(), overTargets
+		)));
+		// Raw decode cap rejection for extra_targets = MAX_EXTRA_TARGETS + 1
+		byte[] validAim = Sector0Codec.encodeClient(new IndirectAimRequest(
+			1, 0, 0, 0, 0, 1, 0f, new double[3], Optional.empty(), List.of()
+		));
+		byte[] rawOverExtra = validAim.clone();
+		rawOverExtra[rawOverExtra.length - 1] = (byte) (Sector0Limits.MAX_EXTRA_TARGETS + 1);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(rawOverExtra));
+
+		// 0x08 IndirectFireOrder: action > 2
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new IndirectFireOrder(1, 3)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, 0x08, 0, 0, 0, 1, 3}));
+
+		// 0x09 ManualQuadrantInput: invalid chargeIndex, arc, NaN
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new ManualQuadrantInput(1, 9, 0, 1, 0f, 0f)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new ManualQuadrantInput(1, 0, 2, 1, 0f, 0f)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new ManualQuadrantInput(1, 0, 0, 1, Float.NaN, 0f)));
+
+		// 0x0A SpotTargetRequest: NaN lookDir
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new SpotTargetRequest(new double[3], new float[] {0f, Float.NaN, -1f}, 0)
+		));
+
+		// 0x0B MapTilesRequest: tiles > MAX_MAP_TILE_REQUESTS (encode + decode)
+		List<MapTileRequestEntry> overTileReqs = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_MAP_TILE_REQUESTS + 1; i++) {
+			overTileReqs.add(new MapTileRequestEntry(i, 0, 0));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new MapTilesRequest(overTileReqs)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(
+			new byte[] {0x00, 0x02, 0x0B, (byte) (Sector0Limits.MAX_MAP_TILE_REQUESTS + 1)}
+		));
+
+		// 0x11 IndirectSolution: rejectReason > 7, mrsiSchedule > MAX_MRSI_ROUNDS, NaN
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new IndirectSolution(
+			1, false, 8, 0, 0f, 0f, 0f, 0f, 0f, 0f, 1f, Optional.empty(), List.of(), 0f, 0f
+		)));
+		List<MrsiRoundPlan> overMrsi = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_MRSI_ROUNDS + 1; i++) {
+			overMrsi.add(new MrsiRoundPlan(0, 0.5f, i * 3.0f, 10.0f));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new IndirectSolution(
+			1, true, 0, 0, 0f, 0f, 10f, 100f, 1f, 1f, 1f, Optional.empty(), overMrsi, 10f, 10f
+		)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new IndirectSolution(
+			1, true, 0, 0, Float.NaN, 0f, 10f, 100f, 1f, 1f, 1f, Optional.empty(), List.of(), 10f, 10f
+		)));
+
+		// 0x12 TacticalMapSnapshot: blips > MAX_MAP_BLIPS, laserSpots > MAX_LASER_SPOTS (encode + decode)
+		List<MapBlip> overBlips = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_MAP_BLIPS + 1; i++) {
+			overBlips.add(new MapBlip(i, 1, 0, new double[3], 0f, 0f));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new TacticalMapSnapshot(1, overBlips, List.of())
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
+			new byte[] {0x00, 0x02, 0x12, 0, 0, 0, 1, (byte) (Sector0Limits.MAX_MAP_BLIPS + 1)}
+		));
+		List<LaserSpotBlip> overLasers = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_LASER_SPOTS + 1; i++) {
+			overLasers.add(new LaserSpotBlip(i, new double[3], 5.0f));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new TacticalMapSnapshot(1, List.of(), overLasers)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
+			new byte[] {0x00, 0x02, 0x12, 0, 0, 0, 1, 0, (byte) (Sector0Limits.MAX_LASER_SPOTS + 1)}
+		));
+
+		// 0x13 ProjectileUpdateBatch: updates > MAX_GUIDED_UPDATES, flightPhase > 2, NaN
+		List<ProjectileUpdateEntry> overUpdates = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_GUIDED_UPDATES + 1; i++) {
+			overUpdates.add(new ProjectileUpdateEntry(i, new double[3], new float[3], 0));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileUpdateBatch(overUpdates)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
+			new byte[] {0x00, 0x02, 0x13, (byte) (Sector0Limits.MAX_GUIDED_UPDATES + 1)}
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileUpdateBatch(List.of(
+			new ProjectileUpdateEntry(1, new double[3], new float[3], 3)
+		))));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new ProjectileUpdateBatch(List.of(
+			new ProjectileUpdateEntry(1, new double[] {Double.NaN, 0, 0}, new float[3], 0)
+		))));
+
+		// 0x14 BackblastEvent: NaN
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new BackblastEvent(1, new double[3], new float[3], Float.POSITIVE_INFINITY, 25f, 1f)
+		));
+
+		// 0x15 SpotFeedback: negative/NaN cooldownS
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new SpotFeedback(false, -0.1f, Optional.empty(), Optional.empty())
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new SpotFeedback(true, Float.NaN, Optional.of(1), Optional.empty())
+		));
+
+		// 0x16 MapTileChunk: zlibPayload > MAX_MAP_TILE_BYTES (encode + decode)
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new MapTileChunk(0, 0, 1, 2, 64, new byte[Sector0Limits.MAX_MAP_TILE_BYTES + 1])
+		));
+		int overTileBytes = Sector0Limits.MAX_MAP_TILE_BYTES + 1;
+		ByteBuffer rawOverTile = ByteBuffer.allocate(3 + 4 + 4 + 4 + 1 + 1 + 2).order(ByteOrder.BIG_ENDIAN);
+		rawOverTile.putShort((short) 2).put((byte) 0x16).putInt(0).putInt(0).putInt(1)
+			.put((byte) 2).put((byte) 64).putShort((short) overTileBytes);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverTile.array()));
 	}
 
 	@Test

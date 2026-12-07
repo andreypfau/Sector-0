@@ -1020,7 +1020,7 @@ public final class VehicleCollisionHelper {
 	) {
 		WeaponDef cannon = null;
 		for (WeaponDef w : spec.weapons()) {
-			if (w.role() == WeaponRole.MAIN_CANNON) {
+			if (w.role().hasBarrelRecoil()) {
 				cannon = w;
 				break;
 			}

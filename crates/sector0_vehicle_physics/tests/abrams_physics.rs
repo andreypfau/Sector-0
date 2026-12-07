@@ -172,7 +172,7 @@ fn suspension_climbs_ramp_smoothly() {
 #[test]
 fn conforming_track_links_follow_compressed_wheels_and_shift_with_travel_distance() {
     let spec = load_abrams();
-    let side = &spec.tracks_left;
+    let side = spec.tracks_left.as_ref().expect("abrams has left track");
     let neutral_offsets = vec![0.0_f32; side.roadwheel_centers.len()];
     let links_rest = solve_track_links(side, &neutral_offsets, 0.0);
     assert!(links_rest.len() > 60, "expected full closed loop of links");
@@ -608,8 +608,9 @@ fn non_finite_inputs_zero_dt_and_empty_wheels_never_corrupt_state() {
     assert!(turret.yaw_rad.is_finite() && turret.pitch_rad.is_finite());
 
     // Empty wheel list in TrackSideDef must not panic.
-    spec.tracks_left.roadwheel_centers.clear();
-    let links = solve_track_links(&spec.tracks_left, &[], f32::NAN);
+    let left_track = spec.tracks_left.as_mut().expect("abrams has left track");
+    left_track.roadwheel_centers.clear();
+    let links = solve_track_links(left_track, &[], f32::NAN);
     assert!(!links.is_empty());
 
     let mut heat = BarrelHeatState::default();
@@ -874,7 +875,12 @@ fn one_block_stone_climb_stays_below_two_point_five_g_with_zero_static_sink_or_c
         steer: 0.0,
         brake: false,
     };
-    let travel_up_m = spec.tracks_left.suspension_travel_up / spec.units_per_meter;
+    let travel_up_m = spec
+        .tracks_left
+        .as_ref()
+        .expect("abrams has left track")
+        .suspension_travel_up
+        / spec.units_per_meter;
     let mut prev_vy = state.vel.y;
     let mut peak_g = 0.0_f64;
     let mut max_y = state.pos.y;
@@ -1433,8 +1439,9 @@ fn roadwheels_droop_smoothly_over_trench_with_lower_sag_and_steep_climb_triggers
     );
 
     // Lower-run catenary sag between drooped middle wheels must drop links below straight chord.
-    let flat_links = solve_track_links(&spec.tracks_left, &[0.0; 7], 0.0);
-    let droop_links = solve_track_links(&spec.tracks_left, &state.left_wheel_offsets, 0.0);
+    let left_track = spec.tracks_left.as_ref().expect("abrams has left track");
+    let flat_links = solve_track_links(left_track, &[0.0; 7], 0.0);
+    let droop_links = solve_track_links(left_track, &state.left_wheel_offsets, 0.0);
     let min_flat_y = flat_links
         .iter()
         .map(|l| l.local_pos.y)
@@ -1509,8 +1516,9 @@ fn circular_wheel_envelope_rises_monotonically_without_sinking_across_step_edge(
     };
 
     let u_per_m = spec.units_per_meter;
-    let wheel0_local_z = spec.tracks_left.roadwheel_centers[0][2] / u_per_m;
-    let r_eff = (spec.tracks_left.roadwheel_radius + spec.tracks_left.link.size[1] * 0.5) / u_per_m;
+    let left_track = spec.tracks_left.as_ref().expect("abrams has left track");
+    let wheel0_local_z = left_track.roadwheel_centers[0][2] / u_per_m;
+    let r_eff = (left_track.roadwheel_radius + left_track.link.size[1] * 0.5) / u_per_m;
 
     let mut prev_off = f32::NEG_INFINITY;
     let mut saw_partial_arc = false;
@@ -1556,9 +1564,8 @@ fn circular_wheel_envelope_rises_monotonically_without_sinking_across_step_edge(
 
     // Track-belt span clearance: place a narrow 0.30 m ridge strictly at the midpoint between
     // roadwheel #2 (z = -14 u = -0.875 m) and roadwheel #3 (z = -0.5 u = -0.03125 m).
-    let mid_z = 0.5
-        * (spec.tracks_left.roadwheel_centers[2][2] + spec.tracks_left.roadwheel_centers[3][2])
-        / u_per_m;
+    let mid_z =
+        0.5 * (left_track.roadwheel_centers[2][2] + left_track.roadwheel_centers[3][2]) / u_per_m;
     let span_ridge = TestTerrain {
         base_y: 64.0,
         step_z_range: Some((f64::from(mid_z) - 0.08, f64::from(mid_z) + 0.08, 0.30)),

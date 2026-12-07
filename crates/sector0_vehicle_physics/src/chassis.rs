@@ -1,7 +1,11 @@
-use glam::{DVec3, EulerRot, Quat, Vec3};
-use sector0_data::vehicle::{EngineKind, TrackSideDef, VehicleSpec};
+use std::borrow::Cow;
 
-use crate::suspension::{VoxelSolidQuery, solve_side_suspension};
+use glam::{DVec3, EulerRot, Quat, Vec3};
+use sector0_data::vehicle::{
+    EngineKind, TrackLinkDef, TrackSideDef, VehicleSpec, WheelSide, WheeledChassisDef,
+};
+
+use crate::suspension::{SideSuspensionOutput, VoxelSolidQuery, solve_side_suspension};
 
 const CG_HEIGHT_M: f32 = 1.15;
 const SHIFT_DURATION_S: f32 = 0.18;
@@ -78,8 +82,22 @@ impl VehicleChassisState {
             rpm: 750.0,
             turbine_spool: 0.0,
             shift_timer_s: 0.0,
-            left_wheel_offsets: vec![0.0; spec.tracks_left.roadwheel_centers.len()],
-            right_wheel_offsets: vec![0.0; spec.tracks_right.roadwheel_centers.len()],
+            left_wheel_offsets: vec![
+                0.0;
+                side_wheel_count(
+                    spec.tracks_left.as_ref(),
+                    spec.wheeled.as_ref(),
+                    WheelSide::Left
+                )
+            ],
+            right_wheel_offsets: vec![
+                0.0;
+                side_wheel_count(
+                    spec.tracks_right.as_ref(),
+                    spec.wheeled.as_ref(),
+                    WheelSide::Right
+                )
+            ],
             left_track_distance: 0.0,
             right_track_distance: 0.0,
             left_slip: 0.0,
@@ -189,17 +207,37 @@ pub fn step_chassis(
         .max(0.0)
         .to_radians();
 
-    let half_gauge_m = compute_track_half_gauge(&spec.tracks_left, &spec.tracks_right, u_per_m);
+    let left_track = resolve_track_side(
+        spec.tracks_left.as_ref(),
+        spec.wheeled.as_ref(),
+        WheelSide::Left,
+    );
+    let right_track = resolve_track_side(
+        spec.tracks_right.as_ref(),
+        spec.wheeled.as_ref(),
+        WheelSide::Right,
+    );
+
+    let half_gauge_m =
+        compute_track_half_gauge(left_track.as_deref(), right_track.as_deref(), u_per_m);
     let (front_wheel_z, rear_wheel_z) =
-        compute_wheel_z_span(&spec.tracks_left, u_per_m, hull.half_l);
-    let total_wheels = (spec.tracks_left.roadwheel_centers.len()
-        + spec.tracks_right.roadwheel_centers.len())
+        compute_wheel_z_span(left_track.as_deref(), u_per_m, hull.half_l);
+    let total_wheels = (left_track
+        .as_deref()
+        .map_or(0, |t| t.roadwheel_centers.len())
+        + right_track
+            .as_deref()
+            .map_or(0, |t| t.roadwheel_centers.len()))
     .max(1);
     let static_load_kn = (mass * 9.81) / (total_wheels as f32);
-    let travel_up_m = (spec
-        .tracks_left
-        .suspension_travel_up
-        .max(spec.tracks_right.suspension_travel_up)
+    let travel_up_m = (left_track
+        .as_deref()
+        .map_or(0.0, |t| t.suspension_travel_up)
+        .max(
+            right_track
+                .as_deref()
+                .map_or(0.0, |t| t.suspension_travel_up),
+        )
         .max(0.0))
         / u_per_m;
 
@@ -231,34 +269,46 @@ pub fn step_chassis(
         let right = rot * Vec3::X;
         let up = rot * Vec3::Y;
 
-        let susp_l = solve_side_suspension(
-            &spec.tracks_left,
-            u_per_m,
-            state.pos,
-            rot,
-            state.vel.as_vec3(),
-            state.angular_vel,
-            spec.mobility.suspension_stiffness,
-            spec.mobility.suspension_damping,
-            static_load_kn,
-            dt_sub,
-            world,
-            &mut state.left_wheel_offsets,
-        );
-        let susp_r = solve_side_suspension(
-            &spec.tracks_right,
-            u_per_m,
-            state.pos,
-            rot,
-            state.vel.as_vec3(),
-            state.angular_vel,
-            spec.mobility.suspension_stiffness,
-            spec.mobility.suspension_damping,
-            static_load_kn,
-            dt_sub,
-            world,
-            &mut state.right_wheel_offsets,
-        );
+        let susp_l = match left_track.as_deref() {
+            Some(side) => solve_side_suspension(
+                side,
+                u_per_m,
+                state.pos,
+                rot,
+                state.vel.as_vec3(),
+                state.angular_vel,
+                spec.mobility.suspension_stiffness,
+                spec.mobility.suspension_damping,
+                static_load_kn,
+                dt_sub,
+                world,
+                &mut state.left_wheel_offsets,
+            ),
+            None => {
+                state.left_wheel_offsets.clear();
+                SideSuspensionOutput::default()
+            }
+        };
+        let susp_r = match right_track.as_deref() {
+            Some(side) => solve_side_suspension(
+                side,
+                u_per_m,
+                state.pos,
+                rot,
+                state.vel.as_vec3(),
+                state.angular_vel,
+                spec.mobility.suspension_stiffness,
+                spec.mobility.suspension_damping,
+                static_load_kn,
+                dt_sub,
+                world,
+                &mut state.right_wheel_offsets,
+            ),
+            None => {
+                state.right_wheel_offsets.clear();
+                SideSuspensionOutput::default()
+            }
+        };
 
         let grounded_total = susp_l.grounded_count + susp_r.grounded_count;
         let grounded_frac = (grounded_total as f32 / total_wheels as f32).clamp(0.0, 1.0);
@@ -956,18 +1006,91 @@ fn update_gear_and_rpm(
     }
 }
 
-fn compute_track_half_gauge(left: &TrackSideDef, right: &TrackSideDef, u_per_m: f32) -> f32 {
-    let lx = left
-        .roadwheel_centers
-        .first()
-        .map(|c| c[0].abs())
-        .unwrap_or_else(|| left.idler_center[0].abs());
-    let rx = right
-        .roadwheel_centers
-        .first()
-        .map(|c| c[0].abs())
-        .unwrap_or_else(|| right.idler_center[0].abs());
-    let avg_u = (lx + rx) * 0.5;
+fn side_wheel_count(
+    track: Option<&TrackSideDef>,
+    wheeled: Option<&WheeledChassisDef>,
+    side: WheelSide,
+) -> usize {
+    if let Some(t) = track {
+        return t.roadwheel_centers.len();
+    }
+    wheeled.map_or(0, |w| w.wheels.iter().filter(|wh| wh.side == side).count())
+}
+
+// shortcut: wheeled chassis temporarily reuses tracked suspension via synthetic wheel band; replace in Phase 2A wheeled.rs.
+fn resolve_track_side<'a>(
+    track: Option<&'a TrackSideDef>,
+    wheeled: Option<&WheeledChassisDef>,
+    side: WheelSide,
+) -> Option<Cow<'a, TrackSideDef>> {
+    if let Some(t) = track {
+        return Some(Cow::Borrowed(t));
+    }
+    let wheeled = wheeled?;
+    let mut wheels: Vec<_> = wheeled.wheels.iter().filter(|w| w.side == side).collect();
+    if wheels.is_empty() {
+        return None;
+    }
+    wheels.sort_by(|a, b| a.center[2].total_cmp(&b.center[2]));
+    let first = wheels.first()?;
+    let last = wheels.last()?;
+    let roadwheel_centers = wheels.iter().map(|w| w.center).collect();
+    let travel_up = wheels
+        .iter()
+        .map(|w| finite_or(w.suspension_travel_up, 0.0).max(0.0))
+        .fold(0.0_f32, f32::max);
+    let travel_down = wheels
+        .iter()
+        .map(|w| finite_or(w.suspension_travel_down, 0.0).max(0.0))
+        .fold(0.0_f32, f32::max);
+    let max_width = wheels
+        .iter()
+        .map(|w| finite_or(w.width_u, 0.0).max(0.0))
+        .fold(0.0_f32, f32::max);
+    Some(Cow::Owned(TrackSideDef {
+        root_bone: String::new(),
+        belt_bone_to_hide: String::new(),
+        idler_bone: String::new(),
+        idler_center: first.center,
+        idler_radius: first.radius_u,
+        sprocket_bone: String::new(),
+        sprocket_center: last.center,
+        sprocket_radius: last.radius_u,
+        roadwheel_bones: Vec::new(),
+        roadwheel_centers,
+        roadwheel_radius: first.radius_u,
+        suspension_travel_up: travel_up,
+        suspension_travel_down: travel_down,
+        upper_sag: 0.0,
+        link: TrackLinkDef {
+            size: [max_width, 0.0, 0.0],
+            uv_origin: [0.0, 0.0],
+            uv_size: [0.0, 0.0],
+            link_spacing: 0.0,
+        },
+    }))
+}
+
+fn compute_track_half_gauge(
+    left: Option<&TrackSideDef>,
+    right: Option<&TrackSideDef>,
+    u_per_m: f32,
+) -> f32 {
+    let side_x = |s: Option<&TrackSideDef>| {
+        s.and_then(|t| {
+            let x = t
+                .roadwheel_centers
+                .first()
+                .map(|c| c[0].abs())
+                .unwrap_or_else(|| t.idler_center[0].abs());
+            (x.is_finite() && x > 1.0).then_some(x)
+        })
+    };
+    let avg_u = match (side_x(left), side_x(right)) {
+        (Some(lx), Some(rx)) => (lx + rx) * 0.5,
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => return 1.35,
+    };
     if avg_u.is_finite() && avg_u > 1.0 {
         avg_u / u_per_m
     } else {
@@ -975,7 +1098,10 @@ fn compute_track_half_gauge(left: &TrackSideDef, right: &TrackSideDef, u_per_m: 
     }
 }
 
-fn compute_wheel_z_span(side: &TrackSideDef, u_per_m: f32, half_l: f32) -> (f32, f32) {
+fn compute_wheel_z_span(side: Option<&TrackSideDef>, u_per_m: f32, half_l: f32) -> (f32, f32) {
+    let Some(side) = side else {
+        return (-half_l * 0.65, half_l * 0.65);
+    };
     let mut min_z = f32::INFINITY;
     let mut max_z = f32::NEG_INFINITY;
     for c in &side.roadwheel_centers {
@@ -1018,14 +1144,91 @@ fn sanitize_state(state: &mut VehicleChassisState, spec: &VehicleSpec) {
     state.rpm = finite_or(state.rpm, 750.0).clamp(0.0, 4000.0);
     state.turbine_spool = finite_or(state.turbine_spool, 0.0).clamp(0.0, 1.0);
     state.shift_timer_s = finite_or(state.shift_timer_s, 0.0).clamp(0.0, 1.0);
-    state
-        .left_wheel_offsets
-        .resize(spec.tracks_left.roadwheel_centers.len(), 0.0);
-    state
-        .right_wheel_offsets
-        .resize(spec.tracks_right.roadwheel_centers.len(), 0.0);
+    state.left_wheel_offsets.resize(
+        side_wheel_count(
+            spec.tracks_left.as_ref(),
+            spec.wheeled.as_ref(),
+            WheelSide::Left,
+        ),
+        0.0,
+    );
+    state.right_wheel_offsets.resize(
+        side_wheel_count(
+            spec.tracks_right.as_ref(),
+            spec.wheeled.as_ref(),
+            WheelSide::Right,
+        ),
+        0.0,
+    );
 }
 
 fn finite_or(val: f32, fallback: f32) -> f32 {
     if val.is_finite() { val } else { fallback }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sector0_data::vehicle::parse_vehicle_spec;
+
+    struct FlatGround(f64);
+
+    impl VoxelSolidQuery for FlatGround {
+        fn surface_height_below(
+            &self,
+            _x: f64,
+            y_start: f64,
+            _z: f64,
+            max_drop: f64,
+        ) -> Option<f64> {
+            (self.0 <= y_start && self.0 >= y_start - max_drop).then_some(self.0)
+        }
+
+        fn is_solid(&self, _bx: i32, by: i32, _bz: i32) -> bool {
+            f64::from(by + 1) <= self.0
+        }
+    }
+
+    #[test]
+    fn wheeled_and_trackless_specs_step_without_panicking() {
+        let himars_json =
+            include_str!("../../../assets/vehicles/m142_himars/m142_himars.sector0.json");
+        let spec = parse_vehicle_spec(himars_json).expect("valid himars spec");
+        assert!(spec.tracks_left.is_none() && spec.tracks_right.is_none());
+
+        let ground = FlatGround(64.0);
+        let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+        assert_eq!(state.left_wheel_offsets.len(), 3);
+        assert_eq!(state.right_wheel_offsets.len(), 3);
+        for _ in 0..20 {
+            step_chassis(
+                &mut state,
+                &DriveInput::default(),
+                &spec,
+                &ground,
+                0.05,
+                4,
+                MobilityModifiers::default(),
+            );
+        }
+        assert!(state.pos.is_finite() && (state.pos.y - 64.0).abs() < 0.35);
+        assert!(state.left_wheel_offsets.iter().all(|v| v.is_finite()));
+
+        // Degenerate spec with neither tracks nor wheeled running gear must not panic.
+        let mut bare = spec;
+        bare.wheeled = None;
+        let mut bare_state = VehicleChassisState::new(&bare, DVec3::new(0.0, 64.0, 0.0), 0.0);
+        step_chassis(
+            &mut bare_state,
+            &DriveInput::default(),
+            &bare,
+            &ground,
+            0.05,
+            2,
+            MobilityModifiers::default(),
+        );
+        assert!(bare_state.pos.is_finite());
+        assert!(bare_state.left_wheel_offsets.is_empty());
+        assert!(bare_state.right_wheel_offsets.is_empty());
+    }
 }

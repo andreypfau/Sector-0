@@ -408,9 +408,9 @@ public final class Sector0AudioEngine {
 	public static int crewVoicePriority(CrewVoiceKind kind) {
 		Objects.requireNonNull(kind, "kind");
 		return switch (kind) {
-			case FIRE_ALERT, TARGET_DESTROYED, BARREL_DAMAGED, TRACK_BROKEN -> 2;
-			case REPAIR_STARTED, REPAIR_DONE, PENETRATION, RICOCHET, NON_PEN -> 1;
-			case LOADED, RANGE_MEASURED -> 0;
+			case FIRE_ALERT, TARGET_DESTROYED, BARREL_DAMAGED, TRACK_BROKEN, CAB_HAZARD, TIRE_BLOWN -> 2;
+			case REPAIR_STARTED, REPAIR_DONE, PENETRATION, RICOCHET, NON_PEN, SALVO_AWAY, TARGET_BLOCKED, POD_RELOADING -> 1;
+			case LOADED, RANGE_MEASURED, DEPLOYING, DEPLOYED -> 0;
 		};
 	}
 

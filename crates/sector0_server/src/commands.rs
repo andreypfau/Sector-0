@@ -23,7 +23,7 @@ use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use mcrs_minecraft_text::{IntoText, Text};
 use sector0_data::ammo::ShellKind;
 use sector0_data::armor::ModuleKind;
-use sector0_data::vehicle::{VehicleSpec, WeaponRole};
+use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::{BodyZone, PlayerMedicalState};
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{ImpactKind, ModuleDamageDelta, ServerMessage, XRayHitMsg};
@@ -156,10 +156,7 @@ struct S0World<'w, 's> {
 }
 
 fn resolve_ammo_slot_for_spec(spec: &VehicleSpec, arg: &str) -> Option<u8> {
-    let main = spec
-        .weapons
-        .iter()
-        .find(|w| w.role == WeaponRole::MainCannon)?;
+    let main = spec.weapons.iter().find(|w| w.role.is_primary())?;
     let lower = arg.to_ascii_lowercase();
     if let Ok(idx) = lower.parse::<usize>()
         && idx < main.ammo_ids.len()
@@ -178,6 +175,10 @@ fn resolve_ammo_slot_for_spec(spec: &VehicleSpec, arg: &str) -> Option<u8> {
         "heat" => Some(ShellKind::Heat),
         "he" => Some(ShellKind::He),
         "aphe" => Some(ShellKind::Aphe),
+        "rocket" => Some(ShellKind::Rocket),
+        "guided_rocket" => Some(ShellKind::GuidedRocket),
+        "guided_artillery" => Some(ShellKind::GuidedArtillery),
+        "smoke" | "smoke_shell" => Some(ShellKind::SmokeShell),
         _ => None,
     }?;
     main.ammo_ids

@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
@@ -12,17 +14,26 @@ import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
+import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MapBlip;
+import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateEntry;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
+import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
+import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.ClientWorldState.RagdollNpcClientState;
@@ -439,5 +450,80 @@ class ClientWorldStateTest {
 		world.clear();
 		assertTrue(world.ragdollNpcs().isEmpty());
 		assertTrue(world.ragdollNpcMap().isEmpty());
+	}
+
+	@Test
+	void storesProtocolV2VehicleProjectileIndirectMapAndSpotState() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(
+			21, "m142_himars", new double[] {0.0, 64.0, 0.0},
+			0f, 0f, 0f, 0f, 0f, 0f, 0f, 2
+		), 1000L);
+		VehicleClientEntity veh = world.vehicle(21).orElseThrow();
+		assertEquals(2, veh.teamId());
+
+		world.apply(new VehicleState(
+			21, 50, new double[] {0.0, 64.0, 0.0}, new float[3],
+			0f, 0f, 0f, 0f, 0f, 0f, 0f, (byte) 0, 900f,
+			new float[3], new float[3], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 6, 0, 0, 0, 0b0111, List.of(),
+			0, new int[] {6}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(), 0L,
+			Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_SALVO_ACTIVE,
+			1.0f, -0.25f, 0.5f, 2, 4
+		), 1050L);
+		assertEquals(Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_SALVO_ACTIVE, veh.extFlags());
+		assertEquals(1.0f, veh.deployProgress(), 1e-6f);
+		assertEquals(-0.25f, veh.steerAngleRad(), 1e-6f);
+		assertEquals(0.5f, veh.podReloadProgress(), 1e-6f);
+		assertEquals(2, veh.activeChargeIndex());
+		assertEquals(4, veh.remainingSalvoRounds());
+
+		world.apply(new ProjectileSpawn(
+			300, 21, "m31_227_gmlrs", new double[] {0.0, 66.0, 0.0}, new float[] {0f, 20f, -20f},
+			227.0f, 0.00032f, 2.8f, 72.0f, 1, "rocket_227_gmlrs", 1.0f
+		), 1100L);
+		ActiveProjectile rocket = world.projectiles().getFirst();
+		assertEquals(0.00032f, rocket.dragCoeff(), 1e-6f);
+		assertEquals(2.8f, rocket.motorBurnS(), 1e-6f);
+		assertEquals(72.0f, rocket.motorAccelMps2(), 1e-6f);
+		assertEquals(1, rocket.guidanceMode());
+		assertEquals("rocket_227_gmlrs", rocket.projectileModelId());
+		assertEquals(1.0f, rocket.renderScale(), 1e-6f);
+		assertTrue(rocket.isMotorBurning());
+
+		world.apply(new ProjectileUpdateBatch(List.of(
+			new ProjectileUpdateEntry(300, new double[] {10.0, 120.0, -300.0}, new float[] {0f, -45f, -80f}, 2)
+		)), 1200L);
+		assertEquals(120.0, rocket.y(), 1e-6);
+		assertEquals(2, rocket.flightPhase());
+
+		IndirectSolution sol = new IndirectSolution(
+			21, true, 0, 2, 0.5f, 0.9f, 18.5f, 240.0f, 4.5f, 3.2f, 1.0f,
+			Optional.empty(), List.of(new MrsiRoundPlan(2, 0.9f, 0.0f, 18.5f)), 18.5f, 27.5f
+		);
+		TacticalMapSnapshot snap = new TacticalMapSnapshot(
+			100,
+			List.of(new MapBlip(21, 2, 2, new double[] {0, 64, 0}, 0f, 0f)),
+			List.of(new LaserSpotBlip(101, new double[] {100, 64, -200}, 6.0f))
+		);
+		SpotFeedback fb = new SpotFeedback(true, 5.0f, Optional.of(9), Optional.of(new double[] {100, 64, -200}));
+		world.apply(sol, 1210L);
+		world.apply(snap, 1220L);
+		world.apply(fb, 1230L);
+		world.apply(new BackblastEvent(21, new double[] {0, 66, 3}, new float[] {0, 0, 1}, 18f, 28f, 1f), 1240L);
+		world.apply(new MapTileChunk(-1, 2, 3, 2, 64, new byte[] {1, 2, 3}), 1250L);
+
+		assertEquals(sol, world.latestIndirectSolution().orElseThrow());
+		assertEquals(snap, world.latestTacticalMapSnapshot().orElseThrow());
+		assertEquals(fb, world.latestSpotFeedback().orElseThrow());
+		assertEquals(1, world.drainPendingBackblastEvents().size());
+		assertEquals(1, world.drainPendingMapTileChunks().size());
+
+		world.clear();
+		assertTrue(world.latestIndirectSolution().isEmpty());
+		assertTrue(world.latestTacticalMapSnapshot().isEmpty());
+		assertTrue(world.latestSpotFeedback().isEmpty());
+		assertTrue(world.drainPendingBackblastEvents().isEmpty());
+		assertTrue(world.drainPendingMapTileChunks().isEmpty());
 	}
 }

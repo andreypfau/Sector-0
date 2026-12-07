@@ -283,7 +283,7 @@ public final class Sector0ParticleEmitter {
 	public static String resolveCasingEjectBone(WeaponDef weapon, InterpolatedVehiclePose interp) {
 		Objects.requireNonNull(weapon, "weapon");
 		Objects.requireNonNull(interp, "interp");
-		if (weapon.role() == WeaponRole.MAIN_CANNON) {
+		if (weapon.role().hasBarrelRecoil()) {
 			if (interp.hullBones().containsKey("turret_shell")) {
 				return "turret_shell";
 			}
@@ -331,7 +331,7 @@ public final class Sector0ParticleEmitter {
 		double[] origin = shot.origin();
 		float[] svel = shot.velocity();
 		boolean mainCannon = shot.caliberMm() >= 100.0f
-			|| (matchedWeapon != null && matchedWeapon.role() == WeaponRole.MAIN_CANNON);
+			|| (matchedWeapon != null && matchedWeapon.role().isPrimary());
 		if (mainCannon) {
 			emitMuzzleBlastRing(level, origin, svel);
 			if (owner != null) {
@@ -855,11 +855,13 @@ public final class Sector0ParticleEmitter {
 		int brokenMask = (leftBroken ? 1 : 0) | (rightBroken ? 2 : 0);
 		int prevBrokenMask = prevBrokenTracksByVehicle.getOrDefault(entity.vehicleId(), brokenMask);
 		prevBrokenTracksByVehicle.put(entity.vehicleId(), brokenMask);
-		if ((brokenMask & ~prevBrokenMask & 1) != 0) {
-			emitTrackSnapBurst(va.spec().tracksLeft(), interp);
+		TrackSideDef tracksLeft = va.spec().tracksLeft();
+		TrackSideDef tracksRight = va.spec().tracksRight();
+		if ((brokenMask & ~prevBrokenMask & 1) != 0 && tracksLeft != null) {
+			emitTrackSnapBurst(tracksLeft, interp);
 		}
-		if ((brokenMask & ~prevBrokenMask & 2) != 0) {
-			emitTrackSnapBurst(va.spec().tracksRight(), interp);
+		if ((brokenMask & ~prevBrokenMask & 2) != 0 && tracksRight != null) {
+			emitTrackSnapBurst(tracksRight, interp);
 		}
 
 		// Spawn flying 3D debris & metallic shearing sparks for each newly shot-off exterior decorative cube.
@@ -878,19 +880,25 @@ public final class Sector0ParticleEmitter {
 			float prevVy = prevVelYByVehicle.getOrDefault(entity.vehicleId(), vel[1]);
 			prevVelYByVehicle.put(entity.vehicleId(), vel[1]);
 			if (prevVy < -2.1f && vel[1] > -0.6f) {
-				emitLandingDustBurst(level, va.spec().tracksLeft(), interp, curr.leftWheelOffsets());
-				emitLandingDustBurst(level, va.spec().tracksRight(), interp, curr.rightWheelOffsets());
+				if (tracksLeft != null) {
+					emitLandingDustBurst(level, tracksLeft, interp, curr.leftWheelOffsets());
+				}
+				if (tracksRight != null) {
+					emitLandingDustBurst(level, tracksRight, interp, curr.rightWheelOffsets());
+				}
 			}
-			if (!leftBroken) {
-				emitTrackSideParticles(level, va.spec().tracksLeft(), interp, curr.leftWheelOffsets(), curr.leftSlip(), speedMps);
+			if (!leftBroken && tracksLeft != null) {
+				emitTrackSideParticles(level, tracksLeft, interp, curr.leftWheelOffsets(), curr.leftSlip(), speedMps);
 			}
-			if (!rightBroken) {
-				emitTrackSideParticles(level, va.spec().tracksRight(), interp, curr.rightWheelOffsets(), curr.rightSlip(), speedMps);
+			if (!rightBroken && tracksRight != null) {
+				emitTrackSideParticles(level, tracksRight, interp, curr.rightWheelOffsets(), curr.rightSlip(), speedMps);
 			}
 
 			// Free-oriented diagonal track tread ribbons + off-road lower-tank dirt accumulation.
-			GroundSample leftGround = leftBroken ? null : stampTrackSide(level, entity.vehicleId(), false, va.spec().tracksLeft(), interp, curr.leftWheelOffsets());
-			GroundSample rightGround = rightBroken ? null : stampTrackSide(level, entity.vehicleId(), true, va.spec().tracksRight(), interp, curr.rightWheelOffsets());
+			GroundSample leftGround = (leftBroken || tracksLeft == null)
+				? null : stampTrackSide(level, entity.vehicleId(), false, tracksLeft, interp, curr.leftWheelOffsets());
+			GroundSample rightGround = (rightBroken || tracksRight == null)
+				? null : stampTrackSide(level, entity.vehicleId(), true, tracksRight, interp, curr.rightWheelOffsets());
 			accumulateVehicleDirt(entity, leftGround, rightGround, speedMps, curr.leftSlip(), curr.rightSlip());
 
 			boolean engineDisabled = (curr.flags() & Sector0Flags.FLAG_ENGINE_DISABLED) != 0
@@ -922,7 +930,7 @@ public final class Sector0ParticleEmitter {
 				boreSmokeRemainingByVehicle.put(entity.vehicleId(), nextRem);
 				if ((tickCounter & 1L) == 0L) {
 					for (WeaponDef w : va.spec().weapons()) {
-						if (w.role() == WeaponRole.MAIN_CANNON) {
+						if (w.role().hasBarrelRecoil()) {
 							double[] muzzle = interp.toWorldPoint(w.parentBone(), w.muzzlePos(), 1.9f);
 							float fade = Math.clamp(nextRem / 2.5f, 0.15f, 1.0f);
 							muzzleBlastPool.spawnBillboard(

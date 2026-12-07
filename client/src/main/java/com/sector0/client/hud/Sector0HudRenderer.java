@@ -400,7 +400,7 @@ public final class Sector0HudRenderer {
 			VehicleSpec spec = va.spec();
 			seatDef = spec.findSeat(seat.seatId()).orElse(null);
 			boolean isRcws = seatDef != null && seatDef.role() == SeatRole.RCWS_MG;
-			activeWeapon = findWeaponByRole(spec, isRcws ? WeaponRole.RCWS_MG : WeaponRole.MAIN_CANNON);
+			activeWeapon = isRcws ? findWeaponByRole(spec, WeaponRole.RCWS_MG) : findPrimaryWeapon(spec);
 			activeOptic = seatDef != null && seatDef.opticId() != null
 				? spec.findOptic(seatDef.opticId()).orElse(null)
 				: null;
@@ -816,9 +816,9 @@ public final class Sector0HudRenderer {
 		}
 		return switch (style) {
 			case NATO_ABRAMS -> 0xDD28E05A;
-			case NATO_LEOPARD -> 0xDDE4EEF4;
-			case RU_SOSNA -> 0xDDFF5A38;
-			case RU_TSHSM -> 0xDDE8A030;
+			case NATO_LEOPARD, NATO_ARTILLERY -> 0xDDE4EEF4;
+			case RU_SOSNA, RU_ARTILLERY -> 0xDDFF5A38;
+			case RU_TSHSM, MLRS_QUADRANT -> 0xDDE8A030;
 		};
 	}
 
@@ -837,7 +837,7 @@ public final class Sector0HudRenderer {
 		float dragCoeff = shell != null ? shell.dragCoeff() : 0.00018f;
 
 		switch (style) {
-			case NATO_ABRAMS -> {
+			case NATO_ABRAMS, MLRS_QUADRANT -> {
 				// US M1A2 GPS: crisp horizontal stadia + mil ticks + clean center gap + dual-side range ladder.
 				drawShadowedHLine(gfx, cx - 78, cx - 8, cy, reticleColor);
 				drawShadowedHLine(gfx, cx + 8, cx + 78, cy, reticleColor);
@@ -847,7 +847,7 @@ public final class Sector0HudRenderer {
 				gfx.verticalLine(cx, cy - 12, cy - 5, reticleColor);
 				gfx.verticalLine(cx, cy + 5, ladderBottom, reticleColor);
 			}
-			case NATO_LEOPARD -> {
+			case NATO_LEOPARD, NATO_ARTILLERY -> {
 				// German EMES-15: bold outer stadia bars + sharp central triangle chevron ^ + left range ticks.
 				drawShadowedHLine(gfx, cx - 88, cx - 24, cy, reticleColor);
 				drawShadowedHLine(gfx, cx - 88, cx - 24, cy + 1, reticleColor);
@@ -858,7 +858,7 @@ public final class Sector0HudRenderer {
 				drawChevron(gfx, cx, cy, 4, reticleColor);
 				gfx.verticalLine(cx, cy + 7, ladderBottom, reticleColor);
 			}
-			case RU_SOSNA -> {
+			case RU_SOSNA, RU_ARTILLERY -> {
 				// Russian Sosna-U: digital bracketed chevron ^ + wide horizontal lead chevrons + stadiametric curve.
 				drawShadowedHLine(gfx, cx - 82, cx - 10, cy, reticleColor);
 				drawShadowedHLine(gfx, cx + 10, cx + 82, cy, reticleColor);
@@ -965,7 +965,7 @@ public final class Sector0HudRenderer {
 
 		int cx = screenW / 2;
 		int cy = screenH / 2;
-		boolean mainWeapon = weapon != null && weapon.role() == WeaponRole.MAIN_CANNON;
+		boolean mainWeapon = weapon != null && weapon.role().isPrimary();
 		boolean disabled = mainWeapon
 			&& (curr.flags() & (Sector0Flags.FLAG_BREECH_DISABLED | Sector0Flags.FLAG_TURRET_RING_DISABLED)) != 0;
 		boolean swapping = mainWeapon && curr.crewSwapTimerS().isPresent();
@@ -1702,12 +1702,14 @@ public final class Sector0HudRenderer {
 		gfx.text(font, verdict, vx, y0 + 2, withAlpha(verdictColor, alpha));
 
 		// Solve REAL target vehicle .geo.json rig at exact struck turret orientation!
+		int leftWheelSlots = spec.tracksLeft() != null ? spec.tracksLeft().roadwheelCenters().size() : 0;
+		int rightWheelSlots = spec.tracksRight() != null ? spec.tracksRight().roadwheelCenters().size() : 0;
 		RigPose targetPose = new RigPose(
 			hit.targetTurretYawRad(),
 			hit.targetTurretPitchRad(),
 			0.0f, 0.0f,
-			new float[spec.tracksLeft().roadwheelCenters().size()],
-			new float[spec.tracksRight().roadwheelCenters().size()],
+			new float[leftWheelSlots],
+			new float[rightWheelSlots],
 			0.0f, 0.0f,
 			false
 		);
@@ -1748,8 +1750,8 @@ public final class Sector0HudRenderer {
 		SceneData hitScene = new SceneData(
 			va,
 			hullBones,
-			new float[spec.tracksLeft().roadwheelCenters().size()],
-			new float[spec.tracksRight().roadwheelCenters().size()],
+			new float[leftWheelSlots],
+			new float[rightWheelSlots],
 			0.0f, 0.0f,
 			bounds,
 			internalBoxes,
@@ -1988,6 +1990,10 @@ public final class Sector0HudRenderer {
 			case HE -> "HE";
 			case APHE -> "AH";
 			case BULLET -> "MG";
+			case ROCKET -> "RK";
+			case GUIDED_ROCKET -> "GM";
+			case GUIDED_ARTILLERY -> "GD";
+			case SMOKE_SHELL -> "SM";
 		};
 	}
 
@@ -2309,6 +2315,15 @@ public final class Sector0HudRenderer {
 		float w2y = tipY + (float) Math.sin(baseAngle - spread) * wingLen;
 		drawThickLineGpu(gfx, tipX, tipY, w1x, w1y, 1.0f, color);
 		drawThickLineGpu(gfx, tipX, tipY, w2x, w2y, 1.0f, color);
+	}
+
+	private static WeaponDef findPrimaryWeapon(VehicleSpec spec) {
+		for (WeaponDef w : spec.weapons()) {
+			if (w.role().isPrimary()) {
+				return w;
+			}
+		}
+		return spec.weapons().isEmpty() ? null : spec.weapons().getFirst();
 	}
 
 	private static WeaponDef findWeaponByRole(VehicleSpec spec, WeaponRole role) {

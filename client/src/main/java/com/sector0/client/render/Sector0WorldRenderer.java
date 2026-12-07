@@ -316,12 +316,16 @@ public final class Sector0WorldRenderer {
 			Quaternionf chassisRot = interp.chassisRot();
 			Map<String, Matrix4f> hullBones = interp.hullBones();
 
-			List<TrackLinkPose> leftLinks = entity.isTrackDestroyed(false)
-				? TrackSplineSolver.solveBroken(va.spec().tracksLeft(), interp.leftOffsets())
-				: TrackSplineSolver.solve(va.spec().tracksLeft(), interp.leftOffsets(), interp.leftTrackDist());
-			List<TrackLinkPose> rightLinks = entity.isTrackDestroyed(true)
-				? TrackSplineSolver.solveBroken(va.spec().tracksRight(), interp.rightOffsets())
-				: TrackSplineSolver.solve(va.spec().tracksRight(), interp.rightOffsets(), interp.rightTrackDist());
+			List<TrackLinkPose> leftLinks = va.spec().tracksLeft() == null
+				? List.of()
+				: (entity.isTrackDestroyed(false)
+					? TrackSplineSolver.solveBroken(va.spec().tracksLeft(), interp.leftOffsets())
+					: TrackSplineSolver.solve(va.spec().tracksLeft(), interp.leftOffsets(), interp.leftTrackDist()));
+			List<TrackLinkPose> rightLinks = va.spec().tracksRight() == null
+				? List.of()
+				: (entity.isTrackDestroyed(true)
+					? TrackSplineSolver.solveBroken(va.spec().tracksRight(), interp.rightOffsets())
+					: TrackSplineSolver.solve(va.spec().tracksRight(), interp.rightOffsets(), interp.rightTrackDist()));
 			int vehicleLight = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleWorldLight(level, vx, vy + 1.0, vz);
 			int vehicleTint = entity.isKnockedOut()
 				? (flirActive ? FLIR_WRECK_TINT : CHARRED_WRECK_TINT)
@@ -811,14 +815,16 @@ public final class Sector0WorldRenderer {
 			case APFSDS -> new TracerPalette(0xFFFFFFFF, 0x94FFE890, 0xF8FFC446, 0x00FF7014);
 			case APHE -> new TracerPalette(0xFFFFF4D0, 0x8CFF9E32, 0xF8FF7828, 0x00D83008);
 			case HEAT -> new TracerPalette(0xFFFFF2CC, 0x88FF8820, 0xF8FF5C18, 0x00D82408);
-			case HE -> new TracerPalette(0xFFFFE8A8, 0x86FF7018, 0xF8FF4610, 0x00B81C06);
+			case HE, GUIDED_ARTILLERY -> new TracerPalette(0xFFFFE8A8, 0x86FF7018, 0xF8FF4610, 0x00B81C06);
+			case ROCKET, GUIDED_ROCKET -> new TracerPalette(0xFFFFF8D6, 0xAAFF9C30, 0xFCFF6A10, 0x00D83206);
+			case SMOKE_SHELL -> new TracerPalette(0xFFF2F6FA, 0x64DCE4EC, 0xC8B8C4CE, 0x00788490);
 			case BULLET -> new TracerPalette(0xFFFFFFFF, 0x58FFE89C, 0xEAFFC94A, 0x00FF7414);
 		};
 	}
 
 	private static WeaponDef findMainCannon(VehicleSpec spec) {
 		for (WeaponDef w : spec.weapons()) {
-			if (w.role() == WeaponRole.MAIN_CANNON) {
+			if (w.role().hasBarrelRecoil()) {
 				return w;
 			}
 		}

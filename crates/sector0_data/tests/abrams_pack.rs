@@ -19,8 +19,8 @@ fn parses_and_validates_abrams_geo_and_sector0_spec() {
     let spec = parse_vehicle_spec(ABRAMS_SECTOR0_JSON).unwrap();
     assert!(geo.bones.len() >= 50);
     assert!(geo.total_cubes() >= 475);
-    assert_eq!(spec.tracks_left.roadwheel_bones.len(), 7);
-    assert_eq!(spec.tracks_right.roadwheel_bones.len(), 7);
+    assert_eq!(spec.tracks_left.as_ref().unwrap().roadwheel_bones.len(), 7);
+    assert_eq!(spec.tracks_right.as_ref().unwrap().roadwheel_bones.len(), 7);
     assert!(validate_vehicle_against_geo(&spec, &geo).is_ok());
 }
 
@@ -116,10 +116,12 @@ fn abrams_spec_contains_blowout_crew_weapons_and_matching_bone_transforms() {
     // Verify M1C optics clearance, softer torsion-bar suspension, and track mobility modules.
     assert!((spec.mobility.suspension_stiffness - 290.0).abs() < 1e-6);
     assert!((spec.mobility.suspension_damping - 52.0).abs() < 1e-6);
-    assert!((spec.tracks_left.suspension_travel_up - 6.2).abs() < 1e-6);
-    assert!((spec.tracks_right.suspension_travel_up - 6.2).abs() < 1e-6);
-    assert!((spec.tracks_left.suspension_travel_down - 5.0).abs() < 1e-6);
-    assert!((spec.tracks_right.suspension_travel_down - 5.0).abs() < 1e-6);
+    let left = spec.tracks_left.as_ref().unwrap();
+    let right = spec.tracks_right.as_ref().unwrap();
+    assert!((left.suspension_travel_up - 6.2).abs() < 1e-6);
+    assert!((right.suspension_travel_up - 6.2).abs() < 1e-6);
+    assert!((left.suspension_travel_down - 5.0).abs() < 1e-6);
+    assert!((right.suspension_travel_down - 5.0).abs() < 1e-6);
 
     let gunner_optic = spec
         .optics

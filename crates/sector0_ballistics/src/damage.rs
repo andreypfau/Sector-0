@@ -92,7 +92,7 @@ impl VehicleDamageState {
         let mut bustle_ammo_count = 0_u16;
         let mut hull_ammo_count = 0_u16;
         for m in &spec.modules {
-            if m.kind == ModuleKind::AmmoRack {
+            if is_ammo_holding(m.kind) {
                 if m.blowout_panel {
                     bustle_ammo_count = bustle_ammo_count.saturating_add(m.ammo_capacity);
                 } else {
@@ -109,7 +109,7 @@ impl VehicleDamageState {
                 is_ready_rack: m.is_ready_rack,
                 blast_door_id: m.blast_door_id.clone(),
                 ammo_capacity: m.ammo_capacity,
-                current_ammo: if m.kind == ModuleKind::AmmoRack {
+                current_ammo: if is_ammo_holding(m.kind) {
                     m.ammo_capacity
                 } else {
                     0
@@ -243,7 +243,7 @@ impl VehicleDamageState {
             if m.kind.is_crew() {
                 m.hp = 0.0;
                 m.destroyed = true;
-            } else if m.kind == ModuleKind::AmmoRack {
+            } else if is_ammo_holding(m.kind) {
                 m.current_ammo = 0;
             }
         }
@@ -396,16 +396,16 @@ impl VehicleDamageState {
         let rack_idx = self
             .modules
             .iter()
-            .position(|m| m.kind == ModuleKind::AmmoRack && m.is_ready_rack && m.current_ammo > 0)
+            .position(|m| is_ammo_holding(m.kind) && m.is_ready_rack && m.current_ammo > 0)
             .or_else(|| {
-                self.modules.iter().position(|m| {
-                    m.kind == ModuleKind::AmmoRack && m.blowout_panel && m.current_ammo > 0
-                })
+                self.modules
+                    .iter()
+                    .position(|m| is_ammo_holding(m.kind) && m.blowout_panel && m.current_ammo > 0)
             })
             .or_else(|| {
                 self.modules
                     .iter()
-                    .position(|m| m.kind == ModuleKind::AmmoRack && m.current_ammo > 0)
+                    .position(|m| is_ammo_holding(m.kind) && m.current_ammo > 0)
             });
 
         if let Some(idx) = rack_idx
@@ -656,7 +656,12 @@ pub fn resolve_vehicle_hit(
                 0.0
             }
         }
-        ShellKind::Heat | ShellKind::He => 1.0,
+        ShellKind::Heat
+        | ShellKind::He
+        | ShellKind::Rocket
+        | ShellKind::GuidedRocket
+        | ShellKind::GuidedArtillery
+        | ShellKind::SmokeShell => 1.0,
     };
 
     let mut remaining_pen_0 = shell.pen_0deg_mm.max(0.0) * speed_scale;
@@ -895,9 +900,9 @@ pub fn resolve_vehicle_hit(
             break;
         }
 
-        // ERA interaction (small arms bullets do not detonate tank ERA tiles).
+        // ERA interaction (small arms bullets and smoke shells do not detonate tank ERA tiles).
         let era_active = plate.material == ArmorMaterial::Era
-            && shell.kind != ShellKind::Bullet
+            && !matches!(shell.kind, ShellKind::Bullet | ShellKind::SmokeShell)
             && damage.era_charges(&plate.id) > 0;
 
         let eff_angle = (hit.incidence_deg - shell.normalization_deg.max(0.0)).clamp(0.0, 89.9);
@@ -918,7 +923,7 @@ pub fn resolve_vehicle_hit(
                 // Heavy HE detonating on a thin non-standoff armor plate (<= 50 mm eff) or within
                 // direct unobstructed blast reach of an adjacent thin roof/deck plate (<= 48 mm)
                 // can overpressure interior crew without artificially inflating shell penetration.
-                if shell.kind == ShellKind::He
+                if is_he_warhead(shell.kind)
                     && shell.explosive_mass_kg >= 1.5
                     && overpressure_detonation.is_none()
                 {
@@ -960,7 +965,7 @@ pub fn resolve_vehicle_hit(
 
         if !matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced) {
             entered_interior = true;
-            if shell.kind == ShellKind::He
+            if is_he_warhead(shell.kind)
                 && shell.explosive_mass_kg >= 1.5
                 && overpressure_detonation.is_none()
             {
@@ -1545,7 +1550,7 @@ fn apply_module_damage(
     let blast_door_id = m.blast_door_id.clone();
 
     match kind {
-        ModuleKind::AmmoRack => {
+        ModuleKind::AmmoRack | ModuleKind::RocketPod => {
             let critical_core = is_core && shell.caliber_mm >= 20.0 && hp_ratio <= 0.15;
             if destroyed_now || critical_core {
                 if blowout_panel {
@@ -1576,7 +1581,7 @@ fn apply_module_damage(
                     || (is_core
                         && (hp_ratio <= 0.5
                             || shell.kind == ShellKind::Heat
-                            || shell.kind == ShellKind::He))
+                            || is_he_warhead(shell.kind)))
                     || next_unit_f32(rng) < 0.45;
                 if ignite {
                     damage.fuel_fire_active = true;
@@ -1589,7 +1594,7 @@ fn apply_module_damage(
                 && !damage.fuel_fire_active
                 && destroyed_now
                 && (shell.kind == ShellKind::Heat
-                    || shell.kind == ShellKind::He
+                    || is_he_warhead(shell.kind)
                     || next_unit_f32(rng) < 0.5) =>
         {
             damage.fuel_fire_active = true;
@@ -1684,7 +1689,12 @@ fn effective_plate_thickness(
                 plate.ke_mult.max(0.1)
             }
         }
-        ShellKind::Heat | ShellKind::He => {
+        ShellKind::Heat
+        | ShellKind::He
+        | ShellKind::Rocket
+        | ShellKind::GuidedRocket
+        | ShellKind::GuidedArtillery
+        | ShellKind::SmokeShell => {
             if plate.material == ArmorMaterial::Era && damage.era_charges(&plate.id) == 0 {
                 1.0
             } else {
@@ -1714,7 +1724,10 @@ fn ricochet_probability(shell: &ShellDef, incidence_deg: f32) -> f32 {
             shell.ricochet_start_deg.max(76.0),
             shell.ricochet_guaranteed_deg.max(84.0),
         ),
-        ShellKind::He => (
+        ShellKind::He
+        | ShellKind::Rocket
+        | ShellKind::GuidedRocket
+        | ShellKind::GuidedArtillery => (
             shell.ricochet_start_deg.max(78.0),
             shell.ricochet_guaranteed_deg.max(85.0),
         ),
@@ -1730,7 +1743,12 @@ fn ricochet_probability(shell: &ShellDef, incidence_deg: f32) -> f32 {
     let u = ((incidence_deg - start_deg) / span).clamp(0.0, 1.0);
     match shell.kind {
         ShellKind::Apfsds => u * u,
-        ShellKind::Heat | ShellKind::He => u.powf(1.3),
+        ShellKind::Heat
+        | ShellKind::He
+        | ShellKind::Rocket
+        | ShellKind::GuidedRocket
+        | ShellKind::GuidedArtillery
+        | ShellKind::SmokeShell => u.powf(1.3),
         ShellKind::Aphe | ShellKind::Bullet => u.powf(0.85),
     }
 }
@@ -1751,6 +1769,17 @@ fn spall_damage_for_shell(shell: &ShellDef) -> f32 {
     } else {
         (18.0 + shell.caliber_mm * 0.18 + shell.explosive_mass_kg.max(0.0) * 8.0) * 0.65
     }
+}
+
+fn is_ammo_holding(kind: ModuleKind) -> bool {
+    matches!(kind, ModuleKind::AmmoRack | ModuleKind::RocketPod)
+}
+
+fn is_he_warhead(kind: ShellKind) -> bool {
+    matches!(
+        kind,
+        ShellKind::He | ShellKind::Rocket | ShellKind::GuidedRocket | ShellKind::GuidedArtillery
+    )
 }
 
 fn is_track_module(id: &str) -> bool {
@@ -1909,7 +1938,7 @@ fn find_adjacent_thin_overpressure_plate(
     hit_normal: Vec3,
     shell: &ShellDef,
 ) -> Option<usize> {
-    if shell.kind != ShellKind::He || shell.explosive_mass_kg < 2.0 {
+    if !is_he_warhead(shell.kind) || shell.explosive_mass_kg < 2.0 {
         return None;
     }
     let reach_m = (0.45 + shell.explosive_mass_kg * 0.10).clamp(0.55, 0.85);
@@ -1980,7 +2009,9 @@ fn apply_he_exterior_module_splash(
     rng: &mut u64,
     touched_modules: &mut BTreeSet<usize>,
 ) {
-    if !matches!(shell.kind, ShellKind::He | ShellKind::Heat) || shell.explosive_mass_kg < 1.0 {
+    if !(shell.kind == ShellKind::Heat || is_he_warhead(shell.kind))
+        || shell.explosive_mass_kg < 1.0
+    {
         return;
     }
     let blast_r = (0.75 + shell.explosive_mass_kg * 0.30).clamp(0.9, 1.85);

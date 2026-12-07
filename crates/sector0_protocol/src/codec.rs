@@ -73,6 +73,69 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
         }
         ClientMessage::SmokeDeploy => w.write_u8(0x04),
         ClientMessage::FireExtinguisher => w.write_u8(0x05),
+        ClientMessage::DeployToggle(m) => {
+            w.write_u8(0x06);
+            w.write_u32(m.vehicle_id);
+            w.write_bool(m.deploy);
+        }
+        ClientMessage::IndirectAimRequest(m) => {
+            w.write_u8(0x07);
+            w.write_u32(m.vehicle_id);
+            w.write_u8(validate_tag_max("mode", m.mode, 4)?);
+            w.write_u8(validate_tag_max("arc", m.arc, 1)?);
+            w.write_u8(validate_charge_index(m.charge_index)?);
+            let mrsi_len = usize::from(m.mrsi_rounds);
+            if mrsi_len > MAX_MRSI_ROUNDS {
+                return Err(ProtocolError::LimitExceeded {
+                    field: "mrsi_rounds",
+                    len: mrsi_len,
+                    max: MAX_MRSI_ROUNDS,
+                });
+            }
+            w.write_u8(m.mrsi_rounds);
+            w.write_u8(m.salvo_count);
+            w.write_f32(
+                "zone_radius_m",
+                validate_non_negative("zone_radius_m", m.zone_radius_m)?,
+            )?;
+            w.write_vec3_f64("target_a", m.target_a)?;
+            w.write_opt(m.target_b, |w, pt| w.write_vec3_f64("target_b", pt))?;
+            w.write_slice_u8(
+                "extra_targets",
+                &m.extra_targets,
+                MAX_EXTRA_TARGETS,
+                |w, &pt| w.write_vec3_f64("extra_target", pt),
+            )?;
+        }
+        ClientMessage::IndirectFireOrder(m) => {
+            w.write_u8(0x08);
+            w.write_u32(m.vehicle_id);
+            w.write_u8(validate_tag_max("action", m.action, 2)?);
+        }
+        ClientMessage::ManualQuadrantInput(m) => {
+            w.write_u8(0x09);
+            w.write_u32(m.vehicle_id);
+            w.write_u8(validate_charge_index(m.charge_index)?);
+            w.write_u8(validate_tag_max("arc", m.arc, 1)?);
+            w.write_u8(m.salvo_count);
+            w.write_f32("azimuth_delta_rad", m.azimuth_delta_rad)?;
+            w.write_f32("elevation_delta_rad", m.elevation_delta_rad)?;
+        }
+        ClientMessage::SpotTargetRequest(m) => {
+            w.write_u8(0x0A);
+            w.write_vec3_f64("eye_pos", m.eye_pos)?;
+            w.write_vec3_f32("look_dir", m.look_dir)?;
+            w.write_u8(m.flags);
+        }
+        ClientMessage::MapTilesRequest(m) => {
+            w.write_u8(0x0B);
+            w.write_slice_u8("tiles", &m.tiles, MAX_MAP_TILE_REQUESTS, |w, entry| {
+                w.write_i32(entry.tile_x);
+                w.write_i32(entry.tile_z);
+                w.write_u32(entry.known_revision);
+                Ok(())
+            })?;
+        }
     }
     w.finish()
 }
@@ -121,6 +184,71 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
         }),
         0x04 => ClientMessage::SmokeDeploy,
         0x05 => ClientMessage::FireExtinguisher,
+        0x06 => ClientMessage::DeployToggle(DeployToggleMsg {
+            vehicle_id: r.read_u32()?,
+            deploy: r.read_bool("deploy")?,
+        }),
+        0x07 => {
+            let vehicle_id = r.read_u32()?;
+            let mode = validate_tag_max("mode", r.read_u8()?, 4)?;
+            let arc = validate_tag_max("arc", r.read_u8()?, 1)?;
+            let charge_index = validate_charge_index(r.read_u8()?)?;
+            let mrsi_rounds = r.read_u8()?;
+            let mrsi_len = usize::from(mrsi_rounds);
+            if mrsi_len > MAX_MRSI_ROUNDS {
+                return Err(ProtocolError::LimitExceeded {
+                    field: "mrsi_rounds",
+                    len: mrsi_len,
+                    max: MAX_MRSI_ROUNDS,
+                });
+            }
+            let salvo_count = r.read_u8()?;
+            let zone_radius_m =
+                validate_non_negative("zone_radius_m", r.read_f32("zone_radius_m")?)?;
+            let target_a = r.read_vec3_f64("target_a")?;
+            let target_b = r.read_opt("target_b", |r| r.read_vec3_f64("target_b"))?;
+            let extra_targets = r.read_vec_u8("extra_targets", MAX_EXTRA_TARGETS, |r| {
+                r.read_vec3_f64("extra_target")
+            })?;
+            ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+                vehicle_id,
+                mode,
+                arc,
+                charge_index,
+                mrsi_rounds,
+                salvo_count,
+                zone_radius_m,
+                target_a,
+                target_b,
+                extra_targets,
+            })
+        }
+        0x08 => ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+            vehicle_id: r.read_u32()?,
+            action: validate_tag_max("action", r.read_u8()?, 2)?,
+        }),
+        0x09 => ClientMessage::ManualQuadrantInput(ManualQuadrantInputMsg {
+            vehicle_id: r.read_u32()?,
+            charge_index: validate_charge_index(r.read_u8()?)?,
+            arc: validate_tag_max("arc", r.read_u8()?, 1)?,
+            salvo_count: r.read_u8()?,
+            azimuth_delta_rad: r.read_f32("azimuth_delta_rad")?,
+            elevation_delta_rad: r.read_f32("elevation_delta_rad")?,
+        }),
+        0x0A => ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
+            eye_pos: r.read_vec3_f64("eye_pos")?,
+            look_dir: r.read_vec3_f32("look_dir")?,
+            flags: r.read_u8()?,
+        }),
+        0x0B => ClientMessage::MapTilesRequest(MapTilesRequestMsg {
+            tiles: r.read_vec_u8("tiles", MAX_MAP_TILE_REQUESTS, |r| {
+                Ok(MapTileRequestEntry {
+                    tile_x: r.read_i32()?,
+                    tile_z: r.read_i32()?,
+                    known_revision: r.read_u32()?,
+                })
+            })?,
+        }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
     r.finish()?;
@@ -144,6 +272,7 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_f32("turret_pitch_rad", m.turret_pitch_rad)?;
             w.write_f32("rcws_yaw_rad", m.rcws_yaw_rad)?;
             w.write_f32("rcws_pitch_rad", m.rcws_pitch_rad)?;
+            w.write_u8(m.team_id);
         }
         ServerMessage::VehicleDespawn(id) => {
             w.write_u8(0x02);
@@ -161,6 +290,28 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_vec3_f64("origin", m.origin)?;
             w.write_vec3_f32("velocity", m.velocity)?;
             w.write_f32("caliber_mm", m.caliber_mm)?;
+            w.write_f32(
+                "drag_coeff",
+                validate_non_negative("drag_coeff", m.drag_coeff)?,
+            )?;
+            w.write_f32(
+                "motor_burn_s",
+                validate_non_negative("motor_burn_s", m.motor_burn_s)?,
+            )?;
+            w.write_f32(
+                "motor_accel_mps2",
+                validate_non_negative("motor_accel_mps2", m.motor_accel_mps2)?,
+            )?;
+            w.write_u8(validate_tag_max("guidance_mode", m.guidance_mode, 2)?);
+            w.write_str_max(
+                "projectile_model_id",
+                &m.projectile_model_id,
+                MAX_ORDNANCE_ID_LEN,
+            )?;
+            w.write_f32(
+                "render_scale",
+                validate_positive("render_scale", m.render_scale)?,
+            )?;
         }
         ServerMessage::ProjectileImpact(m) => {
             w.write_u8(0x05);
@@ -276,6 +427,55 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_vec3_f64("pos", m.pos)?;
             w.write_f32("intensity", m.intensity)?;
         }
+        ServerMessage::IndirectSolution(m) => {
+            w.write_u8(0x11);
+            encode_indirect_solution(&mut w, m)?;
+        }
+        ServerMessage::TacticalMapSnapshot(m) => {
+            w.write_u8(0x12);
+            encode_tactical_map_snapshot(&mut w, m)?;
+        }
+        ServerMessage::ProjectileUpdateBatch(m) => {
+            w.write_u8(0x13);
+            w.write_slice_u8("updates", &m.updates, MAX_GUIDED_UPDATES, |w, entry| {
+                w.write_u32(entry.projectile_id);
+                w.write_vec3_f64("pos", entry.pos)?;
+                w.write_vec3_f32("vel", entry.vel)?;
+                w.write_u8(validate_tag_max("flight_phase", entry.flight_phase, 2)?);
+                Ok(())
+            })?;
+        }
+        ServerMessage::BackblastEvent(m) => {
+            w.write_u8(0x14);
+            w.write_u32(m.vehicle_id);
+            w.write_vec3_f64("origin", m.origin)?;
+            w.write_vec3_f32("dir", m.dir)?;
+            w.write_f32("length_m", m.length_m)?;
+            w.write_f32("half_angle_deg", m.half_angle_deg)?;
+            w.write_f32("intensity", m.intensity)?;
+        }
+        ServerMessage::SpotFeedback(m) => {
+            w.write_u8(0x15);
+            w.write_bool(m.hit);
+            w.write_f32(
+                "cooldown_s",
+                validate_non_negative("cooldown_s", m.cooldown_s)?,
+            )?;
+            w.write_opt(m.target_id, |w, id| {
+                w.write_u32(id);
+                Ok(())
+            })?;
+            w.write_opt(m.target_pos, |w, pos| w.write_vec3_f64("target_pos", pos))?;
+        }
+        ServerMessage::MapTileChunk(m) => {
+            w.write_u8(0x16);
+            w.write_i32(m.tile_x);
+            w.write_i32(m.tile_z);
+            w.write_u32(m.revision);
+            w.write_u8(m.step_blocks);
+            w.write_u8(m.side_cells);
+            w.write_bytes("zlib_payload", &m.zlib_payload, MAX_MAP_TILE_BYTES)?;
+        }
     }
     w.finish()
 }
@@ -303,6 +503,7 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             turret_pitch_rad: r.read_f32("turret_pitch_rad")?,
             rcws_yaw_rad: r.read_f32("rcws_yaw_rad")?,
             rcws_pitch_rad: r.read_f32("rcws_pitch_rad")?,
+            team_id: r.read_u8()?,
         }),
         0x02 => ServerMessage::VehicleDespawn(r.read_u32()?),
         0x03 => ServerMessage::VehicleState(decode_vehicle_state(&mut r)?),
@@ -313,6 +514,15 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             origin: r.read_vec3_f64("origin")?,
             velocity: r.read_vec3_f32("velocity")?,
             caliber_mm: r.read_f32("caliber_mm")?,
+            drag_coeff: validate_non_negative("drag_coeff", r.read_f32("drag_coeff")?)?,
+            motor_burn_s: validate_non_negative("motor_burn_s", r.read_f32("motor_burn_s")?)?,
+            motor_accel_mps2: validate_non_negative(
+                "motor_accel_mps2",
+                r.read_f32("motor_accel_mps2")?,
+            )?,
+            guidance_mode: validate_tag_max("guidance_mode", r.read_u8()?, 2)?,
+            projectile_model_id: r.read_str_max("projectile_model_id", MAX_ORDNANCE_ID_LEN)?,
+            render_scale: validate_positive("render_scale", r.read_f32("render_scale")?)?,
         }),
         0x05 => ServerMessage::ProjectileImpact(ProjectileImpactMsg {
             projectile_id: r.read_u32()?,
@@ -403,6 +613,40 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
                 intensity,
             })
         }
+        0x11 => ServerMessage::IndirectSolution(decode_indirect_solution(&mut r)?),
+        0x12 => ServerMessage::TacticalMapSnapshot(decode_tactical_map_snapshot(&mut r)?),
+        0x13 => ServerMessage::ProjectileUpdateBatch(ProjectileUpdateBatchMsg {
+            updates: r.read_vec_u8("updates", MAX_GUIDED_UPDATES, |r| {
+                Ok(ProjectileUpdateEntry {
+                    projectile_id: r.read_u32()?,
+                    pos: r.read_vec3_f64("pos")?,
+                    vel: r.read_vec3_f32("vel")?,
+                    flight_phase: validate_tag_max("flight_phase", r.read_u8()?, 2)?,
+                })
+            })?,
+        }),
+        0x14 => ServerMessage::BackblastEvent(BackblastEventMsg {
+            vehicle_id: r.read_u32()?,
+            origin: r.read_vec3_f64("origin")?,
+            dir: r.read_vec3_f32("dir")?,
+            length_m: r.read_f32("length_m")?,
+            half_angle_deg: r.read_f32("half_angle_deg")?,
+            intensity: r.read_f32("intensity")?,
+        }),
+        0x15 => ServerMessage::SpotFeedback(SpotFeedbackMsg {
+            hit: r.read_bool("hit")?,
+            cooldown_s: validate_non_negative("cooldown_s", r.read_f32("cooldown_s")?)?,
+            target_id: r.read_opt("target_id", |r| r.read_u32())?,
+            target_pos: r.read_opt("target_pos", |r| r.read_vec3_f64("target_pos"))?,
+        }),
+        0x16 => ServerMessage::MapTileChunk(MapTileChunkMsg {
+            tile_x: r.read_i32()?,
+            tile_z: r.read_i32()?,
+            revision: r.read_u32()?,
+            step_blocks: r.read_u8()?,
+            side_cells: r.read_u8()?,
+            zlib_payload: r.read_bytes("zlib_payload", MAX_MAP_TILE_BYTES)?,
+        }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
     r.finish()?;
@@ -498,6 +742,18 @@ fn encode_vehicle_state(w: &mut Writer, m: &VehicleStateMsg) -> Result<(), Proto
     w.write_f32("repair_progress", m.repair_progress)?;
     w.write_opt(m.lrf_zero_m, |w, v| w.write_f32("lrf_zero_m", v))?;
     w.write_u64(m.destroyed_deco_mask);
+    w.write_u16(m.ext_flags);
+    w.write_f32(
+        "deploy_progress",
+        validate_unit_progress("deploy_progress", m.deploy_progress)?,
+    )?;
+    w.write_f32("steer_angle_rad", m.steer_angle_rad)?;
+    w.write_f32(
+        "pod_reload_progress",
+        validate_unit_progress("pod_reload_progress", m.pod_reload_progress)?,
+    )?;
+    w.write_u8(m.active_charge_index);
+    w.write_u8(m.remaining_salvo_rounds);
     Ok(())
 }
 
@@ -557,6 +813,15 @@ fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleStateMsg, ProtocolE
         repair_progress: r.read_f32("repair_progress")?,
         lrf_zero_m: r.read_opt("lrf_zero_m", |r| r.read_f32("lrf_zero_m"))?,
         destroyed_deco_mask: r.read_u64()?,
+        ext_flags: r.read_u16()?,
+        deploy_progress: validate_unit_progress("deploy_progress", r.read_f32("deploy_progress")?)?,
+        steer_angle_rad: r.read_f32("steer_angle_rad")?,
+        pod_reload_progress: validate_unit_progress(
+            "pod_reload_progress",
+            r.read_f32("pod_reload_progress")?,
+        )?,
+        active_charge_index: r.read_u8()?,
+        remaining_salvo_rounds: r.read_u8()?,
     })
 }
 
@@ -667,18 +932,157 @@ fn decode_zone(r: &mut Reader<'_>) -> Result<ZoneHealthEntry, ProtocolError> {
     })
 }
 
-fn validate_unit_progress(v: f32) -> Result<f32, ProtocolError> {
+fn validate_unit_progress(field: &'static str, v: f32) -> Result<f32, ProtocolError> {
     if !v.is_finite() {
-        return Err(ProtocolError::NonFiniteFloat {
-            field: "anim_progress",
-        });
+        return Err(ProtocolError::NonFiniteFloat { field });
     }
     if !(0.0..=1.0).contains(&v) {
-        return Err(ProtocolError::OutOfRange {
-            field: "anim_progress",
-        });
+        return Err(ProtocolError::OutOfRange { field });
     }
     Ok(v)
+}
+
+fn validate_non_negative(field: &'static str, v: f32) -> Result<f32, ProtocolError> {
+    if !v.is_finite() {
+        return Err(ProtocolError::NonFiniteFloat { field });
+    }
+    if v < 0.0 {
+        return Err(ProtocolError::OutOfRange { field });
+    }
+    Ok(v)
+}
+
+fn validate_positive(field: &'static str, v: f32) -> Result<f32, ProtocolError> {
+    if !v.is_finite() {
+        return Err(ProtocolError::NonFiniteFloat { field });
+    }
+    if v <= 0.0 {
+        return Err(ProtocolError::OutOfRange { field });
+    }
+    Ok(v)
+}
+
+fn validate_tag_max(field: &'static str, value: u8, max: u8) -> Result<u8, ProtocolError> {
+    if value > max {
+        return Err(ProtocolError::InvalidTag { field, value });
+    }
+    Ok(value)
+}
+
+fn validate_charge_index(value: u8) -> Result<u8, ProtocolError> {
+    if value <= 7 || value == 0xFF {
+        Ok(value)
+    } else {
+        Err(ProtocolError::InvalidTag {
+            field: "charge_index",
+            value,
+        })
+    }
+}
+
+fn encode_indirect_solution(w: &mut Writer, m: &IndirectSolutionMsg) -> Result<(), ProtocolError> {
+    w.write_u32(m.vehicle_id);
+    w.write_bool(m.feasible);
+    w.write_u8(validate_tag_max("reject_reason", m.reject_reason, 7)?);
+    w.write_u8(m.resolved_charge);
+    w.write_f32("target_yaw_rad", m.target_yaw_rad)?;
+    w.write_f32("target_pitch_rad", m.target_pitch_rad)?;
+    w.write_f32("flight_time_s", m.flight_time_s)?;
+    w.write_f32("apex_y", m.apex_y)?;
+    w.write_f32("disp_long_m", m.disp_long_m)?;
+    w.write_f32("disp_lat_m", m.disp_lat_m)?;
+    w.write_f32("aim_bloom", m.aim_bloom)?;
+    w.write_opt(m.obstacle_hit, |w, pt| w.write_vec3_f64("obstacle_hit", pt))?;
+    w.write_slice_u8(
+        "mrsi_schedule",
+        &m.mrsi_schedule,
+        MAX_MRSI_ROUNDS,
+        |w, entry| {
+            w.write_u8(entry.charge_idx);
+            w.write_f32("pitch_rad", entry.pitch_rad)?;
+            w.write_f32("fire_delay_s", entry.fire_delay_s)?;
+            w.write_f32("flight_time_s", entry.flight_time_s)?;
+            Ok(())
+        },
+    )?;
+    w.write_f32("salvo_first_impact_s", m.salvo_first_impact_s)?;
+    w.write_f32("salvo_last_impact_s", m.salvo_last_impact_s)?;
+    Ok(())
+}
+
+fn decode_indirect_solution(r: &mut Reader<'_>) -> Result<IndirectSolutionMsg, ProtocolError> {
+    Ok(IndirectSolutionMsg {
+        vehicle_id: r.read_u32()?,
+        feasible: r.read_bool("feasible")?,
+        reject_reason: validate_tag_max("reject_reason", r.read_u8()?, 7)?,
+        resolved_charge: r.read_u8()?,
+        target_yaw_rad: r.read_f32("target_yaw_rad")?,
+        target_pitch_rad: r.read_f32("target_pitch_rad")?,
+        flight_time_s: r.read_f32("flight_time_s")?,
+        apex_y: r.read_f32("apex_y")?,
+        disp_long_m: r.read_f32("disp_long_m")?,
+        disp_lat_m: r.read_f32("disp_lat_m")?,
+        aim_bloom: r.read_f32("aim_bloom")?,
+        obstacle_hit: r.read_opt("obstacle_hit", |r| r.read_vec3_f64("obstacle_hit"))?,
+        mrsi_schedule: r.read_vec_u8("mrsi_schedule", MAX_MRSI_ROUNDS, |r| {
+            Ok(MrsiRoundPlan {
+                charge_idx: r.read_u8()?,
+                pitch_rad: r.read_f32("pitch_rad")?,
+                fire_delay_s: r.read_f32("fire_delay_s")?,
+                flight_time_s: r.read_f32("flight_time_s")?,
+            })
+        })?,
+        salvo_first_impact_s: r.read_f32("salvo_first_impact_s")?,
+        salvo_last_impact_s: r.read_f32("salvo_last_impact_s")?,
+    })
+}
+
+fn encode_tactical_map_snapshot(
+    w: &mut Writer,
+    m: &TacticalMapSnapshotMsg,
+) -> Result<(), ProtocolError> {
+    w.write_u32(m.server_tick);
+    w.write_slice_u8("blips", &m.blips, MAX_MAP_BLIPS, |w, b| {
+        w.write_u32(b.id);
+        w.write_u8(b.team);
+        w.write_u8(b.unit_kind);
+        w.write_vec3_f64("pos", b.pos)?;
+        w.write_f32("yaw_rad", b.yaw_rad)?;
+        w.write_f32("remaining_s", b.remaining_s)?;
+        Ok(())
+    })?;
+    w.write_slice_u8("laser_spots", &m.laser_spots, MAX_LASER_SPOTS, |w, s| {
+        w.write_u32(s.spotter_id);
+        w.write_vec3_f64("pos", s.pos)?;
+        w.write_f32("remaining_s", s.remaining_s)?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn decode_tactical_map_snapshot(
+    r: &mut Reader<'_>,
+) -> Result<TacticalMapSnapshotMsg, ProtocolError> {
+    Ok(TacticalMapSnapshotMsg {
+        server_tick: r.read_u32()?,
+        blips: r.read_vec_u8("blips", MAX_MAP_BLIPS, |r| {
+            Ok(MapBlip {
+                id: r.read_u32()?,
+                team: r.read_u8()?,
+                unit_kind: r.read_u8()?,
+                pos: r.read_vec3_f64("pos")?,
+                yaw_rad: r.read_f32("yaw_rad")?,
+                remaining_s: r.read_f32("remaining_s")?,
+            })
+        })?,
+        laser_spots: r.read_vec_u8("laser_spots", MAX_LASER_SPOTS, |r| {
+            Ok(LaserSpotBlip {
+                spotter_id: r.read_u32()?,
+                pos: r.read_vec3_f64("pos")?,
+                remaining_s: r.read_f32("remaining_s")?,
+            })
+        })?,
+    })
 }
 
 fn encode_ragdoll_npc_batch(w: &mut Writer, m: &RagdollNpcBatchMsg) -> Result<(), ProtocolError> {
@@ -703,7 +1107,7 @@ fn encode_ragdoll_npc_batch(w: &mut Writer, m: &RagdollNpcBatchMsg) -> Result<()
         w.write_f32("yaw_rad", entry.yaw_rad)?;
         w.write_u8(entry.posture as u8);
         w.write_f32("lean_dir_rad", entry.lean_dir_rad)?;
-        let anim_progress = validate_unit_progress(entry.anim_progress)?;
+        let anim_progress = validate_unit_progress("anim_progress", entry.anim_progress)?;
         w.write_f32("anim_progress", anim_progress)?;
         w.write_u8(entry.destroyed_zones_mask);
         w.write_vec3_f32("impulse", entry.impulse)?;
@@ -729,7 +1133,7 @@ fn decode_ragdoll_npc_batch(r: &mut Reader<'_>) -> Result<RagdollNpcBatchMsg, Pr
         let yaw_rad = r.read_f32("yaw_rad")?;
         let posture = NpcPosture::try_from(r.read_u8()?)?;
         let lean_dir_rad = r.read_f32("lean_dir_rad")?;
-        let anim_progress = validate_unit_progress(r.read_f32("anim_progress")?)?;
+        let anim_progress = validate_unit_progress("anim_progress", r.read_f32("anim_progress")?)?;
         let destroyed_zones_mask = r.read_u8()?;
         let impulse = r.read_vec3_f32("impulse")?;
         let event_seq = r.read_u16()?;
@@ -835,21 +1239,40 @@ impl Writer {
     }
 
     fn write_str(&mut self, field: &'static str, s: &str) -> Result<(), ProtocolError> {
+        self.write_str_max(field, s, MAX_STR_LEN)
+    }
+
+    fn write_str_max(
+        &mut self,
+        field: &'static str,
+        s: &str,
+        max: usize,
+    ) -> Result<(), ProtocolError> {
         let len = s.len();
-        if len > MAX_STR_LEN {
-            return Err(ProtocolError::LimitExceeded {
-                field,
-                len,
-                max: MAX_STR_LEN,
-            });
+        if len > max {
+            return Err(ProtocolError::LimitExceeded { field, len, max });
         }
-        let len_u16 = u16::try_from(len).map_err(|_| ProtocolError::LimitExceeded {
-            field,
-            len,
-            max: MAX_STR_LEN,
-        })?;
+        let len_u16 =
+            u16::try_from(len).map_err(|_| ProtocolError::LimitExceeded { field, len, max })?;
         self.write_u16(len_u16);
         self.buf.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+
+    fn write_bytes(
+        &mut self,
+        field: &'static str,
+        bytes: &[u8],
+        max: usize,
+    ) -> Result<(), ProtocolError> {
+        let len = bytes.len();
+        if len > max {
+            return Err(ProtocolError::LimitExceeded { field, len, max });
+        }
+        let len_u16 =
+            u16::try_from(len).map_err(|_| ProtocolError::LimitExceeded { field, len, max })?;
+        self.write_u16(len_u16);
+        self.buf.extend_from_slice(bytes);
         Ok(())
     }
 
@@ -884,6 +1307,26 @@ impl Writer {
         let len_u16 =
             u16::try_from(len).map_err(|_| ProtocolError::LimitExceeded { field, len, max })?;
         self.write_u16(len_u16);
+        for item in items {
+            f(self, item)?;
+        }
+        Ok(())
+    }
+
+    fn write_slice_u8<T>(
+        &mut self,
+        field: &'static str,
+        items: &[T],
+        max: usize,
+        mut f: impl FnMut(&mut Self, &T) -> Result<(), ProtocolError>,
+    ) -> Result<(), ProtocolError> {
+        let len = items.len();
+        if len > max {
+            return Err(ProtocolError::LimitExceeded { field, len, max });
+        }
+        let len_u8 =
+            u8::try_from(len).map_err(|_| ProtocolError::LimitExceeded { field, len, max })?;
+        self.write_u8(len_u8);
         for item in items {
             f(self, item)?;
         }
@@ -999,17 +1442,25 @@ impl<'a> Reader<'a> {
     }
 
     fn read_str(&mut self, field: &'static str) -> Result<String, ProtocolError> {
+        self.read_str_max(field, MAX_STR_LEN)
+    }
+
+    fn read_str_max(&mut self, field: &'static str, max: usize) -> Result<String, ProtocolError> {
         let len = usize::from(self.read_u16()?);
-        if len > MAX_STR_LEN {
-            return Err(ProtocolError::LimitExceeded {
-                field,
-                len,
-                max: MAX_STR_LEN,
-            });
+        if len > max {
+            return Err(ProtocolError::LimitExceeded { field, len, max });
         }
         let raw = self.read_slice(len)?;
         let s = std::str::from_utf8(raw).map_err(|_| ProtocolError::InvalidUtf8 { field })?;
         Ok(s.to_owned())
+    }
+
+    fn read_bytes(&mut self, field: &'static str, max: usize) -> Result<Vec<u8>, ProtocolError> {
+        let len = usize::from(self.read_u16()?);
+        if len > max {
+            return Err(ProtocolError::LimitExceeded { field, len, max });
+        }
+        Ok(self.read_slice(len)?.to_vec())
     }
 
     fn read_opt<T>(
@@ -1031,6 +1482,24 @@ impl<'a> Reader<'a> {
         mut f: impl FnMut(&mut Self) -> Result<T, ProtocolError>,
     ) -> Result<Vec<T>, ProtocolError> {
         let len = usize::from(self.read_u16()?);
+        if len > max {
+            return Err(ProtocolError::LimitExceeded { field, len, max });
+        }
+        // Cap preallocation to remaining bytes so malformed short frames cannot preallocate.
+        let mut out = Vec::with_capacity(len.min(self.buf.len()));
+        for _ in 0..len {
+            out.push(f(self)?);
+        }
+        Ok(out)
+    }
+
+    fn read_vec_u8<T>(
+        &mut self,
+        field: &'static str,
+        max: usize,
+        mut f: impl FnMut(&mut Self) -> Result<T, ProtocolError>,
+    ) -> Result<Vec<T>, ProtocolError> {
+        let len = usize::from(self.read_u8()?);
         if len > max {
             return Err(ProtocolError::LimitExceeded { field, len, max });
         }

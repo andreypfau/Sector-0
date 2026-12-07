@@ -923,6 +923,9 @@ public final class XRayProjection {
 	}
 
 	private static void appendTrackSidePoints(TrackSideDef side, Map<String, Matrix4f> bones, List<Vector3f> out) {
+		if (side == null) {
+			return;
+		}
 		Matrix4f bone = bones.get(side.rootBone());
 		if (bone == null) {
 			bone = bones.get("hull_body");
@@ -1027,7 +1030,7 @@ public final class XRayProjection {
 
 	static Vector3f[] buildBarrelEndpoints(VehicleSpec spec, GeoModel geo, Map<String, Matrix4f> bones) {
 		for (WeaponDef w : spec.weapons()) {
-			if (w.role() == WeaponRole.MAIN_CANNON) {
+			if (w.role().hasBarrelRecoil()) {
 				Matrix4f barrelBone = bones.get(w.parentBone());
 				if (barrelBone != null) {
 					float[] mp = w.muzzlePos();

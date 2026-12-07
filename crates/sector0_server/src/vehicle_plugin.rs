@@ -500,6 +500,8 @@ impl Vehicle {
             turret_pitch_rad: self.turret.pitch_rad,
             rcws_yaw_rad: self.turret.rcws_yaw_rad,
             rcws_pitch_rad: self.turret.rcws_pitch_rad,
+            // shortcut: default team_id until Phase 3D assigns per-vehicle teams.
+            team_id: 1,
         }
     }
 
@@ -507,7 +509,7 @@ impl Vehicle {
         let reload_progress = spec
             .weapons
             .iter()
-            .position(|w| w.role == WeaponRole::MainCannon)
+            .position(|w| w.role.is_primary())
             .and_then(|idx| {
                 let total = (spec.weapons.get(idx)?.reload_time_s
                     * self.damage.firepower_factors().reload_time_mult)
@@ -596,16 +598,19 @@ impl Vehicle {
             repair_progress,
             lrf_zero_m: self.lrf_zero_m,
             destroyed_deco_mask: self.destroyed_deco_mask,
+            // shortcut: v2 artillery/MLRS/wheeled tail fields default to zero until Phases 2-3.
+            ext_flags: 0,
+            deploy_progress: 0.0,
+            steer_angle_rad: 0.0,
+            pod_reload_progress: 0.0,
+            active_charge_index: 0,
+            remaining_salvo_rounds: 0,
         }
     }
 }
 
 fn compute_initial_per_slot_ammo(spec: &VehicleSpec, total_ammo: u16) -> Vec<u16> {
-    let Some(main) = spec
-        .weapons
-        .iter()
-        .find(|w| w.role == WeaponRole::MainCannon)
-    else {
+    let Some(main) = spec.weapons.iter().find(|w| w.role.is_primary()) else {
         return Vec::new();
     };
     let n = main
@@ -960,10 +965,7 @@ pub(crate) fn main_barrel_world_segment_at(
     rcws_yaw_rad: f32,
     rcws_pitch_rad: f32,
 ) -> Option<(glam::DVec3, glam::DVec3, glam::DVec3)> {
-    let cannon = spec
-        .weapons
-        .iter()
-        .find(|w| w.role == WeaponRole::MainCannon)?;
+    let cannon = spec.weapons.iter().find(|w| w.role.has_barrel_recoil())?;
     let bones = BoneWorldTransforms::from_vehicle_pose(
         geo,
         spec,
@@ -2008,6 +2010,14 @@ fn process_vehicle_client_packets(
                     trigger_fpe(&mut v.damage);
                 }
             }
+            sector0_protocol::ClientMessage::DeployToggle(_)
+            | sector0_protocol::ClientMessage::IndirectAimRequest(_)
+            | sector0_protocol::ClientMessage::IndirectFireOrder(_)
+            | sector0_protocol::ClientMessage::ManualQuadrantInput(_)
+            | sector0_protocol::ClientMessage::SpotTargetRequest(_)
+            | sector0_protocol::ClientMessage::MapTilesRequest(_) => {
+                // Phase 3 will handle indirect fire, deployment, spotting, and tactical map tiles.
+            }
         }
     }
 }
@@ -2048,7 +2058,7 @@ fn apply_vehicle_input(
     }
     let spec_opt = catalog.get(&v.spec_id);
     let main_ammo_len = spec_opt
-        .and_then(|s| s.weapons.iter().find(|w| w.role == WeaponRole::MainCannon))
+        .and_then(|s| s.weapons.iter().find(|w| w.role.is_primary()))
         .map_or(0, |w| w.ammo_ids.len());
     let valid_ammo_slot = usize::from(msg.selected_ammo_slot) < main_ammo_len;
     let has_ess = spec_opt.is_some_and(|s| s.mobility.has_ess);
@@ -3114,7 +3124,7 @@ pub fn step_vehicles(
             && let Some(loaded_shell) = spec
                 .weapons
                 .iter()
-                .find(|w| w.role == WeaponRole::MainCannon)
+                .find(|w| w.role.is_primary())
                 .and_then(|w| {
                     w.ammo_ids
                         .get(usize::from(v.loaded_ammo_slot))
@@ -3292,7 +3302,7 @@ pub fn step_vehicles(
             }
             let new_cd = v.weapon_cooldowns_s.get(idx).copied().unwrap_or(0.0);
             // Honest ammo reload completion: chamber queued non-empty slot when main reload finishes.
-            if w.role == WeaponRole::MainCannon
+            if w.role.is_primary()
                 && prev_cd > 0.0
                 && new_cd <= 0.0
                 && let Some(next_slot) = v.pick_next_nonempty_slot(v.selected_ammo_slot)
@@ -3331,7 +3341,9 @@ pub fn step_vehicles(
             }
 
             let (wants_fire, can_fire, shooter_entity) = match w.role {
-                WeaponRole::MainCannon => (
+                WeaponRole::MainCannon
+                | WeaponRole::ArtilleryHowitzer
+                | WeaponRole::MlrsLauncher => (
                     gunner_snap.as_ref().is_some_and(|s| s.fire_primary),
                     firepower.can_fire_main,
                     gunner_snap.as_ref().map(|s| s.player),
@@ -3368,7 +3380,7 @@ pub fn step_vehicles(
             if v.repair_active || !wants_fire || !can_fire || !ready_cd || !ready_heat {
                 continue;
             }
-            if w.role != WeaponRole::MainCannon && w.mag_capacity > 0 {
+            if !w.role.is_primary() && w.mag_capacity > 0 {
                 if v.mg_reload_remaining_s.get(idx).copied().unwrap_or(0.0) > 0.0 {
                     continue;
                 }
@@ -3408,7 +3420,10 @@ pub fn step_vehicles(
                     .as_deref()
                     .or(spec.turret.rcws_yaw_bone.as_deref())
                     .unwrap_or(&w.parent_bone),
-                WeaponRole::MainCannon | WeaponRole::CoaxMg => &spec.turret.pitch_bone,
+                WeaponRole::MainCannon
+                | WeaponRole::CoaxMg
+                | WeaponRole::ArtilleryHowitzer
+                | WeaponRole::MlrsLauncher => &spec.turret.pitch_bone,
             };
             let pivot_world_opt = bone_pivot_world(geo, &bones, pivot_bone);
             if w.role == WeaponRole::RcwsMg
@@ -3428,7 +3443,7 @@ pub fn step_vehicles(
                 continue;
             }
 
-            let fired_main_slot = if w.role == WeaponRole::MainCannon {
+            let fired_main_slot = if w.role.is_primary() {
                 let mut slot = v.loaded_ammo_slot;
                 if v.per_slot_ammo.get(usize::from(slot)).copied().unwrap_or(0) == 0 {
                     let Some(fallback) = v.pick_next_nonempty_slot(v.selected_ammo_slot) else {
@@ -3459,7 +3474,9 @@ pub fn step_vehicles(
                 0
             };
             let shell_id = match w.role {
-                WeaponRole::MainCannon => w
+                WeaponRole::MainCannon
+                | WeaponRole::ArtilleryHowitzer
+                | WeaponRole::MlrsLauncher => w
                     .ammo_ids
                     .get(usize::from(fired_main_slot))
                     .or_else(|| w.ammo_ids.first()),
@@ -3491,7 +3508,9 @@ pub fn step_vehicles(
             }
 
             let cooldown = match w.role {
-                WeaponRole::MainCannon => {
+                WeaponRole::MainCannon
+                | WeaponRole::ArtilleryHowitzer
+                | WeaponRole::MlrsLauncher => {
                     (w.reload_time_s * firepower.reload_time_mult).max(60.0 / w.rpm.max(1.0))
                 }
                 WeaponRole::CoaxMg | WeaponRole::RcwsMg => 60.0 / w.rpm.max(1.0),
@@ -3507,7 +3526,7 @@ pub fn step_vehicles(
                 .wrapping_add(u64::from(v.tick_counter));
             let mut spawn_shell = shell.clone();
             let mut fire_dir = dir_d;
-            if w.role == WeaponRole::MainCannon {
+            if w.role.has_barrel_recoil() {
                 if firepower.barrel_ruptured {
                     spawn_shell.muzzle_velocity_mps *= 0.15;
                     spawn_shell.pen_0deg_mm *= 0.12;
@@ -4204,5 +4223,35 @@ mod tests {
             .expect("t55am commander seat");
         cmdr_seat.optic_id = Some("roof_panoramic".to_string());
         assert!(has_hunter_killer(&with_seat_optic));
+    }
+
+    #[test]
+    fn catalog_loads_all_nine_vehicles_and_encodes_v2_messages() {
+        let catalog = VehicleCatalog::load_default();
+        let expected = [
+            "m1a2_sepv3_abrams",
+            "t90m_proryv",
+            "leopard_2a7v",
+            "t72b3",
+            "t55am",
+            "pzh_2000",
+            "msta_s_2s19m2",
+            "bm21_grad",
+            "m142_himars",
+        ];
+        assert_eq!(catalog.available_ids().len(), expected.len());
+        for id in expected {
+            let spec = catalog.get(id).expect("spec loaded");
+            assert!(catalog.geo(id).is_some(), "geo loaded for {id}");
+            let v = Vehicle::new(1, spec, glam::DVec3::new(0.0, 64.0, 0.0), 0.0);
+            assert!(
+                !v.per_slot_ammo.is_empty(),
+                "primary ammo slots initialized for {id}"
+            );
+            let spawn = sector0_protocol::ServerMessage::VehicleSpawn(v.spawn_msg());
+            let state = sector0_protocol::ServerMessage::VehicleState(v.state_msg(spec));
+            assert!(sector0_protocol::encode_server(&spawn).is_ok());
+            assert!(sector0_protocol::encode_server(&state).is_ok());
+        }
     }
 }

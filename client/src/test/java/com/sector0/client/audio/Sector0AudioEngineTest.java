@@ -235,8 +235,9 @@ final class Sector0AudioEngineTest {
 			assertFalse(de.location().getPath().startsWith("crew.de."),
 				"DE must not route to raw-German crew.de.* assets");
 			assertNotEquals(usa.location(), ru.location());
-			assertTrue(Files.exists(soundsRoot.resolve("crew/usa/" + suffix + ".ogg")),
-				"missing USA OGG file for " + suffix);
+			boolean usaExists = Files.exists(soundsRoot.resolve("crew/usa/" + suffix + ".ogg"))
+				|| Files.exists(soundsRoot.resolve("crew/usa/" + suffix + "_1.ogg"));
+			assertTrue(usaExists, "missing USA OGG file for " + suffix);
 			assertFalse(soundsJson.contains("\"sector0:crew/usa/" + suffix + "_2\""),
 				"raw-English crew/usa/" + suffix + "_2 must not be referenced in sounds.json");
 			assertFalse(soundsJson.contains("\"sector0:crew/usa/" + suffix + "_3\""),

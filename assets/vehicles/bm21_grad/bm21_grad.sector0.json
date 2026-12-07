@@ -1,0 +1,616 @@
+{
+  "id": "bm21_grad",
+  "display_name": "BM-21 Grad",
+  "vehicle_class": "mlrs",
+  "chassis_kind": "wheeled",
+  "nation": "ru",
+  "units_per_meter": 16,
+  "mobility": {
+    "mass_tons": 13.7,
+    "engine_power_hp": 240,
+    "max_forward_speed_mps": 20.8,
+    "max_reverse_speed_mps": 4.2,
+    "neutral_steer_deg_per_sec": 0,
+    "can_neutral_steer": false,
+    "suspension_stiffness": 115,
+    "suspension_damping": 22,
+    "hull_half_extents_u": [19.2, 13.5, 58.8]
+  },
+  "turret": {
+    "yaw_bone": "launcher_turntable",
+    "pitch_bone": "launcher_cradle",
+    "max_traverse_deg_per_sec": 14,
+    "max_elevation_deg_per_sec": 8,
+    "min_pitch_deg": 0.0,
+    "max_pitch_deg": 55.0,
+    "min_yaw_deg": -102.0,
+    "max_yaw_deg": 102.0,
+    "engine_deck_min_pitch_deg": 0.0,
+    "engine_deck_arc_half_deg": 0.0,
+    "has_stabilizer": false,
+    "detaches_on_cookoff": false,
+    "rcws_yaw_bone": null,
+    "rcws_pitch_bone": null,
+    "rcws_traverse_deg_per_sec": 0,
+    "rcws_min_pitch_deg": 0,
+    "rcws_max_pitch_deg": 0
+  },
+  "deploy": {
+    "kind": "hydraulic_outriggers",
+    "deploy_time_s": 2.5,
+    "undeploy_time_s": 2.0,
+    "can_fire_undeployed": true,
+    "recoil_reduction_deployed": 0.78,
+    "undeployed_dispersion_mult": 2.0,
+    "animated_bones": [
+      {
+        "bone": "outrigger_left",
+        "deployed_rotation_deg": [0, 0, 0],
+        "deployed_offset_u": [0, -8.5, 0],
+        "phase_start": 0.0,
+        "phase_end": 0.85
+      },
+      {
+        "bone": "outrigger_right",
+        "deployed_rotation_deg": [0, 0, 0],
+        "deployed_offset_u": [0, -8.5, 0],
+        "phase_start": 0.0,
+        "phase_end": 0.85
+      },
+      {
+        "bone": "cab_shield_left",
+        "deployed_rotation_deg": [95, 0, 0],
+        "deployed_offset_u": [0, 0, 0],
+        "phase_start": 0.15,
+        "phase_end": 1.0
+      },
+      {
+        "bone": "cab_shield_right",
+        "deployed_rotation_deg": [95, 0, 0],
+        "deployed_offset_u": [0, 0, 0],
+        "phase_start": 0.15,
+        "phase_end": 1.0
+      }
+    ]
+  },
+  "indirect_fire": {
+    "supports_artillery_map": true,
+    "supports_direct_fire": true,
+    "allow_high_angle": false,
+    "mrsi_max_rounds": 0,
+    "mrsi_burst_reload_s": 0.0,
+    "mlrs_mode": "area_creeping_salvo",
+    "salvo_presets": [1, 6, 12, 20, 40],
+    "salvo_interval_s": 0.50,
+    "max_targets": 2,
+    "base_dispersion_mrad": [22.0, 24.0],
+    "aim_settle_time_s": 2.5,
+    "cab_exclusion_zone": {
+      "yaw_half_deg": 22.0,
+      "min_pitch_deg": 14.0
+    },
+    "backblast": {
+      "parent_bone": "rocket_pack_40",
+      "pos": [0.0, 38.6, 52.8],
+      "dir": [0.0, 0.0, 1.0],
+      "length_m": 12.0,
+      "half_angle_deg": 25.0,
+      "max_infantry_dmg": 95.0,
+      "block_break_range_m": 6.0
+    },
+    "pod_reload": {
+      "reload_mode": "per_tube",
+      "pod_reload_s": 1.2,
+      "supply_radius_m": 15.0,
+      "crane_bone": null,
+      "pod_bone": "rocket_pack_40"
+    }
+  },
+  "tracks_left": null,
+  "tracks_right": null,
+  "wheeled": {
+    "root_bone": "wheels",
+    "max_steer_deg": 32.0,
+    "steer_rate_deg_per_sec": 55.0,
+    "min_intact_wheels_to_drive": 4,
+    "wheels": [
+      {
+        "id": "wheel_fl",
+        "bone": "wheel_fl",
+        "module_id": "wheel_tire_fl",
+        "center": [16.4, 8.8, -37.0],
+        "radius_u": 8.8,
+        "width_u": 5.8,
+        "side": "left",
+        "axle_index": 0,
+        "steerable": true,
+        "driven": true,
+        "suspension_travel_up": 4.0,
+        "suspension_travel_down": 3.0
+      },
+      {
+        "id": "wheel_fr",
+        "bone": "wheel_fr",
+        "module_id": "wheel_tire_fr",
+        "center": [-16.4, 8.8, -37.0],
+        "radius_u": 8.8,
+        "width_u": 5.8,
+        "side": "right",
+        "axle_index": 0,
+        "steerable": true,
+        "driven": true,
+        "suspension_travel_up": 4.0,
+        "suspension_travel_down": 3.0
+      },
+      {
+        "id": "wheel_ml",
+        "bone": "wheel_ml",
+        "module_id": "wheel_tire_ml",
+        "center": [16.4, 8.8, 18.0],
+        "radius_u": 8.8,
+        "width_u": 5.8,
+        "side": "left",
+        "axle_index": 1,
+        "steerable": false,
+        "driven": true,
+        "suspension_travel_up": 4.0,
+        "suspension_travel_down": 3.0
+      },
+      {
+        "id": "wheel_mr",
+        "bone": "wheel_mr",
+        "module_id": "wheel_tire_mr",
+        "center": [-16.4, 8.8, 18.0],
+        "radius_u": 8.8,
+        "width_u": 5.8,
+        "side": "right",
+        "axle_index": 1,
+        "steerable": false,
+        "driven": true,
+        "suspension_travel_up": 4.0,
+        "suspension_travel_down": 3.0
+      },
+      {
+        "id": "wheel_rl",
+        "bone": "wheel_rl",
+        "module_id": "wheel_tire_rl",
+        "center": [16.4, 8.8, 40.5],
+        "radius_u": 8.8,
+        "width_u": 5.8,
+        "side": "left",
+        "axle_index": 2,
+        "steerable": false,
+        "driven": true,
+        "suspension_travel_up": 4.0,
+        "suspension_travel_down": 3.0
+      },
+      {
+        "id": "wheel_rr",
+        "bone": "wheel_rr",
+        "module_id": "wheel_tire_rr",
+        "center": [-16.4, 8.8, 40.5],
+        "radius_u": 8.8,
+        "width_u": 5.8,
+        "side": "right",
+        "axle_index": 2,
+        "steerable": false,
+        "driven": true,
+        "suspension_travel_up": 4.0,
+        "suspension_travel_down": 3.0
+      }
+    ]
+  },
+  "armor_plates": [
+    {
+      "id": "cab_shell",
+      "parent_bone": "cab",
+      "center": [0.0, 30.6, -20.4],
+      "half_extents": [17.4, 12.8, 9.6],
+      "rotation_deg": [0, 0, 0],
+      "thickness_mm": 6,
+      "material": "structural",
+      "ke_mult": 0.7,
+      "ce_mult": 0.7,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "hood_shell",
+      "parent_bone": "hood",
+      "center": [0.0, 27.7, -42.9],
+      "half_extents": [9.4, 7.1, 12.9],
+      "rotation_deg": [0, 0, 0],
+      "thickness_mm": 5,
+      "material": "structural",
+      "ke_mult": 0.7,
+      "ce_mult": 0.7,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "chassis_frame_armor",
+      "parent_bone": "chassis_frame",
+      "center": [0.0, 17.8, 0.0],
+      "half_extents": [11.0, 3.8, 56.0],
+      "rotation_deg": [0, 0, 0],
+      "thickness_mm": 12,
+      "material": "structural",
+      "ke_mult": 0.8,
+      "ce_mult": 0.8,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "cab_shield_plate_left",
+      "parent_bone": "cab_shield_left",
+      "center": [8.2, 42.9, -26.0],
+      "half_extents": [7.0, 0.55, 3.8],
+      "rotation_deg": [0, 0, 0],
+      "thickness_mm": 8,
+      "material": "structural",
+      "ke_mult": 0.8,
+      "ce_mult": 0.8,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "cab_shield_plate_right",
+      "parent_bone": "cab_shield_right",
+      "center": [-8.2, 42.9, -26.0],
+      "half_extents": [7.0, 0.55, 3.8],
+      "rotation_deg": [0, 0, 0],
+      "thickness_mm": 8,
+      "material": "structural",
+      "ke_mult": 0.8,
+      "ce_mult": 0.8,
+      "era_charges": 0,
+      "blast_door": false
+    },
+    {
+      "id": "rocket_pack_shell",
+      "parent_bone": "rocket_pack_40",
+      "center": [0.0, 38.6, 28.5],
+      "half_extents": [12.6, 5.2, 24.0],
+      "rotation_deg": [0, 0, 0],
+      "thickness_mm": 8,
+      "material": "structural",
+      "ke_mult": 0.75,
+      "ce_mult": 0.75,
+      "era_charges": 0,
+      "blast_door": false
+    }
+  ],
+  "modules": [
+    {
+      "id": "rocket_pod_main",
+      "kind": "rocket_pod",
+      "parent_bone": "rocket_pack_40",
+      "center": [0.0, 38.6, 28.5],
+      "half_extents": [12.4, 5.0, 23.8],
+      "rotation_deg": [0, 0, 0],
+      "hp": 160,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "is_ready_rack": true,
+      "ammo_capacity": 40
+    },
+    {
+      "id": "engine",
+      "kind": "engine",
+      "parent_bone": "hood",
+      "center": [0.0, 26.75, -42.0],
+      "half_extents": [8.0, 5.75, 10.0],
+      "rotation_deg": [0, 0, 0],
+      "hp": 160,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "transmission",
+      "kind": "transmission",
+      "parent_bone": "chassis_frame",
+      "center": [0.0, 13.5, -6.0],
+      "half_extents": [5.0, 2.8, 7.0],
+      "rotation_deg": [0, 0, 0],
+      "hp": 135,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "fuel_tank_left",
+      "kind": "fuel_tank",
+      "parent_bone": "fuel_tanks",
+      "center": [13.0, 15.6, -3.25],
+      "half_extents": [4.8, 3.0, 6.75],
+      "rotation_deg": [0, 0, 0],
+      "hp": 85,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "fuel_tank_right",
+      "kind": "fuel_tank",
+      "parent_bone": "fuel_tanks",
+      "center": [-13.0, 15.6, -3.25],
+      "half_extents": [4.8, 3.0, 6.75],
+      "rotation_deg": [0, 0, 0],
+      "hp": 85,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "turret_drive",
+      "kind": "turret_drive",
+      "parent_bone": "launcher_turntable",
+      "center": [0.0, 25.5, 29.0],
+      "half_extents": [8.5, 3.5, 8.5],
+      "rotation_deg": [0, 0, 0],
+      "hp": 95,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "outrigger_jacks",
+      "kind": "stabilizer_jack",
+      "parent_bone": "outrigger_left",
+      "center": [0.0, 15.0, 52.5],
+      "half_extents": [16.0, 6.5, 2.5],
+      "rotation_deg": [0, 0, 0],
+      "hp": 100,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "fire_control_computer",
+      "kind": "fire_control_computer",
+      "parent_bone": "cab",
+      "center": [0.0, 28.0, -27.0],
+      "half_extents": [3.5, 2.5, 2.0],
+      "rotation_deg": [0, 0, 0],
+      "hp": 70,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "driver",
+      "kind": "driver",
+      "parent_bone": "cab",
+      "center": [10.0, 30.0, -19.5],
+      "half_extents": [4.0, 8.0, 5.5],
+      "rotation_deg": [0, 0, 0],
+      "hp": 100,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "gunner",
+      "kind": "gunner",
+      "parent_bone": "cab",
+      "center": [0.0, 30.0, -19.5],
+      "half_extents": [4.5, 8.0, 5.5],
+      "rotation_deg": [0, 0, 0],
+      "hp": 100,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "commander",
+      "kind": "commander",
+      "parent_bone": "cab",
+      "center": [-10.0, 30.0, -19.5],
+      "half_extents": [4.0, 8.0, 5.5],
+      "rotation_deg": [0, 0, 0],
+      "hp": 100,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "wheel_tire_fl",
+      "kind": "wheel_tire",
+      "parent_bone": "wheel_fl",
+      "center": [16.4, 8.8, -37.0],
+      "half_extents": [2.9, 8.8, 8.8],
+      "rotation_deg": [0, 0, 0],
+      "hp": 75,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "wheel_tire_fr",
+      "kind": "wheel_tire",
+      "parent_bone": "wheel_fr",
+      "center": [-16.4, 8.8, -37.0],
+      "half_extents": [2.9, 8.8, 8.8],
+      "rotation_deg": [0, 0, 0],
+      "hp": 75,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "wheel_tire_ml",
+      "kind": "wheel_tire",
+      "parent_bone": "wheel_ml",
+      "center": [16.4, 8.8, 18.0],
+      "half_extents": [2.9, 8.8, 8.8],
+      "rotation_deg": [0, 0, 0],
+      "hp": 75,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "wheel_tire_mr",
+      "kind": "wheel_tire",
+      "parent_bone": "wheel_mr",
+      "center": [-16.4, 8.8, 18.0],
+      "half_extents": [2.9, 8.8, 8.8],
+      "rotation_deg": [0, 0, 0],
+      "hp": 75,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "wheel_tire_rl",
+      "kind": "wheel_tire",
+      "parent_bone": "wheel_rl",
+      "center": [16.4, 8.8, 40.5],
+      "half_extents": [2.9, 8.8, 8.8],
+      "rotation_deg": [0, 0, 0],
+      "hp": 75,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    },
+    {
+      "id": "wheel_tire_rr",
+      "kind": "wheel_tire",
+      "parent_bone": "wheel_rr",
+      "center": [-16.4, 8.8, 40.5],
+      "half_extents": [2.9, 8.8, 8.8],
+      "rotation_deg": [0, 0, 0],
+      "hp": 75,
+      "blowout_panel": false,
+      "blast_door_id": null,
+      "ammo_capacity": 0
+    }
+  ],
+  "seats": [
+    {
+      "id": "driver_main",
+      "role": "driver_main",
+      "parent_bone": "cab",
+      "eye_pos": [10.0, 38.0, -24.5],
+      "seat_pos": [10.0, 30.0, -19.5],
+      "optic_id": "mlrs_panoramic_sight"
+    },
+    {
+      "id": "gunner_override",
+      "role": "gunner_override",
+      "parent_bone": "launcher_turntable",
+      "eye_pos": [13.5, 35.8, 26.8],
+      "seat_pos": [0.0, 30.0, -19.5],
+      "optic_id": "mlrs_panoramic_sight"
+    },
+    {
+      "id": "commander_sight",
+      "role": "commander_sight",
+      "parent_bone": "cab",
+      "eye_pos": [-10.0, 38.5, -24.5],
+      "seat_pos": [-10.0, 30.0, -19.5],
+      "optic_id": "mlrs_panoramic_sight"
+    }
+  ],
+  "optics": [
+    {
+      "id": "mlrs_panoramic_sight",
+      "parent_bone": "launcher_turntable",
+      "pos": [13.5, 35.8, 26.4],
+      "zoom_levels": [1, 4],
+      "has_flir": false,
+      "has_nvg": true,
+      "has_lrf": false,
+      "reticle_style": "mlrs_quadrant"
+    }
+  ],
+  "headlights": [
+    {
+      "id": "headlight_left",
+      "parent_bone": "hood",
+      "pos": [14.8, 19.8, -55.7],
+      "dir": [0, -0.06, -1],
+      "cone_deg": 42,
+      "range_m": 48
+    },
+    {
+      "id": "headlight_right",
+      "parent_bone": "hood",
+      "pos": [-14.8, 19.8, -55.7],
+      "dir": [0, -0.06, -1],
+      "cone_deg": 42,
+      "range_m": 48
+    }
+  ],
+  "weapons": [
+    {
+      "id": "mlrs_9k51_40",
+      "display_name": "40x 122mm 9K51 Grad Launcher",
+      "role": "mlrs_launcher",
+      "parent_bone": "rocket_pack_40",
+      "muzzle_pos": [0.0, 38.6, 4.5],
+      "muzzle_dir": [0, 0, -1],
+      "casing_eject_pos": null,
+      "casing_eject_dir": null,
+      "casing_model_id": null,
+      "casing_render_scale": 1.0,
+      "recoil_impulse_kn_s": 9.5,
+      "rocket_pod_grid": {
+        "rows": 4,
+        "cols": 10,
+        "origin_u": [11.025, 34.8, 4.5],
+        "col_step_u": [-2.45, 0.0, 0.0],
+        "row_step_u": [0.0, 2.45, 0.0],
+        "fire_order": []
+      },
+      "heat_bone": "rocket_pack_40",
+      "heat_per_shot": 0.025,
+      "cool_rate_per_sec": 0.04,
+      "reload_time_s": 0.50,
+      "rpm": 120.0,
+      "ammo_ids": ["9m22u_122_rocket"],
+      "default_shell_weights": [40],
+      "seat_control": "driver_main",
+      "fire_with_secondary_when_unmanned": false
+    }
+  ],
+  "shells": [
+    {
+      "id": "9m22u_122_rocket",
+      "display_name": "122mm 9M22U HE-Frag Rocket",
+      "kind": "rocket",
+      "caliber_mm": 122,
+      "mass_kg": 66.0,
+      "muzzle_velocity_mps": 24.0,
+      "pen_0deg_mm": 48,
+      "pen_60deg_mm": 24,
+      "normalization_deg": 0,
+      "ricochet_start_deg": 82,
+      "ricochet_guaranteed_deg": 88,
+      "explosive_mass_kg": 6.4,
+      "blast_radius_m": 8.5,
+      "spall_cone_deg": 52,
+      "spall_rays": 22,
+      "drag_coeff": 0.00055,
+      "max_flight_time_s": 45.0,
+      "projectile_model_id": "rocket_122_grad",
+      "projectile_render_scale": 1.0,
+      "rocket_motor": {
+        "exit_velocity_mps": 24.0,
+        "burn_time_s": 1.6,
+        "thrust_accel_mps2": 68.0,
+        "plume_scale": 1.35
+      }
+    }
+  ],
+  "smoke_launchers": [],
+  "exhausts": [
+    {
+      "id": "exhaust_left",
+      "parent_bone": "chassis_frame",
+      "pos": [12.0, 12.8, -17.0],
+      "dir": [0.9, -0.1, 0.3]
+    }
+  ]
+}
