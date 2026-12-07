@@ -38,7 +38,8 @@ use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, raycast_voxels};
 use crate::equipment_items::{
     EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, auto_grant_spawned_equipment,
-    clear_held_equipment_slot, give_equipment_item, player_held_equipment_by_data,
+    clear_equipment_slot, find_available_equipment_slot, place_equipment_in_slot,
+    player_held_equipment_by_data, stack_equipment_id_from_custom_data,
 };
 use crate::intel_plugin::TEAM_FRIENDLY;
 use crate::medical_plugin::PlayerMedical;
@@ -60,6 +61,7 @@ pub const EW_GROUND_PLACE_MAX_DIST_M: f64 = 3.2;
 pub const EW_GROUND_MAX_SLOPE_DEG: f32 = 35.0;
 pub const EW_PICKUP_MAX_DIST_M: f64 = 3.2;
 pub const EW_CONFIG_MAX_DIST_M: f64 = 3.6;
+pub const EW_EYE_SERVER_TOLERANCE_M: f64 = 2.5;
 pub const EW_DEFAULT_FREQ_KHZ: u32 = STATION_88_KHZ;
 
 const ACTION_ATTACH_VEHICLE: u8 = 0;
@@ -736,6 +738,90 @@ struct EwPacketContext<'w, 's> {
     fallback_source: Option<Res<'w, EquipmentRequestSource>>,
 }
 
+/// Per-player slot overrides accumulated within one packet-processing pass so deferred `Commands`
+/// mutations are visible to subsequent packets on the same tick.
+type TickSlotOverlay = HashMap<Entity, HashMap<u16, Option<&'static str>>>;
+
+fn held_slot_index(selected: Option<&Selected>) -> Option<u16> {
+    let slot = selected.map_or(0, |s| s.0);
+    (slot < 9).then_some(u16::from(slot))
+}
+
+fn held_equipment_in_tick(
+    player: Entity,
+    slots: Option<&Slots>,
+    selected: Option<&Selected>,
+    custom_data: &Query<&CustomData>,
+    slot_overlay: &TickSlotOverlay,
+) -> Option<&'static str> {
+    let Some(slots) = slots else {
+        return Some(ITEM_ID_EW_JAMMER_DOME);
+    };
+    let slot = held_slot_index(selected)?;
+    if let Some(overridden) = slot_overlay.get(&player).and_then(|m| m.get(&slot)) {
+        return *overridden;
+    }
+    let stack = slots.get(usize::from(slot))?;
+    custom_data
+        .get(stack)
+        .ok()
+        .and_then(stack_equipment_id_from_custom_data)
+}
+
+fn is_slot_occupied_in_tick(
+    player: Entity,
+    slot: u16,
+    slots: &Slots,
+    slot_overlay: &TickSlotOverlay,
+) -> bool {
+    if let Some(overridden) = slot_overlay.get(&player).and_then(|m| m.get(&slot)) {
+        return overridden.is_some();
+    }
+    slots.get(usize::from(slot)).is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consume_held_jammer_slot(
+    player: Entity,
+    slots: Option<&Slots>,
+    selected: Option<&Selected>,
+    game_mode: Option<&PlayerGameMode>,
+    ctx: &EwPacketContext<'_, '_>,
+    slot_overlay: &mut TickSlotOverlay,
+    commands: &mut Commands,
+) -> bool {
+    let Some(_slots) = slots else {
+        return true;
+    };
+    let Some(slot_u16) = held_slot_index(selected) else {
+        return false;
+    };
+    let Ok(slot_u8) = u8::try_from(slot_u16) else {
+        return false;
+    };
+    if held_equipment_in_tick(player, slots, selected, &ctx.custom_data, slot_overlay)
+        != Some(ITEM_ID_EW_JAMMER_DOME)
+    {
+        return false;
+    }
+    if !clear_equipment_slot(
+        player,
+        slot_u8,
+        game_mode,
+        ctx.table.is_some(),
+        ctx.vanilla_requests.is_some(),
+        ctx.fallback_source.as_deref().map(|r| r.0),
+        commands,
+    ) {
+        return false;
+    }
+    slot_overlay
+        .entry(player)
+        .or_default()
+        .insert(slot_u16, None);
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_ew_jammer_packets(
     mut reader: MessageReader<Sector0ClientPacket>,
@@ -746,10 +832,18 @@ fn process_ew_jammer_packets(
     mut commands: Commands,
 ) {
     let view = ctx.world_view.get(*ctx.dimension);
+    let mut slot_overlay = TickSlotOverlay::new();
     for pkt in reader.read() {
         match &pkt.message {
             ClientMessage::EwJammerConfig(msg) => {
-                handle_ew_config(pkt.entity, msg, &mut registry, &players, &ctx.custom_data);
+                handle_ew_config(
+                    pkt.entity,
+                    msg,
+                    &mut registry,
+                    &players,
+                    &ctx.custom_data,
+                    &slot_overlay,
+                );
             }
             ClientMessage::EwJammerMountAction(msg) => {
                 handle_ew_mount_action(
@@ -760,6 +854,7 @@ fn process_ew_jammer_packets(
                     &players,
                     &ctx,
                     view.as_ref(),
+                    &mut slot_overlay,
                     &mut commands,
                 );
             }
@@ -774,6 +869,7 @@ fn handle_ew_config(
     registry: &mut EwJammerRegistry,
     players: &EwPlayerQuery<'_, '_>,
     custom_data: &Query<&CustomData>,
+    slot_overlay: &TickSlotOverlay,
 ) {
     let Ok(mode) = EwJamMode::try_from(msg.jam_mode) else {
         return;
@@ -795,9 +891,8 @@ fn handle_ew_config(
         if occ.is_some() {
             return;
         }
-        let holding = slots.is_none_or(|s| {
-            player_held_equipment_by_data(s, selected, custom_data) == Some(ITEM_ID_EW_JAMMER_DOME)
-        });
+        let holding = held_equipment_in_tick(player, slots, selected, custom_data, slot_overlay)
+            == Some(ITEM_ID_EW_JAMMER_DOME);
         if !holding {
             return;
         }
@@ -849,6 +944,7 @@ fn handle_ew_mount_action(
     players: &EwPlayerQuery<'_, '_>,
     ctx: &EwPacketContext<'_, '_>,
     view: Option<&DimensionView<'_>>,
+    slot_overlay: &mut TickSlotOverlay,
     commands: &mut Commands,
 ) {
     let Ok((_, owner, tf, occ, med, slots, selected, game_mode)) = players.get(player) else {
@@ -863,14 +959,22 @@ fn handle_ew_mount_action(
     if !eye.is_finite() || !look_raw.is_finite() {
         return;
     }
+    let server_eye = DVec3::new(tf.translation.x, tf.translation.y + 1.62, tf.translation.z);
+    let eye_delta = eye.distance(server_eye);
+    if matches!(
+        msg.action,
+        ACTION_ATTACH_VEHICLE | ACTION_PLACE_GROUND | ACTION_PICK_UP
+    ) && (!eye_delta.is_finite() || eye_delta > EW_EYE_SERVER_TOLERANCE_M)
+    {
+        return;
+    }
     let look = look_raw.normalize_or_zero();
 
     match msg.action {
         ACTION_TOGGLE_CARRIED => {
-            let holding = slots.is_none_or(|s| {
-                player_held_equipment_by_data(s, selected, &ctx.custom_data)
-                    == Some(ITEM_ID_EW_JAMMER_DOME)
-            });
+            let holding =
+                held_equipment_in_tick(player, slots, selected, &ctx.custom_data, slot_overlay)
+                    == Some(ITEM_ID_EW_JAMMER_DOME);
             if !holding {
                 return;
             }
@@ -884,9 +988,8 @@ fn handle_ew_mount_action(
             if look.length_squared() <= 1e-8 {
                 return;
             }
-            if let Some(s) = slots
-                && player_held_equipment_by_data(s, selected, &ctx.custom_data)
-                    != Some(ITEM_ID_EW_JAMMER_DOME)
+            if held_equipment_in_tick(player, slots, selected, &ctx.custom_data, slot_overlay)
+                != Some(ITEM_ID_EW_JAMMER_DOME)
             {
                 return;
             }
@@ -940,16 +1043,16 @@ fn handle_ew_mount_action(
             let Some(hit) = best_hit else {
                 return;
             };
-            if let Some(s) = slots {
-                let _ = clear_held_equipment_slot(
-                    player,
-                    s,
-                    selected,
-                    game_mode,
-                    ctx.vanilla_requests.is_some(),
-                    ctx.fallback_source.as_deref().map(|r| r.0),
-                    commands,
-                );
+            if !consume_held_jammer_slot(
+                player,
+                slots,
+                selected,
+                game_mode,
+                ctx,
+                slot_overlay,
+                commands,
+            ) {
+                return;
             }
             let (mode, freq, active) = take_carried_jammer_state(registry, player);
             let using_generator = vehicles.get(hit.vehicle_entity).ok().is_some_and(|(_, v)| {
@@ -988,9 +1091,8 @@ fn handle_ew_mount_action(
             if look.length_squared() <= 1e-8 {
                 return;
             }
-            if let Some(s) = slots
-                && player_held_equipment_by_data(s, selected, &ctx.custom_data)
-                    != Some(ITEM_ID_EW_JAMMER_DOME)
+            if held_equipment_in_tick(player, slots, selected, &ctx.custom_data, slot_overlay)
+                != Some(ITEM_ID_EW_JAMMER_DOME)
             {
                 return;
             }
@@ -1011,16 +1113,16 @@ fn handle_ew_mount_action(
             if hit.dist > EW_GROUND_PLACE_MAX_DIST_M || hit.normal.y < min_normal_y {
                 return;
             }
-            if let Some(s) = slots {
-                let _ = clear_held_equipment_slot(
-                    player,
-                    s,
-                    selected,
-                    game_mode,
-                    ctx.vanilla_requests.is_some(),
-                    ctx.fallback_source.as_deref().map(|r| r.0),
-                    commands,
-                );
+            if !consume_held_jammer_slot(
+                player,
+                slots,
+                selected,
+                game_mode,
+                ctx,
+                slot_overlay,
+                commands,
+            ) {
+                return;
             }
             let (mode, freq, active) = take_carried_jammer_state(registry, player);
             let id = registry.alloc_id();
@@ -1077,6 +1179,30 @@ fn handle_ew_mount_action(
             let Some(idx) = picked_idx else {
                 return;
             };
+            if let Some(s) = slots {
+                let preferred = selected.map(|sel| sel.0);
+                let Some(target_slot) = find_available_equipment_slot(preferred, |slot_idx| {
+                    is_slot_occupied_in_tick(player, slot_idx, s, slot_overlay)
+                }) else {
+                    return;
+                };
+                if !place_equipment_in_slot(
+                    player,
+                    ITEM_ID_EW_JAMMER_DOME,
+                    target_slot,
+                    game_mode,
+                    ctx.table.as_deref(),
+                    ctx.vanilla_requests.is_some(),
+                    ctx.fallback_source.as_deref().map(|r| r.0),
+                    commands,
+                ) {
+                    return;
+                }
+                slot_overlay
+                    .entry(player)
+                    .or_default()
+                    .insert(target_slot, Some(ITEM_ID_EW_JAMMER_DOME));
+            }
             let removed = registry.jammers.remove(idx);
             if removed.placement == PlacementMode::VehicleMounted
                 && let Some(veh_ent) = removed.attach_vehicle_entity
@@ -1092,22 +1218,6 @@ fn handle_ew_mount_action(
                     battery_s: EW_CARRIED_BATTERY_S,
                 },
             );
-            if let Some(s) = slots {
-                let preferred = selected.map(|sel| sel.0);
-                let _ = give_equipment_item(
-                    player,
-                    ITEM_ID_EW_JAMMER_DOME,
-                    preferred,
-                    true,
-                    s,
-                    game_mode,
-                    &ctx.custom_data,
-                    ctx.table.as_deref(),
-                    ctx.vanilla_requests.is_some(),
-                    ctx.fallback_source.as_deref().map(|r| r.0),
-                    commands,
-                );
-            }
             registry.dirty = true;
         }
         _ => {}

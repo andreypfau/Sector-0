@@ -30,7 +30,7 @@ use mcrs_minecraft_engine_edge::{
 use mcrs_minecraft_engine_host::{
     DimCells, DimCellsPlugin, DimSubAppHandle, JoinPlaced, JoinRequested, ToDim,
 };
-use mcrs_minecraft_engine_item::{ItemPlugin, Selected, Slots, Stacks};
+use mcrs_minecraft_engine_item::{ItemPlugin, Selected, SlotRef, Slots, Stacks};
 use mcrs_minecraft_engine_player::{PersistedSnapshotExt, PlayerPersistencePlugin};
 use mcrs_minecraft_engine_registries::{
     install_item_table, install_registries, test_corpus, test_item_table,
@@ -95,7 +95,7 @@ use sector0_server::destruct_plugin::ExplosionRequest;
 use sector0_server::equipment_items::{
     EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, ITEM_ID_TACTICAL_RADIO, SECTOR0_ITEM_TAG_KEY,
     SpawnedEquipmentGranted, build_equipment_stack, give_equipment_item, player_has_equipment,
-    player_held_equipment,
+    player_held_equipment, stack_equipment_id_from_custom_data,
 };
 use sector0_server::ew_jammer_plugin::EwJammerRegistry;
 use sector0_server::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
@@ -502,6 +502,77 @@ impl TestServer {
         self.ticks_all(1);
     }
 
+    fn set_slot_raw(&mut self, player: Entity, slot: u16, item_id: Option<&'static str>) {
+        let world = self.dim_world();
+        world
+            .run_system_once(
+                move |mut commands: bevy_ecs::prelude::Commands,
+                      table: Option<bevy_ecs::prelude::Res<ItemTable>>| {
+                    let stack = item_id.map(|id| {
+                        table.as_deref().map_or_else(
+                            || build_equipment_stack(id),
+                            |t| {
+                                sector0_server::equipment_items::build_equipment_stack_for_table(
+                                    id, t,
+                                )
+                            },
+                        )
+                    });
+                    commands.entity(player).creative_set(
+                        SlotRef {
+                            holder: player,
+                            index: slot,
+                        },
+                        stack,
+                    );
+                },
+            )
+            .expect("set_slot_raw system runs");
+        self.ticks_all(1);
+    }
+
+    fn fill_empty_main_slots_with_radio(&mut self, player: Entity) {
+        let world = self.dim_world();
+        world
+            .run_system_once(
+                move |mut commands: bevy_ecs::prelude::Commands,
+                      players: bevy_ecs::prelude::Query<&Slots>,
+                      table: Option<bevy_ecs::prelude::Res<ItemTable>>| {
+                    let slots = players.get(player).expect("player has Slots");
+                    for idx in 0..36_u16 {
+                        if slots.get(usize::from(idx)).is_none() {
+                            let stack = table.as_deref().map_or_else(
+                                || build_equipment_stack(ITEM_ID_TACTICAL_RADIO),
+                                |t| {
+                                    sector0_server::equipment_items::build_equipment_stack_for_table(
+                                        ITEM_ID_TACTICAL_RADIO,
+                                        t,
+                                    )
+                                },
+                            );
+                            commands.entity(player).creative_set(
+                                SlotRef {
+                                    holder: player,
+                                    index: idx,
+                                },
+                                Some(stack),
+                            );
+                        }
+                    }
+                },
+            )
+            .expect("fill_empty_main_slots_with_radio system runs");
+        self.ticks_all(1);
+    }
+
+    fn slot_equipment(&mut self, player: Entity, slot: usize) -> Option<&'static str> {
+        let world = self.dim_world();
+        let slots = world.get::<Slots>(player)?;
+        let stack = slots.get(slot)?;
+        let data = world.get::<CustomData>(stack)?;
+        stack_equipment_id_from_custom_data(data)
+    }
+
     fn held_equipment(&mut self, player: Entity) -> Option<&'static str> {
         let world = self.dim_world();
         world
@@ -751,8 +822,8 @@ fn holding_ew_jammer_blocks_vehicle_boarding_until_mounted_or_stowed() {
     server.ticks_all(1);
     assert!(server.dim_world().get::<VehicleOccupant>(player).is_none());
 
-    // Mount ew_jammer_dome onto Abrams hull/turret from nearby eye position
-    let eye = DVec3::new(0.0, ground_y + 3.6, 8.0);
+    // Mount ew_jammer_dome onto Abrams hull side from realistic eye position within reach
+    let eye = DVec3::new(2.6, ground_y + 1.62, 8.0);
     server.send_sector0(
         session,
         &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
@@ -760,7 +831,7 @@ fn holding_ew_jammer_blocks_vehicle_boarding_until_mounted_or_stowed() {
             target_jammer_id: 0,
             vehicle_id: vid,
             eye_pos: eye.to_array(),
-            look_dir: [0.0, -1.0, 0.0],
+            look_dir: [-1.0, 0.0, 0.0],
         }),
     );
     let pkts = server.ticks_all(1);
@@ -797,16 +868,16 @@ fn mount_ew_jammer_on_any_vehicle_grants_generator_power_and_tracks_bone() {
     let (_anchor, session) = server.join_player_facing(
         OPERATOR_UUID,
         "Operator",
-        DVec3::new(2.0, ground_y, 8.0),
+        DVec3::new(2.2, ground_y, 8.8),
         90.0,
         0.0,
     );
     let player = server.player_entity(session);
 
-    // 1) Mount 1st jammer onto Abrams turret roof bustle (off turret pivot so rotation swings it)
+    // 1) Mount 1st jammer onto Abrams turret side (off turret pivot so rotation swings it)
     assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), true));
     server.select_slot(player, 1);
-    let eye_abrams_turret = DVec3::new(0.0, ground_y + 4.0, 8.8);
+    let eye_abrams_turret = DVec3::new(2.2, ground_y + 1.62, 8.8);
     server.send_sector0(
         session,
         &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
@@ -814,7 +885,7 @@ fn mount_ew_jammer_on_any_vehicle_grants_generator_power_and_tracks_bone() {
             target_jammer_id: 0,
             vehicle_id: abrams_id,
             eye_pos: eye_abrams_turret.to_array(),
-            look_dir: [0.0, -1.0, 0.0],
+            look_dir: [-0.90, 0.436, 0.0],
         }),
     );
     let pkts = server.ticks_all(1);
@@ -890,9 +961,13 @@ fn mount_ew_jammer_on_any_vehicle_grants_generator_power_and_tracks_bone() {
     );
 
     // 3) Mount 2nd jammer onto Abrams (max 2 per vehicle), then 3rd attempt must be REJECTED
+    {
+        let world = server.dim_world();
+        world.get_mut::<Transform>(player).unwrap().translation = DVec3::new(2.2, ground_y, 4.0);
+    }
     assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), true));
     server.select_slot(player, 1);
-    let eye_abrams_2 = DVec3::new(0.0, ground_y + 4.0, 4.0);
+    let eye_abrams_2 = DVec3::new(2.2, ground_y + 1.62, 4.0);
     server.send_sector0(
         session,
         &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
@@ -900,7 +975,7 @@ fn mount_ew_jammer_on_any_vehicle_grants_generator_power_and_tracks_bone() {
             target_jammer_id: 0,
             vehicle_id: abrams_id,
             eye_pos: eye_abrams_2.to_array(),
-            look_dir: [0.0, -1.0, 0.0],
+            look_dir: [-0.90, -0.436, 0.0],
         }),
     );
     server.ticks_all(1);
@@ -916,7 +991,7 @@ fn mount_ew_jammer_on_any_vehicle_grants_generator_power_and_tracks_bone() {
             target_jammer_id: 0,
             vehicle_id: abrams_id,
             eye_pos: eye_abrams_2.to_array(),
-            look_dir: [0.0, -1.0, 0.0],
+            look_dir: [-0.90, -0.436, 0.0],
         }),
     );
     server.ticks_all(1);
@@ -929,9 +1004,9 @@ fn mount_ew_jammer_on_any_vehicle_grants_generator_power_and_tracks_bone() {
     // 4) Mount that 3rd jammer onto BM-21 Grad cab (`cab` bone)
     {
         let world = server.dim_world();
-        world.get_mut::<Transform>(player).unwrap().translation = DVec3::new(10.0, ground_y, 6.0);
+        world.get_mut::<Transform>(player).unwrap().translation = DVec3::new(10.0, ground_y, 5.5);
     }
-    let grad_cab_eye = DVec3::new(10.0, ground_y + 4.0, 6.7);
+    let grad_cab_eye = DVec3::new(10.0, ground_y + 1.62, 5.5);
     server.send_sector0(
         session,
         &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
@@ -939,7 +1014,7 @@ fn mount_ew_jammer_on_any_vehicle_grants_generator_power_and_tracks_bone() {
             target_jammer_id: 0,
             vehicle_id: grad_id,
             eye_pos: grad_cab_eye.to_array(),
-            look_dir: [0.0, -1.0, 0.0],
+            look_dir: [0.0, 0.1, 0.995],
         }),
     );
     let pkts = server.ticks_all(1);
@@ -1008,16 +1083,16 @@ fn enemy_gunfire_destroys_mounted_jammer_at_60_hp_and_clears_jamming() {
     let (_anchor, session) = server.join_player_facing(
         OPERATOR_UUID,
         "Operator",
-        DVec3::new(2.2, ground_y, -20.0),
-        90.0,
+        DVec3::new(-2.2, ground_y, -20.0),
+        -90.0,
         0.0,
     );
     let player = server.player_entity(session);
     assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), false));
     server.select_slot(player, 1);
 
-    // Mount jammer on target Abrams turret roof
-    let eye = DVec3::new(0.0, ground_y + 4.0, -20.0);
+    // Mount jammer on target Abrams -X side from realistic eye position within reach
+    let eye = DVec3::new(-2.2, ground_y + 1.62, -20.0);
     server.send_sector0(
         session,
         &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
@@ -1025,7 +1100,7 @@ fn enemy_gunfire_destroys_mounted_jammer_at_60_hp_and_clears_jamming() {
             target_jammer_id: 0,
             vehicle_id: target_id,
             eye_pos: eye.to_array(),
-            look_dir: [0.0, -1.0, 0.0],
+            look_dir: [0.90, 0.436, 0.0],
         }),
     );
     let pkts = server.ticks_all(1);
@@ -1033,7 +1108,13 @@ fn enemy_gunfire_destroys_mounted_jammer_at_60_hp_and_clears_jamming() {
         .and_then(|s| s.jammers.into_iter().next())
         .expect("jammer mounted");
     let jammer_id = jammer_entry.jammer_id;
-    let jammer_base = GlamDVec3::from_array(jammer_entry.pos);
+    let obb_center = server
+        .dim_world()
+        .resource::<EwJammerRegistry>()
+        .get_jammer(jammer_id)
+        .expect("mounted jammer present")
+        .obb()
+        .center;
 
     // Activate in RadioNarrow mode at 88.0 MHz (operator stands 2.2 m off-center, <= 3.6 m)
     server.send_sector0(
@@ -1057,7 +1138,6 @@ fn enemy_gunfire_destroys_mounted_jammer_at_60_hp_and_clears_jamming() {
     );
 
     // Fire 3x 7.62 mm bullets (20 HP each -> 60 HP total) horizontally through the jammer OBB center
-    let obb_center = jammer_base + GlamDVec3::Y * 0.22;
     let shell_762 = mg_bullet_shell("762x51_m80", 7.62);
     for hit_num in 1_u64..=3 {
         let mut req = PendingProjectileSpawn::from_shell(
@@ -1115,6 +1195,12 @@ fn enemy_gunfire_destroys_mounted_jammer_at_60_hp_and_clears_jamming() {
         0,
         "EXT_FLAG_EW_JAMMER_MOUNTED must clear after jammer destruction"
     );
+
+    // Move operator to z = -17.0 clear of Abrams before placing/shooting ground jammers
+    {
+        let world = server.dim_world();
+        world.get_mut::<Transform>(player).unwrap().translation = DVec3::new(0.0, ground_y, -17.0);
+    }
 
     // Also verify 2x 12.7 mm hits (45 HP each) and < 4.0 m ExplosionRequest instant-destroy (60 HP)
     assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), true));
@@ -1486,4 +1572,346 @@ fn ground_deployed_battery_pickup_and_carried_disables_on_stow_or_downed() {
         server.has_equipment(player, ITEM_ID_EW_JAMMER_DOME),
         "picked up jammer must return to player inventory"
     );
+}
+
+#[test]
+fn spoofed_far_eye_pos_is_rejected_across_mount_actions() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let vid = server.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(0.0, ground_y, -20.0),
+        0.0,
+        TEAM_FRIENDLY,
+    );
+    server.ticks_all(1);
+
+    let (_anchor, session) = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player = server.player_entity(session);
+
+    // Place one legitimate ground jammer at z = 12.0 while nearby, then walk 30 m away.
+    assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), true));
+    server.select_slot(player, 1);
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 1, // PlaceGround at local player pos
+            target_jammer_id: 0,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 12.0],
+            look_dir: [0.0, -0.8, -0.6],
+        }),
+    );
+    let pkts = server.ticks_all(1);
+    let far_ground_id = latest_ew_sync(&pkts)
+        .and_then(|s| s.jammers.into_iter().next())
+        .expect("initial ground jammer placed")
+        .jammer_id;
+
+    // Move player far away (z = -17.0 is 29 m from far_ground_id, and 3 m from Abrams at -20).
+    // Now test spoofed eye_pos > 2.5 m from player's Transform for AttachVehicle, PlaceGround, and PickUp:
+    {
+        let world = server.dim_world();
+        world.get_mut::<Transform>(player).unwrap().translation = DVec3::new(0.0, ground_y, 24.0);
+    }
+    assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), true));
+    server.select_slot(player, 1);
+
+    // 1) Spoofed AttachVehicle near distant Abrams while standing at z = 24.0
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 0, // AttachVehicle
+            target_jammer_id: 0,
+            vehicle_id: vid,
+            eye_pos: [-2.2, ground_y + 1.62, -20.0],
+            look_dir: [0.90, 0.436, 0.0],
+        }),
+    );
+    // 2) Spoofed PlaceGround at z = -17.0 while standing at z = 24.0
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 1, // PlaceGround
+            target_jammer_id: 0,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, -17.0],
+            look_dir: [0.0, -0.8, 0.6],
+        }),
+    );
+    // 3) Spoofed PickUp by ID AND by raycast while standing at z = 24.0
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 2, // PickUp by id
+            target_jammer_id: far_ground_id,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 12.0],
+            look_dir: [0.0, -0.8, -0.6],
+        }),
+    );
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 2, // PickUp by raycast
+            target_jammer_id: 0,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 12.0],
+            look_dir: [0.0, -0.8, -0.6],
+        }),
+    );
+    server.ticks_all(1);
+
+    // Player keeps their held jammer, nothing mounted onto Abrams, far_ground_id was not stolen.
+    assert_eq!(server.held_equipment(player), Some(ITEM_ID_EW_JAMMER_DOME));
+    let reg = server.dim_world().resource::<EwJammerRegistry>();
+    assert_eq!(reg.vehicle_mounted_count(vid), 0);
+    assert!(reg.get_jammer(far_ground_id).is_some());
+    assert_eq!(
+        reg.jammers()
+            .iter()
+            .filter(|j| j.placement == sector0_radio::PlacementMode::GroundDeployed)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn same_tick_packet_burst_prevents_duplication_and_full_inventory_pickup_loss() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let vid = server.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(0.0, ground_y, 8.0),
+        0.0,
+        TEAM_FRIENDLY,
+    );
+    server.ticks_all(1);
+
+    let (_anchor, session) = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(2.2, ground_y, 8.0),
+        90.0,
+        0.0,
+    );
+    let player = server.player_entity(session);
+
+    // A) Two same-tick AttachVehicle packets from ONE held jammer must spawn ONLY 1 jammer.
+    assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), false));
+    server.select_slot(player, 1);
+    for _ in 0..2 {
+        server.send_sector0(
+            session,
+            &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+                action: 0, // AttachVehicle
+                target_jammer_id: 0,
+                vehicle_id: vid,
+                eye_pos: [2.2, ground_y + 1.62, 8.0],
+                look_dir: [-1.0, 0.0, 0.0],
+            }),
+        );
+    }
+    server.ticks_all(1);
+    assert_eq!(server.held_equipment(player), None);
+    assert_eq!(
+        server
+            .dim_world()
+            .resource::<EwJammerRegistry>()
+            .vehicle_mounted_count(vid),
+        1,
+        "two same-tick AttachVehicle packets must not duplicate 1 item into 2 jammers"
+    );
+
+    // B) Two same-tick PlaceGround packets from ONE held jammer must spawn ONLY 1 ground jammer.
+    {
+        let world = server.dim_world();
+        world.get_mut::<Transform>(player).unwrap().translation = DVec3::new(0.0, ground_y, 16.0);
+    }
+    assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), false));
+    server.select_slot(player, 1);
+    for _ in 0..2 {
+        server.send_sector0(
+            session,
+            &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+                action: 1, // PlaceGround
+                target_jammer_id: 0,
+                vehicle_id: 0,
+                eye_pos: [0.0, ground_y + 1.62, 16.0],
+                look_dir: [0.0, -0.8, -0.6],
+            }),
+        );
+    }
+    server.ticks_all(1);
+    assert_eq!(server.held_equipment(player), None);
+    let ground_ids: Vec<u32> = server
+        .dim_world()
+        .resource::<EwJammerRegistry>()
+        .jammers()
+        .iter()
+        .filter(|j| j.placement == sector0_radio::PlacementMode::GroundDeployed)
+        .map(|j| j.jammer_id)
+        .collect();
+    assert_eq!(
+        ground_ids.len(),
+        1,
+        "two same-tick PlaceGround packets must not duplicate 1 item into 2 ground jammers"
+    );
+    let g1_id = ground_ids[0];
+
+    // Deploy a 2nd ground jammer nearby so two ground jammers exist within <= 3.2 m for pickup tests.
+    assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), false));
+    server.select_slot(player, 1);
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 1, // PlaceGround
+            target_jammer_id: 0,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 16.0],
+            look_dir: [0.3, -0.8, -0.52],
+        }),
+    );
+    server.ticks_all(1);
+    let ground_ids_two: Vec<u32> = server
+        .dim_world()
+        .resource::<EwJammerRegistry>()
+        .jammers()
+        .iter()
+        .filter(|j| j.placement == sector0_radio::PlacementMode::GroundDeployed)
+        .map(|j| j.jammer_id)
+        .collect();
+    assert_eq!(ground_ids_two.len(), 2);
+    let g2_id = ground_ids_two
+        .into_iter()
+        .find(|&id| id != g1_id)
+        .expect("second ground jammer exists");
+
+    // C) ACTION_PICK_UP with completely full 0..36 inventory must NOT delete the world jammer.
+    server.fill_empty_main_slots_with_radio(player);
+    assert!(
+        (0..36).all(|s| server.slot_equipment(player, s) == Some(ITEM_ID_TACTICAL_RADIO)),
+        "all 36 main slots filled"
+    );
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 2, // PickUp g1
+            target_jammer_id: g1_id,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 16.0],
+            look_dir: [0.0, -0.8, -0.6],
+        }),
+    );
+    server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .resource::<EwJammerRegistry>()
+            .get_jammer(g1_id)
+            .is_some(),
+        "PickUp with full inventory must not delete the world jammer"
+    );
+
+    // D) Two same-tick PickUp packets when ONLY 1 slot (slot 1) is free: 1st succeeds, 2nd stays in world.
+    server.set_slot_raw(player, 1, None);
+    server.select_slot(player, 1);
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 2, // PickUp g1 -> fills slot 1
+            target_jammer_id: g1_id,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 16.0],
+            look_dir: [0.0, -0.8, -0.6],
+        }),
+    );
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 2, // PickUp g2 -> must fail cleanly since slot 1 was taken in same tick
+            target_jammer_id: g2_id,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 16.0],
+            look_dir: [0.3, -0.8, -0.52],
+        }),
+    );
+    server.ticks_all(1);
+    assert_eq!(
+        server.slot_equipment(player, 1),
+        Some(ITEM_ID_EW_JAMMER_DOME)
+    );
+    {
+        let reg = server.dim_world().resource::<EwJammerRegistry>();
+        assert!(reg.get_jammer(g1_id).is_none(), "g1 picked up into slot 1");
+        assert!(
+            reg.get_jammer(g2_id).is_some(),
+            "g2 must NOT be overwritten/deleted when only 1 slot was open"
+        );
+    }
+
+    // E) Two same-tick PickUp packets when 2 slots (slots 1 and 2) are free place into distinct slots.
+    server.set_slot_raw(player, 1, None);
+    server.set_slot_raw(player, 2, None);
+    server.select_slot(player, 1);
+    // Re-place the picked-up jammer from earlier test or deploy a fresh one alongside g2
+    assert!(server.give_item(player, ITEM_ID_EW_JAMMER_DOME, Some(1), true));
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 1, // PlaceGround into world again (frees slot 1)
+            target_jammer_id: 0,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 16.0],
+            look_dir: [0.0, -0.8, -0.6],
+        }),
+    );
+    server.ticks_all(1);
+    let fresh_ids: Vec<u32> = server
+        .dim_world()
+        .resource::<EwJammerRegistry>()
+        .jammers()
+        .iter()
+        .filter(|j| j.placement == sector0_radio::PlacementMode::GroundDeployed)
+        .map(|j| j.jammer_id)
+        .collect();
+    assert_eq!(fresh_ids.len(), 2);
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 2,
+            target_jammer_id: fresh_ids[0],
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 16.0],
+            look_dir: [0.0, -0.8, -0.6],
+        }),
+    );
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 2,
+            target_jammer_id: fresh_ids[1],
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 16.0],
+            look_dir: [0.3, -0.8, -0.52],
+        }),
+    );
+    server.ticks_all(1);
+    assert_eq!(
+        server.slot_equipment(player, 1),
+        Some(ITEM_ID_EW_JAMMER_DOME)
+    );
+    assert_eq!(
+        server.slot_equipment(player, 2),
+        Some(ITEM_ID_EW_JAMMER_DOME)
+    );
+    let reg = server.dim_world().resource::<EwJammerRegistry>();
+    assert!(reg.get_jammer(fresh_ids[0]).is_none());
+    assert!(reg.get_jammer(fresh_ids[1]).is_none());
 }

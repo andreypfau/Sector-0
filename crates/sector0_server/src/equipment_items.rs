@@ -162,14 +162,19 @@ pub fn player_has_equipment_by_data(
     })
 }
 
-fn find_grant_slot(slots: &Slots, requested_hotbar_slot: Option<u8>) -> Option<u16> {
+/// Finds the requested hotbar slot (if empty) or the first empty main inventory slot (`0..36`),
+/// consulting `is_slot_occupied` so callers can account for pending same-tick slot writes.
+pub fn find_available_equipment_slot(
+    requested_hotbar_slot: Option<u8>,
+    is_slot_occupied: impl Fn(u16) -> bool,
+) -> Option<u16> {
     if let Some(req) = requested_hotbar_slot.filter(|&s| usize::from(s) < HOTBAR_SLOTS) {
         let idx = u16::from(req);
-        if slots.get(usize::from(idx)).is_none() {
+        if !is_slot_occupied(idx) {
             return Some(idx);
         }
     }
-    (0..MAIN_INVENTORY_SLOTS).find(|&idx| slots.get(usize::from(idx)).is_none())
+    (0..MAIN_INVENTORY_SLOTS).find(|&idx| !is_slot_occupied(idx))
 }
 
 fn despawn_if_rejected(world: &mut World, player: Entity, stack: Entity, id: RequestId) {
@@ -182,6 +187,45 @@ fn despawn_if_rejected(world: &mut World, player: Entity, stack: Entity, id: Req
     if rejected {
         world.despawn(stack);
     }
+}
+
+/// Places a Sector-0 equipment stack into an explicit slot index `0..36`.
+#[allow(clippy::too_many_arguments)]
+pub fn place_equipment_in_slot(
+    player: Entity,
+    item_id: &str,
+    target_slot: u16,
+    game_mode: Option<&PlayerGameMode>,
+    table: Option<&ItemTable>,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    if target_slot >= MAIN_INVENTORY_SLOTS {
+        return false;
+    }
+    let Some(table) = table else {
+        return false;
+    };
+    let stack = build_equipment_stack_for_table(item_id, table);
+    let slot_ref = SlotRef {
+        holder: player,
+        index: target_slot,
+    };
+    if game_mode.is_some_and(|gm| gm.0 == GameMode::Creative) && vanilla_requests_present {
+        commands.entity(player).creative_set(slot_ref, Some(stack));
+        return true;
+    }
+    let Some(source) = fallback_source else {
+        return false;
+    };
+    let spawned = commands.spawn_stack(stack).id();
+    let id = RequestId { source, serial: 1 };
+    commands
+        .entity(player)
+        .request(Request::new(id).set(slot_ref, Some(spawned), 1));
+    commands.queue(move |world: &mut World| despawn_if_rejected(world, player, spawned, id));
+    true
 }
 
 /// Places a Sector-0 equipment stack into `requested_hotbar_slot` or the first empty inventory slot.
@@ -202,33 +246,54 @@ pub fn give_equipment_item(
     if !allow_duplicate && player_has_equipment_by_data(slots, custom_data, item_id) {
         return false;
     }
-    let Some(target_slot) = find_grant_slot(slots, requested_hotbar_slot) else {
+    let Some(target_slot) = find_available_equipment_slot(requested_hotbar_slot, |idx| {
+        slots.get(usize::from(idx)).is_some()
+    }) else {
         return false;
     };
-    let stack = table.map_or_else(
-        || build_equipment_stack(item_id),
-        |t| build_equipment_stack_for_table(item_id, t),
-    );
+    place_equipment_in_slot(
+        player,
+        item_id,
+        target_slot,
+        game_mode,
+        table,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
+}
+
+/// Clears an explicit hotbar slot `0..9`. Returns `false` if dispatch preconditions fail.
+pub fn clear_equipment_slot(
+    player: Entity,
+    slot: u8,
+    game_mode: Option<&PlayerGameMode>,
+    table_present: bool,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    if usize::from(slot) >= HOTBAR_SLOTS {
+        return false;
+    }
     let slot_ref = SlotRef {
         holder: player,
-        index: target_slot,
+        index: u16::from(slot),
     };
-    if game_mode.is_some_and(|gm| gm.0 == GameMode::Creative) && vanilla_requests_present {
-        commands.entity(player).creative_set(slot_ref, Some(stack));
+    if game_mode.is_some_and(|gm| gm.0 == GameMode::Creative)
+        && vanilla_requests_present
+        && table_present
+    {
+        commands.entity(player).creative_set(slot_ref, None);
         return true;
     }
     let Some(source) = fallback_source else {
         return false;
     };
-    if table.is_none() {
-        return false;
-    }
-    let spawned = commands.spawn_stack(stack).id();
-    let id = RequestId { source, serial: 1 };
+    let id = RequestId { source, serial: 2 };
     commands
         .entity(player)
-        .request(Request::new(id).set(slot_ref, Some(spawned), 1));
-    commands.queue(move |world: &mut World| despawn_if_rejected(world, player, spawned, id));
+        .request(Request::new(id).set(slot_ref, None, 0));
     true
 }
 
@@ -246,22 +311,15 @@ pub fn clear_held_equipment_slot(
     if usize::from(slot) >= HOTBAR_SLOTS || slots.get(usize::from(slot)).is_none() {
         return false;
     }
-    let slot_ref = SlotRef {
-        holder: player,
-        index: u16::from(slot),
-    };
-    if game_mode.is_some_and(|gm| gm.0 == GameMode::Creative) && vanilla_requests_present {
-        commands.entity(player).creative_set(slot_ref, None);
-        return true;
-    }
-    let Some(source) = fallback_source else {
-        return false;
-    };
-    let id = RequestId { source, serial: 2 };
-    commands
-        .entity(player)
-        .request(Request::new(id).set(slot_ref, None, 0));
-    true
+    clear_equipment_slot(
+        player,
+        slot,
+        game_mode,
+        true,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
 }
 
 type UninitializedPlayerQuery<'w, 's> = Query<
