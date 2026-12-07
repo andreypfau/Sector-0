@@ -96,7 +96,6 @@ public final class RadioDspChain {
 	private float pinkB2;
 	private float squelchGain;
 	private float crackleDipGain = 1.0f;
-	private double sawPhase;
 	private double jamDipSamplesLeft;
 	private boolean jamDipActive;
 
@@ -205,21 +204,17 @@ public final class RadioDspChain {
 		}
 		if (jam <= 0.80f) {
 			float norm = (jam - 0.45f) / 0.35f;
-			double sweepFrac = (t * 3.7) - Math.floor(t * 3.7);
-			double fSweep = 240.0 + 1_900.0 * sweepFrac;
-			sawPhase = (sawPhase + fSweep / SAMPLE_RATE_HZ) % 1.0;
-			float saw = (float) (2.0 * sawPhase - 1.0);
-			float chop = (Math.sin(2.0 * Math.PI * 19.0 * t) > -0.2) ? (1.0f - 0.65f * norm) : 0.08f;
-			float noiseMix = 0.45f + 0.30f * norm;
-			float jamSignal = (0.28f * saw + 0.72f * white) * noiseMix;
-			return sig * chop * (1.0f - 0.55f * norm) + jamSignal;
+			if (--jamDipSamplesLeft <= 0.0) {
+				jamDipSamplesLeft = 160.0 + nextUnit() * 900.0;
+				jamDipActive = nextUnit() < (0.40f + 0.35f * norm);
+			}
+			float chop = jamDipActive ? 0.08f : (1.0f - 0.65f * norm);
+			float noiseMix = 0.48f + 0.32f * norm;
+			float jamStatic = (0.68f * white + 0.32f * pink) * noiseMix;
+			return sig * chop * (1.0f - 0.55f * norm) + jamStatic;
 		}
-		// > 0.80: roaring EW barrage completely drowning useful carrier (< 5%).
-		double sweepFrac = (t * 3.7) - Math.floor(t * 3.7);
-		double fSweep = 240.0 + 1_900.0 * sweepFrac;
-		sawPhase = (sawPhase + fSweep / SAMPLE_RATE_HZ) % 1.0;
-		float saw = (float) (2.0 * sawPhase - 1.0);
-		float roar = 0.62f * white + 0.22f * pink + 0.24f * saw;
+		// > 0.80: heavy broadband RF barrage static completely drowning useful carrier (< 5%).
+		float roar = 0.72f * white + 0.30f * pink;
 		return sig * 0.03f + roar;
 	}
 
