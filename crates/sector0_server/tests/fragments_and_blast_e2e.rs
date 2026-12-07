@@ -1378,3 +1378,112 @@ fn fragments_ricochet_safely_off_enclosed_mbt_armor_via_fragment_hit_params() {
         "enclosed crew must take 0 damage from fragment hits on MBT armor"
     );
 }
+
+#[test]
+fn bm21_grad_sub_breach_blast_spares_enclosed_cab_crew_even_when_exposed_gunner_knocks_out_vehicle()
+{
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+
+    let grad_id = server.spawn_vehicle(
+        "bm21_grad",
+        GlamDVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        TEAM_FRIENDLY,
+    );
+    let driver_sess = server.join_player_facing(
+        VICTIM_A_UUID,
+        "EnclosedDriver",
+        DVec3::new(2.8, ground_y, -1.2),
+        90.0,
+        0.0,
+    );
+    let driver_ent = server.player_entity(driver_sess);
+    server.enter_vehicle(driver_sess, grad_id, "driver_main");
+
+    let gunner_sess = server.join_player_facing(
+        VICTIM_B_UUID,
+        "ExposedGunner",
+        DVec3::new(2.8, ground_y, 1.7),
+        90.0,
+        0.0,
+    );
+    let gunner_ent = server.player_entity(gunner_sess);
+    server.enter_vehicle(gunner_sess, grad_id, "gunner_override");
+
+    // Pre-wound exposed gunner player + vehicle crew so sub-breach blast kills exposed gunner and
+    // triggers knocked_out_now (2 -> 1 surviving crew) while keeping overpressure < 110 kPa.
+    {
+        let world = server.dim_world();
+        let mut gunner_med = world.get_mut::<PlayerMedical>(gunner_ent).unwrap();
+        gunner_med.0.zone_mut(BodyZone::Thorax).hp = 20.0;
+        let grad_entity = *world.resource::<VehicleIndex>().0.get(&grad_id).unwrap();
+        let mut grad = world.get_mut::<Vehicle>(grad_entity).unwrap();
+        for m in &mut grad.damage.modules {
+            if m.id == "commander" {
+                m.hp = 0.0;
+                m.destroyed = true;
+            } else if m.id == "gunner" {
+                m.hp = 40.0;
+            }
+        }
+        assert_eq!(grad.damage.surviving_crew_count(), 2);
+        assert!(!grad.damage.knocked_out);
+    }
+
+    // gunner_override eye_pos.x (+13.5u) maps to -0.844m world X (geo +X mirrors to -X);
+    // blast at x=-7.0m sits ~6.16m from exposed gunner (seat_p ~84 kPa -> open_dmg ~55)
+    // and >= 5.90m from hull/wheels (< 110 kPa, strictly sub-breach).
+    server.dim_world().write_message(ExplosionRequest {
+        center: GlamDVec3::new(-7.0, ground_y + 2.24, 1.675),
+        in_dir: GlamVec3::X,
+        seed: 5150,
+        blast_power: 4.0,
+        blast_radius_m: 9.0,
+        max_crater_depth: 1,
+        exclude_player: None,
+        tnt_eq_kg_override: Some(5.0),
+        blast_source_kind: BLAST_SOURCE_GRENADE_BLAST,
+        overpressure_plate_max_mm: 0.0,
+        overpressure_reach_m: 0.0,
+        spawn_fuel_fire_count: 0,
+        max_crater_depth_override: Some(1),
+    });
+
+    server.ticks_all(2);
+
+    let grad_after = server.vehicle_clone(grad_id);
+    assert!(
+        grad_after.damage.knocked_out,
+        "destroying exposed gunner with commander down must flip bm21_grad knocked_out = true"
+    );
+
+    let gunner_med = server
+        .dim_world()
+        .get::<PlayerMedical>(gunner_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        gunner_med.life_state,
+        LifeState::Dead,
+        "exposed gunner_override occupant must take lethal blast damage under sub-breach wave"
+    );
+
+    let baseline = PlayerMedicalState::new();
+    let driver_med = server
+        .dim_world()
+        .get::<PlayerMedical>(driver_ent)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        driver_med.life_state,
+        LifeState::Alive,
+        "enclosed cab crew (is_enclosed=true) must survive sub-breach blast even when knocked_out_now fires"
+    );
+    assert!(
+        (driver_med.total_hp() - baseline.total_hp()).abs() < 1e-4,
+        "enclosed driver_main crew must take ZERO damage from sub-breach blast: {driver_med:?}"
+    );
+}

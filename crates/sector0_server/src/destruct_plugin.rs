@@ -1127,8 +1127,7 @@ pub(crate) fn process_explosions(
 
                     let hull_kill = outcome.overpressure_kill
                         || outcome.thin_armor_breached
-                        || outcome.catastrophic_detonation
-                        || outcome.knocked_out_now;
+                        || outcome.catastrophic_detonation;
                     if hull_kill || !outcome.exposed_seat_damage.is_empty() {
                         let delta = v.chassis.pos - req.center;
                         let horiz = glam::DVec3::new(delta.x, 0.0, delta.z);

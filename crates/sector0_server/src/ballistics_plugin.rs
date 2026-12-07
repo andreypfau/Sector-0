@@ -992,7 +992,7 @@ fn classify_player_hit_zone(
         0.0,
         (hit_pos.z - foot_pos.z) as f32,
     );
-    let left = glam::Vec3::new(yaw_rad.cos(), 0.0, -yaw_rad.sin());
+    let left = glam::Vec3::new(yaw_rad.cos(), 0.0, yaw_rad.sin());
     let lat = rel_xz.dot(left);
     if downed {
         if rel_y >= 0.45 {
@@ -3462,6 +3462,25 @@ mod tests {
         assert_eq!(
             classify_player_hit_zone(g_foot, 0.0, false, DVec3::new(-0.15, -59.65, 0.0)),
             BodyZone::RightLeg
+        );
+        // Rotated yaw = +PI/2 (facing -X): character's left is +Z (up x forward = (cos, 0, sin)).
+        assert_eq!(
+            classify_player_hit_zone(
+                g_foot,
+                std::f32::consts::FRAC_PI_2,
+                false,
+                DVec3::new(0.0, -58.80, 0.30)
+            ),
+            BodyZone::LeftArm
+        );
+        assert_eq!(
+            classify_player_hit_zone(
+                g_foot,
+                std::f32::consts::FRAC_PI_2,
+                false,
+                DVec3::new(0.0, -58.80, -0.30)
+            ),
+            BodyZone::RightArm
         );
     }
 
