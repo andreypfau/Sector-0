@@ -249,7 +249,8 @@ public final class VehicleXRay3DMeshBuilder {
 
 	/**
 	 * Builds all detailed 3D internal module &amp; cubic Minecraft crewman boxes in hull-local meters.
-	 * Track modules are omitted here because the real {@link GeoModel} track bones &amp; links display track damage directly.
+	 * Exterior track, wheel tire, and stabilizer jack modules are omitted here because the real
+	 * {@link GeoModel} bones display their translucent silhouette &amp; damage directly.
 	 */
 	public static List<InternalBox> buildInternalModules(
 		VehicleSpec spec,
@@ -266,7 +267,9 @@ public final class VehicleXRay3DMeshBuilder {
 		List<InternalBox> out = new ArrayList<>(192);
 		for (ModuleDef mod : spec.modules()) {
 			String lowerId = mod.id().toLowerCase(Locale.ROOT);
-			if (lowerId.contains("track")) {
+			if (lowerId.contains("track")
+				|| mod.kind() == ModuleKind.WHEEL_TIRE
+				|| mod.kind() == ModuleKind.STABILIZER_JACK) {
 				continue;
 			}
 			Matrix4f boneMat = hullBones.get(mod.parentBone());
@@ -306,13 +309,15 @@ public final class VehicleXRay3DMeshBuilder {
 					float fillRatio = resolveAmmoFillRatio(spec, mod, bustleAmmoCount, hullAmmoCount);
 					buildAmmoRackShells(out, mod.id(), worldCenter, boneRot, sx, sy, sz, fillRatio, st, hitcamMode);
 				}
-				case WHEEL_TIRE, STABILIZER_JACK, FIRE_CONTROL_COMPUTER -> {
-					int base = mod.kind() == ModuleKind.FIRE_CONTROL_COMPUTER ? 0xFF6CC8E0 : COL_INTACT_ACCENT;
-					int col = resolvePartColor(base, st, hitcamMode, 1.0f);
+				case FIRE_CONTROL_COMPUTER -> {
+					int col = resolvePartColor(0xFF6CC8E0, st, hitcamMode, 1.0f);
 					int outline = resolveOutlineColor(st, hitcamMode);
 					boolean hi = st.highlightedByHit() || st.tier() != DamageVisualTier.INTACT;
 					addLocalBox(out, mod.id(), mod.kind(), worldCenter, boneRot, 0.0f, 0.0f, 0.0f,
-						boneRot, sx * 0.90f, sy * 0.90f, sz * 0.90f, col, outline, false, hi);
+						boneRot, sx * 0.85f, sy * 0.85f, sz * 0.85f, col, outline, false, hi);
+				}
+				case WHEEL_TIRE, STABILIZER_JACK -> {
+					// Handled directly on translucent .geo.json bones via boneDamageTiers.
 				}
 			}
 		}

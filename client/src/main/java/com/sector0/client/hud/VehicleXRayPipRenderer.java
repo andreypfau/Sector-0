@@ -501,6 +501,7 @@ public final class VehicleXRayPipRenderer {
 
 		String leftTrackRoot = spec.tracksLeft() != null ? spec.tracksLeft().rootBone() : null;
 		String rightTrackRoot = spec.tracksRight() != null ? spec.tracksRight().rootBone() : null;
+		String wheeledRoot = spec.wheeled() != null ? spec.wheeled().rootBone() : null;
 		String hideLeft = spec.tracksLeft() != null ? spec.tracksLeft().beltBoneToHide() : null;
 		String hideRight = spec.tracksRight() != null ? spec.tracksRight().beltBoneToHide() : null;
 
@@ -516,7 +517,9 @@ public final class VehicleXRayPipRenderer {
 
 			boolean isLeftTrack = VehicleXRay3DMeshBuilder.isTrackBone(geo, name, leftTrackRoot);
 			boolean isRightTrack = !isLeftTrack && VehicleXRay3DMeshBuilder.isTrackBone(geo, name, rightTrackRoot);
-			boolean isTurret = !isLeftTrack && !isRightTrack
+			boolean isWheelBone = !isLeftTrack && !isRightTrack
+				&& VehicleXRay3DMeshBuilder.isTrackBone(geo, name, wheeledRoot);
+			boolean isTurret = !isLeftTrack && !isRightTrack && !isWheelBone
 				&& VehicleXRay3DMeshBuilder.isTurretSubtreeBone(geo, spec, name);
 			String lowerName = name.toLowerCase(Locale.ROOT);
 			boolean isBarrel = isTurret && (lowerName.contains("barrel") || lowerName.contains("rocket_p"));
@@ -548,10 +551,10 @@ public final class VehicleXRayPipRenderer {
 					baseRgb = 0x7A8896;
 					centerAlpha = 0.065f;
 					edgeAlpha = 0.34f;
-				} else if (isLeftTrack || isRightTrack) {
+				} else if (isLeftTrack || isRightTrack || isWheelBone) {
 					baseRgb = 0x5E6A76;
-					centerAlpha = 0.09f;
-					edgeAlpha = 0.32f;
+					centerAlpha = isWheelBone ? 0.075f : 0.09f;
+					edgeAlpha = isWheelBone ? 0.28f : 0.32f;
 				} else {
 					baseRgb = 0x6C7884;
 					centerAlpha = 0.055f;
@@ -567,10 +570,10 @@ public final class VehicleXRayPipRenderer {
 					baseRgb = 0x588CE4;
 					centerAlpha = 0.11f;
 					edgeAlpha = 0.44f;
-				} else if (isLeftTrack || isRightTrack) {
+				} else if (isLeftTrack || isRightTrack || isWheelBone) {
 					baseRgb = 0x6E7C8A;
-					centerAlpha = 0.12f;
-					edgeAlpha = 0.38f;
+					centerAlpha = isWheelBone ? 0.09f : 0.12f;
+					edgeAlpha = isWheelBone ? 0.34f : 0.38f;
 				} else {
 					baseRgb = 0x7C8C9E;
 					centerAlpha = 0.075f;
