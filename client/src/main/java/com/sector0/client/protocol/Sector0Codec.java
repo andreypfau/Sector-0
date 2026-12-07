@@ -15,7 +15,13 @@ import com.sector0.client.protocol.Sector0Messages.EwJammerConfig;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
 import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
+import com.sector0.client.protocol.Sector0Messages.FiberFilamentSync;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
+import com.sector0.client.protocol.Sector0Messages.FpvControlInput;
+import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
+import com.sector0.client.protocol.Sector0Messages.FuelFirePatchEntry;
+import com.sector0.client.protocol.Sector0Messages.FuelFirePatchSync;
+import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.IndirectAimRequest;
 import com.sector0.client.protocol.Sector0Messages.IndirectFireOrder;
@@ -36,6 +42,8 @@ import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
@@ -63,7 +71,23 @@ import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
 import com.sector0.client.protocol.Sector0Messages.StrategicViewCenter;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
+import com.sector0.client.protocol.Sector0Messages.ThrowGrenade;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.UavCameraSwitch;
+import com.sector0.client.protocol.Sector0Messages.UavCommand;
+import com.sector0.client.protocol.Sector0Messages.UavDespawn;
+import com.sector0.client.protocol.Sector0Messages.UavDropProjectile;
+import com.sector0.client.protocol.Sector0Messages.UavEquipmentAction;
+import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
+import com.sector0.client.protocol.Sector0Messages.UavGimbalControl;
+import com.sector0.client.protocol.Sector0Messages.UavLaunchOrder;
+import com.sector0.client.protocol.Sector0Messages.UavLauncherInteract;
+import com.sector0.client.protocol.Sector0Messages.UavLauncherState;
+import com.sector0.client.protocol.Sector0Messages.UavPayloadDrop;
+import com.sector0.client.protocol.Sector0Messages.UavSpawn;
+import com.sector0.client.protocol.Sector0Messages.UavStateBatch;
+import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
+import com.sector0.client.protocol.Sector0Messages.UavWaypointEntry;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
@@ -193,6 +217,71 @@ public final class Sector0Codec {
 					writer.writeU32(entry.knownRevision());
 				});
 			}
+			case UavLauncherInteract m -> {
+				w.writeU8(0x0C);
+				w.writeU32(m.launcherId());
+				w.writeU8(validateTagMax("action", m.action(), 3));
+				w.writeF32("target_yaw_rad", m.targetYawRad());
+			}
+			case UavLaunchOrder m -> {
+				w.writeU8(0x0D);
+				encodeUavLaunchOrder(w, m);
+			}
+			case UavCommand m -> {
+				w.writeU8(0x0E);
+				w.writeU32(m.uavId());
+				w.writeU8(validateTagMax("action", m.action(), 2));
+				w.writeOpt(m.newTargetPos(), (writer, pos) -> writer.writeVec3d("new_target_pos", pos));
+			}
+			case ThrowGrenade m -> {
+				w.writeU8(0x0F);
+				w.writeStrMax("grenade_id", m.grenadeId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+				w.writeU8(validateTagMax("action", m.action(), 4));
+				w.writeVec3d("eye_pos", m.eyePos());
+				w.writeVec3f("throw_dir", m.throwDir());
+			}
+			case UavEquipmentAction m -> {
+				w.writeU8(0x10);
+				w.writeU8(validateTagMax("action", m.action(), 5));
+				w.writeU32(m.targetUavId());
+				w.writeVec3d("eye_pos", m.eyePos());
+				w.writeVec3f("look_dir", m.lookDir());
+				w.writeStrMax("drone_id", m.droneId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+				w.writeBool(m.batteryInstalled());
+				w.writeStrMax("payload_id", m.payloadId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+				w.writeBool(m.fiberSpool());
+			}
+			case FpvControlInput m -> {
+				w.writeU8(0x11);
+				w.writeU32(m.uavId());
+				w.writeU32(m.seq());
+				w.writeU8(validateTagMax("flight_mode", m.flightMode(), 2));
+				w.writeF32("throttle", validateRangeF32("throttle", m.throttle(), -1.0f, 1.0f));
+				w.writeF32("pitch", validateRangeF32("pitch", m.pitch(), -1.0f, 1.0f));
+				w.writeF32("roll", validateRangeF32("roll", m.roll(), -1.0f, 1.0f));
+				w.writeF32("yaw", validateRangeF32("yaw", m.yaw(), -1.0f, 1.0f));
+				w.writeF32("cam_tilt_deg", validateRangeF32("cam_tilt_deg", m.camTiltDeg(), -90.0f, 60.0f));
+				w.writeU8Checked("flags", m.flags());
+			}
+			case UavGimbalControl m -> {
+				w.writeU8(0x12);
+				w.writeU32(m.uavId());
+				w.writeF32("gimbal_yaw_rad", m.gimbalYawRad());
+				w.writeF32("gimbal_pitch_rad", m.gimbalPitchRad());
+				w.writeU8(validateTagMax("zoom_index", m.zoomIndex(), 3));
+				w.writeU8(validateTagMax("sensor_mode", m.sensorMode(), 2));
+				w.writeU8(validateTagMax("action", m.action(), 5));
+			}
+			case UavPayloadDrop m -> {
+				w.writeU8(0x13);
+				w.writeU32(m.uavId());
+				w.writeU8(validateTagMax("slot_index", m.slotIndex(), 1));
+			}
+			case UavCameraSwitch m -> {
+				w.writeU8(0x14);
+				w.writeU8(validateTagMax("action", m.action(), 3));
+				w.writeU32(m.uavId());
+			}
 			case RadioDeviceControl m -> {
 				w.writeU8(0x15);
 				w.writeU8(validateTagMax("target", m.target(), 1));
@@ -296,6 +385,60 @@ public final class Sector0Codec {
 				Sector0Limits.MAX_MAP_TILE_REQUESTS,
 				reader -> new MapTileRequestEntry(reader.readU32(), reader.readU32(), reader.readU32())
 			));
+			case 0x0C -> new UavLauncherInteract(
+				r.readU32(),
+				validateTagMax("action", r.readU8(), 3),
+				r.readF32("target_yaw_rad")
+			);
+			case 0x0D -> decodeUavLaunchOrder(r);
+			case 0x0E -> new UavCommand(
+				r.readU32(),
+				validateTagMax("action", r.readU8(), 2),
+				r.readOpt("new_target_pos", reader -> reader.readVec3d("new_target_pos"))
+			);
+			case 0x0F -> new ThrowGrenade(
+				r.readStrMax("grenade_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+				validateTagMax("action", r.readU8(), 4),
+				r.readVec3d("eye_pos"),
+				r.readVec3f("throw_dir")
+			);
+			case 0x10 -> new UavEquipmentAction(
+				validateTagMax("action", r.readU8(), 5),
+				r.readU32(),
+				r.readVec3d("eye_pos"),
+				r.readVec3f("look_dir"),
+				r.readStrMax("drone_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+				r.readBool("battery_installed"),
+				r.readStrMax("payload_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+				r.readBool("fiber_spool")
+			);
+			case 0x11 -> new FpvControlInput(
+				r.readU32(),
+				r.readU32(),
+				validateTagMax("flight_mode", r.readU8(), 2),
+				validateRangeF32("throttle", r.readF32("throttle"), -1.0f, 1.0f),
+				validateRangeF32("pitch", r.readF32("pitch"), -1.0f, 1.0f),
+				validateRangeF32("roll", r.readF32("roll"), -1.0f, 1.0f),
+				validateRangeF32("yaw", r.readF32("yaw"), -1.0f, 1.0f),
+				validateRangeF32("cam_tilt_deg", r.readF32("cam_tilt_deg"), -90.0f, 60.0f),
+				r.readU8()
+			);
+			case 0x12 -> new UavGimbalControl(
+				r.readU32(),
+				r.readF32("gimbal_yaw_rad"),
+				r.readF32("gimbal_pitch_rad"),
+				validateTagMax("zoom_index", r.readU8(), 3),
+				validateTagMax("sensor_mode", r.readU8(), 2),
+				validateTagMax("action", r.readU8(), 5)
+			);
+			case 0x13 -> new UavPayloadDrop(
+				r.readU32(),
+				validateTagMax("slot_index", r.readU8(), 1)
+			);
+			case 0x14 -> new UavCameraSwitch(
+				validateTagMax("action", r.readU8(), 3),
+				r.readU32()
+			);
 			case 0x15 -> new RadioDeviceControl(
 				validateTagMax("target", r.readU8(), 1),
 				r.readU32(),
@@ -514,15 +657,85 @@ public final class Sector0Codec {
 				w.writeU8Checked("side_cells", m.sideCells());
 				w.writeBytes("zlib_payload", m.zlibPayload(), Sector0Limits.MAX_MAP_TILE_BYTES);
 			}
+			case UavLauncherState m -> {
+				w.writeU8(0x17);
+				w.writeU32(m.launcherId());
+				w.writeU8Checked("team_id", m.teamId());
+				w.writeStrMax("spec_id", m.specId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+				w.writeVec3d("pos", m.pos());
+				w.writeF32("yaw_rad", m.yawRad());
+				w.writeU8(validateTagMax("state", m.state(), 4));
+				w.writeF32("reload_progress", validateUnitProgress("reload_progress", m.reloadProgress()));
+				w.writeU8Checked("reserve_drones", m.reserveDrones());
+			}
+			case UavSpawn m -> {
+				w.writeU8(0x18);
+				encodeUavSpawn(w, m);
+			}
+			case UavStateBatch m -> {
+				w.writeU8(0x19);
+				encodeUavStateBatch(w, m);
+			}
+			case UavDespawn m -> {
+				w.writeU8(0x1A);
+				w.writeU32(m.uavId());
+				w.writeU8(validateTagMax("reason", m.reason(), 5));
+				w.writeVec3d("pos", m.pos());
+				w.writeVec3f("normal", m.normal());
+				w.writeOpt(m.hitVehicleId(), (writer, id) -> writer.writeU32(id));
+				w.writeBool(m.warheadDetonated());
+			}
 			case BlastWaveEvent m -> {
 				w.writeU8(0x1B);
 				w.writeVec3d("origin", m.origin());
 				w.writeF32("tnt_eq_kg", validateNonNegative("tnt_eq_kg", m.tntEqKg()));
 				w.writeVec3f("dir", m.dir());
 				w.writeF32("directivity", validateNonNegative("directivity", m.directivity()));
-				w.writeU8(validateTagMax("source_kind", m.sourceKind(), 2));
+				w.writeU8(validateTagMax("source_kind", m.sourceKind(), 5));
 				w.writeF32("max_radius_m", validateNonNegative("max_radius_m", m.maxRadiusM()));
 				w.writeU32(m.emittedTick());
+			}
+			case GrenadeEvent m -> {
+				w.writeU8(0x1C);
+				w.writeU32(m.grenadeEntityId());
+				w.writeU32(m.throwerEntityId());
+				w.writeStrMax("grenade_id", m.grenadeId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+				w.writeU8(validateTagMax("event_kind", m.eventKind(), 6));
+				w.writeVec3d("pos", m.pos());
+				w.writeVec3f("vel", m.vel());
+				w.writeVec3f("normal", m.normal());
+				w.writeF32("remaining_fuze_s", validateNonNegative("remaining_fuze_s", m.remainingFuzeS()));
+			}
+			case UavDropProjectile m -> {
+				w.writeU8(0x1D);
+				w.writeU32(m.dropId());
+				w.writeU32(m.sourceUavId());
+				w.writeStrMax("ordnance_id", m.ordnanceId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+				w.writeU8(validateTagMax("event_kind", m.eventKind(), 2));
+				w.writeVec3d("pos", m.pos());
+				w.writeVec3f("vel", m.vel());
+				w.writeF32("remaining_fuze_s", validateNonNegative("remaining_fuze_s", m.remainingFuzeS()));
+			}
+			case FpvLinkTelemetry m -> {
+				w.writeU8(0x1E);
+				encodeFpvLinkTelemetry(w, m);
+			}
+			case FuelFirePatchSync m -> {
+				w.writeU8(0x1F);
+				w.writeListU8("patches", m.patches(), Sector0Limits.MAX_FUEL_FIRE_PATCHES, (writer, p) -> {
+					writer.writeU32(p.patchId());
+					writer.writeVec3d("pos", p.pos());
+					writer.writeF32("radius_m", validateNonNegative("radius_m", p.radiusM()));
+					writer.writeF32("remaining_s", validateNonNegative("remaining_s", p.remainingS()));
+				});
+			}
+			case FiberFilamentSync m -> {
+				w.writeU8(0x20);
+				w.writeU32(m.uavId());
+				w.writeBool(m.snapped());
+				w.writeF32("total_length_m", validateNonNegative("total_length_m", m.totalLengthM()));
+				w.writeListU8("nodes", m.nodes(), Sector0Limits.MAX_FIBER_NODES,
+					(writer, node) -> writer.writeVec3f("node", node));
 			}
 			case RadioUdpSession m -> {
 				w.writeU8(0x21);
@@ -548,6 +761,10 @@ public final class Sector0Codec {
 			case EwJammerRadioSync m -> {
 				w.writeU8(0x25);
 				encodeEwJammerRadioSync(w, m);
+			}
+			case PeerUavVisualSync m -> {
+				w.writeU8(0x26);
+				encodePeerUavVisualSync(w, m);
 			}
 		}
 		return w.finish();
@@ -688,14 +905,70 @@ public final class Sector0Codec {
 				r.readU8(),
 				r.readBytes("zlib_payload", Sector0Limits.MAX_MAP_TILE_BYTES)
 			);
+			case 0x17 -> new UavLauncherState(
+				r.readU32(),
+				r.readU8(),
+				r.readStrMax("spec_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+				r.readVec3d("pos"),
+				r.readF32("yaw_rad"),
+				validateTagMax("state", r.readU8(), 4),
+				validateUnitProgress("reload_progress", r.readF32("reload_progress")),
+				r.readU8()
+			);
+			case 0x18 -> decodeUavSpawn(r);
+			case 0x19 -> decodeUavStateBatch(r);
+			case 0x1A -> new UavDespawn(
+				r.readU32(),
+				validateTagMax("reason", r.readU8(), 5),
+				r.readVec3d("pos"),
+				r.readVec3f("normal"),
+				r.readOpt("hit_vehicle_id", Reader::readU32),
+				r.readBool("warhead_detonated")
+			);
 			case 0x1B -> new BlastWaveEvent(
 				r.readVec3d("origin"),
 				validateNonNegative("tnt_eq_kg", r.readF32("tnt_eq_kg")),
 				r.readVec3f("dir"),
 				validateNonNegative("directivity", r.readF32("directivity")),
-				validateTagMax("source_kind", r.readU8(), 2),
+				validateTagMax("source_kind", r.readU8(), 5),
 				validateNonNegative("max_radius_m", r.readF32("max_radius_m")),
 				r.readU32()
+			);
+			case 0x1C -> new GrenadeEvent(
+				r.readU32(),
+				r.readU32(),
+				r.readStrMax("grenade_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+				validateTagMax("event_kind", r.readU8(), 6),
+				r.readVec3d("pos"),
+				r.readVec3f("vel"),
+				r.readVec3f("normal"),
+				validateNonNegative("remaining_fuze_s", r.readF32("remaining_fuze_s"))
+			);
+			case 0x1D -> new UavDropProjectile(
+				r.readU32(),
+				r.readU32(),
+				r.readStrMax("ordnance_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+				validateTagMax("event_kind", r.readU8(), 2),
+				r.readVec3d("pos"),
+				r.readVec3f("vel"),
+				validateNonNegative("remaining_fuze_s", r.readF32("remaining_fuze_s"))
+			);
+			case 0x1E -> decodeFpvLinkTelemetry(r);
+			case 0x1F -> new FuelFirePatchSync(r.readListU8(
+				"patches",
+				Sector0Limits.MAX_FUEL_FIRE_PATCHES,
+				reader -> new FuelFirePatchEntry(
+					reader.readU32(),
+					reader.readVec3d("pos"),
+					validateNonNegative("radius_m", reader.readF32("radius_m")),
+					validateNonNegative("remaining_s", reader.readF32("remaining_s"))
+				)
+			));
+			case 0x20 -> new FiberFilamentSync(
+				r.readU32(),
+				r.readBool("snapped"),
+				validateNonNegative("total_length_m", r.readF32("total_length_m")),
+				r.readListU8("nodes", Sector0Limits.MAX_FIBER_NODES, reader -> reader.readVec3f("node"))
 			);
 			case 0x21 -> new RadioUdpSession(
 				r.readU16(),
@@ -711,6 +984,7 @@ public final class Sector0Codec {
 				validateFreqKhz("current_freq_khz", r.readU32())
 			);
 			case 0x25 -> decodeEwJammerRadioSync(r);
+			case 0x26 -> decodePeerUavVisualSync(r);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -1098,14 +1372,19 @@ public final class Sector0Codec {
 		);
 	}
 
-	private static float validateUnitProgress(String field, float v) throws Sector0ProtocolException {
+	private static float validateRangeF32(String field, float v, float min, float max)
+		throws Sector0ProtocolException {
 		if (!Float.isFinite(v)) {
 			throw new Sector0ProtocolException("non-finite float in " + field);
 		}
-		if (v < 0.0f || v > 1.0f) {
+		if (v < min || v > max) {
 			throw new Sector0ProtocolException("out of range " + field + ": " + v);
 		}
 		return v;
+	}
+
+	private static float validateUnitProgress(String field, float v) throws Sector0ProtocolException {
+		return validateRangeF32(field, v, 0.0f, 1.0f);
 	}
 
 	private static float validateNonNegative(String field, float v) throws Sector0ProtocolException {
@@ -1313,6 +1592,200 @@ public final class Sector0Codec {
 			validateBatteryRatio("battery_ratio", reader.readF32("battery_ratio")),
 			validateUnitProgress("hp_ratio", reader.readF32("hp_ratio")),
 			reader.readBool("just_destroyed")
+		)));
+	}
+
+	private static void encodeUavWaypoints(Writer w, List<UavWaypointEntry> waypoints)
+		throws Sector0ProtocolException {
+		w.writeListU8("waypoints", waypoints, Sector0Limits.MAX_UAV_WAYPOINTS, (writer, wp) -> {
+			writer.writeF64("x", wp.x());
+			writer.writeF64("z", wp.z());
+			writer.writeF32("cruise_alt_m", validateRangeF32("cruise_alt_m", wp.cruiseAltM(), 20.0f, 300.0f));
+		});
+	}
+
+	private static List<UavWaypointEntry> decodeUavWaypoints(Reader r) throws Sector0ProtocolException {
+		return r.readListU8("waypoints", Sector0Limits.MAX_UAV_WAYPOINTS, reader -> new UavWaypointEntry(
+			reader.readF64("x"),
+			reader.readF64("z"),
+			validateRangeF32("cruise_alt_m", reader.readF32("cruise_alt_m"), 20.0f, 300.0f)
+		));
+	}
+
+	private static void encodeUavLaunchOrder(Writer w, UavLaunchOrder m) throws Sector0ProtocolException {
+		w.writeU32(m.launcherId());
+		w.writeStrMax("uav_spec_id", m.uavSpecId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+		w.writeU8(validateTagMax("terminal_mode", m.terminalMode(), 1));
+		w.writeF32(
+			"default_cruise_alt_m",
+			validateRangeF32("default_cruise_alt_m", m.defaultCruiseAltM(), 20.0f, 300.0f)
+		);
+		w.writeF32("dive_angle_deg", validateRangeF32("dive_angle_deg", m.diveAngleDeg(), 20.0f, 80.0f));
+		w.writeF32("orbit_radius_m", validateRangeF32("orbit_radius_m", m.orbitRadiusM(), 50.0f, 300.0f));
+		encodeUavWaypoints(w, m.waypoints());
+		w.writeVec3d("target_pos", m.targetPos());
+	}
+
+	private static UavLaunchOrder decodeUavLaunchOrder(Reader r) throws Sector0ProtocolException {
+		return new UavLaunchOrder(
+			r.readU32(),
+			r.readStrMax("uav_spec_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+			validateTagMax("terminal_mode", r.readU8(), 1),
+			validateRangeF32("default_cruise_alt_m", r.readF32("default_cruise_alt_m"), 20.0f, 300.0f),
+			validateRangeF32("dive_angle_deg", r.readF32("dive_angle_deg"), 20.0f, 80.0f),
+			validateRangeF32("orbit_radius_m", r.readF32("orbit_radius_m"), 50.0f, 300.0f),
+			decodeUavWaypoints(r),
+			r.readVec3d("target_pos")
+		);
+	}
+
+	private static void encodeUavSpawn(Writer w, UavSpawn m) throws Sector0ProtocolException {
+		w.writeU32(m.uavId());
+		w.writeU32(m.ownerLauncherId());
+		w.writeU32(m.ownerEntityId());
+		w.writeU8Checked("team_id", m.teamId());
+		w.writeStrMax("spec_id", m.specId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+		w.writeStrMax("payload_id", m.payloadId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+		w.writeU16Checked("flags", m.flags());
+		w.writeVec3d("pos", m.pos());
+		w.writeVec3f("vel", m.vel());
+		w.writeF32("yaw_rad", m.yawRad());
+		w.writeF32("pitch_rad", m.pitchRad());
+		w.writeF32("roll_rad", m.rollRad());
+		w.writeU8(validateTagMax("terminal_mode", m.terminalMode(), 1));
+		w.writeF32("orbit_radius_m", validateNonNegative("orbit_radius_m", m.orbitRadiusM()));
+		encodeUavWaypoints(w, m.waypoints());
+		w.writeVec3d("target_pos", m.targetPos());
+	}
+
+	private static UavSpawn decodeUavSpawn(Reader r) throws Sector0ProtocolException {
+		return new UavSpawn(
+			r.readU32(),
+			r.readU32(),
+			r.readU32(),
+			r.readU8(),
+			r.readStrMax("spec_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+			r.readStrMax("payload_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+			r.readU16(),
+			r.readVec3d("pos"),
+			r.readVec3f("vel"),
+			r.readF32("yaw_rad"),
+			r.readF32("pitch_rad"),
+			r.readF32("roll_rad"),
+			validateTagMax("terminal_mode", r.readU8(), 1),
+			validateNonNegative("orbit_radius_m", r.readF32("orbit_radius_m")),
+			decodeUavWaypoints(r),
+			r.readVec3d("target_pos")
+		);
+	}
+
+	private static void encodeUavStateBatch(Writer w, UavStateBatch m) throws Sector0ProtocolException {
+		w.writeListU8("entries", m.entries(), Sector0Limits.MAX_UAV_STATES, (writer, e) -> {
+			writer.writeU32(e.uavId());
+			writer.writeVec3d("pos", e.pos());
+			writer.writeVec3f("vel", e.vel());
+			writer.writeF32("yaw_rad", e.yawRad());
+			writer.writeF32("pitch_rad", e.pitchRad());
+			writer.writeF32("roll_rad", e.rollRad());
+			writer.writeF32("elevon_left_rad", e.elevonLeftRad());
+			writer.writeF32("elevon_right_rad", e.elevonRightRad());
+			writer.writeF32("gimbal_yaw_rad", e.gimbalYawRad());
+			writer.writeF32("gimbal_pitch_rad", e.gimbalPitchRad());
+			writer.writeF32("prop_rpm", validateNonNegative("prop_rpm", e.propRpm()));
+			writer.writeU8(e.flightPhase().wireTag());
+			writer.writeU16Checked("flags", e.flags());
+			writer.writeF32("remaining_fuel_s", validateNonNegative("remaining_fuel_s", e.remainingFuelS()));
+			writer.writeU8Checked("active_waypoint_idx", e.activeWaypointIdx());
+		});
+	}
+
+	private static UavStateBatch decodeUavStateBatch(Reader r) throws Sector0ProtocolException {
+		return new UavStateBatch(r.readListU8("entries", Sector0Limits.MAX_UAV_STATES, reader -> new UavStateEntry(
+			reader.readU32(),
+			reader.readVec3d("pos"),
+			reader.readVec3f("vel"),
+			reader.readF32("yaw_rad"),
+			reader.readF32("pitch_rad"),
+			reader.readF32("roll_rad"),
+			reader.readF32("elevon_left_rad"),
+			reader.readF32("elevon_right_rad"),
+			reader.readF32("gimbal_yaw_rad"),
+			reader.readF32("gimbal_pitch_rad"),
+			validateNonNegative("prop_rpm", reader.readF32("prop_rpm")),
+			UavFlightPhase.fromWire(reader.readU8()),
+			reader.readU16(),
+			validateNonNegative("remaining_fuel_s", reader.readF32("remaining_fuel_s")),
+			reader.readU8()
+		)));
+	}
+
+	private static void encodeFpvLinkTelemetry(Writer w, FpvLinkTelemetry m) throws Sector0ProtocolException {
+		w.writeU32(m.uavId());
+		w.writeU8(validateTagMax("signal_mode", m.signalMode(), 3));
+		w.writeF32("link_q", validateUnitProgress("link_q", m.linkQ()));
+		w.writeF32("jammer_intensity", validateUnitProgress("jammer_intensity", m.jammerIntensity()));
+		w.writeBool(m.fiberOptic());
+		w.writeF32("fiber_used_m", validateNonNegative("fiber_used_m", m.fiberUsedM()));
+		w.writeF32("fiber_max_m", validateNonNegative("fiber_max_m", m.fiberMaxM()));
+		w.writeF32("fiber_tension_01", validateUnitProgress("fiber_tension_01", m.fiberTension01()));
+		w.writeF32("battery_ratio", validateUnitProgress("battery_ratio", m.batteryRatio()));
+		w.writeF32("agl_altitude_m", m.aglAltitudeM());
+		w.writeF32("drop_fall_time_s", validateNonNegative("drop_fall_time_s", m.dropFallTimeS()));
+		w.writeU32(m.opticalLockVehicleId());
+		w.writeVec3d("optical_lock_world_pos", m.opticalLockWorldPos());
+		w.writeU8Checked("remaining_drops", m.remainingDrops());
+		w.writeStrMax("loaded_payload_id", m.loadedPayloadId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+	}
+
+	private static FpvLinkTelemetry decodeFpvLinkTelemetry(Reader r) throws Sector0ProtocolException {
+		return new FpvLinkTelemetry(
+			r.readU32(),
+			validateTagMax("signal_mode", r.readU8(), 3),
+			validateUnitProgress("link_q", r.readF32("link_q")),
+			validateUnitProgress("jammer_intensity", r.readF32("jammer_intensity")),
+			r.readBool("fiber_optic"),
+			validateNonNegative("fiber_used_m", r.readF32("fiber_used_m")),
+			validateNonNegative("fiber_max_m", r.readF32("fiber_max_m")),
+			validateUnitProgress("fiber_tension_01", r.readF32("fiber_tension_01")),
+			validateUnitProgress("battery_ratio", r.readF32("battery_ratio")),
+			r.readF32("agl_altitude_m"),
+			validateNonNegative("drop_fall_time_s", r.readF32("drop_fall_time_s")),
+			r.readU32(),
+			r.readVec3d("optical_lock_world_pos"),
+			r.readU8(),
+			r.readStrMax("loaded_payload_id", Sector0Limits.MAX_ORDNANCE_ID_LEN)
+		);
+	}
+
+	private static void encodePeerUavVisualSync(Writer w, PeerUavVisualSync m) throws Sector0ProtocolException {
+		w.writeListU8("peers", m.peers(), Sector0Limits.MAX_PEER_UAV_VISUALS, (writer, p) -> {
+			writer.writeU32(p.entityId());
+			writer.writeStrMax("held_item_id", p.heldItemId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+			writer.writeBool(p.gogglesWorn());
+			writer.writeBool(p.gogglesDown());
+			writer.writeBool(p.operatorLive());
+			writer.writeF32("stick_left_x", validateRangeF32("stick_left_x", p.stickLeftX(), -1.0f, 1.0f));
+			writer.writeF32("stick_left_y", validateRangeF32("stick_left_y", p.stickLeftY(), -1.0f, 1.0f));
+			writer.writeF32("stick_right_x", validateRangeF32("stick_right_x", p.stickRightX(), -1.0f, 1.0f));
+			writer.writeF32("stick_right_y", validateRangeF32("stick_right_y", p.stickRightY(), -1.0f, 1.0f));
+			writer.writeBool(p.grenadePinPulled());
+			writer.writeBool(p.grenadeSpoonPopped());
+		});
+	}
+
+	private static PeerUavVisualSync decodePeerUavVisualSync(Reader r) throws Sector0ProtocolException {
+		return new PeerUavVisualSync(r.readListU8("peers", Sector0Limits.MAX_PEER_UAV_VISUALS, reader -> new PeerUavVisualEntry(
+			reader.readU32(),
+			reader.readStrMax("held_item_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+			reader.readBool("goggles_worn"),
+			reader.readBool("goggles_down"),
+			reader.readBool("operator_live"),
+			validateRangeF32("stick_left_x", reader.readF32("stick_left_x"), -1.0f, 1.0f),
+			validateRangeF32("stick_left_y", reader.readF32("stick_left_y"), -1.0f, 1.0f),
+			validateRangeF32("stick_right_x", reader.readF32("stick_right_x"), -1.0f, 1.0f),
+			validateRangeF32("stick_right_y", reader.readF32("stick_right_y"), -1.0f, 1.0f),
+			reader.readBool("grenade_pin_pulled"),
+			reader.readBool("grenade_spoon_popped")
 		)));
 	}
 

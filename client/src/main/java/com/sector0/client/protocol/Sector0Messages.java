@@ -267,6 +267,35 @@ public final class Sector0Messages {
 		}
 	}
 
+	public enum UavFlightPhase implements WireTagged {
+		RATO_BOOST(0),
+		CLIMB(1),
+		CRUISE(2),
+		LOITER_ORBIT(3),
+		TERMINAL_DIVE(4),
+		BURNING_SPIRAL(5),
+		MANUAL_FPV_FLIGHT(6),
+		MANUAL_HOVER_RECON(7),
+		OPTICAL_TERMINAL_LOCK(8),
+		FAILSAFE_RTH_OR_HOVER(9),
+		HAND_LAUNCH_CLIMB(10);
+
+		private final int wireTag;
+
+		UavFlightPhase(int wireTag) {
+			this.wireTag = wireTag;
+		}
+
+		@Override
+		public int wireTag() {
+			return wireTag;
+		}
+
+		public static UavFlightPhase fromWire(int raw) throws Sector0ProtocolException {
+			return fromWireTag(values(), raw, "flight_phase");
+		}
+	}
+
 	private static float[] copyVec3(float[] vec, String name) {
 		Objects.requireNonNull(vec, name);
 		if (vec.length != 3) {
@@ -353,7 +382,10 @@ public final class Sector0Messages {
 	public sealed interface ClientMessage permits
 		VehicleInput, SeatAction, LrfPing, SmokeDeploy, FireExtinguisher,
 		DeployToggle, IndirectAimRequest, IndirectFireOrder, ManualQuadrantInput,
-		SpotTargetRequest, MapTilesRequest, StrategicViewCenter,
+		SpotTargetRequest, MapTilesRequest,
+		UavLauncherInteract, UavLaunchOrder, UavCommand, ThrowGrenade, UavEquipmentAction,
+		FpvControlInput, UavGimbalControl, UavPayloadDrop, UavCameraSwitch,
+		StrategicViewCenter,
 		RadioDeviceControl, RadioPttState, EwJammerConfig, EwJammerMountAction, RadioUdpAuthRequest {
 	}
 
@@ -646,8 +678,12 @@ public final class Sector0Messages {
 		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy,
 		RagdollNpcBatch, RagdollNpcDespawn, VehicleHitDecal, VehicleCue,
 		IndirectSolution, TacticalMapSnapshot, ProjectileUpdateBatch, BackblastEvent,
-		SpotFeedback, MapTileChunk, BlastWaveEvent,
-		RadioUdpSession, RadioStateSync, RadioSpectrumSnapshot, RadioScanResult, EwJammerRadioSync {
+		SpotFeedback, MapTileChunk,
+		UavLauncherState, UavSpawn, UavStateBatch, UavDespawn,
+		BlastWaveEvent, GrenadeEvent, UavDropProjectile, FpvLinkTelemetry,
+		FuelFirePatchSync, FiberFilamentSync,
+		RadioUdpSession, RadioStateSync, RadioSpectrumSnapshot, RadioScanResult, EwJammerRadioSync,
+		PeerUavVisualSync {
 	}
 
 	public record VehicleSpawn(
@@ -1924,6 +1960,9 @@ public final class Sector0Messages {
 		public static final int SOURCE_EXPLOSION = 0;
 		public static final int SOURCE_CANNON_MUZZLE = 1;
 		public static final int SOURCE_BACKBLAST = 2;
+		public static final int SOURCE_RATO_LAUNCH = 3;
+		public static final int SOURCE_SHAHED_DETONATION = 4;
+		public static final int SOURCE_GRENADE_BLAST = 5;
 
 		public BlastWaveEvent {
 			origin = copyVec3(origin, "origin");
@@ -2109,6 +2148,659 @@ public final class Sector0Messages {
 	public record EwJammerRadioSync(List<EwJammerEntry> jammers) implements ServerMessage {
 		public EwJammerRadioSync {
 			jammers = List.copyOf(Objects.requireNonNull(jammers, "jammers"));
+		}
+	}
+
+	public record UavWaypointEntry(
+		double x,
+		double z,
+		float cruiseAltM
+	) {
+	}
+
+	public record UavLauncherInteract(
+		int launcherId,
+		int action,
+		float targetYawRad
+	) implements ClientMessage {
+	}
+
+	public record UavLaunchOrder(
+		int launcherId,
+		String uavSpecId,
+		int terminalMode,
+		float defaultCruiseAltM,
+		float diveAngleDeg,
+		float orbitRadiusM,
+		List<UavWaypointEntry> waypoints,
+		double[] targetPos
+	) implements ClientMessage {
+		public UavLaunchOrder {
+			Objects.requireNonNull(uavSpecId, "uavSpecId");
+			waypoints = List.copyOf(Objects.requireNonNull(waypoints, "waypoints"));
+			targetPos = copyVec3(targetPos, "targetPos");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof UavLaunchOrder other
+				&& launcherId == other.launcherId
+				&& uavSpecId.equals(other.uavSpecId)
+				&& terminalMode == other.terminalMode
+				&& Float.compare(defaultCruiseAltM, other.defaultCruiseAltM) == 0
+				&& Float.compare(diveAngleDeg, other.diveAngleDeg) == 0
+				&& Float.compare(orbitRadiusM, other.orbitRadiusM) == 0
+				&& waypoints.equals(other.waypoints)
+				&& Arrays.equals(targetPos, other.targetPos);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				launcherId, uavSpecId, terminalMode, defaultCruiseAltM,
+				diveAngleDeg, orbitRadiusM, waypoints, Arrays.hashCode(targetPos)
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "UavLaunchOrder[launcherId=" + launcherId + ", uavSpecId=" + uavSpecId
+				+ ", terminalMode=" + terminalMode + ", waypoints=" + waypoints.size() + "]";
+		}
+	}
+
+	public record UavCommand(
+		int uavId,
+		int action,
+		Optional<double[]> newTargetPos
+	) implements ClientMessage {
+		public UavCommand {
+			Objects.requireNonNull(newTargetPos, "newTargetPos");
+			newTargetPos = newTargetPos.map(pt -> copyVec3(pt, "newTargetPos"));
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof UavCommand other
+				&& uavId == other.uavId
+				&& action == other.action
+				&& optDoubleArrayEqual(newTargetPos, other.newTargetPos);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(uavId, action, optDoubleArrayHash(newTargetPos));
+		}
+
+		@Override
+		public String toString() {
+			return "UavCommand[uavId=" + uavId + ", action=" + action + "]";
+		}
+	}
+
+	public record ThrowGrenade(
+		String grenadeId,
+		int action,
+		double[] eyePos,
+		float[] throwDir
+	) implements ClientMessage {
+		public ThrowGrenade {
+			Objects.requireNonNull(grenadeId, "grenadeId");
+			eyePos = copyVec3(eyePos, "eyePos");
+			throwDir = copyVec3(throwDir, "throwDir");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof ThrowGrenade other
+				&& grenadeId.equals(other.grenadeId)
+				&& action == other.action
+				&& Arrays.equals(eyePos, other.eyePos)
+				&& Arrays.equals(throwDir, other.throwDir);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(grenadeId, action, Arrays.hashCode(eyePos), Arrays.hashCode(throwDir));
+		}
+
+		@Override
+		public String toString() {
+			return "ThrowGrenade[grenadeId=" + grenadeId + ", action=" + action + "]";
+		}
+	}
+
+	public record UavEquipmentAction(
+		int action,
+		int targetUavId,
+		double[] eyePos,
+		float[] lookDir,
+		String droneId,
+		boolean batteryInstalled,
+		String payloadId,
+		boolean fiberSpool
+	) implements ClientMessage {
+		public UavEquipmentAction {
+			eyePos = copyVec3(eyePos, "eyePos");
+			lookDir = copyVec3(lookDir, "lookDir");
+			Objects.requireNonNull(droneId, "droneId");
+			Objects.requireNonNull(payloadId, "payloadId");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof UavEquipmentAction other
+				&& action == other.action
+				&& targetUavId == other.targetUavId
+				&& Arrays.equals(eyePos, other.eyePos)
+				&& Arrays.equals(lookDir, other.lookDir)
+				&& droneId.equals(other.droneId)
+				&& batteryInstalled == other.batteryInstalled
+				&& payloadId.equals(other.payloadId)
+				&& fiberSpool == other.fiberSpool;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				action, targetUavId, Arrays.hashCode(eyePos), Arrays.hashCode(lookDir),
+				droneId, batteryInstalled, payloadId, fiberSpool
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "UavEquipmentAction[action=" + action + ", targetUavId=" + targetUavId
+				+ ", droneId=" + droneId + ", batteryInstalled=" + batteryInstalled
+				+ ", payloadId=" + payloadId + ", fiberSpool=" + fiberSpool + "]";
+		}
+	}
+
+	public record FpvControlInput(
+		int uavId,
+		int seq,
+		int flightMode,
+		float throttle,
+		float pitch,
+		float roll,
+		float yaw,
+		float camTiltDeg,
+		int flags
+	) implements ClientMessage {
+	}
+
+	public record UavGimbalControl(
+		int uavId,
+		float gimbalYawRad,
+		float gimbalPitchRad,
+		int zoomIndex,
+		int sensorMode,
+		int action
+	) implements ClientMessage {
+	}
+
+	public record UavPayloadDrop(
+		int uavId,
+		int slotIndex
+	) implements ClientMessage {
+	}
+
+	public record UavCameraSwitch(
+		int action,
+		int uavId
+	) implements ClientMessage {
+	}
+
+	public record UavLauncherState(
+		int launcherId,
+		int teamId,
+		String specId,
+		double[] pos,
+		float yawRad,
+		int state,
+		float reloadProgress,
+		int reserveDrones
+	) implements ServerMessage {
+		public UavLauncherState {
+			Objects.requireNonNull(specId, "specId");
+			pos = copyVec3(pos, "pos");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof UavLauncherState other
+				&& launcherId == other.launcherId
+				&& teamId == other.teamId
+				&& specId.equals(other.specId)
+				&& Arrays.equals(pos, other.pos)
+				&& Float.compare(yawRad, other.yawRad) == 0
+				&& state == other.state
+				&& Float.compare(reloadProgress, other.reloadProgress) == 0
+				&& reserveDrones == other.reserveDrones;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				launcherId, teamId, specId, Arrays.hashCode(pos),
+				yawRad, state, reloadProgress, reserveDrones
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "UavLauncherState[launcherId=" + launcherId + ", specId=" + specId + ", state=" + state + "]";
+		}
+	}
+
+	public record UavSpawn(
+		int uavId,
+		int ownerLauncherId,
+		int ownerEntityId,
+		int teamId,
+		String specId,
+		String payloadId,
+		int flags,
+		double[] pos,
+		float[] vel,
+		float yawRad,
+		float pitchRad,
+		float rollRad,
+		int terminalMode,
+		float orbitRadiusM,
+		List<UavWaypointEntry> waypoints,
+		double[] targetPos
+	) implements ServerMessage {
+		public UavSpawn {
+			Objects.requireNonNull(specId, "specId");
+			Objects.requireNonNull(payloadId, "payloadId");
+			pos = copyVec3(pos, "pos");
+			vel = copyVec3(vel, "vel");
+			waypoints = List.copyOf(Objects.requireNonNull(waypoints, "waypoints"));
+			targetPos = copyVec3(targetPos, "targetPos");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof UavSpawn other
+				&& uavId == other.uavId
+				&& ownerLauncherId == other.ownerLauncherId
+				&& ownerEntityId == other.ownerEntityId
+				&& teamId == other.teamId
+				&& specId.equals(other.specId)
+				&& payloadId.equals(other.payloadId)
+				&& flags == other.flags
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(vel, other.vel)
+				&& Float.compare(yawRad, other.yawRad) == 0
+				&& Float.compare(pitchRad, other.pitchRad) == 0
+				&& Float.compare(rollRad, other.rollRad) == 0
+				&& terminalMode == other.terminalMode
+				&& Float.compare(orbitRadiusM, other.orbitRadiusM) == 0
+				&& waypoints.equals(other.waypoints)
+				&& Arrays.equals(targetPos, other.targetPos);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				uavId, ownerLauncherId, ownerEntityId, teamId, specId, payloadId, flags,
+				Arrays.hashCode(pos), Arrays.hashCode(vel), yawRad, pitchRad, rollRad,
+				terminalMode, orbitRadiusM, waypoints, Arrays.hashCode(targetPos)
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "UavSpawn[uavId=" + uavId + ", specId=" + specId + ", payloadId=" + payloadId + "]";
+		}
+	}
+
+	public record UavStateEntry(
+		int uavId,
+		double[] pos,
+		float[] vel,
+		float yawRad,
+		float pitchRad,
+		float rollRad,
+		float elevonLeftRad,
+		float elevonRightRad,
+		float gimbalYawRad,
+		float gimbalPitchRad,
+		float propRpm,
+		UavFlightPhase flightPhase,
+		int flags,
+		float remainingFuelS,
+		int activeWaypointIdx
+	) {
+		public UavStateEntry {
+			pos = copyVec3(pos, "pos");
+			vel = copyVec3(vel, "vel");
+			Objects.requireNonNull(flightPhase, "flightPhase");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof UavStateEntry other
+				&& uavId == other.uavId
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(vel, other.vel)
+				&& Float.compare(yawRad, other.yawRad) == 0
+				&& Float.compare(pitchRad, other.pitchRad) == 0
+				&& Float.compare(rollRad, other.rollRad) == 0
+				&& Float.compare(elevonLeftRad, other.elevonLeftRad) == 0
+				&& Float.compare(elevonRightRad, other.elevonRightRad) == 0
+				&& Float.compare(gimbalYawRad, other.gimbalYawRad) == 0
+				&& Float.compare(gimbalPitchRad, other.gimbalPitchRad) == 0
+				&& Float.compare(propRpm, other.propRpm) == 0
+				&& flightPhase == other.flightPhase
+				&& flags == other.flags
+				&& Float.compare(remainingFuelS, other.remainingFuelS) == 0
+				&& activeWaypointIdx == other.activeWaypointIdx;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				uavId, Arrays.hashCode(pos), Arrays.hashCode(vel),
+				yawRad, pitchRad, rollRad, elevonLeftRad, elevonRightRad,
+				gimbalYawRad, gimbalPitchRad, propRpm, flightPhase, flags,
+				remainingFuelS, activeWaypointIdx
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "UavStateEntry[uavId=" + uavId + ", flightPhase=" + flightPhase + ", flags=0x"
+				+ Integer.toHexString(flags) + "]";
+		}
+	}
+
+	public record UavStateBatch(List<UavStateEntry> entries) implements ServerMessage {
+		public UavStateBatch {
+			entries = List.copyOf(Objects.requireNonNull(entries, "entries"));
+		}
+	}
+
+	public record UavDespawn(
+		int uavId,
+		int reason,
+		double[] pos,
+		float[] normal,
+		Optional<Integer> hitVehicleId,
+		boolean warheadDetonated
+	) implements ServerMessage {
+		public UavDespawn {
+			pos = copyVec3(pos, "pos");
+			normal = copyVec3(normal, "normal");
+			Objects.requireNonNull(hitVehicleId, "hitVehicleId");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof UavDespawn other
+				&& uavId == other.uavId
+				&& reason == other.reason
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(normal, other.normal)
+				&& hitVehicleId.equals(other.hitVehicleId)
+				&& warheadDetonated == other.warheadDetonated;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				uavId, reason, Arrays.hashCode(pos), Arrays.hashCode(normal),
+				hitVehicleId, warheadDetonated
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "UavDespawn[uavId=" + uavId + ", reason=" + reason
+				+ ", warheadDetonated=" + warheadDetonated + "]";
+		}
+	}
+
+	public record GrenadeEvent(
+		int grenadeEntityId,
+		int throwerEntityId,
+		String grenadeId,
+		int eventKind,
+		double[] pos,
+		float[] vel,
+		float[] normal,
+		float remainingFuzeS
+	) implements ServerMessage {
+		public GrenadeEvent {
+			Objects.requireNonNull(grenadeId, "grenadeId");
+			pos = copyVec3(pos, "pos");
+			vel = copyVec3(vel, "vel");
+			normal = copyVec3(normal, "normal");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof GrenadeEvent other
+				&& grenadeEntityId == other.grenadeEntityId
+				&& throwerEntityId == other.throwerEntityId
+				&& grenadeId.equals(other.grenadeId)
+				&& eventKind == other.eventKind
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(vel, other.vel)
+				&& Arrays.equals(normal, other.normal)
+				&& Float.compare(remainingFuzeS, other.remainingFuzeS) == 0;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				grenadeEntityId, throwerEntityId, grenadeId, eventKind,
+				Arrays.hashCode(pos), Arrays.hashCode(vel), Arrays.hashCode(normal), remainingFuzeS
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "GrenadeEvent[grenadeEntityId=" + grenadeEntityId + ", grenadeId=" + grenadeId
+				+ ", eventKind=" + eventKind + "]";
+		}
+	}
+
+	public record UavDropProjectile(
+		int dropId,
+		int sourceUavId,
+		String ordnanceId,
+		int eventKind,
+		double[] pos,
+		float[] vel,
+		float remainingFuzeS
+	) implements ServerMessage {
+		public UavDropProjectile {
+			Objects.requireNonNull(ordnanceId, "ordnanceId");
+			pos = copyVec3(pos, "pos");
+			vel = copyVec3(vel, "vel");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof UavDropProjectile other
+				&& dropId == other.dropId
+				&& sourceUavId == other.sourceUavId
+				&& ordnanceId.equals(other.ordnanceId)
+				&& eventKind == other.eventKind
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(vel, other.vel)
+				&& Float.compare(remainingFuzeS, other.remainingFuzeS) == 0;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				dropId, sourceUavId, ordnanceId, eventKind,
+				Arrays.hashCode(pos), Arrays.hashCode(vel), remainingFuzeS
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "UavDropProjectile[dropId=" + dropId + ", ordnanceId=" + ordnanceId
+				+ ", eventKind=" + eventKind + "]";
+		}
+	}
+
+	public record FpvLinkTelemetry(
+		int uavId,
+		int signalMode,
+		float linkQ,
+		float jammerIntensity,
+		boolean fiberOptic,
+		float fiberUsedM,
+		float fiberMaxM,
+		float fiberTension01,
+		float batteryRatio,
+		float aglAltitudeM,
+		float dropFallTimeS,
+		int opticalLockVehicleId,
+		double[] opticalLockWorldPos,
+		int remainingDrops,
+		String loadedPayloadId
+	) implements ServerMessage {
+		public FpvLinkTelemetry {
+			opticalLockWorldPos = copyVec3(opticalLockWorldPos, "opticalLockWorldPos");
+			Objects.requireNonNull(loadedPayloadId, "loadedPayloadId");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof FpvLinkTelemetry other
+				&& uavId == other.uavId
+				&& signalMode == other.signalMode
+				&& Float.compare(linkQ, other.linkQ) == 0
+				&& Float.compare(jammerIntensity, other.jammerIntensity) == 0
+				&& fiberOptic == other.fiberOptic
+				&& Float.compare(fiberUsedM, other.fiberUsedM) == 0
+				&& Float.compare(fiberMaxM, other.fiberMaxM) == 0
+				&& Float.compare(fiberTension01, other.fiberTension01) == 0
+				&& Float.compare(batteryRatio, other.batteryRatio) == 0
+				&& Float.compare(aglAltitudeM, other.aglAltitudeM) == 0
+				&& Float.compare(dropFallTimeS, other.dropFallTimeS) == 0
+				&& opticalLockVehicleId == other.opticalLockVehicleId
+				&& Arrays.equals(opticalLockWorldPos, other.opticalLockWorldPos)
+				&& remainingDrops == other.remainingDrops
+				&& loadedPayloadId.equals(other.loadedPayloadId);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				uavId, signalMode, linkQ, jammerIntensity, fiberOptic,
+				fiberUsedM, fiberMaxM, fiberTension01, batteryRatio, aglAltitudeM,
+				dropFallTimeS, opticalLockVehicleId, Arrays.hashCode(opticalLockWorldPos),
+				remainingDrops, loadedPayloadId
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "FpvLinkTelemetry[uavId=" + uavId + ", signalMode=" + signalMode
+				+ ", linkQ=" + linkQ + ", fiberOptic=" + fiberOptic + "]";
+		}
+	}
+
+	public record FuelFirePatchEntry(
+		int patchId,
+		double[] pos,
+		float radiusM,
+		float remainingS
+	) {
+		public FuelFirePatchEntry {
+			pos = copyVec3(pos, "pos");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof FuelFirePatchEntry other
+				&& patchId == other.patchId
+				&& Arrays.equals(pos, other.pos)
+				&& Float.compare(radiusM, other.radiusM) == 0
+				&& Float.compare(remainingS, other.remainingS) == 0;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(patchId, Arrays.hashCode(pos), radiusM, remainingS);
+		}
+
+		@Override
+		public String toString() {
+			return "FuelFirePatchEntry[patchId=" + patchId + ", radiusM=" + radiusM + "]";
+		}
+	}
+
+	public record FuelFirePatchSync(List<FuelFirePatchEntry> patches) implements ServerMessage {
+		public FuelFirePatchSync {
+			patches = List.copyOf(Objects.requireNonNull(patches, "patches"));
+		}
+	}
+
+	public record FiberFilamentSync(
+		int uavId,
+		boolean snapped,
+		float totalLengthM,
+		List<float[]> nodes
+	) implements ServerMessage {
+		public FiberFilamentSync {
+			Objects.requireNonNull(nodes, "nodes");
+			List<float[]> copied = new ArrayList<>(nodes.size());
+			for (float[] node : nodes) {
+				copied.add(copyVec3(node, "node"));
+			}
+			nodes = List.copyOf(copied);
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof FiberFilamentSync other
+				&& uavId == other.uavId
+				&& snapped == other.snapped
+				&& Float.compare(totalLengthM, other.totalLengthM) == 0
+				&& floatListsEqual(nodes, other.nodes);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(uavId, snapped, totalLengthM, floatListsHash(nodes));
+		}
+
+		@Override
+		public String toString() {
+			return "FiberFilamentSync[uavId=" + uavId + ", snapped=" + snapped
+				+ ", nodes=" + floatListsToString(nodes) + "]";
+		}
+	}
+
+	public record PeerUavVisualEntry(
+		int entityId,
+		String heldItemId,
+		boolean gogglesWorn,
+		boolean gogglesDown,
+		boolean operatorLive,
+		float stickLeftX,
+		float stickLeftY,
+		float stickRightX,
+		float stickRightY,
+		boolean grenadePinPulled,
+		boolean grenadeSpoonPopped
+	) {
+		public PeerUavVisualEntry {
+			Objects.requireNonNull(heldItemId, "heldItemId");
+		}
+	}
+
+	public record PeerUavVisualSync(List<PeerUavVisualEntry> peers) implements ServerMessage {
+		public PeerUavVisualSync {
+			peers = List.copyOf(Objects.requireNonNull(peers, "peers"));
 		}
 	}
 }

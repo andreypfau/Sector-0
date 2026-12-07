@@ -1249,7 +1249,7 @@ class Sector0CodecTest {
 			.put((byte) 2).put((byte) 64).putShort((short) overTileBytes);
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverTile.array()));
 
-		// 0x1B BlastWaveEvent: finite floats, non-negative tnt/directivity/maxRadius, sourceKind 0..=2, truncation
+		// 0x1B BlastWaveEvent: finite floats, non-negative tnt/directivity/maxRadius, sourceKind 0..=5, truncation
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
 			new BlastWaveEvent(new double[] {Double.NaN, 0, 0}, 10f, new float[] {0, 0, -1}, 0f, 0, 100f, 1)
 		));
@@ -1263,7 +1263,7 @@ class Sector0CodecTest {
 			new BlastWaveEvent(new double[3], 10f, new float[] {0, 0, -1}, -0.1f, 0, 100f, 1)
 		));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
-			new BlastWaveEvent(new double[3], 10f, new float[] {0, 0, -1}, 0f, 3, 100f, 1)
+			new BlastWaveEvent(new double[3], 10f, new float[] {0, 0, -1}, 0f, 6, 100f, 1)
 		));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
 			new BlastWaveEvent(new double[3], 10f, new float[] {0, 0, -1}, 0f, -1, 100f, 1)
@@ -1283,7 +1283,7 @@ class Sector0CodecTest {
 			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
 		}
 		byte[] badBlastKind = validBlast.clone();
-		badBlastKind[47] = 3;
+		badBlastKind[47] = 6;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badBlastKind));
 		byte[] badBlastTnt = validBlast.clone();
 		ByteBuffer.wrap(badBlastTnt, 27, 4).order(ByteOrder.BIG_ENDIAN).putFloat(Float.POSITIVE_INFINITY);
@@ -1625,12 +1625,14 @@ class Sector0CodecTest {
 
 	@Test
 	void validatesRadioEwBoundsTagsFloatsCapsAndReservedUavGaps() throws Exception {
-		// Reserved UAV discriminant gaps must remain rejected (Pre-flight Ruling 2)
-		for (int gap : new int[] {0x0C, 0x10, 0x14, 0x1A}) {
-			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, (byte) gap}));
+		// Remaining unallocated discriminant slots must be rejected
+		for (int gap = 0x1A; gap <= 0x1F; gap++) {
+			int g = gap;
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, (byte) g}));
 		}
-		for (int gap : new int[] {0x17, 0x18, 0x1A, 0x1C, 0x20, 0x26}) {
-			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x02, (byte) gap}));
+		for (int gap = 0x27; gap <= 0x2F; gap++) {
+			int g = gap;
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x02, (byte) g}));
 		}
 
 		// RadioDeviceControl (0x15)

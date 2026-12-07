@@ -3440,7 +3440,16 @@ pub(crate) fn process_vehicle_client_packets(
             | sector0_protocol::ClientMessage::RadioPttState(_)
             | sector0_protocol::ClientMessage::EwJammerConfig(_)
             | sector0_protocol::ClientMessage::EwJammerMountAction(_)
-            | sector0_protocol::ClientMessage::RadioUdpAuthRequest(_) => {}
+            | sector0_protocol::ClientMessage::RadioUdpAuthRequest(_)
+            | sector0_protocol::ClientMessage::UavLauncherInteract(_)
+            | sector0_protocol::ClientMessage::UavLaunchOrder(_)
+            | sector0_protocol::ClientMessage::UavCommand(_)
+            | sector0_protocol::ClientMessage::ThrowGrenade(_)
+            | sector0_protocol::ClientMessage::UavEquipmentAction(_)
+            | sector0_protocol::ClientMessage::FpvControlInput(_)
+            | sector0_protocol::ClientMessage::UavGimbalControl(_)
+            | sector0_protocol::ClientMessage::UavPayloadDrop(_)
+            | sector0_protocol::ClientMessage::UavCameraSwitch(_) => {}
             sector0_protocol::ClientMessage::StrategicViewCenter(msg) => {
                 let Ok((_, _, _, _, _, med)) = players.get(pkt.entity) else {
                     continue;

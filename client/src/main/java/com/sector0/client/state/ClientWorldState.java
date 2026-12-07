@@ -13,11 +13,16 @@ import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
+import com.sector0.client.protocol.Sector0Messages.FiberFilamentSync;
+import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
+import com.sector0.client.protocol.Sector0Messages.FuelFirePatchSync;
+import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
@@ -36,6 +41,11 @@ import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.UavDespawn;
+import com.sector0.client.protocol.Sector0Messages.UavDropProjectile;
+import com.sector0.client.protocol.Sector0Messages.UavLauncherState;
+import com.sector0.client.protocol.Sector0Messages.UavSpawn;
+import com.sector0.client.protocol.Sector0Messages.UavStateBatch;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
@@ -626,6 +636,26 @@ public final class ClientWorldState {
 			case RadioScanResult ignored -> {
 			}
 			case EwJammerRadioSync ignored -> {
+			}
+			case UavLauncherState ignored -> {
+			}
+			case UavSpawn ignored -> {
+			}
+			case UavStateBatch ignored -> {
+			}
+			case UavDespawn ignored -> {
+			}
+			case GrenadeEvent ignored -> {
+			}
+			case UavDropProjectile ignored -> {
+			}
+			case FpvLinkTelemetry ignored -> {
+			}
+			case FuelFirePatchSync ignored -> {
+			}
+			case FiberFilamentSync ignored -> {
+			}
+			case PeerUavVisualSync ignored -> {
 			}
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {

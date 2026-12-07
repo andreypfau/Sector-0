@@ -1,10 +1,11 @@
 use sector0_protocol::limits::{
-    MAX_AMMO_SLOTS, MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_EXTRA_TARGETS, MAX_GUIDED_UPDATES,
-    MAX_JAMMED_BANDS, MAX_LASER_SPOTS, MAX_MAP_BLIPS, MAX_MAP_TILE_BYTES, MAX_MAP_TILE_REQUESTS,
-    MAX_MRSI_ROUNDS, MAX_NEARBY_VEHICLE_RADIOS, MAX_ORDNANCE_ID_LEN, MAX_PEER_RADIO_VISUALS,
-    MAX_RADIO_JAMMERS, MAX_RAGDOLL_NPCS, MAX_SEAT_OCCUPANTS, MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS,
-    MAX_SPECTRUM_PEAKS, MAX_STR_LEN, MAX_WEAPONS, MAX_WHEELS_PER_SIDE, RADIO_FREQ_MAX_KHZ,
-    RADIO_FREQ_MIN_KHZ,
+    MAX_AMMO_SLOTS, MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_EXTRA_TARGETS, MAX_FIBER_NODES,
+    MAX_FUEL_FIRE_PATCHES, MAX_GUIDED_UPDATES, MAX_JAMMED_BANDS, MAX_LASER_SPOTS, MAX_MAP_BLIPS,
+    MAX_MAP_TILE_BYTES, MAX_MAP_TILE_REQUESTS, MAX_MRSI_ROUNDS, MAX_NEARBY_VEHICLE_RADIOS,
+    MAX_ORDNANCE_ID_LEN, MAX_PEER_RADIO_VISUALS, MAX_PEER_UAV_VISUALS, MAX_RADIO_JAMMERS,
+    MAX_RAGDOLL_NPCS, MAX_SEAT_OCCUPANTS, MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS,
+    MAX_SPECTRUM_PEAKS, MAX_STR_LEN, MAX_UAV_STATES, MAX_UAV_WAYPOINTS, MAX_WEAPONS,
+    MAX_WHEELS_PER_SIDE, RADIO_FREQ_MAX_KHZ, RADIO_FREQ_MIN_KHZ,
 };
 use sector0_protocol::messages::*;
 use sector0_protocol::{
@@ -1997,7 +1998,7 @@ fn validates_protocol_v2_limits_tags_ranges_and_non_finite_floats() {
         })
     ));
 
-    // 9. BlastWaveEvent (0x1B): finite floats, non-negative tnt/directivity/max_radius, source_kind 0..=2
+    // 9. BlastWaveEvent (0x1B): finite floats, non-negative tnt/directivity/max_radius, source_kind 0..=5
     let base_blast = BlastWaveEventMsg {
         origin: [10.0, 64.0, -20.0],
         tnt_eq_kg: 11.5,
@@ -2034,12 +2035,12 @@ fn validates_protocol_v2_limits_tags_ranges_and_non_finite_floats() {
         })
     );
     let mut bad_blast = base_blast;
-    bad_blast.source_kind = 3;
+    bad_blast.source_kind = 6;
     assert_eq!(
         encode_server(&ServerMessage::BlastWaveEvent(bad_blast)),
         Err(ProtocolError::InvalidTag {
             field: "source_kind",
-            value: 3
+            value: 6
         })
     );
     let mut bad_blast = base_blast;
@@ -2062,12 +2063,12 @@ fn validates_protocol_v2_limits_tags_ranges_and_non_finite_floats() {
     let valid_blast_wire = encode_server(&ServerMessage::BlastWaveEvent(base_blast)).unwrap();
     assert_eq!(valid_blast_wire.len(), 56);
     let mut bad_kind_wire = valid_blast_wire.clone();
-    bad_kind_wire[47] = 3;
+    bad_kind_wire[47] = 6;
     assert_eq!(
         decode_server(&bad_kind_wire),
         Err(ProtocolError::InvalidTag {
             field: "source_kind",
-            value: 3
+            value: 6
         })
     );
     let mut bad_tnt_wire = valid_blast_wire.clone();
@@ -2754,17 +2755,14 @@ fn roundtrips_and_matches_golden_hex_for_radio_and_ew_messages() {
 
 #[test]
 fn validates_radio_ew_bounds_tags_floats_caps_and_reserved_uav_gaps() {
-    // 1. Reserved UAV discriminant gaps MUST remain UnknownDiscriminant (Pre-flight Ruling 2)
-    for gap in (0x0C_u8..=0x14_u8).chain([0x1A_u8]) {
+    // 1. Remaining unallocated discriminant slots MUST return UnknownDiscriminant
+    for gap in 0x1A_u8..=0x1F_u8 {
         assert_eq!(
             decode_client(&[0x00, 0x02, gap]),
             Err(ProtocolError::UnknownDiscriminant(gap))
         );
     }
-    for gap in (0x17_u8..=0x1A_u8)
-        .chain(0x1C_u8..=0x20_u8)
-        .chain([0x26_u8])
-    {
+    for gap in 0x27_u8..=0x2F_u8 {
         assert_eq!(
             decode_server(&[0x00, 0x02, gap]),
             Err(ProtocolError::UnknownDiscriminant(gap))
@@ -3434,4 +3432,804 @@ fn projectile_impact_and_vehicle_hit_decal_v2_roundtrip_and_reject_invalid_field
         "0x0F golden hex parity"
     );
     assert_eq!(decode_server(&golden_decal_bytes).unwrap(), golden_decal);
+}
+
+#[test]
+fn uav_ecosystem_constants_flags_and_roundtrips() {
+    assert_eq!(MAX_UAV_WAYPOINTS, 8);
+    assert_eq!(MAX_UAV_STATES, 16);
+    assert_eq!(MAX_FIBER_NODES, 96);
+    assert_eq!(MAX_FUEL_FIRE_PATCHES, 24);
+    assert_eq!(MAX_PEER_UAV_VISUALS, 32);
+
+    assert_eq!(UAV_FLAG_RATO_ATTACHED, 1 << 0);
+    assert_eq!(UAV_FLAG_ENGINE_DAMAGED, 1 << 1);
+    assert_eq!(UAV_FLAG_WING_LEFT_DESTROYED, 1 << 2);
+    assert_eq!(UAV_FLAG_WING_RIGHT_DESTROYED, 1 << 3);
+    assert_eq!(UAV_FLAG_ON_FIRE, 1 << 4);
+    assert_eq!(UAV_FLAG_FUEL_LEAK, 1 << 5);
+    assert_eq!(UAV_FLAG_WARHEAD_ARMED, 1 << 6);
+    assert_eq!(UAV_FLAG_FIBER_OPTIC, 1 << 7);
+    assert_eq!(UAV_FLAG_OPTICAL_LOCK, 1 << 8);
+    assert_eq!(UAV_FLAG_PAYLOAD_ATTACHED, 1 << 9);
+    assert_eq!(UAV_FLAG_FLIR_FEED, 1 << 10);
+    assert_eq!(UAV_FLAG_EW_DEGRADED, 1 << 11);
+    assert_eq!(UAV_FLAG_EW_LOST_LINK, 1 << 12);
+    assert_eq!(UAV_FLAG_OPERATOR_LIVE, 1 << 13);
+    assert_eq!(UAV_FLAG_ACRO_MODE, 1 << 14);
+
+    assert_eq!(BLAST_SOURCE_RATO_LAUNCH, 3);
+    assert_eq!(BLAST_SOURCE_SHAHED_DETONATION, 4);
+    assert_eq!(BLAST_SOURCE_GRENADE_BLAST, 5);
+
+    assert_eq!(UavFlightPhase::try_from(0), Ok(UavFlightPhase::RatoBoost));
+    assert_eq!(
+        UavFlightPhase::try_from(10),
+        Ok(UavFlightPhase::HandLaunchClimb)
+    );
+    assert_eq!(
+        UavFlightPhase::try_from(11),
+        Err(ProtocolError::InvalidTag {
+            field: "flight_phase",
+            value: 11,
+        })
+    );
+
+    let client_cases = vec![
+        ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: 11,
+            action: 1,
+            target_yaw_rad: -0.75,
+        }),
+        ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: 11,
+            uav_spec_id: "shahed_136".into(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 90.0,
+            dive_angle_deg: 48.0,
+            orbit_radius_m: 120.0,
+            waypoints: vec![
+                UavWaypointEntry {
+                    x: 150.0,
+                    z: -240.0,
+                    cruise_alt_m: 60.0,
+                },
+                UavWaypointEntry {
+                    x: 420.0,
+                    z: -510.0,
+                    cruise_alt_m: 140.0,
+                },
+            ],
+            target_pos: [600.0, 64.0, -800.0],
+        }),
+        ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: 42,
+            action: 1,
+            new_target_pos: Some([615.5, 65.0, -790.25]),
+        }),
+        ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: 42,
+            action: 0,
+            new_target_pos: None,
+        }),
+        ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+            grenade_id: "m67_frag_grenade".into(),
+            action: 2,
+            eye_pos: [12.5, 65.62, -18.25],
+            throw_dir: [0.0, 0.25, -0.968],
+        }),
+        ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [10.0, 65.62, -14.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: "fpv_quad_10".into(),
+            battery_installed: true,
+            payload_id: "pg7vl_warhead".into(),
+            fiber_spool: true,
+        }),
+        ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 0,
+            target_uav_id: 0,
+            eye_pos: [10.0, 65.62, -14.0],
+            look_dir: [0.25, 0.125, -0.96],
+            drone_id: String::new(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+        ClientMessage::FpvControlInput(FpvControlInputMsg {
+            uav_id: 77,
+            seq: 512,
+            flight_mode: 1,
+            throttle: 0.85,
+            pitch: -0.45,
+            roll: 0.35,
+            yaw: -0.15,
+            cam_tilt_deg: 25.0,
+            flags: FPV_INPUT_FLAG_DETONATE_MANUAL,
+        }),
+        ClientMessage::UavGimbalControl(UavGimbalControlMsg {
+            uav_id: 55,
+            gimbal_yaw_rad: 1.5,
+            gimbal_pitch_rad: -0.75,
+            zoom_index: 3,
+            sensor_mode: 2,
+            action: 5,
+        }),
+        ClientMessage::UavPayloadDrop(UavPayloadDropMsg {
+            uav_id: 88,
+            slot_index: 1,
+        }),
+        ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0,
+            uav_id: 55,
+        }),
+    ];
+
+    for msg in client_cases {
+        let bytes = encode_client(&msg).expect("uav client encode should succeed");
+        assert!(bytes.len() <= MAX_SERVERBOUND_FRAME);
+        assert_eq!(
+            decode_client(&bytes).expect("uav client decode should succeed"),
+            msg
+        );
+        for len in 0..bytes.len() {
+            assert!(
+                decode_client(&bytes[..len]).is_err(),
+                "truncated client frame len={len} should fail"
+            );
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0xAA);
+        assert_eq!(
+            decode_client(&trailing),
+            Err(ProtocolError::TrailingBytes(1))
+        );
+    }
+
+    let server_cases = vec![
+        ServerMessage::UavLauncherState(UavLauncherStateMsg {
+            launcher_id: 11,
+            team_id: 1,
+            spec_id: "shahed_launcher_rail".into(),
+            pos: [-14.0, -60.0, 6.0],
+            yaw_rad: 0.5,
+            state: 2,
+            reload_progress: 0.65,
+            reserve_drones: 3,
+        }),
+        ServerMessage::UavSpawn(UavSpawnMsg {
+            uav_id: 77,
+            owner_launcher_id: 0,
+            owner_entity_id: 101,
+            team_id: 1,
+            spec_id: "fpv_quad_10".into(),
+            payload_id: "pg7vl_warhead".into(),
+            flags: UAV_FLAG_FIBER_OPTIC | UAV_FLAG_PAYLOAD_ATTACHED,
+            pos: [10.5, 65.0, -20.25],
+            vel: [0.0, 2.5, -12.0],
+            yaw_rad: 0.1,
+            pitch_rad: -0.15,
+            roll_rad: 0.0,
+            terminal_mode: 0,
+            orbit_radius_m: 0.0,
+            waypoints: vec![UavWaypointEntry {
+                x: 200.0,
+                z: -300.0,
+                cruise_alt_m: 165.0,
+            }],
+            target_pos: [400.0, 64.0, -600.0],
+        }),
+        ServerMessage::UavStateBatch(UavStateBatchMsg {
+            entries: vec![UavStateEntry {
+                uav_id: 42,
+                pos: [100.5, 64.0, -250.25],
+                vel: [8.5, 0.0, -12.25],
+                yaw_rad: 0.5,
+                pitch_rad: -0.25,
+                roll_rad: 0.125,
+                elevon_left_rad: 0.25,
+                elevon_right_rad: -0.25,
+                gimbal_yaw_rad: 1.25,
+                gimbal_pitch_rad: -0.5,
+                prop_rpm: 3600.0,
+                flight_phase: UavFlightPhase::Cruise,
+                flags: UAV_FLAG_FIBER_OPTIC | UAV_FLAG_OPERATOR_LIVE,
+                remaining_fuel_s: 120.0,
+                active_waypoint_idx: 3,
+            }],
+        }),
+        ServerMessage::UavStateBatch(UavStateBatchMsg {
+            entries: Vec::new(),
+        }),
+        ServerMessage::UavDespawn(UavDespawnMsg {
+            uav_id: 42,
+            reason: 1,
+            pos: [600.0, 110.0, -800.0],
+            normal: [0.0, 1.0, 0.0],
+            hit_vehicle_id: Some(7),
+            warhead_detonated: true,
+        }),
+        ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+            origin: [10.0, 64.0, -20.0],
+            tnt_eq_kg: 0.08,
+            dir: [0.0, 1.0, 0.0],
+            directivity: 0.0,
+            source_kind: BLAST_SOURCE_GRENADE_BLAST,
+            max_radius_m: 60.0,
+            emitted_tick: 400,
+        }),
+        ServerMessage::GrenadeEvent(GrenadeEventMsg {
+            grenade_entity_id: 301,
+            thrower_entity_id: 101,
+            grenade_id: "f1_frag_grenade".into(),
+            event_kind: 3,
+            pos: [24.5, 64.1, -35.25],
+            vel: [4.0, 2.5, -6.0],
+            normal: [0.0, 1.0, 0.0],
+            remaining_fuze_s: 2.35,
+        }),
+        ServerMessage::UavDropProjectile(UavDropProjectileMsg {
+            drop_id: 401,
+            source_uav_id: 88,
+            ordnance_id: "vog_17_drop".into(),
+            event_kind: 2,
+            pos: [120.0, 68.5, -240.0],
+            vel: [1.5, -28.0, -2.0],
+            remaining_fuze_s: 0.0,
+        }),
+        ServerMessage::FpvLinkTelemetry(FpvLinkTelemetryMsg {
+            uav_id: 77,
+            signal_mode: 1,
+            link_q: 0.75,
+            jammer_intensity: 0.25,
+            fiber_optic: true,
+            fiber_used_m: 512.5,
+            fiber_max_m: 1800.0,
+            fiber_tension_01: 0.125,
+            battery_ratio: 0.5,
+            agl_altitude_m: 64.0,
+            drop_fall_time_s: 2.5,
+            optical_lock_vehicle_id: 9,
+            optical_lock_world_pos: [10.5, 64.0, -20.25],
+            remaining_drops: 2,
+            loaded_payload_id: "pg7vl_warhead".into(),
+        }),
+        ServerMessage::FpvLinkTelemetry(FpvLinkTelemetryMsg {
+            uav_id: 0,
+            signal_mode: 0,
+            link_q: 0.0,
+            jammer_intensity: 0.0,
+            fiber_optic: false,
+            fiber_used_m: 0.0,
+            fiber_max_m: 0.0,
+            fiber_tension_01: 0.0,
+            battery_ratio: 0.0,
+            agl_altitude_m: 0.0,
+            drop_fall_time_s: 0.0,
+            optical_lock_vehicle_id: 0,
+            optical_lock_world_pos: [0.0; 3],
+            remaining_drops: 0,
+            loaded_payload_id: String::new(),
+        }),
+        ServerMessage::FuelFirePatchSync(FuelFirePatchSyncMsg {
+            patches: vec![
+                FuelFirePatchEntry {
+                    patch_id: 1,
+                    pos: [600.0, 64.0, -800.0],
+                    radius_m: 2.5,
+                    remaining_s: 11.5,
+                },
+                FuelFirePatchEntry {
+                    patch_id: 2,
+                    pos: [604.0, 64.0, -797.5],
+                    radius_m: 1.8,
+                    remaining_s: 9.25,
+                },
+            ],
+        }),
+        ServerMessage::FiberFilamentSync(FiberFilamentSyncMsg {
+            uav_id: 77,
+            snapped: false,
+            total_length_m: 142.5,
+            nodes: vec![
+                [10.0, 65.0, -14.0],
+                [45.0, 82.0, -68.0],
+                [95.0, 74.0, -135.0],
+            ],
+        }),
+        ServerMessage::PeerUavVisualSync(PeerUavVisualSyncMsg {
+            peers: vec![PeerUavVisualEntry {
+                entity_id: 101,
+                held_item_id: "fpv_controller".into(),
+                goggles_worn: true,
+                goggles_down: true,
+                operator_live: true,
+                stick_left_x: -0.25,
+                stick_left_y: 0.85,
+                stick_right_x: 0.3,
+                stick_right_y: -0.4,
+                grenade_pin_pulled: false,
+                grenade_spoon_popped: false,
+            }],
+        }),
+    ];
+
+    for msg in server_cases {
+        let bytes = encode_server(&msg).expect("uav server encode should succeed");
+        assert!(bytes.len() <= MAX_CLIENTBOUND_FRAME);
+        assert_eq!(
+            decode_server(&bytes).expect("uav server decode should succeed"),
+            msg
+        );
+        for len in 0..bytes.len() {
+            assert!(
+                decode_server(&bytes[..len]).is_err(),
+                "truncated server frame len={len} should fail"
+            );
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0xBB);
+        assert_eq!(
+            decode_server(&trailing),
+            Err(ProtocolError::TrailingBytes(1))
+        );
+    }
+}
+
+#[test]
+fn uav_ecosystem_bounds_and_golden_hex_fixtures() {
+    // 1. NaN / Inf rejection
+    assert_eq!(
+        encode_client(&ClientMessage::UavLauncherInteract(
+            UavLauncherInteractMsg {
+                launcher_id: 1,
+                action: 0,
+                target_yaw_rad: f32::NAN,
+            }
+        )),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "target_yaw_rad",
+        })
+    );
+    assert_eq!(
+        encode_client(&ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+            grenade_id: "m67_frag_grenade".into(),
+            action: 2,
+            eye_pos: [f64::INFINITY, 64.0, 0.0],
+            throw_dir: [0.0, 0.0, -1.0],
+        })),
+        Err(ProtocolError::NonFiniteFloat { field: "eye_pos" })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::FiberFilamentSync(FiberFilamentSyncMsg {
+            uav_id: 1,
+            snapped: false,
+            total_length_m: f32::NEG_INFINITY,
+            nodes: Vec::new(),
+        })),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "total_length_m",
+        })
+    );
+
+    // 2. waypoints.len() > 8 reject (encode + raw decode)
+    let over_waypoints = vec![
+        UavWaypointEntry {
+            x: 100.0,
+            z: -200.0,
+            cruise_alt_m: 80.0,
+        };
+        MAX_UAV_WAYPOINTS + 1
+    ];
+    let valid_order = UavLaunchOrderMsg {
+        launcher_id: 1,
+        uav_spec_id: "shahed_136".into(),
+        terminal_mode: 0,
+        default_cruise_alt_m: 80.0,
+        dive_angle_deg: 48.0,
+        orbit_radius_m: 120.0,
+        waypoints: vec![UavWaypointEntry {
+            x: 100.0,
+            z: -200.0,
+            cruise_alt_m: 80.0,
+        }],
+        target_pos: [500.0, 64.0, -500.0],
+    };
+    let mut bad_order_over_wp = valid_order.clone();
+    bad_order_over_wp.waypoints = over_waypoints.clone();
+    assert!(matches!(
+        encode_client(&ClientMessage::UavLaunchOrder(bad_order_over_wp)),
+        Err(ProtocolError::LimitExceeded {
+            field: "waypoints",
+            ..
+        })
+    ));
+    let valid_order_bytes = encode_client(&ClientMessage::UavLaunchOrder(valid_order)).unwrap();
+    // waypoints count byte is right before 1 waypoint (20 bytes) + target_pos (24 bytes) = len - 45
+    let wp_count_off = valid_order_bytes.len() - 45;
+    let mut raw_over_wp = valid_order_bytes.clone();
+    raw_over_wp[wp_count_off] = (MAX_UAV_WAYPOINTS as u8) + 1;
+    assert!(matches!(
+        decode_client(&raw_over_wp),
+        Err(ProtocolError::LimitExceeded {
+            field: "waypoints",
+            ..
+        })
+    ));
+    // Raw decode rejection of waypoint cruise_alt_m outside [20, 300]
+    let mut raw_bad_wp_alt = valid_order_bytes.clone();
+    let wp_alt_off = valid_order_bytes.len() - 28;
+    raw_bad_wp_alt[wp_alt_off..wp_alt_off + 4].copy_from_slice(&301.0_f32.to_be_bytes());
+    assert_eq!(
+        decode_client(&raw_bad_wp_alt),
+        Err(ProtocolError::OutOfRange {
+            field: "cruise_alt_m",
+        })
+    );
+
+    let valid_spawn = UavSpawnMsg {
+        uav_id: 1,
+        owner_launcher_id: 1,
+        owner_entity_id: 2,
+        team_id: 1,
+        spec_id: "shahed_136".into(),
+        payload_id: String::new(),
+        flags: 0,
+        pos: [0.0; 3],
+        vel: [0.0; 3],
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        terminal_mode: 0,
+        orbit_radius_m: 120.0,
+        waypoints: vec![UavWaypointEntry {
+            x: 100.0,
+            z: -200.0,
+            cruise_alt_m: 80.0,
+        }],
+        target_pos: [0.0; 3],
+    };
+    let mut bad_spawn_over_wp = valid_spawn.clone();
+    bad_spawn_over_wp.waypoints = over_waypoints;
+    assert!(matches!(
+        encode_server(&ServerMessage::UavSpawn(bad_spawn_over_wp)),
+        Err(ProtocolError::LimitExceeded {
+            field: "waypoints",
+            ..
+        })
+    ));
+    let valid_spawn_bytes = encode_server(&ServerMessage::UavSpawn(valid_spawn)).unwrap();
+    let spawn_wp_off = valid_spawn_bytes.len() - 45;
+    let mut raw_spawn_over_wp = valid_spawn_bytes;
+    raw_spawn_over_wp[spawn_wp_off] = (MAX_UAV_WAYPOINTS as u8) + 1;
+    assert!(matches!(
+        decode_server(&raw_spawn_over_wp),
+        Err(ProtocolError::LimitExceeded {
+            field: "waypoints",
+            ..
+        })
+    ));
+
+    // 3. nodes.len() > 96 reject (encode + raw decode)
+    let over_nodes = vec![[1.0_f32, 64.0, -2.0]; MAX_FIBER_NODES + 1];
+    assert!(matches!(
+        encode_server(&ServerMessage::FiberFilamentSync(FiberFilamentSyncMsg {
+            uav_id: 1,
+            snapped: false,
+            total_length_m: 500.0,
+            nodes: over_nodes,
+        })),
+        Err(ProtocolError::LimitExceeded { field: "nodes", .. })
+    ));
+    assert!(matches!(
+        decode_server(&[
+            0x00,
+            0x02,
+            0x20,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0x42,
+            0xC8,
+            0,
+            0,
+            (MAX_FIBER_NODES as u8) + 1
+        ]),
+        Err(ProtocolError::LimitExceeded { field: "nodes", .. })
+    ));
+
+    // 4. link_q outside [0, 1] reject (encode + raw decode)
+    let valid_telem = FpvLinkTelemetryMsg {
+        uav_id: 1,
+        signal_mode: 1,
+        link_q: 0.75,
+        jammer_intensity: 0.0,
+        fiber_optic: false,
+        fiber_used_m: 0.0,
+        fiber_max_m: 0.0,
+        fiber_tension_01: 0.0,
+        battery_ratio: 1.0,
+        agl_altitude_m: 50.0,
+        drop_fall_time_s: 0.0,
+        optical_lock_vehicle_id: 0,
+        optical_lock_world_pos: [0.0; 3],
+        remaining_drops: 0,
+        loaded_payload_id: String::new(),
+    };
+    for bad_lq in [-0.01_f32, 1.01, f32::NAN] {
+        let mut bad_t = valid_telem.clone();
+        bad_t.link_q = bad_lq;
+        assert!(encode_server(&ServerMessage::FpvLinkTelemetry(bad_t)).is_err());
+    }
+    let valid_telem_bytes = encode_server(&ServerMessage::FpvLinkTelemetry(valid_telem)).unwrap();
+    let mut raw_bad_lq = valid_telem_bytes;
+    // link_q offset: 2(ver) + 1(disc) + 4(uav_id) + 1(signal_mode) = 8
+    raw_bad_lq[8..12].copy_from_slice(&1.5_f32.to_be_bytes());
+    assert_eq!(
+        decode_server(&raw_bad_lq),
+        Err(ProtocolError::OutOfRange { field: "link_q" })
+    );
+
+    // 4b. Collection caps & axis/string bounds on UavStateBatch, FuelFirePatchSync, PeerUavVisualSync, FpvControlInput, UavEquipmentAction
+    let sample_entry = UavStateEntry {
+        uav_id: 1,
+        pos: [0.0; 3],
+        vel: [0.0; 3],
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        elevon_left_rad: 0.0,
+        elevon_right_rad: 0.0,
+        gimbal_yaw_rad: 0.0,
+        gimbal_pitch_rad: 0.0,
+        prop_rpm: 1000.0,
+        flight_phase: UavFlightPhase::Cruise,
+        flags: 0,
+        remaining_fuel_s: 60.0,
+        active_waypoint_idx: 0,
+    };
+    assert!(matches!(
+        encode_server(&ServerMessage::UavStateBatch(UavStateBatchMsg {
+            entries: vec![sample_entry; MAX_UAV_STATES + 1],
+        })),
+        Err(ProtocolError::LimitExceeded {
+            field: "entries",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_server(&[0x00, 0x02, 0x19, (MAX_UAV_STATES as u8) + 1]),
+        Err(ProtocolError::LimitExceeded {
+            field: "entries",
+            ..
+        })
+    ));
+    let mut batch_bytes = encode_server(&ServerMessage::UavStateBatch(UavStateBatchMsg {
+        entries: vec![sample_entry],
+    }))
+    .unwrap();
+    // flight_phase offset: len - 1(active_wp) - 4(fuel) - 2(flags) - 1(flight_phase) = len - 8
+    let phase_off = batch_bytes.len() - 8;
+    batch_bytes[phase_off] = 11;
+    assert_eq!(
+        decode_server(&batch_bytes),
+        Err(ProtocolError::InvalidTag {
+            field: "flight_phase",
+            value: 11,
+        })
+    );
+
+    assert!(matches!(
+        encode_server(&ServerMessage::FuelFirePatchSync(FuelFirePatchSyncMsg {
+            patches: vec![
+                FuelFirePatchEntry {
+                    patch_id: 1,
+                    pos: [0.0; 3],
+                    radius_m: 1.0,
+                    remaining_s: 5.0,
+                };
+                MAX_FUEL_FIRE_PATCHES + 1
+            ],
+        })),
+        Err(ProtocolError::LimitExceeded {
+            field: "patches",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_server(&[0x00, 0x02, 0x1F, (MAX_FUEL_FIRE_PATCHES as u8) + 1]),
+        Err(ProtocolError::LimitExceeded {
+            field: "patches",
+            ..
+        })
+    ));
+
+    let sample_peer = PeerUavVisualEntry {
+        entity_id: 1,
+        held_item_id: "fpv_controller".into(),
+        goggles_worn: true,
+        goggles_down: false,
+        operator_live: false,
+        stick_left_x: 0.0,
+        stick_left_y: 0.0,
+        stick_right_x: 0.0,
+        stick_right_y: 0.0,
+        grenade_pin_pulled: false,
+        grenade_spoon_popped: false,
+    };
+    assert!(matches!(
+        encode_server(&ServerMessage::PeerUavVisualSync(PeerUavVisualSyncMsg {
+            peers: vec![sample_peer.clone(); MAX_PEER_UAV_VISUALS + 1],
+        })),
+        Err(ProtocolError::LimitExceeded { field: "peers", .. })
+    ));
+    assert!(matches!(
+        decode_server(&[0x00, 0x02, 0x26, (MAX_PEER_UAV_VISUALS as u8) + 1]),
+        Err(ProtocolError::LimitExceeded { field: "peers", .. })
+    ));
+    let mut bad_peer = sample_peer;
+    bad_peer.stick_left_x = 1.25;
+    assert_eq!(
+        encode_server(&ServerMessage::PeerUavVisualSync(PeerUavVisualSyncMsg {
+            peers: vec![bad_peer],
+        })),
+        Err(ProtocolError::OutOfRange {
+            field: "stick_left_x",
+        })
+    );
+    assert_eq!(
+        encode_client(&ClientMessage::FpvControlInput(FpvControlInputMsg {
+            uav_id: 1,
+            seq: 1,
+            flight_mode: 0,
+            throttle: 1.5,
+            pitch: 0.0,
+            roll: 0.0,
+            yaw: 0.0,
+            cam_tilt_deg: 20.0,
+            flags: 0,
+        })),
+        Err(ProtocolError::OutOfRange { field: "throttle" })
+    );
+    assert!(matches!(
+        encode_client(&ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: "x".repeat(MAX_ORDNANCE_ID_LEN + 1),
+            battery_installed: true,
+            payload_id: String::new(),
+            fiber_spool: false,
+        })),
+        Err(ProtocolError::LimitExceeded {
+            field: "drone_id",
+            ..
+        })
+    ));
+
+    // 5. cruise_alt_m outside [20, 300] reject
+    for bad_alt in [19.9_f32, 300.1, f32::INFINITY] {
+        assert!(
+            encode_client(&ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+                launcher_id: 1,
+                uav_spec_id: "shahed_136".into(),
+                terminal_mode: 0,
+                default_cruise_alt_m: bad_alt,
+                dive_angle_deg: 48.0,
+                orbit_radius_m: 120.0,
+                waypoints: Vec::new(),
+                target_pos: [500.0, 64.0, -500.0],
+            }))
+            .is_err()
+        );
+        assert!(
+            encode_client(&ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+                launcher_id: 1,
+                uav_spec_id: "shahed_136".into(),
+                terminal_mode: 0,
+                default_cruise_alt_m: 80.0,
+                dive_angle_deg: 48.0,
+                orbit_radius_m: 120.0,
+                waypoints: vec![UavWaypointEntry {
+                    x: 100.0,
+                    z: -100.0,
+                    cruise_alt_m: bad_alt,
+                }],
+                target_pos: [500.0, 64.0, -500.0],
+            }))
+            .is_err()
+        );
+    }
+
+    // 6. BlastWaveEvent source_kind = 3..=5 valid, 6 rejected
+    for valid_sk in [
+        BLAST_SOURCE_RATO_LAUNCH,
+        BLAST_SOURCE_SHAHED_DETONATION,
+        BLAST_SOURCE_GRENADE_BLAST,
+    ] {
+        let msg = ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+            origin: [0.0, 64.0, 0.0],
+            tnt_eq_kg: 1.0,
+            dir: [0.0, 0.0, -1.0],
+            directivity: 0.0,
+            source_kind: valid_sk,
+            max_radius_m: 50.0,
+            emitted_tick: 1,
+        });
+        let encoded = encode_server(&msg).unwrap();
+        assert_eq!(decode_server(&encoded).unwrap(), msg);
+    }
+    assert_eq!(
+        encode_server(&ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+            origin: [0.0, 64.0, 0.0],
+            tnt_eq_kg: 1.0,
+            dir: [0.0, 0.0, -1.0],
+            directivity: 0.0,
+            source_kind: 6,
+            max_radius_m: 50.0,
+            emitted_tick: 1,
+        })),
+        Err(ProtocolError::InvalidTag {
+            field: "source_kind",
+            value: 6,
+        })
+    );
+
+    // 7. Cross-language golden byte fixtures for UavStateBatch (0x19) and FpvLinkTelemetry (0x1E)
+    let golden_uav_batch = ServerMessage::UavStateBatch(UavStateBatchMsg {
+        entries: vec![UavStateEntry {
+            uav_id: 42,
+            pos: [100.5, 64.0, -250.25],
+            vel: [8.5, 0.0, -12.25],
+            yaw_rad: 0.5,
+            pitch_rad: -0.25,
+            roll_rad: 0.125,
+            elevon_left_rad: 0.25,
+            elevon_right_rad: -0.25,
+            gimbal_yaw_rad: 1.25,
+            gimbal_pitch_rad: -0.5,
+            prop_rpm: 3600.0,
+            flight_phase: UavFlightPhase::Cruise,
+            flags: UAV_FLAG_FIBER_OPTIC | UAV_FLAG_OPERATOR_LIVE,
+            remaining_fuel_s: 120.0,
+            active_waypoint_idx: 3,
+        }],
+    });
+    let golden_uav_batch_hex = "000219010000002a40592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003e800000be8000003fa00000bf0000004561000002208042f0000003";
+    let golden_uav_batch_bytes = encode_server(&golden_uav_batch).unwrap();
+    assert_eq!(to_lower_hex(&golden_uav_batch_bytes), golden_uav_batch_hex);
+    assert_eq!(
+        decode_server(&golden_uav_batch_bytes).unwrap(),
+        golden_uav_batch
+    );
+
+    let golden_telemetry = ServerMessage::FpvLinkTelemetry(FpvLinkTelemetryMsg {
+        uav_id: 77,
+        signal_mode: 1,
+        link_q: 0.75,
+        jammer_intensity: 0.25,
+        fiber_optic: true,
+        fiber_used_m: 512.5,
+        fiber_max_m: 1800.0,
+        fiber_tension_01: 0.125,
+        battery_ratio: 0.5,
+        agl_altitude_m: 64.0,
+        drop_fall_time_s: 2.5,
+        optical_lock_vehicle_id: 9,
+        optical_lock_world_pos: [10.5, 64.0, -20.25],
+        remaining_drops: 2,
+        loaded_payload_id: "pg7vl_warhead".into(),
+    });
+    let golden_telemetry_hex = "00021e0000004d013f4000003e800000014400200044e100003e0000003f00000042800000402000000000000940250000000000004050000000000000c03440000000000002000d706737766c5f77617268656164";
+    let golden_telemetry_bytes = encode_server(&golden_telemetry).unwrap();
+    assert_eq!(to_lower_hex(&golden_telemetry_bytes), golden_telemetry_hex);
+    assert_eq!(
+        decode_server(&golden_telemetry_bytes).unwrap(),
+        golden_telemetry
+    );
 }

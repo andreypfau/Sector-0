@@ -84,3 +84,18 @@ pub const RADIO_FREQ_MIN_KHZ: u32 = 30_000;
 
 /// Maximum supported radio / EW carrier frequency in kHz (`108.000 MHz`).
 pub const RADIO_FREQ_MAX_KHZ: u32 = 108_000;
+
+/// Maximum intermediate route waypoints per `UavLaunchOrderMsg` / `UavSpawnMsg`.
+pub const MAX_UAV_WAYPOINTS: usize = 8;
+
+/// Maximum active UAV kinematic entries per `UavStateBatchMsg`.
+pub const MAX_UAV_STATES: usize = 16;
+
+/// Maximum polyline nodes per `FiberFilamentSyncMsg`.
+pub const MAX_FIBER_NODES: usize = 96;
+
+/// Maximum residual burning fuel patches per `FuelFirePatchSyncMsg`.
+pub const MAX_FUEL_FIRE_PATCHES: usize = 24;
+
+/// Maximum nearby peer UAV/grenade visual entries per `PeerUavVisualSyncMsg`.
+pub const MAX_PEER_UAV_VISUALS: usize = 32;
