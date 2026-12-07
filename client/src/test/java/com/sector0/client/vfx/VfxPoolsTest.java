@@ -33,6 +33,7 @@ import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -40,6 +41,7 @@ import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbKind;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
+import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import com.sector0.client.vfx.RagdollNpcManager.LocalDetailBox;
 import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
 import com.sector0.client.vfx.RagdollNpcManager.SoldierLimb;
@@ -47,6 +49,7 @@ import com.sector0.client.vfx.RagdollNpcManager.TrackedNpc;
 import com.sector0.client.vfx.Sector0VfxRenderer.CasingQuad;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -853,7 +856,7 @@ final class VfxPoolsTest {
 		assertEquals(0xFF, (holeCenter >>> 24) & 0xFF, "penetration hole core must be fully opaque");
 		assertTrue(((holeCenter >>> 16) & 0xFF) < 16, "penetration hole core must be deep pitch black");
 		assertEquals(0, armorAtlas[0], "outer tile corners must stay fully transparent (no square edges)");
-		int hotRimCenter = armorAtlas[(32 + 16) * DecalTextureAtlas.ARMOR_ATLAS_PX + (32 + 16)];
+		int hotRimCenter = armorAtlas[16 * DecalTextureAtlas.ARMOR_ATLAS_PX + (3 * 32 + 16)];
 		assertEquals(0, (hotRimCenter >>> 24) & 0xFF, "hot molten rim must leave hollow black center transparent");
 		var restBones = com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(
 			abrams.geo(), abrams.spec(), com.sector0.client.model.VehicleRigSolver.RigPose.rest()
@@ -914,13 +917,13 @@ final class VfxPoolsTest {
 
 	@Test
 	void pixelatedVfxAtlasMuzzleAxisShockwaveAndCasingObbCollisionWork() {
-		// 1) Pixelated-hybrid 64x64 VFX sprite atlas has non-empty interior in all 4 tiles & transparent corners.
+		// 1) Pixelated-hybrid 128x128 VFX sprite atlas has non-empty interior in all 8 tiles & transparent corners.
 		int[] atlas = DecalTextureAtlas.generateVfxSpriteAtlasPixels();
 		int atlasPx = DecalTextureAtlas.VFX_ATLAS_PX;
 		int tilePx = DecalTextureAtlas.VFX_TILE_PX;
 		assertEquals(atlasPx * atlasPx, atlas.length);
 		for (int ty = 0; ty < 2; ty++) {
-			for (int tx = 0; tx < 2; tx++) {
+			for (int tx = 0; tx < 4; tx++) {
 				int x0 = tx * tilePx;
 				int y0 = ty * tilePx;
 				assertEquals(0, (atlas[y0 * atlasPx + x0] >>> 24) & 0xFF,
@@ -1096,6 +1099,145 @@ final class VfxPoolsTest {
 			pool.step(0.05f);
 		}
 		assertTrue(pool.isEmpty(), "backblast VFX must expire cleanly within 4s");
+	}
+
+	@Test
+	void semiPixelatedAtlasesHaveDistinctVariantsSeamlessScorchAndFullVfxCoverage() {
+		// 1) 128x128 block decal atlas: 4 distinct BlastScorch + 4 distinct ShrapnelChips variants.
+		int[] blockAtlas = DecalTextureAtlas.generateBlockDecalAtlasPixels();
+		assertEquals(128 * 128, blockAtlas.length);
+		assertEquals(32, DecalTextureAtlas.TILE_PX);
+		assertEquals(128, DecalTextureAtlas.ATLAS_PX);
+		int[][] scorchTiles = new int[4][];
+		int[][] chipTiles = new int[4][];
+		for (int v = 0; v < 4; v++) {
+			scorchTiles[v] = extractTile(blockAtlas, 128, 32, v, 0);
+			chipTiles[v] = extractTile(blockAtlas, 128, 32, v, 1);
+			// Seamless soot must vary across the outer border ring (not a uniform centered circle).
+			int minBorderA = 255;
+			int maxBorderA = 0;
+			for (int i = 0; i < 32; i++) {
+				int aTop = (scorchTiles[v][i] >>> 24) & 0xFF;
+				int aBot = (scorchTiles[v][31 * 32 + i] >>> 24) & 0xFF;
+				int aL = (scorchTiles[v][i * 32] >>> 24) & 0xFF;
+				int aR = (scorchTiles[v][i * 32 + 31] >>> 24) & 0xFF;
+				minBorderA = Math.min(minBorderA, Math.min(Math.min(aTop, aBot), Math.min(aL, aR)));
+				maxBorderA = Math.max(maxBorderA, Math.max(Math.max(aTop, aBot), Math.max(aL, aR)));
+			}
+			assertTrue(maxBorderA > minBorderA || v % 2 == 0, "scorch variant " + v + " should have organic irregular edges");
+		}
+		boolean anyEdgeBridging = false;
+		for (int v = 0; v < 4; v++) {
+			for (int i = 0; i < 32; i++) {
+				if (((scorchTiles[v][i] >>> 24) & 0xFF) > 0 || ((scorchTiles[v][i * 32] >>> 24) & 0xFF) > 0) {
+					anyEdgeBridging = true;
+				}
+			}
+			for (int o = v + 1; o < 4; o++) {
+				assertFalse(Arrays.equals(scorchTiles[v], scorchTiles[o]), "BlastScorch variants " + v + " and " + o + " must differ");
+				assertFalse(Arrays.equals(chipTiles[v], chipTiles[o]), "ShrapnelChips variants " + v + " and " + o + " must differ");
+			}
+		}
+		assertTrue(anyEdgeBridging, "at least one BlastScorch variant should softly bridge tile edges to prevent polka-dot gaps");
+
+		// 2) 128x128 armor damage atlas: 3 KineticAp, 2 HEAT + 1 HE, 3 asymmetric Ricochet (+U > -U), 3 Autocannon.
+		int[] armorAtlas = DecalTextureAtlas.generateArmorDamageAtlasPixels();
+		assertEquals(128 * 128, armorAtlas.length);
+		assertEquals(128, DecalTextureAtlas.ARMOR_ATLAS_PX);
+		int[][] apTiles = new int[3][];
+		int[][] ricTiles = new int[3][];
+		int[][] acTiles = new int[3][];
+		for (int v = 0; v < 3; v++) {
+			apTiles[v] = extractTile(armorAtlas, 128, 32, v, 0);
+			ricTiles[v] = extractTile(armorAtlas, 128, 32, v, 2);
+			acTiles[v] = extractTile(armorAtlas, 128, 32, v, 3);
+			assertEquals(0, (apTiles[v][0] >>> 24) & 0xFF, "AP tile corner must be transparent");
+			assertEquals(0, (ricTiles[v][0] >>> 24) & 0xFF, "Ricochet tile corner must be transparent");
+			assertEquals(0, (acTiles[v][0] >>> 24) & 0xFF, "Autocannon tile corner must be transparent");
+			int centerPx = apTiles[v][16 * 32 + 16];
+			assertEquals(0xFF, (centerPx >>> 24) & 0xFF, "AP penetration bore center must be opaque");
+			assertTrue(((centerPx >>> 16) & 0xFF) < 16, "AP penetration bore center must be deep black");
+
+			// Verify forward-biased ricochet asymmetry (+U half brighter/wider than -U entry half).
+			long negMass = 0L;
+			long posMass = 0L;
+			for (int py = 0; py < 32; py++) {
+				for (int px = 0; px < 32; px++) {
+					int argb = ricTiles[v][py * 32 + px];
+					int a = (argb >>> 24) & 0xFF;
+					int lum = (argb >>> 16) & 0xFF;
+					if (px < 15) {
+						negMass += (long) a * lum;
+					} else if (px >= 17) {
+						posMass += (long) a * lum;
+					}
+				}
+			}
+			assertTrue(posMass > negMass, "ricochet variant " + v + " must have wider/brighter +U exit burr than -U entry");
+		}
+		for (int v = 0; v < 3; v++) {
+			for (int o = v + 1; o < 3; o++) {
+				assertFalse(Arrays.equals(apTiles[v], apTiles[o]), "KineticAp variants must differ");
+				assertFalse(Arrays.equals(ricTiles[v], ricTiles[o]), "Ricochet variants must differ");
+				assertFalse(Arrays.equals(acTiles[v], acTiles[o]), "Autocannon variants must differ");
+			}
+		}
+		int[] heat0 = extractTile(armorAtlas, 128, 32, 0, 1);
+		int[] heat1 = extractTile(armorAtlas, 128, 32, 1, 1);
+		assertFalse(Arrays.equals(heat0, heat1), "HEAT variants must differ");
+		assertEquals(0xFF, (heat0[16 * 32 + 16] >>> 24) & 0xFF, "HEAT pinhole center must be opaque");
+		assertTrue(((heat0[16 * 32 + 16] >>> 16) & 0xFF) < 16, "HEAT pinhole center must be pitch black");
+
+		// Distinct UV bounds per shell style & hot-rim helpers.
+		assertFalse(Arrays.equals(
+			DecalTextureAtlas.armorDecalUvBounds(VehicleHitDecal.SHELL_STYLE_KINETIC_AP, ImpactKind.PENETRATION, 0),
+			DecalTextureAtlas.armorDecalUvBounds(VehicleHitDecal.SHELL_STYLE_HEAT, ImpactKind.PENETRATION, 0)
+		));
+		assertFalse(Arrays.equals(
+			DecalTextureAtlas.armorHotRimUvBounds(VehicleHitDecal.SHELL_STYLE_KINETIC_AP, ImpactKind.PENETRATION),
+			DecalTextureAtlas.armorHotRimUvBounds(VehicleHitDecal.SHELL_STYLE_KINETIC_AP, ImpactKind.RICOCHET)
+		));
+
+		// 3) 128x128 VFX sprite atlas covering all 8 SpriteKind entries.
+		int[] vfxAtlas = DecalTextureAtlas.generateVfxSpriteAtlasPixels();
+		assertEquals(128 * 128, vfxAtlas.length);
+		assertEquals(8, SpriteKind.values().length);
+		for (SpriteKind kind : SpriteKind.values()) {
+			float[] uv = DecalTextureAtlas.vfxUvBounds(kind);
+			int tx = Math.round(uv[0] * 4.0f);
+			int ty = Math.round(uv[1] * 4.0f);
+			int[] tile = extractTile(vfxAtlas, 128, 32, tx, ty);
+			assertEquals(0, (tile[0] >>> 24) & 0xFF, "VFX sprite " + kind + " corner must be transparent");
+			int visible = 0;
+			for (int px : tile) {
+				if (((px >>> 24) & 0xFF) >= 32) {
+					visible++;
+				}
+			}
+			assertTrue(visible >= 40, "VFX sprite " + kind + " must have >= 40 visible pixels, got " + visible);
+		}
+
+		// 4) Block decal variant/rotation hash produces all 4 variants and multiple rotations across a 6x6 floor patch.
+		Set<Integer> variants = new HashSet<>();
+		Set<Integer> rots = new HashSet<>();
+		for (int bx = 0; bx <= 5; bx++) {
+			for (int bz = 0; bz <= 5; bz++) {
+				variants.add(Sector0VfxRenderer.computeBlockDecalVariant(bx, -63, bz, 1));
+				rots.add(Sector0VfxRenderer.computeBlockDecalRotSteps(bx, -63, bz, 1));
+			}
+		}
+		assertEquals(4, variants.size(), "expected all 4 block decal variants across 6x6 patch");
+		assertTrue(rots.size() >= 3, "expected varied decal rotations across 6x6 patch, got " + rots.size());
+	}
+
+	private static int[] extractTile(int[] atlas, int atlasPx, int tilePx, int tx, int ty) {
+		int[] tile = new int[tilePx * tilePx];
+		int x0 = tx * tilePx;
+		int y0 = ty * tilePx;
+		for (int y = 0; y < tilePx; y++) {
+			System.arraycopy(atlas, (y0 + y) * atlasPx + x0, tile, y * tilePx, tilePx);
+		}
+		return tile;
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {

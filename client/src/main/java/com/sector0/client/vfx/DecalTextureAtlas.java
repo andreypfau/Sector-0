@@ -7,6 +7,9 @@ import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
+import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
+import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import java.util.Objects;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureManager;
@@ -14,17 +17,17 @@ import net.minecraft.client.renderer.texture.TextureResources;
 import net.minecraft.resources.Identifier;
 
 /**
- * Generates deterministic 16x16 nearest-neighbor pixel-art decal sprites packed into a 32x32
- * atlas plus a solid white pixel texture for lit/translucent voxel VFX geometry.
+ * Generates deterministic semi-pixelated 32x32 nearest-neighbor decal, armor damage, and VFX
+ * sprite atlases (128x128, 4x4 grid) plus solid-white, smoke-puff, track-tread, and blood-splat textures.
  */
 public final class DecalTextureAtlas {
-	public static final int TILE_PX = 16;
-	public static final int ATLAS_PX = 32;
+	public static final int TILE_PX = 32;
+	public static final int ATLAS_PX = 128;
 	public static final int ARMOR_TILE_PX = 32;
-	public static final int ARMOR_ATLAS_PX = 64;
+	public static final int ARMOR_ATLAS_PX = 128;
 	public static final int SMOKE_PUFF_PX = 32;
 	public static final int VFX_TILE_PX = 32;
-	public static final int VFX_ATLAS_PX = 64;
+	public static final int VFX_ATLAS_PX = 128;
 	public static final int TRACK_TREAD_PX = 32;
 	public static final int BLOOD_SPLAT_PX = 64;
 
@@ -66,20 +69,59 @@ public final class DecalTextureAtlas {
 		return armorDamageAtlasTextureId;
 	}
 
+	private static float[] tileUv4x4(int col, int row) {
+		float u0 = col * 0.25f;
+		float v0 = row * 0.25f;
+		return new float[] {u0, v0, u0 + 0.25f, v0 + 0.25f};
+	}
+
 	public static float[] armorHoleUvBounds() {
-		return new float[] {0.0f, 0.0f, 0.5f, 0.5f};
+		return tileUv4x4(0, 0);
 	}
 
 	public static float[] armorCraterUvBounds() {
-		return new float[] {0.5f, 0.0f, 1.0f, 0.5f};
+		return tileUv4x4(2, 1);
 	}
 
 	public static float[] armorRicochetUvBounds() {
-		return new float[] {0.0f, 0.5f, 0.5f, 1.0f};
+		return tileUv4x4(0, 2);
 	}
 
 	public static float[] armorHotRimUvBounds() {
-		return new float[] {0.5f, 0.5f, 1.0f, 1.0f};
+		return tileUv4x4(3, 0);
+	}
+
+	public static float[] armorDecalUvBounds(int shellStyle, ImpactKind kind, int variant) {
+		int v3 = Math.floorMod(variant, 3);
+		if (kind == ImpactKind.RICOCHET) {
+			return tileUv4x4(v3, 2);
+		}
+		if (shellStyle == VehicleHitDecal.SHELL_STYLE_AUTOCANNON_BULLET) {
+			return tileUv4x4(v3, 3);
+		}
+		if (shellStyle == VehicleHitDecal.SHELL_STYLE_HE_BLAST) {
+			return tileUv4x4(2, 1);
+		}
+		if (kind == ImpactKind.NON_PENETRATION) {
+			return tileUv4x4(2, 1);
+		}
+		if (shellStyle == VehicleHitDecal.SHELL_STYLE_HEAT) {
+			return tileUv4x4(Math.floorMod(variant, 2), 1);
+		}
+		return tileUv4x4(v3, 0);
+	}
+
+	public static float[] armorHotRimUvBounds(int shellStyle, ImpactKind kind) {
+		if (kind == ImpactKind.RICOCHET) {
+			return tileUv4x4(3, 2);
+		}
+		if (shellStyle == VehicleHitDecal.SHELL_STYLE_HEAT || shellStyle == VehicleHitDecal.SHELL_STYLE_HE_BLAST) {
+			return tileUv4x4(3, 1);
+		}
+		if (shellStyle == VehicleHitDecal.SHELL_STYLE_AUTOCANNON_BULLET) {
+			return tileUv4x4(3, 3);
+		}
+		return tileUv4x4(3, 0);
 	}
 
 	public Identifier solidWhiteTextureId() {
@@ -94,20 +136,36 @@ public final class DecalTextureAtlas {
 		return vfxSpriteAtlasId;
 	}
 
+	public static float[] vfxUvBounds(SpriteKind kind) {
+		if (kind == null) {
+			return tileUv4x4(0, 0);
+		}
+		return switch (kind) {
+			case SMOKE -> tileUv4x4(0, 0);
+			case EJECTA_CLUMP -> tileUv4x4(1, 0);
+			case FIRE -> tileUv4x4(2, 0);
+			case FLASH -> tileUv4x4(3, 0);
+			case SHOCKWAVE -> tileUv4x4(0, 1);
+			case SHOCK_DOME -> tileUv4x4(1, 1);
+			case EJECTA_PLUME -> tileUv4x4(2, 1);
+			case WISP -> tileUv4x4(3, 1);
+		};
+	}
+
 	public static float[] vfxSmokeUvBounds() {
-		return new float[] {0.0f, 0.0f, 0.5f, 0.5f};
+		return vfxUvBounds(SpriteKind.SMOKE);
 	}
 
 	public static float[] vfxFireUvBounds() {
-		return new float[] {0.5f, 0.0f, 1.0f, 0.5f};
+		return vfxUvBounds(SpriteKind.FIRE);
 	}
 
 	public static float[] vfxFlashUvBounds() {
-		return new float[] {0.0f, 0.5f, 0.5f, 1.0f};
+		return vfxUvBounds(SpriteKind.FLASH);
 	}
 
 	public static float[] vfxShockwaveUvBounds() {
-		return new float[] {0.5f, 0.5f, 1.0f, 1.0f};
+		return vfxUvBounds(SpriteKind.SHOCKWAVE);
 	}
 
 	public Identifier trackTreadTextureId() {
@@ -119,12 +177,17 @@ public final class DecalTextureAtlas {
 	}
 
 	public static float[] uvBounds(DecalKind kind) {
+		return uvBounds(kind, 0);
+	}
+
+	public static float[] uvBounds(DecalKind kind, int variant) {
 		Objects.requireNonNull(kind, "kind");
+		int col = variant & 3;
 		return switch (kind) {
-			case BLAST_SCORCH -> new float[] {0.0f, 0.0f, 0.5f, 0.5f};
-			case SHRAPNEL_CHIPS -> new float[] {0.5f, 0.0f, 1.0f, 0.5f};
-			case TRACK_RUT -> new float[] {0.0f, 0.5f, 0.5f, 1.0f};
-			case BLOOD_POOL -> new float[] {0.5f, 0.5f, 1.0f, 1.0f};
+			case BLAST_SCORCH -> tileUv4x4(col, 0);
+			case SHRAPNEL_CHIPS -> tileUv4x4(col, 1);
+			case TRACK_RUT -> tileUv4x4(0, 2);
+			case BLOOD_POOL -> tileUv4x4(0, 3);
 		};
 	}
 
@@ -136,30 +199,8 @@ public final class DecalTextureAtlas {
 		GpuSampler nearestClamp = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
 		GpuSampler linearClamp = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
 
-		try (NativeImage atlas = new NativeImage(Format.RGBA, ATLAS_PX, ATLAS_PX, true)) {
-			paintBlastScorch(atlas, 0, 0);
-			paintShrapnelChips(atlas, TILE_PX, 0);
-			paintTrackRut(atlas, 0, TILE_PX);
-			paintBloodPool(atlas, TILE_PX, TILE_PX);
-			manager.register(
-				atlasTextureId,
-				TextureResources.from2dImage(atlasTextureId::toString, atlas, nearestClamp)
-			);
-		}
-
-		try (NativeImage armorAtlas = new NativeImage(Format.RGBA, ARMOR_ATLAS_PX, ARMOR_ATLAS_PX, true)) {
-			int[] pixels = generateArmorDamageAtlasPixels();
-			for (int y = 0; y < ARMOR_ATLAS_PX; y++) {
-				int row = y * ARMOR_ATLAS_PX;
-				for (int x = 0; x < ARMOR_ATLAS_PX; x++) {
-					armorAtlas.setPixel(x, y, pixels[row + x]);
-				}
-			}
-			manager.register(
-				armorDamageAtlasTextureId,
-				TextureResources.from2dImage(armorDamageAtlasTextureId::toString, armorAtlas, nearestClamp)
-			);
-		}
+		uploadRgba(manager, atlasTextureId, ATLAS_PX, generateBlockDecalAtlasPixels(), nearestClamp);
+		uploadRgba(manager, armorDamageAtlasTextureId, ARMOR_ATLAS_PX, generateArmorDamageAtlasPixels(), nearestClamp);
 
 		try (NativeImage white = new NativeImage(Format.RGBA, 4, 4, true)) {
 			for (int y = 0; y < 4; y++) {
@@ -173,74 +214,204 @@ public final class DecalTextureAtlas {
 			);
 		}
 
-		try (NativeImage smoke = new NativeImage(Format.RGBA, SMOKE_PUFF_PX, SMOKE_PUFF_PX, true)) {
-			int[] pixels = generateSmokePuffPixels(SMOKE_PUFF_PX);
-			for (int y = 0; y < SMOKE_PUFF_PX; y++) {
-				int row = y * SMOKE_PUFF_PX;
-				for (int x = 0; x < SMOKE_PUFF_PX; x++) {
-					smoke.setPixel(x, y, pixels[row + x]);
-				}
-			}
-			// Nearest-neighbor pixel-hybrid smoke (crisp Minecraft-native pixels with soft multi-alpha edges).
-			manager.register(
-				smokePuffTextureId,
-				TextureResources.from2dImage(smokePuffTextureId::toString, smoke, nearestClamp)
-			);
-		}
-
-		try (NativeImage vfxAtlas = new NativeImage(Format.RGBA, VFX_ATLAS_PX, VFX_ATLAS_PX, true)) {
-			int[] pixels = generateVfxSpriteAtlasPixels();
-			for (int y = 0; y < VFX_ATLAS_PX; y++) {
-				int row = y * VFX_ATLAS_PX;
-				for (int x = 0; x < VFX_ATLAS_PX; x++) {
-					vfxAtlas.setPixel(x, y, pixels[row + x]);
-				}
-			}
-			manager.register(
-				vfxSpriteAtlasId,
-				TextureResources.from2dImage(vfxSpriteAtlasId::toString, vfxAtlas, nearestClamp)
-			);
-		}
-
-		try (NativeImage tread = new NativeImage(Format.RGBA, TRACK_TREAD_PX, TRACK_TREAD_PX, true)) {
-			int[] pixels = generateTrackTreadPixels(TRACK_TREAD_PX);
-			for (int y = 0; y < TRACK_TREAD_PX; y++) {
-				int row = y * TRACK_TREAD_PX;
-				for (int x = 0; x < TRACK_TREAD_PX; x++) {
-					tread.setPixel(x, y, pixels[row + x]);
-				}
-			}
-			manager.register(
-				trackTreadTextureId,
-				TextureResources.from2dImage(trackTreadTextureId::toString, tread, linearClamp)
-			);
-		}
-
-		try (NativeImage blood = new NativeImage(Format.RGBA, BLOOD_SPLAT_PX, BLOOD_SPLAT_PX, true)) {
-			int[] pixels = generateBloodSplatPixels(BLOOD_SPLAT_PX);
-			for (int y = 0; y < BLOOD_SPLAT_PX; y++) {
-				int row = y * BLOOD_SPLAT_PX;
-				for (int x = 0; x < BLOOD_SPLAT_PX; x++) {
-					blood.setPixel(x, y, pixels[row + x]);
-				}
-			}
-			manager.register(
-				bloodSplatTextureId,
-				TextureResources.from2dImage(bloodSplatTextureId::toString, blood, linearClamp)
-			);
-		}
+		uploadRgba(manager, smokePuffTextureId, SMOKE_PUFF_PX, generateSmokePuffPixels(SMOKE_PUFF_PX), nearestClamp);
+		uploadRgba(manager, vfxSpriteAtlasId, VFX_ATLAS_PX, generateVfxSpriteAtlasPixels(), nearestClamp);
+		uploadRgba(manager, trackTreadTextureId, TRACK_TREAD_PX, generateTrackTreadPixels(TRACK_TREAD_PX), linearClamp);
+		uploadRgba(manager, bloodSplatTextureId, BLOOD_SPLAT_PX, generateBloodSplatPixels(BLOOD_SPLAT_PX), linearClamp);
 
 		uploaded = true;
 	}
 
+	private static void uploadRgba(
+		TextureManager manager,
+		Identifier id,
+		int size,
+		int[] pixels,
+		GpuSampler sampler
+	) {
+		try (NativeImage img = new NativeImage(Format.RGBA, size, size, true)) {
+			for (int y = 0; y < size; y++) {
+				int row = y * size;
+				for (int x = 0; x < size; x++) {
+					img.setPixel(x, y, pixels[row + x]);
+				}
+			}
+			manager.register(id, TextureResources.from2dImage(id::toString, img, sampler));
+		}
+	}
+
+	/**
+	 * Generates the 128x128 nearest-neighbor semi-pixelated block decal atlas (4x4 of 32x32 tiles):
+	 * Row 0: 4 organic off-center seamless BlastScorch soot/ash patches (no centered polka-dot discs);
+	 * Row 1: 4 varied ShrapnelChips clusters with cool stone/metal chip highlights;
+	 * Row 2 (0,2): TrackRut fallback; Row 3 (0,3): BloodPool.
+	 */
+	public static int[] generateBlockDecalAtlasPixels() {
+		int[] out = new int[ATLAS_PX * ATLAS_PX];
+		for (int v = 0; v < 4; v++) {
+			paintBlastScorchVariant(out, v * TILE_PX, 0, v);
+			paintShrapnelChipsVariant(out, v * TILE_PX, TILE_PX, v);
+		}
+		paintTrackRutTile(out, 0, 2 * TILE_PX);
+		paintBloodPoolTile(out, 0, 3 * TILE_PX);
+		return out;
+	}
+
+	private static void paintBlastScorchVariant(int[] out, int ox, int oy, int variant) {
+		// Offset centroids break grid repetition so adjacent crater blocks never read as polka-dot spots.
+		float[][] centroids = {
+			{-0.32f, -0.24f},
+			{ 0.36f, -0.22f},
+			{-0.28f,  0.34f},
+			{ 0.34f,  0.30f}
+		};
+		float cx = centroids[variant][0];
+		float cy = centroids[variant][1];
+		boolean bridgeEdges = (variant == 1 || variant == 3);
+		int saltBase = 173 + variant * 97;
+		float inv = 1.0f / TILE_PX;
+
+		for (int y = 0; y < TILE_PX; y++) {
+			int cyCell = (y / 2) * 2;
+			float ny = ((cyCell + 1.0f) * inv) * 2.0f - 1.0f;
+			for (int x = 0; x < TILE_PX; x++) {
+				int cxCell = (x / 2) * 2;
+				float nx = ((cxCell + 1.0f) * inv) * 2.0f - 1.0f;
+
+				float wx = (valueNoise(nx * 2.6f + 3.1f + variant * 4.7f, ny * 2.6f + 1.4f, saltBase) - 0.5f) * 0.42f;
+				float wy = (valueNoise(nx * 2.6f + 9.2f, ny * 2.6f + 6.3f + variant * 3.9f, saltBase + 19) - 0.5f) * 0.42f;
+				float sx = nx + wx;
+				float sy = ny + wy;
+
+				float dPrimary = (float) Math.hypot((sx - cx) * 0.92f, (sy - cy) * 1.08f);
+				float dSecondary = (float) Math.hypot((sx + cx * 0.55f) * 1.15f, (sy - cy * 0.35f) * 0.85f);
+				float fbm = valueNoise(sx * 3.2f + variant * 5.3f, sy * 3.2f + 2.1f, saltBase + 41) * 0.62f
+					+ valueNoise(sx * 6.8f + 1.7f, sy * 6.8f + variant * 7.1f, saltBase + 73) * 0.38f;
+
+				float lobeA = Math.max(0.0f, 1.0f - dPrimary / 1.08f);
+				float lobeB = Math.max(0.0f, 1.0f - dSecondary / 0.86f) * 0.78f;
+				float density = Math.max(lobeA, lobeB) * 0.86f + (fbm - 0.40f) * 0.65f;
+
+				float edgeMax = Math.max(Math.abs(nx), Math.abs(ny));
+				float edgeGuard;
+				if (bridgeEdges) {
+					// Let low 1-2/7 soot wisps gently bridge two edges (towards centroid sign) for seamless stains.
+					boolean onBridgeEdge = (nx * Math.signum(cx) > 0.65f) || (ny * Math.signum(cy) > 0.65f);
+					edgeGuard = onBridgeEdge
+						? (1.0f - smoothstep(0.76f, 1.24f, edgeMax) * 0.55f)
+						: (1.0f - smoothstep(0.68f, 0.98f, edgeMax));
+				} else {
+					edgeGuard = 1.0f - smoothstep(0.64f, 0.96f, edgeMax);
+				}
+
+				float alphaF = smoothstep(0.18f, 0.88f, density) * edgeGuard * 0.72f;
+				alphaF = Math.round(alphaF * 7.0f) / 7.0f;
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 0xB8);
+
+				// Fine 1-px ash/char flecks inside & around the soot body.
+				int fineH = pixelHash(x, y, saltBase + 131);
+				if (a <= 4) {
+					if (density > 0.24f && edgeMax < 0.92f && (fineH % 23) == 0) {
+						out[(oy + y) * ATLAS_PX + (ox + x)] = 0x583A2E26;
+					}
+					continue;
+				}
+				boolean ashFleck = (fineH % 17) == 0;
+				int rCol;
+				int gCol;
+				int bCol;
+				if (ashFleck) {
+					rCol = 0x3A;
+					gCol = 0x2E;
+					bCol = 0x26;
+				} else {
+					float tone = Math.clamp(fbm * 0.75f + (1.0f - lobeA) * 0.25f, 0.0f, 1.0f);
+					tone = Math.round(tone * 5.0f) / 5.0f;
+					rCol = Math.clamp(Math.round(0x18 + (0x2E - 0x18) * tone), 0x16, 0x32);
+					gCol = Math.clamp(Math.round(0x16 + (0x2A - 0x16) * tone), 0x14, 0x2E);
+					bCol = Math.clamp(Math.round(0x15 + (0x27 - 0x15) * tone), 0x13, 0x2A);
+				}
+				out[(oy + y) * ATLAS_PX + (ox + x)] = (a << 24) | (rCol << 16) | (gCol << 8) | bCol;
+			}
+		}
+	}
+
+	private static void paintShrapnelChipsVariant(int[] out, int ox, int oy, int variant) {
+		int salt = 401 + variant * 113;
+		int clusterCount = 12 + variant * 2;
+		for (int i = 0; i < clusterCount; i++) {
+			int h = pixelHash(i, variant, salt);
+			int cx = 3 + (h % (TILE_PX - 6));
+			int cy = 3 + ((h / 29) % (TILE_PX - 6));
+			int w = 1 + ((h >>> 8) & 1);
+			int hh = 1 + ((h >>> 9) & 1);
+			// Dark pitted pockmark.
+			for (int dy = 0; dy < hh; dy++) {
+				for (int dx = 0; dx < w; dx++) {
+					int px = cx + dx;
+					int py = cy + dy;
+					if (px >= 1 && px < TILE_PX - 1 && py >= 1 && py < TILE_PX - 1) {
+						out[(oy + py) * ATLAS_PX + (ox + px)] = (dx == 0 && dy == 0) ? 0xD816171A : 0xC4202328;
+					}
+				}
+			}
+			// 1-px (+1,+1) cool stone/metal chip highlight so shrapnel reads on both dark mud and bright brick.
+			int hx = cx + w;
+			int hy = cy + hh;
+			if (hx < TILE_PX - 1 && hy < TILE_PX - 1) {
+				out[(oy + hy) * ATLAS_PX + (ox + hx)] = 0xA48A8E94;
+			}
+			// Short 2-3 px hairline crack radiating from larger chips.
+			if ((h & 3) == 0) {
+				int dirX = ((h >>> 10) & 1) == 0 ? 1 : -1;
+				int dirY = ((h >>> 11) & 1) == 0 ? 1 : -1;
+				for (int step = 1; step <= 2; step++) {
+					int kx = cx + dirX * step;
+					int ky = cy + ((step == 2) ? dirY : 0);
+					if (kx >= 1 && kx < TILE_PX - 1 && ky >= 1 && ky < TILE_PX - 1) {
+						if (((out[(oy + ky) * ATLAS_PX + (ox + kx)] >>> 24) & 0xFF) == 0) {
+							out[(oy + ky) * ATLAS_PX + (ox + kx)] = 0x901C1E22;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static void paintTrackRutTile(int[] out, int ox, int oy) {
+		for (int y = 0; y < TILE_PX; y++) {
+			for (int x = 0; x < TILE_PX; x++) {
+				boolean leftBelt = x >= 4 && x <= 12;
+				boolean rightBelt = x >= 19 && x <= 27;
+				if (!leftBelt && !rightBelt) {
+					continue;
+				}
+				int grouser = (y / 2 + ((x / 2) & 1)) % 3;
+				int hash = pixelHash(x, y, 89);
+				int argb = switch (grouser) {
+					case 0 -> 0xD4261B11;
+					case 1 -> 0xB83A2A1C;
+					default -> (hash & 1) == 0 ? 0x804C3927 : 0x90332417;
+				};
+				out[(oy + y) * ATLAS_PX + (ox + x)] = argb;
+			}
+		}
+	}
+
+	private static void paintBloodPoolTile(int[] out, int ox, int oy) {
+		int[] splat = generateBloodSplatPixels(TILE_PX);
+		for (int y = 0; y < TILE_PX; y++) {
+			System.arraycopy(splat, y * TILE_PX, out, (oy + y) * ATLAS_PX + ox, TILE_PX);
+		}
+	}
+
 	/**
 	 * Generates an organic multi-lobe billowy smoke puff sprite ({@code size x size} ARGB)
-	 * with asymmetric cumulus lobes, domain-warped fBM wisps, dense core, and smooth alpha falloff.
+	 * with asymmetric cumulus lobes, domain-warped fBM wisps, dense core, and 9-step pixel-art alpha.
 	 */
 	static int[] generateSmokePuffPixels(int size) {
 		int[] out = new int[size * size];
 		float inv = 1.0f / size;
-		// Asymmetric overlapping cumulus lobes extending to varied radii to eliminate concentric-disc edges.
 		float[][] lobes = {
 			{ 0.00f,  0.02f, 0.52f, 1.00f},
 			{-0.30f, -0.22f, 0.44f, 0.86f},
@@ -261,7 +432,6 @@ public final class DecalTextureAtlas {
 				if (r >= 0.99f) {
 					continue;
 				}
-				// Domain warp pulls lobe boundaries into swirling turbulent wisps instead of geometric circles.
 				float wx = (valueNoise(nx * 2.8f + 4.3f, ny * 2.8f + 1.9f, 107) - 0.5f) * 0.24f;
 				float wy = (valueNoise(nx * 2.8f + 11.2f, ny * 2.8f + 7.6f, 151) - 0.5f) * 0.24f;
 				float sx = nx + wx;
@@ -287,18 +457,14 @@ public final class DecalTextureAtlas {
 				float n3 = valueNoise(sx * 12.0f + 2.3f, sy * 12.0f + 19.1f, 509);
 				float fbm = n1 * 0.52f + n2 * 0.32f + n3 * 0.16f;
 
-				// Broad soft border taper quantized subtly so pixel-hybrid smoke clusters show crisp Minecraft pixels
-				// with smooth multi-level translucent outer wisps (matching hybrid voxel smoke reference style).
 				float borderGuard = 1.0f - smoothstep(0.18f, 0.99f, r);
 				float rawDensity = shape * 1.04f + (fbm - 0.46f) * (0.55f * (1.15f - shape * 0.40f));
 				float alphaF = smoothstep(0.02f, 0.92f, rawDensity) * borderGuard * 0.88f;
-				// 9-step pixel-art alpha banding keeps translucent feathering broad while giving distinct pixel texture.
 				alphaF = Math.round(alphaF * 9.0f) / 9.0f;
 				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
 				if (a <= 2) {
 					continue;
 				}
-				// Quantized volumetric pixel self-shading (bright crown, subtle pixel clusters).
 				float lit = Math.clamp(0.78f - nx * 0.08f - ny * 0.14f + (fbm - 0.48f) * 0.28f + shape * 0.08f, 0.60f, 1.0f);
 				lit = Math.round(lit * 7.0f) / 7.0f;
 				int rCol = Math.clamp(Math.round(lit * 250.0f), 0, 255);
@@ -311,35 +477,68 @@ public final class DecalTextureAtlas {
 	}
 
 	/**
-	 * Generates the 64x64 nearest-neighbor pixel-hybrid VFX sprite atlas (four 32x32 tiles):
-	 * (0,0) billowing pixel smoke/exhaust/dust puff; (1,0) jagged pixel fire/explosion burst;
-	 * (0,1) crisp radial starburst muzzle/bullet-impact flash; (1,1) stylized pixel shockwave ring.
+	 * Generates the 128x128 nearest-neighbor semi-pixelated VFX sprite atlas (4x4 grid of 32x32 tiles):
+	 * Row 0: (0,0) SMOKE, (1,0) EJECTA_CLUMP, (2,0) FIRE, (3,0) FLASH;
+	 * Row 1: (0,1) SHOCKWAVE, (1,1) SHOCK_DOME, (2,1) EJECTA_PLUME, (3,1) WISP.
 	 */
 	public static int[] generateVfxSpriteAtlasPixels() {
 		int[] out = new int[VFX_ATLAS_PX * VFX_ATLAS_PX];
 		int s = VFX_TILE_PX;
 		float inv = 1.0f / s;
 
-		// Tile (0,0): pixel-hybrid smoke/dust/exhaust puff.
+		// (0,0) SMOKE
 		int[] smoke = generateSmokePuffPixels(s);
 		for (int y = 0; y < s; y++) {
 			System.arraycopy(smoke, y * s, out, y * VFX_ATLAS_PX, s);
 		}
 
-		// Tile (1,0): jagged pixel-art fire / explosion burst (hot core + irregular flame tongues).
+		// (1,0) EJECTA_CLUMP: dense ragged soil/soot clump (cell=2 body + cell=1 outer clods, 6 alpha steps)
+		for (int y = 0; y < s; y++) {
+			float ny = (((y / 2) * 2 + 1.0f) * inv) * 2.0f - 1.0f;
+			float nyFine = ((y + 0.5f) * inv) * 2.0f - 1.0f;
+			for (int x = 0; x < s; x++) {
+				float nx = (((x / 2) * 2 + 1.0f) * inv) * 2.0f - 1.0f;
+				float nxFine = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+				float rFine = (float) Math.hypot(nxFine, nyFine);
+				if (rFine >= 0.96f) {
+					continue;
+				}
+				float ang = (float) Math.atan2(ny, nx);
+				float jag = (float) (Math.sin(ang * 4.0 + 0.8) * 0.14 + Math.cos(ang * 7.0 - 0.5) * 0.10);
+				float n = valueNoise(nx * 3.8f + 5.1f, ny * 3.8f + 2.3f, 317);
+				float r = (float) Math.hypot(nx, ny);
+				float dist = r - jag - (n - 0.5f) * 0.28f;
+				float alphaF = (1.0f - smoothstep(0.28f, 0.78f, dist)) * (1.0f - smoothstep(0.72f, 0.96f, rFine));
+				int h = pixelHash(x, y, 331);
+				if (alphaF < 0.16f && rFine > 0.45f && rFine < 0.88f && (h % 19) == 0 && n > 0.48f) {
+					alphaF = 0.67f;
+				}
+				alphaF = Math.round(alphaF * 6.0f) / 6.0f;
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 245);
+				if (a <= 4) {
+					continue;
+				}
+				float lit = Math.clamp(0.76f - ny * 0.14f + (n - 0.5f) * 0.34f, 0.50f, 1.0f);
+				lit = Math.round(lit * 6.0f) / 6.0f;
+				int lum = Math.clamp(Math.round(lit * 245.0f), 115, 250);
+				out[y * VFX_ATLAS_PX + (s + x)] = (a << 24) | (lum << 16) | (lum << 8) | lum;
+			}
+		}
+
+		// (2,0) FIRE: jagged pixel-art flame burst
 		for (int y = 0; y < s; y++) {
 			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
 			for (int x = 0; x < s; x++) {
 				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
 				float r = (float) Math.sqrt(nx * nx + ny * ny);
-				if (r >= 0.98f) {
+				if (r >= 0.96f) {
 					continue;
 				}
 				float ang = (float) Math.atan2(ny, nx);
 				float spikes = (float) (Math.sin(ang * 5.0 + 0.4) * 0.14 + Math.cos(ang * 7.0 - 0.9) * 0.10);
 				float n = valueNoise(nx * 4.0f + 3.2f, ny * 4.0f + 5.7f, 419);
 				float dist = r - spikes - (n - 0.5f) * 0.24f;
-				float alphaF = (1.0f - smoothstep(0.18f, 0.88f, dist)) * (1.0f - smoothstep(0.70f, 0.98f, r));
+				float alphaF = (1.0f - smoothstep(0.18f, 0.88f, dist)) * (1.0f - smoothstep(0.70f, 0.96f, r));
 				alphaF = Math.round(alphaF * 7.0f) / 7.0f;
 				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
 				if (a <= 4) {
@@ -348,17 +547,17 @@ public final class DecalTextureAtlas {
 				float hot = Math.clamp(1.0f - r * 0.72f + (n - 0.45f) * 0.30f, 0.55f, 1.0f);
 				hot = Math.round(hot * 6.0f) / 6.0f;
 				int lum = Math.clamp(Math.round(hot * 255.0f), 140, 255);
-				out[y * VFX_ATLAS_PX + (s + x)] = (a << 24) | (lum << 16) | (lum << 8) | lum;
+				out[y * VFX_ATLAS_PX + (2 * s + x)] = (a << 24) | (lum << 16) | (lum << 8) | lum;
 			}
 		}
 
-		// Tile (0,1): crisp radial starburst pixel flash (MG "small explosion" muzzle burst & bullet hits).
+		// (3,0) FLASH: crisp radial starburst muzzle & impact flash
 		for (int y = 0; y < s; y++) {
 			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
 			for (int x = 0; x < s; x++) {
 				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
 				float r = (float) Math.sqrt(nx * nx + ny * ny);
-				if (r >= 0.98f) {
+				if (r >= 0.96f) {
 					continue;
 				}
 				float ang = (float) Math.atan2(ny, nx);
@@ -366,44 +565,131 @@ public final class DecalTextureAtlas {
 					+ (float) Math.pow(Math.abs(Math.sin(ang * 2.0 + 0.35)), 4.0) * 0.35f;
 				float core = 1.0f - smoothstep(0.06f, 0.46f, r);
 				float rays = (1.0f - smoothstep(0.10f, 0.42f + star * 0.54f, r)) * (0.45f + 0.55f * star);
-				float alphaF = Math.clamp(Math.max(core, rays) * (1.0f - smoothstep(0.78f, 0.98f, r)), 0.0f, 1.0f);
+				float alphaF = Math.clamp(Math.max(core, rays) * (1.0f - smoothstep(0.76f, 0.96f, r)), 0.0f, 1.0f);
 				alphaF = Math.round(alphaF * 6.0f) / 6.0f;
 				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
 				if (a <= 4) {
 					continue;
 				}
 				int lum = r < 0.32f ? 255 : Math.clamp(Math.round((1.0f - r * 0.25f) * 255.0f), 190, 255);
-				out[(s + y) * VFX_ATLAS_PX + x] = (a << 24) | (lum << 16) | (lum << 8) | lum;
+				out[y * VFX_ATLAS_PX + (3 * s + x)] = (a << 24) | (lum << 16) | (lum << 8) | lum;
 			}
 		}
 
-		// Tile (1,1): pixelated-hybrid pressure shockwave ring.
+		// (0,1) SHOCKWAVE: flat ground/muzzle pressure ring
 		for (int y = 0; y < s; y++) {
 			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
 			for (int x = 0; x < s; x++) {
 				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
 				float r = (float) Math.sqrt(nx * nx + ny * ny);
-				if (r >= 0.98f || r < 0.40f) {
+				if (r >= 0.96f || r < 0.40f) {
 					continue;
 				}
 				float n = valueNoise(nx * 5.0f + 9.1f, ny * 5.0f + 2.3f, 577);
 				float ringDist = Math.abs(r - (0.76f + (n - 0.5f) * 0.06f));
-				float alphaF = (1.0f - smoothstep(0.03f, 0.22f, ringDist)) * (1.0f - smoothstep(0.86f, 0.98f, r));
+				float alphaF = (1.0f - smoothstep(0.03f, 0.22f, ringDist)) * (1.0f - smoothstep(0.84f, 0.96f, r));
 				alphaF = Math.round(alphaF * 6.0f) / 6.0f;
 				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
 				if (a <= 4) {
 					continue;
 				}
-				out[(s + y) * VFX_ATLAS_PX + (s + x)] = (a << 24) | 0x00FFFFFF;
+				out[(s + y) * VFX_ATLAS_PX + x] = (a << 24) | 0x00FFFFFF;
 			}
 		}
+
+		// (1,1) SHOCK_DOME: Wilson condensation dome (crisp 2-px shock rim lum=1.0 + cool interior band lum=0.72)
+		for (int y = 0; y < s; y++) {
+			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
+			for (int x = 0; x < s; x++) {
+				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+				float r = (float) Math.hypot(nx, ny);
+				if (r >= 0.96f) {
+					continue;
+				}
+				float n = valueNoise(nx * 4.5f + 2.7f, ny * 4.5f + 8.3f, 643);
+				float rimCenter = 0.82f + (n - 0.5f) * 0.04f;
+				float rimDist = Math.abs(r - rimCenter);
+				float shockRim = 1.0f - smoothstep(0.03f, 0.14f, rimDist);
+				float innerBand = (1.0f - smoothstep(0.30f, 0.84f, Math.abs(r - 0.56f))) * 0.42f;
+				float alphaF = Math.clamp(Math.max(shockRim * 0.92f, innerBand) * (1.0f - smoothstep(0.86f, 0.96f, r)), 0.0f, 1.0f);
+				alphaF = Math.round(alphaF * 7.0f) / 7.0f;
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 235);
+				if (a <= 4) {
+					continue;
+				}
+				float lumF = shockRim > 0.45f ? 1.0f : 0.72f;
+				int rCol = Math.clamp(Math.round(lumF * 242.0f), 150, 255);
+				int gCol = Math.clamp(Math.round(lumF * 248.0f), 160, 255);
+				int bCol = Math.clamp(Math.round(lumF * 255.0f), 175, 255);
+				out[(s + y) * VFX_ATLAS_PX + (s + x)] = (a << 24) | (rCol << 16) | (gCol << 8) | bCol;
+			}
+		}
+
+		// (2,1) EJECTA_PLUME: tall tapered vertical dirt/rubble spire (w=0.72 base -> w=0.24 tip, low centroid)
+		for (int y = 0; y < s; y++) {
+			float ny = (((y / 2) * 2 + 1.0f) * inv) * 2.0f - 1.0f; // -1 top, +1 bottom
+			float nyFine = ((y + 0.5f) * inv) * 2.0f - 1.0f;
+			float v01 = (ny + 1.0f) * 0.5f; // 0 top -> 1 bottom
+			float halfWidth = 0.24f + (0.72f - 0.24f) * (float) Math.pow(Math.clamp(v01, 0.0f, 1.0f), 0.75);
+			for (int x = 0; x < s; x++) {
+				float nx = (((x / 2) * 2 + 1.0f) * inv) * 2.0f - 1.0f;
+				float nxFine = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+				if (Math.abs(nxFine) >= 0.94f || Math.abs(nyFine) >= 0.94f) {
+					continue;
+				}
+				float n = valueNoise(nx * 4.2f + 1.9f, ny * 3.1f + 6.4f, 709);
+				float normX = Math.abs(nx) / Math.max(halfWidth, 0.12f);
+				float vertMask = smoothstep(-0.90f, -0.52f, ny) * (1.0f - smoothstep(0.68f, 0.94f, ny));
+				float core = (1.0f - smoothstep(0.28f, 1.05f, normX - (n - 0.5f) * 0.36f)) * vertMask;
+				int h = pixelHash(x, y, 719);
+				float alphaF = core;
+				// Cell=1 flying soil clods shedding off the sides of the spire.
+				if (alphaF < 0.16f && normX < 1.32f && vertMask > 0.25f && (h % 17) == 0) {
+					alphaF = 0.67f;
+				}
+				alphaF = Math.round(alphaF * 6.0f) / 6.0f;
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 248);
+				if (a <= 4) {
+					continue;
+				}
+				float lit = Math.clamp(0.84f - v01 * 0.26f + (n - 0.5f) * 0.28f, 0.48f, 1.0f);
+				lit = Math.round(lit * 6.0f) / 6.0f;
+				int lum = Math.clamp(Math.round(lit * 245.0f), 110, 250);
+				out[(s + y) * VFX_ATLAS_PX + (2 * s + x)] = (a << 24) | (lum << 16) | (lum << 8) | lum;
+			}
+		}
+
+		// (3,1) WISP: thin ragged residual smolder/penetration smoke wisp (cell=2, 6 alpha steps capped 0.62)
+		for (int y = 0; y < s; y++) {
+			float ny = (((y / 2) * 2 + 1.0f) * inv) * 2.0f - 1.0f;
+			for (int x = 0; x < s; x++) {
+				float nx = (((x / 2) * 2 + 1.0f) * inv) * 2.0f - 1.0f;
+				float r = (float) Math.hypot(nx, ny);
+				if (r >= 0.95f) {
+					continue;
+				}
+				float curveX = nx - (float) Math.sin(ny * 2.6 + 0.5) * 0.24f;
+				float n = valueNoise(curveX * 3.6f + 8.1f, ny * 2.8f + 4.2f, 823);
+				float ribbon = 1.0f - smoothstep(0.10f, 0.54f, Math.abs(curveX) - (n - 0.48f) * 0.30f);
+				float border = 1.0f - smoothstep(0.45f, 0.95f, r);
+				float alphaF = Math.clamp(ribbon * border * 0.62f, 0.0f, 0.62f);
+				alphaF = Math.round(alphaF * 6.0f) / 6.0f;
+				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 160);
+				if (a <= 4) {
+					continue;
+				}
+				float lit = Math.clamp(0.76f - ny * 0.10f + (n - 0.5f) * 0.24f, 0.58f, 0.96f);
+				lit = Math.round(lit * 5.0f) / 5.0f;
+				int lum = Math.clamp(Math.round(lit * 245.0f), 140, 245);
+				out[(s + y) * VFX_ATLAS_PX + (3 * s + x)] = (a << 24) | (lum << 16) | (lum << 8) | lum;
+			}
+		}
+
 		return out;
 	}
 
 	/**
-	 * Generates a terrain-tintable rubber-pad chevron track tread sprite ({@code size x size} ARGB)
-	 * with twin track-pad blocks, subtle chevron grouser relief, and feathered front/back ends
-	 * so arbitrarily oriented diagonal track segments blend into a continuous ribbon.
+	 * Generates a terrain-tintable rubber-pad chevron track tread sprite ({@code size x size} ARGB).
 	 */
 	static int[] generateTrackTreadPixels(int size) {
 		int[] out = new int[size * size];
@@ -421,11 +707,9 @@ public final class DecalTextureAtlas {
 				if (sideFeather <= 0.005f) {
 					continue;
 				}
-				// Twin rubber-pad tracks with central guide-horn trough.
 				float centerGroove = smoothstep(0.04f, 0.16f, ax);
 				float padMask = (0.35f + 0.65f * centerGroove) * sideFeather;
 
-				// 4 angled chevron grouser bars per segment.
 				float chevron = v * 4.0f + ax * 0.32f;
 				float frac = chevron - (float) Math.floor(chevron);
 				float grouser = (frac < 0.54f) ? 1.0f : 0.34f;
@@ -436,7 +720,6 @@ public final class DecalTextureAtlas {
 				if (a <= 3) {
 					continue;
 				}
-				// Deep pressed grousers are slightly darker than raised soil ridges (multiplied by terrain vertex tint).
 				float shade = (grouser > 0.6f ? 0.82f : 1.0f) * grain;
 				int lum = Math.clamp(Math.round(shade * 255.0f), 140, 255);
 				out[y * size + x] = (a << 24) | (lum << 16) | (lum << 8) | lum;
@@ -446,14 +729,11 @@ public final class DecalTextureAtlas {
 	}
 
 	/**
-	 * Generates an organic multi-lobe blood pool and splatter sprite ({@code size x size} ARGB)
-	 * with a dark coagulated crimson core ({@code 0xFF560508}), rich arterial edges ({@code 0xFF9C0E14}),
-	 * irregular outer splash droplets, and feathered alpha fading cleanly to zero at all borders.
+	 * Generates an organic multi-lobe blood pool and splatter sprite ({@code size x size} ARGB).
 	 */
 	static int[] generateBloodSplatPixels(int size) {
 		int[] out = new int[size * size];
 		float inv = 1.0f / size;
-		// Asymmetric puddle lobes + outer satellite splash droplets.
 		float[][] lobes = {
 			{ 0.00f,  0.00f, 0.56f, 1.00f},
 			{-0.26f, -0.18f, 0.42f, 0.88f},
@@ -463,7 +743,6 @@ public final class DecalTextureAtlas {
 			{ 0.05f, -0.38f, 0.30f, 0.76f},
 			{-0.42f,  0.08f, 0.28f, 0.72f},
 			{ 0.44f,  0.06f, 0.26f, 0.70f},
-			// Outer micro splatter droplets for directional realism.
 			{ 0.66f, -0.30f, 0.12f, 0.68f},
 			{-0.64f, -0.34f, 0.11f, 0.65f},
 			{ 0.58f,  0.46f, 0.10f, 0.64f},
@@ -512,7 +791,6 @@ public final class DecalTextureAtlas {
 				if (a <= 3) {
 					continue;
 				}
-				// Coagulated dark crimson center (#560508) blending to rich arterial red edges (#9C0E14).
 				float edgeFactor = Math.clamp(1.0f - smoothstep(0.10f, 0.82f, shape) + (fbm - 0.5f) * 0.28f, 0.0f, 1.0f);
 				int rCol = Math.clamp(Math.round(0x56 + (0x9C - 0x56) * edgeFactor), 0x42, 0xAC);
 				int gCol = Math.clamp(Math.round(0x05 + (0x0E - 0x05) * edgeFactor), 0x03, 0x16);
@@ -521,6 +799,311 @@ public final class DecalTextureAtlas {
 			}
 		}
 		return out;
+	}
+
+	/**
+	 * Generates the 128x128 nearest-neighbor semi-pixelated armor damage atlas (4x4 of 32x32 tiles):
+	 * Row 0: 3 KineticAp petaled breach holes + (3,0) narrow hot rim;
+	 * Row 1: 2 HEAT radial-scorch pinholes + (2,1) HE hammered blast dent + (3,1) wide hot rim;
+	 * Row 2: 3 asymmetric tapered Ricochet scrapes (-U narrow entry -> +U wide steel burr) + (3,2) hot scrape;
+	 * Row 3: 3 Autocannon/Bullet pocks + (3,3) compact hot rim.
+	 */
+	public static int[] generateArmorDamageAtlasPixels() {
+		int[] out = new int[ARMOR_ATLAS_PX * ARMOR_ATLAS_PX];
+		for (int v = 0; v < 3; v++) {
+			paintKineticApTile(out, v * ARMOR_TILE_PX, 0, v);
+			paintRicochetTile(out, v * ARMOR_TILE_PX, 2 * ARMOR_TILE_PX, v);
+			paintAutocannonTile(out, v * ARMOR_TILE_PX, 3 * ARMOR_TILE_PX, v);
+		}
+		paintHotRimTile(out, 3 * ARMOR_TILE_PX, 0, 5.2f, 2.6f, 733);
+		paintHeatTile(out, 0, ARMOR_TILE_PX, 0);
+		paintHeatTile(out, ARMOR_TILE_PX, ARMOR_TILE_PX, 1);
+		paintHeBlastDentTile(out, 2 * ARMOR_TILE_PX, ARMOR_TILE_PX);
+		paintHotRimTile(out, 3 * ARMOR_TILE_PX, ARMOR_TILE_PX, 6.2f, 3.6f, 911);
+		paintHotRicochetScrapeTile(out, 3 * ARMOR_TILE_PX, 2 * ARMOR_TILE_PX);
+		paintHotRimTile(out, 3 * ARMOR_TILE_PX, 3 * ARMOR_TILE_PX, 3.2f, 1.8f, 1171);
+		return out;
+	}
+
+	private static void paintKineticApTile(int[] out, int ox, int oy, int variant) {
+		float half = ARMOR_TILE_PX * 0.5f;
+		int salt = 733 + variant * 137;
+		float phaseA = 0.6f + variant * 1.15f;
+		float phaseB = -1.1f + variant * 0.85f;
+		int petals = 5 + variant;
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dy = (y + 0.5f) - half;
+			float dyCell = ((y / 2) * 2 + 1.0f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				float dxCell = ((x / 2) * 2 + 1.0f) - half;
+				float dist = (float) Math.hypot(dx, dy);
+				if (dist >= 15.1f) {
+					continue;
+				}
+				float ang = (float) Math.atan2(dy, dx);
+				int h = pixelHash(x, y, salt);
+				float jag = (float) (Math.sin(ang * petals + phaseA) * 0.72 + Math.cos(ang * (petals + 4) + phaseB) * 0.44);
+				float boreR = (4.6f + variant * 0.25f) + jag * 0.85f;
+				float rimR = boreR + 2.4f + ((h & 3) * 0.35f);
+				float scorchR = 10.6f + (float) Math.pow(Math.max(0.0, Math.cos(ang * (6 + variant) + phaseA)), 5.0) * 2.8f
+					+ (valueNoise(dxCell * 0.32f + variant * 3.0f, dyCell * 0.32f, salt + 41) - 0.5f) * 2.4f;
+
+				int argb = 0;
+				if (dist <= boreR) {
+					if (dist < boreR - 1.30f) {
+						argb = 0xFF040507;
+					} else {
+						float bevel = (dx * 0.707f + dy * 0.707f) / Math.max(dist, 0.1f);
+						int vCol = bevel > 0.15f ? (0x24 + (int) (bevel * 22.0f)) : (0x0A + (h & 3));
+						argb = 0xFF000000 | (vCol << 16) | (vCol << 8) | Math.min(255, vCol + 4);
+					}
+				} else if (dist <= rimR) {
+					float bevel = (-dx * 0.707f - dy * 0.707f) / Math.max(dist, 0.1f);
+					boolean brightLip = (dist < boreR + 1.45f) && ((h % 5) != 0);
+					int base = brightLip ? 0x86 : 0x4C;
+					int shade = Math.clamp(base + Math.round(bevel * 26.0f) + ((h % 13) - 6), 0x26, 0xAE);
+					argb = 0xF8000000 | (shade << 16) | (Math.min(255, shade + 2) << 8) | Math.min(255, shade + 8);
+				} else if (dist <= scorchR) {
+					float distCell = (float) Math.hypot(dxCell, dyCell);
+					float t = Math.clamp((distCell - rimR) / Math.max(1.0f, scorchR - rimR), 0.0f, 1.0f);
+					float fade = Math.round((1.0f - t) * (1.0f - t) * 6.0f) / 6.0f;
+					int a = Math.clamp(Math.round(fade * 195.0f), 0, 0xC8);
+					if (a > 6) {
+						int shade = 0x18 + (h % 10);
+						argb = (a << 24) | (shade << 16) | (shade << 8) | Math.max(0, shade - 2);
+					}
+				}
+				out[(oy + y) * ARMOR_ATLAS_PX + (ox + x)] = argb;
+			}
+		}
+	}
+
+	private static void paintHeatTile(int[] out, int ox, int oy, int variant) {
+		float half = ARMOR_TILE_PX * 0.5f;
+		int salt = 881 + variant * 157;
+		int rayCount = variant == 0 ? 11 : 13;
+		float phase = variant * 0.9f;
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dy = (y + 0.5f) - half;
+			float dyCell = ((y / 2) * 2 + 1.0f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				float dxCell = ((x / 2) * 2 + 1.0f) - half;
+				float dist = (float) Math.hypot(dx, dy);
+				if (dist >= 15.2f) {
+					continue;
+				}
+				float ang = (float) Math.atan2(dy, dx);
+				int h = pixelHash(x, y, salt);
+				float pinholeR = 2.65f + (float) Math.sin(ang * 5.0 + phase) * 0.35f;
+				float lipR = pinholeR + 1.65f;
+				float starRay = (float) Math.pow(Math.abs(Math.cos(ang * rayCount * 0.5f + phase)), 6.0) * 6.2f
+					+ (float) Math.pow(Math.abs(Math.sin(ang * (rayCount - 3) * 0.5f - phase)), 8.0) * 3.8f;
+				float scorchR = 7.4f + starRay;
+
+				int argb = 0;
+				if (dist <= pinholeR) {
+					argb = 0xFF040406;
+				} else if (dist <= lipR) {
+					// Copper-tinged molten splash ring around shaped-charge jet entry.
+					int rCol = Math.clamp(0x6E + (h % 26), 0x58, 0x9E);
+					int gCol = Math.clamp(0x5A + (h % 20), 0x46, 0x82);
+					int bCol = Math.clamp(0x4E + (h % 16), 0x3C, 0x6E);
+					argb = 0xF4000000 | (rCol << 16) | (gCol << 8) | bCol;
+				} else if (dist <= scorchR) {
+					float distCell = (float) Math.hypot(dxCell, dyCell);
+					float t = Math.clamp((distCell - lipR) / Math.max(1.0f, scorchR - lipR), 0.0f, 1.0f);
+					float fade = Math.round((1.0f - t) * (1.0f - t) * 6.0f) / 6.0f;
+					int a = Math.clamp(Math.round(fade * 200.0f), 0, 0xC8);
+					if (a > 6) {
+						int shade = 0x16 + (h % 10);
+						argb = (a << 24) | (shade << 16) | (Math.max(0, shade - 1) << 8) | Math.max(0, shade - 2);
+					}
+				}
+				out[(oy + y) * ARMOR_ATLAS_PX + (ox + x)] = argb;
+			}
+		}
+	}
+
+	private static void paintHeBlastDentTile(int[] out, int ox, int oy) {
+		float half = ARMOR_TILE_PX * 0.5f;
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dy = (y + 0.5f) - half;
+			float dyCell = ((y / 2) * 2 + 1.0f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				float dxCell = ((x / 2) * 2 + 1.0f) - half;
+				float dist = (float) Math.hypot(dx, dy);
+				if (dist >= 15.3f) {
+					continue;
+				}
+				float ang = (float) Math.atan2(dy, dx);
+				int h = pixelHash(x, y, 911);
+				float raySpike = (float) Math.pow(Math.max(0.0, Math.cos(ang * 8.0 + 0.2)), 5.0) * 3.6f
+					+ (float) Math.pow(Math.max(0.0, Math.sin(ang * 5.0 - 0.6)), 6.0) * 2.4f;
+				float dentR = 4.4f + (float) Math.sin(ang * 4.0) * 0.65f;
+				float scorchR = 11.8f + raySpike;
+
+				int argb = 0;
+				if (dist <= dentR) {
+					float bevel = (dx * 0.707f + dy * 0.707f) / Math.max(dist, 0.5f);
+					int shade = Math.clamp(0x52 + Math.round(bevel * 34.0f) + ((h % 13) - 6), 0x26, 0xA8);
+					argb = 0xFA000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 6);
+				} else if (dist <= dentR + 1.9f && (h % 3) != 0) {
+					int shade = 0x6E + (h % 26);
+					argb = 0xEA000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 6);
+				} else if (dist <= scorchR) {
+					float distCell = (float) Math.hypot(dxCell, dyCell);
+					float t = Math.clamp((distCell - dentR) / Math.max(1.0f, scorchR - dentR), 0.0f, 1.0f);
+					float fade = Math.round((1.0f - t) * (1.0f - t) * 6.0f) / 6.0f;
+					int a = Math.clamp(Math.round(fade * 200.0f), 0, 0xC8);
+					if (a > 6) {
+						int shade = 0x18 + (h % 10);
+						argb = (a << 24) | (shade << 16) | ((shade - 1) << 8) | Math.max(0, shade - 3);
+					}
+				}
+				out[(oy + y) * ARMOR_ATLAS_PX + (ox + x)] = argb;
+			}
+		}
+	}
+
+	private static void paintRicochetTile(int[] out, int ox, int oy, int variant) {
+		float half = ARMOR_TILE_PX * 0.5f;
+		int salt = 1031 + variant * 149;
+		float curveAmp = (variant - 1) * 0.75f;
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dyRaw = (y + 0.5f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				float u = dx / 13.5f; // -1 entry (-U) -> +1 exit (+U)
+				if (u < -0.96f || u > 0.96f) {
+					continue;
+				}
+				float tFwd = Math.clamp((u + 0.96f) / 1.92f, 0.0f, 1.0f); // 0 entry -> 1 exit
+				float dy = dyRaw - (float) Math.sin(tFwd * Math.PI) * curveAmp;
+				int h = pixelHash(x, y, salt);
+
+				// Forward-biased taper: narrow sharp entry at -U, wider rolled steel burr peaking at +0.25..+0.65 U.
+				float widthProfile = (0.38f + 0.95f * smoothstep(0.08f, 0.76f, tFwd))
+					* (1.0f - smoothstep(0.78f, 0.99f, tFwd));
+				float coreHalfY = (1.65f + variant * 0.12f) * widthProfile;
+				float lipHalfY = (2.85f + variant * 0.15f) * widthProfile;
+				float sootHalfY = (4.35f) * widthProfile;
+				float ady = Math.abs(dy);
+				if (ady > sootHalfY || widthProfile <= 0.02f) {
+					continue;
+				}
+
+				int argb = 0;
+				if (ady <= coreHalfY) {
+					// Narrow darker entry notch on -U, brightening to peak bare cool-steel sheen on +U.
+					float sheen = smoothstep(0.10f, 0.72f, tFwd);
+					int base = Math.round(0x52 + (0xD4 - 0x52) * sheen);
+					int shade = Math.clamp(base - (h % 14), 0x3A, 0xDF);
+					argb = 0xF4000000 | (shade << 16) | (Math.min(255, shade + 4) << 8) | Math.min(255, shade + 10);
+				} else if (ady <= lipHalfY) {
+					// Rolled steel shadow/burr lip (heavier towards exit end).
+					int a = Math.clamp(Math.round((0.55f + 0.45f * tFwd) * 215.0f), 0, 215);
+					int shade = dy > 0 ? (0x24 + (h & 7)) : (0x62 + Math.round(tFwd * 42.0f));
+					argb = (a << 24) | (shade << 16) | (shade << 8) | Math.min(255, shade + 6);
+				} else {
+					float t = Math.clamp((ady - lipHalfY) / Math.max(0.5f, sootHalfY - lipHalfY), 0.0f, 1.0f);
+					float fade = Math.round((1.0f - t) * (1.0f - t) * 5.0f) / 5.0f;
+					int a = Math.clamp(Math.round(fade * 145.0f), 0, 145);
+					if (a > 6) {
+						argb = (a << 24) | 0x001E1D1C;
+					}
+				}
+				out[(oy + y) * ARMOR_ATLAS_PX + (ox + x)] = argb;
+			}
+		}
+	}
+
+	private static void paintHotRicochetScrapeTile(int[] out, int ox, int oy) {
+		float half = ARMOR_TILE_PX * 0.5f;
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dy = (y + 0.5f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				float u = dx / 13.5f;
+				if (u < -0.55f || u > 0.94f) {
+					continue;
+				}
+				// Glowing friction streak peaks at +0.25..+0.65 U.
+				float along = smoothstep(-0.55f, 0.30f, u) * (1.0f - smoothstep(0.68f, 0.94f, u));
+				float halfY = 2.1f * (0.45f + 0.55f * along);
+				float ady = Math.abs(dy);
+				if (ady > halfY || along <= 0.02f) {
+					continue;
+				}
+				float radial = 1.0f - ady / halfY;
+				float intensity = along * radial * radial;
+				int a = Math.clamp(Math.round(intensity * 255.0f), 0, 255);
+				if (a > 6) {
+					out[(oy + y) * ARMOR_ATLAS_PX + (ox + x)] = (a << 24) | 0x00FFFFFF;
+				}
+			}
+		}
+	}
+
+	private static void paintAutocannonTile(int[] out, int ox, int oy, int variant) {
+		float half = ARMOR_TILE_PX * 0.5f;
+		int salt = 1171 + variant * 131;
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dy = (y + 0.5f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				float dist = (float) Math.hypot(dx, dy);
+				if (dist >= 13.5f) {
+					continue;
+				}
+				float ang = (float) Math.atan2(dy, dx);
+				int h = pixelHash(x, y, salt);
+				float pitR = 2.2f + variant * 0.25f + (float) Math.sin(ang * 4.0 + variant) * 0.35f;
+				float chipR = pitR + 1.8f + ((h & 1) * 0.6f);
+				float scorchR = 6.8f + (float) Math.cos(ang * 5.0 + variant * 1.3f) * 1.4f;
+				int argb = 0;
+				if (dist <= pitR) {
+					argb = 0xFF0A0B0E;
+				} else if (dist <= chipR) {
+					int shade = Math.clamp(0x78 + (h % 36), 0x60, 0xB2);
+					argb = 0xEE000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 6);
+				} else if (dist <= scorchR) {
+					float t = Math.clamp((dist - chipR) / Math.max(1.0f, scorchR - chipR), 0.0f, 1.0f);
+					float fade = Math.round((1.0f - t) * (1.0f - t) * 5.0f) / 5.0f;
+					int a = Math.clamp(Math.round(fade * 160.0f), 0, 160);
+					if (a > 6) {
+						argb = (a << 24) | 0x001D1C1B;
+					}
+				}
+				out[(oy + y) * ARMOR_ATLAS_PX + (ox + x)] = argb;
+			}
+		}
+	}
+
+	private static void paintHotRimTile(int[] out, int ox, int oy, float ringR, float ringWidth, int salt) {
+		float half = ARMOR_TILE_PX * 0.5f;
+		for (int y = 0; y < ARMOR_TILE_PX; y++) {
+			float dy = (y + 0.5f) - half;
+			for (int x = 0; x < ARMOR_TILE_PX; x++) {
+				float dx = (x + 0.5f) - half;
+				float dist = (float) Math.hypot(dx, dy);
+				if (dist < ringR - ringWidth * 0.55f || dist >= 15.0f) {
+					continue;
+				}
+				int h = pixelHash(x, y, salt);
+				float ringDist = Math.abs(dist - ringR);
+				if (ringDist < ringWidth) {
+					float glow = 1.0f - ringDist / ringWidth;
+					float intensity = glow * glow * (0.82f + 0.18f * ((h & 7) / 7.0f));
+					int a = Math.clamp(Math.round(intensity * 255.0f), 0, 255);
+					if (a > 6) {
+						out[(oy + y) * ARMOR_ATLAS_PX + (ox + x)] = (a << 24) | 0x00FFFFFF;
+					}
+				}
+			}
+		}
 	}
 
 	private static float valueNoise(float x, float y, int salt) {
@@ -542,238 +1125,6 @@ public final class DecalTextureAtlas {
 	private static float smoothstep(float edge0, float edge1, float x) {
 		float t = Math.clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
 		return t * t * (3.0f - 2.0f * t);
-	}
-
-	private static void paintBlastScorch(NativeImage img, int ox, int oy) {
-		for (int y = 0; y < TILE_PX; y++) {
-			for (int x = 0; x < TILE_PX; x++) {
-				float dx = (x + 0.5f) - 8.0f;
-				float dy = (y + 0.5f) - 8.0f;
-				float dist = (float) Math.sqrt(dx * dx + dy * dy);
-				int hash = pixelHash(x, y, 17);
-				boolean ray = Math.abs(dx) < 1.3f || Math.abs(dy) < 1.3f || Math.abs(Math.abs(dx) - Math.abs(dy)) < 1.1f;
-				float maxR = ray ? 7.3f : 5.6f + (hash % 3) * 0.45f;
-				if (dist > maxR) {
-					continue;
-				}
-				int argb;
-				if (dist < 1.9f && (hash & 1) == 0) {
-					argb = 0xEA3D2418;
-				} else if (dist < 4.0f) {
-					argb = (hash & 1) == 0 ? 0xDD171514 : 0xD2221F1D;
-				} else {
-					int alpha = Math.clamp(Math.round((1.0f - (dist - 4.0f) / 3.6f) * 185.0f), 40, 185);
-					int shade = 0x1E + (hash % 12);
-					argb = (alpha << 24) | (shade << 16) | (shade << 8) | (shade - 2);
-				}
-				img.setPixel(ox + x, oy + y, argb);
-			}
-		}
-	}
-
-	private static void paintShrapnelChips(NativeImage img, int ox, int oy) {
-		for (int y = 0; y < TILE_PX; y++) {
-			for (int x = 0; x < TILE_PX; x++) {
-				int hash = pixelHash(x, y, 43);
-				if ((hash % 11) < 2) {
-					img.setPixel(ox + x, oy + y, 0xD824262A);
-					if (x + 1 < TILE_PX && (hash & 1) == 0) {
-						img.setPixel(ox + x + 1, oy + y, 0xA86E737A);
-					}
-				} else if ((hash % 19) == 0) {
-					img.setPixel(ox + x, oy + y, 0xCC181A1D);
-				}
-			}
-		}
-	}
-
-	private static void paintTrackRut(NativeImage img, int ox, int oy) {
-		for (int y = 0; y < TILE_PX; y++) {
-			for (int x = 0; x < TILE_PX; x++) {
-				boolean leftBelt = x >= 2 && x <= 6;
-				boolean rightBelt = x >= 9 && x <= 13;
-				if (!leftBelt && !rightBelt) {
-					continue;
-				}
-				int grouser = (y + (x & 1)) % 3;
-				int hash = pixelHash(x, y, 89);
-				int argb = switch (grouser) {
-					case 0 -> 0xD4261B11;
-					case 1 -> 0xB83A2A1C;
-					default -> (hash & 1) == 0 ? 0x804C3927 : 0x90332417;
-				};
-				img.setPixel(ox + x, oy + y, argb);
-			}
-		}
-	}
-
-	private static void paintBloodPool(NativeImage img, int ox, int oy) {
-		for (int y = 0; y < TILE_PX; y++) {
-			for (int x = 0; x < TILE_PX; x++) {
-				float dx = (x + 0.5f) - 8.0f;
-				float dy = (y + 0.5f) - 8.0f;
-				float dist = (float) Math.sqrt(dx * dx + dy * dy);
-				int hash = pixelHash(x, y, 131);
-				float edge = 5.4f + ((hash % 5) - 2) * 0.55f;
-				boolean puddle = dist <= edge;
-				boolean splatter = !puddle && dist <= 7.4f && (hash % 13) == 0;
-				if (!puddle && !splatter) {
-					continue;
-				}
-				int argb;
-				if (splatter) {
-					argb = 0xCC7B0B0F;
-				} else if (dist < 2.6f) {
-					argb = 0xEC5A0609;
-				} else if (dist < 4.3f) {
-					argb = (hash & 1) == 0 ? 0xE27E0A0E : 0xDC981116;
-				} else {
-					argb = 0xC46A080C;
-				}
-				img.setPixel(ox + x, oy + y, argb);
-			}
-		}
-	}
-
-	/**
-	 * Generates a crisp pixel-art 64x64 armor damage atlas (four 32x32 tiles):
-	 * (0,0) deep jagged shell penetration breach hole with 3D inner shadow, torn steel rim, and soot;
-	 * (1,0) hammered non-penetration / ERA blast crater with scorched radial starburst;
-	 * (0,1) elongated glancing bare-metal ricochet gouge;
-	 * (1,1) jagged molten hot-rim mask (hollow center, bright torn steel lip) for cooling additive glow.
-	 */
-	public static int[] generateArmorDamageAtlasPixels() {
-		int[] out = new int[ARMOR_ATLAS_PX * ARMOR_ATLAS_PX];
-		float half = ARMOR_TILE_PX * 0.5f;
-
-		// Tile (0,0): Shell penetration hole + Tile (1,1): Matching molten hot rim
-		for (int y = 0; y < ARMOR_TILE_PX; y++) {
-			float dy = (y + 0.5f) - half;
-			for (int x = 0; x < ARMOR_TILE_PX; x++) {
-				float dx = (x + 0.5f) - half;
-				float dist = (float) Math.sqrt(dx * dx + dy * dy);
-				float ang = (float) Math.atan2(dy, dx);
-				int h = pixelHash(x, y, 733);
-				float jag = (float) (Math.sin(ang * 5.0 + 0.6) * 0.68 + Math.cos(ang * 9.0 - 1.1) * 0.42);
-				float raySpike = (float) Math.pow(Math.max(0.0, Math.cos(ang * 7.0 + 0.35)), 6.0) * 3.4f
-					+ (float) Math.pow(Math.max(0.0, Math.sin(ang * 11.0 - 0.8)), 8.0) * 2.4f;
-				float boreR = 5.0f + jag * 0.85f;
-				float rimR = boreR + 2.3f + ((h & 3) * 0.35f);
-				float scorchR = 11.2f + raySpike + (valueNoise(x * 0.35f, y * 0.35f, 809) - 0.5f) * 2.6f;
-
-				// Penetration breach hole pixel
-				int penArgb = 0;
-				if (dist <= boreR) {
-					// Deep hollow pitch-black core with subtle 3D inner-wall bevel (shadow top-left, lit lip bottom-right).
-					if (dist < boreR - 1.35f) {
-						penArgb = 0xFF040406;
-					} else {
-						float bevel = (dx * 0.707f + dy * 0.707f) / Math.max(dist, 0.1f);
-						int v = bevel > 0.15f ? (0x24 + (int) (bevel * 22.0f)) : (0x0A + (h & 3));
-						penArgb = 0xFF000000 | (v << 16) | (v << 8) | (v + 2);
-					}
-				} else if (dist <= rimR) {
-					// Jagged torn raw steel petals & peeled armor edge.
-					float bevel = (-dx * 0.707f - dy * 0.707f) / Math.max(dist, 0.1f);
-					boolean brightLip = (dist < boreR + 1.45f) && ((h % 5) != 0);
-					int base = brightLip ? 0x86 : 0x4E;
-					int shade = Math.clamp(base + Math.round(bevel * 28.0f) + ((h % 15) - 7), 0x24, 0xBC);
-					penArgb = 0xF8000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 6);
-				} else if (dist <= scorchR && dist < 15.2f) {
-					float t = Math.clamp((dist - rimR) / Math.max(1.0f, scorchR - rimR), 0.0f, 1.0f);
-					float fade = (1.0f - t) * (1.0f - t);
-					boolean crack = Math.abs(Math.sin(ang * 6.0 + 0.5)) < 0.075f && dist < rimR + 4.8f;
-					int alpha = crack
-						? Math.clamp(Math.round((0.55f + 0.35f * fade) * 255.0f), 70, 225)
-						: Math.clamp(Math.round(fade * 195.0f * (0.75f + 0.25f * ((h & 7) / 7.0f))), 0, 200);
-					if (alpha > 6) {
-						int shade = crack ? 0x10 : (0x18 + (h % 12));
-						penArgb = (alpha << 24) | (shade << 16) | ((shade - 1) << 8) | Math.max(0, shade - 3);
-					}
-				}
-				out[y * ARMOR_ATLAS_PX + x] = penArgb;
-
-				// Tile (1,1): Glowing molten torn steel ring around the hollow center (stays transparent inside bore).
-				float ringDist = Math.abs(dist - (boreR + 0.65f));
-				if (dist >= boreR - 0.6f && ringDist < 2.9f) {
-					float glow = (1.0f - ringDist / 2.9f);
-					float intensity = glow * glow * (0.82f + 0.18f * ((h & 7) / 7.0f));
-					int a = Math.clamp(Math.round(intensity * 255.0f), 0, 255);
-					if (a > 6) {
-						out[(ARMOR_TILE_PX + y) * ARMOR_ATLAS_PX + (ARMOR_TILE_PX + x)] = (a << 24) | 0x00FFFFFF;
-					}
-				}
-			}
-		}
-
-		// Tile (1,0): Non-penetration / ERA blast crater (dented metallic center + wide radial scorch)
-		for (int y = 0; y < ARMOR_TILE_PX; y++) {
-			float dy = (y + 0.5f) - half;
-			for (int x = 0; x < ARMOR_TILE_PX; x++) {
-				float dx = (x + 0.5f) - half;
-				float dist = (float) Math.sqrt(dx * dx + dy * dy);
-				float ang = (float) Math.atan2(dy, dx);
-				int h = pixelHash(x, y, 911);
-				float raySpike = (float) Math.pow(Math.max(0.0, Math.cos(ang * 8.0 + 0.2)), 5.0) * 3.8f
-					+ (float) Math.pow(Math.max(0.0, Math.sin(ang * 5.0 - 0.6)), 6.0) * 2.5f;
-				float dentR = 4.2f + (float) Math.sin(ang * 4.0) * 0.55f;
-				float scorchR = 11.8f + raySpike;
-
-				int argb = 0;
-				if (dist <= dentR) {
-					// Shallow dented hammered steel (not a black void).
-					float bevel = (dx * 0.707f + dy * 0.707f) / Math.max(dist, 0.5f);
-					int shade = Math.clamp(0x52 + Math.round(bevel * 34.0f) + ((h % 13) - 6), 0x1E, 0xA6);
-					argb = 0xFA000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 6);
-				} else if (dist <= dentR + 1.8f && (h % 3) != 0) {
-					int shade = 0x6E + (h % 26);
-					argb = 0xEA000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 5);
-				} else if (dist <= scorchR && dist < 15.3f) {
-					float t = Math.clamp((dist - dentR) / Math.max(1.0f, scorchR - dentR), 0.0f, 1.0f);
-					float fade = (1.0f - t) * (1.0f - t);
-					int alpha = Math.clamp(Math.round(fade * 208.0f * (0.72f + 0.28f * ((h & 7) / 7.0f))), 0, 210);
-					if (alpha > 6) {
-						int shade = 0x19 + (h % 11);
-						argb = (alpha << 24) | (shade << 16) | ((shade - 1) << 8) | Math.max(0, shade - 3);
-					}
-				}
-				out[y * ARMOR_ATLAS_PX + (ARMOR_TILE_PX + x)] = argb;
-			}
-		}
-
-		// Tile (0,1): Elongated glancing bare-steel ricochet scrape groove
-		for (int y = 0; y < ARMOR_TILE_PX; y++) {
-			float dy = (y + 0.5f) - half;
-			for (int x = 0; x < ARMOR_TILE_PX; x++) {
-				float dx = (x + 0.5f) - half;
-				int h = pixelHash(x, y, 1031);
-				float nx = dx / 13.5f;
-				float ny = dy / 4.8f;
-				float ell = (float) Math.sqrt(nx * nx + ny * ny);
-				if (ell > 1.0f) {
-					continue;
-				}
-				float core = 1.0f - ell;
-				int argb = 0;
-				if (Math.abs(dy) < 1.6f * (1.0f - Math.abs(nx) * 0.65f)) {
-					// Bright scraped bare silver steel core.
-					int shade = Math.clamp(0xB4 + Math.round(core * 46.0f) - (h % 14), 0x8C, 0xEA);
-					argb = 0xF4000000 | (shade << 16) | (shade << 8) | Math.min(255, shade + 8);
-				} else if (Math.abs(dy) < 2.9f * (1.0f - Math.abs(nx) * 0.5f)) {
-					// Dark rolled-steel shadow lip & light burn along the scrape.
-					int a = Math.clamp(Math.round(core * 210.0f), 0, 210);
-					int shade = dy > 0 ? 0x22 : 0x52;
-					argb = (a << 24) | (shade << 16) | (shade << 8) | (shade + 3);
-				} else {
-					int a = Math.clamp(Math.round(core * core * 135.0f), 0, 135);
-					if (a > 6) {
-						argb = (a << 24) | 0x001E1D1C;
-					}
-				}
-				out[(ARMOR_TILE_PX + y) * ARMOR_ATLAS_PX + x] = argb;
-			}
-		}
-		return out;
 	}
 
 	private static int pixelHash(int x, int y, int salt) {

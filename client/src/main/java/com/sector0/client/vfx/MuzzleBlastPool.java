@@ -35,9 +35,13 @@ public final class MuzzleBlastPool {
 
 	public enum SpriteKind {
 		SMOKE,
+		EJECTA_CLUMP,
 		FIRE,
 		FLASH,
-		SHOCKWAVE
+		SHOCKWAVE,
+		SHOCK_DOME,
+		EJECTA_PLUME,
+		WISP
 	}
 	public static final float INSTANT_TRACER_LIFETIME_S = 0.14f;
 	public static final float CANNON_INSTANT_TRACER_LIFETIME_S = 0.24f;
