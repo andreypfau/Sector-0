@@ -10,6 +10,7 @@ import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.radio.RadioInteractionResolver;
+import com.sector0.client.radio.ui.Pseudo3DUiToolkit.GuardedToggleState;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.HardwareIcon;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.PanelTheme;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.PanelTransform;
@@ -42,6 +43,23 @@ public final class EwJammerConfigScreen extends Screen {
 	private static final int SPECTRUM_W = 138;
 	private static final int SPECTRUM_H = 64;
 	private static final double WORLD_AUTO_CLOSE_DIST_SQ = 4.2 * 4.2;
+	private static final long LOCAL_ACTIVE_SYNC_HOLD_MS = 350L;
+
+	public record EwPowerStatus(boolean externalGenerator, float batteryRatio01) {
+		public static EwPowerStatus fromEntry(EwJammerEntry entry) {
+			if (entry == null) {
+				return new EwPowerStatus(false, 1.0f);
+			}
+			float raw = entry.batteryRatio();
+			if (!Float.isFinite(raw)) {
+				return new EwPowerStatus(false, 1.0f);
+			}
+			if (raw < 0.0f) {
+				return new EwPowerStatus(true, 1.0f);
+			}
+			return new EwPowerStatus(false, Math.clamp(raw, 0.0f, 1.0f));
+		}
+	}
 
 	private final int jammerId;
 	private final PanelTheme theme = PanelTheme.EW_OLIVE_ARMOR;
@@ -49,13 +67,14 @@ public final class EwJammerConfigScreen extends Screen {
 	private float openProgress;
 	private boolean closing;
 	private long lastFrameNs;
+	private long localActiveHoldUntilMs;
 
 	private boolean txActive;
 	private int jamMode = RadioClientState.JAM_MODE_UAV_ONLY;
 	private int rfSubMode = RadioClientState.JAM_MODE_RADIO_NARROW;
 	private int centerFreqKhz = RadioClientState.DEFAULT_FREQ_KHZ;
 	private float batteryRatio = 1.0f;
-	private boolean vehicleMounted;
+	private boolean externalGenerator;
 	private float rfDimVisual = 0.36f;
 
 	private Pseudo3DButton uavButton;
@@ -82,13 +101,14 @@ public final class EwJammerConfigScreen extends Screen {
 	}
 
 	private void syncFromEntry(EwJammerEntry entry) {
+		EwPowerStatus power = EwPowerStatus.fromEntry(entry);
+		externalGenerator = power.externalGenerator();
+		batteryRatio = power.batteryRatio01();
 		if (entry == null) {
 			txActive = false;
 			jamMode = RadioClientState.JAM_MODE_UAV_ONLY;
 			rfSubMode = RadioClientState.JAM_MODE_RADIO_NARROW;
 			centerFreqKhz = RadioClientState.DEFAULT_FREQ_KHZ;
-			batteryRatio = 1.0f;
-			vehicleMounted = false;
 		} else {
 			txActive = entry.active();
 			jamMode = entry.jamMode();
@@ -98,10 +118,30 @@ public final class EwJammerConfigScreen extends Screen {
 				rfSubMode = RadioClientState.JAM_MODE_RADIO_NARROW;
 			}
 			centerFreqKhz = RadioClientState.clampFreqKhz(entry.centerFreqKhz());
-			batteryRatio = Float.isFinite(entry.batteryRatio()) ? Math.clamp(entry.batteryRatio(), 0.0f, 1.0f) : 1.0f;
-			vehicleMounted = entry.placementMode() == RadioClientState.PLACEMENT_VEHICLE_MOUNTED;
 		}
 		rfDimVisual = isRfMode() ? 1.0f : 0.36f;
+	}
+
+	public static boolean reconcileServerActive(
+		boolean currentTxActive,
+		boolean serverActive,
+		GuardedToggleState toggleState,
+		long nowMs,
+		long holdUntilMs
+	) {
+		if (toggleState != null && toggleState.isAnimating()) {
+			return currentTxActive;
+		}
+		if (nowMs < holdUntilMs) {
+			return currentTxActive;
+		}
+		if (serverActive != currentTxActive) {
+			if (toggleState != null) {
+				toggleState.snap(serverActive);
+			}
+			return serverActive;
+		}
+		return currentTxActive;
 	}
 
 	private void buildWidgets() {
@@ -189,8 +229,13 @@ public final class EwJammerConfigScreen extends Screen {
 			}
 			EwJammerEntry live = resolveEntry();
 			if (live != null) {
-				batteryRatio = Float.isFinite(live.batteryRatio()) ? Math.clamp(live.batteryRatio(), 0.0f, 1.0f) : batteryRatio;
-				vehicleMounted = false;
+				EwPowerStatus power = EwPowerStatus.fromEntry(live);
+				externalGenerator = power.externalGenerator();
+				batteryRatio = power.batteryRatio01();
+				txActive = reconcileServerActive(
+					txActive, live.active(), guardedTxToggle.state(),
+					System.currentTimeMillis(), localActiveHoldUntilMs
+				);
 			}
 		} else {
 			EwJammerEntry live = resolveEntry();
@@ -210,8 +255,13 @@ public final class EwJammerConfigScreen extends Screen {
 				closeNow();
 				return;
 			}
-			batteryRatio = Float.isFinite(resolved.batteryRatio()) ? Math.clamp(resolved.batteryRatio(), 0.0f, 1.0f) : batteryRatio;
-			vehicleMounted = resolved.placementMode() == RadioClientState.PLACEMENT_VEHICLE_MOUNTED;
+			EwPowerStatus power = EwPowerStatus.fromEntry(resolved);
+			externalGenerator = power.externalGenerator();
+			batteryRatio = power.batteryRatio01();
+			txActive = reconcileServerActive(
+				txActive, resolved.active(), guardedTxToggle.state(),
+				System.currentTimeMillis(), localActiveHoldUntilMs
+			);
 		}
 	}
 
@@ -345,7 +395,7 @@ public final class EwJammerConfigScreen extends Screen {
 	private void renderPowerBar(GuiGraphicsExtractor gfx, float alpha) {
 		int bx = 152;
 		int by = 152;
-		if (vehicleMounted) {
+		if (externalGenerator) {
 			Pseudo3DUiToolkit.drawIcon(gfx, HardwareIcon.EXT_BOLT, bx, by - 2, 14, Pseudo3DUiToolkit.applyAlpha(0xFF54F278, alpha));
 			if (this.font != null) {
 				gfx.text(this.font, "EXT", bx + 16, by + 1, Pseudo3DUiToolkit.applyAlpha(0xFF54F278, alpha), false);
@@ -383,6 +433,7 @@ public final class EwJammerConfigScreen extends Screen {
 			return true;
 		}
 		if (guardedTxToggle.mouseClicked(lx, ly, btn)) {
+			localActiveHoldUntilMs = System.currentTimeMillis() + LOCAL_ACTIVE_SYNC_HOLD_MS;
 			return true;
 		}
 		if (freqKnob.mouseClicked(lx, ly, btn, isRfMode())) {
@@ -517,6 +568,7 @@ public final class EwJammerConfigScreen extends Screen {
 	}
 
 	private void sendConfig() {
+		localActiveHoldUntilMs = System.currentTimeMillis() + LOCAL_ACTIVE_SYNC_HOLD_MS;
 		int bwKhz = jamMode == RadioClientState.JAM_MODE_UAV_ONLY
 			? 0
 			: (jamMode == RadioClientState.JAM_MODE_RADIO_WIDE ? BW_WIDE_TOTAL_KHZ : BW_NARROW_TOTAL_KHZ);

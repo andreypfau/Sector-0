@@ -855,18 +855,45 @@ public final class Pseudo3DUiToolkit {
 		};
 	}
 
+	public record IconBlitRect(
+		int dstX,
+		int dstY,
+		int dstW,
+		int dstH,
+		float u,
+		float v,
+		int uWidth,
+		int vHeight,
+		int texW,
+		int texH
+	) {
+	}
+
+	public static IconBlitRect computeIconBlitRect(HardwareIcon icon, int x, int y, int size) {
+		int safeSize = Math.max(1, size);
+		return new IconBlitRect(
+			x, y,
+			safeSize, safeSize,
+			(float) icon.uPx(), 0.0f,
+			ICON_PX, ICON_PX,
+			ICON_PX * ICON_COUNT, ICON_PX
+		);
+	}
+
 	public static void drawIcon(GuiGraphicsExtractor gfx, HardwareIcon icon, int x, int y, int size, int tintArgb) {
 		if (icon == null) {
 			return;
 		}
 		ensureTexturesUploaded();
+		IconBlitRect rect = computeIconBlitRect(icon, x, y, size);
 		gfx.blit(
 			GuiPipeline.TEXTURED,
 			ICON_ATLAS_ID,
-			x, y,
-			(float) icon.uPx(), 0.0f,
-			size, size,
-			ICON_PX * ICON_COUNT, ICON_PX,
+			rect.dstX(), rect.dstY(),
+			rect.u(), rect.v(),
+			rect.dstW(), rect.dstH(),
+			rect.uWidth(), rect.vHeight(),
+			rect.texW(), rect.texH(),
 			tintArgb
 		);
 	}
@@ -1368,6 +1395,10 @@ public final class Pseudo3DUiToolkit {
 				}
 			}
 			return engaged != prevEngaged;
+		}
+
+		public boolean isAnimating() {
+			return targetOn != engaged;
 		}
 
 		public boolean targetOn() {

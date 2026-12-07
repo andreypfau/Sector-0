@@ -7,8 +7,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.protocol.Sector0Limits;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.radio.RadioInteractionResolver.ScreenAnchor;
+import com.sector0.client.radio.ui.EwJammerConfigScreen.EwPowerStatus;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.GuardedToggleState;
+import com.sector0.client.radio.ui.Pseudo3DUiToolkit.HardwareIcon;
+import com.sector0.client.radio.ui.Pseudo3DUiToolkit.IconBlitRect;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.PanelTheme;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.PanelTransform;
 import org.junit.jupiter.api.Test;
@@ -208,6 +213,84 @@ class RadioUiMathTest {
 		assertEquals("88.0", Pseudo3DUiToolkit.formatFreqLabel(88_000));
 		assertEquals("88.05", Pseudo3DUiToolkit.formatFreqLabel(88_050));
 		assertTrue(Pseudo3DUiToolkit.measureSevenSegmentWidth("88.0", 3) > Pseudo3DUiToolkit.measureSevenSegmentWidth("88.0", 2));
+	}
+
+	@Test
+	void iconBlitRectPreservesFull16x16SourceRegionAcrossScaledSizes() {
+		for (int targetSize : new int[] {10, 12, 14, 16}) {
+			IconBlitRect rect = Pseudo3DUiToolkit.computeIconBlitRect(HardwareIcon.WIDE, 20, 30, targetSize);
+			assertEquals(20, rect.dstX());
+			assertEquals(30, rect.dstY());
+			assertEquals(targetSize, rect.dstW());
+			assertEquals(targetSize, rect.dstH());
+			assertEquals((float) HardwareIcon.WIDE.uPx(), rect.u(), 1e-6f);
+			assertEquals(0.0f, rect.v(), 1e-6f);
+			assertEquals(Pseudo3DUiToolkit.ICON_PX, rect.uWidth());
+			assertEquals(Pseudo3DUiToolkit.ICON_PX, rect.vHeight());
+			assertEquals(Pseudo3DUiToolkit.ICON_PX * Pseudo3DUiToolkit.ICON_COUNT, rect.texW());
+			assertEquals(Pseudo3DUiToolkit.ICON_PX, rect.texH());
+		}
+	}
+
+	@Test
+	void ewPowerStatusAndServerActiveSyncRespectGeneratorSentinelAndDepletion() {
+		EwJammerEntry mountedGenerator = ewEntry(
+			RadioClientState.PLACEMENT_VEHICLE_MOUNTED, true, RadioClientState.JAM_MODE_RADIO_NARROW, 88_000, -1.0f
+		);
+		EwPowerStatus genStatus = EwPowerStatus.fromEntry(mountedGenerator);
+		assertTrue(genStatus.externalGenerator());
+		assertEquals(1.0f, genStatus.batteryRatio01(), 1e-5f);
+
+		EwJammerEntry mountedEngineOffDraining = ewEntry(
+			RadioClientState.PLACEMENT_VEHICLE_MOUNTED, true, RadioClientState.JAM_MODE_RADIO_NARROW, 88_000, 0.37f
+		);
+		EwPowerStatus backupStatus = EwPowerStatus.fromEntry(mountedEngineOffDraining);
+		assertFalse(backupStatus.externalGenerator());
+		assertEquals(0.37f, backupStatus.batteryRatio01(), 1e-5f);
+
+		EwJammerEntry mountedDepleted = ewEntry(
+			RadioClientState.PLACEMENT_VEHICLE_MOUNTED, false, RadioClientState.JAM_MODE_RADIO_NARROW, 88_000, 0.0f
+		);
+		EwPowerStatus depletedStatus = EwPowerStatus.fromEntry(mountedDepleted);
+		assertFalse(depletedStatus.externalGenerator());
+		assertEquals(0.0f, depletedStatus.batteryRatio01(), 1e-5f);
+
+		// Verify live server active=false reconciliation updates toggle when not mid-user-toggle.
+		GuardedToggleState toggle = new GuardedToggleState(true);
+		boolean active = EwJammerConfigScreen.reconcileServerActive(
+			true, mountedDepleted.active(), toggle, 1_000L, 500L
+		);
+		assertFalse(active);
+		assertFalse(toggle.targetOn());
+		assertFalse(toggle.isEngaged());
+
+		// While mid-user-toggle (targetOn != engaged), stale server snapshot must NOT override user flip.
+		GuardedToggleState flipping = new GuardedToggleState(false);
+		flipping.click();
+		flipping.tick(0.06f);
+		boolean preserved = EwJammerConfigScreen.reconcileServerActive(
+			false, false, flipping, 1_000L, 500L
+		);
+		assertFalse(preserved);
+		assertTrue(flipping.targetOn(), "in-progress toggle flip must not be cancelled by stale server state");
+
+		// During short echo grace window right after commit, stale server active=false must not snap toggle back.
+		GuardedToggleState committed = new GuardedToggleState(true);
+		boolean held = EwJammerConfigScreen.reconcileServerActive(
+			true, false, committed, 1_000L, 1_200L
+		);
+		assertTrue(held);
+		assertTrue(committed.isEngaged());
+	}
+
+	private static EwJammerEntry ewEntry(int placementMode, boolean active, int jamMode, int centerFreqKhz, float batteryRatio) {
+		return new EwJammerEntry(
+			7, 1, 0, placementMode, active, jamMode, centerFreqKhz, 500,
+			new double[] {0.0, 64.0, 0.0}, 0.0f,
+			placementMode == RadioClientState.PLACEMENT_VEHICLE_MOUNTED ? 42 : 0,
+			"cab", new float[3], new float[] {0.0f, 1.0f, 0.0f},
+			100.0f, batteryRatio, 1.0f, false
+		);
 	}
 
 	private static int luminance(int argb) {
