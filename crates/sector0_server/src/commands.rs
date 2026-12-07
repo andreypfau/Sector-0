@@ -32,15 +32,18 @@ use sector0_vehicle_physics::VoxelSolidQuery;
 use crate::ballistics_plugin::detach_vehicle_turret;
 
 use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks, restore_sector_blocks};
+use crate::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent, build_medical_state_msg};
 use crate::net_bridge::broadcast_sector0;
 use crate::npc_plugin::{
     PROVING_GROUND_NPC_SPAWNS, RagdollNpc, spawn_proving_ground_npcs, spawn_ragdoll_npc,
 };
-use crate::proving_ground::{PLAYER_ABRAMS_SPAWN, ProvingGroundState, TARGET_ABRAMS_SPAWN};
+use crate::proving_ground::{
+    PLAYER_ABRAMS_SPAWN, ProvingGroundState, SUPPLY_PAD_POS, SupplyZones, TARGET_ABRAMS_SPAWN,
+};
 use crate::vehicle_plugin::{
     McrsWorldVoxelQuery, NextIds, Vehicle, VehicleCatalog, VehicleIndex, VehicleOccupant,
-    spawn_vehicle,
+    spawn_vehicle_with_team,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +55,7 @@ enum S0Branch {
     Reset,
     Hit,
     Repair,
+    Supply,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +118,7 @@ fn build_s0_command(
         .runs(S0Branch::Hit)
         .id()?;
     let _ = r.literal(root, "repair").runs(S0Branch::Repair).id()?;
+    let _ = r.literal(root, "supply").runs(S0Branch::Supply).id()?;
     Ok(S0Command {
         spawn_id,
         target_id,
@@ -144,6 +149,7 @@ struct S0World<'w, 's> {
     next_ids: ResMut<'w, NextIds>,
     index: ResMut<'w, VehicleIndex>,
     pg_state: ResMut<'w, ProvingGroundState>,
+    supply_zones: ResMut<'w, SupplyZones>,
     journal: ResMut<'w, SectorRestoreJournalRes>,
     tick_broken: ResMut<'w, TickBrokenBlocks>,
     blocks: Option<Res<'w, Blocks>>,
@@ -236,7 +242,7 @@ fn run_s0_command(
                         )
                     },
                 );
-            let Some(vid) = spawn_vehicle(
+            let Some(vid) = spawn_vehicle_with_team(
                 &mut commands,
                 &world.catalog,
                 &mut world.next_ids,
@@ -246,6 +252,7 @@ fn run_s0_command(
                 &spec_id,
                 spawn_pos,
                 0.0,
+                TEAM_FRIENDLY,
             ) else {
                 return Err(CommandFailure::failed());
             };
@@ -288,7 +295,7 @@ fn run_s0_command(
                     &ServerMessage::VehicleDespawn(old_id),
                 );
             }
-            let Some(vid) = spawn_vehicle(
+            let Some(vid) = spawn_vehicle_with_team(
                 &mut commands,
                 &world.catalog,
                 &mut world.next_ids,
@@ -298,6 +305,7 @@ fn run_s0_command(
                 &spec_id,
                 glam::DVec3::from_array(TARGET_ABRAMS_SPAWN),
                 FRAC_PI_2,
+                TEAM_ENEMY,
             ) else {
                 return Err(CommandFailure::failed());
             };
@@ -623,6 +631,49 @@ fn run_s0_command(
                 Feedback::Source,
             );
             Ok(1)
+        }
+        S0Branch::Supply => {
+            let pos = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _)| o.0 == s))
+                .map_or_else(
+                    || glam::DVec3::from_array(SUPPLY_PAD_POS),
+                    |(_, _, tf, occ, _)| {
+                        occ.and_then(|o| world.vehicles.get(o.vehicle_entity).ok())
+                            .map_or_else(
+                                || {
+                                    glam::DVec3::new(
+                                        tf.translation.x,
+                                        tf.translation.y,
+                                        tf.translation.z,
+                                    )
+                                },
+                                |(_, v)| v.chassis.pos,
+                            )
+                    },
+                );
+            if let Some(existing) = world
+                .supply_zones
+                .0
+                .iter_mut()
+                .find(|z| z.distance_squared(pos) <= 4.0)
+            {
+                *existing = pos;
+            } else {
+                if world.supply_zones.0.len() >= 16 {
+                    world.supply_zones.0.remove(0);
+                }
+                world.supply_zones.0.push(pos);
+            }
+            output.success(
+                &call.invocation,
+                format!(
+                    "Registered supply zone at ({:.1}, {:.1}, {:.1})",
+                    pos.x, pos.y, pos.z
+                )
+                .into_text(),
+                Feedback::Source,
+            );
+            Ok(world.supply_zones.0.len() as i32)
         }
     }
 }

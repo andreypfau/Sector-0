@@ -149,7 +149,7 @@ public final class Sector0ShaderBridge {
 		float ry = (float) (worldY - camY);
 		float rz = (float) (worldZ - camZ);
 		float distSq = rx * rx + ry * ry + rz * rz;
-		float cullR = rangeM + 48.0f;
+		float cullR = rangeM + (rangeM >= 24.0f ? 280.0f : 48.0f);
 		if (!Float.isFinite(distSq) || distSq > cullR * cullR) {
 			return;
 		}
@@ -180,7 +180,7 @@ public final class Sector0ShaderBridge {
 		float ry = (float) (worldY - camY);
 		float rz = (float) (worldZ - camZ);
 		float distSq = rx * rx + ry * ry + rz * rz;
-		float cullR = rangeM + 56.0f;
+		float cullR = rangeM + (rangeM >= 24.0f ? 280.0f : 56.0f);
 		if (!Float.isFinite(distSq) || distSq > cullR * cullR) {
 			return;
 		}

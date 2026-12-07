@@ -4,14 +4,21 @@
 )]
 
 pub mod chassis;
+pub mod deploy;
 pub mod detached_turret;
 pub mod heat;
 pub mod suspension;
 pub mod tracks;
 pub mod turret;
+pub mod wheeled;
 
 pub use chassis::{
     DriveInput, MobilityModifiers, VehicleChassisState, apply_recoil_impulse, step_chassis,
+    step_chassis_with_modifiers,
+};
+pub use deploy::{
+    DeployPhase, DeployRuntimeState, DeployStepOutcome, DeployTransition, smoothstep_phase,
+    step_deploy,
 };
 pub use detached_turret::{
     DetachedTurretState, TURRET_MASS_TONS, TURRET_OBB_CENTER, TURRET_OBB_HALF, TurretObstacleObb,
@@ -19,6 +26,10 @@ pub use detached_turret::{
     step_detached_turret_with_obstacles,
 };
 pub use heat::{BarrelHeatState, add_shot_heat, step_heat};
-pub use suspension::VoxelSolidQuery;
+pub use suspension::{SurfaceGripClass, VoxelSolidQuery};
 pub use tracks::{TrackLinkPose, solve_track_links};
-pub use turret::{TurretState, compute_ballistic_elevation_rad, step_rcws, step_turret};
+pub use turret::{
+    TurretState, apply_deploy_pitch_floor, compute_ballistic_elevation_rad, step_rcws, step_turret,
+    step_turret_to_angles,
+};
+pub use wheeled::{WheeledRuntimeModifiers, compute_blown_tire_steer_pull_rad};

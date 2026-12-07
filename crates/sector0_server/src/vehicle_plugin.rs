@@ -9,6 +9,7 @@ use bevy_ecs::prelude::{
     Added, Commands, DetectChangesMut, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource,
     Single, With,
 };
+use bevy_ecs::system::SystemParam;
 use bevy_math::DVec3;
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_player::{
@@ -26,38 +27,61 @@ use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_protocol::packets::table::row_of;
 use mcrs_minecraft_protocol_game::table::game_serverbound;
 use mcrs_minecraft_volume::BlockVolume;
-use mcrs_voxel::BlockPos;
+use mcrs_voxel::{BlockPos, BlockStateId};
+use sector0_ballistics::armor_trace::BonePoseExtras;
 use sector0_ballistics::{
-    BoneWorldTransforms, VehicleDamageState, step_damage_timers, trace_armor_layers, trigger_fpe,
+    BoneWorldTransforms, IndirectArc, IndirectRejectReason, VehicleDamageState, step_damage_timers,
+    trace_armor_layers, trigger_fpe,
 };
 use sector0_data::armor::ModuleKind;
 use sector0_data::geo::{DestructibleDecoCube, GeoModel, parse_geo_json};
 use sector0_data::validate::validate_vehicle_against_geo;
-use sector0_data::vehicle::{SeatRole, VehicleSpec, WeaponRole, parse_vehicle_spec};
+use sector0_data::vehicle::{
+    ChassisKind, DeployKind, PodReloadMode, SeatRole, VehicleClass, VehicleSpec, WeaponRole,
+    parse_vehicle_spec,
+};
 use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
-    CrewVoiceKind, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT,
-    FLAG_REPAIRING, FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind,
-    SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg, TurretDetachMsg,
-    VehicleCueKind, VehicleCueMsg, VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
+    CrewVoiceKind, EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING,
+    EXT_FLAG_FCC_DISABLED, EXT_FLAG_JACK_DISABLED, EXT_FLAG_MRSI_ACTIVE, EXT_FLAG_POD_DISABLED,
+    EXT_FLAG_POD_RELOADING, EXT_FLAG_SALVO_ACTIVE, EXT_FLAG_UNDEPLOYING, FLAG_ESS_ACTIVE,
+    FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT, FLAG_REPAIRING, FLAG_STABILIZER,
+    ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind, SeatOccupancyMsg,
+    SeatOccupantEntry, ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind,
+    VehicleCueMsg, VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
-    BarrelHeatState, DetachedTurretState, DriveInput, MobilityModifiers, TURRET_OBB_CENTER,
-    TURRET_OBB_HALF, TurretObstacleObb, TurretState, VehicleChassisState, VoxelSolidQuery,
-    add_shot_heat, apply_recoil_impulse, compute_ballistic_elevation_rad,
-    resolve_vehicle_vs_detached_turret, step_chassis, step_detached_turret_with_obstacles,
-    step_heat, step_rcws, step_turret,
+    BarrelHeatState, DeployPhase, DeployRuntimeState, DeployTransition, DetachedTurretState,
+    DriveInput, MobilityModifiers, SurfaceGripClass, TURRET_OBB_CENTER, TURRET_OBB_HALF,
+    TurretObstacleObb, TurretState, VehicleChassisState, VoxelSolidQuery, WheeledRuntimeModifiers,
+    add_shot_heat, apply_deploy_pitch_floor, apply_recoil_impulse, compute_ballistic_elevation_rad,
+    resolve_vehicle_vs_detached_turret, step_chassis_with_modifiers, step_deploy,
+    step_detached_turret_with_obstacles, step_heat, step_rcws, step_turret, step_turret_to_angles,
 };
 
 use crate::add_dimension_scoped_plugin;
-use crate::ballistics_plugin::SpawnProjectileRequest;
+use crate::ballistics_plugin::{PendingBackblast, PendingBackblasts, PendingProjectileSpawn};
 use crate::destruct_plugin::{
     SectorRestoreJournalRes, TickBrokenBlocks, apply_vehicle_ram, classify_block_strength,
     is_block_solid, raycast_voxels,
 };
+use crate::indirect_fire::{
+    ActiveIndirectOrder, CachedIndirectPlan, MAX_AIM_BLOOM, MODE_SPG_MRSI, MRSI_COOLDOWN_S,
+    ORDER_CANCEL, ORDER_EXECUTE, ORDER_RELOAD_POD, apply_indirect_dispersion,
+    build_active_guidance, build_indirect_order, classify_surface_grip,
+    compute_rocket_tube_muzzle_u, default_charge_index, default_salvo_count, is_in_cab_hazard,
+    is_near_supply_zone, solve_indirect_aim_request, unit_kind_for_vehicle,
+};
+use crate::intel_plugin::{
+    SmokeSphere, SpotCandidate, TEAM_ENEMY, TEAM_FRIENDLY, TEAM_NEUTRAL, TacticalIntelState,
+    UNIT_KIND_INFANTRY, UNIT_KIND_MBT,
+};
+use crate::map_atlas::{MapSurfaceAtlas, flat_ground_cell, sample_mcrs_column};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
+use crate::npc_plugin::RagdollNpc;
+use crate::proving_ground::{GROUND_SURFACE_Y, SupplyZones};
 
 const ABRAMS_SPEC_FALLBACK: &str =
     include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json");
@@ -80,6 +104,9 @@ const MAX_ACTIVE_SMOKE_CLOUDS: usize = 48;
 const BARREL_PLAYER_KNOCK_MIN_SPEED_MPS: f32 = 2.2;
 const PLAYER_BLUNT_MIN_SPEED_MPS: f32 = 2.5;
 const PLAYER_IMPACT_COOLDOWN_TICKS: u32 = 10;
+const NPC_SPOT_ID_BASE: u32 = 1_000_000;
+const INDIRECT_ALIGN_TOL_RAD: f32 = 0.5_f32.to_radians();
+const CAB_HAZARD_VOICE_COOLDOWN_S: f32 = 2.0;
 
 #[derive(Resource, Clone)]
 pub struct VehicleCatalog {
@@ -287,9 +314,27 @@ impl PlayerControlSnapshot {
 pub struct Vehicle {
     pub id: u32,
     pub spec_id: String,
+    pub team_id: u8,
     pub chassis: VehicleChassisState,
     pub turret: TurretState,
     pub damage: VehicleDamageState,
+    pub deploy: DeployRuntimeState,
+    pub want_deploy: bool,
+    pub active_charge_index: u8,
+    pub indirect_arc: IndirectArc,
+    pub manual_salvo_count: u8,
+    pub aim_bloom: f32,
+    pub prev_intact_wheel_count: u8,
+    pub pod_reload_active: bool,
+    pub pod_reload_progress: f32,
+    pub pod_tube_timer_s: f32,
+    pub mrsi_cooldown_s: f32,
+    pub cached_indirect_plan: Option<CachedIndirectPlan>,
+    pub active_indirect_order: Option<ActiveIndirectOrder>,
+    pub rocket_fire_seq: usize,
+    pub manual_quadrant_target: Option<(f32, f32)>,
+    pub manual_quadrant_aim_anchor: Option<glam::DVec3>,
+    pub cab_hazard_voice_cd_s: f32,
     pub barrel_heat: Vec<BarrelHeatState>,
     pub weapon_cooldowns_s: Vec<f32>,
     pub loaded_ammo_slot: u8,
@@ -365,12 +410,34 @@ impl Vehicle {
         let per_slot_ammo = compute_initial_per_slot_ammo(spec, total_ammo);
         let mg_mag_ammo = spec.weapons.iter().map(|w| w.mag_capacity).collect();
         let mg_reserve_ammo = spec.weapons.iter().map(|w| w.reserve_ammo).collect();
+        let wheel_count = spec
+            .wheeled
+            .as_ref()
+            .map_or(0, |w| w.wheels.len().min(usize::from(u8::MAX)) as u8);
         Self {
             id,
             spec_id: spec.id.clone(),
+            team_id: TEAM_FRIENDLY,
             chassis: VehicleChassisState::new(spec, pos, yaw_rad),
             turret: TurretState::default(),
             damage,
+            deploy: DeployRuntimeState::default(),
+            want_deploy: false,
+            active_charge_index: default_charge_index(spec),
+            indirect_arc: IndirectArc::Low,
+            manual_salvo_count: default_salvo_count(spec),
+            aim_bloom: 1.0,
+            prev_intact_wheel_count: wheel_count,
+            pod_reload_active: false,
+            pod_reload_progress: 0.0,
+            pod_tube_timer_s: 0.0,
+            mrsi_cooldown_s: 0.0,
+            cached_indirect_plan: None,
+            active_indirect_order: None,
+            rocket_fire_seq: 0,
+            manual_quadrant_target: None,
+            manual_quadrant_aim_anchor: None,
+            cab_hazard_voice_cd_s: 0.0,
             barrel_heat: vec![BarrelHeatState::default(); n_weapons],
             weapon_cooldowns_s: vec![0.0; n_weapons],
             loaded_ammo_slot: 0,
@@ -422,6 +489,26 @@ impl Vehicle {
         self.per_slot_ammo = compute_initial_per_slot_ammo(spec, total_ammo);
         self.loaded_ammo_slot = 0;
         self.selected_ammo_slot = 0;
+        self.deploy = DeployRuntimeState::default();
+        self.want_deploy = false;
+        self.active_charge_index = default_charge_index(spec);
+        self.indirect_arc = IndirectArc::Low;
+        self.manual_salvo_count = default_salvo_count(spec);
+        self.aim_bloom = 1.0;
+        self.prev_intact_wheel_count = spec
+            .wheeled
+            .as_ref()
+            .map_or(0, |w| w.wheels.len().min(usize::from(u8::MAX)) as u8);
+        self.pod_reload_active = false;
+        self.pod_reload_progress = 0.0;
+        self.pod_tube_timer_s = 0.0;
+        self.mrsi_cooldown_s = 0.0;
+        self.cached_indirect_plan = None;
+        self.active_indirect_order = None;
+        self.rocket_fire_seq = 0;
+        self.manual_quadrant_target = None;
+        self.manual_quadrant_aim_anchor = None;
+        self.cab_hazard_voice_cd_s = 0.0;
         self.mg_mag_ammo = spec.weapons.iter().map(|w| w.mag_capacity).collect();
         self.mg_reserve_ammo = spec.weapons.iter().map(|w| w.reserve_ammo).collect();
         self.mg_reload_remaining_s = vec![0.0; n_weapons];
@@ -500,8 +587,7 @@ impl Vehicle {
             turret_pitch_rad: self.turret.pitch_rad,
             rcws_yaw_rad: self.turret.rcws_yaw_rad,
             rcws_pitch_rad: self.turret.rcws_pitch_rad,
-            // shortcut: default team_id until Phase 3D assigns per-vehicle teams.
-            team_id: 1,
+            team_id: self.team_id,
         }
     }
 
@@ -557,6 +643,57 @@ impl Vehicle {
             })
             .collect();
 
+        let mut ext_flags = 0_u16;
+        match self.deploy.phase {
+            DeployPhase::Deploying => ext_flags |= EXT_FLAG_DEPLOYING,
+            DeployPhase::Deployed => ext_flags |= EXT_FLAG_DEPLOYED,
+            DeployPhase::Undeploying => ext_flags |= EXT_FLAG_UNDEPLOYING,
+            DeployPhase::Mobile => {}
+        }
+        if is_in_cab_hazard(spec, self.turret.yaw_rad, self.turret.pitch_rad) {
+            ext_flags |= EXT_FLAG_CAB_HAZARD;
+        }
+        if let Some(order) = self.active_indirect_order.as_ref() {
+            if order.is_mrsi {
+                ext_flags |= EXT_FLAG_MRSI_ACTIVE;
+            }
+            if order.is_salvo {
+                ext_flags |= EXT_FLAG_SALVO_ACTIVE;
+            }
+        }
+        if self.pod_reload_active {
+            ext_flags |= EXT_FLAG_POD_RELOADING;
+        }
+        if self.damage.is_fcc_disabled(spec) {
+            ext_flags |= EXT_FLAG_FCC_DISABLED;
+        }
+        if self.damage.is_stabilizer_jack_disabled(spec) {
+            ext_flags |= EXT_FLAG_JACK_DISABLED;
+        }
+        if self.damage.is_rocket_pod_disabled(spec) {
+            ext_flags |= EXT_FLAG_POD_DISABLED;
+        }
+        let deploy_progress = if self.deploy.progress.is_finite() {
+            self.deploy.progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let steer_angle_rad = if self.chassis.steer_angle_rad.is_finite() {
+            self.chassis.steer_angle_rad
+        } else {
+            0.0
+        };
+        let pod_reload_progress = if self.pod_reload_active && self.pod_reload_progress.is_finite()
+        {
+            self.pod_reload_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let remaining_salvo_rounds = self
+            .active_indirect_order
+            .as_ref()
+            .map_or(0, ActiveIndirectOrder::remaining_rounds);
+
         VehicleStateMsg {
             vehicle_id: self.id,
             tick: self.tick_counter,
@@ -598,13 +735,12 @@ impl Vehicle {
             repair_progress,
             lrf_zero_m: self.lrf_zero_m,
             destroyed_deco_mask: self.destroyed_deco_mask,
-            // shortcut: v2 artillery/MLRS/wheeled tail fields default to zero until Phases 2-3.
-            ext_flags: 0,
-            deploy_progress: 0.0,
-            steer_angle_rad: 0.0,
-            pod_reload_progress: 0.0,
-            active_charge_index: 0,
-            remaining_salvo_rounds: 0,
+            ext_flags,
+            deploy_progress,
+            steer_angle_rad,
+            pod_reload_progress,
+            active_charge_index: self.active_charge_index,
+            remaining_salvo_rounds,
         }
     }
 }
@@ -713,6 +849,24 @@ impl VoxelSolidQuery for McrsWorldVoxelQuery<'_> {
     fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
         is_block_solid(self.view, self.blocks, self.tick_broken, x, y, z)
     }
+
+    fn surface_grip(&self, x: i32, y: i32, z: i32) -> SurfaceGripClass {
+        if self.tick_broken.is_some_and(|set| set.contains(&[x, y, z])) {
+            return SurfaceGripClass::Dirt;
+        }
+        let Ok(state_id) = self.view.block(BlockPos::new(x, y, z)) else {
+            return SurfaceGripClass::Dirt;
+        };
+        if state_id == BlockStateId::AIR {
+            return SurfaceGripClass::Dirt;
+        }
+        let name = self
+            .blocks
+            .0
+            .owner(state_id)
+            .map_or("dirt", |entry| entry.identifier.path());
+        classify_surface_grip(name)
+    }
 }
 
 type VehiclePlayerQuery<'w, 's> = Query<
@@ -748,9 +902,37 @@ pub fn spawn_vehicle(
     pos: glam::DVec3,
     yaw_rad: f32,
 ) -> Option<u32> {
+    spawn_vehicle_with_team(
+        commands,
+        catalog,
+        next_ids,
+        index,
+        packets,
+        sessions,
+        spec_id,
+        pos,
+        yaw_rad,
+        TEAM_FRIENDLY,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_vehicle_with_team(
+    commands: &mut Commands,
+    catalog: &VehicleCatalog,
+    next_ids: &mut NextIds,
+    index: &mut VehicleIndex,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    spec_id: &str,
+    pos: glam::DVec3,
+    yaw_rad: f32,
+    team_id: u8,
+) -> Option<u32> {
     let spec = catalog.get(spec_id)?;
     let id = next_ids.alloc_vehicle();
-    let vehicle = Vehicle::new(id, spec, pos, yaw_rad);
+    let mut vehicle = Vehicle::new(id, spec, pos, yaw_rad);
+    vehicle.team_id = team_id;
     let spawn_msg = vehicle.spawn_msg();
     let entity = commands.spawn(vehicle).id();
     index.0.insert(id, entity);
@@ -786,6 +968,7 @@ impl Plugin for Sector0VehiclePlugin {
                     step_vehicles,
                     clamp_seated_players,
                     step_smoke_clouds,
+                    step_tactical_intel,
                 )
                     .chain()
                     .in_set(TickSet::Simulate)
@@ -888,8 +1071,20 @@ fn send_existing_vehicles_to_joined_players(
     }
 }
 
-fn compute_vehicle_bones(geo: &GeoModel, spec: &VehicleSpec, v: &Vehicle) -> BoneWorldTransforms {
-    let mut bones = BoneWorldTransforms::from_vehicle_pose(
+fn slice_to_wheel_offsets_7(src: &[f32]) -> [f32; 7] {
+    let mut out = [0.0_f32; 7];
+    for (dst, &val) in out.iter_mut().zip(src.iter()) {
+        *dst = if val.is_finite() { val } else { 0.0 };
+    }
+    out
+}
+
+pub(crate) fn compute_vehicle_bones(
+    geo: &GeoModel,
+    spec: &VehicleSpec,
+    v: &Vehicle,
+) -> BoneWorldTransforms {
+    let mut bones = BoneWorldTransforms::from_vehicle_pose_with_extras(
         geo,
         spec,
         v.chassis.pos,
@@ -898,6 +1093,12 @@ fn compute_vehicle_bones(geo: &GeoModel, spec: &VehicleSpec, v: &Vehicle) -> Bon
         v.turret.pitch_rad,
         v.turret.rcws_yaw_rad,
         v.turret.rcws_pitch_rad,
+        BonePoseExtras {
+            deploy_progress: v.deploy.progress,
+            steer_angle_rad: v.chassis.steer_angle_rad,
+            wheel_offsets_left_u: slice_to_wheel_offsets_7(&v.chassis.left_wheel_offsets),
+            wheel_offsets_right_u: slice_to_wheel_offsets_7(&v.chassis.right_wheel_offsets),
+        },
     );
     if v.damage.turret_detached {
         bones.remove_bone_subtree(geo, &spec.turret.yaw_bone);
@@ -1786,6 +1987,146 @@ pub(crate) fn find_safe_exit_position(
     DVec3::new(fallback.x, v.chassis.pos.y, fallback.z)
 }
 
+#[derive(SystemParam)]
+struct VehiclePacketAux<'w, 's> {
+    intel: Option<ResMut<'w, TacticalIntelState>>,
+    map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
+    supply_zones: Option<Res<'w, SupplyZones>>,
+    ragdoll_npcs: Query<'w, 's, &'static RagdollNpc>,
+}
+
+fn resolve_primary_shell<'a>(
+    v: &Vehicle,
+    spec: &'a VehicleSpec,
+) -> Option<&'a sector0_data::ammo::ShellDef> {
+    let main = spec.weapons.iter().find(|w| w.role.is_primary())?;
+    let shell_id = main
+        .ammo_ids
+        .get(usize::from(v.loaded_ammo_slot))
+        .or_else(|| main.ammo_ids.first())?;
+    spec.find_shell(shell_id)
+}
+
+fn rocket_pod_ammo_totals(v: &Vehicle) -> (u16, u16) {
+    let mut cur = 0_u16;
+    let mut cap = 0_u16;
+    for m in &v.damage.modules {
+        if m.kind == ModuleKind::RocketPod {
+            cur = cur.saturating_add(m.current_ammo);
+            cap = cap.saturating_add(m.ammo_capacity);
+        }
+    }
+    (cur, cap)
+}
+
+fn add_rocket_pod_ammo(v: &mut Vehicle, mut add: u16) -> u16 {
+    let mut added = 0_u16;
+    for m in &mut v.damage.modules {
+        if m.kind == ModuleKind::RocketPod && !m.destroyed && m.hp > 0.0 && add > 0 {
+            let space = m.ammo_capacity.saturating_sub(m.current_ammo);
+            let take = space.min(add);
+            if take > 0 {
+                m.current_ammo = m.current_ammo.saturating_add(take);
+                if m.blowout_panel {
+                    v.damage.bustle_ammo_count = v.damage.bustle_ammo_count.saturating_add(take);
+                } else {
+                    v.damage.hull_ammo_count = v.damage.hull_ammo_count.saturating_add(take);
+                }
+                add -= take;
+                added = added.saturating_add(take);
+            }
+        }
+    }
+    if added > 0 && !v.per_slot_ammo.is_empty() {
+        let slot_idx = usize::from(v.selected_ammo_slot);
+        let idx = if slot_idx < v.per_slot_ammo.len() {
+            slot_idx
+        } else {
+            0
+        };
+        if let Some(slot) = v.per_slot_ammo.get_mut(idx) {
+            *slot = slot.saturating_add(added);
+        }
+    }
+    added
+}
+
+fn voxel_segment_hit(
+    view: Option<&DimensionView<'_>>,
+    blocks: Option<&Blocks>,
+    tick_broken: &HashSet<[i32; 3]>,
+    start: glam::DVec3,
+    end: glam::DVec3,
+) -> Option<glam::DVec3> {
+    let (Some(dim_view), Some(blocks_ref)) = (view, blocks) else {
+        return None;
+    };
+    let delta = end - start;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 1e-4 {
+        return None;
+    }
+    raycast_voxels(
+        dim_view,
+        blocks_ref,
+        Some(tick_broken),
+        start,
+        delta / dist,
+        dist,
+    )
+    .map(|h| h.pos)
+}
+
+fn indirect_origin_world(geo: &GeoModel, spec: &VehicleSpec, v: &Vehicle) -> glam::DVec3 {
+    let bones = compute_vehicle_bones(geo, spec, v);
+    bone_pivot_world(geo, &bones, &spec.turret.pitch_bone)
+        .unwrap_or_else(|| v.chassis.pos + glam::DVec3::Y * 2.0)
+}
+
+fn collect_spot_candidates<'a>(
+    catalog: &VehicleCatalog,
+    vehicles: impl IntoIterator<Item = &'a Vehicle>,
+    npcs: impl IntoIterator<Item = &'a RagdollNpc>,
+) -> Vec<SpotCandidate> {
+    let mut out = Vec::new();
+    for v in vehicles {
+        let (unit_kind, radius_m) = catalog
+            .get(&v.spec_id)
+            .map_or((UNIT_KIND_MBT, 2.2), |spec| {
+                let half = vehicle_hull_half_extents_m(spec);
+                (unit_kind_for_vehicle(spec), f64::from(half.x.max(half.z)))
+            });
+        out.push(SpotCandidate {
+            id: v.id,
+            team_id: v.team_id,
+            unit_kind,
+            pos: v.chassis.pos + glam::DVec3::Y * 1.2,
+            yaw_rad: v.chassis.yaw_rad,
+            radius_m,
+            alive: !v.damage.knocked_out,
+        });
+    }
+    for npc in npcs {
+        out.push(SpotCandidate {
+            id: NPC_SPOT_ID_BASE.saturating_add(npc.npc_id),
+            team_id: npc.team_id,
+            unit_kind: UNIT_KIND_INFANTRY,
+            pos: npc.pos + glam::DVec3::Y * 1.0,
+            yaw_rad: npc.yaw_rad,
+            radius_m: 0.85,
+            alive: !npc.is_dead(),
+        });
+    }
+    out
+}
+
+fn crew_sessions_of(v: &Vehicle, players: &VehiclePlayerQuery<'_, '_>) -> Vec<PlayerSession> {
+    v.seats
+        .values()
+        .filter_map(|&pe| players.get(pe).ok().map(|(_, o, _, _, _, _)| o.0))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_vehicle_client_packets(
     dimension: Single<Entity, With<Dimension>>,
@@ -1797,6 +2138,7 @@ fn process_vehicle_client_packets(
     world: WorldView,
     blocks: Option<Res<Blocks>>,
     tick_broken: Res<TickBrokenBlocks>,
+    mut aux: VehiclePacketAux<'_, '_>,
     mut vehicles: Query<&mut Vehicle>,
     mut players: VehiclePlayerQuery<'_, '_>,
     mut commands: Commands,
@@ -1934,7 +2276,12 @@ fn process_vehicle_client_packets(
                         hit_dist.filter(|&d| d.is_finite() && (1.0..=4000.0).contains(&d));
                     v.lrf_distance_m = clamped_dist;
                     v.lrf_zero_m = clamped_dist;
-                    if clamped_dist.is_some() {
+                    if let Some(dist) = clamped_dist {
+                        if let (Some((orig, dir)), Some(intel)) =
+                            (origin_and_dir, aux.intel.as_deref_mut())
+                        {
+                            intel.record_laser_spot(v.id, v.team_id, orig + dir * f64::from(dist));
+                        }
                         let cue = ServerMessage::VehicleCue(VehicleCueMsg {
                             vehicle_id: v.id,
                             kind: VehicleCueKind::CrewVoice(CrewVoiceKind::RangeMeasured),
@@ -2010,13 +2357,473 @@ fn process_vehicle_client_packets(
                     trigger_fpe(&mut v.damage);
                 }
             }
-            sector0_protocol::ClientMessage::DeployToggle(_)
-            | sector0_protocol::ClientMessage::IndirectAimRequest(_)
-            | sector0_protocol::ClientMessage::IndirectFireOrder(_)
-            | sector0_protocol::ClientMessage::ManualQuadrantInput(_)
-            | sector0_protocol::ClientMessage::SpotTargetRequest(_)
-            | sector0_protocol::ClientMessage::MapTilesRequest(_) => {
-                // Phase 3 will handle indirect fire, deployment, spotting, and tactical map tiles.
+            sector0_protocol::ClientMessage::DeployToggle(msg) => {
+                let Ok((_, _, _, _, Some(occ), med)) = players.get(pkt.entity) else {
+                    continue;
+                };
+                if med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+                    || occ.vehicle_id != msg.vehicle_id
+                {
+                    continue;
+                }
+                if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity)
+                    && !v.damage.knocked_out
+                    && let Some(spec) = catalog.get(&v.spec_id)
+                    && spec
+                        .deploy
+                        .as_ref()
+                        .is_some_and(|d| d.kind != DeployKind::None)
+                {
+                    v.want_deploy = msg.deploy;
+                    if !msg.deploy {
+                        v.active_indirect_order = None;
+                    }
+                }
+            }
+            sector0_protocol::ClientMessage::IndirectAimRequest(msg) => {
+                if !msg.zone_radius_m.is_finite()
+                    || !msg.target_a.iter().all(|x| x.is_finite())
+                    || msg
+                        .target_b
+                        .is_some_and(|b| !b.iter().all(|x| x.is_finite()))
+                    || msg
+                        .extra_targets
+                        .iter()
+                        .any(|t| !t.iter().all(|x| x.is_finite()))
+                {
+                    continue;
+                }
+                let Ok((_, owner, _, _, Some(occ), med)) = players.get(pkt.entity) else {
+                    continue;
+                };
+                if med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+                    || occ.vehicle_id != msg.vehicle_id
+                {
+                    continue;
+                }
+                let requester_session = owner.0;
+                if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity)
+                    && !v.damage.knocked_out
+                    && let (Some(spec), Some(geo)) =
+                        (catalog.get(&v.spec_id), catalog.geo(&v.spec_id))
+                    && spec.indirect_fire.is_some()
+                    && let Some(shell) = resolve_primary_shell(&v, spec)
+                {
+                    let origin = indirect_origin_world(geo, spec, &v);
+                    let is_deployed = spec
+                        .deploy
+                        .as_ref()
+                        .is_none_or(|d| d.kind == DeployKind::None)
+                        || v.deploy.phase == DeployPhase::Deployed;
+                    let avail_ammo = v
+                        .damage
+                        .bustle_ammo_count
+                        .saturating_add(v.damage.hull_ammo_count);
+                    let (plan, sol_msg) = solve_indirect_aim_request(
+                        spec,
+                        shell,
+                        msg,
+                        origin,
+                        v.chassis.yaw_rad,
+                        is_deployed,
+                        v.damage.is_stabilizer_jack_disabled(spec),
+                        v.damage.is_fcc_disabled(spec),
+                        v.damage.is_mrsi_disabled(spec),
+                        v.mrsi_cooldown_s,
+                        v.aim_bloom,
+                        avail_ammo,
+                        |a, b| {
+                            voxel_segment_hit(
+                                view.as_ref(),
+                                blocks.as_deref(),
+                                &tick_broken.0,
+                                a,
+                                b,
+                            )
+                        },
+                    );
+                    let reject_reason = plan.solution.reject_reason;
+                    if sol_msg.feasible {
+                        v.active_charge_index = sol_msg.resolved_charge;
+                    }
+                    v.indirect_arc = if msg.arc == 1
+                        && spec
+                            .indirect_fire
+                            .as_ref()
+                            .is_none_or(|i| i.allow_high_angle)
+                    {
+                        IndirectArc::High
+                    } else {
+                        IndirectArc::Low
+                    };
+                    v.cached_indirect_plan = Some(plan);
+                    send_sector0_to_player(
+                        &mut packets,
+                        requester_session,
+                        &ServerMessage::IndirectSolution(sol_msg),
+                    );
+                    let crew = crew_sessions_of(&v, &players);
+                    if reject_reason == IndirectRejectReason::ObstacleBlocked {
+                        send_crew_voice(
+                            &mut packets,
+                            &crew,
+                            v.id,
+                            v.chassis.pos,
+                            CrewVoiceKind::TargetBlocked,
+                        );
+                    } else if reject_reason == IndirectRejectReason::CabHazard {
+                        send_crew_voice(
+                            &mut packets,
+                            &crew,
+                            v.id,
+                            v.chassis.pos,
+                            CrewVoiceKind::CabHazard,
+                        );
+                    }
+                }
+            }
+            sector0_protocol::ClientMessage::IndirectFireOrder(msg) => {
+                let Ok((_, owner, _, _, Some(occ), med)) = players.get(pkt.entity) else {
+                    continue;
+                };
+                if med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+                    || occ.vehicle_id != msg.vehicle_id
+                {
+                    continue;
+                }
+                let requester_session = owner.0;
+                let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity) else {
+                    continue;
+                };
+                let (Some(spec), Some(geo)) = (catalog.get(&v.spec_id), catalog.geo(&v.spec_id))
+                else {
+                    continue;
+                };
+                let horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
+
+                match msg.action {
+                    ORDER_CANCEL => {
+                        v.active_indirect_order = None;
+                        if v.pod_reload_active {
+                            v.pod_reload_active = false;
+                            v.pod_reload_progress = 0.0;
+                            v.pod_tube_timer_s = 0.0;
+                        }
+                    }
+                    ORDER_RELOAD_POD => {
+                        if v.pod_reload_active
+                            || v.damage.knocked_out
+                            || v.damage.is_rocket_pod_disabled(spec)
+                            || horiz_speed > 0.5
+                        {
+                            continue;
+                        }
+                        let Some(pod_reload) = spec
+                            .indirect_fire
+                            .as_ref()
+                            .and_then(|i| i.pod_reload.as_ref())
+                        else {
+                            continue;
+                        };
+                        let (cur, cap) = rocket_pod_ammo_totals(&v);
+                        if cap == 0 || cur >= cap {
+                            continue;
+                        }
+                        let near_supply = aux.supply_zones.as_deref().is_some_and(|sz| {
+                            is_near_supply_zone(v.chassis.pos, &sz.0, pod_reload.supply_radius_m)
+                        });
+                        if !near_supply {
+                            continue;
+                        }
+                        v.active_indirect_order = None;
+                        v.pod_reload_active = true;
+                        v.pod_tube_timer_s = 0.0;
+                        v.pod_reload_progress = match pod_reload.reload_mode {
+                            PodReloadMode::PodSwap => 0.0,
+                            PodReloadMode::PerTube => {
+                                (f32::from(cur) / f32::from(cap)).clamp(0.0, 1.0)
+                            }
+                        };
+                        let crew = crew_sessions_of(&v, &players);
+                        send_crew_voice(
+                            &mut packets,
+                            &crew,
+                            v.id,
+                            v.chassis.pos,
+                            CrewVoiceKind::PodReloading,
+                        );
+                    }
+                    ORDER_EXECUTE => {
+                        if v.damage.knocked_out
+                            || v.pod_reload_active
+                            || v.repair_active
+                            || v.damage.is_fcc_disabled(spec)
+                            || v.damage.is_rocket_pod_disabled(spec)
+                            || !v.damage.firepower_factors().can_fire_main
+                        {
+                            continue;
+                        }
+                        let Some(mut plan) = v.cached_indirect_plan.clone() else {
+                            continue;
+                        };
+                        if plan.request.mode == MODE_SPG_MRSI
+                            && (v.damage.is_mrsi_disabled(spec) || v.mrsi_cooldown_s > 0.0)
+                        {
+                            continue;
+                        }
+                        let Some(shell) = resolve_primary_shell(&v, spec) else {
+                            continue;
+                        };
+                        let avail_ammo = v
+                            .damage
+                            .bustle_ammo_count
+                            .saturating_add(v.damage.hull_ammo_count);
+                        if avail_ammo == 0 {
+                            continue;
+                        }
+                        let has_deploy = spec
+                            .deploy
+                            .as_ref()
+                            .is_some_and(|d| d.kind != DeployKind::None);
+                        let can_fire_undeployed =
+                            spec.deploy.as_ref().is_none_or(|d| d.can_fire_undeployed);
+                        let is_deployed = !has_deploy || v.deploy.phase == DeployPhase::Deployed;
+                        let can_fire_now = is_deployed
+                            || (v.deploy.phase == DeployPhase::Mobile && can_fire_undeployed);
+                        let jack_disabled = v.damage.is_stabilizer_jack_disabled(spec);
+                        let origin = indirect_origin_world(geo, spec, &v);
+
+                        let awaiting_deploy = if can_fire_now {
+                            false
+                        } else if (v.deploy.phase == DeployPhase::Mobile && horiz_speed <= 0.5)
+                            || v.deploy.phase == DeployPhase::Deploying
+                        {
+                            if !plan.solution.feasible
+                                && plan.solution.reject_reason == IndirectRejectReason::NotDeployed
+                            {
+                                let (re_plan, re_msg) = solve_indirect_aim_request(
+                                    spec,
+                                    shell,
+                                    &plan.request,
+                                    origin,
+                                    v.chassis.yaw_rad,
+                                    true,
+                                    jack_disabled,
+                                    false,
+                                    v.damage.is_mrsi_disabled(spec),
+                                    v.mrsi_cooldown_s,
+                                    v.aim_bloom,
+                                    avail_ammo,
+                                    |a, b| {
+                                        voxel_segment_hit(
+                                            view.as_ref(),
+                                            blocks.as_deref(),
+                                            &tick_broken.0,
+                                            a,
+                                            b,
+                                        )
+                                    },
+                                );
+                                if re_msg.feasible {
+                                    v.active_charge_index = re_msg.resolved_charge;
+                                }
+                                plan = re_plan;
+                                v.cached_indirect_plan = Some(plan.clone());
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    requester_session,
+                                    &ServerMessage::IndirectSolution(re_msg),
+                                );
+                            }
+                            if !plan.solution.feasible {
+                                continue;
+                            }
+                            v.want_deploy = true;
+                            true
+                        } else {
+                            continue;
+                        };
+
+                        if let Some(order) = build_indirect_order(
+                            spec,
+                            shell,
+                            &plan,
+                            origin,
+                            v.chassis.yaw_rad,
+                            is_deployed,
+                            awaiting_deploy,
+                            jack_disabled,
+                            v.aim_bloom,
+                            avail_ammo,
+                            Some(requester_session),
+                            |a, b| {
+                                voxel_segment_hit(
+                                    view.as_ref(),
+                                    blocks.as_deref(),
+                                    &tick_broken.0,
+                                    a,
+                                    b,
+                                )
+                            },
+                        ) {
+                            v.active_indirect_order = Some(order);
+                            v.manual_quadrant_target = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            sector0_protocol::ClientMessage::ManualQuadrantInput(msg) => {
+                if !msg.azimuth_delta_rad.is_finite() || !msg.elevation_delta_rad.is_finite() {
+                    continue;
+                }
+                let Ok((_, _, _, _, Some(occ), med)) = players.get(pkt.entity) else {
+                    continue;
+                };
+                if med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+                    || occ.vehicle_id != msg.vehicle_id
+                {
+                    continue;
+                }
+                if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity)
+                    && !v.damage.knocked_out
+                    && let Some(spec) = catalog.get(&v.spec_id)
+                {
+                    if msg.charge_index != 0xFF
+                        && let Some(shell) = resolve_primary_shell(&v, spec)
+                    {
+                        let max_idx = shell.propellant_charges.len().saturating_sub(1) as u8;
+                        v.active_charge_index = msg.charge_index.min(max_idx);
+                    }
+                    let allow_high = spec
+                        .indirect_fire
+                        .as_ref()
+                        .is_none_or(|i| i.allow_high_angle);
+                    v.indirect_arc = if msg.arc == 1 && allow_high {
+                        IndirectArc::High
+                    } else {
+                        IndirectArc::Low
+                    };
+                    if msg.salvo_count > 0 {
+                        v.manual_salvo_count = msg.salvo_count;
+                    }
+                    if msg.azimuth_delta_rad.abs() > 1e-6 || msg.elevation_delta_rad.abs() > 1e-6 {
+                        let (base_yaw, base_pitch) = v
+                            .manual_quadrant_target
+                            .unwrap_or((v.turret.yaw_rad, v.turret.pitch_rad));
+                        let mut target_yaw =
+                            wrap_angle_pi(base_yaw + msg.azimuth_delta_rad.clamp(-0.5, 0.5));
+                        if let (Some(min_y), Some(max_y)) =
+                            (spec.turret.min_yaw_deg, spec.turret.max_yaw_deg)
+                        {
+                            target_yaw = target_yaw.clamp(min_y.to_radians(), max_y.to_radians());
+                        }
+                        let min_p = spec.turret.min_pitch_deg.to_radians();
+                        let max_p = spec.turret.max_pitch_deg.to_radians().max(min_p);
+                        let target_pitch = (base_pitch + msg.elevation_delta_rad.clamp(-0.5, 0.5))
+                            .clamp(min_p, max_p);
+                        v.manual_quadrant_target = Some((target_yaw, target_pitch));
+                        v.manual_quadrant_aim_anchor = v
+                            .gunner_control
+                            .as_ref()
+                            .or(v.driver_control.as_ref())
+                            .map(|c| c.aim_world);
+                    }
+                }
+            }
+            sector0_protocol::ClientMessage::SpotTargetRequest(msg) => {
+                if !msg.eye_pos.iter().all(|x| x.is_finite())
+                    || !msg.look_dir.iter().all(|x| x.is_finite())
+                {
+                    continue;
+                }
+                let Ok((_, owner, _, _, occ_opt, med)) = players.get(pkt.entity) else {
+                    continue;
+                };
+                if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+                    continue;
+                }
+                let requester_session = owner.0;
+                let spotter_key = u64::from(player_network_id(requester_session) as u32);
+                let spotter_team = occ_opt
+                    .and_then(|o| vehicles.get(o.vehicle_entity).ok())
+                    .map_or(TEAM_FRIENDLY, |v| v.team_id);
+
+                if let Some(intel) = aux.intel.as_deref_mut() {
+                    let candidates =
+                        collect_spot_candidates(&catalog, vehicles.iter(), aux.ragdoll_npcs.iter());
+                    let smokes: Vec<SmokeSphere> = smoke_clouds
+                        .0
+                        .iter()
+                        .map(|c| SmokeSphere {
+                            center: c.center,
+                            radius_m: f64::from(c.radius_m),
+                        })
+                        .collect();
+                    let feedback = intel.process_spot_request(
+                        spotter_key,
+                        spotter_team,
+                        msg,
+                        &candidates,
+                        &smokes,
+                        |eye, target| {
+                            let (Some(dim_view), Some(blocks_ref)) =
+                                (view.as_ref(), blocks.as_deref())
+                            else {
+                                return false;
+                            };
+                            let delta = target - eye;
+                            let dist = delta.length();
+                            if !dist.is_finite() || dist <= 0.25 {
+                                return false;
+                            }
+                            raycast_voxels(
+                                dim_view,
+                                blocks_ref,
+                                Some(&tick_broken.0),
+                                eye,
+                                delta / dist,
+                                dist,
+                            )
+                            .is_some_and(|h| h.dist + 0.35 < dist)
+                        },
+                    );
+                    send_sector0_to_player(
+                        &mut packets,
+                        requester_session,
+                        &ServerMessage::SpotFeedback(feedback),
+                    );
+                }
+            }
+            sector0_protocol::ClientMessage::MapTilesRequest(msg) => {
+                let Ok((_, owner, _, _, _, _)) = players.get(pkt.entity) else {
+                    continue;
+                };
+                let requester_session = owner.0;
+                if let Some(atlas) = aux.map_atlas.as_deref_mut() {
+                    let chunks = atlas.handle_tiles_request(msg, |wx, wz| {
+                        if let (Some(dim_view), Some(blocks_ref)) =
+                            (view.as_ref(), blocks.as_deref())
+                        {
+                            sample_mcrs_column(
+                                dim_view,
+                                blocks_ref,
+                                wx,
+                                wz,
+                                GROUND_SURFACE_Y as i16,
+                            )
+                        } else {
+                            flat_ground_cell(GROUND_SURFACE_Y as i16)
+                        }
+                    });
+                    for chunk in chunks {
+                        send_sector0_to_player(
+                            &mut packets,
+                            requester_session,
+                            &ServerMessage::MapTileChunk(chunk),
+                        );
+                    }
+                }
             }
         }
     }
@@ -2099,6 +2906,14 @@ fn apply_vehicle_input(
         || (matches!(occ.role, SeatRole::DriverMain) && !gunner_occupied);
     if matches!(occ.role, SeatRole::DriverMain) {
         v.ess_active = msg.ess_on && has_ess && v.damage.mobility_factors().can_drive;
+    }
+    if controls_main
+        && v.manual_quadrant_target.is_some()
+        && v.manual_quadrant_aim_anchor
+            .is_some_and(|anchor| anchor.distance_squared(aim_world) > 0.01)
+    {
+        v.manual_quadrant_target = None;
+        v.manual_quadrant_aim_anchor = None;
     }
     if controls_main || matches!(occ.role, SeatRole::CommanderSight) {
         v.ir_spotlight_on = msg.ir_spotlight_on && has_ir_spotlight;
@@ -2790,18 +3605,106 @@ struct VehicleCollisionSnapshot {
     detached_turret: Option<DetachedTurretState>,
 }
 
+#[derive(SystemParam)]
+pub struct VehicleStepAux<'w> {
+    journal: ResMut<'w, SectorRestoreJournalRes>,
+    tick_broken: ResMut<'w, TickBrokenBlocks>,
+    next_ids: ResMut<'w, NextIds>,
+    smoke_clouds: ResMut<'w, SmokeClouds>,
+    pending_backblasts: Option<ResMut<'w, PendingBackblasts>>,
+    supply_zones: Option<Res<'w, SupplyZones>>,
+}
+
+/// Advances rocket-pod resupply (`PodSwap` or `PerTube`), returning `true` when reload finishes.
+fn tick_pod_reload(
+    v: &mut Vehicle,
+    spec: &VehicleSpec,
+    horiz_speed: f32,
+    supply_zones: Option<&SupplyZones>,
+    dt: f32,
+) -> bool {
+    if !v.pod_reload_active {
+        return false;
+    }
+    let Some(pod_reload) = spec
+        .indirect_fire
+        .as_ref()
+        .and_then(|i| i.pod_reload.as_ref())
+    else {
+        v.pod_reload_active = false;
+        v.pod_reload_progress = 0.0;
+        v.pod_tube_timer_s = 0.0;
+        return false;
+    };
+    let in_supply = supply_zones
+        .is_some_and(|sz| is_near_supply_zone(v.chassis.pos, &sz.0, pod_reload.supply_radius_m));
+    if v.damage.knocked_out
+        || v.damage.is_rocket_pod_disabled(spec)
+        || horiz_speed > 0.5
+        || !in_supply
+    {
+        v.pod_reload_active = false;
+        v.pod_reload_progress = 0.0;
+        v.pod_tube_timer_s = 0.0;
+        return false;
+    }
+    let (cur, cap) = rocket_pod_ammo_totals(v);
+    if cap == 0 || cur >= cap {
+        v.pod_reload_active = false;
+        v.pod_reload_progress = 0.0;
+        v.pod_tube_timer_s = 0.0;
+        v.rocket_fire_seq = 0;
+        return true;
+    }
+    match pod_reload.reload_mode {
+        PodReloadMode::PodSwap => {
+            let dur = pod_reload.pod_reload_s.max(0.1);
+            v.pod_reload_progress = (v.pod_reload_progress + dt / dur).min(1.0);
+            if v.pod_reload_progress >= 1.0 - 1e-5 {
+                let _ = add_rocket_pod_ammo(v, cap.saturating_sub(cur));
+                v.pod_reload_active = false;
+                v.pod_reload_progress = 0.0;
+                v.pod_tube_timer_s = 0.0;
+                v.rocket_fire_seq = 0;
+                return true;
+            }
+        }
+        PodReloadMode::PerTube => {
+            let tube_s = pod_reload.pod_reload_s.max(0.1);
+            v.pod_tube_timer_s += dt;
+            while v.pod_tube_timer_s + 1e-5 >= tube_s {
+                v.pod_tube_timer_s = (v.pod_tube_timer_s - tube_s).max(0.0);
+                if add_rocket_pod_ammo(v, 1) == 0 {
+                    break;
+                }
+            }
+            let (new_cur, new_cap) = rocket_pod_ammo_totals(v);
+            v.pod_reload_progress = if new_cap > 0 {
+                (f32::from(new_cur) / f32::from(new_cap)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if new_cur >= new_cap {
+                v.pod_reload_active = false;
+                v.pod_reload_progress = 0.0;
+                v.pod_tube_timer_s = 0.0;
+                v.rocket_fire_seq = 0;
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn step_vehicles(
     dimension: Single<Entity, With<Dimension>>,
     catalog: Res<VehicleCatalog>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
-    mut journal: ResMut<SectorRestoreJournalRes>,
-    mut tick_broken: ResMut<TickBrokenBlocks>,
-    mut next_ids: ResMut<NextIds>,
-    mut smoke_clouds: ResMut<SmokeClouds>,
+    mut step_aux: VehicleStepAux<'_>,
     mut sets: MessageWriter<BlockSetRequest>,
-    mut projectiles: MessageWriter<SpawnProjectileRequest>,
+    mut projectiles: MessageWriter<PendingProjectileSpawn>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
     mut players: VehiclePlayerQuery<'_, '_>,
@@ -2917,14 +3820,20 @@ pub fn step_vehicles(
         v.tick_counter = v.tick_counter.wrapping_add(1);
         let speed = v.chassis.vel.length() as f32;
         if !v.damage.knocked_out && speed > 0.75 {
-            let swept =
-                collect_ram_swept_blocks(spec, &v.chassis, &view, blocks, &tick_broken.0, dt);
+            let swept = collect_ram_swept_blocks(
+                spec,
+                &v.chassis,
+                &view,
+                blocks,
+                &step_aux.tick_broken.0,
+                dt,
+            );
             let loss = apply_vehicle_ram(
                 *dimension,
                 &view,
                 blocks,
-                &mut journal.0,
-                &mut tick_broken,
+                &mut step_aux.journal.0,
+                &mut step_aux.tick_broken,
                 &mut sets,
                 spec.mobility.mass_tons,
                 speed,
@@ -2969,6 +3878,67 @@ pub fn step_vehicles(
             .filter_map(|pe| owner_sessions.get(pe).copied())
             .collect();
 
+        let horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
+        let jack_disabled = v.damage.is_stabilizer_jack_disabled(spec);
+        let want_deploy = v.want_deploy;
+        let deploy_outcome = step_deploy(
+            &mut v.deploy,
+            spec,
+            want_deploy,
+            horiz_speed,
+            jack_disabled,
+            dt,
+        );
+        if !v.damage.knocked_out {
+            match deploy_outcome.transition {
+                DeployTransition::StartedDeploying => send_crew_voice(
+                    &mut packets,
+                    &crew_sessions,
+                    v.id,
+                    v.chassis.pos,
+                    CrewVoiceKind::Deploying,
+                ),
+                DeployTransition::FinishedDeploying => send_crew_voice(
+                    &mut packets,
+                    &crew_sessions,
+                    v.id,
+                    v.chassis.pos,
+                    CrewVoiceKind::Deployed,
+                ),
+                _ => {}
+            }
+        }
+
+        let wheeled_dmg = v.damage.wheeled_damage_state(spec);
+        if spec.chassis_kind == ChassisKind::Wheeled {
+            if !v.damage.knocked_out && wheeled_dmg.intact_count < v.prev_intact_wheel_count {
+                send_crew_voice(
+                    &mut packets,
+                    &crew_sessions,
+                    v.id,
+                    v.chassis.pos,
+                    CrewVoiceKind::TireBlown,
+                );
+            }
+            v.prev_intact_wheel_count = wheeled_dmg.intact_count;
+        }
+
+        if tick_pod_reload(
+            &mut v,
+            spec,
+            horiz_speed,
+            step_aux.supply_zones.as_deref(),
+            dt,
+        ) {
+            send_crew_voice(
+                &mut packets,
+                &crew_sessions,
+                v.id,
+                v.chassis.pos,
+                CrewVoiceKind::Loaded,
+            );
+        }
+
         // Field repair (`R`) state machine: requires stopped vehicle and damaged repairable modules;
         // cancels cleanly on throttle/steer, untoggle, knockout, or empty seats without leaking HP.
         let any_repair_req = driver_snap.as_ref().is_some_and(|s| s.repair_requested)
@@ -2977,7 +3947,6 @@ pub fn step_vehicles(
         let wants_move = driver_snap
             .as_ref()
             .is_some_and(|s| s.throttle.abs() > 0.1 || s.steer.abs() > 0.1);
-        let horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
         if v.repair_active {
             if v.damage.knocked_out
                 || v.seats.is_empty()
@@ -3005,6 +3974,7 @@ pub fn step_vehicles(
                 }
             }
         } else if !v.damage.knocked_out
+            && !v.pod_reload_active
             && !v.seats.is_empty()
             && any_repair_req
             && !wants_move
@@ -3050,21 +4020,96 @@ pub fn step_vehicles(
             let query = McrsWorldVoxelQuery {
                 view: &view,
                 blocks,
-                tick_broken: Some(&tick_broken.0),
+                tick_broken: Some(&step_aux.tick_broken.0),
             };
-            step_chassis(&mut v.chassis, &drive_input, spec, &query, dt, 4, mobility);
+            let runtime_mods = WheeledRuntimeModifiers {
+                intact_wheel_mask: wheeled_dmg.intact_wheel_mask,
+                steer_pull_rad: wheeled_dmg.steer_pull_rad,
+                deploy_damping_mult: deploy_outcome.pitch_roll_damping_mult,
+                movement_locked: deploy_outcome.movement_locked || v.pod_reload_active,
+            };
+            step_chassis_with_modifiers(
+                &mut v.chassis,
+                &drive_input,
+                spec,
+                &query,
+                dt,
+                4,
+                mobility,
+                runtime_mods,
+            );
         }
 
         v.reconcile_per_slot_ammo();
         v.barrel_thud_cooldown_s = (v.barrel_thud_cooldown_s - dt).max(0.0);
         v.ram_impact_cooldown_s = (v.ram_impact_cooldown_s - dt).max(0.0);
+        v.mrsi_cooldown_s = (v.mrsi_cooldown_s - dt).max(0.0);
+        v.cab_hazard_voice_cd_s = (v.cab_hazard_voice_cd_s - dt).max(0.0);
         if !mob_factors.can_drive || v.damage.knocked_out {
             v.ess_active = false;
+        }
+
+        let post_horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
+        let hull_yaw_rate = v.chassis.angular_vel.y.abs();
+        let settle_s = spec
+            .indirect_fire
+            .as_ref()
+            .map_or(2.0, |i| i.aim_settle_time_s)
+            .max(0.25);
+        if post_horiz_speed > 0.35 || hull_yaw_rate > 0.08 {
+            let rise = (post_horiz_speed * 0.25 + hull_yaw_rate * 1.2) * dt;
+            v.aim_bloom = (v.aim_bloom + rise).clamp(1.0, MAX_AIM_BLOOM);
+        } else {
+            let decay = ((MAX_AIM_BLOOM - 1.0) / settle_s) * dt;
+            v.aim_bloom = (v.aim_bloom - decay).clamp(1.0, MAX_AIM_BLOOM);
         }
 
         let firepower = v.damage.firepower_factors();
         if firepower.optics_damaged {
             v.lrf_zero_m = None;
+        }
+
+        // Maintain active indirect-fire execution order (auto-deploy wait, MRSI/salvo clock, cancel guards).
+        let total_main_ammo = v
+            .damage
+            .bustle_ammo_count
+            .saturating_add(v.damage.hull_ammo_count);
+        let cancel_indirect = v.damage.knocked_out
+            || v.damage.turret_detached
+            || v.repair_active
+            || v.pod_reload_active
+            || v.damage.is_fcc_disabled(spec)
+            || v.damage.is_rocket_pod_disabled(spec)
+            || !firepower.can_fire_main
+            || total_main_ammo == 0
+            || v.deploy.phase == DeployPhase::Undeploying;
+        if cancel_indirect {
+            v.active_indirect_order = None;
+        }
+        let mut indirect_slew_target: Option<(f32, f32)> = None;
+        let deploy_phase = v.deploy.phase;
+        let want_deploy_now = v.want_deploy;
+        if let Some(order) = v.active_indirect_order.as_mut()
+            && order.awaiting_deploy
+        {
+            if deploy_outcome.can_fire && deploy_phase == DeployPhase::Deployed {
+                order.awaiting_deploy = false;
+                order.elapsed_s = 0.0;
+            } else if !want_deploy_now {
+                v.active_indirect_order = None;
+            }
+        }
+        if let Some(order) = v.active_indirect_order.as_mut() {
+            if order.current_shot().is_none() {
+                v.active_indirect_order = None;
+            } else {
+                if !order.awaiting_deploy && order.first_shot_fired {
+                    order.elapsed_s += dt;
+                }
+                if let Some(shot) = order.current_shot() {
+                    indirect_slew_target = Some((shot.target_hull_yaw_rad, shot.target_pitch_rad));
+                }
+            }
         }
         let base_turret_aim = gunner_snap
             .as_ref()
@@ -3143,21 +4188,55 @@ pub fn step_vehicles(
 
         let old_turret_yaw = v.turret.yaw_rad;
         let old_turret_pitch = v.turret.pitch_rad;
-        step_turret(
+        if let Some((target_yaw, target_pitch)) = indirect_slew_target.or(v.manual_quadrant_target)
+        {
+            step_turret_to_angles(
+                &mut v.turret,
+                chassis_rot,
+                target_yaw,
+                target_pitch,
+                &spec.turret,
+                deploy_outcome.deploy_min_pitch_rad,
+                dt,
+                stabilizer_on,
+                firepower.turret_traverse_mult,
+            );
+        } else {
+            step_turret(
+                &mut v.turret,
+                chassis_rot,
+                turret_pivot,
+                turret_aim,
+                &spec.turret,
+                dt,
+                stabilizer_on,
+                firepower.turret_traverse_mult,
+            );
+            // Prevent ground-level direct aim from cancelling HIMARS launcher_boom deploy lift/stow.
+            if let Some(floor) = deploy_outcome.deploy_min_pitch_rad {
+                match v.deploy.phase {
+                    DeployPhase::Deploying | DeployPhase::Deployed => {
+                        v.turret.pitch_rad = v.turret.pitch_rad.max(old_turret_pitch.min(floor));
+                    }
+                    DeployPhase::Undeploying => {
+                        v.turret.pitch_rad = old_turret_pitch;
+                    }
+                    DeployPhase::Mobile => {}
+                }
+            }
+        }
+        apply_deploy_pitch_floor(
             &mut v.turret,
-            chassis_rot,
-            turret_pivot,
-            turret_aim,
             &spec.turret,
+            deploy_phase,
+            deploy_outcome.deploy_min_pitch_rad,
             dt,
-            stabilizer_on,
-            firepower.turret_traverse_mult,
         );
         let can_deflect = !v.damage.knocked_out && firepower.turret_traverse_mult > 0.0;
         match resolve_barrel_block_collision(
             &view,
             blocks,
-            &tick_broken.0,
+            &step_aux.tick_broken.0,
             &barrel_obstacles,
             geo,
             spec,
@@ -3244,7 +4323,8 @@ pub fn step_vehicles(
         // ESS (Engine Smoke System): periodic white non-thermal exhaust smoke clouds.
         if v.ess_active {
             v.ess_emit_timer_s = (v.ess_emit_timer_s - dt).max(0.0);
-            if v.ess_emit_timer_s <= 0.0 && smoke_clouds.0.len() < MAX_ACTIVE_SMOKE_CLOUDS {
+            if v.ess_emit_timer_s <= 0.0 && step_aux.smoke_clouds.0.len() < MAX_ACTIVE_SMOKE_CLOUDS
+            {
                 v.ess_emit_timer_s = ESS_EMIT_INTERVAL_S;
                 let (center, vel) = if let Some(ex) = spec.exhausts.first() {
                     let mat = bones
@@ -3266,7 +4346,7 @@ pub fn step_vehicles(
                         glam::Vec3::new(back.x * 1.4, 0.45, back.z * 1.4),
                     )
                 };
-                let cloud_id = next_ids.alloc_smoke();
+                let cloud_id = step_aux.next_ids.alloc_smoke();
                 let msg = SmokeCloudMsg {
                     cloud_id,
                     vehicle_id: v.id,
@@ -3276,7 +4356,7 @@ pub fn step_vehicles(
                     duration_s: 7.5,
                     blocks_thermal: false,
                 };
-                smoke_clouds.0.push(SmokeCloudEntry {
+                step_aux.smoke_clouds.0.push(SmokeCloudEntry {
                     cloud_id,
                     vehicle_id: v.id,
                     center,
@@ -3294,6 +4374,13 @@ pub fn step_vehicles(
         } else {
             v.ess_emit_timer_s = 0.0;
         }
+
+        let msta_moving_lock = spec.vehicle_class == VehicleClass::Spg
+            && spec
+                .deploy
+                .as_ref()
+                .is_some_and(|d| d.kind == DeployKind::RearSpade)
+            && post_horiz_speed > 2.0;
 
         for (idx, w) in spec.weapons.iter().enumerate() {
             let prev_cd = v.weapon_cooldowns_s.get(idx).copied().unwrap_or(0.0);
@@ -3340,12 +4427,30 @@ pub fn step_vehicles(
                 step_heat(heat, w.cool_rate_per_sec, dt);
             }
 
+            let indirect_shot = if w.role.is_primary() {
+                v.active_indirect_order.as_ref().and_then(|order| {
+                    if order.awaiting_deploy {
+                        return None;
+                    }
+                    let shot = order.current_shot()?;
+                    let yaw_err = wrap_angle_pi(v.turret.yaw_rad - shot.target_hull_yaw_rad).abs();
+                    let pitch_err = (v.turret.pitch_rad - shot.target_pitch_rad).abs();
+                    let aligned =
+                        yaw_err <= INDIRECT_ALIGN_TOL_RAD && pitch_err <= INDIRECT_ALIGN_TOL_RAD;
+                    let time_ready = !order.first_shot_fired
+                        || order.elapsed_s + 1e-4 >= shot.delay_from_start_s;
+                    (aligned && time_ready).then(|| (shot.clone(), order.shooter_player))
+                })
+            } else {
+                None
+            };
+
             let (wants_fire, can_fire, shooter_entity) = match w.role {
                 WeaponRole::MainCannon
                 | WeaponRole::ArtilleryHowitzer
                 | WeaponRole::MlrsLauncher => (
-                    gunner_snap.as_ref().is_some_and(|s| s.fire_primary),
-                    firepower.can_fire_main,
+                    indirect_shot.is_some() || gunner_snap.as_ref().is_some_and(|s| s.fire_primary),
+                    firepower.can_fire_main && deploy_outcome.can_fire && !v.pod_reload_active,
                     gunner_snap.as_ref().map(|s| s.player),
                 ),
                 WeaponRole::CoaxMg => (
@@ -3370,7 +4475,10 @@ pub fn step_vehicles(
                     }
                 }
             };
-            let shooter_player = shooter_entity.and_then(|pe| owner_sessions.get(&pe).copied());
+            let shooter_player = indirect_shot
+                .as_ref()
+                .and_then(|(_, sp)| *sp)
+                .or_else(|| shooter_entity.and_then(|pe| owner_sessions.get(&pe).copied()));
 
             let ready_cd = new_cd <= 0.0;
             let ready_heat = v
@@ -3379,6 +4487,24 @@ pub fn step_vehicles(
                 .is_some_and(BarrelHeatState::can_fire);
             if v.repair_active || !wants_fire || !can_fire || !ready_cd || !ready_heat {
                 continue;
+            }
+            if w.role.is_primary() {
+                if msta_moving_lock {
+                    continue;
+                }
+                if is_in_cab_hazard(spec, v.turret.yaw_rad, v.turret.pitch_rad) {
+                    if v.cab_hazard_voice_cd_s <= 0.0 {
+                        v.cab_hazard_voice_cd_s = CAB_HAZARD_VOICE_COOLDOWN_S;
+                        send_crew_voice(
+                            &mut packets,
+                            &crew_sessions,
+                            v.id,
+                            v.chassis.pos,
+                            CrewVoiceKind::CabHazard,
+                        );
+                    }
+                    continue;
+                }
             }
             if !w.role.is_primary() && w.mag_capacity > 0 {
                 if v.mg_reload_remaining_s.get(idx).copied().unwrap_or(0.0) > 0.0 {
@@ -3399,7 +4525,10 @@ pub fn step_vehicles(
             let Some(bmat) = bones.get(&w.parent_bone) else {
                 continue;
             };
-            let origin_f = bmat.transform_point3(glam::Vec3::from_array(w.muzzle_pos));
+            let muzzle_local_u = w.rocket_pod_grid.as_ref().map_or(w.muzzle_pos, |grid| {
+                compute_rocket_tube_muzzle_u(grid, v.rocket_fire_seq)
+            });
+            let origin_f = bmat.transform_point3(glam::Vec3::from_array(muzzle_local_u));
             let dir_f = bmat
                 .transform_vector3(glam::Vec3::from_array(w.muzzle_dir))
                 .normalize_or_zero();
@@ -3486,6 +4615,10 @@ pub fn step_vehicles(
                 continue;
             };
 
+            if w.rocket_pod_grid.is_some() {
+                v.rocket_fire_seq = v.rocket_fire_seq.wrapping_add(1);
+            }
+
             // Barrel-in-wall guard: raycast from gun pivot to muzzle so barrels poked into solid
             // walls detonate at the wall entry face instead of shooting through walls.
             let mut spawn_origin = muzzle_world;
@@ -3497,7 +4630,7 @@ pub fn step_vehicles(
                     if let Some(hit) = raycast_voxels(
                         &view,
                         blocks,
-                        Some(&tick_broken.0),
+                        Some(&step_aux.tick_broken.0),
                         pivot_world,
                         seg_dir,
                         seg_len,
@@ -3507,12 +4640,24 @@ pub fn step_vehicles(
                 }
             }
 
+            let mrsi_burst_cd = if w.role.is_primary()
+                && indirect_shot.is_some()
+                && v.active_indirect_order
+                    .as_ref()
+                    .is_some_and(|o| o.is_mrsi && o.has_more_after_current())
+                && let Some(ind) = spec.indirect_fire.as_ref()
+                && ind.mrsi_burst_reload_s > 0.0
+            {
+                Some((ind.mrsi_burst_reload_s * firepower.reload_time_mult).max(0.5))
+            } else {
+                None
+            };
             let cooldown = match w.role {
                 WeaponRole::MainCannon
                 | WeaponRole::ArtilleryHowitzer
-                | WeaponRole::MlrsLauncher => {
+                | WeaponRole::MlrsLauncher => mrsi_burst_cd.unwrap_or_else(|| {
                     (w.reload_time_s * firepower.reload_time_mult).max(60.0 / w.rpm.max(1.0))
-                }
+                }),
                 WeaponRole::CoaxMg | WeaponRole::RcwsMg => 60.0 / w.rpm.max(1.0),
             };
             if let Some(cd) = v.weapon_cooldowns_s.get_mut(idx) {
@@ -3521,11 +4666,30 @@ pub fn step_vehicles(
             if let Some(heat) = v.barrel_heat.get_mut(idx) {
                 add_shot_heat(heat, w.heat_per_shot);
             }
+
             let shot_seed = u64::from(v.id)
                 .wrapping_mul(1024)
-                .wrapping_add(u64::from(v.tick_counter));
+                .wrapping_add(u64::from(v.tick_counter))
+                .wrapping_add(v.rocket_fire_seq as u64);
             let mut spawn_shell = shell.clone();
             let mut fire_dir = dir_d;
+            let mut charge_recoil_scale = 1.0_f32;
+            if w.role.is_primary() && !spawn_shell.propellant_charges.is_empty() {
+                let charge_idx = indirect_shot
+                    .as_ref()
+                    .map_or(v.active_charge_index, |(s, _)| s.charge_index);
+                if let Some(charge) = spawn_shell
+                    .propellant_charges
+                    .get(usize::from(charge_idx))
+                    .or_else(|| spawn_shell.propellant_charges.last())
+                {
+                    spawn_shell.muzzle_velocity_mps = charge.muzzle_velocity_mps;
+                    charge_recoil_scale = charge.recoil_scale.clamp(0.1, 2.0);
+                    v.active_charge_index = charge_idx
+                        .min(spawn_shell.propellant_charges.len().saturating_sub(1) as u8);
+                }
+            }
+
             if w.role.has_barrel_recoil() {
                 if firepower.barrel_ruptured {
                     spawn_shell.muzzle_velocity_mps *= 0.15;
@@ -3562,21 +4726,106 @@ pub fn step_vehicles(
                 } else if firepower.barrel_hp_ratio < 0.5 {
                     fire_dir = apply_barrel_scatter(fire_dir, 1.8, shot_seed);
                 }
-
-                let recoil_kn_s = (spawn_shell.mass_kg * spawn_shell.muzzle_velocity_mps * 1.45
-                    / 1000.0)
-                    .clamp(12.0, 48.0);
-                apply_recoil_impulse(&mut v.chassis, spec, muzzle_world, dir_f, recoil_kn_s);
             }
 
-            projectiles.write(SpawnProjectileRequest {
-                owner_vehicle_id: v.id,
+            if w.role.is_primary() {
+                if let Some((ref shot, _)) = indirect_shot
+                    && !shot.guided
+                    && let Some(ind) = spec.indirect_fire.as_ref()
+                {
+                    let disp_mult = v.aim_bloom * deploy_outcome.dispersion_mult;
+                    fire_dir = apply_indirect_dispersion(
+                        fire_dir,
+                        ind.base_dispersion_mrad[0],
+                        ind.base_dispersion_mrad[1],
+                        disp_mult,
+                        shot_seed,
+                    );
+                }
+                v.aim_bloom = (v.aim_bloom + 0.65).clamp(1.0, MAX_AIM_BLOOM);
+
+                let base_recoil = w.recoil_impulse_kn_s.unwrap_or_else(|| {
+                    (spawn_shell.mass_kg * spawn_shell.muzzle_velocity_mps * 1.45 / 1000.0)
+                        .clamp(12.0, 48.0)
+                });
+                let recoil_kn_s =
+                    (base_recoil * charge_recoil_scale * (1.0 - deploy_outcome.recoil_reduction))
+                        .max(0.0);
+                if recoil_kn_s > 0.01 {
+                    apply_recoil_impulse(&mut v.chassis, spec, muzzle_world, dir_f, recoil_kn_s);
+                }
+
+                if let Some(bb_def) = spec
+                    .indirect_fire
+                    .as_ref()
+                    .and_then(|i| i.backblast.as_ref())
+                    && let Some(bb) = PendingBackblast::from_def(v.id, &bones, bb_def, 1.0)
+                    && let Some(pending_bb) = step_aux.pending_backblasts.as_deref_mut()
+                {
+                    pending_bb.0.push(bb);
+                }
+            }
+
+            let active_guidance = if spawn_shell.guidance.is_some() {
+                let (target_world, expected_tof) = if let Some((ref shot, _)) = indirect_shot {
+                    (shot.target_world, shot.expected_flight_time_s)
+                } else {
+                    let aim = gunner_snap
+                        .as_ref()
+                        .map_or_else(|| v.chassis.pos + fire_dir * 400.0, |s| s.aim_world);
+                    (aim, 8.0)
+                };
+                build_active_guidance(&spawn_shell, target_world, expected_tof, shot_seed)
+            } else {
+                None
+            };
+
+            let mut spawn_req = PendingProjectileSpawn::from_shell(
+                v.id,
                 shooter_player,
-                shell: spawn_shell,
-                origin: spawn_origin,
-                dir: fire_dir,
-                seed: shot_seed,
-            });
+                spawn_shell,
+                spawn_origin,
+                fire_dir,
+                shot_seed,
+            );
+            spawn_req.owner_team_id = v.team_id;
+            spawn_req.guidance = active_guidance;
+            projectiles.write(spawn_req);
+
+            if w.role.is_primary() && indirect_shot.is_some() {
+                let mut emit_salvo_away = false;
+                let mut completed_mrsi = false;
+                let mut clear_order = false;
+                if let Some(order) = v.active_indirect_order.as_mut() {
+                    if !order.first_shot_fired {
+                        order.first_shot_fired = true;
+                        order.elapsed_s = 0.0;
+                        emit_salvo_away = order.is_mrsi || order.is_salvo;
+                    }
+                    order.next_shot_index += 1;
+                    if let Some(next_s) = order.current_shot() {
+                        order.next_shot_delay_s = next_s.delay_from_start_s;
+                    } else {
+                        completed_mrsi = order.is_mrsi;
+                        clear_order = true;
+                    }
+                }
+                if emit_salvo_away {
+                    send_crew_voice(
+                        &mut packets,
+                        &crew_sessions,
+                        v.id,
+                        v.chassis.pos,
+                        CrewVoiceKind::SalvoAway,
+                    );
+                }
+                if completed_mrsi {
+                    v.mrsi_cooldown_s = MRSI_COOLDOWN_S;
+                }
+                if clear_order {
+                    v.active_indirect_order = None;
+                }
+            }
         }
 
         // Burning knocked-out wrecks periodically pop/cook-off with spark fountains every 2.5..5.0 s.
@@ -3661,7 +4910,7 @@ pub fn step_vehicles(
             let query = McrsWorldVoxelQuery {
                 view: &view,
                 blocks,
-                tick_broken: Some(&tick_broken.0),
+                tick_broken: Some(&step_aux.tick_broken.0),
             };
             step_detached_turret_with_obstacles(&mut detached, &query, &hull_obstacles, dt);
             v.detached_turret = Some(detached);
@@ -3852,7 +5101,12 @@ pub fn step_vehicles(
                             p_cur.y,
                             p_cur.z + f64::from(sweep_dir.z) * push_out,
                         );
-                        if is_two_block_dismount_clear(&view, blocks, &tick_broken.0, pushed) {
+                        if is_two_block_dismount_clear(
+                            &view,
+                            blocks,
+                            &step_aux.tick_broken.0,
+                            pushed,
+                        ) {
                             tf.set_if_neq(
                                 tf.with_translation(DVec3::new(pushed.x, pushed.y, pushed.z)),
                             );
@@ -4003,7 +5257,8 @@ pub fn step_vehicles(
                 if carry_dx.hypot(carry_dz) > 1e-4 {
                     let carried =
                         glam::DVec3::new(target_x + carry_dx, target_y, target_z + carry_dz);
-                    if is_two_block_dismount_clear(&view, blocks, &tick_broken.0, carried) {
+                    if is_two_block_dismount_clear(&view, blocks, &step_aux.tick_broken.0, carried)
+                    {
                         target_x = carried.x;
                         target_z = carried.z;
                     }
@@ -4114,6 +5369,54 @@ fn step_smoke_clouds(mut clouds: ResMut<SmokeClouds>) {
         cloud.remaining_s -= dt;
     }
     clouds.0.retain(|c| c.remaining_s > 0.0);
+}
+
+fn step_tactical_intel(
+    mut intel: Option<ResMut<TacticalIntelState>>,
+    catalog: Res<VehicleCatalog>,
+    vehicles: Query<&Vehicle>,
+    ragdoll_npcs: Query<&RagdollNpc>,
+    players: Query<(&Owner, Option<&VehicleOccupant>), With<Player>>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    let Some(intel) = intel.as_deref_mut() else {
+        return;
+    };
+    if !intel.tick(FIXED_TICK_DT_S) {
+        return;
+    }
+    let mut friendly_sessions = Vec::new();
+    let mut enemy_sessions = Vec::new();
+    let mut neutral_sessions = Vec::new();
+    for (owner, occ_opt) in &players {
+        let team = occ_opt
+            .and_then(|o| vehicles.get(o.vehicle_entity).ok())
+            .map_or(TEAM_FRIENDLY, |v| v.team_id);
+        match team {
+            TEAM_FRIENDLY => friendly_sessions.push(owner.0),
+            TEAM_ENEMY => enemy_sessions.push(owner.0),
+            _ => neutral_sessions.push(owner.0),
+        }
+    }
+    if friendly_sessions.is_empty() && enemy_sessions.is_empty() && neutral_sessions.is_empty() {
+        return;
+    }
+    let live_units = collect_spot_candidates(&catalog, vehicles.iter(), ragdoll_npcs.iter());
+    for (team, sessions) in [
+        (TEAM_FRIENDLY, friendly_sessions),
+        (TEAM_ENEMY, enemy_sessions),
+        (TEAM_NEUTRAL, neutral_sessions),
+    ] {
+        if sessions.is_empty() {
+            continue;
+        }
+        let snapshot = intel.build_tactical_snapshot(team, &live_units);
+        broadcast_sector0(
+            &mut packets,
+            sessions,
+            &ServerMessage::TacticalMapSnapshot(snapshot),
+        );
+    }
 }
 
 fn send_crew_voice(

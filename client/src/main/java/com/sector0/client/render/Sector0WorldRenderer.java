@@ -15,6 +15,9 @@ import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.GeoModel.GeoBone;
+import com.sector0.client.model.OrdnanceAssetRegistry;
+import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceAssets;
+import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceMeta;
 import com.sector0.client.model.TrackSplineSolver;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
 import com.sector0.client.model.VehicleAssetRegistry;
@@ -44,6 +47,7 @@ import com.sector0.client.state.VehicleClientEntity.TimedHitDecal;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -64,6 +68,7 @@ import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.Identifier;
 import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.phys.Vec3;
@@ -78,6 +83,9 @@ import org.joml.Vector3f;
  * {@link LevelRenderEvents#COLLECT_SUBMITS}.
  */
 public final class Sector0WorldRenderer {
+	public static final float MAX_PROJECTILE_RENDER_DIST_M = 1400.0f;
+	private static final double MAX_PROJECTILE_RENDER_DIST_SQ =
+		(double) MAX_PROJECTILE_RENDER_DIST_M * (double) MAX_PROJECTILE_RENDER_DIST_M;
 	private static final float MIN_TRACER_TRAVELED_M = 0.12f;
 	private static final int CHARRED_WRECK_TINT = 0xFF625B54;
 	private static final int FLIR_WRECK_TINT = 0xFF787878;
@@ -222,6 +230,9 @@ public final class Sector0WorldRenderer {
 		float[] rightOffsets = lerpFloatArray(prev.rightWheelOffsets(), curr.rightWheelOffsets(), alpha);
 		float leftTrackDist = InterpolationMath.lerp(prev.leftTrackDistance(), curr.leftTrackDistance(), alpha);
 		float rightTrackDist = InterpolationMath.lerp(prev.rightTrackDistance(), curr.rightTrackDistance(), alpha);
+		float deployProgress = InterpolationMath.lerp(prev.deployProgress(), curr.deployProgress(), alpha);
+		float steerAngleRad = InterpolationMath.lerp(prev.steerAngleRad(), curr.steerAngleRad(), alpha);
+		float podReloadProgress = InterpolationMath.lerp(prev.podReloadProgress(), curr.podReloadProgress(), alpha);
 		float barrelRecoilU = entity.barrelRecoilOffsetU(frameTimeNs);
 		float rcwsRecoilU = entity.rcwsRecoilOffsetU(frameTimeNs);
 
@@ -230,7 +241,9 @@ public final class Sector0WorldRenderer {
 			leftOffsets, rightOffsets, leftTrackDist, rightTrackDist,
 			entity.isTurretDetached(), barrelRecoilU, rcwsRecoilU
 		);
-		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(va.geo(), va.spec(), rigPose);
+		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(
+			va.geo(), va.spec(), rigPose, deployProgress, steerAngleRad, podReloadProgress
+		);
 		return new InterpolatedVehiclePose(
 			vx, vy, vz, chassisRot, leftOffsets, rightOffsets, leftTrackDist, rightTrackDist, hullBones
 		);
@@ -289,7 +302,7 @@ public final class Sector0WorldRenderer {
 			0.58f, 0.72f, 0.90f,
 			firstPersonOnFoot
 		);
-		submitVfxDynamicLights(cam);
+		submitVfxDynamicLights(worldState, assets, cam, partialTick, flirActive, nvgActive);
 
 		PoseStack poseStack = ctx.poseStack();
 		SubmitNodeCollector collector = ctx.submitNodeCollector();
@@ -461,12 +474,9 @@ public final class Sector0WorldRenderer {
 		}
 
 		if (!projectiles.isEmpty()) {
-			translucentOrder.submitCustomGeometry(poseStack, additiveNoDepthQuads(), (pose, vc) -> {
-				Matrix4f mat = pose.pose();
-				for (ActiveProjectile p : projectiles) {
-					emitTracer(mat, vc, p, worldState, assets, partialTick, cam);
-				}
-			});
+			submitProjectiles(
+				poseStack, collector, translucentOrder, projectiles, worldState, assets, partialTick, cam, flirActive, level
+			);
 		}
 	}
 
@@ -1778,7 +1788,7 @@ public final class Sector0WorldRenderer {
 		);
 	}
 
-	private static void emitQuads(
+	public static void emitQuads(
 		VertexConsumer vc,
 		List<BakedQuad> quads,
 		Matrix4f worldMat,
@@ -1936,38 +1946,366 @@ public final class Sector0WorldRenderer {
 		return new TracerSegment(tailX, tailY, tailZ, tipX, tipY, tipZ, effectiveLen, coreHw, haloHw);
 	}
 
-	private static void emitTracer(
-		Matrix4f mat,
-		VertexConsumer vc,
-		ActiveProjectile p,
+	/**
+	 * Builds a rotation aligning local {@code -Z} nose along {@code (dirX, dirY, dirZ)} with axial spin {@code spinRad}.
+	 */
+	public static Quaternionf computeProjectileOrientation(float dirX, float dirY, float dirZ, float spinRad) {
+		Vector3f dir = new Vector3f(dirX, dirY, dirZ);
+		float lenSq = dir.lengthSquared();
+		if (!Float.isFinite(lenSq) || lenSq < 1e-8f) {
+			dir.set(0.0f, 0.0f, -1.0f);
+		} else {
+			dir.div((float) Math.sqrt(lenSq));
+		}
+		Quaternionf q = new Quaternionf().rotationTo(0.0f, 0.0f, -1.0f, dir.x, dir.y, dir.z);
+		if (Float.isFinite(spinRad) && spinRad != 0.0f) {
+			q.rotateZ(spinRad);
+		}
+		return q.normalize();
+	}
+
+	private record PreparedProjectile(
+		ActiveProjectile proj,
+		double wx,
+		double wy,
+		double wz,
+		float camRelX,
+		float camRelY,
+		float camRelZ,
+		float dirX,
+		float dirY,
+		float dirZ,
+		float ageS,
+		ShellKind shellKind,
+		OrdnanceAssets ord,
+		OrdnanceMeta meta,
+		float renderScale,
+		boolean motorBurning,
+		boolean hasPlume
+	) {
+	}
+
+	private static void submitProjectiles(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		OrderedSubmitNodeCollector translucentOrder,
+		List<ActiveProjectile> projectiles,
 		ClientWorldState worldState,
 		VehicleAssetRegistry assets,
 		float partialTick,
+		Vec3 cam,
+		boolean flirActive,
+		ClientLevel level
+	) {
+		OrdnanceAssetRegistry ordRegistry = OrdnanceAssetRegistry.shared();
+		List<PreparedProjectile> prepared = new ArrayList<>(projectiles.size());
+		Map<OrdnanceAssets, List<PreparedProjectile>> byModel = null;
+
+		for (ActiveProjectile p : projectiles) {
+			double wx = InterpolationMath.lerp(p.prevX(), p.x(), partialTick);
+			double wy = InterpolationMath.lerp(p.prevY(), p.y(), partialTick);
+			double wz = InterpolationMath.lerp(p.prevZ(), p.z(), partialTick);
+			double rx = wx - cam.x;
+			double ry = wy - cam.y;
+			double rz = wz - cam.z;
+			if (!Double.isFinite(rx) || !Double.isFinite(ry) || !Double.isFinite(rz)
+				|| rx * rx + ry * ry + rz * rz > MAX_PROJECTILE_RENDER_DIST_SQ) {
+				continue;
+			}
+			float[] vel = p.velocity();
+			float speedSq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+			if (!Float.isFinite(speedSq) || speedSq < 1e-4f) {
+				continue;
+			}
+			float invSpd = 1.0f / (float) Math.sqrt(speedSq);
+			float dirX = vel[0] * invSpd;
+			float dirY = vel[1] * invSpd;
+			float dirZ = vel[2] * invSpd;
+
+			float ageS = Math.max(0.0f, p.ageSeconds() - (1.0f - partialTick) * 0.05f);
+			ShellKind shellKind = resolveProjectileShellKind(p, worldState, assets);
+			String modelId = OrdnanceAssetRegistry.resolveProjectileModelId(
+				p.projectileModelId(), shellKind, p.caliberMm()
+			);
+			float renderScale = OrdnanceAssetRegistry.resolveProjectileRenderScale(
+				p.projectileModelId(), p.renderScale(), shellKind, p.caliberMm()
+			);
+			OrdnanceAssets ord = modelId != null ? ordRegistry.get(modelId).orElse(null) : null;
+			OrdnanceMeta meta = ord != null ? ord.meta() : OrdnanceAssetRegistry.calibrationOrDefault(modelId);
+			boolean motorBurning = p.motorBurnS() > 0.0f && ageS <= p.motorBurnS();
+			boolean hasPlume = motorBurning && meta.plumeLenM() > 0.0f && meta.plumeRadiusM() > 0.0f;
+
+			PreparedProjectile pp = new PreparedProjectile(
+				p, wx, wy, wz, (float) rx, (float) ry, (float) rz,
+				dirX, dirY, dirZ, ageS, shellKind, ord, meta, renderScale, motorBurning, hasPlume
+			);
+			prepared.add(pp);
+			if (ord != null) {
+				if (byModel == null) {
+					byModel = new LinkedHashMap<>();
+				}
+				byModel.computeIfAbsent(ord, k -> new ArrayList<>()).add(pp);
+			}
+		}
+
+		if (prepared.isEmpty()) {
+			return;
+		}
+
+		if (byModel != null) {
+			if (flirActive) {
+				Sector0ClientMod.decalAtlas().ensureUploaded();
+			}
+			for (Map.Entry<OrdnanceAssets, List<PreparedProjectile>> entry : byModel.entrySet()) {
+				OrdnanceAssets ord = entry.getKey();
+				List<PreparedProjectile> group = entry.getValue();
+				Identifier textureId = flirActive
+					? Sector0ClientMod.decalAtlas().solidWhiteTextureId()
+					: ord.textureId();
+				collector.submitCustomGeometry(
+					poseStack,
+					RenderTypes.entityCutoutCull(textureId),
+					(pose, vc) -> {
+						Matrix4f basePose = pose.pose();
+						Matrix3f baseNormal = pose.normal();
+						Matrix4f worldMat = new Matrix4f();
+						Matrix3f normMat = new Matrix3f();
+						Vector3f pos = new Vector3f();
+						Vector3f norm = new Vector3f();
+						float spinRate = ord.meta().spinRadPerSec();
+						for (PreparedProjectile pp : group) {
+							Quaternionf rot = computeProjectileOrientation(
+								pp.dirX(), pp.dirY(), pp.dirZ(), spinRate * pp.ageS()
+							);
+							worldMat.set(basePose)
+								.translate(pp.camRelX(), pp.camRelY(), pp.camRelZ())
+								.rotate(rot)
+								.scale(pp.renderScale());
+							normMat.set(baseNormal).rotate(rot);
+							int light;
+							int tint;
+							if (flirActive) {
+								light = LightCoordsUtil.FULL_BRIGHT;
+								tint = pp.motorBurning() ? 0xFFFFFFFF : 0xFFF0F0F0;
+							} else if (pp.motorBurning()) {
+								light = LightCoordsUtil.FULL_BRIGHT;
+								tint = 0xFFFFFFFF;
+							} else {
+								light = sampleWorldLight(level, pp.wx(), pp.wy(), pp.wz());
+								tint = 0xFFFFFFFF;
+							}
+							emitQuads(vc, ord.flatQuadsMeters(), worldMat, normMat, light, tint, pos, norm);
+						}
+					}
+				);
+			}
+		}
+
+		double frameTimeSec = (frameTimeNs() % 3_600_000_000_000L) * 1e-9;
+		translucentOrder.submitCustomGeometry(poseStack, additiveNoDepthQuads(), (pose, vc) -> {
+			Matrix4f mat = pose.pose();
+			for (PreparedProjectile pp : prepared) {
+				if (pp.hasPlume()) {
+					emitRocketPlume(mat, vc, pp, frameTimeSec);
+				}
+				emitPreparedTracer(mat, vc, pp, cam);
+			}
+		});
+	}
+
+	private static void emitPreparedTracer(
+		Matrix4f mat,
+		VertexConsumer vc,
+		PreparedProjectile pp,
 		Vec3 cam
 	) {
+		ActiveProjectile p = pp.proj();
 		float[] vel = p.velocity();
-		double tipWx = InterpolationMath.lerp(p.prevX(), p.x(), partialTick);
-		double tipWy = InterpolationMath.lerp(p.prevY(), p.y(), partialTick);
-		double tipWz = InterpolationMath.lerp(p.prevZ(), p.z(), partialTick);
-
+		// Anchor tracer behind the rear base of 3D ordnance so the 3D projectile silhouette stays crisp.
+		double anchorX = pp.wx();
+		double anchorY = pp.wy();
+		double anchorZ = pp.wz();
+		if (pp.ord() != null && pp.meta().nozzleBackOffsetM() > 0.0f) {
+			float back = pp.meta().nozzleBackOffsetM() * pp.renderScale();
+			anchorX -= pp.dirX() * back;
+			anchorY -= pp.dirY() * back;
+			anchorZ -= pp.dirZ() * back;
+		}
 		TracerSegment seg = computeTracerSegment(
 			p.originX(), p.originY(), p.originZ(),
-			tipWx, tipWy, tipWz,
+			anchorX, anchorY, anchorZ,
 			vel[0], vel[1], vel[2],
 			p.caliberMm()
 		);
 		if (seg == null) {
 			return;
 		}
-		ShellKind shellKind = resolveProjectileShellKind(p, worldState, assets);
-
-		emitDualLayerTracer(
+		if (pp.ord() == null) {
+			emitDualLayerTracer(
+				mat, vc,
+				(float) (seg.tailX() - cam.x), (float) (seg.tailY() - cam.y), (float) (seg.tailZ() - cam.z),
+				(float) (seg.tipX() - cam.x), (float) (seg.tipY() - cam.y), (float) (seg.tipZ() - cam.z),
+				seg.coreHalfWidthM(), seg.haloHalfWidthM(),
+				p.caliberMm(), p.shellId(), pp.shellKind(), 1.0f
+			);
+			return;
+		}
+		float alphaScale = pp.hasPlume() ? 0.22f : 0.72f;
+		emitModeledTracerTail(
 			mat, vc,
 			(float) (seg.tailX() - cam.x), (float) (seg.tailY() - cam.y), (float) (seg.tailZ() - cam.z),
 			(float) (seg.tipX() - cam.x), (float) (seg.tipY() - cam.y), (float) (seg.tipZ() - cam.z),
-			seg.coreHalfWidthM(), seg.haloHalfWidthM(),
-			p.caliberMm(), p.shellId(), shellKind, 1.0f
+			seg.coreHalfWidthM() * 0.62f, seg.haloHalfWidthM() * 0.58f,
+			p.caliberMm(), pp.shellKind(), alphaScale, !pp.hasPlume()
 		);
+	}
+
+	private static void emitModeledTracerTail(
+		Matrix4f mat,
+		VertexConsumer vc,
+		float tailX, float tailY, float tailZ,
+		float tipX, float tipY, float tipZ,
+		float coreHw,
+		float haloHw,
+		float caliberMm,
+		ShellKind shellKind,
+		float alphaScale,
+		boolean includeBaseEmber
+	) {
+		float clampedAlpha = Math.clamp(alphaScale, 0.0f, 1.0f);
+		if (clampedAlpha <= 0.01f) {
+			return;
+		}
+		Vector3f dir = new Vector3f(tipX - tailX, tipY - tailY, tipZ - tailZ);
+		if (dir.lengthSquared() < 1e-6f) {
+			return;
+		}
+		dir.normalize();
+		Vector3f refUp = Math.abs(dir.y) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
+		Vector3f up = right.cross(dir, new Vector3f()).normalize();
+
+		TracerPalette pal = resolveTracerPalette(shellKind, caliberMm);
+		int coreTip = scaleAlpha(pal.coreTip(), clampedAlpha);
+		int coreTail = scaleAlpha(pal.coreTail(), clampedAlpha);
+		int haloTip = scaleAlpha(pal.haloTip(), clampedAlpha);
+		int haloTail = pal.haloTail();
+
+		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, haloHw, haloHw * 0.36f, haloTip, haloTail);
+		emitTaperedTube(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, right, up, coreHw, coreHw * 0.30f, coreTip, coreTail);
+		if (includeBaseEmber) {
+			float flareR = haloHw * 0.95f;
+			float flareL = haloHw * 1.45f;
+			int flareCenter = scaleAlpha(0xFFFFFFFF, clampedAlpha * 0.90f);
+			int flareEdge = scaleAlpha(haloTip & 0x00FFFFFF, clampedAlpha * 0.10f);
+			emitFlareDiamond(mat, vc, tipX, tipY, tipZ, dir, right, flareL, flareR, flareCenter, flareEdge);
+			emitFlareDiamond(mat, vc, tipX, tipY, tipZ, dir, up, flareL, flareR, flareCenter, flareEdge);
+		}
+	}
+
+	private static void emitRocketPlume(
+		Matrix4f mat,
+		VertexConsumer vc,
+		PreparedProjectile pp,
+		double frameTimeSec
+	) {
+		float burnFade = Math.clamp((pp.proj().motorBurnS() - pp.ageS()) / 0.15f, 0.0f, 1.0f);
+		if (burnFade <= 0.01f) {
+			return;
+		}
+		float flicker = 0.88f + 0.12f * (float) Math.sin(frameTimeSec * 55.0 + pp.proj().projectileId() * 1.9);
+		float plumeLen = pp.meta().plumeLenM() * pp.renderScale() * (0.35f + 0.65f * burnFade) * flicker;
+		float plumeRad = pp.meta().plumeRadiusM() * pp.renderScale() * (0.45f + 0.55f * burnFade);
+		if (plumeLen < 0.05f || plumeRad < 0.02f) {
+			return;
+		}
+		float backX = -pp.dirX();
+		float backY = -pp.dirY();
+		float backZ = -pp.dirZ();
+		float nozzleBack = pp.meta().nozzleBackOffsetM() * pp.renderScale();
+		float nx = pp.camRelX() + backX * nozzleBack;
+		float ny = pp.camRelY() + backY * nozzleBack;
+		float nz = pp.camRelZ() + backZ * nozzleBack;
+
+		Vector3f back = new Vector3f(backX, backY, backZ);
+		Vector3f refUp = Math.abs(backY) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f right = back.cross(refUp, new Vector3f()).normalize();
+		Vector3f up = right.cross(back, new Vector3f()).normalize();
+
+		float mx = nx + backX * (plumeLen * 0.36f);
+		float my = ny + backY * (plumeLen * 0.36f);
+		float mz = nz + backZ * (plumeLen * 0.36f);
+		float tx = nx + backX * plumeLen;
+		float ty = ny + backY * plumeLen;
+		float tz = nz + backZ * plumeLen;
+
+		int nozzleCol = scaleAlpha(0xF8FFF6CC, burnFade);
+		int midCol = scaleAlpha(0xE0FF6E14, burnFade);
+		int tailCol = 0x00C82008;
+		float rollOffset = (pp.proj().projectileId() * 0.67f) + pp.ageS() * 9.0f;
+
+		// 4 crossed pixel-sharp additive flame fins so the rocket exhaust reads crisply from every angle.
+		for (int i = 0; i < 4; i++) {
+			double ang = (Math.PI * i) / 4.0 + rollOffset;
+			float c = (float) Math.cos(ang);
+			float s = (float) Math.sin(ang);
+			float ax = (right.x * c + up.x * s) * plumeRad;
+			float ay = (right.y * c + up.y * s) * plumeRad;
+			float az = (right.z * c + up.z * s) * plumeRad;
+
+			emitAdditiveDoubleSidedQuad(
+				mat, vc,
+				nx - ax * 0.42f, ny - ay * 0.42f, nz - az * 0.42f, nozzleCol,
+				nx + ax * 0.42f, ny + ay * 0.42f, nz + az * 0.42f, nozzleCol,
+				mx + ax, my + ay, mz + az, midCol,
+				mx - ax, my - ay, mz - az, midCol
+			);
+			emitAdditiveDoubleSidedQuad(
+				mat, vc,
+				mx - ax, my - ay, mz - az, midCol,
+				mx + ax, my + ay, mz + az, midCol,
+				tx + ax * 0.06f, ty + ay * 0.06f, tz + az * 0.06f, tailCol,
+				tx - ax * 0.06f, ty - ay * 0.06f, tz - az * 0.06f, tailCol
+			);
+		}
+
+		// Inner white-yellow incandescent core + nozzle throat flare diamond.
+		float coreLen = plumeLen * 0.54f;
+		float coreRad = plumeRad * 0.46f;
+		float cx = nx + backX * coreLen;
+		float cy = ny + backY * coreLen;
+		float cz = nz + backZ * coreLen;
+		emitTaperedTube(
+			mat, vc,
+			cx, cy, cz, nx, ny, nz,
+			right, up,
+			coreRad * 0.85f, coreRad * 0.14f,
+			scaleAlpha(0xFFFFFFFF, burnFade),
+			scaleAlpha(0x00FF7A18, 0.0f)
+		);
+		int throatCenter = scaleAlpha(0xFFFFFFFF, burnFade);
+		int throatEdge = scaleAlpha(0xFFFF8418, burnFade * 0.18f);
+		emitFlareDiamond(mat, vc, nx, ny, nz, back, right, plumeRad * 2.2f, plumeRad * 1.35f, throatCenter, throatEdge);
+		emitFlareDiamond(mat, vc, nx, ny, nz, back, up, plumeRad * 2.2f, plumeRad * 1.35f, throatCenter, throatEdge);
+	}
+
+	private static void emitAdditiveDoubleSidedQuad(
+		Matrix4f mat,
+		VertexConsumer vc,
+		float x0, float y0, float z0, int c0,
+		float x1, float y1, float z1, int c1,
+		float x2, float y2, float z2, int c2,
+		float x3, float y3, float z3, int c3
+	) {
+		vc.addVertex(mat, x0, y0, z0).setColor(c0);
+		vc.addVertex(mat, x1, y1, z1).setColor(c1);
+		vc.addVertex(mat, x2, y2, z2).setColor(c2);
+		vc.addVertex(mat, x3, y3, z3).setColor(c3);
+
+		vc.addVertex(mat, x3, y3, z3).setColor(c3);
+		vc.addVertex(mat, x2, y2, z2).setColor(c2);
+		vc.addVertex(mat, x1, y1, z1).setColor(c1);
+		vc.addVertex(mat, x0, y0, z0).setColor(c0);
 	}
 
 	private static ShellKind resolveProjectileShellKind(
@@ -1986,6 +2324,12 @@ public final class Sector0WorldRenderer {
 			} catch (RuntimeException ignored) {
 			}
 		}
+		if (p.motorBurnS() > 0.0f) {
+			return p.guidanceMode() != 0 ? ShellKind.GUIDED_ROCKET : ShellKind.ROCKET;
+		}
+		if (p.guidanceMode() != 0) {
+			return ShellKind.GUIDED_ARTILLERY;
+		}
 		return inferShellKindFallback(p.shellId(), p.caliberMm());
 	}
 
@@ -1994,6 +2338,18 @@ public final class Sector0WorldRenderer {
 			return ShellKind.BULLET;
 		}
 		String lower = shellId == null ? "" : shellId.toLowerCase(Locale.ROOT);
+		if (lower.contains("gmlrs") || lower.contains("m31")) {
+			return ShellKind.GUIDED_ROCKET;
+		}
+		if (lower.contains("rocket") || lower.contains("9m22") || lower.contains("grad")) {
+			return ShellKind.ROCKET;
+		}
+		if (lower.contains("excalibur") || lower.contains("krasnopol") || lower.contains("3of39")) {
+			return ShellKind.GUIDED_ARTILLERY;
+		}
+		if (lower.contains("smoke") || lower.contains("dm105") || lower.contains("3d4")) {
+			return ShellKind.SMOKE_SHELL;
+		}
 		if (lower.contains("heat") || lower.contains("bk") || lower.contains("m830")) {
 			return ShellKind.HEAT;
 		}
@@ -2241,47 +2597,93 @@ public final class Sector0WorldRenderer {
 		return created;
 	}
 
-	private static void submitVfxDynamicLights(Vec3 cam) {
-		var pool = Sector0ClientMod.muzzleBlastPool();
-		if (pool == null || !Sector0ShaderBridge.hasActiveDynamicHeadlights()) {
+	private static void submitVfxDynamicLights(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		Vec3 cam,
+		float partialTick,
+		boolean flirActive,
+		boolean nvgActive
+	) {
+		if (flirActive || nvgActive || !Sector0ShaderBridge.hasActiveDynamicHeadlights()) {
 			return;
 		}
-		for (var flash : pool.muzzleFlashes()) {
-			float fade = Math.clamp(1.0f - flash.ageS() / Math.max(flash.lifetimeS(), 0.02f), 0.0f, 1.0f);
-			float range = flash.mainCannon() ? 28.0f : 8.5f;
-			float intensity = (flash.mainCannon() ? 3.2f : 1.05f) * fade * fade;
-			Sector0ShaderBridge.addPointLight(
-				flash.x() + flash.dirX() * (flash.mainCannon() ? 1.2 : 0.35),
-				flash.y() + flash.dirY() * (flash.mainCannon() ? 1.2 : 0.35),
-				flash.z() + flash.dirZ() * (flash.mainCannon() ? 1.2 : 0.35),
-				cam.x, cam.y, cam.z,
-				range, 1.0f, 0.62f, 0.22f, intensity
-			);
+		var pool = Sector0ClientMod.muzzleBlastPool();
+		if (pool != null) {
+			for (var flash : pool.muzzleFlashes()) {
+				float fade = Math.clamp(1.0f - flash.ageS() / Math.max(flash.lifetimeS(), 0.02f), 0.0f, 1.0f);
+				float range = flash.mainCannon() ? 28.0f : 8.5f;
+				float intensity = (flash.mainCannon() ? 3.2f : 1.05f) * fade * fade;
+				Sector0ShaderBridge.addPointLight(
+					flash.x() + flash.dirX() * (flash.mainCannon() ? 1.2 : 0.35),
+					flash.y() + flash.dirY() * (flash.mainCannon() ? 1.2 : 0.35),
+					flash.z() + flash.dirZ() * (flash.mainCannon() ? 1.2 : 0.35),
+					cam.x, cam.y, cam.z,
+					range, 1.0f, 0.62f, 0.22f, intensity
+				);
+			}
+			for (var jet : pool.blowoutJets()) {
+				Sector0ShaderBridge.addPointLight(
+					jet.x(), jet.y() + 1.4, jet.z(),
+					cam.x, cam.y, cam.z,
+					22.0f, 1.0f, 0.52f, 0.16f, 2.2f
+				);
+			}
+			int fireLights = 0;
+			for (var bb : pool.customBillboards()) {
+				if (!bb.additive() || fireLights >= 8) {
+					continue;
+				}
+				float t = Math.clamp(bb.ageS() / Math.max(bb.lifetimeS(), 0.05f), 0.0f, 1.0f);
+				float fade = (1.0f - t) * (1.0f - t);
+				if (fade <= 0.08f || bb.startRadiusM() < 0.35f) {
+					continue;
+				}
+				Sector0ShaderBridge.addPointLight(
+					bb.x(), bb.y(), bb.z(),
+					cam.x, cam.y, cam.z,
+					Math.clamp(bb.endRadiusM() * 4.5f, 8.0f, 48.0f),
+					1.0f, 0.56f, 0.18f, 1.9f * fade
+				);
+				fireLights++;
+			}
 		}
-		for (var jet : pool.blowoutJets()) {
-			Sector0ShaderBridge.addPointLight(
-				jet.x(), jet.y() + 1.4, jet.z(),
-				cam.x, cam.y, cam.z,
-				22.0f, 1.0f, 0.52f, 0.16f, 2.2f
-			);
-		}
-		int fireLights = 0;
-		for (var bb : pool.customBillboards()) {
-			if (!bb.additive() || fireLights >= 4) {
+
+		// Moving fiery point light trailing every rocket while its solid motor is burning.
+		for (ActiveProjectile p : worldState.projectiles()) {
+			float ageS = Math.max(0.0f, p.ageSeconds() - (1.0f - partialTick) * 0.05f);
+			if (p.motorBurnS() <= 0.0f || ageS > p.motorBurnS()) {
 				continue;
 			}
-			float t = Math.clamp(bb.ageS() / Math.max(bb.lifetimeS(), 0.05f), 0.0f, 1.0f);
-			float fade = (1.0f - t) * (1.0f - t);
-			if (fade <= 0.08f || bb.startRadiusM() < 0.35f) {
+			ShellKind kind = resolveProjectileShellKind(p, worldState, assets);
+			String modelId = OrdnanceAssetRegistry.resolveProjectileModelId(
+				p.projectileModelId(), kind, p.caliberMm()
+			);
+			OrdnanceMeta meta = OrdnanceAssetRegistry.calibrationOrDefault(modelId);
+			if (meta.plumeLenM() <= 0.0f) {
 				continue;
 			}
-			Sector0ShaderBridge.addPointLight(
-				bb.x(), bb.y(), bb.z(),
-				cam.x, cam.y, cam.z,
-				Math.clamp(bb.endRadiusM() * 4.5f, 8.0f, 26.0f),
-				1.0f, 0.56f, 0.18f, 1.9f * fade
+			float[] vel = p.velocity();
+			float speedSq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+			if (!Float.isFinite(speedSq) || speedSq < 1e-4f) {
+				continue;
+			}
+			float invSpd = 1.0f / (float) Math.sqrt(speedSq);
+			float scale = OrdnanceAssetRegistry.resolveProjectileRenderScale(
+				p.projectileModelId(), p.renderScale(), kind, p.caliberMm()
 			);
-			fireLights++;
+			float nozzleBack = meta.nozzleBackOffsetM() * scale;
+			double nozX = InterpolationMath.lerp(p.prevX(), p.x(), partialTick) - vel[0] * invSpd * nozzleBack;
+			double nozY = InterpolationMath.lerp(p.prevY(), p.y(), partialTick) - vel[1] * invSpd * nozzleBack;
+			double nozZ = InterpolationMath.lerp(p.prevZ(), p.z(), partialTick) - vel[2] * invSpd * nozzleBack;
+			float burnFade = Math.clamp((p.motorBurnS() - ageS) / 0.15f, 0.0f, 1.0f);
+			float flicker = 0.88f + 0.12f * (float) Math.sin(ageS * 55.0f + p.projectileId() * 1.7f);
+			float rangeM = p.caliberMm() >= 200.0f ? 44.0f : 28.0f;
+			float intensity = (p.caliberMm() >= 200.0f ? 4.6f : 3.2f) * flicker * burnFade;
+			Sector0ShaderBridge.addPointLight(
+				nozX, nozY, nozZ, cam.x, cam.y, cam.z,
+				rangeM, 1.0f, 0.58f, 0.16f, intensity
+			);
 		}
 	}
 

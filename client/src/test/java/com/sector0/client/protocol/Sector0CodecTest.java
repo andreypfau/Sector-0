@@ -68,6 +68,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import net.minecraft.network.RegistryFriendlyByteBuf;
@@ -1185,6 +1186,200 @@ class Sector0CodecTest {
 			assertEquals(0, buf.readableBytes());
 		} finally {
 			buf.release();
+		}
+	}
+
+	@Test
+	void matchesAllFifteenRustProtocolV2GoldenHexVectors() throws Exception {
+		HexFormat hex = HexFormat.of();
+
+		// 6 Client messages (0x06..0x0B)
+		record ClientVector(String name, ClientMessage msg, String expectedHex) {}
+		List<ClientVector> clientVectors = List.of(
+			new ClientVector(
+				"client_0x06_deploy_toggle",
+				new DeployToggle(7, true),
+				"0002060000000701"
+			),
+			new ClientVector(
+				"client_0x07_indirect_aim_request",
+				new IndirectAimRequest(
+					7, 4, 1, 0xFF, 3, 6, 45.0f,
+					new double[] {500.0, 64.0, -800.5},
+					Optional.of(new double[] {620.0, 64.0, -850.0}),
+					List.of(
+						new double[] {510.25, 65.0, -810.5},
+						new double[] {520.5, 66.0, -820.75}
+					)
+				),
+				"000207000000070401ff030642340000407f4000000000004050000000000000c0890400000000000140836000000000004050000000000000c08a90000000000002407fe400000000004050400000000000c08954000000000040804400000000004050800000000000c089a60000000000"
+			),
+			new ClientVector(
+				"client_0x08_indirect_fire_order",
+				new IndirectFireOrder(7, 0),
+				"0002080000000700"
+			),
+			new ClientVector(
+				"client_0x09_manual_quadrant_input",
+				new ManualQuadrantInput(7, 2, 1, 12, 0.125f, -0.0625f),
+				"0002090000000702010c3e000000bd800000"
+			),
+			new ClientVector(
+				"client_0x0A_spot_target_request",
+				new SpotTargetRequest(
+					new double[] {10.25, 68.5, -15.75},
+					new float[] {0.0f, -0.25f, -1.0f},
+					0x01
+				),
+				"00020a40248000000000004051200000000000c02f80000000000000000000be800000bf80000001"
+			),
+			new ClientVector(
+				"client_0x0B_map_tiles_request",
+				new MapTilesRequest(List.of(
+					new MapTileRequestEntry(-2, 3, 0),
+					new MapTileRequestEntry(0, -1, 42)
+				)),
+				"00020b02fffffffe000000030000000000000000ffffffff0000002a"
+			)
+		);
+
+		for (ClientVector v : clientVectors) {
+			byte[] encoded = Sector0Codec.encodeClient(v.msg());
+			assertEquals(v.expectedHex().length() / 2, encoded.length, v.name() + " byte length");
+			assertEquals(v.expectedHex(), hex.formatHex(encoded), v.name() + " encode parity");
+			assertEquals(v.msg(), Sector0Codec.decodeClient(hex.parseHex(v.expectedHex())), v.name() + " decode parity");
+		}
+
+		// 9 Server messages (0x01, 0x03, 0x04, 0x11..0x16)
+		record ServerVector(String name, ServerMessage msg, String expectedHex) {}
+		List<ServerVector> serverVectors = List.of(
+			new ServerVector(
+				"server_0x01_vehicle_spawn",
+				new VehicleSpawn(
+					7, "pzh_2000",
+					new double[] {10.5, 64.0, -20.25},
+					0.5f, -0.25f, 0.125f, 1.0f, 0.75f, -0.5f, 0.25f, 1
+				),
+				"000201000000070008707a685f3230303040250000000000004050000000000000c0344000000000003f000000be8000003e0000003f8000003f400000bf0000003e80000001"
+			),
+			new ServerVector(
+				"server_0x03_vehicle_state",
+				new VehicleState(
+					7, 1200,
+					new double[] {100.5, 64.0, -250.25},
+					new float[] {8.5f, 0.0f, -12.25f},
+					0.5f, -0.25f, 0.125f,
+					1.25f, 0.5f, -0.5f, 0.25f,
+					(byte) 3, 1800.0f,
+					new float[] {-0.25f, 0.0f},
+					new float[] {-0.125f, 0.125f},
+					12.5f, 13.0f, 0.0625f, 0.125f,
+					new float[] {0.25f},
+					Optional.of(1200.5f),
+					0.75f,
+					Optional.empty(),
+					Sector0Flags.FLAG_HEADLIGHTS | Sector0Flags.FLAG_ESS_ACTIVE,
+					1, 30, 10, 8, 2, 0x0F,
+					List.of(new ModuleStatusEntry("fcc", 1.0f, false)),
+					0,
+					new int[] {20, 10},
+					new int[] {100},
+					new int[] {500},
+					new float[] {0.5f},
+					0x0000_0005,
+					0.25f,
+					Optional.of(1200.0f),
+					0x0000_0000_0000_00A5L,
+					Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_MRSI_ACTIVE,
+					1.0f, -0.25f, 0.5f, 2, 3
+				),
+				"00020300000007000004b040592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003fa000003f000000bf0000003e8000000344e100000002be800000000000000002be0000003e00000041480000415000003d8000003e00000000013e80000001449610003f40000000040101001e000a08020f000100036663633f800000000000020014000a00010064000101f400013f000000000000053e800000014496000000000000000000a500123f800000be8000003f0000000203"
+			),
+			new ServerVector(
+				"server_0x04_projectile_spawn",
+				new ProjectileSpawn(
+					99, 7, "m31_227_gmlrs",
+					new double[] {10.5, 66.25, -23.0},
+					new float[] {0.0f, 24.0f, -18.5f},
+					227.0f, 0.0005f, 2.75f, 72.0f, 1,
+					"rocket_227_gmlrs", 1.0f
+				),
+				"0002040000006300000007000d6d33315f3232375f676d6c727340250000000000004050900000000000c0370000000000000000000041c00000c1940000436300003a03126f4030000042900000010010726f636b65745f3232375f676d6c72733f800000"
+			),
+			new ServerVector(
+				"server_0x11_indirect_solution",
+				new IndirectSolution(
+					7, true, 0, 1, 0.5f, 1.0f, 18.5f, 245.25f, 8.5f, 4.25f, 1.25f,
+					Optional.of(new double[] {200.5, 92.0, -350.0}),
+					List.of(
+						new MrsiRoundPlan(1, 1.0f, 0.0f, 18.5f),
+						new MrsiRoundPlan(2, 0.25f, 9.25f, 9.25f)
+					),
+					18.5f, 19.0f
+				),
+				"000211000000070100013f0000003f800000419400004375400041080000408800003fa000000140691000000000004057000000000000c075e0000000000002013f8000000000000041940000023e80000041140000411400004194000041980000"
+			),
+			new ServerVector(
+				"server_0x12_tactical_map_snapshot",
+				new TacticalMapSnapshot(
+					2400,
+					List.of(
+						new MapBlip(7, 1, 2, new double[] {10.5, 64.0, -20.25}, 0.5f, 0.0f),
+						new MapBlip(9, 2, 1, new double[] {450.0, 64.0, -780.5}, -1.5f, 7.5f)
+					),
+					List.of(
+						new LaserSpotBlip(101, new double[] {450.25, 65.5, -780.75}, 6.25f)
+					)
+				),
+				"000212000009600200000007010240250000000000004050000000000000c0344000000000003f00000000000000000000090201407c2000000000004050000000000000c088640000000000bfc0000040f000000100000065407c2400000000004050600000000000c08866000000000040c80000"
+			),
+			new ServerVector(
+				"server_0x13_projectile_update_batch",
+				new ProjectileUpdateBatch(List.of(
+					new ProjectileUpdateEntry(
+						99,
+						new double[] {150.5, 180.25, -420.75},
+						new float[] {25.0f, -40.5f, -95.25f},
+						2
+					)
+				)),
+				"00021301000000634062d000000000004066880000000000c07a4c000000000041c80000c2220000c2be800002"
+			),
+			new ServerVector(
+				"server_0x14_backblast_event",
+				new BackblastEvent(
+					7,
+					new double[] {10.0, 66.5, -16.25},
+					new float[] {0.0f, -0.25f, 1.0f},
+					18.0f, 28.0f, 1.0f
+				),
+				"0002140000000740240000000000004050a00000000000c03040000000000000000000be8000003f8000004190000041e000003f800000"
+			),
+			new ServerVector(
+				"server_0x15_spot_feedback",
+				new SpotFeedback(
+					true, 5.0f,
+					Optional.of(9),
+					Optional.of(new double[] {450.0, 65.5, -780.5})
+				),
+				"0002150140a00000010000000901407c2000000000004050600000000000c088640000000000"
+			),
+			new ServerVector(
+				"server_0x16_map_tile_chunk",
+				new MapTileChunk(
+					-2, 3, 5, 1, 64,
+					new byte[] {0x78, (byte) 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
+				),
+				"000216fffffffe000000030000000501400008789c030000000001"
+			)
+		);
+
+		assertEquals(15, clientVectors.size() + serverVectors.size());
+		for (ServerVector v : serverVectors) {
+			byte[] encoded = Sector0Codec.encodeServer(v.msg());
+			assertEquals(v.expectedHex().length() / 2, encoded.length, v.name() + " byte length");
+			assertEquals(v.expectedHex(), hex.formatHex(encoded), v.name() + " encode parity");
+			assertEquals(v.msg(), Sector0Codec.decodeServer(hex.parseHex(v.expectedHex())), v.name() + " decode parity");
 		}
 	}
 }

@@ -20,14 +20,14 @@ import org.joml.Vector3f;
  * free-oriented fading track treads, custom volumetric smoke/fire/dust billboards, and 3D tumbling dirt clods.
  */
 public final class MuzzleBlastPool {
-	public static final int MAX_MUZZLE_FLASHES = 64;
-	public static final int MAX_SHOCKWAVES = 32;
-	public static final int MAX_SPARKS = 256;
+	public static final int MAX_MUZZLE_FLASHES = 128;
+	public static final int MAX_SHOCKWAVES = 64;
+	public static final int MAX_SPARKS = 640;
 	public static final int MAX_INSTANT_TRACERS = 64;
 	public static final int MAX_TRACK_MARKS = 480;
 	public static final int MAX_BLOOD_DECALS = 320;
-	public static final int MAX_BILLBOARDS = 840;
-	public static final int MAX_DIRT_CLODS = 240;
+	public static final int MAX_BILLBOARDS = 1400;
+	public static final int MAX_DIRT_CLODS = 480;
 	public static final float CANNON_FLASH_LIFETIME_S = 0.13f;
 	public static final float MG_FLASH_LIFETIME_S = 0.08f;
 	public static final float SHOCKWAVE_LIFETIME_S = 0.48f;
@@ -668,6 +668,152 @@ public final class MuzzleBlastPool {
 				dir.x, dir.y, dir.z,
 				0.38f, 3.1f, 0.24f, 0xFFEED0
 			), MAX_SHOCKWAVES);
+		}
+	}
+
+	/**
+	 * Spawns a high-energy MLRS/launcher rear backblast cone: rear additive flame core,
+	 * pressure ring, dense dust/smoke cone billboards, glowing sparks, and blasted dirt clods.
+	 */
+	public void spawnBackblast(
+		double ox, double oy, double oz,
+		float dx, float dy, float dz,
+		float lengthM,
+		float halfAngleDeg,
+		float intensity
+	) {
+		if (!Double.isFinite(ox) || !Double.isFinite(oy) || !Double.isFinite(oz)) {
+			return;
+		}
+		Vector3f dir = new Vector3f(finiteOrZero(dx), finiteOrZero(dy), finiteOrZero(dz));
+		if (dir.lengthSquared() < 1e-6f) {
+			dir.set(0.0f, 0.0f, 1.0f);
+		} else {
+			dir.normalize();
+		}
+		float safeLen = Math.clamp(Float.isFinite(lengthM) ? lengthM : 12.0f, 2.0f, 32.0f);
+		float safeHalfDeg = Math.clamp(Float.isFinite(halfAngleDeg) ? halfAngleDeg : 25.0f, 8.0f, 65.0f);
+		float safeIntensity = Math.clamp(Float.isFinite(intensity) ? intensity : 1.0f, 0.25f, 2.5f);
+		float tanHalf = (float) Math.tan(Math.toRadians(safeHalfDeg));
+
+		Vector3f refUp = Math.abs(dir.y) > 0.92f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f tangentA = dir.cross(refUp, new Vector3f()).normalize();
+		Vector3f tangentB = dir.cross(tangentA, new Vector3f()).normalize();
+
+		// 1) Oriented rear flame core cone & blast pressure ring.
+		float flashLen = Math.clamp(safeLen * 0.42f, 2.8f, 7.5f);
+		float flashRad = Math.clamp(0.75f + safeLen * 0.045f, 0.90f, 1.85f);
+		pushBounded(muzzleFlashes, new MuzzleFlash(
+			ox, oy, oz, dir.x, dir.y, dir.z,
+			flashLen, flashRad, flashRad * 1.45f,
+			true, nextUnitFloat() * (float) (Math.PI * 2.0), 0.18f
+		), MAX_MUZZLE_FLASHES);
+
+		pushBounded(shockwaveRings, new ShockwaveRing(
+			ox + dir.x * 0.75, oy + dir.y * 0.75, oz + dir.z * 0.75,
+			dir.x, dir.y, dir.z,
+			0.55f, Math.clamp(safeLen * 0.34f, 3.2f, 6.2f), 0.30f, 0xFFAE52
+		), MAX_SHOCKWAVES);
+
+		// 2) Additive incandescent flame core billows shooting down the backblast jet.
+		for (int i = 0; i < 6; i++) {
+			float dist = 0.35f + i * (safeLen * 0.075f);
+			float spd = (10.5f + i * 2.1f) * safeIntensity;
+			float spread = (nextUnitFloat() - 0.5f) * 0.22f * tanHalf;
+			float spreadB = (nextUnitFloat() - 0.5f) * 0.22f * tanHalf;
+			float vx = (dir.x + tangentA.x * spread + tangentB.x * spreadB) * spd;
+			float vy = (dir.y + tangentA.y * spread + tangentB.y * spreadB) * spd + 0.35f;
+			float vz = (dir.z + tangentA.z * spread + tangentB.z * spreadB) * spd;
+			spawnBillboard(
+				ox + dir.x * dist, oy + dir.y * dist, oz + dir.z * dist,
+				vx, vy, vz,
+				3.4f, 0.55f,
+				0.42f + i * 0.09f, 1.35f + i * 0.24f,
+				(nextUnitFloat() - 0.5f) * 3.2f,
+				(i < 2) ? 0xFFF8D0 : 0xFFBE44, 0xE83E0A,
+				0.90f, true, true,
+				(i == 0) ? SpriteKind.FLASH : SpriteKind.FIRE,
+				0.18f + nextUnitFloat() * 0.14f
+			);
+		}
+
+		// 3) Dense dust/smoke cone billboards expanding downrange through the backblast hazard cone.
+		int smokeCount = Math.clamp(Math.round(14.0f * safeIntensity), 10, 26);
+		for (int i = 0; i < smokeCount; i++) {
+			float u = 0.06f + 0.48f * ((float) i / smokeCount) + nextUnitFloat() * 0.06f;
+			double phi = 2.0 * Math.PI * ((i + nextUnitFloat()) / smokeCount);
+			float radialFrac = (0.18f + 0.82f * nextUnitFloat()) * tanHalf;
+			float c = (float) Math.cos(phi) * radialFrac;
+			float s = (float) Math.sin(phi) * radialFrac;
+			float coneX = dir.x + tangentA.x * c + tangentB.x * s;
+			float coneY = dir.y + tangentA.y * c + tangentB.y * s;
+			float coneZ = dir.z + tangentA.z * c + tangentB.z * s;
+			float invCone = 1.0f / (float) Math.max(Math.sqrt(coneX * coneX + coneY * coneY + coneZ * coneZ), 1e-4);
+			float spd = (7.5f + nextUnitFloat() * 9.5f) * safeIntensity;
+			double dist = u * safeLen;
+			spawnBillboard(
+				ox + dir.x * dist + (tangentA.x * c + tangentB.x * s) * (dist * 0.45),
+				oy + dir.y * dist + (tangentA.y * c + tangentB.y * s) * (dist * 0.45),
+				oz + dir.z * dist + (tangentA.z * c + tangentB.z * s) * (dist * 0.45),
+				coneX * invCone * spd,
+				coneY * invCone * spd + 0.45f,
+				coneZ * invCone * spd,
+				1.85f, 0.42f,
+				0.40f + nextUnitFloat() * 0.22f,
+				2.15f + nextUnitFloat() * 1.15f,
+				(nextUnitFloat() - 0.5f) * 1.8f,
+				(i % 3 == 0) ? 0xD8CCB8 : 0xB8B0A0, 0x74726E,
+				0.74f, false, true,
+				SpriteKind.SMOKE,
+				1.80f + nextUnitFloat() * 1.25f
+			);
+		}
+
+		// 4) High-velocity incandescent propellant sparks fanning across the cone.
+		int sparkCount = Math.clamp(Math.round(20.0f * safeIntensity), 12, 36);
+		for (int i = 0; i < sparkCount; i++) {
+			double phi = 2.0 * Math.PI * ((i + nextUnitFloat()) / sparkCount);
+			float radialFrac = (0.12f + 0.88f * nextUnitFloat()) * tanHalf;
+			float c = (float) Math.cos(phi) * radialFrac;
+			float s = (float) Math.sin(phi) * radialFrac;
+			float vx = dir.x + tangentA.x * c + tangentB.x * s;
+			float vy = dir.y + tangentA.y * c + tangentB.y * s + 0.08f;
+			float vz = dir.z + tangentA.z * c + tangentB.z * s;
+			float invLen = 1.0f / (float) Math.max(Math.sqrt(vx * vx + vy * vy + vz * vz), 1e-4);
+			float spd = (12.0f + nextUnitFloat() * 14.0f) * safeIntensity;
+			int rgb = (i % 3 == 0) ? 0xFFF2B0 : 0xFF7E1C;
+			spawnSpark(
+				ox + dir.x * 0.45, oy + dir.y * 0.45, oz + dir.z * 0.45,
+				vx * invLen * spd, vy * invLen * spd, vz * invLen * spd,
+				0.28f + nextUnitFloat() * 0.36f, rgb
+			);
+		}
+
+		// 5) Blasted debris & dirt clods kicked rearward out of the backblast jet.
+		int clodCount = Math.clamp(Math.round(12.0f * safeIntensity), 8, 22);
+		double floorY = Math.floor(oy - 1.5);
+		for (int i = 0; i < clodCount; i++) {
+			double phi = 2.0 * Math.PI * ((i + nextUnitFloat()) / clodCount);
+			float radialFrac = (0.20f + 0.80f * nextUnitFloat()) * tanHalf;
+			float c = (float) Math.cos(phi) * radialFrac;
+			float s = (float) Math.sin(phi) * radialFrac;
+			float vx = dir.x + tangentA.x * c + tangentB.x * s;
+			float vy = dir.y + tangentA.y * c + tangentB.y * s;
+			float vz = dir.z + tangentA.z * c + tangentB.z * s;
+			float invLen = 1.0f / (float) Math.max(Math.sqrt(vx * vx + vy * vy + vz * vz), 1e-4);
+			float spd = (5.0f + nextUnitFloat() * 7.5f) * safeIntensity;
+			spawnDirtClod(
+				ox + dir.x * (0.8 + nextUnitFloat() * 1.4),
+				oy + dir.y * 0.8,
+				oz + dir.z * (0.8 + nextUnitFloat() * 1.4),
+				vx * invLen * spd,
+				Math.max(1.8f, vy * invLen * spd + 2.4f + nextUnitFloat() * 2.2f),
+				vz * invLen * spd,
+				floorY,
+				0.055f + nextUnitFloat() * 0.06f,
+				(i & 1) == 0 ? 0x5A4632 : 0x3A322A,
+				0.85f + nextUnitFloat() * 0.65f
+			);
 		}
 	}
 

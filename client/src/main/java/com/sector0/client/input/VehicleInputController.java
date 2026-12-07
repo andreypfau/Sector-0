@@ -2,22 +2,31 @@ package com.sector0.client.input;
 
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.DeployKind;
+import com.sector0.client.model.VehicleSpec.IndirectFireSpec;
+import com.sector0.client.model.VehicleSpec.MlrsFireMode;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.model.VehicleSpec.SeatRole;
+import com.sector0.client.model.VehicleSpec.ShellDef;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
+import com.sector0.client.protocol.Sector0Messages.DeployToggle;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
+import com.sector0.client.protocol.Sector0Messages.IndirectFireOrder;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.LrfPing;
+import com.sector0.client.protocol.Sector0Messages.ManualQuadrantInput;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.SeatAction;
 import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
+import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
+import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleInput;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
@@ -44,6 +53,12 @@ public final class VehicleInputController {
 	public static final long INPUT_INTERVAL_MS = 50L;
 	public static final long SEAT_CONFIRM_TIMEOUT_MS = 750L;
 	public static final float MAX_AIM_DISTANCE_M = 2000.0f;
+	public static final int ACTION_RELOAD_POD = 2;
+	public static final int CHARGE_AUTO = 0xFF;
+	public static final int ARC_LOW = 0;
+	public static final int ARC_HIGH = 1;
+	public static final float QUADRANT_COARSE_DEG = 0.5f;
+	public static final float QUADRANT_FINE_DEG = 0.1f;
 
 	private static final double DEFAULT_EYE_HEIGHT_M = 1.62;
 	private static final List<String> DEFAULT_SEAT_ORDER = List.of(
@@ -72,6 +87,13 @@ public final class VehicleInputController {
 		boolean hunterKillerTogglePressed,
 		boolean commanderSlewPressed,
 		boolean irSpotlightTogglePressed,
+		boolean deployTogglePressed,
+		boolean podReloadPressed,
+		boolean spotTargetPressed,
+		boolean indirectChargeCyclePressed,
+		boolean indirectArcTogglePressed,
+		int quadrantAzimuthStep,
+		int quadrantElevationStep,
 		int ammoSlotRequested,
 		boolean opticsTogglePressed,
 		boolean zoomCyclePressed,
@@ -121,6 +143,13 @@ public final class VehicleInputController {
 			private boolean hunterKillerTogglePressed;
 			private boolean commanderSlewPressed;
 			private boolean irSpotlightTogglePressed;
+			private boolean deployTogglePressed;
+			private boolean podReloadPressed;
+			private boolean spotTargetPressed;
+			private boolean indirectChargeCyclePressed;
+			private boolean indirectArcTogglePressed;
+			private int quadrantAzimuthStep;
+			private int quadrantElevationStep;
 			private int ammoSlotRequested = -1;
 			private boolean opticsTogglePressed;
 			private boolean zoomCyclePressed;
@@ -161,6 +190,13 @@ public final class VehicleInputController {
 			public Builder hunterKillerTogglePressed(boolean v) { this.hunterKillerTogglePressed = v; return this; }
 			public Builder commanderSlewPressed(boolean v) { this.commanderSlewPressed = v; return this; }
 			public Builder irSpotlightTogglePressed(boolean v) { this.irSpotlightTogglePressed = v; return this; }
+			public Builder deployTogglePressed(boolean v) { this.deployTogglePressed = v; return this; }
+			public Builder podReloadPressed(boolean v) { this.podReloadPressed = v; return this; }
+			public Builder spotTargetPressed(boolean v) { this.spotTargetPressed = v; return this; }
+			public Builder indirectChargeCyclePressed(boolean v) { this.indirectChargeCyclePressed = v; return this; }
+			public Builder indirectArcTogglePressed(boolean v) { this.indirectArcTogglePressed = v; return this; }
+			public Builder quadrantAzimuthStep(int v) { this.quadrantAzimuthStep = v; return this; }
+			public Builder quadrantElevationStep(int v) { this.quadrantElevationStep = v; return this; }
 			public Builder ammoSlotRequested(int v) { this.ammoSlotRequested = v; return this; }
 			public Builder opticsTogglePressed(boolean v) { this.opticsTogglePressed = v; return this; }
 			public Builder zoomCyclePressed(boolean v) { this.zoomCyclePressed = v; return this; }
@@ -205,6 +241,9 @@ public final class VehicleInputController {
 					headlightsTogglePressed, stabilizerTogglePressed,
 					repairTogglePressed, essTogglePressed,
 					hunterKillerTogglePressed, commanderSlewPressed, irSpotlightTogglePressed,
+					deployTogglePressed, podReloadPressed, spotTargetPressed,
+					indirectChargeCyclePressed, indirectArcTogglePressed,
+					quadrantAzimuthStep, quadrantElevationStep,
 					ammoSlotRequested, opticsTogglePressed, zoomCyclePressed,
 					scrollZoomDelta, sensorModeTogglePressed, freeLookHeld,
 					aimWorld, playerX, playerY, playerZ,
@@ -246,6 +285,14 @@ public final class VehicleInputController {
 	private Integer lookTargetVehicleId;
 	private boolean seatConfirmationPending;
 	private long pendingSeatSinceMs = Long.MIN_VALUE;
+	private int manualChargeIndex = CHARGE_AUTO;
+	private int manualArc = ARC_LOW;
+	private int manualSalvoCount = 1;
+	private String quadrantSpecId;
+	private boolean spotFeedbackDirty;
+	private SpotFeedback observedSpotFeedback;
+	private long spotCooldownUntilMs = Long.MIN_VALUE;
+	private long lastSpotFeedbackAtMs = Long.MIN_VALUE;
 
 	public VehicleInputController(
 		ClientWorldState worldState,
@@ -272,6 +319,7 @@ public final class VehicleInputController {
 		this.localPlayerEntityId = input.localPlayerEntityId();
 		this.worldState.setLocalPlayerEntityId(input.localPlayerEntityId());
 		reconcileState(input.localPlayerEntityId());
+		syncSpotFeedback(nowMs);
 
 		if (seatConfirmationPending
 			&& worldState.localSeat().isPresent()
@@ -285,6 +333,17 @@ public final class VehicleInputController {
 			lookTargetVehicleId = null;
 		} else {
 			updateLookTarget(input, nowMs);
+		}
+
+		if (input.spotTargetPressed()
+			&& !isLocalPlayerIncapacitated(input.localPlayerEntityId())
+			&& nowMs >= spotCooldownUntilMs) {
+			int spotFlags = (seatOpt.isPresent() ? 1 : 0) | (optics.firstPersonOptics() ? 2 : 0);
+			sink.accept(new SpotTargetRequest(
+				new double[] {input.eyeX(), input.eyeY(), input.eyeZ()},
+				input.lookDir(),
+				spotFlags
+			));
 		}
 
 		if (input.enterExitPressed()) {
@@ -435,6 +494,17 @@ public final class VehicleInputController {
 		}
 		if (input.fireExtinguisherPressed()) {
 			sink.accept(new FireExtinguisher());
+		}
+
+		syncQuadrantSpecDefaults(spec);
+		if (input.deployTogglePressed()) {
+			buildDeployToggle(vehicle, spec).ifPresent(sink);
+		}
+		if (input.podReloadPressed()) {
+			buildPodReloadOrder(seat.vehicleId(), spec).ifPresent(sink);
+		}
+		if (spec != null && spec.indirectFire() != null) {
+			handleManualQuadrantInputs(seat.vehicleId(), spec, input);
 		}
 
 		// Emit on every client tick (20 Hz) — removing the 50 ms wall-clock gate prevents 49 ms tick skips (10 Hz stutter).
@@ -591,6 +661,92 @@ public final class VehicleInputController {
 
 	public int selectedAmmoSlot() {
 		return selectedAmmoSlot;
+	}
+
+	public int manualChargeIndex() {
+		return manualChargeIndex;
+	}
+
+	public int manualArc() {
+		return manualArc;
+	}
+
+	public int manualSalvoCount() {
+		return manualSalvoCount;
+	}
+
+	public Optional<SpotFeedback> latestSpotFeedback() {
+		return Optional.ofNullable(observedSpotFeedback != null ? observedSpotFeedback : worldState.latestSpotFeedback().orElse(null));
+	}
+
+	public float spotCooldownRemainingS(long nowMs) {
+		syncSpotFeedback(nowMs);
+		if (spotCooldownUntilMs == Long.MIN_VALUE || nowMs >= spotCooldownUntilMs) {
+			return 0.0f;
+		}
+		return (spotCooldownUntilMs - nowMs) / 1000.0f;
+	}
+
+	public float spotFeedbackAgeS(long nowMs) {
+		syncSpotFeedback(nowMs);
+		if (lastSpotFeedbackAtMs == Long.MIN_VALUE || nowMs < lastSpotFeedbackAtMs) {
+			return Float.POSITIVE_INFINITY;
+		}
+		return (nowMs - lastSpotFeedbackAtMs) / 1000.0f;
+	}
+
+	public static int cycleChargeIndex(int currentChargeIndex, int chargeCount) {
+		if (chargeCount <= 0) {
+			return CHARGE_AUTO;
+		}
+		int clampedCount = Math.min(8, chargeCount);
+		if (currentChargeIndex == CHARGE_AUTO || currentChargeIndex < 0 || currentChargeIndex >= clampedCount) {
+			return 0;
+		}
+		int next = currentChargeIndex + 1;
+		return next >= clampedCount ? CHARGE_AUTO : next;
+	}
+
+	public static int cycleSalvoPreset(int currentSalvo, List<Integer> presets) {
+		if (presets == null || presets.isEmpty()) {
+			return Math.max(1, currentSalvo);
+		}
+		int idx = presets.indexOf(currentSalvo);
+		if (idx < 0) {
+			return Math.clamp(presets.getFirst(), 1, 255);
+		}
+		return Math.clamp(presets.get((idx + 1) % presets.size()), 1, 255);
+	}
+
+	public static int toggleArc(int currentArc, boolean allowHighAngle) {
+		if (!allowHighAngle) {
+			return ARC_LOW;
+		}
+		return currentArc == ARC_LOW ? ARC_HIGH : ARC_LOW;
+	}
+
+	public static float quadrantStepRadians(int stepDirection, boolean fineShift) {
+		int dir = Integer.signum(stepDirection);
+		if (dir == 0) {
+			return 0.0f;
+		}
+		return (float) Math.toRadians(dir * (fineShift ? QUADRANT_FINE_DEG : QUADRANT_COARSE_DEG));
+	}
+
+	public static Optional<DeployToggle> buildDeployToggle(VehicleClientEntity vehicle, VehicleSpec spec) {
+		if (vehicle == null || spec == null || spec.deploy() == null || spec.deploy().kind() == DeployKind.NONE) {
+			return Optional.empty();
+		}
+		int ext = vehicle.extFlags();
+		boolean deployedOrDeploying = (ext & (Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_DEPLOYING)) != 0;
+		return Optional.of(new DeployToggle(vehicle.vehicleId(), !deployedOrDeploying));
+	}
+
+	public static Optional<IndirectFireOrder> buildPodReloadOrder(int vehicleId, VehicleSpec spec) {
+		if (spec == null || spec.indirectFire() == null || spec.indirectFire().podReload() == null) {
+			return Optional.empty();
+		}
+		return Optional.of(new IndirectFireOrder(vehicleId, ACTION_RELOAD_POD));
 	}
 
 	public Optional<double[]> consumePendingExitPos() {
@@ -787,6 +943,7 @@ public final class VehicleInputController {
 					optics.clampToOptic(optic);
 				}
 			}
+			case SpotFeedback ignored -> spotFeedbackDirty = true;
 			default -> {
 			}
 		}
@@ -804,6 +961,10 @@ public final class VehicleInputController {
 		resetControlDefaults();
 		pendingExitPos = null;
 		lookTargetVehicleId = null;
+		spotFeedbackDirty = false;
+		observedSpotFeedback = null;
+		spotCooldownUntilMs = Long.MIN_VALUE;
+		lastSpotFeedbackAtMs = Long.MIN_VALUE;
 	}
 
 	private void resetControlDefaults() {
@@ -828,6 +989,81 @@ public final class VehicleInputController {
 		observedServerIrSpotlight = false;
 		seatConfirmationPending = false;
 		pendingSeatSinceMs = Long.MIN_VALUE;
+		manualChargeIndex = CHARGE_AUTO;
+		manualArc = ARC_LOW;
+		manualSalvoCount = 1;
+		quadrantSpecId = null;
+	}
+
+	private void syncSpotFeedback(long nowMs) {
+		SpotFeedback latest = worldState.latestSpotFeedback().orElse(null);
+		if (latest != null && (spotFeedbackDirty || latest != observedSpotFeedback)) {
+			spotFeedbackDirty = false;
+			observedSpotFeedback = latest;
+			lastSpotFeedbackAtMs = nowMs;
+			float cdS = Float.isFinite(latest.cooldownS()) ? Math.max(0.0f, latest.cooldownS()) : 0.0f;
+			spotCooldownUntilMs = nowMs + Math.round(cdS * 1000.0);
+		}
+	}
+
+	private void syncQuadrantSpecDefaults(VehicleSpec spec) {
+		String id = spec == null ? null : spec.id();
+		if (Objects.equals(id, quadrantSpecId)) {
+			return;
+		}
+		quadrantSpecId = id;
+		manualChargeIndex = CHARGE_AUTO;
+		manualArc = ARC_LOW;
+		if (spec != null && spec.indirectFire() != null && !spec.indirectFire().salvoPresets().isEmpty()) {
+			manualSalvoCount = Math.clamp(spec.indirectFire().salvoPresets().getFirst(), 1, 255);
+		} else {
+			manualSalvoCount = 1;
+		}
+	}
+
+	private void handleManualQuadrantInputs(int vehicleId, VehicleSpec spec, InputSnapshot input) {
+		IndirectFireSpec indirect = spec.indirectFire();
+		boolean isMlrs = indirect.mlrsMode() != MlrsFireMode.NONE;
+		boolean changed = false;
+
+		if (input.indirectChargeCyclePressed()) {
+			if (isMlrs) {
+				manualSalvoCount = cycleSalvoPreset(manualSalvoCount, indirect.salvoPresets());
+			} else {
+				manualChargeIndex = cycleChargeIndex(manualChargeIndex, activeChargeCount(spec, selectedAmmoSlot));
+			}
+			changed = true;
+		}
+		if (input.indirectArcTogglePressed() && indirect.allowHighAngle()) {
+			manualArc = toggleArc(manualArc, true);
+			changed = true;
+		}
+		// Right (+azimuth) / Left (-azimuth) and Up (+elevation) / Down (-elevation), 0.5 deg normal or 0.1 deg with Shift.
+		float azDeltaRad = quadrantStepRadians(input.quadrantAzimuthStep(), input.shiftHeld());
+		float elDeltaRad = quadrantStepRadians(input.quadrantElevationStep(), input.shiftHeld());
+		if (changed || azDeltaRad != 0.0f || elDeltaRad != 0.0f) {
+			int chargeWire = isMlrs ? CHARGE_AUTO : manualChargeIndex;
+			int arcWire = indirect.allowHighAngle() ? manualArc : ARC_LOW;
+			int salvoWire = Math.clamp(manualSalvoCount, 1, 255);
+			sink.accept(new ManualQuadrantInput(vehicleId, chargeWire, arcWire, salvoWire, azDeltaRad, elDeltaRad));
+		}
+	}
+
+	private static int activeChargeCount(VehicleSpec spec, int ammoSlot) {
+		if (spec == null) {
+			return 3;
+		}
+		for (WeaponDef w : spec.weapons()) {
+			if (w.role().isPrimary() && !w.ammoIds().isEmpty()) {
+				int idx = Math.clamp(ammoSlot, 0, w.ammoIds().size() - 1);
+				ShellDef shell = spec.findShell(w.ammoIds().get(idx)).orElse(null);
+				if (shell != null && !shell.propellantCharges().isEmpty()) {
+					return Math.min(8, shell.propellantCharges().size());
+				}
+				break;
+			}
+		}
+		return 3;
 	}
 
 	private void seedObservedServerState(SeatBinding seat, VehicleState state) {

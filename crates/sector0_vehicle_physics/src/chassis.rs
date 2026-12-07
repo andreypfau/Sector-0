@@ -1,13 +1,12 @@
-use std::borrow::Cow;
-
 use glam::{DVec3, EulerRot, Quat, Vec3};
 use sector0_data::vehicle::{
-    EngineKind, TrackLinkDef, TrackSideDef, VehicleSpec, WheelSide, WheeledChassisDef,
+    ChassisKind, EngineKind, TrackSideDef, VehicleSpec, WheelSide, WheeledChassisDef,
 };
 
 use crate::suspension::{SideSuspensionOutput, VoxelSolidQuery, solve_side_suspension};
+use crate::wheeled::{WheeledRuntimeModifiers, step_wheeled_chassis};
 
-const CG_HEIGHT_M: f32 = 1.15;
+pub(crate) const CG_HEIGHT_M: f32 = 1.15;
 const SHIFT_DURATION_S: f32 = 0.18;
 
 /// Driver control inputs (sanitized internally against NaN/Inf).
@@ -64,6 +63,32 @@ pub struct VehicleChassisState {
     pub right_track_distance: f32,
     pub left_slip: f32,
     pub right_slip: f32,
+    /// Current front-axle Ackermann steering angle in radians (`+` right, `-` left); `0.0` for tracked hulls.
+    pub steer_angle_rad: f32,
+}
+
+impl Default for VehicleChassisState {
+    fn default() -> Self {
+        Self {
+            pos: DVec3::ZERO,
+            vel: DVec3::ZERO,
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            angular_vel: Vec3::ZERO,
+            gear: 0,
+            rpm: 750.0,
+            turbine_spool: 0.0,
+            shift_timer_s: 0.0,
+            left_wheel_offsets: Vec::new(),
+            right_wheel_offsets: Vec::new(),
+            left_track_distance: 0.0,
+            right_track_distance: 0.0,
+            left_slip: 0.0,
+            right_slip: 0.0,
+            steer_angle_rad: 0.0,
+        }
+    }
 }
 
 impl VehicleChassisState {
@@ -102,6 +127,7 @@ impl VehicleChassisState {
             right_track_distance: 0.0,
             left_slip: 0.0,
             right_slip: 0.0,
+            steer_angle_rad: 0.0,
         }
     }
 
@@ -111,13 +137,13 @@ impl VehicleChassisState {
     }
 }
 
-struct HullInertia {
-    mass: f32,
-    half_w: f32,
-    half_h: f32,
-    half_l: f32,
-    inertia_local: Vec3,
-    inv_inertia_local: Vec3,
+pub(crate) struct HullInertia {
+    pub mass: f32,
+    pub half_w: f32,
+    pub half_h: f32,
+    pub half_l: f32,
+    pub inertia_local: Vec3,
+    pub inv_inertia_local: Vec3,
 }
 
 fn compute_hull_inertia(spec: &VehicleSpec, u_per_m: f32) -> HullInertia {
@@ -176,8 +202,8 @@ pub fn apply_recoil_impulse(
     state.angular_vel += rot * delta_ang_local;
 }
 
-/// Advances chassis dynamics, 7+7 roadwheel torsion-bar suspension, turbine drivetrain, gearbox,
-/// neutral steer, and full OBB-vs-voxel collision by `dt` seconds split into `>= substeps` iterations.
+/// Advances chassis dynamics, suspension, drivetrain, steering, and full OBB-vs-voxel collision
+/// by `dt` seconds split into `>= substeps` iterations, using default wheeled/deploy modifiers.
 pub fn step_chassis(
     state: &mut VehicleChassisState,
     input: &DriveInput,
@@ -187,18 +213,61 @@ pub fn step_chassis(
     substeps: u8,
     mobility: MobilityModifiers,
 ) {
+    step_chassis_with_modifiers(
+        state,
+        input,
+        spec,
+        world,
+        dt,
+        substeps,
+        mobility,
+        WheeledRuntimeModifiers::default(),
+    );
+}
+
+/// Advances chassis dynamics for tracked or wheeled running gear with runtime tire-damage,
+/// deploy-damping, and movement-lock modifiers.
+#[allow(clippy::too_many_arguments)]
+pub fn step_chassis_with_modifiers(
+    state: &mut VehicleChassisState,
+    input: &DriveInput,
+    spec: &VehicleSpec,
+    world: &impl VoxelSolidQuery,
+    dt: f32,
+    substeps: u8,
+    mobility: MobilityModifiers,
+    modifiers: WheeledRuntimeModifiers,
+) {
     if !dt.is_finite() || dt <= 0.0 {
         return;
     }
     sanitize_state(state, spec);
 
-    let throttle = finite_or(input.throttle, 0.0).clamp(-1.0, 1.0);
-    let steer = finite_or(input.steer, 0.0).clamp(-1.0, 1.0);
+    let u_per_m = safe_units_per_meter(spec);
+    let hull = compute_hull_inertia(spec, u_per_m);
+
+    if spec.chassis_kind == ChassisKind::Wheeled {
+        step_wheeled_chassis(
+            state, input, spec, world, dt, substeps, mobility, modifiers, u_per_m, &hull,
+        );
+        return;
+    }
+
+    let deploy_damping_mult = finite_or(modifiers.deploy_damping_mult, 1.0).clamp(0.25, 10.0);
+    let throttle = if modifiers.movement_locked {
+        0.0
+    } else {
+        finite_or(input.throttle, 0.0).clamp(-1.0, 1.0)
+    };
+    let steer = if modifiers.movement_locked {
+        0.0
+    } else {
+        finite_or(input.steer, 0.0).clamp(-1.0, 1.0)
+    };
+    let brake = modifiers.movement_locked || input.brake;
     let power_mult = finite_or(mobility.engine_power_mult, 1.0).clamp(0.0, 1.0);
     let speed_mult = finite_or(mobility.max_speed_mult, 1.0).clamp(0.0, 1.0);
 
-    let u_per_m = safe_units_per_meter(spec);
-    let hull = compute_hull_inertia(spec, u_per_m);
     let mass = hull.mass;
     let power_kw = finite_or(spec.mobility.engine_power_hp, 1000.0).max(0.0) * 0.7457 * power_mult;
     let max_fwd = finite_or(spec.mobility.max_forward_speed_mps, 15.0).max(0.5) * speed_mult;
@@ -207,37 +276,18 @@ pub fn step_chassis(
         .max(0.0)
         .to_radians();
 
-    let left_track = resolve_track_side(
-        spec.tracks_left.as_ref(),
-        spec.wheeled.as_ref(),
-        WheelSide::Left,
-    );
-    let right_track = resolve_track_side(
-        spec.tracks_right.as_ref(),
-        spec.wheeled.as_ref(),
-        WheelSide::Right,
-    );
+    let left_track = spec.tracks_left.as_ref();
+    let right_track = spec.tracks_right.as_ref();
 
-    let half_gauge_m =
-        compute_track_half_gauge(left_track.as_deref(), right_track.as_deref(), u_per_m);
-    let (front_wheel_z, rear_wheel_z) =
-        compute_wheel_z_span(left_track.as_deref(), u_per_m, hull.half_l);
-    let total_wheels = (left_track
-        .as_deref()
-        .map_or(0, |t| t.roadwheel_centers.len())
-        + right_track
-            .as_deref()
-            .map_or(0, |t| t.roadwheel_centers.len()))
+    let half_gauge_m = compute_track_half_gauge(left_track, right_track, u_per_m);
+    let (front_wheel_z, rear_wheel_z) = compute_wheel_z_span(left_track, u_per_m, hull.half_l);
+    let total_wheels = (left_track.map_or(0, |t| t.roadwheel_centers.len())
+        + right_track.map_or(0, |t| t.roadwheel_centers.len()))
     .max(1);
     let static_load_kn = (mass * 9.81) / (total_wheels as f32);
     let travel_up_m = (left_track
-        .as_deref()
         .map_or(0.0, |t| t.suspension_travel_up)
-        .max(
-            right_track
-                .as_deref()
-                .map_or(0.0, |t| t.suspension_travel_up),
-        )
+        .max(right_track.map_or(0.0, |t| t.suspension_travel_up))
         .max(0.0))
         / u_per_m;
 
@@ -250,7 +300,7 @@ pub fn step_chassis(
         // Update engine spool & active gear-shift torque dip timer.
         // Diesel engines respond crisply without turbine spin-up lag.
         let is_diesel = spec.mobility.engine_kind == EngineKind::Diesel;
-        let spool_target = if power_mult > 0.01 && !input.brake {
+        let spool_target = if power_mult > 0.01 && !brake {
             throttle.abs().max(steer.abs() * 0.45)
         } else {
             0.0
@@ -269,7 +319,7 @@ pub fn step_chassis(
         let right = rot * Vec3::X;
         let up = rot * Vec3::Y;
 
-        let susp_l = match left_track.as_deref() {
+        let susp_l = match left_track {
             Some(side) => solve_side_suspension(
                 side,
                 u_per_m,
@@ -278,7 +328,7 @@ pub fn step_chassis(
                 state.vel.as_vec3(),
                 state.angular_vel,
                 spec.mobility.suspension_stiffness,
-                spec.mobility.suspension_damping,
+                spec.mobility.suspension_damping * deploy_damping_mult.min(2.5),
                 static_load_kn,
                 dt_sub,
                 world,
@@ -289,7 +339,7 @@ pub fn step_chassis(
                 SideSuspensionOutput::default()
             }
         };
-        let susp_r = match right_track.as_deref() {
+        let susp_r = match right_track {
             Some(side) => solve_side_suspension(
                 side,
                 u_per_m,
@@ -298,7 +348,7 @@ pub fn step_chassis(
                 state.vel.as_vec3(),
                 state.angular_vel,
                 spec.mobility.suspension_stiffness,
-                spec.mobility.suspension_damping,
+                spec.mobility.suspension_damping * deploy_damping_mult.min(2.5),
                 static_load_kn,
                 dt_sub,
                 world,
@@ -353,7 +403,7 @@ pub fn step_chassis(
 
         let mut f_long_kn = 0.0_f32;
         if grounded_frac > 0.0 {
-            if input.brake {
+            if brake {
                 // Heavy MBT braking (~0.80 G) pitches the nose visibly instead of instant arcade stop.
                 let stop_force = (v_fwd.abs() * mass / dt_sub).min(mass * 8.0);
                 f_long_kn -= v_fwd.signum() * stop_force * traction_grip;
@@ -429,12 +479,17 @@ pub fn step_chassis(
         // Differential steering & neutral steer yaw torque + CG lever-arm pitch/roll weight transfer.
         let mut torque_world = susp_l.torque_world_kn_m + susp_r.torque_world_kn_m;
         if grounded_frac > 0.0 {
-            torque_world += (-up * CG_HEIGHT_M).cross(f_traction_world);
+            let lever_scale = if modifiers.movement_locked {
+                1.0 / deploy_damping_mult.max(1.0)
+            } else {
+                1.0
+            };
+            torque_world += (-up * (CG_HEIGHT_M * lever_scale)).cross(f_traction_world);
         }
 
         let current_yaw_rate = state.angular_vel.dot(up);
         let mut target_yaw_rate = 0.0_f32;
-        if grounded_frac > 0.0 && !input.brake && power_mult > 0.0 && speed_mult > 0.0 {
+        if grounded_frac > 0.0 && !brake && power_mult > 0.0 && speed_mult > 0.0 {
             if !both_tracks_intact && any_track_intact && throttle.abs() > 0.05 {
                 // Broken single track pulls yaw toward the damaged track.
                 let broken_dir = if mobility.left_track_intact {
@@ -494,9 +549,10 @@ pub fn step_chassis(
             0.65
         };
         let damp_local = Vec3::new(
-            -ang_local.x * hull.inertia_local.x * 0.65,
+            -ang_local.x * hull.inertia_local.x * 0.65 * deploy_damping_mult,
             0.0,
-            -ang_local.z * hull.inertia_local.z * roll_damp_mult + righting_roll_torque,
+            -ang_local.z * hull.inertia_local.z * roll_damp_mult * deploy_damping_mult
+                + righting_roll_torque,
         );
         torque_world += rot * damp_local;
 
@@ -586,7 +642,7 @@ pub fn step_chassis(
         };
         // Steep-slope & low-contact wheelspin ("буксование") when clawing up steep ramps or pits.
         let slope_slip = if throttle.abs() > 0.35
-            && !input.brake
+            && !brake
             && grounded_total > 0
             && power_mult > 0.01
             && speed_mult > 0.01
@@ -659,7 +715,7 @@ fn underside_bevel_y(lz: f32, front_wheel_z: f32, rear_wheel_z: f32, half_l: f32
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_hull_terrain_constraints(
+pub(crate) fn resolve_hull_terrain_constraints(
     state: &mut VehicleChassisState,
     hull: &HullInertia,
     half_gauge_m: f32,
@@ -920,7 +976,7 @@ fn voxel_horiz_mtv(
     None
 }
 
-fn update_gear_and_rpm(
+pub(crate) fn update_gear_and_rpm(
     state: &mut VehicleChassisState,
     throttle: f32,
     steer: f32,
@@ -1017,60 +1073,6 @@ fn side_wheel_count(
     wheeled.map_or(0, |w| w.wheels.iter().filter(|wh| wh.side == side).count())
 }
 
-// shortcut: wheeled chassis temporarily reuses tracked suspension via synthetic wheel band; replace in Phase 2A wheeled.rs.
-fn resolve_track_side<'a>(
-    track: Option<&'a TrackSideDef>,
-    wheeled: Option<&WheeledChassisDef>,
-    side: WheelSide,
-) -> Option<Cow<'a, TrackSideDef>> {
-    if let Some(t) = track {
-        return Some(Cow::Borrowed(t));
-    }
-    let wheeled = wheeled?;
-    let mut wheels: Vec<_> = wheeled.wheels.iter().filter(|w| w.side == side).collect();
-    if wheels.is_empty() {
-        return None;
-    }
-    wheels.sort_by(|a, b| a.center[2].total_cmp(&b.center[2]));
-    let first = wheels.first()?;
-    let last = wheels.last()?;
-    let roadwheel_centers = wheels.iter().map(|w| w.center).collect();
-    let travel_up = wheels
-        .iter()
-        .map(|w| finite_or(w.suspension_travel_up, 0.0).max(0.0))
-        .fold(0.0_f32, f32::max);
-    let travel_down = wheels
-        .iter()
-        .map(|w| finite_or(w.suspension_travel_down, 0.0).max(0.0))
-        .fold(0.0_f32, f32::max);
-    let max_width = wheels
-        .iter()
-        .map(|w| finite_or(w.width_u, 0.0).max(0.0))
-        .fold(0.0_f32, f32::max);
-    Some(Cow::Owned(TrackSideDef {
-        root_bone: String::new(),
-        belt_bone_to_hide: String::new(),
-        idler_bone: String::new(),
-        idler_center: first.center,
-        idler_radius: first.radius_u,
-        sprocket_bone: String::new(),
-        sprocket_center: last.center,
-        sprocket_radius: last.radius_u,
-        roadwheel_bones: Vec::new(),
-        roadwheel_centers,
-        roadwheel_radius: first.radius_u,
-        suspension_travel_up: travel_up,
-        suspension_travel_down: travel_down,
-        upper_sag: 0.0,
-        link: TrackLinkDef {
-            size: [max_width, 0.0, 0.0],
-            uv_origin: [0.0, 0.0],
-            uv_size: [0.0, 0.0],
-            link_spacing: 0.0,
-        },
-    }))
-}
-
 fn compute_track_half_gauge(
     left: Option<&TrackSideDef>,
     right: Option<&TrackSideDef>,
@@ -1144,6 +1146,7 @@ fn sanitize_state(state: &mut VehicleChassisState, spec: &VehicleSpec) {
     state.rpm = finite_or(state.rpm, 750.0).clamp(0.0, 4000.0);
     state.turbine_spool = finite_or(state.turbine_spool, 0.0).clamp(0.0, 1.0);
     state.shift_timer_s = finite_or(state.shift_timer_s, 0.0).clamp(0.0, 1.0);
+    state.steer_angle_rad = finite_or(state.steer_angle_rad, 0.0).clamp(-1.2, 1.2);
     state.left_wheel_offsets.resize(
         side_wheel_count(
             spec.tracks_left.as_ref(),
@@ -1162,7 +1165,7 @@ fn sanitize_state(state: &mut VehicleChassisState, spec: &VehicleSpec) {
     );
 }
 
-fn finite_or(val: f32, fallback: f32) -> f32 {
+pub(crate) fn finite_or(val: f32, fallback: f32) -> f32 {
     if val.is_finite() { val } else { fallback }
 }
 

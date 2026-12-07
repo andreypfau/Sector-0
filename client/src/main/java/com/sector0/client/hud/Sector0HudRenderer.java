@@ -22,9 +22,15 @@ import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver;
 import com.sector0.client.model.VehicleRigSolver.RigPose;
 import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.CabExclusionZoneDef;
+import com.sector0.client.model.VehicleSpec.DeployKind;
+import com.sector0.client.model.VehicleSpec.IndirectFireSpec;
+import com.sector0.client.model.VehicleSpec.MlrsFireMode;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.ModuleKind;
+import com.sector0.client.model.VehicleSpec.NationId;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.PropellantChargeDef;
 import com.sector0.client.model.VehicleSpec.ReticleStyle;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.model.VehicleSpec.SeatRole;
@@ -39,6 +45,7 @@ import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
+import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
 import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
@@ -107,8 +114,41 @@ public final class Sector0HudRenderer {
 		{290.0f, 340.0f}
 	};
 
+	private static final float SPOT_FEEDBACK_WINDOW_S = 2.0f;
 	private static float lastObservedReload = 1.0f;
 	private static long readyPulseUntilMs;
+
+	public record QuadrantHudInfo(
+		float azimuthDeg,
+		int azimuthMils,
+		float elevationDeg,
+		String modeTag,
+		String deployLabel,
+		float deployProgress,
+		boolean showDeployBar,
+		String podReloadLabel,
+		float podReloadProgress,
+		boolean showPodReloadBar,
+		List<String> warningChips,
+		String primaryWarning,
+		boolean showMapHint
+	) {
+		public QuadrantHudInfo {
+			warningChips = warningChips == null ? List.of() : List.copyOf(warningChips);
+			modeTag = modeTag == null ? "" : modeTag;
+			deployLabel = deployLabel == null ? "" : deployLabel;
+			podReloadLabel = podReloadLabel == null ? "" : podReloadLabel;
+			primaryWarning = primaryWarning == null ? "" : primaryWarning;
+		}
+	}
+
+	public record SpotHudState(
+		boolean visible,
+		String text,
+		int colorArgb,
+		float cooldownRatio
+	) {
+	}
 
 	public record HudLayout(
 		HudRect compass,
@@ -119,10 +159,26 @@ public final class Sector0HudRenderer {
 		HudRect reticle,
 		HudRect xray,
 		HudRect medical,
-		HudRect enterPrompt
+		HudRect enterPrompt,
+		HudRect quadrant,
+		HudRect spotPill
 	) {
+		public HudLayout(
+			HudRect compass,
+			HudRect opticsHeader,
+			HudRect hologram,
+			HudRect telemetry,
+			HudRect weaponBar,
+			HudRect reticle,
+			HudRect xray,
+			HudRect medical,
+			HudRect enterPrompt
+		) {
+			this(compass, opticsHeader, hologram, telemetry, weaponBar, reticle, xray, medical, enterPrompt, null, null);
+		}
+
 		public List<HudRect> activeRects() {
-			List<HudRect> out = new ArrayList<>(9);
+			List<HudRect> out = new ArrayList<>(11);
 			if (compass != null) out.add(compass);
 			if (opticsHeader != null) out.add(opticsHeader);
 			if (hologram != null) out.add(hologram);
@@ -132,6 +188,8 @@ public final class Sector0HudRenderer {
 			if (xray != null) out.add(xray);
 			if (medical != null) out.add(medical);
 			if (enterPrompt != null) out.add(enterPrompt);
+			if (quadrant != null) out.add(quadrant);
+			if (spotPill != null) out.add(spotPill);
 			return List.copyOf(out);
 		}
 	}
@@ -172,6 +230,30 @@ public final class Sector0HudRenderer {
 		boolean enterPromptActive,
 		int enterPromptTextW
 	) {
+		return computeLayout(
+			screenW, screenH, seated, firstPersonOptics, opticsHeaderTextW,
+			xrayActive, medicalActive, enterPromptActive, enterPromptTextW,
+			false, false, 0
+		);
+	}
+
+	/**
+	 * Full HUD layout solver including Mode A indirect-fire quadrant strip and {@code [X] SPOT} pill.
+	 */
+	public static HudLayout computeLayout(
+		int screenW,
+		int screenH,
+		boolean seated,
+		boolean firstPersonOptics,
+		int opticsHeaderTextW,
+		boolean xrayActive,
+		boolean medicalActive,
+		boolean enterPromptActive,
+		int enterPromptTextW,
+		boolean quadrantActive,
+		boolean spotPillActive,
+		int spotPillTextW
+	) {
 		int cx = screenW / 2;
 		int cy = screenH / 2;
 
@@ -184,6 +266,8 @@ public final class Sector0HudRenderer {
 		HudRect xray = null;
 		HudRect medical = null;
 		HudRect enterPrompt = null;
+		HudRect quadrant = null;
+		HudRect spotPill = null;
 
 		if (medicalActive) {
 			medical = new HudRect("medical", 6, 6, 78, 76);
@@ -226,6 +310,19 @@ public final class Sector0HudRenderer {
 
 			int retR = OUTER_RETICLE_RADIUS_PX + 1;
 			reticle = new HudRect("reticle", cx - retR, cy - retR, retR * 2, retR * 2);
+
+			if (quadrantActive) {
+				int quadH = 24;
+				int minTop = reticle.y() + reticle.h() + 4;
+				int quadY = Math.max(minTop, weaponBar.y() - quadH - 4);
+				int leftMin = Math.max(weaponBar.x(), hologram.x() + hologram.w() + 6);
+				int availW = Math.max(120, screenW - leftMin - 6);
+				int quadW = Math.min(276, Math.min(availW, Math.max(180, weaponBar.w())));
+				int quadX = Math.max(leftMin, Math.min(weaponBar.x() + (weaponBar.w() - quadW) / 2, screenW - quadW - 4));
+				if (quadX + quadW <= screenW && quadY + quadH <= weaponBar.y() - 2) {
+					quadrant = new HudRect("quadrant", quadX, quadY, quadW, quadH);
+				}
+			}
 		} else if (enterPromptActive) {
 			int pW = Math.min(Math.max(96, screenW - 24), Math.max(96, enterPromptTextW + 16));
 			int pH = 15;
@@ -234,7 +331,24 @@ public final class Sector0HudRenderer {
 			enterPrompt = new HudRect("enter_prompt", cx - pW / 2, pY, pW, pH);
 		}
 
-		return new HudLayout(compass, opticsHeader, hologram, telemetry, weaponBar, reticle, xray, medical, enterPrompt);
+		if (spotPillActive) {
+			int pillH = 13;
+			int pillY = 6;
+			int minLeft = compass != null
+				? compass.x() + compass.w() + 6
+				: (medical != null ? medical.x() + medical.w() + 6 : 6);
+			int maxW = Math.max(56, screenW - minLeft - 6);
+			int pillW = Math.clamp(spotPillTextW + 10, 56, Math.min(128, maxW));
+			int pillX = screenW - pillW - 6;
+			if (pillX >= minLeft) {
+				spotPill = new HudRect("spot_pill", pillX, pillY, pillW, pillH);
+			}
+		}
+
+		return new HudLayout(
+			compass, opticsHeader, hologram, telemetry, weaponBar, reticle,
+			xray, medical, enterPrompt, quadrant, spotPill
+		);
 	}
 
 	/**
@@ -396,8 +510,10 @@ public final class Sector0HudRenderer {
 			}
 		}
 		boolean showTopStatusPill = false;
+		boolean showQuadrantStrip = false;
 		if (activeVehicleSeated && va != null) {
 			VehicleSpec spec = va.spec();
+			showQuadrantStrip = spec.indirectFire() != null;
 			seatDef = spec.findSeat(seat.seatId()).orElse(null);
 			boolean isRcws = seatDef != null && seatDef.role() == SeatRole.RCWS_MG;
 			activeWeapon = isRcws ? findWeaponByRole(spec, WeaponRole.RCWS_MG) : findPrimaryWeapon(spec);
@@ -416,6 +532,13 @@ public final class Sector0HudRenderer {
 			}
 		}
 
+		long nowMs = System.currentTimeMillis();
+		SpotHudState spotState = buildSpotHudState(
+			controller.latestSpotFeedback().orElse(null),
+			controller.spotCooldownRemainingS(nowMs),
+			controller.spotFeedbackAgeS(nowMs)
+		);
+
 		HudLayout layout = computeLayout(
 			screenW,
 			screenH,
@@ -425,18 +548,24 @@ public final class Sector0HudRenderer {
 			xrayVisible,
 			medicalVisible,
 			enterPromptText != null,
-			enterPromptText != null ? font.width(enterPromptText) : 0
+			enterPromptText != null ? font.width(enterPromptText) : 0,
+			showQuadrantStrip,
+			spotState.visible(),
+			spotState.visible() ? font.width(spotState.text()) : 0
 		);
 
 		if (activeVehicleSeated && va != null) {
 			renderVehicleOverlay(
-				gfx, client, font, worldState, assets, va, optics, seatDef, activeOptic, activeWeapon, activeShell,
+				gfx, client, font, worldState, assets, va, optics, controller, seatDef, activeOptic, activeWeapon, activeShell,
 				vehicle, opticsHeaderStr, layout, screenW, screenH
 			);
 		} else if (enterPromptText != null && layout.enterPrompt() != null) {
 			renderEnterPrompt(gfx, font, enterPromptText, layout.enterPrompt());
 		}
 
+		if (spotState.visible() && layout.spotPill() != null) {
+			renderSpotPill(gfx, font, spotState, layout.spotPill());
+		}
 		if (xrayVisible && layout.xray() != null) {
 			renderXRayHitcam(gfx, font, worldState, assets, activeXRay, layout.xray());
 		}
@@ -456,6 +585,7 @@ public final class Sector0HudRenderer {
 		VehicleAssetRegistry assets,
 		VehicleAssets va,
 		OpticsState optics,
+		VehicleInputController controller,
 		SeatDef seatDef,
 		OpticDef activeOptic,
 		WeaponDef activeWeapon,
@@ -509,7 +639,8 @@ public final class Sector0HudRenderer {
 
 		if (optics.firstPersonOptics()) {
 			renderOpticsOverlay(
-				gfx, font, optics, activeOptic, activeShell, vehicle, curr, opticsHeaderStr,
+				gfx, font, spec, optics, activeOptic, activeShell, vehicle, curr,
+				controller.manualChargeIndex(), opticsHeaderStr,
 				layout.opticsHeader(), penPreview, fovDeg, screenW, screenH
 			);
 		} else if ((optics.isHunterKillerActive() || (curr.flags() & Sector0Flags.FLAG_HUNTER_KILLER) != 0)
@@ -534,6 +665,9 @@ public final class Sector0HudRenderer {
 		renderDualReticle(gfx, client, cam, viewProj, interp, activeWeapon, curr, optics, layout.reticle(), penPreview, fovDeg, screenW, screenH);
 		renderCompass(gfx, font, cam, interp, layout.compass());
 		renderHologramAndTelemetry(gfx, font, cam, va, interp, seatDef, curr, layout.hologram(), layout.telemetry());
+		if (layout.quadrant() != null && spec.indirectFire() != null) {
+			renderQuadrantStrip(gfx, font, spec, curr, controller, layout.quadrant());
+		}
 		renderWeaponBar(gfx, font, spec, activeWeapon, curr, optics, layout.weaponBar());
 	}
 
@@ -693,11 +827,13 @@ public final class Sector0HudRenderer {
 	private static void renderOpticsOverlay(
 		GuiGraphicsExtractor gfx,
 		Font font,
+		VehicleSpec spec,
 		OpticsState optics,
 		OpticDef optic,
 		ShellDef shell,
 		VehicleClientEntity vehicle,
 		VehicleState curr,
+		int manualChargeIndex,
 		String headerText,
 		HudRect headerRect,
 		ArmorPenetrationPreview.PreviewResult penPreview,
@@ -765,12 +901,15 @@ public final class Sector0HudRenderer {
 		int reticleColor = resolveReticleColor(style, nvg, flir);
 		int frameColor = nvg ? 0xBB44D868 : (flir ? 0xCCD8EAF5 : 0xB898B0A0);
 		int bracketHalf = Math.max(24, Math.round(apertureR * 0.58f));
-		if (style == ReticleStyle.NATO_ABRAMS || style == ReticleStyle.RU_SOSNA) {
+		if (style == ReticleStyle.NATO_ABRAMS || style == ReticleStyle.RU_SOSNA
+			|| style == ReticleStyle.NATO_ARTILLERY || style == ReticleStyle.MLRS_QUADRANT) {
 			drawCornerBrackets(gfx, cx - bracketHalf, cy - bracketHalf, bracketHalf * 2, bracketHalf * 2, 10, frameColor);
 		}
 
 		int ladderBottom = Math.max(cy + 8, Math.min(screenH - 42, cy + 94));
-		drawNationReticleGeometry(gfx, font, style, cx, cy, ladderBottom, reticleColor, shell, fovDeg, screenH);
+		drawNationReticleGeometry(
+			gfx, font, style, spec, curr, manualChargeIndex, cx, cy, ladderBottom, reticleColor, shell, fovDeg, screenH
+		);
 
 		// War Thunder penetration indicator center cross inside 1st-person boresight gunner optics (not CITV / disabled gun).
 		boolean gunDisabled = vehicle.isTurretDetached()
@@ -807,7 +946,7 @@ public final class Sector0HudRenderer {
 		}
 	}
 
-	private static int resolveReticleColor(ReticleStyle style, boolean nvg, boolean flir) {
+	static int resolveReticleColor(ReticleStyle style, boolean nvg, boolean flir) {
 		if (nvg) {
 			return 0xDD4BFF7A;
 		}
@@ -816,16 +955,43 @@ public final class Sector0HudRenderer {
 		}
 		return switch (style) {
 			case NATO_ABRAMS -> 0xDD28E05A;
-			case NATO_LEOPARD, NATO_ARTILLERY -> 0xDDE4EEF4;
-			case RU_SOSNA, RU_ARTILLERY -> 0xDDFF5A38;
-			case RU_TSHSM, MLRS_QUADRANT -> 0xDDE8A030;
+			case NATO_LEOPARD -> 0xDDE4EEF4;
+			case NATO_ARTILLERY -> 0xDD46E6F2;
+			case RU_SOSNA -> 0xDDFF5A38;
+			case RU_ARTILLERY -> 0xDDF2A438;
+			case RU_TSHSM -> 0xDDE8A030;
+			case MLRS_QUADRANT -> 0xDD62E882;
 		};
+	}
+
+	private static float resolveEffectiveMuzzleVelocity(ShellDef shell, VehicleState curr, int manualChargeIndex) {
+		if (shell == null) {
+			return 1680.0f;
+		}
+		List<PropellantChargeDef> charges = shell.propellantCharges();
+		if (charges != null && !charges.isEmpty()) {
+			int idx = manualChargeIndex != VehicleInputController.CHARGE_AUTO
+				? manualChargeIndex
+				: (curr != null ? curr.activeChargeIndex() : charges.size() - 1);
+			if (idx >= 0 && idx < charges.size()) {
+				float mv = charges.get(idx).muzzleVelocityMps();
+				if (Float.isFinite(mv) && mv > 1.0f) {
+					return mv;
+				}
+			}
+		}
+		return Float.isFinite(shell.muzzleVelocityMps()) && shell.muzzleVelocityMps() > 1.0f
+			? shell.muzzleVelocityMps()
+			: 1680.0f;
 	}
 
 	private static void drawNationReticleGeometry(
 		GuiGraphicsExtractor gfx,
 		Font font,
 		ReticleStyle style,
+		VehicleSpec spec,
+		VehicleState curr,
+		int manualChargeIndex,
 		int cx, int cy,
 		int ladderBottom,
 		int reticleColor,
@@ -833,11 +999,16 @@ public final class Sector0HudRenderer {
 		float fovDeg,
 		int screenH
 	) {
-		float muzzleVel = shell != null ? shell.muzzleVelocityMps() : 1680.0f;
+		float muzzleVel = resolveEffectiveMuzzleVelocity(shell, curr, manualChargeIndex);
 		float dragCoeff = shell != null ? shell.dragCoeff() : 0.00018f;
+		float pitchDeg = curr != null && Float.isFinite(curr.turretPitchRad())
+			? (float) Math.toDegrees(curr.turretPitchRad())
+			: 0.0f;
+		float minPitchDeg = spec != null ? spec.turret().minPitchDeg() : -5.0f;
+		float maxPitchDeg = spec != null ? spec.turret().maxPitchDeg() : 65.0f;
 
 		switch (style) {
-			case NATO_ABRAMS, MLRS_QUADRANT -> {
+			case NATO_ABRAMS -> {
 				// US M1A2 GPS: crisp horizontal stadia + mil ticks + clean center gap + dual-side range ladder.
 				drawShadowedHLine(gfx, cx - 78, cx - 8, cy, reticleColor);
 				drawShadowedHLine(gfx, cx + 8, cx + 78, cy, reticleColor);
@@ -847,7 +1018,7 @@ public final class Sector0HudRenderer {
 				gfx.verticalLine(cx, cy - 12, cy - 5, reticleColor);
 				gfx.verticalLine(cx, cy + 5, ladderBottom, reticleColor);
 			}
-			case NATO_LEOPARD, NATO_ARTILLERY -> {
+			case NATO_LEOPARD -> {
 				// German EMES-15: bold outer stadia bars + sharp central triangle chevron ^ + left range ticks.
 				drawShadowedHLine(gfx, cx - 88, cx - 24, cy, reticleColor);
 				drawShadowedHLine(gfx, cx - 88, cx - 24, cy + 1, reticleColor);
@@ -858,7 +1029,25 @@ public final class Sector0HudRenderer {
 				drawChevron(gfx, cx, cy, 4, reticleColor);
 				gfx.verticalLine(cx, cy + 7, ladderBottom, reticleColor);
 			}
-			case RU_SOSNA, RU_ARTILLERY -> {
+			case NATO_ARTILLERY -> {
+				// PzH 2000 direct/panoramic artillery sight: optical cross + mil stadia ticks + cyan elevation scale.
+				drawShadowedHLine(gfx, cx - 84, cx - 6, cy, reticleColor);
+				drawShadowedHLine(gfx, cx + 6, cx + 84, cy, reticleColor);
+				for (int m = -70; m <= 70; m += 10) {
+					if (m == 0) continue;
+					boolean major = (Math.abs(m) % 20) == 0;
+					gfx.verticalLine(cx + m, cy - (major ? 4 : 2), cy + (major ? 4 : 2), reticleColor);
+				}
+				gfx.verticalLine(cx, cy - 18, cy - 6, reticleColor);
+				gfx.verticalLine(cx, cy + 6, ladderBottom, reticleColor);
+				gfx.text(font, "20", cx - 25, cy - 12, withAlpha(reticleColor, 0.85f));
+				gfx.text(font, "20", cx + 16, cy - 12, withAlpha(reticleColor, 0.85f));
+				drawElevationScale(gfx, font, cx + 68, cy, 34, pitchDeg, minPitchDeg, maxPitchDeg, reticleColor, false, 0.0f);
+				if (curr != null && (curr.extFlags() & Sector0Flags.EXT_FLAG_MRSI_ACTIVE) != 0) {
+					gfx.text(font, "MRSI", cx - 78, cy - 32, COLOR_CYAN);
+				}
+			}
+			case RU_SOSNA -> {
 				// Russian Sosna-U: digital bracketed chevron ^ + wide horizontal lead chevrons + stadiametric curve.
 				drawShadowedHLine(gfx, cx - 82, cx - 10, cy, reticleColor);
 				drawShadowedHLine(gfx, cx + 10, cx + 82, cy, reticleColor);
@@ -876,6 +1065,28 @@ public final class Sector0HudRenderer {
 					gfx.fill(sx + i, sy - ch, sx + i + 2, sy - ch + 1, reticleColor);
 				}
 			}
+			case RU_ARTILLERY -> {
+				// Msta-S PG-1M amber-gold panoramic/direct-fire sight with mil hash marks & left elevation scale.
+				drawShadowedHLine(gfx, cx - 84, cx - 8, cy, reticleColor);
+				drawShadowedHLine(gfx, cx + 8, cx + 84, cy, reticleColor);
+				for (int m = -72; m <= 72; m += 12) {
+					if (m == 0) continue;
+					boolean major = (Math.abs(m) % 24) == 0;
+					gfx.verticalLine(cx + m, cy - (major ? 4 : 2), cy + (major ? 4 : 2), reticleColor);
+				}
+				drawChevron(gfx, cx, cy, 4, reticleColor);
+				gfx.verticalLine(cx, cy - 16, cy - 6, reticleColor);
+				gfx.verticalLine(cx, cy + 7, ladderBottom, reticleColor);
+				drawElevationScale(gfx, font, cx - 68, cy, 34, pitchDeg, minPitchDeg, maxPitchDeg, reticleColor, true, 0.0f);
+				if (curr != null && spec != null && spec.deploy() != null && spec.deploy().kind() != DeployKind.NONE) {
+					int ext = curr.extFlags();
+					boolean jackDmg = (ext & Sector0Flags.EXT_FLAG_JACK_DISABLED) != 0;
+					boolean deployed = (ext & Sector0Flags.EXT_FLAG_DEPLOYED) != 0;
+					String spadeTag = jackDmg ? "SPADE DMG" : (deployed ? "SPADE OK" : "SPADE UP");
+					int spadeCol = jackDmg ? COLOR_ALERT : (deployed ? COLOR_READY : COLOR_WARN);
+					gfx.text(font, spadeTag, cx + 26, cy + 28, spadeCol);
+				}
+			}
 			case RU_TSHSM -> {
 				// Classic Soviet TShSM analog sight: heavy outer T-posts + chevron-tree drop axis.
 				drawShadowedHLine(gfx, cx - 90, cx - 28, cy, reticleColor);
@@ -887,6 +1098,47 @@ public final class Sector0HudRenderer {
 				drawChevron(gfx, cx, cy, 5, reticleColor);
 				gfx.verticalLine(cx, cy + 7, ladderBottom, reticleColor);
 			}
+			case MLRS_QUADRANT -> {
+				// BM-21 Grad / M142 HIMARS quadrant sight: crisp quadrant ticks + hull-relative cab-hazard arc.
+				drawShadowedHLine(gfx, cx - 76, cx - 10, cy, reticleColor);
+				drawShadowedHLine(gfx, cx + 10, cx + 76, cy, reticleColor);
+				for (int m : new int[] {-64, -48, -32, -16, 16, 32, 48, 64}) {
+					int halfT = (Math.abs(m) % 32 == 0) ? 4 : 2;
+					gfx.verticalLine(cx + m, cy - halfT, cy + halfT, reticleColor);
+				}
+				gfx.verticalLine(cx, cy - 32, cy - 10, reticleColor);
+				gfx.verticalLine(cx, cy + 10, cy + 32, reticleColor);
+				drawCornerBrackets(gfx, cx - 6, cy - 6, 12, 12, 3, reticleColor);
+
+				// Top hull-relative azimuth bar showing cab-exclusion hazard zone & current pod yaw caret.
+				CabExclusionZoneDef cabZone = (spec != null && spec.indirectFire() != null)
+					? spec.indirectFire().cabExclusionZone()
+					: null;
+				boolean cabHazard = curr != null && (curr.extFlags() & Sector0Flags.EXT_FLAG_CAB_HAZARD) != 0;
+				float relYawDeg = curr != null && Float.isFinite(curr.turretYawRad())
+					? (float) wrapDegrees(Math.toDegrees(-curr.turretYawRad()))
+					: 0.0f;
+				int tapeHalfW = 54;
+				int tapeY = cy - 42;
+				gfx.horizontalLine(cx - tapeHalfW, cx + tapeHalfW, tapeY, withAlpha(reticleColor, 0.75f));
+				if (cabZone != null && cabZone.yawHalfDeg() > 0.5f) {
+					int hazHalfPx = Math.max(4, Math.round(Math.clamp(cabZone.yawHalfDeg() / 90.0f, 0.0f, 1.0f) * tapeHalfW));
+					int hazCol = cabHazard ? 0xCCEE3838 : 0x66E86438;
+					gfx.fill(cx - hazHalfPx, tapeY - 2, cx + hazHalfPx + 1, tapeY + 3, hazCol);
+				}
+				int yawCaretX = Math.clamp(cx + Math.round((relYawDeg / 90.0f) * tapeHalfW), cx - tapeHalfW, cx + tapeHalfW);
+				gfx.verticalLine(yawCaretX, tapeY - 5, tapeY + 4, cabHazard ? COLOR_ALERT : COLOR_READY);
+
+				boolean inCabArc = cabZone != null && Math.abs(relYawDeg) <= cabZone.yawHalfDeg();
+				drawElevationScale(
+					gfx, font, cx + 64, cy, 34, pitchDeg, minPitchDeg, maxPitchDeg,
+					reticleColor, false, inCabArc ? cabZone.minPitchDeg() : Float.NaN
+				);
+				if (cabHazard) {
+					gfx.centeredText(font, "CAB HAZARD", cx, cy + 38, COLOR_ALERT);
+				}
+				return;
+			}
 		}
 
 		int lastLabelY = cy + 2;
@@ -897,7 +1149,7 @@ public final class Sector0HudRenderer {
 			if (dropPx < 6 || ty > ladderBottom - 2) {
 				continue;
 			}
-			if (style == ReticleStyle.RU_TSHSM) {
+			if (style == ReticleStyle.RU_TSHSM || style == ReticleStyle.RU_ARTILLERY) {
 				drawChevron(gfx, cx, ty, 3, reticleColor);
 			} else {
 				gfx.horizontalLine(cx - 5, cx + 5, ty, reticleColor);
@@ -911,6 +1163,45 @@ public final class Sector0HudRenderer {
 				lastLabelY = ty;
 			}
 		}
+	}
+
+	private static void drawElevationScale(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		int sx,
+		int cy,
+		int halfH,
+		float pitchDeg,
+		float minPitchDeg,
+		float maxPitchDeg,
+		int color,
+		boolean ticksLeft,
+		float hazardBelowDeg
+	) {
+		int topY = cy - halfH;
+		int botY = cy + halfH;
+		gfx.verticalLine(sx, topY, botY, withAlpha(color, 0.8f));
+		float span = Math.max(10.0f, maxPitchDeg - minPitchDeg);
+		int tickSign = ticksLeft ? -1 : 1;
+		for (int i = 0; i <= 4; i++) {
+			int ty = botY - Math.round((halfH * 2.0f) * (i / 4.0f));
+			int x0 = Math.min(sx, sx + tickSign * 4);
+			int x1 = Math.max(sx, sx + tickSign * 4);
+			gfx.horizontalLine(x0, x1, ty, color);
+		}
+		if (Float.isFinite(hazardBelowDeg) && hazardBelowDeg > minPitchDeg) {
+			float hazFrac = Math.clamp((hazardBelowDeg - minPitchDeg) / span, 0.0f, 1.0f);
+			int hazTopY = botY - Math.round(hazFrac * (halfH * 2.0f));
+			gfx.fill(sx - 1, hazTopY, sx + 2, botY + 1, 0xAAE83838);
+		}
+		float frac = Math.clamp((pitchDeg - minPitchDeg) / span, 0.0f, 1.0f);
+		int py = botY - Math.round(frac * (halfH * 2.0f));
+		int px0 = Math.min(sx, sx + tickSign * 7);
+		int px1 = Math.max(sx, sx + tickSign * 7);
+		gfx.horizontalLine(px0, px1, py, TEXT_BRIGHT);
+		String elTxt = String.format(Locale.ROOT, "%+.0f\u00B0", pitchDeg);
+		int tx = ticksLeft ? (sx - 10 - font.width(elTxt)) : (sx + 10);
+		gfx.text(font, elTxt, tx, py - 4, color);
 	}
 
 	private static void drawChevron(GuiGraphicsExtractor gfx, int cx, int tipY, int size, int color) {
@@ -1217,9 +1508,12 @@ public final class Sector0HudRenderer {
 			float viewPitchRad = 0.76f; // ~43.5 deg high 3/4 isometric War Thunder view
 
 			VehicleSpec spec = va.spec();
-			Map<String, ModuleVisualState> visualStates = buildLiveModuleVisualStates(spec, curr.moduleHealth(), flags, crewMask);
+			Map<String, ModuleVisualState> visualStates = buildLiveModuleVisualStates(
+				spec, curr.moduleHealth(), flags, curr.extFlags(), crewMask
+			);
 			DamageVisualTier leftTrackTier = resolveLiveTrackTier("left_track", curr.moduleHealth());
 			DamageVisualTier rightTrackTier = resolveLiveTrackTier("right_track", curr.moduleHealth());
+			Map<String, DamageVisualTier> boneDamageTiers = VehicleXRayPipRenderer.buildModuleBoneDamageTiers(spec, visualStates);
 
 			List<InternalBox> internalBoxes = VehicleXRay3DMeshBuilder.buildInternalModules(
 				spec, interp.hullBones(), visualStates,
@@ -1243,7 +1537,8 @@ public final class Sector0HudRenderer {
 				viewPitchRad,
 				1.0f,
 				false,
-				null
+				null,
+				boneDamageTiers
 			);
 			gfx.guiRenderState.addPicturesInPictureState(
 				new OwnTankHologramState(scene, hx, hy, hx + hw, hy + hh, pipScale, null)
@@ -1724,6 +2019,7 @@ public final class Sector0HudRenderer {
 		Map<String, ModuleVisualState> visualStates = buildHitcamModuleVisualStates(spec, hit, targetHealth, modReveal);
 		DamageVisualTier leftTrackTier = resolveHitcamTrackTier("left_track", hit, targetHealth, modReveal);
 		DamageVisualTier rightTrackTier = resolveHitcamTrackTier("right_track", hit, targetHealth, modReveal);
+		Map<String, DamageVisualTier> boneDamageTiers = VehicleXRayPipRenderer.buildModuleBoneDamageTiers(spec, visualStates);
 
 		List<InternalBox> internalBoxes = VehicleXRay3DMeshBuilder.buildInternalModules(
 			spec, hullBones, visualStates, -1, -1, true
@@ -1761,7 +2057,8 @@ public final class Sector0HudRenderer {
 			viewPitchRad,
 			alpha,
 			true,
-			ballistics
+			ballistics,
+			boneDamageTiers
 		);
 		gfx.guiRenderState.addPicturesInPictureState(
 			new XRayHitcamState(hitScene, x0 + 1, boxY, x0 + boxW - 1, boxY + boxH, pipScale, null)
@@ -1823,10 +2120,242 @@ public final class Sector0HudRenderer {
 		}
 	}
 
+	static QuadrantHudInfo buildQuadrantHudInfo(
+		VehicleSpec spec,
+		VehicleState curr,
+		int manualChargeIndex,
+		int manualArc,
+		int manualSalvoCount
+	) {
+		Objects.requireNonNull(spec, "spec");
+		Objects.requireNonNull(curr, "curr");
+		IndirectFireSpec ind = spec.indirectFire();
+		int ext = curr.extFlags();
+
+		float hullYaw = Float.isFinite(curr.yawRad()) ? curr.yawRad() : 0.0f;
+		float turretYaw = Float.isFinite(curr.turretYawRad()) ? curr.turretYawRad() : 0.0f;
+		float rawAzDeg = (float) Math.toDegrees(-(hullYaw + turretYaw));
+		float azDeg = ((rawAzDeg % 360.0f) + 360.0f) % 360.0f;
+		int fullMils = spec.nation() == NationId.RU ? 6000 : 6400;
+		int azMils = Math.floorMod(Math.round(azDeg * (fullMils / 360.0f)), fullMils);
+		float elDeg = Float.isFinite(curr.turretPitchRad()) ? (float) Math.toDegrees(curr.turretPitchRad()) : 0.0f;
+
+		String modeTag = "";
+		if (ind != null) {
+			if (ind.mlrsMode() != MlrsFireMode.NONE) {
+				if ((ext & Sector0Flags.EXT_FLAG_SALVO_ACTIVE) != 0 && curr.remainingSalvoRounds() > 0) {
+					modeTag = "FIRING x" + curr.remainingSalvoRounds();
+				} else {
+					int salvo = manualSalvoCount > 0
+						? manualSalvoCount
+						: (!ind.salvoPresets().isEmpty() ? ind.salvoPresets().getFirst() : 1);
+					modeTag = ind.allowHighAngle()
+						? "SALVO x" + salvo + (manualArc == VehicleInputController.ARC_HIGH ? " HI" : " LO")
+						: "SALVO x" + salvo;
+				}
+			} else {
+				String chargeTag = manualChargeIndex == VehicleInputController.CHARGE_AUTO
+					? ("AUTO(C" + (Math.max(0, curr.activeChargeIndex()) + 1) + ")")
+					: ("C" + (Math.max(0, manualChargeIndex) + 1));
+				String arcTag = ind.allowHighAngle()
+					? (manualArc == VehicleInputController.ARC_HIGH ? " HIGH" : " LOW")
+					: "";
+				String mrsiTag = (ext & Sector0Flags.EXT_FLAG_MRSI_ACTIVE) != 0 ? " MRSI" : "";
+				modeTag = chargeTag + arcTag + mrsiTag;
+			}
+		}
+
+		String deployLabel = "";
+		float deployProgress = 0.0f;
+		boolean showDeployBar = false;
+		if (spec.deploy() != null && spec.deploy().kind() != DeployKind.NONE) {
+			deployProgress = Float.isFinite(curr.deployProgress()) ? Math.clamp(curr.deployProgress(), 0.0f, 1.0f) : 0.0f;
+			if ((ext & Sector0Flags.EXT_FLAG_DEPLOYED) != 0) {
+				deployLabel = "DEPLOYED";
+				deployProgress = 1.0f;
+			} else if ((ext & Sector0Flags.EXT_FLAG_DEPLOYING) != 0) {
+				deployLabel = "DEPLOYING " + Math.round(deployProgress * 100.0f) + "%";
+				showDeployBar = true;
+			} else if ((ext & Sector0Flags.EXT_FLAG_UNDEPLOYING) != 0) {
+				deployLabel = "STOWING " + Math.round(deployProgress * 100.0f) + "%";
+				showDeployBar = true;
+			} else {
+				deployLabel = "[N] DEPLOY";
+			}
+		}
+
+		String podReloadLabel = "";
+		float podReloadProgress = 0.0f;
+		boolean showPodReloadBar = false;
+		if (ind != null && ind.podReload() != null) {
+			podReloadProgress = Float.isFinite(curr.podReloadProgress()) ? Math.clamp(curr.podReloadProgress(), 0.0f, 1.0f) : 0.0f;
+			if ((ext & Sector0Flags.EXT_FLAG_POD_RELOADING) != 0) {
+				podReloadLabel = "RELOAD " + Math.round(podReloadProgress * 100.0f) + "%";
+				showPodReloadBar = true;
+			} else {
+				podReloadLabel = "[O] RELOAD";
+			}
+		}
+
+		List<String> warnings = new ArrayList<>(4);
+		if ((ext & Sector0Flags.EXT_FLAG_CAB_HAZARD) != 0) {
+			warnings.add("CAB HAZARD");
+		}
+		if ((ext & Sector0Flags.EXT_FLAG_POD_DISABLED) != 0) {
+			warnings.add("POD DISABLED");
+		}
+		if ((ext & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0) {
+			warnings.add("FCC DISABLED");
+		}
+		if ((ext & Sector0Flags.EXT_FLAG_JACK_DISABLED) != 0) {
+			warnings.add("JACK DISABLED");
+		}
+		String primaryWarning = warnings.isEmpty() ? "" : warnings.getFirst();
+		boolean showMapHint = ind != null && ind.supportsArtilleryMap();
+
+		return new QuadrantHudInfo(
+			azDeg, azMils, elDeg, modeTag,
+			deployLabel, deployProgress, showDeployBar,
+			podReloadLabel, podReloadProgress, showPodReloadBar,
+			warnings, primaryWarning, showMapHint
+		);
+	}
+
+	static SpotHudState buildSpotHudState(SpotFeedback feedback, float cooldownRemainingS, float feedbackAgeS) {
+		float cd = Float.isFinite(cooldownRemainingS) ? Math.max(0.0f, cooldownRemainingS) : 0.0f;
+		float age = Float.isFinite(feedbackAgeS) ? feedbackAgeS : Float.POSITIVE_INFINITY;
+		float totalCd = feedback != null && Float.isFinite(feedback.cooldownS()) && feedback.cooldownS() > 0.01f
+			? feedback.cooldownS()
+			: 5.0f;
+		float ratio = Math.clamp(cd / totalCd, 0.0f, 1.0f);
+
+		if (feedback != null && age >= 0.0f && age <= SPOT_FEEDBACK_WINDOW_S) {
+			if (feedback.hit()) {
+				return new SpotHudState(true, "[X] SPOTTED", COLOR_READY, ratio);
+			}
+			return new SpotHudState(true, "[X] NO TARGET", COLOR_WARN, ratio);
+		}
+		if (cd > 0.01f) {
+			return new SpotHudState(true, String.format(Locale.ROOT, "SPOT CD %.1fs", cd), TEXT_MUTED, ratio);
+		}
+		return new SpotHudState(false, "", TEXT_DIM, 0.0f);
+	}
+
+	private static void renderQuadrantStrip(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		VehicleSpec spec,
+		VehicleState curr,
+		VehicleInputController controller,
+		HudRect rect
+	) {
+		recordQaHudRect(rect);
+		QuadrantHudInfo info = buildQuadrantHudInfo(
+			spec, curr,
+			controller.manualChargeIndex(),
+			controller.manualArc(),
+			controller.manualSalvoCount()
+		);
+
+		int x = rect.x();
+		int y = rect.y();
+		int w = rect.w();
+		int h = rect.h();
+		int rightEdge = x + w - 4;
+		boolean hasWarn = !info.primaryWarning().isEmpty();
+		boolean deployed = (curr.extFlags() & Sector0Flags.EXT_FLAG_DEPLOYED) != 0;
+
+		gfx.fill(x, y, x + w, y + h, hasWarn ? 0x94240B0D : PILL_BG);
+		int topBorder = hasWarn ? COLOR_ALERT : (deployed ? COLOR_READY : HAIRLINE_MUTED);
+		gfx.horizontalLine(x, x + w - 1, y, topBorder);
+
+		// Row 1: AZ deg (mils) · EL deg   ...   [M] MAP
+		int row1Y = y + 2;
+		String azEl = String.format(
+			Locale.ROOT, "AZ %05.1f\u00B0 (%04dm)  EL %+.1f\u00B0",
+			info.azimuthDeg(), info.azimuthMils(), info.elevationDeg()
+		);
+		int mapRightLimit = rightEdge;
+		if (info.showMapHint()) {
+			boolean fccOff = (curr.extFlags() & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0;
+			String mapHint = "[M] MAP";
+			int mw = font.width(mapHint);
+			if (x + 4 + font.width(azEl) + 6 + mw <= rightEdge) {
+				gfx.text(font, mapHint, rightEdge - mw, row1Y, fccOff ? COLOR_ALERT : COLOR_CYAN);
+				mapRightLimit = rightEdge - mw - 6;
+			}
+		}
+		if (x + 4 + font.width(azEl) > mapRightLimit) {
+			azEl = String.format(Locale.ROOT, "AZ %03.0f\u00B0/%04dm EL %+.0f\u00B0", info.azimuthDeg(), info.azimuthMils(), info.elevationDeg());
+		}
+		gfx.text(font, azEl, x + 4, row1Y, TEXT_BRIGHT);
+
+		// Row 2: Charge/Salvo mode · Deploy status/bar · Pod reload status/bar   ...   Primary red warning chip
+		int row2Y = y + 13;
+		int warnLeftLimit = rightEdge;
+		if (hasWarn) {
+			String warn = info.primaryWarning();
+			int ww = font.width(warn) + 6;
+			int wx = Math.max(x + 4, rightEdge - ww + 2);
+			gfx.fill(wx - 2, row2Y - 1, rightEdge + 2, row2Y + 9, 0xCC3C0A0E);
+			gfx.text(font, warn, wx + 1, row2Y, COLOR_ALERT);
+			warnLeftLimit = wx - 6;
+		}
+
+		int cursor = x + 4;
+		if (!info.modeTag().isEmpty()) {
+			cursor = drawChipIfFits(gfx, font, cursor, row2Y, warnLeftLimit, info.modeTag(), COLOR_CYAN);
+		}
+		if (!info.deployLabel().isEmpty()) {
+			int depCol = deployed ? COLOR_READY : (info.showDeployBar() ? COLOR_WARN : TEXT_MUTED);
+			int startX = cursor;
+			cursor = drawChipIfFits(gfx, font, cursor, row2Y, warnLeftLimit, info.deployLabel(), depCol);
+			if (info.showDeployBar() && cursor > startX) {
+				int barW = Math.max(12, cursor - startX - 5);
+				gfx.fill(startX, y + h - 2, startX + Math.round(barW * info.deployProgress()), y + h, COLOR_WARN);
+			}
+		}
+		if (!info.podReloadLabel().isEmpty()) {
+			int rldCol = info.showPodReloadBar() ? COLOR_WARN : TEXT_MUTED;
+			int startX = cursor;
+			cursor = drawChipIfFits(gfx, font, cursor, row2Y, warnLeftLimit, info.podReloadLabel(), rldCol);
+			if (info.showPodReloadBar() && cursor > startX) {
+				int barW = Math.max(12, cursor - startX - 5);
+				gfx.fill(startX, y + h - 2, startX + Math.round(barW * info.podReloadProgress()), y + h, COLOR_WARN);
+			}
+		}
+	}
+
+	private static void renderSpotPill(GuiGraphicsExtractor gfx, Font font, SpotHudState state, HudRect rect) {
+		recordQaHudRect(rect);
+		int x = rect.x();
+		int y = rect.y();
+		int w = rect.w();
+		int h = rect.h();
+		gfx.fill(x, y, x + w, y + h, PILL_BG);
+		if (state.cooldownRatio() > 0.01f) {
+			int barW = Math.round(w * state.cooldownRatio());
+			gfx.fill(x, y + h - 2, x + barW, y + h, withAlpha(state.colorArgb(), 0.85f));
+		} else {
+			gfx.horizontalLine(x, x + w - 1, y + h - 1, state.colorArgb());
+		}
+		gfx.centeredText(font, state.text(), x + w / 2, y + 2, state.colorArgb());
+	}
+
 	static Map<String, ModuleVisualState> buildLiveModuleVisualStates(
 		VehicleSpec spec,
 		List<ModuleStatusEntry> moduleHealth,
 		int flags,
+		int crewAliveMask
+	) {
+		return buildLiveModuleVisualStates(spec, moduleHealth, flags, 0, crewAliveMask);
+	}
+
+	static Map<String, ModuleVisualState> buildLiveModuleVisualStates(
+		VehicleSpec spec,
+		List<ModuleStatusEntry> moduleHealth,
+		int flags,
+		int extFlags,
 		int crewAliveMask
 	) {
 		Map<String, ModuleStatusEntry> byId = new HashMap<>();
@@ -1850,6 +2379,12 @@ public final class Sector0HudRenderer {
 			} else if (mod.kind() == ModuleKind.CANNON_BARREL && (flags & Sector0Flags.FLAG_BARREL_RUPTURED) != 0) {
 				tier = DamageVisualTier.DESTROYED;
 			} else if (mod.kind() == ModuleKind.OPTICS && (flags & Sector0Flags.FLAG_OPTICS_DAMAGED) != 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.FIRE_CONTROL_COMPUTER && (extFlags & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.STABILIZER_JACK && (extFlags & Sector0Flags.EXT_FLAG_JACK_DISABLED) != 0) {
+				tier = DamageVisualTier.DESTROYED;
+			} else if (mod.kind() == ModuleKind.ROCKET_POD && (extFlags & Sector0Flags.EXT_FLAG_POD_DISABLED) != 0) {
 				tier = DamageVisualTier.DESTROYED;
 			} else if (mod.kind() == ModuleKind.DRIVER && (crewAliveMask & 0b0001) == 0) {
 				tier = DamageVisualTier.DESTROYED;
@@ -1974,10 +2509,14 @@ public final class Sector0HudRenderer {
 			return null;
 		}
 		String lower = shellId.toLowerCase(Locale.ROOT);
-		// Check APHE before HE so ids ending in "_aphe" do not match endsWith("he").
+		// Check specialized artillery/MLRS & APHE tags before generic HE so ids never collide.
+		if (lower.contains("m31") || lower.contains("gmlrs")) return ShellKind.GUIDED_ROCKET;
+		if (lower.contains("9m22") || lower.contains("rocket") || lower.contains("grad")) return ShellKind.ROCKET;
+		if (lower.contains("excalibur") || lower.contains("m982") || lower.contains("krasnopol") || lower.contains("3of39")) return ShellKind.GUIDED_ARTILLERY;
+		if (lower.contains("smoke") || lower.startsWith("dm105") || lower.startsWith("3d4")) return ShellKind.SMOKE_SHELL;
 		if (lower.contains("aphe") || lower.startsWith("br412")) return ShellKind.APHE;
 		if (lower.contains("heat") || lower.contains("m830") || lower.startsWith("3bk") || lower.startsWith("dm12")) return ShellKind.HEAT;
-		if (lower.contains("_he") || lower.contains("m908") || lower.endsWith("he") || lower.startsWith("3of") || lower.startsWith("of412") || lower.startsWith("dm11")) return ShellKind.HE;
+		if (lower.contains("_he") || lower.contains("m908") || lower.endsWith("he") || lower.startsWith("3of") || lower.startsWith("of412") || lower.startsWith("dm11") || lower.startsWith("l15a2")) return ShellKind.HE;
 		if (lower.contains("762") || lower.contains("127") || lower.contains("145")) return ShellKind.BULLET;
 		if (lower.contains("apfsds") || lower.contains("m829") || lower.startsWith("3bm") || lower.startsWith("dm63")) return ShellKind.APFSDS;
 		return null;

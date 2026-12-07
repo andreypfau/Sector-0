@@ -745,6 +745,250 @@ class VehicleHologramAndHudTest {
 		assertEquals(ArmorPenetrationPreview.PenVerdict.NONE, miss.verdict());
 	}
 
+	@Test
+	void formatsModeAQuadrantTelemetryExtFlagsBannersSpotPillAndZeroOverlapLayout() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleAssets pzh = assets.get("pzh_2000");
+		VehicleAssets msta = assets.get("msta_s_2s19m2");
+		VehicleAssets grad = assets.get("bm21_grad");
+		VehicleAssets himars = assets.get("m142_himars");
+
+		// 1) PzH 2000: NATO 6400 mils, charge/arc/MRSI, FCC_DISABLED banner, DeployKind.NONE -> no deploy prompt.
+		var pzhState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			1, 10, new double[] {0, 64, 0}, new float[3],
+			0.0f, 0.0f, 0.0f,
+			(float) Math.toRadians(-45.0), (float) Math.toRadians(32.5), 0f, 0f,
+			(byte) 0, 900f, new float[7], new float[7], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 0, 60, 8, 2, 0b1111, List.of(),
+			0, new int[] {40, 12, 8}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(),
+			0L, Sector0Flags.EXT_FLAG_FCC_DISABLED | Sector0Flags.EXT_FLAG_MRSI_ACTIVE, 0.0f, 0.0f, 0.0f, 1, 0
+		);
+		var pzhQuad = Sector0HudRenderer.buildQuadrantHudInfo(pzh.spec(), pzhState, 1, 1, 1);
+		assertEquals(45.0f, pzhQuad.azimuthDeg(), 0.2f);
+		assertEquals(800, pzhQuad.azimuthMils(), 2);
+		assertEquals(32.5f, pzhQuad.elevationDeg(), 0.2f);
+		assertTrue(pzhQuad.modeTag().contains("C2"), "expected C2 tag, got " + pzhQuad.modeTag());
+		assertTrue(pzhQuad.modeTag().contains("HIGH"), "expected HIGH arc tag, got " + pzhQuad.modeTag());
+		assertTrue(pzhQuad.modeTag().contains("MRSI"), "expected MRSI tag, got " + pzhQuad.modeTag());
+		assertEquals("", pzhQuad.deployLabel(), "PzH 2000 (DeployKind.NONE) should omit deploy label");
+		assertTrue(pzhQuad.warningChips().contains("FCC DISABLED"));
+		assertTrue(pzhQuad.showMapHint());
+
+		// 2) Msta-S: RU 6000 mils, deploying progress + deployed state.
+		var mstaDeploying = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			2, 11, new double[] {0, 64, 0}, new float[3],
+			0.0f, 0.0f, 0.0f,
+			(float) Math.toRadians(-90.0), (float) Math.toRadians(15.0), 0f, 0f,
+			(byte) 0, 900f, new float[6], new float[6], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 0, 50, 6, 2, 0b1111, List.of(),
+			0, new int[] {32, 10, 8}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(),
+			0L, Sector0Flags.EXT_FLAG_DEPLOYING, 0.65f, 0.0f, 0.0f, 2, 0
+		);
+		var mstaQuad = Sector0HudRenderer.buildQuadrantHudInfo(msta.spec(), mstaDeploying, 0xFF, 0, 1);
+		assertEquals(90.0f, mstaQuad.azimuthDeg(), 0.2f);
+		assertEquals(1500, mstaQuad.azimuthMils(), 2, "RU vehicles must format 6000-mil compass");
+		assertTrue(mstaQuad.deployLabel().contains("DEPLOYING 65%"), "got " + mstaQuad.deployLabel());
+		assertTrue(mstaQuad.showDeployBar());
+
+		// 3) BM-21 Grad: CAB_HAZARD + POD_DISABLED + POD_RELOADING + SALVO x12.
+		var gradState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			3, 12, new double[] {0, 64, 0}, new float[3],
+			0.0f, 0.0f, 0.0f, 0.0f, (float) Math.toRadians(8.0), 0f, 0f,
+			(byte) 0, 900f, new float[0], new float[0], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 0, 40, 0, 2, 0b1011, List.of(),
+			0, new int[] {40}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(),
+			0L,
+			Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_CAB_HAZARD
+				| Sector0Flags.EXT_FLAG_POD_RELOADING | Sector0Flags.EXT_FLAG_POD_DISABLED,
+			1.0f, 0.0f, 0.42f, 0, 0
+		);
+		var gradQuad = Sector0HudRenderer.buildQuadrantHudInfo(grad.spec(), gradState, 0xFF, 0, 12);
+		assertEquals("DEPLOYED", gradQuad.deployLabel());
+		assertTrue(gradQuad.podReloadLabel().contains("42%"), "got " + gradQuad.podReloadLabel());
+		assertTrue(gradQuad.showPodReloadBar());
+		assertTrue(gradQuad.modeTag().contains("12"), "expected salvo 12, got " + gradQuad.modeTag());
+		assertTrue(gradQuad.warningChips().contains("CAB HAZARD"));
+		assertTrue(gradQuad.warningChips().contains("POD DISABLED"));
+		assertEquals("CAB HAZARD", gradQuad.primaryWarning());
+
+		// 4) HIMARS: NATO mils + FCC_DISABLED + CAB_HAZARD.
+		var himarsState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			4, 13, new double[] {0, 64, 0}, new float[3],
+			0.0f, 0.0f, 0.0f, 0.0f, (float) Math.toRadians(10.0), 0f, 0f,
+			(byte) 0, 900f, new float[0], new float[0], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 0, 6, 0, 2, 0b1011, List.of(),
+			0, new int[] {6}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(),
+			0L, Sector0Flags.EXT_FLAG_CAB_HAZARD | Sector0Flags.EXT_FLAG_FCC_DISABLED, 0.0f, 0.0f, 0.0f, 0, 6
+		);
+		var himarsQuad = Sector0HudRenderer.buildQuadrantHudInfo(himars.spec(), himarsState, 0xFF, 1, 6);
+		assertTrue(himarsQuad.warningChips().contains("CAB HAZARD"));
+		assertTrue(himarsQuad.warningChips().contains("FCC DISABLED"));
+
+		// 5) Spot cooldown & feedback pill states.
+		assertFalse(Sector0HudRenderer.buildSpotHudState(null, 0.0f, 99.0f).visible());
+		var hitFeedback = new com.sector0.client.protocol.Sector0Messages.SpotFeedback(true, 5.0f, Optional.of(5), Optional.empty());
+		var spotted = Sector0HudRenderer.buildSpotHudState(hitFeedback, 4.2f, 0.8f);
+		assertTrue(spotted.visible());
+		assertTrue(spotted.text().contains("SPOTTED"), "got " + spotted.text());
+
+		var missFeedback = new com.sector0.client.protocol.Sector0Messages.SpotFeedback(false, 5.0f, Optional.empty(), Optional.empty());
+		var missed = Sector0HudRenderer.buildSpotHudState(missFeedback, 4.4f, 0.6f);
+		assertTrue(missed.visible());
+		assertTrue(missed.text().contains("NO TARGET"), "got " + missed.text());
+
+		var cooling = Sector0HudRenderer.buildSpotHudState(hitFeedback, 3.4f, 2.5f);
+		assertTrue(cooling.visible());
+		assertTrue(cooling.text().contains("SPOT CD 3.4s"), "got " + cooling.text());
+
+		// 6) Three new ReticleStyles resolve distinct daytime colors.
+		int natoArtCol = Sector0HudRenderer.resolveReticleColor(com.sector0.client.model.VehicleSpec.ReticleStyle.NATO_ARTILLERY, false, false);
+		int ruArtCol = Sector0HudRenderer.resolveReticleColor(com.sector0.client.model.VehicleSpec.ReticleStyle.RU_ARTILLERY, false, false);
+		int mlrsCol = Sector0HudRenderer.resolveReticleColor(com.sector0.client.model.VehicleSpec.ReticleStyle.MLRS_QUADRANT, false, false);
+		assertNotEquals(natoArtCol, ruArtCol);
+		assertNotEquals(ruArtCol, mlrsCol);
+
+		// 7) Zero HUD overlaps across all 9 resolutions when BOTH quadrant strip and spot pill are active!
+		int[][] viewports = {
+			{427, 240}, {480, 270}, {640, 360}, {853, 360}, {960, 540},
+			{1280, 540}, {1280, 720}, {1920, 1080}, {2560, 1080}
+		};
+		for (int[] vp : viewports) {
+			HudLayout seated3p = Sector0HudRenderer.computeLayout(
+				vp[0], vp[1], true, false, 0, true, true, false, 0, true, true, 78
+			);
+			assertNoOverlapsAndInScreen("artillery-3p " + vp[0] + "x" + vp[1], seated3p, vp[0], vp[1]);
+			assertNotNull(seated3p.quadrant());
+			assertNotNull(seated3p.spotPill());
+
+			HudLayout seated1p = Sector0HudRenderer.computeLayout(
+				vp[0], vp[1], true, true, 118, true, true, false, 0, true, true, 78
+			);
+			assertNoOverlapsAndInScreen("artillery-1p " + vp[0] + "x" + vp[1], seated1p, vp[0], vp[1]);
+			assertNotNull(seated1p.quadrant());
+			assertNotNull(seated1p.spotPill());
+
+			HudLayout onFoot = Sector0HudRenderer.computeLayout(
+				vp[0], vp[1], false, false, 0, true, true, true, 148, false, true, 78
+			);
+			assertNoOverlapsAndInScreen("spot-onfoot " + vp[0] + "x" + vp[1], onFoot, vp[0], vp[1]);
+			assertNotNull(onFoot.spotPill());
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+		"pzh_2000,      7, 0, 60, false",
+		"msta_s_2s19m2, 6, 0, 50, false",
+		"bm21_grad,     0, 0, 40, true",
+		"m142_himars,   0, 0,  6, true"
+	})
+	void projects2DHologramAnd3DXRayPipCleanlyAcrossAllFourArtilleryAndMlrsVehicles(
+		String specId, int trackWheelCount, int bustleAmmo, int hullAmmo, boolean wheeled
+	) {
+		VehicleAssets va = new VehicleAssetRegistry().get(specId);
+		int w = VehicleHologramRenderer.DEFAULT_WIDTH;
+		int h = VehicleHologramRenderer.DEFAULT_HEIGHT;
+
+		// 1) 2D Hologram across all 4 cardinal yaw angles stays strictly in bounds with zero NPE.
+		for (int deg : new int[] {0, 90, 180, 270}) {
+			ProjectedHologram holo = VehicleHologramRenderer.project(
+				va.spec(), va.geo(), (float) Math.toRadians(deg), 0.25f,
+				List.of(), 0, Sector0Flags.EXT_FLAG_DEPLOYED, 0b1111, w, h
+			);
+			assertAllQuadsInBounds(holo, w, h);
+			assertFalse(holo.hullQuads().isEmpty());
+			assertFalse(holo.moduleQuads().isEmpty());
+			if (wheeled) {
+				assertEquals(6, holo.trackQuads().size(), "6x6 wheeled hologram must draw 6 individual tires on " + specId);
+			} else {
+				assertEquals(2, holo.trackQuads().size(), "tracked SPG hologram must draw 2 tracks on " + specId);
+			}
+		}
+
+		// 2) Damage response for WheelTire / RocketPod / StabilizerJack / FireControlComputer in 2D hologram & 3D PiP!
+		List<ModuleStatusEntry> damaged = wheeled
+			? List.of(
+				new ModuleStatusEntry("wheel_tire_fl", 0.65f, false),
+				new ModuleStatusEntry("wheel_tire_rr", 0.0f, true),
+				new ModuleStatusEntry("rocket_pod_main", 0.35f, false),
+				new ModuleStatusEntry("outrigger_jacks", 0.0f, true),
+				new ModuleStatusEntry("fire_control_computer", 0.0f, true)
+			)
+			: List.of(
+				new ModuleStatusEntry("fire_control_computer", 0.0f, true)
+			);
+		int extFlags = wheeled
+			? (Sector0Flags.EXT_FLAG_POD_DISABLED | Sector0Flags.EXT_FLAG_JACK_DISABLED | Sector0Flags.EXT_FLAG_FCC_DISABLED)
+			: (Sector0Flags.EXT_FLAG_FCC_DISABLED | Sector0Flags.EXT_FLAG_JACK_DISABLED);
+
+		ProjectedHologram dmgHolo = VehicleHologramRenderer.project(
+			va.spec(), va.geo(), 0.0f, 0.0f, damaged, 0, extFlags, 0b1111, w, h
+		);
+		assertAllQuadsInBounds(dmgHolo, w, h);
+		assertEquals(
+			VehicleHologramRenderer.moduleFillColor(HealthTier.DESTROYED, false),
+			firstGroupFill(dmgHolo.moduleQuads(), "fire_control_computer"),
+			"FCC must display DESTROYED when EXT_FLAG_FCC_DISABLED is set on " + specId
+		);
+		if (wheeled) {
+			int flFill = firstGroupFill(dmgHolo.trackQuads(), "wheel_tire_fl");
+			int frFill = firstGroupFill(dmgHolo.trackQuads(), "wheel_tire_fr");
+			int rrFill = firstGroupFill(dmgHolo.trackQuads(), "wheel_tire_rr");
+			assertNotEquals(frFill, flFill, "damaged front-left tire must differ from intact front-right tire");
+			assertNotEquals(flFill, rrFill, "destroyed rear-right tire must differ from lightly damaged front-left tire");
+			assertEquals(
+				VehicleHologramRenderer.moduleFillColor(HealthTier.DESTROYED, false),
+				firstGroupFill(dmgHolo.moduleQuads(), "rocket_pod_main"),
+				"ROCKET_POD must show DESTROYED when EXT_FLAG_POD_DISABLED is set"
+			);
+			assertEquals(
+				VehicleHologramRenderer.moduleFillColor(HealthTier.DESTROYED, false),
+				firstGroupFill(dmgHolo.moduleQuads(), "outrigger_jacks"),
+				"STABILIZER_JACK must show DESTROYED when EXT_FLAG_JACK_DISABLED is set"
+			);
+		} else if ("msta_s_2s19m2".equals(specId)) {
+			assertEquals(
+				VehicleHologramRenderer.moduleFillColor(HealthTier.DESTROYED, false),
+				firstGroupFill(dmgHolo.moduleQuads(), "spade_jack"),
+				"Msta-S spade_jack must show DESTROYED when EXT_FLAG_JACK_DISABLED is set"
+			);
+		}
+
+		// 3) 3D X-Ray PiP mesh builder + bone damage tier map (handles tracksLeft==null on 6x6!).
+		RigPose pose = new RigPose(
+			0.3f, 0.4f, 0.0f, 0.0f,
+			new float[trackWheelCount], new float[trackWheelCount],
+			0.0f, 0.0f, false
+		);
+		Map<String, Matrix4f> bones = VehicleRigSolver.solveHullLocalBones(va.geo(), va.spec(), pose, 1.0f, 0.25f, 0.0f);
+		ModelBounds bounds = VehicleXRay3DMeshBuilder.computeModelBounds(va.geo(), va.spec(), bones);
+		assertTrue(bounds.radiusM() >= 2.8f && bounds.radiusM() <= 8.5f, "3D bounds radius out of range on " + specId + ": " + bounds.radiusM());
+
+		Map<String, ModuleVisualState> visualStates = Sector0HudRenderer.buildLiveModuleVisualStates(
+			va.spec(), damaged, 0, extFlags, 0b1111
+		);
+		assertEquals(DamageVisualTier.DESTROYED, visualStates.get("fire_control_computer").tier());
+		List<InternalBox> boxesFull = VehicleXRay3DMeshBuilder.buildInternalModules(va.spec(), bones, visualStates, bustleAmmo, hullAmmo, false);
+		List<InternalBox> boxesLow = VehicleXRay3DMeshBuilder.buildInternalModules(va.spec(), bones, visualStates, 0, 1, false);
+		assertFalse(boxesFull.isEmpty());
+		assertTrue(boxesFull.stream().anyMatch(b -> b.kind() == ModuleKind.FIRE_CONTROL_COMPUTER), "missing 3D FCC on " + specId);
+
+		Map<String, DamageVisualTier> boneTiers = VehicleXRayPipRenderer.buildModuleBoneDamageTiers(va.spec(), visualStates);
+		if (wheeled) {
+			assertTrue(boxesFull.stream().anyMatch(b -> b.kind() == ModuleKind.WHEEL_TIRE), "missing 3D wheel tires on " + specId);
+			assertTrue(boxesFull.stream().anyMatch(b -> b.kind() == ModuleKind.STABILIZER_JACK), "missing 3D outriggers on " + specId);
+			long fullPodBoxes = boxesFull.stream().filter(b -> "rocket_pod_main".equals(b.moduleId())).count();
+			long lowPodBoxes = boxesLow.stream().filter(b -> "rocket_pod_main".equals(b.moduleId())).count();
+			assertTrue(fullPodBoxes > lowPodBoxes, "RocketPod 3D rounds must deplete on " + specId);
+			assertEquals(DamageVisualTier.LIGHT, boneTiers.get("wheel_fl"));
+			assertEquals(DamageVisualTier.DESTROYED, boneTiers.get("wheel_rr"));
+			assertEquals(DamageVisualTier.DESTROYED, boneTiers.get("outrigger_left"));
+			assertEquals(DamageVisualTier.DESTROYED, boneTiers.get("outrigger_right"));
+		} else if ("msta_s_2s19m2".equals(specId)) {
+			assertEquals(DamageVisualTier.DESTROYED, boneTiers.get("spade_rear"));
+		}
+	}
+
 	private static int firstGroupFill(List<ProjectedQuad> quads, String groupId) {
 		for (ProjectedQuad q : quads) {
 			if (groupId.equals(q.groupId())) {

@@ -61,6 +61,7 @@ public final class ClientWorldState {
 	private static final float GRAVITY_MPS2 = 9.81f;
 	private static final float SMOKE_DRAG_PER_S = 1.2f;
 	private static final float PROJECTILE_MAX_AGE_S = 10.0f;
+	private static final float LONG_FLIGHT_PROJECTILE_MAX_AGE_S = 65.0f;
 	private static final int MAX_PROJECTILES = 512;
 	private static final int MAX_SMOKE_CLOUDS = 256;
 	private static final int MAX_PENDING_EVENTS = 512;
@@ -113,6 +114,7 @@ public final class ClientWorldState {
 		private final int guidanceMode;
 		private final String projectileModelId;
 		private final float renderScale;
+		private final float maxFlightTimeS;
 		private int flightPhase;
 		private double prevX;
 		private double prevY;
@@ -142,6 +144,9 @@ public final class ClientWorldState {
 			this.guidanceMode = spawn.guidanceMode();
 			this.projectileModelId = spawn.projectileModelId();
 			this.renderScale = spawn.renderScale();
+			this.maxFlightTimeS = (this.motorBurnS > 0.0f || this.guidanceMode != 0 || this.caliberMm >= 120.0f)
+				? LONG_FLIGHT_PROJECTILE_MAX_AGE_S
+				: PROJECTILE_MAX_AGE_S;
 			this.prevX = origin[0];
 			this.prevY = origin[1];
 			this.prevZ = origin[2];
@@ -172,18 +177,41 @@ public final class ClientWorldState {
 			prevX = x;
 			prevY = y;
 			prevZ = z;
-			x += vx * (double) dt;
-			y += vy * (double) dt;
-			z += vz * (double) dt;
-			vy -= GRAVITY_MPS2 * dt;
-			float speed = (float) Math.sqrt(vx * vx + vy * vy + vz * vz);
-			if (speed > 1e-3f && dragCoeff > 0.0f) {
-				float dragFactor = Math.clamp(1.0f - dragCoeff * speed * dt, 0.5f, 1.0f);
-				vx *= dragFactor;
-				vy *= dragFactor;
-				vz *= dragFactor;
+			float prevAge = ageSeconds;
+			float prevVx = vx;
+			float prevVy = vy;
+			float prevVz = vz;
+			float speed = (float) Math.sqrt(prevVx * prevVx + prevVy * prevVy + prevVz * prevVz);
+			float nextVx = prevVx;
+			float nextVy = prevVy;
+			float nextVz = prevVz;
+			// Match server step_guided_projectile: longitudinal rocket thrust along live velocity vector during motor burn.
+			if (Float.isFinite(motorBurnS) && prevAge < motorBurnS
+				&& Float.isFinite(motorAccelMps2) && motorAccelMps2 > 0.0f
+				&& speed > 1e-3f) {
+				float burnDt = Math.min(dt, motorBurnS - prevAge);
+				if (burnDt > 0.0f) {
+					float dv = motorAccelMps2 * burnDt;
+					float invSpd = 1.0f / speed;
+					nextVx += prevVx * invSpd * dv;
+					nextVy += prevVy * invSpd * dv;
+					nextVz += prevVz * invSpd * dv;
+				}
 			}
-			ageSeconds += dt;
+			if (speed > 1e-3f && Float.isFinite(dragCoeff) && dragCoeff > 0.0f) {
+				float dragFactor = 1.0f / (1.0f + dragCoeff * speed * dt);
+				nextVx *= dragFactor;
+				nextVy *= dragFactor;
+				nextVz *= dragFactor;
+			}
+			nextVy -= GRAVITY_MPS2 * dt;
+			x += (prevVx + nextVx) * 0.5 * (double) dt;
+			y += (prevVy + nextVy) * 0.5 * (double) dt;
+			z += (prevVz + nextVz) * 0.5 * (double) dt;
+			vx = nextVx;
+			vy = nextVy;
+			vz = nextVz;
+			ageSeconds = prevAge + dt;
 		}
 
 		public int projectileId() {
@@ -240,6 +268,10 @@ public final class ClientWorldState {
 
 		public float renderScale() {
 			return renderScale;
+		}
+
+		public float maxFlightTimeS() {
+			return maxFlightTimeS;
 		}
 
 		public int flightPhase() {
@@ -687,7 +719,7 @@ public final class ClientWorldState {
 		while (projIt.hasNext()) {
 			ActiveProjectile p = projIt.next();
 			p.step(dtSeconds);
-			if (p.ageSeconds() >= PROJECTILE_MAX_AGE_S) {
+			if (p.ageSeconds() >= p.maxFlightTimeS()) {
 				projIt.remove();
 			}
 		}

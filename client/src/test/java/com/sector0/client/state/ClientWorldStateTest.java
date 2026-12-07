@@ -526,4 +526,76 @@ class ClientWorldStateTest {
 		assertTrue(world.drainPendingBackblastEvents().isEmpty());
 		assertTrue(world.drainPendingMapTileChunks().isEmpty());
 	}
+
+	@Test
+	void longFlightArtillerySurvivesPast25sAndBurningRocketAcceleratesAlongVelocity() {
+		ClientWorldState world = new ClientWorldState();
+		// 1) Standard 12.7mm bullet: expires at 10s.
+		world.apply(new ProjectileSpawn(
+			1, 10, "127x99_m33", new double[] {0.0, 66.0, 0.0}, new float[] {0.0f, 0.0f, -800.0f}, 12.7f
+		), 1000L);
+		// 2) 155mm long-flight artillery shell: survives well past 25s (65s cap).
+		world.apply(new ProjectileSpawn(
+			2, 11, "l15a2_155_he", new double[] {0.0, 66.0, 0.0}, new float[] {0.0f, 130.0f, -130.0f},
+			155.0f, 0.00038f, 0.0f, 0.0f, 0, "artillery_155_he", 1.25f
+		), 1000L);
+		// 3) 227mm GMLRS burning rocket: accelerates along live velocity while motor burns and survives past 25s.
+		world.apply(new ProjectileSpawn(
+			3, 12, "m31_227_gmlrs", new double[] {0.0, 66.0, 0.0}, new float[] {0.0f, 20.0f, -20.0f},
+			227.0f, 0.00032f, 2.8f, 72.0f, 1, "rocket_227_gmlrs", 1.0f
+		), 1000L);
+
+		ActiveProjectile rocket = world.projectiles().stream()
+			.filter(p -> p.projectileId() == 3)
+			.findFirst()
+			.orElseThrow();
+		float initialSpeed = (float) Math.hypot(rocket.velocity()[1], rocket.velocity()[2]);
+		assertEquals(28.284f, initialSpeed, 0.05f);
+
+		// Step 1.0s (20 x 0.05s): motor is actively burning and accelerating strongly along velocity vector.
+		for (int i = 0; i < 20; i++) {
+			world.tick(0.05f);
+		}
+		assertTrue(rocket.isMotorBurning(), "rocket motor should still be burning at 1.0s (burn=2.8s)");
+		float[] v1 = rocket.velocity();
+		float speed1 = (float) Math.sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]);
+		assertTrue(speed1 > 85.0f, "burning rocket must accelerate along velocity vector, got speed=" + speed1);
+		assertTrue(-v1[2] > 62.0f, "burning rocket horizontal speed must grow from 20 m/s, got -vz=" + (-v1[2]));
+
+		// Step another 2.0s (total 3.0s > 2.8s burn): burnout completes, subsequent drag slows horizontal speed.
+		for (int i = 0; i < 40; i++) {
+			world.tick(0.05f);
+		}
+		assertFalse(rocket.isMotorBurning(), "rocket motor must stop burning after 2.8s");
+		float postBurnHorizSpeed = Math.abs(rocket.velocity()[2]);
+		world.tick(0.05f);
+		assertTrue(Math.abs(rocket.velocity()[2]) < postBurnHorizSpeed,
+			"post-burnout rocket must coast under drag without extra thrust");
+
+		// Advance to 11.0s: standard 12.7mm bullet despawns at 10s, artillery & rocket remain alive.
+		for (int i = 0; i < 160; i++) {
+			world.tick(0.05f);
+		}
+		assertFalse(world.projectiles().stream().anyMatch(p -> p.projectileId() == 1),
+			"12.7mm bullet must despawn after 10s");
+		assertTrue(world.projectiles().stream().anyMatch(p -> p.projectileId() == 2),
+			"155mm artillery shell must still be alive past 11s");
+		assertTrue(world.projectiles().stream().anyMatch(p -> p.projectileId() == 3),
+			"227mm rocket must still be alive past 11s");
+
+		// Advance to 30.0s: both 155mm shell and 227mm rocket still alive past 25s!
+		for (int i = 0; i < 380; i++) {
+			world.tick(0.05f);
+		}
+		assertTrue(world.projectiles().stream().anyMatch(p -> p.projectileId() == 2),
+			"155mm artillery shell must survive past 25s (at 30s)");
+		assertTrue(world.projectiles().stream().anyMatch(p -> p.projectileId() == 3),
+			"227mm rocket must survive past 25s (at 30s)");
+
+		// Advance past 65.5s: long-flight projectiles expire cleanly at 65s.
+		for (int i = 0; i < 720; i++) {
+			world.tick(0.05f);
+		}
+		assertTrue(world.projectiles().isEmpty(), "long-flight projectiles must expire cleanly after 65s");
+	}
 }

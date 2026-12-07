@@ -19,6 +19,7 @@ use sector0_vehicle_physics::VoxelSolidQuery;
 
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid};
+use crate::intel_plugin::TEAM_ENEMY;
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::vehicle_plugin::{
     BARREL_COLLISION_RADIUS_M, BARREL_ENTITY_HALF_Y_M, BarrelSweepSegment, McrsWorldVoxelQuery,
@@ -66,6 +67,7 @@ pub const PROVING_GROUND_NPC_SPAWNS: [([f64; 3], f32); 4] = [
 #[derive(Component, Debug, Clone)]
 pub struct RagdollNpc {
     pub npc_id: u32,
+    pub team_id: u8,
     pub pos: glam::DVec3,
     pub vel: glam::Vec3,
     pub yaw_rad: f32,
@@ -90,6 +92,7 @@ impl RagdollNpc {
         let safe_yaw = if yaw_rad.is_finite() { yaw_rad } else { 0.0 };
         Self {
             npc_id,
+            team_id: TEAM_ENEMY,
             pos: safe_pos,
             vel: glam::Vec3::ZERO,
             yaw_rad: safe_yaw,

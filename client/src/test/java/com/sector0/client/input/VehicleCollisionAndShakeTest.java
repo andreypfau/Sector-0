@@ -505,4 +505,91 @@ class VehicleCollisionAndShakeTest {
 		assertEquals(0.0f, abrams.barrelThudShake(), 1e-4f);
 		assertEquals(0.0f, abrams.concussionAlpha(), 1e-4f);
 	}
+
+	@Test
+	void wheeledVehiclesComputeCollisionObbsBoardingAndPointChecksWithoutNpe() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+
+		for (String specId : List.of("bm21_grad", "m142_himars")) {
+			VehicleAssets va = assets.get(specId);
+			assertTrue(va.spec().tracksLeft() == null && va.spec().tracksRight() == null, specId + " must be trackless");
+			assertTrue(va.spec().isWheeled() && va.spec().wheeled() != null, specId + " must be wheeled");
+
+			ClientWorldState world = new ClientWorldState();
+			world.apply(
+				new VehicleSpawn(21, specId, new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+				10_000L, FRAME_NS
+			);
+			VehicleClientEntity veh = world.vehicle(21).orElseThrow();
+			InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(veh, va, FRAME_NS);
+
+			WorldObb boarding = VehicleCollisionHelper.buildBoardingHullObb(pose, va.spec());
+			WorldObb chassis = VehicleCollisionHelper.buildChassisHullObb(pose, va.spec());
+			assertTrue(boarding.hx() >= 1.2f && boarding.hz() >= 3.4f, specId + " boarding OBB extents: " + boarding);
+			assertTrue(chassis.hx() >= 1.2f && chassis.hz() >= 3.4f, specId + " chassis OBB extents: " + chassis);
+
+			// Turret envelope OBB must tightly wrap ONLY the rear rocket launcher pod, NOT the front cab/chassis.
+			WorldObb turretObb = VehicleCollisionHelper.buildTurretEnvelopeObb(pose, va.spec(), false).orElseThrow();
+			assertTrue(turretObb.cz() > 0.5, specId + " launcher OBB must sit at rear (+Z), got cz=" + turretObb.cz());
+			assertFalse(
+				turretObb.containsPoint(0.0, 66.0, -2.0, 0.0f),
+				specId + " turret envelope OBB must not swallow front cab/hood"
+			);
+
+			List<WorldObb> solid = VehicleCollisionHelper.buildSolidCollisionObbs(pose, va.spec(), va.geo(), false);
+			assertTrue(solid.size() >= 6, specId + " expected hull + cab/superstructure + launcher OBBs, got " + solid.size());
+
+			// Chassis center, front wheel, and cab interior are inside vehicle; far point is outside.
+			assertTrue(VehicleCollisionHelper.isPointInsideVehicle(0.0, 65.0, 0.0, pose, va.spec(), false, 0.0f));
+			assertTrue(VehicleCollisionHelper.isPointInsideVehicle(0.0, 66.0, -1.6, pose, va.spec(), false, 0.0f));
+			assertTrue(VehicleCollisionHelper.isPointInsideVehicle(-1.0, 64.1, -2.2, pose, va.spec(), false, 0.0f));
+			assertFalse(VehicleCollisionHelper.isPointInsideVehicle(5.0, 65.0, 0.0, pose, va.spec(), false, 0.0f));
+
+			double[] pushed = VehicleCollisionHelper.pushPointOutsideVehicle(0.0, 65.0, 0.0, pose, va.spec(), false, 0.2f);
+			assertFalse(
+				VehicleCollisionHelper.isPointInsideVehicle(pushed[0], pushed[1], pushed[2], pose, va.spec(), false, 0.15f),
+				specId + " pushed point must be outside inflated vehicle OBB"
+			);
+
+			// Boarding ray from flank at x = 3.2 m (2.0 m from truck flank <= 3.5 m) succeeds; x = 6.0 m fails.
+			OptionalDouble hit = VehicleCollisionHelper.rayIntersectVehicleObb(
+				3.2, 65.5, 0.0, -1.0, 0.0, 0.0,
+				veh, va, FRAME_NS, VehicleCollisionHelper.ENTER_SURFACE_REACH_M
+			);
+			assertTrue(hit.isPresent(), specId + " expected flank boarding hit");
+			assertTrue(
+				VehicleCollisionHelper.rayIntersectVehicleObb(
+					6.0, 65.5, 0.0, -1.0, 0.0, 0.0,
+					veh, va, FRAME_NS, VehicleCollisionHelper.ENTER_SURFACE_REACH_M
+				).isEmpty(),
+				specId + " must reject out-of-reach boarding"
+			);
+
+			// Solid side collision blocks walking into wheeled flank.
+			double[] sideMove = VehicleCollisionHelper.resolvePlayerMovement(
+				1.35, 64.0, -0.30,
+				1.95, 65.8, 0.30,
+				-0.40, 0.0, 0.0,
+				0.6f, true, world, assets, FRAME_NS
+			);
+			assertTrue(sideMove[0] > -0.25, specId + " player must not walk through wheeled flank, dx=" + sideMove[0]);
+		}
+
+		// Tracked SPG Msta-S rear spade must NOT pollute turret envelope OBB.
+		VehicleAssets msta = assets.get("msta_s_2s19m2");
+		ClientWorldState mstaWorld = new ClientWorldState();
+		mstaWorld.apply(
+			new VehicleSpawn(22, "msta_s_2s19m2", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+			10_000L, FRAME_NS
+		);
+		InterpolatedVehiclePose mstaPose = Sector0WorldRenderer.interpolatePoseNs(
+			mstaWorld.vehicle(22).orElseThrow(), msta, FRAME_NS
+		);
+		WorldObb mstaTurret = VehicleCollisionHelper.buildTurretEnvelopeObb(mstaPose, msta.spec(), false).orElseThrow();
+		assertTrue(
+			mstaTurret.cy() - mstaTurret.hy() > 65.2,
+			"Msta-S turret OBB bottom must stay above hull deck (not pulled down by spade_rear), bot="
+				+ (mstaTurret.cy() - mstaTurret.hy())
+		);
+	}
 }

@@ -726,7 +726,7 @@ pub struct MrsiRoundPlan {
 pub struct IndirectSolutionMsg {
     pub vehicle_id: u32,
     pub feasible: bool,
-    /// `0..=7` (`0=Ok, 1=OutOfRange, 2=TooCloseForArc, 3=PitchLimit, 4=YawLimit, 5=CabHazard, 6=FccDisabled, 7=NotDeployed`).
+    /// `0..=7` (`0=None, 1=OutOfRange, 2=TooClose, 3=ObstacleBlocked, 4=YawLimit, 5=CabHazard, 6=FccDisabled, 7=NotDeployed`).
     pub reject_reason: u8,
     pub resolved_charge: u8,
     pub target_yaw_rad: f32,

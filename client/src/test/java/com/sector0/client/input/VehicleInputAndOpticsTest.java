@@ -15,9 +15,12 @@ import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.qa.QaControlState;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
+import com.sector0.client.protocol.Sector0Messages.DeployToggle;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
+import com.sector0.client.protocol.Sector0Messages.IndirectFireOrder;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.LrfPing;
+import com.sector0.client.protocol.Sector0Messages.ManualQuadrantInput;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.SeatAction;
@@ -25,6 +28,8 @@ import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
+import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
+import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleInput;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
@@ -1194,5 +1199,209 @@ class VehicleInputAndOpticsTest {
 		assertFalse(optics.isNvgActive());
 		assertEquals(1.0f, optics.fovDivisor(optic), 1e-6f);
 		assertTrue(world.localSeat().isEmpty());
+	}
+
+	@Test
+	void pureArtilleryQuadrantHelpersCycleChargeSalvoArcAndFineSteps() {
+		// SPG propellant charge cycle: AUTO (0xFF) -> C1 (0) -> C2 (1) -> C3 (2) -> AUTO (0xFF).
+		assertEquals(0, VehicleInputController.cycleChargeIndex(VehicleInputController.CHARGE_AUTO, 3));
+		assertEquals(1, VehicleInputController.cycleChargeIndex(0, 3));
+		assertEquals(2, VehicleInputController.cycleChargeIndex(1, 3));
+		assertEquals(VehicleInputController.CHARGE_AUTO, VehicleInputController.cycleChargeIndex(2, 3));
+		assertEquals(VehicleInputController.CHARGE_AUTO, VehicleInputController.cycleChargeIndex(0, 0));
+
+		// MLRS salvo presets cycle with wraparound.
+		List<Integer> gradPresets = List.of(1, 6, 12, 20, 40);
+		assertEquals(6, VehicleInputController.cycleSalvoPreset(1, gradPresets));
+		assertEquals(12, VehicleInputController.cycleSalvoPreset(6, gradPresets));
+		assertEquals(1, VehicleInputController.cycleSalvoPreset(40, gradPresets));
+		assertEquals(1, VehicleInputController.cycleSalvoPreset(99, gradPresets));
+
+		// Indirect arc toggle respects allowHighAngle capability.
+		assertEquals(VehicleInputController.ARC_HIGH, VehicleInputController.toggleArc(VehicleInputController.ARC_LOW, true));
+		assertEquals(VehicleInputController.ARC_LOW, VehicleInputController.toggleArc(VehicleInputController.ARC_HIGH, true));
+		assertEquals(VehicleInputController.ARC_LOW, VehicleInputController.toggleArc(VehicleInputController.ARC_LOW, false));
+
+		// Arrow quadrant step: 0.5 deg normal, 0.1 deg while Shift is held.
+		assertEquals(Math.toRadians(0.5), VehicleInputController.quadrantStepRadians(1, false), 1e-6);
+		assertEquals(Math.toRadians(-0.5), VehicleInputController.quadrantStepRadians(-1, false), 1e-6);
+		assertEquals(Math.toRadians(0.1), VehicleInputController.quadrantStepRadians(1, true), 1e-6);
+		assertEquals(Math.toRadians(-0.1), VehicleInputController.quadrantStepRadians(-1, true), 1e-6);
+		assertEquals(0.0f, VehicleInputController.quadrantStepRadians(0, false), 1e-6f);
+	}
+
+	@Test
+	void wiresArtilleryMlrsDeployPodReloadQuadrantAndSpotCooldownPackets() {
+		ClientWorldState world = new ClientWorldState();
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		// 1) On-foot spot (X / MMB) works without being seated, respects cooldown from SpotFeedback.
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.eyePos(1.0, 65.6, 2.0)
+				.lookDir(0.0f, 0.0f, -1.0f)
+				.spotTargetPressed(true)
+				.build(),
+			1000L
+		);
+		SpotTargetRequest footSpot = assertInstanceOf(SpotTargetRequest.class, sent.getFirst());
+		assertEquals(1.0, footSpot.eyePos()[0], 1e-6);
+		assertEquals(0, footSpot.flags(), "on-foot spot should carry flags=0");
+
+		// Server responds with 5.0 s cooldown -> pressing again during cooldown must NOT spam packets.
+		world.apply(new SpotFeedback(true, 5.0f, Optional.of(99), Optional.of(new double[] {10, 64, -80})), 1050L);
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.eyePos(1.0, 65.6, 2.0)
+				.lookDir(0.0f, 0.0f, -1.0f)
+				.spotTargetPressed(true)
+				.build(),
+			2000L
+		);
+		assertTrue(sent.isEmpty(), "spot pressed during active cooldown must be suppressed locally");
+		assertEquals(5.0f, controller.spotCooldownRemainingS(2000L), 0.05f);
+		assertEquals(3.0f, controller.spotCooldownRemainingS(4000L), 0.05f);
+
+		// Once cooldown expires at 7000L -> spot packet is allowed again (while seated & in optics!).
+		world.apply(new VehicleSpawn(40, "pzh_2000", new double[] {0, 64, 0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), 5000L);
+		world.setLocalSeat(40, "driver_main");
+		optics.setFirstPersonOptics(true);
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.eyePos(0.0, 66.5, 0.0)
+				.lookDir(0.0f, 0.1f, -1.0f)
+				.spotTargetPressed(true)
+				.build(),
+			7100L
+		);
+		SpotTargetRequest opticsSpot = sent.stream()
+			.filter(SpotTargetRequest.class::isInstance)
+			.map(SpotTargetRequest.class::cast)
+			.findFirst()
+			.orElseThrow();
+		assertEquals(3, opticsSpot.flags(), "seated 1st-person optics spot should set seated|optics bits");
+
+		// 2) PzH 2000: DeployKind.NONE ignores N; podReload==null ignores O; Y cycles charge, J toggles arc, arrows step 0.5/0.1 deg.
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.deployTogglePressed(true)
+				.podReloadPressed(true)
+				.indirectChargeCyclePressed(true)
+				.indirectArcTogglePressed(true)
+				.quadrantAzimuthStep(1)
+				.quadrantElevationStep(1)
+				.build(),
+			7150L
+		);
+		assertFalse(sent.stream().anyMatch(DeployToggle.class::isInstance), "PzH 2000 (DeployKind.NONE) must not send DeployToggle");
+		assertFalse(sent.stream().anyMatch(IndirectFireOrder.class::isInstance), "PzH 2000 must not send pod reload order");
+		ManualQuadrantInput pzhQuad = sent.stream()
+			.filter(ManualQuadrantInput.class::isInstance)
+			.map(ManualQuadrantInput.class::cast)
+			.findFirst()
+			.orElseThrow();
+		assertEquals(40, pzhQuad.vehicleId());
+		assertEquals(0, pzhQuad.chargeIndex(), "first Y press from AUTO selects C1 (0)");
+		assertEquals(VehicleInputController.ARC_HIGH, pzhQuad.arc(), "J press toggles LOW -> HIGH");
+		assertEquals((float) Math.toRadians(0.5), pzhQuad.azimuthDeltaRad(), 1e-5f);
+		assertEquals((float) Math.toRadians(0.5), pzhQuad.elevationDeltaRad(), 1e-5f);
+
+		// Fine quadrant trim with Shift held -> 0.1 deg step.
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.shiftHeld(true)
+				.quadrantAzimuthStep(-1)
+				.quadrantElevationStep(-1)
+				.build(),
+			7200L
+		);
+		ManualQuadrantInput pzhFine = sent.stream()
+			.filter(ManualQuadrantInput.class::isInstance)
+			.map(ManualQuadrantInput.class::cast)
+			.findFirst()
+			.orElseThrow();
+		assertEquals((float) Math.toRadians(-0.1), pzhFine.azimuthDeltaRad(), 1e-5f);
+		assertEquals((float) Math.toRadians(-0.1), pzhFine.elevationDeltaRad(), 1e-5f);
+
+		// 3) BM-21 Grad: N sends DeployToggle(true -> false when EXT_FLAG_DEPLOYED), O sends ACTION_RELOAD_POD=2, Y cycles salvo presets, J no-ops (allowHighAngle=false).
+		world.apply(new VehicleSpawn(41, "bm21_grad", new double[] {0, 64, 0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), 7250L);
+		world.setLocalSeat(41, "driver_main");
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.deployTogglePressed(true)
+				.podReloadPressed(true)
+				.indirectChargeCyclePressed(true)
+				.indirectArcTogglePressed(true)
+				.build(),
+			7300L
+		);
+		DeployToggle gradDeploy = sent.stream().filter(DeployToggle.class::isInstance)
+			.map(DeployToggle.class::cast).findFirst().orElseThrow();
+		assertEquals(41, gradDeploy.vehicleId());
+		assertTrue(gradDeploy.deploy(), "mobile Grad N press must request deploy=true");
+		IndirectFireOrder gradReload = sent.stream().filter(IndirectFireOrder.class::isInstance)
+			.map(IndirectFireOrder.class::cast).findFirst().orElseThrow();
+		assertEquals(41, gradReload.vehicleId());
+		assertEquals(VehicleInputController.ACTION_RELOAD_POD, gradReload.action());
+		ManualQuadrantInput gradQuad = sent.stream().filter(ManualQuadrantInput.class::isInstance)
+			.map(ManualQuadrantInput.class::cast).findFirst().orElseThrow();
+		assertEquals(6, gradQuad.salvoCount(), "first Y press on Grad cycles salvo preset 1 -> 6");
+		assertEquals(VehicleInputController.ARC_LOW, gradQuad.arc(), "Grad allowHighAngle=false must stay ARC_LOW");
+
+		// When server reports EXT_FLAG_DEPLOYED, pressing N sends deploy=false (stow).
+		VehicleState gradDeployed = new VehicleState(
+			41, 10, new double[] {0, 64, 0}, new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f,
+			(byte) 0, 800f, new float[0], new float[0], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1f, Optional.empty(), 0, 0, 0, 40, 0, 2, 0b1011, List.of(),
+			0, new int[] {40}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(),
+			0L, Sector0Flags.EXT_FLAG_DEPLOYED, 1.0f, 0.0f, 0.0f, 0, 0
+		);
+		world.apply(gradDeployed, 7350L);
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.deployTogglePressed(true)
+				.build(),
+			7400L
+		);
+		DeployToggle gradStow = sent.stream().filter(DeployToggle.class::isInstance)
+			.map(DeployToggle.class::cast).findFirst().orElseThrow();
+		assertFalse(gradStow.deploy(), "deployed Grad N press must request deploy=false");
+
+		// 4) Abrams MBT (indirectFire==null, deploy==null): N/O/Y/J/Arrows emit zero artillery messages.
+		world.apply(spawnAbrams(VEHICLE_ID, 0.0, 64.0, 0.0), 7450L);
+		world.setLocalSeat(VEHICLE_ID, "driver_main");
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.deployTogglePressed(true)
+				.podReloadPressed(true)
+				.indirectChargeCyclePressed(true)
+				.indirectArcTogglePressed(true)
+				.quadrantAzimuthStep(1)
+				.quadrantElevationStep(1)
+				.build(),
+			7500L
+		);
+		assertFalse(sent.stream().anyMatch(DeployToggle.class::isInstance));
+		assertFalse(sent.stream().anyMatch(IndirectFireOrder.class::isInstance));
+		assertFalse(sent.stream().anyMatch(ManualQuadrantInput.class::isInstance));
 	}
 }
