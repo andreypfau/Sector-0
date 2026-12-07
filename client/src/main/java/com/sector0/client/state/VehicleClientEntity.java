@@ -37,6 +37,9 @@ public final class VehicleClientEntity {
 	public static final int MAX_HIT_DECALS = 24;
 	private static final float OPTIC_SMOKE_VEIL_DURATION_S = 0.75f;
 	private static final float OPTIC_RECOIL_KICK_RAD = 0.032f;
+	public static final float CAB_DOOR_ANIM_DURATION_S = 0.35f;
+	public static final long CAB_DOOR_EXIT_AUTO_CLOSE_MS = 1200L;
+	public static final float CAB_DOOR_OPEN_THRESHOLD = 0.25f;
 
 	public record TimedHitDecal(VehicleHitDecal decal, long createdAtNs) {
 		public TimedHitDecal {
@@ -88,6 +91,12 @@ public final class VehicleClientEntity {
 	private float opticRecoilKickRad;
 	private float barrelThudShake;
 	private float concussionAlpha;
+	private boolean leftDoorTargetOpen;
+	private boolean rightDoorTargetOpen;
+	private float leftDoorProgress;
+	private float rightDoorProgress;
+	private long leftDoorAutoCloseAtMs;
+	private long rightDoorAutoCloseAtMs;
 
 	public VehicleClientEntity(VehicleSpawn spawn, long nowMs) {
 		this(spawn, nowMs, nowMs * 1_000_000L);
@@ -220,6 +229,91 @@ public final class VehicleClientEntity {
 
 	public boolean isKnockedOut() {
 		return (currState.flags() & Sector0Flags.FLAG_KNOCKED_OUT) != 0;
+	}
+
+	public boolean isFireActive() {
+		return (currState.flags() & Sector0Flags.FLAG_FIRE_ACTIVE) != 0;
+	}
+
+	public float leftDoorProgress() {
+		return leftDoorProgress;
+	}
+
+	public float rightDoorProgress() {
+		return rightDoorProgress;
+	}
+
+	public boolean leftDoorTargetOpen() {
+		return leftDoorTargetOpen;
+	}
+
+	public boolean rightDoorTargetOpen() {
+		return rightDoorTargetOpen;
+	}
+
+	public boolean isCabDoorOpen(boolean left) {
+		return left
+			? (leftDoorTargetOpen || leftDoorProgress >= CAB_DOOR_OPEN_THRESHOLD)
+			: (rightDoorTargetOpen || rightDoorProgress >= CAB_DOOR_OPEN_THRESHOLD);
+	}
+
+	public boolean toggleCabDoor(boolean left) {
+		if (left) {
+			leftDoorTargetOpen = !leftDoorTargetOpen;
+			leftDoorAutoCloseAtMs = 0L;
+			return leftDoorTargetOpen;
+		}
+		rightDoorTargetOpen = !rightDoorTargetOpen;
+		rightDoorAutoCloseAtMs = 0L;
+		return rightDoorTargetOpen;
+	}
+
+	public void setCabDoorOpen(boolean left, boolean open) {
+		if (left) {
+			leftDoorTargetOpen = open;
+			leftDoorAutoCloseAtMs = 0L;
+		} else {
+			rightDoorTargetOpen = open;
+			rightDoorAutoCloseAtMs = 0L;
+		}
+	}
+
+	public void swingCabDoorForExit(boolean left, long nowMs) {
+		long closeAt = nowMs + CAB_DOOR_EXIT_AUTO_CLOSE_MS;
+		if (left) {
+			leftDoorTargetOpen = true;
+			leftDoorAutoCloseAtMs = closeAt;
+		} else {
+			rightDoorTargetOpen = true;
+			rightDoorAutoCloseAtMs = closeAt;
+		}
+	}
+
+	public void stepDoorAnimations(float dtS, long nowMs) {
+		if (leftDoorAutoCloseAtMs > 0L && nowMs >= leftDoorAutoCloseAtMs) {
+			leftDoorTargetOpen = false;
+			leftDoorAutoCloseAtMs = 0L;
+		}
+		if (rightDoorAutoCloseAtMs > 0L && nowMs >= rightDoorAutoCloseAtMs) {
+			rightDoorTargetOpen = false;
+			rightDoorAutoCloseAtMs = 0L;
+		}
+		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
+			return;
+		}
+		float step = dtS / CAB_DOOR_ANIM_DURATION_S;
+		leftDoorProgress = stepTowards(leftDoorProgress, leftDoorTargetOpen ? 1.0f : 0.0f, step);
+		rightDoorProgress = stepTowards(rightDoorProgress, rightDoorTargetOpen ? 1.0f : 0.0f, step);
+	}
+
+	private static float stepTowards(float current, float target, float maxDelta) {
+		if (current < target) {
+			return Math.min(target, current + maxDelta);
+		}
+		if (current > target) {
+			return Math.max(target, current - maxDelta);
+		}
+		return target;
 	}
 
 	/**

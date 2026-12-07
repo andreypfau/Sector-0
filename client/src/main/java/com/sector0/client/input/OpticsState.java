@@ -1,5 +1,6 @@
 package com.sector0.client.input;
 
+import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
@@ -18,6 +19,12 @@ public final class OpticsState {
 		GUNNER,
 		COMMANDER,
 		RCWS
+	}
+
+	public enum VehicleCameraMode {
+		THIRD_PERSON_BACK,
+		THIRD_PERSON_FRONT,
+		FIRST_PERSON_CAB
 	}
 
 	public static final float DEFAULT_THIRD_PERSON_DIST_M = 8.5f;
@@ -39,6 +46,7 @@ public final class OpticsState {
 	}
 
 	private boolean firstPersonOptics;
+	private VehicleCameraMode vehicleCameraMode = VehicleCameraMode.THIRD_PERSON_BACK;
 	private int zoomIndex;
 	private OpticMode opticMode = OpticMode.NORMAL;
 	private float thirdPersonOrbitDistM = DEFAULT_THIRD_PERSON_DIST_M;
@@ -83,6 +91,50 @@ public final class OpticsState {
 
 	public void toggleFirstPersonOptics() {
 		setFirstPersonOptics(!this.firstPersonOptics);
+	}
+
+	public VehicleCameraMode vehicleCameraMode() {
+		return vehicleCameraMode;
+	}
+
+	public void setVehicleCameraMode(VehicleCameraMode mode) {
+		this.vehicleCameraMode = mode == null ? VehicleCameraMode.THIRD_PERSON_BACK : mode;
+	}
+
+	public VehicleCameraMode cycleVehicleCameraMode(boolean hasCabInterior) {
+		this.vehicleCameraMode = switch (this.vehicleCameraMode) {
+			case THIRD_PERSON_BACK -> VehicleCameraMode.THIRD_PERSON_FRONT;
+			case THIRD_PERSON_FRONT -> hasCabInterior
+				? VehicleCameraMode.FIRST_PERSON_CAB
+				: VehicleCameraMode.THIRD_PERSON_BACK;
+			case FIRST_PERSON_CAB -> VehicleCameraMode.THIRD_PERSON_BACK;
+		};
+		return this.vehicleCameraMode;
+	}
+
+	public void clampVehicleCameraMode(boolean hasCabInterior) {
+		if (!hasCabInterior && this.vehicleCameraMode == VehicleCameraMode.FIRST_PERSON_CAB) {
+			this.vehicleCameraMode = VehicleCameraMode.THIRD_PERSON_BACK;
+		}
+	}
+
+	public boolean isFirstPersonCab() {
+		return !firstPersonOptics && vehicleCameraMode == VehicleCameraMode.FIRST_PERSON_CAB;
+	}
+
+	public boolean isLocalFirstPersonCab(int vehicleId) {
+		return isFirstPersonCab() && activeVehicleId == vehicleId;
+	}
+
+	public boolean isNonAimingCameraMode() {
+		return !firstPersonOptics && vehicleCameraMode != VehicleCameraMode.THIRD_PERSON_BACK;
+	}
+
+	public static boolean hasCabInterior(VehicleAssets va, SeatDef seat) {
+		return va != null
+			&& seat != null
+			&& "cab".equals(seat.parentBone())
+			&& va.geo().findBone("cab").isPresent();
 	}
 
 	public int zoomIndex() {
@@ -300,6 +352,7 @@ public final class OpticsState {
 
 	public void resetAll() {
 		firstPersonOptics = false;
+		vehicleCameraMode = VehicleCameraMode.THIRD_PERSON_BACK;
 		zoomIndex = 0;
 		opticMode = OpticMode.NORMAL;
 		thirdPersonOrbitDistM = DEFAULT_THIRD_PERSON_DIST_M;

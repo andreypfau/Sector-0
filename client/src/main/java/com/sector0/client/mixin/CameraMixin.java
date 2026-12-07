@@ -119,6 +119,12 @@ public abstract class CameraMixin {
 	@Unique
 	private boolean sector0$wasInBoresightOptic;
 
+	@Unique
+	private boolean sector0$wasInFirstPersonCab;
+
+	@Unique
+	private float sector0$lastCabHullYawDeg;
+
 	@Inject(method = "tick()V", at = @At("TAIL"))
 	private void sector0$applyDownedCrawlEyeHeight(CallbackInfo ci) {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
@@ -146,6 +152,7 @@ public abstract class CameraMixin {
 			sector0$lastVehicleId = Integer.MIN_VALUE;
 			sector0$lastSeatId = "";
 			sector0$wasInBoresightOptic = false;
+			sector0$wasInFirstPersonCab = false;
 			Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
 			return;
 		}
@@ -153,6 +160,7 @@ public abstract class CameraMixin {
 		if (vehicle == null || vehicle.isKnockedOut()) {
 			sector0$hasSmoothPivot = false;
 			sector0$wasInBoresightOptic = false;
+			sector0$wasInFirstPersonCab = false;
 			Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
 			return;
 		}
@@ -187,6 +195,7 @@ public abstract class CameraMixin {
 
 		if (optics.firstPersonOptics()) {
 			sector0$hasSmoothPivot = false;
+			sector0$wasInFirstPersonCab = false;
 			OpticDef renderOptic = optic;
 			if (optics.isHunterKillerActive()) {
 				for (OpticDef cand : va.spec().optics()) {
@@ -273,6 +282,44 @@ public abstract class CameraMixin {
 		sector0$wasInBoresightOptic = false;
 		optics.setGunnerLeadDeg(0.0f, 0.0f);
 
+		if (optics.isFirstPersonCab() && seatDef != null) {
+			double[] pos = interp.toWorldPoint(seatDef.parentBone(), seatDef.eyePos(), 2.2f);
+			float[] hullFwd = interp.toWorldDirection(null, new float[] {0.0f, 0.0f, -1.0f});
+			float hullYawDeg = (float) Math.toDegrees(Math.atan2(-hullFwd[0], hullFwd[2]));
+			if (sector0$wasInFirstPersonCab && !seatChanged) {
+				float dHullYaw = InterpolationMath.wrapDegrees(hullYawDeg - sector0$lastCabHullYawDeg);
+				if (Math.abs(dHullYaw) > 1e-4f) {
+					this.entity.setYRot(this.entity.getYRot() + dHullYaw);
+					this.entity.yRotO += dHullYaw;
+					viewYaw = this.entity.getViewYRot(partialTick);
+				}
+			}
+			sector0$wasInFirstPersonCab = true;
+			sector0$lastCabHullYawDeg = hullYawDeg;
+			float rawRelYaw = InterpolationMath.wrapDegrees(viewYaw - hullYawDeg);
+			float clampedRelYaw = Math.clamp(rawRelYaw, -110.0f, 110.0f);
+			float camYaw = hullYawDeg + clampedRelYaw;
+			float camPitch = Math.clamp(viewPitch, -45.0f, 50.0f);
+			if (Math.abs(rawRelYaw - clampedRelYaw) > 1e-3f) {
+				this.entity.setYRot(camYaw);
+				this.entity.yRotO = camYaw;
+			}
+			if (Math.abs(viewPitch - camPitch) > 1e-3f) {
+				this.entity.setXRot(camPitch);
+				this.entity.xRotO = camPitch;
+			}
+			sector0$applyRotationWithRoll(
+				camYaw + shake.yawDeg(),
+				Math.clamp(camPitch + shake.pitchDeg(), -89.0f, 89.0f),
+				shake.rollDeg()
+			);
+			this.setPosition(pos[0], pos[1], pos[2]);
+			this.detached = false;
+			sector0$hasSmoothPivot = false;
+			return;
+		}
+		sector0$wasInFirstPersonCab = false;
+
 		// 3rd-person orbit: raised pivot cleanly above turret/RCWS with smooth ~16 Hz exponential damping.
 		double[] targetPivot = interp.toWorldPoint(
 			va.spec().turret().yawBone(),
@@ -300,9 +347,12 @@ public abstract class CameraMixin {
 			}
 		}
 
+		boolean frontView = optics.vehicleCameraMode() == OpticsState.VehicleCameraMode.THIRD_PERSON_FRONT;
+		float orbitYaw = frontView ? (viewYaw + 180.0f) : viewYaw;
+		float orbitPitch = frontView ? -viewPitch : viewPitch;
 		sector0$applyRotationWithRoll(
-			viewYaw + shake.yawDeg(),
-			Math.clamp(viewPitch + shake.pitchDeg(), -89.0f, 89.0f),
+			orbitYaw + shake.yawDeg(),
+			Math.clamp(orbitPitch + shake.pitchDeg(), -89.0f, 89.0f),
 			shake.rollDeg()
 		);
 		double activePivotX = sector0$smoothPivotX;

@@ -84,8 +84,8 @@
     "upper_sag": 0.4,
     "link": {
       "size": [8.8, 1.2, 2.3],
-      "uv_origin": [232, 112],
-      "uv_size": [10, 2],
+      "uv_origin": [479, 3],
+      "uv_size": [7, 4],
       "link_spacing": 2.5
     }
   },
@@ -114,8 +114,8 @@
     "upper_sag": 0.4,
     "link": {
       "size": [8.8, 1.2, 2.3],
-      "uv_origin": [232, 112],
-      "uv_size": [10, 2],
+      "uv_origin": [479, 3],
+      "uv_size": [7, 4],
       "link_spacing": 2.5
     }
   },
@@ -621,7 +621,7 @@
       "display_name": "155mm Rh-155 L/52",
       "role": "artillery_howitzer",
       "parent_bone": "barrel",
-      "muzzle_pos": [0.0, 36.8, -124.8],
+      "muzzle_pos": [0.0, 36.8, -133.4],
       "muzzle_dir": [0, 0, -1],
       "casing_eject_pos": null,
       "casing_eject_dir": null,

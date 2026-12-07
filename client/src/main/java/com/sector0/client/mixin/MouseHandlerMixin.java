@@ -49,7 +49,7 @@ public abstract class MouseHandlerMixin {
 		OpticsState optics = Sector0ClientMod.opticsState();
 		if (optics.firstPersonOptics()) {
 			Sector0Keybinds.accumulateScroll(delta);
-		} else if (Double.isFinite(delta) && delta != 0.0) {
+		} else if (!optics.isFirstPersonCab() && Double.isFinite(delta) && delta != 0.0) {
 			optics.adjustThirdPersonZoom(delta > 0.0 ? 1 : -1);
 		}
 		ci.cancel();

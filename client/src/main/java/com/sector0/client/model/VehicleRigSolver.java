@@ -27,6 +27,8 @@ public final class VehicleRigSolver {
 	private static final float CRANE_SWING_DEG = 12.0f;
 	private static final float CRANE_LIFT_U = 2.0f;
 	private static final float POD_SWAP_LIFT_U = 4.0f;
+	private static final float STEERING_WHEEL_MAX_SPIN_DEG = 115.0f;
+	private static final float CAB_DOOR_MAX_SWING_DEG = 70.0f;
 
 	private record BoneMotion(
 		float offsetX,
@@ -137,6 +139,21 @@ public final class VehicleRigSolver {
 		float steerAngleRad,
 		float podReloadProgress
 	) {
+		return solveHullLocalBones(
+			geo, spec, pose, deployProgress, steerAngleRad, podReloadProgress, 0.0f, 0.0f
+		);
+	}
+
+	public static Map<String, Matrix4f> solveHullLocalBones(
+		GeoModel geo,
+		VehicleSpec spec,
+		RigPose pose,
+		float deployProgress,
+		float steerAngleRad,
+		float podReloadProgress,
+		float leftDoorProgress,
+		float rightDoorProgress
+	) {
 		Objects.requireNonNull(geo, "geo");
 		Objects.requireNonNull(spec, "spec");
 		Objects.requireNonNull(pose, "pose");
@@ -145,8 +162,9 @@ public final class VehicleRigSolver {
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 
 		Map<String, BoneMotion> boneMotions = buildBoneMotions(
-			spec, pose, deployProgress, steerAngleRad, podReloadProgress
+			spec, pose, deployProgress, steerAngleRad, podReloadProgress, leftDoorProgress, rightDoorProgress
 		);
+		float steeringWheelSpinZRad = computeSteeringWheelSpinZRad(spec, steerAngleRad);
 		String mainRecoilBone = resolveMainRecoilBone(spec);
 		Matrix4f[] geoCache = resolveAllGeoBones(
 			geo,
@@ -158,6 +176,7 @@ public final class VehicleRigSolver {
 			finiteOrZero(pose.barrelRecoilOffsetU()),
 			finiteOrZero(pose.rcwsRecoilOffsetU()),
 			finiteOrZero(pose.commanderSightYawRad()),
+			steeringWheelSpinZRad,
 			mainRecoilBone,
 			boneMotions
 		);
@@ -201,7 +220,7 @@ public final class VehicleRigSolver {
 		float invU = 1.0f / sanitizeUnitsPerMeter(spec.unitsPerMeter());
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 		Matrix4f[] geoCache = resolveAllGeoBones(
-			geo, spec, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, null, Map.of()
+			geo, spec, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, null, Map.of()
 		);
 		Matrix4f rootGeo = geoCache[turretRootIdx];
 		if (rootGeo == null) {
@@ -235,12 +254,31 @@ public final class VehicleRigSolver {
 		return out;
 	}
 
+	/**
+	 * Maps live front-wheel steering angle to local Z steering-wheel spin (up to +/-115 deg at full lock).
+	 * Positive {@code steerAngleRad} (right turn) produces positive local Z spin (clockwise right after X-mirror).
+	 */
+	public static float computeSteeringWheelSpinZRad(VehicleSpec spec, float steerAngleRad) {
+		if (spec == null || spec.wheeled() == null || !Float.isFinite(steerAngleRad)) {
+			return 0.0f;
+		}
+		float maxSteerDeg = spec.wheeled().maxSteerDeg();
+		if (!Float.isFinite(maxSteerDeg) || maxSteerDeg <= 1e-3f) {
+			return 0.0f;
+		}
+		float maxSteerRad = (float) Math.toRadians(maxSteerDeg);
+		float maxSpinRad = (float) Math.toRadians(STEERING_WHEEL_MAX_SPIN_DEG);
+		return Math.clamp((steerAngleRad / maxSteerRad) * maxSpinRad, -maxSpinRad, maxSpinRad);
+	}
+
 	private static Map<String, BoneMotion> buildBoneMotions(
 		VehicleSpec spec,
 		RigPose pose,
 		float deployProgress,
 		float steerAngleRad,
-		float podReloadProgress
+		float podReloadProgress,
+		float leftDoorProgress,
+		float rightDoorProgress
 	) {
 		Map<String, BoneMotion> map = new HashMap<>();
 		addSideMotions(map, spec.tracksLeft(), pose.leftWheelOffsets, pose.leftTrackDist());
@@ -256,7 +294,23 @@ public final class VehicleRigSolver {
 		);
 		addDeployMotions(map, spec, deployProgress);
 		addPodReloadMotions(map, spec, podReloadProgress);
+		addCabDoorMotions(map, leftDoorProgress, rightDoorProgress);
 		return map;
+	}
+
+	private static void addCabDoorMotions(
+		Map<String, BoneMotion> map,
+		float leftDoorProgress,
+		float rightDoorProgress
+	) {
+		float leftS = smoothstepPhase(leftDoorProgress, 0.0f, 1.0f);
+		if (leftS > 0.0f) {
+			addMotion(map, "door_left", 0.0f, 0.0f, 0.0f, (float) Math.toRadians(CAB_DOOR_MAX_SWING_DEG * leftS), 0.0f, 0.0f);
+		}
+		float rightS = smoothstepPhase(rightDoorProgress, 0.0f, 1.0f);
+		if (rightS > 0.0f) {
+			addMotion(map, "door_right", 0.0f, 0.0f, 0.0f, (float) Math.toRadians(-CAB_DOOR_MAX_SWING_DEG * rightS), 0.0f, 0.0f);
+		}
 	}
 
 	private static void addMotion(
@@ -427,6 +481,7 @@ public final class VehicleRigSolver {
 		float barrelRecoilU,
 		float rcwsRecoilU,
 		float commanderSightYaw,
+		float steeringWheelSpinZRad,
 		String mainRecoilBone,
 		Map<String, BoneMotion> wheelMotions
 	) {
@@ -436,7 +491,7 @@ public final class VehicleRigSolver {
 		for (int i = 0; i < count; i++) {
 			resolveGeoBone(
 				i, geo, spec, tYaw, tPitch, rYaw, rPitch,
-				barrelRecoilU, rcwsRecoilU, commanderSightYaw, mainRecoilBone,
+				barrelRecoilU, rcwsRecoilU, commanderSightYaw, steeringWheelSpinZRad, mainRecoilBone,
 				wheelMotions, visiting, cache
 			);
 		}
@@ -454,6 +509,7 @@ public final class VehicleRigSolver {
 		float barrelRecoilU,
 		float rcwsRecoilU,
 		float commanderSightYaw,
+		float steeringWheelSpinZRad,
 		String mainRecoilBone,
 		Map<String, BoneMotion> wheelMotions,
 		boolean[] visiting,
@@ -477,7 +533,7 @@ public final class VehicleRigSolver {
 			}
 			parentMat = resolveGeoBone(
 				parentIdx, geo, spec, tYaw, tPitch, rYaw, rPitch,
-				barrelRecoilU, rcwsRecoilU, commanderSightYaw, mainRecoilBone,
+				barrelRecoilU, rcwsRecoilU, commanderSightYaw, steeringWheelSpinZRad, mainRecoilBone,
 				wheelMotions, visiting, cache
 			);
 			if (parentMat == null) {
@@ -538,6 +594,10 @@ public final class VehicleRigSolver {
 
 		float[] pivot = bone.pivot();
 		Quaternionf totalRot = qLive.mul(bone.restRotationQuat());
+		if (steeringWheelSpinZRad != 0.0f && "steering_wheel".equals(name)) {
+			// Post-multiply so steering wheel spins strictly around its 34-deg tilted local Z axis with zero wobble.
+			totalRot.rotateZ(steeringWheelSpinZRad);
+		}
 		Matrix4f local = new Matrix4f()
 			.translation(pivot[0] + offsetX, pivot[1] + offsetY, pivot[2] + offsetZ)
 			.rotate(totalRot)

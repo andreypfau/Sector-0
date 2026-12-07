@@ -47,6 +47,29 @@ public final class TrackSplineSolver {
 		float sz = sanitizeCoord(sprocketCenter[2], 50.0f);
 		float sy = sanitizeCoord(sprocketCenter[1], 14.0f);
 
+		// Order end drums by Z (-Z front, +Z rear) so front-sprocket hulls (e.g. PzH 2000) never X-cross.
+		float frontZ;
+		float frontY;
+		float rFront;
+		float rearZ;
+		float rearY;
+		float rRear;
+		if (iz <= sz) {
+			frontZ = iz;
+			frontY = iy;
+			rFront = rIdler;
+			rearZ = sz;
+			rearY = sy;
+			rRear = rSprocket;
+		} else {
+			frontZ = sz;
+			frontY = sy;
+			rFront = rSprocket;
+			rearZ = iz;
+			rearY = iy;
+			rRear = rIdler;
+		}
+
 		float travelUp = Float.isFinite(side.suspensionTravelUp()) ? Math.max(side.suspensionTravelUp(), 0.0f) : 0.0f;
 		float travelDown = Float.isFinite(side.suspensionTravelDown()) ? Math.max(side.suspensionTravelDown(), 0.0f) : 0.0f;
 		float upperSag = Float.isFinite(side.upperSag()) ? Math.max(side.upperSag(), 0.0f) : 0.0f;
@@ -71,8 +94,8 @@ public final class TrackSplineSolver {
 
 		List<ZyPoint> loopPts = new ArrayList<>(centers.size() * 2 + 24);
 		if (wheelPts.isEmpty()) {
-			loopPts.add(new ZyPoint(iz, iy - rIdler));
-			loopPts.add(new ZyPoint(sz, sy - rSprocket));
+			loopPts.add(new ZyPoint(frontZ, frontY - rFront));
+			loopPts.add(new ZyPoint(rearZ, rearY - rRear));
 		} else {
 			// Insert subtle catenary sag between unsupported/drooped roadwheels (gaps, pits, airborne drops)
 			// and a convex rim-wrap point across steep wheel height deltas so the belt hugs the lower wheel rim.
@@ -128,34 +151,34 @@ public final class TrackSplineSolver {
 			}
 		}
 
-		// Rear sprocket arc: angle 0 = +Z rear, +PI/2 = +Y top, -PI/2 = -Y bottom.
+		// Rear (+Z) drum arc: angle 0 = +Z rear, +PI/2 = +Y top, -PI/2 = -Y bottom.
 		for (int step = 0; step <= SPROCKET_STEPS; step++) {
 			float t = (float) step / SPROCKET_STEPS;
 			double angle = -0.35 * Math.PI + t * (0.85 * Math.PI);
 			loopPts.add(new ZyPoint(
-				sz + rSprocket * (float) Math.cos(angle),
-				sy + rSprocket * (float) Math.sin(angle)
+				rearZ + rRear * (float) Math.cos(angle),
+				rearY + rRear * (float) Math.sin(angle)
 			));
 		}
 
-		// Upper return run from sprocket top to idler top with catenary-like sag.
-		float startY = sy + rSprocket;
-		float endY = iy + rIdler;
+		// Upper return run from rear drum top to front drum top with catenary-like sag.
+		float startY = rearY + rRear;
+		float endY = frontY + rFront;
 		for (int step = 1; step < UPPER_STEPS; step++) {
 			float t = (float) step / UPPER_STEPS;
-			float z = sz + (iz - sz) * t;
+			float z = rearZ + (frontZ - rearZ) * t;
 			float sag = 4.0f * t * (1.0f - t) * upperSag;
 			float y = startY + (endY - startY) * t - sag;
 			loopPts.add(new ZyPoint(z, y));
 		}
 
-		// Front idler arc: +PI/2 (top) -> PI (-Z front) -> +1.35*PI (lower-front tangent).
+		// Front (-Z) drum arc: +PI/2 (top) -> PI (-Z front) -> +1.35*PI (lower-front tangent).
 		for (int step = 0; step <= IDLER_STEPS; step++) {
 			float t = (float) step / IDLER_STEPS;
 			double angle = 0.5 * Math.PI + t * (0.85 * Math.PI);
 			loopPts.add(new ZyPoint(
-				iz + rIdler * (float) Math.cos(angle),
-				iy + rIdler * (float) Math.sin(angle)
+				frontZ + rFront * (float) Math.cos(angle),
+				frontY + rFront * (float) Math.sin(angle)
 			));
 		}
 
@@ -239,8 +262,8 @@ public final class TrackSplineSolver {
 		if (wheelPts.isEmpty()) {
 			float iz = sanitizeCoord(idlerCenter[2], -50.0f);
 			float sz = sanitizeCoord(sprocketCenter[2], 50.0f);
-			wheelPts.add(new ZyPoint(iz, halfT));
-			wheelPts.add(new ZyPoint(sz, halfT));
+			wheelPts.add(new ZyPoint(Math.min(iz, sz), halfT));
+			wheelPts.add(new ZyPoint(Math.max(iz, sz), halfT));
 		} else {
 			wheelPts.sort(Comparator.comparingDouble(ZyPoint::z));
 		}

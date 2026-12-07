@@ -492,7 +492,7 @@
       "id": "driver_main",
       "role": "driver_main",
       "parent_bone": "cab",
-      "eye_pos": [10.0, 38.0, -24.5],
+      "eye_pos": [9.6, 39.4, -17.5],
       "seat_pos": [10.0, 30.0, -19.5],
       "optic_id": "mlrs_panoramic_sight"
     },
@@ -508,7 +508,7 @@
       "id": "commander_sight",
       "role": "commander_sight",
       "parent_bone": "cab",
-      "eye_pos": [-10.0, 38.5, -24.5],
+      "eye_pos": [-9.0, 39.4, -17.5],
       "seat_pos": [-10.0, 30.0, -19.5],
       "optic_id": "mlrs_panoramic_sight"
     }

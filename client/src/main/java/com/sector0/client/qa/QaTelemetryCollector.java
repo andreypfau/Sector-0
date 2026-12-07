@@ -522,6 +522,9 @@ public final class QaTelemetryCollector {
 			vo.addProperty("crewAliveMask", st.crewAliveMask());
 			vo.addProperty("knockedOut", veh.isKnockedOut());
 			vo.addProperty("turretDetached", veh.isTurretDetached());
+			vo.addProperty("steerAngleRad", st.steerAngleRad());
+			vo.addProperty("leftDoorProgress", veh.leftDoorProgress());
+			vo.addProperty("rightDoorProgress", veh.rightDoorProgress());
 			JsonObject wheels = new JsonObject();
 			wheels.add("left", floatArray(st.leftWheelOffsets()));
 			wheels.add("right", floatArray(st.rightWheelOffsets()));
@@ -556,6 +559,7 @@ public final class QaTelemetryCollector {
 		camObj.addProperty("fov", camInit ? cam.getFov() : 0.0f);
 		camObj.addProperty("detached", camInit && cam.isDetached());
 		camObj.addProperty("cameraType", client.options.getCameraType().name());
+		camObj.addProperty("vehicleCameraMode", optics.vehicleCameraMode().name());
 		root.add("camera", camObj);
 
 		boolean camInSolid = camInit && level != null && isPointInSolidBlock(level, camPos);

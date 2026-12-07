@@ -581,6 +581,157 @@ class GeoAndTrackSolverTest {
 		assertTrue(podLiveY > podRest.y + 0.15f, "renderer must pass podReloadProgress into rig solver");
 	}
 
+	@Test
+	void rotatesSteeringWheelAroundTiltedLocalZWithoutWobbleAndSwingsCabDoorsOutward() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		for (String specId : List.of("bm21_grad", "m142_himars")) {
+			VehicleAssets va = registry.get(specId);
+			GeoModel geo = va.geo();
+			VehicleSpec spec = va.spec();
+			GeoBone wheelBone = geo.findBone("steering_wheel").orElseThrow();
+			GeoBone doorLeft = geo.findBone("door_left").orElseThrow();
+			GeoBone doorRight = geo.findBone("door_right").orElseThrow();
+
+			float maxSteerRad = (float) Math.toRadians(spec.wheeled().maxSteerDeg());
+			assertEquals((float) Math.toRadians(115.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, maxSteerRad), 1e-4f);
+			assertEquals((float) Math.toRadians(-115.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, -maxSteerRad), 1e-4f);
+
+			Map<String, Matrix4f> rest = VehicleRigSolver.solveHullLocalBones(
+				geo, spec, RigPose.rest(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+			);
+			// Small positive steer (+right turn): top of rim must move CW toward +X_hull (right).
+			float quarterSteerRad = maxSteerRad * (45.0f / 115.0f);
+			Map<String, Matrix4f> steerRight45 = VehicleRigSolver.solveHullLocalBones(
+				geo, spec, RigPose.rest(), 0.0f, quarterSteerRad, 0.0f, 0.0f, 0.0f
+			);
+			Map<String, Matrix4f> steerRightFull = VehicleRigSolver.solveHullLocalBones(
+				geo, spec, RigPose.rest(), 0.0f, maxSteerRad, 0.0f, 0.0f, 0.0f
+			);
+
+			float[] wp = wheelBone.pivot();
+			Vector3f pivotHull = rest.get("steering_wheel").transformPosition(new Vector3f(wp));
+			Vector3f wheelAxisHull = rest.get("steering_wheel")
+				.transformDirection(new Vector3f(0.0f, 0.0f, 1.0f))
+				.normalize();
+
+			// Top rim point at (pivot.x, pivot.y + 3.4, pivot.z + 0.4)
+			Vector3f topRimGeo = new Vector3f(wp[0], wp[1] + 3.4f, wp[2] + 0.4f);
+			Vector3f topRest = rest.get("steering_wheel").transformPosition(new Vector3f(topRimGeo));
+			Vector3f top45 = steerRight45.get("steering_wheel").transformPosition(new Vector3f(topRimGeo));
+			Vector3f topFull = steerRightFull.get("steering_wheel").transformPosition(new Vector3f(topRimGeo));
+
+			assertTrue(top45.x > topRest.x + 0.10f,
+				specId + ": +steer (right turn) must rotate top of steering wheel CW toward +X_hull, rest=" + topRest + " rot45=" + top45);
+
+			// Zero wobble check: axial projection onto the 34-deg tilted steering column axis stays invariant across all angles!
+			float planeRest = topRest.sub(pivotHull, new Vector3f()).dot(wheelAxisHull);
+			float plane45 = top45.sub(pivotHull, new Vector3f()).dot(wheelAxisHull);
+			float planeFull = topFull.sub(pivotHull, new Vector3f()).dot(wheelAxisHull);
+			assertEquals(planeRest, plane45, 1e-5f, specId + ": tilted steering wheel must not wobble at 45 deg");
+			assertEquals(planeRest, planeFull, 1e-5f, specId + ": tilted steering wheel must not wobble at full lock 115 deg");
+
+			// Outward CCW winding preserved on steering wheel quads at full lock.
+			for (BakedQuad q : wheelBone.quads()) {
+				assertOutwardCcwWinding(q, steerRightFull.get("steering_wheel"));
+			}
+
+			// Cab doors: door_left swings outward (-X_hull), door_right swings outward (+X_hull).
+			Map<String, Matrix4f> doorsOpen = VehicleRigSolver.solveHullLocalBones(
+				geo, spec, RigPose.rest(), 0.0f, 0.0f, 0.0f, 1.0f, 1.0f
+			);
+			float[] dlp = doorLeft.pivot();
+			float[] drp = doorRight.pivot();
+			Vector3f leftRearGeo = new Vector3f(dlp[0], dlp[1], dlp[2] + 15.0f);
+			Vector3f rightRearGeo = new Vector3f(drp[0], drp[1], drp[2] + 15.0f);
+
+			Vector3f leftRest = rest.get("door_left").transformPosition(new Vector3f(leftRearGeo));
+			Vector3f leftOpen = doorsOpen.get("door_left").transformPosition(new Vector3f(leftRearGeo));
+			Vector3f rightRest = rest.get("door_right").transformPosition(new Vector3f(rightRearGeo));
+			Vector3f rightOpen = doorsOpen.get("door_right").transformPosition(new Vector3f(rightRearGeo));
+
+			assertTrue(leftOpen.x < leftRest.x - 0.70f,
+				specId + ": door_left (+70 deg) must swing outward (-X_hull), rest=" + leftRest + " open=" + leftOpen);
+			assertTrue(rightOpen.x > rightRest.x + 0.70f,
+				specId + ": door_right (-70 deg) must swing outward (+X_hull), rest=" + rightRest + " open=" + rightOpen);
+			for (BakedQuad q : doorLeft.quads()) {
+				assertOutwardCcwWinding(q, doorsOpen.get("door_left"));
+			}
+			for (BakedQuad q : doorRight.quads()) {
+				assertOutwardCcwWinding(q, doorsOpen.get("door_right"));
+			}
+
+			// Driver cab arm grips track the rotating steering wheel rim cleanly through full lock (+/-115 deg crossing hands)
+			// without wrapping upside-down past 180 deg, and bent seated legs remain cleanly inside the cab toward pedals.
+			var driverSeat = spec.findSeat("driver_main").orElseThrow();
+			var poseRest = Sector0WorldRenderer.computeDriverCabPose(geo, spec, rest, driverSeat);
+			var poseSteer = Sector0WorldRenderer.computeDriverCabPose(geo, spec, steerRight45, driverSeat);
+			var poseFullLock = Sector0WorldRenderer.computeDriverCabPose(geo, spec, steerRightFull, driverSeat);
+			assertTrue(poseSteer.leftGripHullM().y > poseRest.leftGripHullM().y + 0.06f,
+				specId + ": clockwise right steer must lift driver's left hand grip upward");
+			assertTrue(poseSteer.rightGripHullM().y < poseRest.rightGripHullM().y - 0.06f,
+				specId + ": clockwise right steer must pull driver's right hand grip downward");
+			assertTrue(poseFullLock.leftGripHullM().x > poseFullLock.rightGripHullM().x,
+				specId + ": at full +115 deg lock, left and right 10-and-2 rim grips must cross naturally");
+			assertTrue(poseFullLock.leftGripHullM().y > pivotHull.y,
+				specId + ": at full +115 deg lock, left hand must stay in upper ~2 o'clock half (no >180 deg upside-down wrap)");
+			assertTrue(poseRest.leftFootHullM().z < poseRest.leftHipHullM().z - 0.25f,
+				specId + ": seated driver legs must bend forward toward pedals");
+			assertTrue(poseRest.rightFootHullM().z < poseRest.rightHipHullM().z - 0.25f,
+				specId + ": seated driver right leg must bend forward toward pedals");
+
+			// End-to-end Sector0WorldRenderer.interpolatePoseNs passes live door progress into door_left/door_right.
+			VehicleClientEntity ent = new VehicleClientEntity(
+				new VehicleSpawn(90, specId, new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+				1000L, 1_000_000_000L
+			);
+			ent.setCabDoorOpen(true, true);
+			ent.stepDoorAnimations(0.5f, 1500L);
+			InterpolatedVehiclePose poseWithDoor = Sector0WorldRenderer.interpolatePoseNs(ent, va, 2_000_000_000L);
+			Vector3f liveLeftOpen = poseWithDoor.hullBones().get("door_left").transformPosition(new Vector3f(leftRearGeo));
+			assertEquals(leftOpen.x, liveLeftOpen.x, 1e-4f, specId + ": renderer must pass live leftDoorProgress to rig solver");
+		}
+	}
+
+	@Test
+	void solvesFrontSprocketPzh2000TrackWithoutFigureEightCrossing() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleSpec pzh = registry.get("pzh_2000").spec();
+		var left = pzh.tracksLeft();
+		assertTrue(left.sprocketCenter()[2] < left.idlerCenter()[2], "PzH 2000 must have front sprocket (sz < iz)");
+
+		float[] neutral = new float[left.roadwheelCenters().size()];
+		List<TrackLinkPose> links = TrackSplineSolver.solve(left, neutral, 0.0f);
+		float perimeter = links.size() * left.link().linkSpacing();
+		assertTrue(perimeter > 220.0f && perimeter < 300.0f,
+			"PzH 2000 track perimeter must be realistic (no X-crossing double-run), got " + perimeter + "u (" + links.size() + " links)");
+
+		// Verify continuous closed loop (zero diagonal X-crossing jumps) and monotonic +Z lower roadwheel run!
+		float maxStep = left.link().linkSpacing() * 1.15f;
+		for (int i = 0; i < links.size(); i++) {
+			TrackLinkPose a = links.get(i);
+			TrackLinkPose b = links.get((i + 1) % links.size());
+			float stepDist = (float) Math.hypot(b.z() - a.z(), b.y() - a.y());
+			assertTrue(stepDist <= maxStep,
+				"adjacent track links must stay spaced cleanly around closed loop, step=" + stepDist + " a=" + a + " b=" + b);
+			if (Math.abs(a.z()) < 35.0f) {
+				assertTrue(a.y() < 5.0f || a.y() > 14.0f,
+					"front-sprocket track must not cross diagonally through mid-chassis height, got " + a);
+			}
+		}
+		float prevLowerZ = Float.NEGATIVE_INFINITY;
+		int lowerCount = 0;
+		for (TrackLinkPose link : links) {
+			if (link.y() >= 4.5f) {
+				break;
+			}
+			assertTrue(link.z() >= prevLowerZ - 1e-4f,
+				"lower roadwheel links must advance monotonically in +Z, prev=" + prevLowerZ + " curr=" + link.z());
+			prevLowerZ = link.z();
+			lowerCount++;
+		}
+		assertTrue(lowerCount >= 20, "expected continuous lower roadwheel run, got " + lowerCount);
+	}
+
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {
 		double sum = 0.0;
 		int count = 0;
