@@ -1086,24 +1086,27 @@ public final class Sector0ParticleEmitter {
 				}
 			}
 
-			// Phase 2 (0.8..15.5 s): Large lingering battlefield smoke cap + smoldering crater wisps.
+			// Phase 2 (0.8..15.5 s): Anchored low-stem + rising battlefield smoke cap + smoldering crater wisps.
 			int smokeCount = Math.max(4, Math.round((10.0f + 5.5f * s) * budgetScale));
 			for (int i = 0; i < smokeCount; i++) {
 				double theta = (2.0 * Math.PI * i) / smokeCount + nextUnit(rng) * 0.30;
-				float rSpd = (1.1f + nextUnit(rng) * 2.1f) * s;
 				boolean lowerEmber = i < 3;
+				boolean lowStem = !lowerEmber && (i % 3 == 1);
+				float rSpd = (lowStem ? (0.65f + nextUnit(rng) * 1.15f) : (1.1f + nextUnit(rng) * 2.1f)) * s;
+				float upSpd = (lowStem ? (0.75f + nextUnit(rng) * 1.15f) : (2.2f + nextUnit(rng) * 2.8f)) * s;
+				float buoyancy = lowStem ? (0.14f + nextUnit(rng) * 0.08f) : (0.38f + nextUnit(rng) * 0.18f);
 				int startCol = lowerEmber ? 0x5A3624 : ((i % 3 == 0) ? 0x24211F : prof.dustRgb());
 				int endCol = (i % 3 == 0) ? 0x66625E : 0x7A7670;
 				float lifeS = Math.clamp(7.5f + 3.2f * s + nextUnit(rng) * 2.4f, 7.5f, 15.5f);
 				pool.spawnBillboard(
-					pos[0] + Math.cos(theta) * 0.42 * s,
-					pos[1] + (lowerEmber ? 0.35 : (0.65 + nextUnit(rng) * 0.85 * s)),
-					pos[2] + Math.sin(theta) * 0.42 * s,
+					pos[0] + Math.cos(theta) * (lowStem ? 0.30 : 0.42) * s,
+					pos[1] + (lowerEmber || lowStem ? 0.35 : (0.65 + nextUnit(rng) * 0.85 * s)),
+					pos[2] + Math.sin(theta) * (lowStem ? 0.30 : 0.42) * s,
 					(float) Math.cos(theta) * rSpd,
-					(2.2f + nextUnit(rng) * 2.8f) * s,
+					upSpd,
 					(float) Math.sin(theta) * rSpd,
-					0.88f, 0.38f + nextUnit(rng) * 0.18f,
-					0.65f * s, (2.8f + nextUnit(rng) * 1.6f) * s,
+					0.88f, buoyancy,
+					(lowStem ? 0.72f : 0.65f) * s, (lowStem ? (2.35f + nextUnit(rng) * 0.95f) : (2.8f + nextUnit(rng) * 1.6f)) * s,
 					(nextUnit(rng) - 0.5f) * 1.0f,
 					startCol, endCol,
 					0.78f, false, true,
