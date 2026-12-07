@@ -510,4 +510,61 @@ final class ConcussionAndBlastWaveTest {
 		assertTrue(src.contains("OutSize"), "s0_concussion.fsh must aspect-correct radial glare using OutSize");
 		assertTrue(src.contains("exp("), "s0_concussion.fsh must compute smooth radial glare falloff");
 	}
+
+	@Test
+	void seismicShockArrivesBeforeAirBlastAtCloseRangeAndSkipsFarBlasts() {
+		assertEquals(32.0f / BlastWaveScheduler.SEISMIC_SPEED_MPS, BlastWaveScheduler.seismicArrivalDelaySeconds(32.0), 1e-4f);
+
+		BlastWaveScheduler sched = new BlastWaveScheduler();
+		CameraShakeController shake = new CameraShakeController();
+		ConcussionController conc = new ConcussionController();
+
+		// 11.3 kg (155mm HE) explosion 32 m away: seismic delay ~0.020 s, air blast delay ~0.093 s.
+		BlastWaveEvent closeHe = new BlastWaveEvent(
+			new double[] {32.0, 64.0, 0.0},
+			11.3f,
+			new float[] {0.0f, 1.0f, 0.0f},
+			0.0f,
+			BlastWaveEvent.SOURCE_EXPLOSION,
+			600.0f,
+			500
+		);
+		sched.enqueue(closeHe, 0.0, 64.0, 0.0);
+		assertEquals(1, sched.pendingCount());
+
+		// After 0.03 s: seismic ground shock fires while air blast is still in transit (arrived == 0, pending == 1).
+		int arrivedEarly = sched.tick(0.03f, 0.0, 64.0, 0.0, false, shake, conc);
+		assertEquals(0, arrivedEarly, "air wave at 32 m must not arrive by 0.03 s");
+		assertEquals(1, sched.pendingCount(), "pendingCount must stay 1 until air wave arrives");
+		assertEquals(0.0f, conc.intensity(), 1e-6f, "seismic ground shock must not cause concussion");
+		assertEquals(0.0f, shake.trauma(), 1e-6f, "seismic ground shock must not alter blast trauma");
+		ShakeOffset seismicFrame = shake.sample(0.01f);
+		assertTrue(Math.abs(seismicFrame.pitchDeg()) > 0.25f,
+			"seismic shock must produce crisp vertical ground jolt > 0.25 deg, got " + seismicFrame.pitchDeg());
+
+		// After another 0.08 s (total 0.11 s): air wave arrives with directional kick + FOV micro-punch.
+		int arrivedAir = sched.tick(0.08f, 0.0, 64.0, 0.0, false, shake, conc);
+		assertEquals(1, arrivedAir, "air wave at 32 m must arrive by 0.11 s");
+		assertTrue(shake.sampleFovKickDeg(false) > 0.5f,
+			"air blast must trigger noticeable exposed FOV punch, got " + shake.sampleFovKickDeg(false));
+		assertTrue(shake.sampleFovKickDeg(true) <= 1.2f + 1e-5f,
+			"1P optics FOV punch must be capped <= 1.2 deg, got " + shake.sampleFovKickDeg(true));
+
+		// Far 343 m blast (> 75 m seismic max range): zero seismic shake before air wave arrives at 1.0 s.
+		BlastWaveScheduler farSched = new BlastWaveScheduler();
+		CameraShakeController farShake = new CameraShakeController();
+		BlastWaveEvent farHe = new BlastWaveEvent(
+			new double[] {343.0, 64.0, 0.0},
+			45.0f,
+			new float[] {0.0f, 1.0f, 0.0f},
+			0.0f,
+			BlastWaveEvent.SOURCE_EXPLOSION,
+			800.0f,
+			501
+		);
+		farSched.enqueue(farHe, 0.0, 64.0, 0.0);
+		assertEquals(0, farSched.tick(0.50f, 0.0, 64.0, 0.0, false, farShake, null));
+		assertEquals(0.0f, farShake.trauma(), 1e-6f);
+		assertEquals(ShakeOffset.ZERO, farShake.sample(0.016f));
+	}
 }

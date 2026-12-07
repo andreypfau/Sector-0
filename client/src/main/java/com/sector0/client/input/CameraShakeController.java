@@ -9,14 +9,19 @@ import com.sector0.client.vfx.ConcussionController.SwayDeg;
  * Drives decaying pitch/yaw/roll kicks on cannon fire, incoming hits, nearby blasts, and hard landings.
  */
 public final class CameraShakeController {
-	private static final float TRAUMA_DECAY_PER_S = 1.65f;
-	private static final float MAX_PITCH_DEG = 2.1f;
-	private static final float MAX_YAW_DEG = 1.25f;
-	private static final float MAX_ROLL_DEG = 2.4f;
+	private static final float TRAUMA_DECAY_PER_S = 2.35f;
+	private static final float MAX_PITCH_DEG = 3.2f;
+	private static final float MAX_YAW_DEG = 1.9f;
+	private static final float MAX_ROLL_DEG = 3.8f;
 	private static final double EXPLOSION_MAX_RANGE_M = 48.0;
 	private static final float BLAST_GUNFIRE_RANGE_M = 120.0f;
 	private static final float GUNFIRE_SWAY_DECAY_PER_S = 1.0f / 1.4f;
 	private static final float ENCLOSED_BLAST_SCALE = 0.25f;
+	private static final float ENCLOSED_KICK_SCALE = 0.42f;
+	private static final float SEISMIC_DURATION_S = 0.12f;
+	private static final float FOV_KICK_DURATION_S = 0.18f;
+	private static final float MAX_FOV_KICK_DEG = 3.5f;
+	private static final float MAX_OPTIC_FOV_KICK_DEG = 1.2f;
 	private static final float AIM_SWAY_ACTIVE_THRESHOLD = 1.05f;
 	private static final float INERTIA_SPRING_K = 42.0f;
 	private static final float INERTIA_DAMPING = 10.5f;
@@ -38,6 +43,14 @@ public final class CameraShakeController {
 	private float kickRollDeg;
 	private float kickAgeS;
 	private float kickDurationS;
+	private boolean kickIsBlast;
+	private float seismicPitchDeg;
+	private float seismicRollDeg;
+	private float seismicAgeS;
+	private float seismicDurationS;
+	private float fovKickPeakDeg;
+	private float fovKickAgeS;
+	private float fovKickDurationS;
 	private double timeS;
 	private int kickParity = 1;
 	private float targetInertiaPitchDeg;
@@ -72,6 +85,7 @@ public final class CameraShakeController {
 			kickRollDeg = kickParity * (firstPersonOptics ? 0.70f : 0.42f);
 			kickAgeS = 0.0f;
 			kickDurationS = 0.28f;
+			kickIsBlast = false;
 		} else if (caliberMm >= 15.0f) {
 			float target = Math.min(0.28f, trauma + (firstPersonOptics ? 0.08f : 0.05f));
 			trauma = Math.max(trauma, target);
@@ -81,6 +95,7 @@ public final class CameraShakeController {
 				kickRollDeg = kickParity * 0.07f;
 				kickAgeS = 0.0f;
 				kickDurationS = 0.08f;
+				kickIsBlast = false;
 			}
 		} else if (caliberMm >= 10.0f) {
 			// 12.7mm heavy MG: subtle micro-vibration only (capped <= 0.09 trauma).
@@ -92,6 +107,7 @@ public final class CameraShakeController {
 				kickRollDeg = kickParity * 0.02f;
 				kickAgeS = 0.0f;
 				kickDurationS = 0.05f;
+				kickIsBlast = false;
 			}
 		} else {
 			// 7.62mm coax MG: ultra-subtle tactile rumble with zero pitch kick.
@@ -114,6 +130,7 @@ public final class CameraShakeController {
 				kickRollDeg = kickParity * 2.2f;
 				kickAgeS = 0.0f;
 				kickDurationS = 0.38f;
+				kickIsBlast = true;
 			}
 			case RICOCHET, NON_PENETRATION -> {
 				addTrauma(0.45f);
@@ -122,6 +139,7 @@ public final class CameraShakeController {
 				kickRollDeg = kickParity * 0.95f;
 				kickAgeS = 0.0f;
 				kickDurationS = 0.22f;
+				kickIsBlast = true;
 			}
 			case TERRAIN_BLAST -> addTrauma(0.40f);
 		}
@@ -156,8 +174,47 @@ public final class CameraShakeController {
 	}
 
 	/**
+	 * Applies Stage-1 crisp vertical seismic ground shock arriving ahead of the air shockwave
+	 * (~1600 m/s in soil, <= 75 m). Uses its own short impulse state without modifying blast trauma.
+	 */
+	public void onSeismicGroundShock(float tntEqKg, float distM, boolean seatEnclosed) {
+		if (!Float.isFinite(tntEqKg) || tntEqKg < 1.5f || !Float.isFinite(distM) || distM < 0.0f || distM > 75.0f) {
+			return;
+		}
+		float scale = Math.clamp((float) Math.cbrt(tntEqKg / 2.5), 0.55f, 2.45f);
+		float prox = Math.clamp(1.0f - distM / 75.0f, 0.0f, 1.0f);
+		float amp = Math.clamp(
+			prox * prox * (0.55f + 0.45f * Math.min(scale, 1.85f)) * (seatEnclosed ? 0.50f : 1.0f),
+			0.0f, 1.5f
+		);
+		if (amp <= 0.02f) {
+			return;
+		}
+		float nextPitch = -amp * 1.75f;
+		if (seismicDurationS <= 0.0f || seismicAgeS >= seismicDurationS || Math.abs(nextPitch) >= Math.abs(seismicPitchDeg)) {
+			seismicPitchDeg = nextPitch;
+			seismicRollDeg = kickParity * amp * 0.32f;
+			seismicAgeS = 0.0f;
+			seismicDurationS = SEISMIC_DURATION_S;
+		}
+	}
+
+	/**
+	 * Returns transient outward FOV micro-punch in degrees from recent air shockwave arrival.
+	 */
+	public float sampleFovKickDeg(boolean firstPersonOptics) {
+		if (fovKickDurationS <= 0.0f || fovKickAgeS >= fovKickDurationS || fovKickPeakDeg <= 1e-4f) {
+			return 0.0f;
+		}
+		float u = Math.clamp(fovKickAgeS / fovKickDurationS, 0.0f, 1.0f);
+		float env = (1.0f - u) * (1.0f - u);
+		float cap = firstPersonOptics ? MAX_OPTIC_FOV_KICK_DEG : MAX_FOV_KICK_DEG;
+		return Math.clamp(fovKickPeakDeg * env, 0.0f, cap);
+	}
+
+	/**
 	 * Applies shockwave arrival impulse, trauma, and decaying low-frequency gunfire/blast sway.
-	 * Enclosed armored seats receive a damped 0.25x hull thump; exposed listeners get full camera-relative kick.
+	 * Enclosed armored seats keep exact 0.25x blast trauma while receiving a tactile 0.42x hull kick on close blasts.
 	 */
 	public void onBlastWaveArrival(
 		float overpressureKpa,
@@ -225,16 +282,28 @@ public final class CameraShakeController {
 			}
 		}
 
-		float newRoll = -localRight * 3.8f * scaledStrength;
-		float newPitch = (localForward * 1.8f - 1.35f) * scaledStrength;
-		float newYaw = localRight * 1.15f * scaledStrength;
+		float kickScale = (seatEnclosed && safeP >= 4.0f)
+			? Math.clamp(rawStrength * ENCLOSED_KICK_SCALE, 0.0f, 1.0f)
+			: scaledStrength;
+		float newRoll = -localRight * 3.8f * kickScale;
+		float newPitch = (localForward * 1.8f - 1.35f) * kickScale;
+		float newYaw = localRight * 1.15f * kickScale;
 		boolean kickExpired = kickDurationS <= 0.0f || kickAgeS >= kickDurationS;
 		if (kickExpired || Math.abs(newRoll) + Math.abs(newPitch) >= Math.abs(kickRollDeg) + Math.abs(kickPitchDeg)) {
 			kickRollDeg = newRoll;
 			kickPitchDeg = newPitch;
 			kickYawDeg = newYaw;
 			kickAgeS = 0.0f;
-			kickDurationS = seatEnclosed ? 0.24f : 0.42f;
+			kickDurationS = seatEnclosed ? 0.26f : 0.42f;
+			kickIsBlast = true;
+		}
+
+		float nextFov = Math.clamp(rawStrength * MAX_FOV_KICK_DEG, 0.0f, MAX_FOV_KICK_DEG)
+			* (seatEnclosed ? 0.35f : 1.0f);
+		if (nextFov > 0.05f && (fovKickDurationS <= 0.0f || fovKickAgeS >= fovKickDurationS || nextFov >= fovKickPeakDeg)) {
+			fovKickPeakDeg = nextFov;
+			fovKickAgeS = 0.0f;
+			fovKickDurationS = FOV_KICK_DURATION_S;
 		}
 
 		float rawSway = nearProx > 0.0f
@@ -290,6 +359,14 @@ public final class CameraShakeController {
 		kickRollDeg = 0.0f;
 		kickAgeS = 0.0f;
 		kickDurationS = 0.0f;
+		kickIsBlast = false;
+		seismicPitchDeg = 0.0f;
+		seismicRollDeg = 0.0f;
+		seismicAgeS = 0.0f;
+		seismicDurationS = 0.0f;
+		fovKickPeakDeg = 0.0f;
+		fovKickAgeS = 0.0f;
+		fovKickDurationS = 0.0f;
 		targetInertiaPitchDeg = 0.0f;
 		targetInertiaRollDeg = 0.0f;
 		inertiaPitchDeg = 0.0f;
@@ -347,12 +424,35 @@ public final class CameraShakeController {
 			kickAgeS += dt;
 			if (kickAgeS < kickDurationS) {
 				float u = kickAgeS / kickDurationS;
-				float env = (1.0f - u) * (1.0f - u);
+				float env = kickIsBlast
+					? (float) (Math.exp(-4.8 * u) * Math.cos(u * 2.2 * Math.PI)) * (1.0f - u)
+					: (1.0f - u) * (1.0f - u);
 				kPitch = kickPitchDeg * env;
 				kYaw = kickYawDeg * env;
 				kRoll = kickRollDeg * env;
 			} else {
 				kickDurationS = 0.0f;
+				kickIsBlast = false;
+			}
+		}
+
+		if (seismicDurationS > 0.0f && seismicAgeS < seismicDurationS) {
+			seismicAgeS += dt;
+			if (seismicAgeS < seismicDurationS) {
+				float u = seismicAgeS / seismicDurationS;
+				float env = (float) (Math.exp(-3.2 * u) * Math.cos(u * 3.5 * Math.PI)) * (1.0f - u);
+				kPitch += seismicPitchDeg * env;
+				kRoll += seismicRollDeg * env;
+			} else {
+				seismicDurationS = 0.0f;
+			}
+		}
+
+		if (fovKickDurationS > 0.0f && fovKickAgeS < fovKickDurationS) {
+			fovKickAgeS += dt;
+			if (fovKickAgeS >= fovKickDurationS) {
+				fovKickDurationS = 0.0f;
+				fovKickPeakDeg = 0.0f;
 			}
 		}
 
