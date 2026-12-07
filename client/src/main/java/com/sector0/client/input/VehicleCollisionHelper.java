@@ -29,7 +29,9 @@ import org.joml.Vector3f;
  * solid player-AABB-vs-vehicle-OBB walking/deck-climbing/side-collision resolution.
  */
 public final class VehicleCollisionHelper {
-	public static final double ENTER_SURFACE_REACH_M = 3.5;
+	public static final double ENTER_SURFACE_REACH_M = 2.8;
+	public static final double CAB_DOOR_REACH_M = 2.0;
+	public static final double CAB_DOOR_MIN_FORWARD_DOT = 0.50;
 	public static final float ENTER_OBB_INFLATE_M = 0.5f;
 	public static final double ENTER_MIN_FORWARD_DOT = 0.45;
 	public static final float CAMERA_BOX_MARGIN_M = 0.28f;
@@ -544,6 +546,9 @@ public final class VehicleCollisionHelper {
 		return (float) Math.clamp(minSafe, 0.0, desiredDistM);
 	}
 
+	public record CabDoorHit(boolean leftSide, double hitDistM, double[] anchorWorld) {
+	}
+
 	/**
 	 * Builds the live world-space OBB for an open cab door bone ({@code "door_left"} or {@code "door_right"})
 	 * directly from its transformed {@code .geo.json} cube geometry.
@@ -553,10 +558,19 @@ public final class VehicleCollisionHelper {
 		GeoModel geo,
 		String boneName
 	) {
+		return buildCabDoorObb(pose, geo, boneName, false);
+	}
+
+	public static Optional<WorldObb> buildCabDoorObb(
+		InterpolatedVehiclePose pose,
+		GeoModel geo,
+		String boneName,
+		boolean useClosedCabFrame
+	) {
 		if (pose == null || geo == null || boneName == null) {
 			return Optional.empty();
 		}
-		Matrix4f boneMat = pose.hullBones().get(boneName);
+		Matrix4f boneMat = useClosedCabFrame ? pose.hullBones().get("cab") : pose.hullBones().get(boneName);
 		GeoBone bone = geo.findBone(boneName).orElse(null);
 		if (boneMat == null || bone == null || bone.quads().isEmpty()) {
 			return Optional.empty();
@@ -585,6 +599,136 @@ public final class VehicleCollisionHelper {
 			Math.max(1.0f, 0.5f * (maxZ - minZ))
 		};
 		return Optional.of(boneGeoBoxToWorld(pose, boneMat, centerGeo, halfGeo, null));
+	}
+
+	/**
+	 * Strict proximity and look-ray check against the player's side cab door ({@code door_left}/{@code door_right})
+	 * or open cab doorway frame within {@code maxDoorReachM} (never matches from the rear rocket pod or far away).
+	 */
+	public static Optional<CabDoorHit> rayIntersectCabDoor(
+		double eyeX, double eyeY, double eyeZ,
+		double dirX, double dirY, double dirZ,
+		VehicleClientEntity vehicle,
+		VehicleAssets va,
+		long frameTimeNs,
+		double maxDoorReachM
+	) {
+		if (vehicle == null || va == null || vehicle.isKnockedOut()
+			|| !Double.isFinite(maxDoorReachM) || maxDoorReachM <= 0.0) {
+			return Optional.empty();
+		}
+		double lenSq = dirX * dirX + dirY * dirY + dirZ * dirZ;
+		if (!Double.isFinite(lenSq) || lenSq < 1e-8) {
+			return Optional.empty();
+		}
+		double invLen = 1.0 / Math.sqrt(lenSq);
+		double ux = dirX * invLen;
+		double uy = dirY * invLen;
+		double uz = dirZ * invLen;
+
+		InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(vehicle, va, frameTimeNs);
+		boolean leftSide = VehicleInputController.isPlayerOnLeftDoorSide(vehicle, pose, eyeX, eyeY, eyeZ);
+		String doorBone = leftSide ? "door_left" : "door_right";
+		WorldObb liveDoor = buildCabDoorObb(pose, va.geo(), doorBone, false).orElse(null);
+		WorldObb closedFrame = buildCabDoorObb(pose, va.geo(), doorBone, true).orElse(null);
+		if (liveDoor == null && closedFrame == null) {
+			return Optional.empty();
+		}
+
+		boolean doorOpen = vehicle.isCabDoorOpen(leftSide);
+		double liveDist = liveDoor != null ? liveDoor.surfaceDistance(eyeX, eyeY, eyeZ) : Double.POSITIVE_INFINITY;
+		double frameDist = (doorOpen && closedFrame != null)
+			? closedFrame.surfaceDistance(eyeX, eyeY, eyeZ)
+			: Double.POSITIVE_INFINITY;
+		double surfDist = Math.min(liveDist, frameDist);
+		if (surfDist > maxDoorReachM) {
+			return Optional.empty();
+		}
+
+		double maxRay = maxDoorReachM + 0.65;
+		WorldObb anchorObb = (doorOpen && closedFrame != null) ? closedFrame : (liveDoor != null ? liveDoor : closedFrame);
+		double[] anchor = {anchorObb.cx(), anchorObb.cy() + 0.06, anchorObb.cz()};
+
+		// 1. Strict forward ray against live door panel or open doorway frame.
+		double strictHit = Double.POSITIVE_INFINITY;
+		if (liveDoor != null) {
+			OptionalDouble h = liveDoor.rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, 0.0f, maxRay);
+			if (h.isPresent()) {
+				strictHit = Math.min(strictHit, h.getAsDouble());
+			}
+		}
+		if (doorOpen && closedFrame != null) {
+			OptionalDouble h = closedFrame.rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, 0.0f, maxRay);
+			if (h.isPresent()) {
+				strictHit = Math.min(strictHit, h.getAsDouble());
+			}
+		}
+		if (Double.isFinite(strictHit)) {
+			return Optional.of(new CabDoorHit(leftSide, strictHit, anchor));
+		}
+
+		// 2. Tight grace inflate (+0.32 m) only when actively looking toward the door (dot >= 0.50).
+		WorldObb nearest = frameDist < liveDist ? closedFrame : (liveDoor != null ? liveDoor : closedFrame);
+		double[] targetPt = surfDist > 1e-4
+			? nearest.closestPoint(eyeX, eyeY, eyeZ)
+			: new double[] {nearest.cx(), nearest.cy(), nearest.cz()};
+		double toX = targetPt[0] - eyeX;
+		double toY = targetPt[1] - eyeY;
+		double toZ = targetPt[2] - eyeZ;
+		double toLenSq = toX * toX + toY * toY + toZ * toZ;
+		double forwardDot = toLenSq > 1e-8
+			? (ux * toX + uy * toY + uz * toZ) / Math.sqrt(toLenSq)
+			: -1.0;
+		if (forwardDot < CAB_DOOR_MIN_FORWARD_DOT) {
+			return Optional.empty();
+		}
+
+		double graceHit = Double.POSITIVE_INFINITY;
+		if (liveDoor != null) {
+			OptionalDouble h = liveDoor.rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, 0.32f, maxRay);
+			if (h.isPresent()) {
+				graceHit = Math.min(graceHit, h.getAsDouble());
+			}
+		}
+		if (doorOpen && closedFrame != null) {
+			OptionalDouble h = closedFrame.rayIntersect(eyeX, eyeY, eyeZ, ux, uy, uz, 0.32f, maxRay);
+			if (h.isPresent()) {
+				graceHit = Math.min(graceHit, h.getAsDouble());
+			}
+		}
+		if (!Double.isFinite(graceHit)) {
+			return Optional.empty();
+		}
+		return Optional.of(new CabDoorHit(leftSide, Math.max(graceHit, surfDist), anchor));
+	}
+
+	/**
+	 * Computes the 3D world-space anchor for the vehicle interaction callout bubble (door handle/doorway for
+	 * cabbed vehicles; nearest hull surface point at eye height for non-cab armor).
+	 */
+	public static Optional<double[]> computeInteractionAnchorWorld(
+		VehicleClientEntity vehicle,
+		VehicleAssets va,
+		InterpolatedVehiclePose pose,
+		boolean leftSide,
+		double eyeX, double eyeY, double eyeZ
+	) {
+		if (vehicle == null || va == null || pose == null) {
+			return Optional.empty();
+		}
+		if (VehicleInputController.hasCabDoors(va)) {
+			String doorBone = leftSide ? "door_left" : "door_right";
+			boolean open = vehicle.isCabDoorOpen(leftSide);
+			WorldObb doorObb = buildCabDoorObb(pose, va.geo(), doorBone, open)
+				.or(() -> buildCabDoorObb(pose, va.geo(), doorBone, !open))
+				.orElse(null);
+			if (doorObb != null) {
+				return Optional.of(new double[] {doorObb.cx(), doorObb.cy() + 0.08, doorObb.cz()});
+			}
+		}
+		WorldObb hullObb = buildBoardingHullObb(pose, va.spec());
+		double[] pt = hullObb.closestPoint(eyeX, eyeY, eyeZ);
+		return Optional.of(new double[] {pt[0], Math.max(pt[1], hullObb.cy() + 0.15), pt[2]});
 	}
 
 	/**
@@ -856,13 +1000,24 @@ public final class VehicleCollisionHelper {
 			} catch (RuntimeException ex) {
 				continue;
 			}
-			OptionalDouble hitOpt = rayIntersectVehicleObb(
-				eyeX, eyeY, eyeZ, dirX, dirY, dirZ, veh, va, frameTimeNs, ENTER_SURFACE_REACH_M
-			);
-			if (hitOpt.isEmpty()) {
-				continue;
+			double hitDist;
+			if (VehicleInputController.hasCabDoors(va)) {
+				Optional<CabDoorHit> doorHit = rayIntersectCabDoor(
+					eyeX, eyeY, eyeZ, dirX, dirY, dirZ, veh, va, frameTimeNs, CAB_DOOR_REACH_M
+				);
+				if (doorHit.isEmpty()) {
+					continue;
+				}
+				hitDist = doorHit.get().hitDistM();
+			} else {
+				OptionalDouble hitOpt = rayIntersectVehicleObb(
+					eyeX, eyeY, eyeZ, dirX, dirY, dirZ, veh, va, frameTimeNs, ENTER_SURFACE_REACH_M
+				);
+				if (hitOpt.isEmpty()) {
+					continue;
+				}
+				hitDist = hitOpt.getAsDouble();
 			}
-			double hitDist = hitOpt.getAsDouble();
 			if (hitDist >= bestHitDist) {
 				continue;
 			}

@@ -1150,13 +1150,20 @@ fn handle_ew_mount_action(
             registry.dirty = true;
         }
         ACTION_PICK_UP => {
+            let pickup_reach = |placement: PlacementMode| -> f64 {
+                if placement == PlacementMode::VehicleMounted {
+                    EW_ATTACH_MAX_DIST_M
+                } else {
+                    EW_PICKUP_MAX_DIST_M
+                }
+            };
             let picked_idx = if msg.target_jammer_id > 0 {
                 registry.jammers.iter().position(|j| {
                     j.jammer_id == msg.target_jammer_id
                         && j.placement != PlacementMode::Carried
                         && !j.just_destroyed
                         && j.obb_center().distance(eye).min(j.pos.distance(eye))
-                            <= EW_PICKUP_MAX_DIST_M
+                            <= pickup_reach(j.placement)
                 })
             } else if look.length_squared() > 1e-8 {
                 let ray_dir = look.as_dvec3();
@@ -1166,7 +1173,7 @@ fn handle_ew_mount_action(
                     .enumerate()
                     .filter(|(_, j)| j.placement != PlacementMode::Carried && !j.just_destroyed)
                     .filter_map(|(idx, j)| {
-                        ray_hit_jammer_obb(&j.obb(), eye, ray_dir, EW_PICKUP_MAX_DIST_M)
+                        ray_hit_jammer_obb(&j.obb(), eye, ray_dir, pickup_reach(j.placement))
                             .map(|(t, _)| (idx, t))
                     })
                     .min_by(|a, b| a.1.total_cmp(&b.1))

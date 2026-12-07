@@ -195,6 +195,9 @@ public final class RadioInteractionResolver {
 			if (validGroundTarget) {
 				return new InteractFResolution(InteractFAction.PLACE_EW_ON_GROUND, -1, -1);
 			}
+			if (targetWorldJammerId > 0) {
+				return new InteractFResolution(InteractFAction.PICKUP_WORLD_EW, -1, targetWorldJammerId);
+			}
 			return new InteractFResolution(InteractFAction.NONE, -1, -1);
 		}
 		if (!seated && targetWorldJammerId > 0) {
@@ -387,7 +390,7 @@ public final class RadioInteractionResolver {
 			ax, ay, az,
 			EW_HALF_X_M, EW_HALF_Y_M, EW_HALF_Z_M
 		);
-		return obb.rayIntersect(ox, oy, oz, ux, uy, uz, 0.03f, maxDistM);
+		return obb.rayIntersect(ox, oy, oz, ux, uy, uz, 0.08f, maxDistM);
 	}
 
 	/**
@@ -411,13 +414,24 @@ public final class RadioInteractionResolver {
 			: maxDistM;
 
 		EwJammerEntry best = null;
-		double bestDist = limitDist;
+		double bestDist = Double.POSITIVE_INFINITY;
 		for (EwJammerEntry entry : jammers) {
 			if (entry == null || entry.placementMode() == RadioClientState.PLACEMENT_CARRIED || entry.justDestroyed()) {
 				continue;
 			}
+			// Vehicle-mounted jammers can be detached/configured from the full vehicle mount reach (3.8 m).
+			double reachM = entry.placementMode() == RadioClientState.PLACEMENT_VEHICLE_MOUNTED
+				? Math.max(maxDistM, EW_MOUNT_MAX_DIST_M)
+				: maxDistM;
+			double entryLimit = Double.isFinite(maxOcclusionDistM) && maxOcclusionDistM > 0.0
+				? Math.min(reachM, maxOcclusionDistM + 0.05)
+				: reachM;
+			double cap = Math.min(bestDist, entryLimit);
+			if (cap <= 0.0) {
+				continue;
+			}
 			EwJammerEntry resolvedEntry = resolveInterpolatedJammerEntry(entry, worldState, assets, frameTimeNs);
-			OptionalDouble hit = raycastJammerObb(eyeX, eyeY, eyeZ, dirX, dirY, dirZ, resolvedEntry, bestDist);
+			OptionalDouble hit = raycastJammerObb(eyeX, eyeY, eyeZ, dirX, dirY, dirZ, resolvedEntry, cap);
 			if (hit.isPresent() && hit.getAsDouble() < bestDist) {
 				bestDist = hit.getAsDouble();
 				best = resolvedEntry;

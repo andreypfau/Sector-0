@@ -987,14 +987,17 @@ public final class Sector0WorldRenderer {
 
 		// Anchor shoulders & torso comfortably below eye_pos (> 0.24 m clear of the 0.05 m 1P near plane),
 		// leaning slightly forward when gripping a cab steering wheel so both hands stay in natural 2-bone reach.
+		// Keep hips, neck, and head vertically aligned over the torso spine (no recessed/sunken head behind chest).
 		float shoulderY = ep[1] - 5.2f;
 		float torsoY = ep[1] - 8.2f;
 		float hipY = ep[1] - 11.8f;
-		float headY = ep[1] - 1.0f;
+		float headY = ep[1] - 0.48f;
 		float shoulderZ = isSteeringDriver
 			? Math.min(sp[2] - 1.0f, wheelBone.pivot()[2] + 5.6f)
 			: (sp[2] + 0.9f);
 		float torsoZ = isSteeringDriver ? (shoulderZ + 1.1f) : (sp[2] + 1.6f);
+		float hipZ = torsoZ + 0.35f;
+		float headZ = torsoZ - 0.15f;
 
 		Vector3f leftShoulder = clampPointInsideCabX(
 			cabMat.transformPosition(new Vector3f(sp[0] + SHOULDER_HALF_WIDTH_U, shoulderY, shoulderZ)),
@@ -1004,12 +1007,12 @@ public final class Sector0WorldRenderer {
 			cabMat.transformPosition(new Vector3f(sp[0] - SHOULDER_HALF_WIDTH_U, shoulderY, shoulderZ)),
 			safeArmHullX
 		);
-		Vector3f leftHip = cabMat.transformPosition(new Vector3f(sp[0] + 1.55f, hipY, sp[2] + 1.4f));
-		Vector3f rightHip = cabMat.transformPosition(new Vector3f(sp[0] - 1.55f, hipY, sp[2] + 1.4f));
+		Vector3f leftHip = cabMat.transformPosition(new Vector3f(sp[0] + 1.55f, hipY, hipZ));
+		Vector3f rightHip = cabMat.transformPosition(new Vector3f(sp[0] - 1.55f, hipY, hipZ));
 		Vector3f leftFoot = cabMat.transformPosition(new Vector3f(sp[0] + 1.85f, sp[1] - 5.0f, sp[2] - 6.0f));
 		Vector3f rightFoot = cabMat.transformPosition(new Vector3f(sp[0] - 1.85f, sp[1] - 5.0f, sp[2] - 6.0f));
 		Vector3f torsoCenter = cabMat.transformPosition(new Vector3f(sp[0], torsoY, torsoZ));
-		Vector3f headCenter = cabMat.transformPosition(new Vector3f(sp[0], headY, sp[2] + 1.5f));
+		Vector3f headCenter = cabMat.transformPosition(new Vector3f(sp[0], headY, headZ));
 
 		Vector3f leftGrip;
 		Vector3f rightGrip;
@@ -1234,8 +1237,29 @@ public final class Sector0WorldRenderer {
 					);
 
 					if (!hideLocalHead) {
+						// Short neck bridging torso top to head base so the head sits cleanly on the neck.
+						float headSizeM = 5.44f * invU;
+						float neckHalfHeadM = headSizeM * 0.5f;
+						Matrix4f neckHull = new Matrix4f().translation(
+							cabPose.headCenterHullM().x,
+							cabPose.torsoCenterHullM().y + 4.55f * invU,
+							cabPose.headCenterHullM().z
+						);
+						worldMat.set(pose.pose()).mul(neckHull);
+						normalMat.set(pose.normal());
+						emitMinecraftSkinBox(
+							vc, worldMat, normalMat,
+							2.3f * invU, 1.35f * invU, 2.3f * invU, 0.0f,
+							8, 8, 4, 4, 4, renderLight, renderTint, pos, norm
+						);
+
+						// Pivot head around its neck base (bottom of head cube) so pitch/nod never sinks the chin into the chest.
 						Matrix4f headHull = new Matrix4f()
-							.translation(cabPose.headCenterHullM())
+							.translation(
+								cabPose.headCenterHullM().x,
+								cabPose.headCenterHullM().y - neckHalfHeadM,
+								cabPose.headCenterHullM().z
+							)
 							.rotateY(finalHeadYawRad)
 							.rotateX(finalHeadPitchRad);
 						worldMat.set(pose.pose()).mul(headHull);
@@ -1243,7 +1267,7 @@ public final class Sector0WorldRenderer {
 						normalMat.set(pose.normal()).mul(partRot);
 						emitMinecraftSkinBox(
 							vc, worldMat, normalMat,
-							5.44f * invU, 5.44f * invU, 5.44f * invU, 0.0f,
+							headSizeM, headSizeM, headSizeM, neckHalfHeadM,
 							0, 0, 8, 8, 8, renderLight, renderTint, pos, norm
 						);
 					}

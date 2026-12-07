@@ -111,7 +111,7 @@
   "tracks_right": null,
   "wheeled": {
     "root_bone": "wheels",
-    "max_steer_deg": 34.0,
+    "max_steer_deg": 22.0,
     "steer_rate_deg_per_sec": 55.0,
     "min_intact_wheels_to_drive": 4,
     "wheels": [
@@ -126,7 +126,7 @@
         "axle_index": 0,
         "steerable": true,
         "driven": true,
-        "suspension_travel_up": 4.2,
+        "suspension_travel_up": 1.2,
         "suspension_travel_down": 3.2
       },
       {
@@ -140,7 +140,7 @@
         "axle_index": 0,
         "steerable": true,
         "driven": true,
-        "suspension_travel_up": 4.2,
+        "suspension_travel_up": 1.2,
         "suspension_travel_down": 3.2
       },
       {

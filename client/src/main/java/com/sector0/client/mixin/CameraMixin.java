@@ -385,10 +385,15 @@ public abstract class CameraMixin {
 				this.entity.setXRot(camPitch);
 				this.entity.xRotO = camPitch;
 			}
+			double relYawRad = Math.toRadians(clampedRelYaw);
+			Vector3f chassisEuler = interp.chassisRot().getEulerAnglesYXZ(new Vector3f());
+			float cabRollDeg = (float) Math.toDegrees(
+				chassisEuler.z * Math.cos(relYawRad) - chassisEuler.x * Math.sin(relYawRad)
+			);
 			sector0$applyRotationWithRoll(
 				camYaw + shake.yawDeg(),
 				Math.clamp(camPitch + shake.pitchDeg(), -89.0f, 89.0f),
-				shake.rollDeg()
+				cabRollDeg + shake.rollDeg()
 			);
 			this.setPosition(pos[0], pos[1], pos[2]);
 			this.detached = false;
@@ -398,11 +403,15 @@ public abstract class CameraMixin {
 		sector0$wasInFirstPersonCab = false;
 
 		// 3rd-person orbit: raised pivot cleanly above turret/RCWS with smooth ~16 Hz exponential damping.
-		double[] targetPivot = interp.toWorldPoint(
-			va.spec().turret().yawBone(),
-			new float[] {0.0f, 56.0f, -3.0f},
-			3.5f
-		);
+		// When heavily rolled onto its side, lift in world +Y so the camera stays cleanly above the fallen truck.
+		Vector3f orbitEuler = interp.chassisRot().getEulerAnglesYXZ(new Vector3f());
+		double[] targetPivot = Math.abs(orbitEuler.z) > 0.45f
+			? new double[] {interp.x(), interp.y() + 2.6, interp.z()}
+			: interp.toWorldPoint(
+				va.spec().turret().yawBone(),
+				new float[] {0.0f, 56.0f, -3.0f},
+				3.5f
+			);
 		if (!sector0$hasSmoothPivot || seatChanged) {
 			sector0$smoothPivotX = targetPivot[0];
 			sector0$smoothPivotY = targetPivot[1];

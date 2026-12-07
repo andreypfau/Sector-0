@@ -373,9 +373,11 @@ public final class VehicleXRay3DMeshBuilder {
 		addLocalBox(out, id, role, center, boneRot, 0.0f, baseY + torsoH * 0.50f, 0.08f * unit,
 			torsoRot, torsoW, torsoH, torsoD, suitCol, outline, true, hi);
 
-		// Head cube + dark tanker helmet dome + visor bar + headset earcups
-		float headY = baseY + torsoH + headS * 0.52f - (driverRecline ? 0.03f * unit : 0.0f);
-		float headZ = 0.08f * unit + (driverRecline ? 0.11f * unit : 0.01f * unit);
+		// Head cube + dark tanker helmet dome + visor bar + headset earcups seated cleanly on top of the tilted torso neck
+		float torsoTopY = baseY + torsoH * 0.50f * (1.0f + (float) Math.cos(torsoPitch));
+		float torsoTopZ = 0.08f * unit + torsoH * 0.50f * (float) Math.sin(torsoPitch);
+		float headY = torsoTopY + headS * 0.54f;
+		float headZ = torsoTopZ;
 		addLocalBox(out, id, role, center, boneRot, 0.0f, headY, headZ,
 			boneRot, headS, headS, headS, headCol, outline, true, hi);
 		// Padded tanker helmet cap (top + rear ribbed shell)

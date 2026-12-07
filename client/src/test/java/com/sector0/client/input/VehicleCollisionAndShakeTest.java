@@ -565,6 +565,28 @@ class VehicleCollisionAndShakeTest {
 				specId + " must reject out-of-reach boarding"
 			);
 
+			// Cab door interaction strictly enforces tight proximity (<= 2.0 m) to the actual cab door panel:
+			// right beside door_left hits, while standing far away (3.5 m) or beside rear rocket pod is rejected!
+			double doorZ = "m142_himars".equals(specId) ? -2.6 : -1.4;
+			assertTrue(
+				VehicleCollisionHelper.findLookTargetVehicle(
+					-2.3, 65.6, doorZ, 1.0, 0.0, 0.0, world, assets, FRAME_NS, null
+				).isPresent(),
+				specId + " standing directly beside cab door_left must target vehicle"
+			);
+			assertTrue(
+				VehicleCollisionHelper.findLookTargetVehicle(
+					-4.5, 65.6, doorZ, 1.0, 0.0, 0.0, world, assets, FRAME_NS, null
+				).isEmpty(),
+				specId + " standing far from cab door must be rejected"
+			);
+			assertTrue(
+				VehicleCollisionHelper.findLookTargetVehicle(
+					-2.3, 65.6, 2.2, 1.0, 0.0, 0.0, world, assets, FRAME_NS, null
+				).isEmpty(),
+				specId + " standing beside rear rocket pod must NOT allow opening cab door or boarding"
+			);
+
 			// Solid side collision blocks walking into wheeled flank.
 			double[] sideMove = VehicleCollisionHelper.resolvePlayerMovement(
 				1.35, 64.0, -0.30,

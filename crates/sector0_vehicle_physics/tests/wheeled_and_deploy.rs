@@ -788,3 +788,154 @@ fn turret_yaw_limits_never_wrap_through_forbidden_arc_and_indirect_slew_is_smoot
     assert!((indirect.yaw_rad - (-95.0_f32.to_radians())).abs() < 0.01);
     assert!((indirect.pitch_rad - 42.0_f32.to_radians()).abs() < 0.01);
 }
+
+#[test]
+fn mlrs_normal_cruise_turn_stays_upright_while_violent_high_speed_skid_can_roll_over() {
+    let himars = load_spec(HIMARS_JSON);
+    let paved = FlatSurface::new(64.0, SurfaceGripClass::Paved);
+
+    // 1) Normal cruising turn at ~11 m/s (~40 km/h) leans noticeably but stays planted upright.
+    let mut cruise = settle_vehicle(&himars, &paved);
+    cruise.vel = DVec3::new(0.0, 0.0, -11.0);
+    let mut max_cruise_roll = 0.0_f32;
+    for _ in 0..80 {
+        step_chassis(
+            &mut cruise,
+            &DriveInput {
+                throttle: 0.4,
+                steer: 1.0,
+                brake: false,
+            },
+            &himars,
+            &paved,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        max_cruise_roll = max_cruise_roll.max(cruise.roll_rad.abs());
+    }
+    assert!(
+        max_cruise_roll < 0.55,
+        "cruising turn at 11 m/s must NOT flip easily (max_roll={:.2} deg)",
+        max_cruise_roll.to_degrees()
+    );
+
+    // 2) Violent high-speed Scandinavian flick + hard brake skid at 22 m/s builds lateral slip
+    //    and rolls the tall MLRS cleanly onto its side without sinking into the ground!
+    let mut reckless = settle_vehicle(&himars, &paved);
+    reckless.vel = DVec3::new(0.0, 0.0, -22.5);
+    let mut peak_roll = 0.0_f32;
+    let mut peak_slip = 0.0_f32;
+    for tick in 0..160 {
+        let input = if tick < 12 {
+            // Hard flick left to build roll/yaw momentum
+            DriveInput {
+                throttle: 1.0,
+                steer: -1.0,
+                brake: false,
+            }
+        } else if tick < 45 {
+            // Violent snap counter-steer right + brake skid
+            DriveInput {
+                throttle: 0.0,
+                steer: 1.0,
+                brake: (18..30).contains(&tick),
+            }
+        } else {
+            DriveInput {
+                throttle: 0.0,
+                steer: 0.0,
+                brake: false,
+            }
+        };
+        step_chassis(
+            &mut reckless,
+            &input,
+            &himars,
+            &paved,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        peak_roll = peak_roll.max(reckless.roll_rad.abs());
+        peak_slip = peak_slip.max(reckless.left_slip.max(reckless.right_slip));
+    }
+    assert!(
+        peak_slip > 0.35,
+        "violent high-speed turn must generate lateral skid slip (got {peak_slip:.2})"
+    );
+    assert!(
+        peak_roll > 1.25,
+        "violent high-speed flick/skid on tall MLRS must be able to tip over (peak_roll={:.1} deg)",
+        peak_roll.to_degrees()
+    );
+    assert!(
+        reckless.pos.y >= 63.95 && reckless.pos.y.is_finite(),
+        "tipped MLRS must rest solidly above ground without sinking (y={:.3})",
+        reckless.pos.y
+    );
+
+    // 3) BM-21 Grad on grass/dirt (mu_lat=0.75): cruising at 11 m/s stays upright; violent flick at 20.5 m/s tips.
+    let grad = load_spec(GRAD_JSON);
+    let dirt = FlatSurface::new(64.0, SurfaceGripClass::Dirt);
+    let mut grad_cruise = settle_vehicle(&grad, &dirt);
+    grad_cruise.vel = DVec3::new(0.0, 0.0, -11.0);
+    let mut max_grad_cruise = 0.0_f32;
+    for _ in 0..80 {
+        step_chassis(
+            &mut grad_cruise,
+            &DriveInput {
+                throttle: 0.4,
+                steer: 1.0,
+                brake: false,
+            },
+            &grad,
+            &dirt,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        max_grad_cruise = max_grad_cruise.max(grad_cruise.roll_rad.abs());
+    }
+    assert!(
+        max_grad_cruise < 0.50,
+        "Grad cruise turn on dirt must stay upright (max={:.1} deg)",
+        max_grad_cruise.to_degrees()
+    );
+
+    let mut grad_reckless = settle_vehicle(&grad, &dirt);
+    grad_reckless.vel = DVec3::new(0.0, 0.0, -20.5);
+    let mut grad_peak_roll = 0.0_f32;
+    for tick in 0..160 {
+        let input = if tick < 12 {
+            DriveInput {
+                throttle: 1.0,
+                steer: -1.0,
+                brake: false,
+            }
+        } else if tick < 45 {
+            DriveInput {
+                throttle: 0.0,
+                steer: 1.0,
+                brake: (18..30).contains(&tick),
+            }
+        } else {
+            DriveInput::default()
+        };
+        step_chassis(
+            &mut grad_reckless,
+            &input,
+            &grad,
+            &dirt,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        grad_peak_roll = grad_peak_roll.max(grad_reckless.roll_rad.abs());
+    }
+    assert!(
+        grad_peak_roll > 1.25,
+        "Grad violent high-speed skid/flick on dirt must be able to roll over (peak={:.1} deg)",
+        grad_peak_roll.to_degrees()
+    );
+}

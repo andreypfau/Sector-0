@@ -1075,6 +1075,40 @@ fn mount_ew_jammer_on_any_vehicle_grants_generator_power_and_tracks_bone() {
         j1_backup.battery_ratio
     );
 
+    // 5b) Detach vehicle-mounted jammer from Abrams even at roof reach (3.5 m > 3.2 m ground reach).
+    {
+        let j1_pos = server
+            .dim_world()
+            .resource::<EwJammerRegistry>()
+            .get_jammer(j1_id)
+            .expect("j1 still mounted")
+            .pos;
+        let stand_far = DVec3::new(j1_pos.x + 3.4, ground_y, j1_pos.z);
+        let world = server.dim_world();
+        world.get_mut::<Transform>(player).unwrap().translation = stand_far;
+        let eye_detach = GlamDVec3::new(stand_far.x, ground_y + 1.62, stand_far.z);
+        let look_to_j1 = (j1_pos - eye_detach).as_vec3().normalize();
+        server.send_sector0(
+            session,
+            &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+                action: 2, // PickUp / detach from vehicle
+                target_jammer_id: j1_id,
+                vehicle_id: 0,
+                eye_pos: eye_detach.to_array(),
+                look_dir: look_to_j1.to_array(),
+            }),
+        );
+    }
+    server.ticks_all(1);
+    assert!(
+        server
+            .dim_world()
+            .resource::<EwJammerRegistry>()
+            .get_jammer(j1_id)
+            .is_none(),
+        "vehicle-mounted EW jammer must detach cleanly at full mount reach (<= 4.2 m)"
+    );
+
     // 6) Despawn Grad -> Grad's mounted jammer despawns cleanly
     {
         let world = server.dim_world();
