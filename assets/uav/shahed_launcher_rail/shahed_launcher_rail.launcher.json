@@ -1,0 +1,56 @@
+{
+  "id": "shahed_launcher_rail",
+  "display_name": "Shahed-136 Field Launch Rail",
+  "nation": "ru",
+  "units_per_meter": 16,
+  "uav_id": "shahed_136",
+  "is_enclosed_armor": false,
+  "model": {
+    "geo": "shahed_launcher_rail.geo.json",
+    "texture": "shahed_launcher_rail.png",
+    "animation_preview": "shahed_launcher_rail.animation.json",
+    "geometry_id": "geometry.shahed_launcher_rail",
+    "dimensions_u": [65.94, 32.8, 31.32],
+    "bones": {
+      "root": "root",
+      "base_frame": "base_frame",
+      "blast_shield": "blast_shield",
+      "control_box": "control_box",
+      "rail_assembly": "rail_assembly",
+      "drone_mount": "drone_mount"
+    },
+    "rail_pivot_u": [0.0, 12.0, 22.0],
+    "rail_pitch_deg": 18.0,
+    "rail_bedrock_rotation_deg": [-18.0, 0.0, 0.0],
+    "drone_mount_local_pivot_u": [0.0, 16.8, -3.5],
+    "drone_mount_world_pos_u": [0.0, 24.45, -0.77],
+    "drone_mount_world_pos_m": [0.0, 1.528, -0.048],
+    "rail_slide_length_m": 3.2,
+    "rail_slide_length_u": 51.2,
+    "rail_slide_duration_s": 0.275
+  },
+  "operation": {
+    "interact_range_m": 3.5,
+    "tablet_remote_range_m": 15.0,
+    "max_slope_deg": 12.0,
+    "clear_forward_m": 12.0,
+    "clear_rear_m": 8.0,
+    "yaw_step_deg": 15.0,
+    "yaw_rotate_time_s": 2.5,
+    "auto_turn_tolerance_deg": 35.0,
+    "reload_time_s": 14.0,
+    "field_ammo_capacity": 3,
+    "hp": 180.0
+  },
+  "backblast": {
+    "origin_local_u": [0.0, 8.0, 26.5],
+    "cone_length_m": 10.0,
+    "cone_half_angle_deg": 26.0,
+    "max_damage_hp": 85.0,
+    "blast_tnt_eq_kg": 0.25
+  },
+  "audio": {
+    "launch_beep": "sector0:ui.uav_launch_beep",
+    "rato_launch": "sector0:uav.rato_launch"
+  }
+}

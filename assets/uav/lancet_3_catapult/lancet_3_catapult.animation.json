@@ -1,0 +1,18 @@
+{
+  "format_version": "1.8.0",
+  "animations": {
+    "animation.lancet_3_catapult.launch_slide": {
+      "animation_length": 0.75,
+      "bones": {
+        "drone_mount": {
+          "position": {
+            "0.0": { "post": { "vector": [0, 0, 0] }, "lerp_mode": "catmullrom" },
+            "0.3333": { "post": { "vector": [0, 0, -18] }, "lerp_mode": "catmullrom" },
+            "0.5": { "post": { "vector": [0, 0, -16.5] }, "lerp_mode": "catmullrom" },
+            "0.75": { "post": { "vector": [0, 0, 0] }, "lerp_mode": "catmullrom" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,148 @@
+{
+  "id": "shahed_136",
+  "display_name": "Shahed-136 / Geran-2",
+  "nation": "ru",
+  "units_per_meter": 16,
+  "model": {
+    "geo": "shahed_136.geo.json",
+    "texture": "shahed_136.png",
+    "animation_preview": "shahed_136.animation.json",
+    "geometry_id": "geometry.shahed_136",
+    "dimensions_u": [57.45, 39.72, 14.5],
+    "bones": {
+      "root": "root",
+      "fuselage": "fuselage",
+      "wing_left": "wing_left",
+      "wingtip_left": "wingtip_left",
+      "elevon_left": "elevon_left",
+      "wing_right": "wing_right",
+      "wingtip_right": "wingtip_right",
+      "elevon_right": "elevon_right",
+      "engine_hot": "engine",
+      "propeller": "propeller",
+      "rato_booster": "rato_booster"
+    },
+    "pivots_u": {
+      "propeller": [0.0, 0.0, 26.2],
+      "engine": [0.0, 0.0, 21.5],
+      "elevon_left": [-9.0, 0.0, 18.2],
+      "elevon_right": [9.0, 0.0, 18.2],
+      "rato_booster": [0.0, -4.4, 15.0],
+      "rail_lug_bottom_y": -4.2
+    },
+    "propeller_rpm_cruise": 4200,
+    "propeller_rpm_dive": 4800,
+    "elevon_max_deg": 22.0,
+    "flir_engine_heat": 0.95,
+    "flir_detect_range_m": 900.0
+  },
+  "flight": {
+    "mass_kg": 200.0,
+    "rato_duration_s": 0.45,
+    "rato_accel_mps2": 84.4,
+    "rato_exit_speed_mps": 38.0,
+    "cruise_speed_mps": 51.0,
+    "loiter_speed_mps": 42.0,
+    "dive_speed_max_mps": 82.0,
+    "thrust_accel_mps2": 4.5,
+    "drag_coeff_inv_m": 0.0017,
+    "climb_rate_max_mps": 8.5,
+    "descent_rate_max_mps": 7.5,
+    "cruise_alt_min_m": 40.0,
+    "cruise_alt_max_m": 160.0,
+    "cruise_alt_default_m": 70.0,
+    "terrain_clearance_min_m": 18.0,
+    "l1_lookahead_m": 45.0,
+    "lat_accel_max_mps2": 22.0,
+    "dive_lat_accel_max_mps2": 28.0,
+    "bank_max_deg": 52.0,
+    "bank_tau_s": 0.45,
+    "loiter_orbit_radius_m": 120.0,
+    "dive_angle_min_deg": 35.0,
+    "dive_angle_max_deg": 65.0,
+    "dive_angle_default_deg": 48.0,
+    "max_fuel_s": 180.0,
+    "max_waypoints": 8
+  },
+  "warhead": {
+    "shell_id": "shahed_136_warhead",
+    "tnt_eq_kg": 45.0,
+    "residual_fuel_kg_max": 25.0,
+    "residual_fuel_kg_min": 8.0,
+    "caliber_mm": 280.0,
+    "pen_0deg_mm": 92.0,
+    "pen_60deg_mm": 58.0,
+    "overpressure_plate_max_mm": 65.0,
+    "overpressure_reach_m": 2.4,
+    "blast_power": 14.5,
+    "blast_radius_m": 13.0,
+    "max_crater_depth": 5,
+    "fuel_fire_patches_min": 4,
+    "fuel_fire_patches_max": 7,
+    "fuel_fire_duration_s": 12.0,
+    "fuel_fire_dps": 14.0,
+    "fragments": {
+      "ground_count": 80,
+      "airburst_count": 96,
+      "speed_min_mps": 950.0,
+      "speed_max_mps": 1350.0,
+      "drag_min_inv_m": 0.012,
+      "drag_max_inv_m": 0.016,
+      "hitbox_radius_m": 0.075,
+      "mass_min_g": 12.0,
+      "mass_max_g": 28.0,
+      "rha_pen_min_mm": 14.0,
+      "rha_pen_max_mm": 18.0
+    }
+  },
+  "hitboxes": [
+    {
+      "id": "warhead_nose",
+      "bone": "fuselage",
+      "center_u": [0.0, 0.0, -20.8],
+      "half_extents_u": [3.2, 3.0, 8.5],
+      "hp": 45.0,
+      "on_destroy": "airburst_warhead"
+    },
+    {
+      "id": "fuselage_fuel",
+      "bone": "fuselage",
+      "center_u": [0.0, -0.5, 4.5],
+      "half_extents_u": [3.5, 3.6, 16.5],
+      "hp": 75.0,
+      "on_destroy": "fire_and_spiral"
+    },
+    {
+      "id": "engine_box",
+      "bone": "engine",
+      "center_u": [0.0, -0.35, 23.6],
+      "half_extents_u": [4.2, 3.1, 2.8],
+      "hp": 55.0,
+      "on_destroy": "engine_kill_spiral"
+    },
+    {
+      "id": "wing_left",
+      "bone": "wing_left",
+      "center_u": [-10.85, 0.0, 3.6],
+      "half_extents_u": [9.1, 1.8, 18.4],
+      "hp": 50.0,
+      "on_destroy": "wing_break_spiral"
+    },
+    {
+      "id": "wing_right",
+      "bone": "wing_right",
+      "center_u": [10.85, 0.0, 3.6],
+      "half_extents_u": [9.1, 1.8, 18.4],
+      "hp": 50.0,
+      "on_destroy": "wing_break_spiral"
+    }
+  ],
+  "audio": {
+    "engine_loop": "sector0:uav.shahed_engine_loop",
+    "dive_scream": "sector0:uav.shahed_dive_scream",
+    "rato_launch": "sector0:uav.rato_launch",
+    "explosion": "sector0:uav.shahed_explosion",
+    "audible_range_m": 1200.0,
+    "nominal_speed_mps": 51.0
+  }
+}
