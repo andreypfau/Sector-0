@@ -487,8 +487,8 @@ public final class ArtilleryMapScreen extends Screen {
 			}
 			double[] clean = sanitizeVec3(picked);
 			this.cursorWorldPos = clean;
-			if (fireMode == MODE_MLRS_MULTI_TARGET && targetA != null) {
-				// Hovering for the next HIMARS pin must NOT inflate bloom or disturb placed pins' convergence.
+			if ((fireMode == MODE_MLRS_MULTI_TARGET || fireMode == MODE_MLRS_CREEPING_LINE) && targetA != null) {
+				// Hovering after pin A is placed must NOT inflate bloom or disturb convergence onto A.
 				strategicCamera.updateCursorPositionOnly(clean);
 			} else {
 				strategicCamera.updateLiveCursorTarget(clean, nowMs);
@@ -504,26 +504,64 @@ public final class ArtilleryMapScreen extends Screen {
 					sent = true;
 				}
 			} else if (fireMode == MODE_MLRS_MULTI_TARGET) {
-				// Before first pin is dropped, slew/preview live under cursor.
-				if (targetA == null && shouldEmitThrottledAim(nowMs, clean)) {
-					lastLiveAimSentMs = nowMs;
-					packetSender.accept(buildAimRequest(
-						ownVeh.vehicleId(), spec, fireMode, arc, chargeIndex, mrsiRounds,
-						salvoCount, zoneRadiusM, clean, Optional.empty(), List.of()
-					));
-					lastAimedTargetSent = clean;
-					sent = true;
+				// Before first pin is dropped, slew/preview live under cursor; once pinned, keep server live window alive.
+				if (targetA == null) {
+					if (shouldEmitThrottledAim(nowMs, clean)) {
+						lastLiveAimSentMs = nowMs;
+						packetSender.accept(buildAimRequest(
+							ownVeh.vehicleId(), spec, fireMode, arc, chargeIndex, mrsiRounds,
+							salvoCount, zoneRadiusM, clean, Optional.empty(), List.of()
+						));
+						lastAimedTargetSent = clean;
+						sent = true;
+					}
+				} else {
+					sent = tickPinnedAimKeepalive(nowMs);
 				}
-			} else if (fireMode == MODE_MLRS_CREEPING_LINE && draggingCreepLmb && targetA != null) {
-				this.targetB = clean;
-				if (shouldEmitThrottledAim(nowMs, clean)) {
-					lastLiveAimSentMs = nowMs;
-					sendCurrentAimRequest();
-					sent = true;
+			} else if (fireMode == MODE_MLRS_CREEPING_LINE) {
+				if (targetA == null) {
+					if (shouldEmitThrottledAim(nowMs, clean)) {
+						lastLiveAimSentMs = nowMs;
+						packetSender.accept(buildAimRequest(
+							ownVeh.vehicleId(), spec, fireMode, arc, chargeIndex, mrsiRounds,
+							salvoCount, zoneRadiusM, clean, Optional.empty(), List.of()
+						));
+						lastAimedTargetSent = clean;
+						sent = true;
+					}
+				} else if (draggingCreepLmb) {
+					this.targetB = clean;
+					if (shouldEmitThrottledAim(nowMs, clean)) {
+						lastLiveAimSentMs = nowMs;
+						sendCurrentAimRequest();
+						sent = true;
+					}
+				} else {
+					sent = tickPinnedAimKeepalive(nowMs);
 				}
 			}
 			syncStrategicOverlay();
 			return sent;
+		}
+
+		/**
+		 * Keeps the server's 1.5 s live indirect-aim window refreshed while targets are pinned
+		 * in Line A-B or HIMARS multi-target mode so the launcher finishes slewing and converges to 100%.
+		 */
+		boolean tickPinnedAimKeepalive(long nowMs) {
+			if (targetA == null
+				|| (fireMode != MODE_MLRS_CREEPING_LINE && fireMode != MODE_MLRS_MULTI_TARGET)) {
+				return false;
+			}
+			boolean due = lastLiveAimSentMs == Long.MIN_VALUE
+				|| nowMs < lastLiveAimSentMs
+				|| (nowMs - lastLiveAimSentMs) >= STATIONARY_AIM_KEEPALIVE_MS;
+			if (!due) {
+				return false;
+			}
+			lastLiveAimSentMs = nowMs;
+			sendCurrentAimRequest();
+			return true;
 		}
 
 		private boolean shouldEmitThrottledAim(long nowMs, double[] candidate) {
@@ -1028,8 +1066,12 @@ public final class ArtilleryMapScreen extends Screen {
 				}
 			} else if (indirect.mlrsMode() == MlrsFireMode.AREA_CREEPING_SALVO) {
 				fireMode = fireMode == MODE_MLRS_AREA ? MODE_MLRS_CREEPING_LINE : MODE_MLRS_AREA;
-				if (fireMode == MODE_MLRS_AREA) {
-					targetB = null;
+				targetB = null;
+				draggingCreepLmb = false;
+				if (fireMode == MODE_MLRS_CREEPING_LINE) {
+					// Discard stale AREA hover point so player cleanly picks Line A -> B.
+					targetA = null;
+					lastAimedTargetSent = null;
 				}
 			} else if (indirect.mlrsMode() == MlrsFireMode.NONE) {
 				if (indirect.mrsiMaxRounds() >= 2) {
@@ -1726,9 +1768,12 @@ public final class ArtilleryMapScreen extends Screen {
 		map.strategicCamera.setFocusGroundY(focusGroundY);
 
 		// Refresh live cursor aim if camera moved under a stationary mouse cursor.
+		long nowMs = System.currentTimeMillis();
 		if (Double.isFinite(lastMouseX) && Double.isFinite(lastMouseY) && !isOverBottomBar(lastMouseX, lastMouseY)) {
-			map.onLiveMouseMoved(lastMouseX, lastMouseY, System.currentTimeMillis(), this::raycastMinecraftBlocks);
+			map.onLiveMouseMoved(lastMouseX, lastMouseY, nowMs, this::raycastMinecraftBlocks);
 		}
+		// Keep pinned Line A-B / HIMARS aim alive even while mouse rests on bottom bar or stays still.
+		map.tickPinnedAimKeepalive(nowMs);
 		map.strategicCamera.syncStrategicViewCenter();
 		map.syncStrategicOverlay();
 	}
@@ -1978,7 +2023,9 @@ public final class ArtilleryMapScreen extends Screen {
 			if (map.targetA != null) {
 				float[] scA = cam.projectWorldToGui(map.targetA[0], map.targetA[1] + 9.5, map.targetA[2]);
 				if (scA != null) {
-					gfx.centeredText(this.font, "А", Math.round(scA[0]), Math.round(scA[1]) - 5, theme.accent());
+					int pct = cam.convergencePercent(ownVeh.currState(), sol);
+					int col = pct >= 98 ? theme.ready() : theme.accent();
+					gfx.centeredText(this.font, "А " + pct + "%", Math.round(scA[0]), Math.round(scA[1]) - 5, col);
 				}
 			}
 			if (map.targetB != null) {
@@ -2157,10 +2204,14 @@ public final class ArtilleryMapScreen extends Screen {
 				"grad_mode", modeLbl, map.fireMode == MODE_MLRS_CREEPING_LINE, true, 0,
 				() -> {
 					map.fireMode = map.fireMode == MODE_MLRS_AREA ? MODE_MLRS_CREEPING_LINE : MODE_MLRS_AREA;
-					if (map.fireMode == MODE_MLRS_AREA) {
-						map.targetB = null;
+					map.targetB = null;
+					map.draggingCreepLmb = false;
+					if (map.fireMode == MODE_MLRS_CREEPING_LINE) {
+						map.targetA = null;
+						map.lastAimedTargetSent = null;
+					} else {
+						map.sendCurrentAimRequest();
 					}
-					map.sendCurrentAimRequest();
 					map.syncStrategicOverlay();
 				}
 			));

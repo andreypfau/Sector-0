@@ -1392,6 +1392,76 @@ class ArtilleryMapTest {
 		assertEquals(9.0, bloomedAxes[1], 1e-4, "short-range dispersion must expand smoothly up to 4.5x");
 	}
 
+	@Test
+	void creepingLineHoverAimKeepaliveAndZeroBloomInflationAfterPinA() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(31, "bm21_grad", new double[] {0.0, -60.0, 0.0}, 0, 0, 0, 0, 0, 0, 0), 100L);
+		world.setLocalSeat(31, "driver_main");
+		SatelliteTileCache cache = new SatelliteTileCache();
+		ArtilleryStrategicCamera cam = new ArtilleryStrategicCamera();
+		List<ClientMessage> sent = new ArrayList<>();
+		MapController map = new MapController(world, assets, cache, sent::add, cam);
+		map.activateStrategicCamera();
+		MapViewport vp = map.viewportFor(960, 540);
+
+		// Hovering in AREA sets targetA; toggling to CREEPING_LINE must clear stale targetA.
+		assertTrue(map.onLiveCursorAim(new double[] {5.0, -60.0, -220.0}, 1000L));
+		assertNotNull(cam.targetA());
+		assertTrue(map.onKeyPressed(InputConstants.KEY_TAB));
+		assertEquals(ArtilleryMapScreen.MODE_MLRS_CREEPING_LINE, map.fireMode());
+		assertNull(cam.targetA(), "switching AREA -> CREEPING_LINE must clear stale hover targetA");
+
+		// 1. Before placing A, hovering sends live IndirectAimRequest so launcher slews toward cursor.
+		sent.clear();
+		assertTrue(map.onLiveCursorAim(new double[] {20.0, -60.0, -300.0}, 2000L));
+		assertEquals(1, sent.size());
+		IndirectAimRequest hoverReq = (IndirectAimRequest) sent.getFirst();
+		assertEquals(ArtilleryMapScreen.MODE_MLRS_CREEPING_LINE, hoverReq.mode());
+		assertArrayEquals(new double[] {20.0, -60.0, -300.0}, hoverReq.targetA(), 1e-6);
+
+		// 2. Place A and B, then let cursorBloomExtra decay cleanly.
+		double[] ptA = {20.0, -60.0, -300.0};
+		double[] ptB = {90.0, -60.0, -320.0};
+		assertTrue(map.onWorldMouseClicked(0, 480.0, 240.0, ptA, vp));
+		assertTrue(map.onWorldMouseDragged(0, 540.0, 230.0, 60.0, -10.0, ptB, vp));
+		assertTrue(map.onMapMouseReleased(0, 540.0, 230.0, vp));
+		cam.stepSmoothing(5.0f);
+
+		// Vehicle fully aligned on ptA (atan2(-20, 300)) and settled server solution -> 100% convergence.
+		float alignedYaw = (float) Math.atan2(-20.0, 300.0);
+		VehicleState alignedSt = new VehicleState(
+			31, 1, new double[] {0.0, -60.0, 0.0}, new float[3],
+			0.0f, 0.0f, 0.0f, alignedYaw, 0.25f, 0.0f, 0.0f, (byte) 0, 800.0f,
+			new float[0], new float[0], 0, 0, 0, 0, new float[0],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 40, 0, 0, 0, 0xFF, List.of(),
+			0, new int[] {40}, new int[0], new int[0], new float[0], 0, 0.0f, Optional.empty(), 0L,
+			0, 0.0f, 0.0f, 0.0f, 0, 0
+		);
+		IndirectSolution settledSol = new IndirectSolution(
+			31, true, 0, 0, alignedYaw, 0.25f, 4.5f, -15.0f, 18.0f, 8.0f, 1.0f,
+			Optional.empty(), List.of(), 4.5f, 7.0f
+		);
+
+		// Moving mouse across map after A-B is pinned must NOT inflate bloom and must keep sending keepalives.
+		sent.clear();
+		map.onLiveCursorAim(new double[] {220.0, -60.0, -120.0}, 2600L);
+		assertEquals(1.0f, cam.effectiveAimBloom(alignedSt, settledSol), 1e-4f,
+			"hovering after Line A-B is pinned must not inflate cursor bloom");
+		assertEquals(100, cam.convergencePercent(alignedSt, settledSol),
+			"Line A-B must converge cleanly to 100%");
+		assertEquals(1, sent.size(), "stationary keepalive must refresh server live window every 450ms");
+
+		// Even with mouse over bottom bar (tickPinnedAimKeepalive alone), keepalives keep firing past 1.5s.
+		assertFalse(map.tickPinnedAimKeepalive(2600L + ArtilleryMapScreen.STATIONARY_AIM_KEEPALIVE_MS - 100L));
+		assertTrue(map.tickPinnedAimKeepalive(2600L + ArtilleryMapScreen.STATIONARY_AIM_KEEPALIVE_MS));
+		assertEquals(2, sent.size());
+		IndirectAimRequest keepalive = (IndirectAimRequest) sent.getLast();
+		assertArrayEquals(ptA, keepalive.targetA(), 1e-6);
+		assertTrue(keepalive.targetB().isPresent());
+		assertArrayEquals(ptB, keepalive.targetB().get(), 1e-6);
+	}
+
 	private static Matrix4f buildMcViewRotationMatrix(float yawDeg, float pitchDeg) {
 		Quaternionf q = new Quaternionf().rotationYXZ(
 			(float) Math.PI - (float) Math.toRadians(yawDeg),
