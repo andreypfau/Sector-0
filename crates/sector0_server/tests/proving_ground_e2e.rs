@@ -2869,7 +2869,7 @@ fn physical_shrapnel_fragments_stamp_decals_and_cap_active_count() {
         "physical APFSDS impact shrapnel fragments must stamp ShrapnelChips decals on hit voxels"
     );
 
-    // Rapid-fire 10 HE impacts to verify active fragments stay capped <= 96.
+    // Rapid-fire 10 HE impacts to verify active fragments stay capped <= MAX_ACTIVE_FRAGMENTS (384).
     for i in 0..10 {
         let world = server.dim_world();
         world.write_message(SpawnProjectileRequest {
@@ -2894,8 +2894,9 @@ fn physical_shrapnel_fragments_stamp_decals_and_cap_active_count() {
         .filter(|p| p.is_fragment)
         .count();
     assert!(
-        frag_count <= 96,
-        "active shrapnel fragments must respect MAX_ACTIVE_FRAGMENTS = 96, got {frag_count}"
+        frag_count <= sector0_server::ballistics_plugin::MAX_ACTIVE_FRAGMENTS,
+        "active shrapnel fragments must respect MAX_ACTIVE_FRAGMENTS = {}, got {frag_count}",
+        sector0_server::ballistics_plugin::MAX_ACTIVE_FRAGMENTS
     );
 }
 

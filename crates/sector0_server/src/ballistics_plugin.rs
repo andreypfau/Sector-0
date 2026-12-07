@@ -20,11 +20,13 @@ use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
 use sector0_ballistics::{
-    ActiveGuidance, BoneWorldTransforms, GuidanceFlightPhase, ProjectileState,
+    ActiveGuidance, BoneWorldTransforms, FragmentHitParams, GuidanceFlightPhase, ProjectileState,
     collect_blast_deco_bits, explosion_blast_max_radius_m, first_vehicle_surface_hit,
-    resolve_fragment_vehicle_hit, resolve_vehicle_hit, step_guided_projectile, trace_deco_cubes,
+    resolve_fragment_vehicle_hit_with_params, resolve_vehicle_hit, step_guided_projectile,
+    trace_deco_cubes,
 };
 use sector0_data::ammo::{GuidanceMode, ShellDef, ShellKind};
+use sector0_data::uav::FragmentProfileDef;
 use sector0_data::vehicle::{BackblastDef, VehicleSpec};
 use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
@@ -61,8 +63,10 @@ use crate::vehicle_plugin::{
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 const SHELL_MAX_AGE_S: f32 = 6.0;
-const FRAGMENT_MAX_AGE_S: f32 = 0.60;
-const MAX_ACTIVE_FRAGMENTS: usize = 96;
+pub const FRAGMENT_MAX_AGE_S: f32 = 1.60;
+pub const MAX_ACTIVE_FRAGMENTS: usize = 384;
+const FRAGMENT_MIN_SPEED_MPS: f32 = 65.0;
+const MAX_FRAGMENT_IMPACTS_PER_TICK: usize = 16;
 const VEHICLE_BROADPHASE_RADIUS_SQ: f64 = 100.0;
 pub const GUIDED_UPDATE_INTERVAL_S: f32 = 0.20;
 const GUIDED_TIMER_EPS_S: f32 = 1e-5;
@@ -124,6 +128,29 @@ impl PendingProjectileSpawn {
     }
 }
 
+/// Physical parameters carried by each simulated shrapnel fragment (`FragmentProjectile`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FragmentMeta {
+    pub hitbox_radius_m: f32,
+    pub mass_g: f32,
+    pub initial_speed_mps: f32,
+    pub rha_pen_mm: f32,
+}
+
+/// Queued custom physical fragment burst (grenades, UAV warheads, airbursts).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomFragmentBurst {
+    pub origin: glam::DVec3,
+    pub normal: glam::Vec3,
+    pub spherical: bool,
+    pub profile: FragmentProfileDef,
+    pub owner_entity: Option<Entity>,
+    pub team_id: u8,
+}
+
+#[derive(Resource, Default, Debug, Clone)]
+pub struct PendingFragmentBursts(pub Vec<CustomFragmentBurst>);
+
 #[derive(Debug, Clone)]
 pub struct ActiveProjectile {
     pub id: u32,
@@ -137,6 +164,7 @@ pub struct ActiveProjectile {
     pub is_fragment: bool,
     pub ignore_vehicle_id: Option<u32>,
     pub max_age_s: f32,
+    pub fragment_meta: Option<FragmentMeta>,
 }
 
 #[derive(Resource, Default)]
@@ -237,6 +265,7 @@ impl Plugin for Sector0BallisticsPlugin {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.init_resource::<ActiveProjectiles>();
             sub_app.init_resource::<PendingBackblasts>();
+            sub_app.init_resource::<PendingFragmentBursts>();
             sub_app.init_resource::<GuidedUpdateTimer>();
             sub_app.add_message::<SpawnProjectileRequest>();
             sub_app.add_message::<PendingProjectileSpawn>();
@@ -244,6 +273,7 @@ impl Plugin for Sector0BallisticsPlugin {
                 FixedUpdate,
                 (
                     spawn_projectiles,
+                    spawn_fragment_bursts,
                     process_backblasts,
                     step_projectiles,
                     apply_explosion_jammer_damage,
@@ -579,6 +609,7 @@ fn spawn_one_projectile(
         is_fragment: false,
         ignore_vehicle_id: None,
         max_age_s: shell_max_age_s(&req.shell),
+        fragment_meta: None,
     });
     broadcast_sector0(
         packets,
@@ -891,6 +922,107 @@ pub(crate) fn detach_vehicle_turret(
     );
 }
 
+fn ray_segment_swept_capsule_hit(
+    origin: glam::DVec3,
+    dir: glam::DVec3,
+    seg_len: f64,
+    foot_pos: bevy_math::DVec3,
+    height: f64,
+    body_radius: f64,
+    frag_radius: f64,
+) -> Option<f64> {
+    let r = body_radius + frag_radius.max(0.0);
+    if r <= 0.0 || height <= 0.0 || seg_len < 0.0 {
+        return None;
+    }
+    let cap_off = body_radius.min(height * 0.5);
+    let y_lo = foot_pos.y + cap_off;
+    let y_hi = foot_pos.y + height - cap_off;
+    let r_sq = r * r;
+
+    let ox = origin.x - foot_pos.x;
+    let oz = origin.z - foot_pos.z;
+    let clamped_y = origin.y.clamp(y_lo, y_hi);
+    if ox * ox + (origin.y - clamped_y).powi(2) + oz * oz <= r_sq {
+        return Some(0.0);
+    }
+
+    let mut best = f64::INFINITY;
+    let a = dir.x * dir.x + dir.z * dir.z;
+    if a > 1e-12 {
+        let b = ox * dir.x + oz * dir.z;
+        let c = ox * ox + oz * oz - r_sq;
+        let disc = b * b - a * c;
+        if disc >= 0.0 {
+            let t_cyl = (-b - disc.sqrt()) / a;
+            if t_cyl >= 0.0 && t_cyl <= seg_len {
+                let y = origin.y + dir.y * t_cyl;
+                if y >= y_lo && y <= y_hi {
+                    best = best.min(t_cyl);
+                }
+            }
+        }
+    }
+
+    for cap_y in [y_lo, y_hi] {
+        let oy = origin.y - cap_y;
+        let b_s = ox * dir.x + oy * dir.y + oz * dir.z;
+        let c_s = ox * ox + oy * oy + oz * oz - r_sq;
+        let disc_s = b_s * b_s - c_s;
+        if disc_s >= 0.0 {
+            let t_sph = -b_s - disc_s.sqrt();
+            if t_sph >= 0.0 && t_sph <= seg_len {
+                best = best.min(t_sph);
+            }
+        }
+    }
+
+    best.is_finite().then_some(best)
+}
+
+fn classify_player_hit_zone(
+    foot_pos: glam::DVec3,
+    yaw_rad: f32,
+    downed: bool,
+    hit_pos: glam::DVec3,
+) -> BodyZone {
+    let rel_y = (hit_pos.y - foot_pos.y) as f32;
+    let rel_xz = glam::Vec3::new(
+        (hit_pos.x - foot_pos.x) as f32,
+        0.0,
+        (hit_pos.z - foot_pos.z) as f32,
+    );
+    let left = glam::Vec3::new(yaw_rad.cos(), 0.0, -yaw_rad.sin());
+    let lat = rel_xz.dot(left);
+    if downed {
+        if rel_y >= 0.45 {
+            return BodyZone::Thorax;
+        }
+        return if lat >= 0.0 {
+            BodyZone::LeftLeg
+        } else {
+            BodyZone::RightLeg
+        };
+    }
+    if rel_y >= 1.42 {
+        BodyZone::Head
+    } else if rel_y >= 1.00 {
+        if lat > 0.22 {
+            BodyZone::LeftArm
+        } else if lat < -0.22 {
+            BodyZone::RightArm
+        } else {
+            BodyZone::Thorax
+        }
+    } else if rel_y >= 0.72 {
+        BodyZone::Stomach
+    } else if lat >= 0.0 {
+        BodyZone::LeftLeg
+    } else {
+        BodyZone::RightLeg
+    }
+}
+
 fn ray_segment_capsule_hit(
     origin: glam::DVec3,
     dir: glam::DVec3,
@@ -991,34 +1123,167 @@ fn segment_hits_vehicle_sphere(
     ((closest - center).length_squared() <= VEHICLE_BROADPHASE_RADIUS_SQ).then_some(t_proj)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_shrapnel_fragments(
-    next_ids: &mut NextIds,
-    shell: &ShellDef,
-    owner_vehicle_id: u32,
-    impact_pos: glam::DVec3,
-    impact_normal: glam::Vec3,
-    ignore_vehicle_id: Option<u32>,
-    seed: u64,
-    existing_fragments: usize,
-    out: &mut Vec<ActiveProjectile>,
-) {
-    let (base_count, min_spd, max_spd, drag) = match shell.kind {
+fn shell_fragment_profile(shell: &ShellDef) -> Option<FragmentProfileDef> {
+    match shell.kind {
         ShellKind::He
         | ShellKind::Rocket
         | ShellKind::GuidedRocket
-        | ShellKind::GuidedArtillery => (14_usize, 240.0_f32, 380.0_f32, 0.008_f32),
-        ShellKind::Heat => (8_usize, 200.0_f32, 320.0_f32, 0.008_f32),
-        ShellKind::Apfsds | ShellKind::Aphe => (4_usize, 180.0_f32, 260.0_f32, 0.009_f32),
-        ShellKind::Bullet | ShellKind::SmokeShell => return,
+        | ShellKind::GuidedArtillery => {
+            if shell.explosive_mass_kg >= 10.0 {
+                Some(FragmentProfileDef {
+                    ground_count: 64,
+                    airburst_count: 64,
+                    speed_min_mps: 900.0,
+                    speed_max_mps: 1280.0,
+                    drag_min_inv_m: 0.013,
+                    drag_max_inv_m: 0.017,
+                    hitbox_radius_m: 0.070,
+                    mass_min_g: 10.0,
+                    mass_max_g: 22.0,
+                    rha_pen_min_mm: 12.0,
+                    rha_pen_max_mm: 16.0,
+                })
+            } else if shell.explosive_mass_kg >= 5.0 {
+                Some(FragmentProfileDef {
+                    ground_count: 48,
+                    airburst_count: 48,
+                    speed_min_mps: 850.0,
+                    speed_max_mps: 1200.0,
+                    drag_min_inv_m: 0.014,
+                    drag_max_inv_m: 0.018,
+                    hitbox_radius_m: 0.065,
+                    mass_min_g: 8.0,
+                    mass_max_g: 16.0,
+                    rha_pen_min_mm: 10.0,
+                    rha_pen_max_mm: 14.0,
+                })
+            } else {
+                Some(FragmentProfileDef {
+                    ground_count: 36,
+                    airburst_count: 36,
+                    speed_min_mps: 850.0,
+                    speed_max_mps: 1150.0,
+                    drag_min_inv_m: 0.015,
+                    drag_max_inv_m: 0.018,
+                    hitbox_radius_m: 0.060,
+                    mass_min_g: 6.0,
+                    mass_max_g: 14.0,
+                    rha_pen_min_mm: 8.0,
+                    rha_pen_max_mm: 12.0,
+                })
+            }
+        }
+        ShellKind::Heat => Some(FragmentProfileDef {
+            ground_count: 18,
+            airburst_count: 18,
+            speed_min_mps: 750.0,
+            speed_max_mps: 1000.0,
+            drag_min_inv_m: 0.016,
+            drag_max_inv_m: 0.018,
+            hitbox_radius_m: 0.060,
+            mass_min_g: 4.0,
+            mass_max_g: 10.0,
+            rha_pen_min_mm: 6.0,
+            rha_pen_max_mm: 9.0,
+        }),
+        ShellKind::Apfsds | ShellKind::Aphe => Some(FragmentProfileDef {
+            ground_count: 4,
+            airburst_count: 4,
+            speed_min_mps: 180.0,
+            speed_max_mps: 260.0,
+            drag_min_inv_m: 0.009,
+            drag_max_inv_m: 0.009,
+            hitbox_radius_m: 0.055,
+            mass_min_g: 4.0,
+            mass_max_g: 8.0,
+            rha_pen_min_mm: 4.0,
+            rha_pen_max_mm: 6.0,
+        }),
+        ShellKind::Bullet | ShellKind::SmokeShell => None,
+    }
+}
+
+fn default_fragment_shell(profile: &FragmentProfileDef) -> ShellDef {
+    ShellDef {
+        id: "shrapnel_frag".to_owned(),
+        display_name: "Shrapnel Fragment".to_owned(),
+        kind: ShellKind::He,
+        caliber_mm: 0.0,
+        mass_kg: (profile.mass_min_g.max(1.0) * 0.001).max(0.001),
+        muzzle_velocity_mps: profile.speed_max_mps.max(1.0),
+        pen_0deg_mm: profile.rha_pen_max_mm.max(0.0),
+        pen_60deg_mm: (profile.rha_pen_max_mm * 0.5).max(0.0),
+        normalization_deg: 0.0,
+        ricochet_start_deg: 75.0,
+        ricochet_guaranteed_deg: 85.0,
+        explosive_mass_kg: 0.0,
+        blast_radius_m: 0.0,
+        spall_cone_deg: 0.0,
+        spall_rays: 0,
+        drag_coeff: profile.drag_min_inv_m.max(0.0),
+        max_flight_time_s: FRAGMENT_MAX_AGE_S,
+        projectile_model_id: None,
+        projectile_render_scale: 1.0,
+        propellant_charges: Vec::new(),
+        rocket_motor: None,
+        guidance: None,
+        smoke_cloud_radius_m: 0.0,
+        smoke_cloud_duration_s: 0.0,
+        smoke_blocks_thermal: false,
+    }
+}
+
+fn enforce_fragment_pool_cap(projectiles: &mut Vec<ActiveProjectile>, incoming_count: usize) {
+    let keep = MAX_ACTIVE_FRAGMENTS.saturating_sub(incoming_count.min(MAX_ACTIVE_FRAGMENTS));
+    let current_frags = projectiles
+        .iter()
+        .filter(|p| p.is_fragment && p.state.alive)
+        .count();
+    if current_frags <= keep {
+        return;
+    }
+    let to_remove = current_frags - keep;
+    let mut ranked: Vec<(usize, f32, f64)> = projectiles
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_fragment && p.state.alive)
+        .map(|(idx, p)| (idx, p.state.age_s, p.state.vel.length_squared()))
+        .collect();
+    // Evict oldest (largest age_s) and slowest (smallest speed^2) fragments first.
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
+    for (idx, _, _) in ranked.into_iter().take(to_remove) {
+        projectiles[idx].state.alive = false;
+    }
+    projectiles.retain(|p| p.state.alive);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fragment_burst_entries(
+    next_ids: &mut NextIds,
+    shell: &ShellDef,
+    profile: &FragmentProfileDef,
+    owner_vehicle_id: u32,
+    owner_team_id: u8,
+    impact_pos: glam::DVec3,
+    impact_normal: glam::Vec3,
+    spherical: bool,
+    ignore_vehicle_id: Option<u32>,
+    seed: u64,
+    out: &mut Vec<ActiveProjectile>,
+) {
+    let raw_count = if spherical {
+        usize::from(profile.airburst_count)
+    } else {
+        usize::from(profile.ground_count)
     };
-    let budget = MAX_ACTIVE_FRAGMENTS.saturating_sub(existing_fragments + out.len());
-    let count = base_count.min(budget);
+    let budget = MAX_ACTIVE_FRAGMENTS.saturating_sub(out.len());
+    let count = raw_count.min(budget);
     if count == 0 || !impact_pos.is_finite() {
         return;
     }
 
-    let n = if impact_normal.is_finite() && impact_normal.length_squared() > 1e-6 {
+    let has_normal = impact_normal.is_finite() && impact_normal.length_squared() > 1e-6;
+    let n = if has_normal {
         impact_normal.normalize()
     } else {
         glam::Vec3::Y
@@ -1030,19 +1295,56 @@ fn spawn_shrapnel_fragments(
     };
     let tangent = n.cross(up_ref).normalize_or_zero();
     let bitangent = n.cross(tangent).normalize_or_zero();
-    let spawn_origin = impact_pos + n.as_dvec3() * 0.14;
+    let spawn_origin = if spherical {
+        if has_normal {
+            impact_pos + n.as_dvec3() * 0.05
+        } else {
+            impact_pos
+        }
+    } else {
+        impact_pos + n.as_dvec3() * 0.14
+    };
 
+    const GOLDEN_ANGLE: f32 = 2.399_963_2;
     let mut rng = seed ^ 0xA24B_AED4_963E_E407;
-    for _ in 0..count {
-        let cos_theta = 0.15 + 0.83 * next_unit_f32(&mut rng);
-        let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-        let phi = next_unit_f32(&mut rng) * std::f32::consts::TAU;
-        let frag_dir = (n * cos_theta + (tangent * phi.cos() + bitangent * phi.sin()) * sin_theta)
+    let phi_base = next_unit_f32(&mut rng) * std::f32::consts::TAU;
+    let speed_min = profile.speed_min_mps.max(70.0);
+    let speed_max = profile.speed_max_mps.max(speed_min);
+    let drag_min = profile.drag_min_inv_m.max(0.0);
+    let drag_max = profile.drag_max_inv_m.max(drag_min);
+    let mass_min = profile.mass_min_g.max(0.5);
+    let mass_max = profile.mass_max_g.max(mass_min);
+    let rha_min = profile.rha_pen_min_mm.max(0.0);
+    let rha_max = profile.rha_pen_max_mm.max(rha_min);
+    let hitbox_r = if profile.hitbox_radius_m.is_finite() && profile.hitbox_radius_m > 0.0 {
+        profile.hitbox_radius_m
+    } else {
+        0.060
+    };
+
+    for i in 0..count {
+        let u = (i as f32 + 0.5 + (next_unit_f32(&mut rng) - 0.5) * 0.35).clamp(0.0, count as f32)
+            / (count as f32);
+        let sin_elev = if spherical {
+            (1.0 - 2.0 * u).clamp(-1.0, 1.0)
+        } else if u < 0.70 {
+            let local = u / 0.70;
+            -0.015 + local * 0.295
+        } else {
+            let local = (u - 0.70) / 0.30;
+            0.28 + local * 0.60
+        };
+        let cos_elev = (1.0 - sin_elev * sin_elev).max(0.0).sqrt();
+        let phi = phi_base + (i as f32) * GOLDEN_ANGLE + (next_unit_f32(&mut rng) - 0.5) * 0.14;
+        let frag_dir = (n * sin_elev + (tangent * phi.cos() + bitangent * phi.sin()) * cos_elev)
             .normalize_or_zero();
         if frag_dir.length_squared() < 1e-6 {
             continue;
         }
-        let speed = min_spd + (max_spd - min_spd) * next_unit_f32(&mut rng);
+        let speed = speed_min + (speed_max - speed_min) * next_unit_f32(&mut rng);
+        let drag = drag_min + (drag_max - drag_min) * next_unit_f32(&mut rng);
+        let mass_g = mass_min + (mass_max - mass_min) * next_unit_f32(&mut rng);
+        let rha_pen_mm = rha_min + (rha_max - rha_min) * next_unit_f32(&mut rng);
         let state =
             ProjectileState::new(spawn_origin, frag_dir.as_dvec3() * f64::from(speed), drag);
         if !state.alive {
@@ -1053,7 +1355,7 @@ fn spawn_shrapnel_fragments(
         out.push(ActiveProjectile {
             id: frag_id,
             owner_vehicle_id,
-            owner_team_id: TEAM_FRIENDLY,
+            owner_team_id,
             shooter_player: None,
             shell: shell.clone(),
             state,
@@ -1062,7 +1364,81 @@ fn spawn_shrapnel_fragments(
             is_fragment: true,
             ignore_vehicle_id,
             max_age_s: FRAGMENT_MAX_AGE_S,
+            fragment_meta: Some(FragmentMeta {
+                hitbox_radius_m: hitbox_r,
+                mass_g,
+                initial_speed_mps: speed,
+                rha_pen_mm,
+            }),
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_shrapnel_fragments(
+    next_ids: &mut NextIds,
+    shell: &ShellDef,
+    owner_vehicle_id: u32,
+    impact_pos: glam::DVec3,
+    impact_normal: glam::Vec3,
+    ignore_vehicle_id: Option<u32>,
+    seed: u64,
+    out: &mut Vec<ActiveProjectile>,
+) {
+    let Some(profile) = shell_fragment_profile(shell) else {
+        return;
+    };
+    spawn_fragment_burst_entries(
+        next_ids,
+        shell,
+        &profile,
+        owner_vehicle_id,
+        TEAM_FRIENDLY,
+        impact_pos,
+        impact_normal,
+        false,
+        ignore_vehicle_id,
+        seed,
+        out,
+    );
+}
+
+fn spawn_fragment_bursts(
+    mut bursts: ResMut<PendingFragmentBursts>,
+    mut next_ids: ResMut<NextIds>,
+    mut active: ResMut<ActiveProjectiles>,
+) {
+    if bursts.0.is_empty() {
+        return;
+    }
+    let mut spawned = Vec::new();
+    for (idx, burst) in bursts.0.drain(..).enumerate() {
+        let shell = default_fragment_shell(&burst.profile);
+        let owner_seed = burst
+            .owner_entity
+            .map_or(0_u64, |e| u64::from(e.index_u32()))
+            ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ burst.origin.x.to_bits()
+            ^ burst.origin.z.to_bits().rotate_left(19);
+        spawn_fragment_burst_entries(
+            &mut next_ids,
+            &shell,
+            &burst.profile,
+            0,
+            burst.team_id,
+            burst.origin,
+            burst.normal,
+            burst.spherical,
+            None,
+            owner_seed,
+            &mut spawned,
+        );
+    }
+    if !spawned.is_empty() {
+        enforce_fragment_pool_cap(&mut active.0, spawned.len());
+        active
+            .0
+            .extend(spawned.into_iter().take(MAX_ACTIVE_FRAGMENTS));
     }
 }
 
@@ -1105,6 +1481,7 @@ fn emit_shell_explosion(
         blast_radius_m,
         max_crater_depth,
         exclude_player,
+        ..Default::default()
     });
     if let Some(atlas) = map_atlas {
         mark_atlas_crater_dirty(atlas, center, blast_power);
@@ -1423,14 +1800,10 @@ pub fn step_projectiles(
         .as_deref()
         .map_or_else(Vec::new, EwJammerRegistry::active_jammer_obbs);
 
-    let existing_fragments = active
-        .0
-        .iter()
-        .filter(|p| p.is_fragment && p.state.alive)
-        .count();
     let mut spawned_fragments: Vec<ActiveProjectile> = Vec::new();
     let mut shrapnel_decals: Vec<BlockDecalEntry> = Vec::new();
     let mut seen_decal_faces: HashSet<([i32; 3], u8)> = HashSet::new();
+    let mut frag_impact_count = 0_usize;
 
     for proj in &mut active.0 {
         if !proj.state.alive {
@@ -1486,29 +1859,48 @@ pub fn step_projectiles(
         };
 
         // Earliest unseated player hit.
-        let mut best_player: Option<(Entity, f64, glam::DVec3)> = None;
+        let frag_radius = if proj.is_fragment {
+            proj.fragment_meta
+                .map_or(0.0, |m| f64::from(m.hitbox_radius_m.max(0.0)))
+        } else {
+            0.0
+        };
+        let mut best_player: Option<(Entity, f64, glam::DVec3, f32, bool)> = None;
         for (p_entity, _, tf, med) in &unseated_players {
             if med.0.life_state == LifeState::Dead {
                 continue;
             }
-            let h = if matches!(med.0.life_state, LifeState::Downed { .. }) {
-                0.65
+            let downed = matches!(med.0.life_state, LifeState::Downed { .. });
+            let h = if downed { 0.65 } else { 1.8 };
+            let hit_t = if proj.is_fragment {
+                ray_segment_swept_capsule_hit(
+                    proj.state.prev_pos,
+                    seg_dir,
+                    seg_len,
+                    tf.translation,
+                    h,
+                    0.38,
+                    frag_radius,
+                )
             } else {
-                1.8
+                ray_segment_capsule_hit(
+                    proj.state.prev_pos,
+                    seg_dir,
+                    seg_len,
+                    tf.translation,
+                    h,
+                    0.38,
+                )
             };
-            if let Some(t) = ray_segment_capsule_hit(
-                proj.state.prev_pos,
-                seg_dir,
-                seg_len,
-                tf.translation,
-                h,
-                0.38,
-            ) && best_player.as_ref().is_none_or(|(_, pt, _)| t < *pt)
+            if let Some(t) = hit_t
+                && best_player.as_ref().is_none_or(|(_, pt, _, _, _)| t < *pt)
             {
                 best_player = Some((
                     p_entity,
                     t,
                     glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
+                    tf.rotation.yaw().to_radians(),
+                    downed,
                 ));
             }
         }
@@ -1526,9 +1918,20 @@ pub fn step_projectiles(
             }
             let (h, r) = npc.capsule_dimensions();
             let foot = bevy_math::DVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
-            if let Some(t) =
+            let hit_t = if proj.is_fragment {
+                ray_segment_swept_capsule_hit(
+                    proj.state.prev_pos,
+                    seg_dir,
+                    seg_len,
+                    foot,
+                    h,
+                    r,
+                    frag_radius,
+                )
+            } else {
                 ray_segment_capsule_hit(proj.state.prev_pos, seg_dir, seg_len, foot, h, r)
-            {
+            };
+            if let Some(t) = hit_t {
                 if is_heavy_apfsds {
                     apfsds_npc_hits.push((n_entity, t));
                 } else if best_npc.as_ref().is_none_or(|(_, nt)| t < *nt) {
@@ -1538,7 +1941,9 @@ pub fn step_projectiles(
         }
 
         let tw = best_voxel.as_ref().map_or(f64::INFINITY, |h| h.dist);
-        let tp = best_player.as_ref().map_or(f64::INFINITY, |(_, t, _)| *t);
+        let tp = best_player
+            .as_ref()
+            .map_or(f64::INFINITY, |(_, t, _, _, _)| *t);
         let tn = best_npc.as_ref().map_or(f64::INFINITY, |(_, t)| *t);
 
         if proj.is_fragment {
@@ -1568,35 +1973,51 @@ pub fn step_projectiles(
             }
             broadphase_hits.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+            let frag_params = proj
+                .fragment_meta
+                .map_or_else(FragmentHitParams::default, |meta| {
+                    let speed_ratio =
+                        (impact_speed / meta.initial_speed_mps.max(1.0)).clamp(0.05, 1.25);
+                    FragmentHitParams {
+                        mass_g: meta.mass_g.max(0.0),
+                        speed_mps: impact_speed.max(1.0),
+                        rha_pen_mm: meta.rha_pen_mm.max(0.0) * speed_ratio,
+                    }
+                });
+
             let mut hit_vehicle = false;
             for &(_, veh_idx) in &broadphase_hits {
                 let veh = &cached_vehicles[veh_idx];
                 if let Ok((_, mut target)) = vehicles.get_mut(veh.entity)
                     && let Some(spec) = catalog.get(&veh.spec_id)
-                    && let Some(fhit) = resolve_fragment_vehicle_hit(
+                    && let Some(fhit) = resolve_fragment_vehicle_hit_with_params(
                         spec,
                         &mut target.damage,
                         &veh.bones,
                         proj.state.prev_pos,
                         seg_dir,
                         veh_limit as f32,
+                        frag_params,
                         proj.seed ^ u64::from(veh.id),
                     )
                 {
-                    broadcast_sector0(
-                        &mut packets,
-                        sessions.iter().copied(),
-                        &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
-                            projectile_id: proj.id,
-                            pos: fhit.entry_world.to_array(),
-                            normal: fhit.normal_world.to_array(),
-                            kind: fhit.kind,
-                            hit_vehicle_id: Some(veh.id),
-                            in_dir: seg_dir.as_vec3().to_array(),
-                            caliber_mm: 0.0,
-                            tnt_eq_kg: 0.0,
-                        }),
-                    );
+                    if frag_impact_count < MAX_FRAGMENT_IMPACTS_PER_TICK {
+                        frag_impact_count += 1;
+                        broadcast_sector0(
+                            &mut packets,
+                            sessions.iter().copied(),
+                            &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+                                projectile_id: proj.id,
+                                pos: fhit.entry_world.to_array(),
+                                normal: fhit.normal_world.to_array(),
+                                kind: fhit.kind,
+                                hit_vehicle_id: Some(veh.id),
+                                in_dir: seg_dir.as_vec3().to_array(),
+                                caliber_mm: 0.0,
+                                tnt_eq_kg: 0.0,
+                            }),
+                        );
+                    }
                     proj.state.alive = false;
                     hit_vehicle = true;
                     break;
@@ -1605,10 +2026,15 @@ pub fn step_projectiles(
 
             if !hit_vehicle && let Some((obb, t_jam, norm_jam)) = best_jammer_frag {
                 let mut rng = proj.seed ^ 0xA5A5_5A5A_1111_2222;
-                let dmg = 12.0 + next_unit_f32(&mut rng) * 13.0;
+                let speed_scale = proj.fragment_meta.map_or(1.0, |meta| {
+                    (impact_speed / meta.initial_speed_mps.max(1.0)).clamp(0.2, 1.2)
+                });
+                let dmg = (12.0 + next_unit_f32(&mut rng) * 13.0) * speed_scale;
                 let hit_pos = proj.state.prev_pos + seg_dir * t_jam;
-                let jammer_tnt =
-                    external_detonation_tnt_kg(&proj.shell, ImpactKind::NonPenetration, false);
+                let emit = frag_impact_count < MAX_FRAGMENT_IMPACTS_PER_TICK;
+                if emit {
+                    frag_impact_count += 1;
+                }
                 apply_projectile_jammer_hit(
                     aux.ew_jammers.as_deref_mut(),
                     &mut jammer_obbs,
@@ -1619,42 +2045,41 @@ pub fn step_projectiles(
                     hit_pos,
                     norm_jam,
                     seg_dir.as_vec3(),
-                    proj.shell.caliber_mm,
-                    jammer_tnt,
+                    0.0,
+                    0.0,
                     obb,
                     dmg,
-                    true,
+                    emit,
                 );
                 proj.state.alive = false;
                 hit_vehicle = true;
             }
 
             if !hit_vehicle {
+                let mut rng = proj.seed ^ 0x9E37_79B9_7F4A_7C15;
+                let frag_dmg = if let Some(meta) = proj.fragment_meta {
+                    let ratio = (impact_speed / meta.initial_speed_mps.max(1.0)).clamp(0.05, 1.25);
+                    (14.0 + 1.4 * meta.mass_g.max(0.0)) * ratio.powf(1.15)
+                } else {
+                    18.0 + next_unit_f32(&mut rng) * 16.0
+                };
+
                 if tn <= tp && tn <= tw && tn.is_finite() {
-                    if let Some((n_entity, _)) = best_npc
+                    if let Some((n_entity, t_hit)) = best_npc
                         && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
                     {
-                        let mut rng = proj.seed ^ 0x9E37_79B9_7F4A_7C15;
-                        let dmg = 18.0 + next_unit_f32(&mut rng) * 16.0;
-                        apply_shrapnel_hit_to_npc(&mut npc, seg_dir, dmg);
+                        let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
+                        apply_shrapnel_hit_to_npc(&mut npc, hit_pos, seg_dir, frag_dmg);
                         proj.state.alive = false;
                     }
                 } else if tp <= tw && tp.is_finite() {
-                    if let Some((p_entity, _, _)) = best_player {
-                        let mut rng = proj.seed ^ 0x9E37_79B9_7F4A_7C15;
-                        let zone = match splitmix64(&mut rng) % 100 {
-                            0..=29 => BodyZone::Thorax,
-                            30..=44 => BodyZone::LeftArm,
-                            45..=59 => BodyZone::RightArm,
-                            60..=74 => BodyZone::LeftLeg,
-                            75..=89 => BodyZone::RightLeg,
-                            _ => BodyZone::Head,
-                        };
-                        let dmg = 16.0 + next_unit_f32(&mut rng) * 18.0;
+                    if let Some((p_entity, t_hit, p_foot, p_yaw, p_downed)) = best_player {
+                        let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
+                        let zone = classify_player_hit_zone(p_foot, p_yaw, p_downed, hit_pos);
                         med_damage.write(PlayerMedicalDamageEvent {
                             player: p_entity,
                             zone,
-                            damage: dmg,
+                            damage: frag_dmg,
                             is_explosive: false,
                             impulse: (seg_dir.as_vec3() * 1.4 + glam::Vec3::Y * 0.4).to_array(),
                         });
@@ -1680,7 +2105,9 @@ pub fn step_projectiles(
                 }
             }
 
-            if proj.state.age_s > proj.max_age_s {
+            if proj.state.age_s > proj.max_age_s
+                || proj.state.vel.length() < f64::from(FRAGMENT_MIN_SPEED_MPS)
+            {
                 proj.state.alive = false;
             }
             continue;
@@ -2131,7 +2558,6 @@ pub fn step_projectiles(
                                 norm,
                                 Some(target.id),
                                 seed ^ 0xF1A9_0001,
-                                existing_fragments,
                                 &mut spawned_fragments,
                             );
                         }
@@ -2228,7 +2654,7 @@ pub fn step_projectiles(
                 proj.state.alive = false;
             }
         } else if tp <= tw && tp.is_finite() {
-            if let Some((p_entity, t_hit, p_foot)) = best_player {
+            if let Some((p_entity, t_hit, p_foot, _, _)) = best_player {
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
                 let rel_y = (hit_pos.y - p_foot.y) as f32;
                 let hit_zone = if rel_y >= 1.42 {
@@ -2365,7 +2791,6 @@ pub fn step_projectiles(
                 vhit.normal,
                 None,
                 proj.seed ^ 0xF1A9_0002,
-                existing_fragments,
                 &mut spawned_fragments,
             );
             let voxel_tnt = external_detonation_tnt_kg(&proj.shell, kind, false);
@@ -2416,7 +2841,12 @@ pub fn step_projectiles(
             );
         }
     }
-    active.0.extend(spawned_fragments);
+    if !spawned_fragments.is_empty() {
+        enforce_fragment_pool_cap(&mut active.0, spawned_fragments.len());
+        active
+            .0
+            .extend(spawned_fragments.into_iter().take(MAX_ACTIVE_FRAGMENTS));
+    }
 }
 
 #[cfg(test)]
@@ -2616,6 +3046,7 @@ mod tests {
             is_fragment: false,
             ignore_vehicle_id: None,
             max_age_s: shell_max_age_s(gmlrs),
+            fragment_meta: None,
         };
         // Also keep a regular tank shell alongside it to prove unguided shells are excluded from 0x13.
         let tank_proj = ActiveProjectile {
@@ -2630,6 +3061,7 @@ mod tests {
             is_fragment: false,
             ignore_vehicle_id: None,
             max_age_s: shell_max_age_s(tank_he),
+            fragment_meta: None,
         };
 
         let mut timer = 0.0_f32;
@@ -2979,5 +3411,130 @@ mod tests {
         assert_eq!(kinetic_terrain_decal_kind(he155, 1), None);
         assert_eq!(kinetic_terrain_decal_kind(grad_rocket, 1), None);
         assert_eq!(kinetic_terrain_decal_kind(smoke155, 1), None);
+    }
+
+    #[test]
+    fn swept_capsule_and_player_zone_classifier_respect_radius_and_height() {
+        let foot = bevy_math::DVec3::new(0.0, -60.0, 0.0);
+        let dir = DVec3::NEG_Z;
+        // Outside body_radius (0.38) but inside body_radius + frag_radius (0.38 + 0.06 = 0.44): HIT!
+        let graze = ray_segment_swept_capsule_hit(
+            DVec3::new(0.41, -58.8, 5.0),
+            dir,
+            10.0,
+            foot,
+            1.8,
+            0.38,
+            0.06,
+        );
+        assert!(graze.is_some(), "0.41 m offset must hit 0.44 m capsule");
+
+        // Outside 0.38 + 0.06 = 0.44 m: MISS!
+        let miss = ray_segment_swept_capsule_hit(
+            DVec3::new(0.46, -58.8, 5.0),
+            dir,
+            10.0,
+            foot,
+            1.8,
+            0.38,
+            0.06,
+        );
+        assert!(miss.is_none(), "0.46 m offset must miss 0.44 m capsule");
+
+        // Zone classification by height
+        let g_foot = DVec3::new(0.0, -60.0, 0.0);
+        assert_eq!(
+            classify_player_hit_zone(g_foot, 0.0, false, DVec3::new(0.0, -58.50, 0.0)),
+            BodyZone::Head
+        );
+        assert_eq!(
+            classify_player_hit_zone(g_foot, 0.0, false, DVec3::new(0.0, -58.80, 0.0)),
+            BodyZone::Thorax
+        );
+        assert_eq!(
+            classify_player_hit_zone(g_foot, 0.0, false, DVec3::new(0.30, -58.80, 0.0)),
+            BodyZone::LeftArm
+        );
+        assert_eq!(
+            classify_player_hit_zone(g_foot, 0.0, false, DVec3::new(0.0, -59.15, 0.0)),
+            BodyZone::Stomach
+        );
+        assert_eq!(
+            classify_player_hit_zone(g_foot, 0.0, false, DVec3::new(-0.15, -59.65, 0.0)),
+            BodyZone::RightLeg
+        );
+    }
+
+    #[test]
+    fn fragment_pool_cap_evicts_oldest_and_respects_384_limit() {
+        let profile = sector0_data::uav::FragmentProfileDef {
+            ground_count: 80,
+            airburst_count: 96,
+            speed_min_mps: 950.0,
+            speed_max_mps: 1350.0,
+            drag_min_inv_m: 0.012,
+            drag_max_inv_m: 0.016,
+            hitbox_radius_m: 0.075,
+            mass_min_g: 12.0,
+            mass_max_g: 28.0,
+            rha_pen_min_mm: 14.0,
+            rha_pen_max_mm: 18.0,
+        };
+        let shell = default_fragment_shell(&profile);
+        let mut ids = NextIds::default();
+        let mut pool = Vec::new();
+        for burst_idx in 0..5_u32 {
+            let mut batch = Vec::new();
+            spawn_fragment_burst_entries(
+                &mut ids,
+                &shell,
+                &profile,
+                0,
+                TEAM_FRIENDLY,
+                DVec3::new(0.0, -58.0, 0.0),
+                Vec3::Y,
+                burst_idx % 2 == 1,
+                None,
+                u64::from(burst_idx) + 1,
+                &mut batch,
+            );
+            for frag in &mut batch {
+                frag.state.age_s = (4 - burst_idx) as f32 * 0.25;
+            }
+            enforce_fragment_pool_cap(&mut pool, batch.len());
+            pool.extend(batch);
+        }
+        assert_eq!(pool.len(), MAX_ACTIVE_FRAGMENTS);
+        let remaining_oldest = pool
+            .iter()
+            .filter(|f| (f.state.age_s - 1.0).abs() < 1e-4)
+            .count();
+        assert_eq!(
+            remaining_oldest, 32,
+            "overflow of 48 must evict 48 of the 80 oldest (age_s=1.0) fragments, leaving 32"
+        );
+
+        // One more 96-fragment burst evicts all remaining age_s=1.0 fragments.
+        let mut extra = Vec::new();
+        spawn_fragment_burst_entries(
+            &mut ids,
+            &shell,
+            &profile,
+            0,
+            TEAM_FRIENDLY,
+            DVec3::new(0.0, -58.0, 0.0),
+            Vec3::Y,
+            true,
+            None,
+            99,
+            &mut extra,
+        );
+        enforce_fragment_pool_cap(&mut pool, extra.len());
+        pool.extend(extra);
+        assert_eq!(pool.len(), MAX_ACTIVE_FRAGMENTS);
+        assert!(
+            pool.iter().all(|f| f.state.age_s < 1.0),
+            "oldest fragments (age_s=1.0) must be completely evicted when newer bursts overflow 384"
+        );
     }
 }

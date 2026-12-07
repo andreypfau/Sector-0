@@ -641,10 +641,18 @@ pub fn apply_projectile_hit_to_npc(
     npc.bump_event();
 }
 
-/// Applies a physical shrapnel fragment hit (`18..34 dmg`) to a living `RagdollNpc`.
-pub fn apply_shrapnel_hit_to_npc(npc: &mut RagdollNpc, seg_dir: glam::DVec3, damage: f32) {
+/// Applies a physical shrapnel fragment hit at `hit_world` to a living `RagdollNpc`,
+/// classifying `BodyZone` by hit position (`Head x2.0`, `Thorax x1.1`, `Stomach x0.9`,
+/// limbs `x0.75`) and applying directional knockback / fall pose.
+pub fn apply_shrapnel_hit_to_npc(
+    npc: &mut RagdollNpc,
+    hit_world: glam::DVec3,
+    seg_dir: glam::DVec3,
+    damage: f32,
+) -> BodyZone {
+    let zone = classify_npc_hit_zone(npc, hit_world);
     if npc.is_dead() {
-        return;
+        return zone;
     }
     let raw_horiz = glam::Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32);
     let horiz_dir = if raw_horiz.length_squared() > 1e-6 {
@@ -652,17 +660,56 @@ pub fn apply_shrapnel_hit_to_npc(npc: &mut RagdollNpc, seg_dir: glam::DVec3, dam
     } else {
         glam::Vec3::NEG_Z
     };
-    npc.hp = (npc.hp - finite_f32(damage).clamp(0.0, 100.0)).max(0.0);
-    let impulse = clamp_vec3_len(horiz_dir * 1.8 + glam::Vec3::Y * 0.45, 3.5);
+    let safe_dmg = finite_f32(damage).clamp(0.0, 150.0);
+    let zone_mult = match zone {
+        BodyZone::Head => 2.0,
+        BodyZone::Thorax => 1.1,
+        BodyZone::Stomach => 0.9,
+        BodyZone::LeftArm | BodyZone::RightArm | BodyZone::LeftLeg | BodyZone::RightLeg => 0.75,
+    };
+    npc.hp = (npc.hp - safe_dmg * zone_mult).max(0.0);
+
+    let hit_hash = u64::from(npc.npc_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(npc.event_seq).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ hit_world.x.to_bits()
+        ^ hit_world.y.to_bits().rotate_left(13);
+    let jitter = (((hit_hash >> 4) & 15) as f32 / 15.0 - 0.5) * 0.50;
+    let (fall_dir, kb_h, kb_v) = match zone {
+        BodyZone::Head => (rotate_xz(horiz_dir, jitter * 0.35), 2.1, 0.65),
+        BodyZone::Stomach => {
+            let fold_sign = if (hit_hash & 1) == 0 { 1.0 } else { -1.0 };
+            (
+                rotate_xz(horiz_dir, fold_sign * (2.1 + jitter.abs())),
+                1.2,
+                0.25,
+            )
+        }
+        BodyZone::LeftLeg => (rotate_xz(horiz_dir, 0.9 + jitter * 0.3), 1.5, 0.35),
+        BodyZone::RightLeg => (rotate_xz(horiz_dir, -0.9 + jitter * 0.3), 1.5, 0.35),
+        BodyZone::LeftArm => (rotate_xz(horiz_dir, 1.1 + jitter * 0.3), 1.7, 0.42),
+        BodyZone::RightArm => (rotate_xz(horiz_dir, -1.1 + jitter * 0.3), 1.7, 0.42),
+        BodyZone::Thorax => (rotate_xz(horiz_dir, jitter), 1.85, 0.50),
+    };
+    let final_fall_dir = if fall_dir.length_squared() > 0.25 {
+        fall_dir
+    } else {
+        horiz_dir
+    };
+    let heavy_boost = if safe_dmg >= 42.0 { 1.35 } else { 1.0 };
+    let impulse = clamp_vec3_len(
+        final_fall_dir * (kb_h * heavy_boost) + glam::Vec3::Y * kb_v,
+        3.5,
+    );
     npc.impulse = impulse;
     npc.vel = clamp_vec3_len(npc.vel + impulse, 3.5);
     if npc.hp <= 0.0 {
         npc.posture = NpcPosture::DeadIntact;
         npc.anim_progress = 0.0;
-        npc.lean_dir_rad = angle_of_xz(horiz_dir);
+        npc.lean_dir_rad = angle_of_xz(final_fall_dir);
         npc.corpse_age_s = 0.0;
     }
     npc.bump_event();
+    zone
 }
 
 /// Applies HE / HEAT / artillery explosive blast splash to a living `RagdollNpc` or non-obliterated corpse.
@@ -1949,5 +1996,44 @@ mod tests {
         assert_eq!(corpse.posture, NpcPosture::DeadIntact);
         assert_eq!(corpse.event_seq, 5);
         assert!(corpse.impulse.length() >= 5.0);
+    }
+
+    #[test]
+    fn shrapnel_hit_applies_accurate_body_zone_multipliers_and_lethal_pose() {
+        let dir = glam::DVec3::NEG_Z;
+
+        let mut head_npc = RagdollNpc::new(100, glam::DVec3::new(0.0, -60.0, 0.0), 0.0);
+        let z_head =
+            apply_shrapnel_hit_to_npc(&mut head_npc, glam::DVec3::new(0.0, -58.45, 0.0), dir, 25.0);
+        assert_eq!(z_head, BodyZone::Head);
+        assert!((head_npc.hp - 50.0).abs() < 1e-3);
+
+        let mut thorax_npc = RagdollNpc::new(101, glam::DVec3::new(0.0, -60.0, 0.0), 0.0);
+        let z_thorax = apply_shrapnel_hit_to_npc(
+            &mut thorax_npc,
+            glam::DVec3::new(0.0, -58.80, 0.0),
+            dir,
+            20.0,
+        );
+        assert_eq!(z_thorax, BodyZone::Thorax);
+        assert!((thorax_npc.hp - 78.0).abs() < 1e-3);
+
+        let mut leg_npc = RagdollNpc::new(102, glam::DVec3::new(0.0, -60.0, 0.0), 0.0);
+        let z_leg =
+            apply_shrapnel_hit_to_npc(&mut leg_npc, glam::DVec3::new(0.15, -59.65, 0.0), dir, 20.0);
+        assert_eq!(z_leg, BodyZone::LeftLeg);
+        assert!((leg_npc.hp - 85.0).abs() < 1e-3);
+
+        // Heavy fragment >= 42 dmg to Head kills cleanly with DeadIntact directional pose.
+        let mut lethal_npc = RagdollNpc::new(103, glam::DVec3::new(0.0, -60.0, 0.0), 0.0);
+        apply_shrapnel_hit_to_npc(
+            &mut lethal_npc,
+            glam::DVec3::new(0.0, -58.45, 0.0),
+            dir,
+            52.0,
+        );
+        assert!(lethal_npc.is_dead());
+        assert_eq!(lethal_npc.posture, NpcPosture::DeadIntact);
+        assert!(lethal_npc.impulse.length() > 0.0);
     }
 }
