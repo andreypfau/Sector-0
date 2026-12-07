@@ -17,9 +17,9 @@ public final class CameraShakeController {
 	private static final float BLAST_GUNFIRE_RANGE_M = 120.0f;
 	private static final float GUNFIRE_SWAY_DECAY_PER_S = 1.0f / 1.4f;
 	private static final float ENCLOSED_BLAST_SCALE = 0.25f;
-	private static final float ENCLOSED_KICK_SCALE = 0.42f;
+	private static final float ENCLOSED_KICK_SCALE = 0.55f;
 	private static final float OPTIC_BLAST_SHAKE_SCALE = 0.65f;
-	private static final float SEISMIC_DURATION_S = 0.12f;
+	private static final float SEISMIC_DURATION_S = 0.18f;
 	private static final float FOV_KICK_DURATION_S = 0.18f;
 	private static final float MAX_FOV_KICK_DEG = 3.5f;
 	private static final float MAX_OPTIC_FOV_KICK_DEG = 1.2f;
@@ -191,10 +191,10 @@ public final class CameraShakeController {
 		if (amp <= 0.02f) {
 			return;
 		}
-		float nextPitch = -amp * 1.75f;
+		float nextPitch = -amp * 2.4f;
 		if (seismicDurationS <= 0.0f || seismicAgeS >= seismicDurationS || Math.abs(nextPitch) >= Math.abs(seismicPitchDeg)) {
 			seismicPitchDeg = nextPitch;
-			seismicRollDeg = kickParity * amp * 0.32f;
+			seismicRollDeg = kickParity * amp * 0.65f;
 			seismicAgeS = 0.0f;
 			seismicDurationS = SEISMIC_DURATION_S;
 		}
@@ -215,7 +215,7 @@ public final class CameraShakeController {
 
 	/**
 	 * Applies shockwave arrival impulse, trauma, and decaying low-frequency gunfire/blast sway.
-	 * Enclosed armored seats keep exact 0.25x blast trauma while receiving a tactile 0.42x hull kick on close blasts.
+	 * Enclosed armored seats keep exact 0.25x blast trauma while receiving a tactile 0.55x hull kick on nearby blasts.
 	 */
 	public void onBlastWaveArrival(
 		float overpressureKpa,
@@ -283,7 +283,7 @@ public final class CameraShakeController {
 			}
 		}
 
-		float kickScale = (seatEnclosed && safeP >= 4.0f)
+		float kickScale = (seatEnclosed && safeP >= 2.0f)
 			? Math.clamp(rawStrength * ENCLOSED_KICK_SCALE, 0.0f, 1.0f)
 			: scaledStrength;
 		float newRoll = -localRight * 3.8f * kickScale;
@@ -295,7 +295,7 @@ public final class CameraShakeController {
 			kickPitchDeg = newPitch;
 			kickYawDeg = newYaw;
 			kickAgeS = 0.0f;
-			kickDurationS = seatEnclosed ? 0.26f : 0.42f;
+			kickDurationS = seatEnclosed ? 0.34f : 0.52f;
 			kickIsBlast = true;
 		}
 
@@ -436,7 +436,7 @@ public final class CameraShakeController {
 			if (kickAgeS < kickDurationS) {
 				float u = kickAgeS / kickDurationS;
 				float env = kickIsBlast
-					? (float) (Math.exp(-4.8 * u) * Math.cos(u * 2.2 * Math.PI)) * (1.0f - u)
+					? (float) (Math.exp(-2.4 * u) * Math.cos(u * 2.2 * Math.PI)) * (1.0f - u)
 					: (1.0f - u) * (1.0f - u);
 				// Attenuate external blast kicks in 1P optics (0.65x) while keeping own cannon recoil intact.
 				float kickScale = kickIsBlast ? opticBlastScale : 1.0f;
@@ -453,7 +453,7 @@ public final class CameraShakeController {
 			seismicAgeS += dt;
 			if (seismicAgeS < seismicDurationS) {
 				float u = seismicAgeS / seismicDurationS;
-				float env = (float) (Math.exp(-3.2 * u) * Math.cos(u * 3.5 * Math.PI)) * (1.0f - u);
+				float env = (float) (Math.exp(-2.0 * u) * Math.cos(u * 3.5 * Math.PI)) * (1.0f - u);
 				kPitch += seismicPitchDeg * env * opticBlastScale;
 				kRoll += seismicRollDeg * env * opticBlastScale;
 			} else {

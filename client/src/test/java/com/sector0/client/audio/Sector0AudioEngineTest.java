@@ -442,11 +442,15 @@ final class Sector0AudioEngineTest {
 		assertEquals(Sector0AudioEngine.IMPACT_NONPEN,
 			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.NON_PENETRATION, 155.0f, 0.0f));
 
-		// Heavy HE (>= 8 kg TNT) triggers IMPACT_HEAVY on both terrain blast and direct armor NON_PENETRATION.
+		// Heavy HE (>= 8 kg TNT) triggers IMPACT_HEAVY; 122mm Grad (6.4 kg, in [5, 8) kg) routes to IMPACT_GRAD.
 		assertEquals(Sector0AudioEngine.IMPACT_HEAVY,
 			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.TERRAIN_BLAST, 155.0f, 11.3f));
 		assertEquals(Sector0AudioEngine.IMPACT_HEAVY,
 			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.NON_PENETRATION, 155.0f, 11.3f));
+		assertEquals(Sector0AudioEngine.IMPACT_GRAD,
+			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.TERRAIN_BLAST, 122.0f, 6.4f));
+		assertEquals(Sector0AudioEngine.IMPACT_GRAD,
+			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.NON_PENETRATION, 122.0f, 6.4f));
 		assertEquals(Sector0AudioEngine.IMPACT_PEN,
 			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.NON_PENETRATION, 120.0f, 3.4f));
 

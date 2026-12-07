@@ -280,6 +280,76 @@ fn classify_block_name_strength(name: &str, explosion_resistance: f32) -> BlockS
     }
 }
 
+/// Returns `true` when a block name represents a full `1x1x1` visual cube that can host flush block decals
+/// (rejecting fences, slabs, stairs, doors, walls, panes, bars, and other partial-block silhouettes).
+pub fn is_full_cube_decal_host_name(name: &str) -> bool {
+    let bare = name.rsplit_once(':').map_or(name, |(_, path)| path);
+    if matches!(
+        bare,
+        "" | "air"
+            | "void_air"
+            | "cave_air"
+            | "water"
+            | "lava"
+            | "snow"
+            | "grass"
+            | "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "dead_bush"
+            | "vine"
+            | "ladder"
+            | "lever"
+            | "bell"
+            | "anvil"
+            | "chipped_anvil"
+            | "damaged_anvil"
+            | "cauldron"
+            | "hopper"
+            | "brewing_stand"
+            | "lantern"
+            | "soul_lantern"
+            | "chain"
+            | "iron_bars"
+            | "end_rod"
+            | "lightning_rod"
+    ) {
+        return false;
+    }
+    !(bare.contains("fence")
+        || bare.contains("slab")
+        || bare.contains("stairs")
+        || bare.contains("wall")
+        || bare.contains("door")
+        || bare.contains("pane")
+        || bare.contains("bars")
+        || bare.contains("carpet")
+        || bare.contains("torch")
+        || bare.contains("rail")
+        || bare.contains("button")
+        || bare.contains("pressure_plate")
+        || bare.contains("sign")
+        || bare.contains("sapling")
+        || bare.contains("flower")
+        || bare.contains("chest")
+        || bare.contains("bed")
+        || bare.contains("banner")
+        || bare.contains("candle")
+        || bare.contains("lantern")
+        || bare.contains("pot"))
+}
+
+pub fn is_full_cube_decal_host(blocks: &Blocks, state_id: BlockStateId) -> bool {
+    if state_id == BlockStateId::AIR {
+        return false;
+    }
+    blocks
+        .0
+        .owner(state_id)
+        .is_some_and(|entry| is_full_cube_decal_host_name(entry.identifier.path()))
+}
+
 pub fn classify_block_strength(blocks: &Blocks, state_id: BlockStateId) -> BlockStrengthClass {
     if state_id == BlockStateId::AIR {
         return BlockStrengthClass::Air;
@@ -648,6 +718,13 @@ pub(crate) fn process_explosions(
             atlas.mark_dirty_rect(lo_x, lo_z, hi_x, hi_z);
         }
         for decal in res.decals {
+            let host_ok = view
+                .block(BlockPos::new(decal.pos[0], decal.pos[1], decal.pos[2]))
+                .ok()
+                .is_some_and(|st| is_full_cube_decal_host(&blocks, st));
+            if !host_ok {
+                continue;
+            }
             let kind = match decal.kind {
                 DecalKind::BlastScorch => ProtoDecalKind::BlastScorch,
                 DecalKind::ShrapnelChips => ProtoDecalKind::ShrapnelChips,
@@ -954,5 +1031,44 @@ mod tests {
             classify_block_name_strength("glass", 0.3),
             BlockStrengthClass::Fragile
         );
+    }
+
+    #[test]
+    fn full_cube_decal_host_rejects_fences_slabs_stairs_and_keeps_solid_blocks() {
+        for partial in [
+            "oak_fence",
+            "spruce_fence_gate",
+            "cobblestone_wall",
+            "stone_brick_slab",
+            "oak_stairs",
+            "iron_bars",
+            "glass_pane",
+            "oak_door",
+            "oak_trapdoor",
+            "snow",
+            "short_grass",
+        ] {
+            assert!(
+                !is_full_cube_decal_host_name(partial),
+                "non-full block {partial} must not host floating 1x1 block decals"
+            );
+        }
+        for full in [
+            "grass_block",
+            "dirt",
+            "coarse_dirt",
+            "mud",
+            "stone",
+            "bricks",
+            "iron_block",
+            "oak_planks",
+            "cobbled_deepslate",
+            "snow_block",
+        ] {
+            assert!(
+                is_full_cube_decal_host_name(full),
+                "full cube block {full} must host flush block decals"
+            );
+        }
     }
 }

@@ -42,7 +42,7 @@ use sector0_vehicle_physics::spawn_detached_turret;
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{
     ExplosionRequest, SectorRestoreJournalRes, ShieldedVehicleFootprint, TickBrokenBlocks,
-    VoxelRayHit, classify_block_strength, raycast_voxels,
+    VoxelRayHit, classify_block_strength, is_full_cube_decal_host, raycast_voxels,
 };
 use crate::ew_jammer_plugin::{EwJammerObb, EwJammerRegistry, ray_hit_jammer_obb};
 use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
@@ -285,6 +285,19 @@ pub fn shell_decal_style(shell: &ShellDef) -> u8 {
         | ShellKind::GuidedRocket
         | ShellKind::GuidedArtillery => SHELL_STYLE_HE_BLAST,
         ShellKind::Bullet | ShellKind::SmokeShell => SHELL_STYLE_AUTOCANNON_BULLET,
+    }
+}
+
+/// Chooses a persistent surface `DecalKind` for non-explosive kinetic terrain impacts
+/// (bullets, autocannon AP, tank APFSDS/APHE) so direct kinetic hits leave visible marks on blocks.
+pub fn kinetic_terrain_decal_kind(shell: &ShellDef, face: u8) -> Option<DecalKind> {
+    if shell.kind == ShellKind::SmokeShell || shell_explosion_params(shell).is_some() {
+        return None;
+    }
+    if shell.caliber_mm >= 40.0 && face == 1 {
+        Some(DecalKind::BlastScorch)
+    } else {
+        Some(DecalKind::ShrapnelChips)
     }
 }
 
@@ -1651,7 +1664,14 @@ pub fn step_projectiles(
                     }
                 } else if let Some(vhit) = best_voxel {
                     let face = normal_to_mc_face(vhit.normal);
-                    if seen_decal_faces.insert((vhit.voxel, face)) {
+                    let host_full = match (view.as_ref(), blocks.as_deref()) {
+                        (Some(dim_view), Some(blocks_ref)) => dim_view
+                            .block(BlockPos::new(vhit.voxel[0], vhit.voxel[1], vhit.voxel[2]))
+                            .ok()
+                            .is_some_and(|st| is_full_cube_decal_host(blocks_ref, st)),
+                        _ => true,
+                    };
+                    if host_full && seen_decal_faces.insert((vhit.voxel, face)) {
                         shrapnel_decals.push(BlockDecalEntry {
                             pos: vhit.voxel,
                             face,
@@ -2338,6 +2358,23 @@ pub fn step_projectiles(
                 );
                 ImpactKind::TerrainBlast
             } else {
+                let face = normal_to_mc_face(vhit.normal);
+                if let Some(decal_kind) = kinetic_terrain_decal_kind(&proj.shell, face) {
+                    let host_full = match (view.as_ref(), blocks.as_deref()) {
+                        (Some(dim_view), Some(blocks_ref)) => dim_view
+                            .block(BlockPos::new(vhit.voxel[0], vhit.voxel[1], vhit.voxel[2]))
+                            .ok()
+                            .is_some_and(|st| is_full_cube_decal_host(blocks_ref, st)),
+                        _ => true,
+                    };
+                    if host_full && seen_decal_faces.insert((vhit.voxel, face)) {
+                        shrapnel_decals.push(BlockDecalEntry {
+                            pos: vhit.voxel,
+                            face,
+                            kind: decal_kind,
+                        });
+                    }
+                }
                 ImpactKind::NonPenetration
             };
             spawn_shrapnel_fragments(
@@ -2919,5 +2956,48 @@ mod tests {
             shell_decal_style(mg),
             sector0_protocol::messages::SHELL_STYLE_AUTOCANNON_BULLET
         );
+    }
+
+    #[test]
+    fn kinetic_terrain_decal_kind_marks_non_explosive_rounds_and_skips_he_and_smoke() {
+        let abrams = load_spec(ABRAMS_JSON);
+        let t55 = load_spec(T55AM_JSON);
+        let pzh = load_spec(PZH_JSON);
+        let grad = load_spec(GRAD_JSON);
+
+        let mg = abrams.find_shell("127x99_m33").unwrap();
+        let apfsds = abrams.find_shell("m829a4").unwrap();
+        let aphe = t55.find_shell("br412d_aphe").unwrap();
+        let he155 = pzh.find_shell("l15a2_155_he").unwrap();
+        let smoke155 = pzh.find_shell("dm105_155_smoke").unwrap();
+        let grad_rocket = grad.find_shell("9m22u_122_rocket").unwrap();
+
+        assert_eq!(
+            kinetic_terrain_decal_kind(mg, 1),
+            Some(DecalKind::ShrapnelChips)
+        );
+        assert_eq!(
+            kinetic_terrain_decal_kind(mg, 2),
+            Some(DecalKind::ShrapnelChips)
+        );
+        assert_eq!(
+            kinetic_terrain_decal_kind(apfsds, 1),
+            Some(DecalKind::BlastScorch)
+        );
+        assert_eq!(
+            kinetic_terrain_decal_kind(apfsds, 2),
+            Some(DecalKind::ShrapnelChips)
+        );
+        assert_eq!(
+            kinetic_terrain_decal_kind(aphe, 1),
+            Some(DecalKind::BlastScorch)
+        );
+        assert_eq!(
+            kinetic_terrain_decal_kind(aphe, 4),
+            Some(DecalKind::ShrapnelChips)
+        );
+        assert_eq!(kinetic_terrain_decal_kind(he155, 1), None);
+        assert_eq!(kinetic_terrain_decal_kind(grad_rocket, 1), None);
+        assert_eq!(kinetic_terrain_decal_kind(smoke155, 1), None);
     }
 }

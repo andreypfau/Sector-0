@@ -803,9 +803,15 @@ public final class Sector0AudioEngine {
 		float safeTnt = Float.isFinite(tntEqKg) ? Math.max(0.0f, tntEqKg) : 0.0f;
 		float safeCal = Float.isFinite(caliberMm) ? Math.max(0.0f, caliberMm) : 0.0f;
 		if (safeTnt > 0.0f && kind != ImpactKind.RICOCHET) {
-			float fallbackBlastR = safeTnt >= 8.0f ? 10.0f : 4.0f;
 			ImpactKind effectiveKind = kind == ImpactKind.NON_PENETRATION ? ImpactKind.TERRAIN_BLAST : kind;
-			return selectImpactSound(effectiveKind, safeCal, false, fallbackBlastR);
+			if (safeTnt >= 8.0f) {
+				return selectImpactSound(effectiveKind, safeCal, false, 10.0f);
+			}
+			if (safeTnt >= 5.0f) {
+				// 122mm BM-21 Grad (6.4 kg) and medium artillery rockets keep full-range rocket boom if spawn meta evicted.
+				return selectImpactSound(effectiveKind, safeCal, true, 8.5f);
+			}
+			return selectImpactSound(effectiveKind, safeCal, false, 4.0f);
 		}
 		// Non-explosive shells with known zero TNT must never trigger the legacy >=145mm heavy-blast shortcut.
 		float knownNonExplosiveRadius = (safeCal > 0.0f) ? 0.1f : 0.0f;
@@ -922,11 +928,11 @@ public final class Sector0AudioEngine {
 		double[] pos = impact.pos();
 		double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
 		float volume = (event == IMPACT_HEAVY || event == IMPACT_GRAD)
-			? 1.48f
+			? 1.80f
 			: switch (impact.kind()) {
-				case TERRAIN_BLAST, BLOWOUT, TURRET_TOSS -> 1.25f;
-				case PENETRATION, RICOCHET -> 0.78f;
-				case NON_PENETRATION -> 0.68f;
+				case TERRAIN_BLAST, BLOWOUT, TURRET_TOSS -> 1.45f;
+				case PENETRATION, RICOCHET -> 0.85f;
+				case NON_PENETRATION -> 0.72f;
 			};
 		float pitch = 0.94f + nextJitter01() * 0.12f;
 		playPositionalDelayed(soundManager, event, volume, pitch, pos[0], pos[1], pos[2], dist);

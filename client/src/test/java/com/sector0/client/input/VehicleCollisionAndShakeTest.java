@@ -603,14 +603,15 @@ class VehicleCollisionAndShakeTest {
 
 		float initialRoll = rebound.sample(0.01f).rollDeg();
 		assertTrue(Math.abs(initialRoll) > 0.5f, "expected strong initial directional roll snap, got " + initialRoll);
-		boolean sawOppositeSignRebound = false;
+		float maxOppositeRebound = 0.0f;
 		for (int i = 0; i < 20; i++) {
 			float r = rebound.sample(0.018f).rollDeg();
-			if (Math.signum(r) == -Math.signum(initialRoll) && Math.abs(r) > 0.05f) {
-				sawOppositeSignRebound = true;
+			if (Math.signum(r) == -Math.signum(initialRoll)) {
+				maxOppositeRebound = Math.max(maxOppositeRebound, Math.abs(r));
 			}
 		}
-		assertTrue(sawOppositeSignRebound, "blast kick must exhibit crisp sign-reversing underdamped spring rebound");
+		assertTrue(maxOppositeRebound > 0.12f,
+			"blast kick must exhibit tactile sign-reversing rebound (> 0.12 deg), got " + maxOppositeRebound);
 		// After > 0.25 s total, FOV punch must decay cleanly to exact 0.0.
 		assertEquals(0.0f, rebound.sampleFovKickDeg(false), 1e-6f, "FOV kick must decay to 0 after 0.25 s");
 		for (int i = 0; i < 100; i++) {
@@ -632,6 +633,26 @@ class VehicleCollisionAndShakeTest {
 		float encKickMag = Math.abs(encKick.rollDeg()) + Math.abs(encKick.pitchDeg());
 		assertTrue(encKickMag >= 0.45f,
 			"enclosed tank hull thump must be >= 0.45 deg at 20m from 155mm blast, got " + encKickMag);
+
+		// 2b) 122mm BM-21 Grad (6.4 kg TNT) at 35 m still delivers tactile enclosed hull kick + seismic shock.
+		CameraShakeController gradExposed = new CameraShakeController();
+		CameraShakeController gradEnclosed = new CameraShakeController();
+		float pGrad35 = com.sector0.client.vfx.BlastWaveScheduler.computeOverpressureKpa(
+			35.0, 6.4f, new float[] {0f, 1f, 0f}, 0.0f, 0, new float[] {-1f, 0f, 0f}
+		);
+		gradExposed.onBlastWaveArrival(pGrad35, 35.0f, new float[] {-1f, 0f, 0f}, 0.0f, false, 0);
+		gradEnclosed.onBlastWaveArrival(pGrad35, 35.0f, new float[] {-1f, 0f, 0f}, 0.0f, true, 0);
+		assertEquals(gradExposed.trauma() * 0.25f, gradEnclosed.trauma(), 1e-5f,
+			"Grad enclosed blast must preserve exact 0.25x trauma ratio");
+		ShakeOffset gradKick = gradEnclosed.sample(0.0f);
+		float gradKickMag = Math.abs(gradKick.rollDeg()) + Math.abs(gradKick.pitchDeg());
+		assertTrue(gradKickMag >= 0.50f,
+			"Grad 122mm at 35m must deliver >= 0.50 deg enclosed hull kick, got " + gradKickMag);
+		gradEnclosed.reset();
+		gradEnclosed.onSeismicGroundShock(6.4f, 35.0f, true);
+		ShakeOffset gradSeismic = gradEnclosed.sample(0.01f);
+		assertTrue(Math.abs(gradSeismic.pitchDeg()) >= 0.25f,
+			"Grad 122mm at 35m must deliver >= 0.25 deg enclosed seismic ground thump, got " + gradSeismic.pitchDeg());
 
 		// 3) 1P optics attenuates external blast + seismic angular shake by 0.65x while preserving own gun recoil.
 		CameraShakeController extShake = new CameraShakeController();

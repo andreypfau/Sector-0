@@ -51,8 +51,10 @@ import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.LightCoordsUtil;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3f;
@@ -90,6 +92,14 @@ public final class Sector0VfxRenderer {
 		{ 0.0f,  0.0f,  1.0f}, // 3: South (+Z)
 		{-1.0f,  0.0f,  0.0f}, // 4: West (-X)
 		{ 1.0f,  0.0f,  0.0f}  // 5: East (+X)
+	};
+	private static final Direction[] FACE_DIRECTIONS = {
+		Direction.DOWN,
+		Direction.UP,
+		Direction.NORTH,
+		Direction.SOUTH,
+		Direction.WEST,
+		Direction.EAST
 	};
 	private static final float[][][] UNIT_FACE_CORNERS = {
 		{{0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {0, 0, 1}}, // Down (-Y)
@@ -1615,7 +1625,9 @@ public final class Sector0VfxRenderer {
 		float[] fn = FACE_NORMALS[face];
 		if (level != null) {
 			BlockPos hostPos = new BlockPos(b[0], b[1], b[2]);
-			if (level.getBlockState(hostPos).getCollisionShape(level, hostPos).isEmpty()) {
+			BlockState hostState = level.getBlockState(hostPos);
+			// Require a full visual face on the host block so decals never float beside fences, slabs, stairs, or panes.
+			if (!Block.isFaceFull(hostState.getShape(level, hostPos), FACE_DIRECTIONS[face])) {
 				return;
 			}
 			BlockPos neighborPos = hostPos.offset(Math.round(fn[0]), Math.round(fn[1]), Math.round(fn[2]));
