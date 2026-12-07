@@ -6,8 +6,11 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.model.GeoModel.BakedQuad;
+import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
@@ -19,9 +22,16 @@ import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.VehicleClientEntity;
+import java.awt.image.BufferedImage;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import javax.imageio.ImageIO;
 import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -1041,6 +1051,86 @@ class GeoAndTrackSolverTest {
 			"adjacent wheel absDy sweep [0..4] must have smooth link pitch (no discontinuity at absDy=1.0/2.5), maxPitchJumpRad="
 				+ maxPitchJumpRad
 		);
+	}
+
+	@Test
+	void tacticalRadioModelHasAllInteractiveBones() throws IOException {
+		Path assetDir = Path.of("../assets/equipment/tactical_radio");
+		Path geoPath = assetDir.resolve("tactical_radio.geo.json");
+		assertTrue(Files.isRegularFile(geoPath), "missing tactical_radio.geo.json at " + geoPath);
+
+		GeoModel geo = GeoModelLoader.parse(Files.readString(geoPath, StandardCharsets.UTF_8));
+		assertEquals("geometry.tactical_radio", geo.identifier());
+		assertEquals(256, geo.textureWidth());
+		assertEquals(256, geo.textureHeight());
+		assertTrue(geo.totalCubes() >= 90, "expected detailed tactical_radio (>= 90 cubes), got " + geo.totalCubes());
+
+		List<String> requiredBones = List.of(
+			"root",
+			"body",
+			"antenna",
+			"screen_glass",
+			"led_status",
+			"knob_freq",
+			"knob_vol",
+			"btn_power_side",
+			"btn_ptt_side",
+			"btn_step_minus",
+			"btn_step_plus",
+			"btn_scan",
+			"btn_squelch"
+		);
+		for (String boneName : requiredBones) {
+			assertTrue(geo.findBone(boneName).isPresent(), "missing required bone: " + boneName);
+		}
+		assertEquals(requiredBones.size(), geo.bones().size(), "expected exact 13 bones in tactical_radio");
+
+		float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, minZ = Float.POSITIVE_INFINITY;
+		float maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
+		Matrix4f mirrorScale = new Matrix4f().scaling(-1.0f / 16.0f, 1.0f / 16.0f, 1.0f / 16.0f);
+		for (GeoBone bone : geo.bones()) {
+			for (float p : bone.pivot()) {
+				assertTrue(Float.isFinite(p), "non-finite pivot in bone " + bone.name());
+			}
+			for (BakedQuad quad : bone.quads()) {
+				assertOutwardCcwWinding(quad, mirrorScale);
+				for (BakedVertex v : quad.vertices()) {
+					assertTrue(Float.isFinite(v.x()) && Float.isFinite(v.y()) && Float.isFinite(v.z()));
+					assertTrue(Float.isFinite(v.u()) && Float.isFinite(v.v()));
+					minX = Math.min(minX, v.x());
+					minY = Math.min(minY, v.y());
+					minZ = Math.min(minZ, v.z());
+					maxX = Math.max(maxX, v.x());
+					maxY = Math.max(maxY, v.y());
+					maxZ = Math.max(maxZ, v.z());
+				}
+			}
+		}
+		assertTrue(Float.isFinite(minX) && maxX > minX && maxY > minY && maxZ > minZ, "model bounds must be valid and non-empty");
+
+		Path pngPath = assetDir.resolve("tactical_radio.png");
+		assertTrue(Files.isRegularFile(pngPath), "missing tactical_radio.png at " + pngPath);
+		BufferedImage tex = ImageIO.read(pngPath.toFile());
+		assertEquals(256, tex.getWidth());
+		assertEquals(256, tex.getHeight());
+		for (int y = 0; y < tex.getHeight(); y++) {
+			for (int x = 0; x < tex.getWidth(); x++) {
+				int alpha = (tex.getRGB(x, y) >>> 24) & 0xFF;
+				assertEquals(255, alpha, "expected opaque pixel at (" + x + "," + y + ")");
+			}
+		}
+
+		Path animPath = assetDir.resolve("tactical_radio.animation.json");
+		assertTrue(Files.isRegularFile(animPath), "missing tactical_radio.animation.json at " + animPath);
+		JsonObject animRoot = JsonParser.parseString(Files.readString(animPath, StandardCharsets.UTF_8)).getAsJsonObject();
+		JsonObject animations = animRoot.getAsJsonObject("animations");
+		Set<String> animKeys = animations.keySet();
+		for (String requiredAnim : List.of("idle_sway", "ptt_press", "power_toggle")) {
+			assertTrue(
+				animKeys.stream().anyMatch(k -> k.equals(requiredAnim) || k.endsWith("." + requiredAnim)),
+				"missing required animation: " + requiredAnim + " in " + animKeys
+			);
+		}
 	}
 
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {
