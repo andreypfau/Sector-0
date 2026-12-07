@@ -1,7 +1,7 @@
 use glam::{DVec3, Quat, Vec3};
 use sector0_ballistics::damage::{
     BlastSplashOutcome, FragmentHitParams, resolve_fragment_vehicle_hit_with_params,
-    resolve_vehicle_blast_splash,
+    resolve_vehicle_blast_splash, resolve_vehicle_blast_splash_with_los,
 };
 use sector0_ballistics::ew_signal::{
     UavLinkQuery, UavLinkResult, compute_operator_signal_strength, compute_uav_link_quality,
@@ -35,6 +35,8 @@ const ABRAMS_SPEC_JSON: &str =
 const GRAD_GEO_JSON: &str = include_str!("../../../assets/vehicles/bm21_grad/bm21_grad.geo.json");
 const GRAD_SPEC_JSON: &str =
     include_str!("../../../assets/vehicles/bm21_grad/bm21_grad.sector0.json");
+const T55AM_GEO_JSON: &str = include_str!("../../../assets/vehicles/t55am/t55am.geo.json");
+const T55AM_SPEC_JSON: &str = include_str!("../../../assets/vehicles/t55am/t55am.sector0.json");
 
 fn segment_point_dist(a: DVec3, b: DVec3, p: DVec3) -> f64 {
     let ab = b - a;
@@ -740,6 +742,175 @@ fn damage_m67_ricochet_shahed_7m_vs_roof_and_open_crew() {
     .expect("fragment hitting Grad cab must register");
     assert_eq!(cab_frag.kind, ImpactKind::Penetration);
     assert!(frag_grad_dmg.find_module("driver").expect("driver").hp < driver_before);
+}
+
+#[test]
+fn t55am_skirt_plus_hull_stops_m67_fragment_before_crew_and_interior() {
+    let t55_geo = parse_geo_json(T55AM_GEO_JSON).expect("t55 geo");
+    let t55_spec = parse_vehicle_spec(T55AM_SPEC_JSON).expect("t55 spec");
+    let t55_bones = BoneWorldTransforms::from_vehicle_pose(
+        &t55_geo,
+        &t55_spec,
+        DVec3::ZERO,
+        Quat::IDENTITY,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    );
+    let driver_def = t55_spec.find_module("driver").expect("driver");
+    let driver_world = abrams_bones_point(&t55_bones, &driver_def.parent_bone, driver_def.center);
+
+    let m67 = FragmentHitParams {
+        mass_g: 9.0,
+        speed_mps: 1250.0,
+        rha_pen_mm: 7.0,
+    };
+
+    // Pass horizontally through `hull_skirt_rubber_left` (4.2 mm eff KE, just above left_track at y = 1.082 m)
+    // straight toward `hull_side_left` (80 mm RHA) + `driver`: 80 mm RHA stops the 7 mm fragment cleanly.
+    let mut above_track_dmg = VehicleDamageState::new(&t55_spec);
+    let hit = resolve_fragment_vehicle_hit_with_params(
+        &t55_spec,
+        &mut above_track_dmg,
+        &t55_bones,
+        DVec3::new(driver_world.x - 3.0, 1.082, driver_world.z),
+        DVec3::X,
+        6.0,
+        m67,
+        501,
+    )
+    .expect("M67 fragment hitting T-55AM skirt+hull must register");
+    assert_eq!(
+        hit.kind,
+        ImpactKind::Ricochet,
+        "M67 7 mm fragment piercing rubber skirt must ricochet off 80 mm hull_side_left"
+    );
+    assert_eq!(above_track_dmg.surviving_crew_count(), 4);
+    assert!(!above_track_dmg.knocked_out);
+    for m in &above_track_dmg.modules {
+        assert_eq!(
+            m.hp, m.max_hp,
+            "No module ({}) may take damage behind T-55AM 80 mm hull wall",
+            m.id
+        );
+    }
+
+    // Even at `driver_world.y` (`0.8125 m`, passing skirt -> track -> 80 mm hull wall), crew & interior stay untouched.
+    let mut track_lvl_dmg = VehicleDamageState::new(&t55_spec);
+    let _ = resolve_fragment_vehicle_hit_with_params(
+        &t55_spec,
+        &mut track_lvl_dmg,
+        &t55_bones,
+        DVec3::new(driver_world.x - 3.0, driver_world.y, driver_world.z),
+        DVec3::X,
+        6.0,
+        m67,
+        502,
+    )
+    .expect("fragment hitting T-55AM side must register");
+    assert_eq!(track_lvl_dmg.surviving_crew_count(), 4);
+    assert!(!track_lvl_dmg.knocked_out);
+    assert_eq!(
+        track_lvl_dmg.find_module("driver").expect("driver").hp,
+        track_lvl_dmg.find_module("driver").expect("driver").max_hp
+    );
+}
+
+#[test]
+fn blast_splash_overpressure_requires_armor_los_and_unoccluded_voxel_los() {
+    let abrams_geo = parse_geo_json(ABRAMS_GEO_JSON).expect("abrams geo");
+    let abrams_spec = parse_vehicle_spec(ABRAMS_SPEC_JSON).expect("abrams spec");
+    let abrams_bones = BoneWorldTransforms::from_vehicle_pose(
+        &abrams_geo,
+        &abrams_spec,
+        DVec3::ZERO,
+        Quat::IDENTITY,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    );
+
+    // (a1) 45 kg blast ~1.8..2.0 m in front of thick composite turret cheek (within 2.4 m of 45 mm roof / 32 mm belly
+    // in raw distance, but occluded by thick turret_cheek / hull_glacis armor) must NOT overpressure-kill.
+    for z in [-4.10_f64, -3.90_f64] {
+        let mut front_dmg = VehicleDamageState::new(&abrams_spec);
+        let front_out = resolve_vehicle_blast_splash(
+            &abrams_spec,
+            &abrams_bones,
+            &mut front_dmg,
+            DVec3::new(-1.05, 2.05, z),
+            45.0,
+            13.0,
+            65.0,
+            2.4,
+        );
+        assert!(
+            !front_out.overpressure_kill && !front_dmg.knocked_out,
+            "Blast in front of thick Abrams cheek (z={z}) must NOT overpressure-kill through cheek/glacis"
+        );
+        assert_eq!(front_dmg.surviving_crew_count(), 4);
+    }
+
+    // (a2) 45 kg blast outside Abrams hull_skirt_era + 80 mm hull_side must NOT overpressure-kill.
+    for x in [-3.84_f64, -2.90_f64] {
+        let mut side_dmg = VehicleDamageState::new(&abrams_spec);
+        let side_out = resolve_vehicle_blast_splash(
+            &abrams_spec,
+            &abrams_bones,
+            &mut side_dmg,
+            DVec3::new(x, 1.25, 0.0),
+            45.0,
+            13.0,
+            65.0,
+            2.4,
+        );
+        assert!(
+            !side_out.overpressure_kill && !side_dmg.knocked_out,
+            "Side blast outside Abrams ERA/side hull (x={x}) must NOT overpressure-kill"
+        );
+        assert_eq!(side_dmg.surviving_crew_count(), 4);
+    }
+
+    // (b) 45 kg blast within 2.0 m of roof behind a solid voxel wall (los_mult = 0.1 or 0.3) must NOT overpressure-kill.
+    for los in [0.1_f32, 0.3_f32] {
+        let mut wall_dmg = VehicleDamageState::new(&abrams_spec);
+        let wall_out = resolve_vehicle_blast_splash_with_los(
+            &abrams_spec,
+            &abrams_bones,
+            &mut wall_dmg,
+            DVec3::new(0.0, 2.55, -0.28),
+            45.0,
+            13.0,
+            65.0,
+            2.4,
+            los,
+        );
+        assert!(
+            !wall_out.overpressure_kill && !wall_dmg.knocked_out,
+            "Blast behind solid voxel wall (los_mult={los}) must NOT overpressure-kill"
+        );
+        assert_eq!(wall_dmg.surviving_crew_count(), 4);
+    }
+
+    // (c) Direct unoccluded roof hit (los_mult = 1.0) still triggers overpressure_kill.
+    let mut clear_dmg = VehicleDamageState::new(&abrams_spec);
+    let clear_out = resolve_vehicle_blast_splash_with_los(
+        &abrams_spec,
+        &abrams_bones,
+        &mut clear_dmg,
+        DVec3::new(0.0, 2.55, -0.28),
+        45.0,
+        13.0,
+        65.0,
+        2.4,
+        1.0,
+    );
+    assert!(
+        clear_out.overpressure_kill && clear_dmg.knocked_out,
+        "Direct unoccluded roof hit (los_mult=1.0) must still trigger overpressure_kill"
+    );
 }
 
 fn abrams_bones_point(bones: &BoneWorldTransforms, bone: &str, center: [f32; 3]) -> DVec3 {

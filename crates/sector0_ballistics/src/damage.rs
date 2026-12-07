@@ -13,7 +13,7 @@ use sector0_protocol::messages::{
     ModuleStatusEntry, SpallRay, XRayHitMsg,
 };
 
-use crate::armor_trace::{BoneWorldTransforms, trace_armor_layers, trace_obb};
+use crate::armor_trace::{BoneWorldTransforms, PlateHit, trace_armor_layers, trace_obb};
 use crate::blast_physics::compute_overpressure_kpa;
 use crate::xray::build_xray_hit;
 
@@ -725,9 +725,11 @@ pub fn resolve_fragment_vehicle_hit(
 /// Resolves a physical shrapnel fragment with explicit mass, speed, and RHA penetration against
 /// exposed exterior modules and vehicle armor plates.
 ///
-/// Ricochets with `0` damage (`ImpactKind::Ricochet`) whenever `params.rha_pen_mm < eff_armor_mm`,
-/// and penetrates thin plates (`params.rha_pen_mm >= eff_armor_mm`) to damage internal modules or
-/// unarmored cab crew.
+/// Steps through all intersected armor layers in ray order (`remaining_pen`), stopping at the
+/// first plate whose effective armor exceeds `remaining_pen`. Grazing/defeating only outer
+/// standoff skirts (`Era`/`Spaced`) before hitting an impenetrable main wall returns
+/// [`ImpactKind::Ricochet`] with `0` interior damage; penetrating a non-standoff hull/cab plate
+/// clips internal module traces strictly before any impenetrable inner plate.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_fragment_vehicle_hit_with_params(
     spec: &VehicleSpec,
@@ -754,7 +756,207 @@ pub fn resolve_fragment_vehicle_hit_with_params(
     let dir_f = dir_d.as_vec3();
     let origin_rel = (ray_origin - bones.chassis_pos()).as_vec3();
 
-    // Check exposed exterior tracks, wheeled tires, optics, stabilizer jacks, and rocket pods first.
+    let best_ext = find_exposed_fragment_module(spec, bones, origin_rel, dir_f, -0.02, max_dist);
+    let plate_hits = trace_armor_layers(spec, bones, ray_origin, dir_d);
+    let first_plate = plate_hits.first().filter(|h| h.t_enter <= max_dist);
+
+    let mut rng = rng_seed ^ 0x517C_C1B7_2722_0A95;
+    let mass_g = if params.mass_g.is_finite() {
+        params.mass_g.max(0.0)
+    } else {
+        8.0
+    };
+    let speed_scale = (params.speed_mps / 1000.0).clamp(0.2, 1.6);
+    let jitter = 0.85 + 0.30 * next_unit_f32(&mut rng);
+    let frag_dmg = (5.0 + 0.55 * mass_g) * speed_scale * jitter;
+
+    let t_ext = best_ext.map_or(f32::INFINITY, |(_, t, _)| t);
+    let t_plate = first_plate.map_or(f32::INFINITY, |h| h.t_enter);
+    if !t_ext.is_finite() && !t_plate.is_finite() {
+        return None;
+    }
+
+    if t_ext <= t_plate
+        && let Some((mod_idx, t_enter, normal_world)) = best_ext
+    {
+        let _ = apply_fragment_damage_to_module(damage, mod_idx, frag_dmg);
+        return Some(FragmentVehicleHit {
+            t_enter,
+            entry_world: ray_origin + dir_d * f64::from(t_enter),
+            normal_world,
+            kind: ImpactKind::NonPenetration,
+        });
+    }
+
+    let mut remaining_pen = if params.rha_pen_mm.is_finite() {
+        params.rha_pen_mm.max(0.0)
+    } else {
+        0.0
+    };
+    let mut entered_interior = false;
+    let mut primary_pen_hit: Option<&PlateHit> = None;
+    let mut last_trace_t: Option<f32> = None;
+    let mut last_entered_exit_t = 0.0_f32;
+    let mut prev_exit_t = 0.0_f32;
+    let mut stopped_on: Option<&PlateHit> = None;
+
+    for (layer_idx, hit) in plate_hits.iter().enumerate() {
+        if hit.t_enter > max_dist {
+            break;
+        }
+        let Some(plate) = spec.armor_plates.get(hit.plate_index) else {
+            continue;
+        };
+
+        if layer_idx > 0 {
+            if entered_interior {
+                let trace_start = last_trace_t.unwrap_or(prev_exit_t);
+                let trace_end = hit.t_enter.min(max_dist);
+                if trace_end > trace_start
+                    && apply_interior_fragment_damage(
+                        spec,
+                        damage,
+                        bones,
+                        ray_origin,
+                        dir_f,
+                        dir_d,
+                        trace_start,
+                        trace_end,
+                        frag_dmg,
+                    )
+                {
+                    let report = primary_pen_hit.unwrap_or(hit);
+                    return Some(FragmentVehicleHit {
+                        t_enter: report.t_enter,
+                        entry_world: report.entry_world,
+                        normal_world: report.normal_world,
+                        kind: ImpactKind::Penetration,
+                    });
+                }
+                last_trace_t = Some(trace_start.max(hit.t_enter));
+            } else if hit.t_enter > prev_exit_t
+                && let Some((mod_idx, t_enter, normal_world)) = find_exposed_fragment_module(
+                    spec,
+                    bones,
+                    origin_rel,
+                    dir_f,
+                    prev_exit_t - 0.02,
+                    hit.t_enter.min(max_dist),
+                )
+            {
+                let _ = apply_fragment_damage_to_module(damage, mod_idx, frag_dmg);
+                return Some(FragmentVehicleHit {
+                    t_enter,
+                    entry_world: ray_origin + dir_d * f64::from(t_enter),
+                    normal_world,
+                    kind: ImpactKind::NonPenetration,
+                });
+            }
+        }
+
+        let cos_theta = hit.incidence_deg.to_radians().cos().max(0.05);
+        let ke_mult = if plate.material == ArmorMaterial::Era && damage.era_charges(&plate.id) == 0
+        {
+            1.0
+        } else {
+            plate.ke_mult.max(0.1)
+        };
+        let eff_armor_mm = plate.thickness_mm.max(0.0) * ke_mult / cos_theta;
+
+        if remaining_pen < eff_armor_mm {
+            stopped_on = Some(hit);
+            break;
+        }
+
+        remaining_pen = (remaining_pen - eff_armor_mm).max(0.0);
+        let is_standoff = matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced);
+        let is_hollow_shell =
+            !is_standoff && plate.thickness_mm <= 40.0 && (hit.t_exit - hit.t_enter) > 0.35;
+        let after_plate_t = if is_hollow_shell {
+            hit.t_enter + 0.02
+        } else {
+            hit.t_exit
+        };
+        if !is_standoff {
+            if !entered_interior {
+                primary_pen_hit = Some(hit);
+            }
+            entered_interior = true;
+            last_entered_exit_t = last_entered_exit_t.max(hit.t_exit);
+            last_trace_t = Some(last_trace_t.map_or(after_plate_t, |p| p.max(after_plate_t)));
+        }
+        prev_exit_t = hit.t_exit;
+    }
+
+    if !entered_interior {
+        if let Some(stop) = stopped_on {
+            return Some(FragmentVehicleHit {
+                t_enter: stop.t_enter,
+                entry_world: stop.entry_world,
+                normal_world: stop.normal_world,
+                kind: ImpactKind::Ricochet,
+            });
+        }
+        let first = first_plate?;
+        if let Some((mod_idx, t_enter, normal_world)) = find_exposed_fragment_module(
+            spec,
+            bones,
+            origin_rel,
+            dir_f,
+            prev_exit_t - 0.02,
+            max_dist,
+        ) {
+            let _ = apply_fragment_damage_to_module(damage, mod_idx, frag_dmg);
+            return Some(FragmentVehicleHit {
+                t_enter,
+                entry_world: ray_origin + dir_d * f64::from(t_enter),
+                normal_world,
+                kind: ImpactKind::NonPenetration,
+            });
+        }
+        return Some(FragmentVehicleHit {
+            t_enter: first.t_enter,
+            entry_world: first.entry_world,
+            normal_world: first.normal_world,
+            kind: ImpactKind::NonPenetration,
+        });
+    }
+
+    if stopped_on.is_none() {
+        let trace_start = last_trace_t.unwrap_or(prev_exit_t);
+        let trace_end = (last_entered_exit_t.max(trace_start) + 0.8).min(max_dist);
+        if trace_end > trace_start {
+            let _ = apply_interior_fragment_damage(
+                spec,
+                damage,
+                bones,
+                ray_origin,
+                dir_f,
+                dir_d,
+                trace_start,
+                trace_end,
+                frag_dmg,
+            );
+        }
+    }
+
+    let report = primary_pen_hit.or(first_plate)?;
+    Some(FragmentVehicleHit {
+        t_enter: report.t_enter,
+        entry_world: report.entry_world,
+        normal_world: report.normal_world,
+        kind: ImpactKind::Penetration,
+    })
+}
+
+fn find_exposed_fragment_module(
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    origin_rel: Vec3,
+    dir_f: Vec3,
+    t_min: f32,
+    t_max: f32,
+) -> Option<(usize, f32, Vec3)> {
     let mut best_ext: Option<(usize, f32, Vec3)> = None;
     for (idx, module) in spec.modules.iter().enumerate() {
         if !(is_track_module(&module.id)
@@ -778,48 +980,39 @@ pub fn resolve_fragment_vehicle_hit_with_params(
             module.local_rotation_quat(),
             origin_rel,
             dir_f,
-            -0.02,
-        ) && obb.t_enter <= max_dist
+            t_min,
+        ) && obb.t_enter <= t_max
             && best_ext.is_none_or(|(_, bt, _)| obb.t_enter < bt)
         {
             best_ext = Some((idx, obb.t_enter, obb.normal_world));
         }
     }
+    best_ext
+}
 
-    let plate_hits = trace_armor_layers(spec, bones, ray_origin, dir_d);
-    let first_plate = plate_hits.first().filter(|h| h.t_enter <= max_dist);
-
-    let mut rng = rng_seed ^ 0x517C_C1B7_2722_0A95;
-    let mass_g = if params.mass_g.is_finite() {
-        params.mass_g.max(0.0)
-    } else {
-        8.0
-    };
-    let speed_scale = (params.speed_mps / 1000.0).clamp(0.2, 1.6);
-    let jitter = 0.85 + 0.30 * next_unit_f32(&mut rng);
-    let frag_dmg = (5.0 + 0.55 * mass_g) * speed_scale * jitter;
-
-    let t_ext = best_ext.map_or(f32::INFINITY, |(_, t, _)| t);
-    let t_plate = first_plate.map_or(f32::INFINITY, |h| h.t_enter);
-    if !t_ext.is_finite() && !t_plate.is_finite() {
-        return None;
-    }
-
-    if t_ext <= t_plate
-        && let Some((mod_idx, t_enter, normal_world)) = best_ext
+fn apply_fragment_damage_to_module(
+    damage: &mut VehicleDamageState,
+    mod_idx: usize,
+    frag_dmg: f32,
+) -> bool {
+    let mut cookoff_pod = false;
+    let mut hit_crew = false;
+    if let Some(m) = damage.modules.get_mut(mod_idx)
+        && !m.destroyed
+        && m.hp > 0.0
     {
-        let mut cookoff_pod = false;
-        if let Some(m) = damage.modules.get_mut(mod_idx)
-            && !m.destroyed
-            && m.hp > 0.0
-        {
-            m.hp = (m.hp - frag_dmg).max(0.0);
-            if m.hp <= 0.0 {
-                m.destroyed = true;
-                if m.kind == ModuleKind::RocketPod {
-                    cookoff_pod = true;
-                }
+        if m.kind.is_crew() {
+            hit_crew = true;
+        }
+        m.hp = (m.hp - frag_dmg).max(0.0);
+        if m.hp <= 0.0 {
+            m.destroyed = true;
+            if m.kind == ModuleKind::RocketPod {
+                cookoff_pod = true;
             }
+        }
+        if hit_crew {
+            update_crew_status(damage);
         }
         if cookoff_pod
             && damage
@@ -829,93 +1022,53 @@ pub fn resolve_fragment_vehicle_hit_with_params(
         {
             damage.apply_catastrophic_detonation();
         }
-        return Some(FragmentVehicleHit {
-            t_enter,
-            entry_world: ray_origin + dir_d * f64::from(t_enter),
-            normal_world,
-            kind: ImpactKind::NonPenetration,
-        });
+        return true;
     }
+    false
+}
 
-    let hit = first_plate?;
-    let plate = spec.armor_plates.get(hit.plate_index)?;
-    let cos_theta = hit.incidence_deg.to_radians().cos().max(0.05);
-    let ke_mult = if plate.material == ArmorMaterial::Era && damage.era_charges(&plate.id) == 0 {
-        1.0
-    } else {
-        plate.ke_mult.max(0.1)
-    };
-    let eff_armor_mm = plate.thickness_mm.max(0.0) * ke_mult / cos_theta;
-    let rha_pen = if params.rha_pen_mm.is_finite() {
-        params.rha_pen_mm.max(0.0)
-    } else {
-        0.0
-    };
-
-    if rha_pen < eff_armor_mm {
-        return Some(FragmentVehicleHit {
-            t_enter: hit.t_enter,
-            entry_world: hit.entry_world,
-            normal_world: hit.normal_world,
-            kind: ImpactKind::Ricochet,
-        });
+#[allow(clippy::too_many_arguments)]
+fn apply_interior_fragment_damage(
+    spec: &VehicleSpec,
+    damage: &mut VehicleDamageState,
+    bones: &BoneWorldTransforms,
+    ray_origin: DVec3,
+    dir_f: Vec3,
+    dir_d: DVec3,
+    trace_start: f32,
+    trace_end: f32,
+    frag_dmg: f32,
+) -> bool {
+    let span = (trace_end - trace_start).max(0.0);
+    if span <= 1e-4 {
+        return false;
     }
-
-    let sub_origin = ray_origin + dir_d * f64::from(hit.t_enter);
-    let trace_len = (hit.t_exit - hit.t_enter).max(0.0) + 0.8;
-    let mods = trace_modules_along_ray(spec, bones, sub_origin, dir_f, trace_len);
-    let mut cookoff_pod = false;
-    let mut hit_crew = false;
+    let sub_origin = ray_origin + dir_d * f64::from(trace_start);
+    let mods = trace_modules_along_ray(spec, bones, sub_origin, dir_f, span);
     for mh in mods {
-        if let Some(m) = damage.modules.get_mut(mh.module_index)
-            && !m.destroyed
-            && m.hp > 0.0
-            && (is_track_module(&m.id)
-                || m.kind.is_crew()
-                || matches!(
-                    m.kind,
-                    ModuleKind::Engine
-                        | ModuleKind::Transmission
-                        | ModuleKind::TurretDrive
-                        | ModuleKind::FuelTank
-                        | ModuleKind::FireControlComputer
-                        | ModuleKind::Optics
-                        | ModuleKind::WheelTire
-                        | ModuleKind::StabilizerJack
-                        | ModuleKind::RocketPod
-                ))
-        {
-            if m.kind.is_crew() {
-                hit_crew = true;
-            }
-            m.hp = (m.hp - frag_dmg).max(0.0);
-            if m.hp <= 0.0 {
-                m.destroyed = true;
-                if m.kind == ModuleKind::RocketPod {
-                    cookoff_pod = true;
-                }
-            }
-            break;
+        let eligible = damage.modules.get(mh.module_index).is_some_and(|m| {
+            !m.destroyed
+                && m.hp > 0.0
+                && (is_track_module(&m.id)
+                    || m.kind.is_crew()
+                    || matches!(
+                        m.kind,
+                        ModuleKind::Engine
+                            | ModuleKind::Transmission
+                            | ModuleKind::TurretDrive
+                            | ModuleKind::FuelTank
+                            | ModuleKind::FireControlComputer
+                            | ModuleKind::Optics
+                            | ModuleKind::WheelTire
+                            | ModuleKind::StabilizerJack
+                            | ModuleKind::RocketPod
+                    ))
+        });
+        if eligible && apply_fragment_damage_to_module(damage, mh.module_index, frag_dmg) {
+            return true;
         }
     }
-    if hit_crew {
-        update_crew_status(damage);
-    }
-    if cookoff_pod
-        && damage
-            .hull_ammo_count
-            .saturating_add(damage.bustle_ammo_count)
-            > 0
-    {
-        damage.apply_catastrophic_detonation();
-    }
-
-    Some(FragmentVehicleHit {
-        t_enter: hit.t_enter,
-        entry_world: hit.entry_world,
-        normal_world: hit.normal_world,
-        kind: ImpactKind::Penetration,
-    })
+    false
 }
 
 /// Resolves an external HE blast wave (`3–12 m` splash and direct/roof-contact overpressure)
@@ -1024,7 +1177,8 @@ pub fn resolve_vehicle_blast_splash_with_los(
         if dist <= blast_radius_m {
             closest_crew_plate_mm = closest_crew_plate_mm.min(base_ce);
         }
-        if plate_max_mm.is_finite()
+        if los_mult >= 0.5
+            && plate_max_mm.is_finite()
             && plate_max_mm > 0.0
             && reach_m.is_finite()
             && reach_m > 0.0
@@ -1032,7 +1186,17 @@ pub fn resolve_vehicle_blast_splash_with_los(
             && dist <= reach_m
             && closest_thin_plate.is_none_or(|(_, bd)| dist < bd)
         {
-            closest_thin_plate = Some((plate_idx, dist));
+            let clear_armor_los = if dist > 0.06 {
+                let dir = (closest_rel - blast_rel) / dist;
+                let clear =
+                    nearest_armor_hit_dist(spec, bones, blast_rel, dir, dist, Some(plate_idx));
+                clear + 0.06 >= dist
+            } else {
+                true
+            };
+            if clear_armor_los && compute_overpressure_kpa(tnt_eq_kg, dist, los_mult) >= 250.0 {
+                closest_thin_plate = Some((plate_idx, dist));
+            }
         }
     }
 
