@@ -1332,7 +1332,6 @@ fn enemy_gunfire_destroys_mounted_jammer_at_60_hp_and_clears_jamming() {
         blast_radius_m: 6.0,
         max_crater_depth: 1,
         exclude_player: None,
-        shielded_footprint: None,
     });
     let pkts_far_blast = server.ticks_all(1);
     let entry_far_blast = latest_ew_sync(&pkts_far_blast)
@@ -1356,7 +1355,6 @@ fn enemy_gunfire_destroys_mounted_jammer_at_60_hp_and_clears_jamming() {
         blast_radius_m: 5.5,
         max_crater_depth: 3,
         exclude_player: None,
-        shielded_footprint: None,
     });
     let pkts_blast = server.ticks_all(1);
     let sync_blast = latest_ew_sync(&pkts_blast).unwrap();

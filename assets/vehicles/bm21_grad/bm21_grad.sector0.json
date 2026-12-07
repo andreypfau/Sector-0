@@ -22,7 +22,7 @@
     "max_traverse_deg_per_sec": 14,
     "max_elevation_deg_per_sec": 8,
     "min_pitch_deg": 0.0,
-    "max_pitch_deg": 55.0,
+    "max_pitch_deg": 78.0,
     "min_yaw_deg": -102.0,
     "max_yaw_deg": 102.0,
     "engine_deck_min_pitch_deg": 0.0,
@@ -76,7 +76,7 @@
   "indirect_fire": {
     "supports_artillery_map": true,
     "supports_direct_fire": true,
-    "allow_high_angle": false,
+    "allow_high_angle": true,
     "mrsi_max_rounds": 0,
     "mrsi_burst_reload_s": 0.0,
     "mlrs_mode": "area_creeping_salvo",
@@ -610,7 +610,13 @@
         "burn_time_s": 1.6,
         "thrust_accel_mps2": 68.0,
         "plume_scale": 1.35
-      }
+      },
+      "propellant_charges": [
+        { "id": "ring_large", "label": "RING 1 (50-108m)", "muzzle_velocity_mps": 6.8, "recoil_scale": 0.45 },
+        { "id": "ring_med", "label": "RING 2 (95-265m)", "muzzle_velocity_mps": 9.6, "recoil_scale": 0.65 },
+        { "id": "ring_small", "label": "RING 3 (225-650m)", "muzzle_velocity_mps": 14.8, "recoil_scale": 0.85 },
+        { "id": "ring_none", "label": "FULL (1550m)", "muzzle_velocity_mps": 24.0, "recoil_scale": 1.0 }
+      ]
     }
   ],
   "smoke_launchers": [],

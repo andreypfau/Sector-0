@@ -1468,7 +1468,7 @@ public final class ArtilleryMapScreen extends Screen {
 		double v0 = resolveLaunchSpeed(shell, resolvedCharge);
 		double drag = shell != null && Float.isFinite(shell.dragCoeff()) && shell.dragCoeff() > 0.0f
 			? shell.dragCoeff() : 0.0;
-		RocketMotorDef motor = shell != null ? shell.rocketMotor() : null;
+		RocketMotorDef motor = scaledRocketMotor(shell, v0);
 		double motorRem = motor != null && Float.isFinite(motor.burnTimeS()) && motor.burnTimeS() > 0.0f
 			? motor.burnTimeS() : 0.0;
 		double motorAccel = motor != null && Float.isFinite(motor.thrustAccelMps2()) && motor.thrustAccelMps2() > 0.0f
@@ -1607,9 +1607,14 @@ public final class ArtilleryMapScreen extends Screen {
 		RocketMotorDef motor = shell.rocketMotor();
 		double maxTime = effectiveMaxTimeS(shell);
 
-		for (ChargeSpeed cand : collectChargeCandidates(shell, requestedChargeIndex)) {
+		List<ChargeSpeed> cands = collectChargeCandidates(shell, requestedChargeIndex);
+		if (motor != null && effectiveArc == ARC_LOW && requestedChargeIndex == CHARGE_AUTO && !cands.isEmpty()) {
+			cands = List.of(cands.getLast());
+		}
+		for (ChargeSpeed cand : cands) {
+			RocketMotorDef scaledMotor = scaledRocketMotor(shell, cand.v0());
 			double[] solvedPitch = solvePitchForCharge(
-				cand.v0(), drag, motor, minPitch, maxPitch, orig[1], targ[1], targetRange, effectiveArc, maxTime
+				cand.v0(), drag, scaledMotor, minPitch, maxPitch, orig[1], targ[1], targetRange, effectiveArc, maxTime
 			);
 			if (solvedPitch != null) {
 				return sampleBallisticArc3D(
@@ -2627,6 +2632,29 @@ public final class ArtilleryMapScreen extends Screen {
 			out.add(new ChargeSpeed(0, v0));
 		}
 		return out;
+	}
+
+	private static RocketMotorDef scaledRocketMotor(ShellDef shell, double v0) {
+		if (shell == null || shell.rocketMotor() == null) {
+			return null;
+		}
+		RocketMotorDef motor = shell.rocketMotor();
+		double baseV0 = (Float.isFinite(motor.exitVelocityMps()) && motor.exitVelocityMps() > 0.0f)
+			? motor.exitVelocityMps()
+			: ((Float.isFinite(shell.muzzleVelocityMps()) && shell.muzzleVelocityMps() > 0.0f)
+				? shell.muzzleVelocityMps()
+				: 0.0);
+		if (baseV0 <= 0.0) {
+			return motor;
+		}
+		double scale = (Double.isFinite(v0) && v0 > 0.0) ? Math.clamp(v0 / baseV0, 0.12, 2.0) : 1.0;
+		double sqrtScale = Math.sqrt(scale);
+		return new RocketMotorDef(
+			(float) (baseV0 * scale),
+			(float) (motor.burnTimeS() * sqrtScale),
+			(float) (motor.thrustAccelMps2() * sqrtScale),
+			motor.plumeScale()
+		);
 	}
 
 	private static double resolveLaunchSpeed(ShellDef shell, int resolvedCharge) {

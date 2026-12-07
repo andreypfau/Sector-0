@@ -45,30 +45,6 @@ pub struct SectorRestoreJournalRes(pub SectorRestoreJournal);
 #[derive(Resource, Default)]
 pub struct TickBrokenBlocks(pub HashSet<[i32; 3]>);
 
-/// Ground footprint directly underneath a struck vehicle hull OBB, shielded from excavation
-/// when an HE/HEAT shell detonates on that vehicle's armor (adjacent walls still shatter).
-#[derive(Clone, Copy, Debug)]
-pub struct ShieldedVehicleFootprint {
-    pub center_xz: [f64; 2],
-    pub right_xz: [f32; 2],
-    pub fwd_xz: [f32; 2],
-    pub half_xz: [f32; 2],
-    pub max_ground_y: i32,
-}
-
-impl ShieldedVehicleFootprint {
-    pub fn contains(&self, pos: [i32; 3]) -> bool {
-        if pos[1] > self.max_ground_y {
-            return false;
-        }
-        let dx = (f64::from(pos[0]) + 0.5 - self.center_xz[0]) as f32;
-        let dz = (f64::from(pos[2]) + 0.5 - self.center_xz[1]) as f32;
-        let proj_r = dx * self.right_xz[0] + dz * self.right_xz[1];
-        let proj_f = dx * self.fwd_xz[0] + dz * self.fwd_xz[1];
-        proj_r.abs() <= self.half_xz[0] + 0.55 && proj_f.abs() <= self.half_xz[1] + 0.55
-    }
-}
-
 #[derive(Message, Clone, Copy, Debug)]
 pub struct ExplosionRequest {
     pub center: glam::DVec3,
@@ -78,7 +54,6 @@ pub struct ExplosionRequest {
     pub blast_radius_m: f32,
     pub max_crater_depth: i32,
     pub exclude_player: Option<Entity>,
-    pub shielded_footprint: Option<ShieldedVehicleFootprint>,
 }
 
 #[derive(Clone, Default)]
@@ -365,7 +340,6 @@ pub struct McrsDestructWorldQuery<'a> {
     pub view: &'a DimensionView<'a>,
     pub blocks: &'a Blocks,
     pub tick_broken: &'a HashSet<[i32; 3]>,
-    pub shielded_footprint: Option<ShieldedVehicleFootprint>,
 }
 
 impl DestructWorldQuery for McrsDestructWorldQuery<'_> {
@@ -376,13 +350,7 @@ impl DestructWorldQuery for McrsDestructWorldQuery<'_> {
         let Ok(state_id) = self.view.block(BlockPos::new(pos[0], pos[1], pos[2])) else {
             return BlockStrengthClass::Air;
         };
-        let strength = classify_block_strength(self.blocks, state_id);
-        if strength != BlockStrengthClass::Air
-            && self.shielded_footprint.is_some_and(|fp| fp.contains(pos))
-        {
-            return BlockStrengthClass::Indestructible;
-        }
-        strength
+        classify_block_strength(self.blocks, state_id)
     }
 
     fn raw_state_id(&self, pos: [i32; 3]) -> u32 {
@@ -417,7 +385,6 @@ pub fn apply_vehicle_ram(
         view,
         blocks,
         tick_broken: &tick_broken.0,
-        shielded_footprint: None,
     };
     let result = resolve_ramming(&query, journal, mass_tons, speed_mps, swept_blocks);
     for pos in result.broken_blocks {
@@ -628,7 +595,6 @@ pub(crate) fn process_explosions(
             view: &view,
             blocks: &blocks,
             tick_broken: &tick_broken.0,
-            shielded_footprint: req.shielded_footprint,
         };
         let res = resolve_he_explosion_with_options(
             &query,
@@ -662,12 +628,6 @@ pub(crate) fn process_explosions(
             });
         }
         for rep in res.replaced_blocks {
-            if req
-                .shielded_footprint
-                .is_some_and(|fp| fp.contains(rep.pos))
-            {
-                continue;
-            }
             let bpos = BlockPos::new(rep.pos[0], rep.pos[1], rep.pos[2]);
             let Ok(orig_state) = view.block(bpos) else {
                 continue;

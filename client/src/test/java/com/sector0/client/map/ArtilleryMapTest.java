@@ -389,7 +389,7 @@ class ArtilleryMapTest {
 		assertEquals(3, pzhMrsi.mrsiRounds());
 		assertEquals(pzhMrsi, Sector0Codec.decodeClient(Sector0Codec.encodeClient(pzhMrsi)));
 
-		// 3. BM-21 Grad Area (clamps radius 25..90m and forces LOW arc since allowHighAngle == false).
+		// 3. BM-21 Grad Area (clamps radius 25..90m and preserves ARC_HIGH since Grad supports high-angle fire).
 		IndirectAimRequest gradArea = ArtilleryMapScreen.buildAimRequest(
 			12, grad,
 			ArtilleryMapScreen.MODE_MLRS_AREA,
@@ -398,7 +398,7 @@ class ArtilleryMapTest {
 			targetA, Optional.of(targetB), List.of()
 		);
 		assertEquals(ArtilleryMapScreen.MODE_MLRS_AREA, gradArea.mode());
-		assertEquals(ArtilleryMapScreen.ARC_LOW, gradArea.arc());
+		assertEquals(ArtilleryMapScreen.ARC_HIGH, gradArea.arc());
 		assertEquals(20, gradArea.salvoCount());
 		assertEquals(90.0f, gradArea.zoneRadiusM(), 1e-4f);
 		assertTrue(gradArea.targetB().isEmpty());
@@ -696,15 +696,14 @@ class ArtilleryMapTest {
 		assertFalse(ArtilleryMapScreen.shouldShowChargeControl(himars, gmlrs), "HIMARS rockets must hide charge buttons");
 		assertFalse(ArtilleryMapScreen.shouldShowSalvoControl(himars), "HIMARS must hide Grad salvo preset buttons");
 
-		// Confirm why ARC_HIGH was broken for 400m while ARC_LOW cleanly accepts it.
+		// Both ARC_HIGH and ARC_LOW now cleanly solve 400m on HIMARS (via loft energy stages).
 		double[] origin = {0.0, -58.0, 0.0};
 		double[] target400 = {0.0, -60.0, -400.0};
-		assertFalse(
-			ArtilleryMapScreen.solveLocalPreviewArc3D(
-				origin, target400, himars, gmlrs, ArtilleryMapScreen.ARC_HIGH, ArtilleryMapScreen.CHARGE_AUTO, 32
-			).solved(),
-			"HIMARS ARC_HIGH rejects 400m (<2359m min high-angle range)"
+		BallisticArc3D himarsHigh400 = ArtilleryMapScreen.solveLocalPreviewArc3D(
+			origin, target400, himars, gmlrs, ArtilleryMapScreen.ARC_HIGH, ArtilleryMapScreen.CHARGE_AUTO, 32
 		);
+		assertTrue(himarsHigh400.solved(), "HIMARS ARC_HIGH must solve 400m via loft stages");
+		assertTrue(himarsHigh400.solvedPitchRad() > Math.toRadians(45.0), "HIMARS ARC_HIGH must launch steep >45 deg");
 		assertTrue(
 			ArtilleryMapScreen.solveLocalPreviewArc3D(
 				origin, target400, himars, gmlrs, ArtilleryMapScreen.ARC_LOW, ArtilleryMapScreen.CHARGE_AUTO, 32
@@ -770,11 +769,23 @@ class ArtilleryMapTest {
 		assertTrue(ArtilleryMapScreen.shouldShowArcControl(pzh));
 		assertTrue(ArtilleryMapScreen.shouldShowChargeControl(pzh, pzhShell));
 
-		// BM-21 Grad: supports salvo presets; hides MRSI, high arc, charges.
+		// BM-21 Grad: supports salvo presets & low/high arc toggle; hides MRSI and manual charges.
 		assertFalse(ArtilleryMapScreen.shouldShowMrsiControl(grad));
 		assertTrue(ArtilleryMapScreen.shouldShowSalvoControl(grad));
-		assertFalse(ArtilleryMapScreen.shouldShowArcControl(grad));
+		assertTrue(ArtilleryMapScreen.shouldShowArcControl(grad), "Grad supports low/high arc toggle");
 		assertFalse(ArtilleryMapScreen.shouldShowChargeControl(grad, gradShell));
+		assertTrue(
+			ArtilleryMapScreen.solveLocalPreviewArc3D(
+				new double[] {0.0, -58.0, 0.0},
+				new double[] {0.0, -60.0, -350.0},
+				grad,
+				gradShell,
+				ArtilleryMapScreen.ARC_HIGH,
+				ArtilleryMapScreen.CHARGE_AUTO,
+				32
+			).solved(),
+			"Grad ARC_HIGH must solve 350m target cleanly"
+		);
 
 		// Verify Russian UI strings across statuses, actions, hints, and unit labels.
 		assertEquals("НЕТ ЦЕЛИ", ArtilleryMapScreen.formatStatusLabel(false, false, false, false, null, null));
@@ -1060,9 +1071,8 @@ class ArtilleryMapTest {
 		assertFalse(mstaBtns.contains("salvo"), "Msta-S bottom bar must hide salvo presets");
 
 		List<String> gradBtns = ArtilleryMapScreen.buildBottomBarControlIds(grad, ArtilleryMapScreen.activePrimaryShell(grad, null));
-		assertTrue(gradBtns.containsAll(List.of("view", "grad_mode", "salvo", "deploy", "fire", "clear")));
+		assertTrue(gradBtns.containsAll(List.of("view", "grad_mode", "arc", "salvo", "deploy", "fire", "clear")));
 		assertFalse(gradBtns.contains("mrsi"), "Grad bottom bar must hide MRSI");
-		assertFalse(gradBtns.contains("arc"), "Grad bottom bar must hide high arc");
 		assertFalse(gradBtns.contains("charge"), "Grad bottom bar must hide charges");
 
 		List<String> himarsBtns = ArtilleryMapScreen.buildBottomBarControlIds(himars, ArtilleryMapScreen.activePrimaryShell(himars, null));

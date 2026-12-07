@@ -103,6 +103,29 @@ pub fn aim_dir_from_yaw_pitch(world_yaw_rad: f32, pitch_rad: f32) -> DVec3 {
     DVec3::new(-yaw.sin() * cos_p, pitch.sin(), -yaw.cos() * cos_p)
 }
 
+/// Scales a rocket motor's exit speed and thrust proportionally to the selected propellant/loft stage `v0`.
+pub fn scaled_rocket_motor(shell: &ShellDef, v0: f32) -> Option<RocketMotorDef> {
+    let motor = shell.rocket_motor.as_ref()?;
+    let base_v0 = if motor.exit_velocity_mps.is_finite() && motor.exit_velocity_mps > 0.0 {
+        motor.exit_velocity_mps
+    } else if shell.muzzle_velocity_mps.is_finite() && shell.muzzle_velocity_mps > 0.0 {
+        shell.muzzle_velocity_mps
+    } else {
+        return Some(motor.clone());
+    };
+    let scale = if v0.is_finite() && v0 > 0.0 {
+        (v0 / base_v0).clamp(0.12, 2.0)
+    } else {
+        1.0
+    };
+    let sqrt_scale = scale.sqrt();
+    let mut scaled = motor.clone();
+    scaled.exit_velocity_mps = base_v0 * scale;
+    scaled.burn_time_s = motor.burn_time_s * sqrt_scale;
+    scaled.thrust_accel_mps2 = motor.thrust_accel_mps2 * sqrt_scale;
+    Some(scaled)
+}
+
 /// Replays the exact canonical `step_guided_projectile` semi-implicit drag + gravity + rocket
 /// boost loop in the vertical launch plane, interpolating the descending crossing of `target_y`.
 #[allow(clippy::too_many_arguments)]
@@ -211,6 +234,7 @@ pub fn compute_dispersion_ellipse(
     };
     let max_pitch = spec.turret.max_pitch_deg.to_radians().max(min_pitch);
     let max_time = effective_max_time_s(shell);
+    let motor = scaled_rocket_motor(shell, v0);
     let p_plus = (pitch_rad + DR_DTHETA_STEP_RAD).min(max_pitch);
     let p_minus = (pitch_rad - DR_DTHETA_STEP_RAD).max(min_pitch);
 
@@ -218,7 +242,7 @@ pub fn compute_dispersion_ellipse(
         v0,
         p_plus,
         shell.drag_coeff,
-        shell.rocket_motor.as_ref(),
+        motor.as_ref(),
         start_y,
         target_y,
         max_time,
@@ -229,7 +253,7 @@ pub fn compute_dispersion_ellipse(
         v0,
         p_minus,
         shell.drag_coeff,
-        shell.rocket_motor.as_ref(),
+        motor.as_ref(),
         start_y,
         target_y,
         max_time,
@@ -437,12 +461,22 @@ where
     F: FnMut(DVec3, DVec3) -> Option<DVec3>,
 {
     let mut best_fallback: Option<IndirectSolveResult> = None;
+    let ordered: Vec<(u8, f32)> = if shell.rocket_motor.is_some()
+        && arc == IndirectArc::Low
+        && input.charge_index.is_none()
+    {
+        // Low-arc MLRS rockets always fly on the full-boost stage (strictly ascending -> last).
+        candidates.last().copied().into_iter().collect()
+    } else {
+        candidates.to_vec()
+    };
 
-    for &(charge_idx, v0) in candidates {
+    for (charge_idx, v0) in ordered {
+        let motor = scaled_rocket_motor(shell, v0);
         let solved = solve_pitch_for_charge(
             v0,
             shell.drag_coeff,
-            shell.rocket_motor.as_ref(),
+            motor.as_ref(),
             min_pitch,
             max_pitch,
             start_y,
@@ -808,7 +842,7 @@ where
     }
     let dir = aim_dir_from_yaw_pitch(world_yaw_rad, pitch_rad);
     let mut proj = ProjectileState::new(origin, dir * f64::from(v0), shell.drag_coeff);
-    if let Some(motor) = shell.rocket_motor.as_ref() {
+    if let Some(motor) = scaled_rocket_motor(shell, v0) {
         proj = proj.with_rocket_motor(motor.burn_time_s, motor.thrust_accel_mps2);
     }
 

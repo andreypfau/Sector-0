@@ -102,7 +102,7 @@ fn spawn_ballistic_projectile(
     let dir = aim_dir_from_yaw_pitch(world_yaw_rad, pitch_rad);
     let v0 = launch_speed_for_charge(shell, charge_idx);
     let mut proj = ProjectileState::new(origin, dir * f64::from(v0), shell.drag_coeff);
-    if let Some(motor) = shell.rocket_motor.as_ref() {
+    if let Some(motor) = sector0_ballistics::indirect_solver::scaled_rocket_motor(shell, v0) {
         proj = proj.with_rocket_motor(motor.burn_time_s, motor.thrust_accel_mps2);
     }
     proj
@@ -408,8 +408,13 @@ fn solver_rejects_cab_hazard_yaw_limit_obstacle_undeployed_and_fcc_disabled() {
     assert_eq!(blocked.reject_reason, IndirectRejectReason::ObstacleBlocked);
     assert_eq!(blocked.obstacle_hit, Some(expected_wall_hit));
 
-    // Low-angle-only BM-21 Grad (allow_high_angle = false) also returns ObstacleBlocked on y <= 130 m.
-    let blocked_grad = solve_indirect_ballistics(&grad, rocket, &low_wall_input, wall_check(130.0));
+    // Low-angle-only MLRS variant (allow_high_angle = false) also returns ObstacleBlocked on y <= 130 m.
+    let mut grad_low_only = grad.clone();
+    if let Some(ind) = grad_low_only.indirect_fire.as_mut() {
+        ind.allow_high_angle = false;
+    }
+    let blocked_grad =
+        solve_indirect_ballistics(&grad_low_only, rocket, &low_wall_input, wall_check(130.0));
     assert!(!blocked_grad.feasible);
     assert_eq!(
         blocked_grad.reject_reason,
@@ -428,6 +433,106 @@ fn solver_rejects_cab_hazard_yaw_limit_obstacle_undeployed_and_fcc_disabled() {
     assert_eq!(
         solve_indirect_ballistics(&pzh, l15, &close_high, |_, _| None).reject_reason,
         IndirectRejectReason::TooClose
+    );
+}
+
+#[test]
+fn mlrs_high_arc_covers_all_combat_ranges_without_dead_zones_and_low_arc_prefers_full_boost() {
+    let himars = load_spec(M142_HIMARS_JSON);
+    let gmlrs = himars.find_shell("m31_227_gmlrs").expect("m31_227_gmlrs");
+    let grad = load_spec(BM21_GRAD_JSON);
+    let rocket = grad
+        .find_shell("9m22u_122_rocket")
+        .expect("9m22u_122_rocket");
+    let origin = DVec3::new(0.0, 64.0, 0.0);
+
+    // HIMARS High Arc must solve cleanly across short, medium, and long ranges with zero dead zones.
+    for step in 0..=48 {
+        let range_m = 100.0 + step as f64 * 40.0; // 100 m .. 2020 m
+        let target = DVec3::new(0.0, 64.0, -range_m);
+        let sol = solve_indirect_ballistics(
+            &himars,
+            gmlrs,
+            &base_input(origin, target, IndirectArc::High),
+            |_, _| None,
+        );
+        assert!(
+            sol.feasible && sol.target_pitch_rad > 45.0_f32.to_radians(),
+            "HIMARS High arc at {range_m} m must solve steep lofted arc, got {sol:?}"
+        );
+    }
+
+    // BM-21 Grad High Arc must solve cleanly across short, medium, and long ranges with zero dead zones.
+    for step in 0..=23 {
+        let range_m = 90.0 + step as f64 * 40.0; // 90 m .. 1010 m
+        let target = DVec3::new(0.0, 64.0, -range_m);
+        let sol = solve_indirect_ballistics(
+            &grad,
+            rocket,
+            &base_input(origin, target, IndirectArc::High),
+            |_, _| None,
+        );
+        assert!(
+            sol.feasible && sol.target_pitch_rad > 42.0_f32.to_radians(),
+            "Grad High arc at {range_m} m must solve steep lofted arc, got {sol:?}"
+        );
+    }
+
+    // 3D replay parity check on a mid-range lofted High-Arc shot for both HIMARS (320 m) and Grad (300 m).
+    for (label, spec, shell, range_m) in [
+        ("HIMARS High 320m", &himars, gmlrs, 320.0_f64),
+        ("Grad High 300m", &grad, rocket, 300.0_f64),
+    ] {
+        let target = DVec3::new(0.0, 64.0, -range_m);
+        let sol = solve_indirect_ballistics(
+            spec,
+            shell,
+            &base_input(origin, target, IndirectArc::High),
+            |_, _| None,
+        );
+        assert!(sol.feasible, "{label} should solve");
+        let proj = spawn_ballistic_projectile(
+            origin,
+            sol.target_world_yaw_rad,
+            sol.target_pitch_rad,
+            shell,
+            sol.resolved_charge,
+        );
+        let impact = replay_3d_to_plane(proj, target.y, shell.max_flight_time_s, |_| None)
+            .unwrap_or_else(|| panic!("{label}: 3D replay never reached ground"));
+        let miss = (impact.pos - target).length();
+        assert!(miss < 2.0, "{label}: 3D replay missed by {miss:.2} m");
+    }
+
+    // Low Arc on MLRS uses full-boost stage (last index = 3) at normal off-cab ranges.
+    let low_himars = solve_indirect_ballistics(
+        &himars,
+        gmlrs,
+        &base_input(origin, DVec3::new(424.26, 64.0, -424.26), IndirectArc::Low),
+        |_, _| None,
+    );
+    assert!(
+        low_himars.feasible,
+        "off-cab HIMARS Low arc should solve, got {low_himars:?}"
+    );
+    assert_eq!(
+        low_himars.resolved_charge, 3,
+        "HIMARS Low arc should use full boost (index 3)"
+    );
+
+    let low_grad = solve_indirect_ballistics(
+        &grad,
+        rocket,
+        &base_input(origin, DVec3::new(353.55, 64.0, -353.55), IndirectArc::Low),
+        |_, _| None,
+    );
+    assert!(
+        low_grad.feasible,
+        "off-cab Grad Low arc should solve, got {low_grad:?}"
+    );
+    assert_eq!(
+        low_grad.resolved_charge, 3,
+        "Grad Low arc should use full boost (index 3)"
     );
 }
 
@@ -623,7 +728,7 @@ fn guided_m31_gmlrs_completes_boost_dives_steeply_and_hits_within_cep() {
             1.2_f32.to_radians(), // +1.2 deg initial cross-track launch error
             launch_pitch_deg.to_radians(),
             gmlrs,
-            0,
+            gmlrs.propellant_charges.len().saturating_sub(1) as u8,
         )
         .with_guidance(ActiveGuidance {
             mode: gdef.mode,
@@ -677,7 +782,7 @@ fn guided_m31_gmlrs_completes_boost_dives_steeply_and_hits_within_cep() {
         sol_800.target_world_yaw_rad,
         sol_800.target_pitch_rad,
         gmlrs,
-        0,
+        sol_800.resolved_charge,
     )
     .with_guidance(ActiveGuidance {
         mode: gdef.mode,

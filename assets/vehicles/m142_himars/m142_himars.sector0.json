@@ -578,6 +578,12 @@
         "thrust_accel_mps2": 72.0,
         "plume_scale": 1.8
       },
+      "propellant_charges": [
+        { "id": "loft_short", "label": "LOFT 1 (55-160m)", "muzzle_velocity_mps": 6.2, "recoil_scale": 0.45 },
+        { "id": "loft_med", "label": "LOFT 2 (135-380m)", "muzzle_velocity_mps": 9.2, "recoil_scale": 0.65 },
+        { "id": "loft_long", "label": "LOFT 3 (270-855m)", "muzzle_velocity_mps": 14.0, "recoil_scale": 0.85 },
+        { "id": "loft_full", "label": "FULL (2700m)", "muzzle_velocity_mps": 28.0, "recoil_scale": 1.0 }
+      ],
       "guidance": {
         "mode": "gps_terminal_pn",
         "nav_constant": 3.8,

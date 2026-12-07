@@ -1238,7 +1238,7 @@ public final class Sector0HudRenderer {
 			return 1680.0f;
 		}
 		List<PropellantChargeDef> charges = shell.propellantCharges();
-		if (charges != null && !charges.isEmpty()) {
+		if (charges != null && !charges.isEmpty() && shell.rocketMotor() == null) {
 			int idx = manualChargeIndex != VehicleInputController.CHARGE_AUTO
 				? manualChargeIndex
 				: (curr != null ? curr.activeChargeIndex() : charges.size() - 1);

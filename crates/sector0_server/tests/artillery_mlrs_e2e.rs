@@ -2548,6 +2548,7 @@ fn himars_map_order_execute_fires_150m_500m_low_and_900m_high_without_stall() {
             [origin.x + 353.55, ground_y, origin.z - 353.55],
             0_u8,
         ),
+        ("350m high", [origin.x, ground_y, origin.z - 350.0], 1_u8),
         ("900m high", [origin.x, ground_y, origin.z - 900.0], 1_u8),
     ];
 
@@ -2583,9 +2584,14 @@ fn himars_map_order_execute_fires_150m_500m_low_and_900m_high_without_stall() {
             "{label}: expected feasible HIMARS solution, got {sol:?}"
         );
         if arc == 1 {
+            let min_deg = if label.contains("900m") {
+                60.0_f32
+            } else {
+                45.0_f32
+            };
             assert!(
-                sol.target_pitch_rad > 60.0_f32.to_radians(),
-                "{label}: high arc must elevate above old 60 deg cap, got {:.2} deg",
+                sol.target_pitch_rad > min_deg.to_radians(),
+                "{label}: high arc must elevate above {min_deg} deg, got {:.2} deg",
                 sol.target_pitch_rad.to_degrees()
             );
         }
@@ -3630,7 +3636,7 @@ fn advisory_obstacle_allows_execute_and_crater_rim_clears() {
             .default_state("minecraft:stone")
             .expect("stone");
         for dx in -4..=4 {
-            for dy in 0..=28 {
+            for dy in 0..=80 {
                 world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
                     dimension: dim,
                     pos: BlockPos::new(dx, GROUND_SURFACE_Y + dy, -12),

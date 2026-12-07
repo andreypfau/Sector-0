@@ -5966,15 +5966,23 @@ pub fn step_vehicles(
             let mut fire_dir = dir_d;
             let mut charge_recoil_scale = 1.0_f32;
             if w.role.is_primary() && !spawn_shell.propellant_charges.is_empty() {
-                let charge_idx = indirect_shot
-                    .as_ref()
-                    .map_or(v.active_charge_index, |(s, _)| s.charge_index);
+                let charge_idx = if let Some((ref s, _)) = indirect_shot {
+                    s.charge_index
+                } else if spawn_shell.rocket_motor.is_some() {
+                    // Direct manual MLRS fire always uses the full-boost rocket stage (last).
+                    spawn_shell.propellant_charges.len().saturating_sub(1) as u8
+                } else {
+                    v.active_charge_index
+                };
                 if let Some(charge) = spawn_shell
                     .propellant_charges
                     .get(usize::from(charge_idx))
                     .or_else(|| spawn_shell.propellant_charges.last())
                 {
-                    spawn_shell.muzzle_velocity_mps = charge.muzzle_velocity_mps;
+                    let charge_v0 = charge.muzzle_velocity_mps;
+                    spawn_shell.muzzle_velocity_mps = charge_v0;
+                    spawn_shell.rocket_motor =
+                        sector0_ballistics::indirect_solver::scaled_rocket_motor(shell, charge_v0);
                     charge_recoil_scale = charge.recoil_scale.clamp(0.1, 2.0);
                     v.active_charge_index = charge_idx
                         .min(spawn_shell.propellant_charges.len().saturating_sub(1) as u8);
@@ -5990,13 +5998,8 @@ pub fn step_vehicles(
                 } else {
                     v.chassis.yaw_rad + shot.target_hull_yaw_rad
                 };
-                let (launch_yaw, launch_pitch) = refine_indirect_muzzle_angles(
-                    spec,
-                    &spawn_shell,
-                    spawn_origin,
-                    shot,
-                    base_world_yaw,
-                );
+                let (launch_yaw, launch_pitch) =
+                    refine_indirect_muzzle_angles(spec, shell, spawn_origin, shot, base_world_yaw);
                 fire_dir = aim_dir_from_yaw_pitch(launch_yaw, launch_pitch);
             }
 

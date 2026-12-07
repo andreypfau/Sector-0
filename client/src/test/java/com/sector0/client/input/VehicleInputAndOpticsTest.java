@@ -1397,7 +1397,7 @@ class VehicleInputAndOpticsTest {
 		ManualQuadrantInput gradQuad = sent.stream().filter(ManualQuadrantInput.class::isInstance)
 			.map(ManualQuadrantInput.class::cast).findFirst().orElseThrow();
 		assertEquals(6, gradQuad.salvoCount(), "first Y press on Grad cycles salvo preset 1 -> 6");
-		assertEquals(VehicleInputController.ARC_LOW, gradQuad.arc(), "Grad allowHighAngle=false must stay ARC_LOW");
+		assertEquals(VehicleInputController.ARC_HIGH, gradQuad.arc(), "Grad allowHighAngle=true must toggle to ARC_HIGH");
 
 		// When server reports EXT_FLAG_DEPLOYED, pressing N sends deploy=false (stow).
 		VehicleState gradDeployed = new VehicleState(

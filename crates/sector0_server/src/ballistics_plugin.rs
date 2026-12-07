@@ -41,8 +41,8 @@ use sector0_vehicle_physics::spawn_detached_turret;
 
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{
-    ExplosionRequest, SectorRestoreJournalRes, ShieldedVehicleFootprint, TickBrokenBlocks,
-    VoxelRayHit, classify_block_strength, is_full_cube_decal_host, raycast_voxels,
+    ExplosionRequest, SectorRestoreJournalRes, TickBrokenBlocks, VoxelRayHit,
+    classify_block_strength, is_full_cube_decal_host, raycast_voxels,
 };
 use crate::ew_jammer_plugin::{EwJammerObb, EwJammerRegistry, ray_hit_jammer_obb};
 use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
@@ -56,7 +56,7 @@ use crate::npc_plugin::{
 use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::vehicle_plugin::{
     NextIds, SmokeCloudEntry, SmokeClouds, Vehicle, VehicleCatalog, VehicleOccupant,
-    compute_vehicle_bones, vehicle_hull_half_extents_m,
+    compute_vehicle_bones,
 };
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -1096,7 +1096,6 @@ fn emit_shell_explosion(
     blast_radius_m: f32,
     max_crater_depth: i32,
     exclude_player: Option<Entity>,
-    shielded_footprint: Option<ShieldedVehicleFootprint>,
 ) {
     explosions.write(ExplosionRequest {
         center,
@@ -1106,7 +1105,6 @@ fn emit_shell_explosion(
         blast_radius_m,
         max_crater_depth,
         exclude_player,
-        shielded_footprint,
     });
     if let Some(atlas) = map_atlas {
         mark_atlas_crater_dirty(atlas, center, blast_power);
@@ -2109,14 +2107,6 @@ pub fn step_projectiles(
                                     );
                                     target.destroyed_deco_mask |= blast_deco;
                                 }
-                                let rot = target.chassis.rotation();
-                                let right_w = rot * glam::Vec3::X;
-                                let fwd_w = rot * glam::Vec3::NEG_Z;
-                                let right_xz = glam::Vec2::new(right_w.x, right_w.z)
-                                    .normalize_or(glam::Vec2::X);
-                                let fwd_xz = glam::Vec2::new(fwd_w.x, fwd_w.z)
-                                    .normalize_or(glam::Vec2::NEG_Y);
-                                let half = vehicle_hull_half_extents_m(spec);
                                 emit_shell_explosion(
                                     &mut explosions,
                                     aux.map_atlas.as_deref_mut(),
@@ -2131,13 +2121,6 @@ pub fn step_projectiles(
                                     proj.shell.blast_radius_m,
                                     max_crater_depth,
                                     None,
-                                    Some(ShieldedVehicleFootprint {
-                                        center_xz: [target.chassis.pos.x, target.chassis.pos.z],
-                                        right_xz: [right_xz.x, right_xz.y],
-                                        fwd_xz: [fwd_xz.x, fwd_xz.y],
-                                        half_xz: [half.x, half.z],
-                                        max_ground_y: (target.chassis.pos.y - 0.15).floor() as i32,
-                                    }),
                                 );
                             }
                             spawn_shrapnel_fragments(
@@ -2224,7 +2207,6 @@ pub fn step_projectiles(
                         proj.shell.blast_radius_m,
                         max_crater_depth,
                         None,
-                        None,
                     );
                 }
                 let npc_tnt =
@@ -2304,7 +2286,6 @@ pub fn step_projectiles(
                         proj.shell.blast_radius_m,
                         max_crater_depth,
                         Some(p_entity),
-                        None,
                     );
                 }
                 let player_tnt =
@@ -2353,7 +2334,6 @@ pub fn step_projectiles(
                     blast_power,
                     proj.shell.blast_radius_m,
                     max_crater_depth,
-                    None,
                     None,
                 );
                 ImpactKind::TerrainBlast

@@ -5400,7 +5400,7 @@ fn rcws_elevates_above_roof_doghouse_and_inhibits_self_fire() {
 }
 
 #[test]
-fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
+fn e2e_deco_breakage_barrel_vs_tank_crater_under_tank_no_dead_xray_and_ramming() {
     let mut server = TestServer::start();
     let (_shooter_anchor, shooter_session) = server.join_player_facing(
         DRIVER_UUID,
@@ -5430,8 +5430,8 @@ fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
     };
     server.ticks_all(3);
 
-    // 1) Fire M908 HE straight into Tank B's rear bustle rack -> must break ONLY local deco bits,
-    //    NOT excavate ground blocks directly underneath Tank B!
+    // 1) Fire M908 HE straight into Tank B's rear bustle rack -> breaks local deco bits AND
+    //    naturally excavates ground blocks directly underneath Tank B (no artificial footprint shield).
     let m908_he = {
         let world = server.dim_world();
         world
@@ -5469,18 +5469,14 @@ fn e2e_deco_breakage_barrel_vs_tank_shielded_ground_no_dead_xray_and_ramming() {
         "HE hit on rear bustle rack must break only struck/nearby deco elements, mask=0x{deco_mask:X} (bits={})",
         deco_mask.count_ones()
     );
-    let grass_id = server
-        .blocks_resource()
-        .default_state("minecraft:grass_block")
-        .unwrap();
     assert_eq!(
         server.block_at(
             pos_b.x.floor() as i32,
             GROUND_SURFACE_Y - 1,
             pos_b.z.floor() as i32
         ),
-        grass_id,
-        "HE impact on target tank must NOT destroy ground blocks directly underneath the struck tank"
+        BlockStateId::AIR,
+        "HE impact on target tank must naturally excavate ground blocks directly underneath the struck tank"
     );
 
     // 2) Mark Tank B knocked out and shoot it again -> must emit ZERO XRayHit packets!
