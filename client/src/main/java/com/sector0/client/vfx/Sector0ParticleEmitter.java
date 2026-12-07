@@ -1,5 +1,7 @@
 package com.sector0.client.vfx;
 
+import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.input.VehicleCollisionHelper.WorldObb;
 import com.sector0.client.model.VehicleAssetRegistry;
@@ -40,13 +42,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
 
@@ -175,8 +181,13 @@ public final class Sector0ParticleEmitter {
 		for (ProjectileSpawn shot : worldState.drainPendingShotEvents()) {
 			handleShot(level, shot, nowMs, solidQuery);
 		}
+		Minecraft mc = Minecraft.getInstance();
+		Vec3 camPos = (mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null
+			&& mc.gameRenderer.mainCamera().isInitialized())
+			? mc.gameRenderer.mainCamera().position()
+			: null;
 		for (ProjectileImpact impact : worldState.drainPendingImpactEvents()) {
-			handleImpact(level, impact, solidQuery);
+			handleImpact(level, impact, solidQuery, camPos);
 		}
 		for (VehicleCue cue : worldState.drainPendingCueEvents()) {
 			handleVehicleCue(cue);
@@ -609,237 +620,797 @@ public final class Sector0ParticleEmitter {
 		}
 	}
 
-	private void handleImpact(ClientLevel level, ProjectileImpact impact, LevelSolidBlockQuery solidQuery) {
-		muzzleBlastPool.onProjectileImpact(impact, solidQuery);
+	public static float computeBlastVisualScale(float tntEqKg) {
+		if (!Float.isFinite(tntEqKg) || tntEqKg <= 0.0f) {
+			return 0.55f;
+		}
+		return Math.clamp((float) Math.cbrt(tntEqKg / 2.5), 0.55f, 2.45f);
+	}
+
+	static void emitImpactVfxForTest(
+		MuzzleBlastPool pool,
+		ProjectileImpact impact,
+		boolean sparkableTerrain,
+		double camDistM,
+		DetachedTurretSim.SolidBlockQuery solidQuery
+	) {
+		int[] rng = new int[] { impact.projectileId() * 31 + 17 };
+		emitImpactVfx(pool, impact, sparkableTerrain ? PROF_STONE : PROF_DIRT, camDistM, solidQuery, rng);
+	}
+
+	private void handleImpact(ClientLevel level, ProjectileImpact impact, LevelSolidBlockQuery solidQuery, Vec3 camPos) {
 		double[] pos = impact.pos();
 		float[] n = impact.normal();
-		switch (impact.kind()) {
-			case TERRAIN_BLAST -> {
-				BlockPos hitPos = BlockPos.containing(pos[0] - n[0] * 0.3, pos[1] - n[1] * 0.3, pos[2] - n[2] * 0.3);
-				BlockState hitState = level.getBlockState(hitPos);
-				TerrainProfile prof = hitState.isAir() ? PROF_DIRT : classifyTerrain(hitState);
-				double floorY = Math.floor(pos[1]);
+		BlockPos hitPos = BlockPos.containing(pos[0] - n[0] * 0.3, pos[1] - n[1] * 0.3, pos[2] - n[2] * 0.3);
+		BlockState hitState = level.getBlockState(hitPos);
+		TerrainProfile prof = hitState.isAir() ? PROF_DIRT : classifyTerrain(hitState);
+		double camDistM = 0.0;
+		if (camPos != null) {
+			double dx = pos[0] - camPos.x;
+			double dy = pos[1] - camPos.y;
+			double dz = pos[2] - camPos.z;
+			camDistM = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		}
+		int[] rng = new int[] { ++rngCounter };
+		emitImpactVfx(muzzleBlastPool, impact, prof, camDistM, solidQuery, rng);
+		rngCounter = rng[0];
 
-				// Blazing fireball core (additive).
-				for (int i = 0; i < 6; i++) {
-					muzzleBlastPool.spawnBillboard(
-						pos[0] + (nextUnit() - 0.5f) * 0.5,
-						pos[1] + 0.25 + nextUnit() * 0.4,
-						pos[2] + (nextUnit() - 0.5f) * 0.5,
-						(nextUnit() - 0.5f) * 3.2f, 2.2f + nextUnit() * 3.0f, (nextUnit() - 0.5f) * 3.2f,
-						2.8f, 1.2f,
-						0.55f, 1.85f + nextUnit() * 0.5f,
-						(nextUnit() - 0.5f) * 2.4f,
-						0xFFF2AA, 0xE63E0C,
-						0.88f, true, true,
-						0.36f + nextUnit() * 0.18f
-					);
-				}
-				// Rising dark earth + explosive smoke column.
-				for (int i = 0; i < 12; i++) {
-					double theta = (2.0 * Math.PI * i) / 12.0;
-					float rSpd = 1.8f + nextUnit() * 2.8f;
-					int smokeCol = (i % 3 == 0) ? 0x2A2725 : prof.dustRgb();
-					muzzleBlastPool.spawnBillboard(
-						pos[0] + Math.cos(theta) * 0.35,
-						pos[1] + 0.20,
-						pos[2] + Math.sin(theta) * 0.35,
-						(float) Math.cos(theta) * rSpd, 2.8f + nextUnit() * 3.8f, (float) Math.sin(theta) * rSpd,
-						1.45f, 0.55f,
-						0.50f, 2.55f + nextUnit() * 0.9f,
-						(nextUnit() - 0.5f) * 1.4f,
-						smokeCol, 0x545250,
-						0.74f, false, true,
-						1.9f + nextUnit() * 1.2f
-					);
-				}
-				// 18 tumbling 3D dirt/stone debris chunks.
-				for (int i = 0; i < 18; i++) {
-					double theta = (2.0 * Math.PI * i) / 18.0 + nextUnit() * 0.25;
-					float spd = 3.2f + nextUnit() * 5.4f;
-					int clodCol = (i & 1) == 0 ? prof.clodRgb() : prof.clodAltRgb();
-					muzzleBlastPool.spawnDirtClod(
-						pos[0], pos[1] + 0.15, pos[2],
-						(float) (n[0] * 2.2 + Math.cos(theta) * spd),
-						3.8f + nextUnit() * 5.0f,
-						(float) (n[2] * 2.2 + Math.sin(theta) * spd),
-						floorY,
-						0.055f + nextUnit() * 0.065f,
-						clodCol,
-						0.95f + nextUnit() * 0.65f
-					);
-				}
-			}
-			case TURRET_TOSS -> {
-				double floorY = Math.floor(pos[1]);
-				// Towering catastrophic ammo-cookoff fireball column shooting up out of the turret ring.
-				for (int i = 0; i < 16; i++) {
-					double theta = (2.0 * Math.PI * i) / 16.0 + nextUnit() * 0.3;
-					float rSpd = 0.8f + nextUnit() * 3.4f;
-					muzzleBlastPool.spawnBillboard(
-						pos[0] + Math.cos(theta) * 0.45,
-						pos[1] + 0.15 + nextUnit() * 0.7,
-						pos[2] + Math.sin(theta) * 0.45,
-						(float) Math.cos(theta) * rSpd,
-						4.5f + nextUnit() * 6.8f,
-						(float) Math.sin(theta) * rSpd,
-						1.8f, 1.6f,
-						0.65f + nextUnit() * 0.25f,
-						2.45f + nextUnit() * 1.10f,
-						(nextUnit() - 0.5f) * 3.2f,
-						(i % 3 == 0) ? 0xFFFFE0 : 0xFFCC38,
-						0xDC2608,
-						0.94f, true, true,
-						0.58f + nextUnit() * 0.34f
-					);
-				}
-				// Dense black oil-fire mushroom plume billowing high above the hull.
-				for (int i = 0; i < 14; i++) {
-					double theta = (2.0 * Math.PI * i) / 14.0;
-					float rSpd = 1.6f + nextUnit() * 3.2f;
-					muzzleBlastPool.spawnBillboard(
-						pos[0] + Math.cos(theta) * 0.5,
-						pos[1] + 0.45,
-						pos[2] + Math.sin(theta) * 0.5,
-						(float) Math.cos(theta) * rSpd,
-						3.4f + nextUnit() * 4.4f,
-						(float) Math.sin(theta) * rSpd,
-						0.95f, 0.85f,
-						0.75f,
-						3.40f + nextUnit() * 1.25f,
-						(nextUnit() - 0.5f) * 1.4f,
-						0x181615, 0x3C3A38,
-						0.84f, false, true,
-						3.2f + nextUnit() * 1.5f
-					);
-				}
-				// Tumbling charred armor steel plates & glowing hot hull debris.
-				for (int i = 0; i < 24; i++) {
-					double theta = (2.0 * Math.PI * i) / 24.0 + nextUnit() * 0.2;
-					float spd = 4.0f + nextUnit() * 7.5f;
-					int debrisCol = (i % 4 == 0) ? 0xFF7B1C : ((i & 1) == 0 ? 0x262422 : 0x4A4640);
-					muzzleBlastPool.spawnDirtClod(
-						pos[0], pos[1] + 0.45, pos[2],
-						(float) Math.cos(theta) * spd,
-						5.5f + nextUnit() * 7.2f,
-						(float) Math.sin(theta) * spd,
-						floorY,
-						0.07f + nextUnit() * 0.08f,
-						debrisCol,
-						1.25f + nextUnit() * 0.85f
-					);
-				}
-			}
-			case BLOWOUT -> {
-				// Focused vertical propellant flame geyser venting safely through roof blowout panels.
-				for (int i = 0; i < 10; i++) {
-					muzzleBlastPool.spawnBillboard(
-						pos[0] + (nextUnit() - 0.5f) * 0.5,
-						pos[1] + 0.25 + nextUnit() * 0.6,
-						pos[2] + (nextUnit() - 0.5f) * 0.5,
-						(nextUnit() - 0.5f) * 1.4f,
-						6.5f + nextUnit() * 5.2f,
-						(nextUnit() - 0.5f) * 1.4f,
-						1.4f, 2.2f,
-						0.42f, 1.45f + nextUnit() * 0.35f,
-						(nextUnit() - 0.5f) * 3.0f,
-						0xFFF8C0, 0xF05212,
-						0.92f, true, true,
-						0.44f + nextUnit() * 0.20f
-					);
-				}
-				for (int i = 0; i < 8; i++) {
-					muzzleBlastPool.spawnBillboard(
-						pos[0] + (nextUnit() - 0.5f) * 0.45,
-						pos[1] + 0.6,
-						pos[2] + (nextUnit() - 0.5f) * 0.45,
-						(nextUnit() - 0.5f) * 1.2f,
-						4.8f + nextUnit() * 3.0f,
-						(nextUnit() - 0.5f) * 1.2f,
-						0.95f, 1.1f,
-						0.50f, 2.40f + nextUnit() * 0.6f,
-						(nextUnit() - 0.5f) * 1.5f,
-						0xDCD8CE, 0x62605C,
-						0.76f, false, true,
-						2.2f + nextUnit() * 0.9f
-					);
-				}
-			}
-			case PENETRATION -> {
-				for (int i = 0; i < 4; i++) {
-					muzzleBlastPool.spawnBillboard(
-						pos[0], pos[1], pos[2],
-						n[0] * (2.0f + nextUnit() * 2.0f) + (nextUnit() - 0.5f) * 1.6f,
-						1.2f + nextUnit() * 2.0f,
-						n[2] * (2.0f + nextUnit() * 2.0f) + (nextUnit() - 0.5f) * 1.6f,
-						2.6f, 0.8f,
-						0.28f, 0.95f,
-						(nextUnit() - 0.5f) * 2.5f,
-						0xFFE890, 0xEA4A10,
-						0.85f, true, true,
-						0.28f + nextUnit() * 0.12f
-					);
-				}
-				for (int i = 0; i < 5; i++) {
-					muzzleBlastPool.spawnBillboard(
-						pos[0], pos[1], pos[2],
-						n[0] * 1.4f + (nextUnit() - 0.5f) * 1.4f,
-						1.4f + nextUnit() * 1.6f,
-						n[2] * 1.4f + (nextUnit() - 0.5f) * 1.4f,
-						1.4f, 0.65f,
-						0.32f, 1.55f,
-						(nextUnit() - 0.5f) * 1.3f,
-						0x2C2A28, 0x5A5856,
-						0.68f, false, true,
-						1.6f + nextUnit() * 0.8f
-					);
-				}
-			}
-			case RICOCHET -> {
-				// Unmistakable white-gold glancing flash + bright metallic grazing puff.
-				for (int i = 0; i < 3; i++) {
-					muzzleBlastPool.spawnBillboard(
-						pos[0], pos[1], pos[2],
-						n[0] * (2.8f + nextUnit() * 2.4f) + (nextUnit() - 0.5f) * 1.6f,
-						n[1] * 2.4f + 0.9f + nextUnit() * 1.2f,
-						n[2] * (2.8f + nextUnit() * 2.4f) + (nextUnit() - 0.5f) * 1.6f,
-						2.8f, 0.5f,
-						0.24f, 0.88f,
-						(nextUnit() - 0.5f) * 2.6f,
-						0xFFFFD8, 0xFF9624,
-						0.92f, true, true,
-						0.24f + nextUnit() * 0.10f
-					);
-				}
-			}
-			case NON_PENETRATION -> {
-				// Crisp pixelated bullet/non-pen starburst impact flash + dust puff.
-				muzzleBlastPool.spawnBillboard(
-					pos[0], pos[1], pos[2],
-					n[0] * 1.6f, n[1] * 1.6f + 0.3f, n[2] * 1.6f,
-					3.4f, 0.2f,
-					0.22f, 0.62f,
-					(nextUnit() - 0.5f) * 2.4f,
-					0xFFF2B8, 0xE66A1A,
-					0.86f, true, true,
-					SpriteKind.FLASH,
-					0.14f
-				);
-				muzzleBlastPool.spawnBillboard(
-					pos[0] + n[0] * 0.08, pos[1] + n[1] * 0.08, pos[2] + n[2] * 0.08,
-					n[0] * 1.4f + (nextUnit() - 0.5f) * 0.9f,
-					n[1] * 1.2f + 0.45f,
-					n[2] * 1.4f + (nextUnit() - 0.5f) * 0.9f,
-					1.9f, 0.22f,
-					0.18f, 0.72f,
-					(nextUnit() - 0.5f) * 1.6f,
-					0x9A968E, 0x6E6C68,
-					0.56f, false, false,
-					SpriteKind.SMOKE,
-					0.75f
-				);
+		// Localized optical flash glare for significant detonations (LOS-gated, enclosed 3P immune).
+		float effTnt = impact.kind() == com.sector0.client.protocol.Sector0Messages.ImpactKind.TURRET_TOSS
+			? Math.max(impact.tntEqKg(), 12.0f)
+			: impact.tntEqKg();
+		if (effTnt >= 1.0f && impact.kind() != com.sector0.client.protocol.Sector0Messages.ImpactKind.RICOCHET) {
+			triggerImpactVisualGlare(level, pos[0], pos[1], pos[2], effTnt);
+		}
+	}
+
+	private void triggerImpactVisualGlare(ClientLevel level, double bx, double by, double bz, float tntEqKg) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || mc.gameRenderer == null || mc.gameRenderer.mainCamera() == null
+			|| !mc.gameRenderer.mainCamera().isInitialized()) {
+			return;
+		}
+		Camera cam = mc.gameRenderer.mainCamera();
+		float scale = computeBlastVisualScale(tntEqKg);
+		double flashY = by + 0.65 * scale;
+		Vec3 eye = cam.position();
+		double dx = bx - eye.x;
+		double dy = flashY - eye.y;
+		double dz = bz - eye.z;
+		double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		double maxRange = 55.0 * scale;
+		if (!Double.isFinite(dist) || dist > maxRange) {
+			return;
+		}
+		boolean closeWash = dist < 8.5 * scale;
+		if (!closeWash && dist > 1e-3) {
+			var fwd = cam.forwardVector();
+			double dot = (dx * fwd.x() + dy * fwd.y() + dz * fwd.z()) / dist;
+			if (dot <= -0.15) {
+				return;
 			}
 		}
+		if (dist > 1.8 && mc.player != null) {
+			BlockHitResult hit = level.clip(new ClipContext(
+				eye, new Vec3(bx, flashY, bz), ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, mc.player
+			));
+			if (hit.getType() != HitResult.Type.MISS && hit.getLocation().distanceTo(eye) < dist - 1.5) {
+				return;
+			}
+		}
+		float prox = Math.clamp(1.0f - (float) (dist / maxRange), 0.0f, 1.0f);
+		float strength = Math.clamp((float) Math.pow(prox, 1.35) * (0.45f + 0.35f * Math.clamp(scale, 0.5f, 2.0f)), 0.08f, 0.85f);
+		float durationS = Math.clamp(0.14f + 0.05f * scale, 0.14f, 0.28f);
+		boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, assets);
+		OpticsState optics = Sector0ClientMod.opticsState();
+		boolean firstPersonDayOptic = optics.firstPersonOptics() && !optics.isFlirActive() && !optics.isNvgActive();
+		ConcussionController.shared().triggerVisualGlare(
+			bx, flashY, bz, strength, durationS, closeWash, seatEnclosed, firstPersonDayOptic
+		);
+	}
+
+	private static float nextUnit(int[] state) {
+		int h = (++state[0]) * 747796405 + 289133645;
+		h = ((h >>> ((h >>> 28) + 4)) ^ h) * 277803737;
+		h = h ^ (h >>> 22);
+		return (h & 0xFFFF) / 65535.0f;
+	}
+
+	private static void emitImpactVfx(
+		MuzzleBlastPool pool,
+		ProjectileImpact impact,
+		TerrainProfile prof,
+		double camDistM,
+		DetachedTurretSim.SolidBlockQuery solidQuery,
+		int[] rng
+	) {
+		float budgetScale = pool.computeAdaptiveBudgetScale(camDistM);
+		pool.onProjectileImpact(impact, solidQuery, budgetScale, camDistM, prof.sparkable());
+
+		double[] pos = impact.pos();
+		float[] n = impact.normal();
+		float[] inDirRaw = impact.inDir();
+		float tnt = Float.isFinite(impact.tntEqKg()) ? Math.max(0.0f, impact.tntEqKg()) : 0.0f;
+		float caliber = Float.isFinite(impact.caliberMm()) ? Math.max(0.0f, impact.caliberMm()) : 0.0f;
+		boolean hitVehicle = impact.hitVehicleId().isPresent();
+		double floorY = Math.floor(pos[1]);
+		if (solidQuery != null) {
+			var surf = solidQuery.surfaceHeightBelow(pos[0], pos[1] + 0.6, pos[2], 6.0);
+			if (surf.isPresent()) {
+				floorY = surf.getAsDouble();
+			}
+		}
+
+		Vector3f normal = new Vector3f(
+			Float.isFinite(n[0]) ? n[0] : 0.0f,
+			Float.isFinite(n[1]) ? n[1] : 1.0f,
+			Float.isFinite(n[2]) ? n[2] : 0.0f
+		);
+		if (normal.lengthSquared() < 1e-6f) {
+			normal.set(0.0f, 1.0f, 0.0f);
+		} else {
+			normal.normalize();
+		}
+		Vector3f inDir = new Vector3f(
+			Float.isFinite(inDirRaw[0]) ? inDirRaw[0] : 0.0f,
+			Float.isFinite(inDirRaw[1]) ? inDirRaw[1] : -1.0f,
+			Float.isFinite(inDirRaw[2]) ? inDirRaw[2] : 0.0f
+		);
+		if (inDir.lengthSquared() < 1e-6f) {
+			inDir.set(-normal.x, -normal.y, -normal.z);
+		} else {
+			inDir.normalize();
+		}
+
+		// Route 1: Catastrophic ammo cookoff / turret toss.
+		if (impact.kind() == com.sector0.client.protocol.Sector0Messages.ImpactKind.TURRET_TOSS) {
+			float tossScale = computeBlastVisualScale(Math.max(tnt, 12.0f));
+			pool.spawnBlastFlash(pos[0], pos[1] + 0.8, pos[2], 78.0f, 4.8f, 0.28f);
+			pool.spawnBillboard(
+				pos[0], pos[1] + 0.7, pos[2],
+				0.0f, 0.3f, 0.0f,
+				1.2f, 0.0f,
+				0.9f * tossScale, 4.2f * tossScale,
+				0.0f,
+				0xD8E2EC, 0x9AA8B6,
+				0.48f, false, false,
+				SpriteKind.SHOCK_DOME,
+				0.24f
+			);
+			int fireCount = Math.max(6, Math.round(16 * budgetScale));
+			for (int i = 0; i < fireCount; i++) {
+				double theta = (2.0 * Math.PI * i) / fireCount + nextUnit(rng) * 0.3;
+				float rSpd = 0.8f + nextUnit(rng) * 3.4f;
+				pool.spawnBillboard(
+					pos[0] + Math.cos(theta) * 0.45,
+					pos[1] + 0.15 + nextUnit(rng) * 0.7,
+					pos[2] + Math.sin(theta) * 0.45,
+					(float) Math.cos(theta) * rSpd,
+					4.5f + nextUnit(rng) * 6.8f,
+					(float) Math.sin(theta) * rSpd,
+					1.8f, 1.6f,
+					0.65f + nextUnit(rng) * 0.25f,
+					2.45f + nextUnit(rng) * 1.10f,
+					(nextUnit(rng) - 0.5f) * 3.2f,
+					(i % 3 == 0) ? 0xFFFFE0 : 0xFFCC38,
+					0xDC2608,
+					0.94f, true, true,
+					SpriteKind.FIRE,
+					0.58f + nextUnit(rng) * 0.34f
+				);
+			}
+			int smokeCount = Math.max(6, Math.round(16 * budgetScale));
+			for (int i = 0; i < smokeCount; i++) {
+				double theta = (2.0 * Math.PI * i) / smokeCount;
+				float rSpd = 1.6f + nextUnit(rng) * 3.2f;
+				int startCol = (i < 3) ? 0x5A3624 : 0x1E1C1A;
+				pool.spawnBillboard(
+					pos[0] + Math.cos(theta) * 0.5,
+					pos[1] + 0.45,
+					pos[2] + Math.sin(theta) * 0.5,
+					(float) Math.cos(theta) * rSpd,
+					3.2f + nextUnit(rng) * 4.0f,
+					(float) Math.sin(theta) * rSpd,
+					0.85f, 0.75f,
+					0.85f * tossScale,
+					(3.2f + nextUnit(rng) * 1.3f) * tossScale,
+					(nextUnit(rng) - 0.5f) * 1.2f,
+					startCol, 0x66625E,
+					0.86f, false, true,
+					SpriteKind.SMOKE,
+					10.0f + nextUnit(rng) * 5.0f
+				);
+			}
+			if (camDistM <= 120.0) {
+				int debrisCount = Math.max(6, Math.round(24 * budgetScale));
+				for (int i = 0; i < debrisCount; i++) {
+					double theta = (2.0 * Math.PI * i) / debrisCount + nextUnit(rng) * 0.2;
+					float spd = 4.0f + nextUnit(rng) * 7.5f;
+					int debrisCol = (i % 4 == 0) ? 0xFF7B1C : ((i & 1) == 0 ? 0x262422 : 0x4A4640);
+					pool.spawnDirtClod(
+						pos[0], pos[1] + 0.45, pos[2],
+						(float) Math.cos(theta) * spd,
+						5.5f + nextUnit(rng) * 7.2f,
+						(float) Math.sin(theta) * spd,
+						floorY,
+						0.07f + nextUnit(rng) * 0.08f,
+						debrisCol,
+						1.25f + nextUnit(rng) * 0.85f
+					);
+				}
+			}
+			return;
+		}
+
+		// Route 2: Roof blowout panel flame jet.
+		if (impact.kind() == com.sector0.client.protocol.Sector0Messages.ImpactKind.BLOWOUT) {
+			pool.spawnBlastFlash(pos[0], pos[1] + 0.8, pos[2], 36.0f, 2.8f, 0.20f);
+			int fireCount = Math.max(4, Math.round(10 * budgetScale));
+			for (int i = 0; i < fireCount; i++) {
+				pool.spawnBillboard(
+					pos[0] + (nextUnit(rng) - 0.5f) * 0.5,
+					pos[1] + 0.25 + nextUnit(rng) * 0.6,
+					pos[2] + (nextUnit(rng) - 0.5f) * 0.5,
+					(nextUnit(rng) - 0.5f) * 1.4f,
+					6.5f + nextUnit(rng) * 5.2f,
+					(nextUnit(rng) - 0.5f) * 1.4f,
+					1.4f, 2.2f,
+					0.42f, 1.45f + nextUnit(rng) * 0.35f,
+					(nextUnit(rng) - 0.5f) * 3.0f,
+					0xFFF8C0, 0xF05212,
+					0.92f, true, true,
+					SpriteKind.FIRE,
+					0.44f + nextUnit(rng) * 0.20f
+				);
+			}
+			int smokeCount = Math.max(3, Math.round(8 * budgetScale));
+			for (int i = 0; i < smokeCount; i++) {
+				pool.spawnBillboard(
+					pos[0] + (nextUnit(rng) - 0.5f) * 0.45,
+					pos[1] + 0.6,
+					pos[2] + (nextUnit(rng) - 0.5f) * 0.45,
+					(nextUnit(rng) - 0.5f) * 1.2f,
+					4.8f + nextUnit(rng) * 3.0f,
+					(nextUnit(rng) - 0.5f) * 1.2f,
+					0.95f, 1.1f,
+					0.50f, 2.40f + nextUnit(rng) * 0.6f,
+					(nextUnit(rng) - 0.5f) * 1.5f,
+					0xDCD8CE, 0x6A6864,
+					0.76f, false, true,
+					SpriteKind.SMOKE,
+					2.6f + nextUnit(rng) * 1.2f
+				);
+			}
+			return;
+		}
+
+		// Route 3: Glancing ricochet (directional tangent spray + brief flash + metallic chips + wisps).
+		if (impact.kind() == com.sector0.client.protocol.Sector0Messages.ImpactKind.RICOCHET) {
+			float inDotN = inDir.dot(normal);
+			Vector3f tangent = new Vector3f(
+				inDir.x - normal.x * inDotN,
+				inDir.y - normal.y * inDotN,
+				inDir.z - normal.z * inDotN
+			);
+			if (tangent.lengthSquared() < 1e-4f) {
+				Vector3f refUp = Math.abs(normal.y) > 0.9f
+					? new Vector3f(1.0f, 0.0f, 0.0f)
+					: new Vector3f(0.0f, 1.0f, 0.0f);
+				normal.cross(refUp, tangent).normalize();
+			} else {
+				tangent.normalize();
+			}
+			pool.spawnBlastFlash(
+				pos[0] + normal.x * 0.2, pos[1] + normal.y * 0.2, pos[2] + normal.z * 0.2,
+				caliber >= 40.0f ? 15.0f : 10.5f,
+				caliber >= 40.0f ? 1.8f : 1.1f,
+				0.09f
+			);
+			pool.spawnBillboard(
+				pos[0] + normal.x * 0.10, pos[1] + normal.y * 0.10, pos[2] + normal.z * 0.10,
+				tangent.x * 2.2f + normal.x * 1.0f,
+				tangent.y * 2.2f + normal.y * 1.0f + 0.35f,
+				tangent.z * 2.2f + normal.z * 1.0f,
+				3.4f, 0.2f,
+				0.26f, 0.92f,
+				(nextUnit(rng) - 0.5f) * 2.5f,
+				0xFFFFE4, 0xFF9624,
+				0.94f, true, true,
+				SpriteKind.FLASH,
+				0.12f
+			);
+			int wisps = Math.max(2, Math.round(4 * budgetScale));
+			for (int i = 0; i < wisps; i++) {
+				float spd = 1.6f + nextUnit(rng) * 2.4f;
+				pool.spawnBillboard(
+					pos[0] + tangent.x * (i * 0.18), pos[1] + tangent.y * (i * 0.18), pos[2] + tangent.z * (i * 0.18),
+					tangent.x * spd + normal.x * 0.8f + (nextUnit(rng) - 0.5f) * 0.6f,
+					tangent.y * spd + normal.y * 0.8f + 0.45f,
+					tangent.z * spd + normal.z * 0.8f + (nextUnit(rng) - 0.5f) * 0.6f,
+					1.6f, 0.28f,
+					0.16f, 0.85f + nextUnit(rng) * 0.35f,
+					(nextUnit(rng) - 0.5f) * 1.2f,
+					0xD6D8DC, 0x7A7D82,
+					0.54f, false, true,
+					SpriteKind.WISP,
+					1.2f + nextUnit(rng) * 1.0f
+				);
+			}
+			if (camDistM <= 96.0) {
+				int chips = Math.max(3, Math.round(8 * budgetScale));
+				for (int i = 0; i < chips; i++) {
+					float spd = 5.0f + nextUnit(rng) * 7.5f;
+					pool.spawnDirtClod(
+						pos[0] + normal.x * 0.08, pos[1] + normal.y * 0.08, pos[2] + normal.z * 0.08,
+						tangent.x * spd + normal.x * (1.2f + nextUnit(rng) * 2.2f) + (nextUnit(rng) - 0.5f) * 2.4f,
+						tangent.y * spd + normal.y * 1.8f + 1.4f + nextUnit(rng) * 2.5f,
+						tangent.z * spd + normal.z * (1.2f + nextUnit(rng) * 2.2f) + (nextUnit(rng) - 0.5f) * 2.4f,
+						floorY,
+						0.035f + nextUnit(rng) * 0.035f,
+						(i & 1) == 0 ? 0x9AA0A8 : 0x363A40,
+						0.65f + nextUnit(rng) * 0.45f
+					);
+				}
+			}
+			return;
+		}
+
+		// Route 4: Explosive Terrain / Infantry Detonation (full 4-phase proving-ground blast).
+		boolean terrainBlast = (tnt > 0.0f && !hitVehicle)
+			|| (impact.kind() == com.sector0.client.protocol.Sector0Messages.ImpactKind.TERRAIN_BLAST && !hitVehicle);
+		if (terrainBlast) {
+			float effTnt = tnt > 0.0f ? tnt : 3.4f;
+			float s = computeBlastVisualScale(effTnt);
+
+			// Phase 0 (0..140 ms): Blinding flash + dynamic BlastFlash light + Wilson condensation SHOCK_DOME.
+			float flashRange = Math.clamp(38.0f + 22.0f * s, 28.0f, 95.0f);
+			float flashPeak = Math.clamp(2.2f + 1.4f * s, 2.0f, 5.5f);
+			float flashLife = Math.clamp(0.18f + 0.06f * s, 0.18f, 0.30f);
+			pool.spawnBlastFlash(pos[0], pos[1] + 0.65 * s, pos[2], flashRange, flashPeak, flashLife);
+
+			int flashCount = s >= 1.15f ? 2 : 1;
+			for (int i = 0; i < flashCount; i++) {
+				pool.spawnBillboard(
+					pos[0] + (nextUnit(rng) - 0.5f) * 0.25 * s,
+					pos[1] + 0.30 + i * 0.35 * s,
+					pos[2] + (nextUnit(rng) - 0.5f) * 0.25 * s,
+					(nextUnit(rng) - 0.5f) * 1.2f, 1.4f + i * 1.2f, (nextUnit(rng) - 0.5f) * 1.2f,
+					3.5f, 0.2f,
+					0.65f * s, (1.45f + 0.95f * nextUnit(rng)) * s,
+					(nextUnit(rng) - 0.5f) * 2.5f,
+					0xFFFCE0, 0xFF9830,
+					0.96f, true, true,
+					SpriteKind.FLASH,
+					0.09f + nextUnit(rng) * 0.06f
+				);
+			}
+			if (s >= 0.90f) {
+				pool.spawnBillboard(
+					pos[0], pos[1] + 0.45 * s, pos[2],
+					0.0f, 0.25f, 0.0f,
+					1.0f, 0.0f,
+					0.75f * s, 4.2f * s,
+					0.0f,
+					0xD8E2EC, 0x9AA8B6,
+					0.48f, false, false,
+					SpriteKind.SHOCK_DOME,
+					Math.clamp(0.18f + 0.04f * s, 0.18f, 0.28f)
+				);
+			}
+
+			// Phase 1 (30..650 ms): Fireball impulse + tall dark ejecta column + ground dust skirt + clods.
+			int fireCount = Math.max(2, Math.round((4.0f + 3.2f * s) * budgetScale));
+			for (int i = 0; i < fireCount; i++) {
+				pool.spawnBillboard(
+					pos[0] + (nextUnit(rng) - 0.5f) * 0.55 * s,
+					pos[1] + 0.25 + nextUnit(rng) * 0.45 * s,
+					pos[2] + (nextUnit(rng) - 0.5f) * 0.55 * s,
+					(nextUnit(rng) - 0.5f) * 3.4f * s,
+					(2.4f + nextUnit(rng) * 3.2f) * s,
+					(nextUnit(rng) - 0.5f) * 3.4f * s,
+					2.6f, 1.1f,
+					0.48f * s, (1.55f + nextUnit(rng) * 0.55f) * s,
+					(nextUnit(rng) - 0.5f) * 2.6f,
+					0xFFF4B4, 0xE63C0A,
+					0.90f, true, true,
+					SpriteKind.FIRE,
+					0.26f + nextUnit(rng) * 0.26f
+				);
+			}
+
+			// Tall dark earth/soot ejecta spire (negative buoyancy collapses beneath rising buoyant smoke cap).
+			float tiltX = normal.x * 0.85f + inDir.x * 0.15f;
+			float tiltZ = normal.z * 0.85f + inDir.z * 0.15f;
+			int plumeCount = Math.max(3, Math.round((6.0f + 4.0f * s) * budgetScale));
+			for (int i = 0; i < plumeCount; i++) {
+				double theta = (2.0 * Math.PI * i) / plumeCount + nextUnit(rng) * 0.35;
+				float spread = (0.7f + nextUnit(rng) * 1.7f) * s;
+				boolean spire = (i % 10) < 7;
+				int startCol = (i % 3 == 0) ? 0x221F1D : blendRgb(0x26221F, prof.dustRgb(), 0.55f);
+				pool.spawnBillboard(
+					pos[0] + Math.cos(theta) * 0.28 * s,
+					pos[1] + 0.35 + (i % 3) * 0.25 * s,
+					pos[2] + Math.sin(theta) * 0.28 * s,
+					(float) Math.cos(theta) * spread + tiltX * 2.2f,
+					(6.2f + nextUnit(rng) * 5.8f) * s,
+					(float) Math.sin(theta) * spread + tiltZ * 2.2f,
+					1.35f, -1.45f,
+					(spire ? 0.55f : 0.44f) * s,
+					(spire ? (2.35f + nextUnit(rng) * 0.95f) : (1.75f + nextUnit(rng) * 0.65f)) * s,
+					spire ? 0.0f : (nextUnit(rng) - 0.5f) * 1.4f,
+					startCol, 0x5C5752,
+					0.84f, false, false,
+					spire ? SpriteKind.EJECTA_PLUME : SpriteKind.EJECTA_CLUMP,
+					1.65f + nextUnit(rng) * 1.15f
+				);
+			}
+
+			// Ground-hugging radial dust skirt.
+			int skirtCount = Math.max(2, Math.round((6.0f + 3.0f * s) * budgetScale));
+			for (int i = 0; i < skirtCount; i++) {
+				double theta = (2.0 * Math.PI * i) / skirtCount + nextUnit(rng) * 0.25;
+				float rSpd = (3.4f + nextUnit(rng) * 3.2f) * s;
+				pool.spawnBillboard(
+					pos[0] + Math.cos(theta) * 0.45 * s,
+					pos[1] + 0.25 + nextUnit(rng) * 0.55,
+					pos[2] + Math.sin(theta) * 0.45 * s,
+					(float) Math.cos(theta) * rSpd,
+					0.55f + nextUnit(rng) * 0.65f,
+					(float) Math.sin(theta) * rSpd,
+					2.35f, 0.08f,
+					0.55f * s, (2.25f + nextUnit(rng) * 0.90f) * s,
+					(nextUnit(rng) - 0.5f) * 1.2f,
+					prof.dustRgb(), 0x7A7670,
+					0.70f, false, false,
+					SpriteKind.SMOKE,
+					2.8f + nextUnit(rng) * 2.6f
+				);
+			}
+
+			if (camDistM <= 140.0) {
+				int clodCount = Math.max(4, Math.round((14.0f + 9.0f * s) * budgetScale));
+				for (int i = 0; i < clodCount; i++) {
+					double theta = (2.0 * Math.PI * i) / clodCount + nextUnit(rng) * 0.25;
+					float spd = (4.2f + nextUnit(rng) * 7.8f) * Math.min(s, 1.6f);
+					int clodCol = (i & 1) == 0 ? prof.clodRgb() : prof.clodAltRgb();
+					pool.spawnDirtClod(
+						pos[0], pos[1] + 0.18, pos[2],
+						(float) (normal.x * 2.2 + Math.cos(theta) * spd),
+						(4.5f + nextUnit(rng) * 7.5f) * Math.min(s, 1.55f),
+						(float) (normal.z * 2.2 + Math.sin(theta) * spd),
+						floorY,
+						0.05f + nextUnit(rng) * 0.11f,
+						clodCol,
+						1.05f + nextUnit(rng) * 0.85f
+					);
+				}
+			}
+
+			// Phase 2 (0.8..15.5 s): Anchored low-stem + rising battlefield smoke cap + smoldering crater wisps.
+			int smokeCount = Math.max(4, Math.round((10.0f + 5.5f * s) * budgetScale));
+			for (int i = 0; i < smokeCount; i++) {
+				double theta = (2.0 * Math.PI * i) / smokeCount + nextUnit(rng) * 0.30;
+				boolean lowerEmber = i < 3;
+				boolean lowStem = !lowerEmber && (i % 3 == 1);
+				float rSpd = (lowStem ? (0.65f + nextUnit(rng) * 1.15f) : (1.1f + nextUnit(rng) * 2.1f)) * s;
+				float upSpd = (lowStem ? (0.75f + nextUnit(rng) * 1.15f) : (2.2f + nextUnit(rng) * 2.8f)) * s;
+				float buoyancy = lowStem ? (0.14f + nextUnit(rng) * 0.08f) : (0.38f + nextUnit(rng) * 0.18f);
+				int startCol = lowerEmber ? 0x5A3624 : ((i % 3 == 0) ? 0x24211F : prof.dustRgb());
+				int endCol = (i % 3 == 0) ? 0x66625E : 0x7A7670;
+				float lifeS = Math.clamp(7.5f + 3.2f * s + nextUnit(rng) * 2.4f, 7.5f, 15.5f);
+				pool.spawnBillboard(
+					pos[0] + Math.cos(theta) * (lowStem ? 0.30 : 0.42) * s,
+					pos[1] + (lowerEmber || lowStem ? 0.35 : (0.65 + nextUnit(rng) * 0.85 * s)),
+					pos[2] + Math.sin(theta) * (lowStem ? 0.30 : 0.42) * s,
+					(float) Math.cos(theta) * rSpd,
+					upSpd,
+					(float) Math.sin(theta) * rSpd,
+					0.88f, buoyancy,
+					(lowStem ? 0.72f : 0.65f) * s, (lowStem ? (2.35f + nextUnit(rng) * 0.95f) : (2.8f + nextUnit(rng) * 1.6f)) * s,
+					(nextUnit(rng) - 0.5f) * 1.0f,
+					startCol, endCol,
+					0.78f, false, true,
+					SpriteKind.SMOKE,
+					lifeS
+				);
+			}
+			if (camDistM <= 160.0) {
+				pool.spawnCraterSmolder(pos[0], floorY + 0.05, pos[2], 1.15f * s, Math.clamp(4.5f + 1.4f * s, 4.5f, 7.5f));
+			}
+			return;
+		}
+
+		// Route 5: Direct explosive hit on vehicle armor (steel-surface detonation: NO soil ejecta or crater smolder).
+		if (tnt > 0.0f && hitVehicle) {
+			float s = computeBlastVisualScale(tnt);
+			pool.spawnBlastFlash(
+				pos[0] + normal.x * 0.35, pos[1] + normal.y * 0.35, pos[2] + normal.z * 0.35,
+				Math.clamp(32.0f + 20.0f * s, 24.0f, 88.0f),
+				Math.clamp(2.0f + 1.3f * s, 1.8f, 5.2f),
+				Math.clamp(0.18f + 0.05f * s, 0.18f, 0.28f)
+			);
+			pool.spawnBillboard(
+				pos[0] + normal.x * 0.2, pos[1] + normal.y * 0.2, pos[2] + normal.z * 0.2,
+				normal.x * 1.5f, normal.y * 1.5f + 0.5f, normal.z * 1.5f,
+				3.4f, 0.1f,
+				0.55f * s, 1.9f * s,
+				(nextUnit(rng) - 0.5f) * 2.5f,
+				0xFFFCE0, 0xFF8C24,
+				0.95f, true, true,
+				SpriteKind.FLASH,
+				0.12f
+			);
+			if (s >= 0.90f) {
+				pool.spawnBillboard(
+					pos[0] + normal.x * 0.25, pos[1] + normal.y * 0.25, pos[2] + normal.z * 0.25,
+					0.0f, 0.2f, 0.0f,
+					1.0f, 0.0f,
+					0.65f * s, 3.8f * s,
+					0.0f,
+					0xD8E2EC, 0x9AA8B6,
+					0.46f, false, false,
+					SpriteKind.SHOCK_DOME,
+					Math.clamp(0.18f + 0.04f * s, 0.18f, 0.26f)
+				);
+			}
+			int fireCount = Math.max(3, Math.round((4.0f + 2.6f * s) * budgetScale));
+			for (int i = 0; i < fireCount; i++) {
+				pool.spawnBillboard(
+					pos[0] + normal.x * 0.15, pos[1] + normal.y * 0.15, pos[2] + normal.z * 0.15,
+					normal.x * (2.2f + nextUnit(rng) * 2.6f) + (nextUnit(rng) - 0.5f) * 2.4f * s,
+					normal.y * 2.0f + 1.4f + nextUnit(rng) * 2.4f * s,
+					normal.z * (2.2f + nextUnit(rng) * 2.6f) + (nextUnit(rng) - 0.5f) * 2.4f * s,
+					2.6f, 1.0f,
+					0.42f * s, (1.45f + nextUnit(rng) * 0.55f) * s,
+					(nextUnit(rng) - 0.5f) * 2.6f,
+					0xFFF2AA, 0xE63E0C,
+					0.90f, true, true,
+					SpriteKind.FIRE,
+					0.28f + nextUnit(rng) * 0.22f
+				);
+			}
+			int smokeCount = Math.max(4, Math.round((7.0f + 3.5f * s) * budgetScale));
+			for (int i = 0; i < smokeCount; i++) {
+				double theta = (2.0 * Math.PI * i) / smokeCount + nextUnit(rng) * 0.3;
+				float rSpd = (1.2f + nextUnit(rng) * 2.2f) * s;
+				pool.spawnBillboard(
+					pos[0] + normal.x * 0.25, pos[1] + normal.y * 0.25, pos[2] + normal.z * 0.25,
+					normal.x * 1.4f + (float) Math.cos(theta) * rSpd,
+					1.8f + nextUnit(rng) * 2.4f * s,
+					normal.z * 1.4f + (float) Math.sin(theta) * rSpd,
+					0.92f, 0.45f,
+					0.55f * s, (2.4f + nextUnit(rng) * 1.2f) * s,
+					(nextUnit(rng) - 0.5f) * 1.2f,
+					(i < 2) ? 0x5A3624 : 0x22201E,
+					0x686562,
+					0.80f, false, true,
+					SpriteKind.SMOKE,
+					Math.clamp(6.2f + 2.6f * s + nextUnit(rng) * 2.2f, 6.2f, 12.0f)
+				);
+			}
+			return;
+		}
+
+		// Route 6: Kinetic terrain impact (tnt == 0, !hitVehicle) — scaled by caliber without fake fireballs.
+		if (!hitVehicle) {
+			if (caliber >= 40.0f) {
+				// Heavy kinetic rod / APFSDS ground strike: tall narrow dirt geyser, zero FIRE / BlastFlash.
+				int plumeCount = Math.max(3, Math.round(6 * budgetScale));
+				for (int i = 0; i < plumeCount; i++) {
+					double theta = (2.0 * Math.PI * i) / plumeCount + nextUnit(rng) * 0.3;
+					float spread = 0.45f + nextUnit(rng) * 0.95f;
+					pool.spawnBillboard(
+						pos[0] + Math.cos(theta) * 0.18,
+						pos[1] + 0.20,
+						pos[2] + Math.sin(theta) * 0.18,
+						(float) Math.cos(theta) * spread + normal.x * 0.8f,
+						6.5f + nextUnit(rng) * 5.2f,
+						(float) Math.sin(theta) * spread + normal.z * 0.8f,
+						1.45f, -1.65f,
+						0.36f, 1.45f + nextUnit(rng) * 0.55f,
+						0.0f,
+						prof.dustRgb(), 0x7A7670,
+						0.78f, false, false,
+						SpriteKind.EJECTA_PLUME,
+						1.45f + nextUnit(rng) * 0.95f
+					);
+				}
+				int dustCount = Math.max(2, Math.round(4 * budgetScale));
+				for (int i = 0; i < dustCount; i++) {
+					double theta = (2.0 * Math.PI * i) / dustCount;
+					pool.spawnBillboard(
+						pos[0] + Math.cos(theta) * 0.30,
+						pos[1] + 0.25,
+						pos[2] + Math.sin(theta) * 0.30,
+						(float) Math.cos(theta) * (1.2f + nextUnit(rng) * 1.4f),
+						1.6f + nextUnit(rng) * 1.4f,
+						(float) Math.sin(theta) * (1.2f + nextUnit(rng) * 1.4f),
+						1.1f, 0.15f,
+						0.45f, 2.0f + nextUnit(rng) * 0.75f,
+						(nextUnit(rng) - 0.5f) * 1.1f,
+						prof.dustRgb(), 0x7E7A74,
+						0.66f, false, false,
+						SpriteKind.SMOKE,
+						3.5f + nextUnit(rng) * 2.0f
+					);
+				}
+				if (camDistM <= 120.0) {
+					int clodCount = Math.max(4, Math.round(16 * budgetScale));
+					for (int i = 0; i < clodCount; i++) {
+						double theta = (2.0 * Math.PI * i) / clodCount + nextUnit(rng) * 0.25;
+						float spd = 2.4f + nextUnit(rng) * 4.4f;
+						pool.spawnDirtClod(
+							pos[0], pos[1] + 0.15, pos[2],
+							(float) (normal.x * 1.6 + Math.cos(theta) * spd),
+							4.8f + nextUnit(rng) * 6.2f,
+							(float) (normal.z * 1.6 + Math.sin(theta) * spd),
+							floorY,
+							0.045f + nextUnit(rng) * 0.065f,
+							(i & 1) == 0 ? prof.clodRgb() : prof.clodAltRgb(),
+							0.90f + nextUnit(rng) * 0.75f
+						);
+					}
+				}
+				if (prof.sparkable() && camDistM <= 96.0) {
+					for (int i = 0; i < 10; i++) {
+						pool.spawnSpark(
+							pos[0], pos[1] + 0.08, pos[2],
+							normal.x * 4.0f + (nextUnit(rng) - 0.5f) * 8.0f,
+							normal.y * 5.0f + 3.0f + nextUnit(rng) * 6.0f,
+							normal.z * 4.0f + (nextUnit(rng) - 0.5f) * 8.0f,
+							0.30f + nextUnit(rng) * 0.25f,
+							0xFFFFEE
+						);
+					}
+				}
+			} else if (caliber >= 20.0f) {
+				// 20..39 mm autocannon compact dust plume.
+				int dustCount = Math.max(2, Math.round(4 * budgetScale));
+				for (int i = 0; i < dustCount; i++) {
+					pool.spawnBillboard(
+						pos[0] + normal.x * 0.08, pos[1] + normal.y * 0.08, pos[2] + normal.z * 0.08,
+						normal.x * 2.0f + (nextUnit(rng) - 0.5f) * 1.8f,
+						normal.y * 2.2f + 1.4f + nextUnit(rng) * 1.6f,
+						normal.z * 2.0f + (nextUnit(rng) - 0.5f) * 1.8f,
+						1.6f, 0.12f,
+						0.28f, 1.25f + nextUnit(rng) * 0.4f,
+						(nextUnit(rng) - 0.5f) * 1.3f,
+						prof.dustRgb(), 0x7A7670,
+						0.64f, false, false,
+						(i == 0) ? SpriteKind.EJECTA_CLUMP : SpriteKind.SMOKE,
+						1.6f + nextUnit(rng) * 0.8f
+					);
+				}
+				if (camDistM <= 96.0) {
+					int clodCount = Math.max(2, Math.round(7 * budgetScale));
+					for (int i = 0; i < clodCount; i++) {
+						double theta = (2.0 * Math.PI * i) / clodCount;
+						float spd = 2.0f + nextUnit(rng) * 3.0f;
+						pool.spawnDirtClod(
+							pos[0], pos[1] + 0.1, pos[2],
+							(float) (normal.x * 1.4 + Math.cos(theta) * spd),
+							2.8f + nextUnit(rng) * 3.2f,
+							(float) (normal.z * 1.4 + Math.sin(theta) * spd),
+							floorY,
+							0.04f + nextUnit(rng) * 0.04f,
+							prof.clodRgb(),
+							0.65f + nextUnit(rng) * 0.45f
+						);
+					}
+				}
+			} else {
+				// < 20 mm MG / small-arms / fragment hit.
+				pool.spawnBillboard(
+					pos[0], pos[1], pos[2],
+					normal.x * 1.4f, normal.y * 1.4f + 0.25f, normal.z * 1.4f,
+					3.4f, 0.15f,
+					0.18f, 0.48f,
+					(nextUnit(rng) - 0.5f) * 2.4f,
+					0xFFF2B8, 0xE66A1A,
+					0.84f, true, true,
+					SpriteKind.FLASH,
+					0.10f
+				);
+				pool.spawnBillboard(
+					pos[0] + normal.x * 0.08, pos[1] + normal.y * 0.08, pos[2] + normal.z * 0.08,
+					normal.x * 1.3f + (nextUnit(rng) - 0.5f) * 0.8f,
+					normal.y * 1.2f + 0.45f,
+					normal.z * 1.3f + (nextUnit(rng) - 0.5f) * 0.8f,
+					1.9f, 0.20f,
+					0.16f, 0.68f,
+					(nextUnit(rng) - 0.5f) * 1.5f,
+					prof.dustRgb(), 0x767470,
+					0.54f, false, false,
+					SpriteKind.SMOKE,
+					0.70f + nextUnit(rng) * 0.25f
+				);
+				if (camDistM <= 70.0) {
+					for (int i = 0; i < 2; i++) {
+						pool.spawnDirtClod(
+							pos[0], pos[1] + 0.06, pos[2],
+							normal.x * 1.6f + (nextUnit(rng) - 0.5f) * 2.4f,
+							1.6f + nextUnit(rng) * 2.2f,
+							normal.z * 1.6f + (nextUnit(rng) - 0.5f) * 2.4f,
+							floorY,
+							0.03f + nextUnit(rng) * 0.025f,
+							prof.clodRgb(),
+							0.45f + nextUnit(rng) * 0.25f
+						);
+					}
+				}
+			}
+			return;
+		}
+
+		// Route 7: Kinetic armor hit (PENETRATION / NON_PENETRATION, tnt == 0).
+		if (impact.kind() == com.sector0.client.protocol.Sector0Messages.ImpactKind.PENETRATION) {
+			pool.spawnBlastFlash(pos[0], pos[1], pos[2], 14.0f, 1.5f, 0.10f);
+			int fireCount = Math.max(2, Math.round(4 * budgetScale));
+			for (int i = 0; i < fireCount; i++) {
+				pool.spawnBillboard(
+					pos[0], pos[1], pos[2],
+					normal.x * (2.0f + nextUnit(rng) * 2.0f) + (nextUnit(rng) - 0.5f) * 1.6f,
+					1.2f + nextUnit(rng) * 2.0f,
+					normal.z * (2.0f + nextUnit(rng) * 2.0f) + (nextUnit(rng) - 0.5f) * 1.6f,
+					2.6f, 0.8f,
+					0.28f, 0.95f,
+					(nextUnit(rng) - 0.5f) * 2.5f,
+					0xFFE890, 0xEA4A10,
+					0.85f, true, true,
+					SpriteKind.FIRE,
+					0.26f + nextUnit(rng) * 0.12f
+				);
+			}
+			int smokeCount = Math.max(3, Math.round(5 * budgetScale));
+			for (int i = 0; i < smokeCount; i++) {
+				pool.spawnBillboard(
+					pos[0], pos[1], pos[2],
+					normal.x * 1.4f + (nextUnit(rng) - 0.5f) * 1.4f,
+					1.4f + nextUnit(rng) * 1.6f,
+					normal.z * 1.4f + (nextUnit(rng) - 0.5f) * 1.4f,
+					1.3f, 0.55f,
+					0.30f, 1.55f,
+					(nextUnit(rng) - 0.5f) * 1.3f,
+					0x2C2A28, 0x6A6866,
+					0.68f, false, true,
+					(i >= 3) ? SpriteKind.WISP : SpriteKind.SMOKE,
+					2.0f + nextUnit(rng) * 1.2f
+				);
+			}
+		} else {
+			pool.spawnBillboard(
+				pos[0], pos[1], pos[2],
+				normal.x * 1.6f, normal.y * 1.6f + 0.3f, normal.z * 1.6f,
+				3.4f, 0.2f,
+				0.22f, 0.62f,
+				(nextUnit(rng) - 0.5f) * 2.4f,
+				0xFFF2B8, 0xE66A1A,
+				0.86f, true, true,
+				SpriteKind.FLASH,
+				0.12f
+			);
+			pool.spawnBillboard(
+				pos[0] + normal.x * 0.08, pos[1] + normal.y * 0.08, pos[2] + normal.z * 0.08,
+				normal.x * 1.4f + (nextUnit(rng) - 0.5f) * 0.9f,
+				normal.y * 1.2f + 0.45f,
+				normal.z * 1.4f + (nextUnit(rng) - 0.5f) * 0.9f,
+				1.9f, 0.22f,
+				0.18f, 0.72f,
+				(nextUnit(rng) - 0.5f) * 1.6f,
+				0x9A968E, 0x6E6C68,
+				0.56f, false, false,
+				SpriteKind.SMOKE,
+				0.75f
+			);
+		}
+	}
+
+	private static int blendRgb(int c0, int c1, float t) {
+		float cl = Math.clamp(t, 0.0f, 1.0f);
+		int r = Math.round(((c0 >>> 16) & 0xFF) + (((c1 >>> 16) & 0xFF) - ((c0 >>> 16) & 0xFF)) * cl);
+		int g = Math.round(((c0 >>> 8) & 0xFF) + (((c1 >>> 8) & 0xFF) - ((c0 >>> 8) & 0xFF)) * cl);
+		int b = Math.round((c0 & 0xFF) + ((c1 & 0xFF) - (c0 & 0xFF)) * cl);
+		return (Math.clamp(r, 0, 255) << 16) | (Math.clamp(g, 0, 255) << 8) | Math.clamp(b, 0, 255);
 	}
 
 	private void handleVehicleCue(VehicleCue cue) {

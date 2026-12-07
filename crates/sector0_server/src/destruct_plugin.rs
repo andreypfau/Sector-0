@@ -22,8 +22,8 @@ use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::{Access, BlockVolume, Volume};
 use mcrs_voxel::{BlockPos, BlockStateId, SectionPos};
 use sector0_destruct::{
-    BlockStrengthClass, DecalKind, DestructWorldQuery, SectorRestoreJournal, resolve_he_explosion,
-    resolve_ramming,
+    BlockStrengthClass, CraterSurfaceMaterial, DecalKind, DestructWorldQuery, ExplosionOptions,
+    SectorRestoreJournal, resolve_he_explosion_with_options, resolve_ramming,
 };
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
@@ -72,6 +72,8 @@ impl ShieldedVehicleFootprint {
 #[derive(Message, Clone, Copy, Debug)]
 pub struct ExplosionRequest {
     pub center: glam::DVec3,
+    pub in_dir: glam::Vec3,
+    pub seed: u64,
     pub blast_power: f32,
     pub blast_radius_m: f32,
     pub max_crater_depth: i32,
@@ -228,50 +230,63 @@ pub fn raycast_voxels(
     None
 }
 
+fn classify_block_name_strength(name: &str, explosion_resistance: f32) -> BlockStrengthClass {
+    match name {
+        "air" | "void_air" | "cave_air" => BlockStrengthClass::Air,
+        "bedrock" | "obsidian" | "barrier" | "command_block" | "reinforced_deepslate" => {
+            BlockStrengthClass::Indestructible
+        }
+        _ if name.contains("fence")
+            || name.contains("plank")
+            || name.contains("wood")
+            || name.contains("log")
+            || name.contains("door") =>
+        {
+            BlockStrengthClass::WoodFence
+        }
+        _ if (name.contains("glass") || name.contains("leaves") || name.contains("tall_grass"))
+            && name != "grass_block" =>
+        {
+            BlockStrengthClass::Fragile
+        }
+        "bricks"
+        | "dirt"
+        | "grass_block"
+        | "coarse_dirt"
+        | "mud"
+        | "podzol"
+        | "rooted_dirt"
+        | "mycelium"
+        | "sand"
+        | "sandstone"
+        | "gravel"
+        | "tuff"
+        | "cobbled_deepslate"
+        | "cobblestone"
+        | "stone_bricks"
+        | "cracked_stone_bricks" => BlockStrengthClass::BrickWall,
+        "iron_block" | "stone" | "deepslate" | "concrete" => BlockStrengthClass::ReinforcedConcrete,
+        _ => {
+            if explosion_resistance >= 1000.0 {
+                BlockStrengthClass::Indestructible
+            } else if explosion_resistance >= 10.0 {
+                BlockStrengthClass::ReinforcedConcrete
+            } else if explosion_resistance <= 1.0 {
+                BlockStrengthClass::Fragile
+            } else {
+                BlockStrengthClass::BrickWall
+            }
+        }
+    }
+}
+
 pub fn classify_block_strength(blocks: &Blocks, state_id: BlockStateId) -> BlockStrengthClass {
     if state_id == BlockStateId::AIR {
         return BlockStrengthClass::Air;
     }
     if let Some(entry) = blocks.0.owner(state_id) {
-        let name = entry.identifier.path();
-        return match name {
-            "air" | "void_air" | "cave_air" => BlockStrengthClass::Air,
-            "bedrock" | "obsidian" | "barrier" | "command_block" | "reinforced_deepslate" => {
-                BlockStrengthClass::Indestructible
-            }
-            _ if name.contains("fence")
-                || name.contains("plank")
-                || name.contains("wood")
-                || name.contains("log")
-                || name.contains("door") =>
-            {
-                BlockStrengthClass::WoodFence
-            }
-            _ if (name.contains("glass")
-                || name.contains("leaves")
-                || name.contains("tall_grass"))
-                && name != "grass_block" =>
-            {
-                BlockStrengthClass::Fragile
-            }
-            "bricks" | "dirt" | "grass_block" | "coarse_dirt" | "sand" | "gravel"
-            | "cobblestone" | "stone_bricks" => BlockStrengthClass::BrickWall,
-            "iron_block" | "stone" | "deepslate" | "concrete" => {
-                BlockStrengthClass::ReinforcedConcrete
-            }
-            _ => {
-                let res = blocks.0.state(state_id).explosion_resistance;
-                if res >= 1000.0 {
-                    BlockStrengthClass::Indestructible
-                } else if res >= 10.0 {
-                    BlockStrengthClass::ReinforcedConcrete
-                } else if res <= 1.0 {
-                    BlockStrengthClass::Fragile
-                } else {
-                    BlockStrengthClass::BrickWall
-                }
-            }
-        };
+        let res = blocks.0.state(state_id).explosion_resistance;
+        return classify_block_name_strength(entry.identifier.path(), res);
     }
     BlockStrengthClass::BrickWall
 }
@@ -400,6 +415,119 @@ fn count_occluding_voxels(
     count
 }
 
+fn crater_block_hash_pct(pos: [i32; 3], seed: u64) -> u32 {
+    let mut x = u64::from(pos[0] as u32).wrapping_mul(0x9E37_79B1_85EB_CA87)
+        ^ u64::from(pos[1] as u32).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ u64::from(pos[2] as u32).wrapping_mul(0x1656_67B1_9E37_79F9)
+        ^ seed
+        ^ 0x517C_C1B7_2722_0A95;
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((x ^ (x >> 31)) % 100) as u32
+}
+
+/// Maps an original block identifier path + crater zone to its natural voxel replacement,
+/// or `None` for non-convertible blocks (wood, metal, glass, bedrock).
+pub fn select_crater_replacement_block_name(
+    orig_name: &str,
+    material: CraterSurfaceMaterial,
+    pos: [i32; 3],
+    seed: u64,
+) -> Option<&'static str> {
+    let name = orig_name.strip_prefix("minecraft:").unwrap_or(orig_name);
+    let h = crater_block_hash_pct(pos, seed);
+    match name {
+        "grass_block" | "dirt" | "coarse_dirt" | "podzol" | "rooted_dirt" | "mud" | "mycelium" => {
+            match material {
+                CraterSurfaceMaterial::ScorchedCore => Some(if h < 50 {
+                    "minecraft:mud"
+                } else if h < 68 {
+                    "minecraft:tuff"
+                } else if h < 75 {
+                    "minecraft:cobbled_deepslate"
+                } else {
+                    "minecraft:coarse_dirt"
+                }),
+                CraterSurfaceMaterial::ChurnedSoil => Some(if h < 53 {
+                    "minecraft:coarse_dirt"
+                } else if h < 88 {
+                    "minecraft:dirt"
+                } else {
+                    "minecraft:gravel"
+                }),
+                CraterSurfaceMaterial::ScorchedRim => Some(if h < 45 {
+                    "minecraft:dirt"
+                } else if h < 68 {
+                    "minecraft:podzol"
+                } else if h < 85 {
+                    "minecraft:rooted_dirt"
+                } else {
+                    "minecraft:coarse_dirt"
+                }),
+                CraterSurfaceMaterial::CrackedMasonry => None,
+            }
+        }
+        "sand" | "red_sand" => match material {
+            CraterSurfaceMaterial::ScorchedCore => Some(if h < 50 {
+                "minecraft:coarse_dirt"
+            } else {
+                "minecraft:sandstone"
+            }),
+            CraterSurfaceMaterial::ChurnedSoil | CraterSurfaceMaterial::ScorchedRim => {
+                Some(if h < 70 {
+                    "minecraft:sandstone"
+                } else {
+                    "minecraft:gravel"
+                })
+            }
+            CraterSurfaceMaterial::CrackedMasonry => None,
+        },
+        "bricks" | "stone_bricks" | "stone" | "cobblestone" | "deepslate" | "sandstone"
+        | "concrete"
+            if material != CraterSurfaceMaterial::ScorchedRim =>
+        {
+            Some(if h < 45 {
+                "minecraft:cracked_stone_bricks"
+            } else if h < 75 {
+                "minecraft:tuff"
+            } else {
+                "minecraft:cobblestone"
+            })
+        }
+        _ if name.ends_with("_concrete") && material != CraterSurfaceMaterial::ScorchedRim => {
+            Some(if h < 45 {
+                "minecraft:cracked_stone_bricks"
+            } else if h < 75 {
+                "minecraft:tuff"
+            } else {
+                "minecraft:cobblestone"
+            })
+        }
+        _ => None,
+    }
+}
+
+fn resolve_replacement_state(blocks: &Blocks, name: &str) -> Option<BlockStateId> {
+    if let Some(id) = blocks.0.default_state(name) {
+        return Some(id);
+    }
+    match name {
+        "minecraft:mud" | "minecraft:podzol" | "minecraft:rooted_dirt" => blocks
+            .0
+            .default_state("minecraft:coarse_dirt")
+            .or_else(|| blocks.0.default_state("minecraft:dirt")),
+        "minecraft:coarse_dirt" | "minecraft:gravel" => blocks.0.default_state("minecraft:dirt"),
+        "minecraft:tuff" | "minecraft:cobbled_deepslate" | "minecraft:cracked_stone_bricks" => {
+            blocks
+                .0
+                .default_state("minecraft:cobblestone")
+                .or_else(|| blocks.0.default_state("minecraft:stone"))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_explosions(
     mut reader: MessageReader<ExplosionRequest>,
@@ -432,12 +560,16 @@ pub(crate) fn process_explosions(
             tick_broken: &tick_broken.0,
             shielded_footprint: req.shielded_footprint,
         };
-        let res = resolve_he_explosion(
+        let res = resolve_he_explosion_with_options(
             &query,
             &mut journal.0,
             req.center.to_array(),
             req.blast_power,
             req.max_crater_depth,
+            ExplosionOptions {
+                in_dir: req.in_dir.to_array(),
+                seed: req.seed,
+            },
         );
         let mut dirty_bounds: Option<(i32, i32, i32, i32)> = None;
         for pos in res.broken_blocks {
@@ -455,6 +587,57 @@ pub(crate) fn process_explosions(
                 dimension: *dimension,
                 pos: BlockPos::new(pos[0], pos[1], pos[2]),
                 new_state: BlockStateId::AIR,
+                flags: BlockUpdateFlags::CLIENTS,
+                recursion_left: 0,
+            });
+        }
+        for rep in res.replaced_blocks {
+            if req
+                .shielded_footprint
+                .is_some_and(|fp| fp.contains(rep.pos))
+            {
+                continue;
+            }
+            let bpos = BlockPos::new(rep.pos[0], rep.pos[1], rep.pos[2]);
+            let Ok(orig_state) = view.block(bpos) else {
+                continue;
+            };
+            if classify_block_strength(&blocks, orig_state) == BlockStrengthClass::Indestructible {
+                continue;
+            }
+            let Some(owner) = blocks.0.owner(orig_state) else {
+                continue;
+            };
+            let Some(target_name) = select_crater_replacement_block_name(
+                owner.identifier.path(),
+                rep.material,
+                rep.pos,
+                req.seed,
+            ) else {
+                continue;
+            };
+            let Some(new_state) = resolve_replacement_state(&blocks, target_name) else {
+                continue;
+            };
+            if new_state == orig_state {
+                continue;
+            }
+            journal
+                .0
+                .record_block(rep.pos, u32::from(orig_state.number()));
+            dirty_bounds = Some(match dirty_bounds {
+                Some((lo_x, lo_z, hi_x, hi_z)) => (
+                    lo_x.min(rep.pos[0]),
+                    lo_z.min(rep.pos[2]),
+                    hi_x.max(rep.pos[0]),
+                    hi_z.max(rep.pos[2]),
+                ),
+                None => (rep.pos[0], rep.pos[2], rep.pos[0], rep.pos[2]),
+            });
+            sets.write(BlockSetRequest {
+                dimension: *dimension,
+                pos: bpos,
+                new_state,
                 flags: BlockUpdateFlags::CLIENTS,
                 recursion_left: 0,
             });
@@ -645,4 +828,131 @@ pub fn restore_sector_blocks(
         });
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sector0_destruct::CraterSurfaceMaterial;
+
+    #[test]
+    fn crater_replacement_block_mapping_respects_material_and_keeps_rim_mostly_non_mud() {
+        let core_allowed = [
+            "minecraft:mud",
+            "minecraft:tuff",
+            "minecraft:cobbled_deepslate",
+            "minecraft:coarse_dirt",
+        ];
+        for i in 0..32 {
+            let picked = select_crater_replacement_block_name(
+                "grass_block",
+                CraterSurfaceMaterial::ScorchedCore,
+                [i, -63, i * 3],
+                77,
+            )
+            .expect("grass_block + ScorchedCore must produce replacement");
+            assert!(
+                core_allowed.contains(&picked),
+                "unexpected ScorchedCore block {picked}"
+            );
+        }
+
+        let mut non_mud_rim = 0usize;
+        let rim_allowed = [
+            "minecraft:dirt",
+            "minecraft:podzol",
+            "minecraft:rooted_dirt",
+            "minecraft:coarse_dirt",
+        ];
+        for x in 0..8 {
+            for z in 0..8 {
+                let picked = select_crater_replacement_block_name(
+                    "grass_block",
+                    CraterSurfaceMaterial::ScorchedRim,
+                    [x, -61, z],
+                    99,
+                )
+                .expect("grass_block + ScorchedRim must produce replacement");
+                assert!(
+                    rim_allowed.contains(&picked),
+                    "unexpected rim block {picked}"
+                );
+                if matches!(
+                    picked,
+                    "minecraft:dirt" | "minecraft:podzol" | "minecraft:rooted_dirt"
+                ) {
+                    non_mud_rim += 1;
+                }
+            }
+        }
+        assert!(
+            non_mud_rim >= 48,
+            "ScorchedRim must keep >= 75% (48/64) non-MudCrater blocks, got {non_mud_rim}/64"
+        );
+
+        let masonry_allowed = [
+            "minecraft:cracked_stone_bricks",
+            "minecraft:cobblestone",
+            "minecraft:tuff",
+        ];
+        for i in 0..24 {
+            let picked = select_crater_replacement_block_name(
+                "bricks",
+                CraterSurfaceMaterial::CrackedMasonry,
+                [i, 65, -i],
+                13,
+            )
+            .expect("bricks + CrackedMasonry must produce replacement");
+            assert!(
+                masonry_allowed.contains(&picked),
+                "unexpected masonry block {picked}"
+            );
+        }
+
+        for untouched in ["oak_planks", "iron_block", "bedrock"] {
+            for mat in [
+                CraterSurfaceMaterial::ScorchedCore,
+                CraterSurfaceMaterial::ChurnedSoil,
+                CraterSurfaceMaterial::ScorchedRim,
+                CraterSurfaceMaterial::CrackedMasonry,
+            ] {
+                assert_eq!(
+                    select_crater_replacement_block_name(untouched, mat, [1, 2, 3], 5),
+                    None,
+                    "{untouched} + {mat:?} must return None"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crater_replacement_blocks_retain_soil_brick_wall_strength_class() {
+        for soil in [
+            "mud",
+            "podzol",
+            "rooted_dirt",
+            "mycelium",
+            "coarse_dirt",
+            "dirt",
+            "gravel",
+            "tuff",
+            "cobbled_deepslate",
+            "cracked_stone_bricks",
+            "sandstone",
+        ] {
+            assert_eq!(
+                classify_block_name_strength(soil, 0.5),
+                BlockStrengthClass::BrickWall,
+                "{soil} must keep BrickWall strength so overlapping craters never over-excavate"
+            );
+        }
+        assert_eq!(
+            classify_block_name_strength("bedrock", 3600000.0),
+            BlockStrengthClass::Indestructible
+        );
+        assert_eq!(
+            classify_block_name_strength("glass", 0.3),
+            BlockStrengthClass::Fragile
+        );
+    }
 }

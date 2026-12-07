@@ -23,21 +23,27 @@ import org.joml.Vector3f;
 public final class MuzzleBlastPool {
 	public static final int MAX_MUZZLE_FLASHES = 128;
 	public static final int MAX_SHOCKWAVES = 64;
-	public static final int MAX_SPARKS = 640;
+	public static final int MAX_SPARKS = 800;
 	public static final int MAX_INSTANT_TRACERS = 64;
 	public static final int MAX_TRACK_MARKS = 480;
 	public static final int MAX_BLOOD_DECALS = 320;
-	public static final int MAX_BILLBOARDS = 1400;
-	public static final int MAX_DIRT_CLODS = 480;
+	public static final int MAX_BILLBOARDS = 1800;
+	public static final int MAX_DIRT_CLODS = 640;
+	public static final int MAX_BLAST_FLASHES = 32;
+	public static final int MAX_CRATER_SMOLDERS = 16;
 	public static final float CANNON_FLASH_LIFETIME_S = 0.13f;
 	public static final float MG_FLASH_LIFETIME_S = 0.08f;
 	public static final float SHOCKWAVE_LIFETIME_S = 0.48f;
 
 	public enum SpriteKind {
 		SMOKE,
+		EJECTA_CLUMP,
 		FIRE,
 		FLASH,
-		SHOCKWAVE
+		SHOCKWAVE,
+		SHOCK_DOME,
+		EJECTA_PLUME,
+		WISP
 	}
 	public static final float INSTANT_TRACER_LIFETIME_S = 0.14f;
 	public static final float CANNON_INSTANT_TRACER_LIFETIME_S = 0.24f;
@@ -102,6 +108,97 @@ public final class MuzzleBlastPool {
 		public float rollRad() { return rollRad; }
 		public float ageS() { return ageS; }
 		public float lifetimeS() { return lifetimeS; }
+	}
+
+	/**
+	 * Transient detonation point light with two-stage thermal decay:
+	 * bright white-gold flash peak (0..25% life) followed by a rapid warm-orange tail (25..100% life).
+	 */
+	public static final class BlastFlash {
+		private final double x;
+		private final double y;
+		private final double z;
+		private final float rangeM;
+		private final float peakIntensity;
+		private final float lifetimeS;
+		private float ageS;
+
+		BlastFlash(double x, double y, double z, float rangeM, float peakIntensity, float lifetimeS) {
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.rangeM = Math.max(2.0f, rangeM);
+			this.peakIntensity = Math.max(0.05f, peakIntensity);
+			this.lifetimeS = Math.max(0.04f, lifetimeS);
+		}
+
+		private float normalizedT(float partialTick) {
+			float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 0.0f;
+			return Math.clamp((ageS + pt * 0.05f) / lifetimeS, 0.0f, 1.0f);
+		}
+
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float rangeM() { return rangeM; }
+		public float ageS() { return ageS; }
+		public float lifetimeS() { return lifetimeS; }
+
+		public float currentIntensity(float partialTick) {
+			float t = normalizedT(partialTick);
+			if (t >= 1.0f) {
+				return 0.0f;
+			}
+			if (t < 0.25f) {
+				return peakIntensity * (1.0f - 0.15f * (t / 0.25f));
+			}
+			float u = (t - 0.25f) / 0.75f;
+			float tail = (1.0f - u) * (1.0f - u) * (1.0f - 0.35f * u);
+			return peakIntensity * 0.85f * tail;
+		}
+
+		public float currentR(float partialTick) {
+			return 1.0f;
+		}
+
+		public float currentG(float partialTick) {
+			float t = normalizedT(partialTick);
+			if (t < 0.25f) {
+				float u = t / 0.25f;
+				return 0.97f + (0.86f - 0.97f) * u;
+			}
+			float u = (t - 0.25f) / 0.75f;
+			return 0.86f + (0.34f - 0.86f) * u;
+		}
+
+		public float currentB(float partialTick) {
+			float t = normalizedT(partialTick);
+			if (t < 0.25f) {
+				float u = t / 0.25f;
+				return 0.85f + (0.52f - 0.85f) * u;
+			}
+			float u = (t - 0.25f) / 0.75f;
+			return 0.52f + (0.06f - 0.52f) * u;
+		}
+	}
+
+	private static final class CraterSmolder {
+		final double x;
+		double y;
+		final double z;
+		final float radiusM;
+		final float durationS;
+		float ageS;
+		float emitCooldownS;
+
+		CraterSmolder(double x, double y, double z, float radiusM, float durationS) {
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.radiusM = Math.clamp(radiusM, 0.3f, 6.0f);
+			this.durationS = Math.clamp(durationS, 1.0f, 12.0f);
+			this.emitCooldownS = 0.22f;
+		}
 	}
 
 	public static final class ShockwaveRing {
@@ -611,6 +708,8 @@ public final class MuzzleBlastPool {
 	private final Map<Long, BloodyTrackState> bloodyTrackByKey = new LinkedHashMap<>();
 	private final ArrayDeque<CustomBillboard> customBillboards = new ArrayDeque<>(MAX_BILLBOARDS);
 	private final ArrayDeque<DirtClod> dirtClods = new ArrayDeque<>(MAX_DIRT_CLODS);
+	private final ArrayDeque<BlastFlash> blastFlashes = new ArrayDeque<>(MAX_BLAST_FLASHES);
+	private final ArrayDeque<CraterSmolder> craterSmolders = new ArrayDeque<>(MAX_CRATER_SMOLDERS);
 	private final Map<Integer, TrackedShot> recentShotOrigins = new LinkedHashMap<>();
 	private int rngCounter;
 
@@ -868,10 +967,86 @@ public final class MuzzleBlastPool {
 		}
 	}
 
+	public float computeAdaptiveBudgetScale(double distToCamM) {
+		double dist = (Double.isFinite(distToCamM) && distToCamM >= 0.0) ? distToCamM : 0.0;
+		float distScale;
+		if (dist <= 50.0) {
+			distScale = 1.0f;
+		} else if (dist <= 140.0) {
+			float t = (float) ((dist - 50.0) / 90.0);
+			distScale = 1.0f - 0.50f * t;
+		} else if (dist <= 280.0) {
+			float t = (float) ((dist - 140.0) / 140.0);
+			distScale = 0.50f - 0.28f * t;
+		} else {
+			distScale = 0.22f;
+		}
+
+		float occ = customBillboards.size() / (float) MAX_BILLBOARDS;
+		float poolScale;
+		if (occ <= 0.45f) {
+			poolScale = 1.0f;
+		} else if (occ <= 0.55f) {
+			float t = (occ - 0.45f) / 0.10f;
+			poolScale = 1.0f - 0.55f * t;
+		} else {
+			float t = Math.clamp((occ - 0.55f) / 0.35f, 0.0f, 1.0f);
+			poolScale = 0.45f - 0.23f * t;
+		}
+		return Math.clamp(distScale * poolScale, 0.20f, 1.0f);
+	}
+
+	public void spawnBlastFlash(
+		double x, double y, double z,
+		float rangeM,
+		float peakIntensity,
+		float lifetimeS
+	) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+			|| !Float.isFinite(rangeM) || !Float.isFinite(peakIntensity) || !Float.isFinite(lifetimeS)) {
+			return;
+		}
+		if (rangeM <= 0.5f || peakIntensity <= 0.02f || lifetimeS <= 0.01f) {
+			return;
+		}
+		pushBounded(blastFlashes, new BlastFlash(x, y, z, rangeM, peakIntensity, lifetimeS), MAX_BLAST_FLASHES);
+	}
+
+	public void spawnCraterSmolder(double x, double y, double z, float radiusM, float durationS) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+			|| !Float.isFinite(radiusM) || !Float.isFinite(durationS)) {
+			return;
+		}
+		if (durationS <= 0.25f) {
+			return;
+		}
+		pushBounded(craterSmolders, new CraterSmolder(x, y, z, radiusM, durationS), MAX_CRATER_SMOLDERS);
+	}
+
 	public void onProjectileImpact(ProjectileImpact impact, SolidBlockQuery ground) {
+		onProjectileImpact(impact, ground, 1.0f, 0.0, true);
+	}
+
+	public void onProjectileImpact(ProjectileImpact impact, SolidBlockQuery ground, float budgetScale) {
+		onProjectileImpact(impact, ground, budgetScale, 0.0, true);
+	}
+
+	public void onProjectileImpact(
+		ProjectileImpact impact,
+		SolidBlockQuery ground,
+		float budgetScale,
+		double camDistM,
+		boolean sparkableTerrain
+	) {
 		Objects.requireNonNull(impact, "impact");
 		double[] pos = impact.pos();
 		float[] n = impact.normal();
+		float[] inDir = impact.inDir();
+		float safeBudget = Float.isFinite(budgetScale) ? Math.clamp(budgetScale, 0.20f, 1.0f) : 1.0f;
+		double safeCamDist = Double.isFinite(camDistM) ? Math.max(0.0, camDistM) : 0.0;
+		float scale = impact.tntEqKg() > 0.0f
+			? Sector0ParticleEmitter.computeBlastVisualScale(impact.tntEqKg())
+			: (impact.caliberMm() >= 40.0f ? 1.0f : 0.65f);
 
 		TrackedShot origin = recentShotOrigins.remove(impact.projectileId());
 		if (origin != null && origin.ageS <= SHOT_ORIGIN_TTL_S) {
@@ -891,7 +1066,7 @@ public final class MuzzleBlastPool {
 				// Spawn gradually settling & dissolving pixel smoke wake puffs along both cannon AND bullet flights.
 				double dist = Math.sqrt(distSq);
 				if (cannon) {
-					int puffs = Math.clamp((int) Math.round(dist / 3.8), 5, 14);
+					int puffs = Math.max(2, Math.round(Math.clamp((int) Math.round(dist / 3.8), 5, 14) * safeBudget));
 					for (int i = 1; i <= puffs; i++) {
 						double u = (double) i / (puffs + 1);
 						spawnBillboard(
@@ -911,7 +1086,7 @@ public final class MuzzleBlastPool {
 						);
 					}
 				} else if (dist >= 2.0) {
-					int puffs = Math.clamp((int) Math.round(dist / 6.5), 2, 7);
+					int puffs = Math.max(1, Math.round(Math.clamp((int) Math.round(dist / 6.5), 2, 7) * safeBudget));
 					for (int i = 1; i <= puffs; i++) {
 						double u = (double) i / (puffs + 1);
 						spawnBillboard(
@@ -934,11 +1109,34 @@ public final class MuzzleBlastPool {
 			}
 		}
 
-		spawnImpactSparks(pos[0], pos[1], pos[2], n[0], n[1], n[2], impact.kind());
+		boolean shouldSpawnSparks = safeCamDist <= 96.0
+			&& (impact.hitVehicleId().isPresent()
+				|| impact.tntEqKg() > 0.0f
+				|| impact.kind() == ImpactKind.TERRAIN_BLAST
+				|| impact.kind() == ImpactKind.RICOCHET
+				|| impact.kind() == ImpactKind.BLOWOUT
+				|| impact.kind() == ImpactKind.TURRET_TOSS
+				|| sparkableTerrain);
+		if (shouldSpawnSparks) {
+			// Explosive non-penetrations on thick armor (e.g. 155mm HE) get full warhead spark scaling.
+			ImpactKind sparkKind = (impact.kind() == ImpactKind.NON_PENETRATION && impact.tntEqKg() > 0.0f)
+				? ImpactKind.PENETRATION
+				: impact.kind();
+			spawnDirectionalImpactSparks(
+				pos[0], pos[1], pos[2],
+				n[0], n[1], n[2],
+				inDir[0], inDir[1], inDir[2],
+				sparkKind,
+				scale,
+				safeBudget
+			);
+		}
 
-		if (impact.kind() == ImpactKind.TERRAIN_BLAST
+		boolean groundExplosive = (impact.tntEqKg() > 0.0f && impact.hitVehicleId().isEmpty())
+			|| impact.kind() == ImpactKind.TERRAIN_BLAST
 			|| impact.kind() == ImpactKind.BLOWOUT
-			|| impact.kind() == ImpactKind.TURRET_TOSS) {
+			|| impact.kind() == ImpactKind.TURRET_TOSS;
+		if (groundExplosive && impact.kind() != ImpactKind.RICOCHET) {
 			double ry = pos[1] + 0.08;
 			if (ground != null) {
 				OptionalDouble gy = ground.surfaceHeightBelow(pos[0], pos[1] + 0.6, pos[2], 2.5);
@@ -946,10 +1144,14 @@ public final class MuzzleBlastPool {
 					ry = gy.getAsDouble() + 0.08;
 				}
 			}
-			float endR = impact.kind() == ImpactKind.TERRAIN_BLAST ? 5.6f : 7.5f;
-			int rgb = impact.kind() == ImpactKind.TERRAIN_BLAST ? 0xFFC278 : 0xFF9642;
+			float effScale = impact.kind() == ImpactKind.TERRAIN_BLAST && impact.tntEqKg() <= 0.0f ? 1.15f : scale;
+			float endR = (impact.kind() == ImpactKind.TURRET_TOSS || impact.kind() == ImpactKind.BLOWOUT)
+				? Math.max(6.8f, 4.6f * effScale)
+				: Math.clamp(4.6f * effScale, 3.0f, 11.5f);
+			float ringLife = Math.clamp(0.34f + 0.08f * effScale, 0.34f, 0.55f);
+			int rgb = impact.kind() == ImpactKind.TERRAIN_BLAST || impact.tntEqKg() > 0.0f ? 0xFFC882 : 0xFF9642;
 			pushBounded(shockwaveRings, new ShockwaveRing(
-				pos[0], ry, pos[2], 0.6f, endR, 0.42f, rgb
+				pos[0], ry, pos[2], 0.55f * effScale, endR, ringLife, rgb
 			), MAX_SHOCKWAVES);
 		}
 	}
@@ -959,6 +1161,22 @@ public final class MuzzleBlastPool {
 		float nx, float ny, float nz,
 		ImpactKind kind
 	) {
+		spawnDirectionalImpactSparks(x, y, z, nx, ny, nz, -nx, -ny, -nz, kind, 1.0f, 1.0f);
+	}
+
+	public void spawnDirectionalImpactSparks(
+		double x, double y, double z,
+		float nx, float ny, float nz,
+		float inX, float inY, float inZ,
+		ImpactKind kind,
+		float scale,
+		float budgetScale
+	) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		float safeScale = Float.isFinite(scale) ? Math.clamp(scale, 0.50f, 2.50f) : 1.0f;
+		float safeBudget = Float.isFinite(budgetScale) ? Math.clamp(budgetScale, 0.20f, 1.0f) : 1.0f;
 		Vector3f normal = new Vector3f(finiteOrZero(nx), finiteOrZero(ny), finiteOrZero(nz));
 		if (normal.lengthSquared() < 1e-6f) {
 			normal.set(0.0f, 1.0f, 0.0f);
@@ -969,28 +1187,103 @@ public final class MuzzleBlastPool {
 		Vector3f tangentA = normal.cross(refUp, new Vector3f()).normalize();
 		Vector3f tangentB = normal.cross(tangentA, new Vector3f()).normalize();
 
-		int count = switch (kind) {
+		Vector3f inDir = new Vector3f(finiteOrZero(inX), finiteOrZero(inY), finiteOrZero(inZ));
+		if (inDir.lengthSquared() < 1e-6f) {
+			inDir.set(-normal.x, -normal.y, -normal.z);
+		} else {
+			inDir.normalize();
+		}
+
+		if (kind == ImpactKind.RICOCHET) {
+			float inDotN = Math.min(inDir.dot(normal), 0.0f);
+			Vector3f tangent = new Vector3f(
+				inDir.x - normal.x * inDotN,
+				inDir.y - normal.y * inDotN,
+				inDir.z - normal.z * inDotN
+			);
+			if (tangent.lengthSquared() < 1e-4f) {
+				tangent.set(tangentA);
+			} else {
+				tangent.normalize();
+			}
+			Vector3f reflected = new Vector3f(
+				inDir.x - 2.0f * inDotN * normal.x,
+				inDir.y - 2.0f * inDotN * normal.y,
+				inDir.z - 2.0f * inDotN * normal.z
+			);
+			if (reflected.lengthSquared() < 1e-4f) {
+				reflected.set(normal);
+			} else {
+				reflected.normalize();
+			}
+			Vector3f side = normal.cross(tangent, new Vector3f());
+			if (side.lengthSquared() < 1e-4f) {
+				side.set(tangentB);
+			} else {
+				side.normalize();
+			}
+			Vector3f deflected = new Vector3f(
+				reflected.x * 0.65f + tangent.x * 0.35f,
+				reflected.y * 0.65f + tangent.y * 0.35f,
+				reflected.z * 0.65f + tangent.z * 0.35f
+			);
+			if (deflected.lengthSquared() < 1e-4f) {
+				deflected.set(tangent);
+			} else {
+				deflected.normalize();
+			}
+
+			int total = Math.max(6, Math.round((28.0f + 14.0f * Math.clamp(safeScale - 0.6f, 0.0f, 1.0f)) * safeBudget));
+			int whiteCount = Math.max(2, total / 5);
+			for (int i = 0; i < total; i++) {
+				boolean slowTangent = i < whiteCount;
+				float u0 = nextUnitFloat() - 0.5f;
+				float u1 = nextUnitFloat() - 0.5f;
+				float u2 = nextUnitFloat();
+				float dx;
+				float dy;
+				float dz;
+				float speed;
+				float life;
+				int rgb;
+				if (slowTangent) {
+					// 20% slow white-hot tangent sparks skimming right along the scrape.
+					dx = tangent.x + normal.x * (0.10f + Math.abs(u0) * 0.18f) + side.x * (u1 * 0.28f);
+					dy = tangent.y + normal.y * (0.10f + Math.abs(u0) * 0.18f) + side.y * (u1 * 0.28f);
+					dz = tangent.z + normal.z * (0.10f + Math.abs(u0) * 0.18f) + side.z * (u1 * 0.28f);
+					speed = 7.5f + 5.5f * u2;
+					life = 0.44f + 0.32f * nextUnitFloat();
+					rgb = 0xFFFFEE;
+				} else {
+					// 80% fast orange-gold streaks concentrated along 0.65*R + 0.35*T.
+					dx = deflected.x + normal.x * (u0 * 0.28f) + side.x * (u1 * 0.36f);
+					dy = deflected.y + normal.y * (u0 * 0.28f) + side.y * (u1 * 0.36f);
+					dz = deflected.z + normal.z * (u0 * 0.28f) + side.z * (u1 * 0.36f);
+					speed = 15.0f + 13.0f * u2;
+					life = 0.30f + 0.32f * nextUnitFloat();
+					rgb = (i % 4 == 0) ? 0xFFE898 : 0xFF9224;
+				}
+				float invLen = 1.0f / (float) Math.max(Math.sqrt(dx * dx + dy * dy + dz * dz), 1e-4);
+				pushBounded(sparkStreaks, new SparkStreak(
+					x, y, z,
+					dx * invLen * speed, dy * invLen * speed, dz * invLen * speed,
+					life, rgb
+				), MAX_SPARKS);
+			}
+			return;
+		}
+
+		int baseCount = switch (kind) {
 			case TURRET_TOSS -> 36;
+			case TERRAIN_BLAST -> Math.clamp(Math.round(14.0f + 10.0f * safeScale), 14, 32);
+			case PENETRATION, BLOWOUT -> Math.clamp(Math.round(18.0f + 6.0f * safeScale), 18, 30);
+			case NON_PENETRATION -> 10;
 			case RICOCHET -> 28;
-			case PENETRATION, BLOWOUT -> 22;
-			case TERRAIN_BLAST -> 16;
-			case NON_PENETRATION -> 12;
 		};
-		float minSpeed = switch (kind) {
-			case TURRET_TOSS -> 10.0f;
-			case RICOCHET -> 13.0f;
-			default -> 8.5f;
-		};
-		float maxSpeed = switch (kind) {
-			case TURRET_TOSS -> 26.0f;
-			case RICOCHET -> 27.0f;
-			default -> 19.5f;
-		};
-		float coneSpread = switch (kind) {
-			case TURRET_TOSS -> 1.15f;
-			case RICOCHET -> 1.05f;
-			default -> 0.72f;
-		};
+		int count = Math.max(3, Math.round(baseCount * safeBudget));
+		float minSpeed = kind == ImpactKind.TURRET_TOSS ? 10.0f : (kind == ImpactKind.TERRAIN_BLAST ? 9.5f : 8.5f);
+		float maxSpeed = kind == ImpactKind.TURRET_TOSS ? 26.0f : (kind == ImpactKind.TERRAIN_BLAST ? 22.0f * Math.min(safeScale, 1.35f) : 19.5f);
+		float coneSpread = kind == ImpactKind.TURRET_TOSS ? 1.15f : 0.78f;
 
 		for (int i = 0; i < count; i++) {
 			float u0 = nextUnitFloat();
@@ -1268,13 +1561,17 @@ public final class MuzzleBlastPool {
 		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
 			return;
 		}
-		float initSpin = nextUnitFloat() * (float) (Math.PI * 2.0);
+		// Keep tall tapered ejecta spires upright (+/-6 deg) so they never pinwheel sideways or upside-down.
+		float initSpin = spriteKind == SpriteKind.EJECTA_PLUME
+			? (nextUnitFloat() - 0.5f) * 0.20f
+			: nextUnitFloat() * (float) (Math.PI * 2.0);
+		float safeSpinRate = spriteKind == SpriteKind.EJECTA_PLUME ? 0.0f : finiteOrZero(spinRateRadPerS);
 		pushBounded(customBillboards, new CustomBillboard(
 			x, y, z,
 			finiteOrZero(vx), finiteOrZero(vy), finiteOrZero(vz),
 			finiteOrZero(dragPerS), finiteOrZero(buoyancyMps2),
 			finiteOrZero(startRadiusM), finiteOrZero(endRadiusM),
-			initSpin, finiteOrZero(spinRateRadPerS),
+			initSpin, safeSpinRate,
 			startRgb, endRgb,
 			maxAlpha, additive, hotThermal,
 			spriteKind,
@@ -1345,6 +1642,56 @@ public final class MuzzleBlastPool {
 			r.ageS += dt;
 			if (r.ageS >= r.lifetimeS) {
 				ringIt.remove();
+			}
+		}
+
+		Iterator<BlastFlash> blastFlashIt = blastFlashes.iterator();
+		while (blastFlashIt.hasNext()) {
+			BlastFlash bf = blastFlashIt.next();
+			bf.ageS += dt;
+			if (bf.ageS >= bf.lifetimeS) {
+				blastFlashIt.remove();
+			}
+		}
+
+		Iterator<CraterSmolder> smolderIt = craterSmolders.iterator();
+		while (smolderIt.hasNext()) {
+			CraterSmolder sm = smolderIt.next();
+			sm.ageS += dt;
+			if (sm.ageS >= sm.durationS) {
+				smolderIt.remove();
+				continue;
+			}
+			if (world != null) {
+				// Resettle onto newly excavated crater floors (up to 6 blocks below); prune over deep void.
+				OptionalDouble floor = world.surfaceHeightBelow(sm.x, sm.y + 0.25, sm.z, 6.0);
+				if (floor.isEmpty()) {
+					smolderIt.remove();
+					continue;
+				}
+				sm.y = floor.getAsDouble() + 0.05;
+			}
+			sm.emitCooldownS -= dt;
+			if (sm.emitCooldownS <= 0.0f) {
+				sm.emitCooldownS += 0.45f;
+				if (customBillboards.size() < (MAX_BILLBOARDS * 85) / 100) {
+					double ox = (nextUnitFloat() - 0.5f) * sm.radiusM;
+					double oz = (nextUnitFloat() - 0.5f) * sm.radiusM;
+					spawnBillboard(
+						sm.x + ox, sm.y + 0.18, sm.z + oz,
+						(nextUnitFloat() - 0.5f) * 0.35f,
+						0.55f + nextUnitFloat() * 0.45f,
+						(nextUnitFloat() - 0.5f) * 0.35f,
+						0.75f, 0.22f,
+						0.34f + nextUnitFloat() * 0.14f,
+						1.40f + nextUnitFloat() * 0.48f,
+						(nextUnitFloat() - 0.5f) * 0.65f,
+						0x625E5A, 0x7E7A76,
+						0.42f, false, sm.ageS < sm.durationS * 0.55f,
+						SpriteKind.WISP,
+						2.6f + nextUnitFloat() * 1.2f
+					);
+				}
 			}
 		}
 
@@ -1495,7 +1842,9 @@ public final class MuzzleBlastPool {
 			&& trackMarks.isEmpty()
 			&& bloodDecals.isEmpty()
 			&& customBillboards.isEmpty()
-			&& dirtClods.isEmpty();
+			&& dirtClods.isEmpty()
+			&& blastFlashes.isEmpty()
+			&& craterSmolders.isEmpty();
 	}
 
 	public boolean hasAdditiveEffects() {
@@ -1542,6 +1891,14 @@ public final class MuzzleBlastPool {
 		return List.copyOf(dirtClods);
 	}
 
+	public List<BlastFlash> blastFlashes() {
+		return List.copyOf(blastFlashes);
+	}
+
+	public int craterSmolderCount() {
+		return craterSmolders.size();
+	}
+
 	public void clear() {
 		muzzleFlashes.clear();
 		shockwaveRings.clear();
@@ -1553,6 +1910,8 @@ public final class MuzzleBlastPool {
 		bloodyTrackByKey.clear();
 		customBillboards.clear();
 		dirtClods.clear();
+		blastFlashes.clear();
+		craterSmolders.clear();
 		recentShotOrigins.clear();
 	}
 

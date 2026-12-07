@@ -33,6 +33,7 @@ import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -40,6 +41,7 @@ import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbKind;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
+import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import com.sector0.client.vfx.RagdollNpcManager.LocalDetailBox;
 import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
 import com.sector0.client.vfx.RagdollNpcManager.SoldierLimb;
@@ -47,6 +49,7 @@ import com.sector0.client.vfx.RagdollNpcManager.TrackedNpc;
 import com.sector0.client.vfx.Sector0VfxRenderer.CasingQuad;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -853,7 +856,7 @@ final class VfxPoolsTest {
 		assertEquals(0xFF, (holeCenter >>> 24) & 0xFF, "penetration hole core must be fully opaque");
 		assertTrue(((holeCenter >>> 16) & 0xFF) < 16, "penetration hole core must be deep pitch black");
 		assertEquals(0, armorAtlas[0], "outer tile corners must stay fully transparent (no square edges)");
-		int hotRimCenter = armorAtlas[(32 + 16) * DecalTextureAtlas.ARMOR_ATLAS_PX + (32 + 16)];
+		int hotRimCenter = armorAtlas[16 * DecalTextureAtlas.ARMOR_ATLAS_PX + (3 * 32 + 16)];
 		assertEquals(0, (hotRimCenter >>> 24) & 0xFF, "hot molten rim must leave hollow black center transparent");
 		var restBones = com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(
 			abrams.geo(), abrams.spec(), com.sector0.client.model.VehicleRigSolver.RigPose.rest()
@@ -914,13 +917,13 @@ final class VfxPoolsTest {
 
 	@Test
 	void pixelatedVfxAtlasMuzzleAxisShockwaveAndCasingObbCollisionWork() {
-		// 1) Pixelated-hybrid 64x64 VFX sprite atlas has non-empty interior in all 4 tiles & transparent corners.
+		// 1) Pixelated-hybrid 128x128 VFX sprite atlas has non-empty interior in all 8 tiles & transparent corners.
 		int[] atlas = DecalTextureAtlas.generateVfxSpriteAtlasPixels();
 		int atlasPx = DecalTextureAtlas.VFX_ATLAS_PX;
 		int tilePx = DecalTextureAtlas.VFX_TILE_PX;
 		assertEquals(atlasPx * atlasPx, atlas.length);
 		for (int ty = 0; ty < 2; ty++) {
-			for (int tx = 0; tx < 2; tx++) {
+			for (int tx = 0; tx < 4; tx++) {
 				int x0 = tx * tilePx;
 				int y0 = ty * tilePx;
 				assertEquals(0, (atlas[y0 * atlasPx + x0] >>> 24) & 0xFF,
@@ -1049,9 +1052,11 @@ final class VfxPoolsTest {
 
 	@Test
 	void muzzleBlastPoolRaisedCapsAndBackblastConeEmitFiniteVfx() {
-		assertEquals(1400, MuzzleBlastPool.MAX_BILLBOARDS);
-		assertEquals(640, MuzzleBlastPool.MAX_SPARKS);
-		assertEquals(480, MuzzleBlastPool.MAX_DIRT_CLODS);
+		assertEquals(1800, MuzzleBlastPool.MAX_BILLBOARDS);
+		assertEquals(800, MuzzleBlastPool.MAX_SPARKS);
+		assertEquals(640, MuzzleBlastPool.MAX_DIRT_CLODS);
+		assertEquals(32, MuzzleBlastPool.MAX_BLAST_FLASHES);
+		assertEquals(16, MuzzleBlastPool.MAX_CRATER_SMOLDERS);
 		assertEquals(64, MuzzleBlastPool.MAX_SHOCKWAVES);
 		assertEquals(128, MuzzleBlastPool.MAX_MUZZLE_FLASHES);
 
@@ -1096,6 +1101,340 @@ final class VfxPoolsTest {
 			pool.step(0.05f);
 		}
 		assertTrue(pool.isEmpty(), "backblast VFX must expire cleanly within 4s");
+	}
+
+	@Test
+	void semiPixelatedAtlasesHaveDistinctVariantsSeamlessScorchAndFullVfxCoverage() {
+		// 1) 128x128 block decal atlas: 4 distinct BlastScorch + 4 distinct ShrapnelChips variants.
+		int[] blockAtlas = DecalTextureAtlas.generateBlockDecalAtlasPixels();
+		assertEquals(128 * 128, blockAtlas.length);
+		assertEquals(32, DecalTextureAtlas.TILE_PX);
+		assertEquals(128, DecalTextureAtlas.ATLAS_PX);
+		int[][] scorchTiles = new int[4][];
+		int[][] chipTiles = new int[4][];
+		for (int v = 0; v < 4; v++) {
+			scorchTiles[v] = extractTile(blockAtlas, 128, 32, v, 0);
+			chipTiles[v] = extractTile(blockAtlas, 128, 32, v, 1);
+			// Seamless soot must vary across the outer border ring (not a uniform centered circle).
+			int minBorderA = 255;
+			int maxBorderA = 0;
+			for (int i = 0; i < 32; i++) {
+				int aTop = (scorchTiles[v][i] >>> 24) & 0xFF;
+				int aBot = (scorchTiles[v][31 * 32 + i] >>> 24) & 0xFF;
+				int aL = (scorchTiles[v][i * 32] >>> 24) & 0xFF;
+				int aR = (scorchTiles[v][i * 32 + 31] >>> 24) & 0xFF;
+				minBorderA = Math.min(minBorderA, Math.min(Math.min(aTop, aBot), Math.min(aL, aR)));
+				maxBorderA = Math.max(maxBorderA, Math.max(Math.max(aTop, aBot), Math.max(aL, aR)));
+			}
+			assertTrue(maxBorderA > minBorderA || v % 2 == 0, "scorch variant " + v + " should have organic irregular edges");
+		}
+		boolean anyEdgeBridging = false;
+		for (int v = 0; v < 4; v++) {
+			for (int i = 0; i < 32; i++) {
+				if (((scorchTiles[v][i] >>> 24) & 0xFF) > 0 || ((scorchTiles[v][i * 32] >>> 24) & 0xFF) > 0) {
+					anyEdgeBridging = true;
+				}
+			}
+			for (int o = v + 1; o < 4; o++) {
+				assertFalse(Arrays.equals(scorchTiles[v], scorchTiles[o]), "BlastScorch variants " + v + " and " + o + " must differ");
+				assertFalse(Arrays.equals(chipTiles[v], chipTiles[o]), "ShrapnelChips variants " + v + " and " + o + " must differ");
+			}
+		}
+		assertTrue(anyEdgeBridging, "at least one BlastScorch variant should softly bridge tile edges to prevent polka-dot gaps");
+
+		// 2) 128x128 armor damage atlas: 3 KineticAp, 2 HEAT + 1 HE, 3 asymmetric Ricochet (+U > -U), 3 Autocannon.
+		int[] armorAtlas = DecalTextureAtlas.generateArmorDamageAtlasPixels();
+		assertEquals(128 * 128, armorAtlas.length);
+		assertEquals(128, DecalTextureAtlas.ARMOR_ATLAS_PX);
+		int[][] apTiles = new int[3][];
+		int[][] ricTiles = new int[3][];
+		int[][] acTiles = new int[3][];
+		for (int v = 0; v < 3; v++) {
+			apTiles[v] = extractTile(armorAtlas, 128, 32, v, 0);
+			ricTiles[v] = extractTile(armorAtlas, 128, 32, v, 2);
+			acTiles[v] = extractTile(armorAtlas, 128, 32, v, 3);
+			assertEquals(0, (apTiles[v][0] >>> 24) & 0xFF, "AP tile corner must be transparent");
+			assertEquals(0, (ricTiles[v][0] >>> 24) & 0xFF, "Ricochet tile corner must be transparent");
+			assertEquals(0, (acTiles[v][0] >>> 24) & 0xFF, "Autocannon tile corner must be transparent");
+			int centerPx = apTiles[v][16 * 32 + 16];
+			assertEquals(0xFF, (centerPx >>> 24) & 0xFF, "AP penetration bore center must be opaque");
+			assertTrue(((centerPx >>> 16) & 0xFF) < 16, "AP penetration bore center must be deep black");
+
+			// Verify forward-biased ricochet asymmetry (+U half brighter/wider than -U entry half).
+			long negMass = 0L;
+			long posMass = 0L;
+			for (int py = 0; py < 32; py++) {
+				for (int px = 0; px < 32; px++) {
+					int argb = ricTiles[v][py * 32 + px];
+					int a = (argb >>> 24) & 0xFF;
+					int lum = (argb >>> 16) & 0xFF;
+					if (px < 15) {
+						negMass += (long) a * lum;
+					} else if (px >= 17) {
+						posMass += (long) a * lum;
+					}
+				}
+			}
+			assertTrue(posMass > negMass, "ricochet variant " + v + " must have wider/brighter +U exit burr than -U entry");
+		}
+		for (int v = 0; v < 3; v++) {
+			for (int o = v + 1; o < 3; o++) {
+				assertFalse(Arrays.equals(apTiles[v], apTiles[o]), "KineticAp variants must differ");
+				assertFalse(Arrays.equals(ricTiles[v], ricTiles[o]), "Ricochet variants must differ");
+				assertFalse(Arrays.equals(acTiles[v], acTiles[o]), "Autocannon variants must differ");
+			}
+		}
+		int[] heat0 = extractTile(armorAtlas, 128, 32, 0, 1);
+		int[] heat1 = extractTile(armorAtlas, 128, 32, 1, 1);
+		assertFalse(Arrays.equals(heat0, heat1), "HEAT variants must differ");
+		assertEquals(0xFF, (heat0[16 * 32 + 16] >>> 24) & 0xFF, "HEAT pinhole center must be opaque");
+		assertTrue(((heat0[16 * 32 + 16] >>> 16) & 0xFF) < 16, "HEAT pinhole center must be pitch black");
+
+		// Distinct UV bounds per shell style & hot-rim helpers.
+		assertFalse(Arrays.equals(
+			DecalTextureAtlas.armorDecalUvBounds(VehicleHitDecal.SHELL_STYLE_KINETIC_AP, ImpactKind.PENETRATION, 0),
+			DecalTextureAtlas.armorDecalUvBounds(VehicleHitDecal.SHELL_STYLE_HEAT, ImpactKind.PENETRATION, 0)
+		));
+		assertFalse(Arrays.equals(
+			DecalTextureAtlas.armorHotRimUvBounds(VehicleHitDecal.SHELL_STYLE_KINETIC_AP, ImpactKind.PENETRATION),
+			DecalTextureAtlas.armorHotRimUvBounds(VehicleHitDecal.SHELL_STYLE_KINETIC_AP, ImpactKind.RICOCHET)
+		));
+
+		// 3) 128x128 VFX sprite atlas covering all 8 SpriteKind entries.
+		int[] vfxAtlas = DecalTextureAtlas.generateVfxSpriteAtlasPixels();
+		assertEquals(128 * 128, vfxAtlas.length);
+		assertEquals(8, SpriteKind.values().length);
+		for (SpriteKind kind : SpriteKind.values()) {
+			float[] uv = DecalTextureAtlas.vfxUvBounds(kind);
+			int tx = Math.round(uv[0] * 4.0f);
+			int ty = Math.round(uv[1] * 4.0f);
+			int[] tile = extractTile(vfxAtlas, 128, 32, tx, ty);
+			assertEquals(0, (tile[0] >>> 24) & 0xFF, "VFX sprite " + kind + " corner must be transparent");
+			int visible = 0;
+			for (int px : tile) {
+				if (((px >>> 24) & 0xFF) >= 32) {
+					visible++;
+				}
+			}
+			assertTrue(visible >= 40, "VFX sprite " + kind + " must have >= 40 visible pixels, got " + visible);
+		}
+
+		// 4) Block decal variant/rotation hash produces all 4 variants and multiple rotations across a 6x6 floor patch.
+		Set<Integer> variants = new HashSet<>();
+		Set<Integer> rots = new HashSet<>();
+		for (int bx = 0; bx <= 5; bx++) {
+			for (int bz = 0; bz <= 5; bz++) {
+				variants.add(Sector0VfxRenderer.computeBlockDecalVariant(bx, -63, bz, 1));
+				rots.add(Sector0VfxRenderer.computeBlockDecalRotSteps(bx, -63, bz, 1));
+			}
+		}
+		assertEquals(4, variants.size(), "expected all 4 block decal variants across 6x6 patch");
+		assertTrue(rots.size() >= 3, "expected varied decal rotations across 6x6 patch, got " + rots.size());
+	}
+
+	@Test
+	void blastVisualScaleAndMultiPhaseArchetypesDifferByYieldAndTarget() {
+		float sHeat = Sector0ParticleEmitter.computeBlastVisualScale(1.6f);
+		float s155 = Sector0ParticleEmitter.computeBlastVisualScale(11.3f);
+		float sHimars = Sector0ParticleEmitter.computeBlastVisualScale(23.0f);
+		assertTrue(sHeat >= 0.55f && sHeat < s155 && s155 < sHimars && sHimars <= 2.45f,
+			"expected monotonic blast scale in [0.55, 2.45]: " + sHeat + ", " + s155 + ", " + sHimars);
+		assertEquals(0.55f, Sector0ParticleEmitter.computeBlastVisualScale(0.01f), 1e-4f);
+		assertEquals(2.45f, Sector0ParticleEmitter.computeBlastVisualScale(500.0f), 1e-4f);
+
+		// 1) 155mm HE terrain impact -> BlastFlash >= 70m, SHOCK_DOME, EJECTA_PLUME, lingering SMOKE >= 8s, DirtClods, CraterSmolder -> WISP.
+		MuzzleBlastPool terrainPool = new MuzzleBlastPool();
+		ProjectileImpact heGround = new ProjectileImpact(
+			1001, new double[] {0.0, -60.0, -25.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.TERRAIN_BLAST, Optional.empty(), new float[] {0f, -0.7f, -0.714f}, 155.0f, 11.3f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(terrainPool, heGround, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(terrainPool.blastFlashes().stream().anyMatch(f -> f.rangeM() >= 70.0f),
+			"155mm HE must spawn BlastFlash with range >= 70m");
+		assertTrue(terrainPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SHOCK_DOME),
+			"155mm HE must spawn SHOCK_DOME");
+		assertTrue(terrainPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.EJECTA_PLUME),
+			"155mm HE terrain impact must spawn EJECTA_PLUME");
+		assertTrue(terrainPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SMOKE && b.lifetimeS() >= 8.0f),
+			"155mm HE must spawn lingering SMOKE >= 8s");
+		assertFalse(terrainPool.dirtClods().isEmpty(), "155mm HE terrain impact must spawn DirtClods");
+		assertTrue(terrainPool.craterSmolderCount() >= 1, "155mm HE terrain impact must spawn CraterSmolder");
+		long wispsBefore = terrainPool.customBillboards().stream().filter(b -> b.spriteKind() == SpriteKind.WISP).count();
+		for (int i = 0; i < 20; i++) {
+			terrainPool.step(0.05f, FLAT_FLOOR_Y_NEG60);
+		}
+		long wispsAfter = terrainPool.customBillboards().stream().filter(b -> b.spriteKind() == SpriteKind.WISP).count();
+		assertTrue(wispsAfter > wispsBefore, "CraterSmolder must emit WISP billboards over 1.0 s");
+
+		// 2) Direct 155mm HE hit on vehicle -> BlastFlash, SHOCK_DOME, FIRE, SMOKE >= 6s, 0 EJECTA_PLUME, 0 CraterSmolder.
+		MuzzleBlastPool vehPool = new MuzzleBlastPool();
+		ProjectileImpact heVeh = new ProjectileImpact(
+			1002, new double[] {0.0, -58.5, -25.0}, new float[] {0f, 0f, 1f},
+			ImpactKind.PENETRATION, Optional.of(1), new float[] {0f, -0.2f, -0.98f}, 155.0f, 11.3f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(vehPool, heVeh, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertFalse(vehPool.blastFlashes().isEmpty(), "direct 155mm HE on armor must spawn BlastFlash");
+		assertTrue(vehPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SHOCK_DOME));
+		assertTrue(vehPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.FIRE));
+		assertTrue(vehPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SMOKE && b.lifetimeS() >= 6.0f));
+		assertEquals(0, vehPool.customBillboards().stream().filter(b -> b.spriteKind() == SpriteKind.EJECTA_PLUME).count(),
+			"direct vehicle hit must NOT spawn soil EJECTA_PLUME");
+		assertEquals(0, vehPool.craterSmolderCount(), "direct vehicle hit must NOT spawn CraterSmolder");
+
+		// 3) Kinetic 120mm APFSDS hitting dirt -> EJECTA_PLUME + DirtClods, 0 FIRE, 0 BlastFlash.
+		MuzzleBlastPool apPool = new MuzzleBlastPool();
+		ProjectileImpact apDirt = new ProjectileImpact(
+			1003, new double[] {0.0, -60.0, -25.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.NON_PENETRATION, Optional.empty(), new float[] {0f, -0.15f, -0.988f}, 120.0f, 0.0f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(apPool, apDirt, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(apPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.EJECTA_PLUME),
+			"120mm APFSDS terrain impact must spawn tall dirt EJECTA_PLUME");
+		assertFalse(apPool.dirtClods().isEmpty(), "120mm APFSDS terrain impact must spawn DirtClods");
+		assertEquals(0, apPool.customBillboards().stream().filter(b -> b.spriteKind() == SpriteKind.FIRE).count(),
+			"kinetic APFSDS must spawn 0 FIRE billboards");
+		assertTrue(apPool.blastFlashes().isEmpty(), "kinetic APFSDS must spawn 0 BlastFlash lights");
+	}
+
+	@Test
+	void ricochetSparksConcentrateAlongGrazingTangentAndSurviveDegenerateInDir() {
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		ProjectileImpact ric = new ProjectileImpact(
+			2001, new double[] {0.0, -58.5, -15.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.RICOCHET, Optional.of(2), new float[] {0.966f, -0.259f, 0f}, 120.0f, 0.0f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(pool, ric, false, 15.0, FLAT_FLOOR_Y_NEG60);
+		assertFalse(pool.sparkStreaks().isEmpty(), "ricochet must spawn directional sparks");
+		double dotSum = 0.0;
+		for (var sp : pool.sparkStreaks()) {
+			double len = Math.sqrt(sp.vx() * sp.vx() + sp.vy() * sp.vy() + sp.vz() * sp.vz());
+			assertTrue(Double.isFinite(len) && len > 1e-3);
+			dotSum += sp.vx() / len;
+		}
+		double avgDot = dotSum / pool.sparkStreaks().size();
+		assertTrue(avgDot > 0.65, "ricochet sparks must concentrate along +X grazing tangent, avgDot=" + avgDot);
+		assertTrue(pool.blastFlashes().stream().anyMatch(f -> f.rangeM() <= 18.0f),
+			"ricochet must spawn brief compact BlastFlash (range <= 18m)");
+
+		// Review Focus #3: degenerate inDir=[0,0,0] must produce finite spark velocities and zero NaNs.
+		MuzzleBlastPool degenPool = new MuzzleBlastPool();
+		degenPool.spawnDirectionalImpactSparks(0, -58.5, -15, 0, 1, 0, 0, 0, 0, ImpactKind.RICOCHET, 1.0f, 1.0f);
+		assertFalse(degenPool.sparkStreaks().isEmpty());
+		for (var sp : degenPool.sparkStreaks()) {
+			assertTrue(Float.isFinite(sp.vx()) && Float.isFinite(sp.vy()) && Float.isFinite(sp.vz()));
+		}
+	}
+
+	@Test
+	void blastFlashTwoStageDecayTransitionsFromWhitePeakToWarmOrangeTail() {
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		pool.spawnBlastFlash(0.0, -59.0, -20.0, 75.0f, 4.0f, 0.24f);
+		assertEquals(1, pool.blastFlashes().size());
+		pool.step(0.02f);
+		MuzzleBlastPool.BlastFlash f = pool.blastFlashes().getFirst();
+		assertTrue(f.currentB(0.0f) > 0.55f, "early flash peak must be bright white-gold, B=" + f.currentB(0.0f));
+		pool.step(0.14f);
+		assertTrue(f.currentR(0.0f) > f.currentG(0.0f) && f.currentG(0.0f) > f.currentB(0.0f),
+			"late flash tail must shift to warm orange-red: R=" + f.currentR(0.0f) + " G=" + f.currentG(0.0f) + " B=" + f.currentB(0.0f));
+		assertTrue(f.currentIntensity(0.0f) < 4.0f * 0.4f,
+			"late flash intensity must drop below 40% peak, got " + f.currentIntensity(0.0f));
+	}
+
+	@Test
+	void grad40RocketSalvoRespectsAdaptiveLodAndPoolCaps() {
+		// Review Focus #4: 40 consecutive BM-21 Grad (6.4 kg) impacts at 40 m stay within caps and preserve flash + smoke.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		boolean droppedBelowHalf = false;
+		for (int i = 0; i < 40; i++) {
+			ProjectileImpact rocket = new ProjectileImpact(
+				3000 + i,
+				new double[] {(i % 8) * 3.0 - 12.0, -60.0, -40.0 - (i / 8) * 3.0},
+				new float[] {0f, 1f, 0f},
+				ImpactKind.TERRAIN_BLAST, Optional.empty(),
+				new float[] {0f, -0.82f, -0.57f}, 122.0f, 6.4f
+			);
+			Sector0ParticleEmitter.emitImpactVfxForTest(pool, rocket, false, 40.0, FLAT_FLOOR_Y_NEG60);
+			if (pool.customBillboards().size() > MuzzleBlastPool.MAX_BILLBOARDS / 2
+				&& pool.computeAdaptiveBudgetScale(40.0) < 0.5f) {
+				droppedBelowHalf = true;
+			}
+			assertTrue(pool.customBillboards().size() <= MuzzleBlastPool.MAX_BILLBOARDS);
+			assertTrue(pool.blastFlashes().size() <= MuzzleBlastPool.MAX_BLAST_FLASHES);
+			assertTrue(pool.dirtClods().size() <= MuzzleBlastPool.MAX_DIRT_CLODS);
+			assertTrue(pool.sparkStreaks().size() <= MuzzleBlastPool.MAX_SPARKS);
+		}
+		assertTrue(droppedBelowHalf, "adaptive budget scale must drop < 0.5 once billboard pool exceeds 50%");
+		assertFalse(pool.blastFlashes().isEmpty(), "salvo impacts must preserve BlastFlash lights");
+		assertTrue(pool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SMOKE),
+			"salvo impacts must preserve rising SMOKE plumes");
+
+		// Far distance LOD: at 220 m budgetScale <= 0.36 and 0 DirtClods spawned.
+		MuzzleBlastPool farPool = new MuzzleBlastPool();
+		assertTrue(farPool.computeAdaptiveBudgetScale(220.0) <= 0.36f,
+			"220m distance budgetScale must be <= 0.36, got " + farPool.computeAdaptiveBudgetScale(220.0));
+		ProjectileImpact farRocket = new ProjectileImpact(
+			3999, new double[] {0.0, -60.0, -220.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.TERRAIN_BLAST, Optional.empty(), new float[] {0f, -0.8f, -0.6f}, 122.0f, 6.4f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(farPool, farRocket, false, 220.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(farPool.dirtClods().isEmpty(), "220m far explosion must spawn 0 DirtClods");
+		assertTrue(farPool.sparkStreaks().isEmpty(), "220m far explosion must spawn 0 SparkStreaks");
+	}
+
+	@Test
+	void craterSmolderResettlesOntoExcavatedFloorAndSparksRespectTerrainAndExplosiveArmorHits() {
+		// 1) CraterSmolder spawned on pre-crater top (y=-60) resettles onto excavated floor (y=-62) and emits wisps;
+		//    prunes only if void (> 6 blocks empty).
+		final int[] floorTopY = {-60};
+		SolidBlockQuery dynamicCraterFloor = (bx, by, bz) -> by < floorTopY[0];
+		MuzzleBlastPool smolderPool = new MuzzleBlastPool();
+		smolderPool.spawnCraterSmolder(0.5, -59.95, 0.5, 2.0f, 5.0f);
+		// Excavate 2 blocks on tick 1 before first wisp emission (0.22 s).
+		floorTopY[0] = -62;
+		for (int i = 0; i < 12; i++) {
+			smolderPool.step(0.05f, dynamicCraterFloor);
+		}
+		assertEquals(1, smolderPool.craterSmolderCount(), "CraterSmolder must resettle onto newly excavated crater bottom");
+		var wisps = smolderPool.customBillboards().stream()
+			.filter(b -> b.spriteKind() == SpriteKind.WISP)
+			.toList();
+		assertFalse(wisps.isEmpty(), "resettled CraterSmolder must emit rising WISP puffs");
+		assertTrue(wisps.stream().allMatch(w -> w.y() < -60.5),
+			"resettled CraterSmolder wisps must originate near excavated floor y=-62");
+		// Void below > 6 blocks prunes the smolder immediately.
+		floorTopY[0] = -80;
+		smolderPool.step(0.05f, dynamicCraterFloor);
+		assertEquals(0, smolderPool.craterSmolderCount(), "CraterSmolder over deep void must be pruned");
+
+		// 2) Soft-dirt kinetic APFSDS strike spawns ZERO sparks; sparkable stone spawns sparks within 96 m.
+		MuzzleBlastPool dirtPool = new MuzzleBlastPool();
+		ProjectileImpact apDirt = new ProjectileImpact(
+			4001, new double[] {0.0, -60.0, -25.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.NON_PENETRATION, Optional.empty(), new float[] {0f, -0.3f, -0.95f}, 120.0f, 0.0f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(dirtPool, apDirt, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(dirtPool.sparkStreaks().isEmpty(), "soft dirt kinetic impact must spawn 0 sparks");
+
+		// 3) Direct 155 mm HE NON_PENETRATION on heavy armor spawns full warhead spark shower (>= 18), not weak 10.
+		MuzzleBlastPool armorHePool = new MuzzleBlastPool();
+		ProjectileImpact heArmorNonPen = new ProjectileImpact(
+			4002, new double[] {0.0, -58.5, -25.0}, new float[] {0f, 0.2f, 0.98f},
+			ImpactKind.NON_PENETRATION, Optional.of(1), new float[] {0f, -0.1f, -0.99f}, 155.0f, 11.3f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(armorHePool, heArmorNonPen, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(armorHePool.sparkStreaks().size() >= 18,
+			"155mm HE NON_PENETRATION on armor must spawn warhead-scaled sparks (>= 18), got "
+				+ armorHePool.sparkStreaks().size());
+	}
+
+	private static int[] extractTile(int[] atlas, int atlasPx, int tilePx, int tx, int ty) {
+		int[] tile = new int[tilePx * tilePx];
+		int x0 = tx * tilePx;
+		int y0 = ty * tilePx;
+		for (int y = 0; y < tilePx; y++) {
+			System.arraycopy(atlas, (y0 + y) * atlasPx + x0, tile, y * tilePx, tilePx);
+		}
+		return tile;
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {
