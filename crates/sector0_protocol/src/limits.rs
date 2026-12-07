@@ -63,3 +63,24 @@ pub const MAX_MAP_TILE_BYTES: usize = 16_384;
 
 /// Maximum UTF-8 byte length for a 3D ordnance model identifier on the wire.
 pub const MAX_ORDNANCE_ID_LEN: usize = 64;
+
+/// Maximum spectrum activity peaks in `RadioSpectrumSnapshotMsg`.
+pub const MAX_SPECTRUM_PEAKS: usize = 16;
+
+/// Maximum jammed frequency bands in `RadioSpectrumSnapshotMsg`.
+pub const MAX_JAMMED_BANDS: usize = 8;
+
+/// Maximum nearby vehicle radio visuals in `RadioStateSyncMsg`.
+pub const MAX_NEARBY_VEHICLE_RADIOS: usize = 16;
+
+/// Maximum nearby peer radio visuals in `RadioStateSyncMsg`.
+pub const MAX_PEER_RADIO_VISUALS: usize = 32;
+
+/// Maximum active/destroyed EW jammers in `EwJammerRadioSyncMsg`.
+pub const MAX_RADIO_JAMMERS: usize = 32;
+
+/// Minimum supported radio / EW carrier frequency in kHz (`30.000 MHz`).
+pub const RADIO_FREQ_MIN_KHZ: u32 = 30_000;
+
+/// Maximum supported radio / EW carrier frequency in kHz (`108.000 MHz`).
+pub const RADIO_FREQ_MAX_KHZ: u32 = 108_000;

@@ -1,8 +1,10 @@
 use sector0_protocol::limits::{
     MAX_AMMO_SLOTS, MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_EXTRA_TARGETS, MAX_GUIDED_UPDATES,
-    MAX_LASER_SPOTS, MAX_MAP_BLIPS, MAX_MAP_TILE_BYTES, MAX_MAP_TILE_REQUESTS, MAX_MRSI_ROUNDS,
-    MAX_ORDNANCE_ID_LEN, MAX_RAGDOLL_NPCS, MAX_SEAT_OCCUPANTS, MAX_SERVERBOUND_FRAME,
-    MAX_SPALL_RAYS, MAX_STR_LEN, MAX_WEAPONS, MAX_WHEELS_PER_SIDE,
+    MAX_JAMMED_BANDS, MAX_LASER_SPOTS, MAX_MAP_BLIPS, MAX_MAP_TILE_BYTES, MAX_MAP_TILE_REQUESTS,
+    MAX_MRSI_ROUNDS, MAX_NEARBY_VEHICLE_RADIOS, MAX_ORDNANCE_ID_LEN, MAX_PEER_RADIO_VISUALS,
+    MAX_RADIO_JAMMERS, MAX_RAGDOLL_NPCS, MAX_SEAT_OCCUPANTS, MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS,
+    MAX_SPECTRUM_PEAKS, MAX_STR_LEN, MAX_WEAPONS, MAX_WHEELS_PER_SIDE, RADIO_FREQ_MAX_KHZ,
+    RADIO_FREQ_MIN_KHZ,
 };
 use sector0_protocol::messages::*;
 use sector0_protocol::{
@@ -175,6 +177,14 @@ fn protocol_constants_match_contract() {
     assert_eq!(EXT_FLAG_FCC_DISABLED, 1 << 7);
     assert_eq!(EXT_FLAG_JACK_DISABLED, 1 << 8);
     assert_eq!(EXT_FLAG_POD_DISABLED, 1 << 9);
+    assert_eq!(EXT_FLAG_EW_JAMMER_MOUNTED, 1 << 10);
+    assert_eq!(MAX_SPECTRUM_PEAKS, 16);
+    assert_eq!(MAX_JAMMED_BANDS, 8);
+    assert_eq!(MAX_NEARBY_VEHICLE_RADIOS, 16);
+    assert_eq!(MAX_PEER_RADIO_VISUALS, 32);
+    assert_eq!(MAX_RADIO_JAMMERS, 32);
+    assert_eq!(RADIO_FREQ_MIN_KHZ, 30_000);
+    assert_eq!(RADIO_FREQ_MAX_KHZ, 108_000);
 }
 
 #[test]
@@ -2456,4 +2466,797 @@ fn golden_v2_hex_vectors_for_java_parity() {
         );
         assert_eq!(decode_server(&bytes).unwrap(), msg);
     }
+}
+
+#[test]
+fn roundtrips_and_matches_golden_hex_for_radio_and_ew_messages() {
+    let client_vectors: Vec<(&str, ClientMessage, &str)> = vec![
+        (
+            "client_0x15_radio_device_control",
+            ClientMessage::RadioDeviceControl(RadioDeviceControlMsg {
+                target: 1,
+                vehicle_id: 7,
+                power_on: true,
+                freq_khz: 88_000,
+                volume_01: 0.75,
+                squelch_on: true,
+                scan_request: false,
+            }),
+            "000215010000000701000157c03f4000000100",
+        ),
+        (
+            "client_0x16_radio_ptt_state",
+            ClientMessage::RadioPttState(RadioPttStateMsg { transmitting: true }),
+            "00021601",
+        ),
+        (
+            "client_0x17_ew_jammer_config",
+            ClientMessage::EwJammerConfig(EwJammerConfigMsg {
+                jammer_id: 42,
+                active: true,
+                jam_mode: 1,
+                center_freq_khz: 88_000,
+                bandwidth_khz: 500,
+            }),
+            "0002170000002a0101000157c001f4",
+        ),
+        (
+            "client_0x18_ew_jammer_mount_action",
+            ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+                action: 0,
+                target_jammer_id: 9,
+                vehicle_id: 7,
+                eye_pos: [10.5, 64.0, -20.25],
+                look_dir: [0.0, -0.25, -1.0],
+            }),
+            "00021800000000090000000740250000000000004050000000000000c03440000000000000000000be800000bf800000",
+        ),
+        (
+            "client_0x19_radio_udp_auth_request",
+            ClientMessage::RadioUdpAuthRequest(RadioUdpAuthRequestMsg {
+                client_nonce: 0x1234_5678,
+            }),
+            "00021912345678",
+        ),
+    ];
+
+    for (name, msg, expected_hex) in client_vectors {
+        let bytes = encode_client(&msg).unwrap();
+        assert!(bytes.len() <= MAX_SERVERBOUND_FRAME);
+        assert_eq!(
+            to_lower_hex(&bytes),
+            expected_hex,
+            "hex mismatch for {name}"
+        );
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+        for len in 0..bytes.len() {
+            assert!(
+                decode_client(&bytes[..len]).is_err(),
+                "truncated {name} len={len} should fail"
+            );
+        }
+    }
+
+    let server_vectors: Vec<(&str, ServerMessage, &str)> = vec![
+        (
+            "server_0x21_radio_udp_session",
+            ServerMessage::RadioUdpSession(RadioUdpSessionMsg {
+                udp_port: 25565,
+                session_token: 0x0102_0304_0506_0708,
+                sample_rate_hz: 16_000,
+                frame_ms: 40,
+            }),
+            "00022163dd01020304050607083e8028",
+        ),
+        (
+            "server_0x22_radio_state_sync",
+            ServerMessage::RadioStateSync(RadioStateSyncMsg {
+                handheld_present: true,
+                handheld_power: true,
+                handheld_freq_khz: 47_300,
+                handheld_vol: 0.5,
+                handheld_squelch: true,
+                handheld_tx: false,
+                handheld_scanning: false,
+                nearby_vehicle_radios: vec![VehicleRadioVisual {
+                    vehicle_id: 7,
+                    power_on: true,
+                    freq_khz: 88_000,
+                    vol_01: 0.75,
+                    scanning: true,
+                }],
+                active_peers_tx: vec![PeerRadioVisual {
+                    entity_id: 101,
+                    radio_held: true,
+                    radio_power: true,
+                    handheld_vol_u8: 200,
+                    tx_active: true,
+                    jammer_held: false,
+                }],
+            }),
+            "00022201010000b8c43f000000010000010000000701000157c03f4000000101000000650101c80100",
+        ),
+        (
+            "server_0x23_radio_spectrum_snapshot",
+            ServerMessage::RadioSpectrumSnapshot(RadioSpectrumSnapshotMsg {
+                device_kind: 1,
+                signal_q: 0.75,
+                detune_01: 0.125,
+                jammer_01: 0.25,
+                rx_kind: 1,
+                peaks: vec![SpectrumPeak {
+                    freq_khz: 88_000,
+                    strength_u8: 220,
+                    kind: 1,
+                }],
+                jammed_bands: vec![JammedBand {
+                    center_khz: 88_000,
+                    half_bw_khz: 500,
+                    intensity_u8: 180,
+                }],
+            }),
+            "000223013f4000003e0000003e8000000101000157c0dc0101000157c001f4b4",
+        ),
+        (
+            "server_0x24_radio_scan_result",
+            ServerMessage::RadioScanResult(RadioScanResultMsg {
+                target: 0,
+                state: 1,
+                current_freq_khz: 88_000,
+            }),
+            "0002240001000157c0",
+        ),
+        (
+            "server_0x25_ew_jammer_radio_sync",
+            ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+                jammers: vec![EwJammerEntry {
+                    jammer_id: 3,
+                    owner_entity_id: 101,
+                    team_id: 1,
+                    placement_mode: 2,
+                    active: true,
+                    jam_mode: 1,
+                    center_freq_khz: 88_000,
+                    half_bw_khz: 500,
+                    pos: [10.5, 64.0, -20.25],
+                    yaw_rad: 0.5,
+                    attach_vehicle_id: 7,
+                    attach_bone: "cab".into(),
+                    attach_local_pos: [0.0, 1.5, -0.5],
+                    attach_local_normal: [0.0, 1.0, 0.0],
+                    radius_m: 350.0,
+                    battery_ratio: -1.0,
+                    hp_ratio: 0.75,
+                    just_destroyed: false,
+                }],
+            }),
+            "00022501000000030000006501020101000157c001f440250000000000004050000000000000c0344000000000003f000000000000070003636162000000003fc00000bf000000000000003f8000000000000043af0000bf8000003f40000000",
+        ),
+    ];
+
+    for (name, msg, expected_hex) in server_vectors {
+        let bytes = encode_server(&msg).unwrap();
+        assert!(bytes.len() <= MAX_CLIENTBOUND_FRAME);
+        assert_eq!(
+            to_lower_hex(&bytes),
+            expected_hex,
+            "hex mismatch for {name}"
+        );
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+        for len in 0..bytes.len() {
+            assert!(
+                decode_server(&bytes[..len]).is_err(),
+                "truncated {name} len={len} should fail"
+            );
+        }
+    }
+
+    // Additional boundary round-trips (empty lists, battery_ratio in 0..=1, min/max freq & bw, 64B attach_bone)
+    let boundary_client = [
+        ClientMessage::RadioDeviceControl(RadioDeviceControlMsg {
+            target: 0,
+            vehicle_id: 0,
+            power_on: false,
+            freq_khz: RADIO_FREQ_MIN_KHZ,
+            volume_01: 0.0,
+            squelch_on: false,
+            scan_request: true,
+        }),
+        ClientMessage::RadioDeviceControl(RadioDeviceControlMsg {
+            target: 1,
+            vehicle_id: u32::MAX,
+            power_on: true,
+            freq_khz: RADIO_FREQ_MAX_KHZ,
+            volume_01: 1.0,
+            squelch_on: true,
+            scan_request: false,
+        }),
+        ClientMessage::EwJammerConfig(EwJammerConfigMsg {
+            jammer_id: 0,
+            active: false,
+            jam_mode: 2,
+            center_freq_khz: RADIO_FREQ_MAX_KHZ,
+            bandwidth_khz: 24_000,
+        }),
+    ];
+    for msg in boundary_client {
+        let bytes = encode_client(&msg).unwrap();
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+    }
+
+    let boundary_server = [
+        ServerMessage::RadioStateSync(RadioStateSyncMsg {
+            handheld_present: false,
+            handheld_power: false,
+            handheld_freq_khz: RADIO_FREQ_MIN_KHZ,
+            handheld_vol: 0.0,
+            handheld_squelch: false,
+            handheld_tx: false,
+            handheld_scanning: false,
+            nearby_vehicle_radios: Vec::new(),
+            active_peers_tx: Vec::new(),
+        }),
+        ServerMessage::RadioSpectrumSnapshot(RadioSpectrumSnapshotMsg {
+            device_kind: 0,
+            signal_q: 0.0,
+            detune_01: 1.0,
+            jammer_01: 1.0,
+            rx_kind: 0,
+            peaks: Vec::new(),
+            jammed_bands: Vec::new(),
+        }),
+        ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+            jammers: vec![EwJammerEntry {
+                jammer_id: 1,
+                owner_entity_id: 2,
+                team_id: 0,
+                placement_mode: 0,
+                active: false,
+                jam_mode: 0,
+                center_freq_khz: RADIO_FREQ_MIN_KHZ,
+                half_bw_khz: 24_000,
+                pos: [0.0; 3],
+                yaw_rad: 0.0,
+                attach_vehicle_id: 0,
+                attach_bone: "b".repeat(64),
+                attach_local_pos: [0.0; 3],
+                attach_local_normal: [0.0, 1.0, 0.0],
+                radius_m: 0.0,
+                battery_ratio: 0.5,
+                hp_ratio: 1.0,
+                just_destroyed: true,
+            }],
+        }),
+        ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+            jammers: Vec::new(),
+        }),
+    ];
+    for msg in boundary_server {
+        let bytes = encode_server(&msg).unwrap();
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+}
+
+#[test]
+fn validates_radio_ew_bounds_tags_floats_caps_and_reserved_uav_gaps() {
+    // 1. Reserved UAV discriminant gaps MUST remain UnknownDiscriminant (Pre-flight Ruling 2)
+    for gap in (0x0C_u8..=0x14_u8).chain([0x1A_u8]) {
+        assert_eq!(
+            decode_client(&[0x00, 0x02, gap]),
+            Err(ProtocolError::UnknownDiscriminant(gap))
+        );
+    }
+    for gap in (0x17_u8..=0x1A_u8)
+        .chain(0x1C_u8..=0x20_u8)
+        .chain([0x26_u8])
+    {
+        assert_eq!(
+            decode_server(&[0x00, 0x02, gap]),
+            Err(ProtocolError::UnknownDiscriminant(gap))
+        );
+    }
+
+    // 2. RadioDeviceControl (0x15): target, freq_khz, volume_01 (NaN, Inf, <0, >1)
+    let base_ctrl = RadioDeviceControlMsg {
+        target: 0,
+        vehicle_id: 0,
+        power_on: true,
+        freq_khz: 88_000,
+        volume_01: 0.5,
+        squelch_on: true,
+        scan_request: false,
+    };
+    let mut m = base_ctrl;
+    m.target = 2;
+    assert_eq!(
+        encode_client(&ClientMessage::RadioDeviceControl(m)),
+        Err(ProtocolError::InvalidTag {
+            field: "target",
+            value: 2
+        })
+    );
+    for bad_freq in [29_999_u32, 108_001_u32] {
+        let mut m = base_ctrl;
+        m.freq_khz = bad_freq;
+        assert_eq!(
+            encode_client(&ClientMessage::RadioDeviceControl(m)),
+            Err(ProtocolError::OutOfRange { field: "freq_khz" })
+        );
+    }
+    for bad_nan in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut m = base_ctrl;
+        m.volume_01 = bad_nan;
+        assert_eq!(
+            encode_client(&ClientMessage::RadioDeviceControl(m)),
+            Err(ProtocolError::NonFiniteFloat { field: "volume_01" })
+        );
+    }
+    for bad_vol in [-0.01_f32, 1.01_f32] {
+        let mut m = base_ctrl;
+        m.volume_01 = bad_vol;
+        assert_eq!(
+            encode_client(&ClientMessage::RadioDeviceControl(m)),
+            Err(ProtocolError::OutOfRange { field: "volume_01" })
+        );
+    }
+    // Raw wire validation for 0x15 decode
+    let valid_ctrl = encode_client(&ClientMessage::RadioDeviceControl(base_ctrl)).unwrap();
+    let mut raw = valid_ctrl.clone();
+    raw[3] = 2;
+    assert_eq!(
+        decode_client(&raw),
+        Err(ProtocolError::InvalidTag {
+            field: "target",
+            value: 2
+        })
+    );
+    let mut raw = valid_ctrl.clone();
+    raw[9..13].copy_from_slice(&29_999_u32.to_be_bytes());
+    assert_eq!(
+        decode_client(&raw),
+        Err(ProtocolError::OutOfRange { field: "freq_khz" })
+    );
+    let mut raw = valid_ctrl.clone();
+    raw[9..13].copy_from_slice(&108_001_u32.to_be_bytes());
+    assert_eq!(
+        decode_client(&raw),
+        Err(ProtocolError::OutOfRange { field: "freq_khz" })
+    );
+    let mut raw = valid_ctrl.clone();
+    raw[13..17].copy_from_slice(&f32::NAN.to_be_bytes());
+    assert_eq!(
+        decode_client(&raw),
+        Err(ProtocolError::NonFiniteFloat { field: "volume_01" })
+    );
+    let mut raw = valid_ctrl;
+    raw[13..17].copy_from_slice(&1.05_f32.to_be_bytes());
+    assert_eq!(
+        decode_client(&raw),
+        Err(ProtocolError::OutOfRange { field: "volume_01" })
+    );
+
+    // 3. RadioPttState (0x16): invalid bool tag
+    assert_eq!(
+        decode_client(&[0x00, 0x02, 0x16, 0x02]),
+        Err(ProtocolError::InvalidTag {
+            field: "transmitting",
+            value: 0x02
+        })
+    );
+
+    // 4. EwJammerConfig (0x17): jam_mode, center_freq_khz, bandwidth_khz
+    let base_cfg = EwJammerConfigMsg {
+        jammer_id: 0,
+        active: true,
+        jam_mode: 1,
+        center_freq_khz: 88_000,
+        bandwidth_khz: 500,
+    };
+    let mut m = base_cfg;
+    m.jam_mode = 3;
+    assert_eq!(
+        encode_client(&ClientMessage::EwJammerConfig(m)),
+        Err(ProtocolError::InvalidTag {
+            field: "jam_mode",
+            value: 3
+        })
+    );
+    let mut m = base_cfg;
+    m.center_freq_khz = 29_999;
+    assert_eq!(
+        encode_client(&ClientMessage::EwJammerConfig(m)),
+        Err(ProtocolError::OutOfRange {
+            field: "center_freq_khz"
+        })
+    );
+    let mut m = base_cfg;
+    m.bandwidth_khz = 24_001;
+    assert_eq!(
+        encode_client(&ClientMessage::EwJammerConfig(m)),
+        Err(ProtocolError::OutOfRange {
+            field: "bandwidth_khz"
+        })
+    );
+    let mut raw_cfg = encode_client(&ClientMessage::EwJammerConfig(base_cfg)).unwrap();
+    raw_cfg[13..15].copy_from_slice(&24_001_u16.to_be_bytes());
+    assert_eq!(
+        decode_client(&raw_cfg),
+        Err(ProtocolError::OutOfRange {
+            field: "bandwidth_khz"
+        })
+    );
+
+    // 5. EwJammerMountAction (0x18): action > 3, NaN eye_pos / look_dir
+    let base_act = EwJammerMountActionMsg {
+        action: 0,
+        target_jammer_id: 0,
+        vehicle_id: 1,
+        eye_pos: [0.0; 3],
+        look_dir: [0.0, 0.0, -1.0],
+    };
+    let mut m = base_act;
+    m.action = 4;
+    assert_eq!(
+        encode_client(&ClientMessage::EwJammerMountAction(m)),
+        Err(ProtocolError::InvalidTag {
+            field: "action",
+            value: 4
+        })
+    );
+    let mut m = base_act;
+    m.eye_pos = [f64::NAN, 0.0, 0.0];
+    assert_eq!(
+        encode_client(&ClientMessage::EwJammerMountAction(m)),
+        Err(ProtocolError::NonFiniteFloat { field: "eye_pos" })
+    );
+    let mut m = base_act;
+    m.look_dir = [0.0, f32::INFINITY, 0.0];
+    assert_eq!(
+        encode_client(&ClientMessage::EwJammerMountAction(m)),
+        Err(ProtocolError::NonFiniteFloat { field: "look_dir" })
+    );
+
+    // 6. RadioUdpSession (0x21): sample_rate_hz == 0, frame_ms == 0
+    assert_eq!(
+        encode_server(&ServerMessage::RadioUdpSession(RadioUdpSessionMsg {
+            udp_port: 25565,
+            session_token: 1,
+            sample_rate_hz: 0,
+            frame_ms: 40,
+        })),
+        Err(ProtocolError::OutOfRange {
+            field: "sample_rate_hz"
+        })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::RadioUdpSession(RadioUdpSessionMsg {
+            udp_port: 25565,
+            session_token: 1,
+            sample_rate_hz: 16_000,
+            frame_ms: 0,
+        })),
+        Err(ProtocolError::OutOfRange { field: "frame_ms" })
+    );
+    let mut raw_sess = encode_server(&ServerMessage::RadioUdpSession(RadioUdpSessionMsg {
+        udp_port: 25565,
+        session_token: 1,
+        sample_rate_hz: 16_000,
+        frame_ms: 40,
+    }))
+    .unwrap();
+    raw_sess[15] = 0;
+    assert_eq!(
+        decode_server(&raw_sess),
+        Err(ProtocolError::OutOfRange { field: "frame_ms" })
+    );
+
+    // 7. RadioStateSync (0x22): freq/vol bounds + list caps (17 vehicle radios, 33 peers)
+    let base_sync = RadioStateSyncMsg {
+        handheld_present: true,
+        handheld_power: true,
+        handheld_freq_khz: 88_000,
+        handheld_vol: 0.5,
+        handheld_squelch: false,
+        handheld_tx: false,
+        handheld_scanning: false,
+        nearby_vehicle_radios: Vec::new(),
+        active_peers_tx: Vec::new(),
+    };
+    let mut s = base_sync.clone();
+    s.handheld_freq_khz = 108_001;
+    assert_eq!(
+        encode_server(&ServerMessage::RadioStateSync(s)),
+        Err(ProtocolError::OutOfRange {
+            field: "handheld_freq_khz"
+        })
+    );
+    let mut s = base_sync.clone();
+    s.handheld_vol = 1.1;
+    assert_eq!(
+        encode_server(&ServerMessage::RadioStateSync(s)),
+        Err(ProtocolError::OutOfRange {
+            field: "handheld_vol"
+        })
+    );
+    let mut s = base_sync.clone();
+    s.nearby_vehicle_radios = vec![
+        VehicleRadioVisual {
+            vehicle_id: 1,
+            power_on: true,
+            freq_khz: 88_000,
+            vol_01: 0.5,
+            scanning: false,
+        };
+        MAX_NEARBY_VEHICLE_RADIOS + 1
+    ];
+    assert!(matches!(
+        encode_server(&ServerMessage::RadioStateSync(s)),
+        Err(ProtocolError::LimitExceeded {
+            field: "nearby_vehicle_radios",
+            ..
+        })
+    ));
+    let mut s = base_sync;
+    s.active_peers_tx = vec![
+        PeerRadioVisual {
+            entity_id: 1,
+            radio_held: true,
+            radio_power: true,
+            handheld_vol_u8: 128,
+            tx_active: false,
+            jammer_held: false,
+        };
+        MAX_PEER_RADIO_VISUALS + 1
+    ];
+    assert!(matches!(
+        encode_server(&ServerMessage::RadioStateSync(s)),
+        Err(ProtocolError::LimitExceeded {
+            field: "active_peers_tx",
+            ..
+        })
+    ));
+
+    // 8. RadioSpectrumSnapshot (0x23): tags, [0,1] floats, peaks.len() == 17, jammed_bands.len() == 9, peak/band limits
+    let base_spec = RadioSpectrumSnapshotMsg {
+        device_kind: 1,
+        signal_q: 0.5,
+        detune_01: 0.0,
+        jammer_01: 0.0,
+        rx_kind: 1,
+        peaks: Vec::new(),
+        jammed_bands: Vec::new(),
+    };
+    let mut s = base_spec.clone();
+    s.device_kind = 3;
+    assert_eq!(
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(s)),
+        Err(ProtocolError::InvalidTag {
+            field: "device_kind",
+            value: 3
+        })
+    );
+    let mut s = base_spec.clone();
+    s.rx_kind = 3;
+    assert_eq!(
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(s)),
+        Err(ProtocolError::InvalidTag {
+            field: "rx_kind",
+            value: 3
+        })
+    );
+    let mut s = base_spec.clone();
+    s.signal_q = f32::NAN;
+    assert_eq!(
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(s)),
+        Err(ProtocolError::NonFiniteFloat { field: "signal_q" })
+    );
+    let mut s = base_spec.clone();
+    s.jammer_01 = 1.01;
+    assert_eq!(
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(s)),
+        Err(ProtocolError::OutOfRange { field: "jammer_01" })
+    );
+    let mut s = base_spec.clone();
+    s.peaks = vec![
+        SpectrumPeak {
+            freq_khz: 88_000,
+            strength_u8: 100,
+            kind: 1,
+        };
+        MAX_SPECTRUM_PEAKS + 1
+    ];
+    assert!(matches!(
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(s)),
+        Err(ProtocolError::LimitExceeded { field: "peaks", .. })
+    ));
+    let mut raw_over_peaks =
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(base_spec.clone())).unwrap();
+    // tail bytes: peaks_len(1) + jammed_bands_len(1) -> peaks_len is len - 2
+    let peaks_off = raw_over_peaks.len() - 2;
+    raw_over_peaks[peaks_off] = (MAX_SPECTRUM_PEAKS as u8) + 1;
+    assert!(matches!(
+        decode_server(&raw_over_peaks),
+        Err(ProtocolError::LimitExceeded { field: "peaks", .. })
+    ));
+    let mut s = base_spec.clone();
+    s.peaks = vec![SpectrumPeak {
+        freq_khz: 29_999,
+        strength_u8: 100,
+        kind: 1,
+    }];
+    assert_eq!(
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(s)),
+        Err(ProtocolError::OutOfRange { field: "freq_khz" })
+    );
+    let mut s = base_spec.clone();
+    s.peaks = vec![SpectrumPeak {
+        freq_khz: 88_000,
+        strength_u8: 100,
+        kind: 3,
+    }];
+    assert_eq!(
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(s)),
+        Err(ProtocolError::InvalidTag {
+            field: "kind",
+            value: 3
+        })
+    );
+    let mut s = base_spec.clone();
+    s.jammed_bands = vec![
+        JammedBand {
+            center_khz: 88_000,
+            half_bw_khz: 500,
+            intensity_u8: 200,
+        };
+        MAX_JAMMED_BANDS + 1
+    ];
+    assert!(matches!(
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(s)),
+        Err(ProtocolError::LimitExceeded {
+            field: "jammed_bands",
+            ..
+        })
+    ));
+    let mut s = base_spec;
+    s.jammed_bands = vec![JammedBand {
+        center_khz: 88_000,
+        half_bw_khz: 24_001,
+        intensity_u8: 200,
+    }];
+    assert_eq!(
+        encode_server(&ServerMessage::RadioSpectrumSnapshot(s)),
+        Err(ProtocolError::OutOfRange {
+            field: "half_bw_khz"
+        })
+    );
+
+    // 9. RadioScanResult (0x24): target > 1, state > 2, freq out of range
+    assert_eq!(
+        encode_server(&ServerMessage::RadioScanResult(RadioScanResultMsg {
+            target: 2,
+            state: 0,
+            current_freq_khz: 88_000,
+        })),
+        Err(ProtocolError::InvalidTag {
+            field: "target",
+            value: 2
+        })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::RadioScanResult(RadioScanResultMsg {
+            target: 0,
+            state: 3,
+            current_freq_khz: 88_000,
+        })),
+        Err(ProtocolError::InvalidTag {
+            field: "state",
+            value: 3
+        })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::RadioScanResult(RadioScanResultMsg {
+            target: 0,
+            state: 0,
+            current_freq_khz: 108_001,
+        })),
+        Err(ProtocolError::OutOfRange {
+            field: "current_freq_khz"
+        })
+    );
+
+    // 10. EwJammerRadioSync (0x25): list cap (33), attach_bone > 64, tags, half_bw, radius, battery_ratio, hp_ratio
+    let valid_jammer = EwJammerEntry {
+        jammer_id: 1,
+        owner_entity_id: 2,
+        team_id: 1,
+        placement_mode: 2,
+        active: true,
+        jam_mode: 1,
+        center_freq_khz: 88_000,
+        half_bw_khz: 500,
+        pos: [0.0; 3],
+        yaw_rad: 0.0,
+        attach_vehicle_id: 7,
+        attach_bone: "cab".into(),
+        attach_local_pos: [0.0; 3],
+        attach_local_normal: [0.0, 1.0, 0.0],
+        radius_m: 350.0,
+        battery_ratio: -1.0,
+        hp_ratio: 1.0,
+        just_destroyed: false,
+    };
+    assert!(matches!(
+        encode_server(&ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+            jammers: vec![valid_jammer.clone(); MAX_RADIO_JAMMERS + 1],
+        })),
+        Err(ProtocolError::LimitExceeded {
+            field: "jammers",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_server(&[0x00, 0x02, 0x25, (MAX_RADIO_JAMMERS as u8) + 1]),
+        Err(ProtocolError::LimitExceeded {
+            field: "jammers",
+            ..
+        })
+    ));
+    let mut j = valid_jammer.clone();
+    j.attach_bone = "x".repeat(65);
+    assert!(matches!(
+        encode_server(&ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+            jammers: vec![j],
+        })),
+        Err(ProtocolError::LimitExceeded {
+            field: "attach_bone",
+            ..
+        })
+    ));
+    let mut j = valid_jammer.clone();
+    j.placement_mode = 3;
+    assert_eq!(
+        encode_server(&ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+            jammers: vec![j],
+        })),
+        Err(ProtocolError::InvalidTag {
+            field: "placement_mode",
+            value: 3
+        })
+    );
+    let mut j = valid_jammer.clone();
+    j.radius_m = -0.1;
+    assert_eq!(
+        encode_server(&ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+            jammers: vec![j],
+        })),
+        Err(ProtocolError::OutOfRange { field: "radius_m" })
+    );
+    let mut j = valid_jammer.clone();
+    j.battery_ratio = 1.01;
+    assert_eq!(
+        encode_server(&ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+            jammers: vec![j],
+        })),
+        Err(ProtocolError::OutOfRange {
+            field: "battery_ratio"
+        })
+    );
+    let mut j = valid_jammer.clone();
+    j.battery_ratio = f32::NAN;
+    assert_eq!(
+        encode_server(&ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+            jammers: vec![j],
+        })),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "battery_ratio"
+        })
+    );
+    let mut j = valid_jammer;
+    j.hp_ratio = -0.05;
+    assert_eq!(
+        encode_server(&ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+            jammers: vec![j],
+        })),
+        Err(ProtocolError::OutOfRange { field: "hp_ratio" })
+    );
 }

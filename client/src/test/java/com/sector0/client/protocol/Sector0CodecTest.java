@@ -17,11 +17,16 @@ import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DeployToggle;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
+import com.sector0.client.protocol.Sector0Messages.EwJammerConfig;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
+import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.IndirectAimRequest;
 import com.sector0.client.protocol.Sector0Messages.IndirectFireOrder;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
+import com.sector0.client.protocol.Sector0Messages.JammedBand;
 import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.LrfPing;
@@ -36,10 +41,18 @@ import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
+import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateEntry;
+import com.sector0.client.protocol.Sector0Messages.RadioDeviceControl;
+import com.sector0.client.protocol.Sector0Messages.RadioPttState;
+import com.sector0.client.protocol.Sector0Messages.RadioScanResult;
+import com.sector0.client.protocol.Sector0Messages.RadioSpectrumSnapshot;
+import com.sector0.client.protocol.Sector0Messages.RadioStateSync;
+import com.sector0.client.protocol.Sector0Messages.RadioUdpAuthRequest;
+import com.sector0.client.protocol.Sector0Messages.RadioUdpSession;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
@@ -51,6 +64,7 @@ import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
+import com.sector0.client.protocol.Sector0Messages.SpectrumPeak;
 import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
@@ -60,6 +74,7 @@ import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleInput;
+import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
@@ -258,6 +273,14 @@ class Sector0CodecTest {
 		assertEquals(1 << 7, Sector0Flags.EXT_FLAG_FCC_DISABLED);
 		assertEquals(1 << 8, Sector0Flags.EXT_FLAG_JACK_DISABLED);
 		assertEquals(1 << 9, Sector0Flags.EXT_FLAG_POD_DISABLED);
+		assertEquals(1 << 10, Sector0Flags.EXT_FLAG_EW_JAMMER_MOUNTED);
+		assertEquals(16, Sector0Limits.MAX_SPECTRUM_PEAKS);
+		assertEquals(8, Sector0Limits.MAX_JAMMED_BANDS);
+		assertEquals(16, Sector0Limits.MAX_NEARBY_VEHICLE_RADIOS);
+		assertEquals(32, Sector0Limits.MAX_PEER_RADIO_VISUALS);
+		assertEquals(32, Sector0Limits.MAX_RADIO_JAMMERS);
+		assertEquals(30_000, Sector0Limits.RADIO_FREQ_MIN_KHZ);
+		assertEquals(108_000, Sector0Limits.RADIO_FREQ_MAX_KHZ);
 		assertEquals(1 << 0, Sector0Flags.CREW_DRIVER);
 		assertEquals(1 << 1, Sector0Flags.CREW_GUNNER);
 		assertEquals(1 << 2, Sector0Flags.CREW_LOADER);
@@ -1453,5 +1476,274 @@ class Sector0CodecTest {
 			assertEquals(v.expectedHex(), hex.formatHex(encoded), v.name() + " encode parity");
 			assertEquals(v.msg(), Sector0Codec.decodeServer(hex.parseHex(v.expectedHex())), v.name() + " decode parity");
 		}
+	}
+
+	@Test
+	void roundtripsAndMatchesRustGoldenHexForRadioAndEwMessages() throws Exception {
+		HexFormat hex = HexFormat.of();
+
+		record ClientVector(String name, ClientMessage msg, String expectedHex) {}
+		List<ClientVector> clientVectors = List.of(
+			new ClientVector(
+				"client_0x15_radio_device_control",
+				new RadioDeviceControl(1, 7, true, 88_000, 0.75f, true, false),
+				"000215010000000701000157c03f4000000100"
+			),
+			new ClientVector(
+				"client_0x16_radio_ptt_state",
+				new RadioPttState(true),
+				"00021601"
+			),
+			new ClientVector(
+				"client_0x17_ew_jammer_config",
+				new EwJammerConfig(42, true, 1, 88_000, 500),
+				"0002170000002a0101000157c001f4"
+			),
+			new ClientVector(
+				"client_0x18_ew_jammer_mount_action",
+				new EwJammerMountAction(
+					0, 9, 7,
+					new double[] {10.5, 64.0, -20.25},
+					new float[] {0.0f, -0.25f, -1.0f}
+				),
+				"00021800000000090000000740250000000000004050000000000000c03440000000000000000000be800000bf800000"
+			),
+			new ClientVector(
+				"client_0x19_radio_udp_auth_request",
+				new RadioUdpAuthRequest(0x1234_5678),
+				"00021912345678"
+			)
+		);
+
+		for (ClientVector v : clientVectors) {
+			byte[] encoded = Sector0Codec.encodeClient(v.msg());
+			assertTrue(encoded.length <= Sector0Limits.MAX_SERVERBOUND_FRAME);
+			assertEquals(v.expectedHex(), hex.formatHex(encoded), v.name() + " encode parity");
+			assertEquals(v.msg(), Sector0Codec.decodeClient(hex.parseHex(v.expectedHex())), v.name() + " decode parity");
+			for (int len = 0; len < encoded.length; len++) {
+				byte[] prefix = Arrays.copyOf(encoded, len);
+				assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(prefix));
+			}
+		}
+
+		record ServerVector(String name, ServerMessage msg, String expectedHex) {}
+		List<ServerVector> serverVectors = List.of(
+			new ServerVector(
+				"server_0x21_radio_udp_session",
+				new RadioUdpSession(25565, 0x0102_0304_0506_0708L, 16_000, 40),
+				"00022163dd01020304050607083e8028"
+			),
+			new ServerVector(
+				"server_0x22_radio_state_sync",
+				new RadioStateSync(
+					true, true, 47_300, 0.5f, true, false, false,
+					List.of(new VehicleRadioVisual(7, true, 88_000, 0.75f, true)),
+					List.of(new PeerRadioVisual(101, true, true, 200, true, false))
+				),
+				"00022201010000b8c43f000000010000010000000701000157c03f4000000101000000650101c80100"
+			),
+			new ServerVector(
+				"server_0x23_radio_spectrum_snapshot",
+				new RadioSpectrumSnapshot(
+					1, 0.75f, 0.125f, 0.25f, 1,
+					List.of(new SpectrumPeak(88_000, 220, 1)),
+					List.of(new JammedBand(88_000, 500, 180))
+				),
+				"000223013f4000003e0000003e8000000101000157c0dc0101000157c001f4b4"
+			),
+			new ServerVector(
+				"server_0x24_radio_scan_result",
+				new RadioScanResult(0, 1, 88_000),
+				"0002240001000157c0"
+			),
+			new ServerVector(
+				"server_0x25_ew_jammer_radio_sync",
+				new EwJammerRadioSync(List.of(new EwJammerEntry(
+					3, 101, 1, 2, true, 1, 88_000, 500,
+					new double[] {10.5, 64.0, -20.25}, 0.5f, 7, "cab",
+					new float[] {0.0f, 1.5f, -0.5f},
+					new float[] {0.0f, 1.0f, 0.0f},
+					350.0f, -1.0f, 0.75f, false
+				))),
+				"00022501000000030000006501020101000157c001f440250000000000004050000000000000c0344000000000003f000000000000070003636162000000003fc00000bf000000000000003f8000000000000043af0000bf8000003f40000000"
+			)
+		);
+
+		for (ServerVector v : serverVectors) {
+			byte[] encoded = Sector0Codec.encodeServer(v.msg());
+			assertTrue(encoded.length <= Sector0Limits.MAX_CLIENTBOUND_FRAME);
+			assertEquals(v.expectedHex(), hex.formatHex(encoded), v.name() + " encode parity");
+			assertEquals(v.msg(), Sector0Codec.decodeServer(hex.parseHex(v.expectedHex())), v.name() + " decode parity");
+			for (int len = 0; len < encoded.length; len++) {
+				byte[] prefix = Arrays.copyOf(encoded, len);
+				assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
+			}
+		}
+	}
+
+	@Test
+	void validatesRadioEwBoundsTagsFloatsCapsAndReservedUavGaps() throws Exception {
+		// Reserved UAV discriminant gaps must remain rejected (Pre-flight Ruling 2)
+		for (int gap : new int[] {0x0C, 0x10, 0x14, 0x1A}) {
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, (byte) gap}));
+		}
+		for (int gap : new int[] {0x17, 0x18, 0x1A, 0x1C, 0x20, 0x26}) {
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x02, (byte) gap}));
+		}
+
+		// RadioDeviceControl (0x15)
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new RadioDeviceControl(2, 0, true, 88_000, 0.5f, false, false)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new RadioDeviceControl(0, 0, true, 29_999, 0.5f, false, false)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new RadioDeviceControl(0, 0, true, 108_001, 0.5f, false, false)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new RadioDeviceControl(0, 0, true, 88_000, Float.NaN, false, false)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new RadioDeviceControl(0, 0, true, 88_000, 1.01f, false, false)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new RadioDeviceControl(0, 0, true, 88_000, -0.01f, false, false)
+		));
+
+		byte[] validCtrl = Sector0Codec.encodeClient(new RadioDeviceControl(0, 0, true, 88_000, 0.5f, false, false));
+		byte[] badCtrlVol = validCtrl.clone();
+		ByteBuffer.wrap(badCtrlVol, 13, 4).order(ByteOrder.BIG_ENDIAN).putFloat(Float.NaN);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(badCtrlVol));
+		byte[] badCtrlFreq = validCtrl.clone();
+		ByteBuffer.wrap(badCtrlFreq, 9, 4).order(ByteOrder.BIG_ENDIAN).putInt(29_999);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(badCtrlFreq));
+
+		// EwJammerConfig (0x17)
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new EwJammerConfig(0, true, 3, 88_000, 500)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new EwJammerConfig(0, true, 1, 29_999, 500)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new EwJammerConfig(0, true, 1, 88_000, 24_001)
+		));
+
+		// EwJammerMountAction (0x18)
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new EwJammerMountAction(4, 0, 0, new double[3], new float[] {0f, 0f, -1f})
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new EwJammerMountAction(0, 0, 0, new double[] {Double.NaN, 0, 0}, new float[] {0f, 0f, -1f})
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new EwJammerMountAction(0, 0, 0, new double[3], new float[] {0f, Float.POSITIVE_INFINITY, 0f})
+		));
+
+		// RadioUdpSession (0x21)
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioUdpSession(25565, 1L, 0, 40)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioUdpSession(25565, 1L, 16_000, 0)
+		));
+
+		// RadioStateSync (0x22)
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioStateSync(true, true, 108_001, 0.5f, false, false, false, List.of(), List.of())
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioStateSync(true, true, 88_000, 1.5f, false, false, false, List.of(), List.of())
+		));
+		List<VehicleRadioVisual> overVeh = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_NEARBY_VEHICLE_RADIOS + 1; i++) {
+			overVeh.add(new VehicleRadioVisual(i, true, 88_000, 0.5f, false));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioStateSync(false, false, 88_000, 0.5f, false, false, false, overVeh, List.of())
+		));
+		List<PeerRadioVisual> overPeers = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_PEER_RADIO_VISUALS + 1; i++) {
+			overPeers.add(new PeerRadioVisual(i, true, true, 128, false, false));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioStateSync(false, false, 88_000, 0.5f, false, false, false, List.of(), overPeers)
+		));
+
+		// RadioSpectrumSnapshot (0x23)
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioSpectrumSnapshot(3, 0.5f, 0f, 0f, 0, List.of(), List.of())
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioSpectrumSnapshot(0, Float.NaN, 0f, 0f, 0, List.of(), List.of())
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioSpectrumSnapshot(0, 0.5f, 0f, 1.1f, 0, List.of(), List.of())
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioSpectrumSnapshot(0, 0.5f, 0f, 0f, 3, List.of(), List.of())
+		));
+		List<SpectrumPeak> overPeaks = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_SPECTRUM_PEAKS + 1; i++) {
+			overPeaks.add(new SpectrumPeak(88_000, 100, 1));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioSpectrumSnapshot(1, 0.5f, 0f, 0f, 1, overPeaks, List.of())
+		));
+		byte[] validSpec = Sector0Codec.encodeServer(
+			new RadioSpectrumSnapshot(1, 0.5f, 0f, 0f, 1, List.of(), List.of())
+		);
+		byte[] rawOverPeaks = validSpec.clone();
+		rawOverPeaks[rawOverPeaks.length - 2] = (byte) (Sector0Limits.MAX_SPECTRUM_PEAKS + 1);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverPeaks));
+		List<JammedBand> overBands = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_JAMMED_BANDS + 1; i++) {
+			overBands.add(new JammedBand(88_000, 500, 200));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new RadioSpectrumSnapshot(1, 0.5f, 0f, 0f, 1, List.of(), overBands)
+		));
+
+		// RadioScanResult (0x24)
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new RadioScanResult(2, 0, 88_000)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new RadioScanResult(0, 3, 88_000)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new RadioScanResult(0, 0, 29_999)));
+
+		// EwJammerRadioSync (0x25)
+		EwJammerEntry validJammer = new EwJammerEntry(
+			1, 2, 1, 2, true, 1, 88_000, 500,
+			new double[3], 0f, 7, "cab", new float[3], new float[] {0f, 1f, 0f},
+			350f, -1f, 1f, false
+		);
+		List<EwJammerEntry> overJammers = new ArrayList<>();
+		for (int i = 0; i < Sector0Limits.MAX_RADIO_JAMMERS + 1; i++) {
+			overJammers.add(validJammer);
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new EwJammerRadioSync(overJammers)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
+			new byte[] {0x00, 0x02, 0x25, (byte) (Sector0Limits.MAX_RADIO_JAMMERS + 1)}
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new EwJammerRadioSync(List.of(
+			new EwJammerEntry(
+				1, 2, 1, 2, true, 1, 88_000, 500,
+				new double[3], 0f, 7, "x".repeat(65), new float[3], new float[] {0f, 1f, 0f},
+				350f, -1f, 1f, false
+			)
+		))));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new EwJammerRadioSync(List.of(
+			new EwJammerEntry(
+				1, 2, 1, 2, true, 1, 88_000, 500,
+				new double[3], 0f, 7, "cab", new float[3], new float[] {0f, 1f, 0f},
+				350f, 1.05f, 1f, false
+			)
+		))));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new EwJammerRadioSync(List.of(
+			new EwJammerEntry(
+				1, 2, 1, 2, true, 1, 88_000, 500,
+				new double[3], 0f, 7, "cab", new float[3], new float[] {0f, 1f, 0f},
+				350f, Float.NaN, 1f, false
+			)
+		))));
 	}
 }

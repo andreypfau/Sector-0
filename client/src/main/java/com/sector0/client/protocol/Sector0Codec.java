@@ -11,11 +11,16 @@ import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DeployToggle;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
+import com.sector0.client.protocol.Sector0Messages.EwJammerConfig;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
+import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.IndirectAimRequest;
 import com.sector0.client.protocol.Sector0Messages.IndirectFireOrder;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
+import com.sector0.client.protocol.Sector0Messages.JammedBand;
 import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.LrfPing;
@@ -30,10 +35,18 @@ import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
+import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateEntry;
+import com.sector0.client.protocol.Sector0Messages.RadioDeviceControl;
+import com.sector0.client.protocol.Sector0Messages.RadioPttState;
+import com.sector0.client.protocol.Sector0Messages.RadioScanResult;
+import com.sector0.client.protocol.Sector0Messages.RadioSpectrumSnapshot;
+import com.sector0.client.protocol.Sector0Messages.RadioStateSync;
+import com.sector0.client.protocol.Sector0Messages.RadioUdpAuthRequest;
+import com.sector0.client.protocol.Sector0Messages.RadioUdpSession;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
@@ -45,6 +58,7 @@ import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
+import com.sector0.client.protocol.Sector0Messages.SpectrumPeak;
 import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
@@ -54,6 +68,7 @@ import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleInput;
+import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
@@ -76,6 +91,8 @@ public final class Sector0Codec {
 	public static final int MAX_SEAT_OCCUPANTS = 16;
 	public static final int MAX_RAGDOLL_NPCS = Sector0Limits.MAX_RAGDOLL_NPCS;
 	private static final int MEDICAL_ZONES_COUNT = 7;
+	private static final int MAX_EW_BW_KHZ = 24_000;
+	private static final int MAX_EW_BONE_LEN = 64;
 
 	private Sector0Codec() {
 	}
@@ -174,6 +191,40 @@ public final class Sector0Codec {
 					writer.writeU32(entry.knownRevision());
 				});
 			}
+			case RadioDeviceControl m -> {
+				w.writeU8(0x15);
+				w.writeU8(validateTagMax("target", m.target(), 1));
+				w.writeU32(m.vehicleId());
+				w.writeBool(m.powerOn());
+				w.writeU32(validateFreqKhz("freq_khz", m.freqKhz()));
+				w.writeF32("volume_01", validateUnitProgress("volume_01", m.volume01()));
+				w.writeBool(m.squelchOn());
+				w.writeBool(m.scanRequest());
+			}
+			case RadioPttState m -> {
+				w.writeU8(0x16);
+				w.writeBool(m.transmitting());
+			}
+			case EwJammerConfig m -> {
+				w.writeU8(0x17);
+				w.writeU32(m.jammerId());
+				w.writeBool(m.active());
+				w.writeU8(validateTagMax("jam_mode", m.jamMode(), 2));
+				w.writeU32(validateFreqKhz("center_freq_khz", m.centerFreqKhz()));
+				w.writeU16(validateU16Max("bandwidth_khz", m.bandwidthKhz(), MAX_EW_BW_KHZ));
+			}
+			case EwJammerMountAction m -> {
+				w.writeU8(0x18);
+				w.writeU8(validateTagMax("action", m.action(), 3));
+				w.writeU32(m.targetJammerId());
+				w.writeU32(m.vehicleId());
+				w.writeVec3d("eye_pos", m.eyePos());
+				w.writeVec3f("look_dir", m.lookDir());
+			}
+			case RadioUdpAuthRequest m -> {
+				w.writeU8(0x19);
+				w.writeU32(m.clientNonce());
+			}
 		}
 		return w.finish();
 	}
@@ -236,6 +287,31 @@ public final class Sector0Codec {
 				Sector0Limits.MAX_MAP_TILE_REQUESTS,
 				reader -> new MapTileRequestEntry(reader.readU32(), reader.readU32(), reader.readU32())
 			));
+			case 0x15 -> new RadioDeviceControl(
+				validateTagMax("target", r.readU8(), 1),
+				r.readU32(),
+				r.readBool("power_on"),
+				validateFreqKhz("freq_khz", r.readU32()),
+				validateUnitProgress("volume_01", r.readF32("volume_01")),
+				r.readBool("squelch_on"),
+				r.readBool("scan_request")
+			);
+			case 0x16 -> new RadioPttState(r.readBool("transmitting"));
+			case 0x17 -> new EwJammerConfig(
+				r.readU32(),
+				r.readBool("active"),
+				validateTagMax("jam_mode", r.readU8(), 2),
+				validateFreqKhz("center_freq_khz", r.readU32()),
+				validateU16Max("bandwidth_khz", r.readU16(), MAX_EW_BW_KHZ)
+			);
+			case 0x18 -> new EwJammerMountAction(
+				validateTagMax("action", r.readU8(), 3),
+				r.readU32(),
+				r.readU32(),
+				r.readVec3d("eye_pos"),
+				r.readVec3f("look_dir")
+			);
+			case 0x19 -> new RadioUdpAuthRequest(r.readU32());
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -428,6 +504,31 @@ public final class Sector0Codec {
 				w.writeF32("max_radius_m", validateNonNegative("max_radius_m", m.maxRadiusM()));
 				w.writeU32(m.emittedTick());
 			}
+			case RadioUdpSession m -> {
+				w.writeU8(0x21);
+				w.writeU16Checked("udp_port", m.udpPort());
+				w.writeU64(m.sessionToken());
+				w.writeU16(validatePositiveU16("sample_rate_hz", m.sampleRateHz()));
+				w.writeU8(validatePositiveU8("frame_ms", m.frameMs()));
+			}
+			case RadioStateSync m -> {
+				w.writeU8(0x22);
+				encodeRadioStateSync(w, m);
+			}
+			case RadioSpectrumSnapshot m -> {
+				w.writeU8(0x23);
+				encodeRadioSpectrumSnapshot(w, m);
+			}
+			case RadioScanResult m -> {
+				w.writeU8(0x24);
+				w.writeU8(validateTagMax("target", m.target(), 1));
+				w.writeU8(validateTagMax("state", m.state(), 2));
+				w.writeU32(validateFreqKhz("current_freq_khz", m.currentFreqKhz()));
+			}
+			case EwJammerRadioSync m -> {
+				w.writeU8(0x25);
+				encodeEwJammerRadioSync(w, m);
+			}
 		}
 		return w.finish();
 	}
@@ -571,6 +672,20 @@ public final class Sector0Codec {
 				validateNonNegative("max_radius_m", r.readF32("max_radius_m")),
 				r.readU32()
 			);
+			case 0x21 -> new RadioUdpSession(
+				r.readU16(),
+				r.readU64(),
+				validatePositiveU16("sample_rate_hz", r.readU16()),
+				validatePositiveU8("frame_ms", r.readU8())
+			);
+			case 0x22 -> decodeRadioStateSync(r);
+			case 0x23 -> decodeRadioSpectrumSnapshot(r);
+			case 0x24 -> new RadioScanResult(
+				validateTagMax("target", r.readU8(), 1),
+				validateTagMax("state", r.readU8(), 2),
+				validateFreqKhz("current_freq_khz", r.readU32())
+			);
+			case 0x25 -> decodeEwJammerRadioSync(r);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -1000,6 +1115,180 @@ public final class Sector0Codec {
 			return value;
 		}
 		throw new Sector0ProtocolException("invalid tag for charge_index: " + value);
+	}
+
+	private static int validateFreqKhz(String field, int value) throws Sector0ProtocolException {
+		if (value < Sector0Limits.RADIO_FREQ_MIN_KHZ || value > Sector0Limits.RADIO_FREQ_MAX_KHZ) {
+			throw new Sector0ProtocolException("out of range " + field + ": " + value);
+		}
+		return value;
+	}
+
+	private static int validateU16Max(String field, int value, int max) throws Sector0ProtocolException {
+		if (value < 0 || value > max) {
+			throw new Sector0ProtocolException("out of range " + field + ": " + value);
+		}
+		return value;
+	}
+
+	private static int validatePositiveU16(String field, int value) throws Sector0ProtocolException {
+		if (value <= 0 || value > 0xFFFF) {
+			throw new Sector0ProtocolException("out of range " + field + ": " + value);
+		}
+		return value;
+	}
+
+	private static int validatePositiveU8(String field, int value) throws Sector0ProtocolException {
+		if (value <= 0 || value > 0xFF) {
+			throw new Sector0ProtocolException("out of range " + field + ": " + value);
+		}
+		return value;
+	}
+
+	private static float validateBatteryRatio(String field, float v) throws Sector0ProtocolException {
+		if (!Float.isFinite(v)) {
+			throw new Sector0ProtocolException("non-finite float in " + field);
+		}
+		if (v > 1.0f) {
+			throw new Sector0ProtocolException("out of range " + field + ": " + v);
+		}
+		return v;
+	}
+
+	private static void encodeRadioStateSync(Writer w, RadioStateSync m) throws Sector0ProtocolException {
+		w.writeBool(m.handheldPresent());
+		w.writeBool(m.handheldPower());
+		w.writeU32(validateFreqKhz("handheld_freq_khz", m.handheldFreqKhz()));
+		w.writeF32("handheld_vol", validateUnitProgress("handheld_vol", m.handheldVol()));
+		w.writeBool(m.handheldSquelch());
+		w.writeBool(m.handheldTx());
+		w.writeBool(m.handheldScanning());
+		w.writeListU8("nearby_vehicle_radios", m.nearbyVehicleRadios(), Sector0Limits.MAX_NEARBY_VEHICLE_RADIOS, (writer, vr) -> {
+			writer.writeU32(vr.vehicleId());
+			writer.writeBool(vr.powerOn());
+			writer.writeU32(validateFreqKhz("freq_khz", vr.freqKhz()));
+			writer.writeF32("vol_01", validateUnitProgress("vol_01", vr.vol01()));
+			writer.writeBool(vr.scanning());
+		});
+		w.writeListU8("active_peers_tx", m.activePeersTx(), Sector0Limits.MAX_PEER_RADIO_VISUALS, (writer, p) -> {
+			writer.writeU32(p.entityId());
+			writer.writeBool(p.radioHeld());
+			writer.writeBool(p.radioPower());
+			writer.writeU8Checked("handheld_vol_u8", p.handheldVolU8());
+			writer.writeBool(p.txActive());
+			writer.writeBool(p.jammerHeld());
+		});
+	}
+
+	private static RadioStateSync decodeRadioStateSync(Reader r) throws Sector0ProtocolException {
+		return new RadioStateSync(
+			r.readBool("handheld_present"),
+			r.readBool("handheld_power"),
+			validateFreqKhz("handheld_freq_khz", r.readU32()),
+			validateUnitProgress("handheld_vol", r.readF32("handheld_vol")),
+			r.readBool("handheld_squelch"),
+			r.readBool("handheld_tx"),
+			r.readBool("handheld_scanning"),
+			r.readListU8("nearby_vehicle_radios", Sector0Limits.MAX_NEARBY_VEHICLE_RADIOS, reader -> new VehicleRadioVisual(
+				reader.readU32(),
+				reader.readBool("power_on"),
+				validateFreqKhz("freq_khz", reader.readU32()),
+				validateUnitProgress("vol_01", reader.readF32("vol_01")),
+				reader.readBool("scanning")
+			)),
+			r.readListU8("active_peers_tx", Sector0Limits.MAX_PEER_RADIO_VISUALS, reader -> new PeerRadioVisual(
+				reader.readU32(),
+				reader.readBool("radio_held"),
+				reader.readBool("radio_power"),
+				reader.readU8(),
+				reader.readBool("tx_active"),
+				reader.readBool("jammer_held")
+			))
+		);
+	}
+
+	private static void encodeRadioSpectrumSnapshot(Writer w, RadioSpectrumSnapshot m) throws Sector0ProtocolException {
+		w.writeU8(validateTagMax("device_kind", m.deviceKind(), 2));
+		w.writeF32("signal_q", validateUnitProgress("signal_q", m.signalQ()));
+		w.writeF32("detune_01", validateUnitProgress("detune_01", m.detune01()));
+		w.writeF32("jammer_01", validateUnitProgress("jammer_01", m.jammer01()));
+		w.writeU8(validateTagMax("rx_kind", m.rxKind(), 2));
+		w.writeListU8("peaks", m.peaks(), Sector0Limits.MAX_SPECTRUM_PEAKS, (writer, peak) -> {
+			writer.writeU32(validateFreqKhz("freq_khz", peak.freqKhz()));
+			writer.writeU8Checked("strength_u8", peak.strengthU8());
+			writer.writeU8(validateTagMax("kind", peak.kind(), 2));
+		});
+		w.writeListU8("jammed_bands", m.jammedBands(), Sector0Limits.MAX_JAMMED_BANDS, (writer, band) -> {
+			writer.writeU32(validateFreqKhz("center_khz", band.centerKhz()));
+			writer.writeU16(validateU16Max("half_bw_khz", band.halfBwKhz(), MAX_EW_BW_KHZ));
+			writer.writeU8Checked("intensity_u8", band.intensityU8());
+		});
+	}
+
+	private static RadioSpectrumSnapshot decodeRadioSpectrumSnapshot(Reader r) throws Sector0ProtocolException {
+		return new RadioSpectrumSnapshot(
+			validateTagMax("device_kind", r.readU8(), 2),
+			validateUnitProgress("signal_q", r.readF32("signal_q")),
+			validateUnitProgress("detune_01", r.readF32("detune_01")),
+			validateUnitProgress("jammer_01", r.readF32("jammer_01")),
+			validateTagMax("rx_kind", r.readU8(), 2),
+			r.readListU8("peaks", Sector0Limits.MAX_SPECTRUM_PEAKS, reader -> new SpectrumPeak(
+				validateFreqKhz("freq_khz", reader.readU32()),
+				reader.readU8(),
+				validateTagMax("kind", reader.readU8(), 2)
+			)),
+			r.readListU8("jammed_bands", Sector0Limits.MAX_JAMMED_BANDS, reader -> new JammedBand(
+				validateFreqKhz("center_khz", reader.readU32()),
+				validateU16Max("half_bw_khz", reader.readU16(), MAX_EW_BW_KHZ),
+				reader.readU8()
+			))
+		);
+	}
+
+	private static void encodeEwJammerRadioSync(Writer w, EwJammerRadioSync m) throws Sector0ProtocolException {
+		w.writeListU8("jammers", m.jammers(), Sector0Limits.MAX_RADIO_JAMMERS, (writer, j) -> {
+			writer.writeU32(j.jammerId());
+			writer.writeU32(j.ownerEntityId());
+			writer.writeU8Checked("team_id", j.teamId());
+			writer.writeU8(validateTagMax("placement_mode", j.placementMode(), 2));
+			writer.writeBool(j.active());
+			writer.writeU8(validateTagMax("jam_mode", j.jamMode(), 2));
+			writer.writeU32(validateFreqKhz("center_freq_khz", j.centerFreqKhz()));
+			writer.writeU16(validateU16Max("half_bw_khz", j.halfBwKhz(), MAX_EW_BW_KHZ));
+			writer.writeVec3d("pos", j.pos());
+			writer.writeF32("yaw_rad", j.yawRad());
+			writer.writeU32(j.attachVehicleId());
+			writer.writeStrMax("attach_bone", j.attachBone(), MAX_EW_BONE_LEN);
+			writer.writeVec3f("attach_local_pos", j.attachLocalPos());
+			writer.writeVec3f("attach_local_normal", j.attachLocalNormal());
+			writer.writeF32("radius_m", validateNonNegative("radius_m", j.radiusM()));
+			writer.writeF32("battery_ratio", validateBatteryRatio("battery_ratio", j.batteryRatio()));
+			writer.writeF32("hp_ratio", validateUnitProgress("hp_ratio", j.hpRatio()));
+			writer.writeBool(j.justDestroyed());
+		});
+	}
+
+	private static EwJammerRadioSync decodeEwJammerRadioSync(Reader r) throws Sector0ProtocolException {
+		return new EwJammerRadioSync(r.readListU8("jammers", Sector0Limits.MAX_RADIO_JAMMERS, reader -> new EwJammerEntry(
+			reader.readU32(),
+			reader.readU32(),
+			reader.readU8(),
+			validateTagMax("placement_mode", reader.readU8(), 2),
+			reader.readBool("active"),
+			validateTagMax("jam_mode", reader.readU8(), 2),
+			validateFreqKhz("center_freq_khz", reader.readU32()),
+			validateU16Max("half_bw_khz", reader.readU16(), MAX_EW_BW_KHZ),
+			reader.readVec3d("pos"),
+			reader.readF32("yaw_rad"),
+			reader.readU32(),
+			reader.readStrMax("attach_bone", MAX_EW_BONE_LEN),
+			reader.readVec3f("attach_local_pos"),
+			reader.readVec3f("attach_local_normal"),
+			validateNonNegative("radius_m", reader.readF32("radius_m")),
+			validateBatteryRatio("battery_ratio", reader.readF32("battery_ratio")),
+			validateUnitProgress("hp_ratio", reader.readF32("hp_ratio")),
+			reader.readBool("just_destroyed")
+		)));
 	}
 
 	@FunctionalInterface

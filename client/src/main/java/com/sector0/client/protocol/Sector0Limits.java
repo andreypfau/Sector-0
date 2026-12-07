@@ -30,6 +30,14 @@ public final class Sector0Limits {
 	public static final int MAX_MAP_TILE_BYTES = 16_384;
 	public static final int MAX_ORDNANCE_ID_LEN = 64;
 
+	public static final int MAX_SPECTRUM_PEAKS = 16;
+	public static final int MAX_JAMMED_BANDS = 8;
+	public static final int MAX_NEARBY_VEHICLE_RADIOS = 16;
+	public static final int MAX_PEER_RADIO_VISUALS = 32;
+	public static final int MAX_RADIO_JAMMERS = 32;
+	public static final int RADIO_FREQ_MIN_KHZ = 30_000;
+	public static final int RADIO_FREQ_MAX_KHZ = 108_000;
+
 	private Sector0Limits() {
 	}
 }

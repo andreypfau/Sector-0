@@ -612,6 +612,8 @@ public final class ClientWorldState {
 			case MapTileChunk m -> pushBounded(pendingMapTileChunks, m, MAX_PENDING_EVENTS);
 			case BlastWaveEvent ignored -> {
 			}
+			default -> {
+			}
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);

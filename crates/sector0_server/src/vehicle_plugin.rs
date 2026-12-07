@@ -3117,6 +3117,11 @@ fn process_vehicle_client_packets(
                     }
                 }
             }
+            sector0_protocol::ClientMessage::RadioDeviceControl(_)
+            | sector0_protocol::ClientMessage::RadioPttState(_)
+            | sector0_protocol::ClientMessage::EwJammerConfig(_)
+            | sector0_protocol::ClientMessage::EwJammerMountAction(_)
+            | sector0_protocol::ClientMessage::RadioUdpAuthRequest(_) => {}
         }
     }
 }
