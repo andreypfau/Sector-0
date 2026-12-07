@@ -115,9 +115,9 @@ class VehicleHologramAndHudTest {
 		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
 		WeaponDef rcws = abrams.spec().findWeapon("crows_m2").orElseThrow();
 		assertEquals("M2HB 12.7", Sector0HudRenderer.compactRcwsLabel(rcws));
-		assertEquals("READY", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.RCWS_MG, true, false, 42));
+		assertEquals("ГОТОВ", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.RCWS_MG, true, false, 42));
 		assertEquals("42", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, true, false, 42));
-		assertEquals("DMG", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, true, true, 42));
+		assertEquals("ПОВР", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, true, true, 42));
 		assertEquals("---", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, false, false, 42));
 		assertEquals("0", Sector0HudRenderer.formatWeaponSlotCount(WeaponRole.MAIN_CANNON, false, false, 0));
 
@@ -395,9 +395,22 @@ class VehicleHologramAndHudTest {
 			Optional.empty(),
 			true
 		);
-		assertEquals("OVERPRESSURE", XRayProjection.verdictLabel(opHit, abrams.spec()));
-		assertEquals("BARREL", XRayProjection.formatModuleCalloutTag("barrel_tube"));
-		assertEquals("OPTICS", XRayProjection.formatModuleCalloutTag("gunner_optics"));
+		assertEquals(XRayProjection.VerdictKind.OVERPRESSURE, XRayProjection.classifyVerdict(opHit, abrams.spec()));
+		assertEquals("ИЗБЫТОЧНОЕ ДАВЛЕНИЕ", XRayProjection.verdictLabel(opHit, abrams.spec()));
+		assertEquals("ИЗБЫТ. ДАВЛЕНИЕ", Sector0HudRenderer.formatWarThunderVerdict(XRayProjection.VerdictKind.OVERPRESSURE, true));
+		assertEquals("ПОДРЫВ БК", Sector0HudRenderer.formatWarThunderVerdict(XRayProjection.VerdictKind.AMMO_RACK, true));
+		assertEquals("ЭКИПАЖ ВЫБИТ", Sector0HudRenderer.formatWarThunderVerdict(XRayProjection.VerdictKind.CREW_KO, true));
+		assertEquals("РАНЕНИЕ ЭКИПАЖА", Sector0HudRenderer.formatWarThunderVerdict(XRayProjection.VerdictKind.CREW_KO, false));
+		assertEquals(
+			Sector0HudRenderer.verdictColor(XRayProjection.VerdictKind.AMMO_RACK),
+			Sector0HudRenderer.verdictColor(XRayProjection.VerdictKind.OVERPRESSURE)
+		);
+		assertNotEquals(
+			Sector0HudRenderer.verdictColor(XRayProjection.VerdictKind.PENETRATION),
+			Sector0HudRenderer.verdictColor(XRayProjection.VerdictKind.RICOCHET)
+		);
+		assertEquals("СТВОЛ", XRayProjection.formatModuleCalloutTag("barrel_tube"));
+		assertEquals("ОПТИКА", XRayProjection.formatModuleCalloutTag("gunner_optics"));
 
 		// 3D X-Ray mesh builder must build boxes for CANNON_BARREL and OPTICS alongside standard modules.
 		var rigPose = new com.sector0.client.model.VehicleRigSolver.RigPose(
@@ -432,7 +445,7 @@ class VehicleHologramAndHudTest {
 		// 2) Coax / RCWS MG belt counter + reload progress formatting.
 		assertEquals("200/2000", Sector0HudRenderer.formatMgCounter(200, 2000, 0.0f));
 		assertEquals("100/400", Sector0HudRenderer.formatMgCounter(100, 400, 1.0f));
-		assertEquals("RLD 50%", Sector0HudRenderer.formatMgCounter(0, 1800, 0.50f));
+		assertEquals("ЗРД 50%", Sector0HudRenderer.formatMgCounter(0, 1800, 0.50f));
 
 		// 3) Optics header: FLIR Gen-3 + LRF [FCS], OPTICS DMG warning, and Hunter-Killer banner.
 		VehicleAssets abrams = new VehicleAssetRegistry().get("m1a2_sepv3_abrams");
@@ -455,8 +468,8 @@ class VehicleHologramAndHudTest {
 			new float[] {0f, 0f, 0f}, 0, 0.0f, Optional.of(42.0f)
 		);
 		String flirLrfHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, lrfState);
-		assertTrue(flirLrfHdr.contains("FLIR G3"), "expected FLIR G3 tag, got: " + flirLrfHdr);
-		assertTrue(flirLrfHdr.contains("42m [FCS]"), "expected LRF 42m [FCS] tag, got: " + flirLrfHdr);
+		assertTrue(flirLrfHdr.contains("ТПВ 3П"), "expected ТПВ 3П tag, got: " + flirLrfHdr);
+		assertTrue(flirLrfHdr.contains("Д/М 42м [СУО]"), "expected Д/М 42м [СУО] tag, got: " + flirLrfHdr);
 
 		var opticsDmgState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
 			1, 51, new double[] {0, 64, 0}, new float[3], 0f, 0f, 0f, 0f, 0f, 0f, 0f,
@@ -467,14 +480,14 @@ class VehicleHologramAndHudTest {
 			0, new int[] {24, 10, 8}, new int[0], new int[0], new float[0], 0, 0.0f, Optional.empty()
 		);
 		String dmgHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, opticsDmgState);
-		assertTrue(dmgHdr.contains("OPTICS DMG"), "expected OPTICS DMG warning, got: " + dmgHdr);
+		assertTrue(dmgHdr.contains("ОПТИКА ПОВР."), "expected ОПТИКА ПОВР. warning, got: " + dmgHdr);
 
 		optics.setFirstPersonOptics(false);
 		optics.setHunterKillerActive(true);
 		String hkHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, gunnerOptic, lrfState);
-		assertTrue(hkHdr.contains("CMDR HUNTER-KILLER"), "expected CMDR HUNTER-KILLER banner, got: " + hkHdr);
-		assertFalse(hkHdr.contains("CITV"), "HUD header must use nation-neutral CMDR label, got: " + hkHdr);
-		assertTrue(hkHdr.contains("SLEW"), "expected SLEW hint, got: " + hkHdr);
+		assertTrue(hkHdr.contains("КОМАНДИР ДУБЛЬ"), "expected КОМАНДИР ДУБЛЬ banner, got: " + hkHdr);
+		assertFalse(hkHdr.contains("CITV"), "HUD header must use nation-neutral Russian label, got: " + hkHdr);
+		assertTrue(hkHdr.contains("НАВЕСТИ"), "expected НАВЕСТИ hint, got: " + hkHdr);
 	}
 
 	@Test
@@ -580,26 +593,27 @@ class VehicleHologramAndHudTest {
 
 		// 5) Neutral HUD labels, RCWS caliber headers, and non-Abrams shell tags.
 		VehicleAssets leo = assets.get("leopard_2a7v");
-		assertEquals("NSVT 12.7", Sector0HudRenderer.compactRcwsLabel(t72.spec().findWeapon("cupola_nsvt").orElseThrow()));
-		assertEquals("DSHK 12.7", Sector0HudRenderer.compactRcwsLabel(t55.spec().findWeapon("cupola_dshkm").orElseThrow()));
-		assertEquals("KORD 12.7", Sector0HudRenderer.compactRcwsLabel(t90.spec().findWeapon("rcws_kord").orElseThrow()));
+		assertEquals("НСВТ 12.7", Sector0HudRenderer.compactRcwsLabel(t72.spec().findWeapon("cupola_nsvt").orElseThrow()));
+		assertEquals("ДШК 12.7", Sector0HudRenderer.compactRcwsLabel(t55.spec().findWeapon("cupola_dshkm").orElseThrow()));
+		assertEquals("КОРД 12.7", Sector0HudRenderer.compactRcwsLabel(t90.spec().findWeapon("rcws_kord").orElseThrow()));
 		assertEquals("12.7", Sector0HudRenderer.formatRcwsCaliberHeader(t72.spec(), t72.spec().findWeapon("cupola_nsvt").orElseThrow()));
 		assertEquals("7.62", Sector0HudRenderer.formatRcwsCaliberHeader(leo.spec(), leo.spec().findWeapon("coax_mg3a1").orElseThrow()));
 
-		assertEquals("APFSDS", Sector0HudRenderer.compactAmmoTag(t90.spec(), "3bm60_apfsds"));
-		assertEquals("HEAT", Sector0HudRenderer.compactAmmoTag(t90.spec(), "3bk29m_heat"));
-		assertEquals("APFSDS", Sector0HudRenderer.compactAmmoTag(leo.spec(), "dm63a1_apfsds"));
-		assertEquals("APHE", Sector0HudRenderer.compactAmmoTag(t55.spec(), "br412d_aphe"));
-		assertEquals("HE", Sector0HudRenderer.compactAmmoTag(t55.spec(), "of412_he"));
+		assertEquals("ОБПС", Sector0HudRenderer.compactAmmoTag(t90.spec(), "3bm60_apfsds"));
+		assertEquals("КС", Sector0HudRenderer.compactAmmoTag(t90.spec(), "3bk29m_heat"));
+		assertEquals("ОБПС", Sector0HudRenderer.compactAmmoTag(leo.spec(), "dm63a1_apfsds"));
+		assertEquals("КМ", Sector0HudRenderer.compactAmmoTag(t55.spec(), "br412d_aphe"));
+		assertEquals("ОФ", Sector0HudRenderer.compactAmmoTag(t55.spec(), "of412_he"));
 		// Cross-tank Hit-Cam (target spec does not own shooter's shellId) still formats cleanly without Abrams fallback!
-		assertEquals("APFSDS", Sector0HudRenderer.compactAmmoTag(null, "3bm60_apfsds"));
-		assertEquals("APFSDS", Sector0HudRenderer.compactAmmoTag(null, "dm63a1_apfsds"));
-		assertEquals("APHE", Sector0HudRenderer.compactAmmoTag(null, "br412d_aphe"));
-		assertEquals("HE", Sector0HudRenderer.compactAmmoTag(null, "of412_he"));
-		assertEquals("HEAT", Sector0HudRenderer.compactAmmoTag(null, "3bk29m_heat"));
+		assertEquals("ОБПС", Sector0HudRenderer.compactAmmoTag(null, "3bm60_apfsds"));
+		assertEquals("ОБПС", Sector0HudRenderer.compactAmmoTag(null, "dm63a1_apfsds"));
+		assertEquals("КМ", Sector0HudRenderer.compactAmmoTag(null, "br412d_aphe"));
+		assertEquals("ОФ", Sector0HudRenderer.compactAmmoTag(null, "of412_he"));
+		assertEquals("КС", Sector0HudRenderer.compactAmmoTag(null, "3bk29m_heat"));
 		assertEquals("12.7", Sector0HudRenderer.compactAmmoTag(null, "127x108_b32"));
+		assertEquals("СНАРЯД", Sector0HudRenderer.compactAmmoTag(null, ""));
 
-		// Commander sight 1st-person optics header uses neutral "CMDR " (never Abrams-specific "CITV ").
+		// Commander sight 1st-person optics header uses neutral "КОМ. " (never Abrams-specific "CITV ").
 		var optics = new com.sector0.client.input.OpticsState();
 		optics.setFirstPersonOptics(true);
 		var kalina = t90.spec().findOptic("commander_kalina").orElseThrow();
@@ -610,7 +624,7 @@ class VehicleHologramAndHudTest {
 			0, new int[0], new int[0], new int[0], new float[0], 0, 0.0f, Optional.empty()
 		);
 		String kalinaHdr = Sector0HudRenderer.buildOpticsHeaderText(optics, kalina, dummyState);
-		assertTrue(kalinaHdr.startsWith("CMDR "), "expected neutral CMDR prefix for Kalina, got: " + kalinaHdr);
+		assertTrue(kalinaHdr.startsWith("КОМ. "), "expected neutral КОМ. prefix for Kalina, got: " + kalinaHdr);
 		assertFalse(kalinaHdr.contains("CITV"));
 	}
 
@@ -767,12 +781,30 @@ class VehicleHologramAndHudTest {
 		assertEquals(45.0f, pzhQuad.azimuthDeg(), 0.2f);
 		assertEquals(800, pzhQuad.azimuthMils(), 2);
 		assertEquals(32.5f, pzhQuad.elevationDeg(), 0.2f);
-		assertTrue(pzhQuad.modeTag().contains("C2"), "expected C2 tag, got " + pzhQuad.modeTag());
-		assertTrue(pzhQuad.modeTag().contains("HIGH"), "expected HIGH arc tag, got " + pzhQuad.modeTag());
+		assertTrue(pzhQuad.modeTag().contains("З2"), "expected З2 tag, got " + pzhQuad.modeTag());
+		assertTrue(pzhQuad.modeTag().contains("ВЫС"), "expected ВЫС arc tag, got " + pzhQuad.modeTag());
 		assertTrue(pzhQuad.modeTag().contains("MRSI"), "expected MRSI tag, got " + pzhQuad.modeTag());
 		assertEquals("", pzhQuad.deployLabel(), "PzH 2000 (DeployKind.NONE) should omit deploy label");
-		assertTrue(pzhQuad.warningChips().contains("FCC DISABLED"));
+		assertTrue(pzhQuad.warningChips().contains("СУО ПОВР."));
 		assertTrue(pzhQuad.showMapHint());
+
+		// Active-charge LRF velocity uses active propellant charge instead of full-charge muzzleVelocityMps.
+		var pzhHe = pzh.spec().findShell("l15a2_155_he").orElseThrow();
+		assertFalse(pzhHe.propellantCharges().isEmpty());
+		float charge0Vel = pzhHe.propellantCharges().get(0).muzzleVelocityMps();
+		float charge1Vel = pzhHe.propellantCharges().get(1).muzzleVelocityMps();
+		assertEquals(
+			charge1Vel,
+			Sector0HudRenderer.resolveEffectiveMuzzleVelocity(pzhHe, pzhState, com.sector0.client.input.VehicleInputController.CHARGE_AUTO),
+			1e-3f,
+			"AUTO LRF tick velocity must follow curr.activeChargeIndex()"
+		);
+		assertEquals(
+			charge0Vel,
+			Sector0HudRenderer.resolveEffectiveMuzzleVelocity(pzhHe, pzhState, 0),
+			1e-3f,
+			"Manual charge override must follow selected propellant charge"
+		);
 
 		// 2) Msta-S: RU 6000 mils, deploying progress + deployed state.
 		var mstaDeploying = new com.sector0.client.protocol.Sector0Messages.VehicleState(
@@ -787,10 +819,11 @@ class VehicleHologramAndHudTest {
 		var mstaQuad = Sector0HudRenderer.buildQuadrantHudInfo(msta.spec(), mstaDeploying, 0xFF, 0, 1);
 		assertEquals(90.0f, mstaQuad.azimuthDeg(), 0.2f);
 		assertEquals(1500, mstaQuad.azimuthMils(), 2, "RU vehicles must format 6000-mil compass");
-		assertTrue(mstaQuad.deployLabel().contains("DEPLOYING 65%"), "got " + mstaQuad.deployLabel());
+		assertTrue(mstaQuad.deployLabel().contains("РАЗВЁРТ. 65%"), "got " + mstaQuad.deployLabel());
 		assertTrue(mstaQuad.showDeployBar());
+		assertTrue(mstaQuad.modeTag().contains("АВТО(З3)"), "got " + mstaQuad.modeTag());
 
-		// 3) BM-21 Grad: CAB_HAZARD + POD_DISABLED + POD_RELOADING + SALVO x12.
+		// 3) BM-21 Grad: CAB_HAZARD + POD_DISABLED + POD_RELOADING + ЗАЛП ×12.
 		var gradState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
 			3, 12, new double[] {0, 64, 0}, new float[3],
 			0.0f, 0.0f, 0.0f, 0.0f, (float) Math.toRadians(8.0), 0f, 0f,
@@ -803,42 +836,58 @@ class VehicleHologramAndHudTest {
 			1.0f, 0.0f, 0.42f, 0, 0
 		);
 		var gradQuad = Sector0HudRenderer.buildQuadrantHudInfo(grad.spec(), gradState, 0xFF, 0, 12);
-		assertEquals("DEPLOYED", gradQuad.deployLabel());
-		assertTrue(gradQuad.podReloadLabel().contains("42%"), "got " + gradQuad.podReloadLabel());
+		assertEquals("НА ОПОРАХ", gradQuad.deployLabel());
+		assertEquals("ПЕРЕЗАР. 42%", gradQuad.podReloadLabel());
 		assertTrue(gradQuad.showPodReloadBar());
-		assertTrue(gradQuad.modeTag().contains("12"), "expected salvo 12, got " + gradQuad.modeTag());
-		assertTrue(gradQuad.warningChips().contains("CAB HAZARD"));
-		assertTrue(gradQuad.warningChips().contains("POD DISABLED"));
-		assertEquals("CAB HAZARD", gradQuad.primaryWarning());
+		assertTrue(gradQuad.modeTag().contains("ЗАЛП \u00D712"), "expected ЗАЛП ×12, got " + gradQuad.modeTag());
+		assertTrue(gradQuad.warningChips().contains("ЗОНА КАБИНЫ"));
+		assertTrue(gradQuad.warningChips().contains("ПАКЕТ ПОВР."));
+		assertEquals("ЗОНА КАБИНЫ", gradQuad.primaryWarning());
 
-		// 4) HIMARS: NATO mils + FCC_DISABLED + CAB_HAZARD.
+		// 4) HIMARS: hides misleading SALVO x1 label, shows passive replenishment progress when podReloadProgress > 0.01.
 		var himarsState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
 			4, 13, new double[] {0, 64, 0}, new float[3],
 			0.0f, 0.0f, 0.0f, 0.0f, (float) Math.toRadians(10.0), 0f, 0f,
 			(byte) 0, 900f, new float[0], new float[0], 0f, 0f, 0f, 0f, new float[1],
 			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 0, 6, 0, 2, 0b1011, List.of(),
 			0, new int[] {6}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(),
-			0L, Sector0Flags.EXT_FLAG_CAB_HAZARD | Sector0Flags.EXT_FLAG_FCC_DISABLED, 0.0f, 0.0f, 0.0f, 0, 6
+			0L, Sector0Flags.EXT_FLAG_CAB_HAZARD | Sector0Flags.EXT_FLAG_FCC_DISABLED, 0.0f, 0.0f, 0.37f, 0, 6
 		);
-		var himarsQuad = Sector0HudRenderer.buildQuadrantHudInfo(himars.spec(), himarsState, 0xFF, 1, 6);
-		assertTrue(himarsQuad.warningChips().contains("CAB HAZARD"));
-		assertTrue(himarsQuad.warningChips().contains("FCC DISABLED"));
+		var himarsQuad = Sector0HudRenderer.buildQuadrantHudInfo(himars.spec(), himarsState, 0xFF, 1, 1);
+		assertEquals("", himarsQuad.modeTag(), "HIMARS must hide misleading SALVO x1 label when idle");
+		assertEquals("ПОПОЛН. 37%", himarsQuad.podReloadLabel());
+		assertTrue(himarsQuad.showPodReloadBar());
+		assertTrue(himarsQuad.warningChips().contains("ЗОНА КАБИНЫ"));
+		assertTrue(himarsQuad.warningChips().contains("СУО ПОВР."));
+
+		var himarsFiringState = new com.sector0.client.protocol.Sector0Messages.VehicleState(
+			4, 14, new double[] {0, 64, 0}, new float[3],
+			0.0f, 0.0f, 0.0f, 0.0f, (float) Math.toRadians(40.0), 0f, 0f,
+			(byte) 0, 900f, new float[0], new float[0], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 0, 4, 0, 2, 0b1011, List.of(),
+			0, new int[] {4}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(),
+			0L, Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_SALVO_ACTIVE, 1.0f, 0.0f, 0.0f, 0, 3
+		);
+		var himarsFiringQuad = Sector0HudRenderer.buildQuadrantHudInfo(himars.spec(), himarsFiringState, 0xFF, 1, 1);
+		assertEquals("ОГОНЬ \u00D73", himarsFiringQuad.modeTag());
+		assertEquals("[O] БК", himarsFiringQuad.podReloadLabel());
+		assertFalse(himarsFiringQuad.showPodReloadBar());
 
 		// 5) Spot cooldown & feedback pill states.
 		assertFalse(Sector0HudRenderer.buildSpotHudState(null, 0.0f, 99.0f).visible());
 		var hitFeedback = new com.sector0.client.protocol.Sector0Messages.SpotFeedback(true, 5.0f, Optional.of(5), Optional.empty());
 		var spotted = Sector0HudRenderer.buildSpotHudState(hitFeedback, 4.2f, 0.8f);
 		assertTrue(spotted.visible());
-		assertTrue(spotted.text().contains("SPOTTED"), "got " + spotted.text());
+		assertEquals("[X] ЦЕЛЬ ОТМЕЧЕНА", spotted.text());
 
 		var missFeedback = new com.sector0.client.protocol.Sector0Messages.SpotFeedback(false, 5.0f, Optional.empty(), Optional.empty());
 		var missed = Sector0HudRenderer.buildSpotHudState(missFeedback, 4.4f, 0.6f);
 		assertTrue(missed.visible());
-		assertTrue(missed.text().contains("NO TARGET"), "got " + missed.text());
+		assertEquals("[X] НЕТ ЦЕЛИ", missed.text());
 
 		var cooling = Sector0HudRenderer.buildSpotHudState(hitFeedback, 3.4f, 2.5f);
 		assertTrue(cooling.visible());
-		assertTrue(cooling.text().contains("SPOT CD 3.4s"), "got " + cooling.text());
+		assertEquals("ОТМЕТКА 3.4с", cooling.text());
 
 		// 6) Three new ReticleStyles resolve distinct daytime colors.
 		int natoArtCol = Sector0HudRenderer.resolveReticleColor(com.sector0.client.model.VehicleSpec.ReticleStyle.NATO_ARTILLERY, false, false);
@@ -861,17 +910,50 @@ class VehicleHologramAndHudTest {
 			assertNotNull(seated3p.spotPill());
 
 			HudLayout seated1p = Sector0HudRenderer.computeLayout(
-				vp[0], vp[1], true, true, 118, true, true, false, 0, true, true, 78
+				vp[0], vp[1], true, true, 168, true, true, false, 0, true, true, 102
 			);
 			assertNoOverlapsAndInScreen("artillery-1p " + vp[0] + "x" + vp[1], seated1p, vp[0], vp[1]);
 			assertNotNull(seated1p.quadrant());
 			assertNotNull(seated1p.spotPill());
 
 			HudLayout onFoot = Sector0HudRenderer.computeLayout(
-				vp[0], vp[1], false, false, 0, true, true, true, 148, false, true, 78
+				vp[0], vp[1], false, false, 0, true, true, true, 148, false, true, 102
 			);
 			assertNoOverlapsAndInScreen("spot-onfoot " + vp[0] + "x" + vp[1], onFoot, vp[0], vp[1]);
 			assertNotNull(onFoot.spotPill());
+		}
+
+		// 8) Keybind localization JSONs are valid UTF-8 without BOM and define all 24 keys + category.
+		List<String> expectedLangKeys = List.of(
+			"key.category.sector0.vehicle",
+			"key.sector0.enter_exit", "key.sector0.seat_prev", "key.sector0.seat_next",
+			"key.sector0.lrf", "key.sector0.smoke", "key.sector0.fpe",
+			"key.sector0.headlights", "key.sector0.stabilizer", "key.sector0.zoom",
+			"key.sector0.sensor", "key.sector0.brake", "key.sector0.free_look",
+			"key.sector0.repair", "key.sector0.ess", "key.sector0.hunter_killer",
+			"key.sector0.ir_spotlight", "key.sector0.shaders_menu", "key.sector0.artillery_map",
+			"key.sector0.deploy_toggle", "key.sector0.pod_reload", "key.sector0.spot_target",
+			"key.sector0.indirect_charge", "key.sector0.indirect_arc", "key.sector0.cab_doors"
+		);
+		for (String locale : List.of("ru_ru", "en_us")) {
+			try (var in = getClass().getResourceAsStream("/assets/sector0/lang/" + locale + ".json")) {
+				assertNotNull(in, "Missing lang file: " + locale + ".json");
+				byte[] raw = in.readAllBytes();
+				assertFalse(
+					raw.length >= 3 && (raw[0] & 0xFF) == 0xEF && (raw[1] & 0xFF) == 0xBB && (raw[2] & 0xFF) == 0xBF,
+					locale + ".json must be UTF-8 without BOM"
+				);
+				var obj = com.google.gson.JsonParser.parseString(
+					new String(raw, java.nio.charset.StandardCharsets.UTF_8)
+				).getAsJsonObject();
+				for (String key : expectedLangKeys) {
+					assertTrue(obj.has(key) && !obj.get(key).getAsString().isBlank(),
+						locale + ".json missing translation for " + key);
+				}
+				assertEquals(expectedLangKeys.size(), obj.size(), locale + ".json unexpected key count");
+			} catch (java.io.IOException e) {
+				throw new AssertionError("Failed to read lang/" + locale + ".json", e);
+			}
 		}
 	}
 

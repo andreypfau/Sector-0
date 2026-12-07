@@ -14,6 +14,7 @@ import com.sector0.client.hud.VehicleXRayPipRenderer.XRayHitcamState;
 import com.sector0.client.hud.XRayProjection.DamagedCrewEntry;
 import com.sector0.client.hud.XRayProjection.DamagedModuleIcon;
 import com.sector0.client.hud.XRayProjection.HitcamDamageSummary;
+import com.sector0.client.hud.XRayProjection.VerdictKind;
 import com.sector0.client.input.BallisticReticleMath;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.VehicleInputController;
@@ -805,7 +806,7 @@ public final class Sector0HudRenderer {
 
 	static String formatMgCounter(int magAmmo, int reserveAmmo, float reloadProgress) {
 		if (Float.isFinite(reloadProgress) && reloadProgress > 0.001f && reloadProgress < 0.999f) {
-			return "RLD " + Math.clamp(Math.round(reloadProgress * 100.0f), 1, 99) + "%";
+			return "ЗРД " + Math.clamp(Math.round(reloadProgress * 100.0f), 1, 99) + "%";
 		}
 		return Math.max(0, magAmmo) + "/" + Math.max(0, reserveAmmo);
 	}
@@ -818,39 +819,39 @@ public final class Sector0HudRenderer {
 		boolean hk = optics.isHunterKillerActive() || (curr.flags() & Sector0Flags.FLAG_HUNTER_KILLER) != 0;
 		boolean opticsDamaged = (curr.flags() & Sector0Flags.FLAG_OPTICS_DAMAGED) != 0;
 		if (hk && !optics.firstPersonOptics()) {
-			return "CMDR HUNTER-KILLER [LMB: SLEW GUN]";
+			return "КОМАНДИР ДУБЛЬ [ЛКМ: НАВЕСТИ]";
 		}
 		String sensor;
 		if (optics.isFlirActive()) {
 			sensor = OpticPostEffectController.flirProfile(optic).label();
 		} else if (optics.isNvgActive()) {
-			sensor = "NVG";
+			sensor = "ПНВ";
 		} else {
-			sensor = "DAY";
+			sensor = "ДЕНЬ";
 		}
 		String opticPrefix = "";
 		if (hk) {
-			opticPrefix = "CMDR HK ";
+			opticPrefix = "КОМ. ДУБЛЬ ";
 		} else if (optic != null) {
 			OpticsState.FirstPersonOpticRole role = OpticsState.classifyOpticRole(optic.id());
 			if (role == OpticsState.FirstPersonOpticRole.COMMANDER) {
-				opticPrefix = "CMDR ";
+				opticPrefix = "КОМ. ";
 			} else if (role == OpticsState.FirstPersonOpticRole.RCWS) {
-				opticPrefix = "RCWS ";
+				opticPrefix = "ДУМВ ";
 			}
 		}
 		String zoomLabel = formatZoom(optics.currentZoom(optic));
 		String lrfHeader;
 		if (opticsDamaged) {
-			lrfHeader = "OPTICS DMG - NO LRF";
+			lrfHeader = "ОПТИКА ПОВР. \u2014 НЕТ Д/М";
 		} else if (curr.lrfZeroM().isPresent()) {
-			lrfHeader = String.format(Locale.ROOT, "LRF %.0fm [FCS]", curr.lrfZeroM().get());
+			lrfHeader = String.format(Locale.ROOT, "Д/М %.0fм [СУО]", curr.lrfZeroM().get());
 		} else if (curr.lrfDistanceM().isPresent()) {
-			lrfHeader = String.format(Locale.ROOT, "LRF %.0fm", curr.lrfDistanceM().get());
+			lrfHeader = String.format(Locale.ROOT, "Д/М %.0fм", curr.lrfDistanceM().get());
 		} else {
-			lrfHeader = "LRF ----";
+			lrfHeader = "Д/М ----";
 		}
-		String suffix = hk ? " | LMB: SLEW" : "";
+		String suffix = hk ? " | ЛКМ: НАВЕСТИ" : "";
 		return opticPrefix + sensor + " " + zoomLabel + " | " + lrfHeader + suffix;
 	}
 
@@ -954,7 +955,7 @@ public final class Sector0HudRenderer {
 		if (!opticsDamaged && curr.lrfDistanceM().isPresent()) {
 			float lrfDist = curr.lrfDistanceM().get();
 			boolean fcsZeroed = curr.lrfZeroM().isPresent();
-			float muzzleVel = shell != null ? shell.muzzleVelocityMps() : 1680.0f;
+			float muzzleVel = resolveEffectiveMuzzleVelocity(shell, curr, manualChargeIndex);
 			float dragCoeff = shell != null ? shell.dragCoeff() : 0.00018f;
 			int lrfDropPx = fcsZeroed ? 0 : Math.round(BallisticReticleMath.dropPixels(lrfDist, muzzleVel, dragCoeff, fovDeg, screenH));
 			int ly = Math.clamp(cy + lrfDropPx, cy, ladderBottom);
@@ -963,8 +964,8 @@ public final class Sector0HudRenderer {
 			gfx.horizontalLine(cx + 3, cx + 12, ly, lrfColor);
 			gfx.fill(cx - 1, ly - 1, cx + 2, ly + 2, lrfColor);
 			String lrfTag = fcsZeroed
-				? String.format(Locale.ROOT, "%.0fm FCS", lrfDist)
-				: String.format(Locale.ROOT, "%.0fm", lrfDist);
+				? String.format(Locale.ROOT, "%.0fм СУО", lrfDist)
+				: String.format(Locale.ROOT, "%.0fм", lrfDist);
 			gfx.text(font, lrfTag, cx + 15, ly - 4, lrfColor);
 		}
 
@@ -994,7 +995,7 @@ public final class Sector0HudRenderer {
 		};
 	}
 
-	private static float resolveEffectiveMuzzleVelocity(ShellDef shell, VehicleState curr, int manualChargeIndex) {
+	static float resolveEffectiveMuzzleVelocity(ShellDef shell, VehicleState curr, int manualChargeIndex) {
 		if (shell == null) {
 			return 1680.0f;
 		}
@@ -1003,11 +1004,10 @@ public final class Sector0HudRenderer {
 			int idx = manualChargeIndex != VehicleInputController.CHARGE_AUTO
 				? manualChargeIndex
 				: (curr != null ? curr.activeChargeIndex() : charges.size() - 1);
-			if (idx >= 0 && idx < charges.size()) {
-				float mv = charges.get(idx).muzzleVelocityMps();
-				if (Float.isFinite(mv) && mv > 1.0f) {
-					return mv;
-				}
+			int clampedIdx = Math.clamp(idx, 0, charges.size() - 1);
+			float mv = charges.get(clampedIdx).muzzleVelocityMps();
+			if (Float.isFinite(mv) && mv > 1.0f) {
+				return mv;
 			}
 		}
 		return Float.isFinite(shell.muzzleVelocityMps()) && shell.muzzleVelocityMps() > 1.0f
@@ -1112,7 +1112,7 @@ public final class Sector0HudRenderer {
 					int ext = curr.extFlags();
 					boolean jackDmg = (ext & Sector0Flags.EXT_FLAG_JACK_DISABLED) != 0;
 					boolean deployed = (ext & Sector0Flags.EXT_FLAG_DEPLOYED) != 0;
-					String spadeTag = jackDmg ? "SPADE DMG" : (deployed ? "SPADE OK" : "SPADE UP");
+					String spadeTag = jackDmg ? "СОШН. ПОВР" : (deployed ? "СОШН. ОК" : "СОШН. ПОДН");
 					int spadeCol = jackDmg ? COLOR_ALERT : (deployed ? COLOR_READY : COLOR_WARN);
 					gfx.text(font, spadeTag, cx + 26, cy + 28, spadeCol);
 				}
@@ -1165,7 +1165,7 @@ public final class Sector0HudRenderer {
 					reticleColor, false, inCabArc ? cabZone.minPitchDeg() : Float.NaN
 				);
 				if (cabHazard) {
-					gfx.centeredText(font, "CAB HAZARD", cx, cy + 38, COLOR_ALERT);
+					gfx.centeredText(font, "ЗОНА КАБИНЫ", cx, cy + 38, COLOR_ALERT);
 				}
 				return;
 			}
@@ -1585,14 +1585,14 @@ public final class Sector0HudRenderer {
 			boolean repairing = (flags & Sector0Flags.FLAG_REPAIRING) != 0;
 			if (fire || blowout) {
 				float pulse = 0.65f + 0.35f * (float) Math.sin(System.currentTimeMillis() * 0.012);
-				String alert = fire ? "FIRE" : "BLOWOUT";
+				String alert = fire ? "ПОЖАР" : "ВЫШИБ.";
 				int baseColor = fire ? COLOR_ALERT : COLOR_WARN;
 				int aw = font.width(alert) + 6;
 				gfx.fill(hx, hy, hx + aw, hy + 10, withAlpha(0xCC240808, pulse));
 				gfx.text(font, alert, hx + 3, hy + 1, withAlpha(baseColor, pulse));
 			} else if (repairing) {
 				float prog = Math.clamp(curr.repairProgress(), 0.0f, 1.0f);
-				String repTxt = "REP " + Math.round(prog * 100.0f) + "%";
+				String repTxt = "РЕМ " + Math.round(prog * 100.0f) + "%";
 				int rw = Math.min(hw, Math.max(font.width(repTxt) + 6, 48));
 				gfx.fill(hx, hy, hx + rw, hy + 11, 0xCC161C22);
 				gfx.fill(hx, hy + 9, hx + Math.round(rw * prog), hy + 11, COLOR_WARN);
@@ -1611,8 +1611,8 @@ public final class Sector0HudRenderer {
 			int y1 = telRect.y();
 			int y2 = telRect.y() + 10;
 
-			// Line 1: 42 KM/H · G4 · 2150 RPM (shadowed, frameless)
-			String spd = kmh + " KM/H";
+			// Line 1: 42 КМ/Ч · П4 · 2150 ОБ/М (shadowed, frameless)
+			String spd = kmh + " КМ/Ч";
 			gfx.text(font, spd, x, y1, TEXT_BRIGHT);
 			int cursor = x + font.width(spd);
 			String sep = " \u00B7 ";
@@ -1623,7 +1623,7 @@ public final class Sector0HudRenderer {
 			if (telRect.w() >= 120) {
 				gfx.text(font, sep, cursor, y1, TEXT_DIM);
 				cursor += font.width(sep);
-				gfx.text(font, rpm + " RPM", cursor, y1, TEXT_MUTED);
+				gfx.text(font, rpm + " ОБ/М", cursor, y1, TEXT_MUTED);
 			}
 
 			// Line 2: Seat tag (plus crew-swap timer when active; live crew count sits on hologram helmet icon)
@@ -1631,7 +1631,7 @@ public final class Sector0HudRenderer {
 			gfx.text(font, seatTag, x, y2, COLOR_CYAN);
 			if (curr.crewSwapTimerS().isPresent()) {
 				int c2 = x + font.width(seatTag) + 4;
-				gfx.text(font, String.format(Locale.ROOT, "SWP %.1fs", curr.crewSwapTimerS().get()), c2, y2, COLOR_WARN);
+				gfx.text(font, String.format(Locale.ROOT, "ПЕРЕС. %.1fс", curr.crewSwapTimerS().get()), c2, y2, COLOR_WARN);
 			}
 		}
 	}
@@ -1680,7 +1680,7 @@ public final class Sector0HudRenderer {
 		int y = rect.y();
 		int h = rect.h();
 		int rightEdge = rect.x() + rect.w();
-		int slotW = compact ? 26 : (slotCount >= 4 ? 30 : 34);
+		int slotW = compact ? 26 : (slotCount == 1 ? 42 : (slotCount >= 4 ? 32 : 36));
 		int iconSz = compact ? 15 : 18;
 		int keyBandH = compact ? 8 : 9;
 
@@ -1725,7 +1725,18 @@ public final class Sector0HudRenderer {
 					loaded ? COLOR_READY : (queuedNext ? COLOR_WARN : 0)
 				);
 
-				String hdr = compact ? Integer.toString(i + 1) : (i + 1) + " " + microShellLabel(shellKind);
+				String chip = microShellLabel(shellKind);
+				String fullHdr = (i + 1) + " " + chip;
+				String hdr;
+				if (compact) {
+					hdr = Integer.toString(i + 1);
+				} else if (font.width(fullHdr) <= slotW - 2) {
+					hdr = fullHdr;
+				} else if (font.width(chip) <= slotW - 2) {
+					hdr = chip;
+				} else {
+					hdr = Integer.toString(i + 1);
+				}
 				gfx.centeredText(font, hdr, x + slotW / 2, y + 1, loaded ? TEXT_BRIGHT : (queuedNext ? COLOR_WARN : TEXT_MUTED));
 
 				int iconX = x + (slotW - iconSz) / 2;
@@ -1736,11 +1747,11 @@ public final class Sector0HudRenderer {
 				drawActionIcon(gfx, icon, iconX, iconY, iconSz, iconTint);
 
 				if (queuedNext) {
-					gfx.text(font, "NXT", x + 2, y + keyBandH + 1, COLOR_WARN);
+					gfx.text(font, "СЛЕД", x + 2, y + keyBandH + 1, COLOR_WARN);
 				}
 
 				String countTxt = (gunFault && loaded)
-					? (barrelRupt ? "RPT" : "DMG")
+					? (barrelRupt ? "РАЗР" : "ПОВР")
 					: Integer.toString(slotAmmo);
 				int countColor = (gunFault && loaded)
 					? COLOR_ALERT
@@ -1765,7 +1776,10 @@ public final class Sector0HudRenderer {
 					reloadingMg ? COLOR_WARN : HAIRLINE_MUTED,
 					reloadingMg ? COLOR_WARN : 0
 				);
-				gfx.centeredText(font, "MG", x + mgSlotW / 2, y + 1, reloadingMg ? COLOR_WARN : TEXT_MUTED);
+				String coaxTag = spec.weapons().get(coaxIdx).id().toLowerCase(Locale.ROOT).contains("pkt")
+					? "ПКТ"
+					: "ПУЛ";
+				gfx.centeredText(font, coaxTag, x + mgSlotW / 2, y + 1, reloadingMg ? COLOR_WARN : TEXT_MUTED);
 				drawActionIcon(gfx, ActionIcon.BULLET, x + (mgSlotW - iconSz) / 2, y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2), iconSz, mag > 0 ? 0xFFEAF2F8 : 0x66888888);
 				String mgTxt = reloadingMg
 					? Math.clamp(Math.round(mgRld * 100.0f), 1, 99) + "%"
@@ -1829,39 +1843,39 @@ public final class Sector0HudRenderer {
 			int row2Y = y + (compact ? 15 : 19);
 
 			int cx1 = x;
-			cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, remW >= 54 ? "T STAB" : "STB", stab ? COLOR_READY : TEXT_DIM);
-			cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "L LGT", lgt ? COLOR_WARN : TEXT_DIM);
+			cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, remW >= 54 ? "T СТАБ" : "СТБ", stab ? COLOR_READY : TEXT_DIM);
+			cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "L ФАРЫ", lgt ? COLOR_WARN : TEXT_DIM);
 			if (spec.mobility().hasEss()) {
-				cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "H ESS", ess ? 0xFFFFFFFF : TEXT_DIM);
+				cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "H ТДА", ess ? 0xFFFFFFFF : TEXT_DIM);
 			}
 			if (OpticsState.hasHunterKiller(spec)) {
-				cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "C HK", hk ? COLOR_CYAN : TEXT_DIM);
+				cx1 = drawChipIfFits(gfx, font, cx1, row1Y, rightEdge, "C ДУБЛЬ", hk ? COLOR_CYAN : TEXT_DIM);
 			}
 
 			int cx2 = x;
 			String lrfChip;
 			int lrfCol;
 			if (opticsDmg) {
-				lrfChip = "OPT DMG";
+				lrfChip = "ОПТ ПОВР";
 				lrfCol = COLOR_ALERT;
 			} else if (curr.lrfZeroM().isPresent()) {
-				lrfChip = String.format(Locale.ROOT, "V LRF %.0fm [FCS]", curr.lrfZeroM().get());
+				lrfChip = String.format(Locale.ROOT, "V Д/М %.0fм [СУО]", curr.lrfZeroM().get());
 				if (cx2 + font.width(lrfChip) > rightEdge) {
-					lrfChip = String.format(Locale.ROOT, "LRF %.0fm", curr.lrfZeroM().get());
+					lrfChip = String.format(Locale.ROOT, "Д/М %.0fм", curr.lrfZeroM().get());
 				}
 				lrfCol = COLOR_CYAN;
 			} else if (curr.lrfDistanceM().isPresent()) {
-				lrfChip = String.format(Locale.ROOT, "V LRF %.0fm", curr.lrfDistanceM().get());
+				lrfChip = String.format(Locale.ROOT, "V Д/М %.0fм", curr.lrfDistanceM().get());
 				lrfCol = COLOR_CYAN;
 			} else {
-				lrfChip = "V LRF";
+				lrfChip = "V Д/М";
 				lrfCol = TEXT_DIM;
 			}
 			cx2 = drawChipIfFits(gfx, font, cx2, row2Y, rightEdge, lrfChip, lrfCol);
 
 			String repChip = repairing
-				? "R REP " + Math.round(Math.clamp(curr.repairProgress(), 0.0f, 1.0f) * 100.0f) + "%"
-				: (hasDamagedRepairableModule(curr) ? "R REP!" : "R REP");
+				? "R РЕМ " + Math.round(Math.clamp(curr.repairProgress(), 0.0f, 1.0f) * 100.0f) + "%"
+				: (hasDamagedRepairableModule(curr) ? "R РЕМ!" : "R РЕМ");
 			int repCol = repairing ? COLOR_WARN : (hasDamagedRepairableModule(curr) ? COLOR_ORANGE : TEXT_DIM);
 			drawChipIfFits(gfx, font, cx2, row2Y, rightEdge, repChip, repCol);
 		}
@@ -2006,16 +2020,13 @@ public final class Sector0HudRenderer {
 		gfx.horizontalLine(x0 + 1, x0 + boxW - 2, boxY - 1, withAlpha(0x48384A56, alpha));
 
 		// Top War Thunder header: shell tag left + crisp verdict title centered/right without overlap.
-		String shortVerdict = XRayProjection.verdictLabel(hit, spec);
-		String verdict = formatWarThunderVerdict(shortVerdict, hit.targetKnockedOut());
-		int verdictColor = switch (shortVerdict) {
-			case "AMMO RACK", "CREW KO", "TARGET DESTROYED", "OVERPRESSURE" -> COLOR_ALERT;
-			case "RICOCHET", "NON-PEN", "BLOWOUT" -> COLOR_WARN;
-			default -> hit.impactKind() == ImpactKind.PENETRATION ? COLOR_READY : TEXT_BRIGHT;
-		};
+		VerdictKind verdictKind = XRayProjection.classifyVerdict(hit, spec);
+		String shortVerdict = verdictKind.label();
+		String verdict = formatWarThunderVerdict(verdictKind, hit.targetKnockedOut());
+		int verdictColor = verdictColor(verdictKind);
 		String shellHdr = compactAmmoTag(spec, hit.shellId());
 		int shellW = font.width(shellHdr);
-		if (shellW + 6 + font.width(verdict) > boxW - 6) {
+		if (shellW + 6 + font.width(verdict) > boxW - 6 && font.width(shortVerdict) < font.width(verdict)) {
 			verdict = shortVerdict;
 		}
 		gfx.text(font, shellHdr, x0 + 4, y0 + 2, withAlpha(TEXT_MUTED, alpha));
@@ -2128,7 +2139,7 @@ public final class Sector0HudRenderer {
 		// Second footer row: armor/penetration on left, struck crew roles summary on right
 		int textRowY = footerY + 15;
 		if (hit.effectiveArmorMm() > 0.0f || hit.penetrationMm() > 0.0f) {
-			String armPen = String.format(Locale.ROOT, "%.0f / %.0fmm", hit.effectiveArmorMm(), hit.penetrationMm());
+			String armPen = String.format(Locale.ROOT, "%.0f / %.0fмм", hit.effectiveArmorMm(), hit.penetrationMm());
 			gfx.text(font, armPen, x0 + 4, textRowY, withAlpha(TEXT_MUTED, alpha));
 		}
 		if (revealIcons && !summary.crewEntries().isEmpty()) {
@@ -2174,21 +2185,21 @@ public final class Sector0HudRenderer {
 		if (ind != null) {
 			if (ind.mlrsMode() != MlrsFireMode.NONE) {
 				if ((ext & Sector0Flags.EXT_FLAG_SALVO_ACTIVE) != 0 && curr.remainingSalvoRounds() > 0) {
-					modeTag = "FIRING x" + curr.remainingSalvoRounds();
-				} else {
+					modeTag = "ОГОНЬ \u00D7" + curr.remainingSalvoRounds();
+				} else if (ind.mlrsMode() != MlrsFireMode.MULTI_TARGET_GMLRS) {
 					int salvo = manualSalvoCount > 0
 						? manualSalvoCount
 						: (!ind.salvoPresets().isEmpty() ? ind.salvoPresets().getFirst() : 1);
 					modeTag = ind.allowHighAngle()
-						? "SALVO x" + salvo + (manualArc == VehicleInputController.ARC_HIGH ? " HI" : " LO")
-						: "SALVO x" + salvo;
+						? "ЗАЛП \u00D7" + salvo + (manualArc == VehicleInputController.ARC_HIGH ? " ВЫС" : " НИЗ")
+						: "ЗАЛП \u00D7" + salvo;
 				}
 			} else {
 				String chargeTag = manualChargeIndex == VehicleInputController.CHARGE_AUTO
-					? ("AUTO(C" + (Math.max(0, curr.activeChargeIndex()) + 1) + ")")
-					: ("C" + (Math.max(0, manualChargeIndex) + 1));
+					? ("АВТО(З" + (Math.max(0, curr.activeChargeIndex()) + 1) + ")")
+					: ("З" + (Math.max(0, manualChargeIndex) + 1));
 				String arcTag = ind.allowHighAngle()
-					? (manualArc == VehicleInputController.ARC_HIGH ? " HIGH" : " LOW")
+					? (manualArc == VehicleInputController.ARC_HIGH ? " ВЫС" : " НИЗ")
 					: "";
 				String mrsiTag = (ext & Sector0Flags.EXT_FLAG_MRSI_ACTIVE) != 0 ? " MRSI" : "";
 				modeTag = chargeTag + arcTag + mrsiTag;
@@ -2201,16 +2212,16 @@ public final class Sector0HudRenderer {
 		if (spec.deploy() != null && spec.deploy().kind() != DeployKind.NONE) {
 			deployProgress = Float.isFinite(curr.deployProgress()) ? Math.clamp(curr.deployProgress(), 0.0f, 1.0f) : 0.0f;
 			if ((ext & Sector0Flags.EXT_FLAG_DEPLOYED) != 0) {
-				deployLabel = "DEPLOYED";
+				deployLabel = "НА ОПОРАХ";
 				deployProgress = 1.0f;
 			} else if ((ext & Sector0Flags.EXT_FLAG_DEPLOYING) != 0) {
-				deployLabel = "DEPLOYING " + Math.round(deployProgress * 100.0f) + "%";
+				deployLabel = "РАЗВЁРТ. " + Math.round(deployProgress * 100.0f) + "%";
 				showDeployBar = true;
 			} else if ((ext & Sector0Flags.EXT_FLAG_UNDEPLOYING) != 0) {
-				deployLabel = "STOWING " + Math.round(deployProgress * 100.0f) + "%";
+				deployLabel = "СВЁРТ. " + Math.round(deployProgress * 100.0f) + "%";
 				showDeployBar = true;
 			} else {
-				deployLabel = "[N] DEPLOY";
+				deployLabel = "[N] ОПОРЫ";
 			}
 		}
 
@@ -2220,25 +2231,28 @@ public final class Sector0HudRenderer {
 		if (ind != null && ind.podReload() != null) {
 			podReloadProgress = Float.isFinite(curr.podReloadProgress()) ? Math.clamp(curr.podReloadProgress(), 0.0f, 1.0f) : 0.0f;
 			if ((ext & Sector0Flags.EXT_FLAG_POD_RELOADING) != 0) {
-				podReloadLabel = "RELOAD " + Math.round(podReloadProgress * 100.0f) + "%";
+				podReloadLabel = "ПЕРЕЗАР. " + Math.round(podReloadProgress * 100.0f) + "%";
+				showPodReloadBar = true;
+			} else if (podReloadProgress > 0.01f) {
+				podReloadLabel = "ПОПОЛН. " + Math.round(podReloadProgress * 100.0f) + "%";
 				showPodReloadBar = true;
 			} else {
-				podReloadLabel = "[O] RELOAD";
+				podReloadLabel = "[O] БК";
 			}
 		}
 
 		List<String> warnings = new ArrayList<>(4);
 		if ((ext & Sector0Flags.EXT_FLAG_CAB_HAZARD) != 0) {
-			warnings.add("CAB HAZARD");
+			warnings.add("ЗОНА КАБИНЫ");
 		}
 		if ((ext & Sector0Flags.EXT_FLAG_POD_DISABLED) != 0) {
-			warnings.add("POD DISABLED");
+			warnings.add("ПАКЕТ ПОВР.");
 		}
 		if ((ext & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0) {
-			warnings.add("FCC DISABLED");
+			warnings.add("СУО ПОВР.");
 		}
 		if ((ext & Sector0Flags.EXT_FLAG_JACK_DISABLED) != 0) {
-			warnings.add("JACK DISABLED");
+			warnings.add("ОПОРЫ ПОВР.");
 		}
 		String primaryWarning = warnings.isEmpty() ? "" : warnings.getFirst();
 		boolean showMapHint = ind != null && ind.supportsArtilleryMap();
@@ -2261,12 +2275,12 @@ public final class Sector0HudRenderer {
 
 		if (feedback != null && age >= 0.0f && age <= SPOT_FEEDBACK_WINDOW_S) {
 			if (feedback.hit()) {
-				return new SpotHudState(true, "[X] SPOTTED", COLOR_READY, ratio);
+				return new SpotHudState(true, "[X] ЦЕЛЬ ОТМЕЧЕНА", COLOR_READY, ratio);
 			}
-			return new SpotHudState(true, "[X] NO TARGET", COLOR_WARN, ratio);
+			return new SpotHudState(true, "[X] НЕТ ЦЕЛИ", COLOR_WARN, ratio);
 		}
 		if (cd > 0.01f) {
-			return new SpotHudState(true, String.format(Locale.ROOT, "SPOT CD %.1fs", cd), TEXT_MUTED, ratio);
+			return new SpotHudState(true, String.format(Locale.ROOT, "ОТМЕТКА %.1fс", cd), TEXT_MUTED, ratio);
 		}
 		return new SpotHudState(false, "", TEXT_DIM, 0.0f);
 	}
@@ -2299,16 +2313,16 @@ public final class Sector0HudRenderer {
 		int topBorder = hasWarn ? COLOR_ALERT : (deployed ? COLOR_READY : HAIRLINE_MUTED);
 		gfx.horizontalLine(x, x + w - 1, y, topBorder);
 
-		// Row 1: AZ deg (mils) · EL deg   ...   [M] MAP
+		// Row 1: АЗ deg (т) · УГ deg   ...   [M] КАРТА
 		int row1Y = y + 2;
 		String azEl = String.format(
-			Locale.ROOT, "AZ %05.1f\u00B0 (%04dm)  EL %+.1f\u00B0",
+			Locale.ROOT, "АЗ %05.1f\u00B0 (%04dт)  УГ %+.1f\u00B0",
 			info.azimuthDeg(), info.azimuthMils(), info.elevationDeg()
 		);
 		int mapRightLimit = rightEdge;
 		if (info.showMapHint()) {
 			boolean fccOff = (curr.extFlags() & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0;
-			String mapHint = "[M] MAP";
+			String mapHint = "[M] КАРТА";
 			int mw = font.width(mapHint);
 			if (x + 4 + font.width(azEl) + 6 + mw <= rightEdge) {
 				gfx.text(font, mapHint, rightEdge - mw, row1Y, fccOff ? COLOR_ALERT : COLOR_CYAN);
@@ -2316,7 +2330,7 @@ public final class Sector0HudRenderer {
 			}
 		}
 		if (x + 4 + font.width(azEl) > mapRightLimit) {
-			azEl = String.format(Locale.ROOT, "AZ %03.0f\u00B0/%04dm EL %+.0f\u00B0", info.azimuthDeg(), info.azimuthMils(), info.elevationDeg());
+			azEl = String.format(Locale.ROOT, "АЗ %03.0f\u00B0/%04dт УГ %+.0f\u00B0", info.azimuthDeg(), info.azimuthMils(), info.elevationDeg());
 		}
 		gfx.text(font, azEl, x + 4, row1Y, TEXT_BRIGHT);
 
@@ -2554,24 +2568,33 @@ public final class Sector0HudRenderer {
 
 	private static String microShellLabel(ShellKind kind) {
 		return switch (kind) {
-			case APFSDS -> "AP";
-			case HEAT -> "HT";
-			case HE -> "HE";
-			case APHE -> "AH";
-			case BULLET -> "MG";
-			case ROCKET -> "RK";
-			case GUIDED_ROCKET -> "GM";
-			case GUIDED_ARTILLERY -> "GD";
-			case SMOKE_SHELL -> "SM";
+			case APFSDS -> "ОБПС";
+			case HEAT -> "КС";
+			case HE -> "ОФ";
+			case APHE -> "КМ";
+			case BULLET -> "ПУЛ";
+			case ROCKET -> "РС";
+			case GUIDED_ROCKET -> "ГМЛРС";
+			case GUIDED_ARTILLERY -> "УАС";
+			case SMOKE_SHELL -> "ДЫМ";
 		};
 	}
 
-	private static String formatWarThunderVerdict(String shortVerdict, boolean targetKnockedOut) {
-		return switch (shortVerdict) {
-			case "CREW KO" -> targetKnockedOut ? "CREW KNOCKED OUT" : "CREW HIT";
-			case "AMMO RACK" -> "AMMO DETONATED";
-			case "OVERPRESSURE" -> "OVERPRESSURE";
-			default -> shortVerdict;
+	static int verdictColor(VerdictKind kind) {
+		return switch (kind) {
+			case AMMO_RACK, CREW_KO, TARGET_DESTROYED, OVERPRESSURE -> COLOR_ALERT;
+			case RICOCHET, NON_PENETRATION, BLOWOUT -> COLOR_WARN;
+			case PENETRATION -> COLOR_READY;
+			case BLAST -> TEXT_BRIGHT;
+		};
+	}
+
+	static String formatWarThunderVerdict(VerdictKind kind, boolean targetKnockedOut) {
+		return switch (kind) {
+			case CREW_KO -> targetKnockedOut ? "ЭКИПАЖ ВЫБИТ" : "РАНЕНИЕ ЭКИПАЖА";
+			case AMMO_RACK -> "ПОДРЫВ БК";
+			case OVERPRESSURE -> "ИЗБЫТ. ДАВЛЕНИЕ";
+			default -> kind.label();
 		};
 	}
 
@@ -2632,12 +2655,12 @@ public final class Sector0HudRenderer {
 		drawZoneBox(gfx, zones.get(BodyZone.LEFT_LEG), x0 + 24, y0 + 45, 6, 22);
 
 		int tx = x0 + 44;
-		gfx.text(font, "MED", tx, y0 + 5, TEXT_BRIGHT);
+		gfx.text(font, "МЕД", tx, y0 + 5, TEXT_BRIGHT);
 		if (anyBleeding) {
-			gfx.text(font, "BLD", tx, y0 + 17, COLOR_ALERT);
+			gfx.text(font, "КРОВ", tx, y0 + 17, COLOR_ALERT);
 		}
 		if (anyFracture) {
-			gfx.text(font, "FRC", tx, y0 + 28, COLOR_WARN);
+			gfx.text(font, "ПЕР", tx, y0 + 28, COLOR_WARN);
 		}
 		int spdPct = Math.round(Math.clamp(med.movementSpeedMult(), 0.0f, 1.5f) * 100.0f);
 		gfx.text(font, spdPct + "%", tx, y0 + 41, spdPct < 70 ? COLOR_WARN : TEXT_MUTED);
@@ -2647,10 +2670,10 @@ public final class Sector0HudRenderer {
 			int by = screenH / 2 - 48;
 			gfx.fill(bx, by, bx + 156, by + 24, 0xCC2A0808);
 			gfx.outline(bx, by, 156, 24, COLOR_ALERT);
-			gfx.centeredText(font, "DOWNED - CRAWLING", screenW / 2, by + 3, COLOR_ALERT);
+			gfx.centeredText(font, "РАНЕН \u2014 ПОЛЗКОМ", screenW / 2, by + 3, COLOR_ALERT);
 			gfx.centeredText(
 				font,
-				String.format(Locale.ROOT, "BLEEDOUT %.1fs", Math.max(0.0f, med.bleedoutS())),
+				String.format(Locale.ROOT, "КРОВОПОТЕРЯ %.1fс", Math.max(0.0f, med.bleedoutS())),
 				screenW / 2,
 				by + 13,
 				COLOR_WARN
@@ -2660,7 +2683,7 @@ public final class Sector0HudRenderer {
 			int by = screenH / 2 - 40;
 			gfx.fill(bx, by, bx + 104, by + 16, 0xCC200606);
 			gfx.outline(bx, by, 104, 16, COLOR_ALERT);
-			gfx.centeredText(font, "KIA", screenW / 2, by + 4, COLOR_ALERT);
+			gfx.centeredText(font, "УБИТ", screenW / 2, by + 4, COLOR_ALERT);
 		}
 	}
 
@@ -2777,22 +2800,22 @@ public final class Sector0HudRenderer {
 
 	static String compactRcwsLabel(WeaponDef weapon) {
 		if (weapon == null) {
-			return "RCWS";
+			return "ДУМВ";
 		}
 		String id = weapon.id().toLowerCase(Locale.ROOT);
 		if (id.contains("kord")) {
-			return "KORD 12.7";
+			return "КОРД 12.7";
 		}
 		if (id.contains("nsvt")) {
-			return "NSVT 12.7";
+			return "НСВТ 12.7";
 		}
 		if (id.contains("dshk")) {
-			return "DSHK 12.7";
+			return "ДШК 12.7";
 		}
 		if (id.contains("m2") || id.contains("crows")) {
 			return "M2HB 12.7";
 		}
-		return weapon.ammoIds().isEmpty() ? "RCWS" : "RCWS " + compactAmmoTag(weapon.ammoIds().getFirst());
+		return weapon.ammoIds().isEmpty() ? "ДУМВ" : "ДУМВ " + compactAmmoTag(weapon.ammoIds().getFirst());
 	}
 
 	static String formatRcwsCaliberHeader(VehicleSpec spec, WeaponDef weapon) {
@@ -2800,15 +2823,15 @@ public final class Sector0HudRenderer {
 		if (shell != null && Float.isFinite(shell.caliberMm()) && shell.caliberMm() > 0.0f) {
 			return formatCaliberNumber(shell.caliberMm());
 		}
-		return "MG";
+		return "ПУЛ";
 	}
 
 	static String formatWeaponSlotCount(WeaponRole role, boolean active, boolean breechDamaged, int totalMainAmmo) {
 		if (role == WeaponRole.RCWS_MG) {
-			return "READY";
+			return "ГОТОВ";
 		}
 		if (breechDamaged && active) {
-			return "DMG";
+			return "ПОВР";
 		}
 		if (active) {
 			return Integer.toString(Math.max(0, totalMainAmmo));
@@ -2918,14 +2941,14 @@ public final class Sector0HudRenderer {
 
 	static String compactAmmoTag(VehicleSpec spec, String shellId) {
 		if (shellId == null || shellId.isEmpty()) {
-			return "SHELL";
+			return "СНАРЯД";
 		}
 		ShellDef def = spec != null ? spec.findShell(shellId).orElse(null) : null;
 		if (def != null) {
 			if (def.kind() == ShellKind.BULLET) {
 				return formatCaliberNumber(def.caliberMm());
 			}
-			return def.kind().name();
+			return microShellLabel(def.kind());
 		}
 		String lower = shellId.toLowerCase(Locale.ROOT);
 		if (lower.startsWith("127") || lower.contains("12.7")) {
@@ -2939,14 +2962,14 @@ public final class Sector0HudRenderer {
 		}
 		ShellKind guessed = guessShellKind(shellId);
 		if (guessed != null) {
-			return guessed.name();
+			return microShellLabel(guessed);
 		}
 		return shellId.length() > 6 ? shellId.substring(0, 6).toUpperCase(Locale.ROOT) : shellId.toUpperCase(Locale.ROOT);
 	}
 
 	private static String formatCaliberNumber(float cal) {
 		if (!Float.isFinite(cal) || cal <= 0.0f) {
-			return "MG";
+			return "ПУЛ";
 		}
 		int rounded = Math.round(cal);
 		if (Math.abs(cal - rounded) < 0.05f) {
@@ -2961,21 +2984,21 @@ public final class Sector0HudRenderer {
 
 	private static String formatCompactSeatLabel(SeatDef seatDef) {
 		if (seatDef == null) {
-			return "CREW";
+			return "ЭКИПАЖ";
 		}
 		return switch (seatDef.role()) {
-			case DRIVER_MAIN -> "DRIVER";
-			case RCWS_MG -> "RCWS";
-			case GUNNER_OVERRIDE -> "GUNNER";
-			case COMMANDER_SIGHT -> "CMDR";
+			case DRIVER_MAIN -> "МЕХВОД";
+			case RCWS_MG -> "ДУМВ";
+			case GUNNER_OVERRIDE -> "НАВОДЧИК";
+			case COMMANDER_SIGHT -> "КОМАНДИР";
 		};
 	}
 
 	private static String formatGear(byte gear) {
 		if (gear == 0) {
-			return "N";
+			return "Н";
 		}
-		return gear < 0 ? "R" + (-gear) : "G" + gear;
+		return gear < 0 ? "З" + (-gear) : "П" + gear;
 	}
 
 	private static String formatZoom(float zoom) {
@@ -3000,14 +3023,14 @@ public final class Sector0HudRenderer {
 
 	private static String cardinalLabel(int deg) {
 		return switch (Math.floorMod(deg, 360)) {
-			case 0 -> "N";
-			case 45 -> "NE";
-			case 90 -> "E";
-			case 135 -> "SE";
-			case 180 -> "S";
-			case 225 -> "SW";
-			case 270 -> "W";
-			case 315 -> "NW";
+			case 0 -> "С";
+			case 45 -> "СВ";
+			case 90 -> "В";
+			case 135 -> "ЮВ";
+			case 180 -> "Ю";
+			case 225 -> "ЮЗ";
+			case 270 -> "З";
+			case 315 -> "СЗ";
 			default -> Integer.toString(deg);
 		};
 	}

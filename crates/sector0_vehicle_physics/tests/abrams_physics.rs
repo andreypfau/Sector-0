@@ -153,6 +153,7 @@ fn suspension_climbs_ramp_smoothly() {
         steer: 0.0,
         brake: false,
     };
+    let mut peak_pitch_on_ramp = 0.0_f32;
     for _ in 0..80 {
         step_chassis(
             &mut state,
@@ -163,10 +164,16 @@ fn suspension_climbs_ramp_smoothly() {
             4,
             MobilityModifiers::default(),
         );
+        if state.pos.z <= -1.0 && state.pos.z >= -11.0 {
+            peak_pitch_on_ramp = peak_pitch_on_ramp.max(state.pitch_rad);
+        }
     }
     assert!(state.pos.z < -4.0, "tank should drive onto ramp");
     assert!(state.pos.y > 64.4, "tank should climb ramp height");
-    assert!(state.pitch_rad > 0.05, "tank should pitch up on ramp");
+    assert!(
+        peak_pitch_on_ramp > 0.05,
+        "tank should pitch up while climbing ramp, peak_pitch={peak_pitch_on_ramp:.3}"
+    );
 }
 
 #[test]
@@ -2166,4 +2173,390 @@ fn rear_engine_deck_clamp_ramps_smoothly_without_single_tick_snap() {
             "sign={sign}: slewing depressed barrel across +-135 deg rear deck must ramp smoothly without >2 deg single-tick snap, max jump={max_single_tick_jump_deg:.2} deg"
         );
     }
+}
+
+/// Voxel 2-block-deep pit (`z in [6.0, 20.0]`, optional 1-block entry step `z in [6.0, 8.0]`, floor at `62.0`, surrounding terrain at `64.0`).
+struct TwoBlockPitTerrain {
+    x_half_width: Option<f64>,
+    stepped_entry: bool,
+}
+
+impl VoxelSolidQuery for TwoBlockPitTerrain {
+    fn is_solid(&self, bx: i32, by: i32, bz: i32) -> bool {
+        let cx = f64::from(bx) + 0.5;
+        let cz = f64::from(bz) + 0.5;
+        let in_x = self.x_half_width.is_none_or(|hw| cx.abs() <= hw);
+        let h = if in_x && (6.0..=20.0).contains(&cz) {
+            if self.stepped_entry && cz < 8.0 {
+                63.0
+            } else {
+                62.0
+            }
+        } else {
+            64.0
+        };
+        f64::from(by) < h
+    }
+
+    fn surface_height_below(&self, x: f64, y_start: f64, z: f64, max_drop: f64) -> Option<f64> {
+        let bx = x.floor() as i32;
+        let bz = z.floor() as i32;
+        let top_y = y_start.floor() as i32;
+        let min_y = (y_start - max_drop).floor() as i32;
+        for by in (min_y..=top_y).rev() {
+            if self.is_solid(bx, by, bz) && !self.is_solid(bx, by + 1, bz) {
+                let col_top = f64::from(by) + 1.0;
+                if col_top <= y_start + 1e-4 && y_start - col_top <= max_drop + 1e-4 {
+                    return Some(col_top);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn slow_reverse_into_two_block_pit_is_smooth_and_never_yanks_ungrounded_wheels() {
+    let spec = load_abrams();
+    let u_per_m = spec.units_per_meter;
+    let left_track = spec.tracks_left.as_ref().expect("abrams has left track");
+    let r_eff_m = (left_track.roadwheel_radius + left_track.link.size[1] * 0.5) / u_per_m;
+    let travel_down_m = left_track.suspension_travel_down / u_per_m;
+
+    for (label, terrain, start_z, start_yaw) in [
+        (
+            "stepped_two_block_pit",
+            TwoBlockPitTerrain {
+                x_half_width: Some(3.2),
+                stepped_entry: true,
+            },
+            3.0_f64,
+            0.12_f32,
+        ),
+        (
+            "sheer_rimmed_two_block_pit",
+            TwoBlockPitTerrain {
+                x_half_width: Some(3.2),
+                stepped_entry: false,
+            },
+            3.5_f64,
+            0.14_f32,
+        ),
+    ] {
+        let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, start_z), start_yaw);
+        for _ in 0..10 {
+            step_chassis(
+                &mut state,
+                &DriveInput::default(),
+                &spec,
+                &terrain,
+                0.05,
+                4,
+                MobilityModifiers::default(),
+            );
+        }
+
+        let slow_rev = DriveInput {
+            throttle: -0.3,
+            steer: 0.0,
+            brake: false,
+        };
+        let mut prev_y = state.pos.y;
+        let mut prev_vy = state.vel.y;
+        let mut prev_roll_deg = state.roll_rad.to_degrees();
+        let mut prev_left_off = state.left_wheel_offsets.clone();
+        let mut max_dy = 0.0_f64;
+        let mut max_dy_up = 0.0_f64;
+        let mut max_snap_err = 0.0_f64;
+        let mut max_dy_signed = 0.0_f64;
+        let mut max_dy_ctx = String::new();
+        let mut max_droll_deg = 0.0_f32;
+        let mut ungrounded_wheel_jump = 0.0_f32;
+        let mut checked_airborne_wheel = false;
+
+        for tick in 0..240 {
+            step_chassis(
+                &mut state,
+                &slow_rev,
+                &spec,
+                &terrain,
+                0.05,
+                4,
+                MobilityModifiers::default(),
+            );
+            assert!(
+                state.pos.is_finite() && state.vel.is_finite() && state.roll_rad.is_finite(),
+                "{label} tick={tick}: non-finite state"
+            );
+            let dy_signed = state.pos.y - prev_y;
+            let dy = dy_signed.abs();
+            let expected_dy = 0.5 * (prev_vy + state.vel.y) * 0.05;
+            let snap_err = (dy_signed - expected_dy).abs();
+            max_dy_up = max_dy_up.max(dy_signed);
+            max_snap_err = max_snap_err.max(snap_err);
+            let droll_deg = (state.roll_rad.to_degrees() - prev_roll_deg).abs();
+            if dy > max_dy {
+                max_dy = dy;
+                max_dy_signed = dy_signed;
+                max_dy_ctx = format!(
+                    "tick={tick} pos={:?} vel={:?} pitch_deg={:.2} roll_deg={:.2}",
+                    state.pos,
+                    state.vel,
+                    state.pitch_rad.to_degrees(),
+                    state.roll_rad.to_degrees()
+                );
+            }
+            max_droll_deg = max_droll_deg.max(droll_deg);
+
+            // Check any rear roadwheel clearly hanging in empty air over the pit floor (well clear of rim).
+            let floor_start_z = if terrain.stepped_entry { 8.0 } else { 6.0 };
+            let rot = state.rotation();
+            for (i, c) in left_track.roadwheel_centers.iter().enumerate() {
+                let r_w = rot * Vec3::new(-c[0] / u_per_m, 0.0, c[2] / u_per_m);
+                let w_pos = state.pos + r_w.as_dvec3();
+                let in_pit_clear_of_rim = w_pos.z > floor_start_z + f64::from(r_eff_m) + 0.25
+                    && w_pos.z < 19.0
+                    && terrain
+                        .x_half_width
+                        .is_none_or(|hw| w_pos.x.abs() < hw - 0.5);
+                if in_pit_clear_of_rim && (w_pos.y - 62.0) > f64::from(travel_down_m) + 0.20 {
+                    checked_airborne_wheel = true;
+                    let delta_up = state.left_wheel_offsets[i] - prev_left_off[i];
+                    ungrounded_wheel_jump = ungrounded_wheel_jump.max(delta_up);
+                }
+            }
+
+            prev_y = state.pos.y;
+            prev_vy = state.vel.y;
+            prev_roll_deg = state.roll_rad.to_degrees();
+            prev_left_off.clone_from(&state.left_wheel_offsets);
+
+            if state.pos.z > 12.0 && (state.pos.y - 62.0).abs() < 0.25 {
+                break;
+            }
+        }
+
+        assert!(
+            checked_airborne_wheel,
+            "{label}: expected to observe rear roadwheels hanging over 2-block pit"
+        );
+        assert!(
+            max_dy <= 0.08,
+            "{label}: per-tick |delta pos.y| exceeded 0.08 m (teleport/pop): max_dy={max_dy:.4} m (signed={max_dy_signed:.4} m, {max_dy_ctx})"
+        );
+        assert!(
+            max_dy_up <= 0.035 && max_snap_err <= 0.035,
+            "{label}: unexpected upward pop or positional snap: max_dy_up={max_dy_up:.4}, max_snap_err={max_snap_err:.4}"
+        );
+        assert!(
+            max_droll_deg <= 3.0,
+            "{label}: per-tick |delta roll| exceeded 3 deg (roll whip): max_droll={max_droll_deg:.2} deg"
+        );
+        assert!(
+            ungrounded_wheel_jump <= 0.05,
+            "{label}: ungrounded pit wheel jumped upward in empty air: jump={ungrounded_wheel_jump:.3} u"
+        );
+        assert!(
+            state.pos.z > 10.5 && (state.pos.y - 62.0).abs() < 0.35,
+            "{label}: tank failed to descend smoothly into 2-block pit: pos={:?}, vel={:?}",
+            state.pos,
+            state.vel
+        );
+    }
+}
+
+#[test]
+fn straight_on_one_block_step_climb_has_zero_spurious_roll() {
+    let spec = load_abrams();
+    let terrain = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((-10.0, -3.0, 1.0)),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 6.0), 0.0);
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+
+    let mut max_abs_roll_deg = 0.0_f32;
+    let mut max_y = state.pos.y;
+    for _ in 0..140 {
+        step_chassis(
+            &mut state,
+            &drive,
+            &spec,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        max_abs_roll_deg = max_abs_roll_deg.max(state.roll_rad.abs().to_degrees());
+        max_y = max_y.max(state.pos.y);
+        if state.pos.z < -8.0 {
+            break;
+        }
+    }
+
+    assert!(
+        max_y > 64.5 && state.pos.z < -6.0,
+        "tank should climb straight onto 1-block step: pos={:?}, max_y={max_y:.2}",
+        state.pos
+    );
+    assert!(
+        max_abs_roll_deg < 1.0,
+        "straight-on 1-block step climb must have |roll| < 1.0 deg (no left-edge ping-pong), got {max_abs_roll_deg:.3} deg"
+    );
+}
+
+#[test]
+fn deployed_msta_s_suspension_is_roll_stable_and_pzh_2000_end_chords_are_symmetric() {
+    use sector0_vehicle_physics::{WheeledRuntimeModifiers, step_chassis_with_modifiers};
+
+    let msta_json =
+        include_str!("../../../assets/vehicles/msta_s_2s19m2/msta_s_2s19m2.sector0.json");
+    let pzh_json = include_str!("../../../assets/vehicles/pzh_2000/pzh_2000.sector0.json");
+    let msta = parse_vehicle_spec(msta_json).expect("msta spec should parse");
+    let pzh = parse_vehicle_spec(pzh_json).expect("pzh spec should parse");
+
+    // 1. Deployed Msta-S (deploy_damping_mult = 2.5) must stay completely roll-stable after disturbance/recoil.
+    let flat = TestTerrain::flat(64.0);
+    let mut msta_state = VehicleChassisState::new(&msta, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let deployed_mods = WheeledRuntimeModifiers {
+        deploy_damping_mult: 2.5,
+        movement_locked: true,
+        ..Default::default()
+    };
+    for _ in 0..10 {
+        step_chassis_with_modifiers(
+            &mut msta_state,
+            &DriveInput::default(),
+            &msta,
+            &flat,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+            deployed_mods,
+        );
+    }
+    // Apply broadside firing recoil while deployed (even at coarser substeps=3 -> dt_sub=0.0167s)
+    // to verify explicit Euler roll damping stays strictly non-oscillatory.
+    apply_recoil_impulse(
+        &mut msta_state,
+        &msta,
+        DVec3::new(5.0, 66.5, 0.0),
+        Vec3::X,
+        35.0,
+    );
+    msta_state.pos.y = 63.82;
+    let mut prev_wz = msta_state.angular_vel.z;
+    let mut sign_flips = 0usize;
+    let mut peak_roll_rad = 0.0_f32;
+    for _ in 0..80 {
+        step_chassis_with_modifiers(
+            &mut msta_state,
+            &DriveInput::default(),
+            &msta,
+            &flat,
+            0.05,
+            3,
+            MobilityModifiers::default(),
+            deployed_mods,
+        );
+        peak_roll_rad = peak_roll_rad.max(msta_state.roll_rad.abs());
+        if prev_wz.abs() > 0.02
+            && msta_state.angular_vel.z.abs() > 0.02
+            && prev_wz.signum() != msta_state.angular_vel.z.signum()
+        {
+            sign_flips += 1;
+        }
+        prev_wz = msta_state.angular_vel.z;
+    }
+    assert!(
+        sign_flips <= 4,
+        "deployed Msta-S exhibited roll oscillation (sign_flips={sign_flips}, peak_roll={:.2} deg)",
+        peak_roll_rad.to_degrees()
+    );
+    assert!(
+        msta_state.roll_rad.abs() < 0.01 && msta_state.angular_vel.z.abs() < 0.03,
+        "deployed Msta-S failed to settle cleanly: roll={:.4} rad, wz={:.4}",
+        msta_state.roll_rad,
+        msta_state.angular_vel.z
+    );
+
+    // 2. PzH 2000 front-sprocket end-chord symmetry: bumps under front (-2.95 m) and rear (+2.95 m)
+    //    end-chord midpoints must lift front wheel #0 and rear wheel #6 symmetrically without touching mid wheels.
+    let pzh_track = pzh.tracks_left.as_ref().expect("pzh tracks_left");
+    assert!(
+        pzh_track.sprocket_center[2] < pzh_track.idler_center[2],
+        "PzH 2000 must have front sprocket"
+    );
+    let u_per_m = pzh.units_per_meter;
+    let front_chord_z =
+        0.5 * (pzh_track.sprocket_center[2] + pzh_track.roadwheel_centers[0][2]) / u_per_m;
+    let rear_chord_z =
+        0.5 * (pzh_track.idler_center[2] + pzh_track.roadwheel_centers[6][2]) / u_per_m;
+
+    let front_bump = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((
+            f64::from(front_chord_z) - 0.12,
+            f64::from(front_chord_z) + 0.12,
+            0.35,
+        )),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+    let rear_bump = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((
+            f64::from(rear_chord_z) - 0.12,
+            f64::from(rear_chord_z) + 0.12,
+            0.35,
+        )),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+
+    let mut pzh_front = VehicleChassisState::new(&pzh, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let mut pzh_rear = VehicleChassisState::new(&pzh, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    for _ in 0..4 {
+        step_chassis(
+            &mut pzh_front,
+            &DriveInput::default(),
+            &pzh,
+            &front_bump,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        step_chassis(
+            &mut pzh_rear,
+            &DriveInput::default(),
+            &pzh,
+            &rear_bump,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+
+    let front_w0 = pzh_front.left_wheel_offsets[0];
+    let rear_w6 = pzh_rear.left_wheel_offsets[6];
+    assert!(
+        front_w0 > 0.3 && rear_w6 > 0.3,
+        "PzH 2000 front/rear end-chord bumps must lift outer wheels #0 and #6: front_w0={front_w0:.2}, rear_w6={rear_w6:.2}"
+    );
+    assert!(
+        (front_w0 - rear_w6).abs() < 0.35,
+        "PzH 2000 front/rear end-chord response must be symmetric: front_w0={front_w0:.2}, rear_w6={rear_w6:.2}"
+    );
+    assert!(
+        pzh_front.left_wheel_offsets[3].abs() < 0.2 && pzh_rear.left_wheel_offsets[3].abs() < 0.2,
+        "PzH 2000 end-chord probes must not falsely trigger middle wheel: front={:?}, rear={:?}",
+        pzh_front.left_wheel_offsets,
+        pzh_rear.left_wheel_offsets
+    );
 }

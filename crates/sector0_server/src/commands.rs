@@ -308,7 +308,7 @@ fn run_s0_command(
             if world.catalog.get(&spec_id).is_none() {
                 let avail = world.catalog.available_ids().join(", ");
                 return Err(CommandFailure(Text::text(format!(
-                    "Unknown vehicle `{spec_id}` (available: {avail})"
+                    "Неизвестная техника (Unknown vehicle `{spec_id}`), доступно: {avail}"
                 ))));
             }
             let spawn_pos = caller_session
@@ -344,7 +344,7 @@ fn run_s0_command(
                 .map_or(spec_id.as_str(), |s| s.display_name.as_str());
             output.success(
                 &call.invocation,
-                format!("Spawned {display} #{vid}").into_text(),
+                format!("Создана техника: {display} #{vid}").into_text(),
                 Feedback::Source,
             );
             Ok(vid as i32)
@@ -360,7 +360,7 @@ fn run_s0_command(
             if world.catalog.get(&spec_id).is_none() {
                 let avail = world.catalog.available_ids().join(", ");
                 return Err(CommandFailure(Text::text(format!(
-                    "Unknown target vehicle `{spec_id}` (available: {avail})"
+                    "Неизвестная цель `{spec_id}` (доступно: {avail})"
                 ))));
             }
             if let Some(old_id) = world.pg_state.target_vehicle_id
@@ -401,7 +401,7 @@ fn run_s0_command(
                 .map_or(spec_id.as_str(), |s| s.display_name.as_str());
             output.success(
                 &call.invocation,
-                format!("Spawned proving ground target {display} #{vid}").into_text(),
+                format!("Создана полигонная цель: {display} #{vid}").into_text(),
                 Feedback::Source,
             );
             Ok(vid as i32)
@@ -461,7 +461,7 @@ fn run_s0_command(
             );
             output.success(
                 &call.invocation,
-                format!("Spawned test soldier NPC #{npc_id}").into_text(),
+                format!("Создан тестовый пехотинец #{npc_id}").into_text(),
                 Feedback::Source,
             );
             Ok(npc_id as i32)
@@ -484,7 +484,7 @@ fn run_s0_command(
                 .and_then(|(_, _, _, occ, _)| occ.map(|o| o.vehicle_entity))
             else {
                 return Err(CommandFailure(Text::text(
-                    "Enter a vehicle before switching ammo",
+                    "Сначала сядьте в технику для смены боеприпасов",
                 )));
             };
             let Ok((_, mut v)) = world.vehicles.get_mut(occ_entity) else {
@@ -495,14 +495,14 @@ fn run_s0_command(
             };
             let Some(slot) = resolve_ammo_slot_for_spec(spec, &slot_text) else {
                 return Err(CommandFailure(Text::text(format!(
-                    "Unknown ammo slot or shell ID `{slot_text}` for {}",
+                    "Неизвестный слот или снаряд `{slot_text}` для {}",
                     spec.display_name
                 ))));
             };
             v.selected_ammo_slot = slot;
             output.success(
                 &call.invocation,
-                format!("Queued ammo slot {slot}").into_text(),
+                format!("Выбран слот боеприпасов {slot}").into_text(),
                 Feedback::Source,
             );
             Ok(i32::from(slot))
@@ -537,7 +537,7 @@ fn run_s0_command(
             output.success(
                 &call.invocation,
                 format!(
-                    "Restored {restored} destructible blocks & respawned {} test NPCs",
+                    "Восстановлено блоков: {restored}, возрождено тестовых бойцов: {}",
                     spawned_npcs.len()
                 )
                 .into_text(),
@@ -579,7 +579,7 @@ fn run_s0_command(
                 });
                 output.success(
                     &call.invocation,
-                    format!("Applied {damage:.1} medical damage to {target_name}").into_text(),
+                    format!("Нанесено {damage:.1} ед. урона зоне {target_name}").into_text(),
                     Feedback::Source,
                 );
                 return Ok(1);
@@ -598,7 +598,7 @@ fn run_s0_command(
                 });
             let Some(veh_entity) = target_veh_entity else {
                 return Err(CommandFailure(Text::text(
-                    "No target player zone or vehicle module found",
+                    "Не найдена зона игрока или модуль техники",
                 )));
             };
             let Ok((_, mut v)) = world.vehicles.get_mut(veh_entity) else {
@@ -611,7 +611,7 @@ fn run_s0_command(
                 .find(|m| m.id.eq_ignore_ascii_case(&target_name))
             else {
                 return Err(CommandFailure(Text::text(format!(
-                    "Unknown zone or module: {target_name}"
+                    "Неизвестная зона или модуль: {target_name}"
                 ))));
             };
             m.hp = (m.hp - damage).max(0.0);
@@ -689,7 +689,7 @@ fn run_s0_command(
             }
             output.success(
                 &call.invocation,
-                format!("Damaged module {target_name} (-{damage:.1} HP)").into_text(),
+                format!("Повреждён модуль {target_name} (-{damage:.1} HP)").into_text(),
                 Feedback::Source,
             );
             Ok(1)
@@ -726,7 +726,7 @@ fn run_s0_command(
             }
             output.success(
                 &call.invocation,
-                "Repaired player & vehicle".into_text(),
+                "Игрок и техника полностью отремонтированы".into_text(),
                 Feedback::Source,
             );
             Ok(1)
@@ -766,7 +766,7 @@ fn run_s0_command(
             output.success(
                 &call.invocation,
                 format!(
-                    "Registered supply zone at ({:.1}, {:.1}, {:.1})",
+                    "Зона снабжения установлена в ({:.1}, {:.1}, {:.1})",
                     pos.x, pos.y, pos.z
                 )
                 .into_text(),

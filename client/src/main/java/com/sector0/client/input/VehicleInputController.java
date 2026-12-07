@@ -808,19 +808,19 @@ public final class VehicleInputController {
 		String key = (cabDoorsKeyLabel == null || cabDoorsKeyLabel.isBlank()) ? "F" : cabDoorsKeyLabel;
 		if (seatGeoX > 1.0f && hullRelYawDeg > 35.0f) {
 			boolean open = vehicle.isCabDoorOpen(true);
-			return Optional.of("[" + key + "] " + (open ? "Close door" : "Open door"));
+			return Optional.of("[" + key + "] " + (open ? "Закрыть дверь" : "Открыть дверь"));
 		}
 		if (seatGeoX < -1.0f && hullRelYawDeg < -35.0f) {
 			boolean open = vehicle.isCabDoorOpen(false);
-			return Optional.of("[" + key + "] " + (open ? "Close door" : "Open door"));
+			return Optional.of("[" + key + "] " + (open ? "Закрыть дверь" : "Открыть дверь"));
 		}
 		return Optional.empty();
 	}
 
 	/**
 	 * Dynamic HUD boarding prompt reflecting cab door state and bound key labels:
-	 * {@code "[F] Open door"} -> {@code "[RMB] Sit (Driver) | [F] Close door"} for cabbed vehicles,
-	 * or {@code "[<enterKey>] Enter <name>"} for non-cab armor.
+	 * {@code "[F] Открыть дверь"} -> {@code "[ПКМ] Сесть (Водитель) | [F] Закрыть дверь"} for cabbed vehicles,
+	 * or {@code "[<enterKey>] Сесть в <name>"} for non-cab armor.
 	 */
 	public Optional<String> enterablePrompt() {
 		return lookTargetVehicle().map(veh -> {
@@ -834,30 +834,30 @@ public final class VehicleInputController {
 						worldState.seatOccupants(veh.vehicleId()), localPlayerEntityId
 					);
 					if (seatId == null) {
-						return "[" + cabDoorsKeyLabel + "] Close door";
+						return "[" + cabDoorsKeyLabel + "] Закрыть дверь";
 					}
 					String seatLabel = formatSeatPromptLabel(spec, seatId);
-					return "[RMB] Sit (" + seatLabel + ") | [" + cabDoorsKeyLabel + "] Close door";
+					return "[ПКМ] Сесть (" + seatLabel + ") | [" + cabDoorsKeyLabel + "] Закрыть дверь";
 				}
-				return "[" + cabDoorsKeyLabel + "] Open door";
+				return "[" + cabDoorsKeyLabel + "] Открыть дверь";
 			}
-			return "[" + enterExitKeyLabel + "] Enter " + name;
+			return "[" + enterExitKeyLabel + "] Сесть в " + name;
 		});
 	}
 
 	private static String formatSeatPromptLabel(VehicleSpec spec, String seatId) {
 		if (seatId == null) {
-			return "Seat";
+			return "Место";
 		}
 		SeatDef def = spec == null ? null : spec.findSeat(seatId).orElse(null);
 		if (def != null) {
 			return switch (def.role()) {
-				case DRIVER_MAIN -> "Driver";
-				case COMMANDER_SIGHT -> "Commander";
-				case GUNNER_OVERRIDE, RCWS_MG -> "Gunner";
+				case DRIVER_MAIN -> "Водитель";
+				case COMMANDER_SIGHT -> "Командир";
+				case GUNNER_OVERRIDE, RCWS_MG -> "Наводчик";
 			};
 		}
-		return "commander_sight".equals(seatId) ? "Commander" : "Driver";
+		return "commander_sight".equals(seatId) ? "Командир" : "Водитель";
 	}
 
 	public boolean isHeadlightsOn() {

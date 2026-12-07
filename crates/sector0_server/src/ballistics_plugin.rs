@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use bevy_app::{App, FixedUpdate, Plugin};
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
-use bevy_ecs::prelude::{IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With, Without};
+use bevy_ecs::prelude::{
+    IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, Single, With, Without,
+};
 use bevy_ecs::system::SystemParam;
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
@@ -19,8 +21,8 @@ use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
 use sector0_ballistics::{
     ActiveGuidance, BoneWorldTransforms, GuidanceFlightPhase, ProjectileState,
-    collect_blast_deco_bits, first_vehicle_surface_hit, resolve_fragment_vehicle_hit,
-    resolve_vehicle_hit, step_guided_projectile, trace_deco_cubes,
+    collect_blast_deco_bits, explosion_blast_max_radius_m, first_vehicle_surface_hit,
+    resolve_fragment_vehicle_hit, resolve_vehicle_hit, step_guided_projectile, trace_deco_cubes,
 };
 use sector0_data::ammo::{GuidanceMode, ShellDef, ShellKind};
 use sector0_data::vehicle::{BackblastDef, VehicleSpec};
@@ -28,10 +30,11 @@ use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::limits::MAX_GUIDED_UPDATES;
 use sector0_protocol::messages::{
-    BackblastEventMsg, BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind, DecalKind, ImpactKind,
-    NpcPosture, ProjectileImpactMsg, ProjectileSpawnMsg, ProjectileUpdateBatchMsg,
-    ProjectileUpdateEntry, ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind,
-    VehicleCueMsg, VehicleHitDecalMsg,
+    BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BackblastEventMsg, BlastWaveEventMsg,
+    BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind, DecalKind, ImpactKind, NpcPosture,
+    ProjectileImpactMsg, ProjectileSpawnMsg, ProjectileUpdateBatchMsg, ProjectileUpdateEntry,
+    ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind, VehicleCueMsg,
+    VehicleHitDecalMsg,
 };
 use sector0_vehicle_physics::spawn_detached_turret;
 
@@ -160,8 +163,19 @@ impl PendingBackblast {
         def: &BackblastDef,
         intensity: f32,
     ) -> Option<Self> {
+        Self::from_def_with_pos(vehicle_id, bones, def, def.pos, intensity)
+    }
+
+    /// Resolves a [`BackblastDef`] using an explicit bone-local origin (`u`) such as a fired tube's rear.
+    pub fn from_def_with_pos(
+        vehicle_id: u32,
+        bones: &BoneWorldTransforms,
+        def: &BackblastDef,
+        local_pos_u: [f32; 3],
+        intensity: f32,
+    ) -> Option<Self> {
         let mat = bones.get(&def.parent_bone)?;
-        let origin = mat.transform_point3(glam::Vec3::from_array(def.pos));
+        let origin = mat.transform_point3(glam::Vec3::from_array(local_pos_u));
         let dir = mat
             .transform_vector3(glam::Vec3::from_array(def.dir))
             .normalize_or_zero();
@@ -570,7 +584,9 @@ fn process_backblasts(
     mut sets: MessageWriter<BlockSetRequest>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut tick_seq: Local<u32>,
 ) {
+    *tick_seq = tick_seq.wrapping_add(1);
     if backblasts.0.is_empty() {
         return;
     }
@@ -746,6 +762,24 @@ fn process_backblasts(
                 intensity,
             }),
         );
+        let bb_tnt = if bb.max_infantry_dmg.is_finite() {
+            (bb.max_infantry_dmg / 350.0).clamp(0.25, 0.65)
+        } else {
+            0.35
+        };
+        broadcast_sector0(
+            &mut packets,
+            sessions.iter().copied(),
+            &ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+                origin: bb.origin.to_array(),
+                tnt_eq_kg: bb_tnt,
+                dir: dir_unit.to_array(),
+                directivity: 0.85,
+                source_kind: BLAST_SOURCE_BACKBLAST,
+                max_radius_m: 60.0,
+                emitted_tick: *tick_seq,
+            }),
+        );
     }
 }
 
@@ -790,6 +824,20 @@ pub(crate) fn detach_vehicle_turret(
             yaw_rad: dt_state.yaw_rad,
             pitch_rad: dt_state.pitch_rad,
             roll_rad: dt_state.roll_rad,
+        }),
+    );
+    let cookoff_tnt = 12.0_f32;
+    broadcast_sector0(
+        packets,
+        sessions.iter().copied(),
+        &ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+            origin: dt_state.pos.to_array(),
+            tnt_eq_kg: cookoff_tnt,
+            dir: [0.0, 1.0, 0.0],
+            directivity: 0.0,
+            source_kind: BLAST_SOURCE_EXPLOSION,
+            max_radius_m: explosion_blast_max_radius_m(cookoff_tnt),
+            emitted_tick: vehicle.tick_counter,
         }),
     );
 }
@@ -988,7 +1036,11 @@ fn mark_atlas_crater_dirty(atlas: &mut MapSurfaceAtlas, center: glam::DVec3, bla
 fn emit_shell_explosion(
     explosions: &mut MessageWriter<ExplosionRequest>,
     map_atlas: Option<&mut MapSurfaceAtlas>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    emitted_tick: u32,
     center: glam::DVec3,
+    tnt_mass_kg: f32,
     blast_power: f32,
     blast_radius_m: f32,
     max_crater_depth: i32,
@@ -1005,6 +1057,26 @@ fn emit_shell_explosion(
     });
     if let Some(atlas) = map_atlas {
         mark_atlas_crater_dirty(atlas, center, blast_power);
+    }
+    if center.is_finite() {
+        let tnt_eq_kg = if tnt_mass_kg.is_finite() {
+            tnt_mass_kg.max(0.25)
+        } else {
+            0.25
+        };
+        broadcast_sector0(
+            packets,
+            sessions.iter().copied(),
+            &ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+                origin: center.to_array(),
+                tnt_eq_kg,
+                dir: [0.0, 1.0, 0.0],
+                directivity: 0.0,
+                source_kind: BLAST_SOURCE_EXPLOSION,
+                max_radius_m: explosion_blast_max_radius_m(tnt_eq_kg),
+                emitted_tick,
+            }),
+        );
     }
 }
 
@@ -1155,6 +1227,10 @@ pub fn step_projectiles(
     }
 
     let dt = FIXED_TICK_DT_S;
+    let emitted_tick = aux
+        .intel
+        .as_deref()
+        .map_or(0, TacticalIntelState::server_tick);
     let view = world.get(*dimension);
     let sessions: Vec<PlayerSession> = unseated_players
         .iter()
@@ -1775,7 +1851,11 @@ pub fn step_projectiles(
                                 emit_shell_explosion(
                                     &mut explosions,
                                     aux.map_atlas.as_deref_mut(),
+                                    &mut packets,
+                                    &sessions,
+                                    emitted_tick,
                                     entry_world,
+                                    proj.shell.explosive_mass_kg,
                                     blast_power,
                                     proj.shell.blast_radius_m,
                                     max_crater_depth,
@@ -1862,7 +1942,11 @@ pub fn step_projectiles(
                     emit_shell_explosion(
                         &mut explosions,
                         aux.map_atlas.as_deref_mut(),
+                        &mut packets,
+                        &sessions,
+                        emitted_tick,
                         hit_pos,
+                        proj.shell.explosive_mass_kg,
                         blast_power,
                         proj.shell.blast_radius_m,
                         max_crater_depth,
@@ -1931,7 +2015,11 @@ pub fn step_projectiles(
                     emit_shell_explosion(
                         &mut explosions,
                         aux.map_atlas.as_deref_mut(),
+                        &mut packets,
+                        &sessions,
+                        emitted_tick,
                         hit_pos,
+                        proj.shell.explosive_mass_kg,
                         blast_power,
                         proj.shell.blast_radius_m,
                         max_crater_depth,
@@ -1970,7 +2058,11 @@ pub fn step_projectiles(
                 emit_shell_explosion(
                     &mut explosions,
                     aux.map_atlas.as_deref_mut(),
+                    &mut packets,
+                    &sessions,
+                    emitted_tick,
                     vhit.pos,
+                    proj.shell.explosive_mass_kg,
                     blast_power,
                     proj.shell.blast_radius_m,
                     max_crater_depth,

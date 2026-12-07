@@ -285,9 +285,9 @@ class OrdnanceAssetRegistryTest {
 	}
 
 	@Test
-	void shaderLightBridgeSupportsLongRangeArtilleryLightsAndPreserves896ByteUbo() throws Exception {
-		assertEquals(896, Sector0ShaderBridge.UBO_SIZE_BYTES);
-		assertEquals(56, Sector0ShaderBridge.UBO_VEC4_COUNT);
+	void shaderLightBridgeSupportsLongRangeArtilleryLightsAndPreserves912ByteUbo() throws Exception {
+		assertEquals(912, Sector0ShaderBridge.UBO_SIZE_BYTES);
+		assertEquals(57, Sector0ShaderBridge.UBO_VEC4_COUNT);
 
 		Sector0ShaderBridge.beginFrame(new Matrix4f(), new Matrix4f(), 0.9f, 0.0f, 0.1f, 0.12f, 0.18f, false);
 		// Large rocket plume / artillery blast light (rangeM >= 24) at 250 m from camera must NOT be culled!

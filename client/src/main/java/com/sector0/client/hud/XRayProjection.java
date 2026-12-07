@@ -65,6 +65,28 @@ public final class XRayProjection {
 		DESTROYED
 	}
 
+	public enum VerdictKind {
+		AMMO_RACK("БОЕУКЛАДКА"),
+		BLOWOUT("ВЫШИБНЫЕ ПАНЕЛИ"),
+		OVERPRESSURE("ИЗБЫТОЧНОЕ ДАВЛЕНИЕ"),
+		CREW_KO("ЭКИПАЖ ВЫБИТ"),
+		TARGET_DESTROYED("ЦЕЛЬ УНИЧТОЖЕНА"),
+		PENETRATION("ПРОБИТИЕ"),
+		RICOCHET("РИКОШЕТ"),
+		NON_PENETRATION("НЕ ПРОБИТО"),
+		BLAST("ВЗРЫВ");
+
+		private final String label;
+
+		VerdictKind(String label) {
+			this.label = label;
+		}
+
+		public String label() {
+			return label;
+		}
+	}
+
 	public record ProjectedSegment(float x0, float y0, float x1, float y1) {
 	}
 
@@ -128,11 +150,14 @@ public final class XRayProjection {
 		List<ProjectedSegment> spallRays,
 		String shellId,
 		ImpactKind impactKind,
-		String verdictLabel,
+		VerdictKind verdictKind,
 		float effectiveArmorMm,
 		float penetrationMm,
 		boolean targetKnockedOut
 	) {
+		public String verdictLabel() {
+			return verdictKind.label();
+		}
 	}
 
 	private record CachedModuleGeometry(
@@ -167,7 +192,7 @@ public final class XRayProjection {
 		float[] entryPoint,
 		List<float[]> fullPath2d,
 		List<ProjectedSegment> fullSpall2d,
-		String verdictLabel
+		VerdictKind verdictKind
 	) {
 	}
 
@@ -292,44 +317,44 @@ public final class XRayProjection {
 	 */
 	public static String formatModuleCalloutTag(String moduleId) {
 		if (moduleId == null || moduleId.isEmpty()) {
-			return "MOD";
+			return "МОД";
 		}
 		String lower = moduleId.toLowerCase(Locale.ROOT);
-		if (lower.equals("breech")) return "BREECH";
-		if (lower.equals("gunner")) return "GUNNER";
-		if (lower.equals("commander")) return "CMDR";
-		if (lower.equals("loader")) return "LOADER";
-		if (lower.equals("driver")) return "DRIVER";
-		if (lower.equals("engine")) return "ENGINE";
-		if (lower.equals("transmission")) return "TRANS";
-		if (lower.equals("turret_ring") || lower.equals("turret_drive")) return "RING";
-		if (lower.contains("ammo")) return "AMMO";
-		if (lower.contains("fuel")) return "FUEL";
-		if (lower.contains("track")) return "TRACK";
-		if (lower.contains("wheel") || lower.contains("tire")) return "TIRE";
-		if (lower.contains("rocket_pod") || lower.contains("pod")) return "POD";
-		if (lower.contains("spade")) return "SPADE";
-		if (lower.contains("jack") || lower.contains("outrigger")) return "JACK";
-		if (lower.contains("fire_control") || lower.contains("fcc")) return "FCC";
-		if (lower.contains("barrel")) return "BARREL";
-		if (lower.contains("optic") || lower.contains("sight")) return "OPTICS";
+		if (lower.equals("breech")) return "КАЗЁННИК";
+		if (lower.equals("gunner")) return "НАВОДЧИК";
+		if (lower.equals("commander")) return "КОМАНДИР";
+		if (lower.equals("loader")) return "ЗАРЯЖ.";
+		if (lower.equals("driver")) return "МЕХВОД";
+		if (lower.equals("engine")) return "ДВИГ.";
+		if (lower.equals("transmission")) return "ТРАНСМ.";
+		if (lower.equals("turret_ring") || lower.equals("turret_drive")) return "ПОГОН";
+		if (lower.contains("ammo")) return "БК";
+		if (lower.contains("fuel")) return "БАК";
+		if (lower.contains("track")) return "ГУС.";
+		if (lower.contains("wheel") || lower.contains("tire")) return "КОЛЕСО";
+		if (lower.contains("rocket_pod") || lower.contains("pod")) return "ПАКЕТ";
+		if (lower.contains("spade")) return "СОШНИК";
+		if (lower.contains("jack") || lower.contains("outrigger")) return "ОПОРЫ";
+		if (lower.contains("fire_control") || lower.contains("fcc")) return "СУО";
+		if (lower.contains("barrel")) return "СТВОЛ";
+		if (lower.contains("optic") || lower.contains("sight")) return "ОПТИКА";
 		String upper = moduleId.toUpperCase(Locale.ROOT);
 		return upper.length() > 6 ? upper.substring(0, 6) : upper;
 	}
 
 	/**
-	 * Resolves a concise War Thunder hit verdict label prioritizing ammo rack / crew knockout outcomes.
+	 * Classifies a War Thunder hit verdict prioritizing ammo rack / crew knockout / overpressure outcomes.
 	 */
-	public static String verdictLabel(XRayHit hit, VehicleSpec spec) {
+	public static VerdictKind classifyVerdict(XRayHit hit, VehicleSpec spec) {
 		Objects.requireNonNull(hit, "hit");
 		if (hit.impactKind() == ImpactKind.TURRET_TOSS) {
-			return "AMMO RACK";
+			return VerdictKind.AMMO_RACK;
 		}
 		if (hit.impactKind() == ImpactKind.BLOWOUT) {
-			return "BLOWOUT";
+			return VerdictKind.BLOWOUT;
 		}
 		if (hit.overpressureKill()) {
-			return "OVERPRESSURE";
+			return VerdictKind.OVERPRESSURE;
 		}
 		boolean ammoDestroyed = false;
 		boolean crewDestroyed = false;
@@ -350,22 +375,29 @@ public final class XRayProjection {
 			}
 		}
 		if (ammoDestroyed) {
-			return "AMMO RACK";
+			return VerdictKind.AMMO_RACK;
 		}
 		if (hit.targetKnockedOut()) {
-			return crewDestroyed ? "CREW KO" : "TARGET DESTROYED";
+			return crewDestroyed ? VerdictKind.CREW_KO : VerdictKind.TARGET_DESTROYED;
 		}
 		if (crewDestroyed) {
-			return "CREW KO";
+			return VerdictKind.CREW_KO;
 		}
 		return switch (hit.impactKind()) {
-			case PENETRATION -> "PENETRATION";
-			case RICOCHET -> "RICOCHET";
-			case NON_PENETRATION -> "NON-PEN";
-			case BLOWOUT -> "BLOWOUT";
-			case TURRET_TOSS -> "AMMO RACK";
-			case TERRAIN_BLAST -> "BLAST";
+			case PENETRATION -> VerdictKind.PENETRATION;
+			case RICOCHET -> VerdictKind.RICOCHET;
+			case NON_PENETRATION -> VerdictKind.NON_PENETRATION;
+			case BLOWOUT -> VerdictKind.BLOWOUT;
+			case TURRET_TOSS -> VerdictKind.AMMO_RACK;
+			case TERRAIN_BLAST -> VerdictKind.BLAST;
 		};
+	}
+
+	/**
+	 * Resolves a concise Russian hit verdict display label from {@link #classifyVerdict(XRayHit, VehicleSpec)}.
+	 */
+	public static String verdictLabel(XRayHit hit, VehicleSpec spec) {
+		return classifyVerdict(hit, spec).label();
 	}
 
 	/**
@@ -481,13 +513,13 @@ public final class XRayProjection {
 
 	private static String formatCrewRoleName(String id) {
 		if (id == null || id.isEmpty()) {
-			return "crew";
+			return "экипаж";
 		}
 		String lower = id.toLowerCase(Locale.ROOT);
-		if (lower.contains("cmd") || lower.equals("commander")) return "commander";
-		if (lower.contains("gun")) return "gunner";
-		if (lower.contains("load")) return "loader";
-		if (lower.contains("drv") || lower.equals("driver")) return "driver";
+		if (lower.contains("cmd") || lower.equals("commander")) return "командир";
+		if (lower.contains("gun")) return "наводчик";
+		if (lower.contains("load")) return "заряжающий";
+		if (lower.contains("drv") || lower.equals("driver")) return "мехвод";
 		return lower;
 	}
 
@@ -617,7 +649,7 @@ public final class XRayProjection {
 			animatedSpall2d,
 			hit.shellId(),
 			hit.impactKind(),
-			cached.verdictLabel(),
+			cached.verdictKind(),
 			hit.effectiveArmorMm(),
 			hit.penetrationMm(),
 			hit.targetKnockedOut()
@@ -881,7 +913,7 @@ public final class XRayProjection {
 			entry2d,
 			List.copyOf(fullPath2d),
 			List.copyOf(fullSpall2d),
-			verdictLabel(hit, spec)
+			classifyVerdict(hit, spec)
 		);
 	}
 

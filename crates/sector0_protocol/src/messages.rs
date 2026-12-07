@@ -30,6 +30,11 @@ pub const EXT_FLAG_FCC_DISABLED: u16 = 1 << 7;
 pub const EXT_FLAG_JACK_DISABLED: u16 = 1 << 8;
 pub const EXT_FLAG_POD_DISABLED: u16 = 1 << 9;
 
+/// Blast wave source kinds carried in `BlastWaveEventMsg::source_kind`.
+pub const BLAST_SOURCE_EXPLOSION: u8 = 0;
+pub const BLAST_SOURCE_CANNON_MUZZLE: u8 = 1;
+pub const BLAST_SOURCE_BACKBLAST: u8 = 2;
+
 /// Optic sensor mode requested by the client.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -361,6 +366,7 @@ pub enum ServerMessage {
     BackblastEvent(BackblastEventMsg),
     SpotFeedback(SpotFeedbackMsg),
     MapTileChunk(MapTileChunkMsg),
+    BlastWaveEvent(BlastWaveEventMsg),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -469,6 +475,7 @@ pub struct VehicleStateMsg {
     pub pod_reload_progress: f32,
     pub active_charge_index: u8,
     pub remaining_salvo_rounds: u8,
+    pub rocket_tube_mask: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -814,4 +821,18 @@ pub struct MapTileChunkMsg {
     pub step_blocks: u8,
     pub side_cells: u8,
     pub zlib_payload: Vec<u8>,
+}
+
+/// Overpressure blast wave event broadcast for delayed camera shake and concussion (`0x1B`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlastWaveEventMsg {
+    pub origin: [f64; 3],
+    pub tnt_eq_kg: f32,
+    pub dir: [f32; 3],
+    /// `0.0` = omnidirectional, `> 0.0` = directional muzzle/backblast factor.
+    pub directivity: f32,
+    /// `0 = Explosion`, `1 = CannonMuzzle`, `2 = Backblast`.
+    pub source_kind: u8,
+    pub max_radius_m: f32,
+    pub emitted_tick: u32,
 }

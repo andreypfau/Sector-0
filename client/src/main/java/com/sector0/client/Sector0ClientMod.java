@@ -10,6 +10,7 @@ import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.map.SatelliteTileCache;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.net.Sector0Network;
+import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
@@ -25,6 +26,8 @@ import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.vfx.BlastWaveScheduler;
+import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.CorpseRagdollPool;
 import com.sector0.client.vfx.DecalTextureAtlas;
 import com.sector0.client.vfx.MuzzleBlastPool;
@@ -32,6 +35,7 @@ import com.sector0.client.vfx.RagdollNpcManager;
 import com.sector0.client.vfx.Sector0ParticleEmitter;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.vfx.ShellCasingPool;
+import com.sector0.client.vfx.SupersonicCrackSolver;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
@@ -39,6 +43,8 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.PictureInPictureRendererRegistry;
+import net.minecraft.client.Minecraft;
+import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -147,6 +153,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
 		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
 		WORLD_STATE.addClearListener(SATELLITE_TILE_CACHE::clear);
+		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
+		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
+		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		WORLD_STATE.addApplyListener(msg -> {
@@ -165,6 +174,32 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
 				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				PARTICLE_EMITTER.tick(client.level);
+
+				boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(WORLD_STATE, ASSET_REGISTRY);
+				double[] listenerPos = resolveListenerPos(client);
+				if (listenerPos != null) {
+					int localVehicleId = WORLD_STATE.localSeat().map(SeatBinding::vehicleId).orElse(Integer.MIN_VALUE);
+					float listenerYawDeg = resolveListenerYawDeg(client);
+					BlastWaveScheduler.shared().tick(
+						0.05f,
+						listenerPos[0], listenerPos[1], listenerPos[2],
+						listenerYawDeg,
+						seatEnclosed,
+						CAMERA_SHAKE,
+						ConcussionController.shared()
+					);
+					SupersonicCrackSolver.shared().processProjectiles(
+						WORLD_STATE.projectiles(),
+						localVehicleId,
+						listenerPos[0], listenerPos[1], listenerPos[2],
+						seatEnclosed,
+						CAMERA_SHAKE,
+						AUDIO_ENGINE,
+						client
+					);
+				}
+				ConcussionController.shared().tick(0.05f, seatEnclosed);
+				// Tick audio after blast-wave & concussion updates so tinnitus/ducking has 0-tick lag.
 				AUDIO_ENGINE.tick(client);
 			}
 		});
@@ -176,41 +211,61 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		LOGGER.info("Sector-0 Fabric client initialized");
 	}
 
-	private static void onServerMessageCameraShake(ServerMessage msg) {
+	private static double[] resolveListenerPos(Minecraft mc) {
 		Optional<SeatBinding> seatOpt = WORLD_STATE.localSeat();
-		double[] localPos = null;
-		int localVehicleId = Integer.MIN_VALUE;
 		if (seatOpt.isPresent()) {
-			localVehicleId = seatOpt.get().vehicleId();
-			VehicleClientEntity veh = WORLD_STATE.vehicle(localVehicleId).orElse(null);
+			VehicleClientEntity veh = WORLD_STATE.vehicle(seatOpt.get().vehicleId()).orElse(null);
 			if (veh != null) {
-				localPos = veh.currState().pos();
+				return veh.currState().pos();
 			}
 		}
+		if (mc != null && mc.player != null) {
+			Vec3 eye = mc.player.getEyePosition();
+			return new double[] {eye.x, eye.y, eye.z};
+		}
+		return null;
+	}
+
+	private static float resolveListenerYawDeg(Minecraft mc) {
+		if (mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null
+			&& mc.gameRenderer.mainCamera().isInitialized()) {
+			return mc.gameRenderer.mainCamera().yRot();
+		}
+		if (mc != null && mc.player != null) {
+			return mc.player.getYRot();
+		}
+		return 0.0f;
+	}
+
+	private static void onServerMessageCameraShake(ServerMessage msg) {
+		Optional<SeatBinding> seatOpt = WORLD_STATE.localSeat();
+		int localVehicleId = seatOpt.map(SeatBinding::vehicleId).orElse(Integer.MIN_VALUE);
+		double[] localPos = resolveListenerPos(Minecraft.getInstance());
 
 		switch (msg) {
+			case BlastWaveEvent blast -> {
+				if (localPos != null) {
+					BlastWaveScheduler.shared().enqueue(blast, localPos[0], localPos[1], localPos[2]);
+				}
+			}
 			case ProjectileSpawn shot -> {
 				if (shot.ownerVehicleId() == localVehicleId) {
 					CAMERA_SHAKE.onOwnCannonFire(shot.caliberMm(), OPTICS_STATE.firstPersonOptics());
-				} else if (shot.caliberMm() >= 40.0f && localPos != null) {
+				} else if (shot.caliberMm() >= 20.0f && shot.caliberMm() < 100.0f
+					&& !MuzzleBlastPool.isRocketShot(shot) && localPos != null) {
+					// Cannons >= 100 mm and MLRS rockets emit physical BlastWaveEvent; only mid-caliber autocannons fall back here.
 					CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, shot.origin()), 0.28f);
 				}
 			}
 			case ProjectileImpact impact -> {
 				if (impact.hitVehicleId().isPresent() && impact.hitVehicleId().get() == localVehicleId) {
 					CAMERA_SHAKE.onOwnVehicleHit(impact.kind());
-				} else if (localPos != null) {
-					CAMERA_SHAKE.onNearbyImpact(distance3d(localPos, impact.pos()), impact.kind());
 				}
 			}
 			case TurretDetach detach -> {
-				// Only trigger blast camera shake on initial turret toss, not subsequent physics sync updates.
-				if (DETACHED_TURRET_SHAKE_SEEN.add(detach.vehicleId())) {
-					if (detach.vehicleId() == localVehicleId) {
-						CAMERA_SHAKE.onOwnVehicleHit(ImpactKind.TURRET_TOSS);
-					} else if (localPos != null) {
-						CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, detach.pos()), 0.90f);
-					}
+				// Only trigger own-vehicle blast shake on initial turret toss; nearby listeners receive BlastWaveEvent.
+				if (DETACHED_TURRET_SHAKE_SEEN.add(detach.vehicleId()) && detach.vehicleId() == localVehicleId) {
+					CAMERA_SHAKE.onOwnVehicleHit(ImpactKind.TURRET_TOSS);
 				}
 			}
 			case com.sector0.client.protocol.Sector0Messages.VehicleDespawn despawn ->
@@ -223,8 +278,11 @@ public final class Sector0ClientMod implements ClientModInitializer {
 								CAMERA_SHAKE.onHardBump(2.4f + cue.intensity() * 1.2f);
 							}
 						}
-						case ERA_DETONATE -> CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, cue.pos()), 0.55f);
-						case COOKOFF_POP -> CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, cue.pos()), 0.35f);
+						case ERA_DETONATE -> {
+							float eraScale = ConcussionController.isLocalPlayerEnclosed(WORLD_STATE, ASSET_REGISTRY)
+								? 0.25f : 1.0f;
+							CAMERA_SHAKE.onNearbyExplosion(distance3d(localPos, cue.pos()), 0.55f * eraScale);
+						}
 						case CONCUSSION_NON_PEN -> {
 							if (cue.vehicleId() == localVehicleId) {
 								CAMERA_SHAKE.onHardBump(3.2f + cue.intensity() * 1.4f);

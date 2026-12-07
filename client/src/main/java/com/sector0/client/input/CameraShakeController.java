@@ -1,6 +1,8 @@
 package com.sector0.client.input;
 
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.vfx.ConcussionController;
+import com.sector0.client.vfx.ConcussionController.SwayDeg;
 
 /**
  * Pure-Java trauma-based camera shake and recoil kick controller for armored vehicles.
@@ -12,6 +14,10 @@ public final class CameraShakeController {
 	private static final float MAX_YAW_DEG = 1.25f;
 	private static final float MAX_ROLL_DEG = 2.4f;
 	private static final double EXPLOSION_MAX_RANGE_M = 48.0;
+	private static final float BLAST_GUNFIRE_RANGE_M = 120.0f;
+	private static final float GUNFIRE_SWAY_DECAY_PER_S = 1.0f / 1.4f;
+	private static final float ENCLOSED_BLAST_SCALE = 0.25f;
+	private static final float AIM_SWAY_ACTIVE_THRESHOLD = 1.05f;
 	private static final float INERTIA_SPRING_K = 42.0f;
 	private static final float INERTIA_DAMPING = 10.5f;
 	private static final float INERTIA_TARGET_DECAY_PER_S = 5.5f;
@@ -40,6 +46,7 @@ public final class CameraShakeController {
 	private float inertiaPitchVel;
 	private float inertiaRollDeg;
 	private float inertiaRollVel;
+	private float gunfireSwayIntensity;
 
 	public void addTrauma(float amount) {
 		if (!Float.isFinite(amount) || amount <= 0.0f) {
@@ -149,6 +156,98 @@ public final class CameraShakeController {
 	}
 
 	/**
+	 * Applies shockwave arrival impulse, trauma, and decaying low-frequency gunfire/blast sway.
+	 * Enclosed armored seats receive a damped 0.25x hull thump; exposed listeners get full camera-relative kick.
+	 */
+	public void onBlastWaveArrival(
+		float overpressureKpa,
+		float distM,
+		float[] dirToListener,
+		boolean seatEnclosed,
+		int sourceKind
+	) {
+		onBlastWaveArrival(overpressureKpa, distM, dirToListener, 0.0f, seatEnclosed, sourceKind);
+	}
+
+	public void onBlastWaveArrival(
+		float overpressureKpa,
+		float distM,
+		float[] dirToListener,
+		float listenerYawDeg,
+		boolean seatEnclosed,
+		int sourceKind
+	) {
+		if (!Float.isFinite(distM) || distM < 0.0f) {
+			return;
+		}
+		float safeP = Float.isFinite(overpressureKpa) && overpressureKpa > 0.0f ? overpressureKpa : 0.0f;
+		float baseTrauma = safeP > 0.05f
+			? Math.clamp(0.18f * (float) Math.log(1.0 + safeP / 1.5), 0.0f, 1.0f)
+			: 0.0f;
+		float nearProx = distM < BLAST_GUNFIRE_RANGE_M
+			? Math.clamp(1.0f - distM / BLAST_GUNFIRE_RANGE_M, 0.0f, 1.0f)
+			: 0.0f;
+		float nearFloor = (nearProx > 0.0f && safeP > 0.05f)
+			? (0.06f + 0.14f * nearProx * nearProx)
+			: 0.0f;
+		float rawStrength = Math.max(baseTrauma, nearFloor);
+		if (rawStrength <= 0.0f) {
+			return;
+		}
+
+		float armorScale = seatEnclosed ? ENCLOSED_BLAST_SCALE : 1.0f;
+		float scaledStrength = Math.clamp(rawStrength * armorScale, 0.0f, 1.0f);
+		addTrauma(scaledStrength);
+
+		kickParity = -kickParity;
+		float localRight = kickParity * 0.4f;
+		float localForward = 0.5f;
+		if (dirToListener != null && dirToListener.length >= 3
+			&& Float.isFinite(dirToListener[0]) && Float.isFinite(dirToListener[1]) && Float.isFinite(dirToListener[2])) {
+			float lenSq = dirToListener[0] * dirToListener[0]
+				+ dirToListener[1] * dirToListener[1]
+				+ dirToListener[2] * dirToListener[2];
+			if (lenSq > 1e-8f) {
+				float inv = 1.0f / (float) Math.sqrt(lenSq);
+				float nx = dirToListener[0] * inv;
+				float nz = dirToListener[2] * inv;
+				// Rotate world push dir (blast -> listener) into Minecraft camera basis:
+				// camFwd = (-sin(yaw), cos(yaw)), camRight = (-cos(yaw), -sin(yaw)).
+				double yawRad = Math.toRadians(Float.isFinite(listenerYawDeg) ? listenerYawDeg : 0.0f);
+				float sinY = (float) Math.sin(yawRad);
+				float cosY = (float) Math.cos(yawRad);
+				float projRight = nx * (-cosY) + nz * (-sinY);
+				float projForward = nx * (-sinY) + nz * cosY;
+				if (Math.abs(projRight) > 1e-3f || Math.abs(projForward) > 1e-3f) {
+					localRight = projRight;
+					localForward = projForward;
+				}
+			}
+		}
+
+		float newRoll = -localRight * 3.8f * scaledStrength;
+		float newPitch = (localForward * 1.8f - 1.35f) * scaledStrength;
+		float newYaw = localRight * 1.15f * scaledStrength;
+		boolean kickExpired = kickDurationS <= 0.0f || kickAgeS >= kickDurationS;
+		if (kickExpired || Math.abs(newRoll) + Math.abs(newPitch) >= Math.abs(kickRollDeg) + Math.abs(kickPitchDeg)) {
+			kickRollDeg = newRoll;
+			kickPitchDeg = newPitch;
+			kickYawDeg = newYaw;
+			kickAgeS = 0.0f;
+			kickDurationS = seatEnclosed ? 0.24f : 0.42f;
+		}
+
+		float rawSway = nearProx > 0.0f
+			? Math.max(nearProx * 0.85f, rawStrength)
+			: (safeP >= 0.5f ? rawStrength * 0.8f : 0.0f);
+		gunfireSwayIntensity = Math.clamp(Math.max(gunfireSwayIntensity, rawSway * armorScale), 0.0f, 1.0f);
+	}
+
+	public float gunfireSwayIntensity() {
+		return gunfireSwayIntensity;
+	}
+
+	/**
 	 * Feeds local-frame chassis motion to drive gentle inertial camera tilt on acceleration,
 	 * hard braking, turning, falling, and touchdown compression.
 	 */
@@ -197,13 +296,26 @@ public final class CameraShakeController {
 		inertiaPitchVel = 0.0f;
 		inertiaRollDeg = 0.0f;
 		inertiaRollVel = 0.0f;
+		gunfireSwayIntensity = 0.0f;
 	}
 
 	public ShakeOffset sample(float dtSeconds) {
+		return sampleWithSway(dtSeconds, 0.0f, 1.0f);
+	}
+
+	public ShakeOffset sampleWithSway(float dtSeconds, float concussionIntensity, float aimSwayMult) {
 		float dt = Float.isFinite(dtSeconds) ? Math.clamp(dtSeconds, 0.0f, 0.1f) : 0.0f;
+		float conc = Float.isFinite(concussionIntensity) ? Math.clamp(concussionIntensity, 0.0f, 1.0f) : 0.0f;
+		float aimMult = Float.isFinite(aimSwayMult) ? Math.max(1.0f, aimSwayMult) : 1.0f;
 		timeS += dt;
 		if (trauma > 0.0f) {
 			trauma = Math.max(0.0f, trauma - TRAUMA_DECAY_PER_S * dt);
+		}
+		if (gunfireSwayIntensity > 0.0f) {
+			gunfireSwayIntensity = Math.max(0.0f, gunfireSwayIntensity - GUNFIRE_SWAY_DECAY_PER_S * dt);
+			if (gunfireSwayIntensity < 1e-4f) {
+				gunfireSwayIntensity = 0.0f;
+			}
 		}
 		if (dt > 0.0f) {
 			float decay = (float) Math.exp(-INERTIA_TARGET_DECAY_PER_S * dt);
@@ -244,8 +356,12 @@ public final class CameraShakeController {
 			}
 		}
 
+		boolean hasConcussion = conc > 0.002f;
+		boolean hasGunfireSway = gunfireSwayIntensity > 1e-4f;
+		boolean hasMedicalSway = aimMult > AIM_SWAY_ACTIVE_THRESHOLD;
 		if (trauma <= 1e-4f && kPitch == 0.0f && kYaw == 0.0f && kRoll == 0.0f
-			&& inertiaPitchDeg == 0.0f && inertiaRollDeg == 0.0f) {
+			&& inertiaPitchDeg == 0.0f && inertiaRollDeg == 0.0f
+			&& !hasConcussion && !hasGunfireSway && !hasMedicalSway) {
 			return ShakeOffset.ZERO;
 		}
 
@@ -257,10 +373,35 @@ public final class CameraShakeController {
 		float tremorRoll = shake * MAX_ROLL_DEG
 			* (float) (0.65 * Math.sin(timeS * 47.0 + 2.3) + 0.35 * Math.sin(timeS * 83.0));
 
+		SwayDeg concSway = hasConcussion ? ConcussionController.sampleSwayDeg(timeS, conc) : SwayDeg.ZERO;
+		float concYaw = concSway.yawDeg();
+		float concPitch = concSway.pitchDeg();
+		float concRoll = concSway.rollDeg();
+
+		float gfYaw = 0.0f;
+		float gfPitch = 0.0f;
+		float gfRoll = 0.0f;
+		if (hasGunfireSway) {
+			float gf = gunfireSwayIntensity * (0.45f + 0.55f * gunfireSwayIntensity);
+			gfYaw = 0.32f * gf * (float) (0.65 * Math.sin(timeS * 11.5 + 0.3) + 0.35 * Math.cos(timeS * 19.0));
+			gfPitch = 0.40f * gf * (float) (0.60 * Math.sin(timeS * 13.0 + 1.4) + 0.40 * Math.cos(timeS * 21.5));
+			gfRoll = 0.55f * gf * (float) (0.65 * Math.sin(timeS * 9.5 + 2.1) + 0.35 * Math.sin(timeS * 16.5));
+		}
+
+		float medYaw = 0.0f;
+		float medPitch = 0.0f;
+		float medRoll = 0.0f;
+		if (hasMedicalSway) {
+			float excess = Math.clamp(aimMult - 1.0f, 0.0f, 3.0f);
+			medYaw = 0.35f * excess * (float) (0.65 * Math.sin(timeS * 1.7 + 0.9) + 0.35 * Math.cos(timeS * 3.1));
+			medPitch = 0.28f * excess * (float) (0.60 * Math.sin(timeS * 1.3 + 2.0) + 0.40 * Math.cos(timeS * 2.6));
+			medRoll = 0.22f * excess * (float) (0.70 * Math.cos(timeS * 1.1 + 0.4) + 0.30 * Math.sin(timeS * 2.2));
+		}
+
 		return new ShakeOffset(
-			kYaw + tremorYaw,
-			kPitch + tremorPitch + inertiaPitchDeg,
-			kRoll + tremorRoll + inertiaRollDeg
+			kYaw + tremorYaw + concYaw + gfYaw + medYaw,
+			kPitch + tremorPitch + inertiaPitchDeg + concPitch + gfPitch + medPitch,
+			kRoll + tremorRoll + inertiaRollDeg + concRoll + gfRoll + medRoll
 		);
 	}
 }

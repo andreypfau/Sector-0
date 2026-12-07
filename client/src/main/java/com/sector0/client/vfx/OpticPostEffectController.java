@@ -17,10 +17,10 @@ public final class OpticPostEffectController {
 	) {
 	}
 
-	private static final FlirProfile GEN_0 = new FlirProfile(0, false, 0.0f, 0, 0, "NVG");
-	private static final FlirProfile GEN_1 = new FlirProfile(1, true, 0.24f, 2, 0x28, "FLIR G1");
-	private static final FlirProfile GEN_2 = new FlirProfile(2, true, 0.12f, 3, 0x16, "FLIR G2");
-	private static final FlirProfile GEN_3 = new FlirProfile(3, true, 0.04f, 4, 0x0A, "FLIR G3");
+	private static final FlirProfile GEN_0 = new FlirProfile(0, false, 0.0f, 0, 0, "ПНВ");
+	private static final FlirProfile GEN_1 = new FlirProfile(1, true, 0.24f, 2, 0x28, "ТПВ 1П");
+	private static final FlirProfile GEN_2 = new FlirProfile(2, true, 0.12f, 3, 0x16, "ТПВ 2П");
+	private static final FlirProfile GEN_3 = new FlirProfile(3, true, 0.04f, 4, 0x0A, "ТПВ 3П");
 
 	private OpticPostEffectController() {
 	}

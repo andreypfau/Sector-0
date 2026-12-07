@@ -23,6 +23,7 @@ import com.sector0.client.protocol.Sector0Messages.LrfPing;
 import com.sector0.client.protocol.Sector0Messages.ManualQuadrantInput;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
+import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.SeatAction;
 import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
@@ -35,7 +36,9 @@ import com.sector0.client.protocol.Sector0Messages.VehicleInput;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
+import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.vfx.MuzzleBlastPool;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -275,7 +278,7 @@ class VehicleInputAndOpticsTest {
 				.build(),
 			1040L
 		);
-		assertEquals("[E] Enter M1A2 SEPv3 Abrams", controller.enterablePrompt().orElseThrow());
+		assertEquals("[E] Сесть в M1A2 SEPv3 Abrams", controller.enterablePrompt().orElseThrow());
 
 		controller.tick(
 			InputSnapshot.builder()
@@ -1534,7 +1537,7 @@ class VehicleInputAndOpticsTest {
 				.build(),
 			500L
 		);
-		assertEquals("[E] Enter M1A2 SEPv3 Abrams", controller.enterablePrompt().orElseThrow());
+		assertEquals("[E] Сесть в M1A2 SEPv3 Abrams", controller.enterablePrompt().orElseThrow());
 
 		// Standing on LEFT side of Grad (-X hull = driver side), door closed: prompt asks [F] Open Door, RMB blocked!
 		controller.tick(
@@ -1548,10 +1551,10 @@ class VehicleInputAndOpticsTest {
 		);
 		assertTrue(sent.isEmpty(), "closed cab door must block RMB boarding");
 		assertTrue(world.localSeat().isEmpty());
-		assertEquals("[F] Open door", controller.enterablePrompt().orElseThrow());
+		assertEquals("[F] Открыть дверь", controller.enterablePrompt().orElseThrow());
 		assertFalse(grad.isCabDoorOpen(true));
 
-		// Press F (cabDoorsPressed) -> left door opens, prompt switches to [RMB] Sit (Driver) | [F] Close door.
+		// Press F (cabDoorsPressed) -> left door opens, prompt switches to [ПКМ] Сесть (Водитель) | [F] Закрыть дверь.
 		controller.tick(
 			InputSnapshot.builder()
 				.localPlayerEntityId(LOCAL_PLAYER_ID)
@@ -1564,7 +1567,7 @@ class VehicleInputAndOpticsTest {
 		assertTrue(grad.isCabDoorOpen(true));
 		assertFalse(grad.isCabDoorOpen(false));
 		assertTrue(controller.consumePendingCabDoorSound());
-		assertEquals("[RMB] Sit (Driver) | [F] Close door", controller.enterablePrompt().orElseThrow());
+		assertEquals("[ПКМ] Сесть (Водитель) | [F] Закрыть дверь", controller.enterablePrompt().orElseThrow());
 		assertTrue(sent.isEmpty(), "opening door must not board on same tick");
 
 		// Press RMB while open -> boards driver_main AND immediately commands left door closed!
@@ -1605,14 +1608,14 @@ class VehicleInputAndOpticsTest {
 		optics.setVehicleCameraMode(OpticsState.VehicleCameraMode.FIRST_PERSON_CAB);
 		assertTrue(VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, driverSeat, optics, 10.0f, "F").isEmpty(),
 			"looking straight ahead must not show side door prompt");
-		assertEquals("[F] Close door",
+		assertEquals("[F] Закрыть дверь",
 			VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, driverSeat, optics, 50.0f, "F").orElseThrow());
 		grad.setCabDoorOpen(true, false);
-		assertEquals("[F] Open door",
+		assertEquals("[F] Открыть дверь",
 			VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, driverSeat, optics, 50.0f, "F").orElseThrow());
 		assertTrue(VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, driverSeat, optics, -50.0f, "F").isEmpty(),
 			"driver looking right away from left door must not show prompt");
-		assertEquals("[F] Open door",
+		assertEquals("[F] Открыть дверь",
 			VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, commanderSeat, optics, -50.0f, "F").orElseThrow());
 		assertTrue(VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, commanderSeat, optics, 50.0f, "F").isEmpty());
 
@@ -1661,7 +1664,7 @@ class VehicleInputAndOpticsTest {
 		);
 		assertTrue(grad.isCabDoorOpen(false));
 		assertFalse(grad.isCabDoorOpen(true));
-		assertEquals("[RMB] Sit (Commander) | [F] Close door", controller.enterablePrompt().orElseThrow());
+		assertEquals("[ПКМ] Сесть (Командир) | [F] Закрыть дверь", controller.enterablePrompt().orElseThrow());
 
 		controller.tick(
 			InputSnapshot.builder()
@@ -1725,6 +1728,134 @@ class VehicleInputAndOpticsTest {
 				.build(),
 			4100L
 		);
-		assertEquals("[F] Close door", controller.enterablePrompt().orElseThrow());
+		assertEquals("[F] Закрыть дверь", controller.enterablePrompt().orElseThrow());
+	}
+
+	@Test
+	void classifiesMlrsPanoramicAndFireControlOpticsAsFreeAimCommanderInAllSeats() {
+		assertEquals(OpticsState.FirstPersonOpticRole.COMMANDER, OpticsState.classifyOpticRole("mlrs_panoramic_sight"));
+		assertEquals(OpticsState.FirstPersonOpticRole.COMMANDER, OpticsState.classifyOpticRole("himars_fire_control"));
+		assertEquals(OpticsState.FirstPersonOpticRole.GUNNER, OpticsState.classifyOpticRole("gunner_primary"));
+
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		assertFalse(OpticsState.hasHunterKiller(assets.get("bm21_grad").spec()));
+		assertFalse(OpticsState.hasHunterKiller(assets.get("m142_himars").spec()));
+
+		ClientWorldState world = new ClientWorldState();
+		OpticsState optics = new OpticsState();
+		List<ClientMessage> sent = new ArrayList<>();
+		VehicleInputController controller = new VehicleInputController(world, assets, optics, sent::add);
+		controller.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+
+		// BM-21 Grad & M142 HIMARS must stay free-aiming (COMMANDER, non-boresight-coupled) in driver_main and gunner_override.
+		String[] mlrsSpecs = {"bm21_grad", "m142_himars"};
+		String[] seats = {"driver_main", "gunner_override", "commander_sight"};
+		int vid = 80;
+		long now = 1000L;
+		for (String specId : mlrsSpecs) {
+			world.apply(new VehicleSpawn(vid, specId, new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), now);
+			for (String seatId : seats) {
+				world.setLocalSeat(vid, seatId);
+				optics.setFirstPersonOptics(true);
+				now += 50L;
+				controller.tick(InputSnapshot.builder().localPlayerEntityId(LOCAL_PLAYER_ID).build(), now);
+				assertEquals(
+					OpticsState.FirstPersonOpticRole.COMMANDER,
+					optics.activeFirstPersonOpticRole(vid),
+					specId + "/" + seatId + " MLRS 1P optic must resolve to free-aiming COMMANDER role"
+				);
+				assertFalse(
+					optics.isBoresightCoupledOptic(),
+					specId + "/" + seatId + " MLRS 1P optic must NOT lock camera boresight"
+				);
+			}
+			vid++;
+		}
+
+		// Abrams gunner_primary in driver_main remains boresight-coupled GUNNER.
+		world.apply(spawnAbrams(vid, 0.0, 64.0, 0.0), now + 50L);
+		world.setLocalSeat(vid, "driver_main");
+		optics.setFirstPersonOptics(true);
+		controller.tick(InputSnapshot.builder().localPlayerEntityId(LOCAL_PLAYER_ID).build(), now + 100L);
+		assertEquals(OpticsState.FirstPersonOpticRole.GUNNER, optics.activeFirstPersonOpticRole(vid));
+		assertTrue(optics.isBoresightCoupledOptic());
+	}
+
+	@Test
+	void computesMlrsTubeSlotsMaskFallbackPlumeRampAndNarrowRocketBackblast() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+
+		// 1) BM-21 Grad: 40 tubes on flat faceplate z=5.0..53.0.
+		VehicleAssets grad = assets.get("bm21_grad");
+		var gradWeapon = grad.spec().weapons().getFirst();
+		var gradBone = grad.geo().findBone(gradWeapon.parentBone()).orElseThrow();
+		var gradSlots = Sector0WorldRenderer.computeRocketTubeSlots(gradBone, gradWeapon.rocketPodGrid());
+		assertEquals(40, gradSlots.size());
+		assertEquals(5.0f, gradSlots.getFirst().frontZ(), 0.05f);
+		assertEquals(53.0f, gradSlots.getFirst().rearZ(), 0.05f);
+
+		// 2) M142 HIMARS: 6 tubes snapped cleanly to modeled inner bore collars at x=±8.2/0, y=35.8/43.8, z=2.9..46.9.
+		VehicleAssets himars = assets.get("m142_himars");
+		var himarsWeapon = himars.spec().weapons().getFirst();
+		var himarsBone = himars.geo().findBone(himarsWeapon.parentBone()).orElseThrow();
+		var himarsSlots = Sector0WorldRenderer.computeRocketTubeSlots(himarsBone, himarsWeapon.rocketPodGrid());
+		assertEquals(6, himarsSlots.size());
+		assertEquals(8.2f, himarsSlots.get(0).cx(), 0.05f);
+		assertEquals(35.8f, himarsSlots.get(0).cy(), 0.05f);
+		assertEquals(2.9f, himarsSlots.get(0).frontZ(), 0.05f);
+		assertEquals(46.9f, himarsSlots.get(0).rearZ(), 0.05f);
+		assertEquals(-8.2f, himarsSlots.get(5).cx(), 0.05f);
+		assertEquals(43.8f, himarsSlots.get(5).cy(), 0.05f);
+
+		// 3) Tube mask fallback: live mask wins when non-zero; 0L + ammo synthesizes remaining tubes in fire_order=[0,5,2,3,1,4].
+		assertEquals(0b010101L, Sector0WorldRenderer.resolveEffectiveRocketTubeMask(
+			himarsWeapon.rocketPodGrid(), 0b010101L, new int[] {6}, 0, 0));
+		assertEquals(0L, Sector0WorldRenderer.resolveEffectiveRocketTubeMask(
+			himarsWeapon.rocketPodGrid(), 0L, new int[] {0}, 0, 0));
+		long fourLeftMask = Sector0WorldRenderer.resolveEffectiveRocketTubeMask(
+			himarsWeapon.rocketPodGrid(), 0L, new int[] {4}, 0, 0);
+		assertEquals((1L << 2) | (1L << 3) | (1L << 1) | (1L << 4), fourLeftMask);
+
+		// 4) Smooth rocket plume launch ramp: 0 at t=0 / dist=0, smoothly reaches 1.0 after 0.10 s & 2.2 m.
+		assertEquals(0.0f, Sector0WorldRenderer.computeRocketPlumeLaunchRamp(0.0f, 0.0), 1e-6f);
+		assertEquals(0.0f, Sector0WorldRenderer.computeRocketPlumeLaunchRamp(0.05f, 0.0), 1e-6f);
+		float midRamp = Sector0WorldRenderer.computeRocketPlumeLaunchRamp(0.05f, 1.1);
+		assertTrue(midRamp > 0.45f && midRamp < 0.55f, "mid ramp should be ~0.5, got " + midRamp);
+		assertEquals(1.0f, Sector0WorldRenderer.computeRocketPlumeLaunchRamp(0.12f, 2.5), 1e-6f);
+
+		// 5) Dedicated narrow MLRS backblast & rocket tube ignition: zero ShockwaveRing, zero sideways petals.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		pool.spawnBackblast(0.0, 66.0, 2.0, 0.0f, -0.1f, 1.0f, 18.0f, 28.0f, 1.0f);
+		assertTrue(pool.shockwaveRings().isEmpty(), "MLRS backblast must NOT spawn giant perpendicular ShockwaveRing");
+		assertEquals(1, pool.muzzleFlashes().size());
+		var bbFlash = pool.muzzleFlashes().getFirst();
+		assertFalse(bbFlash.mainCannon());
+		assertEquals(0.0f, bbFlash.sideFinRadiusM(), 1e-6f);
+		assertTrue(bbFlash.lengthM() >= 2.8f && bbFlash.lengthM() <= 4.5f);
+		assertTrue(bbFlash.radiusM() >= 0.35f && bbFlash.radiusM() <= 0.55f);
+
+		pool.clear();
+		ProjectileSpawn rocketShot = new ProjectileSpawn(
+			1, 10, "9m22u_122_rocket",
+			new double[] {0.0, 66.0, -2.0}, new float[] {0.0f, 10.0f, -24.0f},
+			122.0f, 0.002f, 1.6f, 68.0f, 0, "rocket_122_grad", 1.0f
+		);
+		pool.onProjectileSpawn(rocketShot, null);
+		assertTrue(pool.shockwaveRings().isEmpty(), "MLRS front launch must NOT spawn tank-cannon ShockwaveRing");
+		assertEquals(1, pool.muzzleFlashes().size());
+		assertFalse(pool.muzzleFlashes().getFirst().mainCannon());
+		assertEquals(0.0f, pool.muzzleFlashes().getFirst().sideFinRadiusM(), 1e-6f);
+
+		// Tank cannon still emits mainCannon flash + sideways petals + muzzle ShockwaveRing.
+		pool.clear();
+		ProjectileSpawn cannonShot = new ProjectileSpawn(
+			2, 11, "m829a4",
+			new double[] {0.0, 66.0, -4.0}, new float[] {0.0f, 0.0f, -1650.0f},
+			120.0f
+		);
+		pool.onProjectileSpawn(cannonShot, null);
+		assertEquals(1, pool.shockwaveRings().size());
+		assertTrue(pool.muzzleFlashes().getFirst().mainCannon());
+		assertTrue(pool.muzzleFlashes().getFirst().sideFinRadiusM() > 1.0f);
 	}
 }

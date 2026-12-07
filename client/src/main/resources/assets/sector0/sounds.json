@@ -726,5 +726,13 @@
                                                   "attenuation_distance":  8
                                               }
                                           ]
-                           }
+                           },
+  "ballistics.supersonic_crack": {
+    "sounds": [
+      {
+        "name": "sector0:ballistics/supersonic_crack",
+        "attenuation_distance": 64
+      }
+    ]
+  }
 }

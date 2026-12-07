@@ -476,6 +476,25 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(m.side_cells);
             w.write_bytes("zlib_payload", &m.zlib_payload, MAX_MAP_TILE_BYTES)?;
         }
+        ServerMessage::BlastWaveEvent(m) => {
+            w.write_u8(0x1B);
+            w.write_vec3_f64("origin", m.origin)?;
+            w.write_f32(
+                "tnt_eq_kg",
+                validate_non_negative("tnt_eq_kg", m.tnt_eq_kg)?,
+            )?;
+            w.write_vec3_f32("dir", m.dir)?;
+            w.write_f32(
+                "directivity",
+                validate_non_negative("directivity", m.directivity)?,
+            )?;
+            w.write_u8(validate_tag_max("source_kind", m.source_kind, 2)?);
+            w.write_f32(
+                "max_radius_m",
+                validate_non_negative("max_radius_m", m.max_radius_m)?,
+            )?;
+            w.write_u32(m.emitted_tick);
+        }
     }
     w.finish()
 }
@@ -647,6 +666,15 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             side_cells: r.read_u8()?,
             zlib_payload: r.read_bytes("zlib_payload", MAX_MAP_TILE_BYTES)?,
         }),
+        0x1B => ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+            origin: r.read_vec3_f64("origin")?,
+            tnt_eq_kg: validate_non_negative("tnt_eq_kg", r.read_f32("tnt_eq_kg")?)?,
+            dir: r.read_vec3_f32("dir")?,
+            directivity: validate_non_negative("directivity", r.read_f32("directivity")?)?,
+            source_kind: validate_tag_max("source_kind", r.read_u8()?, 2)?,
+            max_radius_m: validate_non_negative("max_radius_m", r.read_f32("max_radius_m")?)?,
+            emitted_tick: r.read_u32()?,
+        }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
     r.finish()?;
@@ -754,6 +782,7 @@ fn encode_vehicle_state(w: &mut Writer, m: &VehicleStateMsg) -> Result<(), Proto
     )?;
     w.write_u8(m.active_charge_index);
     w.write_u8(m.remaining_salvo_rounds);
+    w.write_u64(m.rocket_tube_mask);
     Ok(())
 }
 
@@ -822,6 +851,7 @@ fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleStateMsg, ProtocolE
         )?,
         active_charge_index: r.read_u8()?,
         remaining_salvo_rounds: r.read_u8()?,
+        rocket_tube_mask: r.read_u64()?,
     })
 }
 

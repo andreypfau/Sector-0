@@ -37,6 +37,8 @@ public final class TrackSplineSolver {
 		float trackX = Float.isFinite(idlerCenter[0]) ? idlerCenter[0] : 0.0f;
 		float linkThick = side.link().size()[1];
 		float halfT = Float.isFinite(linkThick) ? Math.max(linkThick, 0.0f) * 0.5f : 0.0f;
+		float rawLinkLen = side.link().size()[2];
+		float linkLen = (Float.isFinite(rawLinkLen) && rawLinkLen > 1e-4f) ? rawLinkLen : spacing;
 
 		float rIdler = sanitizeRadius(side.idlerRadius()) + halfT;
 		float rSprocket = sanitizeRadius(side.sprocketRadius()) + halfT;
@@ -75,76 +77,134 @@ public final class TrackSplineSolver {
 		float upperSag = Float.isFinite(side.upperSag()) ? Math.max(side.upperSag(), 0.0f) : 0.0f;
 
 		List<float[]> centers = side.roadwheelCenters();
-		List<ZyPoint> wheelPts = new ArrayList<>(centers.size());
-		float[] wheelOffs = new float[centers.size()];
-		for (int i = 0; i < centers.size(); i++) {
+		List<ZyPoint> restLoop = buildTrackLoop(
+			centers, null,
+			frontZ, frontY, rFront, rearZ, rearY, rRear, rWheel,
+			travelUp, travelDown, upperSag
+		);
+		float[] restCumLen = computeCumLen(restLoop);
+		float restTotalLen = restCumLen.length > 0 ? restCumLen[restCumLen.length - 1] : 0.0f;
+		if (!Float.isFinite(restTotalLen) || restTotalLen <= 1e-4f) {
+			return List.of();
+		}
+
+		List<ZyPoint> loopPts = buildTrackLoop(
+			centers, wheelOffsets,
+			frontZ, frontY, rFront, rearZ, rearY, rRear, rWheel,
+			travelUp, travelDown, upperSag
+		);
+		if (loopPts.isEmpty()) {
+			return List.of();
+		}
+		float[] cumLen = computeCumLen(loopPts);
+		float totalLen = cumLen[cumLen.length - 1];
+		if (!Float.isFinite(totalLen) || totalLen <= 1e-4f) {
+			return List.of();
+		}
+
+		// Constant link count and normalized travel phase from neutral rest perimeter eliminate
+		// revolution-amplified phase teleportation and dynamic link-count popping.
+		int count = Math.clamp(Math.round(restTotalLen / spacing), 1, MAX_TRACK_LINKS);
+		float uPhase = Float.isFinite(travelDistance) ? remEuclid(travelDistance, restTotalLen) / restTotalLen : 0.0f;
+		float halfLink = 0.5f * Math.min(linkLen, totalLen * 0.25f);
+
+		List<TrackLinkPose> poses = new ArrayList<>(count);
+		for (int k = 0; k < count; k++) {
+			float uLink = remEuclid((float) k / (float) count + uPhase, 1.0f);
+			float s = uLink * totalLen;
+			ZyPoint center = sampleLoop(loopPts, cumLen, totalLen, s);
+			ZyPoint prevPt = sampleLoop(loopPts, cumLen, totalLen, s - halfLink);
+			ZyPoint nextPt = sampleLoop(loopPts, cumLen, totalLen, s + halfLink);
+			float dz = nextPt.z() - prevPt.z();
+			float dy = nextPt.y() - prevPt.y();
+			float pitchRad = (dz * dz + dy * dy > 1e-10f) ? (float) Math.atan2(dy, -dz) : 0.0f;
+
+			poses.add(new TrackLinkPose(trackX, center.y(), center.z(), pitchRad));
+		}
+		return poses;
+	}
+
+	private static List<ZyPoint> buildTrackLoop(
+		List<float[]> centers,
+		float[] wheelOffsets,
+		float frontZ,
+		float frontY,
+		float rFront,
+		float rearZ,
+		float rearY,
+		float rRear,
+		float rWheel,
+		float travelUp,
+		float travelDown,
+		float upperSag
+	) {
+		int wheelCount = centers.size();
+		float[] wheelZ = new float[wheelCount];
+		float[] wheelCy = new float[wheelCount];
+		float[] wheelOffs = new float[wheelCount];
+		Integer[] order = new Integer[wheelCount];
+		for (int i = 0; i < wheelCount; i++) {
 			float rawOff = (wheelOffsets != null && i < wheelOffsets.length) ? wheelOffsets[i] : 0.0f;
 			float off = Float.isFinite(rawOff) ? Math.clamp(rawOff, -travelDown, travelUp) : 0.0f;
 			float[] c = centers.get(i);
-			float wz = sanitizeCoord(c[2], 0.0f);
-			float wy = sanitizeCoord(c[1], 6.0f) + off;
-			wheelPts.add(new ZyPoint(wz, wy - rWheel));
+			wheelZ[i] = sanitizeCoord(c[2], 0.0f);
+			wheelCy[i] = sanitizeCoord(c[1], 6.0f) + off;
 			wheelOffs[i] = off;
-		}
-		Integer[] order = new Integer[wheelPts.size()];
-		for (int i = 0; i < order.length; i++) {
 			order[i] = i;
 		}
-		java.util.Arrays.sort(order, Comparator.comparingDouble(i -> wheelPts.get(i).z()));
+		java.util.Arrays.sort(order, Comparator.comparingDouble(i -> wheelZ[i]));
 
-		List<ZyPoint> loopPts = new ArrayList<>(centers.size() * 2 + 24);
-		if (wheelPts.isEmpty()) {
-			loopPts.add(new ZyPoint(frontZ, frontY - rFront));
-			loopPts.add(new ZyPoint(rearZ, rearY - rRear));
+		List<ZyPoint> loopPts = new ArrayList<>(wheelCount * 3 + 24);
+		if (wheelCount == 0) {
+			pushUniquePt(loopPts, new ZyPoint(frontZ, frontY - rFront));
+			pushUniquePt(loopPts, new ZyPoint(rearZ, rearY - rRear));
 		} else {
-			// Insert subtle catenary sag between unsupported/drooped roadwheels (gaps, pits, airborne drops)
-			// and a convex rim-wrap point across steep wheel height deltas so the belt hugs the lower wheel rim.
+			// Threshold-free circle-to-circle external lower tangent on the lower wheel plus
+			// smoothstepped catenary sag taper so adjacent wheel height changes are C0/C1 smooth.
 			float droopNormDenom = Math.max(travelDown, 1.0f);
 			for (int k = 0; k < order.length; k++) {
 				int idxA = order[k];
-				ZyPoint ptA = wheelPts.get(idxA);
-				loopPts.add(ptA);
+				float za = wheelZ[idxA];
+				float cya = wheelCy[idxA];
+				ZyPoint ptA = new ZyPoint(za, cya - rWheel);
+				pushUniquePt(loopPts, ptA);
 				if (k + 1 < order.length) {
 					int idxB = order[k + 1];
-					ZyPoint ptB = wheelPts.get(idxB);
-					float dz = ptB.z() - ptA.z();
-					float dy = ptB.y() - ptA.y();
+					float zb = wheelZ[idxB];
+					float cyb = wheelCy[idxB];
+					ZyPoint ptB = new ZyPoint(zb, cyb - rWheel);
+					float dz = zb - za;
+					float dy = cyb - cya;
 					float absDy = Math.abs(dy);
 					float droopA = Math.max(-wheelOffs[idxA], 0.0f) / droopNormDenom;
 					float droopB = Math.max(-wheelOffs[idxB], 0.0f) / droopNormDenom;
 					float spanSag = Math.max(Math.min(droopA, droopB), 0.35f * Math.max(droopA, droopB)) * 1.35f;
+					float sagTaper = smoothstep(3.0f, 0.5f, absDy);
+					float effectiveSag = spanSag * sagTaper;
 
-					if (dz > 1e-3f && absDy > 1.0f) {
+					if (dz > 1e-4f) {
 						float spanLen = (float) Math.hypot(dz, dy);
-						float wrapOffsetZ = Math.min(rWheel * absDy / spanLen, dz * 0.35f);
-						float sinAlpha = Math.clamp(wrapOffsetZ / rWheel, 0.0f, 0.92f);
-						float wrapLiftY = Math.min(rWheel * (1.0f - (float) Math.sqrt(1.0f - sinAlpha * sinAlpha)), absDy * 0.45f);
-						float effectiveSag = absDy > 2.5f
-							? 0.0f
-							: spanSag * Math.clamp(1.0f - absDy / Math.max(dz, 1.0f), 0.0f, 1.0f);
+						float tanDz = Math.min(rWheel * absDy / spanLen, dz * 0.45f);
+						float tanDy = (float) Math.sqrt(Math.max(rWheel * rWheel - tanDz * tanDz, 0.0f));
 						if (dy < 0.0f) {
-							ZyPoint wrapB = new ZyPoint(ptB.z() - wrapOffsetZ, ptB.y() + wrapLiftY);
-							if (effectiveSag > 0.08f) {
-								loopPts.add(new ZyPoint(
-									0.5f * (ptA.z() + wrapB.z()),
-									0.5f * (ptA.y() + wrapB.y()) - effectiveSag
-								));
-							}
-							loopPts.add(wrapB);
+							ZyPoint tanB = new ZyPoint(zb - tanDz, cyb - tanDy);
+							pushUniquePt(loopPts, new ZyPoint(
+								0.5f * (ptA.z() + tanB.z()),
+								0.5f * (ptA.y() + tanB.y()) - effectiveSag
+							));
+							pushUniquePt(loopPts, tanB);
 						} else {
-							ZyPoint wrapA = new ZyPoint(ptA.z() + wrapOffsetZ, ptA.y() + wrapLiftY);
-							loopPts.add(wrapA);
-							if (effectiveSag > 0.08f) {
-								loopPts.add(new ZyPoint(
-									0.5f * (wrapA.z() + ptB.z()),
-									0.5f * (wrapA.y() + ptB.y()) - effectiveSag
-								));
-							}
+							ZyPoint tanA = new ZyPoint(za + tanDz, cya - tanDy);
+							pushUniquePt(loopPts, tanA);
+							pushUniquePt(loopPts, new ZyPoint(
+								0.5f * (tanA.z() + ptB.z()),
+								0.5f * (tanA.y() + ptB.y()) - effectiveSag
+							));
 						}
-					} else if (spanSag > 0.08f) {
-						loopPts.add(new ZyPoint(
+					} else {
+						pushUniquePt(loopPts, new ZyPoint(
 							0.5f * (ptA.z() + ptB.z()),
-							0.5f * (ptA.y() + ptB.y()) - spanSag
+							0.5f * (ptA.y() + ptB.y()) - effectiveSag
 						));
 					}
 				}
@@ -155,7 +215,7 @@ public final class TrackSplineSolver {
 		for (int step = 0; step <= SPROCKET_STEPS; step++) {
 			float t = (float) step / SPROCKET_STEPS;
 			double angle = -0.35 * Math.PI + t * (0.85 * Math.PI);
-			loopPts.add(new ZyPoint(
+			pushUniquePt(loopPts, new ZyPoint(
 				rearZ + rRear * (float) Math.cos(angle),
 				rearY + rRear * (float) Math.sin(angle)
 			));
@@ -169,63 +229,67 @@ public final class TrackSplineSolver {
 			float z = rearZ + (frontZ - rearZ) * t;
 			float sag = 4.0f * t * (1.0f - t) * upperSag;
 			float y = startY + (endY - startY) * t - sag;
-			loopPts.add(new ZyPoint(z, y));
+			pushUniquePt(loopPts, new ZyPoint(z, y));
 		}
 
 		// Front (-Z) drum arc: +PI/2 (top) -> PI (-Z front) -> +1.35*PI (lower-front tangent).
 		for (int step = 0; step <= IDLER_STEPS; step++) {
 			float t = (float) step / IDLER_STEPS;
 			double angle = 0.5 * Math.PI + t * (0.85 * Math.PI);
-			loopPts.add(new ZyPoint(
+			pushUniquePt(loopPts, new ZyPoint(
 				frontZ + rFront * (float) Math.cos(angle),
 				frontY + rFront * (float) Math.sin(angle)
 			));
 		}
+		return loopPts;
+	}
 
+	private static void pushUniquePt(List<ZyPoint> pts, ZyPoint pt) {
+		if (!pts.isEmpty()) {
+			ZyPoint last = pts.getLast();
+			if (Math.hypot(pt.z() - last.z(), pt.y() - last.y()) <= 1e-4) {
+				return;
+			}
+		}
+		pts.add(pt);
+	}
+
+	private static float[] computeCumLen(List<ZyPoint> loopPts) {
 		int segCount = loopPts.size();
 		if (segCount == 0) {
-			return List.of();
+			return new float[0];
 		}
-
 		float[] cumLen = new float[segCount + 1];
 		float totalLen = 0.0f;
 		for (int i = 0; i < segCount; i++) {
 			ZyPoint a = loopPts.get(i);
 			ZyPoint b = loopPts.get((i + 1) % segCount);
-			float dz = b.z - a.z;
-			float dy = b.y - a.y;
-			totalLen += (float) Math.sqrt(dz * dz + dy * dy);
+			totalLen += (float) Math.hypot(b.z() - a.z(), b.y() - a.y());
 			cumLen[i + 1] = totalLen;
 		}
+		return cumLen;
+	}
 
-		if (!Float.isFinite(totalLen) || totalLen <= 1e-4f) {
-			return List.of();
+	private static ZyPoint sampleLoop(List<ZyPoint> loopPts, float[] cumLen, float totalLen, float s) {
+		int segCount = loopPts.size();
+		float wrapped = remEuclid(s, totalLen);
+		int idx = partitionPoint(cumLen, wrapped, segCount);
+		ZyPoint a = loopPts.get(idx);
+		ZyPoint b = loopPts.get((idx + 1) % segCount);
+		float s0 = cumLen[idx];
+		float s1 = cumLen[idx + 1];
+		float segLen = Math.max(s1 - s0, 1e-6f);
+		float u = Math.clamp((wrapped - s0) / segLen, 0.0f, 1.0f);
+		return new ZyPoint(a.z() + (b.z() - a.z()) * u, a.y() + (b.y() - a.y()) * u);
+	}
+
+	private static float smoothstep(float edge0, float edge1, float x) {
+		float span = edge1 - edge0;
+		if (!Float.isFinite(span) || Math.abs(span) < 1e-6f || !Float.isFinite(x)) {
+			return 0.0f;
 		}
-
-		int count = Math.clamp(Math.round(totalLen / spacing), 1, MAX_TRACK_LINKS);
-		float actualStep = totalLen / count;
-		float phase = Float.isFinite(travelDistance) ? remEuclid(travelDistance, totalLen) : 0.0f;
-
-		List<TrackLinkPose> poses = new ArrayList<>(count);
-		for (int k = 0; k < count; k++) {
-			float s = remEuclid(k * actualStep + phase, totalLen);
-			int idx = partitionPoint(cumLen, s, segCount);
-			ZyPoint a = loopPts.get(idx);
-			ZyPoint b = loopPts.get((idx + 1) % segCount);
-			float s0 = cumLen[idx];
-			float s1 = cumLen[idx + 1];
-			float segLen = Math.max(s1 - s0, 1e-6f);
-			float u = Math.clamp((s - s0) / segLen, 0.0f, 1.0f);
-
-			float z = a.z + (b.z - a.z) * u;
-			float y = a.y + (b.y - a.y) * u;
-			float dz = (b.z - a.z) / segLen;
-			float dy = (b.y - a.y) / segLen;
-			float pitchRad = (float) Math.atan2(dy, -dz);
-
-			poses.add(new TrackLinkPose(trackX, y, z, pitchRad));
-		}
-		return poses;
+		float t = Math.clamp((x - edge0) / span, 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
 	}
 
 	/**

@@ -23,7 +23,7 @@ Keep these pairs strictly synchronized whenever changed:
 - **War Thunder penetration preview:** `crates/sector0_ballistics/src/damage.rs` ↔ `client/.../hud/ArmorPenetrationPreview.java`.
 
 ## Client Rendering, Shaders & VFX Invariants
-- **Sector-0 Shaders (`MC 26.4-snapshot-7`):** Presets `OFF / LOW / MEDIUM / HIGH` via `F8` or `Video Settings -> Sector-0 Shaders...` (`Sector0ShaderConfig`, `Sector0ShaderBridge`, `PostPassMixin`, `cinema_{low,medium,high}.json`). Custom `Sector0Light` UBO is `56 * vec4` (`896` bytes `std140`). Always yield cleanly to FLIR/NVG and external Iris/Oculus shaderpacks.
+- **Sector-0 Shaders (`MC 26.4-snapshot-7`):** Presets `OFF / LOW / MEDIUM / HIGH` via `F8` or `Video Settings -> Sector-0 Shaders...` (`Sector0ShaderConfig`, `Sector0ShaderBridge`, `PostPassMixin`, `cinema_{low,medium,high}.json`, `concussion.json`). Custom `Sector0ShaderData` UBO is `57 * vec4` (`912` bytes `std140`). Always yield cleanly to FLIR/NVG and external Iris/Oculus shaderpacks.
 - **No floating decals or debris:** Armor hit decals must project onto real non-deco `.geo.json` faces (`projectDecalOntoVisualFace`, skipping `decoBit >= 0`). Ground decals (`BloodDecal`, `TrackMark`) and resting 3D `DirtClod`/gib cubes must re-check live voxel support so nothing floats over craters.
 
 ## Testing, QA & Git Workflow

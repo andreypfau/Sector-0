@@ -12,6 +12,7 @@ import com.sector0.client.hud.XRayProjection.ModuleCallout;
 import com.sector0.client.hud.XRayProjection.ProjectedModule;
 import com.sector0.client.hud.XRayProjection.ProjectedSegment;
 import com.sector0.client.hud.XRayProjection.ProjectedXRay;
+import com.sector0.client.hud.XRayProjection.VerdictKind;
 import com.sector0.client.input.BallisticReticleMath;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
@@ -131,13 +132,14 @@ class XRayProjectionTest {
 		assertTrue(steady.turretOutline().size() <= 16, "Cutaway turret contour must stay clean, got " + steady.turretOutline().size());
 		assertEquals(3, steady.pathPoints().size());
 		assertEquals(2, steady.spallRays().size());
-		assertEquals("PENETRATION", steady.verdictLabel());
+		assertEquals(VerdictKind.PENETRATION, steady.verdictKind());
+		assertEquals("ПРОБИТИЕ", steady.verdictLabel());
 		assertEquals(4, steady.damagedCallouts().size());
-		assertEquals("BREECH", steady.damagedCallouts().get(0).tag());
+		assertEquals("КАЗЁННИК", steady.damagedCallouts().get(0).tag());
 		assertEquals(DamageTier.DESTROYED, steady.damagedCallouts().get(0).tier());
-		assertEquals("GUNNER", steady.damagedCallouts().get(1).tag());
-		assertEquals("RING", steady.damagedCallouts().get(2).tag());
-		assertEquals("ENGINE", steady.damagedCallouts().get(3).tag());
+		assertEquals("НАВОДЧИК", steady.damagedCallouts().get(1).tag());
+		assertEquals("ПОГОН", steady.damagedCallouts().get(2).tag());
+		assertEquals("ДВИГ.", steady.damagedCallouts().get(3).tag());
 
 		// Spall rays at 0.40 s must be strictly shorter than full spall rays at 1.00 s.
 		float lenPhase2 = segLength(phase2.spallRays().getFirst());
@@ -215,9 +217,12 @@ class XRayProjectionTest {
 		assertTrue(Math.sin(rightYaw) > 0.2, "Right-side hit should view from +X side, yaw=" + rightYaw);
 		assertNotEquals(leftYaw, rightYaw, 0.5f);
 
-		assertEquals("AMMO RACK", XRayProjection.verdictLabel(leftSideHit, abrams.spec()));
-		assertEquals("RICOCHET", XRayProjection.verdictLabel(rightSideHit, abrams.spec()));
-		assertEquals("CREW KO", XRayProjection.verdictLabel(crewKoHit, abrams.spec()));
+		assertEquals(VerdictKind.AMMO_RACK, XRayProjection.classifyVerdict(leftSideHit, abrams.spec()));
+		assertEquals(VerdictKind.RICOCHET, XRayProjection.classifyVerdict(rightSideHit, abrams.spec()));
+		assertEquals(VerdictKind.CREW_KO, XRayProjection.classifyVerdict(crewKoHit, abrams.spec()));
+		assertEquals("БОЕУКЛАДКА", XRayProjection.verdictLabel(leftSideHit, abrams.spec()));
+		assertEquals("РИКОШЕТ", XRayProjection.verdictLabel(rightSideHit, abrams.spec()));
+		assertEquals("ЭКИПАЖ ВЫБИТ", XRayProjection.verdictLabel(crewKoHit, abrams.spec()));
 
 		// Verify War Thunder hit-cam structured damage icon & crew summary extraction.
 		XRayHit comboHit = new XRayHit(
@@ -240,8 +245,8 @@ class XRayProjectionTest {
 		assertEquals(DamageTier.DESTROYED, summary.moduleIcons().get(0).tier());
 		assertEquals(MiniIcon.ENGINE, summary.moduleIcons().get(1).icon());
 		assertEquals(2, summary.crewEntries().size());
-		assertEquals("driver", summary.crewEntries().get(0).label());
-		assertEquals("gunner", summary.crewEntries().get(1).label());
+		assertEquals("мехвод", summary.crewEntries().get(0).label());
+		assertEquals("наводчик", summary.crewEntries().get(1).label());
 		assertEquals(1, summary.knockedOutCrewCount());
 
 		// Verify anti-clutter spall cap limits dense 18-ray server cones to at most 10 clean rays.
@@ -268,7 +273,7 @@ class XRayProjectionTest {
 		assertEquals(XRayProjection.MAX_SPALL_RAYS, capped.spallRays().size());
 		List<ModuleCallout> ammoCallouts = capped.damagedCallouts();
 		assertEquals(1, ammoCallouts.size());
-		assertEquals("AMMO", ammoCallouts.getFirst().tag());
+		assertEquals("БК", ammoCallouts.getFirst().tag());
 	}
 
 	@Test
@@ -288,10 +293,10 @@ class XRayProjectionTest {
 
 	@ParameterizedTest
 	@CsvSource({
-		"pzh_2000,      fire_control_computer, FCC,   4, true",
-		"msta_s_2s19m2, spade_jack,            SPADE, 4, true",
-		"bm21_grad,     wheel_tire_fl,         TIRE,  3, false",
-		"m142_himars,   rocket_pod_main,       POD,   3, false"
+		"pzh_2000,      fire_control_computer, СУО,    4, true",
+		"msta_s_2s19m2, spade_jack,            СОШНИК, 4, true",
+		"bm21_grad,     wheel_tire_fl,         КОЛЕСО, 3, false",
+		"m142_himars,   rocket_pod_main,       ПАКЕТ,  3, false"
 	})
 	void projects2DXRayCleanlyForAllFourArtilleryAndMlrsVehiclesWithNewModuleTags(
 		String specId, String hitModuleId, String expectedTag, int expectedCrew, boolean expectBarrel
@@ -326,14 +331,15 @@ class XRayProjectionTest {
 			assertInBounds(mod.centerX() + mod.halfW(), mod.centerY() + mod.halfH(), w, h);
 		}
 		assertEquals(expectedTag, XRayProjection.formatModuleCalloutTag(hitModuleId));
-		assertEquals("JACK", XRayProjection.formatModuleCalloutTag("outrigger_jacks"));
+		assertEquals("ОПОРЫ", XRayProjection.formatModuleCalloutTag("outrigger_jacks"));
 
 		HitcamDamageSummary summary = XRayProjection.extractHitcamDamageSummary(hit, va.spec());
 		assertEquals(expectedCrew, summary.totalCrewInSpec(), "total crew mismatch for " + specId);
 		assertFalse(summary.moduleIcons().isEmpty(), "expected damaged module icon for " + specId);
 
 		if ("rocket_pod_main".equals(hitModuleId)) {
-			assertEquals("AMMO RACK", XRayProjection.verdictLabel(hit, va.spec()));
+			assertEquals(VerdictKind.AMMO_RACK, XRayProjection.classifyVerdict(hit, va.spec()));
+			assertEquals("БОЕУКЛАДКА", XRayProjection.verdictLabel(hit, va.spec()));
 		}
 	}
 

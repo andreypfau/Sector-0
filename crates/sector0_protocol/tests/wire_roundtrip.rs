@@ -97,6 +97,7 @@ fn sample_vehicle_state() -> VehicleStateMsg {
         pod_reload_progress: 0.4,
         active_charge_index: 2,
         remaining_salvo_rounds: 3,
+        rocket_tube_mask: 0x0000_00AA_5500_003F,
     }
 }
 
@@ -649,6 +650,33 @@ fn roundtrips_every_server_message_variant() {
             step_blocks: 2,
             side_cells: 64,
             zlib_payload: Vec::new(),
+        }),
+        ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+            origin: [120.5, 64.0, -300.25],
+            tnt_eq_kg: 11.5,
+            dir: [0.0, 0.25, -1.0],
+            directivity: 0.75,
+            source_kind: BLAST_SOURCE_CANNON_MUZZLE,
+            max_radius_m: 180.0,
+            emitted_tick: 2400,
+        }),
+        ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+            origin: [0.0, -60.0, 0.0],
+            tnt_eq_kg: 45.0,
+            dir: [0.0, 1.0, 0.0],
+            directivity: 0.0,
+            source_kind: BLAST_SOURCE_EXPLOSION,
+            max_radius_m: 750.0,
+            emitted_tick: 0,
+        }),
+        ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+            origin: [-10.0, 66.5, 52.0],
+            tnt_eq_kg: 0.5,
+            dir: [0.0, -0.25, 1.0],
+            directivity: 1.5,
+            source_kind: BLAST_SOURCE_BACKBLAST,
+            max_radius_m: 36.0,
+            emitted_tick: u32::MAX,
         }),
     ];
 
@@ -1430,10 +1458,10 @@ fn validates_protocol_v2_limits_tags_ranges_and_non_finite_floats() {
         );
     }
     // Raw wire out-of-range check on VehicleState tail:
-    // Tail bytes from end: remaining_salvo(1), active_charge(1), pod_reload(4), steer(4), deploy(4), ext_flags(2) => 16 bytes
+    // Tail bytes from end: rocket_tube_mask(8), remaining_salvo(1), active_charge(1), pod_reload(4), steer(4), deploy(4), ext_flags(2) => 24 bytes
     let valid_state_bytes =
         encode_server(&ServerMessage::VehicleState(sample_vehicle_state())).unwrap();
-    let tail_start = valid_state_bytes.len() - 16;
+    let tail_start = valid_state_bytes.len() - 24;
     let mut bad_deploy_wire = valid_state_bytes.clone();
     bad_deploy_wire[tail_start + 2..tail_start + 6].copy_from_slice(&1.5_f32.to_be_bytes());
     assert_eq!(
@@ -1944,7 +1972,87 @@ fn validates_protocol_v2_limits_tags_ranges_and_non_finite_floats() {
         })
     ));
 
-    // Strict prefix truncation check on every new server message (0x11..=0x16)
+    // 9. BlastWaveEvent (0x1B): finite floats, non-negative tnt/directivity/max_radius, source_kind 0..=2
+    let base_blast = BlastWaveEventMsg {
+        origin: [10.0, 64.0, -20.0],
+        tnt_eq_kg: 11.5,
+        dir: [0.0, 0.0, -1.0],
+        directivity: 0.0,
+        source_kind: BLAST_SOURCE_EXPLOSION,
+        max_radius_m: 180.0,
+        emitted_tick: 120,
+    };
+    let mut bad_blast = base_blast;
+    bad_blast.origin = [f64::NAN, 64.0, 0.0];
+    assert_eq!(
+        encode_server(&ServerMessage::BlastWaveEvent(bad_blast)),
+        Err(ProtocolError::NonFiniteFloat { field: "origin" })
+    );
+    let mut bad_blast = base_blast;
+    bad_blast.tnt_eq_kg = -1.0;
+    assert_eq!(
+        encode_server(&ServerMessage::BlastWaveEvent(bad_blast)),
+        Err(ProtocolError::OutOfRange { field: "tnt_eq_kg" })
+    );
+    let mut bad_blast = base_blast;
+    bad_blast.dir = [0.0, f32::INFINITY, 0.0];
+    assert_eq!(
+        encode_server(&ServerMessage::BlastWaveEvent(bad_blast)),
+        Err(ProtocolError::NonFiniteFloat { field: "dir" })
+    );
+    let mut bad_blast = base_blast;
+    bad_blast.directivity = -0.1;
+    assert_eq!(
+        encode_server(&ServerMessage::BlastWaveEvent(bad_blast)),
+        Err(ProtocolError::OutOfRange {
+            field: "directivity"
+        })
+    );
+    let mut bad_blast = base_blast;
+    bad_blast.source_kind = 3;
+    assert_eq!(
+        encode_server(&ServerMessage::BlastWaveEvent(bad_blast)),
+        Err(ProtocolError::InvalidTag {
+            field: "source_kind",
+            value: 3
+        })
+    );
+    let mut bad_blast = base_blast;
+    bad_blast.max_radius_m = f32::NAN;
+    assert_eq!(
+        encode_server(&ServerMessage::BlastWaveEvent(bad_blast)),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "max_radius_m"
+        })
+    );
+    let mut bad_blast = base_blast;
+    bad_blast.max_radius_m = -5.0;
+    assert_eq!(
+        encode_server(&ServerMessage::BlastWaveEvent(bad_blast)),
+        Err(ProtocolError::OutOfRange {
+            field: "max_radius_m"
+        })
+    );
+    // Raw wire decode validation on BlastWaveEvent (source_kind at offset 3 + 24 + 4 + 12 + 4 = 47)
+    let valid_blast_wire = encode_server(&ServerMessage::BlastWaveEvent(base_blast)).unwrap();
+    assert_eq!(valid_blast_wire.len(), 56);
+    let mut bad_kind_wire = valid_blast_wire.clone();
+    bad_kind_wire[47] = 3;
+    assert_eq!(
+        decode_server(&bad_kind_wire),
+        Err(ProtocolError::InvalidTag {
+            field: "source_kind",
+            value: 3
+        })
+    );
+    let mut bad_tnt_wire = valid_blast_wire.clone();
+    bad_tnt_wire[27..31].copy_from_slice(&f32::INFINITY.to_be_bytes());
+    assert_eq!(
+        decode_server(&bad_tnt_wire),
+        Err(ProtocolError::NonFiniteFloat { field: "tnt_eq_kg" })
+    );
+
+    // Strict prefix truncation check on every new server message (0x11..=0x16, 0x1B)
     let new_server_msgs = [
         ServerMessage::IndirectSolution(IndirectSolutionMsg {
             vehicle_id: 7,
@@ -2014,6 +2122,7 @@ fn validates_protocol_v2_limits_tags_ranges_and_non_finite_floats() {
             side_cells: 64,
             zlib_payload: vec![0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
         }),
+        ServerMessage::BlastWaveEvent(base_blast),
     ];
     for msg in new_server_msgs {
         let bytes = encode_server(&msg).unwrap();
@@ -2182,8 +2291,9 @@ fn golden_v2_hex_vectors_for_java_parity() {
                 pod_reload_progress: 0.5,
                 active_charge_index: 2,
                 remaining_salvo_rounds: 3,
+                rocket_tube_mask: 0x0000_00FF_0000_003F,
             }),
-            "00020300000007000004b040592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003fa000003f000000bf0000003e8000000344e100000002be800000000000000002be0000003e00000041480000415000003d8000003e00000000013e80000001449610003f40000000040101001e000a08020f000100036663633f800000000000020014000a00010064000101f400013f000000000000053e800000014496000000000000000000a500123f800000be8000003f0000000203",
+            "00020300000007000004b040592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003fa000003f000000bf0000003e8000000344e100000002be800000000000000002be0000003e00000041480000415000003d8000003e00000000013e80000001449610003f40000000040101001e000a08020f000100036663633f800000000000020014000a00010064000101f400013f000000000000053e800000014496000000000000000000a500123f800000be8000003f0000000203000000ff0000003f",
         ),
         (
             "server_0x04_projectile_spawn",
@@ -2312,6 +2422,19 @@ fn golden_v2_hex_vectors_for_java_parity() {
                 zlib_payload: vec![0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
             }),
             "000216fffffffe000000030000000501400008789c030000000001",
+        ),
+        (
+            "server_0x1B_blast_wave_event",
+            ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+                origin: [120.5, 64.0, -300.25],
+                tnt_eq_kg: 11.5,
+                dir: [0.0, 0.25, -1.0],
+                directivity: 0.75,
+                source_kind: BLAST_SOURCE_CANNON_MUZZLE,
+                max_radius_m: 180.0,
+                emitted_tick: 2400,
+            }),
+            "00021b405e2000000000004050000000000000c072c4000000000041380000000000003e800000bf8000003f400000014334000000000960",
         ),
     ];
 

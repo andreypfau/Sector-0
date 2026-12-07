@@ -581,7 +581,7 @@ public final class Sector0Messages {
 		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy,
 		RagdollNpcBatch, RagdollNpcDespawn, VehicleHitDecal, VehicleCue,
 		IndirectSolution, TacticalMapSnapshot, ProjectileUpdateBatch, BackblastEvent,
-		SpotFeedback, MapTileChunk {
+		SpotFeedback, MapTileChunk, BlastWaveEvent {
 	}
 
 	public record VehicleSpawn(
@@ -706,7 +706,8 @@ public final class Sector0Messages {
 		float steerAngleRad,
 		float podReloadProgress,
 		int activeChargeIndex,
-		int remainingSalvoRounds
+		int remainingSalvoRounds,
+		long rocketTubeMask
 	) implements ServerMessage {
 		public VehicleState(
 			int vehicleId,
@@ -759,7 +760,7 @@ public final class Sector0Messages {
 				smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
 				loadedAmmoSlot, perSlotAmmo, mgMagAmmo, mgReserveAmmo,
 				mgReloadProgress, eraDepletedMask, repairProgress, lrfZeroM, 0L,
-				0, 0.0f, 0.0f, 0.0f, 0, 0
+				0, 0.0f, 0.0f, 0.0f, 0, 0, 0L
 			);
 		}
 
@@ -815,7 +816,70 @@ public final class Sector0Messages {
 				smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
 				loadedAmmoSlot, perSlotAmmo, mgMagAmmo, mgReserveAmmo,
 				mgReloadProgress, eraDepletedMask, repairProgress, lrfZeroM, destroyedDecoMask,
-				0, 0.0f, 0.0f, 0.0f, 0, 0
+				0, 0.0f, 0.0f, 0.0f, 0, 0, 0L
+			);
+		}
+
+		public VehicleState(
+			int vehicleId,
+			int tick,
+			double[] pos,
+			float[] vel,
+			float yawRad,
+			float pitchRad,
+			float rollRad,
+			float turretYawRad,
+			float turretPitchRad,
+			float rcwsYawRad,
+			float rcwsPitchRad,
+			byte gear,
+			float engineRpm,
+			float[] leftWheelOffsets,
+			float[] rightWheelOffsets,
+			float leftTrackDistance,
+			float rightTrackDistance,
+			float leftSlip,
+			float rightSlip,
+			float[] barrelHeat,
+			Optional<Float> lrfDistanceM,
+			float reloadProgress,
+			Optional<Float> crewSwapTimerS,
+			int flags,
+			int selectedAmmoSlot,
+			int bustleAmmoCount,
+			int hullAmmoCount,
+			int smokeCharges,
+			int fpeCharges,
+			int crewAliveMask,
+			List<ModuleStatusEntry> moduleHealth,
+			int loadedAmmoSlot,
+			int[] perSlotAmmo,
+			int[] mgMagAmmo,
+			int[] mgReserveAmmo,
+			float[] mgReloadProgress,
+			int eraDepletedMask,
+			float repairProgress,
+			Optional<Float> lrfZeroM,
+			long destroyedDecoMask,
+			int extFlags,
+			float deployProgress,
+			float steerAngleRad,
+			float podReloadProgress,
+			int activeChargeIndex,
+			int remainingSalvoRounds
+		) {
+			this(
+				vehicleId, tick, pos, vel, yawRad, pitchRad, rollRad,
+				turretYawRad, turretPitchRad, rcwsYawRad, rcwsPitchRad,
+				gear, engineRpm, leftWheelOffsets, rightWheelOffsets,
+				leftTrackDistance, rightTrackDistance, leftSlip, rightSlip,
+				barrelHeat, lrfDistanceM, reloadProgress, crewSwapTimerS,
+				flags, selectedAmmoSlot, bustleAmmoCount, hullAmmoCount,
+				smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
+				loadedAmmoSlot, perSlotAmmo, mgMagAmmo, mgReserveAmmo,
+				mgReloadProgress, eraDepletedMask, repairProgress, lrfZeroM, destroyedDecoMask,
+				extFlags, deployProgress, steerAngleRad, podReloadProgress, activeChargeIndex, remainingSalvoRounds,
+				0L
 			);
 		}
 
@@ -883,7 +947,8 @@ public final class Sector0Messages {
 				&& Float.compare(steerAngleRad, other.steerAngleRad) == 0
 				&& Float.compare(podReloadProgress, other.podReloadProgress) == 0
 				&& activeChargeIndex == other.activeChargeIndex
-				&& remainingSalvoRounds == other.remainingSalvoRounds;
+				&& remainingSalvoRounds == other.remainingSalvoRounds
+				&& rocketTubeMask == other.rocketTubeMask;
 		}
 
 		@Override
@@ -898,7 +963,8 @@ public final class Sector0Messages {
 				loadedAmmoSlot, Arrays.hashCode(perSlotAmmo), Arrays.hashCode(mgMagAmmo),
 				Arrays.hashCode(mgReserveAmmo), Arrays.hashCode(mgReloadProgress),
 				eraDepletedMask, repairProgress, lrfZeroM, destroyedDecoMask,
-				extFlags, deployProgress, steerAngleRad, podReloadProgress, activeChargeIndex, remainingSalvoRounds
+				extFlags, deployProgress, steerAngleRad, podReloadProgress, activeChargeIndex, remainingSalvoRounds,
+				rocketTubeMask
 			);
 		}
 
@@ -1731,6 +1797,52 @@ public final class Sector0Messages {
 		public String toString() {
 			return "MapTileChunk[tileX=" + tileX + ", tileZ=" + tileZ
 				+ ", revision=" + revision + ", payloadBytes=" + zlibPayload.length + "]";
+		}
+	}
+
+	public record BlastWaveEvent(
+		double[] origin,
+		float tntEqKg,
+		float[] dir,
+		float directivity,
+		int sourceKind,
+		float maxRadiusM,
+		int emittedTick
+	) implements ServerMessage {
+		public static final int SOURCE_EXPLOSION = 0;
+		public static final int SOURCE_CANNON_MUZZLE = 1;
+		public static final int SOURCE_BACKBLAST = 2;
+
+		public BlastWaveEvent {
+			origin = copyVec3(origin, "origin");
+			dir = copyVec3(dir, "dir");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof BlastWaveEvent other
+				&& Arrays.equals(origin, other.origin)
+				&& Float.compare(tntEqKg, other.tntEqKg) == 0
+				&& Arrays.equals(dir, other.dir)
+				&& Float.compare(directivity, other.directivity) == 0
+				&& sourceKind == other.sourceKind
+				&& Float.compare(maxRadiusM, other.maxRadiusM) == 0
+				&& emittedTick == other.emittedTick;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				Arrays.hashCode(origin), tntEqKg, Arrays.hashCode(dir),
+				directivity, sourceKind, maxRadiusM, emittedTick
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "BlastWaveEvent[origin=" + Arrays.toString(origin)
+				+ ", tntEqKg=" + tntEqKg + ", sourceKind=" + sourceKind
+				+ ", maxRadiusM=" + maxRadiusM + ", emittedTick=" + emittedTick + "]";
 		}
 	}
 }

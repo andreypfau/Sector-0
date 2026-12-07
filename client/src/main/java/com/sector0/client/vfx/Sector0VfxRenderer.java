@@ -1151,10 +1151,13 @@ public final class Sector0VfxRenderer {
 		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
 		Vector3f up = right.cross(dir, new Vector3f()).normalize();
 
+		boolean directionalJet = f.sideFinRadiusM() <= 1e-4f;
 		float len = f.lengthM() * scale;
 		float rad = f.radiusM() * scale;
-		int coreColor = withAlpha(0xFFF9CE, intensity * 0.96f);
-		int midColor = withAlpha(0xFF7A16, intensity * 0.84f);
+		float midFrac = directionalJet ? 0.34f : 0.45f;
+		float baseScale = directionalJet ? 0.28f : 0.40f;
+		int coreColor = withAlpha(directionalJet ? 0xFFFCE2 : 0xFFF9CE, intensity * 0.96f);
+		int midColor = withAlpha(directionalJet ? 0xFF8C1C : 0xFF7A16, intensity * 0.86f);
 		int tipColor = withAlpha(0xC82008, 0.0f);
 
 		// 4 crossed double-sided longitudinal flame fins rotated by per-shot rollRad for snappy variety.
@@ -1166,9 +1169,9 @@ public final class Sector0VfxRenderer {
 			float ay = (right.y * c + up.y * s) * rad;
 			float az = (right.z * c + up.z * s) * rad;
 
-			float mx = ox + dir.x * (len * 0.45f);
-			float my = oy + dir.y * (len * 0.45f);
-			float mz = oz + dir.z * (len * 0.45f);
+			float mx = ox + dir.x * (len * midFrac);
+			float my = oy + dir.y * (len * midFrac);
+			float mz = oz + dir.z * (len * midFrac);
 			float tx = ox + dir.x * len;
 			float ty = oy + dir.y * len;
 			float tz = oz + dir.z * len;
@@ -1176,8 +1179,8 @@ public final class Sector0VfxRenderer {
 			// Base-to-mid bright white-yellow -> fiery orange fin.
 			emitDoubleSidedQuad(
 				mat, vc,
-				ox - ax * 0.40f, oy - ay * 0.40f, oz - az * 0.40f, coreColor,
-				ox + ax * 0.40f, oy + ay * 0.40f, oz + az * 0.40f, coreColor,
+				ox - ax * baseScale, oy - ay * baseScale, oz - az * baseScale, coreColor,
+				ox + ax * baseScale, oy + ay * baseScale, oz + az * baseScale, coreColor,
 				mx + ax, my + ay, mz + az, midColor,
 				mx - ax, my - ay, mz - az, midColor
 			);
@@ -1191,14 +1194,14 @@ public final class Sector0VfxRenderer {
 			);
 		}
 
-		// Inner white-hot forward fireball cone.
-		float coreLen = len * 0.56f;
-		float coreRad = rad * 0.44f;
+		// Inner white-hot throat & exhaust core cone.
+		float coreLen = len * (directionalJet ? 0.62f : 0.56f);
+		float coreRad = rad * (directionalJet ? 0.52f : 0.44f);
 		float cx = ox + dir.x * coreLen;
 		float cy = oy + dir.y * coreLen;
 		float cz = oz + dir.z * coreLen;
 		int hotCenter = withAlpha(0xFFFFFF, intensity);
-		int hotRim = withAlpha(0xFFD252, intensity * 0.35f);
+		int hotRim = withAlpha(0xFFD252, intensity * 0.38f);
 		for (int i = 0; i < CASING_SIDES; i++) {
 			int next = (i + 1) & (CASING_SIDES - 1);
 			float r0x = (right.x * OCT_COS[i] + up.x * OCT_SIN[i]) * coreRad;
@@ -1214,6 +1217,11 @@ public final class Sector0VfxRenderer {
 				cx + r1x * 0.12f, cy + r1y * 0.12f, cz + r1z * 0.12f, hotRim,
 				cx + r0x * 0.12f, cy + r0y * 0.12f, cz + r0z * 0.12f, hotRim
 			);
+		}
+
+		// Rocket exhaust / tube ignition uses directional jet only (sideFinRadiusM == 0): never emit sideways petals or starburst.
+		if (directionalJet) {
+			return;
 		}
 
 		// 120mm cannon side shockwave pressure petals vs snappy MG perpendicular starburst cross ("small explosion").

@@ -20,10 +20,11 @@ pub const UNIT_KIND_MLRS: u8 = 2;
 pub const UNIT_KIND_INFANTRY: u8 = 3;
 
 pub const SPOT_COOLDOWN_S: f32 = 5.0;
+pub const SPOT_MISS_COOLDOWN_S: f32 = 0.4;
 pub const SPOT_DURATION_S: f32 = 10.0;
 pub const LASER_SPOT_DURATION_S: f32 = 8.0;
 pub const SPOT_MAX_RANGE_M: f64 = 900.0;
-pub const SPOT_HALF_CONE_RAD: f64 = 1.5_f64.to_radians();
+pub const SPOT_HALF_CONE_RAD: f64 = 3.0_f64.to_radians();
 pub const MAP_SNAPSHOT_INTERVAL_S: f32 = 0.25;
 
 // Prevents accumulated 20 Hz f32 step drift from keeping an expired TTL alive by a few microseconds.
@@ -197,7 +198,8 @@ impl TacticalIntelState {
             .map(|(_, pos)| pos)
     }
 
-    /// Resolves a manual `SpotTargetRequest` (`0x0A`) with mandatory 5 s anti-spam cooldown, 1.5° cone, and smoke/voxel LOS checks.
+    /// Resolves a manual `SpotTargetRequest` (`0x0A`) with a 3.0° cone, smoke/voxel LOS checks,
+    /// full 5.0 s cooldown on confirmed hits, and a brief 0.4 s anti-spam guard on misses.
     pub fn process_spot_request<F>(
         &mut self,
         spotter_key: u64,
@@ -222,17 +224,19 @@ impl TacticalIntelState {
             };
         }
 
-        // Always arm the anti-spam cooldown even on air, smoke, or wall misses.
-        self.player_cooldowns.insert(spotter_key, SPOT_COOLDOWN_S);
-        let miss = SpotFeedbackMsg {
-            hit: false,
-            cooldown_s: SPOT_COOLDOWN_S,
-            target_id: None,
-            target_pos: None,
+        // Only arm the full 5.0 s cooldown on a confirmed spot; misses use a tiny 0.4 s anti-spam guard.
+        let miss = |cooldowns: &mut HashMap<u64, f32>| {
+            cooldowns.insert(spotter_key, SPOT_MISS_COOLDOWN_S);
+            SpotFeedbackMsg {
+                hit: false,
+                cooldown_s: SPOT_MISS_COOLDOWN_S,
+                target_id: None,
+                target_pos: None,
+            }
         };
 
         if spotter_team == TEAM_NEUTRAL {
-            return miss;
+            return miss(&mut self.player_cooldowns);
         }
         let eye_pos = DVec3::from_array(req.eye_pos);
         let raw_dir = DVec3::new(
@@ -241,11 +245,11 @@ impl TacticalIntelState {
             f64::from(req.look_dir[2]),
         );
         if !eye_pos.is_finite() || !raw_dir.is_finite() {
-            return miss;
+            return miss(&mut self.player_cooldowns);
         }
         let dir_len_sq = raw_dir.length_squared();
         if !dir_len_sq.is_finite() || dir_len_sq <= 1e-12 {
-            return miss;
+            return miss(&mut self.player_cooldowns);
         }
         let look_dir = raw_dir / dir_len_sq.sqrt();
 
@@ -271,9 +275,10 @@ impl TacticalIntelState {
         let Some((_, best)) = in_cone.into_iter().find(|(_, c)| {
             !smoke_blocks_segment(eye_pos, c.pos, smoke_clouds) && !voxel_occluded(eye_pos, c.pos)
         }) else {
-            return miss;
+            return miss(&mut self.player_cooldowns);
         };
 
+        self.player_cooldowns.insert(spotter_key, SPOT_COOLDOWN_S);
         if let Some(existing) = self
             .active_spots
             .iter_mut()
@@ -455,13 +460,14 @@ mod tests {
     }
 
     #[test]
-    fn spot_miss_triggers_full_5s_cooldown_and_rejects_spam() {
+    fn spot_miss_uses_short_guard_while_hit_arms_full_5s_cooldown_and_3deg_cone() {
         let mut intel = TacticalIntelState::default();
         let enemy = enemy_tank(200, DVec3::new(40.0, 0.0, -100.0));
         let out_of_range = enemy_tank(201, DVec3::new(0.0, 1.6, -950.0));
         let candidates = [enemy, out_of_range];
 
         // Aiming straight -Z misses enemy offset 40 m right and ignores target beyond 900 m range.
+        // Miss must ONLY apply the tiny 0.4 s anti-spam guard, NOT the full 5.0 s cooldown.
         let miss_req = SpotTargetRequestMsg {
             eye_pos: [0.0, 1.6, 0.0],
             look_dir: [0.0, 0.0, -1.0],
@@ -471,16 +477,14 @@ mod tests {
             intel
                 .process_spot_request(42, TEAM_FRIENDLY, &miss_req, &candidates, &[], |_, _| false);
         assert!(!fb.hit);
-        assert!((fb.cooldown_s - SPOT_COOLDOWN_S).abs() < 1e-4);
+        assert!((fb.cooldown_s - SPOT_MISS_COOLDOWN_S).abs() < 1e-4);
         assert_eq!(fb.target_id, None);
         assert_eq!(fb.target_pos, None);
 
-        // Advance 2.0 s (40 fixed ticks).
-        for _ in 0..40 {
+        // Advance 0.2 s (4 ticks): still inside 0.4 s anti-spam guard.
+        for _ in 0..4 {
             intel.tick(0.05);
         }
-
-        // Spamming directly at the enemy during cooldown must fail WITHOUT resetting cooldown.
         let on_target_dir = (enemy.pos - DVec3::new(0.0, 1.6, 0.0)).normalize();
         let hit_req = SpotTargetRequestMsg {
             eye_pos: [0.0, 1.6, 0.0],
@@ -495,19 +499,20 @@ mod tests {
             intel.process_spot_request(42, TEAM_FRIENDLY, &hit_req, &candidates, &[], |_, _| false);
         assert!(!spam_fb.hit);
         assert!(
-            (spam_fb.cooldown_s - 3.0).abs() < 0.02,
-            "expected ~3.0 s remaining, got {}",
+            (spam_fb.cooldown_s - 0.2).abs() < 0.02,
+            "expected ~0.2 s remaining on miss guard, got {}",
             spam_fb.cooldown_s
         );
         assert_eq!(spam_fb.target_id, None);
         assert!(intel.active_spots().is_empty());
 
-        // Advance remaining 3.0 s (60 fixed ticks) -> cooldown expires cleanly.
-        for _ in 0..60 {
+        // Advance remaining 0.25 s (5 ticks) -> short miss guard expires cleanly!
+        for _ in 0..5 {
             intel.tick(0.05);
         }
         assert_eq!(intel.player_cooldown_s(42), 0.0);
 
+        // Valid hit MUST arm the full 5.0 s cooldown.
         let ok_fb =
             intel.process_spot_request(42, TEAM_FRIENDLY, &hit_req, &candidates, &[], |_, _| false);
         assert!(ok_fb.hit);
@@ -515,7 +520,35 @@ mod tests {
         assert_eq!(ok_fb.target_id, Some(200));
         assert_eq!(ok_fb.target_pos, Some(enemy.pos.to_array()));
 
-        // Invalid/zero look direction on a fresh spotter still consumes full cooldown.
+        // Advance 2.0 s -> still inside 5.0 s post-hit cooldown (~3.0 s remaining).
+        for _ in 0..40 {
+            intel.tick(0.05);
+        }
+        let post_hit_spam =
+            intel.process_spot_request(42, TEAM_FRIENDLY, &hit_req, &candidates, &[], |_, _| false);
+        assert!(!post_hit_spam.hit);
+        assert!(
+            (post_hit_spam.cooldown_s - 3.0).abs() < 0.02,
+            "expected ~3.0 s remaining after hit, got {}",
+            post_hit_spam.cooldown_s
+        );
+
+        // 3.0° widened cone catches an enemy 2.4° off-axis at 300 m (outside old 1.5° cone!).
+        let angled_enemy = enemy_tank(202, DVec3::new(12.5, 1.6, -300.0));
+        let wide_fb = intel.process_spot_request(
+            55,
+            TEAM_FRIENDLY,
+            &miss_req,
+            &[angled_enemy],
+            &[],
+            |_, _| false,
+        );
+        assert!(
+            wide_fb.hit && wide_fb.target_id == Some(202),
+            "3.0 deg cone must catch target 2.4 deg off-axis at 300 m"
+        );
+
+        // Invalid/zero look direction on a fresh spotter uses the short miss anti-spam guard.
         let bad_req = SpotTargetRequestMsg {
             eye_pos: [0.0, 1.6, 0.0],
             look_dir: [0.0, 0.0, 0.0],
@@ -524,7 +557,7 @@ mod tests {
         let bad_fb =
             intel.process_spot_request(99, TEAM_FRIENDLY, &bad_req, &candidates, &[], |_, _| false);
         assert!(!bad_fb.hit);
-        assert!((bad_fb.cooldown_s - SPOT_COOLDOWN_S).abs() < 1e-4);
+        assert!((bad_fb.cooldown_s - SPOT_MISS_COOLDOWN_S).abs() < 1e-4);
         assert!(encode_server(&ServerMessage::SpotFeedback(bad_fb)).is_ok());
     }
 
@@ -610,7 +643,7 @@ mod tests {
             flags: 0,
         };
 
-        // 1. Smoke cloud between spotter and enemy blocks spotting AND consumes 5 s cooldown.
+        // 1. Smoke cloud between spotter and enemy blocks spotting with short 0.4 s miss guard.
         let blocking_smoke = [SmokeSphere {
             center: DVec3::new(0.0, 1.6, -80.0),
             radius_m: 10.0,
@@ -624,14 +657,14 @@ mod tests {
             |_, _| false,
         );
         assert!(!fb_smoke.hit);
-        assert!((fb_smoke.cooldown_s - SPOT_COOLDOWN_S).abs() < 1e-4);
+        assert!((fb_smoke.cooldown_s - SPOT_MISS_COOLDOWN_S).abs() < 1e-4);
         assert!(intel.active_spots().is_empty());
 
-        for _ in 0..100 {
+        for _ in 0..10 {
             intel.tick(0.05);
         }
 
-        // 2. Voxel wall between spotter and enemy blocks spotting AND consumes 5 s cooldown.
+        // 2. Voxel wall between spotter and enemy blocks spotting with short 0.4 s miss guard.
         let smoke_behind_enemy = [SmokeSphere {
             center: DVec3::new(0.0, 1.6, -200.0),
             radius_m: 10.0,
@@ -645,10 +678,10 @@ mod tests {
             |_, _| true,
         );
         assert!(!fb_wall.hit);
-        assert!((fb_wall.cooldown_s - SPOT_COOLDOWN_S).abs() < 1e-4);
+        assert!((fb_wall.cooldown_s - SPOT_MISS_COOLDOWN_S).abs() < 1e-4);
         assert!(intel.active_spots().is_empty());
 
-        for _ in 0..100 {
+        for _ in 0..10 {
             intel.tick(0.05);
         }
 
