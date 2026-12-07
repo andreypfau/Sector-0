@@ -25,7 +25,7 @@ pub const ORDER_CANCEL: u8 = 1;
 pub const ORDER_RELOAD_POD: u8 = 2;
 
 pub const MRSI_COOLDOWN_S: f32 = 9.0;
-pub const MAX_AIM_BLOOM: f32 = 3.5;
+pub const MAX_AIM_BLOOM: f32 = 4.5;
 pub const HIMARS_PIN_INITIAL_BLOOM: f32 = 2.8;
 
 const GOLDEN_ANGLE_RAD: f64 = 2.399_963_229_728_653;
@@ -392,7 +392,7 @@ pub fn apply_indirect_dispersion(
         return dir;
     }
     let safe_mult = if mult.is_finite() && mult > 0.0 {
-        mult.clamp(0.1, 6.0)
+        mult.clamp(0.1, 10.0)
     } else {
         1.0
     };

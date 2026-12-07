@@ -4887,20 +4887,18 @@ fn moving_cancels_field_repair_and_armor_hits_broadcast_bone_local_hit_decals_an
     );
     server.ticks_all(2);
 
-    // 1) Damage engine below 65%, start field repair, then press throttle -> repair cancels immediately without healing!
+    // 1) Damage engine below 65%, start field repair, verify WASD locks movement without cancelling
+    //    repair, then press R again (repair_requested = false) to cancel repair and restore driving!
     server.send_command(driver, "s0 hit engine 140");
     server.ticks_all(1);
-    let engine_hp_before = {
+    let (engine_hp_before, pos_before_wasd) = {
         let world = server.dim_world();
-        world
+        let v = world
             .query::<&Vehicle>()
             .iter(world)
             .find(|v| v.id == player_vid)
-            .unwrap()
-            .damage
-            .find_module("engine")
-            .unwrap()
-            .hp
+            .unwrap();
+        (v.damage.find_module("engine").unwrap().hp, v.chassis.pos)
     };
     let aim = [0.0_f32, GROUND_SURFACE_Y as f32 + 2.0, -200.0];
     server.send_sector0(
@@ -4939,14 +4937,14 @@ fn moving_cancels_field_repair_and_armor_hits_broadcast_bone_local_hit_decals_an
             ))
     );
 
-    // Move forward -> cancels repair!
+    // Holding WASD during active repair must NOT move the vehicle and must NOT cancel repair!
     server.send_sector0(
         driver,
         &ClientMessage::VehicleInput(VehicleInputMsg {
             vehicle_id: player_vid,
             seq: 2,
             throttle: 1.0,
-            steer: 0.0,
+            steer: 0.5,
             brake: false,
             aim_world: aim,
             fire_primary: false,
@@ -4964,7 +4962,62 @@ fn moving_cancels_field_repair_and_armor_hits_broadcast_bone_local_hit_decals_an
             commander_aim_world: [0.0; 3],
         }),
     );
-    let cancelled_pkts = server.ticks_all(3);
+    let wasd_pkts = server.ticks_all(10);
+    let wasd_state = decode_sector0_packets(&wasd_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_ne!(
+        wasd_state.flags & sector0_protocol::messages::FLAG_REPAIRING,
+        0,
+        "WASD input during active repair must NOT cancel field repair"
+    );
+    let pos_during_repair = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .chassis
+            .pos
+    };
+    let drift_during_repair = (pos_during_repair - pos_before_wasd).length();
+    assert!(
+        drift_during_repair < 0.05,
+        "vehicle must stay physically locked during active repair despite WASD, moved {drift_during_repair:.3} m"
+    );
+
+    // Pressing R again (repair_requested = false) immediately cancels repair without leaking HP and restores driving!
+    server.send_sector0(
+        driver,
+        &ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq: 3,
+            throttle: 1.0,
+            steer: 0.0,
+            brake: false,
+            aim_world: aim,
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        }),
+    );
+    let cancelled_pkts = server.ticks_all(15);
     let cancelled_state = decode_sector0_packets(&cancelled_pkts)
         .into_iter()
         .filter_map(|m| match m {
@@ -4976,23 +5029,25 @@ fn moving_cancels_field_repair_and_armor_hits_broadcast_bone_local_hit_decals_an
     assert_eq!(
         cancelled_state.flags & sector0_protocol::messages::FLAG_REPAIRING,
         0,
-        "throttle input must immediately cancel field repair"
+        "untoggling repair (repair_requested = false) must immediately cancel field repair"
     );
-    let engine_hp_after = {
+    let (engine_hp_after, pos_after_cancel) = {
         let world = server.dim_world();
-        world
+        let v = world
             .query::<&Vehicle>()
             .iter(world)
             .find(|v| v.id == player_vid)
-            .unwrap()
-            .damage
-            .find_module("engine")
-            .unwrap()
-            .hp
+            .unwrap();
+        (v.damage.find_module("engine").unwrap().hp, v.chassis.pos)
     };
     assert_eq!(
         engine_hp_after, engine_hp_before,
         "cancelled repair must NOT leak partial HP"
+    );
+    let driven_dist = (pos_after_cancel - pos_before_wasd).length();
+    assert!(
+        driven_dist > 0.25,
+        "cancelling field repair must restore driving mobility, only moved {driven_dist:.3} m"
     );
 
     // 2) Fire HEAT into Target Abrams side ERA skirt -> broadcasts VehicleHitDecal, EraDetonate cue, and shooter CrewVoice!

@@ -161,7 +161,9 @@ public abstract class CameraMixin {
 			.orElse(1.0f);
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat == null) {
-			ArtilleryStrategicCamera.shared().deactivate();
+			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
+			stratCam.deactivate();
+			stratCam.clearSavedPlan();
 			sector0$hasSmoothPivot = false;
 			sector0$lastVehicleId = Integer.MIN_VALUE;
 			sector0$lastSeatId = "";
@@ -186,7 +188,9 @@ public abstract class CameraMixin {
 		}
 		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
 		if (vehicle == null || vehicle.isKnockedOut()) {
-			ArtilleryStrategicCamera.shared().deactivate();
+			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
+			stratCam.deactivate();
+			stratCam.clearSavedPlan();
 			sector0$hasSmoothPivot = false;
 			sector0$wasInBoresightOptic = false;
 			sector0$wasInFirstPersonCab = false;

@@ -122,6 +122,7 @@ const INDIRECT_AIM_LIVE_WINDOW_S: f32 = 1.5;
 const INDIRECT_BLOOM_PUSH_INTERVAL_S: f32 = 0.10;
 const INDIRECT_BLOOM_PUSH_DELTA: f32 = 0.04;
 const TURRET_SLEW_BLOOM_EPS_RAD: f32 = 0.002;
+const AIM_ERR_BLOOM_PER_DEG: f32 = 0.035;
 const CAB_HAZARD_VOICE_COOLDOWN_S: f32 = 2.0;
 const PASSIVE_POD_RELOAD_IDLE_S: f32 = 5.0;
 const PASSIVE_POD_RELOAD_MAX_SPEED_MPS: f32 = 1.0;
@@ -464,6 +465,7 @@ impl Vehicle {
         if self.indirect_aim_requester == Some(player) || self.seats.is_empty() {
             self.indirect_aim_live_until_s = 0.0;
             self.indirect_aim_requester = None;
+            self.himars_pin_locks.clear();
         }
     }
 
@@ -912,6 +914,9 @@ pub struct StrategicCameraView {
     pub radius: u8,
 }
 
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+struct StrategicViewAnchor(Entity);
+
 pub struct McrsWorldVoxelQuery<'a> {
     pub view: &'a DimensionView<'a>,
     pub blocks: &'a Blocks,
@@ -1195,6 +1200,10 @@ impl Plugin for Sector0VehiclePlugin {
                 override_seated_player_pose
                     .after(PoseSystems::Select)
                     .before(PoseSystems::Publish),
+            );
+            sub_app.add_systems(
+                FixedUpdate,
+                sync_strategic_view_anchors.in_set(TickSet::WorldWrite),
             );
             sub_app.add_systems(
                 FixedUpdate,
@@ -2838,7 +2847,7 @@ fn process_vehicle_client_packets(
                         let new_target = glam::DVec3::from_array(msg.target_a);
                         let move_dist_m = (new_target - prev_target).length() as f32;
                         if move_dist_m.is_finite() && move_dist_m > 3.0 {
-                            let cursor_bloom = ((move_dist_m - 3.0) * 0.012).min(1.5);
+                            let cursor_bloom = ((move_dist_m - 3.0) * 0.015).min(1.8);
                             v.aim_bloom = (v.aim_bloom + cursor_bloom).clamp(1.0, MAX_AIM_BLOOM);
                         }
                     }
@@ -2852,7 +2861,7 @@ fn process_vehicle_client_packets(
                         .damage
                         .bustle_ammo_count
                         .saturating_add(v.damage.hull_ammo_count);
-                    let (plan, sol_msg) = solve_indirect_aim_request(
+                    let (mut plan, _) = solve_indirect_aim_request(
                         spec,
                         shell,
                         msg,
@@ -2875,6 +2884,26 @@ fn process_vehicle_client_packets(
                             )
                         },
                     );
+                    let yaw_err_deg =
+                        wrap_angle_pi(plan.solution.target_hull_yaw_rad - v.turret.yaw_rad)
+                            .abs()
+                            .to_degrees();
+                    let pitch_err_deg = if solution_allows_execution(&plan.solution) {
+                        (plan.solution.target_pitch_rad - v.turret.pitch_rad)
+                            .abs()
+                            .to_degrees()
+                    } else {
+                        0.0
+                    };
+                    let err_floor = if yaw_err_deg.is_finite() && pitch_err_deg.is_finite() {
+                        (1.0 + (yaw_err_deg + pitch_err_deg) * AIM_ERR_BLOOM_PER_DEG)
+                            .clamp(1.0, MAX_AIM_BLOOM)
+                    } else {
+                        1.0
+                    };
+                    v.aim_bloom = v.aim_bloom.max(err_floor).clamp(1.0, MAX_AIM_BLOOM);
+                    let sol_msg = plan.msg_with_bloom(v.aim_bloom);
+                    plan.last_msg = sol_msg.clone();
                     if solution_allows_execution(&plan.solution) {
                         v.active_charge_index = sol_msg.resolved_charge;
                     }
@@ -2926,6 +2955,7 @@ fn process_vehicle_client_packets(
                     ORDER_CANCEL => {
                         v.active_indirect_order = None;
                         v.indirect_aim_live_until_s = 0.0;
+                        v.himars_pin_locks.clear();
                         if v.pod_reload_active {
                             v.pod_reload_active = false;
                             v.pod_reload_progress = 0.0;
@@ -3223,6 +3253,7 @@ fn process_vehicle_client_packets(
                         ) {
                             v.active_indirect_order = Some(order);
                             v.manual_quadrant_target = None;
+                            v.himars_pin_locks.clear();
                         }
                     }
                     _ => {}
@@ -3393,7 +3424,7 @@ fn process_vehicle_client_packets(
                 }
                 let cx = msg.chunk_x.clamp(-1_875_000, 1_875_000);
                 let cz = msg.chunk_z.clamp(-1_875_000, 1_875_000);
-                let radius = msg.radius.clamp(3, 12);
+                let radius = msg.radius.clamp(6, 22);
                 commands.entity(pkt.entity).insert(StrategicCameraView {
                     center: SectionPos::new(cx, 0, cz),
                     radius,
@@ -4715,6 +4746,10 @@ pub fn step_vehicles(
         {
             v.indirect_aim_live_until_s = 0.0;
             v.indirect_aim_requester = None;
+            v.himars_pin_locks.clear();
+        }
+        if v.seats.is_empty() && !v.himars_pin_locks.is_empty() {
+            v.himars_pin_locks.clear();
         }
         if v.seats.len() != prev_seat_count {
             let occ_msg = build_seat_occupancy_msg_from_lookup(&v, |e| net_ids.get(&e).copied());
@@ -4860,7 +4895,7 @@ pub fn step_vehicles(
         }
 
         // Field repair (`R`) state machine: requires stopped vehicle and damaged repairable modules;
-        // cancels cleanly on throttle/steer, untoggle, knockout, or empty seats without leaking HP.
+        // locks movement while active and cancels cleanly on untoggle (`R`), knockout, or empty seats without leaking HP.
         let any_repair_req = driver_snap.as_ref().is_some_and(|s| s.repair_requested)
             || gunner_snap.as_ref().is_some_and(|s| s.repair_requested)
             || v.rcws_control.as_ref().is_some_and(|s| s.repair_requested);
@@ -4868,12 +4903,7 @@ pub fn step_vehicles(
             .as_ref()
             .is_some_and(|s| s.throttle.abs() > 0.1 || s.steer.abs() > 0.1);
         if v.repair_active {
-            if v.damage.knocked_out
-                || v.seats.is_empty()
-                || !any_repair_req
-                || wants_move
-                || horiz_speed > 0.8
-            {
+            if v.damage.knocked_out || v.seats.is_empty() || !any_repair_req || horiz_speed > 0.8 {
                 v.repair_active = false;
                 v.repair_elapsed_s = 0.0;
                 v.repair_duration_s = 0.0;
@@ -5021,7 +5051,9 @@ pub fn step_vehicles(
                 intact_wheel_mask: wheeled_dmg.intact_wheel_mask,
                 steer_pull_rad: wheeled_dmg.steer_pull_rad,
                 deploy_damping_mult: deploy_outcome.pitch_roll_damping_mult,
-                movement_locked: deploy_outcome.movement_locked || v.pod_reload_active,
+                movement_locked: deploy_outcome.movement_locked
+                    || v.pod_reload_active
+                    || v.repair_active,
             };
             step_chassis_with_modifiers(
                 &mut v.chassis,
@@ -5437,18 +5469,29 @@ pub fn step_vehicles(
                 }
             }
         }
-        if hull_moving || turret_slewing {
-            let hull_rise = if hull_moving {
-                (post_horiz_speed * 0.25 + hull_yaw_rate * 1.2) * dt
+        let indirect_err_floor = indirect_slew_target.map(|(ty, tp)| {
+            let yaw_err_deg = wrap_angle_pi(ty - v.turret.yaw_rad).abs().to_degrees();
+            let pitch_err_deg = (tp - v.turret.pitch_rad).abs().to_degrees();
+            if yaw_err_deg.is_finite() && pitch_err_deg.is_finite() {
+                (1.0 + (yaw_err_deg + pitch_err_deg) * AIM_ERR_BLOOM_PER_DEG)
+                    .clamp(1.0, MAX_AIM_BLOOM)
             } else {
-                0.0
-            };
-            let slew_rise = if turret_slewing {
-                turret_slew_delta * 3.5
-            } else {
-                0.0
-            };
-            v.aim_bloom = (v.aim_bloom + hull_rise + slew_rise).clamp(1.0, MAX_AIM_BLOOM);
+                1.0
+            }
+        });
+        if hull_moving {
+            let hull_rise = (post_horiz_speed * 0.25 + hull_yaw_rate * 1.2) * dt;
+            v.aim_bloom = (v.aim_bloom + hull_rise)
+                .max(indirect_err_floor.unwrap_or(1.0))
+                .clamp(1.0, MAX_AIM_BLOOM);
+        } else if let Some(err_floor) = indirect_err_floor {
+            let decay = ((MAX_AIM_BLOOM - 1.0) / settle_s) * dt;
+            v.aim_bloom = (v.aim_bloom - decay)
+                .max(err_floor)
+                .clamp(1.0, MAX_AIM_BLOOM);
+        } else if turret_slewing {
+            let slew_rise = turret_slew_delta * 3.5;
+            v.aim_bloom = (v.aim_bloom + slew_rise).clamp(1.0, MAX_AIM_BLOOM);
         } else {
             let decay = ((MAX_AIM_BLOOM - 1.0) / settle_s) * dt;
             v.aim_bloom = (v.aim_bloom - decay).clamp(1.0, MAX_AIM_BLOOM);
@@ -6696,6 +6739,74 @@ fn override_seated_player_pose(mut seated: SeatedPoseQuery<'_, '_>) {
     }
 }
 
+fn build_strategic_chunk_view(
+    cam: &StrategicCameraView,
+    distance: &PlayerViewDistance,
+    type_config: &DimensionTypeConfig,
+) -> ChunkTrackingView {
+    let min_section_y = type_config.min_y >> SectionPos::BITS;
+    let max_section_y = min_section_y + type_config.section_count as i32 - 1;
+    let eff_radius = cam.radius.clamp(6, 22).min(distance.distance.max(16));
+    ChunkTrackingView::with_y_bounds(
+        cam.center,
+        eff_radius.saturating_add(VIEW_MARGIN),
+        distance.vert_distance + 1,
+        min_section_y,
+        max_section_y,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn sync_strategic_view_anchors(
+    mut commands: Commands,
+    dims: Query<&DimensionTypeConfig>,
+    players: Query<
+        (
+            Entity,
+            &StrategicCameraView,
+            &PlayerViewDistance,
+            &InDimension,
+            Option<&PlayerMedical>,
+        ),
+        With<Player>,
+    >,
+    mut anchors: Query<(Entity, &StrategicViewAnchor, &mut SentChunkView)>,
+) {
+    let mut desired: HashMap<Entity, ChunkTrackingView> = HashMap::new();
+    for (entity, cam, distance, in_dim, med) in &players {
+        if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+            continue;
+        }
+        let Ok(type_config) = dims.get(in_dim.0) else {
+            continue;
+        };
+        desired.insert(
+            entity,
+            build_strategic_chunk_view(cam, distance, type_config),
+        );
+    }
+
+    let mut seen: HashSet<Entity> = HashSet::new();
+    for (anchor_entity, anchor, sent_view) in &mut anchors {
+        if let Some(&view) = desired.get(&anchor.0)
+            && seen.insert(anchor.0)
+        {
+            sent_view.map_unchanged(|s| &mut s.0).set_if_neq(Some(view));
+        } else {
+            commands.entity(anchor_entity).despawn();
+        }
+    }
+
+    for (player_entity, view) in desired {
+        if !seen.contains(&player_entity) {
+            commands.spawn((
+                StrategicViewAnchor(player_entity),
+                SentChunkView(Some(view)),
+            ));
+        }
+    }
+}
+
 fn override_strategic_camera_chunk_view(
     mut commands: Commands,
     mut removed_strategic: RemovedComponents<StrategicCameraView>,
@@ -6739,15 +6850,7 @@ fn override_strategic_camera_chunk_view(
                     overridden_sessions.insert(owner.0);
                     desired.push((owner.0, body_view, transform.translation, changed));
                 } else {
-                    let cam_view = ChunkTrackingView::with_y_bounds(
-                        cam.center,
-                        cam.radius
-                            .min(distance.distance)
-                            .saturating_add(VIEW_MARGIN),
-                        distance.vert_distance + 1,
-                        min_section_y,
-                        max_section_y,
-                    );
+                    let cam_view = build_strategic_chunk_view(&cam, distance, type_config);
                     let cam_pos = DVec3::new(
                         (i64::from(cam.center.x) * 16 + 8) as f64,
                         64.0,
@@ -7202,5 +7305,109 @@ mod tests {
             .expect("restored body view");
         assert_eq!(restored.center, SectionPos::new(0, 4, 0));
         assert_eq!(restored.distance, 10 + VIEW_MARGIN);
+    }
+
+    #[test]
+    fn strategic_view_anchor_survives_report_player_views_overwrite() {
+        let mut app = App::new();
+        app.add_message::<PlayerView>();
+        app.add_message::<ViewerPosition>();
+        app.add_systems(
+            FixedUpdate,
+            (
+                sync_strategic_view_anchors,
+                override_strategic_camera_chunk_view,
+            )
+                .chain(),
+        );
+
+        let dim = app
+            .world_mut()
+            .spawn(DimensionTypeConfig {
+                min_y: -64,
+                height: 384,
+                section_count: 24,
+            })
+            .id();
+        let session = PlayerSession(7);
+        let cam_center = SectionPos::new(150, 0, -210);
+        let p_artillery = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(session),
+                InDimension(dim),
+                Transform::from_translation(DVec3::new(0.0, 64.0, 0.0)),
+                PlayerViewDistance {
+                    distance: 24,
+                    vert_distance: 8,
+                },
+                SentChunkView(None),
+                StrategicCameraView {
+                    center: cam_center,
+                    radius: 20,
+                },
+            ))
+            .id();
+
+        app.world_mut().run_schedule(FixedUpdate);
+
+        // Anchor exists with cam_view (radius 20 + VIEW_MARGIN) and NO Owner/Transform/PlayerViewDistance.
+        let mut anchor_q = app
+            .world_mut()
+            .query::<(Entity, &StrategicViewAnchor, &SentChunkView)>();
+        let anchors: Vec<(Entity, Entity, Option<ChunkTrackingView>)> = anchor_q
+            .iter(app.world())
+            .map(|(e, a, s)| (e, a.0, s.0))
+            .collect();
+        assert_eq!(anchors.len(), 1);
+        let (anchor_entity, anchor_owner, anchor_view) = anchors[0];
+        assert_eq!(anchor_owner, p_artillery);
+        let expected_cam_view = anchor_view.expect("anchor SentChunkView populated");
+        assert_eq!(expected_cam_view.center, cam_center);
+        assert_eq!(expected_cam_view.distance, 20 + VIEW_MARGIN);
+        assert!(app.world().get::<Owner>(anchor_entity).is_none());
+        assert!(app.world().get::<Transform>(anchor_entity).is_none());
+        assert!(
+            app.world()
+                .get::<PlayerViewDistance>(anchor_entity)
+                .is_none()
+        );
+
+        // Simulate MCRS report_player_views overwriting the player's SentChunkView back to body_view
+        // on Changed<Transform> right before advance_production queries Query<&SentChunkView>.
+        let body_view =
+            ChunkTrackingView::with_y_bounds(SectionPos::new(0, 4, 0), 24 + VIEW_MARGIN, 9, -4, 19);
+        app.world_mut()
+            .get_mut::<SentChunkView>(p_artillery)
+            .expect("player SentChunkView")
+            .0 = Some(body_view);
+
+        let all_views: Vec<ChunkTrackingView> = app
+            .world_mut()
+            .query::<&SentChunkView>()
+            .iter(app.world())
+            .filter_map(|s| s.0)
+            .collect();
+        assert!(
+            all_views.contains(&expected_cam_view),
+            "anchor must keep strategic cam_view alive in Query<&SentChunkView> even when player SentChunkView is overwritten to body_view"
+        );
+
+        // Removing StrategicCameraView despawns the anchor cleanly.
+        app.world_mut()
+            .entity_mut(p_artillery)
+            .remove::<StrategicCameraView>();
+        app.world_mut().run_schedule(FixedUpdate);
+
+        let remaining_anchors = app
+            .world_mut()
+            .query::<&StrategicViewAnchor>()
+            .iter(app.world())
+            .count();
+        assert_eq!(
+            remaining_anchors, 0,
+            "StrategicViewAnchor must despawn cleanly when StrategicCameraView is removed"
+        );
     }
 }

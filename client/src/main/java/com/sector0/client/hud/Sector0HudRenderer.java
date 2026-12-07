@@ -2017,7 +2017,7 @@ public final class Sector0HudRenderer {
 			cx2 = drawChipIfFits(gfx, font, cx2, row2Y, rightEdge, lrfChip, lrfCol);
 
 			String repChip = repairing
-				? "R РЕМ " + Math.round(Math.clamp(curr.repairProgress(), 0.0f, 1.0f) * 100.0f) + "%"
+				? "R ОТМ " + Math.round(Math.clamp(curr.repairProgress(), 0.0f, 1.0f) * 100.0f) + "%"
 				: (hasDamagedRepairableModule(curr) ? "R РЕМ!" : "R РЕМ");
 			int repCol = repairing ? COLOR_WARN : (hasDamagedRepairableModule(curr) ? COLOR_ORANGE : TEXT_DIM);
 			drawChipIfFits(gfx, font, cx2, row2Y, rightEdge, repChip, repCol);

@@ -153,7 +153,11 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
 		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
 		WORLD_STATE.addClearListener(SATELLITE_TILE_CACHE::clear);
-		WORLD_STATE.addClearListener(ArtilleryStrategicCamera.shared()::deactivate);
+		WORLD_STATE.addClearListener(() -> {
+			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
+			stratCam.deactivate();
+			stratCam.clearSavedPlan();
+		});
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
 		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
 		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);

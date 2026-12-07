@@ -49,6 +49,52 @@ public final class ArtilleryStrategicCamera {
 	) {
 	}
 
+	/**
+	 * Persisted unfired fire-mission plan keyed by {@code (vehicleId, specId)} across map close/reopen.
+	 */
+	public record SavedTargetPlan(
+		int vehicleId,
+		String specId,
+		int fireMode,
+		int arc,
+		int chargeIndex,
+		int mrsiRounds,
+		int salvoCount,
+		float zoneRadiusM,
+		double[] targetA,
+		double[] targetB,
+		List<double[]> extraTargets,
+		long[] targetPlacedNs
+	) {
+		public SavedTargetPlan {
+			specId = Objects.requireNonNull(specId, "specId");
+			targetA = targetA != null && targetA.length == 3 ? targetA.clone() : null;
+			targetB = targetB != null && targetB.length == 3 ? targetB.clone() : null;
+			extraTargets = copyTargetList(extraTargets);
+			targetPlacedNs = targetPlacedNs != null ? targetPlacedNs.clone() : new long[0];
+		}
+
+		@Override
+		public double[] targetA() {
+			return targetA != null ? targetA.clone() : null;
+		}
+
+		@Override
+		public double[] targetB() {
+			return targetB != null ? targetB.clone() : null;
+		}
+
+		@Override
+		public List<double[]> extraTargets() {
+			return copyTargetList(extraTargets);
+		}
+
+		@Override
+		public long[] targetPlacedNs() {
+			return targetPlacedNs.clone();
+		}
+	}
+
 	public static final float STRATEGIC_FOV_DEG = 55.0f;
 	public static final float STRATEGIC_PITCH_DEG = 58.0f;
 	public static final float TRAJECTORY_MIN_PITCH_DEG = 32.0f;
@@ -61,12 +107,14 @@ public final class ArtilleryStrategicCamera {
 	public static final float HIMARS_PIN_INITIAL_BLOOM = 2.8f;
 	public static final float HIMARS_GPS_CEP_MIN_M = 1.6f;
 	public static final float HIMARS_PIN_BLOOM_CEP_SCALE_M = 9.0f;
+	public static final float MAX_AIM_BLOOM = 4.5f;
 
 	private static final double UNLOADED_CAM_MIN_ALTITUDE_M = 42.0;
 	private static final double ALTITUDE_ZOOM_STEP = 1.15;
 	private static final float ALTITUDE_SMOOTH_HZ = 14.0f;
 	private static final float BLOOM_DECAY_HZ = 1.65f;
-	private static final float MAX_CURSOR_BLOOM_EXTRA = 1.65f;
+	private static final float MAX_CURSOR_BLOOM_EXTRA = 2.0f;
+	private static final float AIM_ERR_BLOOM_PER_DEG = 0.035f;
 
 	private static final ArtilleryStrategicCamera SHARED = new ArtilleryStrategicCamera();
 
@@ -105,6 +153,7 @@ public final class ArtilleryStrategicCamera {
 	private int mrsiRounds = 3;
 	private int salvoCount = 6;
 	private float zoneRadiusM = ArtilleryMapScreen.DEFAULT_ZONE_RADIUS_M;
+	private SavedTargetPlan savedPlan;
 
 	private float cursorBloomExtra;
 	private double lastCursorX = Double.NaN;
@@ -249,10 +298,10 @@ public final class ArtilleryStrategicCamera {
 	private static int resolveStrategicStreamRadius() {
 		try {
 			Minecraft mc = Minecraft.getInstance();
-			int rd = (mc != null && mc.options != null) ? mc.options.renderDistance().get() : 8;
-			return Math.clamp(rd, 4, 8);
+			int rd = (mc != null && mc.options != null) ? mc.options.renderDistance().get() : 16;
+			return Math.clamp(rd, 12, 22);
 		} catch (Throwable ignored) {
-			return 8;
+			return 16;
 		}
 	}
 
@@ -848,18 +897,43 @@ public final class ArtilleryStrategicCamera {
 		this.zoneRadiusM = zoneRadiusM;
 		this.targetA = targetA != null ? targetA.clone() : null;
 		this.targetB = targetB != null ? targetB.clone() : null;
-		if (extraTargets == null || extraTargets.isEmpty()) {
-			this.extraTargets = List.of();
-		} else {
-			List<double[]> copied = new ArrayList<>(extraTargets.size());
-			for (double[] pt : extraTargets) {
-				if (pt != null && pt.length == 3) {
-					copied.add(pt.clone());
-				}
-			}
-			this.extraTargets = List.copyOf(copied);
-		}
+		this.extraTargets = copyTargetList(extraTargets);
 		this.targetPlacedNs = targetPlacedNs != null ? targetPlacedNs.clone() : new long[0];
+	}
+
+	public void saveTargetPlan(
+		int vehicleId,
+		String specId,
+		int fireMode,
+		int arc,
+		int chargeIndex,
+		int mrsiRounds,
+		int salvoCount,
+		float zoneRadiusM,
+		double[] targetA,
+		double[] targetB,
+		List<double[]> extraTargets,
+		long[] targetPlacedNs
+	) {
+		if (vehicleId == Integer.MIN_VALUE || specId == null || specId.isEmpty()) {
+			return;
+		}
+		this.savedPlan = new SavedTargetPlan(
+			vehicleId, specId, fireMode, arc, chargeIndex, mrsiRounds, salvoCount, zoneRadiusM,
+			targetA, targetB, extraTargets, targetPlacedNs
+		);
+	}
+
+	public SavedTargetPlan savedPlanFor(int vehicleId, String specId) {
+		SavedTargetPlan plan = this.savedPlan;
+		if (plan == null || specId == null) {
+			return null;
+		}
+		return (plan.vehicleId() == vehicleId && plan.specId().equals(specId)) ? plan : null;
+	}
+
+	public void clearSavedPlan() {
+		this.savedPlan = null;
 	}
 
 	public long[] targetPlacedNs() {
@@ -918,21 +992,43 @@ public final class ArtilleryStrategicCamera {
 	}
 
 	/**
-	 * Computes live World-of-Tanks dispersion bloom multiplier ({@code >= 1.0f}):
-	 * blooms wide while cursor moves or barrel is still slewing, then smoothly shrinks to {@code 1.0f}.
+	 * Computes live World-of-Tanks dispersion bloom multiplier ({@code 1.0..MAX_AIM_BLOOM}):
+	 * blooms dynamically with cursor motion and angular barrel-to-target error (even while server
+	 * solution is rejected or in flight), then smoothly shrinks to {@code 1.0f}.
 	 */
 	public float effectiveAimBloom(VehicleState st, IndirectSolution sol) {
 		float serverBloom = (sol != null && Float.isFinite(sol.aimBloom()) && sol.aimBloom() > 1.0f)
 			? sol.aimBloom()
 			: 1.0f;
 		float slewBloom = 0.0f;
-		if (st != null && sol != null && sol.feasible()) {
+		if (st != null) {
 			double curYaw = st.yawRad() + st.turretYawRad();
-			double yawErrDeg = Math.toDegrees(Math.abs(wrapAngleRad(sol.targetYawRad() - curYaw)));
-			double pitchErrDeg = Math.toDegrees(Math.abs(sol.targetPitchRad() - st.turretPitchRad()));
-			slewBloom = (float) Math.clamp((yawErrDeg + pitchErrDeg) * 0.045, 0.0, 1.35);
+			double yawErrDeg = 0.0;
+			double[] aimPt = effectiveAimTarget();
+			double[] pos = st.pos();
+			boolean hasDirectYaw = false;
+			if (aimPt != null && pos != null && pos.length == 3) {
+				double dx = aimPt[0] - pos[0];
+				double dz = aimPt[2] - pos[2];
+				if (dx * dx + dz * dz > 1e-4) {
+					double targetYawRad = Math.atan2(-dx, -dz);
+					yawErrDeg = Math.toDegrees(Math.abs(wrapAngleRad(targetYawRad - curYaw)));
+					hasDirectYaw = true;
+				}
+			}
+			if (!hasDirectYaw && sol != null && (sol.feasible() || sol.obstacleHit().isPresent())
+				&& Float.isFinite(sol.targetYawRad())) {
+				yawErrDeg = Math.toDegrees(Math.abs(wrapAngleRad(sol.targetYawRad() - curYaw)));
+			}
+			double pitchErrDeg = 0.0;
+			if (sol != null && (sol.feasible() || sol.obstacleHit().isPresent())
+				&& Float.isFinite(sol.targetPitchRad())) {
+				pitchErrDeg = Math.toDegrees(Math.abs(sol.targetPitchRad() - st.turretPitchRad()));
+			}
+			slewBloom = (float) Math.clamp((yawErrDeg + pitchErrDeg) * AIM_ERR_BLOOM_PER_DEG, 0.0, MAX_AIM_BLOOM - 1.0f);
 		}
-		return Math.max(serverBloom, 1.0f + cursorBloomExtra + slewBloom);
+		float localBloom = Math.min(MAX_AIM_BLOOM, 1.0f + cursorBloomExtra + slewBloom);
+		return Math.min(MAX_AIM_BLOOM, Math.max(serverBloom, localBloom));
 	}
 
 	/**
@@ -940,7 +1036,7 @@ public final class ArtilleryStrategicCamera {
 	 */
 	public int convergencePercent(VehicleState st, IndirectSolution sol) {
 		float bloom = effectiveAimBloom(st, sol);
-		float ratio = 1.0f - Math.clamp((bloom - 1.0f) / 1.8f, 0.0f, 1.0f);
+		float ratio = 1.0f - Math.clamp((bloom - 1.0f) / (MAX_AIM_BLOOM - 1.0f), 0.0f, 1.0f);
 		return Math.clamp(Math.round(ratio * 100.0f), 0, 100);
 	}
 
@@ -986,5 +1082,18 @@ public final class ArtilleryStrategicCamera {
 	private static double wrapAngleRad(double rad) {
 		double w = (rad + Math.PI) % (2.0 * Math.PI);
 		return (w < 0.0 ? w + 2.0 * Math.PI : w) - Math.PI;
+	}
+
+	private static List<double[]> copyTargetList(List<double[]> src) {
+		if (src == null || src.isEmpty()) {
+			return List.of();
+		}
+		List<double[]> copied = new ArrayList<>(src.size());
+		for (double[] pt : src) {
+			if (pt != null && pt.length == 3) {
+				copied.add(pt.clone());
+			}
+		}
+		return List.copyOf(copied);
 	}
 }

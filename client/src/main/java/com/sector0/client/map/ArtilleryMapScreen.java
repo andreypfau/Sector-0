@@ -1,6 +1,7 @@
 package com.sector0.client.map;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.sector0.client.map.ArtilleryStrategicCamera.SavedTargetPlan;
 import com.sector0.client.map.ArtilleryStrategicCamera.ViewMode;
 import com.sector0.client.map.SatelliteTileCache.CellSample;
 import com.sector0.client.model.VehicleAssetRegistry;
@@ -270,6 +271,7 @@ public final class ArtilleryMapScreen extends Screen {
 		final List<double[]> extraTargets = new ArrayList<>();
 		long targetAPlacedNs;
 		final List<Long> extraTargetPlacedNs = new ArrayList<>();
+		int initializedVehicleId = Integer.MIN_VALUE;
 		String initializedSpecId;
 
 		boolean panningMmb;
@@ -353,6 +355,9 @@ public final class ArtilleryMapScreen extends Screen {
 				strategicCamera.activate(Integer.MIN_VALUE, centerWorldX, refGroundY, centerWorldZ);
 			}
 			syncStrategicOverlay();
+			if (targetA != null) {
+				sendCurrentAimRequest();
+			}
 		}
 
 		public void deactivateStrategicCamera() {
@@ -360,10 +365,20 @@ public final class ArtilleryMapScreen extends Screen {
 		}
 
 		public void syncStrategicOverlay() {
+			long[] placedNs = collectAllTargetPlacedNs();
 			strategicCamera.syncOverlayState(
 				fireMode, arc, chargeIndex, mrsiRounds, salvoCount, zoneRadiusM,
-				targetA, targetB, extraTargets, collectAllTargetPlacedNs()
+				targetA, targetB, extraTargets, placedNs
 			);
+			VehicleClientEntity veh = currentVehicle();
+			VehicleSpec spec = currentVehicleSpec();
+			if (veh != null && spec != null && spec.indirectFire() != null) {
+				strategicCamera.saveTargetPlan(
+					veh.vehicleId(), spec.id(),
+					fireMode, arc, chargeIndex, mrsiRounds, salvoCount, zoneRadiusM,
+					targetA, targetB, extraTargets, placedNs
+				);
+			}
 		}
 
 		public void syncInitialVehicleState() {
@@ -381,31 +396,55 @@ public final class ArtilleryMapScreen extends Screen {
 				lastDeployedState = (veh.extFlags() & Sector0Flags.EXT_FLAG_DEPLOYED) != 0;
 				cameraInitialized = true;
 			}
-			if (!spec.id().equals(initializedSpecId)) {
+			if (veh.vehicleId() != initializedVehicleId || !spec.id().equals(initializedSpecId)) {
+				initializedVehicleId = veh.vehicleId();
 				initializedSpecId = spec.id();
 				double[] pos = veh.currState().pos();
 				CellSample startCell = tileCache.sampleCell(pos[0], pos[2]);
 				refGroundY = startCell.loaded() ? startCell.baseY() : Math.floor(pos[1]);
 				lastDeployedState = (veh.extFlags() & Sector0Flags.EXT_FLAG_DEPLOYED) != 0;
-				IndirectFireSpec ind = spec.indirectFire();
-				if (ind.mlrsMode() == MlrsFireMode.MULTI_TARGET_GMLRS) {
-					fireMode = MODE_MLRS_MULTI_TARGET;
-					arc = defaultArcFor(spec);
-					chargeIndex = CHARGE_AUTO;
-				} else if (ind.mlrsMode() == MlrsFireMode.AREA_CREEPING_SALVO) {
-					fireMode = MODE_MLRS_AREA;
-					arc = ARC_LOW;
-					chargeIndex = CHARGE_AUTO;
-					salvoCount = ind.salvoPresets().isEmpty()
-						? 6
-						: ind.salvoPresets().get(Math.min(1, ind.salvoPresets().size() - 1));
+				SavedTargetPlan saved = strategicCamera.savedPlanFor(veh.vehicleId(), spec.id());
+				if (saved != null) {
+					fireMode = saved.fireMode();
+					arc = saved.arc();
+					chargeIndex = saved.chargeIndex();
+					mrsiRounds = saved.mrsiRounds();
+					salvoCount = saved.salvoCount();
+					zoneRadiusM = saved.zoneRadiusM();
+					cursorWorldPos = null;
+					targetA = saved.targetA();
+					targetB = saved.targetB();
+					extraTargets.clear();
+					extraTargets.addAll(saved.extraTargets());
+					long[] placed = saved.targetPlacedNs();
+					targetAPlacedNs = (targetA != null && placed.length > 0) ? placed[0] : 0L;
+					extraTargetPlacedNs.clear();
+					for (int i = 0; i < extraTargets.size(); i++) {
+						extraTargetPlacedNs.add((i + 1 < placed.length) ? placed[i + 1] : targetAPlacedNs);
+					}
+					draggingCreepLmb = false;
+					lastAimedTargetSent = null;
 				} else {
-					fireMode = MODE_SPG_POINT;
-					arc = defaultArcFor(spec);
-					chargeIndex = CHARGE_AUTO;
-					mrsiRounds = Math.min(3, Math.max(0, ind.mrsiMaxRounds()));
+					IndirectFireSpec ind = spec.indirectFire();
+					if (ind.mlrsMode() == MlrsFireMode.MULTI_TARGET_GMLRS) {
+						fireMode = MODE_MLRS_MULTI_TARGET;
+						arc = defaultArcFor(spec);
+						chargeIndex = CHARGE_AUTO;
+					} else if (ind.mlrsMode() == MlrsFireMode.AREA_CREEPING_SALVO) {
+						fireMode = MODE_MLRS_AREA;
+						arc = ARC_LOW;
+						chargeIndex = CHARGE_AUTO;
+						salvoCount = ind.salvoPresets().isEmpty()
+							? 6
+							: ind.salvoPresets().get(Math.min(1, ind.salvoPresets().size() - 1));
+					} else {
+						fireMode = MODE_SPG_POINT;
+						arc = defaultArcFor(spec);
+						chargeIndex = CHARGE_AUTO;
+						mrsiRounds = Math.min(3, Math.max(0, ind.mrsiMaxRounds()));
+					}
+					clearTargets();
 				}
-				clearTargets();
 				arcCache.clear();
 			}
 		}
@@ -808,6 +847,7 @@ public final class ArtilleryMapScreen extends Screen {
 				sendCurrentAimRequest();
 			} else {
 				// World-of-Tanks instant fire on SPGs (pzh_2000, msta_s_2s19m2) and Grad AREA!
+				cursorWorldPos = picked;
 				targetA = picked;
 				targetB = null;
 				boolean aimShifted = lastAimedTargetSent == null
@@ -898,6 +938,17 @@ public final class ArtilleryMapScreen extends Screen {
 			extraTargetPlacedNs.clear();
 			draggingCreepLmb = false;
 			lastAimedTargetSent = null;
+			VehicleClientEntity veh = currentVehicle();
+			VehicleSpec spec = currentVehicleSpec();
+			if (veh != null && spec != null && spec.indirectFire() != null) {
+				strategicCamera.saveTargetPlan(
+					veh.vehicleId(), spec.id(),
+					fireMode, arc, chargeIndex, mrsiRounds, salvoCount, zoneRadiusM,
+					null, null, List.of(), new long[0]
+				);
+			} else {
+				strategicCamera.clearSavedPlan();
+			}
 		}
 
 		IndirectSolution activeSolution(int vehicleId) {
@@ -927,6 +978,14 @@ public final class ArtilleryMapScreen extends Screen {
 
 		void sendExecuteOrder(int vehicleId) {
 			packetSender.accept(new IndirectFireOrder(vehicleId, ORDER_EXECUTE));
+			targetA = null;
+			targetB = null;
+			extraTargets.clear();
+			targetAPlacedNs = 0L;
+			extraTargetPlacedNs.clear();
+			draggingCreepLmb = false;
+			lastAimedTargetSent = null;
+			syncStrategicOverlay();
 		}
 
 		void sendCancelOrder(int vehicleId) {
@@ -1623,6 +1682,7 @@ public final class ArtilleryMapScreen extends Screen {
 	@Override
 	public void tick() {
 		if (!canOpen(map.worldState, map.assets)) {
+			map.strategicCamera.clearSavedPlan();
 			map.deactivateStrategicCamera();
 			onClose();
 			return;

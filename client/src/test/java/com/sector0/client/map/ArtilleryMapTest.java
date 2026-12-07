@@ -1258,9 +1258,9 @@ class ArtilleryMapTest {
 		cam.deactivate();
 		assertTrue(msgs.isEmpty(), "closed map must send zero StrategicViewCenter packets");
 
-		// Activate at (35.0, -60.0, -48.0) -> chunk (2, -3), radius 8.
+		// Activate at (35.0, -60.0, -48.0) -> chunk (2, -3), headless fallback radius 16.
 		cam.activate(1, 35.0, -60.0, -48.0);
-		assertEquals(List.of(new StrategicViewCenter(true, 2, -3, 8)), msgs);
+		assertEquals(List.of(new StrategicViewCenter(true, 2, -3, 16)), msgs);
 
 		// Moving focus within same chunk sends zero duplicate packets.
 		cam.setFocus(40.0, -60.0, -40.0);
@@ -1270,7 +1270,7 @@ class ArtilleryMapTest {
 		// Crossing chunk boundary sends updated chunk center.
 		cam.setFocus(-20.0, -60.0, 18.0);
 		assertEquals(2, msgs.size());
-		assertEquals(new StrategicViewCenter(true, -2, 1, 8), msgs.getLast());
+		assertEquals(new StrategicViewCenter(true, -2, 1, 16), msgs.getLast());
 
 		// Closing map sends deactivate exactly once; repeated deactivate sends zero packets.
 		cam.deactivate();
@@ -1279,6 +1279,117 @@ class ArtilleryMapTest {
 		cam.deactivate();
 		cam.syncStrategicViewCenter();
 		assertEquals(3, msgs.size());
+	}
+
+	@Test
+	void savedTargetPlanPersistsAcrossMapReopenAndClearsOnExecuteOrClearSavedPlan() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(21, "m142_himars", new double[] {0.0, -60.0, 0.0}, 0, 0, 0, 0, 0, 0, 0), 100L);
+		world.setLocalSeat(21, "driver_main");
+		SatelliteTileCache cache = new SatelliteTileCache();
+		ArtilleryStrategicCamera sharedCam = new ArtilleryStrategicCamera();
+
+		// 1. Place two HIMARS pins and toggle to ARC_HIGH, then close the map (deactivate).
+		List<ClientMessage> sent1 = new ArrayList<>();
+		MapController map1 = new MapController(world, assets, cache, sent1::add, sharedCam);
+		map1.activateStrategicCamera();
+		MapViewport vp = map1.viewportFor(960, 540);
+		double[] pin1 = {10.0, -60.0, -420.0};
+		double[] pin2 = {65.0, -60.0, -460.0};
+		assertTrue(map1.onWorldMouseClicked(0, 480.0, 240.0, pin1, vp));
+		assertTrue(map1.onWorldMouseClicked(0, 520.0, 220.0, pin2, vp));
+		assertTrue(map1.onKeyPressed(InputConstants.KEY_J));
+		assertEquals(ArtilleryMapScreen.ARC_HIGH, map1.arc());
+		long[] origPlacedNs = sharedCam.targetPlacedNs();
+		assertEquals(2, origPlacedNs.length);
+
+		map1.deactivateStrategicCamera();
+		assertFalse(sharedCam.isActive());
+		assertNotNull(sharedCam.savedPlanFor(21, "m142_himars"), "deactivate() must preserve saved target plan");
+
+		// 2. Reopen with a brand-new MapController -> pins, timestamps, and ARC_HIGH restore & re-aim immediately!
+		List<ClientMessage> sent2 = new ArrayList<>();
+		MapController map2 = new MapController(world, assets, cache, sent2::add, sharedCam);
+		map2.activateStrategicCamera();
+		assertEquals(ArtilleryMapScreen.ARC_HIGH, map2.arc());
+		assertArrayEquals(pin1, sharedCam.targetA(), 1e-6);
+		assertEquals(1, sharedCam.extraTargets().size());
+		assertArrayEquals(pin2, sharedCam.extraTargets().getFirst(), 1e-6);
+		assertArrayEquals(origPlacedNs, sharedCam.targetPlacedNs(), "restored pins must keep original placedNs timestamps");
+		assertEquals(1, sent2.size(), "reopening with saved pins must dispatch an immediate IndirectAimRequest");
+		IndirectAimRequest restoredReq = (IndirectAimRequest) sent2.getFirst();
+		assertEquals(ArtilleryMapScreen.ARC_HIGH, restoredReq.arc());
+		assertEquals(1, restoredReq.extraTargets().size());
+
+		// 3. Executing the salvo clears pinned targets while preserving mode/arc preference.
+		assertTrue(map2.onKeyPressed(InputConstants.KEY_SPACE));
+		assertEquals(new IndirectFireOrder(21, ArtilleryMapScreen.ORDER_EXECUTE), sent2.getLast());
+		assertNull(sharedCam.targetA(), "ORDER_EXECUTE must clear pinned targetA");
+		assertTrue(sharedCam.extraTargets().isEmpty(), "ORDER_EXECUTE must clear extraTargets");
+		var planAfterFire = sharedCam.savedPlanFor(21, "m142_himars");
+		assertNotNull(planAfterFire);
+		assertNull(planAfterFire.targetA());
+		assertEquals(ArtilleryMapScreen.ARC_HIGH, planAfterFire.arc(), "mode/arc preference preserved after firing");
+
+		// 4. clearSavedPlan() (called on seat exit / disconnect / knockout) wipes the saved plan completely.
+		sharedCam.clearSavedPlan();
+		assertNull(sharedCam.savedPlanFor(21, "m142_himars"));
+	}
+
+	@Test
+	void dynamicAimBloomGrowsWithCursorAngularErrorUpToCapAndScalesShortRangeDispersion() {
+		ArtilleryStrategicCamera cam = new ArtilleryStrategicCamera();
+		cam.activate(5, 0.0, -60.0, 0.0);
+
+		// Vehicle facing North (yaw=0, turretYaw=0, turretPitch=0.35 rad) at origin.
+		VehicleState st = new VehicleState(
+			5, 1, new double[] {0.0, -60.0, 0.0}, new float[3],
+			0.0f, 0.0f, 0.0f, 0.0f, 0.35f, 0.0f, 0.0f, (byte) 0, 800.0f,
+			new float[0], new float[0], 0, 0, 0, 0, new float[0],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 20, 0, 0, 0, 0xFF, List.of(),
+			0, new int[] {20}, new int[0], new int[0], new float[0], 0, 0.0f, Optional.empty(), 0L,
+			0, 0.0f, 0.0f, 0.0f, 0, 0
+		);
+		// Rejected/infeasible solution must NOT collapse local yaw-error bloom to 1.0.
+		IndirectSolution rejectedSol = new IndirectSolution(
+			5, false, ArtilleryMapScreen.REJECT_OUT_OF_RANGE, 0, 0.0f, 0.0f, 0.0f, -60.0f, 0.0f, 0.0f, 1.0f,
+			Optional.empty(), List.of(), 0.0f, 0.0f
+		);
+
+		// Aim straight ahead (-Z, 0 deg error) -> bloom == 1.0, convergence == 100%.
+		cam.updateCursorPositionOnly(new double[] {0.0, -60.0, -300.0});
+		float bloom0 = cam.effectiveAimBloom(st, rejectedSol);
+		assertEquals(1.0f, bloom0, 1e-4f);
+		assertEquals(100, cam.convergencePercent(st, rejectedSol));
+
+		// Aim 30 deg off-axis -> strictly larger bloom even when !sol.feasible().
+		cam.updateCursorPositionOnly(new double[] {150.0, -60.0, -259.8076});
+		float bloom30 = cam.effectiveAimBloom(st, rejectedSol);
+		assertTrue(bloom30 > bloom0 + 0.8f, "30 deg yaw error must grow bloom, got " + bloom30);
+
+		// Aim 90 deg off-axis -> strictly larger still.
+		cam.updateCursorPositionOnly(new double[] {300.0, -60.0, 0.0});
+		float bloom90 = cam.effectiveAimBloom(st, rejectedSol);
+		assertTrue(bloom90 > bloom30 + 1.0f, "90 deg yaw error must grow bloom monotonically, got " + bloom90);
+
+		// Aim 180 deg behind (+Z) -> caps cleanly at MAX_AIM_BLOOM (4.5f) and convergence == 0%.
+		cam.updateCursorPositionOnly(new double[] {0.0, -60.0, 300.0});
+		float bloom180 = cam.effectiveAimBloom(st, rejectedSol);
+		assertEquals(ArtilleryStrategicCamera.MAX_AIM_BLOOM, bloom180, 1e-4f);
+		assertEquals(0, cam.convergencePercent(st, rejectedSol));
+
+		// Short-range SPG dispersion (< 2.0 m base) must scale cleanly with liveBloom instead of pinning at 2.0 m.
+		IndirectSolution tightSpg = new IndirectSolution(
+			5, true, 0, 0, 0.0f, 0.35f, 3.0f, -20.0f, 1.1f, 0.8f, 1.0f,
+			Optional.empty(), List.of(), 3.0f, 3.0f
+		);
+		double[] settledAxes = ArtilleryWorldOverlayRenderer.computeDispersionOvalAxes(tightSpg, 280.0, 1.0f);
+		double[] bloomedAxes = ArtilleryWorldOverlayRenderer.computeDispersionOvalAxes(tightSpg, 280.0, 4.5f);
+		assertEquals(2.0, settledAxes[0], 1e-4);
+		assertEquals(2.0, settledAxes[1], 1e-4);
+		assertEquals(9.0, bloomedAxes[0], 1e-4, "short-range dispersion must expand smoothly up to 4.5x");
+		assertEquals(9.0, bloomedAxes[1], 1e-4, "short-range dispersion must expand smoothly up to 4.5x");
 	}
 
 	private static Matrix4f buildMcViewRotationMatrix(float yawDeg, float pitchDeg) {

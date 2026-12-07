@@ -901,20 +901,34 @@ class VehicleInputAndOpticsTest {
 		assertTrue(m1.essOn(), "H must toggle ESS on for has_ess=true Abrams");
 		assertFalse(m1.irSpotlightOn(), "Abrams without has_ir_spotlight must not enable IR spotlight");
 
-		// Moving forward cancels repairRequested cleanly.
+		// WASD drive input MUST NOT cancel repairRequested (mobility locked during repair; only R cancels).
 		sent.clear();
 		controller.tick(
 			InputSnapshot.builder()
 				.localPlayerEntityId(LOCAL_PLAYER_ID)
 				.forward(true)
+				.left(true)
 				.aimWorld(gunAim)
 				.build(),
 			1050L
 		);
 		VehicleInput m2 = assertInstanceOf(VehicleInput.class, sent.getLast());
-		assertFalse(m2.repairRequested(), "WASD drive input must auto-cancel repairRequested");
+		assertTrue(m2.repairRequested(), "WASD drive input must NOT cancel repairRequested");
 
-		// Server FLAG_REPAIRING transitioning true -> false also clears repairRequested.
+		// Pressing R a second time explicitly cancels repairRequested.
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.repairTogglePressed(true)
+				.aimWorld(gunAim)
+				.build(),
+			1080L
+		);
+		VehicleInput m2Cancel = assertInstanceOf(VehicleInput.class, sent.getLast());
+		assertFalse(m2Cancel.repairRequested(), "pressing R again must cancel repairRequested");
+
+		// Unacknowledged R tap auto-resets after REPAIR_ACK_TIMEOUT_MS (400 ms) so the next R works in 1 tap.
 		controller.tick(
 			InputSnapshot.builder()
 				.localPlayerEntityId(LOCAL_PLAYER_ID)
@@ -924,9 +938,28 @@ class VehicleInputAndOpticsTest {
 			1100L
 		);
 		assertTrue(controller.isRepairRequested());
-		world.apply(stateWithFlags(VEHICLE_ID, 23, Sector0Flags.FLAG_REPAIRING), 1120L);
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.aimWorld(gunAim)
+				.build(),
+			1100L + VehicleInputController.REPAIR_ACK_TIMEOUT_MS
+		);
+		assertFalse(controller.isRepairRequested(), "unacked repairRequested must auto-reset after 400 ms");
+
+		// Server FLAG_REPAIRING transitioning true -> false also clears repairRequested.
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.repairTogglePressed(true)
+				.aimWorld(gunAim)
+				.build(),
+			1600L
+		);
 		assertTrue(controller.isRepairRequested());
-		world.apply(stateWithFlags(VEHICLE_ID, 24, 0), 1140L);
+		world.apply(stateWithFlags(VEHICLE_ID, 23, Sector0Flags.FLAG_REPAIRING), 1620L);
+		assertTrue(controller.isRepairRequested());
+		world.apply(stateWithFlags(VEHICLE_ID, 24, 0), 1640L);
 		assertFalse(controller.isRepairRequested(), "repairRequested must clear once server finishes repairing");
 
 		// C toggles Hunter-Killer: main aimWorld stays held on gunAim while commanderAimWorld tracks new camera look;
@@ -939,7 +972,7 @@ class VehicleInputAndOpticsTest {
 				.hunterKillerTogglePressed(true)
 				.aimWorld(spottedAim)
 				.build(),
-			1200L
+			1700L
 		);
 		VehicleInput hkScan = assertInstanceOf(VehicleInput.class, sent.getLast());
 		assertTrue(hkScan.hunterKillerActive());
@@ -955,7 +988,7 @@ class VehicleInputAndOpticsTest {
 				.firePrimary(true)
 				.aimWorld(spottedAim)
 				.build(),
-			1250L
+			1750L
 		);
 		VehicleInput hkSlew = assertInstanceOf(VehicleInput.class, sent.getLast());
 		assertTrue(hkSlew.hunterKillerActive());
@@ -967,7 +1000,7 @@ class VehicleInputAndOpticsTest {
 		world.apply(new VehicleSpawn(
 			8, "t55am_test", new double[] {0.0, 64.0, 0.0},
 			0f, 0f, 0f, 0f, 0f, 0f, 0f
-		), 1300L);
+		), 1800L);
 		world.setLocalSeat(8, "driver_main");
 		sent.clear();
 		controller.tick(
@@ -977,7 +1010,7 @@ class VehicleInputAndOpticsTest {
 				.irSpotlightTogglePressed(true)
 				.aimWorld(gunAim)
 				.build(),
-			1350L
+			1850L
 		);
 		VehicleInput t55Msg = assertInstanceOf(VehicleInput.class, sent.getLast());
 		assertEquals(3, t55Msg.selectedAmmoSlot(), "4-slot tank must accept ammo slot 3");

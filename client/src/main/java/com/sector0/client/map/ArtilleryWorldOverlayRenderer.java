@@ -873,8 +873,8 @@ public final class ArtilleryWorldOverlayRenderer {
 			? (sol.dispLatM() / serverBloom)
 			: Math.clamp(distM * 0.020, 3.0, 14.0);
 		return new double[] {
-			Math.max(2.0, baseLong * liveBloom),
-			Math.max(2.0, baseLat * liveBloom)
+			Math.max(2.0, baseLong) * liveBloom,
+			Math.max(2.0, baseLat) * liveBloom
 		};
 	}
 

@@ -54,6 +54,7 @@ public final class VehicleInputController {
 	public static final double ENTER_RADIUS_M = VehicleCollisionHelper.ENTER_SURFACE_REACH_M;
 	public static final long INPUT_INTERVAL_MS = 50L;
 	public static final long SEAT_CONFIRM_TIMEOUT_MS = 750L;
+	public static final long REPAIR_ACK_TIMEOUT_MS = 400L;
 	public static final float MAX_AIM_DISTANCE_M = 2000.0f;
 	public static final int ACTION_RELOAD_POD = 2;
 	public static final int CHARGE_AUTO = 0xFF;
@@ -281,6 +282,7 @@ public final class VehicleInputController {
 	private boolean headlightsOn;
 	private boolean stabilizerOn = true;
 	private boolean repairRequested;
+	private long repairRequestedAtMs = Long.MIN_VALUE;
 	private boolean essOn;
 	private boolean irSpotlightOn;
 	private boolean hunterKillerActive;
@@ -498,10 +500,9 @@ public final class VehicleInputController {
 		}
 		if (input.repairTogglePressed()) {
 			repairRequested = !repairRequested;
+			repairRequestedAtMs = repairRequested ? nowMs : Long.MIN_VALUE;
 		}
-		if (input.forward() || input.backward() || input.left() || input.right()) {
-			repairRequested = false;
-		}
+		expireUnackedRepair(vehicle, nowMs);
 		if (input.essTogglePressed() && hasEss(spec)) {
 			essOn = !essOn;
 		}
@@ -628,6 +629,7 @@ public final class VehicleInputController {
 		if (seatOpt.isEmpty()) {
 			return;
 		}
+		worldState.vehicle(seatOpt.get().vehicleId()).ifPresent(veh -> expireUnackedRepair(veh, nowMs));
 		if (!lastInputWasNeutral || lastInputSentMs == Long.MIN_VALUE || nowMs - lastInputSentMs >= INPUT_INTERVAL_MS) {
 			lastInputSentMs = nowMs;
 			lastInputWasNeutral = true;
@@ -1281,6 +1283,7 @@ public final class VehicleInputController {
 		headlightsOn = false;
 		stabilizerOn = true;
 		repairRequested = false;
+		repairRequestedAtMs = Long.MIN_VALUE;
 		essOn = false;
 		irSpotlightOn = false;
 		hunterKillerActive = false;
@@ -1421,6 +1424,10 @@ public final class VehicleInputController {
 		}
 		if (observedServerRepairing && !serverRepairing) {
 			repairRequested = false;
+			repairRequestedAtMs = Long.MIN_VALUE;
+		}
+		if (serverRepairing) {
+			repairRequestedAtMs = Long.MIN_VALUE;
 		}
 		observedServerRepairing = serverRepairing;
 		if (serverEss != observedServerEss) {
@@ -1430,6 +1437,23 @@ public final class VehicleInputController {
 		if (serverIrSpotlight != observedServerIrSpotlight) {
 			irSpotlightOn = serverIrSpotlight;
 			observedServerIrSpotlight = serverIrSpotlight;
+		}
+	}
+
+	private void expireUnackedRepair(VehicleClientEntity vehicle, long nowMs) {
+		if (!repairRequested) {
+			return;
+		}
+		boolean serverRepairing = vehicle != null
+			&& (vehicle.currState().flags() & Sector0Flags.FLAG_REPAIRING) != 0;
+		if (serverRepairing) {
+			repairRequestedAtMs = Long.MIN_VALUE;
+		} else if (repairRequestedAtMs != Long.MIN_VALUE
+			&& nowMs >= repairRequestedAtMs
+			&& nowMs - repairRequestedAtMs >= REPAIR_ACK_TIMEOUT_MS) {
+			// Auto-clear stale toggle when server rejects repair (undamaged / moving) so next R starts in 1 press.
+			repairRequested = false;
+			repairRequestedAtMs = Long.MIN_VALUE;
 		}
 	}
 

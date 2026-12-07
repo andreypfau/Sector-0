@@ -3317,6 +3317,7 @@ fn himars_per_pin_convergence_independent_and_cep_scales() {
     // Both pins sit > 20 deg off cab centerline so HIMARS low-arc shots clear cab_exclusion_zone.
     let pin_1 = [-300.0_f64, ground_y, -500.0];
     let pin_2 = [300.0_f64, ground_y, -500.0];
+    let pin_3 = [-260.0_f64, ground_y, -560.0];
 
     // 1) Place pin #1 and let it settle over > aim_settle_time_s (2.0 s = 40 ticks).
     server.send_sector0(
@@ -3381,7 +3382,61 @@ fn himars_per_pin_convergence_independent_and_cep_scales() {
         both_pins.himars_pin_locks[1].1
     );
 
-    // 3) Executing immediately must preserve distinct per-pin blooms on the queued shots!
+    // 3) Simulate closing the map (no IndirectAimRequest for 45 ticks = 2.25 s > 1.5 s live window):
+    //    pin #2 converges to 1.0 while map is closed, and reopening with IndirectAimRequest
+    //    preserves both converged pins with ZERO convergence loss!
+    server.ticks_all(45);
+    let settled_during_pause = server.vehicle_clone(himars_id);
+    assert_eq!(settled_during_pause.himars_pin_locks.len(), 2);
+    assert!(
+        (settled_during_pause.himars_pin_locks[0].1 - 1.0).abs() < 1e-4
+            && (settled_during_pause.himars_pin_locks[1].1 - 1.0).abs() < 1e-4,
+        "pin #1 and pin #2 must converge to 1.0 across map-close pause, got {:?}",
+        settled_during_pause.himars_pin_locks
+    );
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: himars_id,
+            mode: MODE_MLRS_MULTI_TARGET,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 2,
+            zone_radius_m: 0.0,
+            target_a: pin_1,
+            target_b: None,
+            extra_targets: vec![pin_2],
+        }),
+    );
+    server.ticks_all(1);
+    let reopened = server.vehicle_clone(himars_id);
+    assert_eq!(reopened.himars_pin_locks.len(), 2);
+    assert!(
+        (reopened.himars_pin_locks[0].1 - 1.0).abs() < 1e-4
+            && (reopened.himars_pin_locks[1].1 - 1.0).abs() < 1e-4,
+        "reopening map with same pins must preserve convergence without reset, got {:?}",
+        reopened.himars_pin_locks
+    );
+
+    // 4) Add fresh pin #3 and immediately execute -> queued shots capture distinct per-pin blooms
+    //    (1.0, 1.0, >2.4), AND ORDER_EXECUTE clears himars_pin_locks so re-pinning starts fresh!
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: himars_id,
+            mode: MODE_MLRS_MULTI_TARGET,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 3,
+            zone_radius_m: 0.0,
+            target_a: pin_1,
+            target_b: None,
+            extra_targets: vec![pin_2, pin_3],
+        }),
+    );
+    server.ticks_all(1);
     server.send_sector0(
         operator,
         &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
@@ -3395,19 +3450,29 @@ fn himars_per_pin_convergence_independent_and_cep_scales() {
         .active_indirect_order
         .as_ref()
         .expect("HIMARS multi-target order");
-    assert_eq!(order.pending_shots.len(), 2);
+    assert_eq!(order.pending_shots.len(), 3);
     assert!(
         (order.pending_shots[0].pin_bloom - 1.0).abs() < 1e-4,
         "shot #1 must capture converged pin_bloom=1.0, got {}",
         order.pending_shots[0].pin_bloom
     );
     assert!(
-        order.pending_shots[1].pin_bloom > 2.4,
-        "shot #2 must capture unconverged pin_bloom, got {}",
+        (order.pending_shots[1].pin_bloom - 1.0).abs() < 1e-4,
+        "shot #2 must capture converged pin_bloom=1.0, got {}",
         order.pending_shots[1].pin_bloom
     );
+    assert!(
+        order.pending_shots[2].pin_bloom > 2.4,
+        "shot #3 must capture unconverged pin_bloom, got {}",
+        order.pending_shots[2].pin_bloom
+    );
+    assert!(
+        exec_veh.himars_pin_locks.is_empty(),
+        "ORDER_EXECUTE must clear himars_pin_locks so re-pinning after firing starts fresh, got {:?}",
+        exec_veh.himars_pin_locks
+    );
 
-    // 4) Verify build_active_guidance CEP scales cleanly with pin_bloom (<= 1.6 m at 1.0; wider at 2.8).
+    // 5) Verify build_active_guidance CEP scales cleanly with pin_bloom (<= 1.6 m at 1.0; wider at 2.8).
     let gmlrs = {
         let catalog = server.dim_world().resource::<VehicleCatalog>();
         catalog
@@ -3441,15 +3506,6 @@ fn himars_per_pin_convergence_independent_and_cep_scales() {
     assert!(
         max_fresh_cep > 12.0 && max_fresh_cep <= 17.8 + 1e-4,
         "fresh HIMARS pin CEP at bloom=2.8 must expand up to 17.8 m, got {max_fresh_cep:.3}"
-    );
-
-    // 5) After another 2.25 s (45 ticks), pin #2 also converges to 1.0!
-    server.ticks_all(45);
-    let settled_both = server.vehicle_clone(himars_id);
-    assert!(
-        (settled_both.himars_pin_locks[1].1 - 1.0).abs() < 1e-4,
-        "pin #2 must converge to 1.0 after settle window, got {}",
-        settled_both.himars_pin_locks[1].1
     );
 }
 
@@ -3719,5 +3775,136 @@ fn advisory_obstacle_allows_execute_and_crater_rim_clears() {
             && rim_sol.reject_reason == IndirectRejectReason::None
             && rim_sol.obstacle_hit.is_none(),
         "crater rim near target must NOT trigger false ObstacleBlocked: {rim_sol:?}"
+    );
+}
+
+#[test]
+fn artillery_bloom_scales_with_aim_error_up_to_cap_and_settles() {
+    use sector0_server::indirect_fire::MAX_AIM_BLOOM;
+    use sector0_vehicle_physics::DeployPhase;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "BloomScaleOp",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    let (pzh_id, _) = server.spawn_via_command(operator, "s0 spawn pzh_2000", "pzh_2000");
+    let origin = glam::DVec3::new(0.0, ground_y, 20.0);
+    server.vehicle_mut(pzh_id, |v| {
+        v.chassis.pos = origin;
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+        v.deploy.phase = DeployPhase::Deployed;
+        v.deploy.progress = 1.0;
+        v.want_deploy = true;
+        v.turret.yaw_rad = 0.0;
+        v.turret.pitch_rad = 0.0;
+        v.aim_bloom = 1.0;
+    });
+    server.ticks_all(2);
+    server.enter_vehicle(operator, pzh_id);
+
+    // 1) Moderate off-axis aim (~20 deg yaw + elevation error) blooms proportionally above 1.0, below MAX_AIM_BLOOM.
+    let target_mid = [280.0, ground_y, origin.z - 750.0];
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: pzh_id,
+            mode: MODE_SPG_POINT,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 1,
+            zone_radius_m: 0.0,
+            target_a: target_mid,
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+    );
+    let mid_sol = decode_sector0_packets(&server.ticks_all(1))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::IndirectSolution(s) if s.vehicle_id == pzh_id => Some(s),
+            _ => None,
+        })
+        .expect("mid-error IndirectSolution");
+    assert!(
+        mid_sol.aim_bloom > 1.5 && mid_sol.aim_bloom < MAX_AIM_BLOOM - 0.5,
+        "moderate angular error must bloom proportionally below cap ({MAX_AIM_BLOOM}), got {:.3}",
+        mid_sol.aim_bloom
+    );
+
+    // 2) Sweeping to a far opposite azimuth (~165 deg error) pushes bloom all the way to MAX_AIM_BLOOM (4.5)!
+    let target_far = [200.0, ground_y, origin.z + 750.0];
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: pzh_id,
+            mode: MODE_SPG_POINT,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 1,
+            zone_radius_m: 0.0,
+            target_a: target_far,
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+    );
+    let far_sol = decode_sector0_packets(&server.ticks_all(1))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::IndirectSolution(s) if s.vehicle_id == pzh_id => Some(s),
+            _ => None,
+        })
+        .expect("far-error IndirectSolution");
+    assert!(
+        (far_sol.aim_bloom - MAX_AIM_BLOOM).abs() < 1e-3,
+        "large azimuth sweep must cap bloom at MAX_AIM_BLOOM ({MAX_AIM_BLOOM}), got {:.3}",
+        far_sol.aim_bloom
+    );
+    assert!(
+        far_sol.disp_long_m > mid_sol.disp_long_m * 1.3,
+        "dispersion ellipse must expand with larger bloom ({:.2} vs {:.2})",
+        far_sol.disp_long_m,
+        mid_sol.disp_long_m
+    );
+
+    // 3) Holding cursor stationary lets barrel converge and bloom track smoothly down to 1.0!
+    let mut mid_slew_bloom = MAX_AIM_BLOOM;
+    for round in 0..14 {
+        server.send_sector0(
+            operator,
+            &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+                vehicle_id: pzh_id,
+                mode: MODE_SPG_POINT,
+                arc: 0,
+                charge_index: 0xFF,
+                mrsi_rounds: 0,
+                salvo_count: 1,
+                zone_radius_m: 0.0,
+                target_a: target_far,
+                target_b: None,
+                extra_targets: Vec::new(),
+            }),
+        );
+        server.ticks_all(20);
+        if round == 6 {
+            mid_slew_bloom = server.vehicle_clone(pzh_id).aim_bloom;
+        }
+    }
+    assert!(
+        mid_slew_bloom < MAX_AIM_BLOOM - 0.5 && mid_slew_bloom > 1.2,
+        "mid-slew bloom must track downward smoothly as barrel closes angular error, got {mid_slew_bloom:.3}"
+    );
+    let settled_bloom = server.vehicle_clone(pzh_id).aim_bloom;
+    assert!(
+        (settled_bloom - 1.0).abs() < 1e-3,
+        "bloom must settle cleanly to 1.0 once barrel converges on target, got {settled_bloom:.4}"
     );
 }

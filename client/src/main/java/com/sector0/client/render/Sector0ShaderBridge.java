@@ -388,11 +388,10 @@ public final class Sector0ShaderBridge {
 	}
 
 	static float effectiveHazeStrength(ShaderTier tier, boolean atmosphereEnabled, boolean strategicCameraActive) {
-		if (!atmosphereEnabled || tier == null) {
+		if (!atmosphereEnabled || tier == null || strategicCameraActive) {
 			return 0.0f;
 		}
-		float base = tier == ShaderTier.HIGH ? 1.0f : (tier == ShaderTier.MEDIUM ? 0.85f : 0.65f);
-		return strategicCameraActive ? base * 0.15f : base;
+		return tier == ShaderTier.HIGH ? 1.0f : (tier == ShaderTier.MEDIUM ? 0.85f : 0.65f);
 	}
 
 	static int selectTopLights(int cap) {

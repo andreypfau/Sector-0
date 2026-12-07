@@ -102,15 +102,23 @@ public final class Sector0WorldRenderer {
 	private static final float MIN_TRACER_TRAVELED_M = 0.12f;
 	private static final int CHARRED_WRECK_TINT = 0xFF625B54;
 	private static final int FLIR_WRECK_TINT = 0xFF787878;
-	public static final float DRIVER_ARM_UPPER_LEN_M = 0.28f;
-	public static final float DRIVER_ARM_FORE_LEN_M = 0.28f;
+	public static final float DRIVER_ARM_UPPER_LEN_M = 0.255f;
+	public static final float DRIVER_ARM_FORE_LEN_M = 0.255f;
+	public static final float MAX_CAB_ARM_WIDTH_U = 2.65f;
+	public static final float MAX_CAB_ARM_DEPTH_U = 2.65f;
+	public static final float CAB_UPPER_ARM_TIP_EXT_M = 0.016f;
+	public static final float CAB_FOREARM_TIP_EXT_M = 0.025f;
+	private static final float SHOULDER_HALF_WIDTH_U = 2.55f;
+	private static final float CAB_ARM_WALL_CLEARANCE_M = 0.015f;
+	private static final float VISUAL_STEER_WHEEL_MAX_SPEED_DEG_S = 165.0f;
+	private static final float VISUAL_STEER_WHEEL_EASE_HZ = 8.5f;
 	private static final float STEERING_RIM_RADIUS_U = 3.45f;
 	private static final float STEERING_RIM_BASE_Z_U = 1.05f;
 	private static final float STEERING_REGRIP_LIFT_Z_U = 2.2f;
-	private static final float STEERING_REGRIP_PERIOD_DEG = 116.0f;
-	private static final float STEERING_GRIP_FRACTION = 0.74f;
+	private static final float STEERING_REGRIP_PERIOD_DEG = 122.0f;
+	private static final float STEERING_GRIP_FRACTION = 0.68f;
 	private static final float STEERING_REST_ANGLE_DEG = 88.0f;
-	private static final float STEERING_FIRST_REGRIP_DEG = 20.0f;
+	private static final float STEERING_FIRST_REGRIP_DEG = 42.0f;
 	private static final double VEHICLE_CULL_RADIUS_M = 9.5;
 	private static final double VEHICLE_CULL_MIN_DIST_SQ = 144.0;
 	private static final double ROCKET_POD_LOD_DIST_SQ = 35.0 * 35.0;
@@ -145,6 +153,7 @@ public final class Sector0WorldRenderer {
 	private static volatile RenderType barrelHeatQuads;
 	private static volatile long currentFrameTimeNs;
 	private static long lastDoorAnimFrameNs;
+	private static final ConcurrentHashMap<Integer, Float> VISUAL_STEER_WHEEL_DEG = new ConcurrentHashMap<>();
 	private static BooleanSupplier flirActiveSupplier = () -> false;
 	private static BooleanSupplier nvgActiveSupplier = () -> false;
 	private static IntFunction<FirstPersonOpticRole> firstPersonOpticRoleResolver = vehicleId -> FirstPersonOpticRole.NONE;
@@ -275,6 +284,16 @@ public final class Sector0WorldRenderer {
 		SnapshotBracket bracket,
 		long frameTimeNs
 	) {
+		return interpolateBracket(entity, va, bracket, frameTimeNs, Float.NaN);
+	}
+
+	private static InterpolatedVehiclePose interpolateBracket(
+		VehicleClientEntity entity,
+		VehicleAssets va,
+		SnapshotBracket bracket,
+		long frameTimeNs,
+		float visualSteerWheelSpinZRadOverride
+	) {
 		VehicleState prev = bracket.prev();
 		VehicleState curr = bracket.next();
 		float alpha = bracket.alpha();
@@ -309,9 +328,12 @@ public final class Sector0WorldRenderer {
 			leftOffsets, rightOffsets, leftTrackDist, rightTrackDist,
 			entity.isTurretDetached(), barrelRecoilU, rcwsRecoilU
 		);
+		float wheelSpinZRad = Float.isFinite(visualSteerWheelSpinZRadOverride)
+			? visualSteerWheelSpinZRadOverride
+			: VehicleRigSolver.computeSteeringWheelSpinZRad(va.spec(), steerAngleRad);
 		Map<String, Matrix4f> hullBones = VehicleRigSolver.solveHullLocalBones(
 			va.geo(), va.spec(), rigPose, deployProgress, steerAngleRad, podReloadProgress,
-			entity.leftDoorProgress(), entity.rightDoorProgress()
+			entity.leftDoorProgress(), entity.rightDoorProgress(), wheelSpinZRad
 		);
 		return new InterpolatedVehiclePose(
 			vx, vy, vz, chassisRot, leftOffsets, rightOffsets, leftTrackDist, rightTrackDist, hullBones
@@ -342,7 +364,44 @@ public final class Sector0WorldRenderer {
 	public static void register(ClientWorldState worldState, VehicleAssetRegistry assets) {
 		Objects.requireNonNull(worldState, "worldState");
 		Objects.requireNonNull(assets, "assets");
+		worldState.addClearListener(Sector0WorldRenderer::clearVisualSteeringState);
 		LevelRenderEvents.COLLECT_SUBMITS.register(ctx -> renderWorld(ctx, worldState, assets));
+	}
+
+	public static void clearVisualSteeringState() {
+		VISUAL_STEER_WHEEL_DEG.clear();
+	}
+
+	/**
+	 * Rate-limited exponential smoother for visual steering wheel spin (<= 165 deg/s)
+	 * so rapid A/D taps and auto-centering produce calm, natural driver hand turns.
+	 */
+	public static float stepVisualSteeringWheelDeg(float currentDeg, float targetDeg, float dtS) {
+		float cur = Float.isFinite(currentDeg) ? currentDeg : 0.0f;
+		float tgt = Float.isFinite(targetDeg) ? targetDeg : 0.0f;
+		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
+			return cur;
+		}
+		float diff = tgt - cur;
+		if (Math.abs(diff) <= 0.05f) {
+			return tgt;
+		}
+		float maxStep = VISUAL_STEER_WHEEL_MAX_SPEED_DEG_S * dtS;
+		float expStep = diff * (1.0f - (float) Math.exp(-VISUAL_STEER_WHEEL_EASE_HZ * dtS));
+		return cur + Math.clamp(expStep, -maxStep, maxStep);
+	}
+
+	private static float resolveVisualSteeringWheelSpinZRad(
+		int vehicleId,
+		VehicleSpec spec,
+		float rawSteerAngleRad,
+		float dtS
+	) {
+		float targetDeg = (float) Math.toDegrees(VehicleRigSolver.computeSteeringWheelSpinZRad(spec, rawSteerAngleRad));
+		Float prevDeg = VISUAL_STEER_WHEEL_DEG.get(vehicleId);
+		float nextDeg = prevDeg == null ? targetDeg : stepVisualSteeringWheelDeg(prevDeg, targetDeg, dtS);
+		VISUAL_STEER_WHEEL_DEG.put(vehicleId, nextDeg);
+		return (float) Math.toRadians(nextDeg);
 	}
 
 	private static void renderWorld(
@@ -399,6 +458,9 @@ public final class Sector0WorldRenderer {
 		for (VehicleClientEntity entity : vehicles) {
 			entity.stepDoorAnimations(doorDtS, wallNowMs);
 		}
+		if (VISUAL_STEER_WHEEL_DEG.size() > vehicles.size() + 16) {
+			VISUAL_STEER_WHEEL_DEG.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
+		}
 		SolidBlockQuery solidQuery = level != null ? new LevelSolidBlockQuery(level) : (x, y, z) -> false;
 		Frustum cullFrustum = camState.cullFrustum;
 		int localVehicleId = worldState.localSeat().map(SeatBinding::vehicleId).orElse(Integer.MIN_VALUE);
@@ -441,7 +503,11 @@ public final class Sector0WorldRenderer {
 				continue;
 			}
 			VehicleAssets va = assets.get(entity.specId());
-			InterpolatedVehiclePose interp = interpolateBracket(entity, va, bracket, frameNs);
+			float rawSteerRad = InterpolationMath.lerp(prev.steerAngleRad(), curr.steerAngleRad(), alpha);
+			float visualSteerWheelSpinZRad = resolveVisualSteeringWheelSpinZRad(
+				entity.vehicleId(), va.spec(), rawSteerRad, doorDtS
+			);
+			InterpolatedVehiclePose interp = interpolateBracket(entity, va, bracket, frameNs, visualSteerWheelSpinZRad);
 			double vx = interp.x();
 			double vy = interp.y();
 			double vz = interp.z();
@@ -508,10 +574,9 @@ public final class Sector0WorldRenderer {
 				}
 			);
 
-			float steerAngleRad = InterpolationMath.lerp(prev.steerAngleRad(), curr.steerAngleRad(), alpha);
 			submitSeatedCabOccupants(
 				poseStack, collector, worldState, entity, va, interp, hullBones,
-				steerAngleRad, vehicleLight, flirActive, cullRole, partialTick, level
+				visualSteerWheelSpinZRad, vehicleLight, flirActive, cullRole, partialTick, level
 			);
 
 			submitRocketPodTubes(
@@ -659,9 +724,9 @@ public final class Sector0WorldRenderer {
 	}
 
 	/**
-	 * Evaluates a periodic wide hand-over-hand steering-wheel rim target (116 deg cycle, 74% locked grip / 26% lifted
+	 * Evaluates a calm hand-over-hand steering-wheel rim target (122 deg cycle, 68% locked grip / 32% lifted
 	 * regrip, left and right hands staggered 180 deg out of phase). Both hands rest symmetrically at 9-and-3 (+/-88 deg)
-	 * when straight ahead and maintain >=60 deg separation while both gripping across +/-260 deg full lock.
+	 * up to +/-42 deg spin and maintain ~54 deg separation while both gripping across +/-185 deg full lock.
 	 */
 	public static SteeringHandTarget evaluateHandOverHandTarget(float steeringSpinDeg, boolean leftHand) {
 		float spin = Float.isFinite(steeringSpinDeg) ? steeringSpinDeg : 0.0f;
@@ -744,9 +809,106 @@ public final class Sector0WorldRenderer {
 		return computeDriverCabPose(geo, spec, hullBones, cabSeat, inferredSpinRad);
 	}
 
+	public static Vector3f defaultCabElbowPole(boolean leftArm) {
+		return new Vector3f(leftArm ? -0.08f : 0.08f, -0.94f, 0.33f);
+	}
+
+	/**
+	 * Computes hull-local lateral centerline bounds {@code [minSafeHullX, maxSafeHullX]} strictly inside the
+	 * closed cab door walls (from {@code cab} / {@code door_left} / {@code door_right} geometry minus worst-case
+	 * arm cuboid cross-section half-diagonal and tip clearance) so no arm cuboid corner can clip outside.
+	 */
+	public static float[] computeCabSafeArmCenterlineBoundsHullX(
+		GeoModel geo,
+		VehicleSpec spec,
+		float armWidthM,
+		float armDepthM,
+		float tipExtensionM
+	) {
+		if (geo == null || spec == null) {
+			return null;
+		}
+		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
+		float minGeoX = Float.POSITIVE_INFINITY;
+		float maxGeoX = Float.NEGATIVE_INFINITY;
+		GeoBone cabBone = geo.findBone("cab").orElse(null);
+		if (cabBone != null) {
+			for (BakedQuad q : cabBone.quads()) {
+				for (BakedVertex v : q.vertices()) {
+					if (Float.isFinite(v.x())) {
+						minGeoX = Math.min(minGeoX, v.x());
+						maxGeoX = Math.max(maxGeoX, v.x());
+					}
+				}
+			}
+		}
+		if (!Float.isFinite(minGeoX) || !Float.isFinite(maxGeoX) || maxGeoX <= minGeoX) {
+			GeoBone doorL = geo.findBone("door_left").orElse(null);
+			GeoBone doorR = geo.findBone("door_right").orElse(null);
+			if (doorL != null && doorR != null) {
+				float leftInner = Float.POSITIVE_INFINITY;
+				for (BakedQuad q : doorL.quads()) {
+					for (BakedVertex v : q.vertices()) {
+						if (Float.isFinite(v.x())) leftInner = Math.min(leftInner, v.x());
+					}
+				}
+				float rightInner = Float.NEGATIVE_INFINITY;
+				for (BakedQuad q : doorR.quads()) {
+					for (BakedVertex v : q.vertices()) {
+						if (Float.isFinite(v.x())) rightInner = Math.max(rightInner, v.x());
+					}
+				}
+				if (Float.isFinite(leftInner) && Float.isFinite(rightInner) && leftInner > rightInner) {
+					maxGeoX = leftInner + 1.6f;
+					minGeoX = rightInner - 1.6f;
+				}
+			}
+		}
+		if (!Float.isFinite(minGeoX) || !Float.isFinite(maxGeoX) || maxGeoX <= minGeoX) {
+			return null;
+		}
+		// Bedrock +X maps to hull -X after X-mirror; reserve full diagonal + tip extension + safety clearance.
+		float leftOuterHullX = -maxGeoX * invU;
+		float rightOuterHullX = -minGeoX * invU;
+		float halfDiagM = (float) Math.hypot(armWidthM * 0.5f, armDepthM * 0.5f);
+		float marginM = halfDiagM + Math.max(0.0f, tipExtensionM) + CAB_ARM_WALL_CLEARANCE_M;
+		float safeMin = leftOuterHullX + marginM;
+		float safeMax = rightOuterHullX - marginM;
+		if (safeMin > safeMax) {
+			float mid = 0.5f * (leftOuterHullX + rightOuterHullX);
+			return new float[] {mid, mid};
+		}
+		return new float[] {safeMin, safeMax};
+	}
+
+	public static Vector3f clampPointInsideCabX(Vector3f hullPt, float[] safeHullXBounds) {
+		if (hullPt == null || safeHullXBounds == null || safeHullXBounds.length != 2) {
+			return hullPt;
+		}
+		if (safeHullXBounds[0] <= safeHullXBounds[1]) {
+			hullPt.x = Math.clamp(hullPt.x, safeHullXBounds[0], safeHullXBounds[1]);
+		}
+		return hullPt;
+	}
+
+	public static Vector3f solveClampedTwoBoneElbow(
+		Vector3f shoulderHullM,
+		Vector3f targetHullM,
+		Vector3f elbowPoleHintHullM,
+		float upperLenM,
+		float foreLenM,
+		float[] safeHullXBounds
+	) {
+		return clampPointInsideCabX(
+			solveTwoBoneElbow(shoulderHullM, targetHullM, elbowPoleHintHullM, upperLenM, foreLenM),
+			safeHullXBounds
+		);
+	}
+
 	/**
 	 * Computes hull-local meter anchor points for a seated cab occupant using the exact unwrapped
-	 * steering-wheel local Z spin angle (supports full +/-260 deg hand-over-hand regrip cycles).
+	 * steering-wheel local Z spin angle (supports full +/-185 deg calm hand-over-hand regrip cycles)
+	 * with lateral clamping inside the closed cab walls.
 	 */
 	public static DriverCabPose computeDriverCabPose(
 		GeoModel geo,
@@ -762,6 +924,10 @@ public final class Sector0WorldRenderer {
 		if (cabMat == null) {
 			return null;
 		}
+		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
+		float[] safeArmHullX = computeCabSafeArmCenterlineBoundsHullX(
+			geo, spec, MAX_CAB_ARM_WIDTH_U * invU, MAX_CAB_ARM_DEPTH_U * invU, CAB_FOREARM_TIP_EXT_M
+		);
 		float[] sp = cabSeat.seatPos();
 		float[] ep = cabSeat.eyePos();
 		GeoBone wheelBone = geo.findBone("steering_wheel").orElse(null);
@@ -776,12 +942,18 @@ public final class Sector0WorldRenderer {
 		float hipY = ep[1] - 11.8f;
 		float headY = ep[1] - 1.0f;
 		float shoulderZ = isSteeringDriver
-			? Math.min(sp[2] - 0.1f, wheelBone.pivot()[2] + 6.9f)
+			? Math.min(sp[2] - 1.0f, wheelBone.pivot()[2] + 5.6f)
 			: (sp[2] + 0.9f);
 		float torsoZ = isSteeringDriver ? (shoulderZ + 1.1f) : (sp[2] + 1.6f);
 
-		Vector3f leftShoulder = cabMat.transformPosition(new Vector3f(sp[0] + 3.3f, shoulderY, shoulderZ));
-		Vector3f rightShoulder = cabMat.transformPosition(new Vector3f(sp[0] - 3.3f, shoulderY, shoulderZ));
+		Vector3f leftShoulder = clampPointInsideCabX(
+			cabMat.transformPosition(new Vector3f(sp[0] + SHOULDER_HALF_WIDTH_U, shoulderY, shoulderZ)),
+			safeArmHullX
+		);
+		Vector3f rightShoulder = clampPointInsideCabX(
+			cabMat.transformPosition(new Vector3f(sp[0] - SHOULDER_HALF_WIDTH_U, shoulderY, shoulderZ)),
+			safeArmHullX
+		);
 		Vector3f leftHip = cabMat.transformPosition(new Vector3f(sp[0] + 1.55f, hipY, sp[2] + 1.4f));
 		Vector3f rightHip = cabMat.transformPosition(new Vector3f(sp[0] - 1.55f, hipY, sp[2] + 1.4f));
 		Vector3f leftFoot = cabMat.transformPosition(new Vector3f(sp[0] + 1.85f, sp[1] - 5.0f, sp[2] - 6.0f));
@@ -801,11 +973,13 @@ public final class Sector0WorldRenderer {
 			rightGrip = steeringRimHandToHullM(cabMat, wheelBone, rightHand);
 		} else {
 			boolean rightSidePassenger = sp[0] < -1.0f;
-			leftGrip = cabMat.transformPosition(new Vector3f(sp[0] + 2.3f, sp[1] - 0.8f, sp[2] - 4.6f));
+			leftGrip = cabMat.transformPosition(new Vector3f(sp[0] + 2.0f, sp[1] - 0.8f, sp[2] - 4.6f));
 			rightGrip = rightSidePassenger
-				? cabMat.transformPosition(new Vector3f(sp[0] - 2.3f, sp[1] + 1.2f, sp[2] - 5.5f))
-				: cabMat.transformPosition(new Vector3f(sp[0] - 2.3f, sp[1] - 0.8f, sp[2] - 4.6f));
+				? cabMat.transformPosition(new Vector3f(sp[0] - 2.0f, sp[1] + 1.2f, sp[2] - 5.5f))
+				: cabMat.transformPosition(new Vector3f(sp[0] - 2.0f, sp[1] - 0.8f, sp[2] - 4.6f));
 		}
+		clampPointInsideCabX(leftGrip, safeArmHullX);
+		clampPointInsideCabX(rightGrip, safeArmHullX);
 		return new DriverCabPose(
 			leftShoulder, rightShoulder, leftGrip, rightGrip,
 			leftHip, rightHip, leftFoot, rightFoot,
@@ -870,7 +1044,7 @@ public final class Sector0WorldRenderer {
 		VehicleAssets va,
 		InterpolatedVehiclePose interp,
 		Map<String, Matrix4f> hullBones,
-		float steerAngleRad,
+		float steeringWheelSpinZRad,
 		int vehicleLight,
 		boolean flirActive,
 		FirstPersonOpticRole cullRole,
@@ -883,7 +1057,6 @@ public final class Sector0WorldRenderer {
 		Map<String, Integer> occupants = worldState.seatOccupants(entity.vehicleId());
 		SeatBinding localSeat = worldState.localSeat().orElse(null);
 		Minecraft mc = Minecraft.getInstance();
-		float steeringWheelSpinZRad = VehicleRigSolver.computeSteeringWheelSpinZRad(va.spec(), steerAngleRad);
 		float invU = 1.0f / Math.max(va.spec().unitsPerMeter(), 1.0f);
 		float[] hullFwd = interp.toWorldDirection(null, new float[] {0.0f, 0.0f, -1.0f});
 		float hullYawDeg = (float) Math.toDegrees(Math.atan2(-hullFwd[0], hullFwd[2]));
@@ -957,9 +1130,12 @@ public final class Sector0WorldRenderer {
 			final float finalHeadYawRad = headYawRad;
 			final float finalHeadPitchRad = headPitchRad;
 			final int armPxW = slimArms ? 3 : 4;
-			final float armW = (slimArms ? 2.15f : 2.65f) * invU;
-			final float armD = 2.65f * invU;
+			final float armW = (slimArms ? 2.15f : MAX_CAB_ARM_WIDTH_U) * invU;
+			final float armD = MAX_CAB_ARM_DEPTH_U * invU;
 			final float legSize = 2.9f * invU;
+			final float[] safeArmHullX = computeCabSafeArmCenterlineBoundsHullX(
+				va.geo(), va.spec(), armW, armD, CAB_FOREARM_TIP_EXT_M
+			);
 
 			collector.submitCustomGeometry(
 				poseStack,
@@ -970,19 +1146,19 @@ public final class Sector0WorldRenderer {
 					Matrix3f partRot = new Matrix3f();
 					Vector3f pos = new Vector3f();
 					Vector3f norm = new Vector3f();
-					Vector3f leftElbowPole = new Vector3f(-0.55f, -0.78f, 0.35f);
-					Vector3f rightElbowPole = new Vector3f(0.55f, -0.78f, 0.35f);
+					Vector3f leftElbowPole = defaultCabElbowPole(true);
+					Vector3f rightElbowPole = defaultCabElbowPole(false);
 
 					// 2-segment bent-elbow arms with split 64x64 skin UV (left arm 32,48; right arm 40,16).
 					emitTwoSegmentArm(
 						pose, vc, cabPose.leftShoulderHullM(), cabPose.leftGripHullM(), leftElbowPole,
-						DRIVER_ARM_UPPER_LEN_M, DRIVER_ARM_FORE_LEN_M, armW, armD, 0.025f,
-						32, 48, armPxW, renderLight, renderTint, worldMat, normalMat, partRot, pos, norm
+						DRIVER_ARM_UPPER_LEN_M, DRIVER_ARM_FORE_LEN_M, armW, armD, CAB_FOREARM_TIP_EXT_M,
+						safeArmHullX, 32, 48, armPxW, renderLight, renderTint, worldMat, normalMat, partRot, pos, norm
 					);
 					emitTwoSegmentArm(
 						pose, vc, cabPose.rightShoulderHullM(), cabPose.rightGripHullM(), rightElbowPole,
-						DRIVER_ARM_UPPER_LEN_M, DRIVER_ARM_FORE_LEN_M, armW, armD, 0.025f,
-						40, 16, armPxW, renderLight, renderTint, worldMat, normalMat, partRot, pos, norm
+						DRIVER_ARM_UPPER_LEN_M, DRIVER_ARM_FORE_LEN_M, armW, armD, CAB_FOREARM_TIP_EXT_M,
+						safeArmHullX, 40, 16, armPxW, renderLight, renderTint, worldMat, normalMat, partRot, pos, norm
 					);
 
 					// Seated legs bent forward on seat cushion (left leg UV 16,48; right leg UV 0,16).
@@ -1037,6 +1213,7 @@ public final class Sector0WorldRenderer {
 		float armW,
 		float armD,
 		float handTipExtensionM,
+		float[] safeHullXBounds,
 		int texU,
 		int texV,
 		int armPxW,
@@ -1048,13 +1225,13 @@ public final class Sector0WorldRenderer {
 		Vector3f pos,
 		Vector3f norm
 	) {
-		Vector3f elbowHullM = solveTwoBoneElbow(
-			shoulderHullM, handTargetHullM, elbowPoleHintHullM, upperLenM, foreLenM
+		Vector3f elbowHullM = solveClampedTwoBoneElbow(
+			shoulderHullM, handTargetHullM, elbowPoleHintHullM, upperLenM, foreLenM, safeHullXBounds
 		);
 		// Upper arm: top half of 64x64 arm texture (texV + 4 .. +6 px).
 		emitLimbSegmentCuboid(
 			pose, vc, shoulderHullM, elbowHullM,
-			armW, armD, 0.016f, texU, texV, armPxW, 0, 6, true, false,
+			armW, armD, CAB_UPPER_ARM_TIP_EXT_M, texU, texV, armPxW, 0, 6, true, false,
 			packedLight, tintArgb, worldMat, normalMat, partRot, pos, norm
 		);
 		// Forearm: bottom half of 64x64 arm texture (+6 .. +12 px, showing sleeve cuff & bare hand).
@@ -1063,6 +1240,57 @@ public final class Sector0WorldRenderer {
 			armW, armD, handTipExtensionM, texU, texV, armPxW, 6, 6, false, true,
 			packedLight, tintArgb, worldMat, normalMat, partRot, pos, norm
 		);
+	}
+
+	/**
+	 * Returns all 8 hull-local meter corners of a rendered limb cuboid from {@code originHullM} to {@code targetHullM}.
+	 */
+	public static Vector3f[] computeLimbCuboidCornersHullM(
+		Vector3f originHullM,
+		Vector3f targetHullM,
+		float limbW,
+		float limbD,
+		float tipExtensionM
+	) {
+		Matrix4f partHull = buildLimbSegmentMatrix(originHullM, targetHullM);
+		if (partHull == null) {
+			return new Vector3f[0];
+		}
+		float totalLen = originHullM.distance(targetHullM) + tipExtensionM;
+		float hx = limbW * 0.5f;
+		float hy = totalLen * 0.5f;
+		float hz = limbD * 0.5f;
+		float y0 = -totalLen * 0.5f - hy;
+		float y1 = -totalLen * 0.5f + hy;
+		return new Vector3f[] {
+			partHull.transformPosition(new Vector3f(-hx, y0, -hz)),
+			partHull.transformPosition(new Vector3f(+hx, y0, -hz)),
+			partHull.transformPosition(new Vector3f(-hx, y0, +hz)),
+			partHull.transformPosition(new Vector3f(+hx, y0, +hz)),
+			partHull.transformPosition(new Vector3f(-hx, y1, -hz)),
+			partHull.transformPosition(new Vector3f(+hx, y1, -hz)),
+			partHull.transformPosition(new Vector3f(-hx, y1, +hz)),
+			partHull.transformPosition(new Vector3f(+hx, y1, +hz))
+		};
+	}
+
+	private static Matrix4f buildLimbSegmentMatrix(Vector3f originHullM, Vector3f targetHullM) {
+		Vector3f toTarget = new Vector3f(targetHullM).sub(originHullM);
+		float len = toTarget.length();
+		if (!Float.isFinite(len) || len < 1e-4f) {
+			return null;
+		}
+		Vector3f ay = new Vector3f(toTarget).div(-len); // Points from tip back to joint (+Y_local)
+		Vector3f refUp = Math.abs(ay.y) > 0.92f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f ax = refUp.cross(ay, new Vector3f()).normalize();
+		Vector3f az = ax.cross(ay, new Vector3f()).normalize();
+
+		Matrix4f partHull = new Matrix4f();
+		partHull.m00(ax.x).m01(ax.y).m02(ax.z).m03(0.0f);
+		partHull.m10(ay.x).m11(ay.y).m12(ay.z).m13(0.0f);
+		partHull.m20(az.x).m21(az.y).m22(az.z).m23(0.0f);
+		partHull.m30(originHullM.x).m31(originHullM.y).m32(originHullM.z).m33(1.0f);
+		return partHull;
 	}
 
 	private static void emitLimbSegmentCuboid(
@@ -1088,21 +1316,11 @@ public final class Sector0WorldRenderer {
 		Vector3f pos,
 		Vector3f norm
 	) {
-		Vector3f toTarget = new Vector3f(targetHullM).sub(originHullM);
-		float len = toTarget.length();
-		if (!Float.isFinite(len) || len < 1e-4f) {
+		Matrix4f partHull = buildLimbSegmentMatrix(originHullM, targetHullM);
+		if (partHull == null) {
 			return;
 		}
-		Vector3f ay = new Vector3f(toTarget).div(-len); // Points from tip back to joint (+Y_local)
-		Vector3f refUp = Math.abs(ay.y) > 0.92f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
-		Vector3f ax = refUp.cross(ay, new Vector3f()).normalize();
-		Vector3f az = ax.cross(ay, new Vector3f()).normalize();
-
-		Matrix4f partHull = new Matrix4f();
-		partHull.m00(ax.x).m01(ax.y).m02(ax.z).m03(0.0f);
-		partHull.m10(ay.x).m11(ay.y).m12(ay.z).m13(0.0f);
-		partHull.m20(az.x).m21(az.y).m22(az.z).m23(0.0f);
-		partHull.m30(originHullM.x).m31(originHullM.y).m32(originHullM.z).m33(1.0f);
+		float len = originHullM.distance(targetHullM);
 
 		float totalLen = len + tipExtensionM;
 		worldMat.set(pose.pose()).mul(partHull);
