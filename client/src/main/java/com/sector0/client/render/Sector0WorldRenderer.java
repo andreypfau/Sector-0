@@ -2401,6 +2401,69 @@ public final class Sector0WorldRenderer {
 		return false;
 	}
 
+	public static float computeProjectedDecalAngleRad(
+		Vector3f hullLocalDir,
+		Vector3f faceU,
+		Vector3f faceV,
+		float fallbackAngleRad
+	) {
+		float safeFallback = Float.isFinite(fallbackAngleRad) ? fallbackAngleRad : 0.0f;
+		if (hullLocalDir == null || faceU == null || faceV == null) {
+			return safeFallback;
+		}
+		if (!Float.isFinite(hullLocalDir.x) || !Float.isFinite(hullLocalDir.y) || !Float.isFinite(hullLocalDir.z)
+			|| !Float.isFinite(faceU.x) || !Float.isFinite(faceU.y) || !Float.isFinite(faceU.z)
+			|| !Float.isFinite(faceV.x) || !Float.isFinite(faceV.y) || !Float.isFinite(faceV.z)) {
+			return safeFallback;
+		}
+		float du = hullLocalDir.dot(faceU);
+		float dv = hullLocalDir.dot(faceV);
+		float lenSq = du * du + dv * dv;
+		if (!Float.isFinite(lenSq) || lenSq < 1e-6f) {
+			return safeFallback;
+		}
+		float ang = (float) Math.atan2(dv, du);
+		return Float.isFinite(ang) ? ang : safeFallback;
+	}
+
+	public static float[] clampRotatedDecalHalfExtents(
+		float halfU,
+		float halfV,
+		float angleRad,
+		float maxHalfU,
+		float maxHalfV
+	) {
+		float hu = (Float.isFinite(halfU) && halfU > 0.0f) ? halfU : 0.0f;
+		float hv = (Float.isFinite(halfV) && halfV > 0.0f) ? halfV : 0.0f;
+		float maxU = (Float.isFinite(maxHalfU) && maxHalfU > 0.0f) ? maxHalfU : hu;
+		float maxV = (Float.isFinite(maxHalfV) && maxHalfV > 0.0f) ? maxHalfV : hv;
+		float ang = Float.isFinite(angleRad) ? angleRad : 0.0f;
+		float c = Math.abs((float) Math.cos(ang));
+		float s = Math.abs((float) Math.sin(ang));
+		float boxU = c * hu + s * hv;
+		float boxV = s * hu + c * hv;
+		float scale = 1.0f;
+		if (boxU > maxU && boxU > 1e-6f) {
+			scale = Math.min(scale, maxU / boxU);
+		}
+		if (boxV > maxV && boxV > 1e-6f) {
+			scale = Math.min(scale, maxV / boxV);
+		}
+		return new float[] {hu * scale, hv * scale};
+	}
+
+	public static int computeArmorDecalVariant(float[] localPos) {
+		if (localPos == null || localPos.length < 3) {
+			return 0;
+		}
+		int ix = Float.isFinite(localPos[0]) ? Math.round(localPos[0] * 100.0f) : 0;
+		int iy = Float.isFinite(localPos[1]) ? Math.round(localPos[1] * 100.0f) : 0;
+		int iz = Float.isFinite(localPos[2]) ? Math.round(localPos[2] * 100.0f) : 0;
+		int h = ix * 374761393 + iy * 668265263 + iz * 1442695041;
+		h = (h ^ (h >>> 13)) * 1274126177;
+		return Math.floorMod(h ^ (h >>> 16), 3);
+	}
+
 	private static void submitVehicleHitDecals(
 		PoseStack poseStack,
 		SubmitNodeCollector collector,
@@ -2426,6 +2489,7 @@ public final class Sector0WorldRenderer {
 				Matrix3f baseNorm = pose.normal();
 				Vector3f center = new Vector3f();
 				Vector3f normal = new Vector3f();
+				Vector3f hullDir = new Vector3f();
 				Vector3f worldNorm = new Vector3f();
 				Vector3f t1 = new Vector3f();
 				Vector3f t2 = new Vector3f();
@@ -2453,33 +2517,39 @@ public final class Sector0WorldRenderer {
 					float baseR = Math.clamp(d.caliberMm() * 0.0036f, 0.14f, 0.48f);
 					boolean ricochet = d.kind() == ImpactKind.RICOCHET;
 					boolean nonPen = d.kind() == ImpactKind.NON_PENETRATION;
-					float halfU = ricochet ? baseR * 1.40f : (nonPen ? baseR * 1.08f : baseR);
-					float halfV = ricochet ? baseR * 0.56f : (nonPen ? baseR * 1.08f : baseR);
+					float desiredHalfU = ricochet ? baseR * 1.40f : (nonPen ? baseR * 1.08f : baseR);
+					float desiredHalfV = ricochet ? baseR * 0.56f : (nonPen ? baseR * 1.08f : baseR);
 					ProjectedDecalSurface proj = projectDecalOntoVisualFace(
-						geo, spec, hullBones, d.parentBone(), center, normal, halfU, halfV
+						geo, spec, hullBones, d.parentBone(), center, normal, desiredHalfU, desiredHalfV
 					);
 					if (proj == null) {
 						continue;
 					}
 					center.set(proj.center());
 					normal.set(proj.normal());
-					halfU = proj.maxHalfU();
-					halfV = proj.maxHalfV();
 					baseNorm.transform(worldNorm.set(normal)).normalize();
 					t1.set(proj.faceU());
 					t2.set(proj.faceV());
-					float[] uv = ricochet
-						? com.sector0.client.vfx.DecalTextureAtlas.armorRicochetUvBounds()
-						: (nonPen
-							? com.sector0.client.vfx.DecalTextureAtlas.armorCraterUvBounds()
-							: com.sector0.client.vfx.DecalTextureAtlas.armorHoleUvBounds());
-					float rotAng = ricochet ? 0.0f : decalAngleRad(lp, false);
-					// Only rotate freely when the face has full diagonal clearance so corners never overhang plate edges.
-					if (proj.allowRotate() && Math.min(halfU, halfV) >= Math.max(halfU, halfV) * 0.85f) {
-						rotateDecalBasis(t1, t2, rotAng, rt1, rt2);
+					int variant = computeArmorDecalVariant(lp);
+					float[] uv = com.sector0.client.vfx.DecalTextureAtlas.armorDecalUvBounds(
+						d.shellStyle(), d.kind(), variant
+					);
+					float rotAng;
+					if (ricochet) {
+						bm.transformDirection(hullDir.set(d.localDir()));
+						rotAng = computeProjectedDecalAngleRad(hullDir, t1, t2, decalAngleRad(lp, true));
 					} else {
-						rt1.set(t1);
-						rt2.set(t2);
+						rotAng = decalAngleRad(lp, false);
+					}
+					float[] clamped = clampRotatedDecalHalfExtents(
+						desiredHalfU, desiredHalfV, rotAng, proj.maxHalfU(), proj.maxHalfV()
+					);
+					float halfU = clamped[0];
+					float halfV = clamped[1];
+					rotateDecalBasis(t1, t2, rotAng, rt1, rt2);
+					if (ricochet && proj.allowRotate()) {
+						// Subtle forward scrape nudge when plate has diagonal clearance so gouge leads impact point.
+						center.fma(halfU * 0.15f, rt1);
 					}
 					int tint = flirActive ? 0xFFEAEAEA : 0xFFFFFFFF;
 					int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : vehicleLight;
@@ -2554,21 +2624,25 @@ public final class Sector0WorldRenderer {
 			);
 		}
 
-		// 3) Depth-tested additive incandescent molten steel rim on fresh hits (0..10 s) preserving pitch-black hollow core.
+		// 3) Depth-tested additive incandescent molten rim (0..10 s) and heavy (>=40 mm) ricochet friction scrape (0..3 s).
 		boolean anyHot = false;
 		for (TimedHitDecal td : decals) {
-			if (td.decal().kind() != ImpactKind.RICOCHET && td.ageSeconds(frameNs) < 10.0f) {
+			VehicleHitDecal d = td.decal();
+			float age = td.ageSeconds(frameNs);
+			boolean hotRicochet = d.kind() == ImpactKind.RICOCHET && d.caliberMm() >= 40.0f && age < 3.0f;
+			boolean hotRim = d.kind() != ImpactKind.RICOCHET && age < 10.0f;
+			if (hotRicochet || hotRim) {
 				anyHot = true;
 				break;
 			}
 		}
 		if (anyHot) {
-			float[] hotUv = com.sector0.client.vfx.DecalTextureAtlas.armorHotRimUvBounds();
 			translucentOrder.submitCustomGeometry(poseStack, RenderTypes.eyes(decalAtlas.armorDamageAtlasTextureId()), (pose, vc) -> {
 				Matrix4f basePose = pose.pose();
 				Matrix3f baseNorm = pose.normal();
 				Vector3f center = new Vector3f();
 				Vector3f normal = new Vector3f();
+				Vector3f hullDir = new Vector3f();
 				Vector3f worldNorm = new Vector3f();
 				Vector3f t1 = new Vector3f();
 				Vector3f t2 = new Vector3f();
@@ -2577,11 +2651,16 @@ public final class Sector0WorldRenderer {
 				Vector3f v = new Vector3f();
 				for (TimedHitDecal td : decals) {
 					VehicleHitDecal d = td.decal();
-					if (d.kind() == ImpactKind.RICOCHET || shouldCullBoneForFirstPersonOptic(geo, d.parentBone(), cullRole)) {
+					if (shouldCullBoneForFirstPersonOptic(geo, d.parentBone(), cullRole)) {
 						continue;
 					}
+					boolean ricochet = d.kind() == ImpactKind.RICOCHET;
 					float age = td.ageSeconds(frameNs);
-					if (age >= 10.0f) {
+					if (ricochet) {
+						if (d.caliberMm() < 40.0f || age >= 3.0f) {
+							continue;
+						}
+					} else if (age >= 10.0f) {
 						continue;
 					}
 					Matrix4f bm = hullBones.get(d.parentBone());
@@ -2597,9 +2676,12 @@ public final class Sector0WorldRenderer {
 					} else {
 						normal.normalize();
 					}
-					float r = Math.clamp(d.caliberMm() * 0.0036f, 0.14f, 0.48f);
+					float baseR = Math.clamp(d.caliberMm() * 0.0036f, 0.14f, 0.48f);
+					boolean nonPen = d.kind() == ImpactKind.NON_PENETRATION;
+					float desiredHalfU = ricochet ? baseR * 1.40f : (nonPen ? baseR * 1.08f : baseR);
+					float desiredHalfV = ricochet ? baseR * 0.56f : (nonPen ? baseR * 1.08f : baseR);
 					ProjectedDecalSurface proj = projectDecalOntoVisualFace(
-						geo, spec, hullBones, d.parentBone(), center, normal, r, r
+						geo, spec, hullBones, d.parentBone(), center, normal, desiredHalfU, desiredHalfV
 					);
 					if (proj == null) {
 						continue;
@@ -2609,16 +2691,33 @@ public final class Sector0WorldRenderer {
 					baseNorm.transform(worldNorm.set(normal)).normalize();
 					t1.set(proj.faceU());
 					t2.set(proj.faceV());
-					if (proj.allowRotate()
-						&& Math.min(proj.maxHalfU(), proj.maxHalfV()) >= Math.max(proj.maxHalfU(), proj.maxHalfV()) * 0.85f) {
-						rotateDecalBasis(t1, t2, decalAngleRad(lp, false), rt1, rt2);
+					float rotAng;
+					if (ricochet) {
+						bm.transformDirection(hullDir.set(d.localDir()));
+						rotAng = computeProjectedDecalAngleRad(hullDir, t1, t2, decalAngleRad(lp, true));
 					} else {
-						rt1.set(t1);
-						rt2.set(t2);
+						rotAng = decalAngleRad(lp, false);
 					}
-					float heat = Math.clamp(1.0f - age / 10.0f, 0.0f, 1.0f);
-					int glowCol = scaleRgbAndAlpha(computeHitDecalColorArgb(d.kind(), age, flirActive), heat * 0.95f);
-					emitTexturedDecalPatch(vc, basePose, center, normal, worldNorm, rt1, rt2, 0.020f, proj.maxHalfU(), proj.maxHalfV(), hotUv, glowCol, LightCoordsUtil.FULL_BRIGHT, v);
+					float[] clamped = clampRotatedDecalHalfExtents(
+						desiredHalfU, desiredHalfV, rotAng, proj.maxHalfU(), proj.maxHalfV()
+					);
+					rotateDecalBasis(t1, t2, rotAng, rt1, rt2);
+					if (ricochet && proj.allowRotate()) {
+						center.fma(clamped[0] * 0.15f, rt1);
+					}
+					float[] hotUv = com.sector0.client.vfx.DecalTextureAtlas.armorHotRimUvBounds(
+						d.shellStyle(), d.kind()
+					);
+					int glowCol;
+					if (ricochet) {
+						float u = Math.clamp(1.0f - age / 3.0f, 0.0f, 1.0f);
+						float heat = u * u;
+						glowCol = scaleRgbAndAlpha(flirActive ? 0xFFFFFFFF : 0xFFFF9832, heat * 0.90f);
+					} else {
+						float heat = Math.clamp(1.0f - age / 10.0f, 0.0f, 1.0f);
+						glowCol = scaleRgbAndAlpha(computeHitDecalColorArgb(d.kind(), age, flirActive), heat * 0.95f);
+					}
+					emitTexturedDecalPatch(vc, basePose, center, normal, worldNorm, rt1, rt2, 0.020f, clamped[0], clamped[1], hotUv, glowCol, LightCoordsUtil.FULL_BRIGHT, v);
 				}
 			});
 		}
