@@ -86,7 +86,7 @@ impl AnisotropicBasis {
         let (fwd, right, grazing) = if horiz_len > 1e-4 {
             let f = [dir[0] / horiz_len, dir[2] / horiz_len];
             let r = [-f[1], f[0]];
-            let g = (1.0 - (-dir[1]).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let g = (1.0 - dir[1].abs().clamp(0.0, 1.0)).clamp(0.0, 1.0);
             (f, r, g)
         } else {
             ([0.0, -1.0], [1.0, 0.0], 0.0)
@@ -321,14 +321,15 @@ pub fn resolve_he_explosion_with_options(
             }
         }
 
-        // Preserve a 1-block scorched soil cushion over bedrock once upper soil layers were excavated,
-        // without blocking excavation on a 1-block-thin soil layer directly over bedrock.
+        // Preserve a 1-block scorched soil cushion over bedrock whenever soil exists or previously existed
+        // above `pos`, while still allowing a 1-block-thin soil layer directly over bedrock to excavate.
         let above = [pos[0], pos[1].saturating_add(1), pos[2]];
         let below = [pos[0], pos[1].saturating_sub(1), pos[2]];
         let cushion_over_bedrock = world.strength(below) == BlockStrengthClass::Indestructible
-            && (broken_set.contains(&above)
-                || (world.strength(above) == BlockStrengthClass::Air
-                    && orig_surface_y.is_some_and(|sy| sy > pos[1])));
+            && (world.strength(above) != BlockStrengthClass::Air
+                || broken_set.contains(&above)
+                || orig_surface_y.is_some_and(|sy| sy > pos[1])
+                || journal.original_block_state(above).is_some());
         if cushion_over_bedrock {
             surviving_blocked.insert(pos);
             continue;
@@ -389,7 +390,7 @@ pub fn resolve_he_explosion_with_options(
 
                 let d_sq = dist_sq_to_voxel(center, pos);
                 let (eff_horiz, _) = basis.eff_distances(pos);
-                let within_soil_band = r_crater > 0.0 && eff_horiz <= r_crater + 1.6 && y <= cy + 1;
+                let within_soil_band = r_crater > 0.0 && eff_horiz <= r_crater + 1.6 && y <= cy;
                 if d_sq > decal_radius_sq && !within_soil_band {
                     continue;
                 }
@@ -460,11 +461,11 @@ pub fn resolve_he_explosion_with_options(
                         BlockStrengthClass::BrickWall | BlockStrengthClass::ReinforcedConcrete
                     ) && has_blast_facing_vertical
                         && dist <= wall_crack_radius
-                        && (y > cy || !within_soil_band);
+                        && (y > cy || !within_soil_band || (!borders_broken && !up_exposed));
 
                     let material = if masonry_wall_candidate && has_clear_ray() {
                         Some(CraterSurfaceMaterial::CrackedMasonry)
-                    } else if within_soil_band && y <= cy {
+                    } else if within_soil_band && (borders_broken || has_clear_ray()) {
                         if (y <= cy.saturating_sub(1) && above_broken)
                             || (borders_broken && eff_horiz <= 0.72 * r_crater)
                         {
@@ -521,9 +522,9 @@ pub fn resolve_he_explosion_with_options(
                     if !is_wall_or_hard {
                         // Soft crater floor / ground: sparse ~35% BlastScorch inside core, no outer ShrapnelChips.
                         let in_soft_core = if r_crater > 0.0 {
-                            face_borders_broken || eff_horiz <= 0.78 * r_crater
+                            face_borders_broken || (eff_horiz <= 0.78 * r_crater && has_clear_ray())
                         } else {
-                            dist <= 0.65 * radius
+                            dist <= 0.65 * radius && has_clear_ray()
                         };
                         if in_soft_core && roll < 0.35 {
                             insert_decal(&mut decal_map, pos, face, DecalKind::BlastScorch);

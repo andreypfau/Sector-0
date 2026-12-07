@@ -585,6 +585,59 @@ fn bedrock_cushion_preserves_scorched_floor_above_indestructible_and_still_break
         "surviving bedrock cushion [0,-63,0] must become ScorchedCore"
     );
 
+    // Follow-up crater-floor blasts (y=-62.0 and y=-62.5) must ALSO preserve the y=-63 cushion
+    // across both already-exposed floor and intact adjacent 3-block rim columns.
+    world3.apply_broken(&res3.broken_blocks);
+    for (idx, cy) in [-62.0_f64, -62.5_f64].into_iter().enumerate() {
+        let follow = resolve_he_explosion_with_options(
+            &world3,
+            &mut journal3,
+            [1.5, cy, 0.5],
+            10.4,
+            4,
+            ExplosionOptions {
+                in_dir: [0.0, -1.0, 0.0],
+                seed: 20 + idx as u64,
+            },
+        );
+        assert!(
+            !follow.broken_blocks.iter().any(|p| p[1] <= -63),
+            "follow-up crater blast at cy={cy} broke y=-63 cushion or bedrock: {:?}",
+            follow.broken_blocks
+        );
+        world3.apply_broken(&follow.broken_blocks);
+    }
+
+    // Grounded indestructible bunker wall shields blocks behind it from soil replacement and decals.
+    let mut shielded_world = flat_terrain_world();
+    for y in 60..=67 {
+        for z in -10..=10 {
+            shielded_world.set([1, y, z], BlockStrengthClass::Indestructible, 99);
+        }
+    }
+    let mut shielded_journal = SectorRestoreJournal::new();
+    let shielded_res = resolve_he_explosion_with_options(
+        &shielded_world,
+        &mut shielded_journal,
+        [-0.5, 64.5, 0.5],
+        6.0,
+        3,
+        ExplosionOptions {
+            in_dir: [0.0, -1.0, 0.0],
+            seed: 55,
+        },
+    );
+    assert!(
+        !shielded_res.replaced_blocks.iter().any(|r| r.pos[0] >= 2),
+        "soil replacement must not leak behind Indestructible wall: {:?}",
+        shielded_res.replaced_blocks
+    );
+    assert!(
+        !shielded_res.decals.iter().any(|d| d.pos[0] >= 2),
+        "decals must not leak behind Indestructible wall: {:?}",
+        shielded_res.decals
+    );
+
     // 2) Review Focus #1: 1-block dirt (y=-63) directly over bedrock (y=-64) MUST still break.
     let mut world1 = TestWorld::new();
     for x in -8..=8 {

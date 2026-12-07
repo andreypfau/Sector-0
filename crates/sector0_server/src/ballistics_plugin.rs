@@ -283,11 +283,12 @@ pub fn shell_decal_style(shell: &ShellDef) -> u8 {
 
 /// Computes actual external detonation yield (`kg` TNT eq.) at the impact point for `0x05`.
 pub fn external_detonation_tnt_kg(shell: &ShellDef, kind: ImpactKind, ricocheted: bool) -> f32 {
-    let shell_tnt = if !ricocheted && shell_explosion_params(shell).is_some() {
-        shell.explosive_mass_kg.max(0.0)
-    } else {
-        0.0
-    };
+    let shell_tnt =
+        if !ricocheted && kind != ImpactKind::Ricochet && shell_explosion_params(shell).is_some() {
+            shell.explosive_mass_kg.max(0.0)
+        } else {
+            0.0
+        };
     if kind == ImpactKind::TurretToss {
         shell_tnt.max(12.0)
     } else {
