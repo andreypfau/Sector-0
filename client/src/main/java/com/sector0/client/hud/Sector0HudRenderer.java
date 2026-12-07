@@ -662,7 +662,27 @@ public final class Sector0HudRenderer {
 			renderConcussionFlash(gfx, vehicle.concussionAlpha(), screenW, screenH);
 		}
 
-		renderDualReticle(gfx, client, cam, viewProj, interp, activeWeapon, curr, optics, layout.reticle(), penPreview, fovDeg, screenW, screenH);
+		if (optics.firstPersonOptics() || !optics.isNonAimingCameraMode()) {
+			renderDualReticle(gfx, client, cam, viewProj, interp, activeWeapon, curr, optics, layout.reticle(), penPreview, fovDeg, screenW, screenH);
+		}
+		if (optics.isFirstPersonCab() && seatDef != null && client.player != null) {
+			float hullRelYawDeg = VehicleInputController.computeHullRelativeYawDeg(interp, client.player.getYRot());
+			String cabDoorPrompt = VehicleInputController.computeInsideCabDoorPrompt(
+				vehicle, va, seatDef, optics, hullRelYawDeg,
+				controller.cabDoorsKeyLabel(), controller.isInsideCabDoorPromptAllowed(vehicle)
+			).orElse(null);
+			if (cabDoorPrompt != null) {
+				int pW = Math.min(Math.max(88, screenW - 24), Math.max(88, font.width(cabDoorPrompt) + 16));
+				int pH = 15;
+				int pY = screenH / 2 + 22;
+				if (layout.quadrant() != null) {
+					pY = Math.min(pY, layout.quadrant().y() - pH - 4);
+				} else if (layout.weaponBar() != null) {
+					pY = Math.min(pY, layout.weaponBar().y() - pH - 4);
+				}
+				renderEnterPrompt(gfx, font, cabDoorPrompt, new HudRect("cab_door_prompt", (screenW - pW) / 2, pY, pW, pH));
+			}
+		}
 		renderCompass(gfx, font, cam, interp, layout.compass());
 		renderHologramAndTelemetry(gfx, font, cam, va, interp, seatDef, curr, layout.hologram(), layout.telemetry());
 		if (layout.quadrant() != null && spec.indirectFire() != null) {
@@ -707,15 +727,25 @@ public final class Sector0HudRenderer {
 		gfx.horizontalLine(rect.x(), rect.x() + rect.w() - 1, rect.y() + rect.h() - 1, 0x9956C8E8);
 
 		int ty = rect.y() + 4;
-		if (prompt.startsWith("[F]")) {
-			String keyPart = "[F]";
-			String rest = prompt.substring(3);
-			int totalW = font.width(prompt);
-			int sx = rect.x() + (rect.w() - totalW) / 2;
-			gfx.text(font, keyPart, sx, ty, COLOR_WARN);
-			gfx.text(font, rest, sx + font.width(keyPart), ty, TEXT_BRIGHT);
-		} else {
-			gfx.centeredText(font, prompt, rect.x() + rect.w() / 2, ty, TEXT_BRIGHT);
+		int totalW = font.width(prompt);
+		int cursorX = rect.x() + (rect.w() - totalW) / 2;
+		int i = 0;
+		while (i < prompt.length()) {
+			if (prompt.charAt(i) == '[') {
+				int close = prompt.indexOf(']', i + 1);
+				if (close > i + 1) {
+					String keyPart = prompt.substring(i, close + 1);
+					gfx.text(font, keyPart, cursorX, ty, COLOR_WARN);
+					cursorX += font.width(keyPart);
+					i = close + 1;
+					continue;
+				}
+			}
+			int nextBracket = prompt.indexOf('[', i + 1);
+			String chunk = nextBracket < 0 ? prompt.substring(i) : prompt.substring(i, nextBracket);
+			gfx.text(font, chunk, cursorX, ty, TEXT_BRIGHT);
+			cursorX += font.width(chunk);
+			i += chunk.length();
 		}
 	}
 

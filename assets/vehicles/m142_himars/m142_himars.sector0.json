@@ -460,7 +460,7 @@
       "id": "driver_main",
       "role": "driver_main",
       "parent_bone": "cab",
-      "eye_pos": [10.75, 38.6, -47.0],
+      "eye_pos": [10.5, 39.8, -39.0],
       "seat_pos": [10.75, 31.5, -40.5],
       "optic_id": "himars_fire_control"
     },
@@ -468,7 +468,7 @@
       "id": "gunner_override",
       "role": "gunner_override",
       "parent_bone": "cab",
-      "eye_pos": [0.0, 38.6, -47.0],
+      "eye_pos": [0.0, 39.8, -39.0],
       "seat_pos": [0.0, 31.5, -40.5],
       "optic_id": "himars_fire_control"
     },
@@ -476,7 +476,7 @@
       "id": "commander_sight",
       "role": "commander_sight",
       "parent_bone": "cab",
-      "eye_pos": [-10.75, 39.0, -47.0],
+      "eye_pos": [-10.5, 39.8, -39.0],
       "seat_pos": [-10.75, 31.5, -40.5],
       "optic_id": "himars_fire_control"
     }

@@ -45,6 +45,13 @@ pub fn solve_track_links(
     let iy = sanitize_coord(side.idler_center[1], 14.0);
     let sz = sanitize_coord(side.sprocket_center[2], 50.0);
     let sy = sanitize_coord(side.sprocket_center[1], 14.0);
+    // Order the two end-drums by hull Z (-Z front, +Z rear) so both rear-sprocket hulls
+    // and front-sprocket hulls (e.g. PzH 2000) build a non-crossing closed loop.
+    let (front_z, front_y, r_front, rear_z, rear_y, r_rear) = if iz <= sz {
+        (iz, iy, r_idler, sz, sy, r_sprocket)
+    } else {
+        (sz, sy, r_sprocket, iz, iy, r_idler)
+    };
 
     let travel_up = if side.suspension_travel_up.is_finite() {
         side.suspension_travel_up.max(0.0)
@@ -88,8 +95,8 @@ pub fn solve_track_links(
     wheel_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     if wheel_pts.is_empty() {
-        loop_pts.push((iz, iy - r_idler));
-        loop_pts.push((sz, sy - r_sprocket));
+        loop_pts.push((front_z, front_y - r_front));
+        loop_pts.push((rear_z, rear_y - r_rear));
     } else {
         // Mirror client TrackSplineSolver: insert catenary sag between drooped roadwheels
         // (gaps, trenches, airborne drops) while keeping the lower run taut on flat ground.
@@ -109,32 +116,35 @@ pub fn solve_track_links(
         }
     }
 
-    // Rear sprocket arc: angle 0 = +Z rear, +PI/2 = +Y top, -PI/2 = -Y bottom.
+    // Rear end-drum arc: angle 0 = +Z rear, +PI/2 = +Y top, -PI/2 = -Y bottom.
     const SPROCKET_STEPS: usize = 6;
     for step in 0..=SPROCKET_STEPS {
         let t = step as f32 / SPROCKET_STEPS as f32;
         let angle = -0.35 * std::f32::consts::PI + t * (0.85 * std::f32::consts::PI);
-        loop_pts.push((sz + r_sprocket * angle.cos(), sy + r_sprocket * angle.sin()));
+        loop_pts.push((rear_z + r_rear * angle.cos(), rear_y + r_rear * angle.sin()));
     }
 
-    // Upper return run from sprocket top to idler top with catenary-like sag.
+    // Upper return run from rear drum top to front drum top with catenary-like sag.
     const UPPER_STEPS: usize = 8;
-    let start_y = sy + r_sprocket;
-    let end_y = iy + r_idler;
+    let start_y = rear_y + r_rear;
+    let end_y = front_y + r_front;
     for step in 1..UPPER_STEPS {
         let t = step as f32 / UPPER_STEPS as f32;
-        let z = sz + (iz - sz) * t;
+        let z = rear_z + (front_z - rear_z) * t;
         let sag = 4.0 * t * (1.0 - t) * upper_sag;
         let y = start_y + (end_y - start_y) * t - sag;
         loop_pts.push((z, y));
     }
 
-    // Front idler arc: +PI/2 (top) -> PI (-Z front) -> +1.35*PI (lower-front tangent).
+    // Front end-drum arc: +PI/2 (top) -> PI (-Z front) -> +1.35*PI (lower-front tangent).
     const IDLER_STEPS: usize = 7;
     for step in 0..=IDLER_STEPS {
         let t = step as f32 / IDLER_STEPS as f32;
         let angle = 0.5 * std::f32::consts::PI + t * (0.85 * std::f32::consts::PI);
-        loop_pts.push((iz + r_idler * angle.cos(), iy + r_idler * angle.sin()));
+        loop_pts.push((
+            front_z + r_front * angle.cos(),
+            front_y + r_front * angle.sin(),
+        ));
     }
 
     let Some(first) = loop_pts.first().copied() else {
@@ -204,4 +214,38 @@ fn sanitize_radius(r: f32) -> f32 {
 
 fn sanitize_coord(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v } else { fallback }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sector0_data::vehicle::parse_vehicle_spec;
+
+    #[test]
+    fn front_sprocket_track_pzh_2000_does_not_cross_into_figure_eight() {
+        let raw = include_str!("../../../assets/vehicles/pzh_2000/pzh_2000.sector0.json");
+        let spec = parse_vehicle_spec(raw).expect("parse pzh_2000 spec");
+        let tracks = spec.tracks_left.as_ref().expect("pzh_2000 tracks_left");
+        let links = solve_track_links(tracks, &[0.0; 7], 0.0);
+        // Perimeter around Z=[-54..54], Y=[0.7..19.2] is ~265 u -> ~106 links (a twisted X-loop exceeds 380 u / 150 links).
+        assert!(
+            (95..=120).contains(&links.len()),
+            "unexpected PzH 2000 link count: {}",
+            links.len()
+        );
+        // No adjacent link should jump across the hull diagonally.
+        for pair in links.windows(2) {
+            let dist = (pair[1].local_pos - pair[0].local_pos).length();
+            assert!(dist < 4.5, "adjacent link gap too large: {dist}");
+        }
+        // Upper run should stay above mid-height (Y > 14 u) between wheels (|Z| < 42 u).
+        let mid_links_in_x_band = links
+            .iter()
+            .filter(|l| l.local_pos.z.abs() < 35.0 && l.local_pos.y > 4.0 && l.local_pos.y < 14.0)
+            .count();
+        assert_eq!(
+            mid_links_in_x_band, 0,
+            "found diagonal mid-height links indicating X-crossed track"
+        );
+    }
 }

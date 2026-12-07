@@ -1,6 +1,7 @@
 package com.sector0.client.input;
 
 import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.DeployKind;
 import com.sector0.client.model.VehicleSpec.IndirectFireSpec;
@@ -31,6 +32,7 @@ import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleInput;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.InterpolationMath;
+import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
@@ -110,7 +112,10 @@ public final class VehicleInputController {
 		float[] lookDir,
 		boolean hasExplicitLookTarget,
 		int explicitLookTargetVehicleId,
-		int localPlayerEntityId
+		int localPlayerEntityId,
+		boolean cabDoorsPressed,
+		boolean rmbBoardPressed,
+		boolean enterExitSharesCabDoorsKey
 	) {
 		public InputSnapshot {
 			aimWorld = sanitizeAimWorld(aimWorld);
@@ -168,6 +173,9 @@ public final class VehicleInputController {
 			private boolean hasExplicitLookTarget;
 			private int explicitLookTargetVehicleId = -1;
 			private int localPlayerEntityId;
+			private boolean cabDoorsPressed;
+			private boolean rmbBoardPressed;
+			private boolean enterExitSharesCabDoorsKey;
 
 			public Builder forward(boolean v) { this.forward = v; return this; }
 			public Builder backward(boolean v) { this.backward = v; return this; }
@@ -227,6 +235,9 @@ public final class VehicleInputController {
 				return this;
 			}
 			public Builder localPlayerEntityId(int v) { this.localPlayerEntityId = v; return this; }
+			public Builder cabDoorsPressed(boolean v) { this.cabDoorsPressed = v; return this; }
+			public Builder rmbBoardPressed(boolean v) { this.rmbBoardPressed = v; return this; }
+			public Builder enterExitSharesCabDoorsKey(boolean v) { this.enterExitSharesCabDoorsKey = v; return this; }
 
 			public InputSnapshot build() {
 				double ex = eyeSet ? eyeX : playerX;
@@ -249,7 +260,7 @@ public final class VehicleInputController {
 					aimWorld, playerX, playerY, playerZ,
 					ex, ey, ez, lookDir,
 					hasExplicitLookTarget, explicitLookTargetVehicleId,
-					localPlayerEntityId
+					localPlayerEntityId, cabDoorsPressed, rmbBoardPressed, enterExitSharesCabDoorsKey
 				);
 			}
 		}
@@ -293,6 +304,12 @@ public final class VehicleInputController {
 	private SpotFeedback observedSpotFeedback;
 	private long spotCooldownUntilMs = Long.MIN_VALUE;
 	private long lastSpotFeedbackAtMs = Long.MIN_VALUE;
+	private String enterExitKeyLabel = "E";
+	private String cabDoorsKeyLabel = "F";
+	private boolean enterExitSharesCabDoorsKey;
+	private boolean cabDoorsSharesFpeKey;
+	private boolean lookTargetLeftSide = true;
+	private boolean pendingCabDoorSound;
 
 	public VehicleInputController(
 		ClientWorldState worldState,
@@ -317,6 +334,7 @@ public final class VehicleInputController {
 	public void tick(InputSnapshot input, long nowMs) {
 		Objects.requireNonNull(input, "input");
 		this.localPlayerEntityId = input.localPlayerEntityId();
+		this.enterExitSharesCabDoorsKey = input.enterExitSharesCabDoorsKey();
 		this.worldState.setLocalPlayerEntityId(input.localPlayerEntityId());
 		reconcileState(input.localPlayerEntityId());
 		syncSpotFeedback(nowMs);
@@ -346,19 +364,56 @@ public final class VehicleInputController {
 			));
 		}
 
-		if (input.enterExitPressed()) {
-			if (seatOpt.isPresent()) {
-				SeatBinding seat = seatOpt.get();
-				worldState.vehicle(seat.vehicleId()).ifPresent(v -> pendingExitPos = computeLocalExitPosition(v));
-				sink.accept(new SeatAction(SeatActionKind.EXIT, seat.vehicleId(), seat.seatId()));
-				unseatAndReset();
+		if (seatOpt.isEmpty()) {
+			VehicleClientEntity target = lookTargetVehicle().orElse(null);
+			VehicleAssets targetAssets = target != null ? resolveAssets(target.specId()) : null;
+			if (target != null && hasCabDoors(targetAssets)) {
+				boolean leftSide = isPlayerOnLeftDoorSide(target, null, input.playerX(), input.playerY(), input.playerZ());
+				lookTargetLeftSide = leftSide;
+				boolean doorOpen = target.isCabDoorOpen(leftSide);
+				if (!doorOpen) {
+					if (input.cabDoorsPressed() || (input.enterExitPressed() && input.enterExitSharesCabDoorsKey())) {
+						target.toggleCabDoor(leftSide);
+						pendingCabDoorSound = true;
+					}
+					return;
+				}
+				if (input.rmbBoardPressed() || (input.enterExitPressed() && !input.enterExitSharesCabDoorsKey())) {
+					VehicleSpec targetSpec = targetAssets.spec();
+					String seatId = pickCabSideEntrySeatId(
+						targetSpec, leftSide, input.shiftHeld(),
+						worldState.seatOccupants(target.vehicleId()), input.localPlayerEntityId()
+					);
+					if (tryEnterVehicleSeat(target, targetAssets, seatId, nowMs)) {
+						target.setCabDoorOpen(leftSide, false);
+					}
+					return;
+				}
+				if (input.cabDoorsPressed()) {
+					target.toggleCabDoor(leftSide);
+					pendingCabDoorSound = true;
+				}
 				return;
 			}
-			tryEnterLookTargetVehicle(input, nowMs);
+			if (input.enterExitPressed()) {
+				tryEnterLookTargetVehicle(input, nowMs);
+			}
 			return;
 		}
 
-		if (seatOpt.isEmpty()) {
+		if (input.enterExitPressed()) {
+			SeatBinding seat = seatOpt.get();
+			worldState.vehicle(seat.vehicleId()).ifPresent(v -> {
+				pendingExitPos = computeLocalExitPosition(v);
+				VehicleAssets va = resolveAssets(v.specId());
+				SeatDef exitSeatDef = va == null ? null : va.spec().findSeat(seat.seatId()).orElse(null);
+				if (hasCabDoors(va) && OpticsState.hasCabInterior(va, exitSeatDef)) {
+					boolean leftDoor = !"commander_sight".equals(seat.seatId());
+					v.swingCabDoorForExit(leftDoor, nowMs);
+				}
+			});
+			sink.accept(new SeatAction(SeatActionKind.EXIT, seat.vehicleId(), seat.seatId()));
+			unseatAndReset();
 			return;
 		}
 
@@ -369,7 +424,15 @@ public final class VehicleInputController {
 			return;
 		}
 
-		VehicleSpec spec = resolveSpec(vehicle.specId());
+		VehicleAssets vehicleAssets = resolveAssets(vehicle.specId());
+		VehicleSpec spec = vehicleAssets != null ? vehicleAssets.spec() : null;
+		SeatDef preSwitchSeatDef = spec == null ? null : spec.findSeat(seat.seatId()).orElse(null);
+
+		if (input.cabDoorsPressed() && hasCabDoors(vehicleAssets) && OpticsState.hasCabInterior(vehicleAssets, preSwitchSeatDef)) {
+			boolean leftDoor = !"commander_sight".equals(seat.seatId());
+			vehicle.toggleCabDoor(leftDoor);
+			pendingCabDoorSound = true;
+		}
 
 		if (input.cycleSeatNextPressed() || input.cycleSeatPrevPressed()) {
 			int step = input.cycleSeatNextPressed() ? 1 : -1;
@@ -400,6 +463,7 @@ public final class VehicleInputController {
 						nextSeatDef != null ? nextSeatDef.role() : null
 					);
 					optics.clampToOptic(nextOptic);
+					optics.clampVehicleCameraMode(OpticsState.hasCabInterior(vehicleAssets, nextSeatDef));
 					sink.accept(new SeatAction(SeatActionKind.SWITCH_SEAT, seat.vehicleId(), nextSeatId));
 				}
 			}
@@ -412,6 +476,7 @@ public final class VehicleInputController {
 			activeOptic != null ? activeOptic.id() : "",
 			activeSeatDef != null ? activeSeatDef.role() : null
 		);
+		optics.clampVehicleCameraMode(OpticsState.hasCabInterior(vehicleAssets, activeSeatDef));
 
 		if (input.headlightsTogglePressed()) {
 			headlightsOn = !headlightsOn;
@@ -449,7 +514,7 @@ public final class VehicleInputController {
 		if (input.scrollZoomDelta() != 0) {
 			if (optics.firstPersonOptics()) {
 				optics.stepZoomClamped(activeOptic, Integer.signum(input.scrollZoomDelta()));
-			} else {
+			} else if (!optics.isFirstPersonCab()) {
 				optics.adjustThirdPersonZoom(input.scrollZoomDelta());
 			}
 		}
@@ -476,7 +541,7 @@ public final class VehicleInputController {
 			}
 			aimWorld = lastAimWorld;
 			effectiveFirePrimary = false;
-		} else if (optics.isFreeLookActive()) {
+		} else if (optics.isFreeLookActive() || optics.isNonAimingCameraMode()) {
 			aimWorld = lastAimWorld;
 			commanderAimWorld = aimWorld;
 		} else {
@@ -598,7 +663,8 @@ public final class VehicleInputController {
 			unseatAndReset();
 			return;
 		}
-		VehicleSpec spec = resolveSpec(veh.get().specId());
+		VehicleAssets va = resolveAssets(veh.get().specId());
+		VehicleSpec spec = va != null ? va.spec() : null;
 		SeatDef activeSeatDef = spec == null ? null : spec.findSeat(seat.get().seatId()).orElse(null);
 		OpticDef activeOptic = resolveOptic(spec, seat.get().seatId()).orElse(null);
 		optics.setActiveSeatContext(
@@ -606,6 +672,7 @@ public final class VehicleInputController {
 			activeOptic != null ? activeOptic.id() : "",
 			activeSeatDef != null ? activeSeatDef.role() : null
 		);
+		optics.clampVehicleCameraMode(OpticsState.hasCabInterior(va, activeSeatDef));
 	}
 
 	/**
@@ -624,15 +691,173 @@ public final class VehicleInputController {
 		return worldState.vehicle(lookTargetVehicleId).filter(v -> !v.isKnockedOut());
 	}
 
+	public static boolean hasCabDoors(VehicleAssets va) {
+		return va != null
+			&& (va.geo().findBone("door_left").isPresent() || va.geo().findBone("door_right").isPresent());
+	}
+
 	/**
-	 * HUD boarding prompt when looking at an enterable vehicle within reach, e.g. {@code "[F] Enter M1A2 SEPv3 Abrams"}.
+	 * Determines whether a world position lies on the left ({@code door_left} / {@code driver_main}, hull-local {@code X <= 0})
+	 * or right ({@code door_right} / {@code commander_sight}, hull-local {@code X > 0}) side of a vehicle.
+	 */
+	public static boolean isPlayerOnLeftDoorSide(
+		VehicleClientEntity vehicle,
+		InterpolatedVehiclePose interp,
+		double px,
+		double py,
+		double pz
+	) {
+		if (vehicle == null && interp == null) {
+			return true;
+		}
+		double hx;
+		double hy;
+		double hz;
+		Quaternionf rot;
+		if (interp != null) {
+			hx = interp.x();
+			hy = interp.y();
+			hz = interp.z();
+			rot = interp.chassisRot();
+		} else {
+			VehicleState st = vehicle.currState();
+			hx = st.pos()[0];
+			hy = st.pos()[1];
+			hz = st.pos()[2];
+			rot = InterpolationMath.chassisRotationYXZ(st.yawRad(), st.pitchRad(), st.rollRad());
+		}
+		Vector3f local = new Quaternionf(rot).conjugate().transform(
+			new Vector3f((float) (px - hx), (float) (py - hy), (float) (pz - hz))
+		);
+		return local.x <= 0.0f;
+	}
+
+	public void setKeyLabels(String enterExitLabel, String cabDoorsLabel) {
+		if (enterExitLabel != null && !enterExitLabel.isBlank()) {
+			this.enterExitKeyLabel = enterExitLabel;
+		}
+		if (cabDoorsLabel != null && !cabDoorsLabel.isBlank()) {
+			this.cabDoorsKeyLabel = cabDoorsLabel;
+		}
+	}
+
+	public void setKeyConflicts(boolean enterExitSharesCabDoors, boolean cabDoorsSharesFpe) {
+		this.enterExitSharesCabDoorsKey = enterExitSharesCabDoors;
+		this.cabDoorsSharesFpeKey = cabDoorsSharesFpe;
+	}
+
+	public boolean isInsideCabDoorPromptAllowed(VehicleClientEntity vehicle) {
+		if (enterExitSharesCabDoorsKey) {
+			return false;
+		}
+		return !(cabDoorsSharesFpeKey && vehicle != null && vehicle.isFireActive());
+	}
+
+	public boolean consumePendingCabDoorSound() {
+		boolean out = pendingCabDoorSound;
+		pendingCabDoorSound = false;
+		return out;
+	}
+
+	public String cabDoorsKeyLabel() {
+		return cabDoorsKeyLabel;
+	}
+
+	/**
+	 * Computes hull-relative head look yaw in degrees, positive when looking LEFT (CCW) and negative when looking RIGHT (CW).
+	 */
+	public static float computeHullRelativeYawDeg(InterpolatedVehiclePose interp, float playerYawDeg) {
+		if (interp == null || !Float.isFinite(playerYawDeg)) {
+			return 0.0f;
+		}
+		float[] hullFwd = interp.toWorldDirection(null, new float[] {0.0f, 0.0f, -1.0f});
+		float hullYawDeg = (float) Math.toDegrees(Math.atan2(-hullFwd[0], hullFwd[2]));
+		return -InterpolationMath.wrapDegrees(playerYawDeg - hullYawDeg);
+	}
+
+	/**
+	 * Contextual inside-cab door prompt in {@code FIRST_PERSON_CAB}: shown when a side-seat occupant turns
+	 * their head toward their adjacent door (driver looking left {@code > 35 deg}, right seat looking right {@code < -35 deg}).
+	 */
+	public static Optional<String> computeInsideCabDoorPrompt(
+		VehicleClientEntity vehicle,
+		VehicleAssets va,
+		SeatDef seatDef,
+		OpticsState optics,
+		float hullRelYawDeg,
+		String cabDoorsKeyLabel
+	) {
+		return computeInsideCabDoorPrompt(vehicle, va, seatDef, optics, hullRelYawDeg, cabDoorsKeyLabel, true);
+	}
+
+	public static Optional<String> computeInsideCabDoorPrompt(
+		VehicleClientEntity vehicle,
+		VehicleAssets va,
+		SeatDef seatDef,
+		OpticsState optics,
+		float hullRelYawDeg,
+		String cabDoorsKeyLabel,
+		boolean cabDoorPromptAllowed
+	) {
+		if (!cabDoorPromptAllowed || vehicle == null || va == null || seatDef == null || optics == null
+			|| !optics.isFirstPersonCab() || !hasCabDoors(va)
+			|| !OpticsState.hasCabInterior(va, seatDef) || !Float.isFinite(hullRelYawDeg)) {
+			return Optional.empty();
+		}
+		float seatGeoX = seatDef.seatPos()[0];
+		String key = (cabDoorsKeyLabel == null || cabDoorsKeyLabel.isBlank()) ? "F" : cabDoorsKeyLabel;
+		if (seatGeoX > 1.0f && hullRelYawDeg > 35.0f) {
+			boolean open = vehicle.isCabDoorOpen(true);
+			return Optional.of("[" + key + "] " + (open ? "Close door" : "Open door"));
+		}
+		if (seatGeoX < -1.0f && hullRelYawDeg < -35.0f) {
+			boolean open = vehicle.isCabDoorOpen(false);
+			return Optional.of("[" + key + "] " + (open ? "Close door" : "Open door"));
+		}
+		return Optional.empty();
+	}
+
+	/**
+	 * Dynamic HUD boarding prompt reflecting cab door state and bound key labels:
+	 * {@code "[F] Open door"} -> {@code "[RMB] Sit (Driver) | [F] Close door"} for cabbed vehicles,
+	 * or {@code "[<enterKey>] Enter <name>"} for non-cab armor.
 	 */
 	public Optional<String> enterablePrompt() {
 		return lookTargetVehicle().map(veh -> {
-			VehicleSpec spec = resolveSpec(veh.specId());
+			VehicleAssets va = resolveAssets(veh.specId());
+			VehicleSpec spec = va != null ? va.spec() : null;
 			String name = spec != null ? spec.displayName() : veh.specId();
-			return "[F] Enter " + name;
+			if (hasCabDoors(va)) {
+				if (veh.isCabDoorOpen(lookTargetLeftSide)) {
+					String seatId = pickCabSideEntrySeatId(
+						spec, lookTargetLeftSide, false,
+						worldState.seatOccupants(veh.vehicleId()), localPlayerEntityId
+					);
+					if (seatId == null) {
+						return "[" + cabDoorsKeyLabel + "] Close door";
+					}
+					String seatLabel = formatSeatPromptLabel(spec, seatId);
+					return "[RMB] Sit (" + seatLabel + ") | [" + cabDoorsKeyLabel + "] Close door";
+				}
+				return "[" + cabDoorsKeyLabel + "] Open door";
+			}
+			return "[" + enterExitKeyLabel + "] Enter " + name;
 		});
+	}
+
+	private static String formatSeatPromptLabel(VehicleSpec spec, String seatId) {
+		if (seatId == null) {
+			return "Seat";
+		}
+		SeatDef def = spec == null ? null : spec.findSeat(seatId).orElse(null);
+		if (def != null) {
+			return switch (def.role()) {
+				case DRIVER_MAIN -> "Driver";
+				case COMMANDER_SIGHT -> "Commander";
+				case GUNNER_OVERRIDE, RCWS_MG -> "Gunner";
+			};
+		}
+		return "commander_sight".equals(seatId) ? "Commander" : "Driver";
 	}
 
 	public boolean isHeadlightsOn() {
@@ -863,12 +1088,23 @@ public final class VehicleInputController {
 		if (target == null) {
 			return;
 		}
-		VehicleSpec spec = resolveSpec(target.specId());
+		VehicleAssets va = resolveAssets(target.specId());
+		VehicleSpec spec = va != null ? va.spec() : null;
 		Map<String, Integer> occupants = worldState.seatOccupants(target.vehicleId());
 		String seatId = pickEntrySeatId(spec, input.shiftHeld(), occupants, input.localPlayerEntityId());
-		if (seatId == null) {
-			return;
+		tryEnterVehicleSeat(target, va, seatId, nowMs);
+	}
+
+	private boolean tryEnterVehicleSeat(
+		VehicleClientEntity target,
+		VehicleAssets va,
+		String seatId,
+		long nowMs
+	) {
+		if (target == null || seatId == null) {
+			return false;
 		}
+		VehicleSpec spec = va != null ? va.spec() : null;
 		worldState.setLocalSeat(target.vehicleId(), seatId);
 		resetControlDefaults();
 		seatConfirmationPending = true;
@@ -883,6 +1119,7 @@ public final class VehicleInputController {
 			optic != null ? optic.id() : "",
 			enteredSeatDef != null ? enteredSeatDef.role() : null
 		);
+		optics.clampVehicleCameraMode(OpticsState.hasCabInterior(va, enteredSeatDef));
 		if (target.currState().tick() > 0) {
 			int flags = target.currState().flags();
 			headlightsOn = (flags & Sector0Flags.FLAG_HEADLIGHTS) != 0;
@@ -893,6 +1130,7 @@ public final class VehicleInputController {
 			seedObservedServerState(enteredSeat, target.currState());
 		}
 		sink.accept(new SeatAction(SeatActionKind.ENTER, target.vehicleId(), seatId));
+		return true;
 	}
 
 	private void onServerMessage(ServerMessage msg) {
@@ -932,7 +1170,8 @@ public final class VehicleInputController {
 					seatConfirmationPending = false;
 					pendingSeatSinceMs = Long.MIN_VALUE;
 					VehicleClientEntity veh = worldState.vehicle(occ.vehicleId()).orElse(null);
-					VehicleSpec spec = veh == null ? null : resolveSpec(veh.specId());
+					VehicleAssets va = veh == null ? null : resolveAssets(veh.specId());
+					VehicleSpec spec = va == null ? null : va.spec();
 					SeatDef seatDef = spec == null ? null : spec.findSeat(seat.get().seatId()).orElse(null);
 					OpticDef optic = resolveOptic(spec, seat.get().seatId()).orElse(null);
 					optics.setActiveSeatContext(
@@ -941,6 +1180,7 @@ public final class VehicleInputController {
 						seatDef != null ? seatDef.role() : null
 					);
 					optics.clampToOptic(optic);
+					optics.clampVehicleCameraMode(OpticsState.hasCabInterior(va, seatDef));
 				}
 			}
 			case SpotFeedback ignored -> spotFeedbackDirty = true;
@@ -965,6 +1205,7 @@ public final class VehicleInputController {
 		observedSpotFeedback = null;
 		spotCooldownUntilMs = Long.MIN_VALUE;
 		lastSpotFeedbackAtMs = Long.MIN_VALUE;
+		pendingCabDoorSound = false;
 	}
 
 	private void resetControlDefaults() {
@@ -1128,12 +1369,33 @@ public final class VehicleInputController {
 		}
 	}
 
-	private VehicleSpec resolveSpec(String specId) {
+	private VehicleAssets resolveAssets(String specId) {
 		try {
-			return assets.get(specId).spec();
+			return assets.get(specId);
 		} catch (RuntimeException ex) {
 			return null;
 		}
+	}
+
+	private VehicleSpec resolveSpec(String specId) {
+		VehicleAssets va = resolveAssets(specId);
+		return va != null ? va.spec() : null;
+	}
+
+	private static String pickCabSideEntrySeatId(
+		VehicleSpec spec,
+		boolean leftSide,
+		boolean shiftHeld,
+		Map<String, Integer> occupants,
+		int localPlayerEntityId
+	) {
+		if (!leftSide && !shiftHeld && spec != null && spec.findSeat("commander_sight").isPresent()) {
+			Integer occ = occupants.get("commander_sight");
+			if (occ == null || occ == localPlayerEntityId) {
+				return "commander_sight";
+			}
+		}
+		return pickEntrySeatId(spec, shiftHeld, occupants, localPlayerEntityId);
 	}
 
 	private static String pickEntrySeatId(

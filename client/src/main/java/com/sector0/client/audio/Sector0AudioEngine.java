@@ -1034,6 +1034,16 @@ public final class Sector0AudioEngine {
 		}
 	}
 
+	public void playCabDoorClank(Minecraft mc) {
+		if (mc == null) {
+			return;
+		}
+		SoundManager soundManager = mc.getSoundManager();
+		if (soundManager != null) {
+			playLocalNonPositional(soundManager, HATCH_CLANK, 0.85f, 0.96f + nextJitter01() * 0.08f);
+		}
+	}
+
 	private VehicleLoopSound syncLoop(
 		SoundManager soundManager,
 		VehicleLoopSound current,

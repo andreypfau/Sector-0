@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use sector0_data::geo::parse_geo_json;
+use sector0_data::geo::{GeoCube, is_destructible_deco_cube, parse_geo_json};
 use sector0_data::validate::validate_vehicle_against_geo;
 use sector0_data::vehicle::{EngineKind, NationId, parse_vehicle_spec};
 use sector0_data::{
@@ -572,4 +572,64 @@ fn rejects_invalid_wheeled_deploy_indirect_fire_and_ordnance_constraints() {
         errs.len() >= 2,
         "expected >= 2 validation errors, got {errs:?}"
     );
+}
+
+#[test]
+fn mlrs_cab_bones_excluded_from_deco_and_all_nine_packs_validate() {
+    const ALL_NINE_VEHICLES: [&str; 9] = [
+        "m1a2_sepv3_abrams",
+        "t90m_proryv",
+        "leopard_2a7v",
+        "t72b3",
+        "t55am",
+        "pzh_2000",
+        "msta_s_2s19m2",
+        "bm21_grad",
+        "m142_himars",
+    ];
+
+    for id in ALL_NINE_VEHICLES {
+        let (geo, spec, _) = load_vehicle_pack(id);
+        assert_eq!(
+            validate_vehicle_against_geo(&spec, &geo),
+            Ok(()),
+            "{id} must pass validate_vehicle_against_geo"
+        );
+    }
+
+    // Interactive cab bones must never be classified as breakable exterior deco.
+    let slim_vertical_bar = GeoCube {
+        origin: [0.0, 32.8, -25.2],
+        size: [1.2, 8.6, 0.8],
+        pivot: None,
+        rotation: None,
+        inflate: 0.0,
+        mirror: false,
+        uv: None,
+    };
+    assert!(!is_destructible_deco_cube("door_left", &slim_vertical_bar));
+    assert!(!is_destructible_deco_cube("door_right", &slim_vertical_bar));
+    assert!(!is_destructible_deco_cube(
+        "steering_wheel",
+        &slim_vertical_bar
+    ));
+
+    for id in ["bm21_grad", "m142_himars"] {
+        let (geo, _, _) = load_vehicle_pack(id);
+        for bone in ["cab", "door_left", "door_right", "steering_wheel"] {
+            assert!(
+                geo.find_bone(bone).is_some(),
+                "{id}.geo.json must contain `{bone}` bone"
+            );
+        }
+        let deco = geo.collect_destructible_deco_cubes();
+        for cube in &deco {
+            let lower = cube.parent_bone.to_ascii_lowercase();
+            assert!(
+                !lower.contains("steering_wheel") && !lower.starts_with("door_"),
+                "{id}: interactive cab bone `{}` leaked into destructible deco cubes",
+                cube.parent_bone
+            );
+        }
+    }
 }

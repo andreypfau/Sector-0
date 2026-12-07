@@ -16,6 +16,7 @@ import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -63,6 +64,7 @@ public final class Sector0Keybinds {
 	private static KeyMapping spotTarget;
 	private static KeyMapping indirectCharge;
 	private static KeyMapping indirectArc;
+	private static KeyMapping cabDoors;
 
 	private static boolean registered;
 	private static boolean prevUseDown;
@@ -94,7 +96,7 @@ public final class Sector0Keybinds {
 				Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "vehicle")
 			);
 			enterExit = KeyMappingHelper.registerKeyMapping(
-				new KeyMapping("key.sector0.enter_exit", InputConstants.KEY_F, category)
+				new KeyMapping("key.sector0.enter_exit", InputConstants.KEY_E, category)
 			);
 			seatPrev = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.seat_prev", InputConstants.KEY_LBRACKET, category)
@@ -162,6 +164,9 @@ public final class Sector0Keybinds {
 			indirectArc = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.indirect_arc", InputConstants.KEY_J, category)
 			);
+			cabDoors = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.cab_doors", InputConstants.KEY_F, category)
+			);
 			registered = true;
 		}
 
@@ -181,6 +186,8 @@ public final class Sector0Keybinds {
 			return;
 		}
 		long nowMs = System.currentTimeMillis();
+		controller.setKeyLabels(formatKeyLabel(enterExit, "E"), formatKeyLabel(cabDoors, "F"));
+		boolean qaTogglePerspective = false;
 		if (QaBridgeServer.isActive()) {
 			QaControlState.ScreenPulse sp = QaBridgeServer.controlState().consumeScreenPulses(nowMs);
 			if (sp.closeScreen()) {
@@ -188,9 +195,12 @@ public final class Sector0Keybinds {
 			} else if (sp.openPauseScreen()) {
 				client.gui.setScreen(new PauseScreen(true));
 			}
-			// F5 / perspective cycling stays blocked while seated so CameraType.isMirrored() can never flip aim.
-			if (sp.togglePerspective() && worldState.localSeat().isEmpty()) {
-				client.options.setCameraType(client.options.getCameraType().cycle());
+			if (sp.togglePerspective()) {
+				if (worldState.localSeat().isEmpty()) {
+					client.options.setCameraType(client.options.getCameraType().cycle());
+				} else {
+					qaTogglePerspective = true;
+				}
 			}
 		}
 		if (client.gui.screen() != null || client.isPaused()) {
@@ -223,6 +233,22 @@ public final class Sector0Keybinds {
 			: QaControlState.VehicleFrame.EMPTY;
 
 		boolean seatedBefore = worldState.localSeat().isPresent();
+		SeatBinding seatedBinding = worldState.localSeat().orElse(null);
+		VehicleClientEntity seatedVehicle = seatedBinding != null
+			? worldState.vehicle(seatedBinding.vehicleId()).orElse(null)
+			: null;
+		VehicleAssets seatedAssets = null;
+		SeatDef seatedSeatDef = null;
+		if (seatedVehicle != null) {
+			try {
+				seatedAssets = assets.get(seatedVehicle.specId());
+				seatedSeatDef = seatedAssets.spec().findSeat(seatedBinding.seatId()).orElse(null);
+			} catch (RuntimeException ignored) {
+			}
+		}
+		boolean hasCabInterior = OpticsState.hasCabInterior(seatedAssets, seatedSeatDef);
+		OpticsState optics = Sector0ClientMod.opticsState();
+
 		Vec3 eyePos = player.getEyePosition(1.0f);
 		Vec3 lookVec = player.getViewVector(1.0f);
 
@@ -244,13 +270,39 @@ public final class Sector0Keybinds {
 		}
 
 		boolean enterPressed = enterExit.consumeClick() || qa.enterExit();
-		if (enterPressed && (seatedBefore || resolvedLookTargetId >= 0)) {
+		boolean cabDoorsPressed = cabDoors != null && cabDoors.consumeClick();
+		boolean shareCabKey = cabDoors != null && enterExit != null && enterExit.same(cabDoors);
+		boolean shareFpeKey = cabDoors != null && fireExtinguisher != null && cabDoors.same(fireExtinguisher);
+		controller.setKeyConflicts(shareCabKey, shareFpeKey);
+
+		boolean fpeKeyPressed = fireExtinguisher.consumeClick();
+		boolean qaCabDoorPulse = qa.fpe()
+			&& (!seatedBefore || (hasCabInterior && seatedVehicle != null && !seatedVehicle.isFireActive()));
+		boolean fpePressed = fpeKeyPressed || (qa.fpe() && !qaCabDoorPulse);
+		if (qaCabDoorPulse) {
+			cabDoorsPressed = true;
+		}
+		if (seatedBefore && shareFpeKey && seatedVehicle != null) {
+			if (seatedVehicle.isFireActive()) {
+				cabDoorsPressed = false;
+			} else if (hasCabInterior && VehicleInputController.hasCabDoors(seatedAssets)) {
+				fpePressed = false;
+			}
+		}
+		if ((enterPressed || cabDoorsPressed) && (seatedBefore || resolvedLookTargetId >= 0)) {
 			while (client.options.keySwapOffhand.consumeClick()) {
-				// Prevent vanilla F offhand swap when boarding or exiting a Sector-0 vehicle.
+				// Prevent vanilla F offhand swap when boarding, exiting, or opening cab doors.
+			}
+			if ((enterPressed && enterExit != null && enterExit.same(client.options.keyInventory))
+				|| (cabDoorsPressed && cabDoors != null && cabDoors.same(client.options.keyInventory))) {
+				while (client.options.keyInventory.consumeClick()) {
+					// Prevent vanilla E inventory screen when boarding or exiting a vehicle.
+				}
 			}
 		}
 
 		boolean useDown = client.options.keyUse.isDown();
+		boolean useRising = useDown && !prevUseDown;
 		boolean shiftDown = client.hasShiftDown() || client.options.keyShift.isDown() || qa.shiftHeld();
 		boolean mmbDown = client.options.keyPickItem.isDown();
 		boolean mmbPressed = mmbDown && !prevMmbDown;
@@ -265,9 +317,34 @@ public final class Sector0Keybinds {
 		int quadrantElStep = (arrowUp ? 1 : 0) - (arrowDown ? 1 : 0);
 		boolean anyArrowDown = arrowLeft || arrowRight || arrowUp || arrowDown;
 
-		boolean opticsToggle = (useDown && !prevUseDown)
-			|| (shiftDown && !prevShiftDown && seatedBefore && !enterPressed && !anyArrowDown)
-			|| qa.opticsToggle();
+		boolean rmbBoardPressed = false;
+		if (!seatedBefore && resolvedLookTargetId >= 0) {
+			VehicleClientEntity lookVehicle = worldState.vehicle(resolvedLookTargetId).orElse(null);
+			if (lookVehicle != null) {
+				try {
+					VehicleAssets lookAssets = assets.get(lookVehicle.specId());
+					if (VehicleInputController.hasCabDoors(lookAssets)) {
+						InterpolatedVehiclePose lookInterp = Sector0WorldRenderer.interpolatePoseNs(
+							lookVehicle, lookAssets, Sector0WorldRenderer.frameTimeNs()
+						);
+						boolean leftSide = VehicleInputController.isPlayerOnLeftDoorSide(
+							lookVehicle, lookInterp, player.getX(), player.getY(), player.getZ()
+						);
+						if (lookVehicle.isCabDoorOpen(leftSide)) {
+							boolean useClicked = false;
+							while (client.options.keyUse.consumeClick()) {
+								useClicked = true;
+							}
+							rmbBoardPressed = useRising || useClicked || qa.opticsToggle();
+						}
+					}
+				} catch (RuntimeException ignored) {
+				}
+			}
+		}
+
+		boolean opticsToggle = (!rmbBoardPressed && seatedBefore && (useRising || qa.opticsToggle()))
+			|| (shiftDown && !prevShiftDown && seatedBefore && !enterPressed && !anyArrowDown);
 		prevUseDown = useDown;
 		prevShiftDown = shiftDown;
 
@@ -281,10 +358,19 @@ public final class Sector0Keybinds {
 		}
 
 		if (seatedBefore) {
+			optics.clampVehicleCameraMode(hasCabInterior);
+			boolean f5Pressed = qaTogglePerspective;
+			while (client.options.keyTogglePerspective.consumeClick()) {
+				f5Pressed = true;
+			}
+			if (f5Pressed) {
+				if (optics.firstPersonOptics()) {
+					optics.setFirstPersonOptics(false);
+				}
+				optics.cycleVehicleCameraMode(hasCabInterior);
+			}
 			if (client.options.getCameraType() != CameraType.FIRST_PERSON) {
 				client.options.setCameraType(CameraType.FIRST_PERSON);
-			}
-			while (client.options.keyTogglePerspective.consumeClick()) {
 			}
 			while (client.options.keyAttack.consumeClick()) {
 			}
@@ -309,8 +395,7 @@ public final class Sector0Keybinds {
 		int scrollDelta = pendingScrollDelta;
 		pendingScrollDelta = 0;
 
-		boolean freeLookHeld = freeLook != null && freeLook.isDown();
-		OpticsState optics = Sector0ClientMod.opticsState();
+		boolean freeLookHeld = (freeLook != null && freeLook.isDown()) || optics.isNonAimingCameraMode();
 		boolean wasBoresight = optics.isBoresightCoupledOptic();
 		float[] aimWorld = computeAimWorld(client, player, worldState, assets, optics);
 		Vec3 effectiveEyePos = eyePos;
@@ -342,7 +427,7 @@ public final class Sector0Keybinds {
 			.cycleSeatPrevPressed(seatPrev.consumeClick() || qa.seatPrev())
 			.lrfPingPressed(lrfPing.consumeClick() || qa.lrfPing())
 			.smokeDeployPressed(smokeDeploy.consumeClick() || qa.smoke())
-			.fireExtinguisherPressed(fireExtinguisher.consumeClick() || qa.fpe())
+			.fireExtinguisherPressed(fpePressed)
 			.headlightsTogglePressed(headlights.consumeClick() || qa.headlights())
 			.stabilizerTogglePressed(stabilizer.consumeClick() || qa.stabilizer())
 			.repairTogglePressed(fieldRepair.consumeClick() || qa.repair())
@@ -363,10 +448,16 @@ public final class Sector0Keybinds {
 			.scrollZoomDelta(scrollDelta)
 			.sensorModeTogglePressed(sensorMode.consumeClick() || qa.sensorToggle())
 			.freeLookHeld(freeLookHeld)
+			.cabDoorsPressed(cabDoorsPressed)
+			.rmbBoardPressed(rmbBoardPressed)
+			.enterExitSharesCabDoorsKey(shareCabKey)
 			.aimWorld(aimWorld)
 			.build();
 
 		controller.tick(snapshot, nowMs);
+		if (controller.consumePendingCabDoorSound()) {
+			Sector0ClientMod.audioEngine().playCabDoorClank(client);
+		}
 
 		if (!wasBoresight && optics.isBoresightCoupledOptic()) {
 			snapPlayerLookToBoresight(worldState, assets, optics, player);
@@ -722,7 +813,18 @@ public final class Sector0Keybinds {
 		if (indirectArc != null) {
 			while (indirectArc.consumeClick()) {}
 		}
+		if (cabDoors != null) {
+			while (cabDoors.consumeClick()) {}
+		}
 		pendingScrollDelta = 0;
+	}
+
+	private static String formatKeyLabel(KeyMapping km, String fallback) {
+		if (km == null || km.isUnbound()) {
+			return fallback;
+		}
+		String label = km.getTranslatedKeyMessage().getString();
+		return (label == null || label.isBlank()) ? fallback : label.toUpperCase(Locale.ROOT);
 	}
 
 	private static void resetEdges() {

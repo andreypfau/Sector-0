@@ -91,7 +91,9 @@ public final class GeoModelLoader {
 			|| lower.contains("idler")
 			|| lower.contains("sprocket")
 			|| lower.contains("barrel")
-			|| lower.contains("rcws")) {
+			|| lower.contains("rcws")
+			|| lower.contains("steering_wheel")
+			|| lower.startsWith("door_")) {
 			return false;
 		}
 		float sx = Math.abs(size[0]);
