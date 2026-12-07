@@ -369,7 +369,8 @@ public final class Sector0WorldRenderer {
 			camNight,
 			rainLvl,
 			0.58f, 0.72f, 0.90f,
-			firstPersonOnFoot
+			firstPersonOnFoot,
+			cam.x, cam.y, cam.z
 		);
 		submitVfxDynamicLights(worldState, assets, cam, partialTick, flirActive, nvgActive);
 
@@ -3987,6 +3988,20 @@ public final class Sector0WorldRenderer {
 		}
 		var pool = Sector0ClientMod.muzzleBlastPool();
 		if (pool != null) {
+			// Submit high-priority detonation BlastFlash point lights FIRST so explosions dominate dynamic light slots.
+			for (var bf : pool.blastFlashes()) {
+				float intensity = bf.currentIntensity(partialTick);
+				if (intensity <= 0.02f) {
+					continue;
+				}
+				Sector0ShaderBridge.addPointLight(
+					bf.x(), bf.y(), bf.z(),
+					cam.x, cam.y, cam.z,
+					bf.rangeM(),
+					bf.currentR(partialTick), bf.currentG(partialTick), bf.currentB(partialTick),
+					intensity
+				);
+			}
 			for (var flash : pool.muzzleFlashes()) {
 				float fade = Math.clamp(1.0f - flash.ageS() / Math.max(flash.lifetimeS(), 0.02f), 0.0f, 1.0f);
 				float range = flash.mainCannon() ? 28.0f : 8.5f;

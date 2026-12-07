@@ -1,5 +1,7 @@
 package com.sector0.client.vfx;
 
+import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.input.VehicleCollisionHelper.WorldObb;
 import com.sector0.client.model.VehicleAssetRegistry;
@@ -40,13 +42,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
 
@@ -648,6 +654,59 @@ public final class Sector0ParticleEmitter {
 		int[] rng = new int[] { ++rngCounter };
 		emitImpactVfx(muzzleBlastPool, impact, prof, camDistM, solidQuery, rng);
 		rngCounter = rng[0];
+
+		// Localized optical flash glare for significant detonations (LOS-gated, enclosed 3P immune).
+		float effTnt = impact.kind() == com.sector0.client.protocol.Sector0Messages.ImpactKind.TURRET_TOSS
+			? Math.max(impact.tntEqKg(), 12.0f)
+			: impact.tntEqKg();
+		if (effTnt >= 1.0f && impact.kind() != com.sector0.client.protocol.Sector0Messages.ImpactKind.RICOCHET) {
+			triggerImpactVisualGlare(level, pos[0], pos[1], pos[2], effTnt);
+		}
+	}
+
+	private void triggerImpactVisualGlare(ClientLevel level, double bx, double by, double bz, float tntEqKg) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || mc.gameRenderer == null || mc.gameRenderer.mainCamera() == null
+			|| !mc.gameRenderer.mainCamera().isInitialized()) {
+			return;
+		}
+		Camera cam = mc.gameRenderer.mainCamera();
+		float scale = computeBlastVisualScale(tntEqKg);
+		double flashY = by + 0.65 * scale;
+		Vec3 eye = cam.position();
+		double dx = bx - eye.x;
+		double dy = flashY - eye.y;
+		double dz = bz - eye.z;
+		double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		double maxRange = 55.0 * scale;
+		if (!Double.isFinite(dist) || dist > maxRange) {
+			return;
+		}
+		boolean closeWash = dist < 8.5 * scale;
+		if (!closeWash && dist > 1e-3) {
+			var fwd = cam.forwardVector();
+			double dot = (dx * fwd.x() + dy * fwd.y() + dz * fwd.z()) / dist;
+			if (dot <= -0.15) {
+				return;
+			}
+		}
+		if (dist > 1.8 && mc.player != null) {
+			BlockHitResult hit = level.clip(new ClipContext(
+				eye, new Vec3(bx, flashY, bz), ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, mc.player
+			));
+			if (hit.getType() != HitResult.Type.MISS && hit.getLocation().distanceTo(eye) < dist - 1.5) {
+				return;
+			}
+		}
+		float prox = Math.clamp(1.0f - (float) (dist / maxRange), 0.0f, 1.0f);
+		float strength = Math.clamp((float) Math.pow(prox, 1.35) * (0.45f + 0.35f * Math.clamp(scale, 0.5f, 2.0f)), 0.08f, 0.85f);
+		float durationS = Math.clamp(0.14f + 0.05f * scale, 0.14f, 0.28f);
+		boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, assets);
+		OpticsState optics = Sector0ClientMod.opticsState();
+		boolean firstPersonDayOptic = optics.firstPersonOptics() && !optics.isFlirActive() && !optics.isNvgActive();
+		ConcussionController.shared().triggerVisualGlare(
+			bx, flashY, bz, strength, durationS, closeWash, seatEnclosed, firstPersonDayOptic
+		);
 	}
 
 	private static float nextUnit(int[] state) {
