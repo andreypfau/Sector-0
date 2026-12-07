@@ -36,7 +36,10 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConnectScreen;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
@@ -437,6 +440,15 @@ public final class QaBridgeServer {
 		QaControlState.Command cmd = parseControlCommand(body);
 		CONTROL_STATE.apply(cmd, System.currentTimeMillis());
 
+		Integer hotbarSlot = optInt(body, "hotbarSlot");
+		double[] guiMove = optDoubleArray(body, "guiMove", 2);
+		double[] guiClick = optDoubleArray(body, "guiClick", 2);
+		double[] guiRightClick = optDoubleArray(body, "guiRightClick", 2);
+		double[] guiMousePress = optDoubleArray(body, "guiMousePress", 2);
+		Boolean guiMouseRelease = optBool(body, "guiMouseRelease");
+		double[] guiDrag = optDoubleArray(body, "guiDrag", 4);
+		double[] guiScroll = optDoubleArray(body, "guiScroll", 3);
+
 		Minecraft client = Minecraft.getInstance();
 		if (client != null) {
 			client.execute(() -> {
@@ -444,6 +456,10 @@ public final class QaBridgeServer {
 				if (cmd.closeScreen() && client.player == null) {
 					client.gui.setScreen(null);
 				}
+				if (hotbarSlot != null && client.player != null && hotbarSlot >= 0 && hotbarSlot < 9) {
+					client.player.getInventory().setSelectedSlot(hotbarSlot);
+				}
+				dispatchGuiInput(client, guiMove, guiClick, guiRightClick, guiMousePress, guiMouseRelease, guiDrag, guiScroll);
 			});
 		}
 
@@ -452,6 +468,97 @@ public final class QaBridgeServer {
 		out.addProperty("active", CONTROL_STATE.isActive());
 		out.addProperty("expiresAtMs", CONTROL_STATE.holdExpiresAtMs());
 		return Response.ok(out);
+	}
+
+	private static void dispatchGuiInput(
+		Minecraft client,
+		double[] guiMove,
+		double[] guiClick,
+		double[] guiRightClick,
+		double[] guiMousePress,
+		Boolean guiMouseRelease,
+		double[] guiDrag,
+		double[] guiScroll
+	) {
+		if (guiMove != null) {
+			moveGuiCursor(client, guiMove[0], guiMove[1]);
+		}
+		if (guiClick != null) {
+			performGuiButtonClick(client, guiClick[0], guiClick[1], 1, true, true);
+		}
+		if (guiRightClick != null) {
+			performGuiButtonClick(client, guiRightClick[0], guiRightClick[1], 3, true, true);
+		}
+		if (guiMousePress != null) {
+			performGuiButtonClick(client, guiMousePress[0], guiMousePress[1], 1, true, false);
+		}
+		if (Boolean.TRUE.equals(guiMouseRelease)) {
+			var win = client.getWindow();
+			double gx = client.mouseHandler.getScaledXPos(win);
+			double gy = client.mouseHandler.getScaledYPos(win);
+			Screen screen = client.gui.screen();
+			if (screen != null) {
+				screen.mouseReleased(new MouseButtonEvent(gx, gy, new MouseButtonInfo(1, 0)));
+			}
+		}
+		if (guiDrag != null) {
+			double x0 = guiDrag[0], y0 = guiDrag[1], x1 = guiDrag[2], y1 = guiDrag[3];
+			moveGuiCursor(client, x0, y0);
+			Screen screen = client.gui.screen();
+			if (screen != null) {
+				MouseButtonInfo left = new MouseButtonInfo(1, 0);
+				screen.mouseClicked(new MouseButtonEvent(x0, y0, left), false);
+				int steps = 8;
+				double prevX = x0;
+				double prevY = y0;
+				for (int i = 1; i <= steps; i++) {
+					double t = i / (double) steps;
+					double cx = x0 + (x1 - x0) * t;
+					double cy = y0 + (y1 - y0) * t;
+					moveGuiCursor(client, cx, cy);
+					screen.mouseDragged(new MouseButtonEvent(cx, cy, left), cx - prevX, cy - prevY);
+					prevX = cx;
+					prevY = cy;
+				}
+				screen.mouseReleased(new MouseButtonEvent(x1, y1, left));
+			}
+		}
+		if (guiScroll != null) {
+			moveGuiCursor(client, guiScroll[0], guiScroll[1]);
+			Screen screen = client.gui.screen();
+			if (screen != null) {
+				screen.mouseScrolled(guiScroll[0], guiScroll[1], 0.0, guiScroll[2]);
+			}
+		}
+	}
+
+	private static void moveGuiCursor(Minecraft client, double gx, double gy) {
+		var win = client.getWindow();
+		double rawX = gx * win.getScreenWidth() / Math.max(1.0, win.getGuiScaledWidth());
+		double rawY = gy * win.getScreenHeight() / Math.max(1.0, win.getGuiScaledHeight());
+		client.mouseHandler.setIgnoreFirstMove();
+		client.mouseHandler.onMove(win.handle(), rawX, rawY, 0.0, 0.0);
+		Screen screen = client.gui.screen();
+		if (screen != null) {
+			screen.mouseMoved(gx, gy);
+		}
+	}
+
+	private static void performGuiButtonClick(
+		Minecraft client, double gx, double gy, int button, boolean press, boolean release
+	) {
+		moveGuiCursor(client, gx, gy);
+		Screen screen = client.gui.screen();
+		if (screen == null) {
+			return;
+		}
+		MouseButtonEvent ev = new MouseButtonEvent(gx, gy, new MouseButtonInfo(button, 0));
+		if (press) {
+			screen.mouseClicked(ev, false);
+		}
+		if (release) {
+			screen.mouseReleased(ev);
+		}
 	}
 
 	private static Response handleWait(JsonObject body) throws Exception {
@@ -527,6 +634,10 @@ public final class QaBridgeServer {
 			.firePrimary(optBool(body, "firePrimary"))
 			.fireSecondary(optBool(body, "fireSecondary"))
 			.shiftHeld(optBool(body, "shiftHeld"))
+			.pttHeld(optBool(body, "pttHeld"))
+			.useItem(Boolean.TRUE.equals(optBool(body, "useItem")))
+			.cabDoors(Boolean.TRUE.equals(optBool(body, "cabDoors")))
+			.ewToggle(Boolean.TRUE.equals(optBool(body, "ewToggle")))
 			.enterExit(Boolean.TRUE.equals(optBool(body, "enterExit")))
 			.seatNext(Boolean.TRUE.equals(optBool(body, "seatNext")))
 			.seatPrev(Boolean.TRUE.equals(optBool(body, "seatPrev")))
@@ -563,7 +674,7 @@ public final class QaBridgeServer {
 
 	private static Vec3 resolveLookOrigin(Minecraft client, LocalPlayer player) {
 		SeatBinding seat = Sector0ClientMod.worldState().localSeat().orElse(null);
-		if (seat != null && !Sector0ClientMod.opticsState().firstPersonOptics()) {
+		if (seat != null && !Sector0ClientMod.opticsState().firstPersonOptics() && !Sector0ClientMod.opticsState().isFirstPersonCab()) {
 			VehicleClientEntity veh = Sector0ClientMod.worldState().vehicle(seat.vehicleId()).orElse(null);
 			if (veh != null) {
 				double[] p = veh.currState().pos();
@@ -678,5 +789,24 @@ public final class QaBridgeServer {
 			throw new IllegalArgumentException(key + " must have length 3");
 		}
 		return new double[] { arr.get(0).getAsDouble(), arr.get(1).getAsDouble(), arr.get(2).getAsDouble() };
+	}
+
+	private static double[] optDoubleArray(JsonObject obj, String key, int expectedLen) {
+		JsonElement el = obj.get(key);
+		if (el == null || el.isJsonNull()) {
+			return null;
+		}
+		if (!el.isJsonArray()) {
+			throw new IllegalArgumentException(key + " must be a " + expectedLen + "-element array");
+		}
+		JsonArray arr = el.getAsJsonArray();
+		if (arr.size() != expectedLen) {
+			throw new IllegalArgumentException(key + " must have length " + expectedLen);
+		}
+		double[] out = new double[expectedLen];
+		for (int i = 0; i < expectedLen; i++) {
+			out[i] = arr.get(i).getAsDouble();
+		}
+		return out;
 	}
 }

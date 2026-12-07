@@ -1344,7 +1344,7 @@ public final class VehicleCollisionHelper {
 		);
 	}
 
-	private static WorldObb boneGeoBoxToWorld(
+	public static WorldObb boneGeoBoxToWorld(
 		InterpolatedVehiclePose pose,
 		Matrix4f boneHullMat,
 		float[] centerGeo,

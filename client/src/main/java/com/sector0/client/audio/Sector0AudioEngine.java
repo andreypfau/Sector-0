@@ -14,6 +14,7 @@ import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
@@ -29,6 +30,7 @@ import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
@@ -125,6 +127,16 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent SPOT_HIT = soundEvent("ui.spot_hit");
 	public static final SoundEvent SPOT_MISS = soundEvent("ui.spot_miss");
 	public static final SoundEvent SUPERSONIC_CRACK = soundEvent("ballistics.supersonic_crack");
+	public static final SoundEvent RADIO_KNOB_TICK = soundEvent("radio.knob_tick");
+	public static final SoundEvent RADIO_BUTTON_PRESS = soundEvent("radio.button_press");
+	public static final SoundEvent RADIO_TOGGLE_CLUNK = soundEvent("radio.toggle_clunk");
+	public static final SoundEvent RADIO_POWER_ON = soundEvent("radio.power_on");
+	public static final SoundEvent RADIO_POWER_OFF = soundEvent("radio.power_off");
+	public static final SoundEvent RADIO_PTT_CLICK_IN = soundEvent("radio.ptt_click_in");
+	public static final SoundEvent RADIO_PTT_CLICK_OUT = soundEvent("radio.ptt_click_out");
+	public static final SoundEvent EW_JAMMER_HUM_LOOP = soundEvent("ew.jammer_hum_loop");
+	public static final SoundEvent EW_MAG_CLAMP = soundEvent("ew.mag_clamp");
+	public static final SoundEvent EW_DESTROYED_SPARKS = soundEvent("ew.destroyed_sparks");
 
 	private static final int MAX_TRACKED_PROJECTILE_AUDIO = 512;
 	private static final double ROCKET_FLYBY_RANGE_M = 72.0;
@@ -218,6 +230,10 @@ public final class Sector0AudioEngine {
 	private final Map<Integer, TrackedProjectileAudio> trackedProjectiles = new LinkedHashMap<>();
 	private final Set<Integer> flybyPlayedProjectiles = new HashSet<>();
 	private final Set<Integer> whistlePlayedProjectiles = new HashSet<>();
+	private final Map<Integer, VehicleLoopSound> jammerHumLoops = new HashMap<>();
+	private final Set<Integer> seenMountedJammerIds = new HashSet<>();
+	private final Set<Integer> seenDestroyedJammerIds = new HashSet<>();
+	private boolean jammerSyncInitialized;
 	private final ConcussionAudioMixer concussionAudioMixer = new ConcussionAudioMixer();
 	private SeatBinding lastLocalSeat;
 	private long lastImpactSoundMs = Long.MIN_VALUE;
@@ -736,6 +752,13 @@ public final class Sector0AudioEngine {
 		trackedProjectiles.clear();
 		flybyPlayedProjectiles.clear();
 		whistlePlayedProjectiles.clear();
+		for (VehicleLoopSound hum : jammerHumLoops.values()) {
+			stopOne(hum, soundManager);
+		}
+		jammerHumLoops.clear();
+		seenMountedJammerIds.clear();
+		seenDestroyedJammerIds.clear();
+		jammerSyncInitialized = false;
 		if (activeCrewVoiceInstance != null && soundManager != null) {
 			soundManager.stop(activeCrewVoiceInstance);
 		}
@@ -760,7 +783,12 @@ public final class Sector0AudioEngine {
 	}
 
 	boolean tryAcquireImpactSoundSlot(ImpactKind kind, long nowMs) {
-		if (kind == ImpactKind.TERRAIN_BLAST || kind == ImpactKind.BLOWOUT || kind == ImpactKind.TURRET_TOSS) {
+		return tryAcquireImpactSoundSlot(kind, 0.0f, nowMs);
+	}
+
+	boolean tryAcquireImpactSoundSlot(ImpactKind kind, float tntEqKg, long nowMs) {
+		if (kind == ImpactKind.TERRAIN_BLAST || kind == ImpactKind.BLOWOUT || kind == ImpactKind.TURRET_TOSS
+			|| (Float.isFinite(tntEqKg) && tntEqKg > 0.0f && kind != ImpactKind.RICOCHET)) {
 			return true;
 		}
 		if (lastImpactSoundMs != Long.MIN_VALUE && nowMs - lastImpactSoundMs < IMPACT_THROTTLE_MS) {
@@ -768,6 +796,20 @@ public final class Sector0AudioEngine {
 		}
 		lastImpactSoundMs = nowMs;
 		return true;
+	}
+
+	static SoundEvent selectFallbackImpactSound(ImpactKind kind, float caliberMm, float tntEqKg) {
+		Objects.requireNonNull(kind, "kind");
+		float safeTnt = Float.isFinite(tntEqKg) ? Math.max(0.0f, tntEqKg) : 0.0f;
+		float safeCal = Float.isFinite(caliberMm) ? Math.max(0.0f, caliberMm) : 0.0f;
+		if (safeTnt > 0.0f && kind != ImpactKind.RICOCHET) {
+			float fallbackBlastR = safeTnt >= 8.0f ? 10.0f : 4.0f;
+			ImpactKind effectiveKind = kind == ImpactKind.NON_PENETRATION ? ImpactKind.TERRAIN_BLAST : kind;
+			return selectImpactSound(effectiveKind, safeCal, false, fallbackBlastR);
+		}
+		// Non-explosive shells with known zero TNT must never trigger the legacy >=145mm heavy-blast shortcut.
+		float knownNonExplosiveRadius = (safeCal > 0.0f) ? 0.1f : 0.0f;
+		return selectImpactSound(kind, safeCal, false, knownNonExplosiveRadius);
 	}
 
 	private void handleShotSound(Minecraft mc, SoundManager soundManager, ProjectileSpawn shot, long nowMs) {
@@ -863,12 +905,20 @@ public final class Sector0AudioEngine {
 		TrackedProjectileAudio meta = trackedProjectiles.remove(impact.projectileId());
 		flybyPlayedProjectiles.remove(impact.projectileId());
 		whistlePlayedProjectiles.remove(impact.projectileId());
-		if (!tryAcquireImpactSoundSlot(impact.kind(), nowMs)) {
+		if (!tryAcquireImpactSoundSlot(impact.kind(), impact.tntEqKg(), nowMs)) {
 			return;
 		}
-		SoundEvent event = meta != null
-			? selectImpactSound(impact.kind(), meta.caliberMm(), meta.isRocket(), meta.blastRadiusM())
-			: selectImpactSound(impact.kind());
+		SoundEvent event;
+		if (meta != null) {
+			ImpactKind effectiveKind = (impact.kind() == ImpactKind.NON_PENETRATION && impact.tntEqKg() > 0.0f)
+				? ImpactKind.TERRAIN_BLAST
+				: impact.kind();
+			event = selectImpactSound(effectiveKind, meta.caliberMm(), meta.isRocket(), meta.blastRadiusM());
+		} else if (impact.caliberMm() > 0.0f || impact.tntEqKg() > 0.0f) {
+			event = selectFallbackImpactSound(impact.kind(), impact.caliberMm(), impact.tntEqKg());
+		} else {
+			event = selectImpactSound(impact.kind());
+		}
 		double[] pos = impact.pos();
 		double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
 		float volume = (event == IMPACT_HEAVY || event == IMPACT_GRAD)
@@ -1058,6 +1108,130 @@ public final class Sector0AudioEngine {
 		if (soundManager != null) {
 			playLocalNonPositional(soundManager, HATCH_CLANK, 0.85f, 0.96f + nextJitter01() * 0.08f);
 		}
+	}
+
+	public static void playRadioUiSound(SoundEvent event) {
+		playRadioUiSound(event, 0.85f, 1.0f);
+	}
+
+	public static void playRadioUiSound(SoundEvent event, float volume, float pitch) {
+		if (event == null) {
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		SoundManager soundManager = mc != null ? mc.getSoundManager() : null;
+		if (soundManager == null) {
+			return;
+		}
+		float safeVol = Math.clamp(finiteOrZero(volume), 0.05f, 1.4f);
+		float safePitch = Math.clamp(Float.isFinite(pitch) ? pitch : 1.0f, 0.5f, 2.0f);
+		playLocalNonPositional(soundManager, event, safeVol, safePitch);
+	}
+
+	public void playEwMagClamp(double x, double y, double z) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		SoundManager soundManager = mc != null ? mc.getSoundManager() : null;
+		if (soundManager != null) {
+			playPositional(soundManager, EW_MAG_CLAMP, 0.95f, 0.96f + nextJitter01() * 0.08f, x, y, z);
+		}
+	}
+
+	public void tickEwJammers(Minecraft client, RadioClientState radioState) {
+		if (client == null || client.level == null || client.isPaused() || radioState == null) {
+			return;
+		}
+		SoundManager soundManager = client.getSoundManager();
+		boolean receivedSync = radioState.hasReceivedEwSync();
+		if (soundManager == null || !receivedSync) {
+			return;
+		}
+		float worldDuck = concussionAudioMixer.worldDuckGain();
+		int localPlayerId = worldState.localPlayerEntityId();
+		Set<Integer> activeHumIds = new HashSet<>();
+		Set<Integer> liveJammerIds = new HashSet<>();
+
+		for (EwJammerEntry j : radioState.jammers()) {
+			int jid = j.jammerId();
+			liveJammerIds.add(jid);
+			double[] pos = j.pos();
+			double jx = pos[0];
+			double jy = pos[1];
+			double jz = pos[2];
+
+			if (j.justDestroyed() && seenDestroyedJammerIds.add(jid)) {
+				double dist = distanceToListener(client, jx, jy, jz);
+				playPositionalDelayed(soundManager, EW_DESTROYED_SPARKS, 1.15f, 0.96f + nextJitter01() * 0.08f, jx, jy, jz, dist);
+			}
+			if (j.placementMode() == RadioClientState.PLACEMENT_VEHICLE_MOUNTED
+				&& shouldPlayMountedJammerClamp(jid, receivedSync)) {
+				playPositional(soundManager, EW_MAG_CLAMP, 0.95f, 0.96f + nextJitter01() * 0.08f, jx, jy, jz);
+			}
+
+			if (j.active() && j.hpRatio() > 0.0f && !j.justDestroyed()) {
+				activeHumIds.add(jid);
+				boolean localCarried = j.placementMode() == RadioClientState.PLACEMENT_CARRIED
+					&& j.ownerEntityId() == localPlayerId;
+				float targetVol = (localCarried ? 0.28f : 0.60f) * worldDuck;
+				float targetPitch = j.jamMode() == RadioClientState.JAM_MODE_RADIO_WIDE ? 1.06f : 1.0f;
+				VehicleLoopSound cur = jammerHumLoops.get(jid);
+				if (targetVol <= LOOP_ACTIVE_EPS) {
+					stopOne(cur, soundManager);
+					jammerHumLoops.remove(jid);
+				} else if (cur == null || cur.isStopped() || !soundManager.isActive(cur)) {
+					VehicleLoopSound created = new VehicleLoopSound(
+						EW_JAMMER_HUM_LOOP, SoundSource.PLAYERS,
+						localCarried ? 0.0 : jx, localCarried ? 0.0 : jy, localCarried ? 0.0 : jz,
+						Math.min(targetVol, 0.05f), targetPitch, localCarried
+					);
+					created.updateTarget(
+						localCarried ? 0.0 : jx, localCarried ? 0.0 : jy, localCarried ? 0.0 : jz,
+						targetVol, targetPitch, localCarried
+					);
+					soundManager.play(created);
+					jammerHumLoops.put(jid, created);
+				} else {
+					cur.updateTarget(
+						localCarried ? 0.0 : jx, localCarried ? 0.0 : jy, localCarried ? 0.0 : jz,
+						targetVol, targetPitch, localCarried
+					);
+				}
+			}
+		}
+
+		finishEwJammerSyncTick(receivedSync, liveJammerIds);
+
+		Iterator<Map.Entry<Integer, VehicleLoopSound>> humIt = jammerHumLoops.entrySet().iterator();
+		while (humIt.hasNext()) {
+			Map.Entry<Integer, VehicleLoopSound> entry = humIt.next();
+			if (!activeHumIds.contains(entry.getKey())) {
+				stopOne(entry.getValue(), soundManager);
+				humIt.remove();
+			}
+		}
+	}
+
+	public boolean isJammerSyncInitialized() {
+		return jammerSyncInitialized;
+	}
+
+	public boolean shouldPlayMountedJammerClamp(int jammerId, boolean hasReceivedEwSync) {
+		if (!hasReceivedEwSync) {
+			return false;
+		}
+		boolean firstAppearance = seenMountedJammerIds.add(jammerId);
+		return jammerSyncInitialized && firstAppearance;
+	}
+
+	public void finishEwJammerSyncTick(boolean hasReceivedEwSync, Set<Integer> liveJammerIds) {
+		if (!hasReceivedEwSync) {
+			return;
+		}
+		jammerSyncInitialized = true;
+		seenMountedJammerIds.retainAll(liveJammerIds);
+		seenDestroyedJammerIds.retainAll(liveJammerIds);
 	}
 
 	public ConcussionAudioMixer concussionAudioMixer() {

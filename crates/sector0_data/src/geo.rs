@@ -147,6 +147,7 @@ pub fn is_destructible_deco_cube(bone_name: &str, cube: &GeoCube) -> bool {
         || lower.contains("rcws")
         || lower.contains("steering_wheel")
         || lower.starts_with("door_")
+        || lower.starts_with("radio_")
     {
         return false;
     }

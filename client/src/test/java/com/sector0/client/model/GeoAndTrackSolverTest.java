@@ -1,13 +1,24 @@
 package com.sector0.client.model;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.model.GeoModel.BakedQuad;
+import com.sector0.client.model.VehicleSpec.CabRadioDef;
+import com.sector0.client.model.VehicleSpec.CabRadioStyle;
+import com.sector0.client.model.VehicleSpec.SeatDef;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentAssetRegistry.EquipmentAssets;
+import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
@@ -19,9 +30,16 @@ import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.VehicleClientEntity;
+import java.awt.image.BufferedImage;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import javax.imageio.ImageIO;
 import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -1070,6 +1088,185 @@ class GeoAndTrackSolverTest {
 			"adjacent wheel absDy sweep [0..4] must have smooth link pitch (no discontinuity at absDy=1.0/2.5), maxPitchJumpRad="
 				+ maxPitchJumpRad
 		);
+	}
+
+	@Test
+	void tacticalRadioModelHasAllInteractiveBones() throws IOException {
+		Path assetDir = Path.of("../assets/equipment/tactical_radio");
+		Path geoPath = assetDir.resolve("tactical_radio.geo.json");
+		assertTrue(Files.isRegularFile(geoPath), "missing tactical_radio.geo.json at " + geoPath);
+
+		GeoModel geo = GeoModelLoader.parse(Files.readString(geoPath, StandardCharsets.UTF_8));
+		assertEquals("geometry.tactical_radio", geo.identifier());
+		assertEquals(256, geo.textureWidth());
+		assertEquals(256, geo.textureHeight());
+		assertTrue(geo.totalCubes() >= 90, "expected detailed tactical_radio (>= 90 cubes), got " + geo.totalCubes());
+
+		List<String> requiredBones = List.of(
+			"root",
+			"body",
+			"antenna",
+			"screen_glass",
+			"led_status",
+			"knob_freq",
+			"knob_vol",
+			"btn_power_side",
+			"btn_ptt_side",
+			"btn_step_minus",
+			"btn_step_plus",
+			"btn_scan",
+			"btn_squelch"
+		);
+		for (String boneName : requiredBones) {
+			assertTrue(geo.findBone(boneName).isPresent(), "missing required bone: " + boneName);
+		}
+		assertEquals(requiredBones.size(), geo.bones().size(), "expected exact 13 bones in tactical_radio");
+
+		float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, minZ = Float.POSITIVE_INFINITY;
+		float maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
+		Matrix4f mirrorScale = new Matrix4f().scaling(-1.0f / 16.0f, 1.0f / 16.0f, 1.0f / 16.0f);
+		for (GeoBone bone : geo.bones()) {
+			for (float p : bone.pivot()) {
+				assertTrue(Float.isFinite(p), "non-finite pivot in bone " + bone.name());
+			}
+			for (BakedQuad quad : bone.quads()) {
+				assertOutwardCcwWinding(quad, mirrorScale);
+				for (BakedVertex v : quad.vertices()) {
+					assertTrue(Float.isFinite(v.x()) && Float.isFinite(v.y()) && Float.isFinite(v.z()));
+					assertTrue(Float.isFinite(v.u()) && Float.isFinite(v.v()));
+					minX = Math.min(minX, v.x());
+					minY = Math.min(minY, v.y());
+					minZ = Math.min(minZ, v.z());
+					maxX = Math.max(maxX, v.x());
+					maxY = Math.max(maxY, v.y());
+					maxZ = Math.max(maxZ, v.z());
+				}
+			}
+		}
+		assertTrue(Float.isFinite(minX) && maxX > minX && maxY > minY && maxZ > minZ, "model bounds must be valid and non-empty");
+
+		Path pngPath = assetDir.resolve("tactical_radio.png");
+		assertTrue(Files.isRegularFile(pngPath), "missing tactical_radio.png at " + pngPath);
+		BufferedImage tex = ImageIO.read(pngPath.toFile());
+		assertEquals(256, tex.getWidth());
+		assertEquals(256, tex.getHeight());
+		for (int y = 0; y < tex.getHeight(); y++) {
+			for (int x = 0; x < tex.getWidth(); x++) {
+				int alpha = (tex.getRGB(x, y) >>> 24) & 0xFF;
+				assertEquals(255, alpha, "expected opaque pixel at (" + x + "," + y + ")");
+			}
+		}
+
+		Path animPath = assetDir.resolve("tactical_radio.animation.json");
+		assertTrue(Files.isRegularFile(animPath), "missing tactical_radio.animation.json at " + animPath);
+		JsonObject animRoot = JsonParser.parseString(Files.readString(animPath, StandardCharsets.UTF_8)).getAsJsonObject();
+		JsonObject animations = animRoot.getAsJsonObject("animations");
+		Set<String> animKeys = animations.keySet();
+		for (String requiredAnim : List.of("idle_sway", "ptt_press", "power_toggle")) {
+			assertTrue(
+				animKeys.stream().anyMatch(k -> k.equals(requiredAnim) || k.endsWith("." + requiredAnim)),
+				"missing required animation: " + requiredAnim + " in " + animKeys
+			);
+		}
+	}
+
+	@Test
+	void parsesMlrsCabRadioSpecsAndEwJammerDomeGeo() throws IOException {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		assertNull(registry.get("m1a2_sepv3_abrams").spec().cabRadio(),
+			"vehicles without cab_radio must parse with null cabRadio()");
+
+		VehicleAssets grad = registry.get("bm21_grad");
+		CabRadioDef gradRadio = grad.spec().cabRadio();
+		assertNotNull(gradRadio, "bm21_grad must parse cab_radio");
+		assertEquals("cab", gradRadio.parentBone());
+		assertEquals("radio_panel", gradRadio.panelBone());
+		assertEquals(CabRadioStyle.RU_ANALOG_AMBER, gradRadio.style());
+		assertArrayEquals(new float[] {0.0f, 30.5f, -25.0f}, gradRadio.centerU(), 1e-5f);
+		assertArrayEquals(new float[] {3.5f, 1.8f, 1.1f}, gradRadio.halfExtentsU(), 1e-5f);
+		assertArrayEquals(new float[] {0.0f, 0.12f, 1.0f}, gradRadio.facingDir(), 1e-5f);
+
+		VehicleAssets himars = registry.get("m142_himars");
+		CabRadioDef himarsRadio = himars.spec().cabRadio();
+		assertNotNull(himarsRadio, "m142_himars must parse cab_radio");
+		assertEquals("cab", himarsRadio.parentBone());
+		assertEquals("radio_panel", himarsRadio.panelBone());
+		assertEquals(CabRadioStyle.USA_TACTICAL_GREEN, himarsRadio.style());
+		assertArrayEquals(new float[] {-7.2f, 30.8f, -47.1f}, himarsRadio.centerU(), 1e-5f);
+		assertArrayEquals(new float[] {3.4f, 1.9f, 1.1f}, himarsRadio.halfExtentsU(), 1e-5f);
+		assertArrayEquals(new float[] {0.0f, 0.12f, 1.0f}, himarsRadio.facingDir(), 1e-5f);
+
+		for (VehicleAssets va : List.of(grad, himars)) {
+			GeoModel geo = va.geo();
+			Map<String, Matrix4f> rest = VehicleRigSolver.solveHullLocalBones(geo, va.spec(), RigPose.rest());
+			GeoBone panel = geo.findBone("radio_panel").orElseThrow();
+			assertEquals("cab", panel.parent());
+			assertFalse(panel.quads().isEmpty());
+			for (String childName : List.of("radio_knob_vol", "radio_knob_tune", "radio_led")) {
+				GeoBone child = geo.findBone(childName).orElseThrow();
+				assertEquals("radio_panel", child.parent());
+				assertFalse(child.quads().isEmpty());
+			}
+			for (String boneName : List.of("radio_panel", "radio_knob_vol", "radio_knob_tune", "radio_led")) {
+				for (BakedQuad q : geo.findBone(boneName).orElseThrow().quads()) {
+					assertOutwardCcwWinding(q, rest.get(boneName));
+				}
+			}
+		}
+
+		// Invalid cab_radio fields must be rejected cleanly.
+		String gradJson = Files.readString(Path.of("../assets/vehicles/bm21_grad/bm21_grad.sector0.json"), StandardCharsets.UTF_8);
+		JsonObject badExtentJson = JsonParser.parseString(gradJson).getAsJsonObject();
+		badExtentJson.getAsJsonObject("cab_radio").getAsJsonArray("half_extents_u").set(0, new com.google.gson.JsonPrimitive(0.0f));
+		assertThrows(IllegalArgumentException.class, () -> VehicleSpecLoader.parse(badExtentJson.toString()));
+		JsonObject badDirJson = JsonParser.parseString(gradJson).getAsJsonObject();
+		var zeroDir = new com.google.gson.JsonArray();
+		zeroDir.add(0.0f);
+		zeroDir.add(0.0f);
+		zeroDir.add(0.0f);
+		badDirJson.getAsJsonObject("cab_radio").add("facing_dir", zeroDir);
+		assertThrows(IllegalArgumentException.class, () -> VehicleSpecLoader.parse(badDirJson.toString()));
+
+		// ew_jammer_dome model in assets/equipment and packaged classpath resources.
+		Path ewDir = Path.of("../assets/equipment/ew_jammer_dome");
+		Path ewGeoPath = ewDir.resolve("ew_jammer_dome.geo.json");
+		assertTrue(Files.isRegularFile(ewGeoPath), "missing ew_jammer_dome.geo.json at " + ewGeoPath);
+		GeoModel ewGeo = GeoModelLoader.parse(Files.readString(ewGeoPath, StandardCharsets.UTF_8));
+		assertEquals("geometry.ew_jammer_dome", ewGeo.identifier());
+		assertEquals(256, ewGeo.textureWidth());
+		assertEquals(256, ewGeo.textureHeight());
+		assertEquals(145, ewGeo.totalCubes());
+		for (String bone : List.of("root", "chassis", "mag_base", "handle", "led_status", "dome_fl", "dome_fr", "dome_rl", "dome_rr")) {
+			assertTrue(ewGeo.findBone(bone).isPresent(), "missing ew_jammer_dome bone: " + bone);
+		}
+		Matrix4f mirrorScale = new Matrix4f().scaling(-1.0f / 16.0f, 1.0f / 16.0f, 1.0f / 16.0f);
+		for (GeoBone b : ewGeo.bones()) {
+			for (BakedQuad q : b.quads()) {
+				assertOutwardCcwWinding(q, mirrorScale);
+			}
+		}
+
+		// Verify client/build.gradle packages equipment geo & png into assets/sector0/equipment_models
+		// (avoiding Minecraft 26.4 EquipmentAssetManager collision on assets/sector0/equipment/) and excludes .bbmodel.
+		try (var ewClasspathGeo = getClass().getResourceAsStream("/assets/sector0/equipment_models/ew_jammer_dome/ew_jammer_dome.geo.json");
+			 var ewClasspathPng = getClass().getResourceAsStream("/assets/sector0/equipment_models/ew_jammer_dome/ew_jammer_dome.png");
+			 var trClasspathGeo = getClass().getResourceAsStream("/assets/sector0/equipment_models/tactical_radio/tactical_radio.geo.json")) {
+			assertNotNull(ewClasspathGeo, "ew_jammer_dome.geo.json must be packaged in assets/sector0/equipment_models");
+			assertNotNull(ewClasspathPng, "ew_jammer_dome.png must be packaged in assets/sector0/equipment_models");
+			assertNotNull(trClasspathGeo, "tactical_radio.geo.json must be packaged in assets/sector0/equipment_models");
+		}
+		assertNull(getClass().getResourceAsStream("/assets/sector0/equipment/ew_jammer_dome/ew_jammer_dome.geo.json"),
+			"must not package under vanilla assets/sector0/equipment/ namespace");
+		assertNull(getClass().getResourceAsStream("/assets/sector0/equipment/tactical_radio/tactical_radio.geo.json"),
+			"must not package under vanilla assets/sector0/equipment/ namespace");
+		assertNull(getClass().getResourceAsStream("/assets/sector0/equipment_models/ew_jammer_dome/ew_jammer_dome.bbmodel"),
+			".bbmodel must be excluded from packaged equipment resources");
+
+		EquipmentAssetRegistry eqReg = new EquipmentAssetRegistry();
+		EquipmentAssets radioAssets = eqReg.get(EquipmentAssetRegistry.ID_TACTICAL_RADIO);
+		EquipmentAssets ewAssets = eqReg.get(EquipmentAssetRegistry.ID_EW_JAMMER_DOME);
+		assertEquals("equipment_models/tactical_radio/tactical_radio.png", radioAssets.textureId().getPath());
+		assertEquals("equipment_models/ew_jammer_dome/ew_jammer_dome.png", ewAssets.textureId().getPath());
 	}
 
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {

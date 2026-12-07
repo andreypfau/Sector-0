@@ -7,6 +7,8 @@
 pub mod ballistics_plugin;
 pub mod commands;
 pub mod destruct_plugin;
+pub mod equipment_items;
+pub mod ew_jammer_plugin;
 pub mod indirect_fire;
 pub mod intel_plugin;
 pub mod map_atlas;
@@ -14,6 +16,8 @@ pub mod medical_plugin;
 pub mod net_bridge;
 pub mod npc_plugin;
 pub mod proving_ground;
+pub mod radio_plugin;
+pub mod radio_udp;
 pub mod vehicle_plugin;
 
 use bevy_app::{App, Plugin};
@@ -22,12 +26,14 @@ use mcrs_minecraft_engine_world::world::sub_app::{AddDimensionPlugins, Dimension
 use ballistics_plugin::Sector0BallisticsPlugin;
 use commands::Sector0CommandsPlugin;
 use destruct_plugin::Sector0DestructPlugin;
+use ew_jammer_plugin::Sector0EwJammerPlugin;
 use intel_plugin::Sector0IntelPlugin;
 use map_atlas::Sector0MapAtlasPlugin;
 use medical_plugin::Sector0MedicalPlugin;
 use net_bridge::Sector0NetBridgePlugin;
 use npc_plugin::Sector0NpcPlugin;
 use proving_ground::Sector0ProvingGroundPlugin;
+use radio_plugin::Sector0RadioPlugin;
 use vehicle_plugin::Sector0VehiclePlugin;
 
 pub(crate) fn add_dimension_scoped_plugin<P: Plugin + Clone>(
@@ -54,6 +60,8 @@ impl Plugin for Sector0ServerPlugin {
             Sector0BallisticsPlugin,
             Sector0DestructPlugin,
             Sector0MedicalPlugin,
+            Sector0EwJammerPlugin,
+            Sector0RadioPlugin,
             Sector0NpcPlugin,
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,

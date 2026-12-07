@@ -6,13 +6,22 @@ import com.google.gson.JsonObject;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState;
+import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.protocol.Sector0Messages.RadioSpectrumSnapshot;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.RadioClientState;
+import com.sector0.client.radio.ui.TacticalRadioPipRenderer;
+import com.sector0.client.radio.ui.TacticalRadioPipRenderer.ProjectedBoneHit;
+import com.sector0.client.radio.ui.TacticalRadioScreen;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -405,6 +414,8 @@ public final class QaTelemetryCollector {
 		root.addProperty("ready", ready);
 		root.addProperty("inWorld", inWorld);
 		root.addProperty("screen", client.gui.screen() == null ? null : client.gui.screen().getClass().getSimpleName());
+		root.addProperty("guiWidth", client.getWindow().getGuiScaledWidth());
+		root.addProperty("guiHeight", client.getWindow().getGuiScaledHeight());
 		root.addProperty("tickCount", tickCount);
 		root.addProperty("frameCount", frameCount);
 
@@ -620,7 +631,100 @@ public final class QaTelemetryCollector {
 		}
 		root.add("chat", chatArr);
 
+		root.add("radio", collectRadioJson(client));
+
 		return root;
+	}
+
+	private static JsonObject collectRadioJson(Minecraft client) {
+		RadioClientState rs = Sector0ClientMod.radioClientState();
+		JsonObject obj = new JsonObject();
+
+		JsonObject hh = new JsonObject();
+		hh.addProperty("present", rs.handheldPresent());
+		hh.addProperty("power", rs.handheldPower());
+		hh.addProperty("freqKhz", rs.handheldFreqKhz());
+		hh.addProperty("vol01", rs.handheldVol());
+		hh.addProperty("squelch", rs.handheldSquelch());
+		hh.addProperty("tx", rs.handheldTx());
+		hh.addProperty("scanning", rs.handheldScanning());
+		RadioSpectrumSnapshot hhSnap = rs.spectrumSnapshot(RadioClientState.DEVICE_HANDHELD).orElse(null);
+		hh.addProperty("signalQ", hhSnap != null ? hhSnap.signalQ() : 0.0f);
+		hh.addProperty("jammer01", hhSnap != null ? hhSnap.jammer01() : 0.0f);
+		obj.add("handheld", hh);
+
+		if (client.player != null) {
+			obj.addProperty("heldSlot", client.player.getInventory().getSelectedSlot());
+			obj.addProperty("heldItemId", EquipmentAssetRegistry.resolveEquippedId(
+				client.player.getMainHandItem(), client.player.getOffhandItem()
+			).orElse(null));
+		}
+		obj.addProperty("aimingCabRadioVehicleId", Sector0ClientMod.worldState().localSeat()
+			.filter(s -> Sector0Keybinds.isAimingCabRadio(s.vehicleId()))
+			.map(SeatBinding::vehicleId)
+			.orElse(-1));
+		obj.addProperty("aimingVehicleForEwMount", Sector0Keybinds.isAimingVehicleForEwMount());
+		obj.addProperty("targetWorldJammerId", Sector0Keybinds.targetWorldJammerId());
+
+		JsonArray vrArr = new JsonArray();
+		for (VehicleRadioVisual vr : rs.nearbyVehicleRadios()) {
+			JsonObject vo = new JsonObject();
+			vo.addProperty("vehicleId", vr.vehicleId());
+			vo.addProperty("power", vr.powerOn());
+			vo.addProperty("freqKhz", vr.freqKhz());
+			vo.addProperty("vol01", vr.vol01());
+			vo.addProperty("scanning", vr.scanning());
+			vrArr.add(vo);
+		}
+		obj.add("nearbyVehicleRadios", vrArr);
+
+		JsonArray jamArr = new JsonArray();
+		for (EwJammerEntry j : rs.jammers()) {
+			JsonObject jo = new JsonObject();
+			jo.addProperty("jammerId", j.jammerId());
+			jo.addProperty("placementMode", j.placementMode());
+			jo.addProperty("ownerEntityId", j.ownerEntityId());
+			jo.addProperty("attachVehicleId", j.attachVehicleId());
+			jo.addProperty("attachBone", j.attachBone());
+			jo.addProperty("hpRatio", j.hpRatio());
+			jo.addProperty("active", j.active());
+			jo.addProperty("jamMode", j.jamMode());
+			jo.addProperty("centerFreqKhz", j.centerFreqKhz());
+			jo.addProperty("batteryRatio", j.batteryRatio());
+			jamArr.add(jo);
+		}
+		obj.add("jammers", jamArr);
+
+		if (client.gui.screen() instanceof TacticalRadioScreen trs) {
+			var radioAssets = Sector0ClientMod.equipmentAssetRegistry()
+				.tryGet(EquipmentAssetRegistry.ID_TACTICAL_RADIO).orElse(null);
+			if (radioAssets != null) {
+				var lift = trs.currentLiftPose();
+				var pose = trs.currentPoseState();
+				var bones = TacticalRadioPipRenderer.projectBoneHitboxes(
+					radioAssets.geo(), pose,
+					lift.offsetXNorm(), lift.offsetYNorm(), lift.modelScale(),
+					0, 0, Math.max(1, trs.width), Math.max(1, trs.height)
+				);
+				JsonObject boneObj = new JsonObject();
+				for (ProjectedBoneHit b : bones) {
+					JsonObject bo = new JsonObject();
+					bo.addProperty("cx", Math.round(b.centerX() * 10.0) / 10.0);
+					bo.addProperty("cy", Math.round(b.centerY() * 10.0) / 10.0);
+					bo.addProperty("minX", Math.round(b.minX() * 10.0) / 10.0);
+					bo.addProperty("maxX", Math.round(b.maxX() * 10.0) / 10.0);
+					bo.addProperty("minY", Math.round(b.minY() * 10.0) / 10.0);
+					bo.addProperty("maxY", Math.round(b.maxY() * 10.0) / 10.0);
+					boneObj.add(b.boneName(), bo);
+				}
+				JsonObject trsObj = new JsonObject();
+				trsObj.addProperty("hoveredBone", pose.hoveredBone());
+				trsObj.add("bones", boneObj);
+				obj.add("tacticalRadioScreen", trsObj);
+			}
+		}
+
+		return obj;
 	}
 
 	public static List<HudOverlap> findOverlaps(List<HudRect> rects) {

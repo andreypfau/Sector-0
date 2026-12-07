@@ -23,5 +23,7 @@
   "key.sector0.spot_target": "Spot Target",
   "key.sector0.indirect_charge": "Cycle Artillery Charge / Salvo",
   "key.sector0.indirect_arc": "Toggle Artillery Arc (Low / High)",
-  "key.sector0.cab_doors": "Open / Close Cab Doors"
+  "key.sector0.cab_doors": "Open / Close Cab Doors",
+  "key.sector0.radio_ptt": "Radio Push-To-Talk (PTT)",
+  "key.sector0.ew_toggle": "Toggle Carried EW Jammer"
 }

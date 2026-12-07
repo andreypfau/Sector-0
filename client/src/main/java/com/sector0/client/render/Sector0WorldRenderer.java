@@ -11,6 +11,7 @@ import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
+import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.map.ArtilleryWorldOverlayRenderer;
 import com.sector0.client.model.GeoModel;
@@ -29,6 +30,8 @@ import com.sector0.client.model.VehicleRigSolver.RigPose;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ArmorMaterial;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
+import com.sector0.client.model.VehicleSpec.CabRadioDef;
+import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.RocketPodGridDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
@@ -39,7 +42,9 @@ import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
+import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.render.HeadlightProjector.LightQuad;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
@@ -52,6 +57,7 @@ import com.sector0.client.state.VehicleClientEntity.TimedHitDecal;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -252,6 +258,28 @@ public final class Sector0WorldRenderer {
 			}
 			return new float[] {worldDir.x, worldDir.y, worldDir.z};
 		}
+
+		public Matrix4f toWorldMatrix(String boneName) {
+			Matrix4f world = new Matrix4f()
+				.translation((float) x, (float) y, (float) z)
+				.rotate(chassisRot);
+			Matrix4f bone = (boneName == null || boneName.isEmpty()) ? null : hullBones.get(boneName);
+			if (bone != null) {
+				world.mul(bone);
+			}
+			return world;
+		}
+
+		public Matrix4f toCameraRelativeMatrix(String boneName, double camX, double camY, double camZ) {
+			Matrix4f rel = new Matrix4f()
+				.translation((float) (x - camX), (float) (y - camY), (float) (z - camZ))
+				.rotate(chassisRot);
+			Matrix4f bone = (boneName == null || boneName.isEmpty()) ? null : hullBones.get(boneName);
+			if (bone != null) {
+				rel.mul(bone);
+			}
+			return rel;
+		}
 	}
 
 	public static InterpolatedVehiclePose interpolatePose(
@@ -428,7 +456,8 @@ public final class Sector0WorldRenderer {
 			camNight,
 			rainLvl,
 			0.58f, 0.72f, 0.90f,
-			firstPersonOnFoot
+			firstPersonOnFoot,
+			cam.x, cam.y, cam.z
 		);
 		submitVfxDynamicLights(worldState, assets, cam, partialTick, flirActive, nvgActive);
 
@@ -445,6 +474,11 @@ public final class Sector0WorldRenderer {
 			ArtilleryWorldOverlayRenderer.render(
 				poseStack, collector, camState, level, worldState, assets,
 				Sector0ClientMod.satelliteTileCache(), win.getGuiScaledWidth(), win.getGuiScaledHeight()
+			);
+		}
+		if (!strategicViewActive) {
+			EquipmentWorldRenderer.renderWorldEws(
+				poseStack, collector, translucentOrder, worldState, assets, cam, frameNs, flirActive, level
 			);
 		}
 		if (vehicles.isEmpty() && projectiles.isEmpty()) {
@@ -559,13 +593,16 @@ public final class Sector0WorldRenderer {
 			poseStack.translate(vx - cam.x, vy - cam.y, vz - cam.z);
 			poseStack.rotate(chassisRot);
 
+			Map<String, Matrix4f> renderHullBones = applyLiveCabRadioPose(
+				va, hullBones, Sector0ClientMod.radioClientState().vehicleRadio(entity.vehicleId()).orElse(null)
+			);
 			final long destroyedDecoMask = curr.destroyedDecoMask();
 			collector.submitCustomGeometry(
 				poseStack,
 				RenderTypes.entityCutoutCull(va.textureId()),
 				(pose, vc) -> {
 					emitBones(
-						pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint,
+						pose, vc, va.geo(), renderHullBones, unitsPerMeter, vehicleLight, vehicleTint,
 						dirtLevel, dirtTintRgb, dirtSeed, va.spec().turret().yawBone(), cullRole,
 						depletedEra, rupturedBone, rupturedSplitGeoZ, destroyedDecoMask
 					);
@@ -573,6 +610,19 @@ public final class Sector0WorldRenderer {
 					emitTrackLinks(pose, vc, va.rightLinkQuads(), rightLinks, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed ^ 0x5E6F7A8B);
 				}
 			);
+			submitCabRadioLed(
+				poseStack, collector, va, renderHullBones,
+				Sector0ClientMod.radioClientState().vehicleRadio(entity.vehicleId()).orElse(null),
+				vehicleLight, flirActive, cullRole, wallNowMs
+			);
+			if (cullRole == FirstPersonOpticRole.NONE
+				&& va.spec().cabRadio() != null
+				&& Sector0ClientMod.opticsState().isLocalFirstPersonCab(entity.vehicleId())
+				&& Sector0Keybinds.isAimingCabRadio(entity.vehicleId())) {
+				EquipmentWorldRenderer.submitCabRadioHighlight(
+					poseStack, translucentOrder, renderHullBones, va.spec().cabRadio(), wallNowMs
+				);
+			}
 
 			submitSeatedCabOccupants(
 				poseStack, collector, worldState, entity, va, interp, hullBones,
@@ -2280,6 +2330,94 @@ public final class Sector0WorldRenderer {
 		return null;
 	}
 
+	private static Map<String, Matrix4f> applyLiveCabRadioPose(
+		VehicleAssets va,
+		Map<String, Matrix4f> hullBones,
+		VehicleRadioVisual vr
+	) {
+		if (va == null || hullBones == null || vr == null) {
+			return hullBones;
+		}
+		Matrix4f volMat = hullBones.get("radio_knob_vol");
+		Matrix4f tuneMat = hullBones.get("radio_knob_tune");
+		if (volMat == null && tuneMat == null) {
+			return hullBones;
+		}
+		Map<String, Matrix4f> out = new HashMap<>(hullBones);
+		if (volMat != null) {
+			GeoBone b = va.geo().findBone("radio_knob_vol").orElse(null);
+			if (b != null) {
+				float[] p = b.pivot();
+				float spinZ = (-135.0f + Math.clamp(vr.vol01(), 0.0f, 1.0f) * 270.0f) * (float) Math.PI / 180.0f;
+				out.put("radio_knob_vol", new Matrix4f(volMat)
+					.translate(p[0], p[1], p[2])
+					.rotateZ(spinZ)
+					.translate(-p[0], -p[1], -p[2]));
+			}
+		}
+		if (tuneMat != null) {
+			GeoBone b = va.geo().findBone("radio_knob_tune").orElse(null);
+			if (b != null) {
+				float[] p = b.pivot();
+				float freqNorm = Math.clamp((vr.freqKhz() - 30_000) / 78_000.0f, 0.0f, 1.0f);
+				float spinZ = freqNorm * (float) (Math.PI * 8.0);
+				out.put("radio_knob_tune", new Matrix4f(tuneMat)
+					.translate(p[0], p[1], p[2])
+					.rotateZ(spinZ)
+					.translate(-p[0], -p[1], -p[2]));
+			}
+		}
+		return out;
+	}
+
+	private static void submitCabRadioLed(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		VehicleAssets va,
+		Map<String, Matrix4f> hullBones,
+		VehicleRadioVisual vr,
+		int vehicleLight,
+		boolean flirActive,
+		FirstPersonOpticRole cullRole,
+		long nowMs
+	) {
+		if (va == null || hullBones == null || shouldCullBoneForFirstPersonOptic(va.geo(), "radio_led", cullRole)) {
+			return;
+		}
+		GeoBone ledBone = va.geo().findBone("radio_led").orElse(null);
+		Matrix4f ledMat = hullBones.get("radio_led");
+		if (ledBone == null || ledMat == null || ledBone.quads().isEmpty()) {
+			return;
+		}
+		boolean powerOn = vr != null && vr.powerOn();
+		CabRadioStyle style = va.spec().cabRadio() != null
+			? va.spec().cabRadio().style()
+			: CabRadioStyle.RU_ANALOG_AMBER;
+		final Identifier tex;
+		final int light;
+		final int tint;
+		if (powerOn && !flirActive) {
+			Sector0ClientMod.decalAtlas().ensureUploaded();
+			tex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
+			light = LightCoordsUtil.FULL_BRIGHT;
+			tint = EquipmentWorldRenderer.cabRadioLedArgb(true, style, vr.scanning(), nowMs);
+		} else {
+			tex = va.textureId();
+			light = flirActive ? LightCoordsUtil.FULL_BRIGHT : vehicleLight;
+			tint = flirActive ? 0xFFC0C0C0 : 0xFFFFFFFF;
+		}
+		final float unitsPerMeter = va.spec().unitsPerMeter();
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityCutoutCull(tex),
+			(pose, vc) -> {
+				Matrix4f worldMat = new Matrix4f(pose.pose()).mul(ledMat);
+				Matrix3f normalMat = new Matrix3f(pose.normal()).mul(new Matrix3f(ledMat)).scale(unitsPerMeter);
+				emitQuads(vc, ledBone.quads(), worldMat, normalMat, light, tint, new Vector3f(), new Vector3f());
+			}
+		);
+	}
+
 	private static void emitRupturedBarrelPetals(
 		PoseStack.Pose pose,
 		VertexConsumer vc,
@@ -2444,7 +2582,9 @@ public final class Sector0WorldRenderer {
 		Vector3f faceV,
 		float maxHalfU,
 		float maxHalfV,
-		boolean allowRotate
+		boolean allowRotate,
+		float plateHalfU,
+		float plateHalfV
 	) {
 	}
 
@@ -2586,6 +2726,8 @@ public final class Sector0WorldRenderer {
 					float padV = allowRot ? fitHalfV * 1.42f : fitHalfV;
 					float clampedU = Math.clamp(pu, minU + padU, maxU - padU);
 					float clampedV = Math.clamp(pv, minV + padV, maxV - padV);
+					float availHalfU = Math.max(0.0f, Math.min(clampedU - minU, maxU - clampedU));
+					float availHalfV = Math.max(0.0f, Math.min(clampedV - minV, maxV - clampedV));
 					Vector3f projCenter = new Vector3f(v0)
 						.fma(clampedU, uAxis)
 						.fma(clampedV, vAxis);
@@ -2596,7 +2738,9 @@ public final class Sector0WorldRenderer {
 						new Vector3f(vAxis),
 						fitHalfU,
 						fitHalfV,
-						allowRot
+						allowRot,
+						availHalfU,
+						availHalfV
 					);
 				}
 			}
@@ -2617,6 +2761,105 @@ public final class Sector0WorldRenderer {
 			cur = geo.findBone(cur).map(GeoBone::parent).orElse(null);
 		}
 		return false;
+	}
+
+	public static float computeProjectedDecalAngleRad(
+		Vector3f hullLocalDir,
+		Vector3f faceU,
+		Vector3f faceV,
+		float fallbackAngleRad
+	) {
+		float safeFallback = Float.isFinite(fallbackAngleRad) ? fallbackAngleRad : 0.0f;
+		if (hullLocalDir == null || faceU == null || faceV == null) {
+			return safeFallback;
+		}
+		if (!Float.isFinite(hullLocalDir.x) || !Float.isFinite(hullLocalDir.y) || !Float.isFinite(hullLocalDir.z)
+			|| !Float.isFinite(faceU.x) || !Float.isFinite(faceU.y) || !Float.isFinite(faceU.z)
+			|| !Float.isFinite(faceV.x) || !Float.isFinite(faceV.y) || !Float.isFinite(faceV.z)) {
+			return safeFallback;
+		}
+		float du = hullLocalDir.dot(faceU);
+		float dv = hullLocalDir.dot(faceV);
+		float lenSq = du * du + dv * dv;
+		if (!Float.isFinite(lenSq) || lenSq < 1e-6f) {
+			return safeFallback;
+		}
+		float ang = (float) Math.atan2(dv, du);
+		return Float.isFinite(ang) ? ang : safeFallback;
+	}
+
+	public static float[] clampRotatedDecalHalfExtents(
+		float halfU,
+		float halfV,
+		float angleRad,
+		float maxHalfU,
+		float maxHalfV
+	) {
+		float hu = (Float.isFinite(halfU) && halfU > 0.0f) ? halfU : 0.0f;
+		float hv = (Float.isFinite(halfV) && halfV > 0.0f) ? halfV : 0.0f;
+		float maxU = (Float.isFinite(maxHalfU) && maxHalfU > 0.0f) ? maxHalfU : hu;
+		float maxV = (Float.isFinite(maxHalfV) && maxHalfV > 0.0f) ? maxHalfV : hv;
+		float ang = Float.isFinite(angleRad) ? angleRad : 0.0f;
+		float c = Math.abs((float) Math.cos(ang));
+		float s = Math.abs((float) Math.sin(ang));
+		float boxU = c * hu + s * hv;
+		float boxV = s * hu + c * hv;
+		float scale = 1.0f;
+		if (boxU > maxU && boxU > 1e-6f) {
+			scale = Math.min(scale, maxU / boxU);
+		}
+		if (boxV > maxV && boxV > 1e-6f) {
+			scale = Math.min(scale, maxV / boxV);
+		}
+		return new float[] {hu * scale, hv * scale};
+	}
+
+	/**
+	 * Clamps a forward scrape nudge along rotated {@code +U} so the shifted quad stays strictly inside plate clearance.
+	 */
+	public static float computeSafeForwardNudge(
+		float halfU,
+		float halfV,
+		float angleRad,
+		float maxHalfU,
+		float maxHalfV,
+		float fraction
+	) {
+		if (!Float.isFinite(halfU) || halfU <= 0.0f || !Float.isFinite(fraction) || fraction <= 0.0f) {
+			return 0.0f;
+		}
+		float desired = halfU * fraction;
+		float ang = Float.isFinite(angleRad) ? angleRad : 0.0f;
+		float c = Math.abs((float) Math.cos(ang));
+		float s = Math.abs((float) Math.sin(ang));
+		float hv = (Float.isFinite(halfV) && halfV > 0.0f) ? halfV : 0.0f;
+		float boxU = c * halfU + s * hv;
+		float boxV = s * halfU + c * hv;
+		float slackU = (Float.isFinite(maxHalfU) ? maxHalfU : boxU) - boxU;
+		float slackV = (Float.isFinite(maxHalfV) ? maxHalfV : boxV) - boxV;
+		if (slackU <= 0.0f || slackV <= 0.0f) {
+			return 0.0f;
+		}
+		float limit = desired;
+		if (c > 1e-4f) {
+			limit = Math.min(limit, slackU / c);
+		}
+		if (s > 1e-4f) {
+			limit = Math.min(limit, slackV / s);
+		}
+		return Math.max(0.0f, limit);
+	}
+
+	public static int computeArmorDecalVariant(float[] localPos) {
+		if (localPos == null || localPos.length < 3) {
+			return 0;
+		}
+		int ix = Float.isFinite(localPos[0]) ? Math.round(localPos[0] * 100.0f) : 0;
+		int iy = Float.isFinite(localPos[1]) ? Math.round(localPos[1] * 100.0f) : 0;
+		int iz = Float.isFinite(localPos[2]) ? Math.round(localPos[2] * 100.0f) : 0;
+		int h = ix * 374761393 + iy * 668265263 + iz * 1442695041;
+		h = (h ^ (h >>> 13)) * 1274126177;
+		return Math.floorMod(h ^ (h >>> 16), 3);
 	}
 
 	private static void submitVehicleHitDecals(
@@ -2644,6 +2887,7 @@ public final class Sector0WorldRenderer {
 				Matrix3f baseNorm = pose.normal();
 				Vector3f center = new Vector3f();
 				Vector3f normal = new Vector3f();
+				Vector3f hullDir = new Vector3f();
 				Vector3f worldNorm = new Vector3f();
 				Vector3f t1 = new Vector3f();
 				Vector3f t2 = new Vector3f();
@@ -2671,33 +2915,44 @@ public final class Sector0WorldRenderer {
 					float baseR = Math.clamp(d.caliberMm() * 0.0036f, 0.14f, 0.48f);
 					boolean ricochet = d.kind() == ImpactKind.RICOCHET;
 					boolean nonPen = d.kind() == ImpactKind.NON_PENETRATION;
-					float halfU = ricochet ? baseR * 1.40f : (nonPen ? baseR * 1.08f : baseR);
-					float halfV = ricochet ? baseR * 0.56f : (nonPen ? baseR * 1.08f : baseR);
+					float desiredHalfU = ricochet ? baseR * 1.40f : (nonPen ? baseR * 1.08f : baseR);
+					float desiredHalfV = ricochet ? baseR * 0.56f : (nonPen ? baseR * 1.08f : baseR);
 					ProjectedDecalSurface proj = projectDecalOntoVisualFace(
-						geo, spec, hullBones, d.parentBone(), center, normal, halfU, halfV
+						geo, spec, hullBones, d.parentBone(), center, normal, desiredHalfU, desiredHalfV
 					);
 					if (proj == null) {
 						continue;
 					}
 					center.set(proj.center());
 					normal.set(proj.normal());
-					halfU = proj.maxHalfU();
-					halfV = proj.maxHalfV();
 					baseNorm.transform(worldNorm.set(normal)).normalize();
 					t1.set(proj.faceU());
 					t2.set(proj.faceV());
-					float[] uv = ricochet
-						? com.sector0.client.vfx.DecalTextureAtlas.armorRicochetUvBounds()
-						: (nonPen
-							? com.sector0.client.vfx.DecalTextureAtlas.armorCraterUvBounds()
-							: com.sector0.client.vfx.DecalTextureAtlas.armorHoleUvBounds());
-					float rotAng = ricochet ? 0.0f : decalAngleRad(lp, false);
-					// Only rotate freely when the face has full diagonal clearance so corners never overhang plate edges.
-					if (proj.allowRotate() && Math.min(halfU, halfV) >= Math.max(halfU, halfV) * 0.85f) {
-						rotateDecalBasis(t1, t2, rotAng, rt1, rt2);
+					int variant = computeArmorDecalVariant(lp);
+					float[] uv = com.sector0.client.vfx.DecalTextureAtlas.armorDecalUvBounds(
+						d.shellStyle(), d.kind(), variant
+					);
+					float rotAng;
+					if (ricochet) {
+						bm.transformDirection(hullDir.set(d.localDir()));
+						if (hullDir.lengthSquared() > 1e-12f) {
+							hullDir.normalize();
+						}
+						rotAng = computeProjectedDecalAngleRad(hullDir, t1, t2, decalAngleRad(lp, true));
 					} else {
-						rt1.set(t1);
-						rt2.set(t2);
+						rotAng = decalAngleRad(lp, false);
+					}
+					float[] clamped = clampRotatedDecalHalfExtents(
+						desiredHalfU, desiredHalfV, rotAng, proj.plateHalfU(), proj.plateHalfV()
+					);
+					float halfU = clamped[0];
+					float halfV = clamped[1];
+					rotateDecalBasis(t1, t2, rotAng, rt1, rt2);
+					if (ricochet && proj.allowRotate()) {
+						float nudge = computeSafeForwardNudge(halfU, halfV, rotAng, proj.plateHalfU(), proj.plateHalfV(), 0.15f);
+						if (nudge > 1e-4f) {
+							center.fma(nudge, rt1);
+						}
 					}
 					int tint = flirActive ? 0xFFEAEAEA : 0xFFFFFFFF;
 					int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : vehicleLight;
@@ -2710,7 +2965,8 @@ public final class Sector0WorldRenderer {
 		boolean anyHeavyPen = false;
 		for (TimedHitDecal td : decals) {
 			VehicleHitDecal d = td.decal();
-			if (d.caliberMm() >= 40.0f && d.kind() != ImpactKind.RICOCHET && d.kind() != ImpactKind.NON_PENETRATION) {
+			if (d.caliberMm() >= 40.0f && d.kind() != ImpactKind.RICOCHET && d.kind() != ImpactKind.NON_PENETRATION
+				&& d.shellStyle() != VehicleHitDecal.SHELL_STYLE_HE_BLAST) {
 				anyHeavyPen = true;
 				break;
 			}
@@ -2733,6 +2989,7 @@ public final class Sector0WorldRenderer {
 					for (TimedHitDecal td : decals) {
 						VehicleHitDecal d = td.decal();
 						if (d.caliberMm() < 40.0f || d.kind() == ImpactKind.RICOCHET || d.kind() == ImpactKind.NON_PENETRATION
+							|| d.shellStyle() == VehicleHitDecal.SHELL_STYLE_HE_BLAST
 							|| shouldCullBoneForFirstPersonOptic(geo, d.parentBone(), cullRole)) {
 							continue;
 						}
@@ -2772,21 +3029,25 @@ public final class Sector0WorldRenderer {
 			);
 		}
 
-		// 3) Depth-tested additive incandescent molten steel rim on fresh hits (0..10 s) preserving pitch-black hollow core.
+		// 3) Depth-tested additive incandescent molten rim (0..10 s) and heavy (>=40 mm) ricochet friction scrape (0..3 s).
 		boolean anyHot = false;
 		for (TimedHitDecal td : decals) {
-			if (td.decal().kind() != ImpactKind.RICOCHET && td.ageSeconds(frameNs) < 10.0f) {
+			VehicleHitDecal d = td.decal();
+			float age = td.ageSeconds(frameNs);
+			boolean hotRicochet = d.kind() == ImpactKind.RICOCHET && d.caliberMm() >= 40.0f && age < 3.0f;
+			boolean hotRim = d.kind() != ImpactKind.RICOCHET && age < 10.0f;
+			if (hotRicochet || hotRim) {
 				anyHot = true;
 				break;
 			}
 		}
 		if (anyHot) {
-			float[] hotUv = com.sector0.client.vfx.DecalTextureAtlas.armorHotRimUvBounds();
 			translucentOrder.submitCustomGeometry(poseStack, RenderTypes.eyes(decalAtlas.armorDamageAtlasTextureId()), (pose, vc) -> {
 				Matrix4f basePose = pose.pose();
 				Matrix3f baseNorm = pose.normal();
 				Vector3f center = new Vector3f();
 				Vector3f normal = new Vector3f();
+				Vector3f hullDir = new Vector3f();
 				Vector3f worldNorm = new Vector3f();
 				Vector3f t1 = new Vector3f();
 				Vector3f t2 = new Vector3f();
@@ -2795,11 +3056,16 @@ public final class Sector0WorldRenderer {
 				Vector3f v = new Vector3f();
 				for (TimedHitDecal td : decals) {
 					VehicleHitDecal d = td.decal();
-					if (d.kind() == ImpactKind.RICOCHET || shouldCullBoneForFirstPersonOptic(geo, d.parentBone(), cullRole)) {
+					if (shouldCullBoneForFirstPersonOptic(geo, d.parentBone(), cullRole)) {
 						continue;
 					}
+					boolean ricochet = d.kind() == ImpactKind.RICOCHET;
 					float age = td.ageSeconds(frameNs);
-					if (age >= 10.0f) {
+					if (ricochet) {
+						if (d.caliberMm() < 40.0f || age >= 3.0f) {
+							continue;
+						}
+					} else if (age >= 10.0f) {
 						continue;
 					}
 					Matrix4f bm = hullBones.get(d.parentBone());
@@ -2815,9 +3081,12 @@ public final class Sector0WorldRenderer {
 					} else {
 						normal.normalize();
 					}
-					float r = Math.clamp(d.caliberMm() * 0.0036f, 0.14f, 0.48f);
+					float baseR = Math.clamp(d.caliberMm() * 0.0036f, 0.14f, 0.48f);
+					boolean nonPen = d.kind() == ImpactKind.NON_PENETRATION;
+					float desiredHalfU = ricochet ? baseR * 1.40f : (nonPen ? baseR * 1.08f : baseR);
+					float desiredHalfV = ricochet ? baseR * 0.56f : (nonPen ? baseR * 1.08f : baseR);
 					ProjectedDecalSurface proj = projectDecalOntoVisualFace(
-						geo, spec, hullBones, d.parentBone(), center, normal, r, r
+						geo, spec, hullBones, d.parentBone(), center, normal, desiredHalfU, desiredHalfV
 					);
 					if (proj == null) {
 						continue;
@@ -2827,16 +3096,39 @@ public final class Sector0WorldRenderer {
 					baseNorm.transform(worldNorm.set(normal)).normalize();
 					t1.set(proj.faceU());
 					t2.set(proj.faceV());
-					if (proj.allowRotate()
-						&& Math.min(proj.maxHalfU(), proj.maxHalfV()) >= Math.max(proj.maxHalfU(), proj.maxHalfV()) * 0.85f) {
-						rotateDecalBasis(t1, t2, decalAngleRad(lp, false), rt1, rt2);
+					float rotAng;
+					if (ricochet) {
+						bm.transformDirection(hullDir.set(d.localDir()));
+						if (hullDir.lengthSquared() > 1e-12f) {
+							hullDir.normalize();
+						}
+						rotAng = computeProjectedDecalAngleRad(hullDir, t1, t2, decalAngleRad(lp, true));
 					} else {
-						rt1.set(t1);
-						rt2.set(t2);
+						rotAng = decalAngleRad(lp, false);
 					}
-					float heat = Math.clamp(1.0f - age / 10.0f, 0.0f, 1.0f);
-					int glowCol = scaleRgbAndAlpha(computeHitDecalColorArgb(d.kind(), age, flirActive), heat * 0.95f);
-					emitTexturedDecalPatch(vc, basePose, center, normal, worldNorm, rt1, rt2, 0.020f, proj.maxHalfU(), proj.maxHalfV(), hotUv, glowCol, LightCoordsUtil.FULL_BRIGHT, v);
+					float[] clamped = clampRotatedDecalHalfExtents(
+						desiredHalfU, desiredHalfV, rotAng, proj.plateHalfU(), proj.plateHalfV()
+					);
+					rotateDecalBasis(t1, t2, rotAng, rt1, rt2);
+					if (ricochet && proj.allowRotate()) {
+						float nudge = computeSafeForwardNudge(clamped[0], clamped[1], rotAng, proj.plateHalfU(), proj.plateHalfV(), 0.15f);
+						if (nudge > 1e-4f) {
+							center.fma(nudge, rt1);
+						}
+					}
+					float[] hotUv = com.sector0.client.vfx.DecalTextureAtlas.armorHotRimUvBounds(
+						d.shellStyle(), d.kind()
+					);
+					int glowCol;
+					if (ricochet) {
+						float u = Math.clamp(1.0f - age / 3.0f, 0.0f, 1.0f);
+						float heat = u * u;
+						glowCol = scaleRgbAndAlpha(flirActive ? 0xFFFFFFFF : 0xFFFF9832, heat * 0.90f);
+					} else {
+						float heat = Math.clamp(1.0f - age / 10.0f, 0.0f, 1.0f);
+						glowCol = scaleRgbAndAlpha(computeHitDecalColorArgb(d.kind(), age, flirActive), heat * 0.95f);
+					}
+					emitTexturedDecalPatch(vc, basePose, center, normal, worldNorm, rt1, rt2, 0.020f, clamped[0], clamped[1], hotUv, glowCol, LightCoordsUtil.FULL_BRIGHT, v);
 				}
 			});
 		}
@@ -3076,7 +3368,7 @@ public final class Sector0WorldRenderer {
 		boolean hasDepletedEra = depletedEraPlates != null && !depletedEraPlates.isEmpty();
 
 		for (GeoBone bone : geo.bones()) {
-			if (shouldCullBoneForFirstPersonOptic(geo, bone.name(), opticRole)) {
+			if (shouldCullBoneForFirstPersonOptic(geo, bone.name(), opticRole) || "radio_led".equals(bone.name())) {
 				continue;
 			}
 			Matrix4f boneHullMat = boneMats.get(bone.name());
@@ -4106,6 +4398,20 @@ public final class Sector0WorldRenderer {
 		}
 		var pool = Sector0ClientMod.muzzleBlastPool();
 		if (pool != null) {
+			// Submit high-priority detonation BlastFlash point lights FIRST so explosions dominate dynamic light slots.
+			for (var bf : pool.blastFlashes()) {
+				float intensity = bf.currentIntensity(partialTick);
+				if (intensity <= 0.02f) {
+					continue;
+				}
+				Sector0ShaderBridge.addPointLight(
+					bf.x(), bf.y(), bf.z(),
+					cam.x, cam.y, cam.z,
+					bf.rangeM(),
+					bf.currentR(partialTick), bf.currentG(partialTick), bf.currentB(partialTick),
+					intensity
+				);
+			}
 			for (var flash : pool.muzzleFlashes()) {
 				float fade = Math.clamp(1.0f - flash.ageS() / Math.max(flash.lifetimeS(), 0.02f), 0.0f, 1.0f);
 				float range = flash.mainCannon() ? 28.0f : 8.5f;

@@ -4,6 +4,9 @@ use crate::PROTOCOL_VERSION;
 use crate::limits::*;
 use crate::messages::*;
 
+const MAX_EW_BW_KHZ: u16 = 24_000;
+const MAX_EW_BONE_LEN: usize = 64;
+
 /// Errors returned while encoding or decoding `sector0:v1` frames.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProtocolError {
@@ -136,6 +139,47 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
                 Ok(())
             })?;
         }
+        ClientMessage::RadioDeviceControl(m) => {
+            w.write_u8(0x15);
+            w.write_u8(validate_tag_max("target", m.target, 1)?);
+            w.write_u32(m.vehicle_id);
+            w.write_bool(m.power_on);
+            w.write_u32(validate_freq_khz("freq_khz", m.freq_khz)?);
+            w.write_f32(
+                "volume_01",
+                validate_unit_progress("volume_01", m.volume_01)?,
+            )?;
+            w.write_bool(m.squelch_on);
+            w.write_bool(m.scan_request);
+        }
+        ClientMessage::RadioPttState(m) => {
+            w.write_u8(0x16);
+            w.write_bool(m.transmitting);
+        }
+        ClientMessage::EwJammerConfig(m) => {
+            w.write_u8(0x17);
+            w.write_u32(m.jammer_id);
+            w.write_bool(m.active);
+            w.write_u8(validate_tag_max("jam_mode", m.jam_mode, 2)?);
+            w.write_u32(validate_freq_khz("center_freq_khz", m.center_freq_khz)?);
+            w.write_u16(validate_u16_max(
+                "bandwidth_khz",
+                m.bandwidth_khz,
+                MAX_EW_BW_KHZ,
+            )?);
+        }
+        ClientMessage::EwJammerMountAction(m) => {
+            w.write_u8(0x18);
+            w.write_u8(validate_tag_max("action", m.action, 3)?);
+            w.write_u32(m.target_jammer_id);
+            w.write_u32(m.vehicle_id);
+            w.write_vec3_f64("eye_pos", m.eye_pos)?;
+            w.write_vec3_f32("look_dir", m.look_dir)?;
+        }
+        ClientMessage::RadioUdpAuthRequest(m) => {
+            w.write_u8(0x19);
+            w.write_u32(m.client_nonce);
+        }
         ClientMessage::StrategicViewCenter(m) => {
             w.write_u8(CLIENT_MSG_STRATEGIC_VIEW_CENTER);
             w.write_bool(m.active);
@@ -256,6 +300,35 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
                 })
             })?,
         }),
+        0x15 => ClientMessage::RadioDeviceControl(RadioDeviceControlMsg {
+            target: validate_tag_max("target", r.read_u8()?, 1)?,
+            vehicle_id: r.read_u32()?,
+            power_on: r.read_bool("power_on")?,
+            freq_khz: validate_freq_khz("freq_khz", r.read_u32()?)?,
+            volume_01: validate_unit_progress("volume_01", r.read_f32("volume_01")?)?,
+            squelch_on: r.read_bool("squelch_on")?,
+            scan_request: r.read_bool("scan_request")?,
+        }),
+        0x16 => ClientMessage::RadioPttState(RadioPttStateMsg {
+            transmitting: r.read_bool("transmitting")?,
+        }),
+        0x17 => ClientMessage::EwJammerConfig(EwJammerConfigMsg {
+            jammer_id: r.read_u32()?,
+            active: r.read_bool("active")?,
+            jam_mode: validate_tag_max("jam_mode", r.read_u8()?, 2)?,
+            center_freq_khz: validate_freq_khz("center_freq_khz", r.read_u32()?)?,
+            bandwidth_khz: validate_u16_max("bandwidth_khz", r.read_u16()?, MAX_EW_BW_KHZ)?,
+        }),
+        0x18 => ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: validate_tag_max("action", r.read_u8()?, 3)?,
+            target_jammer_id: r.read_u32()?,
+            vehicle_id: r.read_u32()?,
+            eye_pos: r.read_vec3_f64("eye_pos")?,
+            look_dir: r.read_vec3_f32("look_dir")?,
+        }),
+        0x19 => ClientMessage::RadioUdpAuthRequest(RadioUdpAuthRequestMsg {
+            client_nonce: r.read_u32()?,
+        }),
         CLIENT_MSG_STRATEGIC_VIEW_CENTER => {
             ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
                 active: r.read_bool("active")?,
@@ -338,6 +411,15 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
                 w.write_u32(id);
                 Ok(())
             })?;
+            w.write_vec3_f32("in_dir", m.in_dir)?;
+            w.write_f32(
+                "caliber_mm",
+                validate_non_negative("caliber_mm", m.caliber_mm)?,
+            )?;
+            w.write_f32(
+                "tnt_eq_kg",
+                validate_non_negative("tnt_eq_kg", m.tnt_eq_kg)?,
+            )?;
         }
         ServerMessage::XRayHit(m) => {
             w.write_u8(0x06);
@@ -422,8 +504,13 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_str("parent_bone", &m.parent_bone)?;
             w.write_vec3_f32("local_pos", m.local_pos)?;
             w.write_vec3_f32("local_normal", m.local_normal)?;
-            w.write_f32("caliber_mm", m.caliber_mm)?;
+            w.write_f32(
+                "caliber_mm",
+                validate_non_negative("caliber_mm", m.caliber_mm)?,
+            )?;
             w.write_u8(m.kind as u8);
+            w.write_vec3_f32("local_dir", m.local_dir)?;
+            w.write_u8(validate_tag_max("shell_style", m.shell_style, 3)?);
         }
         ServerMessage::VehicleCue(m) => {
             w.write_u8(0x10);
@@ -510,6 +597,31 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             )?;
             w.write_u32(m.emitted_tick);
         }
+        ServerMessage::RadioUdpSession(m) => {
+            w.write_u8(0x21);
+            w.write_u16(m.udp_port);
+            w.write_u64(m.session_token);
+            w.write_u16(validate_positive_u16("sample_rate_hz", m.sample_rate_hz)?);
+            w.write_u8(validate_positive_u8("frame_ms", m.frame_ms)?);
+        }
+        ServerMessage::RadioStateSync(m) => {
+            w.write_u8(0x22);
+            encode_radio_state_sync(&mut w, m)?;
+        }
+        ServerMessage::RadioSpectrumSnapshot(m) => {
+            w.write_u8(0x23);
+            encode_radio_spectrum_snapshot(&mut w, m)?;
+        }
+        ServerMessage::RadioScanResult(m) => {
+            w.write_u8(0x24);
+            w.write_u8(validate_tag_max("target", m.target, 1)?);
+            w.write_u8(validate_tag_max("state", m.state, 2)?);
+            w.write_u32(validate_freq_khz("current_freq_khz", m.current_freq_khz)?);
+        }
+        ServerMessage::EwJammerRadioSync(m) => {
+            w.write_u8(0x25);
+            encode_ew_jammer_radio_sync(&mut w, m)?;
+        }
     }
     w.finish()
 }
@@ -564,6 +676,9 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             normal: r.read_vec3_f32("normal")?,
             kind: ImpactKind::try_from(r.read_u8()?)?,
             hit_vehicle_id: r.read_opt("hit_vehicle_id", |r| r.read_u32())?,
+            in_dir: r.read_vec3_f32("in_dir")?,
+            caliber_mm: validate_non_negative("caliber_mm", r.read_f32("caliber_mm")?)?,
+            tnt_eq_kg: validate_non_negative("tnt_eq_kg", r.read_f32("tnt_eq_kg")?)?,
         }),
         0x06 => ServerMessage::XRayHit(decode_xray_hit(&mut r)?),
         0x07 => ServerMessage::TurretDetach(TurretDetachMsg {
@@ -618,8 +733,10 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             parent_bone: r.read_str("parent_bone")?,
             local_pos: r.read_vec3_f32("local_pos")?,
             local_normal: r.read_vec3_f32("local_normal")?,
-            caliber_mm: r.read_f32("caliber_mm")?,
+            caliber_mm: validate_non_negative("caliber_mm", r.read_f32("caliber_mm")?)?,
             kind: ImpactKind::try_from(r.read_u8()?)?,
+            local_dir: r.read_vec3_f32("local_dir")?,
+            shell_style: validate_tag_max("shell_style", r.read_u8()?, 3)?,
         }),
         0x10 => {
             let vehicle_id = r.read_u32()?;
@@ -690,6 +807,20 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             max_radius_m: validate_non_negative("max_radius_m", r.read_f32("max_radius_m")?)?,
             emitted_tick: r.read_u32()?,
         }),
+        0x21 => ServerMessage::RadioUdpSession(RadioUdpSessionMsg {
+            udp_port: r.read_u16()?,
+            session_token: r.read_u64()?,
+            sample_rate_hz: validate_positive_u16("sample_rate_hz", r.read_u16()?)?,
+            frame_ms: validate_positive_u8("frame_ms", r.read_u8()?)?,
+        }),
+        0x22 => ServerMessage::RadioStateSync(decode_radio_state_sync(&mut r)?),
+        0x23 => ServerMessage::RadioSpectrumSnapshot(decode_radio_spectrum_snapshot(&mut r)?),
+        0x24 => ServerMessage::RadioScanResult(RadioScanResultMsg {
+            target: validate_tag_max("target", r.read_u8()?, 1)?,
+            state: validate_tag_max("state", r.read_u8()?, 2)?,
+            current_freq_khz: validate_freq_khz("current_freq_khz", r.read_u32()?)?,
+        }),
+        0x25 => ServerMessage::EwJammerRadioSync(decode_ew_jammer_radio_sync(&mut r)?),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
     r.finish()?;
@@ -1023,6 +1154,249 @@ fn validate_charge_index(value: u8) -> Result<u8, ProtocolError> {
             value,
         })
     }
+}
+
+fn validate_freq_khz(field: &'static str, v: u32) -> Result<u32, ProtocolError> {
+    if !(RADIO_FREQ_MIN_KHZ..=RADIO_FREQ_MAX_KHZ).contains(&v) {
+        return Err(ProtocolError::OutOfRange { field });
+    }
+    Ok(v)
+}
+
+fn validate_u16_max(field: &'static str, v: u16, max: u16) -> Result<u16, ProtocolError> {
+    if v > max {
+        return Err(ProtocolError::OutOfRange { field });
+    }
+    Ok(v)
+}
+
+fn validate_positive_u16(field: &'static str, v: u16) -> Result<u16, ProtocolError> {
+    if v == 0 {
+        return Err(ProtocolError::OutOfRange { field });
+    }
+    Ok(v)
+}
+
+fn validate_positive_u8(field: &'static str, v: u8) -> Result<u8, ProtocolError> {
+    if v == 0 {
+        return Err(ProtocolError::OutOfRange { field });
+    }
+    Ok(v)
+}
+
+fn validate_battery_ratio(field: &'static str, v: f32) -> Result<f32, ProtocolError> {
+    if !v.is_finite() {
+        return Err(ProtocolError::NonFiniteFloat { field });
+    }
+    if v > 1.0 {
+        return Err(ProtocolError::OutOfRange { field });
+    }
+    Ok(v)
+}
+
+fn encode_radio_state_sync(w: &mut Writer, m: &RadioStateSyncMsg) -> Result<(), ProtocolError> {
+    w.write_bool(m.handheld_present);
+    w.write_bool(m.handheld_power);
+    w.write_u32(validate_freq_khz("handheld_freq_khz", m.handheld_freq_khz)?);
+    w.write_f32(
+        "handheld_vol",
+        validate_unit_progress("handheld_vol", m.handheld_vol)?,
+    )?;
+    w.write_bool(m.handheld_squelch);
+    w.write_bool(m.handheld_tx);
+    w.write_bool(m.handheld_scanning);
+    w.write_slice_u8(
+        "nearby_vehicle_radios",
+        &m.nearby_vehicle_radios,
+        MAX_NEARBY_VEHICLE_RADIOS,
+        |w, vr| {
+            w.write_u32(vr.vehicle_id);
+            w.write_bool(vr.power_on);
+            w.write_u32(validate_freq_khz("freq_khz", vr.freq_khz)?);
+            w.write_f32("vol_01", validate_unit_progress("vol_01", vr.vol_01)?)?;
+            w.write_bool(vr.scanning);
+            Ok(())
+        },
+    )?;
+    w.write_slice_u8(
+        "active_peers_tx",
+        &m.active_peers_tx,
+        MAX_PEER_RADIO_VISUALS,
+        |w, p| {
+            w.write_u32(p.entity_id);
+            w.write_bool(p.radio_held);
+            w.write_bool(p.radio_power);
+            w.write_u8(p.handheld_vol_u8);
+            w.write_bool(p.tx_active);
+            w.write_bool(p.jammer_held);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+fn decode_radio_state_sync(r: &mut Reader<'_>) -> Result<RadioStateSyncMsg, ProtocolError> {
+    Ok(RadioStateSyncMsg {
+        handheld_present: r.read_bool("handheld_present")?,
+        handheld_power: r.read_bool("handheld_power")?,
+        handheld_freq_khz: validate_freq_khz("handheld_freq_khz", r.read_u32()?)?,
+        handheld_vol: validate_unit_progress("handheld_vol", r.read_f32("handheld_vol")?)?,
+        handheld_squelch: r.read_bool("handheld_squelch")?,
+        handheld_tx: r.read_bool("handheld_tx")?,
+        handheld_scanning: r.read_bool("handheld_scanning")?,
+        nearby_vehicle_radios: r.read_vec_u8(
+            "nearby_vehicle_radios",
+            MAX_NEARBY_VEHICLE_RADIOS,
+            |r| {
+                Ok(VehicleRadioVisual {
+                    vehicle_id: r.read_u32()?,
+                    power_on: r.read_bool("power_on")?,
+                    freq_khz: validate_freq_khz("freq_khz", r.read_u32()?)?,
+                    vol_01: validate_unit_progress("vol_01", r.read_f32("vol_01")?)?,
+                    scanning: r.read_bool("scanning")?,
+                })
+            },
+        )?,
+        active_peers_tx: r.read_vec_u8("active_peers_tx", MAX_PEER_RADIO_VISUALS, |r| {
+            Ok(PeerRadioVisual {
+                entity_id: r.read_u32()?,
+                radio_held: r.read_bool("radio_held")?,
+                radio_power: r.read_bool("radio_power")?,
+                handheld_vol_u8: r.read_u8()?,
+                tx_active: r.read_bool("tx_active")?,
+                jammer_held: r.read_bool("jammer_held")?,
+            })
+        })?,
+    })
+}
+
+fn encode_radio_spectrum_snapshot(
+    w: &mut Writer,
+    m: &RadioSpectrumSnapshotMsg,
+) -> Result<(), ProtocolError> {
+    w.write_u8(validate_tag_max("device_kind", m.device_kind, 2)?);
+    w.write_f32("signal_q", validate_unit_progress("signal_q", m.signal_q)?)?;
+    w.write_f32(
+        "detune_01",
+        validate_unit_progress("detune_01", m.detune_01)?,
+    )?;
+    w.write_f32(
+        "jammer_01",
+        validate_unit_progress("jammer_01", m.jammer_01)?,
+    )?;
+    w.write_u8(validate_tag_max("rx_kind", m.rx_kind, 2)?);
+    w.write_slice_u8("peaks", &m.peaks, MAX_SPECTRUM_PEAKS, |w, peak| {
+        w.write_u32(validate_freq_khz("freq_khz", peak.freq_khz)?);
+        w.write_u8(peak.strength_u8);
+        w.write_u8(validate_tag_max("kind", peak.kind, 2)?);
+        Ok(())
+    })?;
+    w.write_slice_u8(
+        "jammed_bands",
+        &m.jammed_bands,
+        MAX_JAMMED_BANDS,
+        |w, band| {
+            w.write_u32(validate_freq_khz("center_khz", band.center_khz)?);
+            w.write_u16(validate_u16_max(
+                "half_bw_khz",
+                band.half_bw_khz,
+                MAX_EW_BW_KHZ,
+            )?);
+            w.write_u8(band.intensity_u8);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+fn decode_radio_spectrum_snapshot(
+    r: &mut Reader<'_>,
+) -> Result<RadioSpectrumSnapshotMsg, ProtocolError> {
+    Ok(RadioSpectrumSnapshotMsg {
+        device_kind: validate_tag_max("device_kind", r.read_u8()?, 2)?,
+        signal_q: validate_unit_progress("signal_q", r.read_f32("signal_q")?)?,
+        detune_01: validate_unit_progress("detune_01", r.read_f32("detune_01")?)?,
+        jammer_01: validate_unit_progress("jammer_01", r.read_f32("jammer_01")?)?,
+        rx_kind: validate_tag_max("rx_kind", r.read_u8()?, 2)?,
+        peaks: r.read_vec_u8("peaks", MAX_SPECTRUM_PEAKS, |r| {
+            Ok(SpectrumPeak {
+                freq_khz: validate_freq_khz("freq_khz", r.read_u32()?)?,
+                strength_u8: r.read_u8()?,
+                kind: validate_tag_max("kind", r.read_u8()?, 2)?,
+            })
+        })?,
+        jammed_bands: r.read_vec_u8("jammed_bands", MAX_JAMMED_BANDS, |r| {
+            Ok(JammedBand {
+                center_khz: validate_freq_khz("center_khz", r.read_u32()?)?,
+                half_bw_khz: validate_u16_max("half_bw_khz", r.read_u16()?, MAX_EW_BW_KHZ)?,
+                intensity_u8: r.read_u8()?,
+            })
+        })?,
+    })
+}
+
+fn encode_ew_jammer_radio_sync(
+    w: &mut Writer,
+    m: &EwJammerRadioSyncMsg,
+) -> Result<(), ProtocolError> {
+    w.write_slice_u8("jammers", &m.jammers, MAX_RADIO_JAMMERS, |w, j| {
+        w.write_u32(j.jammer_id);
+        w.write_u32(j.owner_entity_id);
+        w.write_u8(j.team_id);
+        w.write_u8(validate_tag_max("placement_mode", j.placement_mode, 2)?);
+        w.write_bool(j.active);
+        w.write_u8(validate_tag_max("jam_mode", j.jam_mode, 2)?);
+        w.write_u32(validate_freq_khz("center_freq_khz", j.center_freq_khz)?);
+        w.write_u16(validate_u16_max(
+            "half_bw_khz",
+            j.half_bw_khz,
+            MAX_EW_BW_KHZ,
+        )?);
+        w.write_vec3_f64("pos", j.pos)?;
+        w.write_f32("yaw_rad", j.yaw_rad)?;
+        w.write_u32(j.attach_vehicle_id);
+        w.write_str_max("attach_bone", &j.attach_bone, MAX_EW_BONE_LEN)?;
+        w.write_vec3_f32("attach_local_pos", j.attach_local_pos)?;
+        w.write_vec3_f32("attach_local_normal", j.attach_local_normal)?;
+        w.write_f32("radius_m", validate_non_negative("radius_m", j.radius_m)?)?;
+        w.write_f32(
+            "battery_ratio",
+            validate_battery_ratio("battery_ratio", j.battery_ratio)?,
+        )?;
+        w.write_f32("hp_ratio", validate_unit_progress("hp_ratio", j.hp_ratio)?)?;
+        w.write_bool(j.just_destroyed);
+        Ok(())
+    })
+}
+
+fn decode_ew_jammer_radio_sync(r: &mut Reader<'_>) -> Result<EwJammerRadioSyncMsg, ProtocolError> {
+    Ok(EwJammerRadioSyncMsg {
+        jammers: r.read_vec_u8("jammers", MAX_RADIO_JAMMERS, |r| {
+            Ok(EwJammerEntry {
+                jammer_id: r.read_u32()?,
+                owner_entity_id: r.read_u32()?,
+                team_id: r.read_u8()?,
+                placement_mode: validate_tag_max("placement_mode", r.read_u8()?, 2)?,
+                active: r.read_bool("active")?,
+                jam_mode: validate_tag_max("jam_mode", r.read_u8()?, 2)?,
+                center_freq_khz: validate_freq_khz("center_freq_khz", r.read_u32()?)?,
+                half_bw_khz: validate_u16_max("half_bw_khz", r.read_u16()?, MAX_EW_BW_KHZ)?,
+                pos: r.read_vec3_f64("pos")?,
+                yaw_rad: r.read_f32("yaw_rad")?,
+                attach_vehicle_id: r.read_u32()?,
+                attach_bone: r.read_str_max("attach_bone", MAX_EW_BONE_LEN)?,
+                attach_local_pos: r.read_vec3_f32("attach_local_pos")?,
+                attach_local_normal: r.read_vec3_f32("attach_local_normal")?,
+                radius_m: validate_non_negative("radius_m", r.read_f32("radius_m")?)?,
+                battery_ratio: validate_battery_ratio(
+                    "battery_ratio",
+                    r.read_f32("battery_ratio")?,
+                )?,
+                hp_ratio: validate_unit_progress("hp_ratio", r.read_f32("hp_ratio")?)?,
+                just_destroyed: r.read_bool("just_destroyed")?,
+            })
+        })?,
+    })
 }
 
 fn encode_indirect_solution(w: &mut Writer, m: &IndirectSolutionMsg) -> Result<(), ProtocolError> {

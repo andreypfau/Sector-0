@@ -8,6 +8,8 @@ import com.sector0.client.model.VehicleSpec.ArmorMaterial;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
 import com.sector0.client.model.VehicleSpec.BackblastDef;
 import com.sector0.client.model.VehicleSpec.CabExclusionZoneDef;
+import com.sector0.client.model.VehicleSpec.CabRadioDef;
+import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.model.VehicleSpec.ChassisKind;
 import com.sector0.client.model.VehicleSpec.DeployBoneAnimDef;
 import com.sector0.client.model.VehicleSpec.DeployKind;
@@ -84,6 +86,8 @@ public final class VehicleSpecLoader {
 		DeploySpec deploy = deployObj != null ? parseDeploy(deployObj) : null;
 		JsonObject indirectObj = optObj(o, "indirect_fire");
 		IndirectFireSpec indirectFire = indirectObj != null ? parseIndirectFire(indirectObj) : null;
+		JsonObject cabRadioObj = optObj(o, "cab_radio");
+		CabRadioDef cabRadio = cabRadioObj != null ? parseCabRadio(cabRadioObj) : null;
 
 		return new VehicleSpec(
 			str(o, "id"),
@@ -99,6 +103,7 @@ public final class VehicleSpecLoader {
 			wheeled,
 			deploy,
 			indirectFire,
+			cabRadio,
 			list(o, "armor_plates", false, VehicleSpecLoader::parseArmorPlate),
 			list(o, "modules", false, VehicleSpecLoader::parseModule),
 			list(o, "seats", false, VehicleSpecLoader::parseSeat),
@@ -200,6 +205,17 @@ public final class VehicleSpecLoader {
 			optVec(o, "deployed_offset_u", 3),
 			optFlt(o, "phase_start", 0.0f),
 			optFlt(o, "phase_end", 1.0f)
+		);
+	}
+
+	private static CabRadioDef parseCabRadio(JsonObject o) {
+		return new CabRadioDef(
+			str(o, "parent_bone"),
+			str(o, "panel_bone"),
+			vec(o, "center_u", 3),
+			vec(o, "half_extents_u", 3),
+			vec(o, "facing_dir", 3),
+			CabRadioStyle.parse(str(o, "style"))
 		);
 	}
 

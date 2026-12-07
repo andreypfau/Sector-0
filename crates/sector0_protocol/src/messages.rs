@@ -29,11 +29,18 @@ pub const EXT_FLAG_POD_RELOADING: u16 = 1 << 6;
 pub const EXT_FLAG_FCC_DISABLED: u16 = 1 << 7;
 pub const EXT_FLAG_JACK_DISABLED: u16 = 1 << 8;
 pub const EXT_FLAG_POD_DISABLED: u16 = 1 << 9;
+pub const EXT_FLAG_EW_JAMMER_MOUNTED: u16 = 1 << 10;
 
 /// Blast wave source kinds carried in `BlastWaveEventMsg::source_kind`.
 pub const BLAST_SOURCE_EXPLOSION: u8 = 0;
 pub const BLAST_SOURCE_CANNON_MUZZLE: u8 = 1;
 pub const BLAST_SOURCE_BACKBLAST: u8 = 2;
+
+/// Armor decal shell style tags carried in `VehicleHitDecalMsg::shell_style`.
+pub const SHELL_STYLE_KINETIC_AP: u8 = 0;
+pub const SHELL_STYLE_HEAT: u8 = 1;
+pub const SHELL_STYLE_HE_BLAST: u8 = 2;
+pub const SHELL_STYLE_AUTOCANNON_BULLET: u8 = 3;
 
 /// Client-to-server wire discriminant for `StrategicViewCenterMsg` (`0x20`).
 pub const CLIENT_MSG_STRATEGIC_VIEW_CENTER: u8 = 0x20;
@@ -342,6 +349,11 @@ pub enum ClientMessage {
     ManualQuadrantInput(ManualQuadrantInputMsg),
     SpotTargetRequest(SpotTargetRequestMsg),
     MapTilesRequest(MapTilesRequestMsg),
+    RadioDeviceControl(RadioDeviceControlMsg),
+    RadioPttState(RadioPttStateMsg),
+    EwJammerConfig(EwJammerConfigMsg),
+    EwJammerMountAction(EwJammerMountActionMsg),
+    RadioUdpAuthRequest(RadioUdpAuthRequestMsg),
     StrategicViewCenter(StrategicViewCenterMsg),
 }
 
@@ -371,6 +383,11 @@ pub enum ServerMessage {
     SpotFeedback(SpotFeedbackMsg),
     MapTileChunk(MapTileChunkMsg),
     BlastWaveEvent(BlastWaveEventMsg),
+    RadioUdpSession(RadioUdpSessionMsg),
+    RadioStateSync(RadioStateSyncMsg),
+    RadioSpectrumSnapshot(RadioSpectrumSnapshotMsg),
+    RadioScanResult(RadioScanResultMsg),
+    EwJammerRadioSync(EwJammerRadioSyncMsg),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -506,6 +523,9 @@ pub struct ProjectileImpactMsg {
     pub normal: [f32; 3],
     pub kind: ImpactKind,
     pub hit_vehicle_id: Option<u32>,
+    pub in_dir: [f32; 3],
+    pub caliber_mm: f32,
+    pub tnt_eq_kg: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -644,6 +664,8 @@ pub struct VehicleHitDecalMsg {
     pub local_normal: [f32; 3],
     pub caliber_mm: f32,
     pub kind: ImpactKind,
+    pub local_dir: [f32; 3],
+    pub shell_style: u8,
 }
 
 /// Spatial mechanical/combat cue or crew voice callout on a vehicle.
@@ -848,4 +870,169 @@ pub struct BlastWaveEventMsg {
     pub source_kind: u8,
     pub max_radius_m: f32,
     pub emitted_tick: u32,
+}
+
+/// Handheld or seated vehicle radio device control request (`0x15`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadioDeviceControlMsg {
+    /// `0 = Handheld`, `1 = SeatedVehicle`.
+    pub target: u8,
+    pub vehicle_id: u32,
+    pub power_on: bool,
+    pub freq_khz: u32,
+    pub volume_01: f32,
+    pub squelch_on: bool,
+    pub scan_request: bool,
+}
+
+/// Handheld radio push-to-talk key state (`0x16`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadioPttStateMsg {
+    pub transmitting: bool,
+}
+
+/// Dual-mode EW jammer configuration update (`0x17`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EwJammerConfigMsg {
+    /// `0` = carried in hands, `> 0` = deployed/mounted jammer ID.
+    pub jammer_id: u32,
+    pub active: bool,
+    /// `0 = UavOnly`, `1 = RadioNarrow`, `2 = RadioWide`.
+    pub jam_mode: u8,
+    pub center_freq_khz: u32,
+    pub bandwidth_khz: u16,
+}
+
+/// EW jammer placement, mounting, pickup, or carried toggle (`0x18`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EwJammerMountActionMsg {
+    /// `0 = AttachVehicle`, `1 = PlaceGround`, `2 = PickUp`, `3 = ToggleCarried`.
+    pub action: u8,
+    pub target_jammer_id: u32,
+    pub vehicle_id: u32,
+    pub eye_pos: [f64; 3],
+    pub look_dir: [f32; 3],
+}
+
+/// Request/refresh UDP radio audio session credentials (`0x19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadioUdpAuthRequestMsg {
+    pub client_nonce: u32,
+}
+
+/// UDP audio session parameters sent to client (`0x21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadioUdpSessionMsg {
+    pub udp_port: u16,
+    pub session_token: u64,
+    pub sample_rate_hz: u16,
+    pub frame_ms: u8,
+}
+
+/// Visual/audio state for a nearby vehicle cab radio.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleRadioVisual {
+    pub vehicle_id: u32,
+    pub power_on: bool,
+    pub freq_khz: u32,
+    pub vol_01: f32,
+    pub scanning: bool,
+}
+
+/// Visual equipment/TX indicator state for a nearby peer player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerRadioVisual {
+    pub entity_id: u32,
+    pub radio_held: bool,
+    pub radio_power: bool,
+    pub handheld_vol_u8: u8,
+    pub tx_active: bool,
+    pub jammer_held: bool,
+}
+
+/// Authoritative radio state sync for own handheld, nearby cabs, and peers (`0x22`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadioStateSyncMsg {
+    pub handheld_present: bool,
+    pub handheld_power: bool,
+    pub handheld_freq_khz: u32,
+    pub handheld_vol: f32,
+    pub handheld_squelch: bool,
+    pub handheld_tx: bool,
+    pub handheld_scanning: bool,
+    pub nearby_vehicle_radios: Vec<VehicleRadioVisual>,
+    pub active_peers_tx: Vec<PeerRadioVisual>,
+}
+
+/// Detected RF spectrum activity peak (never populated for `device_kind = 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpectrumPeak {
+    pub freq_khz: u32,
+    pub strength_u8: u8,
+    /// `0 = None`, `1 = Station`, `2 = Voice`.
+    pub kind: u8,
+}
+
+/// Jammed RF frequency band curtain entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JammedBand {
+    pub center_khz: u32,
+    pub half_bw_khz: u16,
+    pub intensity_u8: u8,
+}
+
+/// Periodic RF spectrum and link-quality telemetry snapshot (`0x23`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadioSpectrumSnapshotMsg {
+    /// `0 = Handheld`, `1 = Vehicle`, `2 = Jammer`.
+    pub device_kind: u8,
+    pub signal_q: f32,
+    pub detune_01: f32,
+    pub jammer_01: f32,
+    /// `0 = None`, `1 = Station`, `2 = Voice`.
+    pub rx_kind: u8,
+    pub peaks: Vec<SpectrumPeak>,
+    pub jammed_bands: Vec<JammedBand>,
+}
+
+/// Automatic frequency scan progress/lock notification (`0x24`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadioScanResultMsg {
+    /// `0 = Handheld`, `1 = SeatedVehicle`.
+    pub target: u8,
+    /// `0 = Stepping`, `1 = Locked`, `2 = CancelledOrNotFound`.
+    pub state: u8,
+    pub current_freq_khz: u32,
+}
+
+/// Authoritative state of a single carried, ground-deployed, or vehicle-mounted EW jammer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EwJammerEntry {
+    pub jammer_id: u32,
+    pub owner_entity_id: u32,
+    pub team_id: u8,
+    /// `0 = Carried`, `1 = GroundDeployed`, `2 = VehicleMounted`.
+    pub placement_mode: u8,
+    pub active: bool,
+    /// `0 = UavOnly`, `1 = RadioNarrow`, `2 = RadioWide`.
+    pub jam_mode: u8,
+    pub center_freq_khz: u32,
+    pub half_bw_khz: u16,
+    pub pos: [f64; 3],
+    pub yaw_rad: f32,
+    pub attach_vehicle_id: u32,
+    pub attach_bone: String,
+    pub attach_local_pos: [f32; 3],
+    pub attach_local_normal: [f32; 3],
+    pub radius_m: f32,
+    /// `< 0.0` = vehicle generator power, else `0.0..=1.0` remaining battery ratio.
+    pub battery_ratio: f32,
+    pub hp_ratio: f32,
+    pub just_destroyed: bool,
+}
+
+/// Unified EW jammer sync frame (`0x25`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EwJammerRadioSyncMsg {
+    pub jammers: Vec<EwJammerEntry>,
 }

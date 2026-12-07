@@ -1601,6 +1601,8 @@ class VehicleInputAndOpticsTest {
 		assertFalse(grad.isCabDoorOpen(false));
 		assertTrue(controller.consumePendingCabDoorSound());
 		assertEquals("[ПКМ] Сесть (Водитель) | [F] Закрыть дверь", controller.enterablePrompt().orElseThrow());
+		assertEquals("[E] Сесть (Водитель) | [F] Закрыть дверь", controller.enterablePrompt(true).orElseThrow(),
+			"holding tactical_radio must advertise [E] boarding instead of [ПКМ]");
 		assertTrue(sent.isEmpty(), "opening door must not board on same tick");
 
 		// Press RMB while open -> boards driver_main AND immediately commands left door closed!

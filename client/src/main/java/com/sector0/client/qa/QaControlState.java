@@ -26,6 +26,10 @@ public final class QaControlState {
 		Boolean firePrimary,
 		Boolean fireSecondary,
 		Boolean shiftHeld,
+		Boolean pttHeld,
+		boolean useItem,
+		boolean cabDoors,
+		boolean ewToggle,
 		boolean enterExit,
 		boolean seatNext,
 		boolean seatPrev,
@@ -52,7 +56,8 @@ public final class QaControlState {
 			return throttle != null || steer != null || brake != null
 				|| forward != null || backward != null || left != null || right != null
 				|| jump != null || sprint != null || sneak != null
-				|| firePrimary != null || fireSecondary != null || shiftHeld != null;
+				|| firePrimary != null || fireSecondary != null || shiftHeld != null
+				|| pttHeld != null;
 		}
 
 		public static Builder builder() {
@@ -74,6 +79,10 @@ public final class QaControlState {
 			private Boolean firePrimary;
 			private Boolean fireSecondary;
 			private Boolean shiftHeld;
+			private Boolean pttHeld;
+			private boolean useItem;
+			private boolean cabDoors;
+			private boolean ewToggle;
 			private boolean enterExit;
 			private boolean seatNext;
 			private boolean seatPrev;
@@ -110,6 +119,10 @@ public final class QaControlState {
 			public Builder firePrimary(Boolean v) { this.firePrimary = v; return this; }
 			public Builder fireSecondary(Boolean v) { this.fireSecondary = v; return this; }
 			public Builder shiftHeld(Boolean v) { this.shiftHeld = v; return this; }
+			public Builder pttHeld(Boolean v) { this.pttHeld = v; return this; }
+			public Builder useItem(boolean v) { this.useItem = v; return this; }
+			public Builder cabDoors(boolean v) { this.cabDoors = v; return this; }
+			public Builder ewToggle(boolean v) { this.ewToggle = v; return this; }
 			public Builder enterExit(boolean v) { this.enterExit = v; return this; }
 			public Builder seatNext(boolean v) { this.seatNext = v; return this; }
 			public Builder seatPrev(boolean v) { this.seatPrev = v; return this; }
@@ -136,7 +149,8 @@ public final class QaControlState {
 				return new Command(
 					holdMs, throttle, steer, brake,
 					forward, backward, left, right, jump, sprint, sneak,
-					firePrimary, fireSecondary, shiftHeld,
+					firePrimary, fireSecondary, shiftHeld, pttHeld,
+					useItem, cabDoors, ewToggle,
 					enterExit, seatNext, seatPrev,
 					opticsToggle, zoomCycle, sensorToggle,
 					lrfPing, smoke, fpe, headlights, stabilizer,
@@ -173,6 +187,10 @@ public final class QaControlState {
 		boolean firePrimary,
 		boolean fireSecondary,
 		boolean shiftHeld,
+		boolean pttHeld,
+		boolean useItem,
+		boolean cabDoors,
+		boolean ewToggle,
 		boolean enterExit,
 		boolean seatNext,
 		boolean seatPrev,
@@ -193,6 +211,7 @@ public final class QaControlState {
 	) {
 		public static final VehicleFrame EMPTY = new VehicleFrame(
 			false, false, false, false, false, false, false, false,
+			false, false, false, false,
 			false, false, false, false, false, false, false, false, false, false, false,
 			false, false, false, false, false, -1
 		);
@@ -212,7 +231,11 @@ public final class QaControlState {
 	private boolean firePrimary;
 	private boolean fireSecondary;
 	private boolean shiftHeld;
+	private boolean pttHeld;
 
+	private boolean pulseUseItem;
+	private boolean pulseCabDoors;
+	private boolean pulseEwToggle;
 	private boolean pulseEnterExit;
 	private boolean pulseSeatNext;
 	private boolean pulseSeatPrev;
@@ -274,6 +297,7 @@ public final class QaControlState {
 			this.firePrimary = Boolean.TRUE.equals(cmd.firePrimary());
 			this.fireSecondary = Boolean.TRUE.equals(cmd.fireSecondary());
 			this.shiftHeld = Boolean.TRUE.equals(cmd.shiftHeld());
+			this.pttHeld = Boolean.TRUE.equals(cmd.pttHeld());
 
 			if (duration > 0L && anyHoldSetLocked()) {
 				this.holdExpiresAtMs = nowMs + duration;
@@ -282,6 +306,9 @@ public final class QaControlState {
 			}
 		}
 
+		this.pulseUseItem |= cmd.useItem();
+		this.pulseCabDoors |= cmd.cabDoors();
+		this.pulseEwToggle |= cmd.ewToggle();
 		this.pulseEnterExit |= cmd.enterExit();
 		this.pulseSeatNext |= cmd.seatNext();
 		this.pulseSeatPrev |= cmd.seatPrev();
@@ -348,6 +375,10 @@ public final class QaControlState {
 				holdsLive && firePrimary,
 				holdsLive && fireSecondary,
 				holdsLive && shiftHeld,
+				holdsLive && pttHeld,
+				pulseUseItem,
+				pulseCabDoors,
+				pulseEwToggle,
 				pulseEnterExit,
 				pulseSeatNext,
 				pulseSeatPrev,
@@ -398,11 +429,12 @@ public final class QaControlState {
 
 	private boolean anyHoldSetLocked() {
 		return forward || backward || left || right || brake || jump || sprint || sneak
-			|| firePrimary || fireSecondary || shiftHeld;
+			|| firePrimary || fireSecondary || shiftHeld || pttHeld;
 	}
 
 	private boolean anyPulsePendingLocked() {
-		return pulseEnterExit || pulseSeatNext || pulseSeatPrev
+		return pulseUseItem || pulseCabDoors || pulseEwToggle
+			|| pulseEnterExit || pulseSeatNext || pulseSeatPrev
 			|| pulseOpticsToggle || pulseZoomCycle || pulseSensorToggle
 			|| pulseLrfPing || pulseSmoke || pulseFpe || pulseHeadlights || pulseStabilizer
 			|| pulseRepair || pulseEss || pulseHunterKiller || pulseCommanderSlew || pulseIrSpotlight
@@ -423,9 +455,13 @@ public final class QaControlState {
 		firePrimary = false;
 		fireSecondary = false;
 		shiftHeld = false;
+		pttHeld = false;
 	}
 
 	private void clearVehiclePulsesLocked() {
+		pulseUseItem = false;
+		pulseCabDoors = false;
+		pulseEwToggle = false;
 		pulseEnterExit = false;
 		pulseSeatNext = false;
 		pulseSeatPrev = false;

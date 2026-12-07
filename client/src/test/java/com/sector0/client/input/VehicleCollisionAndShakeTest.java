@@ -592,4 +592,59 @@ class VehicleCollisionAndShakeTest {
 				+ (mstaTurret.cy() - mstaTurret.hy())
 		);
 	}
+
+	@Test
+	void blastKickHasCrispUnderdampedReboundAndEnclosedHullThumpPreservesQuarterTrauma() {
+		// 1) Underdamped spring blast kick reverses sign cleanly across u in [0.05, 0.75] and settles to ZERO.
+		CameraShakeController rebound = new CameraShakeController();
+		rebound.onBlastWaveArrival(22.0f, 18.0f, new float[] {-1.0f, 0.0f, 0.0f}, 0.0f, false, 0);
+		float peakFov = rebound.sampleFovKickDeg(false);
+		assertTrue(peakFov > 0.5f && peakFov <= 3.5f + 1e-5f, "expected FOV punch in (0.5, 3.5], got " + peakFov);
+
+		float initialRoll = rebound.sample(0.01f).rollDeg();
+		assertTrue(Math.abs(initialRoll) > 0.5f, "expected strong initial directional roll snap, got " + initialRoll);
+		boolean sawOppositeSignRebound = false;
+		for (int i = 0; i < 20; i++) {
+			float r = rebound.sample(0.018f).rollDeg();
+			if (Math.signum(r) == -Math.signum(initialRoll) && Math.abs(r) > 0.05f) {
+				sawOppositeSignRebound = true;
+			}
+		}
+		assertTrue(sawOppositeSignRebound, "blast kick must exhibit crisp sign-reversing underdamped spring rebound");
+		// After > 0.25 s total, FOV punch must decay cleanly to exact 0.0.
+		assertEquals(0.0f, rebound.sampleFovKickDeg(false), 1e-6f, "FOV kick must decay to 0 after 0.25 s");
+		for (int i = 0; i < 100; i++) {
+			rebound.sample(0.05f);
+		}
+		assertEquals(ShakeOffset.ZERO, rebound.sample(0.05f), "blast shake must settle to exact ZERO");
+
+		// 2) Enclosed tank 20 m from 11.3 kg blast: exact 0.25x trauma ratio AND noticeable >= 0.45 deg mechanical hull kick.
+		CameraShakeController exposed = new CameraShakeController();
+		CameraShakeController enclosed = new CameraShakeController();
+		float p20 = com.sector0.client.vfx.BlastWaveScheduler.computeOverpressureKpa(
+			20.0, 11.3f, new float[] {0f, 1f, 0f}, 0.0f, 0, new float[] {-1f, 0f, 0f}
+		);
+		exposed.onBlastWaveArrival(p20, 20.0f, new float[] {-1f, 0f, 0f}, 0.0f, false, 0);
+		enclosed.onBlastWaveArrival(p20, 20.0f, new float[] {-1f, 0f, 0f}, 0.0f, true, 0);
+		assertEquals(exposed.trauma() * 0.25f, enclosed.trauma(), 1e-5f,
+			"enclosed armor must preserve exact 0.25x trauma ratio");
+		ShakeOffset encKick = enclosed.sample(0.0f);
+		float encKickMag = Math.abs(encKick.rollDeg()) + Math.abs(encKick.pitchDeg());
+		assertTrue(encKickMag >= 0.45f,
+			"enclosed tank hull thump must be >= 0.45 deg at 20m from 155mm blast, got " + encKickMag);
+
+		// 3) 1P optics attenuates external blast + seismic angular shake by 0.65x while preserving own gun recoil.
+		CameraShakeController extShake = new CameraShakeController();
+		CameraShakeController opticShake = new CameraShakeController();
+		extShake.onBlastWaveArrival(p20, 20.0f, new float[] {-1f, 0f, 0f}, 0.0f, true, 0);
+		opticShake.onBlastWaveArrival(p20, 20.0f, new float[] {-1f, 0f, 0f}, 0.0f, true, 0);
+		extShake.onSeismicGroundShock(11.3f, 20.0f, true);
+		opticShake.onSeismicGroundShock(11.3f, 20.0f, true);
+		ShakeOffset extOff = extShake.sampleWithSway(0.01f, 0.0f, 1.0f, false);
+		ShakeOffset opticOff = opticShake.sampleWithSway(0.01f, 0.0f, 1.0f, true);
+		assertEquals(extOff.rollDeg() * 0.65f, opticOff.rollDeg(), 1e-4f,
+			"1P optics must attenuate blast+seismic roll by 0.65x");
+		assertEquals(extOff.pitchDeg() * 0.65f, opticOff.pitchDeg(), 1e-4f,
+			"1P optics must attenuate blast+seismic pitch by 0.65x");
+	}
 }

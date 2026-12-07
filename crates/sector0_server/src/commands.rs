@@ -13,6 +13,7 @@ use mcrs_minecraft_command_engine::{
     AppCommandsExt, Call, CommandFailure, CommandOutput, CommandRegistrar, CommandResult, Feedback,
 };
 use mcrs_minecraft_command_vanilla::{VanillaCommands, VanillaContext};
+use mcrs_minecraft_engine_item::Slots;
 use mcrs_minecraft_engine_player::player_network_id;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
@@ -21,18 +22,27 @@ use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
+use mcrs_minecraft_game_mode::PlayerGameMode;
+use mcrs_minecraft_item_component::CustomData;
+use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_text::{IntoText, Text};
+use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
 use sector0_data::ammo::ShellKind;
 use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::{BodyZone, PlayerMedicalState};
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{ImpactKind, ModuleDamageDelta, ServerMessage, XRayHitMsg};
+use sector0_radio::{STATION_88_KHZ, is_valid_freq_khz};
 use sector0_vehicle_physics::VoxelSolidQuery;
 
 use crate::ballistics_plugin::detach_vehicle_turret;
 
 use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks, restore_sector_blocks};
+use crate::equipment_items::{
+    EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, ITEM_ID_TACTICAL_RADIO, give_equipment_item,
+};
+use crate::ew_jammer_plugin::EwJammerRegistry;
 use crate::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent, build_medical_state_msg};
 use crate::net_bridge::broadcast_sector0;
@@ -42,6 +52,7 @@ use crate::npc_plugin::{
 use crate::proving_ground::{
     PLAYER_ABRAMS_SPAWN, ProvingGroundState, SUPPLY_PAD_POS, SupplyZones, TARGET_ABRAMS_SPAWN,
 };
+use crate::radio_plugin::RadioServerState;
 use crate::vehicle_plugin::{
     McrsWorldVoxelQuery, NextIds, Vehicle, VehicleCatalog, VehicleIndex, VehicleOccupant,
     spawn_vehicle_with_team,
@@ -50,6 +61,11 @@ use crate::vehicle_plugin::{
 const HIT_DAMAGE_ARG: FloatArgument = FloatArgument {
     min: 0.0,
     max: 10_000.0,
+};
+
+const RADIO_FREQ_MHZ_ARG: FloatArgument = FloatArgument {
+    min: 30.0,
+    max: 108.0,
 };
 
 const AMMO_PRESETS: &[&str] = &[
@@ -118,6 +134,12 @@ enum S0Branch {
     },
     Repair,
     Supply,
+    RadioReload,
+    RadioGive(&'static str),
+    RadioTestTx,
+    RadioTestTxStop,
+    RadioTestTxStopAll,
+    RadioStatus,
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +149,7 @@ struct S0Command {
     ammo_slot: ArgumentHandle<StringArgument>,
     hit_target: ArgumentHandle<StringArgument>,
     hit_damage: ArgumentHandle<FloatArgument>,
+    radio_freq_mhz: ArgumentHandle<FloatArgument>,
 }
 
 pub struct Sector0CommandsPlugin;
@@ -220,12 +243,44 @@ fn build_s0_command(
     }
     let _ = r.literal(root, "repair").runs(S0Branch::Repair).id()?;
     let _ = r.literal(root, "supply").runs(S0Branch::Supply).id()?;
+    let radio = r.literal(root, "radio").id()?;
+    let _ = r
+        .literal(radio, "reload")
+        .runs(S0Branch::RadioReload)
+        .id()?;
+    let radio_give = r.literal(radio, "give").id()?;
+    let _ = r
+        .literal(radio_give, "radio")
+        .runs(S0Branch::RadioGive(ITEM_ID_TACTICAL_RADIO))
+        .id()?;
+    let _ = r
+        .literal(radio_give, "jammer")
+        .runs(S0Branch::RadioGive(ITEM_ID_EW_JAMMER_DOME))
+        .id()?;
+    let test_tx = r.literal(radio, "test_tx").id()?;
+    let radio_freq_mhz = r
+        .arg(test_tx, "freq_mhz", RADIO_FREQ_MHZ_ARG)
+        .runs(S0Branch::RadioTestTx)
+        .id()?;
+    let _ = r
+        .literal(radio_freq_mhz.node(), "stop")
+        .runs(S0Branch::RadioTestTxStop)
+        .id()?;
+    let _ = r
+        .literal(test_tx, "stop")
+        .runs(S0Branch::RadioTestTxStopAll)
+        .id()?;
+    let _ = r
+        .literal(radio, "status")
+        .runs(S0Branch::RadioStatus)
+        .id()?;
     Ok(S0Command {
         spawn_id,
         target_id,
         ammo_slot,
         hit_target,
         hit_damage,
+        radio_freq_mhz,
     })
 }
 
@@ -238,9 +293,21 @@ type S0PlayerQuery<'w, 's> = Query<
         &'static Transform,
         Option<&'static VehicleOccupant>,
         &'static mut PlayerMedical,
+        Option<&'static Slots>,
+        Option<&'static PlayerGameMode>,
     ),
     With<Player>,
 >;
+
+#[derive(SystemParam)]
+struct S0RadioWorld<'w, 's> {
+    radio_state: Option<ResMut<'w, RadioServerState>>,
+    jammer_registry: Option<Res<'w, EwJammerRegistry>>,
+    custom_data: Query<'w, 's, &'static CustomData>,
+    table: Option<Res<'w, ItemTable>>,
+    vanilla_requests: Option<Res<'w, VanillaInventoryRequests>>,
+    fallback_source: Option<Res<'w, EquipmentRequestSource>>,
+}
 
 #[derive(SystemParam)]
 struct S0World<'w, 's> {
@@ -311,12 +378,17 @@ fn run_s0_command(
     In(call): In<Call<S0Branch, S0Command>>,
     context: VanillaContext,
     mut world: S0World<'_, '_>,
+    mut radio: S0RadioWorld<'_, '_>,
     mut commands: Commands,
     mut output: CommandOutput,
 ) -> CommandResult {
     let caller_session = call.invocation.source.player;
     let dimension = *world.dimension;
-    let sessions: Vec<PlayerSession> = world.players.iter().map(|(_, o, _, _, _)| o.0).collect();
+    let sessions: Vec<PlayerSession> = world
+        .players
+        .iter()
+        .map(|(_, o, _, _, _, _, _)| o.0)
+        .collect();
 
     match call.branch {
         S0Branch::Spawn(team_id) | S0Branch::SpawnPreset(_, team_id) => {
@@ -334,10 +406,10 @@ fn run_s0_command(
                 ))));
             }
             let spawn_pos = caller_session
-                .and_then(|s| world.players.iter().find(|(_, o, _, _, _)| o.0 == s))
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
                 .map_or_else(
                     || glam::DVec3::from_array(PLAYER_ABRAMS_SPAWN),
-                    |(_, _, tf, _, _)| {
+                    |(_, _, tf, _, _, _, _)| {
                         let yaw = tf.rotation.yaw().to_radians();
                         glam::DVec3::new(
                             tf.translation.x - f64::from(yaw.sin()) * 6.0,
@@ -452,10 +524,10 @@ fn run_s0_command(
                 }
             }
             let raw_pos = caller_session
-                .and_then(|s| world.players.iter().find(|(_, o, _, _, _)| o.0 == s))
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
                 .map_or_else(
                     || glam::DVec3::from_array(PROVING_GROUND_NPC_SPAWNS[0].0),
-                    |(_, _, tf, _, _)| {
+                    |(_, _, tf, _, _, _, _)| {
                         let yaw = tf.rotation.yaw().to_radians();
                         glam::DVec3::new(
                             tf.translation.x - f64::from(yaw.sin()) * 5.0,
@@ -507,8 +579,8 @@ fn run_s0_command(
             let Some(occ_entity) = world
                 .players
                 .iter()
-                .find(|(_, o, _, _, _)| o.0 == session)
-                .and_then(|(_, _, _, occ, _)| occ.map(|o| o.vehicle_entity))
+                .find(|(_, o, _, _, _, _, _)| o.0 == session)
+                .and_then(|(_, _, _, occ, _, _, _)| occ.map(|o| o.vehicle_entity))
             else {
                 return Err(CommandFailure(Text::text(
                     "Сначала сядьте в технику для смены боеприпасов",
@@ -592,8 +664,10 @@ fn run_s0_command(
             };
 
             if let Some(zone) = parse_body_zone(&target_name) {
-                let Some((p_entity, _, _, _, _)) =
-                    world.players.iter().find(|(_, o, _, _, _)| o.0 == session)
+                let Some((p_entity, _, _, _, _, _, _)) = world
+                    .players
+                    .iter()
+                    .find(|(_, o, _, _, _, _, _)| o.0 == session)
                 else {
                     return Err(CommandFailure::failed());
                 };
@@ -615,8 +689,8 @@ fn run_s0_command(
             let target_veh_entity = world
                 .players
                 .iter()
-                .find(|(_, o, _, _, _)| o.0 == session)
-                .and_then(|(_, _, _, occ, _)| occ.map(|o| o.vehicle_entity))
+                .find(|(_, o, _, _, _, _, _)| o.0 == session)
+                .and_then(|(_, _, _, occ, _, _, _)| occ.map(|o| o.vehicle_entity))
                 .or_else(|| {
                     world
                         .pg_state
@@ -726,7 +800,7 @@ fn run_s0_command(
                 return Err(CommandFailure::failed());
             };
             let mut target_veh = None;
-            for (_, owner, _, occ, mut med) in &mut world.players {
+            for (_, owner, _, occ, mut med, _, _) in &mut world.players {
                 if owner.0 == session {
                     med.0 = PlayerMedicalState::new();
                     let net_id = player_network_id(owner.0) as u32;
@@ -760,10 +834,10 @@ fn run_s0_command(
         }
         S0Branch::Supply => {
             let pos = caller_session
-                .and_then(|s| world.players.iter().find(|(_, o, _, _, _)| o.0 == s))
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
                 .map_or_else(
                     || glam::DVec3::from_array(SUPPLY_PAD_POS),
-                    |(_, _, tf, occ, _)| {
+                    |(_, _, tf, occ, _, _, _)| {
                         occ.and_then(|o| world.vehicles.get(o.vehicle_entity).ok())
                             .map_or_else(
                                 || {
@@ -800,6 +874,202 @@ fn run_s0_command(
                 Feedback::Source,
             );
             Ok(world.supply_zones.0.len() as i32)
+        }
+        S0Branch::RadioReload => {
+            let Some(radio_state) = radio.radio_state.as_deref() else {
+                return Err(CommandFailure(Text::text(
+                    "Радиосистема не инициализирована",
+                )));
+            };
+            let Some(handle) = radio_state.udp_handle() else {
+                return Err(CommandFailure(Text::text("UDP-радиосервер не запущен")));
+            };
+            let stations = handle
+                .reload_blocking()
+                .map_err(|err| CommandFailure(Text::text(format!("Ошибка перезагрузки: {err}"))))?;
+            let tracks_88 = stations
+                .iter()
+                .find(|s| s.freq_khz == STATION_88_KHZ)
+                .map_or(0, |s| s.track_count);
+            output.success(
+                &call.invocation,
+                format!(
+                    "Станции перезагружены: активных частот {}, треков на 88.0 МГц: {tracks_88}",
+                    stations.len()
+                )
+                .into_text(),
+                Feedback::SourceAndOperators,
+            );
+            Ok(tracks_88 as i32)
+        }
+        S0Branch::RadioGive(item_id) => {
+            let Some(session) = caller_session else {
+                return Err(CommandFailure::failed());
+            };
+            let Some((p_entity, _, _, _, _, slots, game_mode)) = world
+                .players
+                .iter()
+                .find(|(_, o, _, _, _, _, _)| o.0 == session)
+            else {
+                return Err(CommandFailure::failed());
+            };
+            let Some(slots) = slots else {
+                return Err(CommandFailure(Text::text("Инвентарь игрока недоступен")));
+            };
+            let granted = give_equipment_item(
+                p_entity,
+                item_id,
+                None,
+                true,
+                slots,
+                game_mode,
+                &radio.custom_data,
+                radio.table.as_deref(),
+                radio.vanilla_requests.is_some(),
+                radio.fallback_source.as_deref().map(|r| r.0),
+                &mut commands,
+            );
+            if !granted {
+                return Err(CommandFailure(Text::text(
+                    "Нет свободного слота в инвентаре",
+                )));
+            }
+            let label = match item_id {
+                ITEM_ID_EW_JAMMER_DOME => "Купол РЭБ",
+                _ => "Тактическая рация",
+            };
+            output.success(
+                &call.invocation,
+                format!("Выдано снаряжение: {label}").into_text(),
+                Feedback::Source,
+            );
+            Ok(1)
+        }
+        S0Branch::RadioTestTx => {
+            let Some(radio_state) = radio.radio_state.as_deref_mut() else {
+                return Err(CommandFailure(Text::text(
+                    "Радиосистема не инициализирована",
+                )));
+            };
+            let freq_mhz = context.arg(&call.invocation, call.command.radio_freq_mhz)?;
+            if !freq_mhz.is_finite() {
+                return Err(CommandFailure(Text::text("Некорректная частота")));
+            }
+            let freq_khz = (f64::from(freq_mhz) * 1000.0).round() as u32;
+            if !is_valid_freq_khz(freq_khz) {
+                return Err(CommandFailure(Text::text(
+                    "Частота должна быть в диапазоне 30.0..108.0 МГц",
+                )));
+            }
+            let pos = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
+                .map_or_else(
+                    || {
+                        let base = glam::DVec3::from_array(PLAYER_ABRAMS_SPAWN);
+                        glam::DVec3::new(base.x, base.y + 1.5, base.z)
+                    },
+                    |(_, _, tf, _, _, _, _)| {
+                        glam::DVec3::new(tf.translation.x, tf.translation.y + 1.5, tf.translation.z)
+                    },
+                );
+            let _ = radio_state.set_test_tx(freq_khz, pos);
+            output.success(
+                &call.invocation,
+                format!(
+                    "Тестовый радиомаяк запущен на {:.1} МГц ({:.1}, {:.1}, {:.1})",
+                    f64::from(freq_khz) / 1000.0,
+                    pos.x,
+                    pos.y,
+                    pos.z
+                )
+                .into_text(),
+                Feedback::SourceAndOperators,
+            );
+            Ok(freq_khz as i32)
+        }
+        S0Branch::RadioTestTxStop => {
+            let Some(radio_state) = radio.radio_state.as_deref_mut() else {
+                return Err(CommandFailure(Text::text(
+                    "Радиосистема не инициализирована",
+                )));
+            };
+            let freq_mhz = context.arg(&call.invocation, call.command.radio_freq_mhz)?;
+            let freq_khz = (f64::from(freq_mhz) * 1000.0).round() as u32;
+            if !radio_state.stop_test_tx(freq_khz) {
+                return Err(CommandFailure(Text::text(format!(
+                    "Нет активного маяка на {:.1} МГц",
+                    f64::from(freq_khz) / 1000.0
+                ))));
+            }
+            output.success(
+                &call.invocation,
+                format!(
+                    "Тестовый радиомаяк на {:.1} МГц остановлен",
+                    f64::from(freq_khz) / 1000.0
+                )
+                .into_text(),
+                Feedback::SourceAndOperators,
+            );
+            Ok(1)
+        }
+        S0Branch::RadioTestTxStopAll => {
+            let Some(radio_state) = radio.radio_state.as_deref_mut() else {
+                return Err(CommandFailure(Text::text(
+                    "Радиосистема не инициализирована",
+                )));
+            };
+            let removed = radio_state.clear_test_tx();
+            output.success(
+                &call.invocation,
+                format!("Остановлено тестовых маяков: {removed}").into_text(),
+                Feedback::SourceAndOperators,
+            );
+            Ok(removed as i32)
+        }
+        S0Branch::RadioStatus => {
+            let Some(radio_state) = radio.radio_state.as_deref() else {
+                return Err(CommandFailure(Text::text(
+                    "Радиосистема не инициализирована",
+                )));
+            };
+            let (jam_active, jam_total) = radio
+                .jammer_registry
+                .as_deref()
+                .map_or((0, 0), EwJammerRegistry::status_summary);
+            let test_tx_count = radio_state.active_test_tx().len();
+            let status_text = if let Some(st) = radio_state.udp_status() {
+                let tracks_88 = st
+                    .stations
+                    .iter()
+                    .find(|s| s.freq_khz == STATION_88_KHZ)
+                    .map_or(0, |s| s.track_count);
+                let station_list = st
+                    .stations
+                    .iter()
+                    .map(|s| {
+                        let mode = if s.using_beacon {
+                            "маяк"
+                        } else {
+                            "треки"
+                        };
+                        format!(
+                            "{:.1} МГц({}:{})",
+                            f64::from(s.freq_khz) / 1000.0,
+                            mode,
+                            s.track_count
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "UDP:{}, сессий:{}(привязано:{}), 88.0 треков:{tracks_88}, станции:[{station_list}], test_tx:{test_tx_count}, РЭБ:{jam_active}/{jam_total}",
+                    st.udp_port, st.active_sessions, st.bound_clients
+                )
+            } else {
+                format!("UDP:отключён, test_tx:{test_tx_count}, РЭБ:{jam_active}/{jam_total}")
+            };
+            output.success(&call.invocation, status_text.into_text(), Feedback::Source);
+            Ok(1)
         }
     }
 }
@@ -1013,5 +1283,47 @@ mod tests {
         // Verify DeclareCommands wire tree builds cleanly for OP players.
         let wire_tree = player_tree(&graph, &source).expect("DeclareCommands tree encodes");
         assert!(wire_tree.nodes.len() > 50);
+    }
+
+    #[test]
+    fn s0_radio_command_tree_registers_subcommands_and_tab_completion() {
+        let graph = build_s0_graph();
+        let s0 = find_literal_child(&graph, NodeId::ROOT, "s0").expect("/s0 registered");
+        let radio = find_literal_child(&graph, s0, "radio").expect("radio literal registered");
+
+        assert_eq!(
+            literal_children(&graph, radio),
+            vec!["give", "reload", "status", "test_tx"]
+        );
+        let give = find_literal_child(&graph, radio, "give").expect("give literal");
+        assert_eq!(literal_children(&graph, give), vec!["jammer", "radio"]);
+
+        let test_tx = find_literal_child(&graph, radio, "test_tx").expect("test_tx literal");
+        assert!(has_argument_child(&graph, test_tx, "freq_mhz"));
+
+        assert_eq!(
+            suggest(&graph, "s0 radio "),
+            vec!["give", "reload", "status", "test_tx"]
+        );
+        assert_eq!(suggest(&graph, "s0 radio give "), vec!["jammer", "radio"]);
+        assert_eq!(suggest(&graph, "s0 radio test_tx 47.3 "), vec!["stop"]);
+
+        let source = Source::new(CommandLevel::Gamemasters, &NoLookup);
+        let mut scratch = ParseScratch::default();
+        for cmd in [
+            "s0 radio reload",
+            "s0 radio give radio",
+            "s0 radio give jammer",
+            "s0 radio test_tx 47.3",
+            "s0 radio test_tx 47.3 stop",
+            "s0 radio test_tx stop",
+            "s0 radio status",
+        ] {
+            let parsed = graph.parse(cmd, 0, &source, &mut scratch);
+            assert!(
+                parsed.check(&graph).is_ok(),
+                "expected `{cmd}` to parse cleanly"
+            );
+        }
     }
 }

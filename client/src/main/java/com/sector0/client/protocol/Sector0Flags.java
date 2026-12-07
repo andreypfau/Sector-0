@@ -31,6 +31,7 @@ public final class Sector0Flags {
 	public static final int EXT_FLAG_FCC_DISABLED = 1 << 7;
 	public static final int EXT_FLAG_JACK_DISABLED = 1 << 8;
 	public static final int EXT_FLAG_POD_DISABLED = 1 << 9;
+	public static final int EXT_FLAG_EW_JAMMER_MOUNTED = 1 << 10;
 
 	public static final int CREW_DRIVER = 1 << 0;
 	public static final int CREW_GUNNER = 1 << 1;

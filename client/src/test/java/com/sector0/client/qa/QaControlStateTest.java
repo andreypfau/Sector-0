@@ -110,7 +110,7 @@ class QaControlStateTest {
 	@Test
 	void jsonParsingAndLookAngleMathMatchMinecraftConvention() {
 		var json = JsonParser.parseString(
-			"{\"holdMs\":2500,\"throttle\":-0.5,\"steer\":0.6,\"brake\":true,\"enterExit\":true,\"ammoSlot\":1,\"closeScreen\":true}"
+			"{\"holdMs\":2500,\"throttle\":-0.5,\"steer\":0.6,\"brake\":true,\"enterExit\":true,\"useItem\":true,\"cabDoors\":true,\"ewToggle\":true,\"pttHeld\":true,\"ammoSlot\":1,\"closeScreen\":true}"
 		).getAsJsonObject();
 		Command cmd = QaBridgeServer.parseControlCommand(json);
 		QaControlState state = new QaControlState();
@@ -122,8 +122,13 @@ class QaControlStateTest {
 		assertTrue(vf.right());
 		assertTrue(vf.brake());
 		assertTrue(vf.enterExit());
+		assertTrue(vf.useItem());
+		assertTrue(vf.cabDoors());
+		assertTrue(vf.ewToggle());
+		assertTrue(vf.pttHeld());
 		assertEquals(1, vf.ammoSlot());
 		assertTrue(state.consumeScreenPulses(100L).closeScreen());
+		assertFalse(state.sampleVehicleTick(150L).useItem());
 
 		// +Z -> yaw 0, -X -> yaw 90, +X -> yaw -90, +Y -> pitch -45, -Y -> pitch +45
 		assertEquals(0.0f, QaBridgeServer.computeLookAngles(0, 0, 10)[0], 0.01f);

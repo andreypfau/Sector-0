@@ -28,3 +28,9 @@
 *.swo
 .DS_Store
 Thumbs.db
+
+# Custom radio station audio tracks (keep README.txt tracked)
+radio_stations/**/*.mp3
+radio_stations/**/*.ogg
+radio_stations/**/*.wav
+radio_stations/**/*.flac

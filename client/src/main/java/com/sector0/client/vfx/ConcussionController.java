@@ -39,6 +39,15 @@ public final class ConcussionController {
 	private float remainingDurationS;
 	private float baseDurationS;
 	private float elapsedS;
+	private float visualGlare;
+	private float visualGlarePeak;
+	private float visualGlareRemainingS;
+	private float visualGlareDurationS;
+	private double glareX;
+	private double glareY;
+	private double glareZ;
+	private boolean hasGlareWorldPos;
+	private boolean glareCloseWash;
 
 	public ConcussionController() {
 	}
@@ -145,19 +154,84 @@ public final class ConcussionController {
 		}
 	}
 
+	/**
+	 * Triggers a brief localized optical flash glare from a detonation without inducing shell-shock
+	 * concussion, tinnitus, or audio ducking. Enclosed 3P armor receives strict 0.0 glare;
+	 * enclosed 1P day optics receive strictly localized glare capped at <= 0.22.
+	 */
+	public void triggerVisualGlare(
+		double worldX,
+		double worldY,
+		double worldZ,
+		float strength01,
+		float durationS,
+		boolean closeFullWash,
+		boolean seatEnclosed,
+		boolean firstPersonDayOptic
+	) {
+		if (!Float.isFinite(strength01) || strength01 <= 0.0f || !Float.isFinite(durationS) || durationS <= 0.0f) {
+			return;
+		}
+		float effStrength;
+		boolean effCloseWash;
+		if (seatEnclosed) {
+			if (!firstPersonDayOptic) {
+				return;
+			}
+			effStrength = Math.min(Math.clamp(strength01, 0.0f, 1.0f), 0.22f);
+			effCloseWash = false;
+		} else {
+			effStrength = Math.clamp(strength01, 0.0f, 1.0f);
+			effCloseWash = closeFullWash;
+		}
+		if (effStrength < ACTIVE_EPS || effStrength < visualGlare) {
+			return;
+		}
+		visualGlare = effStrength;
+		visualGlarePeak = effStrength;
+		visualGlareDurationS = Math.clamp(durationS, 0.04f, 0.60f);
+		visualGlareRemainingS = visualGlareDurationS;
+		if (Double.isFinite(worldX) && Double.isFinite(worldY) && Double.isFinite(worldZ)) {
+			glareX = worldX;
+			glareY = worldY;
+			glareZ = worldZ;
+			hasGlareWorldPos = true;
+		} else {
+			hasGlareWorldPos = false;
+		}
+		glareCloseWash = effCloseWash;
+	}
+
 	public void tick(float dtS) {
 		tick(dtS, false);
 	}
 
 	public void tick(float dtS, boolean seatEnclosed) {
 		if (seatEnclosed) {
-			reset();
-			return;
+			clearConcussionOnly();
+			if (visualGlare > 0.22f) {
+				visualGlare = 0.22f;
+				visualGlarePeak = Math.min(visualGlarePeak, 0.22f);
+				glareCloseWash = false;
+			}
 		}
 		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
 			return;
 		}
 		float dt = Math.min(dtS, 0.25f);
+		if (visualGlareRemainingS > 0.0f) {
+			visualGlareRemainingS = Math.max(0.0f, visualGlareRemainingS - dt);
+			float u = visualGlareDurationS > 0.0f ? (visualGlareRemainingS / visualGlareDurationS) : 0.0f;
+			visualGlare = visualGlarePeak * u * u;
+			if (visualGlareRemainingS <= 0.0f || visualGlare < ACTIVE_EPS) {
+				clearVisualGlare();
+			}
+		} else {
+			visualGlare = 0.0f;
+		}
+		if (seatEnclosed) {
+			return;
+		}
 		if (!isActive() && remainingDurationS <= 0.0f && flashRemainingS <= 0.0f) {
 			return;
 		}
@@ -196,7 +270,7 @@ public final class ConcussionController {
 		}
 	}
 
-	public void reset() {
+	private void clearConcussionOnly() {
 		intensity = 0.0f;
 		peakIntensity = 0.0f;
 		flashIntensity = 0.0f;
@@ -205,6 +279,52 @@ public final class ConcussionController {
 		remainingDurationS = 0.0f;
 		baseDurationS = 0.0f;
 		elapsedS = 0.0f;
+	}
+
+	private void clearVisualGlare() {
+		visualGlare = 0.0f;
+		visualGlarePeak = 0.0f;
+		visualGlareRemainingS = 0.0f;
+		visualGlareDurationS = 0.0f;
+		hasGlareWorldPos = false;
+		glareCloseWash = false;
+	}
+
+	public void reset() {
+		clearConcussionOnly();
+		clearVisualGlare();
+	}
+
+	public float visualGlare() {
+		return visualGlare;
+	}
+
+	public boolean hasVisualGlare() {
+		return visualGlare > ACTIVE_EPS;
+	}
+
+	public boolean hasGlareWorldPos() {
+		return hasGlareWorldPos;
+	}
+
+	public double glareX() {
+		return glareX;
+	}
+
+	public double glareY() {
+		return glareY;
+	}
+
+	public double glareZ() {
+		return glareZ;
+	}
+
+	public boolean glareCloseWash() {
+		return glareCloseWash;
+	}
+
+	public boolean hasAnyPostEffect() {
+		return isActive() || hasVisualGlare();
 	}
 
 	public float intensity() {

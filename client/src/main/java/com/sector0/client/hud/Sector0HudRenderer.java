@@ -17,6 +17,7 @@ import com.sector0.client.hud.XRayProjection.HitcamDamageSummary;
 import com.sector0.client.hud.XRayProjection.VerdictKind;
 import com.sector0.client.input.BallisticReticleMath;
 import com.sector0.client.input.OpticsState;
+import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.model.VehicleAssetRegistry;
@@ -47,12 +48,15 @@ import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
+import com.sector0.client.protocol.Sector0Messages.RadioSpectrumSnapshot;
 import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
 import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaTelemetryCollector.HudRect;
+import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -574,7 +578,12 @@ public final class Sector0HudRenderer {
 		ActiveXRayHit activeXRay = worldState.activeXRay().orElse(null);
 		boolean xrayVisible = activeXRay != null && !XRayProjection.isExpired(activeXRay.ageSeconds());
 
-		String enterPromptText = activeVehicleSeated ? null : controller.enterablePrompt().orElse(null);
+		boolean holdEwJammer = !activeVehicleSeated && Sector0Keybinds.isHoldingEwJammerOnFoot();
+		boolean holdTacticalRadio = !activeVehicleSeated && !holdEwJammer && Sector0Keybinds.isHoldingTacticalRadioOnFoot();
+		boolean aimingWorldJammer = !activeVehicleSeated && Sector0Keybinds.targetWorldJammerId() > 0;
+		String enterPromptText = (activeVehicleSeated || holdEwJammer || aimingWorldJammer)
+			? null
+			: controller.enterablePrompt(holdTacticalRadio).orElse(null);
 
 		String opticsHeaderStr = "";
 		VehicleAssets va = null;
@@ -652,9 +661,152 @@ public final class Sector0HudRenderer {
 		if (medicalVisible && layout.medical() != null) {
 			renderMedicalHud(gfx, font, med, layout.medical(), screenW, screenH);
 		}
+		renderEquipmentPromptsAndRadioBadge(
+			gfx, font, layout, activeVehicleSeated, vehicle, optics, nowMs, screenW, screenH
+		);
 		if (qaActive) {
 			QaBridgeServer.telemetry().endHudFrame();
 		}
+	}
+
+	private static void renderEquipmentPromptsAndRadioBadge(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		HudLayout layout,
+		boolean activeVehicleSeated,
+		VehicleClientEntity vehicle,
+		OpticsState optics,
+		long nowMs,
+		int screenW,
+		int screenH
+	) {
+		int cx = screenW / 2;
+		int cy = screenH / 2;
+
+		// 1) Minimal cab radio panel [ПКМ] + radio-wave icon when aiming at dashboard faceplate.
+		if (activeVehicleSeated && vehicle != null && optics.isFirstPersonCab()
+			&& Sector0Keybinds.isAimingCabRadio(vehicle.vehicleId())) {
+			String keyTxt = "[ПКМ]";
+			int pillW = 20 + font.width(keyTxt);
+			int pillH = 15;
+			int px = cx + 14;
+			int py = cy - 7;
+			gfx.fill(px, py, px + pillW, py + pillH, PILL_ACTIVE_BG);
+			gfx.horizontalLine(px, px + pillW - 1, py + pillH - 1, COLOR_WARN);
+			drawRadioWaveIcon(gfx, px + 3, py + 1, 12, COLOR_WARN, true, false);
+			gfx.text(font, keyTxt, px + 17, py + 4, TEXT_BRIGHT);
+		} else if (!activeVehicleSeated && Sector0Keybinds.isAimingVehicleForEwMount()) {
+			// 2) Minimal [F] + magnet icon when aiming held ew_jammer_dome at any mountable vehicle <= 3.8 m.
+			String keyTxt = "[F]";
+			int pillW = 20 + font.width(keyTxt);
+			int pillH = 15;
+			int px = cx - pillW / 2;
+			int py = cy + 18;
+			gfx.fill(px, py, px + pillW, py + pillH, PILL_ACTIVE_BG);
+			gfx.horizontalLine(px, px + pillW - 1, py + pillH - 1, 0xFF44FF78);
+			drawMagnetIcon(gfx, px + 3, py + 2, 0xFF44FF78);
+			gfx.text(font, keyTxt, px + 16, py + 4, TEXT_BRIGHT);
+		}
+
+		// 3) Minimal bottom-right handheld radio status indicator when powered on.
+		RadioClientState radioState = Sector0ClientMod.radioClientState();
+		if (radioState.handheldPresent() && radioState.handheldPower()) {
+			int freqKhz = radioState.handheldFreqKhz();
+			String freqStr = (freqKhz % 100) == 0
+				? String.format(Locale.ROOT, "%.1f", freqKhz / 1000.0)
+				: String.format(Locale.ROOT, "%.2f", freqKhz / 1000.0);
+			boolean tx = radioState.handheldTx();
+			boolean rx = radioState.isHandheldReceiving(nowMs);
+			RadioSpectrumSnapshot snap = radioState.spectrumSnapshot(RadioClientState.DEVICE_HANDHELD).orElse(null);
+			boolean jammed = snap != null && snap.jammer01() >= 0.35f;
+			int ledArgb = EquipmentWorldRenderer.tacticalRadioLedArgb(true, tx, rx, jammed, nowMs);
+
+			HudRect badgeRect = computeHandheldRadioBadgeRect(layout, screenW, screenH, font.width(freqStr));
+			int bx = badgeRect.x();
+			int by = badgeRect.y();
+			int badgeW = badgeRect.w();
+			int badgeH = badgeRect.h();
+			gfx.fill(bx, by, bx + badgeW, by + badgeH, PILL_BG);
+			gfx.horizontalLine(bx, bx + badgeW - 1, by + badgeH - 1, ledArgb);
+			drawRadioWaveIcon(gfx, bx + 2, by + 1, 16, ledArgb, tx || rx, jammed);
+			gfx.text(font, freqStr, bx + 19, by + 5, TEXT_BRIGHT);
+			gfx.fill(bx + badgeW - 7, by + 7, bx + badgeW - 3, by + 11, ledArgb);
+		}
+	}
+
+	static HudRect computeHandheldRadioBadgeRect(HudLayout layout, int screenW, int screenH, int freqTextW) {
+		int badgeW = 28 + Math.max(0, freqTextW);
+		int badgeH = 18;
+		int bx = screenW - badgeW - 6;
+		int by = screenH - badgeH - 4;
+		HudRect wb = layout != null ? layout.weaponBar() : null;
+		if (wb != null && wb.x() + wb.w() > bx - 4) {
+			by = Math.max(40, wb.y() - badgeH - 4);
+		}
+		HudRect q = layout != null ? layout.quadrant() : null;
+		if (q != null && q.x() + q.w() > bx - 4 && q.x() < bx + badgeW + 4) {
+			by = Math.max(40, Math.min(by, q.y() - badgeH - 4));
+		}
+		HudRect xray = layout != null ? layout.xray() : null;
+		if (xray != null
+			&& xray.x() < bx + badgeW + 4
+			&& xray.x() + xray.w() > bx - 4
+			&& by < xray.y() + xray.h() + 4
+			&& by + badgeH > xray.y() - 4) {
+			int belowXray = xray.y() + xray.h() + 4;
+			int ceiling = q != null ? q.y() - badgeH - 4 : (wb != null ? wb.y() - badgeH - 4 : screenH - badgeH - 4);
+			if (belowXray <= ceiling) {
+				by = belowXray;
+			} else {
+				bx = Math.max(6, xray.x() - badgeW - 4);
+			}
+		}
+		return new HudRect("radio_badge", bx, by, badgeW, badgeH);
+	}
+
+	private static void drawRadioWaveIcon(
+		GuiGraphicsExtractor gfx,
+		int x,
+		int y,
+		int size,
+		int accentArgb,
+		boolean emitWaves,
+		boolean jammed
+	) {
+		int scale = size >= 15 ? 1 : 0;
+		int bodyCol = 0xFFD4DEE6;
+		// Tiny handheld chassis + antenna silhouette on left half.
+		int bx0 = x + 2;
+		int bx1 = x + 6 + scale;
+		int by0 = y + 6 + scale;
+		int by1 = y + size - 2;
+		gfx.fill(bx0, by0, bx1, by1, bodyCol);
+		gfx.fill(bx0 + 1, by0 + 1, bx1 - 1, by0 + 4, 0xFF1A2820);
+		gfx.fill(bx0 + 1, y + 1 + scale, bx0 + 2, by0, bodyCol);
+		// Signal wave arcs / static bars on right half.
+		int wx = bx1 + 2;
+		int wy = by0 - 2;
+		int waveCol = emitWaves ? accentArgb : withAlpha(accentArgb, 0.55f);
+		if (jammed) {
+			gfx.fill(wx, wy, wx + 2, wy + 5, accentArgb);
+			gfx.fill(wx + 3, wy + 1, wx + 5, wy + 6, accentArgb);
+		} else {
+			gfx.verticalLine(wx, wy + 1, wy + 4, waveCol);
+			gfx.verticalLine(wx + 2, wy, wy + 5, emitWaves ? waveCol : withAlpha(waveCol, 0.4f));
+			if (scale > 0 && emitWaves) {
+				gfx.verticalLine(wx + 4, wy - 1, wy + 6, withAlpha(waveCol, 0.85f));
+			}
+		}
+	}
+
+	private static void drawMagnetIcon(GuiGraphicsExtractor gfx, int x, int y, int greenArgb) {
+		int tipCol = 0xFFE8F0F4;
+		// 10x10 pixel horseshoe magnet (arms top, rounded arch bottom).
+		gfx.fill(x + 1, y + 1, x + 4, y + 3, tipCol);
+		gfx.fill(x + 7, y + 1, x + 10, y + 3, tipCol);
+		gfx.fill(x + 1, y + 3, x + 4, y + 8, greenArgb);
+		gfx.fill(x + 7, y + 3, x + 10, y + 8, greenArgb);
+		gfx.fill(x + 2, y + 8, x + 9, y + 10, greenArgb);
 	}
 
 	private static void renderVehicleOverlay(

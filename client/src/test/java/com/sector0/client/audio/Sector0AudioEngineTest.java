@@ -431,4 +431,29 @@ final class Sector0AudioEngineTest {
 		assertTrue(p100 <= 1.12f && p155 >= 0.90f, "pitch factor must clamp inside [0.90, 1.12]");
 		assertEquals(1.0f, Sector0AudioEngine.cannonCaliberPitchFactor(Float.NaN), 1e-5f);
 	}
+
+	@Test
+	void fallbackImpactSoundAvoidsFalseHeavyOnZeroTntLargeCaliberAndUnthrottlesExplosiveArmorHits() {
+		// 0-TNT 155mm smoke / APHE without tracked spawn metadata must NOT false-trigger IMPACT_HEAVY.
+		assertEquals(Sector0AudioEngine.IMPACT_PEN,
+			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.TERRAIN_BLAST, 155.0f, 0.0f));
+		assertEquals(Sector0AudioEngine.IMPACT_PEN,
+			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.PENETRATION, 152.0f, 0.0f));
+		assertEquals(Sector0AudioEngine.IMPACT_NONPEN,
+			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.NON_PENETRATION, 155.0f, 0.0f));
+
+		// Heavy HE (>= 8 kg TNT) triggers IMPACT_HEAVY on both terrain blast and direct armor NON_PENETRATION.
+		assertEquals(Sector0AudioEngine.IMPACT_HEAVY,
+			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.TERRAIN_BLAST, 155.0f, 11.3f));
+		assertEquals(Sector0AudioEngine.IMPACT_HEAVY,
+			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.NON_PENETRATION, 155.0f, 11.3f));
+		assertEquals(Sector0AudioEngine.IMPACT_PEN,
+			Sector0AudioEngine.selectFallbackImpactSound(ImpactKind.NON_PENETRATION, 120.0f, 3.4f));
+
+		// Explosive non-penetration on armor bypasses the 45 ms bullet throttle.
+		Sector0AudioEngine engine = new Sector0AudioEngine(new ClientWorldState());
+		assertTrue(engine.tryAcquireImpactSoundSlot(ImpactKind.NON_PENETRATION, 0.0f, 2000L));
+		assertFalse(engine.tryAcquireImpactSoundSlot(ImpactKind.NON_PENETRATION, 0.0f, 2010L));
+		assertTrue(engine.tryAcquireImpactSoundSlot(ImpactKind.NON_PENETRATION, 11.3f, 2010L));
+	}
 }

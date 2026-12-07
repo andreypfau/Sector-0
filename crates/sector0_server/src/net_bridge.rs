@@ -1,13 +1,17 @@
 use std::borrow::Cow;
 
-use bevy_app::{App, Plugin};
+use bevy_app::{App, Plugin, PostUpdate};
 use bevy_ecs::entity::Entity;
-use bevy_ecs::message::{Message, MessageWriter};
+use bevy_ecs::message::{Message, MessageWriter, Messages};
 use bevy_ecs::observer::On;
-use bevy_ecs::system::Query;
+use bevy_ecs::schedule::Schedules;
+use bevy_ecs::system::{Query, ResMut};
 use bytes::{BufMut, Bytes, BytesMut};
-use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, PacketPayload, to};
-use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
+use mcrs_minecraft_engine_edge::HostAnchorRef;
+use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, PacketPayload, PacketTarget, to};
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession, Session};
+use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
+use mcrs_minecraft_network::ConnectionState;
 use mcrs_minecraft_network::event::Received;
 use mcrs_minecraft_protocol::packets::common;
 use mcrs_minecraft_protocol::packets::table::row_of;
@@ -33,10 +37,49 @@ pub struct Sector0NetBridgePlugin;
 
 impl Plugin for Sector0NetBridgePlugin {
     fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<DimensionLabel>()
+            && app
+                .world()
+                .get_resource::<Schedules>()
+                .is_some_and(|schedules| schedules.contains(PostUpdate))
+        {
+            app.add_systems(PostUpdate, filter_pre_game_all_players_packets);
+        }
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.add_message::<Sector0ClientPacket>();
             sub_app.add_observer(on_serverbound_custom_payload);
         });
+    }
+}
+
+/// Prevents Host-level `PacketTarget::AllPlayers` Play packets (e.g. MCRS `send_online_count`'s
+/// initial `"0 players online"` `TabList`) from reaching connections still in `Login`/`Configuration`.
+pub fn filter_pre_game_all_players_packets(
+    mut messages: ResMut<Messages<OutboundPlayerPacket>>,
+    connections: Query<(&ConnectionState, &HostAnchorRef)>,
+    sessions: Query<&Session>,
+) {
+    if messages.is_empty()
+        || !connections
+            .iter()
+            .any(|(state, _)| *state != ConnectionState::Game)
+    {
+        return;
+    }
+    let in_game: Vec<PlayerSession> = connections
+        .iter()
+        .filter(|(state, _)| **state == ConnectionState::Game)
+        .filter_map(|(_, anchor)| sessions.get(anchor.0).ok().map(|s| s.0))
+        .collect();
+    let drained: Vec<OutboundPlayerPacket> = messages.drain().collect();
+    for mut pkt in drained {
+        if matches!(pkt.target, PacketTarget::AllPlayers) {
+            if in_game.is_empty() {
+                continue;
+            }
+            pkt.target = PacketTarget::PlayerSet(in_game.iter().copied().collect());
+        }
+        messages.write(pkt);
     }
 }
 
@@ -123,5 +166,99 @@ pub fn broadcast_sector0(
     };
     for session in iter {
         writer.write(to(session, PacketPayload::OwnEntityState(body.clone())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::message::Messages;
+    use bevy_ecs::world::World;
+    use mcrs_minecraft_engine_edge::{HostAnchorRef, SessionBundle};
+    use mcrs_minecraft_engine_shared::{PacketTarget, to_target};
+    use mcrs_minecraft_network::ConnectionState;
+    use mcrs_minecraft_protocol_game::clientbound::ClientboundTabList;
+    use mcrs_minecraft_text::{RawText, Text};
+
+    fn tab_list_packet() -> OutboundPlayerPacket {
+        let header: Text = Text::from("0 players online");
+        let footer: Text = Text::from("");
+        to_target(
+            PacketTarget::AllPlayers,
+            PacketPayload::TabList(ClientboundTabList {
+                header: RawText::from_text(&header).unwrap(),
+                footer: RawText::from_text(&footer).unwrap(),
+            }),
+        )
+    }
+
+    #[test]
+    fn filters_all_players_packets_away_from_pre_game_connections() {
+        let mut world = World::new();
+        world.init_resource::<Messages<OutboundPlayerPacket>>();
+
+        let login_anchor = world.spawn(SessionBundle::new(PlayerSession(1))).id();
+        world.spawn((ConnectionState::Login, HostAnchorRef(login_anchor)));
+
+        let game_anchor = world.spawn(SessionBundle::new(PlayerSession(2))).id();
+        world.spawn((ConnectionState::Game, HostAnchorRef(game_anchor)));
+
+        world
+            .resource_mut::<Messages<OutboundPlayerPacket>>()
+            .write(tab_list_packet());
+        world
+            .run_system_cached(filter_pre_game_all_players_packets)
+            .unwrap();
+
+        let mut msgs = world.resource_mut::<Messages<OutboundPlayerPacket>>();
+        let out: Vec<_> = msgs.drain().collect();
+        assert_eq!(out.len(), 1);
+        match &out[0].target {
+            PacketTarget::PlayerSet(set) => assert_eq!(set.as_slice(), &[PlayerSession(2)]),
+            other => panic!("expected PlayerSet([2]), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drops_all_players_packet_when_only_pre_game_connections_exist() {
+        let mut world = World::new();
+        world.init_resource::<Messages<OutboundPlayerPacket>>();
+
+        let config_anchor = world.spawn(SessionBundle::new(PlayerSession(1))).id();
+        world.spawn((ConnectionState::Configuration, HostAnchorRef(config_anchor)));
+
+        world
+            .resource_mut::<Messages<OutboundPlayerPacket>>()
+            .write(tab_list_packet());
+        world
+            .run_system_cached(filter_pre_game_all_players_packets)
+            .unwrap();
+
+        assert!(
+            world
+                .resource::<Messages<OutboundPlayerPacket>>()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn passes_all_players_through_when_every_connection_is_in_game() {
+        let mut world = World::new();
+        world.init_resource::<Messages<OutboundPlayerPacket>>();
+
+        let anchor = world.spawn(SessionBundle::new(PlayerSession(7))).id();
+        world.spawn((ConnectionState::Game, HostAnchorRef(anchor)));
+
+        world
+            .resource_mut::<Messages<OutboundPlayerPacket>>()
+            .write(tab_list_packet());
+        world
+            .run_system_cached(filter_pre_game_all_players_packets)
+            .unwrap();
+
+        let mut msgs = world.resource_mut::<Messages<OutboundPlayerPacket>>();
+        let out: Vec<_> = msgs.drain().collect();
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].target, PacketTarget::AllPlayers));
     }
 }

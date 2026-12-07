@@ -133,7 +133,14 @@ fn serve() -> AppExit {
         Sector0ServerPlugin,
     ));
     forward_shutdown_signal(&mut app);
-    mcrs_minecraft_engine_server::run_server_loop_with(app, log_console_answers)
+    mcrs_minecraft_engine_server::run_server_loop_with(app, |world| {
+        log_console_answers(world);
+        if let Err(error) =
+            world.run_system_cached(sector0_server::net_bridge::filter_pre_game_all_players_packets)
+        {
+            bevy_log::warn!("failed to filter pre-game outbound packets: {error}");
+        }
+    })
 }
 
 fn resolve_mcrs_asset_path() -> Option<String> {

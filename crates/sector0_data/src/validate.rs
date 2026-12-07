@@ -6,7 +6,8 @@ use crate::ammo::{GuidanceMode, ShellKind};
 use crate::armor::ModuleKind;
 use crate::geo::GeoModel;
 use crate::vehicle::{
-    ChassisKind, DeploySpec, IndirectFireSpec, TrackSideDef, VehicleSpec, WheeledChassisDef,
+    CabRadioDef, ChassisKind, DeploySpec, IndirectFireSpec, TrackSideDef, VehicleSpec,
+    WheeledChassisDef,
 };
 
 /// Structural, numerical, or cross-reference error found while validating a [`VehicleSpec`].
@@ -314,6 +315,14 @@ fn validate_deploy(deploy: &DeploySpec, geo: &GeoModel, errs: &mut Vec<Validatio
     }
 }
 
+fn validate_cab_radio(radio: &CabRadioDef, geo: &GeoModel, errs: &mut Vec<ValidationError>) {
+    check_bone(geo, &radio.parent_bone, "cab_radio.parent_bone", errs);
+    check_bone(geo, &radio.panel_bone, "cab_radio.panel_bone", errs);
+    check_finite_slice(&radio.center_u, "cab_radio.center_u", errs);
+    check_pos3(radio.half_extents_u, "cab_radio.half_extents_u", errs);
+    check_dir(radio.facing_dir, "cab_radio.facing_dir", errs);
+}
+
 fn validate_indirect_fire(ind: &IndirectFireSpec, geo: &GeoModel, errs: &mut Vec<ValidationError>) {
     check_non_neg(
         ind.base_dispersion_mrad[0],
@@ -580,6 +589,9 @@ pub fn validate_vehicle_against_geo(
     }
     if let Some(ref ind) = spec.indirect_fire {
         validate_indirect_fire(ind, geo, &mut errs);
+    }
+    if let Some(ref cab_radio) = spec.cab_radio {
+        validate_cab_radio(cab_radio, geo, &mut errs);
     }
 
     // Unique ID checks

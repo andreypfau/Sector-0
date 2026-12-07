@@ -93,7 +93,8 @@ public final class GeoModelLoader {
 			|| lower.contains("barrel")
 			|| lower.contains("rcws")
 			|| lower.contains("steering_wheel")
-			|| lower.startsWith("door_")) {
+			|| lower.startsWith("door_")
+			|| lower.startsWith("radio_")) {
 			return false;
 		}
 		float sx = Math.abs(size[0]);

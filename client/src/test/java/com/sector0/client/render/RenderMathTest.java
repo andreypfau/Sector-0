@@ -596,6 +596,68 @@ class RenderMathTest {
 		assertEquals(24, com.sector0.client.render.Sector0ShaderBridge.pendingLightCount());
 	}
 
+	@Test
+	void ricochetDecalProjectsAlongTrajectoryClampsWithinPlateAndHandlesDegenerateDir() {
+		Vector3f faceU = new Vector3f(1.0f, 0.0f, 0.0f);
+		Vector3f faceV = new Vector3f(0.0f, 1.0f, 0.0f);
+
+		float diagAng = Sector0WorldRenderer.computeProjectedDecalAngleRad(
+			new Vector3f(0.70710678f, 0.70710678f, 0.0f), faceU, faceV, 0.25f
+		);
+		assertEquals((float) (Math.PI / 4.0), diagAng, 1e-4f, "diagonal trajectory should project to +PI/4");
+
+		float negUAng = Sector0WorldRenderer.computeProjectedDecalAngleRad(
+			new Vector3f(-1.0f, 0.0f, 0.0f), faceU, faceV, 0.25f
+		);
+		assertEquals((float) Math.PI, Math.abs(negUAng), 1e-4f, "-U trajectory should project to PI");
+
+		// Review Focus #3: purely normal, zero, and NaN directions must return finite fallback angle.
+		float normalFallback = Sector0WorldRenderer.computeProjectedDecalAngleRad(
+			new Vector3f(0.0f, 0.0f, 1.0f), faceU, faceV, 0.75f
+		);
+		assertEquals(0.75f, normalFallback, 1e-6f);
+		float zeroFallback = Sector0WorldRenderer.computeProjectedDecalAngleRad(
+			new Vector3f(0.0f, 0.0f, 0.0f), faceU, faceV, -0.5f
+		);
+		assertEquals(-0.5f, zeroFallback, 1e-6f);
+		float nanFallback = Sector0WorldRenderer.computeProjectedDecalAngleRad(
+			new Vector3f(Float.NaN, 1.0f, 0.0f), faceU, faceV, 1.1f
+		);
+		assertEquals(1.1f, nanFallback, 1e-6f);
+		assertTrue(Float.isFinite(Sector0WorldRenderer.computeProjectedDecalAngleRad(null, faceU, faceV, Float.NaN)));
+
+		// Rotated AABB clamping must keep corners strictly inside plate bounds while preserving aspect ratio.
+		float ang = (float) (Math.PI / 4.0);
+		float[] clamped = Sector0WorldRenderer.clampRotatedDecalHalfExtents(0.60f, 0.24f, ang, 0.45f, 0.45f);
+		float c = Math.abs((float) Math.cos(ang));
+		float s = Math.abs((float) Math.sin(ang));
+		assertTrue(c * clamped[0] + s * clamped[1] <= 0.45f + 1e-4f, "rotated U half-extent exceeded plate bound");
+		assertTrue(s * clamped[0] + c * clamped[1] <= 0.45f + 1e-4f, "rotated V half-extent exceeded plate bound");
+		assertEquals(0.60f / 0.24f, clamped[0] / clamped[1], 1e-3f, "aspect ratio must be preserved when clamping");
+
+		// On a large 3m x 3m plate (availHalf = 1.5m), a faceV-aligned ricochet (PI/2) and 45-deg penetration keep full size.
+		float[] vertRic = Sector0WorldRenderer.clampRotatedDecalHalfExtents(0.60f, 0.24f, (float) (Math.PI / 2.0), 1.50f, 1.50f);
+		assertEquals(0.60f, vertRic[0], 1e-5f, "faceV-aligned ricochet on large plate must not shrink");
+		assertEquals(0.24f, vertRic[1], 1e-5f, "faceV-aligned ricochet width must not shrink");
+		float[] diagPen = Sector0WorldRenderer.clampRotatedDecalHalfExtents(0.40f, 0.40f, ang, 0.40f * 1.42f, 0.40f * 1.42f);
+		assertEquals(0.40f, diagPen[0], 1e-5f, "45-deg penetration inside 1.42x clearance must not shrink");
+
+		// Safe forward nudge stays full when clearance permits and drops cleanly to 0 near plate edges.
+		float fullNudge = Sector0WorldRenderer.computeSafeForwardNudge(0.60f, 0.24f, (float) (Math.PI / 2.0), 1.50f, 1.50f, 0.15f);
+		assertEquals(0.09f, fullNudge, 1e-5f, "ample plate clearance should allow full 0.15*halfU lead");
+		float edgeNudge = Sector0WorldRenderer.computeSafeForwardNudge(0.40f, 0.16f, (float) (Math.PI / 2.0), 1.50f, 0.40f, 0.15f);
+		assertEquals(0.0f, edgeNudge, 1e-6f, "tight plate edge must clamp forward nudge to 0 to prevent overhang");
+
+		// Multi-variant hash across 20 hit positions must span all 3 variants {0, 1, 2}.
+		java.util.Set<Integer> seen = new java.util.HashSet<>();
+		for (int i = 0; i < 20; i++) {
+			int v = Sector0WorldRenderer.computeArmorDecalVariant(new float[] {i * 0.17f - 1.5f, 0.8f + i * 0.09f, -i * 0.23f});
+			assertTrue(v >= 0 && v <= 2, "variant out of range: " + v);
+			seen.add(v);
+		}
+		assertEquals(3, seen.size(), "expected all 3 armor decal variants across 20 positions");
+	}
+
 	private static int maxBeamAlpha(List<LightQuad> quads) {
 		int best = 0;
 		for (LightQuad q : quads) {

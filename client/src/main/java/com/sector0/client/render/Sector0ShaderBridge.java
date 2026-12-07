@@ -19,6 +19,7 @@ import net.minecraft.client.renderer.LevelTargetBundle;
 import net.minecraft.client.renderer.MappableRingBuffer;
 import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
+import org.joml.Vector4f;
 
 /**
  * Per-frame zero-allocation uniform bridge between Sector-0 world/VFX state and MC 26.4 PostPass shaders.
@@ -74,6 +75,7 @@ public final class Sector0ShaderBridge {
 	}
 
 	private static final Matrix4f INV_VIEW_PROJ = new Matrix4f();
+	private static final Matrix4f VIEW_PROJ = new Matrix4f();
 	private static final Matrix4f TMP_VIEW_PROJ = new Matrix4f();
 	private static final PackedLight[] LIGHT_POOL = new PackedLight[64];
 	private static final PackedLight[] SORT_VIEW = new PackedLight[64];
@@ -85,6 +87,9 @@ public final class Sector0ShaderBridge {
 	private static float frameSkyG = 0.68f;
 	private static float frameSkyB = 0.85f;
 	private static float frameTimeSec;
+	private static double frameCamX;
+	private static double frameCamY;
+	private static double frameCamZ;
 	private static boolean frameFirstPersonOnFoot;
 	private static boolean frameHasValidCamera;
 	private static boolean frameUploaded;
@@ -114,6 +119,22 @@ public final class Sector0ShaderBridge {
 		float skyR, float skyG, float skyB,
 		boolean firstPersonOnFoot
 	) {
+		beginFrame(
+			projectionMatrix, viewRotationMatrix,
+			nightFactor, rainLevel, skyR, skyG, skyB,
+			firstPersonOnFoot, 0.0, 0.0, 0.0
+		);
+	}
+
+	public static void beginFrame(
+		Matrix4f projectionMatrix,
+		Matrix4f viewRotationMatrix,
+		float nightFactor,
+		float rainLevel,
+		float skyR, float skyG, float skyB,
+		boolean firstPersonOnFoot,
+		double camX, double camY, double camZ
+	) {
 		pendingLightCount = 0;
 		frameUploaded = false;
 		frameNightFactor = Math.clamp(Float.isFinite(nightFactor) ? nightFactor : 0.0f, 0.0f, 1.0f);
@@ -122,11 +143,15 @@ public final class Sector0ShaderBridge {
 		frameSkyG = Math.clamp(Float.isFinite(skyG) ? skyG : 0.6f, 0.0f, 1.0f);
 		frameSkyB = Math.clamp(Float.isFinite(skyB) ? skyB : 0.75f, 0.0f, 1.0f);
 		frameFirstPersonOnFoot = firstPersonOnFoot;
+		frameCamX = Double.isFinite(camX) ? camX : 0.0;
+		frameCamY = Double.isFinite(camY) ? camY : 0.0;
+		frameCamZ = Double.isFinite(camZ) ? camZ : 0.0;
 		frameTimeSec = (float) ((System.nanoTime() & 0x3FFF_FFFF_FFFFL) * 1e-9);
 		if (projectionMatrix != null && viewRotationMatrix != null) {
 			TMP_VIEW_PROJ.set(projectionMatrix).mul(viewRotationMatrix);
 			float det = TMP_VIEW_PROJ.determinant();
 			if (Float.isFinite(det) && Math.abs(det) > 1e-12f) {
+				VIEW_PROJ.set(TMP_VIEW_PROJ);
 				TMP_VIEW_PROJ.invert(INV_VIEW_PROJ);
 				frameHasValidCamera = true;
 			} else {
@@ -135,6 +160,55 @@ public final class Sector0ShaderBridge {
 		} else {
 			frameHasValidCamera = false;
 		}
+	}
+
+	/**
+	 * Packs localized glare screen coordinates {@code u, v in [-0.5, 1.5]} into a single float
+	 * stored in {@code Params2.w} (zero UBO growth). Returns {@code -1.0f} for non-finite inputs.
+	 */
+	public static float packScreenGlareUv(float u, float v) {
+		if (!Float.isFinite(u) || !Float.isFinite(v)) {
+			return -1.0f;
+		}
+		float nu = Math.clamp((u + 0.5f) * 0.5f, 0.0f, 1.0f);
+		float nv = Math.clamp((v + 0.5f) * 0.5f, 0.0f, 1.0f);
+		int iu = Math.clamp(Math.round(nu * 999.0f), 0, 999);
+		int iv = Math.clamp(Math.round(nv * 999.0f), 0, 999);
+		return iu + (iv + 0.5f) / 1000.0f;
+	}
+
+	/**
+	 * Mirrors the GLSL decode formula in {@code s0_concussion.fsh} for unit testing.
+	 */
+	public static float[] unpackScreenGlareUv(float packed) {
+		if (!Float.isFinite(packed) || packed < 0.0f) {
+			return new float[] {0.5f, 0.5f};
+		}
+		float iu = (float) Math.floor(packed);
+		float ivFrac = packed - iu;
+		float u = Math.clamp(iu / 999.0f, 0.0f, 1.0f) * 2.0f - 0.5f;
+		float v = Math.clamp((ivFrac * 1000.0f - 0.5f) / 999.0f, 0.0f, 1.0f) * 2.0f - 0.5f;
+		return new float[] {u, v};
+	}
+
+	/**
+	 * Projects a camera-relative world point into packed {@code Params2.w} glare coordinates.
+	 * Returns {@code -1.0f} when the blast lies behind the camera ({@code clip.w <= 1e-4}) or far outside FOV.
+	 */
+	public static float projectWorldToPackedGlareUv(Matrix4f viewProj, double relX, double relY, double relZ) {
+		if (viewProj == null || !Double.isFinite(relX) || !Double.isFinite(relY) || !Double.isFinite(relZ)) {
+			return -1.0f;
+		}
+		Vector4f clip = new Vector4f((float) relX, (float) relY, (float) relZ, 1.0f).mul(viewProj);
+		if (!Float.isFinite(clip.x) || !Float.isFinite(clip.y) || !Float.isFinite(clip.w) || clip.w <= 1e-4f) {
+			return -1.0f;
+		}
+		float u = (clip.x / clip.w) * 0.5f + 0.5f;
+		float v = (clip.y / clip.w) * 0.5f + 0.5f;
+		if (!Float.isFinite(u) || !Float.isFinite(v) || u < -0.5f || u > 1.5f || v < -0.5f || v > 1.5f) {
+			return -1.0f;
+		}
+		return packScreenGlareUv(u, v);
 	}
 
 	public static void addSpotLight(
@@ -245,16 +319,33 @@ public final class Sector0ShaderBridge {
 		boolean flirActive,
 		boolean nvgActive
 	) {
-		if (flirActive || nvgActive || isExternalIrisShaderActive()) {
+		return resolveConcussionFallbackPostEffect(
+			minecraft, flirActive, nvgActive, ArtilleryStrategicCamera.shared().isActive()
+		);
+	}
+
+	public static Identifier resolveConcussionFallbackPostEffect(
+		Minecraft minecraft,
+		boolean flirActive,
+		boolean nvgActive,
+		boolean strategicActive
+	) {
+		if (flirActive || nvgActive || strategicActive || isExternalIrisShaderActive()) {
 			return null;
 		}
-		if (!ConcussionController.shared().isActive()) {
+		ConcussionController conc = ConcussionController.shared();
+		if (!conc.hasAnyPostEffect()) {
 			return null;
 		}
-		if (ConcussionController.isLocalPlayerEnclosed(
+		boolean enclosed = ConcussionController.isLocalPlayerEnclosed(
 			Sector0ClientMod.worldState(), Sector0ClientMod.assetRegistry()
-		)) {
-			return null;
+		);
+		if (enclosed) {
+			boolean firstPersonDayOptic = conc.hasVisualGlare()
+				&& Sector0ClientMod.opticsState().firstPersonOptics();
+			if (!firstPersonDayOptic) {
+				return null;
+			}
 		}
 		if (minecraft != null && minecraft.getShaderManager() != null) {
 			if (!minecraft.getShaderManager().isPostEffectValid(CONCUSSION_POST_EFFECT_ID, LevelTargetBundle.MAIN_TARGETS)) {
@@ -335,6 +426,45 @@ public final class Sector0ShaderBridge {
 			? 0.34f
 			: 0.0f;
 
+		ConcussionController conc = ConcussionController.shared();
+		boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
+		boolean enclosed = ConcussionController.isLocalPlayerEnclosed(
+			Sector0ClientMod.worldState(), Sector0ClientMod.assetRegistry()
+		);
+		boolean firstPersonDayOptic = !strategicActive
+			&& Sector0ClientMod.opticsState().firstPersonOptics()
+			&& !Sector0ClientMod.opticsState().isFlirActive()
+			&& !Sector0ClientMod.opticsState().isNvgActive();
+		float concIntensity = (enclosed || strategicActive) ? 0.0f : conc.intensity();
+		float concFlash = (enclosed || strategicActive) ? 0.0f : conc.flash();
+		float concElapsed = (enclosed || strategicActive) ? 0.0f : conc.elapsedS();
+		float concWobble = (enclosed || strategicActive) ? 0.0f : Math.clamp(concIntensity, 0.0f, 1.0f);
+		float glare = strategicActive
+			? 0.0f
+			: ((enclosed && !firstPersonDayOptic)
+				? 0.0f
+				: (enclosed ? Math.min(conc.visualGlare(), 0.22f) : conc.visualGlare()));
+		float glarePackedUv = -1.0f;
+		if (glare > concFlash && glare > ConcussionController.ACTIVE_EPS && !conc.glareCloseWash()) {
+			if (frameHasValidCamera && conc.hasGlareWorldPos()) {
+				float packed = projectWorldToPackedGlareUv(
+					VIEW_PROJ,
+					conc.glareX() - frameCamX,
+					conc.glareY() - frameCamY,
+					conc.glareZ() - frameCamZ
+				);
+				if (packed >= 0.0f) {
+					glarePackedUv = packed;
+				} else {
+					// Player turned away so blast is behind camera: suppress localized glare completely.
+					glare = 0.0f;
+				}
+			} else {
+				glare = 0.0f;
+			}
+		}
+		float outFlash = Math.max(concFlash, glare);
+
 		try (GpuBufferSlice.MappedView view = buffer.map(false, true)) {
 			Std140Builder out = Std140Builder.intoBuffer(view.data());
 			// 4 vec4s: InvViewProj columns
@@ -345,7 +475,7 @@ public final class Sector0ShaderBridge {
 			// Params0..2 + SkyColor
 			out.putVec4(frameNightFactor, frameRainLevel, (float) count, frameTimeSec);
 			out.putVec4(dynLightStr, bloomStr, hazeStr, tonemapStr);
-			out.putVec4(volSteps, aoStr, frameFirstPersonOnFoot ? 1.0f : 0.0f, 0.0f);
+			out.putVec4(volSteps, aoStr, frameFirstPersonOnFoot ? 1.0f : 0.0f, glarePackedUv);
 			out.putVec4(frameSkyR, frameSkyG, frameSkyB, 1.0f - frameNightFactor);
 			// 16 x LPosR
 			for (int i = 0; i < MAX_LIGHTS; i++) {
@@ -374,16 +504,8 @@ public final class Sector0ShaderBridge {
 					out.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
 				}
 			}
-			// Slot 56: ConcussionParams (x=intensity, y=flash, z=elapsedS, w=wobbleStrength)
-			ConcussionController conc = ConcussionController.shared();
-			boolean enclosed = ConcussionController.isLocalPlayerEnclosed(
-				Sector0ClientMod.worldState(), Sector0ClientMod.assetRegistry()
-			);
-			float concIntensity = enclosed ? 0.0f : conc.intensity();
-			float concFlash = enclosed ? 0.0f : conc.flash();
-			float concElapsed = enclosed ? 0.0f : conc.elapsedS();
-			float concWobble = enclosed ? 0.0f : Math.clamp(concIntensity, 0.0f, 1.0f);
-			out.putVec4(concIntensity, concFlash, concElapsed, concWobble);
+			// Slot 56: ConcussionParams (x=intensity, y=flash/glare, z=elapsedS, w=wobbleStrength)
+			out.putVec4(concIntensity, outFlash, concElapsed, concWobble);
 		}
 	}
 

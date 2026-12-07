@@ -44,7 +44,7 @@ const BASE_WALK_SPEED_MPS: f64 = 4.35;
 pub struct PlayerMedical(pub PlayerMedicalState);
 
 #[derive(Component, Debug, Clone, Copy, Default)]
-struct LastTrackedPos(pub Option<DVec3>);
+pub(crate) struct LastTrackedPos(pub Option<DVec3>);
 
 #[derive(Message, Clone, Copy, Debug)]
 pub struct PlayerMedicalDamageEvent {
@@ -280,7 +280,7 @@ fn unseat_player(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_medical_simulation(
+pub(crate) fn step_medical_simulation(
     dimension: Single<Entity, With<Dimension>>,
     catalog: Res<VehicleCatalog>,
     world: WorldView,

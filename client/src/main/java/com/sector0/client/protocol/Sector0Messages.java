@@ -353,7 +353,8 @@ public final class Sector0Messages {
 	public sealed interface ClientMessage permits
 		VehicleInput, SeatAction, LrfPing, SmokeDeploy, FireExtinguisher,
 		DeployToggle, IndirectAimRequest, IndirectFireOrder, ManualQuadrantInput,
-		SpotTargetRequest, MapTilesRequest, StrategicViewCenter {
+		SpotTargetRequest, MapTilesRequest, StrategicViewCenter,
+		RadioDeviceControl, RadioPttState, EwJammerConfig, EwJammerMountAction, RadioUdpAuthRequest {
 	}
 
 	public record VehicleInput(
@@ -576,6 +577,67 @@ public final class Sector0Messages {
 		}
 	}
 
+	public record RadioDeviceControl(
+		int target,
+		int vehicleId,
+		boolean powerOn,
+		int freqKhz,
+		float volume01,
+		boolean squelchOn,
+		boolean scanRequest
+	) implements ClientMessage {
+	}
+
+	public record RadioPttState(boolean transmitting) implements ClientMessage {
+	}
+
+	public record EwJammerConfig(
+		int jammerId,
+		boolean active,
+		int jamMode,
+		int centerFreqKhz,
+		int bandwidthKhz
+	) implements ClientMessage {
+	}
+
+	public record EwJammerMountAction(
+		int action,
+		int targetJammerId,
+		int vehicleId,
+		double[] eyePos,
+		float[] lookDir
+	) implements ClientMessage {
+		public EwJammerMountAction {
+			eyePos = copyVec3(eyePos, "eyePos");
+			lookDir = copyVec3(lookDir, "lookDir");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof EwJammerMountAction other
+				&& action == other.action
+				&& targetJammerId == other.targetJammerId
+				&& vehicleId == other.vehicleId
+				&& Arrays.equals(eyePos, other.eyePos)
+				&& Arrays.equals(lookDir, other.lookDir);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(action, targetJammerId, vehicleId, Arrays.hashCode(eyePos), Arrays.hashCode(lookDir));
+		}
+
+		@Override
+		public String toString() {
+			return "EwJammerMountAction[action=" + action + ", targetJammerId=" + targetJammerId
+				+ ", vehicleId=" + vehicleId + ", eyePos=" + Arrays.toString(eyePos)
+				+ ", lookDir=" + Arrays.toString(lookDir) + "]";
+		}
+	}
+
+	public record RadioUdpAuthRequest(int clientNonce) implements ClientMessage {
+	}
+
 	public record StrategicViewCenter(boolean active, int chunkX, int chunkZ, int radius) implements ClientMessage {
 	}
 
@@ -584,7 +646,8 @@ public final class Sector0Messages {
 		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy,
 		RagdollNpcBatch, RagdollNpcDespawn, VehicleHitDecal, VehicleCue,
 		IndirectSolution, TacticalMapSnapshot, ProjectileUpdateBatch, BackblastEvent,
-		SpotFeedback, MapTileChunk, BlastWaveEvent {
+		SpotFeedback, MapTileChunk, BlastWaveEvent,
+		RadioUdpSession, RadioStateSync, RadioSpectrumSnapshot, RadioScanResult, EwJammerRadioSync {
 	}
 
 	public record VehicleSpawn(
@@ -1051,13 +1114,27 @@ public final class Sector0Messages {
 		double[] pos,
 		float[] normal,
 		ImpactKind kind,
-		Optional<Integer> hitVehicleId
+		Optional<Integer> hitVehicleId,
+		float[] inDir,
+		float caliberMm,
+		float tntEqKg
 	) implements ServerMessage {
+		public ProjectileImpact(
+			int projectileId,
+			double[] pos,
+			float[] normal,
+			ImpactKind kind,
+			Optional<Integer> hitVehicleId
+		) {
+			this(projectileId, pos, normal, kind, hitVehicleId, new float[] {0.0f, -1.0f, 0.0f}, 0.0f, 0.0f);
+		}
+
 		public ProjectileImpact {
 			pos = copyVec3(pos, "pos");
 			normal = copyVec3(normal, "normal");
 			Objects.requireNonNull(kind, "kind");
 			hitVehicleId = Objects.requireNonNull(hitVehicleId, "hitVehicleId");
+			inDir = copyVec3(inDir, "inDir");
 		}
 
 		@Override
@@ -1067,18 +1144,25 @@ public final class Sector0Messages {
 				&& Arrays.equals(pos, other.pos)
 				&& Arrays.equals(normal, other.normal)
 				&& kind == other.kind
-				&& hitVehicleId.equals(other.hitVehicleId);
+				&& hitVehicleId.equals(other.hitVehicleId)
+				&& Arrays.equals(inDir, other.inDir)
+				&& Float.compare(caliberMm, other.caliberMm) == 0
+				&& Float.compare(tntEqKg, other.tntEqKg) == 0;
 		}
 
 		@Override
 		public int hashCode() {
-			return Objects.hash(projectileId, Arrays.hashCode(pos), Arrays.hashCode(normal), kind, hitVehicleId);
+			return Objects.hash(
+				projectileId, Arrays.hashCode(pos), Arrays.hashCode(normal), kind, hitVehicleId,
+				Arrays.hashCode(inDir), caliberMm, tntEqKg
+			);
 		}
 
 		@Override
 		public String toString() {
 			return "ProjectileImpact[projectileId=" + projectileId + ", kind=" + kind
-				+ ", hitVehicleId=" + hitVehicleId + "]";
+				+ ", hitVehicleId=" + hitVehicleId + ", caliberMm=" + caliberMm
+				+ ", tntEqKg=" + tntEqKg + "]";
 		}
 	}
 
@@ -1439,13 +1523,35 @@ public final class Sector0Messages {
 		float[] localPos,
 		float[] localNormal,
 		float caliberMm,
-		ImpactKind kind
+		ImpactKind kind,
+		float[] localDir,
+		int shellStyle
 	) implements ServerMessage {
+		public static final int SHELL_STYLE_KINETIC_AP = 0;
+		public static final int SHELL_STYLE_HEAT = 1;
+		public static final int SHELL_STYLE_HE_BLAST = 2;
+		public static final int SHELL_STYLE_AUTOCANNON_BULLET = 3;
+
+		public VehicleHitDecal(
+			int vehicleId,
+			String parentBone,
+			float[] localPos,
+			float[] localNormal,
+			float caliberMm,
+			ImpactKind kind
+		) {
+			this(
+				vehicleId, parentBone, localPos, localNormal, caliberMm, kind,
+				new float[] {0.0f, 0.0f, -1.0f}, SHELL_STYLE_KINETIC_AP
+			);
+		}
+
 		public VehicleHitDecal {
 			Objects.requireNonNull(parentBone, "parentBone");
 			localPos = copyVec3(localPos, "localPos");
 			localNormal = copyVec3(localNormal, "localNormal");
 			Objects.requireNonNull(kind, "kind");
+			localDir = copyVec3(localDir, "localDir");
 		}
 
 		@Override
@@ -1456,20 +1562,23 @@ public final class Sector0Messages {
 				&& Arrays.equals(localPos, other.localPos)
 				&& Arrays.equals(localNormal, other.localNormal)
 				&& Float.compare(caliberMm, other.caliberMm) == 0
-				&& kind == other.kind;
+				&& kind == other.kind
+				&& Arrays.equals(localDir, other.localDir)
+				&& shellStyle == other.shellStyle;
 		}
 
 		@Override
 		public int hashCode() {
 			return Objects.hash(
-				vehicleId, parentBone, Arrays.hashCode(localPos), Arrays.hashCode(localNormal), caliberMm, kind
+				vehicleId, parentBone, Arrays.hashCode(localPos), Arrays.hashCode(localNormal),
+				caliberMm, kind, Arrays.hashCode(localDir), shellStyle
 			);
 		}
 
 		@Override
 		public String toString() {
 			return "VehicleHitDecal[vehicleId=" + vehicleId + ", parentBone=" + parentBone
-				+ ", caliberMm=" + caliberMm + ", kind=" + kind + "]";
+				+ ", caliberMm=" + caliberMm + ", kind=" + kind + ", shellStyle=" + shellStyle + "]";
 		}
 	}
 
@@ -1846,6 +1955,160 @@ public final class Sector0Messages {
 			return "BlastWaveEvent[origin=" + Arrays.toString(origin)
 				+ ", tntEqKg=" + tntEqKg + ", sourceKind=" + sourceKind
 				+ ", maxRadiusM=" + maxRadiusM + ", emittedTick=" + emittedTick + "]";
+		}
+	}
+
+	public record RadioUdpSession(
+		int udpPort,
+		long sessionToken,
+		int sampleRateHz,
+		int frameMs
+	) implements ServerMessage {
+	}
+
+	public record VehicleRadioVisual(
+		int vehicleId,
+		boolean powerOn,
+		int freqKhz,
+		float vol01,
+		boolean scanning
+	) {
+	}
+
+	public record PeerRadioVisual(
+		int entityId,
+		boolean radioHeld,
+		boolean radioPower,
+		int handheldVolU8,
+		boolean txActive,
+		boolean jammerHeld
+	) {
+	}
+
+	public record RadioStateSync(
+		boolean handheldPresent,
+		boolean handheldPower,
+		int handheldFreqKhz,
+		float handheldVol,
+		boolean handheldSquelch,
+		boolean handheldTx,
+		boolean handheldScanning,
+		List<VehicleRadioVisual> nearbyVehicleRadios,
+		List<PeerRadioVisual> activePeersTx
+	) implements ServerMessage {
+		public RadioStateSync {
+			nearbyVehicleRadios = List.copyOf(Objects.requireNonNull(nearbyVehicleRadios, "nearbyVehicleRadios"));
+			activePeersTx = List.copyOf(Objects.requireNonNull(activePeersTx, "activePeersTx"));
+		}
+	}
+
+	public record SpectrumPeak(
+		int freqKhz,
+		int strengthU8,
+		int kind
+	) {
+	}
+
+	public record JammedBand(
+		int centerKhz,
+		int halfBwKhz,
+		int intensityU8
+	) {
+	}
+
+	public record RadioSpectrumSnapshot(
+		int deviceKind,
+		float signalQ,
+		float detune01,
+		float jammer01,
+		int rxKind,
+		List<SpectrumPeak> peaks,
+		List<JammedBand> jammedBands
+	) implements ServerMessage {
+		public RadioSpectrumSnapshot {
+			peaks = List.copyOf(Objects.requireNonNull(peaks, "peaks"));
+			jammedBands = List.copyOf(Objects.requireNonNull(jammedBands, "jammedBands"));
+		}
+	}
+
+	public record RadioScanResult(
+		int target,
+		int state,
+		int currentFreqKhz
+	) implements ServerMessage {
+	}
+
+	public record EwJammerEntry(
+		int jammerId,
+		int ownerEntityId,
+		int teamId,
+		int placementMode,
+		boolean active,
+		int jamMode,
+		int centerFreqKhz,
+		int halfBwKhz,
+		double[] pos,
+		float yawRad,
+		int attachVehicleId,
+		String attachBone,
+		float[] attachLocalPos,
+		float[] attachLocalNormal,
+		float radiusM,
+		float batteryRatio,
+		float hpRatio,
+		boolean justDestroyed
+	) {
+		public EwJammerEntry {
+			pos = copyVec3(pos, "pos");
+			Objects.requireNonNull(attachBone, "attachBone");
+			attachLocalPos = copyVec3(attachLocalPos, "attachLocalPos");
+			attachLocalNormal = copyVec3(attachLocalNormal, "attachLocalNormal");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof EwJammerEntry other
+				&& jammerId == other.jammerId
+				&& ownerEntityId == other.ownerEntityId
+				&& teamId == other.teamId
+				&& placementMode == other.placementMode
+				&& active == other.active
+				&& jamMode == other.jamMode
+				&& centerFreqKhz == other.centerFreqKhz
+				&& halfBwKhz == other.halfBwKhz
+				&& Arrays.equals(pos, other.pos)
+				&& Float.compare(yawRad, other.yawRad) == 0
+				&& attachVehicleId == other.attachVehicleId
+				&& attachBone.equals(other.attachBone)
+				&& Arrays.equals(attachLocalPos, other.attachLocalPos)
+				&& Arrays.equals(attachLocalNormal, other.attachLocalNormal)
+				&& Float.compare(radiusM, other.radiusM) == 0
+				&& Float.compare(batteryRatio, other.batteryRatio) == 0
+				&& Float.compare(hpRatio, other.hpRatio) == 0
+				&& justDestroyed == other.justDestroyed;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				jammerId, ownerEntityId, teamId, placementMode, active, jamMode,
+				centerFreqKhz, halfBwKhz, Arrays.hashCode(pos), yawRad,
+				attachVehicleId, attachBone, Arrays.hashCode(attachLocalPos),
+				Arrays.hashCode(attachLocalNormal), radiusM, batteryRatio, hpRatio, justDestroyed
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "EwJammerEntry[jammerId=" + jammerId + ", teamId=" + teamId
+				+ ", placementMode=" + placementMode + ", active=" + active
+				+ ", jamMode=" + jamMode + ", centerFreqKhz=" + centerFreqKhz + "]";
+		}
+	}
+
+	public record EwJammerRadioSync(List<EwJammerEntry> jammers) implements ServerMessage {
+		public EwJammerRadioSync {
+			jammers = List.copyOf(Objects.requireNonNull(jammers, "jammers"));
 		}
 	}
 }
