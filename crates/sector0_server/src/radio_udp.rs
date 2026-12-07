@@ -29,7 +29,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use tokio::net::UdpSocket as TokioUdpSocket;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 
 pub const DEFAULT_RADIO_UDP_PORT: u16 = 25565;
 pub const DEFAULT_RADIO_STATIONS_DIR: &str = "./radio_stations";
@@ -120,7 +120,7 @@ pub struct RadioRoutingSnapshot {
 }
 
 struct ReloadRequest {
-    reply: Option<oneshot::Sender<Result<Vec<StationStatus>, String>>>,
+    reply: Option<std::sync::mpsc::SyncSender<Result<Vec<StationStatus>, String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -175,12 +175,12 @@ impl RadioUdpHandle {
     }
 
     pub fn reload_blocking(&self) -> Result<Vec<StationStatus>, String> {
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.reload_tx
             .send(ReloadRequest { reply: Some(tx) })
             .map_err(|_| "radio runtime stopped".to_owned())?;
-        rx.blocking_recv()
-            .map_err(|_| "radio reload cancelled".to_owned())?
+        rx.recv_timeout(Duration::from_secs(15))
+            .map_err(|err| format!("radio reload failed: {err}"))?
     }
 
     pub fn status(&self) -> RadioUdpStatus {

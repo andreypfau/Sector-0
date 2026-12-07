@@ -1739,3 +1739,45 @@ fn s0_radio_commands_reload_give_test_tx_and_status() {
         .unwrap();
     assert_eq!(st88.track_count, 1);
 }
+
+#[test]
+fn reload_blocking_succeeds_inside_entered_tokio_runtime() {
+    let temp = TempDirGuard::new("sector0_reload_in_tokio");
+    let dir_88 = temp.path().join("88.0");
+    std::fs::create_dir_all(&dir_88).unwrap();
+
+    let handle = start_radio_udp_runtime(0, temp.path().to_path_buf()).expect("runtime binds");
+    for i in 0..4 {
+        write_pcm_wav_stereo_44100(
+            &dir_88.join(format!("tone_in_rt_{i}.wav")),
+            440.0 + i as f32 * 55.0,
+            0.35,
+            2.0,
+        );
+    }
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime builds");
+    {
+        let _guard = rt.enter();
+        let stations = handle
+            .reload_blocking()
+            .expect("reload_blocking must succeed inside an entered Tokio runtime");
+        let st88 = stations
+            .iter()
+            .find(|s| s.freq_khz == STATION_88_KHZ)
+            .expect("88.0 station registered");
+        assert_eq!(st88.track_count, 4);
+        assert!(!st88.using_beacon);
+    }
+    rt.block_on(async {
+        let stations = handle
+            .reload_blocking()
+            .expect("reload_blocking must succeed even when called from async Tokio context");
+        let st88 = stations
+            .iter()
+            .find(|s| s.freq_khz == STATION_88_KHZ)
+            .expect("88.0 station registered");
+        assert_eq!(st88.track_count, 4);
+        assert!(!st88.using_beacon);
+    });
+}
