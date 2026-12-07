@@ -364,41 +364,58 @@ fn solver_rejects_cab_hazard_yaw_limit_obstacle_undeployed_and_fcc_disabled() {
         "45 deg off-cab Grad shot should be feasible, got {res:?}"
     );
 
-    // 5. ObstacleBlocked returning exact hit point, and High arc clearing a low wall.
+    // 5. Low->High auto-fallback clears a 66m wall on PzH 2000, while an impassable wall or
+    //    low-angle-only vehicle (BM-21 Grad) returns ObstacleBlocked with exact hit point.
     let low_wall_input = base_input(origin, DVec3::new(0.0, 64.0, -800.0), IndirectArc::Low);
     let expected_wall_hit = DVec3::new(0.0, 74.0, -100.0);
-    let blocked = solve_indirect_ballistics(&pzh, l15, &low_wall_input, |a, b| {
-        // Vertical wall at z = -100, top at y = 130 m.
-        if (a.z >= -100.0 && b.z <= -100.0) || (b.z >= -100.0 && a.z <= -100.0) {
-            let t = ((-100.0 - a.z) / (b.z - a.z)).clamp(0.0, 1.0);
-            let y_at_wall = a.y + t * (b.y - a.y);
-            if y_at_wall <= 130.0 {
-                return Some(expected_wall_hit);
+    let wall_check = |top_y: f64| {
+        move |a: DVec3, b: DVec3| {
+            if (a.z >= -100.0 && b.z <= -100.0) || (b.z >= -100.0 && a.z <= -100.0) {
+                let t = ((-100.0 - a.z) / (b.z - a.z)).clamp(0.0, 1.0);
+                let y_at_wall = a.y + t * (b.y - a.y);
+                if y_at_wall <= top_y {
+                    return Some(expected_wall_hit);
+                }
             }
+            None
         }
-        None
-    });
-    assert!(!blocked.feasible);
-    assert_eq!(blocked.reject_reason, IndirectRejectReason::ObstacleBlocked);
-    assert_eq!(blocked.obstacle_hit, Some(expected_wall_hit));
+    };
 
-    // Same wall with High arc sails cleanly over y = 130 m!
-    let mut high_wall_input = low_wall_input;
+    // Low-arc request on high-angle-capable PzH 2000 auto-switches to High arc over y <= 130 m.
+    let auto_high = solve_indirect_ballistics(&pzh, l15, &low_wall_input, wall_check(130.0));
+    assert!(
+        auto_high.feasible && auto_high.obstacle_hit.is_none(),
+        "Low->High auto-fallback should clear 66m wall on PzH 2000, got {auto_high:?}"
+    );
+    assert!(
+        auto_high.target_pitch_rad > 45.0_f32.to_radians(),
+        "auto-fallback should use High arc, got {:.1} deg",
+        auto_high.target_pitch_rad.to_degrees()
+    );
+
+    // Explicit High arc also sails cleanly over y = 130 m.
+    let mut high_wall_input = low_wall_input.clone();
     high_wall_input.arc = IndirectArc::High;
-    let cleared = solve_indirect_ballistics(&pzh, l15, &high_wall_input, |a, b| {
-        if (a.z >= -100.0 && b.z <= -100.0) || (b.z >= -100.0 && a.z <= -100.0) {
-            let t = ((-100.0 - a.z) / (b.z - a.z)).clamp(0.0, 1.0);
-            let y_at_wall = a.y + t * (b.y - a.y);
-            if y_at_wall <= 130.0 {
-                return Some(expected_wall_hit);
-            }
-        }
-        None
-    });
+    let cleared = solve_indirect_ballistics(&pzh, l15, &high_wall_input, wall_check(130.0));
     assert!(
         cleared.feasible && cleared.obstacle_hit.is_none(),
         "High arc should clear 66m tall wall at 100m, got {cleared:?}"
     );
+
+    // Impassable wall (blocks both Low and High arcs) returns ObstacleBlocked with exact hit point.
+    let blocked = solve_indirect_ballistics(&pzh, l15, &low_wall_input, wall_check(1000.0));
+    assert!(!blocked.feasible);
+    assert_eq!(blocked.reject_reason, IndirectRejectReason::ObstacleBlocked);
+    assert_eq!(blocked.obstacle_hit, Some(expected_wall_hit));
+
+    // Low-angle-only BM-21 Grad (allow_high_angle = false) also returns ObstacleBlocked on y <= 130 m.
+    let blocked_grad = solve_indirect_ballistics(&grad, rocket, &low_wall_input, wall_check(130.0));
+    assert!(!blocked_grad.feasible);
+    assert_eq!(
+        blocked_grad.reject_reason,
+        IndirectRejectReason::ObstacleBlocked
+    );
+    assert_eq!(blocked_grad.obstacle_hit, Some(expected_wall_hit));
 
     // 6. OutOfRange & TooClose.
     let far = base_input(origin, DVec3::new(0.0, 64.0, -5000.0), IndirectArc::Low);

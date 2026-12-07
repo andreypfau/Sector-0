@@ -407,6 +407,12 @@ public final class Sector0VfxRenderer {
 						double wx = InterpolationMath.lerp(clod.prevX(), clod.x(), partialTick);
 						double wy = InterpolationMath.lerp(clod.prevY(), clod.y(), partialTick);
 						double wz = InterpolationMath.lerp(clod.prevZ(), clod.z(), partialTick);
+						double cdx = wx - cam.x;
+						double cdy = wy - cam.y;
+						double cdz = wz - cam.z;
+						if (cdx * cdx + cdy * cdy + cdz * cdz > 96.0 * 96.0) {
+							continue;
+						}
 						float rx = InterpolationMath.lerp(clod.prevRotX(), clod.rotX(), partialTick);
 						float ry = InterpolationMath.lerp(clod.prevRotY(), clod.rotY(), partialTick);
 						float rz = InterpolationMath.lerp(clod.prevRotZ(), clod.rotZ(), partialTick);
@@ -416,7 +422,7 @@ public final class Sector0VfxRenderer {
 						float s = clod.sizeM();
 						emitOrientedBox(
 							vc, basePose, baseNormal,
-							(float) (wx - cam.x), (float) (wy - cam.y), (float) (wz - cam.z),
+							(float) cdx, (float) cdy, (float) cdz,
 							clodRot, s, s * 0.82f, s * 1.15f, color, light
 						);
 					}
@@ -488,8 +494,12 @@ public final class Sector0VfxRenderer {
 					for (MuzzleFlash flash : flashes) {
 						emitMuzzleFlash(mat, vc, flash, partialTick, cam);
 					}
+					Vector3f sparkDir = new Vector3f();
+					Vector3f sparkRefUp = new Vector3f();
+					Vector3f sparkRight = new Vector3f();
+					Vector3f sparkUp = new Vector3f();
 					for (SparkStreak spark : sparks) {
-						emitSparkStreak(mat, vc, spark, partialTick, cam);
+						emitSparkStreak(mat, vc, spark, partialTick, cam, sparkDir, sparkRefUp, sparkRight, sparkUp);
 					}
 					for (BlowoutJet jet : jets) {
 						emitBlowoutJet(mat, vc, jet, frameTimeSec, cam);
@@ -955,6 +965,8 @@ public final class Sector0VfxRenderer {
 			}
 		}
 
+		double maxBillboardDist = com.sector0.client.map.ArtilleryStrategicCamera.shared().isActive() ? 480.0 : 280.0;
+		double maxBillboardDistSq = maxBillboardDist * maxBillboardDist;
 		for (CustomBillboard b : customBillboards) {
 			if (b.additive()) {
 				continue;
@@ -964,21 +976,33 @@ public final class Sector0VfxRenderer {
 			if (t >= 1.0f) {
 				continue;
 			}
-			float fadeIn = smoothstep01(t / 0.10f);
-			// Gradual power dissipation curve so smoke plumes and shell trails dissolve organically down to 0
-			// instead of holding dense alpha and snapping off abruptly at end-of-life.
-			float rem = Math.clamp((1.0f - t) / 0.85f, 0.0f, 1.0f);
-			float fadeOut = (float) Math.pow(rem, 1.85);
-			float alpha = b.maxAlpha() * fadeIn * fadeOut;
-			if (alpha <= 0.01f) {
-				continue;
-			}
 			double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
 			double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
 			double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
 			float lx = (float) (wx - cam.x);
 			float ly = (float) (wy - cam.y);
 			float lz = (float) (wz - cam.z);
+			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+			if (distSq > maxBillboardDistSq) {
+				continue;
+			}
+			float fadeIn;
+			float fadeOut;
+			if (b.spriteKind() == SpriteKind.SHOCK_DOME) {
+				// Crisp snap-in and sharp collapse for Wilson condensation domes.
+				fadeIn = smoothstep01(t / 0.04f);
+				fadeOut = 1.0f - smoothstep01((t - 0.45f) / 0.55f);
+			} else {
+				fadeIn = smoothstep01(t / 0.10f);
+				// Gradual power dissipation curve so smoke plumes and shell trails dissolve organically down to 0
+				// instead of holding dense alpha and snapping off abruptly at end-of-life.
+				float rem = Math.clamp((1.0f - t) / 0.85f, 0.0f, 1.0f);
+				fadeOut = (float) Math.pow(rem, 1.85);
+			}
+			float alpha = b.maxAlpha() * fadeIn * fadeOut;
+			if (alpha <= 0.01f) {
+				continue;
+			}
 			float ease = 1.0f - (1.0f - t) * (1.0f - t);
 			float halfSize = b.startRadiusM() + (b.endRadiusM() - b.startRadiusM()) * ease;
 			float swirl = InterpolationMath.lerp(b.prevSpinRad(), b.spinRad(), partialTick);
@@ -990,8 +1014,15 @@ public final class Sector0VfxRenderer {
 			} else {
 				rgb = lerpRgb(b.startRgb(), b.endRgb(), t);
 			}
-			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, wx, wy, wz);
-			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+			int light;
+			if (flirActive) {
+				light = LightCoordsUtil.FULL_BRIGHT;
+			} else {
+				int worldLight = sampleLight(level, wx, wy, wz);
+				light = b.spriteKind() == SpriteKind.SHOCK_DOME
+					? LightCoordsUtil.lightCoordsWithEmission(worldLight, 9)
+					: worldLight;
+			}
 			sprites.add(new SmokeBillboard(
 				lx, ly, lz, halfSize, swirl, uvForSpriteKind(b.spriteKind()), withAlpha(rgb, alpha), light, distSq
 			));
@@ -1010,6 +1041,8 @@ public final class Sector0VfxRenderer {
 		Vec3 cam,
 		boolean flirActive
 	) {
+		double maxBillboardDist = com.sector0.client.map.ArtilleryStrategicCamera.shared().isActive() ? 480.0 : 280.0;
+		double maxBillboardDistSq = maxBillboardDist * maxBillboardDist;
 		List<SmokeBillboard> sprites = new ArrayList<>(32);
 		for (CustomBillboard b : customBillboards) {
 			if (!b.additive()) {
@@ -1020,23 +1053,26 @@ public final class Sector0VfxRenderer {
 			if (t >= 1.0f) {
 				continue;
 			}
-			float fadeIn = smoothstep01(t / 0.14f);
-			float fadeOut = 1.0f - smoothstep01((t - 0.25f) / 0.75f);
-			float alpha = b.maxAlpha() * fadeIn * fadeOut;
-			if (alpha <= 0.01f) {
-				continue;
-			}
 			double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
 			double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
 			double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
 			float lx = (float) (wx - cam.x);
 			float ly = (float) (wy - cam.y);
 			float lz = (float) (wz - cam.z);
+			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+			if (distSq > maxBillboardDistSq) {
+				continue;
+			}
+			float fadeIn = smoothstep01(t / 0.14f);
+			float fadeOut = 1.0f - smoothstep01((t - 0.25f) / 0.75f);
+			float alpha = b.maxAlpha() * fadeIn * fadeOut;
+			if (alpha <= 0.01f) {
+				continue;
+			}
 			float ease = 1.0f - (1.0f - t) * (1.0f - t);
 			float halfSize = b.startRadiusM() + (b.endRadiusM() - b.startRadiusM()) * ease;
 			float swirl = InterpolationMath.lerp(b.prevSpinRad(), b.spinRad(), partialTick);
 			int rgb = flirActive ? 0xFFFFFF : lerpRgb(b.startRgb(), b.endRgb(), t);
-			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
 			sprites.add(new SmokeBillboard(
 				lx, ly, lz, halfSize, swirl, uvForSpriteKind(b.spriteKind()),
 				withAlpha(rgb, alpha), LightCoordsUtil.FULL_BRIGHT, distSq
@@ -1048,15 +1084,7 @@ public final class Sector0VfxRenderer {
 	}
 
 	private static float[] uvForSpriteKind(SpriteKind kind) {
-		if (kind == null) {
-			return DecalTextureAtlas.vfxSmokeUvBounds();
-		}
-		return switch (kind) {
-			case SMOKE -> DecalTextureAtlas.vfxSmokeUvBounds();
-			case FIRE -> DecalTextureAtlas.vfxFireUvBounds();
-			case FLASH -> DecalTextureAtlas.vfxFlashUvBounds();
-			case SHOCKWAVE -> DecalTextureAtlas.vfxShockwaveUvBounds();
-		};
+		return DecalTextureAtlas.vfxUvBounds(kind);
 	}
 
 	private static void emitSortedCameraBillboards(
@@ -1345,11 +1373,21 @@ public final class Sector0VfxRenderer {
 		VertexConsumer vc,
 		SparkStreak s,
 		float partialTick,
-		Vec3 cam
+		Vec3 cam,
+		Vector3f dir,
+		Vector3f refUp,
+		Vector3f right,
+		Vector3f up
 	) {
 		float age = s.ageS() + partialTick * TICK_DT_S;
 		float t = age / Math.max(s.lifetimeS(), 0.01f);
 		if (t >= 1.0f) {
+			return;
+		}
+		float hx = (float) (InterpolationMath.lerp(s.prevX(), s.x(), partialTick) - cam.x);
+		float hy = (float) (InterpolationMath.lerp(s.prevY(), s.y(), partialTick) - cam.y);
+		float hz = (float) (InterpolationMath.lerp(s.prevZ(), s.z(), partialTick) - cam.z);
+		if ((double) hx * hx + (double) hy * hy + (double) hz * hz > 96.0 * 96.0) {
 			return;
 		}
 		float vx = s.vx();
@@ -1360,14 +1398,14 @@ public final class Sector0VfxRenderer {
 			return;
 		}
 		float speed = (float) Math.sqrt(speedSq);
-		Vector3f dir = new Vector3f(vx / speed, vy / speed, vz / speed);
-		Vector3f refUp = Math.abs(dir.y) > 0.92f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
-		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
-		Vector3f up = right.cross(dir, new Vector3f()).normalize();
-
-		float hx = (float) (InterpolationMath.lerp(s.prevX(), s.x(), partialTick) - cam.x);
-		float hy = (float) (InterpolationMath.lerp(s.prevY(), s.y(), partialTick) - cam.y);
-		float hz = (float) (InterpolationMath.lerp(s.prevZ(), s.z(), partialTick) - cam.z);
+		dir.set(vx / speed, vy / speed, vz / speed);
+		if (Math.abs(dir.y) > 0.92f) {
+			refUp.set(1.0f, 0.0f, 0.0f);
+		} else {
+			refUp.set(0.0f, 1.0f, 0.0f);
+		}
+		dir.cross(refUp, right).normalize();
+		right.cross(dir, up).normalize();
 		float streakLen = Math.clamp(speed * 0.032f, 0.14f, 0.72f);
 		float tx = hx - dir.x * streakLen;
 		float ty = hy - dir.y * streakLen;
@@ -1528,6 +1566,26 @@ public final class Sector0VfxRenderer {
 		return (a << 24) | (rgb & 0x00FFFFFF);
 	}
 
+	public static final double MAX_BLOCK_DECAL_RENDER_DIST_M = 120.0;
+
+	private static int blockDecalHash(int bx, int by, int bz, int face) {
+		int h = bx * 374761393 + by * 668265263 + bz * 2147483647 + face * 1442695041;
+		h = (h ^ (h >>> 13)) * 1274126177;
+		return h ^ (h >>> 16);
+	}
+
+	static int computeBlockDecalVariant(int bx, int by, int bz, int face) {
+		return blockDecalHash(bx, by, bz, face) & 3;
+	}
+
+	static int computeBlockDecalRotSteps(int bx, int by, int bz, int face) {
+		return (blockDecalHash(bx, by, bz, face) >>> 2) & 3;
+	}
+
+	static boolean computeBlockDecalFlipU(int bx, int by, int bz, int face) {
+		return ((blockDecalHash(bx, by, bz, face) >>> 4) & 1) != 0;
+	}
+
 	private static void emitDecalQuad(
 		VertexConsumer vc,
 		Matrix4f mat,
@@ -1548,6 +1606,12 @@ public final class Sector0VfxRenderer {
 			return;
 		}
 		int[] b = entry.pos();
+		double dxCam = (b[0] + 0.5) - cam.x;
+		double dyCam = (b[1] + 0.5) - cam.y;
+		double dzCam = (b[2] + 0.5) - cam.z;
+		if (dxCam * dxCam + dyCam * dyCam + dzCam * dzCam > MAX_BLOCK_DECAL_RENDER_DIST_M * MAX_BLOCK_DECAL_RENDER_DIST_M) {
+			return;
+		}
 		float[] fn = FACE_NORMALS[face];
 		if (level != null) {
 			BlockPos hostPos = new BlockPos(b[0], b[1], b[2]);
@@ -1569,9 +1633,14 @@ public final class Sector0VfxRenderer {
 			color = entry.kind() == DecalKind.BLOOD_POOL ? 0xFFEAEAEA : 0xFF888888;
 		}
 
-		float[] uv = DecalTextureAtlas.uvBounds(entry.kind());
-		float[] uCorners = {uv[0], uv[0], uv[2], uv[2]};
-		float[] vCorners = {uv[1], uv[3], uv[3], uv[1]};
+		int variant = computeBlockDecalVariant(b[0], b[1], b[2], face);
+		int rotSteps = computeBlockDecalRotSteps(b[0], b[1], b[2], face);
+		boolean flipU = computeBlockDecalFlipU(b[0], b[1], b[2], face);
+		float[] uv = DecalTextureAtlas.uvBounds(entry.kind(), variant);
+		float uLo = flipU ? uv[2] : uv[0];
+		float uHi = flipU ? uv[0] : uv[2];
+		float[] baseU = {uLo, uLo, uHi, uHi};
+		float[] baseV = {uv[1], uv[3], uv[3], uv[1]};
 
 		normMat.transform(norm.set(fn[0], fn[1], fn[2])).normalize();
 		float baseX = (float) ((double) b[0] - cam.x) + fn[0] * DECAL_NORMAL_OFFSET_M;
@@ -1581,11 +1650,12 @@ public final class Sector0VfxRenderer {
 		float[][] corners = UNIT_FACE_CORNERS[face];
 		for (int i = 0; i < 4; i++) {
 			float[] c = corners[i];
+			int uvIdx = (i + rotSteps) & 3;
 			mat.transformPosition(vpos.set(baseX + c[0], baseY + c[1], baseZ + c[2]));
 			vc.addVertex(
 				vpos.x, vpos.y, vpos.z,
 				color,
-				uCorners[i], vCorners[i],
+				baseU[uvIdx], baseV[uvIdx],
 				OverlayTexture.NO_OVERLAY,
 				light,
 				norm.x, norm.y, norm.z

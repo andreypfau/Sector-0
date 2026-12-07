@@ -12,6 +12,9 @@ import java.util.Iterator;
  */
 public final class BlastWaveScheduler {
 	public static final float SPEED_OF_SOUND_MPS = 343.0f;
+	public static final float SEISMIC_SPEED_MPS = 1600.0f;
+	public static final float SEISMIC_MAX_RANGE_M = 75.0f;
+	public static final float SEISMIC_MIN_TNT_KG = 1.5f;
 	public static final float MAX_DELAY_S = 8.0f;
 	public static final int MAX_QUEUED_WAVES = 64;
 
@@ -24,10 +27,14 @@ public final class BlastWaveScheduler {
 	private static final class ScheduledWave {
 		final BlastWaveEvent event;
 		float remainingDelayS;
+		boolean seismicPending;
+		float seismicDelayS;
 
-		ScheduledWave(BlastWaveEvent event, float remainingDelayS) {
+		ScheduledWave(BlastWaveEvent event, float remainingDelayS, boolean seismicPending, float seismicDelayS) {
 			this.event = event;
 			this.remainingDelayS = remainingDelayS;
+			this.seismicPending = seismicPending;
+			this.seismicDelayS = seismicDelayS;
 		}
 	}
 
@@ -45,6 +52,13 @@ public final class BlastWaveScheduler {
 			return 0.0f;
 		}
 		return Math.clamp((float) (distM / SPEED_OF_SOUND_MPS), 0.0f, MAX_DELAY_S);
+	}
+
+	public static float seismicArrivalDelaySeconds(double distM) {
+		if (!Double.isFinite(distM) || distM <= 0.0) {
+			return 0.0f;
+		}
+		return Math.clamp((float) (distM / SEISMIC_SPEED_MPS), 0.0f, MAX_DELAY_S);
 	}
 
 	/**
@@ -171,10 +185,14 @@ public final class BlastWaveScheduler {
 			return;
 		}
 		float delayS = arrivalDelaySeconds(distM);
+		boolean seismicEligible = event.sourceKind() == BlastWaveEvent.SOURCE_EXPLOSION
+			&& event.tntEqKg() >= SEISMIC_MIN_TNT_KG
+			&& distM <= SEISMIC_MAX_RANGE_M;
+		float seismicDelayS = seismicEligible ? seismicArrivalDelaySeconds(distM) : 0.0f;
 		while (queue.size() >= MAX_QUEUED_WAVES) {
 			queue.pollFirst();
 		}
-		queue.addLast(new ScheduledWave(event, delayS));
+		queue.addLast(new ScheduledWave(event, delayS, seismicEligible, seismicDelayS));
 	}
 
 	/**
@@ -216,6 +234,13 @@ public final class BlastWaveScheduler {
 		Iterator<ScheduledWave> it = queue.iterator();
 		while (it.hasNext()) {
 			ScheduledWave wave = it.next();
+			if (wave.seismicPending) {
+				wave.seismicDelayS -= dt;
+				if (wave.seismicDelayS <= 1e-5f) {
+					wave.seismicPending = false;
+					dispatchSeismicArrival(wave.event, listenerX, listenerY, listenerZ, seatEnclosed, shakeController);
+				}
+			}
 			wave.remainingDelayS -= dt;
 			if (wave.remainingDelayS > 1e-5f) {
 				continue;
@@ -228,6 +253,28 @@ public final class BlastWaveScheduler {
 			);
 		}
 		return arrived;
+	}
+
+	private static void dispatchSeismicArrival(
+		BlastWaveEvent event,
+		double listenerX,
+		double listenerY,
+		double listenerZ,
+		boolean seatEnclosed,
+		CameraShakeController shakeController
+	) {
+		if (shakeController == null) {
+			return;
+		}
+		double[] origin = event.origin();
+		double dx = listenerX - origin[0];
+		double dy = listenerY - origin[1];
+		double dz = listenerZ - origin[2];
+		double distM = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (!Double.isFinite(distM) || distM > SEISMIC_MAX_RANGE_M) {
+			return;
+		}
+		shakeController.onSeismicGroundShock(event.tntEqKg(), (float) distM, seatEnclosed);
 	}
 
 	private static void dispatchArrival(

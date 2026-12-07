@@ -154,6 +154,68 @@ impl BoneWorldTransforms {
         }
     }
 
+    /// Computes a single bone's world `Mat4` by walking only its ancestor chain (zero heap allocations
+    /// or `BTreeMap` construction), matching [`Self::from_vehicle_pose_with_extras`] identically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn single_bone_world_mat(
+        geo: &GeoModel,
+        spec: &VehicleSpec,
+        bone_name: &str,
+        chassis_pos: DVec3,
+        chassis_rot: Quat,
+        turret_yaw_rad: f32,
+        turret_pitch_rad: f32,
+        rcws_yaw_rad: f32,
+        rcws_pitch_rad: f32,
+        extras: &BonePoseExtras,
+    ) -> Option<Mat4> {
+        let target_idx = geo.bone_index(bone_name)?;
+        let mut chain = [0usize; 16];
+        let mut len = 0usize;
+        let mut cur = Some(target_idx);
+        while let Some(idx) = cur {
+            if len >= chain.len() || chain[..len].contains(&idx) {
+                return None;
+            }
+            chain[len] = idx;
+            len += 1;
+            cur = match geo.bones.get(idx)?.parent.as_deref() {
+                Some(parent_name) => Some(geo.bone_index(parent_name)?),
+                None => None,
+            };
+        }
+
+        let safe_pos = if chassis_pos.is_finite() {
+            chassis_pos
+        } else {
+            DVec3::ZERO
+        };
+        let safe_rot = if chassis_rot.is_finite() && chassis_rot.length_squared() > 1e-8 {
+            chassis_rot.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let t_yaw = finite_or(turret_yaw_rad, 0.0);
+        let t_pitch = finite_or(turret_pitch_rad, 0.0);
+        let r_yaw = finite_or(rcws_yaw_rad, 0.0);
+        let r_pitch = finite_or(rcws_pitch_rad, 0.0);
+        let u_per_m = if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
+            spec.units_per_meter
+        } else {
+            16.0
+        };
+        let inv_u = 1.0 / u_per_m;
+
+        let mut m_geo = Mat4::IDENTITY;
+        for &idx in chain[..len].iter().rev() {
+            let bone = geo.bones.get(idx)?;
+            m_geo *= local_geo_bone_mat(bone, spec, t_yaw, t_pitch, r_yaw, r_pitch, extras);
+        }
+        let rot_scale_mirror =
+            Mat4::from_quat(safe_rot) * Mat4::from_scale(Vec3::new(-inv_u, inv_u, inv_u));
+        Some(Mat4::from_translation(safe_pos.as_vec3()) * (rot_scale_mirror * m_geo))
+    }
+
     /// Inserts or replaces a bone's world transform matrix.
     pub fn insert(&mut self, bone_name: impl Into<String>, world_mat: Mat4) {
         let name = bone_name.into();
@@ -567,6 +629,25 @@ fn resolve_geo_bone(
         *slot = false;
     }
 
+    let local = local_geo_bone_mat(bone, spec, t_yaw, t_pitch, r_yaw, r_pitch, extras);
+    let mat = parent_mat * local;
+
+    if let Some(slot) = cache.get_mut(idx) {
+        *slot = Some(mat);
+    }
+    Some(mat)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_geo_bone_mat(
+    bone: &sector0_data::geo::GeoBone,
+    spec: &VehicleSpec,
+    t_yaw: f32,
+    t_pitch: f32,
+    r_yaw: f32,
+    r_pitch: f32,
+    extras: &BonePoseExtras,
+) -> Mat4 {
     let mut q_live = Quat::IDENTITY;
     let mut offset = Vec3::ZERO;
     if bone.name == spec.turret.yaw_bone {
@@ -646,15 +727,7 @@ fn resolve_geo_bone(
 
     let pivot = Vec3::from_array(bone.pivot);
     let rot = q_live * bone.rotation_quat();
-    let local = Mat4::from_translation(pivot + offset)
-        * Mat4::from_quat(rot)
-        * Mat4::from_translation(-pivot);
-    let mat = parent_mat * local;
-
-    if let Some(slot) = cache.get_mut(idx) {
-        *slot = Some(mat);
-    }
-    Some(mat)
+    Mat4::from_translation(pivot + offset) * Mat4::from_quat(rot) * Mat4::from_translation(-pivot)
 }
 
 fn deploy_smoothstep(progress: f32, phase_start: f32, phase_end: f32) -> f32 {

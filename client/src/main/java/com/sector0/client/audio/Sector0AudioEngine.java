@@ -604,8 +604,24 @@ public final class Sector0AudioEngine {
 		for (VehicleClientEntity entity : worldState.vehicles()) {
 			int vid = entity.vehicleId();
 			seenIds.add(vid);
-			VehicleLoops loops = loopsByVehicle.computeIfAbsent(vid, k -> new VehicleLoops());
 			VehicleState curr = entity.currState();
+			boolean isInside = vid == localVehicleId;
+			double[] pos = curr.pos();
+			double sx = pos[0];
+			double sy = pos[1] + 1.25;
+			double sz = pos[2];
+
+			// Cull non-local vehicle loop sources beyond 130 m where OpenAL attenuation is already ~0.
+			if (!isInside && distanceToListener(client, sx, sy, sz) > 130.0) {
+				VehicleLoops existing = loopsByVehicle.get(vid);
+				if (existing != null) {
+					existing.stopAll(soundManager);
+					existing.turretSampled = false;
+				}
+				continue;
+			}
+
+			VehicleLoops loops = loopsByVehicle.computeIfAbsent(vid, k -> new VehicleLoops());
 
 			float turretAngSpeed = 0.0f;
 			if (loops.turretSampled) {
@@ -623,7 +639,6 @@ public final class Sector0AudioEngine {
 			boolean blowoutVenting = (curr.flags() & Sector0Flags.FLAG_BLOWOUT_VENTING) != 0;
 			boolean fireActive = (curr.flags() & Sector0Flags.FLAG_FIRE_ACTIVE) != 0;
 			boolean repairing = (curr.flags() & Sector0Flags.FLAG_REPAIRING) != 0;
-			boolean isInside = vid == localVehicleId;
 			VehicleLoopMix mix = computeLoopMix(
 				curr.engineRpm(), speedMps, slip, turretAngSpeed, blowoutVenting, fireActive, isInside, entity.isKnockedOut()
 			);
@@ -631,11 +646,6 @@ public final class Sector0AudioEngine {
 			loops.traverseEnv = stepTraverseEnvelope(
 				loops.traverseEnv, turretAngSpeed, isInside, entity.isKnockedOut(), TICK_DT_S
 			);
-
-			double[] pos = curr.pos();
-			double sx = pos[0];
-			double sy = pos[1] + 1.25;
-			double sz = pos[2];
 
 			VehicleSpec spec = resolveSpec(entity.specId());
 			EngineKind engineKind = spec != null ? spec.mobility().engineKind() : EngineKind.TURBINE;
@@ -773,7 +783,12 @@ public final class Sector0AudioEngine {
 	}
 
 	boolean tryAcquireImpactSoundSlot(ImpactKind kind, long nowMs) {
-		if (kind == ImpactKind.TERRAIN_BLAST || kind == ImpactKind.BLOWOUT || kind == ImpactKind.TURRET_TOSS) {
+		return tryAcquireImpactSoundSlot(kind, 0.0f, nowMs);
+	}
+
+	boolean tryAcquireImpactSoundSlot(ImpactKind kind, float tntEqKg, long nowMs) {
+		if (kind == ImpactKind.TERRAIN_BLAST || kind == ImpactKind.BLOWOUT || kind == ImpactKind.TURRET_TOSS
+			|| (Float.isFinite(tntEqKg) && tntEqKg > 0.0f && kind != ImpactKind.RICOCHET)) {
 			return true;
 		}
 		if (lastImpactSoundMs != Long.MIN_VALUE && nowMs - lastImpactSoundMs < IMPACT_THROTTLE_MS) {
@@ -781,6 +796,20 @@ public final class Sector0AudioEngine {
 		}
 		lastImpactSoundMs = nowMs;
 		return true;
+	}
+
+	static SoundEvent selectFallbackImpactSound(ImpactKind kind, float caliberMm, float tntEqKg) {
+		Objects.requireNonNull(kind, "kind");
+		float safeTnt = Float.isFinite(tntEqKg) ? Math.max(0.0f, tntEqKg) : 0.0f;
+		float safeCal = Float.isFinite(caliberMm) ? Math.max(0.0f, caliberMm) : 0.0f;
+		if (safeTnt > 0.0f && kind != ImpactKind.RICOCHET) {
+			float fallbackBlastR = safeTnt >= 8.0f ? 10.0f : 4.0f;
+			ImpactKind effectiveKind = kind == ImpactKind.NON_PENETRATION ? ImpactKind.TERRAIN_BLAST : kind;
+			return selectImpactSound(effectiveKind, safeCal, false, fallbackBlastR);
+		}
+		// Non-explosive shells with known zero TNT must never trigger the legacy >=145mm heavy-blast shortcut.
+		float knownNonExplosiveRadius = (safeCal > 0.0f) ? 0.1f : 0.0f;
+		return selectImpactSound(kind, safeCal, false, knownNonExplosiveRadius);
 	}
 
 	private void handleShotSound(Minecraft mc, SoundManager soundManager, ProjectileSpawn shot, long nowMs) {
@@ -876,12 +905,20 @@ public final class Sector0AudioEngine {
 		TrackedProjectileAudio meta = trackedProjectiles.remove(impact.projectileId());
 		flybyPlayedProjectiles.remove(impact.projectileId());
 		whistlePlayedProjectiles.remove(impact.projectileId());
-		if (!tryAcquireImpactSoundSlot(impact.kind(), nowMs)) {
+		if (!tryAcquireImpactSoundSlot(impact.kind(), impact.tntEqKg(), nowMs)) {
 			return;
 		}
-		SoundEvent event = meta != null
-			? selectImpactSound(impact.kind(), meta.caliberMm(), meta.isRocket(), meta.blastRadiusM())
-			: selectImpactSound(impact.kind());
+		SoundEvent event;
+		if (meta != null) {
+			ImpactKind effectiveKind = (impact.kind() == ImpactKind.NON_PENETRATION && impact.tntEqKg() > 0.0f)
+				? ImpactKind.TERRAIN_BLAST
+				: impact.kind();
+			event = selectImpactSound(effectiveKind, meta.caliberMm(), meta.isRocket(), meta.blastRadiusM());
+		} else if (impact.caliberMm() > 0.0f || impact.tntEqKg() > 0.0f) {
+			event = selectFallbackImpactSound(impact.kind(), impact.caliberMm(), impact.tntEqKg());
+		} else {
+			event = selectImpactSound(impact.kind());
+		}
 		double[] pos = impact.pos();
 		double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
 		float volume = (event == IMPACT_HEAVY || event == IMPACT_GRAD)

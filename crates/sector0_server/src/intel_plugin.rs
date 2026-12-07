@@ -40,6 +40,7 @@ pub struct SpotCandidate {
     pub yaw_rad: f32,
     pub radius_m: f64,
     pub alive: bool,
+    pub occupied: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -200,10 +201,12 @@ impl TacticalIntelState {
 
     /// Resolves a manual `SpotTargetRequest` (`0x0A`) with a 3.0° cone, smoke/voxel LOS checks,
     /// full 5.0 s cooldown on confirmed hits, and a brief 0.4 s anti-spam guard on misses.
+    #[allow(clippy::too_many_arguments)]
     pub fn process_spot_request<F>(
         &mut self,
         spotter_key: u64,
         spotter_team: u8,
+        spotter_own_unit_id: Option<u32>,
         req: &SpotTargetRequestMsg,
         candidates: &[SpotCandidate],
         smoke_clouds: &[SmokeSphere],
@@ -256,9 +259,12 @@ impl TacticalIntelState {
         let mut in_cone: Vec<(f64, &SpotCandidate)> = candidates
             .iter()
             .filter_map(|c| {
+                let is_spotter_own = spotter_own_unit_id == Some(c.id);
+                let is_crewed_ally = c.team_id == spotter_team && c.occupied;
                 if !c.alive
                     || c.team_id == TEAM_NEUTRAL
-                    || c.team_id == spotter_team
+                    || is_spotter_own
+                    || is_crewed_ally
                     || !c.pos.is_finite()
                     || !c.radius_m.is_finite()
                 {
@@ -301,10 +307,12 @@ impl TacticalIntelState {
         }
     }
 
-    /// Builds a team-filtered `TacticalMapSnapshotMsg` (`0x12`) with all alive friendlies and live actively-spotted enemies only.
+    /// Builds a team-filtered `TacticalMapSnapshotMsg` (`0x12`) with the viewer's own vehicle,
+    /// alive crewed allies, and live actively-spotted enemies/unoccupied vehicles only.
     pub fn build_tactical_snapshot(
         &self,
         viewer_team: u8,
+        viewer_own_unit_id: Option<u32>,
         live_units: &[SpotCandidate],
     ) -> TacticalMapSnapshotMsg {
         let mut blips = Vec::new();
@@ -316,10 +324,12 @@ impl TacticalIntelState {
                 if !u.alive || !u.pos.is_finite() || u.team_id == TEAM_NEUTRAL {
                     continue;
                 }
-                if u.team_id == viewer_team {
+                let is_own = viewer_own_unit_id == Some(u.id);
+                let is_crewed_ally = u.team_id == viewer_team && u.occupied;
+                if is_own || is_crewed_ally {
                     blips.push(MapBlip {
                         id: u.id,
-                        team: u.team_id,
+                        team: viewer_team,
                         unit_kind: u.unit_kind,
                         pos: u.pos.to_array(),
                         yaw_rad: finite_f32(u.yaw_rad),
@@ -333,7 +343,11 @@ impl TacticalIntelState {
                 }) {
                     blips.push(MapBlip {
                         id: u.id,
-                        team: u.team_id,
+                        team: if u.team_id == viewer_team {
+                            TEAM_ENEMY
+                        } else {
+                            u.team_id
+                        },
                         unit_kind: u.unit_kind,
                         pos: u.pos.to_array(),
                         yaw_rad: finite_f32(u.yaw_rad),
@@ -444,6 +458,7 @@ mod tests {
             yaw_rad: 0.25,
             radius_m: 2.0,
             alive: true,
+            occupied: true,
         }
     }
 
@@ -456,6 +471,7 @@ mod tests {
             yaw_rad: -0.5,
             radius_m: 2.2,
             alive: true,
+            occupied: true,
         }
     }
 
@@ -473,9 +489,15 @@ mod tests {
             look_dir: [0.0, 0.0, -1.0],
             flags: 0,
         };
-        let fb =
-            intel
-                .process_spot_request(42, TEAM_FRIENDLY, &miss_req, &candidates, &[], |_, _| false);
+        let fb = intel.process_spot_request(
+            42,
+            TEAM_FRIENDLY,
+            None,
+            &miss_req,
+            &candidates,
+            &[],
+            |_, _| false,
+        );
         assert!(!fb.hit);
         assert!((fb.cooldown_s - SPOT_MISS_COOLDOWN_S).abs() < 1e-4);
         assert_eq!(fb.target_id, None);
@@ -495,8 +517,15 @@ mod tests {
             ],
             flags: 1,
         };
-        let spam_fb =
-            intel.process_spot_request(42, TEAM_FRIENDLY, &hit_req, &candidates, &[], |_, _| false);
+        let spam_fb = intel.process_spot_request(
+            42,
+            TEAM_FRIENDLY,
+            None,
+            &hit_req,
+            &candidates,
+            &[],
+            |_, _| false,
+        );
         assert!(!spam_fb.hit);
         assert!(
             (spam_fb.cooldown_s - 0.2).abs() < 0.02,
@@ -513,8 +542,15 @@ mod tests {
         assert_eq!(intel.player_cooldown_s(42), 0.0);
 
         // Valid hit MUST arm the full 5.0 s cooldown.
-        let ok_fb =
-            intel.process_spot_request(42, TEAM_FRIENDLY, &hit_req, &candidates, &[], |_, _| false);
+        let ok_fb = intel.process_spot_request(
+            42,
+            TEAM_FRIENDLY,
+            None,
+            &hit_req,
+            &candidates,
+            &[],
+            |_, _| false,
+        );
         assert!(ok_fb.hit);
         assert!((ok_fb.cooldown_s - SPOT_COOLDOWN_S).abs() < 1e-4);
         assert_eq!(ok_fb.target_id, Some(200));
@@ -524,8 +560,15 @@ mod tests {
         for _ in 0..40 {
             intel.tick(0.05);
         }
-        let post_hit_spam =
-            intel.process_spot_request(42, TEAM_FRIENDLY, &hit_req, &candidates, &[], |_, _| false);
+        let post_hit_spam = intel.process_spot_request(
+            42,
+            TEAM_FRIENDLY,
+            None,
+            &hit_req,
+            &candidates,
+            &[],
+            |_, _| false,
+        );
         assert!(!post_hit_spam.hit);
         assert!(
             (post_hit_spam.cooldown_s - 3.0).abs() < 0.02,
@@ -538,6 +581,7 @@ mod tests {
         let wide_fb = intel.process_spot_request(
             55,
             TEAM_FRIENDLY,
+            None,
             &miss_req,
             &[angled_enemy],
             &[],
@@ -554,8 +598,15 @@ mod tests {
             look_dir: [0.0, 0.0, 0.0],
             flags: 0,
         };
-        let bad_fb =
-            intel.process_spot_request(99, TEAM_FRIENDLY, &bad_req, &candidates, &[], |_, _| false);
+        let bad_fb = intel.process_spot_request(
+            99,
+            TEAM_FRIENDLY,
+            None,
+            &bad_req,
+            &candidates,
+            &[],
+            |_, _| false,
+        );
         assert!(!bad_fb.hit);
         assert!((bad_fb.cooldown_s - SPOT_MISS_COOLDOWN_S).abs() < 1e-4);
         assert!(encode_server(&ServerMessage::SpotFeedback(bad_fb)).is_ok());
@@ -571,7 +622,8 @@ mod tests {
             look_dir: [0.0, 0.0, -1.0],
             flags: 1,
         };
-        let fb = intel.process_spot_request(7, TEAM_FRIENDLY, &req, &[enemy], &[], |_, _| false);
+        let fb =
+            intel.process_spot_request(7, TEAM_FRIENDLY, None, &req, &[enemy], &[], |_, _| false);
         assert!(fb.hit);
         assert_eq!(fb.target_id, Some(301));
         assert_eq!(fb.target_pos, Some(enemy.pos.to_array()));
@@ -593,7 +645,7 @@ mod tests {
         // Enemy moves & turns — snapshot must reflect LIVE coordinates & yaw.
         enemy.pos = DVec3::new(35.0, 2.0, -260.0);
         enemy.yaw_rad = 1.15;
-        let snap = intel.build_tactical_snapshot(TEAM_FRIENDLY, &[enemy]);
+        let snap = intel.build_tactical_snapshot(TEAM_FRIENDLY, None, &[enemy]);
         assert_eq!(snap.server_tick, 80);
         assert_eq!(snap.blips.len(), 1);
         assert_eq!(snap.blips[0].id, 301);
@@ -612,8 +664,15 @@ mod tests {
             ],
             flags: 0,
         };
-        let refresh_fb =
-            intel.process_spot_request(8, TEAM_FRIENDLY, &refresh_req, &[enemy], &[], |_, _| false);
+        let refresh_fb = intel.process_spot_request(
+            8,
+            TEAM_FRIENDLY,
+            None,
+            &refresh_req,
+            &[enemy],
+            &[],
+            |_, _| false,
+        );
         assert!(refresh_fb.hit);
         assert_eq!(intel.active_spots().len(), 1);
         assert!((intel.active_spots()[0].remaining_s - SPOT_DURATION_S).abs() < 1e-4);
@@ -622,13 +681,13 @@ mod tests {
         for _ in 0..199 {
             intel.tick(0.05);
         }
-        let almost_done = intel.build_tactical_snapshot(TEAM_FRIENDLY, &[enemy]);
+        let almost_done = intel.build_tactical_snapshot(TEAM_FRIENDLY, None, &[enemy]);
         assert_eq!(almost_done.blips.len(), 1);
         assert!(almost_done.blips[0].remaining_s > 0.0);
 
         // One more tick hits 10.0 s exactly: must disappear completely (no ghost!).
         intel.tick(0.05);
-        let expired = intel.build_tactical_snapshot(TEAM_FRIENDLY, &[enemy]);
+        let expired = intel.build_tactical_snapshot(TEAM_FRIENDLY, None, &[enemy]);
         assert!(expired.blips.is_empty());
         assert!(intel.active_spots().is_empty());
     }
@@ -651,6 +710,7 @@ mod tests {
         let fb_smoke = intel.process_spot_request(
             11,
             TEAM_FRIENDLY,
+            None,
             &req,
             &[enemy],
             &blocking_smoke,
@@ -672,6 +732,7 @@ mod tests {
         let fb_wall = intel.process_spot_request(
             11,
             TEAM_FRIENDLY,
+            None,
             &req,
             &[enemy],
             &smoke_behind_enemy,
@@ -689,6 +750,7 @@ mod tests {
         let fb_clear = intel.process_spot_request(
             11,
             TEAM_FRIENDLY,
+            None,
             &req,
             &[enemy],
             &smoke_behind_enemy,
@@ -703,6 +765,7 @@ mod tests {
         let fb_far = intel.process_spot_request(
             12,
             TEAM_FRIENDLY,
+            None,
             &req,
             &[visible_far, hidden_near],
             &[],
@@ -724,6 +787,7 @@ mod tests {
             yaw_rad: 0.7,
             radius_m: 2.0,
             alive: true,
+            occupied: true,
         };
         let dead_ally = SpotCandidate {
             alive: false,
@@ -737,6 +801,7 @@ mod tests {
             yaw_rad: 0.0,
             radius_m: 0.5,
             alive: true,
+            occupied: true,
         };
         let spotted_enemy = enemy_tank(10, DVec3::new(0.0, 1.6, -220.0));
         let unspotted_enemy = enemy_tank(11, DVec3::new(80.0, 1.6, -300.0));
@@ -751,6 +816,7 @@ mod tests {
         let fb12 = intel.process_spot_request(
             1,
             TEAM_FRIENDLY,
+            None,
             &req,
             &[dead_spotted_enemy],
             &[],
@@ -762,6 +828,7 @@ mod tests {
         let fb10 = intel.process_spot_request(
             2,
             TEAM_FRIENDLY,
+            None,
             &req,
             &[spotted_enemy, unspotted_enemy],
             &[],
@@ -783,7 +850,7 @@ mod tests {
             unspotted_enemy,
             dead_spotted_enemy,
         ];
-        let snap = intel.build_tactical_snapshot(TEAM_FRIENDLY, &live_units);
+        let snap = intel.build_tactical_snapshot(TEAM_FRIENDLY, None, &live_units);
 
         let blip_ids: Vec<u32> = snap.blips.iter().map(|b| b.id).collect();
         assert_eq!(blip_ids, vec![1, 2, 10]);
@@ -802,10 +869,119 @@ mod tests {
         for i in 0..(MAX_LASER_SPOTS as u32 + 6) {
             intel.record_laser_spot(500 + i, TEAM_FRIENDLY, DVec3::new(f64::from(i), 0.0, -50.0));
         }
-        let capped = intel.build_tactical_snapshot(TEAM_FRIENDLY, &many_allies);
+        let capped = intel.build_tactical_snapshot(TEAM_FRIENDLY, None, &many_allies);
         assert_eq!(capped.blips.len(), MAX_MAP_BLIPS);
         assert_eq!(capped.laser_spots.len(), MAX_LASER_SPOTS);
         assert!(encode_server(&ServerMessage::TacticalMapSnapshot(capped)).is_ok());
+    }
+
+    #[test]
+    fn unoccupied_non_own_vehicle_hidden_until_spotted_and_appears_as_enemy_blip() {
+        let mut intel = TacticalIntelState::default();
+        let own_vehicle = SpotCandidate {
+            id: 50,
+            team_id: TEAM_FRIENDLY,
+            unit_kind: UNIT_KIND_SPG,
+            pos: DVec3::new(0.0, 1.6, 10.0),
+            yaw_rad: 0.0,
+            radius_m: 2.2,
+            alive: true,
+            occupied: true,
+        };
+        let crewed_ally = SpotCandidate {
+            id: 51,
+            team_id: TEAM_FRIENDLY,
+            unit_kind: UNIT_KIND_MBT,
+            pos: DVec3::new(20.0, 1.6, -60.0),
+            yaw_rad: 0.0,
+            radius_m: 2.2,
+            alive: true,
+            occupied: true,
+        };
+        let unoccupied_sandbox = SpotCandidate {
+            id: 52,
+            team_id: TEAM_FRIENDLY,
+            unit_kind: UNIT_KIND_MBT,
+            pos: DVec3::new(0.0, 1.6, -120.0),
+            yaw_rad: 0.4,
+            radius_m: 2.2,
+            alive: true,
+            occupied: false,
+        };
+        let live_units = [own_vehicle, crewed_ally, unoccupied_sandbox];
+
+        // Before spotting: own vehicle and crewed ally are visible; unoccupied non-own vehicle is hidden.
+        let before =
+            intel.build_tactical_snapshot(TEAM_FRIENDLY, Some(own_vehicle.id), &live_units);
+        let before_ids: Vec<u32> = before.blips.iter().map(|b| b.id).collect();
+        assert_eq!(before_ids, vec![50, 51]);
+        assert!(
+            before
+                .blips
+                .iter()
+                .all(|b| b.team == TEAM_FRIENDLY && b.remaining_s == 0.0)
+        );
+
+        // Own vehicle and crewed ally cannot be spotted as targets.
+        let own_req = SpotTargetRequestMsg {
+            eye_pos: [0.0, 1.6, 20.0],
+            look_dir: [0.0, 0.0, -1.0],
+            flags: 0,
+        };
+        let own_fb = intel.process_spot_request(
+            1,
+            TEAM_FRIENDLY,
+            Some(own_vehicle.id),
+            &own_req,
+            &[own_vehicle],
+            &[],
+            |_, _| false,
+        );
+        assert!(!own_fb.hit);
+
+        let ally_dir = (crewed_ally.pos - DVec3::new(0.0, 1.6, 0.0)).normalize();
+        let ally_req = SpotTargetRequestMsg {
+            eye_pos: [0.0, 1.6, 0.0],
+            look_dir: [ally_dir.x as f32, ally_dir.y as f32, ally_dir.z as f32],
+            flags: 0,
+        };
+        let ally_fb = intel.process_spot_request(
+            2,
+            TEAM_FRIENDLY,
+            Some(own_vehicle.id),
+            &ally_req,
+            &[crewed_ally],
+            &[],
+            |_, _| false,
+        );
+        assert!(!ally_fb.hit);
+
+        // Unoccupied non-own vehicle CAN be spotted and renders as TEAM_ENEMY with countdown timer.
+        let spot_req = SpotTargetRequestMsg {
+            eye_pos: [0.0, 1.6, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            flags: 0,
+        };
+        let spot_fb = intel.process_spot_request(
+            3,
+            TEAM_FRIENDLY,
+            Some(own_vehicle.id),
+            &spot_req,
+            &live_units,
+            &[],
+            |_, _| false,
+        );
+        assert!(spot_fb.hit);
+        assert_eq!(spot_fb.target_id, Some(52));
+
+        let after = intel.build_tactical_snapshot(TEAM_FRIENDLY, Some(own_vehicle.id), &live_units);
+        let spotted_blip = after
+            .blips
+            .iter()
+            .find(|b| b.id == 52)
+            .expect("spotted unoccupied vehicle must appear in snapshot");
+        assert_eq!(spotted_blip.team, TEAM_ENEMY);
+        assert!(spotted_blip.remaining_s > 0.0);
     }
 
     #[test]

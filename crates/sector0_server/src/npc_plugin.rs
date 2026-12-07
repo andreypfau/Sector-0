@@ -18,7 +18,7 @@ use sector0_protocol::messages::{NpcPosture, RagdollNpcBatchMsg, RagdollNpcEntry
 use sector0_vehicle_physics::VoxelSolidQuery;
 
 use crate::add_dimension_scoped_plugin;
-use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid};
+use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid, is_pos_chunk_loaded};
 use crate::intel_plugin::TEAM_ENEMY;
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::vehicle_plugin::{
@@ -1007,6 +1007,11 @@ fn integrate_npc_ground_motion(
     dt: f32,
     friction_per_s: f32,
 ) -> Option<f64> {
+    if let Some(q) = query
+        && !is_pos_chunk_loaded(q.view, npc.pos)
+    {
+        return None;
+    }
     npc.vel = clamp_vec3_len(npc.vel, MAX_NPC_SPEED_MPS);
     let ground_before =
         query.and_then(|q| q.surface_height_below(npc.pos.x, npc.pos.y + 0.75, npc.pos.z, 6.0));
@@ -1109,23 +1114,48 @@ pub fn step_ragdoll_npcs(
             tick_broken: Some(&tick_broken.0),
         });
 
-    let footprints: Vec<VehicleFootprint> = vehicles
+    let npc_positions: Vec<glam::DVec3> = npcs
         .iter()
-        .filter_map(|v| {
-            let spec = catalog.get(&v.spec_id)?;
-            Some(VehicleFootprint::from_vehicle(
-                v,
-                spec,
-                catalog.geo(&v.spec_id),
-            ))
-        })
+        .filter(|(_, npc)| !npc.is_obliterated())
+        .map(|(_, npc)| npc.pos)
         .collect();
+    let footprints: Vec<VehicleFootprint> = if npc_positions.is_empty() {
+        Vec::new()
+    } else {
+        vehicles
+            .iter()
+            .filter_map(|v| {
+                let near_any_npc = npc_positions.iter().any(|p| {
+                    let dx = v.chassis.pos.x - p.x;
+                    let dz = v.chassis.pos.z - p.z;
+                    dx * dx + dz * dz <= 14.0 * 14.0
+                });
+                if !near_any_npc {
+                    return None;
+                }
+                let spec = catalog.get(&v.spec_id)?;
+                Some(VehicleFootprint::from_vehicle(
+                    v,
+                    spec,
+                    catalog.geo(&v.spec_id),
+                ))
+            })
+            .collect()
+    };
 
     let sessions: Vec<PlayerSession> = players.iter().map(|o| o.0).collect();
     let mut despawned_ids: Vec<u32> = Vec::new();
     let mut active_entries: Vec<RagdollNpcEntry> = Vec::new();
 
     for (entity, mut npc) in &mut npcs {
+        // Freeze NPCs over unloaded chunks so they never fall into the void when players fly away.
+        if !view
+            .as_ref()
+            .is_some_and(|v| is_pos_chunk_loaded(v, npc.pos))
+        {
+            active_entries.push(npc.to_entry());
+            continue;
+        }
         match npc.posture {
             NpcPosture::Standing | NpcPosture::Leaning => {
                 integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, 6.5);

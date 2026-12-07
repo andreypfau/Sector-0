@@ -42,9 +42,9 @@ use mcrs_minecraft_engine_registries::{
 };
 use mcrs_minecraft_engine_server::Placement;
 use mcrs_minecraft_engine_shared::{
-    DefaultOpLevel, GameProfile, InboundPlayerDespawn, InboundPlayerPacket, InboundPlayerSpawn,
-    OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket, PacketPayload,
-    PersistedSnapshot, PlayerOpLevel,
+    DefaultGameMode, DefaultOpLevel, GameProfile, InboundPlayerDespawn, InboundPlayerPacket,
+    InboundPlayerSpawn, OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket,
+    PacketPayload, PersistedSnapshot, PlayerOpLevel,
 };
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
@@ -64,7 +64,7 @@ use mcrs_minecraft_engine_world::world::sub_app::{
     DimDespawnQueue, DimSpawnQueue, DimSpawnRequest,
 };
 use mcrs_minecraft_engine_world::world_placement::WorldPlacement;
-use mcrs_minecraft_game_mode::PlayerGameMode;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_game_registries::registry_load::test_registries;
 use mcrs_minecraft_heightmap::{
     MotionHeightmap, NoLeavesHeightmap, SolidHeightmap, SurfaceHeightmap,
@@ -272,6 +272,7 @@ impl TestServer {
             },
         ]));
         app.insert_resource(DefaultOpLevel(PlayerOpLevel(0)));
+        app.insert_resource(DefaultGameMode(GameMode::Survival));
 
         app.finish();
         app.world_mut()

@@ -11,8 +11,12 @@ const GOLDEN_ITERS: usize = 16;
 const ROOT_MAX_ITERS: usize = 20;
 const ROOT_TOL_M: f32 = 0.05;
 const OBSTACLE_SAMPLE_STRIDE_TICKS: usize = 5;
+const TERMINAL_FINE_SAMPLE_WINDOW_S: f64 = 1.5;
+const TERMINAL_FINE_SAMPLE_HORIZ_M: f64 = 45.0;
 const MUZZLE_CLEARANCE_M: f64 = 3.0;
 const TARGET_SURFACE_CLEARANCE_M: f64 = 3.0;
+const CRATER_RIM_CLEARANCE_HORIZ_M: f64 = 16.0;
+const CRATER_RIM_CLEARANCE_HEIGHT_M: f64 = 6.5;
 const DR_DTHETA_STEP_RAD: f32 = 0.002;
 const JACK_DISABLED_DISP_MULT: f32 = 1.8;
 const MRSI_SETTLE_MARGIN_S: f32 = 0.35;
@@ -289,6 +293,19 @@ pub fn solve_indirect_ballistics<F>(
 where
     F: FnMut(DVec3, DVec3) -> Option<DVec3>,
 {
+    solve_indirect_inner(spec, shell, input, true, &mut obstacle_check)
+}
+
+fn solve_indirect_inner<F>(
+    spec: &VehicleSpec,
+    shell: &ShellDef,
+    input: &IndirectSolveInput,
+    allow_high_fallback: bool,
+    obstacle_check: &mut F,
+) -> IndirectSolveResult
+where
+    F: FnMut(DVec3, DVec3) -> Option<DVec3>,
+{
     if !input.origin.is_finite()
         || !input.target.is_finite()
         || !input.hull_yaw_rad.is_finite()
@@ -347,9 +364,81 @@ where
     let target_y = input.target.y as f32;
     let max_time = effective_max_time_s(shell);
 
+    let low_fallback = match solve_candidates_for_arc(
+        spec,
+        shell,
+        input,
+        &candidates,
+        input.arc,
+        world_yaw,
+        hull_yaw,
+        min_pitch,
+        max_pitch,
+        target_range,
+        start_y,
+        target_y,
+        max_time,
+        obstacle_check,
+    ) {
+        Ok(sol) => return sol,
+        Err(fallback) => fallback,
+    };
+
+    if allow_high_fallback
+        && input.arc == IndirectArc::Low
+        && spec
+            .indirect_fire
+            .as_ref()
+            .is_none_or(|i| i.allow_high_angle)
+        && low_fallback
+            .as_ref()
+            .is_some_and(|f| f.reject_reason == IndirectRejectReason::ObstacleBlocked)
+        && let Ok(high_sol) = solve_candidates_for_arc(
+            spec,
+            shell,
+            input,
+            &candidates,
+            IndirectArc::High,
+            world_yaw,
+            hull_yaw,
+            min_pitch,
+            max_pitch,
+            target_range,
+            start_y,
+            target_y,
+            max_time,
+            obstacle_check,
+        )
+    {
+        return high_sol;
+    }
+
+    low_fallback.unwrap_or_else(|| rejected(IndirectRejectReason::OutOfRange, world_yaw, hull_yaw))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_candidates_for_arc<F>(
+    spec: &VehicleSpec,
+    shell: &ShellDef,
+    input: &IndirectSolveInput,
+    candidates: &[(u8, f32)],
+    arc: IndirectArc,
+    world_yaw: f32,
+    hull_yaw: f32,
+    min_pitch: f32,
+    max_pitch: f32,
+    target_range: f32,
+    start_y: f32,
+    target_y: f32,
+    max_time: f32,
+    obstacle_check: &mut F,
+) -> Result<IndirectSolveResult, Option<IndirectSolveResult>>
+where
+    F: FnMut(DVec3, DVec3) -> Option<DVec3>,
+{
     let mut best_fallback: Option<IndirectSolveResult> = None;
 
-    for (charge_idx, v0) in candidates {
+    for &(charge_idx, v0) in candidates {
         let solved = solve_pitch_for_charge(
             v0,
             shell.drag_coeff,
@@ -359,7 +448,7 @@ where
             start_y,
             target_y,
             target_range,
-            input.arc,
+            arc,
             max_time,
         );
 
@@ -427,7 +516,7 @@ where
             v0,
             shell,
             sample.flight_time_s,
-            &mut obstacle_check,
+            obstacle_check,
         );
         if let Some(hit) = obstacle_hit {
             update_fallback(
@@ -449,7 +538,7 @@ where
             continue;
         }
 
-        return IndirectSolveResult {
+        return Ok(IndirectSolveResult {
             feasible: true,
             reject_reason: IndirectRejectReason::None,
             resolved_charge: charge_idx,
@@ -461,10 +550,10 @@ where
             disp_long_m,
             disp_lat_m,
             obstacle_hit: None,
-        };
+        });
     }
 
-    best_fallback.unwrap_or_else(|| rejected(IndirectRejectReason::OutOfRange, world_yaw, hull_yaw))
+    Err(best_fallback)
 }
 
 /// Schedules up to `max_rounds.min(mrsi_max_rounds)` distinct `(charge_idx, arc)` shots whose
@@ -499,7 +588,7 @@ where
             let mut cand_input = input.clone();
             cand_input.arc = arc;
             cand_input.charge_index = Some(charge_idx as u8);
-            let sol = solve_indirect_ballistics(spec, shell, &cand_input, &mut obstacle_check);
+            let sol = solve_indirect_inner(spec, shell, &cand_input, false, &mut obstacle_check);
             if sol.feasible
                 && sol.reject_reason == IndirectRejectReason::None
                 && sol.obstacle_hit.is_none()
@@ -714,6 +803,9 @@ fn trace_trajectory_obstacles<F>(
 where
     F: FnMut(DVec3, DVec3) -> Option<DVec3>,
 {
+    if !flight_time_s.is_finite() || flight_time_s <= 0.0 {
+        return None;
+    }
     let dir = aim_dir_from_yaw_pitch(world_yaw_rad, pitch_rad);
     let mut proj = ProjectileState::new(origin, dir * f64::from(v0), shell.drag_coeff);
     if let Some(motor) = shell.rocket_motor.as_ref() {
@@ -727,7 +819,11 @@ where
 
     for step in 1..=total_steps {
         let (_, cur) = step_guided_projectile(&mut proj, CANONICAL_DT_S, None);
-        if step % OBSTACLE_SAMPLE_STRIDE_TICKS == 0 || step == total_steps {
+        let remaining_s = f64::from(flight_time_s) - f64::from(proj.age_s);
+        let horiz_to_target = (cur.x - target.x).hypot(cur.z - target.z);
+        let fine_terminal = remaining_s <= TERMINAL_FINE_SAMPLE_WINDOW_S
+            || horiz_to_target <= TERMINAL_FINE_SAMPLE_HORIZ_M;
+        if fine_terminal || step % OBSTACLE_SAMPLE_STRIDE_TICKS == 0 || step == total_steps {
             let seg_end = cur;
             let dist_end = (seg_end - origin).length();
             if dist_end > MUZZLE_CLEARANCE_M {
@@ -746,9 +842,15 @@ where
                 };
                 if let Some(hit) = obstacle_check(clipped_start, seg_end)
                     && hit.is_finite()
-                    && (hit - target).length() > TARGET_SURFACE_CLEARANCE_M
                 {
-                    return Some(hit);
+                    let near_target_surface = (hit - target).length() <= TARGET_SURFACE_CLEARANCE_M;
+                    let hit_horiz_to_target = (hit.x - target.x).hypot(hit.z - target.z);
+                    let near_crater_rim = proj.vel.y < 0.0
+                        && hit_horiz_to_target <= CRATER_RIM_CLEARANCE_HORIZ_M
+                        && hit.y <= target.y + CRATER_RIM_CLEARANCE_HEIGHT_M;
+                    if !near_target_surface && !near_crater_rim {
+                        return Some(hit);
+                    }
                 }
             }
             seg_start = seg_end;
@@ -879,4 +981,120 @@ fn wrap_angle_pi(angle: f32) -> f32 {
         a += TAU;
     }
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use sector0_data::vehicle::parse_vehicle_spec;
+
+    use super::*;
+
+    const MSTA_S_JSON: &str =
+        include_str!("../../../assets/vehicles/msta_s_2s19m2/msta_s_2s19m2.sector0.json");
+
+    fn wall_intersection_z(a: DVec3, b: DVec3, wall_z: f64, wall_top_y: f64) -> Option<DVec3> {
+        if (a.z >= wall_z && b.z <= wall_z) || (b.z >= wall_z && a.z <= wall_z) {
+            let dz = b.z - a.z;
+            if dz.abs() <= 1e-9 {
+                return None;
+            }
+            let t = ((wall_z - a.z) / dz).clamp(0.0, 1.0);
+            let hit = a.lerp(b, t);
+            if hit.y <= wall_top_y {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn descending_shot_into_crater_clears_shallow_rim() {
+        let msta = parse_vehicle_spec(MSTA_S_JSON).expect("msta_s spec");
+        let shell = msta.find_shell("3of45_152_he").expect("3of45_152_he");
+        let origin = DVec3::new(0.0, 64.0, 0.0);
+        // 4m-deep crater floor at y=60, shallow rim 8m short of target at y=64 (target.y + 4.0).
+        let target = DVec3::new(0.0, 60.0, -700.0);
+        let input = IndirectSolveInput {
+            origin,
+            target,
+            hull_yaw_rad: 0.0,
+            arc: IndirectArc::Low,
+            charge_index: None,
+            is_deployed: true,
+            jack_disabled: false,
+            fcc_disabled: false,
+            aim_bloom: 1.0,
+        };
+
+        let mut saw_rim_contact = false;
+        let res = solve_indirect_ballistics(&msta, shell, &input, |a, b| {
+            let hit = wall_intersection_z(a, b, target.z + 8.0, target.y + 4.0);
+            if hit.is_some() {
+                saw_rim_contact = true;
+            }
+            hit
+        });
+
+        assert!(
+            saw_rim_contact,
+            "low trajectory should graze the 4m crater rim"
+        );
+        assert!(res.feasible, "crater rim should not block shot: {res:?}");
+        assert_eq!(res.reject_reason, IndirectRejectReason::None);
+        assert_eq!(res.obstacle_hit, None);
+    }
+
+    #[test]
+    fn tall_midflight_wall_blocks_low_only_and_auto_switches_to_high_arc() {
+        let msta = parse_vehicle_spec(MSTA_S_JSON).expect("msta_s spec");
+        let shell = msta.find_shell("3of45_152_he").expect("3of45_152_he");
+        let origin = DVec3::new(0.0, 64.0, 0.0);
+        // At 1200m only CHG 3 reaches: its Low arc clips a 20m wall 50m short of target,
+        // while High arc clears it cleanly.
+        let target = DVec3::new(0.0, 64.0, -1200.0);
+        let wall_z = target.z + 50.0;
+        let wall_top_y = target.y + 20.0;
+        let input = IndirectSolveInput {
+            origin,
+            target,
+            hull_yaw_rad: 0.0,
+            arc: IndirectArc::Low,
+            charge_index: None,
+            is_deployed: true,
+            jack_disabled: false,
+            fcc_disabled: false,
+            aim_bloom: 1.0,
+        };
+
+        // Vehicle without high-angle capability reports ObstacleBlocked with the wall hit.
+        let mut low_only = msta.clone();
+        if let Some(ind) = low_only.indirect_fire.as_mut() {
+            ind.allow_high_angle = false;
+        }
+        let blocked = solve_indirect_ballistics(&low_only, shell, &input, |a, b| {
+            wall_intersection_z(a, b, wall_z, wall_top_y)
+        });
+        assert!(!blocked.feasible);
+        assert_eq!(blocked.reject_reason, IndirectRejectReason::ObstacleBlocked);
+        assert!(
+            blocked.obstacle_hit.is_some(),
+            "20m wall 50m short of target must still report obstacle_hit"
+        );
+
+        // High-angle-capable Msta-S automatically falls back from Low to clear High arc.
+        let auto_high = solve_indirect_ballistics(&msta, shell, &input, |a, b| {
+            wall_intersection_z(a, b, wall_z, wall_top_y)
+        });
+        assert!(
+            auto_high.feasible,
+            "Msta-S should auto-switch to clear High arc over 20m wall: {auto_high:?}"
+        );
+        assert_eq!(auto_high.reject_reason, IndirectRejectReason::None);
+        assert_eq!(auto_high.obstacle_hit, None);
+        assert!(
+            auto_high.target_pitch_rad > 45.0_f32.to_radians(),
+            "auto-fallback solution should use steep High arc, got {:.1} deg",
+            auto_high.target_pitch_rad.to_degrees()
+        );
+    }
 }

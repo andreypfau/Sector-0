@@ -15,7 +15,6 @@ import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
-import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
@@ -283,18 +282,17 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			RADIO_CLIENT_STATE.clear();
 			EquipmentWorldRenderer.clearEphemeralState();
 		});
-		WORLD_STATE.addClearListener(ArtilleryStrategicCamera.shared()::deactivate);
+		WORLD_STATE.addClearListener(() -> {
+			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
+			stratCam.deactivate();
+			stratCam.clearSavedPlan();
+		});
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
 		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
 		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageRadio);
-		WORLD_STATE.addApplyListener(msg -> {
-			if (msg instanceof MapTileChunk) {
-				SATELLITE_TILE_CACHE.ingestFrom(WORLD_STATE);
-			}
-		});
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
 				int entityId = client.player.getId();

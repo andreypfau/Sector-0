@@ -25,10 +25,15 @@ pub const ORDER_CANCEL: u8 = 1;
 pub const ORDER_RELOAD_POD: u8 = 2;
 
 pub const MRSI_COOLDOWN_S: f32 = 9.0;
-pub const MAX_AIM_BLOOM: f32 = 3.5;
+pub const MAX_AIM_BLOOM: f32 = 4.5;
+pub const HIMARS_PIN_INITIAL_BLOOM: f32 = 2.8;
 
 const GOLDEN_ANGLE_RAD: f64 = 2.399_963_229_728_653;
 const GPS_CEP_MAX_RADIUS_M: f64 = 1.6;
+const GPS_CEP_BLOOM_SLOPE_M: f64 = 9.0;
+const HIMARS_PIN_MATCH_DIST_SQ_M: f64 = 0.6 * 0.6;
+const ELLIPSE_SAFETY_SCALE: f32 = 0.88;
+const JACK_DISABLED_DISP_MULT: f32 = 1.8;
 
 /// Latest solved `0x07 IndirectAimRequest` cached on a vehicle for `0x08 Execute`.
 #[derive(Debug, Clone)]
@@ -58,12 +63,16 @@ impl CachedIndirectPlan {
 #[derive(Debug, Clone)]
 pub struct QueuedIndirectShot {
     pub target_hull_yaw_rad: f32,
+    pub target_world_yaw_rad: f32,
     pub target_pitch_rad: f32,
+    pub arc: IndirectArc,
     pub charge_index: u8,
     pub delay_from_start_s: f32,
     pub target_world: DVec3,
     pub expected_flight_time_s: f32,
     pub guided: bool,
+    pub disp_scale_override: Option<(f32, f32)>,
+    pub pin_bloom: f32,
 }
 
 /// Active server-side indirect-fire execution state (single shot, MRSI burst, or MLRS salvo).
@@ -77,6 +86,7 @@ pub struct ActiveIndirectOrder {
     pub is_mrsi: bool,
     pub is_salvo: bool,
     pub first_shot_fired: bool,
+    pub locked_aim_bloom: f32,
     pub shooter_player: Option<PlayerSession>,
 }
 
@@ -257,12 +267,70 @@ pub fn compute_rocket_tube_muzzle_u(grid: &RocketPodGridDef, seq: usize) -> [f32
     rocket_tube_muzzle_u_by_index(grid, rocket_tube_index_for_seq(grid, seq))
 }
 
+/// Returns `true` when an indirect solution can execute: unobstructed (`feasible`)
+/// or carrying only an advisory mid-flight terrain obstruction with a valid ballistic arc.
+pub fn solution_allows_execution(sol: &IndirectSolveResult) -> bool {
+    sol.feasible
+        || (sol.reject_reason == IndirectRejectReason::ObstacleBlocked
+            && sol.flight_time_s.is_finite()
+            && sol.flight_time_s > 0.0)
+}
+
+/// Reconciles per-pin HIMARS convergence locks against incoming multi-target pins (`[target_a, ...extra_targets]`).
+/// Matching pins within `0.6 m` keep their converged bloom; new pins start at [`HIMARS_PIN_INITIAL_BLOOM`];
+/// removed pins are dropped.
+pub fn reconcile_himars_pin_locks(
+    existing: &[([f64; 3], f32)],
+    req: &IndirectAimRequestMsg,
+    max_targets: usize,
+) -> Vec<([f64; 3], f32)> {
+    let cap = max_targets.max(1);
+    let mut incoming: Vec<[f64; 3]> = Vec::with_capacity(cap);
+    if req.target_a.iter().all(|v| v.is_finite()) {
+        incoming.push(req.target_a);
+    }
+    for &extra in &req.extra_targets {
+        if incoming.len() >= cap {
+            break;
+        }
+        if extra.iter().all(|v| v.is_finite()) {
+            incoming.push(extra);
+        }
+    }
+
+    let mut used = vec![false; existing.len()];
+    let mut out = Vec::with_capacity(incoming.len());
+    for target in incoming {
+        let pt = DVec3::from_array(target);
+        let mut matched_bloom = None;
+        for (idx, &(prev_arr, prev_bloom)) in existing.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            let prev = DVec3::from_array(prev_arr);
+            if prev.is_finite() && pt.distance_squared(prev) <= HIMARS_PIN_MATCH_DIST_SQ_M {
+                used[idx] = true;
+                let safe = if prev_bloom.is_finite() {
+                    prev_bloom.clamp(1.0, MAX_AIM_BLOOM)
+                } else {
+                    HIMARS_PIN_INITIAL_BLOOM
+                };
+                matched_bloom = Some(safe);
+                break;
+            }
+        }
+        out.push((target, matched_bloom.unwrap_or(HIMARS_PIN_INITIAL_BLOOM)));
+    }
+    out
+}
+
 /// Constructs [`ActiveGuidance`] for guided artillery / GMLRS projectiles with deterministic CEP bias.
 pub fn build_active_guidance(
     shell: &ShellDef,
     target_pos: DVec3,
     expected_flight_time_s: f32,
     seed: u64,
+    pin_bloom: f32,
 ) -> Option<ActiveGuidance> {
     let g = shell.guidance.as_ref()?;
     if g.mode == GuidanceMode::None || !target_pos.is_finite() {
@@ -273,7 +341,13 @@ pub fn build_active_guidance(
         let h2 = splitmix64(h1 ^ 0x94D0_49BB_1331_11EB);
         let u_r = ((h1 >> 40) as f64) / ((1_u64 << 24) as f64);
         let u_a = ((h2 >> 40) as f64) / ((1_u64 << 24) as f64);
-        let r = GPS_CEP_MAX_RADIUS_M * u_r.sqrt();
+        let safe_bloom = if pin_bloom.is_finite() {
+            pin_bloom.clamp(1.0, MAX_AIM_BLOOM)
+        } else {
+            1.0
+        };
+        let cep_max_m = GPS_CEP_MAX_RADIUS_M + f64::from(safe_bloom - 1.0) * GPS_CEP_BLOOM_SLOPE_M;
+        let r = cep_max_m * u_r.sqrt();
         let a = u_a * std::f64::consts::TAU;
         DVec3::new(r * a.cos(), 0.0, r * a.sin())
     } else {
@@ -318,7 +392,7 @@ pub fn apply_indirect_dispersion(
         return dir;
     }
     let safe_mult = if mult.is_finite() && mult > 0.0 {
-        mult.clamp(0.1, 6.0)
+        mult.clamp(0.1, 10.0)
     } else {
         1.0
     };
@@ -337,11 +411,17 @@ pub fn apply_indirect_dispersion(
     }
     let h1 = splitmix64(seed ^ 0x9E37_79B9_7F4A_7C15);
     let h2 = splitmix64(h1 ^ 0xBF58_476D_1CE4_E5B9);
-    // Triangular zero-mean distribution in [-1, 1] from 2 uniform draws per axis (bounded 1-sigma).
-    let u1 = (((h1 & 0xFFFF) as f32) / 65535.0) - ((((h1 >> 16) & 0xFFFF) as f32) / 65535.0);
-    let u2 = (((h2 & 0xFFFF) as f32) / 65535.0) - ((((h2 >> 16) & 0xFFFF) as f32) / 65535.0);
-    let d_az = (u1 * sigma_az).clamp(-0.15, 0.15);
-    let d_el = (u2 * sigma_el).clamp(-0.15, 0.15);
+    // Triangular zero-mean distribution projected onto the unit disk with 0.88 safety scale
+    // so nonlinear R(theta + d_el) stays strictly inside the displayed dispersion ellipse.
+    let mut u1 = (((h1 & 0xFFFF) as f32) / 65535.0) - ((((h1 >> 16) & 0xFFFF) as f32) / 65535.0);
+    let mut u2 = (((h2 & 0xFFFF) as f32) / 65535.0) - ((((h2 >> 16) & 0xFFFF) as f32) / 65535.0);
+    let r = (u1 * u1 + u2 * u2).sqrt();
+    if r > 1.0 {
+        u1 /= r;
+        u2 /= r;
+    }
+    let d_az = (u1 * sigma_az * ELLIPSE_SAFETY_SCALE).clamp(-0.15, 0.15);
+    let d_el = (u2 * sigma_el * ELLIPSE_SAFETY_SCALE).clamp(-0.15, 0.15);
 
     let up_ref = if fwd.y.abs() < 0.95 { Vec3::Y } else { Vec3::X };
     let right = fwd.cross(up_ref).normalize_or_zero();
@@ -446,7 +526,9 @@ where
             .last()
             .map_or(first_t, |s| s.fire_delay_s + s.flight_time_s);
         (first_t.min(last_t), first_t.max(last_t))
-    } else if matches!(req.mode, MODE_MLRS_AREA | MODE_MLRS_CREEPING_LINE) && solution.feasible {
+    } else if matches!(req.mode, MODE_MLRS_AREA | MODE_MLRS_CREEPING_LINE)
+        && solution_allows_execution(&solution)
+    {
         let count = req
             .salvo_count
             .max(1)
@@ -454,7 +536,7 @@ where
         let first = solution.flight_time_s;
         let last = first + interval_s * f32::from(count.saturating_sub(1));
         (first, last)
-    } else if req.mode == MODE_MLRS_MULTI_TARGET && solution.feasible {
+    } else if req.mode == MODE_MLRS_MULTI_TARGET && solution_allows_execution(&solution) {
         let max_t = indirect.map_or(1, |i| i.max_targets.max(1));
         let count = ((1 + req.extra_targets.len()).min(usize::from(max_t)))
             .min(usize::from(available_ammo.max(1)));
@@ -508,7 +590,7 @@ where
     (cached, msg)
 }
 
-/// Converts a feasible [`CachedIndirectPlan`] into a queued [`ActiveIndirectOrder`] ready for execution.
+/// Converts an executable [`CachedIndirectPlan`] into a queued [`ActiveIndirectOrder`] ready for execution.
 #[allow(clippy::too_many_arguments)]
 pub fn build_indirect_order<F>(
     spec: &VehicleSpec,
@@ -520,6 +602,7 @@ pub fn build_indirect_order<F>(
     awaiting_deploy: bool,
     jack_disabled: bool,
     aim_bloom: f32,
+    pin_blooms: &[f32],
     available_ammo: u16,
     shooter_player: Option<PlayerSession>,
     mut obstacle_check: F,
@@ -528,7 +611,7 @@ where
     F: FnMut(DVec3, DVec3) -> Option<DVec3>,
 {
     let indirect = spec.indirect_fire.as_ref()?;
-    if available_ammo == 0 || !plan.solution.feasible {
+    if available_ammo == 0 || !solution_allows_execution(&plan.solution) {
         return None;
     }
     let req = &plan.request;
@@ -547,6 +630,7 @@ where
     };
     let target_a = DVec3::from_array(req.target_a);
     let solve_deployed = is_deployed || awaiting_deploy;
+    let safe_bloom = finite_f32(aim_bloom).clamp(1.0, MAX_AIM_BLOOM);
     let guided = shell
         .guidance
         .as_ref()
@@ -561,7 +645,7 @@ where
         is_deployed: solve_deployed,
         jack_disabled,
         fcc_disabled: false,
-        aim_bloom,
+        aim_bloom: safe_bloom,
     };
 
     let (pending_shots, is_mrsi, is_salvo) = match req.mode {
@@ -588,7 +672,7 @@ where
             lead_input.arc = first.arc;
             lead_input.charge_index = Some(first.charge_idx);
             let lead_sol = solve_indirect_ballistics(spec, shell, &lead_input, &mut obstacle_check);
-            if !lead_sol.feasible {
+            if !solution_allows_execution(&lead_sol) {
                 return None;
             }
             let shots: Vec<QueuedIndirectShot> = live_mrsi
@@ -596,47 +680,93 @@ where
                 .take(max_ammo)
                 .map(|s| QueuedIndirectShot {
                     target_hull_yaw_rad: lead_sol.target_hull_yaw_rad,
+                    target_world_yaw_rad: finite_f32(lead_sol.target_world_yaw_rad),
                     target_pitch_rad: s.pitch_rad,
+                    arc: s.arc,
                     charge_index: s.charge_idx,
                     delay_from_start_s: s.fire_delay_s.max(0.0),
                     target_world: target_a,
                     expected_flight_time_s: s.flight_time_s,
                     guided,
+                    disp_scale_override: None,
+                    pin_bloom: 1.0,
                 })
                 .collect();
             (shots, true, true)
         }
         MODE_MLRS_AREA => {
             let count = usize::from(req.salvo_count.max(1)).min(max_ammo);
-            let radius = f64::from(req.zone_radius_m.clamp(0.0, 120.0));
+            let indirect_undeploy_mult = spec
+                .deploy
+                .as_ref()
+                .map(|d| d.undeployed_dispersion_mult)
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .unwrap_or(1.0);
+            let undeploy_mult = if solve_deployed {
+                1.0
+            } else {
+                indirect_undeploy_mult
+            };
+            let jack_mult = if jack_disabled {
+                JACK_DISABLED_DISP_MULT
+            } else {
+                1.0
+            };
+            let sol_mult = (safe_bloom * undeploy_mult * jack_mult).max(1.0);
+            let effective_radius_m = req.zone_radius_m.clamp(8.0, 120.0) * sol_mult;
+            let [base_az, base_el] = indirect.base_dispersion_mrad;
+            let jitter_budget_m = if count > 1 {
+                0.10 * effective_radius_m
+            } else {
+                effective_radius_m
+            };
             let mut shots = Vec::with_capacity(count);
             for i in 0..count {
-                let pt = if count <= 1 || radius <= 0.1 {
+                let pt = if count <= 1 {
                     target_a
                 } else {
-                    let r_norm = ((i as f64 + 0.5) / (count as f64)).sqrt();
+                    let r_norm = ((i as f64 + 0.5) / (count as f64)).sqrt() * 0.84;
                     let ang = (i as f64) * GOLDEN_ANGLE_RAD;
+                    let rad = f64::from(effective_radius_m) * r_norm;
                     DVec3::new(
-                        target_a.x + ang.cos() * radius * r_norm,
+                        target_a.x + ang.cos() * rad,
                         target_a.y,
-                        target_a.z + ang.sin() * radius * r_norm,
+                        target_a.z + ang.sin() * rad,
                     )
                 };
                 let pt_sol =
                     solve_indirect_ballistics(spec, shell, &make_input(pt), &mut obstacle_check);
-                let use_sol = if pt_sol.feasible {
-                    &pt_sol
+                let (use_sol, use_target) = if solution_allows_execution(&pt_sol) {
+                    (&pt_sol, pt)
                 } else {
-                    &plan.solution
+                    (&plan.solution, target_a)
+                };
+                let az_override = if use_sol.disp_lat_m.is_finite() && use_sol.disp_lat_m > 1e-3 {
+                    (base_az * sol_mult * (jitter_budget_m / use_sol.disp_lat_m))
+                        .min(base_az * sol_mult)
+                        .max(0.0)
+                } else {
+                    0.0
+                };
+                let el_override = if use_sol.disp_long_m.is_finite() && use_sol.disp_long_m > 1e-3 {
+                    (base_el * sol_mult * (jitter_budget_m / use_sol.disp_long_m))
+                        .min(base_el * sol_mult)
+                        .max(0.0)
+                } else {
+                    0.0
                 };
                 shots.push(QueuedIndirectShot {
                     target_hull_yaw_rad: use_sol.target_hull_yaw_rad,
+                    target_world_yaw_rad: finite_f32(use_sol.target_world_yaw_rad),
                     target_pitch_rad: use_sol.target_pitch_rad,
+                    arc,
                     charge_index: use_sol.resolved_charge,
                     delay_from_start_s: (i as f32) * interval_s,
-                    target_world: pt,
+                    target_world: use_target,
                     expected_flight_time_s: use_sol.flight_time_s,
                     guided,
+                    disp_scale_override: Some((finite_f32(az_override), finite_f32(el_override))),
+                    pin_bloom: 1.0,
                 });
             }
             (shots, false, true)
@@ -654,19 +784,23 @@ where
                 let pt = target_a.lerp(end_pt, t);
                 let pt_sol =
                     solve_indirect_ballistics(spec, shell, &make_input(pt), &mut obstacle_check);
-                let use_sol = if pt_sol.feasible {
-                    &pt_sol
+                let (use_sol, use_target) = if solution_allows_execution(&pt_sol) {
+                    (&pt_sol, pt)
                 } else {
-                    &plan.solution
+                    (&plan.solution, target_a)
                 };
                 shots.push(QueuedIndirectShot {
                     target_hull_yaw_rad: use_sol.target_hull_yaw_rad,
+                    target_world_yaw_rad: finite_f32(use_sol.target_world_yaw_rad),
                     target_pitch_rad: use_sol.target_pitch_rad,
+                    arc,
                     charge_index: use_sol.resolved_charge,
                     delay_from_start_s: (i as f32) * interval_s,
-                    target_world: pt,
+                    target_world: use_target,
                     expected_flight_time_s: use_sol.flight_time_s,
                     guided,
+                    disp_scale_override: None,
+                    pin_bloom: 1.0,
                 });
             }
             (shots, false, true)
@@ -685,21 +819,31 @@ where
                 }
             }
             let mut shots = Vec::with_capacity(targets.len());
-            for pt in targets {
+            for (target_idx, pt) in targets.into_iter().enumerate() {
                 let pt_sol =
                     solve_indirect_ballistics(spec, shell, &make_input(pt), &mut obstacle_check);
-                if !pt_sol.feasible {
+                if !solution_allows_execution(&pt_sol) {
                     continue;
                 }
+                let pin_bloom = pin_blooms
+                    .get(target_idx)
+                    .copied()
+                    .filter(|b| b.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(1.0, MAX_AIM_BLOOM);
                 let idx = shots.len();
                 shots.push(QueuedIndirectShot {
                     target_hull_yaw_rad: pt_sol.target_hull_yaw_rad,
+                    target_world_yaw_rad: finite_f32(pt_sol.target_world_yaw_rad),
                     target_pitch_rad: pt_sol.target_pitch_rad,
+                    arc,
                     charge_index: pt_sol.resolved_charge,
                     delay_from_start_s: (idx as f32) * interval_s,
                     target_world: pt,
                     expected_flight_time_s: pt_sol.flight_time_s,
                     guided: true,
+                    disp_scale_override: None,
+                    pin_bloom,
                 });
             }
             (shots, false, true)
@@ -708,17 +852,21 @@ where
             // MODE_SPG_POINT
             let live_sol =
                 solve_indirect_ballistics(spec, shell, &make_input(target_a), &mut obstacle_check);
-            if !live_sol.feasible {
+            if !solution_allows_execution(&live_sol) {
                 return None;
             }
             let shot = QueuedIndirectShot {
                 target_hull_yaw_rad: live_sol.target_hull_yaw_rad,
+                target_world_yaw_rad: finite_f32(live_sol.target_world_yaw_rad),
                 target_pitch_rad: live_sol.target_pitch_rad,
+                arc,
                 charge_index: live_sol.resolved_charge,
                 delay_from_start_s: 0.0,
                 target_world: target_a,
                 expected_flight_time_s: live_sol.flight_time_s,
                 guided,
+                disp_scale_override: None,
+                pin_bloom: 1.0,
             };
             (vec![shot], false, false)
         }
@@ -736,6 +884,7 @@ where
         is_mrsi,
         is_salvo,
         first_shot_fired: false,
+        locked_aim_bloom: safe_bloom,
         shooter_player,
     })
 }
@@ -867,6 +1016,7 @@ mod tests {
             false,
             false,
             1.0,
+            &[],
             40,
             None,
             |_, _| None,
@@ -941,6 +1091,7 @@ mod tests {
             false,
             false,
             1.0,
+            &[],
             40,
             None,
             |_, _| None,
@@ -969,6 +1120,7 @@ mod tests {
                 false,
                 false,
                 1.0,
+                &[],
                 40,
                 None,
                 |_, _| None,
@@ -1007,6 +1159,7 @@ mod tests {
             false,
             false,
             1.0,
+            &[],
             40,
             None,
             |_, _| None,

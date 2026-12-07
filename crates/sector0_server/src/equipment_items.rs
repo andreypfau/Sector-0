@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::Messages;
@@ -177,13 +179,22 @@ pub fn find_available_equipment_slot(
     (0..MAIN_INVENTORY_SLOTS).find(|&idx| !is_slot_occupied(idx))
 }
 
+static NEXT_REQUEST_SERIAL: AtomicU32 = AtomicU32::new(1);
+
+fn next_request_serial() -> u32 {
+    NEXT_REQUEST_SERIAL.fetch_add(1, Ordering::Relaxed)
+}
+
 fn despawn_if_rejected(world: &mut World, player: Entity, stack: Entity, id: RequestId) {
     let rejected = world
         .get_resource::<Messages<RequestResult>>()
-        .and_then(|results| results.iter_current_update_messages().last())
-        .is_some_and(|result| {
-            result.holder == player && result.id == id && result.outcome.is_err()
-        });
+        .and_then(|results| {
+            results
+                .iter_current_update_messages()
+                .filter(|result| result.holder == player && result.id == id)
+                .last()
+        })
+        .is_some_and(|result| result.outcome.is_err());
     if rejected {
         world.despawn(stack);
     }
@@ -220,7 +231,10 @@ pub fn place_equipment_in_slot(
         return false;
     };
     let spawned = commands.spawn_stack(stack).id();
-    let id = RequestId { source, serial: 1 };
+    let id = RequestId {
+        source,
+        serial: next_request_serial(),
+    };
     commands
         .entity(player)
         .request(Request::new(id).set(slot_ref, Some(spawned), 1));
@@ -290,7 +304,10 @@ pub fn clear_equipment_slot(
     let Some(source) = fallback_source else {
         return false;
     };
-    let id = RequestId { source, serial: 2 };
+    let id = RequestId {
+        source,
+        serial: next_request_serial(),
+    };
     commands
         .entity(player)
         .request(Request::new(id).set(slot_ref, None, 0));

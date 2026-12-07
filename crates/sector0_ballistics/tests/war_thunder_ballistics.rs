@@ -1621,3 +1621,34 @@ fn t55am_aphe_internal_burst_and_dead_loader_doubles_reload_time() {
         loader_dmg.firepower_factors().reload_time_mult
     );
 }
+
+#[test]
+fn single_bone_world_mat_matches_full_bone_hierarchy_for_all_bones() {
+    let (geo, spec) = load_abrams();
+    let pos = DVec3::new(12.5, -59.75, -34.25);
+    let rot = Quat::from_euler(glam::EulerRot::YXZ, 0.73, -0.09, 0.06);
+    let extras = sector0_ballistics::armor_trace::BonePoseExtras::default();
+    let full = BoneWorldTransforms::from_vehicle_pose_with_extras(
+        &geo, &spec, pos, rot, 0.85, 0.18, -1.12, 0.24, extras,
+    );
+    for bone in &geo.bones {
+        let expected = full
+            .get(&bone.name)
+            .unwrap_or_else(|| panic!("full bones missing {}", bone.name));
+        let single = BoneWorldTransforms::single_bone_world_mat(
+            &geo, &spec, &bone.name, pos, rot, 0.85, 0.18, -1.12, 0.24, &extras,
+        )
+        .unwrap_or_else(|| panic!("single_bone_world_mat missing {}", bone.name));
+        let max_diff = expected
+            .to_cols_array()
+            .into_iter()
+            .zip(single.to_cols_array())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "single_bone_world_mat diverged on {}: max_diff={max_diff}",
+            bone.name
+        );
+    }
+}

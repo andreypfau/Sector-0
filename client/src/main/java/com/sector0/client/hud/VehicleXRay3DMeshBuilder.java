@@ -8,6 +8,8 @@ import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.ModuleKind;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -98,6 +100,8 @@ public final class VehicleXRay3DMeshBuilder {
 	private static final int COL_DESTROYED_CORE = 0xFF44161A;
 	private static final int COL_DESTROYED_HITCAM = 0xFFE6282C;
 	private static final int COL_DESTROYED_OUTLINE = 0xFFFF3A3E;
+	private static final Map<GeoModel, ModelBounds> MODEL_BOUNDS_CACHE =
+		Collections.synchronizedMap(new IdentityHashMap<>());
 
 	private VehicleXRay3DMeshBuilder() {
 	}
@@ -180,6 +184,11 @@ public final class VehicleXRay3DMeshBuilder {
 		Objects.requireNonNull(spec, "spec");
 		Objects.requireNonNull(hullBones, "hullBones");
 
+		ModelBounds cached = MODEL_BOUNDS_CACHE.get(geo);
+		if (cached != null) {
+			return cached;
+		}
+
 		float minX = Float.POSITIVE_INFINITY, maxX = Float.NEGATIVE_INFINITY;
 		float minY = Float.POSITIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
 		float minZ = Float.POSITIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
@@ -244,7 +253,9 @@ public final class VehicleXRay3DMeshBuilder {
 				}
 			}
 		}
-		return new ModelBounds(cx, cy, cz, Math.max(2.8f, maxR * 0.86f), hx, hy, hz);
+		ModelBounds bounds = new ModelBounds(cx, cy, cz, Math.max(2.8f, maxR * 0.86f), hx, hy, hz);
+		MODEL_BOUNDS_CACHE.put(geo, bounds);
+		return bounds;
 	}
 
 	/**

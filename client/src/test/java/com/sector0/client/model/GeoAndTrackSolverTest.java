@@ -643,18 +643,18 @@ class GeoAndTrackSolverTest {
 			GeoBone doorRight = geo.findBone("door_right").orElseThrow();
 
 			float maxSteerRad = (float) Math.toRadians(spec.wheeled().maxSteerDeg());
-			assertEquals((float) Math.toRadians(260.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, maxSteerRad), 1e-4f);
-			assertEquals((float) Math.toRadians(-260.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, -maxSteerRad), 1e-4f);
+			assertEquals((float) Math.toRadians(185.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, maxSteerRad), 1e-4f);
+			assertEquals((float) Math.toRadians(-185.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, -maxSteerRad), 1e-4f);
 
 			Map<String, Matrix4f> rest = VehicleRigSolver.solveHullLocalBones(
 				geo, spec, RigPose.rest(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
 			);
 			// Small positive steer (+15 deg wheel spin, pre-regrip): top of rim moves CW toward +X_hull (right).
-			float smallSteerRad = maxSteerRad * (15.0f / 260.0f);
+			float smallSteerRad = maxSteerRad * (15.0f / 185.0f);
 			Map<String, Matrix4f> steerRight15 = VehicleRigSolver.solveHullLocalBones(
 				geo, spec, RigPose.rest(), 0.0f, smallSteerRad, 0.0f, 0.0f, 0.0f
 			);
-			float quarterSteerRad = maxSteerRad * (45.0f / 260.0f);
+			float quarterSteerRad = maxSteerRad * (45.0f / 185.0f);
 			Map<String, Matrix4f> steerRight45 = VehicleRigSolver.solveHullLocalBones(
 				geo, spec, RigPose.rest(), 0.0f, quarterSteerRad, 0.0f, 0.0f, 0.0f
 			);
@@ -682,7 +682,7 @@ class GeoAndTrackSolverTest {
 			float plane45 = top45.sub(pivotHull, new Vector3f()).dot(wheelAxisHull);
 			float planeFull = topFull.sub(pivotHull, new Vector3f()).dot(wheelAxisHull);
 			assertEquals(planeRest, plane45, 1e-5f, specId + ": tilted steering wheel must not wobble at 45 deg");
-			assertEquals(planeRest, planeFull, 1e-5f, specId + ": tilted steering wheel must not wobble at full lock 260 deg");
+			assertEquals(planeRest, planeFull, 1e-5f, specId + ": tilted steering wheel must not wobble at full lock 185 deg");
 
 			// Outward CCW winding preserved on steering wheel quads at full lock.
 			for (BakedQuad q : wheelBone.quads()) {
@@ -722,15 +722,29 @@ class GeoAndTrackSolverTest {
 				assertOutwardCcwWinding(q, doorsOpen.get("door_right"));
 			}
 
-			// Hand-over-hand steering regrip across full +/-260 deg lock + 2-bone elbow reach + 1P torso clearance.
+			// Hand-over-hand steering regrip across full +/-185 deg lock + 2-bone elbow reach + strict cab wall containment.
 			var driverSeat = spec.findSeat("driver_main").orElseThrow();
 			var poseRest = Sector0WorldRenderer.computeDriverCabPose(geo, spec, rest, driverSeat, 0.0f);
 			var poseSmall = Sector0WorldRenderer.computeDriverCabPose(geo, spec, steerRight15, driverSeat, (float) Math.toRadians(15.0));
 			float maxReachM = Sector0WorldRenderer.DRIVER_ARM_UPPER_LEN_M + Sector0WorldRenderer.DRIVER_ARM_FORE_LEN_M;
+			float invU = 1.0f / spec.unitsPerMeter();
+			float armW = Sector0WorldRenderer.MAX_CAB_ARM_WIDTH_U * invU;
+			float armD = Sector0WorldRenderer.MAX_CAB_ARM_DEPTH_U * invU;
+			float[] safeArmHullX = Sector0WorldRenderer.computeCabSafeArmCenterlineBoundsHullX(
+				geo, spec, armW, armD, Sector0WorldRenderer.CAB_FOREARM_TIP_EXT_M
+			);
+			float cabOuterHalfWidthM = ("bm21_grad".equals(specId) ? 15.6f : 17.4f) * invU;
 
-			// Symmetric 10-and-2 at steer == 0.
+			// Gentle turns up to +/-40 deg keep both hands calmly planted without regripping.
+			assertFalse(Sector0WorldRenderer.evaluateHandOverHandTarget(40.0f, true).regripping());
+			assertFalse(Sector0WorldRenderer.evaluateHandOverHandTarget(40.0f, false).regripping());
+			// Visual steering wheel smoother caps slew rate to <= 165 deg/s.
+			float step100ms = Sector0WorldRenderer.stepVisualSteeringWheelDeg(0.0f, 185.0f, 0.10f);
+			assertTrue(step100ms > 10.0f && step100ms <= 16.51f, "visual steering step must cap at 165 deg/s, got " + step100ms);
+
+			// Symmetric 9-and-3 wide grip at steer == 0.
 			assertEquals(poseRest.leftGripHullM().y, poseRest.rightGripHullM().y, 1e-4f,
-				specId + ": hands must rest symmetrically at 10-and-2 when straight ahead");
+				specId + ": hands must rest symmetrically at 9-and-3 when straight ahead");
 			assertTrue(poseSmall.leftGripHullM().y > poseRest.leftGripHullM().y + 0.025f,
 				specId + ": clockwise right steer must lift driver's left hand grip upward");
 			assertTrue(poseSmall.rightGripHullM().y < poseRest.rightGripHullM().y - 0.025f,
@@ -738,7 +752,7 @@ class GeoAndTrackSolverTest {
 
 			boolean sawLeftRegrip = false;
 			boolean sawRightRegrip = false;
-			for (int deg = -260; deg <= 260; deg += 5) {
+			for (int deg = -185; deg <= 185; deg += 5) {
 				var lHand = Sector0WorldRenderer.evaluateHandOverHandTarget(deg, true);
 				var rHand = Sector0WorldRenderer.evaluateHandOverHandTarget(deg, false);
 				assertFalse(lHand.regripping() && rHand.regripping(),
@@ -747,24 +761,36 @@ class GeoAndTrackSolverTest {
 				if (rHand.regripping() && rHand.zLiftU() > 0.5f) sawRightRegrip = true;
 
 				var p = Sector0WorldRenderer.computeDriverCabPose(geo, spec, rest, driverSeat, (float) Math.toRadians(deg));
-				assertTrue(p.leftGripHullM().y > pivotHull.y,
-					specId + ": left hand must never wrap upside-down below hub at deg=" + deg + ", y=" + p.leftGripHullM().y + " hub=" + pivotHull.y);
-				assertTrue(p.rightGripHullM().y > pivotHull.y,
-					specId + ": right hand must never wrap upside-down below hub at deg=" + deg + ", y=" + p.rightGripHullM().y + " hub=" + pivotHull.y);
+				if (!lHand.regripping() && !rHand.regripping()) {
+					float angSepDeg = Math.abs(rHand.clockAngleDeg() - lHand.clockAngleDeg());
+					if (angSepDeg > 180.0f) {
+						angSepDeg = 360.0f - angSepDeg;
+					}
+					assertTrue(angSepDeg >= 53.9f,
+						specId + ": hands gripping simultaneously must stay >= 53.9 deg apart at deg=" + deg + ", sep=" + angSepDeg);
+					float gripChordM = p.leftGripHullM().distance(p.rightGripHullM());
+					assertTrue(gripChordM >= 0.18f,
+						specId + ": gripping hand 3D chord must be >= 0.18 m at deg=" + deg + ", chord=" + gripChordM);
+				}
 				float leftDist = p.leftShoulderHullM().distance(p.leftGripHullM());
 				float rightDist = p.rightShoulderHullM().distance(p.rightGripHullM());
 				assertTrue(leftDist <= maxReachM,
 					specId + ": left hand must stay within 2-bone arm reach at deg=" + deg + ", dist=" + leftDist);
 				assertTrue(rightDist <= maxReachM,
 					specId + ": right hand must stay within 2-bone arm reach at deg=" + deg + ", dist=" + rightDist);
+
+				// Verify ALL 8 corners of BOTH driver upper-arm & forearm cuboids stay strictly inside closed cab doors!
+				assertArmCuboidsInsideCabX(
+					specId + "/driver_main@" + deg, p, safeArmHullX, armW, armD, cabOuterHalfWidthM
+				);
 			}
 			assertTrue(sawLeftRegrip && sawRightRegrip,
-				specId + ": full +/-260 deg sweep must exercise lifted hand-over-hand regrip for both hands");
+				specId + ": full +/-185 deg sweep must exercise lifted hand-over-hand regrip for both hands");
 
-			// 2-bone IK elbow solver bends outward and downward with exact segment lengths.
+			// 2-bone IK elbow solver bends tucked downward/outward with exact segment lengths.
 			Vector3f leftElbow = Sector0WorldRenderer.solveTwoBoneElbow(
 				poseRest.leftShoulderHullM(), poseRest.leftGripHullM(),
-				new Vector3f(-0.55f, -0.78f, 0.35f),
+				Sector0WorldRenderer.defaultCabElbowPole(true),
 				Sector0WorldRenderer.DRIVER_ARM_UPPER_LEN_M, Sector0WorldRenderer.DRIVER_ARM_FORE_LEN_M
 			);
 			assertEquals(Sector0WorldRenderer.DRIVER_ARM_UPPER_LEN_M,
@@ -784,7 +810,7 @@ class GeoAndTrackSolverTest {
 			assertTrue(poseRest.rightFootHullM().z < poseRest.rightHipHullM().z - 0.25f,
 				specId + ": seated driver right leg must bend forward toward pedals");
 
-			// Non-driver cab passengers (commander_sight; plus HIMARS center gunner_override) produce valid cab poses.
+			// Non-driver cab passengers (commander_sight; plus HIMARS center gunner_override) stay strictly inside cab walls.
 			for (var seatDef : spec.seats()) {
 				if (!"cab".equals(seatDef.parentBone()) || "driver_main".equals(seatDef.id())) {
 					continue;
@@ -796,6 +822,9 @@ class GeoAndTrackSolverTest {
 				assertTrue(occPose.rightShoulderHullM().distance(occPose.rightGripHullM()) <= maxReachM,
 					specId + "/" + seatDef.id() + " passenger right arm must stay within 2-bone reach");
 				assertTrue(occPose.torsoCenterHullM().isFinite() && occPose.headCenterHullM().isFinite());
+				assertArmCuboidsInsideCabX(
+					specId + "/" + seatDef.id(), occPose, safeArmHullX, armW, armD, cabOuterHalfWidthM
+				);
 			}
 
 			// End-to-end Sector0WorldRenderer.interpolatePoseNs passes live hinge-physics door progress to rig solver.
@@ -1251,6 +1280,40 @@ class GeoAndTrackSolverTest {
 		}
 		assertTrue(count > 0);
 		return sum / count;
+	}
+
+	private static void assertArmCuboidsInsideCabX(
+		String tag,
+		Sector0WorldRenderer.DriverCabPose pose,
+		float[] safeArmHullX,
+		float armW,
+		float armD,
+		float cabOuterHalfWidthM
+	) {
+		Vector3f[] shoulders = {pose.leftShoulderHullM(), pose.rightShoulderHullM()};
+		Vector3f[] grips = {pose.leftGripHullM(), pose.rightGripHullM()};
+		boolean[] isLeft = {true, false};
+		for (int i = 0; i < 2; i++) {
+			Vector3f elbow = Sector0WorldRenderer.solveClampedTwoBoneElbow(
+				shoulders[i], grips[i],
+				Sector0WorldRenderer.defaultCabElbowPole(isLeft[i]),
+				Sector0WorldRenderer.DRIVER_ARM_UPPER_LEN_M,
+				Sector0WorldRenderer.DRIVER_ARM_FORE_LEN_M,
+				safeArmHullX
+			);
+			for (Vector3f c : Sector0WorldRenderer.computeLimbCuboidCornersHullM(
+				shoulders[i], elbow, armW, armD, Sector0WorldRenderer.CAB_UPPER_ARM_TIP_EXT_M
+			)) {
+				assertTrue(Math.abs(c.x) < cabOuterHalfWidthM,
+					tag + " upper-arm corner clips closed cab door: |x|=" + Math.abs(c.x) + " >= " + cabOuterHalfWidthM);
+			}
+			for (Vector3f c : Sector0WorldRenderer.computeLimbCuboidCornersHullM(
+				elbow, grips[i], armW, armD, Sector0WorldRenderer.CAB_FOREARM_TIP_EXT_M
+			)) {
+				assertTrue(Math.abs(c.x) < cabOuterHalfWidthM,
+					tag + " forearm corner clips closed cab door: |x|=" + Math.abs(c.x) + " >= " + cabOuterHalfWidthM);
+			}
+		}
 	}
 
 	private static void assertOutwardCcwWinding(BakedQuad quad, Matrix4f mat) {

@@ -2,8 +2,11 @@ package com.sector0.client.model;
 
 import com.sector0.client.model.VehicleSpec.TrackSideDef;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -15,6 +18,8 @@ public final class TrackSplineSolver {
 	private static final int UPPER_STEPS = 8;
 	private static final int IDLER_STEPS = 7;
 	private static final int MAX_TRACK_LINKS = 4096;
+	private static final Map<TrackSideDef, Float> REST_TOTAL_LEN_CACHE =
+		Collections.synchronizedMap(new IdentityHashMap<>());
 
 	public record TrackLinkPose(float x, float y, float z, float pitchRad) {
 	}
@@ -77,13 +82,20 @@ public final class TrackSplineSolver {
 		float upperSag = Float.isFinite(side.upperSag()) ? Math.max(side.upperSag(), 0.0f) : 0.0f;
 
 		List<float[]> centers = side.roadwheelCenters();
-		List<ZyPoint> restLoop = buildTrackLoop(
-			centers, null,
-			frontZ, frontY, rFront, rearZ, rearY, rRear, rWheel,
-			travelUp, travelDown, upperSag
-		);
-		float[] restCumLen = computeCumLen(restLoop);
-		float restTotalLen = restCumLen.length > 0 ? restCumLen[restCumLen.length - 1] : 0.0f;
+		Float cachedRestLen = REST_TOTAL_LEN_CACHE.get(side);
+		float restTotalLen;
+		if (cachedRestLen != null) {
+			restTotalLen = cachedRestLen;
+		} else {
+			List<ZyPoint> restLoop = buildTrackLoop(
+				centers, null,
+				frontZ, frontY, rFront, rearZ, rearY, rRear, rWheel,
+				travelUp, travelDown, upperSag
+			);
+			float[] restCumLen = computeCumLen(restLoop);
+			restTotalLen = restCumLen.length > 0 ? restCumLen[restCumLen.length - 1] : 0.0f;
+			REST_TOTAL_LEN_CACHE.put(side, restTotalLen);
+		}
 		if (!Float.isFinite(restTotalLen) || restTotalLen <= 1e-4f) {
 			return List.of();
 		}
@@ -142,7 +154,7 @@ public final class TrackSplineSolver {
 		float[] wheelZ = new float[wheelCount];
 		float[] wheelCy = new float[wheelCount];
 		float[] wheelOffs = new float[wheelCount];
-		Integer[] order = new Integer[wheelCount];
+		int[] order = new int[wheelCount];
 		for (int i = 0; i < wheelCount; i++) {
 			float rawOff = (wheelOffsets != null && i < wheelOffsets.length) ? wheelOffsets[i] : 0.0f;
 			float off = Float.isFinite(rawOff) ? Math.clamp(rawOff, -travelDown, travelUp) : 0.0f;
@@ -152,7 +164,16 @@ public final class TrackSplineSolver {
 			wheelOffs[i] = off;
 			order[i] = i;
 		}
-		java.util.Arrays.sort(order, Comparator.comparingDouble(i -> wheelZ[i]));
+		for (int i = 1; i < wheelCount; i++) {
+			int key = order[i];
+			float keyZ = wheelZ[key];
+			int j = i - 1;
+			while (j >= 0 && wheelZ[order[j]] > keyZ) {
+				order[j + 1] = order[j];
+				j--;
+			}
+			order[j + 1] = key;
+		}
 
 		List<ZyPoint> loopPts = new ArrayList<>(wheelCount * 3 + 24);
 		if (wheelCount == 0) {

@@ -27,7 +27,7 @@ public final class VehicleRigSolver {
 	private static final float CRANE_SWING_DEG = 12.0f;
 	private static final float CRANE_LIFT_U = 2.0f;
 	private static final float POD_SWAP_LIFT_U = 4.0f;
-	private static final float STEERING_WHEEL_MAX_SPIN_DEG = 260.0f;
+	private static final float STEERING_WHEEL_MAX_SPIN_DEG = 185.0f;
 	private static final float CAB_DOOR_MAX_SWING_DEG = 75.0f;
 
 	private record BoneMotion(
@@ -154,6 +154,23 @@ public final class VehicleRigSolver {
 		float leftDoorProgress,
 		float rightDoorProgress
 	) {
+		return solveHullLocalBones(
+			geo, spec, pose, deployProgress, steerAngleRad, podReloadProgress,
+			leftDoorProgress, rightDoorProgress, computeSteeringWheelSpinZRad(spec, steerAngleRad)
+		);
+	}
+
+	public static Map<String, Matrix4f> solveHullLocalBones(
+		GeoModel geo,
+		VehicleSpec spec,
+		RigPose pose,
+		float deployProgress,
+		float steerAngleRad,
+		float podReloadProgress,
+		float leftDoorProgress,
+		float rightDoorProgress,
+		float steeringWheelSpinZRad
+	) {
 		Objects.requireNonNull(geo, "geo");
 		Objects.requireNonNull(spec, "spec");
 		Objects.requireNonNull(pose, "pose");
@@ -164,7 +181,7 @@ public final class VehicleRigSolver {
 		Map<String, BoneMotion> boneMotions = buildBoneMotions(
 			spec, pose, deployProgress, steerAngleRad, podReloadProgress, leftDoorProgress, rightDoorProgress
 		);
-		float steeringWheelSpinZRad = computeSteeringWheelSpinZRad(spec, steerAngleRad);
+		float safeWheelSpinZRad = finiteOrZero(steeringWheelSpinZRad);
 		String mainRecoilBone = resolveMainRecoilBone(spec);
 		Matrix4f[] geoCache = resolveAllGeoBones(
 			geo,
@@ -176,7 +193,7 @@ public final class VehicleRigSolver {
 			finiteOrZero(pose.barrelRecoilOffsetU()),
 			finiteOrZero(pose.rcwsRecoilOffsetU()),
 			finiteOrZero(pose.commanderSightYawRad()),
-			steeringWheelSpinZRad,
+			safeWheelSpinZRad,
 			mainRecoilBone,
 			boneMotions
 		);
@@ -255,7 +272,7 @@ public final class VehicleRigSolver {
 	}
 
 	/**
-	 * Maps live front-wheel steering angle to local Z steering-wheel spin (up to +/-260 deg at full lock).
+	 * Maps live front-wheel steering angle to local Z steering-wheel spin (up to +/-185 deg at full lock).
 	 * Positive {@code steerAngleRad} (right turn) produces positive local Z spin (clockwise right after X-mirror).
 	 */
 	public static float computeSteeringWheelSpinZRad(VehicleSpec spec, float steerAngleRad) {

@@ -7,9 +7,41 @@ pub mod explosion;
 pub mod journal;
 pub mod ramming;
 
-pub use explosion::resolve_he_explosion;
+pub use explosion::{resolve_he_explosion, resolve_he_explosion_with_options};
 pub use journal::SectorRestoreJournal;
 pub use ramming::resolve_ramming;
+
+/// Optional kinematic and stochastic inputs shaping HE crater excavation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExplosionOptions {
+    pub in_dir: [f32; 3],
+    pub seed: u64,
+}
+
+impl Default for ExplosionOptions {
+    fn default() -> Self {
+        Self {
+            in_dir: [0.0, -1.0, 0.0],
+            seed: 0,
+        }
+    }
+}
+
+/// Logical crater surface zone emitted for voxel terrain/masonry conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CraterSurfaceMaterial {
+    ScorchedCore,
+    ChurnedSoil,
+    ScorchedRim,
+    CrackedMasonry,
+}
+
+/// Surviving exposed block scheduled for natural crater soil/masonry conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockReplacement {
+    pub pos: [i32; 3],
+    pub material: CraterSurfaceMaterial,
+}
 
 /// Coarse voxel destructibility tier queried by ramming and HE solvers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,6 +85,7 @@ pub trait DestructWorldQuery {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DestructionResult {
     pub broken_blocks: Vec<[i32; 3]>,
+    pub replaced_blocks: Vec<BlockReplacement>,
     pub decals: Vec<BlockDecal>,
     pub speed_loss_mps: f32,
 }

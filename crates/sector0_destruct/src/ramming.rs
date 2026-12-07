@@ -60,6 +60,7 @@ pub fn resolve_ramming(
 
     DestructionResult {
         broken_blocks,
+        replaced_blocks: Vec::new(),
         decals: Vec::new(),
         speed_loss_mps,
     }

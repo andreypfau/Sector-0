@@ -36,6 +36,15 @@ pub const BLAST_SOURCE_EXPLOSION: u8 = 0;
 pub const BLAST_SOURCE_CANNON_MUZZLE: u8 = 1;
 pub const BLAST_SOURCE_BACKBLAST: u8 = 2;
 
+/// Armor decal shell style tags carried in `VehicleHitDecalMsg::shell_style`.
+pub const SHELL_STYLE_KINETIC_AP: u8 = 0;
+pub const SHELL_STYLE_HEAT: u8 = 1;
+pub const SHELL_STYLE_HE_BLAST: u8 = 2;
+pub const SHELL_STYLE_AUTOCANNON_BULLET: u8 = 3;
+
+/// Client-to-server wire discriminant for `StrategicViewCenterMsg` (`0x20`).
+pub const CLIENT_MSG_STRATEGIC_VIEW_CENTER: u8 = 0x20;
+
 /// Optic sensor mode requested by the client.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -345,6 +354,7 @@ pub enum ClientMessage {
     EwJammerConfig(EwJammerConfigMsg),
     EwJammerMountAction(EwJammerMountActionMsg),
     RadioUdpAuthRequest(RadioUdpAuthRequestMsg),
+    StrategicViewCenter(StrategicViewCenterMsg),
 }
 
 /// Server-to-client messages on `sector0:v1`.
@@ -513,6 +523,9 @@ pub struct ProjectileImpactMsg {
     pub normal: [f32; 3],
     pub kind: ImpactKind,
     pub hit_vehicle_id: Option<u32>,
+    pub in_dir: [f32; 3],
+    pub caliber_mm: f32,
+    pub tnt_eq_kg: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -651,6 +664,8 @@ pub struct VehicleHitDecalMsg {
     pub local_normal: [f32; 3],
     pub caliber_mm: f32,
     pub kind: ImpactKind,
+    pub local_dir: [f32; 3],
+    pub shell_style: u8,
 }
 
 /// Spatial mechanical/combat cue or crew voice callout on a vehicle.
@@ -728,6 +743,15 @@ pub struct MapTileRequestEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapTilesRequestMsg {
     pub tiles: Vec<MapTileRequestEntry>,
+}
+
+/// Strategic satellite map chunk-streaming center override (`0x20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrategicViewCenterMsg {
+    pub active: bool,
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub radius: u8,
 }
 
 /// Scheduled shot entry within an MRSI sequence.

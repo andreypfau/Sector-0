@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
 
 final class ConcussionAndBlastWaveTest {
@@ -385,16 +386,21 @@ final class ConcussionAndBlastWaveTest {
 		assertNotNull(blitPass.getAsJsonObject("uniforms").getAsJsonArray("BlitConfig"));
 
 		// 3) Validate cinema_low/medium/high.json: no BOM, valid JSON, 57 vec4 on every Sector0ShaderData pass,
-		//    s0_atmosphere writes to "graded", and final pass is s0_concussion writing to "minecraft:main".
+		//    NO idle "graded" target or "s0_concussion" pass, and s0_atmosphere outputs directly to "minecraft:main".
 		for (String name : List.of("cinema_low.json", "cinema_medium.json", "cinema_high.json")) {
 			JsonObject root = readJsonNoBom(postDir.resolve(name));
-			assertTrue(root.getAsJsonObject("targets").has("graded"), name + " must declare graded target");
+			assertFalse(root.getAsJsonObject("targets").has("graded"), name + " must NOT declare idle graded target");
 			JsonArray passes = root.getAsJsonArray("passes");
 			assertNotNull(passes);
-			assertTrue(passes.size() >= 3);
+			assertTrue(passes.size() >= 2);
 
 			for (JsonElement elem : passes) {
 				JsonObject pass = elem.getAsJsonObject();
+				assertNotEquals(
+					"sector0:post/s0_concussion",
+					pass.get("fragment_shader").getAsString(),
+					name + " must NOT include idle s0_concussion pass"
+				);
 				if (pass.has("uniforms") && pass.getAsJsonObject("uniforms").has("Sector0ShaderData")) {
 					JsonArray ubo = pass.getAsJsonObject("uniforms").getAsJsonArray("Sector0ShaderData");
 					assertEquals(57, ubo.size(), name + " pass " + pass.get("fragment_shader") + " must declare 57 vec4s");
@@ -402,14 +408,9 @@ final class ConcussionAndBlastWaveTest {
 				}
 			}
 
-			JsonObject atmo = passes.get(passes.size() - 2).getAsJsonObject();
-			assertEquals("sector0:post/s0_atmosphere", atmo.get("fragment_shader").getAsString());
-			assertEquals("graded", atmo.get("output").getAsString());
-
 			JsonObject finalPass = passes.get(passes.size() - 1).getAsJsonObject();
-			assertEquals("sector0:post/s0_concussion", finalPass.get("fragment_shader").getAsString());
+			assertEquals("sector0:post/s0_atmosphere", finalPass.get("fragment_shader").getAsString());
 			assertEquals("minecraft:main", finalPass.get("output").getAsString());
-			assertNotEquals("minecraft:main", atmo.get("output").getAsString());
 		}
 	}
 
@@ -426,5 +427,145 @@ final class ConcussionAndBlastWaveTest {
 			&& (bytes[1] & 0xFF) == 0xBB
 			&& (bytes[2] & 0xFF) == 0xBF;
 		assertFalse(hasBom, label + " MUST be UTF-8 without BOM");
+	}
+
+	@Test
+	void localizedVisualGlareIsIndependentOfConcussionAndRespectsEnclosedArmorAndBehindCamera() {
+		ConcussionController conc = new ConcussionController();
+
+		// 1) Localized glare does NOT touch concussion intensity, tinnitus, world audio ducking, or isActive().
+		conc.triggerVisualGlare(10.0, 64.0, -20.0, 0.75f, 0.18f, false, false, false);
+		assertTrue(conc.visualGlare() > 0.70f, "expected strong initial visual glare, got " + conc.visualGlare());
+		assertTrue(conc.hasVisualGlare());
+		assertTrue(conc.hasAnyPostEffect());
+		assertTrue(conc.hasGlareWorldPos());
+		assertFalse(conc.glareCloseWash());
+		assertEquals(0.0f, conc.intensity(), 1e-6f);
+		assertEquals(0.0f, conc.flash(), 1e-6f);
+		assertEquals(0.0f, conc.tinnitusGain(), 1e-6f);
+		assertEquals(1.0f, conc.worldDuckGain(), 1e-6f);
+		assertFalse(conc.isActive(), "visual glare alone must not mark shell-shock concussion isActive()");
+
+		// Decays cleanly over 0.25 s.
+		for (int i = 0; i < 5; i++) {
+			conc.tick(0.05f, false);
+		}
+		assertEquals(0.0f, conc.visualGlare(), 1e-6f);
+		assertFalse(conc.hasAnyPostEffect());
+
+		// 2) Review Focus #4: Enclosed 3P seat gets strict 0.0 glare; enclosed 1P day optic caps <= 0.22.
+		conc.triggerVisualGlare(10.0, 64.0, -20.0, 0.85f, 0.20f, true, true, false);
+		assertEquals(0.0f, conc.visualGlare(), 1e-6f, "enclosed 3P must have strict 0.0 visual glare");
+		assertFalse(conc.hasAnyPostEffect());
+
+		conc.triggerVisualGlare(10.0, 64.0, -20.0, 0.85f, 0.20f, true, true, true);
+		assertTrue(conc.visualGlare() > 0.0f && conc.visualGlare() <= 0.22f + 1e-6f,
+			"enclosed 1P day optic glare must be strictly clamped <= 0.22, got " + conc.visualGlare());
+		assertFalse(conc.glareCloseWash(), "enclosed 1P day optic must stay localized, never full-screen wash");
+		assertEquals(0.0f, conc.intensity(), 1e-6f);
+
+		// 3) Review Focus #5: Params2.w UV pack/unpack roundtrip and behind-camera rejection.
+		float[][] testUvs = {{-0.4f, 0.5f}, {0.25f, 0.75f}, {1.3f, 0.1f}, {-0.5f, -0.5f}, {1.5f, 1.5f}};
+		for (float[] uv : testUvs) {
+			float packed = Sector0ShaderBridge.packScreenGlareUv(uv[0], uv[1]);
+			assertTrue(packed >= 0.0f, "valid glare UV must pack to >= 0");
+			float[] unpacked = Sector0ShaderBridge.unpackScreenGlareUv(packed);
+			assertEquals(uv[0], unpacked[0], 2e-3f, "glareU roundtrip error");
+			assertEquals(uv[1], unpacked[1], 2e-3f, "glareV roundtrip error");
+		}
+		assertTrue(Sector0ShaderBridge.packScreenGlareUv(Float.NaN, 0.5f) < 0.0f);
+
+		// Perspective camera at origin looking along -Z (up=+Y, right=+X).
+		Matrix4f vp = new Matrix4f()
+			.perspective((float) Math.toRadians(70.0), 16.0f / 9.0f, 0.1f, 500.0f)
+			.mul(new Matrix4f().lookAt(0f, 0f, 0f, 0f, 0f, -1f, 0f, 1f, 0f));
+
+		float aheadLeftPacked = Sector0ShaderBridge.projectWorldToPackedGlareUv(vp, -6.0, 0.5, -20.0);
+		assertTrue(aheadLeftPacked >= 0.0f, "ahead-left blast must project to valid packed UV");
+		float[] aheadLeftUv = Sector0ShaderBridge.unpackScreenGlareUv(aheadLeftPacked);
+		assertTrue(aheadLeftUv[0] < 0.45f, "ahead-left blast must project to left side of screen, u=" + aheadLeftUv[0]);
+
+		float behindPacked = Sector0ShaderBridge.projectWorldToPackedGlareUv(vp, 0.0, 0.0, +20.0);
+		assertTrue(behindPacked < 0.0f, "blast behind camera (clip.w <= 0) must be rejected with < 0");
+
+		// FLIR/NVG and Artillery Strategic Camera suppress standalone concussion fallback even when glare is active.
+		ConcussionController.shared().reset();
+		ConcussionController.shared().triggerVisualGlare(0.0, 64.0, -20.0, 0.7f, 0.2f, false, false, false);
+		try {
+			assertTrue(ConcussionController.shared().hasAnyPostEffect());
+			assertEquals(null, Sector0ShaderBridge.resolveConcussionFallbackPostEffect(null, true, false, false));
+			assertEquals(null, Sector0ShaderBridge.resolveConcussionFallbackPostEffect(null, false, true, false));
+			assertEquals(null, Sector0ShaderBridge.resolveConcussionFallbackPostEffect(null, false, false, true));
+		} finally {
+			ConcussionController.shared().reset();
+		}
+	}
+
+	@Test
+	void shaderUboRemains57Vec4AndConcussionShaderHandlesLocalizedParams2W() throws Exception {
+		assertEquals(57, Sector0ShaderBridge.UBO_VEC4_COUNT);
+		assertEquals(57 * 16, Sector0ShaderBridge.UBO_SIZE_BYTES);
+		Path shaderPath = Path.of("src/main/resources/assets/sector0/shaders/post/s0_concussion.fsh");
+		String src = Files.readString(shaderPath, StandardCharsets.UTF_8);
+		assertTrue(src.contains("Params2.w"), "s0_concussion.fsh must read localized glare UV from Params2.w");
+		assertTrue(src.contains("OutSize"), "s0_concussion.fsh must aspect-correct radial glare using OutSize");
+		assertTrue(src.contains("exp("), "s0_concussion.fsh must compute smooth radial glare falloff");
+	}
+
+	@Test
+	void seismicShockArrivesBeforeAirBlastAtCloseRangeAndSkipsFarBlasts() {
+		assertEquals(32.0f / BlastWaveScheduler.SEISMIC_SPEED_MPS, BlastWaveScheduler.seismicArrivalDelaySeconds(32.0), 1e-4f);
+
+		BlastWaveScheduler sched = new BlastWaveScheduler();
+		CameraShakeController shake = new CameraShakeController();
+		ConcussionController conc = new ConcussionController();
+
+		// 11.3 kg (155mm HE) explosion 32 m away: seismic delay ~0.020 s, air blast delay ~0.093 s.
+		BlastWaveEvent closeHe = new BlastWaveEvent(
+			new double[] {32.0, 64.0, 0.0},
+			11.3f,
+			new float[] {0.0f, 1.0f, 0.0f},
+			0.0f,
+			BlastWaveEvent.SOURCE_EXPLOSION,
+			600.0f,
+			500
+		);
+		sched.enqueue(closeHe, 0.0, 64.0, 0.0);
+		assertEquals(1, sched.pendingCount());
+
+		// After 0.03 s: seismic ground shock fires while air blast is still in transit (arrived == 0, pending == 1).
+		int arrivedEarly = sched.tick(0.03f, 0.0, 64.0, 0.0, false, shake, conc);
+		assertEquals(0, arrivedEarly, "air wave at 32 m must not arrive by 0.03 s");
+		assertEquals(1, sched.pendingCount(), "pendingCount must stay 1 until air wave arrives");
+		assertEquals(0.0f, conc.intensity(), 1e-6f, "seismic ground shock must not cause concussion");
+		assertEquals(0.0f, shake.trauma(), 1e-6f, "seismic ground shock must not alter blast trauma");
+		ShakeOffset seismicFrame = shake.sample(0.01f);
+		assertTrue(Math.abs(seismicFrame.pitchDeg()) > 0.25f,
+			"seismic shock must produce crisp vertical ground jolt > 0.25 deg, got " + seismicFrame.pitchDeg());
+
+		// After another 0.08 s (total 0.11 s): air wave arrives with directional kick + FOV micro-punch.
+		int arrivedAir = sched.tick(0.08f, 0.0, 64.0, 0.0, false, shake, conc);
+		assertEquals(1, arrivedAir, "air wave at 32 m must arrive by 0.11 s");
+		assertTrue(shake.sampleFovKickDeg(false) > 0.5f,
+			"air blast must trigger noticeable exposed FOV punch, got " + shake.sampleFovKickDeg(false));
+		assertTrue(shake.sampleFovKickDeg(true) <= 1.2f + 1e-5f,
+			"1P optics FOV punch must be capped <= 1.2 deg, got " + shake.sampleFovKickDeg(true));
+
+		// Far 343 m blast (> 75 m seismic max range): zero seismic shake before air wave arrives at 1.0 s.
+		BlastWaveScheduler farSched = new BlastWaveScheduler();
+		CameraShakeController farShake = new CameraShakeController();
+		BlastWaveEvent farHe = new BlastWaveEvent(
+			new double[] {343.0, 64.0, 0.0},
+			45.0f,
+			new float[] {0.0f, 1.0f, 0.0f},
+			0.0f,
+			BlastWaveEvent.SOURCE_EXPLOSION,
+			800.0f,
+			501
+		);
+		farSched.enqueue(farHe, 0.0, 64.0, 0.0);
+		assertEquals(0, farSched.tick(0.50f, 0.0, 64.0, 0.0, false, farShake, null));
+		assertEquals(0.0f, farShake.trauma(), 1e-6f);
+		assertEquals(ShakeOffset.ZERO, farShake.sample(0.016f));
 	}
 }

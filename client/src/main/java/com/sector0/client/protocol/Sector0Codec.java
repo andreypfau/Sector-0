@@ -61,6 +61,7 @@ import com.sector0.client.protocol.Sector0Messages.SpallRay;
 import com.sector0.client.protocol.Sector0Messages.SpectrumPeak;
 import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
+import com.sector0.client.protocol.Sector0Messages.StrategicViewCenter;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
@@ -90,6 +91,7 @@ import java.util.Optional;
 public final class Sector0Codec {
 	public static final int MAX_SEAT_OCCUPANTS = 16;
 	public static final int MAX_RAGDOLL_NPCS = Sector0Limits.MAX_RAGDOLL_NPCS;
+	public static final int CLIENT_MSG_STRATEGIC_VIEW_CENTER = 0x20;
 	private static final int MEDICAL_ZONES_COUNT = 7;
 	private static final int MAX_EW_BW_KHZ = 24_000;
 	private static final int MAX_EW_BONE_LEN = 64;
@@ -225,6 +227,13 @@ public final class Sector0Codec {
 				w.writeU8(0x19);
 				w.writeU32(m.clientNonce());
 			}
+			case StrategicViewCenter m -> {
+				w.writeU8(CLIENT_MSG_STRATEGIC_VIEW_CENTER);
+				w.writeBool(m.active());
+				w.writeU32(m.chunkX());
+				w.writeU32(m.chunkZ());
+				w.writeU8Checked("radius", m.radius());
+			}
 		}
 		return w.finish();
 	}
@@ -312,6 +321,12 @@ public final class Sector0Codec {
 				r.readVec3f("look_dir")
 			);
 			case 0x19 -> new RadioUdpAuthRequest(r.readU32());
+			case CLIENT_MSG_STRATEGIC_VIEW_CENTER -> new StrategicViewCenter(
+				r.readBool("active"),
+				r.readU32(),
+				r.readU32(),
+				r.readU8()
+			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -369,6 +384,9 @@ public final class Sector0Codec {
 				w.writeVec3f("normal", m.normal());
 				w.writeU8(m.kind().wireTag());
 				w.writeOpt(m.hitVehicleId(), (writer, id) -> writer.writeU32(id));
+				w.writeVec3f("in_dir", m.inDir());
+				w.writeF32("caliber_mm", validateNonNegative("caliber_mm", m.caliberMm()));
+				w.writeF32("tnt_eq_kg", validateNonNegative("tnt_eq_kg", m.tntEqKg()));
 			}
 			case XRayHit m -> {
 				w.writeU8(0x06);
@@ -437,8 +455,10 @@ public final class Sector0Codec {
 				w.writeStr("parent_bone", m.parentBone());
 				w.writeVec3f("local_pos", m.localPos());
 				w.writeVec3f("local_normal", m.localNormal());
-				w.writeF32("caliber_mm", m.caliberMm());
+				w.writeF32("caliber_mm", validateNonNegative("caliber_mm", m.caliberMm()));
 				w.writeU8(m.kind().wireTag());
+				w.writeVec3f("local_dir", m.localDir());
+				w.writeU8(validateTagMax("shell_style", m.shellStyle(), 3));
 			}
 			case VehicleCue m -> {
 				w.writeU8(0x10);
@@ -572,7 +592,10 @@ public final class Sector0Codec {
 				r.readVec3d("pos"),
 				r.readVec3f("normal"),
 				ImpactKind.fromWire(r.readU8()),
-				r.readOpt("hit_vehicle_id", Reader::readU32)
+				r.readOpt("hit_vehicle_id", Reader::readU32),
+				r.readVec3f("in_dir"),
+				validateNonNegative("caliber_mm", r.readF32("caliber_mm")),
+				validateNonNegative("tnt_eq_kg", r.readF32("tnt_eq_kg"))
 			);
 			case 0x06 -> decodeXRayHit(r);
 			case 0x07 -> new TurretDetach(
@@ -625,8 +648,10 @@ public final class Sector0Codec {
 				r.readStr("parent_bone"),
 				r.readVec3f("local_pos"),
 				r.readVec3f("local_normal"),
-				r.readF32("caliber_mm"),
-				ImpactKind.fromWire(r.readU8())
+				validateNonNegative("caliber_mm", r.readF32("caliber_mm")),
+				ImpactKind.fromWire(r.readU8()),
+				r.readVec3f("local_dir"),
+				validateTagMax("shell_style", r.readU8(), 3)
 			);
 			case 0x10 -> decodeVehicleCue(r);
 			case 0x11 -> decodeIndirectSolution(r);

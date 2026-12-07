@@ -161,7 +161,9 @@ public abstract class CameraMixin {
 			.orElse(1.0f);
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat == null) {
-			ArtilleryStrategicCamera.shared().deactivate();
+			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
+			stratCam.deactivate();
+			stratCam.clearSavedPlan();
 			sector0$hasSmoothPivot = false;
 			sector0$lastVehicleId = Integer.MIN_VALUE;
 			sector0$lastSeatId = "";
@@ -186,7 +188,9 @@ public abstract class CameraMixin {
 		}
 		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
 		if (vehicle == null || vehicle.isKnockedOut()) {
-			ArtilleryStrategicCamera.shared().deactivate();
+			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
+			stratCam.deactivate();
+			stratCam.clearSavedPlan();
 			sector0$hasSmoothPivot = false;
 			sector0$wasInBoresightOptic = false;
 			sector0$wasInFirstPersonCab = false;
@@ -218,7 +222,9 @@ public abstract class CameraMixin {
 		float viewPitch = this.entity.getViewXRot(partialTick);
 		boolean seatEnclosed = seatDef == null || seatDef.isEnclosed();
 		float concussion = seatEnclosed ? 0.0f : ConcussionController.shared().intensity();
-		ShakeOffset shake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussion, aimSwayMult);
+		ShakeOffset shake = Sector0ClientMod.cameraShake().sampleWithSway(
+			dtS, concussion, aimSwayMult, optics.firstPersonOptics()
+		);
 
 		ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
 		if (stratCam.isActive()) {
@@ -474,21 +480,28 @@ public abstract class CameraMixin {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
 			return;
 		}
-		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
-			return;
-		}
-		if (ArtilleryStrategicCamera.shared().isActive()) {
+		boolean seated = Sector0ClientMod.worldState().localSeat().isPresent();
+		if (seated && ArtilleryStrategicCamera.shared().isActive()) {
 			cir.setReturnValue(ArtilleryStrategicCamera.STRATEGIC_FOV_DEG);
 			return;
 		}
-		OpticsState optics = Sector0ClientMod.opticsState();
-		if (!optics.firstPersonOptics()) {
-			return;
+		float baseFov = cir.getReturnValueF();
+		float outFov = baseFov;
+		boolean firstPersonOptic = false;
+		if (seated) {
+			OpticsState optics = Sector0ClientMod.opticsState();
+			if (optics.firstPersonOptics()) {
+				firstPersonOptic = true;
+				OpticDef optic = Sector0ClientMod.inputController().currentOptic().orElse(null);
+				float divisor = optics.fovDivisor(optic);
+				if (divisor > 1.0f) {
+					outFov = Math.clamp(baseFov / divisor, 1.0f, 170.0f);
+				}
+			}
 		}
-		OpticDef optic = Sector0ClientMod.inputController().currentOptic().orElse(null);
-		float divisor = optics.fovDivisor(optic);
-		if (divisor > 1.0f) {
-			cir.setReturnValue(Math.clamp(cir.getReturnValueF() / divisor, 1.0f, 170.0f));
+		float fovKick = Sector0ClientMod.cameraShake().sampleFovKickDeg(firstPersonOptic);
+		if (fovKick > 1e-4f || outFov != baseFov) {
+			cir.setReturnValue(Math.clamp(outFov + fovKick, 1.0f, 170.0f));
 		}
 	}
 

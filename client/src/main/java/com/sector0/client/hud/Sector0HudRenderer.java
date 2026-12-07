@@ -66,6 +66,7 @@ import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
@@ -121,8 +122,82 @@ public final class Sector0HudRenderer {
 	};
 
 	private static final float SPOT_FEEDBACK_WINDOW_S = 2.0f;
+	private static final float MLRS_BLOOM_MIN = 1.0f;
+	private static final float MLRS_BLOOM_MAX = 3.5f;
+	private static final float MLRS_CONVERGE_MIN_R_PX = 14.0f;
+	private static final float MLRS_CONVERGE_MAX_R_PX = 48.0f;
 	private static float lastObservedReload = 1.0f;
 	private static long readyPulseUntilMs;
+	private static int mlrsBloomVehicleId = Integer.MIN_VALUE;
+	private static float mlrsDirectBloom = MLRS_BLOOM_MIN;
+	private static float mlrsLastYawRad;
+	private static float mlrsLastPitchRad;
+	private static int mlrsLastAmmo = -1;
+	private static long mlrsLastFrameNs;
+	private static OwnHologramCacheKey lastOwnHologramKey;
+	private static SceneData lastOwnHologramScene;
+
+	private record OwnHologramCacheKey(
+		String specId,
+		int viewYawBucket,
+		int turretYawBucket,
+		int turretPitchBucket,
+		int rcwsYawBucket,
+		int rcwsPitchBucket,
+		int deployBucket,
+		int podReloadBucket,
+		int steerBucket,
+		int doorBucket,
+		int leftTrackBucket,
+		int rightTrackBucket,
+		int[] leftWheelBuckets,
+		int[] rightWheelBuckets,
+		int bustleAmmo,
+		int hullAmmo,
+		boolean turretDetached,
+		DamageVisualTier leftTrackTier,
+		DamageVisualTier rightTrackTier,
+		Map<String, ModuleVisualState> visualStates
+	) {
+		@Override
+		public boolean equals(Object o) {
+			if (this == o) return true;
+			if (!(o instanceof OwnHologramCacheKey other)) return false;
+			return viewYawBucket == other.viewYawBucket
+				&& turretYawBucket == other.turretYawBucket
+				&& turretPitchBucket == other.turretPitchBucket
+				&& rcwsYawBucket == other.rcwsYawBucket
+				&& rcwsPitchBucket == other.rcwsPitchBucket
+				&& deployBucket == other.deployBucket
+				&& podReloadBucket == other.podReloadBucket
+				&& steerBucket == other.steerBucket
+				&& doorBucket == other.doorBucket
+				&& leftTrackBucket == other.leftTrackBucket
+				&& rightTrackBucket == other.rightTrackBucket
+				&& bustleAmmo == other.bustleAmmo
+				&& hullAmmo == other.hullAmmo
+				&& turretDetached == other.turretDetached
+				&& Objects.equals(specId, other.specId)
+				&& leftTrackTier == other.leftTrackTier
+				&& rightTrackTier == other.rightTrackTier
+				&& Arrays.equals(leftWheelBuckets, other.leftWheelBuckets)
+				&& Arrays.equals(rightWheelBuckets, other.rightWheelBuckets)
+				&& Objects.equals(visualStates, other.visualStates);
+		}
+
+		@Override
+		public int hashCode() {
+			int h = Objects.hash(
+				specId, viewYawBucket, turretYawBucket, turretPitchBucket,
+				rcwsYawBucket, rcwsPitchBucket, deployBucket, podReloadBucket,
+				steerBucket, doorBucket, leftTrackBucket, rightTrackBucket,
+				bustleAmmo, hullAmmo, turretDetached, leftTrackTier, rightTrackTier, visualStates
+			);
+			h = 31 * h + Arrays.hashCode(leftWheelBuckets);
+			h = 31 * h + Arrays.hashCode(rightWheelBuckets);
+			return h;
+		}
+	}
 
 	public record QuadrantHudInfo(
 		float azimuthDeg,
@@ -756,6 +831,9 @@ public final class Sector0HudRenderer {
 		VehicleSpec spec = va.spec();
 		VehicleState curr = vehicle.currState();
 		long frameNs = Sector0WorldRenderer.frameTimeNs();
+		if (spec.indirectFire() != null && spec.indirectFire().mlrsMode() != MlrsFireMode.NONE) {
+			updateMlrsDirectConvergence(spec, vehicle.vehicleId(), curr, frameNs, client.isPaused());
+		}
 		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(vehicle, va, frameNs);
 		Camera cam = client.gameRenderer.mainCamera();
 		if (cam == null || !cam.isInitialized()) {
@@ -1324,9 +1402,30 @@ public final class Sector0HudRenderer {
 					gfx, font, cx + 64, cy, 34, pitchDeg, minPitchDeg, maxPitchDeg,
 					reticleColor, false, inCabArc ? cabZone.minPitchDeg() : Float.NaN
 				);
+
+				// Live direct-sight convergence ring + cardinal ticks + Russian readiness percentage.
+				float bloomNorm = Math.clamp(
+					(mlrsDirectBloom - MLRS_BLOOM_MIN) / (MLRS_BLOOM_MAX - MLRS_BLOOM_MIN), 0.0f, 1.0f
+				);
+				int convergePct = Math.clamp(Math.round((1.0f - bloomNorm) * 100.0f), 0, 100);
+				float ringR = MLRS_CONVERGE_MIN_R_PX + bloomNorm * (MLRS_CONVERGE_MAX_R_PX - MLRS_CONVERGE_MIN_R_PX);
+				int convCol = convergePct >= 98 ? COLOR_READY : (convergePct >= 65 ? COLOR_WARN : COLOR_ORANGE);
+				int ringCol = withAlpha(convCol, 0.90f);
+				drawPixelCurve(gfx, sampleArcPixels(cx, cy, ringR, -90.0f, 270.0f), ringCol, true);
+				int ir = Math.round(ringR);
+				gfx.verticalLine(cx, cy - ir - 4, cy - ir + 2, ringCol);
+				gfx.verticalLine(cx, cy + ir - 2, cy + ir + 4, ringCol);
+				gfx.horizontalLine(cx - ir - 4, cx - ir + 2, cy, ringCol);
+				gfx.horizontalLine(cx + ir - 2, cx + ir + 4, cy, ringCol);
+
 				if (cabHazard) {
 					gfx.centeredText(font, "ЗОНА КАБИНЫ", cx, cy + 38, COLOR_ALERT);
 				}
+				String convTxt = "СВЕДЕНИЕ " + convergePct + "%";
+				int convW = font.width(convTxt) + 8;
+				int convY = Math.max(50, cy - 60);
+				gfx.fill(cx - convW / 2, convY - 1, cx + convW / 2, convY + 10, PILL_BG);
+				gfx.centeredText(font, convTxt, cx, convY + 1, convCol);
 				return;
 			}
 		}
@@ -1703,33 +1802,69 @@ public final class Sector0HudRenderer {
 			);
 			DamageVisualTier leftTrackTier = resolveLiveTrackTier("left_track", curr.moduleHealth());
 			DamageVisualTier rightTrackTier = resolveLiveTrackTier("right_track", curr.moduleHealth());
-			Map<String, DamageVisualTier> boneDamageTiers = VehicleXRayPipRenderer.buildModuleBoneDamageTiers(spec, visualStates);
 
-			List<InternalBox> internalBoxes = VehicleXRay3DMeshBuilder.buildInternalModules(
-				spec, interp.hullBones(), visualStates,
-				curr.bustleAmmoCount(), curr.hullAmmoCount(), false
-			);
-			ModelBounds bounds = VehicleXRay3DMeshBuilder.computeModelBounds(va.geo(), spec, interp.hullBones());
-			float pipScale = (Math.min(hw, hh) * 0.50f) / Math.max(2.6f, bounds.radiusM());
+			float unitsPerMeter = Float.isFinite(spec.unitsPerMeter()) && spec.unitsPerMeter() > 0.0f
+				? spec.unitsPerMeter()
+				: 16.0f;
+			float wheelStepU = 0.025f * unitsPerMeter;
+			float qViewYawRad = VehicleXRayPipRenderer.quantizeAngleRad(viewYawRad, 2.0f);
+			int viewYawBucket = Math.round((float) Math.toDegrees(viewYawRad) * 0.5f);
+			int turretYawBucket = Math.round((float) Math.toDegrees(curr.turretYawRad()));
+			int turretPitchBucket = Math.round((float) Math.toDegrees(curr.turretPitchRad()));
+			int rcwsYawBucket = Math.round((float) Math.toDegrees(curr.rcwsYawRad()) * 0.5f);
+			int rcwsPitchBucket = Math.round((float) Math.toDegrees(curr.rcwsPitchRad()) * 0.5f);
+			int deployBucket = Math.round(curr.deployProgress() * 50.0f);
+			int podReloadBucket = (curr.extFlags() & Sector0Flags.EXT_FLAG_POD_RELOADING) != 0
+				? Math.round(curr.podReloadProgress() * 50.0f)
+				: 0;
+			int steerBucket = Math.round((float) Math.toDegrees(curr.steerAngleRad()) * 0.5f);
+			Matrix4f doorMat = interp.hullBones().get("door_left");
+			int doorBucket = doorMat != null ? Math.round(doorMat.m00() * 20.0f) : 0;
+			int leftTrackBucket = Math.round(interp.leftTrackDist() * 2.0f);
+			int rightTrackBucket = Math.round(interp.rightTrackDist() * 2.0f);
+			int[] leftWheelBuckets = quantizeWheelBuckets(interp.leftOffsets(), wheelStepU);
+			int[] rightWheelBuckets = quantizeWheelBuckets(interp.rightOffsets(), wheelStepU);
+			boolean turretDetached = (flags & Sector0Flags.FLAG_TURRET_DETACHED) != 0;
 
-			SceneData scene = new SceneData(
-				va,
-				interp.hullBones(),
-				interp.leftOffsets(),
-				interp.rightOffsets(),
-				interp.leftTrackDist(),
-				interp.rightTrackDist(),
-				bounds,
-				internalBoxes,
-				leftTrackTier,
-				rightTrackTier,
-				viewYawRad,
-				viewPitchRad,
-				1.0f,
-				false,
-				null,
-				boneDamageTiers
+			OwnHologramCacheKey cacheKey = new OwnHologramCacheKey(
+				spec.id(), viewYawBucket, turretYawBucket, turretPitchBucket,
+				rcwsYawBucket, rcwsPitchBucket, deployBucket, podReloadBucket,
+				steerBucket, doorBucket, leftTrackBucket, rightTrackBucket,
+				leftWheelBuckets, rightWheelBuckets, curr.bustleAmmoCount(), curr.hullAmmoCount(),
+				turretDetached, leftTrackTier, rightTrackTier, visualStates
 			);
+			SceneData scene;
+			if (cacheKey.equals(lastOwnHologramKey) && lastOwnHologramScene != null) {
+				scene = lastOwnHologramScene;
+			} else {
+				Map<String, DamageVisualTier> boneDamageTiers = VehicleXRayPipRenderer.buildModuleBoneDamageTiers(spec, visualStates);
+				List<InternalBox> internalBoxes = VehicleXRay3DMeshBuilder.buildInternalModules(
+					spec, interp.hullBones(), visualStates,
+					curr.bustleAmmoCount(), curr.hullAmmoCount(), false
+				);
+				ModelBounds bounds = VehicleXRay3DMeshBuilder.computeModelBounds(va.geo(), spec, interp.hullBones());
+				scene = new SceneData(
+					va,
+					interp.hullBones(),
+					VehicleXRayPipRenderer.quantizeOffsets(interp.leftOffsets(), wheelStepU),
+					VehicleXRayPipRenderer.quantizeOffsets(interp.rightOffsets(), wheelStepU),
+					VehicleXRayPipRenderer.quantizeStep(interp.leftTrackDist(), 0.5f),
+					VehicleXRayPipRenderer.quantizeStep(interp.rightTrackDist(), 0.5f),
+					bounds,
+					internalBoxes,
+					leftTrackTier,
+					rightTrackTier,
+					qViewYawRad,
+					viewPitchRad,
+					1.0f,
+					false,
+					null,
+					boneDamageTiers
+				);
+				lastOwnHologramKey = cacheKey;
+				lastOwnHologramScene = scene;
+			}
+			float pipScale = (Math.min(hw, hh) * 0.50f) / Math.max(2.6f, scene.bounds().radiusM());
 			gfx.guiRenderState.addPicturesInPictureState(
 				new OwnTankHologramState(scene, hx, hy, hx + hw, hy + hh, pipScale, null)
 			);
@@ -2034,7 +2169,7 @@ public final class Sector0HudRenderer {
 			cx2 = drawChipIfFits(gfx, font, cx2, row2Y, rightEdge, lrfChip, lrfCol);
 
 			String repChip = repairing
-				? "R РЕМ " + Math.round(Math.clamp(curr.repairProgress(), 0.0f, 1.0f) * 100.0f) + "%"
+				? "R ОТМ " + Math.round(Math.clamp(curr.repairProgress(), 0.0f, 1.0f) * 100.0f) + "%"
 				: (hasDamagedRepairableModule(curr) ? "R РЕМ!" : "R РЕМ");
 			int repCol = repairing ? COLOR_WARN : (hasDamagedRepairableModule(curr) ? COLOR_ORANGE : TEXT_DIM);
 			drawChipIfFits(gfx, font, cx2, row2Y, rightEdge, repChip, repCol);
@@ -2947,6 +3082,98 @@ public final class Sector0HudRenderer {
 		for (int[] pt : pixels) {
 			gfx.fill(pt[0], pt[1], pt[0] + 1, pt[1] + 1, color);
 		}
+	}
+
+	private static int[] quantizeWheelBuckets(float[] offsets, float step) {
+		if (offsets == null || offsets.length == 0 || !Float.isFinite(step) || step <= 0.0f) {
+			return new int[0];
+		}
+		int[] out = new int[offsets.length];
+		for (int i = 0; i < offsets.length; i++) {
+			out[i] = Float.isFinite(offsets[i]) ? Math.round(offsets[i] / step) : 0;
+		}
+		return out;
+	}
+
+	private static void updateMlrsDirectConvergence(
+		VehicleSpec spec,
+		int vehicleId,
+		VehicleState curr,
+		long frameNs,
+		boolean paused
+	) {
+		float yawRad = Float.isFinite(curr.turretYawRad()) ? curr.turretYawRad() : 0.0f;
+		float pitchRad = Float.isFinite(curr.turretPitchRad()) ? curr.turretPitchRad() : 0.0f;
+		int ammo = resolveMlrsAmmoCount(curr);
+		if (vehicleId != mlrsBloomVehicleId || mlrsLastFrameNs == 0L) {
+			mlrsBloomVehicleId = vehicleId;
+			mlrsDirectBloom = 2.0f;
+			mlrsLastYawRad = yawRad;
+			mlrsLastPitchRad = pitchRad;
+			mlrsLastAmmo = ammo;
+			mlrsLastFrameNs = frameNs;
+			return;
+		}
+		float dtS = paused ? 0.0f : Math.clamp((float) ((frameNs - mlrsLastFrameNs) * 1e-9), 0.0f, 0.1f);
+		float dYaw = Math.abs((float) Math.atan2(Math.sin(yawRad - mlrsLastYawRad), Math.cos(yawRad - mlrsLastYawRad)));
+		float dPitch = Math.abs(pitchRad - mlrsLastPitchRad);
+		float[] vel = curr.vel();
+		float speedMps = (float) Math.hypot(vel[0], vel[2]);
+		int ammoDrop = (mlrsLastAmmo >= 0 && ammo < mlrsLastAmmo) ? (mlrsLastAmmo - ammo) : 0;
+		IndirectFireSpec ind = spec.indirectFire();
+		float settleS = (ind != null && Float.isFinite(ind.aimSettleTimeS()) && ind.aimSettleTimeS() > 0.1f)
+			? ind.aimSettleTimeS()
+			: 2.2f;
+		mlrsDirectBloom = stepMlrsDirectBloom(mlrsDirectBloom, dYaw, dPitch, speedMps, ammoDrop, settleS, dtS);
+		mlrsLastYawRad = yawRad;
+		mlrsLastPitchRad = pitchRad;
+		mlrsLastAmmo = ammo;
+		mlrsLastFrameNs = frameNs;
+	}
+
+	static float stepMlrsDirectBloom(
+		float currentBloom,
+		float absDeltaYawRad,
+		float absDeltaPitchRad,
+		float speedMps,
+		int ammoDrop,
+		float aimSettleTimeS,
+		float dtS
+	) {
+		float bloom = Float.isFinite(currentBloom)
+			? Math.clamp(currentBloom, MLRS_BLOOM_MIN, MLRS_BLOOM_MAX)
+			: MLRS_BLOOM_MIN;
+		float slew = (Float.isFinite(absDeltaYawRad) ? Math.abs(absDeltaYawRad) : 0.0f)
+			+ (Float.isFinite(absDeltaPitchRad) ? Math.abs(absDeltaPitchRad) : 0.0f);
+		bloom += slew * 4.5f;
+		if (ammoDrop > 0) {
+			bloom += 0.95f * ammoDrop;
+		}
+		float spd = Float.isFinite(speedMps) ? Math.max(0.0f, speedMps) : 0.0f;
+		float moveFloor = spd > 0.35f
+			? Math.clamp(MLRS_BLOOM_MIN + spd * 0.28f, MLRS_BLOOM_MIN, MLRS_BLOOM_MAX)
+			: MLRS_BLOOM_MIN;
+		float settle = (Float.isFinite(aimSettleTimeS) && aimSettleTimeS > 0.1f) ? aimSettleTimeS : 2.2f;
+		float dt = Float.isFinite(dtS) ? Math.max(0.0f, dtS) : 0.0f;
+		float decay = ((MLRS_BLOOM_MAX - MLRS_BLOOM_MIN) / settle) * dt;
+		bloom = Math.max(moveFloor, Math.min(MLRS_BLOOM_MAX, bloom) - decay);
+		return Math.clamp(bloom, MLRS_BLOOM_MIN, MLRS_BLOOM_MAX);
+	}
+
+	private static int resolveMlrsAmmoCount(VehicleState curr) {
+		int total = Math.max(0, curr.bustleAmmoCount()) + Math.max(0, curr.hullAmmoCount());
+		if (total > 0) {
+			return total;
+		}
+		int[] slots = curr.perSlotAmmo();
+		if (slots != null) {
+			for (int n : slots) {
+				if (n > 0) {
+					total += n;
+				}
+			}
+		}
+		return total;
 	}
 
 	private static void drawShadowedHLine(GuiGraphicsExtractor gfx, int x0, int x1, int y, int color) {

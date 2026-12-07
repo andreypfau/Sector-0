@@ -353,7 +353,7 @@ public final class Sector0Messages {
 	public sealed interface ClientMessage permits
 		VehicleInput, SeatAction, LrfPing, SmokeDeploy, FireExtinguisher,
 		DeployToggle, IndirectAimRequest, IndirectFireOrder, ManualQuadrantInput,
-		SpotTargetRequest, MapTilesRequest,
+		SpotTargetRequest, MapTilesRequest, StrategicViewCenter,
 		RadioDeviceControl, RadioPttState, EwJammerConfig, EwJammerMountAction, RadioUdpAuthRequest {
 	}
 
@@ -636,6 +636,9 @@ public final class Sector0Messages {
 	}
 
 	public record RadioUdpAuthRequest(int clientNonce) implements ClientMessage {
+	}
+
+	public record StrategicViewCenter(boolean active, int chunkX, int chunkZ, int radius) implements ClientMessage {
 	}
 
 	public sealed interface ServerMessage permits
@@ -1111,13 +1114,27 @@ public final class Sector0Messages {
 		double[] pos,
 		float[] normal,
 		ImpactKind kind,
-		Optional<Integer> hitVehicleId
+		Optional<Integer> hitVehicleId,
+		float[] inDir,
+		float caliberMm,
+		float tntEqKg
 	) implements ServerMessage {
+		public ProjectileImpact(
+			int projectileId,
+			double[] pos,
+			float[] normal,
+			ImpactKind kind,
+			Optional<Integer> hitVehicleId
+		) {
+			this(projectileId, pos, normal, kind, hitVehicleId, new float[] {0.0f, -1.0f, 0.0f}, 0.0f, 0.0f);
+		}
+
 		public ProjectileImpact {
 			pos = copyVec3(pos, "pos");
 			normal = copyVec3(normal, "normal");
 			Objects.requireNonNull(kind, "kind");
 			hitVehicleId = Objects.requireNonNull(hitVehicleId, "hitVehicleId");
+			inDir = copyVec3(inDir, "inDir");
 		}
 
 		@Override
@@ -1127,18 +1144,25 @@ public final class Sector0Messages {
 				&& Arrays.equals(pos, other.pos)
 				&& Arrays.equals(normal, other.normal)
 				&& kind == other.kind
-				&& hitVehicleId.equals(other.hitVehicleId);
+				&& hitVehicleId.equals(other.hitVehicleId)
+				&& Arrays.equals(inDir, other.inDir)
+				&& Float.compare(caliberMm, other.caliberMm) == 0
+				&& Float.compare(tntEqKg, other.tntEqKg) == 0;
 		}
 
 		@Override
 		public int hashCode() {
-			return Objects.hash(projectileId, Arrays.hashCode(pos), Arrays.hashCode(normal), kind, hitVehicleId);
+			return Objects.hash(
+				projectileId, Arrays.hashCode(pos), Arrays.hashCode(normal), kind, hitVehicleId,
+				Arrays.hashCode(inDir), caliberMm, tntEqKg
+			);
 		}
 
 		@Override
 		public String toString() {
 			return "ProjectileImpact[projectileId=" + projectileId + ", kind=" + kind
-				+ ", hitVehicleId=" + hitVehicleId + "]";
+				+ ", hitVehicleId=" + hitVehicleId + ", caliberMm=" + caliberMm
+				+ ", tntEqKg=" + tntEqKg + "]";
 		}
 	}
 
@@ -1499,13 +1523,35 @@ public final class Sector0Messages {
 		float[] localPos,
 		float[] localNormal,
 		float caliberMm,
-		ImpactKind kind
+		ImpactKind kind,
+		float[] localDir,
+		int shellStyle
 	) implements ServerMessage {
+		public static final int SHELL_STYLE_KINETIC_AP = 0;
+		public static final int SHELL_STYLE_HEAT = 1;
+		public static final int SHELL_STYLE_HE_BLAST = 2;
+		public static final int SHELL_STYLE_AUTOCANNON_BULLET = 3;
+
+		public VehicleHitDecal(
+			int vehicleId,
+			String parentBone,
+			float[] localPos,
+			float[] localNormal,
+			float caliberMm,
+			ImpactKind kind
+		) {
+			this(
+				vehicleId, parentBone, localPos, localNormal, caliberMm, kind,
+				new float[] {0.0f, 0.0f, -1.0f}, SHELL_STYLE_KINETIC_AP
+			);
+		}
+
 		public VehicleHitDecal {
 			Objects.requireNonNull(parentBone, "parentBone");
 			localPos = copyVec3(localPos, "localPos");
 			localNormal = copyVec3(localNormal, "localNormal");
 			Objects.requireNonNull(kind, "kind");
+			localDir = copyVec3(localDir, "localDir");
 		}
 
 		@Override
@@ -1516,20 +1562,23 @@ public final class Sector0Messages {
 				&& Arrays.equals(localPos, other.localPos)
 				&& Arrays.equals(localNormal, other.localNormal)
 				&& Float.compare(caliberMm, other.caliberMm) == 0
-				&& kind == other.kind;
+				&& kind == other.kind
+				&& Arrays.equals(localDir, other.localDir)
+				&& shellStyle == other.shellStyle;
 		}
 
 		@Override
 		public int hashCode() {
 			return Objects.hash(
-				vehicleId, parentBone, Arrays.hashCode(localPos), Arrays.hashCode(localNormal), caliberMm, kind
+				vehicleId, parentBone, Arrays.hashCode(localPos), Arrays.hashCode(localNormal),
+				caliberMm, kind, Arrays.hashCode(localDir), shellStyle
 			);
 		}
 
 		@Override
 		public String toString() {
 			return "VehicleHitDecal[vehicleId=" + vehicleId + ", parentBone=" + parentBone
-				+ ", caliberMm=" + caliberMm + ", kind=" + kind + "]";
+				+ ", caliberMm=" + caliberMm + ", kind=" + kind + ", shellStyle=" + shellStyle + "]";
 		}
 	}
 

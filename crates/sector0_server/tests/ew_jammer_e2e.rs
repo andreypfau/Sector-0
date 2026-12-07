@@ -30,16 +30,16 @@ use mcrs_minecraft_engine_edge::{
 use mcrs_minecraft_engine_host::{
     DimCells, DimCellsPlugin, DimSubAppHandle, JoinPlaced, JoinRequested, ToDim,
 };
-use mcrs_minecraft_engine_item::{ItemPlugin, Selected, SlotRef, Slots, Stacks};
+use mcrs_minecraft_engine_item::{ItemPlugin, Selected, Slots, Stacks};
 use mcrs_minecraft_engine_player::{PersistedSnapshotExt, PlayerPersistencePlugin};
 use mcrs_minecraft_engine_registries::{
     install_item_table, install_registries, test_corpus, test_item_table,
 };
 use mcrs_minecraft_engine_server::Placement;
 use mcrs_minecraft_engine_shared::{
-    DefaultOpLevel, GameProfile, InboundPlayerDespawn, InboundPlayerPacket, InboundPlayerSpawn,
-    OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket, PacketPayload,
-    PersistedSnapshot, PlayerOpLevel,
+    DefaultGameMode, DefaultOpLevel, GameProfile, InboundPlayerDespawn, InboundPlayerPacket,
+    InboundPlayerSpawn, OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket,
+    PacketPayload, PersistedSnapshot, PlayerOpLevel,
 };
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
@@ -58,7 +58,7 @@ use mcrs_minecraft_engine_world::world::sub_app::{
     DimDespawnQueue, DimSpawnQueue, DimSpawnRequest,
 };
 use mcrs_minecraft_engine_world::world_placement::WorldPlacement;
-use mcrs_minecraft_game_mode::PlayerGameMode;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_game_registries::registry_load::test_registries;
 use mcrs_minecraft_heightmap::{
     MotionHeightmap, NoLeavesHeightmap, SolidHeightmap, SurfaceHeightmap,
@@ -187,6 +187,7 @@ impl TestServer {
             bypasses_player_limit: false,
         }]));
         app.insert_resource(DefaultOpLevel(PlayerOpLevel(0)));
+        app.insert_resource(DefaultGameMode(GameMode::Survival));
 
         app.finish();
         app.world_mut()
@@ -507,24 +508,38 @@ impl TestServer {
         world
             .run_system_once(
                 move |mut commands: bevy_ecs::prelude::Commands,
-                      table: Option<bevy_ecs::prelude::Res<ItemTable>>| {
-                    let stack = item_id.map(|id| {
-                        table.as_deref().map_or_else(
-                            || build_equipment_stack(id),
-                            |t| {
-                                sector0_server::equipment_items::build_equipment_stack_for_table(
-                                    id, t,
-                                )
-                            },
-                        )
-                    });
-                    commands.entity(player).creative_set(
-                        SlotRef {
-                            holder: player,
-                            index: slot,
-                        },
-                        stack,
-                    );
+                      players: bevy_ecs::prelude::Query<Option<&PlayerGameMode>>,
+                      table: Option<bevy_ecs::prelude::Res<ItemTable>>,
+                      vanilla_requests: Option<bevy_ecs::prelude::Res<VanillaInventoryRequests>>,
+                      fallback_source: Option<bevy_ecs::prelude::Res<EquipmentRequestSource>>| {
+                    let game_mode = players.get(player).ok().flatten();
+                    match item_id {
+                        Some(id) => {
+                            let ok = sector0_server::equipment_items::place_equipment_in_slot(
+                                player,
+                                id,
+                                slot,
+                                game_mode,
+                                table.as_deref(),
+                                vanilla_requests.is_some(),
+                                fallback_source.map(|s| s.0),
+                                &mut commands,
+                            );
+                            assert!(ok, "place_equipment_in_slot failed for slot {slot}");
+                        }
+                        None => {
+                            let ok = sector0_server::equipment_items::clear_equipment_slot(
+                                player,
+                                slot as u8,
+                                game_mode,
+                                table.is_some(),
+                                vanilla_requests.is_some(),
+                                fallback_source.map(|s| s.0),
+                                &mut commands,
+                            );
+                            assert!(ok, "clear_equipment_slot failed for slot {slot}");
+                        }
+                    }
                 },
             )
             .expect("set_slot_raw system runs");
@@ -536,27 +551,24 @@ impl TestServer {
         world
             .run_system_once(
                 move |mut commands: bevy_ecs::prelude::Commands,
-                      players: bevy_ecs::prelude::Query<&Slots>,
-                      table: Option<bevy_ecs::prelude::Res<ItemTable>>| {
-                    let slots = players.get(player).expect("player has Slots");
+                      players: bevy_ecs::prelude::Query<(&Slots, Option<&PlayerGameMode>)>,
+                      table: Option<bevy_ecs::prelude::Res<ItemTable>>,
+                      vanilla_requests: Option<bevy_ecs::prelude::Res<VanillaInventoryRequests>>,
+                      fallback_source: Option<bevy_ecs::prelude::Res<EquipmentRequestSource>>| {
+                    let (slots, game_mode) = players.get(player).expect("player has Slots");
                     for idx in 0..36_u16 {
                         if slots.get(usize::from(idx)).is_none() {
-                            let stack = table.as_deref().map_or_else(
-                                || build_equipment_stack(ITEM_ID_TACTICAL_RADIO),
-                                |t| {
-                                    sector0_server::equipment_items::build_equipment_stack_for_table(
-                                        ITEM_ID_TACTICAL_RADIO,
-                                        t,
-                                    )
-                                },
+                            let ok = sector0_server::equipment_items::place_equipment_in_slot(
+                                player,
+                                ITEM_ID_TACTICAL_RADIO,
+                                idx,
+                                game_mode,
+                                table.as_deref(),
+                                vanilla_requests.is_some(),
+                                fallback_source.as_ref().map(|s| s.0),
+                                &mut commands,
                             );
-                            commands.entity(player).creative_set(
-                                SlotRef {
-                                    holder: player,
-                                    index: idx,
-                                },
-                                Some(stack),
-                            );
+                            assert!(ok, "fill slot {idx} failed");
                         }
                     }
                 },
@@ -1314,6 +1326,8 @@ fn enemy_gunfire_destroys_mounted_jammer_at_60_hp_and_clears_jamming() {
     // Dist = 6.0 m -> linear falloff: 60 - 35 * (6 - 4)/4 = 42.5 HP (17.5 HP remaining)
     server.dim_world().write_message(ExplosionRequest {
         center: b_center + GlamDVec3::new(6.0, 0.0, 0.0),
+        in_dir: glam::Vec3::NEG_Y,
+        seed: 1,
         blast_power: 6.0,
         blast_radius_m: 6.0,
         max_crater_depth: 1,
@@ -1336,6 +1350,8 @@ fn enemy_gunfire_destroys_mounted_jammer_at_60_hp_and_clears_jamming() {
 
     server.dim_world().write_message(ExplosionRequest {
         center: b_center + GlamDVec3::new(2.5, 0.0, 0.0),
+        in_dir: glam::Vec3::NEG_Y,
+        seed: 2,
         blast_power: 6.0,
         blast_radius_m: 5.5,
         max_crater_depth: 3,

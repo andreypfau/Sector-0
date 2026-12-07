@@ -19,6 +19,7 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_pose::Pose;
 use sector0_medical::{
     BodyZone, DismembermentKind, LifeState, PlayerMedicalState, apply_zone_damage, step_medical,
@@ -144,11 +145,20 @@ fn build_corpse_ragdoll_msg(
     }
 }
 
+#[inline]
+pub(crate) fn is_invulnerable_gamemode(gm: Option<&PlayerGameMode>) -> bool {
+    matches!(
+        gm,
+        Some(PlayerGameMode(GameMode::Creative | GameMode::Spectator))
+    )
+}
+
 type ImpairedPlayerQuery<'w, 's> = Query<
     'w,
     's,
     (
         &'static PlayerMedical,
+        Option<&'static PlayerGameMode>,
         Option<&'static VehicleOccupant>,
         &'static mut Transform,
         &'static mut TeleportState,
@@ -163,6 +173,7 @@ type MedicalPlayerQuery<'w, 's> = Query<
     (
         Entity,
         &'static Owner,
+        Option<&'static PlayerGameMode>,
         &'static mut Transform,
         &'static mut LastTrackedPos,
         &'static mut PlayerMedical,
@@ -173,8 +184,8 @@ type MedicalPlayerQuery<'w, 's> = Query<
 
 fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
     let dt = f64::from(FIXED_TICK_DT_S);
-    for (med, occupant, mut transform, mut tp_state, mut last_pos) in &mut players {
-        if occupant.is_some() {
+    for (med, gm, occupant, mut transform, mut tp_state, mut last_pos) in &mut players {
+        if occupant.is_some() || is_invulnerable_gamemode(gm) {
             last_pos.0 = Some(transform.translation);
             continue;
         }
@@ -283,19 +294,22 @@ pub(crate) fn step_medical_simulation(
 ) {
     let dt = FIXED_TICK_DT_S;
     let view = world.get(*dimension);
-    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _, _, _)| o.0).collect();
+    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _, _, _, _)| o.0).collect();
     let net_ids: HashMap<Entity, u32> = players
         .iter()
-        .map(|(e, o, _, _, _, _)| (e, player_network_id(o.0) as u32))
+        .map(|(e, o, _, _, _, _, _)| (e, player_network_id(o.0) as u32))
         .collect();
     let mut dirty_players: Vec<Entity> = Vec::new();
 
     for ev in events.read() {
-        let Ok((entity, owner, mut transform, mut last_pos, mut med, occupant)) =
+        let Ok((entity, owner, gm, mut transform, mut last_pos, mut med, occupant)) =
             players.get_mut(ev.player)
         else {
             continue;
         };
+        if is_invulnerable_gamemode(gm) {
+            continue;
+        }
         let outcome = apply_zone_damage(&mut med.0, ev.zone, ev.damage, ev.is_explosive);
         let net_id = player_network_id(owner.0) as u32;
         if !dirty_players.contains(&entity) {
@@ -348,7 +362,17 @@ pub(crate) fn step_medical_simulation(
         }
     }
 
-    for (entity, owner, mut transform, mut last_pos, mut med, occupant) in &mut players {
+    for (entity, owner, gm, mut transform, mut last_pos, mut med, occupant) in &mut players {
+        if is_invulnerable_gamemode(gm) {
+            let healthy = PlayerMedicalState::new();
+            if med.0 != healthy {
+                med.0 = healthy;
+                if !dirty_players.contains(&entity) {
+                    dirty_players.push(entity);
+                }
+            }
+            continue;
+        }
         let prev_life = med.0.life_state;
         let any_bleeding = med.0.zones.iter().any(|z| z.bleeding);
         if !matches!(prev_life, LifeState::Downed { .. }) && !any_bleeding {
@@ -412,7 +436,7 @@ pub(crate) fn step_medical_simulation(
     }
 
     for entity in dirty_players {
-        if let Ok((_, owner, _, _, med, _)) = players.get(entity) {
+        if let Ok((_, owner, _, _, _, med, _)) = players.get(entity) {
             let net_id = player_network_id(owner.0) as u32;
             broadcast_sector0(
                 &mut packets,
@@ -423,8 +447,13 @@ pub(crate) fn step_medical_simulation(
     }
 }
 
-fn override_downed_pose(mut all_impaired: Query<(&PlayerMedical, &mut Pose), With<Player>>) {
-    for (med, mut pose) in &mut all_impaired {
+fn override_downed_pose(
+    mut all_impaired: Query<(&PlayerMedical, Option<&PlayerGameMode>, &mut Pose), With<Player>>,
+) {
+    for (med, gm, mut pose) in &mut all_impaired {
+        if is_invulnerable_gamemode(gm) {
+            continue;
+        }
         match med.0.life_state {
             LifeState::Downed { .. } => {
                 pose.set_if_neq(Pose::Swimming);

@@ -631,6 +631,7 @@ pub struct BallisticHitOutcome {
     pub hit_plate_bone: String,
     pub hit_local_pos: [f32; 3],
     pub hit_local_normal: [f32; 3],
+    pub hit_local_dir: [f32; 3],
 }
 
 /// Timer/DoT transitions emitted by [`step_damage_timers`].
@@ -938,6 +939,9 @@ pub fn resolve_vehicle_hit(
         let hit_local_normal = bones
             .world_normal_to_bone_local(&module_def.parent_bone, ext_hit.normal_world)
             .unwrap_or([0.0, 1.0, 0.0]);
+        let hit_local_dir = bones
+            .world_normal_to_bone_local(&module_def.parent_bone, dir_d.as_vec3())
+            .unwrap_or([0.0, 0.0, -1.0]);
         let kind = if detach_turret || any_catastrophic {
             ImpactKind::TurretToss
         } else if blowout_triggered {
@@ -991,6 +995,7 @@ pub fn resolve_vehicle_hit(
             hit_plate_bone: module_def.parent_bone.clone(),
             hit_local_pos,
             hit_local_normal,
+            hit_local_dir,
         });
     }
 
@@ -1386,6 +1391,9 @@ pub fn resolve_vehicle_hit(
     let hit_local_normal = bones
         .world_normal_to_bone_local(&hit_plate_bone, primary_normal)
         .unwrap_or([0.0, 1.0, 0.0]);
+    let hit_local_dir = bones
+        .world_normal_to_bone_local(&hit_plate_bone, dir_d.as_vec3())
+        .unwrap_or([0.0, 0.0, -1.0]);
 
     let mut module_deltas = Vec::with_capacity(touched_modules.len());
     for idx in touched_modules {
@@ -1430,6 +1438,7 @@ pub fn resolve_vehicle_hit(
         hit_plate_bone,
         hit_local_pos,
         hit_local_normal,
+        hit_local_dir,
     })
 }
 
