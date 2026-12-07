@@ -7,6 +7,9 @@
 pub mod ballistics_plugin;
 pub mod commands;
 pub mod destruct_plugin;
+pub mod indirect_fire;
+pub mod intel_plugin;
+pub mod map_atlas;
 pub mod medical_plugin;
 pub mod net_bridge;
 pub mod npc_plugin;
@@ -19,6 +22,8 @@ use mcrs_minecraft_engine_world::world::sub_app::{AddDimensionPlugins, Dimension
 use ballistics_plugin::Sector0BallisticsPlugin;
 use commands::Sector0CommandsPlugin;
 use destruct_plugin::Sector0DestructPlugin;
+use intel_plugin::Sector0IntelPlugin;
+use map_atlas::Sector0MapAtlasPlugin;
 use medical_plugin::Sector0MedicalPlugin;
 use net_bridge::Sector0NetBridgePlugin;
 use npc_plugin::Sector0NpcPlugin;
@@ -43,6 +48,8 @@ impl Plugin for Sector0ServerPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((
             Sector0NetBridgePlugin,
+            Sector0IntelPlugin,
+            Sector0MapAtlasPlugin,
             Sector0VehiclePlugin,
             Sector0BallisticsPlugin,
             Sector0DestructPlugin,

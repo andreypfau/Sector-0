@@ -6,15 +6,24 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.sector0.client.audio.Sector0AudioEngine.VehicleLoopMix;
+import com.sector0.client.model.VehicleSpec.ChassisKind;
 import com.sector0.client.model.VehicleSpec.EngineKind;
 import com.sector0.client.model.VehicleSpec.NationId;
+import com.sector0.client.model.VehicleSpec.WeaponRole;
+import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.state.ClientWorldState;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import net.minecraft.sounds.SoundEvent;
 import org.junit.jupiter.api.Test;
 
@@ -212,14 +221,47 @@ final class Sector0AudioEngineTest {
 		assertEquals(Sector0AudioEngine.COOKOFF_POP, Sector0AudioEngine.selectVehicleCueSound(VehicleCueKind.COOKOFF_POP));
 
 		Path soundsRoot = Path.of("src/main/resources/assets/sector0/sounds");
+		Path soundsJsonPath = Path.of("src/main/resources/assets/sector0/sounds.json");
+		byte[] rawBytes;
 		String soundsJson;
 		try {
-			soundsJson = Files.readString(Path.of("src/main/resources/assets/sector0/sounds.json"));
+			rawBytes = Files.readAllBytes(soundsJsonPath);
+			soundsJson = new String(rawBytes, StandardCharsets.UTF_8);
 		} catch (java.io.IOException e) {
 			throw new AssertionError("failed to read sounds.json", e);
 		}
+		assertFalse(
+			rawBytes.length >= 3 && (rawBytes[0] & 0xFF) == 0xEF && (rawBytes[1] & 0xFF) == 0xBB && (rawBytes[2] & 0xFF) == 0xBF,
+			"sounds.json MUST be UTF-8 without BOM"
+		);
+		JsonObject root = JsonParser.parseString(soundsJson).getAsJsonObject();
+
+		// Every single entry in sounds.json must resolve to an existing .ogg file and never reference raw German or raw English crew lines.
+		for (Map.Entry<String, JsonElement> entry : root.entrySet()) {
+			String eventKey = entry.getKey();
+			assertFalse(eventKey.startsWith("crew.de."), "raw-German crew.de.* event must not be in sounds.json: " + eventKey);
+			JsonArray soundsArr = entry.getValue().getAsJsonObject().getAsJsonArray("sounds");
+			assertNotNull(soundsArr, "missing sounds array for " + eventKey);
+			assertTrue(soundsArr.size() > 0, "empty sounds array for " + eventKey);
+			for (JsonElement elem : soundsArr) {
+				String name = elem.isJsonPrimitive() ? elem.getAsString() : elem.getAsJsonObject().get("name").getAsString();
+				assertTrue(name.startsWith("sector0:"), "sound must be in sector0 namespace: " + name);
+				String rel = name.substring("sector0:".length());
+				assertFalse(rel.startsWith("crew/de/"), "raw-German asset must not be referenced in sounds.json: " + rel);
+				if (rel.startsWith("crew/usa/")) {
+					assertFalse(
+						rel.endsWith("_1") || rel.endsWith("_2") || rel.endsWith("_3"),
+						"raw-English crew/usa variant must not be referenced in sounds.json: " + rel
+					);
+				}
+				assertTrue(Files.exists(soundsRoot.resolve(rel + ".ogg")),
+					"missing OGG file referenced by sounds.json (" + eventKey + "): " + rel + ".ogg");
+			}
+		}
+
 		for (CrewVoiceKind kind : CrewVoiceKind.values()) {
 			String suffix = kind.name().toLowerCase();
+			boolean usaCompliantOnDisk = kind.wireTag() <= 10;
 			SoundEvent usa = Sector0AudioEngine.selectCrewVoiceSound(NationId.USA, kind);
 			SoundEvent ru = Sector0AudioEngine.selectCrewVoiceSound(NationId.RU, kind);
 			SoundEvent de = Sector0AudioEngine.selectCrewVoiceSound(NationId.DE, kind);
@@ -229,22 +271,55 @@ final class Sector0AudioEngineTest {
 			assertEquals("sector0", usa.location().getNamespace());
 			assertEquals("sector0", ru.location().getNamespace());
 			assertEquals("sector0", de.location().getNamespace());
-			assertEquals("crew.usa." + suffix, usa.location().getPath());
 			assertEquals("crew.ru." + suffix, ru.location().getPath());
-			assertEquals("crew.usa." + suffix, de.location().getPath());
+			assertTrue(root.has(ru.location().getPath()), "missing sounds.json key: " + ru.location().getPath());
+			assertTrue(root.has(usa.location().getPath()), "missing sounds.json key: " + usa.location().getPath());
+			assertTrue(root.has(de.location().getPath()), "missing sounds.json key: " + de.location().getPath());
+			if (usaCompliantOnDisk) {
+				assertEquals("crew.usa." + suffix, usa.location().getPath());
+				assertEquals("crew.usa." + suffix, de.location().getPath());
+				assertNotEquals(usa.location(), ru.location());
+				assertTrue(Files.exists(soundsRoot.resolve("crew/usa/" + suffix + ".ogg")),
+					"missing compliant USA OGG file for " + suffix);
+			} else {
+				// 11..17 crew/usa/*_1..3 are raw English -> must route cleanly to compliant Russian crew.ru.*
+				assertEquals("crew.ru." + suffix, usa.location().getPath());
+				assertEquals("crew.ru." + suffix, de.location().getPath());
+				assertFalse(root.has("crew.usa." + suffix),
+					"raw-English crew.usa." + suffix + " must NOT be registered in sounds.json");
+			}
 			assertFalse(de.location().getPath().startsWith("crew.de."),
 				"DE must not route to raw-German crew.de.* assets");
-			assertNotEquals(usa.location(), ru.location());
-			assertTrue(Files.exists(soundsRoot.resolve("crew/usa/" + suffix + ".ogg")),
-				"missing USA OGG file for " + suffix);
-			assertFalse(soundsJson.contains("\"sector0:crew/usa/" + suffix + "_2\""),
-				"raw-English crew/usa/" + suffix + "_2 must not be referenced in sounds.json");
-			assertFalse(soundsJson.contains("\"sector0:crew/usa/" + suffix + "_3\""),
-				"raw-English crew/usa/" + suffix + "_3 must not be referenced in sounds.json");
 			for (int variant = 1; variant <= 3; variant++) {
 				assertTrue(Files.exists(soundsRoot.resolve("crew/ru/" + suffix + "_" + variant + ".ogg")),
 					"missing RU OGG file for " + suffix + "_" + variant);
 			}
+		}
+
+		// Verify all 16 new artillery/MLRS/wheeled/UI SoundEvents exist in sounds.json and on disk.
+		SoundEvent[] phase5Events = {
+			Sector0AudioEngine.HOWITZER_155_EXT,
+			Sector0AudioEngine.HOWITZER_155_INT,
+			Sector0AudioEngine.SHELL_WHISTLE,
+			Sector0AudioEngine.IMPACT_HEAVY,
+			Sector0AudioEngine.SMOKE_BURST,
+			Sector0AudioEngine.CASING_152_CLANG,
+			Sector0AudioEngine.SPADE_HYDRAULICS,
+			Sector0AudioEngine.GRAD_LAUNCH,
+			Sector0AudioEngine.HIMARS_LAUNCH,
+			Sector0AudioEngine.ROCKET_FLYBY,
+			Sector0AudioEngine.IMPACT_GRAD,
+			Sector0AudioEngine.CRANE_RELOAD,
+			Sector0AudioEngine.TIRES_ROLL,
+			Sector0AudioEngine.TIRE_BLOWOUT,
+			Sector0AudioEngine.SPOT_HIT,
+			Sector0AudioEngine.SPOT_MISS
+		};
+		for (SoundEvent ev : phase5Events) {
+			assertNotNull(ev);
+			assertEquals("sector0", ev.location().getNamespace());
+			assertTrue(root.has(ev.location().getPath()),
+				"missing Phase 5 SFX key in sounds.json: " + ev.location().getPath());
 		}
 
 		String[] newSfxFiles = {
@@ -261,6 +336,66 @@ final class Sector0AudioEngineTest {
 		for (String rel : newSfxFiles) {
 			assertTrue(Files.exists(soundsRoot.resolve(rel)), "missing OGG file: " + rel);
 		}
+	}
+
+	@Test
+	void routesArtilleryMlrsWheeledImpactsTransitionsAndSpotFeedbackAudio() {
+		// Weapon fire routing: MLRS rockets, artillery howitzers, and existing MBT cannons.
+		assertEquals(Sector0AudioEngine.GRAD_LAUNCH,
+			Sector0AudioEngine.selectFireSound(122.0f, WeaponRole.MLRS_LAUNCHER, true, false));
+		assertEquals(Sector0AudioEngine.HIMARS_LAUNCH,
+			Sector0AudioEngine.selectFireSound(227.0f, WeaponRole.MLRS_LAUNCHER, true, true));
+		assertEquals(Sector0AudioEngine.HOWITZER_155_INT,
+			Sector0AudioEngine.selectFireSound(155.0f, WeaponRole.ARTILLERY_HOWITZER, false, true));
+		assertEquals(Sector0AudioEngine.HOWITZER_155_EXT,
+			Sector0AudioEngine.selectFireSound(152.0f, WeaponRole.ARTILLERY_HOWITZER, false, false));
+		assertEquals(Sector0AudioEngine.CANNON_120MM_INT,
+			Sector0AudioEngine.selectFireSound(120.0f, WeaponRole.MAIN_CANNON, false, true));
+		assertEquals(Sector0AudioEngine.CANNON_120MM_EXT,
+			Sector0AudioEngine.selectFireSound(125.0f, WeaponRole.MAIN_CANNON, false, false));
+
+		// Impact & smoke routing.
+		assertEquals(Sector0AudioEngine.IMPACT_GRAD,
+			Sector0AudioEngine.selectImpactSound(ImpactKind.TERRAIN_BLAST, 122.0f, true, 8.5f));
+		assertEquals(Sector0AudioEngine.IMPACT_HEAVY,
+			Sector0AudioEngine.selectImpactSound(ImpactKind.TERRAIN_BLAST, 227.0f, true, 11.5f));
+		assertEquals(Sector0AudioEngine.IMPACT_HEAVY,
+			Sector0AudioEngine.selectImpactSound(ImpactKind.TERRAIN_BLAST, 155.0f, false, 10.5f));
+		assertEquals(Sector0AudioEngine.IMPACT_PEN,
+			Sector0AudioEngine.selectImpactSound(ImpactKind.TERRAIN_BLAST, 152.0f, false, 2.4f));
+		assertEquals(Sector0AudioEngine.SMOKE_BURST, Sector0AudioEngine.selectSmokeSound(15.0f, true));
+		assertEquals(Sector0AudioEngine.SMOKE_LAUNCH, Sector0AudioEngine.selectSmokeSound(6.5f, true));
+		assertEquals(null, Sector0AudioEngine.selectSmokeSound(3.4f, false));
+
+		// Wheeled vs tracked rolling loop.
+		assertEquals(Sector0AudioEngine.TIRES_ROLL, Sector0AudioEngine.selectRollingLoopSound(ChassisKind.WHEELED));
+		assertEquals(Sector0AudioEngine.TRACKS_ROLL, Sector0AudioEngine.selectRollingLoopSound(ChassisKind.TRACKED));
+
+		// Deploy/undeploy hydraulics & MLRS crane reload rising edges.
+		assertEquals(Sector0AudioEngine.SPADE_HYDRAULICS,
+			Sector0AudioEngine.selectExtFlagTransitionSound(0, Sector0Flags.EXT_FLAG_DEPLOYING));
+		assertEquals(Sector0AudioEngine.SPADE_HYDRAULICS,
+			Sector0AudioEngine.selectExtFlagTransitionSound(Sector0Flags.EXT_FLAG_DEPLOYED, Sector0Flags.EXT_FLAG_UNDEPLOYING));
+		assertEquals(null,
+			Sector0AudioEngine.selectExtFlagTransitionSound(Sector0Flags.EXT_FLAG_DEPLOYING, Sector0Flags.EXT_FLAG_DEPLOYING));
+		assertEquals(Sector0AudioEngine.CRANE_RELOAD,
+			Sector0AudioEngine.selectExtFlagTransitionSound(0, Sector0Flags.EXT_FLAG_POD_RELOADING));
+
+		// Spot feedback UI pings.
+		assertEquals(Sector0AudioEngine.SPOT_HIT, Sector0AudioEngine.selectSpotFeedbackSound(true));
+		assertEquals(Sector0AudioEngine.SPOT_MISS, Sector0AudioEngine.selectSpotFeedbackSound(false));
+
+		// Incoming burning rocket flyby, descending artillery whistle, and 152mm brass casing clang.
+		assertEquals(Sector0AudioEngine.ROCKET_FLYBY,
+			Sector0AudioEngine.selectIncomingProjectileSound(true, 122.0f, 30.0f, 40.0));
+		assertEquals(Sector0AudioEngine.SHELL_WHISTLE,
+			Sector0AudioEngine.selectIncomingProjectileSound(false, 155.0f, -45.0f, 60.0));
+		assertEquals(null,
+			Sector0AudioEngine.selectIncomingProjectileSound(false, 155.0f, -12.0f, 60.0));
+		assertEquals(null,
+			Sector0AudioEngine.selectIncomingProjectileSound(false, 120.0f, -45.0f, 60.0));
+		assertEquals(Sector0AudioEngine.CASING_152_CLANG, Sector0AudioEngine.selectCasingBounceSound(152.0f));
+		assertEquals(null, Sector0AudioEngine.selectCasingBounceSound(120.0f));
 	}
 
 	@Test

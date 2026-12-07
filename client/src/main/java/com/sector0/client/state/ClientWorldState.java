@@ -7,14 +7,19 @@ import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.DetachedTurretSim.HullObstacleObb;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
+import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
+import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateEntry;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
@@ -22,6 +27,8 @@ import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
+import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
+import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
@@ -54,6 +61,7 @@ public final class ClientWorldState {
 	private static final float GRAVITY_MPS2 = 9.81f;
 	private static final float SMOKE_DRAG_PER_S = 1.2f;
 	private static final float PROJECTILE_MAX_AGE_S = 10.0f;
+	private static final float LONG_FLIGHT_PROJECTILE_MAX_AGE_S = 65.0f;
 	private static final int MAX_PROJECTILES = 512;
 	private static final int MAX_SMOKE_CLOUDS = 256;
 	private static final int MAX_PENDING_EVENTS = 512;
@@ -101,6 +109,13 @@ public final class ClientWorldState {
 		private final double originZ;
 		private final long spawnTimeNs;
 		private final float dragCoeff;
+		private final float motorBurnS;
+		private final float motorAccelMps2;
+		private final int guidanceMode;
+		private final String projectileModelId;
+		private final float renderScale;
+		private final float maxFlightTimeS;
+		private int flightPhase;
 		private double prevX;
 		private double prevY;
 		private double prevZ;
@@ -123,7 +138,15 @@ public final class ClientWorldState {
 			this.originY = origin[1];
 			this.originZ = origin[2];
 			this.spawnTimeNs = spawnTimeNs;
-			this.dragCoeff = spawn.caliberMm() >= 40.0f ? 0.00018f : 0.00045f;
+			this.dragCoeff = spawn.dragCoeff();
+			this.motorBurnS = spawn.motorBurnS();
+			this.motorAccelMps2 = spawn.motorAccelMps2();
+			this.guidanceMode = spawn.guidanceMode();
+			this.projectileModelId = spawn.projectileModelId();
+			this.renderScale = spawn.renderScale();
+			this.maxFlightTimeS = (this.motorBurnS > 0.0f || this.guidanceMode != 0 || this.caliberMm >= 120.0f)
+				? LONG_FLIGHT_PROJECTILE_MAX_AGE_S
+				: PROJECTILE_MAX_AGE_S;
 			this.prevX = origin[0];
 			this.prevY = origin[1];
 			this.prevZ = origin[2];
@@ -135,22 +158,60 @@ public final class ClientWorldState {
 			this.vz = vel[2];
 		}
 
+		void applyUpdate(ProjectileUpdateEntry update) {
+			double[] pos = update.pos();
+			float[] vel = update.vel();
+			prevX = x;
+			prevY = y;
+			prevZ = z;
+			x = pos[0];
+			y = pos[1];
+			z = pos[2];
+			vx = vel[0];
+			vy = vel[1];
+			vz = vel[2];
+			flightPhase = update.flightPhase();
+		}
+
 		void step(float dt) {
 			prevX = x;
 			prevY = y;
 			prevZ = z;
-			x += vx * (double) dt;
-			y += vy * (double) dt;
-			z += vz * (double) dt;
-			vy -= GRAVITY_MPS2 * dt;
-			float speed = (float) Math.sqrt(vx * vx + vy * vy + vz * vz);
-			if (speed > 1e-3f && dragCoeff > 0.0f) {
-				float dragFactor = Math.clamp(1.0f - dragCoeff * speed * dt, 0.5f, 1.0f);
-				vx *= dragFactor;
-				vy *= dragFactor;
-				vz *= dragFactor;
+			float prevAge = ageSeconds;
+			float prevVx = vx;
+			float prevVy = vy;
+			float prevVz = vz;
+			float speed = (float) Math.sqrt(prevVx * prevVx + prevVy * prevVy + prevVz * prevVz);
+			float nextVx = prevVx;
+			float nextVy = prevVy;
+			float nextVz = prevVz;
+			// Match server step_guided_projectile: longitudinal rocket thrust along live velocity vector during motor burn.
+			if (Float.isFinite(motorBurnS) && prevAge < motorBurnS
+				&& Float.isFinite(motorAccelMps2) && motorAccelMps2 > 0.0f
+				&& speed > 1e-3f) {
+				float burnDt = Math.min(dt, motorBurnS - prevAge);
+				if (burnDt > 0.0f) {
+					float dv = motorAccelMps2 * burnDt;
+					float invSpd = 1.0f / speed;
+					nextVx += prevVx * invSpd * dv;
+					nextVy += prevVy * invSpd * dv;
+					nextVz += prevVz * invSpd * dv;
+				}
 			}
-			ageSeconds += dt;
+			if (speed > 1e-3f && Float.isFinite(dragCoeff) && dragCoeff > 0.0f) {
+				float dragFactor = 1.0f / (1.0f + dragCoeff * speed * dt);
+				nextVx *= dragFactor;
+				nextVy *= dragFactor;
+				nextVz *= dragFactor;
+			}
+			nextVy -= GRAVITY_MPS2 * dt;
+			x += (prevVx + nextVx) * 0.5 * (double) dt;
+			y += (prevVy + nextVy) * 0.5 * (double) dt;
+			z += (prevVz + nextVz) * 0.5 * (double) dt;
+			vx = nextVx;
+			vy = nextVy;
+			vz = nextVz;
+			ageSeconds = prevAge + dt;
 		}
 
 		public int projectileId() {
@@ -187,6 +248,38 @@ public final class ClientWorldState {
 
 		public float dragCoeff() {
 			return dragCoeff;
+		}
+
+		public float motorBurnS() {
+			return motorBurnS;
+		}
+
+		public float motorAccelMps2() {
+			return motorAccelMps2;
+		}
+
+		public int guidanceMode() {
+			return guidanceMode;
+		}
+
+		public String projectileModelId() {
+			return projectileModelId;
+		}
+
+		public float renderScale() {
+			return renderScale;
+		}
+
+		public float maxFlightTimeS() {
+			return maxFlightTimeS;
+		}
+
+		public int flightPhase() {
+			return flightPhase;
+		}
+
+		public boolean isMotorBurning() {
+			return motorBurnS > 0.0f && ageSeconds <= motorBurnS;
 		}
 
 		public double distanceTraveledM() {
@@ -370,12 +463,17 @@ public final class ClientWorldState {
 	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileImpact> pendingImpactEvents = new ArrayDeque<>();
 	private final ArrayDeque<VehicleCue> pendingCueEvents = new ArrayDeque<>();
+	private final ArrayDeque<BackblastEvent> pendingBackblastEvents = new ArrayDeque<>();
+	private final ArrayDeque<MapTileChunk> pendingMapTileChunks = new ArrayDeque<>();
 	private final List<Runnable> clearListeners = new ArrayList<>();
 	private final List<Consumer<ServerMessage>> applyListeners = new ArrayList<>();
 
 	private int localPlayerEntityId = Integer.MIN_VALUE;
 	private SeatBinding localSeat;
 	private ActiveXRayHit activeXRay;
+	private IndirectSolution latestIndirectSolution;
+	private TacticalMapSnapshot latestTacticalMapSnapshot;
+	private SpotFeedback latestSpotFeedback;
 
 	public void setLocalPlayerEntityId(int localPlayerEntityId) {
 		this.localPlayerEntityId = localPlayerEntityId;
@@ -498,6 +596,19 @@ public final class ClientWorldState {
 					}
 				}
 			}
+			case IndirectSolution m -> latestIndirectSolution = m;
+			case TacticalMapSnapshot m -> latestTacticalMapSnapshot = m;
+			case ProjectileUpdateBatch m -> {
+				for (ProjectileUpdateEntry update : m.updates()) {
+					ActiveProjectile proj = projectiles.get(update.projectileId());
+					if (proj != null) {
+						proj.applyUpdate(update);
+					}
+				}
+			}
+			case BackblastEvent m -> pushBounded(pendingBackblastEvents, m, MAX_PENDING_EVENTS);
+			case SpotFeedback m -> latestSpotFeedback = m;
+			case MapTileChunk m -> pushBounded(pendingMapTileChunks, m, MAX_PENDING_EVENTS);
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);
@@ -608,7 +719,7 @@ public final class ClientWorldState {
 		while (projIt.hasNext()) {
 			ActiveProjectile p = projIt.next();
 			p.step(dtSeconds);
-			if (p.ageSeconds() >= PROJECTILE_MAX_AGE_S) {
+			if (p.ageSeconds() >= p.maxFlightTimeS()) {
 				projIt.remove();
 			}
 		}
@@ -641,8 +752,13 @@ public final class ClientWorldState {
 		pendingShotEvents.clear();
 		pendingImpactEvents.clear();
 		pendingCueEvents.clear();
+		pendingBackblastEvents.clear();
+		pendingMapTileChunks.clear();
 		localSeat = null;
 		activeXRay = null;
+		latestIndirectSolution = null;
+		latestTacticalMapSnapshot = null;
+		latestSpotFeedback = null;
 		for (Runnable listener : clearListeners) {
 			listener.run();
 		}
@@ -734,6 +850,26 @@ public final class ClientWorldState {
 
 	public List<VehicleCue> drainPendingCueEvents() {
 		return drainQueue(pendingCueEvents);
+	}
+
+	public Optional<IndirectSolution> latestIndirectSolution() {
+		return Optional.ofNullable(latestIndirectSolution);
+	}
+
+	public Optional<TacticalMapSnapshot> latestTacticalMapSnapshot() {
+		return Optional.ofNullable(latestTacticalMapSnapshot);
+	}
+
+	public Optional<SpotFeedback> latestSpotFeedback() {
+		return Optional.ofNullable(latestSpotFeedback);
+	}
+
+	public List<BackblastEvent> drainPendingBackblastEvents() {
+		return drainQueue(pendingBackblastEvents);
+	}
+
+	public List<MapTileChunk> drainPendingMapTileChunks() {
+		return drainQueue(pendingMapTileChunks);
 	}
 
 	private static <T> void pushBounded(ArrayDeque<T> deque, T item, int max) {

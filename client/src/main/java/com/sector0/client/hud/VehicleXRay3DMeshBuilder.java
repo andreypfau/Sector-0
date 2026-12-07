@@ -302,6 +302,18 @@ public final class VehicleXRay3DMeshBuilder {
 				case FUEL_TANK -> buildFuelTank(out, mod.id(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode);
 				case CANNON_BARREL -> buildCannonBarrel(out, mod.id(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode);
 				case OPTICS -> buildOpticsAssembly(out, mod.id(), worldCenter, boneRot, sx, sy, sz, st, hitcamMode);
+				case ROCKET_POD -> {
+					float fillRatio = resolveAmmoFillRatio(spec, mod, bustleAmmoCount, hullAmmoCount);
+					buildAmmoRackShells(out, mod.id(), worldCenter, boneRot, sx, sy, sz, fillRatio, st, hitcamMode);
+				}
+				case WHEEL_TIRE, STABILIZER_JACK, FIRE_CONTROL_COMPUTER -> {
+					int base = mod.kind() == ModuleKind.FIRE_CONTROL_COMPUTER ? 0xFF6CC8E0 : COL_INTACT_ACCENT;
+					int col = resolvePartColor(base, st, hitcamMode, 1.0f);
+					int outline = resolveOutlineColor(st, hitcamMode);
+					boolean hi = st.highlightedByHit() || st.tier() != DamageVisualTier.INTACT;
+					addLocalBox(out, mod.id(), mod.kind(), worldCenter, boneRot, 0.0f, 0.0f, 0.0f,
+						boneRot, sx * 0.90f, sy * 0.90f, sz * 0.90f, col, outline, false, hi);
+				}
 			}
 		}
 		return out;

@@ -21,6 +21,17 @@ public final class Sector0Flags {
 	public static final int FLAG_IR_SPOTLIGHT = 1 << 14;
 	public static final int FLAG_HUNTER_KILLER = 1 << 15;
 
+	public static final int EXT_FLAG_DEPLOYING = 1 << 0;
+	public static final int EXT_FLAG_DEPLOYED = 1 << 1;
+	public static final int EXT_FLAG_UNDEPLOYING = 1 << 2;
+	public static final int EXT_FLAG_CAB_HAZARD = 1 << 3;
+	public static final int EXT_FLAG_MRSI_ACTIVE = 1 << 4;
+	public static final int EXT_FLAG_SALVO_ACTIVE = 1 << 5;
+	public static final int EXT_FLAG_POD_RELOADING = 1 << 6;
+	public static final int EXT_FLAG_FCC_DISABLED = 1 << 7;
+	public static final int EXT_FLAG_JACK_DISABLED = 1 << 8;
+	public static final int EXT_FLAG_POD_DISABLED = 1 << 9;
+
 	public static final int CREW_DRIVER = 1 << 0;
 	public static final int CREW_GUNNER = 1 << 1;
 	public static final int CREW_LOADER = 1 << 2;

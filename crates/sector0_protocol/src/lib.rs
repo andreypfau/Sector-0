@@ -11,7 +11,7 @@ pub mod messages;
 pub const CHANNEL: &str = "sector0:v1";
 
 /// Big-endian binary protocol version prefixed to every `sector0:v1` frame.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 pub use codec::{ProtocolError, decode_client, decode_server, encode_client, encode_server};
 pub use messages::*;

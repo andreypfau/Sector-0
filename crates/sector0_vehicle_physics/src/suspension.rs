@@ -1,6 +1,28 @@
 use glam::{DVec3, Quat, Vec3};
 use sector0_data::vehicle::TrackSideDef;
 
+/// Ground material traction & rolling-resistance classification for wheeled running gear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SurfaceGripClass {
+    Paved,
+    #[default]
+    Dirt,
+    Soft,
+    MudCrater,
+}
+
+impl SurfaceGripClass {
+    /// Returns `(longitudinal_grip, lateral_grip, rolling_resistance)` per Sector-0 surface table.
+    pub const fn grip_params(self) -> (f32, f32, f32) {
+        match self {
+            Self::Paved => (1.0, 1.0, 0.018),
+            Self::Dirt => (0.80, 0.75, 0.045),
+            Self::Soft => (0.62, 0.58, 0.080),
+            Self::MudCrater => (0.42, 0.45, 0.135),
+        }
+    }
+}
+
 /// Terrain and solid-block query interface implemented by servers and tests.
 pub trait VoxelSolidQuery {
     /// Returns the highest solid surface Y at `(x, z)` at or below `y_start` within `max_drop`.
@@ -8,6 +30,11 @@ pub trait VoxelSolidQuery {
 
     /// Returns whether voxel cell `(bx, by, bz)` is solid.
     fn is_solid(&self, bx: i32, by: i32, bz: i32) -> bool;
+
+    /// Returns the traction/rolling-resistance class of voxel cell `(x, y, z)`.
+    fn surface_grip(&self, _x: i32, _y: i32, _z: i32) -> SurfaceGripClass {
+        SurfaceGripClass::Dirt
+    }
 }
 
 /// Aggregated force and torque output from one track side's roadwheel springs.
@@ -30,6 +57,209 @@ const COMPRESSION_DAMPING_MULT: f32 = 1.45;
 const REBOUND_DAMPING_MULT: f32 = 1.0;
 /// 7-point normalized longitudinal rim offsets (`dz / R`) for the circular wheel-envelope MAX.
 const CIRCULAR_ENVELOPE_Z_FRACS: [f32; 7] = [-1.0, -0.75, -0.4, 0.0, 0.4, 0.75, 1.0];
+
+/// Per-wheel geometry and suspension spring-damper inputs for [`solve_single_wheel`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SingleWheelParams {
+    pub local_x: f32,
+    pub local_y_rest: f32,
+    pub local_z: f32,
+    pub wheel_radius_m: f32,
+    pub lateral_sample_dx: f32,
+    pub travel_up_u: f32,
+    pub travel_down_u: f32,
+    pub u_per_m: f32,
+    pub stiffness_kn_m: f32,
+    pub damping_kn_s_m: f32,
+    pub preload_kn: f32,
+    pub dt_sub: f32,
+}
+
+/// Contact, compression, and force/torque output from one wheel's 7-point circular envelope probe.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SingleWheelResult {
+    pub grounded: bool,
+    pub offset_u: f32,
+    pub force_world_kn: Vec3,
+    pub torque_world_kn_m: Vec3,
+    pub contact_world: DVec3,
+    pub ground_y: f64,
+}
+
+/// Evaluates one wheel (tracked roadwheel or independent wheeled hub) using the 7-point circular
+/// rim envelope, optional lateral rim probes, rate-limited droop/compression, and progressive
+/// bump-stop spring-damper forces.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_single_wheel(
+    params: &SingleWheelParams,
+    prev_offset_u: f32,
+    chassis_pos: DVec3,
+    chassis_rot: Quat,
+    linear_vel: Vec3,
+    angular_vel: Vec3,
+    world: &impl VoxelSolidQuery,
+) -> SingleWheelResult {
+    let travel_up_u = params.travel_up_u.max(0.0);
+    let travel_down_u = params.travel_down_u.max(0.0);
+    let u_per_m = params.u_per_m;
+    let travel_up_m = travel_up_u / u_per_m;
+    let travel_down_m = travel_down_u / u_per_m;
+    let safe_dt = params.dt_sub.max(0.0);
+    let max_droop_step_u = MAX_DROOP_RATE_U_PER_S * safe_dt;
+    let max_comp_step_u = MAX_COMPRESS_RATE_U_PER_S * safe_dt;
+
+    let prev_u = if prev_offset_u.is_finite() {
+        prev_offset_u.clamp(-travel_down_u, travel_up_u)
+    } else {
+        0.0
+    };
+    let step_wheel_offset = |target_u: f32| -> f32 {
+        let clamped = target_u.clamp(-travel_down_u, travel_up_u);
+        if clamped < prev_u {
+            (prev_u - max_droop_step_u).max(clamped)
+        } else {
+            (prev_u + max_comp_step_u).min(clamped)
+        }
+    };
+
+    if !params.local_x.is_finite()
+        || !params.local_y_rest.is_finite()
+        || !params.local_z.is_finite()
+    {
+        return SingleWheelResult {
+            grounded: false,
+            offset_u: 0.0,
+            force_world_kn: Vec3::ZERO,
+            torque_world_kn_m: Vec3::ZERO,
+            contact_world: chassis_pos,
+            ground_y: f64::NEG_INFINITY,
+        };
+    }
+
+    let step_probe_m = 1.25_f64;
+    let max_drop_m = step_probe_m + f64::from(travel_down_m) + 0.35;
+
+    let r_world = chassis_rot * Vec3::new(params.local_x, params.local_y_rest, params.local_z);
+    let contact_rest_world = chassis_pos + r_world.as_dvec3();
+    let roof_clamp_y = contact_rest_world.y + step_probe_m;
+
+    // 7-point circular wheel-rim envelope MAX (+ optional lateral rim check at dz = 0):
+    // rim_lift(dz) = R - sqrt(max(0, R^2 - dz^2)), eff_ground_y = ground_y - rim_lift(dz).
+    let wheel_radius_m = params.wheel_radius_m;
+    let mut max_eff_ground_y = f64::NEG_INFINITY;
+    for frac in CIRCULAR_ENVELOPE_Z_FRACS {
+        let dz = wheel_radius_m * frac;
+        let rim_lift =
+            f64::from(wheel_radius_m - (wheel_radius_m * wheel_radius_m - dz * dz).max(0.0).sqrt());
+        let sample_r =
+            chassis_rot * Vec3::new(params.local_x, params.local_y_rest, params.local_z + dz);
+        let sample_world = chassis_pos + sample_r.as_dvec3();
+        let probe_top = (sample_world.y + step_probe_m).min(roof_clamp_y);
+        if let Some(gy) = world
+            .surface_height_below(sample_world.x, probe_top, sample_world.z, max_drop_m)
+            .filter(|y| y.is_finite() && *y <= roof_clamp_y + 1e-4)
+        {
+            max_eff_ground_y = max_eff_ground_y.max(gy - rim_lift);
+        }
+    }
+    if params.lateral_sample_dx > 0.02 {
+        for dx in [-params.lateral_sample_dx, params.lateral_sample_dx] {
+            let sample_r =
+                chassis_rot * Vec3::new(params.local_x + dx, params.local_y_rest, params.local_z);
+            let sample_world = chassis_pos + sample_r.as_dvec3();
+            let probe_top = (sample_world.y + step_probe_m).min(roof_clamp_y);
+            if let Some(gy) = world
+                .surface_height_below(sample_world.x, probe_top, sample_world.z, max_drop_m)
+                .filter(|y| y.is_finite() && *y <= roof_clamp_y + 1e-4)
+            {
+                max_eff_ground_y = max_eff_ground_y.max(gy);
+            }
+        }
+    }
+
+    if !max_eff_ground_y.is_finite() {
+        return SingleWheelResult {
+            grounded: false,
+            offset_u: step_wheel_offset(-travel_down_u),
+            force_world_kn: Vec3::ZERO,
+            torque_world_kn_m: Vec3::ZERO,
+            contact_world: contact_rest_world,
+            ground_y: f64::NEG_INFINITY,
+        };
+    }
+    let ground_y = max_eff_ground_y;
+
+    let raw_comp_m = (ground_y - contact_rest_world.y) as f32;
+    if !raw_comp_m.is_finite() || raw_comp_m < -travel_down_m {
+        return SingleWheelResult {
+            grounded: false,
+            offset_u: step_wheel_offset(-travel_down_u),
+            force_world_kn: Vec3::ZERO,
+            torque_world_kn_m: Vec3::ZERO,
+            contact_world: contact_rest_world,
+            ground_y,
+        };
+    }
+
+    let offset_u = step_wheel_offset(raw_comp_m * u_per_m);
+
+    let k = if params.stiffness_kn_m.is_finite() {
+        params.stiffness_kn_m.max(0.0)
+    } else {
+        0.0
+    };
+    let c = if params.damping_kn_s_m.is_finite() {
+        params.damping_kn_s_m.max(0.0)
+    } else {
+        0.0
+    };
+    let preload_kn = if params.preload_kn.is_finite() {
+        params.preload_kn.max(0.0)
+    } else {
+        0.0
+    };
+    // Progressive bump-stop cap <= 2.1x static wheel load keeps climbs planted without hopping.
+    let max_wheel_kn = (preload_kn * 2.1).max(1.0);
+    let knee_kn = preload_kn * 1.60;
+    let headroom_kn = (max_wheel_kn - knee_kn).max(1e-3);
+
+    let overshoot = (raw_comp_m - travel_up_m).max(0.0);
+    let raw_spring = (preload_kn + k * raw_comp_m).max(0.0) + (k * 1.45) * overshoot;
+    let spring_kn = if raw_spring <= knee_kn {
+        raw_spring
+    } else {
+        let excess = raw_spring - knee_kn;
+        knee_kn + headroom_kn * (excess / (excess + headroom_kn))
+    };
+
+    let v_point = linear_vel + angular_vel.cross(r_world);
+    // Progressive high-speed compression valving: gentle flat-ground recoil uses base damping
+    // while step impacts, landings, and pit climbs engage full 1.45x compression damping (zeta >= 0.90).
+    let base_c = if v_point.y < 0.0 {
+        let speed_t = ((-v_point.y - 0.25) / 0.45).clamp(0.0, 1.0);
+        let depth_t = ((raw_comp_m - 0.05) / 0.12).clamp(0.0, 1.0);
+        let comp_t = speed_t.max(depth_t);
+        c * (1.0 + (COMPRESSION_DAMPING_MULT - 1.0) * comp_t)
+    } else {
+        c * REBOUND_DAMPING_MULT
+    };
+    let damping_eff = if overshoot > 0.0 {
+        base_c.max(c * 1.65)
+    } else {
+        base_c
+    };
+    let fn_kn = (spring_kn - damping_eff * v_point.y).clamp(0.0, max_wheel_kn);
+    let force_world_kn = Vec3::new(0.0, fn_kn, 0.0);
+
+    SingleWheelResult {
+        grounded: true,
+        offset_u,
+        force_world_kn,
+        torque_world_kn_m: r_world.cross(force_world_kn),
+        contact_world: contact_rest_world,
+        ground_y,
+    }
+}
 
 /// Evaluates 7-point circular wheel-rim envelope torsion-bar spring-damper forces (preloaded
 /// around static ride height), track-belt span clearance between adjacent wheels/end rollers,
@@ -60,10 +290,8 @@ pub(crate) fn solve_side_suspension(
     let u_per_m = units_per_meter;
     let travel_up_u = side.suspension_travel_up.max(0.0);
     let travel_down_u = side.suspension_travel_down.max(0.0);
-    let travel_up_m = travel_up_u / u_per_m;
     let travel_down_m = travel_down_u / u_per_m;
     let safe_dt = dt_sub.max(0.0);
-    let max_droop_step_u = MAX_DROOP_RATE_U_PER_S * safe_dt;
     let max_comp_step_u = MAX_COMPRESS_RATE_U_PER_S * safe_dt;
     let link_half_t_u = if side.link.size[1].is_finite() {
         side.link.size[1].max(0.0) * 0.5
@@ -99,10 +327,6 @@ pub(crate) fn solve_side_suspension(
     } else {
         0.0
     };
-    // Progressive bump-stop cap <= 2.1x static wheel load keeps climbs planted without hopping.
-    let max_wheel_kn = (preload_kn * 2.1).max(1.0);
-    let knee_kn = preload_kn * 1.60;
-    let headroom_kn = (max_wheel_kn - knee_kn).max(1e-3);
 
     let mut out = SideSuspensionOutput::default();
     let mut prev_offsets_u = Vec::with_capacity(n);
@@ -117,15 +341,6 @@ pub(crate) fn solve_side_suspension(
         };
         prev_offsets_u.push(prev_u);
 
-        let step_wheel_offset = |target_u: f32| -> f32 {
-            let clamped = target_u.clamp(-travel_down_u, travel_up_u);
-            if clamped < prev_u {
-                (prev_u - max_droop_step_u).max(clamped)
-            } else {
-                (prev_u + max_comp_step_u).min(clamped)
-            }
-        };
-
         // Bedrock `.geo.json` mirrors X (left at +X, right at -X); negate to right-handed world space (-X left, +X right).
         let local_x = -center[0] / u_per_m;
         let local_z = center[2] / u_per_m;
@@ -135,87 +350,34 @@ pub(crate) fn solve_side_suspension(
         }
         wheel_local_xz.push((wheel_idx, local_x, local_z));
 
-        let r_world = chassis_rot * Vec3::new(local_x, 0.0, local_z);
-        let contact_rest_world = chassis_pos + r_world.as_dvec3();
-        let roof_clamp_y = contact_rest_world.y + step_probe_m;
-
-        // 7-point circular wheel-rim envelope MAX (+ optional lateral rim check at dz = 0):
-        // rim_lift(dz) = R - sqrt(max(0, R^2 - dz^2)), eff_ground_y = ground_y - rim_lift(dz).
-        let mut max_eff_ground_y = f64::NEG_INFINITY;
-        for frac in CIRCULAR_ENVELOPE_Z_FRACS {
-            let dz = wheel_radius_m * frac;
-            let rim_lift = f64::from(
-                wheel_radius_m - (wheel_radius_m * wheel_radius_m - dz * dz).max(0.0).sqrt(),
-            );
-            let sample_r = chassis_rot * Vec3::new(local_x, 0.0, local_z + dz);
-            let sample_world = chassis_pos + sample_r.as_dvec3();
-            let probe_top = (sample_world.y + step_probe_m).min(roof_clamp_y);
-            if let Some(gy) = world
-                .surface_height_below(sample_world.x, probe_top, sample_world.z, max_drop_m)
-                .filter(|y| y.is_finite() && *y <= roof_clamp_y + 1e-4)
-            {
-                max_eff_ground_y = max_eff_ground_y.max(gy - rim_lift);
-            }
+        let res = solve_single_wheel(
+            &SingleWheelParams {
+                local_x,
+                local_y_rest: 0.0,
+                local_z,
+                wheel_radius_m,
+                lateral_sample_dx,
+                travel_up_u,
+                travel_down_u,
+                u_per_m,
+                stiffness_kn_m: k,
+                damping_kn_s_m: c,
+                preload_kn,
+                dt_sub,
+            },
+            prev_u,
+            chassis_pos,
+            chassis_rot,
+            linear_vel,
+            angular_vel,
+            world,
+        );
+        offsets_out[wheel_idx] = res.offset_u;
+        if res.grounded {
+            out.grounded_count += 1;
+            out.force_world_kn += res.force_world_kn;
+            out.torque_world_kn_m += res.torque_world_kn_m;
         }
-        if lateral_sample_dx > 0.02 {
-            for dx in [-lateral_sample_dx, lateral_sample_dx] {
-                let sample_r = chassis_rot * Vec3::new(local_x + dx, 0.0, local_z);
-                let sample_world = chassis_pos + sample_r.as_dvec3();
-                let probe_top = (sample_world.y + step_probe_m).min(roof_clamp_y);
-                if let Some(gy) = world
-                    .surface_height_below(sample_world.x, probe_top, sample_world.z, max_drop_m)
-                    .filter(|y| y.is_finite() && *y <= roof_clamp_y + 1e-4)
-                {
-                    max_eff_ground_y = max_eff_ground_y.max(gy);
-                }
-            }
-        }
-
-        if !max_eff_ground_y.is_finite() {
-            offsets_out[wheel_idx] = step_wheel_offset(-travel_down_u);
-            continue;
-        }
-        let ground_y = max_eff_ground_y;
-
-        let raw_comp_m = (ground_y - contact_rest_world.y) as f32;
-        if !raw_comp_m.is_finite() || raw_comp_m < -travel_down_m {
-            offsets_out[wheel_idx] = step_wheel_offset(-travel_down_u);
-            continue;
-        }
-
-        out.grounded_count += 1;
-        offsets_out[wheel_idx] = step_wheel_offset(raw_comp_m * u_per_m);
-
-        let overshoot = (raw_comp_m - travel_up_m).max(0.0);
-        let raw_spring = (preload_kn + k * raw_comp_m).max(0.0) + (k * 1.45) * overshoot;
-        let spring_kn = if raw_spring <= knee_kn {
-            raw_spring
-        } else {
-            let excess = raw_spring - knee_kn;
-            knee_kn + headroom_kn * (excess / (excess + headroom_kn))
-        };
-
-        let v_point = linear_vel + angular_vel.cross(r_world);
-        // Progressive high-speed compression valving: gentle flat-ground recoil uses base damping
-        // while step impacts, landings, and pit climbs engage full 1.45x compression damping (zeta >= 0.90).
-        let base_c = if v_point.y < 0.0 {
-            let speed_t = ((-v_point.y - 0.25) / 0.45).clamp(0.0, 1.0);
-            let depth_t = ((raw_comp_m - 0.05) / 0.12).clamp(0.0, 1.0);
-            let comp_t = speed_t.max(depth_t);
-            c * (1.0 + (COMPRESSION_DAMPING_MULT - 1.0) * comp_t)
-        } else {
-            c * REBOUND_DAMPING_MULT
-        };
-        let damping_eff = if overshoot > 0.0 {
-            base_c.max(c * 1.65)
-        } else {
-            base_c
-        };
-        let fn_kn = (spring_kn - damping_eff * v_point.y).clamp(0.0, max_wheel_kn);
-
-        let f_world = Vec3::new(0.0, fn_kn, 0.0);
-        out.force_world_kn += f_world;
-        out.torque_world_kn_m += r_world.cross(f_world);
     }
 
     // Track-belt span clearance between adjacent roadwheels and between end rollers and end wheels:

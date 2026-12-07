@@ -24,6 +24,8 @@ import java.util.Optional;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class XRayProjectionTest {
 
@@ -282,6 +284,57 @@ class XRayProjectionTest {
 		assertEquals(-32.0f / 16.0f, endpoints[0].z, 1e-3f, "breech Z must match barrel bone pivot Z");
 		assertEquals(-114.4f / 16.0f, endpoints[1].z, 1e-3f, "muzzle Z must match weapon muzzle_pos Z");
 		assertTrue(barrelLenM > 5.0f, "L/55A1 barrel length must exceed 5.0 m, got " + barrelLenM);
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+		"pzh_2000,      fire_control_computer, FCC,   4, true",
+		"msta_s_2s19m2, spade_jack,            SPADE, 4, true",
+		"bm21_grad,     wheel_tire_fl,         TIRE,  3, false",
+		"m142_himars,   rocket_pod_main,       POD,   3, false"
+	})
+	void projects2DXRayCleanlyForAllFourArtilleryAndMlrsVehiclesWithNewModuleTags(
+		String specId, String hitModuleId, String expectedTag, int expectedCrew, boolean expectBarrel
+	) {
+		VehicleAssets va = new VehicleAssetRegistry().get(specId);
+		XRayHit hit = new XRayHit(
+			99, specId, "l15a2_155_he", ImpactKind.PENETRATION,
+			0.25f, 0.35f,
+			new float[] {0.0f, 2.0f, -1.5f},
+			List.of(new float[] {0.0f, 2.0f, -1.5f}, new float[] {0.0f, 1.8f, 1.0f}),
+			List.of(new SpallRay(new float[] {0.0f, 1.9f, -0.5f}, new float[] {0.4f, 1.7f, 0.8f})),
+			List.of(
+				new ModuleDamageDelta(hitModuleId, 0.0f, 100.0f, true),
+				new ModuleDamageDelta("fire_control_computer", 30.0f, 90.0f, false)
+			),
+			20.0f, 78.0f,
+			false, Optional.empty(), false
+		);
+
+		XRayProjection.clearCacheForTests();
+		int w = XRayProjection.DEFAULT_WIDTH;
+		int h = XRayProjection.DEFAULT_HEIGHT;
+		ProjectedXRay proj = XRayProjection.project(hit, va.spec(), va.geo(), w, h, 1.0f).orElseThrow();
+
+		assertFalse(proj.cutawaySpans().isEmpty(), "expected cutaway spans for " + specId);
+		assertFalse(proj.hullOutline().isEmpty(), "expected hull outline for " + specId);
+		assertFalse(proj.turretOutline().isEmpty(), "expected turret/launcher outline for " + specId);
+		assertEquals(expectBarrel, proj.barrelSegment() != null, "barrel presence mismatch for " + specId);
+		assertFalse(proj.modules().isEmpty(), "expected projected modules for " + specId);
+		for (ProjectedModule mod : proj.modules()) {
+			assertInBounds(mod.centerX() - mod.halfW(), mod.centerY() - mod.halfH(), w, h);
+			assertInBounds(mod.centerX() + mod.halfW(), mod.centerY() + mod.halfH(), w, h);
+		}
+		assertEquals(expectedTag, XRayProjection.formatModuleCalloutTag(hitModuleId));
+		assertEquals("JACK", XRayProjection.formatModuleCalloutTag("outrigger_jacks"));
+
+		HitcamDamageSummary summary = XRayProjection.extractHitcamDamageSummary(hit, va.spec());
+		assertEquals(expectedCrew, summary.totalCrewInSpec(), "total crew mismatch for " + specId);
+		assertFalse(summary.moduleIcons().isEmpty(), "expected damaged module icon for " + specId);
+
+		if ("rocket_pod_main".equals(hitModuleId)) {
+			assertEquals("AMMO RACK", XRayProjection.verdictLabel(hit, va.spec()));
+		}
 	}
 
 	private static float segLength(ProjectedSegment s) {

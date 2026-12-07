@@ -13,12 +13,17 @@ import java.util.Optional;
 public record VehicleSpec(
 	String id,
 	String displayName,
+	VehicleClass vehicleClass,
+	ChassisKind chassisKind,
 	NationId nation,
 	float unitsPerMeter,
 	MobilitySpec mobility,
 	TurretDef turret,
 	TrackSideDef tracksLeft,
 	TrackSideDef tracksRight,
+	WheeledChassisDef wheeled,
+	DeploySpec deploy,
+	IndirectFireSpec indirectFire,
 	List<ArmorPlateDef> armorPlates,
 	List<ModuleDef> modules,
 	List<SeatDef> seats,
@@ -32,11 +37,11 @@ public record VehicleSpec(
 	public VehicleSpec {
 		id = Objects.requireNonNull(id, "id");
 		displayName = Objects.requireNonNull(displayName, "displayName");
+		vehicleClass = vehicleClass != null ? vehicleClass : VehicleClass.MBT;
+		chassisKind = chassisKind != null ? chassisKind : ChassisKind.TRACKED;
 		nation = nation != null ? nation : NationId.USA;
 		mobility = Objects.requireNonNull(mobility, "mobility");
 		turret = Objects.requireNonNull(turret, "turret");
-		tracksLeft = Objects.requireNonNull(tracksLeft, "tracksLeft");
-		tracksRight = Objects.requireNonNull(tracksRight, "tracksRight");
 		armorPlates = List.copyOf(Objects.requireNonNull(armorPlates, "armorPlates"));
 		modules = List.copyOf(Objects.requireNonNull(modules, "modules"));
 		seats = List.copyOf(Objects.requireNonNull(seats, "seats"));
@@ -46,6 +51,14 @@ public record VehicleSpec(
 		shells = List.copyOf(Objects.requireNonNull(shells, "shells"));
 		smokeLaunchers = List.copyOf(Objects.requireNonNull(smokeLaunchers, "smokeLaunchers"));
 		exhausts = List.copyOf(Objects.requireNonNull(exhausts, "exhausts"));
+	}
+
+	public boolean isWheeled() {
+		return chassisKind == ChassisKind.WHEELED;
+	}
+
+	public boolean isTracked() {
+		return chassisKind == ChassisKind.TRACKED;
 	}
 
 	public Optional<ShellDef> findShell(String shellId) {
@@ -126,8 +139,69 @@ public record VehicleSpec(
 		}
 	}
 
+	public enum VehicleClass {
+		MBT, SPG, MLRS;
+
+		public static VehicleClass parse(String raw) {
+			return parseEnum(VehicleClass.class, raw);
+		}
+	}
+
+	public enum ChassisKind {
+		TRACKED, WHEELED;
+
+		public static ChassisKind parse(String raw) {
+			return parseEnum(ChassisKind.class, raw);
+		}
+	}
+
+	public enum WheelSide {
+		LEFT, RIGHT;
+
+		public static WheelSide parse(String raw) {
+			return parseEnum(WheelSide.class, raw);
+		}
+	}
+
+	public enum DeployKind {
+		NONE, REAR_SPADE, HYDRAULIC_OUTRIGGERS;
+
+		public static DeployKind parse(String raw) {
+			return parseEnum(DeployKind.class, raw);
+		}
+	}
+
+	public enum MlrsFireMode {
+		NONE, AREA_CREEPING_SALVO, MULTI_TARGET_GMLRS;
+
+		public static MlrsFireMode parse(String raw) {
+			return parseEnum(MlrsFireMode.class, raw);
+		}
+	}
+
+	public enum PodReloadMode {
+		MANUAL_TUBE_PACK, POD_SWAP;
+
+		public static PodReloadMode parse(String raw) {
+			Objects.requireNonNull(raw, "PodReloadMode");
+			return switch (raw.toLowerCase(Locale.ROOT)) {
+				case "per_tube", "manual_tube_pack" -> MANUAL_TUBE_PACK;
+				case "pod_swap" -> POD_SWAP;
+				default -> throw new IllegalArgumentException("invalid PodReloadMode: " + raw);
+			};
+		}
+	}
+
+	public enum GuidanceMode {
+		NONE, GPS_TERMINAL_PN, LASER_DESIGNATOR_PN;
+
+		public static GuidanceMode parse(String raw) {
+			return parseEnum(GuidanceMode.class, raw);
+		}
+	}
+
 	public enum ReticleStyle {
-		NATO_ABRAMS, NATO_LEOPARD, RU_SOSNA, RU_TSHSM;
+		NATO_ABRAMS, NATO_LEOPARD, RU_SOSNA, RU_TSHSM, NATO_ARTILLERY, RU_ARTILLERY, MLRS_QUADRANT;
 
 		public static ReticleStyle parse(String raw) {
 			return parseEnum(ReticleStyle.class, raw);
@@ -136,7 +210,8 @@ public record VehicleSpec(
 
 	public enum ModuleKind {
 		AMMO_RACK, BREECH, CANNON_BARREL, OPTICS, ENGINE, TRANSMISSION, FUEL_TANK, TURRET_RING, TURRET_DRIVE,
-		DRIVER, GUNNER, LOADER, COMMANDER;
+		DRIVER, GUNNER, LOADER, COMMANDER,
+		WHEEL_TIRE, ROCKET_POD, STABILIZER_JACK, FIRE_CONTROL_COMPUTER;
 
 		public boolean isCrew() {
 			return this == DRIVER || this == GUNNER || this == LOADER || this == COMMANDER;
@@ -156,7 +231,15 @@ public record VehicleSpec(
 	}
 
 	public enum WeaponRole {
-		MAIN_CANNON, COAX_MG, RCWS_MG;
+		MAIN_CANNON, COAX_MG, RCWS_MG, ARTILLERY_HOWITZER, MLRS_LAUNCHER;
+
+		public boolean isPrimary() {
+			return this == MAIN_CANNON || this == ARTILLERY_HOWITZER || this == MLRS_LAUNCHER;
+		}
+
+		public boolean hasBarrelRecoil() {
+			return this == MAIN_CANNON || this == ARTILLERY_HOWITZER;
+		}
 
 		public static WeaponRole parse(String raw) {
 			return parseEnum(WeaponRole.class, raw);
@@ -164,7 +247,12 @@ public record VehicleSpec(
 	}
 
 	public enum ShellKind {
-		APFSDS, HEAT, HE, APHE, BULLET;
+		APFSDS, HEAT, HE, APHE, BULLET, ROCKET, GUIDED_ROCKET, GUIDED_ARTILLERY, SMOKE_SHELL;
+
+		public boolean isExplosive() {
+			return this == HE || this == HEAT || this == APHE
+				|| this == ROCKET || this == GUIDED_ROCKET || this == GUIDED_ARTILLERY;
+		}
 
 		public static ShellKind parse(String raw) {
 			return parseEnum(ShellKind.class, raw);
@@ -202,9 +290,12 @@ public record VehicleSpec(
 		float maxElevationDegPerSec,
 		float minPitchDeg,
 		float maxPitchDeg,
+		Float minYawDeg,
+		Float maxYawDeg,
 		float engineDeckMinPitchDeg,
 		float engineDeckArcHalfDeg,
 		boolean hasStabilizer,
+		boolean detachesOnCookoff,
 		String rcwsYawBone,
 		String rcwsPitchBone,
 		float rcwsTraverseDegPerSec,
@@ -215,6 +306,220 @@ public record VehicleSpec(
 		public TurretDef {
 			yawBone = Objects.requireNonNull(yawBone, "yawBone");
 			pitchBone = Objects.requireNonNull(pitchBone, "pitchBone");
+		}
+	}
+
+	public record WheelDef(
+		String id,
+		String bone,
+		String moduleId,
+		float[] center,
+		float radiusU,
+		float widthU,
+		WheelSide side,
+		int axleIndex,
+		boolean steerable,
+		boolean driven,
+		float suspensionTravelUp,
+		float suspensionTravelDown
+	) {
+		public WheelDef {
+			id = Objects.requireNonNull(id, "id");
+			bone = Objects.requireNonNull(bone, "bone");
+			moduleId = Objects.requireNonNull(moduleId, "moduleId");
+			center = copyVec(center, 3, "center");
+			side = Objects.requireNonNull(side, "side");
+		}
+
+		@Override
+		public float[] center() {
+			return center.clone();
+		}
+	}
+
+	public record WheeledChassisDef(
+		String rootBone,
+		float maxSteerDeg,
+		float steerRateDegPerSec,
+		int minIntactWheelsToDrive,
+		List<WheelDef> wheels
+	) {
+		public WheeledChassisDef {
+			rootBone = Objects.requireNonNull(rootBone, "rootBone");
+			wheels = List.copyOf(Objects.requireNonNull(wheels, "wheels"));
+		}
+	}
+
+	public record DeployBoneAnimDef(
+		String bone,
+		float[] deployedRotationDeg,
+		float[] deployedOffsetU,
+		float phaseStart,
+		float phaseEnd
+	) {
+		public DeployBoneAnimDef {
+			bone = Objects.requireNonNull(bone, "bone");
+			deployedRotationDeg = copyVec(deployedRotationDeg, 3, "deployedRotationDeg");
+			deployedOffsetU = copyVec(deployedOffsetU, 3, "deployedOffsetU");
+		}
+
+		@Override
+		public float[] deployedRotationDeg() {
+			return deployedRotationDeg.clone();
+		}
+
+		@Override
+		public float[] deployedOffsetU() {
+			return deployedOffsetU.clone();
+		}
+	}
+
+	public record DeploySpec(
+		DeployKind kind,
+		float deployTimeS,
+		float undeployTimeS,
+		boolean canFireUndeployed,
+		float recoilReductionDeployed,
+		float undeployedDispersionMult,
+		List<DeployBoneAnimDef> animatedBones
+	) {
+		public DeploySpec {
+			kind = kind != null ? kind : DeployKind.NONE;
+			animatedBones = animatedBones == null ? List.of() : List.copyOf(animatedBones);
+		}
+	}
+
+	public record CabExclusionZoneDef(float yawHalfDeg, float minPitchDeg) {
+	}
+
+	public record BackblastDef(
+		String parentBone,
+		float[] pos,
+		float[] dir,
+		float lengthM,
+		float halfAngleDeg,
+		float maxInfantryDmg,
+		float blockBreakRangeM
+	) {
+		public BackblastDef {
+			parentBone = Objects.requireNonNull(parentBone, "parentBone");
+			pos = copyVec(pos, 3, "pos");
+			dir = copyVec(dir, 3, "dir");
+		}
+
+		@Override
+		public float[] pos() {
+			return pos.clone();
+		}
+
+		@Override
+		public float[] dir() {
+			return dir.clone();
+		}
+	}
+
+	public record PodReloadDef(
+		PodReloadMode reloadMode,
+		float podReloadS,
+		float supplyRadiusM,
+		String craneBone,
+		String podBone
+	) {
+		public PodReloadDef {
+			reloadMode = Objects.requireNonNull(reloadMode, "reloadMode");
+		}
+	}
+
+	public record IndirectFireSpec(
+		boolean supportsArtilleryMap,
+		boolean supportsDirectFire,
+		boolean allowHighAngle,
+		int mrsiMaxRounds,
+		float mrsiBurstReloadS,
+		MlrsFireMode mlrsMode,
+		List<Integer> salvoPresets,
+		float salvoIntervalS,
+		int maxTargets,
+		float[] baseDispersionMrad,
+		float aimSettleTimeS,
+		CabExclusionZoneDef cabExclusionZone,
+		BackblastDef backblast,
+		PodReloadDef podReload
+	) {
+		public IndirectFireSpec {
+			mlrsMode = mlrsMode != null ? mlrsMode : MlrsFireMode.NONE;
+			salvoPresets = salvoPresets == null ? List.of() : List.copyOf(salvoPresets);
+			baseDispersionMrad = copyVec(baseDispersionMrad, 2, "baseDispersionMrad");
+		}
+
+		@Override
+		public float[] baseDispersionMrad() {
+			return baseDispersionMrad.clone();
+		}
+	}
+
+	public record RocketPodGridDef(
+		int rows,
+		int cols,
+		float[] originU,
+		float[] colStepU,
+		float[] rowStepU,
+		List<Integer> fireOrder
+	) {
+		public RocketPodGridDef {
+			originU = copyVec(originU, 3, "originU");
+			colStepU = copyVec(colStepU, 3, "colStepU");
+			rowStepU = copyVec(rowStepU, 3, "rowStepU");
+			fireOrder = fireOrder == null ? List.of() : List.copyOf(fireOrder);
+		}
+
+		@Override
+		public float[] originU() {
+			return originU.clone();
+		}
+
+		@Override
+		public float[] colStepU() {
+			return colStepU.clone();
+		}
+
+		@Override
+		public float[] rowStepU() {
+			return rowStepU.clone();
+		}
+	}
+
+	public record PropellantChargeDef(
+		String id,
+		String label,
+		float muzzleVelocityMps,
+		float recoilScale
+	) {
+		public PropellantChargeDef {
+			id = Objects.requireNonNull(id, "id");
+			label = Objects.requireNonNull(label, "label");
+		}
+	}
+
+	public record RocketMotorDef(
+		float exitVelocityMps,
+		float burnTimeS,
+		float thrustAccelMps2,
+		float plumeScale
+	) {
+	}
+
+	public record GuidanceDef(
+		GuidanceMode mode,
+		float navConstant,
+		float maxLatAccelMps2,
+		float midcourseLatAccelMps2,
+		float terminalDiveAngleDeg,
+		float terminalGateHeightM,
+		float laserCaptureRadiusM
+	) {
+		public GuidanceDef {
+			mode = mode != null ? mode : GuidanceMode.NONE;
 		}
 	}
 
@@ -455,6 +760,10 @@ public record VehicleSpec(
 		float[] muzzleDir,
 		float[] casingEjectPos,
 		float[] casingEjectDir,
+		String casingModelId,
+		float casingRenderScale,
+		Float recoilImpulseKnS,
+		RocketPodGridDef rocketPodGrid,
 		String heatBone,
 		float heatPerShot,
 		float coolRatePerSec,
@@ -519,12 +828,22 @@ public record VehicleSpec(
 		float blastRadiusM,
 		float spallConeDeg,
 		int spallRays,
-		float dragCoeff
+		float dragCoeff,
+		float maxFlightTimeS,
+		String projectileModelId,
+		float projectileRenderScale,
+		List<PropellantChargeDef> propellantCharges,
+		RocketMotorDef rocketMotor,
+		GuidanceDef guidance,
+		float smokeCloudRadiusM,
+		float smokeCloudDurationS,
+		boolean smokeBlocksThermal
 	) {
 		public ShellDef {
 			id = Objects.requireNonNull(id, "id");
 			displayName = Objects.requireNonNull(displayName, "displayName");
 			kind = Objects.requireNonNull(kind, "kind");
+			propellantCharges = propellantCharges == null ? List.of() : List.copyOf(propellantCharges);
 		}
 	}
 

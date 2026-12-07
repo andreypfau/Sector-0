@@ -306,6 +306,11 @@ public final class XRayProjection {
 		if (lower.contains("ammo")) return "AMMO";
 		if (lower.contains("fuel")) return "FUEL";
 		if (lower.contains("track")) return "TRACK";
+		if (lower.contains("wheel") || lower.contains("tire")) return "TIRE";
+		if (lower.contains("rocket_pod") || lower.contains("pod")) return "POD";
+		if (lower.contains("spade")) return "SPADE";
+		if (lower.contains("jack") || lower.contains("outrigger")) return "JACK";
+		if (lower.contains("fire_control") || lower.contains("fcc")) return "FCC";
 		if (lower.contains("barrel")) return "BARREL";
 		if (lower.contains("optic") || lower.contains("sight")) return "OPTICS";
 		String upper = moduleId.toUpperCase(Locale.ROOT);
@@ -335,7 +340,8 @@ public final class XRayProjection {
 			ModuleKind kind = spec != null
 				? spec.findModule(d.id()).map(ModuleDef::kind).orElse(null)
 				: null;
-			if (kind == ModuleKind.AMMO_RACK || d.id().contains("ammo")) {
+			if (kind == ModuleKind.AMMO_RACK || kind == ModuleKind.ROCKET_POD
+				|| d.id().contains("ammo") || d.id().contains("rocket_pod")) {
 				ammoDestroyed = true;
 			} else if ((kind != null && kind.isCrew())
 				|| "driver".equals(d.id()) || "gunner".equals(d.id())
@@ -470,7 +476,7 @@ public final class XRayProjection {
 				}
 			}
 		}
-		return new HitcamDamageSummary(List.copyOf(icons), List.copyOf(crewEntries), Math.max(totalCrew, 4), knockedOut);
+		return new HitcamDamageSummary(List.copyOf(icons), List.copyOf(crewEntries), totalCrew > 0 ? totalCrew : 4, knockedOut);
 	}
 
 	private static String formatCrewRoleName(String id) {
@@ -916,13 +922,37 @@ public final class XRayProjection {
 	}
 
 	private static List<Vector3f> buildTrackSilhouettePoints(VehicleSpec spec, Map<String, Matrix4f> bones) {
-		List<Vector3f> pts = new ArrayList<>(16);
+		List<Vector3f> pts = new ArrayList<>(24);
 		appendTrackSidePoints(spec.tracksLeft(), bones, pts);
 		appendTrackSidePoints(spec.tracksRight(), bones, pts);
+		if (spec.wheeled() != null) {
+			Matrix4f rootBone = bones.get(spec.wheeled().rootBone());
+			if (rootBone == null) {
+				rootBone = bones.get("chassis_frame");
+			}
+			if (rootBone == null) {
+				rootBone = bones.get("hull_body");
+			}
+			for (VehicleSpec.WheelDef wheel : spec.wheeled().wheels()) {
+				Matrix4f bone = bones.getOrDefault(wheel.bone(), rootBone);
+				if (bone == null) {
+					continue;
+				}
+				float[] c = wheel.center();
+				float r = Math.max(3.0f, wheel.radiusU());
+				pts.add(bone.transformPosition(new Vector3f(c[0], c[1] - r, c[2] - r * 0.7f)));
+				pts.add(bone.transformPosition(new Vector3f(c[0], c[1] - r, c[2] + r * 0.7f)));
+				pts.add(bone.transformPosition(new Vector3f(c[0], c[1] + r, c[2] - r * 0.7f)));
+				pts.add(bone.transformPosition(new Vector3f(c[0], c[1] + r, c[2] + r * 0.7f)));
+			}
+		}
 		return pts;
 	}
 
 	private static void appendTrackSidePoints(TrackSideDef side, Map<String, Matrix4f> bones, List<Vector3f> out) {
+		if (side == null) {
+			return;
+		}
 		Matrix4f bone = bones.get(side.rootBone());
 		if (bone == null) {
 			bone = bones.get("hull_body");
@@ -988,7 +1018,7 @@ public final class XRayProjection {
 			if (p.blastDoor()) {
 				continue;
 			}
-			if (!p.id().startsWith("turret_") && !p.id().startsWith("bustle_")) {
+			if (!p.id().startsWith("turret_") && !p.id().startsWith("bustle_") && !p.id().startsWith("rocket_")) {
 				continue;
 			}
 			Matrix4f bone = bones.get(p.parentBone());
@@ -1027,7 +1057,7 @@ public final class XRayProjection {
 
 	static Vector3f[] buildBarrelEndpoints(VehicleSpec spec, GeoModel geo, Map<String, Matrix4f> bones) {
 		for (WeaponDef w : spec.weapons()) {
-			if (w.role() == WeaponRole.MAIN_CANNON) {
+			if (w.role().hasBarrelRecoil()) {
 				Matrix4f barrelBone = bones.get(w.parentBone());
 				if (barrelBone != null) {
 					float[] mp = w.muzzlePos();

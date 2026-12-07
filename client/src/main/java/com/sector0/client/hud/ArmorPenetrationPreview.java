@@ -208,7 +208,7 @@ public final class ArmorPenetrationPreview {
 				return PreviewResult.MISS;
 			}
 			Vector3f extEntry = new Vector3f(originHull).fma(exposedHit.tEnter(), dirHull);
-			if (shell.kind() == ShellKind.HE && shell.explosiveMassKg() >= 2.0f
+			if (isOverpressureShell(shell.kind()) && shell.explosiveMassKg() >= 2.0f
 				&& hasAdjacentThinOverpressurePlate(spec, bones, extEntry, exposedHit.normalHull(), shell)) {
 				return new PreviewResult(PenVerdict.GREEN, exposedHit.tEnter(), 45.0f, shell.pen0degMm(), 0.0f);
 			}
@@ -260,7 +260,7 @@ public final class ArmorPenetrationPreview {
 			boolean isStandoff = plate.material() == ArmorMaterial.ERA || plate.material() == ArmorMaterial.SPACED;
 			if (!isStandoff) {
 				// Heavy HE direct thin-plate (excluding blowout-isolated bustle) or adjacent thin-roof overpressure yields GREEN.
-				if (shell.kind() == ShellKind.HE && shell.explosiveMassKg() >= 1.5f) {
+				if (isOverpressureShell(shell.kind()) && shell.explosiveMassKg() >= 1.5f) {
 					if ((effArmor <= 50.0f && !isIsolatedBustlePlate(spec, plate))
 						|| hasAdjacentThinOverpressurePlate(spec, bones, hit.entryHull(), hit.normalHull(), shell)) {
 						return new PreviewResult(PenVerdict.GREEN, distM, effArmor, layerPen, hit.incidenceDeg());
@@ -281,7 +281,7 @@ public final class ArmorPenetrationPreview {
 			// Standoff ERA / spaced skirt: if it already stops the round (e.g. intact ERA vs HEAT), return RED/YELLOW.
 			if (layerPen < effArmor) {
 				float ratio = effArmor > 1e-3f ? (layerPen / effArmor) : 0.0f;
-				if (shell.kind() == ShellKind.HE && shell.explosiveMassKg() >= 2.0f
+				if (isOverpressureShell(shell.kind()) && shell.explosiveMassKg() >= 2.0f
 					&& hasAdjacentThinOverpressurePlate(spec, bones, hit.entryHull(), hit.normalHull(), shell)) {
 					return new PreviewResult(PenVerdict.GREEN, distM, effArmor, layerPen, hit.incidenceDeg());
 				}
@@ -330,7 +330,7 @@ public final class ArmorPenetrationPreview {
 		boolean depleted = plate.material() == ArmorMaterial.ERA && isEraDepleted(eraIdx, eraDepletedMask);
 		float mult = switch (shell.kind()) {
 			case APFSDS, APHE, BULLET -> depleted ? 1.0f : Math.max(0.1f, plate.keMult());
-			case HEAT, HE -> depleted ? 1.0f : Math.max(0.1f, plate.ceMult());
+			case HEAT, HE, ROCKET, GUIDED_ROCKET, GUIDED_ARTILLERY, SMOKE_SHELL -> depleted ? 1.0f : Math.max(0.1f, plate.ceMult());
 		};
 		return Math.max(0.0f, plate.thicknessMm()) * mult / cosTheta;
 	}
@@ -346,12 +346,12 @@ public final class ArmorPenetrationPreview {
 	private static float ricochetProbability(ShellDef shell, float incidenceDeg) {
 		float startDeg = switch (shell.kind()) {
 			case HEAT -> Math.max(shell.ricochetStartDeg(), 76.0f);
-			case HE -> Math.max(shell.ricochetStartDeg(), 78.0f);
+			case HE, ROCKET, GUIDED_ROCKET, GUIDED_ARTILLERY, SMOKE_SHELL -> Math.max(shell.ricochetStartDeg(), 78.0f);
 			default -> shell.ricochetStartDeg();
 		};
 		float guarDeg = switch (shell.kind()) {
 			case HEAT -> Math.max(shell.ricochetGuaranteedDeg(), 84.0f);
-			case HE -> Math.max(shell.ricochetGuaranteedDeg(), 85.0f);
+			case HE, ROCKET, GUIDED_ROCKET, GUIDED_ARTILLERY, SMOKE_SHELL -> Math.max(shell.ricochetGuaranteedDeg(), 85.0f);
 			default -> shell.ricochetGuaranteedDeg();
 		};
 		if (!Float.isFinite(incidenceDeg) || incidenceDeg < startDeg) {
@@ -364,9 +364,16 @@ public final class ArmorPenetrationPreview {
 		float u = Math.clamp((incidenceDeg - startDeg) / span, 0.0f, 1.0f);
 		return switch (shell.kind()) {
 			case APFSDS -> u * u;
-			case HEAT, HE -> (float) Math.pow(u, 1.3);
+			case HEAT, HE, ROCKET, GUIDED_ROCKET, GUIDED_ARTILLERY, SMOKE_SHELL -> (float) Math.pow(u, 1.3);
 			case APHE, BULLET -> (float) Math.pow(u, 0.85);
 		};
+	}
+
+	private static boolean isOverpressureShell(ShellKind kind) {
+		return kind == ShellKind.HE
+			|| kind == ShellKind.ROCKET
+			|| kind == ShellKind.GUIDED_ROCKET
+			|| kind == ShellKind.GUIDED_ARTILLERY;
 	}
 
 	private static boolean hasAdjacentThinOverpressurePlate(
@@ -376,7 +383,7 @@ public final class ArmorPenetrationPreview {
 		Vector3f hitNormalHull,
 		ShellDef shell
 	) {
-		if (shell.kind() != ShellKind.HE || shell.explosiveMassKg() < 2.0f) {
+		if (!isOverpressureShell(shell.kind()) || shell.explosiveMassKg() < 2.0f) {
 			return false;
 		}
 		float reachM = Math.clamp(0.45f + shell.explosiveMassKg() * 0.10f, 0.55f, 0.85f);

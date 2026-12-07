@@ -4,9 +4,11 @@ import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.hud.Sector0ShadersScreen;
 import com.sector0.client.input.VehicleInputController.InputSnapshot;
+import com.sector0.client.map.ArtilleryMapScreen;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec.SeatDef;
+import com.sector0.client.net.Sector0Network;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaControlState;
 import com.sector0.client.render.Sector0WorldRenderer;
@@ -55,10 +57,17 @@ public final class Sector0Keybinds {
 	private static KeyMapping hunterKiller;
 	private static KeyMapping irSpotlight;
 	private static KeyMapping shadersMenu;
+	private static KeyMapping artilleryMap;
+	private static KeyMapping deployToggle;
+	private static KeyMapping podReload;
+	private static KeyMapping spotTarget;
+	private static KeyMapping indirectCharge;
+	private static KeyMapping indirectArc;
 
 	private static boolean registered;
 	private static boolean prevUseDown;
 	private static boolean prevShiftDown;
+	private static boolean prevMmbDown;
 	private static final boolean[] prevAmmoSlotDown = new boolean[4];
 	private static int pendingScrollDelta;
 
@@ -135,6 +144,24 @@ public final class Sector0Keybinds {
 			shadersMenu = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.shaders_menu", InputConstants.KEY_F8, category)
 			);
+			artilleryMap = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.artillery_map", InputConstants.KEY_M, category)
+			);
+			deployToggle = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.deploy_toggle", InputConstants.KEY_N, category)
+			);
+			podReload = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.pod_reload", InputConstants.KEY_O, category)
+			);
+			spotTarget = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.spot_target", InputConstants.KEY_X, category)
+			);
+			indirectCharge = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.indirect_charge", InputConstants.KEY_Y, category)
+			);
+			indirectArc = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.indirect_arc", InputConstants.KEY_J, category)
+			);
 			registered = true;
 		}
 
@@ -182,6 +209,14 @@ public final class Sector0Keybinds {
 			client.gui.setScreen(new Sector0ShadersScreen(null));
 			return;
 		}
+		if (artilleryMap != null && artilleryMap.consumeClick()) {
+			if (ArtilleryMapScreen.canOpen(worldState, assets)) {
+				client.gui.setScreen(new ArtilleryMapScreen(
+					worldState, assets, Sector0ClientMod.satelliteTileCache(), Sector0Network::send
+				));
+				return;
+			}
+		}
 
 		QaControlState.VehicleFrame qa = QaBridgeServer.isActive()
 			? QaBridgeServer.controlState().sampleVehicleTick(nowMs)
@@ -216,9 +251,22 @@ public final class Sector0Keybinds {
 		}
 
 		boolean useDown = client.options.keyUse.isDown();
-		boolean shiftDown = client.options.keyShift.isDown() || qa.shiftHeld();
+		boolean shiftDown = client.hasShiftDown() || client.options.keyShift.isDown() || qa.shiftHeld();
+		boolean mmbDown = client.options.keyPickItem.isDown();
+		boolean mmbPressed = mmbDown && !prevMmbDown;
+		prevMmbDown = mmbDown;
+		boolean spotPressed = (spotTarget != null && spotTarget.consumeClick()) || mmbPressed;
+
+		boolean arrowLeft = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_LEFT);
+		boolean arrowRight = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_RIGHT);
+		boolean arrowUp = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_UP);
+		boolean arrowDown = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_DOWN);
+		int quadrantAzStep = (arrowRight ? 1 : 0) - (arrowLeft ? 1 : 0);
+		int quadrantElStep = (arrowUp ? 1 : 0) - (arrowDown ? 1 : 0);
+		boolean anyArrowDown = arrowLeft || arrowRight || arrowUp || arrowDown;
+
 		boolean opticsToggle = (useDown && !prevUseDown)
-			|| (shiftDown && !prevShiftDown && seatedBefore && !enterPressed)
+			|| (shiftDown && !prevShiftDown && seatedBefore && !enterPressed && !anyArrowDown)
 			|| qa.opticsToggle();
 		prevUseDown = useDown;
 		prevShiftDown = shiftDown;
@@ -252,6 +300,10 @@ public final class Sector0Keybinds {
 			drainVanillaMapping(client.options.keyAdvancements);
 			drainVanillaMapping(client.options.keyQuickActions);
 			drainVanillaMapping(client.options.keySwapOffhand);
+			drainVanillaMapping(client.options.keyPickItem);
+		} else if (spotPressed) {
+			while (client.options.keyPickItem.consumeClick()) {
+			}
 		}
 
 		int scrollDelta = pendingScrollDelta;
@@ -261,11 +313,21 @@ public final class Sector0Keybinds {
 		OpticsState optics = Sector0ClientMod.opticsState();
 		boolean wasBoresight = optics.isBoresightCoupledOptic();
 		float[] aimWorld = computeAimWorld(client, player, worldState, assets, optics);
+		Vec3 effectiveEyePos = eyePos;
+		Vec3 effectiveLookVec = lookVec;
+		if (seatedBefore) {
+			Camera cam = client.gameRenderer.mainCamera();
+			if (cam != null && cam.isInitialized()) {
+				effectiveEyePos = cam.position();
+				Vector3fc fwd = cam.forwardVector();
+				effectiveLookVec = normalizeOrForward(new Vec3(fwd.x(), fwd.y(), fwd.z()));
+			}
+		}
 		InputSnapshot snapshot = InputSnapshot.builder()
 			.localPlayerEntityId(player.getId())
 			.playerPos(player.getX(), player.getY(), player.getZ())
-			.eyePos(eyePos.x, eyePos.y, eyePos.z)
-			.lookDir((float) lookVec.x, (float) lookVec.y, (float) lookVec.z)
+			.eyePos(effectiveEyePos.x, effectiveEyePos.y, effectiveEyePos.z)
+			.lookDir((float) effectiveLookVec.x, (float) effectiveLookVec.y, (float) effectiveLookVec.z)
 			.explicitLookTargetVehicleId(resolvedLookTargetId)
 			.forward(client.options.keyUp.isDown() || qa.forward())
 			.backward(client.options.keyDown.isDown() || qa.backward())
@@ -288,6 +350,13 @@ public final class Sector0Keybinds {
 			.hunterKillerTogglePressed(hunterKiller.consumeClick() || qa.hunterKiller())
 			.commanderSlewPressed(qa.commanderSlew())
 			.irSpotlightTogglePressed(irSpotlight.consumeClick() || qa.irSpotlight())
+			.deployTogglePressed(deployToggle != null && deployToggle.consumeClick())
+			.podReloadPressed(podReload != null && podReload.consumeClick())
+			.spotTargetPressed(spotPressed)
+			.indirectChargeCyclePressed(indirectCharge != null && indirectCharge.consumeClick())
+			.indirectArcTogglePressed(indirectArc != null && indirectArc.consumeClick())
+			.quadrantAzimuthStep(quadrantAzStep)
+			.quadrantElevationStep(quadrantElStep)
 			.ammoSlotRequested(ammoSlotRequested)
 			.opticsTogglePressed(opticsToggle)
 			.zoomCyclePressed(zoomCycle.consumeClick() || qa.zoomCycle())
@@ -635,12 +704,31 @@ public final class Sector0Keybinds {
 		if (shadersMenu != null) {
 			while (shadersMenu.consumeClick()) {}
 		}
+		if (artilleryMap != null) {
+			while (artilleryMap.consumeClick()) {}
+		}
+		if (deployToggle != null) {
+			while (deployToggle.consumeClick()) {}
+		}
+		if (podReload != null) {
+			while (podReload.consumeClick()) {}
+		}
+		if (spotTarget != null) {
+			while (spotTarget.consumeClick()) {}
+		}
+		if (indirectCharge != null) {
+			while (indirectCharge.consumeClick()) {}
+		}
+		if (indirectArc != null) {
+			while (indirectArc.consumeClick()) {}
+		}
 		pendingScrollDelta = 0;
 	}
 
 	private static void resetEdges() {
 		prevUseDown = false;
 		prevShiftDown = false;
+		prevMmbDown = false;
 		for (int i = 0; i < prevAmmoSlotDown.length; i++) {
 			prevAmmoSlotDown[i] = false;
 		}

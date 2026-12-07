@@ -7,9 +7,11 @@ import com.sector0.client.input.CameraShakeController;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.input.VehicleInputController;
+import com.sector0.client.map.SatelliteTileCache;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
@@ -62,6 +64,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
 	);
 	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE, ASSET_REGISTRY);
+	private static final SatelliteTileCache SATELLITE_TILE_CACHE = new SatelliteTileCache();
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
 	private static float lastTrackedVelX;
@@ -113,6 +116,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return DECAL_ATLAS;
 	}
 
+	public static SatelliteTileCache satelliteTileCache() {
+		return SATELLITE_TILE_CACHE;
+	}
+
 	@Override
 	public void onInitializeClient() {
 		Sector0Network.register(WORLD_STATE);
@@ -139,8 +146,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(MUZZLE_BLAST_POOL::clear);
 		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
 		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
+		WORLD_STATE.addClearListener(SATELLITE_TILE_CACHE::clear);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
+		WORLD_STATE.addApplyListener(msg -> {
+			if (msg instanceof MapTileChunk) {
+				SATELLITE_TILE_CACHE.ingestFrom(WORLD_STATE);
+			}
+		});
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
 				int entityId = client.player.getId();
@@ -155,7 +168,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				AUDIO_ENGINE.tick(client);
 			}
 		});
-		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> Sector0ShaderBridge.close());
+		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+			Sector0ShaderBridge.close();
+			SATELLITE_TILE_CACHE.close();
+		});
 		QaBridgeServer.startIfEnabled();
 		LOGGER.info("Sector-0 Fabric client initialized");
 	}

@@ -30,6 +30,7 @@ use sector0_protocol::messages::{
 };
 
 use crate::add_dimension_scoped_plugin;
+use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::broadcast_sector0;
 use crate::npc_plugin::{RagdollNpc, apply_blast_splash_to_npc};
@@ -393,6 +394,7 @@ pub(crate) fn process_explosions(
     mut ragdoll_npcs: Query<&mut RagdollNpc>,
     mut journal: ResMut<SectorRestoreJournalRes>,
     mut tick_broken: ResMut<TickBrokenBlocks>,
+    mut map_atlas: Option<ResMut<MapSurfaceAtlas>>,
     mut sets: MessageWriter<BlockSetRequest>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
@@ -420,8 +422,18 @@ pub(crate) fn process_explosions(
             req.blast_power,
             req.max_crater_depth,
         );
+        let mut dirty_bounds: Option<(i32, i32, i32, i32)> = None;
         for pos in res.broken_blocks {
             tick_broken.0.insert(pos);
+            dirty_bounds = Some(match dirty_bounds {
+                Some((lo_x, lo_z, hi_x, hi_z)) => (
+                    lo_x.min(pos[0]),
+                    lo_z.min(pos[2]),
+                    hi_x.max(pos[0]),
+                    hi_z.max(pos[2]),
+                ),
+                None => (pos[0], pos[2], pos[0], pos[2]),
+            });
             sets.write(BlockSetRequest {
                 dimension: *dimension,
                 pos: BlockPos::new(pos[0], pos[1], pos[2]),
@@ -429,6 +441,11 @@ pub(crate) fn process_explosions(
                 flags: BlockUpdateFlags::CLIENTS,
                 recursion_left: 0,
             });
+        }
+        if let (Some(atlas), Some((lo_x, lo_z, hi_x, hi_z))) =
+            (map_atlas.as_deref_mut(), dirty_bounds)
+        {
+            atlas.mark_dirty_rect(lo_x, lo_z, hi_x, hi_z);
         }
         for decal in res.decals {
             let kind = match decal.kind {

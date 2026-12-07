@@ -1,9 +1,15 @@
 package com.sector0.client.model;
 
 import com.sector0.client.model.GeoModel.GeoBone;
+import com.sector0.client.model.VehicleSpec.DeployBoneAnimDef;
+import com.sector0.client.model.VehicleSpec.DeploySpec;
+import com.sector0.client.model.VehicleSpec.PodReloadDef;
+import com.sector0.client.model.VehicleSpec.PodReloadMode;
 import com.sector0.client.model.VehicleSpec.TrackSideDef;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
-import com.sector0.client.model.VehicleSpec.WeaponRole;
+import com.sector0.client.model.VehicleSpec.WheelDef;
+import com.sector0.client.model.VehicleSpec.WheelSide;
+import com.sector0.client.model.VehicleSpec.WheeledChassisDef;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -18,7 +24,28 @@ import org.joml.Vector3f;
  * Mirrors {@code crates/sector0_ballistics/src/armor_trace.rs#resolve_geo_bone}.
  */
 public final class VehicleRigSolver {
-	private record BoneMotion(float offsetY, float spinX) {
+	private static final float CRANE_SWING_DEG = 12.0f;
+	private static final float CRANE_LIFT_U = 2.0f;
+	private static final float POD_SWAP_LIFT_U = 4.0f;
+
+	private record BoneMotion(
+		float offsetX,
+		float offsetY,
+		float offsetZ,
+		float yawY,
+		float rotX,
+		float rotZ
+	) {
+		BoneMotion add(float dx, float dy, float dz, float dYawY, float dRotX, float dRotZ) {
+			return new BoneMotion(
+				offsetX + dx,
+				offsetY + dy,
+				offsetZ + dz,
+				yawY + dYawY,
+				rotX + dRotX,
+				rotZ + dRotZ
+			);
+		}
 	}
 
 	public record RigPose(
@@ -99,6 +126,17 @@ public final class VehicleRigSolver {
 	}
 
 	public static Map<String, Matrix4f> solveHullLocalBones(GeoModel geo, VehicleSpec spec, RigPose pose) {
+		return solveHullLocalBones(geo, spec, pose, 0.0f, 0.0f, 0.0f);
+	}
+
+	public static Map<String, Matrix4f> solveHullLocalBones(
+		GeoModel geo,
+		VehicleSpec spec,
+		RigPose pose,
+		float deployProgress,
+		float steerAngleRad,
+		float podReloadProgress
+	) {
 		Objects.requireNonNull(geo, "geo");
 		Objects.requireNonNull(spec, "spec");
 		Objects.requireNonNull(pose, "pose");
@@ -106,7 +144,9 @@ public final class VehicleRigSolver {
 		float invU = 1.0f / sanitizeUnitsPerMeter(spec.unitsPerMeter());
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 
-		Map<String, BoneMotion> wheelMotions = buildWheelMotions(spec, pose);
+		Map<String, BoneMotion> boneMotions = buildBoneMotions(
+			spec, pose, deployProgress, steerAngleRad, podReloadProgress
+		);
 		String mainRecoilBone = resolveMainRecoilBone(spec);
 		Matrix4f[] geoCache = resolveAllGeoBones(
 			geo,
@@ -119,11 +159,11 @@ public final class VehicleRigSolver {
 			finiteOrZero(pose.rcwsRecoilOffsetU()),
 			finiteOrZero(pose.commanderSightYawRad()),
 			mainRecoilBone,
-			wheelMotions
+			boneMotions
 		);
 
-		String hideLeft = spec.tracksLeft().beltBoneToHide();
-		String hideRight = spec.tracksRight().beltBoneToHide();
+		String hideLeft = spec.tracksLeft() != null ? spec.tracksLeft().beltBoneToHide() : null;
+		String hideRight = spec.tracksRight() != null ? spec.tracksRight().beltBoneToHide() : null;
 		int turretRootIdx = pose.turretDetached() ? geo.boneIndex(spec.turret().yawBone()) : -1;
 
 		List<GeoBone> bones = geo.bones();
@@ -176,8 +216,8 @@ public final class VehicleRigSolver {
 			.translation(-pivotHullM.x, -pivotHullM.y, -pivotHullM.z)
 			.mul(mirrorScale);
 
-		String hideLeft = spec.tracksLeft().beltBoneToHide();
-		String hideRight = spec.tracksRight().beltBoneToHide();
+		String hideLeft = spec.tracksLeft() != null ? spec.tracksLeft().beltBoneToHide() : null;
+		String hideRight = spec.tracksRight() != null ? spec.tracksRight().beltBoneToHide() : null;
 
 		List<GeoBone> bones = geo.bones();
 		Map<String, Matrix4f> out = new LinkedHashMap<>();
@@ -195,11 +235,50 @@ public final class VehicleRigSolver {
 		return out;
 	}
 
-	private static Map<String, BoneMotion> buildWheelMotions(VehicleSpec spec, RigPose pose) {
+	private static Map<String, BoneMotion> buildBoneMotions(
+		VehicleSpec spec,
+		RigPose pose,
+		float deployProgress,
+		float steerAngleRad,
+		float podReloadProgress
+	) {
 		Map<String, BoneMotion> map = new HashMap<>();
 		addSideMotions(map, spec.tracksLeft(), pose.leftWheelOffsets, pose.leftTrackDist());
 		addSideMotions(map, spec.tracksRight(), pose.rightWheelOffsets, pose.rightTrackDist());
+		addWheeledMotions(
+			map,
+			spec.wheeled(),
+			pose.leftWheelOffsets,
+			pose.rightWheelOffsets,
+			pose.leftTrackDist(),
+			pose.rightTrackDist(),
+			steerAngleRad
+		);
+		addDeployMotions(map, spec, deployProgress);
+		addPodReloadMotions(map, spec, podReloadProgress);
 		return map;
+	}
+
+	private static void addMotion(
+		Map<String, BoneMotion> map,
+		String bone,
+		float dx,
+		float dy,
+		float dz,
+		float yawY,
+		float rotX,
+		float rotZ
+	) {
+		if (bone == null || bone.isEmpty()) {
+			return;
+		}
+		BoneMotion existing = map.get(bone);
+		map.put(
+			bone,
+			existing == null
+				? new BoneMotion(dx, dy, dz, yawY, rotX, rotZ)
+				: existing.add(dx, dy, dz, yawY, rotX, rotZ)
+		);
 	}
 
 	private static void addSideMotions(
@@ -208,20 +287,134 @@ public final class VehicleRigSolver {
 		float[] offsets,
 		float trackDist
 	) {
+		if (side == null) {
+			return;
+		}
 		float dist = finiteOrZero(trackDist);
 		float travelUp = Float.isFinite(side.suspensionTravelUp()) ? Math.max(side.suspensionTravelUp(), 0.0f) : 0.0f;
 		float travelDown = Float.isFinite(side.suspensionTravelDown()) ? Math.max(side.suspensionTravelDown(), 0.0f) : 0.0f;
 
-		map.put(side.idlerBone(), new BoneMotion(0.0f, -dist / sanitizeRadius(side.idlerRadius())));
-		map.put(side.sprocketBone(), new BoneMotion(0.0f, -dist / sanitizeRadius(side.sprocketRadius())));
+		addMotion(map, side.idlerBone(), 0.0f, 0.0f, 0.0f, 0.0f, -dist / sanitizeRadius(side.idlerRadius()), 0.0f);
+		addMotion(map, side.sprocketBone(), 0.0f, 0.0f, 0.0f, 0.0f, -dist / sanitizeRadius(side.sprocketRadius()), 0.0f);
 
 		float wheelSpin = -dist / sanitizeRadius(side.roadwheelRadius());
 		List<String> wheelBones = side.roadwheelBones();
 		for (int i = 0; i < wheelBones.size(); i++) {
 			float rawOff = (offsets != null && i < offsets.length) ? offsets[i] : 0.0f;
 			float off = Float.isFinite(rawOff) ? Math.clamp(rawOff, -travelDown, travelUp) : 0.0f;
-			map.put(wheelBones.get(i), new BoneMotion(off, wheelSpin));
+			addMotion(map, wheelBones.get(i), 0.0f, off, 0.0f, 0.0f, wheelSpin, 0.0f);
 		}
+	}
+
+	private static void addWheeledMotions(
+		Map<String, BoneMotion> map,
+		WheeledChassisDef wheeled,
+		float[] leftOffsets,
+		float[] rightOffsets,
+		float leftTrackDist,
+		float rightTrackDist,
+		float steerAngleRad
+	) {
+		if (wheeled == null) {
+			return;
+		}
+		// Positive steerAngleRad = right/CW turn (-yaw in world => +yaw in X-mirrored .geo.json space).
+		float steerGeoY = finiteOrZero(steerAngleRad);
+		float leftDist = finiteOrZero(leftTrackDist);
+		float rightDist = finiteOrZero(rightTrackDist);
+		for (WheelDef wheel : wheeled.wheels()) {
+			float[] sideOffsets = wheel.side() == WheelSide.LEFT ? leftOffsets : rightOffsets;
+			float sideDist = wheel.side() == WheelSide.LEFT ? leftDist : rightDist;
+			int axle = wheel.axleIndex();
+			float rawOff = (sideOffsets != null && axle >= 0 && axle < sideOffsets.length) ? sideOffsets[axle] : 0.0f;
+			float travelUp = Float.isFinite(wheel.suspensionTravelUp()) ? Math.max(wheel.suspensionTravelUp(), 0.0f) : 0.0f;
+			float travelDown = Float.isFinite(wheel.suspensionTravelDown()) ? Math.max(wheel.suspensionTravelDown(), 0.0f) : 0.0f;
+			float offY = Float.isFinite(rawOff) ? Math.clamp(rawOff, -travelDown, travelUp) : 0.0f;
+			float spinX = -sideDist / sanitizeRadius(wheel.radiusU());
+			float yawY = wheel.steerable() ? steerGeoY : 0.0f;
+			addMotion(map, wheel.bone(), 0.0f, offY, 0.0f, yawY, spinX, 0.0f);
+		}
+	}
+
+	private static void addDeployMotions(
+		Map<String, BoneMotion> map,
+		VehicleSpec spec,
+		float deployProgress
+	) {
+		DeploySpec deploy = spec.deploy();
+		float dp = Float.isFinite(deployProgress) ? Math.clamp(deployProgress, 0.0f, 1.0f) : 0.0f;
+		if (deploy == null || dp <= 0.0f || deploy.animatedBones().isEmpty()) {
+			return;
+		}
+		String pitchBone = spec.turret().pitchBone();
+		for (DeployBoneAnimDef anim : deploy.animatedBones()) {
+			float s = smoothstepPhase(dp, anim.phaseStart(), anim.phaseEnd());
+			if (s <= 0.0f) {
+				continue;
+			}
+			float[] off = anim.deployedOffsetU();
+			float[] rot = anim.deployedRotationDeg();
+			boolean isPitchBone = anim.bone().equals(pitchBone);
+			// Skip X pitch on turret.pitchBone (HIMARS launcher_boom) so turretPitchRad stays single source of truth.
+			float rotX = isPitchBone ? 0.0f : (float) Math.toRadians(finiteOrZero(rot[0]) * s);
+			float yawY = (float) Math.toRadians(-finiteOrZero(rot[1]) * s);
+			float rotZ = (float) Math.toRadians(-finiteOrZero(rot[2]) * s);
+			addMotion(
+				map,
+				anim.bone(),
+				finiteOrZero(off[0]) * s,
+				finiteOrZero(off[1]) * s,
+				finiteOrZero(off[2]) * s,
+				yawY,
+				rotX,
+				rotZ
+			);
+		}
+	}
+
+	private static void addPodReloadMotions(
+		Map<String, BoneMotion> map,
+		VehicleSpec spec,
+		float podReloadProgress
+	) {
+		float rp = Float.isFinite(podReloadProgress) ? Math.clamp(podReloadProgress, 0.0f, 1.0f) : 0.0f;
+		if (rp <= 0.0f || rp >= 1.0f || spec.indirectFire() == null || spec.indirectFire().podReload() == null) {
+			return;
+		}
+		PodReloadDef podReload = spec.indirectFire().podReload();
+		if (podReload.reloadMode() != PodReloadMode.POD_SWAP
+			|| podReload.craneBone() == null
+			|| podReload.craneBone().isEmpty()) {
+			return;
+		}
+		float swing = (float) Math.sin(rp * Math.PI);
+		addMotion(
+			map,
+			podReload.craneBone(),
+			0.0f,
+			CRANE_LIFT_U * swing,
+			0.0f,
+			(float) Math.toRadians(-CRANE_SWING_DEG * swing),
+			0.0f,
+			0.0f
+		);
+		if (podReload.podBone() != null && !podReload.podBone().isEmpty()) {
+			addMotion(map, podReload.podBone(), 0.0f, POD_SWAP_LIFT_U * swing, 0.0f, 0.0f, 0.0f, 0.0f);
+		}
+	}
+
+	private static float smoothstepPhase(float progress, float phaseStart, float phaseEnd) {
+		float p = Float.isFinite(progress) ? Math.clamp(progress, 0.0f, 1.0f) : 0.0f;
+		float start = Float.isFinite(phaseStart) ? Math.clamp(phaseStart, 0.0f, 1.0f) : 0.0f;
+		float end = Float.isFinite(phaseEnd) ? Math.clamp(phaseEnd, 0.0f, 1.0f) : 1.0f;
+		if (p <= start) {
+			return 0.0f;
+		}
+		if (p >= end || end <= start + 1e-6f) {
+			return 1.0f;
+		}
+		float t = Math.clamp((p - start) / (end - start), 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
 	}
 
 	private static Matrix4f[] resolveAllGeoBones(
@@ -315,29 +508,40 @@ public final class VehicleRigSolver {
 			qLive.rotateY(-commanderSightYaw);
 		}
 
+		float offsetX = 0.0f;
 		float offsetY = 0.0f;
+		float offsetZ = 0.0f;
 		BoneMotion motion = wheelMotions.get(name);
 		if (motion != null) {
+			offsetX = motion.offsetX();
 			offsetY = motion.offsetY();
-			if (motion.spinX() != 0.0f) {
-				qLive.rotateX(motion.spinX());
+			offsetZ = motion.offsetZ();
+			// Apply Y steer/swing before local X spin/pitch so steered wheels spin around their steered axle.
+			if (motion.yawY() != 0.0f) {
+				qLive.rotateY(motion.yawY());
+			}
+			if (motion.rotX() != 0.0f) {
+				qLive.rotateX(motion.rotX());
+			}
+			if (motion.rotZ() != 0.0f) {
+				qLive.rotateZ(motion.rotZ());
 			}
 		}
 
 		// Recoil slides rearward along local +Z inside the bone's rotated frame (follows bore elevation).
-		float offsetZ = 0.0f;
-		if (barrelRecoilU != 0.0f && ("barrel".equals(name) || name.equals(mainRecoilBone))) {
-			offsetZ = barrelRecoilU;
+		float recoilZ = 0.0f;
+		if (barrelRecoilU != 0.0f && mainRecoilBone != null && ("barrel".equals(name) || name.equals(mainRecoilBone))) {
+			recoilZ = barrelRecoilU;
 		} else if (rcwsRecoilU != 0.0f && name.equals(spec.turret().rcwsPitchBone())) {
-			offsetZ = rcwsRecoilU;
+			recoilZ = rcwsRecoilU;
 		}
 
 		float[] pivot = bone.pivot();
 		Quaternionf totalRot = qLive.mul(bone.restRotationQuat());
 		Matrix4f local = new Matrix4f()
-			.translation(pivot[0], pivot[1] + offsetY, pivot[2])
+			.translation(pivot[0] + offsetX, pivot[1] + offsetY, pivot[2] + offsetZ)
 			.rotate(totalRot)
-			.translate(-pivot[0], -pivot[1], -pivot[2] + offsetZ);
+			.translate(-pivot[0], -pivot[1], -pivot[2] + recoilZ);
 		Matrix4f mat = new Matrix4f(parentMat).mul(local);
 		cache[idx] = mat;
 		return mat;
@@ -345,11 +549,11 @@ public final class VehicleRigSolver {
 
 	private static String resolveMainRecoilBone(VehicleSpec spec) {
 		for (WeaponDef weapon : spec.weapons()) {
-			if (weapon.role() == WeaponRole.MAIN_CANNON) {
+			if (weapon.role().hasBarrelRecoil()) {
 				return weapon.parentBone();
 			}
 		}
-		return "barrel";
+		return null;
 	}
 
 	private static boolean isInSubtree(GeoModel geo, int boneIdx, int rootIdx) {

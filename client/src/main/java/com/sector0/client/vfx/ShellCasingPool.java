@@ -1,6 +1,7 @@
 package com.sector0.client.vfx;
 
 import com.sector0.client.input.VehicleCollisionHelper.WorldObb;
+import com.sector0.client.model.OrdnanceAssetRegistry;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -19,6 +20,8 @@ public final class ShellCasingPool {
 	public static final float LIFETIME_S = 15.0f;
 	public static final float LARGE_STUB_WIDTH_M = 0.24f;
 	public static final float LARGE_STUB_LENGTH_M = 0.19f;
+	public static final float BRASS_152_WIDTH_M = 0.20f;
+	public static final float BRASS_152_LENGTH_M = 0.56f;
 	public static final float SMALL_CARTRIDGE_WIDTH_M = 0.062f;
 	public static final float SMALL_CARTRIDGE_LENGTH_M = 0.205f;
 	private static final int MAX_PENDING_BOUNCES = 16;
@@ -38,6 +41,8 @@ public final class ShellCasingPool {
 
 	public static final class ShellCasing {
 		private final float caliberMm;
+		private final String casingModelId;
+		private final float renderScale;
 		private final float clearanceM;
 		private final float lengthM;
 		private final float widthM;
@@ -63,7 +68,9 @@ public final class ShellCasingPool {
 			double x, double y, double z,
 			float vx, float vy, float vz,
 			float ax, float ay, float az,
-			float caliberMm
+			float caliberMm,
+			String casingModelId,
+			float renderScale
 		) {
 			this.x = Double.isFinite(x) ? x : 0.0;
 			this.y = Double.isFinite(y) ? y : 0.0;
@@ -78,18 +85,41 @@ public final class ShellCasingPool {
 			this.ay = ay;
 			this.az = az;
 			this.caliberMm = Float.isFinite(caliberMm) && caliberMm > 0.0f ? caliberMm : 12.7f;
-			boolean largeStub = this.caliberMm >= 40.0f;
-			// Readable 120mm combustible-case steel/brass stub vs small-caliber brass cartridge.
-			this.widthM = largeStub ? LARGE_STUB_WIDTH_M : SMALL_CARTRIDGE_WIDTH_M;
-			this.lengthM = largeStub ? LARGE_STUB_LENGTH_M : SMALL_CARTRIDGE_LENGTH_M;
+			this.casingModelId = OrdnanceAssetRegistry.resolveCasingModelId(casingModelId, null, this.caliberMm);
+			this.renderScale = OrdnanceAssetRegistry.resolveCasingRenderScale(renderScale, this.caliberMm);
+			boolean isBrass152 = "casing_152_brass".equals(this.casingModelId) || this.caliberMm >= 145.0f;
+			boolean largeStub = !isBrass152 && this.caliberMm >= 40.0f;
+			if (isBrass152) {
+				float ratio = this.caliberMm < 120.0f ? 0.74f : 1.0f;
+				this.widthM = BRASS_152_WIDTH_M * ratio;
+				this.lengthM = BRASS_152_LENGTH_M * ratio;
+				this.colorArgb = 0xFFD2AA4E;
+			} else if (largeStub) {
+				// Readable 120mm combustible-case steel/brass stub.
+				this.widthM = LARGE_STUB_WIDTH_M;
+				this.lengthM = LARGE_STUB_LENGTH_M;
+				this.colorArgb = 0xFFC8A658;
+			} else {
+				// Small-caliber bottleneck brass cartridge.
+				this.widthM = SMALL_CARTRIDGE_WIDTH_M;
+				this.lengthM = SMALL_CARTRIDGE_LENGTH_M;
+				this.colorArgb = 0xFFDDB652;
+			}
 			this.clearanceM = this.widthM * 0.5f;
-			this.colorArgb = largeStub ? 0xFFC8A658 : 0xFFDDB652;
 			this.rotation = new Quaternionf().rotationYXZ(ax * 0.1f, ay * 0.1f, az * 0.1f).normalize();
 			this.prevRotation = new Quaternionf(this.rotation);
 		}
 
 		public float caliberMm() {
 			return caliberMm;
+		}
+
+		public String casingModelId() {
+			return casingModelId;
+		}
+
+		public float renderScale() {
+			return renderScale;
 		}
 
 		public float lengthM() {
@@ -162,6 +192,16 @@ public final class ShellCasingPool {
 	private int spawnCounter;
 
 	public void spawn(double x, double y, double z, float vx, float vy, float vz, float caliberMm) {
+		spawn(x, y, z, vx, vy, vz, caliberMm, null, 1.0f);
+	}
+
+	public void spawn(
+		double x, double y, double z,
+		float vx, float vy, float vz,
+		float caliberMm,
+		String casingModelId,
+		float renderScale
+	) {
 		while (casings.size() >= MAX_CASINGS) {
 			casings.pollFirst();
 		}
@@ -169,7 +209,7 @@ public final class ShellCasingPool {
 		float ax = ((seed * 73 % 29) - 14) * 0.85f;
 		float ay = ((seed * 41 % 23) - 11) * 0.75f;
 		float az = ((seed * 97 % 31) - 15) * 0.90f;
-		casings.addLast(new ShellCasing(x, y, z, vx, vy, vz, ax, ay, az, caliberMm));
+		casings.addLast(new ShellCasing(x, y, z, vx, vy, vz, ax, ay, az, caliberMm, casingModelId, renderScale));
 	}
 
 	public void step(float dt, SolidBlockQuery world) {

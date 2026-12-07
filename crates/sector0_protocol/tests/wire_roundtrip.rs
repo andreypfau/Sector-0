@@ -1,6 +1,8 @@
 use sector0_protocol::limits::{
-    MAX_AMMO_SLOTS, MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_RAGDOLL_NPCS, MAX_SEAT_OCCUPANTS,
-    MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS, MAX_STR_LEN, MAX_WEAPONS, MAX_WHEELS_PER_SIDE,
+    MAX_AMMO_SLOTS, MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_EXTRA_TARGETS, MAX_GUIDED_UPDATES,
+    MAX_LASER_SPOTS, MAX_MAP_BLIPS, MAX_MAP_TILE_BYTES, MAX_MAP_TILE_REQUESTS, MAX_MRSI_ROUNDS,
+    MAX_ORDNANCE_ID_LEN, MAX_RAGDOLL_NPCS, MAX_SEAT_OCCUPANTS, MAX_SERVERBOUND_FRAME,
+    MAX_SPALL_RAYS, MAX_STR_LEN, MAX_WEAPONS, MAX_WHEELS_PER_SIDE,
 };
 use sector0_protocol::messages::*;
 use sector0_protocol::{
@@ -89,6 +91,12 @@ fn sample_vehicle_state() -> VehicleStateMsg {
         repair_progress: 0.35,
         lrf_zero_m: Some(1420.5),
         destroyed_deco_mask: 0x0000_00A5_0010_0003,
+        ext_flags: EXT_FLAG_DEPLOYED | EXT_FLAG_MRSI_ACTIVE | EXT_FLAG_CAB_HAZARD,
+        deploy_progress: 1.0,
+        steer_angle_rad: -0.35,
+        pod_reload_progress: 0.4,
+        active_charge_index: 2,
+        remaining_salvo_rounds: 3,
     }
 }
 
@@ -137,17 +145,35 @@ fn sample_xray_hit() -> XRayHitMsg {
 #[test]
 fn protocol_constants_match_contract() {
     assert_eq!(CHANNEL, "sector0:v1");
-    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(PROTOCOL_VERSION, 2);
     assert_eq!(MAX_SERVERBOUND_FRAME, 32_767);
     assert_eq!(MAX_CLIENTBOUND_FRAME, 262_144);
     assert_eq!(MAX_AMMO_SLOTS, 8);
     assert_eq!(MAX_WEAPONS, 8);
+    assert_eq!(MAX_EXTRA_TARGETS, 6);
+    assert_eq!(MAX_MRSI_ROUNDS, 4);
+    assert_eq!(MAX_MAP_BLIPS, 64);
+    assert_eq!(MAX_LASER_SPOTS, 16);
+    assert_eq!(MAX_GUIDED_UPDATES, 32);
+    assert_eq!(MAX_MAP_TILE_REQUESTS, 16);
+    assert_eq!(MAX_MAP_TILE_BYTES, 16_384);
+    assert_eq!(MAX_ORDNANCE_ID_LEN, 64);
     assert_eq!(FLAG_ESS_ACTIVE, 1 << 10);
     assert_eq!(FLAG_REPAIRING, 1 << 11);
     assert_eq!(FLAG_BARREL_RUPTURED, 1 << 12);
     assert_eq!(FLAG_OPTICS_DAMAGED, 1 << 13);
     assert_eq!(FLAG_IR_SPOTLIGHT, 1 << 14);
     assert_eq!(FLAG_HUNTER_KILLER, 1 << 15);
+    assert_eq!(EXT_FLAG_DEPLOYING, 1 << 0);
+    assert_eq!(EXT_FLAG_DEPLOYED, 1 << 1);
+    assert_eq!(EXT_FLAG_UNDEPLOYING, 1 << 2);
+    assert_eq!(EXT_FLAG_CAB_HAZARD, 1 << 3);
+    assert_eq!(EXT_FLAG_MRSI_ACTIVE, 1 << 4);
+    assert_eq!(EXT_FLAG_SALVO_ACTIVE, 1 << 5);
+    assert_eq!(EXT_FLAG_POD_RELOADING, 1 << 6);
+    assert_eq!(EXT_FLAG_FCC_DISABLED, 1 << 7);
+    assert_eq!(EXT_FLAG_JACK_DISABLED, 1 << 8);
+    assert_eq!(EXT_FLAG_POD_DISABLED, 1 << 9);
 }
 
 #[test]
@@ -165,6 +191,74 @@ fn roundtrips_every_client_message_variant() {
         }),
         ClientMessage::SmokeDeploy,
         ClientMessage::FireExtinguisher,
+        ClientMessage::DeployToggle(DeployToggleMsg {
+            vehicle_id: 7,
+            deploy: true,
+        }),
+        ClientMessage::DeployToggle(DeployToggleMsg {
+            vehicle_id: 7,
+            deploy: false,
+        }),
+        ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: 7,
+            mode: 4,
+            arc: 1,
+            charge_index: 0xFF,
+            mrsi_rounds: 3,
+            salvo_count: 6,
+            zone_radius_m: 45.0,
+            target_a: [500.0, 64.0, -800.5],
+            target_b: Some([620.0, 64.0, -850.0]),
+            extra_targets: vec![[510.25, 65.0, -810.5], [520.5, 66.0, -820.75]],
+        }),
+        ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: 9,
+            mode: 0,
+            arc: 0,
+            charge_index: 2,
+            mrsi_rounds: 0,
+            salvo_count: 1,
+            zone_radius_m: 0.0,
+            target_a: [100.0, -60.0, -300.0],
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+        ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+            vehicle_id: 7,
+            action: 0,
+        }),
+        ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+            vehicle_id: 7,
+            action: 2,
+        }),
+        ClientMessage::ManualQuadrantInput(ManualQuadrantInputMsg {
+            vehicle_id: 7,
+            charge_index: 2,
+            arc: 1,
+            salvo_count: 12,
+            azimuth_delta_rad: 0.125,
+            elevation_delta_rad: -0.0625,
+        }),
+        ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
+            eye_pos: [10.25, 68.5, -15.75],
+            look_dir: [0.0, -0.25, -1.0],
+            flags: 0x01,
+        }),
+        ClientMessage::MapTilesRequest(MapTilesRequestMsg {
+            tiles: vec![
+                MapTileRequestEntry {
+                    tile_x: -2,
+                    tile_z: 3,
+                    known_revision: 0,
+                },
+                MapTileRequestEntry {
+                    tile_x: 0,
+                    tile_z: -1,
+                    known_revision: 42,
+                },
+            ],
+        }),
+        ClientMessage::MapTilesRequest(MapTilesRequestMsg { tiles: Vec::new() }),
     ];
 
     for msg in cases {
@@ -172,6 +266,12 @@ fn roundtrips_every_client_message_variant() {
         assert!(bytes.len() <= MAX_SERVERBOUND_FRAME);
         let decoded = decode_client(&bytes).expect("decode_client should succeed");
         assert_eq!(decoded, msg);
+        for len in 0..bytes.len() {
+            assert!(
+                decode_client(&bytes[..len]).is_err(),
+                "truncated client frame len={len} should fail"
+            );
+        }
     }
 }
 
@@ -198,6 +298,7 @@ fn roundtrips_every_server_message_variant() {
             turret_pitch_rad: 0.05,
             rcws_yaw_rad: -0.3,
             rcws_pitch_rad: 0.1,
+            team_id: 1,
         }),
         ServerMessage::VehicleDespawn(7),
         ServerMessage::VehicleState(sample_vehicle_state()),
@@ -209,6 +310,26 @@ fn roundtrips_every_server_message_variant() {
             origin: [10.5, 66.2, -23.0],
             velocity: [0.0, 12.0, -1650.0],
             caliber_mm: 120.0,
+            drag_coeff: 0.00018,
+            motor_burn_s: 0.0,
+            motor_accel_mps2: 0.0,
+            guidance_mode: 0,
+            projectile_model_id: "apfsds_120_125".into(),
+            render_scale: 1.35,
+        }),
+        ServerMessage::ProjectileSpawn(ProjectileSpawnMsg {
+            projectile_id: 100,
+            owner_vehicle_id: 8,
+            shell_id: "m31_227_gmlrs".into(),
+            origin: [10.5, 66.25, -23.0],
+            velocity: [0.0, 24.0, -18.5],
+            caliber_mm: 227.0,
+            drag_coeff: 0.00032,
+            motor_burn_s: 2.8,
+            motor_accel_mps2: 72.0,
+            guidance_mode: 1,
+            projectile_model_id: String::new(),
+            render_scale: 1.0,
         }),
         ServerMessage::ProjectileImpact(ProjectileImpactMsg {
             projectile_id: 99,
@@ -396,6 +517,139 @@ fn roundtrips_every_server_message_variant() {
             pos: [12.5, 65.0, -32.25],
             intensity: 0.85,
         }),
+        ServerMessage::IndirectSolution(IndirectSolutionMsg {
+            vehicle_id: 7,
+            feasible: true,
+            reject_reason: 0,
+            resolved_charge: 1,
+            target_yaw_rad: 0.5,
+            target_pitch_rad: 1.0,
+            flight_time_s: 18.5,
+            apex_y: 245.25,
+            disp_long_m: 8.5,
+            disp_lat_m: 4.25,
+            aim_bloom: 1.25,
+            obstacle_hit: Some([200.5, 92.0, -350.0]),
+            mrsi_schedule: vec![
+                MrsiRoundPlan {
+                    charge_idx: 1,
+                    pitch_rad: 1.0,
+                    fire_delay_s: 0.0,
+                    flight_time_s: 18.5,
+                },
+                MrsiRoundPlan {
+                    charge_idx: 2,
+                    pitch_rad: 0.25,
+                    fire_delay_s: 9.25,
+                    flight_time_s: 9.25,
+                },
+            ],
+            salvo_first_impact_s: 18.5,
+            salvo_last_impact_s: 19.0,
+        }),
+        ServerMessage::IndirectSolution(IndirectSolutionMsg {
+            vehicle_id: 8,
+            feasible: false,
+            reject_reason: 7,
+            resolved_charge: 0xFF,
+            target_yaw_rad: 0.0,
+            target_pitch_rad: 0.0,
+            flight_time_s: 0.0,
+            apex_y: -60.0,
+            disp_long_m: 0.0,
+            disp_lat_m: 0.0,
+            aim_bloom: 1.0,
+            obstacle_hit: None,
+            mrsi_schedule: Vec::new(),
+            salvo_first_impact_s: 0.0,
+            salvo_last_impact_s: 0.0,
+        }),
+        ServerMessage::TacticalMapSnapshot(TacticalMapSnapshotMsg {
+            server_tick: 2400,
+            blips: vec![
+                MapBlip {
+                    id: 7,
+                    team: 1,
+                    unit_kind: 2,
+                    pos: [10.5, 64.0, -20.25],
+                    yaw_rad: 0.5,
+                    remaining_s: 0.0,
+                },
+                MapBlip {
+                    id: 9,
+                    team: 2,
+                    unit_kind: 1,
+                    pos: [450.0, 64.0, -780.5],
+                    yaw_rad: -1.5,
+                    remaining_s: 7.5,
+                },
+            ],
+            laser_spots: vec![LaserSpotBlip {
+                spotter_id: 101,
+                pos: [450.25, 65.5, -780.75],
+                remaining_s: 6.25,
+            }],
+        }),
+        ServerMessage::TacticalMapSnapshot(TacticalMapSnapshotMsg {
+            server_tick: 2401,
+            blips: Vec::new(),
+            laser_spots: Vec::new(),
+        }),
+        ServerMessage::ProjectileUpdateBatch(ProjectileUpdateBatchMsg {
+            updates: vec![
+                ProjectileUpdateEntry {
+                    projectile_id: 99,
+                    pos: [150.5, 180.25, -420.75],
+                    vel: [25.0, -40.5, -95.25],
+                    flight_phase: 2,
+                },
+                ProjectileUpdateEntry {
+                    projectile_id: 100,
+                    pos: [12.0, 75.0, -45.0],
+                    vel: [0.0, 35.0, -60.0],
+                    flight_phase: 0,
+                },
+            ],
+        }),
+        ServerMessage::ProjectileUpdateBatch(ProjectileUpdateBatchMsg {
+            updates: Vec::new(),
+        }),
+        ServerMessage::BackblastEvent(BackblastEventMsg {
+            vehicle_id: 7,
+            origin: [10.0, 66.5, -16.25],
+            dir: [0.0, -0.25, 1.0],
+            length_m: 18.0,
+            half_angle_deg: 28.0,
+            intensity: 1.0,
+        }),
+        ServerMessage::SpotFeedback(SpotFeedbackMsg {
+            hit: true,
+            cooldown_s: 5.0,
+            target_id: Some(9),
+            target_pos: Some([450.0, 65.5, -780.5]),
+        }),
+        ServerMessage::SpotFeedback(SpotFeedbackMsg {
+            hit: false,
+            cooldown_s: 5.0,
+            target_id: None,
+            target_pos: None,
+        }),
+        ServerMessage::MapTileChunk(MapTileChunkMsg {
+            tile_x: -2,
+            tile_z: 3,
+            revision: 5,
+            step_blocks: 1,
+            side_cells: 64,
+            zlib_payload: vec![0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        }),
+        ServerMessage::MapTileChunk(MapTileChunkMsg {
+            tile_x: 0,
+            tile_z: 0,
+            revision: 0,
+            step_blocks: 2,
+            side_cells: 64,
+            zlib_payload: Vec::new(),
+        }),
     ];
 
     for msg in cases {
@@ -408,11 +662,11 @@ fn roundtrips_every_server_message_variant() {
 
 #[test]
 fn golden_bytes_match_big_endian_header_for_java_parity() {
-    // Client SmokeDeploy: version=1 (0x00 0x01), discriminant=0x04
+    // Client SmokeDeploy: version=2 (0x00 0x02), discriminant=0x04
     let smoke = encode_client(&ClientMessage::SmokeDeploy).unwrap();
-    assert_eq!(smoke, [0x00, 0x01, 0x04]);
+    assert_eq!(smoke, [0x00, 0x02, 0x04]);
 
-    // Client LrfPing: version=1 (0x00 0x01), discriminant=0x03, vehicle_id=0x01020304, aim=[1.0, -2.0, 0.5]
+    // Client LrfPing: version=2 (0x00 0x02), discriminant=0x03, vehicle_id=0x01020304, aim=[1.0, -2.0, 0.5]
     let lrf = encode_client(&ClientMessage::LrfPing(LrfPingMsg {
         vehicle_id: 0x0102_0304,
         aim_world: [1.0, -2.0, 0.5],
@@ -421,7 +675,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     assert_eq!(
         lrf,
         [
-            0x00, 0x01, // PROTOCOL_VERSION = 1 (BE)
+            0x00, 0x02, // PROTOCOL_VERSION = 2 (BE)
             0x03, // LrfPing discriminant
             0x01, 0x02, 0x03, 0x04, // vehicle_id (BE)
             0x3F, 0x80, 0x00, 0x00, // 1.0f32 (BE)
@@ -430,11 +684,11 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
         ]
     );
 
-    // Server VehicleDespawn(0x11223344): version=1, discriminant=0x02, vehicle_id=0x11223344
+    // Server VehicleDespawn(0x11223344): version=2, discriminant=0x02, vehicle_id=0x11223344
     let despawn = encode_server(&ServerMessage::VehicleDespawn(0x1122_3344)).unwrap();
-    assert_eq!(despawn, [0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(despawn, [0x00, 0x02, 0x02, 0x11, 0x22, 0x33, 0x44]);
 
-    // Server SeatOccupancy(0x0C): version=1, disc=0x0C, vehicle_id=7, count=1, str="ab", entity_id=0x0000002A
+    // Server SeatOccupancy(0x0C): version=2, disc=0x0C, vehicle_id=7, count=1, str="ab", entity_id=0x0000002A
     let occ = encode_server(&ServerMessage::SeatOccupancy(SeatOccupancyMsg {
         vehicle_id: 7,
         occupants: vec![SeatOccupantEntry {
@@ -446,7 +700,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     assert_eq!(
         occ,
         [
-            0x00, 0x01, // PROTOCOL_VERSION = 1
+            0x00, 0x02, // PROTOCOL_VERSION = 2
             0x0C, // SeatOccupancy discriminant
             0x00, 0x00, 0x00, 0x07, // vehicle_id = 7
             0x00, 0x01, // count = 1
@@ -455,11 +709,11 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
         ]
     );
 
-    // Server RagdollNpcDespawn(0x01020304): version=1, disc=0x0E, npc_id=0x01020304
+    // Server RagdollNpcDespawn(0x01020304): version=2, disc=0x0E, npc_id=0x01020304
     let npc_despawn = encode_server(&ServerMessage::RagdollNpcDespawn(0x0102_0304)).unwrap();
-    assert_eq!(npc_despawn, [0x00, 0x01, 0x0E, 0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(npc_despawn, [0x00, 0x02, 0x0E, 0x01, 0x02, 0x03, 0x04]);
 
-    // Server RagdollNpcBatch(0x0D): version=1, disc=0x0D, u8 count=1, exact 68-byte BE entry
+    // Server RagdollNpcBatch(0x0D): version=2, disc=0x0D, u8 count=1, exact 68-byte BE entry
     let npc_batch = encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
         npcs: vec![RagdollNpcEntry {
             npc_id: 5,
@@ -475,7 +729,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
         }],
     }))
     .unwrap();
-    let mut expected_npc = vec![0x00, 0x01, 0x0D, 0x01];
+    let mut expected_npc = vec![0x00, 0x02, 0x0D, 0x01];
     expected_npc.extend_from_slice(&5_u32.to_be_bytes());
     for v in [1.0_f64, -60.0, -5.0] {
         expected_npc.extend_from_slice(&v.to_be_bytes());
@@ -495,7 +749,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     assert_eq!(npc_batch.len(), 72);
     assert_eq!(npc_batch, expected_npc);
 
-    // Server VehicleHitDecal(0x0F): version=1, disc=0x0F, vid=9, bone="tu", pos=[1,2,-3], norm=[0,0,-1], cal=120.0, kind=Ricochet(1)
+    // Server VehicleHitDecal(0x0F): version=2, disc=0x0F, vid=9, bone="tu", pos=[1,2,-3], norm=[0,0,-1], cal=120.0, kind=Ricochet(1)
     let decal_bytes = encode_server(&ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
         vehicle_id: 9,
         parent_bone: "tu".into(),
@@ -505,7 +759,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
         kind: ImpactKind::Ricochet,
     }))
     .unwrap();
-    let mut expected_decal = vec![0x00, 0x01, 0x0F];
+    let mut expected_decal = vec![0x00, 0x02, 0x0F];
     expected_decal.extend_from_slice(&9_u32.to_be_bytes());
     expected_decal.extend_from_slice(&2_u16.to_be_bytes());
     expected_decal.extend_from_slice(b"tu");
@@ -523,7 +777,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
         intensity: 0.75,
     }))
     .unwrap();
-    let mut expected_era = vec![0x00, 0x01, 0x10];
+    let mut expected_era = vec![0x00, 0x02, 0x10];
     expected_era.extend_from_slice(&7_u32.to_be_bytes());
     expected_era.push(1); // EraDetonate
     for v in [1.0_f64, -2.0, 0.5] {
@@ -540,7 +794,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
         intensity: 1.0,
     }))
     .unwrap();
-    let mut expected_voice = vec![0x00, 0x01, 0x10];
+    let mut expected_voice = vec![0x00, 0x02, 0x10];
     expected_voice.extend_from_slice(&7_u32.to_be_bytes());
     expected_voice.push(5); // CrewVoice
     expected_voice.push(8); // RangeMeasured
@@ -592,7 +846,7 @@ fn validates_ragdoll_npc_batch_limits_tags_and_floats() {
         encode_server(&ServerMessage::RagdollNpcBatch(over_batch)),
         Err(ProtocolError::LimitExceeded { field: "npcs", .. })
     ));
-    let raw_over_count = vec![0x00, 0x01, 0x0D, (MAX_RAGDOLL_NPCS as u8) + 1];
+    let raw_over_count = vec![0x00, 0x02, 0x0D, (MAX_RAGDOLL_NPCS as u8) + 1];
     assert!(matches!(
         decode_server(&raw_over_count),
         Err(ProtocolError::LimitExceeded { field: "npcs", .. })
@@ -688,34 +942,48 @@ fn rejects_truncated_buffers_unknown_discriminants_and_wrong_version() {
     assert_eq!(decode_client(&[]), Err(ProtocolError::UnexpectedEof));
     assert_eq!(decode_client(&[0x00]), Err(ProtocolError::UnexpectedEof));
     assert_eq!(
-        decode_client(&[0x00, 0x01]),
+        decode_client(&[0x00, 0x02]),
         Err(ProtocolError::UnexpectedEof)
     );
     assert_eq!(decode_server(&[]), Err(ProtocolError::UnexpectedEof));
 
-    // Wrong protocol version
+    // Wrong protocol version (including legacy v1 rejection on both directions)
     assert_eq!(
-        decode_client(&[0x00, 0x02, 0x04]),
+        decode_client(&[0x00, 0x01, 0x04]),
         Err(ProtocolError::UnsupportedVersion {
-            expected: 1,
-            got: 2
+            expected: 2,
+            got: 1
+        })
+    );
+    assert_eq!(
+        decode_server(&[0x00, 0x01, 0x02, 0, 0, 0, 1]),
+        Err(ProtocolError::UnsupportedVersion {
+            expected: 2,
+            got: 1
+        })
+    );
+    assert_eq!(
+        decode_client(&[0x00, 0x03, 0x04]),
+        Err(ProtocolError::UnsupportedVersion {
+            expected: 2,
+            got: 3
         })
     );
     assert_eq!(
         decode_server(&[0x00, 0x00, 0x02, 0, 0, 0, 1]),
         Err(ProtocolError::UnsupportedVersion {
-            expected: 1,
+            expected: 2,
             got: 0
         })
     );
 
     // Unknown discriminants
     assert_eq!(
-        decode_client(&[0x00, 0x01, 0xFF]),
+        decode_client(&[0x00, 0x02, 0xFF]),
         Err(ProtocolError::UnknownDiscriminant(0xFF))
     );
     assert_eq!(
-        decode_server(&[0x00, 0x01, 0x7F]),
+        decode_server(&[0x00, 0x02, 0x7F]),
         Err(ProtocolError::UnknownDiscriminant(0x7F))
     );
 
@@ -749,7 +1017,7 @@ fn rejects_truncated_buffers_unknown_discriminants_and_wrong_version() {
 fn rejects_oversized_collections_and_frames_without_panic() {
     // Oversized decal batch count encoded in raw wire bytes (u16 count = MAX_DECAL_BATCH + 1)
     let over_decals = (MAX_DECAL_BATCH as u16) + 1;
-    let mut raw_decals = vec![0x00, 0x01, 0x09];
+    let mut raw_decals = vec![0x00, 0x02, 0x09];
     raw_decals.extend_from_slice(&over_decals.to_be_bytes());
     assert!(matches!(
         decode_server(&raw_decals),
@@ -846,7 +1114,7 @@ fn rejects_oversized_collections_and_frames_without_panic() {
             ..
         })
     ));
-    let mut raw_over_occ = vec![0x00, 0x01, 0x0C, 0, 0, 0, 1];
+    let mut raw_over_occ = vec![0x00, 0x02, 0x0C, 0, 0, 0, 1];
     raw_over_occ.extend_from_slice(&((MAX_SEAT_OCCUPANTS as u16) + 1).to_be_bytes());
     assert!(matches!(
         decode_server(&raw_over_occ),
@@ -987,7 +1255,18 @@ fn validates_m2a_extended_fields_cues_and_decals() {
         CrewVoiceKind::RangeMeasured,
         CrewVoiceKind::RepairStarted,
         CrewVoiceKind::RepairDone,
+        CrewVoiceKind::Deploying,
+        CrewVoiceKind::Deployed,
+        CrewVoiceKind::SalvoAway,
+        CrewVoiceKind::TargetBlocked,
+        CrewVoiceKind::CabHazard,
+        CrewVoiceKind::PodReloading,
+        CrewVoiceKind::TireBlown,
     ];
+    for (idx, &voice) in voice_kinds.iter().enumerate() {
+        assert_eq!(CrewVoiceKind::try_from(idx as u8), Ok(voice));
+        assert_eq!(voice as u8, idx as u8);
+    }
     for kind in [
         VehicleCueKind::BarrelBlockThud,
         VehicleCueKind::EraDetonate,
@@ -1035,12 +1314,12 @@ fn validates_m2a_extended_fields_cues_and_decals() {
         intensity: 1.0,
     }))
     .unwrap();
-    bad_voice[8] = 11;
+    bad_voice[8] = 18;
     assert_eq!(
         decode_server(&bad_voice),
         Err(ProtocolError::InvalidTag {
             field: "crew_voice_kind",
-            value: 11,
+            value: 18,
         })
     );
 
@@ -1099,5 +1378,959 @@ fn validates_m2a_extended_fields_cues_and_decals() {
     .unwrap();
     for len in 0..decal_bytes.len() {
         assert!(decode_server(&decal_bytes[..len]).is_err());
+    }
+}
+
+#[test]
+fn validates_protocol_v2_limits_tags_ranges_and_non_finite_floats() {
+    // 1. VehicleStateMsg v2 tail: deploy_progress & pod_reload_progress in 0.0..=1.0, steer_angle finite
+    for bad_prog in [-0.01_f32, 1.01_f32] {
+        let mut s = sample_vehicle_state();
+        s.deploy_progress = bad_prog;
+        assert_eq!(
+            encode_server(&ServerMessage::VehicleState(s)),
+            Err(ProtocolError::OutOfRange {
+                field: "deploy_progress"
+            })
+        );
+
+        let mut s = sample_vehicle_state();
+        s.pod_reload_progress = bad_prog;
+        assert_eq!(
+            encode_server(&ServerMessage::VehicleState(s)),
+            Err(ProtocolError::OutOfRange {
+                field: "pod_reload_progress"
+            })
+        );
+    }
+    for bad_float in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut s = sample_vehicle_state();
+        s.deploy_progress = bad_float;
+        assert_eq!(
+            encode_server(&ServerMessage::VehicleState(s)),
+            Err(ProtocolError::NonFiniteFloat {
+                field: "deploy_progress"
+            })
+        );
+        let mut s = sample_vehicle_state();
+        s.steer_angle_rad = bad_float;
+        assert_eq!(
+            encode_server(&ServerMessage::VehicleState(s)),
+            Err(ProtocolError::NonFiniteFloat {
+                field: "steer_angle_rad"
+            })
+        );
+        let mut s = sample_vehicle_state();
+        s.pod_reload_progress = bad_float;
+        assert_eq!(
+            encode_server(&ServerMessage::VehicleState(s)),
+            Err(ProtocolError::NonFiniteFloat {
+                field: "pod_reload_progress"
+            })
+        );
+    }
+    // Raw wire out-of-range check on VehicleState tail:
+    // Tail bytes from end: remaining_salvo(1), active_charge(1), pod_reload(4), steer(4), deploy(4), ext_flags(2) => 16 bytes
+    let valid_state_bytes =
+        encode_server(&ServerMessage::VehicleState(sample_vehicle_state())).unwrap();
+    let tail_start = valid_state_bytes.len() - 16;
+    let mut bad_deploy_wire = valid_state_bytes.clone();
+    bad_deploy_wire[tail_start + 2..tail_start + 6].copy_from_slice(&1.5_f32.to_be_bytes());
+    assert_eq!(
+        decode_server(&bad_deploy_wire),
+        Err(ProtocolError::OutOfRange {
+            field: "deploy_progress"
+        })
+    );
+    let mut bad_pod_wire = valid_state_bytes.clone();
+    bad_pod_wire[tail_start + 10..tail_start + 14].copy_from_slice(&(-0.1_f32).to_be_bytes());
+    assert_eq!(
+        decode_server(&bad_pod_wire),
+        Err(ProtocolError::OutOfRange {
+            field: "pod_reload_progress"
+        })
+    );
+
+    // 2. ProjectileSpawnMsg v2 tail: drag/motor >= 0, guidance_mode 0..=2, model_id <= 64, render_scale > 0
+    let base_proj = ProjectileSpawnMsg {
+        projectile_id: 1,
+        owner_vehicle_id: 2,
+        shell_id: "m31".into(),
+        origin: [0.0; 3],
+        velocity: [0.0, 10.0, -50.0],
+        caliber_mm: 227.0,
+        drag_coeff: 0.0005,
+        motor_burn_s: 2.5,
+        motor_accel_mps2: 70.0,
+        guidance_mode: 1,
+        projectile_model_id: "rocket_227_gmlrs".into(),
+        render_scale: 1.0,
+    };
+    let mut p = base_proj.clone();
+    p.drag_coeff = -0.001;
+    assert_eq!(
+        encode_server(&ServerMessage::ProjectileSpawn(p)),
+        Err(ProtocolError::OutOfRange {
+            field: "drag_coeff"
+        })
+    );
+    let mut p = base_proj.clone();
+    p.motor_burn_s = -1.0;
+    assert_eq!(
+        encode_server(&ServerMessage::ProjectileSpawn(p)),
+        Err(ProtocolError::OutOfRange {
+            field: "motor_burn_s"
+        })
+    );
+    let mut p = base_proj.clone();
+    p.motor_accel_mps2 = -0.5;
+    assert_eq!(
+        encode_server(&ServerMessage::ProjectileSpawn(p)),
+        Err(ProtocolError::OutOfRange {
+            field: "motor_accel_mps2"
+        })
+    );
+    let mut p = base_proj.clone();
+    p.guidance_mode = 3;
+    assert_eq!(
+        encode_server(&ServerMessage::ProjectileSpawn(p)),
+        Err(ProtocolError::InvalidTag {
+            field: "guidance_mode",
+            value: 3
+        })
+    );
+    let mut p = base_proj.clone();
+    p.projectile_model_id = "m".repeat(MAX_ORDNANCE_ID_LEN + 1);
+    assert!(matches!(
+        encode_server(&ServerMessage::ProjectileSpawn(p)),
+        Err(ProtocolError::LimitExceeded {
+            field: "projectile_model_id",
+            ..
+        })
+    ));
+    for bad_scale in [0.0_f32, -0.5_f32] {
+        let mut p = base_proj.clone();
+        p.render_scale = bad_scale;
+        assert_eq!(
+            encode_server(&ServerMessage::ProjectileSpawn(p)),
+            Err(ProtocolError::OutOfRange {
+                field: "render_scale"
+            })
+        );
+    }
+    let mut p = base_proj.clone();
+    p.render_scale = f32::NAN;
+    assert_eq!(
+        encode_server(&ServerMessage::ProjectileSpawn(p)),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "render_scale"
+        })
+    );
+    // Raw wire checks for ProjectileSpawn tail (guidance_mode & render_scale & model len)
+    let valid_proj_bytes = encode_server(&ServerMessage::ProjectileSpawn(base_proj)).unwrap();
+    let mut raw_bad_scale = valid_proj_bytes.clone();
+    let scale_off = raw_bad_scale.len() - 4;
+    raw_bad_scale[scale_off..].copy_from_slice(&0.0_f32.to_be_bytes());
+    assert_eq!(
+        decode_server(&raw_bad_scale),
+        Err(ProtocolError::OutOfRange {
+            field: "render_scale"
+        })
+    );
+    // model_id len is right before 16 bytes of "rocket_227_gmlrs" + 4 bytes render_scale
+    let mut raw_over_model = valid_proj_bytes.clone();
+    let model_len_off = raw_over_model.len() - 4 - 16 - 2;
+    raw_over_model[model_len_off..model_len_off + 2]
+        .copy_from_slice(&((MAX_ORDNANCE_ID_LEN as u16) + 1).to_be_bytes());
+    assert!(matches!(
+        decode_server(&raw_over_model),
+        Err(ProtocolError::LimitExceeded {
+            field: "projectile_model_id",
+            ..
+        })
+    ));
+    let mut raw_bad_guidance = valid_proj_bytes;
+    raw_bad_guidance[model_len_off - 1] = 3;
+    assert_eq!(
+        decode_server(&raw_bad_guidance),
+        Err(ProtocolError::InvalidTag {
+            field: "guidance_mode",
+            value: 3
+        })
+    );
+
+    // 3. IndirectAimRequest (0x07): mode, arc, charge_index, mrsi_rounds, zone_radius_m, extra_targets
+    let base_aim = IndirectAimRequestMsg {
+        vehicle_id: 7,
+        mode: 0,
+        arc: 0,
+        charge_index: 0,
+        mrsi_rounds: 3,
+        salvo_count: 1,
+        zone_radius_m: 10.0,
+        target_a: [100.0, 64.0, -200.0],
+        target_b: None,
+        extra_targets: Vec::new(),
+    };
+    // Valid charge_index values: 0..=7 and 0xFF
+    for ci in (0..=7).chain([0xFF]) {
+        let mut m = base_aim.clone();
+        m.charge_index = ci;
+        let b = encode_client(&ClientMessage::IndirectAimRequest(m.clone())).unwrap();
+        assert_eq!(decode_client(&b), Ok(ClientMessage::IndirectAimRequest(m)));
+    }
+    // Invalid charge_index: 8 and 0xFE
+    for bad_ci in [8_u8, 0xFE] {
+        let mut m = base_aim.clone();
+        m.charge_index = bad_ci;
+        assert_eq!(
+            encode_client(&ClientMessage::IndirectAimRequest(m)),
+            Err(ProtocolError::InvalidTag {
+                field: "charge_index",
+                value: bad_ci
+            })
+        );
+    }
+    let mut m = base_aim.clone();
+    m.mode = 5;
+    assert_eq!(
+        encode_client(&ClientMessage::IndirectAimRequest(m)),
+        Err(ProtocolError::InvalidTag {
+            field: "mode",
+            value: 5
+        })
+    );
+    let mut m = base_aim.clone();
+    m.arc = 2;
+    assert_eq!(
+        encode_client(&ClientMessage::IndirectAimRequest(m)),
+        Err(ProtocolError::InvalidTag {
+            field: "arc",
+            value: 2
+        })
+    );
+    let mut m = base_aim.clone();
+    m.mrsi_rounds = (MAX_MRSI_ROUNDS as u8) + 1;
+    assert!(matches!(
+        encode_client(&ClientMessage::IndirectAimRequest(m)),
+        Err(ProtocolError::LimitExceeded {
+            field: "mrsi_rounds",
+            ..
+        })
+    ));
+    let mut m = base_aim.clone();
+    m.zone_radius_m = -1.0;
+    assert_eq!(
+        encode_client(&ClientMessage::IndirectAimRequest(m)),
+        Err(ProtocolError::OutOfRange {
+            field: "zone_radius_m"
+        })
+    );
+    let mut m = base_aim.clone();
+    m.extra_targets = vec![[0.0; 3]; MAX_EXTRA_TARGETS + 1];
+    assert!(matches!(
+        encode_client(&ClientMessage::IndirectAimRequest(m)),
+        Err(ProtocolError::LimitExceeded {
+            field: "extra_targets",
+            ..
+        })
+    ));
+    let mut m = base_aim.clone();
+    m.target_a = [f64::NAN, 0.0, 0.0];
+    assert_eq!(
+        encode_client(&ClientMessage::IndirectAimRequest(m)),
+        Err(ProtocolError::NonFiniteFloat { field: "target_a" })
+    );
+    // Raw wire extra_targets cap rejection
+    let mut raw_aim = encode_client(&ClientMessage::IndirectAimRequest(base_aim)).unwrap();
+    let last_idx = raw_aim.len() - 1;
+    raw_aim[last_idx] = (MAX_EXTRA_TARGETS as u8) + 1;
+    assert!(matches!(
+        decode_client(&raw_aim),
+        Err(ProtocolError::LimitExceeded {
+            field: "extra_targets",
+            ..
+        })
+    ));
+
+    // 4. IndirectFireOrder (0x08) & ManualQuadrantInput (0x09) & SpotTargetRequest (0x0A) & MapTilesRequest (0x0B)
+    assert_eq!(
+        encode_client(&ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+            vehicle_id: 1,
+            action: 3,
+        })),
+        Err(ProtocolError::InvalidTag {
+            field: "action",
+            value: 3
+        })
+    );
+    assert_eq!(
+        decode_client(&[0x00, 0x02, 0x08, 0, 0, 0, 1, 3]),
+        Err(ProtocolError::InvalidTag {
+            field: "action",
+            value: 3
+        })
+    );
+    assert_eq!(
+        encode_client(&ClientMessage::ManualQuadrantInput(
+            ManualQuadrantInputMsg {
+                vehicle_id: 1,
+                charge_index: 9,
+                arc: 0,
+                salvo_count: 1,
+                azimuth_delta_rad: 0.0,
+                elevation_delta_rad: 0.0,
+            }
+        )),
+        Err(ProtocolError::InvalidTag {
+            field: "charge_index",
+            value: 9
+        })
+    );
+    assert_eq!(
+        encode_client(&ClientMessage::ManualQuadrantInput(
+            ManualQuadrantInputMsg {
+                vehicle_id: 1,
+                charge_index: 0,
+                arc: 0,
+                salvo_count: 1,
+                azimuth_delta_rad: f32::INFINITY,
+                elevation_delta_rad: 0.0,
+            }
+        )),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "azimuth_delta_rad"
+        })
+    );
+    assert_eq!(
+        encode_client(&ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
+            eye_pos: [0.0, 0.0, 0.0],
+            look_dir: [0.0, f32::NAN, -1.0],
+            flags: 0,
+        })),
+        Err(ProtocolError::NonFiniteFloat { field: "look_dir" })
+    );
+    let over_tile_req = MapTilesRequestMsg {
+        tiles: vec![
+            MapTileRequestEntry {
+                tile_x: 0,
+                tile_z: 0,
+                known_revision: 0,
+            };
+            MAX_MAP_TILE_REQUESTS + 1
+        ],
+    };
+    assert!(matches!(
+        encode_client(&ClientMessage::MapTilesRequest(over_tile_req)),
+        Err(ProtocolError::LimitExceeded { field: "tiles", .. })
+    ));
+    assert!(matches!(
+        decode_client(&[0x00, 0x02, 0x0B, (MAX_MAP_TILE_REQUESTS as u8) + 1]),
+        Err(ProtocolError::LimitExceeded { field: "tiles", .. })
+    ));
+
+    // 5. IndirectSolution (0x11): reject_reason 0..=7, mrsi_schedule <= MAX_MRSI_ROUNDS
+    let base_sol = IndirectSolutionMsg {
+        vehicle_id: 7,
+        feasible: true,
+        reject_reason: 0,
+        resolved_charge: 1,
+        target_yaw_rad: 0.0,
+        target_pitch_rad: 0.5,
+        flight_time_s: 12.0,
+        apex_y: 120.0,
+        disp_long_m: 4.0,
+        disp_lat_m: 2.0,
+        aim_bloom: 1.0,
+        obstacle_hit: None,
+        mrsi_schedule: Vec::new(),
+        salvo_first_impact_s: 12.0,
+        salvo_last_impact_s: 12.0,
+    };
+    let mut bad_sol = base_sol.clone();
+    bad_sol.reject_reason = 8;
+    assert_eq!(
+        encode_server(&ServerMessage::IndirectSolution(bad_sol)),
+        Err(ProtocolError::InvalidTag {
+            field: "reject_reason",
+            value: 8
+        })
+    );
+    let mut over_mrsi = base_sol.clone();
+    over_mrsi.mrsi_schedule = vec![
+        MrsiRoundPlan {
+            charge_idx: 0,
+            pitch_rad: 0.5,
+            fire_delay_s: 0.0,
+            flight_time_s: 10.0,
+        };
+        MAX_MRSI_ROUNDS + 1
+    ];
+    assert!(matches!(
+        encode_server(&ServerMessage::IndirectSolution(over_mrsi)),
+        Err(ProtocolError::LimitExceeded {
+            field: "mrsi_schedule",
+            ..
+        })
+    ));
+    let mut raw_sol = encode_server(&ServerMessage::IndirectSolution(base_sol)).unwrap();
+    // mrsi_schedule count is 9 bytes before end (1 byte count + 4 salvo_first + 4 salvo_last)
+    let mrsi_off = raw_sol.len() - 9;
+    raw_sol[mrsi_off] = (MAX_MRSI_ROUNDS as u8) + 1;
+    assert!(matches!(
+        decode_server(&raw_sol),
+        Err(ProtocolError::LimitExceeded {
+            field: "mrsi_schedule",
+            ..
+        })
+    ));
+
+    // 6. TacticalMapSnapshot (0x12): blips <= 64, laser_spots <= 16
+    let over_blips = TacticalMapSnapshotMsg {
+        server_tick: 1,
+        blips: vec![
+            MapBlip {
+                id: 1,
+                team: 1,
+                unit_kind: 0,
+                pos: [0.0; 3],
+                yaw_rad: 0.0,
+                remaining_s: 0.0,
+            };
+            MAX_MAP_BLIPS + 1
+        ],
+        laser_spots: Vec::new(),
+    };
+    assert!(matches!(
+        encode_server(&ServerMessage::TacticalMapSnapshot(over_blips)),
+        Err(ProtocolError::LimitExceeded { field: "blips", .. })
+    ));
+    assert!(matches!(
+        decode_server(&[0x00, 0x02, 0x12, 0, 0, 0, 1, (MAX_MAP_BLIPS as u8) + 1]),
+        Err(ProtocolError::LimitExceeded { field: "blips", .. })
+    ));
+    let over_lasers = TacticalMapSnapshotMsg {
+        server_tick: 1,
+        blips: Vec::new(),
+        laser_spots: vec![
+            LaserSpotBlip {
+                spotter_id: 1,
+                pos: [0.0; 3],
+                remaining_s: 5.0,
+            };
+            MAX_LASER_SPOTS + 1
+        ],
+    };
+    assert!(matches!(
+        encode_server(&ServerMessage::TacticalMapSnapshot(over_lasers)),
+        Err(ProtocolError::LimitExceeded {
+            field: "laser_spots",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_server(&[0x00, 0x02, 0x12, 0, 0, 0, 1, 0, (MAX_LASER_SPOTS as u8) + 1]),
+        Err(ProtocolError::LimitExceeded {
+            field: "laser_spots",
+            ..
+        })
+    ));
+
+    // 7. ProjectileUpdateBatch (0x13): updates <= 32, flight_phase 0..=2
+    let over_guided = ProjectileUpdateBatchMsg {
+        updates: vec![
+            ProjectileUpdateEntry {
+                projectile_id: 1,
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                flight_phase: 0,
+            };
+            MAX_GUIDED_UPDATES + 1
+        ],
+    };
+    assert!(matches!(
+        encode_server(&ServerMessage::ProjectileUpdateBatch(over_guided)),
+        Err(ProtocolError::LimitExceeded {
+            field: "updates",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_server(&[0x00, 0x02, 0x13, (MAX_GUIDED_UPDATES as u8) + 1]),
+        Err(ProtocolError::LimitExceeded {
+            field: "updates",
+            ..
+        })
+    ));
+    assert_eq!(
+        encode_server(&ServerMessage::ProjectileUpdateBatch(
+            ProjectileUpdateBatchMsg {
+                updates: vec![ProjectileUpdateEntry {
+                    projectile_id: 1,
+                    pos: [0.0; 3],
+                    vel: [0.0; 3],
+                    flight_phase: 3,
+                }],
+            }
+        )),
+        Err(ProtocolError::InvalidTag {
+            field: "flight_phase",
+            value: 3
+        })
+    );
+
+    // 8. BackblastEvent (0x14), SpotFeedback (0x15), MapTileChunk (0x16)
+    assert_eq!(
+        encode_server(&ServerMessage::BackblastEvent(BackblastEventMsg {
+            vehicle_id: 1,
+            origin: [0.0; 3],
+            dir: [0.0, 0.0, 1.0],
+            length_m: 12.0,
+            half_angle_deg: f32::NAN,
+            intensity: 1.0,
+        })),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "half_angle_deg"
+        })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::SpotFeedback(SpotFeedbackMsg {
+            hit: false,
+            cooldown_s: -0.1,
+            target_id: None,
+            target_pos: None,
+        })),
+        Err(ProtocolError::OutOfRange {
+            field: "cooldown_s"
+        })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::SpotFeedback(SpotFeedbackMsg {
+            hit: false,
+            cooldown_s: f32::INFINITY,
+            target_id: None,
+            target_pos: None,
+        })),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "cooldown_s"
+        })
+    );
+    assert!(matches!(
+        encode_server(&ServerMessage::MapTileChunk(MapTileChunkMsg {
+            tile_x: 0,
+            tile_z: 0,
+            revision: 1,
+            step_blocks: 1,
+            side_cells: 64,
+            zlib_payload: vec![0u8; MAX_MAP_TILE_BYTES + 1],
+        })),
+        Err(ProtocolError::LimitExceeded {
+            field: "zlib_payload",
+            ..
+        })
+    ));
+    let mut raw_over_tile = vec![0x00, 0x02, 0x16];
+    raw_over_tile.extend_from_slice(&0_i32.to_be_bytes());
+    raw_over_tile.extend_from_slice(&0_i32.to_be_bytes());
+    raw_over_tile.extend_from_slice(&1_u32.to_be_bytes());
+    raw_over_tile.push(1);
+    raw_over_tile.push(64);
+    raw_over_tile.extend_from_slice(&((MAX_MAP_TILE_BYTES as u16) + 1).to_be_bytes());
+    assert!(matches!(
+        decode_server(&raw_over_tile),
+        Err(ProtocolError::LimitExceeded {
+            field: "zlib_payload",
+            ..
+        })
+    ));
+
+    // Strict prefix truncation check on every new server message (0x11..=0x16)
+    let new_server_msgs = [
+        ServerMessage::IndirectSolution(IndirectSolutionMsg {
+            vehicle_id: 7,
+            feasible: true,
+            reject_reason: 0,
+            resolved_charge: 1,
+            target_yaw_rad: 0.5,
+            target_pitch_rad: 1.0,
+            flight_time_s: 18.5,
+            apex_y: 245.25,
+            disp_long_m: 8.5,
+            disp_lat_m: 4.25,
+            aim_bloom: 1.25,
+            obstacle_hit: Some([200.5, 92.0, -350.0]),
+            mrsi_schedule: vec![MrsiRoundPlan {
+                charge_idx: 1,
+                pitch_rad: 1.0,
+                fire_delay_s: 0.0,
+                flight_time_s: 18.5,
+            }],
+            salvo_first_impact_s: 18.5,
+            salvo_last_impact_s: 19.0,
+        }),
+        ServerMessage::TacticalMapSnapshot(TacticalMapSnapshotMsg {
+            server_tick: 100,
+            blips: vec![MapBlip {
+                id: 7,
+                team: 1,
+                unit_kind: 2,
+                pos: [1.0, 2.0, 3.0],
+                yaw_rad: 0.5,
+                remaining_s: 0.0,
+            }],
+            laser_spots: vec![LaserSpotBlip {
+                spotter_id: 5,
+                pos: [4.0, 5.0, 6.0],
+                remaining_s: 4.0,
+            }],
+        }),
+        ServerMessage::ProjectileUpdateBatch(ProjectileUpdateBatchMsg {
+            updates: vec![ProjectileUpdateEntry {
+                projectile_id: 99,
+                pos: [1.0, 2.0, 3.0],
+                vel: [4.0, 5.0, 6.0],
+                flight_phase: 2,
+            }],
+        }),
+        ServerMessage::BackblastEvent(BackblastEventMsg {
+            vehicle_id: 7,
+            origin: [1.0, 2.0, 3.0],
+            dir: [0.0, 0.0, 1.0],
+            length_m: 12.0,
+            half_angle_deg: 25.0,
+            intensity: 1.0,
+        }),
+        ServerMessage::SpotFeedback(SpotFeedbackMsg {
+            hit: true,
+            cooldown_s: 5.0,
+            target_id: Some(9),
+            target_pos: Some([10.0, 64.0, -20.0]),
+        }),
+        ServerMessage::MapTileChunk(MapTileChunkMsg {
+            tile_x: -1,
+            tile_z: 2,
+            revision: 3,
+            step_blocks: 1,
+            side_cells: 64,
+            zlib_payload: vec![0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        }),
+    ];
+    for msg in new_server_msgs {
+        let bytes = encode_server(&msg).unwrap();
+        for len in 0..bytes.len() {
+            assert!(
+                decode_server(&bytes[..len]).is_err(),
+                "truncated server frame len={len} should fail"
+            );
+        }
+    }
+}
+
+fn to_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[test]
+fn golden_v2_hex_vectors_for_java_parity() {
+    let client_vectors: Vec<(&str, ClientMessage, &str)> = vec![
+        (
+            "client_0x06_deploy_toggle",
+            ClientMessage::DeployToggle(DeployToggleMsg {
+                vehicle_id: 7,
+                deploy: true,
+            }),
+            "0002060000000701",
+        ),
+        (
+            "client_0x07_indirect_aim_request",
+            ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+                vehicle_id: 7,
+                mode: 4,
+                arc: 1,
+                charge_index: 0xFF,
+                mrsi_rounds: 3,
+                salvo_count: 6,
+                zone_radius_m: 45.0,
+                target_a: [500.0, 64.0, -800.5],
+                target_b: Some([620.0, 64.0, -850.0]),
+                extra_targets: vec![[510.25, 65.0, -810.5], [520.5, 66.0, -820.75]],
+            }),
+            "000207000000070401ff030642340000407f4000000000004050000000000000c0890400000000000140836000000000004050000000000000c08a90000000000002407fe400000000004050400000000000c08954000000000040804400000000004050800000000000c089a60000000000",
+        ),
+        (
+            "client_0x08_indirect_fire_order",
+            ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+                vehicle_id: 7,
+                action: 0,
+            }),
+            "0002080000000700",
+        ),
+        (
+            "client_0x09_manual_quadrant_input",
+            ClientMessage::ManualQuadrantInput(ManualQuadrantInputMsg {
+                vehicle_id: 7,
+                charge_index: 2,
+                arc: 1,
+                salvo_count: 12,
+                azimuth_delta_rad: 0.125,
+                elevation_delta_rad: -0.0625,
+            }),
+            "0002090000000702010c3e000000bd800000",
+        ),
+        (
+            "client_0x0A_spot_target_request",
+            ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
+                eye_pos: [10.25, 68.5, -15.75],
+                look_dir: [0.0, -0.25, -1.0],
+                flags: 0x01,
+            }),
+            "00020a40248000000000004051200000000000c02f80000000000000000000be800000bf80000001",
+        ),
+        (
+            "client_0x0B_map_tiles_request",
+            ClientMessage::MapTilesRequest(MapTilesRequestMsg {
+                tiles: vec![
+                    MapTileRequestEntry {
+                        tile_x: -2,
+                        tile_z: 3,
+                        known_revision: 0,
+                    },
+                    MapTileRequestEntry {
+                        tile_x: 0,
+                        tile_z: -1,
+                        known_revision: 42,
+                    },
+                ],
+            }),
+            "00020b02fffffffe000000030000000000000000ffffffff0000002a",
+        ),
+    ];
+
+    let server_vectors: Vec<(&str, ServerMessage, &str)> = vec![
+        (
+            "server_0x01_vehicle_spawn",
+            ServerMessage::VehicleSpawn(VehicleSpawnMsg {
+                vehicle_id: 7,
+                spec_id: "pzh_2000".into(),
+                pos: [10.5, 64.0, -20.25],
+                yaw_rad: 0.5,
+                pitch_rad: -0.25,
+                roll_rad: 0.125,
+                turret_yaw_rad: 1.0,
+                turret_pitch_rad: 0.75,
+                rcws_yaw_rad: -0.5,
+                rcws_pitch_rad: 0.25,
+                team_id: 1,
+            }),
+            "000201000000070008707a685f3230303040250000000000004050000000000000c0344000000000003f000000be8000003e0000003f8000003f400000bf0000003e80000001",
+        ),
+        (
+            "server_0x03_vehicle_state",
+            ServerMessage::VehicleState(VehicleStateMsg {
+                vehicle_id: 7,
+                tick: 1200,
+                pos: [100.5, 64.0, -250.25],
+                vel: [8.5, 0.0, -12.25],
+                yaw_rad: 0.5,
+                pitch_rad: -0.25,
+                roll_rad: 0.125,
+                turret_yaw_rad: 1.25,
+                turret_pitch_rad: 0.5,
+                rcws_yaw_rad: -0.5,
+                rcws_pitch_rad: 0.25,
+                gear: 3,
+                engine_rpm: 1800.0,
+                left_wheel_offsets: vec![-0.25, 0.0],
+                right_wheel_offsets: vec![-0.125, 0.125],
+                left_track_distance: 12.5,
+                right_track_distance: 13.0,
+                left_slip: 0.0625,
+                right_slip: 0.125,
+                barrel_heat: vec![0.25],
+                lrf_distance_m: Some(1200.5),
+                reload_progress: 0.75,
+                crew_swap_timer_s: None,
+                flags: FLAG_HEADLIGHTS | FLAG_ESS_ACTIVE,
+                selected_ammo_slot: 1,
+                bustle_ammo_count: 30,
+                hull_ammo_count: 10,
+                smoke_charges: 8,
+                fpe_charges: 2,
+                crew_alive_mask: 0x0F,
+                module_health: vec![ModuleStatusEntry {
+                    id: "fcc".into(),
+                    hp_ratio: 1.0,
+                    destroyed: false,
+                }],
+                loaded_ammo_slot: 0,
+                per_slot_ammo: vec![20, 10],
+                mg_mag_ammo: vec![100],
+                mg_reserve_ammo: vec![500],
+                mg_reload_progress: vec![0.5],
+                era_depleted_mask: 0x0000_0005,
+                repair_progress: 0.25,
+                lrf_zero_m: Some(1200.0),
+                destroyed_deco_mask: 0x0000_0000_0000_00A5,
+                ext_flags: EXT_FLAG_DEPLOYED | EXT_FLAG_MRSI_ACTIVE,
+                deploy_progress: 1.0,
+                steer_angle_rad: -0.25,
+                pod_reload_progress: 0.5,
+                active_charge_index: 2,
+                remaining_salvo_rounds: 3,
+            }),
+            "00020300000007000004b040592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003fa000003f000000bf0000003e8000000344e100000002be800000000000000002be0000003e00000041480000415000003d8000003e00000000013e80000001449610003f40000000040101001e000a08020f000100036663633f800000000000020014000a00010064000101f400013f000000000000053e800000014496000000000000000000a500123f800000be8000003f0000000203",
+        ),
+        (
+            "server_0x04_projectile_spawn",
+            ServerMessage::ProjectileSpawn(ProjectileSpawnMsg {
+                projectile_id: 99,
+                owner_vehicle_id: 7,
+                shell_id: "m31_227_gmlrs".into(),
+                origin: [10.5, 66.25, -23.0],
+                velocity: [0.0, 24.0, -18.5],
+                caliber_mm: 227.0,
+                drag_coeff: 0.0005,
+                motor_burn_s: 2.75,
+                motor_accel_mps2: 72.0,
+                guidance_mode: 1,
+                projectile_model_id: "rocket_227_gmlrs".into(),
+                render_scale: 1.0,
+            }),
+            "0002040000006300000007000d6d33315f3232375f676d6c727340250000000000004050900000000000c0370000000000000000000041c00000c1940000436300003a03126f4030000042900000010010726f636b65745f3232375f676d6c72733f800000",
+        ),
+        (
+            "server_0x11_indirect_solution",
+            ServerMessage::IndirectSolution(IndirectSolutionMsg {
+                vehicle_id: 7,
+                feasible: true,
+                reject_reason: 0,
+                resolved_charge: 1,
+                target_yaw_rad: 0.5,
+                target_pitch_rad: 1.0,
+                flight_time_s: 18.5,
+                apex_y: 245.25,
+                disp_long_m: 8.5,
+                disp_lat_m: 4.25,
+                aim_bloom: 1.25,
+                obstacle_hit: Some([200.5, 92.0, -350.0]),
+                mrsi_schedule: vec![
+                    MrsiRoundPlan {
+                        charge_idx: 1,
+                        pitch_rad: 1.0,
+                        fire_delay_s: 0.0,
+                        flight_time_s: 18.5,
+                    },
+                    MrsiRoundPlan {
+                        charge_idx: 2,
+                        pitch_rad: 0.25,
+                        fire_delay_s: 9.25,
+                        flight_time_s: 9.25,
+                    },
+                ],
+                salvo_first_impact_s: 18.5,
+                salvo_last_impact_s: 19.0,
+            }),
+            "000211000000070100013f0000003f800000419400004375400041080000408800003fa000000140691000000000004057000000000000c075e0000000000002013f8000000000000041940000023e80000041140000411400004194000041980000",
+        ),
+        (
+            "server_0x12_tactical_map_snapshot",
+            ServerMessage::TacticalMapSnapshot(TacticalMapSnapshotMsg {
+                server_tick: 2400,
+                blips: vec![
+                    MapBlip {
+                        id: 7,
+                        team: 1,
+                        unit_kind: 2,
+                        pos: [10.5, 64.0, -20.25],
+                        yaw_rad: 0.5,
+                        remaining_s: 0.0,
+                    },
+                    MapBlip {
+                        id: 9,
+                        team: 2,
+                        unit_kind: 1,
+                        pos: [450.0, 64.0, -780.5],
+                        yaw_rad: -1.5,
+                        remaining_s: 7.5,
+                    },
+                ],
+                laser_spots: vec![LaserSpotBlip {
+                    spotter_id: 101,
+                    pos: [450.25, 65.5, -780.75],
+                    remaining_s: 6.25,
+                }],
+            }),
+            "000212000009600200000007010240250000000000004050000000000000c0344000000000003f00000000000000000000090201407c2000000000004050000000000000c088640000000000bfc0000040f000000100000065407c2400000000004050600000000000c08866000000000040c80000",
+        ),
+        (
+            "server_0x13_projectile_update_batch",
+            ServerMessage::ProjectileUpdateBatch(ProjectileUpdateBatchMsg {
+                updates: vec![ProjectileUpdateEntry {
+                    projectile_id: 99,
+                    pos: [150.5, 180.25, -420.75],
+                    vel: [25.0, -40.5, -95.25],
+                    flight_phase: 2,
+                }],
+            }),
+            "00021301000000634062d000000000004066880000000000c07a4c000000000041c80000c2220000c2be800002",
+        ),
+        (
+            "server_0x14_backblast_event",
+            ServerMessage::BackblastEvent(BackblastEventMsg {
+                vehicle_id: 7,
+                origin: [10.0, 66.5, -16.25],
+                dir: [0.0, -0.25, 1.0],
+                length_m: 18.0,
+                half_angle_deg: 28.0,
+                intensity: 1.0,
+            }),
+            "0002140000000740240000000000004050a00000000000c03040000000000000000000be8000003f8000004190000041e000003f800000",
+        ),
+        (
+            "server_0x15_spot_feedback",
+            ServerMessage::SpotFeedback(SpotFeedbackMsg {
+                hit: true,
+                cooldown_s: 5.0,
+                target_id: Some(9),
+                target_pos: Some([450.0, 65.5, -780.5]),
+            }),
+            "0002150140a00000010000000901407c2000000000004050600000000000c088640000000000",
+        ),
+        (
+            "server_0x16_map_tile_chunk",
+            ServerMessage::MapTileChunk(MapTileChunkMsg {
+                tile_x: -2,
+                tile_z: 3,
+                revision: 5,
+                step_blocks: 1,
+                side_cells: 64,
+                zlib_payload: vec![0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+            }),
+            "000216fffffffe000000030000000501400008789c030000000001",
+        ),
+    ];
+
+    for (name, msg, expected_hex) in client_vectors {
+        let bytes = encode_client(&msg).unwrap();
+        assert_eq!(
+            to_lower_hex(&bytes),
+            expected_hex,
+            "hex mismatch for {name}"
+        );
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+    }
+    for (name, msg, expected_hex) in server_vectors {
+        let bytes = encode_server(&msg).unwrap();
+        assert_eq!(
+            to_lower_hex(&bytes),
+            expected_hex,
+            "hex mismatch for {name}"
+        );
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
     }
 }

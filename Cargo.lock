@@ -5714,6 +5714,7 @@ dependencies = [
  "bevy_state",
  "bevy_time",
  "bytes",
+ "flate2",
  "glam 0.30.10",
  "mcrs_command",
  "mcrs_minecraft_assets",

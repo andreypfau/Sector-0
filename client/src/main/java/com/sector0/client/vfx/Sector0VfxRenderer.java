@@ -7,6 +7,8 @@ import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
+import com.sector0.client.model.OrdnanceAssetRegistry;
+import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceAssets;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.render.InterpolationMath;
@@ -32,7 +34,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -253,7 +257,75 @@ public final class Sector0VfxRenderer {
 		}
 		atlas.ensureUploaded();
 
-		if (!casings.isEmpty() || !ragdolls.isEmpty() || !dirtClods.isEmpty() || hasRagdollNpcs) {
+		Map<OrdnanceAssets, List<ShellCasing>> byModel = null;
+		List<ShellCasing> missing = null;
+		if (!casings.isEmpty()) {
+			OrdnanceAssetRegistry ordnanceRegistry = OrdnanceAssetRegistry.shared();
+			for (ShellCasing c : casings) {
+				OrdnanceAssets ord = ordnanceRegistry.get(c.casingModelId()).orElse(null);
+				if (ord != null) {
+					if (byModel == null) {
+						byModel = new LinkedHashMap<>();
+					}
+					byModel.computeIfAbsent(ord, k -> new ArrayList<>()).add(c);
+				} else {
+					if (missing == null) {
+						missing = new ArrayList<>();
+					}
+					missing.add(c);
+				}
+			}
+		}
+		Map<OrdnanceAssets, List<ShellCasing>> modeledCasings = byModel != null ? byModel : Map.of();
+		List<ShellCasing> fallbackCasings = missing != null ? missing : List.of();
+
+		for (Map.Entry<OrdnanceAssets, List<ShellCasing>> entry : modeledCasings.entrySet()) {
+			OrdnanceAssets ord = entry.getKey();
+			List<ShellCasing> group = entry.getValue();
+			Identifier textureId = flirActive ? atlas.solidWhiteTextureId() : ord.textureId();
+			collector.submitCustomGeometry(
+				poseStack,
+				RenderTypes.entityCutoutCull(textureId),
+				(pose, vc) -> {
+					Matrix4f basePose = pose.pose();
+					Matrix3f baseNormal = pose.normal();
+					Matrix4f worldMat = new Matrix4f();
+					Matrix3f normMat = new Matrix3f();
+					Quaternionf rot = new Quaternionf();
+					Vector3f pos = new Vector3f();
+					Vector3f norm = new Vector3f();
+					for (ShellCasing c : group) {
+						double wx = InterpolationMath.lerp(c.prevX(), c.x(), partialTick);
+						double wy = InterpolationMath.lerp(c.prevY(), c.y(), partialTick);
+						double wz = InterpolationMath.lerp(c.prevZ(), c.z(), partialTick);
+						c.prevRotation().slerp(c.rotation(), partialTick, rot);
+						float hot01 = Math.clamp(1.0f - c.ageSeconds() / 1.5f, 0.0f, 1.0f);
+						int tint;
+						int light;
+						if (flirActive) {
+							tint = flirHotColor(c.ageSeconds(), 8.0f, 0xFFF2F2F2, 0xFFA2A2A2);
+							light = LightCoordsUtil.FULL_BRIGHT;
+						} else {
+							int worldLight = sampleLight(level, wx, wy, wz);
+							light = hot01 > 0.01f
+								? LightCoordsUtil.lightCoordsWithEmission(worldLight, Math.round(hot01 * 11.0f))
+								: worldLight;
+							tint = hot01 > 0.01f
+								? (0xFF000000 | lerpRgb(0xFFFFFF, 0xFFE0B4, hot01 * 0.45f))
+								: 0xFFFFFFFF;
+						}
+						worldMat.set(basePose)
+							.translate((float) (wx - cam.x), (float) (wy - cam.y), (float) (wz - cam.z))
+							.rotate(rot)
+							.scale(c.renderScale());
+						normMat.set(baseNormal).rotate(rot);
+						Sector0WorldRenderer.emitQuads(vc, ord.flatQuadsMeters(), worldMat, normMat, light, tint, pos, norm);
+					}
+				}
+			);
+		}
+
+		if (!fallbackCasings.isEmpty() || !ragdolls.isEmpty() || !dirtClods.isEmpty() || hasRagdollNpcs) {
 			List<RenderBox> npcBoxes = hasRagdollNpcs ? new ArrayList<>(ragdollNpcManager.activeCount() * 24) : List.of();
 			if (hasRagdollNpcs) {
 				ragdollNpcManager.collectRenderBoxes(partialTick, npcBoxes);
@@ -265,7 +337,7 @@ public final class Sector0VfxRenderer {
 					Matrix4f basePose = pose.pose();
 					Matrix3f baseNormal = pose.normal();
 					Quaternionf clodRot = new Quaternionf();
-					for (ShellCasing c : casings) {
+					for (ShellCasing c : fallbackCasings) {
 						double wx = InterpolationMath.lerp(c.prevX(), c.x(), partialTick);
 						double wy = InterpolationMath.lerp(c.prevY(), c.y(), partialTick);
 						double wz = InterpolationMath.lerp(c.prevZ(), c.z(), partialTick);

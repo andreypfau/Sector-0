@@ -1,9 +1,18 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use glam::{DVec3, Mat4, Quat, Vec3};
+use glam::{DVec3, EulerRot, Mat4, Quat, Vec3};
 use sector0_data::geo::{DestructibleDecoCube, GeoModel, bedrock_rotation_to_quat};
-use sector0_data::vehicle::VehicleSpec;
+use sector0_data::vehicle::{VehicleSpec, WheelSide};
+
+/// Extra pose inputs for deployable stabilizers, wheeled steering, and per-axle suspension.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BonePoseExtras {
+    pub deploy_progress: f32,
+    pub steer_angle_rad: f32,
+    pub wheel_offsets_left_u: [f32; 7],
+    pub wheel_offsets_right_u: [f32; 7],
+}
 
 /// World-space transforms for every bone in a vehicle's posed skeleton.
 ///
@@ -51,6 +60,33 @@ impl BoneWorldTransforms {
         rcws_yaw_rad: f32,
         rcws_pitch_rad: f32,
     ) -> Self {
+        Self::from_vehicle_pose_with_extras(
+            geo,
+            spec,
+            chassis_pos,
+            chassis_rot,
+            turret_yaw_rad,
+            turret_pitch_rad,
+            rcws_yaw_rad,
+            rcws_pitch_rad,
+            BonePoseExtras::default(),
+        )
+    }
+
+    /// Same as [`Self::from_vehicle_pose`], also applying deployable bone animations,
+    /// wheeled steering yaw, and per-axle wheel suspension offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_vehicle_pose_with_extras(
+        geo: &GeoModel,
+        spec: &VehicleSpec,
+        chassis_pos: DVec3,
+        chassis_rot: Quat,
+        turret_yaw_rad: f32,
+        turret_pitch_rad: f32,
+        rcws_yaw_rad: f32,
+        rcws_pitch_rad: f32,
+        extras: BonePoseExtras,
+    ) -> Self {
         let safe_pos = if chassis_pos.is_finite() {
             chassis_pos
         } else {
@@ -84,6 +120,7 @@ impl BoneWorldTransforms {
                 t_pitch,
                 r_yaw,
                 r_pitch,
+                &extras,
                 &mut visiting,
                 &mut geo_cache,
             );
@@ -500,6 +537,7 @@ fn resolve_geo_bone(
     t_pitch: f32,
     r_yaw: f32,
     r_pitch: f32,
+    extras: &BonePoseExtras,
     visiting: &mut [bool],
     cache: &mut [Option<Mat4>],
 ) -> Option<Mat4> {
@@ -519,7 +557,7 @@ fn resolve_geo_bone(
         Some(parent_name) => {
             let parent_idx = geo.bone_index(parent_name)?;
             resolve_geo_bone(
-                parent_idx, geo, spec, t_yaw, t_pitch, r_yaw, r_pitch, visiting, cache,
+                parent_idx, geo, spec, t_yaw, t_pitch, r_yaw, r_pitch, extras, visiting, cache,
             )?
         }
         None => Mat4::IDENTITY,
@@ -530,6 +568,7 @@ fn resolve_geo_bone(
     }
 
     let mut q_live = Quat::IDENTITY;
+    let mut offset = Vec3::ZERO;
     if bone.name == spec.turret.yaw_bone {
         // World +yaw (CCW, -Z -> -X) mirrors to -yaw in `.geo.json` space.
         q_live *= Quat::from_rotation_y(-t_yaw);
@@ -544,16 +583,92 @@ fn resolve_geo_bone(
         q_live *= Quat::from_rotation_x(r_pitch);
     }
 
+    if let Some(deploy) = spec.deploy.as_ref() {
+        for anim in &deploy.animated_bones {
+            if anim.bone != bone.name {
+                continue;
+            }
+            let s = deploy_smoothstep(extras.deploy_progress, anim.phase_start, anim.phase_end);
+            if s <= 0.0 {
+                continue;
+            }
+            offset += Vec3::new(
+                finite_or(anim.deployed_offset_u[0], 0.0),
+                finite_or(anim.deployed_offset_u[1], 0.0),
+                finite_or(anim.deployed_offset_u[2], 0.0),
+            ) * s;
+            // Pitch bone elevation is owned solely by `turret_pitch_rad` (avoids HIMARS double-rotation).
+            let rx_deg = if anim.bone == spec.turret.pitch_bone {
+                0.0
+            } else {
+                finite_or(anim.deployed_rotation_deg[0], 0.0)
+            };
+            let ry_deg = finite_or(anim.deployed_rotation_deg[1], 0.0);
+            let rz_deg = finite_or(anim.deployed_rotation_deg[2], 0.0);
+            if rx_deg.abs() > 1e-4 || ry_deg.abs() > 1e-4 || rz_deg.abs() > 1e-4 {
+                q_live *= Quat::from_euler(
+                    EulerRot::YXZ,
+                    (-ry_deg * s).to_radians(),
+                    (rx_deg * s).to_radians(),
+                    (-rz_deg * s).to_radians(),
+                );
+            }
+        }
+    }
+
+    if let Some(wheeled) = spec.wheeled.as_ref()
+        && let Some(wheel) = wheeled.wheels.iter().find(|w| w.bone == bone.name)
+    {
+        let axle = usize::from(wheel.axle_index);
+        let raw_off = match wheel.side {
+            WheelSide::Left => extras
+                .wheel_offsets_left_u
+                .get(axle)
+                .copied()
+                .unwrap_or(0.0),
+            WheelSide::Right => extras
+                .wheel_offsets_right_u
+                .get(axle)
+                .copied()
+                .unwrap_or(0.0),
+        };
+        let travel_up = finite_or(wheel.suspension_travel_up, 0.0).max(0.0);
+        let travel_down = finite_or(wheel.suspension_travel_down, 0.0).max(0.0);
+        offset.y += finite_or(raw_off, 0.0).clamp(-travel_down, travel_up);
+        if wheel.steerable {
+            let steer = finite_or(extras.steer_angle_rad, 0.0);
+            if steer.abs() > 1e-6 {
+                // Positive steer turns right (world CW yaw `-steer`), which mirrors to `+steer` in `.geo.json`.
+                q_live *= Quat::from_rotation_y(steer);
+            }
+        }
+    }
+
     let pivot = Vec3::from_array(bone.pivot);
     let rot = q_live * bone.rotation_quat();
-    let local =
-        Mat4::from_translation(pivot) * Mat4::from_quat(rot) * Mat4::from_translation(-pivot);
+    let local = Mat4::from_translation(pivot + offset)
+        * Mat4::from_quat(rot)
+        * Mat4::from_translation(-pivot);
     let mat = parent_mat * local;
 
     if let Some(slot) = cache.get_mut(idx) {
         *slot = Some(mat);
     }
     Some(mat)
+}
+
+fn deploy_smoothstep(progress: f32, phase_start: f32, phase_end: f32) -> f32 {
+    let p = finite_or(progress, 0.0).clamp(0.0, 1.0);
+    let start = finite_or(phase_start, 0.0).clamp(0.0, 1.0);
+    let end = finite_or(phase_end, 1.0).clamp(0.0, 1.0);
+    if p <= start {
+        return 0.0;
+    }
+    if p >= end || end <= start + 1e-6 {
+        return 1.0;
+    }
+    let t = ((p - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn finite_or(val: f32, fallback: f32) -> f32 {

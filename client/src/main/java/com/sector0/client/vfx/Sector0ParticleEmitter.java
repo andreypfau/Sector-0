@@ -8,6 +8,7 @@ import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import java.util.ArrayList;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
+import com.sector0.client.model.VehicleSpec.ChassisKind;
 import com.sector0.client.model.VehicleSpec.EngineKind;
 import com.sector0.client.model.VehicleSpec.ExhaustDef;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
@@ -16,13 +17,18 @@ import com.sector0.client.model.VehicleSpec.NationId;
 import com.sector0.client.model.VehicleSpec.TrackSideDef;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
+import com.sector0.client.model.VehicleSpec.WheelDef;
+import com.sector0.client.model.VehicleSpec.WheelSide;
+import com.sector0.client.model.VehicleSpec.WheeledChassisDef;
 import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
@@ -34,12 +40,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
 
 /**
@@ -173,6 +181,9 @@ public final class Sector0ParticleEmitter {
 		for (VehicleCue cue : worldState.drainPendingCueEvents()) {
 			handleVehicleCue(cue);
 		}
+		for (BackblastEvent backblast : worldState.drainPendingBackblastEvents()) {
+			handleBackblast(level, backblast);
+		}
 		for (CorpseRagdoll ragdoll : worldState.drainPendingRagdolls()) {
 			ragdollPool.spawn(ragdoll).ifPresent(worldState::addDecal);
 		}
@@ -180,13 +191,62 @@ public final class Sector0ParticleEmitter {
 		for (VehicleClientEntity entity : worldState.vehicles()) {
 			tickVehicleParticles(level, entity, nowMs);
 		}
-		// Emit gradually settling & dissolving pixelated vapor wakes along active cannon shells AND MG bullets.
+		// Emit dense FLIR-hot rocket exhaust smoke columns along burning rockets,
+		// and gradually settling pixel vapor wakes along active cannon shells AND MG bullets.
 		for (var proj : worldState.projectiles()) {
 			double dx = proj.x() - proj.prevX();
 			double dy = proj.y() - proj.prevY();
 			double dz = proj.z() - proj.prevZ();
 			double stepDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-			if (proj.caliberMm() >= 40.0f) {
+			if (proj.isMotorBurning()) {
+				float sizeScale = proj.caliberMm() >= 200.0f ? 1.45f : 1.0f;
+				int puffs = stepDist >= 0.25 ? Math.clamp((int) Math.ceil(stepDist / 1.4), 3, 12) : 2;
+				for (int i = 1; i <= puffs; i++) {
+					double u = (double) i / (puffs + 1);
+					double px = proj.prevX() + dx * u;
+					double py = proj.prevY() + dy * u;
+					double pz = proj.prevZ() + dz * u;
+					muzzleBlastPool.spawnBillboard(
+						px, py, pz,
+						(nextUnit() - 0.5f) * 0.45f,
+						0.18f + nextUnit() * 0.25f,
+						(nextUnit() - 0.5f) * 0.45f,
+						0.78f, 0.22f,
+						0.32f * sizeScale,
+						(2.35f + nextUnit() * 0.85f) * sizeScale,
+						(nextUnit() - 0.5f) * 1.15f,
+						0xF6F0E4, 0x9A9DA4,
+						0.78f, false, true,
+						SpriteKind.SMOKE,
+						4.20f + nextUnit() * 1.80f
+					);
+				}
+				// Blazing incandescent nozzle flare + trailing rocket exhaust sparks.
+				muzzleBlastPool.spawnBillboard(
+					proj.x() - dx * 0.12, proj.y() - dy * 0.12, proj.z() - dz * 0.12,
+					(nextUnit() - 0.5f) * 0.4f, (nextUnit() - 0.5f) * 0.4f, (nextUnit() - 0.5f) * 0.4f,
+					3.0f, 0.2f,
+					0.28f * sizeScale, 0.88f * sizeScale,
+					(nextUnit() - 0.5f) * 3.0f,
+					0xFFF6BE, 0xF05212,
+					0.92f, true, true,
+					SpriteKind.FIRE,
+					0.14f
+				);
+				if (stepDist > 1e-3) {
+					double invStep = 1.0 / stepDist;
+					for (int s = 0; s < 2; s++) {
+						muzzleBlastPool.spawnSpark(
+							proj.x() - dx * 0.15, proj.y() - dy * 0.15, proj.z() - dz * 0.15,
+							(float) (-dx * invStep * (6.0 + nextUnit() * 4.0) + (nextUnit() - 0.5f) * 2.2f),
+							(float) (-dy * invStep * (6.0 + nextUnit() * 4.0) + (nextUnit() - 0.5f) * 2.2f),
+							(float) (-dz * invStep * (6.0 + nextUnit() * 4.0) + (nextUnit() - 0.5f) * 2.2f),
+							0.24f + nextUnit() * 0.16f,
+							(s == 0) ? 0xFFF0A8 : 0xFF8420
+						);
+					}
+				}
+			} else if (proj.caliberMm() >= 40.0f) {
 				if (stepDist >= 0.8) {
 					int puffs = Math.clamp((int) Math.round(stepDist / 4.0), 3, 10);
 					for (int i = 1; i <= puffs; i++) {
@@ -283,7 +343,7 @@ public final class Sector0ParticleEmitter {
 	public static String resolveCasingEjectBone(WeaponDef weapon, InterpolatedVehiclePose interp) {
 		Objects.requireNonNull(weapon, "weapon");
 		Objects.requireNonNull(interp, "interp");
-		if (weapon.role() == WeaponRole.MAIN_CANNON) {
+		if (weapon.role().hasBarrelRecoil()) {
 			if (interp.hullBones().containsKey("turret_shell")) {
 				return "turret_shell";
 			}
@@ -321,7 +381,9 @@ public final class Sector0ParticleEmitter {
 					vel[0] * 0.35f + dir[0] * ejectSpeed + jitter,
 					vel[1] * 0.35f + dir[1] * ejectSpeed + 0.8f,
 					vel[2] * 0.35f + dir[2] * ejectSpeed - jitter,
-					shot.caliberMm()
+					shot.caliberMm(),
+					matchedWeapon.casingModelId(),
+					matchedWeapon.casingRenderScale()
 				);
 			}
 		}
@@ -331,7 +393,7 @@ public final class Sector0ParticleEmitter {
 		double[] origin = shot.origin();
 		float[] svel = shot.velocity();
 		boolean mainCannon = shot.caliberMm() >= 100.0f
-			|| (matchedWeapon != null && matchedWeapon.role() == WeaponRole.MAIN_CANNON);
+			|| (matchedWeapon != null && matchedWeapon.role().isPrimary());
 		if (mainCannon) {
 			emitMuzzleBlastRing(level, origin, svel);
 			if (owner != null) {
@@ -841,6 +903,62 @@ public final class Sector0ParticleEmitter {
 		}
 	}
 
+	private void handleBackblast(ClientLevel level, BackblastEvent bb) {
+		double[] o = bb.origin();
+		float[] d = bb.dir();
+		muzzleBlastPool.spawnBackblast(
+			o[0], o[1], o[2],
+			d[0], d[1], d[2],
+			bb.lengthM(), bb.halfAngleDeg(), bb.intensity()
+		);
+		// Push fiery rear spotlight into Sector-0 dynamic lighting when camera is active.
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null
+			&& mc.gameRenderer.mainCamera().isInitialized()) {
+			Vec3 cam = mc.gameRenderer.mainCamera().position();
+			float halfRad = (float) Math.toRadians(Math.clamp(bb.halfAngleDeg(), 10.0f, 65.0f));
+			float rangeM = Math.clamp(bb.lengthM() * 1.45f, 12.0f, 36.0f);
+			float lightInt = Math.clamp(3.6f * bb.intensity(), 1.5f, 6.0f);
+			Sector0ShaderBridge.addSpotLight(
+				o[0], o[1], o[2],
+				cam.x, cam.y, cam.z,
+				d[0], d[1], d[2],
+				halfRad, rangeM,
+				1.0f, 0.56f, 0.16f, lightInt
+			);
+		}
+		// Scour terrain-tinted ground dust beneath the rear backblast jet.
+		double scourX = o[0] + d[0] * 2.4;
+		double scourZ = o[2] + d[2] * 2.4;
+		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+		for (int dy = 0; dy <= 4; dy++) {
+			cursor.set(Math.floor(scourX), Math.floor(o[1]) - dy, Math.floor(scourZ));
+			BlockState ground = level.getBlockState(cursor);
+			if (!ground.isAir()) {
+				double gy = cursor.getY() + 1.0;
+				TerrainProfile prof = classifyTerrain(ground);
+				for (int i = 0; i < 6; i++) {
+					double theta = (2.0 * Math.PI * i) / 6.0 + nextUnit() * 0.4;
+					float spd = 3.2f + nextUnit() * 2.8f;
+					muzzleBlastPool.spawnBillboard(
+						scourX + Math.cos(theta) * 0.7, gy + 0.18, scourZ + Math.sin(theta) * 0.7,
+						d[0] * 4.5f + (float) Math.cos(theta) * spd,
+						0.85f + nextUnit() * 0.85f,
+						d[2] * 4.5f + (float) Math.sin(theta) * spd,
+						1.85f, 0.25f,
+						0.45f, 2.25f + nextUnit() * 0.75f,
+						(nextUnit() - 0.5f) * 1.6f,
+						prof.dustRgb(), prof.dustRgb(),
+						0.64f, false, false,
+						SpriteKind.SMOKE,
+						1.75f + nextUnit() * 0.80f
+					);
+				}
+				break;
+			}
+		}
+	}
+
 	private void tickVehicleParticles(ClientLevel level, VehicleClientEntity entity, long nowMs) {
 		VehicleAssets va = assets.get(entity.specId());
 		VehicleState curr = entity.currState();
@@ -855,11 +973,13 @@ public final class Sector0ParticleEmitter {
 		int brokenMask = (leftBroken ? 1 : 0) | (rightBroken ? 2 : 0);
 		int prevBrokenMask = prevBrokenTracksByVehicle.getOrDefault(entity.vehicleId(), brokenMask);
 		prevBrokenTracksByVehicle.put(entity.vehicleId(), brokenMask);
-		if ((brokenMask & ~prevBrokenMask & 1) != 0) {
-			emitTrackSnapBurst(va.spec().tracksLeft(), interp);
+		TrackSideDef tracksLeft = va.spec().tracksLeft();
+		TrackSideDef tracksRight = va.spec().tracksRight();
+		if ((brokenMask & ~prevBrokenMask & 1) != 0 && tracksLeft != null) {
+			emitTrackSnapBurst(tracksLeft, interp);
 		}
-		if ((brokenMask & ~prevBrokenMask & 2) != 0) {
-			emitTrackSnapBurst(va.spec().tracksRight(), interp);
+		if ((brokenMask & ~prevBrokenMask & 2) != 0 && tracksRight != null) {
+			emitTrackSnapBurst(tracksRight, interp);
 		}
 
 		// Spawn flying 3D debris & metallic shearing sparks for each newly shot-off exterior decorative cube.
@@ -878,20 +998,37 @@ public final class Sector0ParticleEmitter {
 			float prevVy = prevVelYByVehicle.getOrDefault(entity.vehicleId(), vel[1]);
 			prevVelYByVehicle.put(entity.vehicleId(), vel[1]);
 			if (prevVy < -2.1f && vel[1] > -0.6f) {
-				emitLandingDustBurst(level, va.spec().tracksLeft(), interp, curr.leftWheelOffsets());
-				emitLandingDustBurst(level, va.spec().tracksRight(), interp, curr.rightWheelOffsets());
+				if (tracksLeft != null) {
+					emitLandingDustBurst(level, tracksLeft, interp, curr.leftWheelOffsets());
+				}
+				if (tracksRight != null) {
+					emitLandingDustBurst(level, tracksRight, interp, curr.rightWheelOffsets());
+				}
+				if (va.spec().chassisKind() == ChassisKind.WHEELED && va.spec().wheeled() != null) {
+					emitWheeledLandingDustBurst(level, va.spec().wheeled(), interp, curr.leftWheelOffsets(), curr.rightWheelOffsets());
+				}
 			}
-			if (!leftBroken) {
-				emitTrackSideParticles(level, va.spec().tracksLeft(), interp, curr.leftWheelOffsets(), curr.leftSlip(), speedMps);
+			if (!leftBroken && tracksLeft != null) {
+				emitTrackSideParticles(level, tracksLeft, interp, curr.leftWheelOffsets(), curr.leftSlip(), speedMps);
 			}
-			if (!rightBroken) {
-				emitTrackSideParticles(level, va.spec().tracksRight(), interp, curr.rightWheelOffsets(), curr.rightSlip(), speedMps);
+			if (!rightBroken && tracksRight != null) {
+				emitTrackSideParticles(level, tracksRight, interp, curr.rightWheelOffsets(), curr.rightSlip(), speedMps);
 			}
 
 			// Free-oriented diagonal track tread ribbons + off-road lower-tank dirt accumulation.
-			GroundSample leftGround = leftBroken ? null : stampTrackSide(level, entity.vehicleId(), false, va.spec().tracksLeft(), interp, curr.leftWheelOffsets());
-			GroundSample rightGround = rightBroken ? null : stampTrackSide(level, entity.vehicleId(), true, va.spec().tracksRight(), interp, curr.rightWheelOffsets());
-			accumulateVehicleDirt(entity, leftGround, rightGround, speedMps, curr.leftSlip(), curr.rightSlip());
+			GroundSample leftGround = (leftBroken || tracksLeft == null)
+				? null : stampTrackSide(level, entity.vehicleId(), false, tracksLeft, interp, curr.leftWheelOffsets());
+			GroundSample rightGround = (rightBroken || tracksRight == null)
+				? null : stampTrackSide(level, entity.vehicleId(), true, tracksRight, interp, curr.rightWheelOffsets());
+			if (va.spec().chassisKind() == ChassisKind.WHEELED && va.spec().wheeled() != null) {
+				GroundSample wheelGround = emitWheeledTireDust(
+					level, va.spec().wheeled(), interp, curr.leftWheelOffsets(), curr.rightWheelOffsets(),
+					speedMps, curr.gear() < 0
+				);
+				accumulateVehicleDirt(entity, wheelGround, wheelGround, speedMps * 0.65, 0.0f, 0.0f);
+			} else {
+				accumulateVehicleDirt(entity, leftGround, rightGround, speedMps, curr.leftSlip(), curr.rightSlip());
+			}
 
 			boolean engineDisabled = (curr.flags() & Sector0Flags.FLAG_ENGINE_DISABLED) != 0
 				|| findModuleHp(curr.moduleHealth(), "engine") < 0.5f;
@@ -922,7 +1059,7 @@ public final class Sector0ParticleEmitter {
 				boreSmokeRemainingByVehicle.put(entity.vehicleId(), nextRem);
 				if ((tickCounter & 1L) == 0L) {
 					for (WeaponDef w : va.spec().weapons()) {
-						if (w.role() == WeaponRole.MAIN_CANNON) {
+						if (w.role().hasBarrelRecoil()) {
 							double[] muzzle = interp.toWorldPoint(w.parentBone(), w.muzzlePos(), 1.9f);
 							float fade = Math.clamp(nextRem / 2.5f, 0.15f, 1.0f);
 							muzzleBlastPool.spawnBillboard(
@@ -1266,6 +1403,124 @@ public final class Sector0ParticleEmitter {
 					0.80f + nextUnit() * 0.40f
 				);
 			}
+		}
+	}
+
+	private GroundSample emitWheeledTireDust(
+		ClientLevel level,
+		WheeledChassisDef wheeled,
+		InterpolatedVehiclePose interp,
+		float[] leftWheelOffsets,
+		float[] rightWheelOffsets,
+		double speedMps,
+		boolean reversing
+	) {
+		if (speedMps < 1.1 || wheeled.wheels().isEmpty()) {
+			return null;
+		}
+		boolean throttleTick = speedMps > 5.5 || (tickCounter & 1L) == 0L;
+		if (!throttleTick) {
+			return null;
+		}
+		float[] rearDir = interp.toWorldDirection(wheeled.rootBone(), new float[] {0.0f, 0.20f, reversing ? -1.0f : 1.0f});
+		boolean filterRearMid = wheeled.wheels().size() > 2;
+		GroundSample firstSample = null;
+		int wheelIdx = 0;
+		for (WheelDef wheel : wheeled.wheels()) {
+			wheelIdx++;
+			if (filterRearMid && wheel.axleIndex() < 1) {
+				continue;
+			}
+			// Stagger mid/rear wheel puffs across ticks so wheeled trucks stay crisp & subtle.
+			if (speedMps < 8.0 && ((tickCounter + wheelIdx) & 1L) != 0L) {
+				continue;
+			}
+			float[] sideOffsets = wheel.side() == WheelSide.LEFT ? leftWheelOffsets : rightWheelOffsets;
+			int axle = wheel.axleIndex();
+			float off = (sideOffsets != null && axle >= 0 && axle < sideOffsets.length) ? sideOffsets[axle] : 0.0f;
+			float[] c = wheel.center();
+			double[] pt = interp.toWorldPoint(
+				wheeled.rootBone(),
+				new float[] {c[0], c[1] + off - wheel.radiusU(), c[2]},
+				0.2f
+			);
+			GroundSample sample = findGroundSample(level, pt[0], pt[1], pt[2]);
+			if (sample == null) {
+				continue;
+			}
+			if (firstSample == null) {
+				firstSample = sample;
+			}
+			TerrainProfile prof = sample.profile();
+			float spdNorm = Math.clamp((float) (speedMps / 18.0), 0.1f, 1.0f);
+			float kickSpd = 0.7f + spdNorm * 2.4f;
+			muzzleBlastPool.spawnBillboard(
+				pt[0] + rearDir[0] * 0.25,
+				pt[1] + 0.14,
+				pt[2] + rearDir[2] * 0.25,
+				rearDir[0] * kickSpd * 0.45f + (nextUnit() - 0.5f) * 0.55f,
+				0.35f + spdNorm * 0.65f,
+				rearDir[2] * kickSpd * 0.45f + (nextUnit() - 0.5f) * 0.55f,
+				1.95f, 0.18f,
+				0.16f + nextUnit() * 0.08f,
+				0.72f + spdNorm * 0.58f,
+				(nextUnit() - 0.5f) * 1.3f,
+				prof.dustRgb(), prof.dustRgb(),
+				0.28f + spdNorm * 0.16f,
+				false, false,
+				SpriteKind.SMOKE,
+				0.75f + nextUnit() * 0.45f
+			);
+			if (speedMps > 5.5 && !prof.sparkable() && ((tickCounter + wheelIdx) % 3 == 0)) {
+				muzzleBlastPool.spawnDirtClod(
+					pt[0], pt[1] + 0.08, pt[2],
+					rearDir[0] * (kickSpd * 0.85f) + (nextUnit() - 0.5f) * 1.1f,
+					1.3f + spdNorm * 1.4f,
+					rearDir[2] * (kickSpd * 0.85f) + (nextUnit() - 0.5f) * 1.1f,
+					sample.surfaceY(),
+					0.04f + nextUnit() * 0.035f,
+					(wheelIdx & 1) == 0 ? prof.clodRgb() : prof.clodAltRgb(),
+					0.55f + nextUnit() * 0.35f
+				);
+			}
+		}
+		return firstSample;
+	}
+
+	private void emitWheeledLandingDustBurst(
+		ClientLevel level,
+		WheeledChassisDef wheeled,
+		InterpolatedVehiclePose interp,
+		float[] leftWheelOffsets,
+		float[] rightWheelOffsets
+	) {
+		for (WheelDef wheel : wheeled.wheels()) {
+			float[] sideOffsets = wheel.side() == WheelSide.LEFT ? leftWheelOffsets : rightWheelOffsets;
+			int axle = wheel.axleIndex();
+			float off = (sideOffsets != null && axle >= 0 && axle < sideOffsets.length) ? sideOffsets[axle] : 0.0f;
+			float[] c = wheel.center();
+			double[] pt = interp.toWorldPoint(
+				wheeled.rootBone(),
+				new float[] {c[0], c[1] + off - wheel.radiusU(), c[2]},
+				0.2f
+			);
+			GroundSample sample = findGroundSample(level, pt[0], pt[1], pt[2]);
+			if (sample == null) {
+				continue;
+			}
+			TerrainProfile prof = sample.profile();
+			float[] outDir = interp.toWorldDirection(wheeled.rootBone(), new float[] {c[0] >= 0.0f ? 1.0f : -1.0f, 0.25f, 0.0f});
+			muzzleBlastPool.spawnBillboard(
+				pt[0], pt[1] + 0.14, pt[2],
+				outDir[0] * 2.4f, 0.75f + nextUnit() * 0.45f, outDir[2] * 2.4f,
+				1.9f, 0.18f,
+				0.28f, 1.18f,
+				(nextUnit() - 0.5f) * 1.4f,
+				prof.dustRgb(), prof.dustRgb(),
+				0.48f, false, false,
+				SpriteKind.SMOKE,
+				0.95f + nextUnit() * 0.40f
+			);
 		}
 	}
 

@@ -218,7 +218,14 @@ public final class Sector0Messages {
 		BARREL_DAMAGED(7),
 		RANGE_MEASURED(8),
 		REPAIR_STARTED(9),
-		REPAIR_DONE(10);
+		REPAIR_DONE(10),
+		DEPLOYING(11),
+		DEPLOYED(12),
+		SALVO_AWAY(13),
+		TARGET_BLOCKED(14),
+		CAB_HAZARD(15),
+		POD_RELOADING(16),
+		TIRE_BLOWN(17);
 
 		private final int wireTag;
 
@@ -315,8 +322,38 @@ public final class Sector0Messages {
 		return sb.append(']').toString();
 	}
 
-	public sealed interface ClientMessage
-		permits VehicleInput, SeatAction, LrfPing, SmokeDeploy, FireExtinguisher {
+	private static boolean doubleListsEqual(List<double[]> a, List<double[]> b) {
+		if (a.size() != b.size()) {
+			return false;
+		}
+		for (int i = 0; i < a.size(); i++) {
+			if (!Arrays.equals(a.get(i), b.get(i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static int doubleListsHash(List<double[]> list) {
+		int h = 1;
+		for (double[] arr : list) {
+			h = 31 * h + Arrays.hashCode(arr);
+		}
+		return h;
+	}
+
+	private static boolean optDoubleArrayEqual(Optional<double[]> a, Optional<double[]> b) {
+		return a.isEmpty() == b.isEmpty() && (a.isEmpty() || Arrays.equals(a.get(), b.get()));
+	}
+
+	private static int optDoubleArrayHash(Optional<double[]> opt) {
+		return opt.map(Arrays::hashCode).orElse(0);
+	}
+
+	public sealed interface ClientMessage permits
+		VehicleInput, SeatAction, LrfPing, SmokeDeploy, FireExtinguisher,
+		DeployToggle, IndirectAimRequest, IndirectFireOrder, ManualQuadrantInput,
+		SpotTargetRequest, MapTilesRequest {
 	}
 
 	public record VehicleInput(
@@ -430,10 +467,121 @@ public final class Sector0Messages {
 	public record FireExtinguisher() implements ClientMessage {
 	}
 
+	public record DeployToggle(int vehicleId, boolean deploy) implements ClientMessage {
+	}
+
+	public record IndirectAimRequest(
+		int vehicleId,
+		int mode,
+		int arc,
+		int chargeIndex,
+		int mrsiRounds,
+		int salvoCount,
+		float zoneRadiusM,
+		double[] targetA,
+		Optional<double[]> targetB,
+		List<double[]> extraTargets
+	) implements ClientMessage {
+		public IndirectAimRequest {
+			targetA = copyVec3(targetA, "targetA");
+			Objects.requireNonNull(targetB, "targetB");
+			targetB = targetB.map(pt -> copyVec3(pt, "targetB"));
+			Objects.requireNonNull(extraTargets, "extraTargets");
+			List<double[]> copied = new ArrayList<>(extraTargets.size());
+			for (double[] pt : extraTargets) {
+				copied.add(copyVec3(pt, "extraTarget"));
+			}
+			extraTargets = List.copyOf(copied);
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof IndirectAimRequest other
+				&& vehicleId == other.vehicleId
+				&& mode == other.mode
+				&& arc == other.arc
+				&& chargeIndex == other.chargeIndex
+				&& mrsiRounds == other.mrsiRounds
+				&& salvoCount == other.salvoCount
+				&& Float.compare(zoneRadiusM, other.zoneRadiusM) == 0
+				&& Arrays.equals(targetA, other.targetA)
+				&& optDoubleArrayEqual(targetB, other.targetB)
+				&& doubleListsEqual(extraTargets, other.extraTargets);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				vehicleId, mode, arc, chargeIndex, mrsiRounds, salvoCount, zoneRadiusM,
+				Arrays.hashCode(targetA), optDoubleArrayHash(targetB), doubleListsHash(extraTargets)
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "IndirectAimRequest[vehicleId=" + vehicleId + ", mode=" + mode + ", arc=" + arc
+				+ ", chargeIndex=" + chargeIndex + ", targetA=" + Arrays.toString(targetA) + "]";
+		}
+	}
+
+	public record IndirectFireOrder(int vehicleId, int action) implements ClientMessage {
+	}
+
+	public record ManualQuadrantInput(
+		int vehicleId,
+		int chargeIndex,
+		int arc,
+		int salvoCount,
+		float azimuthDeltaRad,
+		float elevationDeltaRad
+	) implements ClientMessage {
+	}
+
+	public record SpotTargetRequest(
+		double[] eyePos,
+		float[] lookDir,
+		int flags
+	) implements ClientMessage {
+		public SpotTargetRequest {
+			eyePos = copyVec3(eyePos, "eyePos");
+			lookDir = copyVec3(lookDir, "lookDir");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof SpotTargetRequest other
+				&& Arrays.equals(eyePos, other.eyePos)
+				&& Arrays.equals(lookDir, other.lookDir)
+				&& flags == other.flags;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(Arrays.hashCode(eyePos), Arrays.hashCode(lookDir), flags);
+		}
+
+		@Override
+		public String toString() {
+			return "SpotTargetRequest[eyePos=" + Arrays.toString(eyePos)
+				+ ", lookDir=" + Arrays.toString(lookDir) + ", flags=0x" + Integer.toHexString(flags) + "]";
+		}
+	}
+
+	public record MapTileRequestEntry(int tileX, int tileZ, int knownRevision) {
+	}
+
+	public record MapTilesRequest(List<MapTileRequestEntry> tiles) implements ClientMessage {
+		public MapTilesRequest {
+			tiles = List.copyOf(Objects.requireNonNull(tiles, "tiles"));
+		}
+	}
+
 	public sealed interface ServerMessage permits
 		VehicleSpawn, VehicleDespawn, VehicleState, ProjectileSpawn, ProjectileImpact,
 		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy,
-		RagdollNpcBatch, RagdollNpcDespawn, VehicleHitDecal, VehicleCue {
+		RagdollNpcBatch, RagdollNpcDespawn, VehicleHitDecal, VehicleCue,
+		IndirectSolution, TacticalMapSnapshot, ProjectileUpdateBatch, BackblastEvent,
+		SpotFeedback, MapTileChunk {
 	}
 
 	public record VehicleSpawn(
@@ -446,8 +594,27 @@ public final class Sector0Messages {
 		float turretYawRad,
 		float turretPitchRad,
 		float rcwsYawRad,
-		float rcwsPitchRad
+		float rcwsPitchRad,
+		int teamId
 	) implements ServerMessage {
+		public VehicleSpawn(
+			int vehicleId,
+			String specId,
+			double[] pos,
+			float yawRad,
+			float pitchRad,
+			float rollRad,
+			float turretYawRad,
+			float turretPitchRad,
+			float rcwsYawRad,
+			float rcwsPitchRad
+		) {
+			this(
+				vehicleId, specId, pos, yawRad, pitchRad, rollRad,
+				turretYawRad, turretPitchRad, rcwsYawRad, rcwsPitchRad, 1
+			);
+		}
+
 		public VehicleSpawn {
 			Objects.requireNonNull(specId, "specId");
 			pos = copyVec3(pos, "pos");
@@ -465,21 +632,22 @@ public final class Sector0Messages {
 				&& Float.compare(turretYawRad, other.turretYawRad) == 0
 				&& Float.compare(turretPitchRad, other.turretPitchRad) == 0
 				&& Float.compare(rcwsYawRad, other.rcwsYawRad) == 0
-				&& Float.compare(rcwsPitchRad, other.rcwsPitchRad) == 0;
+				&& Float.compare(rcwsPitchRad, other.rcwsPitchRad) == 0
+				&& teamId == other.teamId;
 		}
 
 		@Override
 		public int hashCode() {
 			return Objects.hash(
 				vehicleId, specId, Arrays.hashCode(pos), yawRad, pitchRad, rollRad,
-				turretYawRad, turretPitchRad, rcwsYawRad, rcwsPitchRad
+				turretYawRad, turretPitchRad, rcwsYawRad, rcwsPitchRad, teamId
 			);
 		}
 
 		@Override
 		public String toString() {
 			return "VehicleSpawn[vehicleId=" + vehicleId + ", specId=" + specId
-				+ ", pos=" + Arrays.toString(pos) + ", yawRad=" + yawRad + "]";
+				+ ", pos=" + Arrays.toString(pos) + ", yawRad=" + yawRad + ", teamId=" + teamId + "]";
 		}
 	}
 
@@ -532,7 +700,13 @@ public final class Sector0Messages {
 		int eraDepletedMask,
 		float repairProgress,
 		Optional<Float> lrfZeroM,
-		long destroyedDecoMask
+		long destroyedDecoMask,
+		int extFlags,
+		float deployProgress,
+		float steerAngleRad,
+		float podReloadProgress,
+		int activeChargeIndex,
+		int remainingSalvoRounds
 	) implements ServerMessage {
 		public VehicleState(
 			int vehicleId,
@@ -584,7 +758,64 @@ public final class Sector0Messages {
 				flags, selectedAmmoSlot, bustleAmmoCount, hullAmmoCount,
 				smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
 				loadedAmmoSlot, perSlotAmmo, mgMagAmmo, mgReserveAmmo,
-				mgReloadProgress, eraDepletedMask, repairProgress, lrfZeroM, 0L
+				mgReloadProgress, eraDepletedMask, repairProgress, lrfZeroM, 0L,
+				0, 0.0f, 0.0f, 0.0f, 0, 0
+			);
+		}
+
+		public VehicleState(
+			int vehicleId,
+			int tick,
+			double[] pos,
+			float[] vel,
+			float yawRad,
+			float pitchRad,
+			float rollRad,
+			float turretYawRad,
+			float turretPitchRad,
+			float rcwsYawRad,
+			float rcwsPitchRad,
+			byte gear,
+			float engineRpm,
+			float[] leftWheelOffsets,
+			float[] rightWheelOffsets,
+			float leftTrackDistance,
+			float rightTrackDistance,
+			float leftSlip,
+			float rightSlip,
+			float[] barrelHeat,
+			Optional<Float> lrfDistanceM,
+			float reloadProgress,
+			Optional<Float> crewSwapTimerS,
+			int flags,
+			int selectedAmmoSlot,
+			int bustleAmmoCount,
+			int hullAmmoCount,
+			int smokeCharges,
+			int fpeCharges,
+			int crewAliveMask,
+			List<ModuleStatusEntry> moduleHealth,
+			int loadedAmmoSlot,
+			int[] perSlotAmmo,
+			int[] mgMagAmmo,
+			int[] mgReserveAmmo,
+			float[] mgReloadProgress,
+			int eraDepletedMask,
+			float repairProgress,
+			Optional<Float> lrfZeroM,
+			long destroyedDecoMask
+		) {
+			this(
+				vehicleId, tick, pos, vel, yawRad, pitchRad, rollRad,
+				turretYawRad, turretPitchRad, rcwsYawRad, rcwsPitchRad,
+				gear, engineRpm, leftWheelOffsets, rightWheelOffsets,
+				leftTrackDistance, rightTrackDistance, leftSlip, rightSlip,
+				barrelHeat, lrfDistanceM, reloadProgress, crewSwapTimerS,
+				flags, selectedAmmoSlot, bustleAmmoCount, hullAmmoCount,
+				smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
+				loadedAmmoSlot, perSlotAmmo, mgMagAmmo, mgReserveAmmo,
+				mgReloadProgress, eraDepletedMask, repairProgress, lrfZeroM, destroyedDecoMask,
+				0, 0.0f, 0.0f, 0.0f, 0, 0
 			);
 		}
 
@@ -646,7 +877,13 @@ public final class Sector0Messages {
 				&& eraDepletedMask == other.eraDepletedMask
 				&& Float.compare(repairProgress, other.repairProgress) == 0
 				&& lrfZeroM.equals(other.lrfZeroM)
-				&& destroyedDecoMask == other.destroyedDecoMask;
+				&& destroyedDecoMask == other.destroyedDecoMask
+				&& extFlags == other.extFlags
+				&& Float.compare(deployProgress, other.deployProgress) == 0
+				&& Float.compare(steerAngleRad, other.steerAngleRad) == 0
+				&& Float.compare(podReloadProgress, other.podReloadProgress) == 0
+				&& activeChargeIndex == other.activeChargeIndex
+				&& remainingSalvoRounds == other.remainingSalvoRounds;
 		}
 
 		@Override
@@ -660,14 +897,16 @@ public final class Sector0Messages {
 				bustleAmmoCount, hullAmmoCount, smokeCharges, fpeCharges, crewAliveMask, moduleHealth,
 				loadedAmmoSlot, Arrays.hashCode(perSlotAmmo), Arrays.hashCode(mgMagAmmo),
 				Arrays.hashCode(mgReserveAmmo), Arrays.hashCode(mgReloadProgress),
-				eraDepletedMask, repairProgress, lrfZeroM, destroyedDecoMask
+				eraDepletedMask, repairProgress, lrfZeroM, destroyedDecoMask,
+				extFlags, deployProgress, steerAngleRad, podReloadProgress, activeChargeIndex, remainingSalvoRounds
 			);
 		}
 
 		@Override
 		public String toString() {
 			return "VehicleState[vehicleId=" + vehicleId + ", tick=" + tick
-				+ ", pos=" + Arrays.toString(pos) + ", flags=0x" + Integer.toHexString(flags) + "]";
+				+ ", pos=" + Arrays.toString(pos) + ", flags=0x" + Integer.toHexString(flags)
+				+ ", extFlags=0x" + Integer.toHexString(extFlags) + "]";
 		}
 	}
 
@@ -677,12 +916,33 @@ public final class Sector0Messages {
 		String shellId,
 		double[] origin,
 		float[] velocity,
-		float caliberMm
+		float caliberMm,
+		float dragCoeff,
+		float motorBurnS,
+		float motorAccelMps2,
+		int guidanceMode,
+		String projectileModelId,
+		float renderScale
 	) implements ServerMessage {
+		public ProjectileSpawn(
+			int projectileId,
+			int ownerVehicleId,
+			String shellId,
+			double[] origin,
+			float[] velocity,
+			float caliberMm
+		) {
+			this(
+				projectileId, ownerVehicleId, shellId, origin, velocity, caliberMm,
+				caliberMm >= 40.0f ? 0.00018f : 0.00045f, 0.0f, 0.0f, 0, "", 1.0f
+			);
+		}
+
 		public ProjectileSpawn {
 			Objects.requireNonNull(shellId, "shellId");
 			origin = copyVec3(origin, "origin");
 			velocity = copyVec3(velocity, "velocity");
+			Objects.requireNonNull(projectileModelId, "projectileModelId");
 		}
 
 		@Override
@@ -693,14 +953,21 @@ public final class Sector0Messages {
 				&& shellId.equals(other.shellId)
 				&& Arrays.equals(origin, other.origin)
 				&& Arrays.equals(velocity, other.velocity)
-				&& Float.compare(caliberMm, other.caliberMm) == 0;
+				&& Float.compare(caliberMm, other.caliberMm) == 0
+				&& Float.compare(dragCoeff, other.dragCoeff) == 0
+				&& Float.compare(motorBurnS, other.motorBurnS) == 0
+				&& Float.compare(motorAccelMps2, other.motorAccelMps2) == 0
+				&& guidanceMode == other.guidanceMode
+				&& projectileModelId.equals(other.projectileModelId)
+				&& Float.compare(renderScale, other.renderScale) == 0;
 		}
 
 		@Override
 		public int hashCode() {
 			return Objects.hash(
 				projectileId, ownerVehicleId, shellId,
-				Arrays.hashCode(origin), Arrays.hashCode(velocity), caliberMm
+				Arrays.hashCode(origin), Arrays.hashCode(velocity), caliberMm,
+				dragCoeff, motorBurnS, motorAccelMps2, guidanceMode, projectileModelId, renderScale
 			);
 		}
 
@@ -1175,6 +1442,295 @@ public final class Sector0Messages {
 		public String toString() {
 			return "VehicleCue[vehicleId=" + vehicleId + ", kind=" + kind
 				+ ", crewVoice=" + crewVoice + ", intensity=" + intensity + "]";
+		}
+	}
+
+	public record MrsiRoundPlan(
+		int chargeIdx,
+		float pitchRad,
+		float fireDelayS,
+		float flightTimeS
+	) {
+	}
+
+	public record IndirectSolution(
+		int vehicleId,
+		boolean feasible,
+		int rejectReason,
+		int resolvedCharge,
+		float targetYawRad,
+		float targetPitchRad,
+		float flightTimeS,
+		float apexY,
+		float dispLongM,
+		float dispLatM,
+		float aimBloom,
+		Optional<double[]> obstacleHit,
+		List<MrsiRoundPlan> mrsiSchedule,
+		float salvoFirstImpactS,
+		float salvoLastImpactS
+	) implements ServerMessage {
+		public IndirectSolution {
+			Objects.requireNonNull(obstacleHit, "obstacleHit");
+			obstacleHit = obstacleHit.map(pt -> copyVec3(pt, "obstacleHit"));
+			mrsiSchedule = List.copyOf(Objects.requireNonNull(mrsiSchedule, "mrsiSchedule"));
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof IndirectSolution other
+				&& vehicleId == other.vehicleId
+				&& feasible == other.feasible
+				&& rejectReason == other.rejectReason
+				&& resolvedCharge == other.resolvedCharge
+				&& Float.compare(targetYawRad, other.targetYawRad) == 0
+				&& Float.compare(targetPitchRad, other.targetPitchRad) == 0
+				&& Float.compare(flightTimeS, other.flightTimeS) == 0
+				&& Float.compare(apexY, other.apexY) == 0
+				&& Float.compare(dispLongM, other.dispLongM) == 0
+				&& Float.compare(dispLatM, other.dispLatM) == 0
+				&& Float.compare(aimBloom, other.aimBloom) == 0
+				&& optDoubleArrayEqual(obstacleHit, other.obstacleHit)
+				&& mrsiSchedule.equals(other.mrsiSchedule)
+				&& Float.compare(salvoFirstImpactS, other.salvoFirstImpactS) == 0
+				&& Float.compare(salvoLastImpactS, other.salvoLastImpactS) == 0;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				vehicleId, feasible, rejectReason, resolvedCharge,
+				targetYawRad, targetPitchRad, flightTimeS, apexY,
+				dispLongM, dispLatM, aimBloom, optDoubleArrayHash(obstacleHit),
+				mrsiSchedule, salvoFirstImpactS, salvoLastImpactS
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "IndirectSolution[vehicleId=" + vehicleId + ", feasible=" + feasible
+				+ ", rejectReason=" + rejectReason + ", flightTimeS=" + flightTimeS + "]";
+		}
+	}
+
+	public record MapBlip(
+		int id,
+		int team,
+		int unitKind,
+		double[] pos,
+		float yawRad,
+		float remainingS
+	) {
+		public MapBlip {
+			pos = copyVec3(pos, "pos");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof MapBlip other
+				&& id == other.id
+				&& team == other.team
+				&& unitKind == other.unitKind
+				&& Arrays.equals(pos, other.pos)
+				&& Float.compare(yawRad, other.yawRad) == 0
+				&& Float.compare(remainingS, other.remainingS) == 0;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(id, team, unitKind, Arrays.hashCode(pos), yawRad, remainingS);
+		}
+
+		@Override
+		public String toString() {
+			return "MapBlip[id=" + id + ", team=" + team + ", pos=" + Arrays.toString(pos) + "]";
+		}
+	}
+
+	public record LaserSpotBlip(
+		int spotterId,
+		double[] pos,
+		float remainingS
+	) {
+		public LaserSpotBlip {
+			pos = copyVec3(pos, "pos");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof LaserSpotBlip other
+				&& spotterId == other.spotterId
+				&& Arrays.equals(pos, other.pos)
+				&& Float.compare(remainingS, other.remainingS) == 0;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(spotterId, Arrays.hashCode(pos), remainingS);
+		}
+
+		@Override
+		public String toString() {
+			return "LaserSpotBlip[spotterId=" + spotterId + ", pos=" + Arrays.toString(pos) + "]";
+		}
+	}
+
+	public record TacticalMapSnapshot(
+		int serverTick,
+		List<MapBlip> blips,
+		List<LaserSpotBlip> laserSpots
+	) implements ServerMessage {
+		public TacticalMapSnapshot {
+			blips = List.copyOf(Objects.requireNonNull(blips, "blips"));
+			laserSpots = List.copyOf(Objects.requireNonNull(laserSpots, "laserSpots"));
+		}
+	}
+
+	public record ProjectileUpdateEntry(
+		int projectileId,
+		double[] pos,
+		float[] vel,
+		int flightPhase
+	) {
+		public ProjectileUpdateEntry {
+			pos = copyVec3(pos, "pos");
+			vel = copyVec3(vel, "vel");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof ProjectileUpdateEntry other
+				&& projectileId == other.projectileId
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(vel, other.vel)
+				&& flightPhase == other.flightPhase;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(projectileId, Arrays.hashCode(pos), Arrays.hashCode(vel), flightPhase);
+		}
+
+		@Override
+		public String toString() {
+			return "ProjectileUpdateEntry[projectileId=" + projectileId
+				+ ", pos=" + Arrays.toString(pos) + ", flightPhase=" + flightPhase + "]";
+		}
+	}
+
+	public record ProjectileUpdateBatch(List<ProjectileUpdateEntry> updates) implements ServerMessage {
+		public ProjectileUpdateBatch {
+			updates = List.copyOf(Objects.requireNonNull(updates, "updates"));
+		}
+	}
+
+	public record BackblastEvent(
+		int vehicleId,
+		double[] origin,
+		float[] dir,
+		float lengthM,
+		float halfAngleDeg,
+		float intensity
+	) implements ServerMessage {
+		public BackblastEvent {
+			origin = copyVec3(origin, "origin");
+			dir = copyVec3(dir, "dir");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof BackblastEvent other
+				&& vehicleId == other.vehicleId
+				&& Arrays.equals(origin, other.origin)
+				&& Arrays.equals(dir, other.dir)
+				&& Float.compare(lengthM, other.lengthM) == 0
+				&& Float.compare(halfAngleDeg, other.halfAngleDeg) == 0
+				&& Float.compare(intensity, other.intensity) == 0;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				vehicleId, Arrays.hashCode(origin), Arrays.hashCode(dir),
+				lengthM, halfAngleDeg, intensity
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "BackblastEvent[vehicleId=" + vehicleId + ", lengthM=" + lengthM + "]";
+		}
+	}
+
+	public record SpotFeedback(
+		boolean hit,
+		float cooldownS,
+		Optional<Integer> targetId,
+		Optional<double[]> targetPos
+	) implements ServerMessage {
+		public SpotFeedback {
+			targetId = Objects.requireNonNull(targetId, "targetId");
+			Objects.requireNonNull(targetPos, "targetPos");
+			targetPos = targetPos.map(pt -> copyVec3(pt, "targetPos"));
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof SpotFeedback other
+				&& hit == other.hit
+				&& Float.compare(cooldownS, other.cooldownS) == 0
+				&& targetId.equals(other.targetId)
+				&& optDoubleArrayEqual(targetPos, other.targetPos);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(hit, cooldownS, targetId, optDoubleArrayHash(targetPos));
+		}
+
+		@Override
+		public String toString() {
+			return "SpotFeedback[hit=" + hit + ", cooldownS=" + cooldownS + ", targetId=" + targetId + "]";
+		}
+	}
+
+	public record MapTileChunk(
+		int tileX,
+		int tileZ,
+		int revision,
+		int stepBlocks,
+		int sideCells,
+		byte[] zlibPayload
+	) implements ServerMessage {
+		public MapTileChunk {
+			zlibPayload = Objects.requireNonNull(zlibPayload, "zlibPayload").clone();
+		}
+
+		@Override
+		public byte[] zlibPayload() {
+			return zlibPayload.clone();
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof MapTileChunk other
+				&& tileX == other.tileX
+				&& tileZ == other.tileZ
+				&& revision == other.revision
+				&& stepBlocks == other.stepBlocks
+				&& sideCells == other.sideCells
+				&& Arrays.equals(zlibPayload, other.zlibPayload);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(tileX, tileZ, revision, stepBlocks, sideCells, Arrays.hashCode(zlibPayload));
+		}
+
+		@Override
+		public String toString() {
+			return "MapTileChunk[tileX=" + tileX + ", tileZ=" + tileZ
+				+ ", revision=" + revision + ", payloadBytes=" + zlibPayload.length + "]";
 		}
 	}
 }

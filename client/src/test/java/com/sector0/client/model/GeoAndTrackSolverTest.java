@@ -11,8 +11,14 @@ import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.render.Sector0WorldRenderer;
+import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
+import com.sector0.client.state.VehicleClientEntity;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -349,6 +355,230 @@ class GeoAndTrackSolverTest {
 			brokenMaxY = Math.max(brokenMaxY, link.y());
 		}
 		assertTrue(brokenMaxY < 6.0f, "broken track links must stay dropped on ground (no upper return), maxY=" + brokenMaxY);
+	}
+
+	@Test
+	void solvesArtilleryDeployAnimationsHimarsNoDoubleRotateCraneAndWheeledSteeringSpin() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+
+		// 1. Msta-S: rear spade rotates downward and rearward when deployed.
+		VehicleAssets msta = registry.get("msta_s_2s19m2");
+		GeoBone spade = msta.geo().findBone("spade_rear").orElseThrow();
+		Map<String, Matrix4f> mstaRest = VehicleRigSolver.solveHullLocalBones(
+			msta.geo(), msta.spec(), RigPose.rest(), 0.0f, 0.0f, 0.0f
+		);
+		Map<String, Matrix4f> mstaDeployed = VehicleRigSolver.solveHullLocalBones(
+			msta.geo(), msta.spec(), RigPose.rest(), 1.0f, 0.0f, 0.0f
+		);
+		Vector3f spadeTopGeo = new Vector3f(0.0f, 21.8f, 59.5f);
+		Vector3f spadeTopRest = mstaRest.get("spade_rear").transformPosition(new Vector3f(spadeTopGeo));
+		Vector3f spadeTopDep = mstaDeployed.get("spade_rear").transformPosition(new Vector3f(spadeTopGeo));
+		float spadePivotY = spade.pivot()[1] / 16.0f;
+		assertTrue(spadeTopRest.y > spadePivotY + 0.5f, "stowed spade top should sit above pivot");
+		assertTrue(spadeTopDep.y < spadePivotY - 0.25f, "deployed spade must rotate downward, got " + spadeTopDep);
+		assertTrue(spadeTopDep.z > spadeTopRest.z + 0.2f, "deployed spade must swing rearward, got " + spadeTopDep);
+		for (BakedQuad q : spade.quads()) {
+			assertOutwardCcwWinding(q, mstaDeployed.get("spade_rear"));
+		}
+
+		// 2. BM-21 Grad: outriggers lower -8.5u, cab shields fold down, front wheels steer + spin + suspend.
+		VehicleAssets grad = registry.get("bm21_grad");
+		Map<String, Matrix4f> gradRest = VehicleRigSolver.solveHullLocalBones(
+			grad.geo(), grad.spec(), RigPose.rest(), 0.0f, 0.0f, 0.0f
+		);
+		Map<String, Matrix4f> gradEarly = VehicleRigSolver.solveHullLocalBones(
+			grad.geo(), grad.spec(), RigPose.rest(), 0.10f, 0.0f, 0.0f
+		);
+		Map<String, Matrix4f> gradMid = VehicleRigSolver.solveHullLocalBones(
+			grad.geo(), grad.spec(), RigPose.rest(), 0.425f, 0.0f, 0.0f
+		);
+		Map<String, Matrix4f> gradDeployed = VehicleRigSolver.solveHullLocalBones(
+			grad.geo(), grad.spec(), RigPose.rest(), 1.0f, 0.0f, 0.0f
+		);
+
+		for (String outriggerName : List.of("outrigger_left", "outrigger_right")) {
+			GeoBone ob = grad.geo().findBone(outriggerName).orElseThrow();
+			Vector3f pRest = gradRest.get(outriggerName).transformPosition(new Vector3f(ob.pivot()));
+			Vector3f pMid = gradMid.get(outriggerName).transformPosition(new Vector3f(ob.pivot()));
+			Vector3f pDep = gradDeployed.get(outriggerName).transformPosition(new Vector3f(ob.pivot()));
+			assertEquals(-4.25f / 16.0f, pMid.y - pRest.y, 1e-4f, outriggerName + " midpoint offset");
+			assertEquals(-8.5f / 16.0f, pDep.y - pRest.y, 1e-4f, outriggerName + " deployed offset");
+		}
+
+		for (String shieldName : List.of("cab_shield_left", "cab_shield_right")) {
+			GeoBone sb = grad.geo().findBone(shieldName).orElseThrow();
+			Vector3f edgeGeo = new Vector3f(sb.pivot()[0], 43.85f, -22.6f);
+			Vector3f eRest = gradRest.get(shieldName).transformPosition(new Vector3f(edgeGeo));
+			Vector3f eEarly = gradEarly.get(shieldName).transformPosition(new Vector3f(edgeGeo));
+			Vector3f eDep = gradDeployed.get(shieldName).transformPosition(new Vector3f(edgeGeo));
+			assertEquals(eRest.y, eEarly.y, 1e-5f, shieldName + " must stay stowed before phaseStart 0.15");
+			assertTrue(eDep.y < sb.pivot()[1] / 16.0f - 0.15f, shieldName + " must fold downward, got " + eDep);
+		}
+
+		// Grad wheeled 6x6 steering, spin, and axle suspension.
+		RigPose gradDrivePose = new RigPose(
+			0.0f, 0.0f, 0.0f, 0.0f,
+			new float[] {2.0f, -1.0f, 1.5f},
+			new float[] {-0.5f, 2.5f, 0.0f},
+			8.8f, 4.4f, false
+		);
+		Map<String, Matrix4f> gradSteerRight = VehicleRigSolver.solveHullLocalBones(
+			grad.geo(), grad.spec(), gradDrivePose, 0.0f, 0.5f, 0.0f
+		);
+		Map<String, Matrix4f> gradSteerLeft = VehicleRigSolver.solveHullLocalBones(
+			grad.geo(), grad.spec(), RigPose.rest(), 0.0f, -0.5f, 0.0f
+		);
+		Map<String, Matrix4f> gradSpinOnly = VehicleRigSolver.solveHullLocalBones(
+			grad.geo(), grad.spec(), gradDrivePose, 0.0f, 0.0f, 0.0f
+		);
+
+		// Suspension offsets per axle.
+		GeoBone wFl = grad.geo().findBone("wheel_fl").orElseThrow();
+		GeoBone wMl = grad.geo().findBone("wheel_ml").orElseThrow();
+		GeoBone wRl = grad.geo().findBone("wheel_rl").orElseThrow();
+		GeoBone wFr = grad.geo().findBone("wheel_fr").orElseThrow();
+		GeoBone wMr = grad.geo().findBone("wheel_mr").orElseThrow();
+		assertEquals(2.0f / 16.0f,
+			gradSteerRight.get("wheel_fl").transformPosition(new Vector3f(wFl.pivot())).y
+				- gradRest.get("wheel_fl").transformPosition(new Vector3f(wFl.pivot())).y, 1e-5f);
+		assertEquals(-1.0f / 16.0f,
+			gradSteerRight.get("wheel_ml").transformPosition(new Vector3f(wMl.pivot())).y
+				- gradRest.get("wheel_ml").transformPosition(new Vector3f(wMl.pivot())).y, 1e-5f);
+		assertEquals(1.5f / 16.0f,
+			gradSteerRight.get("wheel_rl").transformPosition(new Vector3f(wRl.pivot())).y
+				- gradRest.get("wheel_rl").transformPosition(new Vector3f(wRl.pivot())).y, 1e-5f);
+		assertEquals(-0.5f / 16.0f,
+			gradSteerRight.get("wheel_fr").transformPosition(new Vector3f(wFr.pivot())).y
+				- gradRest.get("wheel_fr").transformPosition(new Vector3f(wFr.pivot())).y, 1e-5f);
+		assertEquals(2.5f / 16.0f,
+			gradSteerRight.get("wheel_mr").transformPosition(new Vector3f(wMr.pivot())).y
+				- gradRest.get("wheel_mr").transformPosition(new Vector3f(wMr.pivot())).y, 1e-5f);
+
+		// Steering sign: +steerAngleRad turns front (-Z) edge of front wheels toward +X_hull (right);
+		// -steerAngleRad turns toward -X_hull (left); rear wheels never yaw.
+		Map<String, Matrix4f> gradSteerRightNoSpin = VehicleRigSolver.solveHullLocalBones(
+			grad.geo(), grad.spec(), RigPose.rest(), 0.0f, 0.5f, 0.0f
+		);
+		for (GeoBone frontWheel : List.of(wFl, wFr)) {
+			Vector3f fwdGeo = new Vector3f(frontWheel.pivot()[0], frontWheel.pivot()[1], frontWheel.pivot()[2] - 8.8f);
+			Vector3f pRest = gradRest.get(frontWheel.name()).transformPosition(new Vector3f(fwdGeo));
+			Vector3f pRight = gradSteerRightNoSpin.get(frontWheel.name()).transformPosition(new Vector3f(fwdGeo));
+			Vector3f pLeft = gradSteerLeft.get(frontWheel.name()).transformPosition(new Vector3f(fwdGeo));
+			assertTrue(pRight.x > pRest.x + 0.2f, frontWheel.name() + " +steer must turn front toward +X_hull (right)");
+			assertTrue(pLeft.x < pRest.x - 0.2f, frontWheel.name() + " -steer must turn front toward -X_hull (left)");
+		}
+		Vector3f rearFwdGeo = new Vector3f(wRl.pivot()[0], wRl.pivot()[1], wRl.pivot()[2] - 8.8f);
+		assertEquals(
+			gradRest.get("wheel_rl").transformPosition(new Vector3f(rearFwdGeo)).x,
+			gradSteerRightNoSpin.get("wheel_rl").transformPosition(new Vector3f(rearFwdGeo)).x,
+			1e-5f,
+			"non-steerable rear wheel must not yaw"
+		);
+
+		// Spin: leftTrackDist = 8.8u (radius = 8.8u => 1.0 rad) rolls wheel top forward (-Z_hull).
+		Vector3f flTopGeo = new Vector3f(wFl.pivot()[0], wFl.pivot()[1] + 8.8f, wFl.pivot()[2]);
+		Vector3f flTopRest = gradRest.get("wheel_fl").transformPosition(new Vector3f(flTopGeo));
+		Vector3f flTopSpun = gradSpinOnly.get("wheel_fl").transformPosition(new Vector3f(flTopGeo));
+		assertEquals(-(8.8f / 16.0f) * (float) Math.sin(1.0), flTopSpun.z - flTopRest.z, 1e-4f);
+
+		// Combined steer + spin keeps wheel axle strictly horizontal (no camber wobble).
+		Vector3f axleDir = gradSteerRight.get("wheel_fl").transformDirection(new Vector3f(1.0f, 0.0f, 0.0f)).normalize();
+		assertEquals(0.0f, axleDir.y, 1e-5f, "steered + spun front wheel axle must stay horizontal");
+
+		// 3. M142 HIMARS: outriggers lower -9.0u, launcher_boom does NOT double-rotate, reload crane animates.
+		VehicleAssets himars = registry.get("m142_himars");
+		RigPose himarsElevated = new RigPose(
+			0.0f, 0.35f, 0.0f, 0.0f, new float[3], new float[3], 0.0f, 0.0f, false
+		);
+		Map<String, Matrix4f> himarsRest = VehicleRigSolver.solveHullLocalBones(
+			himars.geo(), himars.spec(), himarsElevated, 0.0f, 0.0f, 0.0f
+		);
+		Map<String, Matrix4f> himarsDeployed = VehicleRigSolver.solveHullLocalBones(
+			himars.geo(), himars.spec(), himarsElevated, 1.0f, 0.0f, 0.0f
+		);
+		for (String outriggerName : List.of("outrigger_left", "outrigger_right")) {
+			GeoBone ob = himars.geo().findBone(outriggerName).orElseThrow();
+			Vector3f pRest = himarsRest.get(outriggerName).transformPosition(new Vector3f(ob.pivot()));
+			Vector3f pDep = himarsDeployed.get(outriggerName).transformPosition(new Vector3f(ob.pivot()));
+			assertEquals(-9.0f / 16.0f, pDep.y - pRest.y, 1e-4f, "HIMARS " + outriggerName + " deployed offset");
+		}
+		// HIMARS launcher_boom ruling: pitchBone must NOT double-rotate when deployProgress == 1.0!
+		assertTrue(
+			himarsRest.get("launcher_boom").equals(himarsDeployed.get("launcher_boom"), 1e-5f),
+			"HIMARS launcher_boom must not double-rotate from deploy anim when deployProgress == 1.0"
+		);
+		assertTrue(
+			himarsRest.get("rocket_pod_6").equals(himarsDeployed.get("rocket_pod_6"), 1e-5f),
+			"HIMARS rocket_pod_6 must follow turretPitchRad as single source of truth"
+		);
+
+		// HIMARS reload crane boom swing + pod lift at podReloadProgress = 0.5, returning to rest at 1.0.
+		Map<String, Matrix4f> himarsCraneRest = VehicleRigSolver.solveHullLocalBones(
+			himars.geo(), himars.spec(), RigPose.rest(), 1.0f, 0.0f, 0.0f
+		);
+		Map<String, Matrix4f> himarsCraneMid = VehicleRigSolver.solveHullLocalBones(
+			himars.geo(), himars.spec(), RigPose.rest(), 1.0f, 0.0f, 0.5f
+		);
+		Map<String, Matrix4f> himarsCraneDone = VehicleRigSolver.solveHullLocalBones(
+			himars.geo(), himars.spec(), RigPose.rest(), 1.0f, 0.0f, 1.0f
+		);
+		GeoBone craneBone = himars.geo().findBone("reload_crane").orElseThrow();
+		GeoBone podBone = himars.geo().findBone("rocket_pod_6").orElseThrow();
+		Vector3f craneEndGeo = new Vector3f(0.0f, craneBone.pivot()[1], 2.2f);
+		Vector3f craneEndRest = himarsCraneRest.get("reload_crane").transformPosition(new Vector3f(craneEndGeo));
+		Vector3f craneEndMid = himarsCraneMid.get("reload_crane").transformPosition(new Vector3f(craneEndGeo));
+		assertTrue(craneEndMid.distance(craneEndRest) > 0.15f, "reload_crane should swing during POD_SWAP mid-reload");
+		Vector3f podRest = himarsCraneRest.get("rocket_pod_6").transformPosition(new Vector3f(podBone.pivot()));
+		Vector3f podMid = himarsCraneMid.get("rocket_pod_6").transformPosition(new Vector3f(podBone.pivot()));
+		assertTrue(podMid.y > podRest.y + 0.15f, "rocket_pod_6 should lift vertically during POD_SWAP mid-reload");
+		assertTrue(
+			himarsCraneRest.get("reload_crane").equals(himarsCraneDone.get("reload_crane"), 1e-5f),
+			"reload_crane must return to rest at podReloadProgress == 1.0"
+		);
+		assertTrue(
+			himarsCraneRest.get("rocket_pod_6").equals(himarsCraneDone.get("rocket_pod_6"), 1e-5f),
+			"rocket_pod_6 must return to rest at podReloadProgress == 1.0"
+		);
+
+		// Non-finite inputs must stay finite.
+		Map<String, Matrix4f> sanitized = VehicleRigSolver.solveHullLocalBones(
+			himars.geo(), himars.spec(), RigPose.rest(), Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY
+		);
+		for (Matrix4f m : sanitized.values()) {
+			assertTrue(m.isFinite(), "rig bone matrix must remain finite on non-finite inputs");
+		}
+
+		// 4. End-to-end Sector0WorldRenderer.interpolatePoseNs wiring for deploy, steer, and crane reload.
+		long t0Ms = 10_000L;
+		long t0Ns = t0Ms * 1_000_000L;
+		VehicleClientEntity himarsEntity = new VehicleClientEntity(
+			new VehicleSpawn(30, "m142_himars", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+			t0Ms, t0Ns
+		);
+		VehicleState himarsLiveState = new VehicleState(
+			30, 10, new double[] {0.0, 64.0, 0.0}, new float[3],
+			0f, 0f, 0f, 0f, 0f, 0f, 0f,
+			(byte) 0, 800f, new float[3], new float[3], 0f, 0f, 0f, 0f,
+			new float[0], Optional.empty(), 1.0f, Optional.empty(),
+			0, 0, 6, 0, 0, 0, 0x07, List.of(), 0,
+			new int[] {6}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(), 0L,
+			0, 1.0f, 0.4f, 0.5f, 0, 0
+		);
+		himarsEntity.applyState(himarsLiveState, t0Ms + 50L, t0Ns + 50_000_000L);
+		InterpolatedVehiclePose livePose = Sector0WorldRenderer.interpolatePoseNs(
+			himarsEntity, himars, t0Ns + 500_000_000L
+		);
+		GeoBone hOutL = himars.geo().findBone("outrigger_left").orElseThrow();
+		GeoBone hWheelFl = himars.geo().findBone("wheel_fl").orElseThrow();
+		float outRestY = himarsRest.get("outrigger_left").transformPosition(new Vector3f(hOutL.pivot())).y;
+		float outLiveY = livePose.hullBones().get("outrigger_left").transformPosition(new Vector3f(hOutL.pivot())).y;
+		assertEquals(-9.0f / 16.0f, outLiveY - outRestY, 1e-4f, "renderer must pass deployProgress into rig solver");
+		Vector3f flFwd = new Vector3f(hWheelFl.pivot()[0], hWheelFl.pivot()[1], hWheelFl.pivot()[2] - 9.2f);
+		float flRestX = himarsRest.get("wheel_fl").transformPosition(new Vector3f(flFwd)).x;
+		float flLiveX = livePose.hullBones().get("wheel_fl").transformPosition(new Vector3f(flFwd)).x;
+		assertTrue(flLiveX > flRestX + 0.15f, "renderer must pass steerAngleRad into rig solver");
+		float podLiveY = livePose.hullBones().get("rocket_pod_6").transformPosition(new Vector3f(podBone.pivot())).y;
+		assertTrue(podLiveY > podRest.y + 0.15f, "renderer must pass podReloadProgress into rig solver");
 	}
 
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {

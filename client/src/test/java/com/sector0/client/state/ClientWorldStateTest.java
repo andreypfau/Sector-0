@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
@@ -12,17 +14,26 @@ import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
+import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MapBlip;
+import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateEntry;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
+import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
+import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.ClientWorldState.RagdollNpcClientState;
@@ -439,5 +450,152 @@ class ClientWorldStateTest {
 		world.clear();
 		assertTrue(world.ragdollNpcs().isEmpty());
 		assertTrue(world.ragdollNpcMap().isEmpty());
+	}
+
+	@Test
+	void storesProtocolV2VehicleProjectileIndirectMapAndSpotState() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(
+			21, "m142_himars", new double[] {0.0, 64.0, 0.0},
+			0f, 0f, 0f, 0f, 0f, 0f, 0f, 2
+		), 1000L);
+		VehicleClientEntity veh = world.vehicle(21).orElseThrow();
+		assertEquals(2, veh.teamId());
+
+		world.apply(new VehicleState(
+			21, 50, new double[] {0.0, 64.0, 0.0}, new float[3],
+			0f, 0f, 0f, 0f, 0f, 0f, 0f, (byte) 0, 900f,
+			new float[3], new float[3], 0f, 0f, 0f, 0f, new float[1],
+			Optional.empty(), 1.0f, Optional.empty(), 0, 0, 6, 0, 0, 0, 0b0111, List.of(),
+			0, new int[] {6}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(), 0L,
+			Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_SALVO_ACTIVE,
+			1.0f, -0.25f, 0.5f, 2, 4
+		), 1050L);
+		assertEquals(Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_SALVO_ACTIVE, veh.extFlags());
+		assertEquals(1.0f, veh.deployProgress(), 1e-6f);
+		assertEquals(-0.25f, veh.steerAngleRad(), 1e-6f);
+		assertEquals(0.5f, veh.podReloadProgress(), 1e-6f);
+		assertEquals(2, veh.activeChargeIndex());
+		assertEquals(4, veh.remainingSalvoRounds());
+
+		world.apply(new ProjectileSpawn(
+			300, 21, "m31_227_gmlrs", new double[] {0.0, 66.0, 0.0}, new float[] {0f, 20f, -20f},
+			227.0f, 0.00032f, 2.8f, 72.0f, 1, "rocket_227_gmlrs", 1.0f
+		), 1100L);
+		ActiveProjectile rocket = world.projectiles().getFirst();
+		assertEquals(0.00032f, rocket.dragCoeff(), 1e-6f);
+		assertEquals(2.8f, rocket.motorBurnS(), 1e-6f);
+		assertEquals(72.0f, rocket.motorAccelMps2(), 1e-6f);
+		assertEquals(1, rocket.guidanceMode());
+		assertEquals("rocket_227_gmlrs", rocket.projectileModelId());
+		assertEquals(1.0f, rocket.renderScale(), 1e-6f);
+		assertTrue(rocket.isMotorBurning());
+
+		world.apply(new ProjectileUpdateBatch(List.of(
+			new ProjectileUpdateEntry(300, new double[] {10.0, 120.0, -300.0}, new float[] {0f, -45f, -80f}, 2)
+		)), 1200L);
+		assertEquals(120.0, rocket.y(), 1e-6);
+		assertEquals(2, rocket.flightPhase());
+
+		IndirectSolution sol = new IndirectSolution(
+			21, true, 0, 2, 0.5f, 0.9f, 18.5f, 240.0f, 4.5f, 3.2f, 1.0f,
+			Optional.empty(), List.of(new MrsiRoundPlan(2, 0.9f, 0.0f, 18.5f)), 18.5f, 27.5f
+		);
+		TacticalMapSnapshot snap = new TacticalMapSnapshot(
+			100,
+			List.of(new MapBlip(21, 2, 2, new double[] {0, 64, 0}, 0f, 0f)),
+			List.of(new LaserSpotBlip(101, new double[] {100, 64, -200}, 6.0f))
+		);
+		SpotFeedback fb = new SpotFeedback(true, 5.0f, Optional.of(9), Optional.of(new double[] {100, 64, -200}));
+		world.apply(sol, 1210L);
+		world.apply(snap, 1220L);
+		world.apply(fb, 1230L);
+		world.apply(new BackblastEvent(21, new double[] {0, 66, 3}, new float[] {0, 0, 1}, 18f, 28f, 1f), 1240L);
+		world.apply(new MapTileChunk(-1, 2, 3, 2, 64, new byte[] {1, 2, 3}), 1250L);
+
+		assertEquals(sol, world.latestIndirectSolution().orElseThrow());
+		assertEquals(snap, world.latestTacticalMapSnapshot().orElseThrow());
+		assertEquals(fb, world.latestSpotFeedback().orElseThrow());
+		assertEquals(1, world.drainPendingBackblastEvents().size());
+		assertEquals(1, world.drainPendingMapTileChunks().size());
+
+		world.clear();
+		assertTrue(world.latestIndirectSolution().isEmpty());
+		assertTrue(world.latestTacticalMapSnapshot().isEmpty());
+		assertTrue(world.latestSpotFeedback().isEmpty());
+		assertTrue(world.drainPendingBackblastEvents().isEmpty());
+		assertTrue(world.drainPendingMapTileChunks().isEmpty());
+	}
+
+	@Test
+	void longFlightArtillerySurvivesPast25sAndBurningRocketAcceleratesAlongVelocity() {
+		ClientWorldState world = new ClientWorldState();
+		// 1) Standard 12.7mm bullet: expires at 10s.
+		world.apply(new ProjectileSpawn(
+			1, 10, "127x99_m33", new double[] {0.0, 66.0, 0.0}, new float[] {0.0f, 0.0f, -800.0f}, 12.7f
+		), 1000L);
+		// 2) 155mm long-flight artillery shell: survives well past 25s (65s cap).
+		world.apply(new ProjectileSpawn(
+			2, 11, "l15a2_155_he", new double[] {0.0, 66.0, 0.0}, new float[] {0.0f, 130.0f, -130.0f},
+			155.0f, 0.00038f, 0.0f, 0.0f, 0, "artillery_155_he", 1.25f
+		), 1000L);
+		// 3) 227mm GMLRS burning rocket: accelerates along live velocity while motor burns and survives past 25s.
+		world.apply(new ProjectileSpawn(
+			3, 12, "m31_227_gmlrs", new double[] {0.0, 66.0, 0.0}, new float[] {0.0f, 20.0f, -20.0f},
+			227.0f, 0.00032f, 2.8f, 72.0f, 1, "rocket_227_gmlrs", 1.0f
+		), 1000L);
+
+		ActiveProjectile rocket = world.projectiles().stream()
+			.filter(p -> p.projectileId() == 3)
+			.findFirst()
+			.orElseThrow();
+		float initialSpeed = (float) Math.hypot(rocket.velocity()[1], rocket.velocity()[2]);
+		assertEquals(28.284f, initialSpeed, 0.05f);
+
+		// Step 1.0s (20 x 0.05s): motor is actively burning and accelerating strongly along velocity vector.
+		for (int i = 0; i < 20; i++) {
+			world.tick(0.05f);
+		}
+		assertTrue(rocket.isMotorBurning(), "rocket motor should still be burning at 1.0s (burn=2.8s)");
+		float[] v1 = rocket.velocity();
+		float speed1 = (float) Math.sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]);
+		assertTrue(speed1 > 85.0f, "burning rocket must accelerate along velocity vector, got speed=" + speed1);
+		assertTrue(-v1[2] > 62.0f, "burning rocket horizontal speed must grow from 20 m/s, got -vz=" + (-v1[2]));
+
+		// Step another 2.0s (total 3.0s > 2.8s burn): burnout completes, subsequent drag slows horizontal speed.
+		for (int i = 0; i < 40; i++) {
+			world.tick(0.05f);
+		}
+		assertFalse(rocket.isMotorBurning(), "rocket motor must stop burning after 2.8s");
+		float postBurnHorizSpeed = Math.abs(rocket.velocity()[2]);
+		world.tick(0.05f);
+		assertTrue(Math.abs(rocket.velocity()[2]) < postBurnHorizSpeed,
+			"post-burnout rocket must coast under drag without extra thrust");
+
+		// Advance to 11.0s: standard 12.7mm bullet despawns at 10s, artillery & rocket remain alive.
+		for (int i = 0; i < 160; i++) {
+			world.tick(0.05f);
+		}
+		assertFalse(world.projectiles().stream().anyMatch(p -> p.projectileId() == 1),
+			"12.7mm bullet must despawn after 10s");
+		assertTrue(world.projectiles().stream().anyMatch(p -> p.projectileId() == 2),
+			"155mm artillery shell must still be alive past 11s");
+		assertTrue(world.projectiles().stream().anyMatch(p -> p.projectileId() == 3),
+			"227mm rocket must still be alive past 11s");
+
+		// Advance to 30.0s: both 155mm shell and 227mm rocket still alive past 25s!
+		for (int i = 0; i < 380; i++) {
+			world.tick(0.05f);
+		}
+		assertTrue(world.projectiles().stream().anyMatch(p -> p.projectileId() == 2),
+			"155mm artillery shell must survive past 25s (at 30s)");
+		assertTrue(world.projectiles().stream().anyMatch(p -> p.projectileId() == 3),
+			"227mm rocket must survive past 25s (at 30s)");
+
+		// Advance past 65.5s: long-flight projectiles expire cleanly at 65s.
+		for (int i = 0; i < 720; i++) {
+			world.tick(0.05f);
+		}
+		assertTrue(world.projectiles().isEmpty(), "long-flight projectiles must expire cleanly after 65s");
 	}
 }

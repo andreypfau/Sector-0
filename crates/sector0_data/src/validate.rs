@@ -2,8 +2,12 @@ use std::collections::HashSet;
 
 use thiserror::Error;
 
+use crate::ammo::{GuidanceMode, ShellKind};
+use crate::armor::ModuleKind;
 use crate::geo::GeoModel;
-use crate::vehicle::{TrackSideDef, VehicleSpec};
+use crate::vehicle::{
+    ChassisKind, DeploySpec, IndirectFireSpec, TrackSideDef, VehicleSpec, WheeledChassisDef,
+};
 
 /// Structural, numerical, or cross-reference error found while validating a [`VehicleSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -184,6 +188,218 @@ fn validate_track_side(
     }
 }
 
+fn validate_wheeled_chassis(
+    wheeled: &WheeledChassisDef,
+    spec: &VehicleSpec,
+    geo: &GeoModel,
+    errs: &mut Vec<ValidationError>,
+) {
+    check_bone(geo, &wheeled.root_bone, "wheeled.root_bone", errs);
+    if !(wheeled.max_steer_deg.is_finite()
+        && wheeled.max_steer_deg > 0.0
+        && wheeled.max_steer_deg <= 60.0)
+    {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "wheeled.max_steer_deg".into(),
+            reason: format!(
+                "must be finite and in (0, 60], got {}",
+                wheeled.max_steer_deg
+            ),
+        });
+    }
+    check_pos(
+        wheeled.steer_rate_deg_per_sec,
+        "wheeled.steer_rate_deg_per_sec",
+        errs,
+    );
+    if wheeled.wheels.len() < 4 {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "wheeled.wheels".into(),
+            reason: format!(
+                "wheeled chassis requires at least 4 wheels, got {}",
+                wheeled.wheels.len()
+            ),
+        });
+    }
+    let min_intact = usize::from(wheeled.min_intact_wheels_to_drive);
+    if min_intact < 1 || min_intact > wheeled.wheels.len() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "wheeled.min_intact_wheels_to_drive".into(),
+            reason: format!("must be in 1..={}, got {min_intact}", wheeled.wheels.len()),
+        });
+    }
+    let _wheel_ids = check_unique_ids("wheel", wheeled.wheels.iter().map(|w| w.id.as_str()), errs);
+    for wheel in &wheeled.wheels {
+        let ctx = format!("wheel `{}`", wheel.id);
+        check_bone(geo, &wheel.bone, &format!("{ctx}.bone"), errs);
+        check_finite_slice(&wheel.center, &format!("{ctx}.center"), errs);
+        check_pos(wheel.radius_u, &format!("{ctx}.radius_u"), errs);
+        check_pos(wheel.width_u, &format!("{ctx}.width_u"), errs);
+        check_non_neg(
+            wheel.suspension_travel_up,
+            &format!("{ctx}.suspension_travel_up"),
+            errs,
+        );
+        check_non_neg(
+            wheel.suspension_travel_down,
+            &format!("{ctx}.suspension_travel_down"),
+            errs,
+        );
+        match spec.find_module(&wheel.module_id) {
+            None => errs.push(ValidationError::BrokenReference {
+                context: ctx,
+                target: wheel.module_id.clone(),
+                reason: "module_id does not match any module".into(),
+            }),
+            Some(m) if m.kind != ModuleKind::WheelTire => {
+                errs.push(ValidationError::BrokenReference {
+                    context: ctx,
+                    target: wheel.module_id.clone(),
+                    reason: "referenced module does not have `kind: wheel_tire`".into(),
+                })
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+fn validate_deploy(deploy: &DeploySpec, geo: &GeoModel, errs: &mut Vec<ValidationError>) {
+    check_non_neg(deploy.deploy_time_s, "deploy.deploy_time_s", errs);
+    check_non_neg(deploy.undeploy_time_s, "deploy.undeploy_time_s", errs);
+    if !(deploy.recoil_reduction_deployed.is_finite()
+        && (0.0..=1.0).contains(&deploy.recoil_reduction_deployed))
+    {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "deploy.recoil_reduction_deployed".into(),
+            reason: format!(
+                "must be finite and in 0.0..=1.0, got {}",
+                deploy.recoil_reduction_deployed
+            ),
+        });
+    }
+    if !(deploy.undeployed_dispersion_mult.is_finite() && deploy.undeployed_dispersion_mult >= 1.0)
+    {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "deploy.undeployed_dispersion_mult".into(),
+            reason: format!(
+                "must be finite and >= 1.0, got {}",
+                deploy.undeployed_dispersion_mult
+            ),
+        });
+    }
+    for (idx, anim) in deploy.animated_bones.iter().enumerate() {
+        let ctx = format!("deploy.animated_bones[{idx}]");
+        check_bone(geo, &anim.bone, &format!("{ctx}.bone"), errs);
+        check_finite_slice(
+            &anim.deployed_rotation_deg,
+            &format!("{ctx}.deployed_rotation_deg"),
+            errs,
+        );
+        check_finite_slice(
+            &anim.deployed_offset_u,
+            &format!("{ctx}.deployed_offset_u"),
+            errs,
+        );
+        if !(anim.phase_start.is_finite()
+            && anim.phase_end.is_finite()
+            && anim.phase_start >= 0.0
+            && anim.phase_start < anim.phase_end
+            && anim.phase_end <= 1.0)
+        {
+            errs.push(ValidationError::InvalidConstraint {
+                context: format!("{ctx}.phase"),
+                reason: "must satisfy 0.0 <= phase_start < phase_end <= 1.0".into(),
+            });
+        }
+    }
+}
+
+fn validate_indirect_fire(ind: &IndirectFireSpec, geo: &GeoModel, errs: &mut Vec<ValidationError>) {
+    check_non_neg(
+        ind.base_dispersion_mrad[0],
+        "indirect_fire.base_dispersion_mrad[0]",
+        errs,
+    );
+    check_non_neg(
+        ind.base_dispersion_mrad[1],
+        "indirect_fire.base_dispersion_mrad[1]",
+        errs,
+    );
+    check_non_neg(
+        ind.aim_settle_time_s,
+        "indirect_fire.aim_settle_time_s",
+        errs,
+    );
+    check_non_neg(
+        ind.mrsi_burst_reload_s,
+        "indirect_fire.mrsi_burst_reload_s",
+        errs,
+    );
+    check_non_neg(ind.salvo_interval_s, "indirect_fire.salvo_interval_s", errs);
+
+    if let Some(ref cab) = ind.cab_exclusion_zone {
+        if !(cab.yaw_half_deg.is_finite() && cab.yaw_half_deg > 0.0 && cab.yaw_half_deg <= 180.0) {
+            errs.push(ValidationError::InvalidConstraint {
+                context: "indirect_fire.cab_exclusion_zone.yaw_half_deg".into(),
+                reason: format!("must be finite and in (0, 180], got {}", cab.yaw_half_deg),
+            });
+        }
+        check_finite_slice(
+            &[cab.min_pitch_deg],
+            "indirect_fire.cab_exclusion_zone.min_pitch_deg",
+            errs,
+        );
+    }
+
+    if let Some(ref bb) = ind.backblast {
+        check_bone(
+            geo,
+            &bb.parent_bone,
+            "indirect_fire.backblast.parent_bone",
+            errs,
+        );
+        check_finite_slice(&bb.pos, "indirect_fire.backblast.pos", errs);
+        check_dir(bb.dir, "indirect_fire.backblast.dir", errs);
+        check_pos(bb.length_m, "indirect_fire.backblast.length_m", errs);
+        if !(bb.half_angle_deg.is_finite() && bb.half_angle_deg > 0.0 && bb.half_angle_deg <= 80.0)
+        {
+            errs.push(ValidationError::InvalidConstraint {
+                context: "indirect_fire.backblast.half_angle_deg".into(),
+                reason: format!("must be finite and in (0, 80], got {}", bb.half_angle_deg),
+            });
+        }
+        check_non_neg(
+            bb.max_infantry_dmg,
+            "indirect_fire.backblast.max_infantry_dmg",
+            errs,
+        );
+        check_non_neg(
+            bb.block_break_range_m,
+            "indirect_fire.backblast.block_break_range_m",
+            errs,
+        );
+    }
+
+    if let Some(ref pr) = ind.pod_reload {
+        check_pos(
+            pr.pod_reload_s,
+            "indirect_fire.pod_reload.pod_reload_s",
+            errs,
+        );
+        check_pos(
+            pr.supply_radius_m,
+            "indirect_fire.pod_reload.supply_radius_m",
+            errs,
+        );
+        if let Some(ref bone) = pr.crane_bone {
+            check_bone(geo, bone, "indirect_fire.pod_reload.crane_bone", errs);
+        }
+        if let Some(ref bone) = pr.pod_bone {
+            check_bone(geo, bone, "indirect_fire.pod_reload.pod_bone", errs);
+        }
+    }
+}
+
 /// Validates every bone reference, numeric invariant, and internal cross-reference of `spec`
 /// against `geo`. Collects all validation errors instead of failing on the first one.
 pub fn validate_vehicle_against_geo(
@@ -214,11 +430,18 @@ pub fn validate_vehicle_against_geo(
         "mobility.max_reverse_speed_mps",
         &mut errs,
     );
-    check_pos(
-        mob.neutral_steer_deg_per_sec,
-        "mobility.neutral_steer_deg_per_sec",
-        &mut errs,
-    );
+    match spec.chassis_kind {
+        ChassisKind::Tracked => check_pos(
+            mob.neutral_steer_deg_per_sec,
+            "mobility.neutral_steer_deg_per_sec",
+            &mut errs,
+        ),
+        ChassisKind::Wheeled => check_non_neg(
+            mob.neutral_steer_deg_per_sec,
+            "mobility.neutral_steer_deg_per_sec",
+            &mut errs,
+        ),
+    }
     check_pos(
         mob.suspension_stiffness,
         "mobility.suspension_stiffness",
@@ -279,6 +502,22 @@ pub fn validate_vehicle_against_geo(
             reason: "min_pitch_deg must be < max_pitch_deg".into(),
         });
     }
+    if let Some(min_yaw) = t.min_yaw_deg {
+        check_finite_slice(&[min_yaw], "turret.min_yaw_deg", &mut errs);
+    }
+    if let Some(max_yaw) = t.max_yaw_deg {
+        check_finite_slice(&[max_yaw], "turret.max_yaw_deg", &mut errs);
+    }
+    if let (Some(min_yaw), Some(max_yaw)) = (t.min_yaw_deg, t.max_yaw_deg)
+        && min_yaw.is_finite()
+        && max_yaw.is_finite()
+        && min_yaw >= max_yaw
+    {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "turret.yaw_limits".into(),
+            reason: "min_yaw_deg must be < max_yaw_deg".into(),
+        });
+    }
     let has_rcws = t.rcws_yaw_bone.is_some() || t.rcws_pitch_bone.is_some();
     if has_rcws {
         check_pos(
@@ -294,9 +533,54 @@ pub fn validate_vehicle_against_geo(
         }
     }
 
-    // Tracks
-    validate_track_side(&spec.tracks_left, "tracks_left", geo, &mut errs);
-    validate_track_side(&spec.tracks_right, "tracks_right", geo, &mut errs);
+    // Running gear (tracked vs wheeled)
+    match spec.chassis_kind {
+        ChassisKind::Tracked => {
+            match spec.tracks_left {
+                Some(ref side) => validate_track_side(side, "tracks_left", geo, &mut errs),
+                None => errs.push(ValidationError::InvalidConstraint {
+                    context: "tracks_left".into(),
+                    reason: "tracked chassis requires tracks_left".into(),
+                }),
+            }
+            match spec.tracks_right {
+                Some(ref side) => validate_track_side(side, "tracks_right", geo, &mut errs),
+                None => errs.push(ValidationError::InvalidConstraint {
+                    context: "tracks_right".into(),
+                    reason: "tracked chassis requires tracks_right".into(),
+                }),
+            }
+            if spec.wheeled.is_some() {
+                errs.push(ValidationError::InvalidConstraint {
+                    context: "wheeled".into(),
+                    reason: "tracked chassis must not define wheeled configuration".into(),
+                });
+            }
+        }
+        ChassisKind::Wheeled => {
+            match spec.wheeled {
+                Some(ref wheeled) => validate_wheeled_chassis(wheeled, spec, geo, &mut errs),
+                None => errs.push(ValidationError::InvalidConstraint {
+                    context: "wheeled".into(),
+                    reason: "wheeled chassis requires wheeled configuration".into(),
+                }),
+            }
+            if spec.tracks_left.is_some() || spec.tracks_right.is_some() {
+                errs.push(ValidationError::InvalidConstraint {
+                    context: "tracks".into(),
+                    reason: "wheeled chassis must not define tracks_left or tracks_right".into(),
+                });
+            }
+        }
+    }
+
+    // Deploy & indirect fire
+    if let Some(ref deploy) = spec.deploy {
+        validate_deploy(deploy, geo, &mut errs);
+    }
+    if let Some(ref ind) = spec.indirect_fire {
+        validate_indirect_fire(ind, geo, &mut errs);
+    }
 
     // Unique ID checks
     let _plate_ids = check_unique_ids(
@@ -512,6 +796,134 @@ pub fn validate_vehicle_against_geo(
                     .into(),
             });
         }
+        check_pos(
+            shell.max_flight_time_s,
+            &format!("{ctx}.max_flight_time_s"),
+            &mut errs,
+        );
+        check_pos(
+            shell.projectile_render_scale,
+            &format!("{ctx}.projectile_render_scale"),
+            &mut errs,
+        );
+        if shell.kind == ShellKind::SmokeShell {
+            check_pos(
+                shell.smoke_cloud_radius_m,
+                &format!("{ctx}.smoke_cloud_radius_m"),
+                &mut errs,
+            );
+            check_pos(
+                shell.smoke_cloud_duration_s,
+                &format!("{ctx}.smoke_cloud_duration_s"),
+                &mut errs,
+            );
+        } else {
+            check_non_neg(
+                shell.smoke_cloud_radius_m,
+                &format!("{ctx}.smoke_cloud_radius_m"),
+                &mut errs,
+            );
+            check_non_neg(
+                shell.smoke_cloud_duration_s,
+                &format!("{ctx}.smoke_cloud_duration_s"),
+                &mut errs,
+            );
+        }
+
+        let _charge_ids = check_unique_ids(
+            "propellant_charge",
+            shell.propellant_charges.iter().map(|c| c.id.as_str()),
+            &mut errs,
+        );
+        let mut prev_vel: Option<f32> = None;
+        for (idx, charge) in shell.propellant_charges.iter().enumerate() {
+            let cctx = format!("{ctx}.propellant_charges[{idx}]");
+            check_pos(
+                charge.muzzle_velocity_mps,
+                &format!("{cctx}.muzzle_velocity_mps"),
+                &mut errs,
+            );
+            check_pos(
+                charge.recoil_scale,
+                &format!("{cctx}.recoil_scale"),
+                &mut errs,
+            );
+            if let Some(prev) = prev_vel
+                && prev.is_finite()
+                && charge.muzzle_velocity_mps.is_finite()
+                && charge.muzzle_velocity_mps <= prev
+            {
+                errs.push(ValidationError::InvalidConstraint {
+                    context: format!("{cctx}.muzzle_velocity_mps"),
+                    reason: format!(
+                        "propellant charge velocities must strictly increase ({} <= {prev})",
+                        charge.muzzle_velocity_mps
+                    ),
+                });
+            }
+            prev_vel = Some(charge.muzzle_velocity_mps);
+        }
+
+        if let Some(ref motor) = shell.rocket_motor {
+            let mctx = format!("{ctx}.rocket_motor");
+            check_pos(
+                motor.exit_velocity_mps,
+                &format!("{mctx}.exit_velocity_mps"),
+                &mut errs,
+            );
+            check_pos(motor.burn_time_s, &format!("{mctx}.burn_time_s"), &mut errs);
+            check_pos(
+                motor.thrust_accel_mps2,
+                &format!("{mctx}.thrust_accel_mps2"),
+                &mut errs,
+            );
+            check_pos(motor.plume_scale, &format!("{mctx}.plume_scale"), &mut errs);
+        }
+
+        if let Some(ref g) = shell.guidance {
+            let gctx = format!("{ctx}.guidance");
+            check_pos(g.nav_constant, &format!("{gctx}.nav_constant"), &mut errs);
+            check_pos(
+                g.max_lat_accel_mps2,
+                &format!("{gctx}.max_lat_accel_mps2"),
+                &mut errs,
+            );
+            check_non_neg(
+                g.midcourse_lat_accel_mps2,
+                &format!("{gctx}.midcourse_lat_accel_mps2"),
+                &mut errs,
+            );
+            if !(g.terminal_dive_angle_deg.is_finite()
+                && g.terminal_dive_angle_deg > 0.0
+                && g.terminal_dive_angle_deg <= 90.0)
+            {
+                errs.push(ValidationError::InvalidConstraint {
+                    context: format!("{gctx}.terminal_dive_angle_deg"),
+                    reason: format!(
+                        "must be finite and in (0, 90], got {}",
+                        g.terminal_dive_angle_deg
+                    ),
+                });
+            }
+            check_non_neg(
+                g.terminal_gate_height_m,
+                &format!("{gctx}.terminal_gate_height_m"),
+                &mut errs,
+            );
+            if g.mode == GuidanceMode::LaserDesignatorPn {
+                check_pos(
+                    g.laser_capture_radius_m,
+                    &format!("{gctx}.laser_capture_radius_m"),
+                    &mut errs,
+                );
+            } else {
+                check_non_neg(
+                    g.laser_capture_radius_m,
+                    &format!("{gctx}.laser_capture_radius_m"),
+                    &mut errs,
+                );
+            }
+        }
     }
 
     // Weapons
@@ -528,6 +940,44 @@ pub fn validate_vehicle_against_geo(
         }
         if let Some(dir) = weapon.casing_eject_dir {
             check_dir(dir, &format!("{ctx}.casing_eject_dir"), &mut errs);
+        }
+        check_pos(
+            weapon.casing_render_scale,
+            &format!("{ctx}.casing_render_scale"),
+            &mut errs,
+        );
+        if let Some(impulse) = weapon.recoil_impulse_kn_s {
+            check_pos(impulse, &format!("{ctx}.recoil_impulse_kn_s"), &mut errs);
+        }
+        if let Some(ref grid) = weapon.rocket_pod_grid {
+            let gctx = format!("{ctx}.rocket_pod_grid");
+            if grid.rows == 0 || grid.cols == 0 {
+                errs.push(ValidationError::InvalidConstraint {
+                    context: gctx.clone(),
+                    reason: "rows and cols must both be > 0".into(),
+                });
+            }
+            check_finite_slice(&grid.origin_u, &format!("{gctx}.origin_u"), &mut errs);
+            check_finite_slice(&grid.col_step_u, &format!("{gctx}.col_step_u"), &mut errs);
+            check_finite_slice(&grid.row_step_u, &format!("{gctx}.row_step_u"), &mut errs);
+            let total_tubes = usize::from(grid.rows) * usize::from(grid.cols);
+            let mut seen_tubes = HashSet::new();
+            for &tube_idx in &grid.fire_order {
+                if usize::from(tube_idx) >= total_tubes {
+                    errs.push(ValidationError::InvalidConstraint {
+                        context: format!("{gctx}.fire_order"),
+                        reason: format!(
+                            "tube index {tube_idx} out of bounds for {}x{} grid ({total_tubes} tubes)",
+                            grid.rows, grid.cols
+                        ),
+                    });
+                } else if !seen_tubes.insert(tube_idx) {
+                    errs.push(ValidationError::InvalidConstraint {
+                        context: format!("{gctx}.fire_order"),
+                        reason: format!("duplicate tube index {tube_idx}"),
+                    });
+                }
+            }
         }
         check_non_neg(
             weapon.heat_per_shot,

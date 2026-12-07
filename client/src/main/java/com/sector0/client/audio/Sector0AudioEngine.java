@@ -3,10 +3,15 @@ package com.sector0.client.audio;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.ChassisKind;
 import com.sector0.client.model.VehicleSpec.EngineKind;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.ModuleKind;
 import com.sector0.client.model.VehicleSpec.NationId;
+import com.sector0.client.model.VehicleSpec.ShellDef;
+import com.sector0.client.model.VehicleSpec.ShellKind;
+import com.sector0.client.model.VehicleSpec.WeaponDef;
+import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
@@ -19,17 +24,22 @@ import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
+import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.vfx.ShellCasingPool;
+import com.sector0.client.vfx.ShellCasingPool.CasingBounce;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -97,16 +107,42 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent RELOAD_AUTOLOADER = soundEvent("abrams.reload_autoloader");
 	public static final SoundEvent DIESEL_IDLE = soundEvent("diesel.diesel_idle");
 	public static final SoundEvent DIESEL_HIGH = soundEvent("diesel.diesel_high");
+	public static final SoundEvent HOWITZER_155_EXT = soundEvent("artillery.howitzer_155_ext");
+	public static final SoundEvent HOWITZER_155_INT = soundEvent("artillery.howitzer_155_int");
+	public static final SoundEvent SHELL_WHISTLE = soundEvent("artillery.shell_whistle");
+	public static final SoundEvent IMPACT_HEAVY = soundEvent("artillery.impact_heavy");
+	public static final SoundEvent SMOKE_BURST = soundEvent("artillery.smoke_burst");
+	public static final SoundEvent CASING_152_CLANG = soundEvent("artillery.casing_152_clang");
+	public static final SoundEvent SPADE_HYDRAULICS = soundEvent("artillery.spade_hydraulics");
+	public static final SoundEvent GRAD_LAUNCH = soundEvent("mlrs.grad_launch");
+	public static final SoundEvent HIMARS_LAUNCH = soundEvent("mlrs.himars_launch");
+	public static final SoundEvent ROCKET_FLYBY = soundEvent("mlrs.rocket_flyby");
+	public static final SoundEvent IMPACT_GRAD = soundEvent("mlrs.impact_grad");
+	public static final SoundEvent CRANE_RELOAD = soundEvent("mlrs.crane_reload");
+	public static final SoundEvent TIRES_ROLL = soundEvent("wheeled.tires_roll");
+	public static final SoundEvent TIRE_BLOWOUT = soundEvent("wheeled.tire_blowout");
+	public static final SoundEvent SPOT_HIT = soundEvent("ui.spot_hit");
+	public static final SoundEvent SPOT_MISS = soundEvent("ui.spot_miss");
 
-	private static final Map<CrewVoiceKind, SoundEvent> CREW_USA_SOUNDS = buildCrewVoiceMap("usa");
-	private static final Map<CrewVoiceKind, SoundEvent> CREW_RU_SOUNDS = buildCrewVoiceMap("ru");
+	private static final int MAX_TRACKED_PROJECTILE_AUDIO = 512;
+	private static final double ROCKET_FLYBY_RANGE_M = 72.0;
+	private static final double SHELL_WHISTLE_RANGE_M = 90.0;
+	private static final float SHELL_WHISTLE_MIN_DESCENT_VY = -25.0f;
 
-	private static Map<CrewVoiceKind, SoundEvent> buildCrewVoiceMap(String nationFolder) {
+	private static final Map<CrewVoiceKind, SoundEvent> CREW_USA_SOUNDS = buildCrewVoiceMap("usa", 10);
+	private static final Map<CrewVoiceKind, SoundEvent> CREW_RU_SOUNDS = buildCrewVoiceMap("ru", Integer.MAX_VALUE);
+
+	private static Map<CrewVoiceKind, SoundEvent> buildCrewVoiceMap(String nationFolder, int maxWireTag) {
 		EnumMap<CrewVoiceKind, SoundEvent> map = new EnumMap<>(CrewVoiceKind.class);
 		for (CrewVoiceKind kind : CrewVoiceKind.values()) {
-			map.put(kind, soundEvent("crew." + nationFolder + "." + kind.name().toLowerCase(Locale.ROOT)));
+			if (kind.wireTag() <= maxWireTag) {
+				map.put(kind, soundEvent("crew." + nationFolder + "." + kind.name().toLowerCase(Locale.ROOT)));
+			}
 		}
 		return Map.copyOf(map);
+	}
+
+	private record TrackedProjectileAudio(float caliberMm, boolean isRocket, float blastRadiusM) {
 	}
 
 	public record VehicleLoopMix(
@@ -134,6 +170,7 @@ public final class Sector0AudioEngine {
 
 	private static final class VehicleLoops {
 		EngineKind engineKind;
+		ChassisKind chassisKind;
 		VehicleLoopSound engineIdle;
 		VehicleLoopSound engineHigh;
 		VehicleLoopSound tracksRoll;
@@ -155,6 +192,7 @@ public final class Sector0AudioEngine {
 			stopOne(wreckFire, soundManager);
 			stopOne(fieldRepair, soundManager);
 			engineKind = null;
+			chassisKind = null;
 			engineIdle = null;
 			engineHigh = null;
 			tracksRoll = null;
@@ -173,7 +211,11 @@ public final class Sector0AudioEngine {
 	private final Map<Integer, Long> lastSmokeSoundMsByVehicle = new HashMap<>();
 	private final Map<Integer, Float> lastReloadByVehicle = new HashMap<>();
 	private final Map<Integer, Optional<Float>> lastLrfByVehicle = new HashMap<>();
+	private final Map<Integer, Integer> lastExtFlagsByVehicle = new HashMap<>();
 	private final Map<Integer, Integer> lastNpcEventSeqById = new HashMap<>();
+	private final Map<Integer, TrackedProjectileAudio> trackedProjectiles = new LinkedHashMap<>();
+	private final Set<Integer> flybyPlayedProjectiles = new HashSet<>();
+	private final Set<Integer> whistlePlayedProjectiles = new HashSet<>();
 	private SeatBinding lastLocalSeat;
 	private long lastImpactSoundMs = Long.MIN_VALUE;
 	private long lastCrewVoiceMs = Long.MIN_VALUE;
@@ -327,6 +369,21 @@ public final class Sector0AudioEngine {
 	}
 
 	public static SoundEvent selectFireSound(float caliberMm, boolean isLocalSeatedVehicle) {
+		return selectFireSound(caliberMm, null, false, isLocalSeatedVehicle);
+	}
+
+	public static SoundEvent selectFireSound(
+		float caliberMm,
+		WeaponRole weaponRole,
+		boolean isRocket,
+		boolean isLocalSeatedVehicle
+	) {
+		if (weaponRole == WeaponRole.MLRS_LAUNCHER || isRocket) {
+			return (Float.isFinite(caliberMm) && caliberMm >= 200.0f) ? HIMARS_LAUNCH : GRAD_LAUNCH;
+		}
+		if (weaponRole == WeaponRole.ARTILLERY_HOWITZER || (Float.isFinite(caliberMm) && caliberMm >= 145.0f)) {
+			return isLocalSeatedVehicle ? HOWITZER_155_INT : HOWITZER_155_EXT;
+		}
 		if (!Float.isFinite(caliberMm) || caliberMm >= 40.0f) {
 			return isLocalSeatedVehicle ? CANNON_120MM_INT : CANNON_120MM_EXT;
 		}
@@ -341,12 +398,84 @@ public final class Sector0AudioEngine {
 	}
 
 	public static SoundEvent selectImpactSound(ImpactKind kind) {
+		return selectImpactSound(kind, 0.0f, false, 0.0f);
+	}
+
+	public static SoundEvent selectImpactSound(
+		ImpactKind kind,
+		float caliberMm,
+		boolean isRocket,
+		float blastRadiusM
+	) {
 		Objects.requireNonNull(kind, "kind");
+		if (kind == ImpactKind.TERRAIN_BLAST || kind == ImpactKind.PENETRATION) {
+			if (isRocket) {
+				return (Float.isFinite(caliberMm) && caliberMm >= 200.0f) ? IMPACT_HEAVY : IMPACT_GRAD;
+			}
+			boolean hasKnownRadius = Float.isFinite(blastRadiusM) && blastRadiusM > 0.0f;
+			boolean heavyBlast = (hasKnownRadius && blastRadiusM >= 8.0f)
+				|| (!hasKnownRadius && Float.isFinite(caliberMm) && caliberMm >= 145.0f);
+			if (heavyBlast) {
+				return IMPACT_HEAVY;
+			}
+		}
 		return switch (kind) {
 			case PENETRATION, BLOWOUT, TURRET_TOSS, TERRAIN_BLAST -> IMPACT_PEN;
 			case RICOCHET -> IMPACT_RICOCHET;
 			case NON_PENETRATION -> IMPACT_NONPEN;
 		};
+	}
+
+	public static SoundEvent selectSmokeSound(float radiusM, boolean blocksThermal) {
+		if (!blocksThermal) {
+			return null;
+		}
+		return (Float.isFinite(radiusM) && radiusM >= 10.0f) ? SMOKE_BURST : SMOKE_LAUNCH;
+	}
+
+	public static SoundEvent selectRollingLoopSound(ChassisKind chassisKind) {
+		return chassisKind == ChassisKind.WHEELED ? TIRES_ROLL : TRACKS_ROLL;
+	}
+
+	public static SoundEvent selectExtFlagTransitionSound(int prevExtFlags, int currExtFlags) {
+		int deployMask = Sector0Flags.EXT_FLAG_DEPLOYING | Sector0Flags.EXT_FLAG_UNDEPLOYING;
+		if ((prevExtFlags & deployMask) == 0 && (currExtFlags & deployMask) != 0) {
+			return SPADE_HYDRAULICS;
+		}
+		if ((prevExtFlags & Sector0Flags.EXT_FLAG_POD_RELOADING) == 0
+			&& (currExtFlags & Sector0Flags.EXT_FLAG_POD_RELOADING) != 0) {
+			return CRANE_RELOAD;
+		}
+		return null;
+	}
+
+	public static SoundEvent selectSpotFeedbackSound(boolean hit) {
+		return hit ? SPOT_HIT : SPOT_MISS;
+	}
+
+	public static SoundEvent selectIncomingProjectileSound(
+		boolean motorBurning,
+		float caliberMm,
+		float vyMps,
+		double distToListenerM
+	) {
+		if (!Double.isFinite(distToListenerM) || distToListenerM < 0.0) {
+			return null;
+		}
+		if (motorBurning && distToListenerM <= ROCKET_FLYBY_RANGE_M) {
+			return ROCKET_FLYBY;
+		}
+		if (!motorBurning
+			&& Float.isFinite(caliberMm) && caliberMm >= 145.0f
+			&& Float.isFinite(vyMps) && vyMps < SHELL_WHISTLE_MIN_DESCENT_VY
+			&& distToListenerM <= SHELL_WHISTLE_RANGE_M) {
+			return SHELL_WHISTLE;
+		}
+		return null;
+	}
+
+	public static SoundEvent selectCasingBounceSound(float caliberMm) {
+		return (Float.isFinite(caliberMm) && caliberMm >= 145.0f) ? CASING_152_CLANG : null;
 	}
 
 	public static SoundEvent selectEngineIdleSound(EngineKind engineKind) {
@@ -394,23 +523,20 @@ public final class Sector0AudioEngine {
 
 	public static SoundEvent selectCrewVoiceSound(NationId nation, CrewVoiceKind kind) {
 		Objects.requireNonNull(kind, "kind");
-		if (nation == null) {
-			return CREW_USA_SOUNDS.get(kind);
+		// shortcut: crew/usa/{deploying..tire_blown}_*.ogg are raw English and crew/de/*.ogg are raw German (violates AGENTS.md:16); regenerate in accented Russian and route USA/DE to crew.{usa,de}.*
+		SoundEvent usa = CREW_USA_SOUNDS.get(kind);
+		if (nation == NationId.RU || usa == null) {
+			return CREW_RU_SOUNDS.get(kind);
 		}
-		return switch (nation) {
-			case USA -> CREW_USA_SOUNDS.get(kind);
-			case RU -> CREW_RU_SOUNDS.get(kind);
-			// shortcut: crew/de/*.ogg on disk are raw German (violates AGENTS.md Russian-accented rule); regenerate in Russian with German accent and switch DE to crew.de.*
-			case DE -> CREW_USA_SOUNDS.get(kind);
-		};
+		return usa;
 	}
 
 	public static int crewVoicePriority(CrewVoiceKind kind) {
 		Objects.requireNonNull(kind, "kind");
 		return switch (kind) {
-			case FIRE_ALERT, TARGET_DESTROYED, BARREL_DAMAGED, TRACK_BROKEN -> 2;
-			case REPAIR_STARTED, REPAIR_DONE, PENETRATION, RICOCHET, NON_PEN -> 1;
-			case LOADED, RANGE_MEASURED -> 0;
+			case FIRE_ALERT, TARGET_DESTROYED, BARREL_DAMAGED, TRACK_BROKEN, CAB_HAZARD, TIRE_BLOWN -> 2;
+			case REPAIR_STARTED, REPAIR_DONE, PENETRATION, RICOCHET, NON_PEN, SALVO_AWAY, TARGET_BLOCKED, POD_RELOADING -> 1;
+			case LOADED, RANGE_MEASURED, DEPLOYING, DEPLOYED -> 0;
 		};
 	}
 
@@ -426,10 +552,11 @@ public final class Sector0AudioEngine {
 		switch (msg) {
 			case ProjectileSpawn shot -> handleShotSound(mc, soundManager, shot, nowMs);
 			case ProjectileImpact impact -> handleImpactSound(mc, soundManager, impact, nowMs);
-			case SmokeCloud cloud -> handleSmokeSound(soundManager, cloud, nowMs);
+			case SmokeCloud cloud -> handleSmokeSound(mc, soundManager, cloud, nowMs);
 			case SeatOccupancy occ -> checkSeatTransition(soundManager);
-			case VehicleState st -> handleVehicleStateCues(soundManager, st);
+			case VehicleState st -> handleVehicleStateCues(mc, soundManager, st);
 			case VehicleCue cue -> handleVehicleCue(mc, soundManager, cue, nowMs);
+			case SpotFeedback fb -> playLocalNonPositional(soundManager, selectSpotFeedbackSound(fb.hit()), 0.85f, 1.0f);
 			case VehicleDespawn despawn -> removeVehicle(despawn.vehicleId(), soundManager);
 			case RagdollNpcBatch batch -> handleRagdollNpcAudio(mc, soundManager, batch, nowMs);
 			case RagdollNpcDespawn despawn -> lastNpcEventSeqById.remove(despawn.npcId());
@@ -491,6 +618,7 @@ public final class Sector0AudioEngine {
 
 			VehicleSpec spec = resolveSpec(entity.specId());
 			EngineKind engineKind = spec != null ? spec.mobility().engineKind() : EngineKind.TURBINE;
+			ChassisKind chassisKind = spec != null ? spec.chassisKind() : ChassisKind.TRACKED;
 			if (loops.engineKind != engineKind) {
 				stopOne(loops.engineIdle, soundManager);
 				stopOne(loops.engineHigh, soundManager);
@@ -498,13 +626,20 @@ public final class Sector0AudioEngine {
 				loops.engineHigh = null;
 				loops.engineKind = engineKind;
 			}
+			if (loops.chassisKind != chassisKind) {
+				stopOne(loops.tracksRoll, soundManager);
+				loops.tracksRoll = null;
+				loops.chassisKind = chassisKind;
+			}
 			loops.engineIdle = syncLoop(
 				soundManager, loops.engineIdle, selectEngineIdleSound(engineKind), sx, sy, sz, mix.idleVol(), mix.idlePitch()
 			);
 			loops.engineHigh = syncLoop(
 				soundManager, loops.engineHigh, selectEngineHighSound(engineKind), sx, sy, sz, mix.highVol(), mix.highPitch()
 			);
-			loops.tracksRoll = syncLoop(soundManager, loops.tracksRoll, TRACKS_ROLL, sx, sy, sz, mix.tracksVol(), mix.tracksPitch());
+			loops.tracksRoll = syncLoop(
+				soundManager, loops.tracksRoll, selectRollingLoopSound(chassisKind), sx, sy, sz, mix.tracksVol(), mix.tracksPitch()
+			);
 			loops.turretTraverse = syncLoop(
 				soundManager, loops.turretTraverse, TURRET_TRAVERSE,
 				sx, sy + 0.6, sz, loops.traverseEnv.volume(), loops.traverseEnv.pitch()
@@ -524,6 +659,50 @@ public final class Sector0AudioEngine {
 				cleanupVehicleMaps(entry.getKey());
 			}
 		}
+
+		tickIncomingProjectileAudio(client, soundManager);
+		tickCasingBounceAudio(soundManager);
+	}
+
+	private void tickIncomingProjectileAudio(Minecraft client, SoundManager soundManager) {
+		Set<Integer> activeIds = new HashSet<>();
+		for (ActiveProjectile proj : worldState.projectiles()) {
+			int pid = proj.projectileId();
+			activeIds.add(pid);
+			double dist = distanceToListener(client, proj.x(), proj.y(), proj.z());
+			float vy = proj.velocity()[1];
+			SoundEvent incoming = selectIncomingProjectileSound(proj.isMotorBurning(), proj.caliberMm(), vy, dist);
+			if (incoming == ROCKET_FLYBY) {
+				if (proj.ageSeconds() >= 0.20f && flybyPlayedProjectiles.add(pid)) {
+					playPositional(soundManager, ROCKET_FLYBY, 1.05f, 0.96f + nextJitter01() * 0.08f, proj.x(), proj.y(), proj.z());
+				}
+			} else if (incoming == SHELL_WHISTLE) {
+				if (whistlePlayedProjectiles.add(pid)) {
+					playPositional(soundManager, SHELL_WHISTLE, 1.10f, 0.96f + nextJitter01() * 0.08f, proj.x(), proj.y(), proj.z());
+				}
+			}
+		}
+		flybyPlayedProjectiles.retainAll(activeIds);
+		whistlePlayedProjectiles.retainAll(activeIds);
+	}
+
+	private void tickCasingBounceAudio(SoundManager soundManager) {
+		ShellCasingPool pool = Sector0ClientMod.shellCasingPool();
+		if (pool == null) {
+			return;
+		}
+		int played = 0;
+		for (CasingBounce bounce : pool.drainBounces()) {
+			if (played >= 2) {
+				break;
+			}
+			SoundEvent clang = selectCasingBounceSound(bounce.caliberMm());
+			if (clang != null) {
+				float vol = Math.clamp(0.45f + bounce.impactSpeed() * 0.12f, 0.45f, 1.0f);
+				playPositional(soundManager, clang, vol, 0.94f + nextJitter01() * 0.12f, bounce.x(), bounce.y(), bounce.z());
+				played++;
+			}
+		}
 	}
 
 	public void clear() {
@@ -537,7 +716,11 @@ public final class Sector0AudioEngine {
 		lastSmokeSoundMsByVehicle.clear();
 		lastReloadByVehicle.clear();
 		lastLrfByVehicle.clear();
+		lastExtFlagsByVehicle.clear();
 		lastNpcEventSeqById.clear();
+		trackedProjectiles.clear();
+		flybyPlayedProjectiles.clear();
+		whistlePlayedProjectiles.clear();
 		if (activeCrewVoiceInstance != null && soundManager != null) {
 			soundManager.stop(activeCrewVoiceInstance);
 		}
@@ -575,8 +758,53 @@ public final class Sector0AudioEngine {
 		SeatBinding localSeat = worldState.localSeat().orElse(null);
 		boolean isLocalVehicle = localSeat != null && localSeat.vehicleId() == shot.ownerVehicleId();
 		float caliber = shot.caliberMm();
-		SoundEvent event = selectFireSound(caliber, isLocalVehicle);
+
+		VehicleSpec ownerSpec = worldState.vehicle(shot.ownerVehicleId())
+			.map(v -> resolveSpec(v.specId()))
+			.orElse(null);
+		WeaponRole role = null;
+		float blastRadiusM = 0.0f;
+		boolean shellIsRocket = shot.motorBurnS() > 0.0f;
+		if (ownerSpec != null) {
+			for (WeaponDef w : ownerSpec.weapons()) {
+				if (w.ammoIds().contains(shot.shellId())) {
+					role = w.role();
+					break;
+				}
+			}
+			ShellDef shell = ownerSpec.findShell(shot.shellId()).orElse(null);
+			if (shell != null) {
+				blastRadiusM = shell.blastRadiusM();
+				if (shell.kind() == ShellKind.ROCKET || shell.kind() == ShellKind.GUIDED_ROCKET) {
+					shellIsRocket = true;
+				}
+			}
+		}
+		recordTrackedProjectileAudio(shot.projectileId(), new TrackedProjectileAudio(caliber, shellIsRocket, blastRadiusM));
+
+		SoundEvent event = selectFireSound(caliber, role, shellIsRocket, isLocalVehicle);
 		double[] origin = shot.origin();
+
+		if (event == GRAD_LAUNCH || event == HIMARS_LAUNCH) {
+			float pitch = 0.97f + nextJitter01() * 0.06f;
+			if (isLocalVehicle) {
+				playLocalNonPositional(soundManager, event, 1.20f, pitch);
+			} else {
+				double dist = distanceToListener(mc, origin[0], origin[1], origin[2]);
+				playPositionalDelayed(soundManager, event, 1.55f, pitch, origin[0], origin[1], origin[2], dist);
+			}
+			return;
+		}
+		if (event == HOWITZER_155_INT || event == HOWITZER_155_EXT) {
+			float pitch = 0.96f + nextJitter01() * 0.07f;
+			if (isLocalVehicle) {
+				playLocalNonPositional(soundManager, event, 1.22f, pitch);
+			} else {
+				double dist = distanceToListener(mc, origin[0], origin[1], origin[2]);
+				playPositionalDelayed(soundManager, event, 1.60f, pitch, origin[0], origin[1], origin[2], dist);
+			}
+			return;
+		}
 
 		if (caliber >= 40.0f) {
 			float pitch = (0.97f + nextJitter01() * 0.06f) * cannonCaliberPitchFactor(caliber);
@@ -604,24 +832,49 @@ public final class Sector0AudioEngine {
 		}
 	}
 
+	private void recordTrackedProjectileAudio(int projectileId, TrackedProjectileAudio info) {
+		if (!trackedProjectiles.containsKey(projectileId)) {
+			Iterator<Integer> it = trackedProjectiles.keySet().iterator();
+			while (trackedProjectiles.size() >= MAX_TRACKED_PROJECTILE_AUDIO && it.hasNext()) {
+				it.next();
+				it.remove();
+			}
+		}
+		trackedProjectiles.put(projectileId, info);
+	}
+
 	private void handleImpactSound(Minecraft mc, SoundManager soundManager, ProjectileImpact impact, long nowMs) {
+		TrackedProjectileAudio meta = trackedProjectiles.remove(impact.projectileId());
+		flybyPlayedProjectiles.remove(impact.projectileId());
+		whistlePlayedProjectiles.remove(impact.projectileId());
 		if (!tryAcquireImpactSoundSlot(impact.kind(), nowMs)) {
 			return;
 		}
-		SoundEvent event = selectImpactSound(impact.kind());
+		SoundEvent event = meta != null
+			? selectImpactSound(impact.kind(), meta.caliberMm(), meta.isRocket(), meta.blastRadiusM())
+			: selectImpactSound(impact.kind());
 		double[] pos = impact.pos();
 		double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
-		float volume = switch (impact.kind()) {
-			case TERRAIN_BLAST, BLOWOUT, TURRET_TOSS -> 1.25f;
-			case PENETRATION, RICOCHET -> 0.78f;
-			case NON_PENETRATION -> 0.68f;
-		};
+		float volume = (event == IMPACT_HEAVY || event == IMPACT_GRAD)
+			? 1.48f
+			: switch (impact.kind()) {
+				case TERRAIN_BLAST, BLOWOUT, TURRET_TOSS -> 1.25f;
+				case PENETRATION, RICOCHET -> 0.78f;
+				case NON_PENETRATION -> 0.68f;
+			};
 		float pitch = 0.94f + nextJitter01() * 0.12f;
 		playPositionalDelayed(soundManager, event, volume, pitch, pos[0], pos[1], pos[2], dist);
 	}
 
-	private void handleSmokeSound(SoundManager soundManager, SmokeCloud cloud, long nowMs) {
-		if (!cloud.blocksThermal()) {
+	private void handleSmokeSound(Minecraft mc, SoundManager soundManager, SmokeCloud cloud, long nowMs) {
+		SoundEvent event = selectSmokeSound(cloud.radiusM(), cloud.blocksThermal());
+		if (event == null) {
+			return;
+		}
+		double[] c = cloud.center();
+		if (event == SMOKE_BURST) {
+			double dist = distanceToListener(mc, c[0], c[1], c[2]);
+			playPositionalDelayed(soundManager, SMOKE_BURST, 1.15f, 0.96f + nextJitter01() * 0.08f, c[0], c[1], c[2], dist);
 			return;
 		}
 		long prevMs = lastSmokeSoundMsByVehicle.getOrDefault(cloud.vehicleId(), 0L);
@@ -629,7 +882,6 @@ public final class Sector0AudioEngine {
 			return;
 		}
 		lastSmokeSoundMsByVehicle.put(cloud.vehicleId(), nowMs);
-		double[] c = cloud.center();
 		playPositional(soundManager, SMOKE_LAUNCH, 0.92f, 0.96f + nextJitter01() * 0.08f, c[0], c[1], c[2]);
 	}
 
@@ -641,10 +893,22 @@ public final class Sector0AudioEngine {
 
 		switch (cue.kind()) {
 			case CREW_VOICE -> {
-				if (!isLocalVehicle || cue.crewVoice().isEmpty()) {
+				if (cue.crewVoice().isEmpty()) {
 					return;
 				}
 				CrewVoiceKind voiceKind = cue.crewVoice().get();
+				if (voiceKind == CrewVoiceKind.TIRE_BLOWN) {
+					float pitch = 0.95f + nextJitter01() * 0.10f;
+					if (isLocalVehicle) {
+						playLocalNonPositional(soundManager, TIRE_BLOWOUT, 0.98f, pitch);
+					} else {
+						double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
+						playPositionalDelayed(soundManager, TIRE_BLOWOUT, 1.05f, pitch, pos[0], pos[1], pos[2], dist);
+					}
+				}
+				if (!isLocalVehicle) {
+					return;
+				}
 				if (!tryAcquireCrewVoiceSlot(voiceKind, nowMs)) {
 					return;
 				}
@@ -719,12 +983,28 @@ public final class Sector0AudioEngine {
 		}
 	}
 
-	private void handleVehicleStateCues(SoundManager soundManager, VehicleState st) {
+	private void handleVehicleStateCues(Minecraft mc, SoundManager soundManager, VehicleState st) {
+		int vid = st.vehicleId();
 		SeatBinding localSeat = worldState.localSeat().orElse(null);
-		if (localSeat == null || localSeat.vehicleId() != st.vehicleId()) {
+		boolean isLocalVehicle = localSeat != null && localSeat.vehicleId() == vid;
+
+		Integer prevExt = lastExtFlagsByVehicle.put(vid, st.extFlags());
+		if (prevExt != null) {
+			SoundEvent extCue = selectExtFlagTransitionSound(prevExt, st.extFlags());
+			if (extCue != null) {
+				if (isLocalVehicle) {
+					playLocalNonPositional(soundManager, extCue, 0.90f, 1.0f);
+				} else {
+					double[] pos = st.pos();
+					double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
+					playPositionalDelayed(soundManager, extCue, 0.95f, 1.0f, pos[0], pos[1] + 1.2, pos[2], dist);
+				}
+			}
+		}
+
+		if (!isLocalVehicle) {
 			return;
 		}
-		int vid = st.vehicleId();
 
 		Float prevReload = lastReloadByVehicle.put(vid, st.reloadProgress());
 		if (prevReload != null && prevReload < RELOAD_LOCK_THRESHOLD && st.reloadProgress() >= RELOAD_LOCK_THRESHOLD) {
@@ -792,6 +1072,7 @@ public final class Sector0AudioEngine {
 		lastSmokeSoundMsByVehicle.remove(vehicleId);
 		lastReloadByVehicle.remove(vehicleId);
 		lastLrfByVehicle.remove(vehicleId);
+		lastExtFlagsByVehicle.remove(vehicleId);
 	}
 
 	private static void stopOne(VehicleLoopSound loop, SoundManager soundManager) {

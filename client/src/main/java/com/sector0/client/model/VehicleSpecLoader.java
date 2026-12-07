@@ -6,15 +6,30 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sector0.client.model.VehicleSpec.ArmorMaterial;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
+import com.sector0.client.model.VehicleSpec.BackblastDef;
+import com.sector0.client.model.VehicleSpec.CabExclusionZoneDef;
+import com.sector0.client.model.VehicleSpec.ChassisKind;
+import com.sector0.client.model.VehicleSpec.DeployBoneAnimDef;
+import com.sector0.client.model.VehicleSpec.DeployKind;
+import com.sector0.client.model.VehicleSpec.DeploySpec;
 import com.sector0.client.model.VehicleSpec.EngineKind;
 import com.sector0.client.model.VehicleSpec.ExhaustDef;
+import com.sector0.client.model.VehicleSpec.GuidanceDef;
+import com.sector0.client.model.VehicleSpec.GuidanceMode;
 import com.sector0.client.model.VehicleSpec.HeadlightDef;
+import com.sector0.client.model.VehicleSpec.IndirectFireSpec;
+import com.sector0.client.model.VehicleSpec.MlrsFireMode;
 import com.sector0.client.model.VehicleSpec.MobilitySpec;
 import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.ModuleKind;
 import com.sector0.client.model.VehicleSpec.NationId;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.PodReloadDef;
+import com.sector0.client.model.VehicleSpec.PodReloadMode;
+import com.sector0.client.model.VehicleSpec.PropellantChargeDef;
 import com.sector0.client.model.VehicleSpec.ReticleStyle;
+import com.sector0.client.model.VehicleSpec.RocketMotorDef;
+import com.sector0.client.model.VehicleSpec.RocketPodGridDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.model.VehicleSpec.SeatRole;
 import com.sector0.client.model.VehicleSpec.ShellDef;
@@ -23,8 +38,12 @@ import com.sector0.client.model.VehicleSpec.SmokeLauncherDef;
 import com.sector0.client.model.VehicleSpec.TrackLinkDef;
 import com.sector0.client.model.VehicleSpec.TrackSideDef;
 import com.sector0.client.model.VehicleSpec.TurretDef;
+import com.sector0.client.model.VehicleSpec.VehicleClass;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
+import com.sector0.client.model.VehicleSpec.WheelDef;
+import com.sector0.client.model.VehicleSpec.WheelSide;
+import com.sector0.client.model.VehicleSpec.WheeledChassisDef;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -40,17 +59,46 @@ public final class VehicleSpecLoader {
 	public static VehicleSpec parse(String json) {
 		Objects.requireNonNull(json, "json");
 		JsonObject o = JsonParser.parseString(json).getAsJsonObject();
+		String vehicleClassRaw = optStr(o, "vehicle_class");
+		VehicleClass vehicleClass = vehicleClassRaw != null ? VehicleClass.parse(vehicleClassRaw) : VehicleClass.MBT;
+		String chassisKindRaw = optStr(o, "chassis_kind");
+		ChassisKind chassisKind = chassisKindRaw != null ? ChassisKind.parse(chassisKindRaw) : ChassisKind.TRACKED;
 		String nationRaw = optStr(o, "nation");
 		NationId nation = nationRaw != null ? NationId.parse(nationRaw) : NationId.USA;
+
+		JsonObject tracksLeftObj = optObj(o, "tracks_left");
+		JsonObject tracksRightObj = optObj(o, "tracks_right");
+		TrackSideDef tracksLeft = tracksLeftObj != null ? parseTrackSide(tracksLeftObj) : null;
+		TrackSideDef tracksRight = tracksRightObj != null ? parseTrackSide(tracksRightObj) : null;
+
+		JsonObject wheeledObj = optObj(o, "wheeled");
+		WheeledChassisDef wheeled = wheeledObj != null ? parseWheeled(wheeledObj) : null;
+		if (chassisKind == ChassisKind.TRACKED && (tracksLeft == null || tracksRight == null)) {
+			throw new IllegalArgumentException("tracked vehicle requires tracks_left and tracks_right");
+		}
+		if (chassisKind == ChassisKind.WHEELED && wheeled == null) {
+			throw new IllegalArgumentException("wheeled vehicle requires wheeled chassis definition");
+		}
+
+		JsonObject deployObj = optObj(o, "deploy");
+		DeploySpec deploy = deployObj != null ? parseDeploy(deployObj) : null;
+		JsonObject indirectObj = optObj(o, "indirect_fire");
+		IndirectFireSpec indirectFire = indirectObj != null ? parseIndirectFire(indirectObj) : null;
+
 		return new VehicleSpec(
 			str(o, "id"),
 			str(o, "display_name"),
+			vehicleClass,
+			chassisKind,
 			nation,
 			flt(o, "units_per_meter"),
 			parseMobility(obj(o, "mobility")),
 			parseTurret(obj(o, "turret")),
-			parseTrackSide(obj(o, "tracks_left")),
-			parseTrackSide(obj(o, "tracks_right")),
+			tracksLeft,
+			tracksRight,
+			wheeled,
+			deploy,
+			indirectFire,
 			list(o, "armor_plates", false, VehicleSpecLoader::parseArmorPlate),
 			list(o, "modules", false, VehicleSpecLoader::parseModule),
 			list(o, "seats", false, VehicleSpecLoader::parseSeat),
@@ -89,15 +137,120 @@ public final class VehicleSpecLoader {
 			flt(o, "max_elevation_deg_per_sec"),
 			flt(o, "min_pitch_deg"),
 			flt(o, "max_pitch_deg"),
+			nullableFlt(o, "min_yaw_deg"),
+			nullableFlt(o, "max_yaw_deg"),
 			flt(o, "engine_deck_min_pitch_deg"),
 			flt(o, "engine_deck_arc_half_deg"),
 			bool(o, "has_stabilizer"),
+			optBool(o, "detaches_on_cookoff", true),
 			optStr(o, "rcws_yaw_bone"),
 			optStr(o, "rcws_pitch_bone"),
 			optFlt(o, "rcws_traverse_deg_per_sec", 0.0f),
 			optFlt(o, "rcws_min_pitch_deg", 0.0f),
 			optFlt(o, "rcws_max_pitch_deg", 0.0f),
 			optBool(o, "rcws_stabilized", true)
+		);
+	}
+
+	private static WheeledChassisDef parseWheeled(JsonObject o) {
+		return new WheeledChassisDef(
+			str(o, "root_bone"),
+			flt(o, "max_steer_deg"),
+			flt(o, "steer_rate_deg_per_sec"),
+			intVal(o, "min_intact_wheels_to_drive"),
+			list(o, "wheels", false, VehicleSpecLoader::parseWheel)
+		);
+	}
+
+	private static WheelDef parseWheel(JsonObject o) {
+		return new WheelDef(
+			str(o, "id"),
+			str(o, "bone"),
+			str(o, "module_id"),
+			vec(o, "center", 3),
+			flt(o, "radius_u"),
+			flt(o, "width_u"),
+			WheelSide.parse(str(o, "side")),
+			intVal(o, "axle_index"),
+			bool(o, "steerable"),
+			bool(o, "driven"),
+			flt(o, "suspension_travel_up"),
+			flt(o, "suspension_travel_down")
+		);
+	}
+
+	private static DeploySpec parseDeploy(JsonObject o) {
+		String kindRaw = optStr(o, "kind");
+		DeployKind kind = kindRaw != null ? DeployKind.parse(kindRaw) : DeployKind.NONE;
+		return new DeploySpec(
+			kind,
+			optFlt(o, "deploy_time_s", 0.0f),
+			optFlt(o, "undeploy_time_s", 0.0f),
+			optBool(o, "can_fire_undeployed", true),
+			optFlt(o, "recoil_reduction_deployed", 0.0f),
+			optFlt(o, "undeployed_dispersion_mult", 1.0f),
+			list(o, "animated_bones", true, VehicleSpecLoader::parseDeployBoneAnim)
+		);
+	}
+
+	private static DeployBoneAnimDef parseDeployBoneAnim(JsonObject o) {
+		return new DeployBoneAnimDef(
+			str(o, "bone"),
+			optVec(o, "deployed_rotation_deg", 3),
+			optVec(o, "deployed_offset_u", 3),
+			optFlt(o, "phase_start", 0.0f),
+			optFlt(o, "phase_end", 1.0f)
+		);
+	}
+
+	private static IndirectFireSpec parseIndirectFire(JsonObject o) {
+		String mlrsRaw = optStr(o, "mlrs_mode");
+		MlrsFireMode mlrsMode = mlrsRaw != null ? MlrsFireMode.parse(mlrsRaw) : MlrsFireMode.NONE;
+		JsonObject cabObj = optObj(o, "cab_exclusion_zone");
+		CabExclusionZoneDef cab = cabObj != null
+			? new CabExclusionZoneDef(flt(cabObj, "yaw_half_deg"), flt(cabObj, "min_pitch_deg"))
+			: null;
+		JsonObject bbObj = optObj(o, "backblast");
+		BackblastDef backblast = bbObj != null ? parseBackblast(bbObj) : null;
+		JsonObject podObj = optObj(o, "pod_reload");
+		PodReloadDef podReload = podObj != null ? parsePodReload(podObj) : null;
+		return new IndirectFireSpec(
+			bool(o, "supports_artillery_map"),
+			bool(o, "supports_direct_fire"),
+			bool(o, "allow_high_angle"),
+			optInt(o, "mrsi_max_rounds", 0),
+			optFlt(o, "mrsi_burst_reload_s", 0.0f),
+			mlrsMode,
+			optIntList(o, "salvo_presets"),
+			optFlt(o, "salvo_interval_s", 0.0f),
+			optInt(o, "max_targets", 0),
+			vec(o, "base_dispersion_mrad", 2),
+			flt(o, "aim_settle_time_s"),
+			cab,
+			backblast,
+			podReload
+		);
+	}
+
+	private static BackblastDef parseBackblast(JsonObject o) {
+		return new BackblastDef(
+			str(o, "parent_bone"),
+			vec(o, "pos", 3),
+			vec(o, "dir", 3),
+			flt(o, "length_m"),
+			flt(o, "half_angle_deg"),
+			flt(o, "max_infantry_dmg"),
+			flt(o, "block_break_range_m")
+		);
+	}
+
+	private static PodReloadDef parsePodReload(JsonObject o) {
+		return new PodReloadDef(
+			PodReloadMode.parse(str(o, "reload_mode")),
+			flt(o, "pod_reload_s"),
+			flt(o, "supply_radius_m"),
+			optStr(o, "crane_bone"),
+			optStr(o, "pod_bone")
 		);
 	}
 
@@ -205,6 +358,8 @@ public final class VehicleSpecLoader {
 	}
 
 	private static WeaponDef parseWeapon(JsonObject o) {
+		JsonObject gridObj = optObj(o, "rocket_pod_grid");
+		RocketPodGridDef podGrid = gridObj != null ? parseRocketPodGrid(gridObj) : null;
 		return new WeaponDef(
 			str(o, "id"),
 			str(o, "display_name"),
@@ -214,6 +369,10 @@ public final class VehicleSpecLoader {
 			vec(o, "muzzle_dir", 3),
 			nullableVec(o, "casing_eject_pos", 3),
 			nullableVec(o, "casing_eject_dir", 3),
+			optStr(o, "casing_model_id"),
+			optFlt(o, "casing_render_scale", 1.0f),
+			nullableFlt(o, "recoil_impulse_kn_s"),
+			podGrid,
 			optStr(o, "heat_bone"),
 			optFlt(o, "heat_per_shot", 0.0f),
 			optFlt(o, "cool_rate_per_sec", 0.0f),
@@ -229,7 +388,22 @@ public final class VehicleSpecLoader {
 		);
 	}
 
+	private static RocketPodGridDef parseRocketPodGrid(JsonObject o) {
+		return new RocketPodGridDef(
+			intVal(o, "rows"),
+			intVal(o, "cols"),
+			vec(o, "origin_u", 3),
+			vec(o, "col_step_u", 3),
+			vec(o, "row_step_u", 3),
+			optIntList(o, "fire_order")
+		);
+	}
+
 	private static ShellDef parseShell(JsonObject o) {
+		JsonObject motorObj = optObj(o, "rocket_motor");
+		RocketMotorDef motor = motorObj != null ? parseRocketMotor(motorObj) : null;
+		JsonObject guidanceObj = optObj(o, "guidance");
+		GuidanceDef guidance = guidanceObj != null ? parseGuidance(guidanceObj) : null;
 		return new ShellDef(
 			str(o, "id"),
 			str(o, "display_name"),
@@ -246,7 +420,48 @@ public final class VehicleSpecLoader {
 			optFlt(o, "blast_radius_m", 0.0f),
 			flt(o, "spall_cone_deg"),
 			intVal(o, "spall_rays"),
-			flt(o, "drag_coeff")
+			flt(o, "drag_coeff"),
+			optFlt(o, "max_flight_time_s", 6.0f),
+			optStr(o, "projectile_model_id"),
+			optFlt(o, "projectile_render_scale", 1.0f),
+			list(o, "propellant_charges", true, VehicleSpecLoader::parsePropellantCharge),
+			motor,
+			guidance,
+			optFlt(o, "smoke_cloud_radius_m", 0.0f),
+			optFlt(o, "smoke_cloud_duration_s", 0.0f),
+			optBool(o, "smoke_blocks_thermal", false)
+		);
+	}
+
+	private static PropellantChargeDef parsePropellantCharge(JsonObject o) {
+		return new PropellantChargeDef(
+			str(o, "id"),
+			str(o, "label"),
+			flt(o, "muzzle_velocity_mps"),
+			optFlt(o, "recoil_scale", 1.0f)
+		);
+	}
+
+	private static RocketMotorDef parseRocketMotor(JsonObject o) {
+		return new RocketMotorDef(
+			flt(o, "exit_velocity_mps"),
+			flt(o, "burn_time_s"),
+			flt(o, "thrust_accel_mps2"),
+			optFlt(o, "plume_scale", 1.0f)
+		);
+	}
+
+	private static GuidanceDef parseGuidance(JsonObject o) {
+		String modeRaw = optStr(o, "mode");
+		GuidanceMode mode = modeRaw != null ? GuidanceMode.parse(modeRaw) : GuidanceMode.NONE;
+		return new GuidanceDef(
+			mode,
+			flt(o, "nav_constant"),
+			flt(o, "max_lat_accel_mps2"),
+			flt(o, "midcourse_lat_accel_mps2"),
+			flt(o, "terminal_dive_angle_deg"),
+			flt(o, "terminal_gate_height_m"),
+			optFlt(o, "laser_capture_radius_m", 0.0f)
 		);
 	}
 
@@ -327,6 +542,20 @@ public final class VehicleSpecLoader {
 			throw new IllegalArgumentException("missing object `" + key + "`");
 		}
 		return o.getAsJsonObject(key);
+	}
+
+	private static JsonObject optObj(JsonObject o, String key) {
+		if (!o.has(key) || o.get(key).isJsonNull()) {
+			return null;
+		}
+		if (!o.get(key).isJsonObject()) {
+			throw new IllegalArgumentException("expected object `" + key + "`");
+		}
+		return o.getAsJsonObject(key);
+	}
+
+	private static Float nullableFlt(JsonObject o, String key) {
+		return o.has(key) && !o.get(key).isJsonNull() ? finite(o.get(key).getAsFloat(), key) : null;
 	}
 
 	private static JsonArray arr(JsonObject o, String key) {

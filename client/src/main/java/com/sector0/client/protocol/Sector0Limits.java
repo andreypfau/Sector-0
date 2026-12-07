@@ -5,7 +5,7 @@ package com.sector0.client.protocol;
  */
 public final class Sector0Limits {
 	public static final String CHANNEL = "sector0:v1";
-	public static final int PROTOCOL_VERSION = 1;
+	public static final int PROTOCOL_VERSION = 2;
 
 	public static final int MAX_SERVERBOUND_FRAME = 32_767;
 	public static final int MAX_CLIENTBOUND_FRAME = 262_144;
@@ -21,6 +21,14 @@ public final class Sector0Limits {
 	public static final int MAX_RAGDOLL_NPCS = 32;
 	public static final int MAX_AMMO_SLOTS = 8;
 	public static final int MAX_WEAPONS = 8;
+	public static final int MAX_EXTRA_TARGETS = 6;
+	public static final int MAX_MRSI_ROUNDS = 4;
+	public static final int MAX_MAP_BLIPS = 64;
+	public static final int MAX_LASER_SPOTS = 16;
+	public static final int MAX_GUIDED_UPDATES = 32;
+	public static final int MAX_MAP_TILE_REQUESTS = 16;
+	public static final int MAX_MAP_TILE_BYTES = 16_384;
+	public static final int MAX_ORDNANCE_ID_LEN = 64;
 
 	private Sector0Limits() {
 	}

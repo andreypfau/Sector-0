@@ -5,6 +5,7 @@
 
 pub mod armor_trace;
 pub mod damage;
+pub mod indirect_solver;
 pub mod projectile;
 pub mod xray;
 
@@ -18,5 +19,13 @@ pub use damage::{
     VehicleMobilityFactors, first_vehicle_surface_hit, resolve_fragment_vehicle_hit,
     resolve_vehicle_hit, step_damage_timers, trigger_fpe,
 };
-pub use projectile::{ProjectileState, step_projectile};
+pub use indirect_solver::{
+    Ballistic2DSample, IndirectArc, IndirectRejectReason, IndirectSolveInput, IndirectSolveResult,
+    MrsiShotPlan, aim_dir_from_yaw_pitch, compute_dispersion_ellipse, plan_mrsi_sequence,
+    simulate_ballistic_2d, solve_indirect_ballistics,
+};
+pub use projectile::{
+    ActiveGuidance, CANONICAL_DT_S, GRAVITY_MPS2, GuidanceFlightPhase, ProjectileState,
+    step_guided_projectile, step_projectile,
+};
 pub use xray::build_xray_hit;

@@ -4,37 +4,53 @@ use bevy_app::{App, FixedUpdate, Plugin};
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
 use bevy_ecs::prelude::{IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With, Without};
+use bevy_ecs::system::SystemParam;
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
-use mcrs_minecraft_engine_world::world::storage::view::WorldView;
+use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_simulation::BlockUpdateFlags;
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::{BlockPos, BlockStateId};
 use sector0_ballistics::{
-    BoneWorldTransforms, ProjectileState, collect_blast_deco_bits, first_vehicle_surface_hit,
-    resolve_fragment_vehicle_hit, resolve_vehicle_hit, step_projectile, trace_deco_cubes,
+    ActiveGuidance, BoneWorldTransforms, GuidanceFlightPhase, ProjectileState,
+    collect_blast_deco_bits, first_vehicle_surface_hit, resolve_fragment_vehicle_hit,
+    resolve_vehicle_hit, step_guided_projectile, trace_deco_cubes,
 };
-use sector0_data::ammo::{ShellDef, ShellKind};
-use sector0_data::vehicle::VehicleSpec;
+use sector0_data::ammo::{GuidanceMode, ShellDef, ShellKind};
+use sector0_data::vehicle::{BackblastDef, VehicleSpec};
+use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
+use sector0_protocol::limits::MAX_GUIDED_UPDATES;
 use sector0_protocol::messages::{
-    BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind, DecalKind, ImpactKind, ProjectileImpactMsg,
-    ProjectileSpawnMsg, ServerMessage, TurretDetachMsg, VehicleCueKind, VehicleCueMsg,
-    VehicleHitDecalMsg,
+    BackblastEventMsg, BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind, DecalKind, ImpactKind,
+    NpcPosture, ProjectileImpactMsg, ProjectileSpawnMsg, ProjectileUpdateBatchMsg,
+    ProjectileUpdateEntry, ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind,
+    VehicleCueMsg, VehicleHitDecalMsg,
 };
 use sector0_vehicle_physics::spawn_detached_turret;
 
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{
-    ExplosionRequest, ShieldedVehicleFootprint, TickBrokenBlocks, raycast_voxels,
+    ExplosionRequest, SectorRestoreJournalRes, ShieldedVehicleFootprint, TickBrokenBlocks,
+    VoxelRayHit, classify_block_strength, raycast_voxels,
 };
+use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
+use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
-use crate::npc_plugin::{RagdollNpc, apply_projectile_hit_to_npc, apply_shrapnel_hit_to_npc};
+use crate::npc_plugin::{
+    RagdollNpc, angle_of_xz, apply_projectile_hit_to_npc, apply_shrapnel_hit_to_npc,
+};
+use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::vehicle_plugin::{
-    NextIds, Vehicle, VehicleCatalog, VehicleOccupant, vehicle_hull_half_extents_m,
+    NextIds, SmokeCloudEntry, SmokeClouds, Vehicle, VehicleCatalog, VehicleOccupant,
+    compute_vehicle_bones, vehicle_hull_half_extents_m,
 };
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -42,6 +58,10 @@ const SHELL_MAX_AGE_S: f32 = 6.0;
 const FRAGMENT_MAX_AGE_S: f32 = 0.60;
 const MAX_ACTIVE_FRAGMENTS: usize = 96;
 const VEHICLE_BROADPHASE_RADIUS_SQ: f64 = 100.0;
+pub const GUIDED_UPDATE_INTERVAL_S: f32 = 0.20;
+const GUIDED_TIMER_EPS_S: f32 = 1e-5;
+const BACKBLAST_MAX_KNOCKBACK_MPS: f32 = 9.0;
+const BACKBLAST_MAX_BLOCK_RANGE_M: f32 = 24.0;
 
 #[derive(Message, Clone, Debug)]
 pub struct SpawnProjectileRequest {
@@ -53,10 +73,56 @@ pub struct SpawnProjectileRequest {
     pub seed: u64,
 }
 
+/// Extended projectile spawn request supporting team IDs, 3-phase guidance, and rocket motors.
+#[derive(Message, Clone, Debug)]
+pub struct PendingProjectileSpawn {
+    pub owner_vehicle_id: u32,
+    pub owner_team_id: u8,
+    pub shooter_player: Option<PlayerSession>,
+    pub shell: ShellDef,
+    pub origin: glam::DVec3,
+    pub dir: glam::DVec3,
+    pub seed: u64,
+    pub guidance: Option<ActiveGuidance>,
+    pub motor_burn_s: f32,
+    pub motor_accel_mps2: f32,
+}
+
+impl PendingProjectileSpawn {
+    /// Builds a spawn request defaulting `owner_team_id` to `TEAM_FRIENDLY (1)` and
+    /// auto-populating rocket motor burn/accel from `shell.rocket_motor`.
+    pub fn from_shell(
+        owner_vehicle_id: u32,
+        shooter_player: Option<PlayerSession>,
+        shell: ShellDef,
+        origin: glam::DVec3,
+        dir: glam::DVec3,
+        seed: u64,
+    ) -> Self {
+        let (motor_burn_s, motor_accel_mps2) = shell
+            .rocket_motor
+            .as_ref()
+            .map_or((0.0, 0.0), |m| (m.burn_time_s, m.thrust_accel_mps2));
+        Self {
+            owner_vehicle_id,
+            owner_team_id: TEAM_FRIENDLY,
+            shooter_player,
+            shell,
+            origin,
+            dir,
+            seed,
+            guidance: None,
+            motor_burn_s,
+            motor_accel_mps2,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveProjectile {
     pub id: u32,
     pub owner_vehicle_id: u32,
+    pub owner_team_id: u8,
     pub shooter_player: Option<PlayerSession>,
     pub shell: ShellDef,
     pub state: ProjectileState,
@@ -70,6 +136,82 @@ pub struct ActiveProjectile {
 #[derive(Resource, Default)]
 pub struct ActiveProjectiles(pub Vec<ActiveProjectile>);
 
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct GuidedUpdateTimer(pub f32);
+
+/// Queued MLRS rocket launch backblast cone resolved on the next simulation tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingBackblast {
+    pub vehicle_id: u32,
+    pub origin: glam::DVec3,
+    pub dir: glam::Vec3,
+    pub length_m: f32,
+    pub half_angle_deg: f32,
+    pub max_infantry_dmg: f32,
+    pub block_break_range_m: f32,
+    pub intensity: f32,
+}
+
+impl PendingBackblast {
+    /// Resolves a vehicle's bone-local [`BackblastDef`] into world-space cone parameters.
+    pub fn from_def(
+        vehicle_id: u32,
+        bones: &BoneWorldTransforms,
+        def: &BackblastDef,
+        intensity: f32,
+    ) -> Option<Self> {
+        let mat = bones.get(&def.parent_bone)?;
+        let origin = mat.transform_point3(glam::Vec3::from_array(def.pos));
+        let dir = mat
+            .transform_vector3(glam::Vec3::from_array(def.dir))
+            .normalize_or_zero();
+        if !origin.is_finite()
+            || !dir.is_finite()
+            || dir.length_squared() <= 1e-8
+            || !def.length_m.is_finite()
+            || def.length_m <= 0.0
+            || !def.half_angle_deg.is_finite()
+            || def.half_angle_deg <= 0.0
+            || def.half_angle_deg >= 90.0
+        {
+            return None;
+        }
+        Some(Self {
+            vehicle_id,
+            origin: origin.as_dvec3(),
+            dir,
+            length_m: def.length_m,
+            half_angle_deg: def.half_angle_deg,
+            max_infantry_dmg: if def.max_infantry_dmg.is_finite() {
+                def.max_infantry_dmg.max(0.0)
+            } else {
+                0.0
+            },
+            block_break_range_m: if def.block_break_range_m.is_finite() {
+                def.block_break_range_m.max(0.0)
+            } else {
+                0.0
+            },
+            intensity: if intensity.is_finite() {
+                intensity.clamp(0.0, 2.0)
+            } else {
+                1.0
+            },
+        })
+    }
+}
+
+#[derive(Resource, Default, Debug, Clone)]
+pub struct PendingBackblasts(pub Vec<PendingBackblast>);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackblastHit {
+    pub dist_m: f32,
+    pub attenuation: f32,
+    pub damage: f32,
+    pub impulse: glam::Vec3,
+}
+
 #[derive(Clone, Default)]
 pub struct Sector0BallisticsPlugin;
 
@@ -77,10 +219,13 @@ impl Plugin for Sector0BallisticsPlugin {
     fn build(&self, app: &mut App) {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.init_resource::<ActiveProjectiles>();
+            sub_app.init_resource::<PendingBackblasts>();
+            sub_app.init_resource::<GuidedUpdateTimer>();
             sub_app.add_message::<SpawnProjectileRequest>();
+            sub_app.add_message::<PendingProjectileSpawn>();
             sub_app.add_systems(
                 FixedUpdate,
-                (spawn_projectiles, step_projectiles)
+                (spawn_projectiles, process_backblasts, step_projectiles)
                     .chain()
                     .in_set(TickSet::Simulate)
                     .after(crate::vehicle_plugin::step_vehicles),
@@ -89,43 +234,517 @@ impl Plugin for Sector0BallisticsPlugin {
     }
 }
 
+/// Computes unified `(blast_power, max_crater_depth)` for HE/HEAT/artillery/MLRS shells.
+/// Returns `None` for smoke shells, kinetic rounds, APHE, bullets, or non-positive explosive mass.
+pub fn shell_explosion_params(shell: &ShellDef) -> Option<(f32, i32)> {
+    if matches!(shell.kind, ShellKind::SmokeShell | ShellKind::Aphe)
+        || !shell.kind.is_explosive()
+        || !shell.explosive_mass_kg.is_finite()
+        || !shell.blast_radius_m.is_finite()
+        || shell.explosive_mass_kg <= 0.0
+        || shell.blast_radius_m <= 0.0
+    {
+        return None;
+    }
+    let power = (shell.explosive_mass_kg * 1.4)
+        .min(shell.blast_radius_m * 1.04)
+        .clamp(2.5, 12.5);
+    let depth = if power >= 9.0 { 4 } else { 3 };
+    Some((power, depth))
+}
+
+/// Returns a shell's authoritative max flight time (`45–60 s` for artillery/MLRS, `6 s` min).
+pub fn shell_max_age_s(shell: &ShellDef) -> f32 {
+    if shell.max_flight_time_s.is_finite() {
+        shell.max_flight_time_s.max(SHELL_MAX_AGE_S)
+    } else {
+        SHELL_MAX_AGE_S
+    }
+}
+
+/// Encodes active flight stage (`0 = Boost`, `1 = Midcourse`, `2 = TerminalDive`) for `0x13`.
+pub fn projectile_flight_phase(state: &ProjectileState) -> u8 {
+    if let Some(g) = state.guidance {
+        g.phase as u8
+    } else if state.motor_remaining_s.is_finite() && state.motor_remaining_s > 0.0 {
+        GuidanceFlightPhase::Boost as u8
+    } else {
+        GuidanceFlightPhase::Midcourse as u8
+    }
+}
+
+/// Collects up to `MAX_GUIDED_UPDATES` (`32`) trajectory updates for active rocket/guided rounds.
+pub fn collect_guided_projectile_updates(
+    projectiles: &[ActiveProjectile],
+) -> Vec<ProjectileUpdateEntry> {
+    projectiles
+        .iter()
+        .filter(|p| {
+            !p.is_fragment
+                && p.state.alive
+                && p.state.pos.is_finite()
+                && p.state.vel.is_finite()
+                && ((p.state.motor_accel_mps2.is_finite() && p.state.motor_accel_mps2 > 0.0)
+                    || p.state.guidance.is_some())
+        })
+        .take(MAX_GUIDED_UPDATES)
+        .map(|p| ProjectileUpdateEntry {
+            projectile_id: p.id,
+            pos: p.state.pos.to_array(),
+            vel: p.state.vel.as_vec3().to_array(),
+            flight_phase: projectile_flight_phase(&p.state),
+        })
+        .collect()
+}
+
+fn tick_guided_batch_timer(timer_s: &mut f32, dt: f32) -> bool {
+    if !dt.is_finite() || dt <= 0.0 {
+        return false;
+    }
+    if !timer_s.is_finite() || *timer_s < 0.0 {
+        *timer_s = 0.0;
+    }
+    *timer_s += dt;
+    if *timer_s + GUIDED_TIMER_EPS_S >= GUIDED_UPDATE_INTERVAL_S {
+        let rem = (*timer_s - GUIDED_UPDATE_INTERVAL_S).max(0.0) % GUIDED_UPDATE_INTERVAL_S;
+        *timer_s = if rem < GUIDED_TIMER_EPS_S { 0.0 } else { rem };
+        true
+    } else {
+        false
+    }
+}
+
+fn point_in_backblast_cone(
+    origin: glam::DVec3,
+    dir_d: glam::DVec3,
+    max_range_m: f32,
+    min_cos: f64,
+    point: glam::DVec3,
+) -> Option<f64> {
+    if !point.is_finite() {
+        return None;
+    }
+    let rel = point - origin;
+    let dist_sq = rel.length_squared();
+    let max_r = f64::from(max_range_m);
+    if !dist_sq.is_finite() || dist_sq > max_r * max_r {
+        return None;
+    }
+    let dist = dist_sq.sqrt();
+    if dist > 1e-6 {
+        let cos_angle = (rel / dist).dot(dir_d);
+        if !cos_angle.is_finite() || cos_angle < min_cos {
+            return None;
+        }
+    }
+    Some(dist)
+}
+
+/// Evaluates whether `target_pos` lies inside an MLRS rear backblast cone and computes damage
+/// (`max_infantry_dmg * (1 - d/L)^1.6`) plus knockback impulse (clamped to `<= 9.0 m/s`).
+pub fn evaluate_backblast_cone(
+    origin: glam::DVec3,
+    dir: glam::Vec3,
+    length_m: f32,
+    half_angle_deg: f32,
+    max_infantry_dmg: f32,
+    target_pos: glam::DVec3,
+) -> Option<BackblastHit> {
+    if !origin.is_finite()
+        || !dir.is_finite()
+        || !target_pos.is_finite()
+        || !length_m.is_finite()
+        || length_m <= 0.0
+        || !half_angle_deg.is_finite()
+        || half_angle_deg <= 0.0
+        || half_angle_deg >= 90.0
+    {
+        return None;
+    }
+    let dir_len_sq = dir.length_squared();
+    if !dir_len_sq.is_finite() || dir_len_sq <= 1e-8 {
+        return None;
+    }
+    let dir_unit = dir / dir_len_sq.sqrt();
+    let min_cos = f64::from(half_angle_deg.to_radians().cos());
+    let dist = point_in_backblast_cone(origin, dir_unit.as_dvec3(), length_m, min_cos, target_pos)?;
+
+    let frac = (1.0 - (dist as f32) / length_m).clamp(0.0, 1.0);
+    let attenuation = frac.powf(1.6);
+    let safe_max_dmg = if max_infantry_dmg.is_finite() {
+        max_infantry_dmg.max(0.0)
+    } else {
+        0.0
+    };
+    let damage = safe_max_dmg * attenuation;
+    let kb_speed =
+        (BACKBLAST_MAX_KNOCKBACK_MPS * attenuation).clamp(0.0, BACKBLAST_MAX_KNOCKBACK_MPS);
+
+    let raw_horiz = glam::Vec3::new(dir_unit.x, 0.0, dir_unit.z);
+    let horiz_dir = if raw_horiz.length_squared() > 1e-6 {
+        raw_horiz.normalize()
+    } else {
+        glam::Vec3::Z
+    };
+    let raw_impulse = horiz_dir * (kb_speed * 0.94) + glam::Vec3::Y * (kb_speed * 0.32).min(3.0);
+    let imp_len = raw_impulse.length();
+    let impulse = if imp_len > BACKBLAST_MAX_KNOCKBACK_MPS {
+        raw_impulse * (BACKBLAST_MAX_KNOCKBACK_MPS / imp_len)
+    } else {
+        raw_impulse
+    };
+
+    Some(BackblastHit {
+        dist_m: dist as f32,
+        attenuation,
+        damage,
+        impulse,
+    })
+}
+
+fn apply_backblast_to_npc(npc: &mut RagdollNpc, hit: BackblastHit, dir_unit: glam::Vec3) {
+    if npc.is_dead() || !hit.damage.is_finite() {
+        return;
+    }
+    npc.hp = (npc.hp - hit.damage.max(0.0)).max(0.0);
+    let raw_horiz = glam::Vec3::new(dir_unit.x, 0.0, dir_unit.z);
+    let horiz_dir = if raw_horiz.length_squared() > 1e-6 {
+        raw_horiz.normalize()
+    } else {
+        glam::Vec3::Z
+    };
+    npc.lean_dir_rad = angle_of_xz(horiz_dir);
+    npc.impulse = hit.impulse;
+    npc.vel = hit.impulse;
+    if npc.hp <= 0.0 {
+        npc.posture = NpcPosture::DeadIntact;
+        npc.anim_progress = 0.0;
+        npc.corpse_age_s = 0.0;
+    } else if hit.impulse.length() >= 3.0 {
+        npc.posture = NpcPosture::KnockedDown;
+        npc.get_up_timer_s = 4.0;
+        npc.anim_progress = 0.0;
+    }
+    npc.bump_event();
+}
+
+fn build_projectile_spawn_msg(
+    projectile_id: u32,
+    owner_vehicle_id: u32,
+    shell: &ShellDef,
+    state: &ProjectileState,
+    is_ricochet: bool,
+) -> ProjectileSpawnMsg {
+    let (motor_burn_s, motor_accel_mps2, guidance_mode) = if is_ricochet {
+        (0.0, 0.0, 0)
+    } else {
+        let burn = if state.motor_remaining_s.is_finite() {
+            state.motor_remaining_s.max(0.0)
+        } else {
+            0.0
+        };
+        let accel = if state.motor_accel_mps2.is_finite() {
+            state.motor_accel_mps2.max(0.0)
+        } else {
+            0.0
+        };
+        let mode = state
+            .guidance
+            .map(|g| g.mode)
+            .or_else(|| shell.guidance.as_ref().map(|g| g.mode));
+        let guidance = match mode {
+            Some(GuidanceMode::GpsTerminalPn) => 1,
+            Some(GuidanceMode::LaserDesignatorPn) => 2,
+            Some(GuidanceMode::None) | None => 0,
+        };
+        (burn, accel, guidance)
+    };
+    let render_scale =
+        if shell.projectile_render_scale.is_finite() && shell.projectile_render_scale > 0.0 {
+            shell.projectile_render_scale
+        } else {
+            1.0
+        };
+    ProjectileSpawnMsg {
+        projectile_id,
+        owner_vehicle_id,
+        shell_id: shell.id.clone(),
+        origin: state.pos.to_array(),
+        velocity: state.vel.as_vec3().to_array(),
+        caliber_mm: shell.caliber_mm,
+        drag_coeff: state.drag_coeff,
+        motor_burn_s,
+        motor_accel_mps2,
+        guidance_mode,
+        projectile_model_id: shell.projectile_model_id.clone().unwrap_or_default(),
+        render_scale,
+    }
+}
+
+fn spawn_one_projectile(
+    req: &PendingProjectileSpawn,
+    sessions: &[PlayerSession],
+    next_ids: &mut NextIds,
+    active: &mut ActiveProjectiles,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    let mut state = ProjectileState::from_shell(req.origin, req.dir, &req.shell);
+    if !state.alive {
+        return;
+    }
+    if req.motor_burn_s.is_finite()
+        && req.motor_burn_s > 0.0
+        && req.motor_accel_mps2.is_finite()
+        && req.motor_accel_mps2 > 0.0
+    {
+        state = state.with_rocket_motor(req.motor_burn_s, req.motor_accel_mps2);
+    }
+    if let Some(guidance) = req.guidance {
+        state = state.with_guidance(guidance);
+    }
+    let id = next_ids.alloc_projectile();
+    let spawn_msg = build_projectile_spawn_msg(id, req.owner_vehicle_id, &req.shell, &state, false);
+    active.0.push(ActiveProjectile {
+        id,
+        owner_vehicle_id: req.owner_vehicle_id,
+        owner_team_id: req.owner_team_id,
+        shooter_player: req.shooter_player,
+        shell: req.shell.clone(),
+        state,
+        seed: req.seed,
+        bounces: 0,
+        is_fragment: false,
+        ignore_vehicle_id: None,
+        max_age_s: shell_max_age_s(&req.shell),
+    });
+    broadcast_sector0(
+        packets,
+        sessions.iter().copied(),
+        &ServerMessage::ProjectileSpawn(spawn_msg),
+    );
+}
+
 fn spawn_projectiles(
-    mut reader: MessageReader<SpawnProjectileRequest>,
+    mut legacy_reader: MessageReader<SpawnProjectileRequest>,
+    mut pending_reader: MessageReader<PendingProjectileSpawn>,
     players: Query<&Owner, With<Player>>,
     mut next_ids: ResMut<NextIds>,
     mut active: ResMut<ActiveProjectiles>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
-    for req in reader.read() {
-        let state = ProjectileState::from_shell(req.origin, req.dir, &req.shell);
-        if !state.alive {
+    let sessions: Vec<PlayerSession> = players.iter().map(|o| o.0).collect();
+    for req in legacy_reader.read() {
+        let pending = PendingProjectileSpawn::from_shell(
+            req.owner_vehicle_id,
+            req.shooter_player,
+            req.shell.clone(),
+            req.origin,
+            req.dir,
+            req.seed,
+        );
+        spawn_one_projectile(
+            &pending,
+            &sessions,
+            &mut next_ids,
+            &mut active,
+            &mut packets,
+        );
+    }
+    for req in pending_reader.read() {
+        spawn_one_projectile(req, &sessions, &mut next_ids, &mut active, &mut packets);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_backblasts(
+    dimension: Single<Entity, With<Dimension>>,
+    world: WorldView,
+    blocks: Option<Res<Blocks>>,
+    mut backblasts: ResMut<PendingBackblasts>,
+    mut journal: Option<ResMut<SectorRestoreJournalRes>>,
+    mut tick_broken: Option<ResMut<TickBrokenBlocks>>,
+    mut map_atlas: Option<ResMut<MapSurfaceAtlas>>,
+    mut ragdoll_npcs: Query<&mut RagdollNpc>,
+    unseated_players: UnseatedPlayerQuery<'_, '_>,
+    seated_players: Query<&Owner, (With<Player>, With<VehicleOccupant>)>,
+    mut sets: MessageWriter<BlockSetRequest>,
+    mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    if backblasts.0.is_empty() {
+        return;
+    }
+    let view = world.get(*dimension);
+    let sessions: Vec<PlayerSession> = unseated_players
+        .iter()
+        .map(|(_, o, _, _)| o.0)
+        .chain(seated_players.iter().map(|o| o.0))
+        .collect();
+
+    for bb in backblasts.0.drain(..) {
+        if !bb.origin.is_finite()
+            || !bb.dir.is_finite()
+            || bb.dir.length_squared() <= 1e-8
+            || !bb.length_m.is_finite()
+            || bb.length_m <= 0.0
+            || !bb.half_angle_deg.is_finite()
+            || bb.half_angle_deg <= 0.0
+            || bb.half_angle_deg >= 90.0
+        {
             continue;
         }
-        let id = next_ids.alloc_projectile();
-        let spawn_msg = ProjectileSpawnMsg {
-            projectile_id: id,
-            owner_vehicle_id: req.owner_vehicle_id,
-            shell_id: req.shell.id.clone(),
-            origin: state.pos.to_array(),
-            velocity: state.vel.as_vec3().to_array(),
-            caliber_mm: req.shell.caliber_mm,
+        let dir_unit = bb.dir.normalize();
+        let dir_d = dir_unit.as_dvec3();
+        let half_angle_rad = bb.half_angle_deg.to_radians();
+        let min_cos = f64::from(half_angle_rad.cos());
+
+        for mut npc in &mut ragdoll_npcs {
+            if npc.is_dead() {
+                continue;
+            }
+            let torso_y = if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
+                1.0
+            } else {
+                0.45
+            };
+            let torso = glam::DVec3::new(npc.pos.x, npc.pos.y + torso_y, npc.pos.z);
+            if let Some(hit) = evaluate_backblast_cone(
+                bb.origin,
+                dir_unit,
+                bb.length_m,
+                bb.half_angle_deg,
+                bb.max_infantry_dmg,
+                torso,
+            ) {
+                apply_backblast_to_npc(&mut npc, hit, dir_unit);
+            }
+        }
+
+        for (p_entity, _, tf, med) in &unseated_players {
+            if med.0.life_state == LifeState::Dead {
+                continue;
+            }
+            let torso_y = if matches!(med.0.life_state, LifeState::Downed { .. }) {
+                0.45
+            } else {
+                1.0
+            };
+            let torso = glam::DVec3::new(
+                tf.translation.x,
+                tf.translation.y + torso_y,
+                tf.translation.z,
+            );
+            if let Some(hit) = evaluate_backblast_cone(
+                bb.origin,
+                dir_unit,
+                bb.length_m,
+                bb.half_angle_deg,
+                bb.max_infantry_dmg,
+                torso,
+            ) && hit.damage >= 1.0
+            {
+                med_damage.write(PlayerMedicalDamageEvent {
+                    player: p_entity,
+                    zone: BodyZone::Thorax,
+                    damage: hit.damage,
+                    is_explosive: true,
+                    impulse: hit.impulse.to_array(),
+                });
+            }
+        }
+
+        let break_range = if bb.block_break_range_m.is_finite() {
+            bb.block_break_range_m
+                .min(bb.length_m)
+                .clamp(0.0, BACKBLAST_MAX_BLOCK_RANGE_M)
+        } else {
+            0.0
         };
-        active.0.push(ActiveProjectile {
-            id,
-            owner_vehicle_id: req.owner_vehicle_id,
-            shooter_player: req.shooter_player,
-            shell: req.shell.clone(),
-            state,
-            seed: req.seed,
-            bounces: 0,
-            is_fragment: false,
-            ignore_vehicle_id: None,
-            max_age_s: SHELL_MAX_AGE_S,
-        });
+        if break_range > 0.0
+            && let (Some(dim_view), Some(blocks_ref)) = (view.as_ref(), blocks.as_deref())
+        {
+            let tip = bb.origin + dir_d * f64::from(break_range);
+            let pad = (f64::from(break_range) * f64::from(half_angle_rad.sin())).ceil() as i32 + 1;
+            let min_x = (bb.origin.x.min(tip.x).floor() as i32).saturating_sub(pad);
+            let max_x = (bb.origin.x.max(tip.x).floor() as i32).saturating_add(pad);
+            let min_y = (bb.origin.y.min(tip.y).floor() as i32).saturating_sub(pad);
+            let max_y = (bb.origin.y.max(tip.y).floor() as i32).saturating_add(pad);
+            let min_z = (bb.origin.z.min(tip.z).floor() as i32).saturating_sub(pad);
+            let max_z = (bb.origin.z.max(tip.z).floor() as i32).saturating_add(pad);
+
+            let mut dirty_bounds: Option<(i32, i32, i32, i32)> = None;
+            for x in min_x..=max_x {
+                for y in min_y..=max_y {
+                    for z in min_z..=max_z {
+                        let pos = [x, y, z];
+                        if tick_broken.as_deref().is_some_and(|tb| tb.0.contains(&pos)) {
+                            continue;
+                        }
+                        let center = glam::DVec3::new(
+                            f64::from(x) + 0.5,
+                            f64::from(y) + 0.5,
+                            f64::from(z) + 0.5,
+                        );
+                        if point_in_backblast_cone(bb.origin, dir_d, break_range, min_cos, center)
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        let Ok(state_id) = dim_view.block(BlockPos::new(x, y, z)) else {
+                            continue;
+                        };
+                        let strength = classify_block_strength(blocks_ref, state_id);
+                        if !matches!(
+                            strength,
+                            BlockStrengthClass::Fragile | BlockStrengthClass::WoodFence
+                        ) {
+                            continue;
+                        }
+                        if let Some(j) = journal.as_deref_mut() {
+                            j.0.record_block(pos, u32::from(state_id.number()));
+                        }
+                        if let Some(tb) = tick_broken.as_deref_mut() {
+                            tb.0.insert(pos);
+                        }
+                        sets.write(BlockSetRequest {
+                            dimension: *dimension,
+                            pos: BlockPos::new(x, y, z),
+                            new_state: BlockStateId::AIR,
+                            flags: BlockUpdateFlags::CLIENTS,
+                            recursion_left: 0,
+                        });
+                        dirty_bounds = Some(match dirty_bounds {
+                            Some((lo_x, lo_z, hi_x, hi_z)) => {
+                                (lo_x.min(x), lo_z.min(z), hi_x.max(x), hi_z.max(z))
+                            }
+                            None => (x, z, x, z),
+                        });
+                    }
+                }
+            }
+            if let (Some(atlas), Some((lo_x, lo_z, hi_x, hi_z))) =
+                (map_atlas.as_deref_mut(), dirty_bounds)
+            {
+                atlas.mark_dirty_rect(lo_x, lo_z, hi_x, hi_z);
+            }
+        }
+
+        let intensity = if bb.intensity.is_finite() {
+            bb.intensity.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
         broadcast_sector0(
             &mut packets,
-            players.iter().map(|o| o.0),
-            &ServerMessage::ProjectileSpawn(spawn_msg),
+            sessions.iter().copied(),
+            &ServerMessage::BackblastEvent(BackblastEventMsg {
+                vehicle_id: bb.vehicle_id,
+                origin: bb.origin.to_array(),
+                dir: dir_unit.to_array(),
+                length_m: bb.length_m,
+                half_angle_deg: bb.half_angle_deg,
+                intensity,
+            }),
         );
     }
 }
@@ -288,10 +907,13 @@ fn spawn_shrapnel_fragments(
     out: &mut Vec<ActiveProjectile>,
 ) {
     let (base_count, min_spd, max_spd, drag) = match shell.kind {
-        ShellKind::He => (14_usize, 240.0_f32, 380.0_f32, 0.008_f32),
+        ShellKind::He
+        | ShellKind::Rocket
+        | ShellKind::GuidedRocket
+        | ShellKind::GuidedArtillery => (14_usize, 240.0_f32, 380.0_f32, 0.008_f32),
         ShellKind::Heat => (8_usize, 200.0_f32, 320.0_f32, 0.008_f32),
         ShellKind::Apfsds | ShellKind::Aphe => (4_usize, 180.0_f32, 260.0_f32, 0.009_f32),
-        ShellKind::Bullet => return,
+        ShellKind::Bullet | ShellKind::SmokeShell => return,
     };
     let budget = MAX_ACTIVE_FRAGMENTS.saturating_sub(existing_fragments + out.len());
     let count = base_count.min(budget);
@@ -334,6 +956,7 @@ fn spawn_shrapnel_fragments(
         out.push(ActiveProjectile {
             id: frag_id,
             owner_vehicle_id,
+            owner_team_id: TEAM_FRIENDLY,
             shooter_player: None,
             shell: shell.clone(),
             state,
@@ -344,6 +967,166 @@ fn spawn_shrapnel_fragments(
             max_age_s: FRAGMENT_MAX_AGE_S,
         });
     }
+}
+
+fn mark_atlas_crater_dirty(atlas: &mut MapSurfaceAtlas, center: glam::DVec3, blast_power: f32) {
+    if !center.is_finite() || !blast_power.is_finite() || blast_power <= 0.0 {
+        return;
+    }
+    let cx = center.x.floor() as i32;
+    let cz = center.z.floor() as i32;
+    let r = (blast_power.ceil() as i32).clamp(1, 32).saturating_add(1);
+    atlas.mark_dirty_rect(
+        cx.saturating_sub(r),
+        cz.saturating_sub(r),
+        cx.saturating_add(r),
+        cz.saturating_add(r),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_shell_explosion(
+    explosions: &mut MessageWriter<ExplosionRequest>,
+    map_atlas: Option<&mut MapSurfaceAtlas>,
+    center: glam::DVec3,
+    blast_power: f32,
+    blast_radius_m: f32,
+    max_crater_depth: i32,
+    exclude_player: Option<Entity>,
+    shielded_footprint: Option<ShieldedVehicleFootprint>,
+) {
+    explosions.write(ExplosionRequest {
+        center,
+        blast_power,
+        blast_radius_m,
+        max_crater_depth,
+        exclude_player,
+        shielded_footprint,
+    });
+    if let Some(atlas) = map_atlas {
+        mark_atlas_crater_dirty(atlas, center, blast_power);
+    }
+}
+
+fn build_smoke_shell_cloud(
+    next_ids: &mut NextIds,
+    owner_vehicle_id: u32,
+    shell: &ShellDef,
+    impact_pos: glam::DVec3,
+) -> Option<(SmokeCloudEntry, SmokeCloudMsg)> {
+    if !impact_pos.is_finite()
+        || !shell.smoke_cloud_radius_m.is_finite()
+        || shell.smoke_cloud_radius_m <= 0.0
+        || !shell.smoke_cloud_duration_s.is_finite()
+        || shell.smoke_cloud_duration_s <= 0.0
+    {
+        return None;
+    }
+    let cloud_id = next_ids.alloc_smoke();
+    let velocity = glam::Vec3::new(0.0, 0.45, 0.0);
+    let msg = SmokeCloudMsg {
+        cloud_id,
+        vehicle_id: owner_vehicle_id,
+        center: impact_pos.to_array(),
+        velocity: velocity.to_array(),
+        radius_m: shell.smoke_cloud_radius_m,
+        duration_s: shell.smoke_cloud_duration_s,
+        blocks_thermal: shell.smoke_blocks_thermal,
+    };
+    let entry = SmokeCloudEntry {
+        cloud_id,
+        vehicle_id: owner_vehicle_id,
+        center: impact_pos,
+        velocity,
+        radius_m: msg.radius_m,
+        remaining_s: msg.duration_s,
+        blocks_thermal: msg.blocks_thermal,
+    };
+    Some((entry, msg))
+}
+
+fn spawn_smoke_shell_cloud(
+    next_ids: &mut NextIds,
+    smoke_clouds: Option<&mut SmokeClouds>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    owner_vehicle_id: u32,
+    shell: &ShellDef,
+    impact_pos: glam::DVec3,
+) {
+    let Some((entry, msg)) = build_smoke_shell_cloud(next_ids, owner_vehicle_id, shell, impact_pos)
+    else {
+        return;
+    };
+    if let Some(clouds) = smoke_clouds {
+        clouds.0.push(entry);
+    }
+    broadcast_sector0(
+        packets,
+        sessions.iter().copied(),
+        &ServerMessage::SmokeCloud(msg),
+    );
+}
+
+fn is_unloaded_ground_column(view: Option<&DimensionView<'_>>, x: i32, z: i32) -> bool {
+    let Some(dim_view) = view else {
+        return true;
+    };
+    dim_view
+        .block(BlockPos::new(x, GROUND_SURFACE_Y - 1, z))
+        .is_err()
+}
+
+fn unloaded_ground_hit(
+    prev_pos: glam::DVec3,
+    pos: glam::DVec3,
+    seg_len: f64,
+    is_chunk_unloaded: impl FnOnce(i32, i32) -> bool,
+) -> Option<VoxelRayHit> {
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    if !prev_pos.is_finite() || !pos.is_finite() || pos.y > ground_y {
+        return None;
+    }
+    let (hit_dist, hit_pos) = if prev_pos.y >= ground_y {
+        let dy = prev_pos.y - pos.y;
+        let frac = if dy > 1e-9 {
+            ((prev_pos.y - ground_y) / dy).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let seg = pos - prev_pos;
+        (
+            seg_len * frac,
+            glam::DVec3::new(
+                prev_pos.x + seg.x * frac,
+                ground_y,
+                prev_pos.z + seg.z * frac,
+            ),
+        )
+    } else if pos.y <= prev_pos.y {
+        (0.0, glam::DVec3::new(prev_pos.x, ground_y, prev_pos.z))
+    } else {
+        return None;
+    };
+    let bx = hit_pos.x.floor() as i32;
+    let bz = hit_pos.z.floor() as i32;
+    if !is_chunk_unloaded(bx, bz) {
+        return None;
+    }
+    Some(VoxelRayHit {
+        dist: hit_dist,
+        pos: hit_pos,
+        voxel: [bx, GROUND_SURFACE_Y - 1, bz],
+        normal: glam::Vec3::Y,
+    })
+}
+
+#[derive(SystemParam)]
+pub struct BallisticsAuxParams<'w> {
+    intel: Option<Res<'w, TacticalIntelState>>,
+    map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
+    smoke_clouds: Option<ResMut<'w, SmokeClouds>>,
+    guided_timer: Option<ResMut<'w, GuidedUpdateTimer>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,8 +1145,12 @@ pub fn step_projectiles(
     mut explosions: MessageWriter<ExplosionRequest>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut aux: BallisticsAuxParams<'_>,
 ) {
     if active.0.is_empty() {
+        if let Some(timer) = aux.guided_timer.as_deref_mut() {
+            timer.0 = 0.0;
+        }
         return;
     }
 
@@ -380,19 +1167,7 @@ pub fn step_projectiles(
         .iter()
         .filter_map(|(veh_entity, v)| {
             let (spec, geo) = (catalog.get(&v.spec_id)?, catalog.geo(&v.spec_id)?);
-            let mut bones = BoneWorldTransforms::from_vehicle_pose(
-                geo,
-                spec,
-                v.chassis.pos,
-                v.chassis.rotation(),
-                v.turret.yaw_rad,
-                v.turret.pitch_rad,
-                v.turret.rcws_yaw_rad,
-                v.turret.rcws_pitch_rad,
-            );
-            if v.damage.turret_detached {
-                bones.remove_bone_subtree(geo, &spec.turret.yaw_bone);
-            }
+            let bones = compute_vehicle_bones(geo, spec, v);
             Some(CachedVehiclePose {
                 entity: veh_entity,
                 id: v.id,
@@ -416,7 +1191,21 @@ pub fn step_projectiles(
         if !proj.state.alive {
             continue;
         }
-        step_projectile(&mut proj.state, dt);
+        let active_laser_spot = proj
+            .state
+            .guidance
+            .as_ref()
+            .filter(|g| g.mode == GuidanceMode::LaserDesignatorPn)
+            .and_then(|g| {
+                aux.intel.as_deref().and_then(|intel| {
+                    intel.nearest_laser_spot(
+                        proj.owner_team_id,
+                        g.target_pos,
+                        f64::from(g.laser_capture_radius_m),
+                    )
+                })
+            });
+        let _ = step_guided_projectile(&mut proj.state, dt, active_laser_spot);
         let seg = proj.state.pos - proj.state.prev_pos;
         let seg_len = seg.length();
         if seg_len <= 1e-9 || !seg_len.is_finite() {
@@ -428,8 +1217,8 @@ pub fn step_projectiles(
         let seg_dir = seg / seg_len;
         let impact_speed = proj.state.vel.length() as f32;
 
-        // Earliest voxel terrain hit up to seg_len.
-        let best_voxel = match (view.as_ref(), blocks.as_deref()) {
+        // Earliest voxel terrain hit up to seg_len, with superflat y = -60 fallback for unloaded chunks.
+        let loaded_voxel = match (view.as_ref(), blocks.as_deref()) {
             (Some(dim_view), Some(blocks_ref)) => raycast_voxels(
                 dim_view,
                 blocks_ref,
@@ -439,6 +1228,16 @@ pub fn step_projectiles(
                 seg_len,
             ),
             _ => None,
+        };
+        let fallback_ground =
+            unloaded_ground_hit(proj.state.prev_pos, proj.state.pos, seg_len, |bx, bz| {
+                is_unloaded_ground_column(view.as_ref(), bx, bz)
+            });
+        let best_voxel = match (loaded_voxel, fallback_ground) {
+            (Some(v), Some(g)) => Some(if v.dist <= g.dist { v } else { g }),
+            (Some(v), None) => Some(v),
+            (None, Some(g)) => Some(g),
+            (None, None) => None,
         };
 
         // Earliest unseated player hit.
@@ -940,8 +1739,18 @@ pub fn step_projectiles(
                         }
 
                         if outcome.ricochet_vel.is_none() {
-                            if matches!(proj.shell.kind, ShellKind::He | ShellKind::Heat)
-                                && proj.shell.explosive_mass_kg > 0.25
+                            if proj.shell.kind == ShellKind::SmokeShell {
+                                spawn_smoke_shell_cloud(
+                                    &mut next_ids,
+                                    aux.smoke_clouds.as_deref_mut(),
+                                    &mut packets,
+                                    &sessions,
+                                    proj.owner_vehicle_id,
+                                    &proj.shell,
+                                    entry_world,
+                                );
+                            } else if let Some((blast_power, max_crater_depth)) =
+                                shell_explosion_params(&proj.shell)
                             {
                                 // Localized HE/HEAT blast knocks off nearby exterior decorative parts
                                 // (bustle bars, smoke tubes, louvers) without stripping the opposite side.
@@ -963,21 +1772,22 @@ pub fn step_projectiles(
                                 let fwd_xz = glam::Vec2::new(fwd_w.x, fwd_w.z)
                                     .normalize_or(glam::Vec2::NEG_Y);
                                 let half = vehicle_hull_half_extents_m(spec);
-                                explosions.write(ExplosionRequest {
-                                    center: entry_world,
-                                    blast_power: (proj.shell.explosive_mass_kg * 1.4)
-                                        .clamp(2.5, 8.0),
-                                    blast_radius_m: proj.shell.blast_radius_m,
-                                    max_crater_depth: 3,
-                                    exclude_player: None,
-                                    shielded_footprint: Some(ShieldedVehicleFootprint {
+                                emit_shell_explosion(
+                                    &mut explosions,
+                                    aux.map_atlas.as_deref_mut(),
+                                    entry_world,
+                                    blast_power,
+                                    proj.shell.blast_radius_m,
+                                    max_crater_depth,
+                                    None,
+                                    Some(ShieldedVehicleFootprint {
                                         center_xz: [target.chassis.pos.x, target.chassis.pos.z],
                                         right_xz: [right_xz.x, right_xz.y],
                                         fwd_xz: [fwd_xz.x, fwd_xz.y],
                                         half_xz: [half.x, half.z],
                                         max_ground_y: (target.chassis.pos.y - 0.15).floor() as i32,
                                     }),
-                                });
+                                );
                             }
                             spawn_shrapnel_fragments(
                                 &mut next_ids,
@@ -1000,18 +1810,20 @@ pub fn step_projectiles(
                             proj.state.pos = entry_world + norm.as_dvec3() * 0.08;
                             proj.state.prev_pos = proj.state.pos;
                             proj.state.vel = refl_vel;
+                            proj.state.motor_remaining_s = 0.0;
+                            proj.state.motor_accel_mps2 = 0.0;
+                            proj.state.guidance = None;
                             proj.bounces += 1;
                             broadcast_sector0(
                                 &mut packets,
                                 sessions.iter().copied(),
-                                &ServerMessage::ProjectileSpawn(ProjectileSpawnMsg {
-                                    projectile_id: new_id,
-                                    owner_vehicle_id: proj.owner_vehicle_id,
-                                    shell_id: proj.shell.id.clone(),
-                                    origin: proj.state.pos.to_array(),
-                                    velocity: proj.state.vel.as_vec3().to_array(),
-                                    caliber_mm: proj.shell.caliber_mm,
-                                }),
+                                &ServerMessage::ProjectileSpawn(build_projectile_spawn_msg(
+                                    new_id,
+                                    proj.owner_vehicle_id,
+                                    &proj.shell,
+                                    &proj.state,
+                                    true,
+                                )),
                             );
                         } else {
                             proj.state.alive = false;
@@ -1034,18 +1846,29 @@ pub fn step_projectiles(
                     impact_speed.max(1.0),
                     proj.seed,
                 );
-                if proj.shell.blast_radius_m > 0.0
-                    && (matches!(proj.shell.kind, ShellKind::He | ShellKind::Heat)
-                        || proj.shell.explosive_mass_kg > 0.25)
+                if proj.shell.kind == ShellKind::SmokeShell {
+                    spawn_smoke_shell_cloud(
+                        &mut next_ids,
+                        aux.smoke_clouds.as_deref_mut(),
+                        &mut packets,
+                        &sessions,
+                        proj.owner_vehicle_id,
+                        &proj.shell,
+                        hit_pos,
+                    );
+                } else if let Some((blast_power, max_crater_depth)) =
+                    shell_explosion_params(&proj.shell)
                 {
-                    explosions.write(ExplosionRequest {
-                        center: hit_pos,
-                        blast_power: (proj.shell.explosive_mass_kg * 1.4).clamp(2.5, 8.0),
-                        blast_radius_m: proj.shell.blast_radius_m,
-                        max_crater_depth: 3,
-                        exclude_player: None,
-                        shielded_footprint: None,
-                    });
+                    emit_shell_explosion(
+                        &mut explosions,
+                        aux.map_atlas.as_deref_mut(),
+                        hit_pos,
+                        blast_power,
+                        proj.shell.blast_radius_m,
+                        max_crater_depth,
+                        None,
+                        None,
+                    );
                 }
                 broadcast_sector0(
                     &mut packets,
@@ -1088,20 +1911,33 @@ pub fn step_projectiles(
                     player: p_entity,
                     zone: hit_zone,
                     damage: base_dmg,
-                    is_explosive: proj.shell.explosive_mass_kg > 0.1,
+                    is_explosive: proj.shell.kind != ShellKind::SmokeShell
+                        && proj.shell.explosive_mass_kg > 0.1,
                     impulse: (seg_dir.as_vec3() * 3.5 + glam::Vec3::Y * 1.5).to_array(),
                 });
-                if proj.shell.blast_radius_m > 0.0
-                    && (proj.shell.kind == ShellKind::He || proj.shell.explosive_mass_kg > 0.25)
+                if proj.shell.kind == ShellKind::SmokeShell {
+                    spawn_smoke_shell_cloud(
+                        &mut next_ids,
+                        aux.smoke_clouds.as_deref_mut(),
+                        &mut packets,
+                        &sessions,
+                        proj.owner_vehicle_id,
+                        &proj.shell,
+                        hit_pos,
+                    );
+                } else if let Some((blast_power, max_crater_depth)) =
+                    shell_explosion_params(&proj.shell)
                 {
-                    explosions.write(ExplosionRequest {
-                        center: hit_pos,
-                        blast_power: (proj.shell.explosive_mass_kg * 1.4).clamp(2.5, 8.0),
-                        blast_radius_m: proj.shell.blast_radius_m,
-                        max_crater_depth: 3,
-                        exclude_player: Some(p_entity),
-                        shielded_footprint: None,
-                    });
+                    emit_shell_explosion(
+                        &mut explosions,
+                        aux.map_atlas.as_deref_mut(),
+                        hit_pos,
+                        blast_power,
+                        proj.shell.blast_radius_m,
+                        max_crater_depth,
+                        Some(p_entity),
+                        None,
+                    );
                 }
                 broadcast_sector0(
                     &mut packets,
@@ -1117,15 +1953,30 @@ pub fn step_projectiles(
                 proj.state.alive = false;
             }
         } else if let Some(vhit) = best_voxel {
-            let kind = if proj.shell.kind == ShellKind::He || proj.shell.explosive_mass_kg > 0.25 {
-                explosions.write(ExplosionRequest {
-                    center: vhit.pos,
-                    blast_power: (proj.shell.explosive_mass_kg * 1.4).clamp(2.5, 8.0),
-                    blast_radius_m: proj.shell.blast_radius_m,
-                    max_crater_depth: 3,
-                    exclude_player: None,
-                    shielded_footprint: None,
-                });
+            let kind = if proj.shell.kind == ShellKind::SmokeShell {
+                spawn_smoke_shell_cloud(
+                    &mut next_ids,
+                    aux.smoke_clouds.as_deref_mut(),
+                    &mut packets,
+                    &sessions,
+                    proj.owner_vehicle_id,
+                    &proj.shell,
+                    vhit.pos,
+                );
+                ImpactKind::NonPenetration
+            } else if let Some((blast_power, max_crater_depth)) =
+                shell_explosion_params(&proj.shell)
+            {
+                emit_shell_explosion(
+                    &mut explosions,
+                    aux.map_atlas.as_deref_mut(),
+                    vhit.pos,
+                    blast_power,
+                    proj.shell.blast_radius_m,
+                    max_crater_depth,
+                    None,
+                    None,
+                );
                 ImpactKind::TerrainBlast
             } else {
                 ImpactKind::NonPenetration
@@ -1173,5 +2024,461 @@ pub fn step_projectiles(
     }
 
     active.0.retain(|p| p.state.alive);
+    if let Some(timer) = aux.guided_timer.as_deref_mut()
+        && tick_guided_batch_timer(&mut timer.0, dt)
+    {
+        let updates = collect_guided_projectile_updates(&active.0);
+        if !updates.is_empty() {
+            broadcast_sector0(
+                &mut packets,
+                sessions.iter().copied(),
+                &ServerMessage::ProjectileUpdateBatch(ProjectileUpdateBatchMsg { updates }),
+            );
+        }
+    }
     active.0.extend(spawned_fragments);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY, TacticalIntelState};
+    use crate::map_atlas::{DEFAULT_GROUND_Y, MapSurfaceAtlas, flat_ground_cell};
+    use glam::{DVec3, Vec3};
+    use sector0_ballistics::{
+        ActiveGuidance, GuidanceFlightPhase, IndirectArc, IndirectSolveInput,
+        aim_dir_from_yaw_pitch, solve_indirect_ballistics, step_guided_projectile,
+    };
+    use sector0_data::vehicle::{VehicleSpec, parse_vehicle_spec};
+    use sector0_protocol::{decode_server, encode_server};
+
+    const ABRAMS_JSON: &str =
+        include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json");
+    const T90M_JSON: &str =
+        include_str!("../../../assets/vehicles/t90m_proryv/t90m_proryv.sector0.json");
+    const LEO2A7V_JSON: &str =
+        include_str!("../../../assets/vehicles/leopard_2a7v/leopard_2a7v.sector0.json");
+    const T72B3_JSON: &str = include_str!("../../../assets/vehicles/t72b3/t72b3.sector0.json");
+    const T55AM_JSON: &str = include_str!("../../../assets/vehicles/t55am/t55am.sector0.json");
+    const PZH_JSON: &str = include_str!("../../../assets/vehicles/pzh_2000/pzh_2000.sector0.json");
+    const MSTA_JSON: &str =
+        include_str!("../../../assets/vehicles/msta_s_2s19m2/msta_s_2s19m2.sector0.json");
+    const GRAD_JSON: &str =
+        include_str!("../../../assets/vehicles/bm21_grad/bm21_grad.sector0.json");
+    const HIMARS_JSON: &str =
+        include_str!("../../../assets/vehicles/m142_himars/m142_himars.sector0.json");
+
+    fn load_spec(json: &str) -> VehicleSpec {
+        parse_vehicle_spec(json).expect("vehicle spec must parse")
+    }
+
+    fn assert_explosion_params(
+        spec: &VehicleSpec,
+        shell_id: &str,
+        expected_power: f32,
+        expected_depth: i32,
+    ) {
+        let shell = spec
+            .find_shell(shell_id)
+            .unwrap_or_else(|| panic!("missing shell {shell_id} in {}", spec.id));
+        let (power, depth) = shell_explosion_params(shell)
+            .unwrap_or_else(|| panic!("{shell_id} should produce explosion params"));
+        assert!(
+            (power - expected_power).abs() < 1e-3,
+            "{shell_id}: expected power {expected_power}, got {power}"
+        );
+        assert_eq!(depth, expected_depth, "{shell_id}: depth mismatch");
+    }
+
+    #[test]
+    fn shell_explosion_params_matches_all_nine_vehicles_and_skips_smoke_shell() {
+        let abrams = load_spec(ABRAMS_JSON);
+        let t90m = load_spec(T90M_JSON);
+        let leo = load_spec(LEO2A7V_JSON);
+        let t72 = load_spec(T72B3_JSON);
+        let t55 = load_spec(T55AM_JSON);
+        let pzh = load_spec(PZH_JSON);
+        let msta = load_spec(MSTA_JSON);
+        let grad = load_spec(GRAD_JSON);
+        let himars = load_spec(HIMARS_JSON);
+
+        // MBT HE & HEAT rounds across all 5 MBTs.
+        assert_explosion_params(&abrams, "m908_he", 4.76, 3);
+        assert_explosion_params(&abrams, "m830a1", 3.36, 3);
+        assert_explosion_params(&t90m, "3of26_he", 4.76, 3);
+        assert_explosion_params(&t90m, "3bk29m_heat", 2.66, 3);
+        assert_explosion_params(&leo, "dm11_he", 4.20, 3);
+        assert_explosion_params(&leo, "dm12a1_heat", 3.08, 3);
+        assert_explosion_params(&t72, "3of26_he", 4.76, 3);
+        assert_explosion_params(&t72, "3bk18m_heat", 2.50, 3);
+        assert_explosion_params(&t55, "of412_he", 2.50, 3);
+        assert_explosion_params(&t55, "3bk17m_heat", 2.50, 3);
+
+        // Artillery & MLRS warheads across all 4 indirect-fire vehicles.
+        assert_explosion_params(&grad, "9m22u_122_rocket", 8.84, 3);
+        assert_explosion_params(&msta, "3of39_krasnopol_152", 8.96, 3);
+        assert_explosion_params(&msta, "3of45_152_he", 10.40, 4);
+        assert_explosion_params(&pzh, "m982_excalibur_155", 9.88, 4);
+        assert_explosion_params(&pzh, "l15a2_155_he", 10.92, 4);
+        assert_explosion_params(&himars, "m31_227_gmlrs", 11.96, 4);
+
+        // Smoke shells, kinetic APFSDS, APHE, and MG bullets (including 12.7mm with 0.002 kg) must return None.
+        let dm105 = pzh.find_shell("dm105_155_smoke").unwrap();
+        let d4_smoke = msta.find_shell("3d4_152_smoke").unwrap();
+        assert_eq!(shell_explosion_params(dm105), None);
+        assert_eq!(shell_explosion_params(d4_smoke), None);
+        let mut ids = NextIds::default();
+        let (cloud_entry, cloud_msg) =
+            build_smoke_shell_cloud(&mut ids, 1, dm105, DVec3::new(10.0, -60.0, -400.0))
+                .expect("DM105 SmokeShell must spawn a thermal-blocking cloud");
+        assert!((cloud_entry.radius_m - 16.0).abs() < 1e-4);
+        assert!((cloud_entry.remaining_s - 40.0).abs() < 1e-4);
+        assert!(cloud_entry.blocks_thermal);
+        assert!(encode_server(&ServerMessage::SmokeCloud(cloud_msg)).is_ok());
+        assert_eq!(
+            shell_explosion_params(abrams.find_shell("m829a4").unwrap()),
+            None
+        );
+        assert_eq!(
+            shell_explosion_params(abrams.find_shell("127x99_m33").unwrap()),
+            None
+        );
+        assert_eq!(
+            shell_explosion_params(t55.find_shell("br412d_aphe").unwrap()),
+            None
+        );
+
+        // Non-finite explosive mass is safely ignored.
+        let mut bad = pzh.find_shell("l15a2_155_he").unwrap().clone();
+        bad.explosive_mass_kg = f32::NAN;
+        assert_eq!(shell_explosion_params(&bad), None);
+    }
+
+    #[test]
+    fn long_flight_artillery_shell_survives_past_6s_and_guided_batch_encodes_phases() {
+        let abrams = load_spec(ABRAMS_JSON);
+        let pzh = load_spec(PZH_JSON);
+        let msta = load_spec(MSTA_JSON);
+        let himars = load_spec(HIMARS_JSON);
+
+        let tank_he = abrams.find_shell("m908_he").unwrap();
+        let pzh_he = pzh.find_shell("l15a2_155_he").unwrap();
+        let gmlrs = himars.find_shell("m31_227_gmlrs").unwrap();
+        let krasnopol = msta.find_shell("3of39_krasnopol_152").unwrap();
+
+        assert!((shell_max_age_s(tank_he) - 6.0).abs() < 1e-4);
+        assert!((shell_max_age_s(pzh_he) - 45.0).abs() < 1e-4);
+        assert!((shell_max_age_s(krasnopol) - 50.0).abs() < 1e-4);
+        assert!((shell_max_age_s(gmlrs) - 60.0).abs() < 1e-4);
+
+        // Solve a 1200 m off-cab GMLRS trajectory and construct an ActiveProjectile with motor + GPS guidance.
+        let origin = DVec3::new(0.0, f64::from(GROUND_SURFACE_Y) + 3.0, 0.0);
+        let target = DVec3::new(848.528, f64::from(GROUND_SURFACE_Y), -848.528);
+        let sol = solve_indirect_ballistics(
+            &himars,
+            gmlrs,
+            &IndirectSolveInput {
+                origin,
+                target,
+                hull_yaw_rad: 0.0,
+                arc: IndirectArc::Low,
+                charge_index: None,
+                is_deployed: true,
+                jack_disabled: false,
+                fcc_disabled: false,
+                aim_bloom: 1.0,
+            },
+            |_, _| None,
+        );
+        assert!(
+            sol.feasible,
+            "1200 m off-cab GMLRS solution must be feasible: {sol:?}"
+        );
+        let dir = aim_dir_from_yaw_pitch(sol.target_world_yaw_rad, sol.target_pitch_rad);
+        let pending = PendingProjectileSpawn::from_shell(1, None, gmlrs.clone(), origin, dir, 1);
+        assert_eq!(pending.owner_team_id, TEAM_FRIENDLY);
+        assert!((pending.motor_burn_s - 2.8).abs() < 1e-4);
+        assert!((pending.motor_accel_mps2 - 72.0).abs() < 1e-4);
+
+        let gdef = gmlrs.guidance.as_ref().expect("GMLRS guidance");
+        let active_guidance = ActiveGuidance {
+            mode: gdef.mode,
+            target_pos: target,
+            cep_bias: DVec3::ZERO,
+            nav_constant: gdef.nav_constant,
+            max_lat_accel_mps2: gdef.max_lat_accel_mps2,
+            midcourse_lat_accel_mps2: gdef.midcourse_lat_accel_mps2,
+            terminal_dive_angle_deg: gdef.terminal_dive_angle_deg,
+            terminal_gate_height_m: gdef.terminal_gate_height_m,
+            laser_capture_radius_m: gdef.laser_capture_radius_m,
+            expected_flight_time_s: sol.flight_time_s,
+            phase: GuidanceFlightPhase::Boost,
+            gate_passed: false,
+        };
+        let state = ProjectileState::from_shell(origin, dir, gmlrs).with_guidance(active_guidance);
+        let spawn_msg = build_projectile_spawn_msg(77, 1, gmlrs, &state, false);
+        assert!((spawn_msg.drag_coeff - gmlrs.drag_coeff).abs() < 1e-6);
+        assert!((spawn_msg.motor_burn_s - 2.8).abs() < 1e-4);
+        assert!((spawn_msg.motor_accel_mps2 - 72.0).abs() < 1e-4);
+        assert_eq!(spawn_msg.guidance_mode, 1);
+        assert_eq!(spawn_msg.projectile_model_id, "rocket_227_gmlrs");
+        assert!(encode_server(&ServerMessage::ProjectileSpawn(spawn_msg)).is_ok());
+
+        let mut gmlrs_proj = ActiveProjectile {
+            id: 77,
+            owner_vehicle_id: 1,
+            owner_team_id: TEAM_FRIENDLY,
+            shooter_player: None,
+            shell: gmlrs.clone(),
+            state,
+            seed: 1,
+            bounces: 0,
+            is_fragment: false,
+            ignore_vehicle_id: None,
+            max_age_s: shell_max_age_s(gmlrs),
+        };
+        // Also keep a regular tank shell alongside it to prove unguided shells are excluded from 0x13.
+        let tank_proj = ActiveProjectile {
+            id: 78,
+            owner_vehicle_id: 1,
+            owner_team_id: TEAM_FRIENDLY,
+            shooter_player: None,
+            shell: tank_he.clone(),
+            state: ProjectileState::from_shell(origin, DVec3::NEG_Z, tank_he),
+            seed: 2,
+            bounces: 0,
+            is_fragment: false,
+            ignore_vehicle_id: None,
+            max_age_s: shell_max_age_s(tank_he),
+        };
+
+        let mut timer = 0.0_f32;
+        let mut saw_phases = [false; 3];
+        let mut survived_past_6s = false;
+        let mut batch_count = 0_u32;
+        let mut hit_unloaded_ground = false;
+
+        for _ in 0..800 {
+            let _ = step_guided_projectile(&mut gmlrs_proj.state, FIXED_TICK_DT_S, None);
+            if gmlrs_proj.state.age_s > 6.5 && gmlrs_proj.state.alive {
+                survived_past_6s = true;
+            }
+            let seg = gmlrs_proj.state.pos - gmlrs_proj.state.prev_pos;
+            if let Some(vhit) = unloaded_ground_hit(
+                gmlrs_proj.state.prev_pos,
+                gmlrs_proj.state.pos,
+                seg.length(),
+                |_, _| true,
+            ) {
+                assert!((vhit.pos.y - f64::from(GROUND_SURFACE_Y)).abs() < 1e-6);
+                assert_eq!(vhit.normal, Vec3::Y);
+                hit_unloaded_ground = true;
+                break;
+            }
+            if tick_guided_batch_timer(&mut timer, FIXED_TICK_DT_S) {
+                let updates =
+                    collect_guided_projectile_updates(&[gmlrs_proj.clone(), tank_proj.clone()]);
+                assert_eq!(updates.len(), 1, "only guided/motor projectiles enter 0x13");
+                assert_eq!(updates[0].projectile_id, 77);
+                saw_phases[usize::from(updates[0].flight_phase)] = true;
+                batch_count += 1;
+                let msg =
+                    ServerMessage::ProjectileUpdateBatch(ProjectileUpdateBatchMsg { updates });
+                let encoded = encode_server(&msg).expect("0x13 batch encodes");
+                assert_eq!(decode_server(&encoded).expect("0x13 batch decodes"), msg);
+            }
+        }
+        assert!(
+            survived_past_6s,
+            "artillery/MLRS round must survive past 6.0 s"
+        );
+        assert!(
+            hit_unloaded_ground,
+            "long-range round must hit unloaded flat ground at y = -60"
+        );
+        assert!(
+            batch_count >= 25,
+            "5 Hz timer should emit frequent batches, got {batch_count}"
+        );
+        assert_eq!(
+            saw_phases,
+            [true, true, true],
+            "GMLRS batch updates must record Boost(0), Midcourse(1), and TerminalDive(2)"
+        );
+
+        // Loaded chunks must NOT trigger the unloaded-ground fallback (allows craters below y = -60).
+        assert!(
+            unloaded_ground_hit(
+                DVec3::new(0.0, -59.5, 0.0),
+                DVec3::new(0.0, -61.0, 0.0),
+                1.5,
+                |_, _| false,
+            )
+            .is_none()
+        );
+
+        // Verify MAX_GUIDED_UPDATES cap (32) and Krasnopol allied laser spot lookup.
+        let many: Vec<ActiveProjectile> = (0..40_u32)
+            .map(|i| {
+                let mut p = gmlrs_proj.clone();
+                p.id = 1000 + i;
+                p
+            })
+            .collect();
+        assert_eq!(
+            collect_guided_projectile_updates(&many).len(),
+            MAX_GUIDED_UPDATES
+        );
+
+        let mut intel = TacticalIntelState::default();
+        let laser_target = DVec3::new(10.0, f64::from(GROUND_SURFACE_Y), -600.0);
+        intel.record_laser_spot(1, TEAM_ENEMY, laser_target);
+        assert_eq!(
+            intel.nearest_laser_spot(TEAM_FRIENDLY, laser_target, 45.0),
+            None
+        );
+        intel.record_laser_spot(2, TEAM_FRIENDLY, laser_target);
+        assert_eq!(
+            intel.nearest_laser_spot(TEAM_FRIENDLY, laser_target, 45.0),
+            Some(laser_target)
+        );
+
+        // Verify MapSurfaceAtlas live dirty-rect invalidation on crater center.
+        let mut atlas = MapSurfaceAtlas::default();
+        let _ = atlas
+            .get_or_build_tile(0, 0, |_, _| flat_ground_cell(DEFAULT_GROUND_Y))
+            .expect("tile builds");
+        assert_eq!(atlas.tile_revision(0, 0), Some(1));
+        mark_atlas_crater_dirty(&mut atlas, DVec3::new(12.0, -60.0, 14.0), 10.92);
+        assert_eq!(atlas.tile_revision(0, 0), Some(2));
+    }
+
+    #[test]
+    fn backblast_cone_attenuation_and_angle_filter() {
+        let grad = load_spec(GRAD_JSON);
+        let himars = load_spec(HIMARS_JSON);
+        let grad_bb = grad
+            .indirect_fire
+            .as_ref()
+            .and_then(|f| f.backblast.as_ref())
+            .expect("Grad backblast");
+        let himars_bb = himars
+            .indirect_fire
+            .as_ref()
+            .and_then(|f| f.backblast.as_ref())
+            .expect("HIMARS backblast");
+
+        let origin = DVec3::new(0.0, -58.0, 0.0);
+        let dir = Vec3::Z; // rear jet along +Z
+
+        // 1) Exact power-law attenuation `max_infantry_dmg * (1 - d/L)^1.6` along centerline.
+        let mid_dist = f64::from(grad_bb.length_m) * 0.5;
+        let mid_hit = evaluate_backblast_cone(
+            origin,
+            dir,
+            grad_bb.length_m,
+            grad_bb.half_angle_deg,
+            grad_bb.max_infantry_dmg,
+            origin + DVec3::new(0.0, 0.0, mid_dist),
+        )
+        .expect("centerline target at L/2 must be hit");
+        let expected_mid_atten = 0.5_f32.powf(1.6);
+        assert!((mid_hit.attenuation - expected_mid_atten).abs() < 1e-4);
+        assert!(
+            (mid_hit.damage - grad_bb.max_infantry_dmg * expected_mid_atten).abs() < 1e-3,
+            "expected {}, got {}",
+            grad_bb.max_infantry_dmg * expected_mid_atten,
+            mid_hit.damage
+        );
+        assert!(mid_hit.impulse.length() <= BACKBLAST_MAX_KNOCKBACK_MPS + 1e-4);
+        assert!(mid_hit.impulse.z > 0.0, "knockback must push along jet dir");
+
+        // Close range (0.5 m behind HIMARS) hits hard and clamps knockback <= 9.0 m/s.
+        let close_hit = evaluate_backblast_cone(
+            origin,
+            dir,
+            himars_bb.length_m,
+            himars_bb.half_angle_deg,
+            himars_bb.max_infantry_dmg,
+            origin + DVec3::new(0.0, 0.0, 0.5),
+        )
+        .expect("close target must be hit");
+        assert!(close_hit.damage > 120.0);
+        assert!(close_hit.impulse.length() <= BACKBLAST_MAX_KNOCKBACK_MPS + 1e-4);
+
+        // 2) Angle filter: just inside 25° hits; just outside 25° misses; in front misses; beyond L misses.
+        let inside_angle = 20.0_f64.to_radians();
+        let outside_angle = 30.0_f64.to_radians();
+        let r = 6.0_f64;
+        assert!(
+            evaluate_backblast_cone(
+                origin,
+                dir,
+                grad_bb.length_m,
+                grad_bb.half_angle_deg,
+                grad_bb.max_infantry_dmg,
+                origin + DVec3::new(r * inside_angle.sin(), 0.0, r * inside_angle.cos()),
+            )
+            .is_some()
+        );
+        assert!(
+            evaluate_backblast_cone(
+                origin,
+                dir,
+                grad_bb.length_m,
+                grad_bb.half_angle_deg,
+                grad_bb.max_infantry_dmg,
+                origin + DVec3::new(r * outside_angle.sin(), 0.0, r * outside_angle.cos()),
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_backblast_cone(
+                origin,
+                dir,
+                grad_bb.length_m,
+                grad_bb.half_angle_deg,
+                grad_bb.max_infantry_dmg,
+                origin + DVec3::new(0.0, 0.0, -3.0),
+            )
+            .is_none(),
+            "in front of breech must never be hit"
+        );
+        assert!(
+            evaluate_backblast_cone(
+                origin,
+                dir,
+                grad_bb.length_m,
+                grad_bb.half_angle_deg,
+                grad_bb.max_infantry_dmg,
+                origin + DVec3::new(0.0, 0.0, f64::from(grad_bb.length_m) + 0.5),
+            )
+            .is_none(),
+            "beyond cone length must never be hit"
+        );
+
+        // 3) NPC reaction: close HIMARS backblast kills; mid-range Grad backblast damages & knocks down.
+        let mut close_npc = RagdollNpc::new(1, origin + DVec3::new(0.0, -1.0, 0.5), 0.0);
+        apply_backblast_to_npc(&mut close_npc, close_hit, dir);
+        assert!(close_npc.is_dead());
+        assert_eq!(close_npc.posture, NpcPosture::DeadIntact);
+
+        let mut mid_npc = RagdollNpc::new(2, origin + DVec3::new(0.0, -1.0, mid_dist), 0.0);
+        apply_backblast_to_npc(&mut mid_npc, mid_hit, dir);
+        assert!(!mid_npc.is_dead());
+        assert!(mid_npc.hp < 100.0);
+        assert!(mid_npc.impulse.length() > 0.0 && mid_npc.impulse.length() <= 9.0 + 1e-4);
+
+        // 4) Wire encode/decode roundtrip of BackblastEvent (0x14).
+        let bb_msg = ServerMessage::BackblastEvent(BackblastEventMsg {
+            vehicle_id: 42,
+            origin: origin.to_array(),
+            dir: dir.to_array(),
+            length_m: himars_bb.length_m,
+            half_angle_deg: himars_bb.half_angle_deg,
+            intensity: 1.0,
+        });
+        let encoded = encode_server(&bb_msg).expect("0x14 encodes");
+        assert_eq!(decode_server(&encoded).expect("0x14 decodes"), bb_msg);
+    }
 }

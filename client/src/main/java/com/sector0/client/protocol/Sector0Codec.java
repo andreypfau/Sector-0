@@ -1,5 +1,6 @@
 package com.sector0.client.protocol;
 
+import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
@@ -7,18 +8,31 @@ import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
+import com.sector0.client.protocol.Sector0Messages.DeployToggle;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.FireExtinguisher;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.IndirectAimRequest;
+import com.sector0.client.protocol.Sector0Messages.IndirectFireOrder;
+import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
+import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.LrfPing;
+import com.sector0.client.protocol.Sector0Messages.ManualQuadrantInput;
+import com.sector0.client.protocol.Sector0Messages.MapBlip;
+import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
+import com.sector0.client.protocol.Sector0Messages.MapTileRequestEntry;
+import com.sector0.client.protocol.Sector0Messages.MapTilesRequest;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
+import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
+import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateEntry;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
@@ -30,6 +44,9 @@ import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
+import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
+import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
+import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
@@ -104,6 +121,58 @@ public final class Sector0Codec {
 			}
 			case SmokeDeploy ignored -> w.writeU8(0x04);
 			case FireExtinguisher ignored -> w.writeU8(0x05);
+			case DeployToggle m -> {
+				w.writeU8(0x06);
+				w.writeU32(m.vehicleId());
+				w.writeBool(m.deploy());
+			}
+			case IndirectAimRequest m -> {
+				w.writeU8(0x07);
+				w.writeU32(m.vehicleId());
+				w.writeU8(validateTagMax("mode", m.mode(), 4));
+				w.writeU8(validateTagMax("arc", m.arc(), 1));
+				w.writeU8(validateChargeIndex(m.chargeIndex()));
+				if (m.mrsiRounds() < 0 || m.mrsiRounds() > Sector0Limits.MAX_MRSI_ROUNDS) {
+					throw new Sector0ProtocolException(
+						"limit exceeded for mrsi_rounds: " + m.mrsiRounds() + " > " + Sector0Limits.MAX_MRSI_ROUNDS
+					);
+				}
+				w.writeU8(m.mrsiRounds());
+				w.writeU8Checked("salvo_count", m.salvoCount());
+				w.writeF32("zone_radius_m", validateNonNegative("zone_radius_m", m.zoneRadiusM()));
+				w.writeVec3d("target_a", m.targetA());
+				w.writeOpt(m.targetB(), (writer, pt) -> writer.writeVec3d("target_b", pt));
+				w.writeListU8("extra_targets", m.extraTargets(), Sector0Limits.MAX_EXTRA_TARGETS,
+					(writer, pt) -> writer.writeVec3d("extra_target", pt));
+			}
+			case IndirectFireOrder m -> {
+				w.writeU8(0x08);
+				w.writeU32(m.vehicleId());
+				w.writeU8(validateTagMax("action", m.action(), 2));
+			}
+			case ManualQuadrantInput m -> {
+				w.writeU8(0x09);
+				w.writeU32(m.vehicleId());
+				w.writeU8(validateChargeIndex(m.chargeIndex()));
+				w.writeU8(validateTagMax("arc", m.arc(), 1));
+				w.writeU8Checked("salvo_count", m.salvoCount());
+				w.writeF32("azimuth_delta_rad", m.azimuthDeltaRad());
+				w.writeF32("elevation_delta_rad", m.elevationDeltaRad());
+			}
+			case SpotTargetRequest m -> {
+				w.writeU8(0x0A);
+				w.writeVec3d("eye_pos", m.eyePos());
+				w.writeVec3f("look_dir", m.lookDir());
+				w.writeU8Checked("flags", m.flags());
+			}
+			case MapTilesRequest m -> {
+				w.writeU8(0x0B);
+				w.writeListU8("tiles", m.tiles(), Sector0Limits.MAX_MAP_TILE_REQUESTS, (writer, entry) -> {
+					writer.writeU32(entry.tileX());
+					writer.writeU32(entry.tileZ());
+					writer.writeU32(entry.knownRevision());
+				});
+			}
 		}
 		return w.finish();
 	}
@@ -145,6 +214,27 @@ public final class Sector0Codec {
 			);
 			case 0x04 -> new SmokeDeploy();
 			case 0x05 -> new FireExtinguisher();
+			case 0x06 -> new DeployToggle(r.readU32(), r.readBool("deploy"));
+			case 0x07 -> decodeIndirectAimRequest(r);
+			case 0x08 -> new IndirectFireOrder(r.readU32(), validateTagMax("action", r.readU8(), 2));
+			case 0x09 -> new ManualQuadrantInput(
+				r.readU32(),
+				validateChargeIndex(r.readU8()),
+				validateTagMax("arc", r.readU8(), 1),
+				r.readU8(),
+				r.readF32("azimuth_delta_rad"),
+				r.readF32("elevation_delta_rad")
+			);
+			case 0x0A -> new SpotTargetRequest(
+				r.readVec3d("eye_pos"),
+				r.readVec3f("look_dir"),
+				r.readU8()
+			);
+			case 0x0B -> new MapTilesRequest(r.readListU8(
+				"tiles",
+				Sector0Limits.MAX_MAP_TILE_REQUESTS,
+				reader -> new MapTileRequestEntry(reader.readU32(), reader.readU32(), reader.readU32())
+			));
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -170,6 +260,7 @@ public final class Sector0Codec {
 				w.writeF32("turret_pitch_rad", m.turretPitchRad());
 				w.writeF32("rcws_yaw_rad", m.rcwsYawRad());
 				w.writeF32("rcws_pitch_rad", m.rcwsPitchRad());
+				w.writeU8Checked("team_id", m.teamId());
 			}
 			case VehicleDespawn m -> {
 				w.writeU8(0x02);
@@ -187,6 +278,12 @@ public final class Sector0Codec {
 				w.writeVec3d("origin", m.origin());
 				w.writeVec3f("velocity", m.velocity());
 				w.writeF32("caliber_mm", m.caliberMm());
+				w.writeF32("drag_coeff", validateNonNegative("drag_coeff", m.dragCoeff()));
+				w.writeF32("motor_burn_s", validateNonNegative("motor_burn_s", m.motorBurnS()));
+				w.writeF32("motor_accel_mps2", validateNonNegative("motor_accel_mps2", m.motorAccelMps2()));
+				w.writeU8(validateTagMax("guidance_mode", m.guidanceMode(), 2));
+				w.writeStrMax("projectile_model_id", m.projectileModelId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+				w.writeF32("render_scale", validatePositive("render_scale", m.renderScale()));
 			}
 			case ProjectileImpact m -> {
 				w.writeU8(0x05);
@@ -278,6 +375,48 @@ public final class Sector0Codec {
 				w.writeVec3d("pos", m.pos());
 				w.writeF32("intensity", m.intensity());
 			}
+			case IndirectSolution m -> {
+				w.writeU8(0x11);
+				encodeIndirectSolution(w, m);
+			}
+			case TacticalMapSnapshot m -> {
+				w.writeU8(0x12);
+				encodeTacticalMapSnapshot(w, m);
+			}
+			case ProjectileUpdateBatch m -> {
+				w.writeU8(0x13);
+				w.writeListU8("updates", m.updates(), Sector0Limits.MAX_GUIDED_UPDATES, (writer, entry) -> {
+					writer.writeU32(entry.projectileId());
+					writer.writeVec3d("pos", entry.pos());
+					writer.writeVec3f("vel", entry.vel());
+					writer.writeU8(validateTagMax("flight_phase", entry.flightPhase(), 2));
+				});
+			}
+			case BackblastEvent m -> {
+				w.writeU8(0x14);
+				w.writeU32(m.vehicleId());
+				w.writeVec3d("origin", m.origin());
+				w.writeVec3f("dir", m.dir());
+				w.writeF32("length_m", m.lengthM());
+				w.writeF32("half_angle_deg", m.halfAngleDeg());
+				w.writeF32("intensity", m.intensity());
+			}
+			case SpotFeedback m -> {
+				w.writeU8(0x15);
+				w.writeBool(m.hit());
+				w.writeF32("cooldown_s", validateNonNegative("cooldown_s", m.cooldownS()));
+				w.writeOpt(m.targetId(), (writer, id) -> writer.writeU32(id));
+				w.writeOpt(m.targetPos(), (writer, pos) -> writer.writeVec3d("target_pos", pos));
+			}
+			case MapTileChunk m -> {
+				w.writeU8(0x16);
+				w.writeU32(m.tileX());
+				w.writeU32(m.tileZ());
+				w.writeU32(m.revision());
+				w.writeU8Checked("step_blocks", m.stepBlocks());
+				w.writeU8Checked("side_cells", m.sideCells());
+				w.writeBytes("zlib_payload", m.zlibPayload(), Sector0Limits.MAX_MAP_TILE_BYTES);
+			}
 		}
 		return w.finish();
 	}
@@ -297,7 +436,8 @@ public final class Sector0Codec {
 				r.readF32("turret_yaw_rad"),
 				r.readF32("turret_pitch_rad"),
 				r.readF32("rcws_yaw_rad"),
-				r.readF32("rcws_pitch_rad")
+				r.readF32("rcws_pitch_rad"),
+				r.readU8()
 			);
 			case 0x02 -> new VehicleDespawn(r.readU32());
 			case 0x03 -> decodeVehicleState(r);
@@ -307,7 +447,13 @@ public final class Sector0Codec {
 				r.readStr("shell_id"),
 				r.readVec3d("origin"),
 				r.readVec3f("velocity"),
-				r.readF32("caliber_mm")
+				r.readF32("caliber_mm"),
+				validateNonNegative("drag_coeff", r.readF32("drag_coeff")),
+				validateNonNegative("motor_burn_s", r.readF32("motor_burn_s")),
+				validateNonNegative("motor_accel_mps2", r.readF32("motor_accel_mps2")),
+				validateTagMax("guidance_mode", r.readU8(), 2),
+				r.readStrMax("projectile_model_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+				validatePositive("render_scale", r.readF32("render_scale"))
 			);
 			case 0x05 -> new ProjectileImpact(
 				r.readU32(),
@@ -371,6 +517,40 @@ public final class Sector0Codec {
 				ImpactKind.fromWire(r.readU8())
 			);
 			case 0x10 -> decodeVehicleCue(r);
+			case 0x11 -> decodeIndirectSolution(r);
+			case 0x12 -> decodeTacticalMapSnapshot(r);
+			case 0x13 -> new ProjectileUpdateBatch(r.readListU8(
+				"updates",
+				Sector0Limits.MAX_GUIDED_UPDATES,
+				reader -> new ProjectileUpdateEntry(
+					reader.readU32(),
+					reader.readVec3d("pos"),
+					reader.readVec3f("vel"),
+					validateTagMax("flight_phase", reader.readU8(), 2)
+				)
+			));
+			case 0x14 -> new BackblastEvent(
+				r.readU32(),
+				r.readVec3d("origin"),
+				r.readVec3f("dir"),
+				r.readF32("length_m"),
+				r.readF32("half_angle_deg"),
+				r.readF32("intensity")
+			);
+			case 0x15 -> new SpotFeedback(
+				r.readBool("hit"),
+				validateNonNegative("cooldown_s", r.readF32("cooldown_s")),
+				r.readOpt("target_id", Reader::readU32),
+				r.readOpt("target_pos", reader -> reader.readVec3d("target_pos"))
+			);
+			case 0x16 -> new MapTileChunk(
+				r.readU32(),
+				r.readU32(),
+				r.readU32(),
+				r.readU8(),
+				r.readU8(),
+				r.readBytes("zlib_payload", Sector0Limits.MAX_MAP_TILE_BYTES)
+			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -431,6 +611,12 @@ public final class Sector0Codec {
 		w.writeF32("repair_progress", m.repairProgress());
 		w.writeOpt(m.lrfZeroM(), (writer, v) -> writer.writeF32("lrf_zero_m", v));
 		w.writeU64(m.destroyedDecoMask());
+		w.writeU16Checked("ext_flags", m.extFlags());
+		w.writeF32("deploy_progress", validateUnitProgress("deploy_progress", m.deployProgress()));
+		w.writeF32("steer_angle_rad", m.steerAngleRad());
+		w.writeF32("pod_reload_progress", validateUnitProgress("pod_reload_progress", m.podReloadProgress()));
+		w.writeU8Checked("active_charge_index", m.activeChargeIndex());
+		w.writeU8Checked("remaining_salvo_rounds", m.remainingSalvoRounds());
 	}
 
 	private static VehicleState decodeVehicleState(Reader r) throws Sector0ProtocolException {
@@ -478,7 +664,13 @@ public final class Sector0Codec {
 			r.readU32(),
 			r.readF32("repair_progress"),
 			r.readOpt("lrf_zero_m", reader -> reader.readF32("lrf_zero_m")),
-			r.readU64()
+			r.readU64(),
+			r.readU16(),
+			validateUnitProgress("deploy_progress", r.readF32("deploy_progress")),
+			r.readF32("steer_angle_rad"),
+			validateUnitProgress("pod_reload_progress", r.readF32("pod_reload_progress")),
+			r.readU8(),
+			r.readU8()
 		);
 	}
 
@@ -602,7 +794,7 @@ public final class Sector0Codec {
 			w.writeF32("yaw_rad", e.yawRad());
 			w.writeU8(e.posture().wireTag());
 			w.writeF32("lean_dir_rad", e.leanDirRad());
-			w.writeF32("anim_progress", validateUnitProgress(e.animProgress()));
+			w.writeF32("anim_progress", validateUnitProgress("anim_progress", e.animProgress()));
 			w.writeU8Checked("destroyed_zones_mask", e.destroyedZonesMask());
 			w.writeVec3f("impulse", e.impulse());
 			w.writeU16Checked("event_seq", e.eventSeq());
@@ -625,7 +817,7 @@ public final class Sector0Codec {
 				r.readF32("yaw_rad"),
 				NpcPosture.fromWire(r.readU8()),
 				r.readF32("lean_dir_rad"),
-				validateUnitProgress(r.readF32("anim_progress")),
+				validateUnitProgress("anim_progress", r.readF32("anim_progress")),
 				r.readU8(),
 				r.readVec3f("impulse"),
 				r.readU16()
@@ -634,14 +826,158 @@ public final class Sector0Codec {
 		return new RagdollNpcBatch(npcs);
 	}
 
-	private static float validateUnitProgress(float v) throws Sector0ProtocolException {
+	private static IndirectAimRequest decodeIndirectAimRequest(Reader r) throws Sector0ProtocolException {
+		int vehicleId = r.readU32();
+		int mode = validateTagMax("mode", r.readU8(), 4);
+		int arc = validateTagMax("arc", r.readU8(), 1);
+		int chargeIndex = validateChargeIndex(r.readU8());
+		int mrsiRounds = r.readU8();
+		if (mrsiRounds > Sector0Limits.MAX_MRSI_ROUNDS) {
+			throw new Sector0ProtocolException(
+				"limit exceeded for mrsi_rounds: " + mrsiRounds + " > " + Sector0Limits.MAX_MRSI_ROUNDS
+			);
+		}
+		int salvoCount = r.readU8();
+		float zoneRadiusM = validateNonNegative("zone_radius_m", r.readF32("zone_radius_m"));
+		double[] targetA = r.readVec3d("target_a");
+		Optional<double[]> targetB = r.readOpt("target_b", reader -> reader.readVec3d("target_b"));
+		List<double[]> extraTargets = r.readListU8(
+			"extra_targets",
+			Sector0Limits.MAX_EXTRA_TARGETS,
+			reader -> reader.readVec3d("extra_target")
+		);
+		return new IndirectAimRequest(
+			vehicleId, mode, arc, chargeIndex, mrsiRounds, salvoCount,
+			zoneRadiusM, targetA, targetB, extraTargets
+		);
+	}
+
+	private static void encodeIndirectSolution(Writer w, IndirectSolution m) throws Sector0ProtocolException {
+		w.writeU32(m.vehicleId());
+		w.writeBool(m.feasible());
+		w.writeU8(validateTagMax("reject_reason", m.rejectReason(), 7));
+		w.writeU8Checked("resolved_charge", m.resolvedCharge());
+		w.writeF32("target_yaw_rad", m.targetYawRad());
+		w.writeF32("target_pitch_rad", m.targetPitchRad());
+		w.writeF32("flight_time_s", m.flightTimeS());
+		w.writeF32("apex_y", m.apexY());
+		w.writeF32("disp_long_m", m.dispLongM());
+		w.writeF32("disp_lat_m", m.dispLatM());
+		w.writeF32("aim_bloom", m.aimBloom());
+		w.writeOpt(m.obstacleHit(), (writer, pt) -> writer.writeVec3d("obstacle_hit", pt));
+		w.writeListU8("mrsi_schedule", m.mrsiSchedule(), Sector0Limits.MAX_MRSI_ROUNDS, (writer, entry) -> {
+			writer.writeU8Checked("charge_idx", entry.chargeIdx());
+			writer.writeF32("pitch_rad", entry.pitchRad());
+			writer.writeF32("fire_delay_s", entry.fireDelayS());
+			writer.writeF32("flight_time_s", entry.flightTimeS());
+		});
+		w.writeF32("salvo_first_impact_s", m.salvoFirstImpactS());
+		w.writeF32("salvo_last_impact_s", m.salvoLastImpactS());
+	}
+
+	private static IndirectSolution decodeIndirectSolution(Reader r) throws Sector0ProtocolException {
+		return new IndirectSolution(
+			r.readU32(),
+			r.readBool("feasible"),
+			validateTagMax("reject_reason", r.readU8(), 7),
+			r.readU8(),
+			r.readF32("target_yaw_rad"),
+			r.readF32("target_pitch_rad"),
+			r.readF32("flight_time_s"),
+			r.readF32("apex_y"),
+			r.readF32("disp_long_m"),
+			r.readF32("disp_lat_m"),
+			r.readF32("aim_bloom"),
+			r.readOpt("obstacle_hit", reader -> reader.readVec3d("obstacle_hit")),
+			r.readListU8("mrsi_schedule", Sector0Limits.MAX_MRSI_ROUNDS, reader -> new MrsiRoundPlan(
+				reader.readU8(),
+				reader.readF32("pitch_rad"),
+				reader.readF32("fire_delay_s"),
+				reader.readF32("flight_time_s")
+			)),
+			r.readF32("salvo_first_impact_s"),
+			r.readF32("salvo_last_impact_s")
+		);
+	}
+
+	private static void encodeTacticalMapSnapshot(Writer w, TacticalMapSnapshot m) throws Sector0ProtocolException {
+		w.writeU32(m.serverTick());
+		w.writeListU8("blips", m.blips(), Sector0Limits.MAX_MAP_BLIPS, (writer, b) -> {
+			writer.writeU32(b.id());
+			writer.writeU8Checked("team", b.team());
+			writer.writeU8Checked("unit_kind", b.unitKind());
+			writer.writeVec3d("pos", b.pos());
+			writer.writeF32("yaw_rad", b.yawRad());
+			writer.writeF32("remaining_s", b.remainingS());
+		});
+		w.writeListU8("laser_spots", m.laserSpots(), Sector0Limits.MAX_LASER_SPOTS, (writer, s) -> {
+			writer.writeU32(s.spotterId());
+			writer.writeVec3d("pos", s.pos());
+			writer.writeF32("remaining_s", s.remainingS());
+		});
+	}
+
+	private static TacticalMapSnapshot decodeTacticalMapSnapshot(Reader r) throws Sector0ProtocolException {
+		return new TacticalMapSnapshot(
+			r.readU32(),
+			r.readListU8("blips", Sector0Limits.MAX_MAP_BLIPS, reader -> new MapBlip(
+				reader.readU32(),
+				reader.readU8(),
+				reader.readU8(),
+				reader.readVec3d("pos"),
+				reader.readF32("yaw_rad"),
+				reader.readF32("remaining_s")
+			)),
+			r.readListU8("laser_spots", Sector0Limits.MAX_LASER_SPOTS, reader -> new LaserSpotBlip(
+				reader.readU32(),
+				reader.readVec3d("pos"),
+				reader.readF32("remaining_s")
+			))
+		);
+	}
+
+	private static float validateUnitProgress(String field, float v) throws Sector0ProtocolException {
 		if (!Float.isFinite(v)) {
-			throw new Sector0ProtocolException("non-finite float in anim_progress");
+			throw new Sector0ProtocolException("non-finite float in " + field);
 		}
 		if (v < 0.0f || v > 1.0f) {
-			throw new Sector0ProtocolException("out of range anim_progress: " + v);
+			throw new Sector0ProtocolException("out of range " + field + ": " + v);
 		}
 		return v;
+	}
+
+	private static float validateNonNegative(String field, float v) throws Sector0ProtocolException {
+		if (!Float.isFinite(v)) {
+			throw new Sector0ProtocolException("non-finite float in " + field);
+		}
+		if (v < 0.0f) {
+			throw new Sector0ProtocolException("out of range " + field + ": " + v);
+		}
+		return v;
+	}
+
+	private static float validatePositive(String field, float v) throws Sector0ProtocolException {
+		if (!Float.isFinite(v)) {
+			throw new Sector0ProtocolException("non-finite float in " + field);
+		}
+		if (v <= 0.0f) {
+			throw new Sector0ProtocolException("out of range " + field + ": " + v);
+		}
+		return v;
+	}
+
+	private static int validateTagMax(String field, int value, int max) throws Sector0ProtocolException {
+		if (value < 0 || value > max) {
+			throw new Sector0ProtocolException("invalid tag for " + field + ": " + value);
+		}
+		return value;
+	}
+
+	private static int validateChargeIndex(int value) throws Sector0ProtocolException {
+		if ((value >= 0 && value <= 7) || value == 0xFF) {
+			return value;
+		}
+		throw new Sector0ProtocolException("invalid tag for charge_index: " + value);
 	}
 
 	@FunctionalInterface
@@ -748,14 +1084,28 @@ public final class Sector0Codec {
 		}
 
 		void writeStr(String field, String s) throws Sector0ProtocolException {
+			writeStrMax(field, s, Sector0Limits.MAX_STR_LEN);
+		}
+
+		void writeStrMax(String field, String s, int max) throws Sector0ProtocolException {
 			byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
-			if (utf8.length > Sector0Limits.MAX_STR_LEN) {
+			if (utf8.length > max) {
 				throw new Sector0ProtocolException(
-					"limit exceeded for " + field + ": " + utf8.length + " > " + Sector0Limits.MAX_STR_LEN
+					"limit exceeded for " + field + ": " + utf8.length + " > " + max
 				);
 			}
 			writeU16(utf8.length);
 			out.writeBytes(utf8);
+		}
+
+		void writeBytes(String field, byte[] bytes, int max) throws Sector0ProtocolException {
+			if (bytes.length > max) {
+				throw new Sector0ProtocolException(
+					"limit exceeded for " + field + ": " + bytes.length + " > " + max
+				);
+			}
+			writeU16(bytes.length);
+			out.writeBytes(bytes);
 		}
 
 		<T> void writeOpt(Optional<T> opt, WriterFn<T> fn) throws Sector0ProtocolException {
@@ -793,6 +1143,16 @@ public final class Sector0Codec {
 				throw new Sector0ProtocolException("limit exceeded for " + field + ": " + items.size() + " > " + max);
 			}
 			writeU16(items.size());
+			for (T item : items) {
+				fn.write(this, item);
+			}
+		}
+
+		<T> void writeListU8(String field, List<T> items, int max, WriterFn<T> fn) throws Sector0ProtocolException {
+			if (items.size() > max || items.size() > 0xFF) {
+				throw new Sector0ProtocolException("limit exceeded for " + field + ": " + items.size() + " > " + max);
+			}
+			writeU8(items.size());
 			for (T item : items) {
 				fn.write(this, item);
 			}
@@ -895,10 +1255,14 @@ public final class Sector0Codec {
 		}
 
 		String readStr(String field) throws Sector0ProtocolException {
+			return readStrMax(field, Sector0Limits.MAX_STR_LEN);
+		}
+
+		String readStrMax(String field, int max) throws Sector0ProtocolException {
 			int len = readU16();
-			if (len > Sector0Limits.MAX_STR_LEN) {
+			if (len > max) {
 				throw new Sector0ProtocolException(
-					"limit exceeded for " + field + ": " + len + " > " + Sector0Limits.MAX_STR_LEN
+					"limit exceeded for " + field + ": " + len + " > " + max
 				);
 			}
 			require(len);
@@ -909,6 +1273,19 @@ public final class Sector0Codec {
 			} catch (CharacterCodingException e) {
 				throw new Sector0ProtocolException("invalid UTF-8 string in " + field, e);
 			}
+		}
+
+		byte[] readBytes(String field, int max) throws Sector0ProtocolException {
+			int len = readU16();
+			if (len > max) {
+				throw new Sector0ProtocolException(
+					"limit exceeded for " + field + ": " + len + " > " + max
+				);
+			}
+			require(len);
+			byte[] out = new byte[len];
+			buf.get(out);
+			return out;
 		}
 
 		<T> Optional<T> readOpt(String field, ReaderFn<T> fn) throws Sector0ProtocolException {
@@ -953,6 +1330,18 @@ public final class Sector0Codec {
 
 		<T> List<T> readList(String field, int max, ReaderFn<T> fn) throws Sector0ProtocolException {
 			int len = readU16();
+			if (len > max) {
+				throw new Sector0ProtocolException("limit exceeded for " + field + ": " + len + " > " + max);
+			}
+			List<T> out = new ArrayList<>(Math.min(len, buf.remaining()));
+			for (int i = 0; i < len; i++) {
+				out.add(fn.read(this));
+			}
+			return out;
+		}
+
+		<T> List<T> readListU8(String field, int max, ReaderFn<T> fn) throws Sector0ProtocolException {
+			int len = readU8();
 			if (len > max) {
 				throw new Sector0ProtocolException("limit exceeded for " + field + ": " + len + " > " + max);
 			}

@@ -111,7 +111,7 @@ void main() {
         bool isSpot = dc.w > -1.5;
 
         // 1) Continuous 3D surface illumination (smooth inverse-square from lamp to rangeM, zero far-oval artifact).
-        if (!sky && !isHeldHand && surfDist < 160.0) {
+        if (!sky && !isHeldHand && surfDist < 420.0) {
             vec3 toFrag = posRel - pr.xyz;
             float dist = length(toFrag);
             if (dist < rangeM && dist > 0.05) {

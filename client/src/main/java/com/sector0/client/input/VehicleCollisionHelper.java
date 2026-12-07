@@ -6,7 +6,7 @@ import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
-import com.sector0.client.model.VehicleSpec.WeaponRole;
+import com.sector0.client.model.VehicleSpec.WheelDef;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -196,23 +196,17 @@ public final class VehicleCollisionHelper {
 	 * Builds the primary hull-envelope OBB matching server boarding reach ({@code Y in [0, 2.4]}).
 	 */
 	public static WorldObb buildBoardingHullObb(InterpolatedVehiclePose pose, VehicleSpec spec) {
-		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
-		float[] he = spec.mobility().hullHalfExtentsU();
-		float hx = he[0] * invU;
-		float hz = he[2] * invU;
-		return hullLocalBoxToWorld(pose, 0.0f, 1.2f, 0.0f, hx, 1.2f, hz);
+		float[] heM = effectiveHullHalfExtentsM(spec);
+		return hullLocalBoxToWorld(pose, 0.0f, 1.2f, 0.0f, heM[0], 1.2f, heM[2]);
 	}
 
 	/**
 	 * Builds the chassis hull OBB matching {@code QaTelemetryCollector.isCameraInsideVehicleObb}.
 	 */
 	public static WorldObb buildChassisHullObb(InterpolatedVehiclePose pose, VehicleSpec spec) {
-		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
-		float[] he = spec.mobility().hullHalfExtentsU();
-		float hx = he[0] * invU;
-		float hy = he[1] * invU;
-		float hz = he[2] * invU;
-		return hullLocalBoxToWorld(pose, 0.0f, hy + 0.15f, 0.0f, hx, hy, hz);
+		float[] heM = effectiveHullHalfExtentsM(spec);
+		float hy = heM[1];
+		return hullLocalBoxToWorld(pose, 0.0f, hy + 0.15f, 0.0f, heM[0], hy, heM[2]);
 	}
 
 	/**
@@ -244,7 +238,7 @@ public final class VehicleCollisionHelper {
 
 		for (ArmorPlateDef plate : spec.armorPlates()) {
 			String pb = plate.parentBone();
-			if (isHullBoneName(pb) || pb.equals(pitchBone)) {
+			if (isHullBone(pb, spec) || pb.equals(pitchBone)) {
 				continue;
 			}
 			Matrix4f plateBoneMat = pose.hullBones().get(pb);
@@ -313,14 +307,13 @@ public final class VehicleCollisionHelper {
 		GeoModel geo,
 		boolean turretDetached
 	) {
-		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
-		float[] he = spec.mobility().hullHalfExtentsU();
-		float hx = he[0] * invU;
-		float hy = he[1] * invU;
-		float hz = he[2] * invU;
+		float[] heM = effectiveHullHalfExtentsM(spec);
+		float hx = heM[0];
+		float hy = heM[1];
+		float hz = heM[2];
 		float hullBaseTop = 2.0f * hy + 0.15f;
 
-		List<WorldObb> obbs = new ArrayList<>(6);
+		List<WorldObb> obbs = new ArrayList<>(8);
 
 		// Dynamic stepped hull deck heights proportional to spec hull height (matching server vehicle_plugin.rs).
 		float zFrontSplit = -0.60f * hz;
@@ -330,11 +323,29 @@ public final class VehicleCollisionHelper {
 		float midTop = hullBaseTop * 0.88f;
 		float rearTop = hullBaseTop * 1.02f;
 		float fenderLedgeTop = Math.min(0.95f, frontTop - 0.10f);
+		float fenderPad = spec.tracksLeft() != null ? 0.24f : 0.10f;
 
-		obbs.add(hullBoxZRange(pose, hx + 0.24f, 0.10f, fenderLedgeTop, -(hz + 0.24f), hz + 0.24f));
+		obbs.add(hullBoxZRange(pose, hx + fenderPad, 0.10f, fenderLedgeTop, -(hz + fenderPad), hz + fenderPad));
 		obbs.add(hullBoxZRange(pose, hx, 0.10f, frontTop, -hz, zFrontSplit));
 		obbs.add(hullBoxZRange(pose, hx, 0.10f, midTop, zFrontSplit - 0.05f, zRearSplit + 0.05f));
 		obbs.add(hullBoxZRange(pose, hx, 0.10f, rearTop, zRearSplit, hz));
+
+		if (spec.tracksLeft() == null && spec.wheeled() != null) {
+			for (ArmorPlateDef plate : spec.armorPlates()) {
+				String pb = plate.parentBone();
+				if (!("cab".equals(pb) || "hood".equals(pb) || "equipment_deck".equals(pb))) {
+					continue;
+				}
+				float[] plateHe = plate.halfExtents();
+				if (Math.min(plateHe[0], Math.min(plateHe[1], plateHe[2])) < 2.0f) {
+					continue;
+				}
+				Matrix4f boneMat = pose.hullBones().get(pb);
+				if (boneMat != null) {
+					obbs.add(boneGeoBoxToWorld(pose, boneMat, plate.center(), plateHe, plate.rotationDeg()));
+				}
+			}
+		}
 
 		buildTurretEnvelopeObb(pose, spec, turretDetached).ifPresent(obbs::add);
 
@@ -346,7 +357,7 @@ public final class VehicleCollisionHelper {
 
 	/**
 	 * Tests whether a world point lies inside the vehicle's hull OBB, turret envelope OBB,
-	 * or any individual armor plate OBB (each inflated by {@code marginM}).
+	 * wheeled tires (when trackless), or any individual armor plate OBB (each inflated by {@code marginM}).
 	 */
 	public static boolean isPointInsideVehicle(
 		double px, double py, double pz,
@@ -362,8 +373,21 @@ public final class VehicleCollisionHelper {
 		if (turretObb.isPresent() && turretObb.get().containsPoint(px, py, pz, marginM)) {
 			return true;
 		}
+		if (spec.tracksLeft() == null && spec.wheeled() != null) {
+			for (WheelDef wheel : spec.wheeled().wheels()) {
+				Matrix4f wheelMat = pose.hullBones().get(wheel.bone());
+				if (wheelMat == null) {
+					continue;
+				}
+				float[] halfGeo = {Math.abs(wheel.widthU()) * 0.5f, Math.abs(wheel.radiusU()), Math.abs(wheel.radiusU())};
+				WorldObb wheelObb = boneGeoBoxToWorld(pose, wheelMat, wheel.center(), halfGeo, null);
+				if (wheelObb.containsPoint(px, py, pz, marginM)) {
+					return true;
+				}
+			}
+		}
 		for (ArmorPlateDef plate : spec.armorPlates()) {
-			if (turretDetached && !isHullBoneName(plate.parentBone())) {
+			if (turretDetached && !isHullBone(plate.parentBone(), spec)) {
 				continue;
 			}
 			Matrix4f boneMat = pose.hullBones().get(plate.parentBone());
@@ -379,7 +403,7 @@ public final class VehicleCollisionHelper {
 	}
 
 	/**
-	 * Pushes a camera point cleanly outside the inflated hull, turret, and armor-plate OBBs.
+	 * Pushes a camera point cleanly outside the inflated hull, turret, wheel, and armor-plate OBBs.
 	 * Strongly favors lifting upward (+Y) above the turret roof when above mid-hull height.
 	 */
 	public static double[] pushPointOutsideVehicle(
@@ -389,11 +413,20 @@ public final class VehicleCollisionHelper {
 		boolean turretDetached,
 		float marginM
 	) {
-		List<WorldObb> volumes = new ArrayList<>(spec.armorPlates().size() + 2);
+		List<WorldObb> volumes = new ArrayList<>(spec.armorPlates().size() + 8);
 		volumes.add(buildChassisHullObb(pose, spec));
 		buildTurretEnvelopeObb(pose, spec, turretDetached).ifPresent(volumes::add);
+		if (spec.tracksLeft() == null && spec.wheeled() != null) {
+			for (WheelDef wheel : spec.wheeled().wheels()) {
+				Matrix4f wheelMat = pose.hullBones().get(wheel.bone());
+				if (wheelMat != null) {
+					float[] halfGeo = {Math.abs(wheel.widthU()) * 0.5f, Math.abs(wheel.radiusU()), Math.abs(wheel.radiusU())};
+					volumes.add(boneGeoBoxToWorld(pose, wheelMat, wheel.center(), halfGeo, null));
+				}
+			}
+		}
 		for (ArmorPlateDef plate : spec.armorPlates()) {
-			if (turretDetached && !isHullBoneName(plate.parentBone())) {
+			if (turretDetached && !isHullBone(plate.parentBone(), spec)) {
 				continue;
 			}
 			Matrix4f boneMat = pose.hullBones().get(plate.parentBone());
@@ -1020,7 +1053,7 @@ public final class VehicleCollisionHelper {
 	) {
 		WeaponDef cannon = null;
 		for (WeaponDef w : spec.weapons()) {
-			if (w.role() == WeaponRole.MAIN_CANNON) {
+			if (w.role().hasBarrelRecoil()) {
 				cannon = w;
 				break;
 			}
@@ -1135,8 +1168,37 @@ public final class VehicleCollisionHelper {
 		);
 	}
 
-	private static boolean isHullBoneName(String bone) {
-		return "hull_body".equals(bone)
+	private static float[] effectiveHullHalfExtentsM(VehicleSpec spec) {
+		float invU = 1.0f / Math.max(spec.unitsPerMeter(), 1.0f);
+		float[] he = spec.mobility().hullHalfExtentsU();
+		float hx = he[0] * invU;
+		float hy = he[1] * invU;
+		float hz = he[2] * invU;
+		if (spec.tracksLeft() == null && spec.wheeled() != null) {
+			for (WheelDef w : spec.wheeled().wheels()) {
+				float[] c = w.center();
+				float wheelMaxX = (Math.abs(c[0]) + Math.abs(w.widthU()) * 0.5f) * invU;
+				float wheelHalfY = (c[1] + Math.abs(w.radiusU())) * 0.5f * invU;
+				float wheelMaxZ = (Math.abs(c[2]) + Math.abs(w.radiusU())) * invU;
+				if (Float.isFinite(wheelMaxX)) {
+					hx = Math.max(hx, wheelMaxX);
+				}
+				if (Float.isFinite(wheelHalfY)) {
+					hy = Math.max(hy, wheelHalfY);
+				}
+				if (Float.isFinite(wheelMaxZ)) {
+					hz = Math.max(hz, wheelMaxZ);
+				}
+			}
+		}
+		return new float[] {hx, hy, hz};
+	}
+
+	private static boolean isHullBone(String bone, VehicleSpec spec) {
+		if (bone == null) {
+			return true;
+		}
+		if ("hull_body".equals(bone)
 			|| "glacis_upper".equals(bone)
 			|| "glacis_lower".equals(bone)
 			|| "skirt_left".equals(bone)
@@ -1145,6 +1207,30 @@ public final class VehicleCollisionHelper {
 			|| "hull_rear".equals(bone)
 			|| "hull".equals(bone)
 			|| "tracks_left".equals(bone)
-			|| "tracks_right".equals(bone);
+			|| "tracks_right".equals(bone)
+			|| "spade_rear".equals(bone)
+			|| "chassis_frame".equals(bone)
+			|| "cab".equals(bone)
+			|| "hood".equals(bone)
+			|| "equipment_deck".equals(bone)
+			|| "cab_shield_left".equals(bone)
+			|| "cab_shield_right".equals(bone)
+			|| "outrigger_left".equals(bone)
+			|| "outrigger_right".equals(bone)
+			|| "fuel_tanks".equals(bone)
+			|| "wheels".equals(bone)) {
+			return true;
+		}
+		if (spec.wheeled() != null) {
+			if (bone.equals(spec.wheeled().rootBone())) {
+				return true;
+			}
+			for (WheelDef w : spec.wheeled().wheels()) {
+				if (bone.equals(w.bone())) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 }

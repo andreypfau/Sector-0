@@ -19,7 +19,12 @@ import com.sector0.client.model.TrackSplineSolver;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.model.VehicleSpec.DeployBoneAnimDef;
+import com.sector0.client.model.VehicleSpec.ModuleDef;
+import com.sector0.client.model.VehicleSpec.ModuleKind;
+import com.sector0.client.model.VehicleSpec.WheelDef;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -130,8 +135,88 @@ public final class VehicleXRayPipRenderer {
 		float viewPitchRad,
 		float masterAlpha,
 		boolean hitcamMode,
-		HitcamBallistics ballistics
+		HitcamBallistics ballistics,
+		Map<String, DamageVisualTier> boneDamageTiers
 	) {
+		public SceneData {
+			boneDamageTiers = boneDamageTiers == null ? Map.of() : Map.copyOf(boneDamageTiers);
+		}
+
+		public SceneData(
+			VehicleAssets assets,
+			Map<String, Matrix4f> hullBones,
+			float[] leftWheelOffsets,
+			float[] rightWheelOffsets,
+			float leftTrackDist,
+			float rightTrackDist,
+			ModelBounds bounds,
+			List<InternalBox> internalBoxes,
+			DamageVisualTier leftTrackTier,
+			DamageVisualTier rightTrackTier,
+			float viewYawRad,
+			float viewPitchRad,
+			float masterAlpha,
+			boolean hitcamMode,
+			HitcamBallistics ballistics
+		) {
+			this(
+				assets, hullBones, leftWheelOffsets, rightWheelOffsets,
+				leftTrackDist, rightTrackDist, bounds, internalBoxes,
+				leftTrackTier, rightTrackTier, viewYawRad, viewPitchRad,
+				masterAlpha, hitcamMode, ballistics, Map.of()
+			);
+		}
+	}
+
+	/**
+	 * Maps damaged exterior bones (6x6 tires, rocket pods, rear spades, hydraulic outriggers)
+	 * to their worst {@link DamageVisualTier} so 3D X-Ray PiP highlights damaged hardware directly on the mesh.
+	 */
+	public static Map<String, DamageVisualTier> buildModuleBoneDamageTiers(
+		VehicleSpec spec,
+		Map<String, ModuleVisualState> visualStates
+	) {
+		if (spec == null || visualStates == null || visualStates.isEmpty()) {
+			return Map.of();
+		}
+		Map<String, DamageVisualTier> out = new HashMap<>();
+		if (spec.wheeled() != null) {
+			for (WheelDef wheel : spec.wheeled().wheels()) {
+				ModuleVisualState st = visualStates.get(wheel.moduleId());
+				if (st != null) {
+					mergeBoneTier(out, wheel.bone(), st.tier());
+				}
+			}
+		}
+		for (ModuleDef mod : spec.modules()) {
+			ModuleVisualState st = visualStates.get(mod.id());
+			if (st == null || st.tier() == DamageVisualTier.INTACT) {
+				continue;
+			}
+			ModuleKind kind = mod.kind();
+			if (kind == ModuleKind.WHEEL_TIRE || kind == ModuleKind.ROCKET_POD || kind == ModuleKind.STABILIZER_JACK) {
+				mergeBoneTier(out, mod.parentBone(), st.tier());
+			}
+			if (kind == ModuleKind.STABILIZER_JACK && spec.deploy() != null) {
+				for (DeployBoneAnimDef anim : spec.deploy().animatedBones()) {
+					String lower = anim.bone().toLowerCase(Locale.ROOT);
+					if (lower.contains("outrigger") || lower.contains("spade") || lower.contains("jack")) {
+						mergeBoneTier(out, anim.bone(), st.tier());
+					}
+				}
+			}
+		}
+		return out.isEmpty() ? Map.of() : Map.copyOf(out);
+	}
+
+	private static void mergeBoneTier(Map<String, DamageVisualTier> out, String boneName, DamageVisualTier tier) {
+		if (boneName == null || boneName.isEmpty() || tier == null || tier == DamageVisualTier.INTACT) {
+			return;
+		}
+		DamageVisualTier prev = out.get(boneName);
+		if (prev == null || tier.ordinal() > prev.ordinal()) {
+			out.put(boneName, tier);
+		}
 	}
 
 	public record OwnTankHologramState(
@@ -283,17 +368,17 @@ public final class VehicleXRayPipRenderer {
 		}
 
 		// Order 2: Real .geo.json vehicle exterior + live track links rendered with War Thunder Fresnel translucency!
-		List<TrackLinkPose> leftLinks = TrackSplineSolver.solve(
-			spec.tracksLeft(), scene.leftWheelOffsets(), scene.leftTrackDist()
-		);
-		List<TrackLinkPose> rightLinks = TrackSplineSolver.solve(
-			spec.tracksRight(), scene.rightWheelOffsets(), scene.rightTrackDist()
-		);
+		List<TrackLinkPose> leftLinks = spec.tracksLeft() != null
+			? TrackSplineSolver.solve(spec.tracksLeft(), scene.leftWheelOffsets(), scene.leftTrackDist())
+			: List.of();
+		List<TrackLinkPose> rightLinks = spec.tracksRight() != null
+			? TrackSplineSolver.solve(spec.tracksRight(), scene.rightWheelOffsets(), scene.rightTrackDist())
+			: List.of();
 		collector.order(2).submitCustomGeometry(poseStack, xrayShellType(whiteTex), (pose, vc) -> {
 			emitGeoXRayShell(
 				pose, vc, geo, spec, scene.hullBones(), unitsPerMeter,
 				lightingNormalMat, scene.leftTrackTier(), scene.rightTrackTier(),
-				scene.hitcamMode(), masterAlpha
+				scene.boneDamageTiers(), scene.hitcamMode(), masterAlpha
 			);
 			emitTrackLinksXRay(
 				pose, vc, va.leftLinkQuads(), leftLinks, unitsPerMeter,
@@ -403,6 +488,7 @@ public final class VehicleXRayPipRenderer {
 		Matrix3f lightingRot,
 		DamageVisualTier leftTrackTier,
 		DamageVisualTier rightTrackTier,
+		Map<String, DamageVisualTier> boneDamageTiers,
 		boolean hitcamMode,
 		float masterAlpha
 	) {
@@ -413,10 +499,10 @@ public final class VehicleXRayPipRenderer {
 		Vector3f pos = new Vector3f();
 		Vector3f viewNorm = new Vector3f();
 
-		String leftTrackRoot = spec.tracksLeft().rootBone();
-		String rightTrackRoot = spec.tracksRight().rootBone();
-		String hideLeft = spec.tracksLeft().beltBoneToHide();
-		String hideRight = spec.tracksRight().beltBoneToHide();
+		String leftTrackRoot = spec.tracksLeft() != null ? spec.tracksLeft().rootBone() : null;
+		String rightTrackRoot = spec.tracksRight() != null ? spec.tracksRight().rootBone() : null;
+		String hideLeft = spec.tracksLeft() != null ? spec.tracksLeft().beltBoneToHide() : null;
+		String hideRight = spec.tracksRight() != null ? spec.tracksRight().beltBoneToHide() : null;
 
 		for (GeoBone bone : geo.bones()) {
 			String name = bone.name();
@@ -432,13 +518,19 @@ public final class VehicleXRayPipRenderer {
 			boolean isRightTrack = !isLeftTrack && VehicleXRay3DMeshBuilder.isTrackBone(geo, name, rightTrackRoot);
 			boolean isTurret = !isLeftTrack && !isRightTrack
 				&& VehicleXRay3DMeshBuilder.isTurretSubtreeBone(geo, spec, name);
-			boolean isBarrel = isTurret && name.toLowerCase(Locale.ROOT).contains("barrel");
+			String lowerName = name.toLowerCase(Locale.ROOT);
+			boolean isBarrel = isTurret && (lowerName.contains("barrel") || lowerName.contains("rocket_p"));
+			DamageVisualTier boneDmg = boneDamageTiers.getOrDefault(name, DamageVisualTier.INTACT);
 
 			int baseRgb;
 			float centerAlpha;
 			float edgeAlpha;
 
-			if (isLeftTrack && leftTrackTier != DamageVisualTier.INTACT) {
+			if (boneDmg != DamageVisualTier.INTACT) {
+				baseRgb = trackDamageRgb(boneDmg);
+				centerAlpha = 0.45f;
+				edgeAlpha = 0.88f;
+			} else if (isLeftTrack && leftTrackTier != DamageVisualTier.INTACT) {
 				baseRgb = trackDamageRgb(leftTrackTier);
 				centerAlpha = 0.45f;
 				edgeAlpha = 0.88f;

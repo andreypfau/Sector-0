@@ -39,3 +39,27 @@ pub const MAX_AMMO_SLOTS: usize = 8;
 
 /// Maximum weapon entries (MG belts/reloads) in `VehicleStateMsg`.
 pub const MAX_WEAPONS: usize = 8;
+
+/// Maximum additional target coordinates per `IndirectAimRequestMsg` (e.g., HIMARS multi-target).
+pub const MAX_EXTRA_TARGETS: usize = 6;
+
+/// Maximum MRSI rounds per schedule in `IndirectAimRequestMsg` / `IndirectSolutionMsg`.
+pub const MAX_MRSI_ROUNDS: usize = 4;
+
+/// Maximum tactical map unit blips per `TacticalMapSnapshotMsg`.
+pub const MAX_MAP_BLIPS: usize = 64;
+
+/// Maximum active laser designation spots per `TacticalMapSnapshotMsg`.
+pub const MAX_LASER_SPOTS: usize = 16;
+
+/// Maximum guided projectile updates per `ProjectileUpdateBatchMsg`.
+pub const MAX_GUIDED_UPDATES: usize = 32;
+
+/// Maximum satellite map tile requests per `MapTilesRequestMsg`.
+pub const MAX_MAP_TILE_REQUESTS: usize = 16;
+
+/// Maximum compressed zlib payload bytes per `MapTileChunkMsg`.
+pub const MAX_MAP_TILE_BYTES: usize = 16_384;
+
+/// Maximum UTF-8 byte length for a 3D ordnance model identifier on the wire.
+pub const MAX_ORDNANCE_ID_LEN: usize = 64;

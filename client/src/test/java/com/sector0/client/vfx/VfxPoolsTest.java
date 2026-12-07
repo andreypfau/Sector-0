@@ -456,8 +456,8 @@ final class VfxPoolsTest {
 		}
 		assertTrue(pool.customBillboards().isEmpty());
 
-		// 4. 3D DirtClods enforce cap 240, arc under gravity, bounce/rest above floorY, and expire.
-		for (int i = 0; i < 260; i++) {
+		// 4. 3D DirtClods enforce MAX_DIRT_CLODS cap, arc under gravity, bounce/rest above floorY, and expire.
+		for (int i = 0; i < MuzzleBlastPool.MAX_DIRT_CLODS + 30; i++) {
 			pool.spawnDirtClod(0.0, 64.2, 0.0, 2.0f, 3.5f, 0.0f, 64.0, 0.08f, 0x4E3824, 1.2f);
 		}
 		assertEquals(MuzzleBlastPool.MAX_DIRT_CLODS, pool.dirtClods().size());
@@ -1045,6 +1045,54 @@ final class VfxPoolsTest {
 		assertEquals(0xA89572, Sector0ParticleEmitter.nationArmorDebrisRgb(VehicleSpec.NationId.USA));
 		assertEquals(0x556246, Sector0ParticleEmitter.nationArmorDebrisRgb(VehicleSpec.NationId.RU));
 		assertEquals(0x58624C, Sector0ParticleEmitter.nationArmorDebrisRgb(VehicleSpec.NationId.DE));
+	}
+
+	@Test
+	void muzzleBlastPoolRaisedCapsAndBackblastConeEmitFiniteVfx() {
+		assertEquals(1400, MuzzleBlastPool.MAX_BILLBOARDS);
+		assertEquals(640, MuzzleBlastPool.MAX_SPARKS);
+		assertEquals(480, MuzzleBlastPool.MAX_DIRT_CLODS);
+		assertEquals(64, MuzzleBlastPool.MAX_SHOCKWAVES);
+		assertEquals(128, MuzzleBlastPool.MAX_MUZZLE_FLASHES);
+
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		// Non-finite origin is safely ignored.
+		pool.spawnBackblast(Double.NaN, 66.0, 3.0, 0.0f, 0.0f, 1.0f, 18.0f, 28.0f, 1.0f);
+		assertTrue(pool.isEmpty());
+
+		pool.spawnBackblast(10.0, 66.0, 3.0, 0.0f, -0.15f, 1.0f, 18.0f, 28.0f, 1.0f);
+		assertEquals(1, pool.muzzleFlashes().size(), "backblast must spawn rear flame core cone");
+		assertEquals(1, pool.shockwaveRings().size(), "backblast must spawn rear blast pressure ring");
+		assertTrue(pool.customBillboards().size() >= 16,
+			"backblast must spawn flame + dense dust/smoke cone billboards, got " + pool.customBillboards().size());
+		assertTrue(pool.sparkStreaks().size() >= 16,
+			"backblast must spawn glowing sparks, got " + pool.sparkStreaks().size());
+		assertTrue(pool.dirtClods().size() >= 10,
+			"backblast must spawn rear dirt clods, got " + pool.dirtClods().size());
+
+		long additiveFlames = pool.customBillboards().stream().filter(MuzzleBlastPool.CustomBillboard::additive).count();
+		long dustSmoke = pool.customBillboards().stream().filter(b -> !b.additive()).count();
+		assertTrue(additiveFlames >= 4, "expected additive flame billboards in backblast core");
+		assertTrue(dustSmoke >= 12, "expected dense dust/smoke cone billboards in backblast");
+
+		for (var b : pool.customBillboards()) {
+			assertTrue(Double.isFinite(b.x()) && Double.isFinite(b.y()) && Double.isFinite(b.z()));
+			assertTrue(Float.isFinite(b.vx()) && Float.isFinite(b.vy()) && Float.isFinite(b.vz()));
+			assertTrue(b.vz() > 0.0f, "backblast billboards must travel rearward along +Z, got vz=" + b.vz());
+		}
+		for (var s : pool.sparkStreaks()) {
+			assertTrue(Double.isFinite(s.x()) && Double.isFinite(s.y()) && Double.isFinite(s.z()));
+			assertTrue(s.vz() > 0.0f, "backblast sparks must travel rearward along +Z, got vz=" + s.vz());
+		}
+		for (var c : pool.dirtClods()) {
+			assertTrue(Double.isFinite(c.x()) && Double.isFinite(c.y()) && Double.isFinite(c.z()));
+			assertTrue(Float.isFinite(c.vx()) && Float.isFinite(c.vy()) && Float.isFinite(c.vz()));
+		}
+
+		for (int i = 0; i < 80; i++) {
+			pool.step(0.05f);
+		}
+		assertTrue(pool.isEmpty(), "backblast VFX must expire cleanly within 4s");
 	}
 
 	private static void assertOutwardCcwCasingQuads(List<CasingQuad> quads) {

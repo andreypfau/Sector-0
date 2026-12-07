@@ -4,6 +4,25 @@ use crate::DataError;
 use crate::ammo::ShellDef;
 use crate::armor::{ArmorPlateDef, ModuleBoxDef};
 
+/// Tactical combat class of a vehicle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VehicleClass {
+    #[default]
+    Mbt,
+    Spg,
+    Mlrs,
+}
+
+/// Running-gear drivetrain architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChassisKind {
+    #[default]
+    Tracked,
+    Wheeled,
+}
+
 /// Engine drivetrain family controlling spool dynamics, exhaust VFX, and sound profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,10 +51,17 @@ pub enum ReticleStyle {
     NatoLeopard,
     RuSosna,
     RuTshsm,
+    NatoArtillery,
+    RuArtillery,
+    MlrsQuadrant,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_one() -> f32 {
+    1.0
 }
 
 /// Crew/player seating role inside a vehicle.
@@ -101,9 +127,15 @@ pub struct TurretDef {
     pub max_elevation_deg_per_sec: f32,
     pub min_pitch_deg: f32,
     pub max_pitch_deg: f32,
+    #[serde(default)]
+    pub min_yaw_deg: Option<f32>,
+    #[serde(default)]
+    pub max_yaw_deg: Option<f32>,
     pub engine_deck_min_pitch_deg: f32,
     pub engine_deck_arc_half_deg: f32,
     pub has_stabilizer: bool,
+    #[serde(default = "default_true")]
+    pub detaches_on_cookoff: bool,
     #[serde(default)]
     pub rcws_yaw_bone: Option<String>,
     #[serde(default)]
@@ -147,6 +179,168 @@ pub struct TrackSideDef {
     pub link: TrackLinkDef,
 }
 
+/// Left/right chassis side for an independent wheeled hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WheelSide {
+    Left,
+    Right,
+}
+
+/// Independent wheel hub geometry, steering/drive flags, and tire hitbox link.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WheelDef {
+    pub id: String,
+    pub bone: String,
+    pub module_id: String,
+    pub center: [f32; 3],
+    pub radius_u: f32,
+    pub width_u: f32,
+    pub side: WheelSide,
+    pub axle_index: u8,
+    pub steerable: bool,
+    pub driven: bool,
+    pub suspension_travel_up: f32,
+    pub suspension_travel_down: f32,
+}
+
+/// Multi-axle wheeled running gear specification (e.g., 6x6 truck chassis).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WheeledChassisDef {
+    pub root_bone: String,
+    pub max_steer_deg: f32,
+    pub steer_rate_deg_per_sec: f32,
+    pub min_intact_wheels_to_drive: u8,
+    pub wheels: Vec<WheelDef>,
+}
+
+/// Ground stabilization mechanism deployed prior to artillery/MLRS firing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployKind {
+    #[default]
+    None,
+    RearSpade,
+    HydraulicOutriggers,
+}
+
+/// Keyframed bone rotation and translation driven by normalized deploy progress `[0, 1]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeployBoneAnimDef {
+    pub bone: String,
+    #[serde(default)]
+    pub deployed_rotation_deg: [f32; 3],
+    #[serde(default)]
+    pub deployed_offset_u: [f32; 3],
+    #[serde(default)]
+    pub phase_start: f32,
+    #[serde(default = "default_one")]
+    pub phase_end: f32,
+}
+
+/// Firing stabilization deployment timing, dispersion/recoil modifiers, and bone animations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeploySpec {
+    pub kind: DeployKind,
+    pub deploy_time_s: f32,
+    pub undeploy_time_s: f32,
+    pub can_fire_undeployed: bool,
+    pub recoil_reduction_deployed: f32,
+    pub undeployed_dispersion_mult: f32,
+    #[serde(default)]
+    pub animated_bones: Vec<DeployBoneAnimDef>,
+}
+
+/// Salvo targeting pattern for MLRS vehicles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MlrsFireMode {
+    #[default]
+    None,
+    AreaCreepingSalvo,
+    MultiTargetGmlrs,
+}
+
+/// Forward cab azimuth/elevation sector where MLRS rocket launch is inhibited.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CabExclusionZoneDef {
+    pub yaw_half_deg: f32,
+    pub min_pitch_deg: f32,
+}
+
+/// Rear exhaust hazard cone emitted behind an MLRS launcher on rocket launch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackblastDef {
+    pub parent_bone: String,
+    pub pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub length_m: f32,
+    pub half_angle_deg: f32,
+    pub max_infantry_dmg: f32,
+    pub block_break_range_m: f32,
+}
+
+/// Resupply mechanism for replenishing an MLRS rocket pod or tube pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PodReloadMode {
+    #[default]
+    PerTube,
+    PodSwap,
+}
+
+/// Supply-point pod/tube reload parameters and optional crane animation bones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PodReloadDef {
+    pub reload_mode: PodReloadMode,
+    pub pod_reload_s: f32,
+    pub supply_radius_m: f32,
+    #[serde(default)]
+    pub crane_bone: Option<String>,
+    #[serde(default)]
+    pub pod_bone: Option<String>,
+}
+
+/// Artillery/MLRS indirect-fire capabilities, dispersion, safety zones, and resupply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndirectFireSpec {
+    pub supports_artillery_map: bool,
+    pub supports_direct_fire: bool,
+    pub allow_high_angle: bool,
+    #[serde(default)]
+    pub mrsi_max_rounds: u8,
+    #[serde(default)]
+    pub mrsi_burst_reload_s: f32,
+    #[serde(default)]
+    pub mlrs_mode: MlrsFireMode,
+    #[serde(default)]
+    pub salvo_presets: Vec<u8>,
+    #[serde(default)]
+    pub salvo_interval_s: f32,
+    #[serde(default)]
+    pub max_targets: u8,
+    pub base_dispersion_mrad: [f32; 2],
+    pub aim_settle_time_s: f32,
+    #[serde(default)]
+    pub cab_exclusion_zone: Option<CabExclusionZoneDef>,
+    #[serde(default)]
+    pub backblast: Option<BackblastDef>,
+    #[serde(default)]
+    pub pod_reload: Option<PodReloadDef>,
+}
+
+/// Tube lattice geometry and firing sequence for multi-tube MLRS pods.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RocketPodGridDef {
+    pub rows: u8,
+    pub cols: u8,
+    pub origin_u: [f32; 3],
+    pub col_step_u: [f32; 3],
+    pub row_step_u: [f32; 3],
+    #[serde(default)]
+    pub fire_order: Vec<u8>,
+}
+
 /// Weapon mount classification for solo/crew control routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,6 +348,23 @@ pub enum WeaponRole {
     MainCannon,
     CoaxMg,
     RcwsMg,
+    ArtilleryHowitzer,
+    MlrsLauncher,
+}
+
+impl WeaponRole {
+    /// Returns `true` for a vehicle's primary cannon, howitzer, or MLRS launcher.
+    pub const fn is_primary(self) -> bool {
+        matches!(
+            self,
+            Self::MainCannon | Self::ArtilleryHowitzer | Self::MlrsLauncher
+        )
+    }
+
+    /// Returns `true` for weapons with an animated reciprocating gun barrel.
+    pub const fn has_barrel_recoil(self) -> bool {
+        matches!(self, Self::MainCannon | Self::ArtilleryHowitzer)
+    }
 }
 
 /// Weapon muzzle, casing ejection, barrel heat, reload/RPM, and ammo binding.
@@ -169,6 +380,14 @@ pub struct WeaponMountDef {
     pub casing_eject_pos: Option<[f32; 3]>,
     #[serde(default)]
     pub casing_eject_dir: Option<[f32; 3]>,
+    #[serde(default)]
+    pub casing_model_id: Option<String>,
+    #[serde(default = "default_one")]
+    pub casing_render_scale: f32,
+    #[serde(default)]
+    pub recoil_impulse_kn_s: Option<f32>,
+    #[serde(default)]
+    pub rocket_pod_grid: Option<RocketPodGridDef>,
     #[serde(default)]
     pub heat_bone: Option<String>,
     #[serde(default)]
@@ -236,12 +455,24 @@ pub struct VehicleSpec {
     pub id: String,
     pub display_name: String,
     #[serde(default)]
+    pub vehicle_class: VehicleClass,
+    #[serde(default)]
+    pub chassis_kind: ChassisKind,
+    #[serde(default)]
     pub nation: NationId,
     pub units_per_meter: f32,
     pub mobility: MobilitySpec,
     pub turret: TurretDef,
-    pub tracks_left: TrackSideDef,
-    pub tracks_right: TrackSideDef,
+    #[serde(default)]
+    pub deploy: Option<DeploySpec>,
+    #[serde(default)]
+    pub indirect_fire: Option<IndirectFireSpec>,
+    #[serde(default)]
+    pub tracks_left: Option<TrackSideDef>,
+    #[serde(default)]
+    pub tracks_right: Option<TrackSideDef>,
+    #[serde(default)]
+    pub wheeled: Option<WheeledChassisDef>,
     pub armor_plates: Vec<ArmorPlateDef>,
     pub modules: Vec<ModuleBoxDef>,
     pub seats: Vec<SeatDef>,

@@ -1,9 +1,12 @@
 use std::path::Path;
 
-use sector0_data::armor::ModuleKind;
 use sector0_data::geo::parse_geo_json;
 use sector0_data::validate::validate_vehicle_against_geo;
-use sector0_data::vehicle::{EngineKind, NationId, ReticleStyle, WeaponRole, parse_vehicle_spec};
+use sector0_data::vehicle::{EngineKind, NationId, parse_vehicle_spec};
+use sector0_data::{
+    ChassisKind, DeployKind, GuidanceMode, MlrsFireMode, ModuleKind, PodReloadMode, ReticleStyle,
+    ShellKind, VehicleClass, WeaponRole, WheelSide,
+};
 
 struct RosterCase {
     id: &'static str,
@@ -134,17 +137,21 @@ fn five_tank_roster_packs_validate_and_match_invariants() {
             case.id
         );
         assert_eq!(
-            spec.tracks_left.roadwheel_bones.len(),
+            spec.tracks_left.as_ref().unwrap().roadwheel_bones.len(),
             case.roadwheels,
             "{}: left roadwheel count mismatch",
             case.id
         );
         assert_eq!(
-            spec.tracks_right.roadwheel_bones.len(),
+            spec.tracks_right.as_ref().unwrap().roadwheel_bones.len(),
             case.roadwheels,
             "{}: right roadwheel count mismatch",
             case.id
         );
+        assert_eq!(spec.vehicle_class, VehicleClass::Mbt);
+        assert_eq!(spec.chassis_kind, ChassisKind::Tracked);
+        assert!(spec.wheeled.is_none());
+        assert!(spec.turret.detaches_on_cookoff);
 
         let crew_count = spec.modules.iter().filter(|m| m.kind.is_crew()).count();
         assert_eq!(
@@ -262,5 +269,307 @@ fn five_tank_roster_packs_validate_and_match_invariants() {
             "{}: panoramic Hunter-Killer capability mismatch",
             case.id
         );
+        assert_no_dropped_json_keys(case.id, &raw, &serde_json::to_value(&spec).unwrap());
     }
+}
+
+fn assert_no_dropped_json_keys(
+    label: &str,
+    original: &serde_json::Value,
+    roundtripped: &serde_json::Value,
+) {
+    fn walk(label: &str, path: &str, orig: &serde_json::Value, rt: &serde_json::Value) {
+        match (orig, rt) {
+            (serde_json::Value::Object(o_map), serde_json::Value::Object(r_map)) => {
+                for (k, o_val) in o_map {
+                    let next_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    let r_val = r_map.get(k).unwrap_or_else(|| {
+                        panic!("{label}: JSON key `{next_path}` was dropped during deserialization")
+                    });
+                    walk(label, &next_path, o_val, r_val);
+                }
+            }
+            (serde_json::Value::Array(o_arr), serde_json::Value::Array(r_arr)) => {
+                assert_eq!(
+                    o_arr.len(),
+                    r_arr.len(),
+                    "{label}: array length mismatch at `{path}`"
+                );
+                for (i, (o_item, r_item)) in o_arr.iter().zip(r_arr.iter()).enumerate() {
+                    walk(label, &format!("{path}[{i}]"), o_item, r_item);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(label, "", original, roundtripped);
+}
+
+fn load_vehicle_pack(
+    id: &str,
+) -> (
+    sector0_data::geo::GeoModel,
+    sector0_data::vehicle::VehicleSpec,
+    serde_json::Value,
+) {
+    let vehicles_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/vehicles");
+    let dir = vehicles_root.join(id);
+    let spec_str = std::fs::read_to_string(dir.join(format!("{id}.sector0.json")))
+        .unwrap_or_else(|e| panic!("failed to read {id}.sector0.json: {e}"));
+    let geo_str = std::fs::read_to_string(dir.join(format!("{id}.geo.json")))
+        .unwrap_or_else(|e| panic!("failed to read {id}.geo.json: {e}"));
+    let raw: serde_json::Value = serde_json::from_str(&spec_str).unwrap();
+    let spec =
+        parse_vehicle_spec(&spec_str).unwrap_or_else(|e| panic!("failed to parse {id} spec: {e}"));
+    let geo = parse_geo_json(&geo_str).unwrap_or_else(|e| panic!("failed to parse {id} geo: {e}"));
+    (geo, spec, raw)
+}
+
+#[test]
+fn artillery_and_mlrs_packs_validate_with_zero_dropped_keys() {
+    // 1. PzH 2000 (tracked SPG, MRSI, no spade, Excalibur GPS + DM105 smoke)
+    let (geo, pzh, raw) = load_vehicle_pack("pzh_2000");
+    assert_eq!(validate_vehicle_against_geo(&pzh, &geo), Ok(()));
+    assert_no_dropped_json_keys("pzh_2000", &raw, &serde_json::to_value(&pzh).unwrap());
+    assert_eq!(pzh.vehicle_class, VehicleClass::Spg);
+    assert_eq!(pzh.chassis_kind, ChassisKind::Tracked);
+    assert_eq!(pzh.nation, NationId::De);
+    assert_eq!(pzh.tracks_left.as_ref().unwrap().roadwheel_bones.len(), 7);
+    assert_eq!(pzh.tracks_right.as_ref().unwrap().roadwheel_bones.len(), 7);
+    assert!(pzh.wheeled.is_none());
+    assert!(pzh.turret.detaches_on_cookoff);
+    assert_eq!(pzh.deploy.as_ref().unwrap().kind, DeployKind::None);
+    let pzh_if = pzh.indirect_fire.as_ref().unwrap();
+    assert_eq!(pzh_if.mrsi_max_rounds, 3);
+    assert_eq!(pzh_if.mlrs_mode, MlrsFireMode::None);
+    let rh155 = pzh.find_weapon("rh155_l52").unwrap();
+    assert_eq!(rh155.role, WeaponRole::ArtilleryHowitzer);
+    assert!(rh155.role.is_primary());
+    assert!(rh155.role.has_barrel_recoil());
+    assert_eq!(rh155.recoil_impulse_kn_s, Some(52.0));
+    let excalibur = pzh.find_shell("m982_excalibur_155").unwrap();
+    assert_eq!(excalibur.kind, ShellKind::GuidedArtillery);
+    assert!(excalibur.kind.is_explosive());
+    assert_eq!(excalibur.propellant_charges.len(), 3);
+    assert_eq!(
+        excalibur.guidance.as_ref().unwrap().mode,
+        GuidanceMode::GpsTerminalPn
+    );
+    let dm105 = pzh.find_shell("dm105_155_smoke").unwrap();
+    assert_eq!(dm105.kind, ShellKind::SmokeShell);
+    assert!(!dm105.kind.is_explosive());
+    assert!(dm105.smoke_blocks_thermal);
+    assert_eq!(pzh.optics[0].reticle_style, ReticleStyle::NatoArtillery);
+
+    // 2. 2S19M2 Msta-S (tracked SPG, rear spade deploy, Krasnopol laser, 152mm brass casing)
+    let (geo, msta, raw) = load_vehicle_pack("msta_s_2s19m2");
+    assert_eq!(validate_vehicle_against_geo(&msta, &geo), Ok(()));
+    assert_no_dropped_json_keys("msta_s_2s19m2", &raw, &serde_json::to_value(&msta).unwrap());
+    assert_eq!(msta.vehicle_class, VehicleClass::Spg);
+    assert_eq!(msta.chassis_kind, ChassisKind::Tracked);
+    assert_eq!(msta.nation, NationId::Ru);
+    assert_eq!(msta.tracks_left.as_ref().unwrap().roadwheel_bones.len(), 6);
+    assert_eq!(msta.deploy.as_ref().unwrap().kind, DeployKind::RearSpade);
+    assert_eq!(msta.deploy.as_ref().unwrap().animated_bones.len(), 1);
+    assert!(
+        msta.modules
+            .iter()
+            .any(|m| m.kind == ModuleKind::StabilizerJack)
+    );
+    assert!(
+        msta.modules
+            .iter()
+            .any(|m| m.kind == ModuleKind::FireControlComputer)
+    );
+    let gun_2a64 = msta.find_weapon("2a64_152mm").unwrap();
+    assert_eq!(
+        gun_2a64.casing_model_id.as_deref(),
+        Some("casing_152_brass")
+    );
+    let krasnopol = msta.find_shell("3of39_krasnopol_152").unwrap();
+    assert_eq!(
+        krasnopol.guidance.as_ref().unwrap().mode,
+        GuidanceMode::LaserDesignatorPn
+    );
+    assert!((krasnopol.guidance.as_ref().unwrap().laser_capture_radius_m - 45.0).abs() < 1e-4);
+    assert_eq!(msta.optics[0].reticle_style, ReticleStyle::RuArtillery);
+
+    // 3. BM-21 Grad (wheeled 6x6 MLRS, creeping salvo, 4x10 pod, cab exclusion, zero engine_deck)
+    let (geo, grad, raw) = load_vehicle_pack("bm21_grad");
+    assert_eq!(validate_vehicle_against_geo(&grad, &geo), Ok(()));
+    assert_no_dropped_json_keys("bm21_grad", &raw, &serde_json::to_value(&grad).unwrap());
+    assert_eq!(grad.vehicle_class, VehicleClass::Mlrs);
+    assert_eq!(grad.chassis_kind, ChassisKind::Wheeled);
+    assert!(grad.tracks_left.is_none() && grad.tracks_right.is_none());
+    assert_eq!(grad.turret.min_yaw_deg, Some(-102.0));
+    assert_eq!(grad.turret.max_yaw_deg, Some(102.0));
+    assert_eq!(grad.turret.engine_deck_min_pitch_deg, 0.0);
+    assert_eq!(grad.turret.engine_deck_arc_half_deg, 0.0);
+    assert!(!grad.turret.detaches_on_cookoff);
+    let grad_wheeled = grad.wheeled.as_ref().unwrap();
+    assert_eq!(grad_wheeled.wheels.len(), 6);
+    assert_eq!(grad_wheeled.wheels[0].side, WheelSide::Left);
+    assert_eq!(grad_wheeled.wheels[1].side, WheelSide::Right);
+    assert_eq!(
+        grad.deploy.as_ref().unwrap().kind,
+        DeployKind::HydraulicOutriggers
+    );
+    let grad_if = grad.indirect_fire.as_ref().unwrap();
+    assert_eq!(grad_if.mlrs_mode, MlrsFireMode::AreaCreepingSalvo);
+    assert_eq!(grad_if.salvo_presets, vec![1, 6, 12, 20, 40]);
+    assert!(grad_if.cab_exclusion_zone.is_some());
+    assert!(grad_if.backblast.is_some());
+    assert_eq!(
+        grad_if.pod_reload.as_ref().unwrap().reload_mode,
+        PodReloadMode::PerTube
+    );
+    let grad_launcher = grad.find_weapon("mlrs_9k51_40").unwrap();
+    assert_eq!(grad_launcher.role, WeaponRole::MlrsLauncher);
+    assert!(grad_launcher.role.is_primary());
+    assert!(!grad_launcher.role.has_barrel_recoil());
+    let grad_grid = grad_launcher.rocket_pod_grid.as_ref().unwrap();
+    assert_eq!((grad_grid.rows, grad_grid.cols), (4, 10));
+    let grad_rocket = grad.find_shell("9m22u_122_rocket").unwrap();
+    assert_eq!(grad_rocket.kind, ShellKind::Rocket);
+    assert!(grad_rocket.kind.is_explosive());
+    assert!(grad_rocket.rocket_motor.is_some());
+    assert_eq!(grad.optics[0].reticle_style, ReticleStyle::MlrsQuadrant);
+
+    // 4. M142 HIMARS (wheeled 6x6 MLRS, multi-target GMLRS, 2x3 pod swap, zero engine_deck)
+    let (geo, himars, raw) = load_vehicle_pack("m142_himars");
+    assert_eq!(validate_vehicle_against_geo(&himars, &geo), Ok(()));
+    assert_no_dropped_json_keys("m142_himars", &raw, &serde_json::to_value(&himars).unwrap());
+    assert_eq!(himars.vehicle_class, VehicleClass::Mlrs);
+    assert_eq!(himars.chassis_kind, ChassisKind::Wheeled);
+    assert_eq!(himars.nation, NationId::Usa);
+    assert_eq!(himars.turret.min_yaw_deg, Some(-165.0));
+    assert_eq!(himars.turret.max_yaw_deg, Some(165.0));
+    assert_eq!(himars.turret.engine_deck_min_pitch_deg, 0.0);
+    assert_eq!(himars.turret.engine_deck_arc_half_deg, 0.0);
+    assert!(!himars.turret.detaches_on_cookoff);
+    assert!(!himars.deploy.as_ref().unwrap().can_fire_undeployed);
+    let himars_if = himars.indirect_fire.as_ref().unwrap();
+    assert_eq!(himars_if.mlrs_mode, MlrsFireMode::MultiTargetGmlrs);
+    assert_eq!(himars_if.max_targets, 6);
+    assert_eq!(
+        himars_if.pod_reload.as_ref().unwrap().reload_mode,
+        PodReloadMode::PodSwap
+    );
+    assert_eq!(
+        himars_if.pod_reload.as_ref().unwrap().crane_bone.as_deref(),
+        Some("reload_crane")
+    );
+    let pod6 = himars.find_weapon("mlrs_m142_pod6").unwrap();
+    let grid6 = pod6.rocket_pod_grid.as_ref().unwrap();
+    assert_eq!((grid6.rows, grid6.cols), (2, 3));
+    assert_eq!(grid6.fire_order, vec![0, 5, 2, 3, 1, 4]);
+    let gmlrs = himars.find_shell("m31_227_gmlrs").unwrap();
+    assert_eq!(gmlrs.kind, ShellKind::GuidedRocket);
+    assert!(gmlrs.kind.is_explosive());
+    assert!(gmlrs.rocket_motor.is_some());
+    assert_eq!(
+        gmlrs.guidance.as_ref().unwrap().mode,
+        GuidanceMode::GpsTerminalPn
+    );
+    assert!(
+        himars
+            .modules
+            .iter()
+            .any(|m| m.kind == ModuleKind::RocketPod)
+    );
+}
+
+#[test]
+fn weapon_role_and_shell_kind_helpers_cover_all_variants() {
+    assert!(WeaponRole::MainCannon.is_primary());
+    assert!(WeaponRole::ArtilleryHowitzer.is_primary());
+    assert!(WeaponRole::MlrsLauncher.is_primary());
+    assert!(!WeaponRole::CoaxMg.is_primary());
+    assert!(!WeaponRole::RcwsMg.is_primary());
+
+    assert!(WeaponRole::MainCannon.has_barrel_recoil());
+    assert!(WeaponRole::ArtilleryHowitzer.has_barrel_recoil());
+    assert!(!WeaponRole::MlrsLauncher.has_barrel_recoil());
+    assert!(!WeaponRole::CoaxMg.has_barrel_recoil());
+    assert!(!WeaponRole::RcwsMg.has_barrel_recoil());
+
+    assert!(!ShellKind::Apfsds.is_explosive());
+    assert!(!ShellKind::Bullet.is_explosive());
+    assert!(!ShellKind::SmokeShell.is_explosive());
+    assert!(ShellKind::He.is_explosive());
+    assert!(ShellKind::Heat.is_explosive());
+    assert!(ShellKind::Aphe.is_explosive());
+    assert!(ShellKind::Rocket.is_explosive());
+    assert!(ShellKind::GuidedRocket.is_explosive());
+    assert!(ShellKind::GuidedArtillery.is_explosive());
+}
+
+#[test]
+fn rejects_invalid_wheeled_deploy_indirect_fire_and_ordnance_constraints() {
+    // Wheeled chassis missing `wheeled` block fails.
+    let (geo, mut grad, _) = load_vehicle_pack("bm21_grad");
+    grad.wheeled = None;
+    let errs = validate_vehicle_against_geo(&grad, &geo).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.to_string().contains("wheeled")),
+        "expected missing wheeled error, got {errs:?}"
+    );
+
+    // Invalid wheel module_id, steer bounds, deploy bone/phase, fire_order duplicate & OOB, yaw limits.
+    let (geo, mut himars, _) = load_vehicle_pack("m142_himars");
+    let wheeled = himars.wheeled.as_mut().unwrap();
+    wheeled.max_steer_deg = 75.0;
+    wheeled.min_intact_wheels_to_drive = 9;
+    wheeled.wheels[0].module_id = "engine".into(); // not WheelTire
+    himars.turret.min_yaw_deg = Some(100.0);
+    himars.turret.max_yaw_deg = Some(-100.0);
+    let deploy = himars.deploy.as_mut().unwrap();
+    deploy.recoil_reduction_deployed = 1.5;
+    deploy.undeployed_dispersion_mult = 0.5;
+    deploy.animated_bones[0].bone = "missing_outrigger".into();
+    deploy.animated_bones[0].phase_start = 0.8;
+    deploy.animated_bones[0].phase_end = 0.5;
+    himars
+        .indirect_fire
+        .as_mut()
+        .unwrap()
+        .backblast
+        .as_mut()
+        .unwrap()
+        .dir = [0.0, 0.0, 0.0];
+    himars
+        .indirect_fire
+        .as_mut()
+        .unwrap()
+        .pod_reload
+        .as_mut()
+        .unwrap()
+        .crane_bone = Some("nonexistent_crane".into());
+    let grid = himars.weapons[0].rocket_pod_grid.as_mut().unwrap();
+    grid.fire_order = vec![0, 0, 9]; // duplicate + OOB
+    himars.shells[0].max_flight_time_s = 0.0;
+    himars.shells[0].projectile_render_scale = -1.0;
+    himars.shells[0].rocket_motor.as_mut().unwrap().burn_time_s = 0.0;
+    himars.shells[0].guidance.as_mut().unwrap().nav_constant = -2.0;
+
+    let errs = validate_vehicle_against_geo(&himars, &geo).unwrap_err();
+    assert!(
+        errs.len() >= 14,
+        "expected >= 14 validation errors, got {} ({errs:?})",
+        errs.len()
+    );
+
+    // Tracked chassis missing tracks_left and non-increasing propellant charges fail.
+    let (geo, mut pzh, _) = load_vehicle_pack("pzh_2000");
+    pzh.tracks_left = None;
+    pzh.shells[0].propellant_charges[1].muzzle_velocity_mps = 50.0; // less than charge 0 (55.0)
+    let errs = validate_vehicle_against_geo(&pzh, &geo).unwrap_err();
+    assert!(
+        errs.len() >= 2,
+        "expected >= 2 validation errors, got {errs:?}"
+    );
 }
