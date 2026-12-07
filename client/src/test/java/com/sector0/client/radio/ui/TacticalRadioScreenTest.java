@@ -205,10 +205,10 @@ class TacticalRadioScreenTest {
 			1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
 			0xFF2EC858, true, null
 		));
-		assertEquals(0.35f, pressedMotions.get(TacticalRadioPipRenderer.BONE_BTN_POWER_SIDE).dx(), 1e-4f);
-		assertEquals(-0.30f, pressedMotions.get(TacticalRadioPipRenderer.BONE_BTN_PTT_SIDE).dx(), 1e-4f);
-		assertEquals(0.25f, pressedMotions.get(TacticalRadioPipRenderer.BONE_BTN_STEP_MINUS).dz(), 1e-4f);
-		assertEquals(0.25f, pressedMotions.get(TacticalRadioPipRenderer.BONE_BTN_SCAN).dz(), 1e-4f);
+		assertEquals(0.12f, pressedMotions.get(TacticalRadioPipRenderer.BONE_BTN_POWER_SIDE).dx(), 1e-4f);
+		assertEquals(-0.12f, pressedMotions.get(TacticalRadioPipRenderer.BONE_BTN_PTT_SIDE).dx(), 1e-4f);
+		assertEquals(0.07f, pressedMotions.get(TacticalRadioPipRenderer.BONE_BTN_STEP_MINUS).dz(), 1e-4f);
+		assertEquals(0.07f, pressedMotions.get(TacticalRadioPipRenderer.BONE_BTN_SCAN).dz(), 1e-4f);
 
 		// While power == OFF, Left Alt and clicking PTT must NOT engage PTT.
 		screen.keyPressed(new KeyEvent(InputConstants.KEY_LALT, 0, 0, false));
@@ -296,6 +296,12 @@ class TacticalRadioScreenTest {
 		assertTrue(screen.mouseScrolled(volBox.centerX(), volBox.centerY(), 0.0, -1.0));
 		assertTrue(radioState.handheldVol() < volBefore);
 		assertTrue(radioState.handheldVol() >= 0.0f && Sector0Limits.RADIO_FREQ_MAX_KHZ >= radioState.handheldFreqKhz());
+
+		// While radio is powered ON and btn_power_side is latched inward, it must stay outside the casing and toggle back OFF cleanly.
+		ProjectedBoneHit latchedPowerBox = findProjected(screen, assets, TacticalRadioPipRenderer.BONE_BTN_POWER_SIDE);
+		assertTrue(screen.mouseClicked(leftClick(latchedPowerBox.centerX(), latchedPowerBox.centerY()), false));
+		screen.mouseReleased(leftClick(latchedPowerBox.centerX(), latchedPowerBox.centerY()));
+		assertFalse(radioState.handheldPower(), "latched btn_power_side must remain exposed and toggle power back OFF");
 	}
 
 	@Test

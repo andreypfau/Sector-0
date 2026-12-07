@@ -42,9 +42,10 @@ import org.joml.Vector3f;
 /**
  * Hardware-accelerated RenderPearl 3D Picture-in-Picture renderer for {@link TacticalRadioScreen}.
  * Drives procedural bone rotations ({@code knob_freq}, {@code knob_vol}, damped spring {@code antenna}),
- * inward Bedrock-sign button travel ({@code btn_power_side +0.35 u X}, {@code btn_ptt_side -0.30 u X},
- * front keypad {@code +0.25 u Z}), emissive {@code led_status}, hover rim highlight, and exact shared
- * orthographic projection helpers for Z-ordered bone hit-testing and live {@code screen_glass} LCD alignment.
+ * inward Bedrock-sign button travel ({@code btn_power_side +0.12 u X}, {@code btn_ptt_side -0.12 u X},
+ * front keypad {@code +0.07 u Z}, all staying proudly outside the housing wall), emissive {@code led_status},
+ * hover rim highlight, and exact shared orthographic projection helpers for Z-ordered bone hit-testing
+ * and live {@code screen_glass} LCD alignment.
  */
 public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<TacticalRadioPipRenderer.TacticalRadioPipState> {
 	public static final String BONE_BODY = "body";
@@ -311,15 +312,16 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 		float swayRad = (float) Math.toRadians(clampFinite(p.antennaSwayDeg(), -25.0f, 25.0f, 0.0f));
 		motions.put(BONE_ANTENNA, new BoneMotion(0.0f, 0.0f, 0.0f, swayRad * 0.45f, 0.0f, swayRad));
 
-		// btn_power_side sits on -X_geo side -> +0.35 u X pushes inward; btn_ptt_side on +X_geo -> -0.30 u X pushes inward.
-		motions.put(BONE_BTN_POWER_SIDE, new BoneMotion(0.35f * clamp01(p.powerPress01()), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
-		motions.put(BONE_BTN_PTT_SIDE, new BoneMotion(-0.30f * clamp01(p.pttPress01()), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+		// btn_power_side protrudes 0.22 u past -1.34 u wall -> +0.12 u leaves 0.10 u proud (never sinks inside body).
+		// btn_ptt_side protrudes 0.22 u past +1.32 u wall -> -0.12 u leaves 0.10 u proud.
+		motions.put(BONE_BTN_POWER_SIDE, new BoneMotion(0.12f * clamp01(p.powerPress01()), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+		motions.put(BONE_BTN_PTT_SIDE, new BoneMotion(-0.12f * clamp01(p.pttPress01()), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
 
-		// Front keypad buttons sit on -Z_geo face -> +0.25 u Z pushes inward into body.
-		motions.put(BONE_BTN_STEP_MINUS, new BoneMotion(0.0f, 0.0f, 0.25f * clamp01(p.minusPress01()), 0.0f, 0.0f, 0.0f));
-		motions.put(BONE_BTN_STEP_PLUS, new BoneMotion(0.0f, 0.0f, 0.25f * clamp01(p.plusPress01()), 0.0f, 0.0f, 0.0f));
-		motions.put(BONE_BTN_SCAN, new BoneMotion(0.0f, 0.0f, 0.25f * clamp01(p.scanPress01()), 0.0f, 0.0f, 0.0f));
-		motions.put(BONE_BTN_SQUELCH, new BoneMotion(0.0f, 0.0f, 0.25f * clamp01(p.squelchPress01()), 0.0f, 0.0f, 0.0f));
+		// Front keypad buttons protrude 0.12 u past -0.84 u face -> +0.07 u leaves 0.05 u proud.
+		motions.put(BONE_BTN_STEP_MINUS, new BoneMotion(0.0f, 0.0f, 0.07f * clamp01(p.minusPress01()), 0.0f, 0.0f, 0.0f));
+		motions.put(BONE_BTN_STEP_PLUS, new BoneMotion(0.0f, 0.0f, 0.07f * clamp01(p.plusPress01()), 0.0f, 0.0f, 0.0f));
+		motions.put(BONE_BTN_SCAN, new BoneMotion(0.0f, 0.0f, 0.07f * clamp01(p.scanPress01()), 0.0f, 0.0f, 0.0f));
+		motions.put(BONE_BTN_SQUELCH, new BoneMotion(0.0f, 0.0f, 0.07f * clamp01(p.squelchPress01()), 0.0f, 0.0f, 0.0f));
 		return motions;
 	}
 

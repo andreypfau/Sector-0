@@ -25,7 +25,7 @@ fn deterministic_sine_frame(freq_hz: f64, amplitude: f64, frame_offset: usize) -
 }
 
 #[test]
-fn narrow_vehicle_jammer_drowns_station_88_at_280m_and_clears_at_620m() {
+fn narrow_vehicle_jammer_drowns_station_88_at_196m_clears_at_435m_and_jams_high_upward() {
     let jammer = JammerEmitter {
         id: 1,
         team_id: 1,
@@ -39,45 +39,59 @@ fn narrow_vehicle_jammer_drowns_station_88_at_280m_and_clears_at_620m() {
     let station_s = compute_station_signal(0);
     let (_, tune_gain) = detune_response(STATION_88_KHZ, STATION_88_KHZ);
 
-    let j_280 = compute_radio_jamming(
-        DVec3::new(280.0, 0.0, 0.0),
+    // Horizontal ground radius reduced by 30%: 280m -> 196m effective radius, clears past 2.2 * 196m = 431.2m.
+    let j_196 = compute_radio_jamming(
+        DVec3::new(196.0, 0.0, 0.0),
         STATION_88_KHZ,
         &[jammer],
         |_, _| 0,
     );
-    let (q_280, jam_280) = compute_link_quality(station_s, tune_gain, j_280);
+    let (q_196, jam_196) = compute_link_quality(station_s, tune_gain, j_196);
     assert!(
-        jam_280 >= 0.80,
-        "expected jammer_01 >= 0.80 at 280m, got {jam_280}"
+        jam_196 >= 0.80,
+        "expected jammer_01 >= 0.80 at 196m, got {jam_196}"
     );
     assert!(
-        q_280 <= 0.12,
-        "expected signal_q <= 0.12 at 280m, got {q_280}"
+        q_196 <= 0.12,
+        "expected signal_q <= 0.12 at 196m, got {q_196}"
     );
 
-    let j_450 = compute_radio_jamming(
-        DVec3::new(450.0, 0.0, 0.0),
+    let j_315 = compute_radio_jamming(
+        DVec3::new(315.0, 0.0, 0.0),
         STATION_88_KHZ,
         &[jammer],
         |_, _| 0,
     );
-    let (q_450, _) = compute_link_quality(station_s, tune_gain, j_450);
+    let (q_315, _) = compute_link_quality(station_s, tune_gain, j_315);
     assert!(
-        (0.15..=0.40).contains(&q_450),
-        "expected signal_q in [0.15, 0.40] at 450m, got {q_450}"
+        (0.15..=0.40).contains(&q_315),
+        "expected signal_q in [0.15, 0.40] at 315m, got {q_315}"
     );
 
-    let j_620 = compute_radio_jamming(
-        DVec3::new(620.0, 0.0, 0.0),
+    let j_435 = compute_radio_jamming(
+        DVec3::new(435.0, 0.0, 0.0),
         STATION_88_KHZ,
         &[jammer],
         |_, _| 0,
     );
-    let (q_620, jam_620) = compute_link_quality(station_s, tune_gain, j_620);
-    assert_eq!(jam_620, 0.0, "expected zero jamming at 620m");
+    let (q_435, jam_435) = compute_link_quality(station_s, tune_gain, j_435);
+    assert_eq!(jam_435, 0.0, "expected zero jamming horizontally at 435m");
     assert!(
-        q_620 > 0.95,
-        "expected clear station signal at 620m, got {q_620}"
+        q_435 > 0.95,
+        "expected clear station signal at 435m, got {q_435}"
+    );
+
+    // Tall upward dome: 450m straight UP still jams strongly even though 435m horizontally is completely clear!
+    let j_up_450 = compute_radio_jamming(
+        DVec3::new(0.0, 450.0, 0.0),
+        STATION_88_KHZ,
+        &[jammer],
+        |_, _| 0,
+    );
+    let (q_up_450, jam_up_450) = compute_link_quality(station_s, tune_gain, j_up_450);
+    assert!(
+        jam_up_450 >= 0.80 && q_up_450 <= 0.12,
+        "expected strong upward jamming at 450m altitude, got jam={jam_up_450} q={q_up_450}"
     );
 
     // Also verify band_overlap ramp edges
@@ -128,12 +142,21 @@ fn radio_jamming_applies_equally_to_friendly_receivers() {
         compute_radio_jamming(DVec3::new(3.0, 0.0, 0.0), 50_000, &[uav_jammer], |_, _| 0);
     assert!((bleed_3m - 0.125).abs() < 1e-6);
 
-    // UAV jamming applies 0.35x multiplier for friendly UAVs and ignores RadioNarrow/RadioWide
+    // UAV jamming applies 0.35x multiplier for friendly UAVs, ignores RadioNarrow/RadioWide,
+    // and projects a tall sky-ward dome (120m straight up jams far stronger than 120m horizontally).
     let uav_pos = DVec3::new(35.0, 10.0, 0.0);
     let j_friendly_uav = compute_uav_jamming(uav_pos, 1, &[uav_jammer, radio_jammer], |_, _| 1);
     let j_enemy_uav = compute_uav_jamming(uav_pos, 2, &[uav_jammer, radio_jammer], |_, _| 1);
     assert!(j_enemy_uav > 0.0);
     assert!((j_friendly_uav - 0.35 * j_enemy_uav).abs() < 1e-5);
+
+    let j_uav_up_120 = compute_uav_jamming(DVec3::new(0.0, 120.0, 0.0), 2, &[uav_jammer], |_, _| 0);
+    let j_uav_horiz_120 =
+        compute_uav_jamming(DVec3::new(120.0, 0.0, 0.0), 2, &[uav_jammer], |_, _| 0);
+    assert!(
+        j_uav_up_120 > j_uav_horiz_120 * 6.0 && j_uav_up_120 > 3.0,
+        "UAV jammer must jam strongly high overhead (120m up={j_uav_up_120}) vs 120m sideways ({j_uav_horiz_120})"
+    );
 }
 
 #[test]
