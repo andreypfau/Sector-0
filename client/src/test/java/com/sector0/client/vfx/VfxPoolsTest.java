@@ -1052,9 +1052,11 @@ final class VfxPoolsTest {
 
 	@Test
 	void muzzleBlastPoolRaisedCapsAndBackblastConeEmitFiniteVfx() {
-		assertEquals(1400, MuzzleBlastPool.MAX_BILLBOARDS);
-		assertEquals(640, MuzzleBlastPool.MAX_SPARKS);
-		assertEquals(480, MuzzleBlastPool.MAX_DIRT_CLODS);
+		assertEquals(1800, MuzzleBlastPool.MAX_BILLBOARDS);
+		assertEquals(800, MuzzleBlastPool.MAX_SPARKS);
+		assertEquals(640, MuzzleBlastPool.MAX_DIRT_CLODS);
+		assertEquals(32, MuzzleBlastPool.MAX_BLAST_FLASHES);
+		assertEquals(16, MuzzleBlastPool.MAX_CRATER_SMOLDERS);
 		assertEquals(64, MuzzleBlastPool.MAX_SHOCKWAVES);
 		assertEquals(128, MuzzleBlastPool.MAX_MUZZLE_FLASHES);
 
@@ -1228,6 +1230,154 @@ final class VfxPoolsTest {
 		}
 		assertEquals(4, variants.size(), "expected all 4 block decal variants across 6x6 patch");
 		assertTrue(rots.size() >= 3, "expected varied decal rotations across 6x6 patch, got " + rots.size());
+	}
+
+	@Test
+	void blastVisualScaleAndMultiPhaseArchetypesDifferByYieldAndTarget() {
+		float sHeat = Sector0ParticleEmitter.computeBlastVisualScale(1.6f);
+		float s155 = Sector0ParticleEmitter.computeBlastVisualScale(11.3f);
+		float sHimars = Sector0ParticleEmitter.computeBlastVisualScale(23.0f);
+		assertTrue(sHeat >= 0.55f && sHeat < s155 && s155 < sHimars && sHimars <= 2.45f,
+			"expected monotonic blast scale in [0.55, 2.45]: " + sHeat + ", " + s155 + ", " + sHimars);
+		assertEquals(0.55f, Sector0ParticleEmitter.computeBlastVisualScale(0.01f), 1e-4f);
+		assertEquals(2.45f, Sector0ParticleEmitter.computeBlastVisualScale(500.0f), 1e-4f);
+
+		// 1) 155mm HE terrain impact -> BlastFlash >= 70m, SHOCK_DOME, EJECTA_PLUME, lingering SMOKE >= 8s, DirtClods, CraterSmolder -> WISP.
+		MuzzleBlastPool terrainPool = new MuzzleBlastPool();
+		ProjectileImpact heGround = new ProjectileImpact(
+			1001, new double[] {0.0, -60.0, -25.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.TERRAIN_BLAST, Optional.empty(), new float[] {0f, -0.7f, -0.714f}, 155.0f, 11.3f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(terrainPool, heGround, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(terrainPool.blastFlashes().stream().anyMatch(f -> f.rangeM() >= 70.0f),
+			"155mm HE must spawn BlastFlash with range >= 70m");
+		assertTrue(terrainPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SHOCK_DOME),
+			"155mm HE must spawn SHOCK_DOME");
+		assertTrue(terrainPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.EJECTA_PLUME),
+			"155mm HE terrain impact must spawn EJECTA_PLUME");
+		assertTrue(terrainPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SMOKE && b.lifetimeS() >= 8.0f),
+			"155mm HE must spawn lingering SMOKE >= 8s");
+		assertFalse(terrainPool.dirtClods().isEmpty(), "155mm HE terrain impact must spawn DirtClods");
+		assertTrue(terrainPool.craterSmolderCount() >= 1, "155mm HE terrain impact must spawn CraterSmolder");
+		long wispsBefore = terrainPool.customBillboards().stream().filter(b -> b.spriteKind() == SpriteKind.WISP).count();
+		for (int i = 0; i < 20; i++) {
+			terrainPool.step(0.05f, FLAT_FLOOR_Y_NEG60);
+		}
+		long wispsAfter = terrainPool.customBillboards().stream().filter(b -> b.spriteKind() == SpriteKind.WISP).count();
+		assertTrue(wispsAfter > wispsBefore, "CraterSmolder must emit WISP billboards over 1.0 s");
+
+		// 2) Direct 155mm HE hit on vehicle -> BlastFlash, SHOCK_DOME, FIRE, SMOKE >= 6s, 0 EJECTA_PLUME, 0 CraterSmolder.
+		MuzzleBlastPool vehPool = new MuzzleBlastPool();
+		ProjectileImpact heVeh = new ProjectileImpact(
+			1002, new double[] {0.0, -58.5, -25.0}, new float[] {0f, 0f, 1f},
+			ImpactKind.PENETRATION, Optional.of(1), new float[] {0f, -0.2f, -0.98f}, 155.0f, 11.3f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(vehPool, heVeh, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertFalse(vehPool.blastFlashes().isEmpty(), "direct 155mm HE on armor must spawn BlastFlash");
+		assertTrue(vehPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SHOCK_DOME));
+		assertTrue(vehPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.FIRE));
+		assertTrue(vehPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SMOKE && b.lifetimeS() >= 6.0f));
+		assertEquals(0, vehPool.customBillboards().stream().filter(b -> b.spriteKind() == SpriteKind.EJECTA_PLUME).count(),
+			"direct vehicle hit must NOT spawn soil EJECTA_PLUME");
+		assertEquals(0, vehPool.craterSmolderCount(), "direct vehicle hit must NOT spawn CraterSmolder");
+
+		// 3) Kinetic 120mm APFSDS hitting dirt -> EJECTA_PLUME + DirtClods, 0 FIRE, 0 BlastFlash.
+		MuzzleBlastPool apPool = new MuzzleBlastPool();
+		ProjectileImpact apDirt = new ProjectileImpact(
+			1003, new double[] {0.0, -60.0, -25.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.NON_PENETRATION, Optional.empty(), new float[] {0f, -0.15f, -0.988f}, 120.0f, 0.0f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(apPool, apDirt, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(apPool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.EJECTA_PLUME),
+			"120mm APFSDS terrain impact must spawn tall dirt EJECTA_PLUME");
+		assertFalse(apPool.dirtClods().isEmpty(), "120mm APFSDS terrain impact must spawn DirtClods");
+		assertEquals(0, apPool.customBillboards().stream().filter(b -> b.spriteKind() == SpriteKind.FIRE).count(),
+			"kinetic APFSDS must spawn 0 FIRE billboards");
+		assertTrue(apPool.blastFlashes().isEmpty(), "kinetic APFSDS must spawn 0 BlastFlash lights");
+	}
+
+	@Test
+	void ricochetSparksConcentrateAlongGrazingTangentAndSurviveDegenerateInDir() {
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		ProjectileImpact ric = new ProjectileImpact(
+			2001, new double[] {0.0, -58.5, -15.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.RICOCHET, Optional.of(2), new float[] {0.966f, -0.259f, 0f}, 120.0f, 0.0f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(pool, ric, false, 15.0, FLAT_FLOOR_Y_NEG60);
+		assertFalse(pool.sparkStreaks().isEmpty(), "ricochet must spawn directional sparks");
+		double dotSum = 0.0;
+		for (var sp : pool.sparkStreaks()) {
+			double len = Math.sqrt(sp.vx() * sp.vx() + sp.vy() * sp.vy() + sp.vz() * sp.vz());
+			assertTrue(Double.isFinite(len) && len > 1e-3);
+			dotSum += sp.vx() / len;
+		}
+		double avgDot = dotSum / pool.sparkStreaks().size();
+		assertTrue(avgDot > 0.65, "ricochet sparks must concentrate along +X grazing tangent, avgDot=" + avgDot);
+		assertTrue(pool.blastFlashes().stream().anyMatch(f -> f.rangeM() <= 18.0f),
+			"ricochet must spawn brief compact BlastFlash (range <= 18m)");
+
+		// Review Focus #3: degenerate inDir=[0,0,0] must produce finite spark velocities and zero NaNs.
+		MuzzleBlastPool degenPool = new MuzzleBlastPool();
+		degenPool.spawnDirectionalImpactSparks(0, -58.5, -15, 0, 1, 0, 0, 0, 0, ImpactKind.RICOCHET, 1.0f, 1.0f);
+		assertFalse(degenPool.sparkStreaks().isEmpty());
+		for (var sp : degenPool.sparkStreaks()) {
+			assertTrue(Float.isFinite(sp.vx()) && Float.isFinite(sp.vy()) && Float.isFinite(sp.vz()));
+		}
+	}
+
+	@Test
+	void blastFlashTwoStageDecayTransitionsFromWhitePeakToWarmOrangeTail() {
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		pool.spawnBlastFlash(0.0, -59.0, -20.0, 75.0f, 4.0f, 0.24f);
+		assertEquals(1, pool.blastFlashes().size());
+		pool.step(0.02f);
+		MuzzleBlastPool.BlastFlash f = pool.blastFlashes().getFirst();
+		assertTrue(f.currentB(0.0f) > 0.55f, "early flash peak must be bright white-gold, B=" + f.currentB(0.0f));
+		pool.step(0.14f);
+		assertTrue(f.currentR(0.0f) > f.currentG(0.0f) && f.currentG(0.0f) > f.currentB(0.0f),
+			"late flash tail must shift to warm orange-red: R=" + f.currentR(0.0f) + " G=" + f.currentG(0.0f) + " B=" + f.currentB(0.0f));
+		assertTrue(f.currentIntensity(0.0f) < 4.0f * 0.4f,
+			"late flash intensity must drop below 40% peak, got " + f.currentIntensity(0.0f));
+	}
+
+	@Test
+	void grad40RocketSalvoRespectsAdaptiveLodAndPoolCaps() {
+		// Review Focus #4: 40 consecutive BM-21 Grad (6.4 kg) impacts at 40 m stay within caps and preserve flash + smoke.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		boolean droppedBelowHalf = false;
+		for (int i = 0; i < 40; i++) {
+			ProjectileImpact rocket = new ProjectileImpact(
+				3000 + i,
+				new double[] {(i % 8) * 3.0 - 12.0, -60.0, -40.0 - (i / 8) * 3.0},
+				new float[] {0f, 1f, 0f},
+				ImpactKind.TERRAIN_BLAST, Optional.empty(),
+				new float[] {0f, -0.82f, -0.57f}, 122.0f, 6.4f
+			);
+			Sector0ParticleEmitter.emitImpactVfxForTest(pool, rocket, false, 40.0, FLAT_FLOOR_Y_NEG60);
+			if (pool.customBillboards().size() > MuzzleBlastPool.MAX_BILLBOARDS / 2
+				&& pool.computeAdaptiveBudgetScale(40.0) < 0.5f) {
+				droppedBelowHalf = true;
+			}
+			assertTrue(pool.customBillboards().size() <= MuzzleBlastPool.MAX_BILLBOARDS);
+			assertTrue(pool.blastFlashes().size() <= MuzzleBlastPool.MAX_BLAST_FLASHES);
+			assertTrue(pool.dirtClods().size() <= MuzzleBlastPool.MAX_DIRT_CLODS);
+			assertTrue(pool.sparkStreaks().size() <= MuzzleBlastPool.MAX_SPARKS);
+		}
+		assertTrue(droppedBelowHalf, "adaptive budget scale must drop < 0.5 once billboard pool exceeds 50%");
+		assertFalse(pool.blastFlashes().isEmpty(), "salvo impacts must preserve BlastFlash lights");
+		assertTrue(pool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SMOKE),
+			"salvo impacts must preserve rising SMOKE plumes");
+
+		// Far distance LOD: at 220 m budgetScale <= 0.36 and 0 DirtClods spawned.
+		MuzzleBlastPool farPool = new MuzzleBlastPool();
+		assertTrue(farPool.computeAdaptiveBudgetScale(220.0) <= 0.36f,
+			"220m distance budgetScale must be <= 0.36, got " + farPool.computeAdaptiveBudgetScale(220.0));
+		ProjectileImpact farRocket = new ProjectileImpact(
+			3999, new double[] {0.0, -60.0, -220.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.TERRAIN_BLAST, Optional.empty(), new float[] {0f, -0.8f, -0.6f}, 122.0f, 6.4f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(farPool, farRocket, false, 220.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(farPool.dirtClods().isEmpty(), "220m far explosion must spawn 0 DirtClods");
 	}
 
 	private static int[] extractTile(int[] atlas, int atlasPx, int tilePx, int tx, int ty) {

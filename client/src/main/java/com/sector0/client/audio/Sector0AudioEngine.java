@@ -866,9 +866,15 @@ public final class Sector0AudioEngine {
 		if (!tryAcquireImpactSoundSlot(impact.kind(), nowMs)) {
 			return;
 		}
-		SoundEvent event = meta != null
-			? selectImpactSound(impact.kind(), meta.caliberMm(), meta.isRocket(), meta.blastRadiusM())
-			: selectImpactSound(impact.kind());
+		SoundEvent event;
+		if (meta != null) {
+			event = selectImpactSound(impact.kind(), meta.caliberMm(), meta.isRocket(), meta.blastRadiusM());
+		} else if (impact.caliberMm() > 0.0f || impact.tntEqKg() > 0.0f) {
+			float fallbackBlastR = impact.tntEqKg() >= 8.0f ? 10.0f : (impact.tntEqKg() > 0.0f ? 4.0f : 0.0f);
+			event = selectImpactSound(impact.kind(), impact.caliberMm(), false, fallbackBlastR);
+		} else {
+			event = selectImpactSound(impact.kind());
+		}
 		double[] pos = impact.pos();
 		double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
 		float volume = (event == IMPACT_HEAVY || event == IMPACT_GRAD)

@@ -407,6 +407,12 @@ public final class Sector0VfxRenderer {
 						double wx = InterpolationMath.lerp(clod.prevX(), clod.x(), partialTick);
 						double wy = InterpolationMath.lerp(clod.prevY(), clod.y(), partialTick);
 						double wz = InterpolationMath.lerp(clod.prevZ(), clod.z(), partialTick);
+						double cdx = wx - cam.x;
+						double cdy = wy - cam.y;
+						double cdz = wz - cam.z;
+						if (cdx * cdx + cdy * cdy + cdz * cdz > 96.0 * 96.0) {
+							continue;
+						}
 						float rx = InterpolationMath.lerp(clod.prevRotX(), clod.rotX(), partialTick);
 						float ry = InterpolationMath.lerp(clod.prevRotY(), clod.rotY(), partialTick);
 						float rz = InterpolationMath.lerp(clod.prevRotZ(), clod.rotZ(), partialTick);
@@ -416,7 +422,7 @@ public final class Sector0VfxRenderer {
 						float s = clod.sizeM();
 						emitOrientedBox(
 							vc, basePose, baseNormal,
-							(float) (wx - cam.x), (float) (wy - cam.y), (float) (wz - cam.z),
+							(float) cdx, (float) cdy, (float) cdz,
 							clodRot, s, s * 0.82f, s * 1.15f, color, light
 						);
 					}
@@ -955,6 +961,8 @@ public final class Sector0VfxRenderer {
 			}
 		}
 
+		double maxBillboardDist = com.sector0.client.map.ArtilleryStrategicCamera.shared().isActive() ? 480.0 : 280.0;
+		double maxBillboardDistSq = maxBillboardDist * maxBillboardDist;
 		for (CustomBillboard b : customBillboards) {
 			if (b.additive()) {
 				continue;
@@ -962,6 +970,16 @@ public final class Sector0VfxRenderer {
 			float age = b.ageS() + partialTick * TICK_DT_S;
 			float t = age / b.lifetimeS();
 			if (t >= 1.0f) {
+				continue;
+			}
+			double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
+			double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
+			double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
+			float lx = (float) (wx - cam.x);
+			float ly = (float) (wy - cam.y);
+			float lz = (float) (wz - cam.z);
+			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+			if (distSq > maxBillboardDistSq) {
 				continue;
 			}
 			float fadeIn;
@@ -981,12 +999,6 @@ public final class Sector0VfxRenderer {
 			if (alpha <= 0.01f) {
 				continue;
 			}
-			double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
-			double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
-			double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
-			float lx = (float) (wx - cam.x);
-			float ly = (float) (wy - cam.y);
-			float lz = (float) (wz - cam.z);
 			float ease = 1.0f - (1.0f - t) * (1.0f - t);
 			float halfSize = b.startRadiusM() + (b.endRadiusM() - b.startRadiusM()) * ease;
 			float swirl = InterpolationMath.lerp(b.prevSpinRad(), b.spinRad(), partialTick);
@@ -1007,7 +1019,6 @@ public final class Sector0VfxRenderer {
 					? LightCoordsUtil.lightCoordsWithEmission(worldLight, 9)
 					: worldLight;
 			}
-			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
 			sprites.add(new SmokeBillboard(
 				lx, ly, lz, halfSize, swirl, uvForSpriteKind(b.spriteKind()), withAlpha(rgb, alpha), light, distSq
 			));
@@ -1026,6 +1037,8 @@ public final class Sector0VfxRenderer {
 		Vec3 cam,
 		boolean flirActive
 	) {
+		double maxBillboardDist = com.sector0.client.map.ArtilleryStrategicCamera.shared().isActive() ? 480.0 : 280.0;
+		double maxBillboardDistSq = maxBillboardDist * maxBillboardDist;
 		List<SmokeBillboard> sprites = new ArrayList<>(32);
 		for (CustomBillboard b : customBillboards) {
 			if (!b.additive()) {
@@ -1036,23 +1049,26 @@ public final class Sector0VfxRenderer {
 			if (t >= 1.0f) {
 				continue;
 			}
-			float fadeIn = smoothstep01(t / 0.14f);
-			float fadeOut = 1.0f - smoothstep01((t - 0.25f) / 0.75f);
-			float alpha = b.maxAlpha() * fadeIn * fadeOut;
-			if (alpha <= 0.01f) {
-				continue;
-			}
 			double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
 			double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
 			double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
 			float lx = (float) (wx - cam.x);
 			float ly = (float) (wy - cam.y);
 			float lz = (float) (wz - cam.z);
+			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
+			if (distSq > maxBillboardDistSq) {
+				continue;
+			}
+			float fadeIn = smoothstep01(t / 0.14f);
+			float fadeOut = 1.0f - smoothstep01((t - 0.25f) / 0.75f);
+			float alpha = b.maxAlpha() * fadeIn * fadeOut;
+			if (alpha <= 0.01f) {
+				continue;
+			}
 			float ease = 1.0f - (1.0f - t) * (1.0f - t);
 			float halfSize = b.startRadiusM() + (b.endRadiusM() - b.startRadiusM()) * ease;
 			float swirl = InterpolationMath.lerp(b.prevSpinRad(), b.spinRad(), partialTick);
 			int rgb = flirActive ? 0xFFFFFF : lerpRgb(b.startRgb(), b.endRgb(), t);
-			double distSq = (double) lx * lx + (double) ly * ly + (double) lz * lz;
 			sprites.add(new SmokeBillboard(
 				lx, ly, lz, halfSize, swirl, uvForSpriteKind(b.spriteKind()),
 				withAlpha(rgb, alpha), LightCoordsUtil.FULL_BRIGHT, distSq
@@ -1376,6 +1392,9 @@ public final class Sector0VfxRenderer {
 		float hx = (float) (InterpolationMath.lerp(s.prevX(), s.x(), partialTick) - cam.x);
 		float hy = (float) (InterpolationMath.lerp(s.prevY(), s.y(), partialTick) - cam.y);
 		float hz = (float) (InterpolationMath.lerp(s.prevZ(), s.z(), partialTick) - cam.z);
+		if ((double) hx * hx + (double) hy * hy + (double) hz * hz > 96.0 * 96.0) {
+			return;
+		}
 		float streakLen = Math.clamp(speed * 0.032f, 0.14f, 0.72f);
 		float tx = hx - dir.x * streakLen;
 		float ty = hy - dir.y * streakLen;
