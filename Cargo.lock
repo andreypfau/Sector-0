@@ -3190,6 +3190,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcrs_minecraft_fixtures"
+version = "0.5.8"
+source = "git+https://github.com/PfauLabs/mcrs?rev=0a84dab7ddbb3b2763d9673f8f84b671002da808#0a84dab7ddbb3b2763d9673f8f84b671002da808"
+dependencies = [
+ "mcrs_minecraft_client_jar",
+ "mcrs_minecraft_core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "mcrs_minecraft_game_mode"
 version = "0.5.8"
 source = "git+https://github.com/PfauLabs/mcrs?rev=0a84dab7ddbb3b2763d9673f8f84b671002da808#0a84dab7ddbb3b2763d9673f8f84b671002da808"
@@ -3220,6 +3232,7 @@ dependencies = [
  "mcrs_minecraft_entity",
  "mcrs_minecraft_entity_attribute",
  "mcrs_minecraft_environment",
+ "mcrs_minecraft_fixtures",
  "mcrs_minecraft_game_rule",
  "mcrs_minecraft_item",
  "mcrs_minecraft_item_key",
@@ -3233,6 +3246,7 @@ dependencies = [
  "mcrs_minecraft_sound",
  "mcrs_minecraft_text",
  "mcrs_minecraft_value_provider",
+ "mcrs_minecraft_worldgen",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5742,6 +5756,7 @@ dependencies = [
  "mcrs_minecraft_engine_block",
  "mcrs_minecraft_engine_edge",
  "mcrs_minecraft_engine_host",
+ "mcrs_minecraft_engine_item",
  "mcrs_minecraft_engine_player",
  "mcrs_minecraft_engine_registries",
  "mcrs_minecraft_engine_server",
@@ -5749,11 +5764,18 @@ dependencies = [
  "mcrs_minecraft_engine_world",
  "mcrs_minecraft_entity_key",
  "mcrs_minecraft_game_mode",
+ "mcrs_minecraft_game_registries",
  "mcrs_minecraft_heightmap",
+ "mcrs_minecraft_inventory_server",
  "mcrs_minecraft_item",
+ "mcrs_minecraft_item_component",
+ "mcrs_minecraft_item_stack",
+ "mcrs_minecraft_item_table",
  "mcrs_minecraft_keys",
  "mcrs_minecraft_lang",
+ "mcrs_minecraft_nbt",
  "mcrs_minecraft_network",
+ "mcrs_minecraft_player_holders",
  "mcrs_minecraft_pose",
  "mcrs_minecraft_protocol",
  "mcrs_minecraft_protocol_game",
@@ -5763,6 +5785,7 @@ dependencies = [
  "mcrs_minecraft_server_settings",
  "mcrs_minecraft_simulation",
  "mcrs_minecraft_text",
+ "mcrs_minecraft_vanilla_inventory",
  "mcrs_minecraft_vanilla_light",
  "mcrs_minecraft_vanilla_worldgen",
  "mcrs_minecraft_volume",
@@ -5773,6 +5796,7 @@ dependencies = [
  "sector0_destruct",
  "sector0_medical",
  "sector0_protocol",
+ "sector0_radio",
  "sector0_vehicle_physics",
  "serde_json",
  "tokio",

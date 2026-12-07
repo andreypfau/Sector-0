@@ -7,6 +7,8 @@
 pub mod ballistics_plugin;
 pub mod commands;
 pub mod destruct_plugin;
+pub mod equipment_items;
+pub mod ew_jammer_plugin;
 pub mod indirect_fire;
 pub mod intel_plugin;
 pub mod map_atlas;
@@ -22,6 +24,7 @@ use mcrs_minecraft_engine_world::world::sub_app::{AddDimensionPlugins, Dimension
 use ballistics_plugin::Sector0BallisticsPlugin;
 use commands::Sector0CommandsPlugin;
 use destruct_plugin::Sector0DestructPlugin;
+use ew_jammer_plugin::Sector0EwJammerPlugin;
 use intel_plugin::Sector0IntelPlugin;
 use map_atlas::Sector0MapAtlasPlugin;
 use medical_plugin::Sector0MedicalPlugin;
@@ -54,6 +57,7 @@ impl Plugin for Sector0ServerPlugin {
             Sector0BallisticsPlugin,
             Sector0DestructPlugin,
             Sector0MedicalPlugin,
+            Sector0EwJammerPlugin,
             Sector0NpcPlugin,
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,

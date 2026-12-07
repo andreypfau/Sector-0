@@ -12,6 +12,7 @@ use bevy_ecs::prelude::{
 use bevy_ecs::system::SystemParam;
 use bevy_math::DVec3;
 use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_player::{
     InboundDispatch, PoseSystems, TeleportState, player_network_id, process_movement,
 };
@@ -23,6 +24,7 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_protocol::packets::table::row_of;
 use mcrs_minecraft_protocol_game::table::game_serverbound;
@@ -46,13 +48,13 @@ use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
     BLAST_SOURCE_CANNON_MUZZLE, BLAST_SOURCE_EXPLOSION, BlastWaveEventMsg, CrewVoiceKind,
-    EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING, EXT_FLAG_FCC_DISABLED,
-    EXT_FLAG_JACK_DISABLED, EXT_FLAG_MRSI_ACTIVE, EXT_FLAG_POD_DISABLED, EXT_FLAG_POD_RELOADING,
-    EXT_FLAG_SALVO_ACTIVE, EXT_FLAG_UNDEPLOYING, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS,
-    FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT, FLAG_REPAIRING, FLAG_STABILIZER, ImpactKind, OpticMode,
-    ProjectileImpactMsg, SeatActionKind, SeatOccupancyMsg, SeatOccupantEntry, ServerMessage,
-    SmokeCloudMsg, TurretDetachMsg, VehicleCueKind, VehicleCueMsg, VehicleInputMsg,
-    VehicleSpawnMsg, VehicleStateMsg,
+    EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING, EXT_FLAG_EW_JAMMER_MOUNTED,
+    EXT_FLAG_FCC_DISABLED, EXT_FLAG_JACK_DISABLED, EXT_FLAG_MRSI_ACTIVE, EXT_FLAG_POD_DISABLED,
+    EXT_FLAG_POD_RELOADING, EXT_FLAG_SALVO_ACTIVE, EXT_FLAG_UNDEPLOYING, FLAG_ESS_ACTIVE,
+    FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT, FLAG_REPAIRING, FLAG_STABILIZER,
+    ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind, SeatOccupancyMsg,
+    SeatOccupantEntry, ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind,
+    VehicleCueMsg, VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
     BarrelHeatState, DeployPhase, DeployRuntimeState, DeployTransition, DetachedTurretState,
@@ -69,6 +71,7 @@ use crate::destruct_plugin::{
     SectorRestoreJournalRes, TickBrokenBlocks, apply_vehicle_ram, classify_block_strength,
     is_block_solid, raycast_voxels,
 };
+use crate::equipment_items::{ITEM_ID_EW_JAMMER_DOME, player_held_equipment_by_data};
 use crate::indirect_fire::{
     ActiveIndirectOrder, CachedIndirectPlan, MAX_AIM_BLOOM, MODE_SPG_MRSI, MRSI_COOLDOWN_S,
     ORDER_CANCEL, ORDER_EXECUTE, ORDER_RELOAD_POD, apply_indirect_dispersion,
@@ -388,6 +391,7 @@ pub struct Vehicle {
     pub rcws_control: Option<PlayerControlSnapshot>,
     pub detached_turret: Option<DetachedTurretState>,
     pub destroyed_deco_mask: u64,
+    pub ew_jammer_mounted: bool,
     pub ram_impact_cooldown_s: f32,
     pub turret_yaw_rate_rad_s: f32,
     pub tick_counter: u32,
@@ -504,6 +508,7 @@ impl Vehicle {
             rcws_control: None,
             detached_turret: None,
             destroyed_deco_mask: 0,
+            ew_jammer_mounted: false,
             ram_impact_cooldown_s: 0.0,
             turret_yaw_rate_rad_s: 0.0,
             tick_counter: 0,
@@ -713,6 +718,9 @@ impl Vehicle {
         }
         if self.damage.is_rocket_pod_disabled(spec) {
             ext_flags |= EXT_FLAG_POD_DISABLED;
+        }
+        if self.ew_jammer_mounted {
+            ext_flags |= EXT_FLAG_EW_JAMMER_MOUNTED;
         }
         let deploy_progress = if self.deploy.progress.is_finite() {
             self.deploy.progress.clamp(0.0, 1.0)
@@ -2064,11 +2072,13 @@ pub(crate) fn find_safe_exit_position(
 }
 
 #[derive(SystemParam)]
-struct VehiclePacketAux<'w, 's> {
+pub(crate) struct VehiclePacketAux<'w, 's> {
     intel: Option<ResMut<'w, TacticalIntelState>>,
     map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
     supply_zones: Option<Res<'w, SupplyZones>>,
     ragdoll_npcs: Query<'w, 's, &'static RagdollNpc>,
+    player_slots: Query<'w, 's, (Option<&'static Slots>, Option<&'static Selected>), With<Player>>,
+    stack_data: Query<'w, 's, &'static CustomData>,
 }
 
 fn resolve_primary_shell<'a>(
@@ -2313,7 +2323,7 @@ fn crew_sessions_of(v: &Vehicle, players: &VehiclePlayerQuery<'_, '_>) -> Vec<Pl
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_vehicle_client_packets(
+pub(crate) fn process_vehicle_client_packets(
     dimension: Single<Entity, With<Dimension>>,
     mut reader: MessageReader<Sector0ClientPacket>,
     catalog: Res<VehicleCatalog>,
@@ -2342,9 +2352,20 @@ fn process_vehicle_client_packets(
                 apply_vehicle_input(msg, pkt.entity, &catalog, &index, &mut vehicles, &players);
             }
             sector0_protocol::ClientMessage::SeatAction(msg) => {
+                let holding_ew_jammer =
+                    aux.player_slots
+                        .get(pkt.entity)
+                        .ok()
+                        .is_some_and(|(slots, selected)| {
+                            slots.is_some_and(|s| {
+                                player_held_equipment_by_data(s, selected, &aux.stack_data)
+                                    == Some(ITEM_ID_EW_JAMMER_DOME)
+                            })
+                        });
                 handle_seat_action(
                     pkt.entity,
                     msg,
+                    holding_ew_jammer,
                     &catalog,
                     &index,
                     view.as_ref(),
@@ -3268,6 +3289,7 @@ fn apply_vehicle_input(
 fn handle_seat_action(
     player: Entity,
     msg: &sector0_protocol::messages::SeatActionMsg,
+    holding_ew_jammer: bool,
     catalog: &VehicleCatalog,
     index: &VehicleIndex,
     view: Option<&DimensionView<'_>>,
@@ -3320,6 +3342,10 @@ fn handle_seat_action(
             }
             commands.entity(player).remove::<VehicleOccupant>();
         }
+        return;
+    }
+
+    if msg.kind == SeatActionKind::Enter && holding_ew_jammer {
         return;
     }
 

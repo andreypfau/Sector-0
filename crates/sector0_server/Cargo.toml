@@ -21,8 +21,16 @@ sector0_vehicle_physics.workspace = true
 sector0_ballistics.workspace = true
 sector0_medical.workspace = true
 sector0_destruct.workspace = true
+sector0_radio.workspace = true
 mcrs_command.workspace = true
 mcrs_minecraft_server.workspace = true
+mcrs_minecraft_engine_item.workspace = true
+mcrs_minecraft_item_component.workspace = true
+mcrs_minecraft_item_stack.workspace = true
+mcrs_minecraft_item_table.workspace = true
+mcrs_minecraft_nbt.workspace = true
+mcrs_minecraft_player_holders.workspace = true
+mcrs_minecraft_vanilla_inventory.workspace = true
 mcrs_minecraft_engine_shared.workspace = true
 mcrs_minecraft_engine_world.workspace = true
 mcrs_minecraft_engine_player.workspace = true
@@ -64,7 +72,9 @@ mcrs_minecraft_dimension_environment.workspace = true
 mcrs_minecraft_engine.workspace = true
 mcrs_minecraft_engine_edge.workspace = true
 mcrs_minecraft_engine_host = { workspace = true, features = ["world-access"] }
-mcrs_minecraft_engine_registries.workspace = true
+mcrs_minecraft_engine_registries = { workspace = true, features = ["test-support"] }
+mcrs_minecraft_game_registries = { workspace = true, features = ["test-support"] }
+mcrs_minecraft_inventory_server.workspace = true
 mcrs_minecraft_entity_key.workspace = true
 mcrs_minecraft_heightmap.workspace = true
 mcrs_minecraft_item.workspace = true

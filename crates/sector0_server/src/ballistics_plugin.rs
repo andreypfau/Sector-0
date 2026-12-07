@@ -43,6 +43,7 @@ use crate::destruct_plugin::{
     ExplosionRequest, SectorRestoreJournalRes, ShieldedVehicleFootprint, TickBrokenBlocks,
     VoxelRayHit, classify_block_strength, raycast_voxels,
 };
+use crate::ew_jammer_plugin::{EwJammerObb, EwJammerRegistry, ray_hit_jammer_obb};
 use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
@@ -240,7 +241,12 @@ impl Plugin for Sector0BallisticsPlugin {
             sub_app.add_message::<PendingProjectileSpawn>();
             sub_app.add_systems(
                 FixedUpdate,
-                (spawn_projectiles, process_backblasts, step_projectiles)
+                (
+                    spawn_projectiles,
+                    process_backblasts,
+                    step_projectiles,
+                    apply_explosion_jammer_damage,
+                )
                     .chain()
                     .in_set(TickSet::Simulate)
                     .after(crate::vehicle_plugin::step_vehicles),
@@ -1200,6 +1206,110 @@ pub struct BallisticsAuxParams<'w> {
     map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
     smoke_clouds: Option<ResMut<'w, SmokeClouds>>,
     guided_timer: Option<ResMut<'w, GuidedUpdateTimer>>,
+    ew_jammers: Option<ResMut<'w, EwJammerRegistry>>,
+}
+
+fn jammer_projectile_damage(caliber_mm: f32) -> f32 {
+    if !caliber_mm.is_finite() || caliber_mm <= 0.0 {
+        return 0.0;
+    }
+    if caliber_mm <= 9.0 {
+        20.0
+    } else if caliber_mm <= 15.0 {
+        45.0
+    } else {
+        60.0
+    }
+}
+
+fn find_earliest_jammer_hit(
+    obbs: &[EwJammerObb],
+    origin: glam::DVec3,
+    dir: glam::DVec3,
+    max_dist: f64,
+    ignore_vehicle_id: Option<u32>,
+) -> Option<(EwJammerObb, f64, glam::Vec3)> {
+    let mut best: Option<(EwJammerObb, f64, glam::Vec3)> = None;
+    for &obb in obbs {
+        if ignore_vehicle_id.is_some_and(|vid| vid != 0 && obb.attach_vehicle_id == vid) {
+            continue;
+        }
+        if let Some((t, normal)) = ray_hit_jammer_obb(&obb, origin, dir, max_dist)
+            && best.as_ref().is_none_or(|(_, bt, _)| t < *bt)
+        {
+            best = Some((obb, t, normal));
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_projectile_jammer_hit(
+    ew_jammers: Option<&mut EwJammerRegistry>,
+    jammer_obbs: &mut Vec<EwJammerObb>,
+    vehicles: &mut Query<(Entity, &mut Vehicle)>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    projectile_id: u32,
+    hit_pos: glam::DVec3,
+    normal: glam::Vec3,
+    obb: EwJammerObb,
+    damage: f32,
+    emit_impact: bool,
+) {
+    if let Some(reg) = ew_jammers
+        && reg.apply_damage(obb.jammer_id, damage)
+    {
+        jammer_obbs.retain(|entry| entry.jammer_id != obb.jammer_id);
+        if obb.attach_vehicle_id != 0 {
+            for (_, mut v) in vehicles.iter_mut() {
+                if v.id == obb.attach_vehicle_id {
+                    v.ew_jammer_mounted = reg.vehicle_has_mounted_jammer(v.id);
+                    break;
+                }
+            }
+        }
+    }
+    if emit_impact {
+        broadcast_sector0(
+            packets,
+            sessions.iter().copied(),
+            &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+                projectile_id,
+                pos: hit_pos.to_array(),
+                normal: normal.to_array(),
+                kind: ImpactKind::NonPenetration,
+                hit_vehicle_id: (obb.attach_vehicle_id != 0).then_some(obb.attach_vehicle_id),
+            }),
+        );
+    }
+}
+
+pub(crate) fn apply_explosion_jammer_damage(
+    mut reader: MessageReader<ExplosionRequest>,
+    mut ew_jammers: Option<ResMut<EwJammerRegistry>>,
+    mut vehicles: Query<&mut Vehicle>,
+) {
+    let Some(registry) = ew_jammers.as_deref_mut() else {
+        reader.clear();
+        return;
+    };
+    let mut any_destroyed = false;
+    for req in reader.read() {
+        let destroyed =
+            registry.apply_explosion_damage(req.center, req.blast_radius_m, req.blast_power);
+        if !destroyed.is_empty() {
+            any_destroyed = true;
+        }
+    }
+    if any_destroyed {
+        for mut v in &mut vehicles {
+            let has_jammer = registry.vehicle_has_mounted_jammer(v.id);
+            if v.ew_jammer_mounted != has_jammer {
+                v.ew_jammer_mounted = has_jammer;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1245,6 +1355,9 @@ pub fn step_projectiles(
         .filter_map(|(veh_entity, v)| {
             let (spec, geo) = (catalog.get(&v.spec_id)?, catalog.geo(&v.spec_id)?);
             let bones = compute_vehicle_bones(geo, spec, v);
+            if let Some(reg) = aux.ew_jammers.as_deref_mut() {
+                reg.sync_mounted_poses_from_bones(v.id, &bones, v.chassis.yaw_rad);
+            }
             Some(CachedVehiclePose {
                 entity: veh_entity,
                 id: v.id,
@@ -1254,6 +1367,11 @@ pub fn step_projectiles(
             })
         })
         .collect();
+
+    let mut jammer_obbs = aux
+        .ew_jammers
+        .as_deref()
+        .map_or_else(Vec::new, EwJammerRegistry::active_jammer_obbs);
 
     let existing_fragments = active
         .0
@@ -1376,17 +1494,25 @@ pub fn step_projectiles(
         if proj.is_fragment {
             // Lightweight physical shrapnel fragment: never triggers explosions, X-ray popups, or recursive fragments.
             let max_veh_dist = seg_len.min(tw).min(tp).min(tn);
+            let ignore_frag_vid = (proj.state.age_s <= dt * 1.5)
+                .then_some(proj.ignore_vehicle_id)
+                .flatten();
+            let best_jammer_frag = find_earliest_jammer_hit(
+                &jammer_obbs,
+                proj.state.prev_pos,
+                seg_dir,
+                max_veh_dist,
+                ignore_frag_vid,
+            );
+            let veh_limit = best_jammer_frag.map_or(max_veh_dist, |(_, t, _)| t);
             let mut broadphase_hits: Vec<(f64, usize)> = Vec::new();
             for (veh_idx, veh) in cached_vehicles.iter().enumerate() {
                 if proj.state.age_s <= dt * 1.5 && proj.ignore_vehicle_id == Some(veh.id) {
                     continue;
                 }
-                if let Some(t_proj) = segment_hits_vehicle_sphere(
-                    proj.state.prev_pos,
-                    seg_dir,
-                    max_veh_dist,
-                    veh.center,
-                ) {
+                if let Some(t_proj) =
+                    segment_hits_vehicle_sphere(proj.state.prev_pos, seg_dir, veh_limit, veh.center)
+                {
                     broadphase_hits.push((t_proj, veh_idx));
                 }
             }
@@ -1403,7 +1529,7 @@ pub fn step_projectiles(
                         &veh.bones,
                         proj.state.prev_pos,
                         seg_dir,
-                        max_veh_dist as f32,
+                        veh_limit as f32,
                         proj.seed ^ u64::from(veh.id),
                     )
                 {
@@ -1422,6 +1548,27 @@ pub fn step_projectiles(
                     hit_vehicle = true;
                     break;
                 }
+            }
+
+            if !hit_vehicle && let Some((obb, t_jam, norm_jam)) = best_jammer_frag {
+                let mut rng = proj.seed ^ 0xA5A5_5A5A_1111_2222;
+                let dmg = 12.0 + next_unit_f32(&mut rng) * 13.0;
+                let hit_pos = proj.state.prev_pos + seg_dir * t_jam;
+                apply_projectile_jammer_hit(
+                    aux.ew_jammers.as_deref_mut(),
+                    &mut jammer_obbs,
+                    &mut vehicles,
+                    &mut packets,
+                    &sessions,
+                    proj.id,
+                    hit_pos,
+                    norm_jam,
+                    obb,
+                    dmg,
+                    true,
+                );
+                proj.state.alive = false;
+                hit_vehicle = true;
             }
 
             if !hit_vehicle {
@@ -1521,9 +1668,41 @@ pub fn step_projectiles(
 
         let tv = best_vehicle.as_ref().map_or(f64::INFINITY, |(_, t, _)| *t);
 
-        // Break any individual exterior decorative cubes (rack bars, smoke launchers, antennas,
-        // exhaust louvers) intersected along the shot ray BEFORE hitting armor/terrain/players.
+        // Break any deployed/mounted EW jammer domes or individual exterior decorative cubes
+        // intersected along the shot ray BEFORE hitting armor/terrain/players.
         let stop_before = tv.min(tw).min(tp).min(tn).min(seg_len);
+        let ignore_vid =
+            (proj.bounces == 0 && proj.owner_vehicle_id != 0).then_some(proj.owner_vehicle_id);
+        if let Some((obb, t_jam, norm_jam)) = find_earliest_jammer_hit(
+            &jammer_obbs,
+            proj.state.prev_pos,
+            seg_dir,
+            stop_before + 0.05,
+            ignore_vid,
+        ) && best_deco_only.is_none_or(|(_, deco)| t_jam <= f64::from(deco.t_enter))
+        {
+            let dmg = jammer_projectile_damage(proj.shell.caliber_mm);
+            let stop_here = proj.shell.caliber_mm < 20.0;
+            let hit_pos = proj.state.prev_pos + seg_dir * t_jam;
+            apply_projectile_jammer_hit(
+                aux.ew_jammers.as_deref_mut(),
+                &mut jammer_obbs,
+                &mut vehicles,
+                &mut packets,
+                &sessions,
+                proj.id,
+                hit_pos,
+                norm_jam,
+                obb,
+                dmg,
+                stop_here,
+            );
+            if stop_here {
+                proj.state.alive = false;
+                continue;
+            }
+        }
+
         if let Some((deco_veh_idx, first_deco)) = best_deco_only
             && f64::from(first_deco.t_enter) <= stop_before + 0.05
         {

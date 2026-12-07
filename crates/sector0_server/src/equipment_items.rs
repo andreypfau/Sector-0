@@ -1,0 +1,312 @@
+use bevy_ecs::component::Component;
+use bevy_ecs::entity::Entity;
+use bevy_ecs::message::Messages;
+use bevy_ecs::prelude::{Commands, Query, Res, Resource, With, Without};
+use bevy_ecs::world::World;
+use mcrs_minecraft_engine_item::{
+    HolderCommandsExt, ItemCommandsExt, Request, RequestId, RequestResult, RequestSource, Selected,
+    SlotRef, Slots, Stacks,
+};
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
+use mcrs_minecraft_item_component::{Count, CustomData, CustomName, Kind, MaxStackSize};
+use mcrs_minecraft_item_stack::{ItemStack, NameLookup, NameTable, Prototypes};
+use mcrs_minecraft_item_table::ItemTable;
+use mcrs_minecraft_nbt::compound::NbtCompound;
+use mcrs_minecraft_player_holders::PlayerHolders;
+use mcrs_minecraft_resource::rl;
+use mcrs_minecraft_text::Text;
+use mcrs_minecraft_vanilla_inventory::{PlayerInventoryCommandsExt, VanillaInventoryRequests};
+
+pub const ITEM_ID_TACTICAL_RADIO: &str = "tactical_radio";
+pub const ITEM_ID_EW_JAMMER_DOME: &str = "ew_jammer_dome";
+pub const SECTOR0_ITEM_TAG_KEY: &str = "sector0_item_id";
+
+const PROXY_KIND_TACTICAL_RADIO: u16 = 1041;
+const PROXY_KIND_EW_JAMMER_DOME: u16 = 897;
+const HOTBAR_SLOTS: usize = 9;
+const MAIN_INVENTORY_SLOTS: u16 = 36;
+
+/// Marker inserted once a spawned player has been granted starting equipment.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct SpawnedEquipmentGranted;
+
+/// Fallback `RequestSource` for non-creative inventory grants when `VanillaInventoryPlugin` declines Survival writes.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct EquipmentRequestSource(pub RequestSource);
+
+pub fn canonical_equipment_id(raw: &str) -> Option<&'static str> {
+    match raw {
+        ITEM_ID_TACTICAL_RADIO => Some(ITEM_ID_TACTICAL_RADIO),
+        ITEM_ID_EW_JAMMER_DOME => Some(ITEM_ID_EW_JAMMER_DOME),
+        _ => None,
+    }
+}
+
+pub fn equipment_display_name(item_id: &str) -> &'static str {
+    match item_id {
+        ITEM_ID_TACTICAL_RADIO => "Тактическая рация",
+        ITEM_ID_EW_JAMMER_DOME => "Купол РЭБ",
+        _ => "Снаряжение Sector-0",
+    }
+}
+
+fn default_proxy_kind(item_id: &str) -> Kind {
+    match item_id {
+        ITEM_ID_EW_JAMMER_DOME => Kind(PROXY_KIND_EW_JAMMER_DOME),
+        _ => Kind(PROXY_KIND_TACTICAL_RADIO),
+    }
+}
+
+fn resolve_proxy_kind(item_id: &str, table: &ItemTable) -> Kind {
+    let name = match item_id {
+        ITEM_ID_EW_JAMMER_DOME => rl!("minecraft:heavy_weighted_pressure_plate"),
+        _ => rl!("minecraft:iron_ingot"),
+    };
+    if let Some(id) = table.id(NameTable::Item, name) {
+        return Kind(id);
+    }
+    let fallback = default_proxy_kind(item_id);
+    if table.prototypes().prototype(fallback).is_some() {
+        return fallback;
+    }
+    if table.prototypes().prototype(Kind(1)).is_some() {
+        return Kind(1);
+    }
+    fallback
+}
+
+fn build_equipment_template(
+    kind: Kind,
+    item_id: &str,
+) -> mcrs_minecraft_item_component::ItemTemplate {
+    let mut nbt = NbtCompound::new();
+    nbt.put_string(SECTOR0_ITEM_TAG_KEY, item_id.to_owned());
+    mcrs_minecraft_item_component::ItemTemplate::new(kind, Count::ONE)
+        .set(CustomData(nbt))
+        .set(MaxStackSize(1))
+        .set(CustomName(Text::text(equipment_display_name(item_id))))
+}
+
+/// Builds a tagged proxy `ItemStack` for a Sector-0 equipment ID (`tactical_radio` or `ew_jammer_dome`).
+pub fn build_equipment_stack(item_id: &str) -> ItemStack {
+    let template = build_equipment_template(default_proxy_kind(item_id), item_id);
+    ItemStack::normalize(template, &[][..])
+}
+
+/// Builds a tagged proxy `ItemStack` resolving its vanilla item `Kind` against `table`.
+pub fn build_equipment_stack_for_table(item_id: &str, table: &ItemTable) -> ItemStack {
+    let kind = resolve_proxy_kind(item_id, table);
+    let template = build_equipment_template(kind, item_id);
+    ItemStack::normalize(template, table)
+}
+
+pub fn stack_equipment_id_from_custom_data(data: &CustomData) -> Option<&'static str> {
+    data.0
+        .get_string(SECTOR0_ITEM_TAG_KEY)
+        .and_then(canonical_equipment_id)
+}
+
+/// Reads the Sector-0 equipment ID in the player's active hotbar slot via live `Slots`/`Selected`/`Stacks`.
+pub fn player_held_equipment(
+    slots: &Slots,
+    selected: Option<&Selected>,
+    stacks: &mut Stacks<'_, '_>,
+) -> Option<&'static str> {
+    let slot = usize::from(selected.map_or(0, |s| s.0));
+    if slot >= HOTBAR_SLOTS {
+        return None;
+    }
+    let stack = slots.get(slot)?;
+    let data = stacks.get::<CustomData>(stack)?;
+    stack_equipment_id_from_custom_data(data)
+}
+
+/// Returns `true` if any slot in `slots` holds the requested Sector-0 equipment item.
+pub fn player_has_equipment(slots: &Slots, stacks: &mut Stacks<'_, '_>, item_id: &str) -> bool {
+    slots.occupied().any(|stack| {
+        stacks
+            .get::<CustomData>(stack)
+            .and_then(stack_equipment_id_from_custom_data)
+            == Some(item_id)
+    })
+}
+
+/// Reads the Sector-0 equipment ID in the player's active hotbar slot from `CustomData` components.
+pub fn player_held_equipment_by_data(
+    slots: &Slots,
+    selected: Option<&Selected>,
+    custom_data: &Query<&CustomData>,
+) -> Option<&'static str> {
+    let slot = usize::from(selected.map_or(0, |s| s.0));
+    if slot >= HOTBAR_SLOTS {
+        return None;
+    }
+    let stack = slots.get(slot)?;
+    let data = custom_data.get(stack).ok()?;
+    stack_equipment_id_from_custom_data(data)
+}
+
+/// Returns `true` if any slot in `slots` holds `item_id`, reading `CustomData` components directly.
+pub fn player_has_equipment_by_data(
+    slots: &Slots,
+    custom_data: &Query<&CustomData>,
+    item_id: &str,
+) -> bool {
+    slots.occupied().any(|stack| {
+        custom_data
+            .get(stack)
+            .ok()
+            .and_then(stack_equipment_id_from_custom_data)
+            == Some(item_id)
+    })
+}
+
+fn find_grant_slot(slots: &Slots, requested_hotbar_slot: Option<u8>) -> Option<u16> {
+    if let Some(req) = requested_hotbar_slot.filter(|&s| usize::from(s) < HOTBAR_SLOTS) {
+        let idx = u16::from(req);
+        if slots.get(usize::from(idx)).is_none() {
+            return Some(idx);
+        }
+    }
+    (0..MAIN_INVENTORY_SLOTS).find(|&idx| slots.get(usize::from(idx)).is_none())
+}
+
+fn despawn_if_rejected(world: &mut World, player: Entity, stack: Entity, id: RequestId) {
+    let rejected = world
+        .get_resource::<Messages<RequestResult>>()
+        .and_then(|results| results.iter_current_update_messages().last())
+        .is_some_and(|result| {
+            result.holder == player && result.id == id && result.outcome.is_err()
+        });
+    if rejected {
+        world.despawn(stack);
+    }
+}
+
+/// Places a Sector-0 equipment stack into `requested_hotbar_slot` or the first empty inventory slot.
+#[allow(clippy::too_many_arguments)]
+pub fn give_equipment_item(
+    player: Entity,
+    item_id: &str,
+    requested_hotbar_slot: Option<u8>,
+    allow_duplicate: bool,
+    slots: &Slots,
+    game_mode: Option<&PlayerGameMode>,
+    custom_data: &Query<&CustomData>,
+    table: Option<&ItemTable>,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    if !allow_duplicate && player_has_equipment_by_data(slots, custom_data, item_id) {
+        return false;
+    }
+    let Some(target_slot) = find_grant_slot(slots, requested_hotbar_slot) else {
+        return false;
+    };
+    let stack = table.map_or_else(
+        || build_equipment_stack(item_id),
+        |t| build_equipment_stack_for_table(item_id, t),
+    );
+    let slot_ref = SlotRef {
+        holder: player,
+        index: target_slot,
+    };
+    if game_mode.is_some_and(|gm| gm.0 == GameMode::Creative) && vanilla_requests_present {
+        commands.entity(player).creative_set(slot_ref, Some(stack));
+        return true;
+    }
+    let Some(source) = fallback_source else {
+        return false;
+    };
+    if table.is_none() {
+        return false;
+    }
+    let spawned = commands.spawn_stack(stack).id();
+    let id = RequestId { source, serial: 1 };
+    commands
+        .entity(player)
+        .request(Request::new(id).set(slot_ref, Some(spawned), 1));
+    commands.queue(move |world: &mut World| despawn_if_rejected(world, player, spawned, id));
+    true
+}
+
+/// Clears the player's active hotbar slot after mounting or ground-deploying held equipment.
+pub fn clear_held_equipment_slot(
+    player: Entity,
+    slots: &Slots,
+    selected: Option<&Selected>,
+    game_mode: Option<&PlayerGameMode>,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    let slot = selected.map_or(0, |s| s.0);
+    if usize::from(slot) >= HOTBAR_SLOTS || slots.get(usize::from(slot)).is_none() {
+        return false;
+    }
+    let slot_ref = SlotRef {
+        holder: player,
+        index: u16::from(slot),
+    };
+    if game_mode.is_some_and(|gm| gm.0 == GameMode::Creative) && vanilla_requests_present {
+        commands.entity(player).creative_set(slot_ref, None);
+        return true;
+    }
+    let Some(source) = fallback_source else {
+        return false;
+    };
+    let id = RequestId { source, serial: 2 };
+    commands
+        .entity(player)
+        .request(Request::new(id).set(slot_ref, None, 0));
+    true
+}
+
+type UninitializedPlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Option<&'static Slots>,
+        Option<&'static PlayerHolders>,
+        Option<&'static PlayerGameMode>,
+    ),
+    (With<Player>, Without<SpawnedEquipmentGranted>),
+>;
+
+/// Auto-grants `tactical_radio` into hotbar slot `0` once per player join when inventory is ready.
+pub fn auto_grant_spawned_equipment(
+    mut commands: Commands,
+    players: UninitializedPlayerQuery<'_, '_>,
+    custom_data: Query<&CustomData>,
+    table: Option<Res<ItemTable>>,
+    vanilla_requests: Option<Res<VanillaInventoryRequests>>,
+    fallback_source: Option<Res<EquipmentRequestSource>>,
+) {
+    let Some(table) = table.as_deref() else {
+        return;
+    };
+    let vanilla_present = vanilla_requests.is_some();
+    let fallback = fallback_source.map(|s| s.0);
+    for (player, slots, holders, game_mode) in &players {
+        let (Some(slots), Some(_holders)) = (slots, holders) else {
+            continue;
+        };
+        let _ = give_equipment_item(
+            player,
+            ITEM_ID_TACTICAL_RADIO,
+            Some(0),
+            false,
+            slots,
+            game_mode,
+            &custom_data,
+            Some(table),
+            vanilla_present,
+            fallback,
+            &mut commands,
+        );
+        commands.entity(player).insert(SpawnedEquipmentGranted);
+    }
+}
