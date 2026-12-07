@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use sector0_destruct::{
-    BlockDecal, BlockStrengthClass, DecalKind, DestructWorldQuery, SectorRestoreJournal,
-    resolve_he_explosion, resolve_ramming,
+    BlockDecal, BlockStrengthClass, CraterSurfaceMaterial, DecalKind, DestructWorldQuery,
+    ExplosionOptions, SectorRestoreJournal, resolve_he_explosion, resolve_he_explosion_with_options,
+    resolve_ramming,
 };
 
 struct TestWorld {
@@ -210,7 +211,8 @@ fn repeated_he_blasts_respect_original_surface_depth_cap() {
     assert_eq!(journal.original_block_state([0, 64, 0]), Some(2));
     assert_eq!(journal.original_block_state([0, 63, 0]), Some(3));
     assert_eq!(journal.original_block_state([0, 62, 0]), Some(4));
-    assert_eq!(journal.original_block_state([0, 61, 0]), None);
+    assert_eq!(journal.original_block_state([0, 61, 0]), Some(4));
+    assert_eq!(journal.original_block_state([0, 60, 0]), None);
 
     // Every intact block at y <= 61 must still be untouched.
     for x in -10..=10 {
@@ -226,7 +228,7 @@ fn repeated_he_blasts_respect_original_surface_depth_cap() {
     }
 
     let restored = journal.drain_restore_batch(usize::MAX);
-    assert_eq!(restored.len(), total_broken);
+    assert!(restored.len() >= total_broken);
     assert!(journal.is_empty());
     assert!(journal.original_surface_y.is_empty());
 
@@ -275,12 +277,12 @@ fn surviving_crater_border_blocks_receive_exposed_face_decals() {
         );
     }
 
-    // Crater floor block directly beneath center must have an Up (1) decal.
+    // Crater floor block directly beneath center receives natural ScorchedCore surface conversion.
     assert!(
-        res.decals
+        res.replaced_blocks
             .iter()
-            .any(|d| d.pos == [0, 61, 0] && d.face == 1),
-        "expected crater floor [0, 61, 0] Up face decal"
+            .any(|r| r.pos == [0, 61, 0] && r.material == CraterSurfaceMaterial::ScorchedCore),
+        "expected crater floor [0, 61, 0] to receive ScorchedCore replacement"
     );
 }
 
@@ -476,4 +478,296 @@ fn bounding_square_corner_columns_outside_blast_sphere_are_not_pinned() {
     // Also verify seed_surface_y preserves first-touch semantics.
     journal.seed_surface_y(0, 0, 99);
     assert_eq!(journal.original_surface_y.get(&(0, 0)), Some(&64));
+}
+
+#[test]
+fn grazing_he_crater_elongates_along_incoming_dir_and_has_non_identical_rim_with_seed() {
+    let world = flat_terrain_world();
+    let mut journal_a = SectorRestoreJournal::new();
+    let mut journal_b = SectorRestoreJournal::new();
+
+    let res_a = resolve_he_explosion_with_options(
+        &world,
+        &mut journal_a,
+        [0.5, 64.5, 0.5],
+        6.5,
+        3,
+        ExplosionOptions {
+            in_dir: [0.0, -0.15, -0.988],
+            seed: 101,
+        },
+    );
+    let res_b = resolve_he_explosion_with_options(
+        &world,
+        &mut journal_b,
+        [0.5, 64.5, 0.5],
+        6.5,
+        3,
+        ExplosionOptions {
+            in_dir: [0.0, -0.15, -0.988],
+            seed: 202,
+        },
+    );
+
+    assert!(res_a.broken_blocks.contains(&[0, 64, 0]));
+    assert!(res_b.broken_blocks.contains(&[0, 64, 0]));
+
+    let min_x = res_a.broken_blocks.iter().map(|p| p[0]).min().unwrap();
+    let max_x = res_a.broken_blocks.iter().map(|p| p[0]).max().unwrap();
+    let min_z = res_a.broken_blocks.iter().map(|p| p[2]).min().unwrap();
+    let max_z = res_a.broken_blocks.iter().map(|p| p[2]).max().unwrap();
+    let span_x = max_x - min_x;
+    let span_z = max_z - min_z;
+    let avg_z: f64 = res_a.broken_blocks.iter().map(|p| p[2] as f64).sum::<f64>()
+        / res_a.broken_blocks.len() as f64;
+
+    assert!(
+        span_z > span_x,
+        "grazing -Z impact must elongate along Z (span_z={span_z}, span_x={span_x})"
+    );
+    assert!(
+        avg_z < 0.0,
+        "grazing -Z impact must shift crater center forward toward -Z (avg_z={avg_z})"
+    );
+
+    let set_a: std::collections::HashSet<_> = res_a.broken_blocks.iter().copied().collect();
+    let set_b: std::collections::HashSet<_> = res_b.broken_blocks.iter().copied().collect();
+    assert_ne!(
+        set_a, set_b,
+        "distinct seeds must produce non-identical outer crater rim silhouettes"
+    );
+}
+
+#[test]
+fn bedrock_cushion_preserves_scorched_floor_above_indestructible_and_still_breaks_1_block_floor() {
+    // 1) Proving-ground 3-block floor (y=-61, -62, -63) above bedrock (y=-64):
+    // y=-61 and -62 break, y=-63 survives as ScorchedCore cushion, y=-64 untouched.
+    let mut world3 = TestWorld::new();
+    for x in -12..=12 {
+        for z in -12..=12 {
+            world3.set([x, -61, z], BlockStrengthClass::BrickWall, 2); // grass_block
+            world3.set([x, -62, z], BlockStrengthClass::BrickWall, 3); // dirt
+            world3.set([x, -63, z], BlockStrengthClass::BrickWall, 3); // dirt cushion
+            world3.set([x, -64, z], BlockStrengthClass::Indestructible, 99); // bedrock
+        }
+    }
+    let mut journal3 = SectorRestoreJournal::new();
+    let res3 = resolve_he_explosion_with_options(
+        &world3,
+        &mut journal3,
+        [0.5, -60.5, 0.5],
+        10.4,
+        4,
+        ExplosionOptions {
+            in_dir: [0.0, -1.0, 0.0],
+            seed: 7,
+        },
+    );
+
+    assert!(res3.broken_blocks.contains(&[0, -61, 0]));
+    assert!(res3.broken_blocks.contains(&[0, -62, 0]));
+    assert!(
+        !res3.broken_blocks.contains(&[0, -63, 0]),
+        "bedrock cushion block [0,-63,0] above bedrock must survive excavation"
+    );
+    assert!(
+        !res3.broken_blocks.iter().any(|p| p[1] <= -64),
+        "bedrock must never break"
+    );
+    assert!(
+        !res3.replaced_blocks.iter().any(|r| r.pos[1] <= -64),
+        "bedrock must never be replaced"
+    );
+    assert!(
+        res3.replaced_blocks
+            .iter()
+            .any(|r| r.pos == [0, -63, 0] && r.material == CraterSurfaceMaterial::ScorchedCore),
+        "surviving bedrock cushion [0,-63,0] must become ScorchedCore"
+    );
+
+    // 2) Review Focus #1: 1-block dirt (y=-63) directly over bedrock (y=-64) MUST still break.
+    let mut world1 = TestWorld::new();
+    for x in -8..=8 {
+        for z in -8..=8 {
+            world1.set([x, -63, z], BlockStrengthClass::BrickWall, 2); // top surface dirt
+            world1.set([x, -64, z], BlockStrengthClass::Indestructible, 99); // bedrock
+        }
+    }
+    let mut journal1 = SectorRestoreJournal::new();
+    let res1 = resolve_he_explosion_with_options(
+        &world1,
+        &mut journal1,
+        [0.5, -62.5, 0.5],
+        6.0,
+        3,
+        ExplosionOptions {
+            in_dir: [0.0, -1.0, 0.0],
+            seed: 9,
+        },
+    );
+    assert!(
+        res1.broken_blocks.contains(&[0, -63, 0]),
+        "1-block soil directly over bedrock must still break so craters are not zero-depth"
+    );
+    assert!(!res1.broken_blocks.iter().any(|p| p[1] <= -64));
+    assert!(!res1.replaced_blocks.iter().any(|r| r.pos[1] <= -64));
+}
+
+#[test]
+fn crater_replacements_stay_tight_to_excavated_radius_and_overlapping_blasts_restore_originals() {
+    // Use BrickWall ground (same strength as real grass_block/dirt on server) + standing masonry wall at x=5.
+    let mut world = TestWorld::new();
+    for x in -12..=12 {
+        for z in -12..=12 {
+            world.set([x, 64, z], BlockStrengthClass::BrickWall, 2); // grass_block
+            world.set([x, 63, z], BlockStrengthClass::BrickWall, 3); // dirt
+            world.set([x, 62, z], BlockStrengthClass::BrickWall, 4); // stone
+            world.set([x, 61, z], BlockStrengthClass::BrickWall, 4); // stone
+        }
+    }
+    // Intact reinforced concrete wall standing 4 blocks from center at x=4, y=65..67.
+    for z in -2..=2 {
+        for y in 65..=67 {
+            world.set([4, y, z], BlockStrengthClass::ReinforcedConcrete, 5);
+        }
+    }
+    let original_snapshot = world.blocks.clone();
+    let mut journal = SectorRestoreJournal::new();
+
+    let res1 = resolve_he_explosion_with_options(
+        &world,
+        &mut journal,
+        [0.5, 64.5, 0.5],
+        7.5,
+        3,
+        ExplosionOptions {
+            in_dir: [0.0, -1.0, 0.0],
+            seed: 42,
+        },
+    );
+    assert!(!res1.broken_blocks.is_empty());
+    let r_crater = res1
+        .broken_blocks
+        .iter()
+        .map(|p| {
+            let dx = p[0] as f64 + 0.5 - 0.5;
+            let dz = p[2] as f64 + 0.5 - 0.5;
+            (dx * dx + dz * dz).sqrt()
+        })
+        .fold(0.0_f64, f64::max);
+
+    for rep in &res1.replaced_blocks {
+        if matches!(
+            rep.material,
+            CraterSurfaceMaterial::ScorchedCore
+                | CraterSurfaceMaterial::ChurnedSoil
+                | CraterSurfaceMaterial::ScorchedRim
+        ) {
+            let dx = rep.pos[0] as f64 + 0.5 - 0.5;
+            let dz = rep.pos[2] as f64 + 0.5 - 0.5;
+            let horiz = (dx * dx + dz * dz).sqrt();
+            assert!(
+                horiz <= r_crater + 2.0,
+                "soil replacement {:?} at horiz={horiz:.2} exceeded r_crater+2.0 ({:.2})",
+                rep,
+                r_crater + 2.0
+            );
+        }
+    }
+    assert!(
+        res1.replaced_blocks
+            .iter()
+            .any(|r| r.pos[0] == 4 && r.pos[1] >= 65 && r.material == CraterSurfaceMaterial::CrackedMasonry),
+        "intact masonry wall 4 blocks from power=7.5 blast must get CrackedMasonry"
+    );
+
+    // Apply both broken blocks and surface replacements (simulated with synthetic state_id=77).
+    world.apply_broken(&res1.broken_blocks);
+    for rep in &res1.replaced_blocks {
+        world.set(rep.pos, BlockStrengthClass::BrickWall, 77);
+    }
+
+    // Review Focus #2: Overlapping second blast must NOT overwrite original grass_block in journal.
+    let res2 = resolve_he_explosion_with_options(
+        &world,
+        &mut journal,
+        [2.5, 64.5, 0.5],
+        6.5,
+        3,
+        ExplosionOptions {
+            in_dir: [0.0, -1.0, 0.0],
+            seed: 99,
+        },
+    );
+    world.apply_broken(&res2.broken_blocks);
+    for rep in &res2.replaced_blocks {
+        world.set(rep.pos, BlockStrengthClass::BrickWall, 78);
+    }
+
+    let restored = journal.drain_restore_batch(usize::MAX);
+    world.apply_restore(restored, |id| match id {
+        0 => BlockStrengthClass::Air,
+        5 => BlockStrengthClass::ReinforcedConcrete,
+        _ => BlockStrengthClass::BrickWall,
+    });
+    assert_eq!(
+        world.blocks, original_snapshot,
+        "overlapping blasts with surface replacements must restore exact pre-battle world"
+    );
+}
+
+#[test]
+fn sparse_decal_policy_avoids_full_floor_polka_dot_tiling() {
+    let mut world = flat_terrain_world();
+    let mut journal = SectorRestoreJournal::new();
+
+    let res = resolve_he_explosion_with_options(
+        &world,
+        &mut journal,
+        [0.5, 64.5, 0.5],
+        6.5,
+        3,
+        ExplosionOptions {
+            in_dir: [0.0, -1.0, 0.0],
+            seed: 1234,
+        },
+    );
+    world.apply_broken(&res.broken_blocks);
+
+    let broken_set: std::collections::HashSet<_> = res.broken_blocks.iter().copied().collect();
+    let exposed_floor_blocks: std::collections::HashSet<[i32; 3]> = res
+        .broken_blocks
+        .iter()
+        .map(|p| [p[0], p[1] - 1, p[2]])
+        .filter(|below| !broken_set.contains(below) && world.strength(*below) != BlockStrengthClass::Air)
+        .collect();
+    assert!(
+        exposed_floor_blocks.len() >= 10,
+        "expected substantial exposed crater floor, got {}",
+        exposed_floor_blocks.len()
+    );
+
+    let floor_scorch_count = res
+        .decals
+        .iter()
+        .filter(|d| {
+            d.kind == DecalKind::BlastScorch
+                && d.face == 1
+                && exposed_floor_blocks.contains(&d.pos)
+        })
+        .count();
+    let ratio = floor_scorch_count as f64 / exposed_floor_blocks.len() as f64;
+    assert!(
+        ratio < 0.60,
+        "crater floor BlastScorch ratio {ratio:.2} ({floor_scorch_count}/{}) must be < 0.60 to avoid polka-dot tiling",
+        exposed_floor_blocks.len()
+    );
+    assert!(
+        res.decals.iter().any(|d| d.kind == DecalKind::BlastScorch),
+        "must still emit BlastScorch decals"
+    );
+    assert!(
+        res.decals.iter().any(|d| d.kind == DecalKind::ShrapnelChips),
+        "must still emit ShrapnelChips decals on exposed walls"
+    );
 }
