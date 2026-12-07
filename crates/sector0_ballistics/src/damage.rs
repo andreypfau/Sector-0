@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{DVec3, Vec3};
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::armor::{ArmorMaterial, ArmorPlateDef, ModuleKind};
-use sector0_data::vehicle::{ChassisKind, VehicleClass, VehicleSpec, WheelSide};
+use sector0_data::vehicle::{ChassisKind, SeatRole, VehicleClass, VehicleSpec, WheelSide};
 use sector0_protocol::limits::{MAX_MODULE_STATES, MAX_SPALL_RAYS};
 use sector0_protocol::messages::{
     FLAG_BARREL_RUPTURED, FLAG_BLOWOUT_VENTING, FLAG_BREECH_DISABLED, FLAG_ENGINE_DISABLED,
@@ -14,6 +14,7 @@ use sector0_protocol::messages::{
 };
 
 use crate::armor_trace::{BoneWorldTransforms, trace_armor_layers, trace_obb};
+use crate::blast_physics::compute_overpressure_kpa;
 use crate::xray::build_xray_hit;
 
 /// Seconds required for an alive loader or commander to swap into a knocked-out essential seat.
@@ -660,9 +661,45 @@ pub struct FragmentVehicleHit {
     pub kind: ImpactKind,
 }
 
-/// Resolves a lightweight ballistic shrapnel fragment against a vehicle's tracks and armor plates.
-/// Never triggers X-ray popups, ammo rack detonations, or crew kills behind armor; deals only
-/// light chip damage (`4..12 HP`) to exposed tracks or thin non-ammo exterior modules behind `< 30 mm` armor.
+/// Physical parameters of a single shrapnel fragment used by [`resolve_fragment_vehicle_hit_with_params`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FragmentHitParams {
+    pub mass_g: f32,
+    pub speed_mps: f32,
+    pub rha_pen_mm: f32,
+}
+
+impl Default for FragmentHitParams {
+    fn default() -> Self {
+        Self {
+            mass_g: 8.0,
+            speed_mps: 900.0,
+            rha_pen_mm: 7.0,
+        }
+    }
+}
+
+/// Outcome returned by [`resolve_vehicle_blast_splash`] for external HE blasts near or on a vehicle.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BlastSplashOutcome {
+    pub overpressure_kpa: f32,
+    pub closest_dist_m: f32,
+    pub track_broken_now: bool,
+    pub barrel_damaged_now: bool,
+    pub optics_damaged_now: bool,
+    pub tire_blown_now: bool,
+    pub overpressure_kill: bool,
+    pub thin_armor_breached: bool,
+    pub catastrophic_detonation: bool,
+    pub knocked_out_now: bool,
+    pub crew_blast_damage: f32,
+    pub era_depleted_plates: Vec<String>,
+    pub module_deltas: Vec<ModuleDamageDelta>,
+    pub exposed_seat_damage: Vec<(String, f32)>,
+}
+
+/// Resolves a lightweight ballistic shrapnel fragment against a vehicle's exterior modules and
+/// armor plates using default fragment parameters (`8 g`, `900 m/s`, `7 mm` RHA).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_fragment_vehicle_hit(
     spec: &VehicleSpec,
@@ -673,11 +710,42 @@ pub fn resolve_fragment_vehicle_hit(
     max_dist: f32,
     rng_seed: u64,
 ) -> Option<FragmentVehicleHit> {
+    resolve_fragment_vehicle_hit_with_params(
+        spec,
+        damage,
+        bones,
+        ray_origin,
+        ray_dir,
+        max_dist,
+        FragmentHitParams::default(),
+        rng_seed,
+    )
+}
+
+/// Resolves a physical shrapnel fragment with explicit mass, speed, and RHA penetration against
+/// exposed exterior modules and vehicle armor plates.
+///
+/// Ricochets with `0` damage (`ImpactKind::Ricochet`) whenever `params.rha_pen_mm < eff_armor_mm`,
+/// and penetrates thin plates (`params.rha_pen_mm >= eff_armor_mm`) to damage internal modules or
+/// unarmored cab crew.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_fragment_vehicle_hit_with_params(
+    spec: &VehicleSpec,
+    damage: &mut VehicleDamageState,
+    bones: &BoneWorldTransforms,
+    ray_origin: DVec3,
+    ray_dir: DVec3,
+    max_dist: f32,
+    params: FragmentHitParams,
+    rng_seed: u64,
+) -> Option<FragmentVehicleHit> {
     if !ray_origin.is_finite()
         || !ray_dir.is_finite()
         || ray_dir.length_squared() <= 1e-12
         || !max_dist.is_finite()
         || max_dist <= 0.0
+        || !params.speed_mps.is_finite()
+        || params.speed_mps <= 0.0
     {
         return None;
     }
@@ -686,13 +754,16 @@ pub fn resolve_fragment_vehicle_hit(
     let dir_f = dir_d.as_vec3();
     let origin_rel = (ray_origin - bones.chassis_pos()).as_vec3();
 
-    // Check exposed exterior tracks, wheeled tires, stabilizer jacks, and rocket pods first.
+    // Check exposed exterior tracks, wheeled tires, optics, stabilizer jacks, and rocket pods first.
     let mut best_ext: Option<(usize, f32, Vec3)> = None;
     for (idx, module) in spec.modules.iter().enumerate() {
         if !(is_track_module(&module.id)
             || matches!(
                 module.kind,
-                ModuleKind::WheelTire | ModuleKind::StabilizerJack | ModuleKind::RocketPod
+                ModuleKind::WheelTire
+                    | ModuleKind::StabilizerJack
+                    | ModuleKind::RocketPod
+                    | ModuleKind::Optics
             ))
         {
             continue;
@@ -719,7 +790,14 @@ pub fn resolve_fragment_vehicle_hit(
     let first_plate = plate_hits.first().filter(|h| h.t_enter <= max_dist);
 
     let mut rng = rng_seed ^ 0x517C_C1B7_2722_0A95;
-    let chip_dmg = 4.0 + next_unit_f32(&mut rng) * 8.0;
+    let mass_g = if params.mass_g.is_finite() {
+        params.mass_g.max(0.0)
+    } else {
+        8.0
+    };
+    let speed_scale = (params.speed_mps / 1000.0).clamp(0.2, 1.6);
+    let jitter = 0.85 + 0.30 * next_unit_f32(&mut rng);
+    let frag_dmg = (5.0 + 0.55 * mass_g) * speed_scale * jitter;
 
     let t_ext = best_ext.map_or(f32::INFINITY, |(_, t, _)| t);
     let t_plate = first_plate.map_or(f32::INFINITY, |h| h.t_enter);
@@ -735,7 +813,7 @@ pub fn resolve_fragment_vehicle_hit(
             && !m.destroyed
             && m.hp > 0.0
         {
-            m.hp = (m.hp - chip_dmg).max(0.0);
+            m.hp = (m.hp - frag_dmg).max(0.0);
             if m.hp <= 0.0 {
                 m.destroyed = true;
                 if m.kind == ModuleKind::RocketPod {
@@ -760,59 +838,483 @@ pub fn resolve_fragment_vehicle_hit(
     }
 
     let hit = first_plate?;
-    if let Some(plate) = spec.armor_plates.get(hit.plate_index)
-        && plate.thickness_mm < 30.0
-    {
-        let sub_origin = ray_origin + dir_d * f64::from(hit.t_enter);
-        let trace_len = (hit.t_exit - hit.t_enter).max(0.0) + 0.8;
-        let mods = trace_modules_along_ray(spec, bones, sub_origin, dir_f, trace_len);
-        let mut cookoff_pod = false;
-        for mh in mods {
-            if let Some(m) = damage.modules.get_mut(mh.module_index)
-                && !m.destroyed
-                && m.hp > 0.0
-                && (is_track_module(&m.id)
-                    || matches!(
-                        m.kind,
-                        ModuleKind::Engine
-                            | ModuleKind::Transmission
-                            | ModuleKind::TurretDrive
-                            | ModuleKind::WheelTire
-                            | ModuleKind::StabilizerJack
-                            | ModuleKind::RocketPod
-                    ))
-            {
-                m.hp = (m.hp - chip_dmg).max(0.0);
-                if m.hp <= 0.0 {
-                    m.destroyed = true;
-                    if m.kind == ModuleKind::RocketPod {
-                        cookoff_pod = true;
-                    }
-                }
-                break;
-            }
-        }
-        if cookoff_pod
-            && damage
-                .hull_ammo_count
-                .saturating_add(damage.bustle_ammo_count)
-                > 0
-        {
-            damage.apply_catastrophic_detonation();
-        }
+    let plate = spec.armor_plates.get(hit.plate_index)?;
+    let cos_theta = hit.incidence_deg.to_radians().cos().max(0.05);
+    let ke_mult = if plate.material == ArmorMaterial::Era && damage.era_charges(&plate.id) == 0 {
+        1.0
+    } else {
+        plate.ke_mult.max(0.1)
+    };
+    let eff_armor_mm = plate.thickness_mm.max(0.0) * ke_mult / cos_theta;
+    let rha_pen = if params.rha_pen_mm.is_finite() {
+        params.rha_pen_mm.max(0.0)
+    } else {
+        0.0
+    };
+
+    if rha_pen < eff_armor_mm {
+        return Some(FragmentVehicleHit {
+            t_enter: hit.t_enter,
+            entry_world: hit.entry_world,
+            normal_world: hit.normal_world,
+            kind: ImpactKind::Ricochet,
+        });
     }
 
-    let kind = if hit.incidence_deg > 55.0 {
-        ImpactKind::Ricochet
-    } else {
-        ImpactKind::NonPenetration
-    };
+    let sub_origin = ray_origin + dir_d * f64::from(hit.t_enter);
+    let trace_len = (hit.t_exit - hit.t_enter).max(0.0) + 0.8;
+    let mods = trace_modules_along_ray(spec, bones, sub_origin, dir_f, trace_len);
+    let mut cookoff_pod = false;
+    let mut hit_crew = false;
+    for mh in mods {
+        if let Some(m) = damage.modules.get_mut(mh.module_index)
+            && !m.destroyed
+            && m.hp > 0.0
+            && (is_track_module(&m.id)
+                || m.kind.is_crew()
+                || matches!(
+                    m.kind,
+                    ModuleKind::Engine
+                        | ModuleKind::Transmission
+                        | ModuleKind::TurretDrive
+                        | ModuleKind::FuelTank
+                        | ModuleKind::FireControlComputer
+                        | ModuleKind::Optics
+                        | ModuleKind::WheelTire
+                        | ModuleKind::StabilizerJack
+                        | ModuleKind::RocketPod
+                ))
+        {
+            if m.kind.is_crew() {
+                hit_crew = true;
+            }
+            m.hp = (m.hp - frag_dmg).max(0.0);
+            if m.hp <= 0.0 {
+                m.destroyed = true;
+                if m.kind == ModuleKind::RocketPod {
+                    cookoff_pod = true;
+                }
+            }
+            break;
+        }
+    }
+    if hit_crew {
+        update_crew_status(damage);
+    }
+    if cookoff_pod
+        && damage
+            .hull_ammo_count
+            .saturating_add(damage.bustle_ammo_count)
+            > 0
+    {
+        damage.apply_catastrophic_detonation();
+    }
+
     Some(FragmentVehicleHit {
         t_enter: hit.t_enter,
         entry_world: hit.entry_world,
         normal_world: hit.normal_world,
-        kind,
+        kind: ImpactKind::Penetration,
     })
+}
+
+/// Resolves an external HE blast wave (`3–12 m` splash and direct/roof-contact overpressure)
+/// against a vehicle's exterior modules, ERA, thin hulls, thin roofs, and unenclosed seats.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_vehicle_blast_splash(
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    damage: &mut VehicleDamageState,
+    blast_origin: DVec3,
+    tnt_eq_kg: f32,
+    blast_radius_m: f32,
+    plate_max_mm: f32,
+    reach_m: f32,
+) -> BlastSplashOutcome {
+    resolve_vehicle_blast_splash_with_los(
+        spec,
+        bones,
+        damage,
+        blast_origin,
+        tnt_eq_kg,
+        blast_radius_m,
+        plate_max_mm,
+        reach_m,
+        1.0,
+    )
+}
+
+/// Same as [`resolve_vehicle_blast_splash`], attenuated by voxel line-of-sight `los_mult`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_vehicle_blast_splash_with_los(
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    damage: &mut VehicleDamageState,
+    blast_origin: DVec3,
+    tnt_eq_kg: f32,
+    blast_radius_m: f32,
+    plate_max_mm: f32,
+    reach_m: f32,
+    los_mult: f32,
+) -> BlastSplashOutcome {
+    let mut out = BlastSplashOutcome::default();
+    if !blast_origin.is_finite()
+        || !tnt_eq_kg.is_finite()
+        || tnt_eq_kg <= 0.0
+        || !blast_radius_m.is_finite()
+        || blast_radius_m <= 0.0
+        || !los_mult.is_finite()
+        || los_mult <= 0.0
+    {
+        return out;
+    }
+
+    let blast_rel = (blast_origin - bones.chassis_pos()).as_vec3();
+    let was_knocked_out = damage.knocked_out;
+    let prev_broken_tracks = count_broken_tracks(damage);
+    let prev_barrel_hp = sum_kind_hp(damage, ModuleKind::CannonBarrel);
+    let prev_optics_damaged = is_optics_damaged(damage);
+    let prev_blown_tires = count_destroyed_kind(damage, ModuleKind::WheelTire);
+
+    let mut closest_vehicle_dist = f32::INFINITY;
+    let mut closest_thin_plate: Option<(usize, f32)> = None;
+    let mut closest_crew_plate_mm = f32::INFINITY;
+    let mut touched_modules = BTreeSet::new();
+
+    for (plate_idx, plate) in spec.armor_plates.iter().enumerate() {
+        let Some(bone_rel) = bones.relative_bone(&plate.parent_bone) else {
+            continue;
+        };
+        let Some(closest_rel) = closest_point_on_obb(
+            bone_rel,
+            plate.center,
+            plate.half_extents,
+            plate.local_rotation_quat(),
+            blast_rel,
+        ) else {
+            continue;
+        };
+        let dist = (closest_rel - blast_rel).length();
+        if !dist.is_finite() {
+            continue;
+        }
+        closest_vehicle_dist = closest_vehicle_dist.min(dist);
+
+        if plate.material == ArmorMaterial::Era
+            && dist <= blast_radius_m.min(5.0)
+            && damage.era_charges(&plate.id) > 0
+        {
+            let p_era = compute_overpressure_kpa(tnt_eq_kg, dist, los_mult);
+            if p_era >= 250.0
+                && let Some(charges) = damage.plate_era_charges.get_mut(&plate.id)
+            {
+                *charges = 0;
+                out.era_depleted_plates.push(plate.id.clone());
+            }
+        }
+
+        if plate.blast_door || matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced)
+        {
+            continue;
+        }
+        if is_isolated_bustle_plate(spec, damage, plate) {
+            continue;
+        }
+        let base_ce = plate.thickness_mm.max(0.0) * plate.ce_mult.max(0.1);
+        if dist <= blast_radius_m {
+            closest_crew_plate_mm = closest_crew_plate_mm.min(base_ce);
+        }
+        if plate_max_mm.is_finite()
+            && plate_max_mm > 0.0
+            && reach_m.is_finite()
+            && reach_m > 0.0
+            && base_ce <= plate_max_mm
+            && dist <= reach_m
+            && closest_thin_plate.is_none_or(|(_, bd)| dist < bd)
+        {
+            closest_thin_plate = Some((plate_idx, dist));
+        }
+    }
+
+    // Apply blast wave damage to exposed exterior modules (tracks, optics, tires, barrel, jacks, rocket pods).
+    for (mod_idx, module_def) in spec.modules.iter().enumerate() {
+        let is_track = is_track_module(&module_def.id);
+        if !(is_track
+            || matches!(
+                module_def.kind,
+                ModuleKind::Optics
+                    | ModuleKind::WheelTire
+                    | ModuleKind::CannonBarrel
+                    | ModuleKind::StabilizerJack
+                    | ModuleKind::RocketPod
+            ))
+        {
+            continue;
+        }
+        let Some(bone_rel) = bones.relative_bone(&module_def.parent_bone) else {
+            continue;
+        };
+        let Some(closest_rel) = closest_point_on_obb(
+            bone_rel,
+            module_def.center,
+            module_def.half_extents,
+            module_def.local_rotation_quat(),
+            blast_rel,
+        ) else {
+            continue;
+        };
+        let dist = (closest_rel - blast_rel).length();
+        if !dist.is_finite() {
+            continue;
+        }
+        closest_vehicle_dist = closest_vehicle_dist.min(dist);
+        if dist > blast_radius_m {
+            continue;
+        }
+        let p_kpa = compute_overpressure_kpa(tnt_eq_kg, dist, los_mult);
+        let max_hp = damage.modules.get(mod_idx).map_or(0.0, |m| m.max_hp);
+        if max_hp <= 0.0 {
+            continue;
+        }
+        let dmg = if is_track {
+            if p_kpa >= 75.0 {
+                max_hp * (p_kpa / 300.0).clamp(0.15, 1.5)
+            } else {
+                0.0
+            }
+        } else {
+            match module_def.kind {
+                ModuleKind::Optics if p_kpa >= 40.0 => max_hp * (p_kpa / 350.0).clamp(0.12, 1.2),
+                ModuleKind::WheelTire if p_kpa >= 35.0 => max_hp * (p_kpa / 90.0).clamp(0.15, 1.5),
+                ModuleKind::CannonBarrel if p_kpa >= 120.0 => {
+                    max_hp * (p_kpa / 480.0).clamp(0.10, 0.85)
+                }
+                ModuleKind::StabilizerJack if p_kpa >= 90.0 => {
+                    max_hp * (p_kpa / 320.0).clamp(0.15, 1.2)
+                }
+                ModuleKind::RocketPod if p_kpa >= 80.0 => max_hp * (p_kpa / 260.0).clamp(0.20, 1.4),
+                _ => 0.0,
+            }
+        };
+        if dmg <= 0.0 {
+            continue;
+        }
+        if let Some(m) = damage.modules.get_mut(mod_idx)
+            && !m.destroyed
+            && m.hp > 0.0
+        {
+            m.hp = (m.hp - dmg).max(0.0);
+            if m.hp <= 0.0 {
+                m.destroyed = true;
+            }
+            touched_modules.insert(mod_idx);
+            if m.kind == ModuleKind::RocketPod
+                && m.destroyed
+                && damage
+                    .hull_ammo_count
+                    .saturating_add(damage.bustle_ammo_count)
+                    > 0
+            {
+                damage.apply_catastrophic_detonation();
+                out.catastrophic_detonation = true;
+                out.crew_blast_damage = out.crew_blast_damage.max(500.0);
+            }
+        }
+    }
+
+    if !closest_vehicle_dist.is_finite() || closest_vehicle_dist > blast_radius_m {
+        return out;
+    }
+
+    out.closest_dist_m = closest_vehicle_dist;
+    out.overpressure_kpa = compute_overpressure_kpa(tnt_eq_kg, closest_vehicle_dist, los_mult);
+
+    // Damage crew seated in unenclosed positions (`seat.is_enclosed == false`).
+    for seat in &spec.seats {
+        if seat.is_enclosed {
+            continue;
+        }
+        let Some(bone_rel) = bones.relative_bone(&seat.parent_bone) else {
+            continue;
+        };
+        let seat_rel = bone_rel.transform_point3(Vec3::from_array(seat.eye_pos));
+        let seat_dist = (seat_rel - blast_rel).length();
+        if !seat_dist.is_finite() || seat_dist > blast_radius_m {
+            continue;
+        }
+        let seat_p = compute_overpressure_kpa(tnt_eq_kg, seat_dist, los_mult);
+        if seat_p < 25.0 {
+            continue;
+        }
+        let open_dmg = ((seat_p - 20.0) * 0.85).clamp(5.0, 200.0);
+        out.exposed_seat_damage.push((seat.id.clone(), open_dmg));
+        out.crew_blast_damage += open_dmg;
+        if let Some(crew_idx) = crew_module_index_for_seat(damage, seat.role)
+            && let Some(crew) = damage.modules.get_mut(crew_idx)
+            && !crew.destroyed
+            && crew.hp > 0.0
+        {
+            crew.hp = (crew.hp - open_dmg).max(0.0);
+            if crew.hp <= 0.0 {
+                crew.destroyed = true;
+            }
+            touched_modules.insert(crew_idx);
+        }
+    }
+
+    // Direct / roof-contact overpressure for heavy charges (>= 1.5 kg TNT) within reach_m.
+    if tnt_eq_kg >= 1.5
+        && let Some((plate_idx, _)) = closest_thin_plate
+    {
+        let synth_shell = synthetic_he_blast_shell(tnt_eq_kg, blast_radius_m);
+        if apply_he_overpressure(
+            spec,
+            damage,
+            bones,
+            &synth_shell,
+            plate_idx,
+            blast_origin,
+            &mut touched_modules,
+        ) {
+            out.overpressure_kill = true;
+            out.crew_blast_damage = out.crew_blast_damage.max(250.0);
+        }
+    }
+
+    // Thin-skinned SPGs / MLRS / unarmored trucks (<= 20 mm) fail under strong close blast (>= 110 kPa).
+    if spec.vehicle_class != VehicleClass::Mbt
+        && closest_crew_plate_mm <= 20.0
+        && out.overpressure_kpa >= 110.0
+    {
+        out.thin_armor_breached = true;
+        let breach_dmg = ((out.overpressure_kpa - 90.0) * 0.7).clamp(25.0, 200.0);
+        for (idx, m) in damage.modules.iter_mut().enumerate() {
+            if m.kind.is_crew() && !m.destroyed && m.hp > 0.0 {
+                m.hp = (m.hp - breach_dmg).max(0.0);
+                if m.hp <= 0.0 {
+                    m.destroyed = true;
+                }
+                out.crew_blast_damage += breach_dmg;
+                touched_modules.insert(idx);
+            }
+        }
+    }
+
+    if out.catastrophic_detonation {
+        for (idx, m) in damage.modules.iter().enumerate() {
+            if m.kind.is_crew() {
+                touched_modules.insert(idx);
+            }
+        }
+    }
+
+    update_crew_status(damage);
+
+    out.track_broken_now = count_broken_tracks(damage) > prev_broken_tracks;
+    out.barrel_damaged_now = sum_kind_hp(damage, ModuleKind::CannonBarrel) + 1e-4 < prev_barrel_hp;
+    out.optics_damaged_now = !prev_optics_damaged && is_optics_damaged(damage);
+    out.tire_blown_now = count_destroyed_kind(damage, ModuleKind::WheelTire) > prev_blown_tires;
+    out.knocked_out_now = !was_knocked_out && damage.knocked_out;
+    out.module_deltas = touched_modules
+        .into_iter()
+        .filter_map(|idx| {
+            damage.modules.get(idx).map(|m| ModuleDamageDelta {
+                id: m.id.clone(),
+                new_hp: m.hp,
+                max_hp: m.max_hp,
+                destroyed: m.destroyed,
+            })
+        })
+        .collect();
+    out
+}
+
+fn is_isolated_bustle_plate(
+    spec: &VehicleSpec,
+    damage: &VehicleDamageState,
+    plate: &ArmorPlateDef,
+) -> bool {
+    spec.modules.iter().any(|m| {
+        m.kind == ModuleKind::AmmoRack
+            && m.blowout_panel
+            && m.parent_bone == plate.parent_bone
+            && m.blast_door_id
+                .as_deref()
+                .is_some_and(|door_id| damage.is_blast_door_intact(door_id))
+    })
+}
+
+fn crew_module_index_for_seat(damage: &VehicleDamageState, role: SeatRole) -> Option<usize> {
+    let target_kind = match role {
+        SeatRole::DriverMain => ModuleKind::Driver,
+        SeatRole::GunnerOverride => ModuleKind::Gunner,
+        SeatRole::CommanderSight => ModuleKind::Commander,
+        SeatRole::RcwsMg => {
+            if damage
+                .modules
+                .iter()
+                .any(|m| m.kind == ModuleKind::Commander)
+            {
+                ModuleKind::Commander
+            } else {
+                ModuleKind::Gunner
+            }
+        }
+    };
+    damage.modules.iter().position(|m| m.kind == target_kind)
+}
+
+fn sum_kind_hp(damage: &VehicleDamageState, kind: ModuleKind) -> f32 {
+    damage
+        .modules
+        .iter()
+        .filter(|m| m.kind == kind)
+        .map(|m| m.hp)
+        .sum()
+}
+
+fn is_optics_damaged(damage: &VehicleDamageState) -> bool {
+    damage.modules.iter().any(|m| {
+        m.kind == ModuleKind::Optics && (m.destroyed || (m.max_hp > 0.0 && m.hp < m.max_hp))
+    })
+}
+
+fn count_destroyed_kind(damage: &VehicleDamageState, kind: ModuleKind) -> usize {
+    damage
+        .modules
+        .iter()
+        .filter(|m| m.kind == kind && (m.destroyed || m.hp <= 0.0))
+        .count()
+}
+
+fn synthetic_he_blast_shell(tnt_eq_kg: f32, blast_radius_m: f32) -> ShellDef {
+    ShellDef {
+        id: "blast_splash".to_owned(),
+        display_name: "HE Blast".to_owned(),
+        kind: ShellKind::He,
+        caliber_mm: 200.0,
+        mass_kg: tnt_eq_kg,
+        muzzle_velocity_mps: 100.0,
+        pen_0deg_mm: 50.0,
+        pen_60deg_mm: 25.0,
+        normalization_deg: 0.0,
+        ricochet_start_deg: 80.0,
+        ricochet_guaranteed_deg: 86.0,
+        explosive_mass_kg: tnt_eq_kg,
+        blast_radius_m,
+        spall_cone_deg: 45.0,
+        spall_rays: 0,
+        drag_coeff: 0.001,
+        max_flight_time_s: 10.0,
+        projectile_model_id: None,
+        projectile_render_scale: 1.0,
+        propellant_charges: Vec::new(),
+        rocket_motor: None,
+        guidance: None,
+        smoke_cloud_radius_m: 0.0,
+        smoke_cloud_duration_s: 0.0,
+        smoke_blocks_thermal: false,
+    }
 }
 
 /// Resolves a projectile impact against a vehicle's animated bone OBB armor, internal modules/crew,
@@ -1151,15 +1653,22 @@ pub fn resolve_vehicle_hit(
             if !entered_interior {
                 cumulative_eff_armor = eff_armor;
                 stopped_on_non_pen = true;
-                // Heavy HE detonating on a thin non-standoff armor plate (<= 50 mm eff) or within
-                // direct unobstructed blast reach of an adjacent thin roof/deck plate (<= 48 mm)
-                // can overpressure interior crew without artificially inflating shell penetration.
+                // Heavy HE detonating on a thin non-standoff armor plate (<= 50 mm eff, or <= 65 mm for
+                // >= 30 kg charges) or within direct unobstructed blast reach of an adjacent thin roof/deck
+                // plate can overpressure interior crew without artificially inflating shell penetration.
                 if is_he_warhead(shell.kind)
                     && shell.explosive_mass_kg >= 1.5
                     && overpressure_detonation.is_none()
                 {
+                    let thin_limit_mm = if shell.explosive_mass_kg >= 30.0 {
+                        65.0
+                    } else {
+                        50.0
+                    };
+                    let base_ce = plate.thickness_mm.max(0.0) * plate.ce_mult.max(0.1);
                     if !matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced)
-                        && eff_armor <= 50.0
+                        && (eff_armor <= thin_limit_mm
+                            || (shell.explosive_mass_kg >= 30.0 && base_ce <= thin_limit_mm))
                     {
                         overpressure_detonation = Some((hit.plate_index, hit.entry_world));
                     } else if let Some(adj_idx) = find_adjacent_thin_overpressure_plate(
@@ -2278,7 +2787,14 @@ fn find_adjacent_thin_overpressure_plate(
     if !is_he_warhead(shell.kind) || shell.explosive_mass_kg < 2.0 {
         return None;
     }
-    let reach_m = (0.45 + shell.explosive_mass_kg * 0.10).clamp(0.55, 0.85);
+    let (reach_m, base_ce_max) = if shell.explosive_mass_kg >= 30.0 {
+        (2.4_f32, 65.0_f32)
+    } else {
+        (
+            (0.45 + shell.explosive_mass_kg * 0.10).clamp(0.55, 0.85),
+            48.0_f32,
+        )
+    };
     let det_rel = (det_world - bones.chassis_pos()).as_vec3();
     let probe_rel = det_rel + hit_normal.normalize_or_zero() * 0.08;
 
@@ -2289,7 +2805,7 @@ fn find_adjacent_thin_overpressure_plate(
             continue;
         }
         let base_ce = plate.thickness_mm.max(0.0) * plate.ce_mult.max(0.1);
-        if base_ce > 48.0 {
+        if base_ce > base_ce_max {
             continue;
         }
         let isolated_bustle = spec.modules.iter().any(|m| {
@@ -2352,8 +2868,36 @@ fn apply_he_exterior_module_splash(
     {
         return out;
     }
-    let blast_r = (0.75 + shell.explosive_mass_kg * 0.30).clamp(0.9, 1.85);
+    let blast_r = if shell.explosive_mass_kg >= 30.0 {
+        4.5_f32
+    } else {
+        (0.75 + shell.explosive_mass_kg * 0.30).clamp(0.9, 1.85)
+    };
     let det_rel = (det_world - bones.chassis_pos()).as_vec3();
+    if shell.explosive_mass_kg >= 30.0 {
+        for plate in &spec.armor_plates {
+            if plate.material != ArmorMaterial::Era || damage.era_charges(&plate.id) == 0 {
+                continue;
+            }
+            let Some(bone_rel) = bones.relative_bone(&plate.parent_bone) else {
+                continue;
+            };
+            let Some(closest_rel) = closest_point_on_obb(
+                bone_rel,
+                plate.center,
+                plate.half_extents,
+                plate.local_rotation_quat(),
+                det_rel,
+            ) else {
+                continue;
+            };
+            if (closest_rel - det_rel).length() <= blast_r
+                && let Some(charges) = damage.plate_era_charges.get_mut(&plate.id)
+            {
+                *charges = 0;
+            }
+        }
+    }
     for (idx, module_def) in spec.modules.iter().enumerate() {
         if !(matches!(
             module_def.kind,

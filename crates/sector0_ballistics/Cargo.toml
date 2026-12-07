@@ -8,3 +8,6 @@ license.workspace = true
 glam.workspace = true
 sector0_data.workspace = true
 sector0_protocol.workspace = true
+
+[dev-dependencies]
+sector0_radio.workspace = true
