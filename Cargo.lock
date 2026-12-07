@@ -5703,6 +5703,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sector0_radio"
+version = "0.1.0"
+dependencies = [
+ "glam 0.30.10",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sector0_server"
 version = "0.1.0"
 dependencies = [
