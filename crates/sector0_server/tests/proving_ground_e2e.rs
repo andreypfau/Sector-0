@@ -70,8 +70,8 @@ use mcrs_minecraft_protocol::uuid::Uuid;
 use mcrs_minecraft_protocol::{Bounded, Decode, Encode, Packet, RawBytes, VarInt};
 use mcrs_minecraft_protocol_game::player::PlayerAction;
 use mcrs_minecraft_protocol_game::serverbound::{
-    ServerboundChatCommand, ServerboundCustomPayload, ServerboundMovePlayerPos,
-    ServerboundPlayerAction, ServerboundPlayerLoaded,
+    ServerboundChatCommand, ServerboundCommandSuggestion, ServerboundCustomPayload,
+    ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundPlayerLoaded,
 };
 use mcrs_minecraft_protocol_game::table::game_clientbound;
 use mcrs_minecraft_protocol_game::{Direction, MoveFlags};
@@ -6718,5 +6718,239 @@ fn multi_tank_roster_catalog_spawn_neutral_steer_ess_hunter_killer_and_t55am_con
                 if x.target_vehicle_id == target_vid && x.impact_kind == ImpactKind::TurretToss
         )),
         "/s0 hit hull_carousel_ammo must trigger TurretToss on T-90M target"
+    );
+}
+
+#[test]
+fn s0_tab_completion_literals_and_command_execution_e2e() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver) = server.join_player_facing(
+        DRIVER_UUID,
+        "TabDriver",
+        DVec3::new(0.0, ground_y, 26.0),
+        180.0,
+        0.0,
+    );
+
+    let expected_vehicles: Vec<String> = server
+        .dim_world()
+        .resource::<VehicleCatalog>()
+        .available_ids()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(expected_vehicles.len(), 9);
+
+    // 1. Live Tab-completion suggestions via ServerboundCommandSuggestion -> CommandSuggestions.
+    let mut query_suggestions = |id: i32, text: &str| -> Vec<String> {
+        server.send_packet(
+            driver,
+            &ServerboundCommandSuggestion {
+                id: VarInt(id),
+                text: Bounded(text),
+            },
+        );
+        let pkts = server.ticks_all(2);
+        pkts.into_iter()
+            .find_map(|pkt| match pkt.data {
+                PacketPayload::CommandSuggestions(s) if s.id == VarInt(id) => Some(
+                    s.suggestions
+                        .into_iter()
+                        .map(|entry| entry.text.into_owned())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected CommandSuggestions reply for `{text}`"))
+    };
+    assert_eq!(query_suggestions(1, "/s0 spawn "), expected_vehicles);
+    assert_eq!(query_suggestions(2, "/s0 spawn le"), vec!["leopard_2a7v"]);
+    assert_eq!(query_suggestions(3, "/s0 target "), expected_vehicles);
+    assert_eq!(
+        query_suggestions(4, "/s0 target t"),
+        vec!["t55am", "t72b3", "t90m_proryv"]
+    );
+    let ammo_suggestions = query_suggestions(5, "/s0 ammo ");
+    for expected in [
+        "apfsds",
+        "heat",
+        "he",
+        "aphe",
+        "rocket",
+        "guided_rocket",
+        "guided_artillery",
+        "smoke",
+        "0",
+        "1",
+        "2",
+        "3",
+    ] {
+        assert!(
+            ammo_suggestions.iter().any(|s| s == expected),
+            "missing /s0 ammo suggestion `{expected}` in {ammo_suggestions:?}"
+        );
+    }
+    let hit_suggestions = query_suggestions(6, "/s0 hit ");
+    for expected in [
+        "hull_ammo",
+        "bustle_ammo",
+        "hull_carousel_ammo",
+        "engine",
+        "transmission",
+        "breech",
+        "barrel_tube",
+        "gunner_optics",
+        "left_track",
+        "right_track",
+        "turret_ring",
+        "rocket_pod_main",
+        "fire_control_computer",
+        "wheel_tire_fl",
+        "head",
+        "thorax",
+        "stomach",
+        "left_leg",
+        "right_leg",
+    ] {
+        assert!(
+            hit_suggestions.iter().any(|s| s == expected),
+            "missing /s0 hit suggestion `{expected}` in {hit_suggestions:?}"
+        );
+    }
+
+    // 2. Execute `/s0 spawn leopard_2a7v` (literal match).
+    server.send_command(driver, "s0 spawn leopard_2a7v");
+    let pkts = server.ticks_all(2);
+    assert!(
+        decode_sector0_packets(&pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleSpawn(vs) if vs.spec_id == "leopard_2a7v"
+        )),
+        "/s0 spawn leopard_2a7v must spawn Leopard 2A7V"
+    );
+
+    // 3. Execute `/s0 target t90m_proryv` (literal match).
+    server.send_command(driver, "s0 target t90m_proryv");
+    let pkts = server.ticks_all(2);
+    assert!(
+        decode_sector0_packets(&pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::VehicleSpawn(vs) if vs.spec_id == "t90m_proryv"
+        )),
+        "/s0 target t90m_proryv must spawn T-90M target"
+    );
+
+    // 4. Execute `/s0 spawn` (bare command defaults to Abrams).
+    server.send_command(driver, "s0 spawn");
+    let pkts = server.ticks_all(2);
+    let abrams_vid = decode_sector0_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::VehicleSpawn(vs) if vs.spec_id == "m1a2_sepv3_abrams" => {
+                Some(vs.vehicle_id)
+            }
+            _ => None,
+        })
+        .expect("/s0 spawn (no arg) must spawn default m1a2_sepv3_abrams");
+
+    // 5. Execute `/s0 spawn unknown_xyz` (fallback Word arg -> helpful error, no spawn).
+    server.send_command(driver, "s0 spawn unknown_xyz");
+    let pkts = server.ticks_all(2);
+    assert!(
+        !decode_sector0_packets(&pkts)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::VehicleSpawn(_))),
+        "/s0 spawn unknown_xyz must not spawn a vehicle"
+    );
+    assert!(
+        pkts.iter().any(|pkt| match &pkt.data {
+            PacketPayload::SystemChat(chat) => String::from_utf8_lossy(chat.content.as_bytes())
+                .contains("Unknown vehicle `unknown_xyz`"),
+            _ => false,
+        }),
+        "/s0 spawn unknown_xyz must return helpful Unknown vehicle error message"
+    );
+
+    // 6. Enter spawned Abrams, test `/s0 ammo he` (literal), `/s0 ammo m908_he` (Word fallback),
+    //    `/s0 hit engine 200` (literal + float), and `/s0 hit engine` (literal default damage 50).
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: abrams_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(1);
+
+    let engine_hp = |server: &mut TestServer| -> f32 {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == abrams_vid)
+            .and_then(|v| v.damage.modules.iter().find(|m| m.id == "engine"))
+            .map(|m| m.hp)
+            .expect("Abrams engine module exists")
+    };
+    let initial_engine_hp = engine_hp(&mut server);
+
+    server.send_command(driver, "s0 ammo he");
+    server.ticks_all(2);
+    let slot_after_he = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == abrams_vid)
+            .map(|v| v.selected_ammo_slot)
+            .expect("Abrams exists")
+    };
+    assert_eq!(slot_after_he, 2, "/s0 ammo he must select Abrams HE slot 2");
+
+    server.send_command(driver, "s0 ammo 0");
+    server.ticks_all(2);
+    let slot_after_0 = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == abrams_vid)
+            .map(|v| v.selected_ammo_slot)
+            .expect("Abrams exists")
+    };
+    assert_eq!(slot_after_0, 0, "/s0 ammo 0 must select slot 0");
+
+    server.send_command(driver, "s0 ammo m908_he");
+    server.ticks_all(2);
+    let slot_after_shell_id = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == abrams_vid)
+            .map(|v| v.selected_ammo_slot)
+            .expect("Abrams exists")
+    };
+    assert_eq!(
+        slot_after_shell_id, 2,
+        "/s0 ammo m908_he must still resolve via fallback Word argument"
+    );
+
+    server.send_command(driver, "s0 hit engine 200");
+    server.ticks_all(2);
+    let hp_after_200 = engine_hp(&mut server);
+    assert!(
+        (hp_after_200 - (initial_engine_hp - 200.0).max(0.0)).abs() < 0.01,
+        "/s0 hit engine 200 must subtract 200 HP: initial={initial_engine_hp}, after={hp_after_200}"
+    );
+
+    server.send_command(driver, "s0 hit engine");
+    server.ticks_all(2);
+    let hp_after_default = engine_hp(&mut server);
+    assert!(
+        (hp_after_default - (hp_after_200 - 50.0).max(0.0)).abs() < 0.01,
+        "/s0 hit engine (default damage) must subtract 50 HP: before={hp_after_200}, after={hp_after_default}"
     );
 }
