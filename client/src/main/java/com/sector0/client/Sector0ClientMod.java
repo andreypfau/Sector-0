@@ -32,6 +32,8 @@ import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.radio.RadioInteractionResolver.ScreenAnchor;
 import com.sector0.client.radio.RadioOpenAlMixer;
 import com.sector0.client.radio.RadioUdpClient;
+import com.sector0.client.radio.ui.EwJammerConfigScreen;
+import com.sector0.client.radio.ui.VehicleRadioScreen;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
@@ -231,6 +233,18 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		Sector0WorldRenderer.setVfxRenderer(VFX_RENDERER);
 		Sector0WorldRenderer.register(WORLD_STATE, ASSET_REGISTRY);
 		Sector0Keybinds.register(WORLD_STATE, ASSET_REGISTRY, INPUT_CONTROLLER);
+		setVehicleRadioScreenOpener((vehicleId, style, anchor) -> {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null) {
+				mc.gui.setScreen(new VehicleRadioScreen(vehicleId, style, anchor));
+			}
+		});
+		setEwJammerScreenOpener(jammerId -> {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null) {
+				mc.gui.setScreen(new EwJammerConfigScreen(jammerId));
+			}
+		});
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.OwnTankHologramRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
