@@ -16,6 +16,26 @@ default-members = ["crates/sector0_server"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+# Keep audio decoding fast even in dev server builds so large MP3 playlists never stall.
+[profile.dev.package.symphonia]
+opt-level = 3
+[profile.dev.package.symphonia-core]
+opt-level = 3
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+[profile.dev.package.symphonia-bundle-flac]
+opt-level = 3
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 3
+[profile.dev.package.symphonia-format-ogg]
+opt-level = 3
+[profile.dev.package.symphonia-format-riff]
+opt-level = 3
+[profile.dev.package.symphonia-metadata]
+opt-level = 3
+
 [workspace.dependencies]
 glam = "0.30"
 serde = { version = "1", features = ["derive"] }

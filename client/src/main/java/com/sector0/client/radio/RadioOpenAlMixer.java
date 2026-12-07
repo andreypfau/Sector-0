@@ -192,7 +192,7 @@ public final class RadioOpenAlMixer {
 		long nowMs = System.currentTimeMillis();
 		boolean hasOpenAl = isOpenAlReady();
 		float mcPlayersVol = (client != null && client.options != null)
-			? client.options.getSoundSourceVolume(SoundSource.PLAYERS)
+			? client.options.getFinalSoundSourceVolume(SoundSource.PLAYERS)
 			: 1.0f;
 		double[] listenerPos = resolveListenerPos(client);
 		int seatedVehicleId = worldState.localSeat().map(SeatBinding::vehicleId).orElse(Integer.MIN_VALUE);
