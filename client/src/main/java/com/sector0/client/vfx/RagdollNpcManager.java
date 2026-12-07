@@ -1724,7 +1724,11 @@ public final class RagdollNpcManager {
 			dl.prevZ = dl.z;
 			dl.prevRot.set(dl.rot);
 			if (dl.resting) {
-				continue;
+				if (world != null && world.surfaceHeightBelow(dl.x, dl.y + 0.15, dl.z, dl.clearance + 0.25).isEmpty()) {
+					dl.resting = false;
+				} else {
+					continue;
+				}
 			}
 			dl.vy -= GRAVITY_MPS2 * dt;
 			float airDrag = Math.clamp(1.0f - 0.28f * dt, 0.0f, 1.0f);
@@ -1736,7 +1740,7 @@ public final class RagdollNpcManager {
 			dl.z += dl.vz * dt;
 			integrateRotation(dl.rot, dl.ax, dl.ay, dl.az, dt);
 
-			double gy = sampleGroundY(world, dl.x, dl.y, dl.z, npc.smoothY);
+			double gy = sampleParticleGroundY(world, dl.x, dl.y, dl.z, npc.smoothY);
 			double minY = gy + dl.clearance;
 			if (dl.y <= minY) {
 				boolean bounced = dl.vy < -1.1f;
@@ -1799,7 +1803,11 @@ public final class RagdollNpcManager {
 			g.prevZ = g.z;
 			g.prevRot.set(g.rot);
 			if (g.resting) {
-				continue;
+				if (world != null && world.surfaceHeightBelow(g.x, g.y + 0.15, g.z, g.sizeM * 0.5 + 0.25).isEmpty()) {
+					g.resting = false;
+				} else {
+					continue;
+				}
 			}
 			g.vy -= GRAVITY_MPS2 * dt;
 			float airDrag = Math.clamp(1.0f - 0.30f * dt, 0.0f, 1.0f);
@@ -1811,7 +1819,7 @@ public final class RagdollNpcManager {
 			g.z += g.vz * dt;
 			integrateRotation(g.rot, g.ax, g.ay, g.az, dt);
 
-			double gy = sampleGroundY(world, g.x, g.y, g.z, npc.smoothY);
+			double gy = sampleParticleGroundY(world, g.x, g.y, g.z, npc.smoothY);
 			double minY = gy + g.sizeM * 0.5;
 			if (g.y <= minY) {
 				g.y = minY;
@@ -2280,8 +2288,16 @@ public final class RagdollNpcManager {
 		if (world == null) {
 			return fallbackY;
 		}
-		OptionalDouble gy = world.surfaceHeightBelow(x, Math.max(y, fallbackY) + 1.25, z, 3.0);
+		OptionalDouble gy = world.surfaceHeightBelow(x, Math.max(y, fallbackY) + 1.25, z, 8.0);
 		return gy.isPresent() && Double.isFinite(gy.getAsDouble()) ? gy.getAsDouble() : fallbackY;
+	}
+
+	private static double sampleParticleGroundY(SolidBlockQuery world, double x, double y, double z, double fallbackY) {
+		if (world == null) {
+			return fallbackY;
+		}
+		OptionalDouble gy = world.surfaceHeightBelow(x, y + 0.5, z, 8.0);
+		return gy.isPresent() && Double.isFinite(gy.getAsDouble()) ? gy.getAsDouble() : y - 8.0;
 	}
 
 	private static void integrateRotation(Quaternionf q, float ax, float ay, float az, float dt) {

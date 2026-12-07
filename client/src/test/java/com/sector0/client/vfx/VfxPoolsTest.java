@@ -1427,6 +1427,68 @@ final class VfxPoolsTest {
 				+ armorHePool.sparkStreaks().size());
 	}
 
+	@Test
+	void craterExcavationPrunesOverhangingMarksAndDropsRestingLimbsAndGibs() {
+		// 1) TrackMark & BloodDecal whose center stays on a rim block while one corner overhangs empty crater air
+		//    must be pruned immediately, while a decal sitting inside a recessed crater floor persists.
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		pool.spawnTrackMark(2.75, -59.98, 2.5, 0.0f, 0.62f, 1.10f, 0x362617, 0.74f, 30.0f);
+		pool.spawnBloodSplatter(2.75, -59.98, 6.5, 0.0f, 0.70f, 0.70f, 0.90f);
+		// Recessed crater floor at y=-62 surrounded by higher walls at x!=10 or z!=10 still has solid blocks at y=-63.
+		pool.spawnBloodSplatter(10.5, -61.98, 10.5, 0.0f, 0.80f, 0.80f, 0.90f);
+
+		com.sector0.client.state.DetachedTurretSim.SolidBlockQuery craterEdgeWorld = (bx, by, bz) -> {
+			if (bx == 10 && bz == 10) {
+				return by < -62;
+			}
+			if (bx >= 3 && bx <= 4) {
+				return by < -63;
+			}
+			return by < -60;
+		};
+		pool.step(0.05f, craterEdgeWorld);
+		assertEquals(0, pool.trackMarks().size(), "track mark overhanging crater drop-off must be pruned");
+		assertEquals(1, pool.bloodDecals().size(),
+			"overhanging rim blood decal must be pruned while recessed crater-floor blood decal persists");
+		assertEquals(10.5, pool.bloodDecals().getFirst().x(), 1e-4);
+
+		// 2) Resting RagdollNpcManager detached limbs and gibs wake up and fall into a newly carved 3-block deep crater.
+		ClientWorldState world = new ClientWorldState();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+		MuzzleBlastPool goreVfx = new MuzzleBlastPool();
+		int tornMask = RagdollNpcManager.BIT_THORAX | RagdollNpcManager.BIT_STOMACH
+			| RagdollNpcManager.BIT_LEFT_ARM | RagdollNpcManager.BIT_RIGHT_LEG;
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			77, new double[] {0.0, -60.0, 0.0}, new float[3],
+			0.0f, NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f, tornMask,
+			new float[] {0.2f, 1.2f, -1.5f}, 1
+		))), 1000L);
+		for (int i = 0; i < 80; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, goreVfx);
+		}
+		TrackedNpc npc = mgr.npc(77).orElseThrow();
+		assertFalse(npc.detachedLimbs().isEmpty());
+		assertFalse(npc.gibs().isEmpty());
+		assertTrue(npc.detachedLimbs().stream().allMatch(RagdollNpcManager.DetachedLimb::resting),
+			"detached limbs must settle to resting=true on flat y=-60 before cratering");
+		assertTrue(npc.gibs().stream().allMatch(RagdollNpcManager.GibParticle::resting),
+			"gibs must settle to resting=true on flat y=-60 before cratering");
+
+		// Excavate a 3-block-deep MLRS crater everywhere down to y=-63 and step for 2.5s.
+		com.sector0.client.state.DetachedTurretSim.SolidBlockQuery deepCrater = (bx, by, bz) -> by < -63;
+		for (int i = 0; i < 50; i++) {
+			mgr.tick(0.05f, world, deepCrater, goreVfx);
+		}
+		for (RagdollNpcManager.DetachedLimb dl : npc.detachedLimbs()) {
+			assertTrue(dl.y() < -62.4,
+				"previously resting detached limb must wake up and fall onto y=-63 crater floor, got y=" + dl.y());
+		}
+		for (RagdollNpcManager.GibParticle g : npc.gibs()) {
+			assertTrue(g.y() < -62.5,
+				"previously resting gib cube must wake up and fall onto y=-63 crater floor, got y=" + g.y());
+		}
+	}
+
 	private static int[] extractTile(int[] atlas, int atlasPx, int tilePx, int tx, int ty) {
 		int[] tile = new int[tilePx * tilePx];
 		int x0 = tx * tilePx;

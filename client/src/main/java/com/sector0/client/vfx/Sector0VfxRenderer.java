@@ -827,11 +827,17 @@ public final class Sector0VfxRenderer {
 		Matrix3f normMat = pose.normal();
 		Vector3f norm = new Vector3f();
 		Vector3f vpos = new Vector3f();
+		BlockPos.MutableBlockPos supportPos = new BlockPos.MutableBlockPos();
 		normMat.transform(norm.set(0.0f, 1.0f, 0.0f)).normalize();
 
 		for (TrackMark tm : marks) {
 			float alpha = tm.currentAlpha(partialTick);
 			if (alpha <= 0.01f) {
+				continue;
+			}
+			float hw = tm.widthM() * 0.5f;
+			float hl = tm.lengthM() * 0.5f;
+			if (level != null && !hasFullTopFootprint(level, supportPos, tm.x(), tm.y(), tm.z(), tm.yawRad(), hw, hl)) {
 				continue;
 			}
 			float cx = (float) (tm.x() - cam.x);
@@ -842,8 +848,6 @@ public final class Sector0VfxRenderer {
 			float fz = (float) Math.cos(tm.yawRad());
 			float rx = -fz;
 			float rz = fx;
-			float hw = tm.widthM() * 0.5f;
-			float hl = tm.lengthM() * 0.5f;
 
 			int rgb = flirActive
 				? (flirHotColor(tm.ageS(), tm.lifetimeS() * 0.45f, 0xFFA2A2A2, 0xFF727272) & 0x00FFFFFF)
@@ -872,11 +876,17 @@ public final class Sector0VfxRenderer {
 		Matrix3f normMat = pose.normal();
 		Vector3f norm = new Vector3f();
 		Vector3f vpos = new Vector3f();
+		BlockPos.MutableBlockPos supportPos = new BlockPos.MutableBlockPos();
 		normMat.transform(norm.set(0.0f, 1.0f, 0.0f)).normalize();
 
 		for (BloodDecal bd : decals) {
 			float alpha = bd.currentAlpha(partialTick);
 			if (alpha <= 0.01f) {
+				continue;
+			}
+			float hx = bd.currentRadiusX(partialTick);
+			float hz = bd.currentRadiusZ(partialTick);
+			if (level != null && !hasFullTopFootprint(level, supportPos, bd.x(), bd.y(), bd.z(), bd.yawRad(), hx, hz)) {
 				continue;
 			}
 			float cx = (float) (bd.x() - cam.x);
@@ -887,8 +897,6 @@ public final class Sector0VfxRenderer {
 			float fz = (float) Math.cos(bd.yawRad());
 			float rx = -fz;
 			float rz = fx;
-			float hx = bd.currentRadiusX(partialTick);
-			float hz = bd.currentRadiusZ(partialTick);
 
 			int rgb = flirActive
 				? (flirHotColor(bd.ageS(), 30.0f, 0xFFDCDCDC, 0xFF989898) & 0x00FFFFFF)
@@ -901,6 +909,47 @@ public final class Sector0VfxRenderer {
 			emitBillboardVertex(vc, mat, cx + rx * hx + fx * hz, cy, cz + rz * hx + fz * hz, color, 1.0f, 0.0f, light, norm, vpos);
 			emitBillboardVertex(vc, mat, cx - rx * hx + fx * hz, cy, cz - rz * hx + fz * hz, color, 0.0f, 0.0f, light, norm, vpos);
 		}
+	}
+
+	private static boolean hasFullTopFootprint(
+		ClientLevel level,
+		BlockPos.MutableBlockPos pos,
+		double x,
+		double y,
+		double z,
+		float yawRad,
+		float halfX,
+		float halfZ
+	) {
+		int by = (int) Math.floor(y - 0.10);
+		int cbx = (int) Math.floor(x);
+		int cbz = (int) Math.floor(z);
+		if (!isFullTopSupport(level, pos.set(cbx, by, cbz))) {
+			return false;
+		}
+		pos.set(cbx, by + 1, cbz);
+		BlockState above = level.getBlockState(pos);
+		if (above.isSolidRender() || above.isCollisionShapeFullBlock(level, pos)) {
+			return false;
+		}
+		float hx = Math.max(0.0f, halfX) * 0.94f;
+		float hz = Math.max(0.0f, halfZ) * 0.94f;
+		if (hx < 1e-3f && hz < 1e-3f) {
+			return true;
+		}
+		double fx = Math.sin(yawRad);
+		double fz = Math.cos(yawRad);
+		double rx = -fz;
+		double rz = fx;
+		return isFullTopSupport(level, pos.set((int) Math.floor(x - rx * hx - fx * hz), by, (int) Math.floor(z - rz * hx - fz * hz)))
+			&& isFullTopSupport(level, pos.set((int) Math.floor(x + rx * hx - fx * hz), by, (int) Math.floor(z + rz * hx - fz * hz)))
+			&& isFullTopSupport(level, pos.set((int) Math.floor(x + rx * hx + fx * hz), by, (int) Math.floor(z + rz * hx + fz * hz)))
+			&& isFullTopSupport(level, pos.set((int) Math.floor(x - rx * hx + fx * hz), by, (int) Math.floor(z - rz * hx + fz * hz)));
+	}
+
+	private static boolean isFullTopSupport(ClientLevel level, BlockPos pos) {
+		BlockState state = level.getBlockState(pos);
+		return Block.isFaceFull(state.getShape(level, pos), Direction.UP);
 	}
 
 	private static void emitSmokeBillboards(

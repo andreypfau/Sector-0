@@ -1747,7 +1747,8 @@ public final class MuzzleBlastPool {
 		while (trackIt.hasNext()) {
 			TrackMark tm = trackIt.next();
 			tm.ageS += dt;
-			if (tm.ageS >= tm.lifetimeS || !hasSolidSupportBelow(world, tm.x, tm.y, tm.z)) {
+			if (tm.ageS >= tm.lifetimeS
+				|| !hasFootprintSupportBelow(world, tm.x, tm.y, tm.z, tm.yawRad, tm.widthM * 0.5f, tm.lengthM * 0.5f)) {
 				trackIt.remove();
 			}
 		}
@@ -1756,7 +1757,8 @@ public final class MuzzleBlastPool {
 		while (bloodIt.hasNext()) {
 			BloodDecal bd = bloodIt.next();
 			bd.ageS += dt;
-			if (bd.ageS >= bd.lifetimeS || !hasSolidSupportBelow(world, bd.x, bd.y, bd.z)) {
+			if (bd.ageS >= bd.lifetimeS
+				|| !hasFootprintSupportBelow(world, bd.x, bd.y, bd.z, bd.yawRad, bd.currentRadiusX(0.0f), bd.currentRadiusZ(0.0f))) {
 				bloodIt.remove();
 			}
 		}
@@ -1915,14 +1917,42 @@ public final class MuzzleBlastPool {
 		recentShotOrigins.clear();
 	}
 
-	private static boolean hasSolidSupportBelow(SolidBlockQuery world, double x, double y, double z) {
+	/**
+	 * Verifies that both the center and all four inset footprint corners rest on solid terrain at
+	 * {@code by = floor(y - 0.10)} (and that the center is not buried inside a block at {@code by + 1}),
+	 * so treads and blood smears never overhang freshly carved crater edges.
+	 */
+	private static boolean hasFootprintSupportBelow(
+		SolidBlockQuery world,
+		double x,
+		double y,
+		double z,
+		float yawRad,
+		float halfX,
+		float halfZ
+	) {
 		if (world == null) {
 			return true;
 		}
-		int bx = (int) Math.floor(x);
 		int by = (int) Math.floor(y - 0.10);
-		int bz = (int) Math.floor(z);
-		return world.isSolid(bx, by, bz);
+		int cbx = (int) Math.floor(x);
+		int cbz = (int) Math.floor(z);
+		if (!world.isSolid(cbx, by, cbz) || world.isSolid(cbx, by + 1, cbz)) {
+			return false;
+		}
+		float hx = Math.max(0.0f, halfX) * 0.94f;
+		float hz = Math.max(0.0f, halfZ) * 0.94f;
+		if (hx < 1e-3f && hz < 1e-3f) {
+			return true;
+		}
+		double fx = Math.sin(yawRad);
+		double fz = Math.cos(yawRad);
+		double rx = -fz;
+		double rz = fx;
+		return world.isSolid((int) Math.floor(x - rx * hx - fx * hz), by, (int) Math.floor(z - rz * hx - fz * hz))
+			&& world.isSolid((int) Math.floor(x + rx * hx - fx * hz), by, (int) Math.floor(z + rz * hx - fz * hz))
+			&& world.isSolid((int) Math.floor(x + rx * hx + fx * hz), by, (int) Math.floor(z + rz * hx + fz * hz))
+			&& world.isSolid((int) Math.floor(x - rx * hx + fx * hz), by, (int) Math.floor(z - rz * hx + fz * hz));
 	}
 
 	private float nextUnitFloat() {

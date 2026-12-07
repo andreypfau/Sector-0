@@ -113,7 +113,7 @@ public final class CorpseRagdollPool {
 			this.prevZ = this.z;
 			this.prevRotation.set(this.rotation);
 			if (resting) {
-				if (world.surfaceHeightBelow(x, y + 0.25, z, Math.max(0.75, clearanceM + 0.5)).isEmpty()) {
+				if (world.surfaceHeightBelow(x, y + 0.15, z, Math.max(0.35, clearanceM + 0.25)).isEmpty()) {
 					resting = false;
 				} else {
 					return;
