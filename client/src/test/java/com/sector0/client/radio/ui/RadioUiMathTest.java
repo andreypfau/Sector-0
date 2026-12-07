@@ -8,14 +8,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.protocol.Sector0Limits;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.radio.RadioInteractionResolver.ScreenAnchor;
 import com.sector0.client.radio.ui.EwJammerConfigScreen.EwPowerStatus;
+import com.sector0.client.radio.ui.Pseudo3DUiToolkit.GuardedToggleLayout;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.GuardedToggleState;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.HardwareIcon;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.IconBlitRect;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.PanelTheme;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.PanelTransform;
+import com.sector0.client.radio.ui.Pseudo3DUiToolkit.Pseudo3DGuardedToggle;
+import com.sector0.client.radio.ui.Pseudo3DUiToolkit.Pseudo3DKnob;
 import org.junit.jupiter.api.Test;
 
 class RadioUiMathTest {
@@ -291,6 +295,73 @@ class RadioUiMathTest {
 		);
 		assertTrue(held);
 		assertTrue(committed.isEngaged());
+	}
+
+	@Test
+	void guardedToggleOpenCoverClearsTxLabelAndClampedKnobsSuppressTicksAndScanHoldWorks() {
+		GuardedToggleLayout layout = Pseudo3DGuardedToggle.computeLayout(18, 170);
+		int txBottom = layout.txLabelY() + 9;
+		assertTrue(
+			layout.openCoverTopY() >= txBottom + 2,
+			"flipped-open safety cover top (" + layout.openCoverTopY() + ") must clear TX label bottom (" + txBottom + ") by >= 2 px"
+		);
+		assertTrue(layout.beaconCy() - 7 >= 18, "beacon glow must stay inside guarded toggle housing");
+		assertTrue(layout.swBot() < layout.pwrLabelY(), "switch socket must stay above PWR label");
+
+		// Clamped-end knobs must NOT emit RADIO_KNOB_TICK when already at min/max bounds.
+		int[] freq = {Sector0Limits.RADIO_FREQ_MIN_KHZ};
+		Pseudo3DKnob[] holder = new Pseudo3DKnob[1];
+		holder[0] = new Pseudo3DKnob("FREQ", 50, 50, 20, false, (steps, fine) -> {
+			int next = Pseudo3DUiToolkit.quantizeFreqStep(freq[0], steps, fine);
+			if (next != freq[0]) {
+				freq[0] = next;
+				holder[0].setNormalizedValue(
+					(freq[0] - Sector0Limits.RADIO_FREQ_MIN_KHZ)
+						/ (float) (Sector0Limits.RADIO_FREQ_MAX_KHZ - Sector0Limits.RADIO_FREQ_MIN_KHZ),
+					false
+				);
+			}
+		});
+		holder[0].setNormalizedValue(0.0f, true);
+		assertTrue(holder[0].mouseScrolled(50, 50, -1.0, false, true));
+		assertEquals(Sector0Limits.RADIO_FREQ_MIN_KHZ, freq[0]);
+		assertEquals(0, holder[0].tickEmitCount(), "wheel down at 30.0 MHz min must emit zero knob ticks");
+
+		assertTrue(holder[0].mouseScrolled(50, 50, 1.0, false, true));
+		assertEquals(30_100, freq[0]);
+		assertEquals(1, holder[0].tickEmitCount());
+
+		freq[0] = Sector0Limits.RADIO_FREQ_MAX_KHZ;
+		holder[0].setNormalizedValue(1.0f, true);
+		assertTrue(holder[0].mouseClicked(50, 50, 0, true));
+		assertTrue(holder[0].mouseDragged(50, 30, false, true));
+		assertTrue(holder[0].mouseReleased(0));
+		assertEquals(1, holder[0].tickEmitCount(), "dragging past 108.0 MHz max must emit zero extra ticks");
+
+		// Bounded volume knob clamped at 0.0 and 1.0 emits zero ticks when pushed outward.
+		float[] vol = {1.0f};
+		Pseudo3DKnob[] volHolder = new Pseudo3DKnob[1];
+		volHolder[0] = new Pseudo3DKnob("VOL", 50, 50, 20, true, (steps, fine) -> {
+			float next = Math.clamp(Math.round((vol[0] + steps * 0.05f) * 20.0f) / 20.0f, 0.0f, 1.0f);
+			if (Math.abs(next - vol[0]) > 1e-4f) {
+				vol[0] = next;
+				volHolder[0].setNormalizedValue(next, false);
+			}
+		});
+		volHolder[0].setNormalizedValue(1.0f, true);
+		assertTrue(volHolder[0].mouseScrolled(50, 50, 1.0, false, true));
+		assertEquals(0, volHolder[0].tickEmitCount(), "wheel up at max volume 1.0 must emit zero knob ticks");
+		assertTrue(volHolder[0].mouseScrolled(50, 50, -1.0, false, true));
+		assertEquals(0.95f, vol[0], 1e-4f);
+		assertEquals(1, volHolder[0].tickEmitCount());
+
+		// RadioClientState.updateLocalVehicleControl preserves requested scanning state + hold window blocks 1-tick flicker.
+		RadioClientState rcs = new RadioClientState();
+		rcs.updateLocalVehicleControl(42, true, 88_000, 0.75f, true);
+		VehicleRadioVisual vis = rcs.vehicleRadio(42).orElseThrow();
+		assertTrue(vis.scanning(), "local SCAN click must immediately reflect scanning=true in RadioClientState");
+		assertFalse(VehicleRadioScreen.shouldApplyRemoteVehicleSync(false, false, 1_100L, 1_350L));
+		assertTrue(VehicleRadioScreen.shouldApplyRemoteVehicleSync(false, false, 1_350L, 1_350L));
 	}
 
 	private static EwJammerEntry ewEntry(int placementMode, boolean active, int jamMode, int centerFreqKhz, float batteryRatio) {

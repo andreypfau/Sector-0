@@ -1107,7 +1107,8 @@ public final class Sector0AudioEngine {
 			return;
 		}
 		SoundManager soundManager = client.getSoundManager();
-		if (soundManager == null) {
+		boolean receivedSync = radioState.hasReceivedEwSync();
+		if (soundManager == null || !receivedSync) {
 			return;
 		}
 		float worldDuck = concussionAudioMixer.worldDuckGain();
@@ -1127,12 +1128,9 @@ public final class Sector0AudioEngine {
 				double dist = distanceToListener(client, jx, jy, jz);
 				playPositionalDelayed(soundManager, EW_DESTROYED_SPARKS, 1.15f, 0.96f + nextJitter01() * 0.08f, jx, jy, jz, dist);
 			}
-			if (j.placementMode() == RadioClientState.PLACEMENT_VEHICLE_MOUNTED) {
-				if (jammerSyncInitialized && seenMountedJammerIds.add(jid)) {
-					playPositional(soundManager, EW_MAG_CLAMP, 0.95f, 0.96f + nextJitter01() * 0.08f, jx, jy, jz);
-				} else {
-					seenMountedJammerIds.add(jid);
-				}
+			if (j.placementMode() == RadioClientState.PLACEMENT_VEHICLE_MOUNTED
+				&& shouldPlayMountedJammerClamp(jid, receivedSync)) {
+				playPositional(soundManager, EW_MAG_CLAMP, 0.95f, 0.96f + nextJitter01() * 0.08f, jx, jy, jz);
 			}
 
 			if (j.active() && j.hpRatio() > 0.0f && !j.justDestroyed()) {
@@ -1166,9 +1164,7 @@ public final class Sector0AudioEngine {
 			}
 		}
 
-		jammerSyncInitialized = true;
-		seenMountedJammerIds.retainAll(liveJammerIds);
-		seenDestroyedJammerIds.retainAll(liveJammerIds);
+		finishEwJammerSyncTick(receivedSync, liveJammerIds);
 
 		Iterator<Map.Entry<Integer, VehicleLoopSound>> humIt = jammerHumLoops.entrySet().iterator();
 		while (humIt.hasNext()) {
@@ -1178,6 +1174,27 @@ public final class Sector0AudioEngine {
 				humIt.remove();
 			}
 		}
+	}
+
+	public boolean isJammerSyncInitialized() {
+		return jammerSyncInitialized;
+	}
+
+	public boolean shouldPlayMountedJammerClamp(int jammerId, boolean hasReceivedEwSync) {
+		if (!hasReceivedEwSync) {
+			return false;
+		}
+		boolean firstAppearance = seenMountedJammerIds.add(jammerId);
+		return jammerSyncInitialized && firstAppearance;
+	}
+
+	public void finishEwJammerSyncTick(boolean hasReceivedEwSync, Set<Integer> liveJammerIds) {
+		if (!hasReceivedEwSync) {
+			return;
+		}
+		jammerSyncInitialized = true;
+		seenMountedJammerIds.retainAll(liveJammerIds);
+		seenDestroyedJammerIds.retainAll(liveJammerIds);
 	}
 
 	public ConcussionAudioMixer concussionAudioMixer() {

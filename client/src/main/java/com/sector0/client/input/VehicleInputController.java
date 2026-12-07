@@ -858,10 +858,15 @@ public final class VehicleInputController {
 
 	/**
 	 * Dynamic HUD boarding prompt reflecting cab door state and bound key labels:
-	 * {@code "[F] Открыть дверь"} -> {@code "[ПКМ] Сесть (Водитель) | [F] Закрыть дверь"} for cabbed vehicles,
+	 * {@code "[F] Открыть дверь"} -> {@code "[ПКМ] Сесть (Водитель) | [F] Закрыть дверь"} (or {@code "[E] ..."}
+	 * when holding {@code tactical_radio}, since RMB opens the radio screen) for cabbed vehicles,
 	 * or {@code "[<enterKey>] Сесть в <name>"} for non-cab armor.
 	 */
 	public Optional<String> enterablePrompt() {
+		return enterablePrompt(false);
+	}
+
+	public Optional<String> enterablePrompt(boolean holdingTacticalRadio) {
 		return lookTargetVehicle().map(veh -> {
 			VehicleAssets va = resolveAssets(veh.specId());
 			VehicleSpec spec = va != null ? va.spec() : null;
@@ -876,12 +881,20 @@ public final class VehicleInputController {
 						return "[" + cabDoorsKeyLabel + "] Закрыть дверь";
 					}
 					String seatLabel = formatSeatPromptLabel(spec, seatId);
-					return "[ПКМ] Сесть (" + seatLabel + ") | [" + cabDoorsKeyLabel + "] Закрыть дверь";
+					return formatOpenCabDoorPrompt(
+						holdingTacticalRadio ? enterExitKeyLabel : "ПКМ",
+						seatLabel,
+						cabDoorsKeyLabel
+					);
 				}
 				return "[" + cabDoorsKeyLabel + "] Открыть дверь";
 			}
 			return "[" + enterExitKeyLabel + "] Сесть в " + name;
 		});
+	}
+
+	static String formatOpenCabDoorPrompt(String boardKeyLabel, String seatLabel, String cabDoorsKeyLabel) {
+		return "[" + boardKeyLabel + "] Сесть (" + seatLabel + ") | [" + cabDoorsKeyLabel + "] Закрыть дверь";
 	}
 
 	private static String formatSeatPromptLabel(VehicleSpec spec, String seatId) {

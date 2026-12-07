@@ -754,9 +754,7 @@ fn held_equipment_in_tick(
     custom_data: &Query<&CustomData>,
     slot_overlay: &TickSlotOverlay,
 ) -> Option<&'static str> {
-    let Some(slots) = slots else {
-        return Some(ITEM_ID_EW_JAMMER_DOME);
-    };
+    let slots = slots?;
     let slot = held_slot_index(selected)?;
     if let Some(overridden) = slot_overlay.get(&player).and_then(|m| m.get(&slot)) {
         return *overridden;
@@ -791,7 +789,7 @@ fn consume_held_jammer_slot(
     commands: &mut Commands,
 ) -> bool {
     let Some(_slots) = slots else {
-        return true;
+        return false;
     };
     let Some(slot_u16) = held_slot_index(selected) else {
         return false;
@@ -1557,5 +1555,18 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(reg.get_jammer(g_id).unwrap().hp, EW_JAMMER_MAX_HP);
+    }
+
+    #[test]
+    fn held_equipment_in_tick_fails_closed_when_slots_absent() {
+        let mut world = bevy_ecs::world::World::new();
+        let player = world.spawn_empty().id();
+        let mut qs = world.query::<&CustomData>();
+        let q = qs.query(&world);
+        let overlay = TickSlotOverlay::new();
+        assert_eq!(
+            held_equipment_in_tick(player, None, None, &q, &overlay),
+            None
+        );
     }
 }

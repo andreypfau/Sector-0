@@ -921,6 +921,7 @@ public final class Pseudo3DUiToolkit {
 		private double lastDragY;
 		private double dragAccum;
 		private int tickSoundToggle;
+		private int tickEmitCount;
 
 		public Pseudo3DKnob(
 			String stamp,
@@ -1029,12 +1030,20 @@ public final class Pseudo3DUiToolkit {
 			return true;
 		}
 
+		int tickEmitCount() {
+			return tickEmitCount;
+		}
+
 		private void emitSteps(int steps, boolean fineShift) {
+			float prevNorm = normalizedValue;
 			stepListener.onSteps(steps, fineShift);
-			tickBounce = 1.0f;
-			tickSoundToggle = (tickSoundToggle + 1) & 3;
-			float pitch = 0.94f + tickSoundToggle * 0.04f;
-			Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.RADIO_KNOB_TICK, 0.72f, pitch);
+			if (Math.abs(normalizedValue - prevNorm) > 1e-6f) {
+				tickBounce = 1.0f;
+				tickSoundToggle = (tickSoundToggle + 1) & 3;
+				tickEmitCount++;
+				float pitch = 0.94f + tickSoundToggle * 0.04f;
+				Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.RADIO_KNOB_TICK, 0.72f, pitch);
+			}
 		}
 
 		public void render(
@@ -1418,6 +1427,18 @@ public final class Pseudo3DUiToolkit {
 		}
 	}
 
+	public record GuardedToggleLayout(
+		int beaconCy,
+		int txLabelY,
+		int swTop,
+		int swBot,
+		int hingeY,
+		int openCoverTopY,
+		int openCoverBotY,
+		int pwrLabelY
+	) {
+	}
+
 	public static final class Pseudo3DGuardedToggle {
 		private final int x;
 		private final int y;
@@ -1426,6 +1447,24 @@ public final class Pseudo3DUiToolkit {
 		private final GuardedToggleState state;
 		private final java.util.function.Consumer<Boolean> onToggleCommitted;
 		private float beaconGlow;
+
+		public static GuardedToggleLayout computeLayout(int y, int h) {
+			int beaconCy = y + 10;
+			int txLabelY = beaconCy + 7;
+			int swTop = y + 35;
+			int swBot = y + h - 13;
+			int hingeY = swTop - 2;
+			return new GuardedToggleLayout(
+				beaconCy,
+				txLabelY,
+				swTop,
+				swBot,
+				hingeY,
+				hingeY - 5,
+				hingeY + 1,
+				y + h - 10
+			);
+		}
 
 		public Pseudo3DGuardedToggle(
 			int x,
@@ -1492,9 +1531,11 @@ public final class Pseudo3DUiToolkit {
 			gfx.outline(x, y, w, h, applyAlpha(theme.bevelShadowArgb(), alpha));
 			gfx.horizontalLine(x, x + w - 1, y, applyAlpha(theme.bevelLightArgb(), alpha * 0.65f));
 
+			GuardedToggleLayout layout = computeLayout(y, h);
+
 			// Top pulsing red TX beacon LED
 			int beaconCx = x + w / 2;
-			int beaconCy = y + 11;
+			int beaconCy = layout.beaconCy();
 			float pulse = state.isEngaged() ? computePulse01(timeSec) : 1.0f;
 			float glow = beaconGlow * pulse;
 			if (glow > 0.04f) {
@@ -1508,13 +1549,13 @@ public final class Pseudo3DUiToolkit {
 
 			if (font != null) {
 				int txW = font.width("TX");
-				gfx.text(font, "TX", beaconCx - txW / 2, beaconCy + 7, applyAlpha(glow > 0.3f ? 0xFFFF6E5E : theme.labelStampArgb(), alpha), false);
+				gfx.text(font, "TX", beaconCx - txW / 2, layout.txLabelY(), applyAlpha(glow > 0.3f ? 0xFFFF6E5E : theme.labelStampArgb(), alpha), false);
 			}
 
 			// Recessed switch socket
 			int swCx = x + w / 2;
-			int swTop = y + 29;
-			int swBot = y + h - 13;
+			int swTop = layout.swTop();
+			int swBot = layout.swBot();
 			int swCy = (swTop + swBot) / 2;
 			int swW = w - 14;
 			int swX0 = swCx - swW / 2;
@@ -1538,7 +1579,7 @@ public final class Pseudo3DUiToolkit {
 			gfx.fill(swCx - 2, tipY - 2, swCx + 1, tipY + 1, applyAlpha(0xFFE8F0F6, alpha));
 
 			// Red translucent flip-guard safety cover hinged at swTop - 2
-			int hingeY = swTop - 2;
+			int hingeY = layout.hingeY();
 			float closed01 = 1.0f - state.coverOpen01();
 			if (closed01 > 0.04f) {
 				int coverH = Math.max(4, Math.round((swBot - hingeY + 2) * closed01));
@@ -1557,8 +1598,10 @@ public final class Pseudo3DUiToolkit {
 				// Flipped-open red cover silhouette parked above hinge
 				int cx0 = swX0 - 2;
 				int cx1 = swX0 + swW + 2;
-				gfx.fill(cx0, hingeY - 5, cx1, hingeY + 1, applyAlpha(0xD8B4221E, alpha));
-				gfx.outline(cx0, hingeY - 5, cx1 - cx0, 6, applyAlpha(0xFFF25546, alpha));
+				int openTop = layout.openCoverTopY();
+				int openBot = layout.openCoverBotY();
+				gfx.fill(cx0, openTop, cx1, openBot, applyAlpha(0xD8B4221E, alpha));
+				gfx.outline(cx0, openTop, cx1 - cx0, openBot - openTop, applyAlpha(0xFFF25546, alpha));
 			}
 
 			// Steel hinge bracket at top of switch socket
@@ -1567,7 +1610,7 @@ public final class Pseudo3DUiToolkit {
 			// Bottom PWR stamp
 			if (font != null) {
 				int pW = font.width("PWR");
-				gfx.text(font, "PWR", swCx - pW / 2, y + h - 10, applyAlpha(theme.labelStampArgb(), alpha), false);
+				gfx.text(font, "PWR", swCx - pW / 2, layout.pwrLabelY(), applyAlpha(theme.labelStampArgb(), alpha), false);
 			}
 		}
 	}

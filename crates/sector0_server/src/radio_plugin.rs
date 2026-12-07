@@ -334,27 +334,30 @@ fn ensure_player_entry(
     alive: bool,
     not_dead: bool,
     handheld_present: bool,
-    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    mut packets: Option<&mut MessageWriter<OutboundPlayerPacket>>,
 ) {
     let net_id = player_network_id(session) as u32;
     if let Some(existing) = state.players.get_mut(&entity) {
         existing.net_id = net_id;
         existing.session = session;
         existing.handheld_present = handheld_present;
-        if existing.udp_session_token.is_none() && alive {
+        if let Some(pkts) = packets.as_deref_mut()
+            && existing.udp_session_token.is_none()
+            && alive
+        {
             let tok = state.alloc_session_token();
             if let Some(p) = state.players.get_mut(&entity) {
                 p.udp_session_token = Some(tok);
             }
             if let Some(port) = state.udp_port() {
-                send_udp_session_msg(packets, session, port, tok);
+                send_udp_session_msg(pkts, session, port, tok);
             }
         }
         return;
     }
 
     let stream_id = state.alloc_opaque_stream_id(net_id, entity.index_u32());
-    let token = not_dead.then(|| state.alloc_session_token());
+    let token = (packets.is_some() && not_dead).then(|| state.alloc_session_token());
     state.players.insert(
         entity,
         PlayerRadioState {
@@ -375,8 +378,8 @@ fn ensure_player_entry(
             last_state_sync: None,
         },
     );
-    if let (Some(tok), Some(port)) = (token, state.udp_port()) {
-        send_udp_session_msg(packets, session, port, tok);
+    if let (Some(pkts), Some(tok), Some(port)) = (packets, token, state.udp_port()) {
+        send_udp_session_msg(pkts, session, port, tok);
     }
 }
 
@@ -430,7 +433,7 @@ fn process_radio_client_packets(
                     alive,
                     not_dead,
                     handheld_present,
-                    &mut packets,
+                    None,
                 );
                 let tok = state.alloc_session_token();
                 if let Some(p) = state.players.get_mut(&entity) {
@@ -451,7 +454,7 @@ fn process_radio_client_packets(
                     alive,
                     not_dead,
                     handheld_present,
-                    &mut packets,
+                    Some(&mut packets),
                 );
                 handle_device_control(
                     entity,
@@ -473,7 +476,7 @@ fn process_radio_client_packets(
                     alive,
                     not_dead,
                     handheld_present,
-                    &mut packets,
+                    Some(&mut packets),
                 );
                 if let Some(pr) = state.players.get_mut(&entity) {
                     pr.ptt_active = msg.transmitting && alive && handheld_present && pr.power_on;
@@ -772,7 +775,7 @@ fn step_radio_simulation(
             lp.alive,
             lp.not_dead,
             lp.handheld_present,
-            &mut sim.packets,
+            Some(&mut sim.packets),
         );
         if let Some(pr) = state.players.get_mut(&lp.entity) {
             pr.handheld_present = lp.handheld_present;

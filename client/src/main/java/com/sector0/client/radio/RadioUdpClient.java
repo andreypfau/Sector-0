@@ -484,8 +484,18 @@ public final class RadioUdpClient implements AutoCloseable {
 		return freqKhz >= Sector0Limits.RADIO_FREQ_MIN_KHZ && freqKhz <= Sector0Limits.RADIO_FREQ_MAX_KHZ;
 	}
 
+	@FunctionalInterface
+	interface SocketFactory {
+		DatagramSocket create() throws IOException;
+	}
+
 	public void configureSession(InetAddress address, int udpPort, long sessionToken) {
+		configureSession(address, udpPort, sessionToken, DatagramSocket::new);
+	}
+
+	void configureSession(InetAddress address, int udpPort, long sessionToken, SocketFactory socketFactory) {
 		Objects.requireNonNull(address, "address");
+		Objects.requireNonNull(socketFactory, "socketFactory");
 		if (udpPort <= 0 || udpPort > 65535) {
 			LOGGER.warn("Ignoring invalid radio UDP port {}", udpPort);
 			return;
@@ -502,8 +512,10 @@ public final class RadioUdpClient implements AutoCloseable {
 				return;
 			}
 			oldToJoin = detachSessionLocked();
+			DatagramSocket sock = null;
+			boolean committed = false;
 			try {
-				DatagramSocket sock = new DatagramSocket();
+				sock = socketFactory.create();
 				sock.setSoTimeout(250);
 				UdpSession next = new UdpSession(sock, address, udpPort, sessionToken);
 				txAdpcmState.reset();
@@ -513,10 +525,15 @@ public final class RadioUdpClient implements AutoCloseable {
 				t.setDaemon(true);
 				next.rxThread = t;
 				this.activeSession = next;
+				committed = true;
 				t.start();
-			} catch (IOException ex) {
+			} catch (IOException | RuntimeException ex) {
 				LOGGER.warn("Failed to open radio UDP socket to {}:{}", address.getHostAddress(), udpPort, ex);
 				this.activeSession = null;
+			} finally {
+				if (!committed && sock != null && !sock.isClosed()) {
+					sock.close();
+				}
 			}
 		}
 		joinDetachedSession(oldToJoin);

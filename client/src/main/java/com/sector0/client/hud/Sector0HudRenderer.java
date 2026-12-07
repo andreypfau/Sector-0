@@ -504,10 +504,11 @@ public final class Sector0HudRenderer {
 		boolean xrayVisible = activeXRay != null && !XRayProjection.isExpired(activeXRay.ageSeconds());
 
 		boolean holdEwJammer = !activeVehicleSeated && Sector0Keybinds.isHoldingEwJammerOnFoot();
+		boolean holdTacticalRadio = !activeVehicleSeated && !holdEwJammer && Sector0Keybinds.isHoldingTacticalRadioOnFoot();
 		boolean aimingWorldJammer = !activeVehicleSeated && Sector0Keybinds.targetWorldJammerId() > 0;
 		String enterPromptText = (activeVehicleSeated || holdEwJammer || aimingWorldJammer)
 			? null
-			: controller.enterablePrompt().orElse(null);
+			: controller.enterablePrompt(holdTacticalRadio).orElse(null);
 
 		String opticsHeaderStr = "";
 		VehicleAssets va = null;
@@ -645,20 +646,47 @@ public final class Sector0HudRenderer {
 			boolean jammed = snap != null && snap.jammer01() >= 0.35f;
 			int ledArgb = EquipmentWorldRenderer.tacticalRadioLedArgb(true, tx, rx, jammed, nowMs);
 
-			int badgeW = 28 + font.width(freqStr);
-			int badgeH = 18;
-			int bx = screenW - badgeW - 6;
-			int by = screenH - badgeH - 4;
-			HudRect wb = layout.weaponBar();
-			if (wb != null && wb.x() + wb.w() > bx - 4) {
-				by = Math.max(40, wb.y() - badgeH - 4);
-			}
+			HudRect badgeRect = computeHandheldRadioBadgeRect(layout, screenW, screenH, font.width(freqStr));
+			int bx = badgeRect.x();
+			int by = badgeRect.y();
+			int badgeW = badgeRect.w();
+			int badgeH = badgeRect.h();
 			gfx.fill(bx, by, bx + badgeW, by + badgeH, PILL_BG);
 			gfx.horizontalLine(bx, bx + badgeW - 1, by + badgeH - 1, ledArgb);
 			drawRadioWaveIcon(gfx, bx + 2, by + 1, 16, ledArgb, tx || rx, jammed);
 			gfx.text(font, freqStr, bx + 19, by + 5, TEXT_BRIGHT);
 			gfx.fill(bx + badgeW - 7, by + 7, bx + badgeW - 3, by + 11, ledArgb);
 		}
+	}
+
+	static HudRect computeHandheldRadioBadgeRect(HudLayout layout, int screenW, int screenH, int freqTextW) {
+		int badgeW = 28 + Math.max(0, freqTextW);
+		int badgeH = 18;
+		int bx = screenW - badgeW - 6;
+		int by = screenH - badgeH - 4;
+		HudRect wb = layout != null ? layout.weaponBar() : null;
+		if (wb != null && wb.x() + wb.w() > bx - 4) {
+			by = Math.max(40, wb.y() - badgeH - 4);
+		}
+		HudRect q = layout != null ? layout.quadrant() : null;
+		if (q != null && q.x() + q.w() > bx - 4 && q.x() < bx + badgeW + 4) {
+			by = Math.max(40, Math.min(by, q.y() - badgeH - 4));
+		}
+		HudRect xray = layout != null ? layout.xray() : null;
+		if (xray != null
+			&& xray.x() < bx + badgeW + 4
+			&& xray.x() + xray.w() > bx - 4
+			&& by < xray.y() + xray.h() + 4
+			&& by + badgeH > xray.y() - 4) {
+			int belowXray = xray.y() + xray.h() + 4;
+			int ceiling = q != null ? q.y() - badgeH - 4 : (wb != null ? wb.y() - badgeH - 4 : screenH - badgeH - 4);
+			if (belowXray <= ceiling) {
+				by = belowXray;
+			} else {
+				bx = Math.max(6, xray.x() - badgeW - 4);
+			}
+		}
+		return new HudRect("radio_badge", bx, by, badgeW, badgeH);
 	}
 
 	private static void drawRadioWaveIcon(

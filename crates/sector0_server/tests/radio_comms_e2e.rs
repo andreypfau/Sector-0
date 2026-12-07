@@ -1781,3 +1781,81 @@ fn reload_blocking_succeeds_inside_entered_tokio_runtime() {
         assert!(!st88.using_beacon);
     });
 }
+
+#[test]
+fn udp_auth_request_before_first_simulation_tick_emits_exactly_one_session() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let session = server
+        .app
+        .world_mut()
+        .resource_mut::<PlayerSessionCounter>()
+        .next();
+    let anchor = server
+        .app
+        .world_mut()
+        .spawn((
+            GameProfile {
+                id: ALICE_UUID,
+                username: "Alice".into(),
+                properties: Vec::new(),
+            },
+            SessionBundle::placed(
+                session,
+                SessionPlacement::new(Place::Joining(server.dim), 0),
+            ),
+        ))
+        .id();
+    server.app.world_mut().spawn(HostAnchorRef(anchor));
+    let snapshot = PersistedSnapshot::joining_player(
+        ALICE_UUID,
+        "Alice".into(),
+        DVec3::new(0.0, ground_y, 8.0),
+        Vec2::new(0.0, 0.0),
+        None,
+    );
+    let sent = server
+        .app
+        .world_mut()
+        .resource_mut::<DimInputs>()
+        .send_control(
+            server.dim,
+            ToDim::Spawn(InboundPlayerSpawn {
+                session,
+                snapshot,
+                dimensions: Vec::new().into(),
+            }),
+        );
+    assert!(sent);
+
+    // Queue RadioUdpAuthRequest BEFORE running any ticks so process_radio_client_packets handles it
+    // while the player is not yet in RadioServerState.
+    server.send_sector0(
+        session,
+        &ClientMessage::RadioUdpAuthRequest(RadioUdpAuthRequestMsg { client_nonce: 99 }),
+    );
+    let pkts = server.ticks_all(2);
+    let udp_sessions: Vec<RadioUdpSessionMsg> = decode_sector0_for(&pkts, session)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::RadioUdpSession(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        udp_sessions.len(),
+        1,
+        "initial RadioUdpAuthRequest before first sim tick must emit exactly 1 RadioUdpSession, got {:?}",
+        udp_sessions
+    );
+    let alice_ent = server.player_entity(session);
+    assert_eq!(
+        server
+            .dim_world()
+            .resource::<RadioServerState>()
+            .player_state(alice_ent)
+            .and_then(|p| p.udp_session_token),
+        Some(udp_sessions[0].session_token),
+        "stored UDP session token must match the single emitted RadioUdpSession"
+    );
+}

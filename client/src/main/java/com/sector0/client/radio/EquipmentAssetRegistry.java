@@ -100,11 +100,11 @@ public final class EquipmentAssetRegistry {
 	}
 
 	private static EquipmentAssets loadFromClasspath(String equipmentId) {
-		String geoPath = "/assets/" + Sector0ClientMod.MOD_ID + "/equipment/" + equipmentId + "/" + equipmentId + ".geo.json";
+		String geoPath = "/assets/" + Sector0ClientMod.MOD_ID + "/equipment_models/" + equipmentId + "/" + equipmentId + ".geo.json";
 		GeoModel geo = GeoModelLoader.parse(readUtf8(geoPath));
 		Identifier textureId = Identifier.fromNamespaceAndPath(
 			Sector0ClientMod.MOD_ID,
-			"equipment/" + equipmentId + "/" + equipmentId + ".png"
+			"equipment_models/" + equipmentId + "/" + equipmentId + ".png"
 		);
 		return new EquipmentAssets(equipmentId, geo, textureId, EQUIPMENT_UNITS_PER_METER);
 	}

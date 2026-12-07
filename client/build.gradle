@@ -41,7 +41,7 @@ processResources {
 	}
 
 	from(file("../assets/equipment")) {
-		into "assets/sector0/equipment"
+		into "assets/sector0/equipment_models"
 		exclude "**/*.bbmodel"
 	}
 }

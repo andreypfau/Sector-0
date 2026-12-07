@@ -64,6 +64,7 @@ public final class RadioClientState {
 	private final Map<Integer, VehicleRadioVisual> nearbyVehicleRadios = new LinkedHashMap<>();
 	private final Map<Integer, PeerRadioVisual> peerVisuals = new LinkedHashMap<>();
 	private final Map<Integer, EwJammerEntry> jammers = new LinkedHashMap<>();
+	private boolean ewJammerSyncReceived;
 	private final RadioSpectrumSnapshot[] spectrumByDevice = new RadioSpectrumSnapshot[3];
 	private final long[] spectrumUpdatedMs = new long[3];
 	private final RadioScanResult[] scanResultByTarget = new RadioScanResult[2];
@@ -157,6 +158,7 @@ public final class RadioClientState {
 			}
 			case EwJammerRadioSync s -> {
 				synchronized (lock) {
+					ewJammerSyncReceived = true;
 					jammers.clear();
 					for (EwJammerEntry j : s.jammers()) {
 						jammers.put(j.jammerId(), j);
@@ -185,8 +187,14 @@ public final class RadioClientState {
 		synchronized (lock) {
 			VehicleRadioVisual cur = nearbyVehicleRadios.get(vehicleId);
 			boolean scanning = cur != null && cur.scanning() && powerOn;
+			updateLocalVehicleControl(vehicleId, powerOn, freqKhz, vol01, scanning);
+		}
+	}
+
+	public void updateLocalVehicleControl(int vehicleId, boolean powerOn, int freqKhz, float vol01, boolean scanning) {
+		synchronized (lock) {
 			nearbyVehicleRadios.put(vehicleId, new VehicleRadioVisual(
-				vehicleId, powerOn, clampFreqKhz(freqKhz), clampUnit(vol01, 0.75f), scanning
+				vehicleId, powerOn, clampFreqKhz(freqKhz), clampUnit(vol01, 0.75f), scanning && powerOn
 			));
 		}
 	}
@@ -367,6 +375,12 @@ public final class RadioClientState {
 		}
 	}
 
+	public boolean hasReceivedEwSync() {
+		synchronized (lock) {
+			return ewJammerSyncReceived;
+		}
+	}
+
 	public Optional<EwJammerEntry> carriedJammer(int localEntityId) {
 		synchronized (lock) {
 			for (EwJammerEntry j : jammers.values()) {
@@ -419,6 +433,7 @@ public final class RadioClientState {
 			nearbyVehicleRadios.clear();
 			peerVisuals.clear();
 			jammers.clear();
+			ewJammerSyncReceived = false;
 			for (int i = 0; i < spectrumByDevice.length; i++) {
 				spectrumByDevice[i] = null;
 				spectrumUpdatedMs[i] = 0L;

@@ -1915,3 +1915,76 @@ fn same_tick_packet_burst_prevents_duplication_and_full_inventory_pickup_loss() 
     assert!(reg.get_jammer(fresh_ids[0]).is_none());
     assert!(reg.get_jammer(fresh_ids[1]).is_none());
 }
+
+#[test]
+fn player_without_slots_component_cannot_spawn_or_activate_jammer() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, session) = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 16.0),
+        0.0,
+        0.0,
+    );
+    let player = server.player_entity(session);
+    let vid = server.spawn_vehicle(
+        "bm21_grad",
+        GlamDVec3::new(0.0, ground_y, 12.0),
+        0.0,
+        TEAM_FRIENDLY,
+    );
+
+    // Strip Slots component from player entity -> all carried/place/mount EW actions must fail CLOSED.
+    server.dim_world().entity_mut(player).remove::<Slots>();
+    server.ticks_all(1);
+
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerConfig(EwJammerConfigMsg {
+            jammer_id: 0,
+            active: true,
+            jam_mode: 2,
+            center_freq_khz: 88_000,
+            bandwidth_khz: 24_000,
+        }),
+    );
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 3, // ToggleCarried
+            target_jammer_id: 0,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 16.0],
+            look_dir: [0.0, 0.0, -1.0],
+        }),
+    );
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 1, // PlaceGround
+            target_jammer_id: 0,
+            vehicle_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 16.0],
+            look_dir: [0.0, -0.8, -0.6],
+        }),
+    );
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 0, // AttachVehicle
+            target_jammer_id: 0,
+            vehicle_id: vid,
+            eye_pos: [0.0, ground_y + 1.62, 15.0],
+            look_dir: [0.0, -0.2, -1.0],
+        }),
+    );
+    server.ticks_all(2);
+
+    let reg = server.dim_world().resource::<EwJammerRegistry>();
+    assert!(
+        reg.jammers().is_empty(),
+        "player without Slots must not spawn or activate any jammer, found {:?}",
+        reg.jammers().len()
+    );
+}

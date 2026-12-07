@@ -10,6 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.audio.Sector0AudioEngine;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
 import com.sector0.client.protocol.Sector0Messages.RadioStateSync;
 import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.radio.ImaAdpcmCodec.EncodedFrame;
@@ -19,14 +21,24 @@ import com.sector0.client.radio.RadioUdpClient.JitterBuffer;
 import com.sector0.client.radio.RadioUdpClient.StreamKey;
 import com.sector0.client.radio.RadioUdpClient.UdpPacket;
 import com.sector0.client.state.ClientWorldState;
+import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.sound.sampled.AudioFormat;
+import javax.sound.sampled.Control;
+import javax.sound.sampled.Line;
+import javax.sound.sampled.LineListener;
 import javax.sound.sampled.LineUnavailableException;
+import javax.sound.sampled.TargetDataLine;
 import net.minecraft.sounds.SoundEvent;
 import org.junit.jupiter.api.Test;
 
@@ -566,6 +578,162 @@ class RadioAudioAndDspTest {
 			long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
 			assertTrue(elapsedMs < 5_000L, "rapid reconnect/disconnect cycles took too long: " + elapsedMs + " ms");
 		}
+	}
+
+	@Test
+	void microphoneCaptureSinglePassAndEwSyncInitAndMixerFreeBufferAndSocketCleanupWork() throws Exception {
+		// 1) MicrophoneCapture captures PCM frames cleanly without cross-thread reset race or redundant ADPCM encode.
+		short[] tone = sineFrame(1_000.0, 9_000.0, 0);
+		byte[] pcmBytes = new byte[tone.length * 2];
+		for (int i = 0; i < tone.length; i++) {
+			pcmBytes[2 * i] = (byte) (tone[i] & 0xFF);
+			pcmBytes[2 * i + 1] = (byte) ((tone[i] >>> 8) & 0xFF);
+		}
+		FakeTargetDataLine fakeLine = new FakeTargetDataLine(pcmBytes);
+		try (MicrophoneCapture mic = new MicrophoneCapture(fmt -> fakeLine)) {
+			assertTrue(mic.isAvailable());
+			mic.setTransmitting(true);
+			MicrophoneCapture.CapturedVoiceFrame first = null;
+			long deadline = System.currentTimeMillis() + 2_000L;
+			while (System.currentTimeMillis() < deadline && first == null) {
+				first = mic.pollEncodedFrame().orElse(null);
+				if (first == null) {
+					Thread.sleep(10L);
+				}
+			}
+			assertNotNull(first, "expected captured PCM voice frame");
+			assertEquals(ImaAdpcmCodec.FRAME_SAMPLES, first.pcm640().length);
+			assertTrue(first.pttStartEdge());
+			assertFalse(first.pttEndEdge());
+			assertTrue(rms(first.pcm640()) > 100.0);
+
+			// Rapidly toggle TX off/on/off: pendingPreProcessorReset consumes safely on capture thread and emits end tail.
+			mic.setTransmitting(false);
+			MicrophoneCapture.CapturedVoiceFrame tail = null;
+			while (System.currentTimeMillis() < deadline) {
+				MicrophoneCapture.CapturedVoiceFrame f = mic.pollEncodedFrame().orElse(null);
+				if (f != null && f.pttEndEdge()) {
+					tail = f;
+					break;
+				}
+				if (f == null) {
+					Thread.sleep(5L);
+				}
+			}
+			assertNotNull(tail, "stopping TX must enqueue pttEndEdge tail frame");
+		}
+
+		// 2) Sector0AudioEngine must NOT flip jammerSyncInitialized before first 0x25 EwJammerRadioSync arrives.
+		RadioClientState radioState = new RadioClientState();
+		assertFalse(radioState.hasReceivedEwSync());
+		radioState.onServerMessage(new RadioStateSync(
+			true, true, 88_000, 0.75f, true, false, false, List.of(), List.of()
+		));
+		assertFalse(radioState.hasReceivedEwSync());
+
+		Sector0AudioEngine engine = new Sector0AudioEngine(new ClientWorldState());
+		assertFalse(engine.isJammerSyncInitialized());
+		assertFalse(engine.shouldPlayMountedJammerClamp(10, radioState.hasReceivedEwSync()));
+		engine.finishEwJammerSyncTick(radioState.hasReceivedEwSync(), Set.of());
+		assertFalse(engine.isJammerSyncInitialized(), "must stay uninitialized until 0x25 EwJammerRadioSync arrives");
+
+		// First 0x25 arrives with already-mounted jammer 10 -> suppress initial clamp burst, then mark initialized.
+		radioState.onServerMessage(new EwJammerRadioSync(List.of(
+			new EwJammerEntry(10, 1, 0, RadioClientState.PLACEMENT_VEHICLE_MOUNTED, true, 1, 88_000, 500,
+				new double[] {0, 64, 0}, 0f, 5, "cab", new float[3], new float[] {0, 1, 0}, 100f, 1f, 1f, false)
+		)));
+		assertTrue(radioState.hasReceivedEwSync());
+		assertFalse(engine.shouldPlayMountedJammerClamp(10, radioState.hasReceivedEwSync()),
+			"initial 0x25 sync must not burst EW_MAG_CLAMP for pre-existing mounted jammers");
+		engine.finishEwJammerSyncTick(radioState.hasReceivedEwSync(), Set.of(10));
+		assertTrue(engine.isJammerSyncInitialized());
+
+		// Subsequent newly mounted jammer 11 triggers clamp SFX; existing 10 does not.
+		assertFalse(engine.shouldPlayMountedJammerClamp(10, radioState.hasReceivedEwSync()));
+		assertTrue(engine.shouldPlayMountedJammerClamp(11, radioState.hasReceivedEwSync()));
+		radioState.clear();
+		engine.clear();
+		assertFalse(radioState.hasReceivedEwSync());
+		assertFalse(engine.isJammerSyncInitialized());
+
+		// 3) RadioOpenAlMixer must not poll/drop decoded frames when OpenAL has 0 free buffers.
+		assertEquals(0, RadioOpenAlMixer.computeMaxFramesPerTick(true, 0));
+		assertEquals(2, RadioOpenAlMixer.computeMaxFramesPerTick(true, 2));
+		assertEquals(3, RadioOpenAlMixer.computeMaxFramesPerTick(true, 6));
+		assertEquals(2, RadioOpenAlMixer.computeMaxFramesPerTick(false, 0));
+
+		// 4) RadioUdpClient.configureSession closes DatagramSocket if configuration throws after socket creation.
+		DatagramSocket[] created = new DatagramSocket[1];
+		try (RadioUdpClient failingUdp = new RadioUdpClient()) {
+			failingUdp.configureSession(InetAddress.getLoopbackAddress(), 25565, 1234L, () -> {
+				DatagramSocket sock = new DatagramSocket(0, InetAddress.getLoopbackAddress()) {
+					@Override
+					public synchronized void setSoTimeout(int timeout) throws SocketException {
+						throw new SocketException("simulated setSoTimeout failure");
+					}
+				};
+				created[0] = sock;
+				return sock;
+			});
+			assertNotNull(created[0]);
+			assertTrue(created[0].isClosed(), "created DatagramSocket must be closed if configureSession fails");
+			assertFalse(failingUdp.isConnected());
+		}
+	}
+
+	private static final class FakeTargetDataLine implements TargetDataLine {
+		private final byte[] frame;
+		private final AtomicBoolean active = new AtomicBoolean();
+		private final AtomicInteger reads = new AtomicInteger();
+
+		FakeTargetDataLine(byte[] frame) {
+			this.frame = frame;
+		}
+
+		@Override
+		public void open(AudioFormat format, int bufferSize) {}
+
+		@Override
+		public void open(AudioFormat format) {}
+
+		@Override
+		public int read(byte[] b, int off, int len) {
+			if (!active.get()) {
+				return 0;
+			}
+			if (reads.getAndIncrement() > 0) {
+				try {
+					Thread.sleep(5L);
+				} catch (InterruptedException ignored) {
+				}
+			}
+			int n = Math.min(len, frame.length);
+			System.arraycopy(frame, 0, b, off, n);
+			return n;
+		}
+
+		@Override public void drain() {}
+		@Override public void flush() {}
+		@Override public void start() { active.set(true); }
+		@Override public void stop() { active.set(false); }
+		@Override public boolean isRunning() { return active.get(); }
+		@Override public boolean isActive() { return active.get(); }
+		@Override public AudioFormat getFormat() { return MicrophoneCapture.CAPTURE_FORMAT; }
+		@Override public int getBufferSize() { return frame.length * 4; }
+		@Override public int available() { return active.get() ? frame.length : 0; }
+		@Override public int getFramePosition() { return 0; }
+		@Override public long getLongFramePosition() { return 0L; }
+		@Override public long getMicrosecondPosition() { return 0L; }
+		@Override public float getLevel() { return 0.0f; }
+		@Override public Line.Info getLineInfo() { return new Line.Info(TargetDataLine.class); }
+		@Override public void open() {}
+		@Override public void close() { active.set(false); }
+		@Override public boolean isOpen() { return true; }
+		@Override public Control[] getControls() { return new Control[0]; }
+		@Override public boolean isControlSupported(Control.Type control) { return false; }
+		@Override public Control getControl(Control.Type control) { throw new IllegalArgumentException(); }
+		@Override public void addLineListener(LineListener listener) {}
+		@Override public void removeLineListener(LineListener listener) {}
 	}
 
 	private static void drainSocket(DatagramSocket sock) throws Exception {

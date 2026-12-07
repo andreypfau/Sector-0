@@ -96,6 +96,7 @@ public final class Sector0Keybinds {
 	private static int cachedAimingCabRadioVehicleId = -1;
 	private static ScreenAnchor cachedCabRadioAnchor;
 	private static boolean cachedHoldingEwJammer;
+	private static boolean cachedHoldingTacticalRadio;
 	private static boolean cachedAimingVehicleForEwMount;
 	private static int cachedTargetWorldJammerId = -1;
 
@@ -108,6 +109,10 @@ public final class Sector0Keybinds {
 
 	public static boolean isHoldingEwJammerOnFoot() {
 		return cachedHoldingEwJammer;
+	}
+
+	public static boolean isHoldingTacticalRadioOnFoot() {
+		return cachedHoldingTacticalRadio;
 	}
 
 	public static boolean isAimingVehicleForEwMount() {
@@ -368,6 +373,7 @@ public final class Sector0Keybinds {
 
 		boolean holdingEwJammerOnFoot = !seatedBefore && EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(heldItemId);
 		cachedHoldingEwJammer = holdingEwJammerOnFoot;
+		cachedHoldingTacticalRadio = !seatedBefore && EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(heldItemId);
 
 		int resolvedLookTargetId = -1;
 		long frameNs = Sector0WorldRenderer.frameTimeNs();
@@ -1160,6 +1166,7 @@ public final class Sector0Keybinds {
 		cachedAimingCabRadioVehicleId = -1;
 		cachedCabRadioAnchor = null;
 		cachedHoldingEwJammer = false;
+		cachedHoldingTacticalRadio = false;
 		cachedAimingVehicleForEwMount = false;
 		cachedTargetWorldJammerId = -1;
 	}

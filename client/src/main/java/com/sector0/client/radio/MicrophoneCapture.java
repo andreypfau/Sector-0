@@ -1,9 +1,9 @@
 package com.sector0.client.radio;
 
-import com.sector0.client.radio.ImaAdpcmCodec.EncodedFrame;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.DataLine;
@@ -30,9 +30,6 @@ public final class MicrophoneCapture implements AutoCloseable {
 
 	public record CapturedVoiceFrame(
 		short[] pcm640,
-		byte[] adpcm320,
-		short startPredictor,
-		int startStepIndex,
 		boolean pttStartEdge,
 		boolean pttEndEdge
 	) {
@@ -103,7 +100,7 @@ public final class MicrophoneCapture implements AutoCloseable {
 	private final Object stateLock = new Object();
 	private final ConcurrentLinkedQueue<CapturedVoiceFrame> outboundQueue = new ConcurrentLinkedQueue<>();
 	private final MicPreProcessor preProcessor = new MicPreProcessor();
-	private final ImaAdpcmCodec.State adpcmState = new ImaAdpcmCodec.State();
+	private final AtomicBoolean pendingPreProcessorReset = new AtomicBoolean();
 
 	private final TargetDataLine line;
 	private final boolean available;
@@ -161,8 +158,7 @@ public final class MicrophoneCapture implements AutoCloseable {
 			transmitting = tx;
 			if (tx) {
 				pendingStartEdge = true;
-				preProcessor.reset();
-				adpcmState.reset();
+				pendingPreProcessorReset.set(true);
 				try {
 					line.flush();
 					line.start();
@@ -218,12 +214,9 @@ public final class MicrophoneCapture implements AutoCloseable {
 
 	private void enqueuePttEndTail() {
 		short[] silence = new short[ImaAdpcmCodec.FRAME_SAMPLES];
-		EncodedFrame encoded = ImaAdpcmCodec.encodeFrame640(silence, adpcmState);
 		boolean startEdge = pendingStartEdge;
 		pendingStartEdge = false;
-		offerBounded(new CapturedVoiceFrame(
-			silence, encoded.payload320(), encoded.startPredictor(), encoded.startStepIndex(), startEdge, true
-		));
+		offerBounded(new CapturedVoiceFrame(silence, startEdge, true));
 	}
 
 	private void runCaptureLoop() {
@@ -254,6 +247,9 @@ public final class MicrophoneCapture implements AutoCloseable {
 				int hi = buf[2 * i + 1];
 				pcm[i] = (short) ((hi << 8) | lo);
 			}
+			if (pendingPreProcessorReset.getAndSet(false)) {
+				preProcessor.reset();
+			}
 			preProcessor.processInPlace(pcm);
 			synchronized (stateLock) {
 				if (!transmitting || closed) {
@@ -261,10 +257,7 @@ public final class MicrophoneCapture implements AutoCloseable {
 				}
 				boolean startEdge = pendingStartEdge;
 				pendingStartEdge = false;
-				EncodedFrame encoded = ImaAdpcmCodec.encodeFrame640(pcm, adpcmState);
-				offerBounded(new CapturedVoiceFrame(
-					pcm, encoded.payload320(), encoded.startPredictor(), encoded.startStepIndex(), startEdge, false
-				));
+				offerBounded(new CapturedVoiceFrame(pcm, startEdge, false));
 			}
 		}
 	}

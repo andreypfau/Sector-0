@@ -15,6 +15,9 @@ import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.VehicleSpec.CabRadioDef;
 import com.sector0.client.model.VehicleSpec.CabRadioStyle;
+import com.sector0.client.model.VehicleSpec.SeatDef;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentAssetRegistry.EquipmentAssets;
 import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
@@ -1214,16 +1217,27 @@ class GeoAndTrackSolverTest {
 			}
 		}
 
-		// Verify client/build.gradle packages equipment geo & png into assets/sector0/equipment and excludes .bbmodel.
-		try (var ewClasspathGeo = getClass().getResourceAsStream("/assets/sector0/equipment/ew_jammer_dome/ew_jammer_dome.geo.json");
-			 var ewClasspathPng = getClass().getResourceAsStream("/assets/sector0/equipment/ew_jammer_dome/ew_jammer_dome.png");
-			 var trClasspathGeo = getClass().getResourceAsStream("/assets/sector0/equipment/tactical_radio/tactical_radio.geo.json")) {
-			assertNotNull(ewClasspathGeo, "ew_jammer_dome.geo.json must be packaged in assets/sector0/equipment");
-			assertNotNull(ewClasspathPng, "ew_jammer_dome.png must be packaged in assets/sector0/equipment");
-			assertNotNull(trClasspathGeo, "tactical_radio.geo.json must be packaged in assets/sector0/equipment");
+		// Verify client/build.gradle packages equipment geo & png into assets/sector0/equipment_models
+		// (avoiding Minecraft 26.4 EquipmentAssetManager collision on assets/sector0/equipment/) and excludes .bbmodel.
+		try (var ewClasspathGeo = getClass().getResourceAsStream("/assets/sector0/equipment_models/ew_jammer_dome/ew_jammer_dome.geo.json");
+			 var ewClasspathPng = getClass().getResourceAsStream("/assets/sector0/equipment_models/ew_jammer_dome/ew_jammer_dome.png");
+			 var trClasspathGeo = getClass().getResourceAsStream("/assets/sector0/equipment_models/tactical_radio/tactical_radio.geo.json")) {
+			assertNotNull(ewClasspathGeo, "ew_jammer_dome.geo.json must be packaged in assets/sector0/equipment_models");
+			assertNotNull(ewClasspathPng, "ew_jammer_dome.png must be packaged in assets/sector0/equipment_models");
+			assertNotNull(trClasspathGeo, "tactical_radio.geo.json must be packaged in assets/sector0/equipment_models");
 		}
-		assertNull(getClass().getResourceAsStream("/assets/sector0/equipment/ew_jammer_dome/ew_jammer_dome.bbmodel"),
+		assertNull(getClass().getResourceAsStream("/assets/sector0/equipment/ew_jammer_dome/ew_jammer_dome.geo.json"),
+			"must not package under vanilla assets/sector0/equipment/ namespace");
+		assertNull(getClass().getResourceAsStream("/assets/sector0/equipment/tactical_radio/tactical_radio.geo.json"),
+			"must not package under vanilla assets/sector0/equipment/ namespace");
+		assertNull(getClass().getResourceAsStream("/assets/sector0/equipment_models/ew_jammer_dome/ew_jammer_dome.bbmodel"),
 			".bbmodel must be excluded from packaged equipment resources");
+
+		EquipmentAssetRegistry eqReg = new EquipmentAssetRegistry();
+		EquipmentAssets radioAssets = eqReg.get(EquipmentAssetRegistry.ID_TACTICAL_RADIO);
+		EquipmentAssets ewAssets = eqReg.get(EquipmentAssetRegistry.ID_EW_JAMMER_DOME);
+		assertEquals("equipment_models/tactical_radio/tactical_radio.png", radioAssets.textureId().getPath());
+		assertEquals("equipment_models/ew_jammer_dome/ew_jammer_dome.png", ewAssets.textureId().getPath());
 	}
 
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {

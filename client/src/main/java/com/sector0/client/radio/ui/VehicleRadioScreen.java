@@ -46,6 +46,7 @@ public final class VehicleRadioScreen extends Screen {
 	public static final int PANEL_H = 228;
 	public static final float OPEN_DURATION_S = 0.36f;
 	public static final float CLOSE_DURATION_S = 0.26f;
+	private static final long LOCAL_SYNC_HOLD_MS = 350L;
 
 	private static final int ANALYZER_X = 84;
 	private static final int ANALYZER_Y = 16;
@@ -69,6 +70,7 @@ public final class VehicleRadioScreen extends Screen {
 	private boolean muted;
 	private boolean scanning;
 	private float needleFreqKhz = RadioClientState.DEFAULT_FREQ_KHZ;
+	private long localControlHoldUntilMs;
 
 	private Pseudo3DButton pwrButton;
 	private Pseudo3DButton stepMinusButton;
@@ -122,11 +124,11 @@ public final class VehicleRadioScreen extends Screen {
 
 		stepMinusButton = new Pseudo3DButton(
 			84, 174, 34, 24, "", HardwareIcon.STEP_LEFT, false, theme.primaryAccentArgb(), false,
-			() -> adjustFrequencySteps(-1, isShiftHeld())
+			() -> adjustFrequencySteps(-1, isShiftHeld(), false)
 		);
 		stepPlusButton = new Pseudo3DButton(
 			124, 174, 34, 24, "", HardwareIcon.STEP_RIGHT, false, theme.primaryAccentArgb(), false,
-			() -> adjustFrequencySteps(1, isShiftHeld())
+			() -> adjustFrequencySteps(1, isShiftHeld(), false)
 		);
 		scanButton = new Pseudo3DButton(
 			166, 174, 64, 24, "SCAN", HardwareIcon.SCAN, true, theme.secondaryAccentArgb(), true,
@@ -144,7 +146,7 @@ public final class VehicleRadioScreen extends Screen {
 		volKnob.setNormalizedValue(muted ? 0.0f : volume01, true);
 
 		freqKnob = new Pseudo3DKnob("FREQ", 329, 142, 24, false, (steps, fine) -> {
-			adjustFrequencySteps(steps, fine);
+			adjustFrequencySteps(steps, fine, true);
 		});
 		freqKnob.setNormalizedValue(freqNorm(), true);
 	}
@@ -181,9 +183,10 @@ public final class VehicleRadioScreen extends Screen {
 			return;
 		}
 
-		// Sync remote server updates (e.g. SCAN progress) while preserving active knob drags.
+		// Sync remote server updates (e.g. SCAN progress) while preserving active knob drags & local grace window.
+		long nowMs = System.currentTimeMillis();
 		VehicleRadioVisual vis = Sector0ClientMod.radioClientState().vehicleRadio(vehicleId).orElse(null);
-		if (vis != null && !freqKnob.isDragging() && !volKnob.isDragging()) {
+		if (vis != null && shouldApplyRemoteVehicleSync(freqKnob.isDragging(), volKnob.isDragging(), nowMs, localControlHoldUntilMs)) {
 			powerOn = vis.powerOn();
 			scanning = vis.scanning() && powerOn;
 			int syncedFreq = RadioClientState.clampFreqKhz(vis.freqKhz());
@@ -517,12 +520,24 @@ public final class VehicleRadioScreen extends Screen {
 		commitControl(false);
 	}
 
+	static boolean shouldApplyRemoteVehicleSync(
+		boolean freqDragging,
+		boolean volDragging,
+		long nowMs,
+		long holdUntilMs
+	) {
+		return !freqDragging && !volDragging && nowMs >= holdUntilMs;
+	}
+
 	private void adjustVolumeSteps(int steps) {
 		if (!powerOn || steps == 0) {
 			return;
 		}
 		float base = muted ? 0.0f : volume01;
 		float next = Math.clamp(Math.round((base + steps * 0.05f) * 20.0f) / 20.0f, 0.0f, 1.0f);
+		if (Math.abs(next - base) <= 1e-4f) {
+			return;
+		}
 		volume01 = next;
 		muted = next <= 0.005f;
 		if (!muted) {
@@ -532,7 +547,7 @@ public final class VehicleRadioScreen extends Screen {
 		commitControl(false);
 	}
 
-	private void adjustFrequencySteps(int steps, boolean fineShift) {
+	private void adjustFrequencySteps(int steps, boolean fineShift, boolean knobInitiated) {
 		if (!powerOn || steps == 0) {
 			return;
 		}
@@ -543,14 +558,15 @@ public final class VehicleRadioScreen extends Screen {
 			freqKnob.setNormalizedValue(freqNorm(), false);
 			commitControl(false);
 		}
-		if (!volKnob.isDragging() && !freqKnob.isDragging()) {
+		if (!knobInitiated) {
 			Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.RADIO_BUTTON_PRESS, 0.72f, 1.0f);
 		}
 	}
 
 	private void commitControl(boolean scanRequest) {
+		localControlHoldUntilMs = System.currentTimeMillis() + LOCAL_SYNC_HOLD_MS;
 		float effectiveVol = muted ? 0.0f : volume01;
-		Sector0ClientMod.radioClientState().updateLocalVehicleControl(vehicleId, powerOn, freqKhz, effectiveVol);
+		Sector0ClientMod.radioClientState().updateLocalVehicleControl(vehicleId, powerOn, freqKhz, effectiveVol, scanning);
 		Sector0Network.send(new RadioDeviceControl(
 			RadioClientState.DEVICE_VEHICLE,
 			vehicleId,

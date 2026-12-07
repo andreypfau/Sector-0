@@ -923,6 +923,26 @@ class VehicleHologramAndHudTest {
 			assertNotNull(onFoot.spotPill());
 		}
 
+		// 7b) Handheld radio HUD badge stays strictly clear of MLRS quadrant, weaponBar, and xray even at 480x270 / 427x240.
+		for (int[] vp : new int[][] {{427, 240}, {480, 270}, {640, 360}, {1280, 720}}) {
+			HudLayout mlrsLayout = Sector0HudRenderer.computeLayout(
+				vp[0], vp[1], true, false, 0, true, true, false, 0, true, true, 78
+			);
+			for (int freqTextW : new int[] {24, 36}) { // "88.0" and "107.25"
+				HudRect badge = Sector0HudRenderer.computeHandheldRadioBadgeRect(mlrsLayout, vp[0], vp[1], freqTextW);
+				assertTrue(badge.x() >= 0 && badge.x() + badge.w() <= vp[0], "badge X out of bounds at " + vp[0] + "x" + vp[1]);
+				assertTrue(badge.y() >= 0 && badge.y() + badge.h() <= vp[1], "badge Y out of bounds at " + vp[0] + "x" + vp[1]);
+				var withBadge = new java.util.ArrayList<>(mlrsLayout.activeRects());
+				withBadge.add(badge);
+				List<HudOverlap> badgeOverlaps = QaTelemetryCollector.findOverlaps(withBadge);
+				assertTrue(
+					badgeOverlaps.isEmpty(),
+					"radio_badge overlaps HUD at " + vp[0] + "x" + vp[1] + " freqW=" + freqTextW
+						+ ": " + badgeOverlaps + " badge=" + badge + " rects=" + mlrsLayout.activeRects()
+				);
+			}
+		}
+
 		// 8) Keybind localization JSONs are valid UTF-8 without BOM and define all 26 keys + category.
 		List<String> expectedLangKeys = List.of(
 			"key.category.sector0.vehicle",

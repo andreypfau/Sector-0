@@ -223,7 +223,7 @@ public final class RadioOpenAlMixer {
 			);
 
 			boolean polledAny = false;
-			int maxFramesPerTick = hasOpenAl ? Math.min(3, Math.max(1, stream.freeBuffers.size())) : 2;
+			int maxFramesPerTick = computeMaxFramesPerTick(hasOpenAl, stream.freeBuffers.size());
 			for (int n = 0; n < maxFramesPerTick; n++) {
 				DecodedAudioFrame frame = udpClient.pollStreamFrame(key, nowMs);
 				if (frame == null) {
@@ -327,6 +327,10 @@ public final class RadioOpenAlMixer {
 			stream.destroy();
 		}
 		activeStreams.clear();
+	}
+
+	static int computeMaxFramesPerTick(boolean hasOpenAl, int freeBufferCount) {
+		return hasOpenAl ? Math.min(3, Math.max(0, freeBufferCount)) : 2;
 	}
 
 	double streamDspClockSec(StreamKey key) {
