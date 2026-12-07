@@ -974,9 +974,11 @@ class VehicleHologramAndHudTest {
 		assertTrue(boxesFull.stream().anyMatch(b -> b.kind() == ModuleKind.FIRE_CONTROL_COMPUTER), "missing 3D FCC on " + specId);
 
 		Map<String, DamageVisualTier> boneTiers = VehicleXRayPipRenderer.buildModuleBoneDamageTiers(va.spec(), visualStates);
+		assertFalse(
+			boxesFull.stream().anyMatch(b -> b.kind() == ModuleKind.WHEEL_TIRE || b.kind() == ModuleKind.STABILIZER_JACK),
+			"exterior wheels/outriggers must use translucent .geo.json bones instead of bulky opaque internal boxes on " + specId
+		);
 		if (wheeled) {
-			assertTrue(boxesFull.stream().anyMatch(b -> b.kind() == ModuleKind.WHEEL_TIRE), "missing 3D wheel tires on " + specId);
-			assertTrue(boxesFull.stream().anyMatch(b -> b.kind() == ModuleKind.STABILIZER_JACK), "missing 3D outriggers on " + specId);
 			long fullPodBoxes = boxesFull.stream().filter(b -> "rocket_pod_main".equals(b.moduleId())).count();
 			long lowPodBoxes = boxesLow.stream().filter(b -> "rocket_pod_main".equals(b.moduleId())).count();
 			assertTrue(fullPodBoxes > lowPodBoxes, "RocketPod 3D rounds must deplete on " + specId);
