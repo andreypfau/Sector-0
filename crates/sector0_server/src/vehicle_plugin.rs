@@ -6165,6 +6165,9 @@ pub fn step_vehicles(
                     normal: [0.0, 1.0, 0.0],
                     kind: ImpactKind::TurretToss,
                     hit_vehicle_id: Some(v.id),
+                    in_dir: [0.0, 1.0, 0.0],
+                    caliber_mm: 125.0,
+                    tnt_eq_kg: 12.0,
                 }),
             );
         }

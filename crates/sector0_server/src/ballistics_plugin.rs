@@ -33,6 +33,7 @@ use sector0_protocol::messages::{
     BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BackblastEventMsg, BlastWaveEventMsg,
     BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind, DecalKind, ImpactKind, NpcPosture,
     ProjectileImpactMsg, ProjectileSpawnMsg, ProjectileUpdateBatchMsg, ProjectileUpdateEntry,
+    SHELL_STYLE_AUTOCANNON_BULLET, SHELL_STYLE_HE_BLAST, SHELL_STYLE_HEAT, SHELL_STYLE_KINETIC_AP,
     ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind, VehicleCueMsg,
     VehicleHitDecalMsg,
 };
@@ -266,6 +267,32 @@ pub fn shell_explosion_params(shell: &ShellDef) -> Option<(f32, i32)> {
         .clamp(2.5, 12.5);
     let depth = if power >= 9.0 { 4 } else { 3 };
     Some((power, depth))
+}
+
+/// Maps a shell definition to `VehicleHitDecalMsg::shell_style` (`0..=3`).
+pub fn shell_decal_style(shell: &ShellDef) -> u8 {
+    match shell.kind {
+        ShellKind::Apfsds | ShellKind::Aphe => SHELL_STYLE_KINETIC_AP,
+        ShellKind::Heat => SHELL_STYLE_HEAT,
+        ShellKind::He | ShellKind::Rocket | ShellKind::GuidedRocket | ShellKind::GuidedArtillery => {
+            SHELL_STYLE_HE_BLAST
+        }
+        ShellKind::Bullet | ShellKind::SmokeShell => SHELL_STYLE_AUTOCANNON_BULLET,
+    }
+}
+
+/// Computes actual external detonation yield (`kg` TNT eq.) at the impact point for `0x05`.
+pub fn external_detonation_tnt_kg(shell: &ShellDef, kind: ImpactKind, ricocheted: bool) -> f32 {
+    let shell_tnt = if !ricocheted && shell_explosion_params(shell).is_some() {
+        shell.explosive_mass_kg.max(0.0)
+    } else {
+        0.0
+    };
+    if kind == ImpactKind::TurretToss {
+        shell_tnt.max(12.0)
+    } else {
+        shell_tnt
+    }
 }
 
 /// Returns a shell's authoritative max flight time (`45–60 s` for artillery/MLRS, `6 s` min).
@@ -1416,6 +1443,9 @@ pub fn step_projectiles(
                             normal: fhit.normal_world.to_array(),
                             kind: fhit.kind,
                             hit_vehicle_id: Some(veh.id),
+                            in_dir: seg_dir.as_vec3().to_array(),
+                            caliber_mm: 0.0,
+                            tnt_eq_kg: 0.0,
                         }),
                     );
                     proj.state.alive = false;
@@ -1554,6 +1584,9 @@ pub fn step_projectiles(
                                 normal: hit.normal_world.to_array(),
                                 kind: ImpactKind::NonPenetration,
                                 hit_vehicle_id: Some(target.id),
+                                in_dir: seg_dir.as_vec3().to_array(),
+                                caliber_mm: proj.shell.caliber_mm.max(0.0),
+                                tnt_eq_kg: 0.0,
                             }),
                         );
                         proj.state.alive = false;
@@ -1596,6 +1629,9 @@ pub fn step_projectiles(
                             normal: (-seg_dir).as_vec3().to_array(),
                             kind: ImpactKind::Penetration,
                             hit_vehicle_id: None,
+                            in_dir: seg_dir.as_vec3().to_array(),
+                            caliber_mm: proj.shell.caliber_mm.max(0.0),
+                            tnt_eq_kg: 0.0,
                         }),
                     );
                 }
@@ -1625,6 +1661,11 @@ pub fn step_projectiles(
                         seed,
                     ) {
                         outcome.xray.target_vehicle_id = target.id;
+                        let impact_tnt = external_detonation_tnt_kg(
+                            &proj.shell,
+                            outcome.kind,
+                            outcome.ricochet_vel.is_some(),
+                        );
                         broadcast_sector0(
                             &mut packets,
                             sessions.iter().copied(),
@@ -1634,6 +1675,9 @@ pub fn step_projectiles(
                                 normal: norm.to_array(),
                                 kind: outcome.kind,
                                 hit_vehicle_id: Some(target.id),
+                                in_dir: seg_dir.as_vec3().to_array(),
+                                caliber_mm: proj.shell.caliber_mm.max(0.0),
+                                tnt_eq_kg: impact_tnt,
                             }),
                         );
                         if proj.shell.caliber_mm >= 20.0 {
@@ -1645,8 +1689,10 @@ pub fn step_projectiles(
                                     parent_bone: outcome.hit_plate_bone.clone(),
                                     local_pos: outcome.hit_local_pos,
                                     local_normal: outcome.hit_local_normal,
-                                    caliber_mm: proj.shell.caliber_mm,
+                                    caliber_mm: proj.shell.caliber_mm.max(0.0),
                                     kind: outcome.kind,
+                                    local_dir: outcome.hit_local_dir,
+                                    shell_style: shell_decal_style(&proj.shell),
                                 }),
                             );
                         }
@@ -1956,6 +2002,7 @@ pub fn step_projectiles(
                         None,
                     );
                 }
+                let npc_tnt = external_detonation_tnt_kg(&proj.shell, ImpactKind::Penetration, false);
                 broadcast_sector0(
                     &mut packets,
                     sessions.iter().copied(),
@@ -1965,6 +2012,9 @@ pub fn step_projectiles(
                         normal: (-seg_dir).as_vec3().to_array(),
                         kind: ImpactKind::Penetration,
                         hit_vehicle_id: None,
+                        in_dir: seg_dir.as_vec3().to_array(),
+                        caliber_mm: proj.shell.caliber_mm.max(0.0),
+                        tnt_eq_kg: npc_tnt,
                     }),
                 );
                 proj.state.alive = false;
@@ -2029,6 +2079,8 @@ pub fn step_projectiles(
                         None,
                     );
                 }
+                let player_tnt =
+                    external_detonation_tnt_kg(&proj.shell, ImpactKind::Penetration, false);
                 broadcast_sector0(
                     &mut packets,
                     sessions.iter().copied(),
@@ -2038,6 +2090,9 @@ pub fn step_projectiles(
                         normal: (-seg_dir).as_vec3().to_array(),
                         kind: ImpactKind::Penetration,
                         hit_vehicle_id: None,
+                        in_dir: seg_dir.as_vec3().to_array(),
+                        caliber_mm: proj.shell.caliber_mm.max(0.0),
+                        tnt_eq_kg: player_tnt,
                     }),
                 );
                 proj.state.alive = false;
@@ -2086,6 +2141,7 @@ pub fn step_projectiles(
                 existing_fragments,
                 &mut spawned_fragments,
             );
+            let voxel_tnt = external_detonation_tnt_kg(&proj.shell, kind, false);
             broadcast_sector0(
                 &mut packets,
                 sessions.iter().copied(),
@@ -2095,6 +2151,9 @@ pub fn step_projectiles(
                     normal: vhit.normal.to_array(),
                     kind,
                     hit_vehicle_id: None,
+                    in_dir: seg_dir.as_vec3().to_array(),
+                    caliber_mm: proj.shell.caliber_mm.max(0.0),
+                    tnt_eq_kg: voxel_tnt,
                 }),
             );
             proj.state.alive = false;
@@ -2574,5 +2633,81 @@ mod tests {
         });
         let encoded = encode_server(&bb_msg).expect("0x14 encodes");
         assert_eq!(decode_server(&encoded).expect("0x14 decodes"), bb_msg);
+    }
+
+    #[test]
+    fn external_detonation_tnt_and_shell_style_follow_spec_contract() {
+        let abrams = load_spec(ABRAMS_JSON);
+        let t55 = load_spec(T55AM_JSON);
+        let pzh = load_spec(PZH_JSON);
+        let himars = load_spec(HIMARS_JSON);
+
+        let apfsds = abrams.find_shell("m829a4").unwrap();
+        let heat = abrams.find_shell("m830a1").unwrap();
+        let mg = abrams.find_shell("127x99_m33").unwrap();
+        let aphe = t55.find_shell("br412d_aphe").unwrap();
+        let he155 = pzh.find_shell("l15a2_155_he").unwrap();
+        let smoke155 = pzh.find_shell("dm105_155_smoke").unwrap();
+        let gmlrs = himars.find_shell("m31_227_gmlrs").unwrap();
+
+        assert_eq!(
+            external_detonation_tnt_kg(apfsds, ImpactKind::NonPenetration, false),
+            0.0
+        );
+        assert_eq!(
+            external_detonation_tnt_kg(aphe, ImpactKind::NonPenetration, false),
+            0.0
+        );
+        assert_eq!(
+            external_detonation_tnt_kg(smoke155, ImpactKind::NonPenetration, false),
+            0.0
+        );
+        assert_eq!(
+            external_detonation_tnt_kg(he155, ImpactKind::Ricochet, true),
+            0.0
+        );
+        assert!(
+            (external_detonation_tnt_kg(he155, ImpactKind::Penetration, false) - 11.3).abs() < 1e-3
+        );
+        assert!(
+            (external_detonation_tnt_kg(he155, ImpactKind::NonPenetration, false) - 11.3).abs()
+                < 1e-3
+        );
+        assert!(
+            (external_detonation_tnt_kg(he155, ImpactKind::TerrainBlast, false) - 11.3).abs()
+                < 1e-3
+        );
+        assert!(external_detonation_tnt_kg(apfsds, ImpactKind::TurretToss, false) >= 12.0);
+        assert!(
+            (external_detonation_tnt_kg(gmlrs, ImpactKind::TurretToss, false)
+                - gmlrs.explosive_mass_kg)
+                .abs()
+                < 1e-3
+        );
+
+        assert_eq!(
+            shell_decal_style(apfsds),
+            sector0_protocol::messages::SHELL_STYLE_KINETIC_AP
+        );
+        assert_eq!(
+            shell_decal_style(aphe),
+            sector0_protocol::messages::SHELL_STYLE_KINETIC_AP
+        );
+        assert_eq!(
+            shell_decal_style(heat),
+            sector0_protocol::messages::SHELL_STYLE_HEAT
+        );
+        assert_eq!(
+            shell_decal_style(he155),
+            sector0_protocol::messages::SHELL_STYLE_HE_BLAST
+        );
+        assert_eq!(
+            shell_decal_style(gmlrs),
+            sector0_protocol::messages::SHELL_STYLE_HE_BLAST
+        );
+        assert_eq!(
+            shell_decal_style(mg),
+            sector0_protocol::messages::SHELL_STYLE_AUTOCANNON_BULLET
+        );
     }
 }

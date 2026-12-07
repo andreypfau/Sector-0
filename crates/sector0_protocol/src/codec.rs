@@ -338,6 +338,15 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
                 w.write_u32(id);
                 Ok(())
             })?;
+            w.write_vec3_f32("in_dir", m.in_dir)?;
+            w.write_f32(
+                "caliber_mm",
+                validate_non_negative("caliber_mm", m.caliber_mm)?,
+            )?;
+            w.write_f32(
+                "tnt_eq_kg",
+                validate_non_negative("tnt_eq_kg", m.tnt_eq_kg)?,
+            )?;
         }
         ServerMessage::XRayHit(m) => {
             w.write_u8(0x06);
@@ -422,8 +431,13 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_str("parent_bone", &m.parent_bone)?;
             w.write_vec3_f32("local_pos", m.local_pos)?;
             w.write_vec3_f32("local_normal", m.local_normal)?;
-            w.write_f32("caliber_mm", m.caliber_mm)?;
+            w.write_f32(
+                "caliber_mm",
+                validate_non_negative("caliber_mm", m.caliber_mm)?,
+            )?;
             w.write_u8(m.kind as u8);
+            w.write_vec3_f32("local_dir", m.local_dir)?;
+            w.write_u8(validate_tag_max("shell_style", m.shell_style, 3)?);
         }
         ServerMessage::VehicleCue(m) => {
             w.write_u8(0x10);
@@ -564,6 +578,9 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             normal: r.read_vec3_f32("normal")?,
             kind: ImpactKind::try_from(r.read_u8()?)?,
             hit_vehicle_id: r.read_opt("hit_vehicle_id", |r| r.read_u32())?,
+            in_dir: r.read_vec3_f32("in_dir")?,
+            caliber_mm: validate_non_negative("caliber_mm", r.read_f32("caliber_mm")?)?,
+            tnt_eq_kg: validate_non_negative("tnt_eq_kg", r.read_f32("tnt_eq_kg")?)?,
         }),
         0x06 => ServerMessage::XRayHit(decode_xray_hit(&mut r)?),
         0x07 => ServerMessage::TurretDetach(TurretDetachMsg {
@@ -618,8 +635,10 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             parent_bone: r.read_str("parent_bone")?,
             local_pos: r.read_vec3_f32("local_pos")?,
             local_normal: r.read_vec3_f32("local_normal")?,
-            caliber_mm: r.read_f32("caliber_mm")?,
+            caliber_mm: validate_non_negative("caliber_mm", r.read_f32("caliber_mm")?)?,
             kind: ImpactKind::try_from(r.read_u8()?)?,
+            local_dir: r.read_vec3_f32("local_dir")?,
+            shell_style: validate_tag_max("shell_style", r.read_u8()?, 3)?,
         }),
         0x10 => {
             let vehicle_id = r.read_u32()?;
