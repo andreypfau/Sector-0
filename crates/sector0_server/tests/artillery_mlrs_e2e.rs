@@ -1437,11 +1437,8 @@ fn manual_spotting_cooldown_tactical_snapshot_and_map_tile_crater_invalidation()
         })
         .expect("4 Hz TacticalMapSnapshot must broadcast");
     assert!(
-        init_snap
-            .blips
-            .iter()
-            .any(|b| b.id == player_abrams_id && b.team == TEAM_FRIENDLY),
-        "friendly player Abrams must appear on tactical map"
+        !init_snap.blips.iter().any(|b| b.id == player_abrams_id),
+        "unoccupied friendly Abrams must stay hidden under Fog of War until occupied or spotted"
     );
     assert!(
         !init_snap.blips.iter().any(|b| b.id == target_abrams_id),
@@ -1893,6 +1890,7 @@ fn tactical_snapshot_broadcast_isolates_friendly_and_enemy_sessions() {
             pg.target_vehicle_id.expect("enemy target Abrams"),
         )
     };
+    server.enter_vehicle(friendly, player_abrams_id);
     server.enter_vehicle(enemy, target_abrams_id);
 
     let pkts = server.ticks_all(8);
@@ -3144,4 +3142,582 @@ fn artillery_lrf_direct_fire_eliminates_optic_parallax_at_200m_and_500m() {
         }
         server.exit_vehicle(operator, spg_id);
     }
+}
+
+fn replay_rocket_spawn_to_y(
+    spawn: &sector0_protocol::messages::ProjectileSpawnMsg,
+    motor: &sector0_data::ammo::RocketMotorDef,
+    target_y: f64,
+) -> Option<glam::DVec3> {
+    let mut state = ProjectileState::new(
+        glam::DVec3::from_array(spawn.origin),
+        glam::DVec3::new(
+            f64::from(spawn.velocity[0]),
+            f64::from(spawn.velocity[1]),
+            f64::from(spawn.velocity[2]),
+        ),
+        spawn.drag_coeff,
+    )
+    .with_rocket_motor(motor.burn_time_s, motor.thrust_accel_mps2);
+    for _ in 0..1400 {
+        let (prev, cur) = step_guided_projectile(&mut state, CANONICAL_DT_S, None);
+        if state.vel.y <= 0.0 && prev.y >= target_y && cur.y <= target_y && prev.y > cur.y {
+            let alpha = ((prev.y - target_y) / (prev.y - cur.y)).clamp(0.0, 1.0);
+            return Some(prev.lerp(cur, alpha));
+        }
+    }
+    None
+}
+
+#[test]
+fn grad_converged_area_salvo_lands_strictly_inside_circle() {
+    use sector0_vehicle_physics::DeployPhase;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "GradSalvoOp",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    let (grad_id, _) = server.spawn_via_command(operator, "s0 spawn bm21_grad", "bm21_grad");
+    let grad_pos = glam::DVec3::new(0.0, ground_y, 20.0);
+    server.vehicle_mut(grad_id, |v| {
+        v.chassis.pos = grad_pos;
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+        v.deploy.phase = DeployPhase::Deployed;
+        v.deploy.progress = 1.0;
+        v.want_deploy = true;
+        v.aim_bloom = 1.0;
+    });
+    server.ticks_all(3);
+    server.enter_vehicle(operator, grad_id);
+
+    let zone_radius_m = 30.0_f32;
+    let target_a = [0.0_f64, ground_y, -480.0];
+    let aim_req = IndirectAimRequestMsg {
+        vehicle_id: grad_id,
+        mode: MODE_MLRS_AREA,
+        arc: 0,
+        charge_index: 0xFF,
+        mrsi_rounds: 0,
+        salvo_count: 12,
+        zone_radius_m,
+        target_a,
+        target_b: None,
+        extra_targets: Vec::new(),
+    };
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(aim_req.clone()),
+    );
+    let sol_msgs = decode_sector0_packets(&server.ticks_all(2));
+    let sol = sol_msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::IndirectSolution(s) if s.vehicle_id == grad_id => Some(s.clone()),
+            _ => None,
+        })
+        .expect("Grad area IndirectSolution");
+    assert!(sol.feasible, "Grad 500 m area target must be feasible");
+
+    // Pre-settle turret and aim bloom to 100% convergence (1.0) before executing salvo.
+    server.vehicle_mut(grad_id, |v| {
+        v.turret.yaw_rad = 0.0;
+        v.turret.pitch_rad = sol.target_pitch_rad;
+        v.aim_bloom = 1.0;
+    });
+    server.send_sector0(operator, &ClientMessage::IndirectAimRequest(aim_req));
+    server.ticks_all(1);
+    server.vehicle_mut(grad_id, |v| {
+        v.aim_bloom = 1.0;
+    });
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+            vehicle_id: grad_id,
+            action: ORDER_EXECUTE,
+        }),
+    );
+
+    let mut rocket_spawns = Vec::new();
+    for _ in 0..220 {
+        let msgs = decode_sector0_packets(&server.ticks_all(1));
+        for m in msgs {
+            if let ServerMessage::ProjectileSpawn(p) = m
+                && p.owner_vehicle_id == grad_id
+            {
+                rocket_spawns.push(p);
+            }
+        }
+        if rocket_spawns.len() >= 12 {
+            break;
+        }
+    }
+    assert_eq!(
+        rocket_spawns.len(),
+        12,
+        "Grad 12-rocket MODE_MLRS_AREA salvo must fire all 12 rockets"
+    );
+
+    let motor = {
+        let catalog = server.dim_world().resource::<VehicleCatalog>();
+        catalog
+            .get("bm21_grad")
+            .expect("grad spec")
+            .find_shell("9m22u_122_rocket")
+            .expect("grad rocket")
+            .rocket_motor
+            .clone()
+            .expect("grad rocket motor")
+    };
+    for (idx, spawn) in rocket_spawns.iter().enumerate() {
+        let impact = replay_rocket_spawn_to_y(spawn, &motor, ground_y)
+            .unwrap_or_else(|| panic!("Grad rocket #{idx} failed to cross target ground plane"));
+        let dist_m = (impact.x - target_a[0]).hypot(impact.z - target_a[2]);
+        assert!(
+            dist_m <= f64::from(zone_radius_m),
+            "Grad rocket #{idx} landed {dist_m:.2} m from center (> {zone_radius_m:.1} m circle; impact={impact:?})"
+        );
+    }
+}
+
+#[test]
+fn himars_per_pin_convergence_independent_and_cep_scales() {
+    use sector0_server::indirect_fire::{HIMARS_PIN_INITIAL_BLOOM, build_active_guidance};
+    use sector0_vehicle_physics::DeployPhase;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "HimarsPinOp",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    let (himars_id, _) = server.spawn_via_command(operator, "s0 spawn m142_himars", "m142_himars");
+    server.vehicle_mut(himars_id, |v| {
+        v.chassis.pos = glam::DVec3::new(0.0, ground_y, 20.0);
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+        v.deploy.phase = DeployPhase::Deployed;
+        v.deploy.progress = 1.0;
+        v.want_deploy = true;
+        v.aim_bloom = 1.0;
+    });
+    server.ticks_all(3);
+    server.enter_vehicle(operator, himars_id);
+
+    // Both pins sit > 20 deg off cab centerline so HIMARS low-arc shots clear cab_exclusion_zone.
+    let pin_1 = [-300.0_f64, ground_y, -500.0];
+    let pin_2 = [300.0_f64, ground_y, -500.0];
+
+    // 1) Place pin #1 and let it settle over > aim_settle_time_s (2.0 s = 40 ticks).
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: himars_id,
+            mode: MODE_MLRS_MULTI_TARGET,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 1,
+            zone_radius_m: 0.0,
+            target_a: pin_1,
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+    );
+    server.ticks_all(1);
+    let after_pin1 = server.vehicle_clone(himars_id);
+    assert_eq!(after_pin1.himars_pin_locks.len(), 1);
+    assert!(
+        after_pin1.himars_pin_locks[0].1 > 2.5,
+        "fresh pin #1 must start near HIMARS_PIN_INITIAL_BLOOM ({HIMARS_PIN_INITIAL_BLOOM}), got {}",
+        after_pin1.himars_pin_locks[0].1
+    );
+
+    server.ticks_all(45);
+    let settled_pin1 = server.vehicle_clone(himars_id);
+    assert!(
+        (settled_pin1.himars_pin_locks[0].1 - 1.0).abs() < 1e-4,
+        "pin #1 must converge to 1.0 after settle window, got {}",
+        settled_pin1.himars_pin_locks[0].1
+    );
+
+    // 2) Add pin #2 later -> pin #1 MUST stay converged at 1.0 while pin #2 starts near 2.8!
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: himars_id,
+            mode: MODE_MLRS_MULTI_TARGET,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 2,
+            zone_radius_m: 0.0,
+            target_a: pin_1,
+            target_b: None,
+            extra_targets: vec![pin_2],
+        }),
+    );
+    server.ticks_all(1);
+    let both_pins = server.vehicle_clone(himars_id);
+    assert_eq!(both_pins.himars_pin_locks.len(), 2);
+    assert!(
+        (both_pins.himars_pin_locks[0].1 - 1.0).abs() < 1e-4,
+        "pin #1 must remain converged at 1.0 when pin #2 is added, got {}",
+        both_pins.himars_pin_locks[0].1
+    );
+    assert!(
+        both_pins.himars_pin_locks[1].1 > 2.5,
+        "newly added pin #2 must start near 2.8, got {}",
+        both_pins.himars_pin_locks[1].1
+    );
+
+    // 3) Executing immediately must preserve distinct per-pin blooms on the queued shots!
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+            vehicle_id: himars_id,
+            action: ORDER_EXECUTE,
+        }),
+    );
+    server.ticks_all(1);
+    let exec_veh = server.vehicle_clone(himars_id);
+    let order = exec_veh
+        .active_indirect_order
+        .as_ref()
+        .expect("HIMARS multi-target order");
+    assert_eq!(order.pending_shots.len(), 2);
+    assert!(
+        (order.pending_shots[0].pin_bloom - 1.0).abs() < 1e-4,
+        "shot #1 must capture converged pin_bloom=1.0, got {}",
+        order.pending_shots[0].pin_bloom
+    );
+    assert!(
+        order.pending_shots[1].pin_bloom > 2.4,
+        "shot #2 must capture unconverged pin_bloom, got {}",
+        order.pending_shots[1].pin_bloom
+    );
+
+    // 4) Verify build_active_guidance CEP scales cleanly with pin_bloom (<= 1.6 m at 1.0; wider at 2.8).
+    let gmlrs = {
+        let catalog = server.dim_world().resource::<VehicleCatalog>();
+        catalog
+            .get("m142_himars")
+            .expect("himars spec")
+            .shells
+            .first()
+            .expect("gmlrs shell")
+            .clone()
+    };
+    let mut max_converged_cep = 0.0_f64;
+    let mut max_fresh_cep = 0.0_f64;
+    for seed in 1_u64..=64 {
+        let g_conv = build_active_guidance(&gmlrs, glam::DVec3::from_array(pin_1), 12.0, seed, 1.0)
+            .expect("converged guidance");
+        let g_fresh = build_active_guidance(
+            &gmlrs,
+            glam::DVec3::from_array(pin_2),
+            12.0,
+            seed,
+            HIMARS_PIN_INITIAL_BLOOM,
+        )
+        .expect("fresh guidance");
+        max_converged_cep = max_converged_cep.max(g_conv.cep_bias.length());
+        max_fresh_cep = max_fresh_cep.max(g_fresh.cep_bias.length());
+    }
+    assert!(
+        max_converged_cep <= 1.6 + 1e-6,
+        "converged HIMARS pin CEP must stay <= 1.6 m, got {max_converged_cep:.3}"
+    );
+    assert!(
+        max_fresh_cep > 12.0 && max_fresh_cep <= 17.8 + 1e-4,
+        "fresh HIMARS pin CEP at bloom=2.8 must expand up to 17.8 m, got {max_fresh_cep:.3}"
+    );
+
+    // 5) After another 2.25 s (45 ticks), pin #2 also converges to 1.0!
+    server.ticks_all(45);
+    let settled_both = server.vehicle_clone(himars_id);
+    assert!(
+        (settled_both.himars_pin_locks[1].1 - 1.0).abs() < 1e-4,
+        "pin #2 must converge to 1.0 after settle window, got {}",
+        settled_both.himars_pin_locks[1].1
+    );
+}
+
+#[test]
+fn unoccupied_spawned_vehicle_hidden_until_spotted_then_red_blip() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "SpotFowOp",
+        DVec3::new(-8.0, ground_y, -32.0),
+        180.0,
+        0.0,
+    );
+
+    let (t90_id, t90_team) =
+        server.spawn_via_command(operator, "s0 spawn t90m_proryv", "t90m_proryv");
+    assert_eq!(t90_team, TEAM_FRIENDLY);
+    let t90_pos = glam::DVec3::new(-8.0, ground_y, -72.0);
+    server.vehicle_mut(t90_id, |v| {
+        v.chassis.pos = t90_pos;
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+    });
+
+    // 1) Unoccupied spawned vehicle must NOT appear on TacticalMapSnapshot before spotting.
+    let pre_msgs = decode_sector0_packets(&server.ticks_all(8));
+    let pre_snap = pre_msgs
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            ServerMessage::TacticalMapSnapshot(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("pre-spot TacticalMapSnapshot");
+    assert!(
+        !pre_snap.blips.iter().any(|b| b.id == t90_id),
+        "unoccupied spawned vehicle must stay hidden under Fog of War before spotting"
+    );
+
+    // 2) Spot it manually via X (`SpotTargetRequest`) -> succeeds & appears as a red TEAM_ENEMY blip!
+    let eye = [-8.0_f64, ground_y + 2.0, -32.0];
+    let to_t90 = ((t90_pos + glam::DVec3::Y * 1.2) - glam::DVec3::from_array(eye))
+        .normalize()
+        .as_vec3();
+    server.send_sector0(
+        operator,
+        &ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
+            eye_pos: eye,
+            look_dir: to_t90.to_array(),
+            flags: 0,
+        }),
+    );
+    let post_msgs = decode_sector0_packets(&server.ticks_all(8));
+    let fb = post_msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::SpotFeedback(f) => Some(*f),
+            _ => None,
+        })
+        .expect("SpotFeedback on unoccupied vehicle");
+    assert!(fb.hit && fb.target_id == Some(t90_id));
+
+    let post_snap = post_msgs
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            ServerMessage::TacticalMapSnapshot(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("post-spot TacticalMapSnapshot");
+    let blip = post_snap
+        .blips
+        .iter()
+        .find(|b| b.id == t90_id)
+        .expect("spotted unoccupied vehicle must appear in TacticalMapSnapshot");
+    assert_eq!(
+        blip.team, TEAM_ENEMY,
+        "spotted unoccupied vehicle must render as a red TEAM_ENEMY blip"
+    );
+}
+
+#[test]
+fn advisory_obstacle_allows_execute_and_crater_rim_clears() {
+    use sector0_ballistics::{
+        IndirectArc, IndirectRejectReason, IndirectSolveInput, solve_indirect_ballistics,
+    };
+    use sector0_vehicle_physics::DeployPhase;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "ObstacleOp",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    let (grad_id, _) = server.spawn_via_command(operator, "s0 spawn bm21_grad", "bm21_grad");
+    server.vehicle_mut(grad_id, |v| {
+        v.chassis.pos = glam::DVec3::new(0.0, ground_y, 20.0);
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+        v.deploy.phase = DeployPhase::Deployed;
+        v.deploy.progress = 1.0;
+        v.want_deploy = true;
+        v.aim_bloom = 1.0;
+    });
+    server.ticks_all(3);
+    server.enter_vehicle(operator, grad_id);
+
+    // Build a tall stone wall directly across Grad's low-arc trajectory inside loaded chunks.
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .expect("single dim");
+        let stone = world
+            .resource::<Blocks>()
+            .default_state("minecraft:stone")
+            .expect("stone");
+        for dx in -4..=4 {
+            for dy in 0..=28 {
+                world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(dx, GROUND_SURFACE_Y + dy, -12),
+                    new_state: stone,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+        }
+    }
+    server.ticks_all(2);
+
+    // 1) Aim through the tall wall -> IndirectSolution flags advisory ObstacleBlocked (code 3),
+    //    yet ORDER_EXECUTE STILL builds an ActiveIndirectOrder and warns TargetBlocked!
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: grad_id,
+            mode: MODE_MLRS_AREA,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 6,
+            zone_radius_m: 16.0,
+            target_a: [0.0, ground_y, -420.0],
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+    );
+    let sol_msgs = decode_sector0_packets(&server.ticks_all(2));
+    let sol = sol_msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::IndirectSolution(s) if s.vehicle_id == grad_id => Some(s.clone()),
+            _ => None,
+        })
+        .expect("Grad obstacle IndirectSolution");
+    assert!(!sol.feasible, "obstructed arc must report feasible=false");
+    assert_eq!(
+        sol.reject_reason,
+        IndirectRejectReason::ObstacleBlocked as u8,
+        "reject_reason must be ObstacleBlocked (3)"
+    );
+    assert!(
+        sol.obstacle_hit.is_some(),
+        "advisory red X obstacle_hit must be populated"
+    );
+
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+            vehicle_id: grad_id,
+            action: ORDER_EXECUTE,
+        }),
+    );
+    let exec_msgs = decode_sector0_packets(&server.ticks_all(2));
+    assert!(
+        server
+            .vehicle_clone(grad_id)
+            .active_indirect_order
+            .is_some(),
+        "advisory ObstacleBlocked must STILL allow ORDER_EXECUTE to create ActiveIndirectOrder"
+    );
+    assert!(
+        has_crew_voice(&exec_msgs, grad_id, CrewVoiceKind::TargetBlocked),
+        "executing through advisory obstacle should emit TargetBlocked crew warning"
+    );
+
+    // Genuine hard error (OutOfRange) must STILL reject ORDER_EXECUTE.
+    server.vehicle_mut(grad_id, |v| {
+        v.active_indirect_order = None;
+    });
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: grad_id,
+            mode: MODE_MLRS_AREA,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 6,
+            zone_radius_m: 16.0,
+            target_a: [0.0, ground_y, -9000.0],
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+    );
+    server.ticks_all(2);
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+            vehicle_id: grad_id,
+            action: ORDER_EXECUTE,
+        }),
+    );
+    server.ticks_all(2);
+    assert!(
+        server
+            .vehicle_clone(grad_id)
+            .active_indirect_order
+            .is_none(),
+        "hard OutOfRange error must still block ORDER_EXECUTE"
+    );
+
+    // 2) Crater rim within 16 m horiz & <= 6.5 m above target must NOT trigger false ObstacleBlocked.
+    let (grad_spec, grad_rocket) = {
+        let catalog = server.dim_world().resource::<VehicleCatalog>();
+        let spec = catalog.get("bm21_grad").expect("grad").clone();
+        let shell = spec.find_shell("9m22u_122_rocket").expect("rocket").clone();
+        (spec, shell)
+    };
+    let target = glam::DVec3::new(0.0, ground_y, -500.0);
+    let input = IndirectSolveInput {
+        origin: glam::DVec3::new(0.0, ground_y + 2.0, 20.0),
+        target,
+        hull_yaw_rad: 0.0,
+        arc: IndirectArc::Low,
+        charge_index: None,
+        is_deployed: true,
+        jack_disabled: false,
+        fcc_disabled: false,
+        aim_bloom: 1.0,
+    };
+    let rim_sol = solve_indirect_ballistics(&grad_spec, &grad_rocket, &input, |a, b| {
+        // Simulate a 4 m high crater lip 8 m short of target (z = -492).
+        let rim_z = target.z + 8.0;
+        let rim_top = target.y + 4.0;
+        if (a.z >= rim_z && b.z <= rim_z) || (b.z >= rim_z && a.z <= rim_z) {
+            let dz = b.z - a.z;
+            if dz.abs() > 1e-6 {
+                let t = ((rim_z - a.z) / dz).clamp(0.0, 1.0);
+                let hit = a.lerp(b, t);
+                if hit.y <= rim_top {
+                    return Some(hit);
+                }
+            }
+        }
+        None
+    });
+    assert!(
+        rim_sol.feasible
+            && rim_sol.reject_reason == IndirectRejectReason::None
+            && rim_sol.obstacle_hit.is_none(),
+        "crater rim near target must NOT trigger false ObstacleBlocked: {rim_sol:?}"
+    );
 }

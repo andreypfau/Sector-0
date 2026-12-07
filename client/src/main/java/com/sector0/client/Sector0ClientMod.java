@@ -13,7 +13,6 @@ import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
-import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
@@ -160,11 +159,6 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
-		WORLD_STATE.addApplyListener(msg -> {
-			if (msg instanceof MapTileChunk) {
-				SATELLITE_TILE_CACHE.ingestFrom(WORLD_STATE);
-			}
-		});
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
 				int entityId = client.player.getId();

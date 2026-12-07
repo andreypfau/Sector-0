@@ -53,6 +53,7 @@ import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
 import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
+import com.sector0.client.protocol.Sector0Messages.StrategicViewCenter;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
@@ -295,7 +296,9 @@ class Sector0CodecTest {
 				new MapTileRequestEntry(-2, 3, 0),
 				new MapTileRequestEntry(0, -1, 42)
 			)),
-			new MapTilesRequest(List.of())
+			new MapTilesRequest(List.of()),
+			new StrategicViewCenter(true, -12, 345, 8),
+			new StrategicViewCenter(false, 0, 0, 0)
 		);
 
 		for (ClientMessage msg : clientCases) {
@@ -589,6 +592,28 @@ class Sector0CodecTest {
 		assertArrayEquals(
 			new byte[] {0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x07, 0x02},
 			Sector0Codec.encodeClient(new IndirectFireOrder(7, 2))
+		);
+
+		// StrategicViewCenter (0x20) golden bytes matching Rust
+		assertArrayEquals(
+			new byte[] {
+				0x00, 0x02, // PROTOCOL_VERSION = 2 (BE)
+				0x20,       // CLIENT_MSG_STRATEGIC_VIEW_CENTER
+				0x01,       // active = true
+				(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xF4, // chunk_x = -12 (BE)
+				0x00, 0x00, 0x01, 0x59, // chunk_z = 345 (BE)
+				0x08        // radius = 8
+			},
+			Sector0Codec.encodeClient(new StrategicViewCenter(true, -12, 345, 8))
+		);
+		assertArrayEquals(
+			new byte[] {
+				0x00, 0x02, 0x20, 0x00,
+				0x00, 0x00, 0x00, 0x00,
+				0x00, 0x00, 0x00, 0x00,
+				0x00
+			},
+			Sector0Codec.encodeClient(new StrategicViewCenter(false, 0, 0, 0))
 		);
 
 		assertArrayEquals(
@@ -1107,6 +1132,13 @@ class Sector0CodecTest {
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(
 			new byte[] {0x00, 0x02, 0x0B, (byte) (Sector0Limits.MAX_MAP_TILE_REQUESTS + 1)}
 		));
+
+		// 0x20 StrategicViewCenter: invalid bool tag and out-of-range u8 radius
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {
+			0x00, 0x02, 0x20, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 8
+		}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new StrategicViewCenter(true, 0, 0, -1)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new StrategicViewCenter(true, 0, 0, 256)));
 
 		// 0x11 IndirectSolution: rejectReason > 7, mrsiSchedule > MAX_MRSI_ROUNDS, NaN
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new IndirectSolution(

@@ -7,8 +7,8 @@ use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{MessageCursor, MessageReader, MessageWriter, Messages};
 use bevy_ecs::prelude::{
-    Added, Commands, DetectChangesMut, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource,
-    Single, With,
+    Added, Commands, DetectChangesMut, IntoScheduleConfigs, Local, Query, RemovedComponents, Res,
+    ResMut, Resource, Single, With,
 };
 use bevy_ecs::system::SystemParam;
 use bevy_math::DVec3;
@@ -16,24 +16,31 @@ use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_player::{
     InboundDispatch, PoseSystems, TeleportState, player_network_id, process_movement,
 };
-use mcrs_minecraft_engine_shared::{DimInboxDrain, InboundPlayerPacket, OutboundPlayerPacket};
+use mcrs_minecraft_engine_shared::{
+    DimInboxDrain, InboundPlayerPacket, OutboundPlayerPacket, PlayerView, ViewerPosition,
+};
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::entity::player::chunk_view::{
+    ChunkTrackingView, PlayerViewDistance, SentChunkView, VIEW_MARGIN,
+};
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
-use mcrs_minecraft_engine_world::world::dimension::Dimension;
+use mcrs_minecraft_engine_world::world::dimension::{Dimension, DimensionTypeConfig, InDimension};
+use mcrs_minecraft_engine_world::world::lifecycle::ticket::SectionEntitySet;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_protocol::packets::table::row_of;
 use mcrs_minecraft_protocol_game::table::game_serverbound;
 use mcrs_minecraft_volume::BlockVolume;
-use mcrs_voxel::{BlockPos, BlockStateId};
+use mcrs_voxel::{BlockPos, BlockStateId, SectionPos};
 use sector0_ballistics::armor_trace::BonePoseExtras;
+use sector0_ballistics::indirect_solver::aim_dir_from_yaw_pitch;
 use sector0_ballistics::{
-    BoneWorldTransforms, CANONICAL_DT_S, IndirectArc, IndirectRejectReason, ProjectileState,
-    VehicleDamageState, explosion_blast_max_radius_m, muzzle_blast_tnt_eq_kg,
-    simulate_ballistic_2d, step_damage_timers, step_guided_projectile, trace_armor_layers,
+    BoneWorldTransforms, CANONICAL_DT_S, IndirectArc, IndirectRejectReason, IndirectSolveInput,
+    ProjectileState, VehicleDamageState, muzzle_blast_tnt_eq_kg, simulate_ballistic_2d,
+    solve_indirect_ballistics, step_damage_timers, step_guided_projectile, trace_armor_layers,
     trigger_fpe,
 };
 use sector0_data::armor::ModuleKind;
@@ -46,14 +53,13 @@ use sector0_data::vehicle::{
 use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
-    BLAST_SOURCE_CANNON_MUZZLE, BLAST_SOURCE_EXPLOSION, BlastWaveEventMsg, CrewVoiceKind,
-    EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING, EXT_FLAG_FCC_DISABLED,
-    EXT_FLAG_JACK_DISABLED, EXT_FLAG_MRSI_ACTIVE, EXT_FLAG_POD_DISABLED, EXT_FLAG_POD_RELOADING,
-    EXT_FLAG_SALVO_ACTIVE, EXT_FLAG_UNDEPLOYING, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS,
-    FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT, FLAG_REPAIRING, FLAG_STABILIZER, ImpactKind, OpticMode,
-    ProjectileImpactMsg, SeatActionKind, SeatOccupancyMsg, SeatOccupantEntry, ServerMessage,
-    SmokeCloudMsg, TurretDetachMsg, VehicleCueKind, VehicleCueMsg, VehicleInputMsg,
-    VehicleSpawnMsg, VehicleStateMsg,
+    BLAST_SOURCE_CANNON_MUZZLE, BlastWaveEventMsg, CrewVoiceKind, EXT_FLAG_CAB_HAZARD,
+    EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING, EXT_FLAG_FCC_DISABLED, EXT_FLAG_JACK_DISABLED,
+    EXT_FLAG_MRSI_ACTIVE, EXT_FLAG_POD_DISABLED, EXT_FLAG_POD_RELOADING, EXT_FLAG_SALVO_ACTIVE,
+    EXT_FLAG_UNDEPLOYING, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT,
+    FLAG_REPAIRING, FLAG_STABILIZER, ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind,
+    SeatOccupancyMsg, SeatOccupantEntry, ServerMessage, SmokeCloudMsg, TurretDetachMsg,
+    VehicleCueKind, VehicleCueMsg, VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
     BarrelHeatState, DeployPhase, DeployRuntimeState, DeployTransition, DetachedTurretState,
@@ -68,18 +74,20 @@ use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::{PendingBackblast, PendingBackblasts, PendingProjectileSpawn};
 use crate::destruct_plugin::{
     SectorRestoreJournalRes, TickBrokenBlocks, apply_vehicle_ram, classify_block_strength,
-    is_block_solid, raycast_voxels,
+    is_block_chunk_loaded, is_block_solid, is_pos_chunk_loaded, raycast_voxels,
 };
 use crate::indirect_fire::{
-    ActiveIndirectOrder, CachedIndirectPlan, MAX_AIM_BLOOM, MODE_SPG_MRSI, MRSI_COOLDOWN_S,
-    ORDER_CANCEL, ORDER_EXECUTE, ORDER_RELOAD_POD, apply_indirect_dispersion,
-    build_active_guidance, build_indirect_order, classify_surface_grip, default_charge_index,
-    default_salvo_count, is_in_cab_hazard, is_near_supply_zone, rocket_tube_index_for_seq,
-    rocket_tube_muzzle_u_by_index, solve_indirect_aim_request, unit_kind_for_vehicle,
+    ActiveIndirectOrder, CachedIndirectPlan, HIMARS_PIN_INITIAL_BLOOM, MAX_AIM_BLOOM,
+    MODE_MLRS_MULTI_TARGET, MODE_SPG_MRSI, MRSI_COOLDOWN_S, ORDER_CANCEL, ORDER_EXECUTE,
+    ORDER_RELOAD_POD, QueuedIndirectShot, apply_indirect_dispersion, build_active_guidance,
+    build_indirect_order, classify_surface_grip, default_charge_index, default_salvo_count,
+    is_in_cab_hazard, is_near_supply_zone, reconcile_himars_pin_locks, rocket_tube_index_for_seq,
+    rocket_tube_muzzle_u_by_index, solution_allows_execution, solve_indirect_aim_request,
+    unit_kind_for_vehicle,
 };
 use crate::intel_plugin::{
-    SmokeSphere, SpotCandidate, TEAM_ENEMY, TEAM_FRIENDLY, TEAM_NEUTRAL, TacticalIntelState,
-    UNIT_KIND_INFANTRY, UNIT_KIND_MBT,
+    SmokeSphere, SpotCandidate, TEAM_FRIENDLY, TacticalIntelState, UNIT_KIND_INFANTRY,
+    UNIT_KIND_MBT,
 };
 use crate::map_atlas::{MapSurfaceAtlas, flat_ground_cell, sample_mcrs_column};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
@@ -367,6 +375,7 @@ pub struct Vehicle {
     pub indirect_arc: IndirectArc,
     pub manual_salvo_count: u8,
     pub aim_bloom: f32,
+    pub himars_pin_locks: Vec<([f64; 3], f32)>,
     pub prev_intact_wheel_count: u8,
     pub pod_reload_active: bool,
     pub pod_reload_progress: f32,
@@ -485,6 +494,7 @@ impl Vehicle {
             indirect_arc: IndirectArc::Low,
             manual_salvo_count: default_salvo_count(spec),
             aim_bloom: 1.0,
+            himars_pin_locks: Vec::new(),
             prev_intact_wheel_count: wheel_count,
             pod_reload_active: false,
             pod_reload_progress: 0.0,
@@ -563,6 +573,7 @@ impl Vehicle {
         self.indirect_arc = IndirectArc::Low;
         self.manual_salvo_count = default_salvo_count(spec);
         self.aim_bloom = 1.0;
+        self.himars_pin_locks.clear();
         self.prev_intact_wheel_count = spec
             .wheeled
             .as_ref()
@@ -895,6 +906,12 @@ pub struct VehicleOccupant {
     pub role: SeatRole,
 }
 
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrategicCameraView {
+    pub center: SectionPos,
+    pub radius: u8,
+}
+
 pub struct McrsWorldVoxelQuery<'a> {
     pub view: &'a DimensionView<'a>,
     pub blocks: &'a Blocks,
@@ -1073,6 +1090,22 @@ type SeatedPoseQuery<'w, 's> = Query<
     (With<Player>, With<VehicleOccupant>),
 >;
 
+type StrategicViewPlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Option<&'static StrategicCameraView>,
+        &'static mut SentChunkView,
+        &'static Transform,
+        &'static PlayerViewDistance,
+        &'static InDimension,
+        &'static Owner,
+        Option<&'static PlayerMedical>,
+    ),
+    With<Player>,
+>;
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_vehicle(
     commands: &mut Commands,
@@ -1162,6 +1195,12 @@ impl Plugin for Sector0VehiclePlugin {
                 override_seated_player_pose
                     .after(PoseSystems::Select)
                     .before(PoseSystems::Publish),
+            );
+            sub_app.add_systems(
+                FixedUpdate,
+                override_strategic_camera_chunk_view
+                    .in_set(TickSet::Project)
+                    .after(SectionEntitySet),
             );
         });
     }
@@ -2475,6 +2514,7 @@ fn collect_spot_candidates<'a>(
             yaw_rad: v.chassis.yaw_rad,
             radius_m,
             alive: !v.damage.knocked_out,
+            occupied: !v.seats.is_empty(),
         });
     }
     for npc in npcs {
@@ -2486,6 +2526,7 @@ fn collect_spot_candidates<'a>(
             yaw_rad: npc.yaw_rad,
             radius_m: 0.85,
             alive: !npc.is_dead(),
+            occupied: true,
         });
     }
     out
@@ -2782,6 +2823,16 @@ fn process_vehicle_client_packets(
                     && let Some(shell) = resolve_primary_shell(&v, spec)
                 {
                     let sim_time = (v.tick_counter as f32) * FIXED_TICK_DT_S;
+                    if msg.mode == MODE_MLRS_MULTI_TARGET {
+                        let max_t = spec
+                            .indirect_fire
+                            .as_ref()
+                            .map_or(1, |i| usize::from(i.max_targets.max(1)));
+                        v.himars_pin_locks =
+                            reconcile_himars_pin_locks(&v.himars_pin_locks, msg, max_t);
+                    } else if !v.himars_pin_locks.is_empty() {
+                        v.himars_pin_locks.clear();
+                    }
                     if let Some(prev_plan) = v.cached_indirect_plan.as_ref() {
                         let prev_target = glam::DVec3::from_array(prev_plan.request.target_a);
                         let new_target = glam::DVec3::from_array(msg.target_a);
@@ -2824,7 +2875,7 @@ fn process_vehicle_client_packets(
                             )
                         },
                     );
-                    if sol_msg.feasible {
+                    if solution_allows_execution(&plan.solution) {
                         v.active_charge_index = sol_msg.resolved_charge;
                     }
                     v.indirect_arc = if msg.arc == 1
@@ -2994,7 +3045,7 @@ fn process_vehicle_client_packets(
                             let reject_reason = re_plan.solution.reject_reason;
                             plan = re_plan;
                             v.cached_indirect_plan = Some(plan.clone());
-                            if !re_msg.feasible {
+                            if !solution_allows_execution(&plan.solution) {
                                 v.last_pushed_aim_bloom = v.aim_bloom;
                                 v.last_indirect_solution_push_s =
                                     (v.tick_counter as f32) * FIXED_TICK_DT_S;
@@ -3004,15 +3055,7 @@ fn process_vehicle_client_packets(
                                     &ServerMessage::IndirectSolution(re_msg),
                                 );
                                 let crew = crew_sessions_of(&v, &players);
-                                if reject_reason == IndirectRejectReason::ObstacleBlocked {
-                                    send_crew_voice(
-                                        &mut packets,
-                                        &crew,
-                                        v.id,
-                                        v.chassis.pos,
-                                        CrewVoiceKind::TargetBlocked,
-                                    );
-                                } else if reject_reason == IndirectRejectReason::CabHazard {
+                                if reject_reason == IndirectRejectReason::CabHazard {
                                     send_crew_voice(
                                         &mut packets,
                                         &crew,
@@ -3022,6 +3065,24 @@ fn process_vehicle_client_packets(
                                     );
                                 }
                                 continue;
+                            }
+                            if reject_reason == IndirectRejectReason::ObstacleBlocked {
+                                v.last_pushed_aim_bloom = v.aim_bloom;
+                                v.last_indirect_solution_push_s =
+                                    (v.tick_counter as f32) * FIXED_TICK_DT_S;
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    requester_session,
+                                    &ServerMessage::IndirectSolution(re_msg.clone()),
+                                );
+                                let crew = crew_sessions_of(&v, &players);
+                                send_crew_voice(
+                                    &mut packets,
+                                    &crew,
+                                    v.id,
+                                    v.chassis.pos,
+                                    CrewVoiceKind::TargetBlocked,
+                                );
                             }
                             v.active_charge_index = re_msg.resolved_charge;
                             false
@@ -3053,7 +3114,7 @@ fn process_vehicle_client_packets(
                                 },
                             );
                             let reject_reason = re_plan.solution.reject_reason;
-                            if re_msg.feasible {
+                            if solution_allows_execution(&re_plan.solution) {
                                 v.active_charge_index = re_msg.resolved_charge;
                             }
                             plan = re_plan;
@@ -3066,17 +3127,9 @@ fn process_vehicle_client_packets(
                                 requester_session,
                                 &ServerMessage::IndirectSolution(re_msg),
                             );
-                            if !plan.solution.feasible {
+                            if !solution_allows_execution(&plan.solution) {
                                 let crew = crew_sessions_of(&v, &players);
-                                if reject_reason == IndirectRejectReason::ObstacleBlocked {
-                                    send_crew_voice(
-                                        &mut packets,
-                                        &crew,
-                                        v.id,
-                                        v.chassis.pos,
-                                        CrewVoiceKind::TargetBlocked,
-                                    );
-                                } else if reject_reason == IndirectRejectReason::CabHazard {
+                                if reject_reason == IndirectRejectReason::CabHazard {
                                     send_crew_voice(
                                         &mut packets,
                                         &crew,
@@ -3086,6 +3139,16 @@ fn process_vehicle_client_packets(
                                     );
                                 }
                                 continue;
+                            }
+                            if reject_reason == IndirectRejectReason::ObstacleBlocked {
+                                let crew = crew_sessions_of(&v, &players);
+                                send_crew_voice(
+                                    &mut packets,
+                                    &crew,
+                                    v.id,
+                                    v.chassis.pos,
+                                    CrewVoiceKind::TargetBlocked,
+                                );
                             }
                             v.want_deploy = true;
                             true
@@ -3121,6 +3184,20 @@ fn process_vehicle_client_packets(
                             continue;
                         };
 
+                        let pin_blooms: Vec<f32> = if plan.request.mode == MODE_MLRS_MULTI_TARGET {
+                            let max_t = spec
+                                .indirect_fire
+                                .as_ref()
+                                .map_or(1, |i| usize::from(i.max_targets.max(1)));
+                            v.himars_pin_locks = reconcile_himars_pin_locks(
+                                &v.himars_pin_locks,
+                                &plan.request,
+                                max_t,
+                            );
+                            v.himars_pin_locks.iter().map(|(_, b)| *b).collect()
+                        } else {
+                            Vec::new()
+                        };
                         if let Some(order) = build_indirect_order(
                             spec,
                             shell,
@@ -3131,6 +3208,7 @@ fn process_vehicle_client_packets(
                             awaiting_deploy,
                             jack_disabled,
                             v.aim_bloom,
+                            &pin_blooms,
                             avail_ammo,
                             Some(requester_session),
                             |a, b| {
@@ -3223,6 +3301,7 @@ fn process_vehicle_client_packets(
                 }
                 let requester_session = owner.0;
                 let spotter_key = u64::from(player_network_id(requester_session) as u32);
+                let spotter_own_unit_id = occ_opt.map(|o| o.vehicle_id);
                 let spotter_team = occ_opt
                     .and_then(|o| vehicles.get(o.vehicle_entity).ok())
                     .map_or(TEAM_FRIENDLY, |v| v.team_id);
@@ -3241,6 +3320,7 @@ fn process_vehicle_client_packets(
                     let feedback = intel.process_spot_request(
                         spotter_key,
                         spotter_team,
+                        spotter_own_unit_id,
                         msg,
                         &candidates,
                         &smokes,
@@ -3302,6 +3382,22 @@ fn process_vehicle_client_packets(
                         );
                     }
                 }
+            }
+            sector0_protocol::ClientMessage::StrategicViewCenter(msg) => {
+                let Ok((_, _, _, _, _, med)) = players.get(pkt.entity) else {
+                    continue;
+                };
+                if !msg.active || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+                    commands.entity(pkt.entity).remove::<StrategicCameraView>();
+                    continue;
+                }
+                let cx = msg.chunk_x.clamp(-1_875_000, 1_875_000);
+                let cz = msg.chunk_z.clamp(-1_875_000, 1_875_000);
+                let radius = msg.radius.clamp(3, 12);
+                commands.entity(pkt.entity).insert(StrategicCameraView {
+                    center: SectionPos::new(cx, 0, cz),
+                    radius,
+                });
             }
         }
     }
@@ -3499,7 +3595,9 @@ fn handle_seat_action(
             if let Ok((_, _, mut tf, _, _, _)) = players.get_mut(player) {
                 tf.set_if_neq(tf.with_translation(exit_pos));
             }
-            commands.entity(player).remove::<VehicleOccupant>();
+            commands
+                .entity(player)
+                .remove::<(VehicleOccupant, StrategicCameraView)>();
         }
         return;
     }
@@ -4863,10 +4961,36 @@ pub fn step_vehicles(
             && v.chassis.right_slip.abs() < 1e-3
             && step_aux.tick_broken.0.is_empty();
 
+        // Freeze vehicles over unloaded chunks so flying far away never drops tanks into the void.
+        let half = vehicle_hull_half_extents_m(spec);
+        let rot = v.chassis.rotation();
+        let support_y = (v.chassis.pos.y - 0.15).floor() as i32;
+        let corner_offsets = [
+            (-half.x * 0.7, -half.z * 0.7),
+            (half.x * 0.7, -half.z * 0.7),
+            (-half.x * 0.7, half.z * 0.7),
+            (half.x * 0.7, half.z * 0.7),
+        ];
+        let mut unloaded_freeze = !is_pos_chunk_loaded(&view, v.chassis.pos);
+        if !unloaded_freeze {
+            for (sx, sz) in corner_offsets {
+                let c = v.chassis.pos + (rot * glam::Vec3::new(sx, 0.0, sz)).as_dvec3();
+                if !is_block_chunk_loaded(&view, c.x.floor() as i32, support_y, c.z.floor() as i32)
+                {
+                    unloaded_freeze = true;
+                    break;
+                }
+            }
+        }
+        if unloaded_freeze && (chassis_sleeping || v.chassis.vel.length_squared() < 1e-4) {
+            v.chassis.vel = glam::DVec3::ZERO;
+        }
+
         // Periodically verify 4-corner ground support on sleeping hulls so manually mined pits wake immediately.
-        if chassis_sleeping && v.tick_counter.wrapping_add(v.id).is_multiple_of(4) {
-            let half = vehicle_hull_half_extents_m(spec);
-            let rot = v.chassis.rotation();
+        if !unloaded_freeze
+            && chassis_sleeping
+            && v.tick_counter.wrapping_add(v.id).is_multiple_of(4)
+        {
             let probe_query = CachedMcrsVoxelQuery::new(
                 McrsWorldVoxelQuery {
                     view: &view,
@@ -4875,13 +4999,7 @@ pub fn step_vehicles(
                 },
                 &mut solid_cache,
             );
-            let support_y = (v.chassis.pos.y - 0.15).floor() as i32;
-            for (sx, sz) in [
-                (-half.x * 0.7, -half.z * 0.7),
-                (half.x * 0.7, -half.z * 0.7),
-                (-half.x * 0.7, half.z * 0.7),
-                (half.x * 0.7, half.z * 0.7),
-            ] {
+            for (sx, sz) in corner_offsets {
                 let c = v.chassis.pos + (rot * glam::Vec3::new(sx, 0.0, sz)).as_dvec3();
                 if !probe_query.is_solid(c.x.floor() as i32, support_y, c.z.floor() as i32) {
                     chassis_sleeping = false;
@@ -4890,7 +5008,7 @@ pub fn step_vehicles(
             }
         }
 
-        if !chassis_sleeping {
+        if !unloaded_freeze && !chassis_sleeping {
             let query = CachedMcrsVoxelQuery::new(
                 McrsWorldVoxelQuery {
                     view: &view,
@@ -4916,7 +5034,8 @@ pub fn step_vehicles(
                 runtime_mods,
             );
         }
-        let chassis_changed = !chassis_sleeping
+        let chassis_changed = !unloaded_freeze
+            && !chassis_sleeping
             && ((v.chassis.pos - pre_chassis_pos).length_squared() > 1e-8
                 || (v.chassis.yaw_rad - pre_chassis_yaw).abs() > 1e-5
                 || (v.chassis.pitch_rad - pre_chassis_pitch).abs() > 1e-5
@@ -5308,6 +5427,16 @@ pub fn step_vehicles(
             .as_ref()
             .map_or(2.0, |i| i.aim_settle_time_s)
             .max(0.25);
+        if !v.himars_pin_locks.is_empty() {
+            let pin_decay = ((HIMARS_PIN_INITIAL_BLOOM - 1.0) / settle_s) * dt;
+            for (_, bloom) in &mut v.himars_pin_locks {
+                if !bloom.is_finite() {
+                    *bloom = 1.0;
+                } else {
+                    *bloom = (*bloom - pin_decay).max(1.0);
+                }
+            }
+        }
         if hull_moving || turret_slewing {
             let hull_rise = if hull_moving {
                 (post_horiz_speed * 0.25 + hull_yaw_rate * 1.2) * dt
@@ -5329,7 +5458,7 @@ pub fn step_vehicles(
             && let Some(requester_entity) = v.indirect_aim_requester
             && let Some(&requester_session) = owner_sessions.get(&requester_entity)
             && let Some(plan) = v.cached_indirect_plan.as_ref()
-            && plan.solution.feasible
+            && solution_allows_execution(&plan.solution)
         {
             let bloom_delta = (v.aim_bloom - v.last_pushed_aim_bloom).abs();
             let settled_snap = v.aim_bloom <= 1.0001 && v.last_pushed_aim_bloom > 1.0001;
@@ -5776,6 +5905,25 @@ pub fn step_vehicles(
                         .min(spawn_shell.propellant_charges.len().saturating_sub(1) as u8);
                 }
             }
+            // Stabilize unguided indirect salvo launch direction against chassis suspension recoil rock.
+            if w.role.is_primary()
+                && let Some((ref shot, _)) = indirect_shot
+                && !shot.guided
+            {
+                let base_world_yaw = if shot.target_world_yaw_rad.is_finite() {
+                    shot.target_world_yaw_rad
+                } else {
+                    v.chassis.yaw_rad + shot.target_hull_yaw_rad
+                };
+                let (launch_yaw, launch_pitch) = refine_indirect_muzzle_angles(
+                    spec,
+                    &spawn_shell,
+                    spawn_origin,
+                    shot,
+                    base_world_yaw,
+                );
+                fire_dir = aim_dir_from_yaw_pitch(launch_yaw, launch_pitch);
+            }
 
             if w.role.has_barrel_recoil() {
                 if firepower.barrel_ruptured {
@@ -5820,16 +5968,27 @@ pub fn step_vehicles(
                     && !shot.guided
                     && let Some(ind) = spec.indirect_fire.as_ref()
                 {
-                    let disp_mult = v.aim_bloom * deploy_outcome.dispersion_mult;
-                    fire_dir = apply_indirect_dispersion(
-                        fire_dir,
-                        ind.base_dispersion_mrad[0],
-                        ind.base_dispersion_mrad[1],
-                        disp_mult,
-                        shot_seed,
-                    );
+                    if let Some((az_mrad, el_mrad)) = shot.disp_scale_override {
+                        fire_dir =
+                            apply_indirect_dispersion(fire_dir, az_mrad, el_mrad, 1.0, shot_seed);
+                    } else {
+                        let locked_bloom = v
+                            .active_indirect_order
+                            .as_ref()
+                            .map_or(v.aim_bloom, |o| o.locked_aim_bloom);
+                        let disp_mult = locked_bloom * deploy_outcome.dispersion_mult;
+                        fire_dir = apply_indirect_dispersion(
+                            fire_dir,
+                            ind.base_dispersion_mrad[0],
+                            ind.base_dispersion_mrad[1],
+                            disp_mult,
+                            shot_seed,
+                        );
+                    }
                 }
-                v.aim_bloom = (v.aim_bloom + 0.65).clamp(1.0, MAX_AIM_BLOOM);
+                if indirect_shot.is_none() {
+                    v.aim_bloom = (v.aim_bloom + 0.65).clamp(1.0, MAX_AIM_BLOOM);
+                }
 
                 let base_recoil = w.recoil_impulse_kn_s.unwrap_or_else(|| {
                     (spawn_shell.mass_kg * spawn_shell.muzzle_velocity_mps * 1.45 / 1000.0)
@@ -5875,7 +6034,16 @@ pub fn step_vehicles(
                         .map_or_else(|| v.chassis.pos + fire_dir * 400.0, |s| s.aim_world);
                     (aim, 8.0)
                 };
-                build_active_guidance(&spawn_shell, target_world, expected_tof, shot_seed)
+                let pin_bloom = indirect_shot
+                    .as_ref()
+                    .map_or(1.0, |(shot, _)| shot.pin_bloom);
+                build_active_guidance(
+                    &spawn_shell,
+                    target_world,
+                    expected_tof,
+                    shot_seed,
+                    pin_bloom,
+                )
             } else {
                 None
             };
@@ -5947,6 +6115,7 @@ pub fn step_vehicles(
                 }
                 if clear_order {
                     v.active_indirect_order = None;
+                    v.aim_bloom = (v.aim_bloom + 0.65).clamp(1.0, MAX_AIM_BLOOM);
                 }
             }
         }
@@ -5969,20 +6138,6 @@ pub fn step_vehicles(
                         kind: VehicleCueKind::CookoffPop,
                         pos: pop_pos.to_array(),
                         intensity: 0.85,
-                    }),
-                );
-                let pop_tnt = 1.5_f32;
-                broadcast_sector0(
-                    &mut packets,
-                    sessions.iter().copied(),
-                    &ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
-                        origin: pop_pos.to_array(),
-                        tnt_eq_kg: pop_tnt,
-                        dir: [0.0, 1.0, 0.0],
-                        directivity: 0.0,
-                        source_kind: BLAST_SOURCE_EXPLOSION,
-                        max_radius_m: explosion_blast_max_radius_m(pop_tnt),
-                        emitted_tick: v.tick_counter,
                     }),
                 );
             }
@@ -6039,6 +6194,9 @@ pub fn step_vehicles(
             }
         }
         if let Some(mut detached) = v.detached_turret {
+            if !is_pos_chunk_loaded(&view, detached.pos) {
+                continue;
+            }
             let was_resting = detached.resting;
             // Wake perched turret immediately when its own knocked-out hull is shoved/bulldozed.
             if detached.resting && v.chassis.vel.length_squared() > 0.04 {
@@ -6538,6 +6696,201 @@ fn override_seated_player_pose(mut seated: SeatedPoseQuery<'_, '_>) {
     }
 }
 
+fn override_strategic_camera_chunk_view(
+    mut commands: Commands,
+    mut removed_strategic: RemovedComponents<StrategicCameraView>,
+    mut removed_occ: RemovedComponents<VehicleOccupant>,
+    dims: Query<&DimensionTypeConfig>,
+    mut players: StrategicViewPlayerQuery<'_, '_>,
+    player_views: Option<ResMut<Messages<PlayerView>>>,
+    viewer_positions: Option<ResMut<Messages<ViewerPosition>>>,
+) {
+    let unseated: HashSet<Entity> = removed_occ.read().collect();
+    let removed_cam: HashSet<Entity> = removed_strategic.read().collect();
+
+    let mut desired: Vec<(PlayerSession, ChunkTrackingView, DVec3, bool)> = Vec::new();
+    let mut overridden_sessions: HashSet<PlayerSession> = HashSet::new();
+    let mut any_view_changed = false;
+
+    for (entity, cam_opt, sent_view, transform, distance, in_dim, owner, med) in &mut players {
+        let Ok(type_config) = dims.get(in_dim.0) else {
+            continue;
+        };
+        let min_section_y = type_config.min_y >> SectionPos::BITS;
+        let max_section_y = min_section_y + type_config.section_count as i32 - 1;
+
+        match cam_opt {
+            Some(&cam) => {
+                let downed_or_unseated = unseated.contains(&entity)
+                    || med.is_some_and(|m| m.0.life_state != LifeState::Alive);
+                if downed_or_unseated {
+                    commands.entity(entity).remove::<StrategicCameraView>();
+                    let body_view = ChunkTrackingView::with_y_bounds(
+                        SectionPos::from(transform.translation),
+                        distance.distance.saturating_add(VIEW_MARGIN),
+                        distance.vert_distance + 1,
+                        min_section_y,
+                        max_section_y,
+                    );
+                    let changed = sent_view
+                        .map_unchanged(|s| &mut s.0)
+                        .set_if_neq(Some(body_view));
+                    any_view_changed |= changed;
+                    overridden_sessions.insert(owner.0);
+                    desired.push((owner.0, body_view, transform.translation, changed));
+                } else {
+                    let cam_view = ChunkTrackingView::with_y_bounds(
+                        cam.center,
+                        cam.radius
+                            .min(distance.distance)
+                            .saturating_add(VIEW_MARGIN),
+                        distance.vert_distance + 1,
+                        min_section_y,
+                        max_section_y,
+                    );
+                    let cam_pos = DVec3::new(
+                        (i64::from(cam.center.x) * 16 + 8) as f64,
+                        64.0,
+                        (i64::from(cam.center.z) * 16 + 8) as f64,
+                    );
+                    let changed = sent_view
+                        .map_unchanged(|s| &mut s.0)
+                        .set_if_neq(Some(cam_view));
+                    any_view_changed |= changed;
+                    overridden_sessions.insert(owner.0);
+                    desired.push((owner.0, cam_view, cam_pos, changed));
+                }
+            }
+            None if removed_cam.contains(&entity) => {
+                let body_view = ChunkTrackingView::with_y_bounds(
+                    SectionPos::from(transform.translation),
+                    distance.distance.saturating_add(VIEW_MARGIN),
+                    distance.vert_distance + 1,
+                    min_section_y,
+                    max_section_y,
+                );
+                let changed = sent_view
+                    .map_unchanged(|s| &mut s.0)
+                    .set_if_neq(Some(body_view));
+                any_view_changed |= changed;
+                overridden_sessions.insert(owner.0);
+                desired.push((owner.0, body_view, transform.translation, changed));
+            }
+            None => {}
+        }
+    }
+
+    if overridden_sessions.is_empty() {
+        return;
+    }
+
+    let mut stripped_views: HashSet<PlayerSession> = HashSet::new();
+    if let Some(mut views) = player_views
+        && (any_view_changed || !views.is_empty())
+    {
+        let mut kept: Vec<PlayerView> = Vec::new();
+        for msg in views.drain() {
+            if msg.view.is_some() && overridden_sessions.contains(&msg.session) {
+                stripped_views.insert(msg.session);
+            } else {
+                kept.push(msg);
+            }
+        }
+        views.write_batch(kept);
+        for &(session, view, _, changed) in &desired {
+            if changed || stripped_views.contains(&session) {
+                views.write(PlayerView {
+                    session,
+                    view: Some(view),
+                });
+            }
+        }
+    }
+
+    if let Some(mut positions) = viewer_positions
+        && (any_view_changed || !stripped_views.is_empty() || !positions.is_empty())
+    {
+        let mut stripped_pos: HashSet<PlayerSession> = HashSet::new();
+        let mut kept: Vec<ViewerPosition> = Vec::new();
+        for msg in positions.drain() {
+            if overridden_sessions.contains(&msg.session) {
+                stripped_pos.insert(msg.session);
+            } else {
+                kept.push(msg);
+            }
+        }
+        positions.write_batch(kept);
+        for &(session, _, position, changed) in &desired {
+            if changed || stripped_views.contains(&session) || stripped_pos.contains(&session) {
+                positions.write(ViewerPosition { session, position });
+            }
+        }
+    }
+}
+
+fn refine_indirect_muzzle_angles(
+    spec: &VehicleSpec,
+    shell: &sector0_data::ammo::ShellDef,
+    spawn_origin: glam::DVec3,
+    shot: &QueuedIndirectShot,
+    fallback_world_yaw: f32,
+) -> (f32, f32) {
+    let fallback = (fallback_world_yaw, shot.target_pitch_rad);
+    if !spawn_origin.is_finite()
+        || !shot.target_world.is_finite()
+        || !fallback_world_yaw.is_finite()
+        || !shot.target_pitch_rad.is_finite()
+    {
+        return fallback;
+    }
+    let hull_yaw_ref = fallback_world_yaw - shot.target_hull_yaw_rad;
+    let try_arc = |arc: IndirectArc| -> Option<(f32, f32, f32)> {
+        let input = IndirectSolveInput {
+            origin: spawn_origin,
+            target: shot.target_world,
+            hull_yaw_rad: hull_yaw_ref,
+            arc,
+            charge_index: Some(shot.charge_index),
+            is_deployed: true,
+            jack_disabled: false,
+            fcc_disabled: false,
+            aim_bloom: 1.0,
+        };
+        let sol = solve_indirect_ballistics(spec, shell, &input, |_, _| None);
+        if sol.feasible && sol.target_world_yaw_rad.is_finite() && sol.target_pitch_rad.is_finite()
+        {
+            let pitch_err = (sol.target_pitch_rad - shot.target_pitch_rad).abs();
+            if pitch_err < 0.08 {
+                return Some((sol.target_world_yaw_rad, sol.target_pitch_rad, pitch_err));
+            }
+        }
+        None
+    };
+
+    let primary = try_arc(shot.arc);
+    let allow_high = spec
+        .indirect_fire
+        .as_ref()
+        .is_none_or(|i| i.allow_high_angle);
+    let alt = if shot.arc == IndirectArc::Low && allow_high {
+        try_arc(IndirectArc::High)
+    } else {
+        None
+    };
+    match (primary, alt) {
+        (Some(a), Some(b)) => {
+            if b.2 < a.2 {
+                (b.0, b.1)
+            } else {
+                (a.0, a.1)
+            }
+        }
+        (Some(a), None) => (a.0, a.1),
+        (None, Some(b)) => (b.0, b.1),
+        (None, None) => fallback,
+    }
+}
+
 fn step_smoke_clouds(mut clouds: ResMut<SmokeClouds>) {
     let dt = FIXED_TICK_DT_S;
     for cloud in &mut clouds.0 {
@@ -6562,32 +6915,23 @@ fn step_tactical_intel(
     if !intel.tick(FIXED_TICK_DT_S) {
         return;
     }
-    let mut friendly_sessions = Vec::new();
-    let mut enemy_sessions = Vec::new();
-    let mut neutral_sessions = Vec::new();
+    let mut grouped_sessions: HashMap<(u8, Option<u32>), Vec<PlayerSession>> = HashMap::new();
     for (owner, occ_opt) in &players {
+        let own_veh = occ_opt.map(|o| o.vehicle_id);
         let team = occ_opt
             .and_then(|o| vehicles.get(o.vehicle_entity).ok())
             .map_or(TEAM_FRIENDLY, |v| v.team_id);
-        match team {
-            TEAM_FRIENDLY => friendly_sessions.push(owner.0),
-            TEAM_ENEMY => enemy_sessions.push(owner.0),
-            _ => neutral_sessions.push(owner.0),
-        }
+        grouped_sessions
+            .entry((team, own_veh))
+            .or_default()
+            .push(owner.0);
     }
-    if friendly_sessions.is_empty() && enemy_sessions.is_empty() && neutral_sessions.is_empty() {
+    if grouped_sessions.is_empty() {
         return;
     }
     let live_units = collect_spot_candidates(&catalog, vehicles.iter(), ragdoll_npcs.iter());
-    for (team, sessions) in [
-        (TEAM_FRIENDLY, friendly_sessions),
-        (TEAM_ENEMY, enemy_sessions),
-        (TEAM_NEUTRAL, neutral_sessions),
-    ] {
-        if sessions.is_empty() {
-            continue;
-        }
-        let snapshot = intel.build_tactical_snapshot(team, &live_units);
+    for ((team, own_veh), sessions) in grouped_sessions {
+        let snapshot = intel.build_tactical_snapshot(team, own_veh, &live_units);
         broadcast_sector0(
             &mut packets,
             sessions,
@@ -6733,5 +7077,130 @@ mod tests {
             assert!(sector0_protocol::encode_server(&spawn).is_ok());
             assert!(sector0_protocol::encode_server(&state).is_ok());
         }
+    }
+
+    #[test]
+    fn strategic_camera_view_overrides_chunk_view_without_dropping_other_players() {
+        let mut app = App::new();
+        app.add_message::<PlayerView>();
+        app.add_message::<ViewerPosition>();
+        app.add_systems(FixedUpdate, override_strategic_camera_chunk_view);
+
+        let dim = app
+            .world_mut()
+            .spawn(DimensionTypeConfig {
+                min_y: -64,
+                height: 384,
+                section_count: 24,
+            })
+            .id();
+        let s_artillery = PlayerSession(1);
+        let s_other = PlayerSession(2);
+
+        let p_artillery = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(s_artillery),
+                InDimension(dim),
+                Transform::from_translation(DVec3::new(0.0, 64.0, 0.0)),
+                PlayerViewDistance {
+                    distance: 10,
+                    vert_distance: 8,
+                },
+                SentChunkView(None),
+                StrategicCameraView {
+                    center: SectionPos::new(120, 0, -240),
+                    radius: 8,
+                },
+            ))
+            .id();
+        let _p_other = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(s_other),
+                InDimension(dim),
+                Transform::from_translation(DVec3::new(32.0, 64.0, 32.0)),
+                PlayerViewDistance {
+                    distance: 10,
+                    vert_distance: 8,
+                },
+                SentChunkView(None),
+            ))
+            .id();
+
+        // Simulate report_player_views emitting body views for both players on this tick.
+        let other_view =
+            ChunkTrackingView::with_y_bounds(SectionPos::new(2, 4, 2), 10 + VIEW_MARGIN, 9, -4, 19);
+        let stale_body_view =
+            ChunkTrackingView::with_y_bounds(SectionPos::new(0, 4, 0), 10 + VIEW_MARGIN, 9, -4, 19);
+        app.world_mut()
+            .resource_mut::<Messages<PlayerView>>()
+            .write_batch([
+                PlayerView {
+                    session: s_other,
+                    view: Some(other_view),
+                },
+                PlayerView {
+                    session: s_artillery,
+                    view: Some(stale_body_view),
+                },
+            ]);
+
+        app.world_mut().run_schedule(FixedUpdate);
+
+        let sent_cam = app
+            .world()
+            .get::<SentChunkView>(p_artillery)
+            .expect("SentChunkView")
+            .0
+            .expect("cam view set");
+        assert_eq!(sent_cam.center, SectionPos::new(120, 0, -240));
+        assert_eq!(sent_cam.distance, 8 + VIEW_MARGIN);
+
+        let views: Vec<PlayerView> = app
+            .world_mut()
+            .resource_mut::<Messages<PlayerView>>()
+            .drain()
+            .collect();
+        assert_eq!(
+            views.len(),
+            2,
+            "must keep other player + emit strategic view"
+        );
+        assert!(views.contains(&PlayerView {
+            session: s_other,
+            view: Some(other_view),
+        }));
+        assert!(views.contains(&PlayerView {
+            session: s_artillery,
+            view: Some(sent_cam),
+        }));
+        let positions: Vec<ViewerPosition> = app
+            .world_mut()
+            .resource_mut::<Messages<ViewerPosition>>()
+            .drain()
+            .collect();
+        assert!(positions.iter().any(|p| {
+            p.session == s_artillery
+                && (p.position - DVec3::new(120.0 * 16.0 + 8.0, 64.0, -240.0 * 16.0 + 8.0)).length()
+                    < 1e-6
+        }));
+
+        // Removing StrategicCameraView restores the player's body Transform chunk view!
+        app.world_mut()
+            .entity_mut(p_artillery)
+            .remove::<StrategicCameraView>();
+        app.world_mut().run_schedule(FixedUpdate);
+
+        let restored = app
+            .world()
+            .get::<SentChunkView>(p_artillery)
+            .expect("SentChunkView")
+            .0
+            .expect("restored body view");
+        assert_eq!(restored.center, SectionPos::new(0, 4, 0));
+        assert_eq!(restored.distance, 10 + VIEW_MARGIN);
     }
 }

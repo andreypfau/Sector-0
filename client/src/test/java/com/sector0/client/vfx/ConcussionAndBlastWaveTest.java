@@ -385,16 +385,21 @@ final class ConcussionAndBlastWaveTest {
 		assertNotNull(blitPass.getAsJsonObject("uniforms").getAsJsonArray("BlitConfig"));
 
 		// 3) Validate cinema_low/medium/high.json: no BOM, valid JSON, 57 vec4 on every Sector0ShaderData pass,
-		//    s0_atmosphere writes to "graded", and final pass is s0_concussion writing to "minecraft:main".
+		//    NO idle "graded" target or "s0_concussion" pass, and s0_atmosphere outputs directly to "minecraft:main".
 		for (String name : List.of("cinema_low.json", "cinema_medium.json", "cinema_high.json")) {
 			JsonObject root = readJsonNoBom(postDir.resolve(name));
-			assertTrue(root.getAsJsonObject("targets").has("graded"), name + " must declare graded target");
+			assertFalse(root.getAsJsonObject("targets").has("graded"), name + " must NOT declare idle graded target");
 			JsonArray passes = root.getAsJsonArray("passes");
 			assertNotNull(passes);
-			assertTrue(passes.size() >= 3);
+			assertTrue(passes.size() >= 2);
 
 			for (JsonElement elem : passes) {
 				JsonObject pass = elem.getAsJsonObject();
+				assertNotEquals(
+					"sector0:post/s0_concussion",
+					pass.get("fragment_shader").getAsString(),
+					name + " must NOT include idle s0_concussion pass"
+				);
 				if (pass.has("uniforms") && pass.getAsJsonObject("uniforms").has("Sector0ShaderData")) {
 					JsonArray ubo = pass.getAsJsonObject("uniforms").getAsJsonArray("Sector0ShaderData");
 					assertEquals(57, ubo.size(), name + " pass " + pass.get("fragment_shader") + " must declare 57 vec4s");
@@ -402,14 +407,9 @@ final class ConcussionAndBlastWaveTest {
 				}
 			}
 
-			JsonObject atmo = passes.get(passes.size() - 2).getAsJsonObject();
-			assertEquals("sector0:post/s0_atmosphere", atmo.get("fragment_shader").getAsString());
-			assertEquals("graded", atmo.get("output").getAsString());
-
 			JsonObject finalPass = passes.get(passes.size() - 1).getAsJsonObject();
-			assertEquals("sector0:post/s0_concussion", finalPass.get("fragment_shader").getAsString());
+			assertEquals("sector0:post/s0_atmosphere", finalPass.get("fragment_shader").getAsString());
 			assertEquals("minecraft:main", finalPass.get("output").getAsString());
-			assertNotEquals("minecraft:main", atmo.get("output").getAsString());
 		}
 	}
 

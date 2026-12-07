@@ -3,6 +3,7 @@ package com.sector0.client.net;
 import com.sector0.client.protocol.Sector0Codec;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.StrategicViewCenter;
 import com.sector0.client.protocol.Sector0ProtocolException;
 import com.sector0.client.state.ClientWorldState;
 import java.util.Objects;
@@ -60,7 +61,13 @@ public final class Sector0Network {
 	}
 
 	public static void send(ClientMessage msg) {
-		if (Minecraft.getInstance().getConnection() == null) {
+		Minecraft mc;
+		try {
+			mc = Minecraft.getInstance();
+		} catch (Throwable ignored) {
+			return;
+		}
+		if (mc == null || mc.getConnection() == null) {
 			return;
 		}
 		final byte[] bytes;
@@ -71,5 +78,9 @@ public final class Sector0Network {
 			return;
 		}
 		ClientPlayNetworking.send(new Sector0Payload(bytes));
+	}
+
+	public static void sendStrategicViewCenter(boolean active, int chunkX, int chunkZ, int radius) {
+		send(new StrategicViewCenter(active, chunkX, chunkZ, Math.clamp(radius, 0, 255)));
 	}
 }

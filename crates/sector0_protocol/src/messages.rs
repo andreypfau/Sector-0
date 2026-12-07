@@ -35,6 +35,9 @@ pub const BLAST_SOURCE_EXPLOSION: u8 = 0;
 pub const BLAST_SOURCE_CANNON_MUZZLE: u8 = 1;
 pub const BLAST_SOURCE_BACKBLAST: u8 = 2;
 
+/// Client-to-server wire discriminant for `StrategicViewCenterMsg` (`0x20`).
+pub const CLIENT_MSG_STRATEGIC_VIEW_CENTER: u8 = 0x20;
+
 /// Optic sensor mode requested by the client.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -339,6 +342,7 @@ pub enum ClientMessage {
     ManualQuadrantInput(ManualQuadrantInputMsg),
     SpotTargetRequest(SpotTargetRequestMsg),
     MapTilesRequest(MapTilesRequestMsg),
+    StrategicViewCenter(StrategicViewCenterMsg),
 }
 
 /// Server-to-client messages on `sector0:v1`.
@@ -717,6 +721,15 @@ pub struct MapTileRequestEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapTilesRequestMsg {
     pub tiles: Vec<MapTileRequestEntry>,
+}
+
+/// Strategic satellite map chunk-streaming center override (`0x20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrategicViewCenterMsg {
+    pub active: bool,
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub radius: u8,
 }
 
 /// Scheduled shot entry within an MRSI sequence.

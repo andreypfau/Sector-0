@@ -710,9 +710,9 @@ class GeoAndTrackSolverTest {
 			var poseSmall = Sector0WorldRenderer.computeDriverCabPose(geo, spec, steerRight15, driverSeat, (float) Math.toRadians(15.0));
 			float maxReachM = Sector0WorldRenderer.DRIVER_ARM_UPPER_LEN_M + Sector0WorldRenderer.DRIVER_ARM_FORE_LEN_M;
 
-			// Symmetric 10-and-2 at steer == 0.
+			// Symmetric 9-and-3 wide grip at steer == 0.
 			assertEquals(poseRest.leftGripHullM().y, poseRest.rightGripHullM().y, 1e-4f,
-				specId + ": hands must rest symmetrically at 10-and-2 when straight ahead");
+				specId + ": hands must rest symmetrically at 9-and-3 when straight ahead");
 			assertTrue(poseSmall.leftGripHullM().y > poseRest.leftGripHullM().y + 0.025f,
 				specId + ": clockwise right steer must lift driver's left hand grip upward");
 			assertTrue(poseSmall.rightGripHullM().y < poseRest.rightGripHullM().y - 0.025f,
@@ -729,10 +729,17 @@ class GeoAndTrackSolverTest {
 				if (rHand.regripping() && rHand.zLiftU() > 0.5f) sawRightRegrip = true;
 
 				var p = Sector0WorldRenderer.computeDriverCabPose(geo, spec, rest, driverSeat, (float) Math.toRadians(deg));
-				assertTrue(p.leftGripHullM().y > pivotHull.y,
-					specId + ": left hand must never wrap upside-down below hub at deg=" + deg + ", y=" + p.leftGripHullM().y + " hub=" + pivotHull.y);
-				assertTrue(p.rightGripHullM().y > pivotHull.y,
-					specId + ": right hand must never wrap upside-down below hub at deg=" + deg + ", y=" + p.rightGripHullM().y + " hub=" + pivotHull.y);
+				if (!lHand.regripping() && !rHand.regripping()) {
+					float angSepDeg = Math.abs(rHand.clockAngleDeg() - lHand.clockAngleDeg());
+					if (angSepDeg > 180.0f) {
+						angSepDeg = 360.0f - angSepDeg;
+					}
+					assertTrue(angSepDeg >= 54.0f,
+						specId + ": hands gripping simultaneously must stay >= 54 deg apart at deg=" + deg + ", sep=" + angSepDeg);
+					float gripChordM = p.leftGripHullM().distance(p.rightGripHullM());
+					assertTrue(gripChordM >= 0.18f,
+						specId + ": gripping hand 3D chord must be >= 0.18 m at deg=" + deg + ", chord=" + gripChordM);
+				}
 				float leftDist = p.leftShoulderHullM().distance(p.leftGripHullM());
 				float rightDist = p.rightShoulderHullM().distance(p.rightGripHullM());
 				assertTrue(leftDist <= maxReachM,

@@ -66,11 +66,11 @@ public abstract class GameRendererMixin {
 		}
 		if (this.minecraft.level != null) {
 			Identifier cinema = Sector0ShaderBridge.resolveActivePostEffect(this.minecraft, flirActive, nvgActive);
-			if (cinema != null) {
-				if (!this.requestedPostEffects.contains(cinema)) {
-					this.requestedPostEffects.add(cinema);
-				}
-			} else if (ConcussionController.shared().isActive()) {
+			if (cinema != null && !this.requestedPostEffects.contains(cinema)) {
+				this.requestedPostEffects.add(cinema);
+			}
+			// Chain standalone concussion post-effect only while concussion is active (zero extra FBO when idle).
+			if (ConcussionController.shared().isActive()) {
 				Identifier conc = Sector0ShaderBridge.resolveConcussionFallbackPostEffect(this.minecraft, flirActive, nvgActive);
 				if (conc != null && !this.requestedPostEffects.contains(conc)) {
 					this.requestedPostEffects.add(conc);

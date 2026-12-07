@@ -24,6 +24,7 @@ import com.sector0.client.model.VehicleSpec.ModuleDef;
 import com.sector0.client.model.VehicleSpec.ModuleKind;
 import com.sector0.client.model.VehicleSpec.WheelDef;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -108,6 +109,58 @@ public final class VehicleXRayPipRenderer {
 	private VehicleXRayPipRenderer() {
 	}
 
+	public static float quantizeAngleRad(float rad, float stepDeg) {
+		if (!Float.isFinite(rad) || !Float.isFinite(stepDeg) || stepDeg <= 0.0f) {
+			return 0.0f;
+		}
+		float stepRad = (float) Math.toRadians(stepDeg);
+		return Math.round(rad / stepRad) * stepRad;
+	}
+
+	public static float quantizeStep(float value, float step) {
+		if (!Float.isFinite(value) || !Float.isFinite(step) || step <= 0.0f) {
+			return 0.0f;
+		}
+		return Math.round(value / step) * step;
+	}
+
+	public static float[] quantizeOffsets(float[] offsets, float step) {
+		if (offsets == null || offsets.length == 0) {
+			return offsets;
+		}
+		float[] out = new float[offsets.length];
+		for (int i = 0; i < offsets.length; i++) {
+			out[i] = quantizeStep(offsets[i], step);
+		}
+		return out;
+	}
+
+	private static boolean floatArrayListEquals(List<float[]> a, List<float[]> b) {
+		if (a == b) {
+			return true;
+		}
+		if (a == null || b == null || a.size() != b.size()) {
+			return false;
+		}
+		for (int i = 0; i < a.size(); i++) {
+			if (!Arrays.equals(a.get(i), b.get(i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static int floatArrayListHashCode(List<float[]> list) {
+		if (list == null) {
+			return 0;
+		}
+		int h = 1;
+		for (float[] arr : list) {
+			h = 31 * h + Arrays.hashCode(arr);
+		}
+		return h;
+	}
+
 	public record HitcamBallistics(
 		float[] incomingStartHull,
 		float[] entryHull,
@@ -118,6 +171,29 @@ public final class VehicleXRayPipRenderer {
 		float entryFlashAlpha,
 		float spallProgress
 	) {
+		@Override
+		public boolean equals(Object o) {
+			if (this == o) return true;
+			if (!(o instanceof HitcamBallistics other)) return false;
+			return Float.compare(shellProgress, other.shellProgress) == 0
+				&& Float.compare(entryFlashAlpha, other.entryFlashAlpha) == 0
+				&& Float.compare(spallProgress, other.spallProgress) == 0
+				&& Arrays.equals(incomingStartHull, other.incomingStartHull)
+				&& Arrays.equals(entryHull, other.entryHull)
+				&& floatArrayListEquals(pathHull, other.pathHull)
+				&& Objects.equals(spallRaysHull, other.spallRaysHull)
+				&& Arrays.equals(apheBurstHull, other.apheBurstHull);
+		}
+
+		@Override
+		public int hashCode() {
+			int h = Objects.hash(spallRaysHull, shellProgress, entryFlashAlpha, spallProgress);
+			h = 31 * h + Arrays.hashCode(incomingStartHull);
+			h = 31 * h + Arrays.hashCode(entryHull);
+			h = 31 * h + floatArrayListHashCode(pathHull);
+			h = 31 * h + Arrays.hashCode(apheBurstHull);
+			return h;
+		}
 	}
 
 	public record SceneData(
@@ -165,6 +241,40 @@ public final class VehicleXRayPipRenderer {
 				leftTrackTier, rightTrackTier, viewYawRad, viewPitchRad,
 				masterAlpha, hitcamMode, ballistics, Map.of()
 			);
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			if (this == o) return true;
+			if (!(o instanceof SceneData other)) return false;
+			return Float.compare(leftTrackDist, other.leftTrackDist) == 0
+				&& Float.compare(rightTrackDist, other.rightTrackDist) == 0
+				&& Float.compare(viewYawRad, other.viewYawRad) == 0
+				&& Float.compare(viewPitchRad, other.viewPitchRad) == 0
+				&& Float.compare(masterAlpha, other.masterAlpha) == 0
+				&& hitcamMode == other.hitcamMode
+				&& Objects.equals(assets, other.assets)
+				&& Objects.equals(hullBones, other.hullBones)
+				&& Arrays.equals(leftWheelOffsets, other.leftWheelOffsets)
+				&& Arrays.equals(rightWheelOffsets, other.rightWheelOffsets)
+				&& Objects.equals(bounds, other.bounds)
+				&& Objects.equals(internalBoxes, other.internalBoxes)
+				&& leftTrackTier == other.leftTrackTier
+				&& rightTrackTier == other.rightTrackTier
+				&& Objects.equals(ballistics, other.ballistics)
+				&& Objects.equals(boneDamageTiers, other.boneDamageTiers);
+		}
+
+		@Override
+		public int hashCode() {
+			int h = Objects.hash(
+				assets, hullBones, leftTrackDist, rightTrackDist, bounds, internalBoxes,
+				leftTrackTier, rightTrackTier, viewYawRad, viewPitchRad, masterAlpha,
+				hitcamMode, ballistics, boneDamageTiers
+			);
+			h = 31 * h + Arrays.hashCode(leftWheelOffsets);
+			h = 31 * h + Arrays.hashCode(rightWheelOffsets);
+			return h;
 		}
 	}
 
@@ -260,9 +370,19 @@ public final class VehicleXRayPipRenderer {
 	}
 
 	public static final class OwnTankHologramRenderer extends PictureInPictureRenderer<OwnTankHologramState> {
+		private SceneData lastRenderedScene;
+		private float lastRenderedScale = Float.NaN;
+
 		@Override
 		public Class<OwnTankHologramState> getRenderStateClass() {
 			return OwnTankHologramState.class;
+		}
+
+		@Override
+		protected boolean textureIsReadyToBlit(OwnTankHologramState state) {
+			return lastRenderedScene != null
+				&& Float.compare(lastRenderedScale, state.scale()) == 0
+				&& Objects.equals(lastRenderedScene, state.scene());
 		}
 
 		@Override
@@ -277,6 +397,15 @@ public final class VehicleXRayPipRenderer {
 			SubmitNodeCollector collector
 		) {
 			renderXRayScene(state.scene(), poseStack, collector);
+			lastRenderedScene = state.scene();
+			lastRenderedScale = state.scale();
+		}
+
+		@Override
+		public void close() {
+			lastRenderedScene = null;
+			lastRenderedScale = Float.NaN;
+			super.close();
 		}
 
 		@Override
@@ -286,9 +415,19 @@ public final class VehicleXRayPipRenderer {
 	}
 
 	public static final class XRayHitcamRenderer extends PictureInPictureRenderer<XRayHitcamState> {
+		private SceneData lastRenderedScene;
+		private float lastRenderedScale = Float.NaN;
+
 		@Override
 		public Class<XRayHitcamState> getRenderStateClass() {
 			return XRayHitcamState.class;
+		}
+
+		@Override
+		protected boolean textureIsReadyToBlit(XRayHitcamState state) {
+			return lastRenderedScene != null
+				&& Float.compare(lastRenderedScale, state.scale()) == 0
+				&& Objects.equals(lastRenderedScene, state.scene());
 		}
 
 		@Override
@@ -303,6 +442,15 @@ public final class VehicleXRayPipRenderer {
 			SubmitNodeCollector collector
 		) {
 			renderXRayScene(state.scene(), poseStack, collector);
+			lastRenderedScene = state.scene();
+			lastRenderedScale = state.scale();
+		}
+
+		@Override
+		public void close() {
+			lastRenderedScene = null;
+			lastRenderedScale = Float.NaN;
+			super.close();
 		}
 
 		@Override

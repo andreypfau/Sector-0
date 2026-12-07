@@ -14,12 +14,13 @@ use mcrs_minecraft_engine_world::session::Owner;
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_game_mode::PlayerGameMode;
 use mcrs_minecraft_protocol::VarInt;
 use mcrs_minecraft_protocol_game::LpVec3;
 use mcrs_minecraft_protocol_game::clientbound::ClientboundSetEntityMotion;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
-use mcrs_minecraft_volume::BlockVolume;
-use mcrs_voxel::{BlockPos, BlockStateId};
+use mcrs_minecraft_volume::{Access, BlockVolume, Volume};
+use mcrs_voxel::{BlockPos, BlockStateId, SectionPos};
 use sector0_destruct::{
     BlockStrengthClass, DecalKind, DestructWorldQuery, SectorRestoreJournal, resolve_he_explosion,
     resolve_ramming,
@@ -31,7 +32,7 @@ use sector0_protocol::messages::{
 
 use crate::add_dimension_scoped_plugin;
 use crate::map_atlas::MapSurfaceAtlas;
-use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
+use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent, is_invulnerable_gamemode};
 use crate::net_bridge::broadcast_sector0;
 use crate::npc_plugin::{RagdollNpc, apply_blast_splash_to_npc};
 use crate::vehicle_plugin::VehicleOccupant;
@@ -100,6 +101,21 @@ impl Plugin for Sector0DestructPlugin {
 
 fn clear_tick_broken_blocks(mut broken: ResMut<TickBrokenBlocks>) {
     broken.0.clear();
+}
+
+pub fn is_block_chunk_loaded(view: &DimensionView<'_>, bx: i32, by: i32, bz: i32) -> bool {
+    view.access(SectionPos::from(BlockPos::new(bx, by, bz))) != Access::Unloaded
+}
+
+pub fn is_pos_chunk_loaded(view: &DimensionView<'_>, pos: glam::DVec3) -> bool {
+    if !pos.is_finite() {
+        return false;
+    }
+    let bx = pos.x.floor() as i32;
+    let by = pos.y.floor() as i32;
+    let bz = pos.z.floor() as i32;
+    is_block_chunk_loaded(view, bx, by, bz)
+        && is_block_chunk_loaded(view, bx, by.saturating_sub(1), bz)
 }
 
 pub fn is_block_solid(
@@ -338,6 +354,7 @@ type SplashPlayerQuery<'w, 's> = Query<
     (
         Entity,
         &'static Owner,
+        Option<&'static PlayerGameMode>,
         &'static Transform,
         &'static PlayerMedical,
         Option<&'static mut Velocity>,
@@ -469,8 +486,11 @@ pub(crate) fn process_explosions(
             && req.blast_power > 0.0
         {
             let outer_radius = req.blast_radius_m * 1.5;
-            for (p_entity, owner, tf, med, velocity_opt) in &mut unseated_players {
-                if req.exclude_player == Some(p_entity) || med.0.life_state == LifeState::Dead {
+            for (p_entity, owner, gm, tf, med, velocity_opt) in &mut unseated_players {
+                if req.exclude_player == Some(p_entity)
+                    || med.0.life_state == LifeState::Dead
+                    || is_invulnerable_gamemode(gm)
+                {
                     continue;
                 }
                 let torso_y = if matches!(med.0.life_state, LifeState::Downed { .. }) {

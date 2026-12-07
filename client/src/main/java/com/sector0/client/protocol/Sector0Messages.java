@@ -353,7 +353,7 @@ public final class Sector0Messages {
 	public sealed interface ClientMessage permits
 		VehicleInput, SeatAction, LrfPing, SmokeDeploy, FireExtinguisher,
 		DeployToggle, IndirectAimRequest, IndirectFireOrder, ManualQuadrantInput,
-		SpotTargetRequest, MapTilesRequest {
+		SpotTargetRequest, MapTilesRequest, StrategicViewCenter {
 	}
 
 	public record VehicleInput(
@@ -574,6 +574,9 @@ public final class Sector0Messages {
 		public MapTilesRequest {
 			tiles = List.copyOf(Objects.requireNonNull(tiles, "tiles"));
 		}
+	}
+
+	public record StrategicViewCenter(boolean active, int chunkX, int chunkZ, int radius) implements ClientMessage {
 	}
 
 	public sealed interface ServerMessage permits

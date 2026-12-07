@@ -588,8 +588,24 @@ public final class Sector0AudioEngine {
 		for (VehicleClientEntity entity : worldState.vehicles()) {
 			int vid = entity.vehicleId();
 			seenIds.add(vid);
-			VehicleLoops loops = loopsByVehicle.computeIfAbsent(vid, k -> new VehicleLoops());
 			VehicleState curr = entity.currState();
+			boolean isInside = vid == localVehicleId;
+			double[] pos = curr.pos();
+			double sx = pos[0];
+			double sy = pos[1] + 1.25;
+			double sz = pos[2];
+
+			// Cull non-local vehicle loop sources beyond 130 m where OpenAL attenuation is already ~0.
+			if (!isInside && distanceToListener(client, sx, sy, sz) > 130.0) {
+				VehicleLoops existing = loopsByVehicle.get(vid);
+				if (existing != null) {
+					existing.stopAll(soundManager);
+					existing.turretSampled = false;
+				}
+				continue;
+			}
+
+			VehicleLoops loops = loopsByVehicle.computeIfAbsent(vid, k -> new VehicleLoops());
 
 			float turretAngSpeed = 0.0f;
 			if (loops.turretSampled) {
@@ -607,7 +623,6 @@ public final class Sector0AudioEngine {
 			boolean blowoutVenting = (curr.flags() & Sector0Flags.FLAG_BLOWOUT_VENTING) != 0;
 			boolean fireActive = (curr.flags() & Sector0Flags.FLAG_FIRE_ACTIVE) != 0;
 			boolean repairing = (curr.flags() & Sector0Flags.FLAG_REPAIRING) != 0;
-			boolean isInside = vid == localVehicleId;
 			VehicleLoopMix mix = computeLoopMix(
 				curr.engineRpm(), speedMps, slip, turretAngSpeed, blowoutVenting, fireActive, isInside, entity.isKnockedOut()
 			);
@@ -615,11 +630,6 @@ public final class Sector0AudioEngine {
 			loops.traverseEnv = stepTraverseEnvelope(
 				loops.traverseEnv, turretAngSpeed, isInside, entity.isKnockedOut(), TICK_DT_S
 			);
-
-			double[] pos = curr.pos();
-			double sx = pos[0];
-			double sy = pos[1] + 1.25;
-			double sz = pos[2];
 
 			VehicleSpec spec = resolveSpec(entity.specId());
 			EngineKind engineKind = spec != null ? spec.mobility().engineKind() : EngineKind.TURBINE;

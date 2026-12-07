@@ -68,6 +68,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.OrderedSubmitNodeCollector;
 import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.oit.OitStage;
 import net.minecraft.client.renderer.pipeline.RenderPipelines;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
@@ -82,6 +83,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.PlayerModelType;
 import net.minecraft.world.entity.player.PlayerSkin;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
@@ -102,13 +104,16 @@ public final class Sector0WorldRenderer {
 	private static final int FLIR_WRECK_TINT = 0xFF787878;
 	public static final float DRIVER_ARM_UPPER_LEN_M = 0.28f;
 	public static final float DRIVER_ARM_FORE_LEN_M = 0.28f;
-	private static final float STEERING_RIM_RADIUS_U = 2.85f;
+	private static final float STEERING_RIM_RADIUS_U = 3.45f;
 	private static final float STEERING_RIM_BASE_Z_U = 1.05f;
-	private static final float STEERING_REGRIP_LIFT_Z_U = 1.6f;
-	private static final float STEERING_REGRIP_PERIOD_DEG = 95.0f;
-	private static final float STEERING_GRIP_FRACTION = 0.72f;
-	private static final float STEERING_REST_ANGLE_DEG = 56.0f;
-	private static final float STEERING_FIRST_REGRIP_DEG = 18.0f;
+	private static final float STEERING_REGRIP_LIFT_Z_U = 2.2f;
+	private static final float STEERING_REGRIP_PERIOD_DEG = 116.0f;
+	private static final float STEERING_GRIP_FRACTION = 0.74f;
+	private static final float STEERING_REST_ANGLE_DEG = 88.0f;
+	private static final float STEERING_FIRST_REGRIP_DEG = 20.0f;
+	private static final double VEHICLE_CULL_RADIUS_M = 9.5;
+	private static final double VEHICLE_CULL_MIN_DIST_SQ = 144.0;
+	private static final double ROCKET_POD_LOD_DIST_SQ = 35.0 * 35.0;
 	private static final float SKIN_ATLAS_SIZE = 64.0f;
 	private static final float ROCKET_PLUME_RAMP_S = 0.10f;
 	private static final double ROCKET_PLUME_RAMP_DIST_M = 2.2;
@@ -395,17 +400,47 @@ public final class Sector0WorldRenderer {
 			entity.stepDoorAnimations(doorDtS, wallNowMs);
 		}
 		SolidBlockQuery solidQuery = level != null ? new LevelSolidBlockQuery(level) : (x, y, z) -> false;
+		Frustum cullFrustum = camState.cullFrustum;
+		int localVehicleId = worldState.localSeat().map(SeatBinding::vehicleId).orElse(Integer.MIN_VALUE);
 
 		for (VehicleClientEntity entity : vehicles) {
 			if (strategicViewActive
 				&& !ArtilleryStrategicCamera.isVehicleVisibleInStrategicView(entity.vehicleId(), worldState)) {
 				continue;
 			}
-			VehicleAssets va = assets.get(entity.specId());
 			SnapshotBracket bracket = entity.sampleAtFrameNs(frameNs);
 			VehicleState prev = bracket.prev();
 			VehicleState curr = bracket.next();
 			float alpha = bracket.alpha();
+			double roughX = InterpolationMath.lerp(prev.pos()[0], curr.pos()[0], alpha);
+			double roughY = InterpolationMath.lerp(prev.pos()[1], curr.pos()[1], alpha);
+			double roughZ = InterpolationMath.lerp(prev.pos()[2], curr.pos()[2], alpha);
+			double cdx = roughX - cam.x;
+			double cdy = (roughY + 1.5) - cam.y;
+			double cdz = roughZ - cam.z;
+			double distSq = cdx * cdx + cdy * cdy + cdz * cdz;
+			if (entity.vehicleId() != localVehicleId
+				&& distSq >= VEHICLE_CULL_MIN_DIST_SQ
+				&& cullFrustum != null
+				&& !cullFrustum.isVisible(new AABB(
+					roughX - VEHICLE_CULL_RADIUS_M, roughY + 1.5 - VEHICLE_CULL_RADIUS_M, roughZ - VEHICLE_CULL_RADIUS_M,
+					roughX + VEHICLE_CULL_RADIUS_M, roughY + 1.5 + VEHICLE_CULL_RADIUS_M, roughZ + VEHICLE_CULL_RADIUS_M
+				))) {
+				entity.detachedTurretSim().ifPresent(turret -> {
+					double tx = InterpolationMath.lerp(turret.prevX(), turret.x(), partialTick);
+					double ty = InterpolationMath.lerp(turret.prevY(), turret.y(), partialTick);
+					double tz = InterpolationMath.lerp(turret.prevZ(), turret.z(), partialTick);
+					if (cullFrustum.isVisible(new AABB(tx - 4.5, ty - 4.5, tz - 4.5, tx + 4.5, ty + 4.5, tz + 4.5))) {
+						submitDetachedTurret(
+							poseStack, collector, translucentOrder, assets.get(entity.specId()), turret,
+							prev.barrelHeat(), curr.barrelHeat(), alpha,
+							partialTick, cam, flirActive, level, curr.destroyedDecoMask()
+						);
+					}
+				});
+				continue;
+			}
+			VehicleAssets va = assets.get(entity.specId());
 			InterpolatedVehiclePose interp = interpolateBracket(entity, va, bracket, frameNs);
 			double vx = interp.x();
 			double vy = interp.y();
@@ -481,7 +516,7 @@ public final class Sector0WorldRenderer {
 
 			submitRocketPodTubes(
 				poseStack, collector, entity, va, curr, hullBones, unitsPerMeter,
-				vehicleLight, flirActive, cullRole
+				vehicleLight, flirActive, cullRole, distSq
 			);
 
 			if (rupturedBone != null) {
@@ -624,9 +659,9 @@ public final class Sector0WorldRenderer {
 	}
 
 	/**
-	 * Evaluates a periodic hand-over-hand steering-wheel rim target (95 deg cycle, 72% locked grip / 28% lifted
-	 * regrip, left and right hands staggered 180 deg out of phase). Both hands rest symmetrically at 10-and-2
-	 * when straight ahead and stay strictly in the upper wheel arc across +/-260 deg full lock.
+	 * Evaluates a periodic wide hand-over-hand steering-wheel rim target (116 deg cycle, 74% locked grip / 26% lifted
+	 * regrip, left and right hands staggered 180 deg out of phase). Both hands rest symmetrically at 9-and-3 (+/-88 deg)
+	 * when straight ahead and maintain >=60 deg separation while both gripping across +/-260 deg full lock.
 	 */
 	public static SteeringHandTarget evaluateHandOverHandTarget(float steeringSpinDeg, boolean leftHand) {
 		float spin = Float.isFinite(steeringSpinDeg) ? steeringSpinDeg : 0.0f;
@@ -1437,7 +1472,8 @@ public final class Sector0WorldRenderer {
 		float unitsPerMeter,
 		int vehicleLight,
 		boolean flirActive,
-		FirstPersonOpticRole cullRole
+		FirstPersonOpticRole cullRole,
+		double distSq
 	) {
 		List<WeaponDef> weapons = va.spec().weapons();
 		boolean anyPod = false;
@@ -1478,7 +1514,7 @@ public final class Sector0WorldRenderer {
 				poseStack,
 				RenderTypes.entityCutoutCull(whiteTex),
 				(pose, vc) -> emitRocketPodTubes(
-					pose, vc, boneHullMat, unitsPerMeter, slots, tubeMask, vehicleLight, flirActive, knockedOut
+					pose, vc, boneHullMat, unitsPerMeter, slots, tubeMask, vehicleLight, flirActive, knockedOut, distSq
 				)
 			);
 		}
@@ -1493,7 +1529,8 @@ public final class Sector0WorldRenderer {
 		long tubeMask,
 		int packedLight,
 		boolean flirActive,
-		boolean knockedOut
+		boolean knockedOut,
+		double distSq
 	) {
 		Matrix4f worldMat = new Matrix4f(pose.pose()).mul(boneHullMat);
 		Matrix3f boneRot = new Matrix3f().set(boneHullMat);
@@ -1511,6 +1548,7 @@ public final class Sector0WorldRenderer {
 		int nozzleBell = flirActive ? 0xFFDADADA : (knockedOut ? multiplyRgb(0xFF70767E, 0.45f) : 0xFF70767E);
 		int nozzleCap = flirActive ? 0xFFE4E4E4 : (knockedOut ? multiplyRgb(0xFF889098, 0.45f) : 0xFF889098);
 		int nozzleThroat = flirActive ? 0xFF989898 : 0xFF282B30;
+		boolean farLod = distSq > ROCKET_POD_LOD_DIST_SQ;
 
 		for (RocketTubeSlot slot : slots) {
 			float cx = slot.cx();
@@ -1519,6 +1557,18 @@ public final class Sector0WorldRenderer {
 			float rz = slot.rearZ();
 			float r = slot.radiusU();
 			boolean loaded = ((tubeMask >>> slot.tubeIndex()) & 1L) != 0L;
+
+			if (farLod) {
+				// Medium/far LOD (>35 m): 2 crisp quads per tube (30x fewer verts than full 8-sided warheads).
+				if (loaded) {
+					emitTubeSimpleQuad(vc, worldMat, normalMat, cx, cy, fz - 0.10f, r * 0.80f, true, oliveBody, packedLight, pos, norm);
+					emitTubeSimpleQuad(vc, worldMat, normalMat, cx, cy, rz + 0.10f, r * 0.78f, false, nozzleCap, packedLight, pos, norm);
+				} else {
+					emitTubeSimpleQuad(vc, worldMat, normalMat, cx, cy, fz - 0.10f, r * 0.88f, true, boreBlack, packedLight, pos, norm);
+					emitTubeSimpleQuad(vc, worldMat, normalMat, cx, cy, rz + 0.10f, r * 0.88f, false, boreBlack, packedLight, pos, norm);
+				}
+				continue;
+			}
 
 			if (loaded) {
 				// Front: dark bore backing + olive warhead body + yellow HE band + tapered ogive + copper impact fuze.
@@ -1549,6 +1599,40 @@ public final class Sector0WorldRenderer {
 				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, rz + 0.06f, r * 1.00f, false, emptyLip, packedLight, pos, norm);
 				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, rz + 0.12f, r * 0.84f, false, boreBlack, packedLight, pos, norm);
 			}
+		}
+	}
+
+	private static void emitTubeSimpleQuad(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		Matrix3f normalMat,
+		float cx,
+		float cy,
+		float z,
+		float hs,
+		boolean faceFrontNegZ,
+		int argb,
+		int packedLight,
+		Vector3f pos,
+		Vector3f norm
+	) {
+		normalMat.transform(norm.set(0.0f, 0.0f, faceFrontNegZ ? -1.0f : 1.0f));
+		if (norm.lengthSquared() > 1e-8f) {
+			norm.normalize();
+		} else {
+			norm.set(0.0f, 1.0f, 0.0f);
+		}
+		// boneHullMat mirrors X (det < 0): (+x,-y)->(+x,+y)->(-x,+y)->(-x,-y) yields CCW outward -Z normal.
+		if (faceFrontNegZ) {
+			emitSolidGeoVertex(vc, worldMat, cx + hs, cy - hs, z, argb, packedLight, norm, pos);
+			emitSolidGeoVertex(vc, worldMat, cx + hs, cy + hs, z, argb, packedLight, norm, pos);
+			emitSolidGeoVertex(vc, worldMat, cx - hs, cy + hs, z, argb, packedLight, norm, pos);
+			emitSolidGeoVertex(vc, worldMat, cx - hs, cy - hs, z, argb, packedLight, norm, pos);
+		} else {
+			emitSolidGeoVertex(vc, worldMat, cx + hs, cy - hs, z, argb, packedLight, norm, pos);
+			emitSolidGeoVertex(vc, worldMat, cx - hs, cy - hs, z, argb, packedLight, norm, pos);
+			emitSolidGeoVertex(vc, worldMat, cx - hs, cy + hs, z, argb, packedLight, norm, pos);
+			emitSolidGeoVertex(vc, worldMat, cx + hs, cy + hs, z, argb, packedLight, norm, pos);
 		}
 	}
 

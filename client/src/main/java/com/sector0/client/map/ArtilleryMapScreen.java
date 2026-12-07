@@ -22,8 +22,6 @@ import com.sector0.client.protocol.Sector0Messages.IndirectFireOrder;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.MapBlip;
-import com.sector0.client.protocol.Sector0Messages.MapTileRequestEntry;
-import com.sector0.client.protocol.Sector0Messages.MapTilesRequest;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.state.ClientWorldState;
@@ -99,7 +97,7 @@ public final class ArtilleryMapScreen extends Screen {
 	public static final long LIVE_AIM_THROTTLE_MS = 100L;
 	public static final long STATIONARY_AIM_KEEPALIVE_MS = 800L;
 	public static final double LIVE_AIM_MOVE_THRESHOLD_M = 0.25;
-	public static final double LIVE_BLOCK_RAYCAST_MAX_M = 450.0;
+	public static final double LIVE_BLOCK_RAYCAST_MAX_M = 600.0;
 	public static final double SATELLITE_RAYMARCH_MAX_M = 1800.0;
 	public static final int BOTTOM_BAR_HEIGHT_PX = 36;
 	public static final int BOTTOM_BAR_MARGIN_PX = 6;
@@ -270,6 +268,8 @@ public final class ArtilleryMapScreen extends Screen {
 		double[] targetA;
 		double[] targetB;
 		final List<double[]> extraTargets = new ArrayList<>();
+		long targetAPlacedNs;
+		final List<Long> extraTargetPlacedNs = new ArrayList<>();
 		String initializedSpecId;
 
 		boolean panningMmb;
@@ -346,10 +346,9 @@ public final class ArtilleryMapScreen extends Screen {
 			VehicleClientEntity veh = currentVehicle();
 			if (veh != null) {
 				double[] pos = veh.currState().pos();
-				strategicCamera.activate(veh.vehicleId(), centerWorldX, refGroundY, centerWorldZ);
-				strategicCamera.setFocus(pos[0], refGroundY, pos[2]);
 				centerWorldX = pos[0];
 				centerWorldZ = pos[2];
+				strategicCamera.activate(veh.vehicleId(), pos[0], refGroundY, pos[2]);
 			} else {
 				strategicCamera.activate(Integer.MIN_VALUE, centerWorldX, refGroundY, centerWorldZ);
 			}
@@ -363,7 +362,7 @@ public final class ArtilleryMapScreen extends Screen {
 		public void syncStrategicOverlay() {
 			strategicCamera.syncOverlayState(
 				fireMode, arc, chargeIndex, mrsiRounds, salvoCount, zoneRadiusM,
-				targetA, targetB, extraTargets
+				targetA, targetB, extraTargets, collectAllTargetPlacedNs()
 			);
 		}
 
@@ -429,10 +428,10 @@ public final class ArtilleryMapScreen extends Screen {
 			Vec3 camPos = new Vec3(strategicCamera.camX(), strategicCamera.camY(), strategicCamera.camZ());
 			double[] picked = blockRaycaster != null ? blockRaycaster.apply(camPos, rayDir) : null;
 			if (picked == null) {
-				picked = ArtilleryStrategicCamera.raymarchSatelliteTerrain(
+				picked = ArtilleryStrategicCamera.intersectHorizontalPlane(
 					camPos.x, camPos.y, camPos.z,
 					rayDir.x, rayDir.y, rayDir.z,
-					tileCache, refGroundY, SATELLITE_RAYMARCH_MAX_M
+					strategicCamera.focusY(), LIVE_BLOCK_RAYCAST_MAX_M
 				);
 			}
 			return onLiveCursorAim(picked, nowMs);
@@ -449,7 +448,12 @@ public final class ArtilleryMapScreen extends Screen {
 			}
 			double[] clean = sanitizeVec3(picked);
 			this.cursorWorldPos = clean;
-			strategicCamera.updateLiveCursorTarget(clean, nowMs);
+			if (fireMode == MODE_MLRS_MULTI_TARGET && targetA != null) {
+				// Hovering for the next HIMARS pin must NOT inflate bloom or disturb placed pins' convergence.
+				strategicCamera.updateCursorPositionOnly(clean);
+			} else {
+				strategicCamera.updateLiveCursorTarget(clean, nowMs);
+			}
 
 			boolean sent = false;
 			if (fireMode == MODE_SPG_POINT || fireMode == MODE_SPG_MRSI || fireMode == MODE_MLRS_AREA) {
@@ -666,6 +670,7 @@ public final class ArtilleryMapScreen extends Screen {
 				boolean fccDisabled = (ownVeh.extFlags() & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0;
 				if (targetA == null && cursorWorldPos != null) {
 					targetA = cursorWorldPos.clone();
+					targetAPlacedNs = System.nanoTime();
 					sendCurrentAimRequest();
 				}
 				IndirectSolution sol = activeSolution(ownVeh.vehicleId());
@@ -785,15 +790,20 @@ public final class ArtilleryMapScreen extends Screen {
 				}
 				sendCurrentAimRequest();
 			} else if (fireMode == MODE_MLRS_MULTI_TARGET) {
+				long nowNs = System.nanoTime();
 				int maxTargets = Math.max(1, indirect.maxTargets());
 				if (targetA == null) {
 					targetA = picked;
+					targetAPlacedNs = nowNs;
 				} else if (1 + extraTargets.size() < maxTargets) {
 					extraTargets.add(picked);
+					extraTargetPlacedNs.add(nowNs);
 				} else if (!extraTargets.isEmpty()) {
 					extraTargets.set(extraTargets.size() - 1, picked);
+					extraTargetPlacedNs.set(extraTargetPlacedNs.size() - 1, nowNs);
 				} else {
 					targetA = picked;
+					targetAPlacedNs = nowNs;
 				}
 				sendCurrentAimRequest();
 			} else {
@@ -845,9 +855,18 @@ public final class ArtilleryMapScreen extends Screen {
 				return;
 			}
 			if (hitIdx == 0) {
-				targetA = extraTargets.isEmpty() ? null : extraTargets.removeFirst();
+				if (extraTargets.isEmpty()) {
+					targetA = null;
+					targetAPlacedNs = 0L;
+				} else {
+					targetA = extraTargets.removeFirst();
+					targetAPlacedNs = extraTargetPlacedNs.isEmpty() ? System.nanoTime() : extraTargetPlacedNs.removeFirst();
+				}
 			} else {
 				extraTargets.remove(hitIdx - 1);
+				if (hitIdx - 1 < extraTargetPlacedNs.size()) {
+					extraTargetPlacedNs.remove(hitIdx - 1);
+				}
 			}
 			if (targetA != null) {
 				sendCurrentAimRequest();
@@ -857,8 +876,12 @@ public final class ArtilleryMapScreen extends Screen {
 		void popLastTarget() {
 			if (!extraTargets.isEmpty()) {
 				extraTargets.removeLast();
+				if (!extraTargetPlacedNs.isEmpty()) {
+					extraTargetPlacedNs.removeLast();
+				}
 			} else {
 				targetA = null;
+				targetAPlacedNs = 0L;
 			}
 			if (targetA != null) {
 				sendCurrentAimRequest();
@@ -871,6 +894,8 @@ public final class ArtilleryMapScreen extends Screen {
 			targetA = null;
 			targetB = null;
 			extraTargets.clear();
+			targetAPlacedNs = 0L;
+			extraTargetPlacedNs.clear();
 			draggingCreepLmb = false;
 			lastAimedTargetSent = null;
 		}
@@ -1021,6 +1046,18 @@ public final class ArtilleryMapScreen extends Screen {
 			List<double[]> out = new ArrayList<>(1 + extraTargets.size());
 			out.add(targetA);
 			out.addAll(extraTargets);
+			return out;
+		}
+
+		long[] collectAllTargetPlacedNs() {
+			if (targetA == null) {
+				return new long[0];
+			}
+			long[] out = new long[1 + extraTargets.size()];
+			out[0] = targetAPlacedNs;
+			for (int i = 0; i < extraTargets.size(); i++) {
+				out[i + 1] = i < extraTargetPlacedNs.size() ? extraTargetPlacedNs.get(i) : targetAPlacedNs;
+			}
 			return out;
 		}
 
@@ -1294,7 +1331,10 @@ public final class ArtilleryMapScreen extends Screen {
 	public static boolean canExecuteSolution(boolean fccDisabled, boolean hasTarget, IndirectSolution sol) {
 		return !fccDisabled
 			&& hasTarget
-			&& (sol == null || sol.feasible() || sol.rejectReason() == REJECT_NOT_DEPLOYED);
+			&& (sol == null
+				|| sol.feasible()
+				|| sol.rejectReason() == REJECT_NOT_DEPLOYED
+				|| (sol.rejectReason() == REJECT_OBSTACLE_BLOCKED && Float.isFinite(sol.flightTimeS()) && sol.flightTimeS() > 0.0f));
 	}
 
 	public static double resolveElevationSliceApexY(
@@ -1591,7 +1631,6 @@ public final class ArtilleryMapScreen extends Screen {
 			map.activateStrategicCamera();
 		}
 		map.syncInitialVehicleState();
-		map.tileCache.ingestFrom(map.worldState);
 
 		// Re-query aim solution automatically if outriggers/spades finish deploying while screen is open.
 		VehicleClientEntity ownVeh = map.currentVehicle();
@@ -1630,20 +1669,8 @@ public final class ArtilleryMapScreen extends Screen {
 		if (Double.isFinite(lastMouseX) && Double.isFinite(lastMouseY) && !isOverBottomBar(lastMouseX, lastMouseY)) {
 			map.onLiveMouseMoved(lastMouseX, lastMouseY, System.currentTimeMillis(), this::raycastMinecraftBlocks);
 		}
+		map.strategicCamera.syncStrategicViewCenter();
 		map.syncStrategicOverlay();
-
-		// Stream distant SatelliteTileCache tiles around camera focus for seamless hybrid 3D voxels past render distance.
-		double requestRadius = Math.max(400.0, map.strategicCamera.altitudeM() * 5.0);
-		List<MapTileRequestEntry> reqs = map.tileCache.buildMissingOrStaleRequests(
-			map.strategicCamera.focusX(),
-			map.strategicCamera.focusZ(),
-			requestRadius,
-			map.tileCache.activeStepBlocks(),
-			System.currentTimeMillis()
-		);
-		if (!reqs.isEmpty()) {
-			map.packetSender.accept(new MapTilesRequest(reqs));
-		}
 	}
 
 	@Override
@@ -1781,10 +1808,10 @@ public final class ArtilleryMapScreen extends Screen {
 		if (hit != null) {
 			return hit;
 		}
-		return ArtilleryStrategicCamera.raymarchSatelliteTerrain(
+		return ArtilleryStrategicCamera.intersectHorizontalPlane(
 			camPos.x, camPos.y, camPos.z,
 			rayDir.x, rayDir.y, rayDir.z,
-			map.tileCache, map.refGroundY, SATELLITE_RAYMARCH_MAX_M
+			map.strategicCamera.focusY(), LIVE_BLOCK_RAYCAST_MAX_M
 		);
 	}
 
@@ -1867,15 +1894,24 @@ public final class ArtilleryMapScreen extends Screen {
 			}
 		}
 
-		// Target pin labels (HIMARS [1..6], Grad A/B)
+		// Target pin labels (HIMARS #1 100%, #2 64%, Grad A/B)
 		if (map.fireMode == MODE_MLRS_MULTI_TARGET) {
 			List<double[]> all = map.collectAllTargets();
+			long[] placedArr = map.collectAllTargetPlacedNs();
+			float settleS = spec.indirectFire() != null && spec.indirectFire().aimSettleTimeS() > 0.25f
+				? spec.indirectFire().aimSettleTimeS()
+				: 2.0f;
+			long nowNs = System.nanoTime();
 			for (int i = 0; i < all.size(); i++) {
 				double[] pt = all.get(i);
 				float[] sc = cam.projectWorldToGui(pt[0], pt[1] + 9.5, pt[2]);
 				if (sc != null) {
-					int col = (i == 0) ? theme.ready() : theme.accent();
-					gfx.centeredText(this.font, "[" + (i + 1) + "]", Math.round(sc[0]), Math.round(sc[1]) - 5, col);
+					long placed = i < placedArr.length ? placedArr[i] : 0L;
+					long elapsedNs = placed > 0L ? Math.max(0L, nowNs - placed) : Long.MAX_VALUE / 2;
+					float pinBloom = ArtilleryStrategicCamera.himarsPinBloom(elapsedNs, settleS);
+					int pct = ArtilleryStrategicCamera.himarsPinConvergencePercent(pinBloom);
+					int col = pct >= 98 ? theme.ready() : theme.warn();
+					gfx.centeredText(this.font, "#" + (i + 1) + " " + pct + "%", Math.round(sc[0]), Math.round(sc[1]) - 5, col);
 				}
 			}
 		} else if (map.fireMode == MODE_MLRS_CREEPING_LINE) {
@@ -1937,10 +1973,13 @@ public final class ArtilleryMapScreen extends Screen {
 		gfx.outline(tx, ty, tw, 14, theme.border());
 		gfx.centeredText(this.font, trimToWidth(topText, tw - 8), this.width / 2, ty + 3, theme.textBright());
 
-		// Compact red rejection warning strip ONLY when hard-rejected (zero clutter when clear!)
-		boolean hardRejected = fccDisabled || (sol != null && !sol.feasible() && sol.rejectReason() != REJECT_NOT_DEPLOYED);
-		if (hardRejected) {
-			int code = fccDisabled ? REJECT_FCC_DISABLED : sol.rejectReason();
+		// Compact red warning strip when rejected or carrying an advisory mid-flight obstacle hit.
+		boolean obstacleWarn = sol != null && sol.obstacleHit().isPresent();
+		boolean showWarnBanner = fccDisabled
+			|| obstacleWarn
+			|| (sol != null && !sol.feasible() && sol.rejectReason() != REJECT_NOT_DEPLOYED);
+		if (showWarnBanner) {
+			int code = fccDisabled ? REJECT_FCC_DISABLED : (obstacleWarn ? REJECT_OBSTACLE_BLOCKED : sol.rejectReason());
 			String hint = formatRejectHint(code);
 			String warn = formatRejectReason(code) + (hint.isEmpty() ? "" : " — " + hint);
 			int ww = Math.min(this.width - 16, this.font.width(warn) + 14);
@@ -1949,6 +1988,17 @@ public final class ArtilleryMapScreen extends Screen {
 			gfx.fill(wx, wy, wx + ww, wy + 13, 0xDF4A0C0C);
 			gfx.outline(wx, wy, ww, 13, theme.danger());
 			gfx.centeredText(this.font, trimToWidth(warn, ww - 8), this.width / 2, wy + 3, 0xFFFFB8B8);
+		}
+
+		// Compact non-blocking loading pill while server chunks stream in around focus.
+		if (this.minecraft != null && !ArtilleryStrategicCamera.shared().isCenterAreaLoaded(this.minecraft.level)) {
+			String loadText = "Загрузка сектора...";
+			int lw = this.font.width(loadText) + 14;
+			int lx = (this.width - lw) / 2;
+			int ly = showWarnBanner ? (ty + 33) : (ty + 17);
+			gfx.fill(lx, ly, lx + lw, ly + 13, theme.barBg());
+			gfx.outline(lx, ly, lw, 13, theme.warn());
+			gfx.centeredText(this.font, loadText, this.width / 2, ly + 3, theme.warn());
 		}
 	}
 
@@ -2102,6 +2152,7 @@ public final class ArtilleryMapScreen extends Screen {
 				() -> {
 					if (map.targetA == null && map.cursorWorldPos != null) {
 						map.targetA = map.cursorWorldPos.clone();
+						map.targetAPlacedNs = System.nanoTime();
 						map.sendCurrentAimRequest();
 					}
 					map.sendExecuteOrder(ownVeh.vehicleId());

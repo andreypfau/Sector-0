@@ -103,8 +103,8 @@ fn registered_vehicle_ids() -> &'static [String] {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum S0Branch {
-    Spawn,
-    SpawnPreset(&'static str),
+    Spawn(u8),
+    SpawnPreset(&'static str, u8),
     Target,
     TargetPreset(&'static str),
     Npc,
@@ -146,10 +146,21 @@ fn build_s0_command(
         .literal(NodeId::ROOT, "s0")
         .requires(PermissionCheck::Require(CommandLevel::Gamemasters))
         .id()?;
-    let spawn = r.literal(root, "spawn").runs(S0Branch::Spawn).id()?;
+    let spawn = r
+        .literal(root, "spawn")
+        .runs(S0Branch::Spawn(TEAM_FRIENDLY))
+        .id()?;
     let spawn_id = r
         .arg(spawn, "vehicle_id", StringArgument::Word)
-        .runs(S0Branch::Spawn)
+        .runs(S0Branch::Spawn(TEAM_FRIENDLY))
+        .id()?;
+    let _ = r
+        .literal(spawn_id, "friendly")
+        .runs(S0Branch::Spawn(TEAM_FRIENDLY))
+        .id()?;
+    let _ = r
+        .literal(spawn_id, "enemy")
+        .runs(S0Branch::Spawn(TEAM_ENEMY))
         .id()?;
     let target = r.literal(root, "target").runs(S0Branch::Target).id()?;
     let target_id = r
@@ -158,7 +169,18 @@ fn build_s0_command(
         .id()?;
     for id in registered_vehicle_ids() {
         let id = id.as_str();
-        let _ = r.literal(spawn, id).runs(S0Branch::SpawnPreset(id)).id()?;
+        let spawn_preset = r
+            .literal(spawn, id)
+            .runs(S0Branch::SpawnPreset(id, TEAM_FRIENDLY))
+            .id()?;
+        let _ = r
+            .literal(spawn_preset, "friendly")
+            .runs(S0Branch::SpawnPreset(id, TEAM_FRIENDLY))
+            .id()?;
+        let _ = r
+            .literal(spawn_preset, "enemy")
+            .runs(S0Branch::SpawnPreset(id, TEAM_ENEMY))
+            .id()?;
         let _ = r
             .literal(target, id)
             .runs(S0Branch::TargetPreset(id))
@@ -297,9 +319,9 @@ fn run_s0_command(
     let sessions: Vec<PlayerSession> = world.players.iter().map(|(_, o, _, _, _)| o.0).collect();
 
     match call.branch {
-        S0Branch::Spawn | S0Branch::SpawnPreset(_) => {
+        S0Branch::Spawn(team_id) | S0Branch::SpawnPreset(_, team_id) => {
             let spec_id = match call.branch {
-                S0Branch::SpawnPreset(id) => id.to_owned(),
+                S0Branch::SpawnPreset(id, _) => id.to_owned(),
                 _ => context
                     .opt(&call.invocation, call.command.spawn_id)?
                     .map(|s| s.chars().collect::<String>())
@@ -334,7 +356,7 @@ fn run_s0_command(
                 &spec_id,
                 spawn_pos,
                 0.0,
-                TEAM_FRIENDLY,
+                team_id,
             ) else {
                 return Err(CommandFailure::failed());
             };
@@ -342,9 +364,14 @@ fn run_s0_command(
                 .catalog
                 .get(&spec_id)
                 .map_or(spec_id.as_str(), |s| s.display_name.as_str());
+            let team_label = if team_id == TEAM_ENEMY {
+                " [enemy]"
+            } else {
+                ""
+            };
             output.success(
                 &call.invocation,
-                format!("Создана техника: {display} #{vid}").into_text(),
+                format!("Создана техника: {display} #{vid}{team_label}").into_text(),
                 Feedback::Source,
             );
             Ok(vid as i32)
@@ -940,6 +967,15 @@ mod tests {
         // Verify Brigadier suggestions & prefix filtering.
         assert_eq!(suggest(&graph, "s0 spawn "), expected_vehicles);
         assert_eq!(suggest(&graph, "s0 spawn le"), vec!["leopard_2a7v"]);
+        assert_eq!(
+            suggest(&graph, "s0 spawn leopard_2a7v "),
+            vec!["enemy", "friendly"]
+        );
+        assert_eq!(suggest(&graph, "s0 spawn leopard_2a7v en"), vec!["enemy"]);
+        assert_eq!(
+            suggest(&graph, "s0 spawn unknown_xyz "),
+            vec!["enemy", "friendly"]
+        );
         assert_eq!(suggest(&graph, "s0 target "), expected_vehicles);
         assert_eq!(
             suggest(&graph, "s0 target t"),
@@ -954,7 +990,10 @@ mod tests {
         for cmd in [
             "s0 spawn",
             "s0 spawn leopard_2a7v",
+            "s0 spawn leopard_2a7v enemy",
+            "s0 spawn leopard_2a7v friendly",
             "s0 spawn unknown_xyz",
+            "s0 spawn unknown_xyz enemy",
             "s0 target",
             "s0 target t90m_proryv",
             "s0 target unknown_xyz",

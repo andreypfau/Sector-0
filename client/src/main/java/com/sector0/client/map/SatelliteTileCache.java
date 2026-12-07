@@ -390,12 +390,10 @@ public final class SatelliteTileCache implements AutoCloseable {
 
 		DecodedTile decoded = decodeChunk(chunk);
 		short refY = computeReferenceGroundY(decoded.topY());
-		int[] shadedTop = computeShadedTop(decoded);
-		int[] shadedSide = computeShadedSide(decoded);
-		int[] baked = bakeObliqueFromShadedTop(decoded, refY, shadedTop);
 		TileColumnData columnData = new TileColumnData(
 			decoded.tileX(), decoded.tileZ(), decoded.revision(), decoded.stepBlocks(), decoded.sideCells(),
-			refY, decoded.topY(), decoded.topRgb24(), decoded.sideRgb24(), shadedTop, shadedSide, decoded.surfaceFlags()
+			refY, decoded.topY(), decoded.topRgb24(), decoded.sideRgb24(),
+			decoded.topRgb24(), decoded.sideRgb24(), decoded.surfaceFlags()
 		);
 		activeStepBlocks = decoded.stepBlocks();
 		activeSideCells = decoded.sideCells();
@@ -404,13 +402,13 @@ public final class SatelliteTileCache implements AutoCloseable {
 		if (existing != null) {
 			existing.tile = decoded;
 			existing.columnData = columnData;
-			existing.bakedPixels = baked;
+			existing.bakedPixels = null;
 			existing.refY = refY;
 			existing.receivedAtMs = nowMs;
 			existing.stale = false;
 		} else {
 			CachedTile created = new CachedTile(
-				decoded, columnData, baked, refY, tileTextureId(key, "tile"), tileTextureId(key, "ground")
+				decoded, columnData, null, refY, tileTextureId(key, "tile"), tileTextureId(key, "ground")
 			);
 			created.receivedAtMs = nowMs;
 			tiles.put(key, created);
@@ -431,6 +429,9 @@ public final class SatelliteTileCache implements AutoCloseable {
 			return null;
 		}
 		if (entry.uploadedRevision != entry.tile.revision()) {
+			if (entry.bakedPixels == null) {
+				entry.bakedPixels = bakeObliqueTilePixels(entry.tile, entry.refY);
+			}
 			if (!uploadTileTexture(entry.textureId, entry.tile.sideCells(), entry.bakedPixels)) {
 				return null;
 			}

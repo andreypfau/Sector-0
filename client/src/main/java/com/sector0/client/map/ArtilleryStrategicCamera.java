@@ -1,8 +1,10 @@
 package com.sector0.client.map;
 
 import com.sector0.client.map.SatelliteTileCache.CellSample;
+import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.MapBlip;
+import com.sector0.client.protocol.Sector0Messages.StrategicViewCenter;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.state.ClientWorldState;
@@ -11,6 +13,10 @@ import com.sector0.client.state.VehicleClientEntity;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.BiPredicate;
+import java.util.function.Consumer;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
@@ -52,7 +58,11 @@ public final class ArtilleryStrategicCamera {
 	public static final double MAX_ALTITUDE_M = 115.0;
 	public static final double DEFAULT_ALTITUDE_M = 64.0;
 	public static final double MIN_SAFE_RADIUS_M = 16.0;
+	public static final float HIMARS_PIN_INITIAL_BLOOM = 2.8f;
+	public static final float HIMARS_GPS_CEP_MIN_M = 1.6f;
+	public static final float HIMARS_PIN_BLOOM_CEP_SCALE_M = 9.0f;
 
+	private static final double UNLOADED_CAM_MIN_ALTITUDE_M = 42.0;
 	private static final double ALTITUDE_ZOOM_STEP = 1.15;
 	private static final float ALTITUDE_SMOOTH_HZ = 14.0f;
 	private static final float BLOOM_DECAY_HZ = 1.65f;
@@ -88,6 +98,7 @@ public final class ArtilleryStrategicCamera {
 	private double[] targetA;
 	private double[] targetB;
 	private List<double[]> extraTargets = List.of();
+	private long[] targetPlacedNs = new long[0];
 	private int fireMode = ArtilleryMapScreen.MODE_SPG_POINT;
 	private int arc = ArtilleryMapScreen.ARC_LOW;
 	private int chargeIndex = ArtilleryMapScreen.CHARGE_AUTO;
@@ -99,6 +110,13 @@ public final class ArtilleryStrategicCamera {
 	private double lastCursorX = Double.NaN;
 	private double lastCursorZ = Double.NaN;
 	private long lastCursorMoveMs;
+
+	private int lastSentChunkX = Integer.MIN_VALUE;
+	private int lastSentChunkZ = Integer.MIN_VALUE;
+	private int lastSentRadius = -1;
+	private boolean streamSentActive;
+	private Consumer<StrategicViewCenter> strategicViewSender = msg ->
+		Sector0Network.sendStrategicViewCenter(msg.active(), msg.chunkX(), msg.chunkZ(), msg.radius());
 
 	public ArtilleryStrategicCamera() {
 	}
@@ -160,10 +178,12 @@ public final class ArtilleryStrategicCamera {
 		this.targetA = null;
 		this.targetB = null;
 		this.extraTargets = List.of();
+		this.targetPlacedNs = new long[0];
 		this.cursorBloomExtra = 0.0f;
 		this.lastCursorX = Double.NaN;
 		this.lastCursorZ = Double.NaN;
 		this.lastCursorMoveMs = 0L;
+		syncStrategicViewCenter();
 	}
 
 	public void deactivate() {
@@ -174,9 +194,75 @@ public final class ArtilleryStrategicCamera {
 		this.targetA = null;
 		this.targetB = null;
 		this.extraTargets = List.of();
+		this.targetPlacedNs = new long[0];
 		this.cursorBloomExtra = 0.0f;
 		this.lastCursorX = Double.NaN;
 		this.lastCursorZ = Double.NaN;
+		if (this.streamSentActive) {
+			this.streamSentActive = false;
+			this.lastSentChunkX = Integer.MIN_VALUE;
+			this.lastSentChunkZ = Integer.MIN_VALUE;
+			this.lastSentRadius = -1;
+			this.strategicViewSender.accept(new StrategicViewCenter(false, 0, 0, 0));
+		}
+	}
+
+	void setStrategicViewSender(Consumer<StrategicViewCenter> sender) {
+		this.strategicViewSender = Objects.requireNonNull(sender, "sender");
+	}
+
+	public void syncStrategicViewCenter() {
+		if (!this.active) {
+			return;
+		}
+		int camCx = Math.floorDiv((int) Math.floor(this.focusX), 16);
+		int camCz = Math.floorDiv((int) Math.floor(this.focusZ), 16);
+		int radius = resolveStrategicStreamRadius();
+		if (!this.streamSentActive
+			|| camCx != this.lastSentChunkX
+			|| camCz != this.lastSentChunkZ
+			|| radius != this.lastSentRadius) {
+			this.streamSentActive = true;
+			this.lastSentChunkX = camCx;
+			this.lastSentChunkZ = camCz;
+			this.lastSentRadius = radius;
+			this.strategicViewSender.accept(new StrategicViewCenter(true, camCx, camCz, radius));
+		}
+	}
+
+	public boolean isCenterAreaLoaded(ClientLevel level) {
+		if (level == null) {
+			return false;
+		}
+		int focusCx = Math.floorDiv((int) Math.floor(this.focusX), 16);
+		int focusCz = Math.floorDiv((int) Math.floor(this.focusZ), 16);
+		for (int dz = -1; dz <= 1; dz++) {
+			for (int dx = -1; dx <= 1; dx++) {
+				if (!level.getChunkSource().hasChunk(focusCx + dx, focusCz + dz)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	private static int resolveStrategicStreamRadius() {
+		try {
+			Minecraft mc = Minecraft.getInstance();
+			int rd = (mc != null && mc.options != null) ? mc.options.renderDistance().get() : 8;
+			return Math.clamp(rd, 4, 8);
+		} catch (Throwable ignored) {
+			return 8;
+		}
+	}
+
+	private static ClientLevel tryClientLevel() {
+		try {
+			Minecraft mc = Minecraft.getInstance();
+			return mc != null ? mc.level : null;
+		} catch (Throwable ignored) {
+			return null;
+		}
 	}
 
 	public int activeVehicleId() {
@@ -199,6 +285,7 @@ public final class ArtilleryStrategicCamera {
 		if (Double.isFinite(x)) this.focusX = x;
 		if (Double.isFinite(y)) this.focusY = y;
 		if (Double.isFinite(z)) this.focusZ = z;
+		syncStrategicViewCenter();
 	}
 
 	public void setFocusGroundY(double y) {
@@ -317,6 +404,7 @@ public final class ArtilleryStrategicCamera {
 		double dFwd = (dragY / sinPitch) * metersPerPx;
 		this.focusX += rightX * dRight + fwdX * dFwd;
 		this.focusZ += rightZ * dRight + fwdZ * dFwd;
+		syncStrategicViewCenter();
 	}
 
 	/**
@@ -338,6 +426,7 @@ public final class ArtilleryStrategicCamera {
 		double speedMps = Math.max(22.0, altitudeM * 1.45);
 		this.focusX += (fwdX * nf + rightX * nr) * speedMps * dtS;
 		this.focusZ += (fwdZ * nf + rightZ * nr) * speedMps * dtS;
+		syncStrategicViewCenter();
 	}
 
 	/**
@@ -349,12 +438,9 @@ public final class ArtilleryStrategicCamera {
 	}
 
 	/**
-	 * Computes the chunk-safe 3D strategic camera pose.
-	 *
-	 * <p>MC 26.4 {@code SectionOcclusionGraph} guard: keeps camera XZ within the loaded chunk radius
-	 * {@code max(16, (effectiveRenderDistance - 2) * 16)} around the player while {@code camY <= maxSectionTopBlockY},
-	 * OR lifts {@code camY} cleanly above {@code maxSectionTopBlockY} when panning out into distant
-	 * {@link SatelliteTileCache} territory so loaded terrain is never blanked!
+	 * Computes the 3D strategic camera pose orbiting freely around {@code (focusX, focusY, focusZ)}
+	 * at any distance. If the camera's own chunk is momentarily unloaded during fast panning, keeps
+	 * {@code camY >= focusY + 42.0} gently without lifting to {@code maxSectionTopBlockY} or clamping to player.
 	 */
 	public CameraPose computeCameraPose(
 		double playerX,
@@ -363,6 +449,22 @@ public final class ArtilleryStrategicCamera {
 		double gunZ,
 		int effectiveRenderDistance,
 		double maxSectionTopBlockY
+	) {
+		ClientLevel level = tryClientLevel();
+		return computeCameraPose(
+			playerX, playerZ, gunX, gunZ, effectiveRenderDistance, maxSectionTopBlockY,
+			level == null ? null : (cx, cz) -> level.getChunkSource().hasChunk(cx, cz)
+		);
+	}
+
+	CameraPose computeCameraPose(
+		double playerX,
+		double playerZ,
+		double gunX,
+		double gunZ,
+		int effectiveRenderDistance,
+		double maxSectionTopBlockY,
+		BiPredicate<Integer, Integer> chunkLoaded
 	) {
 		float pitchDeg;
 		float yawDeg;
@@ -393,44 +495,25 @@ public final class ArtilleryStrategicCamera {
 		double fz = Math.cos(yawRad) * cosP;
 
 		double dist = altitudeM / sinP;
-		double rawCamX = focusX - fx * dist;
-		double rawCamY = focusY - fy * dist; // == focusY + altitudeM
-		double rawCamZ = focusZ - fz * dist;
+		double finalX = focusX - fx * dist;
+		double finalY = focusY - fy * dist; // == focusY + altitudeM
+		double finalZ = focusZ - fz * dist;
 
-		double safeRadiusM = Math.max(MIN_SAFE_RADIUS_M, (effectiveRenderDistance - 2) * 16.0);
-		double camDx = rawCamX - playerX;
-		double camDz = rawCamZ - playerZ;
-		double camHorizDist = Math.hypot(camDx, camDz);
-		double focusHorizDist = Math.hypot(focusX - playerX, focusZ - playerZ);
-
-		double finalX = rawCamX;
-		double finalY = rawCamY;
-		double finalZ = rawCamZ;
-		boolean lifted = false;
-
-		if (camHorizDist > safeRadiusM) {
-			if (focusHorizDist <= safeRadiusM) {
-				// Focus is still inside loaded chunks — clamp camera XZ radially onto the safe circle
-				// while staying below maxSectionTopBlockY so real 3D blocks stay crisp at normal altitude.
-				double scale = safeRadiusM / camHorizDist;
-				finalX = playerX + camDx * scale;
-				finalZ = playerZ + camDz * scale;
-			} else {
-				// Panned into distant SatelliteTileCache territory beyond loaded chunks:
-				// lift camY strictly above maxSectionY so SectionOcclusionGraph seeds cleanly from top sections.
-				double liftedY = Math.max(rawCamY, maxSectionTopBlockY + 2.0);
-				double liftedDist = (liftedY - focusY) / sinP;
-				finalX = focusX - fx * liftedDist;
-				finalY = liftedY;
-				finalZ = focusZ - fz * liftedDist;
-				lifted = true;
-			}
+		int camCx = Math.floorDiv((int) Math.floor(finalX), 16);
+		int camCz = Math.floorDiv((int) Math.floor(finalZ), 16);
+		boolean camChunkUnloaded = chunkLoaded != null && !chunkLoaded.test(camCx, camCz);
+		if (camChunkUnloaded && finalY < focusY + UNLOADED_CAM_MIN_ALTITUDE_M) {
+			double gentleY = focusY + UNLOADED_CAM_MIN_ALTITUDE_M;
+			double gentleDist = (gentleY - focusY) / sinP;
+			finalX = focusX - fx * gentleDist;
+			finalY = gentleY;
+			finalZ = focusZ - fz * gentleDist;
 		}
 
 		this.camX = finalX;
 		this.camY = finalY;
 		this.camZ = finalZ;
-		return new CameraPose(finalX, finalY, finalZ, yawDeg, pitchDeg, lifted);
+		return new CameraPose(finalX, finalY, finalZ, yawDeg, pitchDeg, false);
 	}
 
 	/**
@@ -577,9 +660,28 @@ public final class ArtilleryStrategicCamera {
 	}
 
 	/**
-	 * Strict anti-radar visibility filter for vehicles rendered in strategic view:
-	 * visible ONLY if own vehicle, friendly team, OR actively spotted in {@link TacticalMapSnapshot}
-	 * with {@code remainingS() > 0}.
+	 * Intersects a cursor ray with horizontal plane {@code y = planeY} as fallback when hovering an
+	 * unloaded edge chunk still streaming in from the server.
+	 */
+	public static double[] intersectHorizontalPlane(
+		double ox, double oy, double oz,
+		double dx, double dy, double dz,
+		double planeY,
+		double maxDistM
+	) {
+		double limit = Double.isFinite(maxDistM) && maxDistM > 1.0 ? maxDistM : 600.0;
+		double y = Double.isFinite(planeY) ? planeY : SatelliteTileCache.DEFAULT_UNLOADED_Y;
+		if (dy < -1e-4) {
+			double t = Math.clamp((y - oy) / dy, 1.0, limit);
+			return new double[] {ox + dx * t, y, oz + dz * t};
+		}
+		return new double[] {ox + dx * Math.min(200.0, limit), y, oz + dz * Math.min(200.0, limit)};
+	}
+
+	/**
+	 * Strict anti-radar Fog-of-War filter for vehicles rendered in strategic view:
+	 * visible ONLY if own vehicle, destroyed/knocked out, OR present in server-authoritative
+	 * {@link TacticalMapSnapshot} (server-authorized friendly crewed blip or actively spotted blip with {@code remainingS > 0}).
 	 */
 	public static boolean isVehicleVisibleInStrategicView(int vehicleId, ClientWorldState worldState) {
 		if (worldState == null) {
@@ -589,12 +691,12 @@ public final class ArtilleryStrategicCamera {
 		if (seat != null && seat.vehicleId() == vehicleId) {
 			return true;
 		}
-		VehicleClientEntity ownVeh = seat != null ? worldState.vehicle(seat.vehicleId()).orElse(null) : null;
-		int ownTeam = ownVeh != null ? ownVeh.teamId() : Integer.MIN_VALUE;
 		VehicleClientEntity candidate = worldState.vehicle(vehicleId).orElse(null);
-		if (candidate != null && ownVeh != null && candidate.teamId() == ownTeam) {
+		if (candidate != null && candidate.isKnockedOut()) {
 			return true;
 		}
+		VehicleClientEntity ownVeh = seat != null ? worldState.vehicle(seat.vehicleId()).orElse(null) : null;
+		int ownTeam = ownVeh != null ? ownVeh.teamId() : Integer.MIN_VALUE;
 		TacticalMapSnapshot snap = worldState.latestTacticalMapSnapshot().orElse(null);
 		if (snap != null) {
 			for (MapBlip blip : snap.blips()) {
@@ -690,6 +792,25 @@ public final class ArtilleryStrategicCamera {
 		this.cursorWorldPos = new double[] {wx, wy, wz};
 	}
 
+	/**
+	 * Updates live cursor position without inflating {@code cursorBloomExtra}
+	 * (used while hovering for the next HIMARS pin so already-placed pins keep converging).
+	 */
+	public void updateCursorPositionOnly(double[] worldPt) {
+		if (worldPt == null || worldPt.length != 3) {
+			return;
+		}
+		double wx = worldPt[0];
+		double wy = worldPt[1];
+		double wz = worldPt[2];
+		if (!Double.isFinite(wx) || !Double.isFinite(wy) || !Double.isFinite(wz)) {
+			return;
+		}
+		this.lastCursorX = wx;
+		this.lastCursorZ = wz;
+		this.cursorWorldPos = new double[] {wx, wy, wz};
+	}
+
 	public void syncOverlayState(
 		int fireMode,
 		int arc,
@@ -700,6 +821,24 @@ public final class ArtilleryStrategicCamera {
 		double[] targetA,
 		double[] targetB,
 		List<double[]> extraTargets
+	) {
+		syncOverlayState(
+			fireMode, arc, chargeIndex, mrsiRounds, salvoCount, zoneRadiusM,
+			targetA, targetB, extraTargets, null
+		);
+	}
+
+	public void syncOverlayState(
+		int fireMode,
+		int arc,
+		int chargeIndex,
+		int mrsiRounds,
+		int salvoCount,
+		float zoneRadiusM,
+		double[] targetA,
+		double[] targetB,
+		List<double[]> extraTargets,
+		long[] targetPlacedNs
 	) {
 		this.fireMode = fireMode;
 		this.arc = arc;
@@ -720,6 +859,11 @@ public final class ArtilleryStrategicCamera {
 			}
 			this.extraTargets = List.copyOf(copied);
 		}
+		this.targetPlacedNs = targetPlacedNs != null ? targetPlacedNs.clone() : new long[0];
+	}
+
+	public long[] targetPlacedNs() {
+		return targetPlacedNs.clone();
 	}
 
 	public double[] cursorWorldPos() {
@@ -797,6 +941,33 @@ public final class ArtilleryStrategicCamera {
 	public int convergencePercent(VehicleState st, IndirectSolution sol) {
 		float bloom = effectiveAimBloom(st, sol);
 		float ratio = 1.0f - Math.clamp((bloom - 1.0f) / 1.8f, 0.0f, 1.0f);
+		return Math.clamp(Math.round(ratio * 100.0f), 0, 100);
+	}
+
+	/**
+	 * Computes independent per-pin HIMARS convergence bloom ({@code 2.8 -> 1.0}) over {@code settleTimeS}.
+	 */
+	public static float himarsPinBloom(long elapsedNs, float settleTimeS) {
+		float safeSettle = (Float.isFinite(settleTimeS) && settleTimeS > 0.25f) ? settleTimeS : 2.0f;
+		double elapsedS = Math.max(0.0, elapsedNs * 1e-9);
+		double frac = Math.clamp(elapsedS / safeSettle, 0.0, 1.0);
+		return (float) (HIMARS_PIN_INITIAL_BLOOM - (HIMARS_PIN_INITIAL_BLOOM - 1.0) * frac);
+	}
+
+	/**
+	 * Converts a HIMARS per-pin bloom ({@code 1.0..2.8}) into its GPS CEP radius in meters ({@code 1.6..17.8 m}).
+	 */
+	public static float himarsPinCepRadiusM(float pinBloom) {
+		float safeBloom = Float.isFinite(pinBloom) ? Math.max(1.0f, pinBloom) : 1.0f;
+		return HIMARS_GPS_CEP_MIN_M + (safeBloom - 1.0f) * HIMARS_PIN_BLOOM_CEP_SCALE_M;
+	}
+
+	/**
+	 * Converts a HIMARS per-pin bloom ({@code 2.8 -> 1.0}) into convergence percentage ({@code 0..100}).
+	 */
+	public static int himarsPinConvergencePercent(float pinBloom) {
+		float safeBloom = Float.isFinite(pinBloom) ? pinBloom : HIMARS_PIN_INITIAL_BLOOM;
+		float ratio = 1.0f - Math.clamp((safeBloom - 1.0f) / (HIMARS_PIN_INITIAL_BLOOM - 1.0f), 0.0f, 1.0f);
 		return Math.clamp(Math.round(ratio * 100.0f), 0, 100);
 	}
 

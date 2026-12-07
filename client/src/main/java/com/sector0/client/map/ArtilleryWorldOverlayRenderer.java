@@ -11,7 +11,6 @@ import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.sector0.client.map.ArtilleryMapScreen.BallisticArc3D;
 import com.sector0.client.map.SatelliteTileCache.CellSample;
-import com.sector0.client.map.SatelliteTileCache.TileColumnData;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec;
@@ -56,7 +55,6 @@ import org.joml.Matrix4f;
 public final class ArtilleryWorldOverlayRenderer {
 	private static final int ELLIPSE_SEGMENTS = 36;
 	private static final int ZONE_SEGMENTS = 48;
-	private static final int MAX_DISTANT_VOXEL_CELLS = 14_000;
 	private static final int OVERLAY_ARC_CACHE_MAX = 16;
 	private static final double SURFACE_LIFT_M = 0.08;
 	private static final Map<String, BallisticArc3D> OVERLAY_ARC_CACHE = new LinkedHashMap<>(32, 0.75f, true) {
@@ -80,9 +78,6 @@ public final class ArtilleryWorldOverlayRenderer {
 	private static final EnumMap<OitStage, RenderPipeline> ADDITIVE_OIT_PIPELINES = new EnumMap<>(OitStage.class);
 	private static volatile RenderPipeline additiveClassicPipeline;
 	private static volatile RenderType additiveGlowQuads;
-
-	private static volatile RenderPipeline opaqueVoxelPipeline;
-	private static volatile RenderType opaqueVoxelQuads;
 
 	private ArtilleryWorldOverlayRenderer() {
 	}
@@ -130,11 +125,6 @@ public final class ArtilleryWorldOverlayRenderer {
 		VehicleSpec spec = va.spec();
 		if (spec.indirectFire() == null) {
 			return;
-		}
-
-		// 1. Hybrid distant 3D voxel blocks for unloaded chunks outside real Minecraft render distance.
-		if (tileCache != null && tileCache.size() > 0) {
-			submitDistantVoxelPrisms(poseStack, collector, cam, level, tileCache, stratCam);
 		}
 
 		VehicleState st = ownVeh.currState();
@@ -237,8 +227,29 @@ public final class ArtilleryWorldOverlayRenderer {
 		final double finalAzRad = fireAzRad;
 		final int finalPrimaryColor = primaryColor;
 		final float zoneRadius = stratCam.zoneRadiusM();
+		final boolean deployed = (st.extFlags() & Sector0Flags.EXT_FLAG_DEPLOYED) != 0;
+		final float[] gradAreaRadii = computeGradAreaRadii(zoneRadius, spec, deployed, aimBloom);
+		final float gradFinalRadiusM = gradAreaRadii[0];
+		final float gradLiveRadiusM = gradAreaRadii[1];
+		final boolean gradConverged = stratCam.convergencePercent(st, sol) >= 98;
+		final long[] targetPlacedNs = stratCam.targetPlacedNs();
+		final float aimSettleTimeS = spec.indirectFire().aimSettleTimeS() > 0.25f
+			? spec.indirectFire().aimSettleTimeS()
+			: 2.0f;
+		final long nowNs = System.nanoTime();
+		final float[] himarsPinRadii = new float[pinLocations.size()];
+		final boolean[] himarsPinConverged = new boolean[pinLocations.size()];
+		if (fireMode == ArtilleryMapScreen.MODE_MLRS_MULTI_TARGET) {
+			for (int i = 0; i < pinLocations.size(); i++) {
+				long placed = i < targetPlacedNs.length ? targetPlacedNs[i] : 0L;
+				long elapsedNs = placed > 0L ? Math.max(0L, nowNs - placed) : Long.MAX_VALUE / 2;
+				float pinBloom = ArtilleryStrategicCamera.himarsPinBloom(elapsedNs, aimSettleTimeS);
+				himarsPinRadii[i] = ArtilleryStrategicCamera.himarsPinCepRadiusM(pinBloom);
+				himarsPinConverged[i] = ArtilleryStrategicCamera.himarsPinConvergencePercent(pinBloom) >= 98;
+			}
+		}
 
-		// 2. Translucent pass: ground shadows under arcs, dispersion oval soft halo, Grad corridor/zone fill, cab exclusion wedge.
+		// 1. Translucent pass: ground shadows under arcs, dispersion/convergence halos, Grad corridor, cab exclusion wedge.
 		overlayOrder.submitCustomGeometry(poseStack, translucentOverlayQuads(), (pose, vc) -> {
 			Matrix4f mat = pose.pose();
 			// Ground shadows beneath ballistic arcs
@@ -249,14 +260,37 @@ public final class ArtilleryWorldOverlayRenderer {
 			if (cabZone != null && cabZone.yawHalfDeg() > 0.0f) {
 				emitCabExclusionWedge(mat, vc, camX, camY, camZ, level, tileCache, st, cabZone);
 			}
-			// Soft translucent ring beneath WoT aiming oval
-			if (finalOvalCenter != null && fireMode != ArtilleryMapScreen.MODE_MLRS_AREA) {
-				emitDrapedEllipse(
-					mat, vc, camX, camY, camZ, level, tileCache,
-					finalOvalCenter[0], finalOvalCenter[1], finalOvalCenter[2],
-					finalOvalLong, finalOvalLat, finalAzRad,
-					ELLIPSE_SEGMENTS, false, 0.34f, withAlpha(finalPrimaryColor, 0.28f)
-				);
+			// Soft translucent halo beneath aiming/convergence ring
+			if (finalOvalCenter != null) {
+				if (fireMode == ArtilleryMapScreen.MODE_MLRS_AREA) {
+					int gradHaloCol = gradConverged ? COLOR_READY : COLOR_AMBER;
+					emitDrapedEllipse(
+						mat, vc, camX, camY, camZ, level, tileCache,
+						finalOvalCenter[0], finalOvalCenter[1], finalOvalCenter[2],
+						gradLiveRadiusM, gradLiveRadiusM, 0.0,
+						ZONE_SEGMENTS, false, 0.42f, withAlpha(gradHaloCol, 0.26f)
+					);
+				} else if (fireMode != ArtilleryMapScreen.MODE_MLRS_MULTI_TARGET || targetA == null) {
+					emitDrapedEllipse(
+						mat, vc, camX, camY, camZ, level, tileCache,
+						finalOvalCenter[0], finalOvalCenter[1], finalOvalCenter[2],
+						finalOvalLong, finalOvalLat, finalAzRad,
+						ELLIPSE_SEGMENTS, false, 0.34f, withAlpha(finalPrimaryColor, 0.28f)
+					);
+				}
+			}
+			// Per-pin translucent convergence halo for HIMARS multi-target pins
+			if (fireMode == ArtilleryMapScreen.MODE_MLRS_MULTI_TARGET) {
+				for (int i = 0; i < pinLocations.size(); i++) {
+					double[] pt = pinLocations.get(i);
+					int haloCol = himarsPinConverged[i] ? COLOR_READY : COLOR_AMBER;
+					emitDrapedEllipse(
+						mat, vc, camX, camY, camZ, level, tileCache,
+						pt[0], pt[1], pt[2],
+						himarsPinRadii[i], himarsPinRadii[i], 0.0,
+						28, false, 0.28f, withAlpha(haloCol, 0.24f)
+					);
+				}
 			}
 			// Grad creeping line corridor ribbon A -> B
 			if (fireMode == ArtilleryMapScreen.MODE_MLRS_CREEPING_LINE && targetA != null && targetB != null) {
@@ -264,8 +298,8 @@ public final class ArtilleryWorldOverlayRenderer {
 			}
 		});
 
-		// 3. Additive glow pass: glowing 3D ballistic arcs, red 3D obstacle X, crisp dotted WoT aiming oval,
-		// central impact crosshair, Grad area/corridor edges, HIMARS pins & beacons, allied laser spots.
+		// 2. Additive glow pass: glowing 3D ballistic arcs, red 3D obstacle X, crisp WoT aiming/convergence rings,
+		// central impact crosshair, Grad area/corridor edges, HIMARS per-pin GPS & convergence rings, allied laser spots.
 		overlayOrder.submitCustomGeometry(poseStack, additiveGlowQuads(), (pose, vc) -> {
 			Matrix4f mat = pose.pose();
 			for (int i = 0; i < arcsToDraw.size(); i++) {
@@ -274,16 +308,26 @@ public final class ArtilleryWorldOverlayRenderer {
 					arcColors.get(i), arcObstacles.get(i)
 				);
 			}
-			// Crisp World-of-Tanks shrinking dotted 3D aiming oval + central impact crosshair
+			// Crisp World-of-Tanks shrinking 3D aiming / convergence ring + central impact crosshair
 			if (finalOvalCenter != null) {
 				if (fireMode == ArtilleryMapScreen.MODE_MLRS_AREA) {
+					int innerCol = gradConverged ? COLOR_READY : COLOR_ACCENT;
+					int outerCol = gradConverged ? COLOR_READY : COLOR_AMBER;
+					// Inner final impact circle (exact boundary at 100% convergence)
 					emitDrapedEllipse(
 						mat, vc, camX, camY, camZ, level, tileCache,
 						finalOvalCenter[0], finalOvalCenter[1], finalOvalCenter[2],
-						zoneRadius, zoneRadius, 0.0,
-						ZONE_SEGMENTS, true, 0.35f, withAlpha(COLOR_ACCENT, 0.90f)
+						gradFinalRadiusM, gradFinalRadiusM, 0.0,
+						ZONE_SEGMENTS, false, 0.26f, withAlpha(innerCol, 0.92f)
 					);
-				} else {
+					// Outer live convergence ring shrinking onto finalAreaRadiusM
+					emitDrapedEllipse(
+						mat, vc, camX, camY, camZ, level, tileCache,
+						finalOvalCenter[0], finalOvalCenter[1], finalOvalCenter[2],
+						gradLiveRadiusM, gradLiveRadiusM, 0.0,
+						ZONE_SEGMENTS, true, 0.32f, withAlpha(outerCol, 0.95f)
+					);
+				} else if (fireMode != ArtilleryMapScreen.MODE_MLRS_MULTI_TARGET || targetA == null) {
 					emitDrapedEllipse(
 						mat, vc, camX, camY, camZ, level, tileCache,
 						finalOvalCenter[0], finalOvalCenter[1], finalOvalCenter[2],
@@ -297,20 +341,35 @@ public final class ArtilleryWorldOverlayRenderer {
 					finalPrimaryColor
 				);
 			}
-			// HIMARS multi-target rings & glowing beacons / Grad A & B beacons
+			// HIMARS multi-target per-pin GPS + convergence rings & beacons / Grad A & B beacons
 			for (int i = 0; i < pinLocations.size(); i++) {
 				double[] pt = pinLocations.get(i);
 				int col = pinColors.get(i);
 				double py = sampleWorldSurfaceY(level, tileCache, pt[0], pt[2], pt[1]);
 				if (fireMode == ArtilleryMapScreen.MODE_MLRS_MULTI_TARGET) {
+					boolean pinReady = himarsPinConverged[i];
+					int innerCol = pinReady ? COLOR_READY : COLOR_ACCENT;
+					int outerCol = pinReady ? COLOR_READY : COLOR_AMBER;
+					// Tight inner GPS CEP target circle (1.6 m)
 					emitDrapedEllipse(
 						mat, vc, camX, camY, camZ, level, tileCache,
 						pt[0], py, pt[2],
-						10.0, 10.0, 0.0,
-						28, true, 0.20f, withAlpha(col, 0.85f)
+						ArtilleryStrategicCamera.HIMARS_GPS_CEP_MIN_M,
+						ArtilleryStrategicCamera.HIMARS_GPS_CEP_MIN_M,
+						0.0,
+						24, false, 0.14f, withAlpha(innerCol, 0.95f)
 					);
+					// Shrinking outer per-pin convergence ring (17.8 m -> 1.6 m)
+					emitDrapedEllipse(
+						mat, vc, camX, camY, camZ, level, tileCache,
+						pt[0], py, pt[2],
+						himarsPinRadii[i], himarsPinRadii[i], 0.0,
+						32, true, 0.22f, withAlpha(outerCol, 0.92f)
+					);
+					emitVerticalBeacon(mat, vc, camX, camY, camZ, pt[0], py, pt[2], 9.0, outerCol);
+				} else {
+					emitVerticalBeacon(mat, vc, camX, camY, camZ, pt[0], py, pt[2], 9.0, col);
 				}
-				emitVerticalBeacon(mat, vc, camX, camY, camZ, pt[0], py, pt[2], 9.0, col);
 			}
 			// Creeping line center spine
 			if (fireMode == ArtilleryMapScreen.MODE_MLRS_CREEPING_LINE && targetA != null && targetB != null) {
@@ -330,121 +389,6 @@ public final class ArtilleryWorldOverlayRenderer {
 						lx, ly, lz, 4.5, 4.5, 0.0, 20, true, 0.16f, withAlpha(COLOR_LASER, 0.90f)
 					);
 					emitVerticalBeacon(mat, vc, camX, camY, camZ, lx, ly, lz, 7.0, COLOR_LASER);
-				}
-			}
-		});
-	}
-
-	// ---- Hybrid Distant 3D Voxel Prisms for Unloaded Chunks ----
-
-	private static void submitDistantVoxelPrisms(
-		PoseStack poseStack,
-		SubmitNodeCollector collector,
-		Vec3 cam,
-		ClientLevel level,
-		SatelliteTileCache tileCache,
-		ArtilleryStrategicCamera stratCam
-	) {
-		double radiusM = Math.max(480.0, stratCam.altitudeM() * 6.5);
-		double fx = stratCam.focusX();
-		double fz = stratCam.focusZ();
-		List<TileColumnData> tiles = tileCache.visibleTileColumns(
-			fx - radiusM, fx + radiusM, fz - radiusM, fz + radiusM
-		);
-		if (tiles.isEmpty()) {
-			return;
-		}
-		final double camX = cam.x;
-		final double camY = cam.y;
-		final double camZ = cam.z;
-
-		collector.submitCustomGeometry(poseStack, opaqueVoxelQuads(), (pose, vc) -> {
-			Matrix4f mat = pose.pose();
-			int emitted = 0;
-			for (TileColumnData tile : tiles) {
-				if (emitted >= MAX_DISTANT_VOXEL_CELLS) {
-					break;
-				}
-				int side = tile.sideCells();
-				int step = tile.stepBlocks();
-				int ox = tile.worldOriginX();
-				int oz = tile.worldOriginZ();
-				double tileMidX = ox + tile.spanBlocks() * 0.5;
-				double tileMidZ = oz + tile.spanBlocks() * 0.5;
-				double distToFocus = Math.hypot(tileMidX - fx, tileMidZ - fz);
-				int stride = distToFocus > 420.0 ? 2 : 1;
-
-				short[] topYArr = tile.topY();
-				int[] topColArr = tile.shadedTopArgb();
-				int[] sideColArr = tile.shadedSideArgb();
-				int baseY = tile.baseY();
-
-				for (int iz = 0; iz < side && emitted < MAX_DISTANT_VOXEL_CELLS; iz += stride) {
-					int izEnd = Math.min(side, iz + stride);
-					int wz0 = oz + iz * step;
-					int wz1 = oz + izEnd * step;
-					int cz = Math.floorDiv(wz0, 16);
-					for (int ix = 0; ix < side && emitted < MAX_DISTANT_VOXEL_CELLS; ix += stride) {
-						int ixEnd = Math.min(side, ix + stride);
-						int wx0 = ox + ix * step;
-						int wx1 = ox + ixEnd * step;
-						int cx = Math.floorDiv(wx0, 16);
-						if (level != null && level.getChunkSource().hasChunk(cx, cz)) {
-							continue;
-						}
-						int idx = iz * side + ix;
-						int yTop = topYArr[idx] + 1;
-						int roofArgb = 0xFF000000 | (topColArr[idx] & 0x00FFFFFF);
-						int wallArgb = 0xFF000000 | (sideColArr[idx] & 0x00FFFFFF);
-						int wallDark = scaleRgb(wallArgb, 0.84);
-
-						float x0 = (float) (wx0 - camX);
-						float x1 = (float) (wx1 - camX);
-						float z0 = (float) (wz0 - camZ);
-						float z1 = (float) (wz1 - camZ);
-						float yt = (float) (yTop - camY);
-
-						// Top roof face (+Y, CCW viewed from above)
-						vc.addVertex(mat, x0, yt, z0).setColor(roofArgb);
-						vc.addVertex(mat, x0, yt, z1).setColor(roofArgb);
-						vc.addVertex(mat, x1, yt, z1).setColor(roofArgb);
-						vc.addVertex(mat, x1, yt, z0).setColor(roofArgb);
-
-						// Visible vertical skirt walls where adjacent column drops lower
-						int ySouth = (izEnd < side) ? (topYArr[izEnd * side + ix] + 1) : baseY;
-						if (yTop > ySouth) {
-							float yb = (float) (Math.min(ySouth, yTop - 1) - camY);
-							vc.addVertex(mat, x0, yb, z1).setColor(wallArgb);
-							vc.addVertex(mat, x1, yb, z1).setColor(wallArgb);
-							vc.addVertex(mat, x1, yt, z1).setColor(wallArgb);
-							vc.addVertex(mat, x0, yt, z1).setColor(wallArgb);
-						}
-						int yNorth = (iz >= stride) ? (topYArr[(iz - stride) * side + ix] + 1) : baseY;
-						if (yTop > yNorth) {
-							float yb = (float) (Math.min(yNorth, yTop - 1) - camY);
-							vc.addVertex(mat, x0, yb, z0).setColor(wallDark);
-							vc.addVertex(mat, x0, yt, z0).setColor(wallDark);
-							vc.addVertex(mat, x1, yt, z0).setColor(wallDark);
-							vc.addVertex(mat, x1, yb, z0).setColor(wallDark);
-						}
-						int yEast = (ixEnd < side) ? (topYArr[iz * side + ixEnd] + 1) : baseY;
-						if (yTop > yEast) {
-							float yb = (float) (Math.min(yEast, yTop - 1) - camY);
-							vc.addVertex(mat, x1, yb, z0).setColor(wallDark);
-							vc.addVertex(mat, x1, yt, z0).setColor(wallDark);
-							vc.addVertex(mat, x1, yt, z1).setColor(wallDark);
-							vc.addVertex(mat, x1, yb, z1).setColor(wallDark);
-						}
-						int yWest = (ix >= stride) ? (topYArr[iz * side + (ix - stride)] + 1) : baseY;
-						if (yTop > yWest) {
-							float yb = (float) (Math.min(yWest, yTop - 1) - camY);
-							vc.addVertex(mat, x0, yb, z0).setColor(wallArgb);
-							vc.addVertex(mat, x0, yb, z1).setColor(wallArgb);
-							vc.addVertex(mat, x0, yt, z1).setColor(wallArgb);
-							vc.addVertex(mat, x0, yt, z0).setColor(wallArgb);
-						}
-						emitted++;
-					}
 				}
 			}
 		});
@@ -895,6 +839,28 @@ public final class ArtilleryWorldOverlayRenderer {
 		return new double[] {p[0], p[1] + 2.2, p[2]};
 	}
 
+	/**
+	 * Computes Grad {@code MODE_MLRS_AREA} final and live convergence radii in meters
+	 * ({@code [finalAreaRadiusM, liveAreaRadiusM]}), matching the server formula including undeployed multiplier.
+	 */
+	public static float[] computeGradAreaRadii(
+		float zoneRadiusM,
+		VehicleSpec spec,
+		boolean deployed,
+		float effectiveAimBloom
+	) {
+		float undeployMult = (deployed || spec == null || spec.deploy() == null || !spec.deploy().canFireUndeployed())
+			? 1.0f
+			: Math.max(1.0f, spec.deploy().undeployedDispersionMult());
+		float clampedZone = Float.isFinite(zoneRadiusM)
+			? Math.clamp(zoneRadiusM, 8.0f, 120.0f)
+			: ArtilleryMapScreen.DEFAULT_ZONE_RADIUS_M;
+		float finalAreaRadiusM = clampedZone * undeployMult;
+		float safeBloom = (Float.isFinite(effectiveAimBloom) && effectiveAimBloom > 1.0f) ? effectiveAimBloom : 1.0f;
+		float liveAreaRadiusM = finalAreaRadiusM * safeBloom;
+		return new float[] {finalAreaRadiusM, liveAreaRadiusM};
+	}
+
 	static double[] computeDispersionOvalAxes(IndirectSolution sol, double distM, float aimBloom) {
 		float liveBloom = (Float.isFinite(aimBloom) && aimBloom > 1.0f) ? aimBloom : 1.0f;
 		float serverBloom = (sol != null && Float.isFinite(sol.aimBloom()) && sol.aimBloom() > 1.0f)
@@ -1003,14 +969,6 @@ public final class ArtilleryWorldOverlayRenderer {
 		return (a << 24) | (argb & 0x00FFFFFF);
 	}
 
-	private static int scaleRgb(int argb, double factor) {
-		int a = argb & 0xFF000000;
-		int r = Math.clamp((int) Math.round(((argb >>> 16) & 0xFF) * factor), 0, 255);
-		int g = Math.clamp((int) Math.round(((argb >>> 8) & 0xFF) * factor), 0, 255);
-		int b = Math.clamp((int) Math.round((argb & 0xFF) * factor), 0, 255);
-		return a | (r << 16) | (g << 8) | b;
-	}
-
 	// ---- MC 26.4 OIT-Compatible Reverse-Z Pipelines (NO glLineWidth!) ----
 
 	private static RenderPipeline translucentOverlayPipeline(OitStage oitStage) {
@@ -1101,33 +1059,6 @@ public final class ArtilleryWorldOverlayRenderer {
 				.createRenderSetup()
 		);
 		additiveGlowQuads = created;
-		return created;
-	}
-
-	private static RenderType opaqueVoxelQuads() {
-		RenderType cached = opaqueVoxelQuads;
-		if (cached != null) {
-			return cached;
-		}
-		RenderPipeline pipe = opaqueVoxelPipeline;
-		if (pipe == null) {
-			pipe = RenderPipeline.builder(RenderPipelines.MATRICES_FOG_SNIPPET)
-				.withLocation("sector0_artillery_distant_voxels")
-				.withVertexShader("core/rendertype_lightning")
-				.withFragmentShader("core/rendertype_lightning")
-				.withVertexBinding(0, DefaultVertexFormat.POSITION_COLOR)
-				.withPrimitiveTopology(PrimitiveTopology.QUADS)
-				.withColorTargetState(ColorTargetState.DEFAULT)
-				.withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, true))
-				.withCull(true)
-				.build();
-			opaqueVoxelPipeline = pipe;
-		}
-		RenderType created = RenderType.create(
-			"sector0_artillery_distant_voxels",
-			RenderSetup.nonOitBuilder(pipe).createRenderSetup()
-		);
-		opaqueVoxelQuads = created;
 		return created;
 	}
 }

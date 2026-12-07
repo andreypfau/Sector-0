@@ -37,9 +37,9 @@ use mcrs_minecraft_engine_player::{PersistedSnapshotExt, PlayerPersistencePlugin
 use mcrs_minecraft_engine_registries::install_registries;
 use mcrs_minecraft_engine_server::Placement;
 use mcrs_minecraft_engine_shared::{
-    DefaultOpLevel, GameProfile, InboundPlayerDespawn, InboundPlayerPacket, InboundPlayerSpawn,
-    OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket, PacketPayload, PacketTarget,
-    PersistedSnapshot, PlayerOpLevel,
+    DefaultGameMode, DefaultOpLevel, GameProfile, InboundPlayerDespawn, InboundPlayerPacket,
+    InboundPlayerSpawn, OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket,
+    PacketPayload, PacketTarget, PersistedSnapshot, PlayerOpLevel,
 };
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
@@ -57,6 +57,7 @@ use mcrs_minecraft_engine_world::world::sub_app::{
     DimDespawnQueue, DimSpawnQueue, DimSpawnRequest, DimensionLabel,
 };
 use mcrs_minecraft_engine_world::world_placement::WorldPlacement;
+use mcrs_minecraft_game_mode::GameMode;
 use mcrs_minecraft_heightmap::{
     MotionHeightmap, NoLeavesHeightmap, SolidHeightmap, SurfaceHeightmap,
 };
@@ -275,6 +276,7 @@ impl TestServer {
             bypasses_player_limit: false,
         }]));
         app.insert_resource(DefaultOpLevel(PlayerOpLevel(0)));
+        app.insert_resource(DefaultGameMode(GameMode::Survival));
 
         app.finish();
         app.world_mut()
@@ -7174,5 +7176,234 @@ fn twenty_one_clustered_vehicles_stay_within_tick_budget_and_wake_on_pit() {
     assert!(
         avg_ms_per_tick < 25.0,
         "21 vehicles + 14 NPCs must run well under 50 ms tick budget (got {avg_ms_per_tick:.2} ms/tick)"
+    );
+}
+
+#[test]
+fn burning_wreck_cookoff_pops_emit_cue_without_blast_wave() {
+    use sector0_protocol::messages::VehicleCueKind;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, _observer) = server.join_player(
+        DRIVER_UUID,
+        "WreckObserver",
+        DVec3::new(0.0, ground_y, 18.0),
+    );
+    let target_vid = {
+        let world = server.dim_world();
+        world
+            .resource::<ProvingGroundState>()
+            .target_vehicle_id
+            .expect("target Abrams")
+    };
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == target_vid {
+                v.damage.knocked_out = true;
+                v.damage.fuel_fire_active = true;
+                v.wreck_cookoff_timer_s = 0.05;
+            }
+        }
+    }
+
+    let msgs = decode_sector0_packets(&server.ticks_all(120));
+    let cookoff_pops = msgs
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                ServerMessage::VehicleCue(c)
+                    if c.vehicle_id == target_vid && c.kind == VehicleCueKind::CookoffPop
+            )
+        })
+        .count();
+    let blast_waves = msgs
+        .iter()
+        .filter(|m| matches!(m, ServerMessage::BlastWaveEvent(_)))
+        .count();
+    assert!(
+        cookoff_pops >= 2,
+        "burning knocked-out wreck must keep emitting periodic CookoffPop cues, got {cookoff_pops}"
+    );
+    assert_eq!(
+        blast_waves, 0,
+        "periodic wreck cookoff pops must NOT broadcast BlastWaveEvent concussion (got {blast_waves})"
+    );
+}
+
+#[test]
+fn creative_player_survives_direct_explosion_while_receiving_blast_wave() {
+    use mcrs_minecraft_game_mode::PlayerGameMode;
+    use sector0_medical::{BodyZone, LifeState, PlayerMedicalState};
+    use sector0_protocol::messages::BLAST_SOURCE_EXPLOSION;
+    use sector0_server::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, creative_sess) = server.join_player(
+        GUNNER2_UUID,
+        "CreativeObserver",
+        DVec3::new(0.0, ground_y, -15.0),
+    );
+    let player_ent = server.player_entity(creative_sess);
+    let (shooter_vid, he_shell) = {
+        let world = server.dim_world();
+        world
+            .entity_mut(player_ent)
+            .insert(PlayerGameMode(GameMode::Creative));
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .player_vehicle_id
+            .expect("player Abrams");
+        let spec = world
+            .resource::<VehicleCatalog>()
+            .get("m1a2_sepv3_abrams")
+            .expect("abrams spec");
+        let shell = spec
+            .find_shell("120mm_m830a1_mpat")
+            .or_else(|| spec.shells.iter().find(|s| s.explosive_mass_kg > 1.0))
+            .expect("HE/MPAT shell")
+            .clone();
+        (vid, shell)
+    };
+
+    // Fire a live explosive shell straight into the ground 2 m in front of the Creative player,
+    // AND inject a direct 120-damage PlayerMedicalDamageEvent to verify both explosion & medical guards.
+    server.dim_world().write_message(SpawnProjectileRequest {
+        owner_vehicle_id: shooter_vid,
+        shooter_player: None,
+        shell: he_shell,
+        origin: glam::DVec3::new(0.0, ground_y + 4.0, -17.0),
+        dir: glam::DVec3::new(0.0, -1.0, 0.0),
+        seed: 4242,
+    });
+    server.dim_world().write_message(PlayerMedicalDamageEvent {
+        player: player_ent,
+        zone: BodyZone::Thorax,
+        damage: 120.0,
+        is_explosive: true,
+        impulse: [0.0, 5.0, 0.0],
+    });
+
+    let msgs = decode_sector0_packets(&server.ticks_all(8));
+    let got_blast_wave = msgs.iter().any(|m| {
+        matches!(
+            m,
+            ServerMessage::BlastWaveEvent(b) if b.source_kind == BLAST_SOURCE_EXPLOSION
+        )
+    });
+    assert!(
+        got_blast_wave,
+        "Creative-mode player must STILL receive BlastWaveEvent concussion from nearby HE detonation"
+    );
+
+    let med = server
+        .dim_world()
+        .get::<PlayerMedical>(player_ent)
+        .expect("PlayerMedical")
+        .0
+        .clone();
+    let baseline = PlayerMedicalState::default();
+    assert_eq!(
+        med.life_state,
+        LifeState::Alive,
+        "Creative-mode player must remain Alive after direct HE detonation"
+    );
+    for zone in BodyZone::ALL {
+        assert!(
+            (med.zone(zone).hp - baseline.zone(zone).hp).abs() < 1e-4,
+            "Creative-mode player zone {zone:?} must remain at full HP ({} vs {})",
+            med.zone(zone).hp,
+            baseline.zone(zone).hp
+        );
+    }
+}
+
+#[test]
+fn vehicle_and_npc_stay_frozen_over_unloaded_chunks() {
+    use sector0_vehicle_physics::DetachedTurretState;
+
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, _sess) =
+        server.join_player(DRIVER_UUID, "FarObserver", DVec3::new(0.0, ground_y, 18.0));
+
+    let far_veh_pos = glam::DVec3::new(400.0, ground_y, -400.0);
+    let far_turret_pos = glam::DVec3::new(400.0, ground_y + 2.5, -400.0);
+    let far_npc_pos = glam::DVec3::new(405.0, ground_y, -400.0);
+
+    let (target_vid, npc_id) = {
+        let world = server.dim_world();
+        let vid = world
+            .resource::<ProvingGroundState>()
+            .target_vehicle_id
+            .expect("target Abrams");
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == vid {
+                v.chassis.pos = far_veh_pos;
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.detached_turret = Some(DetachedTurretState {
+                    pos: far_turret_pos,
+                    linear_vel: glam::Vec3::ZERO,
+                    angular_vel: glam::Vec3::ZERO,
+                    yaw_rad: 0.0,
+                    pitch_rad: 0.0,
+                    roll_rad: 0.0,
+                    resting: false,
+                });
+            }
+        }
+        let mut first_npc = None;
+        if let Some(mut npc) = world.query::<&mut RagdollNpc>().iter_mut(world).next() {
+            npc.pos = far_npc_pos;
+            npc.vel = glam::Vec3::ZERO;
+            first_npc = Some(npc.npc_id);
+        }
+        (vid, first_npc.expect("at least one proving ground NPC"))
+    };
+
+    // 40 ticks (2.0 s): unfrozen gravity would drop > 19 m into the void.
+    server.ticks_all(40);
+
+    let (veh_pos, veh_vel, turret_pos, npc_pos) = {
+        let world = server.dim_world();
+        let (veh_pos, veh_vel, turret_pos) = {
+            let veh = world
+                .query::<&Vehicle>()
+                .iter(world)
+                .find(|v| v.id == target_vid)
+                .expect("target vehicle");
+            (
+                veh.chassis.pos,
+                veh.chassis.vel,
+                veh.detached_turret.expect("detached turret").pos,
+            )
+        };
+        let npc_pos = world
+            .query::<&RagdollNpc>()
+            .iter(world)
+            .find(|n| n.npc_id == npc_id)
+            .expect("tracked NPC")
+            .pos;
+        (veh_pos, veh_vel, turret_pos, npc_pos)
+    };
+    assert_eq!(
+        veh_pos.y, far_veh_pos.y,
+        "vehicle over unloaded chunk must stay frozen at exact Y (got {veh_pos:?})"
+    );
+    assert_eq!(
+        veh_vel,
+        glam::DVec3::ZERO,
+        "frozen vehicle velocity must stay zero over unloaded chunk"
+    );
+    assert_eq!(
+        turret_pos.y, far_turret_pos.y,
+        "detached turret over unloaded chunk must stay frozen at exact Y (got {turret_pos:?})"
+    );
+    assert_eq!(
+        npc_pos.y, far_npc_pos.y,
+        "NPC over unloaded chunk must stay frozen at exact Y (got {npc_pos:?})"
     );
 }
