@@ -33,6 +33,8 @@ import com.sector0.client.radio.RadioInteractionResolver.ScreenAnchor;
 import com.sector0.client.radio.RadioOpenAlMixer;
 import com.sector0.client.radio.RadioUdpClient;
 import com.sector0.client.radio.ui.EwJammerConfigScreen;
+import com.sector0.client.radio.ui.TacticalRadioPipRenderer;
+import com.sector0.client.radio.ui.TacticalRadioScreen;
 import com.sector0.client.radio.ui.VehicleRadioScreen;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
@@ -245,8 +247,19 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				mc.gui.setScreen(new EwJammerConfigScreen(jammerId));
 			}
 		});
+		setTacticalRadioScreenOpener(() -> {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null) {
+				mc.gui.setScreen(new TacticalRadioScreen());
+			}
+		});
+		setTacticalRadioScreenOpenSupplier(() -> {
+			Minecraft mc = Minecraft.getInstance();
+			return mc != null && mc.gui.screen() instanceof TacticalRadioScreen;
+		});
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.OwnTankHologramRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
+		PictureInPictureRendererRegistry.register(ctx -> new TacticalRadioPipRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
 		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
 		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);

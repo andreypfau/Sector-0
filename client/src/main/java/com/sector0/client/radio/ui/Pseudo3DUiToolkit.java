@@ -487,7 +487,7 @@ public final class Pseudo3DUiToolkit {
 		return out;
 	}
 
-	private static int[] generateIconAtlasPixels() {
+	static int[] generateIconAtlasPixels() {
 		int stride = ICON_PX * ICON_COUNT;
 		int[] buf = new int[stride * ICON_PX];
 		int w = 0xFFFFFFFF;
@@ -567,14 +567,14 @@ public final class Pseudo3DUiToolkit {
 		ox = HardwareIcon.STEP_LEFT.uPx();
 		for (int dy = 0; dy <= 5; dy++) {
 			int half = 5 - dy;
-			rect(buf, stride, ox, 4 + dy, 8 - half, 4 + dy, 8 + half, w);
+			rect(buf, stride, ox, 11 - dy, 8 - half, 11 - dy, 8 + half, w);
 		}
 
 		// 9: STEP_RIGHT (crisp pixel right-pointing triangle)
 		ox = HardwareIcon.STEP_RIGHT.uPx();
 		for (int dy = 0; dy <= 5; dy++) {
 			int half = 5 - dy;
-			rect(buf, stride, ox, 11 - dy, 8 - half, 11 - dy, 8 + half, w);
+			rect(buf, stride, ox, 4 + dy, 8 - half, 4 + dy, 8 + half, w);
 		}
 
 		return buf;

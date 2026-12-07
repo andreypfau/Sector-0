@@ -140,7 +140,10 @@ public final class Sector0Keybinds {
 
 	public static void syncExternalPttState(boolean wantPtt) {
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
-		boolean active = wantPtt && radioState.handheldPresent() && radioState.handheldPower();
+		Minecraft mc = Minecraft.getInstance();
+		boolean incapacitated = mc != null && mc.player != null
+			&& RadioInteractionResolver.isIncapacitated(Sector0ClientMod.worldState(), mc.player.getId());
+		boolean active = wantPtt && !incapacitated && radioState.handheldPresent() && radioState.handheldPower();
 		if (active != prevRadioPttDown) {
 			applyPttTransition(active, true);
 		}
@@ -344,7 +347,7 @@ public final class Sector0Keybinds {
 
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
 		boolean canPtt = !incapacitated && radioState.handheldPresent() && radioState.handheldPower();
-		boolean pttDown = canPtt && radioPtt != null && radioPtt.isDown();
+		boolean pttDown = canPtt && ((radioPtt != null && radioPtt.isDown()) || qa.pttHeld());
 		if (pttDown != prevRadioPttDown) {
 			applyPttTransition(pttDown, !incapacitated);
 		}
@@ -352,7 +355,7 @@ public final class Sector0Keybinds {
 		String heldItemId = seatedBefore
 			? null
 			: EquipmentAssetRegistry.resolveEquippedId(player.getMainHandItem(), player.getOffhandItem()).orElse(null);
-		boolean ewToggleClicked = ewToggle != null && ewToggle.consumeClick();
+		boolean ewToggleClicked = (ewToggle != null && ewToggle.consumeClick()) || qa.ewToggle();
 		if (ewToggleClicked && !seatedBefore && !incapacitated
 			&& EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(heldItemId)) {
 			Sector0Network.send(new EwJammerMountAction(
@@ -458,7 +461,7 @@ public final class Sector0Keybinds {
 		cachedCabRadioAnchor = cabAnchor;
 
 		boolean enterPressed = enterExit.consumeClick() || qa.enterExit();
-		boolean cabDoorsPressed = cabDoors != null && cabDoors.consumeClick();
+		boolean cabDoorsPressed = (cabDoors != null && cabDoors.consumeClick()) || qa.cabDoors();
 		boolean shareCabKey = cabDoors != null && enterExit != null && enterExit.same(cabDoors);
 		boolean shareFpeKey = cabDoors != null && fireExtinguisher != null && cabDoors.same(fireExtinguisher);
 		controller.setKeyConflicts(shareCabKey, shareFpeKey);
@@ -522,7 +525,7 @@ public final class Sector0Keybinds {
 		}
 
 		boolean useDown = client.options.keyUse.isDown();
-		boolean useRising = useDown && !prevUseDown;
+		boolean useRising = (useDown && !prevUseDown) || qa.useItem();
 		boolean shiftDown = client.hasShiftDown() || client.options.keyShift.isDown() || qa.shiftHeld();
 		boolean mmbDown = client.options.keyPickItem.isDown();
 		boolean mmbPressed = mmbDown && !prevMmbDown;

@@ -328,7 +328,7 @@ public final class VehicleRadioScreen extends Screen {
 		gfx.outline(rx, ry, rw, rh, Pseudo3DUiToolkit.applyAlpha(0xFF060809, alpha));
 		gfx.horizontalLine(rx, rx + rw - 1, ry + rh - 1, Pseudo3DUiToolkit.applyAlpha(theme.bezelRimArgb(), alpha));
 
-		String freqText = Pseudo3DUiToolkit.formatFreqLabel(freqKhz);
+		String freqText = powerOn ? Pseudo3DUiToolkit.formatFreqLabel(freqKhz) : "888.8";
 		int segScale = freqText.length() >= 5 ? 2 : 3;
 		int textW = Pseudo3DUiToolkit.measureSevenSegmentWidth(freqText, segScale);
 		int textH = Pseudo3DUiToolkit.measureSevenSegmentHeight(segScale);
@@ -338,7 +338,7 @@ public final class VehicleRadioScreen extends Screen {
 			? Pseudo3DUiToolkit.applyAlpha(theme.primaryAccentArgb(), alpha)
 			: Pseudo3DUiToolkit.applyAlpha(0xFF242B28, alpha);
 		int dimCol = Pseudo3DUiToolkit.applyAlpha(theme.primaryAccentArgb(), alpha * (powerOn ? 0.14f : 0.05f));
-		Pseudo3DUiToolkit.drawSevenSegmentDigits(gfx, powerOn ? freqText : "888.8", tx, ty, segScale, litCol, dimCol);
+		Pseudo3DUiToolkit.drawSevenSegmentDigits(gfx, freqText, tx, ty, segScale, litCol, dimCol);
 	}
 
 	private boolean updateHoverCursor(GuiGraphicsExtractor gfx, double lx, double ly) {

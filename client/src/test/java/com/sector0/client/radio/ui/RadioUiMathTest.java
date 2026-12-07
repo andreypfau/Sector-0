@@ -230,6 +230,16 @@ class RadioUiMathTest {
 			assertEquals(Pseudo3DUiToolkit.ICON_PX * Pseudo3DUiToolkit.ICON_COUNT, rect.texW());
 			assertEquals(Pseudo3DUiToolkit.ICON_PX, rect.texH());
 		}
+
+		// STEP_LEFT points left (tallest column on right x=11, pointed tip at x=6); STEP_RIGHT points right.
+		int[] pixels = Pseudo3DUiToolkit.generateIconAtlasPixels();
+		int stride = Pseudo3DUiToolkit.ICON_PX * Pseudo3DUiToolkit.ICON_COUNT;
+		int leftU = Pseudo3DUiToolkit.HardwareIcon.STEP_LEFT.uPx();
+		int rightU = Pseudo3DUiToolkit.HardwareIcon.STEP_RIGHT.uPx();
+		assertEquals(0, pixels[8 * stride + leftU + 4] >>> 24, "STEP_LEFT must be open on left outside tip");
+		assertTrue((pixels[8 * stride + leftU + 11] >>> 24) > 0, "STEP_LEFT base must sit on right at x=11");
+		assertEquals(0, pixels[8 * stride + rightU + 11] >>> 24, "STEP_RIGHT must be open on right outside tip");
+		assertTrue((pixels[8 * stride + rightU + 4] >>> 24) > 0, "STEP_RIGHT base must sit on left at x=4");
 	}
 
 	@Test
