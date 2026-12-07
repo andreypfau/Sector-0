@@ -4,8 +4,8 @@ use sector0_data::geo::{GeoCube, is_destructible_deco_cube, parse_geo_json};
 use sector0_data::validate::validate_vehicle_against_geo;
 use sector0_data::vehicle::{EngineKind, NationId, parse_vehicle_spec};
 use sector0_data::{
-    ChassisKind, DeployKind, GuidanceMode, MlrsFireMode, ModuleKind, PodReloadMode, ReticleStyle,
-    ShellKind, VehicleClass, WeaponRole, WheelSide,
+    CabRadioStyle, ChassisKind, DeployKind, GuidanceMode, MlrsFireMode, ModuleKind, PodReloadMode,
+    ReticleStyle, ShellKind, VehicleClass, WeaponRole, WheelSide,
 };
 
 struct RosterCase {
@@ -644,10 +644,167 @@ fn mlrs_cab_bones_excluded_from_deco_and_all_nine_packs_validate() {
         for cube in &deco {
             let lower = cube.parent_bone.to_ascii_lowercase();
             assert!(
-                !lower.contains("steering_wheel") && !lower.starts_with("door_"),
+                !lower.contains("steering_wheel")
+                    && !lower.starts_with("door_")
+                    && !lower.starts_with("radio_"),
                 "{id}: interactive cab bone `{}` leaked into destructible deco cubes",
                 cube.parent_bone
             );
         }
+    }
+}
+
+#[test]
+fn mlrs_vehicles_define_valid_cab_radio_panels() {
+    let (_, abrams, _) = load_vehicle_pack("m1a2_sepv3_abrams");
+    assert!(
+        abrams.cab_radio.is_none(),
+        "MBTs without cab radios must deserialize with cab_radio = None"
+    );
+
+    let cases = [
+        (
+            "bm21_grad",
+            CabRadioStyle::RuAnalogAmber,
+            [0.0f32, 30.5, -25.0],
+            [3.5f32, 1.8, 1.1],
+            [0.0f32, 0.12, 1.0],
+        ),
+        (
+            "m142_himars",
+            CabRadioStyle::UsaTacticalGreen,
+            [-7.2f32, 30.8, -47.1],
+            [3.4f32, 1.9, 1.1],
+            [0.0f32, 0.12, 1.0],
+        ),
+    ];
+
+    for (id, expected_style, expected_center, expected_half, expected_dir) in cases {
+        let (geo, spec, raw) = load_vehicle_pack(id);
+        assert_eq!(validate_vehicle_against_geo(&spec, &geo), Ok(()));
+        assert_no_dropped_json_keys(id, &raw, &serde_json::to_value(&spec).unwrap());
+
+        let radio = spec
+            .cab_radio
+            .as_ref()
+            .unwrap_or_else(|| panic!("{id} must define cab_radio"));
+        assert_eq!(radio.parent_bone, "cab");
+        assert_eq!(radio.panel_bone, "radio_panel");
+        assert_eq!(radio.style, expected_style);
+        assert_eq!(radio.center_u, expected_center);
+        assert_eq!(radio.half_extents_u, expected_half);
+        assert_eq!(radio.facing_dir, expected_dir);
+
+        let panel_bone = geo
+            .find_bone("radio_panel")
+            .unwrap_or_else(|| panic!("{id}.geo.json missing `radio_panel`"));
+        assert_eq!(panel_bone.parent.as_deref(), Some("cab"));
+        assert!(
+            !panel_bone.cubes.is_empty(),
+            "{id}: `radio_panel` must have 3D geometry cubes"
+        );
+        for child_name in ["radio_knob_vol", "radio_knob_tune", "radio_led"] {
+            let child = geo
+                .find_bone(child_name)
+                .unwrap_or_else(|| panic!("{id}.geo.json missing `{child_name}`"));
+            assert_eq!(
+                child.parent.as_deref(),
+                Some("radio_panel"),
+                "{id}: `{child_name}` must be parented under `radio_panel`"
+            );
+            assert!(
+                !child.cubes.is_empty(),
+                "{id}: `{child_name}` must have at least one cube"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_cab_radio_spec() {
+    // Unknown cab_radio style or malformed JSON must return Err(DataError) on parse.
+    let (_, _, mut raw) = load_vehicle_pack("bm21_grad");
+    raw["cab_radio"] = serde_json::json!({
+        "parent_bone": "cab",
+        "panel_bone": "radio_panel",
+        "center_u": [0.0, 30.5, -25.0],
+        "half_extents_u": [3.5, 1.8, 1.1],
+        "facing_dir": [0.0, 0.12, 1.0],
+        "style": "neon_cyberpunk"
+    });
+    assert!(
+        parse_vehicle_spec(&raw.to_string()).is_err(),
+        "unknown cab_radio.style must fail parsing with DataError"
+    );
+
+    let (geo, base_grad, _) = load_vehicle_pack("bm21_grad");
+
+    // NaN center_u
+    let mut bad_nan = base_grad.clone();
+    bad_nan.cab_radio.as_mut().unwrap().center_u[0] = f32::NAN;
+    let errs = validate_vehicle_against_geo(&bad_nan, &geo).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.to_string().contains("cab_radio.center_u")),
+        "expected cab_radio.center_u error, got {errs:?}"
+    );
+
+    // Zero half_extents_u
+    let mut bad_extents = base_grad.clone();
+    bad_extents.cab_radio.as_mut().unwrap().half_extents_u[1] = 0.0;
+    let errs = validate_vehicle_against_geo(&bad_extents, &geo).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.to_string().contains("cab_radio.half_extents_u")),
+        "expected cab_radio.half_extents_u error, got {errs:?}"
+    );
+
+    // Zero facing_dir
+    let mut bad_dir = base_grad.clone();
+    bad_dir.cab_radio.as_mut().unwrap().facing_dir = [0.0, 0.0, 0.0];
+    let errs = validate_vehicle_against_geo(&bad_dir, &geo).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.to_string().contains("cab_radio.facing_dir")),
+        "expected cab_radio.facing_dir error, got {errs:?}"
+    );
+
+    // Missing panel_bone
+    let mut bad_panel = base_grad.clone();
+    bad_panel.cab_radio.as_mut().unwrap().panel_bone = "missing_radio_panel".into();
+    let errs = validate_vehicle_against_geo(&bad_panel, &geo).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.to_string().contains("cab_radio.panel_bone")),
+        "expected cab_radio.panel_bone error, got {errs:?}"
+    );
+
+    // Missing parent_bone
+    let mut bad_parent = base_grad;
+    bad_parent.cab_radio.as_mut().unwrap().parent_bone = "missing_cab".into();
+    let errs = validate_vehicle_against_geo(&bad_parent, &geo).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.to_string().contains("cab_radio.parent_bone")),
+        "expected cab_radio.parent_bone error, got {errs:?}"
+    );
+
+    // Radio bones must never be classified as breakable exterior deco.
+    let tall_radio_cube = GeoCube {
+        origin: [0.0, 29.0, -25.8],
+        size: [1.0, 6.0, 1.0],
+        pivot: None,
+        rotation: None,
+        inflate: 0.0,
+        mirror: false,
+        uv: None,
+    };
+    for bone in [
+        "radio_panel",
+        "radio_knob_vol",
+        "radio_knob_tune",
+        "radio_led",
+    ] {
+        assert!(!is_destructible_deco_cube(bone, &tall_radio_cube));
     }
 }

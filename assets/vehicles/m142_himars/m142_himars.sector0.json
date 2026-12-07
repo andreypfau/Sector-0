@@ -99,6 +99,14 @@
       "pod_bone": "rocket_pod_6"
     }
   },
+  "cab_radio": {
+    "parent_bone": "cab",
+    "panel_bone": "radio_panel",
+    "center_u": [-7.2, 30.8, -47.1],
+    "half_extents_u": [3.4, 1.9, 1.1],
+    "facing_dir": [0.0, 0.12, 1.0],
+    "style": "usa_tactical_green"
+  },
   "tracks_left": null,
   "tracks_right": null,
   "wheeled": {

@@ -106,6 +106,14 @@
       "pod_bone": "rocket_pack_40"
     }
   },
+  "cab_radio": {
+    "parent_bone": "cab",
+    "panel_bone": "radio_panel",
+    "center_u": [0.0, 30.5, -25.0],
+    "half_extents_u": [3.5, 1.8, 1.1],
+    "facing_dir": [0.0, 0.12, 1.0],
+    "style": "ru_analog_amber"
+  },
   "tracks_left": null,
   "tracks_right": null,
   "wheeled": {

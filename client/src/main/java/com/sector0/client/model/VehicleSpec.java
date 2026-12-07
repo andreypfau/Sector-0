@@ -24,6 +24,7 @@ public record VehicleSpec(
 	WheeledChassisDef wheeled,
 	DeploySpec deploy,
 	IndirectFireSpec indirectFire,
+	CabRadioDef cabRadio,
 	List<ArmorPlateDef> armorPlates,
 	List<ModuleDef> modules,
 	List<SeatDef> seats,
@@ -205,6 +206,14 @@ public record VehicleSpec(
 
 		public static ReticleStyle parse(String raw) {
 			return parseEnum(ReticleStyle.class, raw);
+		}
+	}
+
+	public enum CabRadioStyle {
+		RU_ANALOG_AMBER, USA_TACTICAL_GREEN;
+
+		public static CabRadioStyle parse(String raw) {
+			return parseEnum(CabRadioStyle.class, raw);
 		}
 	}
 
@@ -390,6 +399,60 @@ public record VehicleSpec(
 	}
 
 	public record CabExclusionZoneDef(float yawHalfDeg, float minPitchDeg) {
+	}
+
+	public record CabRadioDef(
+		String parentBone,
+		String panelBone,
+		float[] centerU,
+		float[] halfExtentsU,
+		float[] facingDir,
+		CabRadioStyle style
+	) {
+		public CabRadioDef {
+			parentBone = Objects.requireNonNull(parentBone, "parentBone");
+			panelBone = Objects.requireNonNull(panelBone, "panelBone");
+			if (parentBone.isBlank()) {
+				throw new IllegalArgumentException("parentBone must not be blank");
+			}
+			if (panelBone.isBlank()) {
+				throw new IllegalArgumentException("panelBone must not be blank");
+			}
+			centerU = copyVec(centerU, 3, "centerU");
+			halfExtentsU = copyVec(halfExtentsU, 3, "halfExtentsU");
+			facingDir = copyVec(facingDir, 3, "facingDir");
+			for (int i = 0; i < 3; i++) {
+				if (!Float.isFinite(centerU[i])) {
+					throw new IllegalArgumentException("non-finite float in centerU");
+				}
+				if (!Float.isFinite(halfExtentsU[i]) || halfExtentsU[i] <= 0.0f) {
+					throw new IllegalArgumentException("halfExtentsU must be finite and > 0");
+				}
+				if (!Float.isFinite(facingDir[i])) {
+					throw new IllegalArgumentException("non-finite float in facingDir");
+				}
+			}
+			float dirLenSq = facingDir[0] * facingDir[0] + facingDir[1] * facingDir[1] + facingDir[2] * facingDir[2];
+			if (dirLenSq <= 1e-8f) {
+				throw new IllegalArgumentException("facingDir must be non-zero");
+			}
+			style = Objects.requireNonNull(style, "style");
+		}
+
+		@Override
+		public float[] centerU() {
+			return centerU.clone();
+		}
+
+		@Override
+		public float[] halfExtentsU() {
+			return halfExtentsU.clone();
+		}
+
+		@Override
+		public float[] facingDir() {
+			return facingDir.clone();
+		}
 	}
 
 	public record BackblastDef(

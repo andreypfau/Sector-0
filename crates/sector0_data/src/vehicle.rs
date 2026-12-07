@@ -303,6 +303,26 @@ pub struct PodReloadDef {
     pub pod_bone: Option<String>,
 }
 
+/// Visual dial/backlighting theme for an in-cab interception radio panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CabRadioStyle {
+    #[default]
+    RuAnalogAmber,
+    UsaTacticalGreen,
+}
+
+/// In-cab dashboard radio panel bounds, bone attachment, and visual theme.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CabRadioDef {
+    pub parent_bone: String,
+    pub panel_bone: String,
+    pub center_u: [f32; 3],
+    pub half_extents_u: [f32; 3],
+    pub facing_dir: [f32; 3],
+    pub style: CabRadioStyle,
+}
+
 /// Artillery/MLRS indirect-fire capabilities, dispersion, safety zones, and resupply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndirectFireSpec {
@@ -469,6 +489,8 @@ pub struct VehicleSpec {
     pub deploy: Option<DeploySpec>,
     #[serde(default)]
     pub indirect_fire: Option<IndirectFireSpec>,
+    #[serde(default)]
+    pub cab_radio: Option<CabRadioDef>,
     #[serde(default)]
     pub tracks_left: Option<TrackSideDef>,
     #[serde(default)]
