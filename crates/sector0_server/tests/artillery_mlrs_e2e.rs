@@ -77,12 +77,14 @@ use mcrs_minecraft_resource::{ResourceKeyBuf, ResourceLocation, rl};
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
 
+use sector0_ballistics::{CANONICAL_DT_S, ProjectileState, step_guided_projectile};
 use sector0_protocol::messages::{
-    ClientMessage, CrewVoiceKind, DeployToggleMsg, EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED,
-    EXT_FLAG_DEPLOYING, EXT_FLAG_MRSI_ACTIVE, EXT_FLAG_POD_RELOADING, EXT_FLAG_SALVO_ACTIVE,
-    IndirectAimRequestMsg, IndirectFireOrderMsg, LrfPingMsg, ManualQuadrantInputMsg,
-    MapTileRequestEntry, MapTilesRequestMsg, OpticMode, SeatActionKind, SeatActionMsg,
-    ServerMessage, SpotTargetRequestMsg, VehicleCueKind, VehicleInputMsg, VehicleStateMsg,
+    BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_CANNON_MUZZLE, BLAST_SOURCE_EXPLOSION, ClientMessage,
+    CrewVoiceKind, DeployToggleMsg, EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING,
+    EXT_FLAG_MRSI_ACTIVE, EXT_FLAG_POD_RELOADING, EXT_FLAG_SALVO_ACTIVE, IndirectAimRequestMsg,
+    IndirectFireOrderMsg, LrfPingMsg, ManualQuadrantInputMsg, MapTileRequestEntry,
+    MapTilesRequestMsg, OpticMode, SeatActionKind, SeatActionMsg, ServerMessage,
+    SpotTargetRequestMsg, VehicleCueKind, VehicleInputMsg, VehicleStateMsg,
 };
 use sector0_protocol::{decode_server, encode_client};
 use sector0_server::Sector0ServerPlugin;
@@ -1446,7 +1448,8 @@ fn manual_spotting_cooldown_tactical_snapshot_and_map_tile_crater_invalidation()
         "unspotted enemy Abrams must be hidden from tactical map"
     );
 
-    // 2) Manual SpotTargetRequest (0x0A) miss triggers 5 s cooldown & rejects spam.
+    // 2) Manual SpotTargetRequest (0x0A) miss uses tiny 0.4 s anti-spam guard (NOT 5 s!),
+    //    while a confirmed hit arms the full 5.0 s cooldown!
     // Position sightline in open flat terrain clear of the West dirt ramp and NPCs toward target Abrams.
     let eye = [-8.0_f64, ground_y + 2.0, -32.0];
     server.send_sector0(
@@ -1467,12 +1470,12 @@ fn manual_spotting_cooldown_tactical_snapshot_and_map_tile_crater_invalidation()
         .expect("SpotFeedback on miss");
     assert!(!miss_fb.hit);
     assert!(
-        miss_fb.cooldown_s >= 4.9,
-        "miss must arm 5 s cooldown, got {}",
+        miss_fb.cooldown_s >= 0.35 && miss_fb.cooldown_s <= 0.45,
+        "miss must arm only ~0.4 s anti-spam guard (not 5 s), got {}",
         miss_fb.cooldown_s
     );
 
-    // Immediate retry aimed straight at target Abrams must be rejected by active cooldown!
+    // Immediate retry within 0.4 s guard must be rejected briefly.
     let target_center = glam::DVec3::from_array(TARGET_ABRAMS_SPAWN) + glam::DVec3::Y * 1.2;
     let to_target = (target_center - glam::DVec3::from_array(eye))
         .normalize()
@@ -1492,12 +1495,12 @@ fn manual_spotting_cooldown_tactical_snapshot_and_map_tile_crater_invalidation()
             ServerMessage::SpotFeedback(f) => Some(*f),
             _ => None,
         })
-        .expect("SpotFeedback on spam");
-    assert!(!spam_fb.hit, "cooldown must reject spam spot attempt");
-    assert!(spam_fb.cooldown_s > 4.0);
+        .expect("SpotFeedback on short miss-guard spam");
+    assert!(!spam_fb.hit, "0.4 s guard must reject immediate retry");
+    assert!(spam_fb.cooldown_s > 0.0 && spam_fb.cooldown_s < 0.45);
 
-    // 3) Wait out 5 s cooldown -> spot enemy target Abrams -> appears live in TacticalMapSnapshot!
-    server.ticks_all(104); // 5.2 s
+    // 3) Wait just 0.5 s (10 ticks) -> miss guard clears -> spot enemy target Abrams -> arms full 5.0 s cooldown!
+    server.ticks_all(10);
     server.send_sector0(
         operator,
         &ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
@@ -1515,7 +1518,32 @@ fn manual_spotting_cooldown_tactical_snapshot_and_map_tile_crater_invalidation()
         })
         .expect("SpotFeedback on hit");
     assert!(hit_fb.hit, "clear LOS spot on enemy Abrams must succeed");
+    assert!(
+        hit_fb.cooldown_s >= 4.9,
+        "confirmed spot hit must arm full 5.0 s cooldown, got {}",
+        hit_fb.cooldown_s
+    );
     assert_eq!(hit_fb.target_id, Some(target_abrams_id));
+
+    // Retry immediately after a confirmed hit must be locked out by the full 5.0 s cooldown.
+    server.send_sector0(
+        operator,
+        &ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
+            eye_pos: eye,
+            look_dir: to_target.to_array(),
+            flags: 0,
+        }),
+    );
+    let post_hit_msgs = decode_sector0_packets(&server.ticks_all(2));
+    let post_hit_fb = post_hit_msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::SpotFeedback(f) => Some(*f),
+            _ => None,
+        })
+        .expect("SpotFeedback during post-hit cooldown");
+    assert!(!post_hit_fb.hit);
+    assert!(post_hit_fb.cooldown_s > 4.0);
 
     let spotted_snap = hit_msgs
         .iter()
@@ -1906,5 +1934,580 @@ fn tactical_snapshot_broadcast_isolates_friendly_and_enemy_sessions() {
     assert!(
         !enemy_snap.blips.iter().any(|b| b.id == player_abrams_id),
         "enemy session must not see unspotted TEAM_FRIENDLY Abrams"
+    );
+}
+
+fn replay_spawned_projectile_to_y(
+    spawn: &sector0_protocol::messages::ProjectileSpawnMsg,
+    target_y: f64,
+) -> Option<glam::DVec3> {
+    let mut state = ProjectileState::new(
+        glam::DVec3::from_array(spawn.origin),
+        glam::DVec3::new(
+            f64::from(spawn.velocity[0]),
+            f64::from(spawn.velocity[1]),
+            f64::from(spawn.velocity[2]),
+        ),
+        spawn.drag_coeff,
+    );
+    for _ in 0..1400 {
+        let (prev, cur) = step_guided_projectile(&mut state, CANONICAL_DT_S, None);
+        if state.vel.y <= 0.0 && prev.y >= target_y && cur.y <= target_y && prev.y > cur.y {
+            let alpha = ((prev.y - target_y) / (prev.y - cur.y)).clamp(0.0, 1.0);
+            return Some(prev.lerp(cur, alpha));
+        }
+    }
+    None
+}
+
+#[test]
+fn artillery_lrf_drag_aware_solver_hits_400_800_1100m_on_c2_and_c3() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    // Spawn an enemy target vehicle we can relocate to 400 m, 800 m, and 1100 m for true LrfPing hits!
+    let (target_id, _) =
+        server.spawn_via_command(operator, "s0 target m1a2_sepv3_abrams", "m1a2_sepv3_abrams");
+
+    for spec_id in ["pzh_2000", "msta_s_2s19m2"] {
+        let (spg_id, _) =
+            server.spawn_via_command(operator, &format!("s0 spawn {spec_id}"), spec_id);
+        // Open firing lane at x = 30 (inside loaded flat chunks cx = -2..=2, clear of structures & Abrams).
+        let spg_origin = glam::DVec3::new(30.0, ground_y, 20.0);
+        server.vehicle_mut(spg_id, |v| {
+            v.chassis.pos = spg_origin;
+            v.chassis.yaw_rad = 0.0;
+            v.chassis.vel = glam::DVec3::ZERO;
+        });
+        server.ticks_all(3);
+        server.enter_vehicle(operator, spg_id);
+
+        for range_m in [400.0_f64, 800.0_f64, 1100.0_f64] {
+            let target_pos = glam::DVec3::new(30.0, ground_y, spg_origin.z - range_m);
+            let target_aim = [
+                target_pos.x as f32,
+                (ground_y + 1.5) as f32,
+                target_pos.z as f32,
+            ];
+
+            for initial_charge in [1_u8, 2_u8] {
+                server.vehicle_mut(spg_id, |v| {
+                    v.chassis.pos = spg_origin;
+                    v.chassis.yaw_rad = 0.0;
+                    v.chassis.pitch_rad = 0.0;
+                    v.chassis.roll_rad = 0.0;
+                    v.chassis.vel = glam::DVec3::ZERO;
+                    v.chassis.angular_vel = glam::Vec3::ZERO;
+                    v.active_charge_index = initial_charge;
+                    v.lrf_zero_m = None;
+                    v.lrf_distance_m = None;
+                    v.weapon_cooldowns_s.fill(0.0);
+                    v.turret.yaw_rad = 0.0;
+                    v.turret.pitch_rad = 0.0;
+                });
+                server.ticks_all(2);
+
+                // Place target fresh right before LRF ping (400..1100 m is beyond loaded flat chunks).
+                server.vehicle_mut(target_id, |v| {
+                    v.chassis.pos = target_pos;
+                    v.chassis.yaw_rad = 0.0;
+                    v.chassis.vel = glam::DVec3::ZERO;
+                });
+
+                // Press V (`LrfPing`) directly onto the target at `range_m`.
+                server.send_sector0(
+                    operator,
+                    &ClientMessage::LrfPing(LrfPingMsg {
+                        vehicle_id: spg_id,
+                        aim_world: target_aim,
+                    }),
+                );
+                // Slew turret with LRF active until aligned (max ~4 s for 30 deg @ 8 deg/s).
+                server.send_sector0(
+                    operator,
+                    &drive_input(spg_id, 0.0, 0.0, true, target_aim, false),
+                );
+                server.ticks_all(110);
+                let lrf_measured = server.vehicle_clone(spg_id).lrf_zero_m;
+                assert!(
+                    lrf_measured.is_some_and(|d| (f64::from(d) - range_m).abs() < 15.0),
+                    "{spec_id} LRF at {range_m} m C{} measured unexpected range {lrf_measured:?}",
+                    initial_charge + 1
+                );
+
+                // Fire primary shell and capture ProjectileSpawn + cannon muzzle BlastWaveEvent!
+                server.send_sector0(
+                    operator,
+                    &drive_input(spg_id, 0.0, 0.0, true, target_aim, true),
+                );
+                let fire_msgs = decode_sector0_packets(&server.ticks_all(2));
+                server.send_sector0(
+                    operator,
+                    &drive_input(spg_id, 0.0, 0.0, true, target_aim, false),
+                );
+
+                let spawn = fire_msgs
+                    .iter()
+                    .find_map(|m| match m {
+                        ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == spg_id => {
+                            Some(p.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{spec_id} failed to fire at {range_m} m on C{}",
+                            initial_charge + 1
+                        )
+                    });
+                assert!(
+                    fire_msgs.iter().any(|m| matches!(
+                        m,
+                        ServerMessage::BlastWaveEvent(b)
+                            if b.source_kind == BLAST_SOURCE_CANNON_MUZZLE
+                                && (b.directivity - 0.65).abs() < 1e-4
+                                && (b.max_radius_m - 95.0).abs() < 1e-4
+                                && b.tnt_eq_kg > 0.1
+                    )),
+                    "{spec_id} cannon shot must broadcast BLAST_SOURCE_CANNON_MUZZLE BlastWaveEvent"
+                );
+
+                // If C2 couldn't reach 1100 m, LRF auto-selected C3 (index 2); at 400/800 m C2 stays C2.
+                let v_after = server.vehicle_clone(spg_id);
+                if initial_charge == 1 && range_m <= 800.0 {
+                    assert_eq!(
+                        v_after.active_charge_index, 1,
+                        "{spec_id} at {range_m} m should keep C2"
+                    );
+                } else if initial_charge == 1 && range_m >= 1100.0 {
+                    assert_eq!(
+                        v_after.active_charge_index, 2,
+                        "{spec_id} at {range_m} m on C2 must auto-step to C3"
+                    );
+                }
+
+                let impact =
+                    replay_spawned_projectile_to_y(&spawn, ground_y + 1.5).unwrap_or_else(|| {
+                        panic!(
+                            "{spec_id} shot at {range_m} m C{} failed to cross target plane",
+                            initial_charge + 1
+                        )
+                    });
+                let err_m = (impact.x - target_pos.x).hypot(impact.z - target_pos.z);
+                assert!(
+                    err_m <= 15.0,
+                    "{spec_id} LRF at {range_m} m (init C{}, active C{}) landed {err_m:.2} m off target (impact={impact:?}, target={target_pos:?})",
+                    initial_charge + 1,
+                    v_after.active_charge_index + 1
+                );
+            }
+        }
+        server.exit_vehicle(operator, spg_id);
+    }
+}
+
+#[test]
+fn mlrs_tube_mask_per_tube_backblast_finite_ammo_timed_replenish_and_himars_reject_reply() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    // 1) Initial rocket_tube_mask on Grad (40 bits), HIMARS (6 bits), and Abrams (0).
+    let (grad_id, _) = server.spawn_via_command(operator, "s0 spawn bm21_grad", "bm21_grad");
+    let (himars_id, _) = server.spawn_via_command(operator, "s0 spawn m142_himars", "m142_himars");
+    let player_abrams_id = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .expect("player Abrams");
+
+    let init_msgs = decode_sector0_packets(&server.ticks_all(2));
+    let grad_init = latest_state(&init_msgs, grad_id).expect("grad init state");
+    let himars_init = latest_state(&init_msgs, himars_id).expect("himars init state");
+    let abrams_init = latest_state(&init_msgs, player_abrams_id).expect("abrams init state");
+    assert_eq!(grad_init.rocket_tube_mask, (1_u64 << 40) - 1);
+    assert_eq!(himars_init.rocket_tube_mask, 0x3F);
+    assert_eq!(abrams_init.rocket_tube_mask, 0);
+
+    // 2) Undeployed HIMARS spotting at 300+ m with widened 3 deg cone (zero deploy/cab gates!).
+    let (enemy_id, _) =
+        server.spawn_via_command(operator, "s0 target m1a2_sepv3_abrams", "m1a2_sepv3_abrams");
+    server.vehicle_mut(enemy_id, |v| {
+        v.chassis.pos = glam::DVec3::new(10.0, ground_y, -300.0);
+        v.chassis.vel = glam::DVec3::ZERO;
+    });
+    server.vehicle_mut(himars_id, |v| {
+        v.chassis.pos = glam::DVec3::new(-24.0, ground_y, 24.0); // > 12 m from supply pad [14, -60, 8]
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::new(0.0, 0.0, -4.0); // moving & undeployed!
+    });
+    server.enter_vehicle(operator, himars_id);
+    let eye = [-24.0, ground_y + 2.5, 24.0];
+    let exact_dir =
+        (glam::DVec3::new(10.0, ground_y + 1.2, -300.0) - glam::DVec3::from_array(eye)).normalize();
+    // Offset look direction by ~2.2 deg (inside 3.0 deg cone, outside old 1.5 deg cone!).
+    let rot_2_2 = glam::Quat::from_rotation_y(2.2_f32.to_radians());
+    let offset_dir = (rot_2_2 * exact_dir.as_vec3()).normalize();
+    server.send_sector0(
+        operator,
+        &ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
+            eye_pos: eye,
+            look_dir: offset_dir.to_array(),
+            flags: 0,
+        }),
+    );
+    let spot_msgs = decode_sector0_packets(&server.ticks_all(2));
+    assert!(
+        spot_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::SpotFeedback(fb) if fb.hit && fb.target_id == Some(enemy_id)
+        )),
+        "moving undeployed HIMARS must spot enemy 300+ m away within 3.0 deg cone"
+    );
+
+    // 3) Undeployed HIMARS ORDER_EXECUTE on TooClose target MUST always reply with IndirectSolution(TooClose).
+    server.vehicle_mut(himars_id, |v| {
+        v.chassis.vel = glam::DVec3::ZERO;
+    });
+    server.ticks_all(2);
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: himars_id,
+            mode: MODE_MLRS_MULTI_TARGET,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 1,
+            zone_radius_m: 0.0,
+            target_a: [-24.0, ground_y, 23.8], // 0.2 m -> TooClose (reject_reason == 2)!
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+    );
+    server.ticks_all(2);
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+            vehicle_id: himars_id,
+            action: ORDER_EXECUTE,
+        }),
+    );
+    let reject_msgs = decode_sector0_packets(&server.ticks_all(2));
+    assert!(
+        reject_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::IndirectSolution(s)
+                if s.vehicle_id == himars_id && !s.feasible && s.reject_reason == 2
+        )),
+        "undeployed HIMARS ORDER_EXECUTE on TooClose target must reply with exact reject_reason=2 (TooClose)"
+    );
+
+    // 4) Deploy HIMARS, fire ALL 6 rockets, verify fire_order tube mask bits clear cleanly,
+    //    per-tube backblast origins differ, BlastWaveEvent(Backblast) emits, and ammo stops at 0!
+    server.send_sector0(
+        operator,
+        &ClientMessage::DeployToggle(DeployToggleMsg {
+            vehicle_id: himars_id,
+            deploy: true,
+        }),
+    );
+    server.ticks_all(70);
+
+    let safe_high_aim = [-24.0_f32, (ground_y + 220.0) as f32, -260.0];
+    server.send_sector0(
+        operator,
+        &drive_input(himars_id, 0.0, 0.0, true, safe_high_aim, false),
+    );
+    server.ticks_all(80); // elevate launcher above cab exclusion zone
+
+    let expected_order: [u32; 6] = [0, 5, 2, 3, 1, 4];
+    let mut expected_mask: u64 = 0x3F;
+    let mut backblast_origins: Vec<[f64; 3]> = Vec::new();
+
+    for &tube in &expected_order {
+        server.vehicle_mut(himars_id, |v| {
+            v.weapon_cooldowns_s.fill(0.0);
+        });
+        server.send_sector0(
+            operator,
+            &drive_input(himars_id, 0.0, 0.0, true, safe_high_aim, true),
+        );
+        let shot_msgs = decode_sector0_packets(&server.ticks_all(2));
+        server.send_sector0(
+            operator,
+            &drive_input(himars_id, 0.0, 0.0, true, safe_high_aim, false),
+        );
+        assert!(
+            shot_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == himars_id
+            )),
+            "HIMARS tube {tube} must spawn rocket"
+        );
+        let bb = shot_msgs
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::BackblastEvent(b) if b.vehicle_id == himars_id => Some(*b),
+                _ => None,
+            })
+            .expect("BackblastEvent per HIMARS rocket");
+        backblast_origins.push(bb.origin);
+        assert!(
+            shot_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::BlastWaveEvent(w)
+                    if w.source_kind == BLAST_SOURCE_BACKBLAST
+                        && (w.directivity - 0.85).abs() < 1e-4
+                        && (w.max_radius_m - 60.0).abs() < 1e-4
+            )),
+            "MLRS rocket launch must broadcast BLAST_SOURCE_BACKBLAST BlastWaveEvent"
+        );
+        expected_mask &= !(1_u64 << tube);
+        let st = latest_state(&shot_msgs, himars_id).expect("himars state after shot");
+        assert_eq!(
+            st.rocket_tube_mask, expected_mask,
+            "HIMARS tube {tube} bit must clear in fire_order"
+        );
+    }
+    assert_eq!(expected_mask, 0);
+    // Tube 0 (col 0, row 0) and tube 5 (col 2, row 1) must have distinct rear backblast origins!
+    let dist_0_5 = (glam::DVec3::from_array(backblast_origins[0])
+        - glam::DVec3::from_array(backblast_origins[1]))
+    .length();
+    assert!(
+        dist_0_5 > 0.5,
+        "per-tube backblast must originate from each fired tube rear, not static pod center (dist={dist_0_5:.3} m)"
+    );
+
+    // 7th shot attempt at 0 ammo MUST NOT fire!
+    server.vehicle_mut(himars_id, |v| {
+        v.weapon_cooldowns_s.fill(0.0);
+    });
+    server.send_sector0(
+        operator,
+        &drive_input(himars_id, 0.0, 0.0, true, safe_high_aim, true),
+    );
+    let empty_msgs = decode_sector0_packets(&server.ticks_all(4));
+    assert!(
+        !empty_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == himars_id
+        )),
+        "HIMARS must stop firing completely at 0 ammo"
+    );
+    server.send_sector0(
+        operator,
+        &drive_input(himars_id, 0.0, 0.0, true, safe_high_aim, false),
+    );
+
+    // 5) Timed automatic field replenishment on HIMARS: 5.0 s idle + 12.0 s/rocket -> tube 0 refills!
+    let mid_wait_msgs = decode_sector0_packets(&server.ticks_all(180)); // 9.0 s (< 17 s -> still 0, progress > 0)
+    let mid_st = latest_state(&mid_wait_msgs, himars_id).expect("himars mid replenish state");
+    assert_eq!(mid_st.hull_ammo_count, 0);
+    assert!(
+        mid_st.pod_reload_progress > 0.1 && mid_st.pod_reload_progress < 0.9,
+        "HUD pod_reload_progress must advance during field replenishment, got {}",
+        mid_st.pod_reload_progress
+    );
+
+    let field_refill_msgs = decode_sector0_packets(&server.ticks_all(170)); // +8.5 s -> total 17.5 s > 17.0 s
+    let refilled_st = latest_state(&field_refill_msgs, himars_id).expect("himars refilled state");
+    assert_eq!(refilled_st.hull_ammo_count, 1);
+    assert_eq!(
+        refilled_st.rocket_tube_mask, 0b000001,
+        "first replenished rocket must restore lowest empty tube in fire_order (tube 0)"
+    );
+
+    // 6) Near supply zone (<= 12 m): BM-21 Grad fast automatic replenishment @ 1.2 s/rocket!
+    server.exit_vehicle(operator, himars_id);
+    server.vehicle_mut(grad_id, |v| {
+        v.chassis.pos = glam::DVec3::new(SUPPLY_PAD_POS[0], ground_y, SUPPLY_PAD_POS[2] + 4.0);
+        v.chassis.vel = glam::DVec3::ZERO;
+        v.damage.consume_main_ammo();
+        v.damage.consume_main_ammo();
+        if let Some(s0) = v.per_slot_ammo.first_mut() {
+            *s0 = 38;
+        }
+        v.rocket_tube_mask &= !0b11;
+        v.last_fire_s = (v.tick_counter as f32) * 0.05;
+        v.passive_reload_accum_s = 0.0;
+    });
+    // Wait 5.0 s idle + 2.5 s (>= 2 * 1.2 s) -> both empty tubes refill automatically!
+    let grad_replenish_msgs = decode_sector0_packets(&server.ticks_all(154));
+    let grad_full = latest_state(&grad_replenish_msgs, grad_id).expect("grad replenished state");
+    assert_eq!(grad_full.hull_ammo_count, 40);
+    assert_eq!(grad_full.rocket_tube_mask, (1_u64 << 40) - 1);
+}
+
+#[test]
+fn pit_fall_ramming_preserves_vertical_velocity_and_ignores_pit_rim_blocks() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    let (tank_id, _) =
+        server.spawn_via_command(operator, "s0 spawn m1a2_sepv3_abrams", "m1a2_sepv3_abrams");
+
+    // Build a stone-walled pit in open ground around (30.5, -56, -24) with air floor inside and solid rim walls.
+    {
+        let world = server.dim_world();
+        let blocks = world.resource::<Blocks>().clone();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        let mut reqs = Vec::new();
+        for y in (GROUND_SURFACE_Y + 1)..=(GROUND_SURFACE_Y + 5) {
+            for z in -29..=-19 {
+                reqs.push(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(27, y, z),
+                    new_state: stone,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+                reqs.push(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(33, y, z),
+                    new_state: stone,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+            for x in 27..=33 {
+                // Rear pit rim at z = -19 and front pit wall at z = -29.
+                reqs.push(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(x, y, -19),
+                    new_state: stone,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+                reqs.push(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(x, y, -29),
+                    new_state: stone,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+        }
+        world
+            .resource_mut::<Messages<mcrs_minecraft_engine_world::block_update::BlockSetRequest>>()
+            .write_batch(reqs);
+    }
+    server.ticks_all(2);
+
+    // 1) Pure vertical drop inside the stone-walled pit: ramming MUST NOT fire or zero vel.y!
+    server.vehicle_mut(tank_id, |v| {
+        v.chassis.pos = glam::DVec3::new(30.5, ground_y + 4.5, -24.0);
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::new(0.0, -5.0, 0.0);
+    });
+    server.ticks_all(12);
+    let after_drop = server.vehicle_clone(tank_id);
+    assert!(
+        after_drop.chassis.pos.y < ground_y + 1.0,
+        "tank falling vertically into pit must reach pit floor, y={}",
+        after_drop.chassis.pos.y
+    );
+
+    // 2) Falling while grazing forward into the front stone wall (vel = (0, -4, -1.5)):
+    //    horizontal braking from ramming MUST NEVER zero vel.y and MUST ignore rear rim wall!
+    server.vehicle_mut(tank_id, |v| {
+        v.chassis.pos = glam::DVec3::new(30.5, ground_y + 4.0, -25.0);
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::new(0.0, -4.0, -1.5);
+    });
+    server.ticks_all(2);
+    let mid_diag = server.vehicle_clone(tank_id);
+    assert!(
+        mid_diag.chassis.vel.y < -3.0,
+        "ramming keep factor must preserve vertical fall velocity vel.y, got {}",
+        mid_diag.chassis.vel.y
+    );
+    assert_ne!(
+        server.block_at(30, GROUND_SURFACE_Y + 4, -19),
+        BlockStateId::AIR,
+        "rear pit rim block behind movement direction must never be broken by forward ramming"
+    );
+}
+
+#[test]
+fn blast_wave_event_broadcasts_for_he_detonation_and_ammo_cookoff() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    let pzh_he = {
+        let world = server.dim_world();
+        world
+            .resource::<VehicleCatalog>()
+            .get("pzh_2000")
+            .unwrap()
+            .find_shell("l15a2_155_he")
+            .expect("155mm HE")
+            .clone()
+    };
+    server
+        .dim_world()
+        .write_message(PendingProjectileSpawn::from_shell(
+            999,
+            Some(operator),
+            pzh_he,
+            glam::DVec3::new(2.5, ground_y + 10.0, -15.5),
+            glam::DVec3::NEG_Y,
+            7,
+        ));
+    let exp_msgs = decode_sector0_packets(&server.ticks_all(12));
+    let blast = exp_msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::BlastWaveEvent(b) if b.source_kind == BLAST_SOURCE_EXPLOSION => Some(*b),
+            _ => None,
+        })
+        .expect("155mm HE detonation must broadcast BLAST_SOURCE_EXPLOSION BlastWaveEvent");
+    assert!((blast.tnt_eq_kg - 11.3).abs() < 1e-3);
+    assert_eq!(blast.directivity, 0.0);
+    let expected_r = (11.3_f32.cbrt() * 55.0).clamp(35.0, 260.0);
+    assert!((blast.max_radius_m - expected_r).abs() < 1e-2);
+
+    // Catastrophic ammo rack cookoff via `/s0 hit hull_ammo 500` also broadcasts BlastWaveEvent(Explosion).
+    server.send_command(operator, "s0 hit hull_ammo 500");
+    let cookoff_msgs = decode_sector0_packets(&server.ticks_all(2));
+    assert!(
+        cookoff_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::BlastWaveEvent(b)
+                if b.source_kind == BLAST_SOURCE_EXPLOSION && b.tnt_eq_kg >= 10.0
+        )),
+        "ammo cookoff turret toss must broadcast BLAST_SOURCE_EXPLOSION BlastWaveEvent"
     );
 }

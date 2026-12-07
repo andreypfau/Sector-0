@@ -13,11 +13,11 @@ import java.util.Optional;
 
 /**
  * Client-side mirror of a spawned Sector-0 vehicle holding a monotonic {@code nanoTime()}
- * snapshot jitter buffer (70 ms behind live arrival), barrel recoil envelopes, and detached turret state.
+ * snapshot jitter buffer (85 ms behind live arrival), barrel recoil envelopes, and detached turret state.
  */
 public final class VehicleClientEntity {
 	public static final long SERVER_TICK_NS = 50_000_000L;
-	public static final long JITTER_BUFFER_NS = 70_000_000L;
+	public static final long JITTER_BUFFER_NS = 85_000_000L;
 
 	private static final long CLOCK_RESET_THRESHOLD_NS = 250_000_000L;
 	private static final long MIN_SNAPSHOT_STEP_NS = 1_000_000L;

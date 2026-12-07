@@ -28,6 +28,7 @@ import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ArmorMaterial;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.model.VehicleSpec.RocketPodGridDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.model.VehicleSpec.ShellDef;
 import com.sector0.client.model.VehicleSpec.ShellKind;
@@ -54,6 +55,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
@@ -101,6 +103,27 @@ public final class Sector0WorldRenderer {
 	private static final float STEERING_LEFT_GRIP_Z_OFFSET_U = 0.55f;
 	private static final float STEERING_RIGHT_GRIP_Z_OFFSET_U = 0.25f;
 	private static final float SKIN_ATLAS_SIZE = 64.0f;
+	private static final float ROCKET_PLUME_RAMP_S = 0.10f;
+	private static final double ROCKET_PLUME_RAMP_DIST_M = 2.2;
+	private static final int TUBE_OCT_SIDES = 8;
+	private static final float[] TUBE_OCT_COS = new float[TUBE_OCT_SIDES];
+	private static final float[] TUBE_OCT_SIN = new float[TUBE_OCT_SIDES];
+	private static final float[] TUBE_OCT_MID_COS = new float[TUBE_OCT_SIDES];
+	private static final float[] TUBE_OCT_MID_SIN = new float[TUBE_OCT_SIDES];
+	static {
+		for (int i = 0; i < TUBE_OCT_SIDES; i++) {
+			double a = (Math.PI * 2.0 * i) / TUBE_OCT_SIDES;
+			double mid = (Math.PI * 2.0 * (i + 0.5)) / TUBE_OCT_SIDES;
+			TUBE_OCT_COS[i] = (float) Math.cos(a);
+			TUBE_OCT_SIN[i] = (float) Math.sin(a);
+			TUBE_OCT_MID_COS[i] = (float) Math.cos(mid);
+			TUBE_OCT_MID_SIN[i] = (float) Math.sin(mid);
+		}
+	}
+	private static final ConcurrentHashMap<String, List<RocketTubeSlot>> ROCKET_TUBE_LAYOUT_CACHE = new ConcurrentHashMap<>();
+
+	public record RocketTubeSlot(int tubeIndex, float cx, float cy, float frontZ, float rearZ, float radiusU) {
+	}
 
 	private static final EnumMap<OitStage, RenderPipeline> ADDITIVE_OIT_PIPELINES = new EnumMap<>(OitStage.class);
 	private static volatile RenderPipeline additiveClassicPipeline;
@@ -259,7 +282,10 @@ public final class Sector0WorldRenderer {
 		float rightTrackDist = InterpolationMath.lerp(prev.rightTrackDistance(), curr.rightTrackDistance(), alpha);
 		float deployProgress = InterpolationMath.lerp(prev.deployProgress(), curr.deployProgress(), alpha);
 		float steerAngleRad = InterpolationMath.lerp(prev.steerAngleRad(), curr.steerAngleRad(), alpha);
-		float podReloadProgress = InterpolationMath.lerp(prev.podReloadProgress(), curr.podReloadProgress(), alpha);
+		// Only animate HIMARS pod-swap crane/lift during active pod-swap reload, not passive trickle reload.
+		float prevPodAnim = (prev.extFlags() & Sector0Flags.EXT_FLAG_POD_RELOADING) != 0 ? prev.podReloadProgress() : 0.0f;
+		float currPodAnim = (curr.extFlags() & Sector0Flags.EXT_FLAG_POD_RELOADING) != 0 ? curr.podReloadProgress() : 0.0f;
+		float podReloadProgress = InterpolationMath.lerp(prevPodAnim, currPodAnim, alpha);
 		float barrelRecoilU = entity.barrelRecoilOffsetU(frameTimeNs);
 		float rcwsRecoilU = entity.rcwsRecoilOffsetU(frameTimeNs);
 
@@ -426,6 +452,11 @@ public final class Sector0WorldRenderer {
 			submitSeatedCabDriver(
 				poseStack, collector, worldState, entity, va, interp, hullBones,
 				vehicleLight, flirActive, cullRole, partialTick, level
+			);
+
+			submitRocketPodTubes(
+				poseStack, collector, entity, va, curr, hullBones, unitsPerMeter,
+				vehicleLight, flirActive, cullRole
 			);
 
 			if (rupturedBone != null) {
@@ -898,6 +929,453 @@ public final class Sector0WorldRenderer {
 		vc.addVertex(pos.x, pos.y, pos.z, tintArgb, u1, v0, OverlayTexture.NO_OVERLAY, packedLight, norm.x, norm.y, norm.z);
 	}
 
+	/**
+	 * Resolves live MLRS loaded-tube bitmask, falling back to synthesizing remaining loaded tubes in
+	 * {@code fire_order} when a legacy snapshot sends {@code rocketTubeMask == 0L} while {@code primaryAmmo > 0}.
+	 */
+	public static long resolveEffectiveRocketTubeMask(
+		RocketPodGridDef grid,
+		long liveMask,
+		int[] perSlotAmmo,
+		int bustleAmmo,
+		int hullAmmo
+	) {
+		if (grid == null) {
+			return 0L;
+		}
+		int totalTubes = Math.min(Math.max(grid.rows(), 0) * Math.max(grid.cols(), 0), 64);
+		if (totalTubes <= 0) {
+			return 0L;
+		}
+		long validMask = totalTubes == 64 ? -1L : ((1L << totalTubes) - 1L);
+		long maskedLive = liveMask & validMask;
+		if (maskedLive != 0L) {
+			return maskedLive;
+		}
+		int primaryAmmo = 0;
+		if (perSlotAmmo != null && perSlotAmmo.length > 0) {
+			for (int c : perSlotAmmo) {
+				if (c > 0) {
+					primaryAmmo += c;
+				}
+			}
+		} else {
+			primaryAmmo = Math.max(0, bustleAmmo) + Math.max(0, hullAmmo);
+		}
+		if (primaryAmmo <= 0) {
+			return 0L;
+		}
+		int remaining = Math.min(primaryAmmo, totalTubes);
+		int[] order = new int[totalTubes];
+		boolean[] seen = new boolean[totalTubes];
+		int write = 0;
+		for (int idx : grid.fireOrder()) {
+			if (idx >= 0 && idx < totalTubes && !seen[idx]) {
+				seen[idx] = true;
+				order[write++] = idx;
+			}
+		}
+		for (int idx = 0; idx < totalTubes && write < totalTubes; idx++) {
+			if (!seen[idx]) {
+				order[write++] = idx;
+			}
+		}
+		long synthesized = 0L;
+		int firstLoadedPos = totalTubes - remaining;
+		for (int pos = firstLoadedPos; pos < totalTubes; pos++) {
+			synthesized |= (1L << order[pos]);
+		}
+		return synthesized;
+	}
+
+	private record AxialPodQuad(float minX, float maxX, float minY, float maxY, float z, float cx, float cy, float w, float h) {
+		boolean covers(float x, float y) {
+			return x >= minX - 0.1f && x <= maxX + 0.1f && y >= minY - 0.1f && y <= maxY + 0.1f;
+		}
+	}
+
+	/**
+	 * Computes data-driven front/rear tube centers and radii in {@code parentBone} geo space.
+	 * Automatically snaps to dedicated per-tube bore quads when modeled (e.g. HIMARS 6-cell collars)
+	 * and falls back cleanly to exact {@code rocket_pod_grid} spacing on faceplate pods (e.g. BM-21 Grad).
+	 */
+	public static List<RocketTubeSlot> computeRocketTubeSlots(GeoBone parentBone, RocketPodGridDef grid) {
+		if (parentBone == null || grid == null) {
+			return List.of();
+		}
+		int rows = grid.rows();
+		int cols = grid.cols();
+		int totalTubes = Math.min(Math.max(rows, 0) * Math.max(cols, 0), 64);
+		if (totalTubes <= 0) {
+			return List.of();
+		}
+		float[] origin = grid.originU();
+		float[] colStep = grid.colStepU();
+		float[] rowStep = grid.rowStepU();
+		float colPitch = Math.max(0.5f, (float) Math.hypot(colStep[0], colStep[1]));
+		float rowPitch = Math.max(0.5f, (float) Math.hypot(rowStep[0], rowStep[1]));
+		float minPitch = Math.min(colPitch, rowPitch);
+		float maxPitch = Math.max(colPitch, rowPitch);
+
+		List<AxialPodQuad> frontQuads = new ArrayList<>();
+		List<AxialPodQuad> rearQuads = new ArrayList<>();
+		List<AxialPodQuad> frontBores = new ArrayList<>();
+		List<AxialPodQuad> rearBores = new ArrayList<>();
+		for (BakedQuad q : parentBone.quads()) {
+			if (Math.abs(q.nz()) < 0.5f) {
+				continue;
+			}
+			float minX = Math.min(Math.min(q.v0().x(), q.v1().x()), Math.min(q.v2().x(), q.v3().x()));
+			float maxX = Math.max(Math.max(q.v0().x(), q.v1().x()), Math.max(q.v2().x(), q.v3().x()));
+			float minY = Math.min(Math.min(q.v0().y(), q.v1().y()), Math.min(q.v2().y(), q.v3().y()));
+			float maxY = Math.max(Math.max(q.v0().y(), q.v1().y()), Math.max(q.v2().y(), q.v3().y()));
+			float z = 0.25f * (q.v0().z() + q.v1().z() + q.v2().z() + q.v3().z());
+			float w = maxX - minX;
+			float h = maxY - minY;
+			AxialPodQuad aq = new AxialPodQuad(minX, maxX, minY, maxY, z, 0.5f * (minX + maxX), 0.5f * (minY + maxY), w, h);
+			boolean isSmallBore = w < colPitch * 0.90f && h < rowPitch * 0.90f
+				&& Math.min(w, h) >= 1.2f && (Math.min(w, h) / Math.max(w, h)) >= 0.70f;
+			if (q.nz() < -0.5f) {
+				frontQuads.add(aq);
+				if (isSmallBore) {
+					frontBores.add(aq);
+				}
+			} else {
+				rearQuads.add(aq);
+				if (isSmallBore) {
+					rearBores.add(aq);
+				}
+			}
+		}
+
+		// Try all-or-nothing snap to modeled individual bore collars (e.g. 6-cell HIMARS pod).
+		AxialPodQuad[] snappedFront = new AxialPodQuad[totalTubes];
+		boolean allSnapped = frontBores.size() >= totalTubes;
+		if (allSnapped) {
+			boolean[] used = new boolean[frontBores.size()];
+			float snapDistSqMax = (maxPitch * 0.65f) * (maxPitch * 0.65f);
+			for (int idx = 0; idx < totalTubes; idx++) {
+				int r = idx / cols;
+				int c = idx % cols;
+				float gx = origin[0] + c * colStep[0] + r * rowStep[0];
+				float gy = origin[1] + c * colStep[1] + r * rowStep[1];
+				int bestIdx = -1;
+				float bestScore = Float.POSITIVE_INFINITY;
+				for (int j = 0; j < frontBores.size(); j++) {
+					if (used[j]) {
+						continue;
+					}
+					AxialPodQuad b = frontBores.get(j);
+					float dx = b.cx() - gx;
+					float dy = b.cy() - gy;
+					float dSq = dx * dx + dy * dy;
+					if (dSq > snapDistSqMax) {
+						continue;
+					}
+					// Favor frontmost bore quad if multiple coaxial inner caps exist.
+					float score = dSq + Math.max(0.0f, b.z()) * 0.02f;
+					if (score < bestScore) {
+						bestScore = score;
+						bestIdx = j;
+					}
+				}
+				if (bestIdx < 0) {
+					allSnapped = false;
+					break;
+				}
+				used[bestIdx] = true;
+				snappedFront[idx] = frontBores.get(bestIdx);
+			}
+		}
+
+		List<RocketTubeSlot> slots = new ArrayList<>(totalTubes);
+		for (int idx = 0; idx < totalTubes; idx++) {
+			int r = idx / cols;
+			int c = idx % cols;
+			float gx = origin[0] + c * colStep[0] + r * rowStep[0];
+			float gy = origin[1] + c * colStep[1] + r * rowStep[1];
+			float gz = origin[2] + c * colStep[2] + r * rowStep[2];
+			if (allSnapped) {
+				AxialPodQuad fb = snappedFront[idx];
+				float cx = fb.cx();
+				float cy = fb.cy();
+				float frontZ = fb.z();
+				float rearZ = Float.NEGATIVE_INFINITY;
+				float rearMatchDistSq = (minPitch * 0.35f) * (minPitch * 0.35f);
+				for (AxialPodQuad rb : rearBores) {
+					float dx = rb.cx() - cx;
+					float dy = rb.cy() - cy;
+					if (dx * dx + dy * dy <= rearMatchDistSq && rb.z() > rearZ) {
+						rearZ = rb.z();
+					}
+				}
+				if (!Float.isFinite(rearZ)) {
+					rearZ = findOutermostRearZ(rearQuads, cx, cy, frontZ + 44.0f);
+				}
+				float radiusU = Math.min(fb.w(), fb.h()) * 0.44f;
+				slots.add(new RocketTubeSlot(idx, cx, cy, frontZ, rearZ, radiusU));
+			} else {
+				float frontZ = findOutermostFrontZ(frontQuads, gx, gy, gz);
+				float rearZ = findOutermostRearZ(rearQuads, gx, gy, frontZ + 44.0f);
+				float radiusU = minPitch * 0.42f;
+				slots.add(new RocketTubeSlot(idx, gx, gy, frontZ, rearZ, radiusU));
+			}
+		}
+		return List.copyOf(slots);
+	}
+
+	private static float findOutermostFrontZ(List<AxialPodQuad> frontQuads, float x, float y, float fallbackZ) {
+		float best = Float.POSITIVE_INFINITY;
+		for (AxialPodQuad q : frontQuads) {
+			if (q.covers(x, y) && q.z() < best) {
+				best = q.z();
+			}
+		}
+		return Float.isFinite(best) ? best : fallbackZ;
+	}
+
+	private static float findOutermostRearZ(List<AxialPodQuad> rearQuads, float x, float y, float fallbackZ) {
+		float best = Float.NEGATIVE_INFINITY;
+		for (AxialPodQuad q : rearQuads) {
+			if (q.covers(x, y) && q.z() > best) {
+				best = q.z();
+			}
+		}
+		return Float.isFinite(best) ? best : fallbackZ;
+	}
+
+	private static void submitRocketPodTubes(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		VehicleClientEntity entity,
+		VehicleAssets va,
+		VehicleState curr,
+		Map<String, Matrix4f> hullBones,
+		float unitsPerMeter,
+		int vehicleLight,
+		boolean flirActive,
+		FirstPersonOpticRole cullRole
+	) {
+		List<WeaponDef> weapons = va.spec().weapons();
+		boolean anyPod = false;
+		for (WeaponDef w : weapons) {
+			if (w.rocketPodGrid() != null) {
+				anyPod = true;
+				break;
+			}
+		}
+		if (!anyPod) {
+			return;
+		}
+		Sector0ClientMod.decalAtlas().ensureUploaded();
+		Identifier whiteTex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
+		boolean knockedOut = entity.isKnockedOut();
+
+		for (WeaponDef weapon : weapons) {
+			RocketPodGridDef grid = weapon.rocketPodGrid();
+			if (grid == null || shouldCullBoneForFirstPersonOptic(va.geo(), weapon.parentBone(), cullRole)) {
+				continue;
+			}
+			Matrix4f boneHullMat = hullBones.get(weapon.parentBone());
+			GeoBone parentBone = va.geo().findBone(weapon.parentBone()).orElse(null);
+			if (boneHullMat == null || parentBone == null) {
+				continue;
+			}
+			String cacheKey = va.spec().id() + ":" + weapon.id();
+			List<RocketTubeSlot> slots = ROCKET_TUBE_LAYOUT_CACHE.computeIfAbsent(
+				cacheKey, k -> computeRocketTubeSlots(parentBone, grid)
+			);
+			if (slots.isEmpty()) {
+				continue;
+			}
+			long tubeMask = resolveEffectiveRocketTubeMask(
+				grid, curr.rocketTubeMask(), curr.perSlotAmmo(), curr.bustleAmmoCount(), curr.hullAmmoCount()
+			);
+			collector.submitCustomGeometry(
+				poseStack,
+				RenderTypes.entityCutoutCull(whiteTex),
+				(pose, vc) -> emitRocketPodTubes(
+					pose, vc, boneHullMat, unitsPerMeter, slots, tubeMask, vehicleLight, flirActive, knockedOut
+				)
+			);
+		}
+	}
+
+	private static void emitRocketPodTubes(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		Matrix4f boneHullMat,
+		float unitsPerMeter,
+		List<RocketTubeSlot> slots,
+		long tubeMask,
+		int packedLight,
+		boolean flirActive,
+		boolean knockedOut
+	) {
+		Matrix4f worldMat = new Matrix4f(pose.pose()).mul(boneHullMat);
+		Matrix3f boneRot = new Matrix3f().set(boneHullMat);
+		Matrix3f normalMat = new Matrix3f(pose.normal()).mul(boneRot).scale(unitsPerMeter);
+		Vector3f pos = new Vector3f();
+		Vector3f norm = new Vector3f();
+
+		int boreBlack = flirActive ? 0xFF3C3C3C : 0xFF101215;
+		int emptyLip = flirActive ? 0xFF8C8C8C : 0xFF282C30;
+		int shadowBack = flirActive ? 0xFF6A6A6A : 0xFF15181C;
+		int oliveBody = flirActive ? 0xFFD4D4D4 : (knockedOut ? multiplyRgb(0xFF4F5A42, 0.45f) : 0xFF4F5A42);
+		int yellowBand = flirActive ? 0xFFE4E4E4 : (knockedOut ? multiplyRgb(0xFFDDB028, 0.45f) : 0xFFDDB028);
+		int ogiveCone = flirActive ? 0xFFD0D0D0 : (knockedOut ? multiplyRgb(0xFF3E4838, 0.45f) : 0xFF3E4838);
+		int copperTip = flirActive ? 0xFFE8E8E8 : (knockedOut ? multiplyRgb(0xFFC47B3A, 0.45f) : 0xFFC47B3A);
+		int nozzleBell = flirActive ? 0xFFDADADA : (knockedOut ? multiplyRgb(0xFF70767E, 0.45f) : 0xFF70767E);
+		int nozzleCap = flirActive ? 0xFFE4E4E4 : (knockedOut ? multiplyRgb(0xFF889098, 0.45f) : 0xFF889098);
+		int nozzleThroat = flirActive ? 0xFF989898 : 0xFF282B30;
+
+		for (RocketTubeSlot slot : slots) {
+			float cx = slot.cx();
+			float cy = slot.cy();
+			float fz = slot.frontZ();
+			float rz = slot.rearZ();
+			float r = slot.radiusU();
+			boolean loaded = ((tubeMask >>> slot.tubeIndex()) & 1L) != 0L;
+
+			if (loaded) {
+				// Front: dark bore backing + olive warhead body + yellow HE band + tapered ogive + copper impact fuze.
+				float z0 = fz - 0.06f;
+				float z1 = fz - r * 0.55f;
+				float z2 = fz - r * 0.82f;
+				float z3 = fz - r * 1.32f;
+				float z4 = fz - r * 1.50f;
+				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, z0, r * 0.96f, true, shadowBack, packedLight, pos, norm);
+				emitTubeOctFrustum(vc, worldMat, normalMat, cx, cy, z0, r * 0.80f, z1, r * 0.68f, true, oliveBody, packedLight, pos, norm);
+				emitTubeOctFrustum(vc, worldMat, normalMat, cx, cy, z1, r * 0.68f, z2, r * 0.54f, true, yellowBand, packedLight, pos, norm);
+				emitTubeOctFrustum(vc, worldMat, normalMat, cx, cy, z2, r * 0.54f, z3, r * 0.22f, true, ogiveCone, packedLight, pos, norm);
+				emitTubeOctFrustum(vc, worldMat, normalMat, cx, cy, z3, r * 0.22f, z4, r * 0.09f, true, copperTip, packedLight, pos, norm);
+				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, z4, r * 0.09f, true, copperTip, packedLight, pos, norm);
+
+				// Rear: metallic steel rocket nozzle bell + flat rim + recessed nozzle throat.
+				float rz0 = rz + 0.06f;
+				float rz1 = rz + r * 0.32f;
+				float rz2 = rz + r * 0.36f;
+				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, rz0, r * 0.96f, false, shadowBack, packedLight, pos, norm);
+				emitTubeOctFrustum(vc, worldMat, normalMat, cx, cy, rz0, r * 0.78f, rz1, r * 0.60f, false, nozzleBell, packedLight, pos, norm);
+				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, rz1, r * 0.60f, false, nozzleCap, packedLight, pos, norm);
+				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, rz2, r * 0.28f, false, nozzleThroat, packedLight, pos, norm);
+			} else {
+				// Empty tube: gunmetal rim + unmistakable matte-black hollow bore opening at both front & rear.
+				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, fz - 0.06f, r * 1.00f, true, emptyLip, packedLight, pos, norm);
+				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, fz - 0.12f, r * 0.84f, true, boreBlack, packedLight, pos, norm);
+				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, rz + 0.06f, r * 1.00f, false, emptyLip, packedLight, pos, norm);
+				emitTubeOctDisc(vc, worldMat, normalMat, cx, cy, rz + 0.12f, r * 0.84f, false, boreBlack, packedLight, pos, norm);
+			}
+		}
+	}
+
+	private static void emitTubeOctDisc(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		Matrix3f normalMat,
+		float cx,
+		float cy,
+		float z,
+		float r,
+		boolean faceFrontNegZ,
+		int argb,
+		int packedLight,
+		Vector3f pos,
+		Vector3f norm
+	) {
+		normalMat.transform(norm.set(0.0f, 0.0f, faceFrontNegZ ? -1.0f : 1.0f));
+		if (norm.lengthSquared() > 1e-8f) {
+			norm.normalize();
+		} else {
+			norm.set(0.0f, 1.0f, 0.0f);
+		}
+		// boneHullMat mirrors X (det < 0): increasing angle yields CCW outward normal along -Z (front).
+		for (int k = 0; k < TUBE_OCT_SIDES; k += 2) {
+			int k1 = (k + 1) & (TUBE_OCT_SIDES - 1);
+			int k2 = (k + 2) & (TUBE_OCT_SIDES - 1);
+			float x0 = cx + r * TUBE_OCT_COS[k];
+			float y0 = cy + r * TUBE_OCT_SIN[k];
+			float x1 = cx + r * TUBE_OCT_COS[k1];
+			float y1 = cy + r * TUBE_OCT_SIN[k1];
+			float x2 = cx + r * TUBE_OCT_COS[k2];
+			float y2 = cy + r * TUBE_OCT_SIN[k2];
+			if (faceFrontNegZ) {
+				emitSolidGeoVertex(vc, worldMat, cx, cy, z, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, x0, y0, z, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, x1, y1, z, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, x2, y2, z, argb, packedLight, norm, pos);
+			} else {
+				emitSolidGeoVertex(vc, worldMat, cx, cy, z, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, x2, y2, z, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, x1, y1, z, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, x0, y0, z, argb, packedLight, norm, pos);
+			}
+		}
+	}
+
+	private static void emitTubeOctFrustum(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		Matrix3f normalMat,
+		float cx,
+		float cy,
+		float zA,
+		float rA,
+		float zB,
+		float rB,
+		boolean extendsFrontNegZ,
+		int argb,
+		int packedLight,
+		Vector3f pos,
+		Vector3f norm
+	) {
+		float dz = Math.max(Math.abs(zB - zA), 1e-4f);
+		float slopeZ = ((rA - rB) / dz) * (extendsFrontNegZ ? -1.0f : 1.0f);
+		for (int i = 0; i < TUBE_OCT_SIDES; i++) {
+			int next = (i + 1) & (TUBE_OCT_SIDES - 1);
+			normalMat.transform(norm.set(TUBE_OCT_MID_COS[i], TUBE_OCT_MID_SIN[i], slopeZ));
+			if (norm.lengthSquared() > 1e-8f) {
+				norm.normalize();
+			} else {
+				norm.set(0.0f, 1.0f, 0.0f);
+			}
+			float ax0 = cx + rA * TUBE_OCT_COS[i];
+			float ay0 = cy + rA * TUBE_OCT_SIN[i];
+			float ax1 = cx + rA * TUBE_OCT_COS[next];
+			float ay1 = cy + rA * TUBE_OCT_SIN[next];
+			float bx0 = cx + rB * TUBE_OCT_COS[i];
+			float by0 = cy + rB * TUBE_OCT_SIN[i];
+			float bx1 = cx + rB * TUBE_OCT_COS[next];
+			float by1 = cy + rB * TUBE_OCT_SIN[next];
+			if (extendsFrontNegZ) {
+				emitSolidGeoVertex(vc, worldMat, ax0, ay0, zA, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, ax1, ay1, zA, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, bx1, by1, zB, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, bx0, by0, zB, argb, packedLight, norm, pos);
+			} else {
+				emitSolidGeoVertex(vc, worldMat, ax0, ay0, zA, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, bx0, by0, zB, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, bx1, by1, zB, argb, packedLight, norm, pos);
+				emitSolidGeoVertex(vc, worldMat, ax1, ay1, zA, argb, packedLight, norm, pos);
+			}
+		}
+	}
+
+	private static void emitSolidGeoVertex(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		float gx,
+		float gy,
+		float gz,
+		int argb,
+		int packedLight,
+		Vector3f norm,
+		Vector3f pos
+	) {
+		worldMat.transformPosition(pos.set(gx, gy, gz));
+		vc.addVertex(pos.x, pos.y, pos.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, packedLight, norm.x, norm.y, norm.z);
+	}
+
 	private static void submitHeatOverlays(
 		PoseStack poseStack,
 		OrderedSubmitNodeCollector translucentOrder,
@@ -973,12 +1451,16 @@ public final class Sector0WorldRenderer {
 			|| "turret_bustle".equals(boneName)
 			|| "bustle".equals(boneName)
 			|| "turret_roof".equals(boneName)
-			|| "turret_top".equals(boneName)) {
+			|| "turret_top".equals(boneName)
+			|| "launcher_cradle".equals(boneName)
+			|| "launcher_boom".equals(boneName)) {
 			return true;
 		}
 		return hasAncestor(geo, boneName, "turret_shell")
 			|| hasAncestor(geo, boneName, "gun_mantlet")
-			|| hasAncestor(geo, boneName, "barrel");
+			|| hasAncestor(geo, boneName, "barrel")
+			|| hasAncestor(geo, boneName, "launcher_cradle")
+			|| hasAncestor(geo, boneName, "launcher_boom");
 	}
 
 	private static boolean isRcwsBone(GeoModel geo, String boneName) {
@@ -2352,9 +2834,46 @@ public final class Sector0WorldRenderer {
 		OrdnanceAssets ord,
 		OrdnanceMeta meta,
 		float renderScale,
+		float plumeScale,
 		boolean motorBurning,
 		boolean hasPlume
 	) {
+	}
+
+	/**
+	 * Smoothly ramps a burning rocket's in-flight tail plume from {@code 0 -> 1} over the first
+	 * {@code 0.10 s} and {@code 2.2 m} of travel so the plume never clips back into the launcher pod at {@code t = 0}.
+	 */
+	public static float computeRocketPlumeLaunchRamp(float ageS, double traveledM) {
+		if (!Float.isFinite(ageS) || ageS <= 0.0f || !Double.isFinite(traveledM) || traveledM <= 0.0) {
+			return 0.0f;
+		}
+		float tAge = Math.clamp(ageS / ROCKET_PLUME_RAMP_S, 0.0f, 1.0f);
+		float tDist = Math.clamp((float) (traveledM / ROCKET_PLUME_RAMP_DIST_M), 0.0f, 1.0f);
+		float t = Math.min(tAge, tDist);
+		return t * t * (3.0f - 2.0f * t);
+	}
+
+	private static float resolveRocketPlumeScale(
+		ActiveProjectile p,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets
+	) {
+		VehicleClientEntity owner = worldState.vehicle(p.ownerVehicleId()).orElse(null);
+		if (owner != null) {
+			try {
+				ShellDef shell = assets.get(owner.specId()).spec().findShell(p.shellId()).orElse(null);
+				if (shell != null && shell.rocketMotor() != null) {
+					float raw = shell.rocketMotor().plumeScale();
+					if (Float.isFinite(raw) && raw > 0.0f) {
+						// Calibrate spec plume_scale compactly around OrdnanceAssetRegistry base plume lengths.
+						return Math.clamp(0.70f + (raw - 1.0f) * 0.28f, 0.65f, 1.05f);
+					}
+				}
+			} catch (RuntimeException ignored) {
+			}
+		}
+		return 0.85f;
 	}
 
 	private static void submitProjectiles(
@@ -2406,10 +2925,11 @@ public final class Sector0WorldRenderer {
 			OrdnanceMeta meta = ord != null ? ord.meta() : OrdnanceAssetRegistry.calibrationOrDefault(modelId);
 			boolean motorBurning = p.motorBurnS() > 0.0f && ageS <= p.motorBurnS();
 			boolean hasPlume = motorBurning && meta.plumeLenM() > 0.0f && meta.plumeRadiusM() > 0.0f;
+			float plumeScale = hasPlume ? resolveRocketPlumeScale(p, worldState, assets) : 1.0f;
 
 			PreparedProjectile pp = new PreparedProjectile(
 				p, wx, wy, wz, (float) rx, (float) ry, (float) rz,
-				dirX, dirY, dirZ, ageS, shellKind, ord, meta, renderScale, motorBurning, hasPlume
+				dirX, dirY, dirZ, ageS, shellKind, ord, meta, renderScale, plumeScale, motorBurning, hasPlume
 			);
 			prepared.add(pp);
 			if (ord != null) {
@@ -2585,16 +3105,35 @@ public final class Sector0WorldRenderer {
 		if (burnFade <= 0.01f) {
 			return;
 		}
-		float flicker = 0.88f + 0.12f * (float) Math.sin(frameTimeSec * 55.0 + pp.proj().projectileId() * 1.9);
-		float plumeLen = pp.meta().plumeLenM() * pp.renderScale() * (0.35f + 0.65f * burnFade) * flicker;
-		float plumeRad = pp.meta().plumeRadiusM() * pp.renderScale() * (0.45f + 0.55f * burnFade);
+		ActiveProjectile proj = pp.proj();
+		double dx = pp.wx() - proj.originX();
+		double dy = pp.wy() - proj.originY();
+		double dz = pp.wz() - proj.originZ();
+		double traveled = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		float launchRamp = computeRocketPlumeLaunchRamp(pp.ageS(), traveled);
+		if (launchRamp <= 0.01f) {
+			return;
+		}
+		float nozzleBack = pp.meta().nozzleBackOffsetM() * pp.renderScale();
+		double forwardDist = dx * pp.dirX() + dy * pp.dirY() + dz * pp.dirZ();
+		double nozzleClearanceM = forwardDist - nozzleBack;
+		if (nozzleClearanceM <= 0.05) {
+			return;
+		}
+		float flicker = 0.88f + 0.12f * (float) Math.sin(frameTimeSec * 55.0 + proj.projectileId() * 1.9);
+		float desiredLen = pp.meta().plumeLenM() * pp.renderScale() * pp.plumeScale() * (0.35f + 0.65f * burnFade) * flicker;
+		// Clamp plume tail to nozzleClearanceM so it never pokes backward through the launcher pod on exit.
+		float plumeLen = Math.min(desiredLen * launchRamp, (float) nozzleClearanceM);
+		float lenFrac = Math.clamp(plumeLen / Math.max(desiredLen, 0.25f), 0.15f, 1.0f);
+		float plumeRad = pp.meta().plumeRadiusM() * pp.renderScale() * pp.plumeScale()
+			* (0.45f + 0.55f * burnFade) * (0.35f + 0.65f * lenFrac);
 		if (plumeLen < 0.05f || plumeRad < 0.02f) {
 			return;
 		}
+		float alphaFade = burnFade * launchRamp;
 		float backX = -pp.dirX();
 		float backY = -pp.dirY();
 		float backZ = -pp.dirZ();
-		float nozzleBack = pp.meta().nozzleBackOffsetM() * pp.renderScale();
 		float nx = pp.camRelX() + backX * nozzleBack;
 		float ny = pp.camRelY() + backY * nozzleBack;
 		float nz = pp.camRelZ() + backZ * nozzleBack;
@@ -2611,10 +3150,10 @@ public final class Sector0WorldRenderer {
 		float ty = ny + backY * plumeLen;
 		float tz = nz + backZ * plumeLen;
 
-		int nozzleCol = scaleAlpha(0xF8FFF6CC, burnFade);
-		int midCol = scaleAlpha(0xE0FF6E14, burnFade);
+		int nozzleCol = scaleAlpha(0xF8FFF6CC, alphaFade);
+		int midCol = scaleAlpha(0xE0FF6E14, alphaFade);
 		int tailCol = 0x00C82008;
-		float rollOffset = (pp.proj().projectileId() * 0.67f) + pp.ageS() * 9.0f;
+		float rollOffset = (proj.projectileId() * 0.67f) + pp.ageS() * 9.0f;
 
 		// 4 crossed pixel-sharp additive flame fins so the rocket exhaust reads crisply from every angle.
 		for (int i = 0; i < 4; i++) {
@@ -2652,11 +3191,11 @@ public final class Sector0WorldRenderer {
 			cx, cy, cz, nx, ny, nz,
 			right, up,
 			coreRad * 0.85f, coreRad * 0.14f,
-			scaleAlpha(0xFFFFFFFF, burnFade),
+			scaleAlpha(0xFFFFFFFF, alphaFade),
 			scaleAlpha(0x00FF7A18, 0.0f)
 		);
-		int throatCenter = scaleAlpha(0xFFFFFFFF, burnFade);
-		int throatEdge = scaleAlpha(0xFFFF8418, burnFade * 0.18f);
+		int throatCenter = scaleAlpha(0xFFFFFFFF, alphaFade);
+		int throatEdge = scaleAlpha(0xFFFF8418, alphaFade * 0.18f);
 		emitFlareDiamond(mat, vc, nx, ny, nz, back, right, plumeRad * 2.2f, plumeRad * 1.35f, throatCenter, throatEdge);
 		emitFlareDiamond(mat, vc, nx, ny, nz, back, up, plumeRad * 2.2f, plumeRad * 1.35f, throatCenter, throatEdge);
 	}
@@ -3044,14 +3583,26 @@ public final class Sector0WorldRenderer {
 			float scale = OrdnanceAssetRegistry.resolveProjectileRenderScale(
 				p.projectileModelId(), p.renderScale(), kind, p.caliberMm()
 			);
+			double px = InterpolationMath.lerp(p.prevX(), p.x(), partialTick);
+			double py = InterpolationMath.lerp(p.prevY(), p.y(), partialTick);
+			double pz = InterpolationMath.lerp(p.prevZ(), p.z(), partialTick);
+			double traveled = Math.sqrt(
+				(px - p.originX()) * (px - p.originX())
+					+ (py - p.originY()) * (py - p.originY())
+					+ (pz - p.originZ()) * (pz - p.originZ())
+			);
+			float launchRamp = computeRocketPlumeLaunchRamp(ageS, traveled);
+			if (launchRamp <= 0.02f) {
+				continue;
+			}
 			float nozzleBack = meta.nozzleBackOffsetM() * scale;
-			double nozX = InterpolationMath.lerp(p.prevX(), p.x(), partialTick) - vel[0] * invSpd * nozzleBack;
-			double nozY = InterpolationMath.lerp(p.prevY(), p.y(), partialTick) - vel[1] * invSpd * nozzleBack;
-			double nozZ = InterpolationMath.lerp(p.prevZ(), p.z(), partialTick) - vel[2] * invSpd * nozzleBack;
+			double nozX = px - vel[0] * invSpd * nozzleBack;
+			double nozY = py - vel[1] * invSpd * nozzleBack;
+			double nozZ = pz - vel[2] * invSpd * nozzleBack;
 			float burnFade = Math.clamp((p.motorBurnS() - ageS) / 0.15f, 0.0f, 1.0f);
 			float flicker = 0.88f + 0.12f * (float) Math.sin(ageS * 55.0f + p.projectileId() * 1.7f);
 			float rangeM = p.caliberMm() >= 200.0f ? 44.0f : 28.0f;
-			float intensity = (p.caliberMm() >= 200.0f ? 4.6f : 3.2f) * flicker * burnFade;
+			float intensity = (p.caliberMm() >= 200.0f ? 4.6f : 3.2f) * flicker * burnFade * launchRamp;
 			Sector0ShaderBridge.addPointLight(
 				nozX, nozY, nozZ, cam.x, cam.y, cam.z,
 				rangeM, 1.0f, 0.58f, 0.16f, intensity

@@ -8,6 +8,7 @@ import com.sector0.client.state.DetachedTurretSim.HullObstacleObb;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
+import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
@@ -609,6 +610,8 @@ public final class ClientWorldState {
 			case BackblastEvent m -> pushBounded(pendingBackblastEvents, m, MAX_PENDING_EVENTS);
 			case SpotFeedback m -> latestSpotFeedback = m;
 			case MapTileChunk m -> pushBounded(pendingMapTileChunks, m, MAX_PENDING_EVENTS);
+			case BlastWaveEvent ignored -> {
+			}
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);

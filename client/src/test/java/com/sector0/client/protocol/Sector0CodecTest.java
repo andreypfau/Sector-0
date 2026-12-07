@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.net.Sector0Payload;
 import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
+import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
@@ -157,7 +158,8 @@ class Sector0CodecTest {
 			-0.35f,
 			0.4f,
 			2,
-			3
+			3,
+			0x0000_00AA_5500_003FL
 		);
 	}
 
@@ -345,7 +347,8 @@ class Sector0CodecTest {
 			-0.55f,
 			0.75f,
 			255,
-			40
+			40,
+			0x8000_00AA_5500_003FL
 		);
 
 		List<ServerMessage> serverCases = List.of(
@@ -528,7 +531,22 @@ class Sector0CodecTest {
 			new SpotFeedback(true, 5.0f, Optional.of(9), Optional.of(new double[] {450.0, 65.5, -780.5})),
 			new SpotFeedback(false, 5.0f, Optional.empty(), Optional.empty()),
 			new MapTileChunk(-2, 3, 5, 1, 64, new byte[] {0x78, (byte) 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}),
-			new MapTileChunk(0, 0, 0, 2, 64, new byte[0])
+			new MapTileChunk(0, 0, 0, 2, 64, new byte[0]),
+			new BlastWaveEvent(
+				new double[] {120.5, 64.0, -300.25}, 11.5f,
+				new float[] {0.0f, 0.25f, -1.0f}, 0.75f,
+				BlastWaveEvent.SOURCE_CANNON_MUZZLE, 180.0f, 2400
+			),
+			new BlastWaveEvent(
+				new double[] {0.0, -60.0, 0.0}, 45.0f,
+				new float[] {0.0f, 1.0f, 0.0f}, 0.0f,
+				BlastWaveEvent.SOURCE_EXPLOSION, 750.0f, 0
+			),
+			new BlastWaveEvent(
+				new double[] {-10.0, 66.5, 52.0}, 0.5f,
+				new float[] {0.0f, -0.25f, 1.0f}, 1.5f,
+				BlastWaveEvent.SOURCE_BACKBLAST, 36.0f, 0xFFFF_FFFF
+			)
 		);
 
 		for (ServerMessage msg : serverCases) {
@@ -1165,6 +1183,46 @@ class Sector0CodecTest {
 		rawOverTile.putShort((short) 2).put((byte) 0x16).putInt(0).putInt(0).putInt(1)
 			.put((byte) 2).put((byte) 64).putShort((short) overTileBytes);
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(rawOverTile.array()));
+
+		// 0x1B BlastWaveEvent: finite floats, non-negative tnt/directivity/maxRadius, sourceKind 0..=2, truncation
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new BlastWaveEvent(new double[] {Double.NaN, 0, 0}, 10f, new float[] {0, 0, -1}, 0f, 0, 100f, 1)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new BlastWaveEvent(new double[3], -1f, new float[] {0, 0, -1}, 0f, 0, 100f, 1)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new BlastWaveEvent(new double[3], 10f, new float[] {0, Float.POSITIVE_INFINITY, 0}, 0f, 0, 100f, 1)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new BlastWaveEvent(new double[3], 10f, new float[] {0, 0, -1}, -0.1f, 0, 100f, 1)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new BlastWaveEvent(new double[3], 10f, new float[] {0, 0, -1}, 0f, 3, 100f, 1)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new BlastWaveEvent(new double[3], 10f, new float[] {0, 0, -1}, 0f, -1, 100f, 1)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new BlastWaveEvent(new double[3], 10f, new float[] {0, 0, -1}, 0f, 0, Float.NaN, 1)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new BlastWaveEvent(new double[3], 10f, new float[] {0, 0, -1}, 0f, 0, -5f, 1)
+		));
+		byte[] validBlast = Sector0Codec.encodeServer(
+			new BlastWaveEvent(new double[] {10, 64, -20}, 11.5f, new float[] {0, 0, -1}, 0f, 0, 180f, 120)
+		);
+		assertEquals(56, validBlast.length);
+		for (int len = 0; len < validBlast.length; len++) {
+			byte[] prefix = Arrays.copyOf(validBlast, len);
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
+		}
+		byte[] badBlastKind = validBlast.clone();
+		badBlastKind[47] = 3;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badBlastKind));
+		byte[] badBlastTnt = validBlast.clone();
+		ByteBuffer.wrap(badBlastTnt, 27, 4).order(ByteOrder.BIG_ENDIAN).putFloat(Float.POSITIVE_INFINITY);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badBlastTnt));
 	}
 
 	@Test
@@ -1291,9 +1349,10 @@ class Sector0CodecTest {
 					Optional.of(1200.0f),
 					0x0000_0000_0000_00A5L,
 					Sector0Flags.EXT_FLAG_DEPLOYED | Sector0Flags.EXT_FLAG_MRSI_ACTIVE,
-					1.0f, -0.25f, 0.5f, 2, 3
+					1.0f, -0.25f, 0.5f, 2, 3,
+					0x0000_00FF_0000_003FL
 				),
-				"00020300000007000004b040592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003fa000003f000000bf0000003e8000000344e100000002be800000000000000002be0000003e00000041480000415000003d8000003e00000000013e80000001449610003f40000000040101001e000a08020f000100036663633f800000000000020014000a00010064000101f400013f000000000000053e800000014496000000000000000000a500123f800000be8000003f0000000203"
+				"00020300000007000004b040592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003fa000003f000000bf0000003e8000000344e100000002be800000000000000002be0000003e00000041480000415000003d8000003e00000000013e80000001449610003f40000000040101001e000a08020f000100036663633f800000000000020014000a00010064000101f400013f000000000000053e800000014496000000000000000000a500123f800000be8000003f0000000203000000ff0000003f"
 			),
 			new ServerVector(
 				"server_0x04_projectile_spawn",
@@ -1371,10 +1430,23 @@ class Sector0CodecTest {
 					new byte[] {0x78, (byte) 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
 				),
 				"000216fffffffe000000030000000501400008789c030000000001"
+			),
+			new ServerVector(
+				"server_0x1B_blast_wave_event",
+				new BlastWaveEvent(
+					new double[] {120.5, 64.0, -300.25},
+					11.5f,
+					new float[] {0.0f, 0.25f, -1.0f},
+					0.75f,
+					BlastWaveEvent.SOURCE_CANNON_MUZZLE,
+					180.0f,
+					2400
+				),
+				"00021b405e2000000000004050000000000000c072c4000000000041380000000000003e800000bf8000003f400000014334000000000960"
 			)
 		);
 
-		assertEquals(15, clientVectors.size() + serverVectors.size());
+		assertEquals(16, clientVectors.size() + serverVectors.size());
 		for (ServerVector v : serverVectors) {
 			byte[] encoded = Sector0Codec.encodeServer(v.msg());
 			assertEquals(v.expectedHex().length() / 2, encoded.length, v.name() + " byte length");

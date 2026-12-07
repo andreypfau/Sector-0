@@ -24,6 +24,7 @@ layout(std140) uniform Sector0ShaderData {
     vec4 LPosR[16];
     vec4 LDirC[16];
     vec4 LColI[16];
+    vec4 ConcussionParams;
 };
 
 layout(location = 0) out vec4 fragColor;

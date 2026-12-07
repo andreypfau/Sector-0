@@ -9,12 +9,14 @@ import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.vfx.ConcussionController;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
@@ -145,7 +147,16 @@ public abstract class CameraMixin {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
 			return;
 		}
+		long frameNs = Sector0WorldRenderer.frameTimeNs();
+		float dtS = (sector0$lastFrameNs == 0L || minecraft.isPaused())
+			? 0.0f
+			: Math.clamp((float) ((frameNs - sector0$lastFrameNs) * 1e-9), 0.0f, 0.1f);
+		sector0$lastFrameNs = frameNs;
+
 		ClientWorldState worldState = Sector0ClientMod.worldState();
+		float aimSwayMult = worldState.localMedical(entity.getId())
+			.map(MedicalState::aimSwayMult)
+			.orElse(1.0f);
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat == null) {
 			sector0$hasSmoothPivot = false;
@@ -154,6 +165,20 @@ public abstract class CameraMixin {
 			sector0$wasInBoresightOptic = false;
 			sector0$wasInFirstPersonCab = false;
 			Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
+			float concussion = ConcussionController.shared().intensity();
+			ShakeOffset onFootShake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussion, aimSwayMult);
+			if (!onFootShake.isZero()) {
+				float viewYaw = this.entity.getViewYRot(partialTick);
+				float viewPitch = this.entity.getViewXRot(partialTick);
+				boolean mirrored = minecraft.options != null && minecraft.options.getCameraType().isMirrored();
+				float baseYaw = mirrored ? (viewYaw + 180.0f) : viewYaw;
+				float basePitch = mirrored ? -viewPitch : viewPitch;
+				sector0$applyRotationWithRoll(
+					baseYaw + onFootShake.yawDeg(),
+					Math.clamp(basePitch + onFootShake.pitchDeg(), -89.5f, 89.5f),
+					onFootShake.rollDeg()
+				);
+			}
 			return;
 		}
 		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
@@ -162,6 +187,8 @@ public abstract class CameraMixin {
 			sector0$wasInBoresightOptic = false;
 			sector0$wasInFirstPersonCab = false;
 			Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
+			// Keep advancing trauma decay while knocked out so residual shake never freezes.
+			Sector0ClientMod.cameraShake().sampleWithSway(dtS, 0.0f, 1.0f);
 			return;
 		}
 		final VehicleAssets va;
@@ -170,12 +197,6 @@ public abstract class CameraMixin {
 		} catch (RuntimeException ex) {
 			return;
 		}
-
-		long frameNs = Sector0WorldRenderer.frameTimeNs();
-		float dtS = sector0$lastFrameNs == 0L
-			? 0.0f
-			: Math.clamp((float) ((frameNs - sector0$lastFrameNs) * 1e-9), 0.0f, 0.1f);
-		sector0$lastFrameNs = frameNs;
 
 		boolean seatChanged = seat.vehicleId() != sector0$lastVehicleId || !seat.seatId().equals(sector0$lastSeatId);
 		sector0$lastVehicleId = seat.vehicleId();
@@ -191,7 +212,9 @@ public abstract class CameraMixin {
 
 		float viewYaw = this.entity.getViewYRot(partialTick);
 		float viewPitch = this.entity.getViewXRot(partialTick);
-		ShakeOffset shake = Sector0ClientMod.cameraShake().sample(dtS);
+		boolean seatEnclosed = seatDef == null || seatDef.isEnclosed();
+		float concussion = seatEnclosed ? 0.0f : ConcussionController.shared().intensity();
+		ShakeOffset shake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussion, aimSwayMult);
 
 		if (optics.firstPersonOptics()) {
 			sector0$hasSmoothPivot = false;

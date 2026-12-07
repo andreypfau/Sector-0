@@ -20,7 +20,7 @@ public final class Sector0ShadersScreen extends Screen {
 	private Button atmosphereButton;
 
 	public Sector0ShadersScreen(Screen parent) {
-		super(Component.literal("Sector-0 Shaders"));
+		super(Component.literal("Шейдеры Sector-0"));
 		this.parent = parent;
 	}
 
@@ -60,7 +60,7 @@ public final class Sector0ShadersScreen extends Screen {
 		);
 
 		this.addRenderableWidget(
-			Button.builder(Component.literal("Reset Defaults"), btn -> {
+			Button.builder(Component.literal("Сбросить"), btn -> {
 				Sector0ShaderConfig.resetDefaults();
 				refreshLabels();
 			}).bounds(cx - btnW / 2, topY + 114, 116, btnH).build()
@@ -95,24 +95,24 @@ public final class Sector0ShadersScreen extends Screen {
 
 	private static Component tierLabel() {
 		ShaderTier t = Sector0ShaderConfig.tier();
-		return Component.literal("Preset: " + t.label() + "  [" + t.budgetHint() + "]");
+		return Component.literal("Пресет: " + t.label() + "  [" + t.budgetHint() + "]");
 	}
 
 	private static Component dynamicLightsLabel() {
 		return Component.literal(
-			"Dynamic Headlights & Explosions: " + (Sector0ShaderConfig.dynamicLightsEnabled() ? "ON" : "OFF")
+			"Фары и вспышки взрывов: " + (Sector0ShaderConfig.dynamicLightsEnabled() ? "ВКЛ" : "ВЫКЛ")
 		);
 	}
 
 	private static Component bloomLabel() {
 		return Component.literal(
-			"HDR Muzzle / Explosion Bloom: " + (Sector0ShaderConfig.bloomEnabled() ? "ON" : "OFF")
+			"HDR-свечение выстрелов: " + (Sector0ShaderConfig.bloomEnabled() ? "ВКЛ" : "ВЫКЛ")
 		);
 	}
 
 	private static Component atmosphereLabel() {
 		return Component.literal(
-			"Atmospheric Haze & Filmic Tonemap: " + (Sector0ShaderConfig.atmosphereEnabled() ? "ON" : "OFF")
+			"Дымка и кино-цветокоррекция: " + (Sector0ShaderConfig.atmosphereEnabled() ? "ВКЛ" : "ВЫКЛ")
 		);
 	}
 
@@ -123,15 +123,15 @@ public final class Sector0ShadersScreen extends Screen {
 		gfx.centeredText(this.font, this.title, cx, 18, 0xFFF4FAFF);
 		ShaderTier t = Sector0ShaderConfig.tier();
 		String desc = switch (t) {
-			case OFF -> "Shaders disabled (uses optimized vanilla rendering + fallback headlights).";
-			case LOW -> "Fast 2-pass lighting & filmic tonemap for integrated GPUs / laptops.";
-			case MEDIUM -> "Diffused volumetric headlights, Dual-Kawase HDR bloom & atmosphere.";
-			case HIGH -> "Full 8-step volumetric headlights, HDR bloom, contact darkening & haze.";
+			case OFF -> "Шейдеры отключены (ванильный рендер и базовые фары).";
+			case LOW -> "Быстрый 2-проходный свет и цветокоррекция для встроенных ГП.";
+			case MEDIUM -> "Объёмные фары, HDR-свечение (Dual-Kawase) и атмосфера.";
+			case HIGH -> "8-шаговые объёмные фары, HDR-свечение, затенение контактов и дымка.";
 		};
 		gfx.centeredText(this.font, desc, cx, 32, 0xFFB8C6D6);
 		gfx.centeredText(
 			this.font,
-			"Zero-conflict mode: yields automatically to FLIR / NVG optics and Iris packs.",
+			"Без конфликтов: автоматически уступает ТПВ/ПНВ-оптике и шейдерам Iris.",
 			cx,
 			this.height - 22,
 			0xFF8898AA

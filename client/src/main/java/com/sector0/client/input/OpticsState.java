@@ -221,6 +221,11 @@ public final class OpticsState {
 		if (hunterKillerActive) {
 			return FirstPersonOpticRole.COMMANDER;
 		}
+		FirstPersonOpticRole classified = classifyOpticRole(activeOpticId);
+		// Panoramic/fire-control MLRS optics stay free-aiming even when occupied from driver or gunner seats.
+		if (classified == FirstPersonOpticRole.COMMANDER) {
+			return FirstPersonOpticRole.COMMANDER;
+		}
 		if (activeSeatRole != null) {
 			return switch (activeSeatRole) {
 				case COMMANDER_SIGHT -> FirstPersonOpticRole.COMMANDER;
@@ -228,7 +233,7 @@ public final class OpticsState {
 				case DRIVER_MAIN, GUNNER_OVERRIDE -> FirstPersonOpticRole.GUNNER;
 			};
 		}
-		return classifyOpticRole(activeOpticId);
+		return classified;
 	}
 
 	public boolean isLocalFirstPersonOptic(int vehicleId) {
@@ -259,7 +264,8 @@ public final class OpticsState {
 			return FirstPersonOpticRole.NONE;
 		}
 		String lower = opticId.toLowerCase(Locale.ROOT);
-		if (lower.startsWith("commander") || lower.contains("citv") || lower.contains("peri") || lower.contains("kalina")) {
+		if (lower.startsWith("commander") || lower.contains("citv") || lower.contains("peri")
+			|| lower.contains("kalina") || lower.contains("panoramic") || lower.contains("fire_control")) {
 			return FirstPersonOpticRole.COMMANDER;
 		}
 		if (lower.startsWith("rcws") || lower.contains("crows") || lower.contains("kord")

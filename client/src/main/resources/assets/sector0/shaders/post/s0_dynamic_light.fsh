@@ -23,6 +23,7 @@ layout(std140) uniform Sector0ShaderData {
     vec4 LPosR[16]; // xyz=cam-relative pos, w=rangeM
     vec4 LDirC[16]; // xyz=spot dir, w=cosOuter (<= -1.5 => point light)
     vec4 LColI[16]; // rgb=color, w=intensity
+    vec4 ConcussionParams;
 };
 
 layout(location = 0) out vec4 fragColor;

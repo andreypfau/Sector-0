@@ -7,6 +7,7 @@ import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
+import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.List;
 import net.minecraft.client.DeltaTracker;
@@ -63,8 +64,15 @@ public abstract class GameRendererMixin {
 		}
 		if (this.minecraft.level != null) {
 			Identifier cinema = Sector0ShaderBridge.resolveActivePostEffect(this.minecraft, flirActive, nvgActive);
-			if (cinema != null && !this.requestedPostEffects.contains(cinema)) {
-				this.requestedPostEffects.add(cinema);
+			if (cinema != null) {
+				if (!this.requestedPostEffects.contains(cinema)) {
+					this.requestedPostEffects.add(cinema);
+				}
+			} else if (ConcussionController.shared().isActive()) {
+				Identifier conc = Sector0ShaderBridge.resolveConcussionFallbackPostEffect(this.minecraft, flirActive, nvgActive);
+				if (conc != null && !this.requestedPostEffects.contains(conc)) {
+					this.requestedPostEffects.add(conc);
+				}
 			}
 		}
 	}

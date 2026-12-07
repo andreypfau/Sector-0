@@ -30,8 +30,10 @@ use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
 use sector0_ballistics::armor_trace::BonePoseExtras;
 use sector0_ballistics::{
-    BoneWorldTransforms, IndirectArc, IndirectRejectReason, VehicleDamageState, step_damage_timers,
-    trace_armor_layers, trigger_fpe,
+    BoneWorldTransforms, CANONICAL_DT_S, IndirectArc, IndirectRejectReason, ProjectileState,
+    VehicleDamageState, explosion_blast_max_radius_m, muzzle_blast_tnt_eq_kg,
+    simulate_ballistic_2d, step_damage_timers, step_guided_projectile, trace_armor_layers,
+    trigger_fpe,
 };
 use sector0_data::armor::ModuleKind;
 use sector0_data::geo::{DestructibleDecoCube, GeoModel, parse_geo_json};
@@ -43,13 +45,14 @@ use sector0_data::vehicle::{
 use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{BodyZone, LifeState};
 use sector0_protocol::messages::{
-    CrewVoiceKind, EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING,
-    EXT_FLAG_FCC_DISABLED, EXT_FLAG_JACK_DISABLED, EXT_FLAG_MRSI_ACTIVE, EXT_FLAG_POD_DISABLED,
-    EXT_FLAG_POD_RELOADING, EXT_FLAG_SALVO_ACTIVE, EXT_FLAG_UNDEPLOYING, FLAG_ESS_ACTIVE,
-    FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT, FLAG_REPAIRING, FLAG_STABILIZER,
-    ImpactKind, OpticMode, ProjectileImpactMsg, SeatActionKind, SeatOccupancyMsg,
-    SeatOccupantEntry, ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind,
-    VehicleCueMsg, VehicleInputMsg, VehicleSpawnMsg, VehicleStateMsg,
+    BLAST_SOURCE_CANNON_MUZZLE, BLAST_SOURCE_EXPLOSION, BlastWaveEventMsg, CrewVoiceKind,
+    EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING, EXT_FLAG_FCC_DISABLED,
+    EXT_FLAG_JACK_DISABLED, EXT_FLAG_MRSI_ACTIVE, EXT_FLAG_POD_DISABLED, EXT_FLAG_POD_RELOADING,
+    EXT_FLAG_SALVO_ACTIVE, EXT_FLAG_UNDEPLOYING, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS,
+    FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT, FLAG_REPAIRING, FLAG_STABILIZER, ImpactKind, OpticMode,
+    ProjectileImpactMsg, SeatActionKind, SeatOccupancyMsg, SeatOccupantEntry, ServerMessage,
+    SmokeCloudMsg, TurretDetachMsg, VehicleCueKind, VehicleCueMsg, VehicleInputMsg,
+    VehicleSpawnMsg, VehicleStateMsg,
 };
 use sector0_vehicle_physics::{
     BarrelHeatState, DeployPhase, DeployRuntimeState, DeployTransition, DetachedTurretState,
@@ -69,9 +72,9 @@ use crate::destruct_plugin::{
 use crate::indirect_fire::{
     ActiveIndirectOrder, CachedIndirectPlan, MAX_AIM_BLOOM, MODE_SPG_MRSI, MRSI_COOLDOWN_S,
     ORDER_CANCEL, ORDER_EXECUTE, ORDER_RELOAD_POD, apply_indirect_dispersion,
-    build_active_guidance, build_indirect_order, classify_surface_grip,
-    compute_rocket_tube_muzzle_u, default_charge_index, default_salvo_count, is_in_cab_hazard,
-    is_near_supply_zone, solve_indirect_aim_request, unit_kind_for_vehicle,
+    build_active_guidance, build_indirect_order, classify_surface_grip, default_charge_index,
+    default_salvo_count, is_in_cab_hazard, is_near_supply_zone, rocket_tube_index_for_seq,
+    rocket_tube_muzzle_u_by_index, solve_indirect_aim_request, unit_kind_for_vehicle,
 };
 use crate::intel_plugin::{
     SmokeSphere, SpotCandidate, TEAM_ENEMY, TEAM_FRIENDLY, TEAM_NEUTRAL, TacticalIntelState,
@@ -107,6 +110,9 @@ const PLAYER_IMPACT_COOLDOWN_TICKS: u32 = 10;
 const NPC_SPOT_ID_BASE: u32 = 1_000_000;
 const INDIRECT_ALIGN_TOL_RAD: f32 = 0.5_f32.to_radians();
 const CAB_HAZARD_VOICE_COOLDOWN_S: f32 = 2.0;
+const PASSIVE_POD_RELOAD_IDLE_S: f32 = 5.0;
+const PASSIVE_POD_RELOAD_MAX_SPEED_MPS: f32 = 1.0;
+const PASSIVE_POD_SUPPLY_RADIUS_M: f32 = 12.0;
 
 #[derive(Resource, Clone)]
 pub struct VehicleCatalog {
@@ -328,6 +334,9 @@ pub struct Vehicle {
     pub pod_reload_active: bool,
     pub pod_reload_progress: f32,
     pub pod_tube_timer_s: f32,
+    pub rocket_tube_mask: u64,
+    pub last_fire_s: f32,
+    pub passive_reload_accum_s: f32,
     pub mrsi_cooldown_s: f32,
     pub cached_indirect_plan: Option<CachedIndirectPlan>,
     pub active_indirect_order: Option<ActiveIndirectOrder>,
@@ -431,6 +440,9 @@ impl Vehicle {
             pod_reload_active: false,
             pod_reload_progress: 0.0,
             pod_tube_timer_s: 0.0,
+            rocket_tube_mask: initial_rocket_tube_mask(spec, total_ammo),
+            last_fire_s: 0.0,
+            passive_reload_accum_s: 0.0,
             mrsi_cooldown_s: 0.0,
             cached_indirect_plan: None,
             active_indirect_order: None,
@@ -502,6 +514,9 @@ impl Vehicle {
         self.pod_reload_active = false;
         self.pod_reload_progress = 0.0;
         self.pod_tube_timer_s = 0.0;
+        self.rocket_tube_mask = initial_rocket_tube_mask(spec, total_ammo);
+        self.last_fire_s = (self.tick_counter as f32) * FIXED_TICK_DT_S;
+        self.passive_reload_accum_s = 0.0;
         self.mrsi_cooldown_s = 0.0;
         self.cached_indirect_plan = None;
         self.active_indirect_order = None;
@@ -683,7 +698,8 @@ impl Vehicle {
         } else {
             0.0
         };
-        let pod_reload_progress = if self.pod_reload_active && self.pod_reload_progress.is_finite()
+        let pod_reload_progress = if (self.pod_reload_active || self.passive_reload_accum_s > 0.0)
+            && self.pod_reload_progress.is_finite()
         {
             self.pod_reload_progress.clamp(0.0, 1.0)
         } else {
@@ -741,6 +757,7 @@ impl Vehicle {
             pod_reload_progress,
             active_charge_index: self.active_charge_index,
             remaining_salvo_rounds,
+            rocket_tube_mask: self.rocket_tube_mask,
         }
     }
 }
@@ -2007,6 +2024,33 @@ fn resolve_primary_shell<'a>(
     spec.find_shell(shell_id)
 }
 
+fn primary_rocket_pod_grid(spec: &VehicleSpec) -> Option<&sector0_data::vehicle::RocketPodGridDef> {
+    spec.weapons
+        .iter()
+        .find(|w| w.role.is_primary())
+        .and_then(|w| w.rocket_pod_grid.as_ref())
+}
+
+fn rocket_pod_total_tubes(grid: &sector0_data::vehicle::RocketPodGridDef) -> usize {
+    usize::from(grid.rows)
+        .saturating_mul(usize::from(grid.cols))
+        .min(64)
+}
+
+fn initial_rocket_tube_mask(spec: &VehicleSpec, current_ammo: u16) -> u64 {
+    let Some(grid) = primary_rocket_pod_grid(spec) else {
+        return 0;
+    };
+    let n = usize::from(current_ammo).min(rocket_pod_total_tubes(grid));
+    if n == 0 {
+        0
+    } else if n >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << n) - 1
+    }
+}
+
 fn rocket_pod_ammo_totals(v: &Vehicle) -> (u16, u16) {
     let mut cur = 0_u16;
     let mut cap = 0_u16;
@@ -2017,6 +2061,88 @@ fn rocket_pod_ammo_totals(v: &Vehicle) -> (u16, u16) {
         }
     }
     (cur, cap)
+}
+
+fn sync_rocket_tube_mask(v: &mut Vehicle, spec: &VehicleSpec) {
+    let Some(grid) = primary_rocket_pod_grid(spec) else {
+        v.rocket_tube_mask = 0;
+        return;
+    };
+    let total = rocket_pod_total_tubes(grid);
+    if total == 0 {
+        v.rocket_tube_mask = 0;
+        return;
+    }
+    let valid_mask = if total >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << total) - 1
+    };
+    v.rocket_tube_mask &= valid_mask;
+    let (cur, _) = rocket_pod_ammo_totals(v);
+    let target = usize::from(cur).min(total);
+    let mut ones = v.rocket_tube_mask.count_ones() as usize;
+    if ones > target {
+        for seq in 0..total {
+            if ones <= target {
+                break;
+            }
+            let tube_idx = rocket_tube_index_for_seq(grid, seq);
+            if tube_idx < 64 && (v.rocket_tube_mask & (1_u64 << tube_idx)) != 0 {
+                v.rocket_tube_mask &= !(1_u64 << tube_idx);
+                ones -= 1;
+            }
+        }
+    } else if ones < target {
+        for seq in 0..total {
+            if ones >= target {
+                break;
+            }
+            let tube_idx = rocket_tube_index_for_seq(grid, seq);
+            if tube_idx < 64 && (v.rocket_tube_mask & (1_u64 << tube_idx)) == 0 {
+                v.rocket_tube_mask |= 1_u64 << tube_idx;
+                ones += 1;
+            }
+        }
+    }
+}
+
+fn select_next_loaded_rocket_tube(
+    v: &Vehicle,
+    grid: &sector0_data::vehicle::RocketPodGridDef,
+) -> (usize, usize) {
+    let total = rocket_pod_total_tubes(grid).max(1);
+    let order_len = if grid.fire_order.is_empty() {
+        total
+    } else {
+        grid.fire_order.len()
+    };
+    for offset in 0..order_len {
+        let seq = v.rocket_fire_seq.wrapping_add(offset);
+        let tube_idx = rocket_tube_index_for_seq(grid, seq);
+        if tube_idx < 64 && (v.rocket_tube_mask & (1_u64 << tube_idx)) != 0 {
+            return (seq, tube_idx);
+        }
+    }
+    let fallback = rocket_tube_index_for_seq(grid, v.rocket_fire_seq);
+    (v.rocket_fire_seq, fallback)
+}
+
+fn refill_one_rocket_tube(v: &mut Vehicle, spec: &VehicleSpec) -> u16 {
+    let added = add_rocket_pod_ammo(v, 1);
+    if added > 0
+        && let Some(grid) = primary_rocket_pod_grid(spec)
+    {
+        let total = rocket_pod_total_tubes(grid);
+        for seq in 0..total {
+            let tube_idx = rocket_tube_index_for_seq(grid, seq);
+            if tube_idx < 64 && (v.rocket_tube_mask & (1_u64 << tube_idx)) == 0 {
+                v.rocket_tube_mask |= 1_u64 << tube_idx;
+                break;
+            }
+        }
+    }
+    added
 }
 
 fn add_rocket_pod_ammo(v: &mut Vehicle, mut add: u16) -> u16 {
@@ -2508,6 +2634,8 @@ fn process_vehicle_client_packets(
                             v.pod_reload_active = false;
                             v.pod_reload_progress = 0.0;
                             v.pod_tube_timer_s = 0.0;
+                            v.last_fire_s = (v.tick_counter as f32) * FIXED_TICK_DT_S;
+                            v.passive_reload_accum_s = 0.0;
                         }
                     }
                     ORDER_RELOAD_POD => {
@@ -2538,6 +2666,7 @@ fn process_vehicle_client_packets(
                         v.active_indirect_order = None;
                         v.pod_reload_active = true;
                         v.pod_tube_timer_s = 0.0;
+                        v.passive_reload_accum_s = 0.0;
                         v.pod_reload_progress = match pod_reload.reload_mode {
                             PodReloadMode::PodSwap => 0.0,
                             PodReloadMode::PerTube => {
@@ -2594,53 +2723,150 @@ fn process_vehicle_client_packets(
                         let origin = indirect_origin_world(geo, spec, &v);
 
                         let awaiting_deploy = if can_fire_now {
-                            false
-                        } else if (v.deploy.phase == DeployPhase::Mobile && horiz_speed <= 0.5)
-                            || v.deploy.phase == DeployPhase::Deploying
-                        {
-                            if !plan.solution.feasible
-                                && plan.solution.reject_reason == IndirectRejectReason::NotDeployed
-                            {
-                                let (re_plan, re_msg) = solve_indirect_aim_request(
-                                    spec,
-                                    shell,
-                                    &plan.request,
-                                    origin,
-                                    v.chassis.yaw_rad,
-                                    true,
-                                    jack_disabled,
-                                    false,
-                                    v.damage.is_mrsi_disabled(spec),
-                                    v.mrsi_cooldown_s,
-                                    v.aim_bloom,
-                                    avail_ammo,
-                                    |a, b| {
-                                        voxel_segment_hit(
-                                            view.as_ref(),
-                                            blocks.as_deref(),
-                                            &tick_broken.0,
-                                            a,
-                                            b,
-                                        )
-                                    },
-                                );
-                                if re_msg.feasible {
-                                    v.active_charge_index = re_msg.resolved_charge;
-                                }
-                                plan = re_plan;
-                                v.cached_indirect_plan = Some(plan.clone());
+                            let (re_plan, re_msg) = solve_indirect_aim_request(
+                                spec,
+                                shell,
+                                &plan.request,
+                                origin,
+                                v.chassis.yaw_rad,
+                                is_deployed,
+                                jack_disabled,
+                                false,
+                                v.damage.is_mrsi_disabled(spec),
+                                v.mrsi_cooldown_s,
+                                v.aim_bloom,
+                                avail_ammo,
+                                |a, b| {
+                                    voxel_segment_hit(
+                                        view.as_ref(),
+                                        blocks.as_deref(),
+                                        &tick_broken.0,
+                                        a,
+                                        b,
+                                    )
+                                },
+                            );
+                            let reject_reason = re_plan.solution.reject_reason;
+                            plan = re_plan;
+                            v.cached_indirect_plan = Some(plan.clone());
+                            if !re_msg.feasible {
                                 send_sector0_to_player(
                                     &mut packets,
                                     requester_session,
                                     &ServerMessage::IndirectSolution(re_msg),
                                 );
+                                let crew = crew_sessions_of(&v, &players);
+                                if reject_reason == IndirectRejectReason::ObstacleBlocked {
+                                    send_crew_voice(
+                                        &mut packets,
+                                        &crew,
+                                        v.id,
+                                        v.chassis.pos,
+                                        CrewVoiceKind::TargetBlocked,
+                                    );
+                                } else if reject_reason == IndirectRejectReason::CabHazard {
+                                    send_crew_voice(
+                                        &mut packets,
+                                        &crew,
+                                        v.id,
+                                        v.chassis.pos,
+                                        CrewVoiceKind::CabHazard,
+                                    );
+                                }
+                                continue;
                             }
+                            v.active_charge_index = re_msg.resolved_charge;
+                            false
+                        } else if (v.deploy.phase == DeployPhase::Mobile && horiz_speed <= 0.5)
+                            || v.deploy.phase == DeployPhase::Deploying
+                            || v.deploy.phase == DeployPhase::Undeploying
+                        {
+                            let (re_plan, re_msg) = solve_indirect_aim_request(
+                                spec,
+                                shell,
+                                &plan.request,
+                                origin,
+                                v.chassis.yaw_rad,
+                                true,
+                                jack_disabled,
+                                false,
+                                v.damage.is_mrsi_disabled(spec),
+                                v.mrsi_cooldown_s,
+                                v.aim_bloom,
+                                avail_ammo,
+                                |a, b| {
+                                    voxel_segment_hit(
+                                        view.as_ref(),
+                                        blocks.as_deref(),
+                                        &tick_broken.0,
+                                        a,
+                                        b,
+                                    )
+                                },
+                            );
+                            let reject_reason = re_plan.solution.reject_reason;
+                            if re_msg.feasible {
+                                v.active_charge_index = re_msg.resolved_charge;
+                            }
+                            plan = re_plan;
+                            v.cached_indirect_plan = Some(plan.clone());
+                            send_sector0_to_player(
+                                &mut packets,
+                                requester_session,
+                                &ServerMessage::IndirectSolution(re_msg),
+                            );
                             if !plan.solution.feasible {
+                                let crew = crew_sessions_of(&v, &players);
+                                if reject_reason == IndirectRejectReason::ObstacleBlocked {
+                                    send_crew_voice(
+                                        &mut packets,
+                                        &crew,
+                                        v.id,
+                                        v.chassis.pos,
+                                        CrewVoiceKind::TargetBlocked,
+                                    );
+                                } else if reject_reason == IndirectRejectReason::CabHazard {
+                                    send_crew_voice(
+                                        &mut packets,
+                                        &crew,
+                                        v.id,
+                                        v.chassis.pos,
+                                        CrewVoiceKind::CabHazard,
+                                    );
+                                }
                                 continue;
                             }
                             v.want_deploy = true;
                             true
                         } else {
+                            let (_, re_msg) = solve_indirect_aim_request(
+                                spec,
+                                shell,
+                                &plan.request,
+                                origin,
+                                v.chassis.yaw_rad,
+                                false,
+                                jack_disabled,
+                                false,
+                                v.damage.is_mrsi_disabled(spec),
+                                v.mrsi_cooldown_s,
+                                v.aim_bloom,
+                                avail_ammo,
+                                |a, b| {
+                                    voxel_segment_hit(
+                                        view.as_ref(),
+                                        blocks.as_deref(),
+                                        &tick_broken.0,
+                                        a,
+                                        b,
+                                    )
+                                },
+                            );
+                            send_sector0_to_player(
+                                &mut packets,
+                                requester_session,
+                                &ServerMessage::IndirectSolution(re_msg),
+                            );
                             continue;
                         };
 
@@ -3181,21 +3407,49 @@ fn collect_ram_swept_blocks(
     tick_broken: &HashSet<[i32; 3]>,
     dt: f32,
 ) -> Vec<[i32; 3]> {
-    let speed = chassis.vel.length() as f32;
-    if speed < 0.75 || !chassis.pos.is_finite() {
+    let horiz_speed = chassis.vel.x.hypot(chassis.vel.z) as f32;
+    if !horiz_speed.is_finite() || horiz_speed <= 0.75 || !chassis.pos.is_finite() {
         return Vec::new();
     }
     let half = vehicle_hull_half_extents_m(spec);
     let rot = chassis.rotation();
     let inv_rot = rot.inverse();
-    let dir = (chassis.vel.as_vec3() / speed).normalize_or_zero();
+    let dir = glam::Vec3::new(
+        (chassis.vel.x as f32) / horiz_speed,
+        0.0,
+        (chassis.vel.z as f32) / horiz_speed,
+    );
+    if !dir.is_finite() || dir.length_squared() < 0.5 {
+        return Vec::new();
+    }
     let dir_local = inv_rot * dir;
-    let lookahead = (speed * dt).clamp(0.25, 1.5);
+    let lookahead = (horiz_speed * dt).clamp(0.25, 1.5);
 
-    let x_min = -half.x + dir_local.x.min(0.0) * lookahead - 0.15;
-    let x_max = half.x + dir_local.x.max(0.0) * lookahead + 0.15;
-    let z_min = -half.z + dir_local.z.min(0.0) * lookahead - 0.15;
-    let z_max = half.z + dir_local.z.max(0.0) * lookahead + 0.15;
+    // Pad ONLY along the horizontal movement direction so pit-rim walls behind or alongside the hull are never collected.
+    let x_min = -half.x
+        + if dir_local.x < -1e-3 {
+            dir_local.x * lookahead - 0.15
+        } else {
+            0.0
+        };
+    let x_max = half.x
+        + if dir_local.x > 1e-3 {
+            dir_local.x * lookahead + 0.15
+        } else {
+            0.0
+        };
+    let z_min = -half.z
+        + if dir_local.z < -1e-3 {
+            dir_local.z * lookahead - 0.15
+        } else {
+            0.0
+        };
+    let z_max = half.z
+        + if dir_local.z > 1e-3 {
+            dir_local.z * lookahead + 0.15
+        } else {
+            0.0
+        };
 
     let max_reach = f64::from(half.x.hypot(half.z)) + f64::from(lookahead) + 0.5;
     let min_bx = (chassis.pos.x - max_reach).floor() as i32;
@@ -3211,6 +3465,10 @@ fn collect_ram_swept_blocks(
                 0.0,
                 z as f32 + 0.5 - chassis.pos.z as f32,
             );
+            let progress = rel_horiz.dot(dir);
+            if progress <= 0.0 {
+                continue;
+            }
             let local = inv_rot * rel_horiz;
             if local.x < x_min || local.x > x_max || local.z < z_min || local.z > z_max {
                 continue;
@@ -3226,7 +3484,6 @@ fn collect_ram_swept_blocks(
             let climb_ref_y = chassis.pos.y.max(tread_y);
             let min_by = (chassis.pos.y.min(tread_y) + 0.25).floor() as i32;
             let max_by = (climb_ref_y + 1.85).floor() as i32;
-            let progress = rel_horiz.dot(dir);
 
             for by in min_by..=max_by {
                 if f64::from(by) + 1.0 <= chassis.pos.y.min(tread_y) + 0.25 {
@@ -3615,7 +3872,9 @@ pub struct VehicleStepAux<'w> {
     supply_zones: Option<Res<'w, SupplyZones>>,
 }
 
-/// Advances rocket-pod resupply (`PodSwap` or `PerTube`), returning `true` when reload finishes.
+/// Advances rocket-pod resupply: manual `O` reload (`PodSwap` or `PerTube`) AND
+/// automatic timed replenishment (`5.0 s` after last shot when slow `< 1.0 m/s`),
+/// returning `true` when the launcher reaches full capacity.
 fn tick_pod_reload(
     v: &mut Vehicle,
     spec: &VehicleSpec,
@@ -3623,9 +3882,7 @@ fn tick_pod_reload(
     supply_zones: Option<&SupplyZones>,
     dt: f32,
 ) -> bool {
-    if !v.pod_reload_active {
-        return false;
-    }
+    sync_rocket_tube_mask(v, spec);
     let Some(pod_reload) = spec
         .indirect_fire
         .as_ref()
@@ -3634,66 +3891,355 @@ fn tick_pod_reload(
         v.pod_reload_active = false;
         v.pod_reload_progress = 0.0;
         v.pod_tube_timer_s = 0.0;
+        v.passive_reload_accum_s = 0.0;
         return false;
     };
-    let in_supply = supply_zones
-        .is_some_and(|sz| is_near_supply_zone(v.chassis.pos, &sz.0, pod_reload.supply_radius_m));
-    if v.damage.knocked_out
-        || v.damage.is_rocket_pod_disabled(spec)
-        || horiz_speed > 0.5
-        || !in_supply
-    {
-        v.pod_reload_active = false;
-        v.pod_reload_progress = 0.0;
-        v.pod_tube_timer_s = 0.0;
+
+    if v.pod_reload_active {
+        let in_supply = supply_zones.is_some_and(|sz| {
+            is_near_supply_zone(v.chassis.pos, &sz.0, pod_reload.supply_radius_m)
+        });
+        if v.damage.knocked_out
+            || v.damage.is_rocket_pod_disabled(spec)
+            || horiz_speed > 0.5
+            || !in_supply
+        {
+            v.pod_reload_active = false;
+            v.pod_reload_progress = 0.0;
+            v.pod_tube_timer_s = 0.0;
+            v.passive_reload_accum_s = 0.0;
+            return false;
+        }
+        let (cur, cap) = rocket_pod_ammo_totals(v);
+        if cap == 0 || cur >= cap {
+            v.pod_reload_active = false;
+            v.pod_reload_progress = 0.0;
+            v.pod_tube_timer_s = 0.0;
+            v.passive_reload_accum_s = 0.0;
+            v.rocket_fire_seq = 0;
+            v.rocket_tube_mask = initial_rocket_tube_mask(spec, cap);
+            return true;
+        }
+        match pod_reload.reload_mode {
+            PodReloadMode::PodSwap => {
+                let dur = pod_reload.pod_reload_s.max(0.1);
+                v.pod_reload_progress = (v.pod_reload_progress + dt / dur).min(1.0);
+                if v.pod_reload_progress >= 1.0 - 1e-5 {
+                    let _ = add_rocket_pod_ammo(v, cap.saturating_sub(cur));
+                    let new_cur = rocket_pod_ammo_totals(v).0;
+                    v.rocket_tube_mask = initial_rocket_tube_mask(spec, new_cur);
+                    v.pod_reload_active = false;
+                    v.pod_reload_progress = 0.0;
+                    v.pod_tube_timer_s = 0.0;
+                    v.passive_reload_accum_s = 0.0;
+                    v.rocket_fire_seq = 0;
+                    return true;
+                }
+            }
+            PodReloadMode::PerTube => {
+                let tube_s = pod_reload.pod_reload_s.max(0.1);
+                v.pod_tube_timer_s += dt;
+                while v.pod_tube_timer_s + 1e-5 >= tube_s {
+                    v.pod_tube_timer_s = (v.pod_tube_timer_s - tube_s).max(0.0);
+                    if refill_one_rocket_tube(v, spec) == 0 {
+                        break;
+                    }
+                }
+                let (new_cur, new_cap) = rocket_pod_ammo_totals(v);
+                v.pod_reload_progress = if new_cap > 0 {
+                    (f32::from(new_cur) / f32::from(new_cap)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if new_cur >= new_cap {
+                    v.pod_reload_active = false;
+                    v.pod_reload_progress = 0.0;
+                    v.pod_tube_timer_s = 0.0;
+                    v.passive_reload_accum_s = 0.0;
+                    v.rocket_fire_seq = 0;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Automatic timed replenishment (does not lock movement or block firing).
+    if primary_rocket_pod_grid(spec).is_none() {
         return false;
     }
     let (cur, cap) = rocket_pod_ammo_totals(v);
-    if cap == 0 || cur >= cap {
-        v.pod_reload_active = false;
+    if v.damage.knocked_out
+        || v.damage.is_rocket_pod_disabled(spec)
+        || cap == 0
+        || cur >= cap
+        || horiz_speed >= PASSIVE_POD_RELOAD_MAX_SPEED_MPS
+        || v.active_indirect_order.is_some()
+    {
+        v.passive_reload_accum_s = 0.0;
         v.pod_reload_progress = 0.0;
-        v.pod_tube_timer_s = 0.0;
-        v.rocket_fire_seq = 0;
-        return true;
+        return false;
     }
-    match pod_reload.reload_mode {
-        PodReloadMode::PodSwap => {
-            let dur = pod_reload.pod_reload_s.max(0.1);
-            v.pod_reload_progress = (v.pod_reload_progress + dt / dur).min(1.0);
-            if v.pod_reload_progress >= 1.0 - 1e-5 {
-                let _ = add_rocket_pod_ammo(v, cap.saturating_sub(cur));
-                v.pod_reload_active = false;
-                v.pod_reload_progress = 0.0;
-                v.pod_tube_timer_s = 0.0;
-                v.rocket_fire_seq = 0;
-                return true;
+
+    let now_s = (v.tick_counter as f32) * FIXED_TICK_DT_S;
+    if !v.last_fire_s.is_finite() || v.last_fire_s > now_s {
+        v.last_fire_s = now_s;
+    }
+    if (now_s - v.last_fire_s) + 1e-4 < PASSIVE_POD_RELOAD_IDLE_S {
+        v.passive_reload_accum_s = 0.0;
+        v.pod_reload_progress = 0.0;
+        return false;
+    }
+
+    let near_supply = supply_zones
+        .is_some_and(|sz| is_near_supply_zone(v.chassis.pos, &sz.0, PASSIVE_POD_SUPPLY_RADIUS_M));
+    let per_rocket_s = match pod_reload.reload_mode {
+        PodReloadMode::PerTube => {
+            let supply_rate = pod_reload.pod_reload_s.max(0.5);
+            if near_supply {
+                supply_rate
+            } else {
+                (supply_rate * 5.0).max(4.0)
             }
         }
-        PodReloadMode::PerTube => {
-            let tube_s = pod_reload.pod_reload_s.max(0.1);
-            v.pod_tube_timer_s += dt;
-            while v.pod_tube_timer_s + 1e-5 >= tube_s {
-                v.pod_tube_timer_s = (v.pod_tube_timer_s - tube_s).max(0.0);
-                if add_rocket_pod_ammo(v, 1) == 0 {
-                    break;
+        PodReloadMode::PodSwap => {
+            if near_supply {
+                4.0
+            } else {
+                12.0
+            }
+        }
+    };
+
+    v.passive_reload_accum_s += dt;
+    while v.passive_reload_accum_s + 1e-5 >= per_rocket_s {
+        v.passive_reload_accum_s = (v.passive_reload_accum_s - per_rocket_s).max(0.0);
+        if refill_one_rocket_tube(v, spec) == 0 {
+            break;
+        }
+    }
+    let (new_cur, new_cap) = rocket_pod_ammo_totals(v);
+    if new_cur >= new_cap {
+        v.passive_reload_accum_s = 0.0;
+        v.pod_reload_progress = 0.0;
+        v.rocket_fire_seq = 0;
+        true
+    } else {
+        v.pod_reload_progress = (v.passive_reload_accum_s / per_rocket_s).clamp(0.0, 1.0);
+        false
+    }
+}
+
+/// Solves exact drag-aware low-angle direct-fire pitch (`[-5 deg .. +45 deg]`) for a single
+/// muzzle velocity `v0`, accounting for barrel length offset and uphill/downhill `target_y`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_direct_ballistic_pitch_for_v0(
+    v0: f32,
+    drag_coeff: f32,
+    motor: Option<&sector0_data::ammo::RocketMotorDef>,
+    pivot_y: f32,
+    barrel_len_m: f32,
+    target_range_xz: f32,
+    target_y: f32,
+    max_time_s: f32,
+) -> Option<f32> {
+    if !v0.is_finite()
+        || v0 <= 1.0
+        || !drag_coeff.is_finite()
+        || drag_coeff < 0.0
+        || !pivot_y.is_finite()
+        || !barrel_len_m.is_finite()
+        || !target_range_xz.is_finite()
+        || target_range_xz < 1.0
+        || !target_y.is_finite()
+    {
+        return None;
+    }
+    let min_pitch = (-5.0_f32).to_radians();
+    let max_pitch = 45.0_f32.to_radians();
+    let max_time = max_time_s.clamp(12.0, 65.0);
+    let b_len = barrel_len_m.max(0.0);
+
+    let eval_range = |pitch: f32| -> Option<f32> {
+        let start_y = pivot_y + b_len * pitch.sin();
+        let sample = simulate_ballistic_2d(
+            v0,
+            pitch,
+            drag_coeff,
+            motor,
+            start_y,
+            target_y,
+            max_time,
+            CANONICAL_DT_S,
+        )?;
+        Some(b_len * pitch.cos() + sample.range_m)
+    };
+
+    const INV_PHI: f32 = 0.618_034;
+    let mut g_lo = min_pitch;
+    let mut g_hi = max_pitch;
+    let mut c = g_hi - INV_PHI * (g_hi - g_lo);
+    let mut d = g_lo + INV_PHI * (g_hi - g_lo);
+    let mut fc = eval_range(c).unwrap_or(-1.0);
+    let mut fd = eval_range(d).unwrap_or(-1.0);
+    for _ in 0..14 {
+        if fc < 0.0 && fd < 0.0 {
+            g_lo = c;
+            c = d;
+            fc = fd;
+            d = g_lo + INV_PHI * (g_hi - g_lo);
+            fd = eval_range(d).unwrap_or(-1.0);
+        } else if fc > fd {
+            g_hi = d;
+            d = c;
+            fd = fc;
+            c = g_hi - INV_PHI * (g_hi - g_lo);
+            fc = eval_range(c).unwrap_or(-1.0);
+        } else {
+            g_lo = c;
+            c = d;
+            fc = fd;
+            d = g_lo + INV_PHI * (g_hi - g_lo);
+            fd = eval_range(d).unwrap_or(-1.0);
+        }
+    }
+    let theta_opt = 0.5 * (g_lo + g_hi);
+    let max_range = eval_range(theta_opt)?;
+    if target_range_xz > max_range + 0.5 {
+        return None;
+    }
+    if (max_range - target_range_xz).abs() <= 0.1 {
+        return Some(theta_opt);
+    }
+
+    if target_y > pivot_y + 0.05 {
+        let eval_y_at_target_x = |pitch: f32| -> Option<f32> {
+            let start_y = pivot_y + b_len * pitch.sin();
+            let req_r = f64::from((target_range_xz - b_len * pitch.cos()).max(0.5));
+            let p = f64::from(pitch);
+            let s0 = f64::from(v0);
+            let mut state = ProjectileState::new(
+                glam::DVec3::new(0.0, f64::from(start_y), 0.0),
+                glam::DVec3::new(0.0, s0 * p.sin(), -s0 * p.cos()),
+                drag_coeff,
+            );
+            if let Some(m) = motor {
+                state = state.with_rocket_motor(m.burn_time_s, m.thrust_accel_mps2);
+            }
+            let max_steps = (f64::from(max_time) / f64::from(CANONICAL_DT_S)).ceil() as usize;
+            for _ in 0..max_steps {
+                let (prev, cur) = step_guided_projectile(&mut state, CANONICAL_DT_S, None);
+                let r_prev = -prev.z;
+                let r_cur = -cur.z;
+                if r_cur >= req_r && r_cur > r_prev {
+                    let alpha = ((req_r - r_prev) / (r_cur - r_prev)).clamp(0.0, 1.0);
+                    return Some((prev.y + alpha * (cur.y - prev.y)) as f32);
                 }
             }
-            let (new_cur, new_cap) = rocket_pod_ammo_totals(v);
-            v.pod_reload_progress = if new_cap > 0 {
-                (f32::from(new_cur) / f32::from(new_cap)).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            if new_cur >= new_cap {
-                v.pod_reload_active = false;
-                v.pod_reload_progress = 0.0;
-                v.pod_tube_timer_s = 0.0;
-                v.rocket_fire_seq = 0;
-                return true;
+            None
+        };
+        let mut lo = min_pitch;
+        let mut hi = theta_opt;
+        for _ in 0..20 {
+            let mid = 0.5 * (lo + hi);
+            match eval_y_at_target_x(mid) {
+                Some(y) if (y - target_y).abs() <= 0.05 => return Some(mid),
+                Some(y) if y < target_y => lo = mid,
+                Some(_) => hi = mid,
+                None => lo = mid,
             }
         }
+        return Some(0.5 * (lo + hi));
     }
-    false
+
+    let mut lo = min_pitch;
+    let mut hi = theta_opt;
+    if let Some(r_lo) = eval_range(lo)
+        && target_range_xz <= r_lo
+    {
+        return Some(lo);
+    }
+    for _ in 0..20 {
+        let mid = 0.5 * (lo + hi);
+        match eval_range(mid) {
+            Some(r) if (r - target_range_xz).abs() <= 0.05 => return Some(mid),
+            Some(r) if r < target_range_xz => lo = mid,
+            Some(_) => hi = mid,
+            None => lo = mid,
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
+/// Solves direct-fire LRF pitch and effective propellant charge index, preferring the active
+/// charge and automatically stepping to the lowest reachable charge when outranged.
+pub(crate) fn solve_lrf_direct_fire(
+    shell: &sector0_data::ammo::ShellDef,
+    active_charge_index: u8,
+    pivot_y: f32,
+    barrel_len_m: f32,
+    target_range_xz: f32,
+    target_y: f32,
+) -> Option<(f32, u8)> {
+    let max_time = if shell.max_flight_time_s.is_finite() && shell.max_flight_time_s > 0.0 {
+        shell.max_flight_time_s.max(25.0)
+    } else {
+        45.0
+    };
+    if !shell.propellant_charges.is_empty() {
+        let cur_idx =
+            usize::from(active_charge_index).min(shell.propellant_charges.len().saturating_sub(1));
+        if let Some(cur_charge) = shell.propellant_charges.get(cur_idx)
+            && let Some(pitch) = solve_direct_ballistic_pitch_for_v0(
+                cur_charge.muzzle_velocity_mps,
+                shell.drag_coeff,
+                shell.rocket_motor.as_ref(),
+                pivot_y,
+                barrel_len_m,
+                target_range_xz,
+                target_y,
+                max_time,
+            )
+        {
+            return Some((pitch, cur_idx as u8));
+        }
+        for (idx, charge) in shell.propellant_charges.iter().enumerate() {
+            if idx == cur_idx {
+                continue;
+            }
+            if let Some(pitch) = solve_direct_ballistic_pitch_for_v0(
+                charge.muzzle_velocity_mps,
+                shell.drag_coeff,
+                shell.rocket_motor.as_ref(),
+                pivot_y,
+                barrel_len_m,
+                target_range_xz,
+                target_y,
+                max_time,
+            ) {
+                return Some((pitch, idx as u8));
+            }
+        }
+        return None;
+    }
+
+    let v0 = shell
+        .rocket_motor
+        .as_ref()
+        .map(|m| m.exit_velocity_mps)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(shell.muzzle_velocity_mps);
+    let pitch = solve_direct_ballistic_pitch_for_v0(
+        v0,
+        shell.drag_coeff,
+        shell.rocket_motor.as_ref(),
+        pivot_y,
+        barrel_len_m,
+        target_range_xz,
+        target_y,
+        max_time,
+    )?;
+    Some((pitch, active_charge_index))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3818,8 +4364,8 @@ pub fn step_vehicles(
         };
 
         v.tick_counter = v.tick_counter.wrapping_add(1);
-        let speed = v.chassis.vel.length() as f32;
-        if !v.damage.knocked_out && speed > 0.75 {
+        let ram_horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
+        if !v.damage.knocked_out && ram_horiz_speed.is_finite() && ram_horiz_speed > 0.75 {
             let swept = collect_ram_swept_blocks(
                 spec,
                 &v.chassis,
@@ -3836,12 +4382,13 @@ pub fn step_vehicles(
                 &mut step_aux.tick_broken,
                 &mut sets,
                 spec.mobility.mass_tons,
-                speed,
+                ram_horiz_speed,
                 &swept,
             );
             if loss > 0.0 {
-                let keep = ((speed - loss).max(0.0) / speed) as f64;
-                v.chassis.vel *= keep;
+                let keep = ((ram_horiz_speed - loss).max(0.0) / ram_horiz_speed) as f64;
+                v.chassis.vel.x *= keep;
+                v.chassis.vel.z *= keep;
             }
         }
 
@@ -4166,23 +4713,52 @@ pub fn step_vehicles(
         // Apply LRF FCS automatic ballistic elevation lead for the currently chambered main shell.
         if let Some(zero_m) = v.lrf_zero_m
             && !firepower.optics_damaged
-            && let Some(loaded_shell) = spec
-                .weapons
-                .iter()
-                .find(|w| w.role.is_primary())
-                .and_then(|w| {
-                    w.ammo_ids
-                        .get(usize::from(v.loaded_ammo_slot))
-                        .or_else(|| w.ammo_ids.first())
-                })
+            && indirect_slew_target.is_none()
+            && v.manual_quadrant_target.is_none()
+            && let Some(primary_w) = spec.weapons.iter().find(|w| w.role.is_primary())
+            && let Some(loaded_shell) = primary_w
+                .ammo_ids
+                .get(usize::from(v.loaded_ammo_slot))
+                .or_else(|| primary_w.ammo_ids.first())
                 .and_then(|id| spec.find_shell(id))
         {
-            let elev_rad =
-                compute_ballistic_elevation_rad(zero_m, loaded_shell.muzzle_velocity_mps, 9.81);
-            if elev_rad > 1e-5 {
-                let d = turret_aim - turret_pivot;
-                let delta_xz = d.x.hypot(d.z).max(1.0);
-                turret_aim.y += delta_xz * f64::from(elev_rad.tan());
+            let d = turret_aim - turret_pivot;
+            let delta_xz = d.x.hypot(d.z).max(1.0);
+            let los_pitch = (d.y / delta_xz).atan() as f32;
+            let use_drag_solver = !loaded_shell.propellant_charges.is_empty()
+                || spec.vehicle_class != VehicleClass::Mbt
+                || loaded_shell.rocket_motor.is_some();
+            if use_drag_solver {
+                let pitch_pivot_u = geo
+                    .find_bone(&spec.turret.pitch_bone)
+                    .map(|b| glam::Vec3::from_array(b.pivot))
+                    .unwrap_or(glam::Vec3::ZERO);
+                let barrel_len_m = (glam::Vec3::from_array(primary_w.muzzle_pos) - pitch_pivot_u)
+                    .length()
+                    / spec.units_per_meter.max(1.0);
+                let target_range_xz = (zero_m * los_pitch.cos()).max(1.0);
+                let target_y = turret_pivot.y as f32 + zero_m * los_pitch.sin();
+                if let Some((solved_pitch, chosen_charge)) = solve_lrf_direct_fire(
+                    loaded_shell,
+                    v.active_charge_index,
+                    turret_pivot.y as f32,
+                    barrel_len_m,
+                    target_range_xz,
+                    target_y,
+                ) && solved_pitch.is_finite()
+                {
+                    if !loaded_shell.propellant_charges.is_empty() {
+                        v.active_charge_index = chosen_charge;
+                    }
+                    turret_aim.y = turret_pivot.y + delta_xz * f64::from(solved_pitch.tan());
+                }
+            } else {
+                let elev_rad =
+                    compute_ballistic_elevation_rad(zero_m, loaded_shell.muzzle_velocity_mps, 9.81);
+                if elev_rad > 1e-5 {
+                    let solved_pitch = (los_pitch + elev_rad).clamp(-0.9, 1.2);
+                    turret_aim.y = turret_pivot.y + delta_xz * f64::from(solved_pitch.tan());
+                }
             }
         }
 
@@ -4525,9 +5101,14 @@ pub fn step_vehicles(
             let Some(bmat) = bones.get(&w.parent_bone) else {
                 continue;
             };
-            let muzzle_local_u = w.rocket_pod_grid.as_ref().map_or(w.muzzle_pos, |grid| {
-                compute_rocket_tube_muzzle_u(grid, v.rocket_fire_seq)
-            });
+            let fired_rocket_slot = w
+                .rocket_pod_grid
+                .as_ref()
+                .map(|grid| select_next_loaded_rocket_tube(&v, grid));
+            let muzzle_local_u = match (w.rocket_pod_grid.as_ref(), fired_rocket_slot) {
+                (Some(grid), Some((_, tube_idx))) => rocket_tube_muzzle_u_by_index(grid, tube_idx),
+                _ => w.muzzle_pos,
+            };
             let origin_f = bmat.transform_point3(glam::Vec3::from_array(muzzle_local_u));
             let dir_f = bmat
                 .transform_vector3(glam::Vec3::from_array(w.muzzle_dir))
@@ -4615,8 +5196,16 @@ pub fn step_vehicles(
                 continue;
             };
 
-            if w.rocket_pod_grid.is_some() {
-                v.rocket_fire_seq = v.rocket_fire_seq.wrapping_add(1);
+            if let Some((fired_seq, tube_idx)) = fired_rocket_slot {
+                if tube_idx < 64 {
+                    v.rocket_tube_mask &= !(1_u64 << tube_idx);
+                }
+                v.rocket_fire_seq = fired_seq.wrapping_add(1);
+                v.last_fire_s = (v.tick_counter as f32) * FIXED_TICK_DT_S;
+                v.passive_reload_accum_s = 0.0;
+                if !v.pod_reload_active {
+                    v.pod_reload_progress = 0.0;
+                }
             }
 
             // Barrel-in-wall guard: raycast from gun pivot to muzzle so barrels poked into solid
@@ -4759,10 +5348,18 @@ pub fn step_vehicles(
                     .indirect_fire
                     .as_ref()
                     .and_then(|i| i.backblast.as_ref())
-                    && let Some(bb) = PendingBackblast::from_def(v.id, &bones, bb_def, 1.0)
-                    && let Some(pending_bb) = step_aux.pending_backblasts.as_deref_mut()
                 {
-                    pending_bb.0.push(bb);
+                    let bb_local_pos = if w.rocket_pod_grid.is_some() {
+                        [muzzle_local_u[0], muzzle_local_u[1], bb_def.pos[2]]
+                    } else {
+                        bb_def.pos
+                    };
+                    if let Some(bb) =
+                        PendingBackblast::from_def_with_pos(v.id, &bones, bb_def, bb_local_pos, 1.0)
+                        && let Some(pending_bb) = step_aux.pending_backblasts.as_deref_mut()
+                    {
+                        pending_bb.0.push(bb);
+                    }
                 }
             }
 
@@ -4780,6 +5377,7 @@ pub fn step_vehicles(
                 None
             };
 
+            let shell_caliber_mm = spawn_shell.caliber_mm;
             let mut spawn_req = PendingProjectileSpawn::from_shell(
                 v.id,
                 shooter_player,
@@ -4791,6 +5389,28 @@ pub fn step_vehicles(
             spawn_req.owner_team_id = v.team_id;
             spawn_req.guidance = active_guidance;
             projectiles.write(spawn_req);
+
+            if w.role.is_primary()
+                && w.role != WeaponRole::MlrsLauncher
+                && shell_caliber_mm >= 100.0
+            {
+                let has_muzzle_brake = w.role == WeaponRole::ArtilleryHowitzer;
+                let base_tnt = muzzle_blast_tnt_eq_kg(shell_caliber_mm, has_muzzle_brake);
+                let tnt_eq_kg = (base_tnt * charge_recoil_scale.clamp(0.35, 1.0)).max(0.05);
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+                        origin: spawn_origin.to_array(),
+                        tnt_eq_kg,
+                        dir: dir_f.to_array(),
+                        directivity: 0.65,
+                        source_kind: BLAST_SOURCE_CANNON_MUZZLE,
+                        max_radius_m: 95.0,
+                        emitted_tick: v.tick_counter,
+                    }),
+                );
+            }
 
             if w.role.is_primary() && indirect_shot.is_some() {
                 let mut emit_salvo_away = false;
@@ -4846,6 +5466,20 @@ pub fn step_vehicles(
                         kind: VehicleCueKind::CookoffPop,
                         pos: pop_pos.to_array(),
                         intensity: 0.85,
+                    }),
+                );
+                let pop_tnt = 1.5_f32;
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+                        origin: pop_pos.to_array(),
+                        tnt_eq_kg: pop_tnt,
+                        dir: [0.0, 1.0, 0.0],
+                        directivity: 0.0,
+                        source_kind: BLAST_SOURCE_EXPLOSION,
+                        max_radius_m: explosion_blast_max_radius_m(pop_tnt),
+                        emitted_tick: v.tick_counter,
                     }),
                 );
             }

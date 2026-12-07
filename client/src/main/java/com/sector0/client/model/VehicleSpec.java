@@ -678,8 +678,20 @@ public record VehicleSpec(
 		String parentBone,
 		float[] eyePos,
 		float[] seatPos,
-		String opticId
+		String opticId,
+		boolean isEnclosed
 	) {
+		public SeatDef(
+			String id,
+			SeatRole role,
+			String parentBone,
+			float[] eyePos,
+			float[] seatPos,
+			String opticId
+		) {
+			this(id, role, parentBone, eyePos, seatPos, opticId, true);
+		}
+
 		public SeatDef {
 			id = Objects.requireNonNull(id, "id");
 			role = Objects.requireNonNull(role, "role");

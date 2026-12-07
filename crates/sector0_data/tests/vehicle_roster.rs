@@ -438,6 +438,24 @@ fn artillery_and_mlrs_packs_validate_with_zero_dropped_keys() {
     assert!(grad_rocket.kind.is_explosive());
     assert!(grad_rocket.rocket_motor.is_some());
     assert_eq!(grad.optics[0].reticle_style, ReticleStyle::MlrsQuadrant);
+    let grad_driver = grad
+        .seats
+        .iter()
+        .find(|s| s.id == "driver_main")
+        .expect("bm21_grad must define driver_main seat");
+    let grad_gunner = grad
+        .seats
+        .iter()
+        .find(|s| s.id == "gunner_override")
+        .expect("bm21_grad must define gunner_override seat");
+    assert!(
+        grad_driver.is_enclosed,
+        "bm21_grad driver_main must default to enclosed"
+    );
+    assert!(
+        !grad_gunner.is_enclosed,
+        "bm21_grad exterior gunner_override seat must be is_enclosed == false"
+    );
 
     // 4. M142 HIMARS (wheeled 6x6 MLRS, multi-target GMLRS, 2x3 pod swap, zero engine_deck)
     let (geo, himars, raw) = load_vehicle_pack("m142_himars");

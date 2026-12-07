@@ -28,10 +28,10 @@ public abstract class VideoSettingsScreenMixin extends OptionsSubScreen {
 		if (this.list == null) {
 			return;
 		}
-		this.list.addHeader(Component.literal("Sector-0 Shaders"));
+		this.list.addHeader(Component.literal("Шейдеры Sector-0"));
 		this.list.addBig(
 			Button.builder(
-				Component.literal("Sector-0 Shaders: " + Sector0ShaderConfig.summaryLabel() + "..."),
+				Component.literal("Шейдеры Sector-0: " + Sector0ShaderConfig.summaryLabel() + "..."),
 				btn -> {
 					Minecraft mc = this.minecraft;
 					if (mc != null) {

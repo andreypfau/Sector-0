@@ -211,22 +211,35 @@ pub fn is_near_supply_zone(pos: DVec3, zones: &[DVec3], radius_m: f32) -> bool {
     })
 }
 
-/// Computes the bone-local `.geo.json` muzzle coordinates (in model units `u`) for rocket tube `seq`.
-pub fn compute_rocket_tube_muzzle_u(grid: &RocketPodGridDef, seq: usize) -> [f32; 3] {
+/// Resolves the physical tube index (`0..rows*cols`) for launch sequence step `seq`.
+pub fn rocket_tube_index_for_seq(grid: &RocketPodGridDef, seq: usize) -> usize {
     let rows = usize::from(grid.rows).max(1);
     let cols = usize::from(grid.cols).max(1);
     let total = rows.saturating_mul(cols).max(1);
-    let tube_idx = if !grid.fire_order.is_empty() {
+    if !grid.fire_order.is_empty() {
         usize::from(grid.fire_order[seq % grid.fire_order.len()]) % total
     } else {
         seq % total
-    };
-    let row = tube_idx / cols;
-    let col = tube_idx % cols;
+    }
+}
+
+/// Computes the bone-local `.geo.json` muzzle coordinates (in model units `u`) for physical `tube_idx`.
+pub fn rocket_tube_muzzle_u_by_index(grid: &RocketPodGridDef, tube_idx: usize) -> [f32; 3] {
+    let rows = usize::from(grid.rows).max(1);
+    let cols = usize::from(grid.cols).max(1);
+    let total = rows.saturating_mul(cols).max(1);
+    let idx = tube_idx % total;
+    let row = idx / cols;
+    let col = idx % cols;
     let local = Vec3::from_array(grid.origin_u)
         + Vec3::from_array(grid.col_step_u) * (col as f32)
         + Vec3::from_array(grid.row_step_u) * (row as f32);
     local.to_array()
+}
+
+/// Computes the bone-local `.geo.json` muzzle coordinates (in model units `u`) for rocket tube `seq`.
+pub fn compute_rocket_tube_muzzle_u(grid: &RocketPodGridDef, seq: usize) -> [f32; 3] {
+    rocket_tube_muzzle_u_by_index(grid, rocket_tube_index_for_seq(grid, seq))
 }
 
 /// Constructs [`ActiveGuidance`] for guided artillery / GMLRS projectiles with deterministic CEP bias.

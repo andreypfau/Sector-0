@@ -320,7 +320,8 @@ public final class VehicleSpecLoader {
 			str(o, "parent_bone"),
 			vec(o, "eye_pos", 3),
 			vec(o, "seat_pos", 3),
-			optStr(o, "optic_id")
+			optStr(o, "optic_id"),
+			optBool(o, "is_enclosed", true)
 		);
 	}
 

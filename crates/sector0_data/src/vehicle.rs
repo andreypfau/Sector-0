@@ -84,6 +84,8 @@ pub struct SeatDef {
     pub seat_pos: [f32; 3],
     #[serde(default)]
     pub optic_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub is_enclosed: bool,
 }
 
 /// First-person optic station with zoom steps and sensor capabilities.

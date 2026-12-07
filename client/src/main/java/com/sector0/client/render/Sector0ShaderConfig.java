@@ -15,10 +15,10 @@ import net.fabricmc.loader.api.FabricLoader;
  */
 public final class Sector0ShaderConfig {
 	public enum ShaderTier {
-		OFF("Off (Vanilla)", "0.0 ms", null, 0, false, false),
-		LOW("Low (Potato)", "< 0.6 ms", "cinema_low", 0, false, false),
-		MEDIUM("Medium (Balanced)", "< 1.4 ms", "cinema_medium", 5, true, false),
-		HIGH("High (Tactical Ultra)", "< 2.5 ms", "cinema_high", 8, true, true);
+		OFF("Выкл (Ванилла)", "0.0 мс", null, 0, false, false),
+		LOW("Низкий", "< 0.6 мс", "cinema_low", 0, false, false),
+		MEDIUM("Средний", "< 1.4 мс", "cinema_medium", 5, true, false),
+		HIGH("Высокий (Ультра)", "< 2.5 мс", "cinema_high", 8, true, true);
 
 		private final String label;
 		private final String budgetHint;

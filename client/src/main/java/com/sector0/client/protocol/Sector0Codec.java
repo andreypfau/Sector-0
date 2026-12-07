@@ -1,6 +1,7 @@
 package com.sector0.client.protocol;
 
 import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
+import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
@@ -417,6 +418,16 @@ public final class Sector0Codec {
 				w.writeU8Checked("side_cells", m.sideCells());
 				w.writeBytes("zlib_payload", m.zlibPayload(), Sector0Limits.MAX_MAP_TILE_BYTES);
 			}
+			case BlastWaveEvent m -> {
+				w.writeU8(0x1B);
+				w.writeVec3d("origin", m.origin());
+				w.writeF32("tnt_eq_kg", validateNonNegative("tnt_eq_kg", m.tntEqKg()));
+				w.writeVec3f("dir", m.dir());
+				w.writeF32("directivity", validateNonNegative("directivity", m.directivity()));
+				w.writeU8(validateTagMax("source_kind", m.sourceKind(), 2));
+				w.writeF32("max_radius_m", validateNonNegative("max_radius_m", m.maxRadiusM()));
+				w.writeU32(m.emittedTick());
+			}
 		}
 		return w.finish();
 	}
@@ -551,6 +562,15 @@ public final class Sector0Codec {
 				r.readU8(),
 				r.readBytes("zlib_payload", Sector0Limits.MAX_MAP_TILE_BYTES)
 			);
+			case 0x1B -> new BlastWaveEvent(
+				r.readVec3d("origin"),
+				validateNonNegative("tnt_eq_kg", r.readF32("tnt_eq_kg")),
+				r.readVec3f("dir"),
+				validateNonNegative("directivity", r.readF32("directivity")),
+				validateTagMax("source_kind", r.readU8(), 2),
+				validateNonNegative("max_radius_m", r.readF32("max_radius_m")),
+				r.readU32()
+			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -617,6 +637,7 @@ public final class Sector0Codec {
 		w.writeF32("pod_reload_progress", validateUnitProgress("pod_reload_progress", m.podReloadProgress()));
 		w.writeU8Checked("active_charge_index", m.activeChargeIndex());
 		w.writeU8Checked("remaining_salvo_rounds", m.remainingSalvoRounds());
+		w.writeU64(m.rocketTubeMask());
 	}
 
 	private static VehicleState decodeVehicleState(Reader r) throws Sector0ProtocolException {
@@ -670,7 +691,8 @@ public final class Sector0Codec {
 			r.readF32("steer_angle_rad"),
 			validateUnitProgress("pod_reload_progress", r.readF32("pod_reload_progress")),
 			r.readU8(),
-			r.readU8()
+			r.readU8(),
+			r.readU64()
 		);
 	}
 

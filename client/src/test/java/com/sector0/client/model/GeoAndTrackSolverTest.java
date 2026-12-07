@@ -11,6 +11,7 @@ import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver.RigPose;
+import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.Sector0WorldRenderer;
@@ -383,6 +384,8 @@ class GeoAndTrackSolverTest {
 
 		// 2. BM-21 Grad: outriggers lower -8.5u, cab shields fold down, front wheels steer + spin + suspend.
 		VehicleAssets grad = registry.get("bm21_grad");
+		assertTrue(grad.spec().findSeat("driver_main").orElseThrow().isEnclosed(), "bm21_grad driver_main must default enclosed");
+		assertFalse(grad.spec().findSeat("gunner_override").orElseThrow().isEnclosed(), "bm21_grad gunner_override must be exposed");
 		Map<String, Matrix4f> gradRest = VehicleRigSolver.solveHullLocalBones(
 			grad.geo(), grad.spec(), RigPose.rest(), 0.0f, 0.0f, 0.0f
 		);
@@ -524,6 +527,16 @@ class GeoAndTrackSolverTest {
 		);
 		GeoBone craneBone = himars.geo().findBone("reload_crane").orElseThrow();
 		GeoBone podBone = himars.geo().findBone("rocket_pod_6").orElseThrow();
+		assertEquals("launcher_boom", craneBone.parent(), "HIMARS reload_crane must be parented to launcher_boom");
+		assertTrue(himars.spec().findSeat("driver_main").orElseThrow().isEnclosed(), "m142_himars driver_main must default enclosed");
+		// Verify reload_crane elevates integrally with launcher_boom when turretPitchRad > 0.
+		Vector3f craneFrontGeo = new Vector3f(0.0f, craneBone.pivot()[1], 5.0f);
+		Vector3f craneFrontFlat = himarsCraneRest.get("reload_crane").transformPosition(new Vector3f(craneFrontGeo));
+		Vector3f craneFrontElevated = himarsDeployed.get("reload_crane").transformPosition(new Vector3f(craneFrontGeo));
+		assertTrue(
+			craneFrontElevated.y > craneFrontFlat.y + 0.5f,
+			"reload_crane must elevate integrally with launcher_boom, flat=" + craneFrontFlat + " elevated=" + craneFrontElevated
+		);
 		Vector3f craneEndGeo = new Vector3f(0.0f, craneBone.pivot()[1], 2.2f);
 		Vector3f craneEndRest = himarsCraneRest.get("reload_crane").transformPosition(new Vector3f(craneEndGeo));
 		Vector3f craneEndMid = himarsCraneMid.get("reload_crane").transformPosition(new Vector3f(craneEndGeo));
@@ -577,8 +590,25 @@ class GeoAndTrackSolverTest {
 		float flRestX = himarsRest.get("wheel_fl").transformPosition(new Vector3f(flFwd)).x;
 		float flLiveX = livePose.hullBones().get("wheel_fl").transformPosition(new Vector3f(flFwd)).x;
 		assertTrue(flLiveX > flRestX + 0.15f, "renderer must pass steerAngleRad into rig solver");
-		float podLiveY = livePose.hullBones().get("rocket_pod_6").transformPosition(new Vector3f(podBone.pivot())).y;
-		assertTrue(podLiveY > podRest.y + 0.15f, "renderer must pass podReloadProgress into rig solver");
+		float podTrickleY = livePose.hullBones().get("rocket_pod_6").transformPosition(new Vector3f(podBone.pivot())).y;
+		assertEquals(podRest.y, podTrickleY, 1e-4f,
+			"passive trickle reload (without EXT_FLAG_POD_RELOADING) must not lift HIMARS pod");
+
+		VehicleState himarsPodReloadState = new VehicleState(
+			30, 11, new double[] {0.0, 64.0, 0.0}, new float[3],
+			0f, 0f, 0f, 0f, 0f, 0f, 0f,
+			(byte) 0, 800f, new float[3], new float[3], 0f, 0f, 0f, 0f,
+			new float[0], Optional.empty(), 1.0f, Optional.empty(),
+			0, 0, 6, 0, 0, 0, 0x07, List.of(), 0,
+			new int[] {6}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty(), 0L,
+			Sector0Flags.EXT_FLAG_POD_RELOADING, 1.0f, 0.4f, 0.5f, 0, 0
+		);
+		himarsEntity.applyState(himarsPodReloadState, t0Ms + 100L, t0Ns + 100_000_000L);
+		InterpolatedVehiclePose reloadingPose = Sector0WorldRenderer.interpolatePoseNs(
+			himarsEntity, himars, t0Ns + 600_000_000L
+		);
+		float podLiveY = reloadingPose.hullBones().get("rocket_pod_6").transformPosition(new Vector3f(podBone.pivot())).y;
+		assertTrue(podLiveY > podRest.y + 0.15f, "renderer must pass podReloadProgress into rig solver when EXT_FLAG_POD_RELOADING is set");
 	}
 
 	@Test
@@ -730,6 +760,115 @@ class GeoAndTrackSolverTest {
 			lowerCount++;
 		}
 		assertTrue(lowerCount >= 20, "expected continuous lower roadwheel run, got " + lowerCount);
+	}
+
+	@Test
+	void trackSplineLongTravelDistanceAvoidsPhaseTeleportAndLinkPopping() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleSpec spec = registry.get("m1a2_sepv3_abrams").spec();
+		var side = spec.tracksLeft();
+		int wheelCount = side.roadwheelCenters().size();
+
+		for (float travelDistance : new float[] { 5000.0f, 8500.0f }) {
+			float[] offsets = new float[wheelCount];
+			List<TrackLinkPose> rest = TrackSplineSolver.solve(side, offsets, travelDistance);
+			List<TrackLinkPose> prev = rest;
+
+			// Gradually compress front wheels and droop rear wheels across 20 steps at 20-32+ revolutions.
+			for (int step = 1; step <= 20; step++) {
+				float frac = step / 20.0f;
+				offsets[0] = 5.0f * frac;
+				offsets[1] = 4.0f * frac;
+				offsets[2] = 3.0f * frac;
+				offsets[4] = -2.5f * frac;
+				offsets[5] = -3.5f * frac;
+				offsets[6] = -4.0f * frac;
+				List<TrackLinkPose> cur = TrackSplineSolver.solve(side, offsets, travelDistance);
+				assertEquals(rest.size(), cur.size(), "link count must remain constant under compression at step " + step);
+
+				float maxStepShift = 0.0f;
+				for (int k = 0; k < cur.size(); k++) {
+					TrackLinkPose a = prev.get(k);
+					TrackLinkPose b = cur.get(k);
+					float d = (float) Math.hypot(b.z() - a.z(), b.y() - a.y());
+					maxStepShift = Math.max(maxStepShift, d);
+				}
+				assertTrue(
+					maxStepShift < 0.5f,
+					"link shift per compression increment at travelDistance=" + travelDistance
+						+ " must stay < 0.5 u (no phase teleport), got " + maxStepShift + " at step " + step
+				);
+				prev = cur;
+			}
+
+			// Mid-chassis bump compression at 20-32+ revolutions must keep constant count and < 0.5 u upper-run shift
+			// (old totalLen-modulo phase teleported > 6-11 u across 20-32 revolutions).
+			float[] bumpOffsets = new float[wheelCount];
+			bumpOffsets[1] = 2.0f;
+			bumpOffsets[2] = 3.0f;
+			bumpOffsets[3] = 1.5f;
+			List<TrackLinkPose> bumped = TrackSplineSolver.solve(side, bumpOffsets, travelDistance);
+			assertEquals(rest.size(), bumped.size(), "link count must stay constant over bump");
+			float maxUpperShift = 0.0f;
+			for (int k = 0; k < rest.size(); k++) {
+				TrackLinkPose a = rest.get(k);
+				TrackLinkPose b = bumped.get(k);
+				if (a.y() > 16.0f) {
+					float d = (float) Math.hypot(b.z() - a.z(), b.y() - a.y());
+					maxUpperShift = Math.max(maxUpperShift, d);
+				}
+			}
+			assertTrue(
+				maxUpperShift < 0.5f,
+				"upper return run must not teleport under bump compression at travelDistance=" + travelDistance
+					+ ", got " + maxUpperShift
+			);
+		}
+	}
+
+	@Test
+	void trackSplineIsSmoothAcrossSteepAdjacentWheelHeightDeltas() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleSpec spec = registry.get("m1a2_sepv3_abrams").spec();
+		var side = spec.tracksLeft();
+		int wheelCount = side.roadwheelCenters().size();
+
+		// Sweep wheel #2 across absDy in [0.0 .. 4.0] relative to drooped wheel #3 (-2.0 u),
+		// exercising both sag taper and steep tangent transitions across old absDy=1.0 and 2.5 thresholds.
+		float[] offsets = new float[wheelCount];
+		offsets[3] = -2.0f;
+		offsets[2] = -2.0f;
+		List<TrackLinkPose> prev = TrackSplineSolver.solve(side, offsets, 123.4f);
+
+		float maxPosJump = 0.0f;
+		float maxPitchJumpRad = 0.0f;
+		for (int step = 1; step <= 80; step++) {
+			offsets[2] = -2.0f + step * 0.05f;
+			List<TrackLinkPose> cur = TrackSplineSolver.solve(side, offsets, 123.4f);
+			assertEquals(prev.size(), cur.size(), "link count must stay constant during absDy sweep");
+			for (int k = 0; k < cur.size(); k++) {
+				TrackLinkPose a = prev.get(k);
+				TrackLinkPose b = cur.get(k);
+				float posJump = (float) Math.hypot(b.z() - a.z(), b.y() - a.y());
+				float pitchDiff = (float) Math.abs(Math.atan2(
+					Math.sin(b.pitchRad() - a.pitchRad()),
+					Math.cos(b.pitchRad() - a.pitchRad())
+				));
+				maxPosJump = Math.max(maxPosJump, posJump);
+				maxPitchJumpRad = Math.max(maxPitchJumpRad, pitchDiff);
+			}
+			prev = cur;
+		}
+
+		assertTrue(
+			maxPosJump < 0.15f,
+			"adjacent wheel absDy sweep [0..4] must have continuous link positions (no threshold snap), maxPosJump=" + maxPosJump
+		);
+		assertTrue(
+			maxPitchJumpRad < 0.08f,
+			"adjacent wheel absDy sweep [0..4] must have smooth link pitch (no discontinuity at absDy=1.0/2.5), maxPitchJumpRad="
+				+ maxPitchJumpRad
+		);
 	}
 
 	private static double averageBottomYNearZ(List<TrackLinkPose> links, float targetZ) {

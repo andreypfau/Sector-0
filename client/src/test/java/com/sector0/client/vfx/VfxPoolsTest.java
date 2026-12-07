@@ -1062,7 +1062,10 @@ final class VfxPoolsTest {
 
 		pool.spawnBackblast(10.0, 66.0, 3.0, 0.0f, -0.15f, 1.0f, 18.0f, 28.0f, 1.0f);
 		assertEquals(1, pool.muzzleFlashes().size(), "backblast must spawn rear flame core cone");
-		assertEquals(1, pool.shockwaveRings().size(), "backblast must spawn rear blast pressure ring");
+		assertEquals(0.0f, pool.muzzleFlashes().get(0).sideFinRadiusM(), 1e-6f,
+			"MLRS backblast must not draw sideways tank muzzle-brake petals");
+		assertTrue(pool.shockwaveRings().isEmpty(),
+			"MLRS backblast must not spawn giant perpendicular tank shockwave ring");
 		assertTrue(pool.customBillboards().size() >= 16,
 			"backblast must spawn flame + dense dust/smoke cone billboards, got " + pool.customBillboards().size());
 		assertTrue(pool.sparkStreaks().size() >= 16,

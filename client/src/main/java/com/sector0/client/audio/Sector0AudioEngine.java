@@ -33,6 +33,7 @@ import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.ShellCasingPool;
 import com.sector0.client.vfx.ShellCasingPool.CasingBounce;
 import java.util.EnumMap;
@@ -123,6 +124,7 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent TIRE_BLOWOUT = soundEvent("wheeled.tire_blowout");
 	public static final SoundEvent SPOT_HIT = soundEvent("ui.spot_hit");
 	public static final SoundEvent SPOT_MISS = soundEvent("ui.spot_miss");
+	public static final SoundEvent SUPERSONIC_CRACK = soundEvent("ballistics.supersonic_crack");
 
 	private static final int MAX_TRACKED_PROJECTILE_AUDIO = 512;
 	private static final double ROCKET_FLYBY_RANGE_M = 72.0;
@@ -216,6 +218,7 @@ public final class Sector0AudioEngine {
 	private final Map<Integer, TrackedProjectileAudio> trackedProjectiles = new LinkedHashMap<>();
 	private final Set<Integer> flybyPlayedProjectiles = new HashSet<>();
 	private final Set<Integer> whistlePlayedProjectiles = new HashSet<>();
+	private final ConcussionAudioMixer concussionAudioMixer = new ConcussionAudioMixer();
 	private SeatBinding lastLocalSeat;
 	private long lastImpactSoundMs = Long.MIN_VALUE;
 	private long lastCrewVoiceMs = Long.MIN_VALUE;
@@ -575,6 +578,8 @@ public final class Sector0AudioEngine {
 		}
 
 		checkSeatTransition(soundManager);
+		tickConcussionAudio(client);
+		float worldDuck = concussionAudioMixer.worldDuckGain();
 
 		SeatBinding localSeat = worldState.localSeat().orElse(null);
 		int localVehicleId = localSeat != null ? localSeat.vehicleId() : Integer.MIN_VALUE;
@@ -632,21 +637,21 @@ public final class Sector0AudioEngine {
 				loops.chassisKind = chassisKind;
 			}
 			loops.engineIdle = syncLoop(
-				soundManager, loops.engineIdle, selectEngineIdleSound(engineKind), sx, sy, sz, mix.idleVol(), mix.idlePitch()
+				soundManager, loops.engineIdle, selectEngineIdleSound(engineKind), sx, sy, sz, mix.idleVol() * worldDuck, mix.idlePitch()
 			);
 			loops.engineHigh = syncLoop(
-				soundManager, loops.engineHigh, selectEngineHighSound(engineKind), sx, sy, sz, mix.highVol(), mix.highPitch()
+				soundManager, loops.engineHigh, selectEngineHighSound(engineKind), sx, sy, sz, mix.highVol() * worldDuck, mix.highPitch()
 			);
 			loops.tracksRoll = syncLoop(
-				soundManager, loops.tracksRoll, selectRollingLoopSound(chassisKind), sx, sy, sz, mix.tracksVol(), mix.tracksPitch()
+				soundManager, loops.tracksRoll, selectRollingLoopSound(chassisKind), sx, sy, sz, mix.tracksVol() * worldDuck, mix.tracksPitch()
 			);
 			loops.turretTraverse = syncLoop(
 				soundManager, loops.turretTraverse, TURRET_TRAVERSE,
-				sx, sy + 0.6, sz, loops.traverseEnv.volume(), loops.traverseEnv.pitch()
+				sx, sy + 0.6, sz, loops.traverseEnv.volume() * worldDuck, loops.traverseEnv.pitch()
 			);
-			loops.blowoutFire = syncLoop(soundManager, loops.blowoutFire, BLOWOUT_FIRE, sx, sy + 1.4, sz, mix.blowoutVol(), 1.0f);
-			loops.wreckFire = syncLoop(soundManager, loops.wreckFire, WRECK_FIRE, sx, sy + 1.1, sz, mix.wreckFireVol(), 1.0f);
-			float repairVol = computeFieldRepairVolume(repairing, isInside, entity.isKnockedOut());
+			loops.blowoutFire = syncLoop(soundManager, loops.blowoutFire, BLOWOUT_FIRE, sx, sy + 1.4, sz, mix.blowoutVol() * worldDuck, 1.0f);
+			loops.wreckFire = syncLoop(soundManager, loops.wreckFire, WRECK_FIRE, sx, sy + 1.1, sz, mix.wreckFireVol() * worldDuck, 1.0f);
+			float repairVol = computeFieldRepairVolume(repairing, isInside, entity.isKnockedOut()) * worldDuck;
 			loops.fieldRepair = syncLoop(soundManager, loops.fieldRepair, FIELD_REPAIR, sx, sy + 0.4, sz, repairVol, 1.0f);
 		}
 
@@ -724,6 +729,7 @@ public final class Sector0AudioEngine {
 		if (activeCrewVoiceInstance != null && soundManager != null) {
 			soundManager.stop(activeCrewVoiceInstance);
 		}
+		concussionAudioMixer.clear(soundManager);
 		activeCrewVoiceInstance = null;
 		lastLocalSeat = null;
 		lastImpactSoundMs = Long.MIN_VALUE;
@@ -1044,6 +1050,33 @@ public final class Sector0AudioEngine {
 		}
 	}
 
+	public ConcussionAudioMixer concussionAudioMixer() {
+		return concussionAudioMixer;
+	}
+
+	public void playSupersonicCrack(Minecraft client, double x, double y, double z, float volume, float pitch) {
+		if (client == null || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		SoundManager soundManager = client.getSoundManager();
+		if (soundManager == null) {
+			return;
+		}
+		float safeVol = Math.clamp(finiteOrZero(volume), 0.05f, 1.4f);
+		float safePitch = Math.clamp(Float.isFinite(pitch) ? pitch : 1.0f, 0.5f, 2.0f);
+		playPositional(soundManager, SUPERSONIC_CRACK, safeVol, safePitch, x, y, z);
+	}
+
+	public void tickConcussionAudio(Minecraft client) {
+		boolean enclosed = ConcussionController.isLocalPlayerEnclosed(worldState, assetRegistry);
+		tickConcussionAudio(client, ConcussionController.shared(), enclosed);
+	}
+
+	public void tickConcussionAudio(Minecraft client, ConcussionController concussion, boolean seatEnclosed) {
+		SoundManager soundManager = client != null ? client.getSoundManager() : null;
+		concussionAudioMixer.tick(soundManager, concussion, seatEnclosed, System.currentTimeMillis());
+	}
+
 	private VehicleLoopSound syncLoop(
 		SoundManager soundManager,
 		VehicleLoopSound current,
@@ -1127,20 +1160,21 @@ public final class Sector0AudioEngine {
 		return spec != null ? spec.nation() : NationId.USA;
 	}
 
-	private static void playPositional(
+	private void playPositional(
 		SoundManager soundManager,
 		SoundEvent event,
 		float volume,
 		float pitch,
 		double x, double y, double z
 	) {
+		float ducked = volume * concussionAudioMixer.worldDuckGain();
 		SimpleSoundInstance inst = new SimpleSoundInstance(
-			event, SoundSource.PLAYERS, volume, pitch, SoundInstance.createUnseededRandom(), x, y, z
+			event, SoundSource.PLAYERS, ducked, pitch, SoundInstance.createUnseededRandom(), x, y, z
 		);
 		soundManager.play(inst);
 	}
 
-	private static void playPositionalDelayed(
+	private void playPositionalDelayed(
 		SoundManager soundManager,
 		SoundEvent event,
 		float volume,
@@ -1148,8 +1182,9 @@ public final class Sector0AudioEngine {
 		double x, double y, double z,
 		double distM
 	) {
+		float ducked = volume * concussionAudioMixer.worldDuckGain();
 		SimpleSoundInstance inst = new SimpleSoundInstance(
-			event, SoundSource.PLAYERS, volume, pitch, SoundInstance.createUnseededRandom(), x, y, z
+			event, SoundSource.PLAYERS, ducked, pitch, SoundInstance.createUnseededRandom(), x, y, z
 		);
 		int delayTicks = speedOfSoundDelayTicks(distM);
 		if (delayTicks > 0) {

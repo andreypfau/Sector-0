@@ -131,20 +131,103 @@ public final class SatelliteTileCache implements AutoCloseable {
 		}
 	}
 
+	/**
+	 * Single sampled terrain column cell exposed for tilted 3D terrain rendering and 3D roof picking.
+	 */
+	public record CellSample(
+		short topY,
+		int topRgb24,
+		int sideRgb24,
+		int flags,
+		short baseY,
+		boolean loaded
+	) {
+	}
+
+	public static final CellSample UNLOADED_CELL = new CellSample(
+		DEFAULT_UNLOADED_Y, 0, 0, 0, DEFAULT_UNLOADED_Y, false
+	);
+
+	/**
+	 * Read-only per-tile column arrays + precomputed NW-hillshaded top/side colors for fast 3D rendering.
+	 */
+	public record TileColumnData(
+		int tileX,
+		int tileZ,
+		int revision,
+		int stepBlocks,
+		int sideCells,
+		short baseY,
+		short[] topY,
+		int[] topRgb24,
+		int[] sideRgb24,
+		int[] shadedTopArgb,
+		int[] shadedSideArgb,
+		byte[] surfaceFlags
+	) {
+		public int spanBlocks() {
+			return sideCells * stepBlocks;
+		}
+
+		public int worldOriginX() {
+			return tileX * spanBlocks();
+		}
+
+		public int worldOriginZ() {
+			return tileZ * spanBlocks();
+		}
+
+		public short topYAt(int ix, int iz) {
+			return topY[iz * sideCells + ix];
+		}
+
+		public int topRgbAt(int ix, int iz) {
+			return topRgb24[iz * sideCells + ix];
+		}
+
+		public int sideRgbAt(int ix, int iz) {
+			return sideRgb24[iz * sideCells + ix];
+		}
+
+		public int shadedTopAt(int ix, int iz) {
+			return shadedTopArgb[iz * sideCells + ix];
+		}
+
+		public int shadedSideAt(int ix, int iz) {
+			return shadedSideArgb[iz * sideCells + ix];
+		}
+
+		public int flagsAt(int ix, int iz) {
+			return surfaceFlags[iz * sideCells + ix] & 0xFF;
+		}
+	}
+
 	private static final class CachedTile {
 		DecodedTile tile;
+		TileColumnData columnData;
 		int[] bakedPixels;
 		short refY;
 		int uploadedRevision = -1;
+		int uploadedGroundRevision = -1;
 		long receivedAtMs = -1L;
 		boolean stale;
 		final Identifier textureId;
+		final Identifier groundTextureId;
 
-		CachedTile(DecodedTile tile, int[] bakedPixels, short refY, Identifier textureId) {
+		CachedTile(
+			DecodedTile tile,
+			TileColumnData columnData,
+			int[] bakedPixels,
+			short refY,
+			Identifier textureId,
+			Identifier groundTextureId
+		) {
 			this.tile = tile;
+			this.columnData = columnData;
 			this.bakedPixels = bakedPixels;
 			this.refY = refY;
 			this.textureId = textureId;
+			this.groundTextureId = groundTextureId;
 		}
 	}
 
@@ -188,6 +271,63 @@ public final class SatelliteTileCache implements AutoCloseable {
 		Objects.requireNonNull(key, "key");
 		CachedTile entry = tiles.get(key);
 		return entry == null ? Optional.empty() : Optional.of(entry.tile);
+	}
+
+	public Optional<TileColumnData> getTileColumnData(TileKey key) {
+		Objects.requireNonNull(key, "key");
+		CachedTile entry = tiles.get(key);
+		return entry == null ? Optional.empty() : Optional.of(entry.columnData);
+	}
+
+	/**
+	 * Returns all cached tiles intersecting {@code [minWX..maxWX, minWZ..maxWZ]}, sorted north-to-south
+	 * ({@code tileZ} ascending, then {@code tileX} ascending) for back-to-front 3D painter's order.
+	 */
+	public List<TileColumnData> visibleTileColumns(double minWX, double maxWX, double minWZ, double maxWZ) {
+		List<TileColumnData> out = new ArrayList<>();
+		for (CachedTile entry : tiles.values()) {
+			TileColumnData col = entry.columnData;
+			int ox = col.worldOriginX();
+			int oz = col.worldOriginZ();
+			int span = col.spanBlocks();
+			if (ox + span < minWX || ox > maxWX || oz + span < minWZ || oz > maxWZ) {
+				continue;
+			}
+			out.add(col);
+		}
+		out.sort(Comparator.comparingInt(TileColumnData::tileZ).thenComparingInt(TileColumnData::tileX));
+		return out;
+	}
+
+	/**
+	 * Samples terrain elevation, top/side colors, flags, and tile ground reference height at {@code (worldX, worldZ)}.
+	 */
+	public CellSample sampleCell(double worldX, double worldZ) {
+		if (!Double.isFinite(worldX) || !Double.isFinite(worldZ)) {
+			return UNLOADED_CELL;
+		}
+		CachedTile entry = findContainingEntry(worldX, worldZ);
+		if (entry == null) {
+			return UNLOADED_CELL;
+		}
+		DecodedTile tile = entry.tile;
+		int ix = Math.clamp(
+			Math.floorDiv((int) Math.floor(worldX) - tile.worldOriginX(), tile.stepBlocks()),
+			0, tile.sideCells() - 1
+		);
+		int iz = Math.clamp(
+			Math.floorDiv((int) Math.floor(worldZ) - tile.worldOriginZ(), tile.stepBlocks()),
+			0, tile.sideCells() - 1
+		);
+		int idx = iz * tile.sideCells() + ix;
+		return new CellSample(
+			tile.topY()[idx],
+			tile.topRgb24()[idx],
+			tile.sideRgb24()[idx],
+			tile.surfaceFlags()[idx] & 0xFF,
+			entry.refY,
+			true
+		);
 	}
 
 	public List<DecodedTile> cachedTilesSnapshot() {
@@ -250,19 +390,28 @@ public final class SatelliteTileCache implements AutoCloseable {
 
 		DecodedTile decoded = decodeChunk(chunk);
 		short refY = computeReferenceGroundY(decoded.topY());
-		int[] baked = bakeObliqueTilePixels(decoded, refY);
+		int[] shadedTop = computeShadedTop(decoded);
+		int[] shadedSide = computeShadedSide(decoded);
+		int[] baked = bakeObliqueFromShadedTop(decoded, refY, shadedTop);
+		TileColumnData columnData = new TileColumnData(
+			decoded.tileX(), decoded.tileZ(), decoded.revision(), decoded.stepBlocks(), decoded.sideCells(),
+			refY, decoded.topY(), decoded.topRgb24(), decoded.sideRgb24(), shadedTop, shadedSide, decoded.surfaceFlags()
+		);
 		activeStepBlocks = decoded.stepBlocks();
 		activeSideCells = decoded.sideCells();
 		lastRequestedByTile.remove(key);
 
 		if (existing != null) {
 			existing.tile = decoded;
+			existing.columnData = columnData;
 			existing.bakedPixels = baked;
 			existing.refY = refY;
 			existing.receivedAtMs = nowMs;
 			existing.stale = false;
 		} else {
-			CachedTile created = new CachedTile(decoded, baked, refY, tileTextureId(key));
+			CachedTile created = new CachedTile(
+				decoded, columnData, baked, refY, tileTextureId(key, "tile"), tileTextureId(key, "ground")
+			);
 			created.receivedAtMs = nowMs;
 			tiles.put(key, created);
 			evictExcess();
@@ -282,29 +431,51 @@ public final class SatelliteTileCache implements AutoCloseable {
 			return null;
 		}
 		if (entry.uploadedRevision != entry.tile.revision()) {
-			Minecraft mc = Minecraft.getInstance();
-			if (mc == null) {
+			if (!uploadTileTexture(entry.textureId, entry.tile.sideCells(), entry.bakedPixels)) {
 				return null;
-			}
-			TextureManager manager = mc.getTextureManager();
-			GpuSampler nearest = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
-			int side = entry.tile.sideCells();
-			try (NativeImage img = new NativeImage(Format.RGBA, side, side, true)) {
-				int[] px = entry.bakedPixels;
-				for (int y = 0; y < side; y++) {
-					int row = y * side;
-					for (int x = 0; x < side; x++) {
-						img.setPixel(x, y, px[row + x]);
-					}
-				}
-				manager.register(
-					entry.textureId,
-					TextureResources.from2dImage(entry.textureId::toString, img, nearest)
-				);
 			}
 			entry.uploadedRevision = entry.tile.revision();
 		}
 		return entry.textureId;
+	}
+
+	/**
+	 * Uploads or refreshes the flat NW-hillshaded ground layer texture (without 20 deg pre-baked lift)
+	 * used beneath live 3D extruded prisms on the tilted artillery map.
+	 */
+	public Identifier ensureGroundTexture(TileKey key) {
+		Objects.requireNonNull(key, "key");
+		flushPendingReleases();
+		CachedTile entry = tiles.get(key);
+		if (entry == null) {
+			return null;
+		}
+		if (entry.uploadedGroundRevision != entry.tile.revision()) {
+			if (!uploadTileTexture(entry.groundTextureId, entry.tile.sideCells(), entry.columnData.shadedTopArgb())) {
+				return null;
+			}
+			entry.uploadedGroundRevision = entry.tile.revision();
+		}
+		return entry.groundTextureId;
+	}
+
+	private static boolean uploadTileTexture(Identifier id, int side, int[] pixels) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null) {
+			return false;
+		}
+		TextureManager manager = mc.getTextureManager();
+		GpuSampler nearest = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
+		try (NativeImage img = new NativeImage(Format.RGBA, side, side, true)) {
+			for (int y = 0; y < side; y++) {
+				int row = y * side;
+				for (int x = 0; x < side; x++) {
+					img.setPixel(x, y, pixels[row + x]);
+				}
+			}
+			manager.register(id, TextureResources.from2dImage(id::toString, img, nearest));
+		}
+		return true;
 	}
 
 	/**
@@ -556,11 +727,14 @@ public final class SatelliteTileCache implements AutoCloseable {
 	}
 
 	private static int[] bakeObliqueTilePixels(DecodedTile tile, short refY) {
+		return bakeObliqueFromShadedTop(tile, refY, computeShadedTop(tile));
+	}
+
+	private static int[] computeShadedTop(DecodedTile tile) {
 		int side = tile.sideCells();
 		int stepBlocks = tile.stepBlocks();
 		short[] topY = tile.topY();
 		int[] topRgb = tile.topRgb24();
-		int[] sideRgb = tile.sideRgb24();
 		byte[] flags = tile.surfaceFlags();
 
 		int count = side * side;
@@ -643,6 +817,29 @@ public final class SatelliteTileCache implements AutoCloseable {
 				shadedTop[idx] = 0xFF000000 | graded;
 			}
 		}
+		return shadedTop;
+	}
+
+	private static int[] computeShadedSide(DecodedTile tile) {
+		int[] sideRgb = tile.sideRgb24();
+		byte[] flags = tile.surfaceFlags();
+		int[] out = new int[sideRgb.length];
+		for (int i = 0; i < sideRgb.length; i++) {
+			int rgb = sideRgb[i];
+			if ((flags[i] & SURFACE_FLAG_CRATER_SCORCH) != 0) {
+				rgb = blendRgb(rgb, 0x1A1816, 0.30);
+			}
+			out[i] = 0xFF000000 | gradeMilitaryColor(rgb, 0.74);
+		}
+		return out;
+	}
+
+	private static int[] bakeObliqueFromShadedTop(DecodedTile tile, short refY, int[] shadedTop) {
+		int side = tile.sideCells();
+		int stepBlocks = tile.stepBlocks();
+		short[] topY = tile.topY();
+		int[] sideRgb = tile.sideRgb24();
+		byte[] flags = tile.surfaceFlags();
 
 		// Pass 2: Back-to-front (north -Z -> south +Z) 20 deg oblique relief & south-facing building facades.
 		int[] out = shadedTop.clone();
@@ -754,6 +951,9 @@ public final class SatelliteTileCache implements AutoCloseable {
 			if (evicted.uploadedRevision >= 0) {
 				pendingTextureReleases.addLast(evicted.textureId);
 			}
+			if (evicted.uploadedGroundRevision >= 0) {
+				pendingTextureReleases.addLast(evicted.groundTextureId);
+			}
 			it.remove();
 		}
 	}
@@ -783,6 +983,10 @@ public final class SatelliteTileCache implements AutoCloseable {
 					manager.release(entry.textureId);
 					entry.uploadedRevision = -1;
 				}
+				if (entry.uploadedGroundRevision >= 0) {
+					manager.release(entry.groundTextureId);
+					entry.uploadedGroundRevision = -1;
+				}
 			}
 		} else {
 			pendingTextureReleases.clear();
@@ -799,10 +1003,10 @@ public final class SatelliteTileCache implements AutoCloseable {
 		}
 	}
 
-	private static Identifier tileTextureId(TileKey key) {
+	private static Identifier tileTextureId(TileKey key, String kind) {
 		String xs = key.tileX() < 0 ? "n" + (-(long) key.tileX()) : Integer.toString(key.tileX());
 		String zs = key.tileZ() < 0 ? "n" + (-(long) key.tileZ()) : Integer.toString(key.tileZ());
-		return Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "map/tile_" + xs + "_" + zs);
+		return Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "map/" + kind + "_" + xs + "_" + zs);
 	}
 
 	private static short computeReferenceGroundY(short[] topY) {

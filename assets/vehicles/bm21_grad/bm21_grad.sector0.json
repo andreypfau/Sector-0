@@ -502,7 +502,8 @@
       "parent_bone": "launcher_turntable",
       "eye_pos": [13.5, 35.8, 26.8],
       "seat_pos": [0.0, 30.0, -19.5],
-      "optic_id": "mlrs_panoramic_sight"
+      "optic_id": "mlrs_panoramic_sight",
+      "is_enclosed": false
     },
     {
       "id": "commander_sight",

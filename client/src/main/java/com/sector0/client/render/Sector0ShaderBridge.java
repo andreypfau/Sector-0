@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.render.Sector0ShaderConfig.ShaderTier;
+import com.sector0.client.vfx.ConcussionController;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
@@ -26,14 +27,16 @@ import org.joml.Matrix4f;
 public final class Sector0ShaderBridge {
 	public static final String UNIFORM_BLOCK_NAME = "Sector0ShaderData";
 	public static final int MAX_LIGHTS = 16;
-	// 4 (InvVp) + 4 (Params0..2 + SkyColor) + 16 * 3 (LPosR, LDirC, LColI) = 56 vec4 = 896 bytes.
-	public static final int UBO_VEC4_COUNT = 56;
+	// 4 (InvVp) + 4 (Params0..2 + SkyColor) + 16 * 3 (LPosR, LDirC, LColI) + 1 (ConcussionParams) = 57 vec4 = 912 bytes.
+	public static final int UBO_VEC4_COUNT = 57;
 	public static final int UBO_SIZE_BYTES = UBO_VEC4_COUNT * 16;
 
 	private static final int RING_BUFFER_USAGE = 130; // USAGE_UNIFORM (128) | USAGE_MAP_WRITE (2)
 	private static final Identifier CINEMA_LOW_ID = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "cinema_low");
 	private static final Identifier CINEMA_MEDIUM_ID = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "cinema_medium");
 	private static final Identifier CINEMA_HIGH_ID = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "cinema_high");
+	public static final Identifier CONCUSSION_POST_EFFECT_ID =
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "concussion");
 
 	public static final class PackedLight {
 		float relX, relY, relZ, rangeM;
@@ -229,6 +232,38 @@ public final class Sector0ShaderBridge {
 	}
 
 	/**
+	 * Resolves standalone {@code sector0:concussion} when {@code cinema_*} is off so shell-shock
+	 * visuals remain active even at {@link ShaderTier#OFF}. Yields to FLIR/NVG/Iris and enforces enclosed-armor immunity.
+	 */
+	public static Identifier resolveConcussionFallbackPostEffect(Minecraft minecraft) {
+		return resolveConcussionFallbackPostEffect(minecraft, false, false);
+	}
+
+	public static Identifier resolveConcussionFallbackPostEffect(
+		Minecraft minecraft,
+		boolean flirActive,
+		boolean nvgActive
+	) {
+		if (flirActive || nvgActive || isExternalIrisShaderActive()) {
+			return null;
+		}
+		if (!ConcussionController.shared().isActive()) {
+			return null;
+		}
+		if (ConcussionController.isLocalPlayerEnclosed(
+			Sector0ClientMod.worldState(), Sector0ClientMod.assetRegistry()
+		)) {
+			return null;
+		}
+		if (minecraft != null && minecraft.getShaderManager() != null) {
+			if (!minecraft.getShaderManager().isPostEffectValid(CONCUSSION_POST_EFFECT_ID, LevelTargetBundle.MAIN_TARGETS)) {
+				return null;
+			}
+		}
+		return CONCUSSION_POST_EFFECT_ID;
+	}
+
+	/**
 	 * Returns true when our shader dynamic-light pass is actively lighting the world this frame,
 	 * letting {@link HeadlightProjector} suppress coarse raster ground pools and harsh cones.
 	 */
@@ -336,6 +371,16 @@ public final class Sector0ShaderBridge {
 					out.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
 				}
 			}
+			// Slot 56: ConcussionParams (x=intensity, y=flash, z=elapsedS, w=wobbleStrength)
+			ConcussionController conc = ConcussionController.shared();
+			boolean enclosed = ConcussionController.isLocalPlayerEnclosed(
+				Sector0ClientMod.worldState(), Sector0ClientMod.assetRegistry()
+			);
+			float concIntensity = enclosed ? 0.0f : conc.intensity();
+			float concFlash = enclosed ? 0.0f : conc.flash();
+			float concElapsed = enclosed ? 0.0f : conc.elapsedS();
+			float concWobble = enclosed ? 0.0f : Math.clamp(concIntensity, 0.0f, 1.0f);
+			out.putVec4(concIntensity, concFlash, concElapsed, concWobble);
 		}
 	}
 

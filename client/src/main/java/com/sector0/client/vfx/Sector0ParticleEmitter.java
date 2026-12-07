@@ -199,7 +199,16 @@ public final class Sector0ParticleEmitter {
 			double dz = proj.z() - proj.prevZ();
 			double stepDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
 			if (proj.isMotorBurning()) {
-				float sizeScale = proj.caliberMm() >= 200.0f ? 1.45f : 1.0f;
+				// Let rocket clear the launch tube before emitting full-size exhaust smoke/fire so tick-0 never stacks on the pod.
+				double odx = proj.x() - proj.originX();
+				double ody = proj.y() - proj.originY();
+				double odz = proj.z() - proj.originZ();
+				double distFromOrigin = Math.sqrt(odx * odx + ody * ody + odz * odz);
+				if (distFromOrigin < 1.6) {
+					continue;
+				}
+				float clearRamp = Math.clamp((float) ((distFromOrigin - 1.6) / 2.2), 0.30f, 1.0f);
+				float sizeScale = (proj.caliberMm() >= 200.0f ? 1.45f : 1.0f) * clearRamp;
 				int puffs = stepDist >= 0.25 ? Math.clamp((int) Math.ceil(stepDist / 1.4), 3, 12) : 2;
 				for (int i = 1; i <= puffs; i++) {
 					double u = (double) i / (puffs + 1);
@@ -388,13 +397,54 @@ public final class Sector0ParticleEmitter {
 			}
 		}
 
-		muzzleBlastPool.onProjectileSpawn(shot, solidQuery);
+		boolean rocketLaunch = (matchedWeapon != null && matchedWeapon.role() == WeaponRole.MLRS_LAUNCHER)
+			|| MuzzleBlastPool.isRocketShot(shot);
+		muzzleBlastPool.onProjectileSpawn(shot, solidQuery, rocketLaunch);
 
 		double[] origin = shot.origin();
 		float[] svel = shot.velocity();
-		boolean mainCannon = shot.caliberMm() >= 100.0f
-			|| (matchedWeapon != null && matchedWeapon.role().isPrimary());
-		if (mainCannon) {
+		boolean mainCannon = !rocketLaunch
+			&& (shot.caliberMm() >= 100.0f || (matchedWeapon != null && matchedWeapon.role().isPrimary()));
+		if (rocketLaunch) {
+			// Compact MLRS tube-mouth ignition flash + thin smoke puff (no tank-cannon blast ring or bore-evacuator smoke).
+			Vector3f rDir = new Vector3f(svel[0], svel[1], svel[2]);
+			if (rDir.lengthSquared() > 1e-4f) {
+				rDir.normalize();
+			} else {
+				rDir.set(0.0f, 0.0f, -1.0f);
+			}
+			float rScale = shot.caliberMm() >= 200.0f ? 1.25f : 1.0f;
+			muzzleBlastPool.spawnBillboard(
+				origin[0] + rDir.x * 0.16,
+				origin[1] + rDir.y * 0.16,
+				origin[2] + rDir.z * 0.16,
+				rDir.x * 1.4f, rDir.y * 1.4f + 0.08f, rDir.z * 1.4f,
+				4.2f, 0.0f,
+				0.20f * rScale, 0.46f * rScale,
+				(nextUnit() - 0.5f) * 2.4f,
+				0xFFFCE0, 0xFF8A22,
+				0.88f, true, true,
+				SpriteKind.FLASH,
+				0.08f
+			);
+			for (int i = 0; i < 2; i++) {
+				muzzleBlastPool.spawnBillboard(
+					origin[0] + rDir.x * (0.20 + i * 0.18),
+					origin[1] + rDir.y * (0.20 + i * 0.18),
+					origin[2] + rDir.z * (0.20 + i * 0.18),
+					rDir.x * (1.8f + i * 0.7f) + (nextUnit() - 0.5f) * 0.55f,
+					rDir.y * (1.8f + i * 0.7f) + 0.35f + nextUnit() * 0.25f,
+					rDir.z * (1.8f + i * 0.7f) + (nextUnit() - 0.5f) * 0.55f,
+					2.2f, 0.28f,
+					0.16f * rScale, (0.64f + nextUnit() * 0.22f) * rScale,
+					(nextUnit() - 0.5f) * 1.6f,
+					0xD8D4CC, 0x8E9094,
+					0.46f, false, true,
+					SpriteKind.SMOKE,
+					0.85f + nextUnit() * 0.35f
+				);
+			}
+		} else if (mainCannon) {
 			emitMuzzleBlastRing(level, origin, svel);
 			if (owner != null) {
 				boreSmokeRemainingByVehicle.put(owner.vehicleId(), 2.5f);
@@ -916,7 +966,7 @@ public final class Sector0ParticleEmitter {
 		if (mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null
 			&& mc.gameRenderer.mainCamera().isInitialized()) {
 			Vec3 cam = mc.gameRenderer.mainCamera().position();
-			float halfRad = (float) Math.toRadians(Math.clamp(bb.halfAngleDeg(), 10.0f, 65.0f));
+			float halfRad = (float) Math.toRadians(Math.clamp(bb.halfAngleDeg() * 0.65f, 10.0f, 35.0f));
 			float rangeM = Math.clamp(bb.lengthM() * 1.45f, 12.0f, 36.0f);
 			float lightInt = Math.clamp(3.6f * bb.intensity(), 1.5f, 6.0f);
 			Sector0ShaderBridge.addSpotLight(
