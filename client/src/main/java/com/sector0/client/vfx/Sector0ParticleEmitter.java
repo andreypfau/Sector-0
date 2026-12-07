@@ -725,7 +725,7 @@ public final class Sector0ParticleEmitter {
 		int[] rng
 	) {
 		float budgetScale = pool.computeAdaptiveBudgetScale(camDistM);
-		pool.onProjectileImpact(impact, solidQuery, budgetScale);
+		pool.onProjectileImpact(impact, solidQuery, budgetScale, camDistM, prof.sparkable());
 
 		double[] pos = impact.pos();
 		float[] n = impact.normal();
@@ -735,7 +735,7 @@ public final class Sector0ParticleEmitter {
 		boolean hitVehicle = impact.hitVehicleId().isPresent();
 		double floorY = Math.floor(pos[1]);
 		if (solidQuery != null) {
-			var surf = solidQuery.surfaceHeightBelow(pos[0], pos[1] + 0.6, pos[2], 3.0);
+			var surf = solidQuery.surfaceHeightBelow(pos[0], pos[1] + 0.6, pos[2], 6.0);
 			if (surf.isPresent()) {
 				floorY = surf.getAsDouble();
 			}
@@ -893,7 +893,10 @@ public final class Sector0ParticleEmitter {
 				inDir.z - normal.z * inDotN
 			);
 			if (tangent.lengthSquared() < 1e-4f) {
-				tangent.set(Math.abs(normal.y) > 0.9f ? 1.0f : 0.0f, Math.abs(normal.y) > 0.9f ? 0.0f : 1.0f, 0.0f);
+				Vector3f refUp = Math.abs(normal.y) > 0.9f
+					? new Vector3f(1.0f, 0.0f, 0.0f)
+					: new Vector3f(0.0f, 1.0f, 0.0f);
+				normal.cross(refUp, tangent).normalize();
 			} else {
 				tangent.normalize();
 			}
@@ -1245,7 +1248,7 @@ public final class Sector0ParticleEmitter {
 						);
 					}
 				}
-				if (prof.sparkable()) {
+				if (prof.sparkable() && camDistM <= 96.0) {
 					for (int i = 0; i < 10; i++) {
 						pool.spawnSpark(
 							pos[0], pos[1] + 0.08, pos[2],

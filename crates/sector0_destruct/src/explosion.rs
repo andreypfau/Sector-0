@@ -40,8 +40,7 @@ fn hash_voxel(pos: [i32; 3], salt: u64, seed: u64) -> u64 {
     let px = u64::from(pos[0] as u32);
     let py = u64::from(pos[1] as u32);
     let pz = u64::from(pos[2] as u32);
-    let packed = px
-        .wrapping_mul(0x9E37_79B1_85EB_CA87)
+    let packed = px.wrapping_mul(0x9E37_79B1_85EB_CA87)
         ^ py.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
         ^ pz.wrapping_mul(0x1656_67B1_9E37_79F9)
         ^ salt
@@ -342,10 +341,9 @@ pub fn resolve_he_explosion_with_options(
         } else {
             0.0
         };
-        let remaining = power - (eff_dist as f32) * FALLOFF_PER_BLOCK
-            - occlusion
-            - blast_resistance(strength)
-            + rim_noise;
+        let remaining =
+            power - (eff_dist as f32) * FALLOFF_PER_BLOCK - occlusion - blast_resistance(strength)
+                + rim_noise;
 
         if remaining > 0.0 {
             journal.record_block(pos, world.raw_state_id(pos));
@@ -488,7 +486,7 @@ pub fn resolve_he_explosion_with_options(
                     };
 
                     if let Some(material) = material {
-                        journal.record_block(pos, world.raw_state_id(pos));
+                        // Caller records original block state into `journal` only when a replacement is actually applied.
                         replaced_blocks.push(BlockReplacement { pos, material });
                     }
                 }

@@ -632,5 +632,19 @@ class VehicleCollisionAndShakeTest {
 		float encKickMag = Math.abs(encKick.rollDeg()) + Math.abs(encKick.pitchDeg());
 		assertTrue(encKickMag >= 0.45f,
 			"enclosed tank hull thump must be >= 0.45 deg at 20m from 155mm blast, got " + encKickMag);
+
+		// 3) 1P optics attenuates external blast + seismic angular shake by 0.65x while preserving own gun recoil.
+		CameraShakeController extShake = new CameraShakeController();
+		CameraShakeController opticShake = new CameraShakeController();
+		extShake.onBlastWaveArrival(p20, 20.0f, new float[] {-1f, 0f, 0f}, 0.0f, true, 0);
+		opticShake.onBlastWaveArrival(p20, 20.0f, new float[] {-1f, 0f, 0f}, 0.0f, true, 0);
+		extShake.onSeismicGroundShock(11.3f, 20.0f, true);
+		opticShake.onSeismicGroundShock(11.3f, 20.0f, true);
+		ShakeOffset extOff = extShake.sampleWithSway(0.01f, 0.0f, 1.0f, false);
+		ShakeOffset opticOff = opticShake.sampleWithSway(0.01f, 0.0f, 1.0f, true);
+		assertEquals(extOff.rollDeg() * 0.65f, opticOff.rollDeg(), 1e-4f,
+			"1P optics must attenuate blast+seismic roll by 0.65x");
+		assertEquals(extOff.pitchDeg() * 0.65f, opticOff.pitchDeg(), 1e-4f,
+			"1P optics must attenuate blast+seismic pitch by 0.65x");
 	}
 }

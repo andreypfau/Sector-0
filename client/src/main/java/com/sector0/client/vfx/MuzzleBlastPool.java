@@ -165,26 +165,26 @@ public final class MuzzleBlastPool {
 			float t = normalizedT(partialTick);
 			if (t < 0.25f) {
 				float u = t / 0.25f;
-				return 0.97f + (0.88f - 0.97f) * u;
+				return 0.97f + (0.86f - 0.97f) * u;
 			}
 			float u = (t - 0.25f) / 0.75f;
-			return 0.84f + (0.34f - 0.84f) * u;
+			return 0.86f + (0.34f - 0.86f) * u;
 		}
 
 		public float currentB(float partialTick) {
 			float t = normalizedT(partialTick);
 			if (t < 0.25f) {
 				float u = t / 0.25f;
-				return 0.85f + (0.58f - 0.85f) * u;
+				return 0.85f + (0.52f - 0.85f) * u;
 			}
 			float u = (t - 0.25f) / 0.75f;
-			return 0.45f + (0.06f - 0.45f) * u;
+			return 0.52f + (0.06f - 0.52f) * u;
 		}
 	}
 
 	private static final class CraterSmolder {
 		final double x;
-		final double y;
+		double y;
 		final double z;
 		final float radiusM;
 		final float durationS;
@@ -1024,15 +1024,26 @@ public final class MuzzleBlastPool {
 	}
 
 	public void onProjectileImpact(ProjectileImpact impact, SolidBlockQuery ground) {
-		onProjectileImpact(impact, ground, 1.0f);
+		onProjectileImpact(impact, ground, 1.0f, 0.0, true);
 	}
 
 	public void onProjectileImpact(ProjectileImpact impact, SolidBlockQuery ground, float budgetScale) {
+		onProjectileImpact(impact, ground, budgetScale, 0.0, true);
+	}
+
+	public void onProjectileImpact(
+		ProjectileImpact impact,
+		SolidBlockQuery ground,
+		float budgetScale,
+		double camDistM,
+		boolean sparkableTerrain
+	) {
 		Objects.requireNonNull(impact, "impact");
 		double[] pos = impact.pos();
 		float[] n = impact.normal();
 		float[] inDir = impact.inDir();
 		float safeBudget = Float.isFinite(budgetScale) ? Math.clamp(budgetScale, 0.20f, 1.0f) : 1.0f;
+		double safeCamDist = Double.isFinite(camDistM) ? Math.max(0.0, camDistM) : 0.0;
 		float scale = impact.tntEqKg() > 0.0f
 			? Sector0ParticleEmitter.computeBlastVisualScale(impact.tntEqKg())
 			: (impact.caliberMm() >= 40.0f ? 1.0f : 0.65f);
@@ -1098,14 +1109,28 @@ public final class MuzzleBlastPool {
 			}
 		}
 
-		spawnDirectionalImpactSparks(
-			pos[0], pos[1], pos[2],
-			n[0], n[1], n[2],
-			inDir[0], inDir[1], inDir[2],
-			impact.kind(),
-			scale,
-			safeBudget
-		);
+		boolean shouldSpawnSparks = safeCamDist <= 96.0
+			&& (impact.hitVehicleId().isPresent()
+				|| impact.tntEqKg() > 0.0f
+				|| impact.kind() == ImpactKind.TERRAIN_BLAST
+				|| impact.kind() == ImpactKind.RICOCHET
+				|| impact.kind() == ImpactKind.BLOWOUT
+				|| impact.kind() == ImpactKind.TURRET_TOSS
+				|| sparkableTerrain);
+		if (shouldSpawnSparks) {
+			// Explosive non-penetrations on thick armor (e.g. 155mm HE) get full warhead spark scaling.
+			ImpactKind sparkKind = (impact.kind() == ImpactKind.NON_PENETRATION && impact.tntEqKg() > 0.0f)
+				? ImpactKind.PENETRATION
+				: impact.kind();
+			spawnDirectionalImpactSparks(
+				pos[0], pos[1], pos[2],
+				n[0], n[1], n[2],
+				inDir[0], inDir[1], inDir[2],
+				sparkKind,
+				scale,
+				safeBudget
+			);
+		}
 
 		boolean groundExplosive = (impact.tntEqKg() > 0.0f && impact.hitVehicleId().isEmpty())
 			|| impact.kind() == ImpactKind.TERRAIN_BLAST
@@ -1170,7 +1195,7 @@ public final class MuzzleBlastPool {
 		}
 
 		if (kind == ImpactKind.RICOCHET) {
-			float inDotN = inDir.dot(normal);
+			float inDotN = Math.min(inDir.dot(normal), 0.0f);
 			Vector3f tangent = new Vector3f(
 				inDir.x - normal.x * inDotN,
 				inDir.y - normal.y * inDotN,
@@ -1633,9 +1658,18 @@ public final class MuzzleBlastPool {
 		while (smolderIt.hasNext()) {
 			CraterSmolder sm = smolderIt.next();
 			sm.ageS += dt;
-			if (sm.ageS >= sm.durationS || !hasSolidSupportBelow(world, sm.x, sm.y, sm.z)) {
+			if (sm.ageS >= sm.durationS) {
 				smolderIt.remove();
 				continue;
+			}
+			if (world != null) {
+				// Resettle onto newly excavated crater floors (up to 6 blocks below); prune over deep void.
+				OptionalDouble floor = world.surfaceHeightBelow(sm.x, sm.y + 0.25, sm.z, 6.0);
+				if (floor.isEmpty()) {
+					smolderIt.remove();
+					continue;
+				}
+				sm.y = floor.getAsDouble() + 0.05;
 			}
 			sm.emitCooldownS -= dt;
 			if (sm.emitCooldownS <= 0.0f) {

@@ -494,8 +494,12 @@ public final class Sector0VfxRenderer {
 					for (MuzzleFlash flash : flashes) {
 						emitMuzzleFlash(mat, vc, flash, partialTick, cam);
 					}
+					Vector3f sparkDir = new Vector3f();
+					Vector3f sparkRefUp = new Vector3f();
+					Vector3f sparkRight = new Vector3f();
+					Vector3f sparkUp = new Vector3f();
 					for (SparkStreak spark : sparks) {
-						emitSparkStreak(mat, vc, spark, partialTick, cam);
+						emitSparkStreak(mat, vc, spark, partialTick, cam, sparkDir, sparkRefUp, sparkRight, sparkUp);
 					}
 					for (BlowoutJet jet : jets) {
 						emitBlowoutJet(mat, vc, jet, frameTimeSec, cam);
@@ -1369,11 +1373,21 @@ public final class Sector0VfxRenderer {
 		VertexConsumer vc,
 		SparkStreak s,
 		float partialTick,
-		Vec3 cam
+		Vec3 cam,
+		Vector3f dir,
+		Vector3f refUp,
+		Vector3f right,
+		Vector3f up
 	) {
 		float age = s.ageS() + partialTick * TICK_DT_S;
 		float t = age / Math.max(s.lifetimeS(), 0.01f);
 		if (t >= 1.0f) {
+			return;
+		}
+		float hx = (float) (InterpolationMath.lerp(s.prevX(), s.x(), partialTick) - cam.x);
+		float hy = (float) (InterpolationMath.lerp(s.prevY(), s.y(), partialTick) - cam.y);
+		float hz = (float) (InterpolationMath.lerp(s.prevZ(), s.z(), partialTick) - cam.z);
+		if ((double) hx * hx + (double) hy * hy + (double) hz * hz > 96.0 * 96.0) {
 			return;
 		}
 		float vx = s.vx();
@@ -1384,17 +1398,14 @@ public final class Sector0VfxRenderer {
 			return;
 		}
 		float speed = (float) Math.sqrt(speedSq);
-		Vector3f dir = new Vector3f(vx / speed, vy / speed, vz / speed);
-		Vector3f refUp = Math.abs(dir.y) > 0.92f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
-		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
-		Vector3f up = right.cross(dir, new Vector3f()).normalize();
-
-		float hx = (float) (InterpolationMath.lerp(s.prevX(), s.x(), partialTick) - cam.x);
-		float hy = (float) (InterpolationMath.lerp(s.prevY(), s.y(), partialTick) - cam.y);
-		float hz = (float) (InterpolationMath.lerp(s.prevZ(), s.z(), partialTick) - cam.z);
-		if ((double) hx * hx + (double) hy * hy + (double) hz * hz > 96.0 * 96.0) {
-			return;
+		dir.set(vx / speed, vy / speed, vz / speed);
+		if (Math.abs(dir.y) > 0.92f) {
+			refUp.set(1.0f, 0.0f, 0.0f);
+		} else {
+			refUp.set(0.0f, 1.0f, 0.0f);
 		}
+		dir.cross(refUp, right).normalize();
+		right.cross(dir, up).normalize();
 		float streakLen = Math.clamp(speed * 0.032f, 0.14f, 0.72f);
 		float tx = hx - dir.x * streakLen;
 		float ty = hy - dir.y * streakLen;

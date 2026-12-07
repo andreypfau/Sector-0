@@ -230,50 +230,63 @@ pub fn raycast_voxels(
     None
 }
 
+fn classify_block_name_strength(name: &str, explosion_resistance: f32) -> BlockStrengthClass {
+    match name {
+        "air" | "void_air" | "cave_air" => BlockStrengthClass::Air,
+        "bedrock" | "obsidian" | "barrier" | "command_block" | "reinforced_deepslate" => {
+            BlockStrengthClass::Indestructible
+        }
+        _ if name.contains("fence")
+            || name.contains("plank")
+            || name.contains("wood")
+            || name.contains("log")
+            || name.contains("door") =>
+        {
+            BlockStrengthClass::WoodFence
+        }
+        _ if (name.contains("glass") || name.contains("leaves") || name.contains("tall_grass"))
+            && name != "grass_block" =>
+        {
+            BlockStrengthClass::Fragile
+        }
+        "bricks"
+        | "dirt"
+        | "grass_block"
+        | "coarse_dirt"
+        | "mud"
+        | "podzol"
+        | "rooted_dirt"
+        | "mycelium"
+        | "sand"
+        | "sandstone"
+        | "gravel"
+        | "tuff"
+        | "cobbled_deepslate"
+        | "cobblestone"
+        | "stone_bricks"
+        | "cracked_stone_bricks" => BlockStrengthClass::BrickWall,
+        "iron_block" | "stone" | "deepslate" | "concrete" => BlockStrengthClass::ReinforcedConcrete,
+        _ => {
+            if explosion_resistance >= 1000.0 {
+                BlockStrengthClass::Indestructible
+            } else if explosion_resistance >= 10.0 {
+                BlockStrengthClass::ReinforcedConcrete
+            } else if explosion_resistance <= 1.0 {
+                BlockStrengthClass::Fragile
+            } else {
+                BlockStrengthClass::BrickWall
+            }
+        }
+    }
+}
+
 pub fn classify_block_strength(blocks: &Blocks, state_id: BlockStateId) -> BlockStrengthClass {
     if state_id == BlockStateId::AIR {
         return BlockStrengthClass::Air;
     }
     if let Some(entry) = blocks.0.owner(state_id) {
-        let name = entry.identifier.path();
-        return match name {
-            "air" | "void_air" | "cave_air" => BlockStrengthClass::Air,
-            "bedrock" | "obsidian" | "barrier" | "command_block" | "reinforced_deepslate" => {
-                BlockStrengthClass::Indestructible
-            }
-            _ if name.contains("fence")
-                || name.contains("plank")
-                || name.contains("wood")
-                || name.contains("log")
-                || name.contains("door") =>
-            {
-                BlockStrengthClass::WoodFence
-            }
-            _ if (name.contains("glass")
-                || name.contains("leaves")
-                || name.contains("tall_grass"))
-                && name != "grass_block" =>
-            {
-                BlockStrengthClass::Fragile
-            }
-            "bricks" | "dirt" | "grass_block" | "coarse_dirt" | "sand" | "gravel"
-            | "cobblestone" | "stone_bricks" => BlockStrengthClass::BrickWall,
-            "iron_block" | "stone" | "deepslate" | "concrete" => {
-                BlockStrengthClass::ReinforcedConcrete
-            }
-            _ => {
-                let res = blocks.0.state(state_id).explosion_resistance;
-                if res >= 1000.0 {
-                    BlockStrengthClass::Indestructible
-                } else if res >= 10.0 {
-                    BlockStrengthClass::ReinforcedConcrete
-                } else if res <= 1.0 {
-                    BlockStrengthClass::Fragile
-                } else {
-                    BlockStrengthClass::BrickWall
-                }
-            }
-        };
+        let res = blocks.0.state(state_id).explosion_resistance;
+        return classify_block_name_strength(entry.identifier.path(), res);
     }
     BlockStrengthClass::BrickWall
 }
@@ -403,8 +416,7 @@ fn count_occluding_voxels(
 }
 
 fn crater_block_hash_pct(pos: [i32; 3], seed: u64) -> u32 {
-    let mut x = u64::from(pos[0] as u32)
-        .wrapping_mul(0x9E37_79B1_85EB_CA87)
+    let mut x = u64::from(pos[0] as u32).wrapping_mul(0x9E37_79B1_85EB_CA87)
         ^ u64::from(pos[1] as u32).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
         ^ u64::from(pos[2] as u32).wrapping_mul(0x1656_67B1_9E37_79F9)
         ^ seed
@@ -580,7 +592,10 @@ pub(crate) fn process_explosions(
             });
         }
         for rep in res.replaced_blocks {
-            if req.shielded_footprint.is_some_and(|fp| fp.contains(rep.pos)) {
+            if req
+                .shielded_footprint
+                .is_some_and(|fp| fp.contains(rep.pos))
+            {
                 continue;
             }
             let bpos = BlockPos::new(rep.pos[0], rep.pos[1], rep.pos[2]);
@@ -607,7 +622,9 @@ pub(crate) fn process_explosions(
             if new_state == orig_state {
                 continue;
             }
-            journal.0.record_block(rep.pos, u32::from(orig_state.number()));
+            journal
+                .0
+                .record_block(rep.pos, u32::from(orig_state.number()));
             dirty_bounds = Some(match dirty_bounds {
                 Some((lo_x, lo_z, hi_x, hi_z)) => (
                     lo_x.min(rep.pos[0]),
@@ -856,7 +873,10 @@ mod tests {
                     99,
                 )
                 .expect("grass_block + ScorchedRim must produce replacement");
-                assert!(rim_allowed.contains(&picked), "unexpected rim block {picked}");
+                assert!(
+                    rim_allowed.contains(&picked),
+                    "unexpected rim block {picked}"
+                );
                 if matches!(
                     picked,
                     "minecraft:dirt" | "minecraft:podzol" | "minecraft:rooted_dirt"
@@ -903,5 +923,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn crater_replacement_blocks_retain_soil_brick_wall_strength_class() {
+        for soil in [
+            "mud",
+            "podzol",
+            "rooted_dirt",
+            "mycelium",
+            "coarse_dirt",
+            "dirt",
+            "gravel",
+            "tuff",
+            "cobbled_deepslate",
+            "cracked_stone_bricks",
+            "sandstone",
+        ] {
+            assert_eq!(
+                classify_block_name_strength(soil, 0.5),
+                BlockStrengthClass::BrickWall,
+                "{soil} must keep BrickWall strength so overlapping craters never over-excavate"
+            );
+        }
+        assert_eq!(
+            classify_block_name_strength("bedrock", 3600000.0),
+            BlockStrengthClass::Indestructible
+        );
+        assert_eq!(
+            classify_block_name_strength("glass", 0.3),
+            BlockStrengthClass::Fragile
+        );
     }
 }

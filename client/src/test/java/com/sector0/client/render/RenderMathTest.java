@@ -635,6 +635,19 @@ class RenderMathTest {
 		assertTrue(s * clamped[0] + c * clamped[1] <= 0.45f + 1e-4f, "rotated V half-extent exceeded plate bound");
 		assertEquals(0.60f / 0.24f, clamped[0] / clamped[1], 1e-3f, "aspect ratio must be preserved when clamping");
 
+		// On a large 3m x 3m plate (availHalf = 1.5m), a faceV-aligned ricochet (PI/2) and 45-deg penetration keep full size.
+		float[] vertRic = Sector0WorldRenderer.clampRotatedDecalHalfExtents(0.60f, 0.24f, (float) (Math.PI / 2.0), 1.50f, 1.50f);
+		assertEquals(0.60f, vertRic[0], 1e-5f, "faceV-aligned ricochet on large plate must not shrink");
+		assertEquals(0.24f, vertRic[1], 1e-5f, "faceV-aligned ricochet width must not shrink");
+		float[] diagPen = Sector0WorldRenderer.clampRotatedDecalHalfExtents(0.40f, 0.40f, ang, 0.40f * 1.42f, 0.40f * 1.42f);
+		assertEquals(0.40f, diagPen[0], 1e-5f, "45-deg penetration inside 1.42x clearance must not shrink");
+
+		// Safe forward nudge stays full when clearance permits and drops cleanly to 0 near plate edges.
+		float fullNudge = Sector0WorldRenderer.computeSafeForwardNudge(0.60f, 0.24f, (float) (Math.PI / 2.0), 1.50f, 1.50f, 0.15f);
+		assertEquals(0.09f, fullNudge, 1e-5f, "ample plate clearance should allow full 0.15*halfU lead");
+		float edgeNudge = Sector0WorldRenderer.computeSafeForwardNudge(0.40f, 0.16f, (float) (Math.PI / 2.0), 1.50f, 0.40f, 0.15f);
+		assertEquals(0.0f, edgeNudge, 1e-6f, "tight plate edge must clamp forward nudge to 0 to prevent overhang");
+
 		// Multi-variant hash across 20 hit positions must span all 3 variants {0, 1, 2}.
 		java.util.Set<Integer> seen = new java.util.HashSet<>();
 		for (int i = 0; i < 20; i++) {

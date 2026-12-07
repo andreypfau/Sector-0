@@ -70,7 +70,7 @@ public abstract class GameRendererMixin {
 				this.requestedPostEffects.add(cinema);
 			}
 			// Chain standalone concussion/glare post-effect only while active (zero extra FBO when idle).
-			if (ConcussionController.shared().hasAnyPostEffect()) {
+			if (!strategicActive && ConcussionController.shared().hasAnyPostEffect()) {
 				Identifier conc = Sector0ShaderBridge.resolveConcussionFallbackPostEffect(this.minecraft, flirActive, nvgActive);
 				if (conc != null && !this.requestedPostEffects.contains(conc)) {
 					this.requestedPostEffects.add(conc);

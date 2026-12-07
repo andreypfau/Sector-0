@@ -2227,7 +2227,9 @@ public final class Sector0WorldRenderer {
 		Vector3f faceV,
 		float maxHalfU,
 		float maxHalfV,
-		boolean allowRotate
+		boolean allowRotate,
+		float plateHalfU,
+		float plateHalfV
 	) {
 	}
 
@@ -2369,6 +2371,8 @@ public final class Sector0WorldRenderer {
 					float padV = allowRot ? fitHalfV * 1.42f : fitHalfV;
 					float clampedU = Math.clamp(pu, minU + padU, maxU - padU);
 					float clampedV = Math.clamp(pv, minV + padV, maxV - padV);
+					float availHalfU = Math.max(0.0f, Math.min(clampedU - minU, maxU - clampedU));
+					float availHalfV = Math.max(0.0f, Math.min(clampedV - minV, maxV - clampedV));
 					Vector3f projCenter = new Vector3f(v0)
 						.fma(clampedU, uAxis)
 						.fma(clampedV, vAxis);
@@ -2379,7 +2383,9 @@ public final class Sector0WorldRenderer {
 						new Vector3f(vAxis),
 						fitHalfU,
 						fitHalfV,
-						allowRot
+						allowRot,
+						availHalfU,
+						availHalfV
 					);
 				}
 			}
@@ -2451,6 +2457,42 @@ public final class Sector0WorldRenderer {
 			scale = Math.min(scale, maxV / boxV);
 		}
 		return new float[] {hu * scale, hv * scale};
+	}
+
+	/**
+	 * Clamps a forward scrape nudge along rotated {@code +U} so the shifted quad stays strictly inside plate clearance.
+	 */
+	public static float computeSafeForwardNudge(
+		float halfU,
+		float halfV,
+		float angleRad,
+		float maxHalfU,
+		float maxHalfV,
+		float fraction
+	) {
+		if (!Float.isFinite(halfU) || halfU <= 0.0f || !Float.isFinite(fraction) || fraction <= 0.0f) {
+			return 0.0f;
+		}
+		float desired = halfU * fraction;
+		float ang = Float.isFinite(angleRad) ? angleRad : 0.0f;
+		float c = Math.abs((float) Math.cos(ang));
+		float s = Math.abs((float) Math.sin(ang));
+		float hv = (Float.isFinite(halfV) && halfV > 0.0f) ? halfV : 0.0f;
+		float boxU = c * halfU + s * hv;
+		float boxV = s * halfU + c * hv;
+		float slackU = (Float.isFinite(maxHalfU) ? maxHalfU : boxU) - boxU;
+		float slackV = (Float.isFinite(maxHalfV) ? maxHalfV : boxV) - boxV;
+		if (slackU <= 0.0f || slackV <= 0.0f) {
+			return 0.0f;
+		}
+		float limit = desired;
+		if (c > 1e-4f) {
+			limit = Math.min(limit, slackU / c);
+		}
+		if (s > 1e-4f) {
+			limit = Math.min(limit, slackV / s);
+		}
+		return Math.max(0.0f, limit);
 	}
 
 	public static int computeArmorDecalVariant(float[] localPos) {
@@ -2538,19 +2580,24 @@ public final class Sector0WorldRenderer {
 					float rotAng;
 					if (ricochet) {
 						bm.transformDirection(hullDir.set(d.localDir()));
+						if (hullDir.lengthSquared() > 1e-12f) {
+							hullDir.normalize();
+						}
 						rotAng = computeProjectedDecalAngleRad(hullDir, t1, t2, decalAngleRad(lp, true));
 					} else {
 						rotAng = decalAngleRad(lp, false);
 					}
 					float[] clamped = clampRotatedDecalHalfExtents(
-						desiredHalfU, desiredHalfV, rotAng, proj.maxHalfU(), proj.maxHalfV()
+						desiredHalfU, desiredHalfV, rotAng, proj.plateHalfU(), proj.plateHalfV()
 					);
 					float halfU = clamped[0];
 					float halfV = clamped[1];
 					rotateDecalBasis(t1, t2, rotAng, rt1, rt2);
 					if (ricochet && proj.allowRotate()) {
-						// Subtle forward scrape nudge when plate has diagonal clearance so gouge leads impact point.
-						center.fma(halfU * 0.15f, rt1);
+						float nudge = computeSafeForwardNudge(halfU, halfV, rotAng, proj.plateHalfU(), proj.plateHalfV(), 0.15f);
+						if (nudge > 1e-4f) {
+							center.fma(nudge, rt1);
+						}
 					}
 					int tint = flirActive ? 0xFFEAEAEA : 0xFFFFFFFF;
 					int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : vehicleLight;
@@ -2563,7 +2610,8 @@ public final class Sector0WorldRenderer {
 		boolean anyHeavyPen = false;
 		for (TimedHitDecal td : decals) {
 			VehicleHitDecal d = td.decal();
-			if (d.caliberMm() >= 40.0f && d.kind() != ImpactKind.RICOCHET && d.kind() != ImpactKind.NON_PENETRATION) {
+			if (d.caliberMm() >= 40.0f && d.kind() != ImpactKind.RICOCHET && d.kind() != ImpactKind.NON_PENETRATION
+				&& d.shellStyle() != VehicleHitDecal.SHELL_STYLE_HE_BLAST) {
 				anyHeavyPen = true;
 				break;
 			}
@@ -2586,6 +2634,7 @@ public final class Sector0WorldRenderer {
 					for (TimedHitDecal td : decals) {
 						VehicleHitDecal d = td.decal();
 						if (d.caliberMm() < 40.0f || d.kind() == ImpactKind.RICOCHET || d.kind() == ImpactKind.NON_PENETRATION
+							|| d.shellStyle() == VehicleHitDecal.SHELL_STYLE_HE_BLAST
 							|| shouldCullBoneForFirstPersonOptic(geo, d.parentBone(), cullRole)) {
 							continue;
 						}
@@ -2695,16 +2744,22 @@ public final class Sector0WorldRenderer {
 					float rotAng;
 					if (ricochet) {
 						bm.transformDirection(hullDir.set(d.localDir()));
+						if (hullDir.lengthSquared() > 1e-12f) {
+							hullDir.normalize();
+						}
 						rotAng = computeProjectedDecalAngleRad(hullDir, t1, t2, decalAngleRad(lp, true));
 					} else {
 						rotAng = decalAngleRad(lp, false);
 					}
 					float[] clamped = clampRotatedDecalHalfExtents(
-						desiredHalfU, desiredHalfV, rotAng, proj.maxHalfU(), proj.maxHalfV()
+						desiredHalfU, desiredHalfV, rotAng, proj.plateHalfU(), proj.plateHalfV()
 					);
 					rotateDecalBasis(t1, t2, rotAng, rt1, rt2);
 					if (ricochet && proj.allowRotate()) {
-						center.fma(clamped[0] * 0.15f, rt1);
+						float nudge = computeSafeForwardNudge(clamped[0], clamped[1], rotAng, proj.plateHalfU(), proj.plateHalfV(), 0.15f);
+						if (nudge > 1e-4f) {
+							center.fma(nudge, rt1);
+						}
 					}
 					float[] hotUv = com.sector0.client.vfx.DecalTextureAtlas.armorHotRimUvBounds(
 						d.shellStyle(), d.kind()

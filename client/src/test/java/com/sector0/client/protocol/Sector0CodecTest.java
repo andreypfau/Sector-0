@@ -1549,5 +1549,56 @@ class Sector0CodecTest {
 			1, "hull", new float[3], new float[] {0f, 1f, 0f}, 120f, ImpactKind.RICOCHET,
 			new float[] {0f, 0f, -1f}, 4
 		)));
+
+		// Raw mutated-wire decode rejections (verifies decoder-side bounds independently of encoder).
+		byte[] badNanDir = Arrays.copyOf(impactBytes, impactBytes.length);
+		java.nio.ByteBuffer.wrap(badNanDir, badNanDir.length - 20, 4).putFloat(Float.NaN);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badNanDir));
+
+		byte[] badNegCal = Arrays.copyOf(impactBytes, impactBytes.length);
+		java.nio.ByteBuffer.wrap(badNegCal, badNegCal.length - 8, 4).putFloat(-1.0f);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badNegCal));
+
+		byte[] badNegTnt = Arrays.copyOf(impactBytes, impactBytes.length);
+		java.nio.ByteBuffer.wrap(badNegTnt, badNegTnt.length - 4, 4).putFloat(-0.5f);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badNegTnt));
+
+		byte[] badInfLocalDir = Arrays.copyOf(decalBytes, decalBytes.length);
+		java.nio.ByteBuffer.wrap(badInfLocalDir, badInfLocalDir.length - 13, 4).putFloat(Float.POSITIVE_INFINITY);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badInfLocalDir));
+
+		byte[] badStyle = Arrays.copyOf(decalBytes, decalBytes.length);
+		badStyle[badStyle.length - 1] = 4;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(badStyle));
+
+		// Cross-language golden hex vectors mirrored verbatim in crates/sector0_protocol/tests/wire_roundtrip.rs.
+		HexFormat hex = HexFormat.of();
+		ProjectileImpact goldenImpact = new ProjectileImpact(
+			707,
+			new double[] {12.5, -60.0, -140.25},
+			new float[] {0.0f, 1.0f, 0.0f},
+			ImpactKind.TERRAIN_BLAST,
+			Optional.empty(),
+			new float[] {0.0f, -0.5f, -0.8660254f},
+			155.0f,
+			11.25f
+		);
+		String goldenImpactHex = "000205000002c34029000000000000c04e000000000000c061880000000000000000003f80000000000000050000000000bf000000bf5db3d7431b000041340000";
+		assertEquals(goldenImpactHex, hex.formatHex(Sector0Codec.encodeServer(goldenImpact)), "0x05 golden hex parity");
+		assertEquals(goldenImpact, Sector0Codec.decodeServer(hex.parseHex(goldenImpactHex)));
+
+		VehicleHitDecal goldenDecal = new VehicleHitDecal(
+			14,
+			"turret",
+			new float[] {0.5f, 1.25f, -0.75f},
+			new float[] {0.0f, 0.5f, -0.8660254f},
+			120.0f,
+			ImpactKind.RICOCHET,
+			new float[] {0.25f, -0.125f, -0.9609375f},
+			VehicleHitDecal.SHELL_STYLE_HEAT
+		);
+		String goldenDecalHex = "00020f0000000e00067475727265743f0000003fa00000bf400000000000003f000000bf5db3d742f00000013e800000be000000bf76000001";
+		assertEquals(goldenDecalHex, hex.formatHex(Sector0Codec.encodeServer(goldenDecal)), "0x0F golden hex parity");
+		assertEquals(goldenDecal, Sector0Codec.decodeServer(hex.parseHex(goldenDecalHex)));
 	}
 }

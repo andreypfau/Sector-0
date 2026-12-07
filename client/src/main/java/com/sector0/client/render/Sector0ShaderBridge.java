@@ -319,7 +319,18 @@ public final class Sector0ShaderBridge {
 		boolean flirActive,
 		boolean nvgActive
 	) {
-		if (flirActive || nvgActive || isExternalIrisShaderActive()) {
+		return resolveConcussionFallbackPostEffect(
+			minecraft, flirActive, nvgActive, ArtilleryStrategicCamera.shared().isActive()
+		);
+	}
+
+	public static Identifier resolveConcussionFallbackPostEffect(
+		Minecraft minecraft,
+		boolean flirActive,
+		boolean nvgActive,
+		boolean strategicActive
+	) {
+		if (flirActive || nvgActive || strategicActive || isExternalIrisShaderActive()) {
 			return null;
 		}
 		ConcussionController conc = ConcussionController.shared();
@@ -416,19 +427,23 @@ public final class Sector0ShaderBridge {
 			: 0.0f;
 
 		ConcussionController conc = ConcussionController.shared();
+		boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
 		boolean enclosed = ConcussionController.isLocalPlayerEnclosed(
 			Sector0ClientMod.worldState(), Sector0ClientMod.assetRegistry()
 		);
-		boolean firstPersonDayOptic = Sector0ClientMod.opticsState().firstPersonOptics()
+		boolean firstPersonDayOptic = !strategicActive
+			&& Sector0ClientMod.opticsState().firstPersonOptics()
 			&& !Sector0ClientMod.opticsState().isFlirActive()
 			&& !Sector0ClientMod.opticsState().isNvgActive();
-		float concIntensity = enclosed ? 0.0f : conc.intensity();
-		float concFlash = enclosed ? 0.0f : conc.flash();
-		float concElapsed = enclosed ? 0.0f : conc.elapsedS();
-		float concWobble = enclosed ? 0.0f : Math.clamp(concIntensity, 0.0f, 1.0f);
-		float glare = (enclosed && !firstPersonDayOptic)
+		float concIntensity = (enclosed || strategicActive) ? 0.0f : conc.intensity();
+		float concFlash = (enclosed || strategicActive) ? 0.0f : conc.flash();
+		float concElapsed = (enclosed || strategicActive) ? 0.0f : conc.elapsedS();
+		float concWobble = (enclosed || strategicActive) ? 0.0f : Math.clamp(concIntensity, 0.0f, 1.0f);
+		float glare = strategicActive
 			? 0.0f
-			: (enclosed ? Math.min(conc.visualGlare(), 0.22f) : conc.visualGlare());
+			: ((enclosed && !firstPersonDayOptic)
+				? 0.0f
+				: (enclosed ? Math.min(conc.visualGlare(), 0.22f) : conc.visualGlare()));
 		float glarePackedUv = -1.0f;
 		if (glare > concFlash && glare > ConcussionController.ACTIVE_EPS && !conc.glareCloseWash()) {
 			if (frameHasValidCamera && conc.hasGlareWorldPos()) {

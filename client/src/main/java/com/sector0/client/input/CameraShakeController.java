@@ -18,6 +18,7 @@ public final class CameraShakeController {
 	private static final float GUNFIRE_SWAY_DECAY_PER_S = 1.0f / 1.4f;
 	private static final float ENCLOSED_BLAST_SCALE = 0.25f;
 	private static final float ENCLOSED_KICK_SCALE = 0.42f;
+	private static final float OPTIC_BLAST_SHAKE_SCALE = 0.65f;
 	private static final float SEISMIC_DURATION_S = 0.12f;
 	private static final float FOV_KICK_DURATION_S = 0.18f;
 	private static final float MAX_FOV_KICK_DEG = 3.5f;
@@ -377,13 +378,23 @@ public final class CameraShakeController {
 	}
 
 	public ShakeOffset sample(float dtSeconds) {
-		return sampleWithSway(dtSeconds, 0.0f, 1.0f);
+		return sampleWithSway(dtSeconds, 0.0f, 1.0f, false);
 	}
 
 	public ShakeOffset sampleWithSway(float dtSeconds, float concussionIntensity, float aimSwayMult) {
+		return sampleWithSway(dtSeconds, concussionIntensity, aimSwayMult, false);
+	}
+
+	public ShakeOffset sampleWithSway(
+		float dtSeconds,
+		float concussionIntensity,
+		float aimSwayMult,
+		boolean firstPersonOptics
+	) {
 		float dt = Float.isFinite(dtSeconds) ? Math.clamp(dtSeconds, 0.0f, 0.1f) : 0.0f;
 		float conc = Float.isFinite(concussionIntensity) ? Math.clamp(concussionIntensity, 0.0f, 1.0f) : 0.0f;
 		float aimMult = Float.isFinite(aimSwayMult) ? Math.max(1.0f, aimSwayMult) : 1.0f;
+		float opticBlastScale = firstPersonOptics ? OPTIC_BLAST_SHAKE_SCALE : 1.0f;
 		timeS += dt;
 		if (trauma > 0.0f) {
 			trauma = Math.max(0.0f, trauma - TRAUMA_DECAY_PER_S * dt);
@@ -427,9 +438,11 @@ public final class CameraShakeController {
 				float env = kickIsBlast
 					? (float) (Math.exp(-4.8 * u) * Math.cos(u * 2.2 * Math.PI)) * (1.0f - u)
 					: (1.0f - u) * (1.0f - u);
-				kPitch = kickPitchDeg * env;
-				kYaw = kickYawDeg * env;
-				kRoll = kickRollDeg * env;
+				// Attenuate external blast kicks in 1P optics (0.65x) while keeping own cannon recoil intact.
+				float kickScale = kickIsBlast ? opticBlastScale : 1.0f;
+				kPitch = kickPitchDeg * env * kickScale;
+				kYaw = kickYawDeg * env * kickScale;
+				kRoll = kickRollDeg * env * kickScale;
 			} else {
 				kickDurationS = 0.0f;
 				kickIsBlast = false;
@@ -441,8 +454,8 @@ public final class CameraShakeController {
 			if (seismicAgeS < seismicDurationS) {
 				float u = seismicAgeS / seismicDurationS;
 				float env = (float) (Math.exp(-3.2 * u) * Math.cos(u * 3.5 * Math.PI)) * (1.0f - u);
-				kPitch += seismicPitchDeg * env;
-				kRoll += seismicRollDeg * env;
+				kPitch += seismicPitchDeg * env * opticBlastScale;
+				kRoll += seismicRollDeg * env * opticBlastScale;
 			} else {
 				seismicDurationS = 0.0f;
 			}
@@ -465,7 +478,7 @@ public final class CameraShakeController {
 			return ShakeOffset.ZERO;
 		}
 
-		float shake = trauma * trauma;
+		float shake = trauma * trauma * opticBlastScale;
 		float tremorPitch = shake * MAX_PITCH_DEG
 			* (float) (0.65 * Math.sin(timeS * 41.0) + 0.35 * Math.sin(timeS * 73.0 + 1.1));
 		float tremorYaw = shake * MAX_YAW_DEG
@@ -482,7 +495,7 @@ public final class CameraShakeController {
 		float gfPitch = 0.0f;
 		float gfRoll = 0.0f;
 		if (hasGunfireSway) {
-			float gf = gunfireSwayIntensity * (0.45f + 0.55f * gunfireSwayIntensity);
+			float gf = gunfireSwayIntensity * (0.45f + 0.55f * gunfireSwayIntensity) * opticBlastScale;
 			gfYaw = 0.32f * gf * (float) (0.65 * Math.sin(timeS * 11.5 + 0.3) + 0.35 * Math.cos(timeS * 19.0));
 			gfPitch = 0.40f * gf * (float) (0.60 * Math.sin(timeS * 13.0 + 1.4) + 0.40 * Math.cos(timeS * 21.5));
 			gfRoll = 0.55f * gf * (float) (0.65 * Math.sin(timeS * 9.5 + 2.1) + 0.35 * Math.sin(timeS * 16.5));

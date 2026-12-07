@@ -274,9 +274,10 @@ pub fn shell_decal_style(shell: &ShellDef) -> u8 {
     match shell.kind {
         ShellKind::Apfsds | ShellKind::Aphe => SHELL_STYLE_KINETIC_AP,
         ShellKind::Heat => SHELL_STYLE_HEAT,
-        ShellKind::He | ShellKind::Rocket | ShellKind::GuidedRocket | ShellKind::GuidedArtillery => {
-            SHELL_STYLE_HE_BLAST
-        }
+        ShellKind::He
+        | ShellKind::Rocket
+        | ShellKind::GuidedRocket
+        | ShellKind::GuidedArtillery => SHELL_STYLE_HE_BLAST,
         ShellKind::Bullet | ShellKind::SmokeShell => SHELL_STYLE_AUTOCANNON_BULLET,
     }
 }
@@ -2011,7 +2012,8 @@ pub fn step_projectiles(
                         None,
                     );
                 }
-                let npc_tnt = external_detonation_tnt_kg(&proj.shell, ImpactKind::Penetration, false);
+                let npc_tnt =
+                    external_detonation_tnt_kg(&proj.shell, ImpactKind::Penetration, false);
                 broadcast_sector0(
                     &mut packets,
                     sessions.iter().copied(),

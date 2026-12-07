@@ -760,7 +760,12 @@ public final class Sector0AudioEngine {
 	}
 
 	boolean tryAcquireImpactSoundSlot(ImpactKind kind, long nowMs) {
-		if (kind == ImpactKind.TERRAIN_BLAST || kind == ImpactKind.BLOWOUT || kind == ImpactKind.TURRET_TOSS) {
+		return tryAcquireImpactSoundSlot(kind, 0.0f, nowMs);
+	}
+
+	boolean tryAcquireImpactSoundSlot(ImpactKind kind, float tntEqKg, long nowMs) {
+		if (kind == ImpactKind.TERRAIN_BLAST || kind == ImpactKind.BLOWOUT || kind == ImpactKind.TURRET_TOSS
+			|| (Float.isFinite(tntEqKg) && tntEqKg > 0.0f && kind != ImpactKind.RICOCHET)) {
 			return true;
 		}
 		if (lastImpactSoundMs != Long.MIN_VALUE && nowMs - lastImpactSoundMs < IMPACT_THROTTLE_MS) {
@@ -768,6 +773,20 @@ public final class Sector0AudioEngine {
 		}
 		lastImpactSoundMs = nowMs;
 		return true;
+	}
+
+	static SoundEvent selectFallbackImpactSound(ImpactKind kind, float caliberMm, float tntEqKg) {
+		Objects.requireNonNull(kind, "kind");
+		float safeTnt = Float.isFinite(tntEqKg) ? Math.max(0.0f, tntEqKg) : 0.0f;
+		float safeCal = Float.isFinite(caliberMm) ? Math.max(0.0f, caliberMm) : 0.0f;
+		if (safeTnt > 0.0f && kind != ImpactKind.RICOCHET) {
+			float fallbackBlastR = safeTnt >= 8.0f ? 10.0f : 4.0f;
+			ImpactKind effectiveKind = kind == ImpactKind.NON_PENETRATION ? ImpactKind.TERRAIN_BLAST : kind;
+			return selectImpactSound(effectiveKind, safeCal, false, fallbackBlastR);
+		}
+		// Non-explosive shells with known zero TNT must never trigger the legacy >=145mm heavy-blast shortcut.
+		float knownNonExplosiveRadius = (safeCal > 0.0f) ? 0.1f : 0.0f;
+		return selectImpactSound(kind, safeCal, false, knownNonExplosiveRadius);
 	}
 
 	private void handleShotSound(Minecraft mc, SoundManager soundManager, ProjectileSpawn shot, long nowMs) {
@@ -863,15 +882,17 @@ public final class Sector0AudioEngine {
 		TrackedProjectileAudio meta = trackedProjectiles.remove(impact.projectileId());
 		flybyPlayedProjectiles.remove(impact.projectileId());
 		whistlePlayedProjectiles.remove(impact.projectileId());
-		if (!tryAcquireImpactSoundSlot(impact.kind(), nowMs)) {
+		if (!tryAcquireImpactSoundSlot(impact.kind(), impact.tntEqKg(), nowMs)) {
 			return;
 		}
 		SoundEvent event;
 		if (meta != null) {
-			event = selectImpactSound(impact.kind(), meta.caliberMm(), meta.isRocket(), meta.blastRadiusM());
+			ImpactKind effectiveKind = (impact.kind() == ImpactKind.NON_PENETRATION && impact.tntEqKg() > 0.0f)
+				? ImpactKind.TERRAIN_BLAST
+				: impact.kind();
+			event = selectImpactSound(effectiveKind, meta.caliberMm(), meta.isRocket(), meta.blastRadiusM());
 		} else if (impact.caliberMm() > 0.0f || impact.tntEqKg() > 0.0f) {
-			float fallbackBlastR = impact.tntEqKg() >= 8.0f ? 10.0f : (impact.tntEqKg() > 0.0f ? 4.0f : 0.0f);
-			event = selectImpactSound(impact.kind(), impact.caliberMm(), false, fallbackBlastR);
+			event = selectFallbackImpactSound(impact.kind(), impact.caliberMm(), impact.tntEqKg());
 		} else {
 			event = selectImpactSound(impact.kind());
 		}

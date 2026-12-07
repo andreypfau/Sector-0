@@ -1378,6 +1378,53 @@ final class VfxPoolsTest {
 		);
 		Sector0ParticleEmitter.emitImpactVfxForTest(farPool, farRocket, false, 220.0, FLAT_FLOOR_Y_NEG60);
 		assertTrue(farPool.dirtClods().isEmpty(), "220m far explosion must spawn 0 DirtClods");
+		assertTrue(farPool.sparkStreaks().isEmpty(), "220m far explosion must spawn 0 SparkStreaks");
+	}
+
+	@Test
+	void craterSmolderResettlesOntoExcavatedFloorAndSparksRespectTerrainAndExplosiveArmorHits() {
+		// 1) CraterSmolder spawned on pre-crater top (y=-60) resettles onto excavated floor (y=-62) and emits wisps;
+		//    prunes only if void (> 6 blocks empty).
+		final int[] floorTopY = {-60};
+		SolidBlockQuery dynamicCraterFloor = (bx, by, bz) -> by < floorTopY[0];
+		MuzzleBlastPool smolderPool = new MuzzleBlastPool();
+		smolderPool.spawnCraterSmolder(0.5, -59.95, 0.5, 2.0f, 5.0f);
+		// Excavate 2 blocks on tick 1 before first wisp emission (0.22 s).
+		floorTopY[0] = -62;
+		for (int i = 0; i < 12; i++) {
+			smolderPool.step(0.05f, dynamicCraterFloor);
+		}
+		assertEquals(1, smolderPool.craterSmolderCount(), "CraterSmolder must resettle onto newly excavated crater bottom");
+		var wisps = smolderPool.customBillboards().stream()
+			.filter(b -> b.spriteKind() == SpriteKind.WISP)
+			.toList();
+		assertFalse(wisps.isEmpty(), "resettled CraterSmolder must emit rising WISP puffs");
+		assertTrue(wisps.stream().allMatch(w -> w.y() < -60.5),
+			"resettled CraterSmolder wisps must originate near excavated floor y=-62");
+		// Void below > 6 blocks prunes the smolder immediately.
+		floorTopY[0] = -80;
+		smolderPool.step(0.05f, dynamicCraterFloor);
+		assertEquals(0, smolderPool.craterSmolderCount(), "CraterSmolder over deep void must be pruned");
+
+		// 2) Soft-dirt kinetic APFSDS strike spawns ZERO sparks; sparkable stone spawns sparks within 96 m.
+		MuzzleBlastPool dirtPool = new MuzzleBlastPool();
+		ProjectileImpact apDirt = new ProjectileImpact(
+			4001, new double[] {0.0, -60.0, -25.0}, new float[] {0f, 1f, 0f},
+			ImpactKind.NON_PENETRATION, Optional.empty(), new float[] {0f, -0.3f, -0.95f}, 120.0f, 0.0f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(dirtPool, apDirt, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(dirtPool.sparkStreaks().isEmpty(), "soft dirt kinetic impact must spawn 0 sparks");
+
+		// 3) Direct 155 mm HE NON_PENETRATION on heavy armor spawns full warhead spark shower (>= 18), not weak 10.
+		MuzzleBlastPool armorHePool = new MuzzleBlastPool();
+		ProjectileImpact heArmorNonPen = new ProjectileImpact(
+			4002, new double[] {0.0, -58.5, -25.0}, new float[] {0f, 0.2f, 0.98f},
+			ImpactKind.NON_PENETRATION, Optional.of(1), new float[] {0f, -0.1f, -0.99f}, 155.0f, 11.3f
+		);
+		Sector0ParticleEmitter.emitImpactVfxForTest(armorHePool, heArmorNonPen, false, 25.0, FLAT_FLOOR_Y_NEG60);
+		assertTrue(armorHePool.sparkStreaks().size() >= 18,
+			"155mm HE NON_PENETRATION on armor must spawn warhead-scaled sparks (>= 18), got "
+				+ armorHePool.sparkStreaks().size());
 	}
 
 	private static int[] extractTile(int[] atlas, int atlasPx, int tilePx, int tx, int ty) {

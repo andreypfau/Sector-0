@@ -218,7 +218,9 @@ public abstract class CameraMixin {
 		float viewPitch = this.entity.getViewXRot(partialTick);
 		boolean seatEnclosed = seatDef == null || seatDef.isEnclosed();
 		float concussion = seatEnclosed ? 0.0f : ConcussionController.shared().intensity();
-		ShakeOffset shake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussion, aimSwayMult);
+		ShakeOffset shake = Sector0ClientMod.cameraShake().sampleWithSway(
+			dtS, concussion, aimSwayMult, optics.firstPersonOptics()
+		);
 
 		ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
 		if (stratCam.isActive()) {

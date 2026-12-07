@@ -488,13 +488,14 @@ final class ConcussionAndBlastWaveTest {
 		float behindPacked = Sector0ShaderBridge.projectWorldToPackedGlareUv(vp, 0.0, 0.0, +20.0);
 		assertTrue(behindPacked < 0.0f, "blast behind camera (clip.w <= 0) must be rejected with < 0");
 
-		// FLIR/NVG suppress standalone concussion fallback even when visual glare is active.
+		// FLIR/NVG and Artillery Strategic Camera suppress standalone concussion fallback even when glare is active.
 		ConcussionController.shared().reset();
 		ConcussionController.shared().triggerVisualGlare(0.0, 64.0, -20.0, 0.7f, 0.2f, false, false, false);
 		try {
 			assertTrue(ConcussionController.shared().hasAnyPostEffect());
-			assertEquals(null, Sector0ShaderBridge.resolveConcussionFallbackPostEffect(null, true, false));
-			assertEquals(null, Sector0ShaderBridge.resolveConcussionFallbackPostEffect(null, false, true));
+			assertEquals(null, Sector0ShaderBridge.resolveConcussionFallbackPostEffect(null, true, false, false));
+			assertEquals(null, Sector0ShaderBridge.resolveConcussionFallbackPostEffect(null, false, true, false));
+			assertEquals(null, Sector0ShaderBridge.resolveConcussionFallbackPostEffect(null, false, false, true));
 		} finally {
 			ConcussionController.shared().reset();
 		}

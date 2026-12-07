@@ -69,10 +69,22 @@ public final class DecalTextureAtlas {
 		return armorDamageAtlasTextureId;
 	}
 
+	private static final float[][] TILE_UV_4X4 = buildTileUv4x4Table();
+
+	private static float[][] buildTileUv4x4Table() {
+		float[][] table = new float[16][4];
+		for (int row = 0; row < 4; row++) {
+			for (int col = 0; col < 4; col++) {
+				float u0 = col * 0.25f;
+				float v0 = row * 0.25f;
+				table[row * 4 + col] = new float[] {u0, v0, u0 + 0.25f, v0 + 0.25f};
+			}
+		}
+		return table;
+	}
+
 	private static float[] tileUv4x4(int col, int row) {
-		float u0 = col * 0.25f;
-		float v0 = row * 0.25f;
-		return new float[] {u0, v0, u0 + 0.25f, v0 + 0.25f};
+		return TILE_UV_4X4[(row & 3) * 4 + (col & 3)];
 	}
 
 	public static float[] armorHoleUvBounds() {

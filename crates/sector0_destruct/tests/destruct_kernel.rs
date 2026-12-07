@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use sector0_destruct::{
     BlockDecal, BlockStrengthClass, CraterSurfaceMaterial, DecalKind, DestructWorldQuery,
-    ExplosionOptions, SectorRestoreJournal, resolve_he_explosion, resolve_he_explosion_with_options,
-    resolve_ramming,
+    ExplosionOptions, SectorRestoreJournal, resolve_he_explosion,
+    resolve_he_explosion_with_options, resolve_ramming,
 };
 
 struct TestWorld {
@@ -211,8 +211,7 @@ fn repeated_he_blasts_respect_original_surface_depth_cap() {
     assert_eq!(journal.original_block_state([0, 64, 0]), Some(2));
     assert_eq!(journal.original_block_state([0, 63, 0]), Some(3));
     assert_eq!(journal.original_block_state([0, 62, 0]), Some(4));
-    assert_eq!(journal.original_block_state([0, 61, 0]), Some(4));
-    assert_eq!(journal.original_block_state([0, 60, 0]), None);
+    assert_eq!(journal.original_block_state([0, 61, 0]), None);
 
     // Every intact block at y <= 61 must still be untouched.
     for x in -10..=10 {
@@ -228,7 +227,7 @@ fn repeated_he_blasts_respect_original_surface_depth_cap() {
     }
 
     let restored = journal.drain_restore_batch(usize::MAX);
-    assert!(restored.len() >= total_broken);
+    assert_eq!(restored.len(), total_broken);
     assert!(journal.is_empty());
     assert!(journal.original_surface_y.is_empty());
 
@@ -728,15 +727,25 @@ fn crater_replacements_stay_tight_to_excavated_radius_and_overlapping_blasts_res
         }
     }
     assert!(
-        res1.replaced_blocks
-            .iter()
-            .any(|r| r.pos[0] == 4 && r.pos[1] >= 65 && r.material == CraterSurfaceMaterial::CrackedMasonry),
+        res1.replaced_blocks.iter().any(|r| r.pos[0] == 4
+            && r.pos[1] >= 65
+            && r.material == CraterSurfaceMaterial::CrackedMasonry),
         "intact masonry wall 4 blocks from power=7.5 blast must get CrackedMasonry"
     );
 
-    // Apply both broken blocks and surface replacements (simulated with synthetic state_id=77).
+    // Pure explosion kernel must NOT over-record unapplied replacements into journal
+    // (the caller filters shielded footprints and unconvertible blocks like planks/iron first).
+    assert_eq!(
+        journal.pending_restore_count(),
+        res1.broken_blocks.len(),
+        "unapplied replacements must not pre-populate SectorRestoreJournal"
+    );
+
+    // Apply both broken blocks and surface replacements (simulated with synthetic state_id=77),
+    // mirroring destruct_plugin recording originals right before mutating each replaced block.
     world.apply_broken(&res1.broken_blocks);
     for rep in &res1.replaced_blocks {
+        journal.record_block(rep.pos, world.raw_state_id(rep.pos));
         world.set(rep.pos, BlockStrengthClass::BrickWall, 77);
     }
 
@@ -754,6 +763,7 @@ fn crater_replacements_stay_tight_to_excavated_radius_and_overlapping_blasts_res
     );
     world.apply_broken(&res2.broken_blocks);
     for rep in &res2.replaced_blocks {
+        journal.record_block(rep.pos, world.raw_state_id(rep.pos));
         world.set(rep.pos, BlockStrengthClass::BrickWall, 78);
     }
 
@@ -792,7 +802,9 @@ fn sparse_decal_policy_avoids_full_floor_polka_dot_tiling() {
         .broken_blocks
         .iter()
         .map(|p| [p[0], p[1] - 1, p[2]])
-        .filter(|below| !broken_set.contains(below) && world.strength(*below) != BlockStrengthClass::Air)
+        .filter(|below| {
+            !broken_set.contains(below) && world.strength(*below) != BlockStrengthClass::Air
+        })
         .collect();
     assert!(
         exposed_floor_blocks.len() >= 10,
@@ -804,9 +816,7 @@ fn sparse_decal_policy_avoids_full_floor_polka_dot_tiling() {
         .decals
         .iter()
         .filter(|d| {
-            d.kind == DecalKind::BlastScorch
-                && d.face == 1
-                && exposed_floor_blocks.contains(&d.pos)
+            d.kind == DecalKind::BlastScorch && d.face == 1 && exposed_floor_blocks.contains(&d.pos)
         })
         .count();
     let ratio = floor_scorch_count as f64 / exposed_floor_blocks.len() as f64;
@@ -820,7 +830,9 @@ fn sparse_decal_policy_avoids_full_floor_polka_dot_tiling() {
         "must still emit BlastScorch decals"
     );
     assert!(
-        res.decals.iter().any(|d| d.kind == DecalKind::ShrapnelChips),
+        res.decals
+            .iter()
+            .any(|d| d.kind == DecalKind::ShrapnelChips),
         "must still emit ShrapnelChips decals on exposed walls"
     );
 }

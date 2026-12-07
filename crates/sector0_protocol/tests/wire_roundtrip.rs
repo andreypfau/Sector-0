@@ -2566,4 +2566,69 @@ fn projectile_impact_and_vehicle_hit_decal_v2_roundtrip_and_reject_invalid_field
     for bad in bad_decals {
         assert!(encode_server(&ServerMessage::VehicleHitDecal(bad)).is_err());
     }
+
+    // Raw mutated-wire decode rejections (verifies decoder-side bounds independently of encoder).
+    let mut bad_impact_nan_dir = impact_bytes.clone();
+    let dir_off = impact_bytes.len() - 20; // in_dir[0] (12 bytes) + caliber (4) + tnt (4)
+    bad_impact_nan_dir[dir_off..dir_off + 4].copy_from_slice(&f32::NAN.to_be_bytes());
+    assert!(decode_server(&bad_impact_nan_dir).is_err());
+
+    let mut bad_impact_neg_cal = impact_bytes.clone();
+    let cal_off = impact_bytes.len() - 8;
+    bad_impact_neg_cal[cal_off..cal_off + 4].copy_from_slice(&(-1.0_f32).to_be_bytes());
+    assert!(decode_server(&bad_impact_neg_cal).is_err());
+
+    let mut bad_impact_neg_tnt = impact_bytes.clone();
+    let tnt_off = impact_bytes.len() - 4;
+    bad_impact_neg_tnt[tnt_off..tnt_off + 4].copy_from_slice(&(-0.5_f32).to_be_bytes());
+    assert!(decode_server(&bad_impact_neg_tnt).is_err());
+
+    let mut bad_decal_inf_dir = decal_bytes.clone();
+    let ddir_off = decal_bytes.len() - 13; // local_dir (12 bytes) + shell_style (1 byte)
+    bad_decal_inf_dir[ddir_off..ddir_off + 4].copy_from_slice(&f32::INFINITY.to_be_bytes());
+    assert!(decode_server(&bad_decal_inf_dir).is_err());
+
+    let mut bad_decal_style = decal_bytes.clone();
+    let last = bad_decal_style.len() - 1;
+    bad_decal_style[last] = 4;
+    assert!(decode_server(&bad_decal_style).is_err());
+
+    // Cross-language golden hex vectors mirrored verbatim in Sector0CodecTest.java.
+    let golden_impact = ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+        projectile_id: 707,
+        pos: [12.5, -60.0, -140.25],
+        normal: [0.0, 1.0, 0.0],
+        kind: ImpactKind::TerrainBlast,
+        hit_vehicle_id: None,
+        in_dir: [0.0, -0.5, -0.8660254],
+        caliber_mm: 155.0,
+        tnt_eq_kg: 11.25,
+    });
+    let golden_impact_hex = "000205000002c34029000000000000c04e000000000000c061880000000000000000003f80000000000000050000000000bf000000bf5db3d7431b000041340000";
+    let golden_impact_bytes = encode_server(&golden_impact).unwrap();
+    assert_eq!(
+        to_lower_hex(&golden_impact_bytes),
+        golden_impact_hex,
+        "0x05 golden hex parity"
+    );
+    assert_eq!(decode_server(&golden_impact_bytes).unwrap(), golden_impact);
+
+    let golden_decal = ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
+        vehicle_id: 14,
+        parent_bone: "turret".into(),
+        local_pos: [0.5, 1.25, -0.75],
+        local_normal: [0.0, 0.5, -0.8660254],
+        caliber_mm: 120.0,
+        kind: ImpactKind::Ricochet,
+        local_dir: [0.25, -0.125, -0.9609375],
+        shell_style: SHELL_STYLE_HEAT,
+    });
+    let golden_decal_hex = "00020f0000000e00067475727265743f0000003fa00000bf400000000000003f000000bf5db3d742f00000013e800000be000000bf76000001";
+    let golden_decal_bytes = encode_server(&golden_decal).unwrap();
+    assert_eq!(
+        to_lower_hex(&golden_decal_bytes),
+        golden_decal_hex,
+        "0x0F golden hex parity"
+    );
+    assert_eq!(decode_server(&golden_decal_bytes).unwrap(), golden_decal);
 }
