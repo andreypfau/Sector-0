@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.function.IntPredicate;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
@@ -38,6 +39,7 @@ public final class RagdollNpcManager {
 	public static final int BIT_RIGHT_ARM = 1 << BodyZone.RIGHT_ARM.wireTag();
 	public static final int BIT_LEFT_LEG = 1 << BodyZone.LEFT_LEG.wireTag();
 	public static final int BIT_RIGHT_LEG = 1 << BodyZone.RIGHT_LEG.wireTag();
+	public static final int BIT_OBLITERATED = 0x80;
 	public static final int MASK_TORSO_CAVITY = BIT_THORAX | BIT_STOMACH;
 
 	public static final float MAX_LEAN_RAD = 0.85f;
@@ -46,6 +48,7 @@ public final class RagdollNpcManager {
 
 	private static final float GRAVITY_MPS2 = 9.81f;
 	private static final float MAX_NODE_SPEED_MPS = 12.0f;
+	private static final float MAX_GIB_SPEED_MPS = 24.0f;
 	private static final float TELEPORT_SNAP_DIST_M = 6.0f;
 	private static final float UNDER_TANK_CLEARANCE_Y = 0.34f;
 	private static final float BLOOD_GROUND_EPS = 0.022f;
@@ -320,9 +323,9 @@ public final class RagdollNpcManager {
 			this.prevX = x;
 			this.prevY = y;
 			this.prevZ = z;
-			this.vx = clampSpeed(vx);
-			this.vy = clampSpeed(vy);
-			this.vz = clampSpeed(vz);
+			this.vx = clampGibSpeed(vx);
+			this.vy = clampGibSpeed(vy);
+			this.vz = clampGibSpeed(vz);
 			this.ax = finiteOrZero(ax);
 			this.ay = finiteOrZero(ay);
 			this.az = finiteOrZero(az);
@@ -335,6 +338,9 @@ public final class RagdollNpcManager {
 		public double x() { return x; }
 		public double y() { return y; }
 		public double z() { return z; }
+		public float vx() { return vx; }
+		public float vy() { return vy; }
+		public float vz() { return vz; }
 		public Quaternionf rotation() { return new Quaternionf(rot); }
 		public boolean resting() { return resting; }
 	}
@@ -364,9 +370,9 @@ public final class RagdollNpcManager {
 			this.prevX = x;
 			this.prevY = y;
 			this.prevZ = z;
-			this.vx = clampSpeed(vx);
-			this.vy = clampSpeed(vy);
-			this.vz = clampSpeed(vz);
+			this.vx = clampGibSpeed(vx);
+			this.vy = clampGibSpeed(vy);
+			this.vz = clampGibSpeed(vz);
 			this.ax = finiteOrZero(ax);
 			this.ay = finiteOrZero(ay);
 			this.az = finiteOrZero(az);
@@ -401,10 +407,13 @@ public final class RagdollNpcManager {
 		private float crushBlend;
 		private float tornTumbleAgeS;
 		private double tornVelX, tornVelY, tornVelZ;
+		private float tornImpulseLen;
+		private boolean tornLandingSmearSpawned;
 		private float ageS;
 		private float deadAgeS;
 		private boolean restingBloodPoolSpawned;
 		private int crushedZonesProcessedMask;
+		private int tornZonesProcessedMask;
 		private int deathVariant;
 
 		TrackedNpc(RagdollNpcEntry initial) {
@@ -428,8 +437,12 @@ public final class RagdollNpcManager {
 		public int npcId() { return npcId; }
 		public NpcPosture posture() { return latestEntry.posture(); }
 		public int destroyedZonesMask() { return latestEntry.destroyedZonesMask(); }
+		public boolean isObliterated() {
+			return (latestEntry.destroyedZonesMask() & BIT_OBLITERATED) != 0;
+		}
 		public boolean hasTornTorsoCavity() {
 			return latestEntry.posture() == NpcPosture.DEAD_TORN_OPEN
+				&& !isObliterated()
 				&& (latestEntry.destroyedZonesMask() & MASK_TORSO_CAVITY) != 0;
 		}
 		public int deathVariant() { return deathVariant; }
@@ -556,6 +569,9 @@ public final class RagdollNpcManager {
 			npc.crushBlend = 0.0f;
 			npc.restingBloodPoolSpawned = false;
 			npc.crushedZonesProcessedMask = 0;
+			npc.tornZonesProcessedMask = 0;
+			npc.tornImpulseLen = 0.0f;
+			npc.tornLandingSmearSpawned = false;
 		} else {
 			if (newlyCreated || prevPosture != posture) {
 				npc.deathVariant = Math.floorMod(npc.npcId * 31 + entry.eventSeq() * 17, 4);
@@ -597,11 +613,12 @@ public final class RagdollNpcManager {
 			case KNOCKED_DOWN, DEAD_INTACT -> solvePbdRagdoll(npc, entry, groundY, underTank, dt, world);
 			case GETTING_UP -> solveGettingUpPose(npc, entry, groundY);
 			case DEAD_CRUSHED -> solveCrushedPose(npc, entry, groundY, dt);
-			case DEAD_TORN_OPEN -> solveTornOpenPose(npc, entry, groundY, dt, world);
+			case DEAD_TORN_OPEN -> solveTornOpenPose(npc, entry, groundY, dt, world, vfxPool);
 		}
 
 		// Spawn a growing crimson pool directly under a settled knocked-back blown-open or shot-down corpse.
 		if ((posture == NpcPosture.DEAD_TORN_OPEN || posture == NpcPosture.DEAD_INTACT)
+			&& !npc.isObliterated()
 			&& !npc.restingBloodPoolSpawned && vfxPool != null) {
 			float[] vel = entry.vel();
 			double horizSpd = Math.hypot(finiteOrZero(vel[0]), finiteOrZero(vel[2]));
@@ -1108,16 +1125,24 @@ public final class RagdollNpcManager {
 		RagdollNpcEntry entry,
 		double groundY,
 		float dt,
-		SolidBlockQuery world
+		SolidBlockQuery world,
+		MuzzleBlastPool vfxPool
 	) {
 		npc.tornTumbleAgeS += dt;
-		float settleT = smoothstep01(npc.tornTumbleAgeS / 0.42f);
 		int mask = entry.destroyedZonesMask();
 		int variant = npc.deathVariant;
+		boolean obliterated = (mask & BIT_OBLITERATED) != 0;
 		boolean hasCavity = npc.hasTornTorsoCavity();
-		boolean headOnly = !hasCavity && (mask & BIT_HEAD) != 0;
-		boolean legsOnly = !hasCavity && !headOnly && (mask & (BIT_LEFT_LEG | BIT_RIGHT_LEG)) != 0;
-		boolean armOnly = !hasCavity && !headOnly && !legsOnly && (mask & (BIT_LEFT_ARM | BIT_RIGHT_ARM)) != 0;
+		boolean headOnly = !obliterated && !hasCavity && (mask & BIT_HEAD) != 0;
+		boolean legsOnly = !obliterated && !hasCavity && !headOnly && (mask & (BIT_LEFT_LEG | BIT_RIGHT_LEG)) != 0;
+		boolean armOnly = !obliterated && !hasCavity && !headOnly && !legsOnly && (mask & (BIT_LEFT_ARM | BIT_RIGHT_ARM)) != 0;
+
+		boolean highBlastFling = !obliterated && npc.tornImpulseLen > 6.0f;
+		float flightDuration = highBlastFling
+			? Math.clamp((float) (2.0 * Math.max(1.8, npc.tornVelY) / GRAVITY_MPS2), 0.55f, 1.25f)
+			: 0.42f;
+		float rawT = Math.clamp(npc.tornTumbleAgeS / flightDuration, 0.0f, 1.0f);
+		float settleT = smoothstep01(rawT);
 
 		// Pick zone-tailored resting attitude (prone collapse vs side-flank roll vs supine hollow cavity).
 		float leanYaw = finiteOrZero(entry.leanDirRad());
@@ -1170,12 +1195,48 @@ public final class RagdollNpcManager {
 			targetRoll = (variant - 1.5f) * 0.22f;
 		}
 
-		float yaw = finalYaw + 0.22f * (1.0f - settleT);
-		float pitch = InterpolationMath.lerp(targetPitch * 0.35f, targetPitch, settleT);
-		float roll = InterpolationMath.lerp(targetRoll * 0.3f + 0.25f, targetRoll, settleT);
+		float yaw;
+		float pitch;
+		float roll;
+		double liftY;
+		if (highBlastFling) {
+			float flingIntensity = Math.clamp((npc.tornImpulseLen - 6.0f) / 10.0f, 0.0f, 1.0f);
+			float spinSign = (variant & 1) == 0 ? 1.0f : -1.0f;
+			yaw = finalYaw + (0.45f + 1.15f * flingIntensity) * spinSign * (1.0f - settleT);
+			pitch = InterpolationMath.lerp(
+				targetPitch * 0.25f - spinSign * (1.35f + 1.45f * flingIntensity),
+				targetPitch,
+				settleT
+			);
+			roll = InterpolationMath.lerp(
+				targetRoll * 0.3f + spinSign * (1.10f + 1.20f * flingIntensity),
+				targetRoll,
+				settleT
+			);
+			double peakLift = Math.clamp((npc.tornVelY * npc.tornVelY) / (2.0 * GRAVITY_MPS2), 0.45, 2.25);
+			double serverAirY = Math.max(0.0, npc.smoothY - groundY);
+			double arcLift = 4.0 * rawT * (1.0 - rawT) * peakLift;
+			liftY = Math.max(serverAirY, arcLift);
+			if (rawT >= 0.96f && !npc.tornLandingSmearSpawned && vfxPool != null) {
+				npc.tornLandingSmearSpawned = true;
+				float smearYaw = Math.hypot(npc.tornVelX, npc.tornVelZ) > 0.2
+					? (float) Math.atan2(npc.tornVelX, npc.tornVelZ)
+					: finalYaw;
+				double smearGy = sampleGroundY(world, npc.smoothX, groundY, npc.smoothZ, groundY);
+				vfxPool.spawnBloodSplatter(
+					npc.smoothX, smearGy + BLOOD_GROUND_EPS + 0.0025, npc.smoothZ,
+					smearYaw,
+					0.42f, 0.95f + 0.50f * flingIntensity,
+					0.88f
+				);
+			}
+		} else {
+			yaw = finalYaw + 0.22f * (1.0f - settleT);
+			pitch = InterpolationMath.lerp(targetPitch * 0.35f, targetPitch, settleT);
+			roll = InterpolationMath.lerp(targetRoll * 0.3f + 0.25f, targetRoll, settleT);
+			liftY = (1.0 - settleT) * Math.max(0.0, Math.min(0.65, npc.tornVelY * 0.12));
+		}
 		Quaternionf bodyRot = new Quaternionf().rotationY(yaw).rotateX(pitch).rotateZ(roll).normalize();
-
-		double liftY = (1.0 - settleT) * Math.max(0.0, Math.min(0.65, npc.tornVelY * 0.12));
 		double torsoY = groundY + (armOnly ? 0.19 : 0.14) + liftY;
 
 		setLimbWorld(npc, SoldierLimb.TORSO, npc.smoothX, torsoY, npc.smoothZ, bodyRot);
@@ -1422,27 +1483,41 @@ public final class RagdollNpcManager {
 		double groundY,
 		MuzzleBlastPool vfxPool
 	) {
-		npc.tornTumbleAgeS = 0.0f;
-		npc.restingBloodPoolSpawned = false;
 		int mask = entry.destroyedZonesMask();
-		boolean hasCavity = (mask & MASK_TORSO_CAVITY) != 0;
-		boolean headOnly = !hasCavity && (mask & BIT_HEAD) != 0;
-		boolean legsOnly = !hasCavity && !headOnly && (mask & (BIT_LEFT_LEG | BIT_RIGHT_LEG)) != 0;
+		boolean obliterated = (mask & BIT_OBLITERATED) != 0;
+		boolean alreadyObliterated = (npc.tornZonesProcessedMask & BIT_OBLITERATED) != 0;
+		if (obliterated && alreadyObliterated) {
+			return;
+		}
+
+		boolean firstTornEvent = npc.tornZonesProcessedMask == 0;
+		int prevProcessed = npc.tornZonesProcessedMask | (npc.crushedZonesProcessedMask & BIT_HEAD);
+		int newMask = mask & ~prevProcessed;
+		npc.tornZonesProcessedMask |= mask;
+
+		npc.tornTumbleAgeS = 0.0f;
+		npc.tornLandingSmearSpawned = false;
+		npc.restingBloodPoolSpawned = obliterated;
+
+		boolean hasCavity = !obliterated && (mask & MASK_TORSO_CAVITY) != 0;
+		boolean headOnly = !obliterated && !hasCavity && (mask & BIT_HEAD) != 0;
+		boolean legsOnly = !obliterated && !hasCavity && !headOnly && (mask & (BIT_LEFT_LEG | BIT_RIGHT_LEG)) != 0;
 
 		double cx = npc.smoothX;
 		double defaultCy = headOnly ? (groundY + 1.62) : (legsOnly ? (groundY + 0.55) : (groundY + 1.05));
 		LimbPose torsoPose = npc.limbs[SoldierLimb.TORSO.index];
-		double cy = (hasCavity && torsoPose.posed) ? Math.max(groundY + 0.95, torsoPose.y) : defaultCy;
+		double cy = ((hasCavity || obliterated) && torsoPose.posed) ? Math.max(groundY + 0.85, torsoPose.y) : defaultCy;
 		double cz = npc.smoothZ;
 		double bloodY = groundY + BLOOD_GROUND_EPS;
 
 		float[] imp = entry.impulse();
-		float ix = clampSpeed(finiteOrZero(imp[0]));
-		float iy = clampSpeed(finiteOrZero(imp[1]));
-		float iz = clampSpeed(finiteOrZero(imp[2]));
+		float ix = clampGibSpeed(finiteOrZero(imp[0]));
+		float iy = clampGibSpeed(finiteOrZero(imp[1]));
+		float iz = clampGibSpeed(finiteOrZero(imp[2]));
 		npc.tornVelX = ix;
 		npc.tornVelY = Math.max(1.2f, iy);
 		npc.tornVelZ = iz;
+		npc.tornImpulseLen = (float) Math.sqrt(ix * ix + iy * iy + iz * iz);
 
 		float dirX = ix;
 		float dirZ = iz;
@@ -1456,15 +1531,112 @@ public final class RagdollNpcManager {
 		}
 		float exitYaw = (float) Math.atan2(dirX, dirZ);
 
-		// Launch severed non-torso limbs as physically tumbling limbs leaving blood drag trails!
+		// Dramatic full obliteration / splat burst: vaporizes torso, flings remaining limbs at 9..16 m/s,
+		// bursts 36-44 high-velocity gibs, 12-16 crimson blood-mist puffs, a 2.1-2.6m pool, and 8-10 splatters!
+		if (obliterated) {
+			for (SoldierLimb limb : SoldierLimb.values()) {
+				if (limb == SoldierLimb.TORSO || (newMask & limb.zoneBitMask) == 0) {
+					continue;
+				}
+				LimbPose lp = npc.limbs[limb.index];
+				double lx = lp.posed ? lp.x : cx;
+				double ly = lp.posed ? lp.y : cy;
+				double lz = lp.posed ? lp.z : cz;
+				double angle = (2.0 * Math.PI * limb.index) / 5.0 + nextUnit() * 0.7;
+				float scatterSpd = 7.5f + nextUnit() * 5.0f;
+				float rawVx = ix * 0.50f + (float) Math.cos(angle) * scatterSpd;
+				float rawVy = Math.max(3.8f, iy * 0.55f + 3.2f) + nextUnit() * 2.4f;
+				float rawVz = iz * 0.50f + (float) Math.sin(angle) * scatterSpd;
+				float speed3d = (float) Math.sqrt(rawVx * rawVx + rawVy * rawVy + rawVz * rawVz);
+				float targetSpeed = Math.clamp(speed3d, 9.2f, 15.8f);
+				float scale = speed3d > 1e-4f ? (targetSpeed / speed3d) : 1.0f;
+				npc.detachedLimbs.add(new DetachedLimb(
+					limb, lx, ly, lz,
+					rawVx * scale, Math.max(3.0f, rawVy * scale), rawVz * scale,
+					(nextUnit() - 0.5f) * 24.0f,
+					(nextUnit() - 0.5f) * 20.0f,
+					(nextUnit() - 0.5f) * 24.0f,
+					lp.rot
+				));
+			}
+
+			int gibCount = 36 + Math.floorMod(npc.npcId * 7 + entry.eventSeq() * 13, 9);
+			for (int i = 0; i < gibCount; i++) {
+				double theta = (2.0 * Math.PI * i) / gibCount + nextUnit() * 0.45;
+				float radialSpd = 5.0f + nextUnit() * 9.5f;
+				float gvx = ix * 0.45f + (float) Math.cos(theta) * radialSpd;
+				float gvy = Math.max(3.2f, iy * 0.55f + 2.4f) + nextUnit() * 5.4f;
+				float gvz = iz * 0.45f + (float) Math.sin(theta) * radialSpd;
+				float sizeM = (i % 4 == 0) ? (0.12f + nextUnit() * 0.05f) : (0.075f + nextUnit() * 0.055f);
+				int col = (i % 5 == 0) ? COL_RIB_BONE : GIB_PALETTE[i % GIB_PALETTE.length];
+				npc.gibs.add(new GibParticle(
+					cx + (nextUnit() - 0.5f) * 0.36,
+					cy + (nextUnit() - 0.5f) * 0.40,
+					cz + (nextUnit() - 0.5f) * 0.36,
+					gvx, gvy, gvz,
+					(nextUnit() - 0.5f) * 22.0f, (nextUnit() - 0.5f) * 22.0f, (nextUnit() - 0.5f) * 22.0f,
+					sizeM, col
+				));
+			}
+
+			if (vfxPool != null) {
+				int mistCount = 12 + Math.floorMod(npc.npcId * 5 + entry.eventSeq() * 11, 5);
+				for (int i = 0; i < mistCount; i++) {
+					double theta = (2.0 * Math.PI * i) / mistCount + nextUnit() * 0.4;
+					float rSpd = 2.8f + nextUnit() * 4.8f;
+					vfxPool.spawnBloodMist(
+						cx + (nextUnit() - 0.5f) * 0.35,
+						cy + (nextUnit() - 0.5f) * 0.30,
+						cz + (nextUnit() - 0.5f) * 0.35,
+						dirX * (2.6f + nextUnit() * 3.8f) + (float) Math.cos(theta) * rSpd,
+						1.4f + nextUnit() * 2.8f,
+						dirZ * (2.6f + nextUnit() * 3.8f) + (float) Math.sin(theta) * rSpd,
+						0.34f + nextUnit() * 0.18f,
+						1.65f + nextUnit() * 0.85f,
+						1.10f + nextUnit() * 0.65f
+					);
+				}
+				float poolMaxR = 2.1f + nextUnit() * 0.5f;
+				vfxPool.spawnBloodPool(cx, bloodY, cz, exitYaw, 0.58f, poolMaxR, 2.2f, 0.96f);
+
+				int sprayCount = 8 + Math.floorMod(npc.npcId * 3 + entry.eventSeq() * 7, 3);
+				for (int i = 0; i < sprayCount; i++) {
+					double theta = (2.0 * Math.PI * i) / sprayCount + (nextUnit() - 0.5) * 0.35;
+					float radialDist = 1.0f + nextUnit() * 2.4f;
+					float biasDist = (i < 4) ? (0.6f + i * 0.45f) : 0.0f;
+					double sx = cx + Math.cos(theta) * radialDist + dirX * biasDist;
+					double sz = cz + Math.sin(theta) * radialDist + dirZ * biasDist;
+					float sprayYaw = (float) Math.atan2(sx - cx, sz - cz);
+					vfxPool.spawnBloodSplatter(
+						sx,
+						bloodY + 0.0010 * (i + 1),
+						sz,
+						sprayYaw,
+						0.36f + nextUnit() * 0.32f,
+						0.78f + nextUnit() * 0.68f,
+						0.92f - (i * 0.03f)
+					);
+				}
+			}
+			return;
+		}
+
+		// Secondary blast tossed an already-torn corpse with no newly severed zones: re-launch tumble only.
+		if (!firstTornEvent && newMask == 0) {
+			return;
+		}
+
+		// Launch ONLY newly severed non-torso limbs as physically tumbling limbs leaving blood drag trails!
 		// Direct headshots vaporize the skull into gibs rather than launching an intact head block.
+		int newlySeveredLimbs = 0;
 		for (SoldierLimb limb : SoldierLimb.values()) {
-			if (limb == SoldierLimb.TORSO || (mask & limb.zoneBitMask) == 0) {
+			if (limb == SoldierLimb.TORSO || (newMask & limb.zoneBitMask) == 0) {
 				continue;
 			}
 			if (limb == SoldierLimb.HEAD && headOnly) {
 				continue;
 			}
+			newlySeveredLimbs++;
 			LimbPose lp = npc.limbs[limb.index];
 			double lx = lp.posed ? lp.x : cx;
 			double ly = lp.posed ? lp.y : cy;
@@ -1484,7 +1656,9 @@ public final class RagdollNpcManager {
 		}
 
 		// Zone-proportional burst of crimson flesh & bone gibs from the struck body zone.
-		int gibCount = hasCavity ? 24 : (legsOnly ? 18 : (headOnly ? 16 : 14));
+		int gibCount = firstTornEvent
+			? (hasCavity ? 24 : (legsOnly ? 18 : (headOnly ? 16 : 14)))
+			: Math.max(8, newlySeveredLimbs * 6 + ((newMask & MASK_TORSO_CAVITY) != 0 ? 10 : 0));
 		for (int i = 0; i < gibCount; i++) {
 			double theta = (2.0 * Math.PI * i) / gibCount + nextUnit() * 0.35;
 			float radialSpd = 2.2f + nextUnit() * (hasCavity ? 4.6f : 3.8f);
@@ -1505,7 +1679,7 @@ public final class RagdollNpcManager {
 
 		// Volumetric red blood-mist puffs + growing pool + directional exit-trajectory spray decals!
 		if (vfxPool != null) {
-			int mistCount = hasCavity ? 10 : (legsOnly ? 8 : 7);
+			int mistCount = firstTornEvent ? (hasCavity ? 10 : (legsOnly ? 8 : 7)) : 5;
 			for (int i = 0; i < mistCount; i++) {
 				double theta = (2.0 * Math.PI * i) / mistCount + nextUnit() * 0.4;
 				float rSpd = 1.5f + nextUnit() * 2.6f;
@@ -1519,11 +1693,13 @@ public final class RagdollNpcManager {
 					0.90f + nextUnit() * 0.55f
 				);
 			}
-			vfxPool.spawnBloodPool(cx, bloodY, cz, exitYaw, 0.38f, hasCavity ? 1.70f : 1.38f, 2.5f, 0.94f);
+			if (firstTornEvent) {
+				vfxPool.spawnBloodPool(cx, bloodY, cz, exitYaw, 0.38f, hasCavity ? 1.70f : 1.38f, 2.5f, 0.94f);
+			}
 
 			float sideX = -dirZ;
 			float sideZ = dirX;
-			int sprayCount = hasCavity ? 5 : 4;
+			int sprayCount = firstTornEvent ? (hasCavity ? 5 : 4) : 3;
 			for (int i = 0; i < sprayCount; i++) {
 				float dist = 0.78f + i * 0.56f;
 				float lat = ((i & 1) == 0 ? 1.0f : -1.0f) * (0.14f + nextUnit() * 0.35f);
@@ -1710,12 +1886,19 @@ public final class RagdollNpcManager {
 	 * neck stumps, severed detached limbs, and crimson gibs for the current render frame.
 	 */
 	public void collectRenderBoxes(float partialTick, List<RenderBox> out) {
+		collectRenderBoxes(partialTick, out, null);
+	}
+
+	public void collectRenderBoxes(float partialTick, List<RenderBox> out, IntPredicate livingNpcVisibility) {
 		Objects.requireNonNull(out, "out");
 		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
 		Vector3f localOff = new Vector3f();
 
 		for (TrackedNpc npc : npcs.values()) {
 			boolean warm = npc.isLiving();
+			if (warm && livingNpcVisibility != null && !livingNpcVisibility.test(npc.npcId)) {
+				continue;
+			}
 			float deadAge = npc.deadAgeS;
 			boolean tornTorso = npc.hasTornTorsoCavity();
 			boolean headless = npc.isHeadDestroyed();
@@ -1804,9 +1987,13 @@ public final class RagdollNpcManager {
 	}
 
 	private static void applyDestroyedLimbVisibility(TrackedNpc npc, NpcPosture posture, int destroyedMask) {
+		boolean obliterated = (destroyedMask & BIT_OBLITERATED) != 0;
 		for (SoldierLimb limb : SoldierLimb.values()) {
-			if (limb == SoldierLimb.TORSO) {
-				// Torso always renders (either intact, flattened, or hollow blown-open ribcage).
+			if (obliterated) {
+				// Vaporized / splattered: hide torso and every attached limb (zero intact ribcage left behind).
+				npc.limbs[limb.index].visible = false;
+			} else if (limb == SoldierLimb.TORSO) {
+				// Torso always renders unless obliterated (intact, flattened, or hollow blown-open ribcage).
 				npc.limbs[limb.index].visible = true;
 			} else if (posture == NpcPosture.DEAD_CRUSHED
 				&& (limb == SoldierLimb.LEFT_LEG || limb == SoldierLimb.RIGHT_LEG)) {
@@ -2123,6 +2310,10 @@ public final class RagdollNpcManager {
 
 	private static float clampSpeed(float v) {
 		return Float.isFinite(v) ? Math.clamp(v, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS) : 0.0f;
+	}
+
+	private static float clampGibSpeed(float v) {
+		return Float.isFinite(v) ? Math.clamp(v, -MAX_GIB_SPEED_MPS, MAX_GIB_SPEED_MPS) : 0.0f;
 	}
 
 	private static float finiteOrZero(float v) {

@@ -2,7 +2,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use glam::DVec3;
 use sector0_data::ammo::{RocketMotorDef, ShellDef};
-use sector0_data::vehicle::VehicleSpec;
+use sector0_data::vehicle::{DeployKind, VehicleSpec};
 
 use crate::projectile::{CANONICAL_DT_S, ProjectileState, step_guided_projectile};
 
@@ -199,7 +199,12 @@ pub fn compute_dispersion_ellipse(
         0.004
     };
 
-    let min_pitch = spec.turret.min_pitch_deg.to_radians();
+    let min_pitch = effective_min_pitch_rad(spec, is_deployed);
+    let min_pitch = if min_pitch.is_finite() {
+        min_pitch
+    } else {
+        0.0
+    };
     let max_pitch = spec.turret.max_pitch_deg.to_radians().max(min_pitch);
     let max_time = effective_max_time_s(shell);
     let p_plus = (pitch_rad + DR_DTHETA_STEP_RAD).min(max_pitch);
@@ -331,7 +336,7 @@ where
         return rejected(IndirectRejectReason::OutOfRange, world_yaw, hull_yaw);
     }
 
-    let min_pitch = spec.turret.min_pitch_deg.to_radians();
+    let min_pitch = effective_min_pitch_rad(spec, input.is_deployed);
     let max_pitch = spec.turret.max_pitch_deg.to_radians();
     if !min_pitch.is_finite() || !max_pitch.is_finite() || max_pitch <= min_pitch {
         return rejected(IndirectRejectReason::OutOfRange, world_yaw, hull_yaw);
@@ -797,6 +802,26 @@ fn is_cab_hazard(spec: &VehicleSpec, hull_yaw_rad: f32, pitch_rad: f32) -> bool 
         return false;
     }
     hull_yaw_rad.abs() < cab.yaw_half_deg.to_radians() && pitch_rad < cab.min_pitch_deg.to_radians()
+}
+
+fn effective_min_pitch_rad(spec: &VehicleSpec, is_deployed: bool) -> f32 {
+    if !spec.turret.min_pitch_deg.is_finite() {
+        return f32::NAN;
+    }
+    let mut min_pitch_deg = spec.turret.min_pitch_deg;
+    if let Some(deploy) = spec.deploy.as_ref().filter(|d| d.kind != DeployKind::None)
+        && (is_deployed || !deploy.can_fire_undeployed)
+    {
+        for anim in &deploy.animated_bones {
+            if anim.bone == spec.turret.pitch_bone
+                && anim.deployed_rotation_deg[0].is_finite()
+                && anim.deployed_rotation_deg[0] > 0.0
+            {
+                min_pitch_deg = min_pitch_deg.max(anim.deployed_rotation_deg[0]);
+            }
+        }
+    }
+    min_pitch_deg.to_radians()
 }
 
 fn effective_max_time_s(shell: &ShellDef) -> f32 {

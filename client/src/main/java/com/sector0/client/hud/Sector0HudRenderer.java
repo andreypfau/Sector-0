@@ -18,6 +18,7 @@ import com.sector0.client.hud.XRayProjection.VerdictKind;
 import com.sector0.client.input.BallisticReticleMath;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.VehicleInputController;
+import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver;
@@ -469,6 +470,9 @@ public final class Sector0HudRenderer {
 		OpticsState optics,
 		VehicleInputController controller
 	) {
+		if (ArtilleryStrategicCamera.shared().isActive()) {
+			return;
+		}
 		Minecraft client = Minecraft.getInstance();
 		LocalPlayer player = client.player;
 		if (player == null || client.level == null) {
@@ -666,7 +670,8 @@ public final class Sector0HudRenderer {
 		if (optics.firstPersonOptics() || !optics.isNonAimingCameraMode()) {
 			renderDualReticle(gfx, client, cam, viewProj, interp, activeWeapon, curr, optics, layout.reticle(), penPreview, fovDeg, screenW, screenH);
 		}
-		if (optics.isFirstPersonCab() && seatDef != null && client.player != null) {
+		if (seatDef != null && client.player != null
+			&& (optics.isFirstPersonCab() || vehicle.isCabDoorExitHintActive(System.currentTimeMillis()))) {
 			float hullRelYawDeg = VehicleInputController.computeHullRelativeYawDeg(interp, client.player.getYRot());
 			String cabDoorPrompt = VehicleInputController.computeInsideCabDoorPrompt(
 				vehicle, va, seatDef, optics, hullRelYawDeg,
@@ -954,11 +959,14 @@ public final class Sector0HudRenderer {
 		// LRF auto-drop / FCS zeroing indicator
 		if (!opticsDamaged && curr.lrfDistanceM().isPresent()) {
 			float lrfDist = curr.lrfDistanceM().get();
-			boolean fcsZeroed = curr.lrfZeroM().isPresent();
+			boolean fcsZeroed = curr.lrfZeroM().isPresent()
+				|| (Float.isFinite(lrfDist) && lrfDist > 1.0f
+					&& ((shell != null && !shell.propellantCharges().isEmpty())
+						|| spec.vehicleClass() != VehicleSpec.VehicleClass.MBT));
 			float muzzleVel = resolveEffectiveMuzzleVelocity(shell, curr, manualChargeIndex);
 			float dragCoeff = shell != null ? shell.dragCoeff() : 0.00018f;
 			int lrfDropPx = fcsZeroed ? 0 : Math.round(BallisticReticleMath.dropPixels(lrfDist, muzzleVel, dragCoeff, fovDeg, screenH));
-			int ly = Math.clamp(cy + lrfDropPx, cy, ladderBottom);
+			int ly = fcsZeroed ? cy : Math.clamp(cy + lrfDropPx, cy, ladderBottom);
 			int lrfColor = fcsZeroed ? (nvg ? 0xFFB8FF80 : COLOR_CYAN) : (nvg ? 0xFFB8FF80 : COLOR_WARN);
 			gfx.horizontalLine(cx - 12, cx - 3, ly, lrfColor);
 			gfx.horizontalLine(cx + 3, cx + 12, ly, lrfColor);

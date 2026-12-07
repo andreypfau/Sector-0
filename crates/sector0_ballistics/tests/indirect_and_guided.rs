@@ -741,3 +741,75 @@ fn non_finite_inputs_and_step_projectile_parity_are_safe() {
     let (_, cur) = step_guided_projectile(&mut p_nan_g, 0.05, Some(DVec3::NAN));
     assert!(cur.is_finite() && p_nan_g.vel.is_finite());
 }
+
+#[test]
+fn himars_deploy_pitch_floor_and_high_arc_range_window() {
+    let himars = load_spec(M142_HIMARS_JSON);
+    let gmlrs = himars.find_shell("m31_227_gmlrs").expect("m31_227_gmlrs");
+    let origin = DVec3::new(0.0, 64.0, 0.0);
+    let deploy_floor_rad = 6.0_f32.to_radians();
+
+    // 1) Targets below deployed 6-deg boom floor (~50 m off-cab) must reject cleanly with TooClose
+    //    instead of returning a sub-floor pitch that deadlocks launcher alignment.
+    let too_close = base_input(origin, DVec3::new(50.0, 64.0, 0.0), IndirectArc::Low);
+    let res_close = solve_indirect_ballistics(&himars, gmlrs, &too_close, |_, _| None);
+    assert!(!res_close.feasible);
+    assert_eq!(res_close.reject_reason, IndirectRejectReason::TooClose);
+
+    // 2) 150 m (Low, off-cab), 500 m (Low, off-cab), and 900 m (High / steep lofted dive) all solve
+    //    above the 6-deg deployed floor and land accurately on 3D replay!
+    for (label, target, arc, min_expected_deg) in [
+        (
+            "himars 150m low",
+            DVec3::new(150.0, 64.0, 0.0),
+            IndirectArc::Low,
+            6.0_f32,
+        ),
+        (
+            "himars 500m low",
+            DVec3::new(353.5534, 64.0, -353.5534),
+            IndirectArc::Low,
+            6.0_f32,
+        ),
+        (
+            "himars 900m high",
+            DVec3::new(0.0, 64.0, -900.0),
+            IndirectArc::High,
+            60.0_f32,
+        ),
+    ] {
+        let sol =
+            solve_indirect_ballistics(&himars, gmlrs, &base_input(origin, target, arc), |_, _| {
+                None
+            });
+        assert!(
+            sol.feasible && sol.reject_reason == IndirectRejectReason::None,
+            "{label}: expected feasible solution, got {sol:?}"
+        );
+        assert!(
+            sol.target_pitch_rad >= deploy_floor_rad - 1e-4,
+            "{label}: pitch {:.2} deg must be >= 6 deg deploy floor",
+            sol.target_pitch_rad.to_degrees()
+        );
+        assert!(
+            sol.target_pitch_rad >= min_expected_deg.to_radians() - 1e-3,
+            "{label}: pitch {:.2} deg below expected {min_expected_deg} deg",
+            sol.target_pitch_rad.to_degrees()
+        );
+        let proj = spawn_ballistic_projectile(
+            origin,
+            sol.target_world_yaw_rad,
+            sol.target_pitch_rad,
+            gmlrs,
+            sol.resolved_charge,
+        );
+        let impact = replay_3d_to_plane(proj, target.y, gmlrs.max_flight_time_s, |_| None)
+            .unwrap_or_else(|| panic!("{label}: 3D replay never reached target_y"));
+        let miss = (impact.pos - target).length();
+        assert!(
+            miss < 2.0,
+            "{label}: 3D replay missed by {miss:.2} m (pitch={:.2} deg)",
+            sol.target_pitch_rad.to_degrees()
+        );
+    }
+}

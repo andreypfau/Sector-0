@@ -49,6 +49,7 @@ use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
     RagdollNpc, angle_of_xz, apply_projectile_hit_to_npc, apply_shrapnel_hit_to_npc,
+    shell_can_hit_dead_corpse,
 };
 use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::vehicle_plugin::{
@@ -1344,14 +1345,15 @@ pub fn step_projectiles(
             }
         }
 
-        // Earliest living ragdoll NPC hit (standing/leaning or downed capsule).
+        // Earliest ragdoll NPC hit (living NPCs for all rounds; non-obliterated corpses for heavy cannon/explosives).
         let is_heavy_apfsds = !proj.is_fragment
             && proj.shell.kind == ShellKind::Apfsds
             && proj.shell.caliber_mm >= 40.0;
+        let can_hit_corpse = !proj.is_fragment && shell_can_hit_dead_corpse(&proj.shell);
         let mut best_npc: Option<(Entity, f64)> = None;
         let mut apfsds_npc_hits: Vec<(Entity, f64)> = Vec::new();
         for (n_entity, npc) in &ragdoll_npcs {
-            if npc.is_dead() {
+            if npc.is_obliterated() || (npc.is_dead() && !can_hit_corpse) {
                 continue;
             }
             let (h, r) = npc.capsule_dimensions();

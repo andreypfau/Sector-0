@@ -960,7 +960,7 @@ fn deploy_toggle_spade_outriggers_himars_boom_lift_and_fire_locks() {
     assert!(!undep_sol.feasible);
     assert_eq!(undep_sol.reject_reason, 7, "expected NotDeployed (7)");
 
-    // Deploy HIMARS while driver aim stays at ground level -> boom must still lift >= 12 deg.
+    // Deploy HIMARS while driver aim stays at ground level -> boom must still lift >= 6 deg.
     server.send_sector0(
         operator,
         &drive_input(himars_id, 0.0, 0.0, true, himars_ground_aim, false),
@@ -987,8 +987,8 @@ fn deploy_toggle_spade_outriggers_himars_boom_lift_and_fire_locks() {
     assert_ne!(himars_state.ext_flags & EXT_FLAG_DEPLOYED, 0);
     assert!((himars_state.deploy_progress - 1.0).abs() < 1e-4);
     assert!(
-        himars_state.turret_pitch_rad >= 11.8_f32.to_radians(),
-        "HIMARS launcher_boom must lift to >= 12 deg when deployed, got {:.2} deg",
+        himars_state.turret_pitch_rad >= 5.8_f32.to_radians(),
+        "HIMARS launcher_boom must lift to >= 6 deg when deployed, got {:.2} deg",
         himars_state.turret_pitch_rad.to_degrees()
     );
 }
@@ -2510,4 +2510,638 @@ fn blast_wave_event_broadcasts_for_he_detonation_and_ammo_cookoff() {
         )),
         "ammo cookoff turret toss must broadcast BLAST_SOURCE_EXPLOSION BlastWaveEvent"
     );
+}
+
+#[test]
+fn himars_map_order_execute_fires_150m_500m_low_and_900m_high_without_stall() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    let (himars_id, _) = server.spawn_via_command(operator, "s0 spawn m142_himars", "m142_himars");
+    let origin = glam::DVec3::new(-16.0, ground_y, 24.0);
+    server.vehicle_mut(himars_id, |v| {
+        v.chassis.pos = origin;
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+    });
+    server.ticks_all(3);
+    server.enter_vehicle(operator, himars_id);
+
+    server.send_sector0(
+        operator,
+        &ClientMessage::DeployToggle(DeployToggleMsg {
+            vehicle_id: himars_id,
+            deploy: true,
+        }),
+    );
+    server.ticks_all(70); // 3.5 s > 3.0 s deploy
+
+    let cases = [
+        ("150m low", [origin.x + 150.0, ground_y, origin.z], 0_u8),
+        (
+            "500m low",
+            [origin.x + 353.55, ground_y, origin.z - 353.55],
+            0_u8,
+        ),
+        ("900m high", [origin.x, ground_y, origin.z - 900.0], 1_u8),
+    ];
+
+    for (label, target_a, arc) in cases {
+        server.vehicle_mut(himars_id, |v| {
+            v.weapon_cooldowns_s.fill(0.0);
+        });
+        server.send_sector0(
+            operator,
+            &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+                vehicle_id: himars_id,
+                mode: MODE_MLRS_MULTI_TARGET,
+                arc,
+                charge_index: 0xFF,
+                mrsi_rounds: 0,
+                salvo_count: 1,
+                zone_radius_m: 0.0,
+                target_a,
+                target_b: None,
+                extra_targets: Vec::new(),
+            }),
+        );
+        let sol_msgs = decode_sector0_packets(&server.ticks_all(2));
+        let sol = sol_msgs
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::IndirectSolution(s) if s.vehicle_id == himars_id => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label}: missing IndirectSolution"));
+        assert!(
+            sol.feasible && sol.reject_reason == 0,
+            "{label}: expected feasible HIMARS solution, got {sol:?}"
+        );
+        if arc == 1 {
+            assert!(
+                sol.target_pitch_rad > 60.0_f32.to_radians(),
+                "{label}: high arc must elevate above old 60 deg cap, got {:.2} deg",
+                sol.target_pitch_rad.to_degrees()
+            );
+        }
+
+        server.send_sector0(
+            operator,
+            &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+                vehicle_id: himars_id,
+                action: ORDER_EXECUTE,
+            }),
+        );
+        // Max slew is <= 100 deg yaw @ 18 deg/s (~5.5 s) + 75 deg pitch @ 12 deg/s (~6.3 s) -> 160 ticks = 8 s.
+        let fire_msgs = decode_sector0_packets(&server.ticks_all(160));
+        let launched = fire_msgs
+            .iter()
+            .filter(|m| {
+                matches!(m, ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == himars_id)
+            })
+            .count();
+        assert_eq!(
+            launched, 1,
+            "{label}: HIMARS ORDER_EXECUTE must fire rocket with zero pitch-floor stall"
+        );
+        assert!(
+            server
+                .vehicle_clone(himars_id)
+                .active_indirect_order
+                .is_none(),
+            "{label}: active indirect order must clear after launch"
+        );
+    }
+}
+
+#[test]
+fn live_cursor_tracking_indirect_aim_slews_blooms_and_shrinks_with_solution_updates() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    let (pzh_id, _) = server.spawn_via_command(operator, "s0 spawn pzh_2000", "pzh_2000");
+    let origin = glam::DVec3::new(0.0, ground_y, 22.0);
+    server.vehicle_mut(pzh_id, |v| {
+        v.chassis.pos = origin;
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+        v.turret.yaw_rad = 0.0;
+        v.turret.pitch_rad = 0.0;
+        v.aim_bloom = 1.0;
+    });
+    server.ticks_all(3);
+    server.enter_vehicle(operator, pzh_id);
+
+    // 1) Hover IndirectAimRequest (NO ORDER_EXECUTE!) slews turret live & blooms aim_bloom!
+    let target_1 = [140.0, ground_y, origin.z - 780.0];
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: pzh_id,
+            mode: MODE_SPG_POINT,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 1,
+            zone_radius_m: 0.0,
+            target_a: target_1,
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+    );
+    server.ticks_all(12);
+    let v_slewing = server.vehicle_clone(pzh_id);
+    assert!(
+        v_slewing.active_indirect_order.is_none(),
+        "live cursor tracking must work without ORDER_EXECUTE"
+    );
+    assert!(
+        v_slewing.turret.yaw_rad < -0.05 && v_slewing.turret.pitch_rad > 0.05,
+        "PzH 2000 barrel must slew toward cursor on IndirectAimRequest, got yaw={:.3}, pitch={:.3}",
+        v_slewing.turret.yaw_rad,
+        v_slewing.turret.pitch_rad
+    );
+    assert!(
+        v_slewing.aim_bloom > 1.10,
+        "slewing turret must bloom aim_bloom above 1.0, got {:.3}",
+        v_slewing.aim_bloom
+    );
+
+    // 2) Moving cursor by > 3.0 m blooms aim_bloom upward immediately!
+    let bloom_before_move = v_slewing.aim_bloom;
+    let target_2 = [180.0, ground_y, origin.z - 770.0];
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: pzh_id,
+            mode: MODE_SPG_POINT,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 1,
+            zone_radius_m: 0.0,
+            target_a: target_2,
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+    );
+    server.ticks_all(2);
+    let bloom_after_move = server.vehicle_clone(pzh_id).aim_bloom;
+    assert!(
+        bloom_after_move > bloom_before_move + 0.15,
+        "cursor jump > 3 m must bloom aim_bloom immediately ({bloom_before_move:.3} -> {bloom_after_move:.3})"
+    );
+
+    // 3) Keep cursor stationary (refreshing keepalive at same target so turret finishes slewing),
+    //    then stop sending requests for 1.3 s while still inside the 1.5 s live window and verify
+    //    server automatically re-pushes shrinking IndirectSolutionMsg packets!
+    for _ in 0..3 {
+        server.send_sector0(
+            operator,
+            &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+                vehicle_id: pzh_id,
+                mode: MODE_SPG_POINT,
+                arc: 0,
+                charge_index: 0xFF,
+                mrsi_rounds: 0,
+                salvo_count: 1,
+                zone_radius_m: 0.0,
+                target_a: target_2,
+                target_b: None,
+                extra_targets: Vec::new(),
+            }),
+        );
+        server.ticks_all(18);
+    }
+    // One final refresh once turret has settled on target_2; boost bloom slightly to guarantee long visible shrink window.
+    server.vehicle_mut(pzh_id, |v| {
+        v.aim_bloom = 2.6;
+    });
+    server.send_sector0(
+        operator,
+        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+            vehicle_id: pzh_id,
+            mode: MODE_SPG_POINT,
+            arc: 0,
+            charge_index: 0xFF,
+            mrsi_rounds: 0,
+            salvo_count: 1,
+            zone_radius_m: 0.0,
+            target_a: target_2,
+            target_b: None,
+            extra_targets: Vec::new(),
+        }),
+    );
+    server.ticks_all(1); // consume initial reply to the keepalive
+
+    // Now send ZERO client packets for 26 ticks (1.3 s < 1.5 s live window) and collect auto-pushed solutions!
+    let auto_push_msgs = decode_sector0_packets(&server.ticks_all(26));
+    let pushed: Vec<_> = auto_push_msgs
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::IndirectSolution(s) if s.vehicle_id == pzh_id => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        pushed.len() >= 3,
+        "stationary live aim must auto-push shrinking IndirectSolution updates, got {} msgs",
+        pushed.len()
+    );
+    let first = &pushed[0];
+    let last = pushed.last().unwrap();
+    assert!(
+        last.aim_bloom < first.aim_bloom - 0.3,
+        "auto-pushed aim_bloom must shrink cleanly ({:.3} -> {:.3})",
+        first.aim_bloom,
+        last.aim_bloom
+    );
+    assert!(
+        last.disp_long_m < first.disp_long_m && last.disp_lat_m < first.disp_lat_m,
+        "auto-pushed dispersion ellipse must shrink proportionally with aim_bloom"
+    );
+    server.exit_vehicle(operator, pzh_id);
+
+    // 4) Hovering over Grad CabHazard does NOT spam CabHazard crew voice!
+    let (grad_id, _) = server.spawn_via_command(operator, "s0 spawn bm21_grad", "bm21_grad");
+    server.vehicle_mut(grad_id, |v| {
+        v.chassis.pos = glam::DVec3::new(-16.0, ground_y, 22.0);
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+    });
+    server.ticks_all(3);
+    server.enter_vehicle(operator, grad_id);
+    for _ in 0..4 {
+        server.send_sector0(
+            operator,
+            &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+                vehicle_id: grad_id,
+                mode: MODE_MLRS_AREA,
+                arc: 0,
+                charge_index: 0xFF,
+                mrsi_rounds: 0,
+                salvo_count: 6,
+                zone_radius_m: 12.0,
+                target_a: [-16.0, ground_y, -178.0], // straight over cab -> CabHazard
+                target_b: None,
+                extra_targets: Vec::new(),
+            }),
+        );
+    }
+    let hover_msgs = decode_sector0_packets(&server.ticks_all(4));
+    assert!(
+        !has_crew_voice(&hover_msgs, grad_id, CrewVoiceKind::CabHazard),
+        "IndirectAimRequest hover must NOT spam CabHazard crew voice"
+    );
+}
+
+#[test]
+fn grad_arrow_key_azimuth_sign_and_cab_exit_sides_for_grad_and_himars() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    // 1) Grad ManualQuadrantInput positive azimuth_delta_rad (->) must DECREASE turret.yaw_rad (turn RIGHT).
+    let (grad_id, _) = server.spawn_via_command(operator, "s0 spawn bm21_grad", "bm21_grad");
+    let grad_pos = glam::DVec3::new(0.0, ground_y, 20.0);
+    server.vehicle_mut(grad_id, |v| {
+        v.chassis.pos = grad_pos;
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+        v.turret.yaw_rad = 0.0;
+    });
+    server.ticks_all(3);
+    server.enter_vehicle(operator, grad_id);
+
+    server.send_sector0(
+        operator,
+        &ClientMessage::ManualQuadrantInput(ManualQuadrantInputMsg {
+            vehicle_id: grad_id,
+            charge_index: 0xFF,
+            arc: 0,
+            salvo_count: 1,
+            azimuth_delta_rad: 0.20, // RIGHT arrow -> increasing compass azimuth -> negative yaw_rad
+            elevation_delta_rad: 0.0,
+        }),
+    );
+    server.ticks_all(25);
+    let yaw_after_right = server.vehicle_clone(grad_id).turret.yaw_rad;
+    assert!(
+        yaw_after_right < -0.15,
+        "positive azimuth_delta_rad (Right arrow) must decrease turret.yaw_rad (turn RIGHT), got {yaw_after_right:.3}"
+    );
+
+    server.send_sector0(
+        operator,
+        &ClientMessage::ManualQuadrantInput(ManualQuadrantInputMsg {
+            vehicle_id: grad_id,
+            charge_index: 0xFF,
+            arc: 0,
+            salvo_count: 1,
+            azimuth_delta_rad: -0.45, // LEFT arrow -> decreasing compass azimuth -> positive yaw_rad
+            elevation_delta_rad: 0.0,
+        }),
+    );
+    server.ticks_all(40);
+    let yaw_after_left = server.vehicle_clone(grad_id).turret.yaw_rad;
+    assert!(
+        yaw_after_left > 0.15,
+        "negative azimuth_delta_rad (Left arrow) must increase turret.yaw_rad (turn LEFT), got {yaw_after_left:.3}"
+    );
+    server.exit_vehicle(operator, grad_id);
+
+    // 2) Cab exit sides for BOTH bm21_grad and m142_himars:
+    //    driver_main -> hull-local LEFT (-X); commander_sight -> hull-local RIGHT (+X).
+    let (himars_id, _) = server.spawn_via_command(operator, "s0 spawn m142_himars", "m142_himars");
+    let himars_pos = glam::DVec3::new(-16.0, ground_y, 20.0);
+    server.vehicle_mut(himars_id, |v| {
+        v.chassis.pos = himars_pos;
+        v.chassis.yaw_rad = 0.0;
+        v.chassis.vel = glam::DVec3::ZERO;
+    });
+    server.ticks_all(3);
+
+    for (label, veh_id, veh_pos) in [
+        ("bm21_grad", grad_id, grad_pos),
+        ("m142_himars", himars_id, himars_pos),
+    ] {
+        for (seat_id, expect_left) in [("driver_main", true), ("commander_sight", false)] {
+            server.move_player_near_vehicle(operator, veh_id);
+            server.send_sector0(
+                operator,
+                &ClientMessage::SeatAction(SeatActionMsg {
+                    vehicle_id: veh_id,
+                    seat_id: seat_id.into(),
+                    kind: SeatActionKind::Enter,
+                }),
+            );
+            server.ticks_all(2);
+            assert!(
+                server.vehicle_clone(veh_id).seats.contains_key(seat_id),
+                "{label}: failed to enter {seat_id}"
+            );
+
+            server.send_sector0(
+                operator,
+                &ClientMessage::SeatAction(SeatActionMsg {
+                    vehicle_id: veh_id,
+                    seat_id: seat_id.into(),
+                    kind: SeatActionKind::Exit,
+                }),
+            );
+            server.ticks_all(2);
+
+            let exit_pos = {
+                let world = server.dim_world();
+                world
+                    .query_filtered::<(&Owner, &Transform), With<Player>>()
+                    .iter(world)
+                    .find_map(|(o, tf)| (o.0 == operator).then_some(tf.translation))
+                    .expect("operator transform")
+            };
+            let local_x = exit_pos.x - veh_pos.x;
+            let local_z = exit_pos.z - veh_pos.z;
+            if expect_left {
+                assert!(
+                    local_x < -1.5,
+                    "{label} {seat_id} must exit on hull-local LEFT (-X), got local_x={local_x:.2} (pos={exit_pos:?})"
+                );
+            } else {
+                assert!(
+                    local_x > 1.5,
+                    "{label} {seat_id} must exit on hull-local RIGHT (+X), got local_x={local_x:.2} (pos={exit_pos:?})"
+                );
+            }
+            assert!(
+                local_z < -0.5,
+                "{label} {seat_id} cab exit must align forward near cab_z (< -0.5 m), got local_z={local_z:.2}"
+            );
+        }
+    }
+}
+
+#[test]
+fn artillery_lrf_direct_fire_eliminates_optic_parallax_at_200m_and_500m() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let operator = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 24.0),
+        180.0,
+        0.0,
+    );
+
+    let (target_id, _) =
+        server.spawn_via_command(operator, "s0 target m1a2_sepv3_abrams", "m1a2_sepv3_abrams");
+
+    for (spec_id, optic_pos_u) in [
+        ("pzh_2000", [-11.5_f64, 44.5_f64, -14.5_f64]),
+        ("msta_s_2s19m2", [11.5_f64, 49.5_f64, -13.8_f64]),
+    ] {
+        let (spg_id, _) =
+            server.spawn_via_command(operator, &format!("s0 spawn {spec_id}"), spec_id);
+        let spg_origin = glam::DVec3::new(30.0, ground_y, 20.0);
+        server.vehicle_mut(spg_id, |v| {
+            v.chassis.pos = spg_origin;
+            v.chassis.yaw_rad = 0.0;
+            v.chassis.vel = glam::DVec3::ZERO;
+        });
+        server.ticks_all(3);
+        server.enter_vehicle(operator, spg_id);
+
+        // World position of the optic (mirroring geo +X -> world -X and scaling 1/16).
+        let sight_world = glam::DVec3::new(
+            spg_origin.x - optic_pos_u[0] / 16.0,
+            spg_origin.y + optic_pos_u[1] / 16.0,
+            spg_origin.z + optic_pos_u[2] / 16.0,
+        );
+
+        for range_m in [200.0_f64, 500.0_f64] {
+            let target_pos = glam::DVec3::new(30.0, ground_y, spg_origin.z - range_m);
+            let target_aim_pt = glam::DVec3::new(target_pos.x, ground_y + 1.4, target_pos.z);
+            // Realistic 1P scope far-ray point 2000 m out along the optic sightline (previously caused 20+ m shortfall!).
+            let sight_dir = (target_aim_pt - sight_world).normalize();
+            let far_aim_world = sight_world + sight_dir * 2000.0;
+            let far_aim_f32 = [
+                far_aim_world.x as f32,
+                far_aim_world.y as f32,
+                far_aim_world.z as f32,
+            ];
+
+            server.vehicle_mut(spg_id, |v| {
+                v.chassis.pos = spg_origin;
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = 0.0;
+                v.chassis.roll_rad = 0.0;
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.angular_vel = glam::Vec3::ZERO;
+                v.active_charge_index = 2; // C3 full charge (shallowest angle -> maximum parallax sensitivity!)
+                v.lrf_zero_m = None;
+                v.lrf_distance_m = None;
+                v.lrf_target_y = None;
+                v.lrf_hit_world = None;
+                v.weapon_cooldowns_s.fill(0.0);
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = 0.0;
+            });
+            server.ticks_all(2);
+
+            server.vehicle_mut(target_id, |v| {
+                v.chassis.pos = target_pos;
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.vel = glam::DVec3::ZERO;
+            });
+
+            server.send_sector0(
+                operator,
+                &ClientMessage::LrfPing(LrfPingMsg {
+                    vehicle_id: spg_id,
+                    aim_world: far_aim_f32,
+                }),
+            );
+            server.send_sector0(
+                operator,
+                &drive_input(spg_id, 0.0, 0.0, true, far_aim_f32, false),
+            );
+            server.ticks_all(80);
+
+            let v_pre = server.vehicle_clone(spg_id);
+            let lrf_hit = v_pre
+                .lrf_hit_world
+                .unwrap_or_else(|| panic!("{spec_id} at {range_m} m must record lrf_hit_world"));
+            let lrf_y = v_pre
+                .lrf_target_y
+                .unwrap_or_else(|| panic!("{spec_id} at {range_m} m must record lrf_target_y"));
+            assert!((lrf_y - lrf_hit.y).abs() < 1e-6);
+
+            server.send_sector0(
+                operator,
+                &drive_input(spg_id, 0.0, 0.0, true, far_aim_f32, true),
+            );
+            let fire_msgs = decode_sector0_packets(&server.ticks_all(2));
+            server.send_sector0(
+                operator,
+                &drive_input(spg_id, 0.0, 0.0, true, far_aim_f32, false),
+            );
+            let spawn = fire_msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::ProjectileSpawn(p) if p.owner_vehicle_id == spg_id => {
+                        Some(p.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{spec_id} failed to fire at {range_m} m"));
+
+            let impact = replay_spawned_projectile_to_y(&spawn, lrf_hit.y)
+                .unwrap_or_else(|| panic!("{spec_id} at {range_m} m failed to cross target plane"));
+            let err_m = (impact.x - lrf_hit.x).hypot(impact.z - lrf_hit.z);
+            assert!(
+                err_m <= 5.0,
+                "{spec_id} 1P-optic V LRF at {range_m} m landed {err_m:.2} m off hit point (> 5.0 m! impact={impact:?}, hit={lrf_hit:?})"
+            );
+
+            // Direct-fire guided shell (slot 1: Excalibur / Krasnopol) must target exact `lrf_hit_world`
+            // instead of the 2000 m far aim point!
+            if (range_m - 500.0).abs() < 1.0 {
+                server.vehicle_mut(spg_id, |v| {
+                    v.loaded_ammo_slot = 1;
+                    v.selected_ammo_slot = 1;
+                    v.weapon_cooldowns_s.fill(0.0);
+                });
+                server.send_sector0(
+                    operator,
+                    &drive_input(spg_id, 0.0, 0.0, true, far_aim_f32, true),
+                );
+                server.ticks_all(1);
+                server.send_sector0(
+                    operator,
+                    &drive_input(spg_id, 0.0, 0.0, true, far_aim_f32, false),
+                );
+                let guided_target = {
+                    let world = server.dim_world();
+                    world
+                        .resource::<sector0_server::ballistics_plugin::ActiveProjectiles>()
+                        .0
+                        .iter()
+                        .rev()
+                        .find_map(|p| {
+                            (p.owner_vehicle_id == spg_id)
+                                .then(|| p.state.guidance.map(|g| g.target_pos))
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{spec_id} direct-fire guided shell must carry ActiveGuidance")
+                        })
+                };
+                assert!(
+                    (guided_target - lrf_hit).length() < 1e-3,
+                    "{spec_id} direct-fire guided shell must target lrf_hit_world ({lrf_hit:?}), not 2000 m far aim ({guided_target:?})"
+                );
+
+                // Panning > 3 deg away from the stale lrf_hit_world must NOT hijack the guided target.
+                let panned_aim_world =
+                    glam::DVec3::new(spg_origin.x + 250.0, ground_y + 1.4, spg_origin.z - 400.0);
+                let panned_aim_f32 = [
+                    panned_aim_world.x as f32,
+                    panned_aim_world.y as f32,
+                    panned_aim_world.z as f32,
+                ];
+                server.vehicle_mut(spg_id, |v| {
+                    v.weapon_cooldowns_s.fill(0.0);
+                });
+                server.send_sector0(
+                    operator,
+                    &drive_input(spg_id, 0.0, 0.0, true, panned_aim_f32, true),
+                );
+                server.ticks_all(1);
+                server.send_sector0(
+                    operator,
+                    &drive_input(spg_id, 0.0, 0.0, true, panned_aim_f32, false),
+                );
+                let panned_guided_target = {
+                    let world = server.dim_world();
+                    world
+                        .resource::<sector0_server::ballistics_plugin::ActiveProjectiles>()
+                        .0
+                        .iter()
+                        .rev()
+                        .find_map(|p| {
+                            (p.owner_vehicle_id == spg_id)
+                                .then(|| p.state.guidance.map(|g| g.target_pos))
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{spec_id} panned guided shell must carry ActiveGuidance")
+                        })
+                };
+                assert!(
+                    (panned_guided_target - panned_aim_world).length() < 1.0,
+                    "{spec_id} panned guided shell must target live aim ({panned_aim_world:?}), not stale lrf_hit_world ({lrf_hit:?}); got {panned_guided_target:?}"
+                );
+            }
+        }
+        server.exit_vehicle(operator, spg_id);
+    }
 }

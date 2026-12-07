@@ -109,6 +109,10 @@ const PLAYER_BLUNT_MIN_SPEED_MPS: f32 = 2.5;
 const PLAYER_IMPACT_COOLDOWN_TICKS: u32 = 10;
 const NPC_SPOT_ID_BASE: u32 = 1_000_000;
 const INDIRECT_ALIGN_TOL_RAD: f32 = 0.5_f32.to_radians();
+const INDIRECT_AIM_LIVE_WINDOW_S: f32 = 1.5;
+const INDIRECT_BLOOM_PUSH_INTERVAL_S: f32 = 0.10;
+const INDIRECT_BLOOM_PUSH_DELTA: f32 = 0.04;
+const TURRET_SLEW_BLOOM_EPS_RAD: f32 = 0.002;
 const CAB_HAZARD_VOICE_COOLDOWN_S: f32 = 2.0;
 const PASSIVE_POD_RELOAD_IDLE_S: f32 = 5.0;
 const PASSIVE_POD_RELOAD_MAX_SPEED_MPS: f32 = 1.0;
@@ -340,6 +344,10 @@ pub struct Vehicle {
     pub mrsi_cooldown_s: f32,
     pub cached_indirect_plan: Option<CachedIndirectPlan>,
     pub active_indirect_order: Option<ActiveIndirectOrder>,
+    pub indirect_aim_live_until_s: f32,
+    pub indirect_aim_requester: Option<Entity>,
+    pub last_pushed_aim_bloom: f32,
+    pub last_indirect_solution_push_s: f32,
     pub rocket_fire_seq: usize,
     pub manual_quadrant_target: Option<(f32, f32)>,
     pub manual_quadrant_aim_anchor: Option<glam::DVec3>,
@@ -372,6 +380,8 @@ pub struct Vehicle {
     pub smoke_charges: u8,
     pub lrf_distance_m: Option<f32>,
     pub lrf_zero_m: Option<f32>,
+    pub lrf_target_y: Option<f64>,
+    pub lrf_hit_world: Option<glam::DVec3>,
     pub seats: BTreeMap<String, Entity>,
     pub driver_control: Option<PlayerControlSnapshot>,
     pub gunner_control: Option<PlayerControlSnapshot>,
@@ -406,6 +416,10 @@ impl Vehicle {
             .is_some_and(|c| c.player == player)
         {
             self.rcws_control = None;
+        }
+        if self.indirect_aim_requester == Some(player) || self.seats.is_empty() {
+            self.indirect_aim_live_until_s = 0.0;
+            self.indirect_aim_requester = None;
         }
     }
 
@@ -446,6 +460,10 @@ impl Vehicle {
             mrsi_cooldown_s: 0.0,
             cached_indirect_plan: None,
             active_indirect_order: None,
+            indirect_aim_live_until_s: 0.0,
+            indirect_aim_requester: None,
+            last_pushed_aim_bloom: 1.0,
+            last_indirect_solution_push_s: 0.0,
             rocket_fire_seq: 0,
             manual_quadrant_target: None,
             manual_quadrant_aim_anchor: None,
@@ -478,6 +496,8 @@ impl Vehicle {
             smoke_charges,
             lrf_distance_m: None,
             lrf_zero_m: None,
+            lrf_target_y: None,
+            lrf_hit_world: None,
             seats: BTreeMap::new(),
             driver_control: None,
             gunner_control: None,
@@ -520,6 +540,10 @@ impl Vehicle {
         self.mrsi_cooldown_s = 0.0;
         self.cached_indirect_plan = None;
         self.active_indirect_order = None;
+        self.indirect_aim_live_until_s = 0.0;
+        self.indirect_aim_requester = None;
+        self.last_pushed_aim_bloom = 1.0;
+        self.last_indirect_solution_push_s = 0.0;
         self.rocket_fire_seq = 0;
         self.manual_quadrant_target = None;
         self.manual_quadrant_aim_anchor = None;
@@ -547,6 +571,8 @@ impl Vehicle {
         self.wreck_cookoff_timer_s = 3.0;
         self.lrf_distance_m = None;
         self.lrf_zero_m = None;
+        self.lrf_target_y = None;
+        self.lrf_hit_world = None;
     }
 
     pub(crate) fn pick_next_nonempty_slot(&self, preferred: u8) -> Option<u8> {
@@ -1131,6 +1157,25 @@ fn bone_pivot_world(
     let bone = geo.find_bone(bone_name)?;
     let mat = bones.get(bone_name)?;
     let pt = mat.transform_point3(glam::Vec3::from_array(bone.pivot));
+    pt.is_finite()
+        .then(|| glam::DVec3::new(f64::from(pt.x), f64::from(pt.y), f64::from(pt.z)))
+}
+
+fn optic_sight_world_pos(
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    optic: &sector0_data::vehicle::OpticDef,
+) -> Option<glam::DVec3> {
+    // Use `yaw_bone` when optic is mounted on `pitch_bone` so FCS gun elevation never shifts the sight anchor.
+    let bone_name = if optic.parent_bone == spec.turret.pitch_bone {
+        &spec.turret.yaw_bone
+    } else {
+        &optic.parent_bone
+    };
+    let pt = bones
+        .get(bone_name)
+        .or_else(|| bones.get(&optic.parent_bone))?
+        .transform_point3(glam::Vec3::from_array(optic.pos));
     pt.is_finite()
         .then(|| glam::DVec3::new(f64::from(pt.x), f64::from(pt.y), f64::from(pt.z)))
 }
@@ -1957,6 +2002,7 @@ fn is_two_block_dismount_clear(
 pub(crate) fn find_safe_exit_position(
     spec: &VehicleSpec,
     v: &Vehicle,
+    seat_id: &str,
     view: Option<&DimensionView<'_>>,
     blocks: Option<&Blocks>,
     tick_broken: &HashSet<[i32; 3]>,
@@ -1965,11 +2011,24 @@ pub(crate) fn find_safe_exit_position(
     let rot = v.chassis.rotation();
     let side_off = half.x + 1.1;
     let end_off = half.z + 1.1;
+    let seat_def = spec.seats.iter().find(|s| s.id == seat_id);
+    let is_cab = seat_def.is_some_and(|s| s.parent_bone == "cab");
+    // `.geo.json` +X maps to hull-local -X (LEFT); cab driver (+X/center) exits LEFT, passenger (-X) exits RIGHT.
+    // Non-cab armor keeps the standard RIGHT (+X) default matching `VehicleInputController.computeLocalExitPosition`.
+    let prefer_left =
+        is_cab && seat_def.is_some_and(|s| !s.seat_pos[0].is_finite() || s.seat_pos[0] >= 0.0);
+    let pref_sign = if prefer_left { -1.0_f32 } else { 1.0_f32 };
+    let opp_sign = -pref_sign;
+    let cab_z = seat_def
+        .filter(|s| is_cab && s.seat_pos[2].is_finite())
+        .map_or(0.0_f32, |s| s.seat_pos[2] / spec.units_per_meter.max(1.0));
     let candidates_local = [
-        glam::Vec3::new(side_off, 0.0, 0.0),  // right
-        glam::Vec3::new(-side_off, 0.0, 0.0), // left
-        glam::Vec3::new(0.0, 0.0, end_off),   // rear
-        glam::Vec3::new(0.0, 0.0, -end_off),  // front
+        glam::Vec3::new(pref_sign * side_off, 0.0, cab_z), // preferred door side at cab
+        glam::Vec3::new(pref_sign * side_off, 0.0, 0.0),   // preferred side mid-hull
+        glam::Vec3::new(opp_sign * side_off, 0.0, cab_z),  // opposite door side at cab
+        glam::Vec3::new(opp_sign * side_off, 0.0, 0.0),    // opposite side mid-hull
+        glam::Vec3::new(0.0, 0.0, -end_off),               // front
+        glam::Vec3::new(0.0, 0.0, end_off),                // rear
     ];
 
     if let (Some(dim_view), Some(blocks_ref)) = (view, blocks) {
@@ -1999,8 +2058,8 @@ pub(crate) fn find_safe_exit_position(
         );
     }
 
-    let right = rot * glam::Vec3::X;
-    let fallback = v.chassis.pos + right.as_dvec3() * f64::from(side_off);
+    let fallback =
+        v.chassis.pos + (rot * glam::Vec3::new(pref_sign * side_off, 0.0, cab_z)).as_dvec3();
     DVec3::new(fallback.x, v.chassis.pos.y, fallback.z)
 }
 
@@ -2328,14 +2387,9 @@ fn process_vehicle_client_packets(
                         .and_then(|oid| spec.optics.iter().find(|o| o.id == oid));
                     let optics_ok = !v.damage.firepower_factors().optics_damaged;
                     if optic.is_some_and(|o| o.has_lrf) && optics_ok {
-                        let o = optic
-                            .and_then(|op| {
-                                bones
-                                    .get(&op.parent_bone)
-                                    .map(|m| m.transform_point3(glam::Vec3::from_array(op.pos)))
-                            })
-                            .unwrap_or_else(|| v.chassis.pos.as_vec3() + glam::Vec3::Y * 2.0);
-                        let orig = glam::DVec3::new(f64::from(o.x), f64::from(o.y), f64::from(o.z));
+                        let orig = optic
+                            .and_then(|op| optic_sight_world_pos(spec, &bones, op))
+                            .unwrap_or_else(|| v.chassis.pos + glam::DVec3::Y * 2.0);
                         let aim = glam::DVec3::new(
                             f64::from(msg.aim_world[0]),
                             f64::from(msg.aim_world[1]),
@@ -2402,11 +2456,16 @@ fn process_vehicle_client_packets(
                         hit_dist.filter(|&d| d.is_finite() && (1.0..=4000.0).contains(&d));
                     v.lrf_distance_m = clamped_dist;
                     v.lrf_zero_m = clamped_dist;
-                    if let Some(dist) = clamped_dist {
-                        if let (Some((orig, dir)), Some(intel)) =
-                            (origin_and_dir, aux.intel.as_deref_mut())
-                        {
-                            intel.record_laser_spot(v.id, v.team_id, orig + dir * f64::from(dist));
+                    let hit_world = clamped_dist.and_then(|dist| {
+                        origin_and_dir
+                            .map(|(orig, dir)| orig + dir * f64::from(dist))
+                            .filter(|p| p.is_finite())
+                    });
+                    v.lrf_target_y = hit_world.map(|p| p.y);
+                    v.lrf_hit_world = hit_world;
+                    if let Some(hit_pos) = hit_world {
+                        if let Some(intel) = aux.intel.as_deref_mut() {
+                            intel.record_laser_spot(v.id, v.team_id, hit_pos);
                         }
                         let cue = ServerMessage::VehicleCue(VehicleCueMsg {
                             vehicle_id: v.id,
@@ -2503,6 +2562,7 @@ fn process_vehicle_client_packets(
                     v.want_deploy = msg.deploy;
                     if !msg.deploy {
                         v.active_indirect_order = None;
+                        v.indirect_aim_live_until_s = 0.0;
                     }
                 }
             }
@@ -2535,6 +2595,16 @@ fn process_vehicle_client_packets(
                     && spec.indirect_fire.is_some()
                     && let Some(shell) = resolve_primary_shell(&v, spec)
                 {
+                    let sim_time = (v.tick_counter as f32) * FIXED_TICK_DT_S;
+                    if let Some(prev_plan) = v.cached_indirect_plan.as_ref() {
+                        let prev_target = glam::DVec3::from_array(prev_plan.request.target_a);
+                        let new_target = glam::DVec3::from_array(msg.target_a);
+                        let move_dist_m = (new_target - prev_target).length() as f32;
+                        if move_dist_m.is_finite() && move_dist_m > 3.0 {
+                            let cursor_bloom = ((move_dist_m - 3.0) * 0.012).min(1.5);
+                            v.aim_bloom = (v.aim_bloom + cursor_bloom).clamp(1.0, MAX_AIM_BLOOM);
+                        }
+                    }
                     let origin = indirect_origin_world(geo, spec, &v);
                     let is_deployed = spec
                         .deploy
@@ -2568,7 +2638,6 @@ fn process_vehicle_client_packets(
                             )
                         },
                     );
-                    let reject_reason = plan.solution.reject_reason;
                     if sol_msg.feasible {
                         v.active_charge_index = sol_msg.resolved_charge;
                     }
@@ -2583,29 +2652,18 @@ fn process_vehicle_client_packets(
                         IndirectArc::Low
                     };
                     v.cached_indirect_plan = Some(plan);
+                    v.indirect_aim_live_until_s = sim_time + INDIRECT_AIM_LIVE_WINDOW_S;
+                    v.indirect_aim_requester = Some(pkt.entity);
+                    v.manual_quadrant_target = None;
+                    v.manual_quadrant_aim_anchor = None;
+                    v.last_pushed_aim_bloom = v.aim_bloom;
+                    v.last_indirect_solution_push_s = sim_time;
+                    // Hover requests omit crew voice warnings (emitted on ORDER_EXECUTE) to prevent 10 Hz audio spam.
                     send_sector0_to_player(
                         &mut packets,
                         requester_session,
                         &ServerMessage::IndirectSolution(sol_msg),
                     );
-                    let crew = crew_sessions_of(&v, &players);
-                    if reject_reason == IndirectRejectReason::ObstacleBlocked {
-                        send_crew_voice(
-                            &mut packets,
-                            &crew,
-                            v.id,
-                            v.chassis.pos,
-                            CrewVoiceKind::TargetBlocked,
-                        );
-                    } else if reject_reason == IndirectRejectReason::CabHazard {
-                        send_crew_voice(
-                            &mut packets,
-                            &crew,
-                            v.id,
-                            v.chassis.pos,
-                            CrewVoiceKind::CabHazard,
-                        );
-                    }
                 }
             }
             sector0_protocol::ClientMessage::IndirectFireOrder(msg) => {
@@ -2630,6 +2688,7 @@ fn process_vehicle_client_packets(
                 match msg.action {
                     ORDER_CANCEL => {
                         v.active_indirect_order = None;
+                        v.indirect_aim_live_until_s = 0.0;
                         if v.pod_reload_active {
                             v.pod_reload_active = false;
                             v.pod_reload_progress = 0.0;
@@ -2750,6 +2809,9 @@ fn process_vehicle_client_packets(
                             plan = re_plan;
                             v.cached_indirect_plan = Some(plan.clone());
                             if !re_msg.feasible {
+                                v.last_pushed_aim_bloom = v.aim_bloom;
+                                v.last_indirect_solution_push_s =
+                                    (v.tick_counter as f32) * FIXED_TICK_DT_S;
                                 send_sector0_to_player(
                                     &mut packets,
                                     requester_session,
@@ -2810,6 +2872,9 @@ fn process_vehicle_client_packets(
                             }
                             plan = re_plan;
                             v.cached_indirect_plan = Some(plan.clone());
+                            v.last_pushed_aim_bloom = v.aim_bloom;
+                            v.last_indirect_solution_push_s =
+                                (v.tick_counter as f32) * FIXED_TICK_DT_S;
                             send_sector0_to_player(
                                 &mut packets,
                                 requester_session,
@@ -2938,7 +3003,7 @@ fn process_vehicle_client_packets(
                             .manual_quadrant_target
                             .unwrap_or((v.turret.yaw_rad, v.turret.pitch_rad));
                         let mut target_yaw =
-                            wrap_angle_pi(base_yaw + msg.azimuth_delta_rad.clamp(-0.5, 0.5));
+                            wrap_angle_pi(base_yaw - msg.azimuth_delta_rad.clamp(-0.5, 0.5));
                         if let (Some(min_y), Some(max_y)) =
                             (spec.turret.min_yaw_deg, spec.turret.max_yaw_deg)
                         {
@@ -2954,6 +3019,7 @@ fn process_vehicle_client_packets(
                             .as_ref()
                             .or(v.driver_control.as_ref())
                             .map(|c| c.aim_world);
+                        v.indirect_aim_live_until_s = 0.0;
                     }
                 }
             }
@@ -3222,10 +3288,16 @@ fn handle_seat_action(
             let mut exit_pos = player_pos;
             if let Ok(mut v) = vehicles.get_mut(old_veh) {
                 if let Some(spec) = catalog.get(&v.spec_id) {
-                    exit_pos = find_safe_exit_position(spec, &v, view, blocks, tick_broken);
+                    exit_pos =
+                        find_safe_exit_position(spec, &v, &old_seat, view, blocks, tick_broken);
                 } else {
+                    let pref_sign = if old_seat == "commander_sight" {
+                        1.0_f64
+                    } else {
+                        -1.0_f64
+                    };
                     let right = v.chassis.rotation() * glam::Vec3::X;
-                    let hull_exit = v.chassis.pos + right.as_dvec3() * 3.0;
+                    let hull_exit = v.chassis.pos + right.as_dvec3() * (3.0 * pref_sign);
                     exit_pos = DVec3::new(hull_exit.x, v.chassis.pos.y, hull_exit.z);
                 }
                 v.remove_occupant(player, &old_seat);
@@ -4347,6 +4419,12 @@ pub fn step_vehicles(
         {
             v.rcws_control = None;
         }
+        if v.indirect_aim_requester
+            .is_some_and(|e| seated_entities.get(&e) != Some(&veh_entity))
+        {
+            v.indirect_aim_live_until_s = 0.0;
+            v.indirect_aim_requester = None;
+        }
         if v.seats.len() != prev_seat_count {
             let occ_msg = build_seat_occupancy_msg_from_lookup(&v, |e| net_ids.get(&e).copied());
             broadcast_sector0(
@@ -4596,24 +4674,19 @@ pub fn step_vehicles(
             v.ess_active = false;
         }
 
+        let sim_time = (v.tick_counter as f32) * FIXED_TICK_DT_S;
         let post_horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
         let hull_yaw_rate = v.chassis.angular_vel.y.abs();
-        let settle_s = spec
-            .indirect_fire
-            .as_ref()
-            .map_or(2.0, |i| i.aim_settle_time_s)
-            .max(0.25);
-        if post_horiz_speed > 0.35 || hull_yaw_rate > 0.08 {
-            let rise = (post_horiz_speed * 0.25 + hull_yaw_rate * 1.2) * dt;
-            v.aim_bloom = (v.aim_bloom + rise).clamp(1.0, MAX_AIM_BLOOM);
-        } else {
-            let decay = ((MAX_AIM_BLOOM - 1.0) / settle_s) * dt;
-            v.aim_bloom = (v.aim_bloom - decay).clamp(1.0, MAX_AIM_BLOOM);
+        let hull_moving = post_horiz_speed > 0.35 || hull_yaw_rate > 0.08;
+        if hull_moving {
+            v.indirect_aim_live_until_s = 0.0;
         }
 
         let firepower = v.damage.firepower_factors();
         if firepower.optics_damaged {
             v.lrf_zero_m = None;
+            v.lrf_target_y = None;
+            v.lrf_hit_world = None;
         }
 
         // Maintain active indirect-fire execution order (auto-deploy wait, MRSI/salvo clock, cancel guards).
@@ -4621,17 +4694,21 @@ pub fn step_vehicles(
             .damage
             .bustle_ammo_count
             .saturating_add(v.damage.hull_ammo_count);
-        let cancel_indirect = v.damage.knocked_out
+        let cancel_live_aim = v.damage.knocked_out
             || v.damage.turret_detached
             || v.repair_active
             || v.pod_reload_active
             || v.damage.is_fcc_disabled(spec)
+            || v.deploy.phase == DeployPhase::Undeploying;
+        let cancel_indirect = cancel_live_aim
             || v.damage.is_rocket_pod_disabled(spec)
             || !firepower.can_fire_main
-            || total_main_ammo == 0
-            || v.deploy.phase == DeployPhase::Undeploying;
+            || total_main_ammo == 0;
         if cancel_indirect {
             v.active_indirect_order = None;
+        }
+        if cancel_live_aim {
+            v.indirect_aim_live_until_s = 0.0;
         }
         let mut indirect_slew_target: Option<(f32, f32)> = None;
         let deploy_phase = v.deploy.phase;
@@ -4657,6 +4734,16 @@ pub fn step_vehicles(
                     indirect_slew_target = Some((shot.target_hull_yaw_rad, shot.target_pitch_rad));
                 }
             }
+        } else if v.indirect_aim_live_until_s > sim_time
+            && let Some(plan) = v.cached_indirect_plan.as_ref()
+            && (plan.solution.feasible
+                || plan.solution.reject_reason == IndirectRejectReason::ObstacleBlocked)
+        {
+            // Live cursor-tracking artillery slew: follow the player's map aim continuously before ORDER_EXECUTE.
+            indirect_slew_target = Some((
+                plan.solution.target_hull_yaw_rad,
+                plan.solution.target_pitch_rad,
+            ));
         }
         let base_turret_aim = gunner_snap
             .as_ref()
@@ -4711,6 +4798,7 @@ pub fn step_vehicles(
             .unwrap_or(chassis_pos);
 
         // Apply LRF FCS automatic ballistic elevation lead for the currently chambered main shell.
+        let mut aligned_lrf_hit: Option<glam::DVec3> = None;
         if let Some(zero_m) = v.lrf_zero_m
             && !firepower.optics_damaged
             && indirect_slew_target.is_none()
@@ -4729,6 +4817,23 @@ pub fn step_vehicles(
                 || spec.vehicle_class != VehicleClass::Mbt
                 || loaded_shell.rocket_motor.is_some();
             if use_drag_solver {
+                let active_optic = gunner_snap
+                    .as_ref()
+                    .and_then(|snap| {
+                        v.seats
+                            .iter()
+                            .find(|(_, pe)| **pe == snap.player)
+                            .and_then(|(sid, _)| spec.seats.iter().find(|s| s.id == *sid))
+                            .and_then(|seat| seat.optic_id.as_deref())
+                            .and_then(|oid| spec.optics.iter().find(|o| o.id == oid))
+                    })
+                    .or_else(|| spec.optics.iter().find(|o| o.has_lrf))
+                    .or_else(|| spec.optics.first());
+                let sight_pos = active_optic
+                    .and_then(|op| optic_sight_world_pos(spec, &pre_bones, op))
+                    .unwrap_or(turret_pivot);
+                let pitch_pivot_world = bone_pivot_world(geo, &pre_bones, &spec.turret.pitch_bone)
+                    .unwrap_or(turret_pivot);
                 let pitch_pivot_u = geo
                     .find_bone(&spec.turret.pitch_bone)
                     .map(|b| glam::Vec3::from_array(b.pivot))
@@ -4736,12 +4841,42 @@ pub fn step_vehicles(
                 let barrel_len_m = (glam::Vec3::from_array(primary_w.muzzle_pos) - pitch_pivot_u)
                     .length()
                     / spec.units_per_meter.max(1.0);
-                let target_range_xz = (zero_m * los_pitch.cos()).max(1.0);
-                let target_y = turret_pivot.y as f32 + zero_m * los_pitch.sin();
+                let d_sight = turret_aim - sight_pos;
+                let sight_xz = d_sight.x.hypot(d_sight.z).max(1.0);
+                let sight_los_pitch = (d_sight.y / sight_xz).atan() as f32;
+                let near_lrf_hit = v.lrf_hit_world.filter(|hit| {
+                    if !hit.is_finite() {
+                        return false;
+                    }
+                    let hit_vec = *hit - sight_pos;
+                    let hit_dist = hit_vec.length();
+                    if !hit_dist.is_finite()
+                        || hit_dist < 1.0
+                        || (hit_dist - f64::from(zero_m)).abs() > 5.0
+                    {
+                        return false;
+                    }
+                    let aim_dir = d_sight.normalize_or_zero();
+                    let hit_dir = hit_vec / hit_dist;
+                    aim_dir.length_squared() > 0.5
+                        && aim_dir.dot(hit_dir) >= 3.0_f64.to_radians().cos()
+                });
+                let (target_range_xz, target_y) = if let Some(hit) = near_lrf_hit {
+                    aligned_lrf_hit = Some(hit);
+                    let range_xz = (hit.x - pitch_pivot_world.x)
+                        .hypot(hit.z - pitch_pivot_world.z)
+                        .max(1.0) as f32;
+                    let exact_y = v.lrf_target_y.filter(|y| y.is_finite()).unwrap_or(hit.y) as f32;
+                    (range_xz, exact_y)
+                } else {
+                    let range_xz = (zero_m * sight_los_pitch.cos()).max(1.0);
+                    let est_y = sight_pos.y as f32 + zero_m * sight_los_pitch.sin();
+                    (range_xz, est_y)
+                };
                 if let Some((solved_pitch, chosen_charge)) = solve_lrf_direct_fire(
                     loaded_shell,
                     v.active_charge_index,
-                    turret_pivot.y as f32,
+                    pitch_pivot_world.y as f32,
                     barrel_len_m,
                     target_range_xz,
                     target_y,
@@ -4858,6 +4993,56 @@ pub fn step_vehicles(
         } else {
             wrap_angle_pi(v.turret.yaw_rad - old_turret_yaw) / dt
         };
+        let turret_slew_delta = if v.damage.turret_detached {
+            0.0
+        } else {
+            wrap_angle_pi(v.turret.yaw_rad - old_turret_yaw).abs()
+                + (v.turret.pitch_rad - old_turret_pitch).abs()
+        };
+        let turret_slewing = turret_slew_delta > TURRET_SLEW_BLOOM_EPS_RAD;
+        let settle_s = spec
+            .indirect_fire
+            .as_ref()
+            .map_or(2.0, |i| i.aim_settle_time_s)
+            .max(0.25);
+        if hull_moving || turret_slewing {
+            let hull_rise = if hull_moving {
+                (post_horiz_speed * 0.25 + hull_yaw_rate * 1.2) * dt
+            } else {
+                0.0
+            };
+            let slew_rise = if turret_slewing {
+                turret_slew_delta * 3.5
+            } else {
+                0.0
+            };
+            v.aim_bloom = (v.aim_bloom + hull_rise + slew_rise).clamp(1.0, MAX_AIM_BLOOM);
+        } else {
+            let decay = ((MAX_AIM_BLOOM - 1.0) / settle_s) * dt;
+            v.aim_bloom = (v.aim_bloom - decay).clamp(1.0, MAX_AIM_BLOOM);
+        }
+        if v.indirect_aim_live_until_s > sim_time
+            && !v.damage.knocked_out
+            && let Some(requester_entity) = v.indirect_aim_requester
+            && let Some(&requester_session) = owner_sessions.get(&requester_entity)
+            && let Some(plan) = v.cached_indirect_plan.as_ref()
+            && plan.solution.feasible
+        {
+            let bloom_delta = (v.aim_bloom - v.last_pushed_aim_bloom).abs();
+            let settled_snap = v.aim_bloom <= 1.0001 && v.last_pushed_aim_bloom > 1.0001;
+            let interval_ok =
+                sim_time - v.last_indirect_solution_push_s >= INDIRECT_BLOOM_PUSH_INTERVAL_S - 1e-4;
+            if (bloom_delta >= INDIRECT_BLOOM_PUSH_DELTA || settled_snap) && interval_ok {
+                let refreshed = plan.msg_with_bloom(v.aim_bloom);
+                send_sector0_to_player(
+                    &mut packets,
+                    requester_session,
+                    &ServerMessage::IndirectSolution(refreshed),
+                );
+                v.last_pushed_aim_bloom = v.aim_bloom;
+                v.last_indirect_solution_push_s = sim_time;
+            }
+        }
         let rcws_bones = compute_vehicle_bones(geo, spec, &v);
         let rcws_obstacles = if spec.weapons.iter().any(|w| w.role == WeaponRole::RcwsMg) {
             collect_rcws_self_obstacles(geo, spec, &rcws_bones)
@@ -5366,6 +5551,11 @@ pub fn step_vehicles(
             let active_guidance = if spawn_shell.guidance.is_some() {
                 let (target_world, expected_tof) = if let Some((ref shot, _)) = indirect_shot {
                     (shot.target_world, shot.expected_flight_time_s)
+                } else if let Some(lrf_hit) = aligned_lrf_hit {
+                    let est_tof = ((lrf_hit - spawn_origin).length() as f32
+                        / spawn_shell.muzzle_velocity_mps.max(20.0))
+                    .clamp(1.0, 45.0);
+                    (lrf_hit, est_tof)
                 } else {
                     let aim = gunner_snap
                         .as_ref()

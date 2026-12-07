@@ -10,7 +10,7 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
-use sector0_data::ammo::ShellDef;
+use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::vehicle::{TrackSideDef, VehicleSpec, WheelSide};
 use sector0_medical::BodyZone;
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
@@ -29,7 +29,7 @@ use crate::vehicle_plugin::{
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 const GRAVITY_MPS2: f32 = 9.81;
-const MAX_NPC_SPEED_MPS: f32 = 12.0;
+const MAX_NPC_SPEED_MPS: f32 = 22.0;
 const NPC_STANDING_HEIGHT_M: f64 = 1.90;
 const NPC_STANDING_RADIUS_M: f64 = 0.42;
 const NPC_DOWNED_HEIGHT_M: f64 = 0.55;
@@ -54,6 +54,8 @@ pub const ZONE_BIT_LEFT_ARM: u8 = 1 << 3;
 pub const ZONE_BIT_RIGHT_ARM: u8 = 1 << 4;
 pub const ZONE_BIT_LEFT_LEG: u8 = 1 << 5;
 pub const ZONE_BIT_RIGHT_LEG: u8 = 1 << 6;
+pub const ZONE_BIT_OBLITERATED: u8 = 0x80;
+const ZONE_MASK_ALL: u8 = 0x7F;
 
 /// Default test soldier spawns on the proving ground (pos, yaw_rad).
 pub const PROVING_GROUND_NPC_SPAWNS: [([f64; 3], f32); 4] = [
@@ -113,6 +115,10 @@ impl RagdollNpc {
             self.posture,
             NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen
         )
+    }
+
+    pub fn is_obliterated(&self) -> bool {
+        (self.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0
     }
 
     pub fn capsule_dimensions(&self) -> (f64, f64) {
@@ -268,7 +274,7 @@ pub fn classify_npc_hit_zone(npc: &RagdollNpc, hit_world: glam::DVec3) -> BodyZo
         0.0,
         (hit_world.z - npc.pos.z) as f32,
     );
-    if matches!(npc.posture, NpcPosture::KnockedDown | NpcPosture::GettingUp) {
+    if !matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
         let dir = lean_dir_vec(npc.lean_dir_rad);
         let left = glam::Vec3::new(dir.z, 0.0, -dir.x);
         let along = rel_xz.dot(dir);
@@ -329,7 +335,18 @@ fn rotate_xz(dir: glam::Vec3, angle_rad: f32) -> glam::Vec3 {
     glam::Vec3::new(dir.x * c + dir.z * s, 0.0, -dir.x * s + dir.z * c).normalize_or_zero()
 }
 
-/// Applies a direct primary shell or MG bullet hit to a living `RagdollNpc`.
+/// Returns `true` for heavy cannon or explosive rounds that can dismember or obliterate dead corpses.
+pub fn shell_can_hit_dead_corpse(shell: &ShellDef) -> bool {
+    if shell.kind == ShellKind::SmokeShell {
+        return false;
+    }
+    let cal = finite_f32(shell.caliber_mm);
+    let expl = finite_f32(shell.explosive_mass_kg);
+    cal >= 40.0 || (shell.kind.is_explosive() && expl >= 1.5)
+}
+
+/// Applies a direct primary shell or MG bullet hit to a living `RagdollNpc`, or a heavy cannon/explosive
+/// direct hit to an already-dead non-obliterated corpse.
 pub fn apply_projectile_hit_to_npc(
     npc: &mut RagdollNpc,
     shell: &ShellDef,
@@ -338,7 +355,7 @@ pub fn apply_projectile_hit_to_npc(
     impact_speed_mps: f32,
     seed: u64,
 ) {
-    if npc.is_dead() {
+    if npc.is_obliterated() || (npc.is_dead() && !shell_can_hit_dead_corpse(shell)) {
         return;
     }
     let zone = classify_npc_hit_zone(npc, hit_world);
@@ -360,10 +377,62 @@ pub fn apply_projectile_hit_to_npc(
     let left_vec = glam::Vec3::new(npc.yaw_rad.cos(), 0.0, -npc.yaw_rad.sin());
     let hit_lat = rel_xz.dot(left_vec);
 
-    if shell.caliber_mm >= 40.0 {
+    let safe_cal = finite_f32(shell.caliber_mm);
+    let safe_speed = finite_f32(impact_speed_mps);
+    let safe_expl = finite_f32(shell.explosive_mass_kg);
+    let is_heavy_explosive = shell.kind != ShellKind::SmokeShell
+        && (safe_expl >= 1.5
+            || (matches!(
+                shell.kind,
+                ShellKind::He
+                    | ShellKind::Heat
+                    | ShellKind::Rocket
+                    | ShellKind::GuidedRocket
+                    | ShellKind::GuidedArtillery
+            ) && safe_cal >= 75.0));
+    let is_massive_vital_cannon = safe_cal >= 100.0
+        && !matches!(shell.kind, ShellKind::Apfsds | ShellKind::SmokeShell)
+        && matches!(zone, BodyZone::Thorax | BodyZone::Stomach | BodyZone::Head);
+
+    if is_heavy_explosive || is_massive_vital_cannon {
+        let twist = (((hit_hash >> 4) & 7) as f32 / 7.0 - 0.5) * 0.28;
+        let oblit_dir = rotate_xz(horiz_dir, twist);
+        let final_dir = if oblit_dir.length_squared() > 0.25 {
+            oblit_dir
+        } else {
+            horiz_dir
+        };
+        let is_artillery_or_rocket = safe_expl >= 5.0
+            || safe_cal >= 150.0
+            || matches!(
+                shell.kind,
+                ShellKind::Rocket | ShellKind::GuidedRocket | ShellKind::GuidedArtillery
+            );
+        let impulse = if is_artillery_or_rocket {
+            let horiz_speed =
+                (14.0 + (safe_expl - 5.0).max(0.0) * 0.35 + safe_speed * 0.002).clamp(14.0, 19.5);
+            let vert_speed = (4.5 + (safe_expl - 5.0).max(0.0) * 0.16).clamp(4.5, 7.0);
+            clamp_vec3_len(final_dir * horiz_speed + glam::Vec3::Y * vert_speed, 20.0)
+        } else {
+            let horiz_speed = (9.5 + safe_expl * 0.45).clamp(9.5, 10.9);
+            let vert_speed = (4.2 + safe_expl * 0.25).clamp(4.2, 5.2);
+            clamp_vec3_len(final_dir * horiz_speed + glam::Vec3::Y * vert_speed, 11.8)
+        };
+
+        npc.hp = 0.0;
+        npc.posture = NpcPosture::DeadTornOpen;
+        npc.destroyed_zones_mask = ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
+        npc.anim_progress = 1.0;
+        npc.lean_dir_rad = angle_of_xz(final_dir);
+        npc.impulse = impulse;
+        npc.vel = impulse;
+        npc.corpse_age_s = 0.0;
+        npc.bump_event();
+        return;
+    }
+
+    if safe_cal >= 40.0 {
         let is_explosive = shell.kind.is_explosive();
-        let safe_speed = finite_f32(impact_speed_mps);
-        let safe_expl = finite_f32(shell.explosive_mass_kg);
         let (mask, impulse_dir, horiz_speed, vert_speed) = match zone {
             BodyZone::Head => {
                 // Clean decapitation: torso stays intact so headshots read distinctly from chest blowouts.
@@ -560,11 +629,11 @@ pub fn apply_projectile_hit_to_npc(
                 npc.posture = NpcPosture::DeadTornOpen;
                 npc.destroyed_zones_mask |= bit;
                 npc.anim_progress = 1.0;
-            } else {
+            } else if !npc.is_dead() {
                 npc.posture = NpcPosture::DeadIntact;
                 npc.anim_progress = 0.0;
             }
-        } else {
+        } else if !npc.is_dead() {
             npc.posture = NpcPosture::DeadIntact;
             npc.anim_progress = 0.0;
         }
@@ -596,14 +665,21 @@ pub fn apply_shrapnel_hit_to_npc(npc: &mut RagdollNpc, seg_dir: glam::DVec3, dam
     npc.bump_event();
 }
 
-/// Applies HE / HEAT explosive blast splash to a living `RagdollNpc`.
+/// Applies HE / HEAT / artillery explosive blast splash to a living `RagdollNpc` or non-obliterated corpse.
 pub fn apply_blast_splash_to_npc(
     npc: &mut RagdollNpc,
     blast_center: glam::DVec3,
     blast_radius_m: f32,
+    blast_power: f32,
     occluding_voxels: u8,
 ) {
-    if npc.is_dead() || !blast_radius_m.is_finite() || blast_radius_m <= 0.0 {
+    if npc.is_obliterated()
+        || !blast_center.is_finite()
+        || !blast_radius_m.is_finite()
+        || blast_radius_m <= 0.0
+        || !blast_power.is_finite()
+        || blast_power <= 0.0
+    {
         return;
     }
     if occluding_voxels >= 3 {
@@ -632,43 +708,104 @@ pub fn apply_blast_splash_to_npc(
         glam::Vec3::Z
     };
 
-    if eff_dist < blast_radius_m * 0.55 {
-        const LIMBS: [u8; 4] = [
-            ZONE_BIT_LEFT_ARM,
-            ZONE_BIT_RIGHT_ARM,
-            ZONE_BIT_HEAD,
-            ZONE_BIT_LEFT_LEG,
-        ];
-        let hash = u64::from(npc.npc_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (blast_center.x.to_bits() ^ blast_center.z.to_bits());
-        let limb_bit = LIMBS[(hash as usize) % LIMBS.len()];
-        let close_frac = 1.0 - (eff_dist / (blast_radius_m * 0.55).max(0.1)).clamp(0.0, 1.0);
-        let horiz_speed = (4.5 + 5.0 * close_frac).clamp(4.0, 9.5);
-        let impulse = clamp_vec3_len(horiz_dir * horiz_speed + glam::Vec3::Y * 2.8, 10.0);
+    let oblit_radius = (blast_radius_m * 0.35).clamp(2.2, 4.5).min(blast_radius_m);
+    let inner_radius = blast_radius_m * 0.60;
+    let mid_radius = blast_radius_m * 1.15;
+
+    if eff_dist <= oblit_radius && blast_power >= 3.0 {
+        let prox = 1.0 - (eff_dist / oblit_radius.max(0.1)).clamp(0.0, 1.0);
+        let pf = ((blast_power - 3.0) / 9.0).clamp(0.0, 1.0);
+        let horiz_speed = (13.5 + 4.5 * prox + 3.5 * pf).clamp(13.5, 21.0);
+        let vert_speed = (4.5 + 2.0 * prox + 1.0 * pf).clamp(4.5, 7.5);
+        let impulse = clamp_vec3_len(horiz_dir * horiz_speed + glam::Vec3::Y * vert_speed, 22.0);
 
         npc.hp = 0.0;
         npc.posture = NpcPosture::DeadTornOpen;
-        npc.destroyed_zones_mask |= ZONE_BIT_THORAX | ZONE_BIT_STOMACH | limb_bit;
+        npc.destroyed_zones_mask |= ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
         npc.anim_progress = 1.0;
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
         npc.corpse_age_s = 0.0;
         npc.bump_event();
-    } else if eff_dist < blast_radius_m * 1.1 {
-        let mid_span = (blast_radius_m * 0.55).max(0.1);
-        let t = 1.0 - ((eff_dist - blast_radius_m * 0.55) / mid_span).clamp(0.0, 1.0);
-        let speed = (4.0 + 3.0 * t).clamp(4.0, 7.0);
-        let impulse = clamp_vec3_len(
-            horiz_dir * (speed * 0.94) + glam::Vec3::Y * (speed * 0.32),
-            7.0,
-        );
-        npc.posture = NpcPosture::KnockedDown;
-        npc.get_up_timer_s = KNOCKDOWN_GET_UP_DELAY_S;
-        npc.anim_progress = 0.0;
+    } else if eff_dist < inner_radius {
+        const LIMBS: [u8; 5] = [
+            ZONE_BIT_LEFT_ARM,
+            ZONE_BIT_RIGHT_ARM,
+            ZONE_BIT_HEAD,
+            ZONE_BIT_LEFT_LEG,
+            ZONE_BIT_RIGHT_LEG,
+        ];
+        let hash = u64::from(npc.npc_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(npc.event_seq).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ (blast_center.x.to_bits() ^ blast_center.z.to_bits().rotate_left(17));
+        let close_frac = 1.0 - (eff_dist / inner_radius.max(0.1)).clamp(0.0, 1.0);
+        let limb_count = if close_frac >= 0.68 {
+            4usize
+        } else if close_frac >= 0.34 {
+            3usize
+        } else {
+            2usize
+        };
+        let start = (hash as usize) % LIMBS.len();
+        let mut limb_mask = 0u8;
+        let mut picked = 0usize;
+        // Prefer intact limbs first so secondary blasts on a corpse visibly sever remaining limbs.
+        for pass in 0..2 {
+            for &bit in LIMBS.iter().cycle().skip(start).take(LIMBS.len()) {
+                if picked >= limb_count {
+                    break;
+                }
+                if (limb_mask & bit) != 0 {
+                    continue;
+                }
+                let already_gone = (npc.destroyed_zones_mask & bit) != 0;
+                if (pass == 0 && !already_gone) || (pass == 1 && already_gone) {
+                    limb_mask |= bit;
+                    picked += 1;
+                }
+            }
+        }
+        let pf = (blast_power / 10.0).clamp(0.25, 1.25);
+        let horiz_speed = (9.5 + 4.5 * close_frac + 1.5 * pf).clamp(9.8, 15.2);
+        let vert_speed = (3.2 + 2.0 * close_frac + 0.6 * pf).clamp(3.2, 5.5);
+        let impulse = clamp_vec3_len(horiz_dir * horiz_speed + glam::Vec3::Y * vert_speed, 16.0);
+
+        npc.hp = 0.0;
+        npc.posture = NpcPosture::DeadTornOpen;
+        npc.destroyed_zones_mask |= ZONE_BIT_THORAX | ZONE_BIT_STOMACH | limb_mask;
+        npc.anim_progress = 1.0;
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
+        npc.corpse_age_s = 0.0;
+        npc.bump_event();
+    } else if eff_dist < mid_radius {
+        let mid_span = (mid_radius - inner_radius).max(0.1);
+        let t = 1.0 - ((eff_dist - inner_radius) / mid_span).clamp(0.0, 1.0);
+        let speed = (5.0 + 4.5 * t + (blast_power * 0.25).min(2.5)).clamp(5.0, 11.5);
+        let impulse = clamp_vec3_len(
+            horiz_dir * (speed * 0.92) + glam::Vec3::Y * (speed * 0.38).clamp(1.6, 4.2),
+            11.8,
+        );
+        npc.lean_dir_rad = angle_of_xz(horiz_dir);
+        npc.impulse = impulse;
+        npc.vel = impulse;
+        if npc.is_dead() {
+            npc.corpse_age_s = 0.0;
+        } else {
+            let dmg = (blast_power * (10.0 + 18.0 * t)).clamp(15.0, 140.0);
+            npc.hp = (npc.hp - dmg).max(0.0);
+            if npc.hp <= 0.0 {
+                npc.posture = NpcPosture::DeadIntact;
+                npc.anim_progress = 0.0;
+                npc.corpse_age_s = 0.0;
+            } else {
+                npc.posture = NpcPosture::KnockedDown;
+                npc.get_up_timer_s = KNOCKDOWN_GET_UP_DELAY_S;
+                npc.anim_progress = 0.0;
+            }
+        }
         npc.bump_event();
     } else if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
         npc.posture = NpcPosture::Leaning;
@@ -1522,5 +1659,265 @@ pub fn step_ragdoll_npcs(
                 }),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shell(
+        id: &str,
+        kind: ShellKind,
+        caliber_mm: f32,
+        explosive_mass_kg: f32,
+        blast_radius_m: f32,
+    ) -> ShellDef {
+        ShellDef {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            kind,
+            caliber_mm,
+            mass_kg: 18.0,
+            muzzle_velocity_mps: 850.0,
+            pen_0deg_mm: 60.0,
+            pen_60deg_mm: 30.0,
+            normalization_deg: 2.0,
+            ricochet_start_deg: 72.0,
+            ricochet_guaranteed_deg: 82.0,
+            explosive_mass_kg,
+            blast_radius_m,
+            spall_cone_deg: 25.0,
+            spall_rays: 16,
+            drag_coeff: 0.0004,
+            max_flight_time_s: 45.0,
+            projectile_model_id: None,
+            projectile_render_scale: 1.0,
+            propellant_charges: Vec::new(),
+            rocket_motor: None,
+            guidance: None,
+            smoke_cloud_radius_m: 0.0,
+            smoke_cloud_duration_s: 0.0,
+            smoke_blocks_thermal: false,
+        }
+    }
+
+    #[test]
+    fn direct_155mm_he_and_122mm_rocket_obliterate_npc_while_kinetic_limb_hits_stay_localized() {
+        let he_155 = test_shell("l15a2_155_he", ShellKind::He, 155.0, 11.3, 10.5);
+        let rocket_122 = test_shell("9m22u_122_rocket", ShellKind::Rocket, 122.0, 6.4, 8.5);
+        let autocannon_50 = test_shell("50mm_ap", ShellKind::Apfsds, 50.0, 0.0, 0.0);
+
+        // 155mm HE direct hit obliterates completely (0xFF) with high outward + upward blast impulse.
+        let mut npc1 = RagdollNpc::new(1, glam::DVec3::new(0.0, -60.0, 0.0), 0.0);
+        apply_projectile_hit_to_npc(
+            &mut npc1,
+            &he_155,
+            glam::DVec3::new(0.0, -58.9, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            650.0,
+            101,
+        );
+        assert_eq!(npc1.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(
+            npc1.destroyed_zones_mask,
+            ZONE_BIT_OBLITERATED | ZONE_MASK_ALL
+        );
+        assert_eq!(npc1.destroyed_zones_mask, 0xFF);
+        assert!(npc1.is_obliterated());
+        assert_eq!(npc1.event_seq, 1);
+        assert!(npc1.impulse.is_finite());
+        assert!(
+            (14.0..=20.0).contains(&npc1.impulse.length()),
+            "155mm direct hit impulse should be 14..20 m/s, got {:?}",
+            npc1.impulse
+        );
+        assert!(
+            (4.5..=7.0).contains(&npc1.impulse.y),
+            "155mm direct hit upward impulse should be 4.5..7.0 m/s, got {}",
+            npc1.impulse.y
+        );
+
+        // 122mm Grad rocket direct hit on a leg still obliterates completely.
+        let mut npc2 = RagdollNpc::new(2, glam::DVec3::new(4.0, -60.0, 0.0), 0.0);
+        apply_projectile_hit_to_npc(
+            &mut npc2,
+            &rocket_122,
+            glam::DVec3::new(4.15, -59.65, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            520.0,
+            202,
+        );
+        assert_eq!(npc2.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(npc2.destroyed_zones_mask, 0xFF);
+        assert_eq!(npc2.event_seq, 1);
+        assert!(
+            (14.0..=20.0).contains(&npc2.impulse.length()),
+            "122mm rocket impulse should be 14..20 m/s, got {:?}",
+            npc2.impulse
+        );
+
+        // 50mm kinetic autocannon arm hit keeps realistic limb-specific dismemberment (NOT obliterated).
+        let mut npc3 = RagdollNpc::new(3, glam::DVec3::new(8.0, -60.0, 0.0), 0.0);
+        apply_projectile_hit_to_npc(
+            &mut npc3,
+            &autocannon_50,
+            glam::DVec3::new(8.30, -58.85, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            1050.0,
+            303,
+        );
+        assert_eq!(npc3.posture, NpcPosture::DeadTornOpen);
+        assert!(!npc3.is_obliterated());
+        assert_eq!(npc3.destroyed_zones_mask, ZONE_BIT_LEFT_ARM);
+    }
+
+    #[test]
+    fn point_blank_blast_obliterates_alive_and_dead_corpses_and_skips_repeat_bursts() {
+        let center = glam::DVec3::new(0.0, -59.5, 0.0);
+
+        // 1) Living NPC at 2.0 m from 155mm blast (R=10.5m, power=10.9) -> obliterated (0xFF).
+        let mut alive = RagdollNpc::new(10, glam::DVec3::new(2.0, -60.0, 0.0), 0.0);
+        apply_blast_splash_to_npc(&mut alive, center, 10.5, 10.9, 0);
+        assert_eq!(alive.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(alive.destroyed_zones_mask, 0xFF);
+        assert_eq!(alive.event_seq, 1);
+        assert!(
+            (14.0..=22.0).contains(&alive.impulse.length()),
+            "point-blank blast impulse should be 14..22 m/s, got {:?}",
+            alive.impulse
+        );
+
+        // Repeat blast & direct artillery shell on already-obliterated corpse must be ignored cleanly!
+        let prev_impulse = alive.impulse;
+        let he_155 = test_shell("l15a2_155_he", ShellKind::He, 155.0, 11.3, 10.5);
+        apply_blast_splash_to_npc(&mut alive, center, 10.5, 10.9, 0);
+        apply_projectile_hit_to_npc(
+            &mut alive,
+            &he_155,
+            glam::DVec3::new(2.0, -59.5, 0.0),
+            glam::DVec3::new(1.0, 0.0, 0.0),
+            650.0,
+            999,
+        );
+        assert_eq!(
+            alive.event_seq, 1,
+            "already-obliterated corpse must skip repeat blasts/hits"
+        );
+        assert_eq!(alive.impulse, prev_impulse);
+
+        // 2) Already-dead DeadIntact corpse at 2.5 m -> obliterated with fresh event_seq!
+        let mut dead_corpse = RagdollNpc::new(11, glam::DVec3::new(0.0, -60.0, -2.5), 0.0);
+        dead_corpse.hp = 0.0;
+        dead_corpse.posture = NpcPosture::DeadIntact;
+        dead_corpse.event_seq = 2;
+        apply_blast_splash_to_npc(&mut dead_corpse, center, 10.5, 10.9, 0);
+        assert_eq!(dead_corpse.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(dead_corpse.destroyed_zones_mask, 0xFF);
+        assert_eq!(dead_corpse.event_seq, 3);
+        assert!((14.0..=22.0).contains(&dead_corpse.impulse.length()));
+
+        // 3) Already-dead corpse ignores small-arms 7.62mm bullet, but direct 155mm HE obliterates it.
+        let rifle_762 = test_shell("762x51_m80", ShellKind::Bullet, 7.62, 0.0, 0.0);
+        let mut dead_direct = RagdollNpc::new(12, glam::DVec3::new(10.0, -60.0, 0.0), 0.0);
+        dead_direct.hp = 0.0;
+        dead_direct.posture = NpcPosture::DeadIntact;
+        dead_direct.event_seq = 1;
+        apply_projectile_hit_to_npc(
+            &mut dead_direct,
+            &rifle_762,
+            glam::DVec3::new(10.0, -59.8, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            820.0,
+            404,
+        );
+        assert_eq!(
+            dead_direct.event_seq, 1,
+            "7.62mm bullet must skip dead corpse"
+        );
+        assert_eq!(dead_direct.posture, NpcPosture::DeadIntact);
+
+        apply_projectile_hit_to_npc(
+            &mut dead_direct,
+            &he_155,
+            glam::DVec3::new(10.0, -59.8, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            650.0,
+            405,
+        );
+        assert_eq!(dead_direct.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(dead_direct.destroyed_zones_mask, 0xFF);
+        assert_eq!(dead_direct.event_seq, 2);
+    }
+
+    #[test]
+    fn inner_ring_severs_multiple_limbs_including_right_leg_and_mid_ring_deals_real_hp_damage() {
+        let center = glam::DVec3::new(0.0, -59.0, 0.0);
+
+        // Inner dismemberment ring (dist=5.0m for R=10.0m -> 0.50*R, outside oblit_radius=3.5m).
+        let mut saw_right_leg = false;
+        for id in 20..35u32 {
+            let mut npc = RagdollNpc::new(id, glam::DVec3::new(5.0, -60.0, 0.0), 0.0);
+            apply_blast_splash_to_npc(&mut npc, center, 10.0, 10.4, 0);
+            assert_eq!(npc.posture, NpcPosture::DeadTornOpen);
+            assert!(!npc.is_obliterated());
+            assert_eq!(
+                npc.destroyed_zones_mask & (ZONE_BIT_THORAX | ZONE_BIT_STOMACH),
+                ZONE_BIT_THORAX | ZONE_BIT_STOMACH
+            );
+            let limb_bits = npc.destroyed_zones_mask
+                & (ZONE_BIT_HEAD
+                    | ZONE_BIT_LEFT_ARM
+                    | ZONE_BIT_RIGHT_ARM
+                    | ZONE_BIT_LEFT_LEG
+                    | ZONE_BIT_RIGHT_LEG);
+            let severed_count = limb_bits.count_ones();
+            assert!(
+                (2..=4).contains(&severed_count),
+                "inner blast ring must sever 2..4 limbs, got {severed_count} (mask={:#04x})",
+                npc.destroyed_zones_mask
+            );
+            assert!(
+                (10.0..=16.0).contains(&npc.impulse.length()),
+                "inner blast fling must be 10..16 m/s, got {:?}",
+                npc.impulse
+            );
+            if (limb_bits & ZONE_BIT_RIGHT_LEG) != 0 {
+                saw_right_leg = true;
+            }
+        }
+        assert!(
+            saw_right_leg,
+            "inner blast dismemberment pool must include ZONE_BIT_RIGHT_LEG"
+        );
+
+        // Mid blast ring (0.60..1.15 * R): moderate blast (power=3.5, R=6.0m, dist=6.0m -> t≈0.27)
+        // deals real non-zero HP damage and knocks down survivor.
+        let mut survivor = RagdollNpc::new(40, glam::DVec3::new(6.0, -60.0, 0.0), 0.0);
+        apply_blast_splash_to_npc(&mut survivor, center, 6.0, 3.5, 0);
+        assert!(
+            survivor.hp > 0.0 && survivor.hp < 100.0,
+            "mid-ring survivor must take real HP damage, got hp={}",
+            survivor.hp
+        );
+        assert_eq!(survivor.posture, NpcPosture::KnockedDown);
+        assert!(survivor.impulse.length() >= 5.0);
+        assert_eq!(survivor.event_seq, 1);
+
+        // A second mid-ring blast finishes off the wounded NPC cleanly into DeadIntact.
+        apply_blast_splash_to_npc(&mut survivor, center, 6.0, 3.5, 0);
+        assert_eq!(survivor.hp, 0.0);
+        assert_eq!(survivor.posture, NpcPosture::DeadIntact);
+        assert_eq!(survivor.event_seq, 2);
+
+        // Mid-ring blast on an already-dead corpse flings it WITHOUT resurrecting to KnockedDown.
+        let mut corpse = RagdollNpc::new(41, glam::DVec3::new(6.0, -60.0, 0.0), 0.0);
+        corpse.hp = 0.0;
+        corpse.posture = NpcPosture::DeadIntact;
+        corpse.event_seq = 4;
+        apply_blast_splash_to_npc(&mut corpse, center, 6.0, 3.5, 0);
+        assert_eq!(corpse.posture, NpcPosture::DeadIntact);
+        assert_eq!(corpse.event_seq, 5);
+        assert!(corpse.impulse.length() >= 5.0);
     }
 }

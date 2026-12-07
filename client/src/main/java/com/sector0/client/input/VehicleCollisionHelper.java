@@ -1,6 +1,9 @@
 package com.sector0.client.input;
 
 import com.sector0.client.model.GeoModel;
+import com.sector0.client.model.GeoModel.BakedQuad;
+import com.sector0.client.model.GeoModel.BakedVertex;
+import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec;
@@ -34,6 +37,10 @@ public final class VehicleCollisionHelper {
 
 	private static final double VEHICLE_BROADPHASE_RADIUS_M = 12.0;
 	private static final double MAX_PUSHOUT_PER_TICK_M = 0.55;
+	public static final float OPEN_CAB_DOOR_MIN_PROGRESS = 0.06f;
+	private static final float DOOR_BUMP_IMPULSE_GAIN = 32.0f;
+	private static final float DOOR_BUMP_MAX_IMPULSE_RAD_S = 7.5f;
+	private static final double DOOR_BUMP_YIELD_FACTOR = 0.78;
 
 	@FunctionalInterface
 	public interface OcclusionCheck {
@@ -538,6 +545,134 @@ public final class VehicleCollisionHelper {
 	}
 
 	/**
+	 * Builds the live world-space OBB for an open cab door bone ({@code "door_left"} or {@code "door_right"})
+	 * directly from its transformed {@code .geo.json} cube geometry.
+	 */
+	public static Optional<WorldObb> buildOpenCabDoorObb(
+		InterpolatedVehiclePose pose,
+		GeoModel geo,
+		String boneName
+	) {
+		if (pose == null || geo == null || boneName == null) {
+			return Optional.empty();
+		}
+		Matrix4f boneMat = pose.hullBones().get(boneName);
+		GeoBone bone = geo.findBone(boneName).orElse(null);
+		if (boneMat == null || bone == null || bone.quads().isEmpty()) {
+			return Optional.empty();
+		}
+		float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, minZ = Float.POSITIVE_INFINITY;
+		float maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
+		for (BakedQuad q : bone.quads()) {
+			BakedVertex[] verts = q.vertices();
+			for (int i = 0; i < verts.length; i++) {
+				BakedVertex v = verts[i];
+				minX = Math.min(minX, v.x());
+				minY = Math.min(minY, v.y());
+				minZ = Math.min(minZ, v.z());
+				maxX = Math.max(maxX, v.x());
+				maxY = Math.max(maxY, v.y());
+				maxZ = Math.max(maxZ, v.z());
+			}
+		}
+		if (!Float.isFinite(minX) || !Float.isFinite(maxX)) {
+			return Optional.empty();
+		}
+		float[] centerGeo = {0.5f * (minX + maxX), 0.5f * (minY + maxY), 0.5f * (minZ + maxZ)};
+		float[] halfGeo = {
+			Math.max(1.2f, 0.5f * (maxX - minX)),
+			Math.max(1.0f, 0.5f * (maxY - minY)),
+			Math.max(1.0f, 0.5f * (maxZ - minZ))
+		};
+		return Optional.of(boneGeoBoxToWorld(pose, boneMat, centerGeo, halfGeo, null));
+	}
+
+	/**
+	 * Raycasts from {@code (ox, oy, oz)} along {@code (dx, dy, dz)} up to {@code maxDist} against all Sector-0
+	 * vehicles other than {@code excludeVehicleId} (hull, turret, and wheeled cab/hood plates) and returns the
+	 * nearest hit distance for 3rd-person aim &amp; LRF target convergence.
+	 */
+	public static OptionalDouble raycastOtherVehicleDistance(
+		double ox, double oy, double oz,
+		double dx, double dy, double dz,
+		double maxDist,
+		int excludeVehicleId,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		long frameTimeNs
+	) {
+		if (worldState == null || assets == null || !Double.isFinite(maxDist) || maxDist <= 0.0) {
+			return OptionalDouble.empty();
+		}
+		double lenSq = dx * dx + dy * dy + dz * dz;
+		if (!Double.isFinite(lenSq) || lenSq < 1e-8) {
+			return OptionalDouble.empty();
+		}
+		double invLen = 1.0 / Math.sqrt(lenSq);
+		double ux = dx * invLen;
+		double uy = dy * invLen;
+		double uz = dz * invLen;
+
+		double bestT = maxDist;
+		boolean hitAny = false;
+		for (VehicleClientEntity veh : worldState.vehicles()) {
+			if (veh.vehicleId() == excludeVehicleId) {
+				continue;
+			}
+			double[] vp = veh.currState().pos();
+			double px = vp[0] - ox;
+			double py = vp[1] + 1.4 - oy;
+			double pz = vp[2] - oz;
+			double proj = Math.clamp(px * ux + py * uy + pz * uz, 0.0, bestT);
+			double cx = px - ux * proj;
+			double cy = py - uy * proj;
+			double cz = pz - uz * proj;
+			if (cx * cx + cy * cy + cz * cz > 64.0) {
+				continue;
+			}
+			VehicleAssets va;
+			try {
+				va = assets.get(veh.specId());
+			} catch (RuntimeException ex) {
+				continue;
+			}
+			InterpolatedVehiclePose pose = Sector0WorldRenderer.interpolatePoseNs(veh, va, frameTimeNs);
+			OptionalDouble hullHit = buildChassisHullObb(pose, va.spec()).rayIntersect(ox, oy, oz, ux, uy, uz, 0.0f, bestT);
+			if (hullHit.isPresent() && hullHit.getAsDouble() > 0.0 && hullHit.getAsDouble() < bestT) {
+				bestT = hullHit.getAsDouble();
+				hitAny = true;
+			}
+			Optional<WorldObb> turretObb = buildTurretEnvelopeObb(pose, va.spec(), veh.isTurretDetached());
+			if (turretObb.isPresent()) {
+				OptionalDouble turretHit = turretObb.get().rayIntersect(ox, oy, oz, ux, uy, uz, 0.0f, bestT);
+				if (turretHit.isPresent() && turretHit.getAsDouble() > 0.0 && turretHit.getAsDouble() < bestT) {
+					bestT = turretHit.getAsDouble();
+					hitAny = true;
+				}
+			}
+			if (va.spec().tracksLeft() == null && va.spec().wheeled() != null) {
+				for (ArmorPlateDef plate : va.spec().armorPlates()) {
+					String pb = plate.parentBone();
+					if (!("cab".equals(pb) || "hood".equals(pb) || "equipment_deck".equals(pb))) {
+						continue;
+					}
+					Matrix4f boneMat = pose.hullBones().get(pb);
+					if (boneMat == null) {
+						continue;
+					}
+					OptionalDouble plateHit = boneGeoBoxToWorld(pose, boneMat, plate.center(), plate.halfExtents(), plate.rotationDeg())
+						.rayIntersect(ox, oy, oz, ux, uy, uz, 0.0f, bestT);
+					if (plateHit.isPresent() && plateHit.getAsDouble() > 0.0 && plateHit.getAsDouble() < bestT) {
+						bestT = plateHit.getAsDouble();
+						hitAny = true;
+					}
+				}
+			}
+		}
+		return hitAny ? OptionalDouble.of(bestT) : OptionalDouble.empty();
+	}
+
+	/**
 	 * Tests whether the world segment from {@code (x0,y0,z0)} to {@code (x1,y1,z1)} is blocked by
 	 * any live or wrecked vehicle's solid hull or turret OBB (used to occlude remote player nametags).
 	 */
@@ -760,6 +895,7 @@ public final class VehicleCollisionHelper {
 		double curCz = 0.5 * (minZ + maxZ);
 
 		List<WorldObb> obbs = null;
+		boolean bumpedOpenDoor = false;
 		for (VehicleClientEntity veh : worldState.vehicles()) {
 			double[] vp = veh.currState().pos();
 			double ddx = curCx - vp[0];
@@ -779,11 +915,102 @@ public final class VehicleCollisionHelper {
 				obbs = new ArrayList<>(6);
 			}
 			obbs.addAll(buildSolidCollisionObbs(pose, va.spec(), va.geo(), veh.isTurretDetached()));
+			if (veh.leftDoorProgress() > OPEN_CAB_DOOR_MIN_PROGRESS
+				&& resolveOpenCabDoorBump(veh, pose, va.geo(), "door_left", true, minX, minY, minZ, maxX, maxY, maxZ, mx, my, mz)) {
+				bumpedOpenDoor = true;
+			}
+			if (veh.rightDoorProgress() > OPEN_CAB_DOOR_MIN_PROGRESS
+				&& resolveOpenCabDoorBump(veh, pose, va.geo(), "door_right", false, minX, minY, minZ, maxX, maxY, maxZ, mx, my, mz)) {
+				bumpedOpenDoor = true;
+			}
 		}
 		if (obbs == null || obbs.isEmpty()) {
 			return new double[] {mx, my, mz};
 		}
-		return resolvePlayerMovementAgainstObbs(minX, minY, minZ, maxX, maxY, maxZ, mx, my, mz, maxUpStep, onGround, obbs);
+		double[] resolved = resolvePlayerMovementAgainstObbs(minX, minY, minZ, maxX, maxY, maxZ, mx, my, mz, maxUpStep, onGround, obbs);
+		if (bumpedOpenDoor) {
+			// Light yielding resistance when shouldering an open swinging cab door (never snags the player).
+			resolved[0] *= DOOR_BUMP_YIELD_FACTOR;
+			resolved[2] *= DOOR_BUMP_YIELD_FACTOR;
+		}
+		return resolved;
+	}
+
+	private static boolean resolveOpenCabDoorBump(
+		VehicleClientEntity veh,
+		InterpolatedVehiclePose pose,
+		GeoModel geo,
+		String boneName,
+		boolean leftSide,
+		double minX, double minY, double minZ,
+		double maxX, double maxY, double maxZ,
+		double mx, double my, double mz
+	) {
+		Optional<WorldObb> doorOpt = buildOpenCabDoorObb(pose, geo, boneName);
+		if (doorOpt.isEmpty()) {
+			return false;
+		}
+		GeoBone doorBone = geo.findBone(boneName).orElse(null);
+		if (doorBone == null) {
+			return false;
+		}
+		WorldObb doorObb = doorOpt.get();
+		double pxHalf = 0.5 * (maxX - minX);
+		double pzHalf = 0.5 * (maxZ - minZ);
+		double targetCx = 0.5 * (minX + maxX) + mx;
+		double targetCz = 0.5 * (minZ + maxZ) + mz;
+		double footY = minY + my;
+		double headY = maxY + my;
+		double topY = doorObb.topSurfaceYAt(targetCx, targetCz);
+		double botY = doorObb.botSurfaceYAt(targetCx, targetCz);
+		if (footY >= topY - 0.02 || headY <= botY + 0.02) {
+			return false;
+		}
+		double midY = 0.5 * (footY + headY);
+		double rx = targetCx - doorObb.cx();
+		double ry = midY - doorObb.cy();
+		double rz = targetCz - doorObb.cz();
+		double lx = rx * doorObb.axisX().x + ry * doorObb.axisX().y + rz * doorObb.axisX().z;
+		double lz = rx * doorObb.axisZ().x + ry * doorObb.axisZ().y + rz * doorObb.axisZ().z;
+		double ex = (double) doorObb.hx() + Math.abs(doorObb.axisX().x) * pxHalf + Math.abs(doorObb.axisX().z) * pzHalf;
+		double ez = (double) doorObb.hz() + Math.abs(doorObb.axisZ().x) * pxHalf + Math.abs(doorObb.axisZ().z) * pzHalf;
+		if (ex - Math.abs(lx) <= 1e-4 || ez - Math.abs(lz) <= 1e-4) {
+			return false;
+		}
+
+		double[] hingeWorld = pose.toWorldPoint(boneName, doorBone.pivot(), 1.5f);
+		double[] contact = doorObb.closestPoint(targetCx, midY, targetCz);
+		Vector3f lever = new Vector3f(
+			(float) (contact[0] - hingeWorld[0]),
+			(float) (contact[1] - hingeWorld[1]),
+			(float) (contact[2] - hingeWorld[2])
+		);
+		Vector3f hullUp = pose.chassisRot().transform(new Vector3f(0.0f, 1.0f, 0.0f)).normalize();
+		float sideSign = leftSide ? -1.0f : 1.0f;
+
+		double moveHoriz = Math.hypot(mx, mz);
+		Vector3f pushVec;
+		float gain;
+		if (moveHoriz > 1e-4) {
+			pushVec = new Vector3f((float) mx, 0.0f, (float) mz);
+			gain = DOOR_BUMP_IMPULSE_GAIN;
+		} else {
+			double dxAway = doorObb.cx() - targetCx;
+			double dzAway = doorObb.cz() - targetCz;
+			double lenAway = Math.hypot(dxAway, dzAway);
+			if (lenAway < 1e-4) {
+				return false;
+			}
+			pushVec = new Vector3f((float) (dxAway / lenAway * 0.06), 0.0f, (float) (dzAway / lenAway * 0.06));
+			gain = DOOR_BUMP_IMPULSE_GAIN * 0.5f;
+		}
+		float tauOpen = sideSign * lever.cross(pushVec, new Vector3f()).dot(hullUp);
+		float impulse = Math.clamp(tauOpen * gain, -DOOR_BUMP_MAX_IMPULSE_RAD_S, DOOR_BUMP_MAX_IMPULSE_RAD_S);
+		if (Math.abs(impulse) > 0.05f) {
+			veh.applyCabDoorImpulse(leftSide, impulse);
+			return true;
+		}
+		return false;
 	}
 
 	/**

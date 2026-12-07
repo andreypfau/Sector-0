@@ -4,13 +4,19 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.sector0.client.input.OpticsState;
+import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
 import com.sector0.client.map.ArtilleryMapScreen.BallisticArc3D;
 import com.sector0.client.map.ArtilleryMapScreen.MapController;
 import com.sector0.client.map.ArtilleryMapScreen.MapViewport;
+import com.sector0.client.map.ArtilleryStrategicCamera.CameraPose;
+import com.sector0.client.map.ArtilleryStrategicCamera.ViewMode;
 import com.sector0.client.map.SatelliteTileCache.CellSample;
 import com.sector0.client.map.SatelliteTileCache.DecodedTile;
 import com.sector0.client.map.SatelliteTileCache.TileColumnData;
@@ -24,15 +30,21 @@ import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.IndirectAimRequest;
 import com.sector0.client.protocol.Sector0Messages.IndirectFireOrder;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
+import com.sector0.client.protocol.Sector0Messages.MapBlip;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MapTileRequestEntry;
+import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
+import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.state.ClientWorldState;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.zip.Deflater;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
 import org.junit.jupiter.api.Test;
 
 class ArtilleryMapTest {
@@ -812,6 +824,335 @@ class ArtilleryMapTest {
 		BallisticArc3D arcA = map.resolvePrimaryArc3D(origin, target, pzhSpec, shellA, sol);
 		BallisticArc3D arcB = map.resolvePrimaryArc3D(origin, target, pzhSpec, shellB, sol);
 		assertTrue(arcA != arcB, "primary arc cache must not return the same cached instance for different shells");
+	}
+
+	@Test
+	void strategicCameraReverseZUnprojectRoundtripModeToggleMmbPanChunkSafeClampAndAntiRadar() {
+		ArtilleryStrategicCamera cam = new ArtilleryStrategicCamera();
+		cam.activate(42, 100.0, -60.0, -200.0);
+		assertTrue(cam.isActive());
+		assertEquals(ViewMode.STRATEGIC, cam.viewMode());
+
+		// 1. Reverse-Z [1..0] projection matrix matching MC 26.4 camera (yaw=180 North-up, pitch=58 down).
+		int guiW = 960;
+		int guiH = 540;
+		CameraPose pose = cam.computeCameraPose(100.0, -200.0, 100.0, -200.0, 12, 320.0);
+		assertEquals(ArtilleryStrategicCamera.STRATEGIC_PITCH_DEG, pose.pitchDeg(), 1e-4f);
+		assertEquals(ArtilleryStrategicCamera.DEFAULT_YAW_DEG, pose.yawDeg(), 1e-4f);
+		assertFalse(pose.liftedAboveMaxSection());
+
+		Matrix4f viewRot = buildMcViewRotationMatrix(pose.yawDeg(), pose.pitchDeg());
+		Matrix4f reverseZProj = buildReverseZPerspective(
+			(float) Math.toRadians(ArtilleryStrategicCamera.STRATEGIC_FOV_DEG),
+			(float) guiW / (float) guiH,
+			0.05f,
+			2048.0f
+		);
+		Matrix4f viewRotProj = new Matrix4f(reverseZProj).mul(viewRot);
+		cam.updateFrameMatrices(pose.x(), pose.y(), pose.z(), viewRotProj, guiW, guiH);
+
+		// Round-trip accuracy across screen corners and center in Reverse-Z.
+		double[][] screenSamples = {{480.0, 270.0}, {220.0, 140.0}, {760.0, 410.0}, {120.0, 460.0}};
+		for (double[] s : screenSamples) {
+			Vec3 ray = cam.unprojectCursorRay(s[0], s[1]);
+			assertEquals(1.0, ray.length(), 1e-4, "unprojected ray must be unit length");
+			assertTrue(ray.y < -0.05, "overhead strategic camera ray must point downward, got " + ray);
+			double dist = 85.0;
+			float[] back = cam.projectWorldToGui(
+				pose.x() + ray.x * dist,
+				pose.y() + ray.y * dist,
+				pose.z() + ray.z * dist
+			);
+			assertNotNull(back);
+			assertEquals(s[0], back[0], 0.25, "Reverse-Z roundtrip guiX mismatch");
+			assertEquals(s[1], back[1], 0.25, "Reverse-Z roundtrip guiY mismatch");
+		}
+		// Point strictly behind camera must return null.
+		assertNull(cam.projectWorldToGui(pose.x(), pose.y() + 60.0, pose.z() + 80.0));
+
+		// Also verify standard OpenGL [-1..1] projection works identically (clip-depth convention immune).
+		Matrix4f glProj = new Matrix4f().perspective(
+			(float) Math.toRadians(ArtilleryStrategicCamera.STRATEGIC_FOV_DEG),
+			(float) guiW / (float) guiH,
+			0.05f,
+			2048.0f
+		);
+		cam.updateFrameMatrices(pose.x(), pose.y(), pose.z(), new Matrix4f(glProj).mul(viewRot), guiW, guiH);
+		Vec3 glCenterRay = cam.unprojectCursorRay(480.0, 270.0);
+		assertTrue(glCenterRay.y < -0.5, "OpenGL projection ray must also point forward/down, got " + glCenterRay);
+		float[] glBack = cam.projectWorldToGui(
+			pose.x() + glCenterRay.x * 80.0,
+			pose.y() + glCenterRay.y * 80.0,
+			pose.z() + glCenterRay.z * 80.0
+		);
+		assertNotNull(glBack);
+		assertEquals(480.0, glBack[0], 0.25);
+		assertEquals(270.0, glBack[1], 0.25);
+
+		// 2. G key toggles STRATEGIC <-> TRAJECTORY (32..38 deg pitch aligned along gun->focus azimuth).
+		cam.setFocus(250.0, -60.0, -350.0);
+		assertEquals(ViewMode.TRAJECTORY, cam.toggleViewMode(100.0, -200.0));
+		CameraPose trajPose = cam.computeCameraPose(100.0, -200.0, 100.0, -200.0, 16, 320.0);
+		assertTrue(
+			trajPose.pitchDeg() >= ArtilleryStrategicCamera.TRAJECTORY_MIN_PITCH_DEG - 1e-3f
+				&& trajPose.pitchDeg() <= ArtilleryStrategicCamera.TRAJECTORY_MAX_PITCH_DEG + 1e-3f,
+			"TRAJECTORY pitch must be in 32..38 deg, got " + trajPose.pitchDeg()
+		);
+		float expectedAz = (float) Math.toDegrees(Math.atan2(-(250.0 - 100.0), (-350.0 - (-200.0))));
+		assertEquals(expectedAz, trajPose.yawDeg(), 0.2f);
+		assertEquals(ViewMode.STRATEGIC, cam.toggleViewMode(100.0, -200.0));
+
+		// 3. MMB drag updates focus XZ cleanly.
+		cam.setFocus(100.0, -60.0, -200.0);
+		cam.computeCameraPose(100.0, -200.0, 100.0, -200.0, 12, 320.0);
+		double beforeX = cam.focusX();
+		double beforeZ = cam.focusZ();
+		cam.panByScreenDelta(40.0, 30.0, 540);
+		assertTrue(cam.focusX() < beforeX, "dragging right must move North-up focus West (-X)");
+		assertTrue(cam.focusZ() < beforeZ, "dragging down must move North-up focus North (-Z)");
+
+		// 4. Chunk-safe clamp: inside safe radius stays <= safeRadiusM while <= maxSectionY; distant pan lifts > maxSectionY!
+		double safeRadius = (10 - 2) * 16.0; // 128 m
+		double maxSectionTopY = ArtilleryStrategicCamera.maxSectionTopBlockY(19); // 320 m
+		// Case A: focus inside safeRadius (120 m south) so tilted camera boom would poke to ~160 m -> clamped to safeRadius.
+		cam.setFocus(0.0, -60.0, 120.0);
+		CameraPose clampedPose = cam.computeCameraPose(0.0, 0.0, 0.0, 0.0, 10, maxSectionTopY);
+		double clampedHoriz = Math.hypot(clampedPose.x(), clampedPose.z());
+		assertTrue(clampedHoriz <= safeRadius + 1e-3, "camera XZ must clamp inside loaded chunks: " + clampedHoriz);
+		assertFalse(clampedPose.liftedAboveMaxSection());
+		assertTrue(clampedPose.y() <= maxSectionTopY);
+
+		// Case B: focus panned 600 m away into distant SatelliteTileCache territory -> lifted cleanly above maxSectionTopY!
+		cam.setFocus(0.0, -60.0, -600.0);
+		CameraPose distantPose = cam.computeCameraPose(0.0, 0.0, 0.0, 0.0, 10, maxSectionTopY);
+		assertTrue(distantPose.liftedAboveMaxSection());
+		assertTrue(distantPose.y() > maxSectionTopY, "distant camera must lift above maxSectionTopY, got " + distantPose.y());
+
+		// 5. Strict anti-radar visibility check: own, friendly, and actively spotted enemies only!
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(1, "pzh_2000", new double[] {0, -60, 0}, 0, 0, 0, 0, 0, 0, 0, 1), 100L);
+		world.apply(new VehicleSpawn(2, "m1a2_sepv3_abrams", new double[] {30, -60, -40}, 0, 0, 0, 0, 0, 0, 0, 1), 100L);
+		world.apply(new VehicleSpawn(3, "t90m_proryv", new double[] {0, -60, -200}, 0, 0, 0, 0, 0, 0, 0, 2), 100L);
+		world.apply(new VehicleSpawn(4, "t90m_proryv", new double[] {50, -60, -250}, 0, 0, 0, 0, 0, 0, 0, 2), 100L);
+		world.setLocalSeat(1, "driver_main");
+		world.apply(new TacticalMapSnapshot(
+			10,
+			List.of(
+				new MapBlip(3, 2, ArtilleryMapScreen.UNIT_KIND_MBT, new double[] {0, -60, -200}, 0.0f, 6.5f),
+				new MapBlip(4, 2, ArtilleryMapScreen.UNIT_KIND_MBT, new double[] {50, -60, -250}, 0.0f, 0.0f),
+				new MapBlip(501, 2, ArtilleryMapScreen.UNIT_KIND_INFANTRY, new double[] {20, -60, -180}, 0.0f, 4.0f)
+			),
+			List.of()
+		), 150L);
+
+		assertTrue(ArtilleryStrategicCamera.isVehicleVisibleInStrategicView(1, world), "own vehicle visible");
+		assertTrue(ArtilleryStrategicCamera.isVehicleVisibleInStrategicView(2, world), "friendly team visible");
+		assertTrue(ArtilleryStrategicCamera.isVehicleVisibleInStrategicView(3, world), "actively spotted enemy visible");
+		assertFalse(ArtilleryStrategicCamera.isVehicleVisibleInStrategicView(4, world), "expired/unspotted enemy hidden");
+		assertFalse(ArtilleryStrategicCamera.isVehicleVisibleInStrategicView(999, world), "unknown unspotted enemy hidden");
+		assertTrue(ArtilleryStrategicCamera.isPlayerVisibleInStrategicView(501, 100, world), "spotted enemy player visible");
+		assertFalse(ArtilleryStrategicCamera.isPlayerVisibleInStrategicView(502, 100, world), "unspotted enemy player hidden");
+		assertFalse(ArtilleryStrategicCamera.isPlayerVisibleInStrategicView(100, 100, world), "local seated player hidden");
+	}
+
+	@Test
+	void liveMouseMovedThrottlesAimRequestsSpgLmbFiresImmediatelyAndHimarsPinsInBothArcs() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new VehicleSpawn(10, "pzh_2000", new double[] {0.0, -60.0, 0.0}, 0, 0, 0, 0, 0, 0, 0), 100L);
+		world.setLocalSeat(10, "driver_main");
+
+		SatelliteTileCache cache = new SatelliteTileCache();
+		List<ClientMessage> sent = new ArrayList<>();
+		ArtilleryStrategicCamera cam = new ArtilleryStrategicCamera();
+		MapController spgMap = new MapController(world, assets, cache, sent::add, cam);
+		spgMap.activateStrategicCamera();
+
+		CameraPose pose = cam.computeCameraPose(0.0, 0.0, 0.0, 0.0, 12, 320.0);
+		Matrix4f viewRotProj = new Matrix4f(buildReverseZPerspective(
+			(float) Math.toRadians(ArtilleryStrategicCamera.STRATEGIC_FOV_DEG), 16.0f / 9.0f, 0.05f, 2048.0f
+		)).mul(buildMcViewRotationMatrix(pose.yawDeg(), pose.pitchDeg()));
+		cam.updateFrameMatrices(pose.x(), pose.y(), pose.z(), viewRotProj, 960, 540);
+
+		// Live mouseMoved dispatches throttled IndirectAimRequest (~10 Hz).
+		assertTrue(spgMap.onLiveMouseMoved(480.0, 220.0, 1_000L, null));
+		assertEquals(1, sent.size());
+		assertTrue(sent.getFirst() instanceof IndirectAimRequest);
+
+		// Within 100 ms throttle window -> cursor updates without flooding packets.
+		assertFalse(spgMap.onLiveMouseMoved(490.0, 210.0, 1_040L, null));
+		assertEquals(1, sent.size());
+
+		// After >= 100 ms -> emits next IndirectAimRequest tracking cursor.
+		assertTrue(spgMap.onLiveMouseMoved(510.0, 190.0, 1_120L, null));
+		assertEquals(2, sent.size());
+		assertTrue(sent.getLast() instanceof IndirectAimRequest);
+
+		// G key toggles strategic camera view mode from MapController.
+		assertEquals(ViewMode.STRATEGIC, cam.viewMode());
+		assertTrue(spgMap.onKeyPressed(InputConstants.KEY_G));
+		assertEquals(ViewMode.TRAJECTORY, cam.viewMode());
+
+		// LMB click on SPG immediately fires (ORDER_EXECUTE) at aimed cursor target!
+		int beforeClick = sent.size();
+		assertTrue(spgMap.onWorldMouseClicked(
+			0, 510.0, 190.0, new double[] {15.0, -60.0, -240.0}, spgMap.viewportFor(960, 540)
+		));
+		assertTrue(sent.size() > beforeClick);
+		assertEquals(
+			new IndirectFireOrder(10, ArtilleryMapScreen.ORDER_EXECUTE),
+			sent.getLast(),
+			"LMB click on SPG must dispatch instant ORDER_EXECUTE"
+		);
+
+		// HIMARS multi-target: LMB places pins without auto-firing, works in ARC_LOW & ARC_HIGH, SPACE launches.
+		ClientWorldState himarsWorld = new ClientWorldState();
+		himarsWorld.apply(new VehicleSpawn(11, "m142_himars", new double[] {0.0, -60.0, 0.0}, 0, 0, 0, 0, 0, 0, 0), 100L);
+		himarsWorld.setLocalSeat(11, "driver_main");
+		List<ClientMessage> hSent = new ArrayList<>();
+		ArtilleryStrategicCamera hCam = new ArtilleryStrategicCamera();
+		MapController hMap = new MapController(himarsWorld, assets, cache, hSent::add, hCam);
+		hMap.activateStrategicCamera();
+
+		assertEquals(ArtilleryMapScreen.ARC_LOW, hMap.arc());
+		assertTrue(hMap.onWorldMouseClicked(0, 480.0, 240.0, new double[] {0.0, -60.0, -400.0}, hMap.viewportFor(960, 540)));
+		assertTrue(hMap.onWorldMouseClicked(0, 520.0, 220.0, new double[] {40.0, -60.0, -420.0}, hMap.viewportFor(960, 540)));
+		assertEquals(2, hSent.size(), "HIMARS LMB pins targets without premature auto-fire");
+		IndirectAimRequest pinReq = (IndirectAimRequest) hSent.getLast();
+		assertEquals(ArtilleryMapScreen.ARC_LOW, pinReq.arc());
+		assertEquals(1, pinReq.extraTargets().size());
+
+		// Toggle to ARC_HIGH -> preserves all pins and re-aims in ARC_HIGH, then SPACE launches cleanly.
+		assertTrue(hMap.onKeyPressed(InputConstants.KEY_J));
+		assertEquals(ArtilleryMapScreen.ARC_HIGH, hMap.arc());
+		assertEquals(ArtilleryMapScreen.ARC_HIGH, ((IndirectAimRequest) hSent.getLast()).arc());
+		assertTrue(hMap.onKeyPressed(InputConstants.KEY_SPACE));
+		assertEquals(new IndirectFireOrder(11, ArtilleryMapScreen.ORDER_EXECUTE), hSent.getLast());
+	}
+
+	@Test
+	void compactBottomBarHidesUnsupportedButtonsAndFormatsRussianCursorTelemetry() {
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleSpec pzh = assets.get("pzh_2000").spec();
+		VehicleSpec msta = assets.get("msta_s_2s19m2").spec();
+		VehicleSpec grad = assets.get("bm21_grad").spec();
+		VehicleSpec himars = assets.get("m142_himars").spec();
+
+		List<String> pzhBtns = ArtilleryMapScreen.buildBottomBarControlIds(pzh, ArtilleryMapScreen.activePrimaryShell(pzh, null));
+		assertTrue(pzhBtns.containsAll(List.of("view", "mrsi", "arc", "charge", "fire", "clear")));
+		assertFalse(pzhBtns.contains("salvo"));
+		assertFalse(pzhBtns.contains("deploy"));
+
+		List<String> mstaBtns = ArtilleryMapScreen.buildBottomBarControlIds(msta, ArtilleryMapScreen.activePrimaryShell(msta, null));
+		assertTrue(mstaBtns.containsAll(List.of("view", "arc", "charge", "deploy", "fire", "clear")));
+		assertFalse(mstaBtns.contains("mrsi"), "Msta-S bottom bar must hide MRSI");
+		assertFalse(mstaBtns.contains("salvo"), "Msta-S bottom bar must hide salvo presets");
+
+		List<String> gradBtns = ArtilleryMapScreen.buildBottomBarControlIds(grad, ArtilleryMapScreen.activePrimaryShell(grad, null));
+		assertTrue(gradBtns.containsAll(List.of("view", "grad_mode", "salvo", "deploy", "fire", "clear")));
+		assertFalse(gradBtns.contains("mrsi"), "Grad bottom bar must hide MRSI");
+		assertFalse(gradBtns.contains("arc"), "Grad bottom bar must hide high arc");
+		assertFalse(gradBtns.contains("charge"), "Grad bottom bar must hide charges");
+
+		List<String> himarsBtns = ArtilleryMapScreen.buildBottomBarControlIds(himars, ArtilleryMapScreen.activePrimaryShell(himars, null));
+		assertTrue(himarsBtns.containsAll(List.of("view", "arc", "himars_pop", "deploy", "fire", "clear")));
+		assertFalse(himarsBtns.contains("mrsi"), "HIMARS bottom bar must hide MRSI");
+		assertFalse(himarsBtns.contains("salvo"), "HIMARS bottom bar must hide Grad salvo presets");
+		assertFalse(himarsBtns.contains("charge"), "HIMARS bottom bar must hide charges");
+
+		IndirectSolution blocked = new IndirectSolution(
+			1, false, ArtilleryMapScreen.REJECT_OBSTACLE_BLOCKED, 1, 0.0f, 0.3f, 6.4f, 40.0f, 8.0f, 6.0f, 1.0f,
+			Optional.of(new double[] {0.0, -40.0, -100.0}), List.of(), 6.4f, 6.4f
+		);
+		IndirectSolution readySol = new IndirectSolution(
+			1, true, 0, 1, 0.0f, 0.3f, 6.4f, 40.0f, 8.0f, 6.0f, 1.0f,
+			Optional.empty(), List.of(), 6.4f, 6.4f
+		);
+		assertEquals("420 м · ПЕРЕКРЫТО", ArtilleryMapScreen.formatCursorTelemetry(420.0, null, blocked, 100, false, false));
+		assertEquals("420 м · 6.4 с · СВЕДЕНИЕ 74%", ArtilleryMapScreen.formatCursorTelemetry(420.0, null, readySol, 74, false, false));
+		assertEquals("420 м · НУЖНЫ ОПОРЫ", ArtilleryMapScreen.formatCursorTelemetry(420.0, null, null, 100, false, true));
+	}
+
+	@Test
+	void dispersionOvalDoesNotSquareBloomAndNpcFilterAndStationaryThrottleWork() {
+		// Server dispLongM = 20.0, dispLatM = 15.0 ALREADY multiplied by server aimBloom = 2.5 -> base is 8.0 x 6.0.
+		IndirectSolution bloomed = new IndirectSolution(
+			1, true, 0, 1, 0.0f, 0.3f, 6.4f, 40.0f, 20.0f, 15.0f, 2.5f,
+			Optional.empty(), List.of(), 6.4f, 6.4f
+		);
+		double[] sameBloom = ArtilleryWorldOverlayRenderer.computeDispersionOvalAxes(bloomed, 400.0, 2.5f);
+		assertEquals(20.0, sameBloom[0], 1e-3, "oval must NOT square server aimBloom");
+		assertEquals(15.0, sameBloom[1], 1e-3, "oval must NOT square server aimBloom");
+		double[] converged = ArtilleryWorldOverlayRenderer.computeDispersionOvalAxes(bloomed, 400.0, 1.0f);
+		assertEquals(8.0, converged[0], 1e-3, "converged bloom=1.0 must recover base server dispersion");
+		assertEquals(6.0, converged[1], 1e-3, "converged bloom=1.0 must recover base server dispersion");
+
+		// Anti-radar NPC filter: hides unspotted living NPCs, shows spotted NPCs and dead corpses.
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new TacticalMapSnapshot(
+			100,
+			List.of(new MapBlip(ArtilleryStrategicCamera.NPC_SPOT_ID_BASE + 7, 1, ArtilleryMapScreen.UNIT_KIND_INFANTRY, new double[] {10.0, -60.0, -40.0}, 0.0f, 15.0f)),
+			List.of()
+		), 100L);
+		assertTrue(ArtilleryStrategicCamera.isNpcVisibleInStrategicView(7, true, world), "spotted living NPC must render");
+		assertFalse(ArtilleryStrategicCamera.isNpcVisibleInStrategicView(9, true, world), "unspotted living NPC must hide");
+		assertTrue(ArtilleryStrategicCamera.isNpcVisibleInStrategicView(9, false, world), "dead NPC corpse/gibs always stay visible");
+
+		// FCS independent pitch: true for LRF-active SPG gunner, false for MBT gunner.
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+		VehicleSpec pzh = assets.get("pzh_2000").spec();
+		VehicleSpec abrams = assets.get("m1a2_sepv3_abrams").spec();
+		world.apply(new VehicleSpawn(1, "pzh_2000", new double[] {0.0, -60.0, 0.0}, 0, 0, 0, 0, 0, 0, 0), 100L);
+		world.apply(new VehicleSpawn(2, "m1a2_sepv3_abrams", new double[] {20.0, -60.0, 0.0}, 0, 0, 0, 0, 0, 0, 0), 100L);
+		VehicleState pzhLrfState = new VehicleState(
+			1, 1, new double[] {0.0, -60.0, 0.0}, new float[] {0, 0, 0},
+			0, 0, 0, 0, 0, 0, 0, (byte) 0, 800.0f,
+			new float[0], new float[0], 0, 0, 0, 0, new float[0],
+			Optional.of(350.0f), 1.0f, Optional.empty(), 0, 0, 20, 0, 0, 0, 0xFF, List.of(),
+			0, new int[] {20}, new int[0], new int[0], new float[0], 0, 0.0f, Optional.of(350.0f), 0L,
+			0, 0.0f, 0.0f, 0.0f, 0, 0
+		);
+		VehicleState abramsLrfState = new VehicleState(
+			2, 1, new double[] {20.0, -60.0, 0.0}, new float[] {0, 0, 0},
+			0, 0, 0, 0, 0, 0, 0, (byte) 0, 800.0f,
+			new float[0], new float[0], 0, 0, 0, 0, new float[0],
+			Optional.of(350.0f), 1.0f, Optional.empty(), 0, 0, 20, 0, 0, 0, 0xFF, List.of(),
+			0, new int[] {20}, new int[0], new int[0], new float[0], 0, 0.0f, Optional.of(350.0f), 0L,
+			0, 0.0f, 0.0f, 0.0f, 0, 0
+		);
+		assertTrue(OpticsState.isFcsIndependentPitch(pzh, pzhLrfState, FirstPersonOpticRole.GUNNER));
+		assertFalse(OpticsState.isFcsIndependentPitch(abrams, abramsLrfState, FirstPersonOpticRole.GUNNER));
+		assertFalse(OpticsState.isFcsIndependentPitch(pzh, world.vehicle(1).orElseThrow().currState(), FirstPersonOpticRole.GUNNER));
+
+		// Stationary cursor relaxes packet rate from 100 ms to 800 ms keepalive.
+		world.setLocalSeat(1, "driver_main");
+		SatelliteTileCache cache = new SatelliteTileCache();
+		List<ClientMessage> sent = new ArrayList<>();
+		MapController map = new MapController(world, assets, cache, sent::add);
+		assertTrue(map.onLiveCursorAim(new double[] {0.0, -60.0, -250.0}, 1000L));
+		assertFalse(map.onLiveCursorAim(new double[] {0.0, -60.0, -250.0}, 1150L), "stationary cursor must NOT resend at 150 ms");
+		assertTrue(map.onLiveCursorAim(new double[] {0.0, -60.0, -250.0}, 1850L), "stationary cursor must send keepalive at >= 800 ms");
+		assertTrue(map.onLiveCursorAim(new double[] {5.0, -60.0, -250.0}, 1960L), "moving cursor >= 0.25 m must send at 100 ms");
+	}
+
+	private static Matrix4f buildMcViewRotationMatrix(float yawDeg, float pitchDeg) {
+		Quaternionf q = new Quaternionf().rotationYXZ(
+			(float) Math.PI - (float) Math.toRadians(yawDeg),
+			-(float) Math.toRadians(pitchDeg),
+			0.0f
+		);
+		return new Matrix4f().rotation(q.conjugate(new Quaternionf()));
+	}
+
+	private static Matrix4f buildReverseZPerspective(float fovyRad, float aspect, float zNear, float zFar) {
+		float f = (float) (1.0 / Math.tan(fovyRad * 0.5));
+		Matrix4f m = new Matrix4f().zero();
+		m.m00(f / aspect);
+		m.m11(f);
+		m.m22(zNear / (zFar - zNear));
+		m.m23(-1.0f);
+		m.m32((zFar * zNear) / (zFar - zNear));
+		return m;
 	}
 
 	private static int luminance(int argb) {

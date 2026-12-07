@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.TrackSplineSolver.TrackLinkPose;
@@ -16,6 +17,7 @@ import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
+import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.VehicleClientEntity;
 import java.util.List;
 import java.util.Map;
@@ -623,14 +625,18 @@ class GeoAndTrackSolverTest {
 			GeoBone doorRight = geo.findBone("door_right").orElseThrow();
 
 			float maxSteerRad = (float) Math.toRadians(spec.wheeled().maxSteerDeg());
-			assertEquals((float) Math.toRadians(115.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, maxSteerRad), 1e-4f);
-			assertEquals((float) Math.toRadians(-115.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, -maxSteerRad), 1e-4f);
+			assertEquals((float) Math.toRadians(260.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, maxSteerRad), 1e-4f);
+			assertEquals((float) Math.toRadians(-260.0f), VehicleRigSolver.computeSteeringWheelSpinZRad(spec, -maxSteerRad), 1e-4f);
 
 			Map<String, Matrix4f> rest = VehicleRigSolver.solveHullLocalBones(
 				geo, spec, RigPose.rest(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
 			);
-			// Small positive steer (+right turn): top of rim must move CW toward +X_hull (right).
-			float quarterSteerRad = maxSteerRad * (45.0f / 115.0f);
+			// Small positive steer (+15 deg wheel spin, pre-regrip): top of rim moves CW toward +X_hull (right).
+			float smallSteerRad = maxSteerRad * (15.0f / 260.0f);
+			Map<String, Matrix4f> steerRight15 = VehicleRigSolver.solveHullLocalBones(
+				geo, spec, RigPose.rest(), 0.0f, smallSteerRad, 0.0f, 0.0f, 0.0f
+			);
+			float quarterSteerRad = maxSteerRad * (45.0f / 260.0f);
 			Map<String, Matrix4f> steerRight45 = VehicleRigSolver.solveHullLocalBones(
 				geo, spec, RigPose.rest(), 0.0f, quarterSteerRad, 0.0f, 0.0f, 0.0f
 			);
@@ -658,14 +664,17 @@ class GeoAndTrackSolverTest {
 			float plane45 = top45.sub(pivotHull, new Vector3f()).dot(wheelAxisHull);
 			float planeFull = topFull.sub(pivotHull, new Vector3f()).dot(wheelAxisHull);
 			assertEquals(planeRest, plane45, 1e-5f, specId + ": tilted steering wheel must not wobble at 45 deg");
-			assertEquals(planeRest, planeFull, 1e-5f, specId + ": tilted steering wheel must not wobble at full lock 115 deg");
+			assertEquals(planeRest, planeFull, 1e-5f, specId + ": tilted steering wheel must not wobble at full lock 260 deg");
 
 			// Outward CCW winding preserved on steering wheel quads at full lock.
 			for (BakedQuad q : wheelBone.quads()) {
 				assertOutwardCcwWinding(q, steerRightFull.get("steering_wheel"));
 			}
 
-			// Cab doors: door_left swings outward (-X_hull), door_right swings outward (+X_hull).
+			// Cab doors: door_left swings outward (-X_hull), door_right swings outward (+X_hull) linearly up to 75 deg.
+			Map<String, Matrix4f> doorsHalf = VehicleRigSolver.solveHullLocalBones(
+				geo, spec, RigPose.rest(), 0.0f, 0.0f, 0.0f, 0.5f, 0.5f
+			);
 			Map<String, Matrix4f> doorsOpen = VehicleRigSolver.solveHullLocalBones(
 				geo, spec, RigPose.rest(), 0.0f, 0.0f, 0.0f, 1.0f, 1.0f
 			);
@@ -675,14 +684,19 @@ class GeoAndTrackSolverTest {
 			Vector3f rightRearGeo = new Vector3f(drp[0], drp[1], drp[2] + 15.0f);
 
 			Vector3f leftRest = rest.get("door_left").transformPosition(new Vector3f(leftRearGeo));
+			Vector3f leftHalf = doorsHalf.get("door_left").transformPosition(new Vector3f(leftRearGeo));
 			Vector3f leftOpen = doorsOpen.get("door_left").transformPosition(new Vector3f(leftRearGeo));
 			Vector3f rightRest = rest.get("door_right").transformPosition(new Vector3f(rightRearGeo));
 			Vector3f rightOpen = doorsOpen.get("door_right").transformPosition(new Vector3f(rightRearGeo));
 
-			assertTrue(leftOpen.x < leftRest.x - 0.70f,
-				specId + ": door_left (+70 deg) must swing outward (-X_hull), rest=" + leftRest + " open=" + leftOpen);
-			assertTrue(rightOpen.x > rightRest.x + 0.70f,
-				specId + ": door_right (-70 deg) must swing outward (+X_hull), rest=" + rightRest + " open=" + rightOpen);
+			assertTrue(leftOpen.x < leftRest.x - 0.85f,
+				specId + ": door_left (+75 deg) must swing outward (-X_hull), rest=" + leftRest + " open=" + leftOpen);
+			assertTrue(rightOpen.x > rightRest.x + 0.85f,
+				specId + ": door_right (-75 deg) must swing outward (+X_hull), rest=" + rightRest + " open=" + rightOpen);
+			// Linear door mapping (no smoothstep): progress=0.5 corresponds strictly to 37.5 deg.
+			float expectedHalfDx = -(15.0f / 16.0f) * (float) Math.sin(Math.toRadians(37.5));
+			assertEquals(expectedHalfDx, leftHalf.x - leftRest.x, 1e-4f,
+				specId + ": door angle must map linearly without smoothstep");
 			for (BakedQuad q : doorLeft.quads()) {
 				assertOutwardCcwWinding(q, doorsOpen.get("door_left"));
 			}
@@ -690,36 +704,194 @@ class GeoAndTrackSolverTest {
 				assertOutwardCcwWinding(q, doorsOpen.get("door_right"));
 			}
 
-			// Driver cab arm grips track the rotating steering wheel rim cleanly through full lock (+/-115 deg crossing hands)
-			// without wrapping upside-down past 180 deg, and bent seated legs remain cleanly inside the cab toward pedals.
+			// Hand-over-hand steering regrip across full +/-260 deg lock + 2-bone elbow reach + 1P torso clearance.
 			var driverSeat = spec.findSeat("driver_main").orElseThrow();
-			var poseRest = Sector0WorldRenderer.computeDriverCabPose(geo, spec, rest, driverSeat);
-			var poseSteer = Sector0WorldRenderer.computeDriverCabPose(geo, spec, steerRight45, driverSeat);
-			var poseFullLock = Sector0WorldRenderer.computeDriverCabPose(geo, spec, steerRightFull, driverSeat);
-			assertTrue(poseSteer.leftGripHullM().y > poseRest.leftGripHullM().y + 0.06f,
+			var poseRest = Sector0WorldRenderer.computeDriverCabPose(geo, spec, rest, driverSeat, 0.0f);
+			var poseSmall = Sector0WorldRenderer.computeDriverCabPose(geo, spec, steerRight15, driverSeat, (float) Math.toRadians(15.0));
+			float maxReachM = Sector0WorldRenderer.DRIVER_ARM_UPPER_LEN_M + Sector0WorldRenderer.DRIVER_ARM_FORE_LEN_M;
+
+			// Symmetric 10-and-2 at steer == 0.
+			assertEquals(poseRest.leftGripHullM().y, poseRest.rightGripHullM().y, 1e-4f,
+				specId + ": hands must rest symmetrically at 10-and-2 when straight ahead");
+			assertTrue(poseSmall.leftGripHullM().y > poseRest.leftGripHullM().y + 0.025f,
 				specId + ": clockwise right steer must lift driver's left hand grip upward");
-			assertTrue(poseSteer.rightGripHullM().y < poseRest.rightGripHullM().y - 0.06f,
+			assertTrue(poseSmall.rightGripHullM().y < poseRest.rightGripHullM().y - 0.025f,
 				specId + ": clockwise right steer must pull driver's right hand grip downward");
-			assertTrue(poseFullLock.leftGripHullM().x > poseFullLock.rightGripHullM().x,
-				specId + ": at full +115 deg lock, left and right 10-and-2 rim grips must cross naturally");
-			assertTrue(poseFullLock.leftGripHullM().y > pivotHull.y,
-				specId + ": at full +115 deg lock, left hand must stay in upper ~2 o'clock half (no >180 deg upside-down wrap)");
+
+			boolean sawLeftRegrip = false;
+			boolean sawRightRegrip = false;
+			for (int deg = -260; deg <= 260; deg += 5) {
+				var lHand = Sector0WorldRenderer.evaluateHandOverHandTarget(deg, true);
+				var rHand = Sector0WorldRenderer.evaluateHandOverHandTarget(deg, false);
+				assertFalse(lHand.regripping() && rHand.regripping(),
+					specId + ": at least one hand must grip the wheel at all times, deg=" + deg);
+				if (lHand.regripping() && lHand.zLiftU() > 0.5f) sawLeftRegrip = true;
+				if (rHand.regripping() && rHand.zLiftU() > 0.5f) sawRightRegrip = true;
+
+				var p = Sector0WorldRenderer.computeDriverCabPose(geo, spec, rest, driverSeat, (float) Math.toRadians(deg));
+				assertTrue(p.leftGripHullM().y > pivotHull.y,
+					specId + ": left hand must never wrap upside-down below hub at deg=" + deg + ", y=" + p.leftGripHullM().y + " hub=" + pivotHull.y);
+				assertTrue(p.rightGripHullM().y > pivotHull.y,
+					specId + ": right hand must never wrap upside-down below hub at deg=" + deg + ", y=" + p.rightGripHullM().y + " hub=" + pivotHull.y);
+				float leftDist = p.leftShoulderHullM().distance(p.leftGripHullM());
+				float rightDist = p.rightShoulderHullM().distance(p.rightGripHullM());
+				assertTrue(leftDist <= maxReachM,
+					specId + ": left hand must stay within 2-bone arm reach at deg=" + deg + ", dist=" + leftDist);
+				assertTrue(rightDist <= maxReachM,
+					specId + ": right hand must stay within 2-bone arm reach at deg=" + deg + ", dist=" + rightDist);
+			}
+			assertTrue(sawLeftRegrip && sawRightRegrip,
+				specId + ": full +/-260 deg sweep must exercise lifted hand-over-hand regrip for both hands");
+
+			// 2-bone IK elbow solver bends outward and downward with exact segment lengths.
+			Vector3f leftElbow = Sector0WorldRenderer.solveTwoBoneElbow(
+				poseRest.leftShoulderHullM(), poseRest.leftGripHullM(),
+				new Vector3f(-0.55f, -0.78f, 0.35f),
+				Sector0WorldRenderer.DRIVER_ARM_UPPER_LEN_M, Sector0WorldRenderer.DRIVER_ARM_FORE_LEN_M
+			);
+			assertEquals(Sector0WorldRenderer.DRIVER_ARM_UPPER_LEN_M,
+				poseRest.leftShoulderHullM().distance(leftElbow), 1e-4f, "upper arm length must match exact IK");
+			assertEquals(Sector0WorldRenderer.DRIVER_ARM_FORE_LEN_M,
+				leftElbow.distance(poseRest.leftGripHullM()), 1e-4f, "forearm length must match exact IK");
+			assertTrue(leftElbow.x < poseRest.leftShoulderHullM().x && leftElbow.y < poseRest.leftShoulderHullM().y,
+				specId + ": left elbow must bend outward (-X) and downward (-Y), elbow=" + leftElbow);
+
+			// 1P cab torso top sits well below eye_pos (clear of 0.05 m near plane) and legs bend toward pedals.
+			Vector3f eyeHull = rest.get("cab").transformPosition(new Vector3f(driverSeat.eyePos()));
+			float torsoTopY = poseRest.torsoCenterHullM().y + (4.0f / 16.0f);
+			assertTrue(eyeHull.y - torsoTopY >= 0.20f,
+				specId + ": 1P torso must clear eye near plane (>= 0.20 m below eye), gap=" + (eyeHull.y - torsoTopY));
 			assertTrue(poseRest.leftFootHullM().z < poseRest.leftHipHullM().z - 0.25f,
 				specId + ": seated driver legs must bend forward toward pedals");
 			assertTrue(poseRest.rightFootHullM().z < poseRest.rightHipHullM().z - 0.25f,
 				specId + ": seated driver right leg must bend forward toward pedals");
 
-			// End-to-end Sector0WorldRenderer.interpolatePoseNs passes live door progress into door_left/door_right.
+			// Non-driver cab passengers (commander_sight; plus HIMARS center gunner_override) produce valid cab poses.
+			for (var seatDef : spec.seats()) {
+				if (!"cab".equals(seatDef.parentBone()) || "driver_main".equals(seatDef.id())) {
+					continue;
+				}
+				var occPose = Sector0WorldRenderer.computeDriverCabPose(geo, spec, rest, seatDef, 0.0f);
+				assertTrue(occPose != null, specId + "/" + seatDef.id() + " must produce a valid cab occupant pose");
+				assertTrue(occPose.leftShoulderHullM().distance(occPose.leftGripHullM()) <= maxReachM,
+					specId + "/" + seatDef.id() + " passenger left arm must stay within 2-bone reach");
+				assertTrue(occPose.rightShoulderHullM().distance(occPose.rightGripHullM()) <= maxReachM,
+					specId + "/" + seatDef.id() + " passenger right arm must stay within 2-bone reach");
+				assertTrue(occPose.torsoCenterHullM().isFinite() && occPose.headCenterHullM().isFinite());
+			}
+
+			// End-to-end Sector0WorldRenderer.interpolatePoseNs passes live hinge-physics door progress to rig solver.
 			VehicleClientEntity ent = new VehicleClientEntity(
 				new VehicleSpawn(90, specId, new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
 				1000L, 1_000_000_000L
 			);
 			ent.setCabDoorOpen(true, true);
-			ent.stepDoorAnimations(0.5f, 1500L);
+			ent.stepDoorAnimations(0.35f, 1350L);
 			InterpolatedVehiclePose poseWithDoor = Sector0WorldRenderer.interpolatePoseNs(ent, va, 2_000_000_000L);
 			Vector3f liveLeftOpen = poseWithDoor.hullBones().get("door_left").transformPosition(new Vector3f(leftRearGeo));
-			assertEquals(leftOpen.x, liveLeftOpen.x, 1e-4f, specId + ": renderer must pass live leftDoorProgress to rig solver");
+			assertTrue(liveLeftOpen.x < leftRest.x - 0.70f,
+				specId + ": renderer must pass live leftDoorProgress to rig solver, rest=" + leftRest + " live=" + liveLeftOpen);
 		}
+	}
+
+	@Test
+	void cabDoorHingePendulumRespondsToForwardAccelBrakingAndPlayerBump() {
+		VehicleAssetRegistry registry = new VehicleAssetRegistry();
+		VehicleAssets gradAssets = registry.get("bm21_grad");
+
+		// 1. Forward acceleration (-Z hull) pulls an open door shut and latches it with a slam clank!
+		VehicleClientEntity veh = new VehicleClientEntity(
+			new VehicleSpawn(91, "bm21_grad", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+			1000L, 1_000_000_000L
+		);
+		veh.setCabDoorOpen(true, true);
+		for (int i = 1; i <= 15; i++) {
+			veh.stepDoorAnimations(0.05f, 1000L + i * 50L);
+		}
+		assertTrue(veh.leftDoorProgress() > 0.65f, "open door should settle wide open, got " + veh.leftDoorProgress());
+		assertFalse(veh.isCabDoorLatched(true));
+
+		long tMs = 2000L;
+		double zPos = 0.0;
+		float vz = 0.0f;
+		for (int tick = 1; tick <= 35 && !veh.isCabDoorLatched(true); tick++) {
+			vz -= 0.45f; // -9.0 m/s^2 forward (-Z) acceleration
+			zPos += vz * 0.05;
+			tMs += 50L;
+			veh.applyState(vehicleStateVel(91, tick, zPos, 0.0f, 0.0f, vz), tMs, tMs * 1_000_000L);
+			veh.stepDoorAnimations(0.05f, tMs);
+		}
+		assertTrue(veh.isCabDoorLatched(true), "forward acceleration must slam open door shut and latch it, prog=" + veh.leftDoorProgress());
+		assertEquals(0.0f, veh.leftDoorProgress(), 1e-5f);
+		assertTrue(veh.consumePendingDoorSlamSound(), "auto-slam latch must trigger pendingDoorSlamSound");
+		assertFalse(veh.consumePendingDoorSlamSound(), "slam sound flag must be consumed once");
+
+		// 2. Hard braking (+Z deceleration from forward motion) swings a partially open door WIDER open!
+		VehicleClientEntity brakeVeh = new VehicleClientEntity(
+			new VehicleSpawn(92, "bm21_grad", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+			1000L, 1_000_000_000L
+		);
+		brakeVeh.setCabDoorOpen(true, true);
+		brakeVeh.stepDoorAnimations(0.14f, 1140L); // partially open (~30 deg)
+		brakeVeh.applyCabDoorImpulse(true, -brakeVeh.leftDoorAngVelRadS()); // stop angular velocity at ajar angle
+		float beforeBrakeProg = brakeVeh.leftDoorProgress();
+		assertTrue(beforeBrakeProg > 0.25f && beforeBrakeProg < 0.75f, "expected ajar door, got " + beforeBrakeProg);
+		brakeVeh.applyState(vehicleStateVel(92, 1, 0.0, 0.0f, 0.0f, -12.0f), 1150L, 1_150_000_000L);
+		long btMs = 1150L;
+		float bvz = -12.0f;
+		double bz = 0.0;
+		for (int tick = 2; tick <= 12; tick++) {
+			bvz = Math.min(0.0f, bvz + 0.65f); // +13 m/s^2 braking deceleration
+			bz += bvz * 0.05;
+			btMs += 50L;
+			brakeVeh.applyState(vehicleStateVel(92, tick, bz, 0.0f, 0.0f, bvz), btMs, btMs * 1_000_000L);
+			brakeVeh.stepDoorAnimations(0.05f, btMs);
+		}
+		assertTrue(brakeVeh.leftDoorProgress() > beforeBrakeProg + 0.20f,
+			"braking must swing ajar door wider open: before=" + beforeBrakeProg + " after=" + brakeVeh.leftDoorProgress());
+
+		// 3. Direct applyCabDoorImpulse and on-foot player-vs-open-door bump slam an open door shut!
+		ClientWorldState world = new ClientWorldState();
+		long frameNs = 5_000_000_000L;
+		world.apply(new VehicleSpawn(93, "bm21_grad", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), 5000L, frameNs);
+		VehicleClientEntity bumpVeh = world.vehicle(93).orElseThrow();
+		bumpVeh.setCabDoorOpen(true, true);
+		for (int i = 1; i <= 15; i++) {
+			bumpVeh.stepDoorAnimations(0.05f, 5000L + i * 50L);
+		}
+		InterpolatedVehiclePose openPose = Sector0WorldRenderer.interpolatePoseNs(bumpVeh, gradAssets, frameNs);
+		var doorObb = VehicleCollisionHelper.buildOpenCabDoorObb(openPose, gradAssets.geo(), "door_left").orElseThrow();
+		// Walk rearward (+Z) directly into the open left door panel -> applies closing angular velocity impulse!
+		double px = doorObb.cx();
+		double pz = doorObb.cz() - 0.10;
+		double[] resolved = VehicleCollisionHelper.resolvePlayerMovement(
+			px - 0.30, 64.0, pz - 0.30,
+			px + 0.30, 65.8, pz + 0.30,
+			0.0, 0.0, 0.25,
+			0.6f, true, world, registry, frameNs
+		);
+		assertTrue(resolved[2] > 0.10 && resolved[2] < 0.25, "bumping open door gives light yielding resistance without snagging");
+		assertTrue(bumpVeh.leftDoorAngVelRadS() < -0.5f,
+			"walking rearward into open left door must impart negative (closing) angular velocity, got " + bumpVeh.leftDoorAngVelRadS());
+
+		// Stronger closing impulse slams the door cleanly shut and latches it with clank.
+		bumpVeh.applyCabDoorImpulse(true, -6.5f);
+		for (int i = 1; i <= 20 && !bumpVeh.isCabDoorLatched(true); i++) {
+			bumpVeh.stepDoorAnimations(0.05f, 6000L + i * 50L);
+		}
+		assertTrue(bumpVeh.isCabDoorLatched(true), "strong closing bump impulse must slam door shut and latch");
+		assertTrue(bumpVeh.consumePendingDoorSlamSound());
+	}
+
+	private static VehicleState vehicleStateVel(int id, int tick, double zPos, float vx, float vy, float vz) {
+		return new VehicleState(
+			id, tick, new double[] {0.0, 64.0, zPos}, new float[] {vx, vy, vz},
+			0f, 0f, 0f, 0f, 0f, 0f, 0f,
+			(byte) 0, 800f, new float[3], new float[3], 0f, 0f, 0f, 0f,
+			new float[0], Optional.empty(), 1.0f, Optional.empty(),
+			0, 0, 40, 0, 0, 0, 0x07, List.of(), 0,
+			new int[] {40}, new int[0], new int[0], new float[0], 0, 0f, Optional.empty()
+		);
 	}
 
 	@Test

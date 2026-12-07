@@ -238,10 +238,16 @@ fn unseat_player(
     if let Some(occ) = occupant {
         if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity) {
             if let Some(spec) = catalog.get(&v.spec_id) {
-                final_pos = find_safe_exit_position(spec, &v, view, blocks, tick_broken);
+                final_pos =
+                    find_safe_exit_position(spec, &v, &occ.seat_id, view, blocks, tick_broken);
             } else {
+                let pref_sign = if occ.seat_id == "commander_sight" {
+                    1.0_f64
+                } else {
+                    -1.0_f64
+                };
                 let right = v.chassis.rotation() * glam::Vec3::X;
-                let hull_exit = v.chassis.pos + right.as_dvec3() * 3.0;
+                let hull_exit = v.chassis.pos + right.as_dvec3() * (3.0 * pref_sign);
                 final_pos = DVec3::new(hull_exit.x, v.chassis.pos.y, hull_exit.z);
             }
             v.remove_occupant(player, &occ.seat_id);

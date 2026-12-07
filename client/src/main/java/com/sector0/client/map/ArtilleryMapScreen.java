@@ -1,12 +1,10 @@
 package com.sector0.client.map;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.sector0.client.map.ArtilleryStrategicCamera.ViewMode;
 import com.sector0.client.map.SatelliteTileCache.CellSample;
-import com.sector0.client.map.SatelliteTileCache.TileColumnData;
-import com.sector0.client.map.SatelliteTileCache.TileKey;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec;
-import com.sector0.client.model.VehicleSpec.CabExclusionZoneDef;
 import com.sector0.client.model.VehicleSpec.DeployKind;
 import com.sector0.client.model.VehicleSpec.IndirectFireSpec;
 import com.sector0.client.model.VehicleSpec.MlrsFireMode;
@@ -26,11 +24,9 @@ import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.MapBlip;
 import com.sector0.client.protocol.Sector0Messages.MapTileRequestEntry;
 import com.sector0.client.protocol.Sector0Messages.MapTilesRequest;
-import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.state.ClientWorldState;
-import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import java.util.ArrayList;
@@ -40,20 +36,24 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 
 /**
- * Tilted 3D tactical satellite artillery tablet ({@code M} key screen) styled in NATO СУО (cyan/slate)
- * or RU АСУНО (warm amber/olive) palettes with 3D extruded terrain/objects and 3D ballistic arcs.
+ * Transparent World-of-Tanks style 3D strategic artillery overlay ({@code M} key screen) over live
+ * 3D Minecraft terrain with real-time cursor aiming, MMB/WASD panning, {@code G} Strategic/Trajectory
+ * camera toggle, instant LMB fire on SPGs, and a sleek compact Russian bottom tactical bar.
  *
- * <p>Strict anti-radar invariant: enemy &amp; ally blips are rendered EXCLUSIVELY from server-authoritative
+ * <p>Strict anti-radar invariant: enemy &amp; ally badges are rendered EXCLUSIVELY from server-authoritative
  * {@link TacticalMapSnapshot} ({@code 0x12}); {@link ClientWorldState#vehicles()} is NEVER iterated.
  */
 public final class ArtilleryMapScreen extends Screen {
@@ -94,7 +94,15 @@ public final class ArtilleryMapScreen extends Screen {
 	public static final float MIN_ZONE_RADIUS_M = 25.0f;
 	public static final float MAX_ZONE_RADIUS_M = 90.0f;
 	public static final float DEFAULT_ZONE_RADIUS_M = 45.0f;
-	public static final String MAP_NO_TARGET_HINT = "ЛКМ — цель · Колесо — карта · Пробел — огонь";
+	public static final String MAP_NO_TARGET_HINT = "ЛКМ — огонь · СКМ/WASD — камера · Колесо — высота · G — траектория · Пробел — залп";
+
+	public static final long LIVE_AIM_THROTTLE_MS = 100L;
+	public static final long STATIONARY_AIM_KEEPALIVE_MS = 800L;
+	public static final double LIVE_AIM_MOVE_THRESHOLD_M = 0.25;
+	public static final double LIVE_BLOCK_RAYCAST_MAX_M = 450.0;
+	public static final double SATELLITE_RAYMARCH_MAX_M = 1800.0;
+	public static final int BOTTOM_BAR_HEIGHT_PX = 36;
+	public static final int BOTTOM_BAR_MARGIN_PX = 6;
 
 	private static final double GRAVITY_MPS2 = 9.81;
 	private static final double BALLISTIC_DT_S = 0.05;
@@ -102,8 +110,6 @@ public final class ArtilleryMapScreen extends Screen {
 	private static final int GOLDEN_ITERS = 14;
 	private static final int ROOT_ITERS = 16;
 	private static final double ROOT_TOL_M = 0.25;
-	private static final long DRAG_AIM_THROTTLE_MS = 100L;
-	private static final float SPOT_DURATION_S = 10.0f;
 	private static final int ARC_CACHE_CAPACITY = 16;
 
 	public record MapViewport(
@@ -157,15 +163,11 @@ public final class ArtilleryMapScreen extends Screen {
 
 	private record Theme(
 		String systemTag,
-		int screenBackdrop,
-		int panelBg,
-		int headerBg,
-		int mapBg,
+		int barBg,
 		int buttonBg,
 		int buttonHoverBg,
 		int buttonActiveBg,
 		int border,
-		int gridLine,
 		int accent,
 		int ready,
 		int warn,
@@ -178,21 +180,17 @@ public final class ArtilleryMapScreen extends Screen {
 	) {
 		static final Theme NATO_SUO = new Theme(
 			"СУО",
-			0xB404080D,
-			0xE8080E14,
-			0xF00D1822,
-			0xFF0A1118,
-			0xD8111E28,
-			0xEE182E3E,
+			0xCC070D13,
+			0xCC101C26,
+			0xE8182E3E,
 			0xEE1A3C4C,
-			0x884A7C96,
-			0x304A7C96,
+			0x994A7C96,
 			0xFF56DCF2,
 			0xFF4BE365,
 			0xFFF2BE38,
 			0xFFE84242,
 			0xFFEBF4FA,
-			0xFF8EA8BA,
+			0xFF98B0C2,
 			0xFF5E7382,
 			0xFF48D8E8,
 			0xFFFFE048
@@ -200,21 +198,17 @@ public final class ArtilleryMapScreen extends Screen {
 
 		static final Theme RU_ASUNO = new Theme(
 			"АСУНО",
-			0xB4060A05,
-			0xE80B100A,
-			0xF0131C11,
-			0xFF0C120B,
-			0xD8162014,
-			0xEE22311E,
+			0xCC0A0F09,
+			0xCC151E13,
+			0xE822311E,
 			0xEE35421D,
-			0x887C8A58,
-			0x307C8A58,
+			0x997C8A58,
 			0xFFF2BE38,
 			0xFF6CE060,
 			0xFFEE8428,
 			0xFFE84242,
 			0xFFF4F2E4,
-			0xFFA2AA8C,
+			0xFFA8B092,
 			0xFF6C745B,
 			0xFF5CE08C,
 			0xFFFFE048
@@ -226,6 +220,7 @@ public final class ArtilleryMapScreen extends Screen {
 	}
 
 	private record PanelButton(
+		String id,
 		int x,
 		int y,
 		int w,
@@ -241,21 +236,16 @@ public final class ArtilleryMapScreen extends Screen {
 		}
 	}
 
-	private record LayoutRects(
-		int mapX, int mapY, int mapW, int mapH,
-		int panelX, int panelY, int panelW, int panelH
-	) {
-	}
-
 	/**
-	 * Headless interactive map state &amp; input controller (zero Minecraft {@code Screen} singleton dependency)
-	 * driving camera pan/zoom, MMB drag, 3D roof picking, target queues, and fire-control packet dispatch.
+	 * Headless interactive map &amp; strategic-camera controller driving live cursor aim, MMB/WASD pan,
+	 * instant SPG LMB fire, HIMARS multi-target pin queues, Grad corridors, and fire-control packet dispatch.
 	 */
 	public static final class MapController {
 		final ClientWorldState worldState;
 		final VehicleAssetRegistry assets;
 		final SatelliteTileCache tileCache;
 		final Consumer<ClientMessage> packetSender;
+		final ArtilleryStrategicCamera strategicCamera;
 		final Map<String, BallisticArc3D> arcCache = new LinkedHashMap<>(ARC_CACHE_CAPACITY + 2, 0.75f, true) {
 			@Override
 			protected boolean removeEldestEntry(Map.Entry<String, BallisticArc3D> eldest) {
@@ -276,6 +266,7 @@ public final class ArtilleryMapScreen extends Screen {
 		int mrsiRounds = 3;
 		int salvoCount = 6;
 		float zoneRadiusM = DEFAULT_ZONE_RADIUS_M;
+		double[] cursorWorldPos;
 		double[] targetA;
 		double[] targetB;
 		final List<double[]> extraTargets = new ArrayList<>();
@@ -287,7 +278,8 @@ public final class ArtilleryMapScreen extends Screen {
 		double rmbStartY;
 		boolean rmbMoved;
 		boolean draggingCreepLmb;
-		long lastDragAimSentMs;
+		long lastLiveAimSentMs = Long.MIN_VALUE;
+		double[] lastAimedTargetSent;
 
 		public MapController(
 			ClientWorldState worldState,
@@ -295,11 +287,26 @@ public final class ArtilleryMapScreen extends Screen {
 			SatelliteTileCache tileCache,
 			Consumer<ClientMessage> packetSender
 		) {
+			this(worldState, assets, tileCache, packetSender, new ArtilleryStrategicCamera());
+		}
+
+		public MapController(
+			ClientWorldState worldState,
+			VehicleAssetRegistry assets,
+			SatelliteTileCache tileCache,
+			Consumer<ClientMessage> packetSender,
+			ArtilleryStrategicCamera strategicCamera
+		) {
 			this.worldState = Objects.requireNonNull(worldState, "worldState");
 			this.assets = Objects.requireNonNull(assets, "assets");
 			this.tileCache = Objects.requireNonNull(tileCache, "tileCache");
 			this.packetSender = Objects.requireNonNull(packetSender, "packetSender");
+			this.strategicCamera = Objects.requireNonNull(strategicCamera, "strategicCamera");
 			syncInitialVehicleState();
+		}
+
+		public ArtilleryStrategicCamera strategicCamera() {
+			return strategicCamera;
 		}
 
 		public double centerWorldX() {
@@ -326,9 +333,38 @@ public final class ArtilleryMapScreen extends Screen {
 			return fireMode;
 		}
 
+		public double[] cursorWorldPos() {
+			return cursorWorldPos != null ? cursorWorldPos.clone() : null;
+		}
+
 		public MapViewport viewportFor(int screenW, int screenH) {
-			LayoutRects r = computeLayout(screenW, screenH);
-			return new MapViewport(r.mapX(), r.mapY(), r.mapW(), r.mapH(), centerWorldX, centerWorldZ, zoom);
+			return new MapViewport(0, 0, Math.max(1, screenW), Math.max(1, screenH), centerWorldX, centerWorldZ, zoom);
+		}
+
+		public void activateStrategicCamera() {
+			syncInitialVehicleState();
+			VehicleClientEntity veh = currentVehicle();
+			if (veh != null) {
+				double[] pos = veh.currState().pos();
+				strategicCamera.activate(veh.vehicleId(), centerWorldX, refGroundY, centerWorldZ);
+				strategicCamera.setFocus(pos[0], refGroundY, pos[2]);
+				centerWorldX = pos[0];
+				centerWorldZ = pos[2];
+			} else {
+				strategicCamera.activate(Integer.MIN_VALUE, centerWorldX, refGroundY, centerWorldZ);
+			}
+			syncStrategicOverlay();
+		}
+
+		public void deactivateStrategicCamera() {
+			strategicCamera.deactivate();
+		}
+
+		public void syncStrategicOverlay() {
+			strategicCamera.syncOverlayState(
+				fireMode, arc, chargeIndex, mrsiRounds, salvoCount, zoneRadiusM,
+				targetA, targetB, extraTargets
+			);
 		}
 
 		public void syncInitialVehicleState() {
@@ -375,7 +411,101 @@ public final class ArtilleryMapScreen extends Screen {
 			}
 		}
 
+		/**
+		 * Live 3D cursor aiming from GUI mouse coordinates: unprojects through Reverse-Z matrices,
+		 * raycasts real blocks via {@code blockRaycaster} (falling back to {@link SatelliteTileCache}),
+		 * and dispatches throttled (~10 Hz) {@link IndirectAimRequest} so the gun slews in real time.
+		 */
+		public boolean onLiveMouseMoved(
+			double mouseX,
+			double mouseY,
+			long nowMs,
+			BiFunction<Vec3, Vec3, double[]> blockRaycaster
+		) {
+			if (!strategicCamera.isActive()) {
+				return false;
+			}
+			Vec3 rayDir = strategicCamera.unprojectCursorRay(mouseX, mouseY);
+			Vec3 camPos = new Vec3(strategicCamera.camX(), strategicCamera.camY(), strategicCamera.camZ());
+			double[] picked = blockRaycaster != null ? blockRaycaster.apply(camPos, rayDir) : null;
+			if (picked == null) {
+				picked = ArtilleryStrategicCamera.raymarchSatelliteTerrain(
+					camPos.x, camPos.y, camPos.z,
+					rayDir.x, rayDir.y, rayDir.z,
+					tileCache, refGroundY, SATELLITE_RAYMARCH_MAX_M
+				);
+			}
+			return onLiveCursorAim(picked, nowMs);
+		}
+
+		public boolean onLiveCursorAim(double[] picked, long nowMs) {
+			if (picked == null || picked.length != 3) {
+				return false;
+			}
+			VehicleClientEntity ownVeh = currentVehicle();
+			VehicleSpec spec = currentVehicleSpec();
+			if (ownVeh == null || spec == null || spec.indirectFire() == null) {
+				return false;
+			}
+			double[] clean = sanitizeVec3(picked);
+			this.cursorWorldPos = clean;
+			strategicCamera.updateLiveCursorTarget(clean, nowMs);
+
+			boolean sent = false;
+			if (fireMode == MODE_SPG_POINT || fireMode == MODE_SPG_MRSI || fireMode == MODE_MLRS_AREA) {
+				this.targetA = clean;
+				this.targetB = null;
+				if (shouldEmitThrottledAim(nowMs, clean)) {
+					lastLiveAimSentMs = nowMs;
+					sendCurrentAimRequest();
+					sent = true;
+				}
+			} else if (fireMode == MODE_MLRS_MULTI_TARGET) {
+				// Before first pin is dropped, slew/preview live under cursor.
+				if (targetA == null && shouldEmitThrottledAim(nowMs, clean)) {
+					lastLiveAimSentMs = nowMs;
+					packetSender.accept(buildAimRequest(
+						ownVeh.vehicleId(), spec, fireMode, arc, chargeIndex, mrsiRounds,
+						salvoCount, zoneRadiusM, clean, Optional.empty(), List.of()
+					));
+					lastAimedTargetSent = clean;
+					sent = true;
+				}
+			} else if (fireMode == MODE_MLRS_CREEPING_LINE && draggingCreepLmb && targetA != null) {
+				this.targetB = clean;
+				if (shouldEmitThrottledAim(nowMs, clean)) {
+					lastLiveAimSentMs = nowMs;
+					sendCurrentAimRequest();
+					sent = true;
+				}
+			}
+			syncStrategicOverlay();
+			return sent;
+		}
+
+		private boolean shouldEmitThrottledAim(long nowMs, double[] candidate) {
+			if (lastLiveAimSentMs == Long.MIN_VALUE || nowMs < lastLiveAimSentMs) {
+				return true;
+			}
+			long elapsed = nowMs - lastLiveAimSentMs;
+			boolean moved = lastAimedTargetSent == null
+				|| candidate == null
+				|| Math.hypot(candidate[0] - lastAimedTargetSent[0], candidate[2] - lastAimedTargetSent[2]) >= LIVE_AIM_MOVE_THRESHOLD_M
+				|| Math.abs(candidate[1] - lastAimedTargetSent[1]) >= LIVE_AIM_MOVE_THRESHOLD_M;
+			return elapsed >= (moved ? LIVE_AIM_THROTTLE_MS : STATIONARY_AIM_KEEPALIVE_MS);
+		}
+
 		public boolean onMapMouseClicked(int button, double mx, double my, MapViewport vp) {
+			return onWorldMouseClicked(button, mx, my, null, vp);
+		}
+
+		public boolean onWorldMouseClicked(
+			int button,
+			double mx,
+			double my,
+			double[] prePickedWorld,
+			MapViewport vp
+		) {
 			if (!vp.contains(mx, my)) {
 				return false;
 			}
@@ -391,23 +521,54 @@ public final class ArtilleryMapScreen extends Screen {
 				return true;
 			}
 			if (button == 0) {
+				VehicleClientEntity ownVeh = currentVehicle();
 				VehicleSpec spec = currentVehicleSpec();
-				if (spec == null || spec.indirectFire() == null) {
+				if (ownVeh == null || spec == null || spec.indirectFire() == null) {
 					return true;
 				}
-				handleMapLeftClick(spec, pickWorld3D(mx, my, vp));
+				double[] picked = prePickedWorld != null
+					? sanitizeVec3(prePickedWorld)
+					: (strategicCamera.isActive() && cursorWorldPos != null
+						? cursorWorldPos.clone()
+						: pickWorld3D(mx, my, vp));
+				handleMapLeftClick(ownVeh, spec, picked);
+				syncStrategicOverlay();
 				return true;
 			}
 			return false;
 		}
 
 		public boolean onMapMouseDragged(int button, double mx, double my, double dragX, double dragY, MapViewport vp) {
+			return onWorldMouseDragged(button, mx, my, dragX, dragY, null, vp);
+		}
+
+		public boolean onWorldMouseDragged(
+			int button,
+			double mx,
+			double my,
+			double dragX,
+			double dragY,
+			double[] prePickedWorld,
+			MapViewport vp
+		) {
 			if (panningMmb && button == 2) {
-				panByScreenDelta(dragX, dragY, vp);
+				if (strategicCamera.isActive()) {
+					strategicCamera.panByScreenDelta(dragX, dragY, vp.height());
+					centerWorldX = strategicCamera.focusX();
+					centerWorldZ = strategicCamera.focusZ();
+				} else {
+					panByScreenDelta(dragX, dragY, vp);
+				}
 				return true;
 			}
 			if (panningRmb && button == 1) {
-				panByScreenDelta(dragX, dragY, vp);
+				if (strategicCamera.isActive()) {
+					if (strategicCamera.viewMode() == ViewMode.STRATEGIC) {
+						strategicCamera.rotateStrategicYaw(dragX * 0.28);
+					}
+				} else {
+					panByScreenDelta(dragX, dragY, vp);
+				}
 				if (Math.hypot(mx - rmbStartX, my - rmbStartY) >= 4.0) {
 					rmbMoved = true;
 				}
@@ -415,12 +576,13 @@ public final class ArtilleryMapScreen extends Screen {
 			}
 			if (draggingCreepLmb && button == 0 && fireMode == MODE_MLRS_CREEPING_LINE && targetA != null) {
 				if (vp.contains(mx, my)) {
-					targetB = pickWorld3D(mx, my, vp);
+					targetB = prePickedWorld != null ? sanitizeVec3(prePickedWorld) : pickWorld3D(mx, my, vp);
 					long now = System.currentTimeMillis();
-					if (now - lastDragAimSentMs >= DRAG_AIM_THROTTLE_MS) {
-						lastDragAimSentMs = now;
+					if (shouldEmitThrottledAim(now, targetB)) {
+						lastLiveAimSentMs = now;
 						sendCurrentAimRequest();
 					}
+					syncStrategicOverlay();
 				}
 				return true;
 			}
@@ -436,6 +598,7 @@ public final class ArtilleryMapScreen extends Screen {
 				panningRmb = false;
 				if (!rmbMoved && fireMode == MODE_MLRS_MULTI_TARGET) {
 					removeMultiTargetNear(mx, my, vp);
+					syncStrategicOverlay();
 				}
 				return true;
 			}
@@ -444,6 +607,7 @@ public final class ArtilleryMapScreen extends Screen {
 				if (targetA != null) {
 					sendCurrentAimRequest();
 				}
+				syncStrategicOverlay();
 				return true;
 			}
 			return false;
@@ -468,9 +632,13 @@ public final class ArtilleryMapScreen extends Screen {
 				float delta = scrollY > 0.0 ? 5.0f : -5.0f;
 				zoneRadiusM = Math.clamp(zoneRadiusM + delta, MIN_ZONE_RADIUS_M, MAX_ZONE_RADIUS_M);
 				sendCurrentAimRequest();
+				syncStrategicOverlay();
 				return true;
 			}
-			// Zoom anchored 1:1 around cursor ground position on the tilted plane.
+			if (strategicCamera.isActive()) {
+				strategicCamera.adjustAltitude(scrollY);
+				return true;
+			}
 			double[] before = screenToWorld3D(mouseX, mouseY, refGroundY, vp);
 			double factor = scrollY > 0.0 ? 1.15 : (1.0 / 1.15);
 			zoom = Math.clamp(zoom * factor, MIN_ZOOM, MAX_ZOOM);
@@ -489,12 +657,22 @@ public final class ArtilleryMapScreen extends Screen {
 			}
 			IndirectFireSpec indirect = spec.indirectFire();
 
+			if (key == InputConstants.KEY_G) {
+				double[] pos = ownVeh.currState().pos();
+				strategicCamera.toggleViewMode(pos[0], pos[2]);
+				return true;
+			}
 			if (key == InputConstants.KEY_SPACE) {
 				boolean fccDisabled = (ownVeh.extFlags() & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0;
+				if (targetA == null && cursorWorldPos != null) {
+					targetA = cursorWorldPos.clone();
+					sendCurrentAimRequest();
+				}
 				IndirectSolution sol = activeSolution(ownVeh.vehicleId());
 				if (canExecuteSolution(fccDisabled, targetA != null, sol)) {
 					sendExecuteOrder(ownVeh.vehicleId());
 				}
+				syncStrategicOverlay();
 				return true;
 			}
 			if (key == InputConstants.KEY_BACKSPACE) {
@@ -509,6 +687,7 @@ public final class ArtilleryMapScreen extends Screen {
 				if (shouldShowArcControl(spec)) {
 					arc = arc == ARC_LOW ? ARC_HIGH : ARC_LOW;
 					sendCurrentAimRequest();
+					syncStrategicOverlay();
 				}
 				return true;
 			}
@@ -517,19 +696,23 @@ public final class ArtilleryMapScreen extends Screen {
 				if (shouldShowSalvoControl(spec)) {
 					cycleSalvoPreset(indirect, step);
 					sendCurrentAimRequest();
+					syncStrategicOverlay();
 				} else if (shouldShowChargeControl(spec, activePrimaryShell(spec, ownVeh.currState()))) {
 					cycleCharge(spec, ownVeh, step);
 					sendCurrentAimRequest();
+					syncStrategicOverlay();
 				}
 				return true;
 			}
 			if (key == InputConstants.KEY_TAB) {
 				cycleModeOrArc(indirect);
 				sendCurrentAimRequest();
+				syncStrategicOverlay();
 				return true;
 			}
 			if (key == InputConstants.KEY_DELETE || key == InputConstants.KEY_C) {
 				clearTargets();
+				syncStrategicOverlay();
 				return true;
 			}
 			if (shouldShowSalvoControl(spec)) {
@@ -544,6 +727,7 @@ public final class ArtilleryMapScreen extends Screen {
 				if (presetIdx >= 0 && presetIdx < indirect.salvoPresets().size()) {
 					salvoCount = indirect.salvoPresets().get(presetIdx);
 					sendCurrentAimRequest();
+					syncStrategicOverlay();
 					return true;
 				}
 			}
@@ -556,9 +740,6 @@ public final class ArtilleryMapScreen extends Screen {
 			centerWorldZ -= dragY / (scale * TILT_Y_SCALE);
 		}
 
-		/**
-		 * Picks the front-most visible 3D terrain or roof surface under screen cursor {@code (mx, my)}.
-		 */
 		double[] pickWorld3D(double mx, double my, MapViewport vp) {
 			double[] ground = screenToWorld3D(mx, my, refGroundY, vp);
 			double wx = ground[0];
@@ -570,7 +751,6 @@ public final class ArtilleryMapScreen extends Screen {
 			double bestY = SatelliteTileCache.DEFAULT_UNLOADED_Y;
 			double bestZ = wzBase;
 
-			// Walk north-to-south matching painter's order so the southernmost occluding roof/wall wins.
 			for (int dz = -16; dz <= 80; dz += step) {
 				double probeZ = wzBase + dz;
 				CellSample cell = tileCache.sampleCell(wx, probeZ);
@@ -593,7 +773,7 @@ public final class ArtilleryMapScreen extends Screen {
 			return tileCache.pickWorldPosition(wx, wzBase);
 		}
 
-		void handleMapLeftClick(VehicleSpec spec, double[] picked) {
+		void handleMapLeftClick(VehicleClientEntity ownVeh, VehicleSpec spec, double[] picked) {
 			IndirectFireSpec indirect = spec.indirectFire();
 			if (fireMode == MODE_MLRS_CREEPING_LINE) {
 				if (targetA == null || targetB != null) {
@@ -603,6 +783,7 @@ public final class ArtilleryMapScreen extends Screen {
 				} else {
 					targetB = picked;
 				}
+				sendCurrentAimRequest();
 			} else if (fireMode == MODE_MLRS_MULTI_TARGET) {
 				int maxTargets = Math.max(1, indirect.maxTargets());
 				if (targetA == null) {
@@ -614,21 +795,47 @@ public final class ArtilleryMapScreen extends Screen {
 				} else {
 					targetA = picked;
 				}
+				sendCurrentAimRequest();
 			} else {
+				// World-of-Tanks instant fire on SPGs (pzh_2000, msta_s_2s19m2) and Grad AREA!
 				targetA = picked;
 				targetB = null;
+				boolean aimShifted = lastAimedTargetSent == null
+					|| Math.hypot(picked[0] - lastAimedTargetSent[0], picked[2] - lastAimedTargetSent[2]) > 0.75;
+				if (aimShifted) {
+					sendCurrentAimRequest();
+				}
+				int ext = ownVeh.extFlags();
+				boolean fccDisabled = (ext & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0;
+				boolean activeSalvo = (ext & (Sector0Flags.EXT_FLAG_MRSI_ACTIVE | Sector0Flags.EXT_FLAG_SALVO_ACTIVE)) != 0;
+				IndirectSolution sol = activeSolution(ownVeh.vehicleId());
+				if (!activeSalvo && canExecuteSolution(fccDisabled, true, sol)) {
+					sendExecuteOrder(ownVeh.vehicleId());
+				}
 			}
-			sendCurrentAimRequest();
 		}
 
 		void removeMultiTargetNear(double screenX, double screenY, MapViewport vp) {
 			List<double[]> all = collectAllTargets();
 			int hitIdx = -1;
-			double bestDist = 16.0;
+			double bestDist = 24.0;
 			for (int i = 0; i < all.size(); i++) {
 				double[] pt = all.get(i);
-				double[] sc = worldToScreen3D(pt[0], pt[1], pt[2], refGroundY, vp);
-				double d = Math.hypot(sc[0] - screenX, sc[1] - screenY);
+				double sx;
+				double sy;
+				if (strategicCamera.isActive() && strategicCamera.hasValidMatrices()) {
+					float[] proj = strategicCamera.projectWorldToGui(pt[0], pt[1], pt[2]);
+					if (proj == null) {
+						continue;
+					}
+					sx = proj[0];
+					sy = proj[1];
+				} else {
+					double[] sc = worldToScreen3D(pt[0], pt[1], pt[2], refGroundY, vp);
+					sx = sc[0];
+					sy = sc[1];
+				}
+				double d = Math.hypot(sx - screenX, sy - screenY);
 				if (d <= bestDist) {
 					bestDist = d;
 					hitIdx = i;
@@ -656,17 +863,20 @@ public final class ArtilleryMapScreen extends Screen {
 			if (targetA != null) {
 				sendCurrentAimRequest();
 			}
+			syncStrategicOverlay();
 		}
 
 		void clearTargets() {
+			cursorWorldPos = null;
 			targetA = null;
 			targetB = null;
 			extraTargets.clear();
 			draggingCreepLmb = false;
+			lastAimedTargetSent = null;
 		}
 
 		IndirectSolution activeSolution(int vehicleId) {
-			if (targetA == null) {
+			if (targetA == null && cursorWorldPos == null) {
 				return null;
 			}
 			return worldState.latestIndirectSolution()
@@ -683,6 +893,7 @@ public final class ArtilleryMapScreen extends Screen {
 			if (ownVeh == null || spec == null || spec.indirectFire() == null) {
 				return;
 			}
+			lastAimedTargetSent = targetA.clone();
 			packetSender.accept(buildAimRequest(
 				ownVeh.vehicleId(), spec, fireMode, arc, chargeIndex, mrsiRounds,
 				salvoCount, zoneRadiusM, targetA, Optional.ofNullable(targetB), extraTargets
@@ -833,6 +1044,9 @@ public final class ArtilleryMapScreen extends Screen {
 
 	private final MapController map;
 	private final List<PanelButton> panelButtons = new ArrayList<>();
+	private int barX0, barY0, barX1, barY1;
+	private double lastMouseX = Double.NaN;
+	private double lastMouseY = Double.NaN;
 
 	public ArtilleryMapScreen(
 		ClientWorldState worldState,
@@ -840,13 +1054,14 @@ public final class ArtilleryMapScreen extends Screen {
 		SatelliteTileCache tileCache,
 		Consumer<ClientMessage> packetSender
 	) {
-		super(Component.literal("Тактическая карта артиллерии"));
-		this.map = new MapController(worldState, assets, tileCache, packetSender);
+		super(Component.literal("Стратегический прицел артиллерии"));
+		this.map = new MapController(worldState, assets, tileCache, packetSender, ArtilleryStrategicCamera.shared());
+		this.map.activateStrategicCamera();
 	}
 
 	/**
 	 * Returns {@code true} when the local player is seated in a vehicle whose {@link VehicleSpec}
-	 * enables the tactical artillery satellite tablet ({@code supportsArtilleryMap}).
+	 * enables the tactical artillery strategic camera ({@code supportsArtilleryMap}).
 	 */
 	public static boolean canOpen(ClientWorldState worldState, VehicleAssetRegistry assets) {
 		if (worldState == null || assets == null) {
@@ -857,7 +1072,7 @@ public final class ArtilleryMapScreen extends Screen {
 			return false;
 		}
 		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
-		if (vehicle == null) {
+		if (vehicle == null || vehicle.isKnockedOut()) {
 			return false;
 		}
 		try {
@@ -905,9 +1120,75 @@ public final class ArtilleryMapScreen extends Screen {
 	}
 
 	/**
-	 * Projects 3D world point {@code (worldX, worldY, worldZ)} into screen pixels inside {@code viewport}
-	 * using crisp 38-degree tilted oblique projection relative to ground plane {@code refY}.
+	 * Pure-Java list of bottom tactical bar control IDs shown for {@code spec} and {@code shell}.
+	 * Guarantees unsupported MRSI / salvo / charge / arc / deploy buttons are strictly hidden.
 	 */
+	public static List<String> buildBottomBarControlIds(VehicleSpec spec, ShellDef shell) {
+		if (spec == null || spec.indirectFire() == null) {
+			return List.of();
+		}
+		IndirectFireSpec indirect = spec.indirectFire();
+		List<String> ids = new ArrayList<>(8);
+		ids.add("view");
+		if (shouldShowMrsiControl(spec)) {
+			ids.add("mrsi");
+		}
+		if (shouldShowArcControl(spec)) {
+			ids.add("arc");
+		}
+		if (shouldShowChargeControl(spec, shell)) {
+			ids.add("charge");
+		}
+		if (indirect.mlrsMode() == MlrsFireMode.AREA_CREEPING_SALVO) {
+			ids.add("grad_mode");
+			if (shouldShowSalvoControl(spec)) {
+				ids.add("salvo");
+			}
+		} else if (indirect.mlrsMode() == MlrsFireMode.MULTI_TARGET_GMLRS) {
+			ids.add("himars_pop");
+		}
+		if (spec.deploy() != null && spec.deploy().kind() != DeployKind.NONE) {
+			ids.add("deploy");
+		}
+		ids.add("fire");
+		ids.add("clear");
+		return List.copyOf(ids);
+	}
+
+	/**
+	 * Formats the tiny World-of-Tanks cursor reticle telemetry tag right beside the live 3D cursor.
+	 */
+	public static String formatCursorTelemetry(
+		double distM,
+		VehicleState st,
+		IndirectSolution sol,
+		int convergencePct,
+		boolean fccDisabled,
+		boolean needsDeploy
+	) {
+		String base = String.format(Locale.ROOT, "%.0f м", Math.max(0.0, distM));
+		if (fccDisabled) {
+			return base + " · СУО ОТКЛЮЧЕНА";
+		}
+		if (sol != null && sol.obstacleHit().isPresent()) {
+			return base + " · ПЕРЕКРЫТО";
+		}
+		if (sol != null && !sol.feasible()) {
+			return base + " · " + formatRejectReason(sol.rejectReason());
+		}
+		if (sol != null && sol.feasible()) {
+			String tof = String.format(Locale.ROOT, " · %.1f с", sol.flightTimeS());
+			if (st != null && st.reloadProgress() < 0.99f) {
+				return base + tof + " · ПЕРЕЗАР. " + Math.clamp(Math.round(st.reloadProgress() * 100.0f), 0, 99) + "%";
+			}
+			if (isBarrelReady(st, sol) && convergencePct >= 95) {
+				return base + tof + " · ГОТОВ";
+			}
+			return base + tof + " · СВЕДЕНИЕ " + Math.clamp(convergencePct, 0, 99) + "%";
+		}
+		return needsDeploy ? (base + " · НУЖНЫ ОПОРЫ") : (base + " · РАСЧЁТ...");
+	}
+
 	public static double[] worldToScreen3D(
 		double worldX,
 		double worldY,
@@ -926,10 +1207,6 @@ public final class ArtilleryMapScreen extends Screen {
 		};
 	}
 
-	/**
-	 * Exact inverse of {@link #worldToScreen3D} onto the horizontal ground plane {@code worldY == refY}.
-	 * Returns {@code [worldX, refY, worldZ]}.
-	 */
 	public static double[] screenToWorld3D(double screenX, double screenY, double refY, MapViewport viewport) {
 		Objects.requireNonNull(viewport, "viewport");
 		double scale = Math.max(1e-6, viewport.pixelsPerMeter());
@@ -942,28 +1219,15 @@ public final class ArtilleryMapScreen extends Screen {
 		};
 	}
 
-	/**
-	 * Projects world horizontal coordinates {@code (worldX, worldZ)} onto the tilted ground plane.
-	 * North ({@code -Z}) maps upward; East ({@code +X}) maps rightward.
-	 */
 	public static double[] worldToScreen(double worldX, double worldZ, MapViewport viewport) {
 		return worldToScreen3D(worldX, 0.0, worldZ, 0.0, viewport);
 	}
 
-	/**
-	 * Inverse of {@link #worldToScreen(double, double, MapViewport)}: converts screen pixel {@code (screenX, screenY)}
-	 * to world horizontal coordinates {@code [worldX, worldZ]}.
-	 */
 	public static double[] screenToWorld(double screenX, double screenY, MapViewport viewport) {
 		double[] w = screenToWorld3D(screenX, screenY, 0.0, viewport);
 		return new double[] {w[0], w[2]};
 	}
 
-	/**
-	 * Formats {@link IndirectSolution#rejectReason()} wire codes ({@code 0..7}) into concise Russian status tags.
-	 * Matches Rust {@code reject_reason_to_wire}:
-	 * {@code 0=None, 1=OutOfRange, 2=TooClose, 3=ObstacleBlocked, 4=YawLimit, 5=CabHazard, 6=FccDisabled, 7=NotDeployed}.
-	 */
 	public static String formatRejectReason(int rejectReason) {
 		return switch (rejectReason) {
 			case 0 -> "ОК";
@@ -1027,20 +1291,12 @@ public final class ArtilleryMapScreen extends Screen {
 		return autoDeploy ? "РАЗВЕРНУТЬ И ОГОНЬ" : "ОГОНЬ [SPACE]";
 	}
 
-	/**
-	 * Returns whether the EXECUTE action should be enabled for the current solver reply.
-	 * Matches Spacebar &amp; server auto-deploy on undeployed vehicles ({@code rejectReason == 7}).
-	 */
 	public static boolean canExecuteSolution(boolean fccDisabled, boolean hasTarget, IndirectSolution sol) {
 		return !fccDisabled
 			&& hasTarget
 			&& (sol == null || sol.feasible() || sol.rejectReason() == REJECT_NOT_DEPLOYED);
 	}
 
-	/**
-	 * Computes the trajectory curve apex world Y, using the solved ballistic apex for both feasible
-	 * and obstacle-blocked arcs so blocked trajectories pass through their plotted blocked marker.
-	 */
 	public static double resolveElevationSliceApexY(
 		IndirectSolution sol,
 		double originY,
@@ -1055,11 +1311,6 @@ public final class ArtilleryMapScreen extends Screen {
 		return terrainMaxY + Math.max(24.0, totalDist * (arc == ARC_HIGH ? 0.35 : 0.14));
 	}
 
-	/**
-	 * Replays the exact server canonical 20 Hz ballistic integrator (quadratic drag + gravity + solid rocket
-	 * motor boost) from {@code origin} at {@code (worldYawRad, pitchRad)} and resamples up to {@code maxSamples}
-	 * world 3D points along the arc.
-	 */
 	public static BallisticArc3D sampleBallisticArc3D(
 		double[] origin,
 		double[] target,
@@ -1183,11 +1434,6 @@ public final class ArtilleryMapScreen extends Screen {
 		);
 	}
 
-	/**
-	 * Lightweight local 3D ballistic preview solver matching Rust {@code solve_indirect_ballistics}
-	 * (golden-section max-range angle + secant/bisection root search on {@link #ARC_LOW} / {@link #ARC_HIGH}).
-	 * Used for multi-target HIMARS pins {@code [2..6]} and undeployed previews before server deployment.
-	 */
 	public static BallisticArc3D solveLocalPreviewArc3D(
 		double[] origin,
 		double[] target,
@@ -1234,10 +1480,6 @@ public final class ArtilleryMapScreen extends Screen {
 		return buildFallbackParabolicArc(orig, targ, effectiveArc, maxSamples);
 	}
 
-	/**
-	 * Constructs a protocol-validated {@link IndirectAimRequest} normalized to the vehicle's
-	 * {@link IndirectFireSpec} capabilities (SPG Point, PzH 2000 MRSI, Grad Area / Creeping Line, HIMARS Multi-Target).
-	 */
 	public static IndirectAimRequest buildAimRequest(
 		int vehicleId,
 		VehicleSpec spec,
@@ -1335,16 +1577,18 @@ public final class ArtilleryMapScreen extends Screen {
 
 	@Override
 	public void extractBackground(GuiGraphicsExtractor gfx) {
-		VehicleSpec spec = map.currentVehicleSpec();
-		Theme theme = Theme.forNation(spec != null ? spec.nation() : NationId.USA);
-		gfx.fill(0, 0, this.width, this.height, theme.screenBackdrop());
+		// Pure NO-OP: crystal-clear live 3D Minecraft world with zero dark backdrop or blur!
 	}
 
 	@Override
 	public void tick() {
 		if (!canOpen(map.worldState, map.assets)) {
+			map.deactivateStrategicCamera();
 			onClose();
 			return;
+		}
+		if (!map.strategicCamera.isActive()) {
+			map.activateStrategicCamera();
 		}
 		map.syncInitialVehicleState();
 		map.tileCache.ingestFrom(map.worldState);
@@ -1361,26 +1605,39 @@ public final class ArtilleryMapScreen extends Screen {
 			}
 		}
 
-		// Smooth WASD keyboard panning scaled to current zoom.
-		double panSpeedM = 14.0 / Math.max(MIN_ZOOM, map.zoom);
-		if (InputConstants.isKeyDown(InputConstants.KEY_W)) {
-			map.centerWorldZ -= panSpeedM;
-		}
-		if (InputConstants.isKeyDown(InputConstants.KEY_S)) {
-			map.centerWorldZ += panSpeedM;
-		}
-		if (InputConstants.isKeyDown(InputConstants.KEY_A)) {
-			map.centerWorldX -= panSpeedM;
-		}
-		if (InputConstants.isKeyDown(InputConstants.KEY_D)) {
-			map.centerWorldX += panSpeedM;
+		// Smooth WASD panning along live 3D camera axes.
+		double fwd = (InputConstants.isKeyDown(InputConstants.KEY_W) ? 1.0 : 0.0)
+			- (InputConstants.isKeyDown(InputConstants.KEY_S) ? 1.0 : 0.0);
+		double right = (InputConstants.isKeyDown(InputConstants.KEY_D) ? 1.0 : 0.0)
+			- (InputConstants.isKeyDown(InputConstants.KEY_A) ? 1.0 : 0.0);
+		if (fwd != 0.0 || right != 0.0) {
+			map.strategicCamera.panByKeyboard(fwd, right, 0.05);
+			map.centerWorldX = map.strategicCamera.focusX();
+			map.centerWorldZ = map.strategicCamera.focusZ();
 		}
 
-		MapViewport vp = map.viewportFor(this.width, this.height);
+		// Keep camera focus ground Y tracking real loaded terrain beneath focus XZ.
+		double focusGroundY = ArtilleryWorldOverlayRenderer.sampleWorldSurfaceY(
+			this.minecraft != null ? this.minecraft.level : null,
+			map.tileCache,
+			map.strategicCamera.focusX(),
+			map.strategicCamera.focusZ(),
+			map.refGroundY
+		) - 0.08;
+		map.strategicCamera.setFocusGroundY(focusGroundY);
+
+		// Refresh live cursor aim if camera moved under a stationary mouse cursor.
+		if (Double.isFinite(lastMouseX) && Double.isFinite(lastMouseY) && !isOverBottomBar(lastMouseX, lastMouseY)) {
+			map.onLiveMouseMoved(lastMouseX, lastMouseY, System.currentTimeMillis(), this::raycastMinecraftBlocks);
+		}
+		map.syncStrategicOverlay();
+
+		// Stream distant SatelliteTileCache tiles around camera focus for seamless hybrid 3D voxels past render distance.
+		double requestRadius = Math.max(400.0, map.strategicCamera.altitudeM() * 5.0);
 		List<MapTileRequestEntry> reqs = map.tileCache.buildMissingOrStaleRequests(
-			map.centerWorldX,
-			map.centerWorldZ,
-			vp.viewRadiusMeters() + 128.0,
+			map.strategicCamera.focusX(),
+			map.strategicCamera.focusZ(),
+			requestRadius,
 			map.tileCache.activeStepBlocks(),
 			System.currentTimeMillis()
 		);
@@ -1397,30 +1654,51 @@ public final class ArtilleryMapScreen extends Screen {
 			return;
 		}
 		map.syncInitialVehicleState();
-
 		Theme theme = Theme.forNation(spec.nation());
-		LayoutRects layout = computeLayout(this.width, this.height);
-		MapViewport vp = new MapViewport(
-			layout.mapX(), layout.mapY(), layout.mapW(), layout.mapH(),
-			map.centerWorldX, map.centerWorldZ, map.zoom
-		);
 		IndirectSolution sol = map.activeSolution(ownVeh.vehicleId());
 
-		renderMapViewport(gfx, vp, ownVeh, spec, sol, theme);
-		renderControlPanel(gfx, layout, ownVeh, spec, sol, theme);
+		// 1. 2D badges projected cleanly over real 3D world objects (strict anti-radar TacticalMapSnapshot!).
+		renderProjectedTacticalBadges(gfx, ownVeh, spec, sol, theme);
+
+		// 2. Slim top telemetry pill + high-contrast red rejection banner only when rejected.
+		renderTopTelemetryStrip(gfx, ownVeh, spec, sol, theme);
+
+		// 3. Compact Russian horizontal bottom tactical bar (~36 px tall, >92% pure unobstructed 3D world!).
+		renderBottomTacticalBar(gfx, ownVeh, spec, sol, theme);
+
+		// 4. Tiny translucent cursor reticle telemetry tag right beside the mouse cursor.
+		renderLiveCursorReticle(gfx, ownVeh, spec, sol, theme);
+	}
+
+	@Override
+	public void mouseMoved(double mouseX, double mouseY) {
+		this.lastMouseX = mouseX;
+		this.lastMouseY = mouseY;
+		if (!isOverBottomBar(mouseX, mouseY)) {
+			map.onLiveMouseMoved(mouseX, mouseY, System.currentTimeMillis(), this::raycastMinecraftBlocks);
+		}
 	}
 
 	@Override
 	public boolean mouseClicked(MouseButtonEvent event, boolean isDoubleClick) {
+		double mx = event.x();
+		double my = event.y();
+		this.lastMouseX = mx;
+		this.lastMouseY = my;
 		if (event.isLeftMouse()) {
 			for (PanelButton btn : panelButtons) {
-				if (btn.enabled() && btn.contains(event.x(), event.y())) {
+				if (btn.enabled() && btn.contains(mx, my)) {
 					btn.onClick().run();
 					return true;
 				}
 			}
+			if (isOverBottomBar(mx, my)) {
+				return true;
+			}
 		}
-		if (map.onMapMouseClicked(resolveButton(event), event.x(), event.y(), map.viewportFor(this.width, this.height))) {
+		int btn = resolveButton(event);
+		double[] picked = (btn == 0) ? pickLiveWorldUnder(mx, my) : null;
+		if (map.onWorldMouseClicked(btn, mx, my, picked, map.viewportFor(this.width, this.height))) {
 			return true;
 		}
 		return super.mouseClicked(event, isDoubleClick);
@@ -1428,7 +1706,13 @@ public final class ArtilleryMapScreen extends Screen {
 
 	@Override
 	public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
-		if (map.onMapMouseDragged(resolveButton(event), event.x(), event.y(), dragX, dragY, map.viewportFor(this.width, this.height))) {
+		double mx = event.x();
+		double my = event.y();
+		this.lastMouseX = mx;
+		this.lastMouseY = my;
+		int btn = resolveButton(event);
+		double[] picked = (btn == 0 && map.draggingCreepLmb) ? pickLiveWorldUnder(mx, my) : null;
+		if (map.onWorldMouseDragged(btn, mx, my, dragX, dragY, picked, map.viewportFor(this.width, this.height))) {
 			return true;
 		}
 		return super.mouseDragged(event, dragX, dragY);
@@ -1463,9 +1747,49 @@ public final class ArtilleryMapScreen extends Screen {
 
 	@Override
 	public void onClose() {
+		map.deactivateStrategicCamera();
 		if (this.minecraft != null) {
 			this.minecraft.gui.setScreen(null);
 		}
+	}
+
+	@Override
+	public void removed() {
+		map.deactivateStrategicCamera();
+		super.removed();
+	}
+
+	private double[] raycastMinecraftBlocks(Vec3 camPos, Vec3 rayDir) {
+		if (this.minecraft == null || this.minecraft.level == null || this.minecraft.player == null) {
+			return null;
+		}
+		Vec3 end = camPos.add(rayDir.scale(LIVE_BLOCK_RAYCAST_MAX_M));
+		BlockHitResult hit = this.minecraft.level.clip(
+			new ClipContext(camPos, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this.minecraft.player)
+		);
+		if (hit.getType() != HitResult.Type.MISS) {
+			Vec3 loc = hit.getLocation();
+			return new double[] {loc.x, loc.y, loc.z};
+		}
+		return null;
+	}
+
+	private double[] pickLiveWorldUnder(double mouseX, double mouseY) {
+		Vec3 rayDir = map.strategicCamera.unprojectCursorRay(mouseX, mouseY);
+		Vec3 camPos = new Vec3(map.strategicCamera.camX(), map.strategicCamera.camY(), map.strategicCamera.camZ());
+		double[] hit = raycastMinecraftBlocks(camPos, rayDir);
+		if (hit != null) {
+			return hit;
+		}
+		return ArtilleryStrategicCamera.raymarchSatelliteTerrain(
+			camPos.x, camPos.y, camPos.z,
+			rayDir.x, rayDir.y, rayDir.z,
+			map.tileCache, map.refGroundY, SATELLITE_RAYMARCH_MAX_M
+		);
+	}
+
+	private boolean isOverBottomBar(double mx, double my) {
+		return barX1 > barX0 && mx >= barX0 && mx <= barX1 && my >= barY0 && my <= barY1;
 	}
 
 	private static int resolveButton(MouseButtonEvent event) {
@@ -1481,777 +1805,161 @@ public final class ArtilleryMapScreen extends Screen {
 		return event.button();
 	}
 
-	// ---- Rendering: Tilted 3D Satellite Terrain, 3D Objects & 3D Ballistic Arcs ----
+	// ---- Minimal World-of-Tanks 2D HUD Over Live 3D World ----
 
-	private void renderMapViewport(
+	private void renderProjectedTacticalBadges(
 		GuiGraphicsExtractor gfx,
-		MapViewport vp,
 		VehicleClientEntity ownVeh,
 		VehicleSpec spec,
 		IndirectSolution sol,
 		Theme theme
 	) {
-		int mx0 = vp.x();
-		int my0 = vp.y();
-		int mw = vp.width();
-		int mh = vp.height();
-		int mx1 = mx0 + mw;
-		int my1 = my0 + mh;
-
-		gfx.fill(mx0, my0, mx1, my1, theme.mapBg());
-		gfx.enableScissor(mx0 + 1, my0 + 1, mx1 - 1, my1 - 1);
-
-		double[] tl = screenToWorld3D(mx0, my0, map.refGroundY, vp);
-		double[] br = screenToWorld3D(mx1, my1, map.refGroundY, vp);
-		// Extra south margin catches tall buildings/hills whose roofs lift northward into view.
-		List<TileColumnData> visibleTiles = map.tileCache.visibleTileColumns(
-			Math.min(tl[0], br[0]) - 8.0,
-			Math.max(tl[0], br[0]) + 8.0,
-			Math.min(tl[2], br[2]) - 16.0,
-			Math.max(tl[2], br[2]) + 96.0
-		);
-
-		renderTiltedGroundTiles(gfx, vp, visibleTiles);
-		renderTilted3DObjects(gfx, vp, visibleTiles);
-		renderGridOverlay(gfx, vp, theme);
-		renderRangeAndSectors(gfx, vp, ownVeh, spec, theme);
-		renderTacticalSnapshotBlips(gfx, vp, ownVeh, theme);
-		renderOwnVehicleMarker(gfx, vp, ownVeh, theme);
-		renderTargetsAndTrajectories3D(gfx, vp, ownVeh, spec, sol, theme);
-		renderOwnProjectiles3D(gfx, vp, ownVeh.vehicleId(), theme);
-		renderCompassAndScaleBar(gfx, vp, theme);
-		if (map.targetA == null) {
-			renderNoTargetHint(gfx, vp, theme);
-		}
-		renderCursorBadge(gfx, vp, ownVeh, spec, sol, theme);
-
-		gfx.disableScissor();
-		gfx.outline(mx0, my0, mw, mh, theme.border());
-		drawCornerTicks(gfx, mx0, my0, mw, mh, 7, theme.accent());
-	}
-
-	private void renderTiltedGroundTiles(GuiGraphicsExtractor gfx, MapViewport vp, List<TileColumnData> visibleTiles) {
-		for (TileColumnData tile : visibleTiles) {
-			Identifier texId = map.tileCache.ensureGroundTexture(new TileKey(tile.tileX(), tile.tileZ()));
-			if (texId == null) {
-				continue;
-			}
-			int ox = tile.worldOriginX();
-			int oz = tile.worldOriginZ();
-			int span = tile.spanBlocks();
-			double[] p0 = worldToScreen3D(ox, map.refGroundY, oz, map.refGroundY, vp);
-			double[] p1 = worldToScreen3D(ox + span, map.refGroundY, oz + span, map.refGroundY, vp);
-			int x0 = (int) Math.floor(p0[0]);
-			int y0 = (int) Math.floor(p0[1]);
-			int x1 = (int) Math.ceil(p1[0]);
-			int y1 = (int) Math.ceil(p1[1]);
-			int side = tile.sideCells();
-			gfx.blit(
-				GuiPipeline.TEXTURED, texId,
-				x0, y0, 0.0f, 0.0f,
-				Math.max(1, x1 - x0), Math.max(1, y1 - y0),
-				side, side, side, side,
-				0xFFFFFFFF
-			);
-		}
-	}
-
-	/**
-	 * Back-to-front (north -> south) 3D extruded prism pass for buildings, hills, cliff walls, and trees.
-	 * Uses adaptive stride ({@code 1 / 2 / 4}) and horizontal run-length merging to sustain &lt;2 ms/frame.
-	 */
-	private void renderTilted3DObjects(GuiGraphicsExtractor gfx, MapViewport vp, List<TileColumnData> visibleTiles) {
-		double scale = vp.pixelsPerMeter();
-		double yScalePx = scale * TILT_Y_SCALE;
-		double hScalePx = scale * TILT_HEIGHT_SCALE;
-		double cx = vp.x() + vp.width() * 0.5;
-		double cy = vp.y() + vp.height() * 0.5;
-		int vpX0 = vp.x();
-		int vpY0 = vp.y();
-		int vpX1 = vpX0 + vp.width();
-		int vpY1 = vpY0 + vp.height();
-		double[] tl = screenToWorld3D(vpX0, vpY0, map.refGroundY, vp);
-		double[] br = screenToWorld3D(vpX1, vpY1, map.refGroundY, vp);
-		double minWX = Math.min(tl[0], br[0]) - 4.0;
-		double maxWX = Math.max(tl[0], br[0]) + 4.0;
-		double minWZ = Math.min(tl[2], br[2]) - 12.0;
-		double maxWZ = Math.max(tl[2], br[2]) + 96.0;
-		int refYInt = (int) Math.round(map.refGroundY);
-
-		for (TileColumnData tile : visibleTiles) {
-			int side = tile.sideCells();
-			int step = tile.stepBlocks();
-			int ox = tile.worldOriginX();
-			int oz = tile.worldOriginZ();
-			double cellPx = step * scale;
-			int stride = cellPx >= 2.2 ? 1 : (cellPx >= 1.1 ? 2 : 4);
-
-			int ixMin = Math.max(0, Math.floorDiv((int) Math.floor(minWX) - ox, step));
-			int ixMax = Math.min(side, Math.floorDiv((int) Math.ceil(maxWX) - ox, step) + 1);
-			int izMin = Math.max(0, Math.floorDiv((int) Math.floor(minWZ) - oz, step));
-			int izMax = Math.min(side, Math.floorDiv((int) Math.ceil(maxWZ) - oz, step) + 1);
-			if (ixMin >= ixMax || izMin >= izMax) {
-				continue;
-			}
-			ixMin = (ixMin / stride) * stride;
-			izMin = (izMin / stride) * stride;
-
-			short[] topYArr = tile.topY();
-			int[] shadedTopArr = tile.shadedTopArgb();
-			int[] shadedSideArr = tile.shadedSideArgb();
-			byte[] flagsArr = tile.surfaceFlags();
-
-			for (int iz = izMin; iz < izMax; iz += stride) {
-				int izEnd = Math.min(side, iz + stride);
-				double wz0 = oz + (double) iz * step;
-				double wz1 = oz + (double) izEnd * step;
-				double baseScreenZ0 = cy + (wz0 - vp.centerWorldZ()) * yScalePx;
-				double baseScreenZ1 = cy + (wz1 - vp.centerWorldZ()) * yScalePx;
-
-				int ix = ixMin;
-				while (ix < ixMax) {
-					int bestIdx = pickTallestCellIndex(topYArr, side, ix, iz, stride);
-					int y = topYArr[bestIdx];
-					int flags = flagsArr[bestIdx] & 0xFF;
-					boolean foliage = (flags & SatelliteTileCache.SURFACE_FLAG_FOLIAGE) != 0;
-					int southY = sampleNeighborY(tile, topYArr, side, step, ix, izEnd, stride, ox, wz1 + 0.5);
-					if (y == refYInt && y <= southY && !foliage) {
-						ix += stride;
-						continue;
-					}
-
-					int roofCol = shadedTopArr[bestIdx];
-					int wallCol = shadedSideArr[bestIdx];
-					int northY = iz > 0
-						? sampleNeighborY(tile, topYArr, side, step, ix, iz - stride, stride, ox, wz0 - 0.5)
-						: sampleNeighborY(tile, topYArr, side, step, ix, -1, stride, ox, wz0 - 0.5);
-					boolean northLip = y > northY;
-
-					// Merge adjacent cells horizontally when building/plateau geometry matches to slash draw calls.
-					int runEnd = Math.min(side, ix + stride);
-					if (!foliage) {
-						while (runEnd < ixMax) {
-							int nextIdx = pickTallestCellIndex(topYArr, side, runEnd, iz, stride);
-							if (topYArr[nextIdx] != y
-								|| (flagsArr[nextIdx] & SatelliteTileCache.SURFACE_FLAG_FOLIAGE) != 0
-								|| shadedTopArr[nextIdx] != roofCol
-								|| shadedSideArr[nextIdx] != wallCol
-								|| sampleNeighborY(tile, topYArr, side, step, runEnd, izEnd, stride, ox, wz1 + 0.5) != southY) {
-								break;
-							}
-							runEnd = Math.min(side, runEnd + stride);
-						}
-					}
-
-					double wx0 = ox + (double) ix * step;
-					double wx1 = ox + (double) runEnd * step;
-					int x0 = (int) Math.floor(cx + (wx0 - vp.centerWorldX()) * scale);
-					int x1 = Math.max(x0 + 1, (int) Math.ceil(cx + (wx1 - vp.centerWorldX()) * scale));
-					double liftPx = (y - map.refGroundY) * hScalePx;
-					int roofY0 = (int) Math.floor(baseScreenZ0 - liftPx);
-					int roofY1 = Math.max(roofY0 + 1, (int) Math.ceil(baseScreenZ1 - liftPx));
-					int wallFloorY = y > southY
-						? Math.max(roofY1, (int) Math.ceil(baseScreenZ1 - (southY - map.refGroundY) * hScalePx))
-						: roofY1;
-
-					if (x1 > vpX0 && x0 < vpX1 && wallFloorY > vpY0 && roofY0 < vpY1) {
-						int drawW = x1 - x0;
-						int wallH = wallFloorY - roofY1;
-						if (foliage) {
-							if (wallH > 0) {
-								gfx.fill(x0, wallFloorY, x1 + 1, wallFloorY + 1, 0x48000000);
-								int canopySkirt = Math.max(1, wallH / 2);
-								gfx.fill(x0, roofY1, x1, roofY1 + canopySkirt, scaleRgb(wallCol, 0.72));
-								if (wallH > canopySkirt) {
-									int trunkInset = Math.max(0, drawW / 3);
-									int tx0 = x0 + trunkInset;
-									int tx1 = Math.max(tx0 + 1, x1 - trunkInset);
-									gfx.fill(tx0, roofY1 + canopySkirt, tx1, wallFloorY, 0xFF3E2F20);
-								}
-							}
-							gfx.fill(x0, roofY0, x1, roofY1, roofCol);
-							if (drawW >= 3 && (roofY1 - roofY0) >= 2) {
-								gfx.fill(x0, roofY0, x0 + Math.max(1, drawW / 2), roofY0 + 1, scaleRgb(roofCol, 1.16));
-							}
-						} else {
-							if (wallH > 0) {
-								gfx.fill(x0, wallFloorY, x1 + 1, wallFloorY + 1, 0x52000000);
-								int midWall = roofY1 + wallH / 2;
-								if (midWall > roofY1) {
-									gfx.fill(x0, roofY1, x1, midWall, wallCol);
-								}
-								gfx.fill(x0, midWall, x1, wallFloorY, scaleRgb(wallCol, 0.80));
-								if (drawW >= 3) {
-									gfx.fill(x1 - 1, roofY1, x1, wallFloorY, scaleRgb(wallCol, 0.65));
-								}
-							}
-							gfx.fill(x0, roofY0, x1, roofY1, roofCol);
-							if (wallH >= 2) {
-								if (northLip) {
-									gfx.fill(x0, roofY0, x1, roofY0 + 1, 0x2EFFFFFF);
-								}
-								if (drawW >= 3) {
-									gfx.fill(x1 - 1, roofY0, x1, roofY1, 0x34000000);
-								}
-							}
-						}
-					}
-
-					ix = runEnd;
-				}
-			}
-		}
-	}
-
-	private static int pickTallestCellIndex(short[] topY, int side, int ix, int iz, int stride) {
-		int bestIdx = iz * side + ix;
-		if (stride <= 1) {
-			return bestIdx;
-		}
-		short bestY = topY[bestIdx];
-		int zEnd = Math.min(side, iz + stride);
-		int xEnd = Math.min(side, ix + stride);
-		for (int z = iz; z < zEnd; z++) {
-			int row = z * side;
-			for (int x = ix; x < xEnd; x++) {
-				int idx = row + x;
-				if (topY[idx] > bestY) {
-					bestY = topY[idx];
-					bestIdx = idx;
-				}
-			}
-		}
-		return bestIdx;
-	}
-
-	private int sampleNeighborY(
-		TileColumnData tile,
-		short[] topYArr,
-		int side,
-		int step,
-		int ix,
-		int neighborIz,
-		int stride,
-		int ox,
-		double fallbackWorldZ
-	) {
-		if (neighborIz >= 0 && neighborIz < side) {
-			return topYArr[pickTallestCellIndex(topYArr, side, ix, neighborIz, stride)];
-		}
-		CellSample ext = map.tileCache.sampleCell(ox + (ix + stride * 0.5) * step, fallbackWorldZ);
-		return ext.loaded() ? ext.topY() : tile.baseY();
-	}
-
-	private void renderGridOverlay(GuiGraphicsExtractor gfx, MapViewport vp, Theme theme) {
-		int gridStep = map.zoom < 0.72 ? 200 : (map.zoom > 2.2 ? 50 : 100);
-		double[] tl = screenToWorld3D(vp.x(), vp.y(), map.refGroundY, vp);
-		double[] br = screenToWorld3D(vp.x() + vp.width(), vp.y() + vp.height(), map.refGroundY, vp);
-
-		int startX = Math.floorDiv((int) Math.floor(tl[0]), gridStep) * gridStep;
-		int endX = (int) Math.ceil(br[0]);
-		int startZ = Math.floorDiv((int) Math.floor(tl[2]), gridStep) * gridStep;
-		int endZ = (int) Math.ceil(br[2]);
-
-		for (int wx = startX; wx <= endX; wx += gridStep) {
-			int sx = (int) Math.round(worldToScreen3D(wx, map.refGroundY, vp.centerWorldZ(), map.refGroundY, vp)[0]);
-			if (sx <= vp.x() + 1 || sx >= vp.x() + vp.width() - 1) {
-				continue;
-			}
-			gfx.verticalLine(sx, vp.y() + 1, vp.y() + vp.height() - 2, theme.gridLine());
-			gfx.text(this.font, gridColumnLabel(Math.floorDiv(wx, 100)), sx + 2, vp.y() + 3, withAlpha(theme.textMuted(), 0.68f), false);
-		}
-		for (int wz = startZ; wz <= endZ; wz += gridStep) {
-			int sy = (int) Math.round(worldToScreen3D(vp.centerWorldX(), map.refGroundY, wz, map.refGroundY, vp)[1]);
-			if (sy <= vp.y() + 1 || sy >= vp.y() + vp.height() - 1) {
-				continue;
-			}
-			gfx.horizontalLine(vp.x() + 1, vp.x() + vp.width() - 2, sy, theme.gridLine());
-			gfx.text(this.font, Integer.toString(Math.floorDiv(wz, 100)), vp.x() + 3, sy + 2, withAlpha(theme.textMuted(), 0.68f), false);
-		}
-	}
-
-	private void renderRangeAndSectors(
-		GuiGraphicsExtractor gfx,
-		MapViewport vp,
-		VehicleClientEntity ownVeh,
-		VehicleSpec spec,
-		Theme theme
-	) {
-		VehicleState st = ownVeh.currState();
-		double ownX = st.pos()[0];
-		double ownY = map.sampleTerrainY(ownX, st.pos()[2], st.pos()[1]);
-		double ownZ = st.pos()[2];
-		double scale = vp.pixelsPerMeter();
-
-		int ringColor = withAlpha(theme.border(), 0.44f);
-		for (int distM : new int[] {250, 500, 1000, 1500}) {
-			double rPx = distM * scale;
-			if (rPx >= 18.0 && rPx <= Math.max(vp.width(), vp.height()) * 1.6) {
-				drawTiltedDashedCircle(gfx, ownX, ownY, ownZ, distM, vp, ringColor);
-				double[] northPt = worldToScreen3D(ownX, ownY, ownZ - distM, map.refGroundY, vp);
-				int labelX = (int) Math.round(northPt[0]) + 3;
-				int labelY = (int) Math.round(northPt[1]) + 2;
-				if (vp.contains(labelX, labelY)) {
-					gfx.text(this.font, distM + "м", labelX, labelY, withAlpha(theme.textMuted(), 0.65f), false);
-				}
-			}
-		}
-
-		Float minYawDeg = spec.turret().minYawDeg();
-		Float maxYawDeg = spec.turret().maxYawDeg();
-		if (minYawDeg != null && maxYawDeg != null) {
-			double lenM = Math.clamp(220.0 / Math.max(MIN_ZOOM, map.zoom), 90.0, 420.0);
-			int limitColor = withAlpha(theme.warn(), 0.55f);
-			drawGroundYawRay(gfx, ownX, ownY, ownZ, st.yawRad() + Math.toRadians(minYawDeg), lenM, vp, limitColor);
-			drawGroundYawRay(gfx, ownX, ownY, ownZ, st.yawRad() + Math.toRadians(maxYawDeg), lenM, vp, limitColor);
-		}
-
-		CabExclusionZoneDef cab = spec.indirectFire().cabExclusionZone();
-		if (cab != null && cab.yawHalfDeg() > 0.0f) {
-			double wedgeM = Math.clamp(160.0 / Math.max(MIN_ZOOM, map.zoom), 60.0, 260.0);
-			double halfRad = Math.toRadians(cab.yawHalfDeg());
-			int cabEdge = withAlpha(theme.danger(), 0.72f);
-			int cabFill = withAlpha(theme.danger(), 0.24f);
-			drawGroundYawRay(gfx, ownX, ownY, ownZ, st.yawRad() - halfRad, wedgeM, vp, cabEdge);
-			drawGroundYawRay(gfx, ownX, ownY, ownZ, st.yawRad() + halfRad, wedgeM, vp, cabEdge);
-			int steps = 7;
-			for (int i = 1; i < steps; i++) {
-				double a = st.yawRad() - halfRad + (2.0 * halfRad * i) / steps;
-				drawGroundYawRay(gfx, ownX, ownY, ownZ, a, wedgeM * 0.85, vp, cabFill);
-			}
-			double midX = ownX - Math.sin(st.yawRad()) * (wedgeM * 0.55);
-			double midZ = ownZ - Math.cos(st.yawRad()) * (wedgeM * 0.55);
-			double[] midS = worldToScreen3D(midX, ownY, midZ, map.refGroundY, vp);
-			if (vp.contains(midS[0], midS[1])) {
-				gfx.centeredText(this.font, "КАБИНА", (int) Math.round(midS[0]), (int) Math.round(midS[1]) - 4, cabEdge);
-			}
-		}
-	}
-
-	/**
-	 * Renders allied units, actively spotted enemy tracks ({@code remaining_s > 0}), and allied laser designator
-	 * spots EXCLUSIVELY from {@link TacticalMapSnapshot} ({@code 0x12}). Never reads {@code worldState.vehicles()}.
-	 */
-	private void renderTacticalSnapshotBlips(
-		GuiGraphicsExtractor gfx,
-		MapViewport vp,
-		VehicleClientEntity ownVeh,
-		Theme theme
-	) {
-		TacticalMapSnapshot snap = map.worldState.latestTacticalMapSnapshot().orElse(null);
-		if (snap == null) {
+		ArtilleryStrategicCamera cam = map.strategicCamera;
+		if (!cam.hasValidMatrices()) {
 			return;
 		}
+		TacticalMapSnapshot snap = map.worldState.latestTacticalMapSnapshot().orElse(null);
 		int myTeam = ownVeh.teamId();
 		int myId = ownVeh.vehicleId();
 
-		for (MapBlip blip : snap.blips()) {
-			if (blip.id() == myId) {
-				continue;
-			}
-			boolean friendly = blip.team() == myTeam;
-			if (!friendly && blip.remainingS() <= 0.0f) {
-				continue;
-			}
-			double bxW = blip.pos()[0];
-			double bzW = blip.pos()[2];
-			double groundY = Double.isFinite(blip.pos()[1])
-				? blip.pos()[1]
-				: map.sampleTerrainY(bxW, bzW, map.refGroundY);
-			double[] footS = worldToScreen3D(bxW, groundY, bzW, map.refGroundY, vp);
-			double[] topS = worldToScreen3D(bxW, groundY + 4.0, bzW, map.refGroundY, vp);
-			int fx = (int) Math.round(footS[0]);
-			int fy = (int) Math.round(footS[1]);
-			int bx = (int) Math.round(topS[0]);
-			int by = Math.round((float) Math.min(topS[1], footS[1] - 4.0));
-			if (!vp.contains(bx, by) && !vp.contains(fx, fy)) {
-				continue;
+		if (snap != null) {
+			for (MapBlip blip : snap.blips()) {
+				if (blip.id() == myId) {
+					continue;
+				}
+				boolean friendly = blip.team() == myTeam;
+				if (!friendly && blip.remainingS() <= 0.0f) {
+					continue;
+				}
+				double wy = Double.isFinite(blip.pos()[1])
+					? blip.pos()[1] + 3.4
+					: map.sampleTerrainY(blip.pos()[0], blip.pos()[2], map.refGroundY) + 3.4;
+				float[] sc = cam.projectWorldToGui(blip.pos()[0], wy, blip.pos()[2]);
+				if (sc == null || sc[0] < 4 || sc[0] > this.width - 4 || sc[1] < 20 || sc[1] > this.height - 46) {
+					continue;
+				}
+				int bx = Math.round(sc[0]);
+				int by = Math.round(sc[1]);
+				String tag = friendly
+					? unitKindLabel(blip.unitKind())
+					: String.format(Locale.ROOT, "%s %.1fс", unitKindLabel(blip.unitKind()), blip.remainingS());
+				int col = friendly ? theme.allyBlip() : theme.danger();
+				gfx.fill(bx - 3, by - 3, bx + 4, by + 4, withAlpha(col, 0.35f));
+				gfx.outline(bx - 3, by - 3, 7, 7, col);
+				gfx.text(this.font, tag, bx + 6, by - 4, col, true);
 			}
 
-			String kindTag = unitKindLabel(blip.unitKind());
-			gfx.fill(fx - 4, fy - 1, fx + 5, fy + 2, 0x70000000);
-			if (friendly) {
-				gfx.verticalLine(fx, by + 3, fy, withAlpha(theme.allyBlip(), 0.55f));
-				gfx.fill(bx - 3, by - 3, bx + 4, by + 4, withAlpha(theme.allyBlip(), 0.30f));
-				gfx.outline(bx - 3, by - 3, 7, 7, theme.allyBlip());
-				drawTiltedHeadingTick(gfx, bx, by, blip.yawRad(), 9.0, theme.allyBlip());
-				gfx.text(this.font, kindTag, bx + 5, by - 4, withAlpha(theme.allyBlip(), 0.90f), false);
-			} else {
-				int enemyCol = theme.danger();
-				gfx.verticalLine(fx, by + 4, fy, withAlpha(enemyCol, 0.65f));
-				drawDiamond(gfx, bx, by, 4, withAlpha(enemyCol, 0.38f), enemyCol);
-				drawTiltedHeadingTick(gfx, bx, by, blip.yawRad(), 10.0, enemyCol);
-				float ratio = Math.clamp(blip.remainingS() / SPOT_DURATION_S, 0.0f, 1.0f);
-				drawCountdownArc(gfx, bx, by, 8.0, ratio, enemyCol);
-				gfx.text(this.font, String.format(Locale.ROOT, "%s %.1fс", kindTag, blip.remainingS()), bx + 9, by - 4, enemyCol, true);
+			for (LaserSpotBlip laser : snap.laserSpots()) {
+				if (laser.remainingS() <= 0.0f) {
+					continue;
+				}
+				float[] sc = cam.projectWorldToGui(laser.pos()[0], laser.pos()[1] + 2.5, laser.pos()[2]);
+				if (sc == null || sc[0] < 4 || sc[0] > this.width - 4 || sc[1] < 20 || sc[1] > this.height - 46) {
+					continue;
+				}
+				int lx = Math.round(sc[0]);
+				int ly = Math.round(sc[1]);
+				gfx.text(
+					this.font,
+					String.format(Locale.ROOT, "ЛАЗЕР %.0fс", laser.remainingS()),
+					lx + 6, ly - 4, theme.laserColor(), true
+				);
 			}
 		}
 
-		for (LaserSpotBlip laser : snap.laserSpots()) {
-			if (laser.remainingS() <= 0.0f) {
-				continue;
-			}
-			double lxW = laser.pos()[0];
-			double lzW = laser.pos()[2];
-			double lyW = Double.isFinite(laser.pos()[1])
-				? laser.pos()[1]
-				: map.sampleTerrainY(lxW, lzW, map.refGroundY);
-			double[] footS = worldToScreen3D(lxW, lyW, lzW, map.refGroundY, vp);
-			int lx = (int) Math.round(footS[0]);
-			int ly = (int) Math.round(footS[1]);
-			if (!vp.contains(lx, ly)) {
-				continue;
-			}
-			int col = theme.laserColor();
-			gfx.fill(lx - 3, ly - 1, lx + 4, ly + 2, 0x60000000);
-			gfx.horizontalLine(lx - 6, lx - 2, ly, col);
-			gfx.horizontalLine(lx + 2, lx + 6, ly, col);
-			gfx.verticalLine(lx, ly - 6, ly - 2, col);
-			gfx.verticalLine(lx, ly + 2, ly + 6, col);
-			gfx.fill(lx, ly, lx + 1, ly + 1, col);
-			gfx.text(this.font, String.format(Locale.ROOT, "ЛАЗЕР %.0fс", laser.remainingS()), lx + 7, ly - 4, col, true);
-		}
-	}
-
-	private void renderOwnVehicleMarker(
-		GuiGraphicsExtractor gfx,
-		MapViewport vp,
-		VehicleClientEntity ownVeh,
-		Theme theme
-	) {
-		VehicleState st = ownVeh.currState();
-		double wx = st.pos()[0];
-		double wz = st.pos()[2];
-		double gy = map.sampleTerrainY(wx, wz, st.pos()[1]);
-		double[] footS = worldToScreen3D(wx, gy, wz, map.refGroundY, vp);
-		double[] topS = worldToScreen3D(wx, gy + 4.5, wz, map.refGroundY, vp);
-		int fx = (int) Math.round(footS[0]);
-		int fy = (int) Math.round(footS[1]);
-		int ox = (int) Math.round(topS[0]);
-		int oy = Math.round((float) Math.min(topS[1], footS[1] - 5.0));
-		if (!vp.contains(ox, oy) && !vp.contains(fx, fy)) {
-			return;
-		}
-
-		gfx.fill(fx - 5, fy - 2, fx + 6, fy + 2, 0x7A000000);
-		gfx.verticalLine(fx, oy + 4, fy, withAlpha(theme.accent(), 0.70f));
-		drawTiltedHeadingTick(gfx, ox, oy, st.yawRad(), 12.0, theme.textBright());
-		gfx.fill(ox - 4, oy - 4, ox + 5, oy + 5, withAlpha(theme.accent(), 0.40f));
-		gfx.outline(ox - 4, oy - 4, 9, 9, theme.accent());
-		drawTiltedHeadingTick(gfx, ox, oy, st.yawRad() + st.turretYawRad(), 26.0, theme.ready());
-	}
-
-	private void renderTargetsAndTrajectories3D(
-		GuiGraphicsExtractor gfx,
-		MapViewport vp,
-		VehicleClientEntity ownVeh,
-		VehicleSpec spec,
-		IndirectSolution sol,
-		Theme theme
-	) {
-		if (map.targetA == null) {
-			return;
-		}
-		VehicleState st = ownVeh.currState();
-		double[] origin = new double[] {
-			st.pos()[0],
-			map.sampleTerrainY(st.pos()[0], st.pos()[2], st.pos()[1]) + 2.2,
-			st.pos()[2]
-		};
-		ShellDef shell = activePrimaryShell(spec, st);
-
-		boolean blocked = sol != null && sol.obstacleHit().isPresent();
-		boolean undeployed = sol != null && !sol.feasible() && sol.rejectReason() == REJECT_NOT_DEPLOYED;
-		boolean feasible = sol != null && sol.feasible();
-		int primaryColor;
-		if (blocked || (sol != null && !sol.feasible() && !undeployed)) {
-			primaryColor = theme.danger();
-		} else if (feasible && isBarrelReady(st, sol)) {
-			primaryColor = theme.ready();
-		} else if (feasible) {
-			primaryColor = theme.accent();
-		} else {
-			primaryColor = theme.warn();
-		}
-
+		// Target pin labels (HIMARS [1..6], Grad A/B)
 		if (map.fireMode == MODE_MLRS_MULTI_TARGET) {
 			List<double[]> all = map.collectAllTargets();
 			for (int i = 0; i < all.size(); i++) {
 				double[] pt = all.get(i);
-				BallisticArc3D arc3d = (i == 0)
-					? map.resolvePrimaryArc3D(origin, pt, spec, shell, sol)
-					: map.resolveSecondaryArc3D(origin, pt, spec, shell);
-				int col = i == 0 ? primaryColor : (arc3d.solved() ? withAlpha(theme.accent(), 0.85f) : theme.danger());
-				double[] obsHit = (i == 0 && blocked) ? sol.obstacleHit().orElse(null) : null;
-				drawBallisticArc3D(gfx, vp, arc3d, origin, col, obsHit, i == 0, theme);
-				drawTiltedDashedCircle(gfx, pt[0], pt[1], pt[2], 12.0, vp, withAlpha(col, 0.72f));
-				draw3DTargetPin(gfx, pt, "[" + (i + 1) + "]", col, vp);
+				float[] sc = cam.projectWorldToGui(pt[0], pt[1] + 9.5, pt[2]);
+				if (sc != null) {
+					int col = (i == 0) ? theme.ready() : theme.accent();
+					gfx.centeredText(this.font, "[" + (i + 1) + "]", Math.round(sc[0]), Math.round(sc[1]) - 5, col);
+				}
 			}
-			return;
-		}
-
-		BallisticArc3D primaryArc = map.resolvePrimaryArc3D(origin, map.targetA, spec, shell, sol);
-		double[] obsHit = blocked ? sol.obstacleHit().orElse(null) : null;
-		drawBallisticArc3D(gfx, vp, primaryArc, origin, primaryColor, obsHit, true, theme);
-
-		if (map.fireMode == MODE_MLRS_AREA) {
-			drawTiltedDashedCircle(gfx, map.targetA[0], map.targetA[1], map.targetA[2], map.zoneRadiusM, vp, withAlpha(theme.accent(), 0.90f));
-			int dots = Math.min(map.salvoCount, 40);
-			double goldenAngle = 2.399963229728653;
-			for (int i = 0; i < dots; i++) {
-				double rNorm = Math.sqrt((i + 0.5) / Math.max(1, dots));
-				double ang = i * goldenAngle;
-				double wx = map.targetA[0] + Math.cos(ang) * map.zoneRadiusM * rNorm;
-				double wz = map.targetA[2] + Math.sin(ang) * map.zoneRadiusM * rNorm;
-				double wy = map.sampleTerrainY(wx, wz, map.targetA[1]);
-				double[] ps = worldToScreen3D(wx, wy, wz, map.refGroundY, vp);
-				int dx = (int) Math.round(ps[0]);
-				int dy = (int) Math.round(ps[1]);
-				gfx.fill(dx, dy, dx + 2, dy + 2, withAlpha(theme.warn(), 0.80f));
-			}
-			draw3DTargetPin(gfx, map.targetA, "ЗОНА " + Math.round(map.zoneRadiusM) + "м", theme.accent(), vp);
 		} else if (map.fireMode == MODE_MLRS_CREEPING_LINE) {
-			draw3DTargetPin(gfx, map.targetA, "А", theme.accent(), vp);
+			if (map.targetA != null) {
+				float[] scA = cam.projectWorldToGui(map.targetA[0], map.targetA[1] + 9.5, map.targetA[2]);
+				if (scA != null) {
+					gfx.centeredText(this.font, "А", Math.round(scA[0]), Math.round(scA[1]) - 5, theme.accent());
+				}
+			}
 			if (map.targetB != null) {
-				BallisticArc3D arcB = map.resolveSecondaryArc3D(origin, map.targetB, spec, shell);
-				drawBallisticArc3D(gfx, vp, arcB, origin, withAlpha(theme.warn(), 0.78f), null, false, theme);
-				double[] aS = worldToScreen3D(map.targetA[0], map.targetA[1], map.targetA[2], map.refGroundY, vp);
-				double[] bS = worldToScreen3D(map.targetB[0], map.targetB[1], map.targetB[2], map.refGroundY, vp);
-				drawLine(gfx, (float) aS[0], (float) aS[1], (float) bS[0], (float) bS[1], 2.0f, theme.warn());
-				int ticks = Math.min(map.salvoCount, 20);
-				for (int i = 1; i < ticks; i++) {
-					double t = (double) i / ticks;
-					double wx = map.targetA[0] + (map.targetB[0] - map.targetA[0]) * t;
-					double wz = map.targetA[2] + (map.targetB[2] - map.targetA[2]) * t;
-					double wy = map.sampleTerrainY(wx, wz, map.targetA[1] + (map.targetB[1] - map.targetA[1]) * t);
-					double[] ts = worldToScreen3D(wx, wy, wz, map.refGroundY, vp);
-					int tx = (int) Math.round(ts[0]);
-					int ty = (int) Math.round(ts[1]);
-					gfx.fill(tx - 1, ty - 1, tx + 2, ty + 2, theme.accent());
+				float[] scB = cam.projectWorldToGui(map.targetB[0], map.targetB[1] + 9.5, map.targetB[2]);
+				if (scB != null) {
+					gfx.centeredText(this.font, "Б", Math.round(scB[0]), Math.round(scB[1]) - 5, theme.warn());
 				}
-				draw3DTargetPin(gfx, map.targetB, "Б", theme.warn(), vp);
 			}
-		} else {
-			if (sol != null && (sol.dispLongM() > 0.1f || sol.dispLatM() > 0.1f)) {
-				double azRad = Math.atan2(map.targetA[2] - origin[2], map.targetA[0] - origin[0]);
-				drawTiltedDispersionEllipse(
-					gfx, map.targetA[0], map.targetA[1], map.targetA[2],
-					Math.max(4.0, sol.dispLongM()), Math.max(4.0, sol.dispLatM()),
-					azRad, vp, primaryColor
-				);
-			} else {
-				drawTiltedDashedCircle(gfx, map.targetA[0], map.targetA[1], map.targetA[2], 14.0, vp, withAlpha(primaryColor, 0.70f));
+		}
+
+		// Obstacle blocked 3D tag directly at obstacleHit
+		if (sol != null && sol.obstacleHit().isPresent()) {
+			double[] hit = sol.obstacleHit().get();
+			float[] sc = cam.projectWorldToGui(hit[0], hit[1] + 2.0, hit[2]);
+			if (sc != null && sc[0] >= 8 && sc[0] <= this.width - 60 && sc[1] >= 22 && sc[1] <= this.height - 48) {
+				int hx = Math.round(sc[0]);
+				int hy = Math.round(sc[1]);
+				String label = "\u2715 ПЕРЕКРЫТО";
+				int lw = this.font.width(label) + 8;
+				gfx.fill(hx + 6, hy - 6, hx + 6 + lw, hy + 6, 0xD84A0C0C);
+				gfx.outline(hx + 6, hy - 6, lw, 12, theme.danger());
+				gfx.text(this.font, label, hx + 10, hy - 4, 0xFFFFC0C0, false);
 			}
-			String pinLabel = map.fireMode == MODE_SPG_MRSI ? "А [×" + map.mrsiRounds + "]" : "А";
-			draw3DTargetPin(gfx, map.targetA, pinLabel, primaryColor, vp);
 		}
 	}
 
-	private void drawBallisticArc3D(
+	private void renderTopTelemetryStrip(
 		GuiGraphicsExtractor gfx,
-		MapViewport vp,
-		BallisticArc3D arc3d,
-		double[] origin,
-		int arcColor,
-		double[] obstacleHit,
-		boolean showApexBadge,
-		Theme theme
-	) {
-		List<double[]> pts = arc3d.points();
-		if (pts.size() < 2) {
-			return;
-		}
-
-		// 1. Soft dashed ground shadow along terrain top_y directly beneath the 3D flight path.
-		int shadowCol = 0x7A000000;
-		double[] prevGround = null;
-		for (int i = 0; i < pts.size(); i++) {
-			double[] p = pts.get(i);
-			double gy = map.sampleTerrainY(p[0], p[2], map.refGroundY);
-			double[] gs = worldToScreen3D(p[0], gy, p[2], map.refGroundY, vp);
-			if (prevGround != null && (i & 1) == 1) {
-				drawLine(gfx, (float) prevGround[0], (float) prevGround[1], (float) gs[0], (float) gs[1], 1.4f, shadowCol);
-			}
-			prevGround = gs;
-		}
-
-		// 2. Vertical dashed drop-stem at apex for clear 3D altitude perception.
-		double apexGroundY = map.sampleTerrainY(arc3d.apexX(), arc3d.apexZ(), map.refGroundY);
-		double[] apexGroundS = worldToScreen3D(arc3d.apexX(), apexGroundY, arc3d.apexZ(), map.refGroundY, vp);
-		double[] apexTopS = worldToScreen3D(arc3d.apexX(), arc3d.apexY(), arc3d.apexZ(), map.refGroundY, vp);
-		if (apexGroundS[1] - apexTopS[1] >= 6.0) {
-			drawDashedLine(gfx, apexTopS[0], apexTopS[1], apexGroundS[0], apexGroundS[1], withAlpha(arcColor, 0.42f));
-			gfx.fill(
-				(int) Math.round(apexGroundS[0]) - 1, (int) Math.round(apexGroundS[1]) - 1,
-				(int) Math.round(apexGroundS[0]) + 2, (int) Math.round(apexGroundS[1]) + 2,
-				withAlpha(arcColor, 0.55f)
-			);
-		}
-
-		// 3. Glowing 3D ballistic arc rising into 3D space (splits to red dashed after obstacle hit).
-		double obsDistSq = Double.POSITIVE_INFINITY;
-		if (obstacleHit != null) {
-			double odx = obstacleHit[0] - origin[0];
-			double odz = obstacleHit[2] - origin[2];
-			obsDistSq = odx * odx + odz * odz;
-		}
-
-		int glowCol = withAlpha(arcColor, 0.24f);
-		double[] prevS = worldToScreen3D(pts.get(0)[0], pts.get(0)[1], pts.get(0)[2], map.refGroundY, vp);
-		for (int i = 1; i < pts.size(); i++) {
-			double[] p = pts.get(i);
-			double[] curS = worldToScreen3D(p[0], p[1], p[2], map.refGroundY, vp);
-			double pdx = p[0] - origin[0];
-			double pdz = p[2] - origin[2];
-			boolean afterObs = obstacleHit != null && (pdx * pdx + pdz * pdz) > obsDistSq;
-			if (afterObs) {
-				if ((i & 1) == 0) {
-					drawLine(gfx, (float) prevS[0], (float) prevS[1], (float) curS[0], (float) curS[1], 1.5f, theme.danger());
-				}
-			} else if (!arc3d.solved()) {
-				if ((i & 1) == 1) {
-					drawLine(gfx, (float) prevS[0], (float) prevS[1], (float) curS[0], (float) curS[1], 1.5f, arcColor);
-				}
-			} else {
-				drawLine(gfx, (float) prevS[0], (float) prevS[1], (float) curS[0], (float) curS[1], 3.2f, glowCol);
-				drawLine(gfx, (float) prevS[0], (float) prevS[1], (float) curS[0], (float) curS[1], 1.6f, arcColor);
-			}
-			prevS = curS;
-		}
-
-		// 4. Red 3D obstacle impact X marker right where the trajectory clips terrain/building.
-		if (obstacleHit != null) {
-			double[] obsS = worldToScreen3D(obstacleHit[0], obstacleHit[1], obstacleHit[2], map.refGroundY, vp);
-			double obsGy = map.sampleTerrainY(obstacleHit[0], obstacleHit[2], map.refGroundY);
-			double[] obsFoot = worldToScreen3D(obstacleHit[0], obsGy, obstacleHit[2], map.refGroundY, vp);
-			int ox = (int) Math.round(obsS[0]);
-			int oy = (int) Math.round(obsS[1]);
-			gfx.verticalLine(ox, oy + 4, (int) Math.round(obsFoot[1]), withAlpha(theme.danger(), 0.72f));
-			drawBlockedMarker(gfx, ox, oy, theme.danger());
-		}
-
-		// 5. Compact apex height & time-of-flight pill near arc crest ("14.2 с · ↑248 м").
-		if (showApexBadge && arc3d.flightTimeS() > 0.1) {
-			long apexRelM = Math.max(0L, Math.round(arc3d.apexY() - origin[1]));
-			String badge = String.format(Locale.ROOT, "%.1f с · \u2191%d м", arc3d.flightTimeS(), apexRelM);
-			int bw = this.font.width(badge) + 8;
-			int bx = Math.clamp((int) Math.round(apexTopS[0]) - bw / 2, vp.x() + 4, vp.x() + vp.width() - bw - 4);
-			int by = Math.clamp((int) Math.round(apexTopS[1]) - 15, vp.y() + 4, vp.y() + vp.height() - 15);
-			gfx.fill(bx, by, bx + bw, by + 11, withAlpha(theme.panelBg(), 0.90f));
-			gfx.outline(bx, by, bw, 11, withAlpha(arcColor, 0.85f));
-			gfx.text(this.font, badge, bx + 4, by + 2, theme.textBright(), false);
-		}
-	}
-
-	private void renderOwnProjectiles3D(GuiGraphicsExtractor gfx, MapViewport vp, int ownVehicleId, Theme theme) {
-		for (ActiveProjectile proj : map.worldState.projectiles()) {
-			if (proj.ownerVehicleId() != ownVehicleId) {
-				continue;
-			}
-			double[] sc = worldToScreen3D(proj.x(), proj.y(), proj.z(), map.refGroundY, vp);
-			int px = (int) Math.round(sc[0]);
-			int py = (int) Math.round(sc[1]);
-			if (!vp.contains(px, py)) {
-				continue;
-			}
-			double gy = map.sampleTerrainY(proj.x(), proj.z(), map.refGroundY);
-			double[] gs = worldToScreen3D(proj.x(), gy, proj.z(), map.refGroundY, vp);
-			int gx = (int) Math.round(gs[0]);
-			int gyPx = (int) Math.round(gs[1]);
-			if (vp.contains(gx, gyPx)) {
-				gfx.fill(gx - 2, gyPx - 1, gx + 3, gyPx + 1, 0x64000000);
-			}
-			gfx.fill(px - 2, py - 2, px + 3, py + 3, theme.warn());
-			gfx.fill(px - 1, py - 1, px + 2, py + 2, 0xFFFFFFFF);
-		}
-	}
-
-	private void renderCompassAndScaleBar(GuiGraphicsExtractor gfx, MapViewport vp, Theme theme) {
-		int nx = vp.x() + vp.width() - 16;
-		int ny = vp.y() + 16;
-		gfx.fill(nx - 9, ny - 11, nx + 10, ny + 11, withAlpha(theme.panelBg(), 0.82f));
-		gfx.outline(nx - 9, ny - 11, 19, 22, theme.border());
-		gfx.centeredText(this.font, "С", nx, ny - 9, theme.accent());
-		gfx.verticalLine(nx, ny, ny + 7, theme.accent());
-		gfx.fill(nx - 1, ny + 1, nx + 2, ny + 3, theme.accent());
-
-		int barMeters = map.zoom < 0.75 ? 200 : (map.zoom > 2.0 ? 50 : 100);
-		int barPx = Math.max(24, (int) Math.round(barMeters * vp.pixelsPerMeter()));
-		int bx1 = vp.x() + vp.width() - 10;
-		int bx0 = bx1 - barPx;
-		int by = vp.y() + vp.height() - 12;
-		gfx.fill(bx0 - 4, by - 11, bx1 + 4, by + 5, withAlpha(theme.panelBg(), 0.80f));
-		gfx.horizontalLine(bx0, bx1, by, theme.accent());
-		gfx.verticalLine(bx0, by - 3, by + 1, theme.accent());
-		gfx.verticalLine(bx1, by - 3, by + 1, theme.accent());
-		gfx.centeredText(this.font, barMeters + "м", (bx0 + bx1) / 2, by - 10, theme.textBright());
-	}
-
-	private void renderNoTargetHint(GuiGraphicsExtractor gfx, MapViewport vp, Theme theme) {
-		int hw = this.font.width(MAP_NO_TARGET_HINT) + 12;
-		int hx = vp.x() + 8;
-		int hy = vp.y() + vp.height() - 18;
-		if (hx + hw < vp.x() + vp.width() - 60) {
-			gfx.fill(hx, hy, hx + hw, hy + 13, withAlpha(theme.panelBg(), 0.86f));
-			gfx.outline(hx, hy, hw, 13, withAlpha(theme.border(), 0.85f));
-			gfx.text(this.font, MAP_NO_TARGET_HINT, hx + 6, hy + 3, theme.textBright(), false);
-		}
-	}
-
-	private void renderCursorBadge(
-		GuiGraphicsExtractor gfx,
-		MapViewport vp,
 		VehicleClientEntity ownVeh,
 		VehicleSpec spec,
 		IndirectSolution sol,
 		Theme theme
 	) {
-		int mx = gfx.mouseX();
-		int my = gfx.mouseY();
-		if (!vp.contains(mx, my)) {
-			return;
+		VehicleState st = ownVeh.currState();
+		int ext = st.extFlags();
+		boolean fccDisabled = (ext & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0;
+		String viewTag = map.strategicCamera.viewMode() == ViewMode.TRAJECTORY ? "ТРАЕКТОРИЯ" : "СТРАТЕГ.";
+		String topText = spec.displayName().toUpperCase(Locale.ROOT)
+			+ " · " + formatAmmoSummary(spec, st)
+			+ " · [G] " + viewTag
+			+ String.format(Locale.ROOT, " · H %.0fм", map.strategicCamera.altitudeM());
+		if (sol != null && (sol.feasible() || sol.obstacleHit().isPresent())) {
+			topText += String.format(
+				Locale.ROOT, " · АЗ %03.0f\u00B0 · УГ %+.0f\u00B0",
+				yawToCompassDegrees(sol.targetYawRad()), Math.toDegrees(sol.targetPitchRad())
+			);
 		}
-		double[] worldPt = screenToWorld3D(mx, my, map.refGroundY, vp);
-		double[] ownPos = ownVeh.currState().pos();
-		double dist = Math.hypot(worldPt[0] - ownPos[0], worldPt[2] - ownPos[2]);
-		String badge = String.format(Locale.ROOT, "%.0f м", dist);
-		if (sol != null && sol.feasible() && sol.flightTimeS() > 0.0f) {
-			badge += String.format(Locale.ROOT, " · %.1fс", sol.flightTimeS());
-			if (shouldShowChargeControl(spec, activePrimaryShell(spec, ownVeh.currState()))) {
-				badge += " · З" + (sol.resolvedCharge() + 1);
-			}
+		int tw = Math.min(this.width - 16, this.font.width(topText) + 14);
+		int tx = (this.width - tw) / 2;
+		int ty = 6;
+		gfx.fill(tx, ty, tx + tw, ty + 14, theme.barBg());
+		gfx.outline(tx, ty, tw, 14, theme.border());
+		gfx.centeredText(this.font, trimToWidth(topText, tw - 8), this.width / 2, ty + 3, theme.textBright());
+
+		// Compact red rejection warning strip ONLY when hard-rejected (zero clutter when clear!)
+		boolean hardRejected = fccDisabled || (sol != null && !sol.feasible() && sol.rejectReason() != REJECT_NOT_DEPLOYED);
+		if (hardRejected) {
+			int code = fccDisabled ? REJECT_FCC_DISABLED : sol.rejectReason();
+			String hint = formatRejectHint(code);
+			String warn = formatRejectReason(code) + (hint.isEmpty() ? "" : " — " + hint);
+			int ww = Math.min(this.width - 16, this.font.width(warn) + 14);
+			int wx = (this.width - ww) / 2;
+			int wy = ty + 17;
+			gfx.fill(wx, wy, wx + ww, wy + 13, 0xDF4A0C0C);
+			gfx.outline(wx, wy, ww, 13, theme.danger());
+			gfx.centeredText(this.font, trimToWidth(warn, ww - 8), this.width / 2, wy + 3, 0xFFFFB8B8);
 		}
-		int bw = this.font.width(badge) + 8;
-		int bx = Math.min(mx + 10, vp.x() + vp.width() - bw - 4);
-		int by = Math.max(vp.y() + 4, my - 14);
-		gfx.fill(bx, by, bx + bw, by + 11, withAlpha(theme.panelBg(), 0.88f));
-		gfx.outline(bx, by, bw, 11, theme.border());
-		gfx.text(this.font, badge, bx + 4, by + 2, theme.textBright(), false);
 	}
 
-	// ---- Rendering: Compact Russian Right Fire Control Panel ----
-
-	private void renderControlPanel(
+	private void renderBottomTacticalBar(
 		GuiGraphicsExtractor gfx,
-		LayoutRects layout,
 		VehicleClientEntity ownVeh,
 		VehicleSpec spec,
 		IndirectSolution sol,
 		Theme theme
 	) {
 		panelButtons.clear();
-
-		int px = layout.panelX();
-		int py = layout.panelY();
-		int pw = layout.panelW();
-		int ph = layout.panelH();
-		int innerX = px + 6;
-		int innerW = pw - 12;
-
-		gfx.fill(px, py, px + pw, py + ph, theme.panelBg());
-		gfx.outline(px, py, pw, ph, theme.border());
-		drawCornerTicks(gfx, px, py, pw, ph, 6, theme.accent());
-
 		VehicleState st = ownVeh.currState();
 		IndirectFireSpec indirect = spec.indirectFire();
 		ShellDef shell = activePrimaryShell(spec, st);
@@ -2263,254 +1971,200 @@ public final class ArtilleryMapScreen extends Screen {
 			&& !spec.deploy().canFireUndeployed()
 			&& (ext & Sector0Flags.EXT_FLAG_DEPLOYED) == 0;
 
-		// 1. Sleek header bar.
-		int y = py + 1;
-		gfx.fill(px + 1, y, px + pw - 1, y + 22, theme.headerBg());
-		gfx.horizontalLine(px + 1, px + pw - 2, y + 22, theme.border());
-		int tagW = this.font.width(theme.systemTag());
-		gfx.text(
-			this.font,
-			trimToWidth(spec.displayName().toUpperCase(Locale.ROOT), innerW - tagW - 6),
-			innerX, y + 3, theme.textBright(), true
-		);
-		gfx.text(this.font, theme.systemTag(), px + pw - tagW - 6, y + 3, theme.accent(), false);
-		gfx.text(this.font, trimToWidth(formatAmmoSummary(spec, st), innerW), innerX, y + 13, theme.textMuted(), false);
-		y += 25;
-
-		// 2. Deploy status strip (hidden completely for vehicles without spades/outriggers, e.g. PzH 2000).
-		if (hasDeploy) {
-			String deployText = formatDeployStatus(spec, st);
-			int deployColor = (ext & Sector0Flags.EXT_FLAG_JACK_DISABLED) != 0
-				? theme.danger()
-				: ((ext & Sector0Flags.EXT_FLAG_DEPLOYED) != 0
-					? theme.ready()
-					: ((ext & (Sector0Flags.EXT_FLAG_DEPLOYING | Sector0Flags.EXT_FLAG_UNDEPLOYING)) != 0
-						? theme.warn() : theme.textMuted()));
-			gfx.fill(innerX, y, innerX + innerW, y + 12, withAlpha(theme.headerBg(), 0.78f));
-			gfx.outline(innerX, y, innerW, 12, withAlpha(deployColor, 0.70f));
-			gfx.centeredText(this.font, trimToWidth(deployText, innerW - 4), innerX + innerW / 2, y + 2, deployColor);
-			y += 15;
+		record BtnSpec(String id, String label, boolean active, boolean enabled, int accentOverride, Runnable onClick) {
 		}
+		List<BtnSpec> specs = new ArrayList<>(8);
 
-		// 3. Status pill.
-		String statusLabel = formatStatusLabel(fccDisabled, activeSalvo, map.targetA != null, needsDeploy, st, sol);
-		int statusColor = resolveStatusColor(fccDisabled, activeSalvo, map.targetA != null, st, sol, theme);
-		gfx.fill(innerX, y, innerX + innerW, y + 14, withAlpha(statusColor, 0.18f));
-		gfx.outline(innerX, y, innerW, 14, statusColor);
-		gfx.centeredText(this.font, trimToWidth(statusLabel, innerW - 4), innerX + innerW / 2, y + 3, statusColor);
-		y += 17;
-
-		// 4. High-contrast red rejection reason banner (NEVER silently fail!).
-		boolean hardRejected = fccDisabled || (sol != null && !sol.feasible() && sol.rejectReason() != REJECT_NOT_DEPLOYED);
-		if (hardRejected) {
-			int code = fccDisabled ? REJECT_FCC_DISABLED : sol.rejectReason();
-			String hint = formatRejectHint(code);
-			gfx.fill(innerX, y, innerX + innerW, y + 14, 0xE64A0C0C);
-			gfx.outline(innerX, y, innerW, 14, theme.danger());
-			gfx.centeredText(
-				this.font,
-				trimToWidth(hint.isEmpty() ? formatRejectReason(code) : hint, innerW - 4),
-				innerX + innerW / 2, y + 3, 0xFFFFB4B4
-			);
-			y += 17;
-		}
-
-		// 5. Compact 1-line ballistic telemetry ("АЗ 045° · УГ +28° · 12.4с").
-		int bottomActionReserve = 42;
-		int maxContentY = py + ph - bottomActionReserve;
-
-		if (map.targetA != null && y + 12 <= maxContentY) {
-			double[] origin = st.pos();
-			double azDeg;
-			double elDeg;
-			double tofS;
-			double apexRelM;
-			if (sol != null && (sol.feasible() || sol.obstacleHit().isPresent())) {
-				azDeg = yawToCompassDegrees(sol.targetYawRad());
-				elDeg = Math.toDegrees(sol.targetPitchRad());
-				tofS = sol.flightTimeS();
-				apexRelM = Math.max(0.0, sol.apexY() - origin[1]);
-			} else {
-				BallisticArc3D preview = map.resolvePrimaryArc3D(
-					new double[] {origin[0], map.sampleTerrainY(origin[0], origin[2], origin[1]) + 2.2, origin[2]},
-					map.targetA, spec, shell, sol
-				);
-				float previewYaw = (float) Math.atan2(-(map.targetA[0] - origin[0]), -(map.targetA[2] - origin[2]));
-				azDeg = yawToCompassDegrees(previewYaw);
-				elDeg = Math.toDegrees(preview.solvedPitchRad());
-				tofS = preview.flightTimeS();
-				apexRelM = Math.max(0.0, preview.apexY() - origin[1]);
+		// 1. [G] Camera view mode toggle (STRATEGIC 58 deg <-> TRAJECTORY 34 deg)
+		boolean traj = map.strategicCamera.viewMode() == ViewMode.TRAJECTORY;
+		specs.add(new BtnSpec(
+			"view",
+			traj ? "[G] ТРАЕКТ." : "[G] ВИД 58\u00B0",
+			traj, true, 0,
+			() -> {
+				double[] pos = ownVeh.currState().pos();
+				map.strategicCamera.toggleViewMode(pos[0], pos[2]);
 			}
-			String tele1 = String.format(Locale.ROOT, "АЗ %03.0f\u00B0 · УГ %+.0f\u00B0 · %.1fс", azDeg, elDeg, tofS);
-			gfx.centeredText(this.font, trimToWidth(tele1, innerW), innerX + innerW / 2, y, theme.textBright());
-			y += 11;
+		));
 
-			if (sol != null && (sol.feasible() || sol.obstacleHit().isPresent()) && y + 10 <= maxContentY) {
-				String tele2 = String.format(Locale.ROOT, "\u2191%.0fм · \u00B1%.0f\u00D7%.0fм",
-					apexRelM, sol.dispLongM(), sol.dispLatM());
-				if (shouldShowChargeControl(spec, shell)) {
-					tele2 += " · З" + (sol.resolvedCharge() + 1);
-				}
-				gfx.centeredText(this.font, trimToWidth(tele2, innerW), innerX + innerW / 2, y, theme.textMuted());
-				y += 11;
-			}
-		}
-
-		gfx.horizontalLine(innerX, innerX + innerW - 1, y, withAlpha(theme.border(), 0.55f));
-		y += 5;
-
-		// 6. Vehicle-specific controls — ONLY buttons actually supported by this vehicle!
+		// 2. MRSI toggle (PzH 2000 ONLY — hidden on Msta-S / Grad / HIMARS!)
 		if (shouldShowMrsiControl(spec)) {
-			int halfW = (innerW - 4) / 2;
-			addButton(innerX, y, halfW, 14, "1 ВЫСТР", map.fireMode == MODE_SPG_POINT, true, 0, () -> {
-				map.fireMode = MODE_SPG_POINT;
-				map.sendCurrentAimRequest();
-			});
-			String mrsiLabel = "MRSI \u00D7" + Math.min(map.mrsiRounds, indirect.mrsiMaxRounds());
-			addButton(innerX + halfW + 4, y, innerW - halfW - 4, 14, mrsiLabel, map.fireMode == MODE_SPG_MRSI, !fccDisabled, 0, () -> {
-				if (map.fireMode != MODE_SPG_MRSI) {
-					map.fireMode = MODE_SPG_MRSI;
-					map.mrsiRounds = Math.min(3, indirect.mrsiMaxRounds());
-				} else {
-					map.mrsiRounds = map.mrsiRounds >= indirect.mrsiMaxRounds() ? 2 : map.mrsiRounds + 1;
+			String mrsiLabel = map.fireMode == MODE_SPG_MRSI
+				? ("MRSI \u00D7" + Math.min(map.mrsiRounds, indirect.mrsiMaxRounds()))
+				: "MRSI ВЫКЛ";
+			specs.add(new BtnSpec(
+				"mrsi", mrsiLabel, map.fireMode == MODE_SPG_MRSI, !fccDisabled, 0,
+				() -> {
+					if (map.fireMode != MODE_SPG_MRSI) {
+						map.fireMode = MODE_SPG_MRSI;
+						map.mrsiRounds = Math.min(3, indirect.mrsiMaxRounds());
+					} else if (map.mrsiRounds < indirect.mrsiMaxRounds()) {
+						map.mrsiRounds++;
+					} else {
+						map.fireMode = MODE_SPG_POINT;
+					}
+					map.sendCurrentAimRequest();
+					map.syncStrategicOverlay();
 				}
-				map.sendCurrentAimRequest();
-			});
-			y += 17;
+			));
 		}
 
+		// 3. Arc toggle (PzH 2000, Msta-S, HIMARS — hidden on Grad!)
 		if (shouldShowArcControl(spec)) {
-			int halfW = (innerW - 4) / 2;
-			addButton(innerX, y, halfW, 14, "НИЗК", map.arc == ARC_LOW, true, 0, () -> {
-				map.arc = ARC_LOW;
-				map.sendCurrentAimRequest();
-			});
-			addButton(innerX + halfW + 4, y, innerW - halfW - 4, 14, "ВЫС", map.arc == ARC_HIGH, true, 0, () -> {
-				map.arc = ARC_HIGH;
-				map.sendCurrentAimRequest();
-			});
-			y += 17;
-		}
-
-		if (shouldShowChargeControl(spec, shell)) {
-			int chargeCount = activeChargeCount(spec, st);
-			int cols = 1 + chargeCount;
-			int gap = 2;
-			int btnW = (innerW - gap * (cols - 1)) / cols;
-			addButton(innerX, y, btnW, 14, "АВТО", map.chargeIndex == CHARGE_AUTO, true, 0, () -> {
-				map.chargeIndex = CHARGE_AUTO;
-				map.sendCurrentAimRequest();
-			});
-			for (int c = 0; c < chargeCount; c++) {
-				int idx = c;
-				int bx = innerX + (c + 1) * (btnW + gap);
-				int w = (c == chargeCount - 1) ? (innerX + innerW - bx) : btnW;
-				addButton(bx, y, w, 14, "З" + (c + 1), map.chargeIndex == idx, true, 0, () -> {
-					map.chargeIndex = idx;
+			specs.add(new BtnSpec(
+				"arc",
+				map.arc == ARC_HIGH ? "ДУГА ВЫС" : "ДУГА НИЗК",
+				map.arc == ARC_HIGH, true, 0,
+				() -> {
+					map.arc = map.arc == ARC_LOW ? ARC_HIGH : ARC_LOW;
 					map.sendCurrentAimRequest();
-				});
-			}
-			y += 17;
-		}
-
-		if (indirect.mlrsMode() == MlrsFireMode.AREA_CREEPING_SALVO) {
-			int halfW = (innerW - 4) / 2;
-			addButton(innerX, y, halfW, 14, "ЗОНА", map.fireMode == MODE_MLRS_AREA, true, 0, () -> {
-				map.fireMode = MODE_MLRS_AREA;
-				map.targetB = null;
-				map.sendCurrentAimRequest();
-			});
-			addButton(innerX + halfW + 4, y, innerW - halfW - 4, 14, "ЛИНИЯ А\u2192Б", map.fireMode == MODE_MLRS_CREEPING_LINE, true, 0, () -> {
-				map.fireMode = MODE_MLRS_CREEPING_LINE;
-				map.sendCurrentAimRequest();
-			});
-			y += 17;
-
-			if (map.fireMode == MODE_MLRS_AREA) {
-				int stepBtnW = 18;
-				addButton(innerX, y, stepBtnW, 14, "-", false, map.zoneRadiusM > MIN_ZONE_RADIUS_M, 0, () -> {
-					map.zoneRadiusM = Math.max(MIN_ZONE_RADIUS_M, map.zoneRadiusM - 5.0f);
-					map.sendCurrentAimRequest();
-				});
-				gfx.fill(innerX + stepBtnW + 2, y, innerX + innerW - stepBtnW - 2, y + 14, withAlpha(theme.headerBg(), 0.72f));
-				gfx.centeredText(this.font, "R " + Math.round(map.zoneRadiusM) + "м", innerX + innerW / 2, y + 3, theme.textBright());
-				addButton(innerX + innerW - stepBtnW, y, stepBtnW, 14, "+", false, map.zoneRadiusM < MAX_ZONE_RADIUS_M, 0, () -> {
-					map.zoneRadiusM = Math.min(MAX_ZONE_RADIUS_M, map.zoneRadiusM + 5.0f);
-					map.sendCurrentAimRequest();
-				});
-				y += 17;
-			}
-
-			if (shouldShowSalvoControl(spec)) {
-				List<Integer> presets = indirect.salvoPresets();
-				int gap = 2;
-				int btnW = (innerW - gap * (presets.size() - 1)) / presets.size();
-				for (int i = 0; i < presets.size(); i++) {
-					int count = presets.get(i);
-					int bx = innerX + i * (btnW + gap);
-					int w = (i == presets.size() - 1) ? (innerX + innerW - bx) : btnW;
-					addButton(bx, y, w, 14, Integer.toString(count), map.salvoCount == count, true, 0, () -> {
-						map.salvoCount = count;
-						map.sendCurrentAimRequest();
-					});
+					map.syncStrategicOverlay();
 				}
-				y += 17;
+			));
+		}
+
+		// 4. Propellant charge selector (PzH 2000, Msta-S — hidden on Grad & HIMARS!)
+		if (shouldShowChargeControl(spec, shell)) {
+			String chLabel = map.chargeIndex == CHARGE_AUTO
+				? "ЗАРЯД АВТО"
+				: ("ЗАРЯД З" + (map.chargeIndex + 1));
+			specs.add(new BtnSpec(
+				"charge", chLabel, map.chargeIndex != CHARGE_AUTO, true, 0,
+				() -> {
+					map.cycleCharge(spec, ownVeh, 1);
+					map.sendCurrentAimRequest();
+					map.syncStrategicOverlay();
+				}
+			));
+		}
+
+		// 5. Grad Area / Creeping Line + Salvo presets
+		if (indirect.mlrsMode() == MlrsFireMode.AREA_CREEPING_SALVO) {
+			String modeLbl = map.fireMode == MODE_MLRS_CREEPING_LINE
+				? "ЛИНИЯ А\u2192Б"
+				: ("ЗОНА R" + Math.round(map.zoneRadiusM) + "м");
+			specs.add(new BtnSpec(
+				"grad_mode", modeLbl, map.fireMode == MODE_MLRS_CREEPING_LINE, true, 0,
+				() -> {
+					map.fireMode = map.fireMode == MODE_MLRS_AREA ? MODE_MLRS_CREEPING_LINE : MODE_MLRS_AREA;
+					if (map.fireMode == MODE_MLRS_AREA) {
+						map.targetB = null;
+					}
+					map.sendCurrentAimRequest();
+					map.syncStrategicOverlay();
+				}
+			));
+			if (shouldShowSalvoControl(spec)) {
+				specs.add(new BtnSpec(
+					"salvo", "ЗАЛП \u00D7" + map.salvoCount, false, true, 0,
+					() -> {
+						map.cycleSalvoPreset(indirect, 1);
+						map.sendCurrentAimRequest();
+						map.syncStrategicOverlay();
+					}
+				));
 			}
 		} else if (indirect.mlrsMode() == MlrsFireMode.MULTI_TARGET_GMLRS) {
+			int count = map.collectAllTargets().size();
 			int maxT = Math.max(1, indirect.maxTargets());
-			List<double[]> all = map.collectAllTargets();
-			gfx.text(this.font, "ЦЕЛИ " + all.size() + "/" + maxT, innerX, y + 2, theme.accent(), false);
-			int popW = 24;
-			addButton(innerX + innerW - popW, y, popW, 12, "-1", false, !all.isEmpty(), 0, map::popLastTarget);
-			y += 15;
-			double[] ownPos = st.pos();
-			for (int i = 0; i < all.size() && y + 10 <= maxContentY; i++) {
-				double[] pt = all.get(i);
-				double dist = Math.hypot(pt[0] - ownPos[0], pt[2] - ownPos[2]);
-				gfx.text(this.font, trimToWidth(String.format(Locale.ROOT, "[%d] %.0f м", i + 1, dist), innerW),
-					innerX + 2, y, theme.textBright(), false);
-				y += 10;
-			}
+			specs.add(new BtnSpec(
+				"himars_pop", "ЦЕЛИ " + count + "/" + maxT + " [-1]", count > 0, count > 0, 0,
+				map::popLastTarget
+			));
 		}
 
-		if (sol != null && !sol.mrsiSchedule().isEmpty() && y + 12 <= maxContentY) {
-			gfx.text(this.font, "MRSI:", innerX, y, theme.accent(), false);
-			y += 10;
-			for (int i = 0; i < sol.mrsiSchedule().size() && y + 9 <= maxContentY; i++) {
-				MrsiRoundPlan r = sol.mrsiSchedule().get(i);
-				String row = String.format(Locale.ROOT, "#%d З%d %+.0f\u00B0 +%.1fс",
-					i + 1, r.chargeIdx() + 1, Math.toDegrees(r.pitchRad()), r.fireDelayS());
-				gfx.text(this.font, trimToWidth(row, innerW), innerX + 2, y, theme.textBright(), false);
-				y += 9;
-			}
-		} else if (sol != null && sol.salvoLastImpactS() > sol.salvoFirstImpactS() + 0.05f && y + 10 <= maxContentY) {
-			String salvoTxt = String.format(Locale.ROOT, "ЗАЛП %.1f\u2013%.1fс", sol.salvoFirstImpactS(), sol.salvoLastImpactS());
-			gfx.text(this.font, trimToWidth(salvoTxt, innerW), innerX, y, theme.textMuted(), false);
-		}
-
-		// 7. Pinned Bottom Action Buttons: Primary (ОГОНЬ / РАЗВЕРНУТЬ И ОГОНЬ / СТОП) + [ОПОРЫ] & [СБРОС].
-		int actY = py + ph - 38;
-		boolean autoDeploy = needsDeploy || (sol != null && !sol.feasible() && sol.rejectReason() == REJECT_NOT_DEPLOYED);
-		boolean canExecute = canExecuteSolution(fccDisabled, map.targetA != null, sol);
-		String primaryLabel = formatPrimaryActionLabel(activeSalvo, autoDeploy);
-		if (activeSalvo) {
-			addButton(innerX, actY, innerW, 17, primaryLabel, true, true, theme.danger(),
-				() -> map.sendCancelOrder(ownVeh.vehicleId()));
-		} else {
-			int execAccent = autoDeploy ? theme.warn() : theme.ready();
-			addButton(innerX, actY, innerW, 17, primaryLabel, canExecute, canExecute, execAccent,
-				() -> map.sendExecuteOrder(ownVeh.vehicleId()));
-		}
-
-		int row2Y = actY + 20;
+		// 6. Outriggers / Spade deploy toggle (hidden on PzH 2000!)
 		if (hasDeploy) {
-			int halfW = (innerW - 4) / 2;
-			addButton(innerX, row2Y, halfW, 14, "ОПОРЫ", (ext & Sector0Flags.EXT_FLAG_DEPLOYED) != 0, true, 0,
-				() -> map.toggleDeploy(ownVeh, spec));
-			addButton(innerX + halfW + 4, row2Y, innerW - halfW - 4, 14, "СБРОС", false, map.targetA != null, 0,
-				map::clearTargets);
+			boolean deployed = (ext & Sector0Flags.EXT_FLAG_DEPLOYED) != 0;
+			boolean deploying = (ext & Sector0Flags.EXT_FLAG_DEPLOYING) != 0;
+			String depLbl = deployed ? "[N] ОПОРЫ ОК"
+				: (deploying ? ("ОПОРЫ " + Math.round(st.deployProgress() * 100.0f) + "%") : "[N] ОПОРЫ");
+			int depAccent = deployed ? theme.ready() : (deploying ? theme.warn() : 0);
+			specs.add(new BtnSpec(
+				"deploy", depLbl, deployed || deploying, true, depAccent,
+				() -> map.toggleDeploy(ownVeh, spec)
+			));
+		}
+
+		// 7. Primary FIRE / STOP action
+		boolean autoDeploy = needsDeploy || (sol != null && !sol.feasible() && sol.rejectReason() == REJECT_NOT_DEPLOYED);
+		boolean hasTarget = map.targetA != null || map.cursorWorldPos != null;
+		boolean canExecute = canExecuteSolution(fccDisabled, hasTarget, sol);
+		if (activeSalvo) {
+			specs.add(new BtnSpec(
+				"fire", "СТОП [BKSP]", true, true, theme.danger(),
+				() -> map.sendCancelOrder(ownVeh.vehicleId())
+			));
 		} else {
-			addButton(innerX, row2Y, innerW, 14, "СБРОС", false, map.targetA != null, 0, map::clearTargets);
+			String fireLabel = autoDeploy ? "РАЗВЕРН. И ОГОНЬ" : "[ЛКМ/Пробел] ОГОНЬ";
+			specs.add(new BtnSpec(
+				"fire", fireLabel, canExecute, canExecute, autoDeploy ? theme.warn() : theme.ready(),
+				() -> {
+					if (map.targetA == null && map.cursorWorldPos != null) {
+						map.targetA = map.cursorWorldPos.clone();
+						map.sendCurrentAimRequest();
+					}
+					map.sendExecuteOrder(ownVeh.vehicleId());
+				}
+			));
+		}
+
+		// 8. Clear targets
+		specs.add(new BtnSpec(
+			"clear", "[СБРОС]", false, map.targetA != null, 0,
+			() -> {
+				map.clearTargets();
+				map.syncStrategicOverlay();
+			}
+		));
+
+		// Measure compact horizontal bar layout (single sleek 36 px strip at bottom center).
+		int gap = 4;
+		int padX = 6;
+		int btnH = 22;
+		int[] widths = new int[specs.size()];
+		int totalBtnW = 0;
+		for (int i = 0; i < specs.size(); i++) {
+			widths[i] = Math.max(40, this.font.width(specs.get(i).label()) + 12);
+			totalBtnW += widths[i];
+		}
+		totalBtnW += gap * Math.max(0, specs.size() - 1);
+		int maxBarW = Math.max(200, this.width - 12);
+		int barW = Math.min(maxBarW, totalBtnW + padX * 2);
+		double shrink = totalBtnW > (barW - padX * 2) ? (double) (barW - padX * 2) / Math.max(1, totalBtnW) : 1.0;
+
+		int bx0 = (this.width - barW) / 2;
+		int by0 = this.height - BOTTOM_BAR_HEIGHT_PX - BOTTOM_BAR_MARGIN_PX;
+		this.barX0 = bx0;
+		this.barY0 = by0;
+		this.barX1 = bx0 + barW;
+		this.barY1 = by0 + BOTTOM_BAR_HEIGHT_PX;
+
+		// Subtle 1-line WoT control hint right above bar when no target pinned yet
+		if (map.targetA == null) {
+			String hint = trimToWidth(MAP_NO_TARGET_HINT, this.width - 20);
+			int hw = this.font.width(hint) + 10;
+			int hx = (this.width - hw) / 2;
+			int hy = by0 - 14;
+			gfx.fill(hx, hy, hx + hw, hy + 11, 0x99060B10);
+			gfx.centeredText(this.font, hint, this.width / 2, hy + 2, theme.textMuted());
+		}
+
+		gfx.fill(bx0, by0, bx0 + barW, by0 + BOTTOM_BAR_HEIGHT_PX, theme.barBg());
+		gfx.outline(bx0, by0, barW, BOTTOM_BAR_HEIGHT_PX, theme.border());
+		gfx.horizontalLine(bx0 + 1, bx0 + barW - 2, by0 + 1, withAlpha(theme.accent(), 0.45f));
+
+		int curX = bx0 + padX;
+		int btnY = by0 + (BOTTOM_BAR_HEIGHT_PX - btnH) / 2;
+		for (int i = 0; i < specs.size(); i++) {
+			BtnSpec bs = specs.get(i);
+			int w = (i == specs.size() - 1)
+				? Math.max(24, (bx0 + barW - padX) - curX)
+				: Math.max(24, (int) Math.floor(widths[i] * shrink));
+			panelButtons.add(new PanelButton(
+				bs.id(), curX, btnY, w, btnH, bs.label(), bs.active(), bs.enabled(), bs.accentOverride(), bs.onClick()
+			));
+			curX += w + gap;
 		}
 
 		int mx = gfx.mouseX();
@@ -2519,7 +2173,7 @@ public final class ArtilleryMapScreen extends Screen {
 			boolean hovered = btn.enabled() && btn.contains(mx, my);
 			int accent = btn.accentOverride() != 0 ? btn.accentOverride() : theme.accent();
 			int bg = !btn.enabled()
-				? withAlpha(theme.panelBg(), 0.55f)
+				? 0x77090E14
 				: (btn.active() ? theme.buttonActiveBg() : (hovered ? theme.buttonHoverBg() : theme.buttonBg()));
 			int border = !btn.enabled()
 				? withAlpha(theme.border(), 0.35f)
@@ -2540,23 +2194,55 @@ public final class ArtilleryMapScreen extends Screen {
 		}
 	}
 
-	private static LayoutRects computeLayout(int screenW, int screenH) {
-		int margin = screenW >= 600 ? 12 : 8;
-		int gap = 6;
-		int innerW = Math.max(200, screenW - margin * 2);
-		int innerH = Math.max(160, screenH - margin * 2);
-		int panelW = Math.clamp((int) Math.round(innerW * 0.21), 142, 186);
-		int mapW = Math.max(120, innerW - panelW - gap);
-		int panelX = margin + mapW + gap;
-		return new LayoutRects(margin, margin, mapW, innerH, panelX, margin, panelW, innerH);
-	}
-
-	private void addButton(
-		int x, int y, int w, int h,
-		String label, boolean active, boolean enabled,
-		int accentOverride, Runnable onClick
+	private void renderLiveCursorReticle(
+		GuiGraphicsExtractor gfx,
+		VehicleClientEntity ownVeh,
+		VehicleSpec spec,
+		IndirectSolution sol,
+		Theme theme
 	) {
-		panelButtons.add(new PanelButton(x, y, w, h, label, active, enabled, accentOverride, onClick));
+		int mx = gfx.mouseX();
+		int my = gfx.mouseY();
+		if (isOverBottomBar(mx, my)) {
+			return;
+		}
+		double[] aimPt = map.cursorWorldPos != null ? map.cursorWorldPos : map.targetA;
+		if (aimPt == null) {
+			return;
+		}
+		VehicleState st = ownVeh.currState();
+		int ext = st.extFlags();
+		boolean fccDisabled = (ext & Sector0Flags.EXT_FLAG_FCC_DISABLED) != 0;
+		boolean hasDeploy = spec.deploy() != null && spec.deploy().kind() != DeployKind.NONE;
+		boolean needsDeploy = hasDeploy
+			&& !spec.deploy().canFireUndeployed()
+			&& (ext & Sector0Flags.EXT_FLAG_DEPLOYED) == 0;
+		double[] ownPos = st.pos();
+		double distM = Math.hypot(aimPt[0] - ownPos[0], aimPt[2] - ownPos[2]);
+		int convPct = map.strategicCamera.convergencePercent(st, sol);
+
+		String tag = formatCursorTelemetry(distM, st, sol, convPct, fccDisabled, needsDeploy);
+		int tagCol;
+		if (fccDisabled || (sol != null && (sol.obstacleHit().isPresent() || (!sol.feasible() && sol.rejectReason() != REJECT_NOT_DEPLOYED)))) {
+			tagCol = theme.danger();
+		} else if (sol != null && sol.feasible() && isBarrelReady(st, sol) && convPct >= 95 && st.reloadProgress() >= 0.99f) {
+			tagCol = theme.ready();
+		} else {
+			tagCol = theme.warn();
+		}
+
+		// Crisp tiny 2D screen crosshair around live cursor
+		gfx.horizontalLine(mx - 8, mx - 3, my, tagCol);
+		gfx.horizontalLine(mx + 3, mx + 8, my, tagCol);
+		gfx.verticalLine(mx, my - 8, my - 3, tagCol);
+		gfx.verticalLine(mx, my + 3, my + 8, tagCol);
+
+		int bw = this.font.width(tag) + 8;
+		int bx = Math.min(mx + 12, this.width - bw - 4);
+		int by = Math.max(24, Math.min(my - 14, barY0 - 16));
+		gfx.fill(bx, by, bx + bw, by + 12, 0xB8060B10);
+		gfx.outline(bx, by, bw, 12, withAlpha(tagCol, 0.78f));
+		gfx.text(this.font, tag, bx + 4, by + 2, tagCol, false);
 	}
 
 	// ---- Ballistic 2D Solver Helpers (mirroring Rust sector0_ballistics::indirect_solver) ----
@@ -2838,208 +2524,7 @@ public final class ArtilleryMapScreen extends Screen {
 		return List.copyOf(out);
 	}
 
-	// ---- Formatting & Drawing Primitives ----
-
-	private void draw3DTargetPin(GuiGraphicsExtractor gfx, double[] worldPt, String label, int color, MapViewport vp) {
-		double[] footS = worldToScreen3D(worldPt[0], worldPt[1], worldPt[2], map.refGroundY, vp);
-		double[] topS = worldToScreen3D(worldPt[0], worldPt[1] + 5.0, worldPt[2], map.refGroundY, vp);
-		int fx = (int) Math.round(footS[0]);
-		int fy = (int) Math.round(footS[1]);
-		int tx = (int) Math.round(topS[0]);
-		int ty = Math.round((float) Math.min(topS[1], footS[1] - 5.0));
-
-		gfx.fill(fx - 3, fy - 1, fx + 4, fy + 2, 0x70000000);
-		gfx.verticalLine(fx, ty + 2, fy, withAlpha(color, 0.72f));
-		gfx.horizontalLine(tx - 6, tx - 2, ty, color);
-		gfx.horizontalLine(tx + 2, tx + 6, ty, color);
-		gfx.verticalLine(tx, ty - 6, ty - 2, color);
-		gfx.verticalLine(tx, ty + 2, ty + 6, color);
-		gfx.fill(tx - 1, ty - 1, tx + 2, ty + 2, color);
-		gfx.text(this.font, label, tx + 7, ty - 4, color, true);
-	}
-
-	private void drawBlockedMarker(GuiGraphicsExtractor gfx, int x, int y, int color) {
-		drawLine(gfx, x - 4, y - 4, x + 4, y + 4, 1.6f, color);
-		drawLine(gfx, x - 4, y + 4, x + 4, y - 4, 1.6f, color);
-		gfx.text(this.font, "\u2715 ПЕРЕКРЫТО", x + 6, y - 4, color, true);
-	}
-
-	private void drawTiltedDashedCircle(
-		GuiGraphicsExtractor gfx,
-		double worldX,
-		double worldY,
-		double worldZ,
-		double radiusM,
-		MapViewport vp,
-		int color
-	) {
-		double rPx = radiusM * vp.pixelsPerMeter();
-		int segs = Math.clamp((int) Math.round(rPx * 0.45), 24, 96);
-		for (int i = 0; i < segs; i += 2) {
-			double a0 = (2.0 * Math.PI * i) / segs;
-			double a1 = (2.0 * Math.PI * (i + 1)) / segs;
-			double[] p0 = worldToScreen3D(worldX + Math.cos(a0) * radiusM, worldY, worldZ + Math.sin(a0) * radiusM, map.refGroundY, vp);
-			double[] p1 = worldToScreen3D(worldX + Math.cos(a1) * radiusM, worldY, worldZ + Math.sin(a1) * radiusM, map.refGroundY, vp);
-			drawLine(gfx, (float) p0[0], (float) p0[1], (float) p1[0], (float) p1[1], 1.0f, color);
-		}
-	}
-
-	private void drawTiltedDispersionEllipse(
-		GuiGraphicsExtractor gfx,
-		double worldX,
-		double worldY,
-		double worldZ,
-		double rxM,
-		double ryM,
-		double rotRad,
-		MapViewport vp,
-		int color
-	) {
-		double cos = Math.cos(rotRad);
-		double sin = Math.sin(rotRad);
-		int segs = 36;
-		double[] prev = worldToScreen3D(worldX + rxM * cos, worldY, worldZ + rxM * sin, map.refGroundY, vp);
-		for (int i = 1; i <= segs; i++) {
-			double a = (2.0 * Math.PI * i) / segs;
-			double lx = Math.cos(a) * rxM;
-			double lz = Math.sin(a) * ryM;
-			double wx = worldX + lx * cos - lz * sin;
-			double wz = worldZ + lx * sin + lz * cos;
-			double[] next = worldToScreen3D(wx, worldY, wz, map.refGroundY, vp);
-			drawLine(gfx, (float) prev[0], (float) prev[1], (float) next[0], (float) next[1], 1.2f, color);
-			prev = next;
-		}
-	}
-
-	private void drawGroundYawRay(
-		GuiGraphicsExtractor gfx,
-		double worldX,
-		double worldY,
-		double worldZ,
-		double yawRad,
-		double lenM,
-		MapViewport vp,
-		int color
-	) {
-		double[] p0 = worldToScreen3D(worldX, worldY, worldZ, map.refGroundY, vp);
-		double[] p1 = worldToScreen3D(
-			worldX - Math.sin(yawRad) * lenM, worldY, worldZ - Math.cos(yawRad) * lenM, map.refGroundY, vp
-		);
-		drawLine(gfx, (float) p0[0], (float) p0[1], (float) p1[0], (float) p1[1], 1.0f, color);
-	}
-
-	private static void drawTiltedHeadingTick(GuiGraphicsExtractor gfx, int cx, int cy, float yawRad, double lenPx, int color) {
-		double fx = -Math.sin(yawRad);
-		double fz = -Math.cos(yawRad) * TILT_Y_SCALE;
-		drawLine(gfx, cx, cy, (float) (cx + fx * lenPx), (float) (cy + fz * lenPx), 1.4f, color);
-	}
-
-	private static void drawLine(GuiGraphicsExtractor gfx, float x0, float y0, float x1, float y1, float thickness, int color) {
-		float dx = x1 - x0;
-		float dy = y1 - y0;
-		float len = (float) Math.hypot(dx, dy);
-		if (len < 0.5f) {
-			int ix = Math.round(x0);
-			int iy = Math.round(y0);
-			gfx.fill(ix, iy, ix + 1, iy + 1, color);
-			return;
-		}
-		int thick = Math.max(1, Math.round(thickness));
-		int half = thick / 2;
-		gfx.pose().pushMatrix();
-		gfx.pose().translate(x0, y0);
-		gfx.pose().rotate((float) Math.atan2(dy, dx));
-		gfx.fill(0, -half, Math.max(1, Math.round(len)), thick - half, color);
-		gfx.pose().popMatrix();
-	}
-
-	private static void drawDashedLine(GuiGraphicsExtractor gfx, double x0, double y0, double x1, double y1, int color) {
-		double dist = Math.hypot(x1 - x0, y1 - y0);
-		if (dist < 2.0) {
-			return;
-		}
-		double dash = 4.5;
-		int count = Math.min(180, (int) Math.ceil(dist / (dash * 2.0)));
-		for (int i = 0; i < count; i++) {
-			double t0 = (i * 2.0 * dash) / dist;
-			double t1 = Math.min(1.0, ((i * 2.0 + 1.0) * dash) / dist);
-			drawLine(
-				gfx,
-				(float) (x0 + (x1 - x0) * t0), (float) (y0 + (y1 - y0) * t0),
-				(float) (x0 + (x1 - x0) * t1), (float) (y0 + (y1 - y0) * t1),
-				1.1f, color
-			);
-		}
-	}
-
-	private static void drawCountdownArc(GuiGraphicsExtractor gfx, int cx, int cy, double r, float progress, int color) {
-		int steps = Math.max(4, Math.round(24.0f * progress));
-		double sweep = 2.0 * Math.PI * progress;
-		double start = -Math.PI * 0.5;
-		double prevX = cx + Math.cos(start) * r;
-		double prevY = cy + Math.sin(start) * r;
-		for (int i = 1; i <= steps; i++) {
-			double a = start + sweep * i / steps;
-			double nx = cx + Math.cos(a) * r;
-			double ny = cy + Math.sin(a) * r;
-			drawLine(gfx, (float) prevX, (float) prevY, (float) nx, (float) ny, 1.2f, color);
-			prevX = nx;
-			prevY = ny;
-		}
-	}
-
-	private static void drawDiamond(GuiGraphicsExtractor gfx, int cx, int cy, int r, int fillCol, int borderCol) {
-		for (int dy = -r; dy <= r; dy++) {
-			int span = r - Math.abs(dy);
-			gfx.fill(cx - span, cy + dy, cx + span + 1, cy + dy + 1, fillCol);
-		}
-		drawLine(gfx, cx, cy - r, cx + r, cy, 1.0f, borderCol);
-		drawLine(gfx, cx + r, cy, cx, cy + r, 1.0f, borderCol);
-		drawLine(gfx, cx, cy + r, cx - r, cy, 1.0f, borderCol);
-		drawLine(gfx, cx - r, cy, cx, cy - r, 1.0f, borderCol);
-	}
-
-	private static void drawCornerTicks(GuiGraphicsExtractor gfx, int x, int y, int w, int h, int len, int color) {
-		int x1 = x + w - 1;
-		int y1 = y + h - 1;
-		gfx.horizontalLine(x, x + len, y, color);
-		gfx.verticalLine(x, y, y + len, color);
-		gfx.horizontalLine(x1 - len, x1, y, color);
-		gfx.verticalLine(x1, y, y + len, color);
-		gfx.horizontalLine(x, x + len, y1, color);
-		gfx.verticalLine(x, y1 - len, y1, color);
-		gfx.horizontalLine(x1 - len, x1, y1, color);
-		gfx.verticalLine(x1, y1 - len, y1, color);
-	}
-
-	private static int resolveStatusColor(
-		boolean fccDisabled,
-		boolean activeSalvo,
-		boolean hasTarget,
-		VehicleState st,
-		IndirectSolution sol,
-		Theme theme
-	) {
-		if (fccDisabled) {
-			return theme.danger();
-		}
-		if (activeSalvo) {
-			return theme.ready();
-		}
-		if (!hasTarget) {
-			return theme.textMuted();
-		}
-		if (sol == null) {
-			return theme.warn();
-		}
-		if (sol.obstacleHit().isPresent()) {
-			return theme.danger();
-		}
-		if (!sol.feasible()) {
-			return sol.rejectReason() == REJECT_NOT_DEPLOYED ? theme.warn() : theme.danger();
-		}
-		return isBarrelReady(st, sol) ? theme.ready() : theme.warn();
-	}
+	// ---- Formatting & Utility Helpers ----
 
 	private static boolean isBarrelReady(VehicleState st, IndirectSolution sol) {
 		if (st == null || sol == null || !sol.feasible()) {
@@ -3134,13 +2619,6 @@ public final class ArtilleryMapScreen extends Screen {
 		};
 	}
 
-	private static String gridColumnLabel(int colIndex) {
-		int idx = Math.floorMod(colIndex, 26);
-		int wrap = Math.floorDiv(colIndex, 26);
-		char letter = (char) ('A' + idx);
-		return wrap == 0 ? Character.toString(letter) : (letter + Integer.toString(wrap));
-	}
-
 	private String trimToWidth(String text, int maxPx) {
 		if (text == null || maxPx <= 8 || this.font.width(text) <= maxPx) {
 			return text == null ? "" : text;
@@ -3161,14 +2639,6 @@ public final class ArtilleryMapScreen extends Screen {
 			Double.isFinite(pt[1]) ? pt[1] : SatelliteTileCache.DEFAULT_UNLOADED_Y,
 			Double.isFinite(pt[2]) ? pt[2] : 0.0
 		};
-	}
-
-	private static int scaleRgb(int argb, double factor) {
-		int a = argb & 0xFF000000;
-		int r = Math.clamp((int) Math.round(((argb >>> 16) & 0xFF) * factor), 0, 255);
-		int g = Math.clamp((int) Math.round(((argb >>> 8) & 0xFF) * factor), 0, 255);
-		int b = Math.clamp((int) Math.round((argb & 0xFF) * factor), 0, 255);
-		return a | (r << 16) | (g << 8) | b;
 	}
 
 	private static int withAlpha(int argb, float scale) {

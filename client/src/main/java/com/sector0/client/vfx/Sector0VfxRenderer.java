@@ -7,6 +7,7 @@ import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
+import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.model.OrdnanceAssetRegistry;
 import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceAssets;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
@@ -328,7 +329,14 @@ public final class Sector0VfxRenderer {
 		if (!fallbackCasings.isEmpty() || !ragdolls.isEmpty() || !dirtClods.isEmpty() || hasRagdollNpcs) {
 			List<RenderBox> npcBoxes = hasRagdollNpcs ? new ArrayList<>(ragdollNpcManager.activeCount() * 24) : List.of();
 			if (hasRagdollNpcs) {
-				ragdollNpcManager.collectRenderBoxes(partialTick, npcBoxes);
+				boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
+				ragdollNpcManager.collectRenderBoxes(
+					partialTick,
+					npcBoxes,
+					strategicActive
+						? npcId -> ArtilleryStrategicCamera.isNpcVisibleInStrategicView(npcId, true, worldState)
+						: null
+				);
 			}
 			collector.submitCustomGeometry(
 				poseStack,

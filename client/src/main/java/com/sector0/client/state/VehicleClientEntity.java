@@ -39,7 +39,27 @@ public final class VehicleClientEntity {
 	private static final float OPTIC_RECOIL_KICK_RAD = 0.032f;
 	public static final float CAB_DOOR_ANIM_DURATION_S = 0.35f;
 	public static final long CAB_DOOR_EXIT_AUTO_CLOSE_MS = 1200L;
+	public static final long CAB_DOOR_EXIT_HINT_MS = 1600L;
 	public static final float CAB_DOOR_OPEN_THRESHOLD = 0.25f;
+	public static final float MAX_DOOR_SWING_DEG = 75.0f;
+	public static final float MAX_DOOR_SWING_RAD = (float) Math.toRadians(MAX_DOOR_SWING_DEG);
+
+	private static final float DOOR_EFF_LENGTH_M = 0.73f;
+	private static final float DOOR_DAMPING_PER_S = 2.4f;
+	private static final float DOOR_AERO_COEFF = 0.045f;
+	private static final float DOOR_HINGE_RESTITUTION = 0.28f;
+	private static final float DOOR_OPEN_IMPULSE_RAD_S = 4.2f;
+	private static final float DOOR_CLOSE_IMPULSE_RAD_S = -4.5f;
+	private static final float DOOR_OPEN_ASSIST_S = 0.36f;
+	private static final float DOOR_OPEN_ASSIST_ACCEL = 8.5f;
+	private static final float DOOR_CLOSE_PULL_ACCEL = -16.0f;
+	private static final float DOOR_SLAM_ANGLE_RAD = 0.015f;
+	private static final float DOOR_SLAM_VEL_RAD_S = -0.35f;
+	private static final float MAX_DOOR_ANG_VEL_RAD_S = 12.0f;
+	private static final float MAX_CHASSIS_ACCEL_MPS2 = 25.0f;
+	private static final float GRAVITY_MPS2 = 9.81f;
+	private static final float MAX_DOOR_SUBSTEP_S = 0.02f;
+	private static final float MAX_DOOR_STEP_S = 0.5f;
 
 	public record TimedHitDecal(VehicleHitDecal decal, long createdAtNs) {
 		public TimedHitDecal {
@@ -91,12 +111,22 @@ public final class VehicleClientEntity {
 	private float opticRecoilKickRad;
 	private float barrelThudShake;
 	private float concussionAlpha;
-	private boolean leftDoorTargetOpen;
-	private boolean rightDoorTargetOpen;
-	private float leftDoorProgress;
-	private float rightDoorProgress;
-	private long leftDoorAutoCloseAtMs;
-	private long rightDoorAutoCloseAtMs;
+	private float leftDoorAngleRad;
+	private float leftDoorAngVelRadS;
+	private boolean leftDoorLatched = true;
+	private boolean leftDoorClosingCommanded;
+	private float leftDoorOpenAssistS;
+	private float rightDoorAngleRad;
+	private float rightDoorAngVelRadS;
+	private boolean rightDoorLatched = true;
+	private boolean rightDoorClosingCommanded;
+	private float rightDoorOpenAssistS;
+	private boolean pendingDoorSlamSound;
+	private long cabDoorExitHintUntilMs;
+	private float chassisAccelWorldX;
+	private float chassisAccelWorldY;
+	private float chassisAccelWorldZ;
+	private float chassisYawRateRadS;
 
 	public VehicleClientEntity(VehicleSpawn spawn, long nowMs) {
 		this(spawn, nowMs, nowMs * 1_000_000L);
@@ -236,84 +266,325 @@ public final class VehicleClientEntity {
 	}
 
 	public float leftDoorProgress() {
-		return leftDoorProgress;
+		return Math.clamp(leftDoorAngleRad / MAX_DOOR_SWING_RAD, 0.0f, 1.0f);
 	}
 
 	public float rightDoorProgress() {
-		return rightDoorProgress;
+		return Math.clamp(rightDoorAngleRad / MAX_DOOR_SWING_RAD, 0.0f, 1.0f);
+	}
+
+	public float leftDoorAngleRad() {
+		return leftDoorAngleRad;
+	}
+
+	public float rightDoorAngleRad() {
+		return rightDoorAngleRad;
+	}
+
+	public float leftDoorAngVelRadS() {
+		return leftDoorAngVelRadS;
+	}
+
+	public float rightDoorAngVelRadS() {
+		return rightDoorAngVelRadS;
+	}
+
+	public boolean isCabDoorLatched(boolean left) {
+		return left ? leftDoorLatched : rightDoorLatched;
 	}
 
 	public boolean leftDoorTargetOpen() {
-		return leftDoorTargetOpen;
+		return !leftDoorLatched && !leftDoorClosingCommanded;
 	}
 
 	public boolean rightDoorTargetOpen() {
-		return rightDoorTargetOpen;
+		return !rightDoorLatched && !rightDoorClosingCommanded;
 	}
 
 	public boolean isCabDoorOpen(boolean left) {
 		return left
-			? (leftDoorTargetOpen || leftDoorProgress >= CAB_DOOR_OPEN_THRESHOLD)
-			: (rightDoorTargetOpen || rightDoorProgress >= CAB_DOOR_OPEN_THRESHOLD);
+			? (!leftDoorLatched && (!leftDoorClosingCommanded || leftDoorProgress() >= CAB_DOOR_OPEN_THRESHOLD))
+			: (!rightDoorLatched && (!rightDoorClosingCommanded || rightDoorProgress() >= CAB_DOOR_OPEN_THRESHOLD));
+	}
+
+	public boolean consumePendingDoorSlamSound() {
+		boolean out = pendingDoorSlamSound;
+		pendingDoorSlamSound = false;
+		return out;
+	}
+
+	public void triggerCabDoorExitHint(long nowMs) {
+		this.cabDoorExitHintUntilMs = nowMs + CAB_DOOR_EXIT_HINT_MS;
+	}
+
+	public void clearCabDoorExitHint() {
+		this.cabDoorExitHintUntilMs = 0L;
+	}
+
+	public boolean isCabDoorExitHintActive(long nowMs) {
+		return cabDoorExitHintUntilMs > 0L && nowMs < cabDoorExitHintUntilMs;
 	}
 
 	public boolean toggleCabDoor(boolean left) {
-		if (left) {
-			leftDoorTargetOpen = !leftDoorTargetOpen;
-			leftDoorAutoCloseAtMs = 0L;
-			return leftDoorTargetOpen;
-		}
-		rightDoorTargetOpen = !rightDoorTargetOpen;
-		rightDoorAutoCloseAtMs = 0L;
-		return rightDoorTargetOpen;
+		boolean currentlyOpen = left ? leftDoorTargetOpen() : rightDoorTargetOpen();
+		boolean nextOpen = !currentlyOpen;
+		setCabDoorOpen(left, nextOpen);
+		return nextOpen;
 	}
 
 	public void setCabDoorOpen(boolean left, boolean open) {
 		if (left) {
-			leftDoorTargetOpen = open;
-			leftDoorAutoCloseAtMs = 0L;
+			if (open) {
+				leftDoorLatched = false;
+				leftDoorClosingCommanded = false;
+				leftDoorOpenAssistS = DOOR_OPEN_ASSIST_S;
+				leftDoorAngVelRadS = Math.clamp(
+					Math.max(leftDoorAngVelRadS, DOOR_OPEN_IMPULSE_RAD_S),
+					-MAX_DOOR_ANG_VEL_RAD_S, MAX_DOOR_ANG_VEL_RAD_S
+				);
+				cabDoorExitHintUntilMs = 0L;
+			} else if (!leftDoorLatched) {
+				leftDoorOpenAssistS = 0.0f;
+				if (leftDoorAngleRad <= DOOR_SLAM_ANGLE_RAD) {
+					leftDoorAngleRad = 0.0f;
+					leftDoorAngVelRadS = 0.0f;
+					leftDoorLatched = true;
+					leftDoorClosingCommanded = false;
+				} else {
+					leftDoorClosingCommanded = true;
+					leftDoorAngVelRadS = Math.clamp(
+						Math.min(leftDoorAngVelRadS, DOOR_CLOSE_IMPULSE_RAD_S),
+						-MAX_DOOR_ANG_VEL_RAD_S, MAX_DOOR_ANG_VEL_RAD_S
+					);
+				}
+			}
 		} else {
-			rightDoorTargetOpen = open;
-			rightDoorAutoCloseAtMs = 0L;
+			if (open) {
+				rightDoorLatched = false;
+				rightDoorClosingCommanded = false;
+				rightDoorOpenAssistS = DOOR_OPEN_ASSIST_S;
+				rightDoorAngVelRadS = Math.clamp(
+					Math.max(rightDoorAngVelRadS, DOOR_OPEN_IMPULSE_RAD_S),
+					-MAX_DOOR_ANG_VEL_RAD_S, MAX_DOOR_ANG_VEL_RAD_S
+				);
+				cabDoorExitHintUntilMs = 0L;
+			} else if (!rightDoorLatched) {
+				rightDoorOpenAssistS = 0.0f;
+				if (rightDoorAngleRad <= DOOR_SLAM_ANGLE_RAD) {
+					rightDoorAngleRad = 0.0f;
+					rightDoorAngVelRadS = 0.0f;
+					rightDoorLatched = true;
+					rightDoorClosingCommanded = false;
+				} else {
+					rightDoorClosingCommanded = true;
+					rightDoorAngVelRadS = Math.clamp(
+						Math.min(rightDoorAngVelRadS, DOOR_CLOSE_IMPULSE_RAD_S),
+						-MAX_DOOR_ANG_VEL_RAD_S, MAX_DOOR_ANG_VEL_RAD_S
+					);
+				}
+			}
 		}
 	}
 
+	/**
+	 * Leaves the door unlatched and gently nudged open on cab exit (no forced auto-close timer)
+	 * so it remains subject to hinge pendulum physics, driving inertia, and player bumps.
+	 */
 	public void swingCabDoorForExit(boolean left, long nowMs) {
-		long closeAt = nowMs + CAB_DOOR_EXIT_AUTO_CLOSE_MS;
+		cabDoorExitHintUntilMs = 0L;
 		if (left) {
-			leftDoorTargetOpen = true;
-			leftDoorAutoCloseAtMs = closeAt;
+			if (leftDoorLatched) {
+				setCabDoorOpen(true, true);
+			} else {
+				leftDoorClosingCommanded = false;
+				if (leftDoorAngleRad < MAX_DOOR_SWING_RAD * 0.75f) {
+					leftDoorAngVelRadS = Math.clamp(
+						Math.max(leftDoorAngVelRadS, 2.2f),
+						-MAX_DOOR_ANG_VEL_RAD_S, MAX_DOOR_ANG_VEL_RAD_S
+					);
+				}
+			}
 		} else {
-			rightDoorTargetOpen = true;
-			rightDoorAutoCloseAtMs = closeAt;
+			if (rightDoorLatched) {
+				setCabDoorOpen(false, true);
+			} else {
+				rightDoorClosingCommanded = false;
+				if (rightDoorAngleRad < MAX_DOOR_SWING_RAD * 0.75f) {
+					rightDoorAngVelRadS = Math.clamp(
+						Math.max(rightDoorAngVelRadS, 2.2f),
+						-MAX_DOOR_ANG_VEL_RAD_S, MAX_DOOR_ANG_VEL_RAD_S
+					);
+				}
+			}
+		}
+	}
+
+	/**
+	 * Applies an angular velocity impulse (rad/s) to an unlatched cab door (e.g. from player body bump).
+	 */
+	public void applyCabDoorImpulse(boolean leftSide, float deltaOmegaRadS) {
+		if (!Float.isFinite(deltaOmegaRadS) || Math.abs(deltaOmegaRadS) < 1e-4f) {
+			return;
+		}
+		if (leftSide) {
+			if (leftDoorLatched) {
+				if (leftDoorAngleRad <= DOOR_SLAM_ANGLE_RAD) {
+					return;
+				}
+				leftDoorLatched = false;
+			}
+			leftDoorOpenAssistS = 0.0f;
+			if (deltaOmegaRadS > 0.0f) {
+				leftDoorClosingCommanded = false;
+			}
+			leftDoorAngVelRadS = Math.clamp(
+				leftDoorAngVelRadS + deltaOmegaRadS,
+				-MAX_DOOR_ANG_VEL_RAD_S, MAX_DOOR_ANG_VEL_RAD_S
+			);
+		} else {
+			if (rightDoorLatched) {
+				if (rightDoorAngleRad <= DOOR_SLAM_ANGLE_RAD) {
+					return;
+				}
+				rightDoorLatched = false;
+			}
+			rightDoorOpenAssistS = 0.0f;
+			if (deltaOmegaRadS > 0.0f) {
+				rightDoorClosingCommanded = false;
+			}
+			rightDoorAngVelRadS = Math.clamp(
+				rightDoorAngVelRadS + deltaOmegaRadS,
+				-MAX_DOOR_ANG_VEL_RAD_S, MAX_DOOR_ANG_VEL_RAD_S
+			);
 		}
 	}
 
 	public void stepDoorAnimations(float dtS, long nowMs) {
-		if (leftDoorAutoCloseAtMs > 0L && nowMs >= leftDoorAutoCloseAtMs) {
-			leftDoorTargetOpen = false;
-			leftDoorAutoCloseAtMs = 0L;
-		}
-		if (rightDoorAutoCloseAtMs > 0L && nowMs >= rightDoorAutoCloseAtMs) {
-			rightDoorTargetOpen = false;
-			rightDoorAutoCloseAtMs = 0L;
-		}
 		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
 			return;
 		}
-		float step = dtS / CAB_DOOR_ANIM_DURATION_S;
-		leftDoorProgress = stepTowards(leftDoorProgress, leftDoorTargetOpen ? 1.0f : 0.0f, step);
-		rightDoorProgress = stepTowards(rightDoorProgress, rightDoorTargetOpen ? 1.0f : 0.0f, step);
+		if (leftDoorLatched && rightDoorLatched) {
+			return;
+		}
+		float totalDt = Math.min(dtS, MAX_DOOR_STEP_S);
+		// Decay stale snapshot acceleration smoothly if no fresh vehicle state arrived recently.
+		if (nowMs > currStateTimeMs + 150L) {
+			float decay = (float) Math.exp(-8.0 * totalDt);
+			chassisAccelWorldX *= decay;
+			chassisAccelWorldY *= decay;
+			chassisAccelWorldZ *= decay;
+			chassisYawRateRadS *= decay;
+		}
+
+		org.joml.Quaternionf invRot = InterpolationMath.chassisRotationYXZ(
+			currState.yawRad(), currState.pitchRad(), currState.rollRad()
+		).conjugate();
+		org.joml.Vector3f accelHull = invRot.transform(
+			new org.joml.Vector3f(chassisAccelWorldX, chassisAccelWorldY, chassisAccelWorldZ)
+		);
+		float ax = Float.isFinite(accelHull.x) ? Math.clamp(accelHull.x, -MAX_CHASSIS_ACCEL_MPS2, MAX_CHASSIS_ACCEL_MPS2) : 0.0f;
+		float az = Float.isFinite(accelHull.z) ? Math.clamp(accelHull.z, -MAX_CHASSIS_ACCEL_MPS2, MAX_CHASSIS_ACCEL_MPS2) : 0.0f;
+
+		org.joml.Vector3f gravHull = invRot.transform(new org.joml.Vector3f(0.0f, -GRAVITY_MPS2, 0.0f));
+		float gx = Float.isFinite(gravHull.x) ? gravHull.x : 0.0f;
+		float gz = Float.isFinite(gravHull.z) ? gravHull.z : 0.0f;
+
+		float[] velW = currState.vel();
+		org.joml.Vector3f velHull = invRot.transform(new org.joml.Vector3f(
+			velW.length >= 3 && Float.isFinite(velW[0]) ? velW[0] : 0.0f,
+			velW.length >= 3 && Float.isFinite(velW[1]) ? velW[1] : 0.0f,
+			velW.length >= 3 && Float.isFinite(velW[2]) ? velW[2] : 0.0f
+		));
+		float forwardSpeedMps = Float.isFinite(velHull.z) ? -velHull.z : 0.0f;
+		float yawRate = Float.isFinite(chassisYawRateRadS) ? chassisYawRateRadS : 0.0f;
+
+		int substeps = Math.max(1, (int) Math.ceil(totalDt / MAX_DOOR_SUBSTEP_S));
+		float h = totalDt / substeps;
+		for (int s = 0; s < substeps; s++) {
+			if (!leftDoorLatched) {
+				stepSingleDoor(true, h, ax, az, gx, gz, forwardSpeedMps, yawRate);
+			}
+			if (!rightDoorLatched) {
+				stepSingleDoor(false, h, ax, az, gx, gz, forwardSpeedMps, yawRate);
+			}
+		}
 	}
 
-	private static float stepTowards(float current, float target, float maxDelta) {
-		if (current < target) {
-			return Math.min(target, current + maxDelta);
+	private void stepSingleDoor(
+		boolean left,
+		float dt,
+		float ax,
+		float az,
+		float gx,
+		float gz,
+		float forwardSpeedMps,
+		float yawRate
+	) {
+		float angle = left ? leftDoorAngleRad : rightDoorAngleRad;
+		float omega = left ? leftDoorAngVelRadS : rightDoorAngVelRadS;
+		boolean closing = left ? leftDoorClosingCommanded : rightDoorClosingCommanded;
+		float openAssist = left ? leftDoorOpenAssistS : rightDoorOpenAssistS;
+		boolean latched = false;
+
+		float sideSign = left ? -1.0f : 1.0f;
+		float sinT = (float) Math.sin(angle);
+		float cosT = (float) Math.cos(angle);
+
+		// Inertial force (-a_hull) + gravity (+g_hull) projected onto opening tangent (sideSign*cosT, 0, -sinT).
+		float alphaInertial = (-sideSign * ax * cosT + az * sinT) / DOOR_EFF_LENGTH_M;
+		float alphaGravity = (sideSign * gx * cosT - gz * sinT) / DOOR_EFF_LENGTH_M;
+		float alphaAero = -DOOR_AERO_COEFF * forwardSpeedMps * Math.abs(forwardSpeedMps) * sinT * Math.abs(sinT);
+		float alphaYawCentrifugal = 0.12f * yawRate * yawRate * cosT;
+		float alphaManual = 0.0f;
+		if (closing) {
+			alphaManual = DOOR_CLOSE_PULL_ACCEL;
+		} else if (openAssist > 0.0f) {
+			alphaManual = DOOR_OPEN_ASSIST_ACCEL;
+			openAssist = Math.max(0.0f, openAssist - dt);
 		}
-		if (current > target) {
-			return Math.max(target, current - maxDelta);
+
+		float alpha = alphaInertial + alphaGravity + alphaAero + alphaYawCentrifugal + alphaManual - DOOR_DAMPING_PER_S * omega;
+		if (!Float.isFinite(alpha)) {
+			alpha = 0.0f;
 		}
-		return target;
+		omega = Math.clamp(omega + alpha * dt, -MAX_DOOR_ANG_VEL_RAD_S, MAX_DOOR_ANG_VEL_RAD_S);
+		angle += omega * dt;
+
+		if (angle >= MAX_DOOR_SWING_RAD) {
+			angle = MAX_DOOR_SWING_RAD;
+			openAssist = 0.0f;
+			if (omega > 0.0f) {
+				omega = -omega * DOOR_HINGE_RESTITUTION;
+			}
+		} else if (angle <= DOOR_SLAM_ANGLE_RAD) {
+			if (closing || omega < DOOR_SLAM_VEL_RAD_S) {
+				angle = 0.0f;
+				omega = 0.0f;
+				latched = true;
+				closing = false;
+				openAssist = 0.0f;
+				pendingDoorSlamSound = true;
+			} else if (angle < 0.0f) {
+				angle = 0.0f;
+				omega = Math.max(0.0f, -omega * 0.2f);
+			}
+		} else if (!closing && openAssist <= 0.0f && Math.abs(omega) < 0.03f && Math.abs(alpha) < 0.12f) {
+			omega = 0.0f;
+		}
+
+		if (left) {
+			leftDoorAngleRad = angle;
+			leftDoorAngVelRadS = omega;
+			leftDoorLatched = latched;
+			leftDoorClosingCommanded = closing;
+			leftDoorOpenAssistS = openAssist;
+		} else {
+			rightDoorAngleRad = angle;
+			rightDoorAngVelRadS = omega;
+			rightDoorLatched = latched;
+			rightDoorClosingCommanded = closing;
+			rightDoorOpenAssistS = openAssist;
+		}
 	}
 
 	/**
@@ -374,6 +645,7 @@ public final class VehicleClientEntity {
 		Objects.requireNonNull(next, "next");
 		this.prevState = this.currState;
 		this.currState = next;
+		updateChassisDynamics(this.prevState, next, this.currStateTimeMs, nowMs);
 		if ((next.flags() & Sector0Flags.FLAG_TURRET_DETACHED) == 0
 			&& (this.prevState.flags() & Sector0Flags.FLAG_TURRET_DETACHED) != 0) {
 			this.turretDetach = null;
@@ -569,6 +841,54 @@ public final class VehicleClientEntity {
 		double u = (elapsedMs - kickMs) / returnMs;
 		double rem = 1.0 - u;
 		return (float) (peakU * rem * rem * Math.exp(-1.2 * u));
+	}
+
+	private void updateChassisDynamics(VehicleState prev, VehicleState next, long prevMs, long nowMs) {
+		float dtStateS = 0.0f;
+		if (prev.tick() > 0 && next.tick() > prev.tick()) {
+			dtStateS = (next.tick() - prev.tick()) * 0.05f;
+		} else if (nowMs > prevMs) {
+			dtStateS = (nowMs - prevMs) * 0.001f;
+		}
+		double[] p0 = prev.pos();
+		double[] p1 = next.pos();
+		double jumpSq = 0.0;
+		if (p0.length >= 3 && p1.length >= 3) {
+			double dx = p1[0] - p0[0];
+			double dy = p1[1] - p0[1];
+			double dz = p1[2] - p0[2];
+			jumpSq = dx * dx + dy * dy + dz * dz;
+		}
+		if (!Float.isFinite(dtStateS) || dtStateS < 0.015f || dtStateS > 0.5f || !Double.isFinite(jumpSq) || jumpSq > 36.0) {
+			chassisAccelWorldX = 0.0f;
+			chassisAccelWorldY = 0.0f;
+			chassisAccelWorldZ = 0.0f;
+			chassisYawRateRadS = 0.0f;
+			return;
+		}
+		float[] v0 = prev.vel();
+		float[] v1 = next.vel();
+		if (v0.length >= 3 && v1.length >= 3
+			&& Float.isFinite(v0[0]) && Float.isFinite(v0[1]) && Float.isFinite(v0[2])
+			&& Float.isFinite(v1[0]) && Float.isFinite(v1[1]) && Float.isFinite(v1[2])) {
+			chassisAccelWorldX = Math.clamp((v1[0] - v0[0]) / dtStateS, -MAX_CHASSIS_ACCEL_MPS2, MAX_CHASSIS_ACCEL_MPS2);
+			chassisAccelWorldY = Math.clamp((v1[1] - v0[1]) / dtStateS, -MAX_CHASSIS_ACCEL_MPS2, MAX_CHASSIS_ACCEL_MPS2);
+			chassisAccelWorldZ = Math.clamp((v1[2] - v0[2]) / dtStateS, -MAX_CHASSIS_ACCEL_MPS2, MAX_CHASSIS_ACCEL_MPS2);
+		} else {
+			chassisAccelWorldX = 0.0f;
+			chassisAccelWorldY = 0.0f;
+			chassisAccelWorldZ = 0.0f;
+		}
+		if (Float.isFinite(prev.yawRad()) && Float.isFinite(next.yawRad())) {
+			double dYaw = ((double) next.yawRad() - (double) prev.yawRad() + Math.PI) % (2.0 * Math.PI);
+			if (dYaw < 0.0) {
+				dYaw += 2.0 * Math.PI;
+			}
+			dYaw -= Math.PI;
+			chassisYawRateRadS = Math.clamp((float) (dYaw / dtStateS), -6.0f, 6.0f);
+		} else {
+			chassisYawRateRadS = 0.0f;
+		}
 	}
 
 	private TimedSnapshot getRing(int index) {

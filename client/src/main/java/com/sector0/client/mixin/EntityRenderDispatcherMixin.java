@@ -1,6 +1,7 @@
 package com.sector0.client.mixin;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.state.ClientWorldState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.culling.Frustum;
@@ -37,6 +38,14 @@ public abstract class EntityRenderDispatcherMixin {
 			|| worldState.isPlayerSeated(player.getId())
 			|| worldState.isEntityDead(player.getId())) {
 			cir.setReturnValue(false);
+			return;
+		}
+		if (ArtilleryStrategicCamera.shared().isActive()) {
+			int localId = (mc != null && mc.player != null) ? mc.player.getId() : Integer.MIN_VALUE;
+			boolean vanillaAlly = mc != null && mc.player != null && player.isAlliedTo(mc.player);
+			if (!vanillaAlly && !ArtilleryStrategicCamera.isPlayerVisibleInStrategicView(player.getId(), localId, worldState)) {
+				cir.setReturnValue(false);
+			}
 		}
 	}
 }

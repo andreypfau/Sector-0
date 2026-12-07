@@ -37,6 +37,21 @@ pub struct CachedIndirectPlan {
     pub solution: IndirectSolveResult,
     pub mrsi_shots: Vec<MrsiShotPlan>,
     pub origin: DVec3,
+    pub last_msg: IndirectSolutionMsg,
+    pub base_disp_long_m: f32,
+    pub base_disp_lat_m: f32,
+}
+
+impl CachedIndirectPlan {
+    /// Returns a refreshed `IndirectSolutionMsg` reflecting the live `aim_bloom`.
+    pub fn msg_with_bloom(&self, aim_bloom: f32) -> IndirectSolutionMsg {
+        let bloom = finite_f32(aim_bloom).max(1.0);
+        let mut msg = self.last_msg.clone();
+        msg.aim_bloom = bloom;
+        msg.disp_long_m = (self.base_disp_long_m * bloom).max(0.0);
+        msg.disp_lat_m = (self.base_disp_lat_m * bloom).max(0.0);
+        msg
+    }
 }
 
 /// Single queued projectile inside an active `0x08 Execute` indirect-fire order.
@@ -372,6 +387,7 @@ where
         Some(req.charge_index)
     };
     let target_a = DVec3::from_array(req.target_a);
+    let safe_bloom = finite_f32(aim_bloom).max(1.0);
     let input = IndirectSolveInput {
         origin,
         target: target_a,
@@ -381,7 +397,7 @@ where
         is_deployed,
         jack_disabled,
         fcc_disabled,
-        aim_bloom,
+        aim_bloom: safe_bloom,
     };
 
     let mut solution = solve_indirect_ballistics(spec, shell, &input, &mut obstacle_check);
@@ -460,6 +476,8 @@ where
         })
         .collect();
 
+    let disp_long_m = finite_f32(solution.disp_long_m).max(0.0);
+    let disp_lat_m = finite_f32(solution.disp_lat_m).max(0.0);
     let msg = IndirectSolutionMsg {
         vehicle_id: req.vehicle_id,
         feasible: solution.feasible,
@@ -469,9 +487,9 @@ where
         target_pitch_rad: finite_f32(solution.target_pitch_rad),
         flight_time_s: finite_f32(solution.flight_time_s).max(0.0),
         apex_y: finite_f32(solution.apex_y),
-        disp_long_m: finite_f32(solution.disp_long_m).max(0.0),
-        disp_lat_m: finite_f32(solution.disp_lat_m).max(0.0),
-        aim_bloom: finite_f32(aim_bloom).max(1.0),
+        disp_long_m,
+        disp_lat_m,
+        aim_bloom: safe_bloom,
         obstacle_hit: solution.obstacle_hit.map(|p| p.to_array()),
         mrsi_schedule,
         salvo_first_impact_s: finite_f32(salvo_first_impact_s).max(0.0),
@@ -483,6 +501,9 @@ where
         solution,
         mrsi_shots,
         origin,
+        last_msg: msg.clone(),
+        base_disp_long_m: disp_long_m / safe_bloom,
+        base_disp_lat_m: disp_lat_m / safe_bloom,
     };
     (cached, msg)
 }

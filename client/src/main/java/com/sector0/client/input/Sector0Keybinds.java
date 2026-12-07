@@ -19,6 +19,7 @@ import com.sector0.client.state.VehicleClientEntity;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.Camera;
@@ -202,6 +203,15 @@ public final class Sector0Keybinds {
 					qaTogglePerspective = true;
 				}
 			}
+		}
+		boolean doorSlamPending = false;
+		for (VehicleClientEntity veh : worldState.vehicles()) {
+			if (veh.consumePendingDoorSlamSound()) {
+				doorSlamPending = true;
+			}
+		}
+		if (doorSlamPending && !client.isPaused()) {
+			Sector0ClientMod.audioEngine().playCabDoorClank(client);
 		}
 		if (client.gui.screen() != null || client.isPaused()) {
 			drainAllClicks();
@@ -549,8 +559,13 @@ public final class Sector0Keybinds {
 		float borePitch = Math.clamp((float) Math.toDegrees(-Math.asin(Math.clamp(boreDir[1], -1.0f, 1.0f))), -89.0f, 89.0f);
 		player.setYRot(boreYaw);
 		player.yRotO = boreYaw;
-		player.setXRot(borePitch);
-		player.xRotO = borePitch;
+		boolean fcsIndependentPitch = OpticsState.isFcsIndependentPitch(
+			va.spec(), vehicle.currState(), optics.activeFirstPersonOpticRole(seat.vehicleId())
+		);
+		if (!fcsIndependentPitch) {
+			player.setXRot(borePitch);
+			player.xRotO = borePitch;
+		}
 		optics.setGunnerLeadDeg(0.0f, 0.0f);
 	}
 
@@ -605,7 +620,11 @@ public final class Sector0Keybinds {
 				new ClipContext(clipStart, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
 			);
 			Vec3 blockHit = hit.getType() != HitResult.Type.MISS ? hit.getLocation() : null;
-			Vec3 target = resolveThirdPersonAimWorld(turretPivot, cleanDir, blockHit);
+			Vec3 nearestHit = pickNearestAimHit(
+				clipStart, cleanDir, blockHit, VehicleInputController.MAX_AIM_DISTANCE_M - 1.5,
+				seat.vehicleId(), worldState, assets, Sector0WorldRenderer.frameTimeNs()
+			);
+			Vec3 target = resolveThirdPersonAimWorld(turretPivot, cleanDir, nearestHit);
 			return VehicleInputController.sanitizeAimWorld(
 				new float[] {(float) target.x, (float) target.y, (float) target.z}
 			);
@@ -623,7 +642,12 @@ public final class Sector0Keybinds {
 			BlockHitResult hit = client.level.clip(
 				new ClipContext(clipStart, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
 			);
-			Vec3 target = hit.getType() != HitResult.Type.MISS ? hit.getLocation() : end;
+			Vec3 blockHit = hit.getType() != HitResult.Type.MISS ? hit.getLocation() : null;
+			Vec3 nearestHit = pickNearestAimHit(
+				clipStart, dir, blockHit, VehicleInputController.MAX_AIM_DISTANCE_M - 1.5,
+				seat.vehicleId(), worldState, assets, Sector0WorldRenderer.frameTimeNs()
+			);
+			Vec3 target = nearestHit != null ? nearestHit : end;
 			return VehicleInputController.sanitizeAimWorld(
 				new float[] {(float) target.x, (float) target.y, (float) target.z}
 			);
@@ -648,6 +672,29 @@ public final class Sector0Keybinds {
 		return VehicleInputController.sanitizeAimWorld(
 			new float[] {(float) target.x, (float) target.y, (float) target.z}
 		);
+	}
+
+	static Vec3 pickNearestAimHit(
+		Vec3 clipStart,
+		Vec3 dir,
+		Vec3 blockHit,
+		double maxDist,
+		int excludeVehicleId,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		long frameTimeNs
+	) {
+		Vec3 normDir = normalizeOrForward(dir);
+		double limitDist = blockHit != null ? Math.min(maxDist, clipStart.distanceTo(blockHit)) : maxDist;
+		OptionalDouble vehDist = VehicleCollisionHelper.raycastOtherVehicleDistance(
+			clipStart.x, clipStart.y, clipStart.z,
+			normDir.x, normDir.y, normDir.z,
+			limitDist, excludeVehicleId, worldState, assets, frameTimeNs
+		);
+		if (vehDist.isPresent() && vehDist.getAsDouble() < limitDist) {
+			return clipStart.add(normDir.scale(vehDist.getAsDouble()));
+		}
+		return blockHit;
 	}
 
 	static Vec3 resolveThirdPersonAimWorld(Vec3 turretPivot, Vec3 cleanDir, Vec3 blockHit) {

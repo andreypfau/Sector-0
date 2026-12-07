@@ -3,6 +3,7 @@ package com.sector0.client.mixin;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState;
+import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.render.Sector0ShaderBridge;
@@ -47,7 +48,8 @@ public abstract class GameRendererMixin {
 	private void sector0$applyOpticsPostEffect(DeltaTracker deltaTracker, CallbackInfo ci) {
 		boolean flirActive = false;
 		boolean nvgActive = false;
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
+		if (!strategicActive && Sector0ClientMod.worldState().localSeat().isPresent()) {
 			OpticsState optics = Sector0ClientMod.opticsState();
 			OpticDef activeOptic = Sector0ClientMod.inputController().currentOptic().orElse(null);
 			if (optics.isFlirActive() && OpticPostEffectController.flirProfile(activeOptic).flirAvailable()) {

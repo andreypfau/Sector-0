@@ -4,6 +4,7 @@ import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.render.Sector0ShaderConfig.ShaderTier;
 import com.sector0.client.vfx.ConcussionController;
 import java.util.Arrays;
@@ -321,9 +322,11 @@ public final class Sector0ShaderBridge {
 		float bloomStr = (Sector0ShaderConfig.bloomEnabled() && tier.hasBloomPass())
 			? (tier == ShaderTier.HIGH ? 0.62f : 0.48f)
 			: 0.0f;
-		float hazeStr = Sector0ShaderConfig.atmosphereEnabled()
-			? (tier == ShaderTier.HIGH ? 1.0f : (tier == ShaderTier.MEDIUM ? 0.85f : 0.65f))
-			: 0.0f;
+		float hazeStr = effectiveHazeStrength(
+			tier,
+			Sector0ShaderConfig.atmosphereEnabled(),
+			ArtilleryStrategicCamera.shared().isActive()
+		);
 		float tonemapStr = Sector0ShaderConfig.atmosphereEnabled() ? 1.0f : 0.0f;
 		float volSteps = (Sector0ShaderConfig.dynamicLightsEnabled() && frameHasValidCamera)
 			? tier.volumetricSteps()
@@ -382,6 +385,14 @@ public final class Sector0ShaderBridge {
 			float concWobble = enclosed ? 0.0f : Math.clamp(concIntensity, 0.0f, 1.0f);
 			out.putVec4(concIntensity, concFlash, concElapsed, concWobble);
 		}
+	}
+
+	static float effectiveHazeStrength(ShaderTier tier, boolean atmosphereEnabled, boolean strategicCameraActive) {
+		if (!atmosphereEnabled || tier == null) {
+			return 0.0f;
+		}
+		float base = tier == ShaderTier.HIGH ? 1.0f : (tier == ShaderTier.MEDIUM ? 0.85f : 0.65f);
+		return strategicCameraActive ? base * 0.15f : base;
 	}
 
 	static int selectTopLights(int cap) {

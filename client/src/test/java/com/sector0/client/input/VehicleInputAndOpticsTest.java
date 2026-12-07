@@ -1629,7 +1629,7 @@ class VehicleInputAndOpticsTest {
 		assertFalse(grad.leftDoorTargetOpen(), "exterior gunner_override seat must not toggle cab doors");
 		world.setLocalSeat(61, "driver_main");
 
-		// Exit via E -> swings left door open (no duplicate cab door sound) and auto-closes after 1.2 s.
+		// Door-first cab exit: pressing E while driver's left door is CLOSED must NOT exit and must show [F] Сначала откройте дверь!
 		grad.setCabDoorOpen(true, false);
 		sent.clear();
 		controller.tick(
@@ -1639,19 +1639,51 @@ class VehicleInputAndOpticsTest {
 				.build(),
 			2000L
 		);
-		assertTrue(world.localSeat().isEmpty());
-		assertTrue(grad.leftDoorTargetOpen(), "exiting cabbed vehicle must swing door open");
-		assertFalse(controller.consumePendingCabDoorSound(),
-			"exit must not emit duplicate HATCH_CLANK (checkSeatTransition plays it)");
-		grad.stepDoorAnimations(0.40f, 2400L);
-		assertEquals(1.0f, grad.leftDoorProgress(), 1e-5f);
-		grad.stepDoorAnimations(0.05f, 3250L); // > 2000 + 1200 ms -> auto-close triggers
-		assertFalse(grad.leftDoorTargetOpen(), "exit door must auto-close after 1.2 s");
-		grad.stepDoorAnimations(0.40f, 3650L);
+		assertTrue(world.localSeat().isPresent(), "pressing E with closed cab door must NOT exit vehicle");
+		assertFalse(sent.stream().anyMatch(SeatAction.class::isInstance), "closed cab door must not send SeatAction EXIT");
+		assertEquals("[F] Сначала откройте дверь",
+			VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, driverSeat, optics, 0.0f, "F", true, 2050L).orElseThrow());
+		assertTrue(VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, driverSeat, optics, 0.0f, "F", true, 3700L).isEmpty(),
+			"exit hint must expire after 1.6 s");
+
+		// Press F to open left door -> hint clears and pressing E now exits strictly on hull-local LEFT (-X) beside cab, leaving door open!
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.cabDoorsPressed(true)
+				.build(),
+			2100L
+		);
+		assertTrue(grad.isCabDoorOpen(true));
+		assertTrue(controller.consumePendingCabDoorSound());
+		assertTrue(VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, driverSeat, optics, 0.0f, "F", true, 2120L).isEmpty());
+		grad.stepDoorAnimations(0.45f, 2550L);
+		assertTrue(grad.leftDoorProgress() > 0.70f, "manual open impulse should swing door wide open");
+
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.enterExitPressed(true)
+				.build(),
+			2600L
+		);
+		assertTrue(world.localSeat().isEmpty(), "pressing E with open cab door must exit cleanly");
+		SeatAction exitLeft = assertInstanceOf(SeatAction.class, sent.getFirst());
+		assertEquals(SeatActionKind.EXIT, exitLeft.kind());
+		double[] driverExitPos = controller.consumePendingExitPos().orElseThrow();
+		assertTrue(driverExitPos[0] < -2.0, "driver_main must exit on hull-local LEFT (-X), got x=" + driverExitPos[0]);
+		assertEquals(-19.5 / 16.0, driverExitPos[2], 1e-4, "driver_main exit Z must align with cab seat Z");
+		assertTrue(grad.isCabDoorOpen(true), "exited cab door must remain open (unlatched, no forced auto-close)");
+		grad.stepDoorAnimations(0.40f, 4500L);
+		assertTrue(grad.leftDoorProgress() > 0.50f, "open cab door stays open on level parked truck until bumped/closed or driven");
+		grad.setCabDoorOpen(true, false);
+		grad.stepDoorAnimations(0.40f, 4900L);
 		assertEquals(0.0f, grad.leftDoorProgress(), 1e-5f);
+		assertTrue(grad.consumePendingDoorSlamSound(), "manual door close reaching latch must trigger slam clank");
 
 		// Standing on RIGHT side of Grad (+X hull = commander side): F opens door_right, RMB boards commander_sight!
-		world.apply(new SeatOccupancy(61, List.of()), 3700L);
+		world.apply(new SeatOccupancy(61, List.of()), 5000L);
 		sent.clear();
 		controller.tick(
 			InputSnapshot.builder()
@@ -1660,7 +1692,7 @@ class VehicleInputAndOpticsTest {
 				.explicitLookTargetVehicleId(61)
 				.cabDoorsPressed(true)
 				.build(),
-			3750L
+			5050L
 		);
 		assertTrue(grad.isCabDoorOpen(false));
 		assertFalse(grad.isCabDoorOpen(true));
@@ -1673,16 +1705,75 @@ class VehicleInputAndOpticsTest {
 				.explicitLookTargetVehicleId(61)
 				.rmbBoardPressed(true)
 				.build(),
-			3800L
+			5100L
 		);
 		SeatAction enterRight = assertInstanceOf(SeatAction.class, sent.getFirst());
 		assertEquals(SeatActionKind.ENTER, enterRight.kind());
 		assertEquals("commander_sight", enterRight.seatId());
 		assertFalse(grad.rightDoorTargetOpen(), "boarding right seat must close right door");
+		world.apply(new SeatOccupancy(61, List.of(new SeatOccupantEntry("commander_sight", LOCAL_PLAYER_ID))), 5120L);
+
+		// Commander_sight exit blocked while right door is closed, succeeds once open, and exits on hull-local RIGHT (+X)!
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.enterExitPressed(true)
+				.build(),
+			5150L
+		);
+		assertTrue(world.localSeat().isPresent(), "commander_sight exit must be blocked while right door is closed");
+		assertEquals("[F] Сначала откройте дверь",
+			VehicleInputController.computeInsideCabDoorPrompt(grad, gradAssets, commanderSeat, optics, 0.0f, "F", true, 5160L).orElseThrow());
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.cabDoorsPressed(true)
+				.build(),
+			5200L
+		);
+		assertTrue(grad.isCabDoorOpen(false), "F in commander_sight must open RIGHT door");
+		assertFalse(grad.isCabDoorOpen(true), "F in commander_sight must not open LEFT door");
+		sent.clear();
+		controller.tick(
+			InputSnapshot.builder()
+				.localPlayerEntityId(LOCAL_PLAYER_ID)
+				.enterExitPressed(true)
+				.build(),
+			5250L
+		);
+		assertTrue(world.localSeat().isEmpty(), "commander_sight must exit once right door is open");
+		double[] cmdExitPos = controller.consumePendingExitPos().orElseThrow();
+		assertTrue(cmdExitPos[0] > 2.0, "commander_sight must exit on hull-local RIGHT (+X), got x=" + cmdExitPos[0]);
+		assertEquals(-19.5 / 16.0, cmdExitPos[2], 1e-4, "commander_sight exit Z must align with cab seat Z");
+
+		// HIMARS center seat (gunner_override, seatPos.x == 0) uses LEFT door and exits on hull-local LEFT (-X).
+		world.apply(new VehicleSpawn(63, "m142_himars", new double[] {0.0, 64.0, 0.0}, 0f, 0f, 0f, 0f, 0f, 0f, 0f), 5300L);
+		var himars = world.vehicle(63).orElseThrow();
+		var himarsAssets = assets.get("m142_himars");
+		world.setLocalSeat(63, "gunner_override");
+		controller.tick(
+			InputSnapshot.builder().localPlayerEntityId(LOCAL_PLAYER_ID).enterExitPressed(true).build(),
+			5350L
+		);
+		assertTrue(world.localSeat().isPresent(), "HIMARS center cab seat exit must require open left door");
+		controller.tick(
+			InputSnapshot.builder().localPlayerEntityId(LOCAL_PLAYER_ID).cabDoorsPressed(true).build(),
+			5400L
+		);
+		assertTrue(himars.isCabDoorOpen(true), "HIMARS center seat (seatPos.x == 0) must open left door");
+		controller.tick(
+			InputSnapshot.builder().localPlayerEntityId(LOCAL_PLAYER_ID).enterExitPressed(true).build(),
+			5450L
+		);
+		assertTrue(world.localSeat().isEmpty());
+		double[] himarsCenterExit = controller.consumePendingExitPos().orElseThrow();
+		assertTrue(himarsCenterExit[0] < -2.0, "HIMARS center seat must exit on hull-local LEFT (-X), got x=" + himarsCenterExit[0]);
+		assertEquals(-40.5 / 16.0, himarsCenterExit[2], 1e-4);
 
 		// Shared-key collision check: if player binds enterExit & cabDoors to the SAME key, pressing that key while
 		// outside an open door CLOSES the door instead of boarding, and inside cab suppresses the conflicting prompt!
-		world.apply(new SeatOccupancy(61, List.of()), 3900L);
+		world.apply(new SeatOccupancy(61, List.of()), 5500L);
 		grad.setCabDoorOpen(true, true);
 		sent.clear();
 		controller.tick(
@@ -1694,7 +1785,7 @@ class VehicleInputAndOpticsTest {
 				.cabDoorsPressed(true)
 				.enterExitSharesCabDoorsKey(true)
 				.build(),
-			3950L
+			5550L
 		);
 		assertTrue(sent.isEmpty(), "shared enterExit+cabDoors key on open door must close door rather than board");
 		assertFalse(grad.leftDoorTargetOpen(), "shared enterExit+cabDoors key must toggle open door closed");
@@ -1702,13 +1793,13 @@ class VehicleInputAndOpticsTest {
 		assertFalse(controller.isInsideCabDoorPromptAllowed(grad),
 			"shared enterExit+cabDoors key must hide conflicting inside-cab door prompt");
 		assertTrue(VehicleInputController.computeInsideCabDoorPrompt(
-			grad, gradAssets, driverSeat, optics, 50.0f, "F", controller.isInsideCabDoorPromptAllowed(grad)
+			grad, gradAssets, driverSeat, optics, 50.0f, "F", controller.isInsideCabDoorPromptAllowed(grad), 5560L
 		).isEmpty());
 
 		// Shared FPE+cabDoors conflict hides inside-cab door prompt only when vehicle is actively burning.
 		controller.setKeyConflicts(false, true);
 		assertTrue(controller.isInsideCabDoorPromptAllowed(grad));
-		world.apply(stateWithFlags(61, 50, Sector0Flags.FLAG_FIRE_ACTIVE), 4000L);
+		world.apply(stateWithFlags(61, 50, Sector0Flags.FLAG_FIRE_ACTIVE), 5600L);
 		assertFalse(controller.isInsideCabDoorPromptAllowed(grad),
 			"burning vehicle with shared FPE+cabDoors key must hide inside-cab door prompt");
 		controller.setKeyConflicts(false, false);
@@ -1718,7 +1809,7 @@ class VehicleInputAndOpticsTest {
 			new SeatOccupantEntry("driver_main", 201),
 			new SeatOccupantEntry("gunner_override", 202),
 			new SeatOccupantEntry("commander_sight", 203)
-		)), 4050L);
+		)), 5650L);
 		grad.setCabDoorOpen(true, true);
 		controller.tick(
 			InputSnapshot.builder()
@@ -1726,9 +1817,49 @@ class VehicleInputAndOpticsTest {
 				.playerPos(-2.5, 64.0, -1.5)
 				.explicitLookTargetVehicleId(61)
 				.build(),
-			4100L
+			5700L
 		);
 		assertEquals("[F] Закрыть дверь", controller.enterablePrompt().orElseThrow());
+	}
+
+	@Test
+	void thirdPersonAimRayPicksNearestEnemyVehicleObbOverGroundBehindIt() {
+		ClientWorldState world = new ClientWorldState();
+		long tNs = 10_000_000_000L;
+		world.apply(spawnAbrams(1, 0.0, 64.0, 0.0), 10_000L, tNs);
+		world.apply(spawnAbrams(2, 0.0, 64.0, -60.0), 10_000L, tNs);
+		VehicleAssetRegistry assets = new VehicleAssetRegistry();
+
+		Vec3 orbitPivot = new Vec3(0.0, 67.5, 0.0);
+		Vec3 turretPivot = new Vec3(0.0, 66.25, 0.0);
+		// Aim directly through the enemy Abrams at z=-60 (y~65.5); terrain block clip passes through to ground behind at z=-105.
+		Vec3 targetOnEnemy = new Vec3(0.0, 65.5, -60.0);
+		Vec3 aimDir = targetOnEnemy.subtract(orbitPivot).normalize();
+		Vec3 clipStart = orbitPivot.add(aimDir.scale(1.5));
+		double tGround = (64.0 - orbitPivot.y) / aimDir.y;
+		Vec3 groundBehind = orbitPivot.add(aimDir.scale(tGround));
+
+		Vec3 nearestHit = Sector0Keybinds.pickNearestAimHit(
+			clipStart, aimDir, groundBehind, VehicleInputController.MAX_AIM_DISTANCE_M - 1.5,
+			1, world, assets, tNs
+		);
+		assertTrue(nearestHit.z > -65.0 && nearestHit.z < -55.0,
+			"3P aim ray must hit enemy vehicle OBB near z=-60 instead of ground at z=" + groundBehind.z + ", got " + nearestHit);
+
+		// Verify aiming from turretPivot through nearestHit passes right onto the enemy tank instead of falling short!
+		Vec3 aimWorld = Sector0Keybinds.resolveThirdPersonAimWorld(turretPivot, aimDir, nearestHit);
+		Vec3 turretRay = aimWorld.subtract(turretPivot).normalize();
+		double yAtEnemy = turretPivot.y + turretRay.y * (60.0 / Math.abs(turretRay.z));
+		assertTrue(yAtEnemy > 64.8 && yAtEnemy < 66.5,
+			"turret aim ray through vehicle OBB hit must intersect enemy hull height at z=-60, got y=" + yAtEnemy);
+
+		// Closer wall in front of enemy (z=-25) still wins over farther enemy tank at z=-60.
+		Vec3 closeWallHit = orbitPivot.add(aimDir.scale(25.0));
+		Vec3 wallWinner = Sector0Keybinds.pickNearestAimHit(
+			clipStart, aimDir, closeWallHit, VehicleInputController.MAX_AIM_DISTANCE_M - 1.5,
+			1, world, assets, tNs
+		);
+		assertEquals(closeWallHit.z, wallWinner.z, 1e-4, "closer terrain block hit must beat farther enemy vehicle OBB");
 	}
 
 	@Test

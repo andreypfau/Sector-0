@@ -520,7 +520,7 @@ fn deploy_fsm_handles_speed_gate_exact_timings_locks_jack_damage_and_pzh_none() 
         "deployed recoil rock ({peak_pitch_deploy}) should be much smaller than mobile ({peak_pitch_mobile})"
     );
 
-    // 6. HIMARS launcher_boom floor ruling: lifts to >= 12 deg when deployed, stows to 0 deg when undeployed.
+    // 6. HIMARS launcher_boom floor ruling: lifts to >= 6 deg when deployed, stows to 0 deg when undeployed.
     let mut himars_deploy = DeployRuntimeState::default();
     let mut himars_turret = TurretState::default();
     // Cannot fire undeployed.
@@ -544,8 +544,8 @@ fn deploy_fsm_handles_speed_gate_exact_timings_locks_jack_damage_and_pzh_none() 
         }
     }
     assert!(
-        himars_turret.pitch_rad >= 12.0_f32.to_radians() - 1e-4,
-        "HIMARS launcher_boom must lift to >= 12 deg when deployed (got {} deg)",
+        himars_turret.pitch_rad >= 6.0_f32.to_radians() - 1e-4,
+        "HIMARS launcher_boom must lift to >= 6 deg when deployed (got {} deg)",
         himars_turret.pitch_rad.to_degrees()
     );
 

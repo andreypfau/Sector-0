@@ -554,9 +554,9 @@ pub(crate) fn process_explosions(
                 }
             }
 
-            // Apply HE / HEAT blast splash to living ragdoll NPCs with voxel LOS occlusion.
+            // Apply HE / HEAT blast splash to living ragdoll NPCs and non-obliterated corpses with voxel LOS occlusion.
             for mut npc in &mut ragdoll_npcs {
-                if npc.is_dead() {
+                if npc.is_obliterated() {
                     continue;
                 }
                 let torso_y = if matches!(
@@ -574,7 +574,13 @@ pub(crate) fn process_explosions(
                 }
                 let occluding =
                     count_occluding_voxels(&view, &blocks, &tick_broken.0, req.center, torso, 3);
-                apply_blast_splash_to_npc(&mut npc, req.center, req.blast_radius_m, occluding);
+                apply_blast_splash_to_npc(
+                    &mut npc,
+                    req.center,
+                    req.blast_radius_m,
+                    req.blast_power,
+                    occluding,
+                );
             }
         }
     }

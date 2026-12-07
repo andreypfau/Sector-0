@@ -27,8 +27,8 @@ public final class VehicleRigSolver {
 	private static final float CRANE_SWING_DEG = 12.0f;
 	private static final float CRANE_LIFT_U = 2.0f;
 	private static final float POD_SWAP_LIFT_U = 4.0f;
-	private static final float STEERING_WHEEL_MAX_SPIN_DEG = 115.0f;
-	private static final float CAB_DOOR_MAX_SWING_DEG = 70.0f;
+	private static final float STEERING_WHEEL_MAX_SPIN_DEG = 260.0f;
+	private static final float CAB_DOOR_MAX_SWING_DEG = 75.0f;
 
 	private record BoneMotion(
 		float offsetX,
@@ -255,7 +255,7 @@ public final class VehicleRigSolver {
 	}
 
 	/**
-	 * Maps live front-wheel steering angle to local Z steering-wheel spin (up to +/-115 deg at full lock).
+	 * Maps live front-wheel steering angle to local Z steering-wheel spin (up to +/-260 deg at full lock).
 	 * Positive {@code steerAngleRad} (right turn) produces positive local Z spin (clockwise right after X-mirror).
 	 */
 	public static float computeSteeringWheelSpinZRad(VehicleSpec spec, float steerAngleRad) {
@@ -303,13 +303,13 @@ public final class VehicleRigSolver {
 		float leftDoorProgress,
 		float rightDoorProgress
 	) {
-		float leftS = smoothstepPhase(leftDoorProgress, 0.0f, 1.0f);
-		if (leftS > 0.0f) {
-			addMotion(map, "door_left", 0.0f, 0.0f, 0.0f, (float) Math.toRadians(CAB_DOOR_MAX_SWING_DEG * leftS), 0.0f, 0.0f);
+		float leftP = Float.isFinite(leftDoorProgress) ? Math.clamp(leftDoorProgress, 0.0f, 1.0f) : 0.0f;
+		if (leftP > 0.0f) {
+			addMotion(map, "door_left", 0.0f, 0.0f, 0.0f, (float) Math.toRadians(CAB_DOOR_MAX_SWING_DEG * leftP), 0.0f, 0.0f);
 		}
-		float rightS = smoothstepPhase(rightDoorProgress, 0.0f, 1.0f);
-		if (rightS > 0.0f) {
-			addMotion(map, "door_right", 0.0f, 0.0f, 0.0f, (float) Math.toRadians(-CAB_DOOR_MAX_SWING_DEG * rightS), 0.0f, 0.0f);
+		float rightP = Float.isFinite(rightDoorProgress) ? Math.clamp(rightDoorProgress, 0.0f, 1.0f) : 0.0f;
+		if (rightP > 0.0f) {
+			addMotion(map, "door_right", 0.0f, 0.0f, 0.0f, (float) Math.toRadians(-CAB_DOOR_MAX_SWING_DEG * rightP), 0.0f, 0.0f);
 		}
 	}
 

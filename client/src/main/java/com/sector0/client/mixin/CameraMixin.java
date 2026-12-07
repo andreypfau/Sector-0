@@ -5,7 +5,9 @@ import com.sector0.client.input.CameraShakeController.ShakeOffset;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
 import com.sector0.client.input.VehicleCollisionHelper;
+import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
@@ -159,6 +161,7 @@ public abstract class CameraMixin {
 			.orElse(1.0f);
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat == null) {
+			ArtilleryStrategicCamera.shared().deactivate();
 			sector0$hasSmoothPivot = false;
 			sector0$lastVehicleId = Integer.MIN_VALUE;
 			sector0$lastSeatId = "";
@@ -183,6 +186,7 @@ public abstract class CameraMixin {
 		}
 		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
 		if (vehicle == null || vehicle.isKnockedOut()) {
+			ArtilleryStrategicCamera.shared().deactivate();
 			sector0$hasSmoothPivot = false;
 			sector0$wasInBoresightOptic = false;
 			sector0$wasInFirstPersonCab = false;
@@ -216,6 +220,31 @@ public abstract class CameraMixin {
 		float concussion = seatEnclosed ? 0.0f : ConcussionController.shared().intensity();
 		ShakeOffset shake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussion, aimSwayMult);
 
+		ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
+		if (stratCam.isActive()) {
+			stratCam.stepSmoothing(dtS);
+			int renderDist = this.minecraft.options != null
+				? this.minecraft.options.getEffectiveRenderDistance()
+				: 12;
+			double maxSectionTopY = this.level != null
+				? ArtilleryStrategicCamera.maxSectionTopBlockY(this.level.getMaxSectionY())
+				: 320.0;
+			ArtilleryStrategicCamera.CameraPose pose = stratCam.computeCameraPose(
+				interp.x(), interp.z(),
+				interp.x(), interp.z(),
+				renderDist,
+				maxSectionTopY
+			);
+			this.setRotation(pose.yawDeg(), pose.pitchDeg());
+			this.setPosition(pose.x(), pose.y(), pose.z());
+			this.detached = true;
+			sector0$hasSmoothPivot = false;
+			sector0$wasInBoresightOptic = false;
+			sector0$wasInFirstPersonCab = false;
+			optics.setGunnerLeadDeg(0.0f, 0.0f);
+			return;
+		}
+
 		if (optics.firstPersonOptics()) {
 			sector0$hasSmoothPivot = false;
 			sector0$wasInFirstPersonCab = false;
@@ -243,9 +272,15 @@ public abstract class CameraMixin {
 			if (renderOptic != null && (opticRole == FirstPersonOpticRole.GUNNER || opticRole == FirstPersonOpticRole.RCWS)) {
 				// Lock 1st-person gun sight to the stabilized boresight axis and clamp player aim lead
 				// directly to +/-18 deg yaw / +/-12 deg pitch so mouse movement can never wind past +/-180 deg.
+				// For LRF-zeroed slow-velocity / artillery FCS sights, decouple scope pitch from barrel elevation
+				// (independent mirror sight) so pressing V elevates the barrel without pitching the reticle into the sky.
 				float[] boreDir = interp.toWorldDirection(renderOptic.parentBone(), new float[] {0.0f, 0.0f, -1.0f});
 				float boreYaw = (float) Math.toDegrees(Math.atan2(-boreDir[0], boreDir[2]));
 				float borePitch = (float) Math.toDegrees(-Math.asin(Math.clamp(boreDir[1], -1.0f, 1.0f)));
+
+				boolean fcsIndependentPitch = OpticsState.isFcsIndependentPitch(
+					va.spec(), vehicle.currState(), opticRole
+				);
 
 				boolean enteringBoresight = !sector0$wasInBoresightOptic || seatChanged;
 				sector0$wasInBoresightOptic = true;
@@ -257,32 +292,45 @@ public abstract class CameraMixin {
 				// Always align entity look to current boresight on scope entry so 3rd-person camera height
 				// parallax (downward xRot) never pulls the barrel downward on the first scoped ticks.
 				if (enteringBoresight) {
-					float snappedPitch = Math.clamp(borePitch, -89.0f, 89.0f);
 					this.entity.setYRot(boreYaw);
 					this.entity.yRotO = boreYaw;
-					this.entity.setXRot(snappedPitch);
-					this.entity.xRotO = snappedPitch;
 					leadYaw = 0.0f;
-					leadPitch = 0.0f;
+					if (!fcsIndependentPitch) {
+						float snappedPitch = Math.clamp(borePitch, -89.0f, 89.0f);
+						this.entity.setXRot(snappedPitch);
+						this.entity.xRotO = snappedPitch;
+						leadPitch = 0.0f;
+					}
 				}
 
 				float clampedLeadYaw = Math.clamp(leadYaw, -OpticsState.MAX_GUNNER_LEAD_YAW_DEG, OpticsState.MAX_GUNNER_LEAD_YAW_DEG);
-				float clampedLeadPitch = Math.clamp(leadPitch, -OpticsState.MAX_GUNNER_LEAD_PITCH_DEG, OpticsState.MAX_GUNNER_LEAD_PITCH_DEG);
 				if (Math.abs(leadYaw - clampedLeadYaw) > 1e-3f) {
 					float snappedYaw = boreYaw + clampedLeadYaw;
 					this.entity.setYRot(snappedYaw);
 					this.entity.yRotO = snappedYaw;
 				}
-				float clampedPitchWorld = Math.clamp(borePitch + clampedLeadPitch, -89.0f, 89.0f);
-				if (Math.abs(this.entity.getXRot() - clampedPitchWorld) > 1e-3f) {
-					this.entity.setXRot(clampedPitchWorld);
-					this.entity.xRotO = clampedPitchWorld;
-					clampedLeadPitch = clampedPitchWorld - borePitch;
+				if (fcsIndependentPitch) {
+					// Independent mirror sight: keep player LOS pitch decoupled from elevated artillery barrel.
+					float clampedLosPitch = Math.clamp(this.entity.getXRot(), -89.0f, 89.0f);
+					if (Math.abs(this.entity.getXRot() - clampedLosPitch) > 1e-3f) {
+						this.entity.setXRot(clampedLosPitch);
+						this.entity.xRotO = clampedLosPitch;
+					}
+					optics.setGunnerLeadDeg(clampedLeadYaw, 0.0f);
+					camYaw = boreYaw;
+					camPitch = Math.clamp(viewPitch, -89.0f, 89.0f);
+				} else {
+					float clampedLeadPitch = Math.clamp(leadPitch, -OpticsState.MAX_GUNNER_LEAD_PITCH_DEG, OpticsState.MAX_GUNNER_LEAD_PITCH_DEG);
+					float clampedPitchWorld = Math.clamp(borePitch + clampedLeadPitch, -89.0f, 89.0f);
+					if (Math.abs(this.entity.getXRot() - clampedPitchWorld) > 1e-3f) {
+						this.entity.setXRot(clampedPitchWorld);
+						this.entity.xRotO = clampedPitchWorld;
+						clampedLeadPitch = clampedPitchWorld - borePitch;
+					}
+					optics.setGunnerLeadDeg(clampedLeadYaw, clampedLeadPitch);
+					camYaw = boreYaw;
+					camPitch = Math.clamp(borePitch, -89.0f, 89.0f);
 				}
-				optics.setGunnerLeadDeg(clampedLeadYaw, clampedLeadPitch);
-
-				camYaw = boreYaw;
-				camPitch = Math.clamp(borePitch, -89.0f, 89.0f);
 			} else {
 				sector0$wasInBoresightOptic = false;
 				optics.setGunnerLeadDeg(0.0f, 0.0f);
@@ -427,6 +475,10 @@ public abstract class CameraMixin {
 			return;
 		}
 		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
+			return;
+		}
+		if (ArtilleryStrategicCamera.shared().isActive()) {
+			cir.setReturnValue(ArtilleryStrategicCamera.STRATEGIC_FOV_DEG);
 			return;
 		}
 		OpticsState optics = Sector0ClientMod.opticsState();

@@ -5,7 +5,11 @@ import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.model.VehicleSpec.SeatRole;
+import com.sector0.client.model.VehicleSpec.ShellDef;
+import com.sector0.client.model.VehicleSpec.VehicleClass;
+import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
+import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import java.util.List;
 import java.util.Locale;
 
@@ -354,6 +358,48 @@ public final class OpticsState {
 		} else if (opticMode == OpticMode.NVG && !optic.hasNvg()) {
 			opticMode = OpticMode.NORMAL;
 		}
+	}
+
+	/**
+	 * Returns {@code true} when 1st-person gunner optics should act as an independent mirror sight
+	 * (decoupled pitch from elevated artillery / rocket / multi-charge barrel during active LRF zeroing).
+	 */
+	public static boolean isFcsIndependentPitch(
+		VehicleSpec spec,
+		VehicleState state,
+		FirstPersonOpticRole opticRole
+	) {
+		if (opticRole != FirstPersonOpticRole.GUNNER || spec == null || state == null) {
+			return false;
+		}
+		boolean lrfActive = state.lrfDistanceM().filter(d -> Float.isFinite(d) && d > 1.0f).isPresent()
+			|| state.lrfZeroM().filter(d -> Float.isFinite(d) && d > 1.0f).isPresent();
+		if (!lrfActive) {
+			return false;
+		}
+		if (spec.vehicleClass() != VehicleClass.MBT) {
+			return true;
+		}
+		ShellDef shell = resolvePrimaryShell(spec, state);
+		return shell != null && (!shell.propellantCharges().isEmpty() || shell.rocketMotor() != null);
+	}
+
+	private static ShellDef resolvePrimaryShell(VehicleSpec spec, VehicleState curr) {
+		WeaponDef primary = null;
+		for (WeaponDef w : spec.weapons()) {
+			if (w.role().isPrimary()) {
+				primary = w;
+				break;
+			}
+		}
+		if (primary == null || primary.ammoIds().isEmpty()) {
+			return null;
+		}
+		int slot = curr != null
+			? (curr.loadedAmmoSlot() >= 0 ? curr.loadedAmmoSlot() : curr.selectedAmmoSlot())
+			: 0;
+		int idx = Math.clamp(slot, 0, primary.ammoIds().size() - 1);
+		return spec.findShell(primary.ammoIds().get(idx)).orElse(null);
 	}
 
 	public void resetAll() {

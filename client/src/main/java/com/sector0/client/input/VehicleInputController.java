@@ -403,18 +403,30 @@ public final class VehicleInputController {
 
 		if (input.enterExitPressed()) {
 			SeatBinding seat = seatOpt.get();
-			worldState.vehicle(seat.vehicleId()).ifPresent(v -> {
-				pendingExitPos = computeLocalExitPosition(v);
-				VehicleAssets va = resolveAssets(v.specId());
-				SeatDef exitSeatDef = va == null ? null : va.spec().findSeat(seat.seatId()).orElse(null);
-				if (hasCabDoors(va) && OpticsState.hasCabInterior(va, exitSeatDef)) {
-					boolean leftDoor = !"commander_sight".equals(seat.seatId());
-					v.swingCabDoorForExit(leftDoor, nowMs);
+			VehicleClientEntity exitVeh = worldState.vehicle(seat.vehicleId()).orElse(null);
+			VehicleAssets exitAssets = exitVeh != null ? resolveAssets(exitVeh.specId()) : null;
+			SeatDef exitSeatDef = exitAssets == null ? null : exitAssets.spec().findSeat(seat.seatId()).orElse(null);
+			boolean cabDoorExit = exitVeh != null
+				&& hasCabDoors(exitAssets)
+				&& OpticsState.hasCabInterior(exitAssets, exitSeatDef);
+			boolean leftDoor = isLeftCabDoorSeat(exitSeatDef, seat.seatId());
+			if (cabDoorExit && !exitVeh.isCabDoorOpen(leftDoor)) {
+				if (!input.cabDoorsPressed()) {
+					exitVeh.triggerCabDoorExitHint(nowMs);
 				}
-			});
-			sink.accept(new SeatAction(SeatActionKind.EXIT, seat.vehicleId(), seat.seatId()));
-			unseatAndReset();
-			return;
+			} else {
+				if (exitVeh != null) {
+					exitVeh.clearCabDoorExitHint();
+					VehicleSpec exitSpec = exitAssets != null ? exitAssets.spec() : null;
+					pendingExitPos = computeLocalExitPosition(exitVeh, exitSpec, seat.seatId());
+					if (cabDoorExit) {
+						exitVeh.swingCabDoorForExit(leftDoor, nowMs);
+					}
+				}
+				sink.accept(new SeatAction(SeatActionKind.EXIT, seat.vehicleId(), seat.seatId()));
+				unseatAndReset();
+				return;
+			}
 		}
 
 		SeatBinding seat = seatOpt.get();
@@ -429,7 +441,7 @@ public final class VehicleInputController {
 		SeatDef preSwitchSeatDef = spec == null ? null : spec.findSeat(seat.seatId()).orElse(null);
 
 		if (input.cabDoorsPressed() && hasCabDoors(vehicleAssets) && OpticsState.hasCabInterior(vehicleAssets, preSwitchSeatDef)) {
-			boolean leftDoor = !"commander_sight".equals(seat.seatId());
+			boolean leftDoor = isLeftCabDoorSeat(preSwitchSeatDef, seat.seatId());
 			vehicle.toggleCabDoor(leftDoor);
 			pendingCabDoorSound = true;
 		}
@@ -775,9 +787,17 @@ public final class VehicleInputController {
 		return -InterpolationMath.wrapDegrees(playerYawDeg - hullYawDeg);
 	}
 
+	public static boolean isLeftCabDoorSeat(SeatDef seatDef, String seatId) {
+		if (seatDef != null) {
+			return seatDef.seatPos()[0] >= 0.0f;
+		}
+		return !"commander_sight".equals(seatId);
+	}
+
 	/**
-	 * Contextual inside-cab door prompt in {@code FIRST_PERSON_CAB}: shown when a side-seat occupant turns
-	 * their head toward their adjacent door (driver looking left {@code > 35 deg}, right seat looking right {@code < -35 deg}).
+	 * Contextual inside-cab door prompt: immediately displays {@code "[F] Сначала откройте дверь"}
+	 * when the player attempts to exit with a closed door, and in {@code FIRST_PERSON_CAB} displays
+	 * open/close prompts when looking toward their adjacent side door (> 35 deg left / < -35 deg right).
 	 */
 	public static Optional<String> computeInsideCabDoorPrompt(
 		VehicleClientEntity vehicle,
@@ -787,7 +807,7 @@ public final class VehicleInputController {
 		float hullRelYawDeg,
 		String cabDoorsKeyLabel
 	) {
-		return computeInsideCabDoorPrompt(vehicle, va, seatDef, optics, hullRelYawDeg, cabDoorsKeyLabel, true);
+		return computeInsideCabDoorPrompt(vehicle, va, seatDef, optics, hullRelYawDeg, cabDoorsKeyLabel, true, System.currentTimeMillis());
 	}
 
 	public static Optional<String> computeInsideCabDoorPrompt(
@@ -799,13 +819,32 @@ public final class VehicleInputController {
 		String cabDoorsKeyLabel,
 		boolean cabDoorPromptAllowed
 	) {
+		return computeInsideCabDoorPrompt(vehicle, va, seatDef, optics, hullRelYawDeg, cabDoorsKeyLabel, cabDoorPromptAllowed, System.currentTimeMillis());
+	}
+
+	public static Optional<String> computeInsideCabDoorPrompt(
+		VehicleClientEntity vehicle,
+		VehicleAssets va,
+		SeatDef seatDef,
+		OpticsState optics,
+		float hullRelYawDeg,
+		String cabDoorsKeyLabel,
+		boolean cabDoorPromptAllowed,
+		long nowMs
+	) {
 		if (!cabDoorPromptAllowed || vehicle == null || va == null || seatDef == null || optics == null
-			|| !optics.isFirstPersonCab() || !hasCabDoors(va)
-			|| !OpticsState.hasCabInterior(va, seatDef) || !Float.isFinite(hullRelYawDeg)) {
+			|| !hasCabDoors(va) || !OpticsState.hasCabInterior(va, seatDef)) {
+			return Optional.empty();
+		}
+		String key = (cabDoorsKeyLabel == null || cabDoorsKeyLabel.isBlank()) ? "F" : cabDoorsKeyLabel;
+		boolean leftDoor = isLeftCabDoorSeat(seatDef, seatDef.id());
+		if (vehicle.isCabDoorExitHintActive(nowMs) && !vehicle.isCabDoorOpen(leftDoor)) {
+			return Optional.of("[" + key + "] Сначала откройте дверь");
+		}
+		if (!optics.isFirstPersonCab() || !Float.isFinite(hullRelYawDeg)) {
 			return Optional.empty();
 		}
 		float seatGeoX = seatDef.seatPos()[0];
-		String key = (cabDoorsKeyLabel == null || cabDoorsKeyLabel.isBlank()) ? "F" : cabDoorsKeyLabel;
 		if (seatGeoX > 1.0f && hullRelYawDeg > 35.0f) {
 			boolean open = vehicle.isCabDoorOpen(true);
 			return Optional.of("[" + key + "] " + (open ? "Закрыть дверь" : "Открыть дверь"));
@@ -1009,8 +1048,33 @@ public final class VehicleInputController {
 	 * Computes {@code chassisPos + right * 3m} at {@code chassisPos.y} matching server fallback exit offset.
 	 */
 	public static double[] computeLocalExitPosition(VehicleClientEntity vehicle) {
+		return computeLocalExitPosition(vehicle, null, null);
+	}
+
+	/**
+	 * Computes the side-accurate local dismount position: cabbed seats exit strictly beside their own door
+	 * (left door {@code -X_hull} for {@code driver_main} / center seat; right door {@code +X_hull} for
+	 * {@code commander_sight}) aligned with the cab seat Z; non-cab armor keeps the standard {@code +right * 3 m} exit.
+	 */
+	public static double[] computeLocalExitPosition(VehicleClientEntity vehicle, VehicleSpec spec, String seatId) {
 		VehicleState s = vehicle.currState();
 		Quaternionf rot = InterpolationMath.chassisRotationYXZ(s.yawRad(), s.pitchRad(), s.rollRad());
+		SeatDef seatDef = (spec != null && seatId != null) ? spec.findSeat(seatId).orElse(null) : null;
+		if (seatDef != null && "cab".equals(seatDef.parentBone())) {
+			float unitsPerMeter = Float.isFinite(spec.unitsPerMeter()) && spec.unitsPerMeter() > 0.0f
+				? spec.unitsPerMeter()
+				: 16.0f;
+			float halfWidth = spec.mobility().hullHalfExtentsU()[0] / unitsPerMeter;
+			boolean leftDoor = isLeftCabDoorSeat(seatDef, seatId);
+			float sideOffset = leftDoor ? -(halfWidth + 1.15f) : (halfWidth + 1.15f);
+			float seatZ = seatDef.seatPos()[2] / unitsPerMeter;
+			Vector3f worldOff = rot.transform(new Vector3f(sideOffset, 0.0f, seatZ));
+			return new double[] {
+				s.pos()[0] + worldOff.x,
+				s.pos()[1],
+				s.pos()[2] + worldOff.z
+			};
+		}
 		Vector3f right = rot.transform(new Vector3f(1.0f, 0.0f, 0.0f));
 		return new double[] {
 			s.pos()[0] + right.x * 3.0,
