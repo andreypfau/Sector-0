@@ -1,4 +1,5 @@
 use std::f32::consts::FRAC_PI_2;
+use std::sync::OnceLock;
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::entity::Entity;
@@ -46,14 +47,75 @@ use crate::vehicle_plugin::{
     spawn_vehicle_with_team,
 };
 
+const HIT_DAMAGE_ARG: FloatArgument = FloatArgument {
+    min: 0.0,
+    max: 10_000.0,
+};
+
+const AMMO_PRESETS: &[&str] = &[
+    "apfsds",
+    "heat",
+    "he",
+    "aphe",
+    "rocket",
+    "guided_rocket",
+    "guided_artillery",
+    "smoke",
+    "0",
+    "1",
+    "2",
+    "3",
+];
+
+const HIT_PRESETS: &[&str] = &[
+    "hull_ammo",
+    "bustle_ammo",
+    "hull_carousel_ammo",
+    "engine",
+    "transmission",
+    "breech",
+    "barrel_tube",
+    "gunner_optics",
+    "left_track",
+    "right_track",
+    "turret_ring",
+    "rocket_pod_main",
+    "fire_control_computer",
+    "wheel_tire_fl",
+    "head",
+    "thorax",
+    "stomach",
+    "left_leg",
+    "right_leg",
+];
+
+fn registered_vehicle_ids() -> &'static [String] {
+    static IDS: OnceLock<Vec<String>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        VehicleCatalog::load_default()
+            .available_ids()
+            .into_iter()
+            .filter(|id| !id.is_empty() && *id != "vehicle_id" && !id.contains(char::is_whitespace))
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum S0Branch {
     Spawn,
+    SpawnPreset(&'static str),
     Target,
+    TargetPreset(&'static str),
     Npc,
     Ammo,
+    AmmoPreset(&'static str),
     Reset,
     Hit,
+    HitPreset {
+        target: &'static str,
+        damage: NodeId,
+    },
     Repair,
     Supply,
 }
@@ -94,12 +156,26 @@ fn build_s0_command(
         .arg(target, "vehicle_id", StringArgument::Word)
         .runs(S0Branch::Target)
         .id()?;
+    for id in registered_vehicle_ids() {
+        let id = id.as_str();
+        let _ = r.literal(spawn, id).runs(S0Branch::SpawnPreset(id)).id()?;
+        let _ = r
+            .literal(target, id)
+            .runs(S0Branch::TargetPreset(id))
+            .id()?;
+    }
     let _ = r.literal(root, "npc").runs(S0Branch::Npc).id()?;
     let ammo = r.literal(root, "ammo").id()?;
     let ammo_slot = r
         .arg(ammo, "slot_or_id", StringArgument::Word)
         .runs(S0Branch::Ammo)
         .id()?;
+    for &preset in AMMO_PRESETS {
+        let _ = r
+            .literal(ammo, preset)
+            .runs(S0Branch::AmmoPreset(preset))
+            .id()?;
+    }
     let _ = r.literal(root, "reset").runs(S0Branch::Reset).id()?;
     let hit = r.literal(root, "hit").id()?;
     let hit_target = r
@@ -107,16 +183,19 @@ fn build_s0_command(
         .runs(S0Branch::Hit)
         .id()?;
     let hit_damage = r
-        .arg(
-            hit_target,
-            "damage",
-            FloatArgument {
-                min: 0.0,
-                max: 10_000.0,
-            },
-        )
+        .arg(hit_target, "damage", HIT_DAMAGE_ARG)
         .runs(S0Branch::Hit)
         .id()?;
+    for &preset in HIT_PRESETS {
+        let node = r.literal(hit, preset).id()?;
+        let damage = r.arg(node, "damage", HIT_DAMAGE_ARG).id()?;
+        let branch = S0Branch::HitPreset {
+            target: preset,
+            damage: damage.node(),
+        };
+        let _ = r.literal(hit, preset).runs(branch).id()?;
+        let _ = r.arg(node, "damage", HIT_DAMAGE_ARG).runs(branch).id()?;
+    }
     let _ = r.literal(root, "repair").runs(S0Branch::Repair).id()?;
     let _ = r.literal(root, "supply").runs(S0Branch::Supply).id()?;
     Ok(S0Command {
@@ -218,11 +297,14 @@ fn run_s0_command(
     let sessions: Vec<PlayerSession> = world.players.iter().map(|(_, o, _, _, _)| o.0).collect();
 
     match call.branch {
-        S0Branch::Spawn => {
-            let spec_id = context
-                .opt(&call.invocation, call.command.spawn_id)?
-                .map(|s| s.chars().collect::<String>())
-                .unwrap_or_else(|| "m1a2_sepv3_abrams".to_owned());
+        S0Branch::Spawn | S0Branch::SpawnPreset(_) => {
+            let spec_id = match call.branch {
+                S0Branch::SpawnPreset(id) => id.to_owned(),
+                _ => context
+                    .opt(&call.invocation, call.command.spawn_id)?
+                    .map(|s| s.chars().collect::<String>())
+                    .unwrap_or_else(|| "m1a2_sepv3_abrams".to_owned()),
+            };
             if world.catalog.get(&spec_id).is_none() {
                 let avail = world.catalog.available_ids().join(", ");
                 return Err(CommandFailure(Text::text(format!(
@@ -267,11 +349,14 @@ fn run_s0_command(
             );
             Ok(vid as i32)
         }
-        S0Branch::Target => {
-            let spec_id = context
-                .opt(&call.invocation, call.command.target_id)?
-                .map(|s| s.chars().collect::<String>())
-                .unwrap_or_else(|| "m1a2_sepv3_abrams".to_owned());
+        S0Branch::Target | S0Branch::TargetPreset(_) => {
+            let spec_id = match call.branch {
+                S0Branch::TargetPreset(id) => id.to_owned(),
+                _ => context
+                    .opt(&call.invocation, call.command.target_id)?
+                    .map(|s| s.chars().collect::<String>())
+                    .unwrap_or_else(|| "m1a2_sepv3_abrams".to_owned()),
+            };
             if world.catalog.get(&spec_id).is_none() {
                 let avail = world.catalog.available_ids().join(", ");
                 return Err(CommandFailure(Text::text(format!(
@@ -381,9 +466,14 @@ fn run_s0_command(
             );
             Ok(npc_id as i32)
         }
-        S0Branch::Ammo => {
-            let slot_str = context.arg(&call.invocation, call.command.ammo_slot)?;
-            let slot_text: String = slot_str.chars().collect();
+        S0Branch::Ammo | S0Branch::AmmoPreset(_) => {
+            let slot_text: String = match call.branch {
+                S0Branch::AmmoPreset(preset) => preset.to_owned(),
+                _ => context
+                    .arg(&call.invocation, call.command.ammo_slot)?
+                    .chars()
+                    .collect(),
+            };
             let Some(session) = caller_session else {
                 return Err(CommandFailure::failed());
             };
@@ -455,12 +545,21 @@ fn run_s0_command(
             );
             Ok(restored as i32)
         }
-        S0Branch::Hit => {
-            let target_str = context.arg(&call.invocation, call.command.hit_target)?;
-            let target_name: String = target_str.chars().collect();
-            let damage = context
-                .opt(&call.invocation, call.command.hit_damage)?
-                .unwrap_or(50.0);
+        S0Branch::Hit | S0Branch::HitPreset { .. } => {
+            let (target_name, damage_arg) = match call.branch {
+                S0Branch::HitPreset { target, damage } => (
+                    target.to_owned(),
+                    ArgumentHandle::<FloatArgument>::from(damage),
+                ),
+                _ => (
+                    context
+                        .arg(&call.invocation, call.command.hit_target)?
+                        .chars()
+                        .collect(),
+                    call.command.hit_damage,
+                ),
+            };
+            let damage = context.opt(&call.invocation, damage_arg)?.unwrap_or(50.0);
             let Some(session) = caller_session else {
                 return Err(CommandFailure::failed());
             };
@@ -675,5 +774,205 @@ fn run_s0_command(
             );
             Ok(world.supply_zones.0.len() as i32)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mcrs_command::{NodeKind, ParseScratch, SuggestionList};
+    use mcrs_minecraft_command::{NoLookup, Source, player_tree};
+    use mcrs_minecraft_command_engine::{CommandPlugin, CommandTree, SetGraph};
+
+    fn build_s0_graph() -> SetGraph<VanillaCommands> {
+        let mut app = App::new();
+        app.add_plugins(CommandPlugin::<VanillaCommands>::new());
+        app.add_plugins(Sector0CommandsPlugin);
+        app.finish();
+        app.world()
+            .resource::<CommandTree<VanillaCommands>>()
+            .graph()
+            .clone()
+    }
+
+    fn find_literal_child(
+        graph: &SetGraph<VanillaCommands>,
+        parent: NodeId,
+        name: &str,
+    ) -> Option<NodeId> {
+        let parent_node = graph.node(parent)?;
+        parent_node.children().iter().copied().find(|&child| {
+            graph
+                .node(child)
+                .is_some_and(|n| matches!(n.kind(), NodeKind::Literal(lit) if &**lit == name))
+        })
+    }
+
+    fn literal_children(graph: &SetGraph<VanillaCommands>, parent: NodeId) -> Vec<String> {
+        let mut names: Vec<String> = graph
+            .node(parent)
+            .expect("parent node exists")
+            .children()
+            .iter()
+            .filter_map(|&child| match graph.node(child)?.kind() {
+                NodeKind::Literal(lit) => Some(lit.to_string()),
+                _ => None,
+            })
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn has_argument_child(graph: &SetGraph<VanillaCommands>, parent: NodeId, name: &str) -> bool {
+        graph
+            .node(parent)
+            .expect("parent node exists")
+            .children()
+            .iter()
+            .any(|&child| {
+                graph.node(child).is_some_and(|n| {
+                    matches!(n.kind(), NodeKind::Argument { name: arg_name, .. } if &**arg_name == name)
+                })
+            })
+    }
+
+    fn suggest(graph: &SetGraph<VanillaCommands>, input: &str) -> Vec<String> {
+        let source = Source::new(CommandLevel::Gamemasters, &NoLookup);
+        let mut scratch = ParseScratch::default();
+        let parse = graph.parse(input, 0, &source, &mut scratch);
+        let mut out = Vec::new();
+        graph.suggest(&parse, &source, &mut out);
+        let list = SuggestionList::build(input, &mut out);
+        list.iter()
+            .map(|(text, _)| text.chars().collect())
+            .collect()
+    }
+
+    #[test]
+    fn s0_command_tree_registers_vehicle_ammo_and_hit_literals_for_tab_completion() {
+        let graph = build_s0_graph();
+        let s0 = find_literal_child(&graph, NodeId::ROOT, "s0").expect("/s0 literal registered");
+        let spawn = find_literal_child(&graph, s0, "spawn").expect("spawn literal");
+        let target = find_literal_child(&graph, s0, "target").expect("target literal");
+        let ammo = find_literal_child(&graph, s0, "ammo").expect("ammo literal");
+        let hit = find_literal_child(&graph, s0, "hit").expect("hit literal");
+
+        let expected_vehicles: Vec<String> = VehicleCatalog::load_default()
+            .available_ids()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            expected_vehicles.len(),
+            9,
+            "expected all 9 vehicles from assets/vehicles"
+        );
+
+        assert_eq!(literal_children(&graph, spawn), expected_vehicles);
+        assert!(has_argument_child(&graph, spawn, "vehicle_id"));
+        assert!(graph.node(spawn).unwrap().command().is_some());
+
+        assert_eq!(literal_children(&graph, target), expected_vehicles);
+        assert!(has_argument_child(&graph, target, "vehicle_id"));
+        assert!(graph.node(target).unwrap().command().is_some());
+
+        let mut expected_ammo: Vec<String> = [
+            "apfsds",
+            "heat",
+            "he",
+            "aphe",
+            "rocket",
+            "guided_rocket",
+            "guided_artillery",
+            "smoke",
+            "0",
+            "1",
+            "2",
+            "3",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        expected_ammo.sort_unstable();
+        assert_eq!(literal_children(&graph, ammo), expected_ammo);
+        assert!(has_argument_child(&graph, ammo, "slot_or_id"));
+
+        let mut expected_hit: Vec<String> = [
+            "hull_ammo",
+            "bustle_ammo",
+            "hull_carousel_ammo",
+            "engine",
+            "transmission",
+            "breech",
+            "barrel_tube",
+            "gunner_optics",
+            "left_track",
+            "right_track",
+            "turret_ring",
+            "rocket_pod_main",
+            "fire_control_computer",
+            "wheel_tire_fl",
+            "head",
+            "thorax",
+            "stomach",
+            "left_leg",
+            "right_leg",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        expected_hit.sort_unstable();
+        assert_eq!(literal_children(&graph, hit), expected_hit);
+        assert!(has_argument_child(&graph, hit, "zone_or_part"));
+        for hit_target in &expected_hit {
+            let lit_id =
+                find_literal_child(&graph, hit, hit_target).expect("hit literal registered");
+            assert!(
+                graph.node(lit_id).unwrap().command().is_some(),
+                "/s0 hit {hit_target} must be executable with default damage"
+            );
+            assert!(
+                has_argument_child(&graph, lit_id, "damage"),
+                "/s0 hit {hit_target} must accept optional damage float arg"
+            );
+        }
+
+        // Verify Brigadier suggestions & prefix filtering.
+        assert_eq!(suggest(&graph, "s0 spawn "), expected_vehicles);
+        assert_eq!(suggest(&graph, "s0 spawn le"), vec!["leopard_2a7v"]);
+        assert_eq!(suggest(&graph, "s0 target "), expected_vehicles);
+        assert_eq!(
+            suggest(&graph, "s0 target t"),
+            vec!["t55am", "t72b3", "t90m_proryv"]
+        );
+        assert_eq!(suggest(&graph, "s0 ammo "), expected_ammo);
+        assert_eq!(suggest(&graph, "s0 hit "), expected_hit);
+
+        // Verify fallback Word args still parse unknown/custom tokens cleanly.
+        let source = Source::new(CommandLevel::Gamemasters, &NoLookup);
+        let mut scratch = ParseScratch::default();
+        for cmd in [
+            "s0 spawn",
+            "s0 spawn leopard_2a7v",
+            "s0 spawn unknown_xyz",
+            "s0 target",
+            "s0 target t90m_proryv",
+            "s0 target unknown_xyz",
+            "s0 ammo he",
+            "s0 ammo 3bm60_apfsds",
+            "s0 hit engine",
+            "s0 hit engine 200",
+            "s0 hit left_arm 30",
+        ] {
+            let parsed = graph.parse(cmd, 0, &source, &mut scratch);
+            assert!(
+                parsed.check(&graph).is_ok(),
+                "expected `{cmd}` to parse cleanly"
+            );
+        }
+
+        // Verify DeclareCommands wire tree builds cleanly for OP players.
+        let wire_tree = player_tree(&graph, &source).expect("DeclareCommands tree encodes");
+        assert!(wire_tree.nodes.len() > 50);
     }
 }
