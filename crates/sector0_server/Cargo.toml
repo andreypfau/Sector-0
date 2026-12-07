@@ -13,6 +13,8 @@ bevy_time.workspace = true
 bytes.workspace = true
 flate2 = "1"
 glam.workspace = true
+rand = "0.9"
+symphonia = { version = "0.5", features = ["mp3", "ogg", "vorbis", "wav", "flac"] }
 tokio.workspace = true
 tracing-subscriber.workspace = true
 sector0_data.workspace = true

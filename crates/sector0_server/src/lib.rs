@@ -16,6 +16,8 @@ pub mod medical_plugin;
 pub mod net_bridge;
 pub mod npc_plugin;
 pub mod proving_ground;
+pub mod radio_plugin;
+pub mod radio_udp;
 pub mod vehicle_plugin;
 
 use bevy_app::{App, Plugin};
@@ -31,6 +33,7 @@ use medical_plugin::Sector0MedicalPlugin;
 use net_bridge::Sector0NetBridgePlugin;
 use npc_plugin::Sector0NpcPlugin;
 use proving_ground::Sector0ProvingGroundPlugin;
+use radio_plugin::Sector0RadioPlugin;
 use vehicle_plugin::Sector0VehiclePlugin;
 
 pub(crate) fn add_dimension_scoped_plugin<P: Plugin + Clone>(
@@ -58,6 +61,7 @@ impl Plugin for Sector0ServerPlugin {
             Sector0DestructPlugin,
             Sector0MedicalPlugin,
             Sector0EwJammerPlugin,
+            Sector0RadioPlugin,
             Sector0NpcPlugin,
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,

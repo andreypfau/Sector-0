@@ -1262,7 +1262,7 @@ fn sync_vehicle_ew_flags(registry: Res<EwJammerRegistry>, mut vehicles: Query<&m
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_ew_jammers(
+pub(crate) fn step_ew_jammers(
     mut registry: ResMut<EwJammerRegistry>,
     mut damage_events: MessageReader<EwJammerDamageEvent>,
     catalog: Res<VehicleCatalog>,
