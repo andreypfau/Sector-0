@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -328,18 +329,30 @@ public final class RadioUdpClient implements AutoCloseable {
 		}
 	}
 
+	private static final class UdpSession {
+		final DatagramSocket socket;
+		final InetAddress serverAddr;
+		final int serverPort;
+		final long sessionToken;
+		final AtomicBoolean stopped = new AtomicBoolean(false);
+		final Map<StreamKey, JitterBuffer> jitterBuffers = new ConcurrentHashMap<>();
+		Thread rxThread;
+		int txSeq;
+		int kaSeq;
+
+		UdpSession(DatagramSocket socket, InetAddress serverAddr, int serverPort, long sessionToken) {
+			this.socket = socket;
+			this.serverAddr = serverAddr;
+			this.serverPort = serverPort;
+			this.sessionToken = sessionToken;
+		}
+	}
+
 	private final Object sessionLock = new Object();
-	private final Map<StreamKey, JitterBuffer> jitterBuffers = new ConcurrentHashMap<>();
+	private final Map<StreamKey, JitterBuffer> offlineBuffers = new ConcurrentHashMap<>();
 	private final ImaAdpcmCodec.State txAdpcmState = new ImaAdpcmCodec.State();
 
-	private DatagramSocket socket;
-	private Thread rxThread;
-	private InetAddress serverAddr;
-	private int serverPort;
-	private long sessionToken;
-	private int txSeq;
-	private int kaSeq;
-	private volatile boolean running;
+	private volatile UdpSession activeSession;
 
 	public static byte[] encodePacket(UdpPacket pkt) {
 		Objects.requireNonNull(pkt, "pkt");
@@ -477,44 +490,41 @@ public final class RadioUdpClient implements AutoCloseable {
 			LOGGER.warn("Ignoring invalid radio UDP port {}", udpPort);
 			return;
 		}
+		UdpSession oldToJoin = null;
 		synchronized (sessionLock) {
-			if (running
-				&& Objects.equals(this.serverAddr, address)
-				&& this.serverPort == udpPort
-				&& this.sessionToken == sessionToken) {
+			UdpSession cur = this.activeSession;
+			if (cur != null
+				&& !cur.stopped.get()
+				&& !cur.socket.isClosed()
+				&& Objects.equals(cur.serverAddr, address)
+				&& cur.serverPort == udpPort
+				&& cur.sessionToken == sessionToken) {
 				return;
 			}
-			disconnectInternal();
+			oldToJoin = detachSessionLocked();
 			try {
 				DatagramSocket sock = new DatagramSocket();
 				sock.setSoTimeout(250);
-				this.socket = sock;
-				this.serverAddr = address;
-				this.serverPort = udpPort;
-				this.sessionToken = sessionToken;
-				this.txSeq = 0;
-				this.kaSeq = 0;
-				this.txAdpcmState.reset();
-				this.jitterBuffers.clear();
-				this.running = true;
+				UdpSession next = new UdpSession(sock, address, udpPort, sessionToken);
+				txAdpcmState.reset();
+				sendKeepAlive(next, 0);
 
-				Thread t = new Thread(this::runIoLoop, "sector0-radio-udp");
+				Thread t = new Thread(() -> runIoLoop(next), "sector0-radio-udp");
 				t.setDaemon(true);
-				this.rxThread = t;
+				next.rxThread = t;
+				this.activeSession = next;
 				t.start();
-
-				sendKeepAliveLocked(0);
 			} catch (IOException ex) {
 				LOGGER.warn("Failed to open radio UDP socket to {}:{}", address.getHostAddress(), udpPort, ex);
-				disconnectInternal();
+				this.activeSession = null;
 			}
 		}
+		joinDetachedSession(oldToJoin);
 	}
 
 	public boolean isConnected() {
-		synchronized (sessionLock) {
-			return running && socket != null && !socket.isClosed();
-		}
+		UdpSession s = activeSession;
+		return s != null && !s.stopped.get() && !s.socket.isClosed();
 	}
 
 	public void sendVoiceFrame(int freqKhz, boolean pttStart, boolean pttEnd, short[] pcm640) {
@@ -528,18 +538,19 @@ public final class RadioUdpClient implements AutoCloseable {
 		final int seq;
 		final EncodedFrame encoded;
 		synchronized (sessionLock) {
-			if (!running || socket == null || socket.isClosed() || sessionToken == 0L) {
+			UdpSession s = activeSession;
+			if (s == null || s.stopped.get() || s.socket.isClosed() || s.sessionToken == 0L) {
 				return;
 			}
 			if (pttStart) {
 				txAdpcmState.reset();
 			}
 			encoded = ImaAdpcmCodec.encodeFrame640(pcm640, txAdpcmState);
-			sock = socket;
-			addr = serverAddr;
-			port = serverPort;
-			token = sessionToken;
-			seq = ++txSeq;
+			sock = s.socket;
+			addr = s.serverAddr;
+			port = s.serverPort;
+			token = s.sessionToken;
+			seq = ++s.txSeq;
 		}
 		int flags = SOURCE_FLAG_HANDHELD_VOICE
 			| (pttStart ? SOURCE_FLAG_PTT_START_EDGE : 0)
@@ -552,16 +563,16 @@ public final class RadioUdpClient implements AutoCloseable {
 	}
 
 	public List<StreamKey> activeStreamKeys() {
-		return List.copyOf(jitterBuffers.keySet());
+		return List.copyOf(currentBuffers().keySet());
 	}
 
 	public DecodedAudioFrame pollStreamFrame(StreamKey key, long nowMs) {
-		JitterBuffer jb = jitterBuffers.get(key);
+		JitterBuffer jb = currentBuffers().get(key);
 		return jb == null ? null : jb.pollFrame(nowMs);
 	}
 
 	public void pruneIdleStreams(long nowMs, long maxIdleMs) {
-		Iterator<Map.Entry<StreamKey, JitterBuffer>> it = jitterBuffers.entrySet().iterator();
+		Iterator<Map.Entry<StreamKey, JitterBuffer>> it = currentBuffers().entrySet().iterator();
 		while (it.hasNext()) {
 			Map.Entry<StreamKey, JitterBuffer> e = it.next();
 			JitterBuffer jb = e.getValue();
@@ -571,10 +582,21 @@ public final class RadioUdpClient implements AutoCloseable {
 		}
 	}
 
-	public void disconnect() {
-		synchronized (sessionLock) {
-			disconnectInternal();
+	void enqueueRxPacketForTest(UdpPacket pkt, long nowMs) {
+		if (pkt == null) {
+			return;
 		}
+		StreamKey key = new StreamKey(pkt.receiverKind(), pkt.receiverId(), pkt.streamId());
+		JitterBuffer jb = currentBuffers().computeIfAbsent(key, k -> new JitterBuffer());
+		jb.push(pkt, nowMs);
+	}
+
+	public void disconnect() {
+		final UdpSession detached;
+		synchronized (sessionLock) {
+			detached = detachSessionLocked();
+		}
+		joinDetachedSession(detached);
 	}
 
 	@Override
@@ -582,63 +604,64 @@ public final class RadioUdpClient implements AutoCloseable {
 		disconnect();
 	}
 
-	private void disconnectInternal() {
-		running = false;
-		if (socket != null) {
-			socket.close();
-			socket = null;
+	private Map<StreamKey, JitterBuffer> currentBuffers() {
+		UdpSession s = activeSession;
+		return s != null ? s.jitterBuffers : offlineBuffers;
+	}
+
+	private UdpSession detachSessionLocked() {
+		UdpSession old = this.activeSession;
+		this.activeSession = null;
+		offlineBuffers.clear();
+		txAdpcmState.reset();
+		if (old != null) {
+			old.stopped.set(true);
+			old.socket.close();
+			old.jitterBuffers.clear();
 		}
-		if (rxThread != null && rxThread != Thread.currentThread()) {
+		return old;
+	}
+
+	private static void joinDetachedSession(UdpSession detached) {
+		if (detached != null && detached.rxThread != null && detached.rxThread != Thread.currentThread()) {
 			try {
-				rxThread.join(350L);
+				detached.rxThread.join(350L);
 			} catch (InterruptedException ignored) {
 				Thread.currentThread().interrupt();
 			}
-			rxThread = null;
 		}
-		serverAddr = null;
-		serverPort = 0;
-		sessionToken = 0L;
-		jitterBuffers.clear();
-		txAdpcmState.reset();
 	}
 
-	private void runIoLoop() {
+	private void runIoLoop(UdpSession session) {
 		byte[] recvBuf = new byte[MAX_PACKET_BYTES + 64];
 		DatagramPacket dp = new DatagramPacket(recvBuf, recvBuf.length);
 		long lastKeepAliveMs = System.currentTimeMillis();
 
-		while (running) {
-			final DatagramSocket sock;
-			final long expectedToken;
-			synchronized (sessionLock) {
-				sock = socket;
-				expectedToken = sessionToken;
-				long nowMs = System.currentTimeMillis();
-				if (running && sock != null && !sock.isClosed() && nowMs - lastKeepAliveMs >= KEEPALIVE_INTERVAL_MS) {
-					sendKeepAliveLocked(0);
-					lastKeepAliveMs = nowMs;
-				}
-			}
-			if (sock == null || sock.isClosed()) {
-				break;
+		while (!session.stopped.get() && !session.socket.isClosed()) {
+			long nowMs = System.currentTimeMillis();
+			if (nowMs - lastKeepAliveMs >= KEEPALIVE_INTERVAL_MS) {
+				sendKeepAlive(session, 0);
+				lastKeepAliveMs = nowMs;
 			}
 			try {
 				dp.setLength(recvBuf.length);
-				sock.receive(dp);
+				session.socket.receive(dp);
+				if (session.stopped.get()) {
+					break;
+				}
 				UdpPacket pkt = decodePacket(dp.getData(), dp.getLength());
-				if (pkt.packetKind() != PACKET_SERVER_RADIO_RX || pkt.sessionToken() != expectedToken) {
+				if (pkt.packetKind() != PACKET_SERVER_RADIO_RX || pkt.sessionToken() != session.sessionToken) {
 					continue;
 				}
 				StreamKey key = new StreamKey(pkt.receiverKind(), pkt.receiverId(), pkt.streamId());
-				JitterBuffer jb = jitterBuffers.computeIfAbsent(key, k -> new JitterBuffer());
+				JitterBuffer jb = session.jitterBuffers.computeIfAbsent(key, k -> new JitterBuffer());
 				jb.push(pkt, System.currentTimeMillis());
 			} catch (SocketTimeoutException | PortUnreachableException ignoredWakeup) {
 				// Expected periodic wakeup for KeepAlive & transient Windows ICMP unreachable handling.
 			} catch (IllegalArgumentException malformed) {
 				// Hostile or corrupted UDP packet: drop silently.
 			} catch (IOException ioEx) {
-				if (running) {
+				if (!session.stopped.get()) {
 					LOGGER.debug("Radio UDP receive error: {}", ioEx.getMessage());
 				}
 				break;
@@ -646,12 +669,12 @@ public final class RadioUdpClient implements AutoCloseable {
 		}
 	}
 
-	private void sendKeepAliveLocked(int freqKhz) {
-		if (socket == null || socket.isClosed() || serverAddr == null || sessionToken == 0L) {
+	private static void sendKeepAlive(UdpSession session, int freqKhz) {
+		if (session.stopped.get() || session.socket.isClosed() || session.sessionToken == 0L) {
 			return;
 		}
-		UdpPacket ka = UdpPacket.keepAlive(sessionToken, ++kaSeq, freqKhz);
-		sendRaw(socket, serverAddr, serverPort, encodePacket(ka));
+		UdpPacket ka = UdpPacket.keepAlive(session.sessionToken, ++session.kaSeq, freqKhz);
+		sendRaw(session.socket, session.serverAddr, session.serverPort, encodePacket(ka));
 	}
 
 	private static void sendRaw(DatagramSocket sock, InetAddress addr, int port, byte[] bytes) {

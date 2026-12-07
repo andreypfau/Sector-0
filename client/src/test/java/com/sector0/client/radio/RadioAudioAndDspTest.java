@@ -16,7 +16,9 @@ import com.sector0.client.radio.ImaAdpcmCodec.EncodedFrame;
 import com.sector0.client.radio.RadioDspChain.SpeakerProfile;
 import com.sector0.client.radio.RadioUdpClient.DecodedAudioFrame;
 import com.sector0.client.radio.RadioUdpClient.JitterBuffer;
+import com.sector0.client.radio.RadioUdpClient.StreamKey;
 import com.sector0.client.radio.RadioUdpClient.UdpPacket;
+import com.sector0.client.state.ClientWorldState;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -451,6 +453,133 @@ class RadioAudioAndDspTest {
 
 			client.disconnect();
 			assertFalse(client.isConnected());
+		}
+	}
+
+	@Test
+	void mixerAdvancesPerStreamDspClockIndependentlyWithoutCrossStreamJumps() {
+		RadioOpenAlMixer mixer = new RadioOpenAlMixer();
+		RadioClientState radioState = new RadioClientState();
+		radioState.onServerMessage(new RadioStateSync(
+			true, true, 88_000, 0.8f, true, false, false, List.of(), List.of()
+		));
+		ClientWorldState worldState = new ClientWorldState();
+		RadioUdpClient udpClient = new RadioUdpClient();
+		ImaAdpcmCodec.State encA = new ImaAdpcmCodec.State((short) 0, 0);
+		ImaAdpcmCodec.State encB = new ImaAdpcmCodec.State((short) 0, 0);
+		long nowMs = System.currentTimeMillis();
+
+		// Push 2 frames for stream 1001 and 2 frames for stream 1002 so both 80 ms jitter buffers prime together.
+		for (int seq = 1; seq <= 2; seq++) {
+			EncodedFrame fA = ImaAdpcmCodec.encodeFrame640(sineFrame(440.0, 6_000.0, seq - 1), encA);
+			EncodedFrame fB = ImaAdpcmCodec.encodeFrame640(sineFrame(660.0, 6_000.0, seq - 1), encB);
+			udpClient.enqueueRxPacketForTest(UdpPacket.serverRadioRx(
+				1L, 1001, seq, 88_000, 220, 0, 0, 0,
+				RadioClientState.RECEIVER_OWN_HANDHELD, fA.startStepIndex(), fA.startPredictor(), 0, fA.payload320()
+			), nowMs);
+			udpClient.enqueueRxPacketForTest(UdpPacket.serverRadioRx(
+				1L, 1002, seq, 88_000, 220, 0, 0, 0,
+				RadioClientState.RECEIVER_OWN_HANDHELD, fB.startStepIndex(), fB.startPredictor(), 0, fB.payload320()
+			), nowMs);
+		}
+
+		mixer.tick(null, radioState, worldState, null, udpClient, 1.0f);
+		StreamKey keyA = new StreamKey(RadioClientState.RECEIVER_OWN_HANDHELD, 0, 1001);
+		StreamKey keyB = new StreamKey(RadioClientState.RECEIVER_OWN_HANDHELD, 0, 1002);
+		assertEquals(0.08, mixer.streamDspClockSec(keyA), 1e-6, "stream A must advance by exact 2 * 0.04 s");
+		assertEquals(0.08, mixer.streamDspClockSec(keyB), 1e-6, "stream B must advance by exact 2 * 0.04 s");
+
+		// Push 1 more frame ONLY to stream A -> stream A advances to 0.12 s while stream B stays at 0.08 s.
+		EncodedFrame fA3 = ImaAdpcmCodec.encodeFrame640(sineFrame(440.0, 6_000.0, 2), encA);
+		udpClient.enqueueRxPacketForTest(UdpPacket.serverRadioRx(
+			1L, 1001, 3, 88_000, 220, 0, 0, 0,
+			RadioClientState.RECEIVER_OWN_HANDHELD, fA3.startStepIndex(), fA3.startPredictor(), 0, fA3.payload320()
+		), nowMs + 40L);
+		mixer.tick(null, radioState, worldState, null, udpClient, 1.0f);
+		assertEquals(0.12, mixer.streamDspClockSec(keyA), 1e-6);
+		assertEquals(0.08, mixer.streamDspClockSec(keyB), 1e-6);
+
+		assertDoesNotThrow(mixer::clear);
+	}
+
+	@Test
+	void peerHandheldUsesZeroOpenAlRolloffToAvoidDoubleAttenuation() {
+		assertEquals(0.0f, RadioOpenAlMixer.resolveRolloffFactor(RadioClientState.RECEIVER_PEER_HANDHELD), 1e-6f,
+			"PeerHandheld must use AL_ROLLOFF_FACTOR=0.0f because computePeerHandheldGain already applies linear attenuation");
+		assertEquals(0.0f, RadioOpenAlMixer.resolveRolloffFactor(RadioClientState.RECEIVER_OWN_HANDHELD), 1e-6f);
+		assertEquals(1.0f, RadioOpenAlMixer.resolveRolloffFactor(RadioClientState.RECEIVER_VEHICLE_CAB), 1e-6f);
+
+		// Single linear distance curve check at 3.5 m (50% of 7.0 m max range).
+		assertEquals(0.55f * 0.5f, RadioOpenAlMixer.computePeerHandheldGain(1.0f, 3.5, 1.0f), 1e-5f);
+	}
+
+	@Test
+	void rapidUdpReconnectAndConcurrentDisconnectCompleteWithoutDeadlockOrCrossSocketLeaks() throws Exception {
+		try (DatagramSocket sockA = new DatagramSocket(0, InetAddress.getLoopbackAddress());
+			 DatagramSocket sockB = new DatagramSocket(0, InetAddress.getLoopbackAddress());
+			 RadioUdpClient client = new RadioUdpClient()) {
+			sockA.setSoTimeout(1_000);
+			sockB.setSoTimeout(1_000);
+			InetAddress lo = InetAddress.getLoopbackAddress();
+			short[] voice = sineFrame(500.0, 8_000.0, 0);
+
+			long t0 = System.nanoTime();
+			for (int cycle = 0; cycle < 25; cycle++) {
+				long tokA = 0x1000_0000L + cycle;
+				long tokB = 0x2000_0000L + cycle;
+				client.configureSession(lo, sockA.getLocalPort(), tokA);
+				client.configureSession(lo, sockB.getLocalPort(), tokB);
+				client.sendVoiceFrame(47_300, true, false, voice);
+				if ((cycle & 1) == 0) {
+					client.disconnect();
+				}
+			}
+
+			// Verify final session targets sockB exclusively with latest token and no deadlock when disconnecting concurrently.
+			long finalTok = 0x9999_8888_7777L;
+			drainSocket(sockA);
+			drainSocket(sockB);
+			client.configureSession(lo, sockB.getLocalPort(), finalTok);
+			client.sendVoiceFrame(88_000, true, false, voice);
+
+			byte[] rxBuf = new byte[512];
+			DatagramPacket pktB = new DatagramPacket(rxBuf, rxBuf.length);
+			boolean sawVoiceForFinalTok = false;
+			for (int attempt = 0; attempt < 4; attempt++) {
+				sockB.receive(pktB);
+				UdpPacket decoded = RadioUdpClient.decodePacket(pktB.getData(), pktB.getLength());
+				assertEquals(finalTok, decoded.sessionToken(), "sockB must never receive stale session token");
+				if (decoded.packetKind() == RadioUdpClient.PACKET_CLIENT_VOICE_TX) {
+					sawVoiceForFinalTok = true;
+					break;
+				}
+			}
+			assertTrue(sawVoiceForFinalTok, "expected ClientVoiceTx on latest session socket B");
+
+			Thread killer = new Thread(client::disconnect, "test-concurrent-disconnect");
+			killer.start();
+			client.disconnect();
+			killer.join(2_000L);
+			assertFalse(killer.isAlive(), "concurrent disconnect must not deadlock");
+			assertFalse(client.isConnected());
+
+			long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+			assertTrue(elapsedMs < 5_000L, "rapid reconnect/disconnect cycles took too long: " + elapsedMs + " ms");
+		}
+	}
+
+	private static void drainSocket(DatagramSocket sock) throws Exception {
+		int prevTimeout = sock.getSoTimeout();
+		sock.setSoTimeout(10);
+		byte[] buf = new byte[512];
+		DatagramPacket dp = new DatagramPacket(buf, buf.length);
+		try {
+			while (true) {
+				sock.receive(dp);
+			}
+		} catch (java.net.SocketTimeoutException ignored) {
+		} finally {
+			sock.setSoTimeout(prevTimeout);
 		}
 	}
 }

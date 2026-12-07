@@ -45,12 +45,13 @@ public final class RadioOpenAlMixer {
 	private static final class AlSinkStream {
 		final StreamKey key;
 		final RadioDspChain dsp = new RadioDspChain();
-		final int sourceId;
-		final int[] allBuffers;
+		int sourceId;
+		int[] allBuffers;
 		final ArrayDeque<Integer> freeBuffers = new ArrayDeque<>(RING_BUFFER_COUNT);
 		long lastActiveMs;
+		double dspClockSec;
 
-		AlSinkStream(StreamKey key, boolean hasOpenAl, long nowMs) {
+		AlSinkStream(StreamKey key, boolean hasOpenAl, float rolloffFactor, long nowMs) {
 			this.key = key;
 			this.lastActiveMs = nowMs;
 			if (hasOpenAl) {
@@ -60,7 +61,7 @@ public final class RadioOpenAlMixer {
 				for (int buf : this.allBuffers) {
 					this.freeBuffers.addLast(buf);
 				}
-				AL10.alSourcef(this.sourceId, AL10.AL_ROLLOFF_FACTOR, 1.0f);
+				AL10.alSourcef(this.sourceId, AL10.AL_ROLLOFF_FACTOR, rolloffFactor);
 			} else {
 				this.sourceId = 0;
 				this.allBuffers = new int[0];
@@ -68,7 +69,7 @@ public final class RadioOpenAlMixer {
 		}
 
 		void reclaimProcessedBuffers() {
-			if (sourceId == 0) {
+			if (sourceId == 0 || !isOpenAlReady()) {
 				return;
 			}
 			int processed = AL10.alGetSourcei(sourceId, AL10.AL_BUFFERS_PROCESSED);
@@ -81,7 +82,7 @@ public final class RadioOpenAlMixer {
 		}
 
 		void queuePcm16(short[] pcm640) {
-			if (sourceId == 0 || freeBuffers.isEmpty()) {
+			if (sourceId == 0 || freeBuffers.isEmpty() || !isOpenAlReady()) {
 				return;
 			}
 			int buf = freeBuffers.pollFirst();
@@ -92,11 +93,21 @@ public final class RadioOpenAlMixer {
 			}
 		}
 
-		void updateSpatial(boolean relative, double x, double y, double z, float gain, float refDist, float maxDist) {
-			if (sourceId == 0) {
+		void updateSpatial(
+			boolean relative,
+			double x,
+			double y,
+			double z,
+			float gain,
+			float refDist,
+			float maxDist,
+			float rolloffFactor
+		) {
+			if (sourceId == 0 || !isOpenAlReady()) {
 				return;
 			}
 			AL10.alSourcei(sourceId, AL10.AL_SOURCE_RELATIVE, relative ? AL10.AL_TRUE : AL10.AL_FALSE);
+			AL10.alSourcef(sourceId, AL10.AL_ROLLOFF_FACTOR, rolloffFactor);
 			if (relative) {
 				AL10.alSource3f(sourceId, AL10.AL_POSITION, 0.0f, 0.0f, 0.0f);
 			} else {
@@ -108,22 +119,28 @@ public final class RadioOpenAlMixer {
 		}
 
 		void destroy() {
-			if (sourceId != 0) {
+			if (sourceId != 0 && isOpenAlReady()) {
 				try {
 					AL10.alSourceStop(sourceId);
 					AL10.alDeleteSources(sourceId);
-					if (allBuffers.length > 0) {
+					if (allBuffers != null && allBuffers.length > 0) {
 						AL10.alDeleteBuffers(allBuffers);
 					}
 				} catch (RuntimeException ignored) {
 				}
 			}
+			sourceId = 0;
+			allBuffers = null;
 			freeBuffers.clear();
 		}
 	}
 
 	private final Map<StreamKey, AlSinkStream> activeStreams = new HashMap<>();
-	private double dspClockSec;
+
+	public static float resolveRolloffFactor(int receiverKind) {
+		// PeerHandheld applies linear distance fade in Java; keep AL rolloff at 0.0f to preserve 3D panning without double attenuation.
+		return receiverKind == RadioClientState.RECEIVER_VEHICLE_CAB ? 1.0f : 0.0f;
+	}
 
 	public static float computeVehicleCabOcclusion(boolean seatedInVehicle, double distanceM, boolean anyCabDoorOpen) {
 		if (seatedInVehicle) {
@@ -197,9 +214,13 @@ public final class RadioOpenAlMixer {
 				continue;
 			}
 
-			AlSinkStream stream = activeStreams.computeIfAbsent(key, k -> new AlSinkStream(k, hasOpenAl, nowMs));
+			AlSinkStream stream = activeStreams.computeIfAbsent(
+				key, k -> new AlSinkStream(k, hasOpenAl, mix.rolloffFactor, nowMs)
+			);
 			stream.reclaimProcessedBuffers();
-			stream.updateSpatial(mix.relative, mix.x, mix.y, mix.z, mix.gain, mix.refDist, mix.maxDist);
+			stream.updateSpatial(
+				mix.relative, mix.x, mix.y, mix.z, mix.gain, mix.refDist, mix.maxDist, mix.rolloffFactor
+			);
 
 			boolean polledAny = false;
 			int maxFramesPerTick = hasOpenAl ? Math.min(3, Math.max(1, stream.freeBuffers.size())) : 2;
@@ -214,9 +235,9 @@ public final class RadioOpenAlMixer {
 					injectPttEdgeClick(fBuf, frame.pttStartEdge(), frame.pttEndEdge());
 				}
 				stream.dsp.processFrame(
-					fBuf, mix.profile, frame.signalQ(), frame.detune01(), frame.jammer01(), mix.squelchOn, dspClockSec
+					fBuf, mix.profile, frame.signalQ(), frame.detune01(), frame.jammer01(), mix.squelchOn, stream.dspClockSec
 				);
-				dspClockSec += 0.04;
+				stream.dspClockSec += 0.04;
 				short[] processedPcm = floatsToShorts(fBuf);
 				stream.queuePcm16(processedPcm);
 				stream.lastActiveMs = nowMs;
@@ -246,6 +267,7 @@ public final class RadioOpenAlMixer {
 			StreamKey idleKey = new StreamKey(RadioClientState.RECEIVER_OWN_HANDHELD, 0, IDLE_STATIC_STREAM_ID);
 			float[] idleOut = stepIdleStaticStream(
 				idleKey, SpeakerProfile.HANDHELD_SPEAKER, true, 0.0, 0.0, 0.0, gain, 1.0f, 16.0f,
+				resolveRolloffFactor(RadioClientState.RECEIVER_OWN_HANDHELD),
 				sigQ, det, jam, radioState.handheldSquelch(), hasOpenAl, nowMs
 			);
 			if (idleOut != null && 1 >= oscPriority) {
@@ -269,7 +291,8 @@ public final class RadioOpenAlMixer {
 					StreamKey idleKey = new StreamKey(RadioClientState.RECEIVER_VEHICLE_CAB, seatedVehicleId, IDLE_STATIC_STREAM_ID);
 					float[] idleOut = stepIdleStaticStream(
 						idleKey, SpeakerProfile.CAB_SPEAKER, false, cabMix.x, cabMix.y, cabMix.z,
-						cabMix.gain, cabMix.refDist, cabMix.maxDist, sigQ, det, jam, false, hasOpenAl, nowMs
+						cabMix.gain, cabMix.refDist, cabMix.maxDist, cabMix.rolloffFactor,
+						sigQ, det, jam, false, hasOpenAl, nowMs
 					);
 					if (idleOut != null && 2 >= oscPriority) {
 						oscPriority = 2;
@@ -304,7 +327,11 @@ public final class RadioOpenAlMixer {
 			stream.destroy();
 		}
 		activeStreams.clear();
-		dspClockSec = 0.0;
+	}
+
+	double streamDspClockSec(StreamKey key) {
+		AlSinkStream stream = activeStreams.get(key);
+		return stream == null ? -1.0 : stream.dspClockSec;
 	}
 
 	private float[] stepIdleStaticStream(
@@ -315,6 +342,7 @@ public final class RadioOpenAlMixer {
 		float gain,
 		float refDist,
 		float maxDist,
+		float rolloffFactor,
 		float sigQ,
 		float detune01,
 		float jammer01,
@@ -325,17 +353,19 @@ public final class RadioOpenAlMixer {
 		if (gain <= 0.001f) {
 			return null;
 		}
-		AlSinkStream stream = activeStreams.computeIfAbsent(idleKey, k -> new AlSinkStream(k, hasOpenAl, nowMs));
+		AlSinkStream stream = activeStreams.computeIfAbsent(
+			idleKey, k -> new AlSinkStream(k, hasOpenAl, rolloffFactor, nowMs)
+		);
 		stream.reclaimProcessedBuffers();
-		stream.updateSpatial(relative, x, y, z, gain, refDist, maxDist);
+		stream.updateSpatial(relative, x, y, z, gain, refDist, maxDist, rolloffFactor);
 
 		float[] latest = null;
-		int queued = stream.sourceId != 0 ? AL10.alGetSourcei(stream.sourceId, AL10.AL_BUFFERS_QUEUED) : 0;
+		int queued = (hasOpenAl && stream.sourceId != 0) ? AL10.alGetSourcei(stream.sourceId, AL10.AL_BUFFERS_QUEUED) : 0;
 		int needed = hasOpenAl ? Math.max(0, Math.min(3, 4 - queued)) : 1;
 		for (int n = 0; n < needed; n++) {
 			float[] frame = new float[ImaAdpcmCodec.FRAME_SAMPLES];
-			stream.dsp.processFrame(frame, profile, sigQ, detune01, jammer01, squelchOn, dspClockSec);
-			dspClockSec += 0.04;
+			stream.dsp.processFrame(frame, profile, sigQ, detune01, jammer01, squelchOn, stream.dspClockSec);
+			stream.dspClockSec += 0.04;
 			stream.queuePcm16(floatsToShorts(frame));
 			latest = frame;
 		}
@@ -353,6 +383,7 @@ public final class RadioOpenAlMixer {
 		float gain,
 		float refDist,
 		float maxDist,
+		float rolloffFactor,
 		int oscPriority
 	) {
 	}
@@ -376,7 +407,8 @@ public final class RadioOpenAlMixer {
 			float gain = computeOwnHandheldGain(radioState.handheldVol(), worldDuck) * mcPlayersVol;
 			return new SinkMix(
 				SpeakerProfile.HANDHELD_SPEAKER, radioState.handheldSquelch(),
-				true, 0.0, 0.0, 0.0, gain, 1.0f, 16.0f, 3
+				true, 0.0, 0.0, 0.0, gain, 1.0f, 16.0f,
+				resolveRolloffFactor(RadioClientState.RECEIVER_OWN_HANDHELD), 3
 			);
 		}
 		if (receiverKind == RadioClientState.RECEIVER_VEHICLE_CAB) {
@@ -396,7 +428,8 @@ public final class RadioOpenAlMixer {
 			return new SinkMix(
 				SpeakerProfile.CAB_SPEAKER, false,
 				false, panelPos[0], panelPos[1], panelPos[2],
-				gain, 2.5f, CAB_OPEN_DOOR_MAX_DIST_M + 2.0f, seated ? 4 : 2
+				gain, 2.5f, CAB_OPEN_DOOR_MAX_DIST_M + 2.0f,
+				resolveRolloffFactor(RadioClientState.RECEIVER_VEHICLE_CAB), seated ? 4 : 2
 			);
 		}
 		if (receiverKind == RadioClientState.RECEIVER_PEER_HANDHELD) {
@@ -419,7 +452,8 @@ public final class RadioOpenAlMixer {
 			}
 			return new SinkMix(
 				SpeakerProfile.HANDHELD_SPEAKER, true,
-				false, px, py, pz, gain, 1.5f, PEER_HANDHELD_MAX_DIST_M + 1.0f, 0
+				false, px, py, pz, gain, 1.5f, PEER_HANDHELD_MAX_DIST_M + 1.0f,
+				resolveRolloffFactor(RadioClientState.RECEIVER_PEER_HANDHELD), 0
 			);
 		}
 		return null;
