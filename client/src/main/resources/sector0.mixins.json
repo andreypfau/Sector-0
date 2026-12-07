@@ -11,6 +11,7 @@
 		"HudMixin",
 		"KeyboardInputMixin",
 		"LevelRendererMixin",
+		"LivingEntityRendererAccessor",
 		"MinecraftMixin",
 		"MouseHandlerMixin",
 		"PostPassMixin",

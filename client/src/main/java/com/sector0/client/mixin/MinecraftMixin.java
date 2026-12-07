@@ -1,6 +1,7 @@
 package com.sector0.client.mixin;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.input.Sector0Keybinds;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
@@ -41,7 +42,7 @@ public abstract class MinecraftMixin {
 
 	@Inject(method = "startUseItem()V", at = @At("HEAD"), cancellable = true)
 	private void sector0$blockStartUseItemWhileSeated(CallbackInfo ci) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		if (Sector0Keybinds.shouldBlockVanillaUseItem()) {
 			ci.cancel();
 		}
 	}

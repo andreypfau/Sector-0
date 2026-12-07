@@ -1,11 +1,13 @@
 package com.sector0.client.mixin;
 
+import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
+import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.vfx.ConcussionController;
@@ -13,8 +15,11 @@ import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.List;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.FirstPersonHandsAndItemsRenderer;
 import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.FirstPersonHandsAndItemsRenderState;
 import net.minecraft.client.renderer.state.level.PlayerRenderState;
 import net.minecraft.resources.Identifier;
 import org.spongepowered.asm.mixin.Final;
@@ -22,6 +27,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(GameRenderer.class)
@@ -90,9 +96,27 @@ public abstract class GameRendererMixin {
 		GpuTextureView depthTexture,
 		CallbackInfo ci
 	) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		if (Sector0ClientMod.worldState().localSeat().isPresent() || Sector0ClientMod.isTacticalRadioScreenOpen()) {
 			ci.cancel();
 		}
+	}
+
+	@Redirect(
+		method = "renderItemInHand(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V",
+		at = @At(
+			value = "INVOKE",
+			target = "Lnet/minecraft/client/renderer/FirstPersonHandsAndItemsRenderer;submitHandsWithItems(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;)V"
+		)
+	)
+	private void sector0$submitEquipmentFirstPerson(
+		FirstPersonHandsAndItemsRenderer renderer,
+		float partialTicks,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		PlayerRenderState playerState,
+		FirstPersonHandsAndItemsRenderState fph
+	) {
+		EquipmentWorldRenderer.submitFirstPersonHands(renderer, partialTicks, poseStack, collector, playerState, fph);
 	}
 
 	@Inject(method = "render()V", at = @At("TAIL"))

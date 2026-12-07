@@ -10,6 +10,7 @@ import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.map.SatelliteTileCache;
 import com.sector0.client.model.VehicleAssetRegistry;
+import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
@@ -24,8 +25,11 @@ import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.qa.QaBridgeServer;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.radio.MicrophoneCapture;
 import com.sector0.client.radio.RadioClientState;
+import com.sector0.client.radio.RadioInteractionResolver.ScreenAnchor;
 import com.sector0.client.radio.RadioOpenAlMixer;
 import com.sector0.client.radio.RadioUdpClient;
 import com.sector0.client.render.Sector0ShaderBridge;
@@ -48,8 +52,10 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -87,6 +93,22 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final RadioUdpClient RADIO_UDP_CLIENT = new RadioUdpClient();
 	private static final RadioOpenAlMixer RADIO_AUDIO_MIXER = new RadioOpenAlMixer();
 	private static final MicrophoneCapture MICROPHONE_CAPTURE = new MicrophoneCapture();
+	private static final EquipmentAssetRegistry EQUIPMENT_ASSET_REGISTRY = new EquipmentAssetRegistry();
+
+	@FunctionalInterface
+	public interface VehicleRadioScreenOpener {
+		void open(int vehicleId, CabRadioStyle style, ScreenAnchor anchor);
+	}
+
+	@FunctionalInterface
+	public interface EwJammerScreenOpener {
+		void open(int jammerId);
+	}
+
+	private static VehicleRadioScreenOpener vehicleRadioScreenOpener;
+	private static Runnable tacticalRadioScreenOpener;
+	private static EwJammerScreenOpener ewJammerScreenOpener;
+	private static BooleanSupplier tacticalRadioScreenOpenSupplier = () -> false;
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
 	private static float lastTrackedVelX;
@@ -158,6 +180,48 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return MICROPHONE_CAPTURE;
 	}
 
+	public static EquipmentAssetRegistry equipmentAssetRegistry() {
+		return EQUIPMENT_ASSET_REGISTRY;
+	}
+
+	public static void setVehicleRadioScreenOpener(VehicleRadioScreenOpener opener) {
+		vehicleRadioScreenOpener = opener;
+	}
+
+	public static void setTacticalRadioScreenOpener(Runnable opener) {
+		tacticalRadioScreenOpener = opener;
+	}
+
+	public static void setEwJammerScreenOpener(EwJammerScreenOpener opener) {
+		ewJammerScreenOpener = opener;
+	}
+
+	public static void setTacticalRadioScreenOpenSupplier(BooleanSupplier supplier) {
+		tacticalRadioScreenOpenSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static boolean isTacticalRadioScreenOpen() {
+		return tacticalRadioScreenOpenSupplier.getAsBoolean();
+	}
+
+	public static void openVehicleRadioScreen(int vehicleId, CabRadioStyle style, ScreenAnchor anchor) {
+		if (vehicleRadioScreenOpener != null) {
+			vehicleRadioScreenOpener.open(vehicleId, style, anchor);
+		}
+	}
+
+	public static void openTacticalRadioScreen() {
+		if (tacticalRadioScreenOpener != null) {
+			tacticalRadioScreenOpener.run();
+		}
+	}
+
+	public static void openEwJammerScreen(int jammerId) {
+		if (ewJammerScreenOpener != null) {
+			ewJammerScreenOpener.open(jammerId);
+		}
+	}
+
 	@Override
 	public void onInitializeClient() {
 		Sector0Network.register(WORLD_STATE);
@@ -190,6 +254,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			RADIO_UDP_CLIENT.disconnect();
 			RADIO_AUDIO_MIXER.clear();
 			RADIO_CLIENT_STATE.clear();
+			EquipmentWorldRenderer.clearEphemeralState();
 		});
 		WORLD_STATE.addClearListener(ArtilleryStrategicCamera.shared()::deactivate);
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);

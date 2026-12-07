@@ -2,15 +2,30 @@ package com.sector0.client.input;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.hud.Sector0ShadersScreen;
 import com.sector0.client.input.VehicleInputController.InputSnapshot;
 import com.sector0.client.map.ArtilleryMapScreen;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
+import com.sector0.client.model.VehicleSpec.CabRadioDef;
+import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.net.Sector0Network;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
+import com.sector0.client.protocol.Sector0Messages.RadioPttState;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaControlState;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.RadioClientState;
+import com.sector0.client.radio.RadioInteractionResolver;
+import com.sector0.client.radio.RadioInteractionResolver.InteractFAction;
+import com.sector0.client.radio.RadioInteractionResolver.InteractFResolution;
+import com.sector0.client.radio.RadioInteractionResolver.RightClickAction;
+import com.sector0.client.radio.RadioInteractionResolver.RightClickResolution;
+import com.sector0.client.radio.RadioInteractionResolver.ScreenAnchor;
+import com.sector0.client.radio.RadioInteractionResolver.VehicleMountHit;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -35,6 +50,8 @@ import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.joml.Vector3fc;
 
 /**
@@ -66,15 +83,67 @@ public final class Sector0Keybinds {
 	private static KeyMapping indirectCharge;
 	private static KeyMapping indirectArc;
 	private static KeyMapping cabDoors;
+	private static KeyMapping radioPtt;
+	private static KeyMapping ewToggle;
 
 	private static boolean registered;
 	private static boolean prevUseDown;
 	private static boolean prevShiftDown;
 	private static boolean prevMmbDown;
+	private static boolean prevRadioPttDown;
 	private static final boolean[] prevAmmoSlotDown = new boolean[4];
 	private static int pendingScrollDelta;
+	private static int cachedAimingCabRadioVehicleId = -1;
+	private static ScreenAnchor cachedCabRadioAnchor;
+	private static boolean cachedHoldingEwJammer;
+	private static boolean cachedAimingVehicleForEwMount;
+	private static int cachedTargetWorldJammerId = -1;
 
 	private Sector0Keybinds() {
+	}
+
+	public static boolean isAimingCabRadio(int vehicleId) {
+		return cachedAimingCabRadioVehicleId >= 0 && cachedAimingCabRadioVehicleId == vehicleId;
+	}
+
+	public static boolean isHoldingEwJammerOnFoot() {
+		return cachedHoldingEwJammer;
+	}
+
+	public static boolean isAimingVehicleForEwMount() {
+		return cachedHoldingEwJammer && cachedAimingVehicleForEwMount;
+	}
+
+	public static int targetWorldJammerId() {
+		return cachedTargetWorldJammerId;
+	}
+
+	public static KeyMapping radioPttKey() {
+		return radioPtt;
+	}
+
+	public static boolean shouldBlockVanillaUseItem() {
+		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+			return true;
+		}
+		if (cachedTargetWorldJammerId > 0) {
+			return true;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || mc.player == null) {
+			return false;
+		}
+		return EquipmentAssetRegistry.resolveEquippedId(
+			mc.player.getMainHandItem(), mc.player.getOffhandItem()
+		).isPresent();
+	}
+
+	public static void syncExternalPttState(boolean wantPtt) {
+		RadioClientState radioState = Sector0ClientMod.radioClientState();
+		boolean active = wantPtt && radioState.handheldPresent() && radioState.handheldPower();
+		if (active != prevRadioPttDown) {
+			applyPttTransition(active, true);
+		}
 	}
 
 	public static void accumulateScroll(double verticalDelta) {
@@ -130,7 +199,7 @@ public final class Sector0Keybinds {
 				new KeyMapping("key.sector0.brake", InputConstants.KEY_B, category)
 			);
 			freeLook = KeyMappingHelper.registerKeyMapping(
-				new KeyMapping("key.sector0.free_look", InputConstants.KEY_LALT, category)
+				new KeyMapping("key.sector0.free_look", InputConstants.KEY_RALT, category)
 			);
 			fieldRepair = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.repair", InputConstants.KEY_R, category)
@@ -168,6 +237,12 @@ public final class Sector0Keybinds {
 			cabDoors = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.cab_doors", InputConstants.KEY_F, category)
 			);
+			radioPtt = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.radio_ptt", InputConstants.KEY_LALT, category)
+			);
+			ewToggle = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.ew_toggle", InputConstants.KEY_SEMICOLON, category)
+			);
 			registered = true;
 		}
 
@@ -183,7 +258,8 @@ public final class Sector0Keybinds {
 		LocalPlayer player = client.player;
 		if (player == null || client.level == null) {
 			drainAllClicks();
-			resetEdges();
+			resetEdges(true);
+			clearCachedTargets();
 			return;
 		}
 		long nowMs = System.currentTimeMillis();
@@ -215,7 +291,9 @@ public final class Sector0Keybinds {
 		}
 		if (client.gui.screen() != null || client.isPaused()) {
 			drainAllClicks();
-			resetEdges();
+			boolean forceClearPtt = client.isPaused() || !Sector0ClientMod.isTacticalRadioScreenOpen();
+			resetEdges(forceClearPtt);
+			clearCachedTargets();
 			controller.reconcileState(player.getId());
 			if (worldState.localSeat().isPresent()) {
 				controller.sendNeutralInput(player.getId(), nowMs);
@@ -262,12 +340,37 @@ public final class Sector0Keybinds {
 		Vec3 eyePos = player.getEyePosition(1.0f);
 		Vec3 lookVec = player.getViewVector(1.0f);
 
-		int resolvedLookTargetId = -1;
 		boolean incapacitated = worldState.localMedical(player.getId())
 			.map(m -> m.lifeState() != com.sector0.client.protocol.Sector0Messages.LifeStateKind.ALIVE)
 			.orElse(false);
+
+		RadioClientState radioState = Sector0ClientMod.radioClientState();
+		boolean canPtt = !incapacitated && radioState.handheldPresent() && radioState.handheldPower();
+		boolean pttDown = canPtt && radioPtt != null && radioPtt.isDown();
+		if (pttDown != prevRadioPttDown) {
+			applyPttTransition(pttDown, !incapacitated);
+		}
+
+		String heldItemId = seatedBefore
+			? null
+			: EquipmentAssetRegistry.resolveEquippedId(player.getMainHandItem(), player.getOffhandItem()).orElse(null);
+		boolean ewToggleClicked = ewToggle != null && ewToggle.consumeClick();
+		if (ewToggleClicked && !seatedBefore && !incapacitated
+			&& EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(heldItemId)) {
+			Sector0Network.send(new EwJammerMountAction(
+				3, 0, 0,
+				new double[] {eyePos.x, eyePos.y, eyePos.z},
+				new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
+			));
+			Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.RADIO_TOGGLE_CLUNK, 0.72f, 1.0f);
+		}
+
+		boolean holdingEwJammerOnFoot = !seatedBefore && EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(heldItemId);
+		cachedHoldingEwJammer = holdingEwJammerOnFoot;
+
+		int resolvedLookTargetId = -1;
+		long frameNs = Sector0WorldRenderer.frameTimeNs();
 		if (!seatedBefore && !incapacitated) {
-			long frameNs = Sector0WorldRenderer.frameTimeNs();
 			Optional<VehicleClientEntity> target = VehicleCollisionHelper.findLookTargetVehicle(
 				eyePos.x, eyePos.y, eyePos.z,
 				lookVec.x, lookVec.y, lookVec.z,
@@ -279,11 +382,118 @@ public final class Sector0Keybinds {
 			}
 		}
 
+		VehicleMountHit ewMountHit = null;
+		boolean validEwGroundHit = false;
+		int targetWorldJammerId = -1;
+		if (!seatedBefore && !incapacitated) {
+			BlockHitResult shortClip = client.level.clip(
+				new ClipContext(eyePos, eyePos.add(lookVec.scale(4.2)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+			);
+			double blockHitDist = shortClip.getType() != HitResult.Type.MISS
+				? shortClip.getLocation().distanceTo(eyePos)
+				: Double.POSITIVE_INFINITY;
+			Optional<EwJammerEntry> aimedJammer = RadioInteractionResolver.raycastTargetJammer(
+				eyePos.x, eyePos.y, eyePos.z, lookVec.x, lookVec.y, lookVec.z,
+				radioState.jammers(), worldState, assets, frameNs,
+				RadioInteractionResolver.EW_WORLD_INTERACT_MAX_DIST_M, blockHitDist
+			);
+			if (aimedJammer.isPresent()) {
+				targetWorldJammerId = aimedJammer.get().jammerId();
+			}
+			if (holdingEwJammerOnFoot) {
+				ewMountHit = RadioInteractionResolver.raycastVehicleMountSurface(
+					eyePos.x, eyePos.y, eyePos.z, lookVec.x, lookVec.y, lookVec.z,
+					worldState, assets, radioState, frameNs,
+					RadioInteractionResolver.EW_MOUNT_MAX_DIST_M, blockHitDist
+				).orElse(null);
+				if (ewMountHit == null && shortClip.getType() != HitResult.Type.MISS) {
+					double gDist = shortClip.getLocation().distanceTo(eyePos);
+					Vec3 gn = Vec3.atLowerCornerOf(shortClip.getDirection().getUnitVec3i());
+					validEwGroundHit = gDist <= RadioInteractionResolver.EW_GROUND_MAX_DIST_M
+						&& gn.y >= RadioInteractionResolver.EW_GROUND_MIN_NORMAL_Y;
+				}
+			}
+		}
+		cachedAimingVehicleForEwMount = holdingEwJammerOnFoot && ewMountHit != null;
+		cachedTargetWorldJammerId = targetWorldJammerId;
+
+		boolean aimingCabRadio = false;
+		ScreenAnchor cabAnchor = null;
+		if (seatedBefore && !incapacitated && seatedVehicle != null && seatedAssets != null
+			&& hasCabInterior && optics.isFirstPersonCab() && seatedAssets.spec().cabRadio() != null) {
+			Camera cabCam = client.gameRenderer != null ? client.gameRenderer.mainCamera() : null;
+			if (cabCam != null && cabCam.isInitialized()) {
+				Vec3 cabEye = cabCam.position();
+				Vector3fc cabFwd = cabCam.forwardVector();
+				Vec3 cabDir = normalizeOrForward(new Vec3(cabFwd.x(), cabFwd.y(), cabFwd.z()));
+				InterpolatedVehiclePose cabPose = Sector0WorldRenderer.interpolatePoseNs(seatedVehicle, seatedAssets, frameNs);
+				OptionalDouble panelHit = RadioInteractionResolver.raycastCabRadioPanel(
+					cabEye.x, cabEye.y, cabEye.z, cabDir.x, cabDir.y, cabDir.z,
+					true, cabPose, seatedAssets.spec()
+				);
+				if (panelHit.isPresent()) {
+					aimingCabRadio = true;
+					CabRadioDef cabRadio = seatedAssets.spec().cabRadio();
+					String panelBone = cabPose.hullBones().containsKey(cabRadio.panelBone())
+						? cabRadio.panelBone()
+						: cabRadio.parentBone();
+					double[] centerW = cabPose.toWorldPoint(panelBone, cabRadio.centerU(), 1.8f);
+					Vector3f camRel = new Vector3f(
+						(float) (centerW[0] - cabEye.x),
+						(float) (centerW[1] - cabEye.y),
+						(float) (centerW[2] - cabEye.z)
+					);
+					float invU = 1.0f / Math.max(seatedAssets.spec().unitsPerMeter(), 1.0f);
+					float[] heU = cabRadio.halfExtentsU();
+					float radiusM = (float) Math.hypot(heU[0] * invU, heU[1] * invU);
+					Matrix4f viewProj = cabCam.getViewRotationProjectionMatrix(new Matrix4f());
+					var win = client.getWindow();
+					cabAnchor = RadioInteractionResolver.projectCabRadioAnchor(
+						camRel, radiusM, viewProj, win.getGuiScaledWidth(), win.getGuiScaledHeight()
+					);
+				}
+			}
+		}
+		cachedAimingCabRadioVehicleId = aimingCabRadio && seatedVehicle != null ? seatedVehicle.vehicleId() : -1;
+		cachedCabRadioAnchor = cabAnchor;
+
 		boolean enterPressed = enterExit.consumeClick() || qa.enterExit();
 		boolean cabDoorsPressed = cabDoors != null && cabDoors.consumeClick();
 		boolean shareCabKey = cabDoors != null && enterExit != null && enterExit.same(cabDoors);
 		boolean shareFpeKey = cabDoors != null && fireExtinguisher != null && cabDoors.same(fireExtinguisher);
 		controller.setKeyConflicts(shareCabKey, shareFpeKey);
+
+		InteractFResolution fRes = RadioInteractionResolver.resolveInteractF(
+			incapacitated,
+			seatedBefore,
+			heldItemId,
+			ewMountHit != null,
+			ewMountHit != null ? ewMountHit.vehicleId() : -1,
+			validEwGroundHit,
+			targetWorldJammerId
+		);
+		if (cabDoorsPressed && fRes.action() != InteractFAction.FALLBACK_CAB_DOORS) {
+			drainVanillaMapping(client.options.keySwapOffhand);
+			switch (fRes.action()) {
+				case ATTACH_EW_TO_VEHICLE -> Sector0Network.send(new EwJammerMountAction(
+					0, 0, fRes.vehicleId(),
+					new double[] {eyePos.x, eyePos.y, eyePos.z},
+					new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
+				));
+				case PLACE_EW_ON_GROUND -> Sector0Network.send(new EwJammerMountAction(
+					1, 0, 0,
+					new double[] {eyePos.x, eyePos.y, eyePos.z},
+					new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
+				));
+				case PICKUP_WORLD_EW -> Sector0Network.send(new EwJammerMountAction(
+					2, fRes.jammerId(), 0,
+					new double[] {eyePos.x, eyePos.y, eyePos.z},
+					new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
+				));
+				default -> {}
+			}
+			cabDoorsPressed = false;
+		}
 
 		boolean fpeKeyPressed = fireExtinguisher.consumeClick();
 		boolean qaCabDoorPulse = qa.fpe()
@@ -319,6 +529,51 @@ public final class Sector0Keybinds {
 		prevMmbDown = mmbDown;
 		boolean spotPressed = (spotTarget != null && spotTarget.consumeClick()) || mmbPressed;
 
+		RightClickResolution rmbRes = RadioInteractionResolver.resolveRightClick(
+			incapacitated,
+			seatedBefore,
+			hasCabInterior && optics.isFirstPersonCab(),
+			seatedVehicle != null ? seatedVehicle.vehicleId() : -1,
+			aimingCabRadio,
+			heldItemId,
+			targetWorldJammerId
+		);
+		boolean rmbHandledByEquipment = false;
+		if (rmbRes.action() != RightClickAction.FALLBACK_VANILLA_OR_VEHICLE && rmbRes.action() != RightClickAction.NONE) {
+			boolean useClicked = false;
+			while (client.options.keyUse.consumeClick()) {
+				useClicked = true;
+			}
+			client.options.keyUse.setDown(false);
+			if (useRising || useClicked) {
+				switch (rmbRes.action()) {
+					case OPEN_VEHICLE_RADIO -> {
+						CabRadioStyle style = (seatedAssets != null && seatedAssets.spec().cabRadio() != null)
+							? seatedAssets.spec().cabRadio().style()
+							: CabRadioStyle.RU_ANALOG_AMBER;
+						ScreenAnchor anchor = cachedCabRadioAnchor != null
+							? cachedCabRadioAnchor
+							: RadioInteractionResolver.FALLBACK_ANCHOR;
+						Sector0ClientMod.openVehicleRadioScreen(rmbRes.vehicleId(), style, anchor);
+						rmbHandledByEquipment = true;
+					}
+					case OPEN_CARRIED_EW_CONFIG -> {
+						Sector0ClientMod.openEwJammerScreen(0);
+						rmbHandledByEquipment = true;
+					}
+					case OPEN_TACTICAL_RADIO -> {
+						Sector0ClientMod.openTacticalRadioScreen();
+						rmbHandledByEquipment = true;
+					}
+					case OPEN_WORLD_EW_CONFIG -> {
+						Sector0ClientMod.openEwJammerScreen(rmbRes.jammerId());
+						rmbHandledByEquipment = true;
+					}
+					default -> {}
+				}
+			}
+		}
+
 		boolean arrowLeft = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_LEFT);
 		boolean arrowRight = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_RIGHT);
 		boolean arrowUp = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_UP);
@@ -327,8 +582,9 @@ public final class Sector0Keybinds {
 		int quadrantElStep = (arrowUp ? 1 : 0) - (arrowDown ? 1 : 0);
 		boolean anyArrowDown = arrowLeft || arrowRight || arrowUp || arrowDown;
 
+		boolean allowRmbBoardFallback = rmbRes.action() == RightClickAction.FALLBACK_VANILLA_OR_VEHICLE;
 		boolean rmbBoardPressed = false;
-		if (!seatedBefore && resolvedLookTargetId >= 0) {
+		if (!seatedBefore && resolvedLookTargetId >= 0 && allowRmbBoardFallback) {
 			VehicleClientEntity lookVehicle = worldState.vehicle(resolvedLookTargetId).orElse(null);
 			if (lookVehicle != null) {
 				try {
@@ -353,7 +609,8 @@ public final class Sector0Keybinds {
 			}
 		}
 
-		boolean opticsToggle = (!rmbBoardPressed && seatedBefore && (useRising || qa.opticsToggle()))
+		boolean opticsToggle = (!rmbBoardPressed && !rmbHandledByEquipment && rmbRes.action() != RightClickAction.OPEN_VEHICLE_RADIO
+				&& seatedBefore && (useRising || qa.opticsToggle()))
 			|| (shiftDown && !prevShiftDown && seatedBefore && !enterPressed && !anyArrowDown);
 		prevUseDown = useDown;
 		prevShiftDown = shiftDown;
@@ -863,6 +1120,12 @@ public final class Sector0Keybinds {
 		if (cabDoors != null) {
 			while (cabDoors.consumeClick()) {}
 		}
+		if (radioPtt != null) {
+			while (radioPtt.consumeClick()) {}
+		}
+		if (ewToggle != null) {
+			while (ewToggle.consumeClick()) {}
+		}
 		pendingScrollDelta = 0;
 	}
 
@@ -874,10 +1137,37 @@ public final class Sector0Keybinds {
 		return (label == null || label.isBlank()) ? fallback : label.toUpperCase(Locale.ROOT);
 	}
 
-	private static void resetEdges() {
+	private static void applyPttTransition(boolean active, boolean playAudio) {
+		prevRadioPttDown = active;
+		Sector0ClientMod.radioClientState().setLocalPttHeld(active);
+		Sector0ClientMod.microphoneCapture().setTransmitting(active);
+		Sector0Network.send(new RadioPttState(active));
+		if (playAudio) {
+			com.sector0.client.audio.Sector0AudioEngine.playRadioUiSound(
+				active
+					? com.sector0.client.audio.Sector0AudioEngine.RADIO_PTT_CLICK_IN
+					: com.sector0.client.audio.Sector0AudioEngine.RADIO_PTT_CLICK_OUT,
+				0.72f,
+				1.0f
+			);
+		}
+	}
+
+	private static void clearCachedTargets() {
+		cachedAimingCabRadioVehicleId = -1;
+		cachedCabRadioAnchor = null;
+		cachedHoldingEwJammer = false;
+		cachedAimingVehicleForEwMount = false;
+		cachedTargetWorldJammerId = -1;
+	}
+
+	private static void resetEdges(boolean forceReleasePtt) {
 		prevUseDown = false;
 		prevShiftDown = false;
 		prevMmbDown = false;
+		if (forceReleasePtt && prevRadioPttDown) {
+			applyPttTransition(false, false);
+		}
 		for (int i = 0; i < prevAmmoSlotDown.length; i++) {
 			prevAmmoSlotDown[i] = false;
 		}

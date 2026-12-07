@@ -11,6 +11,7 @@ import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
+import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.map.ArtilleryWorldOverlayRenderer;
 import com.sector0.client.model.GeoModel;
@@ -29,6 +30,8 @@ import com.sector0.client.model.VehicleRigSolver.RigPose;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ArmorMaterial;
 import com.sector0.client.model.VehicleSpec.ArmorPlateDef;
+import com.sector0.client.model.VehicleSpec.CabRadioDef;
+import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.RocketPodGridDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
@@ -39,7 +42,9 @@ import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
+import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.render.HeadlightProjector.LightQuad;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
@@ -52,6 +57,7 @@ import com.sector0.client.state.VehicleClientEntity.TimedHitDecal;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -238,6 +244,28 @@ public final class Sector0WorldRenderer {
 			}
 			return new float[] {worldDir.x, worldDir.y, worldDir.z};
 		}
+
+		public Matrix4f toWorldMatrix(String boneName) {
+			Matrix4f world = new Matrix4f()
+				.translation((float) x, (float) y, (float) z)
+				.rotate(chassisRot);
+			Matrix4f bone = (boneName == null || boneName.isEmpty()) ? null : hullBones.get(boneName);
+			if (bone != null) {
+				world.mul(bone);
+			}
+			return world;
+		}
+
+		public Matrix4f toCameraRelativeMatrix(String boneName, double camX, double camY, double camZ) {
+			Matrix4f rel = new Matrix4f()
+				.translation((float) (x - camX), (float) (y - camY), (float) (z - camZ))
+				.rotate(chassisRot);
+			Matrix4f bone = (boneName == null || boneName.isEmpty()) ? null : hullBones.get(boneName);
+			if (bone != null) {
+				rel.mul(bone);
+			}
+			return rel;
+		}
 	}
 
 	public static InterpolatedVehiclePose interpolatePose(
@@ -383,6 +411,11 @@ public final class Sector0WorldRenderer {
 				Sector0ClientMod.satelliteTileCache(), win.getGuiScaledWidth(), win.getGuiScaledHeight()
 			);
 		}
+		if (!strategicViewActive) {
+			EquipmentWorldRenderer.renderWorldEws(
+				poseStack, collector, translucentOrder, worldState, assets, cam, frameNs, flirActive, level
+			);
+		}
 		if (vehicles.isEmpty() && projectiles.isEmpty()) {
 			return;
 		}
@@ -458,13 +491,16 @@ public final class Sector0WorldRenderer {
 			poseStack.translate(vx - cam.x, vy - cam.y, vz - cam.z);
 			poseStack.rotate(chassisRot);
 
+			Map<String, Matrix4f> renderHullBones = applyLiveCabRadioPose(
+				va, hullBones, Sector0ClientMod.radioClientState().vehicleRadio(entity.vehicleId()).orElse(null)
+			);
 			final long destroyedDecoMask = curr.destroyedDecoMask();
 			collector.submitCustomGeometry(
 				poseStack,
 				RenderTypes.entityCutoutCull(va.textureId()),
 				(pose, vc) -> {
 					emitBones(
-						pose, vc, va.geo(), hullBones, unitsPerMeter, vehicleLight, vehicleTint,
+						pose, vc, va.geo(), renderHullBones, unitsPerMeter, vehicleLight, vehicleTint,
 						dirtLevel, dirtTintRgb, dirtSeed, va.spec().turret().yawBone(), cullRole,
 						depletedEra, rupturedBone, rupturedSplitGeoZ, destroyedDecoMask
 					);
@@ -472,6 +508,19 @@ public final class Sector0WorldRenderer {
 					emitTrackLinks(pose, vc, va.rightLinkQuads(), rightLinks, unitsPerMeter, vehicleLight, vehicleTint, dirtLevel, dirtTintRgb, dirtSeed ^ 0x5E6F7A8B);
 				}
 			);
+			submitCabRadioLed(
+				poseStack, collector, va, renderHullBones,
+				Sector0ClientMod.radioClientState().vehicleRadio(entity.vehicleId()).orElse(null),
+				vehicleLight, flirActive, cullRole, wallNowMs
+			);
+			if (cullRole == FirstPersonOpticRole.NONE
+				&& va.spec().cabRadio() != null
+				&& Sector0ClientMod.opticsState().isLocalFirstPersonCab(entity.vehicleId())
+				&& Sector0Keybinds.isAimingCabRadio(entity.vehicleId())) {
+				EquipmentWorldRenderer.submitCabRadioHighlight(
+					poseStack, translucentOrder, renderHullBones, va.spec().cabRadio(), wallNowMs
+				);
+			}
 
 			float steerAngleRad = InterpolationMath.lerp(prev.steerAngleRad(), curr.steerAngleRad(), alpha);
 			submitSeatedCabOccupants(
@@ -1978,6 +2027,94 @@ public final class Sector0WorldRenderer {
 		return null;
 	}
 
+	private static Map<String, Matrix4f> applyLiveCabRadioPose(
+		VehicleAssets va,
+		Map<String, Matrix4f> hullBones,
+		VehicleRadioVisual vr
+	) {
+		if (va == null || hullBones == null || vr == null) {
+			return hullBones;
+		}
+		Matrix4f volMat = hullBones.get("radio_knob_vol");
+		Matrix4f tuneMat = hullBones.get("radio_knob_tune");
+		if (volMat == null && tuneMat == null) {
+			return hullBones;
+		}
+		Map<String, Matrix4f> out = new HashMap<>(hullBones);
+		if (volMat != null) {
+			GeoBone b = va.geo().findBone("radio_knob_vol").orElse(null);
+			if (b != null) {
+				float[] p = b.pivot();
+				float spinZ = (-135.0f + Math.clamp(vr.vol01(), 0.0f, 1.0f) * 270.0f) * (float) Math.PI / 180.0f;
+				out.put("radio_knob_vol", new Matrix4f(volMat)
+					.translate(p[0], p[1], p[2])
+					.rotateZ(spinZ)
+					.translate(-p[0], -p[1], -p[2]));
+			}
+		}
+		if (tuneMat != null) {
+			GeoBone b = va.geo().findBone("radio_knob_tune").orElse(null);
+			if (b != null) {
+				float[] p = b.pivot();
+				float freqNorm = Math.clamp((vr.freqKhz() - 30_000) / 78_000.0f, 0.0f, 1.0f);
+				float spinZ = freqNorm * (float) (Math.PI * 8.0);
+				out.put("radio_knob_tune", new Matrix4f(tuneMat)
+					.translate(p[0], p[1], p[2])
+					.rotateZ(spinZ)
+					.translate(-p[0], -p[1], -p[2]));
+			}
+		}
+		return out;
+	}
+
+	private static void submitCabRadioLed(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		VehicleAssets va,
+		Map<String, Matrix4f> hullBones,
+		VehicleRadioVisual vr,
+		int vehicleLight,
+		boolean flirActive,
+		FirstPersonOpticRole cullRole,
+		long nowMs
+	) {
+		if (va == null || hullBones == null || shouldCullBoneForFirstPersonOptic(va.geo(), "radio_led", cullRole)) {
+			return;
+		}
+		GeoBone ledBone = va.geo().findBone("radio_led").orElse(null);
+		Matrix4f ledMat = hullBones.get("radio_led");
+		if (ledBone == null || ledMat == null || ledBone.quads().isEmpty()) {
+			return;
+		}
+		boolean powerOn = vr != null && vr.powerOn();
+		CabRadioStyle style = va.spec().cabRadio() != null
+			? va.spec().cabRadio().style()
+			: CabRadioStyle.RU_ANALOG_AMBER;
+		final Identifier tex;
+		final int light;
+		final int tint;
+		if (powerOn && !flirActive) {
+			Sector0ClientMod.decalAtlas().ensureUploaded();
+			tex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
+			light = LightCoordsUtil.FULL_BRIGHT;
+			tint = EquipmentWorldRenderer.cabRadioLedArgb(true, style, vr.scanning(), nowMs);
+		} else {
+			tex = va.textureId();
+			light = flirActive ? LightCoordsUtil.FULL_BRIGHT : vehicleLight;
+			tint = flirActive ? 0xFFC0C0C0 : 0xFFFFFFFF;
+		}
+		final float unitsPerMeter = va.spec().unitsPerMeter();
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityCutoutCull(tex),
+			(pose, vc) -> {
+				Matrix4f worldMat = new Matrix4f(pose.pose()).mul(ledMat);
+				Matrix3f normalMat = new Matrix3f(pose.normal()).mul(new Matrix3f(ledMat)).scale(unitsPerMeter);
+				emitQuads(vc, ledBone.quads(), worldMat, normalMat, light, tint, new Vector3f(), new Vector3f());
+			}
+		);
+	}
+
 	private static void emitRupturedBarrelPetals(
 		PoseStack.Pose pose,
 		VertexConsumer vc,
@@ -2774,7 +2911,7 @@ public final class Sector0WorldRenderer {
 		boolean hasDepletedEra = depletedEraPlates != null && !depletedEraPlates.isEmpty();
 
 		for (GeoBone bone : geo.bones()) {
-			if (shouldCullBoneForFirstPersonOptic(geo, bone.name(), opticRole)) {
+			if (shouldCullBoneForFirstPersonOptic(geo, bone.name(), opticRole) || "radio_led".equals(bone.name())) {
 				continue;
 			}
 			Matrix4f boneHullMat = boneMats.get(bone.name());
