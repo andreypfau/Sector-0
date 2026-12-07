@@ -6954,3 +6954,225 @@ fn s0_tab_completion_literals_and_command_execution_e2e() {
         "/s0 hit engine (default damage) must subtract 50 HP: before={hp_after_200}, after={hp_after_default}"
     );
 }
+
+#[test]
+fn twenty_one_clustered_vehicles_stay_within_tick_budget_and_wake_on_pit() {
+    let mut server = TestServer::start();
+    let (_, driver) = server.join_player(
+        DRIVER_UUID,
+        "Driver",
+        DVec3::new(-8.0, f64::from(GROUND_SURFACE_Y), -8.0),
+    );
+    server.ticks_all(3);
+
+    // Spawn 21 mixed vehicles in a clustered grid plus 14 infantry NPCs (matching playtest report).
+    let specs = [
+        "leopard_2a7v",
+        "t72b3",
+        "t90m_proryv",
+        "msta_s_2s19m2",
+        "m142_himars",
+        "bm21_grad",
+        "pzh_2000",
+        "t55am",
+        "m1a2_sepv3_abrams",
+    ];
+    let mut spawned_ids = Vec::new();
+    {
+        let world = server.dim_world();
+        let catalog = world
+            .resource::<sector0_server::vehicle_plugin::VehicleCatalog>()
+            .clone();
+        for i in 0..21_usize {
+            let col = (i % 5) as f64;
+            let row = (i / 5) as f64;
+            let pos = glam::DVec3::new(
+                -16.0 + col * 9.0,
+                f64::from(GROUND_SURFACE_Y),
+                -16.0 + row * 10.0,
+            );
+            let spec_id = specs[i % specs.len()];
+            let spec = catalog.get(spec_id).expect("vehicle spec loaded");
+            let vid = world
+                .resource_mut::<sector0_server::vehicle_plugin::NextIds>()
+                .alloc_vehicle();
+            let veh = Vehicle::new(vid, spec, pos, 0.0);
+            let ent = world.spawn(veh).id();
+            world
+                .resource_mut::<sector0_server::vehicle_plugin::VehicleIndex>()
+                .0
+                .insert(vid, ent);
+            spawned_ids.push(vid);
+        }
+        for i in 0..14_usize {
+            let pos = glam::DVec3::new(
+                -18.0 + (i % 7) as f64 * 4.0,
+                f64::from(GROUND_SURFACE_Y),
+                34.0 + (i / 7) as f64 * 4.0,
+            );
+            let next_npc_id = world
+                .resource_mut::<sector0_server::vehicle_plugin::NextIds>()
+                .alloc_npc();
+            world.spawn(sector0_server::npc_plugin::RagdollNpc::new(
+                next_npc_id,
+                pos,
+                0.0,
+            ));
+        }
+    }
+    server.ticks_all(25);
+
+    // Board the first spawned vehicle (Leopard 2A7V at (-16, ground, -16)) with a clear -Z lane.
+    let drive_vid = spawned_ids[0];
+    let drive_start_pos = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == drive_vid)
+            .expect("drive vehicle exists")
+            .chassis
+            .pos
+    };
+    {
+        let world = server.dim_world();
+        for (owner, mut tf) in world
+            .query_filtered::<(&Owner, &mut Transform), With<Player>>()
+            .iter_mut(world)
+        {
+            if owner.0 == driver {
+                tf.translation = DVec3::new(
+                    drive_start_pos.x + 2.6,
+                    f64::from(GROUND_SURFACE_Y),
+                    drive_start_pos.z,
+                );
+                tf.rotation =
+                    mcrs_minecraft_engine_world::entity::physics::Rotation::new(90.0, 0.0);
+            }
+        }
+    }
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: drive_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    let t0 = std::time::Instant::now();
+    for seq in 1..=40_u32 {
+        server.send_sector0(
+            driver,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: drive_vid,
+                seq,
+                throttle: 1.0,
+                steer: 0.15,
+                brake: false,
+                aim_world: [
+                    drive_start_pos.x as f32,
+                    GROUND_SURFACE_Y as f32 + 1.5,
+                    (drive_start_pos.z - 80.0) as f32,
+                ],
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: [0.0; 3],
+            }),
+        );
+        server.ticks_all(1);
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let avg_ms_per_tick = elapsed_ms / 40.0;
+
+    let drive_end = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == drive_vid)
+            .expect("drive vehicle exists")
+            .chassis
+            .clone()
+    };
+    let moved_m = (drive_end.pos.x - drive_start_pos.x).hypot(drive_end.pos.z - drive_start_pos.z);
+    let speed_mps = drive_end.vel.x.hypot(drive_end.vel.z);
+    assert!(
+        moved_m > 3.0 && speed_mps > 2.0,
+        "driven Leopard must accelerate smoothly (moved={moved_m:.2}m, speed={speed_mps:.2}m/s)"
+    );
+
+    // Sleeping-vehicle wake-up invariant: digging a pit under a parked sleeping tank must wake it and drop it in.
+    let parked_vid = spawned_ids[10];
+    let parked_pos = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == parked_vid)
+            .expect("parked vehicle exists")
+            .chassis
+            .pos
+    };
+    assert!(
+        (parked_pos.y - f64::from(GROUND_SURFACE_Y)).abs() < 0.25,
+        "parked tank must remain grounded on flat terrain: y={}",
+        parked_pos.y
+    );
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .expect("single world dim");
+        let cx = parked_pos.x.floor() as i32;
+        let cz = parked_pos.z.floor() as i32;
+        for dx in -4..=4 {
+            for dz in -5..=5 {
+                for dy in -2..=0 {
+                    world.write_message(
+                        mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                            dimension: dim,
+                            pos: BlockPos::new(cx + dx, GROUND_SURFACE_Y - 1 + dy, cz + dz),
+                            new_state: BlockStateId::AIR,
+                            flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                            recursion_left: 0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    server.ticks_all(30);
+    let parked_after_pit = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == parked_vid)
+            .expect("parked vehicle exists")
+            .chassis
+            .pos
+    };
+    assert!(
+        parked_after_pit.y < f64::from(GROUND_SURFACE_Y) - 0.5,
+        "sleeping parked tank must wake up and fall when terrain underneath is excavated: y={}",
+        parked_after_pit.y
+    );
+
+    assert!(
+        avg_ms_per_tick < 25.0,
+        "21 vehicles + 14 NPCs must run well under 50 ms tick budget (got {avg_ms_per_tick:.2} ms/tick)"
+    );
+}

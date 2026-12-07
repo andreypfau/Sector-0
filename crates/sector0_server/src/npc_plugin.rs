@@ -1109,17 +1109,34 @@ pub fn step_ragdoll_npcs(
             tick_broken: Some(&tick_broken.0),
         });
 
-    let footprints: Vec<VehicleFootprint> = vehicles
+    let npc_positions: Vec<glam::DVec3> = npcs
         .iter()
-        .filter_map(|v| {
-            let spec = catalog.get(&v.spec_id)?;
-            Some(VehicleFootprint::from_vehicle(
-                v,
-                spec,
-                catalog.geo(&v.spec_id),
-            ))
-        })
+        .filter(|(_, npc)| !npc.is_obliterated())
+        .map(|(_, npc)| npc.pos)
         .collect();
+    let footprints: Vec<VehicleFootprint> = if npc_positions.is_empty() {
+        Vec::new()
+    } else {
+        vehicles
+            .iter()
+            .filter_map(|v| {
+                let near_any_npc = npc_positions.iter().any(|p| {
+                    let dx = v.chassis.pos.x - p.x;
+                    let dz = v.chassis.pos.z - p.z;
+                    dx * dx + dz * dz <= 14.0 * 14.0
+                });
+                if !near_any_npc {
+                    return None;
+                }
+                let spec = catalog.get(&v.spec_id)?;
+                Some(VehicleFootprint::from_vehicle(
+                    v,
+                    spec,
+                    catalog.geo(&v.spec_id),
+                ))
+            })
+            .collect()
+    };
 
     let sessions: Vec<PlayerSession> = players.iter().map(|o| o.0).collect();
     let mut despawned_ids: Vec<u32> = Vec::new();

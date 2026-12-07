@@ -110,7 +110,7 @@ pub fn is_block_solid(
     y: i32,
     z: i32,
 ) -> bool {
-    if tick_broken.is_some_and(|set| set.contains(&[x, y, z])) {
+    if tick_broken.is_some_and(|set| !set.is_empty() && set.contains(&[x, y, z])) {
         return false;
     }
     let Ok(state_id) = view.block(BlockPos::new(x, y, z)) else {
