@@ -64,7 +64,7 @@ use mcrs_minecraft_heightmap::{
     MotionHeightmap, NoLeavesHeightmap, SolidHeightmap, SurfaceHeightmap,
 };
 use mcrs_minecraft_inventory_server::InventoryServerPlugin;
-use mcrs_minecraft_item_component::{CustomData, CustomName, MaxStackSize};
+use mcrs_minecraft_item_component::{CustomData, ItemModel, ItemName, MaxStackSize};
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_network::metrics::PacketDispatcher;
 use mcrs_minecraft_network::{ConnectionState, Instant};
@@ -722,8 +722,13 @@ fn spawned_player_receives_tactical_radio_in_slot_0_and_can_receive_jammer() {
             .get::<MaxStackSize>(stack0)
             .expect("MaxStackSize present");
         assert_eq!(max_stack.0, 1);
-        let custom_name = world.get::<CustomName>(stack0).expect("CustomName present");
-        assert_eq!(custom_name.0, Text::text("Тактическая рация"));
+        let item_name = world.get::<ItemName>(stack0).expect("ItemName present");
+        assert_eq!(
+            item_name.0,
+            Text::translate("item.sector0.tactical_radio", Vec::new())
+        );
+        let item_model = world.get::<ItemModel>(stack0).expect("ItemModel present");
+        assert_eq!(item_model.get(), rl!("sector0:tactical_radio"));
     }
 
     // 2) Duplicate prevention when allow_duplicate == false
@@ -745,8 +750,12 @@ fn spawned_player_receives_tactical_radio_in_slot_0_and_can_receive_jammer() {
         );
         assert_eq!(world.get::<MaxStackSize>(stack1).map(|m| m.0), Some(1));
         assert_eq!(
-            world.get::<CustomName>(stack1).map(|c| &c.0),
-            Some(&Text::text("Купол РЭБ"))
+            world.get::<ItemName>(stack1).map(|c| &c.0),
+            Some(&Text::translate("item.sector0.ew_jammer_dome", Vec::new()))
+        );
+        assert_eq!(
+            world.get::<ItemModel>(stack1).map(ItemModel::get),
+            Some(rl!("sector0:ew_jammer_dome"))
         );
     }
 

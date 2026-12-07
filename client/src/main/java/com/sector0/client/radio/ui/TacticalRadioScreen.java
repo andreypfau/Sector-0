@@ -52,10 +52,19 @@ public final class TacticalRadioScreen extends Screen {
 	private static final float HAND_PITCH_DEG = 18.0f;
 
 	private static final float CENTER_OFFSET_X = 0.0f;
-	private static final float CENTER_OFFSET_Y = 0.02f;
+	public static final float CENTER_OFFSET_Y = 0.14f;
 	private static final float CENTER_SCALE = 1.0f;
 	private static final float CENTER_YAW_DEG = -6.0f;
 	private static final float CENTER_PITCH_DEG = 3.0f;
+
+	public static final float MIN_ZOOM_SCALE = 0.68f;
+	public static final float MAX_ZOOM_SCALE = 1.60f;
+	private static final float ORBIT_PITCH_MIN_DEG = -68.0f;
+	private static final float ORBIT_PITCH_MAX_DEG = 68.0f;
+	private static final float ORBIT_YAW_DEG_PER_PX = 0.55f;
+	private static final float ORBIT_PITCH_DEG_PER_PX = 0.42f;
+	private static final double ORBIT_DRAG_THRESHOLD_PX = 4.0;
+	private static final long DOUBLE_CLICK_RESET_MS = 320L;
 
 	private static final float BG_DIM_MAX_ALPHA = 0.56f;
 	private static final float PARALLAX_YAW_DEG = 5.0f;
@@ -106,18 +115,32 @@ public final class TacticalRadioScreen extends Screen {
 
 	private float parallaxYawDeg;
 	private float parallaxPitchDeg;
+	private float orbitYawDeg;
+	private float targetOrbitYawDeg;
+	private float orbitPitchDeg;
+	private float targetOrbitPitchDeg;
+	private float zoomScale = 1.0f;
+	private float targetZoomScale = 1.0f;
 	private float rollDeg;
 	private float breathePitchDeg;
 	private float antennaSpringDeg;
 	private float antennaVelDeg;
 	private float prevOpenT;
-	private float prevParallaxYaw;
+	private float prevTotalYaw;
 
 	private String hoveredBone;
 	private String draggingBone;
 	private double lastDragX;
 	private double lastDragY;
 	private double dragAccum;
+	private boolean lmbOrbiting;
+	private boolean rmbPressed;
+	private boolean rmbOrbitDragged;
+	private double orbitDownX;
+	private double orbitDownY;
+	private double orbitLastX;
+	private double orbitLastY;
+	private long lastEmptyLeftClickMs;
 	private int knobTickCounter;
 	private boolean mousePttDown;
 	private boolean altPttDown;
@@ -266,7 +289,7 @@ public final class TacticalRadioScreen extends Screen {
 			poseState,
 			lift.offsetXNorm(),
 			lift.offsetYNorm(),
-			lift.modelScale(),
+			effectiveModelScale(lift),
 			0, 0, this.width, this.height,
 			basePipScale,
 			null
@@ -290,33 +313,40 @@ public final class TacticalRadioScreen extends Screen {
 			? Pseudo3DUiToolkit.easeInQuad(openProgress)
 			: Pseudo3DUiToolkit.easeOutCubic(openProgress);
 
-		// Smooth ±5° Y / ±3° X cursor parallax + gentle breathing scaled in as model reaches center.
+		// Smooth ±5° Y / ±3° X cursor parallax + user 360° orbit rotation + smooth scroll zoom.
 		float w = Math.max(1.0f, this.width);
 		float h = Math.max(1.0f, this.height);
 		float normX = Math.clamp((float) ((mouseX - w * 0.5f) / (w * 0.5f)), -1.0f, 1.0f);
 		float normY = Math.clamp((float) ((mouseY - h * 0.5f) / (h * 0.5f)), -1.0f, 1.0f);
-		float targetYaw = normX * PARALLAX_YAW_DEG * t;
-		float targetPitch = -normY * PARALLAX_PITCH_DEG * t;
+		boolean activelyOrbiting = lmbOrbiting || rmbOrbitDragged;
+		float targetYaw = activelyOrbiting ? 0.0f : (normX * PARALLAX_YAW_DEG * t);
+		float targetPitch = activelyOrbiting ? 0.0f : (-normY * PARALLAX_PITCH_DEG * t);
 
 		float parAlpha = safeDt > 0.0f ? (1.0f - (float) Math.exp(-safeDt / 0.08f)) : 1.0f;
 		parallaxYawDeg += (targetYaw - parallaxYawDeg) * parAlpha;
 		parallaxPitchDeg += (targetPitch - parallaxPitchDeg) * parAlpha;
 
+		float orbitAlpha = safeDt > 0.0f ? (1.0f - (float) Math.exp(-safeDt / 0.055f)) : 1.0f;
+		orbitYawDeg += (targetOrbitYawDeg - orbitYawDeg) * orbitAlpha;
+		orbitPitchDeg += (targetOrbitPitchDeg - orbitPitchDeg) * orbitAlpha;
+		zoomScale += (targetZoomScale - zoomScale) * orbitAlpha;
+
 		double timeSec = (System.currentTimeMillis() & 0xFFFFFL) * 0.001;
 		rollDeg = (float) (Math.sin(timeSec * 1.35) * 0.65 * t);
 		breathePitchDeg = (float) (Math.cos(timeSec * 1.85) * 0.45 * t);
 
-		// Damped spring whip antenna excited by lift motion & cursor parallax velocity.
+		// Damped spring whip antenna excited by lift motion & orbit/parallax yaw velocity.
+		float totalYaw = parallaxYawDeg + orbitYawDeg * t;
 		if (safeDt > 1e-4f) {
 			float liftVel = (t - prevOpenT) / safeDt;
-			float yawVel = (parallaxYawDeg - prevParallaxYaw) / safeDt;
-			antennaVelDeg += (-liftVel * 18.0f - yawVel * 0.35f) * safeDt;
+			float yawVel = (totalYaw - prevTotalYaw) / safeDt;
+			antennaVelDeg += (-liftVel * 18.0f - yawVel * 0.22f) * safeDt;
 			float accel = -95.0f * antennaSpringDeg - 7.5f * antennaVelDeg;
 			antennaVelDeg += accel * safeDt;
 			antennaSpringDeg = Math.clamp(antennaSpringDeg + antennaVelDeg * safeDt, -14.0f, 14.0f);
 		}
 		prevOpenT = t;
-		prevParallaxYaw = parallaxYawDeg;
+		prevTotalYaw = totalYaw;
 
 		// Smooth 3D knob & button springs.
 		knobFreqRad = Pseudo3DUiToolkit.stepKnobSpringAngle(knobFreqRad, targetKnobFreqRad(), safeDt);
@@ -342,13 +372,15 @@ public final class TacticalRadioScreen extends Screen {
 		if (assets != null && !closing && this.width > 0 && this.height > 0) {
 			if (draggingBone != null) {
 				hoveredBone = draggingBone;
+			} else if (lmbOrbiting || rmbOrbitDragged) {
+				hoveredBone = null;
 			} else {
 				hoveredBone = TacticalRadioPipRenderer.hitTestBone(
 					assets.geo(),
 					buildPoseState(lift, null),
 					lift.offsetXNorm(),
 					lift.offsetYNorm(),
-					lift.modelScale(),
+					effectiveModelScale(lift),
 					0, 0, this.width, this.height,
 					mouseX, mouseY
 				);
@@ -360,6 +392,26 @@ public final class TacticalRadioScreen extends Screen {
 
 	public LiftPose currentLiftPose() {
 		return computeLiftPose(openProgress, closing);
+	}
+
+	public float effectiveModelScale() {
+		return effectiveModelScale(currentLiftPose());
+	}
+
+	private float effectiveModelScale(LiftPose lift) {
+		float t = closing
+			? Pseudo3DUiToolkit.easeInQuad(openProgress)
+			: Pseudo3DUiToolkit.easeOutCubic(openProgress);
+		float z = 1.0f + (zoomScale - 1.0f) * t;
+		return lift.modelScale() * z;
+	}
+
+	public float currentZoomScale() {
+		return zoomScale;
+	}
+
+	public boolean isClosing() {
+		return closing;
 	}
 
 	public PoseState currentPoseState() {
@@ -375,10 +427,13 @@ public final class TacticalRadioScreen extends Screen {
 		boolean jammed = powerOn && snap != null && snap.jammer01() >= 0.35f;
 		int ledArgb = EquipmentWorldRenderer.tacticalRadioLedArgb(powerOn, tx, rx, jammed, nowMs);
 		float swayDeg = antennaSpringDeg + (float) (Math.sin(timeSec * 2.4) * 1.15);
+		float t = closing
+			? Pseudo3DUiToolkit.easeInQuad(openProgress)
+			: Pseudo3DUiToolkit.easeOutCubic(openProgress);
 
 		return new PoseState(
-			lift.yawDeg() + parallaxYawDeg,
-			lift.pitchDeg() + parallaxPitchDeg + breathePitchDeg,
+			lift.yawDeg() + parallaxYawDeg + orbitYawDeg * t,
+			Math.clamp(lift.pitchDeg() + parallaxPitchDeg + orbitPitchDeg * t + breathePitchDeg, -80.0f, 80.0f),
 			rollDeg,
 			knobFreqRad,
 			knobVolRad,
@@ -404,7 +459,7 @@ public final class TacticalRadioScreen extends Screen {
 			poseState,
 			lift.offsetXNorm(),
 			lift.offsetYNorm(),
-			lift.modelScale(),
+			effectiveModelScale(lift),
 			0, 0, this.width, this.height
 		);
 		float tlX = quad[0], tlY = quad[1];
@@ -416,7 +471,8 @@ public final class TacticalRadioScreen extends Screen {
 		float m10 = (blX - tlX) / LCD_VIRTUAL_H;
 		float m11 = (blY - tlY) / LCD_VIRTUAL_H;
 		float det = m00 * m11 - m01 * m10;
-		if (!Float.isFinite(det) || Math.abs(det) < 1e-4f) {
+		// Backface-cull the 2D LCD overlay cleanly when user rotates the radio past ~90 deg to inspect the rear.
+		if (!Float.isFinite(det) || det <= 1e-4f) {
 			return;
 		}
 
@@ -513,6 +569,10 @@ public final class TacticalRadioScreen extends Screen {
 	}
 
 	private void updateHoverCursor(GuiGraphicsExtractor gfx) {
+		if (lmbOrbiting || rmbOrbitDragged) {
+			gfx.requestCursor(CursorTypes.RESIZE_ALL);
+			return;
+		}
 		String active = draggingBone != null ? draggingBone : hoveredBone;
 		if (TacticalRadioPipRenderer.BONE_KNOB_FREQ.equals(active)
 			|| TacticalRadioPipRenderer.BONE_KNOB_VOL.equals(active)) {
@@ -532,22 +592,40 @@ public final class TacticalRadioScreen extends Screen {
 		if (assets == null) {
 			return super.mouseClicked(event, isDoubleClick);
 		}
+		if (event.isRightMouse()) {
+			rmbPressed = true;
+			rmbOrbitDragged = false;
+			orbitDownX = event.x();
+			orbitDownY = event.y();
+			orbitLastX = event.x();
+			orbitLastY = event.y();
+			return true;
+		}
 		LiftPose lift = currentLiftPose();
 		String hit = TacticalRadioPipRenderer.hitTestBone(
 			assets.geo(),
 			buildPoseState(lift, hoveredBone),
 			lift.offsetXNorm(),
 			lift.offsetYNorm(),
-			lift.modelScale(),
+			effectiveModelScale(lift),
 			0, 0, Math.max(1, this.width), Math.max(1, this.height),
 			event.x(), event.y()
 		);
-		if (event.isRightMouse() && hit == null) {
-			startClosing();
-			return true;
-		}
-		if (!event.isLeftMouse() || hit == null) {
+		if (!event.isLeftMouse()) {
 			return super.mouseClicked(event, isDoubleClick);
+		}
+		if (hit == null) {
+			long nowMs = System.currentTimeMillis();
+			if (isDoubleClick || nowMs - lastEmptyLeftClickMs <= DOUBLE_CLICK_RESET_MS) {
+				resetInspectView();
+				lastEmptyLeftClickMs = 0L;
+			} else {
+				lastEmptyLeftClickMs = nowMs;
+			}
+			lmbOrbiting = true;
+			orbitLastX = event.x();
+			orbitLastY = event.y();
+			return true;
 		}
 
 		hoveredBone = hit;
@@ -603,42 +681,74 @@ public final class TacticalRadioScreen extends Screen {
 		if (closing) {
 			return true;
 		}
-		if (draggingBone == null) {
-			return super.mouseDragged(event, dragX, dragY);
-		}
-		double dx = event.x() - lastDragX;
-		double dy = event.y() - lastDragY;
-		lastDragX = event.x();
-		lastDragY = event.y();
-		if (!powerOn) {
+		if (draggingBone != null) {
+			double dx = event.x() - lastDragX;
+			double dy = event.y() - lastDragY;
+			lastDragX = event.x();
+			lastDragY = event.y();
+			if (!powerOn) {
+				return true;
+			}
+			boolean shift = isShiftHeld();
+			dragAccum += (-dy + dx * 0.35);
+			double pxPerStep = shift ? 7.5 : 5.5;
+			int steps = 0;
+			while (dragAccum >= pxPerStep) {
+				dragAccum -= pxPerStep;
+				steps++;
+			}
+			while (dragAccum <= -pxPerStep) {
+				dragAccum += pxPerStep;
+				steps--;
+			}
+			if (steps != 0) {
+				if (TacticalRadioPipRenderer.BONE_KNOB_FREQ.equals(draggingBone)) {
+					adjustFrequencySteps(steps, shift, true);
+				} else if (TacticalRadioPipRenderer.BONE_KNOB_VOL.equals(draggingBone)) {
+					adjustVolumeSteps(steps);
+				}
+			}
 			return true;
 		}
-		boolean shift = isShiftHeld();
-		dragAccum += (-dy + dx * 0.35);
-		double pxPerStep = shift ? 7.5 : 5.5;
-		int steps = 0;
-		while (dragAccum >= pxPerStep) {
-			dragAccum -= pxPerStep;
-			steps++;
-		}
-		while (dragAccum <= -pxPerStep) {
-			dragAccum += pxPerStep;
-			steps--;
-		}
-		if (steps != 0) {
-			if (TacticalRadioPipRenderer.BONE_KNOB_FREQ.equals(draggingBone)) {
-				adjustFrequencySteps(steps, shift, true);
-			} else if (TacticalRadioPipRenderer.BONE_KNOB_VOL.equals(draggingBone)) {
-				adjustVolumeSteps(steps);
+		if (rmbPressed || lmbOrbiting) {
+			double dx = event.x() - orbitLastX;
+			double dy = event.y() - orbitLastY;
+			orbitLastX = event.x();
+			orbitLastY = event.y();
+			if (rmbPressed && !rmbOrbitDragged
+				&& Math.hypot(event.x() - orbitDownX, event.y() - orbitDownY) >= ORBIT_DRAG_THRESHOLD_PX) {
+				rmbOrbitDragged = true;
 			}
+			if (lmbOrbiting || rmbOrbitDragged) {
+				targetOrbitYawDeg += (float) (dx * ORBIT_YAW_DEG_PER_PX);
+				targetOrbitPitchDeg = Math.clamp(
+					targetOrbitPitchDeg + (float) (dy * ORBIT_PITCH_DEG_PER_PX),
+					ORBIT_PITCH_MIN_DEG,
+					ORBIT_PITCH_MAX_DEG
+				);
+			}
+			return true;
 		}
-		return true;
+		return super.mouseDragged(event, dragX, dragY);
 	}
 
 	@Override
 	public boolean mouseReleased(MouseButtonEvent event) {
 		boolean handled = false;
+		if (event.isRightMouse() && rmbPressed) {
+			boolean wasDrag = rmbOrbitDragged;
+			rmbPressed = false;
+			rmbOrbitDragged = false;
+			if (!wasDrag) {
+				startClosing();
+			}
+			return true;
+		}
 		if (event.isLeftMouse()) {
+			if (lmbOrbiting) {
+				lmbOrbiting = false;
+				handled = true;
+			}
 			if (mousePttDown) {
 				mousePttDown = false;
 				syncPttState();
@@ -655,7 +765,7 @@ public final class TacticalRadioScreen extends Screen {
 
 	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-		if (closing || !powerOn || assets == null || !Double.isFinite(scrollY) || Math.abs(scrollY) < 1e-4) {
+		if (closing || assets == null || !Double.isFinite(scrollY) || Math.abs(scrollY) < 1e-4) {
 			return true;
 		}
 		LiftPose lift = currentLiftPose();
@@ -664,26 +774,32 @@ public final class TacticalRadioScreen extends Screen {
 			buildPoseState(lift, hoveredBone),
 			lift.offsetXNorm(),
 			lift.offsetYNorm(),
-			lift.modelScale(),
+			effectiveModelScale(lift),
 			0, 0, Math.max(1, this.width), Math.max(1, this.height),
 			mouseX, mouseY
 		);
 		int dir = scrollY > 0.0 ? 1 : -1;
-		if (TacticalRadioPipRenderer.BONE_KNOB_FREQ.equals(hit)) {
+		if (powerOn && TacticalRadioPipRenderer.BONE_KNOB_FREQ.equals(hit)) {
 			adjustFrequencySteps(dir, isShiftHeld(), true);
 			return true;
 		}
-		if (TacticalRadioPipRenderer.BONE_KNOB_VOL.equals(hit)) {
+		if (powerOn && TacticalRadioPipRenderer.BONE_KNOB_VOL.equals(hit)) {
 			adjustVolumeSteps(dir);
 			return true;
 		}
-		return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+		// Off-knob scroll smoothly zooms the 3D radio inspect view.
+		targetZoomScale = Math.clamp(targetZoomScale + dir * 0.10f, MIN_ZOOM_SCALE, MAX_ZOOM_SCALE);
+		return true;
 	}
 
 	@Override
 	public boolean keyPressed(KeyEvent event) {
 		if (event.isEscape()) {
 			startClosing();
+			return true;
+		}
+		if (event.key() == InputConstants.KEY_R) {
+			resetInspectView();
 			return true;
 		}
 		if (matchesPttKey(event)) {
@@ -714,8 +830,17 @@ public final class TacticalRadioScreen extends Screen {
 		mousePttDown = false;
 		altPttDown = false;
 		draggingBone = null;
+		lmbOrbiting = false;
+		rmbPressed = false;
+		rmbOrbitDragged = false;
 		syncPttState();
 		super.removed();
+	}
+
+	private void resetInspectView() {
+		targetOrbitYawDeg = 0.0f;
+		targetOrbitPitchDeg = 0.0f;
+		targetZoomScale = 1.0f;
 	}
 
 	private void startClosing() {
@@ -723,6 +848,9 @@ public final class TacticalRadioScreen extends Screen {
 			closing = true;
 			mousePttDown = false;
 			draggingBone = null;
+			lmbOrbiting = false;
+			rmbPressed = false;
+			rmbOrbitDragged = false;
 			syncPttState();
 		}
 	}
@@ -731,6 +859,9 @@ public final class TacticalRadioScreen extends Screen {
 		mousePttDown = false;
 		altPttDown = false;
 		draggingBone = null;
+		lmbOrbiting = false;
+		rmbPressed = false;
+		rmbOrbitDragged = false;
 		syncPttState();
 		if (this.minecraft != null && this.minecraft.gui.screen() == this) {
 			this.minecraft.gui.setScreen(null);

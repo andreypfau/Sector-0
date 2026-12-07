@@ -11,12 +11,12 @@ use mcrs_minecraft_engine_item::{
 };
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
-use mcrs_minecraft_item_component::{Count, CustomData, CustomName, Kind, MaxStackSize};
+use mcrs_minecraft_item_component::{Count, CustomData, ItemModel, ItemName, Kind, MaxStackSize};
 use mcrs_minecraft_item_stack::{ItemStack, NameLookup, NameTable, Prototypes};
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_nbt::compound::NbtCompound;
 use mcrs_minecraft_player_holders::PlayerHolders;
-use mcrs_minecraft_resource::rl;
+use mcrs_minecraft_resource::{ResourceLocation, rl};
 use mcrs_minecraft_text::Text;
 use mcrs_minecraft_vanilla_inventory::{PlayerInventoryCommandsExt, VanillaInventoryRequests};
 
@@ -50,6 +50,21 @@ pub fn equipment_display_name(item_id: &str) -> &'static str {
         ITEM_ID_TACTICAL_RADIO => "Тактическая рация",
         ITEM_ID_EW_JAMMER_DOME => "Купол РЭБ",
         _ => "Снаряжение Sector-0",
+    }
+}
+
+pub fn equipment_translation_key(item_id: &str) -> &'static str {
+    match item_id {
+        ITEM_ID_TACTICAL_RADIO => "item.sector0.tactical_radio",
+        ITEM_ID_EW_JAMMER_DOME => "item.sector0.ew_jammer_dome",
+        _ => "item.sector0.tactical_radio",
+    }
+}
+
+pub fn equipment_item_model(item_id: &str) -> ResourceLocation<'static> {
+    match item_id {
+        ITEM_ID_EW_JAMMER_DOME => rl!("sector0:ew_jammer_dome"),
+        _ => rl!("sector0:tactical_radio"),
     }
 }
 
@@ -87,7 +102,11 @@ fn build_equipment_template(
     mcrs_minecraft_item_component::ItemTemplate::new(kind, Count::ONE)
         .set(CustomData(nbt))
         .set(MaxStackSize(1))
-        .set(CustomName(Text::text(equipment_display_name(item_id))))
+        .set(ItemName(Text::translate(
+            equipment_translation_key(item_id),
+            Vec::new(),
+        )))
+        .set(ItemModel::from_static(equipment_item_model(item_id)))
 }
 
 /// Builds a tagged proxy `ItemStack` for a Sector-0 equipment ID (`tactical_radio` or `ew_jammer_dome`).
@@ -351,11 +370,13 @@ type UninitializedPlayerQuery<'w, 's> = Query<
     (With<Player>, Without<SpawnedEquipmentGranted>),
 >;
 
-/// Auto-grants `tactical_radio` into hotbar slot `0` once per player join when inventory is ready.
+/// Auto-grants `tactical_radio` into hotbar slot `0` once per player join when inventory is ready,
+/// and upgrades any legacy persisted Sector-0 equipment stack missing its `ItemModel` component.
 pub fn auto_grant_spawned_equipment(
     mut commands: Commands,
     players: UninitializedPlayerQuery<'_, '_>,
     custom_data: Query<&CustomData>,
+    item_models: Query<&ItemModel>,
     table: Option<Res<ItemTable>>,
     vanilla_requests: Option<Res<VanillaInventoryRequests>>,
     fallback_source: Option<Res<EquipmentRequestSource>>,
@@ -369,6 +390,30 @@ pub fn auto_grant_spawned_equipment(
         let (Some(slots), Some(_holders)) = (slots, holders) else {
             continue;
         };
+        for idx in 0..MAIN_INVENTORY_SLOTS {
+            let Some(stack_ent) = slots.get(usize::from(idx)) else {
+                continue;
+            };
+            let Some(eq_id) = custom_data
+                .get(stack_ent)
+                .ok()
+                .and_then(stack_equipment_id_from_custom_data)
+            else {
+                continue;
+            };
+            if item_models.get(stack_ent).is_err() {
+                let _ = place_equipment_in_slot(
+                    player,
+                    eq_id,
+                    idx,
+                    game_mode,
+                    Some(table),
+                    vanilla_present,
+                    fallback,
+                    &mut commands,
+                );
+            }
+        }
         let _ = give_equipment_item(
             player,
             ITEM_ID_TACTICAL_RADIO,

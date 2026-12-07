@@ -25,5 +25,8 @@
   "key.sector0.indirect_arc": "Toggle Artillery Arc (Low / High)",
   "key.sector0.cab_doors": "Open / Close Cab Doors",
   "key.sector0.radio_ptt": "Radio Push-To-Talk (PTT)",
-  "key.sector0.ew_toggle": "Toggle Carried EW Jammer"
+  "key.sector0.ew_toggle": "Toggle Carried EW Jammer",
+  "item.sector0.tactical_radio": "Tactical Radio",
+  "item.sector0.ew_jammer_dome": "EW Jammer Dome",
+  "itemGroup.sector0.equipment": "Sector-0: Equipment"
 }

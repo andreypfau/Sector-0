@@ -38,7 +38,8 @@ pub const MAX_TX_QUEUE_FRAMES: usize = 35;
 pub const MAX_TRANSMITTERS_PER_SINK: usize = 3;
 const CARRIER_GAP_FRAMES: usize = 20; // 20 * 40 ms = 0.8 s
 const MAX_STATION_TRACK_SAMPLES: usize = AUDIO_SAMPLE_RATE_HZ as usize * 60 * 30;
-const MINUS_3_DBFS_SCALE: f32 = 0.707_945_76;
+// -4.1 dBFS peak headroom avoids 4-bit IMA-ADPCM slope-overload crunch on dense music mixes.
+const STATION_PEAK_NORMALIZE_SCALE: f32 = 0.62;
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const JAMMER_NOISE_STREAM_ID: u32 = 1000;
 
@@ -605,8 +606,8 @@ async fn run_radio_udp_loop(
 
     let mut routing = routing_rx.borrow().clone();
     let mut recv_buf = [0_u8; MAX_UDP_AUDIO_PACKET + 128];
-    let mut tick_interval = tokio::time::interval(Duration::from_millis(u64::from(AUDIO_FRAME_MS)));
-    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let frame_step = Duration::from_millis(u64::from(AUDIO_FRAME_MS));
+    let mut next_frame_at = tokio::time::Instant::now() + frame_step;
 
     loop {
         tokio::select! {
@@ -714,7 +715,22 @@ async fn run_radio_udp_loop(
                     }
                 }
             }
-            _ = tick_interval.tick() => {
+            _ = tokio::time::sleep_until(next_frame_at) => {
+                // Monotonic 40 ms deadline clock: eliminates Windows 15.6 ms timer quantization drift
+                // so streams sustain an exact 25.000 frames/s rate instead of under-clocking at ~21 Hz.
+                let wake_now = tokio::time::Instant::now();
+                let mut frames_due: usize = 0;
+                while next_frame_at <= wake_now && frames_due < 3 {
+                    next_frame_at += frame_step;
+                    frames_due += 1;
+                }
+                if frames_due == 0 {
+                    next_frame_at += frame_step;
+                    frames_due = 1;
+                } else if wake_now.saturating_duration_since(next_frame_at) > frame_step * 6 {
+                    next_frame_at = wake_now + frame_step;
+                }
+
                 if routing_rx.has_changed().unwrap_or(false) {
                     routing = routing_rx.borrow_and_update().clone();
                     sync_sessions(&routing, &mut sessions_by_token, &mut route_seqs);
@@ -731,27 +747,9 @@ async fn run_radio_udp_loop(
                 update_shared_metrics(&metrics, &stations, &sessions_by_token);
 
                 let has_sessions = !sessions_by_token.is_empty();
-                let station_frames: Vec<EncodedRadioFrame> = if has_sessions {
-                    stations
-                        .iter_mut()
-                        .map(|st| {
-                            st.pump_decode();
-                            st.next_encoded_frame()
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-
                 beacon_states.retain(|sid, _| {
                     routing.test_tx_beacons.iter().any(|b| b.stream_id == *sid)
                 });
-                let mut beacon_frames: Vec<(&TestTxBeaconSnapshot, EncodedRadioFrameMeta)> =
-                    Vec::with_capacity(routing.test_tx_beacons.len());
-                for b in &routing.test_tx_beacons {
-                    let st = beacon_states.entry(b.stream_id).or_default();
-                    beacon_frames.push((b, st.next_encoded_frame()));
-                }
 
                 let mut drained_speakers: Vec<(&PlayerRoutingSnapshot, Vec<QueuedVoiceFrame>)> =
                     Vec::new();
@@ -769,87 +767,115 @@ async fn run_radio_udp_loop(
                     }
                 }
 
-                // Fan out ServerRadioRx frames to every active receiver sink.
-                for rx_player in &routing.players {
-                    if !rx_player.can_receive {
-                        continue;
-                    }
-                    let Some(peer_addr) = sessions_by_token
-                        .get(&rx_player.session_token)
-                        .and_then(|s| s.peer_addr)
-                    else {
-                        continue;
+                for frame_idx in 0..frames_due {
+                    let station_frames: Vec<EncodedRadioFrame> = if has_sessions {
+                        stations
+                            .iter_mut()
+                            .map(|st| {
+                                st.pump_decode();
+                                st.next_encoded_frame()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
                     };
 
-                    let mut sinks: Vec<ReceiverSinkSpec> = Vec::new();
-                    if rx_player.handheld_present && rx_player.handheld_power {
-                        sinks.push(ReceiverSinkSpec {
-                            kind: ReceiverKind::OwnHandheld,
-                            receiver_id: 0,
-                            pos_key: RadioSinkPosKey::Player(rx_player.net_id),
-                            pos: rx_player.pos,
-                            freq_khz: rx_player.handheld_freq_khz,
-                            enclosure_mult: rx_player.enclosure_mult,
-                            overhead_voxels: rx_player.overhead_voxels,
-                            j_rx: rx_player.j_rx_handheld,
-                            owner_entity: Some(rx_player.entity),
-                        });
-                    }
-                    for cab in &routing.vehicle_cabs {
-                        let in_range = rx_player.seated_vehicle_id == Some(cab.vehicle_id)
-                            || cab.pos.distance(rx_player.pos) <= 16.0;
-                        if in_range {
-                            sinks.push(ReceiverSinkSpec {
-                                kind: ReceiverKind::VehicleCab,
-                                receiver_id: cab.vehicle_id,
-                                pos_key: RadioSinkPosKey::Vehicle(cab.vehicle_id),
-                                pos: cab.pos,
-                                freq_khz: cab.freq_khz,
-                                enclosure_mult: 1.0,
-                                overhead_voxels: cab.overhead_voxels,
-                                j_rx: cab.j_rx,
-                                owner_entity: None,
-                            });
-                        }
-                    }
-                    for peer in &routing.players {
-                        if peer.entity == rx_player.entity
-                            || !peer.alive
-                            || !peer.handheld_present
-                            || !peer.handheld_power
-                            || peer.handheld_vol <= 0.35
-                        {
-                            continue;
-                        }
-                        if peer.pos.distance(rx_player.pos) <= 7.0 {
-                            sinks.push(ReceiverSinkSpec {
-                                kind: ReceiverKind::PeerHandheld,
-                                receiver_id: peer.net_id,
-                                pos_key: RadioSinkPosKey::Player(peer.net_id),
-                                pos: peer.pos,
-                                freq_khz: peer.handheld_freq_khz,
-                                enclosure_mult: peer.enclosure_mult,
-                                overhead_voxels: peer.overhead_voxels,
-                                j_rx: peer.j_rx_handheld,
-                                owner_entity: Some(peer.entity),
-                            });
-                        }
+                    let mut beacon_frames: Vec<(&TestTxBeaconSnapshot, EncodedRadioFrameMeta)> =
+                        Vec::with_capacity(routing.test_tx_beacons.len());
+                    for b in &routing.test_tx_beacons {
+                        let st = beacon_states.entry(b.stream_id).or_default();
+                        beacon_frames.push((b, st.next_encoded_frame()));
                     }
 
-                    for sink in &sinks {
-                        route_sink_frames(
-                            &sock,
-                            peer_addr,
-                            rx_player.session_token,
-                            sink,
-                            &routing,
-                            &station_frames,
-                            &beacon_frames,
-                            &drained_speakers,
-                            (&silent_payload, silent_pred, silent_step),
-                            &mut route_seqs,
-                        )
-                        .await;
+                    let frame_speakers: &[(&PlayerRoutingSnapshot, Vec<QueuedVoiceFrame>)] =
+                        if frame_idx == 0 {
+                            &drained_speakers
+                        } else {
+                            &[]
+                        };
+
+                    // Fan out ServerRadioRx frames to every active receiver sink.
+                    for rx_player in &routing.players {
+                        if !rx_player.can_receive {
+                            continue;
+                        }
+                        let Some(peer_addr) = sessions_by_token
+                            .get(&rx_player.session_token)
+                            .and_then(|s| s.peer_addr)
+                        else {
+                            continue;
+                        };
+
+                        let mut sinks: Vec<ReceiverSinkSpec> = Vec::new();
+                        if rx_player.handheld_present && rx_player.handheld_power {
+                            sinks.push(ReceiverSinkSpec {
+                                kind: ReceiverKind::OwnHandheld,
+                                receiver_id: 0,
+                                pos_key: RadioSinkPosKey::Player(rx_player.net_id),
+                                pos: rx_player.pos,
+                                freq_khz: rx_player.handheld_freq_khz,
+                                enclosure_mult: rx_player.enclosure_mult,
+                                overhead_voxels: rx_player.overhead_voxels,
+                                j_rx: rx_player.j_rx_handheld,
+                                owner_entity: Some(rx_player.entity),
+                            });
+                        }
+                        for cab in &routing.vehicle_cabs {
+                            let in_range = rx_player.seated_vehicle_id == Some(cab.vehicle_id)
+                                || cab.pos.distance(rx_player.pos) <= 16.0;
+                            if in_range {
+                                sinks.push(ReceiverSinkSpec {
+                                    kind: ReceiverKind::VehicleCab,
+                                    receiver_id: cab.vehicle_id,
+                                    pos_key: RadioSinkPosKey::Vehicle(cab.vehicle_id),
+                                    pos: cab.pos,
+                                    freq_khz: cab.freq_khz,
+                                    enclosure_mult: 1.0,
+                                    overhead_voxels: cab.overhead_voxels,
+                                    j_rx: cab.j_rx,
+                                    owner_entity: None,
+                                });
+                            }
+                        }
+                        for peer in &routing.players {
+                            if peer.entity == rx_player.entity
+                                || !peer.alive
+                                || !peer.handheld_present
+                                || !peer.handheld_power
+                                || peer.handheld_vol <= 0.35
+                            {
+                                continue;
+                            }
+                            if peer.pos.distance(rx_player.pos) <= 7.0 {
+                                sinks.push(ReceiverSinkSpec {
+                                    kind: ReceiverKind::PeerHandheld,
+                                    receiver_id: peer.net_id,
+                                    pos_key: RadioSinkPosKey::Player(peer.net_id),
+                                    pos: peer.pos,
+                                    freq_khz: peer.handheld_freq_khz,
+                                    enclosure_mult: peer.enclosure_mult,
+                                    overhead_voxels: peer.overhead_voxels,
+                                    j_rx: peer.j_rx_handheld,
+                                    owner_entity: Some(peer.entity),
+                                });
+                            }
+                        }
+
+                        for sink in &sinks {
+                            route_sink_frames(
+                                &sock,
+                                peer_addr,
+                                rx_player.session_token,
+                                sink,
+                                &routing,
+                                &station_frames,
+                                &beacon_frames,
+                                frame_speakers,
+                                (&silent_payload, silent_pred, silent_step),
+                                &mut route_seqs,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -1492,11 +1518,12 @@ fn resample_mono_to_16khz(input: &[f32], src_rate: u32) -> Vec<f32> {
     let mut out = Vec::with_capacity(out_len);
 
     if src_rate > dst_rate {
-        // Single-pass 64-phase x 17-tap windowed-sinc polyphase downsampler evaluated only at 16 kHz output samples.
+        // Single-pass 64-phase x 25-tap Blackman-windowed sinc polyphase downsampler with 6.4 kHz cutoff
+        // so sharp high-frequency transients don't alias or trigger 4-bit IMA-ADPCM slope overload.
         const PHASES: usize = 64;
-        const HALF_TAPS: usize = 8;
+        const HALF_TAPS: usize = 12;
         const TAPS: usize = HALF_TAPS * 2 + 1;
-        let fc = 7_200.0_f64 / f64::from(src_rate);
+        let fc = 6_400.0_f64 / f64::from(src_rate);
         let mut kernels = [[0.0_f32; TAPS]; PHASES];
         for (p, kernel) in kernels.iter_mut().enumerate() {
             let frac = p as f64 / PHASES as f64;
@@ -1510,7 +1537,8 @@ fn resample_mono_to_16khz(input: &[f32], src_rate: u32) -> Vec<f32> {
                     x.sin() / (std::f64::consts::PI * d)
                 };
                 let u = ((d + HALF_TAPS as f64 + 0.5) / TAPS as f64).clamp(0.0, 1.0);
-                let win = 0.54 - 0.46 * (2.0 * std::f64::consts::PI * u).cos();
+                let win = 0.42 - 0.50 * (2.0 * std::f64::consts::PI * u).cos()
+                    + 0.08 * (4.0 * std::f64::consts::PI * u).cos();
                 let v = sinc * win;
                 *slot = v as f32;
                 w_sum += v;
@@ -1576,7 +1604,7 @@ fn normalize_to_minus_3_dbfs(samples: &[f32]) -> Vec<i16> {
         .map(f32::abs)
         .fold(0.0_f32, f32::max);
     let scale = if peak > 1e-6 {
-        MINUS_3_DBFS_SCALE / peak
+        STATION_PEAK_NORMALIZE_SCALE / peak
     } else {
         0.0
     };
@@ -1834,6 +1862,89 @@ mod tests {
         assert!(
             max_peak > 14_000,
             "normalized lazy-decoded audio must exceed 14000 peak, got {max_peak}"
+        );
+    }
+
+    #[test]
+    fn monotonic_40ms_deadline_sustains_25hz_stream_without_windows_timer_drift() {
+        let dir = std::env::temp_dir().join(format!("sector0_pacing_25hz_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let handle = start_radio_udp_runtime(0, dir.clone()).expect("udp runtime");
+        let port = handle.udp_port();
+        let token = 0x5151_2525_ABCD_0001_u64;
+
+        handle.update_routing_snapshot(RadioRoutingSnapshot {
+            players: vec![PlayerRoutingSnapshot {
+                entity: Entity::from_raw_u32(11).expect("entity"),
+                net_id: 11,
+                session_token: token,
+                stream_id: 21000,
+                pos: DVec3::ZERO,
+                alive: true,
+                can_receive: true,
+                handheld_present: true,
+                handheld_power: true,
+                handheld_freq_khz: STATION_88_KHZ,
+                handheld_vol: 0.75,
+                handheld_squelch: true,
+                ptt_active: false,
+                enclosure_mult: 1.0,
+                seated_vehicle_id: None,
+                overhead_voxels: 0,
+                j_rx_handheld: 0.0,
+                j_tx: 0.0,
+            }],
+            ..Default::default()
+        });
+
+        let sock = StdUdpSocket::bind("127.0.0.1:0").expect("client udp");
+        sock.set_read_timeout(Some(Duration::from_millis(120)))
+            .expect("timeout");
+        let ka = encode_udp(&UdpAudioPacket {
+            packet_kind: UdpPacketKind::KeepAlive,
+            session_token: token,
+            stream_id: 0,
+            seq: 1,
+            freq_khz: 0,
+            signal_q_u8: 0,
+            detune_u8: 0,
+            jammer_u8: 0,
+            source_flags: 0,
+            receiver_kind: ReceiverKind::OwnHandheld,
+            adpcm_step_index: 0,
+            adpcm_predictor: 0,
+            receiver_id: 0,
+            adpcm_payload: None,
+        })
+        .expect("encode ka");
+        sock.send_to(&ka, ("127.0.0.1", port)).expect("send ka");
+
+        // Wait for first packet, then count packets over an exact 600 ms window (expect ~15 frames @ 25 Hz, NOT ~12 @ 21 Hz).
+        let mut buf = [0_u8; 512];
+        let (first_len, _) = sock.recv_from(&mut buf).expect("first audio frame");
+        let first_pkt = decode_udp(&buf[..first_len]).expect("decode first");
+        let mut prev_seq = first_pkt.seq;
+
+        let window_start = Instant::now();
+        let mut count = 0_usize;
+        while window_start.elapsed() < Duration::from_millis(600) {
+            if let Ok((len, _)) = sock.recv_from(&mut buf) {
+                let pkt = decode_udp(&buf[..len]).expect("decode rx");
+                assert_eq!(
+                    pkt.seq,
+                    prev_seq.wrapping_add(1),
+                    "frames must stay sequential"
+                );
+                prev_seq = pkt.seq;
+                count += 1;
+            }
+        }
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            (14..=17).contains(&count),
+            "expected ~15 frames in 600 ms (25.0 Hz exact), got {count}"
         );
     }
 }

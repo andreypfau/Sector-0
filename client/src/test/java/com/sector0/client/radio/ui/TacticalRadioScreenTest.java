@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.protocol.Sector0Limits;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
@@ -22,12 +24,18 @@ import com.sector0.client.radio.ui.TacticalRadioPipRenderer.PoseState;
 import com.sector0.client.radio.ui.TacticalRadioPipRenderer.ProjectedBoneHit;
 import com.sector0.client.radio.ui.TacticalRadioScreen.LiftPose;
 import com.sector0.client.state.ClientWorldState;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.input.MouseButtonInfo;
+import net.minecraft.client.resources.model.cuboid.CuboidModel;
+import net.minecraft.client.resources.model.cuboid.CuboidModelElement;
+import net.minecraft.client.resources.model.cuboid.UnbakedCuboidGeometry;
 import org.junit.jupiter.api.Test;
 
 class TacticalRadioScreenTest {
@@ -43,7 +51,7 @@ class TacticalRadioScreenTest {
 
 		LiftPose mid = TacticalRadioScreen.computeLiftPose(0.5f, false);
 		assertTrue(mid.offsetXNorm() > 0.0f && mid.offsetXNorm() < 0.38f);
-		assertTrue(mid.offsetYNorm() > 0.02f && mid.offsetYNorm() < 0.42f);
+		assertTrue(mid.offsetYNorm() > TacticalRadioScreen.CENTER_OFFSET_Y && mid.offsetYNorm() < 0.42f);
 		assertTrue(mid.modelScale() > 0.45f && mid.modelScale() < 1.0f);
 		assertTrue(mid.yawDeg() > -32.0f && mid.yawDeg() < -6.0f);
 		assertTrue(mid.pitchDeg() > 3.0f && mid.pitchDeg() < 18.0f);
@@ -51,7 +59,7 @@ class TacticalRadioScreenTest {
 
 		LiftPose end = TacticalRadioScreen.computeLiftPose(1.0f, false);
 		assertEquals(0.0f, end.offsetXNorm(), 1e-4f);
-		assertEquals(0.02f, end.offsetYNorm(), 1e-4f);
+		assertEquals(TacticalRadioScreen.CENTER_OFFSET_Y, end.offsetYNorm(), 1e-4f);
 		assertEquals(1.0f, end.modelScale(), 1e-4f);
 		assertEquals(-6.0f, end.yawDeg(), 1e-3f);
 		assertEquals(3.0f, end.pitchDeg(), 1e-3f);
@@ -103,10 +111,18 @@ class TacticalRadioScreenTest {
 			assertTrue(box.minY() >= 0.0f && box.maxY() <= vh, expected + " Y out of viewport");
 
 			String resolved = TacticalRadioPipRenderer.hitTestBone(
-				assets.geo(), centerPose, 0.0f, 0.02f, 1.0f, 0, 0, vw, vh, box.centerX(), box.centerY()
+				assets.geo(), centerPose, 0.0f, TacticalRadioScreen.CENTER_OFFSET_Y, 1.0f, 0, 0, vw, vh, box.centerX(), box.centerY()
 			);
 			assertEquals(expected, resolved, "clicking projected center of " + expected + " must resolve to itself");
 		}
+
+		// Body-anchored inspect sizing on 3440x1440 ultrawide: radio chassis spans ~58% of viewport height (excluding whip).
+		float ultrawidePipScale = TacticalRadioPipRenderer.computePipScale(assets.geo(), 1440);
+		float expectedBodyHeightPx = (5.97f / EquipmentAssetRegistry.EQUIPMENT_UNITS_PER_METER) * ultrawidePipScale;
+		assertTrue(
+			expectedBodyHeightPx >= 1440.0f * 0.55f && expectedBodyHeightPx <= 1440.0f * 0.61f,
+			"radio chassis height on 1440p must be ~58% of screen height, got " + expectedBodyHeightPx
+		);
 
 		// Depth Z priority: at yaw +85 deg btn_power_side sits in front of body/btn_ptt_side;
 		// at yaw -85 deg btn_ptt_side sits in front of body/btn_power_side!
@@ -122,7 +138,7 @@ class TacticalRadioScreenTest {
 		assertEquals(
 			TacticalRadioPipRenderer.BONE_BTN_POWER_SIDE,
 			TacticalRadioPipRenderer.hitTestBone(
-				assets.geo(), powerFront, 0.0f, 0.02f, 1.0f, 0, 0, vw, vh, pwrAt85.centerX(), pwrAt85.centerY()
+				assets.geo(), powerFront, 0.0f, TacticalRadioScreen.CENTER_OFFSET_Y, 1.0f, 0, 0, vw, vh, pwrAt85.centerX(), pwrAt85.centerY()
 			)
 		);
 
@@ -138,7 +154,7 @@ class TacticalRadioScreenTest {
 		assertEquals(
 			TacticalRadioPipRenderer.BONE_BTN_PTT_SIDE,
 			TacticalRadioPipRenderer.hitTestBone(
-				assets.geo(), pttFront, 0.0f, 0.02f, 1.0f, 0, 0, vw, vh, pttAtNeg85.centerX(), pttAtNeg85.centerY()
+				assets.geo(), pttFront, 0.0f, TacticalRadioScreen.CENTER_OFFSET_Y, 1.0f, 0, 0, vw, vh, pttAtNeg85.centerX(), pttAtNeg85.centerY()
 			)
 		);
 
@@ -282,6 +298,136 @@ class TacticalRadioScreenTest {
 		assertTrue(radioState.handheldVol() >= 0.0f && Sector0Limits.RADIO_FREQ_MAX_KHZ >= radioState.handheldFreqKhz());
 	}
 
+	@Test
+	void orbitRotationZoomResetAndShortRmbCloseWorkInInspectMode() {
+		EquipmentAssets assets = new EquipmentAssetRegistry().get(EquipmentAssetRegistry.ID_TACTICAL_RADIO);
+		RadioClientState radioState = new RadioClientState();
+		radioState.onServerMessage(new RadioStateSync(
+			true, false, 88_000, 0.75f, true, false, false, List.of(), List.of()
+		));
+		ClientWorldState worldState = new ClientWorldState();
+		List<ClientMessage> sentPackets = new ArrayList<>();
+
+		TacticalRadioScreen screen = new TacticalRadioScreen(
+			radioState,
+			worldState,
+			assets,
+			sentPackets::add,
+			ptt -> {},
+			() -> false
+		);
+		screen.resize(640, 360);
+		for (int i = 0; i < 25; i++) {
+			screen.stepAnimation(0.02f, 320.0, 180.0);
+		}
+
+		// LMB drag on background/chassis rotates freely past 180 deg (full 360 orbit) and tilts pitch.
+		float startYaw = screen.currentPoseState().yawDeg();
+		assertTrue(screen.mouseClicked(leftClick(40.0, 180.0), false));
+		assertTrue(screen.mouseDragged(leftClick(440.0, 220.0), 400.0, 40.0));
+		screen.mouseReleased(leftClick(440.0, 220.0));
+		for (int i = 0; i < 25; i++) {
+			screen.stepAnimation(0.02f, 320.0, 180.0);
+		}
+		assertTrue(screen.currentPoseState().yawDeg() > startYaw + 190.0f, "LMB drag must rotate continuously past 180 deg");
+		assertTrue(screen.currentPoseState().pitchDeg() > 14.0f, "vertical drag must tilt pitch");
+		assertFalse(screen.isClosing());
+
+		// Pressing R resets rotation and zoom cleanly back to default front view.
+		assertTrue(screen.keyPressed(new KeyEvent(InputConstants.KEY_R, 0, 0, false)));
+		for (int i = 0; i < 30; i++) {
+			screen.stepAnimation(0.02f, 320.0, 180.0);
+		}
+		assertEquals(-6.0f, screen.currentPoseState().yawDeg(), 1.5f);
+
+		// RMB drag rotates to +85 deg without closing, and btn_power_side remains clickable at the rotated angle!
+		assertTrue(screen.mouseClicked(rightClick(320.0, 180.0), false));
+		assertTrue(screen.mouseDragged(rightClick(480.0, 180.0), 160.0, 0.0));
+		assertTrue(screen.mouseReleased(rightClick(480.0, 180.0)));
+		assertFalse(screen.isClosing(), "dragging RMB must orbit instead of closing the inspect screen");
+		for (int i = 0; i < 25; i++) {
+			screen.stepAnimation(0.02f, 320.0, 180.0);
+		}
+		assertTrue(screen.currentPoseState().yawDeg() > 70.0f);
+		ProjectedBoneHit sidePower = findProjected(screen, assets, TacticalRadioPipRenderer.BONE_BTN_POWER_SIDE);
+		assertTrue(screen.mouseClicked(leftClick(sidePower.centerX(), sidePower.centerY()), false));
+		screen.mouseReleased(leftClick(sidePower.centerX(), sidePower.centerY()));
+		assertTrue(radioState.handheldPower(), "side power button must stay clickable after RMB orbit rotation");
+
+		// Off-knob mouse wheel zooms smoothly and clamps within [MIN_ZOOM_SCALE, MAX_ZOOM_SCALE].
+		for (int i = 0; i < 10; i++) {
+			assertTrue(screen.mouseScrolled(30.0, 30.0, 0.0, 1.0));
+		}
+		for (int i = 0; i < 30; i++) {
+			screen.stepAnimation(0.02f, 30.0, 30.0);
+		}
+		assertEquals(TacticalRadioScreen.MAX_ZOOM_SCALE, screen.currentZoomScale(), 0.03f);
+
+		// Double-clicking empty space also resets rotation & zoom.
+		assertTrue(screen.mouseClicked(leftClick(20.0, 20.0), true));
+		screen.mouseReleased(leftClick(20.0, 20.0));
+		for (int i = 0; i < 30; i++) {
+			screen.stepAnimation(0.02f, 320.0, 180.0);
+		}
+		assertEquals(1.0f, screen.currentZoomScale(), 0.03f);
+		assertEquals(-6.0f, screen.currentPoseState().yawDeg(), 1.5f);
+
+		// Short RMB click without dragging closes the inspect screen smoothly.
+		assertTrue(screen.mouseClicked(rightClick(100.0, 100.0), false));
+		assertTrue(screen.mouseReleased(rightClick(101.0, 100.0)));
+		assertTrue(screen.isClosing(), "short RMB tap without drag must close the inspect screen");
+	}
+
+	@Test
+	void equipment3dItemModelsClientDefinitionsAndTexturesLoadCleanly() throws Exception {
+		ClassLoader cl = TacticalRadioScreenTest.class.getClassLoader();
+		assertItemModelLoads(cl, "tactical_radio", 128);
+		assertItemModelLoads(cl, "ew_jammer_dome", 145);
+
+		for (String lang : List.of("assets/sector0/lang/ru_ru.json", "assets/sector0/lang/en_us.json")) {
+			try (InputStream is = cl.getResourceAsStream(lang)) {
+				assertNotNull(is, "missing lang file: " + lang);
+				var obj = JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8)).getAsJsonObject();
+				assertTrue(obj.has("item.sector0.tactical_radio"), lang + " missing tactical_radio name");
+				assertTrue(obj.has("item.sector0.ew_jammer_dome"), lang + " missing ew_jammer_dome name");
+				assertTrue(obj.has("itemGroup.sector0.equipment"), lang + " missing equipment creative tab name");
+			}
+		}
+	}
+
+	private static void assertItemModelLoads(ClassLoader cl, String id, int expectedElements) throws Exception {
+		String modelPath = "assets/sector0/models/item/" + id + ".json";
+		try (InputStream is = cl.getResourceAsStream(modelPath)) {
+			assertNotNull(is, "missing item model JSON: " + modelPath);
+			CuboidModel model = CuboidModel.fromStream(new InputStreamReader(is, StandardCharsets.UTF_8));
+			assertNotNull(model);
+			assertTrue(model.geometry() instanceof UnbakedCuboidGeometry, modelPath + " must contain cuboid geometry");
+			List<CuboidModelElement> elements = ((UnbakedCuboidGeometry) model.geometry()).elements();
+			assertEquals(expectedElements, elements.size(), modelPath + " element count mismatch");
+			for (CuboidModelElement el : elements) {
+				assertTrue(el.from().x() >= -16.0f && el.to().x() <= 32.0f, modelPath + " X out of MC bounds");
+				assertTrue(el.from().y() >= -16.0f && el.to().y() <= 32.0f, modelPath + " Y out of MC bounds");
+				assertTrue(el.from().z() >= -16.0f && el.to().z() <= 32.0f, modelPath + " Z out of MC bounds");
+			}
+		}
+
+		String itemDefPath = "assets/sector0/items/" + id + ".json";
+		try (InputStream is = cl.getResourceAsStream(itemDefPath)) {
+			assertNotNull(is, "missing client item definition: " + itemDefPath);
+			JsonObject root = JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8)).getAsJsonObject();
+			assertTrue(root.has("model") && root.get("model").isJsonObject(), itemDefPath + " missing model object");
+			JsonObject modelObj = root.getAsJsonObject("model");
+			assertEquals("minecraft:model", modelObj.get("type").getAsString(), itemDefPath + " model type mismatch");
+			assertEquals("sector0:item/" + id, modelObj.get("model").getAsString(), itemDefPath + " model id mismatch");
+		}
+
+		String texPath = "assets/sector0/textures/item/" + id + ".png";
+		try (InputStream is = cl.getResourceAsStream(texPath)) {
+			assertNotNull(is, "missing packaged item texture: " + texPath);
+			assertTrue(is.readAllBytes().length > 1024, texPath + " PNG appears empty");
+		}
+	}
+
 	private static ProjectedBoneHit findProjected(
 		TacticalRadioScreen screen,
 		EquipmentAssets assets,
@@ -292,7 +438,7 @@ class TacticalRadioScreenTest {
 			screen.currentPoseState(),
 			screen.currentLiftPose().offsetXNorm(),
 			screen.currentLiftPose().offsetYNorm(),
-			screen.currentLiftPose().modelScale(),
+			screen.effectiveModelScale(),
 			0, 0, 640, 360
 		);
 		return findHit(hits, boneName);
@@ -307,6 +453,10 @@ class TacticalRadioScreenTest {
 
 	private static MouseButtonEvent leftClick(double x, double y) {
 		return new MouseButtonEvent(x, y, new MouseButtonInfo(1, 0));
+	}
+
+	private static MouseButtonEvent rightClick(double x, double y) {
+		return new MouseButtonEvent(x, y, new MouseButtonInfo(3, 0));
 	}
 
 	private static RadioDeviceControl lastControl(List<ClientMessage> msgs) {
