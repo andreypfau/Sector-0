@@ -307,6 +307,10 @@ public final class VehicleClientEntity {
 			: (!rightDoorLatched && (!rightDoorClosingCommanded || rightDoorProgress() >= CAB_DOOR_OPEN_THRESHOLD));
 	}
 
+	public boolean isCabDoorOpen() {
+		return isCabDoorOpen(true) || isCabDoorOpen(false);
+	}
+
 	public boolean consumePendingDoorSlamSound() {
 		boolean out = pendingDoorSlamSound;
 		pendingDoorSlamSound = false;

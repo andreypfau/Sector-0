@@ -12,6 +12,7 @@ import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
+import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
@@ -21,6 +22,10 @@ import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateEntry;
+import com.sector0.client.protocol.Sector0Messages.RadioScanResult;
+import com.sector0.client.protocol.Sector0Messages.RadioSpectrumSnapshot;
+import com.sector0.client.protocol.Sector0Messages.RadioStateSync;
+import com.sector0.client.protocol.Sector0Messages.RadioUdpSession;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcDespawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
@@ -612,7 +617,15 @@ public final class ClientWorldState {
 			case MapTileChunk m -> pushBounded(pendingMapTileChunks, m, MAX_PENDING_EVENTS);
 			case BlastWaveEvent ignored -> {
 			}
-			default -> {
+			case RadioUdpSession ignored -> {
+			}
+			case RadioStateSync ignored -> {
+			}
+			case RadioSpectrumSnapshot ignored -> {
+			}
+			case RadioScanResult ignored -> {
+			}
+			case EwJammerRadioSync ignored -> {
 			}
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {

@@ -13,14 +13,21 @@ import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
+import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.RadioUdpSession;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.qa.QaBridgeServer;
+import com.sector0.client.radio.MicrophoneCapture;
+import com.sector0.client.radio.RadioClientState;
+import com.sector0.client.radio.RadioOpenAlMixer;
+import com.sector0.client.radio.RadioUdpClient;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
@@ -37,6 +44,9 @@ import com.sector0.client.vfx.Sector0ParticleEmitter;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.vfx.ShellCasingPool;
 import com.sector0.client.vfx.SupersonicCrackSolver;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
@@ -45,6 +55,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.PictureInPictureRendererRegistry;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -72,6 +83,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	);
 	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE, ASSET_REGISTRY);
 	private static final SatelliteTileCache SATELLITE_TILE_CACHE = new SatelliteTileCache();
+	private static final RadioClientState RADIO_CLIENT_STATE = new RadioClientState();
+	private static final RadioUdpClient RADIO_UDP_CLIENT = new RadioUdpClient();
+	private static final RadioOpenAlMixer RADIO_AUDIO_MIXER = new RadioOpenAlMixer();
+	private static final MicrophoneCapture MICROPHONE_CAPTURE = new MicrophoneCapture();
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
 	private static float lastTrackedVelX;
@@ -127,6 +142,22 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return SATELLITE_TILE_CACHE;
 	}
 
+	public static RadioClientState radioClientState() {
+		return RADIO_CLIENT_STATE;
+	}
+
+	public static RadioOpenAlMixer radioAudioMixer() {
+		return RADIO_AUDIO_MIXER;
+	}
+
+	public static RadioUdpClient radioUdpClient() {
+		return RADIO_UDP_CLIENT;
+	}
+
+	public static MicrophoneCapture microphoneCapture() {
+		return MICROPHONE_CAPTURE;
+	}
+
 	@Override
 	public void onInitializeClient() {
 		Sector0Network.register(WORLD_STATE);
@@ -154,12 +185,19 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
 		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
 		WORLD_STATE.addClearListener(SATELLITE_TILE_CACHE::clear);
+		WORLD_STATE.addClearListener(() -> {
+			MICROPHONE_CAPTURE.setTransmitting(false);
+			RADIO_UDP_CLIENT.disconnect();
+			RADIO_AUDIO_MIXER.clear();
+			RADIO_CLIENT_STATE.clear();
+		});
 		WORLD_STATE.addClearListener(ArtilleryStrategicCamera.shared()::deactivate);
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
 		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
 		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
+		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageRadio);
 		WORLD_STATE.addApplyListener(msg -> {
 			if (msg instanceof MapTileChunk) {
 				SATELLITE_TILE_CACHE.ingestFrom(WORLD_STATE);
@@ -203,14 +241,78 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				ConcussionController.shared().tick(0.05f, seatEnclosed);
 				// Tick audio after blast-wave & concussion updates so tinnitus/ducking has 0-tick lag.
 				AUDIO_ENGINE.tick(client);
+				AUDIO_ENGINE.tickEwJammers(client, RADIO_CLIENT_STATE);
+				tickRadioAudioPipeline(client);
 			}
 		});
 		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+			MICROPHONE_CAPTURE.close();
+			RADIO_UDP_CLIENT.close();
+			RADIO_AUDIO_MIXER.clear();
 			Sector0ShaderBridge.close();
 			SATELLITE_TILE_CACHE.close();
 		});
 		QaBridgeServer.startIfEnabled();
 		LOGGER.info("Sector-0 Fabric client initialized");
+	}
+
+	private static void onServerMessageRadio(ServerMessage msg) {
+		RADIO_CLIENT_STATE.onServerMessage(msg);
+		switch (msg) {
+			case RadioUdpSession session -> {
+				InetAddress serverAddr = resolveServerAddress(Minecraft.getInstance());
+				RADIO_UDP_CLIENT.configureSession(serverAddr, session.udpPort(), session.sessionToken());
+			}
+			case MedicalState med -> {
+				if (med.entityId() == WORLD_STATE.localPlayerEntityId() && med.lifeState() != LifeStateKind.ALIVE) {
+					MICROPHONE_CAPTURE.setTransmitting(false);
+					RADIO_CLIENT_STATE.setLocalPttHeld(false);
+					if (med.lifeState() == LifeStateKind.DEAD) {
+						RADIO_UDP_CLIENT.disconnect();
+					}
+				}
+			}
+			default -> {
+			}
+		}
+	}
+
+	private static void tickRadioAudioPipeline(Minecraft client) {
+		boolean alive = client.player != null
+			&& WORLD_STATE.localMedical(client.player.getId())
+				.map(m -> m.lifeState() == LifeStateKind.ALIVE)
+				.orElse(true);
+		boolean canTx = alive && RADIO_CLIENT_STATE.handheldPresent() && RADIO_CLIENT_STATE.handheldPower();
+		if (!canTx && MICROPHONE_CAPTURE.isTransmitting()) {
+			MICROPHONE_CAPTURE.setTransmitting(false);
+		}
+		int freqKhz = RADIO_CLIENT_STATE.handheldFreqKhz();
+		Optional<MicrophoneCapture.CapturedVoiceFrame> cap;
+		while ((cap = MICROPHONE_CAPTURE.pollEncodedFrame()).isPresent()) {
+			MicrophoneCapture.CapturedVoiceFrame f = cap.get();
+			if (canTx || f.pttEndEdge()) {
+				RADIO_UDP_CLIENT.sendVoiceFrame(freqKhz, f.pttStartEdge(), f.pttEndEdge(), f.pcm640());
+			}
+		}
+		float worldDuck = AUDIO_ENGINE.concussionAudioMixer().worldDuckGain();
+		RADIO_AUDIO_MIXER.tick(client, RADIO_CLIENT_STATE, WORLD_STATE, ASSET_REGISTRY, RADIO_UDP_CLIENT, worldDuck);
+	}
+
+	private static InetAddress resolveServerAddress(Minecraft mc) {
+		try {
+			if (mc != null && mc.getConnection() != null && mc.getConnection().getConnection() != null) {
+				SocketAddress addr = mc.getConnection().getConnection().getRemoteAddress();
+				if (addr instanceof InetSocketAddress isa) {
+					return isa.getAddress() != null ? isa.getAddress() : InetAddress.getByName(isa.getHostString());
+				}
+			}
+			if (mc != null && mc.getConnection() != null && mc.getConnection().getServerData() != null) {
+				ServerAddress sa = ServerAddress.parseString(mc.getConnection().getServerData().ip);
+				return InetAddress.getByName(sa.getHost());
+			}
+		} catch (Exception ignored) {
+		}
+		return InetAddress.getLoopbackAddress();
 	}
 
 	private static double[] resolveListenerPos(Minecraft mc) {

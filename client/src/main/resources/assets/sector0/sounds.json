@@ -734,5 +734,85 @@
         "attenuation_distance": 64
       }
     ]
+  },
+  "radio.knob_tick": {
+    "sounds": [
+      {
+        "name": "sector0:radio/knob_tick",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "radio.button_press": {
+    "sounds": [
+      {
+        "name": "sector0:radio/button_press",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "radio.toggle_clunk": {
+    "sounds": [
+      {
+        "name": "sector0:radio/toggle_clunk",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "radio.power_on": {
+    "sounds": [
+      {
+        "name": "sector0:radio/power_on",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "radio.power_off": {
+    "sounds": [
+      {
+        "name": "sector0:radio/power_off",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "radio.ptt_click_in": {
+    "sounds": [
+      {
+        "name": "sector0:radio/ptt_click_in",
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "radio.ptt_click_out": {
+    "sounds": [
+      {
+        "name": "sector0:radio/ptt_click_out",
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "ew.jammer_hum_loop": {
+    "sounds": [
+      {
+        "name": "sector0:ew/jammer_hum_loop",
+        "attenuation_distance": 32
+      }
+    ]
+  },
+  "ew.mag_clamp": {
+    "sounds": [
+      {
+        "name": "sector0:ew/mag_clamp",
+        "attenuation_distance": 36
+      }
+    ]
+  },
+  "ew.destroyed_sparks": {
+    "sounds": [
+      {
+        "name": "sector0:ew/destroyed_sparks",
+        "attenuation_distance": 48
+      }
+    ]
   }
 }
