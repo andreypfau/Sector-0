@@ -12,8 +12,11 @@ import com.google.gson.JsonParser;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import com.sector0.client.audio.AcousticTrackBuffer.EmissionSolution;
+import com.sector0.client.audio.Sector0AudioEngine.DetonationMarker;
+import com.sector0.client.audio.Sector0AudioEngine.DetonationSourceKind;
 import com.sector0.client.audio.Sector0AudioEngine.HeadsetAlertKind;
 import com.sector0.client.audio.Sector0AudioEngine.HeadsetAlertState;
+import com.sector0.client.audio.Sector0AudioEngine.PairedEventSlot;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
@@ -21,10 +24,10 @@ import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.UavDespawn;
 import com.sector0.client.protocol.Sector0Messages.UavDropProjectile;
-import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
 import com.sector0.client.protocol.Sector0Messages.UavSpawn;
-import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
+import com.sector0.client.radio.RadioOpenAlMixer;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.RecordedImpact;
 import com.sector0.client.uav.UavAssetRegistry;
 import com.sector0.client.uav.UavCameraState;
 import java.io.InputStream;
@@ -32,12 +35,16 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import net.minecraft.client.resources.sounds.SoundInstance.Attenuation;
 import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.Test;
 
 final class WaveAcousticsTest {
@@ -131,6 +138,19 @@ final class WaveAcousticsTest {
 		EmissionSolution nanListener = extremeRec.solveRetardedEmission(2.0, Double.NaN, 0.0, 0.0);
 		assertFalse(nanListener.valid());
 		assertEquals(1.0f, nanListener.dopplerRatio(), 1e-5f);
+
+		// 4) Backward timestamp jump clears stale timeline and continues tracking cleanly.
+		AcousticTrackBuffer clockReset = new AcousticTrackBuffer();
+		clockReset.recordSample(10.0, 100.0, 0.0, 0.0, -51.0, 0.0, 0.0);
+		clockReset.recordSample(10.05, 97.45, 0.0, 0.0, -51.0, 0.0, 0.0);
+		assertEquals(2, clockReset.size());
+		clockReset.recordSample(1.0, 300.0, 0.0, 0.0, -51.0, 0.0, 0.0);
+		assertEquals(1, clockReset.size(), "backward timestamp jump must reset stale track");
+		clockReset.recordSample(1.05, 297.45, 0.0, 0.0, -51.0, 0.0, 0.0);
+		assertEquals(2, clockReset.size());
+		EmissionSolution resetSol = clockReset.solveRetardedEmission(1.05, 0.0, 0.0, 0.0);
+		assertTrue(resetSol.valid());
+		assertEquals(1.175f, resetSol.dopplerRatio(), 0.015f);
 	}
 
 	@Test
@@ -212,12 +232,13 @@ final class WaveAcousticsTest {
 			assertTrue(root.has(ev.location().getPath()), "missing SoundEvent in sounds.json: " + ev.location());
 		}
 
-		// Check attenuation distances match the specs.
+		// Check attenuation distances match the specs across all 23 keys and tickUavLoops cutoffs.
 		Map<String, Integer> expectedAtten = Map.ofEntries(
 			Map.entry("uav.shahed_engine_loop", 1000),
 			Map.entry("uav.shahed_dive_scream", 1000),
 			Map.entry("uav.rato_launch", 950),
 			Map.entry("uav.shahed_explosion", 1400),
+			Map.entry("ballistics.supersonic_crack", 64),
 			Map.entry("ballistics.shrapnel_whiz", 48),
 			Map.entry("ballistics.shrapnel_armor_ping", 64),
 			Map.entry("uav.puma_motor_loop", 360),
@@ -226,19 +247,45 @@ final class WaveAcousticsTest {
 			Map.entry("uav.mavic_buzz_loop", 180),
 			Map.entry("uav.catapult_launch", 96),
 			Map.entry("uav.drop_servo_click", 24),
+			Map.entry("ew.jammer_hum_loop", 32),
+			Map.entry("ew.mag_clamp", 36),
+			Map.entry("ew.destroyed_sparks", 48),
 			Map.entry("ew.radio_static_loop", 8),
 			Map.entry("ew.signal_lost_beep", 8),
 			Map.entry("grenade.pin_pull", 16),
 			Map.entry("grenade.spoon_pop", 20),
 			Map.entry("grenade.bounce", 28),
-			Map.entry("grenade.frag_blast", 320)
+			Map.entry("grenade.frag_blast", 320),
+			Map.entry("ui.uav_launch_beep", 8)
 		);
+		assertEquals(ALL_23_AUDIO_KEYS.size(), expectedAtten.size());
 		for (var e : expectedAtten.entrySet()) {
 			int actual = root.getAsJsonObject(e.getKey())
 				.getAsJsonArray("sounds").get(0).getAsJsonObject()
 				.get("attenuation_distance").getAsInt();
 			assertEquals(e.getValue().intValue(), actual, "attenuation_distance mismatch for " + e.getKey());
 		}
+
+		assertEquals(
+			expectedAtten.get("uav.shahed_engine_loop").doubleValue(),
+			Sector0AudioEngine.uavLoopAttenuationDistanceM(UavAssetRegistry.ID_SHAHED_136), 1e-6
+		);
+		assertEquals(
+			expectedAtten.get("uav.puma_motor_loop").doubleValue(),
+			Sector0AudioEngine.uavLoopAttenuationDistanceM(UavAssetRegistry.ID_RQ20_PUMA), 1e-6
+		);
+		assertEquals(
+			expectedAtten.get("uav.lancet_dive_whine").doubleValue(),
+			Sector0AudioEngine.uavLoopAttenuationDistanceM(UavAssetRegistry.ID_LANCET_3), 1e-6
+		);
+		assertEquals(
+			expectedAtten.get("uav.fpv_scream_loop").doubleValue(),
+			Sector0AudioEngine.uavLoopAttenuationDistanceM(UavAssetRegistry.ID_FPV_QUAD_10), 1e-6
+		);
+		assertEquals(
+			expectedAtten.get("uav.mavic_buzz_loop").doubleValue(),
+			Sector0AudioEngine.uavLoopAttenuationDistanceM(UavAssetRegistry.ID_MAVIC_3T), 1e-6
+		);
 	}
 
 	@Test
@@ -267,10 +314,21 @@ final class WaveAcousticsTest {
 		assertEquals(0.25f, engine.effectiveWorldDuckGain(), 1e-6f);
 		assertFalse(Sector0AudioEngine.isSoundDuckedByOperatorCamera(Sector0AudioEngine.EW_RADIO_STATIC_LOOP));
 		assertFalse(Sector0AudioEngine.isSoundDuckedByOperatorCamera(Sector0AudioEngine.EW_SIGNAL_LOST_BEEP));
-		assertFalse(Sector0AudioEngine.isSoundDuckedByOperatorCamera(Sector0AudioEngine.UAV_DROP_SERVO_CLICK));
+		assertTrue(Sector0AudioEngine.isSoundDuckedByOperatorCamera(Sector0AudioEngine.UAV_DROP_SERVO_CLICK));
 		assertFalse(Sector0AudioEngine.isSoundDuckedByOperatorCamera(Sector0AudioEngine.UI_UAV_LAUNCH_BEEP));
 		assertTrue(Sector0AudioEngine.isSoundDuckedByOperatorCamera(Sector0AudioEngine.UAV_SHAHED_ENGINE_LOOP));
 		assertTrue(Sector0AudioEngine.isSoundDuckedByOperatorCamera(Sector0AudioEngine.GRENADE_FRAG_BLAST));
+
+		// Operator body listener anchoring when UAV camera is far away.
+		Vec3 droneCamPos = new Vec3(1200.0, 140.0, -900.0);
+		Vec3 bodyEyePos = new Vec3(10.0, 65.62, 12.0);
+		assertEquals(bodyEyePos, Sector0AudioEngine.selectListenerPosition(true, droneCamPos, bodyEyePos));
+		assertEquals(droneCamPos, Sector0AudioEngine.selectListenerPosition(false, droneCamPos, bodyEyePos));
+		assertEquals(bodyEyePos, Sector0AudioEngine.selectListenerPosition(false, null, bodyEyePos));
+
+		// RadioOpenAlMixer keeps own headset un-ducked while world cab/peer speakers duck by 0.25x.
+		assertEquals(0.80f, RadioOpenAlMixer.computeOwnHandheldGain(0.80f, 1.0f), 1e-5f);
+		assertEquals(0.25f * 0.55f, RadioOpenAlMixer.computePeerHandheldGain(1.0f, 0.0, 0.25f), 1e-5f);
 
 		uavCam.detach();
 		assertEquals(1.0f, engine.effectiveWorldDuckGain(), 1e-6f);
@@ -389,5 +447,96 @@ final class WaveAcousticsTest {
 		assertFalse(Sector0AudioEngine.isShrapnelArmorHit(cannonHeat, false));
 		assertFalse(Sector0AudioEngine.isShrapnelArmorHit(fragPing, true));
 		assertEquals(0.05f, Sector0AudioEngine.waveArrivalDelaySeconds(17.15), 1e-4f);
+	}
+
+	@Test
+	void retardedLoopImmunityAndPairedCrossSourceDeduplication() {
+		// 1) RetardedLoopSound preserves relative/attenuation mode and clamps volume [0.0, 1.0].
+		RetardedLoopSound worldLoop = new RetardedLoopSound(
+			Sector0AudioEngine.UAV_FPV_SCREAM_LOOP, SoundSource.PLAYERS, 10.0, 70.0, 20.0, 1.45f, 1.2f, false
+		);
+		assertFalse(worldLoop.isRelative());
+		assertEquals(Attenuation.LINEAR, worldLoop.getAttenuation());
+		assertEquals(1.0f, worldLoop.currentVolume(), 1e-5f);
+		worldLoop.updateTarget(12.0, 72.0, 22.0, 2.0f, 1.5f);
+		worldLoop.tick();
+		assertFalse(worldLoop.isRelative());
+		assertEquals(Attenuation.LINEAR, worldLoop.getAttenuation());
+		assertTrue(worldLoop.currentVolume() <= 1.0f && worldLoop.targetVolume() <= 1.0f);
+
+		RetardedLoopSound headsetLoop = new RetardedLoopSound(
+			Sector0AudioEngine.EW_RADIO_STATIC_LOOP, SoundSource.PLAYERS, 0.0, 0.0, 0.0, 0.5f, 1.0f, true
+		);
+		assertTrue(headsetLoop.isRelative());
+		assertEquals(Attenuation.NONE, headsetLoop.getAttenuation());
+
+		// 2) Two simultaneous grenades/VOG-17 blasts at identical coordinates within 100 ms BOTH play once.
+		ArrayDeque<PairedEventSlot> blastSlots = new ArrayDeque<>();
+		long t0 = 1_000_000_000L;
+		long t1 = t0 + 100_000_000L;
+		assertTrue(Sector0AudioEngine.claimOrConsumePairedSlot(
+			blastSlots, Sector0AudioEngine.BLAST_KIND_ORDNANCE, Sector0AudioEngine.PAIR_BLAST_WAVE,
+			Sector0AudioEngine.PAIR_BLAST_ALL, 10.0, 64.0, 10.0, 8.0, t0, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		));
+		assertTrue(Sector0AudioEngine.claimOrConsumePairedSlot(
+			blastSlots, Sector0AudioEngine.BLAST_KIND_ORDNANCE, Sector0AudioEngine.PAIR_BLAST_WAVE,
+			Sector0AudioEngine.PAIR_BLAST_ALL, 10.0, 64.0, 10.0, 8.0, t1, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		), "second blast at same position must NOT be silenced");
+		assertFalse(Sector0AudioEngine.claimOrConsumePairedSlot(
+			blastSlots, Sector0AudioEngine.BLAST_KIND_ORDNANCE, Sector0AudioEngine.PAIR_BLAST_FALLBACK,
+			Sector0AudioEngine.PAIR_BLAST_ALL, 10.0, 64.0, 10.0, 8.0, t1, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		));
+		assertFalse(Sector0AudioEngine.claimOrConsumePairedSlot(
+			blastSlots, Sector0AudioEngine.BLAST_KIND_ORDNANCE, Sector0AudioEngine.PAIR_BLAST_FALLBACK,
+			Sector0AudioEngine.PAIR_BLAST_ALL, 10.0, 64.0, 10.0, 8.0, t1, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		));
+
+		// Reverse order (fallback arrives before BlastWaveEvent) also plays once cleanly.
+		assertTrue(Sector0AudioEngine.claimOrConsumePairedSlot(
+			blastSlots, Sector0AudioEngine.BLAST_KIND_ORDNANCE, Sector0AudioEngine.PAIR_BLAST_FALLBACK,
+			Sector0AudioEngine.PAIR_BLAST_ALL, 50.0, 64.0, 50.0, 8.0, t1 + 50_000_000L, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		));
+		assertFalse(Sector0AudioEngine.claimOrConsumePairedSlot(
+			blastSlots, Sector0AudioEngine.BLAST_KIND_ORDNANCE, Sector0AudioEngine.PAIR_BLAST_WAVE,
+			Sector0AudioEngine.PAIR_BLAST_ALL, 50.0, 64.0, 50.0, 8.0, t1 + 60_000_000L, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		));
+
+		// 3) Two nearby RATO launchers firing within 5 m and 100 ms BOTH play once.
+		ArrayDeque<PairedEventSlot> launchSlots = new ArrayDeque<>();
+		assertTrue(Sector0AudioEngine.claimOrConsumePairedSlot(
+			launchSlots, Sector0AudioEngine.LAUNCH_KIND_RATO, Sector0AudioEngine.PAIR_LAUNCH_SPAWN,
+			Sector0AudioEngine.PAIR_LAUNCH_ALL_RATO, 0.0, 64.0, 0.0, 12.0, t0, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		));
+		assertTrue(Sector0AudioEngine.claimOrConsumePairedSlot(
+			launchSlots, Sector0AudioEngine.LAUNCH_KIND_RATO, Sector0AudioEngine.PAIR_LAUNCH_SPAWN,
+			Sector0AudioEngine.PAIR_LAUNCH_ALL_RATO, 4.5, 64.0, 0.0, 12.0, t1, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		), "second launcher 4.5 m away must also play launch sound");
+		assertFalse(Sector0AudioEngine.claimOrConsumePairedSlot(
+			launchSlots, Sector0AudioEngine.LAUNCH_KIND_RATO, Sector0AudioEngine.PAIR_LAUNCH_STATE,
+			Sector0AudioEngine.PAIR_LAUNCH_ALL_RATO, 0.0, 64.0, 0.0, 12.0, t1, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		));
+		assertFalse(Sector0AudioEngine.claimOrConsumePairedSlot(
+			launchSlots, Sector0AudioEngine.LAUNCH_KIND_RATO, Sector0AudioEngine.PAIR_LAUNCH_STATE,
+			Sector0AudioEngine.PAIR_LAUNCH_ALL_RATO, 4.5, 64.0, 0.0, 12.0, t1, Sector0AudioEngine.PAIR_DEDUP_TTL_NS
+		));
+
+		// 4) Namespace-isolated UAV vs DROP detonation markers preserve distinct matching impacts.
+		ArrayDeque<DetonationMarker> detMarkers = new ArrayDeque<>();
+		Sector0AudioEngine.recordAudioDetonation(detMarkers, DetonationSourceKind.UAV, 1, new double[] {10.0, 64.0, 10.0}, t0);
+		Sector0AudioEngine.recordAudioDetonation(detMarkers, DetonationSourceKind.DROP, 1, new double[] {10.0, 64.0, 10.0}, t0);
+		assertEquals(2, detMarkers.size());
+		RecordedImpact dropImpact = new RecordedImpact(
+			new ProjectileImpact(1, new double[] {10.5, 64.0, 10.0}, new float[] {0, 1, 0}, ImpactKind.PENETRATION, Optional.of(9), new float[] {0, -1, 0}, 40.0f, 0.5f),
+			false, 1000L
+		);
+		RecordedImpact uavImpact = new RecordedImpact(
+			new ProjectileImpact(1, new double[] {10.0, 64.0, 10.0}, new float[] {0, 1, 0}, ImpactKind.PENETRATION, Optional.of(9), new float[] {0, -1, 0}, 280.0f, 45.0f),
+			false, 1000L
+		);
+		assertTrue(Sector0AudioEngine.tryConsumeAudioDetonation(detMarkers, dropImpact, t0 + 10_000_000L));
+		assertEquals(1, detMarkers.size());
+		assertEquals(DetonationSourceKind.UAV, detMarkers.peekFirst().sourceKind());
+		assertTrue(Sector0AudioEngine.tryConsumeAudioDetonation(detMarkers, uavImpact, t0 + 10_000_000L));
+		assertTrue(detMarkers.isEmpty());
 	}
 }

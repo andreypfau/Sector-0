@@ -609,8 +609,11 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				RADIO_UDP_CLIENT.sendVoiceFrame(freqKhz, f.pttStartEdge(), f.pttEndEdge(), f.pcm640());
 			}
 		}
-		float worldDuck = AUDIO_ENGINE.concussionAudioMixer().worldDuckGain();
-		RADIO_AUDIO_MIXER.tick(client, RADIO_CLIENT_STATE, WORLD_STATE, ASSET_REGISTRY, RADIO_UDP_CLIENT, worldDuck);
+		float headsetDuck = AUDIO_ENGINE.concussionAudioMixer().worldDuckGain();
+		float worldDuck = AUDIO_ENGINE.effectiveWorldDuckGain();
+		RADIO_AUDIO_MIXER.tick(
+			client, RADIO_CLIENT_STATE, WORLD_STATE, ASSET_REGISTRY, RADIO_UDP_CLIENT, headsetDuck, worldDuck
+		);
 	}
 
 	private static InetAddress resolveServerAddress(Minecraft mc) {
@@ -646,6 +649,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	}
 
 	private static float resolveListenerYawDeg(Minecraft mc) {
+		if (UavCameraState.shared().isActive() && mc != null && mc.player != null) {
+			return mc.player.getYRot();
+		}
 		if (mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null
 			&& mc.gameRenderer.mainCamera().isInitialized()) {
 			return mc.gameRenderer.mainCamera().yRot();

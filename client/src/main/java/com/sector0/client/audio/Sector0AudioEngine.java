@@ -179,7 +179,8 @@ public final class Sector0AudioEngine {
 	private static final int MAX_TRACKED_PROJECTILE_AUDIO = 512;
 	private static final int MAX_DELAYED_SOUNDS = 128;
 	private static final int MAX_AUDIO_MARKERS = 64;
-	private static final long AUDIO_MARKER_TTL_NS = 750_000_000L;
+	static final long PAIR_DEDUP_TTL_NS = 500_000_000L;
+	static final long AUDIO_DETONATION_TTL_NS = 250_000_000L;
 	private static final long SHRAPNEL_PING_WINDOW_NS = 350_000_000L;
 	private static final long SHRAPNEL_PING_MIN_GAP_NS = 18_000_000L;
 	private static final int SHRAPNEL_PING_MAX_PER_WINDOW = 5;
@@ -188,6 +189,25 @@ public final class Sector0AudioEngine {
 	private static final double ROCKET_FLYBY_RANGE_M = 72.0;
 	private static final double SHELL_WHISTLE_RANGE_M = 90.0;
 	private static final float SHELL_WHISTLE_MIN_DESCENT_VY = -25.0f;
+
+	static final int BLAST_KIND_SHAHED = 1;
+	static final int BLAST_KIND_ORDNANCE = 2;
+	static final int PAIR_BLAST_WAVE = 1 << 0;
+	static final int PAIR_BLAST_FALLBACK = 1 << 1;
+	static final int PAIR_BLAST_ALL = PAIR_BLAST_WAVE | PAIR_BLAST_FALLBACK;
+
+	static final int LAUNCH_KIND_RATO = 1;
+	static final int LAUNCH_KIND_CATAPULT = 2;
+	static final int PAIR_LAUNCH_SPAWN = 1 << 0;
+	static final int PAIR_LAUNCH_STATE = 1 << 1;
+	static final int PAIR_LAUNCH_RATO = 1 << 2;
+	static final int PAIR_LAUNCH_ALL_RATO = PAIR_LAUNCH_SPAWN | PAIR_LAUNCH_STATE | PAIR_LAUNCH_RATO;
+	static final int PAIR_LAUNCH_ALL_CATAPULT = PAIR_LAUNCH_SPAWN | PAIR_LAUNCH_STATE;
+
+	enum DetonationSourceKind {
+		UAV,
+		DROP
+	}
 
 	private static final Map<CrewVoiceKind, SoundEvent> CREW_USA_SOUNDS = buildCrewVoiceMap("usa", 10);
 	private static final Map<CrewVoiceKind, SoundEvent> CREW_RU_SOUNDS = buildCrewVoiceMap("ru", Integer.MAX_VALUE);
@@ -289,7 +309,32 @@ public final class Sector0AudioEngine {
 	) {
 	}
 
-	private record AudioMarker(int id, double x, double y, double z, long expiresNs) {
+	static final class PairedEventSlot {
+		final int kindTag;
+		int seenMask;
+		final double x;
+		final double y;
+		final double z;
+		final long expiresNs;
+
+		PairedEventSlot(int kindTag, int seenMask, double x, double y, double z, long expiresNs) {
+			this.kindTag = kindTag;
+			this.seenMask = seenMask;
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.expiresNs = expiresNs;
+		}
+	}
+
+	record DetonationMarker(
+		DetonationSourceKind sourceKind,
+		int id,
+		double x,
+		double y,
+		double z,
+		long expiresNs
+	) {
 	}
 
 	private static final class UavLoops {
@@ -326,9 +371,9 @@ public final class Sector0AudioEngine {
 	private final Set<Integer> seenMountedJammerIds = new HashSet<>();
 	private final Set<Integer> seenDestroyedJammerIds = new HashSet<>();
 	private final ArrayDeque<DelayedSound> delayedSounds = new ArrayDeque<>();
-	private final ArrayDeque<AudioMarker> recentLaunchMarkers = new ArrayDeque<>();
-	private final ArrayDeque<AudioMarker> recentBlastMarkers = new ArrayDeque<>();
-	private final ArrayDeque<AudioMarker> audioDetonationMarkers = new ArrayDeque<>();
+	private final ArrayDeque<PairedEventSlot> recentLaunchSlots = new ArrayDeque<>();
+	private final ArrayDeque<PairedEventSlot> recentBlastSlots = new ArrayDeque<>();
+	private final ArrayDeque<DetonationMarker> audioDetonationMarkers = new ArrayDeque<>();
 	private final ArrayDeque<Long> shrapnelPingTimestampsNs = new ArrayDeque<>();
 	private boolean jammerSyncInitialized;
 	private final ConcussionAudioMixer concussionAudioMixer = new ConcussionAudioMixer();
@@ -528,9 +573,9 @@ public final class Sector0AudioEngine {
 		if (event == null) {
 			return false;
 		}
+		// Note: UAV_DROP_SERVO_CLICK ducks when heard acoustically in the world; local operator feed uses playLocalNonPositional.
 		return event != EW_RADIO_STATIC_LOOP
 			&& event != EW_SIGNAL_LOST_BEEP
-			&& event != UAV_DROP_SERVO_CLICK
 			&& event != UI_UAV_LAUNCH_BEEP
 			&& event != RADIO_KNOB_TICK
 			&& event != RADIO_BUTTON_PRESS
@@ -542,6 +587,31 @@ public final class Sector0AudioEngine {
 			&& event != SPOT_HIT
 			&& event != SPOT_MISS
 			&& event != CONCUSSION_RING;
+	}
+
+	/**
+	 * Matches {@code sounds.json} {@code attenuation_distance} 1:1 so OpenAL does not retain silent
+	 * zero-gain channels outside linear cutoff.
+	 */
+	public static double uavLoopAttenuationDistanceM(String specId) {
+		if (specId == null) {
+			return 0.0;
+		}
+		return switch (specId) {
+			case UavAssetRegistry.ID_SHAHED_136 -> 1000.0;
+			case UavAssetRegistry.ID_RQ20_PUMA -> 360.0;
+			case UavAssetRegistry.ID_LANCET_3 -> 520.0;
+			case UavAssetRegistry.ID_FPV_QUAD_10 -> 260.0;
+			case UavAssetRegistry.ID_MAVIC_3T -> 180.0;
+			default -> 0.0;
+		};
+	}
+
+	public static Vec3 selectListenerPosition(boolean uavCameraActive, Vec3 cameraPos, Vec3 playerEyePos) {
+		if (uavCameraActive && playerEyePos != null) {
+			return playerEyePos;
+		}
+		return cameraPos != null ? cameraPos : playerEyePos;
 	}
 
 	public static float computeFpvThrottlePitch(float throttle01) {
@@ -1016,8 +1086,8 @@ public final class Sector0AudioEngine {
 		radioStaticLoop = null;
 		headsetAlertState = HeadsetAlertState.INACTIVE;
 		delayedSounds.clear();
-		recentLaunchMarkers.clear();
-		recentBlastMarkers.clear();
+		recentLaunchSlots.clear();
+		recentBlastSlots.clear();
 		audioDetonationMarkers.clear();
 		shrapnelPingTimestampsNs.clear();
 		prevAudioLauncherStateById.clear();
@@ -1617,26 +1687,27 @@ public final class Sector0AudioEngine {
 						+ (listener.z - pos[2]) * (listener.z - pos[2])
 				);
 
-			float airHf = (float) Math.exp(-0.00075 * Math.min(d, 1400.0));
-			float commonGain = enclosedGain * airHf * worldDuck;
+			double airHf = Math.exp(-0.00045 * Math.min(d, 1000.0));
+			float commonGain = (float) (enclosedGain * airHf * worldDuck);
 			float speed = (float) Math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+			double maxRange = uavLoopAttenuationDistanceM(uav.specId());
+			if (maxRange <= 0.0 || d >= maxRange) {
+				loops.stopAll(soundManager);
+				continue;
+			}
 
 			switch (uav.specId()) {
 				case UavAssetRegistry.ID_SHAHED_136 -> {
-					if (d > 1150.0) {
-						loops.stopAll(soundManager);
-						continue;
-					}
 					boolean engineAlive = (curr.flags() & Sector0Flags.UAV_FLAG_ENGINE_DAMAGED) == 0 && curr.propRpm() > 1.0f;
 					boolean diveOrSpiral = curr.flightPhase() == UavFlightPhase.TERMINAL_DIVE
 						|| curr.flightPhase() == UavFlightPhase.BURNING_SPIRAL;
 					float diveFrac = diveOrSpiral ? Math.clamp((speed - 48.0f) / 30.0f, 0.25f, 1.0f) : 0.0f;
 					float engineVol = engineAlive
-						? Math.clamp(1.05f * (1.0f - 0.55f * diveFrac) * commonGain, 0.0f, 1.35f)
+						? Math.clamp(0.96f * (1.0f - 0.55f * diveFrac) * commonGain, 0.0f, 1.0f)
 						: 0.0f;
 					float enginePitch = Math.clamp(doppler * (1.0f + 0.16f * diveFrac), 0.50f, 2.0f);
 					float screamVol = diveOrSpiral
-						? Math.clamp(1.10f * (0.35f + 0.65f * diveFrac) * commonGain, 0.0f, 1.35f)
+						? Math.clamp((0.35f + 0.65f * diveFrac) * commonGain, 0.0f, 1.0f)
 						: 0.0f;
 					float screamPitch = Math.clamp(doppler * (0.94f + 0.24f * diveFrac), 0.50f, 2.0f);
 					loops.primaryLoop = syncRetardedLoop(
@@ -1647,11 +1718,11 @@ public final class Sector0AudioEngine {
 					);
 				}
 				case UavAssetRegistry.ID_RQ20_PUMA -> {
-					if (d > 400.0 || curr.propRpm() <= 1.0f || (curr.flags() & Sector0Flags.UAV_FLAG_ENGINE_DAMAGED) != 0) {
+					if (curr.propRpm() <= 1.0f || (curr.flags() & Sector0Flags.UAV_FLAG_ENGINE_DAMAGED) != 0) {
 						loops.stopAll(soundManager);
 						continue;
 					}
-					float vol = Math.clamp(0.75f * commonGain, 0.0f, 1.20f);
+					float vol = Math.clamp(0.78f * commonGain, 0.0f, 1.0f);
 					float rpmScale = Math.clamp(0.88f + 0.16f * (curr.propRpm() / 2800.0f), 0.80f, 1.15f);
 					float pitch = Math.clamp(doppler * rpmScale, 0.50f, 2.0f);
 					loops.primaryLoop = syncRetardedLoop(
@@ -1660,37 +1731,39 @@ public final class Sector0AudioEngine {
 				}
 				case UavAssetRegistry.ID_LANCET_3 -> {
 					boolean engineAlive = (curr.flags() & Sector0Flags.UAV_FLAG_ENGINE_DAMAGED) == 0 && curr.propRpm() > 1.0f;
-					boolean aerodynamicWhine = speed >= 26.0f && curr.flightPhase() == UavFlightPhase.TERMINAL_DIVE;
-					if (d > 560.0 || (!engineAlive && !aerodynamicWhine)) {
+					boolean divingPhase = curr.flightPhase() == UavFlightPhase.TERMINAL_DIVE
+						|| curr.flightPhase() == UavFlightPhase.OPTICAL_TERMINAL_LOCK;
+					boolean aerodynamicWhine = speed >= 26.0f && divingPhase;
+					if (!engineAlive && !aerodynamicWhine) {
 						loops.stopAll(soundManager);
 						continue;
 					}
 					float diveBoost = Math.clamp((speed - 24.0f) / 56.0f, 0.0f, 1.0f);
-					float vol = Math.clamp((0.68f + 0.34f * diveBoost) * commonGain, 0.0f, 1.25f);
+					float vol = Math.clamp((0.68f + 0.32f * diveBoost) * commonGain, 0.0f, 1.0f);
 					float pitch = Math.clamp(doppler * (0.86f + 0.38f * diveBoost), 0.50f, 2.0f);
 					loops.primaryLoop = syncRetardedLoop(
 						soundManager, loops.primaryLoop, UAV_LANCET_DIVE_WHINE, sx, sy, sz, vol, pitch, false
 					);
 				}
 				case UavAssetRegistry.ID_FPV_QUAD_10 -> {
-					if (d > 300.0 || curr.propRpm() <= 1.0f || (curr.flags() & Sector0Flags.UAV_FLAG_ENGINE_DAMAGED) != 0) {
+					if (curr.propRpm() <= 1.0f || (curr.flags() & Sector0Flags.UAV_FLAG_ENGINE_DAMAGED) != 0) {
 						loops.stopAll(soundManager);
 						continue;
 					}
 					float throttle01 = estimateFpvThrottleFromRpm(curr.propRpm());
-					float vol = Math.clamp((0.62f + 0.38f * throttle01) * commonGain, 0.0f, 1.25f);
+					float vol = Math.clamp((0.64f + 0.36f * throttle01) * commonGain, 0.0f, 1.0f);
 					float pitch = computeFpvLoopPitch(doppler, throttle01);
 					loops.primaryLoop = syncRetardedLoop(
 						soundManager, loops.primaryLoop, UAV_FPV_SCREAM_LOOP, sx, sy, sz, vol, pitch, false
 					);
 				}
 				case UavAssetRegistry.ID_MAVIC_3T -> {
-					if (d > 210.0 || curr.propRpm() <= 1.0f || (curr.flags() & Sector0Flags.UAV_FLAG_ENGINE_DAMAGED) != 0) {
+					if (curr.propRpm() <= 1.0f || (curr.flags() & Sector0Flags.UAV_FLAG_ENGINE_DAMAGED) != 0) {
 						loops.stopAll(soundManager);
 						continue;
 					}
 					float loadScale = Math.clamp((curr.propRpm() - 1200.0f) / 3600.0f, 0.15f, 1.0f);
-					float vol = Math.clamp(0.55f * commonGain, 0.0f, 1.00f);
+					float vol = Math.clamp(0.58f * commonGain, 0.0f, 1.0f);
 					float pitch = Math.clamp(
 						doppler * (0.88f + 0.24f * loadScale + 0.06f * Math.min(speed / 20.0f, 1.0f)),
 						0.50f,
@@ -1758,22 +1831,28 @@ public final class Sector0AudioEngine {
 		boolean seatEnclosed,
 		long nowNs
 	) {
-		pruneExpiredMarkers(recentLaunchMarkers, nowNs);
-		pruneExpiredMarkers(recentBlastMarkers, nowNs);
-		pruneExpiredMarkers(audioDetonationMarkers, nowNs);
+		pruneExpiredSlots(recentLaunchSlots, nowNs);
+		pruneExpiredSlots(recentBlastSlots, nowNs);
+		pruneExpiredDetonationMarkers(audioDetonationMarkers, nowNs);
 
 		Vec3 listener = resolveListenerPosVec(client);
 
-		// 1. UAV launches (RATO booster vs Lancet catapult).
+		// 1. UAV launches (RATO booster vs Lancet catapult) with paired cross-source consumption.
 		for (UavSpawn spawn : worldState.drainPendingAudioUavSpawns()) {
 			double[] pos = spawn.pos();
 			double dist = Math.sqrt(distSq(listener, pos[0], pos[1], pos[2]));
 			boolean isRato = (spawn.flags() & Sector0Flags.UAV_FLAG_RATO_ATTACHED) != 0
 				|| (UavAssetRegistry.ID_SHAHED_136.equals(spawn.specId()) && spawn.ownerLauncherId() > 0);
 			if (isRato) {
-				maybePlayLaunchSound(soundManager, UAV_RATO_LAUNCH, 1.60f, spawn.ownerLauncherId(), pos, dist, nowNs);
+				maybePlayLaunchSound(
+					soundManager, UAV_RATO_LAUNCH, 1.60f, LAUNCH_KIND_RATO, PAIR_LAUNCH_SPAWN, PAIR_LAUNCH_ALL_RATO,
+					pos[0], pos[1], pos[2], dist, nowNs
+				);
 			} else if (UavAssetRegistry.ID_LANCET_3.equals(spawn.specId()) && spawn.ownerLauncherId() > 0) {
-				maybePlayLaunchSound(soundManager, UAV_CATAPULT_LAUNCH, 1.15f, spawn.ownerLauncherId(), pos, dist, nowNs);
+				maybePlayLaunchSound(
+					soundManager, UAV_CATAPULT_LAUNCH, 1.15f, LAUNCH_KIND_CATAPULT, PAIR_LAUNCH_SPAWN, PAIR_LAUNCH_ALL_CATAPULT,
+					pos[0], pos[1], pos[2], dist, nowNs
+				);
 			}
 		}
 
@@ -1785,9 +1864,15 @@ public final class Sector0AudioEngine {
 				double[] pos = launcher.pos();
 				double dist = Math.sqrt(distSq(listener, pos[0], pos[1], pos[2]));
 				if (UavAssetRegistry.ID_LANCET_3_CATAPULT.equals(launcher.specId())) {
-					maybePlayLaunchSound(soundManager, UAV_CATAPULT_LAUNCH, 1.15f, launcher.launcherId(), pos, dist, nowNs);
+					maybePlayLaunchSound(
+						soundManager, UAV_CATAPULT_LAUNCH, 1.15f, LAUNCH_KIND_CATAPULT, PAIR_LAUNCH_STATE, PAIR_LAUNCH_ALL_CATAPULT,
+						pos[0], pos[1], pos[2], dist, nowNs
+					);
 				} else if (UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL.equals(launcher.specId())) {
-					maybePlayLaunchSound(soundManager, UAV_RATO_LAUNCH, 1.60f, launcher.launcherId(), pos, dist, nowNs);
+					maybePlayLaunchSound(
+						soundManager, UAV_RATO_LAUNCH, 1.60f, LAUNCH_KIND_RATO, PAIR_LAUNCH_STATE, PAIR_LAUNCH_ALL_RATO,
+						pos[0], pos[1], pos[2], dist, nowNs
+					);
 				}
 			}
 		}
@@ -1799,20 +1884,24 @@ public final class Sector0AudioEngine {
 			double dist = Math.sqrt(distSq(listener, origin[0], origin[1], origin[2]));
 			int kind = bw.sourceKind();
 			if (kind == BlastWaveEvent.SOURCE_SHAHED_DETONATION) {
-				if (!hasMatchingMarker(recentBlastMarkers, Integer.MIN_VALUE, origin[0], origin[1], origin[2], 12.0, nowNs)) {
-					recordMarker(recentBlastMarkers, 0, origin[0], origin[1], origin[2], nowNs + AUDIO_MARKER_TTL_NS);
+				if (claimOrConsumePairedSlot(
+					recentBlastSlots, BLAST_KIND_SHAHED, PAIR_BLAST_WAVE, PAIR_BLAST_ALL,
+					origin[0], origin[1], origin[2], 8.0, nowNs, PAIR_DEDUP_TTL_NS
+				)) {
 					enqueueWaveSound(soundManager, UAV_SHAHED_EXPLOSION, 1.70f, 0.95f + nextJitter01() * 0.10f, origin[0], origin[1], origin[2], dist, nowNs);
 				}
 			} else if (kind == BlastWaveEvent.SOURCE_GRENADE_BLAST) {
-				if (!hasMatchingMarker(recentBlastMarkers, Integer.MIN_VALUE, origin[0], origin[1], origin[2], 8.0, nowNs)) {
-					recordMarker(recentBlastMarkers, 0, origin[0], origin[1], origin[2], nowNs + AUDIO_MARKER_TTL_NS);
+				if (claimOrConsumePairedSlot(
+					recentBlastSlots, BLAST_KIND_ORDNANCE, PAIR_BLAST_WAVE, PAIR_BLAST_ALL,
+					origin[0], origin[1], origin[2], 8.0, nowNs, PAIR_DEDUP_TTL_NS
+				)) {
 					enqueueWaveSound(soundManager, GRENADE_FRAG_BLAST, 1.35f, 0.94f + nextJitter01() * 0.12f, origin[0], origin[1], origin[2], dist, nowNs);
 				}
 			} else if (kind == BlastWaveEvent.SOURCE_RATO_LAUNCH) {
-				if (!hasMatchingMarker(recentLaunchMarkers, Integer.MIN_VALUE, origin[0], origin[1], origin[2], 12.0, nowNs)) {
-					recordMarker(recentLaunchMarkers, 0, origin[0], origin[1], origin[2], nowNs + AUDIO_MARKER_TTL_NS);
-					enqueueWaveSound(soundManager, UAV_RATO_LAUNCH, 1.60f, 0.97f + nextJitter01() * 0.06f, origin[0], origin[1], origin[2], dist, nowNs);
-				}
+				maybePlayLaunchSound(
+					soundManager, UAV_RATO_LAUNCH, 1.60f, LAUNCH_KIND_RATO, PAIR_LAUNCH_RATO, PAIR_LAUNCH_ALL_RATO,
+					origin[0], origin[1], origin[2], dist, nowNs
+				);
 			}
 
 			boolean explosiveFragments = kind == BlastWaveEvent.SOURCE_EXPLOSION
@@ -1846,19 +1935,21 @@ public final class Sector0AudioEngine {
 				continue;
 			}
 			double[] pos = despawn.pos();
-			recordMarker(audioDetonationMarkers, despawn.uavId(), pos[0], pos[1], pos[2], nowNs + AUDIO_MARKER_TTL_NS);
-			if (!hasMatchingMarker(recentBlastMarkers, Integer.MIN_VALUE, pos[0], pos[1], pos[2], 12.0, nowNs)) {
-				recordMarker(recentBlastMarkers, despawn.uavId(), pos[0], pos[1], pos[2], nowNs + AUDIO_MARKER_TTL_NS);
-				double dist = Math.sqrt(distSq(listener, pos[0], pos[1], pos[2]));
-				String specId = worldState.uavSpecIdOrEmpty(despawn.uavId());
-				String payloadId = worldState.uavPayloadIdOrEmpty(despawn.uavId());
-				if (UavAssetRegistry.ID_SHAHED_136.equals(specId)) {
+			recordAudioDetonation(audioDetonationMarkers, DetonationSourceKind.UAV, despawn.uavId(), pos, nowNs);
+			double dist = Math.sqrt(distSq(listener, pos[0], pos[1], pos[2]));
+			String specId = worldState.uavSpecIdOrEmpty(despawn.uavId());
+			String payloadId = worldState.uavPayloadIdOrEmpty(despawn.uavId());
+			if (UavAssetRegistry.ID_SHAHED_136.equals(specId)) {
+				if (claimOrConsumePairedSlot(
+					recentBlastSlots, BLAST_KIND_SHAHED, PAIR_BLAST_FALLBACK, PAIR_BLAST_ALL,
+					pos[0], pos[1], pos[2], 8.0, nowNs, PAIR_DEDUP_TTL_NS
+				)) {
 					enqueueWaveSound(soundManager, UAV_SHAHED_EXPLOSION, 1.70f, 0.95f + nextJitter01() * 0.10f, pos[0], pos[1], pos[2], dist, nowNs);
-				} else if ("og7v_warhead".equals(payloadId)) {
-					enqueueWaveSound(soundManager, GRENADE_FRAG_BLAST, 1.40f, 0.94f + nextJitter01() * 0.12f, pos[0], pos[1], pos[2], dist, nowNs);
-				} else {
-					enqueueWaveSound(soundManager, IMPACT_PEN, 1.45f, 0.95f + nextJitter01() * 0.10f, pos[0], pos[1], pos[2], dist, nowNs);
 				}
+			} else if ("og7v_warhead".equals(payloadId)) {
+				enqueueWaveSound(soundManager, GRENADE_FRAG_BLAST, 1.40f, 0.94f + nextJitter01() * 0.12f, pos[0], pos[1], pos[2], dist, nowNs);
+			} else {
+				enqueueWaveSound(soundManager, IMPACT_PEN, 1.45f, 0.95f + nextJitter01() * 0.10f, pos[0], pos[1], pos[2], dist, nowNs);
 			}
 		}
 
@@ -1878,8 +1969,10 @@ public final class Sector0AudioEngine {
 				}
 				case 4 -> {
 					lastGrenadeBounceNsById.remove(ge.grenadeEntityId());
-					if (!hasMatchingMarker(recentBlastMarkers, Integer.MIN_VALUE, pos[0], pos[1], pos[2], 8.0, nowNs)) {
-						recordMarker(recentBlastMarkers, ge.grenadeEntityId(), pos[0], pos[1], pos[2], nowNs + AUDIO_MARKER_TTL_NS);
+					if (claimOrConsumePairedSlot(
+						recentBlastSlots, BLAST_KIND_ORDNANCE, PAIR_BLAST_FALLBACK, PAIR_BLAST_ALL,
+						pos[0], pos[1], pos[2], 8.0, nowNs, PAIR_DEDUP_TTL_NS
+					)) {
 						enqueueWaveSound(soundManager, GRENADE_FRAG_BLAST, 1.35f, 0.94f + nextJitter01() * 0.12f, pos[0], pos[1], pos[2], dist, nowNs);
 					}
 				}
@@ -1900,12 +1993,14 @@ public final class Sector0AudioEngine {
 					enqueueWaveSound(soundManager, UAV_DROP_SERVO_CLICK, 0.82f, 1.0f, pos[0], pos[1], pos[2], dist, nowNs);
 				}
 			} else if (drop.eventKind() == 1 || drop.eventKind() == 2) {
-				recordMarker(audioDetonationMarkers, drop.dropId(), pos[0], pos[1], pos[2], nowNs + AUDIO_MARKER_TTL_NS);
-				if (!hasMatchingMarker(recentBlastMarkers, Integer.MIN_VALUE, pos[0], pos[1], pos[2], 8.0, nowNs)) {
-					recordMarker(recentBlastMarkers, drop.dropId(), pos[0], pos[1], pos[2], nowNs + AUDIO_MARKER_TTL_NS);
-					SoundEvent blastEv = "hedp_drop_mun".equals(drop.ordnanceId()) ? IMPACT_PEN : GRENADE_FRAG_BLAST;
-					float vol = blastEv == IMPACT_PEN ? 1.25f : 1.35f;
-					enqueueWaveSound(soundManager, blastEv, vol, 0.94f + nextJitter01() * 0.12f, pos[0], pos[1], pos[2], dist, nowNs);
+				recordAudioDetonation(audioDetonationMarkers, DetonationSourceKind.DROP, drop.dropId(), pos, nowNs);
+				if ("hedp_drop_mun".equals(drop.ordnanceId())) {
+					enqueueWaveSound(soundManager, IMPACT_PEN, 1.25f, 0.94f + nextJitter01() * 0.12f, pos[0], pos[1], pos[2], dist, nowNs);
+				} else if (claimOrConsumePairedSlot(
+					recentBlastSlots, BLAST_KIND_ORDNANCE, PAIR_BLAST_FALLBACK, PAIR_BLAST_ALL,
+					pos[0], pos[1], pos[2], 8.0, nowNs, PAIR_DEDUP_TTL_NS
+				)) {
+					enqueueWaveSound(soundManager, GRENADE_FRAG_BLAST, 1.35f, 0.94f + nextJitter01() * 0.12f, pos[0], pos[1], pos[2], dist, nowNs);
 				}
 			}
 		}
@@ -1932,7 +2027,7 @@ public final class Sector0AudioEngine {
 				}
 				continue;
 			}
-			if (!recorded.spawnedBallistic() && consumeMatchingAudioDetonation(impact)) {
+			if (tryConsumeAudioDetonation(audioDetonationMarkers, recorded, nowNs)) {
 				continue;
 			}
 			handleImpactSound(client, soundManager, impact, recorded.arrivalMs());
@@ -1943,14 +2038,19 @@ public final class Sector0AudioEngine {
 		SoundManager soundManager,
 		SoundEvent event,
 		float volume,
-		int launcherId,
-		double[] pos,
+		int launchKind,
+		int producerBit,
+		int allBitsMask,
+		double x,
+		double y,
+		double z,
 		double distM,
 		long nowNs
 	) {
-		if (!hasMatchingMarker(recentLaunchMarkers, launcherId, pos[0], pos[1], pos[2], 12.0, nowNs)) {
-			recordMarker(recentLaunchMarkers, launcherId, pos[0], pos[1], pos[2], nowNs + AUDIO_MARKER_TTL_NS);
-			enqueueWaveSound(soundManager, event, volume, 0.97f + nextJitter01() * 0.06f, pos[0], pos[1], pos[2], distM, nowNs);
+		if (claimOrConsumePairedSlot(
+			recentLaunchSlots, launchKind, producerBit, allBitsMask, x, y, z, 12.0, nowNs, PAIR_DEDUP_TTL_NS
+		)) {
+			enqueueWaveSound(soundManager, event, volume, 0.97f + nextJitter01() * 0.06f, x, y, z, distM, nowNs);
 		}
 	}
 
@@ -1968,14 +2068,44 @@ public final class Sector0AudioEngine {
 		return true;
 	}
 
-	private boolean consumeMatchingAudioDetonation(ProjectileImpact impact) {
+	static void recordAudioDetonation(
+		ArrayDeque<DetonationMarker> markers,
+		DetonationSourceKind sourceKind,
+		int id,
+		double[] pos,
+		long nowNs
+	) {
+		if (pos == null || pos.length < 3) {
+			return;
+		}
+		while (markers.size() >= MAX_AUDIO_MARKERS) {
+			markers.pollFirst();
+		}
+		markers.addLast(new DetonationMarker(sourceKind, id, pos[0], pos[1], pos[2], nowNs + AUDIO_DETONATION_TTL_NS));
+	}
+
+	static boolean tryConsumeAudioDetonation(
+		ArrayDeque<DetonationMarker> markers,
+		RecordedImpact recorded,
+		long nowNs
+	) {
+		if (recorded == null || recorded.spawnedBallistic()) {
+			return false;
+		}
+		ProjectileImpact impact = recorded.event();
 		if (impact.tntEqKg() <= 0.0f || impact.hitVehicleId().isEmpty()) {
 			return false;
 		}
 		double[] pos = impact.pos();
-		Iterator<AudioMarker> it = audioDetonationMarkers.iterator();
+		DetonationSourceKind preferred = impact.caliberMm() <= 45.0f ? DetonationSourceKind.DROP : DetonationSourceKind.UAV;
+		DetonationMarker bestFallback = null;
+		Iterator<DetonationMarker> it = markers.iterator();
 		while (it.hasNext()) {
-			AudioMarker marker = it.next();
+			DetonationMarker marker = it.next();
+			if (marker.expiresNs() <= nowNs) {
+				it.remove();
+				continue;
+			}
 			if (marker.id() != impact.projectileId()) {
 				continue;
 			}
@@ -1983,52 +2113,76 @@ public final class Sector0AudioEngine {
 			double dy = pos[1] - marker.y();
 			double dz = pos[2] - marker.z();
 			if (dx * dx + dy * dy + dz * dz <= 64.0) {
-				it.remove();
-				return true;
+				if (marker.sourceKind() == preferred) {
+					it.remove();
+					return true;
+				}
+				if (bestFallback == null) {
+					bestFallback = marker;
+				}
 			}
+		}
+		if (bestFallback != null) {
+			markers.remove(bestFallback);
+			return true;
 		}
 		return false;
 	}
 
-	private static void recordMarker(ArrayDeque<AudioMarker> markers, int id, double x, double y, double z, long expiresNs) {
-		while (markers.size() >= MAX_AUDIO_MARKERS) {
-			markers.pollFirst();
+	static boolean claimOrConsumePairedSlot(
+		ArrayDeque<PairedEventSlot> slots,
+		int kindTag,
+		int producerBit,
+		int allBitsMask,
+		double x,
+		double y,
+		double z,
+		double radiusM,
+		long nowNs,
+		long ttlNs
+	) {
+		pruneExpiredSlots(slots, nowNs);
+		double rSq = radiusM * radiusM;
+		Iterator<PairedEventSlot> it = slots.iterator();
+		while (it.hasNext()) {
+			PairedEventSlot slot = it.next();
+			if (slot.kindTag != kindTag || (slot.seenMask & producerBit) != 0) {
+				continue;
+			}
+			double dx = x - slot.x;
+			double dy = y - slot.y;
+			double dz = z - slot.z;
+			if (dx * dx + dy * dy + dz * dz <= rSq) {
+				slot.seenMask |= producerBit;
+				if ((slot.seenMask & allBitsMask) == allBitsMask) {
+					it.remove();
+				}
+				return false;
+			}
 		}
-		markers.addLast(new AudioMarker(id, x, y, z, expiresNs));
+		while (slots.size() >= MAX_AUDIO_MARKERS) {
+			slots.pollFirst();
+		}
+		slots.addLast(new PairedEventSlot(kindTag, producerBit, x, y, z, nowNs + ttlNs));
+		return true;
 	}
 
-	private static void pruneExpiredMarkers(ArrayDeque<AudioMarker> markers, long nowNs) {
-		Iterator<AudioMarker> it = markers.iterator();
+	private static void pruneExpiredSlots(ArrayDeque<PairedEventSlot> slots, long nowNs) {
+		Iterator<PairedEventSlot> it = slots.iterator();
+		while (it.hasNext()) {
+			if (it.next().expiresNs <= nowNs) {
+				it.remove();
+			}
+		}
+	}
+
+	private static void pruneExpiredDetonationMarkers(ArrayDeque<DetonationMarker> markers, long nowNs) {
+		Iterator<DetonationMarker> it = markers.iterator();
 		while (it.hasNext()) {
 			if (it.next().expiresNs() <= nowNs) {
 				it.remove();
 			}
 		}
-	}
-
-	private static boolean hasMatchingMarker(
-		ArrayDeque<AudioMarker> markers,
-		int id,
-		double x, double y, double z,
-		double radiusM,
-		long nowNs
-	) {
-		double rSq = radiusM * radiusM;
-		for (AudioMarker marker : markers) {
-			if (marker.expiresNs() <= nowNs) {
-				continue;
-			}
-			if (id != Integer.MIN_VALUE && marker.id() == id) {
-				return true;
-			}
-			double dx = x - marker.x();
-			double dy = y - marker.y();
-			double dz = z - marker.z();
-			if (dx * dx + dy * dy + dz * dz <= rSq) {
-				return true;
-			}
-		}
-		return false;
 	}
 
 	private RetardedLoopSound syncRetardedLoop(
@@ -2044,16 +2198,17 @@ public final class Sector0AudioEngine {
 			stopRetardedOne(current, soundManager);
 			return null;
 		}
-		if (current == null || current.isStopped() || !soundManager.isActive(current)) {
+		if (current == null || current.isRelative() != relative || current.isStopped() || !soundManager.isActive(current)) {
+			stopRetardedOne(current, soundManager);
 			float startVol = relative ? targetVol : Math.min(targetVol, 0.04f);
 			RetardedLoopSound created = new RetardedLoopSound(
 				event, SoundSource.PLAYERS, x, y, z, startVol, targetPitch, relative
 			);
-			created.updateTarget(x, y, z, targetVol, targetPitch, relative);
+			created.updateTarget(x, y, z, targetVol, targetPitch);
 			soundManager.play(created);
 			return created;
 		}
-		current.updateTarget(x, y, z, targetVol, targetPitch, relative);
+		current.updateTarget(x, y, z, targetVol, targetPitch);
 		return current;
 	}
 
@@ -2242,22 +2397,24 @@ public final class Sector0AudioEngine {
 		);
 	}
 
-	private static Vec3 resolveListenerPosVec(Minecraft mc) {
+	private Vec3 resolveListenerPosVec(Minecraft mc) {
 		Vec3 v = resolveListenerPosVecOrNull(mc);
 		return v != null ? v : Vec3.ZERO;
 	}
 
-	private static Vec3 resolveListenerPosVecOrNull(Minecraft mc) {
+	private Vec3 resolveListenerPosVecOrNull(Minecraft mc) {
 		if (mc == null) {
 			return null;
 		}
+		Vec3 playerEyePos = mc.player != null ? mc.player.getEyePosition() : null;
+		Vec3 cameraPos = null;
 		if (mc.gameRenderer != null) {
 			Camera cam = mc.gameRenderer.mainCamera();
 			if (cam != null && cam.isInitialized()) {
-				return cam.position();
+				cameraPos = cam.position();
 			}
 		}
-		return mc.player != null ? mc.player.position() : null;
+		return selectListenerPosition(uavCameraState.isActive(), cameraPos, playerEyePos);
 	}
 
 	private static double distSq(Vec3 a, double x, double y, double z) {
@@ -2267,7 +2424,7 @@ public final class Sector0AudioEngine {
 		return dx * dx + dy * dy + dz * dz;
 	}
 
-	private static double distanceToListener(Minecraft mc, double x, double y, double z) {
+	private double distanceToListener(Minecraft mc, double x, double y, double z) {
 		Vec3 listener = resolveListenerPosVecOrNull(mc);
 		return listener == null ? 0.0 : Math.sqrt(distSq(listener, x, y, z));
 	}

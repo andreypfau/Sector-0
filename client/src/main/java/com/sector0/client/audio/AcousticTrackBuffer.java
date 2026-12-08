@@ -56,9 +56,8 @@ public final class AcousticTrackBuffer {
 			int lastIdx = physicalIndex(size - 1);
 			double lastT = timeS[lastIdx];
 			if (tSec < lastT - 1.0e-6) {
-				return;
-			}
-			if (tSec <= lastT + 1.0e-6) {
+				clear();
+			} else if (tSec <= lastT + 1.0e-6) {
 				timeS[lastIdx] = tSec;
 				posX[lastIdx] = x;
 				posY[lastIdx] = y;

@@ -19,7 +19,6 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 	private double targetZ;
 	private float targetVolume;
 	private float targetPitch;
-	private boolean targetRelative;
 
 	public RetardedLoopSound(
 		SoundEvent event,
@@ -41,7 +40,6 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 		this.targetY = this.y;
 		this.targetZ = this.z;
 		this.relative = relative;
-		this.targetRelative = relative;
 		this.attenuation = relative ? Attenuation.NONE : Attenuation.LINEAR;
 		this.volume = clampVolume(initialVolume);
 		this.targetVolume = this.volume;
@@ -54,7 +52,7 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 		return true;
 	}
 
-	public void updateTarget(double x, double y, double z, float volume, float pitch, boolean relative) {
+	public void updateTarget(double x, double y, double z, float volume, float pitch) {
 		if (Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)) {
 			this.targetX = x;
 			this.targetY = y;
@@ -62,7 +60,10 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 		}
 		this.targetVolume = clampVolume(volume);
 		this.targetPitch = clampPitch(pitch);
-		this.targetRelative = relative;
+	}
+
+	public float currentVolume() {
+		return this.volume;
 	}
 
 	public void stopLoop() {
@@ -87,8 +88,6 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 		this.x = this.targetX;
 		this.y = this.targetY;
 		this.z = this.targetZ;
-		this.relative = this.targetRelative;
-		this.attenuation = this.targetRelative ? Attenuation.NONE : Attenuation.LINEAR;
 		this.volume = clampVolume(this.volume + (this.targetVolume - this.volume) * VOLUME_LERP);
 		this.pitch = clampPitch(this.pitch + (this.targetPitch - this.pitch) * PITCH_LERP);
 	}
@@ -98,7 +97,7 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 	}
 
 	private static float clampVolume(float v) {
-		return Float.isFinite(v) ? Math.clamp(v, 0.0f, 1.5f) : 0.0f;
+		return Float.isFinite(v) ? Math.clamp(v, 0.0f, 1.0f) : 0.0f;
 	}
 
 	private static float clampPitch(float p) {

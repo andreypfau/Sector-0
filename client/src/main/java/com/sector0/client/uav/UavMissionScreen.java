@@ -889,9 +889,11 @@ public final class UavMissionScreen extends Screen {
 						return false;
 					}
 					packetSender.accept(new UavCommand(uav.uavId(), UAV_CMD_RETARGET, tgt));
+					Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.UI_UAV_LAUNCH_BEEP, 0.70f, 1.18f);
 					return true;
 				}
 				packetSender.accept(new UavCommand(uav.uavId(), UAV_CMD_DIVE_NOW, tgt));
+				Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.UI_UAV_LAUNCH_BEEP, 0.70f, 1.18f);
 				return true;
 			}
 			return false;
@@ -904,6 +906,7 @@ public final class UavMissionScreen extends Screen {
 				return false;
 			}
 			packetSender.accept(new UavCommand(uav.uavId(), UAV_CMD_RETARGET, Optional.of(target)));
+			Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.UI_UAV_LAUNCH_BEEP, 0.70f, 1.18f);
 			return true;
 		}
 
