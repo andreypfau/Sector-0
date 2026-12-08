@@ -96,6 +96,28 @@ public final class EquipmentWorldRenderer {
 		public static final GrenadeHandPose IDLE = new GrenadeHandPose(false, 0.0f, false);
 	}
 
+	public record TwoHandedGripAnchors(
+		float leftX,
+		float leftY,
+		float leftZ,
+		float rightX,
+		float rightY,
+		float rightZ,
+		float armPitchDeg,
+		float armRollDeg
+	) {
+	}
+
+	private record TwoHandedItemPose(
+		float baseY,
+		float baseZ,
+		float basePitchDeg,
+		float rollMul,
+		float itemYawDeg,
+		float itemScale
+	) {
+	}
+
 	public static final class GrenadeSpoonDebris {
 		private final String grenadeId;
 		private double prevX;
@@ -210,6 +232,11 @@ public final class EquipmentWorldRenderer {
 	public static final double LAUNCHER_PLACE_MAX_DIST_M = 3.5;
 
 	private static final float GRAVITY_MPS2 = 9.81f;
+	// Vanilla PlayerModel arm wrist center in AvatarRenderer.renderHand space (pivot +/-5/16, +2/16 + zRot +/-0.1).
+	private static final float HAND_WRIST_LOCAL_X = 0.437f;
+	private static final float HAND_WRIST_LOCAL_Y = 0.741f;
+	private static final float TWO_HANDED_ARM_SCALE = 0.56f;
+	private static final float TWO_HANDED_ARM_YAW_DEG = 14.0f;
 	private static final float SPOON_DEBRIS_LIFETIME_S = 3.2f;
 	private static final float SPOON_DEBRIS_SCALE = 0.28f;
 	private static final int MAX_SPOON_DEBRIS = 32;
@@ -786,7 +813,7 @@ public final class EquipmentWorldRenderer {
 	}
 
 	/**
-	 * Submits custom 1st-person hands + 3D models for all 19 Sector-0 items (radios, EW jammers,
+	 * Submits custom 1st-person hands + 3D models for all 21 Sector-0 items (radios, EW jammers,
 	 * UAV tablet/controllers/goggles, portable UAVs/launchers, ordnance modules, animated grenades, and batteries).
 	 */
 	public static void submitFirstPersonHands(
@@ -908,6 +935,108 @@ public final class EquipmentWorldRenderer {
 		}
 	}
 
+	public static TwoHandedGripAnchors twoHandedGripAnchors(String itemId) {
+		if (itemId == null) {
+			return new TwoHandedGripAnchors(-0.20f, 0.05f, 0.02f, 0.20f, 0.05f, 0.02f, -72.0f, 14.0f);
+		}
+		return switch (itemId) {
+			case EquipmentAssetRegistry.ID_UAV_TABLET ->
+				new TwoHandedGripAnchors(-0.25f, 0.14f, 0.01f, 0.25f, 0.14f, 0.01f, -44.0f, 12.0f);
+			case EquipmentAssetRegistry.ID_FPV_CONTROLLER ->
+				new TwoHandedGripAnchors(-0.22f, 0.11f, 0.03f, 0.22f, 0.11f, 0.03f, -42.0f, 14.0f);
+			case EquipmentAssetRegistry.ID_MAVIC_RC ->
+				new TwoHandedGripAnchors(-0.23f, 0.11f, 0.03f, 0.23f, 0.11f, 0.03f, -42.0f, 14.0f);
+			case EquipmentAssetRegistry.ID_FPV_QUAD_10 ->
+				new TwoHandedGripAnchors(-0.19f, 0.04f, 0.05f, 0.19f, 0.04f, -0.02f, -80.0f, 16.0f);
+			case EquipmentAssetRegistry.ID_MAVIC_3T ->
+				new TwoHandedGripAnchors(-0.16f, 0.04f, 0.04f, 0.16f, 0.04f, -0.02f, -80.0f, 15.0f);
+			case EquipmentAssetRegistry.ID_RQ20_PUMA ->
+				new TwoHandedGripAnchors(-0.21f, 0.01f, 0.06f, 0.20f, 0.01f, -0.04f, -78.0f, 16.0f);
+			case EquipmentAssetRegistry.ID_SHAHED_136 ->
+				new TwoHandedGripAnchors(-0.21f, -0.01f, 0.06f, 0.22f, -0.01f, -0.04f, -78.0f, 16.0f);
+			case EquipmentAssetRegistry.ID_LANCET_3 ->
+				new TwoHandedGripAnchors(-0.19f, -0.01f, 0.06f, 0.19f, -0.01f, -0.04f, -78.0f, 16.0f);
+			case EquipmentAssetRegistry.ID_EW_JAMMER_DOME ->
+				new TwoHandedGripAnchors(-0.23f, 0.10f, 0.02f, 0.23f, 0.10f, 0.02f, -78.0f, 15.0f);
+			case EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL ->
+				new TwoHandedGripAnchors(-0.22f, 0.09f, 0.07f, 0.22f, 0.09f, -0.04f, -76.0f, 16.0f);
+			case EquipmentAssetRegistry.ID_LANCET_3_CATAPULT ->
+				new TwoHandedGripAnchors(-0.20f, 0.09f, 0.07f, 0.20f, 0.09f, -0.04f, -76.0f, 16.0f);
+			default ->
+				new TwoHandedGripAnchors(-0.20f, 0.05f, 0.02f, 0.20f, 0.05f, 0.02f, -72.0f, 14.0f);
+		};
+	}
+
+	private static TwoHandedItemPose resolveTwoHandedItemPose(String itemId) {
+		if (EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(itemId)) {
+			return new TwoHandedItemPose(-0.36f, -0.74f, 16.0f, 1.0f, 180.0f, 0.84f);
+		}
+		if (EquipmentAssetRegistry.isSupportedEquipmentModelId(itemId)) {
+			boolean isTablet = EquipmentAssetRegistry.ID_UAV_TABLET.equals(itemId);
+			return new TwoHandedItemPose(-0.34f, isTablet ? -0.68f : -0.66f, isTablet ? -24.0f : -26.0f, 0.5f, 180.0f, 0.68f);
+		}
+		boolean isLauncher = EquipmentAssetRegistry.isLauncherItemId(itemId);
+		boolean angledFixedWing = EquipmentAssetRegistry.ID_RQ20_PUMA.equals(itemId)
+			|| EquipmentAssetRegistry.ID_SHAHED_136.equals(itemId)
+			|| EquipmentAssetRegistry.ID_LANCET_3.equals(itemId);
+		float scale = switch (itemId) {
+			case EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL -> 0.18f;
+			case EquipmentAssetRegistry.ID_LANCET_3_CATAPULT -> 0.28f;
+			case EquipmentAssetRegistry.ID_RQ20_PUMA -> 0.30f;
+			case EquipmentAssetRegistry.ID_SHAHED_136 -> 0.22f;
+			case EquipmentAssetRegistry.ID_LANCET_3 -> 0.34f;
+			case EquipmentAssetRegistry.ID_FPV_QUAD_10 -> 0.46f;
+			case EquipmentAssetRegistry.ID_MAVIC_3T -> 0.56f;
+			default -> 0.40f;
+		};
+		float baseZ = isLauncher ? -0.82f : (EquipmentAssetRegistry.ID_SHAHED_136.equals(itemId) ? -0.76f : -0.74f);
+		return new TwoHandedItemPose(
+			isLauncher ? -0.37f : -0.30f,
+			baseZ,
+			isLauncher ? 12.0f : 15.0f,
+			0.4f,
+			(angledFixedWing || isLauncher) ? 145.0f : 155.0f,
+			scale
+		);
+	}
+
+	/**
+	 * Projects the 1st-person left or right hand wrist center into NDC {@code [ndcX, ndcY]}
+	 * using the exact same item + arm matrix chain as {@link #submitFirstPersonTwoHandedItem}.
+	 */
+	public static float[] computeTwoHandedWristNdc(
+		String itemId,
+		boolean rightHand,
+		float fovDeg,
+		float aspect
+	) {
+		TwoHandedItemPose itemPose = resolveTwoHandedItemPose(itemId);
+		TwoHandedGripAnchors grip = twoHandedGripAnchors(itemId);
+		float sideSign = rightHand ? 1.0f : -1.0f;
+		float ax = rightHand ? grip.rightX() : grip.leftX();
+		float ay = rightHand ? grip.rightY() : grip.leftY();
+		float az = rightHand ? grip.rightZ() : grip.leftZ();
+		float wristLocalX = rightHand ? -HAND_WRIST_LOCAL_X : HAND_WRIST_LOCAL_X;
+
+		Matrix4f mat = new Matrix4f()
+			.translate(0.0f, itemPose.baseY(), itemPose.baseZ())
+			.rotateX((float) Math.toRadians(itemPose.basePitchDeg()))
+			.translate(ax, ay, az)
+			.rotateY((float) Math.toRadians(sideSign * TWO_HANDED_ARM_YAW_DEG))
+			.rotateX((float) Math.toRadians(grip.armPitchDeg()))
+			.rotateZ((float) Math.toRadians(sideSign * grip.armRollDeg()))
+			.scale(TWO_HANDED_ARM_SCALE, TWO_HANDED_ARM_SCALE, TWO_HANDED_ARM_SCALE)
+			.translate(-wristLocalX, -HAND_WRIST_LOCAL_Y, 0.0f);
+		Vector3f viewWrist = mat.transformPosition(new Vector3f(wristLocalX, HAND_WRIST_LOCAL_Y, 0.0f));
+		float safeFov = Float.isFinite(fovDeg) ? Math.clamp(fovDeg, 30.0f, 120.0f) : 70.0f;
+		float safeAspect = Float.isFinite(aspect) && aspect > 0.1f ? aspect : (16.0f / 9.0f);
+		float tanHalf = (float) Math.tan(Math.toRadians(safeFov * 0.5));
+		float depth = Math.max(1e-4f, -viewWrist.z);
+		float ndcX = viewWrist.x / (depth * tanHalf * safeAspect);
+		float ndcY = viewWrist.y / (depth * tanHalf);
+		return new float[] {ndcX, ndcY};
+	}
+
 	private static void submitFirstPersonTwoHandedItem(
 		String itemId,
 		PoseStack poseStack,
@@ -922,10 +1051,20 @@ public final class EquipmentWorldRenderer {
 		double tSec = (nowMs & 0xFFFFFL) * 0.001;
 		float breatheY = (float) Math.sin(tSec * 2.2) * 0.008f;
 		float breatheRoll = (float) Math.cos(tSec * 1.6) * 0.9f;
+		TwoHandedItemPose itemPose = resolveTwoHandedItemPose(itemId);
 
+		poseStack.pushPose();
+		poseStack.translate(0.0f, itemPose.baseY() - equipProgress * 0.8f + breatheY, itemPose.baseZ());
+		poseStack.rotateDegrees(Axis.XP, itemPose.basePitchDeg());
+		poseStack.rotateDegrees(Axis.ZP, breatheRoll * itemPose.rollMul());
+
+		// Render both hands inside the held item's poseStack so fists lock onto the grips in 1:1 sway/breathe lockstep.
 		submitTwoHandedForearms(
-			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, equipProgress, breatheY
+			itemId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight
 		);
+
+		poseStack.rotateDegrees(Axis.YP, itemPose.itemYawDeg());
+		poseStack.scale(itemPose.itemScale(), itemPose.itemScale(), itemPose.itemScale());
 
 		if (EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(itemId)) {
 			Minecraft mc = Minecraft.getInstance();
@@ -936,73 +1075,42 @@ public final class EquipmentWorldRenderer {
 			int jamMode = carried != null ? carried.jamMode() : RadioClientState.JAM_MODE_UAV_ONLY;
 			int ledArgb = ewJammerLedArgb(active, jamMode, false, nowMs);
 			EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(EquipmentAssetRegistry.ID_EW_JAMMER_DOME).orElse(null);
-			if (assets == null) {
-				return;
+			if (assets != null) {
+				Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), Map.of());
+				submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, "led_status", ledArgb, null, 0);
 			}
-			Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), Map.of());
-			poseStack.pushPose();
-			poseStack.translate(0.0f, -0.36f - equipProgress * 0.8f + breatheY, -0.74f);
-			poseStack.rotateDegrees(Axis.XP, 16.0f);
-			poseStack.rotateDegrees(Axis.ZP, breatheRoll);
-			poseStack.rotateDegrees(Axis.YP, 180.0f);
-			poseStack.scale(0.84f, 0.84f, 0.84f);
-			submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, "led_status", ledArgb, null, 0);
 			poseStack.popPose();
 			return;
 		}
 
 		if (EquipmentAssetRegistry.isSupportedEquipmentModelId(itemId)) {
 			EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(itemId).orElse(null);
-			if (assets == null) {
-				return;
+			if (assets != null) {
+				Map<String, BoneMotion> motions = (EquipmentAssetRegistry.ID_FPV_CONTROLLER.equals(itemId)
+					|| EquipmentAssetRegistry.ID_MAVIC_RC.equals(itemId))
+					? buildControllerMotions(localStickLeftX, localStickLeftY, localStickRightX, localStickRightY)
+					: Map.of();
+				Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), motions);
+				submitGeoEquipmentModel(
+					poseStack, collector, assets.geo(), assets.textureId(), assets.unitsPerMeter(),
+					boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, "screen", 0xFFFFFFFF, true
+				);
 			}
-			Map<String, BoneMotion> motions = (EquipmentAssetRegistry.ID_FPV_CONTROLLER.equals(itemId)
-				|| EquipmentAssetRegistry.ID_MAVIC_RC.equals(itemId))
-				? buildControllerMotions(localStickLeftX, localStickLeftY, localStickRightX, localStickRightY)
-				: Map.of();
-			Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), motions);
-			boolean isTablet = EquipmentAssetRegistry.ID_UAV_TABLET.equals(itemId);
-			poseStack.pushPose();
-			poseStack.translate(0.0f, -0.34f - equipProgress * 0.8f + breatheY, isTablet ? -0.68f : -0.66f);
-			poseStack.rotateDegrees(Axis.XP, isTablet ? -24.0f : -26.0f);
-			poseStack.rotateDegrees(Axis.ZP, breatheRoll * 0.5f);
-			poseStack.rotateDegrees(Axis.YP, 180.0f);
-			poseStack.scale(0.68f, 0.68f, 0.68f);
-			submitGeoEquipmentModel(
-				poseStack, collector, assets.geo(), assets.textureId(), assets.unitsPerMeter(),
-				boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, "screen", 0xFFFFFFFF, true
-			);
 			poseStack.popPose();
 			return;
 		}
 
 		UavAssets uavAssets = Sector0ClientMod.uavAssetRegistry().tryGet(itemId).orElse(null);
-		if (uavAssets == null) {
-			return;
+		if (uavAssets != null) {
+			Map<String, BoneMotion> motions = EquipmentAssetRegistry.ID_MAVIC_3T.equals(itemId)
+				? UavWorldRenderer.computeMavicArmMotions(1.0f)
+				: Map.of();
+			Map<String, Matrix4f> boneMats = resolveEquipmentBones(uavAssets.geo(), uavAssets.unitsPerMeter(), motions);
+			submitGeoEquipmentModel(
+				poseStack, collector, uavAssets.geo(), uavAssets.textureId(), uavAssets.unitsPerMeter(),
+				boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, null, 0, false
+			);
 		}
-		Map<String, BoneMotion> motions = EquipmentAssetRegistry.ID_MAVIC_3T.equals(itemId)
-			? UavWorldRenderer.computeMavicArmMotions(1.0f)
-			: Map.of();
-		Map<String, Matrix4f> boneMats = resolveEquipmentBones(uavAssets.geo(), uavAssets.unitsPerMeter(), motions);
-		float scale = switch (itemId) {
-			case EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL -> 0.18f;
-			case EquipmentAssetRegistry.ID_LANCET_3_CATAPULT -> 0.28f;
-			case EquipmentAssetRegistry.ID_RQ20_PUMA -> 0.30f;
-			case EquipmentAssetRegistry.ID_FPV_QUAD_10 -> 0.46f;
-			case EquipmentAssetRegistry.ID_MAVIC_3T -> 0.56f;
-			default -> 0.40f;
-		};
-		boolean isLauncher = EquipmentAssetRegistry.isLauncherItemId(itemId);
-		poseStack.pushPose();
-		poseStack.translate(0.0f, (isLauncher ? -0.37f : -0.30f) - equipProgress * 0.8f + breatheY, isLauncher ? -0.82f : -0.74f);
-		poseStack.rotateDegrees(Axis.XP, isLauncher ? 12.0f : 15.0f);
-		poseStack.rotateDegrees(Axis.ZP, breatheRoll * 0.4f);
-		poseStack.rotateDegrees(Axis.YP, EquipmentAssetRegistry.ID_RQ20_PUMA.equals(itemId) || isLauncher ? 145.0f : 155.0f);
-		poseStack.scale(scale, scale, scale);
-		submitGeoEquipmentModel(
-			poseStack, collector, uavAssets.geo(), uavAssets.textureId(), uavAssets.unitsPerMeter(),
-			boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, null, 0, false
-		);
 		poseStack.popPose();
 	}
 
@@ -1130,29 +1238,31 @@ public final class EquipmentWorldRenderer {
 	}
 
 	private static void submitTwoHandedForearms(
+		String itemId,
 		PoseStack poseStack,
 		SubmitNodeCollector collector,
 		AvatarRenderer<?> avatarRenderer,
 		AvatarRenderState avatarState,
 		Identifier skinTex,
-		int packedLight,
-		float equipProgress,
-		float breatheY
+		int packedLight
 	) {
 		if (avatarState.isInvisible || avatarRenderer == null) {
 			return;
 		}
-		poseStack.pushPose();
-		poseStack.translate(0.0f, -0.26f - equipProgress * 0.8f + breatheY, -0.72f);
-		poseStack.rotateDegrees(Axis.XP, -22.0f);
-		poseStack.rotateDegrees(Axis.YP, 90.0f);
+		TwoHandedGripAnchors grip = twoHandedGripAnchors(itemId);
 		for (boolean rightSide : new boolean[] {false, true}) {
 			float sideSign = rightSide ? 1.0f : -1.0f;
+			float ax = rightSide ? grip.rightX() : grip.leftX();
+			float ay = rightSide ? grip.rightY() : grip.leftY();
+			float az = rightSide ? grip.rightZ() : grip.leftZ();
+			float wristLocalX = rightSide ? -HAND_WRIST_LOCAL_X : HAND_WRIST_LOCAL_X;
 			poseStack.pushPose();
-			poseStack.rotateDegrees(Axis.YP, 92.0f);
-			poseStack.rotateDegrees(Axis.XP, 45.0f);
-			poseStack.rotateDegrees(Axis.ZP, sideSign * -41.0f);
-			poseStack.translate(sideSign * 0.30f, -1.10f, 0.45f);
+			poseStack.translate(ax, ay, az);
+			poseStack.rotateDegrees(Axis.YP, sideSign * TWO_HANDED_ARM_YAW_DEG);
+			poseStack.rotateDegrees(Axis.XP, grip.armPitchDeg());
+			poseStack.rotateDegrees(Axis.ZP, sideSign * grip.armRollDeg());
+			poseStack.scale(TWO_HANDED_ARM_SCALE, TWO_HANDED_ARM_SCALE, TWO_HANDED_ARM_SCALE);
+			poseStack.translate(-wristLocalX, -HAND_WRIST_LOCAL_Y, 0.0f);
 			if (rightSide) {
 				avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
 			} else {
@@ -1160,7 +1270,6 @@ public final class EquipmentWorldRenderer {
 			}
 			poseStack.popPose();
 		}
-		poseStack.popPose();
 	}
 
 	private static void submitSingleFirstPersonArm(
@@ -1494,6 +1603,8 @@ public final class EquipmentWorldRenderer {
 				case EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL -> 0.24f;
 				case EquipmentAssetRegistry.ID_LANCET_3_CATAPULT -> 0.36f;
 				case EquipmentAssetRegistry.ID_RQ20_PUMA -> 0.42f;
+				case EquipmentAssetRegistry.ID_SHAHED_136 -> 0.28f;
+				case EquipmentAssetRegistry.ID_LANCET_3 -> 0.42f;
 				case EquipmentAssetRegistry.ID_FPV_QUAD_10 -> 0.50f;
 				case EquipmentAssetRegistry.ID_MAVIC_3T -> 0.56f;
 				default -> 0.42f;

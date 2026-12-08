@@ -7,19 +7,26 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.model.GeoModel;
+import com.sector0.client.model.GeoModel.BakedQuad;
+import com.sector0.client.model.GeoModel.BakedVertex;
+import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.OrdnanceAssetRegistry;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.UavEquipmentAction;
+import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
 import com.sector0.client.protocol.Sector0Messages.UavLaunchOrder;
 import com.sector0.client.protocol.Sector0Messages.UavLauncherInteract;
 import com.sector0.client.protocol.Sector0Messages.UavLauncherState;
 import com.sector0.client.protocol.Sector0Messages.UavSpawn;
 import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.UavLauncherClientState;
 import com.sector0.client.uav.UavAssetRegistry.UavAssets;
 import com.sector0.client.uav.UavLauncherControlScreen.LauncherDeckController;
 import com.sector0.client.uav.UavWorkbenchPipRenderer.ProjectedSlotHit;
+import com.sector0.client.uav.UavWorkbenchPipRenderer.SlotAnchor;
 import com.sector0.client.uav.UavWorkbenchPipRenderer.SlotId;
 import com.sector0.client.uav.UavWorkbenchScreen.TraySlotEntry;
 import com.sector0.client.uav.UavWorkbenchScreen.WorkbenchController;
@@ -137,13 +144,13 @@ final class UavWorkbenchAndDeckTest {
 			ctrl.step(0.02f, 320.0, 180.0);
 		}
 
-		// Verify RMB drag orbits naturally without inversion (dx>0 -> yaw+, dy>0 -> pitch+).
+		// Verify LMB drag orbits naturally without inversion (dx>0 -> yaw+, dy>0 -> pitch+).
 		ctrl.setRotation(0.0f, 10.0f);
-		ctrl.onMouseClicked(1, 200.0, 180.0, false);
-		ctrl.onMouseDragged(1, 240.0, 200.0, 40.0, 20.0);
-		ctrl.onMouseReleased(1, 240.0, 200.0);
-		assertTrue(ctrl.yawDeg() > 5.0f, "RMB drag right must increase yaw, got " + ctrl.yawDeg());
-		assertTrue(ctrl.pitchDeg() > 14.0f, "RMB drag down must increase pitch without inversion, got " + ctrl.pitchDeg());
+		ctrl.onMouseClicked(0, 200.0, 180.0, false);
+		ctrl.onMouseDragged(0, 240.0, 200.0, 40.0, 20.0);
+		ctrl.onMouseReleased(0, 240.0, 200.0);
+		assertTrue(ctrl.yawDeg() > 5.0f, "LMB drag right must increase yaw, got " + ctrl.yawDeg());
+		assertTrue(ctrl.pitchDeg() > 14.0f, "LMB drag down must increase pitch without inversion, got " + ctrl.pitchDeg());
 
 		// Upright (pitch = 0 deg): battery accessible, underside mounts initially hidden.
 		ctrl.setRotation(-24.0f, 0.0f);
@@ -627,6 +634,174 @@ final class UavWorkbenchAndDeckTest {
 			assertNull(Sector0ClientMod.localPreppedDroneId());
 		} finally {
 			Sector0ClientMod.clearLocalPreppedDroneConfig();
+		}
+	}
+
+	@Test
+	void mavic3tGeoHasRearBatteryBoneNotOnTopOfRtk() {
+		UavAssets mavic = new UavAssetRegistry().get(UavAssetRegistry.ID_MAVIC_3T);
+		GeoModel geo = mavic.geo();
+
+		GeoBone batBone = geo.findBone("battery").orElse(null);
+		assertNotNull(batBone, "mavic_3t.geo.json must define a dedicated 'battery' bone");
+		assertEquals("body", batBone.parent(), "mavic_3t 'battery' bone must be a child of 'body'");
+		// 5 rear battery cubes -> 5 * 6 = 30 baked quads, all located in the rear tail bay (z >= 2.3, y <= 2.1).
+		assertEquals(30, batBone.quads().size(), "mavic_3t 'battery' bone must contain the exact 5 rear battery cubes");
+		for (BakedQuad q : batBone.quads()) {
+			for (BakedVertex v : q.vertices()) {
+				assertTrue(v.z() >= 2.3f, "Mavic battery vertex must be in rear tail bay (z >= 2.3), got z=" + v.z());
+				assertTrue(v.y() <= 2.1f, "Mavic battery vertex must sit below RTK dome (y <= 2.1), got y=" + v.y());
+			}
+		}
+
+		// Workbench slot anchor resolves in the rear bay (+Z normal), never atop the orange RTK dome.
+		SlotAnchor batAnchor = UavWorkbenchPipRenderer.resolveSlotAnchor(UavAssetRegistry.ID_MAVIC_3T, geo, SlotId.BATTERY);
+		assertNotNull(batAnchor);
+		float uPerM = mavic.unitsPerMeter();
+		float anchorGeoY = batAnchor.posM().y * uPerM;
+		float anchorGeoZ = batAnchor.posM().z * uPerM;
+		assertTrue(anchorGeoZ > 2.0f, "Mavic battery anchor must be in rear bay (z > 2.0), got " + anchorGeoZ);
+		assertTrue(anchorGeoY < 2.2f, "Mavic battery anchor must not sit atop RTK dome (y < 2.2), got " + anchorGeoY);
+		assertEquals(0.0f, batAnchor.normal().x, 1e-4f);
+		assertEquals(0.0f, batAnchor.normal().y, 1e-4f);
+		assertEquals(1.0f, batAnchor.normal().z, 1e-4f);
+
+		// Workbench hides native 'battery' bone when uninstalled and shows it when installed.
+		assertTrue(
+			UavWorkbenchPipRenderer.computeHiddenBones(UavAssetRegistry.ID_MAVIC_3T, geo, false, false).contains("battery"),
+			"Uninstalled Mavic battery must hide the native 'battery' bone"
+		);
+		assertFalse(
+			UavWorkbenchPipRenderer.computeHiddenBones(UavAssetRegistry.ID_MAVIC_3T, geo, true, false).contains("battery"),
+			"Installed Mavic battery must render the native 'battery' bone"
+		);
+
+		// World renderer hides 'battery' only when grounded with 0 remaining fuel.
+		assertTrue(
+			UavWorldRenderer.computeHiddenBones(
+				UavAssetRegistry.ID_MAVIC_3T, geo, 0, UavFlightPhase.GROUNDED_IDLE, 0.0f
+			).contains("battery"),
+			"Grounded Mavic with 0 battery must hide its rear battery bone"
+		);
+		assertFalse(
+			UavWorldRenderer.computeHiddenBones(
+				UavAssetRegistry.ID_MAVIC_3T, geo, 0, UavFlightPhase.GROUNDED_IDLE, 120.0f
+			).contains("battery"),
+			"Grounded Mavic with charge must show its rear battery bone"
+		);
+		assertFalse(
+			UavWorldRenderer.computeHiddenBones(
+				UavAssetRegistry.ID_MAVIC_3T, geo, 0, UavFlightPhase.MANUAL_HOVER_RECON, 0.0f
+			).contains("battery"),
+			"Hovering Mavic must not hide its rear battery bone"
+		);
+
+		// Picking up uav_battery from Mavic tray auto-rotates to show the rear bay (NOT upside-down!).
+		WorkbenchController mavicCtrl = new WorkbenchController(
+			UavAssetRegistry.ID_MAVIC_3T,
+			new UavAssetRegistry(),
+			OrdnanceAssetRegistry.shared(),
+			(id, def) -> EquipmentAssetRegistry.ID_UAV_BATTERY.equals(id) ? 1 : 0,
+			() -> false,
+			msg -> {},
+			null,
+			() -> {}
+		);
+		mavicCtrl.resize(640, 360);
+		for (int i = 0; i < 20; i++) {
+			mavicCtrl.step(0.02f, 320.0, 180.0);
+		}
+		assertFalse(mavicCtrl.isSlotAccessible(SlotId.BATTERY), "Mavic rear bay faces away at default front-3/4 view");
+		TraySlotEntry batCard = findCard(mavicCtrl, EquipmentAssetRegistry.ID_UAV_BATTERY);
+		assertTrue(mavicCtrl.onMouseClicked(0, batCard.cardX() + 10.0, batCard.cardY() + 10.0, false));
+		for (int i = 0; i < 25; i++) {
+			mavicCtrl.step(0.02f, 320.0, 180.0);
+		}
+		assertTrue(mavicCtrl.isSlotAccessible(SlotId.BATTERY), "Auto-rotate must expose Mavic rear battery bay");
+		assertTrue(Math.abs(mavicCtrl.pitchDeg()) < 45.0f, "Mavic rear bay auto-rotate must not flip upside-down, pitch=" + mavicCtrl.pitchDeg());
+		assertTrue(Math.abs(mavicCtrl.yawDeg()) > 110.0f, "Mavic rear bay auto-rotate must yaw to rear view, yaw=" + mavicCtrl.yawDeg());
+	}
+
+	@Test
+	void workbenchRotatesDroneOnLmbAndNotRmb() {
+		WorkbenchController ctrl = new WorkbenchController(
+			UavAssetRegistry.ID_FPV_QUAD_10,
+			UavAssetRegistry.shared(),
+			OrdnanceAssetRegistry.shared(),
+			(id, def) -> EquipmentAssetRegistry.ID_UAV_BATTERY.equals(id) ? 1 : 0,
+			() -> false,
+			msg -> {},
+			null,
+			() -> {}
+		);
+		ctrl.resize(640, 360);
+		for (int i = 0; i < 20; i++) {
+			ctrl.step(0.02f, 320.0, 180.0);
+		}
+
+		// 1) LMB drag left of tray orbits userYawDeg & userPitchDeg smoothly, and releasing LMB does NOT close!
+		ctrl.setRotation(0.0f, 12.0f);
+		assertTrue(ctrl.onMouseClicked(0, 160.0, 180.0, false));
+		assertTrue(ctrl.onMouseDragged(0, 220.0, 210.0, 60.0, 30.0));
+		assertTrue(ctrl.onMouseReleased(0, 220.0, 210.0));
+		assertTrue(ctrl.yawDeg() > 15.0f, "LMB drag right must orbit yaw positive, got " + ctrl.yawDeg());
+		assertTrue(ctrl.pitchDeg() > 20.0f, "LMB drag down must orbit pitch positive, got " + ctrl.pitchDeg());
+		assertFalse(ctrl.isClosing(), "LMB release on empty space must NOT close workbench");
+
+		// 2) RMB drag left of tray must NOT orbit yaw or pitch!
+		float yawBeforeRmb = ctrl.yawDeg();
+		float pitchBeforeRmb = ctrl.pitchDeg();
+		ctrl.onMouseClicked(1, 160.0, 180.0, false);
+		ctrl.onMouseDragged(1, 240.0, 230.0, 80.0, 50.0);
+		ctrl.onMouseReleased(1, 240.0, 230.0);
+		assertEquals(yawBeforeRmb, ctrl.yawDeg(), 1e-4f, "RMB drag must NOT change yawDeg");
+		assertEquals(pitchBeforeRmb, ctrl.pitchDeg(), 1e-4f, "RMB drag must NOT change pitchDeg");
+
+		// 3) Double-click LMB left of tray resets orbit & zoom.
+		ctrl.onMouseScrolled(3.0);
+		assertTrue(ctrl.zoom() > 1.05f);
+		assertTrue(ctrl.onMouseClicked(0, 120.0, 180.0, true));
+		assertEquals(1.0f, ctrl.zoom(), 1e-4f, "Double-click LMB must reset zoom");
+		assertEquals(-28.0f, ctrl.yawDeg(), 1e-4f, "Double-click LMB must reset yawDeg");
+		assertEquals(24.0f, ctrl.pitchDeg(), 1e-4f, "Double-click LMB must reset pitchDeg");
+
+		// 4) LMB click on tray card starts module pull-out without orbiting.
+		float yawBeforeCard = ctrl.yawDeg();
+		float pitchBeforeCard = ctrl.pitchDeg();
+		TraySlotEntry batCard = findCard(ctrl, EquipmentAssetRegistry.ID_UAV_BATTERY);
+		assertTrue(ctrl.onMouseClicked(0, batCard.cardX() + 10.0, batCard.cardY() + 10.0, false));
+		assertTrue(ctrl.isDraggingModule(), "LMB click on tray card must start module pull-out");
+		ctrl.onMouseDragged(0, batCard.cardX() - 40.0, batCard.cardY() + 20.0, -50.0, 10.0);
+		assertEquals(yawBeforeCard, ctrl.yawDeg(), 1e-4f, "Dragging module from tray must NOT orbit yaw");
+		assertEquals(pitchBeforeCard, ctrl.pitchDeg(), 1e-4f, "Dragging module from tray must NOT orbit pitch");
+	}
+
+	@Test
+	void twoHandedHeldDronesAndControllersProjectVisibleHandsInViewport() {
+		assertEquals(11, EquipmentAssetRegistry.TWO_HANDED_ITEM_IDS.size(),
+			"Expected all 11 two-handed items including shahed_136 and lancet_3");
+		assertTrue(EquipmentAssetRegistry.TWO_HANDED_ITEM_IDS.contains(EquipmentAssetRegistry.ID_SHAHED_136));
+		assertTrue(EquipmentAssetRegistry.TWO_HANDED_ITEM_IDS.contains(EquipmentAssetRegistry.ID_LANCET_3));
+
+		float fovDeg = 70.0f;
+		float aspect = 16.0f / 9.0f;
+		for (String itemId : EquipmentAssetRegistry.TWO_HANDED_ITEM_IDS) {
+			float[] leftNdc = EquipmentWorldRenderer.computeTwoHandedWristNdc(itemId, false, fovDeg, aspect);
+			float[] rightNdc = EquipmentWorldRenderer.computeTwoHandedWristNdc(itemId, true, fovDeg, aspect);
+			assertNotNull(leftNdc, "Missing left wrist NDC for " + itemId);
+			assertNotNull(rightNdc, "Missing right wrist NDC for " + itemId);
+			assertTrue(
+				leftNdc[1] >= -0.95f && leftNdc[1] <= 0.15f && Math.abs(leftNdc[0]) <= 0.95f,
+				itemId + " left hand off-screen: ndc=(" + leftNdc[0] + ", " + leftNdc[1] + ")"
+			);
+			assertTrue(
+				rightNdc[1] >= -0.95f && rightNdc[1] <= 0.15f && Math.abs(rightNdc[0]) <= 0.95f,
+				itemId + " right hand off-screen: ndc=(" + rightNdc[0] + ", " + rightNdc[1] + ")"
+			);
+			assertTrue(
+				leftNdc[0] < rightNdc[0],
+				itemId + " left hand must project left of right hand: leftX=" + leftNdc[0] + " rightX=" + rightNdc[0]
+			);
 		}
 	}
 

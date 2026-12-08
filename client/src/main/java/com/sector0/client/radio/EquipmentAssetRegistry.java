@@ -26,7 +26,7 @@ import net.minecraft.world.item.equipment.Equippable;
 /**
  * Lazy thread-safe classpath cache for 3D equipment {@code .geo.json} models and textures
  * ({@code tactical_radio}, {@code ew_jammer_dome}, {@code uav_tablet}, {@code fpv_controller},
- * {@code fpv_goggles}, {@code mavic_rc}), plus NBT custom-data tag resolution for all 19 Sector-0 items.
+ * {@code fpv_goggles}, {@code mavic_rc}), plus NBT custom-data tag resolution for all 21 Sector-0 items.
  */
 public final class EquipmentAssetRegistry {
 	public static final String ITEM_TAG_KEY = "sector0_item_id";
@@ -41,6 +41,8 @@ public final class EquipmentAssetRegistry {
 	public static final String ID_RQ20_PUMA = "rq20_puma";
 	public static final String ID_FPV_QUAD_10 = "fpv_quad_10";
 	public static final String ID_MAVIC_3T = "mavic_3t";
+	public static final String ID_SHAHED_136 = "shahed_136";
+	public static final String ID_LANCET_3 = "lancet_3";
 	public static final String ID_SHAHED_LAUNCHER_RAIL = "shahed_launcher_rail";
 	public static final String ID_LANCET_3_CATAPULT = "lancet_3_catapult";
 	public static final String ID_PG7VL_WARHEAD = "pg7vl_warhead";
@@ -60,7 +62,7 @@ public final class EquipmentAssetRegistry {
 		ID_MAVIC_RC
 	);
 
-	private static final Set<String> TWO_HANDED_ITEM_IDS = Set.of(
+	public static final Set<String> TWO_HANDED_ITEM_IDS = Set.of(
 		ID_EW_JAMMER_DOME,
 		ID_UAV_TABLET,
 		ID_FPV_CONTROLLER,
@@ -68,6 +70,8 @@ public final class EquipmentAssetRegistry {
 		ID_RQ20_PUMA,
 		ID_FPV_QUAD_10,
 		ID_MAVIC_3T,
+		ID_SHAHED_136,
+		ID_LANCET_3,
 		ID_SHAHED_LAUNCHER_RAIL,
 		ID_LANCET_3_CATAPULT
 	);
@@ -82,7 +86,9 @@ public final class EquipmentAssetRegistry {
 		ID_RQ20_PUMA,
 		ID_FPV_QUAD_10,
 		ID_MAVIC_3T,
+		ID_SHAHED_136,
 		ID_SHAHED_LAUNCHER_RAIL,
+		ID_LANCET_3,
 		ID_LANCET_3_CATAPULT,
 		ID_UAV_BATTERY,
 		ID_PG7VL_WARHEAD,
@@ -184,6 +190,8 @@ public final class EquipmentAssetRegistry {
 			case ID_RQ20_PUMA -> Items.FEATHER;
 			case ID_FPV_QUAD_10 -> Items.PHANTOM_MEMBRANE;
 			case ID_MAVIC_3T -> Items.RECOVERY_COMPASS;
+			case ID_SHAHED_136 -> Items.PHANTOM_MEMBRANE;
+			case ID_LANCET_3 -> Items.FEATHER;
 			case ID_SHAHED_LAUNCHER_RAIL -> Items.IRON_BARS;
 			case ID_LANCET_3_CATAPULT -> Items.TRIPWIRE_HOOK;
 			case ID_PG7VL_WARHEAD -> Items.FIRE_CHARGE;
@@ -199,7 +207,7 @@ public final class EquipmentAssetRegistry {
 	/**
 	 * Builds a modded-appearance client {@link ItemStack} matching the server's vanilla-protocol
 	 * proxy item + {@code CUSTOM_DATA}, {@code ITEM_MODEL}, {@code ITEM_NAME}, {@code MAX_STACK_SIZE},
-	 * and head {@code EQUIPPABLE} component (for {@code fpv_goggles}) across all 19 equipment/UAV/grenade items.
+	 * and head {@code EQUIPPABLE} component (for {@code fpv_goggles}) across all 21 equipment/UAV/grenade items.
 	 */
 	public static ItemStack createEquipmentItemStack(String equipmentId) {
 		String canonicalId = (equipmentId != null && ALL_SECTOR0_ITEM_IDS.contains(equipmentId))

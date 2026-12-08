@@ -56,11 +56,13 @@ class CreativeInventoryParityTest {
 			assertHasNonBlank(ruRu, tabKey, "ru_ru.json");
 		}
 
-		// 1) Equipment, radio/EW, UAVs, launchers, warheads, grenades (19 items)
+		// 1) Equipment, radio/EW, UAVs, launchers, warheads, grenades (21 items)
 		Set<String> equipCreative = new LinkedHashSet<>(EquipmentAssetRegistry.CREATIVE_EQUIPMENT_ITEM_IDS);
 		assertEquals(EquipmentAssetRegistry.allSector0EquipmentIds(), equipCreative,
 			"Creative equipment tab must cover every Sector-0 equipment/UAV/grenade item");
-		assertEquals(19, equipCreative.size());
+		assertEquals(21, equipCreative.size());
+		assertTrue(equipCreative.contains(EquipmentAssetRegistry.ID_SHAHED_136), "Missing shahed_136 in creative equipment tab");
+		assertTrue(equipCreative.contains(EquipmentAssetRegistry.ID_LANCET_3), "Missing lancet_3 in creative equipment tab");
 		for (String id : equipCreative) {
 			verifyItemAssetsAndTranslations(id, "item.sector0." + id, enUs, ruRu);
 			ItemStack stack = EquipmentAssetRegistry.createEquipmentItemStack(id);
@@ -68,6 +70,11 @@ class CreativeInventoryParityTest {
 			assertEquals(id, EquipmentAssetRegistry.resolveHeldItemId(stack).orElse(null));
 			assertEquals(EquipmentAssetRegistry.maxStackSize(id), stack.get(DataComponents.MAX_STACK_SIZE));
 			assertEquals(Identifier.fromNamespaceAndPath("sector0", id), stack.get(DataComponents.ITEM_MODEL));
+			if (EquipmentAssetRegistry.ID_SHAHED_136.equals(id)) {
+				assertEquals(net.minecraft.world.item.Items.PHANTOM_MEMBRANE, stack.getItem());
+			} else if (EquipmentAssetRegistry.ID_LANCET_3.equals(id)) {
+				assertEquals(net.minecraft.world.item.Items.FEATHER, stack.getItem());
+			}
 			if (EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(id)) {
 				Equippable eq = stack.get(DataComponents.EQUIPPABLE);
 				assertNotNull(eq, "fpv_goggles must carry head EQUIPPABLE component");

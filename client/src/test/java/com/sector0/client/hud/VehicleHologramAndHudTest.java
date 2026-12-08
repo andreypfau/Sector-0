@@ -964,6 +964,7 @@ class VehicleHologramAndHudTest {
 			"item.sector0.fpv_goggles", "item.sector0.mavic_rc",
 			"item.sector0.m67_frag_grenade", "item.sector0.f1_frag_grenade",
 			"item.sector0.rq20_puma", "item.sector0.fpv_quad_10", "item.sector0.mavic_3t",
+			"item.sector0.shahed_136", "item.sector0.lancet_3",
 			"item.sector0.shahed_launcher_rail", "item.sector0.lancet_3_catapult",
 			"item.sector0.pg7vl_warhead", "item.sector0.og7v_warhead",
 			"item.sector0.fiber_spool_module", "item.sector0.vog_17_drop",

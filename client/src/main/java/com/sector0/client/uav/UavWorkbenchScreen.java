@@ -39,7 +39,7 @@ import net.minecraft.world.phys.Vec3;
 /**
  * Tactile 3D drone assembly workbench ({@code 0.34 s} lift from hand pose, unbounded 360-deg LMB orbit
  * with full upside-down {@code pitch ∈ [-180°, +180°]} flip, wheel zoom {@code 0.68..1.60},
- * olive-slate translucent side inventory tray, and {@code RMB} pull-out with {@code easeOutBack} scaling,
+ * olive-slate translucent side inventory tray, and {@code LMB} pull-out with {@code easeOutBack} scaling,
  * 2-axis damped pendulum inertia, magnetic slot attraction, and {@code 0.20 s} snap-seat recoil).
  */
 public final class UavWorkbenchScreen extends Screen {
@@ -127,6 +127,9 @@ public final class UavWorkbenchScreen extends Screen {
 		private float userPitchDeg = CENTER_PITCH_DEG;
 		private float zoom = 1.0f;
 		private boolean hasCustomOrbit;
+		private float flipStartYawDeg;
+		private float flipTargetYawDeg;
+		private boolean flipInterpolatesYaw;
 		private float flipStartPitchDeg;
 		private float flipTargetPitchDeg;
 		private float flipProgress = 1.0f;
@@ -141,10 +144,11 @@ public final class UavWorkbenchScreen extends Screen {
 		private int mountedPayloadCount;
 		private boolean fiberSpool;
 
-		private boolean orbitingRmb;
-		private boolean rmbOrbitDragged;
-		private double orbitDownX;
-		private double orbitDownY;
+		private boolean orbitingLmb;
+		private boolean rmbClosingCandidate;
+		private boolean rmbDragged;
+		private double rmbDownX;
+		private double rmbDownY;
 		private double lastDragX;
 		private double lastDragY;
 
@@ -264,8 +268,9 @@ public final class UavWorkbenchScreen extends Screen {
 
 		public void startClosing() {
 			closing = true;
-			orbitingRmb = false;
-			rmbOrbitDragged = false;
+			orbitingLmb = false;
+			rmbClosingCandidate = false;
+			rmbDragged = false;
 			dragItemId = null;
 		}
 
@@ -341,6 +346,7 @@ public final class UavWorkbenchScreen extends Screen {
 			this.userYawDeg = UavWorkbenchPipRenderer.wrapDeg180(yawDeg);
 			this.userPitchDeg = UavWorkbenchPipRenderer.wrapDeg180(pitchDeg);
 			this.flipProgress = 1.0f;
+			this.flipInterpolatesYaw = false;
 			this.hasCustomOrbit = true;
 		}
 
@@ -350,8 +356,15 @@ public final class UavWorkbenchScreen extends Screen {
 		}
 
 		public void flipToSide(boolean topSide) {
+			orientTo(userYawDeg, topSide ? CENTER_PITCH_DEG : (CENTER_PITCH_DEG - 180.0f), false);
+		}
+
+		private void orientTo(float targetYawDeg, float targetPitchDeg, boolean animateYaw) {
+			flipStartYawDeg = userYawDeg;
+			flipTargetYawDeg = UavWorkbenchPipRenderer.wrapDeg180(targetYawDeg);
+			flipInterpolatesYaw = animateYaw;
 			flipStartPitchDeg = userPitchDeg;
-			flipTargetPitchDeg = topSide ? CENTER_PITCH_DEG : (CENTER_PITCH_DEG - 180.0f);
+			flipTargetPitchDeg = targetPitchDeg;
 			flipProgress = 0.0f;
 			hasCustomOrbit = true;
 		}
@@ -360,7 +373,9 @@ public final class UavWorkbenchScreen extends Screen {
 			if (slot == null || !UavWorkbenchPipRenderer.compatibleSlotsForDrone(droneId).contains(slot)) {
 				return false;
 			}
-			return UavWorkbenchPipRenderer.isSlotAccessibleForPitch(slot, currentDisplayPitchDeg());
+			return UavWorkbenchPipRenderer.isSlotAccessible(
+				droneId, slot, UavWorkbenchPipRenderer.wrapDeg180(userYawDeg), currentDisplayPitchDeg()
+			);
 		}
 
 		public List<ProjectedSlotHit> projectSlotHits() {
@@ -446,6 +461,10 @@ public final class UavWorkbenchScreen extends Screen {
 			if (flipProgress < 1.0f && safeDt > 0.0f) {
 				flipProgress = Math.min(1.0f, flipProgress + safeDt / FLIP_DURATION_S);
 				float f = Pseudo3DUiToolkit.easeOutCubic(flipProgress);
+				if (flipInterpolatesYaw) {
+					float dYaw = UavWorkbenchPipRenderer.wrapDeg180(flipTargetYawDeg - flipStartYawDeg);
+					userYawDeg = UavWorkbenchPipRenderer.wrapDeg180(flipStartYawDeg + dYaw * f);
+				}
 				userPitchDeg = UavWorkbenchPipRenderer.wrapDeg180(
 					flipStartPitchDeg + (flipTargetPitchDeg - flipStartPitchDeg) * f
 				);
@@ -506,7 +525,7 @@ public final class UavWorkbenchScreen extends Screen {
 			float openT = currentOpenEased();
 			float normX = Math.clamp((float) ((mouseX - width * 0.5f) / Math.max(1.0f, width * 0.5f)), -1.0f, 1.0f);
 			float normY = Math.clamp((float) ((mouseY - height * 0.5f) / Math.max(1.0f, height * 0.5f)), -1.0f, 1.0f);
-			float parGain = orbitingRmb ? 0.25f : 1.0f;
+			float parGain = orbitingLmb ? 0.25f : 1.0f;
 			float parAlpha = safeDt > 0.0f ? (1.0f - (float) Math.exp(-safeDt / 0.08f)) : 1.0f;
 			parallaxYawDeg += (normX * 3.5f * openT * parGain - parallaxYawDeg) * parAlpha;
 			parallaxPitchDeg += (-normY * 2.0f * openT * parGain - parallaxPitchDeg) * parAlpha;
@@ -523,16 +542,20 @@ public final class UavWorkbenchScreen extends Screen {
 			if (closing) {
 				return true;
 			}
-			// LMB (button 0) picks up / drags items from the right tray or detaches mounted slots!
+			// LMB (button 0): 1) tray card pull-out, 2) detach occupied slot, 3) 360-deg orbit left of tray.
 			if (button == 0) {
 				for (TraySlotEntry entry : trayEntries()) {
 					if (entry.contains(mx, my)) {
 						if (entry.inventoryCount() > 0) {
 							startPullOut(entry.itemId(), mx, my, false, 0);
-							// Auto-flip drone smoothly to expose the dragged module's target side (no manual flip button needed!).
+							// Auto-orient drone smoothly to expose the dragged module's target bay (rear bay for Mavic battery!).
 							SlotId targetSlot = slotForItem(entry.itemId());
 							if (targetSlot != null && !isSlotAccessible(targetSlot)) {
-								flipToSide(targetSlot.topSide());
+								if (UavAssetRegistry.ID_MAVIC_3T.equals(droneId) && targetSlot == SlotId.BATTERY) {
+									orientTo(148.0f, 14.0f, true);
+								} else {
+									flipToSide(targetSlot.topSide());
+								}
 							}
 							return true;
 						}
@@ -566,25 +589,31 @@ public final class UavWorkbenchScreen extends Screen {
 						return true;
 					}
 				}
+				if (mx < trayPanelX()) {
+					if (isDoubleClick) {
+						userYawDeg = CENTER_YAW_DEG;
+						userPitchDeg = CENTER_PITCH_DEG;
+						zoom = 1.0f;
+						flipProgress = 1.0f;
+						flipInterpolatesYaw = false;
+						hasCustomOrbit = false;
+						orbitingLmb = false;
+						return true;
+					}
+					orbitingLmb = true;
+					lastDragX = mx;
+					lastDragY = my;
+					return true;
+				}
 				return false;
 			}
 
-			// RMB (button 1) orbits 360 deg (double-click resets view; quick click on empty background closes).
+			// RMB (button 1) does NOT orbit: quick click on empty background outside the drone closes the screen.
 			if (button == 1 && mx < trayPanelX()) {
-				if (isDoubleClick) {
-					userYawDeg = CENTER_YAW_DEG;
-					userPitchDeg = CENTER_PITCH_DEG;
-					zoom = 1.0f;
-					flipProgress = 1.0f;
-					hasCustomOrbit = false;
-					return true;
-				}
-				orbitingRmb = true;
-				rmbOrbitDragged = false;
-				orbitDownX = mx;
-				orbitDownY = my;
-				lastDragX = mx;
-				lastDragY = my;
+				rmbClosingCandidate = true;
+				rmbDragged = false;
+				rmbDownX = mx;
+				rmbDownY = my;
 				return true;
 			}
 			return false;
@@ -596,34 +625,44 @@ public final class UavWorkbenchScreen extends Screen {
 			}
 			dragMouseX = mx;
 			dragMouseY = my;
-			if (button == 1 && orbitingRmb) {
+			if (button == 0 && orbitingLmb) {
 				double dx = mx - lastDragX;
 				double dy = my - lastDragY;
 				lastDragX = mx;
 				lastDragY = my;
-				if (!rmbOrbitDragged && Math.hypot(mx - orbitDownX, my - orbitDownY) >= 4.0) {
-					rmbOrbitDragged = true;
-				}
 				// Natural non-inverted grab-and-spin rotation (matches TacticalRadioScreen & MedicalInspectionScreen).
 				float pitchCosSign = Math.cos(Math.toRadians(userPitchDeg)) >= 0.0 ? 1.0f : -1.0f;
 				userYawDeg = UavWorkbenchPipRenderer.wrapDeg180(userYawDeg + (float) dx * 0.45f * pitchCosSign);
 				userPitchDeg = UavWorkbenchPipRenderer.wrapDeg180(userPitchDeg + (float) dy * 0.45f);
 				flipProgress = 1.0f;
+				flipInterpolatesYaw = false;
 				hasCustomOrbit = true;
 				return true;
 			}
-			return button == 0 && dragItemId != null;
+			if (button == 0 && dragItemId != null) {
+				return true;
+			}
+			if (button == 1 && rmbClosingCandidate) {
+				if (!rmbDragged && Math.hypot(mx - rmbDownX, my - rmbDownY) >= 4.0) {
+					rmbDragged = true;
+				}
+			}
+			return false;
 		}
 
 		public boolean onMouseReleased(int button, double mx, double my) {
 			boolean handled = false;
-			if (button == 1 && orbitingRmb) {
-				boolean wasDragged = rmbOrbitDragged;
-				orbitingRmb = false;
-				rmbOrbitDragged = false;
+			if (button == 1 && rmbClosingCandidate) {
+				boolean wasDragged = rmbDragged;
+				rmbClosingCandidate = false;
+				rmbDragged = false;
 				if (!wasDragged && mx < trayPanelX() && !isInsideProjectedDrone(mx, my)) {
 					startClosing();
 				}
+				handled = true;
+			}
+			if (button == 0 && orbitingLmb) {
+				orbitingLmb = false;
 				handled = true;
 			}
 			if (button == 0 && dragItemId != null) {
@@ -951,7 +990,7 @@ public final class UavWorkbenchScreen extends Screen {
 			}
 			if (UavAssetRegistry.ID_MAVIC_3T.equals(droneId)) {
 				return List.of(
-					new CatalogModule(EquipmentAssetRegistry.ID_UAV_BATTERY, "АКБ Mavic", "TOP", SlotId.BATTERY),
+					new CatalogModule(EquipmentAssetRegistry.ID_UAV_BATTERY, "АКБ Mavic", "REAR", SlotId.BATTERY),
 					new CatalogModule(OrdnanceAssetRegistry.ID_VOG_17_DROP, "ВОГ-17 (×2)", "DROP", SlotId.DROP_MOUNT),
 					new CatalogModule(OrdnanceAssetRegistry.ID_HEDP_DROP_MUN, "HEDP Сброс", "DROP", SlotId.DROP_MOUNT),
 					new CatalogModule(OrdnanceAssetRegistry.ID_M67_FRAG_GRENADE, "M67 Граната", "DROP", SlotId.DROP_MOUNT),
@@ -1118,7 +1157,10 @@ public final class UavWorkbenchScreen extends Screen {
 		int ty = controller.trayPanelY();
 		int tw = controller.trayPanelW();
 		boolean inverted = Math.abs(UavWorkbenchPipRenderer.wrapDeg180(controller.pitchDeg())) > 85.0f;
-		String sideTag = inverted ? "НИЗ" : "ВЕРХ";
+		boolean mavicRearBay = !inverted
+			&& UavAssetRegistry.ID_MAVIC_3T.equals(controller.droneId())
+			&& controller.isSlotAccessible(SlotId.BATTERY);
+		String sideTag = inverted ? "НИЗ" : (mavicRearBay ? "ХВОСТ" : "ВЕРХ");
 		int sideCol = inverted ? 0xFF56F08A : 0xFFFFCA58;
 		gfx.centeredText(this.font, sideTag, tx + tw / 2, ty + 4, sideCol);
 
@@ -1139,7 +1181,13 @@ public final class UavWorkbenchScreen extends Screen {
 		}
 
 		if (hoveredEntry != null) {
-			String slotLabel = "TOP".equals(hoveredEntry.slotTag()) ? "Крепление: верх" : "Крепление: низ";
+			String slotLabel = switch (hoveredEntry.slotTag()) {
+				case "TOP" -> "Крепление: верх";
+				case "REAR" -> UavAssetRegistry.ID_MAVIC_3T.equals(controller.droneId())
+					? "Отсек: хвост (сзади)"
+					: "Крепление: низ (хвост)";
+				default -> "Крепление: низ";
+			};
 			String status = hoveredEntry.installed()
 				? "Установлен • ЛКМ снять"
 				: (hoveredEntry.inventoryCount() > 0 ? "ЛКМ — перетащить на дрон" : "Нет в инвентаре");
@@ -1160,7 +1208,7 @@ public final class UavWorkbenchScreen extends Screen {
 		}
 
 		// Clean subtle bottom hint (no forced bottom-left FLIP button!)
-		String controls = "ПКМ — вращать  •  ЛКМ — тянуть модуль  •  Колесо — зум";
+		String controls = "ЛКМ — вращать дрон / тянуть модуль  •  Колесо — зум  •  ПКМ фон — закрыть";
 		gfx.centeredText(this.font, controls, this.width / 2, this.height - 16, 0x889EB2BE);
 	}
 

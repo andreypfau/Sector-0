@@ -10,6 +10,7 @@ import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.OrdnanceAssetRegistry;
 import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceAssets;
 import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
 import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
@@ -239,6 +240,25 @@ public final class UavWorldRenderer {
 		return hidden.isEmpty() ? Set.of() : Set.copyOf(hidden);
 	}
 
+	public static Set<String> computeHiddenBones(
+		String specId,
+		GeoModel geo,
+		int flags,
+		UavFlightPhase phase,
+		float remainingFuelS
+	) {
+		Set<String> base = computeHiddenBones(specId, geo, flags);
+		if (UavAssetRegistry.ID_MAVIC_3T.equals(specId)
+			&& geo != null
+			&& phase == UavFlightPhase.GROUNDED_IDLE
+			&& (!Float.isFinite(remainingFuelS) || remainingFuelS <= 0.0f)) {
+			Set<String> hidden = new HashSet<>(base);
+			addBoneWithDescendants(geo, "battery", hidden);
+			return Set.copyOf(hidden);
+		}
+		return base;
+	}
+
 	/**
 	 * Resolves stabilized local {@code gimbal_yaw} and {@code gimbal_pitch} bone rotations for
 	 * {@code rq20_puma} so its camera looks along world {@code (worldGimbalYawRad, worldGimbalPitchRad)}
@@ -461,7 +481,9 @@ public final class UavWorldRenderer {
 		Map<String, Matrix4f> uavBones = EquipmentWorldRenderer.resolveEquipmentBones(
 			uavAssets.geo(), uavAssets.unitsPerMeter(), motions
 		);
-		Set<String> hidden = computeHiddenBones(uavAssets.id(), uavAssets.geo(), curr.flags());
+		Set<String> hidden = computeHiddenBones(
+			uavAssets.id(), uavAssets.geo(), curr.flags(), curr.flightPhase(), curr.remainingFuelS()
+		);
 
 		int light = flirActive
 			? LightCoordsUtil.FULL_BRIGHT

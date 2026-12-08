@@ -47,7 +47,7 @@ import org.joml.Vector3f;
  * Hardware-accelerated RenderPearl 3D Picture-in-Picture renderer for {@link UavWorkbenchScreen}.
  * Renders the 360-deg rotatable/flippable drone ({@code fpv_quad_10}, {@code mavic_3t}, {@code rq20_puma}),
  * mounted modules with snap-seat animation, accessibility-gated slot rings, right-side tray 3D previews,
- * and the actively pulled {@code RMB} module swinging on a 2-axis damped pendulum in a single PiP pass.
+ * and the actively pulled {@code LMB} module swinging on a 2-axis damped pendulum in a single PiP pass.
  */
 public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavWorkbenchPipRenderer.UavWorkbenchPipState> {
 	public static final int HOVER_RIM_ARGB = 0xFFFFCA58;
@@ -60,6 +60,8 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 	private static final float DROP_ATTACHED_SCALE = 0.30f;
 	private static final float HOVER_RIM_INFLATE_GEO = 0.055f;
 	private static final float SNAP_SLIDE_GAP_M = 0.14f;
+	private static final float MAVIC_BATTERY_SNAP_SLIDE_GEO_Z = 2.4f;
+	private static final float REAR_SLOT_ACCESS_MAX_VIEW_Z = 0.0872f;
 
 	public enum SlotId {
 		BATTERY("battery", true),
@@ -260,7 +262,20 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 		GeoModel uavGeo = uavAssets.geo();
 		float uPerM = uavAssets.unitsPerMeter();
 		ModelMetrics metrics = computeModelMetrics(pose.droneId(), uavGeo, uPerM);
-		Map<String, Matrix4f> droneBones = EquipmentWorldRenderer.resolveEquipmentBones(uavGeo, uPerM, Map.of());
+		Map<String, EquipmentWorldRenderer.BoneMotion> boneMotions = Map.of();
+		if (UavAssetRegistry.ID_MAVIC_3T.equals(pose.droneId())
+			&& pose.batteryInstalled()
+			&& pose.snapAnimatingSlot() == SlotId.BATTERY) {
+			float eased = Pseudo3DUiToolkit.easeOutCubic(clamp01(pose.snapSeatProgress01()));
+			float slideGeoZ = (1.0f - eased) * MAVIC_BATTERY_SNAP_SLIDE_GEO_Z;
+			if (slideGeoZ > 1e-4f) {
+				boneMotions = Map.of(
+					"battery",
+					new EquipmentWorldRenderer.BoneMotion(0.0f, 0.0f, slideGeoZ, 0.0f, 0.0f, 0.0f)
+				);
+			}
+		}
+		Map<String, Matrix4f> droneBones = EquipmentWorldRenderer.resolveEquipmentBones(uavGeo, uPerM, boneMotions);
 		Set<String> hiddenBones = computeHiddenBones(pose.droneId(), uavGeo, pose.batteryInstalled(), pose.fiberSpool());
 
 		int viewportW = Math.max(1, state.x1() - state.x0());
@@ -290,8 +305,11 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 			emitGeoBody(p, vc, uavGeo, droneBones, hiddenBones, uPerM, lightingNormalMat, 0xFFFFFFFF, null)
 		);
 
-		// Render external battery on drones lacking a dedicated "battery" bone (mavic_3t, rq20_puma).
-		if (pose.batteryInstalled() && !UavAssetRegistry.ID_FPV_QUAD_10.equals(pose.droneId())) {
+		// Render external battery ONLY on drones lacking a dedicated "battery" bone (rq20_puma; never mavic_3t or fpv_quad_10).
+		if (pose.batteryInstalled()
+			&& !UavAssetRegistry.ID_FPV_QUAD_10.equals(pose.droneId())
+			&& !UavAssetRegistry.ID_MAVIC_3T.equals(pose.droneId())
+			&& uavGeo.findBone("battery").isEmpty()) {
 			renderVirtualBayBattery(poseStack, collector, lightingNormalMat, whiteTex, pose.droneId(), uavGeo, droneBones, pose);
 		}
 
@@ -442,6 +460,22 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 	}
 
 	/**
+	 * Checks slot accessibility accounting for rear-facing slots ({@code mavic_3t} tail battery bay
+	 * with outward normal {@code (0, 0, +1)}) as well as top/underside pitch-gated slots.
+	 */
+	public static boolean isSlotAccessible(String droneId, SlotId slot, float yawDeg, float pitchDeg) {
+		if (slot == null) {
+			return false;
+		}
+		if (UavAssetRegistry.ID_MAVIC_3T.equals(droneId) && slot == SlotId.BATTERY) {
+			Vector3f viewNormal = buildViewRotation(yawDeg, pitchDeg, 0.0f)
+				.transform(new Vector3f(0.0f, 0.0f, 1.0f));
+			return viewNormal.z < REAR_SLOT_ACCESS_MAX_VIEW_Z;
+		}
+		return isSlotAccessibleForPitch(slot, pitchDeg);
+	}
+
+	/**
 	 * Top {@code battery} slot opens when upright ({@code |pitch| < 95 deg});
 	 * underside {@code payload_mount}/{@code spool_mount}/{@code drop_mount} unlock when flipped ({@code |pitch| > 85 deg}).
 	 */
@@ -472,7 +506,8 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 		}
 		int flags = fiberSpool ? Sector0Flags.UAV_FLAG_FIBER_OPTIC : 0;
 		Set<String> base = UavWorldRenderer.computeHiddenBones(droneId, geo, flags);
-		if (UavAssetRegistry.ID_FPV_QUAD_10.equals(droneId) && !batteryInstalled) {
+		if (!batteryInstalled
+			&& (UavAssetRegistry.ID_FPV_QUAD_10.equals(droneId) || UavAssetRegistry.ID_MAVIC_3T.equals(droneId))) {
 			Set<String> out = new HashSet<>(base);
 			out.add("battery");
 			return Set.copyOf(out);
@@ -525,7 +560,7 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 			float sy = cyScreen + basePipScale * tmp.y;
 			float sz = -basePipScale * tmp.z;
 			float radiusPx = Math.clamp(anchor.radiusM() * basePipScale * clampFinite(pose.zoom(), 0.5f, 2.0f, 1.0f), 16.0f, 44.0f);
-			boolean accessible = isSlotAccessibleForPitch(slot, pose.pitchDeg());
+			boolean accessible = isSlotAccessible(pose.droneId(), slot, pose.yawDeg(), pose.pitchDeg());
 			boolean occupied = switch (slot) {
 				case BATTERY -> pose.batteryInstalled();
 				case PAYLOAD_MOUNT, DROP_MOUNT -> pose.payloadId() != null && !pose.payloadId().isEmpty();
@@ -596,9 +631,18 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 		return new float[] {minSx - marginPx, minSy - marginPx, maxSx + marginPx, maxSy + marginPx};
 	}
 
-	// ---- Private Geometry, Lighting & Slot Anchor Helpers ----
+	// ---- Public Slot Anchor Record & Geometry Helpers ----
 
-	private record SlotAnchor(Vector3f posM, Vector3f normal, float radiusM, float halfW, float halfL) {
+	public record SlotAnchor(Vector3f posM, Vector3f normal, float radiusM, float halfW, float halfL) {
+	}
+
+	public static SlotAnchor resolveSlotAnchor(String droneId, GeoModel geo, SlotId slot) {
+		if (droneId == null || geo == null || slot == null) {
+			return null;
+		}
+		float uPerM = UavAssetRegistry.UAV_UNITS_PER_METER;
+		Map<String, Matrix4f> boneMats = EquipmentWorldRenderer.resolveEquipmentBones(geo, uPerM, Map.of());
+		return resolveSlotAnchor(droneId, geo, boneMats, uPerM, slot);
 	}
 
 	private static SlotAnchor resolveSlotAnchor(
@@ -610,17 +654,17 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 	) {
 		switch (slot) {
 			case BATTERY -> {
+				if (UavAssetRegistry.ID_MAVIC_3T.equals(droneId)) {
+					Vector3f p = new Vector3f(0.0f, 1.38f, 2.95f);
+					transformGeoOrBody(boneMats.get("body"), uPerM, p);
+					return new SlotAnchor(p, new Vector3f(0.0f, 0.0f, 1.0f), 0.14f, 0.085f, 0.048f);
+				}
 				GeoBone batBone = geo.findBone("battery").orElse(null);
 				Matrix4f batMat = boneMats.get("battery");
 				if (batBone != null && batMat != null && !batBone.quads().isEmpty()) {
 					Vector3f c = computeBoneCentroidGeo(batBone);
 					batMat.transformPosition(c);
 					return new SlotAnchor(c, new Vector3f(0.0f, 1.0f, 0.0f), 0.17f, 0.12f, 0.16f);
-				}
-				if (UavAssetRegistry.ID_MAVIC_3T.equals(droneId)) {
-					Vector3f p = new Vector3f(0.0f, 3.66f, 0.25f);
-					transformGeoOrBody(boneMats.get("body"), uPerM, p);
-					return new SlotAnchor(p, new Vector3f(0.0f, 1.0f, 0.0f), 0.14f, 0.08f, 0.11f);
 				}
 				if (UavAssetRegistry.ID_RQ20_PUMA.equals(droneId)) {
 					Vector3f p = new Vector3f(0.0f, 1.95f, -1.5f);
@@ -678,7 +722,7 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 			return;
 		}
 		float slideGap = computeSnapSlideGapM(pose, SlotId.BATTERY, null);
-		float s = UavAssetRegistry.ID_MAVIC_3T.equals(droneId) ? 0.56f : 0.82f;
+		float s = 0.82f;
 		poseStack.pushPose();
 		poseStack.translate(bay.posM().x, bay.posM().y + slideGap, bay.posM().z);
 		poseStack.scale(s, s, s);
@@ -751,7 +795,7 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 			Matrix4f baseMat = p.pose();
 			Vector3f tmp = new Vector3f();
 			for (SlotId slot : slots) {
-				if (!isSlotAccessibleForPitch(slot, pose.pitchDeg())) {
+				if (!isSlotAccessible(pose.droneId(), slot, pose.yawDeg(), pose.pitchDeg())) {
 					continue;
 				}
 				SlotAnchor anchor = resolveSlotAnchor(pose.droneId(), uavGeo, droneBones, uPerM, slot);
@@ -786,21 +830,31 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 					continue;
 				}
 
-				float yPlane = anchor.posM().y + anchor.normal().y * 0.012f;
-				emitHorizontalSlotFrame(
-					vc, baseMat,
-					anchor.posM().x, yPlane, anchor.posM().z,
-					anchor.halfW(), anchor.halfL(),
-					rimArgb, fillArgb, tmp
-				);
+				if (Math.abs(anchor.normal().z) > 0.5f) {
+					float zPlane = anchor.posM().z + anchor.normal().z * 0.024f;
+					emitVerticalSlotFrameZ(
+						vc, baseMat,
+						anchor.posM().x, anchor.posM().y, zPlane,
+						anchor.halfW(), anchor.halfL(),
+						rimArgb, fillArgb, tmp
+					);
+				} else {
+					float yPlane = anchor.posM().y + anchor.normal().y * 0.012f;
+					emitHorizontalSlotFrame(
+						vc, baseMat,
+						anchor.posM().x, yPlane, anchor.posM().z,
+						anchor.halfW(), anchor.halfL(),
+						rimArgb, fillArgb, tmp
+					);
+				}
 			}
 		});
 
-		// Extra glowing outline around fpv_quad_10 battery bone when battery is attached & hovered for pull-off.
+		// Extra glowing outline around native battery bone when battery is attached & hovered for pull-off.
 		if (pose.batteryInstalled()
-			&& UavAssetRegistry.ID_FPV_QUAD_10.equals(pose.droneId())
+			&& (UavAssetRegistry.ID_FPV_QUAD_10.equals(pose.droneId()) || UavAssetRegistry.ID_MAVIC_3T.equals(pose.droneId()))
 			&& pose.hoveredSlot() == SlotId.BATTERY
-			&& isSlotAccessibleForPitch(SlotId.BATTERY, pose.pitchDeg())) {
+			&& isSlotAccessible(pose.droneId(), SlotId.BATTERY, pose.yawDeg(), pose.pitchDeg())) {
 			GeoBone batBone = uavGeo.findBone("battery").orElse(null);
 			Matrix4f batMat = droneBones.get("battery");
 			if (batBone != null && batMat != null && !batBone.quads().isEmpty()) {
@@ -1085,6 +1139,49 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 		for (int i = 3; i >= 0; i--) {
 			mat.transformPosition(pos.set(xs[i], y, zs[i]));
 			vc.addVertex(pos.x, pos.y, pos.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, -1.0f, 0.0f);
+		}
+	}
+
+	private static void emitVerticalSlotFrameZ(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		float cx,
+		float cy,
+		float z,
+		float hw,
+		float hh,
+		int rimArgb,
+		int fillArgb,
+		Vector3f pos
+	) {
+		float thick = 0.010f;
+		emitFlatDoubleQuadZ(vc, worldMat, cx - hw, cx + hw, cy + hh - thick, cy + hh + thick, z, rimArgb, pos);
+		emitFlatDoubleQuadZ(vc, worldMat, cx - hw, cx + hw, cy - hh - thick, cy - hh + thick, z, rimArgb, pos);
+		emitFlatDoubleQuadZ(vc, worldMat, cx - hw - thick, cx - hw + thick, cy - hh, cy + hh, z, rimArgb, pos);
+		emitFlatDoubleQuadZ(vc, worldMat, cx + hw - thick, cx + hw + thick, cy - hh, cy + hh, z, rimArgb, pos);
+		emitFlatDoubleQuadZ(vc, worldMat, cx - hw + thick, cx + hw - thick, cy - hh + thick, cy + hh - thick, z, fillArgb, pos);
+	}
+
+	private static void emitFlatDoubleQuadZ(
+		VertexConsumer vc,
+		Matrix4f mat,
+		float x0,
+		float x1,
+		float y0,
+		float y1,
+		float z,
+		int argb,
+		Vector3f pos
+	) {
+		float[] xs = {x0, x0, x1, x1};
+		float[] ys = {y0, y1, y1, y0};
+		for (int i = 0; i < 4; i++) {
+			mat.transformPosition(pos.set(xs[i], ys[i], z));
+			vc.addVertex(pos.x, pos.y, pos.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 0.0f, 1.0f);
+		}
+		for (int i = 3; i >= 0; i--) {
+			mat.transformPosition(pos.set(xs[i], ys[i], z));
+			vc.addVertex(pos.x, pos.y, pos.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 0.0f, -1.0f);
 		}
 	}
 
