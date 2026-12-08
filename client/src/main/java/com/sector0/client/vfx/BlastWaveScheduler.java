@@ -185,7 +185,8 @@ public final class BlastWaveScheduler {
 			return;
 		}
 		float delayS = arrivalDelaySeconds(distM);
-		boolean seismicEligible = event.sourceKind() == BlastWaveEvent.SOURCE_EXPLOSION
+		boolean seismicEligible = (event.sourceKind() == BlastWaveEvent.SOURCE_EXPLOSION
+			|| event.sourceKind() == BlastWaveEvent.SOURCE_SHAHED_DETONATION)
 			&& event.tntEqKg() >= SEISMIC_MIN_TNT_KG
 			&& distM <= SEISMIC_MAX_RANGE_M;
 		float seismicDelayS = seismicEligible ? seismicArrivalDelaySeconds(distM) : 0.0f;

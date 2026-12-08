@@ -15,6 +15,10 @@ public final class CameraShakeController {
 	private static final float MAX_ROLL_DEG = 3.8f;
 	private static final double EXPLOSION_MAX_RANGE_M = 48.0;
 	private static final float BLAST_GUNFIRE_RANGE_M = 120.0f;
+	private static final float CLOSE_BLAST_BOOST_MAX_RANGE_M = 24.0f;
+	private static final float CLOSE_BLAST_RAMP_START_KPA = 1.0f;
+	private static final float CLOSE_BLAST_RAMP_SPAN_KPA = 0.5f;
+	private static final double CLOSE_BLAST_LOG_REF_KPA = Math.log(12.0);
 	private static final float GUNFIRE_SWAY_DECAY_PER_S = 1.0f / 1.4f;
 	private static final float ENCLOSED_BLAST_SCALE = 0.25f;
 	private static final float ENCLOSED_KICK_SCALE = 0.55f;
@@ -243,13 +247,22 @@ public final class CameraShakeController {
 		float baseTrauma = safeP > 0.05f
 			? Math.clamp(0.18f * (float) Math.log(1.0 + safeP / 1.5), 0.0f, 1.0f)
 			: 0.0f;
+		// Boost close-range high-overpressure impulses (VOG-17/HEDP drops, FPV warheads within <= 24 m)
+		// without amplifying distant blasts (P <= 1.0 kPa) or breaking enclosed 0.25x trauma scaling.
+		float closeBlastBoost = 0.0f;
+		if (safeP > CLOSE_BLAST_RAMP_START_KPA && distM < CLOSE_BLAST_BOOST_MAX_RANGE_M) {
+			float closeProx = Math.clamp(1.0f - distM / CLOSE_BLAST_BOOST_MAX_RANGE_M, 0.0f, 1.0f);
+			float pGate = Math.clamp((safeP - CLOSE_BLAST_RAMP_START_KPA) / CLOSE_BLAST_RAMP_SPAN_KPA, 0.0f, 1.0f);
+			float pressureNorm = Math.clamp((float) (Math.log(safeP) / CLOSE_BLAST_LOG_REF_KPA), 0.0f, 1.0f);
+			closeBlastBoost = pGate * (0.18f + 0.34f * pressureNorm) * (0.35f + 0.65f * closeProx);
+		}
 		float nearProx = distM < BLAST_GUNFIRE_RANGE_M
 			? Math.clamp(1.0f - distM / BLAST_GUNFIRE_RANGE_M, 0.0f, 1.0f)
 			: 0.0f;
 		float nearFloor = (nearProx > 0.0f && safeP > 0.05f)
 			? (0.06f + 0.14f * nearProx * nearProx)
 			: 0.0f;
-		float rawStrength = Math.max(baseTrauma, nearFloor);
+		float rawStrength = Math.clamp(Math.max(baseTrauma + closeBlastBoost, nearFloor), 0.0f, 1.0f);
 		if (rawStrength <= 0.0f) {
 			return;
 		}
@@ -407,6 +420,89 @@ public final class CameraShakeController {
 		return new ShakeOffset(yawDeg, pitchDeg, rollDeg);
 	}
 
+	/**
+	 * Steps and samples only operator blast shock (blast directional kick, Stage-1 seismic shock,
+	 * and blast trauma tremor) for blending onto active UAV camera feeds when normal camera sampling
+	 * returns early. Returns {@link ShakeOffset#ZERO} when no operator blast shock is active.
+	 */
+	public ShakeOffset sampleOperatorBlastOverlay(float dtSeconds) {
+		float dt = Float.isFinite(dtSeconds) ? Math.clamp(dtSeconds, 0.0f, 0.1f) : 0.0f;
+		timeS += dt;
+		if (trauma > 0.0f) {
+			trauma = Math.max(0.0f, trauma - TRAUMA_DECAY_PER_S * dt);
+		}
+		if (gunfireSwayIntensity > 0.0f) {
+			gunfireSwayIntensity = Math.max(0.0f, gunfireSwayIntensity - GUNFIRE_SWAY_DECAY_PER_S * dt);
+			if (gunfireSwayIntensity < 1e-4f) {
+				gunfireSwayIntensity = 0.0f;
+			}
+		}
+
+		float kPitch = 0.0f;
+		float kYaw = 0.0f;
+		float kRoll = 0.0f;
+		if (kickDurationS > 0.0f && kickAgeS < kickDurationS) {
+			kickAgeS += dt;
+			if (kickAgeS < kickDurationS) {
+				if (kickIsBlast) {
+					float u = kickAgeS / kickDurationS;
+					float env = (float) (Math.exp(-2.4 * u) * Math.cos(u * 2.2 * Math.PI)) * (1.0f - u);
+					kPitch = kickPitchDeg * env;
+					kYaw = kickYawDeg * env;
+					kRoll = kickRollDeg * env;
+				}
+			} else {
+				kickDurationS = 0.0f;
+				kickIsBlast = false;
+			}
+		}
+
+		if (seismicDurationS > 0.0f && seismicAgeS < seismicDurationS) {
+			seismicAgeS += dt;
+			if (seismicAgeS < seismicDurationS) {
+				float u = seismicAgeS / seismicDurationS;
+				float env = (float) (Math.exp(-2.0 * u) * Math.cos(u * 3.5 * Math.PI)) * (1.0f - u);
+				kPitch += seismicPitchDeg * env;
+				kRoll += seismicRollDeg * env;
+			} else {
+				seismicDurationS = 0.0f;
+			}
+		}
+
+		if (fovKickDurationS > 0.0f && fovKickAgeS < fovKickDurationS) {
+			fovKickAgeS += dt;
+			if (fovKickAgeS >= fovKickDurationS) {
+				fovKickDurationS = 0.0f;
+				fovKickPeakDeg = 0.0f;
+			}
+		}
+
+		if (trauma <= 1e-4f && kPitch == 0.0f && kYaw == 0.0f && kRoll == 0.0f) {
+			return ShakeOffset.ZERO;
+		}
+		float shake = trauma * trauma;
+		return new ShakeOffset(
+			kYaw + sampleTremorYaw(shake),
+			kPitch + sampleTremorPitch(shake),
+			kRoll + sampleTremorRoll(shake)
+		);
+	}
+
+	private float sampleTremorPitch(float shake) {
+		return shake * MAX_PITCH_DEG
+			* (float) (0.65 * Math.sin(timeS * 41.0) + 0.35 * Math.sin(timeS * 73.0 + 1.1));
+	}
+
+	private float sampleTremorYaw(float shake) {
+		return shake * MAX_YAW_DEG
+			* (float) (0.65 * Math.sin(timeS * 37.0 + 0.7) + 0.35 * Math.cos(timeS * 67.0));
+	}
+
+	private float sampleTremorRoll(float shake) {
+		return shake * MAX_ROLL_DEG
+			* (float) (0.65 * Math.sin(timeS * 47.0 + 2.3) + 0.35 * Math.sin(timeS * 83.0));
+	}
+
 	public ShakeOffset sample(float dtSeconds) {
 		return sampleWithSway(dtSeconds, 0.0f, 1.0f, false);
 	}
@@ -509,12 +605,9 @@ public final class CameraShakeController {
 		}
 
 		float shake = trauma * trauma * opticBlastScale;
-		float tremorPitch = shake * MAX_PITCH_DEG
-			* (float) (0.65 * Math.sin(timeS * 41.0) + 0.35 * Math.sin(timeS * 73.0 + 1.1));
-		float tremorYaw = shake * MAX_YAW_DEG
-			* (float) (0.65 * Math.sin(timeS * 37.0 + 0.7) + 0.35 * Math.cos(timeS * 67.0));
-		float tremorRoll = shake * MAX_ROLL_DEG
-			* (float) (0.65 * Math.sin(timeS * 47.0 + 2.3) + 0.35 * Math.sin(timeS * 83.0));
+		float tremorPitch = sampleTremorPitch(shake);
+		float tremorYaw = sampleTremorYaw(shake);
+		float tremorRoll = sampleTremorRoll(shake);
 
 		SwayDeg concSway = hasConcussion ? ConcussionController.sampleSwayDeg(timeS, conc) : SwayDeg.ZERO;
 		float concYaw = concSway.yawDeg();

@@ -12,6 +12,8 @@ import com.sector0.client.state.VehicleClientEntity;
  * Enforces strict 100% immunity when the local player is inside an enclosed armored seat.
  */
 public final class ConcussionController {
+	public static final float MILD_ONSET_MIN_KPA = 0.85f;
+	public static final float MILD_ONSET_DURATION_S = 4.5f;
 	public static final float OVERPRESSURE_MIN_KPA = 2.8f;
 	public static final float OVERPRESSURE_MAX_KPA = 52.0f;
 	public static final float MIN_DURATION_S = 3.0f;
@@ -33,6 +35,10 @@ public final class ConcussionController {
 
 	private float intensity;
 	private float peakIntensity;
+	private float mildOnsetIntensity;
+	private float mildOnsetPeak;
+	private float mildOnsetRemainingS;
+	private float pendingOnsetTinnitusStrength;
 	private float flashIntensity;
 	private float flashPeak;
 	private float flashRemainingS;
@@ -54,6 +60,24 @@ public final class ConcussionController {
 
 	public static ConcussionController shared() {
 		return SHARED;
+	}
+
+	/**
+	 * Maps peak blast overpressure across the first-stage mild onset band {@code [0.85, 2.8] kPa}
+	 * into {@code [0, 1]}, matching {@code sector0_ballistics::blast_physics::concussion_mild_onset_01}.
+	 */
+	public static float mildOnsetFromOverpressure(float overpressureKpa) {
+		if (!Float.isFinite(overpressureKpa) || overpressureKpa <= MILD_ONSET_MIN_KPA) {
+			return 0.0f;
+		}
+		if (overpressureKpa >= OVERPRESSURE_MIN_KPA) {
+			return 1.0f;
+		}
+		return Math.clamp(
+			(overpressureKpa - MILD_ONSET_MIN_KPA) / (OVERPRESSURE_MIN_KPA - MILD_ONSET_MIN_KPA),
+			0.0f,
+			1.0f
+		);
 	}
 
 	/**
@@ -132,8 +156,19 @@ public final class ConcussionController {
 		float dirZ
 	) {
 		// Strict 100% enclosed armor immunity: zero visual or audio concussion inside armored hulls/cabs.
-		if (seatEnclosed) {
+		if (seatEnclosed || !Float.isFinite(overpressureKpa)) {
 			return;
+		}
+		boolean wasClean = this.intensity <= ACTIVE_EPS && this.mildOnsetIntensity <= ACTIVE_EPS;
+		if (overpressureKpa >= MILD_ONSET_MIN_KPA) {
+			float mild01 = mildOnsetFromOverpressure(overpressureKpa);
+			float nextMild = Math.max(mildOnsetIntensity, Math.max(0.25f, mild01));
+			mildOnsetIntensity = nextMild;
+			mildOnsetPeak = nextMild;
+			mildOnsetRemainingS = MILD_ONSET_DURATION_S;
+			if (wasClean) {
+				pendingOnsetTinnitusStrength = Math.max(pendingOnsetTinnitusStrength, 0.22f + 0.16f * mild01);
+			}
 		}
 		float c = computeIntensity(overpressureKpa);
 		if (c <= 0.0f) {
@@ -257,6 +292,20 @@ public final class ConcussionController {
 		if (seatEnclosed) {
 			return;
 		}
+		if (mildOnsetRemainingS > 0.0f) {
+			mildOnsetRemainingS = Math.max(0.0f, mildOnsetRemainingS - dt);
+			float frac = mildOnsetRemainingS / MILD_ONSET_DURATION_S;
+			mildOnsetIntensity = mildOnsetPeak * frac * (0.45f + 0.55f * frac);
+			if (mildOnsetRemainingS <= 0.0f || mildOnsetIntensity < ACTIVE_EPS) {
+				mildOnsetIntensity = 0.0f;
+				mildOnsetPeak = 0.0f;
+				mildOnsetRemainingS = 0.0f;
+				pendingOnsetTinnitusStrength = 0.0f;
+			}
+		} else {
+			mildOnsetIntensity = 0.0f;
+			mildOnsetPeak = 0.0f;
+		}
 		if (!isActive() && remainingDurationS <= 0.0f && flashRemainingS <= 0.0f) {
 			return;
 		}
@@ -298,6 +347,10 @@ public final class ConcussionController {
 	private void clearConcussionOnly() {
 		intensity = 0.0f;
 		peakIntensity = 0.0f;
+		mildOnsetIntensity = 0.0f;
+		mildOnsetPeak = 0.0f;
+		mildOnsetRemainingS = 0.0f;
+		pendingOnsetTinnitusStrength = 0.0f;
 		flashIntensity = 0.0f;
 		flashPeak = 0.0f;
 		flashRemainingS = 0.0f;
@@ -354,6 +407,20 @@ public final class ConcussionController {
 
 	public float intensity() {
 		return intensity;
+	}
+
+	public boolean isMildOnsetActive() {
+		return mildOnsetIntensity > ACTIVE_EPS;
+	}
+
+	public float mildOnsetIntensity() {
+		return mildOnsetIntensity;
+	}
+
+	public float consumeOnsetTinnitusStrength() {
+		float strength = pendingOnsetTinnitusStrength;
+		pendingOnsetTinnitusStrength = 0.0f;
+		return strength;
 	}
 
 	public float flash() {

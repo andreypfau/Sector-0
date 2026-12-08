@@ -231,7 +231,15 @@ public abstract class CameraMixin {
 				sector0$wasInBoresightOptic = false;
 				sector0$wasInFirstPersonCab = false;
 				Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
-				this.sector0$applyRotationWithRoll(uavPose.yawDeg(), uavPose.pitchDeg(), uavPose.rollDeg());
+				ShakeOffset blastOverlay = Sector0ClientMod.cameraShake().sampleOperatorBlastOverlay(dtS);
+				float uavPitch = blastOverlay.isZero()
+					? uavPose.pitchDeg()
+					: Math.clamp(uavPose.pitchDeg() + blastOverlay.pitchDeg(), -89.95f, 90.0f);
+				this.sector0$applyRotationWithRoll(
+					uavPose.yawDeg() + blastOverlay.yawDeg(),
+					uavPitch,
+					uavPose.rollDeg() + blastOverlay.rollDeg()
+				);
 				this.setPosition(uavPose.x(), uavPose.y(), uavPose.z());
 				this.detached = true;
 				return;
