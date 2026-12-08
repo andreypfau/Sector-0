@@ -609,6 +609,7 @@ public final class ClientWorldState {
 		private float propCurrRpm;
 		private int remainingDrops;
 		private String loadedPayloadId;
+		private boolean hasStateBatch;
 
 		UavClientEntity(UavSpawn spawn, long nowNs) {
 			this.uavId = spawn.uavId();
@@ -666,6 +667,7 @@ public final class ClientWorldState {
 
 		boolean applyState(UavStateEntry next, long nowNs) {
 			Objects.requireNonNull(next, "next");
+			this.hasStateBatch = true;
 			boolean ratoJettisoned = (prevFlags & Sector0Flags.UAV_FLAG_RATO_ATTACHED) != 0
 				&& (next.flags() & Sector0Flags.UAV_FLAG_RATO_ATTACHED) == 0;
 			this.prevFlags = next.flags();
@@ -750,6 +752,7 @@ public final class ClientWorldState {
 		public long spawnTimeNs() { return spawnTimeNs; }
 		public UavStateEntry prevEntry() { return prevEntry; }
 		public UavStateEntry currEntry() { return currEntry; }
+		public boolean hasStateBatch() { return hasStateBatch; }
 
 		private TimedUavSnapshot getRing(int index) {
 			return ring[(ringHead + index) % SNAPSHOT_CAPACITY];

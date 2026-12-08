@@ -302,27 +302,41 @@ public final class UavCameraState {
 		this.pendingRollRateAxis = 0.0f;
 		this.lancetManualEngaged = resolved == CameraFeedMode.LANCET_NOSE
 			&& curr.flightPhase() == UavFlightPhase.MANUAL_FPV_FLIGHT;
+		boolean hasBatch = uav.hasStateBatch();
 		switch (resolved) {
 			case FPV_CAM -> {
-				float gPitchDeg = (float) Math.toDegrees(curr.gimbalPitchRad());
-				this.camTiltDeg = (gPitchDeg >= FPV_MIN_CAM_TILT_DEG && gPitchDeg <= FPV_MAX_CAM_TILT_DEG)
-					? gPitchDeg
-					: FPV_DEFAULT_CAM_TILT_DEG;
+				if (hasBatch) {
+					float gPitchDeg = (float) Math.toDegrees(curr.gimbalPitchRad());
+					this.camTiltDeg = (gPitchDeg >= FPV_MIN_CAM_TILT_DEG && gPitchDeg <= FPV_MAX_CAM_TILT_DEG)
+						? gPitchDeg
+						: FPV_DEFAULT_CAM_TILT_DEG;
+				} else {
+					this.camTiltDeg = FPV_DEFAULT_CAM_TILT_DEG;
+				}
 				this.gimbalYawRad = curr.yawRad();
 				this.gimbalPitchRad = (float) Math.toRadians(this.camTiltDeg);
 			}
 			case MAVIC_GIMBAL -> {
-				float gPitchDeg = (float) Math.toDegrees(curr.gimbalPitchRad());
-				this.camTiltDeg = (gPitchDeg >= MAVIC_MIN_PITCH_DEG && gPitchDeg <= MAVIC_MAX_PITCH_DEG)
-					? gPitchDeg
-					: MAVIC_DEFAULT_PITCH_DEG;
+				if (hasBatch) {
+					float gPitchDeg = (float) Math.toDegrees(curr.gimbalPitchRad());
+					this.camTiltDeg = (gPitchDeg >= MAVIC_MIN_PITCH_DEG && gPitchDeg <= MAVIC_MAX_PITCH_DEG)
+						? gPitchDeg
+						: MAVIC_DEFAULT_PITCH_DEG;
+				} else {
+					this.camTiltDeg = MAVIC_DEFAULT_PITCH_DEG;
+				}
 				this.nadirMode = this.camTiltDeg <= -88.0f;
 				this.gimbalYawRad = curr.yawRad();
 				this.gimbalPitchRad = (float) Math.toRadians(this.camTiltDeg);
 			}
 			case PUMA_GIMBAL -> {
-				this.gimbalYawRad = wrapAngleRad(curr.gimbalYawRad());
-				this.gimbalPitchRad = clampPumaPitchRad(curr.gimbalPitchRad());
+				if (hasBatch) {
+					this.gimbalYawRad = wrapAngleRad(curr.gimbalYawRad());
+					this.gimbalPitchRad = clampPumaPitchRad(curr.gimbalPitchRad());
+				} else {
+					this.gimbalYawRad = wrapAngleRad(curr.yawRad());
+					this.gimbalPitchRad = (float) Math.toRadians(PUMA_DEFAULT_PITCH_DEG);
+				}
 				this.camTiltDeg = (float) Math.toDegrees(this.gimbalPitchRad);
 			}
 			case LANCET_NOSE -> {

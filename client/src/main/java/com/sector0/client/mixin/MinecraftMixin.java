@@ -1,5 +1,6 @@
 package com.sector0.client.mixin;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.net.Sector0Network;
@@ -32,6 +33,9 @@ public abstract class MinecraftMixin {
 	@Shadow
 	@Final
 	public Gui gui;
+
+	@Shadow
+	public abstract boolean isWindowActive();
 
 	@Inject(method = "startAttack()Z", at = @At("HEAD"), cancellable = true)
 	private void sector0$blockStartAttackWhileSeated(CallbackInfoReturnable<Boolean> cir) {
@@ -95,13 +99,19 @@ public abstract class MinecraftMixin {
 
 	@Inject(method = "pauseGame(Z)V", at = @At("HEAD"), cancellable = true)
 	private void sector0$exitUavCameraOnEscape(boolean pauseOnly, CallbackInfo ci) {
-		if (!pauseOnly && this.gui != null && this.gui.screen() == null && UavCameraState.shared().isActive()) {
-			int activeId = UavCameraState.shared().activeUavId();
-			UavCameraState.shared().detach();
+		UavCameraState uavCam = UavCameraState.shared();
+		boolean screenOpen = this.gui != null && this.gui.screen() != null;
+		boolean escapeDown = InputConstants.isKeyDown(InputConstants.KEY_ESCAPE);
+		if (Sector0Keybinds.shouldExitUavCameraOnPauseGame(
+			pauseOnly, screenOpen, this.isWindowActive(), escapeDown, uavCam
+		)) {
+			int activeId = uavCam.activeUavId();
+			uavCam.detach();
 			if (activeId > 0) {
 				Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_EXIT_FEED, activeId));
 			}
 			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
+			Sector0Keybinds.onExternalUavCameraExit((Minecraft) (Object) this);
 			ci.cancel();
 		}
 	}

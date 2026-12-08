@@ -15,6 +15,7 @@ import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.ThrowGrenade;
 import com.sector0.client.protocol.Sector0Messages.UavDespawn;
 import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
 import com.sector0.client.protocol.Sector0Messages.UavSpawn;
@@ -22,12 +23,15 @@ import com.sector0.client.protocol.Sector0Messages.UavStateBatch;
 import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
 import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.radio.EquipmentWorldRenderer.GrenadeHandPose;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.UavCameraState.CameraFeedMode;
 import com.sector0.client.uav.UavCameraState.CameraPose;
 import com.sector0.client.uav.UavCameraState.PilotControlAxes;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -391,5 +395,135 @@ class UavCameraAndInputTest {
 		))), 40L);
 		PilotControlAxes lockedLancet = cam.sampleAndConsumePilotAxes(world.activeUav(51).orElseThrow(), true, false, false, false, false, false, 0.05f);
 		assertFalse(lockedLancet.hasActiveInput(), "OpticalTerminalLock must block manual override packets");
+	}
+
+	@Test
+	void usesDefaultGimbalPitchOnSpawnOnlyAndAdoptsStateBatchAfterArrival() {
+		ClientWorldState world = new ClientWorldState();
+		UavAssetRegistry assets = UavAssetRegistry.shared();
+		UavCameraState cam = new UavCameraState();
+
+		// 1. Spawn-only Mavic 3T has chassis pitchRad = 0 (seeded into placeholder currEntry.gimbalPitchRad).
+		// Must attach at MAVIC_DEFAULT_PITCH_DEG (-25 deg) instead of 0 deg while hasStateBatch() is false.
+		world.apply(spawnUav(60, UavAssetRegistry.ID_MAVIC_3T, 0, 120, 0, 0.5f, 0.0f, 0.0f, Sector0Flags.UAV_FLAG_OPERATOR_LIVE), 100L, 100_000_000L);
+		var mavicEntity = world.activeUav(60).orElseThrow();
+		assertFalse(mavicEntity.hasStateBatch());
+		cam.onServerMessage(telemetryFor(60, 2), world);
+		assertEquals(-25.0f, cam.camTiltDeg(), 1e-4f);
+		assertEquals((float) Math.toRadians(-25.0), cam.gimbalPitchRad(), 1e-4f);
+		CameraPose mavicSpawnPose = cam.computeCameraPose(world, assets, 100_000_000L, 0.0f, null).orElseThrow();
+		assertEquals(25.0f, mavicSpawnPose.pitchDeg(), 1e-3f);
+
+		// 2. Spawn-only RQ-20 Puma launches at +22 deg climb pitch. Must attach at PUMA_DEFAULT_PITCH_DEG (-20 deg),
+		// not clamped +22 -> +10 deg.
+		world.apply(spawnUav(61, UavAssetRegistry.ID_RQ20_PUMA, 20, 180, -30, 1.0f, (float) Math.toRadians(22.0), 0.0f, Sector0Flags.UAV_FLAG_OPERATOR_LIVE), 110L, 110_000_000L);
+		var pumaEntity = world.activeUav(61).orElseThrow();
+		assertFalse(pumaEntity.hasStateBatch());
+		cam.onServerMessage(telemetryFor(61, 2), world);
+		assertEquals(-20.0f, cam.camTiltDeg(), 1e-4f);
+		assertEquals((float) Math.toRadians(-20.0), cam.gimbalPitchRad(), 1e-4f);
+		CameraPose pumaSpawnPose = cam.computeCameraPose(world, assets, 110_000_000L, 0.0f, null).orElseThrow();
+		assertEquals(20.0f, pumaSpawnPose.pitchDeg(), 1e-3f);
+
+		// 3. Once UavStateBatch arrives, hasStateBatch() flips true and subsequent attach adopts live server gimbal angles.
+		float mavicBatchPitch = (float) Math.toRadians(-48.0);
+		float pumaBatchYaw = 0.75f;
+		float pumaBatchPitch = (float) Math.toRadians(-35.0);
+		world.apply(new UavStateBatch(List.of(
+			new UavStateEntry(60, new double[] {0, 120, 0}, new float[] {0, 0, 0}, 0.5f, 0.0f, 0.0f, 0f, 0f, 0.5f, mavicBatchPitch, 3200f, UavFlightPhase.CRUISE, Sector0Flags.UAV_FLAG_OPERATOR_LIVE, 150f, 0),
+			new UavStateEntry(61, new double[] {20, 180, -30}, new float[] {0, 0, -18}, 1.0f, 0.1f, 0.0f, 0f, 0f, pumaBatchYaw, pumaBatchPitch, 2800f, UavFlightPhase.CRUISE, Sector0Flags.UAV_FLAG_OPERATOR_LIVE, 1400f, 0)
+		)), 150L, 150_000_000L);
+		assertTrue(mavicEntity.hasStateBatch());
+		assertTrue(pumaEntity.hasStateBatch());
+
+		cam.detach();
+		cam.attach(mavicEntity);
+		assertEquals(-48.0f, cam.camTiltDeg(), 1e-3f);
+		assertEquals(mavicBatchPitch, cam.gimbalPitchRad(), 1e-4f);
+
+		cam.detach();
+		cam.attach(pumaEntity);
+		assertEquals(pumaBatchYaw, cam.gimbalYawRad(), 1e-4f);
+		assertEquals(-35.0f, cam.camTiltDeg(), 1e-3f);
+		assertEquals(pumaBatchPitch, cam.gimbalPitchRad(), 1e-4f);
+	}
+
+	@Test
+	void ignoresPauseGameOnWindowFocusLossButExitsOnEscAndCancelsUncookedPinOnUavEntry() {
+		ClientWorldState world = new ClientWorldState();
+		UavCameraState cam = new UavCameraState();
+		world.apply(spawnUav(70, UavAssetRegistry.ID_FPV_QUAD_10, 0, 85, 0, 0, 0, 0, Sector0Flags.UAV_FLAG_OPERATOR_LIVE), 100L);
+		cam.onServerMessage(telemetryFor(70, 1), world);
+		assertTrue(cam.isActive());
+
+		// PauseGame focus-loss guard: Alt-Tab focus loss (windowActive == false) must NEVER detach UAV camera.
+		assertFalse(Sector0Keybinds.shouldExitUavCameraOnPauseGame(false, false, false, false, cam));
+		assertFalse(Sector0Keybinds.shouldExitUavCameraOnPauseGame(false, false, false, true, cam));
+		assertFalse(Sector0Keybinds.shouldExitUavCameraOnPauseGame(true, false, true, true, cam));
+		assertFalse(Sector0Keybinds.shouldExitUavCameraOnPauseGame(false, true, true, true, cam));
+		// Active window + Esc pressed cleanly exits UAV camera.
+		assertTrue(Sector0Keybinds.shouldExitUavCameraOnPauseGame(false, false, true, true, cam));
+		cam.detach();
+		assertFalse(Sector0Keybinds.shouldExitUavCameraOnPauseGame(false, false, true, true, cam));
+
+		// Uncooked grenade pin must send CancelPin (4) on UAV entry transition, and cooked throw clears hand state with zero ghost tick.
+		List<ThrowGrenade> sent = new ArrayList<>();
+		try {
+			Sector0Keybinds.clearGrenadeLocalState();
+			EquipmentWorldRenderer.clearEphemeralState();
+
+			// (a) Pull pin (uncooked), then transition into UAV feed -> emits CancelPin (4) and clears local state.
+			Sector0Keybinds.stepOnFootGrenade(
+				EquipmentAssetRegistry.ID_M67_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, sent::add
+			);
+			assertTrue(Sector0Keybinds.isGrenadePinActive());
+			assertFalse(Sector0Keybinds.isGrenadeCooked());
+			assertEquals(1, sent.size());
+			assertEquals(0, sent.get(0).action());
+
+			Sector0Keybinds.cancelUncookedGrenadeOnTransition(1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f, sent::add);
+			assertEquals(2, sent.size());
+			assertEquals(4, sent.get(1).action());
+			assertFalse(Sector0Keybinds.isGrenadePinActive());
+			assertEquals(GrenadeHandPose.IDLE, EquipmentWorldRenderer.resolveEntityGrenadeHandPose(LOCAL_PLAYER_ID, true, null, 0L));
+
+			// (b) Pull pin and throw immediately without cooking -> spawns spoon debris and clears hand pose cleanly (no 1-tick ghost).
+			sent.clear();
+			Sector0Keybinds.stepOnFootGrenade(
+				EquipmentAssetRegistry.ID_F1_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, sent::add
+			);
+			Sector0Keybinds.stepOnFootGrenade(
+				EquipmentAssetRegistry.ID_F1_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				false, false, false, false, false, sent::add
+			);
+			assertEquals(2, sent.size());
+			assertEquals(2, sent.get(1).action());
+			assertFalse(Sector0Keybinds.isGrenadePinActive());
+			assertEquals(1, EquipmentWorldRenderer.activeGrenadeSpoonDebris().size());
+			assertEquals(GrenadeHandPose.IDLE, EquipmentWorldRenderer.resolveEntityGrenadeHandPose(LOCAL_PLAYER_ID, true, null, 0L));
+
+			// (c) Cooked grenade transition never sends CancelPin (action 4) while clearing local viewmodel pose.
+			sent.clear();
+			Sector0Keybinds.stepOnFootGrenade(
+				EquipmentAssetRegistry.ID_M67_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, sent::add
+			);
+			for (int tick = 0; tick < 8; tick++) {
+				Sector0Keybinds.stepOnFootGrenade(
+					EquipmentAssetRegistry.ID_M67_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+					true, false, tick == 2, false, false, sent::add
+				);
+			}
+			assertTrue(Sector0Keybinds.isGrenadeCooked());
+			Sector0Keybinds.cancelUncookedGrenadeOnTransition(1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f, sent::add);
+			assertFalse(Sector0Keybinds.isGrenadePinActive());
+			assertTrue(sent.stream().noneMatch(msg -> msg.action() == 4), "cooked grenade must never emit CancelPin");
+			assertEquals(GrenadeHandPose.IDLE, EquipmentWorldRenderer.resolveEntityGrenadeHandPose(LOCAL_PLAYER_ID, true, null, 0L));
+		} finally {
+			Sector0Keybinds.clearGrenadeLocalState();
+			EquipmentWorldRenderer.clearEphemeralState();
+		}
 	}
 }

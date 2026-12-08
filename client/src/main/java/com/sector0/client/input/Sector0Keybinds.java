@@ -57,6 +57,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.function.Consumer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.Camera;
@@ -167,8 +168,6 @@ public final class Sector0Keybinds {
 	private static boolean cachedHoldingTacticalRadio;
 	private static boolean cachedAimingVehicleForEwMount;
 	private static int cachedTargetWorldJammerId = -1;
-	private static int cachedNearWorldLauncherId = -1;
-	private static int cachedNearRecoverableUavId = -1;
 	private static boolean grenadePinActive;
 	private static String activeGrenadeId;
 	private static float grenadePinElapsedS;
@@ -188,6 +187,58 @@ public final class Sector0Keybinds {
 
 	public static boolean shouldPreserveStrategicCamera(boolean seated, boolean uavMissionScreenOpen) {
 		return seated || uavMissionScreenOpen;
+	}
+
+	public static boolean shouldExitUavCameraOnPauseGame(
+		boolean pauseOnly,
+		boolean screenOpen,
+		boolean windowActive,
+		boolean escapeKeyDown,
+		UavCameraState uavCam
+	) {
+		return !pauseOnly
+			&& !screenOpen
+			&& windowActive
+			&& escapeKeyDown
+			&& uavCam != null
+			&& uavCam.isActive();
+	}
+
+	public static void onExternalUavCameraExit(Minecraft client) {
+		drainActiveUavControlClicks(client);
+		resetEdges(false);
+	}
+
+	public static void cancelUncookedGrenadeOnTransition(
+		double eyeX,
+		double eyeY,
+		double eyeZ,
+		float lookX,
+		float lookY,
+		float lookZ,
+		Consumer<ThrowGrenade> sender
+	) {
+		if (!grenadePinActive) {
+			return;
+		}
+		if (!grenadeCooked && activeGrenadeId != null && sender != null) {
+			sender.accept(new ThrowGrenade(
+				activeGrenadeId,
+				4,
+				new double[] {eyeX, eyeY, eyeZ},
+				new float[] {lookX, lookY, lookZ}
+			));
+		}
+		clearGrenadeLocalState();
+	}
+
+	public static void clearGrenadeLocalState() {
+		grenadePinActive = false;
+		activeGrenadeId = null;
+		grenadePinElapsedS = 0.0f;
+		grenadeCooked = false;
+		grenadePendingCook = false;
+		EquipmentWorldRenderer.setLocalGrenadeHandState(null, 0.0f, false);
 	}
 
 	public static boolean shouldBlockVanillaAttack() {
@@ -249,7 +300,7 @@ public final class Sector0Keybinds {
 		if (seated || uavCam.shouldSuppressVanillaControls()) {
 			return true;
 		}
-		if (cachedTargetWorldJammerId > 0 || cachedNearWorldLauncherId > 0 || cachedNearRecoverableUavId > 0) {
+		if (cachedTargetWorldJammerId > 0) {
 			return true;
 		}
 		Minecraft mc = Minecraft.getInstance();
@@ -354,7 +405,7 @@ public final class Sector0Keybinds {
 		if (player == null || client.level == null) {
 			drainAllClicks();
 			resetEdges(true);
-			clearGrenadeLocalState(null, false);
+			clearGrenadeLocalState();
 			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
 			clearCachedTargets();
 			return;
@@ -365,6 +416,7 @@ public final class Sector0Keybinds {
 		if (forcedExitUavId > 0) {
 			Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_EXIT_FEED, forcedExitUavId));
 			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
+			onExternalUavCameraExit(client);
 		}
 		if (!uavCam.isActive()) {
 			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
@@ -402,14 +454,13 @@ public final class Sector0Keybinds {
 			if (grenadePinActive && !grenadeCooked) {
 				Vec3 eye = player.getEyePosition(1.0f);
 				Vec3 look = player.getViewVector(1.0f);
-				Sector0Network.send(new ThrowGrenade(
-					activeGrenadeId, 4,
-					new double[] {eye.x, eye.y, eye.z},
-					new float[] {(float) look.x, (float) look.y, (float) look.z}
-				));
-				clearGrenadeLocalState(null, false);
+				cancelUncookedGrenadeOnTransition(
+					eye.x, eye.y, eye.z,
+					(float) look.x, (float) look.y, (float) look.z,
+					Sector0Network::send
+				);
 			} else if (grenadePinActive && RadioInteractionResolver.isIncapacitated(worldState, player.getId())) {
-				clearGrenadeLocalState(null, false);
+				clearGrenadeLocalState();
 			}
 			drainAllClicks();
 			boolean forceClearPtt = client.isPaused() || !Sector0ClientMod.isTacticalRadioScreenOpen();
@@ -437,21 +488,41 @@ public final class Sector0Keybinds {
 			}
 		}
 
+		boolean seatedEarly = worldState.localSeat().isPresent();
 		boolean incapacitatedEarly = RadioInteractionResolver.isIncapacitated(worldState, player.getId());
-		if (uavTablet != null && uavTablet.consumeClick()) {
-			if (!incapacitatedEarly && canOpenUavMissionScreen(player, worldState)) {
-				if (uavCam.isActive()) {
-					int activeId = uavCam.activeUavId();
-					uavCam.detach();
-					Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_EXIT_FEED, activeId));
-					EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
-				}
-				openUavMissionScreenForContext(player, worldState);
-				return;
+		if (seatedEarly || incapacitatedEarly || !canOpenUavMissionScreen(player, worldState)) {
+			drainKeyClicks(uavTablet);
+		} else if (consumeAllClicks(uavTablet)) {
+			if (uavCam.isActive()) {
+				int activeId = uavCam.activeUavId();
+				uavCam.detach();
+				Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_EXIT_FEED, activeId));
+				EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
+				onExternalUavCameraExit(client);
 			}
+			if (grenadePinActive) {
+				Vec3 gEye = player.getEyePosition(1.0f);
+				Vec3 gLook = player.getViewVector(1.0f);
+				cancelUncookedGrenadeOnTransition(
+					gEye.x, gEye.y, gEye.z,
+					(float) gLook.x, (float) gLook.y, (float) gLook.z,
+					Sector0Network::send
+				);
+			}
+			openUavMissionScreenForContext(player, worldState);
+			return;
 		}
 
 		if (uavCam.isActive()) {
+			if (grenadePinActive) {
+				Vec3 gEye = player.getEyePosition(1.0f);
+				Vec3 gLook = player.getViewVector(1.0f);
+				cancelUncookedGrenadeOnTransition(
+					gEye.x, gEye.y, gEye.z,
+					(float) gLook.x, (float) gLook.y, (float) gLook.z,
+					Sector0Network::send
+				);
+			}
 			handleActiveUavCameraTick(client, player, worldState, controller, uavCam, nowMs);
 			return;
 		}
@@ -561,11 +632,9 @@ public final class Sector0Keybinds {
 		UavLauncherClientState nearLauncher = (!seatedBefore && !incapacitated)
 			? findNearestFriendlyLauncher(worldState, player, 3.5)
 			: null;
-		cachedNearWorldLauncherId = nearLauncher != null ? nearLauncher.launcherId() : -1;
 		UavClientEntity nearRecoverableUav = (!seatedBefore && !incapacitated)
 			? findNearestRecoverableFriendlyUav(worldState, player, 5.0)
 			: null;
-		cachedNearRecoverableUavId = nearRecoverableUav != null ? nearRecoverableUav.uavId() : -1;
 
 		boolean aimingCabRadio = false;
 		ScreenAnchor cabAnchor = null;
@@ -678,21 +747,25 @@ public final class Sector0Keybinds {
 		boolean shiftDown = client.hasShiftDown() || client.options.keyShift.isDown() || qa.shiftHeld();
 
 		if (!seatedBefore && !incapacitated) {
-			if (uavCameraFeed != null && uavCameraFeed.consumeClick()) {
+			if (consumeAllClicks(uavCameraFeed)) {
 				int targetId = selectPreferredCameraUavId(worldState, uavCam.lastAttachedUavId());
 				if (targetId > 0) {
 					Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_ENTER_FEED, targetId));
 				}
 			}
-			if (uavNext != null && uavNext.consumeClick()) {
+			if (consumeAllClicks(uavNext)) {
 				Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_CYCLE_NEXT, 0));
 			}
-			if (uavPrev != null && uavPrev.consumeClick()) {
+			if (consumeAllClicks(uavPrev)) {
 				Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_CYCLE_PREV, 0));
 			}
-			if (uavPayloadDrop != null) {
-				while (uavPayloadDrop.consumeClick()) {}
-			}
+			drainKeyClicks(uavPayloadDrop);
+		} else {
+			drainKeyClicks(uavTablet);
+			drainKeyClicks(uavCameraFeed);
+			drainKeyClicks(uavNext);
+			drainKeyClicks(uavPrev);
+			drainKeyClicks(uavPayloadDrop);
 		}
 
 		boolean suppressRepairKey = false;
@@ -700,8 +773,11 @@ public final class Sector0Keybinds {
 			boolean cancelRepairClicked = grenadePinActive && !grenadeCooked && fieldRepair != null && fieldRepair.consumeClick();
 			suppressRepairKey = cancelRepairClicked;
 			stepOnFootGrenade(
-				player, heldItemId, eyePos, lookVec,
-				attackDown, attackRising, useRising, shiftDown, cancelRepairClicked
+				heldItemId,
+				eyePos.x, eyePos.y, eyePos.z,
+				(float) lookVec.x, (float) lookVec.y, (float) lookVec.z,
+				attackDown, attackRising, useRising, shiftDown, cancelRepairClicked,
+				Sector0Network::send
 			);
 			if (grenadePinActive) {
 				while (client.options.keyAttack.consumeClick()) {}
@@ -709,13 +785,14 @@ public final class Sector0Keybinds {
 			}
 		} else {
 			if (grenadePinActive && !grenadeCooked && seatedBefore) {
-				Sector0Network.send(new ThrowGrenade(
-					activeGrenadeId, 4,
-					new double[] {eyePos.x, eyePos.y, eyePos.z},
-					new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
-				));
+				cancelUncookedGrenadeOnTransition(
+					eyePos.x, eyePos.y, eyePos.z,
+					(float) lookVec.x, (float) lookVec.y, (float) lookVec.z,
+					Sector0Network::send
+				);
+			} else {
+				clearGrenadeLocalState();
 			}
-			clearGrenadeLocalState(null, false);
 		}
 		prevAttackDown = attackDown;
 
@@ -1315,77 +1392,66 @@ public final class Sector0Keybinds {
 		return blockDist < vehicleHitDistM - 0.1;
 	}
 
-	private static void drainVanillaMapping(KeyMapping key) {
-		while (key.consumeClick()) {
+	private static boolean consumeAllClicks(KeyMapping key) {
+		if (key == null) {
+			return false;
 		}
-		key.setDown(false);
+		boolean clicked = false;
+		while (key.consumeClick()) {
+			clicked = true;
+		}
+		return clicked;
+	}
+
+	private static void drainKeyClicks(KeyMapping key) {
+		if (key != null) {
+			while (key.consumeClick()) {}
+		}
+	}
+
+	private static void drainVanillaMapping(KeyMapping key) {
+		drainKeyClicks(key);
+		if (key != null) {
+			key.setDown(false);
+		}
 	}
 
 	private static void drainAllClicks() {
 		if (!registered) {
+			pendingScrollDelta = 0;
 			return;
 		}
-		while (enterExit.consumeClick()) {}
-		while (seatPrev.consumeClick()) {}
-		while (seatNext.consumeClick()) {}
-		while (lrfPing.consumeClick()) {}
-		while (smokeDeploy.consumeClick()) {}
-		while (fireExtinguisher.consumeClick()) {}
-		while (headlights.consumeClick()) {}
-		while (stabilizer.consumeClick()) {}
-		while (zoomCycle.consumeClick()) {}
-		while (sensorMode.consumeClick()) {}
-		while (brake.consumeClick()) {}
-		while (freeLook.consumeClick()) {}
-		while (fieldRepair.consumeClick()) {}
-		while (essSmoke.consumeClick()) {}
-		while (hunterKiller.consumeClick()) {}
-		while (irSpotlight.consumeClick()) {}
-		if (shadersMenu != null) {
-			while (shadersMenu.consumeClick()) {}
-		}
-		if (artilleryMap != null) {
-			while (artilleryMap.consumeClick()) {}
-		}
-		if (deployToggle != null) {
-			while (deployToggle.consumeClick()) {}
-		}
-		if (podReload != null) {
-			while (podReload.consumeClick()) {}
-		}
-		if (spotTarget != null) {
-			while (spotTarget.consumeClick()) {}
-		}
-		if (indirectCharge != null) {
-			while (indirectCharge.consumeClick()) {}
-		}
-		if (indirectArc != null) {
-			while (indirectArc.consumeClick()) {}
-		}
-		if (cabDoors != null) {
-			while (cabDoors.consumeClick()) {}
-		}
-		if (radioPtt != null) {
-			while (radioPtt.consumeClick()) {}
-		}
-		if (ewToggle != null) {
-			while (ewToggle.consumeClick()) {}
-		}
-		if (uavTablet != null) {
-			while (uavTablet.consumeClick()) {}
-		}
-		if (uavCameraFeed != null) {
-			while (uavCameraFeed.consumeClick()) {}
-		}
-		if (uavPrev != null) {
-			while (uavPrev.consumeClick()) {}
-		}
-		if (uavNext != null) {
-			while (uavNext.consumeClick()) {}
-		}
-		if (uavPayloadDrop != null) {
-			while (uavPayloadDrop.consumeClick()) {}
-		}
+		drainKeyClicks(enterExit);
+		drainKeyClicks(seatPrev);
+		drainKeyClicks(seatNext);
+		drainKeyClicks(lrfPing);
+		drainKeyClicks(smokeDeploy);
+		drainKeyClicks(fireExtinguisher);
+		drainKeyClicks(headlights);
+		drainKeyClicks(stabilizer);
+		drainKeyClicks(zoomCycle);
+		drainKeyClicks(sensorMode);
+		drainKeyClicks(brake);
+		drainKeyClicks(freeLook);
+		drainKeyClicks(fieldRepair);
+		drainKeyClicks(essSmoke);
+		drainKeyClicks(hunterKiller);
+		drainKeyClicks(irSpotlight);
+		drainKeyClicks(shadersMenu);
+		drainKeyClicks(artilleryMap);
+		drainKeyClicks(deployToggle);
+		drainKeyClicks(podReload);
+		drainKeyClicks(spotTarget);
+		drainKeyClicks(indirectCharge);
+		drainKeyClicks(indirectArc);
+		drainKeyClicks(cabDoors);
+		drainKeyClicks(radioPtt);
+		drainKeyClicks(ewToggle);
+		drainKeyClicks(uavTablet);
+		drainKeyClicks(uavCameraFeed);
+		drainKeyClicks(uavPrev);
+		drainKeyClicks(uavNext);
+		drainKeyClicks(uavPayloadDrop);
 		pendingScrollDelta = 0;
 	}
 
@@ -1411,25 +1477,24 @@ public final class Sector0Keybinds {
 		controller.reconcileState(player.getId());
 
 		int activeUavId = uavCam.activeUavId();
-		if (uavCameraFeed != null && uavCameraFeed.consumeClick()) {
+		if (consumeAllClicks(uavCameraFeed)) {
 			uavCam.detach();
 			Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_EXIT_FEED, activeUavId));
 			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
-			drainActiveUavControlClicks(client);
-			resetEdges(false);
+			onExternalUavCameraExit(client);
 			return;
 		}
-		if (uavNext != null && uavNext.consumeClick()) {
+		if (consumeAllClicks(uavNext)) {
 			Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_CYCLE_NEXT, activeUavId));
 		}
-		if (uavPrev != null && uavPrev.consumeClick()) {
+		if (consumeAllClicks(uavPrev)) {
 			Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_CYCLE_PREV, activeUavId));
 		}
 
-		if (sensorMode != null && sensorMode.consumeClick()) {
+		if (consumeAllClicks(sensorMode)) {
 			uavCam.toggleFlir();
 		}
-		if (zoomCycle != null && zoomCycle.consumeClick()) {
+		if (consumeAllClicks(zoomCycle)) {
 			uavCam.cycleZoom();
 		}
 		if (pendingScrollDelta != 0) {
@@ -1453,11 +1518,11 @@ public final class Sector0Keybinds {
 		boolean mmbRising = mmbDown && !prevMmbDown;
 		prevMmbDown = mmbDown;
 
-		boolean dropKeyClicked = uavPayloadDrop != null && uavPayloadDrop.consumeClick();
-		boolean repairClicked = fieldRepair != null && fieldRepair.consumeClick();
-		boolean lrfClicked = lrfPing != null && lrfPing.consumeClick();
-		boolean clearLockClicked = hunterKiller != null && hunterKiller.consumeClick();
-		boolean spotClicked = (spotTarget != null && spotTarget.consumeClick()) || mmbRising;
+		boolean dropKeyClicked = consumeAllClicks(uavPayloadDrop);
+		boolean repairClicked = consumeAllClicks(fieldRepair);
+		boolean lrfClicked = consumeAllClicks(lrfPing);
+		boolean clearLockClicked = consumeAllClicks(hunterKiller);
+		boolean spotClicked = consumeAllClicks(spotTarget) || mmbRising;
 
 		CameraFeedMode mode = uavCam.feedMode();
 		int gimbalAction = 0;
@@ -1564,50 +1629,42 @@ public final class Sector0Keybinds {
 	}
 
 	private static void drainActiveUavControlClicks(Minecraft client) {
-		while (client.options.keyAttack.consumeClick()) {}
-		while (client.options.keyUse.consumeClick()) {}
-		while (client.options.keyJump.consumeClick()) {}
-		while (client.options.keyTogglePerspective.consumeClick()) {}
-		while (client.options.keyPickItem.consumeClick()) {}
-		while (client.options.keySwapOffhand.consumeClick()) {}
-		while (client.options.keyDrop.consumeClick()) {}
-		while (client.options.keyInventory.consumeClick()) {}
-		drainVanillaMapping(client.options.keyPlayerList);
-		for (int i = 0; i < client.options.keyHotbarSlots.length; i++) {
-			while (client.options.keyHotbarSlots[i].consumeClick()) {}
+		if (client != null && client.options != null) {
+			while (client.options.keyAttack.consumeClick()) {}
+			while (client.options.keyUse.consumeClick()) {}
+			while (client.options.keyJump.consumeClick()) {}
+			while (client.options.keyTogglePerspective.consumeClick()) {}
+			while (client.options.keyPickItem.consumeClick()) {}
+			while (client.options.keySwapOffhand.consumeClick()) {}
+			while (client.options.keyDrop.consumeClick()) {}
+			while (client.options.keyInventory.consumeClick()) {}
+			drainVanillaMapping(client.options.keyPlayerList);
+			for (int i = 0; i < client.options.keyHotbarSlots.length; i++) {
+				while (client.options.keyHotbarSlots[i].consumeClick()) {}
+			}
 		}
-		if (enterExit != null) { while (enterExit.consumeClick()) {} }
-		if (cabDoors != null) { while (cabDoors.consumeClick()) {} }
-		if (seatPrev != null) { while (seatPrev.consumeClick()) {} }
-		if (seatNext != null) { while (seatNext.consumeClick()) {} }
-		if (smokeDeploy != null) { while (smokeDeploy.consumeClick()) {} }
-		if (fireExtinguisher != null) { while (fireExtinguisher.consumeClick()) {} }
-		if (headlights != null) { while (headlights.consumeClick()) {} }
-		if (stabilizer != null) { while (stabilizer.consumeClick()) {} }
-		if (brake != null) { while (brake.consumeClick()) {} }
-		if (essSmoke != null) { while (essSmoke.consumeClick()) {} }
-		if (irSpotlight != null) { while (irSpotlight.consumeClick()) {} }
-		if (deployToggle != null) { while (deployToggle.consumeClick()) {} }
-		if (podReload != null) { while (podReload.consumeClick()) {} }
-		if (indirectCharge != null) { while (indirectCharge.consumeClick()) {} }
-		if (indirectArc != null) { while (indirectArc.consumeClick()) {} }
-		if (ewToggle != null) { while (ewToggle.consumeClick()) {} }
+		drainAllClicks();
 	}
 
-	private static void stepOnFootGrenade(
-		LocalPlayer player,
+	public static void stepOnFootGrenade(
 		String heldItemId,
-		Vec3 eyePos,
-		Vec3 lookVec,
+		double eyeX,
+		double eyeY,
+		double eyeZ,
+		float lookX,
+		float lookY,
+		float lookZ,
 		boolean attackDown,
 		boolean attackRising,
 		boolean useRising,
 		boolean shiftDown,
-		boolean cancelRepairClicked
+		boolean cancelRepairClicked,
+		Consumer<ThrowGrenade> sender
 	) {
 		String heldGrenade = EquipmentAssetRegistry.isGrenadeItemId(heldItemId) ? heldItemId : null;
-		double[] eyeArr = {eyePos.x, eyePos.y, eyePos.z};
-		float[] dirArr = {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z};
+		double[] eyeArr = {eyeX, eyeY, eyeZ};
+		float[] dirArr = {lookX, lookY, lookZ};
+		Consumer<ThrowGrenade> netSend = sender != null ? sender : Sector0Network::send;
 
 		if (!grenadePinActive) {
 			if (heldGrenade != null && attackDown && attackRising) {
@@ -1616,7 +1673,7 @@ public final class Sector0Keybinds {
 				grenadePinElapsedS = 0.0f;
 				grenadeCooked = false;
 				grenadePendingCook = false;
-				Sector0Network.send(new ThrowGrenade(heldGrenade, 0, eyeArr, dirArr));
+				netSend.accept(new ThrowGrenade(heldGrenade, 0, eyeArr, dirArr));
 				EquipmentWorldRenderer.setLocalGrenadeHandState(heldGrenade, 0.0f, false);
 			} else {
 				EquipmentWorldRenderer.setLocalGrenadeHandState(null, 0.0f, false);
@@ -1626,18 +1683,18 @@ public final class Sector0Keybinds {
 
 		if (!Objects.equals(activeGrenadeId, heldGrenade) || cancelRepairClicked) {
 			if (!grenadeCooked) {
-				Sector0Network.send(new ThrowGrenade(activeGrenadeId, 4, eyeArr, dirArr));
+				netSend.accept(new ThrowGrenade(activeGrenadeId, 4, eyeArr, dirArr));
 			}
-			clearGrenadeLocalState(null, false);
+			clearGrenadeLocalState();
 			return;
 		}
 
 		if (!attackDown) {
 			int throwAction = shiftDown ? 3 : 2;
-			Sector0Network.send(new ThrowGrenade(activeGrenadeId, throwAction, eyeArr, dirArr));
-			// Trigger local spoon debris if released directly from PinPulled, then clear cleanly on next tick.
+			netSend.accept(new ThrowGrenade(activeGrenadeId, throwAction, eyeArr, dirArr));
+			// Trigger local spoon debris if released directly from PinPulled, then clear immediately to avoid a 1-tick ghost grenade.
 			EquipmentWorldRenderer.setLocalGrenadeHandState(activeGrenadeId, 1.0f, true);
-			clearGrenadeLocalState(activeGrenadeId, true);
+			clearGrenadeLocalState();
 			return;
 		}
 
@@ -1649,20 +1706,9 @@ public final class Sector0Keybinds {
 		if (grenadePendingCook && !grenadeCooked && grenadePinElapsedS >= 0.35f) {
 			grenadeCooked = true;
 			grenadePendingCook = false;
-			Sector0Network.send(new ThrowGrenade(activeGrenadeId, 1, eyeArr, dirArr));
+			netSend.accept(new ThrowGrenade(activeGrenadeId, 1, eyeArr, dirArr));
 		}
 		EquipmentWorldRenderer.setLocalGrenadeHandState(activeGrenadeId, progress01, grenadeCooked);
-	}
-
-	private static void clearGrenadeLocalState(String preserveId, boolean preserveSpoon) {
-		grenadePinActive = false;
-		activeGrenadeId = null;
-		grenadePinElapsedS = 0.0f;
-		grenadeCooked = false;
-		grenadePendingCook = false;
-		if (!preserveSpoon) {
-			EquipmentWorldRenderer.setLocalGrenadeHandState(preserveId, 0.0f, false);
-		}
 	}
 
 	private static boolean canOpenUavMissionScreen(LocalPlayer player, ClientWorldState worldState) {
@@ -1921,8 +1967,6 @@ public final class Sector0Keybinds {
 		cachedHoldingTacticalRadio = false;
 		cachedAimingVehicleForEwMount = false;
 		cachedTargetWorldJammerId = -1;
-		cachedNearWorldLauncherId = -1;
-		cachedNearRecoverableUavId = -1;
 	}
 
 	private static void resetEdges(boolean forceReleasePtt) {
