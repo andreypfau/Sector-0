@@ -41,20 +41,26 @@ import org.junit.jupiter.api.Test;
 class TacticalRadioScreenTest {
 	@Test
 	void liftAnimationInterpolatesFromHandPoseToCenterAndBackSmoothly() {
+		float handX16x9 = TacticalRadioScreen.computeHandOffsetX(640, 360, false);
+		float handX21x9 = TacticalRadioScreen.computeHandOffsetX(3440, 1440, false);
+		assertEquals(0.1963f, handX16x9, 1e-3f);
+		assertEquals(0.1461f, handX21x9, 1e-3f);
+		assertEquals(-handX21x9, TacticalRadioScreen.computeHandOffsetX(3440, 1440, true), 1e-5f);
+
 		LiftPose start = TacticalRadioScreen.computeLiftPose(0.0f, false);
-		assertEquals(0.38f, start.offsetXNorm(), 1e-4f);
-		assertEquals(0.42f, start.offsetYNorm(), 1e-4f);
-		assertEquals(0.45f, start.modelScale(), 1e-4f);
-		assertEquals(-32.0f, start.yawDeg(), 1e-3f);
-		assertEquals(18.0f, start.pitchDeg(), 1e-3f);
+		assertEquals(handX16x9, start.offsetXNorm(), 1e-4f);
+		assertEquals(0.332f, start.offsetYNorm(), 1e-4f);
+		assertEquals(0.561f, start.modelScale(), 1e-4f);
+		assertEquals(-18.0f, start.yawDeg(), 1e-3f);
+		assertEquals(-10.0f, start.pitchDeg(), 1e-3f);
 		assertEquals(0.0f, start.bgDimAlpha(), 1e-4f);
 
 		LiftPose mid = TacticalRadioScreen.computeLiftPose(0.5f, false);
-		assertTrue(mid.offsetXNorm() > 0.0f && mid.offsetXNorm() < 0.38f);
-		assertTrue(mid.offsetYNorm() > TacticalRadioScreen.CENTER_OFFSET_Y && mid.offsetYNorm() < 0.42f);
-		assertTrue(mid.modelScale() > 0.45f && mid.modelScale() < 1.0f);
-		assertTrue(mid.yawDeg() > -32.0f && mid.yawDeg() < -6.0f);
-		assertTrue(mid.pitchDeg() > 3.0f && mid.pitchDeg() < 18.0f);
+		assertTrue(mid.offsetXNorm() > 0.0f && mid.offsetXNorm() < handX16x9);
+		assertTrue(mid.offsetYNorm() > TacticalRadioScreen.CENTER_OFFSET_Y && mid.offsetYNorm() < 0.332f);
+		assertTrue(mid.modelScale() > 0.561f && mid.modelScale() < 1.0f);
+		assertTrue(mid.yawDeg() > -18.0f && mid.yawDeg() < -6.0f);
+		assertTrue(mid.pitchDeg() > -10.0f && mid.pitchDeg() < 3.0f);
 		assertTrue(mid.bgDimAlpha() > 0.0f && mid.bgDimAlpha() < 0.56f);
 
 		LiftPose end = TacticalRadioScreen.computeLiftPose(1.0f, false);
@@ -67,12 +73,13 @@ class TacticalRadioScreenTest {
 
 		LiftPose closeMid = TacticalRadioScreen.computeLiftPose(0.5f, true);
 		assertEquals(0.25f * 0.56f, closeMid.bgDimAlpha(), 1e-4f);
-		assertTrue(closeMid.modelScale() > 0.45f && closeMid.modelScale() < 1.0f);
-		assertTrue(closeMid.offsetXNorm() > 0.0f && closeMid.offsetXNorm() < 0.38f);
+		assertTrue(closeMid.modelScale() > 0.561f && closeMid.modelScale() < 1.0f);
+		assertTrue(closeMid.offsetXNorm() > 0.0f && closeMid.offsetXNorm() < handX16x9);
 
 		LiftPose closeEnd = TacticalRadioScreen.computeLiftPose(0.0f, true);
-		assertEquals(0.38f, closeEnd.offsetXNorm(), 1e-4f);
-		assertEquals(0.45f, closeEnd.modelScale(), 1e-4f);
+		assertEquals(handX16x9, closeEnd.offsetXNorm(), 1e-4f);
+		assertEquals(0.332f, closeEnd.offsetYNorm(), 1e-4f);
+		assertEquals(0.561f, closeEnd.modelScale(), 1e-4f);
 		assertEquals(0.0f, closeEnd.bgDimAlpha(), 1e-4f);
 	}
 
