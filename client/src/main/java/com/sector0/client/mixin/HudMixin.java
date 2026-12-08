@@ -18,7 +18,8 @@ public abstract class HudMixin {
 	)
 	private void sector0$hideVanillaCrosshairWhileSeated(GuiGraphicsExtractor graphics, CallbackInfo ci) {
 		if (Sector0ClientMod.worldState().localSeat().isPresent()
-			|| UavCameraState.shared().shouldSuppressVanillaControls()) {
+			|| UavCameraState.shared().shouldSuppressVanillaControls()
+			|| Sector0ClientMod.isUavMissionScreenOpen()) {
 			ci.cancel();
 		}
 	}
@@ -30,7 +31,8 @@ public abstract class HudMixin {
 	)
 	private void sector0$hideVanillaHotbarAndBarsWhileSeated(GuiGraphicsExtractor graphics, CallbackInfo ci) {
 		if (Sector0ClientMod.worldState().localSeat().isPresent()
-			|| UavCameraState.shared().shouldSuppressVanillaControls()) {
+			|| UavCameraState.shared().shouldSuppressVanillaControls()
+			|| Sector0ClientMod.isUavMissionScreenOpen()) {
 			ci.cancel();
 		}
 	}

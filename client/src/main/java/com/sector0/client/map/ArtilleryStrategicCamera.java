@@ -6,6 +6,7 @@ import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.MapBlip;
 import com.sector0.client.protocol.Sector0Messages.StrategicViewCenter;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
+import com.sector0.client.protocol.Sector0Messages.UavWaypointEntry;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
@@ -13,6 +14,7 @@ import com.sector0.client.state.VehicleClientEntity;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import net.minecraft.client.Minecraft;
@@ -95,6 +97,52 @@ public final class ArtilleryStrategicCamera {
 		}
 	}
 
+	/**
+	 * Sharp route-bend warning point forwarded to {@link ArtilleryWorldOverlayRenderer}.
+	 */
+	public record UavSharpTurnOverlay(
+		int waypointIndex,
+		double x,
+		double z,
+		float cruiseAltM,
+		float interiorAngleDeg
+	) {
+	}
+
+	/**
+	 * Live UAV mission planning route snapshot rendered in 3D space over world terrain.
+	 */
+	public record UavOverlayState(
+		boolean active,
+		String uavSpecId,
+		int terminalMode,
+		float defaultCruiseAltM,
+		float orbitRadiusM,
+		double[] originPos,
+		List<UavWaypointEntry> waypoints,
+		double[] targetPos,
+		int selectedWaypointIndex,
+		List<UavSharpTurnOverlay> sharpTurns
+	) {
+		public UavOverlayState {
+			uavSpecId = uavSpecId != null ? uavSpecId : "";
+			originPos = originPos != null && originPos.length == 3 ? originPos.clone() : null;
+			waypoints = waypoints != null ? List.copyOf(waypoints) : List.of();
+			targetPos = targetPos != null && targetPos.length == 3 ? targetPos.clone() : null;
+			sharpTurns = sharpTurns != null ? List.copyOf(sharpTurns) : List.of();
+		}
+
+		@Override
+		public double[] originPos() {
+			return originPos != null ? originPos.clone() : null;
+		}
+
+		@Override
+		public double[] targetPos() {
+			return targetPos != null ? targetPos.clone() : null;
+		}
+	}
+
 	public static final float STRATEGIC_FOV_DEG = 55.0f;
 	public static final float STRATEGIC_PITCH_DEG = 58.0f;
 	public static final float TRAJECTORY_MIN_PITCH_DEG = 32.0f;
@@ -103,6 +151,9 @@ public final class ArtilleryStrategicCamera {
 	public static final double MIN_ALTITUDE_M = 24.0;
 	public static final double MAX_ALTITUDE_M = 115.0;
 	public static final double DEFAULT_ALTITUDE_M = 64.0;
+	public static final double UAV_MIN_ALTITUDE_M = 36.0;
+	public static final double UAV_MAX_ALTITUDE_M = 420.0;
+	public static final double UAV_DEFAULT_ALTITUDE_M = 185.0;
 	public static final double MIN_SAFE_RADIUS_M = 16.0;
 	public static final float HIMARS_PIN_INITIAL_BLOOM = 2.8f;
 	public static final float HIMARS_GPS_CEP_MIN_M = 1.6f;
@@ -125,6 +176,8 @@ public final class ArtilleryStrategicCamera {
 	private double focusX;
 	private double focusY = SatelliteTileCache.DEFAULT_UNLOADED_Y;
 	private double focusZ;
+	private double minAltitudeM = MIN_ALTITUDE_M;
+	private double maxAltitudeM = MAX_ALTITUDE_M;
 	private double altitudeM = DEFAULT_ALTITUDE_M;
 	private double targetAltitudeM = DEFAULT_ALTITUDE_M;
 	private float strategicYawDeg = DEFAULT_YAW_DEG;
@@ -154,6 +207,7 @@ public final class ArtilleryStrategicCamera {
 	private int salvoCount = 6;
 	private float zoneRadiusM = ArtilleryMapScreen.DEFAULT_ZONE_RADIUS_M;
 	private SavedTargetPlan savedPlan;
+	private volatile UavOverlayState uavOverlay;
 
 	private float cursorBloomExtra;
 	private double lastCursorX = Double.NaN;
@@ -207,14 +261,39 @@ public final class ArtilleryStrategicCamera {
 	}
 
 	public void activate(int vehicleId, double startX, double startY, double startZ) {
+		activateWithBounds(vehicleId, startX, startY, startZ, MIN_ALTITUDE_M, MAX_ALTITUDE_M, DEFAULT_ALTITUDE_M);
+	}
+
+	/**
+	 * Activates the strategic camera with elevated UAV planning ceiling (up to 420 m AGL)
+	 * so 120-260 m recon orbits and multi-hundred-meter route corridors stay comfortably in frame.
+	 */
+	public void activateForUav(int targetId, double startX, double startY, double startZ) {
+		activateWithBounds(
+			targetId, startX, startY, startZ,
+			UAV_MIN_ALTITUDE_M, UAV_MAX_ALTITUDE_M, UAV_DEFAULT_ALTITUDE_M
+		);
+	}
+
+	private void activateWithBounds(
+		int targetId,
+		double startX,
+		double startY,
+		double startZ,
+		double minAltM,
+		double maxAltM,
+		double defaultAltM
+	) {
 		this.active = true;
-		this.activeVehicleId = vehicleId;
+		this.activeVehicleId = targetId;
 		this.viewMode = ViewMode.STRATEGIC;
 		this.focusX = Double.isFinite(startX) ? startX : 0.0;
 		this.focusY = Double.isFinite(startY) ? startY : SatelliteTileCache.DEFAULT_UNLOADED_Y;
 		this.focusZ = Double.isFinite(startZ) ? startZ : 0.0;
-		this.altitudeM = DEFAULT_ALTITUDE_M;
-		this.targetAltitudeM = DEFAULT_ALTITUDE_M;
+		this.minAltitudeM = minAltM;
+		this.maxAltitudeM = maxAltM;
+		this.altitudeM = defaultAltM;
+		this.targetAltitudeM = defaultAltM;
 		this.camX = this.focusX;
 		this.camY = this.focusY + this.altitudeM;
 		this.camZ = this.focusZ;
@@ -228,6 +307,7 @@ public final class ArtilleryStrategicCamera {
 		this.targetB = null;
 		this.extraTargets = List.of();
 		this.targetPlacedNs = new long[0];
+		this.uavOverlay = null;
 		this.cursorBloomExtra = 0.0f;
 		this.lastCursorX = Double.NaN;
 		this.lastCursorZ = Double.NaN;
@@ -238,12 +318,15 @@ public final class ArtilleryStrategicCamera {
 	public void deactivate() {
 		this.active = false;
 		this.activeVehicleId = Integer.MIN_VALUE;
+		this.minAltitudeM = MIN_ALTITUDE_M;
+		this.maxAltitudeM = MAX_ALTITUDE_M;
 		this.hasValidMatrices = false;
 		this.cursorWorldPos = null;
 		this.targetA = null;
 		this.targetB = null;
 		this.extraTargets = List.of();
 		this.targetPlacedNs = new long[0];
+		this.uavOverlay = null;
 		this.cursorBloomExtra = 0.0f;
 		this.lastCursorX = Double.NaN;
 		this.lastCursorZ = Double.NaN;
@@ -355,7 +438,7 @@ public final class ArtilleryStrategicCamera {
 		if (!Double.isFinite(altitudeM)) {
 			return;
 		}
-		double clamped = Math.clamp(altitudeM, MIN_ALTITUDE_M, MAX_ALTITUDE_M);
+		double clamped = Math.clamp(altitudeM, minAltitudeM, maxAltitudeM);
 		this.altitudeM = clamped;
 		this.targetAltitudeM = clamped;
 	}
@@ -366,7 +449,7 @@ public final class ArtilleryStrategicCamera {
 		}
 		// Scroll up (+1) zooms closer (lower altitude); scroll down (-1) zooms out (higher altitude).
 		double factor = scrollY > 0.0 ? (1.0 / ALTITUDE_ZOOM_STEP) : ALTITUDE_ZOOM_STEP;
-		this.targetAltitudeM = Math.clamp(this.targetAltitudeM * factor, MIN_ALTITUDE_M, MAX_ALTITUDE_M);
+		this.targetAltitudeM = Math.clamp(this.targetAltitudeM * factor, minAltitudeM, maxAltitudeM);
 	}
 
 	public float strategicYawDeg() {
@@ -518,7 +601,7 @@ public final class ArtilleryStrategicCamera {
 		float pitchDeg;
 		float yawDeg;
 		if (viewMode == ViewMode.TRAJECTORY) {
-			double altFrac = (altitudeM - MIN_ALTITUDE_M) / Math.max(1.0, MAX_ALTITUDE_M - MIN_ALTITUDE_M);
+			double altFrac = (altitudeM - minAltitudeM) / Math.max(1.0, maxAltitudeM - minAltitudeM);
 			pitchDeg = (float) (TRAJECTORY_MIN_PITCH_DEG
 				+ (TRAJECTORY_MAX_PITCH_DEG - TRAJECTORY_MIN_PITCH_DEG) * Math.clamp(altFrac, 0.0, 1.0));
 			double dx = focusX - gunX;
@@ -934,6 +1017,18 @@ public final class ArtilleryStrategicCamera {
 
 	public void clearSavedPlan() {
 		this.savedPlan = null;
+	}
+
+	public void syncUavOverlay(UavOverlayState state) {
+		this.uavOverlay = state;
+	}
+
+	public void clearUavOverlay() {
+		this.uavOverlay = null;
+	}
+
+	public Optional<UavOverlayState> uavOverlay() {
+		return Optional.ofNullable(uavOverlay);
 	}
 
 	public long[] targetPlacedNs() {

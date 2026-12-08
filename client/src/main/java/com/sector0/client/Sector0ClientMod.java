@@ -43,6 +43,7 @@ import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.UavAssetRegistry;
 import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavMissionScreen;
 import com.sector0.client.vfx.BlastWaveScheduler;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.CorpseRagdollPool;
@@ -368,6 +369,16 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			Minecraft mc = Minecraft.getInstance();
 			return mc != null && mc.gui.screen() instanceof TacticalRadioScreen;
 		});
+		setUavMissionScreenOpener((launcherId, mode) -> {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null) {
+				mc.gui.setScreen(new UavMissionScreen(launcherId, mode));
+			}
+		});
+		setUavMissionScreenOpenSupplier(() -> {
+			Minecraft mc = Minecraft.getInstance();
+			return mc != null && mc.gui.screen() instanceof UavMissionScreen;
+		});
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.OwnTankHologramRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new TacticalRadioPipRenderer());
@@ -398,6 +409,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
 			stratCam.deactivate();
 			stratCam.clearSavedPlan();
+			UavMissionScreen.clearAllSavedPlans();
 			UavCameraState.shared().reset();
 			clearLocalPreppedDroneConfig();
 		});

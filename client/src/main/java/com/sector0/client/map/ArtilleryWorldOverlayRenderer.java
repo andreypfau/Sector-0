@@ -9,7 +9,10 @@ import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.map.ArtilleryMapScreen.BallisticArc3D;
+import com.sector0.client.map.ArtilleryStrategicCamera.UavOverlayState;
+import com.sector0.client.map.ArtilleryStrategicCamera.UavSharpTurnOverlay;
 import com.sector0.client.map.SatelliteTileCache.CellSample;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
@@ -18,15 +21,22 @@ import com.sector0.client.model.VehicleSpec.CabExclusionZoneDef;
 import com.sector0.client.model.VehicleSpec.ShellDef;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
+import com.sector0.client.protocol.Sector0Messages.MapBlip;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
+import com.sector0.client.protocol.Sector0Messages.UavWaypointEntry;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
+import com.sector0.client.state.ClientWorldState.UavClientEntity;
+import com.sector0.client.state.ClientWorldState.UavClientEntity.UavSnapshotBracket;
+import com.sector0.client.state.ClientWorldState.UavLauncherClientState;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.uav.UavAssetRegistry;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
@@ -44,6 +54,7 @@ import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
 
 /**
  * Renders World-of-Tanks style 3D world-space artillery overlays directly over real Minecraft blocks:
@@ -69,7 +80,112 @@ public final class ArtilleryWorldOverlayRenderer {
 	private static final int COLOR_DANGER = 0xFFE84242;
 	private static final int COLOR_ACCENT = 0xFF56DCF2;
 	private static final int COLOR_LASER = 0xFFFFE048;
+	private static final int COLOR_EW_DOME = 0xFF6BA8FF;
 	private static final int COLOR_SHADOW = 0x7A05080C;
+
+	public record SkySegment(
+		double x0, double y0, double z0,
+		double x1, double y1, double z1,
+		int argb,
+		float halfWidthM,
+		boolean dashed
+	) {
+	}
+
+	public record GroundBeacon(
+		double x, double groundY, double topY, double z,
+		int argb,
+		float ringRadiusM
+	) {
+	}
+
+	public record SkyCircle(
+		double cx, double skyY, double groundY, double cz,
+		double radiusM,
+		int argb,
+		boolean dotted
+	) {
+	}
+
+	public record SharpTurnMarker(
+		int waypointIndex,
+		double x, double skyY, double groundY, double z,
+		float interiorAngleDeg,
+		int argb
+	) {
+	}
+
+	public record EwDomeOverlay(
+		int jammerId,
+		double cx, double groundY, double cz,
+		double radiusM,
+		int argb
+	) {
+	}
+
+	public record UavBlipMarker(
+		int blipId,
+		int unitKind,
+		double x, double y, double groundY, double z,
+		boolean friendly,
+		int argb
+	) {
+	}
+
+	/**
+	 * Geometry plan for 3D UAV routes, terrain anchors, orbit rings, sharp-turn alerts,
+	 * friendly EW jammer domes, and spotted UAV/EW blips (also verified headlessly in tests).
+	 */
+	public record UavOverlayPlan(
+		List<SkySegment> skySegments,
+		List<GroundBeacon> beacons,
+		List<SkyCircle> circles,
+		List<SharpTurnMarker> sharpTurns,
+		List<EwDomeOverlay> ewDomes,
+		List<UavBlipMarker> blips
+	) {
+		public UavOverlayPlan {
+			skySegments = skySegments != null ? List.copyOf(skySegments) : List.of();
+			beacons = beacons != null ? List.copyOf(beacons) : List.of();
+			circles = circles != null ? List.copyOf(circles) : List.of();
+			sharpTurns = sharpTurns != null ? List.copyOf(sharpTurns) : List.of();
+			ewDomes = ewDomes != null ? List.copyOf(ewDomes) : List.of();
+			blips = blips != null ? List.copyOf(blips) : List.of();
+		}
+
+		public int skyRouteSegments() {
+			return skySegments.size();
+		}
+
+		public int verticalBeacons() {
+			return beacons.size();
+		}
+
+		public int orbitRings() {
+			return circles.size();
+		}
+
+		public int sharpTurnMarkers() {
+			return sharpTurns.size();
+		}
+
+		public int ewDomeRings() {
+			return ewDomes.size();
+		}
+
+		public int uavBlipMarkers() {
+			return blips.size();
+		}
+
+		public boolean isEmpty() {
+			return skySegments.isEmpty()
+				&& beacons.isEmpty()
+				&& circles.isEmpty()
+				&& sharpTurns.isEmpty()
+				&& ewDomes.isEmpty()
+				&& blips.isEmpty();
+		}
+	}
 
 	private static final EnumMap<OitStage, RenderPipeline> TRANSLUCENT_OIT_PIPELINES = new EnumMap<>(OitStage.class);
 	private static volatile RenderPipeline translucentClassicPipeline;
@@ -80,6 +196,43 @@ public final class ArtilleryWorldOverlayRenderer {
 	private static volatile RenderType additiveGlowQuads;
 
 	private ArtilleryWorldOverlayRenderer() {
+	}
+
+	/**
+	 * Latches per-frame Reverse-Z projection &amp; view matrices on {@link ArtilleryStrategicCamera}
+	 * independently of {@link ClientWorldState#localSeat()} so on-foot UAV screens work identically.
+	 */
+	public static boolean latchMatrices(
+		ArtilleryStrategicCamera stratCam,
+		CameraRenderState camState,
+		int guiWidth,
+		int guiHeight
+	) {
+		if (stratCam == null || !stratCam.isActive() || camState == null) {
+			return false;
+		}
+		Vec3 cam = camState.pos;
+		if (cam == null || camState.projectionMatrix == null || camState.viewRotationMatrix == null) {
+			return false;
+		}
+		Matrix4f viewRotProj = new Matrix4f(camState.projectionMatrix).mul(camState.viewRotationMatrix);
+		return latchMatrices(stratCam, cam.x, cam.y, cam.z, viewRotProj, guiWidth, guiHeight);
+	}
+
+	public static boolean latchMatrices(
+		ArtilleryStrategicCamera stratCam,
+		double camX,
+		double camY,
+		double camZ,
+		Matrix4fc viewRotProj,
+		int guiWidth,
+		int guiHeight
+	) {
+		if (stratCam == null || !stratCam.isActive() || viewRotProj == null) {
+			return false;
+		}
+		stratCam.updateFrameMatrices(camX, camY, camZ, viewRotProj, guiWidth, guiHeight);
+		return stratCam.hasValidMatrices();
 	}
 
 	/**
@@ -98,37 +251,63 @@ public final class ArtilleryWorldOverlayRenderer {
 		int guiHeight
 	) {
 		ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
-		if (!stratCam.isActive() || poseStack == null || collector == null || camState == null || worldState == null) {
+		if (!latchMatrices(stratCam, camState, guiWidth, guiHeight)
+			|| poseStack == null || collector == null || worldState == null) {
 			return;
 		}
 		Vec3 cam = camState.pos;
-		if (cam == null || camState.projectionMatrix == null || camState.viewRotationMatrix == null) {
-			return;
-		}
-		Matrix4f viewRotProj = new Matrix4f(camState.projectionMatrix).mul(camState.viewRotationMatrix);
-		stratCam.updateFrameMatrices(cam.x, cam.y, cam.z, viewRotProj, guiWidth, guiHeight);
+		long frameNs = Sector0WorldRenderer.frameTimeNs();
+		List<EwJammerEntry> jammers = safeJammers();
+		UavOverlayPlan uavPlan = buildUavOverlayPlan(stratCam, level, worldState, jammers, tileCache, frameNs);
 
+		boolean renderedArtillery = renderArtilleryOverlays(
+			poseStack, collector, cam, level, worldState, assets, tileCache, stratCam, frameNs
+		);
+		if (!uavPlan.isEmpty() || !renderedArtillery) {
+			TacticalMapSnapshot snap = renderedArtillery ? null : worldState.latestTacticalMapSnapshot().orElse(null);
+			renderUavAndEwOverlays(poseStack, collector, cam, level, tileCache, uavPlan, snap);
+		}
+	}
+
+	private static List<EwJammerEntry> safeJammers() {
+		try {
+			return Sector0ClientMod.radioClientState().jammers();
+		} catch (Throwable ignored) {
+			return List.of();
+		}
+	}
+
+	private static boolean renderArtilleryOverlays(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		Vec3 cam,
+		ClientLevel level,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		SatelliteTileCache tileCache,
+		ArtilleryStrategicCamera stratCam,
+		long frameNs
+	) {
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat == null || assets == null) {
-			return;
+			return false;
 		}
 		VehicleClientEntity ownVeh = worldState.vehicle(seat.vehicleId()).orElse(null);
 		if (ownVeh == null || ownVeh.isKnockedOut()) {
-			return;
+			return false;
 		}
 		final VehicleAssets va;
 		try {
 			va = assets.get(ownVeh.specId());
 		} catch (RuntimeException ignored) {
-			return;
+			return false;
 		}
 		VehicleSpec spec = va.spec();
 		if (spec.indirectFire() == null) {
-			return;
+			return false;
 		}
 
 		VehicleState st = ownVeh.currState();
-		long frameNs = Sector0WorldRenderer.frameTimeNs();
 		InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePoseNs(ownVeh, va, frameNs);
 		double[] muzzle = resolveMuzzleWorld(interp, spec, st);
 		ShellDef shell = ArtilleryMapScreen.activePrimaryShell(spec, st);
@@ -377,21 +556,469 @@ public final class ArtilleryWorldOverlayRenderer {
 			}
 			// Allied laser designator spots
 			if (snap != null) {
-				for (LaserSpotBlip laser : snap.laserSpots()) {
-					if (laser.remainingS() <= 0.0f) {
-						continue;
-					}
-					double lx = laser.pos()[0];
-					double lz = laser.pos()[2];
-					double ly = sampleWorldSurfaceY(level, tileCache, lx, lz, laser.pos()[1]);
-					emitDrapedEllipse(
-						mat, vc, camX, camY, camZ, level, tileCache,
-						lx, ly, lz, 4.5, 4.5, 0.0, 20, true, 0.16f, withAlpha(COLOR_LASER, 0.90f)
-					);
-					emitVerticalBeacon(mat, vc, camX, camY, camZ, lx, ly, lz, 7.0, COLOR_LASER);
-				}
+				emitLaserSpots(mat, vc, camX, camY, camZ, level, tileCache, snap);
 			}
 		});
+		return true;
+	}
+
+	private static void emitLaserSpots(
+		Matrix4f mat,
+		VertexConsumer vc,
+		double camX,
+		double camY,
+		double camZ,
+		ClientLevel level,
+		SatelliteTileCache tileCache,
+		TacticalMapSnapshot snap
+	) {
+		for (LaserSpotBlip laser : snap.laserSpots()) {
+			if (laser.remainingS() <= 0.0f) {
+				continue;
+			}
+			double lx = laser.pos()[0];
+			double lz = laser.pos()[2];
+			double ly = sampleWorldSurfaceY(level, tileCache, lx, lz, laser.pos()[1]);
+			emitDrapedEllipse(
+				mat, vc, camX, camY, camZ, level, tileCache,
+				lx, ly, lz, 4.5, 4.5, 0.0, 20, true, 0.16f, withAlpha(COLOR_LASER, 0.90f)
+			);
+			emitVerticalBeacon(mat, vc, camX, camY, camZ, lx, ly, lz, 7.0, COLOR_LASER);
+		}
+	}
+
+	/**
+	 * Builds the 3D overlay geometry plan for active UAV route planning, friendly airborne UAVs,
+	 * active friendly EW domes (strictly filtered by team to never leak enemy domes),
+	 * launchers, and {@code UNIT_KIND 4/5/6} tactical blips.
+	 */
+	public static UavOverlayPlan buildUavOverlayPlan(
+		ArtilleryStrategicCamera stratCam,
+		ClientLevel level,
+		ClientWorldState worldState,
+		List<EwJammerEntry> jammers,
+		SatelliteTileCache tileCache,
+		long frameNs
+	) {
+		List<SkySegment> skySegments = new ArrayList<>();
+		List<GroundBeacon> beacons = new ArrayList<>();
+		List<SkyCircle> circles = new ArrayList<>();
+		List<SharpTurnMarker> sharpTurns = new ArrayList<>();
+		List<EwDomeOverlay> ewDomes = new ArrayList<>();
+		List<UavBlipMarker> blips = new ArrayList<>();
+
+		int localTeam = resolveLocalTeamId(worldState);
+		double defaultFallbackY = stratCam != null ? stratCam.focusY() : SatelliteTileCache.DEFAULT_UNLOADED_Y;
+
+		// 1. Active UavMissionScreen planning route (origin -> WP1..WPn -> TGT + orbit + sharp-turn alerts).
+		UavOverlayState planned = stratCam != null ? stratCam.uavOverlay().orElse(null) : null;
+		if (planned != null && planned.active()) {
+			boolean recon = UavAssetRegistry.ID_RQ20_PUMA.equals(planned.uavSpecId());
+			int routeCol = recon ? COLOR_ACCENT : COLOR_READY;
+			int tgtCol = planned.terminalMode() == 1 ? COLOR_AMBER : COLOR_DANGER;
+			double[] originPos = planned.originPos();
+			List<UavWaypointEntry> wps = planned.waypoints();
+			double[] targetPos = planned.targetPos();
+			double fbY = originPos != null ? originPos[1] : defaultFallbackY;
+
+			double prevX = Double.NaN;
+			double prevSkyY = Double.NaN;
+			double prevZ = Double.NaN;
+			if (originPos != null) {
+				double ogY = sampleWorldSurfaceY(level, tileCache, originPos[0], originPos[2], originPos[1]);
+				prevX = originPos[0];
+				prevSkyY = ogY + 3.0;
+				prevZ = originPos[2];
+			}
+
+			for (int i = 0; i < wps.size(); i++) {
+				UavWaypointEntry wp = wps.get(i);
+				double gY = sampleWorldSurfaceY(level, tileCache, wp.x(), wp.z(), fbY);
+				double skyY = gY + wp.cruiseAltM();
+				boolean selected = i == planned.selectedWaypointIndex();
+				int nodeCol = selected ? COLOR_AMBER : routeCol;
+				beacons.add(new GroundBeacon(wp.x(), gY, skyY, wp.z(), nodeCol, selected ? 5.0f : 3.2f));
+				if (Double.isFinite(prevX)) {
+					skySegments.add(new SkySegment(
+						prevX, prevSkyY, prevZ,
+						wp.x(), skyY, wp.z(),
+						routeCol, selected ? 0.36f : 0.28f, false
+					));
+				}
+				prevX = wp.x();
+				prevSkyY = skyY;
+				prevZ = wp.z();
+			}
+
+			if (targetPos != null) {
+				double tgY = sampleWorldSurfaceY(level, tileCache, targetPos[0], targetPos[2], targetPos[1]);
+				double tgtSkyY = tgY + planned.defaultCruiseAltM();
+				beacons.add(new GroundBeacon(targetPos[0], tgY, tgtSkyY, targetPos[2], tgtCol, 5.5f));
+				if (Double.isFinite(prevX)) {
+					skySegments.add(new SkySegment(
+						prevX, prevSkyY, prevZ,
+						targetPos[0], tgtSkyY, targetPos[2],
+						tgtCol, 0.34f, false
+					));
+				}
+				if (planned.terminalMode() == 1 && planned.orbitRadiusM() > 1.0f) {
+					circles.add(new SkyCircle(
+						targetPos[0], tgtSkyY, tgY, targetPos[2],
+						planned.orbitRadiusM(), tgtCol, false
+					));
+				}
+				if (!recon && planned.terminalMode() == 0) {
+					// Steep dive indicator line from terminal entry altitude down to impact point.
+					skySegments.add(new SkySegment(
+						targetPos[0], tgtSkyY, targetPos[2],
+						targetPos[0], tgY + 0.5, targetPos[2],
+						COLOR_DANGER, 0.24f, true
+					));
+				}
+			}
+
+			for (UavSharpTurnOverlay stTurn : planned.sharpTurns()) {
+				double gY = sampleWorldSurfaceY(level, tileCache, stTurn.x(), stTurn.z(), fbY);
+				double skyY = gY + stTurn.cruiseAltM();
+				sharpTurns.add(new SharpTurnMarker(
+					stTurn.waypointIndex(), stTurn.x(), skyY, gY, stTurn.z(),
+					stTurn.interiorAngleDeg(), COLOR_AMBER
+				));
+			}
+		}
+
+		// 2. Friendly UAV launchers & airborne friendly UAVs (never enemy ClientWorldState UAVs!).
+		if (worldState != null) {
+			for (UavLauncherClientState launcher : worldState.uavLaunchers()) {
+				if (launcher.teamId() != localTeam || launcher.state() == UavLauncherClientState.STATE_DESPAWNED) {
+					continue;
+				}
+				double[] pos = launcher.pos();
+				double gY = sampleWorldSurfaceY(level, tileCache, pos[0], pos[2], pos[1]);
+				int lCol = switch (launcher.state()) {
+					case UavLauncherClientState.STATE_ARMED -> COLOR_READY;
+					case UavLauncherClientState.STATE_EMPTY -> COLOR_DANGER;
+					default -> COLOR_AMBER;
+				};
+				beacons.add(new GroundBeacon(pos[0], gY, gY + 9.0, pos[2], lCol, 4.0f));
+			}
+
+			for (UavClientEntity uav : worldState.activeUavs()) {
+				if (uav.teamId() != localTeam) {
+					continue;
+				}
+				double[] uavPos = resolveUavPosAtFrameNs(uav, frameNs);
+				double ugY = sampleWorldSurfaceY(level, tileCache, uavPos[0], uavPos[2], defaultFallbackY);
+				boolean recon = UavAssetRegistry.ID_RQ20_PUMA.equals(uav.specId());
+				int uCol = recon ? COLOR_ACCENT : COLOR_AMBER;
+				beacons.add(new GroundBeacon(uavPos[0], ugY, uavPos[1], uavPos[2], uCol, 3.0f));
+
+				double prevX = uavPos[0];
+				double prevY = uavPos[1];
+				double prevZ = uavPos[2];
+				for (UavWaypointEntry wp : uav.waypoints()) {
+					double wy = sampleWorldSurfaceY(level, tileCache, wp.x(), wp.z(), defaultFallbackY) + wp.cruiseAltM();
+					skySegments.add(new SkySegment(prevX, prevY, prevZ, wp.x(), wy, wp.z(), uCol, 0.20f, true));
+					prevX = wp.x();
+					prevY = wy;
+					prevZ = wp.z();
+				}
+				double[] tPos = uav.targetPos();
+				boolean fixedWing = UavAssetRegistry.ID_SHAHED_136.equals(uav.specId())
+					|| UavAssetRegistry.ID_LANCET_3.equals(uav.specId())
+					|| UavAssetRegistry.ID_RQ20_PUMA.equals(uav.specId())
+					|| !uav.waypoints().isEmpty()
+					|| uav.orbitRadiusM() > 1.0f;
+				if (fixedWing && tPos != null && (tPos[0] != 0.0 || tPos[1] != 0.0 || tPos[2] != 0.0)) {
+					double tgY = sampleWorldSurfaceY(level, tileCache, tPos[0], tPos[2], tPos[1]);
+					double tSkyY = tgY + (recon ? 165.0 : 90.0);
+					skySegments.add(new SkySegment(prevX, prevY, prevZ, tPos[0], tSkyY, tPos[2], uCol, 0.22f, true));
+					if (uav.terminalMode() == 1 && uav.orbitRadiusM() > 1.0f) {
+						circles.add(new SkyCircle(tPos[0], tSkyY, tgY, tPos[2], uav.orbitRadiusM(), uCol, true));
+					}
+				}
+			}
+		}
+
+		// 3. Friendly active EW jammer 3D hemisphere domes (strict team filter to avoid leaking enemy EW!).
+		if (jammers != null) {
+			for (EwJammerEntry jammer : jammers) {
+				if (jammer.teamId() != localTeam
+					|| !jammer.active()
+					|| jammer.justDestroyed()
+					|| jammer.hpRatio() <= 0.0f
+					|| jammer.radiusM() <= 1.0f) {
+					continue;
+				}
+				double[] pos = jammer.pos();
+				double gY = sampleWorldSurfaceY(level, tileCache, pos[0], pos[2], pos[1]);
+				ewDomes.add(new EwDomeOverlay(jammer.jammerId(), pos[0], gY, pos[2], jammer.radiusM(), COLOR_EW_DOME));
+			}
+		}
+
+		// 4. Anti-radar UAV/EW blips strictly from TacticalMapSnapshot (UNIT_KIND 4, 5, 6).
+		if (worldState != null) {
+			TacticalMapSnapshot snap = worldState.latestTacticalMapSnapshot().orElse(null);
+			if (snap != null) {
+				for (MapBlip blip : snap.blips()) {
+					int kind = blip.unitKind();
+					if (kind != ArtilleryMapScreen.UNIT_KIND_RECON_UAV
+						&& kind != ArtilleryMapScreen.UNIT_KIND_LOITERING_UAV
+						&& kind != ArtilleryMapScreen.UNIT_KIND_EW_JAMMER) {
+						continue;
+					}
+					boolean friendly = blip.team() == localTeam;
+					if (!friendly && blip.remainingS() <= 0.0f) {
+						continue;
+					}
+					double[] bp = blip.pos();
+					double gY = sampleWorldSurfaceY(level, tileCache, bp[0], bp[2], bp[1]);
+					double mY = Double.isFinite(bp[1]) ? bp[1] : gY;
+					int col = !friendly
+						? COLOR_DANGER
+						: (kind == ArtilleryMapScreen.UNIT_KIND_EW_JAMMER
+							? COLOR_EW_DOME
+							: (kind == ArtilleryMapScreen.UNIT_KIND_RECON_UAV ? COLOR_ACCENT : COLOR_READY));
+					blips.add(new UavBlipMarker(blip.id(), kind, bp[0], mY, gY, bp[2], friendly, col));
+				}
+			}
+		}
+
+		return new UavOverlayPlan(skySegments, beacons, circles, sharpTurns, ewDomes, blips);
+	}
+
+	private static int resolveLocalTeamId(ClientWorldState worldState) {
+		if (worldState == null) {
+			return 1;
+		}
+		SeatBinding seat = worldState.localSeat().orElse(null);
+		if (seat != null) {
+			VehicleClientEntity ownVeh = worldState.vehicle(seat.vehicleId()).orElse(null);
+			if (ownVeh != null) {
+				return ownVeh.teamId();
+			}
+		}
+		return 1;
+	}
+
+	/**
+	 * Interpolates a friendly airborne UAV's world position at {@code frameNs} from its snapshot ring.
+	 */
+	public static double[] resolveUavPosAtFrameNs(UavClientEntity uav, long frameNs) {
+		UavSnapshotBracket bracket = uav.sampleAtFrameNs(frameNs);
+		double[] prev = bracket.prev().pos();
+		double[] next = bracket.next().pos();
+		float a = bracket.alpha();
+		return new double[] {
+			prev[0] + (next[0] - prev[0]) * a,
+			prev[1] + (next[1] - prev[1]) * a,
+			prev[2] + (next[2] - prev[2]) * a
+		};
+	}
+
+	private static void renderUavAndEwOverlays(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		Vec3 cam,
+		ClientLevel level,
+		SatelliteTileCache tileCache,
+		UavOverlayPlan plan,
+		TacticalMapSnapshot fallbackSnap
+	) {
+		final double camX = cam.x;
+		final double camY = cam.y;
+		final double camZ = cam.z;
+		OrderedSubmitNodeCollector overlayOrder = collector.order(2);
+
+		overlayOrder.submitCustomGeometry(poseStack, translucentOverlayQuads(), (pose, vc) -> {
+			Matrix4f mat = pose.pose();
+			for (SkySegment seg : plan.skySegments()) {
+				double y0 = sampleWorldSurfaceY(level, tileCache, seg.x0(), seg.z0(), seg.y0());
+				double y1 = sampleWorldSurfaceY(level, tileCache, seg.x1(), seg.z1(), seg.y1());
+				emitGroundRibbon(
+					mat, vc,
+					(float) (seg.x0() - camX), (float) (y0 - camY), (float) (seg.z0() - camZ),
+					(float) (seg.x1() - camX), (float) (y1 - camY), (float) (seg.z1() - camZ),
+					0.32f, COLOR_SHADOW
+				);
+			}
+			for (SkyCircle circle : plan.circles()) {
+				emitDrapedEllipse(
+					mat, vc, camX, camY, camZ, level, tileCache,
+					circle.cx(), circle.groundY(), circle.cz(),
+					circle.radiusM(), circle.radiusM(), 0.0,
+					ZONE_SEGMENTS, true, 0.34f, withAlpha(circle.argb(), 0.42f)
+				);
+			}
+			for (EwDomeOverlay dome : plan.ewDomes()) {
+				emitDrapedEllipse(
+					mat, vc, camX, camY, camZ, level, tileCache,
+					dome.cx(), dome.groundY(), dome.cz(),
+					dome.radiusM(), dome.radiusM(), 0.0,
+					ZONE_SEGMENTS, false, 0.42f, withAlpha(dome.argb(), 0.24f)
+				);
+			}
+			for (SharpTurnMarker sharp : plan.sharpTurns()) {
+				emitDrapedEllipse(
+					mat, vc, camX, camY, camZ, level, tileCache,
+					sharp.x(), sharp.groundY(), sharp.z(),
+					12.0, 12.0, 0.0, 20, false, 0.36f, withAlpha(sharp.argb(), 0.32f)
+				);
+			}
+		});
+
+		overlayOrder.submitCustomGeometry(poseStack, additiveGlowQuads(), (pose, vc) -> {
+			Matrix4f mat = pose.pose();
+			for (SkySegment seg : plan.skySegments()) {
+				emitSkySegment(mat, vc, camX, camY, camZ, seg);
+			}
+			for (GroundBeacon beacon : plan.beacons()) {
+				if (beacon.ringRadiusM() > 0.5f) {
+					emitDrapedEllipse(
+						mat, vc, camX, camY, camZ, level, tileCache,
+						beacon.x(), beacon.groundY(), beacon.z(),
+						beacon.ringRadiusM(), beacon.ringRadiusM(), 0.0,
+						20, false, 0.16f, withAlpha(beacon.argb(), 0.85f)
+					);
+				}
+				double height = Math.max(4.0, beacon.topY() - beacon.groundY());
+				emitVerticalBeacon(
+					mat, vc, camX, camY, camZ,
+					beacon.x(), beacon.groundY(), beacon.z(),
+					height, beacon.argb()
+				);
+			}
+			for (SkyCircle circle : plan.circles()) {
+				emitSkyCircle3D(
+					mat, vc, camX, camY, camZ,
+					circle.cx(), circle.skyY(), circle.cz(),
+					circle.radiusM(), ZONE_SEGMENTS, circle.dotted(), circle.argb()
+				);
+			}
+			for (SharpTurnMarker sharp : plan.sharpTurns()) {
+				emitObstacleMarker3D(
+					mat, vc,
+					(float) (sharp.x() - camX),
+					(float) (sharp.skyY() - camY),
+					(float) (sharp.z() - camZ),
+					sharp.argb()
+				);
+			}
+			for (EwDomeOverlay dome : plan.ewDomes()) {
+				emitEwDomeHemisphere(mat, vc, camX, camY, camZ, dome);
+			}
+			for (UavBlipMarker blip : plan.blips()) {
+				emitUavBlipMarker3D(mat, vc, camX, camY, camZ, blip);
+			}
+			if (fallbackSnap != null) {
+				emitLaserSpots(mat, vc, camX, camY, camZ, level, tileCache, fallbackSnap);
+			}
+		});
+	}
+
+	private static void emitSkySegment(
+		Matrix4f mat,
+		VertexConsumer vc,
+		double camX, double camY, double camZ,
+		SkySegment seg
+	) {
+		int glowCol = withAlpha(seg.argb(), 0.34f);
+		int coreCol = withAlpha(seg.argb(), 0.94f);
+		int steps = seg.dashed() ? 10 : 1;
+		for (int i = 0; i < steps; i++) {
+			if (seg.dashed() && (i & 1) == 1) {
+				continue;
+			}
+			double t0 = (double) i / steps;
+			double t1 = (double) (i + 1) / steps;
+			float ax = (float) (seg.x0() + (seg.x1() - seg.x0()) * t0 - camX);
+			float ay = (float) (seg.y0() + (seg.y1() - seg.y0()) * t0 - camY);
+			float az = (float) (seg.z0() + (seg.z1() - seg.z0()) * t0 - camZ);
+			float bx = (float) (seg.x0() + (seg.x1() - seg.x0()) * t1 - camX);
+			float by = (float) (seg.y0() + (seg.y1() - seg.y0()) * t1 - camY);
+			float bz = (float) (seg.z0() + (seg.z1() - seg.z0()) * t1 - camZ);
+			emitCameraRibbon(mat, vc, ax, ay, az, bx, by, bz, seg.halfWidthM() * 2.1f, 0.0046f, glowCol);
+			emitCameraRibbon(mat, vc, ax, ay, az, bx, by, bz, seg.halfWidthM(), 0.0020f, coreCol);
+		}
+	}
+
+	private static void emitSkyCircle3D(
+		Matrix4f mat,
+		VertexConsumer vc,
+		double camX, double camY, double camZ,
+		double cx, double skyY, double cz,
+		double radiusM,
+		int segments,
+		boolean dotted,
+		int argb
+	) {
+		int col = withAlpha(argb, 0.90f);
+		for (int i = 0; i < segments; i++) {
+			if (dotted && (i & 1) == 1) {
+				continue;
+			}
+			double a0 = (2.0 * Math.PI * i) / segments;
+			double a1 = (2.0 * Math.PI * (i + 1)) / segments;
+			float ax = (float) (cx + Math.cos(a0) * radiusM - camX);
+			float ay = (float) (skyY - camY);
+			float az = (float) (cz + Math.sin(a0) * radiusM - camZ);
+			float bx = (float) (cx + Math.cos(a1) * radiusM - camX);
+			float by = ay;
+			float bz = (float) (cz + Math.sin(a1) * radiusM - camZ);
+			emitCameraRibbon(mat, vc, ax, ay, az, bx, by, bz, 0.22f, 0.0026f, col);
+		}
+	}
+
+	private static void emitEwDomeHemisphere(
+		Matrix4f mat,
+		VertexConsumer vc,
+		double camX, double camY, double camZ,
+		EwDomeOverlay dome
+	) {
+		double r = dome.radiusM();
+		int ringCol = withAlpha(dome.argb(), 0.72f);
+		emitVerticalBeacon(mat, vc, camX, camY, camZ, dome.cx(), dome.groundY(), dome.cz(), Math.min(18.0, r * 0.32), dome.argb());
+		for (double elevDeg : new double[] {28.0, 56.0}) {
+			double rad = Math.toRadians(elevDeg);
+			emitSkyCircle3D(
+				mat, vc, camX, camY, camZ,
+				dome.cx(), dome.groundY() + r * Math.sin(rad), dome.cz(),
+				r * Math.cos(rad), 32, false, ringCol
+			);
+		}
+		// Two orthogonal overhead meridian arches (N-S & E-W).
+		int archSegs = 20;
+		for (double azRad : new double[] {0.0, Math.PI * 0.5}) {
+			double dirX = Math.cos(azRad);
+			double dirZ = Math.sin(azRad);
+			for (int i = 0; i < archSegs; i++) {
+				double t0 = (Math.PI * i) / archSegs;
+				double t1 = (Math.PI * (i + 1)) / archSegs;
+				float ax = (float) (dome.cx() + dirX * r * Math.cos(t0) - camX);
+				float ay = (float) (dome.groundY() + r * Math.sin(t0) - camY);
+				float az = (float) (dome.cz() + dirZ * r * Math.cos(t0) - camZ);
+				float bx = (float) (dome.cx() + dirX * r * Math.cos(t1) - camX);
+				float by = (float) (dome.groundY() + r * Math.sin(t1) - camY);
+				float bz = (float) (dome.cz() + dirZ * r * Math.cos(t1) - camZ);
+				emitCameraRibbon(mat, vc, ax, ay, az, bx, by, bz, 0.20f, 0.0022f, ringCol);
+			}
+		}
+	}
+
+	private static void emitUavBlipMarker3D(
+		Matrix4f mat,
+		VertexConsumer vc,
+		double camX, double camY, double camZ,
+		UavBlipMarker blip
+	) {
+		float px = (float) (blip.x() - camX);
+		float py = (float) (blip.y() - camY);
+		float pz = (float) (blip.z() - camZ);
+		float d = blip.friendly() ? 0.9f : 1.15f;
+		emitTranslucentCube(mat, vc, px - d, py - d, pz - d, px + d, py + d, pz + d, withAlpha(blip.argb(), 0.72f));
+		if (blip.y() > blip.groundY() + 3.0) {
+			emitVerticalBeacon(mat, vc, camX, camY, camZ, blip.x(), blip.groundY(), blip.z(), blip.y() - blip.groundY(), blip.argb());
+		}
 	}
 
 	// ---- 3D Ballistic Arcs, Aiming Oval & Tactical Markers ----
