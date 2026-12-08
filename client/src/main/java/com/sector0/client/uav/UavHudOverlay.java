@@ -363,10 +363,14 @@ public final class UavHudOverlay {
 		return switch (phase) {
 			case PIN_PULLING, PIN_HELD -> cooked
 				? "\u0421\u041a\u041e\u0411\u0410 \u041e\u0422\u041f\u0423\u0429\u0415\u041d\u0410 \u2014 \u0411\u0420\u041e\u0421\u0410\u0419! [\u041e\u0422\u041f\u0423\u0421\u0422\u0418 \u041f\u041a\u041c]"
-				: "\u0427\u0415\u041a\u0410 \u0412 \u0420\u0423\u041a\u0415 \u00b7 \u041e\u0422\u041f\u0423\u0421\u0422\u0418 [\u041f\u041a\u041c] \u0411\u0420\u041e\u0421\u041e\u041a \u00b7 [\u041b\u041a\u041c] \u0421\u041a\u041e\u0411\u0410 \u00b7 [\u0421\u041c\u0415\u041d\u0410 \u0421\u041b\u041e\u0422\u0410 / R] \u041e\u0422\u041c\u0415\u041d\u0410";
+				: "\u0427\u0415\u041a\u0410 \u0412 \u0420\u0423\u041a\u0415 \u00b7 [\u041e\u0422\u041f\u0423\u0421\u0422\u0418 \u041f\u041a\u041c] \u0411\u0420\u041e\u0421\u041e\u041a \u00b7 [\u041b\u041a\u041c] \u0421\u041a\u041e\u0411\u0410 \u00b7 [R / \u0421\u041b\u041e\u0422] \u041e\u0422\u041c\u0415\u041d\u0410";
 			case PIN_REINSERTING -> "\u0427\u0415\u041a\u0410 \u0412\u0421\u0422\u0410\u0412\u041b\u042f\u0415\u0422\u0421\u042f...";
 			case IDLE, THROW_WINDUP, THROW_FOLLOW_THROUGH -> "";
 		};
+	}
+
+	public static float resolveGrenadeCookDurationS(String grenadeId) {
+		return EquipmentAssetRegistry.ID_F1_GRENADE.equals(grenadeId) ? 3.8f : 4.2f;
 	}
 
 	public static String resolveCarriedEwBadgeText(EwJammerEntry jammer) {
@@ -590,14 +594,23 @@ public final class UavHudOverlay {
 				boolean pulse = cooked && !reinserting && ((nowMs / 160L) & 1L) == 0L;
 				int accent = reinserting ? COLOR_CYAN : (cooked ? (pulse ? COLOR_ALERT : COLOR_WARN) : COLOR_WARN);
 				gfx.fill(px, py, px + pillW, py + pillH, (cooked && !reinserting) ? PILL_WARN_BG : PILL_BG);
+				float cookDurationS = resolveGrenadeCookDurationS(gId);
 				float barFrac = reinserting
 					? Math.clamp(1.0f - EquipmentWorldRenderer.localGrenadePhaseProgress01(), 0.05f, 1.0f)
 					: (cooked
-						? Math.clamp(EquipmentWorldRenderer.localGrenadeCookElapsedS(nowMs) / 3.8f, 0.05f, 1.0f)
+						? Math.clamp(EquipmentWorldRenderer.localGrenadeCookElapsedS(nowMs) / cookDurationS, 0.05f, 1.0f)
 						: Math.clamp(EquipmentWorldRenderer.localGrenadePinPullProgress01(), 0.05f, 1.0f));
 				int barW = Math.max(2, Math.round((pillW - 2) * barFrac));
 				gfx.fill(px + 1, py + pillH - 2, px + 1 + barW, py + pillH, accent);
-				gfx.centeredText(font, label, px + pillW / 2, py + 3, accent);
+				int maxTextW = Math.max(0, pillW - 10);
+				String drawLabel = label;
+				if (font.width(drawLabel) > maxTextW) {
+					int ellW = font.width("...");
+					drawLabel = maxTextW > ellW
+						? font.plainSubstrByWidth(drawLabel, maxTextW - ellW).stripTrailing() + "..."
+						: font.plainSubstrByWidth(drawLabel, maxTextW);
+				}
+				gfx.centeredText(font, drawLabel, px + pillW / 2, py + 3, accent);
 			}
 		}
 

@@ -370,6 +370,7 @@ public final class EquipmentWorldRenderer {
 	private static final float SPOON_DEBRIS_LIFETIME_S = 3.2f;
 	private static final float SPOON_DEBRIS_SCALE = 0.28f;
 	private static final int MAX_SPOON_DEBRIS = 32;
+	private static final long LOCAL_SPOON_DEBRIS_DEDUP_NS = 600_000_000L;
 	private static final double SHAHED_MAX_SLOPE_COS = Math.cos(Math.toRadians(12.0));
 	private static final double LANCET_MAX_SLOPE_COS = Math.cos(Math.toRadians(15.0));
 	private static final Identifier FALLBACK_SOLID_WHITE_TEX = Identifier.fromNamespaceAndPath(
@@ -421,6 +422,7 @@ public final class EquipmentWorldRenderer {
 	private static float localGrenadePinPullProgress01;
 	private static boolean localGrenadeSpoonPopped;
 	private static boolean localGrenadeSpoonDebrisSpawned;
+	private static long localGrenadeSpoonDebrisAtNs;
 	private static long localGrenadeCookStartMs;
 	private static boolean localGrenadeUnderhand;
 	private static float localGrenadeReinsertStartPull01 = 1.0f;
@@ -449,6 +451,7 @@ public final class EquipmentWorldRenderer {
 		localGrenadePinPullProgress01 = 0.0f;
 		localGrenadeSpoonPopped = false;
 		localGrenadeSpoonDebrisSpawned = false;
+		localGrenadeSpoonDebrisAtNs = 0L;
 		localGrenadeCookStartMs = 0L;
 		localGrenadeUnderhand = false;
 		localGrenadeReinsertStartPull01 = 1.0f;
@@ -504,7 +507,8 @@ public final class EquipmentWorldRenderer {
 		localGrenadeUnderhand = underhand;
 		localGrenadeReinsertStartPull01 = Float.isFinite(reinsertStartPull01) ? Math.clamp(reinsertStartPull01, 0.0f, 1.0f) : 1.0f;
 		localGrenadeReinsertStow = reinsertStow;
-		localGrenadeTickSyncNs = System.nanoTime();
+		long nowNs = System.nanoTime();
+		localGrenadeTickSyncNs = nowNs;
 		if (cleanPhase == GrenadeAnimPhase.IDLE || !spoonPopped || cleanId == null) {
 			if (cleanPhase == GrenadeAnimPhase.IDLE || !spoonPopped) {
 				localGrenadeSpoonDebrisSpawned = false;
@@ -516,7 +520,7 @@ public final class EquipmentWorldRenderer {
 			localGrenadeCookStartMs = System.currentTimeMillis();
 		}
 		if (triggerDebris) {
-			localGrenadeSpoonDebrisSpawned = true;
+			markLocalGrenadeSpoonDebrisSpawned(nowNs);
 			spawnLocalGrenadeSpoonDebris(cleanId);
 		}
 	}
@@ -524,9 +528,27 @@ public final class EquipmentWorldRenderer {
 	public static void triggerLocalGrenadeSpoonDebris(String grenadeId) {
 		String cleanId = EquipmentAssetRegistry.isGrenadeItemId(grenadeId) ? grenadeId : null;
 		if (cleanId != null && !localGrenadeSpoonDebrisSpawned) {
-			localGrenadeSpoonDebrisSpawned = true;
+			markLocalGrenadeSpoonDebrisSpawned(System.nanoTime());
 			spawnLocalGrenadeSpoonDebris(cleanId);
 		}
+	}
+
+	private static void markLocalGrenadeSpoonDebrisSpawned(long nowNs) {
+		localGrenadeSpoonDebrisSpawned = true;
+		// Reserve 0L as "never spawned / reset" so negative or near-zero nanoTime() never false-matches.
+		localGrenadeSpoonDebrisAtNs = nowNs == 0L ? 1L : nowNs;
+	}
+
+	private static boolean isLocalSpoonDebrisAlreadySpawned(long nowNs) {
+		if (localGrenadeSpoonDebrisSpawned) {
+			return true;
+		}
+		long lastAtNs = localGrenadeSpoonDebrisAtNs;
+		if (lastAtNs == 0L) {
+			return false;
+		}
+		long elapsedNs = nowNs - lastAtNs;
+		return elapsedNs >= 0L && elapsedNs < LOCAL_SPOON_DEBRIS_DEDUP_NS;
 	}
 
 	public static String localGrenadeId() {
@@ -730,11 +752,14 @@ public final class EquipmentWorldRenderer {
 				state.pinPulled = true;
 				state.spoonPopped = true;
 				int localId = resolveLocalPlayerId();
-				boolean alreadySpawnedLocally = (throwerId == localId) && localGrenadeSpoonDebrisSpawned;
-				if (!state.spoonDebrisSpawned && !alreadySpawnedLocally) {
+				boolean alreadySpawnedLocally = (throwerId == localId)
+					&& isLocalSpoonDebrisAlreadySpawned(System.nanoTime());
+				if (!state.spoonDebrisSpawned) {
 					state.spoonDebrisSpawned = true;
-					double[] p = event.pos();
-					spawnSpoonDebrisAt(state.grenadeId, p[0], p[1], p[2], 1.6f, 2.2f, 0.8f);
+					if (!alreadySpawnedLocally) {
+						double[] p = event.pos();
+						spawnSpoonDebrisAt(state.grenadeId, p[0], p[1], p[2], 1.6f, 2.2f, 0.8f);
+					}
 				}
 			}
 			case 2, 6 -> { // SpawnThrown or PinCancelled
@@ -775,10 +800,13 @@ public final class EquipmentWorldRenderer {
 			if (entry.grenadeSpoonPopped()) {
 				boolean wasPopped = state.spoonPopped;
 				state.spoonPopped = true;
-				boolean alreadyLocal = (entry.entityId() == localId) && localGrenadeSpoonDebrisSpawned;
-				if (!wasPopped && !state.spoonDebrisSpawned && !alreadyLocal) {
+				boolean alreadyLocal = (entry.entityId() == localId)
+					&& isLocalSpoonDebrisAlreadySpawned(System.nanoTime());
+				if (!wasPopped && !state.spoonDebrisSpawned) {
 					state.spoonDebrisSpawned = true;
-					spawnSpoonDebrisForEntityId(entry.entityId(), state.grenadeId);
+					if (!alreadyLocal) {
+						spawnSpoonDebrisForEntityId(entry.entityId(), state.grenadeId);
+					}
 				}
 			}
 		}

@@ -576,6 +576,10 @@ public final class Sector0Keybinds {
 					}
 				}
 				case PIN_REINSERTING -> {
+					boolean slotChanged = activeHotbarSlot >= 0 && selectedSlot >= 0 && selectedSlot != activeHotbarSlot;
+					if (slotChanged || !Objects.equals(activeGrenadeId, heldGrenade)) {
+						reinsertStow = true;
+					}
 					phaseElapsedS += dt;
 					if (phaseElapsedS + TIME_EPS_S >= PIN_REINSERT_DURATION_S) {
 						clear();

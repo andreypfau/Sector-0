@@ -2,7 +2,9 @@ package com.sector0.client.uav;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.Sector0Keybinds.GrenadeInputController;
+import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
 import com.sector0.client.protocol.Sector0Messages.ThrowGrenade;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
@@ -81,11 +83,44 @@ final class GrenadeHandAnimationAndInputTest {
 		);
 		assertEquals(GrenadeAnimPhase.PIN_REINSERTING, ctrl.phase());
 		assertFalse(ctrl.isReinsertStowing(), "R cancel keeps grenade in hand rather than stowing");
+		assertTrue(ctrl.isBlockingVanillaControls(), "in-hand R reinsert keeps blocking vanilla controls");
 		assertEquals(2, sent.size());
 		assertEquals(4, sent.get(1).action(), "R cancel while uncooked must emit CancelPin (4)");
 		for (int i = 0; i < 5; i++) {
 			ctrl.step(
 				EquipmentAssetRegistry.ID_F1_GRENADE, 2,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				false, false, false, false, false, false, DT, sent::add
+			);
+		}
+		assertEquals(GrenadeAnimPhase.IDLE, ctrl.phase());
+
+		// 3b) Press R then switch hotbar slot within 0.22s -> flips reinsertStow=true so new item isn't blocked/hidden.
+		sent.clear();
+		ctrl.step(
+			EquipmentAssetRegistry.ID_F1_GRENADE, 2,
+			1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+			true, true, false, false, false, false, DT, sent::add
+		);
+		ctrl.step(
+			EquipmentAssetRegistry.ID_F1_GRENADE, 2,
+			1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+			true, false, false, false, false, true, DT, sent::add
+		);
+		assertEquals(GrenadeAnimPhase.PIN_REINSERTING, ctrl.phase());
+		assertFalse(ctrl.isReinsertStowing());
+		ctrl.step(
+			null, 4,
+			1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+			false, false, false, false, false, false, DT, sent::add
+		);
+		assertEquals(GrenadeAnimPhase.PIN_REINSERTING, ctrl.phase());
+		assertTrue(ctrl.isReinsertStowing(), "switching hotbar slot mid-reinsert must flip reinsertStow=true");
+		assertFalse(ctrl.isBlockingVanillaControls(), "slot switch mid-reinsert must immediately unblock newly selected item");
+		assertEquals(2, sent.size(), "slot switch mid-reinsert must not send a duplicate CancelPin");
+		for (int i = 0; i < 4; i++) {
+			ctrl.step(
+				null, 4,
 				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
 				false, false, false, false, false, false, DT, sent::add
 			);
@@ -233,7 +268,7 @@ final class GrenadeHandAnimationAndInputTest {
 
 		// 7) HUD prompts match Option-1 Russian controls and hide cleanly during IDLE / THROW phases.
 		assertEquals(
-			"ЧЕКА В РУКЕ · ОТПУСТИ [ПКМ] БРОСОК · [ЛКМ] СКОБА · [СМЕНА СЛОТА / R] ОТМЕНА",
+			"ЧЕКА В РУКЕ · [ОТПУСТИ ПКМ] БРОСОК · [ЛКМ] СКОБА · [R / СЛОТ] ОТМЕНА",
 			UavHudOverlay.resolveInfantryGrenadeHint(EquipmentAssetRegistry.ID_M67_GRENADE, GrenadeAnimPhase.PIN_HELD, false)
 		);
 		assertEquals(
@@ -247,6 +282,60 @@ final class GrenadeHandAnimationAndInputTest {
 		assertEquals("", UavHudOverlay.resolveInfantryGrenadeHint(EquipmentAssetRegistry.ID_M67_GRENADE, GrenadeAnimPhase.IDLE, false));
 		assertEquals("", UavHudOverlay.resolveInfantryGrenadeHint(EquipmentAssetRegistry.ID_M67_GRENADE, GrenadeAnimPhase.THROW_WINDUP, false));
 		assertEquals("", UavHudOverlay.resolveInfantryGrenadeHint(EquipmentAssetRegistry.ID_M67_GRENADE, GrenadeAnimPhase.THROW_FOLLOW_THROUGH, true));
+		assertEquals(4.2f, UavHudOverlay.resolveGrenadeCookDurationS(EquipmentAssetRegistry.ID_M67_GRENADE), 1e-6f);
+		assertEquals(3.8f, UavHudOverlay.resolveGrenadeCookDurationS(EquipmentAssetRegistry.ID_F1_GRENADE), 1e-6f);
+	}
+
+	@Test
+	void uncookedThrowSpoonDebrisDeduplicatesSubsequentLocalServerSpoonEvent() {
+		int prevLocalId = Sector0ClientMod.worldState().localPlayerEntityId();
+		try {
+			EquipmentWorldRenderer.clearEphemeralState();
+			Sector0ClientMod.worldState().setLocalPlayerEntityId(77);
+
+			EquipmentWorldRenderer.triggerLocalGrenadeSpoonDebris(EquipmentAssetRegistry.ID_M67_GRENADE);
+			assertEquals(1, EquipmentWorldRenderer.activeGrenadeSpoonDebris().size(),
+				"local uncooked release must spawn exactly one spoon debris");
+
+			EquipmentWorldRenderer.setLocalGrenadeAnimState(
+				EquipmentAssetRegistry.ID_M67_GRENADE,
+				GrenadeAnimPhase.THROW_FOLLOW_THROUGH,
+				0.0f, GrenadeInputController.THROW_FOLLOW_THROUGH_DURATION_S,
+				1.0f, false, false, 1.0f, false
+			);
+			EquipmentWorldRenderer.setLocalGrenadeAnimState(
+				null,
+				GrenadeAnimPhase.IDLE,
+				0.0f, GrenadeInputController.PIN_PULL_DURATION_S,
+				0.0f, false, false, 1.0f, false
+			);
+
+			EquipmentWorldRenderer.onGrenadeEvent(new GrenadeEvent(
+				501, 77, EquipmentAssetRegistry.ID_M67_GRENADE, 1,
+				new double[] {1.0, 2.0, 3.0}, new float[] {0.0f, 0.0f, -1.0f}, new float[] {0.0f, 1.0f, 0.0f}, 4.2f
+			), 1_000L);
+			assertEquals(1, EquipmentWorldRenderer.activeGrenadeSpoonDebris().size(),
+				"matching local SpoonPopped event after uncooked throw must be suppressed");
+
+			EquipmentWorldRenderer.onGrenadeEvent(new GrenadeEvent(
+				502, 88, EquipmentAssetRegistry.ID_F1_GRENADE, 1,
+				new double[] {5.0, 2.0, 3.0}, new float[] {0.0f, 0.0f, -1.0f}, new float[] {0.0f, 1.0f, 0.0f}, 3.8f
+			), 1_020L);
+			assertEquals(2, EquipmentWorldRenderer.activeGrenadeSpoonDebris().size(),
+				"remote player SpoonPopped event must still spawn spoon debris");
+
+			EquipmentWorldRenderer.clearEphemeralState();
+			assertTrue(EquipmentWorldRenderer.activeGrenadeSpoonDebris().isEmpty());
+			EquipmentWorldRenderer.onGrenadeEvent(new GrenadeEvent(
+				503, 77, EquipmentAssetRegistry.ID_M67_GRENADE, 1,
+				new double[] {1.0, 2.0, 3.0}, new float[] {0.0f, 0.0f, -1.0f}, new float[] {0.0f, 1.0f, 0.0f}, 4.2f
+			), 2_000L);
+			assertEquals(1, EquipmentWorldRenderer.activeGrenadeSpoonDebris().size(),
+				"clearEphemeralState must reset local spoon debris dedup timestamp");
+		} finally {
+			EquipmentWorldRenderer.clearEphemeralState();
+			Sector0ClientMod.worldState().setLocalPlayerEntityId(prevLocalId);
+		}
 	}
 
 	@Test
