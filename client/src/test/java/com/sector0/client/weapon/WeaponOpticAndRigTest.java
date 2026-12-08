@@ -3,6 +3,8 @@ package com.sector0.client.weapon;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.sector0.client.model.GeoModel;
+import com.sector0.client.model.GeoModel.BakedQuad;
+import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.protocol.Sector0Messages.WeaponStateSync;
 import com.sector0.client.weapon.WeaponAssetRegistry.WeaponModelAssets;
@@ -171,6 +173,171 @@ final class WeaponOpticAndRigTest {
 		);
 		ws.onWeaponStateSync(kashtanSync, 1200L);
 		assertFalse(ws.isBackupIronsActive(), "swapping optic in customize mode must clear backupIronsActive");
+	}
+
+	@Test
+	void canonicalRifleSkeletonHasAllRequiredBonesAndTacDetailBudget() {
+		WeaponAssetRegistry reg = new WeaponAssetRegistry();
+		List<String> weaponBodyChildren = List.of(
+			"receiver", "top_cover", "handguard", "barrel_assembly", "stock", "pistol_grip",
+			"irons_front", "irons_rear", "bolt_carrier", "charging_handle", "trigger",
+			"fire_selector", "mag_release", "bullet_chamber", "muzzle_point", "eject_port",
+			"hand_right_ik", "hand_left_ik", "slot_optic", "slot_muzzle",
+			"slot_underbarrel", "slot_tactical_side", "slot_mag", "slot_mag_extra"
+		);
+
+		for (String rifleId : List.of("ak12_2023", "m4a1_block2")) {
+			WeaponModelAssets assets = reg.tryGetWeapon(rifleId).orElseThrow(() -> new AssertionError("missing " + rifleId));
+			GeoModel geo = assets.geo();
+			int cubes = geo.totalCubes();
+			assertTrue(cubes >= 450 && cubes <= 650,
+				rifleId + " cube count must be in [450, 650], got " + cubes);
+
+			assertBoneParent(geo, rifleId, "root", null);
+			assertBoneParent(geo, rifleId, "camera", "root");
+			assertBoneParent(geo, rifleId, "right_arm_root", "root");
+			assertBoneParent(geo, rifleId, "right_forearm", "right_arm_root");
+			assertBoneParent(geo, rifleId, "left_arm_root", "root");
+			assertBoneParent(geo, rifleId, "left_forearm", "left_arm_root");
+			assertBoneParent(geo, rifleId, "weapon_root", "root");
+			assertBoneParent(geo, rifleId, "weapon_body", "weapon_root");
+			for (String child : weaponBodyChildren) {
+				assertBoneParent(geo, rifleId, child, "weapon_body");
+			}
+			if ("m4a1_block2".equals(rifleId)) {
+				assertBoneParent(geo, rifleId, "bolt_catch", "weapon_body");
+				assertBoneParent(geo, rifleId, "eject_port_flap", "weapon_body");
+			}
+
+			GeoBone slotOptic = geo.findBone("slot_optic").orElseThrow();
+			float[] opticPivot = slotOptic.pivot();
+			assertEquals(0.0f, opticPivot[0], 1e-3f, rifleId + " slot_optic must be centered on x=0");
+			assertTrue(opticPivot[1] > 2.5f, rifleId + " slot_optic must sit above top rail (y > 2.5), got " + opticPivot[1]);
+
+			for (GeoBone bone : geo.bones()) {
+				for (float p : bone.pivot()) {
+					assertTrue(Float.isFinite(p), rifleId + "." + bone.name() + " has non-finite pivot");
+				}
+				for (BakedQuad q : bone.quads()) {
+					for (BakedVertex v : q.vertices()) {
+						assertTrue(Float.isFinite(v.x()) && Float.isFinite(v.y()) && Float.isFinite(v.z()),
+							rifleId + "." + bone.name() + " has non-finite baked vertex");
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void opticsHaveCanonicalBonesAndDetailBudget() {
+		WeaponAssetRegistry reg = new WeaponAssetRegistry();
+		List<String> requiredOpticBones = List.of(
+			"root", "mount", "scope_body", "ocular_rim", "lens_rear", "reticle_plane", "eye_anchor"
+		);
+		for (String opticId : List.of("optic_1p87", "optic_eotech_exps3", "optic_1p78_kashtan", "optic_acog_ta31")) {
+			WeaponModelAssets assets = reg.tryGetAttachment(opticId).orElseThrow(() -> new AssertionError("missing " + opticId));
+			GeoModel geo = assets.geo();
+			int cubes = geo.totalCubes();
+			assertTrue(cubes >= 80 && cubes <= 160,
+				opticId + " cube count must be in [80, 160], got " + cubes);
+			for (String boneName : requiredOpticBones) {
+				assertTrue(geo.findBone(boneName).isPresent(), opticId + " missing canonical bone " + boneName);
+			}
+			if ("optic_acog_ta31".equals(opticId)) {
+				GeoBone eye = geo.findBone("eye_anchor").orElseThrow();
+				GeoBone backup = geo.findBone("backup_eye_anchor").orElseThrow(
+					() -> new AssertionError("optic_acog_ta31 missing backup_eye_anchor"));
+				assertTrue(backup.pivot()[1] > eye.pivot()[1] + 0.50f,
+					"ACOG backup_eye_anchor must sit cleanly above eye_anchor");
+			}
+		}
+	}
+
+	@Test
+	void magnifiedOpticsHaveUnobstructedCircularBoreAndAttachmentsKeepAnchors() {
+		WeaponAssetRegistry reg = new WeaponAssetRegistry();
+		WeaponCatalog cat = WeaponSpecLoader.loadDefaultCatalog();
+
+		for (String opticId : List.of("optic_1p78_kashtan", "optic_acog_ta31")) {
+			WeaponModelAssets assets = reg.tryGetAttachment(opticId).orElseThrow();
+			AttachmentDef def = cat.attachment(opticId).orElseThrow();
+			GeoModel geo = assets.geo();
+			GeoBone lensRear = geo.findBone("lens_rear").orElseThrow();
+			float cx = lensRear.pivot()[0];
+			float cy = lensRear.pivot()[1];
+			float ringR = 0.80f * def.ocularLensRadiusU();
+
+			// 9 parallel rays along -Z (center + 8 perimeter points at 0.80 * ocular_lens_radius_u)
+			float[][] rayXY = new float[9][2];
+			rayXY[0][0] = cx;
+			rayXY[0][1] = cy;
+			for (int i = 0; i < 8; i++) {
+				double ang = (2.0 * Math.PI * i) / 8.0;
+				rayXY[i + 1][0] = cx + (float) Math.cos(ang) * ringR;
+				rayXY[i + 1][1] = cy + (float) Math.sin(ang) * ringR;
+			}
+
+			int hits = 0;
+			for (GeoBone bone : geo.bones()) {
+				for (BakedQuad q : bone.quads()) {
+					for (float[] ray : rayXY) {
+						if (rayAlongNegZHitsTriangle(ray[0], ray[1], q.v0(), q.v1(), q.v2())
+							|| rayAlongNegZHitsTriangle(ray[0], ray[1], q.v0(), q.v2(), q.v3())) {
+							hits++;
+						}
+					}
+				}
+			}
+			assertEquals(0, hits,
+				opticId + " hollow octagonal bore must have 0 opaque quad intersections at 0.80*ocularLensRadiusU, got " + hits);
+		}
+
+		for (String muzzleId : List.of("muzzle_ak12_brake", "muzzle_ak12_suppressor", "muzzle_m4_sf3p", "muzzle_socom556_rc2")) {
+			GeoModel geo = reg.tryGetAttachment(muzzleId).orElseThrow().geo();
+			assertTrue(geo.findBone("muzzle_tip").isPresent(), muzzleId + " missing muzzle_tip");
+		}
+		for (String gripId : List.of("grip_rk1_vert", "grip_afg2_angled")) {
+			GeoModel geo = reg.tryGetAttachment(gripId).orElseThrow().geo();
+			assertTrue(geo.findBone("hand_left_ik").isPresent(), gripId + " missing hand_left_ik");
+		}
+		for (String magId : List.of("mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60")) {
+			GeoModel geo = reg.tryGetAttachment(magId).orElseThrow().geo();
+			assertTrue(geo.findBone("follower").isPresent(), magId + " missing follower");
+			assertTrue(geo.findBone("spring_marker").isPresent(), magId + " missing spring_marker");
+			assertTrue(geo.findBone("round_top_1").isPresent(), magId + " missing round_top_1");
+			assertTrue(geo.findBone("round_top_2").isPresent(), magId + " missing round_top_2");
+		}
+		for (String tacId : List.of("tac_perst4", "tac_peq15", "tac_klesh2ps")) {
+			GeoModel geo = reg.tryGetAttachment(tacId).orElseThrow().geo();
+			assertTrue(geo.findBone("laser_emitter").isPresent() || geo.findBone("light_emitter").isPresent(),
+				tacId + " missing emitter anchor bone");
+		}
+	}
+
+	private static void assertBoneParent(GeoModel geo, String modelId, String boneName, String expectedParent) {
+		GeoBone bone = geo.findBone(boneName)
+			.orElseThrow(() -> new AssertionError(modelId + " missing canonical bone `" + boneName + "`"));
+		assertEquals(expectedParent, bone.parent(),
+			modelId + "." + boneName + " parent mismatch");
+	}
+
+	private static boolean rayAlongNegZHitsTriangle(
+		float rx, float ry,
+		BakedVertex a, BakedVertex b, BakedVertex c
+	) {
+		float ax = a.x() - rx, ay = a.y() - ry;
+		float bx = b.x() - rx, by = b.y() - ry;
+		float cx = c.x() - rx, cy = c.y() - ry;
+		float c0 = ax * by - ay * bx;
+		float c1 = bx * cy - by * cx;
+		float c2 = cx * ay - cy * ax;
+		float area2 = (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x());
+		if (Math.abs(area2) < 1e-6f) {
+			return false;
+		}
+		boolean allPos = c0 >= -1e-5f && c1 >= -1e-5f && c2 >= -1e-5f;
+		boolean allNeg = c0 <= 1e-5f && c1 <= 1e-5f && c2 <= 1e-5f;
+		return allPos || allNeg;
 	}
 
 	private static GeoBone dummyBone(String name, String parent, float px, float py, float pz) {

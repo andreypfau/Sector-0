@@ -15,6 +15,7 @@
     "slot_muzzle": [0.0, 1.75, -19.85],
     "slot_underbarrel": [0.0, 0.62, -9.2],
     "slot_tactical_side": [0.76, 1.75, -11.1],
-    "slot_mag": [0.0, 0.72, -4.15]
+    "slot_mag": [0.0, 0.72, -4.15],
+    "slot_mag_extra": [0.0, -4.20, -4.15]
   }
 }
