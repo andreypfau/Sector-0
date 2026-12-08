@@ -6,6 +6,7 @@
 pub mod armor_hook;
 pub mod damage;
 pub mod metabolism;
+pub mod treatment;
 pub mod zones;
 
 pub use armor_hook::{ArmorLoadout, ArmorZonePlate, BallisticHitInput, resolve_armored_hit};
@@ -20,6 +21,10 @@ pub use metabolism::{
     ActivityLevel, BlisterDrug, MetabolismState, MetabolismStepEvents, ProvisionKind, SyringeDrug,
     apply_blister_pills, apply_provision_portion, apply_syringe_dose, recompute_pain,
     revive_downed_with_adrenaline, revive_downed_with_ifak, step_physiology,
+};
+pub use treatment::{
+    ActiveSession, CabContext, MedItemKind, SessionCommitOutcome, SessionMode, SessionRejectReason,
+    StepCommitKind, TargetRef, TreatmentLedger, can_treat_target,
 };
 pub use zones::{
     BodyZone, DRESS_BANDAGE, DRESS_PLASTER, DRESS_SPLINT, DRESS_STAPLES, DRESS_TAMPONADE,
