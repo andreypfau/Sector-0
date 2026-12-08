@@ -10,7 +10,10 @@ import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.map.SatelliteTileCache;
 import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.medical.MedicalHintProfile;
 import com.sector0.client.medical.ui.MedicalDeathOverlay;
+import com.sector0.client.medical.ui.MedicalInspectionPipRenderer;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.net.Sector0Network;
@@ -114,6 +117,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final MicrophoneCapture MICROPHONE_CAPTURE = new MicrophoneCapture();
 	private static final EquipmentAssetRegistry EQUIPMENT_ASSET_REGISTRY = new EquipmentAssetRegistry();
 	private static final MedicalAssetRegistry MEDICAL_ASSET_REGISTRY = new MedicalAssetRegistry();
+	private static final MedicalClientState MEDICAL_CLIENT_STATE = new MedicalClientState();
+	private static final MedicalHintProfile MEDICAL_HINT_PROFILE = MedicalHintProfile.loadDefault();
 
 	@FunctionalInterface
 	public interface VehicleRadioScreenOpener {
@@ -166,6 +171,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static MedicalAssetRegistry medicalAssetRegistry() {
 		return MEDICAL_ASSET_REGISTRY;
+	}
+
+	public static MedicalClientState medicalClientState() {
+		return MEDICAL_CLIENT_STATE;
+	}
+
+	public static MedicalHintProfile medicalHintProfile() {
+		return MEDICAL_HINT_PROFILE;
 	}
 
 	public static MuzzleBlastPool muzzleBlastPool() {
@@ -281,6 +294,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.OwnTankHologramRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new TacticalRadioPipRenderer());
+		PictureInPictureRendererRegistry.register(ctx -> new MedicalInspectionPipRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
 		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
 		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);
@@ -293,6 +307,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		});
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
 		WORLD_STATE.addClearListener(HUMANOID_RAGDOLL_SOLVER::clear);
+		WORLD_STATE.addClearListener(MEDICAL_CLIENT_STATE::clear);
 		WORLD_STATE.addClearListener(MUZZLE_BLAST_POOL::clear);
 		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
 		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
@@ -324,6 +339,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			if (client.level != null && !client.isPaused()) {
 				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
+				MEDICAL_CLIENT_STATE.syncFromWorld(WORLD_STATE, System.currentTimeMillis());
 				syncLivePlayerRagdollsAndDeathScreen(client);
 				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				PARTICLE_EMITTER.tick(client.level);
