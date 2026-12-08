@@ -113,7 +113,7 @@ final class MedicalMinigamesTest {
 		assertEquals(12, commit.sessionId());
 		assertEquals(MedicalClientState.STEP_BLISTER_TAKE, commit.stepKind());
 		assertEquals(1, commit.stepIndex());
-		assertEquals(2, commit.paramU8());
+		assertEquals(0x80 | 0b0000_0101, commit.paramU8());
 	}
 
 	@Test
@@ -163,5 +163,33 @@ final class MedicalMinigamesTest {
 		MedicalSessionRequest req = (MedicalSessionRequest) sent.getFirst();
 		assertEquals(MedicalClientState.REQ_CANCEL_PROCEDURE, req.action());
 		assertEquals(BodyZone.LEFT_LEG, req.zone());
+	}
+
+	@Test
+	void bandage_wrap_progresses_on_smooth_60hz_micro_drags() {
+		List<ClientMessage> sent = new ArrayList<>();
+		LimbMinigameController ctrl = new LimbMinigameController(sent::add);
+		ctrl.startSession(
+			33, MinigameMode.BANDAGE_WRAP, MedicalClientState.TARGET_SELF, 1,
+			BodyZone.RIGHT_ARM, 2, 1, MedicalAssetRegistry.ID_ASEPTIC_BANDAGE, 2
+		);
+		ctrl.setPointerHeld(true);
+		// Simulate 25 frames of 60 Hz mouse motion (8 px/frame, well below old 24 px jump threshold).
+		double x = 100.0;
+		for (int i = 0; i < 25; i++) {
+			ctrl.tick(0.02f);
+			double nextX = x + 8.0;
+			ctrl.onPointerDrag(x, 120.0, nextX, 120.0, 0.016f);
+			x = nextX;
+		}
+		assertEquals(1, sent.size(), "smooth 60 Hz sweep must commit bandage step 1");
+		for (int i = 0; i < 25; i++) {
+			ctrl.tick(0.02f);
+			double nextX = x - 8.0;
+			ctrl.onPointerDrag(x, 120.0, nextX, 120.0, 0.016f);
+			x = nextX;
+		}
+		assertEquals(2, sent.size(), "reverse smooth 60 Hz sweep must complete bandage wrap");
+		assertFalse(ctrl.isActive());
 	}
 }

@@ -107,11 +107,13 @@ public final class BlisterPackScreen extends Screen {
 				return false;
 			}
 			committed = true;
+			// High bit 0x80 tells server to pop the exact 6-bit cell bitmask selected by the player.
+			int encodedMask = 0x80 | (selectedMask & 0x3F);
 			sender.accept(new MedicalActionCommit(
 				sessionId,
 				MedicalClientState.STEP_BLISTER_TAKE,
 				1,
-				count,
+				encodedMask,
 				BodyZone.HEAD,
 				0
 			));
@@ -140,14 +142,20 @@ public final class BlisterPackScreen extends Screen {
 	private final BlisterModel model;
 	private final int itemSlot;
 	private final String itemId;
+	private final Screen returnScreen;
 	private float animTimeS;
 	private boolean sessionRequested;
 	private int faceBtnX, faceBtnY, faceBtnW, faceBtnH;
 
 	public BlisterPackScreen(int itemSlot, String itemId, int availableMask) {
+		this(itemSlot, itemId, availableMask, null);
+	}
+
+	public BlisterPackScreen(int itemSlot, String itemId, int availableMask, Screen returnScreen) {
 		super(Component.literal(MedicalAssetRegistry.displayNameRu(itemId)));
 		this.itemSlot = itemSlot;
 		this.itemId = Objects.requireNonNull(itemId, "itemId");
+		this.returnScreen = returnScreen;
 		this.model = new BlisterModel(0, itemSlot, itemId, availableMask, Sector0Network::send);
 	}
 
@@ -329,7 +337,7 @@ public final class BlisterPackScreen extends Screen {
 				MedicalAudioController.playTactileFx(MedicalAudioController.FX_PILL_SWALLOW, 0.78f, 1.0f);
 				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted("blister");
 				if (this.minecraft != null) {
-					this.minecraft.gui.setScreen(null);
+					this.minecraft.gui.setScreen(returnScreen);
 				}
 				return true;
 			}
@@ -342,7 +350,7 @@ public final class BlisterPackScreen extends Screen {
 		if (event.isEscape()) {
 			model.cancelIfUncommitted();
 			if (this.minecraft != null) {
-				this.minecraft.gui.setScreen(null);
+				this.minecraft.gui.setScreen(returnScreen);
 			}
 			return true;
 		}

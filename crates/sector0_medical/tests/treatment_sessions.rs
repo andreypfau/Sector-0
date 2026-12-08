@@ -302,7 +302,7 @@ fn cms_extracts_shrapnel_then_staples_and_reduces_max_hp_cap() {
 
     // Extract shrapnel first, then complete stapler clicks.
     let mut now = 1.5_f32;
-    ledger
+    let extract_out = ledger
         .commit_step(
             sess.session_id,
             1,
@@ -313,6 +313,13 @@ fn cms_extracts_shrapnel_then_staples_and_reduces_max_hp_cap() {
             now,
         )
         .expect("shrapnel extraction");
+    assert!(matches!(
+        extract_out,
+        SessionCommitOutcome::StepProgress {
+            consume_charges: 1,
+            ..
+        }
+    ));
     assert!(
         !target
             .zone(BodyZone::RightArm)
@@ -333,7 +340,7 @@ fn cms_extracts_shrapnel_then_staples_and_reduces_max_hp_cap() {
                 now,
             )
             .expect("staple click");
-        if matches!(out, SessionCommitOutcome::Completed { consume_charges: 1 }) {
+        if matches!(out, SessionCommitOutcome::Completed { consume_charges: 0 }) {
             finished = true;
         }
     }
@@ -416,6 +423,22 @@ fn concurrent_medic_lock_rejects_second_and_releases_on_disconnect() {
             0,
             CabContext::OnFoot,
             0.2,
+        ),
+        Err(SessionRejectReason::TargetBusy)
+    );
+    // Target player trying to self-treat the exact same zone locked by an ally also gets TargetBusy!
+    assert_eq!(
+        ledger.start_session(
+            20,
+            &ally,
+            TargetRef::SelfPlayer(20),
+            &ally,
+            BodyZone::Thorax,
+            bleed_id,
+            MedItemKind::AsepticBandage,
+            0,
+            CabContext::OnFoot,
+            0.25,
         ),
         Err(SessionRejectReason::TargetBusy)
     );

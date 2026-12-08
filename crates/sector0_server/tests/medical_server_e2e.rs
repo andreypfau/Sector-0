@@ -894,10 +894,10 @@ fn respawn_after_3s_resets_medical_and_postmortem_corpse_crush_leaves_live_playe
         );
     }
 
-    // Drive a moving Abrams straight over the old PlayerCorpseEntity at death_spot!
+    // Drive a moving Abrams track band straight over the old PlayerCorpseEntity at death_spot!
     let vid = server.spawn_vehicle(
         "m1a2_sepv3_abrams",
-        GlamDVec3::new(death_spot.x, death_spot.y, death_spot.z),
+        GlamDVec3::new(death_spot.x + 1.4, death_spot.y, death_spot.z),
     );
     {
         let world = server.dim_world();

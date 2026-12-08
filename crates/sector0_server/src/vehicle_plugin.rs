@@ -94,7 +94,9 @@ use crate::intel_plugin::{
     UNIT_KIND_MBT,
 };
 use crate::map_atlas::{MapSurfaceAtlas, flat_ground_cell, sample_mcrs_column};
-use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
+use crate::medical_plugin::{
+    PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState, is_point_in_vehicle_track_band,
+};
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::RagdollNpc;
 use crate::proving_ground::{GROUND_SURFACE_Y, SupplyZones};
@@ -1094,6 +1096,21 @@ type VehiclePlayerQuery<'w, 's> = Query<
         &'static mut TeleportState,
         Option<&'static VehicleOccupant>,
         Option<&'static PlayerMedical>,
+    ),
+    With<Player>,
+>;
+
+type StepVehiclePlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Owner,
+        &'static mut Transform,
+        &'static mut TeleportState,
+        Option<&'static VehicleOccupant>,
+        Option<&'static PlayerMedical>,
+        Option<&'static PlayerPostureState>,
     ),
     With<Player>,
 >;
@@ -4713,7 +4730,7 @@ pub fn step_vehicles(
     mut projectiles: MessageWriter<PendingProjectileSpawn>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
-    mut players: VehiclePlayerQuery<'_, '_>,
+    mut players: StepVehiclePlayerQuery<'_, '_>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
     mut impact_cooldowns: Local<HashMap<Entity, u32>>,
     mut tick_seq: Local<u32>,
@@ -4728,7 +4745,7 @@ pub fn step_vehicles(
     let mut owner_sessions: HashMap<Entity, PlayerSession> = HashMap::new();
     let mut net_ids: HashMap<Entity, u32> = HashMap::new();
     let mut seated_entities: HashMap<Entity, Entity> = HashMap::new();
-    for (pe, owner, _, _, occ, _) in &players {
+    for (pe, owner, _, _, occ, _, _) in &players {
         sessions.push(owner.0);
         owner_sessions.insert(pe, owner.0);
         net_ids.insert(pe, player_network_id(owner.0) as u32);
@@ -6466,10 +6483,10 @@ pub fn step_vehicles(
     // 3) Tank-vs-Walking-Player OBB collision (synced hull deck heights + strictly horizontal turret pushout).
     let walking_player_positions: Vec<glam::DVec3> = players
         .iter()
-        .filter(|(_, _, _, _, occ, med)| {
+        .filter(|(_, _, _, _, occ, med, _)| {
             occ.is_none() && !med.is_some_and(|m| m.0.life_state == LifeState::Dead)
         })
-        .map(|(_, _, tf, _, _, _)| {
+        .map(|(_, _, tf, _, _, _, _)| {
             glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z)
         })
         .collect();
@@ -6512,16 +6529,14 @@ pub fn step_vehicles(
             })
             .collect();
 
-        for (p_entity, _, mut tf, _, occ, med) in &mut players {
+        for (p_entity, _, mut tf, _, occ, med, posture) in &mut players {
             if occ.is_some() || med.is_some_and(|m| m.0.life_state == LifeState::Dead) {
                 continue;
             }
-            let player_h =
-                if med.is_some_and(|m| matches!(m.0.life_state, LifeState::Downed { .. })) {
-                    0.65_f32
-                } else {
-                    1.80_f32
-                };
+            let is_prone_or_down = med
+                .is_some_and(|m| matches!(m.0.life_state, LifeState::Downed { .. }))
+                || posture.is_some_and(|p| p.is_immobilized());
+            let player_h = if is_prone_or_down { 0.65_f32 } else { 1.80_f32 };
 
             for snap in &vehicle_snapshots {
                 // 3a) Physical cannon barrel collision runs BEFORE hull-OBB early-out because the main
@@ -6757,6 +6772,32 @@ pub fn step_vehicles(
                     );
                     tf.set_if_neq(tf.with_translation(pushed));
                 } else if p_local.y < support_y - 0.16 {
+                    let veh_speed = snap.vel.length();
+                    let in_track = is_point_in_vehicle_track_band(p_local, snap.half);
+                    if in_track
+                        && ((is_prone_or_down && veh_speed >= 0.35)
+                            || (veh_speed >= 2.0 && p_local.y < 0.85))
+                    {
+                        let ready_tick = impact_cooldowns.get(&p_entity).copied().unwrap_or(0);
+                        if *tick_seq >= ready_tick {
+                            impact_cooldowns.insert(
+                                p_entity,
+                                tick_seq.wrapping_add(PLAYER_IMPACT_COOLDOWN_TICKS),
+                            );
+                            med_damage.write(PlayerMedicalDamageEvent {
+                                player: p_entity,
+                                hit: AnatomicalHit::default_for(BodyZone::Thorax),
+                                damage: 220.0,
+                                cause: DamageCause::TrackCrush,
+                                caliber_mm: 0.0,
+                                overpressure_kpa: 0.0,
+                                blast_dist_m: 0.0,
+                                impulse: (snap.vel * 0.4).to_array(),
+                            });
+                            continue;
+                        }
+                    }
+
                     let pen_x = ex - p_local.x.abs();
                     let pen_z = ez - p_local.z.abs();
                     let (local_n, push_dist) = if pen_x <= pen_z {

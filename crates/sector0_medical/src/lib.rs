@@ -11,11 +11,12 @@ pub mod zones;
 
 pub use armor_hook::{ArmorLoadout, ArmorZonePlate, BallisticHitInput, resolve_armored_hit};
 pub use damage::{
-    AnatomicalHit, DEFAULT_BLEEDOUT_S, DISMEMBER_BLAST_DIST_M, DISMEMBER_CALIBER_MM,
-    DISMEMBER_OVERPRESSURE_KPA, DamageCause, MedicalDamageOutcome, OVERKILL_EXPLOSIVE_SCATTER,
-    OVERKILL_INSTANT_DEATH, OVERKILL_ZONE_DESTROYED, apply_anatomical_damage,
-    apply_blacked_leg_sprint_tick, apply_zone_damage, classify_unified_dismemberment,
-    resolve_anatomical_hit, step_medical, zone_bleed_dps,
+    AnatomicalBatchHit, AnatomicalHit, DEFAULT_BLEEDOUT_S, DISMEMBER_BLAST_DIST_M,
+    DISMEMBER_CALIBER_MM, DISMEMBER_OVERPRESSURE_KPA, DamageCause, MedicalDamageOutcome,
+    OVERKILL_EXPLOSIVE_SCATTER, OVERKILL_INSTANT_DEATH, OVERKILL_ZONE_DESTROYED,
+    apply_anatomical_damage, apply_anatomical_damage_batch, apply_blacked_leg_sprint_tick,
+    apply_zone_damage, classify_unified_dismemberment, resolve_anatomical_hit, step_medical,
+    zone_bleed_dps,
 };
 pub use metabolism::{
     ActivityLevel, BlisterDrug, MetabolismState, MetabolismStepEvents, ProvisionKind, SyringeDrug,
@@ -23,8 +24,9 @@ pub use metabolism::{
     revive_downed_with_adrenaline, revive_downed_with_ifak, step_physiology,
 };
 pub use treatment::{
-    ActiveSession, CabContext, MedItemKind, SessionCommitOutcome, SessionMode, SessionRejectReason,
-    StepCommitKind, TargetRef, TreatmentLedger, can_treat_target,
+    ActiveSession, BLISTER_MASK_FLAG, CabContext, MedItemKind, SessionCommitOutcome, SessionMode,
+    SessionRejectReason, StepCommitKind, TargetRef, TreatmentLedger, can_treat_target,
+    decode_blister_param, required_min_charges,
 };
 pub use zones::{
     BodyZone, DRESS_BANDAGE, DRESS_PLASTER, DRESS_SPLINT, DRESS_STAPLES, DRESS_TAMPONADE,

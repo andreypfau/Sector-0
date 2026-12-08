@@ -322,7 +322,8 @@ public final class SyringeDoseScreen extends Screen {
 			return true;
 		}
 		if (mx >= injectBtnX && mx <= injectBtnX + injectBtnW && my >= injectBtnY && my <= injectBtnY + injectBtnH) {
-			if (model.commitInject()) {
+			// Match server MIN_STEP_DWELL_QUICK_DRUG_S (0.25 s) so instant clicks are not rejected as StepTooFast.
+			if (animTimeS >= 0.28f && model.commitInject()) {
 				MedicalAudioController.playTactileFx(MedicalAudioController.FX_SYRINGE_INJECT, 0.80f, 1.0f);
 				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted("syringe");
 				if (this.minecraft != null) {

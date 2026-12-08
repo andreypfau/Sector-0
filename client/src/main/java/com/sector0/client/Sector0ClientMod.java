@@ -412,9 +412,11 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			int posture = (det != null && det.lifeState() != LifeStateKind.DEAD)
 				? det.posture()
 				: HumanoidRagdollSolver.POSTURE_NORMAL;
-			syncPlayerRagdollFromEntity(client.player, posture);
+			float[] localImp = det != null ? det.knockdownImpulse() : null;
+			syncPlayerRagdollFromEntity(client.player, posture, localImp);
 			if (det != null && det.lifeState() == LifeStateKind.DEAD) {
-				if (!(client.gui.screen() instanceof MedicalDeathOverlay)) {
+				if (!(client.gui.screen() instanceof MedicalDeathOverlay)
+					&& !(client.gui.screen() instanceof net.minecraft.client.gui.screens.PauseScreen)) {
 					client.gui.setScreen(new MedicalDeathOverlay());
 				}
 			} else if (client.gui.screen() instanceof MedicalDeathOverlay) {
@@ -426,14 +428,17 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			if (peer.entityId() == localId) {
 				continue;
 			}
+			int peerPosture = WORLD_STATE.isEntityDead(peer.entityId())
+				? HumanoidRagdollSolver.POSTURE_NORMAL
+				: peer.posture();
 			Entity ent = client.level.getEntity(peer.entityId());
 			if (ent instanceof AbstractClientPlayer acp) {
-				syncPlayerRagdollFromEntity(acp, peer.posture());
+				syncPlayerRagdollFromEntity(acp, peerPosture, peer.knockdownImpulse());
 			}
 		}
 	}
 
-	private static void syncPlayerRagdollFromEntity(AbstractClientPlayer player, int posture) {
+	private static void syncPlayerRagdollFromEntity(AbstractClientPlayer player, int posture, float[] serverImpulse) {
 		Identifier skinTex = DefaultPlayerSkin.getDefaultTexture();
 		boolean slim = false;
 		PlayerSkin skin = player.getSkin();
@@ -443,8 +448,15 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			}
 			slim = skin.model() == PlayerModelType.SLIM;
 		}
-		Vec3 vel = player.getDeltaMovement();
-		float[] imp = new float[] {(float) vel.x * 10.0f, Math.max(0.8f, (float) vel.y * 8.0f), (float) vel.z * 10.0f};
+		float[] imp;
+		if (serverImpulse != null && serverImpulse.length == 3
+			&& Float.isFinite(serverImpulse[0]) && Float.isFinite(serverImpulse[1]) && Float.isFinite(serverImpulse[2])
+			&& (serverImpulse[0] * serverImpulse[0] + serverImpulse[1] * serverImpulse[1] + serverImpulse[2] * serverImpulse[2]) > 1e-4f) {
+			imp = serverImpulse;
+		} else {
+			Vec3 vel = player.getDeltaMovement();
+			imp = new float[] {(float) vel.x * 10.0f, Math.max(0.8f, (float) vel.y * 8.0f), (float) vel.z * 10.0f};
+		}
 		HUMANOID_RAGDOLL_SOLVER.syncLivePlayerPosture(
 			player.getId(),
 			player.getX(), player.getY(), player.getZ(),

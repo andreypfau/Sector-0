@@ -2,11 +2,12 @@ use sector0_medical::armor_hook::{
     ArmorLoadout, ArmorZonePlate, BallisticHitInput, resolve_armored_hit,
 };
 use sector0_medical::{
-    AnatomicalHit, BodyZone, DEFAULT_BLEEDOUT_S, DRESS_BANDAGE, DRESS_PLASTER, DRESS_SPLINT,
-    DRESS_STAPLES, DRESS_TAMPONADE, DRESS_TOURNIQUET, DamageCause, DismembermentKind, LifeState,
-    LimpMode, MAX_WOUNDS_PER_ZONE, OVERKILL_ZONE_DESTROYED, PlayerMedicalState, WoundKind,
-    apply_anatomical_damage, apply_blacked_leg_sprint_tick, apply_zone_damage,
-    classify_unified_dismemberment, resolve_anatomical_hit, step_medical,
+    AnatomicalBatchHit, AnatomicalHit, BodyZone, DEFAULT_BLEEDOUT_S, DRESS_BANDAGE, DRESS_PLASTER,
+    DRESS_SPLINT, DRESS_STAPLES, DRESS_TAMPONADE, DRESS_TOURNIQUET, DamageCause, DismembermentKind,
+    LifeState, LimpMode, MAX_WOUNDS_PER_ZONE, OVERKILL_ZONE_DESTROYED, PlayerMedicalState,
+    WoundKind, apply_anatomical_damage, apply_anatomical_damage_batch,
+    apply_blacked_leg_sprint_tick, apply_zone_damage, classify_unified_dismemberment,
+    resolve_anatomical_hit, step_medical,
 };
 
 #[test]
@@ -89,8 +90,8 @@ fn extreme_overkill_headshot_destroys_zone_and_spawns_blood_pool() {
     assert_eq!(chip.life_state, LifeState::Alive);
     assert!((state.zone(BodyZone::Head).hp - 28.0).abs() < 1e-4);
 
-    // 145 / 28 = 5.18 >= 5.0 strict zone destruction threshold.
-    let shell = apply_zone_damage(&mut state, BodyZone::Head, 145.0, false);
+    // 180 / 35 = 5.14 >= 5.0 strict zone destruction threshold against base_max_hp.
+    let shell = apply_zone_damage(&mut state, BodyZone::Head, 180.0, false);
     assert_eq!(shell.life_state, LifeState::Dead);
     assert_eq!(
         shell.ragdoll,
@@ -442,4 +443,47 @@ fn active_bleeding_drains_hp_and_can_down_player() {
         "expected bleeding overflow to down low-Thorax player, got {:?}",
         state.life_state
     );
+}
+
+#[test]
+fn worn_down_head_hit_by_small_round_downs_without_decapitation() {
+    let mut state = PlayerMedicalState::default();
+    state.zone_mut(BodyZone::Head).hp = 1.0;
+    let out = apply_anatomical_damage(
+        &mut state,
+        AnatomicalHit::default_for(BodyZone::Head),
+        6.0,
+        DamageCause::Ballistic,
+        7.62,
+        0.0,
+        0.0,
+        0.5,
+    );
+    assert!(matches!(out.life_state, LifeState::Downed { .. }));
+    assert_eq!(out.ragdoll, None);
+}
+
+#[test]
+fn single_blast_batch_thorax_and_head_downs_instead_of_instant_kill() {
+    let mut state = PlayerMedicalState::default();
+    let batch = [
+        AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::Thorax),
+            damage: 90.0,
+            rng_unit: 0.2,
+        },
+        AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::Head),
+            damage: 25.0,
+            rng_unit: 0.3,
+        },
+    ];
+    let out =
+        apply_anatomical_damage_batch(&mut state, &batch, DamageCause::Blast, 0.0, 120.0, 6.0);
+    assert!(
+        matches!(out.life_state, LifeState::Downed { .. }),
+        "single survivable blast batch must leave victim Downed, got {:?}",
+        out.life_state
+    );
+    assert_eq!(out.ragdoll, None);
 }

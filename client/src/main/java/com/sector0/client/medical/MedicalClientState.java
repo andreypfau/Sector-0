@@ -84,6 +84,7 @@ public final class MedicalClientState {
 	public static final int ANIM_VOMIT_BEND = 7;
 
 	private MedicalSessionAck activeSessionAck;
+	private int lastCompletedSessionId;
 	private String statusBanner;
 	private long statusBannerExpiresMs;
 	private int pendingInspectTargetKind = TARGET_SELF;
@@ -109,6 +110,7 @@ public final class MedicalClientState {
 			case ACK_ACCEPTED, ACK_STEP_OK -> activeSessionAck = ack;
 			case ACK_COMPLETED -> {
 				activeSessionAck = null;
+				lastCompletedSessionId = ack.sessionId();
 				showBanner("Процедура завершена", nowMs, 1800L);
 			}
 			case ACK_CANCELLED -> activeSessionAck = null;
@@ -142,6 +144,13 @@ public final class MedicalClientState {
 		return Optional.ofNullable(activeSessionAck);
 	}
 
+	/** Returns and clears the session ID of the most recent server {@code ACK_COMPLETED}, or {@code 0}. */
+	public int consumeCompletedSessionId() {
+		int id = lastCompletedSessionId;
+		lastCompletedSessionId = 0;
+		return id;
+	}
+
 	public void clearActiveSession() {
 		this.activeSessionAck = null;
 	}
@@ -165,6 +174,7 @@ public final class MedicalClientState {
 
 	public void clear() {
 		activeSessionAck = null;
+		lastCompletedSessionId = 0;
 		statusBanner = null;
 		statusBannerExpiresMs = 0L;
 		pendingInspectTargetKind = TARGET_SELF;

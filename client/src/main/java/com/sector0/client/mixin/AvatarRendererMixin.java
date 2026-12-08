@@ -65,19 +65,22 @@ public abstract class AvatarRendererMixin {
 		boolean rightMed = MedicalAssetRegistry.isMedicalOrProvision(rightId);
 		boolean leftMed = MedicalAssetRegistry.isMedicalOrProvision(leftId);
 		PeerMedicalVisualSync peerMed = Sector0ClientMod.worldState().peerMedicalVisual(avatar.getId()).orElse(null);
-		if (rightMed || leftMed || (peerMed != null && peerMed.animKind() != MedicalClientState.ANIM_NONE)) {
+		boolean peerAnimActive = peerMed != null && peerMed.animKind() != MedicalClientState.ANIM_NONE;
+		boolean peerBackpackMed = peerAnimActive && !rightMed && !leftMed
+			&& MedicalAssetRegistry.isMedicalOrProvision(peerMed.heldItemId());
+		if (rightMed || leftMed || peerAnimActive) {
 			int anim = peerMed != null ? peerMed.animKind() : MedicalClientState.ANIM_NONE;
 			HumanoidModel.ArmPose medPose = switch (anim) {
 				case MedicalClientState.ANIM_SELF_EAT_DRINK, MedicalClientState.ANIM_SELF_PILLS -> HumanoidModel.ArmPose.TOOT_HORN;
 				case MedicalClientState.ANIM_SELF_BANDAGE, MedicalClientState.ANIM_SELF_SURGERY,
-					MedicalClientState.ANIM_TREAT_ALLY_KNEEL -> HumanoidModel.ArmPose.CROSSBOW_HOLD;
+					MedicalClientState.ANIM_SELF_INJECT, MedicalClientState.ANIM_TREAT_ALLY_KNEEL -> HumanoidModel.ArmPose.CROSSBOW_HOLD;
 				default -> HumanoidModel.ArmPose.ITEM;
 			};
-			if (rightMed) {
+			if (rightMed || (peerBackpackMed && state.mainArm == HumanoidArm.RIGHT)) {
 				state.rightHandItemState.clear();
 				state.rightArmPose = medPose;
 			}
-			if (leftMed) {
+			if (leftMed || (peerBackpackMed && state.mainArm == HumanoidArm.LEFT)) {
 				state.leftHandItemState.clear();
 				state.leftArmPose = medPose;
 			}

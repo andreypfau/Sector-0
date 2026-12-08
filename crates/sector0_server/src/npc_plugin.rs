@@ -13,9 +13,10 @@ use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::vehicle::{TrackSideDef, VehicleSpec, WheelSide};
 use sector0_medical::{
-    AnatomicalHit, BodyZone, DISMEMBER_BLAST_DIST_M, DISMEMBER_CALIBER_MM, DamageCause,
-    DismembermentKind, LifeState, PlayerMedicalState, apply_anatomical_damage,
-    resolve_anatomical_hit, step_medical,
+    ActivityLevel, AnatomicalBatchHit, AnatomicalHit, BodyZone, DISMEMBER_BLAST_DIST_M,
+    DISMEMBER_CALIBER_MM, DamageCause, DismembermentKind, LifeState, PlayerMedicalState,
+    apply_anatomical_damage, apply_anatomical_damage_batch, resolve_anatomical_hit,
+    step_physiology,
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{NpcPosture, RagdollNpcBatchMsg, RagdollNpcEntry, ServerMessage};
@@ -851,21 +852,30 @@ pub fn apply_blast_splash_to_npc(
                 (BodyZone::Thorax, 0.42),
                 (BodyZone::Head, 0.18),
             ];
-            for (zone, share) in SHARES {
-                let _ = apply_anatomical_damage(
-                    &mut npc.medical,
-                    AnatomicalHit::default_for(zone),
-                    total_dmg * share,
-                    DamageCause::Blast,
-                    0.0,
-                    overpressure_kpa,
-                    eff_dist,
-                    0.25,
-                );
-            }
-            match npc.medical.life_state {
+            let batch_hits: [AnatomicalBatchHit; 6] =
+                SHARES.map(|(zone, share)| AnatomicalBatchHit {
+                    hit: AnatomicalHit::default_for(zone),
+                    damage: total_dmg * share,
+                    rng_unit: 0.25,
+                });
+            let outcome = apply_anatomical_damage_batch(
+                &mut npc.medical,
+                &batch_hits,
+                DamageCause::Blast,
+                0.0,
+                overpressure_kpa,
+                eff_dist,
+            );
+            match outcome.life_state {
                 LifeState::Dead => {
-                    npc.posture = NpcPosture::DeadIntact;
+                    npc.posture = match outcome.ragdoll {
+                        Some(DismembermentKind::Crushed) => NpcPosture::DeadCrushed,
+                        Some(
+                            DismembermentKind::ZoneDestroyed(_)
+                            | DismembermentKind::FullBlastScatter,
+                        ) => NpcPosture::DeadTornOpen,
+                        _ => NpcPosture::DeadIntact,
+                    };
                     npc.anim_progress = 0.0;
                     npc.corpse_age_s = 0.0;
                 }
@@ -1228,7 +1238,15 @@ pub fn step_ragdoll_npcs(
         }
         if !npc.is_dead() {
             let prev_life = npc.medical.life_state;
-            if let Some(kind) = step_medical(&mut npc.medical, dt) {
+            let phys = step_physiology(&mut npc.medical, dt, ActivityLevel::Idle);
+            let died_kind = phys.died.or_else(|| {
+                if npc.medical.life_state == LifeState::Dead && prev_life != LifeState::Dead {
+                    Some(DismembermentKind::IntactRagdoll)
+                } else {
+                    None
+                }
+            });
+            if let Some(kind) = died_kind {
                 npc.corpse_age_s = 0.0;
                 npc.posture = match kind {
                     DismembermentKind::IntactRagdoll => NpcPosture::DeadIntact,

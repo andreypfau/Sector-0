@@ -37,6 +37,9 @@ import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.DetachedTurretSim;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.state.VehicleClientEntity;
 import java.util.HashMap;
 import java.util.List;
@@ -219,6 +222,9 @@ public final class Sector0ParticleEmitter {
 		}
 		for (CorpsePostMortemUpdate upd : worldState.drainPendingCorpseUpdates()) {
 			ragdollSolver.applyPostMortemUpdate(upd);
+		}
+		if ((tickCounter % 3) == 0) {
+			emitMedicalVomitParticles(level, worldState);
 		}
 
 		for (VehicleClientEntity entity : worldState.vehicles()) {
@@ -2661,6 +2667,62 @@ public final class Sector0ParticleEmitter {
 		h = ((h >>> ((h >>> 28) + 4)) ^ h) * 277803737;
 		h = h ^ (h >>> 22);
 		return (h & 0xFFFF) / 65535.0f;
+	}
+
+	private int lastLocalVomitSeq;
+	private int localVomitBurstTicks;
+
+	private void emitMedicalVomitParticles(ClientLevel level, ClientWorldState worldState) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && mc.player != null) {
+			MedicalDetailedState det = worldState.localDetailedMedical().orElse(null);
+			if (det != null) {
+				if (det.vomitEventSeq() != lastLocalVomitSeq) {
+					lastLocalVomitSeq = det.vomitEventSeq();
+					localVomitBurstTicks = 10;
+				}
+				if (localVomitBurstTicks > 0) {
+					localVomitBurstTicks--;
+					spawnVomitBurst(mc.player);
+				}
+			}
+		}
+		int localId = (mc != null && mc.player != null) ? mc.player.getId() : Integer.MIN_VALUE;
+		for (PeerMedicalVisualSync peer : worldState.peerMedicalVisuals().values()) {
+			if (peer.entityId() == localId || peer.animKind() != MedicalClientState.ANIM_VOMIT_BEND) {
+				continue;
+			}
+			Entity ent = level.getEntity(peer.entityId());
+			if (ent != null) {
+				spawnVomitBurst(ent);
+			}
+		}
+	}
+
+	private void spawnVomitBurst(Entity ent) {
+		double yawRad = Math.toRadians(ent.getYRot());
+		double fwdX = -Math.sin(yawRad);
+		double fwdZ = Math.cos(yawRad);
+		double mx = ent.getX() + fwdX * 0.32;
+		double my = ent.getY() + 1.12;
+		double mz = ent.getZ() + fwdZ * 0.32;
+		for (int i = 0; i < 3; i++) {
+			float spreadX = (nextUnit() - 0.5f) * 0.35f;
+			float spreadZ = (nextUnit() - 0.5f) * 0.35f;
+			muzzleBlastPool.spawnBillboard(
+				mx, my, mz,
+				(float) (fwdX * 1.1) + spreadX,
+				-0.6f - nextUnit() * 0.8f,
+				(float) (fwdZ * 1.1) + spreadZ,
+				1.2f, -3.5f,
+				0.07f, 0.14f,
+				(nextUnit() - 0.5f) * 2.0f,
+				0x7A8C38, 0x556426,
+				0.82f, false, false,
+				SpriteKind.SMOKE,
+				0.55f + nextUnit() * 0.25f
+			);
+		}
 	}
 
 	private static int lerpRgb(int c0, int c1, float t) {

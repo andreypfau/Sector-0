@@ -27,10 +27,12 @@ use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
 use sector0_medical::{
-    ActivityLevel, AnatomicalHit, BodyZone, CabContext, DamageCause, DismembermentKind, LifeState,
-    PlayerMedicalState, SessionCommitOutcome, SessionRejectReason, StepCommitKind, TargetRef,
-    TreatmentLedger, apply_anatomical_damage, apply_blacked_leg_sprint_tick,
-    apply_provision_portion, classify_unified_dismemberment, recompute_pain, step_physiology,
+    ActivityLevel, AnatomicalBatchHit, AnatomicalHit, BodyZone, CabContext, DamageCause,
+    DismembermentKind, LifeState, LimpMode, PlayerMedicalState, SessionCommitOutcome,
+    SessionRejectReason, StepCommitKind, TargetRef, TreatmentLedger, apply_anatomical_damage,
+    apply_anatomical_damage_batch, apply_blacked_leg_sprint_tick, apply_provision_portion,
+    classify_unified_dismemberment, decode_blister_param, recompute_pain, required_min_charges,
+    step_physiology,
 };
 use sector0_protocol::messages::{
     BodyZone as ProtoBodyZone, ClientMessage, CorpsePostMortemUpdateMsg, CorpseRagdollMsg,
@@ -180,8 +182,20 @@ pub struct MedicalRuntimeState {
     pub sim_time_s: f32,
     next_corpse_id: u32,
     peer_visuals: HashMap<u32, PeerVisualEntry>,
-    active_inspectors: HashMap<Entity, TargetRef>,
     sync_tick: u32,
+}
+
+/// Shared track-band geometry check for living/downed players and resting player corpses.
+#[inline]
+pub(crate) fn is_point_in_vehicle_track_band(local: glam::Vec3, half: glam::Vec3) -> bool {
+    let track_w = (half.x * 0.42).clamp(0.45, 0.95);
+    let inner_x = (half.x - track_w).max(0.15);
+    let abs_x = local.x.abs();
+    abs_x >= inner_x - 0.20
+        && abs_x <= half.x + 0.25
+        && local.z.abs() <= half.z + 0.25
+        && local.y >= -0.80
+        && local.y <= 1.25
 }
 
 impl MedicalRuntimeState {
@@ -641,9 +655,20 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
             last_pos.0 = Some(transform.translation);
             continue;
         };
-        if med.0.life_state == LifeState::Dead || posture.is_immobilized() {
+        if med.0.life_state == LifeState::Dead {
             if (transform.translation - prev).length_squared() > 1e-8 {
                 transform.set_if_neq(transform.with_translation(prev));
+            }
+            last_pos.0 = Some(transform.translation);
+            continue;
+        }
+        if posture.is_immobilized() {
+            // Lock horizontal movement during knockdown while still allowing gravity to finish mid-air falls.
+            let y = transform.translation.y.min(prev.y);
+            let clamped = DVec3::new(prev.x, y, prev.z);
+            if (transform.translation - clamped).length_squared() > 1e-8 {
+                transform.set_if_neq(transform.with_translation(clamped));
+                tp_state.sync(*transform);
             }
             last_pos.0 = Some(transform.translation);
             continue;
@@ -681,11 +706,12 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
             } else {
                 0.0
             };
-            let clamped = DVec3::new(
-                prev.x + dx * scale,
-                transform.translation.y.min(prev.y + 0.1),
-                prev.z + dz * scale,
-            );
+            let clamped_y = if med.0.limp_mode == LimpMode::BothLegs {
+                transform.translation.y.min(prev.y + 0.1)
+            } else {
+                transform.translation.y
+            };
+            let clamped = DVec3::new(prev.x + dx * scale, clamped_y, prev.z + dz * scale);
             transform.set_if_neq(transform.with_translation(clamped));
             tp_state.sync(*transform);
         }
@@ -819,7 +845,6 @@ fn process_medical_client_packets(
                         if let Some(tref) = target_ref {
                             match tref {
                                 TargetRef::SelfPlayer(_) => {
-                                    runtime.active_inspectors.insert(sender_entity, tref);
                                     let snap = build_inspect_snapshot_msg(0, sender_net_id, &med.0);
                                     send_sector0_to_player(
                                         &mut packets,
@@ -834,7 +859,6 @@ fn process_medical_client_packets(
                                         && (t_tf.translation - sender_pos).length()
                                             <= ALLY_TREAT_MAX_DIST_M
                                     {
-                                        runtime.active_inspectors.insert(sender_entity, tref);
                                         let snap = build_inspect_snapshot_msg(1, tid, &t_med.0);
                                         send_sector0_to_player(
                                             &mut packets,
@@ -854,7 +878,6 @@ fn process_medical_client_packets(
                                             .length()
                                             <= ALLY_TREAT_MAX_DIST_M
                                     {
-                                        runtime.active_inspectors.insert(sender_entity, tref);
                                         let snap = build_inspect_snapshot_msg(2, nid, &npc.medical);
                                         send_sector0_to_player(
                                             &mut packets,
@@ -868,9 +891,6 @@ fn process_medical_client_packets(
                     }
                     1 | 3 => {
                         // Close or CancelProcedure
-                        if req.action == 1 {
-                            runtime.active_inspectors.remove(&sender_entity);
-                        }
                         for cancelled_sid in runtime.ledger.release_medic(sender_net_id) {
                             send_sector0_to_player(
                                 &mut packets,
@@ -939,8 +959,8 @@ fn process_medical_client_packets(
                             );
                             continue;
                         };
-                        let slot_valid = if is_invulnerable_gamemode(gm) {
-                            true
+                        let start_avail_charges: Option<u16> = if is_invulnerable_gamemode(gm) {
+                            Some(u16::MAX)
                         } else {
                             slots
                                 .and_then(|s| {
@@ -950,9 +970,11 @@ fn process_medical_client_packets(
                                         &inv.custom_data,
                                     )
                                 })
-                                .is_some_and(|(id, charges, _)| id == req.item_id && charges >= 1)
+                                .and_then(|(id, charges, _)| {
+                                    (id == req.item_id && charges >= 1).then_some(charges)
+                                })
                         };
-                        if !slot_valid {
+                        let Some(start_avail_charges) = start_avail_charges else {
                             send_sector0_to_player(
                                 &mut packets,
                                 sender_session,
@@ -964,7 +986,7 @@ fn process_medical_client_packets(
                                 }),
                             );
                             continue;
-                        }
+                        };
 
                         let zone = from_proto_zone(req.zone);
                         let (target_ref, target_state_clone) = match req.target_kind {
@@ -1071,6 +1093,20 @@ fn process_medical_client_packets(
                             now,
                         ) {
                             Ok(sess) => {
+                                if start_avail_charges < required_min_charges(sess.mode) {
+                                    let _ = runtime.ledger.release_medic(sender_net_id);
+                                    send_sector0_to_player(
+                                        &mut packets,
+                                        sender_session,
+                                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+                                            session_id: 0,
+                                            status: ACK_REJECTED_INVALID_ITEM,
+                                            required_steps: 0,
+                                            completed_steps: 0,
+                                        }),
+                                    );
+                                    continue;
+                                }
                                 send_sector0_to_player(
                                     &mut packets,
                                     sender_session,
@@ -1338,6 +1374,24 @@ fn process_medical_client_packets(
                             }
                         };
                         if !sender_creative && charges_needed > avail_charges {
+                            let _ = runtime.ledger.release_medic(sender_net_id);
+                            if runtime.clear_peer_visual(sender_net_id)
+                                && let Ok((_, _, _, s_tf, _, _, s_med, s_posture, _, _)) =
+                                    players.get(sender_entity)
+                            {
+                                let vis = build_peer_visual_msg(
+                                    sender_net_id,
+                                    &s_med.0,
+                                    *s_posture,
+                                    runtime.peer_visuals.get(&sender_net_id),
+                                );
+                                broadcast_peer_visual_within_range(
+                                    &mut packets,
+                                    s_tf.translation,
+                                    &peer_positions,
+                                    &vis,
+                                );
+                            }
                             send_sector0_to_player(
                                 &mut packets,
                                 sender_session,
@@ -1351,7 +1405,7 @@ fn process_medical_client_packets(
                             continue;
                         }
                         if !sender_creative && charges_needed > 0 {
-                            let Ok((_, _, gm_ref, _, _, _, _, _, _, slots_ref)) =
+                            let Ok((_, _, gm_ref, s_tf, _, _, s_med, s_posture, _, slots_ref)) =
                                 players.get(sender_entity)
                             else {
                                 continue;
@@ -1359,11 +1413,16 @@ fn process_medical_client_packets(
                             let Some(slots_ref) = slots_ref else {
                                 continue;
                             };
+                            let taken_blister_mask = if step_kind == StepCommitKind::BlisterTake {
+                                decode_blister_param(commit.param_u8).and_then(|(_, m)| m)
+                            } else {
+                                None
+                            };
                             let consumed = consume_slot_charges(
                                 sender_entity,
                                 u16::from(active_sess.item_slot),
                                 charges_needed,
-                                None,
+                                taken_blister_mask,
                                 slots_ref,
                                 gm_ref,
                                 &inv.custom_data,
@@ -1374,6 +1433,21 @@ fn process_medical_client_packets(
                                 &mut commands,
                             );
                             if !consumed {
+                                let _ = runtime.ledger.release_medic(sender_net_id);
+                                if runtime.clear_peer_visual(sender_net_id) {
+                                    let vis = build_peer_visual_msg(
+                                        sender_net_id,
+                                        &s_med.0,
+                                        *s_posture,
+                                        runtime.peer_visuals.get(&sender_net_id),
+                                    );
+                                    broadcast_peer_visual_within_range(
+                                        &mut packets,
+                                        s_tf.translation,
+                                        &peer_positions,
+                                        &vis,
+                                    );
+                                }
                                 send_sector0_to_player(
                                     &mut packets,
                                     sender_session,
@@ -1672,6 +1746,14 @@ fn process_medical_client_packets(
                             }
                         }
                         apply_provision_portion(&mut med.0, kind);
+                        runtime.set_peer_visual(
+                            sender_net_id,
+                            ANIM_SELF_EAT_DRINK,
+                            prov.item_id,
+                            0,
+                            sender_net_id,
+                            Some(3.0),
+                        );
                         send_sector0_to_player(
                             &mut packets,
                             sender_session,
@@ -1766,6 +1848,18 @@ fn process_medical_client_packets(
                         0.0,
                     )),
                 );
+                let respawn_vis = build_peer_visual_msg(
+                    sender_net_id,
+                    &med.0,
+                    *posture,
+                    runtime.peer_visuals.get(&sender_net_id),
+                );
+                broadcast_peer_visual_within_range(
+                    &mut packets,
+                    respawn_pos,
+                    &peer_positions,
+                    &respawn_vis,
+                );
             }
             _ => {}
         }
@@ -1822,8 +1916,7 @@ fn unseat_player(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_player_corpse(
-    commands: &mut Commands,
+fn build_and_broadcast_player_corpse(
     runtime: &mut MedicalRuntimeState,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     sessions: &[PlayerSession],
@@ -1832,7 +1925,7 @@ fn spawn_player_corpse(
     impulse: [f32; 3],
     kind: DismembermentKind,
     spawn_blood_pool: bool,
-) {
+) -> PlayerCorpseEntity {
     let safe_imp = sanitize_impulse(impulse);
     broadcast_sector0(
         packets,
@@ -1867,6 +1960,31 @@ fn spawn_player_corpse(
             impulse: safe_imp,
             event_seq: 1,
         }),
+    );
+    corpse
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_player_corpse(
+    commands: &mut Commands,
+    runtime: &mut MedicalRuntimeState,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    owner_entity_id: u32,
+    pos: DVec3,
+    impulse: [f32; 3],
+    kind: DismembermentKind,
+    spawn_blood_pool: bool,
+) {
+    let corpse = build_and_broadcast_player_corpse(
+        runtime,
+        packets,
+        sessions,
+        owner_entity_id,
+        pos,
+        impulse,
+        kind,
+        spawn_blood_pool,
     );
     commands.spawn(corpse);
 }
@@ -1964,8 +2082,24 @@ pub(crate) fn step_medical_simulation(
         }
     }
 
-    // 1) Process incoming anatomical damage events.
-    for ev in events.read() {
+    // 1) Process incoming anatomical damage events (batching contiguous Blast/Backblast shares per player).
+    let raw_events: Vec<PlayerMedicalDamageEvent> = events.read().copied().collect();
+    let mut pending_corpses: HashMap<u32, PlayerCorpseEntity> = HashMap::new();
+    let mut ev_idx = 0usize;
+    while ev_idx < raw_events.len() {
+        let ev = raw_events[ev_idx];
+        let mut group_end = ev_idx + 1;
+        if matches!(ev.cause, DamageCause::Blast | DamageCause::Backblast) {
+            while group_end < raw_events.len()
+                && raw_events[group_end].player == ev.player
+                && raw_events[group_end].cause == ev.cause
+            {
+                group_end += 1;
+            }
+        }
+        let group = &raw_events[ev_idx..group_end];
+        ev_idx = group_end;
+
         let Ok((
             entity,
             owner,
@@ -1984,23 +2118,54 @@ pub(crate) fn step_medical_simulation(
             continue;
         }
         let prev_life = med.0.life_state;
-        let outcome = apply_anatomical_damage(
-            &mut med.0,
-            ev.hit,
-            ev.damage,
-            ev.cause,
-            ev.caliber_mm,
-            ev.overpressure_kpa,
-            ev.blast_dist_m,
-            0.25,
-        );
+        let prev_posture = *posture;
+        let (outcome, total_damage) = if group.len() > 1 {
+            let batch_hits: Vec<AnatomicalBatchHit> = group
+                .iter()
+                .map(|e| AnatomicalBatchHit {
+                    hit: e.hit,
+                    damage: e.damage,
+                    rng_unit: 0.25,
+                })
+                .collect();
+            let sum_dmg: f32 = group
+                .iter()
+                .filter(|e| e.damage.is_finite() && e.damage > 0.0)
+                .map(|e| e.damage)
+                .sum();
+            (
+                apply_anatomical_damage_batch(
+                    &mut med.0,
+                    &batch_hits,
+                    ev.cause,
+                    ev.caliber_mm,
+                    ev.overpressure_kpa,
+                    ev.blast_dist_m,
+                ),
+                sum_dmg,
+            )
+        } else {
+            (
+                apply_anatomical_damage(
+                    &mut med.0,
+                    ev.hit,
+                    ev.damage,
+                    ev.cause,
+                    ev.caliber_mm,
+                    ev.overpressure_kpa,
+                    ev.blast_dist_m,
+                    0.25,
+                ),
+                ev.damage,
+            )
+        };
         let net_id = player_network_id(owner.0) as u32;
         if !dirty_players.contains(&entity) {
             dirty_players.push(entity);
         }
 
         // Cancel active treatment if player takes significant new trauma (>= 5 dmg).
-        if ev.damage >= 5.0 {
+        if total_damage >= 5.0 {
             for cancelled_sid in runtime.ledger.release_medic(net_id) {
                 send_sector0_to_player(
                     &mut packets,
@@ -2039,8 +2204,10 @@ pub(crate) fn step_medical_simulation(
             if prev_life != LifeState::Dead {
                 kin.dead_elapsed_s = 0.0;
                 *posture = PlayerPostureState::Normal;
-                spawn_player_corpse(
-                    &mut commands,
+                if prev_posture != PlayerPostureState::Normal && !dirty_visuals.contains(&entity) {
+                    dirty_visuals.push(entity);
+                }
+                let corpse = build_and_broadcast_player_corpse(
                     &mut runtime,
                     &mut packets,
                     &sessions,
@@ -2049,6 +2216,43 @@ pub(crate) fn step_medical_simulation(
                     ev.impulse,
                     kind,
                     outcome.spawn_blood_pool,
+                );
+                pending_corpses.insert(net_id, corpse);
+            } else if let Some(pending) = pending_corpses.get_mut(&net_id) {
+                if let Some(upd) = apply_postmortem_corpse_damage(
+                    pending,
+                    ev.hit.zone,
+                    total_damage,
+                    ev.cause,
+                    ev.caliber_mm,
+                    ev.overpressure_kpa,
+                    ev.blast_dist_m,
+                    sanitize_impulse(ev.impulse),
+                ) {
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::CorpsePostMortemUpdate(upd),
+                    );
+                }
+            } else if let Some((_, mut existing_corpse)) = corpses
+                .iter_mut()
+                .find(|(_, c)| c.owner_entity_id == net_id)
+                && let Some(upd) = apply_postmortem_corpse_damage(
+                    &mut existing_corpse,
+                    ev.hit.zone,
+                    total_damage,
+                    ev.cause,
+                    ev.caliber_mm,
+                    ev.overpressure_kpa,
+                    ev.blast_dist_m,
+                    sanitize_impulse(ev.impulse),
+                )
+            {
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::CorpsePostMortemUpdate(upd),
                 );
             }
             for (cancelled_sid, medic_id) in runtime
@@ -2118,6 +2322,9 @@ pub(crate) fn step_medical_simulation(
                 }
             }
         }
+    }
+    for corpse in pending_corpses.into_values() {
+        commands.spawn(corpse);
     }
 
     // 2) Step per-player kinematics (fall damage, blacked-leg sprint drain), posture timers & physiology.
@@ -2318,6 +2525,9 @@ pub(crate) fn step_medical_simulation(
             last_pos.0 = Some(ragdoll_pos);
             kin.prev_sim_pos = Some(ragdoll_pos);
             kin.dead_elapsed_s = 0.0;
+            if *posture != PlayerPostureState::Normal && !dirty_visuals.contains(&entity) {
+                dirty_visuals.push(entity);
+            }
             *posture = PlayerPostureState::Normal;
             spawn_player_corpse(
                 &mut commands,
@@ -2476,11 +2686,7 @@ pub(crate) fn step_medical_simulation(
             let rel = (glam::DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z) - v.chassis.pos)
                 .as_vec3();
             let local = rot.inverse() * rel;
-            if local.x.abs() <= half.x + 0.35
-                && local.z.abs() <= half.z + 0.35
-                && local.y >= -0.8
-                && local.y <= half.y * 2.0 + 0.4
-            {
+            if is_point_in_vehicle_track_band(local, half) {
                 let imp = (v.chassis.vel.as_vec3() * 0.4).to_array();
                 if let Some(upd) = apply_postmortem_corpse_damage(
                     &mut corpse,

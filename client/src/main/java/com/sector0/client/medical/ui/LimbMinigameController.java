@@ -66,6 +66,7 @@ public final class LimbMinigameController {
 	private float stepDwellS;
 	private float stepProgress01;
 	private int lastSweepSign;
+	private double sweepAccumPx;
 	private double angleAccumRad;
 	private boolean hadJerkSlip;
 	private String slipWarningText;
@@ -142,6 +143,7 @@ public final class LimbMinigameController {
 		this.stepDwellS = 0.0f;
 		this.stepProgress01 = 0.0f;
 		this.lastSweepSign = 0;
+		this.sweepAccumPx = 0.0;
 		this.angleAccumRad = 0.0;
 		this.hadJerkSlip = false;
 		this.slipWarningText = null;
@@ -225,10 +227,17 @@ public final class LimbMinigameController {
 		switch (mode) {
 			case BANDAGE_WRAP, SPLINT_STRAPS -> {
 				int sign = dx >= 0.0 ? 1 : -1;
-				if (Math.abs(dx) >= 24.0 && sign != lastSweepSign) {
-					stepProgress01 = Math.min(1.0f, stepProgress01 + (float) (Math.abs(dx) / 110.0));
+				// Accumulate continuous drag travel across frames (60-144 Hz mice emit 3-15 px per event).
+				if (Math.abs(dx) >= 1.0) {
+					if (lastSweepSign != 0 && sign == lastSweepSign && sweepAccumPx < 18.0) {
+						sweepAccumPx += Math.abs(dx) * 0.45;
+					} else {
+						sweepAccumPx += Math.abs(dx);
+					}
+					stepProgress01 = Math.min(1.0f, (float) (sweepAccumPx / 95.0));
 					if (stepProgress01 >= 0.85f && stepDwellS >= MIN_DWELL_WRAP_S) {
 						lastSweepSign = sign;
+						sweepAccumPx = 0.0;
 						int kind = mode == MinigameMode.BANDAGE_WRAP
 							? MedicalClientState.STEP_BANDAGE_WRAP
 							: MedicalClientState.STEP_SPLINT_STRAP;

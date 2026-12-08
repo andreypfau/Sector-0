@@ -505,36 +505,52 @@ public final class HumanoidRagdollSolver {
 	}
 
 	public Optional<HeadCameraSample> sampleHeadCamera(int entityId, float partialTick) {
+		PbdSkeleton skel = null;
+		float yawRad = 0.0f;
+		float getUpFade = 1.0f;
 		LivePlayerRagdoll r = livePlayers.get(entityId);
-		if (r == null) {
+		if (r != null) {
+			skel = r.skeleton;
+			yawRad = r.yawRad;
+			getUpFade = r.posture == POSTURE_GETTING_UP ? (1.0f - r.getUpAlpha) : 1.0f;
+		} else {
+			Iterator<CorpseEntry> desc = corpses.descendingIterator();
+			while (desc.hasNext()) {
+				CorpseEntry c = desc.next();
+				if (c.ownerEntityId == entityId) {
+					skel = c.skeleton;
+					break;
+				}
+			}
+		}
+		if (skel == null) {
 			return Optional.empty();
 		}
 		float alpha = Math.clamp(Float.isFinite(partialTick) ? partialTick : 1.0f, 0.0f, 1.0f);
-		double hx = InterpolationMath.lerp(r.skeleton.prevX[N_HEAD], r.skeleton.x[N_HEAD], alpha);
-		double hy = InterpolationMath.lerp(r.skeleton.prevY[N_HEAD], r.skeleton.y[N_HEAD], alpha);
-		double hz = InterpolationMath.lerp(r.skeleton.prevZ[N_HEAD], r.skeleton.z[N_HEAD], alpha);
-		double cx = InterpolationMath.lerp(r.skeleton.prevX[N_CHEST], r.skeleton.x[N_CHEST], alpha);
-		double cy = InterpolationMath.lerp(r.skeleton.prevY[N_CHEST], r.skeleton.y[N_CHEST], alpha);
-		double cz = InterpolationMath.lerp(r.skeleton.prevZ[N_CHEST], r.skeleton.z[N_CHEST], alpha);
-		double px = InterpolationMath.lerp(r.skeleton.prevX[N_PELVIS], r.skeleton.x[N_PELVIS], alpha);
-		double py = InterpolationMath.lerp(r.skeleton.prevY[N_PELVIS], r.skeleton.y[N_PELVIS], alpha);
-		double pz = InterpolationMath.lerp(r.skeleton.prevZ[N_PELVIS], r.skeleton.z[N_PELVIS], alpha);
+		double hx = InterpolationMath.lerp(skel.prevX[N_HEAD], skel.x[N_HEAD], alpha);
+		double hy = InterpolationMath.lerp(skel.prevY[N_HEAD], skel.y[N_HEAD], alpha);
+		double hz = InterpolationMath.lerp(skel.prevZ[N_HEAD], skel.z[N_HEAD], alpha);
+		double cx = InterpolationMath.lerp(skel.prevX[N_CHEST], skel.x[N_CHEST], alpha);
+		double cy = InterpolationMath.lerp(skel.prevY[N_CHEST], skel.y[N_CHEST], alpha);
+		double cz = InterpolationMath.lerp(skel.prevZ[N_CHEST], skel.z[N_CHEST], alpha);
+		double px = InterpolationMath.lerp(skel.prevX[N_PELVIS], skel.x[N_PELVIS], alpha);
+		double py = InterpolationMath.lerp(skel.prevY[N_PELVIS], skel.y[N_PELVIS], alpha);
+		double pz = InterpolationMath.lerp(skel.prevZ[N_PELVIS], skel.z[N_PELVIS], alpha);
 
 		// Compute torso-to-head axis and lateral tilt for realistic but comfortable +-55 deg clamped roll.
 		float spineX = (float) (hx - px);
 		float spineY = (float) (hy - py);
 		float spineZ = (float) (hz - pz);
 		float spineLen = (float) Math.sqrt(spineX * spineX + spineY * spineY + spineZ * spineZ);
-		float yawDeg = (float) Math.toDegrees(r.yawRad);
+		float yawDeg = (float) Math.toDegrees(yawRad);
 		float pitchDeg = 12.0f;
 		float rollDeg = 0.0f;
 		if (spineLen > 1e-4f) {
 			float upTilt = spineY / spineLen;
 			pitchDeg = Math.clamp((1.0f - upTilt) * 32.0f, -45.0f, 65.0f);
-			float rightX = (float) Math.cos(r.yawRad);
-			float rightZ = -(float) Math.sin(r.yawRad);
+			float rightX = (float) Math.cos(yawRad);
+			float rightZ = -(float) Math.sin(yawRad);
 			float lateral = (spineX * rightX + spineZ * rightZ) / spineLen;
-			float getUpFade = r.posture == POSTURE_GETTING_UP ? (1.0f - r.getUpAlpha) : 1.0f;
 			rollDeg = Math.clamp(lateral * MAX_HEAD_CAMERA_ROLL_DEG * getUpFade, -MAX_HEAD_CAMERA_ROLL_DEG, MAX_HEAD_CAMERA_ROLL_DEG);
 		}
 		if (!Double.isFinite(hx) || !Double.isFinite(hy) || !Double.isFinite(hz)) {
@@ -584,6 +600,7 @@ public final class HumanoidRagdollSolver {
 				break;
 			}
 		}
+		boolean initialBind = false;
 		if (target == null && upd.eventSeq() == 1) {
 			// Initial bind immediately after CorpseRagdoll for ownerEntityId.
 			Iterator<CorpseEntry> desc = corpses.descendingIterator();
@@ -592,6 +609,7 @@ public final class HumanoidRagdollSolver {
 				if (c.corpseId == 0 && c.ownerEntityId == upd.ownerEntityId()) {
 					c.corpseId = upd.corpseId();
 					target = c;
+					initialBind = true;
 					break;
 				}
 			}
@@ -602,11 +620,14 @@ public final class HumanoidRagdollSolver {
 		if (upd.eventSeq() <= target.lastEventSeq && target.lastEventSeq > 0) {
 			return false;
 		}
+		NpcPosture prevPosture = target.posture;
 		target.lastEventSeq = upd.eventSeq();
 		target.posture = upd.posture();
 		int newlyDestroyed = upd.destroyedZonesMask() & ~target.destroyedZonesMask;
 		target.destroyedZonesMask |= upd.destroyedZonesMask();
-		if (upd.posture() == NpcPosture.DEAD_CRUSHED || newlyDestroyed != 0) {
+		boolean escalatedCrush = upd.posture() == NpcPosture.DEAD_CRUSHED
+			&& !(initialBind && prevPosture == NpcPosture.DEAD_CRUSHED);
+		if (escalatedCrush || newlyDestroyed != 0) {
 			target.skeleton.applyImpulse(upd.impulse()[0], upd.impulse()[1], upd.impulse()[2], upd.corpseId());
 			target.spawnGibs(
 				target.skeleton.x[N_PELVIS],

@@ -511,12 +511,20 @@ public final class EquipmentWorldRenderer {
 		String offId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
 		PeerRadioVisual peer = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
 
-		// Render held medical/provision 3D items in 3rd-person hands.
-		if (MedicalAssetRegistry.isMedicalOrProvision(mainId)) {
-			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.RIGHT, mainId, nowMs);
+		// Render held medical/provision 3D items in 3rd-person hands (including backpack items during active peer anim).
+		PeerMedicalVisualSync peerMed = Sector0ClientMod.worldState().peerMedicalVisual(state.id).orElse(null);
+		int peerAnim = peerMed != null ? peerMed.animKind() : MedicalClientState.ANIM_NONE;
+		boolean renderedRightMed = MedicalAssetRegistry.isMedicalOrProvision(mainId);
+		boolean renderedLeftMed = MedicalAssetRegistry.isMedicalOrProvision(offId);
+		if (renderedRightMed) {
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.RIGHT, mainId, peerAnim, nowMs);
 		}
-		if (MedicalAssetRegistry.isMedicalOrProvision(offId)) {
-			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.LEFT, offId, nowMs);
+		if (renderedLeftMed) {
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.LEFT, offId, peerAnim, nowMs);
+		}
+		if (!renderedRightMed && !renderedLeftMed && peerAnim != MedicalClientState.ANIM_NONE
+			&& MedicalAssetRegistry.isMedicalOrProvision(peerMed.heldItemId())) {
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, state.mainArm, peerMed.heldItemId(), peerAnim, nowMs);
 		}
 
 		boolean hasJammer = EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(mainId)
@@ -660,6 +668,7 @@ public final class EquipmentWorldRenderer {
 		AvatarRenderState state,
 		HumanoidArm arm,
 		String itemId,
+		int peerAnimKind,
 		long nowMs
 	) {
 		MedicalModelAssets med = Sector0ClientMod.medicalAssetRegistry().tryGetByItemId(itemId).orElse(null);
@@ -667,7 +676,8 @@ public final class EquipmentWorldRenderer {
 			return;
 		}
 		float animTime = (nowMs & 0xFFFFFL) * 0.001f;
-		Map<String, BoneMotion> motions = med.animations().sampleAll("idle", animTime);
+		String clip = pickMedicalClip(med, itemId, peerAnimKind);
+		Map<String, BoneMotion> motions = med.animations().sampleAll(clip, animTime);
 		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
 		poseStack.pushPose();
 		model.translateToHand(state, arm, poseStack);
@@ -677,6 +687,22 @@ public final class EquipmentWorldRenderer {
 		poseStack.scale(0.85f, 0.85f, 0.85f);
 		submitMedicalGeoModel(poseStack, collector, med, boneMats, packedLight);
 		poseStack.popPose();
+	}
+
+	private static String pickMedicalClip(MedicalModelAssets med, String itemId, int peerAnimKind) {
+		if (peerAnimKind == MedicalClientState.ANIM_NONE) {
+			return "idle";
+		}
+		String preferred = switch (peerAnimKind) {
+			case MedicalClientState.ANIM_SELF_INJECT -> "uncap_inject";
+			case MedicalClientState.ANIM_SELF_EAT_DRINK ->
+				(MedicalAssetRegistry.ID_CANTEEN_WATER.equals(itemId) || MedicalAssetRegistry.ID_ENERGY_DRINK.equals(itemId))
+					? "drink"
+					: "eat";
+			case MedicalClientState.ANIM_SELF_PILLS -> "pop";
+			default -> "use";
+		};
+		return med.animations().findClip(preferred).isPresent() ? preferred : "idle";
 	}
 
 	private static void submitThirdPersonBodyDressings(

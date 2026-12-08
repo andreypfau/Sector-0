@@ -473,25 +473,25 @@ fn apply_backblast_to_npc(npc: &mut RagdollNpc, hit: BackblastHit, dir_unit: gla
     }
     let base = hit.damage.max(0.0);
     let op = (base * 4.0).min(450.0);
-    let _ = sector0_medical::apply_anatomical_damage(
+    let batch_hits = [
+        sector0_medical::AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::Thorax),
+            damage: base * 1.40,
+            rng_unit: 0.25,
+        },
+        sector0_medical::AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::Head),
+            damage: base * 0.75,
+            rng_unit: 0.25,
+        },
+    ];
+    let outcome = sector0_medical::apply_anatomical_damage_batch(
         &mut npc.medical,
-        AnatomicalHit::default_for(BodyZone::Thorax),
-        base * 1.40,
+        &batch_hits,
         DamageCause::Backblast,
         0.0,
         op,
         hit.dist_m,
-        0.25,
-    );
-    let outcome = sector0_medical::apply_anatomical_damage(
-        &mut npc.medical,
-        AnatomicalHit::default_for(BodyZone::Head),
-        base * 0.60,
-        DamageCause::Backblast,
-        0.0,
-        op,
-        hit.dist_m,
-        0.25,
     );
     let raw_horiz = glam::Vec3::new(dir_unit.x, 0.0, dir_unit.z);
     let horiz_dir = if raw_horiz.length_squared() > 1e-6 {

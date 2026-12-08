@@ -3593,7 +3593,7 @@ fn ragdoll_npc_zone_diverse_shooting_and_track_runover_deaths() {
     // Under the unified Tarkov 440 HP anatomical model, limb/stomach hits require sustained bursts to kill.
     let mut stomach_victim = RagdollNpc::new(901, glam::DVec3::new(0.0, ground_y, 0.0), 0.0);
     let mut leg_victim = RagdollNpc::new(902, glam::DVec3::new(0.0, ground_y, 0.0), 0.0);
-    for _ in 0..16 {
+    for _ in 0..24 {
         if stomach_victim.posture != NpcPosture::DeadIntact {
             sector0_server::npc_plugin::apply_projectile_hit_to_npc(
                 &mut stomach_victim,

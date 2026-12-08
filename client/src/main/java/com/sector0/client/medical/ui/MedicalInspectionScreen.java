@@ -139,7 +139,13 @@ public final class MedicalInspectionScreen extends Screen {
 		}
 
 		// Reconcile server MedicalSessionAck
-		MedicalSessionAck ack = Sector0ClientMod.medicalClientState().activeSessionAck().orElse(null);
+		MedicalClientState medState = Sector0ClientMod.medicalClientState();
+		int completedSid = medState.consumeCompletedSessionId();
+		if (completedSid > 0 && completedSid == minigame.sessionId()) {
+			Sector0ClientMod.medicalHintProfile().recordProcedureCompleted(minigame.currentHintKey());
+			minigame.syncServerProgress(minigame.requiredSteps(), minigame.requiredSteps());
+		}
+		MedicalSessionAck ack = medState.activeSessionAck().orElse(null);
 		if (pendingStart != null && ack != null && ack.sessionId() > 0 && ack.status() == MedicalClientState.ACK_ACCEPTED) {
 			minigame.startSession(
 				ack.sessionId(),
@@ -154,8 +160,7 @@ public final class MedicalInspectionScreen extends Screen {
 			);
 			pendingStart = null;
 		} else if (minigame.isActive() && ack == null) {
-			// Server completed or cancelled the session cleanly; record hint completion and stay open!
-			Sector0ClientMod.medicalHintProfile().recordProcedureCompleted(minigame.currentHintKey());
+			// Server cancelled or rejected the session cleanly (completion handled above via ACK_COMPLETED).
 			minigame.syncServerProgress(minigame.requiredSteps(), minigame.requiredSteps());
 		} else if (minigame.isActive() && ack != null && ack.sessionId() == minigame.sessionId()) {
 			minigame.syncServerProgress(ack.completedSteps(), ack.requiredSteps());
@@ -390,11 +395,14 @@ public final class MedicalInspectionScreen extends Screen {
 			return true;
 		}
 
-		// Side tray click / drag start
+		// Side tray click / drag start (allow syringes to be dragged onto any limb before releasing!)
 		if (tray.isInside(mx, my)) {
 			TrayItemCard clicked = tray.handleMouseClick(mx, my, lastTrayCards);
 			if (clicked != null && !clicked.disabledByEnclosedCab()) {
-				handleTrayCardActivation(clicked.entry());
+				String id = clicked.entry().itemId();
+				if (MedicalAssetRegistry.isProvisionItem(id) || MedicalAssetRegistry.isBlisterItem(id)) {
+					handleTrayCardActivation(clicked.entry());
+				}
 			}
 			return true;
 		}
@@ -469,6 +477,10 @@ public final class MedicalInspectionScreen extends Screen {
 				tryStartLimbProcedure(dropped, dropZone, woundId);
 				return true;
 			}
+		} else if (dropped != null && MedicalAssetRegistry.isSyringeItem(dropped.itemId())) {
+			// Click-without-drag inside tray opens syringe dose screen targeting focused zone (or left arm).
+			handleTrayCardActivation(dropped);
+			return true;
 		}
 		return super.mouseReleased(event);
 	}
@@ -523,7 +535,7 @@ public final class MedicalInspectionScreen extends Screen {
 			}
 			tray.clearDrag();
 			if (this.minecraft != null) {
-				this.minecraft.gui.setScreen(new BlisterPackScreen(entry.slot(), id, mask));
+				this.minecraft.gui.setScreen(new BlisterPackScreen(entry.slot(), id, mask, this));
 			}
 			return;
 		}

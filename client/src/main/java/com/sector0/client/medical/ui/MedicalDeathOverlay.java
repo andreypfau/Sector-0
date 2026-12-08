@@ -11,7 +11,9 @@ import java.util.Objects;
 import java.util.function.Consumer;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.KeyEvent;
 import net.minecraft.network.chat.Component;
 
 /**
@@ -56,6 +58,15 @@ public final class MedicalDeathOverlay extends Screen {
 	@Override
 	public boolean shouldCloseOnEsc() {
 		return false;
+	}
+
+	@Override
+	public boolean keyPressed(KeyEvent event) {
+		if (event != null && event.isEscape() && this.minecraft != null) {
+			this.minecraft.gui.setScreen(new PauseScreen(true));
+			return true;
+		}
+		return super.keyPressed(event);
 	}
 
 	@Override

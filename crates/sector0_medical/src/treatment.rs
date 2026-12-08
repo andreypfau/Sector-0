@@ -413,12 +413,57 @@ fn classify_session_mode(
     }
 }
 
+/// High bit in `StepCommitKind::BlisterTake`'s `param_u8` indicates a 6-bit cell bitmask (`0x01..=0x3F`).
+pub const BLISTER_MASK_FLAG: u8 = 0x80;
+
+/// Decodes `BlisterTake` wire `param_u8` into `(pill_count, explicit_6bit_cell_mask)`.
+#[must_use]
+pub fn decode_blister_param(param_u8: u8) -> Option<(u8, Option<u8>)> {
+    if (param_u8 & BLISTER_MASK_FLAG) != 0 {
+        let mask = param_u8 & 0x3F;
+        let count = mask.count_ones() as u8;
+        if count == 0 || count > 6 {
+            return None;
+        }
+        Some((count, Some(mask)))
+    } else if (1..=6).contains(&param_u8) {
+        Some((param_u8, None))
+    } else {
+        None
+    }
+}
+
+/// Minimum charges required upfront to start a procedure mode without stalling at the final step.
+#[must_use]
+pub const fn required_min_charges(mode: SessionMode) -> u16 {
+    match mode {
+        SessionMode::IfakReviveDowned => IFAK_REVIVE_TOTAL_CHARGE,
+        SessionMode::IfakTorsoTamponade => IFAK_TAMPONADE_TOTAL_CHARGE,
+        _ => 1,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ZoneLockTarget {
+    Player(u32),
+    Npc(u32),
+}
+
+impl ZoneLockTarget {
+    const fn from_target(target: TargetRef) -> Self {
+        match target {
+            TargetRef::SelfPlayer(id) | TargetRef::AllyPlayer(id) => Self::Player(id),
+            TargetRef::RagdollNpc(id) => Self::Npc(id),
+        }
+    }
+}
+
 /// Server-authoritative registry of active medical treatment sessions and per-zone locks.
 #[derive(Debug, Clone, Default)]
 pub struct TreatmentLedger {
     next_session_id: u32,
     sessions: HashMap<u32, ActiveSession>,
-    zone_locks: HashMap<(TargetRef, BodyZone), u32>,
+    zone_locks: HashMap<(ZoneLockTarget, BodyZone), u32>,
 }
 
 impl TreatmentLedger {
@@ -469,8 +514,9 @@ impl TreatmentLedger {
             medic_state.weapon_mods.med_procedure_speed_mult,
         )?;
 
-        // Check concurrent zone lock (another medic already treating this target+zone).
-        if let Some(&existing_sid) = self.zone_locks.get(&(target, zone))
+        // Check concurrent zone lock (another medic already treating this target+zone, regardless of self vs ally).
+        let lock_key = (ZoneLockTarget::from_target(target), zone);
+        if let Some(&existing_sid) = self.zone_locks.get(&lock_key)
             && let Some(existing) = self.sessions.get(&existing_sid)
             && existing.medic_id != medic_id
         {
@@ -499,7 +545,7 @@ impl TreatmentLedger {
             last_step_time_s: now_s,
         };
         self.sessions.insert(sid, session);
-        self.zone_locks.insert((target, zone), sid);
+        self.zone_locks.insert(lock_key, sid);
         Ok(session)
     }
 
@@ -556,9 +602,7 @@ impl TreatmentLedger {
                     return Err(SessionRejectReason::InvalidItemOrTarget);
                 }
                 let z = target_state.zone_mut(session.zone);
-                if session.wound_id > 0 {
-                    let _ = z.remove_wound_by_id(session.wound_id);
-                } else {
+                if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
                     let _ = z.remove_first_wound_of_kind(WoundKind::LightBleed);
                 }
                 z.dressings_mask |= DRESS_PLASTER;
@@ -570,9 +614,7 @@ impl TreatmentLedger {
                 }
                 if expected_index >= session.required_steps {
                     let z = target_state.zone_mut(session.zone);
-                    if session.wound_id > 0 {
-                        let _ = z.remove_wound_by_id(session.wound_id);
-                    } else {
+                    if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
                         let _ = z.remove_first_wound_of_kind(WoundKind::LightBleed);
                     }
                     z.dressings_mask |= DRESS_BANDAGE;
@@ -585,9 +627,7 @@ impl TreatmentLedger {
                 }
                 if expected_index >= session.required_steps {
                     let z = target_state.zone_mut(session.zone);
-                    if session.wound_id > 0 {
-                        let _ = z.remove_wound_by_id(session.wound_id);
-                    } else {
+                    if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
                         let _ = z.remove_first_wound_of_kind(WoundKind::HeavyBleed);
                     }
                     z.dressings_mask |= DRESS_TAMPONADE;
@@ -606,9 +646,7 @@ impl TreatmentLedger {
                 }
                 if is_final {
                     let z = target_state.zone_mut(session.zone);
-                    if session.wound_id > 0 {
-                        let _ = z.remove_wound_by_id(session.wound_id);
-                    } else {
+                    if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
                         let _ = z.remove_first_wound_of_kind(WoundKind::HeavyBleed);
                     }
                     z.dressings_mask |= DRESS_TOURNIQUET;
@@ -621,9 +659,7 @@ impl TreatmentLedger {
                 }
                 if expected_index >= session.required_steps {
                     let z = target_state.zone_mut(session.zone);
-                    if session.wound_id > 0 {
-                        let _ = z.remove_wound_by_id(session.wound_id);
-                    } else {
+                    if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
                         let _ = z.remove_first_wound_of_kind(WoundKind::Fracture);
                     }
                     z.dressings_mask |= DRESS_SPLINT;
@@ -689,19 +725,21 @@ impl TreatmentLedger {
                     if step_kind != StepCommitKind::CmsExtract {
                         return Err(SessionRejectReason::InvalidItemOrTarget);
                     }
-                    let _ = target_state
+                    let extracted = target_state
                         .zone_mut(session.zone)
-                        .remove_first_wound_of_kind(WoundKind::LodgedShrapnel);
+                        .remove_first_wound_of_kind(WoundKind::LodgedShrapnel)
+                        .is_some();
                     mark_shrapnel_extracted = true;
+                    // Charge the CMS kit use on extraction so aborting before stapling cannot extract shrapnel for free.
+                    consume_charges = u16::from(extracted);
                 } else {
                     if step_kind != StepCommitKind::CmsStaple {
                         return Err(SessionRejectReason::InvalidItemOrTarget);
                     }
-                    if expected_index >= session.required_steps {
-                        if !target_state.zone_mut(session.zone).apply_cms_surgery() {
-                            return Err(SessionRejectReason::InvalidItemOrTarget);
-                        }
-                        consume_charges = 1;
+                    if expected_index >= session.required_steps
+                        && !target_state.zone_mut(session.zone).apply_cms_surgery()
+                    {
+                        return Err(SessionRejectReason::InvalidItemOrTarget);
                     }
                 }
             }
@@ -717,16 +755,19 @@ impl TreatmentLedger {
                 }
             }
             SessionMode::BlisterOral => {
-                if step_kind != StepCommitKind::BlisterTake || param_u8 == 0 || param_u8 > 6 {
+                if step_kind != StepCommitKind::BlisterTake {
                     return Err(SessionRejectReason::InvalidItemOrTarget);
                 }
+                let Some((pill_count, _)) = decode_blister_param(param_u8) else {
+                    return Err(SessionRejectReason::InvalidItemOrTarget);
+                };
                 let drug = match session.item {
                     MedItemKind::AnalginBlister => BlisterDrug::Analgin,
                     MedItemKind::CharcoalBlister => BlisterDrug::Charcoal,
                     _ => return Err(SessionRejectReason::InvalidItemOrTarget),
                 };
-                apply_blister_pills(target_state, drug, param_u8);
-                consume_charges = u16::from(param_u8);
+                apply_blister_pills(target_state, drug, pill_count);
+                consume_charges = u16::from(pill_count);
             }
             SessionMode::SyringeDose => {
                 if step_kind != StepCommitKind::SyringeInject
@@ -802,10 +843,11 @@ impl TreatmentLedger {
     /// Cancels every active session targeting `target` (e.g. when target dies mid-treatment).
     /// Returns `(session_id, medic_id)` pairs so the server can notify each medic.
     pub fn cancel_sessions_for_target(&mut self, target: TargetRef) -> Vec<(u32, u32)> {
+        let wanted = ZoneLockTarget::from_target(target);
         let pairs: Vec<(u32, u32)> = self
             .sessions
             .values()
-            .filter(|s| s.target == target)
+            .filter(|s| ZoneLockTarget::from_target(s.target) == wanted)
             .map(|s| (s.session_id, s.medic_id))
             .collect();
         for &(sid, _) in &pairs {
@@ -816,8 +858,9 @@ impl TreatmentLedger {
 
     fn remove_session(&mut self, session_id: u32) -> Option<ActiveSession> {
         let removed = self.sessions.remove(&session_id)?;
-        if self.zone_locks.get(&(removed.target, removed.zone)) == Some(&session_id) {
-            self.zone_locks.remove(&(removed.target, removed.zone));
+        let lock_key = (ZoneLockTarget::from_target(removed.target), removed.zone);
+        if self.zone_locks.get(&lock_key) == Some(&session_id) {
+            self.zone_locks.remove(&lock_key);
         }
         Some(removed)
     }

@@ -383,8 +383,8 @@ pub fn apply_anatomical_damage(
         };
     }
 
-    let current_hp = state.zone(hit.zone).hp.max(0.0);
-    let overkill_ratio = damage / current_hp.max(1.0);
+    let base_max_hp = state.zone(hit.zone).base_max_hp.max(1.0);
+    let overkill_ratio = damage / base_max_hp;
     let downed_bleedout = match state.life_state {
         LifeState::Downed { bleedout_s } => Some(bleedout_s),
         LifeState::Alive | LifeState::Dead => None,
@@ -479,6 +479,198 @@ pub fn apply_anatomical_damage(
             };
         }
 
+        state.life_state = LifeState::Downed {
+            bleedout_s: DEFAULT_BLEEDOUT_S,
+        };
+        state.recompute_modifiers();
+        return MedicalDamageOutcome {
+            life_state: state.life_state,
+            ragdoll: None,
+            spawn_blood_pool: false,
+        };
+    }
+
+    state.recompute_modifiers();
+    MedicalDamageOutcome {
+        life_state: LifeState::Alive,
+        ragdoll: None,
+        spawn_blood_pool: false,
+    }
+}
+
+/// One anatomical zone share inside a simultaneous multi-zone event (blast / backblast).
+#[derive(Debug, Clone, Copy)]
+pub struct AnatomicalBatchHit {
+    pub hit: AnatomicalHit,
+    pub damage: f32,
+    pub rng_unit: f32,
+}
+
+fn dismember_severity_rank(kind: DismembermentKind) -> u8 {
+    match kind {
+        DismembermentKind::IntactRagdoll => 0,
+        DismembermentKind::ZoneDestroyed(_) => 1,
+        DismembermentKind::Crushed => 2,
+        DismembermentKind::FullBlastScatter => 3,
+    }
+}
+
+/// Applies all zone shares of a single simultaneous explosion/backblast and evaluates
+/// `Alive -> Downed -> Dead` transitions once after the whole batch, preventing the `Head`
+/// share of the same blast from finishing off a target whose `Thorax` just went to `Downed`.
+pub fn apply_anatomical_damage_batch(
+    state: &mut PlayerMedicalState,
+    hits: &[AnatomicalBatchHit],
+    cause: DamageCause,
+    caliber_mm: f32,
+    overpressure_kpa: f32,
+    blast_dist_m: f32,
+) -> MedicalDamageOutcome {
+    if !hits.iter().any(|e| e.damage.is_finite() && e.damage > 0.0) {
+        return MedicalDamageOutcome {
+            life_state: state.life_state,
+            ragdoll: None,
+            spawn_blood_pool: false,
+        };
+    }
+
+    if state.life_state == LifeState::Dead {
+        let mut worst = DismembermentKind::IntactRagdoll;
+        for entry in hits {
+            if !entry.damage.is_finite() || entry.damage <= 0.0 {
+                continue;
+            }
+            let base_hp = state.zone(entry.hit.zone).base_max_hp.max(1.0);
+            let kind = classify_unified_dismemberment(
+                entry.hit.zone,
+                entry.damage / base_hp,
+                cause,
+                caliber_mm,
+                overpressure_kpa,
+                blast_dist_m,
+            );
+            if dismember_severity_rank(kind) > dismember_severity_rank(worst) {
+                worst = kind;
+            }
+        }
+        let escalated = worst != DismembermentKind::IntactRagdoll;
+        return MedicalDamageOutcome {
+            life_state: LifeState::Dead,
+            ragdoll: escalated.then_some(worst),
+            spawn_blood_pool: escalated,
+        };
+    }
+
+    let downed_bleedout = match state.life_state {
+        LifeState::Downed { bleedout_s } => Some(bleedout_s),
+        LifeState::Alive | LifeState::Dead => None,
+    };
+
+    let mut total_damage = 0.0_f32;
+    let mut any_instant_death = false;
+    let mut any_massive_trauma = false;
+    let mut any_lethal_followup = false;
+    let mut worst_kind = DismembermentKind::IntactRagdoll;
+
+    for entry in hits {
+        if !entry.damage.is_finite() || entry.damage <= 0.0 {
+            continue;
+        }
+        let damage = entry.damage;
+        let hit = entry.hit;
+        total_damage += damage;
+        let base_max_hp = state.zone(hit.zone).base_max_hp.max(1.0);
+        let overkill_ratio = damage / base_max_hp;
+
+        let prev_hp = state.zone(hit.zone).hp;
+        state.zone_mut(hit.zone).hp = (prev_hp - damage).max(0.0);
+        generate_cause_wounds(state, hit, damage, cause, caliber_mm, entry.rng_unit);
+        let excess = (damage - prev_hp).max(0.0);
+        if excess > 0.0 {
+            propagate_overflow(state, hit.zone, excess);
+        }
+
+        let shock = (damage / 55.0).clamp(0.18, 0.80);
+        state.pain_shock_01 = state.pain_shock_01.max(shock);
+
+        let kind = classify_unified_dismemberment(
+            hit.zone,
+            overkill_ratio,
+            cause,
+            caliber_mm,
+            overpressure_kpa,
+            blast_dist_m,
+        );
+        if dismember_severity_rank(kind) > dismember_severity_rank(worst_kind) {
+            worst_kind = kind;
+        }
+
+        if damage >= state.zone(hit.zone).max_hp * OVERKILL_INSTANT_DEATH
+            || cause == DamageCause::TrackCrush
+        {
+            any_massive_trauma = true;
+        }
+        if overkill_ratio >= OVERKILL_INSTANT_DEATH
+            || cause == DamageCause::TrackCrush
+            || (cause == DamageCause::Blast
+                && overpressure_kpa >= DISMEMBER_OVERPRESSURE_KPA
+                && blast_dist_m <= DISMEMBER_BLAST_DIST_M)
+        {
+            any_instant_death = true;
+        }
+        if hit.zone.is_vital()
+            || state.zone(hit.zone).hp <= 0.0
+            || overkill_ratio >= OVERKILL_INSTANT_DEATH
+            || cause == DamageCause::TrackCrush
+        {
+            any_lethal_followup = true;
+        }
+    }
+
+    if let Some(bleedout_s) = downed_bleedout {
+        if any_lethal_followup || total_damage >= DOWNED_FINISH_DAMAGE || state.total_hp() <= 0.0 {
+            state.life_state = LifeState::Dead;
+            state.recompute_modifiers();
+            return MedicalDamageOutcome {
+                life_state: LifeState::Dead,
+                ragdoll: Some(worst_kind),
+                spawn_blood_pool: true,
+            };
+        }
+        let remaining = (bleedout_s - total_damage * 0.25).max(0.0);
+        if remaining <= 0.0 {
+            state.life_state = LifeState::Dead;
+            state.recompute_modifiers();
+            return MedicalDamageOutcome {
+                life_state: LifeState::Dead,
+                ragdoll: Some(DismembermentKind::IntactRagdoll),
+                spawn_blood_pool: true,
+            };
+        }
+        state.life_state = LifeState::Downed {
+            bleedout_s: remaining,
+        };
+        state.recompute_modifiers();
+        return MedicalDamageOutcome {
+            life_state: state.life_state,
+            ragdoll: None,
+            spawn_blood_pool: false,
+        };
+    }
+
+    let vital_depleted = vital_zones_depleted(state);
+    let both_vitals_zeroed =
+        state.zone(BodyZone::Head).hp <= 0.0 && state.zone(BodyZone::Thorax).hp <= 0.0;
+    if vital_depleted || any_massive_trauma {
+        if any_instant_death || both_vitals_zeroed {
+            state.life_state = LifeState::Dead;
+            state.recompute_modifiers();
+            return MedicalDamageOutcome {
+                life_state: LifeState::Dead,
+                ragdoll: Some(worst_kind),
+                spawn_blood_pool: true,
+            };
+        }
         state.life_state = LifeState::Downed {
             bleedout_s: DEFAULT_BLEEDOUT_S,
         };
