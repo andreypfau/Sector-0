@@ -8,9 +8,9 @@ import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.radio.EquipmentWorldRenderer;
-import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavSignalShaderBridge;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.List;
@@ -33,11 +33,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(GameRenderer.class)
 public abstract class GameRendererMixin {
-	private static final Identifier FLIR_POST_EFFECT =
-		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "flir");
-	private static final Identifier NVG_POST_EFFECT =
-		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "nvg");
-
 	@Shadow
 	@Final
 	private Minecraft minecraft;
@@ -53,42 +48,44 @@ public abstract class GameRendererMixin {
 
 	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("TAIL"))
 	private void sector0$applyOpticsPostEffect(DeltaTracker deltaTracker, CallbackInfo ci) {
-		boolean flirActive = false;
-		boolean nvgActive = false;
+		if (this.minecraft.level == null) {
+			return;
+		}
 		boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
-		boolean uavCamActive = UavCameraState.shared().isActive();
-		if (!strategicActive && Sector0ClientMod.worldState().localSeat().isPresent()) {
+		boolean seated = Sector0ClientMod.worldState().localSeat().isPresent();
+		boolean seatFlirActive = false;
+		boolean seatNvgActive = false;
+		if (!strategicActive && seated) {
 			OpticsState optics = Sector0ClientMod.opticsState();
 			OpticDef activeOptic = Sector0ClientMod.inputController().currentOptic().orElse(null);
 			if (optics.isFlirActive() && OpticPostEffectController.flirProfile(activeOptic).flirAvailable()) {
-				flirActive = true;
-				if (!this.requestedPostEffects.contains(FLIR_POST_EFFECT)) {
-					this.requestedPostEffects.add(FLIR_POST_EFFECT);
-				}
+				seatFlirActive = true;
 			} else if (optics.isNvgActive()) {
-				nvgActive = true;
-				if (!this.requestedPostEffects.contains(NVG_POST_EFFECT)) {
-					this.requestedPostEffects.add(NVG_POST_EFFECT);
-				}
-			}
-		} else if (!strategicActive && uavCamActive && UavCameraState.shared().isFlirActive()) {
-			flirActive = true;
-			if (!this.requestedPostEffects.contains(FLIR_POST_EFFECT)) {
-				this.requestedPostEffects.add(FLIR_POST_EFFECT);
+				seatNvgActive = true;
 			}
 		}
-		if (this.minecraft.level != null) {
-			Identifier cinema = Sector0ShaderBridge.resolveActivePostEffect(this.minecraft, flirActive, nvgActive);
-			if (cinema != null && !this.requestedPostEffects.contains(cinema)) {
-				this.requestedPostEffects.add(cinema);
+		boolean uavCamActive = UavCameraState.shared().isActive();
+		boolean uavFlirActive = uavCamActive && UavCameraState.shared().isFlirActive();
+		boolean concussionActive = !strategicActive && !uavCamActive && ConcussionController.shared().hasAnyPostEffect();
+
+		List<Identifier> effects = UavSignalShaderBridge.resolveLivePostEffects(
+			this.minecraft,
+			strategicActive,
+			seated,
+			seatFlirActive,
+			seatNvgActive,
+			uavCamActive,
+			uavFlirActive,
+			concussionActive
+		);
+		for (Identifier id : effects) {
+			if (!this.requestedPostEffects.contains(id)) {
+				this.requestedPostEffects.add(id);
 			}
-			// Chain standalone concussion/glare post-effect only while active (zero extra FBO when idle).
-			if (!strategicActive && !uavCamActive && ConcussionController.shared().hasAnyPostEffect()) {
-				Identifier conc = Sector0ShaderBridge.resolveConcussionFallbackPostEffect(this.minecraft, flirActive, nvgActive);
-				if (conc != null && !this.requestedPostEffects.contains(conc)) {
-					this.requestedPostEffects.add(conc);
-				}
-			}
+		}
+		if (!strategicActive && uavCamActive && effects.contains(UavSignalShaderBridge.UAV_SIGNAL_POST_EFFECT_ID)) {
+			this.requestedPostEffects.remove(UavSignalShaderBridge.UAV_SIGNAL_POST_EFFECT_ID);
+			this.requestedPostEffects.add(UavSignalShaderBridge.UAV_SIGNAL_POST_EFFECT_ID);
 		}
 	}
 

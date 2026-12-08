@@ -44,8 +44,10 @@ import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.UavAssetRegistry;
 import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavHudOverlay;
 import com.sector0.client.uav.UavLauncherControlScreen;
 import com.sector0.client.uav.UavMissionScreen;
+import com.sector0.client.uav.UavSignalShaderBridge;
 import com.sector0.client.uav.UavWorkbenchPipRenderer;
 import com.sector0.client.uav.UavWorkbenchScreen;
 import com.sector0.client.vfx.BlastWaveScheduler;
@@ -485,6 +487,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			stratCam.clearSavedPlan();
 			UavMissionScreen.clearAllSavedPlans();
 			UavCameraState.shared().reset();
+			UavHudOverlay.clearMatrices();
 			clearLocalPreppedDroneConfig();
 		});
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
@@ -544,6 +547,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			RADIO_UDP_CLIENT.close();
 			RADIO_AUDIO_MIXER.clear();
 			Sector0ShaderBridge.close();
+			UavSignalShaderBridge.close();
 			SATELLITE_TILE_CACHE.close();
 		});
 		QaBridgeServer.startIfEnabled();

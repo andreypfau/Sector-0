@@ -710,7 +710,29 @@ public final class ArtilleryStrategicCamera {
 	 * returning {@code null} when the point lies behind the camera ({@code clip.w <= 0}).
 	 */
 	public float[] projectWorldToGui(double wx, double wy, double wz) {
-		if (!hasValidMatrices || guiWidth <= 0 || guiHeight <= 0
+		if (!hasValidMatrices) {
+			return null;
+		}
+		return projectWorldToGui(viewRotProj, camX, camY, camZ, guiWidth, guiHeight, wx, wy, wz);
+	}
+
+	/**
+	 * Projects a 3D world point {@code (wx, wy, wz)} into GUI pixel coordinates {@code [guiX, guiY]}
+	 * using an explicit camera-relative {@code viewRotProj} matrix, returning {@code null} behind camera.
+	 */
+	public static float[] projectWorldToGui(
+		Matrix4fc viewRotProj,
+		double camX,
+		double camY,
+		double camZ,
+		int guiWidth,
+		int guiHeight,
+		double wx,
+		double wy,
+		double wz
+	) {
+		if (viewRotProj == null || guiWidth <= 0 || guiHeight <= 0
+			|| !Double.isFinite(camX) || !Double.isFinite(camY) || !Double.isFinite(camZ)
 			|| !Double.isFinite(wx) || !Double.isFinite(wy) || !Double.isFinite(wz)) {
 			return null;
 		}

@@ -221,6 +221,7 @@ public final class EquipmentWorldRenderer {
 	private static float localGrenadePinPullProgress01;
 	private static boolean localGrenadeSpoonPopped;
 	private static boolean localGrenadeSpoonDebrisSpawned;
+	private static long localGrenadeCookStartMs;
 	private static boolean localFpvGogglesLowered;
 	private static BooleanSupplier localFpvGogglesLoweredSupplier = () -> false;
 
@@ -240,6 +241,7 @@ public final class EquipmentWorldRenderer {
 		localGrenadePinPullProgress01 = 0.0f;
 		localGrenadeSpoonPopped = false;
 		localGrenadeSpoonDebrisSpawned = false;
+		localGrenadeCookStartMs = 0L;
 		localFpvGogglesLowered = false;
 	}
 
@@ -258,17 +260,45 @@ public final class EquipmentWorldRenderer {
 		String cleanId = EquipmentAssetRegistry.isGrenadeItemId(grenadeId) ? grenadeId : null;
 		float clamped = Float.isFinite(pinPullProgress01) ? Math.clamp(pinPullProgress01, 0.0f, 1.0f) : 0.0f;
 		boolean triggerDebris = spoonPopped && !localGrenadeSpoonDebrisSpawned;
+		boolean wasCooked = localGrenadeSpoonPopped;
 		localGrenadeId = cleanId;
 		localGrenadePinPullProgress01 = clamped;
 		localGrenadeSpoonPopped = spoonPopped;
 		if (!spoonPopped || cleanId == null) {
 			localGrenadeSpoonDebrisSpawned = false;
+			localGrenadeCookStartMs = 0L;
 			return;
+		}
+		if (!wasCooked) {
+			localGrenadeCookStartMs = System.currentTimeMillis();
 		}
 		if (triggerDebris) {
 			localGrenadeSpoonDebrisSpawned = true;
 			spawnLocalGrenadeSpoonDebris(cleanId);
 		}
+	}
+
+	public static String localGrenadeId() {
+		return localGrenadeId;
+	}
+
+	public static boolean isLocalGrenadePinPulled() {
+		return localGrenadeId != null;
+	}
+
+	public static boolean isLocalGrenadeCooked() {
+		return localGrenadeId != null && localGrenadeSpoonPopped;
+	}
+
+	public static float localGrenadePinPullProgress01() {
+		return localGrenadePinPullProgress01;
+	}
+
+	public static float localGrenadeCookElapsedS(long nowMs) {
+		if (!isLocalGrenadeCooked() || localGrenadeCookStartMs <= 0L) {
+			return 0.0f;
+		}
+		return Math.max(0.0f, (nowMs - localGrenadeCookStartMs) * 0.001f);
 	}
 
 	public static void setLocalFpvGogglesLowered(boolean lowered) {

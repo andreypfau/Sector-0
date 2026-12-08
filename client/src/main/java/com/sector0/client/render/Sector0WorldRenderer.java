@@ -56,6 +56,8 @@ import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
 import com.sector0.client.state.VehicleClientEntity.TimedHitDecal;
 import com.sector0.client.uav.UavAssetRegistry;
 import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavHudOverlay;
+import com.sector0.client.uav.UavSignalShaderBridge;
 import com.sector0.client.uav.UavWorldRenderer;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import java.util.ArrayList;
@@ -464,6 +466,7 @@ public final class Sector0WorldRenderer {
 			firstPersonOnFoot,
 			cam.x, cam.y, cam.z
 		);
+		UavSignalShaderBridge.beginFrame();
 		submitVfxDynamicLights(worldState, assets, cam, partialTick, flirActive, nvgActive);
 
 		PoseStack poseStack = ctx.poseStack();
@@ -480,6 +483,9 @@ public final class Sector0WorldRenderer {
 				poseStack, collector, camState, level, worldState, assets,
 				Sector0ClientMod.satelliteTileCache(), win.getGuiScaledWidth(), win.getGuiScaledHeight()
 			);
+		} else if (UavCameraState.shared().isActive()) {
+			var win = Minecraft.getInstance().getWindow();
+			UavHudOverlay.latchCameraMatrices(camState, win.getGuiScaledWidth(), win.getGuiScaledHeight());
 		}
 		if (!strategicViewActive) {
 			EquipmentWorldRenderer.renderWorldEws(
