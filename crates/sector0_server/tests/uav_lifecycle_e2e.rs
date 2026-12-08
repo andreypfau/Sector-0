@@ -87,11 +87,12 @@ use sector0_protocol::messages::{
 use sector0_protocol::{decode_server, encode_client};
 use sector0_server::Sector0ServerPlugin;
 use sector0_server::equipment_items::{
-    EquipmentRequestSource, ITEM_ID_FPV_CONTROLLER, ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10,
-    ITEM_ID_LANCET_3, ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC,
-    ITEM_ID_PG7VL_WARHEAD, ITEM_ID_RQ20_PUMA, ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL,
-    ITEM_ID_TACTICAL_RADIO, ITEM_ID_UAV_BATTERY, ITEM_ID_UAV_TABLET,
-    give_equipment_item_with_count, place_equipment_in_slot, player_count_item_anywhere,
+    EquipmentRequestSource, ITEM_ID_FIBER_SPOOL_MODULE, ITEM_ID_FPV_CONTROLLER,
+    ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10, ITEM_ID_LANCET_3, ITEM_ID_LANCET_3_CATAPULT,
+    ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC, ITEM_ID_PG7VL_WARHEAD, ITEM_ID_RQ20_PUMA,
+    ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_TACTICAL_RADIO, ITEM_ID_UAV_BATTERY,
+    ITEM_ID_UAV_TABLET, give_equipment_item_with_count, place_equipment_in_slot,
+    player_count_item_anywhere,
 };
 use sector0_server::proving_ground::GROUND_SURFACE_Y;
 use sector0_server::uav_plugin::{UavChunkTicketTracker, UavFlightDynamics, UavRegistry};
@@ -2093,4 +2094,133 @@ fn soft_landed_mavic_persists_and_angled_ground_fpv_takes_off_cleanly() {
         "ground-placed FPV must gain clean altitude on angled takeoff, got y={}",
         u.pos().y
     );
+}
+
+#[test]
+fn grounded_fpv_mode2_acro_ramp_takes_off_cleanly_radio_and_fiber() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "AcroTakeoffOp",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_FPV_QUAD_10, 2, Some(1)));
+    assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 2, Some(2)));
+    assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 2, Some(3)));
+    assert!(s.give_item(op, ITEM_ID_FIBER_SPOOL_MODULE, 1, Some(4)));
+    assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, Some(5)));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, Some(6)));
+
+    for (variant_idx, fiber_spool) in [false, true].into_iter().enumerate() {
+        let label = if fiber_spool { "fiber" } else { "radio" };
+        let look_x = if variant_idx == 0 { 0.0 } else { 0.35 };
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                action: 6, // PlaceQuadGround
+                target_uav_id: 0,
+                eye_pos: [0.0, ground_y + 1.62, 0.0],
+                look_dir: [look_x, -0.5, -0.866],
+                drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+                battery_installed: true,
+                payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+                fiber_spool,
+            }),
+        );
+        let fpv_id = decode_all_packets(&s.ticks_all(2))
+            .into_iter()
+            .find_map(|m| match m {
+                ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label} ground-placed FPV must spawn"));
+
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+                action: 0, // EnterFeed
+                uav_id: fpv_id,
+            }),
+        );
+        s.ticks_all(1);
+
+        let mut saw_grounded_spool = false;
+        let mut all_msgs = Vec::new();
+        for tick in 1..=50_u32 {
+            let throttle = (tick as f32 * 0.02).min(1.0);
+            let flags = if throttle > 0.10 {
+                FPV_INPUT_FLAG_MOTORS_ARMED
+            } else {
+                0
+            };
+            s.send_sector0(
+                op_sess,
+                &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                    uav_id: fpv_id,
+                    seq: tick,
+                    flight_mode: 1, // Acro (default Mode-2)
+                    throttle,
+                    pitch: 0.0,
+                    roll: 0.0,
+                    yaw: 0.0,
+                    cam_tilt_deg: 25.0,
+                    flags,
+                }),
+            );
+            let msgs = decode_all_packets(&s.ticks_all(1));
+            if let Some(st) = latest_uav_state(&msgs, fpv_id)
+                && st.flight_phase == UavFlightPhase::GroundedIdle
+                && st.prop_rpm > 0.0
+            {
+                saw_grounded_spool = true;
+            }
+            all_msgs.extend(msgs);
+        }
+
+        assert!(
+            all_msgs
+                .iter()
+                .all(|m| !matches!(m, ServerMessage::UavDespawn(d) if d.uav_id == fpv_id)),
+            "{label} ground-placed FPV in Mode-2 Acro ramp must NOT crash/despawn"
+        );
+        assert!(
+            saw_grounded_spool,
+            "{label} ground-placed FPV must visibly/audibly spool props while GroundedIdle before liftoff"
+        );
+        {
+            let world = s.dim_world();
+            let u = world
+                .resource::<UavRegistry>()
+                .find_uav(fpv_id)
+                .unwrap_or_else(|| panic!("{label} FPV must remain active in registry"));
+            assert_eq!(
+                u.phase(),
+                UavFlightPhase::ManualFpvFlight,
+                "{label} FPV must transition to ManualFpvFlight after liftoff"
+            );
+            assert!(
+                u.pos().y > ground_y + 6.0,
+                "{label} FPV must climb well above ground during 50-tick Mode-2 Acro ramp, got y={}",
+                u.pos().y
+            );
+            assert!(
+                u.vel().y > 0.0,
+                "{label} FPV must still be climbing, got vy={}",
+                u.vel().y
+            );
+        }
+
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+                action: 1, // ExitFeed
+                uav_id: 0,
+            }),
+        );
+        s.ticks_all(1);
+    }
 }

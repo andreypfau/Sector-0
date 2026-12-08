@@ -125,7 +125,7 @@ public final class UavMissionScreen extends Screen {
 	public static final UavProfile PROFILE_RQ20_PUMA = new UavProfile(
 		UavAssetRegistry.ID_RQ20_PUMA, "RQ-20 Puma", 8,
 		35.0f, 260.0f, 75.0f,
-		90.0f, 45.0f, 220.0f, 45.0f,
+		90.0f, 50.0f, 220.0f, 45.0f,
 		false, true
 	);
 
@@ -1308,7 +1308,10 @@ public final class UavMissionScreen extends Screen {
 		);
 	}
 
-	private static boolean localPlayerCarriesRq20Puma() {
+	static boolean localPlayerCarriesRq20Puma() {
+		if (Sector0ClientMod.isLocalPumaDepletedOfBattery()) {
+			return false;
+		}
 		Minecraft mc = Minecraft.getInstance();
 		LocalPlayer player = mc != null ? mc.player : null;
 		if (player == null) {

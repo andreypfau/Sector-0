@@ -71,7 +71,7 @@ class UavMissionPlannerTest {
 		assertEquals(80.0f, lancet.defaultCruiseAltM(), 1e-4f);
 		assertEquals(95.0f, lancet.orbitRadiusM(), 1e-4f);
 
-		// 3. RQ-20 Puma: max 8 waypoints, cruiseAlt 35..260 m (default 75 m), orbit R = 45..220 m (default 90 m).
+		// 3. RQ-20 Puma: max 8 waypoints, cruiseAlt 35..260 m (default 75 m), orbit R = 50..220 m (default 90 m).
 		UavMissionPlan puma = new UavMissionPlan(UavAssetRegistry.ID_RQ20_PUMA);
 		for (int i = 0; i < 8; i++) {
 			assertTrue(puma.addWaypoint(-50.0 * i, -120.0 * (i + 1)));
@@ -84,7 +84,7 @@ class UavMissionPlannerTest {
 		assertEquals(260.0f, puma.defaultCruiseAltM(), 1e-4f);
 		assertEquals(90.0f, puma.orbitRadiusM(), 1e-4f);
 		puma.setOrbitRadiusM(20.0f);
-		assertEquals(45.0f, puma.orbitRadiusM(), 1e-4f);
+		assertEquals(50.0f, puma.orbitRadiusM(), 1e-4f);
 		puma.setOrbitRadiusM(260.0f);
 		assertEquals(220.0f, puma.orbitRadiusM(), 1e-4f);
 	}

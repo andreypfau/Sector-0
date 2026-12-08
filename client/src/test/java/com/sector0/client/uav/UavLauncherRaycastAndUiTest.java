@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.map.SatelliteTileCache;
 import com.sector0.client.protocol.Sector0Codec;
@@ -348,12 +349,12 @@ final class UavLauncherRaycastAndUiTest {
 		assertEquals(75.0f, ctrl.plan().defaultCruiseAltM(), 1e-4f);
 		assertEquals(90.0f, ctrl.plan().orbitRadiusM(), 1e-4f);
 
-		// Tune altitude (35..260 m) and orbit radius (45..220 m), place waypoints + orbit target.
+		// Tune altitude (35..260 m) and orbit radius (50..220 m), place waypoints + orbit target.
 		ctrl.plan().setDefaultCruiseAltM(35.0f);
 		assertEquals(35.0f, ctrl.plan().defaultCruiseAltM(), 1e-4f);
 		ctrl.plan().setDefaultCruiseAltM(85.0f);
 		ctrl.plan().setOrbitRadiusM(45.0f);
-		assertEquals(45.0f, ctrl.plan().orbitRadiusM(), 1e-4f);
+		assertEquals(50.0f, ctrl.plan().orbitRadiusM(), 1e-4f);
 		ctrl.plan().setOrbitRadiusM(110.0f);
 		ctrl.plan().addWaypoint(100.0, -150.0);
 		ctrl.plan().addWaypoint(220.0, -280.0);
@@ -376,10 +377,19 @@ final class UavLauncherRaycastAndUiTest {
 		byte[] wire = Sector0Codec.encodeClient(order);
 		assertEquals(order, Sector0Codec.decodeClient(wire));
 
-		// Also verify minimum tuned orbit (45 m) clamps cleanly onto codec wire (>= 50 m) without throwing.
+		// Also verify minimum tuned orbit (50 m) matches codec floor and roundtrips cleanly.
 		ctrl.plan().setOrbitRadiusM(45.0f);
 		UavLaunchOrder minOrbitOrder = ctrl.plan().buildLaunchOrder(0, 64.0);
+		assertEquals(50.0f, minOrbitOrder.orbitRadiusM(), 1e-4f);
 		assertEquals(minOrbitOrder, Sector0Codec.decodeClient(Sector0Codec.encodeClient(minOrbitOrder)));
+
+		// Depleted-battery RQ-20 Puma must not report as ready to hand-launch from UavMissionScreen.
+		Sector0ClientMod.setLocalPreppedDroneConfig(EquipmentAssetRegistry.ID_RQ20_PUMA, false, "", 0, false);
+		try {
+			assertFalse(UavMissionScreen.localPlayerCarriesRq20Puma());
+		} finally {
+			Sector0ClientMod.clearLocalPreppedDroneConfig();
+		}
 
 		// Spawn active friendly RQ-20 Puma and verify [КАМЕРА], [НОВАЯ ЦЕЛЬ], and [ВОЗВРАТ / RTH] commands.
 		world.apply(new UavSpawn(

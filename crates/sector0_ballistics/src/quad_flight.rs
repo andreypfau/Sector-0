@@ -376,15 +376,37 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
     }
 
     let effective_link_lost = input.link_lost || state.fiber_snapped;
+    let a_max = state.params.max_thrust_accel_mps2.max(GRAVITY_MPS2 + 1.0);
     if state.grounded_idle {
-        let wake = !state.engine_damaged
+        let effective_mode = match input.mode {
+            QuadFlightMode::Acro if state.params.supports_acro => QuadFlightMode::Acro,
+            QuadFlightMode::Acro => QuadFlightMode::Stabilized,
+            QuadFlightMode::HoverRecon if state.params.supports_hover_hold => {
+                QuadFlightMode::HoverRecon
+            }
+            other => other,
+        };
+        let u_thr = if input.throttle.is_finite() {
+            input.throttle.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let motors_powered = !state.engine_damaged
             && !effective_link_lost
             && state.remaining_battery_s > 0.0
-            && input.motors_armed
-            && input.throttle.is_finite()
-            && input.throttle > 0.10;
-        if wake {
+            && input.motors_armed;
+        let can_liftoff = match effective_mode {
+            QuadFlightMode::Acro => {
+                (state.rot * Vec3::Y).y.max(0.0) * a_max * u_thr > GRAVITY_MPS2 + 0.25
+            }
+            QuadFlightMode::Stabilized | QuadFlightMode::HoverRecon => {
+                input.throttle.is_finite() && input.throttle > 0.10
+            }
+            QuadFlightMode::FailsafeRthOrHover => false,
+        };
+        if motors_powered && can_liftoff {
             state.grounded_idle = false;
+            state.flight_time_s = 0.0;
             state.rotor_rpm = state.params.rpm_cruise;
         } else {
             state.phase = if state.engine_damaged {
@@ -393,7 +415,11 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
                 UavFlightPhase::GroundedIdle
             };
             state.vel = DVec3::ZERO;
-            state.rotor_rpm = 0.0;
+            state.rotor_rpm = if motors_powered {
+                state.params.rpm_cruise * (0.25 + 0.75 * u_thr)
+            } else {
+                0.0
+            };
             state.smooth_yaw_rate = 0.0;
             state.smooth_pitch_rate = 0.0;
             state.smooth_roll_rate = 0.0;
@@ -461,7 +487,6 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
     let prev_vel = state.vel.as_vec3();
     let speed = prev_vel.length();
     let k_d = state.params.drag_coeff_inv_m.max(0.0);
-    let a_max = state.params.max_thrust_accel_mps2.max(GRAVITY_MPS2 + 1.0);
     let v_max = state.params.max_speed_mps.max(1.0);
 
     let new_vel = if active_detached_hover {
@@ -942,6 +967,127 @@ mod tests {
         assert_eq!(parked.phase, UavFlightPhase::ManualFpvFlight);
         assert!(parked.rotor_rpm > 0.0);
         assert!(parked.vel.y > 0.0);
+    }
+
+    #[test]
+    fn grounded_acro_fpv_spools_props_and_lifts_off_cleanly_radio_and_fiber() {
+        let fpv = parse_uav_spec(FPV_UAV_JSON).expect("fpv spec");
+        let mut liftoff_throttles = Vec::new();
+
+        for fiber_optic in [false, true] {
+            let mut state = QuadUavState::from_spec_grounded(
+                &fpv,
+                DVec3::new(0.0, 64.0, 0.0),
+                0.3,
+                true,
+                fiber_optic,
+            );
+            let initial_batt = state.remaining_battery_s;
+            let a_max = state.params.max_thrust_accel_mps2.max(GRAVITY_MPS2 + 1.0);
+            let mut saw_spooling_on_ground = false;
+            let mut liftoff_throttle: Option<f32> = None;
+
+            for tick in 1..=40_u32 {
+                let throttle = (tick as f32 * 0.02).min(1.0);
+                let armed = throttle > 0.10;
+                let expected_liftoff = armed && a_max * throttle > GRAVITY_MPS2 + 0.25;
+                let prev_y = state.pos.y;
+
+                // Mid-spool disarm check: dropping motors_armed on pad must stop props cleanly.
+                if tick == 10 {
+                    assert!(state.grounded_idle);
+                    let _ = step_quad_uav(
+                        &mut state,
+                        QuadPilotInput {
+                            mode: QuadFlightMode::Acro,
+                            throttle,
+                            motors_armed: false,
+                            ..QuadPilotInput::default()
+                        },
+                        0.05,
+                    );
+                    assert!(state.grounded_idle);
+                    assert_eq!(
+                        state.rotor_rpm, 0.0,
+                        "disarmed grounded quad must stop props"
+                    );
+                    assert_eq!(state.vel, DVec3::ZERO);
+                    assert_eq!(state.remaining_battery_s, initial_batt);
+                }
+
+                let _ = step_quad_uav(
+                    &mut state,
+                    QuadPilotInput {
+                        mode: QuadFlightMode::Acro,
+                        throttle,
+                        motors_armed: armed,
+                        ..QuadPilotInput::default()
+                    },
+                    0.05,
+                );
+
+                if !expected_liftoff && liftoff_throttle.is_none() {
+                    assert!(
+                        state.grounded_idle,
+                        "fiber={fiber_optic} tick={tick} thr={throttle:.2} must stay grounded_idle before thrust > gravity"
+                    );
+                    assert_eq!(state.phase, UavFlightPhase::GroundedIdle);
+                    assert_eq!(state.vel, DVec3::ZERO);
+                    assert_eq!(state.pos.y, 64.0);
+                    assert_eq!(state.remaining_battery_s, initial_batt);
+                    if armed {
+                        let expected_rpm = state.params.rpm_cruise * (0.25 + 0.75 * throttle);
+                        assert!(
+                            (state.rotor_rpm - expected_rpm).abs() < 1e-3,
+                            "armed spooling props expected {expected_rpm}, got {}",
+                            state.rotor_rpm
+                        );
+                        saw_spooling_on_ground = true;
+                    } else {
+                        assert_eq!(state.rotor_rpm, 0.0);
+                    }
+                } else {
+                    if liftoff_throttle.is_none() {
+                        liftoff_throttle = Some(throttle);
+                    }
+                    assert!(
+                        !state.grounded_idle,
+                        "fiber={fiber_optic} tick={tick} thr={throttle:.2} must exit grounded_idle once thrust > gravity"
+                    );
+                    assert_eq!(state.phase, UavFlightPhase::ManualFpvFlight);
+                    assert!(
+                        state.vel.y > 0.0,
+                        "fiber={fiber_optic} tick={tick} thr={throttle:.2} must climb on liftoff, vel.y={}",
+                        state.vel.y
+                    );
+                    assert!(
+                        state.pos.y > prev_y,
+                        "fiber={fiber_optic} tick={tick} thr={throttle:.2} must rise monotonically, pos.y={} <= prev_y={}",
+                        state.pos.y,
+                        prev_y
+                    );
+                }
+            }
+
+            assert!(
+                saw_spooling_on_ground,
+                "fiber={fiber_optic} must spool props on ground before liftoff"
+            );
+            let lt = liftoff_throttle.expect("quad must lift off");
+            assert!(
+                state.pos.y > 66.0,
+                "fiber={fiber_optic} must climb well above pad after 40 ticks, got y={}",
+                state.pos.y
+            );
+            liftoff_throttles.push(lt);
+        }
+
+        assert!(
+            liftoff_throttles[1] > liftoff_throttles[0],
+            "heavier fiber FPV ({:.2}) must lift off at higher throttle than radio FPV ({:.2})",
+            liftoff_throttles[1],
+            liftoff_throttles[0]
+        );
     }
 
     #[test]

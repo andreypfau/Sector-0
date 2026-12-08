@@ -460,7 +460,7 @@ public final class FpvFlightPredictor {
 
 		for (int s = 0; s < subSteps; s++) {
 			throttle01 = Math.clamp(throttle01 + throttleDir * THROTTLE_RAMP_SPEED * subDt, 0.0f, 1.0f);
-			if (groundedIdle && throttle01 > AUTO_ARM_THROTTLE_THRESHOLD) {
+			if (groundedIdle && throttleDir > 0.0f && throttle01 > AUTO_ARM_THROTTLE_THRESHOLD) {
 				motorsArmed = true;
 			}
 

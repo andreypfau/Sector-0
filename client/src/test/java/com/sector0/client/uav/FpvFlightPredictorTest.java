@@ -252,10 +252,25 @@ class FpvFlightPredictorTest {
 		// Holding W for 0.30 s ramps throttle to 0.12 (> 0.10) -> auto-arms motors.
 		UavClientEntity uav = world.activeUav(91).orElseThrow();
 		for (int i = 0; i < 6; i++) {
+			cam.consumeMouseDelta(12.0, -8.0);
 			cam.sampleAndConsumePilotAxes(uav, true, false, false, false, false, false, 0.05f);
 		}
 		assertTrue(cam.acroThrottle() > 0.10f);
 		assertTrue(cam.isMotorsArmed(), "ramping throttle > 0.10 while grounded must auto-arm motors");
+		assertEquals(0.0f, cam.flightPredictor().smoothRollRateDegS(), 1e-5f,
+			"grounded FPV must lock angular roll rate while spooling on pad");
+		assertEquals(0.0f, cam.flightPredictor().smoothPitchRateDegS(), 1e-5f,
+			"grounded FPV must lock angular pitch rate while spooling on pad");
+		Quaternionf padRot = cam.flightPredictor().bodyOrientation(new Quaternionf());
+		Vector3f padUp = padRot.transform(new Vector3f(0.0f, 1.0f, 0.0f));
+		assertEquals(1.0f, padUp.y, 1e-4f, "grounded FPV body orientation must stay level on pad");
+
+		// Releasing W and pressing N to disarm while spooling on pad must stay disarmed across frames.
+		assertFalse(cam.toggleMotorsArmed(), "N while armed on pad must disarm motors");
+		for (int i = 0; i < 4; i++) {
+			cam.sampleAndConsumePilotAxes(uav, false, false, false, false, false, false, 0.05f);
+		}
+		assertFalse(cam.isMotorsArmed(), "disarming on pad must not auto-rearm when W is not held");
 	}
 
 	@Test
