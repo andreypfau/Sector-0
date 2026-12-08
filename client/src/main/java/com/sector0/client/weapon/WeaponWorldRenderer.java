@@ -192,21 +192,21 @@ public final class WeaponWorldRenderer {
 		boolean sprinting = ws.isSprintActive() && !ws.isCustomizeMode() && adsT < 0.1f;
 
 		// Hipfire base vs ADS sight alignment in view space (-Z forward, +X right, +Y up)
-		float hipX = 0.21f;
-		float hipY = -0.22f - equipProgress * 0.45f;
-		float hipZ = -0.36f;
+		float hipX = 0.17f;
+		float hipY = -0.175f - equipProgress * 0.45f;
+		float hipZ = -0.35f;
 
 		float adsEyeY = resolveAdsEyeOffsetMetersY(rifleAssets, attachments, ws.isBackupIronsActive());
 		float adsX = 0.0f;
 		float adsY = -adsEyeY;
-		float adsZ = -0.24f;
+		float adsZ = -0.21f;
 
 		float posX = Mth.lerp(adsT, hipX, adsX);
 		float posY = Mth.lerp(adsT, hipY, adsY);
 		float posZ = Mth.lerp(adsT, hipZ, adsZ);
-		float rotPitch = 0.0f;
-		float rotYaw = 0.0f;
-		float rotRoll = Mth.lerp(adsT, -2.2f, 0.0f);
+		float rotPitch = Mth.lerp(adsT, -0.5f, 0.0f);
+		float rotYaw = Mth.lerp(adsT, 2.2f, 0.0f);
+		float rotRoll = Mth.lerp(adsT, -1.8f, 0.0f);
 
 		// Walk / crawl figure-8 bob + Lissajous breath + weight inertia lag
 		float bobScale = (1.0f - adsT * 0.78f) * (1.0f - custT) * (ws.isLocalMounted() ? 0.15f : 1.0f);
@@ -259,11 +259,11 @@ public final class WeaponWorldRenderer {
 					rotYaw += 40.0f * s2;
 					rotRoll += 22.0f * s2;
 				} else {
-					posX -= 0.05f * s2;
-					posY += 0.04f * s2;
-					rotPitch += 52.0f * s2;
-					rotYaw += 16.0f * s2;
-					rotRoll += 14.0f * s2;
+					posX -= 0.03f * s2;
+					posY += 0.02f * s2;
+					rotPitch += 36.0f * s2;
+					rotYaw += 14.0f * s2;
+					rotRoll += 12.0f * s2;
 				}
 			}
 		}
@@ -757,11 +757,11 @@ public final class WeaponWorldRenderer {
 			return ironY;
 		}
 		return switch (opticId) {
-			case "optic_1p87" -> ironY + 0.032f;
-			case "optic_eotech_exps3" -> ironY + 0.034f;
-			case "optic_1p78_kashtan" -> ironY + 0.036f;
-			case "optic_acog_ta31" -> backupIrons ? (ironY + 0.056f) : (ironY + 0.036f);
-			default -> ironY + 0.030f;
+			case "optic_1p87" -> (3.10f + 1.30f) * invU;
+			case "optic_eotech_exps3" -> (3.10f + 1.30f) * invU;
+			case "optic_1p78_kashtan" -> (3.10f + 1.38f) * invU;
+			case "optic_acog_ta31" -> backupIrons ? ((3.10f + 2.05f) * invU) : ((3.10f + 1.38f) * invU);
+			default -> ironY + 0.025f;
 		};
 	}
 
@@ -775,23 +775,26 @@ public final class WeaponWorldRenderer {
 		Vector3f rightIkM,
 		Vector3f leftIkM
 	) {
-		// Right trigger hand anchored to pistol grip
+		// Vanilla AvatarRenderer hand extends from shoulder (0,0,0) down to wrist (0,-0.62,0).
+		// Rotate +X by ~102 deg and translate +0.62 along local Y so the fist grips the IK anchor
+		// while the forearm extends cleanly back/down toward the player's shoulders, never blocking sightlines.
 		poseStack.pushPose();
-		poseStack.translate(rightIkM.x + 0.10f, rightIkM.y - 0.16f, rightIkM.z + 0.18f);
-		poseStack.rotateDegrees(Axis.XP, -56.0f);
-		poseStack.rotateDegrees(Axis.YP, 16.0f);
-		poseStack.rotateDegrees(Axis.ZP, -12.0f);
-		poseStack.scale(0.62f, 0.62f, 0.62f);
+		poseStack.translate(rightIkM.x + 0.01f, rightIkM.y - 0.055f, rightIkM.z + 0.01f);
+		poseStack.rotateDegrees(Axis.YP, -8.0f);
+		poseStack.rotateDegrees(Axis.XP, 114.0f);
+		poseStack.rotateDegrees(Axis.ZP, 4.0f);
+		poseStack.scale(0.38f, 0.38f, 0.38f);
+		poseStack.translate(0.0f, 0.62f, 0.0f);
 		avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
 		poseStack.popPose();
 
-		// Left support hand anchored to handguard or underbarrel foregrip
 		poseStack.pushPose();
-		poseStack.translate(leftIkM.x - 0.11f, leftIkM.y - 0.14f, leftIkM.z + 0.18f);
-		poseStack.rotateDegrees(Axis.XP, -62.0f);
-		poseStack.rotateDegrees(Axis.YP, -26.0f);
-		poseStack.rotateDegrees(Axis.ZP, 22.0f);
-		poseStack.scale(0.62f, 0.62f, 0.62f);
+		poseStack.translate(leftIkM.x - 0.025f, leftIkM.y - 0.035f, leftIkM.z + 0.01f);
+		poseStack.rotateDegrees(Axis.YP, 22.0f);
+		poseStack.rotateDegrees(Axis.XP, 108.0f);
+		poseStack.rotateDegrees(Axis.ZP, -12.0f);
+		poseStack.scale(0.38f, 0.38f, 0.38f);
+		poseStack.translate(0.0f, 0.62f, 0.0f);
 		avatarRenderer.renderLeftHand(poseStack, collector, packedLight, skinTex, avatarState.showLeftSleeve);
 		poseStack.popPose();
 	}

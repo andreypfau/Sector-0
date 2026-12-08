@@ -1602,7 +1602,7 @@ public final class Sector0Keybinds {
 			playWeaponUiSound(client, SFX_BARREL_BUMP, 1.0f);
 		}
 
-		boolean rawRmb = isRawMouseButtonDown(client, false) || useDown || qa.opticsToggle();
+		boolean rawRmb = isRawMouseButtonDown(client, false) || useDown || qa.opticsToggle() || qa.fireSecondary();
 		boolean rawLmb = isRawMouseButtonDown(client, true) || client.options.keyAttack.isDown() || qa.firePrimary();
 		boolean lmbClicked = false;
 		while (client.options.keyAttack.consumeClick()) {
