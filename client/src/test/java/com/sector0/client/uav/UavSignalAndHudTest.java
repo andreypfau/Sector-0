@@ -2,6 +2,7 @@ package com.sector0.client.uav;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -701,6 +702,17 @@ class UavSignalAndHudTest {
 		assertEquals(12, capped.size());
 		assertEquals(500, capped.getFirst().id(), "closest target must be first");
 		assertEquals(511, capped.getLast().id(), "12th closest target must be last");
+
+		// Team-relative recon marker coloring: hostile red-orange for opposing team, cyan for own team.
+		int t1Hostile = UavHudOverlay.resolveReconMarkerColor(2, 1);
+		int t1Friendly = UavHudOverlay.resolveReconMarkerColor(1, 1);
+		int t2Hostile = UavHudOverlay.resolveReconMarkerColor(1, 2);
+		int t2Friendly = UavHudOverlay.resolveReconMarkerColor(2, 2);
+		assertEquals(0xFFFF6842, t1Hostile, "Team 1 pilot sees Team 2 as hostile red-orange");
+		assertEquals(t1Hostile, t2Hostile, "Team 2 pilot sees Team 1 as hostile red-orange");
+		assertEquals(t1Friendly, t2Friendly, "Team 2 pilot sees Team 2 as friendly cyan");
+		assertNotEquals(t1Hostile, t1Friendly, "hostile and friendly marker colors must differ");
+		assertEquals(t1Hostile, UavHudOverlay.resolveReconMarkerColor(2, 0), "unset localTeam defaults to Team 1");
 	}
 
 	private static int findMatchingBrace(String src, int openIdx) {

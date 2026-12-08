@@ -3,6 +3,7 @@ package com.sector0.client.uav;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.input.Sector0Keybinds.GrenadeInputController;
 import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
 import com.sector0.client.protocol.Sector0Messages.ThrowGrenade;
@@ -485,6 +486,271 @@ final class GrenadeHandAnimationAndInputTest {
 				grenadeId + " follow-through must whip forward into -Z");
 			assertTrue(followEnd.mainHandWrist().y < followStart.mainHandWrist().y - 0.25f,
 				grenadeId + " follow-through must finish downward across front");
+		}
+	}
+
+	@Test
+	void lastMainhandGrenadeCookedWithOffhandRadioStaysArmedAndThrowsCleanly() {
+		List<ThrowGrenade> sent = new ArrayList<>();
+		try {
+			Sector0Keybinds.clearGrenadeLocalState();
+			EquipmentWorldRenderer.clearEphemeralState();
+
+			// 1) Mainhand M67 + offhand tactical_radio: pull pin and cook (StartCook at >= 0.30s).
+			Sector0Keybinds.stepOnFootGrenade(
+				EquipmentAssetRegistry.ID_M67_GRENADE, EquipmentAssetRegistry.ID_TACTICAL_RADIO, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, false, sent::add
+			);
+			assertEquals(GrenadeAnimPhase.PIN_PULLING, Sector0Keybinds.grenadeController().phase());
+			assertFalse(Sector0Keybinds.grenadeController().isFromOffHand());
+			assertFalse(EquipmentWorldRenderer.isLocalGrenadeInOffHand());
+
+			for (int tick = 0; tick < 8; tick++) {
+				boolean lmbTap = (tick == 2);
+				Sector0Keybinds.stepOnFootGrenade(
+					EquipmentAssetRegistry.ID_M67_GRENADE, EquipmentAssetRegistry.ID_TACTICAL_RADIO, 0,
+					1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+					true, false, lmbTap, lmbTap, false, false, sent::add
+				);
+			}
+			assertTrue(Sector0Keybinds.isGrenadeCooked());
+			assertEquals(GrenadeAnimPhase.PIN_HELD, Sector0Keybinds.grenadeController().phase());
+			assertEquals(2, sent.size());
+			assertEquals(1, sent.get(1).action(), "must emit StartCook (1)");
+
+			// 2) Server consumes the last mainhand M67 -> mainHandId becomes null while offhand holds tactical_radio.
+			//    Controller must stay armed, block vanilla/offhand-radio controls, and keep !isFromOffHand().
+			Sector0Keybinds.stepOnFootGrenade(
+				null, EquipmentAssetRegistry.ID_TACTICAL_RADIO, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, false, false, false, false, false, sent::add
+			);
+			assertTrue(Sector0Keybinds.isGrenadeCooked(),
+				"empty mainhand after StartCook with offhand tactical_radio must keep grenade armed");
+			assertEquals(GrenadeAnimPhase.PIN_HELD, Sector0Keybinds.grenadeController().phase());
+			assertTrue(Sector0Keybinds.isGrenadeBlockingVanillaControls(),
+				"cooked mainhand grenade must keep blocking vanilla/offhand controls");
+			assertFalse(Sector0Keybinds.grenadeController().isFromOffHand(),
+				"cooked mainhand grenade must preserve !isFromOffHand()");
+			assertFalse(EquipmentWorldRenderer.isLocalGrenadeInOffHand(),
+				"renderer must stay on mainhand arm when offhand holds tactical_radio");
+
+			// Even if offhand holds another grenade (F1) or uav_battery, mainhand cooked state stays on mainhand.
+			Sector0Keybinds.stepOnFootGrenade(
+				null, EquipmentAssetRegistry.ID_F1_GRENADE, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, false, false, false, false, false, sent::add
+			);
+			assertTrue(Sector0Keybinds.isGrenadeCooked());
+			assertFalse(Sector0Keybinds.grenadeController().isFromOffHand());
+			assertFalse(EquipmentWorldRenderer.isLocalGrenadeInOffHand());
+
+			// 3) Release RMB -> winds up 0.15s -> emits ThrowHigh (2) cleanly!
+			Sector0Keybinds.stepOnFootGrenade(
+				null, EquipmentAssetRegistry.ID_TACTICAL_RADIO, 0,
+				4.0, 5.0, 6.0, 0.0f, 0.25f, -0.97f,
+				false, false, false, false, false, false, sent::add
+			);
+			assertEquals(GrenadeAnimPhase.THROW_WINDUP, Sector0Keybinds.grenadeController().phase());
+			assertTrue(Sector0Keybinds.isGrenadeBlockingVanillaControls());
+			for (int tick = 0; tick < 3; tick++) {
+				Sector0Keybinds.stepOnFootGrenade(
+					null, EquipmentAssetRegistry.ID_TACTICAL_RADIO, 0,
+					4.0, 5.0, 6.0, 0.0f, 0.25f, -0.97f,
+					false, false, false, false, false, false, sent::add
+				);
+			}
+			assertEquals(3, sent.size());
+			assertEquals(2, sent.get(2).action(), "RMB release must emit ThrowHigh (2)");
+			assertTrue(sent.stream().noneMatch(m -> m.action() == 4), "cooked flow must never emit CancelPin");
+			assertEquals(GrenadeAnimPhase.THROW_FOLLOW_THROUGH, Sector0Keybinds.grenadeController().phase());
+		} finally {
+			Sector0Keybinds.clearGrenadeLocalState();
+			EquipmentWorldRenderer.clearEphemeralState();
+		}
+	}
+
+	@Test
+	void offhandSingleGrenadeCookPreservesOffhandFlagAndThrowsCleanly() {
+		List<ThrowGrenade> sent = new ArrayList<>();
+		try {
+			Sector0Keybinds.clearGrenadeLocalState();
+			EquipmentWorldRenderer.clearEphemeralState();
+
+			// Guard: mainhand tactical_radio + offhand F1 must NOT hijack RMB into offhand grenade pull.
+			Sector0Keybinds.stepOnFootGrenade(
+				EquipmentAssetRegistry.ID_TACTICAL_RADIO, EquipmentAssetRegistry.ID_F1_GRENADE, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, false, sent::add
+			);
+			assertEquals(GrenadeAnimPhase.IDLE, Sector0Keybinds.grenadeController().phase());
+			assertTrue(sent.isEmpty());
+
+			// 1) Empty mainhand + single F1 in offhand -> starts in offhand and flags renderer offhand.
+			Sector0Keybinds.stepOnFootGrenade(
+				null, EquipmentAssetRegistry.ID_F1_GRENADE, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, false, sent::add
+			);
+			assertEquals(GrenadeAnimPhase.PIN_PULLING, Sector0Keybinds.grenadeController().phase());
+			assertTrue(Sector0Keybinds.grenadeController().isFromOffHand(),
+				"offhand grenade pull must set isFromOffHand()");
+			assertTrue(EquipmentWorldRenderer.isLocalGrenadeInOffHand(),
+				"renderer must track offhand arm for offhand grenade");
+
+			// 2) Cook offhand grenade -> StartCook (1) consumes the single offhand stack (offHandId -> null).
+			for (int tick = 0; tick < 8; tick++) {
+				boolean lmbTap = (tick == 2);
+				Sector0Keybinds.stepOnFootGrenade(
+					null, EquipmentAssetRegistry.ID_F1_GRENADE, 0,
+					1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+					true, false, lmbTap, lmbTap, false, false, sent::add
+				);
+			}
+			assertTrue(Sector0Keybinds.isGrenadeCooked());
+			assertEquals(2, sent.size());
+			assertEquals(1, sent.get(1).action());
+
+			// After consumption (offHandId == null, even if hotbar slot changes), stay armed on offhand arm!
+			Sector0Keybinds.stepOnFootGrenade(
+				null, null, 2,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, false, false, false, false, false, sent::add
+			);
+			assertTrue(Sector0Keybinds.isGrenadeCooked(),
+				"consuming last offhand grenade on StartCook must keep grenade armed");
+			assertEquals(GrenadeAnimPhase.PIN_HELD, Sector0Keybinds.grenadeController().phase());
+			assertTrue(Sector0Keybinds.grenadeController().isFromOffHand(),
+				"empty offhand after StartCook must preserve isFromOffHand()");
+			assertTrue(EquipmentWorldRenderer.isLocalGrenadeInOffHand(),
+				"empty offhand after StartCook must keep rendering on offhand arm (no flip to mainhand)");
+
+			// 3) Release RMB -> throws cleanly at apex while staying on offhand arm until IDLE.
+			Sector0Keybinds.stepOnFootGrenade(
+				null, null, 2,
+				2.0, 3.0, 4.0, 0.0f, 0.1f, -0.99f,
+				false, false, false, false, false, false, sent::add
+			);
+			assertEquals(GrenadeAnimPhase.THROW_WINDUP, Sector0Keybinds.grenadeController().phase());
+			assertTrue(EquipmentWorldRenderer.isLocalGrenadeInOffHand());
+			for (int tick = 0; tick < 3; tick++) {
+				Sector0Keybinds.stepOnFootGrenade(
+					null, null, 2,
+					2.0, 3.0, 4.0, 0.0f, 0.1f, -0.99f,
+					false, false, false, false, false, false, sent::add
+				);
+			}
+			assertEquals(3, sent.size());
+			assertEquals(2, sent.get(2).action(), "offhand RMB release must emit ThrowHigh (2)");
+			assertTrue(EquipmentWorldRenderer.isLocalGrenadeInOffHand());
+		} finally {
+			Sector0Keybinds.clearGrenadeLocalState();
+			EquipmentWorldRenderer.clearEphemeralState();
+		}
+	}
+
+	@Test
+	void screenOpenDuringCookedHoldPreservesControllerAndDuringCookedWindupFlushesThrow() {
+		List<ThrowGrenade> sent = new ArrayList<>();
+		try {
+			Sector0Keybinds.clearGrenadeLocalState();
+			EquipmentWorldRenderer.clearEphemeralState();
+
+			// 1) Cooked hold + screen open (alive) preserves cooked controller state so closing screen throws cleanly.
+			Sector0Keybinds.stepOnFootGrenade(
+				EquipmentAssetRegistry.ID_M67_GRENADE, null, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, false, sent::add
+			);
+			for (int tick = 0; tick < 8; tick++) {
+				boolean lmbTap = (tick == 2);
+				Sector0Keybinds.stepOnFootGrenade(
+					EquipmentAssetRegistry.ID_M67_GRENADE, null, 0,
+					1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+					true, false, lmbTap, lmbTap, false, false, sent::add
+				);
+			}
+			assertTrue(Sector0Keybinds.isGrenadeCooked());
+			assertEquals(GrenadeAnimPhase.PIN_HELD, Sector0Keybinds.grenadeController().phase());
+
+			// Screen open ticks while cooked -> controller & renderer stay armed, zero CancelPin or premature throw.
+			for (int tick = 0; tick < 3; tick++) {
+				Sector0Keybinds.handleGrenadeOnScreenOrPause(
+					false, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f, sent::add
+				);
+			}
+			assertTrue(Sector0Keybinds.isGrenadeCooked(), "screen open during cooked hold must preserve cooked state");
+			assertEquals(GrenadeAnimPhase.PIN_HELD, Sector0Keybinds.grenadeController().phase());
+			assertEquals(2, sent.size(), "screen open during cooked hold must not send CancelPin or premature throw");
+
+			// Screen closes (RMB released) -> enters THROW_WINDUP, then screen opens mid-windup!
+			Sector0Keybinds.stepOnFootGrenade(
+				null, null, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				false, false, false, false, false, false, sent::add
+			);
+			assertEquals(GrenadeAnimPhase.THROW_WINDUP, Sector0Keybinds.grenadeController().phase());
+			assertFalse(Sector0Keybinds.grenadeController().isThrowPacketSent());
+			assertEquals(2, sent.size());
+
+			// 2) Screen opens mid-THROW_WINDUP -> immediately flushes committed ThrowHigh (2) and clears cleanly.
+			Sector0Keybinds.handleGrenadeOnScreenOrPause(
+				false, 7.0, 8.0, 9.0, 0.0f, 0.35f, -0.93f, sent::add
+			);
+			assertEquals(3, sent.size(), "screen open during cooked THROW_WINDUP must flush committed throw immediately");
+			assertEquals(2, sent.get(2).action());
+			assertArrayEquals(new double[] {7.0, 8.0, 9.0}, sent.get(2).eyePos(), 1e-6);
+			assertArrayEquals(new float[] {0.0f, 0.35f, -0.93f}, sent.get(2).throwDir(), 1e-5f);
+			assertEquals(GrenadeAnimPhase.IDLE, Sector0Keybinds.grenadeController().phase());
+			assertEquals(GrenadeAnimPhase.IDLE, EquipmentWorldRenderer.localGrenadeAnimPhase());
+
+			// Subsequent screen-open tick must be a clean no-op (never double-send throw or CancelPin).
+			Sector0Keybinds.handleGrenadeOnScreenOrPause(
+				false, 7.0, 8.0, 9.0, 0.0f, 0.35f, -0.93f, sent::add
+			);
+			assertEquals(3, sent.size());
+
+			// 3) Cooked hold + incapacitated while screen open -> clears cleanly with zero CancelPin.
+			sent.clear();
+			Sector0Keybinds.stepOnFootGrenade(
+				EquipmentAssetRegistry.ID_F1_GRENADE, null, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, false, sent::add
+			);
+			for (int tick = 0; tick < 8; tick++) {
+				boolean lmbTap = (tick == 2);
+				Sector0Keybinds.stepOnFootGrenade(
+					EquipmentAssetRegistry.ID_F1_GRENADE, null, 0,
+					1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+					true, false, lmbTap, lmbTap, false, false, sent::add
+				);
+			}
+			assertTrue(Sector0Keybinds.isGrenadeCooked());
+			Sector0Keybinds.handleGrenadeOnScreenOrPause(
+				true, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f, sent::add
+			);
+			assertEquals(GrenadeAnimPhase.IDLE, Sector0Keybinds.grenadeController().phase());
+			assertTrue(sent.stream().noneMatch(m -> m.action() == 4),
+				"incapacitated screen-open cleanup while cooked must never emit CancelPin");
+
+			// 4) Uncooked hold + screen open -> emits CancelPin (4) and clears cleanly.
+			sent.clear();
+			Sector0Keybinds.stepOnFootGrenade(
+				EquipmentAssetRegistry.ID_M67_GRENADE, null, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, false, sent::add
+			);
+			assertFalse(Sector0Keybinds.isGrenadeCooked());
+			Sector0Keybinds.handleGrenadeOnScreenOrPause(
+				false, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f, sent::add
+			);
+			assertEquals(GrenadeAnimPhase.IDLE, Sector0Keybinds.grenadeController().phase());
+			assertEquals(2, sent.size());
+			assertEquals(4, sent.get(1).action(), "screen open during uncooked hold must emit CancelPin (4)");
+		} finally {
+			Sector0Keybinds.clearGrenadeLocalState();
+			EquipmentWorldRenderer.clearEphemeralState();
 		}
 	}
 }

@@ -559,7 +559,7 @@ public final class UavHudOverlay {
 				screenW, screenH, nowMs
 			);
 			case PUMA_GIMBAL -> renderPumaIsrHud(
-				gfx, client, font, worldState, controller, uavCam, cam,
+				gfx, client, font, worldState, controller, uavCam, uavEntity, cam,
 				linkQ, jammerInt, batteryRatio, jitterX, jitterY, screenW, screenH, nowMs
 			);
 		}
@@ -833,7 +833,7 @@ public final class UavHudOverlay {
 		if (frameR - frameL > 90 && frameB - frameT > 64) {
 			drawCornerBrackets(gfx, frameL, frameT, frameR - frameL, frameB - frameT, 16, VIEWFINDER_BRACKET);
 		}
-		renderReconTargetMarkers(gfx, font, worldState, screenW, screenH);
+		renderReconTargetMarkers(gfx, font, worldState, uavEntity, screenW, screenH);
 
 		// 2) Responsive non-overlapping DJI Pilot 2 top bar (Left status | Center compass | Right RC/Power).
 		String modeStr = resolveMavicFlightModeLabel(uavEntity, groundSpeedMps);
@@ -1065,6 +1065,7 @@ public final class UavHudOverlay {
 		ClientWorldState worldState,
 		VehicleInputController controller,
 		UavCameraState uavCam,
+		UavClientEntity uavEntity,
 		Camera cam,
 		float linkQ,
 		float jammerInt,
@@ -1089,7 +1090,7 @@ public final class UavHudOverlay {
 			gndLock ? COLOR_READY : HAIRLINE);
 
 		// ISR reticle + auto-spotted ground vehicle brackets
-		renderReconTargetMarkers(gfx, font, worldState, screenW, screenH);
+		renderReconTargetMarkers(gfx, font, worldState, uavEntity, screenW, screenH);
 		int retCol = flir ? 0xEBF2FAFF : COLOR_CYAN;
 		drawShadowedCrosshair(gfx, cx, cy, 16, 5, retCol);
 		drawCornerBrackets(gfx, cx - 26, cy - 20, 52, 40, 7, HAIRLINE);
@@ -1148,10 +1149,16 @@ public final class UavHudOverlay {
 		gfx.centeredText(font, "[SPACE] GND LOCK   [K] FLIR   [Z] ZOOM   [V] LRF   [X] SPOT", screenW / 2, screenH - 12, TEXT_MUTED);
 	}
 
+	static int resolveReconMarkerColor(int markerTeam, int localTeam) {
+		int safeLocalTeam = localTeam > 0 ? localTeam : 1;
+		return markerTeam != safeLocalTeam ? COLOR_RECON_HOSTILE : COLOR_CYAN;
+	}
+
 	private static void renderReconTargetMarkers(
 		GuiGraphicsExtractor gfx,
 		Font font,
 		ClientWorldState worldState,
+		UavClientEntity uavEntity,
 		int screenW,
 		int screenH
 	) {
@@ -1169,11 +1176,12 @@ public final class UavHudOverlay {
 		if (markers.isEmpty()) {
 			return;
 		}
+		int localTeam = (uavEntity != null && uavEntity.teamId() > 0) ? uavEntity.teamId() : 1;
 		List<HudRect> placedLabels = new ArrayList<>(markers.size());
 		for (ReconTargetMarker m : markers) {
 			int bx = Math.clamp(Math.round(m.screenX()), 14, Math.max(14, screenW - 14));
 			int by = Math.clamp(Math.round(m.screenY()), 14, Math.max(14, screenH - 14));
-			int col = m.team() == 2 ? COLOR_RECON_HOSTILE : COLOR_CYAN;
+			int col = resolveReconMarkerColor(m.team(), localTeam);
 
 			// Shadowed tactical corner brackets around target + crisp center diamond.
 			drawCornerBrackets(gfx, bx - 9, by - 9, 18, 18, 4, SHADOW);

@@ -427,6 +427,7 @@ public final class EquipmentWorldRenderer {
 	private static boolean localGrenadeUnderhand;
 	private static float localGrenadeReinsertStartPull01 = 1.0f;
 	private static boolean localGrenadeReinsertStow;
+	private static boolean localGrenadeInOffHand;
 	private static long localGrenadeTickSyncNs;
 	private static boolean localFpvGogglesLowered;
 	private static BooleanSupplier localFpvGogglesLoweredSupplier = () -> false;
@@ -456,6 +457,7 @@ public final class EquipmentWorldRenderer {
 		localGrenadeUnderhand = false;
 		localGrenadeReinsertStartPull01 = 1.0f;
 		localGrenadeReinsertStow = false;
+		localGrenadeInOffHand = false;
 		localGrenadeTickSyncNs = 0L;
 		localFpvGogglesLowered = false;
 	}
@@ -493,6 +495,24 @@ public final class EquipmentWorldRenderer {
 		float reinsertStartPull01,
 		boolean reinsertStow
 	) {
+		setLocalGrenadeAnimState(
+			grenadeId, phase, phaseElapsedS, phaseDurationS,
+			pinPullProgress01, spoonPopped, underhand, reinsertStartPull01, reinsertStow, false
+		);
+	}
+
+	public static void setLocalGrenadeAnimState(
+		String grenadeId,
+		GrenadeAnimPhase phase,
+		float phaseElapsedS,
+		float phaseDurationS,
+		float pinPullProgress01,
+		boolean spoonPopped,
+		boolean underhand,
+		float reinsertStartPull01,
+		boolean reinsertStow,
+		boolean inOffHand
+	) {
 		String cleanId = EquipmentAssetRegistry.isGrenadeItemId(grenadeId) ? grenadeId : null;
 		GrenadeAnimPhase cleanPhase = (cleanId == null || phase == null) ? GrenadeAnimPhase.IDLE : phase;
 		float clampedPull = Float.isFinite(pinPullProgress01) ? Math.clamp(pinPullProgress01, 0.0f, 1.0f) : 0.0f;
@@ -507,6 +527,7 @@ public final class EquipmentWorldRenderer {
 		localGrenadeUnderhand = underhand;
 		localGrenadeReinsertStartPull01 = Float.isFinite(reinsertStartPull01) ? Math.clamp(reinsertStartPull01, 0.0f, 1.0f) : 1.0f;
 		localGrenadeReinsertStow = reinsertStow;
+		localGrenadeInOffHand = cleanPhase != GrenadeAnimPhase.IDLE && inOffHand;
 		long nowNs = System.nanoTime();
 		localGrenadeTickSyncNs = nowNs;
 		if (cleanPhase == GrenadeAnimPhase.IDLE || !spoonPopped || cleanId == null) {
@@ -557,6 +578,10 @@ public final class EquipmentWorldRenderer {
 
 	public static GrenadeAnimPhase localGrenadeAnimPhase() {
 		return localGrenadePhase;
+	}
+
+	public static boolean isLocalGrenadeInOffHand() {
+		return localGrenadePhase != GrenadeAnimPhase.IDLE && localGrenadeInOffHand;
 	}
 
 	public static float localGrenadePhaseProgress01() {
@@ -1118,8 +1143,9 @@ public final class EquipmentWorldRenderer {
 		boolean activeGrenadeAnim = localGrenadePhase != GrenadeAnimPhase.IDLE
 			&& EquipmentAssetRegistry.isGrenadeItemId(localGrenadeId)
 			&& (!localGrenadeReinsertStow
-				|| mainStack.isEmpty()
-				|| EquipmentAssetRegistry.isGrenadeItemId(mainId));
+				|| (localGrenadeInOffHand
+					? (offStack.isEmpty() || EquipmentAssetRegistry.isGrenadeItemId(offId))
+					: (mainStack.isEmpty() || EquipmentAssetRegistry.isGrenadeItemId(mainId))));
 		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !activeMedUseAnim && !activeGrenadeAnim) {
 			if (mainStack.isEmpty() && offStack.isEmpty()
 				&& trySubmitUnarmedProneCrawlHands(partialTicks, poseStack, collector, playerState, fph)) {
@@ -1169,9 +1195,7 @@ public final class EquipmentWorldRenderer {
 		}
 
 		if (activeGrenadeAnim) {
-			boolean grenadeInOffHand = !EquipmentAssetRegistry.isGrenadeItemId(mainId)
-				&& EquipmentAssetRegistry.isGrenadeItemId(offId);
-			HumanoidArm grenadeArm = grenadeInOffHand ? avatarState.mainArm.getOpposite() : avatarState.mainArm;
+			HumanoidArm grenadeArm = localGrenadeInOffHand ? avatarState.mainArm.getOpposite() : avatarState.mainArm;
 			submitFirstPersonGrenadeHand(
 				localGrenadeId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
 				grenadeArm, 0.0f, 0.0f, nowMs, true
