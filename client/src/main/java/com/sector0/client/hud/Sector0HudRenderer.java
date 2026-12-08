@@ -18,11 +18,15 @@ import com.sector0.client.hud.XRayProjection.VerdictKind;
 import com.sector0.client.input.BallisticReticleMath;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.Sector0Keybinds;
+import com.sector0.client.input.Sector0Keybinds.AimedMedicalTarget;
 import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.input.VehicleInputController.CalloutAction;
 import com.sector0.client.input.VehicleInputController.InteractionCallout;
 import com.sector0.client.map.ArtilleryStrategicCamera;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalHintProfile;
+import com.sector0.client.medical.ui.MedicalCalloutRenderer;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver;
@@ -878,6 +882,35 @@ public final class Sector0HudRenderer {
 				gfx, font, cam, viewProj, worldState, assets,
 				Sector0Keybinds.aimedWorldJammer(), interactKey, screenW, screenH
 			);
+		} else if (!activeVehicleSeated && Sector0Keybinds.aimedMedicalTarget() != null) {
+			// 4) World-anchored [F] ally/NPC medical inspection callout.
+			AimedMedicalTarget medTarget = Sector0Keybinds.aimedMedicalTarget();
+			renderVehicleCallout(
+				gfx, font, cam, viewProj, medTarget.worldAnchor(),
+				medTarget.label(), "Медосмотр",
+				List.of(new CalloutAction(interactKey, "Осмотреть / Оказать помощь")),
+				MedicalCalloutRenderer.ACCENT_TACTICAL, "ally_med_prompt", screenW, screenH
+			);
+		}
+
+		// First-pickup MLRS-style callout cloud above the hotbar for unseen medical/provision items.
+		if (!activeVehicleSeated) {
+			String heldMedId = Sector0Keybinds.heldMedicalItemForPickupHint();
+			if (heldMedId != null && Sector0ClientMod.medicalHintProfile().shouldShowFirstPickupHint(heldMedId)) {
+				long elapsed = nowMs - Sector0Keybinds.heldMedicalItemStartMs();
+				if (elapsed >= 5500L) {
+					Sector0ClientMod.medicalHintProfile().markFirstPickupSeen(heldMedId);
+				} else {
+					String hintLine = MedicalHintProfile.firstPickupHintRu(heldMedId);
+					MedicalCalloutRenderer.renderAnchoredBubble(
+						gfx, font, screenW / 2, screenH - 56,
+						MedicalAssetRegistry.displayNameRu(heldMedId),
+						List.of(hintLine),
+						MedicalCalloutRenderer.ACCENT_TACTICAL,
+						screenW, screenH
+					);
+				}
+			}
 		}
 
 		// 3) Minimal bottom-right handheld radio status indicator when powered on.
