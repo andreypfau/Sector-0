@@ -308,8 +308,10 @@ public final class WeaponWorldRenderer {
 		poseStack.rotateDegrees(Axis.XP, rotPitch);
 		poseStack.rotateDegrees(Axis.ZP, rotRoll);
 
-		// Render base rifle geometry
-		submitGeoModelRaw(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, null, false);
+		// Render base rifle geometry (with thermal cherry / FLIR hot glow on barrel_assembly when heat01 > 0.72)
+		boolean flirActive = Sector0ClientMod.opticsState().isFlirActive();
+		float barrelHeat = ws.heat01();
+		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, 0, barrelHeat, flirActive, false);
 
 		// Render docked child attachments on canonical slot_* anchor frames + outline on selected slot in H mode
 		boolean showOutline = ws.isCustomizeMode() && custT > 0.25f;
@@ -351,13 +353,26 @@ public final class WeaponWorldRenderer {
 			}
 
 			int skipMagRoundMask = (slot == AttachSlotKind.MAG) ? computeHiddenMagRoundMask(ws.magCountFor3DVisuals()) : 0;
-			submitGeoModelWithRoot(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, skipMagRoundMask);
+			boolean isHotMuzzle = slot == AttachSlotKind.MUZZLE && barrelHeat > 0.72f;
+			submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, skipMagRoundMask, isHotMuzzle ? barrelHeat : 0.0f, flirActive, isHotMuzzle);
 
 			if (highlightThis) {
 				submitWhiteInvertedHullOutline(poseStack, collector, attAssets.geo(), rawAttBones, attRootMeterMat, skipMagRoundMask);
 			}
 
-			if (slot == AttachSlotKind.MUZZLE) {
+			if (slot == AttachSlotKind.OPTIC && !ws.isCustomizeMode() && WeaponOpticReticleRenderer.isCollimatorOptic(attId)) {
+				Matrix4f reticleGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "reticle_plane");
+				if (reticleGeo == null) {
+					reticleGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "glass");
+				}
+				if (reticleGeo == null) {
+					// Fallback slightly above rail anchor if model doesn't define a dedicated reticle bone
+					reticleGeo = new Matrix4f().translation(0.0f, 1.05f, 0.0f);
+				}
+				WeaponOpticReticleRenderer.submitFirstPersonCollimatorReticle(
+					poseStack, collector, attId, attRootMeterMat, reticleGeo, ws.isInfantryNvgActive(), ws.adsProgress01()
+				);
+			} else if (slot == AttachSlotKind.MUZZLE) {
 				Matrix4f tipGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "muzzle_tip");
 				if (tipGeo != null) {
 					Vector3f p = new Vector3f();
@@ -374,7 +389,7 @@ public final class WeaponWorldRenderer {
 			}
 		}
 
-		// Record world-space muzzle tip for server WeaponFireRequest & Phase 6 VFX
+		// Record world-space muzzle tip & ejection port for server WeaponFireRequest & Phase 6 VFX
 		if (dynamicMuzzleLocalM == null) {
 			Matrix4f baseMuzzleGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, "muzzle_point");
 			if (baseMuzzleGeo != null) {
@@ -382,8 +397,21 @@ public final class WeaponWorldRenderer {
 				new Matrix4f(mirrorScale).mul(baseMuzzleGeo).transformPosition(dynamicMuzzleLocalM);
 			}
 		}
-		if (dynamicMuzzleLocalM != null && mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null) {
-			updateWorldMuzzleFromViewPose(mc.gameRenderer.mainCamera(), poseStack.last().pose(), dynamicMuzzleLocalM, ws);
+		if (mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null) {
+			Camera cam = mc.gameRenderer.mainCamera();
+			if (dynamicMuzzleLocalM != null) {
+				updateWorldMuzzleFromViewPose(cam, poseStack.last().pose(), dynamicMuzzleLocalM, ws);
+			}
+			Matrix4f ejectGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, "eject_port");
+			if (ejectGeo != null) {
+				Vector3f ejectLocalM = new Vector3f();
+				new Matrix4f(mirrorScale).mul(ejectGeo).transformPosition(ejectLocalM);
+				Vector3f ejectView = new Vector3f(ejectLocalM);
+				poseStack.last().pose().transformPosition(ejectView);
+				Vector3f worldOff = new Vector3f(ejectView).rotate(new Quaternionf(cam.rotation()));
+				Vec3 cp = cam.position();
+				ws.setLastEjectPortWorldPos(cp.x + worldOff.x, cp.y + worldOff.y, cp.z + worldOff.z);
+			}
 		}
 
 		// Render 1P player arms anchored to pistol grip (hand_right_ik) and handguard/foregrip (hand_left_ik)
@@ -500,7 +528,9 @@ public final class WeaponWorldRenderer {
 			poseStack.rotateDegrees(Axis.XP, -14.0f);
 		}
 
-		submitGeoModelRaw(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, null, false);
+		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive();
+		float heat3p = visual != null ? visual.heatQ() / 255.0f : 0.0f;
+		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, 0, heat3p, flir3p, false);
 		for (AttachSlotKind slot : AttachSlotKind.ALL) {
 			if (slot.index() >= attachments.size()) {
 				continue;
@@ -516,7 +546,8 @@ public final class WeaponWorldRenderer {
 			}
 			Map<String, Matrix4f> rawAttBones = resolveRawGeoBones(attAssets.geo(), Map.of());
 			Matrix4f attRootMeterMat = new Matrix4f(mirrorScale).mul(slotFrameGeo);
-			submitGeoModelWithRoot(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, 0);
+			boolean hotMuz = slot == AttachSlotKind.MUZZLE && heat3p > 0.72f;
+			submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, 0, hotMuz ? heat3p : 0.0f, flir3p, hotMuz);
 		}
 		poseStack.popPose();
 		return true;
@@ -789,10 +820,30 @@ public final class WeaponWorldRenderer {
 		int tintArgb,
 		int skipMagRoundMask
 	) {
+		submitGeoModelWithHeat(poseStack, collector, assets, rawGeoBones, rootMeterMat, packedLight, tintArgb, skipMagRoundMask, 0.0f, false, false);
+	}
+
+	private static void submitGeoModelWithHeat(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		WeaponModelAssets assets,
+		Map<String, Matrix4f> rawGeoBones,
+		Matrix4f rootMeterMat,
+		int packedLight,
+		int tintArgb,
+		int skipMagRoundMask,
+		float heat01,
+		boolean flirActive,
+		boolean allBonesHot
+	) {
 		final Matrix4f rootCopy = new Matrix4f(rootMeterMat);
+		final float hotFrac = heat01 > 0.72f ? Math.clamp((heat01 - 0.72f) / 0.28f, 0.0f, 1.0f) : 0.0f;
+		final Identifier texId = (flirActive && hotFrac > 0.05f && allBonesHot)
+			? Sector0ClientMod.decalAtlas().solidWhiteTextureId()
+			: assets.textureId();
 		collector.submitCustomGeometry(
 			poseStack,
-			RenderTypes.entityCutoutCull(assets.textureId()),
+			RenderTypes.entityCutoutCull(texId),
 			(pose, vc) -> {
 				Matrix4f basePose = pose.pose();
 				Matrix3f baseNorm = pose.normal();
@@ -809,10 +860,26 @@ public final class WeaponWorldRenderer {
 					if (bmGeo == null || bone.quads().isEmpty()) {
 						continue;
 					}
+					boolean heatedBone = hotFrac > 0.01f && (allBonesHot || "barrel_assembly".equals(bone.name()));
+					int boneLight = heatedBone
+						? (flirActive ? LightCoordsUtil.FULL_BRIGHT : LightCoordsUtil.lightCoordsWithEmission(packedLight, Math.round(4.0f + hotFrac * 11.0f)))
+						: packedLight;
+					int boneTint = tintArgb;
+					if (heatedBone) {
+						if (flirActive) {
+							boneTint = 0xFFFFFFFF;
+						} else {
+							// Dark cherry-red thermal glow tint on overheated barrel / suppressor
+							int r = Math.clamp(Math.round(255.0f), 0, 255);
+							int g = Math.clamp(Math.round(255.0f - hotFrac * 140.0f), 90, 255);
+							int b = Math.clamp(Math.round(255.0f - hotFrac * 185.0f), 55, 255);
+							boneTint = 0xFF000000 | (r << 16) | (g << 8) | b;
+						}
+					}
 					worldMat.set(basePose).mul(rootCopy).mul(bmGeo);
 					boneRot.set(rootCopy).mul(new Matrix3f(bmGeo));
 					normalMat.set(baseNorm).mul(boneRot).scale(assets.unitsPerMeter());
-					Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normalMat, packedLight, tintArgb, pos, norm);
+					Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normalMat, boneLight, boneTint, pos, norm);
 				}
 			}
 		);

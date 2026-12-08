@@ -155,6 +155,8 @@ public final class WeaponClientState {
 	private final double[] lastMuzzleWorldPos = new double[3];
 	private final float[] lastMuzzleForwardDir = new float[] {0.0f, 0.0f, -1.0f};
 	private boolean hasLastMuzzleTransform;
+	private final double[] lastEjectPortWorldPos = new double[3];
+	private boolean hasLastEjectPortPos;
 
 	private DiegeticToast activeToast;
 
@@ -213,6 +215,7 @@ public final class WeaponClientState {
 		lastSyncedAdsQ = -1;
 		lastSyncedTacFlags = -1;
 		hasLastMuzzleTransform = false;
+		hasLastEjectPortPos = false;
 		activeToast = null;
 	}
 
@@ -824,6 +827,23 @@ public final class WeaponClientState {
 
 	public synchronized float[] lastMuzzleForwardDir() {
 		return lastMuzzleForwardDir.clone();
+	}
+
+	public synchronized void setLastEjectPortWorldPos(double ex, double ey, double ez) {
+		if (Double.isFinite(ex) && Double.isFinite(ey) && Double.isFinite(ez)) {
+			lastEjectPortWorldPos[0] = ex;
+			lastEjectPortWorldPos[1] = ey;
+			lastEjectPortWorldPos[2] = ez;
+			hasLastEjectPortPos = true;
+		}
+	}
+
+	public synchronized boolean hasLastEjectPortPos() {
+		return hasLastEjectPortPos;
+	}
+
+	public synchronized double[] lastEjectPortWorldPos() {
+		return lastEjectPortWorldPos.clone();
 	}
 
 	public synchronized Optional<WeaponStateSync> latestWeaponState() {

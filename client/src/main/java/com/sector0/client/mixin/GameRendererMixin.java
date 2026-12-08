@@ -16,6 +16,7 @@ import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.OpticPostEffectController;
+import com.sector0.client.weapon.WeaponShaderBridge;
 import java.util.List;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
@@ -73,6 +74,14 @@ public abstract class GameRendererMixin {
 					this.requestedPostEffects.add(NVG_POST_EFFECT);
 				}
 			}
+		} else if (!strategicActive
+			&& Sector0ClientMod.worldState().localSeat().isEmpty()
+			&& Sector0ClientMod.weaponClientState().isInfantryNvgActive()) {
+			// Dismounted infantry NVG toggle (K): chains nvg.json -> weapon_fx.json!
+			nvgActive = true;
+			if (!this.requestedPostEffects.contains(NVG_POST_EFFECT)) {
+				this.requestedPostEffects.add(NVG_POST_EFFECT);
+			}
 		}
 		if (this.minecraft.level != null) {
 			Identifier cinema = Sector0ShaderBridge.resolveActivePostEffect(this.minecraft, flirActive, nvgActive);
@@ -86,7 +95,16 @@ public abstract class GameRendererMixin {
 					this.requestedPostEffects.add(conc);
 				}
 			}
-			// Chain standalone s0_medical_fx post-effect after cinema & concussion only when injured/medicated.
+			// Chain standalone s0_weapon_fx unconditionally (even at ShaderTier.OFF & after nvg.json!)
+			// whenever glare / suppression / heat shimmer / scope vignette / NVG spot is active (> 0.002).
+			// Yields to Iris which draws the equivalent 2D HUD glare + starburst fallback.
+			if (!strategicActive) {
+				Identifier weaponFx = WeaponShaderBridge.resolveActivePostEffect(this.minecraft, false);
+				if (weaponFx != null && !this.requestedPostEffects.contains(weaponFx)) {
+					this.requestedPostEffects.add(weaponFx);
+				}
+			}
+			// Chain standalone s0_medical_fx post-effect after cinema, concussion & weapon_fx only when injured/medicated.
 			if (!strategicActive) {
 				var detMed = Sector0ClientMod.worldState().localDetailedMedical().orElse(null);
 				Identifier medFx = MedicalShaderBridge.resolveActivePostEffect(this.minecraft, detMed, flirActive || nvgActive);

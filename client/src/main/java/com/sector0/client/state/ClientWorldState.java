@@ -83,8 +83,149 @@ public final class ClientWorldState {
 	private static final float PROJECTILE_MAX_AGE_S = 10.0f;
 	private static final float LONG_FLIGHT_PROJECTILE_MAX_AGE_S = 65.0f;
 	private static final int MAX_PROJECTILES = 512;
+	private static final int MAX_WEAPON_BULLETS = 256;
 	private static final int MAX_SMOKE_CLOUDS = 256;
 	private static final int MAX_PENDING_EVENTS = 512;
+
+	public static final class ActiveWeaponBullet {
+		public static final float TRACER_IGNITION_DIST_M = 12.0f;
+		private static final float MAX_FLIGHT_S = 2.4f;
+		private static final float BALLISTIC_DRAG_PER_M = 0.00145f;
+
+		private final int bulletId;
+		private final int shooterEntityId;
+		private final int weaponKind;
+		private final int ammoId;
+		private final float caliberMm;
+		private final boolean tracer;
+		private final int tracerRgb;
+		private final double originX;
+		private final double originY;
+		private final double originZ;
+		private double prevX;
+		private double prevY;
+		private double prevZ;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private double traveledM;
+		private float ageS;
+		private boolean bounced;
+		private double bounceKinkX;
+		private double bounceKinkY;
+		private double bounceKinkZ;
+		private float bounceKinkAgeS;
+		private float preBounceDirX;
+		private float preBounceDirY;
+		private float preBounceDirZ;
+
+		ActiveWeaponBullet(int bulletId, WeaponShotBroadcast shot) {
+			this.bulletId = bulletId;
+			this.shooterEntityId = shot.shooterEntityId();
+			this.weaponKind = shot.weaponKind();
+			this.ammoId = shot.ammoId();
+			this.caliberMm = (ammoId >= 5 && ammoId <= 7) ? 5.56f : 5.45f;
+			this.tracer = (ammoId == 3 || ammoId == 7);
+			this.tracerRgb = ammoId == 3 ? 0x42FF68 : (ammoId == 7 ? 0xFF4828 : 0xDDE6EE);
+			double[] orig = shot.muzzleWorld();
+			float[] vel = shot.velocity();
+			this.originX = orig[0];
+			this.originY = orig[1];
+			this.originZ = orig[2];
+			this.prevX = originX;
+			this.prevY = originY;
+			this.prevZ = originZ;
+			this.x = originX;
+			this.y = originY;
+			this.z = originZ;
+			this.vx = Float.isFinite(vel[0]) ? vel[0] : 0.0f;
+			this.vy = Float.isFinite(vel[1]) ? vel[1] : 0.0f;
+			this.vz = Float.isFinite(vel[2]) ? vel[2] : 0.0f;
+		}
+
+		void step(float dtS) {
+			this.prevX = this.x;
+			this.prevY = this.y;
+			this.prevZ = this.z;
+			float speed = speedMps();
+			float dragScale = Math.clamp(1.0f - BALLISTIC_DRAG_PER_M * speed * dtS, 0.35f, 1.0f);
+			this.vx *= dragScale;
+			this.vy = this.vy * dragScale - GRAVITY_MPS2 * dtS;
+			this.vz *= dragScale;
+			double dx = (double) this.vx * dtS;
+			double dy = (double) this.vy * dtS;
+			double dz = (double) this.vz * dtS;
+			this.x += dx;
+			this.y += dy;
+			this.z += dz;
+			this.traveledM += Math.sqrt(dx * dx + dy * dy + dz * dz);
+			this.ageS += dtS;
+			if (this.bounced) {
+				this.bounceKinkAgeS += dtS;
+			}
+		}
+
+		void applyBounce(WeaponBulletBounce bounce) {
+			float sp = speedMps();
+			if (sp > 1e-3f) {
+				this.preBounceDirX = vx / sp;
+				this.preBounceDirY = vy / sp;
+				this.preBounceDirZ = vz / sp;
+			}
+			double[] p = bounce.pos();
+			float[] nv = bounce.newVel();
+			this.bounceKinkX = p[0];
+			this.bounceKinkY = p[1];
+			this.bounceKinkZ = p[2];
+			this.bounceKinkAgeS = 0.0f;
+			this.bounced = true;
+			this.prevX = p[0];
+			this.prevY = p[1];
+			this.prevZ = p[2];
+			this.x = p[0];
+			this.y = p[1];
+			this.z = p[2];
+			this.vx = Float.isFinite(nv[0]) ? nv[0] : vx;
+			this.vy = Float.isFinite(nv[1]) ? nv[1] : vy;
+			this.vz = Float.isFinite(nv[2]) ? nv[2] : vz;
+		}
+
+		public int bulletId() { return bulletId; }
+		public int shooterEntityId() { return shooterEntityId; }
+		public int weaponKind() { return weaponKind; }
+		public int ammoId() { return ammoId; }
+		public float caliberMm() { return caliberMm; }
+		public boolean isTracer() { return tracer; }
+		public int tracerRgb() { return tracerRgb; }
+		public boolean isTracerIgnited() { return tracer && traveledM >= TRACER_IGNITION_DIST_M; }
+		public double originX() { return originX; }
+		public double originY() { return originY; }
+		public double originZ() { return originZ; }
+		public double prevX() { return prevX; }
+		public double prevY() { return prevY; }
+		public double prevZ() { return prevZ; }
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float vx() { return vx; }
+		public float vy() { return vy; }
+		public float vz() { return vz; }
+		public float speedMps() { return (float) Math.sqrt(vx * vx + vy * vy + vz * vz); }
+		public double traveledM() { return traveledM; }
+		public float ageS() { return ageS; }
+		public float maxFlightS() { return MAX_FLIGHT_S; }
+		public boolean hasBounced() { return bounced; }
+		public double bounceKinkX() { return bounceKinkX; }
+		public double bounceKinkY() { return bounceKinkY; }
+		public double bounceKinkZ() { return bounceKinkZ; }
+		public float bounceKinkAgeS() { return bounceKinkAgeS; }
+		public float preBounceDirX() { return preBounceDirX; }
+		public float preBounceDirY() { return preBounceDirY; }
+		public float preBounceDirZ() { return preBounceDirZ; }
+	}
 
 	public record SeatBinding(int vehicleId, String seatId) {
 		public SeatBinding {
@@ -487,6 +628,11 @@ public final class ClientWorldState {
 	private final ArrayDeque<CorpseRagdoll> pendingRagdolls = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileImpact> pendingImpactEvents = new ArrayDeque<>();
+	private final ArrayDeque<WeaponShotBroadcast> pendingWeaponShots = new ArrayDeque<>();
+	private final ArrayDeque<WeaponBulletImpact> pendingWeaponImpacts = new ArrayDeque<>();
+	private final ArrayDeque<WeaponBulletBounce> pendingWeaponBounces = new ArrayDeque<>();
+	private final Map<Integer, ActiveWeaponBullet> activeWeaponBullets = new LinkedHashMap<>();
+	private int nextWeaponBulletId;
 	private final ArrayDeque<VehicleCue> pendingCueEvents = new ArrayDeque<>();
 	private final ArrayDeque<BackblastEvent> pendingBackblastEvents = new ArrayDeque<>();
 	private final ArrayDeque<MapTileChunk> pendingMapTileChunks = new ArrayDeque<>();
@@ -662,11 +808,20 @@ public final class ClientWorldState {
 			case PeerMedicalVisualSync m -> peerMedicalVisuals.put(m.entityId(), m);
 			case CorpsePostMortemUpdate m -> pushBounded(pendingCorpseUpdates, m, MAX_PENDING_EVENTS);
 			case WeaponStateSync m -> weaponState.onWeaponStateSync(m, nowMs);
-			case WeaponShotBroadcast ignored -> {
+			case WeaponShotBroadcast m -> {
+				pushBounded(pendingWeaponShots, m, MAX_PENDING_EVENTS);
+				int bid = ++nextWeaponBulletId;
+				putBounded(activeWeaponBullets, bid, new ActiveWeaponBullet(bid, m), MAX_WEAPON_BULLETS);
 			}
-			case WeaponBulletImpact ignored -> {
+			case WeaponBulletImpact m -> {
+				pushBounded(pendingWeaponImpacts, m, MAX_PENDING_EVENTS);
+				if (!m.penetrated()) {
+					removeNearestWeaponBullet(m.pos(), m.ammoId(), 8.0);
+				}
 			}
-			case WeaponBulletBounce ignored -> {
+			case WeaponBulletBounce m -> {
+				pushBounded(pendingWeaponBounces, m, MAX_PENDING_EVENTS);
+				applyWeaponBulletBounce(m);
 			}
 			case MagPackSessionSync m -> weaponState.onMagPackSessionSync(m, nowMs);
 			case PlayerStanceSync m -> weaponState.onPlayerStanceSync(m, localPlayerEntityId, nowMs);
@@ -786,6 +941,14 @@ public final class ClientWorldState {
 				projIt.remove();
 			}
 		}
+		Iterator<ActiveWeaponBullet> bulletIt = activeWeaponBullets.values().iterator();
+		while (bulletIt.hasNext()) {
+			ActiveWeaponBullet b = bulletIt.next();
+			b.step(dtSeconds);
+			if (b.ageS() >= b.maxFlightS() || b.speedMps() < 25.0f) {
+				bulletIt.remove();
+			}
+		}
 		Iterator<ActiveSmokeCloud> smokeIt = smokeClouds.values().iterator();
 		while (smokeIt.hasNext()) {
 			ActiveSmokeCloud c = smokeIt.next();
@@ -819,6 +982,11 @@ public final class ClientWorldState {
 		pendingRagdolls.clear();
 		pendingShotEvents.clear();
 		pendingImpactEvents.clear();
+		pendingWeaponShots.clear();
+		pendingWeaponImpacts.clear();
+		pendingWeaponBounces.clear();
+		activeWeaponBullets.clear();
+		nextWeaponBulletId = 0;
 		pendingCueEvents.clear();
 		pendingBackblastEvents.clear();
 		pendingMapTileChunks.clear();
@@ -946,6 +1114,85 @@ public final class ClientWorldState {
 
 	public List<ProjectileImpact> drainPendingImpactEvents() {
 		return drainQueue(pendingImpactEvents);
+	}
+
+	public List<WeaponShotBroadcast> drainPendingWeaponShots() {
+		return drainQueue(pendingWeaponShots);
+	}
+
+	public List<WeaponBulletImpact> drainPendingWeaponImpacts() {
+		return drainQueue(pendingWeaponImpacts);
+	}
+
+	public List<WeaponBulletBounce> drainPendingWeaponBounces() {
+		return drainQueue(pendingWeaponBounces);
+	}
+
+	public List<ActiveWeaponBullet> activeWeaponBullets() {
+		return List.copyOf(activeWeaponBullets.values());
+	}
+
+	private void removeNearestWeaponBullet(double[] pos, int ammoId, double maxDistM) {
+		if (activeWeaponBullets.isEmpty() || pos == null || pos.length < 3) {
+			return;
+		}
+		double bestDistSq = maxDistM * maxDistM;
+		Integer bestKey = null;
+		for (Map.Entry<Integer, ActiveWeaponBullet> e : activeWeaponBullets.entrySet()) {
+			ActiveWeaponBullet b = e.getValue();
+			if (ammoId > 0 && b.ammoId() != ammoId) {
+				continue;
+			}
+			double dSq = pointToSegmentDistSq(pos[0], pos[1], pos[2], b.prevX(), b.prevY(), b.prevZ(), b.x(), b.y(), b.z());
+			if (dSq < bestDistSq) {
+				bestDistSq = dSq;
+				bestKey = e.getKey();
+			}
+		}
+		if (bestKey != null) {
+			activeWeaponBullets.remove(bestKey);
+		}
+	}
+
+	private void applyWeaponBulletBounce(WeaponBulletBounce bounce) {
+		if (activeWeaponBullets.isEmpty()) {
+			return;
+		}
+		double[] pos = bounce.pos();
+		double bestDistSq = 12.0 * 12.0;
+		ActiveWeaponBullet best = null;
+		for (ActiveWeaponBullet b : activeWeaponBullets.values()) {
+			if (bounce.ammoId() > 0 && b.ammoId() != bounce.ammoId()) {
+				continue;
+			}
+			double dSq = pointToSegmentDistSq(pos[0], pos[1], pos[2], b.prevX(), b.prevY(), b.prevZ(), b.x(), b.y(), b.z());
+			if (dSq < bestDistSq) {
+				bestDistSq = dSq;
+				best = b;
+			}
+		}
+		if (best != null) {
+			best.applyBounce(bounce);
+		}
+	}
+
+	private static double pointToSegmentDistSq(
+		double px, double py, double pz,
+		double ax, double ay, double az,
+		double bx, double by, double bz
+	) {
+		double abx = bx - ax;
+		double aby = by - ay;
+		double abz = bz - az;
+		double lenSq = abx * abx + aby * aby + abz * abz;
+		double t = lenSq > 1e-8 ? Math.clamp(((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / lenSq, 0.0, 1.0) : 0.0;
+		double cx = ax + t * abx;
+		double cy = ay + t * aby;
+		double cz = az + t * abz;
+		double dx = px - cx;
+		double dy = py - cy;
+		double dz = pz - cz;
+		return dx * dx + dy * dy + dz * dz;
 	}
 
 	public List<VehicleCue> drainPendingCueEvents() {

@@ -7,27 +7,45 @@ import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
+import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.model.OrdnanceAssetRegistry;
 import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceAssets;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
+import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
+import com.sector0.client.render.HeadlightProjector;
+import com.sector0.client.render.HeadlightProjector.LightQuad;
 import com.sector0.client.render.InterpolationMath;
+import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
+import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveSmokeCloud;
+import com.sector0.client.state.ClientWorldState.ActiveWeaponBullet;
 import com.sector0.client.vfx.MuzzleBlastPool.BloodDecal;
 import com.sector0.client.vfx.MuzzleBlastPool.BlowoutJet;
+import com.sector0.client.vfx.MuzzleBlastPool.BulletHoleDecal;
 import com.sector0.client.vfx.MuzzleBlastPool.CustomBillboard;
 import com.sector0.client.vfx.MuzzleBlastPool.DirtClod;
 import com.sector0.client.vfx.MuzzleBlastPool.InstantTracer;
 import com.sector0.client.vfx.MuzzleBlastPool.MuzzleFlash;
+import com.sector0.client.vfx.MuzzleBlastPool.MuzzleFlashStyle;
 import com.sector0.client.vfx.MuzzleBlastPool.ShockwaveRing;
 import com.sector0.client.vfx.MuzzleBlastPool.SparkStreak;
 import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import com.sector0.client.vfx.MuzzleBlastPool.TrackMark;
 import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
+import com.sector0.client.weapon.FlashlightGlareSolver;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponShaderBridge;
+import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
+import com.sector0.client.weapon.WeaponSpecLoader.TacticalMode;
+import net.minecraft.client.Minecraft;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.HitResult;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -149,6 +167,14 @@ public final class Sector0VfxRenderer {
 	private static final List<CasingQuad> DEFAULT_SMALL_CARTRIDGE_MESH = buildCasingMesh(
 		12.7f, ShellCasingPool.SMALL_CARTRIDGE_WIDTH_M, ShellCasingPool.SMALL_CARTRIDGE_LENGTH_M
 	);
+	private static final List<CasingQuad> RIFLE_545_STEEL_MESH = buildRifleCasingMesh(
+		ShellCasingPool.RIFLE_CASING_WIDTH_M, ShellCasingPool.RIFLE_CASING_LENGTH_M,
+		0xFF5A6254, 0xFF4D5547, 0xFFB87446
+	);
+	private static final List<CasingQuad> RIFLE_556_BRASS_MESH = buildRifleCasingMesh(
+		ShellCasingPool.RIFLE_CASING_WIDTH_M, ShellCasingPool.RIFLE_CASING_LENGTH_M,
+		0xFFD4AE4E, 0xFFC29B3E, 0xFFAE8246
+	);
 
 	private static final EntityRenderPipelineVariant TRANSLUCENT_CULL_NO_DEPTH_WRITE =
 		new EntityRenderPipelineVariant(
@@ -240,27 +266,48 @@ public final class Sector0VfxRenderer {
 		boolean flirActive,
 		ClientLevel level
 	) {
+		render(poseStack, collector, translucentOrder, worldState, cam, partialTick, flirActive, false, 0.5f, level);
+	}
+
+	public void render(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		OrderedSubmitNodeCollector translucentOrder,
+		ClientWorldState worldState,
+		Vec3 cam,
+		float partialTick,
+		boolean flirActive,
+		boolean nvgActive,
+		float camNightFactor,
+		ClientLevel level
+	) {
 		List<ShellCasing> casings = casingPool.active();
 		boolean hasPlayerRagdolls = !ragdollSolver.isEmpty();
 		List<DirtClod> dirtClods = muzzleBlastPool.dirtClods();
 		List<TrackMark> trackMarks = muzzleBlastPool.trackMarks();
 		List<BloodDecal> bloodDecals = muzzleBlastPool.bloodDecals();
+		List<BulletHoleDecal> bulletHoles = muzzleBlastPool.bulletHoleDecals();
 		List<CustomBillboard> customBillboards = muzzleBlastPool.customBillboards();
 		List<ActiveSmokeCloud> smokeClouds = worldState.smokeClouds();
+		List<ActiveWeaponBullet> weaponBullets = worldState.activeWeaponBullets();
 		Collection<BlockDecalEntry> decals = worldState.decals();
 		boolean hasRagdollNpcs = !ragdollNpcManager.isEmpty();
 		boolean hasAdditiveBlast = muzzleBlastPool.hasAdditiveEffects();
+		boolean hasTacticalBeams = hasActiveTacticalBeams(worldState);
 
 		if (casings.isEmpty()
 			&& !hasPlayerRagdolls
 			&& dirtClods.isEmpty()
 			&& trackMarks.isEmpty()
 			&& bloodDecals.isEmpty()
+			&& bulletHoles.isEmpty()
 			&& customBillboards.isEmpty()
 			&& smokeClouds.isEmpty()
+			&& weaponBullets.isEmpty()
 			&& decals.isEmpty()
 			&& !hasRagdollNpcs
-			&& !hasAdditiveBlast) {
+			&& !hasAdditiveBlast
+			&& !hasTacticalBeams) {
 			return;
 		}
 		atlas.ensureUploaded();
@@ -428,6 +475,10 @@ public final class Sector0VfxRenderer {
 			);
 		}
 
+		if (!bulletHoles.isEmpty()) {
+			submitBulletHoleDecals(poseStack, translucentOrder, bulletHoles, cam, flirActive, level);
+		}
+
 		if (!decals.isEmpty()) {
 			translucentOrder.submitCustomGeometry(
 				poseStack,
@@ -490,6 +541,25 @@ public final class Sector0VfxRenderer {
 						emitInstantTracer(mat, vc, tracer, partialTick, cam);
 					}
 				}
+			);
+		}
+
+		if (!weaponBullets.isEmpty()) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				Sector0WorldRenderer.additiveNoDepthQuads(),
+				(pose, vc) -> {
+					Matrix4f mat = pose.pose();
+					for (ActiveWeaponBullet b : weaponBullets) {
+						emitSmallArmsBulletVisual(mat, vc, b, partialTick, cam);
+					}
+				}
+			);
+		}
+
+		if (hasTacticalBeams && level != null) {
+			submitTacticalLasersAndFlashlights(
+				poseStack, translucentOrder, worldState, smokeClouds, cam, flirActive, nvgActive, camNightFactor, level
 			);
 		}
 	}
@@ -567,6 +637,12 @@ public final class Sector0VfxRenderer {
 	}
 
 	private static List<CasingQuad> selectCasingMesh(ShellCasing c) {
+		if (ShellCasingPool.CASING_545_STEEL.equals(c.casingModelId())) {
+			return RIFLE_545_STEEL_MESH;
+		}
+		if (ShellCasingPool.CASING_556_BRASS.equals(c.casingModelId())) {
+			return RIFLE_556_BRASS_MESH;
+		}
 		if (c.caliberMm() >= 40.0f
 			&& Math.abs(c.widthM() - ShellCasingPool.LARGE_STUB_WIDTH_M) < 1e-4f
 			&& Math.abs(c.lengthM() - ShellCasingPool.LARGE_STUB_LENGTH_M) < 1e-4f) {
@@ -578,6 +654,31 @@ public final class Sector0VfxRenderer {
 			return DEFAULT_SMALL_CARTRIDGE_MESH;
 		}
 		return buildCasingMesh(c.caliberMm(), c.widthM(), c.lengthM());
+	}
+
+	private static List<CasingQuad> buildRifleCasingMesh(
+		float widthM,
+		float lengthM,
+		int bodyArgb,
+		int neckArgb,
+		int primerArgb
+	) {
+		float r = Math.max(widthM * 0.5f, 0.005f);
+		float len = Math.max(lengthM, 0.01f);
+		float z0 = -len * 0.5f;
+		float zEnd = len * 0.5f;
+		float zRimEnd = z0 + len * 0.12f;
+		float zShoulder = z0 + len * 0.68f;
+		float zNeck = z0 + len * 0.82f;
+		List<CasingQuad> quads = new ArrayList<>(64);
+		addAnnulus(quads, z0, r * 0.44f, r * 1.06f, false, neckArgb);
+		addOctDisc(quads, z0 - 0.0005f, r * 0.44f, false, primerArgb);
+		addFrustum(quads, z0, zRimEnd, r * 1.06f, r * 1.06f, neckArgb);
+		addFrustum(quads, zRimEnd, zShoulder, r * 1.00f, r * 0.90f, bodyArgb);
+		addFrustum(quads, zShoulder, zNeck, r * 0.90f, r * 0.58f, neckArgb);
+		addFrustum(quads, zNeck, zEnd, r * 0.58f, r * 0.56f, neckArgb);
+		addOctDisc(quads, zEnd - 0.0005f, r * 0.45f, true, 0xFF151210);
+		return List.copyOf(quads);
 	}
 
 	private static void addFrustum(
@@ -736,7 +837,7 @@ public final class Sector0VfxRenderer {
 		}
 	}
 
-	static RenderType additiveEmissiveNoDepthWriteQuads(Identifier textureId) {
+	public static RenderType additiveEmissiveNoDepthWriteQuads(Identifier textureId) {
 		return ADDITIVE_EMISSIVE_NO_DEPTH_WRITE_TYPES.computeIfAbsent(
 			Objects.requireNonNull(textureId, "textureId"),
 			id -> RenderType.create(
@@ -1291,7 +1392,7 @@ public final class Sector0VfxRenderer {
 			return;
 		}
 
-		// 120mm cannon side shockwave pressure petals vs snappy MG perpendicular starburst cross ("small explosion").
+		// 120mm cannon side shockwave pressure petals vs per-muzzle rifle flash vs MG starburst cross.
 		if (f.mainCannon()) {
 			float sideR = f.sideFinRadiusM() * scale;
 			float bx = ox + dir.x * 0.35f;
@@ -1312,6 +1413,60 @@ public final class Sector0VfxRenderer {
 					bx + wx, by + wy, bz + wz, petalBase,
 					sx + wx * 0.25f, sy + wy * 0.25f, sz + wz * 0.25f, petalTip,
 					sx - wx * 0.25f, sy - wy * 0.25f, sz - wz * 0.25f, petalTip
+				);
+			}
+		} else if (f.style() == MuzzleFlashStyle.AK12_BRAKE_SIDE_FINS) {
+			// AK-12 compensator vents sharp glowing gas jets diagonally sideways (±right + slight forward).
+			float sideR = f.sideFinRadiusM() * scale;
+			float bx = ox + dir.x * 0.055f;
+			float by = oy + dir.y * 0.055f;
+			float bz = oz + dir.z * 0.055f;
+			int finBase = withAlpha(0xFFF6C6, intensity * 0.92f);
+			int finTip = withAlpha(0xFF6214, 0.0f);
+			for (int sgn = -1; sgn <= 1; sgn += 2) {
+				float jx = right.x * sgn + dir.x * 0.32f;
+				float jy = right.y * sgn + dir.y * 0.32f;
+				float jz = right.z * sgn + dir.z * 0.32f;
+				float sx = bx + jx * sideR;
+				float sy = by + jy * sideR;
+				float sz = bz + jz * sideR;
+				float hw = sideR * 0.22f;
+				emitDoubleSidedQuad(
+					mat, vc,
+					bx - up.x * hw, by - up.y * hw, bz - up.z * hw, finBase,
+					bx + up.x * hw, by + up.y * hw, bz + up.z * hw, finBase,
+					sx + up.x * (hw * 0.18f), sy + up.y * (hw * 0.18f), sz + up.z * (hw * 0.18f), finTip,
+					sx - up.x * (hw * 0.18f), sy - up.y * (hw * 0.18f), sz - up.z * (hw * 0.18f), finTip
+				);
+			}
+		} else if (f.style() == MuzzleFlashStyle.M4_THREE_PRONG_STAR) {
+			// M4A1 SureFire 3-prong flash hider characteristic 3-lobe 120-degree star.
+			float starR = f.sideFinRadiusM() * scale;
+			float bx = ox + dir.x * 0.055f;
+			float by = oy + dir.y * 0.055f;
+			float bz = oz + dir.z * 0.055f;
+			int starCenter = withAlpha(0xFFFFDE, intensity * 0.95f);
+			int starTip = withAlpha(0xFF7218, 0.0f);
+			for (int i = 0; i < 3; i++) {
+				double ang = (Math.PI * 2.0 * i) / 3.0 + f.rollRad();
+				float c = (float) Math.cos(ang);
+				float s = (float) Math.sin(ang);
+				float rx = right.x * c + up.x * s;
+				float ry = right.y * c + up.y * s;
+				float rz = right.z * c + up.z * s;
+				float tx = -right.x * s + up.x * c;
+				float ty = -right.y * s + up.y * c;
+				float tz = -right.z * s + up.z * c;
+				float hw = starR * 0.17f;
+				float tipX = bx + rx * starR + dir.x * (starR * 0.28f);
+				float tipY = by + ry * starR + dir.y * (starR * 0.28f);
+				float tipZ = bz + rz * starR + dir.z * (starR * 0.28f);
+				emitDoubleSidedQuad(
+					mat, vc,
+					bx - tx * hw, by - ty * hw, bz - tz * hw, starCenter,
+					bx + tx * hw, by + ty * hw, bz + tz * hw, starCenter,
+					tipX + tx * (hw * 0.15f), tipY + ty * (hw * 0.15f), tipZ + tz * (hw * 0.15f), starTip,
+					tipX - tx * (hw * 0.15f), tipY - ty * (hw * 0.15f), tipZ - tz * (hw * 0.15f), starTip
 				);
 			}
 		} else {
@@ -1344,6 +1499,453 @@ public final class Sector0VfxRenderer {
 				);
 			}
 		}
+	}
+
+	private void submitBulletHoleDecals(
+		PoseStack poseStack,
+		OrderedSubmitNodeCollector translucentOrder,
+		List<BulletHoleDecal> holes,
+		Vec3 cam,
+		boolean flirActive,
+		ClientLevel level
+	) {
+		Map<Identifier, List<BulletHoleDecal>> byTex = new LinkedHashMap<>();
+		for (BulletHoleDecal h : holes) {
+			double dx = h.x() - cam.x;
+			double dy = h.y() - cam.y;
+			double dz = h.z() - cam.z;
+			if (dx * dx + dy * dy + dz * dz > 72.0 * 72.0) {
+				continue;
+			}
+			Identifier tex = DecalTextureAtlas.bulletHoleTextureForMaterial(h.materialClass());
+			byTex.computeIfAbsent(tex, k -> new ArrayList<>()).add(h);
+		}
+		for (Map.Entry<Identifier, List<BulletHoleDecal>> entry : byTex.entrySet()) {
+			List<BulletHoleDecal> group = entry.getValue();
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				translucentNoDepthWriteQuads(entry.getKey()),
+				(pose, vc) -> {
+					Matrix4f mat = pose.pose();
+					Matrix3f normMat = pose.normal();
+					Vector3f axis = new Vector3f();
+					Vector3f ref = new Vector3f();
+					Vector3f right = new Vector3f();
+					Vector3f up = new Vector3f();
+					Vector3f rRot = new Vector3f();
+					Vector3f uRot = new Vector3f();
+					Vector3f norm = new Vector3f();
+					Vector3f vpos = new Vector3f();
+					for (BulletHoleDecal h : group) {
+						float fade = h.ageS() > h.lifetimeS() - 8.0f
+							? Math.clamp((h.lifetimeS() - h.ageS()) / 8.0f, 0.0f, 1.0f)
+							: 1.0f;
+						if (fade <= 0.01f) {
+							continue;
+						}
+						axis.set(h.nx(), h.ny(), h.nz()).normalize();
+						ref.set(Math.abs(axis.y) > 0.92f ? 1.0f : 0.0f, Math.abs(axis.y) > 0.92f ? 0.0f : 1.0f, 0.0f);
+						axis.cross(ref, right).normalize();
+						right.cross(axis, up).normalize();
+						float half = h.sizeM() * 0.5f;
+						float cs = (float) Math.cos(h.rollRad()) * half;
+						float sn = (float) Math.sin(h.rollRad()) * half;
+						rRot.set(right.x * cs + up.x * sn, right.y * cs + up.y * sn, right.z * cs + up.z * sn);
+						uRot.set(-right.x * sn + up.x * cs, -right.y * sn + up.y * cs, -right.z * sn + up.z * cs);
+						float cx = (float) (h.x() - cam.x) + axis.x * DECAL_NORMAL_OFFSET_M;
+						float cy = (float) (h.y() - cam.y) + axis.y * DECAL_NORMAL_OFFSET_M;
+						float cz = (float) (h.z() - cam.z) + axis.z * DECAL_NORMAL_OFFSET_M;
+						normMat.transform(norm.set(axis)).normalize();
+						int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, h.x() + axis.x * 0.1, h.y() + axis.y * 0.1, h.z() + axis.z * 0.1);
+						int color = withAlpha(flirActive ? 0x909090 : 0xFFFFFF, fade * 0.94f);
+						emitBillboardVertex(vc, mat, cx - rRot.x - uRot.x, cy - rRot.y - uRot.y, cz - rRot.z - uRot.z, color, 0.0f, 1.0f, light, norm, vpos);
+						emitBillboardVertex(vc, mat, cx + rRot.x - uRot.x, cy + rRot.y - uRot.y, cz + rRot.z - uRot.z, color, 1.0f, 1.0f, light, norm, vpos);
+						emitBillboardVertex(vc, mat, cx + rRot.x + uRot.x, cy + rRot.y + uRot.y, cz + rRot.z + uRot.z, color, 1.0f, 0.0f, light, norm, vpos);
+						emitBillboardVertex(vc, mat, cx - rRot.x + uRot.x, cy - rRot.y + uRot.y, cz - rRot.z + uRot.z, color, 0.0f, 0.0f, light, norm, vpos);
+					}
+				}
+			);
+		}
+	}
+
+	private static void emitSmallArmsBulletVisual(
+		Matrix4f mat,
+		VertexConsumer vc,
+		ActiveWeaponBullet b,
+		float partialTick,
+		Vec3 cam
+	) {
+		double wx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
+		double wy = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
+		double wz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
+		float speed = b.speedMps();
+		if (speed < 25.0f) {
+			return;
+		}
+		float invSpd = 1.0f / speed;
+		float dx = b.vx() * invSpd;
+		float dy = b.vy() * invSpd;
+		float dz = b.vz() * invSpd;
+
+		float tipX = (float) (wx - cam.x);
+		float tipY = (float) (wy - cam.y);
+		float tipZ = (float) (wz - cam.z);
+
+		if (b.isTracer()) {
+			// Authentic 12 m delayed tracer pyrotechnic ignition!
+			double estTraveled = b.traveledM() - (1.0 - partialTick) * speed * TICK_DT_S;
+			if (estTraveled < ActiveWeaponBullet.TRACER_IGNITION_DIST_M) {
+				return;
+			}
+			float len = Math.clamp(speed * 0.016f, 1.2f, 3.8f);
+			double distPastIgn = estTraveled - ActiveWeaponBullet.TRACER_IGNITION_DIST_M;
+			len = (float) Math.min(len, Math.max(0.35, distPastIgn));
+			float tailX = tipX - dx * len;
+			float tailY = tipY - dy * len;
+			float tailZ = tipZ - dz * len;
+			int haloRgb = b.tracerRgb();
+			emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.028f, withAlpha(haloRgb, 0.0f), withAlpha(haloRgb, 0.88f));
+			emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.014f, withAlpha(haloRgb, 0.15f), 0xFFFFFFFF);
+
+			// Render visible glowing kinked ricochet arc if this tracer just bounced!
+			if (b.hasBounced() && b.bounceKinkAgeS() < 0.14f) {
+				float fade = Math.clamp(1.0f - b.bounceKinkAgeS() / 0.14f, 0.0f, 1.0f);
+				float kx = (float) (b.bounceKinkX() - cam.x);
+				float ky = (float) (b.bounceKinkY() - cam.y);
+				float kz = (float) (b.bounceKinkZ() - cam.z);
+				float preLen = 1.8f;
+				float px = kx - b.preBounceDirX() * preLen;
+				float py = ky - b.preBounceDirY() * preLen;
+				float pz = kz - b.preBounceDirZ() * preLen;
+				emitAdditiveRibbonSegment(mat, vc, px, py, pz, kx, ky, kz, 0.026f, withAlpha(haloRgb, 0.0f), withAlpha(haloRgb, 0.75f * fade));
+				emitAdditiveRibbonSegment(mat, vc, kx, ky, kz, tipX, tipY, tipZ, 0.026f, withAlpha(haloRgb, 0.82f * fade), 0xFFFFFFFF);
+			}
+			return;
+		}
+
+		// Non-tracer ball/AP round: ultra-thin subtle cold-silver air-glint ONLY within < 45 m!
+		double distSq = tipX * tipX + tipY * tipY + tipZ * tipZ;
+		if (distSq > 45.0 * 45.0) {
+			return;
+		}
+		float glintLen = 0.90f;
+		float tailX = tipX - dx * glintLen;
+		float tailY = tipY - dy * glintLen;
+		float tailZ = tipZ - dz * glintLen;
+		emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.006f, 0x00DDE6EE, withAlpha(0xDDE6EE, 0.14f));
+	}
+
+	private static void emitAdditiveRibbonSegment(
+		Matrix4f mat,
+		VertexConsumer vc,
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		float halfWidth,
+		int tailColor,
+		int tipColor
+	) {
+		Vector3f dir = new Vector3f(x1 - x0, y1 - y0, z1 - z0);
+		if (dir.lengthSquared() < 1e-8f) {
+			return;
+		}
+		dir.normalize();
+		Vector3f refUp = Math.abs(dir.y) > 0.94f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f right = dir.cross(refUp, new Vector3f()).normalize().mul(halfWidth);
+		Vector3f up = right.cross(dir, new Vector3f()).normalize().mul(halfWidth);
+		emitDoubleSidedQuad(
+			mat, vc,
+			x0 - right.x, y0 - right.y, z0 - right.z, tailColor,
+			x0 + right.x, y0 + right.y, z0 + right.z, tailColor,
+			x1 + right.x, y1 + right.y, z1 + right.z, tipColor,
+			x1 - right.x, y1 - right.y, z1 - right.z, tipColor
+		);
+		emitDoubleSidedQuad(
+			mat, vc,
+			x0 - up.x, y0 - up.y, z0 - up.z, tailColor,
+			x0 + up.x, y0 + up.y, z0 + up.z, tailColor,
+			x1 + up.x, y1 + up.y, z1 + up.z, tipColor,
+			x1 - up.x, y1 - up.y, z1 - up.z, tipColor
+		);
+	}
+
+	private static boolean hasActiveTacticalBeams(ClientWorldState worldState) {
+		WeaponClientState ws = worldState.weaponState();
+		if (ws.isHoldingFirearm() && ws.tacticalMode() != TacticalMode.OFF) {
+			return true;
+		}
+		for (PlayerWeaponVisualSync vis : ws.allRemoteWeaponVisuals().values()) {
+			if (vis != null && !vis.weaponId().isEmpty() && (vis.tacticalFlags() & 0x07) != 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private record TacticalBeamRender(
+		double ox, double oy, double oz,
+		float dx, float dy, float dz,
+		double endX, double endY, double endZ,
+		boolean hit,
+		int rgb,
+		float alpha,
+		float dotRadiusM
+	) {
+	}
+
+	private record StarburstRender(
+		double x, double y, double z,
+		float halfSizeM,
+		float alpha,
+		int rgb
+	) {
+	}
+
+	private void submitTacticalLasersAndFlashlights(
+		PoseStack poseStack,
+		OrderedSubmitNodeCollector translucentOrder,
+		ClientWorldState worldState,
+		List<ActiveSmokeCloud> smokeClouds,
+		Vec3 cam,
+		boolean flirActive,
+		boolean nvgActive,
+		float camNightFactor,
+		ClientLevel level
+	) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || level == null) {
+			return;
+		}
+		int localId = mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+		WeaponClientState ws = worldState.weaponState();
+		LevelSolidBlockQuery terrain = new LevelSolidBlockQuery(level);
+		boolean rasterPoolFallback = !flirActive && !nvgActive && !Sector0ShaderBridge.hasActiveDynamicHeadlights();
+
+		List<TacticalBeamRender> lasers = new ArrayList<>();
+		List<LightQuad> flashlightQuads = new ArrayList<>();
+		List<StarburstRender> starbursts = new ArrayList<>();
+
+		// Local player tactical laser / flashlight
+		if (ws.isHoldingFirearm() && ws.tacticalMode() != TacticalMode.OFF && mc.player != null) {
+			double[] orig = ws.hasLastMuzzleTransform()
+				? ws.lastMuzzleWorldPos()
+				: new double[] {mc.player.getX(), mc.player.getEyeY() - 0.10, mc.player.getZ()};
+			float[] dir = ws.hasLastMuzzleTransform()
+				? ws.lastMuzzleForwardDir()
+				: new float[] {(float) mc.player.getLookAngle().x, (float) mc.player.getLookAngle().y, (float) mc.player.getLookAngle().z};
+			String tacId = ws.equippedAttachment(AttachSlotKind.TACTICAL_SIDE);
+			collectTacticalEmitterVisuals(
+				level, terrain, smokeClouds, cam, nvgActive, camNightFactor, rasterPoolFallback,
+				true, orig[0], orig[1], orig[2], dir[0], dir[1], dir[2],
+				tacId, ws.tacticalMode(), lasers, flashlightQuads, starbursts
+			);
+		}
+
+		// Remote peers tactical lasers / flashlights / Tarkov enemy lens starburst!
+		for (PlayerWeaponVisualSync vis : ws.allRemoteWeaponVisuals().values()) {
+			if (vis == null || vis.entityId() == localId || vis.weaponId().isEmpty()) {
+				continue;
+			}
+			TacticalMode mode = TacticalMode.fromWireTag(vis.tacticalFlags() & 0x07);
+			if (mode == TacticalMode.OFF) {
+				continue;
+			}
+			Entity peer = level.getEntity(vis.entityId());
+			if (peer == null || !peer.isAlive()) {
+				continue;
+			}
+			Vec3 look = peer.getLookAngle();
+			Vec3 emit = peer.getEyePosition().add(look.scale(0.55)).add(0.0, -0.10, 0.0);
+			if (emit.distanceToSqr(cam) > 96.0 * 96.0) {
+				continue;
+			}
+			String tacId = vis.equippedAttachments().size() > AttachSlotKind.TACTICAL_SIDE.index()
+				? vis.equippedAttachments().get(AttachSlotKind.TACTICAL_SIDE.index())
+				: "";
+			collectTacticalEmitterVisuals(
+				level, terrain, smokeClouds, cam, nvgActive, camNightFactor, rasterPoolFallback,
+				false, emit.x, emit.y, emit.z, (float) look.x, (float) look.y, (float) look.z,
+				tacId, mode, lasers, flashlightQuads, starbursts
+			);
+		}
+
+		if (!lasers.isEmpty() || !flashlightQuads.isEmpty()) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				Sector0WorldRenderer.additiveNoDepthQuads(),
+				(pose, vc) -> {
+					Matrix4f mat = pose.pose();
+					for (LightQuad q : flashlightQuads) {
+						vc.addVertex(mat, q.x0(), q.y0(), q.z0()).setColor(q.c0());
+						vc.addVertex(mat, q.x1(), q.y1(), q.z1()).setColor(q.c1());
+						vc.addVertex(mat, q.x2(), q.y2(), q.z2()).setColor(q.c2());
+						vc.addVertex(mat, q.x3(), q.y3(), q.z3()).setColor(q.c3());
+					}
+					for (TacticalBeamRender b : lasers) {
+						float x0 = (float) (b.ox() - cam.x);
+						float y0 = (float) (b.oy() - cam.y);
+						float z0 = (float) (b.oz() - cam.z);
+						float x1 = (float) (b.endX() - cam.x);
+						float y1 = (float) (b.endY() - cam.y);
+						float z1 = (float) (b.endZ() - cam.z);
+						int beamCol = withAlpha(b.rgb(), b.alpha());
+						emitAdditiveRibbonSegment(mat, vc, x0, y0, z0, x1, y1, z1, 0.004f, beamCol, withAlpha(b.rgb(), b.alpha() * 0.72f));
+						if (b.hit()) {
+							// Bright camera-facing laser dot scaled cleanly with distance (0.018..0.07 m)
+							Vector3f toCam = new Vector3f(-x1, -y1, -z1);
+							if (toCam.lengthSquared() > 1e-6f) {
+								toCam.normalize();
+							} else {
+								toCam.set(0.0f, 0.0f, 1.0f);
+							}
+							Vector3f refUp = Math.abs(toCam.y) > 0.94f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+							Vector3f right = refUp.cross(toCam, new Vector3f()).normalize().mul(b.dotRadiusM());
+							Vector3f up = toCam.cross(right, new Vector3f()).normalize().mul(b.dotRadiusM());
+							int dotCol = withAlpha(b.rgb(), 0.96f);
+							emitDoubleSidedQuad(
+								mat, vc,
+								x1 - right.x - up.x, y1 - right.y - up.y, z1 - right.z - up.z, dotCol,
+								x1 + right.x - up.x, y1 + right.y - up.y, z1 + right.z - up.z, dotCol,
+								x1 + right.x + up.x, y1 + right.y + up.y, z1 + right.z + up.z, dotCol,
+								x1 - right.x + up.x, y1 - right.y + up.y, z1 - right.z + up.z, dotCol
+							);
+						}
+					}
+				}
+			);
+		}
+
+		// World-space Tarkov blinding lens starburst over enemy flashlight emitters (grows up to 0.85 m!)
+		if (!starbursts.isEmpty()) {
+			translucentOrder.submitCustomGeometry(
+				poseStack,
+				additiveEmissiveNoDepthWriteQuads(atlas.glareStarburstTextureId()),
+				(pose, vc) -> {
+					Matrix4f mat = pose.pose();
+					Matrix3f normMat = pose.normal();
+					Vector3f toCam = new Vector3f();
+					Vector3f refUp = new Vector3f();
+					Vector3f right = new Vector3f();
+					Vector3f up = new Vector3f();
+					Vector3f norm = new Vector3f();
+					Vector3f vpos = new Vector3f();
+					for (StarburstRender sb : starbursts) {
+						float cx = (float) (sb.x() - cam.x);
+						float cy = (float) (sb.y() - cam.y);
+						float cz = (float) (sb.z() - cam.z);
+						toCam.set(-cx, -cy, -cz);
+						if (toCam.lengthSquared() < 1e-6f) {
+							continue;
+						}
+						toCam.normalize();
+						refUp.set(Math.abs(toCam.y) > 0.94f ? 1.0f : 0.0f, Math.abs(toCam.y) > 0.94f ? 0.0f : 1.0f, 0.0f);
+						refUp.cross(toCam, right).normalize().mul(sb.halfSizeM());
+						toCam.cross(right, up).normalize().mul(sb.halfSizeM());
+						normMat.transform(norm.set(toCam)).normalize();
+						int color = withAlpha(sb.rgb(), sb.alpha());
+						emitBillboardVertex(vc, mat, cx - right.x - up.x, cy - right.y - up.y, cz - right.z - up.z, color, 0.0f, 1.0f, LightCoordsUtil.FULL_BRIGHT, norm, vpos);
+						emitBillboardVertex(vc, mat, cx + right.x - up.x, cy + right.y - up.y, cz + right.z - up.z, color, 1.0f, 1.0f, LightCoordsUtil.FULL_BRIGHT, norm, vpos);
+						emitBillboardVertex(vc, mat, cx + right.x + up.x, cy + right.y + up.y, cz + right.z + up.z, color, 1.0f, 0.0f, LightCoordsUtil.FULL_BRIGHT, norm, vpos);
+						emitBillboardVertex(vc, mat, cx - right.x + up.x, cy - right.y + up.y, cz - right.z + up.z, color, 0.0f, 0.0f, LightCoordsUtil.FULL_BRIGHT, norm, vpos);
+					}
+				}
+			);
+		}
+	}
+
+	private static void collectTacticalEmitterVisuals(
+		ClientLevel level,
+		LevelSolidBlockQuery terrain,
+		List<ActiveSmokeCloud> smokeClouds,
+		Vec3 cam,
+		boolean nvgActive,
+		float camNightFactor,
+		boolean rasterPoolFallback,
+		boolean isLocal,
+		double ox, double oy, double oz,
+		float dx, float dy, float dz,
+		String tacId,
+		TacticalMode mode,
+		List<TacticalBeamRender> outLasers,
+		List<LightQuad> outFlashlightQuads,
+		List<StarburstRender> outStarbursts
+	) {
+		boolean visLaser = mode == TacticalMode.LASER_VIS || mode == TacticalMode.FLASHLIGHT_LASER;
+		boolean irLaser = mode == TacticalMode.LASER_IR || mode == TacticalMode.IR_FLOOD;
+		boolean visLight = FlashlightGlareSolver.isVisibleFlashlightActive(tacId, mode);
+		boolean irFlood = FlashlightGlareSolver.isIrFloodActive(tacId, mode);
+
+		boolean inSmoke = isNearAnySmokeCloud(ox + dx * 2.5, oy + dy * 2.5, oz + dz * 2.5, smokeClouds);
+
+		if (visLaser || (irLaser && nvgActive)) {
+			Vec3 start = new Vec3(ox, oy, oz);
+			Vec3 end = start.add(dx * 120.0, dy * 120.0, dz * 120.0);
+			HitResult hr = level.clip(new ClipContext(
+				start, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, net.minecraft.world.phys.shapes.CollisionContext.empty()
+			));
+			boolean hit = hr.getType() != HitResult.Type.MISS;
+			Vec3 hitPos = hit ? hr.getLocation().subtract(dx * 0.015, dy * 0.015, dz * 0.015) : end;
+			double dist = hitPos.distanceTo(cam);
+			float dotR = Math.clamp(0.018f + (float) dist * 0.0009f, 0.018f, 0.070f);
+			int rgb;
+			float alpha;
+			if (!visLaser) {
+				// Pure IR laser: invisible naked-eye (already skipped above), crisp bright green-white under NVG!
+				rgb = 0xB8FFC4;
+				alpha = 0.65f;
+			} else {
+				// Perst-4 crisp green laser vs PEQ-15 red laser
+				rgb = "tac_perst4".equals(tacId) ? 0x38FF5E : 0xFF3428;
+				alpha = inSmoke ? 0.45f : (0.04f + 0.14f * camNightFactor);
+			}
+			outLasers.add(new TacticalBeamRender(
+				ox, oy, oz, dx, dy, dz,
+				hitPos.x, hitPos.y, hitPos.z, hit,
+				rgb, alpha, dotR
+			));
+		}
+
+		if (visLight) {
+			outFlashlightQuads.addAll(HeadlightProjector.projectTacticalFlashlight(
+				ox, oy, oz, dx, dy, dz,
+				cam.x, cam.y, cam.z, terrain, camNightFactor, inSmoke, rasterPoolFallback
+			));
+		}
+
+		// World-space starburst over remote enemy flashlight/IR flood lens obscuring silhouette (Spec §7.4)
+		if (!isLocal && (visLight || (irFlood && nvgActive))) {
+			double distM = Math.sqrt((ox - cam.x) * (ox - cam.x) + (oy - cam.y) * (oy - cam.y) + (oz - cam.z) * (oz - cam.z));
+			if (distM > 0.3 && distM < FlashlightGlareSolver.MAX_GLARE_DIST_M) {
+				float g = WeaponShaderBridge.smoothedGlare01();
+				double toCamX = (cam.x - ox) / distM;
+				double toCamY = (cam.y - oy) / distM;
+				double toCamZ = (cam.z - oz) / distM;
+				float cosBeam = (float) (dx * toCamX + dy * toCamY + dz * toCamZ);
+				if (cosBeam > 0.85f) {
+					float size = Math.clamp(0.14f + 0.71f * g, 0.14f, 0.85f);
+					float alpha = Math.clamp(0.28f + 0.72f * g, 0.25f, 1.0f);
+					outStarbursts.add(new StarburstRender(
+						ox, oy, oz, size * 0.5f, alpha, nvgActive ? 0xD8FFE0 : 0xF4FAFF
+					));
+				}
+			}
+		}
+	}
+
+	private static boolean isNearAnySmokeCloud(double x, double y, double z, List<ActiveSmokeCloud> clouds) {
+		if (clouds == null || clouds.isEmpty()) {
+			return false;
+		}
+		for (ActiveSmokeCloud c : clouds) {
+			double[] center = c.center();
+			double dx = x - center[0];
+			double dy = y - center[1];
+			double dz = z - center[2];
+			double r = c.radiusM() + 1.5;
+			if (dx * dx + dy * dy + dz * dz <= r * r) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static void emitPixelShockwaveRing(

@@ -95,6 +95,7 @@ public final class Sector0ShaderBridge {
 	private static boolean frameUploaded;
 	private static boolean activeThisFrame;
 	private static Boolean irisLoadedCache;
+	private static Boolean irisActiveTestOverride;
 	private static Object irisApiInstanceCache;
 	private static java.lang.reflect.Method irisShaderInUseMethodCache;
 	private static boolean irisReflectionResolved;
@@ -267,7 +268,7 @@ public final class Sector0ShaderBridge {
 	}
 
 	public static Identifier resolveActivePostEffect(Minecraft minecraft, boolean flirActive, boolean nvgActive) {
-		if (flirActive || nvgActive || isExternalIrisShaderActive()) {
+		if (flirActive || nvgActive || isIrisShaderActive()) {
 			activeThisFrame = false;
 			return null;
 		}
@@ -330,7 +331,7 @@ public final class Sector0ShaderBridge {
 		boolean nvgActive,
 		boolean strategicActive
 	) {
-		if (flirActive || nvgActive || strategicActive || isExternalIrisShaderActive()) {
+		if (flirActive || nvgActive || strategicActive || isIrisShaderActive()) {
 			return null;
 		}
 		ConcussionController conc = ConcussionController.shared();
@@ -538,6 +539,25 @@ public final class Sector0ShaderBridge {
 		}
 		OWNED_RING_BUFFERS.clear();
 		activeThisFrame = false;
+	}
+
+	public static boolean isIrisShaderActive() {
+		if (irisActiveTestOverride != null) {
+			return irisActiveTestOverride;
+		}
+		return isExternalIrisShaderActive();
+	}
+
+	/**
+	 * Test-only hook to simulate an active Iris shader pack cleanly without reflection hacks.
+	 * Pass {@code null} to restore live Fabric/Iris detection.
+	 */
+	public static void setIrisShaderActiveForTest(Boolean override) {
+		irisActiveTestOverride = override;
+	}
+
+	public static Matrix4f lastViewProjMatrix() {
+		return frameHasValidCamera ? new Matrix4f(VIEW_PROJ) : null;
 	}
 
 	private static boolean isExternalIrisShaderActive() {

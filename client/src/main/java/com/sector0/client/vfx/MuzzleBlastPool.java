@@ -3,6 +3,8 @@ package com.sector0.client.vfx;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletBounce;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletImpact;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import java.util.ArrayDeque;
 import java.util.Iterator;
@@ -27,7 +29,67 @@ public final class MuzzleBlastPool {
 	public static final int MAX_INSTANT_TRACERS = 64;
 	public static final int MAX_TRACK_MARKS = 480;
 	public static final int MAX_BLOOD_DECALS = 320;
+	public static final int MAX_BULLET_HOLES = 256;
 	public static final int MAX_BILLBOARDS = 1800;
+	public static final float BULLET_HOLE_LIFETIME_S = 60.0f;
+	public static final float BULLET_HOLE_SIZE_M = 0.09f;
+
+	public enum MuzzleFlashStyle {
+		STANDARD,
+		AK12_BRAKE_SIDE_FINS,
+		M4_THREE_PRONG_STAR,
+		SUPPRESSED
+	}
+
+	public static final class BulletHoleDecal {
+		private final double x;
+		private final double y;
+		private final double z;
+		private final float nx;
+		private final float ny;
+		private final float nz;
+		private final int materialClass;
+		private final float rollRad;
+		private final float sizeM;
+		private final float lifetimeS;
+		private float ageS;
+
+		BulletHoleDecal(
+			double x, double y, double z,
+			float nx, float ny, float nz,
+			int materialClass, float rollRad, float sizeM, float lifetimeS
+		) {
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			float len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+			if (Float.isFinite(len) && len > 1e-5f) {
+				this.nx = nx / len;
+				this.ny = ny / len;
+				this.nz = nz / len;
+			} else {
+				this.nx = 0.0f;
+				this.ny = 1.0f;
+				this.nz = 0.0f;
+			}
+			this.materialClass = materialClass;
+			this.rollRad = rollRad;
+			this.sizeM = sizeM;
+			this.lifetimeS = lifetimeS;
+		}
+
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float nx() { return nx; }
+		public float ny() { return ny; }
+		public float nz() { return nz; }
+		public int materialClass() { return materialClass; }
+		public float rollRad() { return rollRad; }
+		public float sizeM() { return sizeM; }
+		public float ageS() { return ageS; }
+		public float lifetimeS() { return lifetimeS; }
+	}
 	public static final int MAX_DIRT_CLODS = 640;
 	public static final int MAX_BLAST_FLASHES = 32;
 	public static final int MAX_CRATER_SMOLDERS = 16;
@@ -71,6 +133,7 @@ public final class MuzzleBlastPool {
 		private final float radiusM;
 		private final float sideFinRadiusM;
 		private final boolean mainCannon;
+		private final MuzzleFlashStyle style;
 		private final float rollRad;
 		private final float lifetimeS;
 		private float ageS;
@@ -80,6 +143,15 @@ public final class MuzzleBlastPool {
 			float dirX, float dirY, float dirZ,
 			float lengthM, float radiusM, float sideFinRadiusM,
 			boolean mainCannon, float rollRad, float lifetimeS
+		) {
+			this(x, y, z, dirX, dirY, dirZ, lengthM, radiusM, sideFinRadiusM, mainCannon, MuzzleFlashStyle.STANDARD, rollRad, lifetimeS);
+		}
+
+		MuzzleFlash(
+			double x, double y, double z,
+			float dirX, float dirY, float dirZ,
+			float lengthM, float radiusM, float sideFinRadiusM,
+			boolean mainCannon, MuzzleFlashStyle style, float rollRad, float lifetimeS
 		) {
 			this.x = x;
 			this.y = y;
@@ -91,6 +163,7 @@ public final class MuzzleBlastPool {
 			this.radiusM = radiusM;
 			this.sideFinRadiusM = sideFinRadiusM;
 			this.mainCannon = mainCannon;
+			this.style = style != null ? style : MuzzleFlashStyle.STANDARD;
 			this.rollRad = rollRad;
 			this.lifetimeS = lifetimeS;
 		}
@@ -105,6 +178,9 @@ public final class MuzzleBlastPool {
 		public float radiusM() { return radiusM; }
 		public float sideFinRadiusM() { return sideFinRadiusM; }
 		public boolean mainCannon() { return mainCannon; }
+		public MuzzleFlashStyle style() { return style; }
+		public boolean isSuppressed() { return style == MuzzleFlashStyle.SUPPRESSED; }
+		public boolean isSmallArms() { return style != MuzzleFlashStyle.STANDARD; }
 		public float rollRad() { return rollRad; }
 		public float ageS() { return ageS; }
 		public float lifetimeS() { return lifetimeS; }
@@ -705,6 +781,7 @@ public final class MuzzleBlastPool {
 	private final ArrayDeque<InstantTracer> instantTracers = new ArrayDeque<>(MAX_INSTANT_TRACERS);
 	private final ArrayDeque<TrackMark> trackMarks = new ArrayDeque<>(MAX_TRACK_MARKS);
 	private final ArrayDeque<BloodDecal> bloodDecals = new ArrayDeque<>(MAX_BLOOD_DECALS);
+	private final ArrayDeque<BulletHoleDecal> bulletHoleDecals = new ArrayDeque<>(MAX_BULLET_HOLES);
 	private final Map<Long, BloodyTrackState> bloodyTrackByKey = new LinkedHashMap<>();
 	private final ArrayDeque<CustomBillboard> customBillboards = new ArrayDeque<>(MAX_BILLBOARDS);
 	private final ArrayDeque<DirtClod> dirtClods = new ArrayDeque<>(MAX_DIRT_CLODS);
@@ -774,6 +851,288 @@ public final class MuzzleBlastPool {
 			lengthM, radiusM, 0.0f,
 			false, nextUnitFloat() * (float) (Math.PI * 2.0), 0.075f
 		), MAX_MUZZLE_FLASHES);
+	}
+
+	/**
+	 * Spawns authentic per-muzzle small-arms flash (AK-12 side gas brake fins, M4A1 3-prong star,
+	 * or -85% suppressed subtle flash) plus ejection-port/muzzle cordite gas wisp.
+	 */
+	public void spawnSmallArmsMuzzleFlash(
+		double ox, double oy, double oz,
+		float dx, float dy, float dz,
+		int weaponKind,
+		int muzzleKind,
+		boolean suppressed
+	) {
+		if (!Double.isFinite(ox) || !Double.isFinite(oy) || !Double.isFinite(oz)) {
+			return;
+		}
+		Vector3f dir = new Vector3f(finiteOrZero(dx), finiteOrZero(dy), finiteOrZero(dz));
+		if (dir.lengthSquared() < 1e-6f) {
+			dir.set(0.0f, 0.0f, -1.0f);
+		} else {
+			dir.normalize();
+		}
+		boolean isSupp = suppressed || muzzleKind == 3;
+		boolean isM4 = weaponKind == 1 || muzzleKind == 2;
+		MuzzleFlashStyle style;
+		float lenM;
+		float radM;
+		float sideM;
+		float lifeS;
+		if (isSupp) {
+			// -85% muzzle flash reduction for PBS / SureFire RC2 suppressors
+			style = MuzzleFlashStyle.SUPPRESSED;
+			lenM = 0.075f;
+			radM = 0.026f;
+			sideM = 0.0f;
+			lifeS = 0.038f;
+		} else if (isM4) {
+			style = MuzzleFlashStyle.M4_THREE_PRONG_STAR;
+			lenM = 0.34f;
+			radM = 0.085f;
+			sideM = 0.19f;
+			lifeS = 0.055f;
+		} else {
+			style = MuzzleFlashStyle.AK12_BRAKE_SIDE_FINS;
+			lenM = 0.38f;
+			radM = 0.090f;
+			sideM = 0.24f;
+			lifeS = 0.055f;
+		}
+		pushBounded(muzzleFlashes, new MuzzleFlash(
+			ox, oy, oz, dir.x, dir.y, dir.z,
+			lenM, radM, sideM,
+			false, style, nextUnitFloat() * (float) (Math.PI * 2.0), lifeS
+		), MAX_MUZZLE_FLASHES);
+
+		// Cordite muzzle / suppressed gas wisp
+		float wispSpeed = isSupp ? 1.4f : 2.6f;
+		spawnBillboard(
+			ox + dir.x * 0.08, oy + dir.y * 0.08, oz + dir.z * 0.08,
+			dir.x * wispSpeed + (nextUnitFloat() - 0.5f) * 0.45f,
+			dir.y * wispSpeed + 0.32f,
+			dir.z * wispSpeed + (nextUnitFloat() - 0.5f) * 0.45f,
+			3.2f, 0.45f,
+			isSupp ? 0.06f : 0.08f,
+			isSupp ? 0.26f : 0.34f,
+			(nextUnitFloat() - 0.5f) * 1.6f,
+			0x9DA8B2, 0xBCC4CC,
+			isSupp ? 0.38f : 0.26f,
+			false, true,
+			SpriteKind.WISP,
+			isSupp ? 0.85f : 0.55f
+		);
+	}
+
+	/**
+	 * Spawns a thin rising blue-grey smoke wisp from an overheated rifle barrel ({@code heat01 > 0.35}).
+	 */
+	public void spawnBarrelOverheatWisp(double x, double y, double z, float heat01) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z) || heat01 <= 0.35f) {
+			return;
+		}
+		float strength = Math.clamp((heat01 - 0.35f) / 0.65f, 0.0f, 1.0f);
+		spawnBillboard(
+			x, y, z,
+			(nextUnitFloat() - 0.5f) * 0.14f,
+			0.35f + 0.25f * strength,
+			(nextUnitFloat() - 0.5f) * 0.14f,
+			1.2f, 0.30f,
+			0.035f,
+			0.14f + 0.08f * strength,
+			(nextUnitFloat() - 0.5f) * 0.9f,
+			0x8FA0AC, 0xB8C2CC,
+			0.18f + 0.22f * strength,
+			false, true,
+			SpriteKind.WISP,
+			1.2f + 0.8f * strength
+		);
+	}
+
+	/**
+	 * Spawns per-material small-arms impact VFX (dust, wood chips, concrete chips, metal sparks,
+	 * exit splinters/blood on penetration, and surface bullet-hole decals).
+	 */
+	public void onWeaponBulletImpact(WeaponBulletImpact impact, SolidBlockQuery world) {
+		if (impact == null) {
+			return;
+		}
+		double[] p = impact.pos();
+		float[] n = impact.normal();
+		int mat = impact.materialClass();
+		double floorY = p[1] - 1.0;
+		if (world != null) {
+			floorY = world.surfaceHeightBelow(p[0], p[1] + 0.2, p[2], 6.0).orElse(p[1] - 1.0);
+		}
+		switch (mat) {
+			case 0 -> { // Glass
+				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0xD8F0FF, 0xEEF8FF, 0.14f, 0.42f, 0.40f, 3);
+				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, 0xCBE8F8, 6, 0.045f);
+			}
+			case 1 -> { // Foliage
+				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x4E7238, 0x628848, 0.14f, 0.38f, 0.45f, 2);
+				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, 0x456930, 4, 0.04f);
+			}
+			case 2 -> { // Wood
+				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x9E7A54, 0xB69672, 0.15f, 0.48f, 0.55f, 3);
+				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, 0x8F683E, 6, 0.05f);
+				addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 2);
+			}
+			case 3, 7 -> { // Dirt / Sand / Water
+				int rgb = mat == 7 ? 0xB8D8EE : 0x7A6244;
+				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], rgb, 0x9C886C, 0.18f, 0.65f, 0.65f, 4);
+				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, mat == 7 ? 0xCBE6F8 : 0x5A452C, 5, 0.055f);
+			}
+			case 4, 5 -> { // BrickPlaster / StoneConcrete
+				int dustRgb = mat == 4 ? 0xB46B54 : 0x969A9E;
+				int chipRgb = mat == 4 ? 0x96523E : 0x787C82;
+				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], dustRgb, 0xB2B6BA, 0.16f, 0.62f, 0.65f, 4);
+				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, chipRgb, 6, 0.048f);
+				addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 5);
+			}
+			case 6 -> { // MetalArmor
+				spawnSmallArmsSparkFan(p[0], p[1], p[2], n[0], n[1], n[2], 12, 7.5f);
+				addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 6);
+			}
+			case 8 -> { // Flesh
+				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x7A1014, 0x520A0C, 0.10f, 0.34f, 0.72f, 4);
+			}
+			default -> {
+				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x969A9E, 0xB2B6BA, 0.15f, 0.50f, 0.55f, 3);
+				addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 5);
+			}
+		}
+
+		// Through-and-through exit burst on reverse side of penetrated cover or flesh
+		if (impact.penetrated() && impact.exitPos().isPresent()) {
+			double[] ex = impact.exitPos().get();
+			float exNx = -n[0];
+			float exNy = -n[1];
+			float exNz = -n[2];
+			if (mat == 2) {
+				spawnMaterialDust(ex[0], ex[1], ex[2], exNx, exNy, exNz, 0x9E7A54, 0xB69672, 0.14f, 0.45f, 0.52f, 3);
+				spawnMaterialChips(ex[0], ex[1], ex[2], exNx, exNy, exNz, floorY, 0x8F683E, 5, 0.048f);
+				addBulletHoleDecal(ex[0], ex[1], ex[2], exNx, exNy, exNz, 2);
+			} else if (mat == 8) {
+				spawnMaterialDust(ex[0], ex[1], ex[2], exNx, exNy, exNz, 0x6E0C10, 0x48080A, 0.12f, 0.40f, 0.78f, 4);
+				if (world != null) {
+					double gY = world.surfaceHeightBelow(ex[0], ex[1] + 0.2, ex[2], 4.0).orElse(Double.NaN);
+					if (Double.isFinite(gY)) {
+						spawnBloodSplatter(ex[0], gY + 0.014, ex[2], nextUnitFloat() * (float) (Math.PI * 2.0), 0.24f, 0.32f, 0.80f);
+					}
+				}
+			} else if (mat == 6) {
+				spawnSmallArmsSparkFan(ex[0], ex[1], ex[2], exNx, exNy, exNz, 8, 6.0f);
+				addBulletHoleDecal(ex[0], ex[1], ex[2], exNx, exNy, exNz, 6);
+			} else {
+				spawnMaterialDust(ex[0], ex[1], ex[2], exNx, exNy, exNz, 0x969A9E, 0xB2B6BA, 0.14f, 0.48f, 0.55f, 3);
+			}
+		}
+	}
+
+	/**
+	 * Spawns a bright directional ricochet spark fan stretched along the reflected velocity vector.
+	 */
+	public void onWeaponBulletBounce(WeaponBulletBounce bounce) {
+		if (bounce == null) {
+			return;
+		}
+		double[] p = bounce.pos();
+		float[] n = bounce.normal();
+		float[] nv = bounce.newVel();
+		Vector3f refl = new Vector3f(finiteOrZero(nv[0]), finiteOrZero(nv[1]), finiteOrZero(nv[2]));
+		if (refl.lengthSquared() < 1e-4f) {
+			refl.set(n[0], n[1], n[2]);
+		}
+		if (refl.lengthSquared() > 1e-6f) {
+			refl.normalize();
+		} else {
+			refl.set(0.0f, 1.0f, 0.0f);
+		}
+		spawnSmallArmsSparkFan(p[0], p[1], p[2], refl.x, refl.y, refl.z, 12, 9.5f);
+		addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], bounce.materialClass() == 6 ? 6 : 5);
+	}
+
+	private void addBulletHoleDecal(double x, double y, double z, float nx, float ny, float nz, int materialClass) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		pushBounded(bulletHoleDecals, new BulletHoleDecal(
+			x, y, z, nx, ny, nz,
+			materialClass,
+			nextUnitFloat() * (float) (Math.PI * 2.0),
+			BULLET_HOLE_SIZE_M,
+			BULLET_HOLE_LIFETIME_S
+		), MAX_BULLET_HOLES);
+	}
+
+	private void spawnMaterialDust(
+		double x, double y, double z,
+		float nx, float ny, float nz,
+		int startRgb, int endRgb,
+		float startR, float endR, float alpha, int count
+	) {
+		for (int i = 0; i < count; i++) {
+			float sp = 0.8f + nextUnitFloat() * 1.4f;
+			spawnBillboard(
+				x + nx * 0.04, y + ny * 0.04, z + nz * 0.04,
+				nx * sp + (nextUnitFloat() - 0.5f) * 1.1f,
+				ny * sp + 0.35f + nextUnitFloat() * 0.6f,
+				nz * sp + (nextUnitFloat() - 0.5f) * 1.1f,
+				2.6f, 0.15f,
+				startR, endR,
+				(nextUnitFloat() - 0.5f) * 2.4f,
+				startRgb, endRgb,
+				alpha, false, false,
+				SpriteKind.SMOKE,
+				0.55f + nextUnitFloat() * 0.35f
+			);
+		}
+	}
+
+	private void spawnMaterialChips(
+		double x, double y, double z,
+		float nx, float ny, float nz,
+		double floorY, int rgb, int count, float sizeM
+	) {
+		for (int i = 0; i < count; i++) {
+			float sp = 1.6f + nextUnitFloat() * 3.0f;
+			pushBounded(dirtClods, new DirtClod(
+				x + nx * 0.03, y + ny * 0.03, z + nz * 0.03,
+				nx * sp + (nextUnitFloat() - 0.5f) * 2.2f,
+				ny * sp + 1.0f + nextUnitFloat() * 1.8f,
+				nz * sp + (nextUnitFloat() - 0.5f) * 2.2f,
+				floorY,
+				sizeM * (0.75f + nextUnitFloat() * 0.55f),
+				(nextUnitFloat() - 0.5f) * 14.0f,
+				(nextUnitFloat() - 0.5f) * 14.0f,
+				(nextUnitFloat() - 0.5f) * 14.0f,
+				rgb,
+				0.85f + nextUnitFloat() * 0.65f
+			), MAX_DIRT_CLODS);
+		}
+	}
+
+	private void spawnSmallArmsSparkFan(
+		double x, double y, double z,
+		float dirX, float dirY, float dirZ,
+		int count, float baseSpeedMps
+	) {
+		for (int i = 0; i < count; i++) {
+			float sp = baseSpeedMps * (0.45f + nextUnitFloat() * 0.95f);
+			float spread = 0.55f;
+			float vx = (dirX + (nextUnitFloat() - 0.5f) * spread) * sp;
+			float vy = (dirY + (nextUnitFloat() - 0.35f) * spread) * sp + 0.8f;
+			float vz = (dirZ + (nextUnitFloat() - 0.5f) * spread) * sp;
+			int rgb = (i & 1) == 0 ? 0xFFF2A6 : 0xFF9C2C;
+			pushBounded(sparkStreaks, new SparkStreak(
+				x + dirX * 0.03, y + dirY * 0.03, z + dirZ * 0.03,
+				vx, vy, vz,
+				0.18f + nextUnitFloat() * 0.22f,
+				rgb
+			), MAX_SPARKS);
+		}
 	}
 
 	public void recordShotOrigin(int projectileId, double ox, double oy, double oz, float caliberMm, String shellId) {
@@ -1763,6 +2122,15 @@ public final class MuzzleBlastPool {
 			}
 		}
 
+		Iterator<BulletHoleDecal> holeIt = bulletHoleDecals.iterator();
+		while (holeIt.hasNext()) {
+			BulletHoleDecal bh = holeIt.next();
+			bh.ageS += dt;
+			if (bh.ageS >= bh.lifetimeS) {
+				holeIt.remove();
+			}
+		}
+
 		Iterator<CustomBillboard> bbIt = customBillboards.iterator();
 		while (bbIt.hasNext()) {
 			CustomBillboard b = bbIt.next();
@@ -1843,6 +2211,7 @@ public final class MuzzleBlastPool {
 		return !hasAdditiveEffects()
 			&& trackMarks.isEmpty()
 			&& bloodDecals.isEmpty()
+			&& bulletHoleDecals.isEmpty()
 			&& customBillboards.isEmpty()
 			&& dirtClods.isEmpty()
 			&& blastFlashes.isEmpty()
@@ -1885,6 +2254,10 @@ public final class MuzzleBlastPool {
 		return List.copyOf(bloodDecals);
 	}
 
+	public List<BulletHoleDecal> bulletHoleDecals() {
+		return List.copyOf(bulletHoleDecals);
+	}
+
 	public List<CustomBillboard> customBillboards() {
 		return List.copyOf(customBillboards);
 	}
@@ -1909,6 +2282,7 @@ public final class MuzzleBlastPool {
 		instantTracers.clear();
 		trackMarks.clear();
 		bloodDecals.clear();
+		bulletHoleDecals.clear();
 		bloodyTrackByKey.clear();
 		customBillboards.clear();
 		dirtClods.clear();

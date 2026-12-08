@@ -1,9 +1,12 @@
 package com.sector0.client.mixin;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
 import org.spongepowered.asm.mixin.Final;
@@ -43,6 +46,21 @@ public abstract class MouseHandlerMixin {
 		CallbackInfo ci
 	) {
 		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
+			// ACOG TA31 backup 1x top irons toggle via mouse wheel in ADS on foot
+			WeaponClientState ws = Sector0ClientMod.weaponClientState();
+			if (ws.isHoldingFirearm()
+				&& !ws.isCustomizeMode()
+				&& ws.adsProgress01() > 0.5f
+				&& "optic_acog_ta31".equals(ws.equippedAttachment(AttachSlotKind.OPTIC))) {
+				double delta = vertical != 0.0 ? vertical : -horizontal;
+				if (Double.isFinite(delta) && delta != 0.0) {
+					ws.toggleBackupIrons();
+					Sector0ClientMod.audioEngine().playWeaponFoley(
+						this.minecraft, Sector0AudioEngine.WEAPON_TACTICAL_SWITCH, 0.55f, 1.05f
+					);
+					ci.cancel();
+				}
+			}
 			return;
 		}
 		double delta = vertical != 0.0 ? vertical : -horizontal;

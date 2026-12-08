@@ -24,6 +24,10 @@ public final class ShellCasingPool {
 	public static final float BRASS_152_LENGTH_M = 0.56f;
 	public static final float SMALL_CARTRIDGE_WIDTH_M = 0.062f;
 	public static final float SMALL_CARTRIDGE_LENGTH_M = 0.205f;
+	public static final float RIFLE_CASING_WIDTH_M = 0.014f;
+	public static final float RIFLE_CASING_LENGTH_M = 0.048f;
+	public static final String CASING_545_STEEL = "casing_545_steel";
+	public static final String CASING_556_BRASS = "casing_556_brass";
 	private static final int MAX_PENDING_BOUNCES = 16;
 
 	public record CasingBounce(double x, double y, double z, float caliberMm, float impactSpeed) {
@@ -85,25 +89,43 @@ public final class ShellCasingPool {
 			this.ay = ay;
 			this.az = az;
 			this.caliberMm = Float.isFinite(caliberMm) && caliberMm > 0.0f ? caliberMm : 12.7f;
-			this.casingModelId = OrdnanceAssetRegistry.resolveCasingModelId(casingModelId, null, this.caliberMm);
-			this.renderScale = OrdnanceAssetRegistry.resolveCasingRenderScale(renderScale, this.caliberMm);
-			boolean isBrass152 = "casing_152_brass".equals(this.casingModelId) || this.caliberMm >= 145.0f;
-			boolean largeStub = !isBrass152 && this.caliberMm >= 40.0f;
-			if (isBrass152) {
-				float ratio = this.caliberMm < 120.0f ? 0.74f : 1.0f;
-				this.widthM = BRASS_152_WIDTH_M * ratio;
-				this.lengthM = BRASS_152_LENGTH_M * ratio;
-				this.colorArgb = 0xFFD2AA4E;
-			} else if (largeStub) {
-				// Readable 120mm combustible-case steel/brass stub.
-				this.widthM = LARGE_STUB_WIDTH_M;
-				this.lengthM = LARGE_STUB_LENGTH_M;
-				this.colorArgb = 0xFFC8A658;
+			boolean isRifle545 = CASING_545_STEEL.equals(casingModelId)
+				|| (casingModelId == null && this.caliberMm > 0.0f && this.caliberMm <= 5.50f);
+			boolean isRifle556 = CASING_556_BRASS.equals(casingModelId)
+				|| (casingModelId == null && this.caliberMm > 5.50f && this.caliberMm <= 6.5f);
+			if (isRifle545) {
+				this.casingModelId = CASING_545_STEEL;
+				this.renderScale = 1.0f;
+				this.widthM = RIFLE_CASING_WIDTH_M;
+				this.lengthM = RIFLE_CASING_LENGTH_M;
+				this.colorArgb = 0xFF5A6254;
+			} else if (isRifle556) {
+				this.casingModelId = CASING_556_BRASS;
+				this.renderScale = 1.0f;
+				this.widthM = RIFLE_CASING_WIDTH_M;
+				this.lengthM = RIFLE_CASING_LENGTH_M;
+				this.colorArgb = 0xFFD4AE4E;
 			} else {
-				// Small-caliber bottleneck brass cartridge.
-				this.widthM = SMALL_CARTRIDGE_WIDTH_M;
-				this.lengthM = SMALL_CARTRIDGE_LENGTH_M;
-				this.colorArgb = 0xFFDDB652;
+				this.casingModelId = OrdnanceAssetRegistry.resolveCasingModelId(casingModelId, null, this.caliberMm);
+				this.renderScale = OrdnanceAssetRegistry.resolveCasingRenderScale(renderScale, this.caliberMm);
+				boolean isBrass152 = "casing_152_brass".equals(this.casingModelId) || this.caliberMm >= 145.0f;
+				boolean largeStub = !isBrass152 && this.caliberMm >= 40.0f;
+				if (isBrass152) {
+					float ratio = this.caliberMm < 120.0f ? 0.74f : 1.0f;
+					this.widthM = BRASS_152_WIDTH_M * ratio;
+					this.lengthM = BRASS_152_LENGTH_M * ratio;
+					this.colorArgb = 0xFFD2AA4E;
+				} else if (largeStub) {
+					// Readable 120mm combustible-case steel/brass stub.
+					this.widthM = LARGE_STUB_WIDTH_M;
+					this.lengthM = LARGE_STUB_LENGTH_M;
+					this.colorArgb = 0xFFC8A658;
+				} else {
+					// Small-caliber bottleneck brass cartridge.
+					this.widthM = SMALL_CARTRIDGE_WIDTH_M;
+					this.lengthM = SMALL_CARTRIDGE_LENGTH_M;
+					this.colorArgb = 0xFFDDB652;
+				}
 			}
 			this.clearanceM = this.widthM * 0.5f;
 			this.rotation = new Quaternionf().rotationYXZ(ax * 0.1f, ay * 0.1f, az * 0.1f).normalize();
@@ -210,6 +232,63 @@ public final class ShellCasingPool {
 		float ay = ((seed * 41 % 23) - 11) * 0.75f;
 		float az = ((seed * 97 % 31) - 15) * 0.90f;
 		casings.addLast(new ShellCasing(x, y, z, vx, vy, vz, ax, ay, az, caliberMm, casingModelId, renderScale));
+	}
+
+	/**
+	 * Spawns an authentic small-arms rifle casing ({@code casing_545_steel} for AK-12 ejected forward-right
+	 * at 2 o'clock; {@code casing_556_brass} for M4A1 ejected right-rear at 4 o'clock) with {@code 25-45 rad/s} spin.
+	 */
+	public void spawnRifleCasing(
+		double x, double y, double z,
+		float fwdX, float fwdY, float fwdZ,
+		boolean isM4A1
+	) {
+		while (casings.size() >= MAX_CASINGS) {
+			casings.pollFirst();
+		}
+		float fLen = (float) Math.sqrt(fwdX * fwdX + fwdY * fwdY + fwdZ * fwdZ);
+		float fx = fLen > 1e-5f ? fwdX / fLen : 0.0f;
+		float fy = fLen > 1e-5f ? fwdY / fLen : 0.0f;
+		float fz = fLen > 1e-5f ? fwdZ / fLen : -1.0f;
+		// Right vector = normalize(forward x worldUp)
+		float rx = -fz;
+		float ry = 0.0f;
+		float rz = fx;
+		float rLen = (float) Math.sqrt(rx * rx + rz * rz);
+		if (rLen > 1e-5f) {
+			rx /= rLen;
+			rz /= rLen;
+		} else {
+			rx = 1.0f;
+			rz = 0.0f;
+		}
+		// Up vector = right x forward
+		float ux = ry * fz - rz * fy;
+		float uy = rz * fx - rx * fz;
+		float uz = rx * fy - ry * fx;
+
+		int seed = ++spawnCounter;
+		float j0 = ((seed * 37 % 19) - 9) * 0.045f;
+		float j1 = ((seed * 53 % 17) - 8) * 0.045f;
+		float j2 = ((seed * 67 % 23) - 11) * 0.035f;
+
+		// AK-12: 2 o'clock ([3.4 right, 1.5 up, +1.8 forward]); M4A1: 4 o'clock ([2.5 right, 1.2 up, -1.1 back])
+		float localR = (isM4A1 ? 2.5f : 3.4f) + j0;
+		float localU = (isM4A1 ? 1.2f : 1.5f) + j1;
+		float localF = (isM4A1 ? -1.1f : 1.8f) + j2;
+
+		float vx = rx * localR + ux * localU + fx * localF;
+		float vy = ry * localR + uy * localU + fy * localF;
+		float vz = rz * localR + uz * localU + fz * localF;
+
+		// Authentic brisk 25-45 rad/s rifle ejection tumble spin
+		float ax = ((seed & 1) == 0 ? 1.0f : -1.0f) * (25.0f + (seed * 29 % 20));
+		float ay = ((seed & 2) == 0 ? 1.0f : -1.0f) * (22.0f + (seed * 41 % 18));
+		float az = ((seed & 4) == 0 ? 1.0f : -1.0f) * (26.0f + (seed * 59 % 19));
+
+		float caliber = isM4A1 ? 5.56f : 5.45f;
+		String modelId = isM4A1 ? CASING_556_BRASS : CASING_545_STEEL;
+		casings.addLast(new ShellCasing(x, y, z, vx, vy, vz, ax, ay, az, caliber, modelId, 1.0f));
 	}
 
 	public void step(float dt, SolidBlockQuery world) {

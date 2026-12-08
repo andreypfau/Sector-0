@@ -42,6 +42,14 @@ public final class HeadlightProjector {
 	private static final int WARM_POOL_RGB = 0xFFF3D6;
 	private static final int CONE_FAR_CLEAR = 0x00FFF2D2;
 	private static final int POOL_EDGE_CLEAR = 0x00FFF0CC;
+	public static final float TACTICAL_FLASHLIGHT_RANGE_M = 28.0f;
+	public static final float TACTICAL_FLASHLIGHT_HALF_DEG = 24.0f;
+	public static final float TACTICAL_VOLUMETRIC_LEN_M = 4.5f;
+	public static final float TACTICAL_FLASHLIGHT_INTENSITY = 2.4f;
+	public static final int TACTICAL_DIODE_RGB = 0xEEF5FF;
+	public static final float TACTICAL_DIODE_R = 0.933f;
+	public static final float TACTICAL_DIODE_G = 0.961f;
+	public static final float TACTICAL_DIODE_B = 1.000f;
 
 	private HeadlightProjector() {
 	}
@@ -218,6 +226,133 @@ public final class HeadlightProjector {
 				intensity
 			);
 		}
+	}
+
+	/**
+	 * Submits a cool 6000K ({@code #EEF5FF}) tactical weapon flashlight spotlight ({@code 28 m}, {@code 24 deg}
+	 * half-angle, {@code intensity = 2.4}) to {@link Sector0ShaderBridge}.
+	 */
+	public static void submitTacticalFlashlightDynamicLight(
+		double wx, double wy, double wz,
+		float dirX, float dirY, float dirZ,
+		double camX, double camY, double camZ,
+		float nightFactor
+	) {
+		float night = Float.isFinite(nightFactor) ? Math.clamp(nightFactor, 0.0f, 1.0f) : 0.5f;
+		float intensity = TACTICAL_FLASHLIGHT_INTENSITY * (0.28f + 0.72f * night);
+		Sector0ShaderBridge.addSpotLight(
+			wx, wy, wz,
+			camX, camY, camZ,
+			dirX, dirY, dirZ,
+			(float) Math.toRadians(TACTICAL_FLASHLIGHT_HALF_DEG),
+			TACTICAL_FLASHLIGHT_RANGE_M,
+			TACTICAL_DIODE_R, TACTICAL_DIODE_G, TACTICAL_DIODE_B,
+			intensity
+		);
+	}
+
+	/**
+	 * Projects a tactical weapon flashlight's 3-crossed-plane volumetric beam ({@code 4.5 m}) in camera-relative
+	 * coordinates, plus a raster terrain/wall illumination pool fallback when {@code rasterPoolFallback} is true
+	 * ({@code ShaderTier.OFF}).
+	 */
+	public static List<LightQuad> projectTacticalFlashlight(
+		double wx, double wy, double wz,
+		float dirX, float dirY, float dirZ,
+		double camX, double camY, double camZ,
+		SolidBlockQuery terrain,
+		float nightFactor,
+		boolean inSmoke,
+		boolean rasterPoolFallback
+	) {
+		Vector3f fwd = new Vector3f(dirX, dirY, dirZ);
+		if (!fwd.isFinite() || fwd.lengthSquared() < 1e-6f) {
+			return List.of();
+		}
+		fwd.normalize();
+		float night = Float.isFinite(nightFactor) ? Math.clamp(nightFactor, 0.0f, 1.0f) : 0.5f;
+		float ox = (float) (wx - camX);
+		float oy = (float) (wy - camY);
+		float oz = (float) (wz - camZ);
+
+		VoxelHit hit = terrain != null
+			? raycastVoxel(wx, wy, wz, fwd.x, fwd.y, fwd.z, TACTICAL_FLASHLIGHT_RANGE_M, terrain)
+			: null;
+		float clearDist = hit != null ? (float) hit.dist() : TACTICAL_FLASHLIGHT_RANGE_M;
+		float volLen = Math.min(TACTICAL_VOLUMETRIC_LEN_M, Math.max(0.25f, clearDist));
+
+		List<LightQuad> out = new ArrayList<>(rasterPoolFallback ? 40 : 12);
+		float coneAlpha = inSmoke ? 0.34f : (0.02f + 0.22f * night);
+		if (coneAlpha > 0.006f && volLen > 0.25f) {
+			Vector3f refUp = Math.abs(fwd.y) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+			Vector3f right = fwd.cross(refUp, new Vector3f()).normalize();
+			Vector3f up = right.cross(fwd, new Vector3f()).normalize();
+			float rNear = 0.032f;
+			float rFar = rNear + volLen * (float) Math.tan(Math.toRadians(17.0));
+			int nearCol = argb(coneAlpha, TACTICAL_DIODE_RGB);
+			int farCol = TACTICAL_DIODE_RGB & 0x00FFFFFF; // alpha = 0
+			float tx = ox + fwd.x * volLen;
+			float ty = oy + fwd.y * volLen;
+			float tz = oz + fwd.z * volLen;
+			// 3 crossed soft longitudinal volumetric planes (Spec §7.4)
+			for (int i = 0; i < 3; i++) {
+				double ang = (Math.PI * i) / 3.0;
+				float c = (float) Math.cos(ang);
+				float s = (float) Math.sin(ang);
+				float ax = right.x * c + up.x * s;
+				float ay = right.y * c + up.y * s;
+				float az = right.z * c + up.z * s;
+				out.add(new LightQuad(
+					ox - ax * rNear, oy - ay * rNear, oz - az * rNear, nearCol,
+					ox + ax * rNear, oy + ay * rNear, oz + az * rNear, nearCol,
+					tx + ax * rFar, ty + ay * rFar, tz + az * rFar, farCol,
+					tx - ax * rFar, ty - ay * rFar, tz - az * rFar, farCol
+				));
+				out.add(new LightQuad(
+					tx - ax * rFar, ty - ay * rFar, tz - az * rFar, farCol,
+					tx + ax * rFar, ty + ay * rFar, tz + az * rFar, farCol,
+					ox + ax * rNear, oy + ay * rNear, oz + az * rNear, nearCol,
+					ox - ax * rNear, oy - ay * rNear, oz - az * rNear, nearCol
+				));
+			}
+		}
+
+		// Raster illumination fallback at ShaderTier.OFF so flashlights still light up dark rooms/ground!
+		if (rasterPoolFallback && terrain != null) {
+			float poolVis = 0.06f + 0.94f * night;
+			double halfRad = Math.toRadians(TACTICAL_FLASHLIGHT_HALF_DEG);
+			emitContinuousGroundSpread(
+				wx, wy, wz, fwd, Math.min(clearDist, 20.0f),
+				halfRad, camX, camY, camZ, terrain, poolVis * 0.85f, out
+			);
+			if (hit != null && clearDist < TACTICAL_FLASHLIGHT_RANGE_M) {
+				float spotR = Math.clamp(0.45f + clearDist * 0.19f, 0.45f, 3.6f);
+				float fade = Math.clamp(1.0f - clearDist / TACTICAL_FLASHLIGHT_RANGE_M, 0.0f, 1.0f);
+				float spotAlpha = 0.28f * poolVis * fade;
+				if (spotAlpha > 0.01f) {
+					Vector3f refUp = Math.abs(fwd.y) > 0.95f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+					Vector3f rVec = fwd.cross(refUp, new Vector3f()).normalize().mul(spotR);
+					Vector3f uVec = rVec.cross(fwd, new Vector3f()).normalize().mul(spotR);
+					float hx = (float) (hit.x() - fwd.x * 0.04 - camX);
+					float hy = (float) (hit.y() - fwd.y * 0.04 - camY);
+					float hz = (float) (hit.z() - fwd.z * 0.04 - camZ);
+					int spotCol = argb(spotAlpha, TACTICAL_DIODE_RGB);
+					out.add(new LightQuad(
+						hx - rVec.x - uVec.x, hy - rVec.y - uVec.y, hz - rVec.z - uVec.z, spotCol,
+						hx + rVec.x - uVec.x, hy + rVec.y - uVec.y, hz + rVec.z - uVec.z, spotCol,
+						hx + rVec.x + uVec.x, hy + rVec.y + uVec.y, hz + rVec.z + uVec.z, spotCol,
+						hx - rVec.x + uVec.x, hy - rVec.y + uVec.y, hz - rVec.z + uVec.z, spotCol
+					));
+					out.add(new LightQuad(
+						hx - rVec.x + uVec.x, hy - rVec.y + uVec.y, hz - rVec.z + uVec.z, spotCol,
+						hx + rVec.x + uVec.x, hy + rVec.y + uVec.y, hz + rVec.z + uVec.z, spotCol,
+						hx + rVec.x - uVec.x, hy + rVec.y - uVec.y, hz + rVec.z - uVec.z, spotCol,
+						hx - rVec.x - uVec.x, hy - rVec.y - uVec.y, hz - rVec.z - uVec.z, spotCol
+					));
+				}
+			}
+		}
+		return out;
 	}
 
 	private static void emitLensCore(

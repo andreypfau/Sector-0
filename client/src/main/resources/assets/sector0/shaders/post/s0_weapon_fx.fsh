@@ -1,0 +1,173 @@
+#version 330
+#extension GL_ARB_separate_shader_objects : require
+
+uniform sampler2D InSampler;
+uniform sampler2D MainDepthSampler;
+
+layout(location = 0) in vec2 texCoord;
+
+layout(std140) uniform SamplerInfo {
+    vec2 OutSize;
+    vec2 InSize;
+};
+
+layout(std140) uniform WeaponFxData {
+    vec4 Glare0;      // x=glareIntensity, y=glareScreenX, z=glareScreenY, w=nvgActive
+    vec4 Glare1;      // x=suppression01, y=heatShimmer01, z=scopeVignette01, w=timeSec
+    vec4 SpotPosR;    // xyz=spotPosViewSpace, w=spotRangeM
+    vec4 SpotDirC;    // xyz=spotDirViewSpace, w=spotCosOuter
+    vec4 SpotColI;    // rgb=spotColor, w=spotIntensity
+    vec4 ScopeParams; // x=eyeOffsetX, y=eyeOffsetY, z=scopeRadius, w=chromaticEdge
+};
+
+layout(location = 0) out vec4 fragColor;
+
+bool isSkyDepth(float rawDepth) {
+    #ifdef RENDERPEARL_DEPTH_IS_ZERO_TO_ONE
+    return rawDepth <= 1e-5;
+    #else
+    return rawDepth <= 1e-5 || rawDepth >= 0.99999;
+    #endif
+}
+
+float linearizeViewZ(float rawDepth) {
+    #ifdef RENDERPEARL_DEPTH_IS_ZERO_TO_ONE
+    return clamp(0.05 / max(rawDepth, 1e-5), 0.05, 256.0);
+    #else
+    float zNdc = rawDepth * 2.0 - 1.0;
+    float nearP = 0.05;
+    float farP = 256.0;
+    return clamp((2.0 * nearP * farP) / max(farP + nearP - zNdc * (farP - nearP), 1e-4), nearP, farP);
+    #endif
+}
+
+void main() {
+    float glare = clamp(Glare0.x, 0.0, 1.0);
+    float nvgActive = clamp(Glare0.w, 0.0, 1.0);
+    float suppression = clamp(Glare1.x, 0.0, 1.0);
+    float heatShimmer = clamp(Glare1.y, 0.0, 1.0);
+    float scopeVig = clamp(Glare1.z, 0.0, 1.0);
+    float timeSec = Glare1.w;
+    float spotIntensity = max(SpotColI.w, 0.0);
+
+    if (glare <= 0.002 && suppression <= 0.002 && heatShimmer <= 0.002 && scopeVig <= 0.002 && spotIntensity <= 0.002) {
+        fragColor = texture(InSampler, texCoord);
+        return;
+    }
+
+    float aspect = OutSize.x / max(OutSize.y, 1.0);
+    vec2 uv = texCoord;
+
+    // 1) Barrel heat shimmer distortion above barrel center when hot in ADS.
+    if (heatShimmer > 0.002) {
+        vec2 fromBarrel = (texCoord - vec2(0.5, 0.44)) * vec2(aspect, 1.0);
+        float plumeMask = exp(-dot(fromBarrel * vec2(2.6, 1.6), fromBarrel * vec2(2.6, 1.6)));
+        vec2 shimmerOff = vec2(
+            sin(texCoord.y * 54.0 - timeSec * 14.0) * 0.65 + cos(texCoord.x * 38.0 + timeSec * 10.5) * 0.35,
+            cos(texCoord.x * 46.0 - timeSec * 12.0) * 0.50
+        ) * (0.0032 * heatShimmer * plumeMask);
+        uv = clamp(uv + shimmerOff, 0.002, 0.998);
+    }
+
+    vec4 baseSample = texture(InSampler, uv);
+    vec3 col = baseSample.rgb;
+
+    // 2) Depth-reconstructed tactical flashlight / NVG IR flood illumination.
+    if (spotIntensity > 0.002 && SpotPosR.w > 0.25) {
+        float rawD = texture(MainDepthSampler, texCoord).r;
+        if (!isSkyDepth(rawD)) {
+            float viewZ = linearizeViewZ(rawD);
+            if (viewZ > 0.42 && viewZ < SpotPosR.w + 8.0) {
+                vec2 ndc = texCoord * 2.0 - 1.0;
+                float tanHalfY = mix(0.7002, 0.24, scopeVig);
+                vec3 posView = vec3(ndc.x * aspect * tanHalfY * viewZ, ndc.y * tanHalfY * viewZ, -viewZ);
+                vec3 toSurf = posView - SpotPosR.xyz;
+                float dist = length(toSurf);
+                if (dist > 0.05 && dist < SpotPosR.w) {
+                    vec3 lDir = toSurf / dist;
+                    vec3 sDir = normalize(SpotDirC.xyz);
+                    float cosAng = dot(lDir, sDir);
+                    float cosOuter = SpotDirC.w;
+                    float cosInner = min(0.999, cosOuter + 0.14);
+                    float cone = smoothstep(cosOuter, cosInner, cosAng);
+                    if (cone > 0.001) {
+                        vec3 dpdx = dFdx(posView);
+                        vec3 dpdy = dFdy(posView);
+                        vec3 surfN = cross(dpdx, dpdy);
+                        float nLen = length(surfN);
+                        vec3 viewDir = normalize(-posView);
+                        surfN = (nLen > 1e-6) ? (surfN / nLen) : viewDir;
+                        if (dot(surfN, viewDir) < 0.0) {
+                            surfN = -surfN;
+                        }
+                        float ndl = 0.35 + 0.65 * max(dot(surfN, -lDir), 0.0);
+                        float rangeFade = clamp(1.0 - dist / SpotPosR.w, 0.0, 1.0);
+                        float atten = (rangeFade * rangeFade) / (1.0 + 0.035 * dist * dist);
+                        vec3 albedo = max(col, vec3(0.05));
+                        vec3 lightCol = mix(SpotColI.rgb, vec3(0.32, 0.96, 0.42), nvgActive);
+                        col += albedo * lightCol * (spotIntensity * cone * atten * ndl * 0.95);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) Suppression peripheral edge blur + subtle vignette (keeps central sight picture crisp).
+    vec2 centered = texCoord - vec2(0.5);
+    float rad = length(centered * vec2(min(aspect, 1.45), 1.0));
+    if (suppression > 0.002) {
+        float edgeMask = smoothstep(0.22, 0.78, rad) * suppression;
+        if (edgeMask > 0.005) {
+            vec2 stepUv = centered * (0.018 * suppression);
+            vec3 blur = (
+                texture(InSampler, clamp(uv - stepUv * 0.45, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv + stepUv * 0.45, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv - stepUv * 0.95, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv + stepUv * 0.95, 0.002, 0.998)).rgb
+            ) * 0.25;
+            col = mix(col, blur, clamp(edgeMask * 0.72, 0.0, 0.75));
+            float luma = dot(col, vec3(0.299, 0.587, 0.114));
+            col = mix(col, vec3(luma), edgeMask * 0.35);
+            col *= (1.0 - smoothstep(0.28, 0.88, rad) * (0.36 * suppression));
+        }
+    }
+
+    // 4) Magnified optic ocular eye-relief shadow + recoil offset + mild chromatic rim.
+    if (scopeVig > 0.002) {
+        vec2 scopeCenter = vec2(0.5) + ScopeParams.xy;
+        float scopeR = clamp(ScopeParams.z, 0.18, 0.55);
+        float rScope = length((texCoord - scopeCenter) * vec2(aspect, 1.0));
+        float chrom = clamp(ScopeParams.w, 0.0, 0.02) * smoothstep(scopeR * 0.72, scopeR * 1.02, rScope) * scopeVig;
+        if (chrom > 0.0004) {
+            vec2 dirOut = normalize(texCoord - scopeCenter + vec2(1e-5));
+            col.r = texture(InSampler, clamp(uv + dirOut * chrom, 0.002, 0.998)).r;
+            col.b = texture(InSampler, clamp(uv - dirOut * chrom, 0.002, 0.998)).b;
+        }
+        float innerShadow = smoothstep(scopeR * 0.84, scopeR * 1.01, rScope);
+        float outerTube = smoothstep(scopeR * 0.97, scopeR * 1.04, rScope);
+        col *= mix(1.0, 0.16, innerShadow * 0.55 * scopeVig);
+        col = mix(col, vec3(0.015, 0.018, 0.022), outerTube * 0.94 * scopeVig);
+    }
+
+    // 5) Tarkov-style blinding flashlight / NVG IR flood radial veiling glare.
+    if (glare > 0.002) {
+        vec2 glareCenter = vec2(Glare0.y, Glare0.z);
+        vec2 delta = (texCoord - glareCenter) * vec2(aspect, 1.0);
+        float d = length(delta);
+
+        float core = exp(-d * d * 7.8);
+        float halo = exp(-d * 1.85) * 0.74;
+        float angle = atan(delta.y, delta.x);
+        float streaks = pow(abs(cos(angle * 3.0 + 0.35)), 18.0) * exp(-d * 3.1) * 0.42;
+        float radialMask = clamp(core + halo + streaks, 0.0, 1.25);
+
+        vec3 glareTint = mix(vec3(0.957, 0.980, 1.000), vec3(0.847, 1.000, 0.878), nvgActive);
+
+        // Veiling glare destroys local contrast around the emitter and washes screen floor near 1.0.
+        float veil = clamp(glare * radialMask * 0.92 + glare * glare * 0.38, 0.0, 0.98);
+        vec3 washed = mix(col, glareTint, veil);
+        col = clamp(washed + glareTint * (core * glare * 0.58), 0.0, 1.0);
+    }
+
+    fragColor = vec4(clamp(col, 0.0, 1.0), baseSample.a);
+}

@@ -82,13 +82,17 @@ public final class WeaponCalloutRenderer {
 		if (mc == null || mc.player == null || mc.gui.screen() != null) {
 			return;
 		}
+		int screenW = mc.getWindow().getGuiScaledWidth();
+		int screenH = mc.getWindow().getGuiScaledHeight();
+
+		// 0) Magnified optic BDC reticle (1P78/ACOG) & anti-cheat Iris 2D HUD glare fallback
+		WeaponOpticReticleRenderer.renderHudScopeAndIrisFallback(gfx, mc, screenW, screenH);
+
 		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
 			return;
 		}
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();
 		Font font = mc.font;
-		int screenW = mc.getWindow().getGuiScaledWidth();
-		int screenH = mc.getWindow().getGuiScaledHeight();
 		long nowMs = System.currentTimeMillis();
 
 		// 1) Diegetic H-customize mode floating slot card + tiny center slot-selector dot

@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.render.Sector0ShaderBridge;
+import com.sector0.client.weapon.WeaponShaderBridge;
 import java.util.Map;
 import net.minecraft.client.renderer.PostPass;
 import org.spongepowered.asm.mixin.Final;
@@ -33,11 +34,13 @@ public abstract class PostPassMixin {
 	) {
 		Sector0ShaderBridge.bindPerFrameUniforms(this.customUniforms);
 		MedicalShaderBridge.bindPerFrameUniforms(this.customUniforms);
+		WeaponShaderBridge.bindPerFrameUniforms(this.customUniforms);
 	}
 
 	@Inject(method = "close()V", at = @At("HEAD"))
 	private void sector0$detachSharedUniformRing(CallbackInfo ci) {
 		Sector0ShaderBridge.detachBeforePassClose(this.customUniforms);
 		MedicalShaderBridge.detachBeforePassClose(this.customUniforms);
+		WeaponShaderBridge.detachBeforePassClose(this.customUniforms);
 	}
 }

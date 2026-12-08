@@ -31,6 +31,9 @@ import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletBounce;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletImpact;
+import com.sector0.client.protocol.Sector0Messages.WeaponShotBroadcast;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
@@ -63,7 +66,9 @@ import com.sector0.client.vfx.SupersonicCrackSolver;
 import com.sector0.client.weapon.WeaponAssetRegistry;
 import com.sector0.client.weapon.WeaponCalloutRenderer;
 import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponShaderBridge;
 import com.sector0.client.weapon.WeaponSpecLoader.EffectiveWeaponStats;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import com.sector0.client.weapon.ui.MagPackingPipRenderer;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -286,7 +291,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		registerEquipmentCreativeTab();
 		Sector0Network.register(WORLD_STATE);
 		Sector0WorldRenderer.setFlirActiveSupplier(OPTICS_STATE::isFlirActive);
-		Sector0WorldRenderer.setNvgActiveSupplier(OPTICS_STATE::isNvgActive);
+		Sector0WorldRenderer.setNvgActiveSupplier(() ->
+			OPTICS_STATE.isNvgActive()
+				|| (WORLD_STATE.localSeat().isEmpty() && WORLD_STATE.weaponState().isInfantryNvgActive())
+		);
 		Sector0WorldRenderer.setFirstPersonOpticRoleResolver(OPTICS_STATE::activeFirstPersonOpticRole);
 		Sector0WorldRenderer.setVfxRenderer(VFX_RENDERER);
 		Sector0WorldRenderer.register(WORLD_STATE, ASSET_REGISTRY);
@@ -352,6 +360,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
 		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
 		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);
+		WORLD_STATE.addClearListener(WeaponShaderBridge::reset);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageRadio);
@@ -366,6 +375,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
 				MEDICAL_CLIENT_STATE.syncFromWorld(WORLD_STATE, System.currentTimeMillis());
 				tickLocalWeaponTimers(client);
+				processWeaponVfxEvents(client, solidQuery);
+				WeaponShaderBridge.tick(0.05f);
 				syncLivePlayerRagdollsAndDeathScreen(client);
 				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				PARTICLE_EMITTER.tick(client.level);
@@ -374,6 +385,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				double[] listenerPos = resolveListenerPos(client);
 				if (listenerPos != null) {
 					int localVehicleId = WORLD_STATE.localSeat().map(SeatBinding::vehicleId).orElse(Integer.MIN_VALUE);
+					int localPlayerId = WORLD_STATE.localPlayerEntityId();
+					boolean localProne = WORLD_STATE.weaponState().getLocalStance() == PlayerStance.PRONE;
 					float listenerYawDeg = resolveListenerYawDeg(client);
 					BlastWaveScheduler.shared().tick(
 						0.05f,
@@ -387,6 +400,16 @@ public final class Sector0ClientMod implements ClientModInitializer {
 						WORLD_STATE.projectiles(),
 						localVehicleId,
 						listenerPos[0], listenerPos[1], listenerPos[2],
+						seatEnclosed,
+						CAMERA_SHAKE,
+						AUDIO_ENGINE,
+						client
+					);
+					SupersonicCrackSolver.shared().processSmallArmsBullets(
+						WORLD_STATE.activeWeaponBullets(),
+						localPlayerId,
+						listenerPos[0], listenerPos[1], listenerPos[2],
+						localProne,
 						seatEnclosed,
 						CAMERA_SHAKE,
 						AUDIO_ENGINE,
@@ -414,6 +437,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			RADIO_AUDIO_MIXER.clear();
 			Sector0ShaderBridge.close();
 			MedicalShaderBridge.close();
+			WeaponShaderBridge.close();
 			SATELLITE_TILE_CACHE.close();
 		});
 		QaBridgeServer.startIfEnabled();
@@ -440,6 +464,51 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		boolean inRain = client.level != null && client.level.isRainingAt(client.player.blockPosition());
 		boolean inWater = client.player.isInWater();
 		ws.stepVisualTimers(0.05f, adsTimeMult, medAdsMult, horizSpeedMps, inRain, inWater);
+
+		// Overheated rifle barrel wisps (heat01 > 0.35 after sustained firing)
+		if (ws.isHoldingFirearm() && ws.heat01() > 0.35f && ws.hasLastMuzzleTransform()
+			&& (System.currentTimeMillis() / 160L) % 2L == 0L) {
+			double[] mp = ws.lastMuzzleWorldPos();
+			MUZZLE_BLAST_POOL.spawnBarrelOverheatWisp(mp[0], mp[1] + 0.02, mp[2], ws.heat01());
+		}
+	}
+
+	private static void processWeaponVfxEvents(Minecraft client, LevelSolidBlockQuery solidQuery) {
+		int localId = client.player != null ? client.player.getId() : Integer.MIN_VALUE;
+		WeaponClientState ws = WORLD_STATE.weaponState();
+		for (WeaponShotBroadcast shot : WORLD_STATE.drainPendingWeaponShots()) {
+			double[] muzzle = shot.muzzleWorld();
+			float[] vel = shot.velocity();
+			boolean isM4 = shot.weaponKind() == 1 || (shot.ammoId() >= 5 && shot.ammoId() <= 7);
+			MUZZLE_BLAST_POOL.spawnSmallArmsMuzzleFlash(
+				muzzle[0], muzzle[1], muzzle[2],
+				vel[0], vel[1], vel[2],
+				shot.weaponKind(), shot.muzzleKind(), shot.suppressed()
+			);
+			double ex;
+			double ey;
+			double ez;
+			if (localId != Integer.MIN_VALUE && shot.shooterEntityId() == localId && ws.hasLastEjectPortPos()) {
+				double[] ep = ws.lastEjectPortWorldPos();
+				ex = ep[0];
+				ey = ep[1];
+				ez = ep[2];
+			} else {
+				// Approximate receiver ejection port ~0.48 m behind muzzle along shot axis
+				float sp = (float) Math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+				float inv = sp > 1e-4f ? 1.0f / sp : 0.0f;
+				ex = muzzle[0] - vel[0] * inv * 0.48;
+				ey = muzzle[1] - vel[1] * inv * 0.48;
+				ez = muzzle[2] - vel[2] * inv * 0.48;
+			}
+			SHELL_CASING_POOL.spawnRifleCasing(ex, ey, ez, vel[0], vel[1], vel[2], isM4);
+		}
+		for (WeaponBulletImpact impact : WORLD_STATE.drainPendingWeaponImpacts()) {
+			MUZZLE_BLAST_POOL.onWeaponBulletImpact(impact, solidQuery);
+		}
+		for (WeaponBulletBounce bounce : WORLD_STATE.drainPendingWeaponBounces()) {
+			MUZZLE_BLAST_POOL.onWeaponBulletBounce(bounce);
+		}
 	}
 
 	private static void syncLivePlayerRagdollsAndDeathScreen(Minecraft client) {

@@ -155,6 +155,31 @@ public final class ConcussionController {
 	}
 
 	/**
+	 * Adds mild temporary acoustic ear ringing from sustained unsuppressed indoor gunfire
+	 * ({@code >= 8} shots in {@code 1.5 s} inside {@code enclosure > 0.75}) without triggering blast flash.
+	 */
+	public void addAcousticMild(float amount) {
+		addAcousticMild(amount, false);
+	}
+
+	public void addAcousticMild(float amount, boolean seatEnclosed) {
+		if (seatEnclosed || !Float.isFinite(amount) || amount <= 0.0f) {
+			return;
+		}
+		float capped = Math.clamp(amount, 0.0f, 0.28f);
+		float combined = Math.min(0.28f, Math.max(intensity, capped) + Math.min(intensity, capped) * 0.25f);
+		if (combined > intensity) {
+			intensity = combined;
+			peakIntensity = Math.max(peakIntensity, combined);
+		}
+		float mildDur = Math.clamp(2.2f + capped * 4.0f, 2.2f, 3.5f);
+		if (mildDur > remainingDurationS) {
+			remainingDurationS = mildDur;
+			baseDurationS = Math.max(baseDurationS, mildDur);
+		}
+	}
+
+	/**
 	 * Triggers a brief localized optical flash glare from a detonation without inducing shell-shock
 	 * concussion, tinnitus, or audio ducking. Enclosed 3P armor receives strict 0.0 glare;
 	 * enclosed 1P day optics receive strictly localized glare capped at <= 0.22.

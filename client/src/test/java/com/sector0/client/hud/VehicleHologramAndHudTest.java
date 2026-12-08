@@ -967,6 +967,7 @@ class VehicleHologramAndHudTest {
 			"item.sector0.ration_bar", "item.sector0.energy_drink",
 			"itemGroup.sector0.equipment"
 		);
+		java.util.Map<String, java.util.Set<String>> keysByLocale = new java.util.LinkedHashMap<>();
 		for (String locale : List.of("ru_ru", "en_us")) {
 			try (var in = getClass().getResourceAsStream("/assets/sector0/lang/" + locale + ".json")) {
 				assertNotNull(in, "Missing lang file: " + locale + ".json");
@@ -982,11 +983,15 @@ class VehicleHologramAndHudTest {
 					assertTrue(obj.has(key) && !obj.get(key).getAsString().isBlank(),
 						locale + ".json missing translation for " + key);
 				}
-				assertEquals(expectedLangKeys.size(), obj.size(), locale + ".json unexpected key count");
+				assertTrue(obj.size() >= expectedLangKeys.size(),
+					locale + ".json expected at least " + expectedLangKeys.size() + " keys, got " + obj.size());
+				keysByLocale.put(locale, obj.keySet());
 			} catch (java.io.IOException e) {
 				throw new AssertionError("Failed to read lang/" + locale + ".json", e);
 			}
 		}
+		assertEquals(keysByLocale.get("en_us"), keysByLocale.get("ru_ru"),
+			"ru_ru.json and en_us.json must contain identical translation key sets");
 	}
 
 	@ParameterizedTest

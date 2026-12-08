@@ -41,6 +41,7 @@ import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
+import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
@@ -48,6 +49,7 @@ import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.render.HeadlightProjector.LightQuad;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
+import com.sector0.client.state.ClientWorldState.ActiveWeaponBullet;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.DetachedTurretSim;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
@@ -55,6 +57,14 @@ import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
 import com.sector0.client.state.VehicleClientEntity.TimedHitDecal;
 import com.sector0.client.vfx.Sector0VfxRenderer;
+import com.sector0.client.weapon.FlashlightGlareSolver;
+import com.sector0.client.weapon.FlashlightGlareSolver.GlareResult;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponOpticReticleRenderer;
+import com.sector0.client.weapon.WeaponProceduralPhysics;
+import com.sector0.client.weapon.WeaponShaderBridge;
+import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
+import com.sector0.client.weapon.WeaponSpecLoader.TacticalMode;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -159,6 +169,7 @@ public final class Sector0WorldRenderer {
 	private static volatile RenderType barrelHeatQuads;
 	private static volatile long currentFrameTimeNs;
 	private static long lastDoorAnimFrameNs;
+	private static long lastWeaponFxFrameNs;
 	private static final ConcurrentHashMap<Integer, Float> VISUAL_STEER_WHEEL_DEG = new ConcurrentHashMap<>();
 	private static BooleanSupplier flirActiveSupplier = () -> false;
 	private static BooleanSupplier nvgActiveSupplier = () -> false;
@@ -459,14 +470,17 @@ public final class Sector0WorldRenderer {
 			firstPersonOnFoot,
 			cam.x, cam.y, cam.z
 		);
-		submitVfxDynamicLights(worldState, assets, cam, partialTick, flirActive, nvgActive);
+		submitVfxDynamicLights(worldState, assets, cam, partialTick, flirActive, nvgActive, camNight, level);
+		updateWeaponShaderFrameState(worldState, camState.viewRotationMatrix, cam, frameNs, nvgActive, camNight, level);
 
 		PoseStack poseStack = ctx.poseStack();
 		SubmitNodeCollector collector = ctx.submitNodeCollector();
 		OrderedSubmitNodeCollector translucentOrder = collector.order(1);
 
 		if (vfxRenderer != null) {
-			vfxRenderer.render(poseStack, collector, translucentOrder, worldState, cam, partialTick, flirActive, level);
+			vfxRenderer.render(
+				poseStack, collector, translucentOrder, worldState, cam, partialTick, flirActive, nvgActive, camNight, level
+			);
 		}
 		boolean strategicViewActive = ArtilleryStrategicCamera.shared().isActive();
 		if (strategicViewActive) {
@@ -4415,7 +4429,9 @@ public final class Sector0WorldRenderer {
 		Vec3 cam,
 		float partialTick,
 		boolean flirActive,
-		boolean nvgActive
+		boolean nvgActive,
+		float camNight,
+		ClientLevel level
 	) {
 		if (flirActive || nvgActive || !Sector0ShaderBridge.hasActiveDynamicHeadlights()) {
 			return;
@@ -4438,12 +4454,25 @@ public final class Sector0WorldRenderer {
 			}
 			for (var flash : pool.muzzleFlashes()) {
 				float fade = Math.clamp(1.0f - flash.ageS() / Math.max(flash.lifetimeS(), 0.02f), 0.0f, 1.0f);
-				float range = flash.mainCannon() ? 28.0f : 8.5f;
-				float intensity = (flash.mainCannon() ? 3.2f : 1.05f) * fade * fade;
+				float range;
+				float intensity;
+				if (flash.mainCannon()) {
+					range = 28.0f;
+					intensity = 3.2f * fade * fade;
+				} else if (flash.isSuppressed()) {
+					range = 1.8f;
+					intensity = 0.25f * fade * fade;
+				} else if (flash.isSmallArms()) {
+					range = 7.5f;
+					intensity = 1.45f * fade * fade;
+				} else {
+					range = 8.5f;
+					intensity = 1.05f * fade * fade;
+				}
 				Sector0ShaderBridge.addPointLight(
-					flash.x() + flash.dirX() * (flash.mainCannon() ? 1.2 : 0.35),
-					flash.y() + flash.dirY() * (flash.mainCannon() ? 1.2 : 0.35),
-					flash.z() + flash.dirZ() * (flash.mainCannon() ? 1.2 : 0.35),
+					flash.x() + flash.dirX() * (flash.mainCannon() ? 1.2 : 0.28),
+					flash.y() + flash.dirY() * (flash.mainCannon() ? 1.2 : 0.28),
+					flash.z() + flash.dirZ() * (flash.mainCannon() ? 1.2 : 0.28),
 					cam.x, cam.y, cam.z,
 					range, 1.0f, 0.62f, 0.22f, intensity
 				);
@@ -4474,6 +4503,29 @@ public final class Sector0WorldRenderer {
 				fireLights++;
 			}
 		}
+
+		// Nighttime glowing small-arms tracer point lights (4.0 m range, 0.35 intensity)
+		int tracerLights = 0;
+		for (ActiveWeaponBullet b : worldState.activeWeaponBullets()) {
+			if (!b.isTracerIgnited() || tracerLights >= 6) {
+				continue;
+			}
+			double bx = InterpolationMath.lerp(b.prevX(), b.x(), partialTick);
+			double by = InterpolationMath.lerp(b.prevY(), b.y(), partialTick);
+			double bz = InterpolationMath.lerp(b.prevZ(), b.z(), partialTick);
+			int rgb = b.tracerRgb();
+			float tr = ((rgb >>> 16) & 0xFF) / 255.0f;
+			float tg = ((rgb >>> 8) & 0xFF) / 255.0f;
+			float tb = (rgb & 0xFF) / 255.0f;
+			Sector0ShaderBridge.addPointLight(
+				bx, by, bz, cam.x, cam.y, cam.z,
+				4.0f, tr, tg, tb, 0.35f * (0.25f + 0.75f * camNight)
+			);
+			tracerLights++;
+		}
+
+		// Tactical weapon flashlights (local + remote players within 48 m)
+		submitTacticalFlashlightDynamicLights(worldState, cam, camNight, level);
 
 		// Moving fiery point light trailing every rocket while its solid motor is burning.
 		for (ActiveProjectile p : worldState.projectiles()) {
@@ -4523,6 +4575,164 @@ public final class Sector0WorldRenderer {
 				rangeM, 1.0f, 0.58f, 0.16f, intensity
 			);
 		}
+	}
+
+	private static void submitTacticalFlashlightDynamicLights(
+		ClientWorldState worldState,
+		Vec3 cam,
+		float camNight,
+		ClientLevel level
+	) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || level == null) {
+			return;
+		}
+		WeaponClientState ws = worldState.weaponState();
+		if (ws.isHoldingFirearm() && mc.player != null) {
+			String tacId = ws.equippedAttachment(AttachSlotKind.TACTICAL_SIDE);
+			if (FlashlightGlareSolver.isVisibleFlashlightActive(tacId, ws.tacticalMode())) {
+				double[] pos = ws.hasLastMuzzleTransform()
+					? ws.lastMuzzleWorldPos()
+					: new double[] {mc.player.getX(), mc.player.getEyeY() - 0.10, mc.player.getZ()};
+				float[] dir = ws.hasLastMuzzleTransform()
+					? ws.lastMuzzleForwardDir()
+					: new float[] {(float) mc.player.getLookAngle().x, (float) mc.player.getLookAngle().y, (float) mc.player.getLookAngle().z};
+				HeadlightProjector.submitTacticalFlashlightDynamicLight(
+					pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], cam.x, cam.y, cam.z, camNight
+				);
+			}
+		}
+		int localId = mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+		for (PlayerWeaponVisualSync vis : ws.allRemoteWeaponVisuals().values()) {
+			if (vis == null || vis.entityId() == localId || vis.weaponId().isEmpty()) {
+				continue;
+			}
+			TacticalMode mode = TacticalMode.fromWireTag(vis.tacticalFlags() & 0x07);
+			String tacId = vis.equippedAttachments().size() > AttachSlotKind.TACTICAL_SIDE.index()
+				? vis.equippedAttachments().get(AttachSlotKind.TACTICAL_SIDE.index())
+				: "";
+			if (!FlashlightGlareSolver.isVisibleFlashlightActive(tacId, mode)) {
+				continue;
+			}
+			Entity peer = level.getEntity(vis.entityId());
+			if (peer == null || !peer.isAlive()) {
+				continue;
+			}
+			Vec3 look = peer.getLookAngle();
+			Vec3 emit = peer.getEyePosition().add(look.scale(0.55)).add(0.0, -0.10, 0.0);
+			if (emit.distanceToSqr(cam) <= 48.0 * 48.0) {
+				HeadlightProjector.submitTacticalFlashlightDynamicLight(
+					emit.x, emit.y, emit.z, (float) look.x, (float) look.y, (float) look.z, cam.x, cam.y, cam.z, camNight
+				);
+			}
+		}
+	}
+
+	private static void updateWeaponShaderFrameState(
+		ClientWorldState worldState,
+		Matrix4f viewRotationMatrix,
+		Vec3 cam,
+		long frameNs,
+		boolean nvgActive,
+		float camNight,
+		ClientLevel level
+	) {
+		Minecraft mc = Minecraft.getInstance();
+		float dtS = (lastWeaponFxFrameNs == 0L || (mc != null && mc.isPaused()))
+			? 0.016f
+			: Math.clamp((float) ((frameNs - lastWeaponFxFrameNs) * 1e-9), 0.001f, 0.10f);
+		lastWeaponFxFrameNs = frameNs;
+
+		WeaponShaderBridge.clearPrimarySpotLight();
+		WeaponClientState ws = worldState.weaponState();
+		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+
+		// Camera world forward direction
+		Vector3f camFwd = new Vector3f(0.0f, 0.0f, -1.0f);
+		if (viewRotationMatrix != null) {
+			new Matrix4f(viewRotationMatrix).invert().transformDirection(camFwd);
+			if (camFwd.lengthSquared() > 1e-6f) {
+				camFwd.normalize();
+			}
+		}
+
+		// Local ambient light at viewer eyes (0.0 = pitch black night/basement, 1.0 = bright noon sun)
+		float ambient01 = 1.0f - camNight;
+		if (level != null) {
+			int blockL = level.getBrightness(LightLayer.BLOCK, BlockPos.containing(cam.x, cam.y, cam.z));
+			ambient01 = Math.clamp(Math.max(ambient01, blockL / 15.0f * 0.72f), 0.0f, 1.0f);
+		}
+
+		// Evaluate Tarkov-style flashlight / NVG IR flood blinding glare from all peers
+		GlareResult glare = FlashlightGlareSolver.evaluatePeersInWorld(
+			level,
+			ws.allRemoteWeaponVisuals().values(),
+			localId,
+			cam,
+			camFwd.x, camFwd.y, camFwd.z,
+			Sector0ShaderBridge.lastViewProjMatrix(),
+			ambient01,
+			nvgActive
+		);
+
+		// Primary spotlight for depth-reconstructed NVG IR flood (and flashlight fallback when NVG active)
+		if (ws.isHoldingFirearm() && mc != null && mc.player != null) {
+			String tacId = ws.equippedAttachment(AttachSlotKind.TACTICAL_SIDE);
+			boolean visLight = FlashlightGlareSolver.isVisibleFlashlightActive(tacId, ws.tacticalMode());
+			boolean irFlood = FlashlightGlareSolver.isIrFloodActive(tacId, ws.tacticalMode());
+			if (nvgActive && (visLight || irFlood)) {
+				double[] pos = ws.hasLastMuzzleTransform()
+					? ws.lastMuzzleWorldPos()
+					: new double[] {mc.player.getX(), mc.player.getEyeY() - 0.10, mc.player.getZ()};
+				float[] dir = ws.hasLastMuzzleTransform()
+					? ws.lastMuzzleForwardDir()
+					: new float[] {camFwd.x, camFwd.y, camFwd.z};
+				WeaponShaderBridge.setPrimarySpotLightWorld(
+					viewRotationMatrix,
+					pos[0] - cam.x, pos[1] - cam.y, pos[2] - cam.z,
+					dir[0], dir[1], dir[2],
+					HeadlightProjector.TACTICAL_FLASHLIGHT_RANGE_M,
+					(float) Math.cos(Math.toRadians(HeadlightProjector.TACTICAL_FLASHLIGHT_HALF_DEG)),
+					HeadlightProjector.TACTICAL_DIODE_R, HeadlightProjector.TACTICAL_DIODE_G, HeadlightProjector.TACTICAL_DIODE_B,
+					irFlood ? 2.1f : 2.5f
+				);
+			}
+		}
+
+		// Magnified optic ocular eye-relief vignette + recoil shift
+		float scopeVig = 0.0f;
+		float eyeOffX = 0.0f;
+		float eyeOffY = 0.0f;
+		float scopeR = 0.38f;
+		float chrom = 0.0f;
+		if (ws.isHoldingFirearm() && !ws.isCustomizeMode() && worldState.localSeat().isEmpty()) {
+			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
+			if (WeaponOpticReticleRenderer.isMagnifiedScope(opticId)
+				&& !ws.isBackupIronsActive()
+				&& ws.adsProgress01() > 0.45f) {
+				scopeVig = Math.clamp((ws.adsProgress01() - 0.45f) / 0.55f, 0.0f, 1.0f);
+				WeaponProceduralPhysics phys = ws.physics();
+				eyeOffX = Math.clamp(phys.lagYawDeg() * 0.0045f + phys.springRollDeg() * 0.005f, -0.10f, 0.10f);
+				eyeOffY = Math.clamp(phys.springPitchDeg() * 0.0085f + phys.lagPitchDeg() * 0.004f, -0.10f, 0.10f);
+				scopeR = "optic_acog_ta31".equals(opticId) ? 0.36f : 0.39f;
+				chrom = 0.0045f;
+			}
+		}
+
+		WeaponShaderBridge.updateFrameState(
+			dtS,
+			glare.glare01(),
+			glare.screenU(),
+			glare.screenV(),
+			nvgActive,
+			ws.heat01(),
+			ws.adsProgress01(),
+			scopeVig,
+			eyeOffX,
+			eyeOffY,
+			scopeR,
+			chrom
+		);
 	}
 
 	/**

@@ -30,19 +30,28 @@ import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleCueKind;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletBounce;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletImpact;
+import com.sector0.client.protocol.Sector0Messages.WeaponShotBroadcast;
 import com.sector0.client.radio.RadioClientState;
+import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.ShellCasingPool;
 import com.sector0.client.vfx.ShellCasingPool.CasingBounce;
+import com.sector0.client.vfx.SupersonicCrackSolver.FlybyOutcome;
+import com.sector0.client.vfx.SupersonicCrackSolver.SmallArmsFlybyEvent;
+import java.util.ArrayDeque;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -137,6 +146,107 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent EW_JAMMER_HUM_LOOP = soundEvent("ew.jammer_hum_loop");
 	public static final SoundEvent EW_MAG_CLAMP = soundEvent("ew.mag_clamp");
 	public static final SoundEvent EW_DESTROYED_SPARKS = soundEvent("ew.destroyed_sparks");
+
+	// All 48 small-arms weapon.* (43) & tactical posture player.* (5) sound events matching sounds.json 1:1
+	public static final SoundEvent WEAPON_AK12_SHOT_NEAR = soundEvent("weapon.ak12_shot_near");
+	public static final SoundEvent WEAPON_AK12_SHOT_MID = soundEvent("weapon.ak12_shot_mid");
+	public static final SoundEvent WEAPON_AK12_SHOT_FAR = soundEvent("weapon.ak12_shot_far");
+	public static final SoundEvent WEAPON_AK12_SHOT_SUPPRESSED = soundEvent("weapon.ak12_shot_suppressed");
+	public static final SoundEvent WEAPON_AK12_SHOT_MUFFLED = soundEvent("weapon.ak12_shot_muffled");
+	public static final SoundEvent WEAPON_M4A1_SHOT_NEAR = soundEvent("weapon.m4a1_shot_near");
+	public static final SoundEvent WEAPON_M4A1_SHOT_MID = soundEvent("weapon.m4a1_shot_mid");
+	public static final SoundEvent WEAPON_M4A1_SHOT_FAR = soundEvent("weapon.m4a1_shot_far");
+	public static final SoundEvent WEAPON_M4A1_SHOT_SUPPRESSED = soundEvent("weapon.m4a1_shot_suppressed");
+	public static final SoundEvent WEAPON_M4A1_SHOT_MUFFLED = soundEvent("weapon.m4a1_shot_muffled");
+	public static final SoundEvent WEAPON_SHOT_TAIL_INDOOR = soundEvent("weapon.shot_tail_indoor");
+	public static final SoundEvent WEAPON_SHOT_TAIL_OUTDOOR = soundEvent("weapon.shot_tail_outdoor");
+	public static final SoundEvent WEAPON_BULLET_CRACK_NEAR = soundEvent("weapon.bullet_crack_near");
+	public static final SoundEvent WEAPON_BULLET_CRACK_MID = soundEvent("weapon.bullet_crack_mid");
+	public static final SoundEvent WEAPON_BULLET_WHIZ_SUBSONIC = soundEvent("weapon.bullet_whiz_subsonic");
+	public static final SoundEvent WEAPON_RICOCHET_METAL = soundEvent("weapon.ricochet_metal");
+	public static final SoundEvent WEAPON_RICOCHET_STONE = soundEvent("weapon.ricochet_stone");
+	public static final SoundEvent WEAPON_IMPACT_WOOD = soundEvent("weapon.impact_wood");
+	public static final SoundEvent WEAPON_IMPACT_STONE = soundEvent("weapon.impact_stone");
+	public static final SoundEvent WEAPON_IMPACT_METAL = soundEvent("weapon.impact_metal");
+	public static final SoundEvent WEAPON_IMPACT_FLESH = soundEvent("weapon.impact_flesh");
+	public static final SoundEvent WEAPON_IMPACT_DIRT = soundEvent("weapon.impact_dirt");
+	public static final SoundEvent WEAPON_IMPACT_GLASS = soundEvent("weapon.impact_glass");
+	public static final SoundEvent WEAPON_BOLT_CLACK = soundEvent("weapon.bolt_clack");
+	public static final SoundEvent WEAPON_MAG_OUT = soundEvent("weapon.mag_out");
+	public static final SoundEvent WEAPON_MAG_IN = soundEvent("weapon.mag_in");
+	public static final SoundEvent WEAPON_MAG_CHECK = soundEvent("weapon.mag_check");
+	public static final SoundEvent WEAPON_MAG_LOAD_CLICK = soundEvent("weapon.mag_load_click");
+	public static final SoundEvent WEAPON_AK_BOLT_RACK = soundEvent("weapon.ak_bolt_rack");
+	public static final SoundEvent WEAPON_M4_BOLT_RELEASE = soundEvent("weapon.m4_bolt_release");
+	public static final SoundEvent WEAPON_BOLT_LOCK_M4 = soundEvent("weapon.bolt_lock_m4");
+	public static final SoundEvent WEAPON_DRY_FIRE = soundEvent("weapon.dry_fire");
+	public static final SoundEvent WEAPON_SELECTOR_CLICK = soundEvent("weapon.selector_click");
+	public static final SoundEvent WEAPON_ATTACH_DETACH = soundEvent("weapon.attach_detach");
+	public static final SoundEvent WEAPON_ATTACH_CLICK = soundEvent("weapon.attach_click");
+	public static final SoundEvent WEAPON_AMMO_BOX_OPEN = soundEvent("weapon.ammo_box_open");
+	public static final SoundEvent WEAPON_BARREL_BUMP = soundEvent("weapon.barrel_bump");
+	public static final SoundEvent WEAPON_REST_TOUCH = soundEvent("weapon.rest_touch");
+	public static final SoundEvent WEAPON_TACTICAL_SWITCH = soundEvent("weapon.tactical_switch");
+	public static final SoundEvent WEAPON_CASING_545_BOUNCE = soundEvent("weapon.casing_545_bounce");
+	public static final SoundEvent WEAPON_CASING_556_BOUNCE = soundEvent("weapon.casing_556_bounce");
+	public static final SoundEvent WEAPON_NVG_TOGGLE_ON = soundEvent("weapon.nvg_toggle_on");
+	public static final SoundEvent WEAPON_NVG_TOGGLE_OFF = soundEvent("weapon.nvg_toggle_off");
+	public static final SoundEvent PLAYER_PRONE_DROP = soundEvent("player.prone_drop");
+	public static final SoundEvent PLAYER_CRAWL_DIRT = soundEvent("player.crawl_dirt");
+	public static final SoundEvent PLAYER_CRAWL_STONE = soundEvent("player.crawl_stone");
+	public static final SoundEvent PLAYER_CRAWL_METAL = soundEvent("player.crawl_metal");
+	public static final SoundEvent PLAYER_HELMET_BUMP = soundEvent("player.helmet_bump");
+
+	public static final List<SoundEvent> WEAPON_AND_PLAYER_SOUNDS = List.of(
+		WEAPON_AK12_SHOT_NEAR, WEAPON_AK12_SHOT_MID, WEAPON_AK12_SHOT_FAR,
+		WEAPON_AK12_SHOT_SUPPRESSED, WEAPON_AK12_SHOT_MUFFLED,
+		WEAPON_M4A1_SHOT_NEAR, WEAPON_M4A1_SHOT_MID, WEAPON_M4A1_SHOT_FAR,
+		WEAPON_M4A1_SHOT_SUPPRESSED, WEAPON_M4A1_SHOT_MUFFLED,
+		WEAPON_SHOT_TAIL_INDOOR, WEAPON_SHOT_TAIL_OUTDOOR,
+		WEAPON_BULLET_CRACK_NEAR, WEAPON_BULLET_CRACK_MID, WEAPON_BULLET_WHIZ_SUBSONIC,
+		WEAPON_RICOCHET_METAL, WEAPON_RICOCHET_STONE,
+		WEAPON_IMPACT_WOOD, WEAPON_IMPACT_STONE, WEAPON_IMPACT_METAL,
+		WEAPON_IMPACT_FLESH, WEAPON_IMPACT_DIRT, WEAPON_IMPACT_GLASS,
+		WEAPON_BOLT_CLACK, WEAPON_MAG_OUT, WEAPON_MAG_IN, WEAPON_MAG_CHECK, WEAPON_MAG_LOAD_CLICK,
+		WEAPON_AK_BOLT_RACK, WEAPON_M4_BOLT_RELEASE, WEAPON_BOLT_LOCK_M4,
+		WEAPON_DRY_FIRE, WEAPON_SELECTOR_CLICK, WEAPON_ATTACH_DETACH, WEAPON_ATTACH_CLICK,
+		WEAPON_AMMO_BOX_OPEN, WEAPON_BARREL_BUMP, WEAPON_REST_TOUCH, WEAPON_TACTICAL_SWITCH,
+		WEAPON_CASING_545_BOUNCE, WEAPON_CASING_556_BOUNCE,
+		WEAPON_NVG_TOGGLE_ON, WEAPON_NVG_TOGGLE_OFF,
+		PLAYER_PRONE_DROP, PLAYER_CRAWL_DIRT, PLAYER_CRAWL_STONE, PLAYER_CRAWL_METAL, PLAYER_HELMET_BUMP
+	);
+
+	public static final float WALL_OCCLUSION_PER_BLOCK = 0.55f;
+	public static final float DOORWAY_DIFFRACTION_GAIN = 0.72f;
+	public static final float INDOOR_ENCLOSURE_THRESHOLD = 0.45f;
+	public static final float INDOOR_RINGING_ENCLOSURE_THRESHOLD = 0.75f;
+	public static final int INDOOR_RINGING_SHOT_COUNT = 8;
+	public static final long INDOOR_RINGING_WINDOW_MS = 1500L;
+	public static final float INDOOR_RINGING_MILD_AMOUNT = 0.18f;
+
+	public record DistanceTierWeights(
+		float nearWeight,
+		float midWeight,
+		float farWeight,
+		float maxAudibleRangeM,
+		boolean boltClackOnly
+	) {
+		public boolean isAudible() {
+			return nearWeight > 0.005f || midWeight > 0.005f || farWeight > 0.005f || boltClackOnly;
+		}
+	}
+
+	public record OcclusionResult(
+		float gainMult,
+		boolean muffled,
+		int solidBlocksHit,
+		boolean diffracted
+	) {
+		public static final OcclusionResult CLEAR = new OcclusionResult(1.0f, false, 0, false);
+	}
+
+	private record QueuedWeaponShot(WeaponShotBroadcast shot, long enqueuedAtMs) {
+	}
 
 	private static final int MAX_TRACKED_PROJECTILE_AUDIO = 512;
 	private static final double ROCKET_FLYBY_RANGE_M = 72.0;
@@ -236,6 +346,10 @@ public final class Sector0AudioEngine {
 	private boolean jammerSyncInitialized;
 	private final ConcussionAudioMixer concussionAudioMixer = new ConcussionAudioMixer();
 	private final MedicalAudioController medicalAudioController = new MedicalAudioController();
+	private final DelayedAcousticQueue<QueuedWeaponShot> weaponShotQueue = new DelayedAcousticQueue<>();
+	private final ArrayDeque<Long> recentIndoorUnsuppressedShotsMs = new ArrayDeque<>();
+	private long earFlinchUntilMs = Long.MIN_VALUE;
+	private long lastIndoorRingingTriggerMs = Long.MIN_VALUE;
 	private SeatBinding lastLocalSeat;
 	private long lastImpactSoundMs = Long.MIN_VALUE;
 	private long lastCrewVoiceMs = Long.MIN_VALUE;
@@ -498,6 +612,212 @@ public final class Sector0AudioEngine {
 		return (Float.isFinite(caliberMm) && caliberMm >= 145.0f) ? CASING_152_CLANG : null;
 	}
 
+	public static SoundEvent selectSmallArmsCasingBounceSound(float caliberMm) {
+		if (!Float.isFinite(caliberMm) || caliberMm <= 0.0f || caliberMm > 8.0f) {
+			return null;
+		}
+		return caliberMm <= 5.50f ? WEAPON_CASING_545_BOUNCE : WEAPON_CASING_556_BOUNCE;
+	}
+
+	/**
+	 * 3-tier small-arms acoustic crossfade (Spec §7.5B):
+	 * Near ({@code 0-35 m}), Mid ({@code 35-160 m}), Far ({@code 160-450 m}), suppressed cutoff {@code 95 m},
+	 * and subsonic {@code 5.45 УС + suppressor} bolt-clack cutoff {@code 28 m}.
+	 */
+	public static DistanceTierWeights computeSmallArmsDistanceMix(
+		double distM,
+		boolean suppressed,
+		boolean subsonic
+	) {
+		double d = Double.isFinite(distM) ? Math.max(0.0, distM) : 0.0;
+		if (suppressed && subsonic) {
+			if (d >= 28.0) {
+				return new DistanceTierWeights(0.0f, 0.0f, 0.0f, 28.0f, false);
+			}
+			float fade = (float) Math.clamp(1.0 - d / 28.0, 0.0, 1.0);
+			return new DistanceTierWeights(fade, 0.0f, 0.0f, 28.0f, true);
+		}
+		if (suppressed) {
+			if (d >= 95.0) {
+				return new DistanceTierWeights(0.0f, 0.0f, 0.0f, 95.0f, false);
+			}
+			float fade = (float) Math.clamp(1.0 - (d / 95.0) * 0.85, 0.10, 1.0);
+			return new DistanceTierWeights(fade, 0.0f, 0.0f, 95.0f, false);
+		}
+		if (d >= 450.0) {
+			return new DistanceTierWeights(0.0f, 0.0f, 0.0f, 450.0f, false);
+		}
+		float nearW = 1.0f - smoothstep01((float) ((d - 25.0) / 25.0)); // 1.0 up to 25m, fades 25..50m
+		float midFadeIn = smoothstep01((float) ((d - 25.0) / 25.0));
+		float midFadeOut = 1.0f - smoothstep01((float) ((d - 140.0) / 40.0)); // fades 140..180m
+		float midW = midFadeIn * midFadeOut;
+		float farFadeIn = smoothstep01((float) ((d - 140.0) / 40.0));
+		float farFadeOut = 1.0f - smoothstep01((float) ((d - 340.0) / 110.0));
+		float farW = farFadeIn * farFadeOut;
+		return new DistanceTierWeights(nearW, midW, farW, 450.0f, false);
+	}
+
+	/**
+	 * 3-ray voxel wall occlusion &amp; doorway diffraction probe (Spec §7.5B):
+	 * <ul>
+	 *   <li>Direct path clear: {@code gain = 1.0}, unmuffled.</li>
+	 *   <li>Direct blocked, lateral {@code ±1.5 m} ray clear (open doorway/window): {@code gain = 0.72}, unmuffled.</li>
+	 *   <li>All 3 paths blocked by {@code N} solid blocks: {@code gain = 0.55^N}, {@code muffled = true} ({@code _muffled}).</li>
+	 * </ul>
+	 */
+	public static OcclusionResult evaluateWallOcclusion(
+		double sx, double sy, double sz,
+		double lx, double ly, double lz,
+		SolidBlockQuery world
+	) {
+		if (world == null
+			|| !Double.isFinite(sx) || !Double.isFinite(sy) || !Double.isFinite(sz)
+			|| !Double.isFinite(lx) || !Double.isFinite(ly) || !Double.isFinite(lz)) {
+			return OcclusionResult.CLEAR;
+		}
+		double dx = lx - sx;
+		double dy = ly - sy;
+		double dz = lz - sz;
+		double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (dist < 1.2) {
+			return OcclusionResult.CLEAR;
+		}
+
+		int directHits = countSolidBlocksAlongSegment(sx, sy, sz, lx, ly, lz, world, true, true);
+		if (directHits == 0) {
+			return OcclusionResult.CLEAR;
+		}
+
+		// Lateral ±1.5 m diffraction probe perpendicular to horizontal line-of-sight.
+		double horiz = Math.hypot(dx, dz);
+		double sideX = horiz > 1e-4 ? (-dz / horiz) * 1.5 : 1.5;
+		double sideZ = horiz > 1e-4 ? (dx / horiz) * 1.5 : 0.0;
+		double midX = (sx + lx) * 0.5;
+		double midY = (sy + ly) * 0.5;
+		double midZ = (sz + lz) * 0.5;
+
+		// Check waypoint block once on segment 1 (skipEnd=false) and skip it on segment 2 (skipStart=true).
+		int leftHits = countSolidBlocksAlongSegment(sx, sy, sz, midX + sideX, midY, midZ + sideZ, world, true, false)
+			+ countSolidBlocksAlongSegment(midX + sideX, midY, midZ + sideZ, lx, ly, lz, world, true, true);
+		if (leftHits == 0) {
+			return new OcclusionResult(DOORWAY_DIFFRACTION_GAIN, false, directHits, true);
+		}
+		int rightHits = countSolidBlocksAlongSegment(sx, sy, sz, midX - sideX, midY, midZ - sideZ, world, true, false)
+			+ countSolidBlocksAlongSegment(midX - sideX, midY, midZ - sideZ, lx, ly, lz, world, true, true);
+		if (rightHits == 0) {
+			return new OcclusionResult(DOORWAY_DIFFRACTION_GAIN, false, directHits, true);
+		}
+
+		int effectiveBlocks = Math.max(1, Math.min(directHits, Math.min(leftHits, rightHits)));
+		float gain = (float) Math.pow(WALL_OCCLUSION_PER_BLOCK, effectiveBlocks);
+		return new OcclusionResult(gain, true, effectiveBlocks, false);
+	}
+
+	private static int countSolidBlocksAlongSegment(
+		double ax, double ay, double az,
+		double bx, double by, double bz,
+		SolidBlockQuery world,
+		boolean skipStartVoxel,
+		boolean skipEndVoxel
+	) {
+		double dx = bx - ax;
+		double dy = by - ay;
+		double dz = bz - az;
+		double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (len < 0.8) {
+			return 0;
+		}
+		int steps = Math.max(2, (int) Math.ceil(len / 0.30));
+		int startBx = (int) Math.floor(ax);
+		int startBy = (int) Math.floor(ay);
+		int startBz = (int) Math.floor(az);
+		int endBx = (int) Math.floor(bx);
+		int endBy = (int) Math.floor(by);
+		int endBz = (int) Math.floor(bz);
+		int lastBx = Integer.MIN_VALUE;
+		int lastBy = Integer.MIN_VALUE;
+		int lastBz = Integer.MIN_VALUE;
+		int solidCount = 0;
+
+		for (int i = 0; i <= steps; i++) {
+			double t = (double) i / (double) steps;
+			double px = ax + dx * t;
+			double py = ay + dy * t;
+			double pz = az + dz * t;
+			int cx = (int) Math.floor(px);
+			int cy = (int) Math.floor(py);
+			int cz = (int) Math.floor(pz);
+			if (cx == lastBx && cy == lastBy && cz == lastBz) {
+				continue;
+			}
+			lastBx = cx;
+			lastBy = cy;
+			lastBz = cz;
+			if ((skipStartVoxel && cx == startBx && cy == startBy && cz == startBz)
+				|| (skipEndVoxel && cx == endBx && cy == endBy && cz == endBz)) {
+				continue;
+			}
+			if (world.isSolid(cx, cy, cz)) {
+				solidCount++;
+				if (solidCount >= 8) {
+					break;
+				}
+			}
+		}
+		return solidCount;
+	}
+
+	public static SoundEvent selectWeaponImpactSound(int materialClass) {
+		return switch (materialClass) {
+			case 0 -> WEAPON_IMPACT_GLASS;
+			case 1, 2 -> WEAPON_IMPACT_WOOD;
+			case 3, 7 -> WEAPON_IMPACT_DIRT;
+			case 4, 5 -> WEAPON_IMPACT_STONE;
+			case 6 -> WEAPON_IMPACT_METAL;
+			case 8 -> WEAPON_IMPACT_FLESH;
+			default -> WEAPON_IMPACT_STONE;
+		};
+	}
+
+	public static SoundEvent selectWeaponRicochetSound(int materialClass) {
+		return materialClass == 6 ? WEAPON_RICOCHET_METAL : WEAPON_RICOCHET_STONE;
+	}
+
+	/**
+	 * Tracks rapid unsuppressed indoor rifle gunfire ({@code >= 8} shots in {@code 1.5 s} inside
+	 * {@code enclosure > 0.75}) and triggers mild temporary ear ringing on {@code concussion}.
+	 */
+	public boolean recordIndoorUnsuppressedShot(
+		long nowMs,
+		float enclosure01,
+		boolean suppressed,
+		boolean seatEnclosed,
+		ConcussionController concussion
+	) {
+		if (suppressed || seatEnclosed || enclosure01 <= INDOOR_RINGING_ENCLOSURE_THRESHOLD) {
+			return false;
+		}
+		recentIndoorUnsuppressedShotsMs.addLast(nowMs);
+		while (!recentIndoorUnsuppressedShotsMs.isEmpty()
+			&& nowMs - recentIndoorUnsuppressedShotsMs.peekFirst() > INDOOR_RINGING_WINDOW_MS) {
+			recentIndoorUnsuppressedShotsMs.pollFirst();
+		}
+		if (recentIndoorUnsuppressedShotsMs.size() >= INDOOR_RINGING_SHOT_COUNT
+			&& (lastIndoorRingingTriggerMs == Long.MIN_VALUE || nowMs - lastIndoorRingingTriggerMs >= 900L)) {
+			lastIndoorRingingTriggerMs = nowMs;
+			if (concussion != null) {
+				concussion.addAcousticMild(INDOOR_RINGING_MILD_AMOUNT, false);
+			}
+			return true;
+		}
+		return false;
+	}
+
+	private static float smoothstep01(float x) {
+		float c = Math.clamp(x, 0.0f, 1.0f);
+		return c * c * (3.0f - 2.0f * c);
+	}
+
 	public static SoundEvent selectEngineIdleSound(EngineKind engineKind) {
 		return engineKind == EngineKind.DIESEL ? DIESEL_IDLE : TURBINE_IDLE;
 	}
@@ -580,6 +900,9 @@ public final class Sector0AudioEngine {
 			case VehicleDespawn despawn -> removeVehicle(despawn.vehicleId(), soundManager);
 			case RagdollNpcBatch batch -> handleRagdollNpcAudio(mc, soundManager, batch, nowMs);
 			case RagdollNpcDespawn despawn -> lastNpcEventSeqById.remove(despawn.npcId());
+			case WeaponShotBroadcast shot -> handleWeaponShotBroadcast(mc, soundManager, shot, nowMs);
+			case WeaponBulletImpact impact -> handleWeaponBulletImpact(mc, soundManager, impact, nowMs);
+			case WeaponBulletBounce bounce -> handleWeaponBulletBounce(mc, soundManager, bounce, nowMs);
 			default -> {
 			}
 		}
@@ -695,6 +1018,7 @@ public final class Sector0AudioEngine {
 
 		tickIncomingProjectileAudio(client, soundManager);
 		tickCasingBounceAudio(soundManager);
+		tickDelayedWeaponShotQueue(client, soundManager);
 	}
 
 	private void tickIncomingProjectileAudio(Minecraft client, SoundManager soundManager) {
@@ -729,10 +1053,16 @@ public final class Sector0AudioEngine {
 			if (played >= 2) {
 				break;
 			}
-			SoundEvent clang = selectCasingBounceSound(bounce.caliberMm());
+			SoundEvent clang = selectSmallArmsCasingBounceSound(bounce.caliberMm());
+			if (clang == null) {
+				clang = selectCasingBounceSound(bounce.caliberMm());
+			}
 			if (clang != null) {
-				float vol = Math.clamp(0.45f + bounce.impactSpeed() * 0.12f, 0.45f, 1.0f);
-				playPositional(soundManager, clang, vol, 0.94f + nextJitter01() * 0.12f, bounce.x(), bounce.y(), bounce.z());
+				boolean smallArms = bounce.caliberMm() <= 8.0f;
+				float vol = smallArms
+					? Math.clamp(0.24f + bounce.impactSpeed() * 0.06f, 0.18f, 0.55f)
+					: Math.clamp(0.45f + bounce.impactSpeed() * 0.12f, 0.45f, 1.0f);
+				playPositional(soundManager, clang, vol, 0.94f + nextJitter01() * 0.14f, bounce.x(), bounce.y(), bounce.z());
 				played++;
 			}
 		}
@@ -766,6 +1096,10 @@ public final class Sector0AudioEngine {
 			soundManager.stop(activeCrewVoiceInstance);
 		}
 		concussionAudioMixer.clear(soundManager);
+		weaponShotQueue.clear();
+		recentIndoorUnsuppressedShotsMs.clear();
+		earFlinchUntilMs = Long.MIN_VALUE;
+		lastIndoorRingingTriggerMs = Long.MIN_VALUE;
 		activeCrewVoiceInstance = null;
 		lastLocalSeat = null;
 		lastImpactSoundMs = Long.MIN_VALUE;
@@ -1259,6 +1593,202 @@ public final class Sector0AudioEngine {
 		float safeVol = Math.clamp(finiteOrZero(volume), 0.05f, 1.4f);
 		float safePitch = Math.clamp(Float.isFinite(pitch) ? pitch : 1.0f, 0.5f, 2.0f);
 		playPositional(soundManager, SUPERSONIC_CRACK, safeVol, safePitch, x, y, z);
+	}
+
+	/**
+	 * Plays small-arms supersonic crack ({@code bullet_crack_near/mid}) or subsonic Doppler whiz
+	 * ({@code bullet_whiz_subsonic}) at the physical Mach-cone / closest-approach emission point.
+	 */
+	public void playSmallArmsFlyby(Minecraft client, SmallArmsFlybyEvent event) {
+		if (client == null || event == null) {
+			return;
+		}
+		SoundManager soundManager = client.getSoundManager();
+		if (soundManager == null) {
+			return;
+		}
+		SoundEvent sound = event.outcome() == FlybyOutcome.SUBSONIC_WHIZ
+			? WEAPON_BULLET_WHIZ_SUBSONIC
+			: (event.nearCrack() ? WEAPON_BULLET_CRACK_NEAR : WEAPON_BULLET_CRACK_MID);
+		if (event.earFlinch()) {
+			earFlinchUntilMs = System.currentTimeMillis() + 140L;
+		}
+		float vol = Math.clamp(finiteOrZero(event.volume()), 0.08f, 1.35f);
+		float pitch = Math.clamp(Float.isFinite(event.pitch()) ? event.pitch() : 1.0f, 0.55f, 1.80f);
+		playPositional(soundManager, sound, vol, pitch, event.emitX(), event.emitY(), event.emitZ());
+	}
+
+	public void playWeaponFoley(Minecraft client, SoundEvent event, float volume, float pitch) {
+		if (client == null || event == null || client.getSoundManager() == null) {
+			return;
+		}
+		playLocalNonPositional(
+			client.getSoundManager(),
+			event,
+			Math.clamp(finiteOrZero(volume), 0.05f, 1.25f),
+			Math.clamp(Float.isFinite(pitch) ? pitch : 1.0f, 0.65f, 1.50f)
+		);
+	}
+
+	private void handleWeaponShotBroadcast(Minecraft mc, SoundManager soundManager, WeaponShotBroadcast shot, long nowMs) {
+		double[] muzzle = shot.muzzleWorld();
+		double dist = distanceToListener(mc, muzzle[0], muzzle[1], muzzle[2]);
+		double delayS = weaponShotQueue.enqueueByDistance(dist, new QueuedWeaponShot(shot, nowMs));
+		if (delayS <= 0.0) {
+			for (QueuedWeaponShot due : weaponShotQueue.drainDue(0.0f)) {
+				emitWeaponShotAudio(mc, soundManager, due.shot(), nowMs);
+			}
+		}
+	}
+
+	private void tickDelayedWeaponShotQueue(Minecraft client, SoundManager soundManager) {
+		List<QueuedWeaponShot> due = weaponShotQueue.drainDue(TICK_DT_S);
+		if (due.isEmpty()) {
+			return;
+		}
+		long nowMs = System.currentTimeMillis();
+		for (QueuedWeaponShot q : due) {
+			emitWeaponShotAudio(client, soundManager, q.shot(), nowMs);
+		}
+	}
+
+	private void emitWeaponShotAudio(Minecraft mc, SoundManager soundManager, WeaponShotBroadcast shot, long nowMs) {
+		double[] muzzle = shot.muzzleWorld();
+		double dist = distanceToListener(mc, muzzle[0], muzzle[1], muzzle[2]);
+		boolean isM4 = shot.weaponKind() == 1 || (shot.ammoId() >= 5 && shot.ammoId() <= 7);
+		boolean subsonic = shot.ammoId() == 4; // 5.45 US
+		boolean suppressed = shot.suppressed() || shot.muzzleKind() == 3;
+		float enclosure01 = Math.clamp(shot.enclosureQ() / 255.0f, 0.0f, 1.0f);
+
+		DistanceTierWeights mix = computeSmallArmsDistanceMix(dist, suppressed, subsonic);
+		if (!mix.isAudible()) {
+			return;
+		}
+
+		boolean isLocalShooter = worldState.localPlayerEntityId() != Integer.MIN_VALUE
+			&& shot.shooterEntityId() == worldState.localPlayerEntityId();
+		boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, assetRegistry);
+
+		// Rapid unsuppressed indoor fire induces mild temporary ear ringing on shooter & nearby allies.
+		if (!suppressed && (isLocalShooter || dist <= 3.5)) {
+			recordIndoorUnsuppressedShot(nowMs, enclosure01, false, seatEnclosed, ConcussionController.shared());
+		}
+
+		OcclusionResult occ = OcclusionResult.CLEAR;
+		if (!isLocalShooter && dist >= 2.0 && mc.level != null) {
+			Vec3 listener = resolveListenerVec(mc);
+			if (listener != null) {
+				occ = evaluateWallOcclusion(
+					muzzle[0], muzzle[1], muzzle[2],
+					listener.x, listener.y, listener.z,
+					new LevelSolidBlockQuery(mc.level)
+				);
+			}
+		}
+
+		float earFlinchMult = (earFlinchUntilMs != Long.MIN_VALUE && nowMs < earFlinchUntilMs) ? 0.58f : 1.0f;
+		float baseGain = occ.gainMult() * (seatEnclosed ? 0.42f : 1.0f) * earFlinchMult;
+		float pitch = 0.96f + nextJitter01() * 0.08f;
+
+		if (mix.boltClackOnly()) {
+			float v = Math.clamp(0.72f * mix.nearWeight() * baseGain, 0.04f, 1.10f);
+			if (isLocalShooter) {
+				playLocalNonPositional(soundManager, WEAPON_BOLT_CLACK, v, pitch);
+			} else {
+				playPositional(soundManager, WEAPON_BOLT_CLACK, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
+			}
+			return;
+		}
+
+		if (occ.muffled()) {
+			SoundEvent muffledEv = isM4 ? WEAPON_M4A1_SHOT_MUFFLED : WEAPON_AK12_SHOT_MUFFLED;
+			float weight = Math.max(mix.nearWeight(), Math.max(mix.midWeight(), mix.farWeight()));
+			float v = Math.clamp(1.05f * weight * baseGain, 0.04f, 1.20f);
+			playPositional(soundManager, muffledEv, v, pitch * 0.94f, muzzle[0], muzzle[1], muzzle[2]);
+			return;
+		}
+
+		if (suppressed) {
+			SoundEvent suppEv = isM4 ? WEAPON_M4A1_SHOT_SUPPRESSED : WEAPON_AK12_SHOT_SUPPRESSED;
+			float v = Math.clamp(0.92f * mix.nearWeight() * baseGain, 0.04f, 1.15f);
+			if (isLocalShooter) {
+				playLocalNonPositional(soundManager, suppEv, v, pitch);
+			} else {
+				playPositional(soundManager, suppEv, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
+			}
+			if (enclosure01 > INDOOR_ENCLOSURE_THRESHOLD) {
+				float tailVol = Math.clamp(0.28f * enclosure01 * mix.nearWeight() * baseGain, 0.02f, 0.55f);
+				playPositional(soundManager, WEAPON_SHOT_TAIL_INDOOR, tailVol, pitch, muzzle[0], muzzle[1], muzzle[2]);
+			}
+			return;
+		}
+
+		if (mix.nearWeight() > 0.02f) {
+			SoundEvent nearEv = isM4 ? WEAPON_M4A1_SHOT_NEAR : WEAPON_AK12_SHOT_NEAR;
+			float v = Math.clamp(1.12f * mix.nearWeight() * baseGain, 0.04f, 1.30f);
+			if (isLocalShooter && dist < 3.0) {
+				playLocalNonPositional(soundManager, nearEv, v, pitch);
+			} else {
+				playPositional(soundManager, nearEv, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
+			}
+		}
+		if (mix.midWeight() > 0.02f) {
+			SoundEvent midEv = isM4 ? WEAPON_M4A1_SHOT_MID : WEAPON_AK12_SHOT_MID;
+			float v = Math.clamp(1.05f * mix.midWeight() * baseGain, 0.04f, 1.25f);
+			playPositional(soundManager, midEv, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
+		}
+		if (mix.farWeight() > 0.02f) {
+			SoundEvent farEv = isM4 ? WEAPON_M4A1_SHOT_FAR : WEAPON_AK12_SHOT_FAR;
+			float v = Math.clamp(0.95f * mix.farWeight() * baseGain, 0.04f, 1.15f);
+			playPositional(soundManager, farEv, v, pitch * 0.96f, muzzle[0], muzzle[1], muzzle[2]);
+		}
+
+		// Indoor concrete reverb tail vs open-field tail based on authoritative 6-ray enclosure_q.
+		SoundEvent tailEv = enclosure01 > INDOOR_ENCLOSURE_THRESHOLD ? WEAPON_SHOT_TAIL_INDOOR : WEAPON_SHOT_TAIL_OUTDOOR;
+		float tailScale = enclosure01 > INDOOR_ENCLOSURE_THRESHOLD ? (0.45f + 0.45f * enclosure01) : 0.48f;
+		float tierMax = Math.max(mix.nearWeight(), Math.max(mix.midWeight(), mix.farWeight()));
+		float tailVol = Math.clamp(tailScale * tierMax * baseGain, 0.03f, 0.95f);
+		playPositional(soundManager, tailEv, tailVol, 0.95f + nextJitter01() * 0.10f, muzzle[0], muzzle[1], muzzle[2]);
+	}
+
+	private void handleWeaponBulletImpact(Minecraft mc, SoundManager soundManager, WeaponBulletImpact impact, long nowMs) {
+		if (!tryAcquireImpactSoundSlot(ImpactKind.NON_PENETRATION, 0.0f, nowMs)) {
+			return;
+		}
+		double[] pos = impact.pos();
+		double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
+		if (dist > 64.0) {
+			return;
+		}
+		SoundEvent ev = selectWeaponImpactSound(impact.materialClass());
+		float vol = impact.materialClass() == 0 ? 0.95f : 0.78f;
+		float pitch = 0.92f + nextJitter01() * 0.18f;
+		playPositionalDelayed(soundManager, ev, vol, pitch, pos[0], pos[1], pos[2], dist);
+	}
+
+	private void handleWeaponBulletBounce(Minecraft mc, SoundManager soundManager, WeaponBulletBounce bounce, long nowMs) {
+		double[] pos = bounce.pos();
+		double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
+		if (dist > 72.0) {
+			return;
+		}
+		SoundEvent ev = selectWeaponRicochetSound(bounce.materialClass());
+		// Distinct Doppler-pitched whine dropping slightly on consecutive bounces.
+		float pitch = Math.clamp(1.06f - bounce.bounceIndex() * 0.09f - nextJitter01() * 0.12f, 0.72f, 1.15f);
+		playPositionalDelayed(soundManager, ev, 0.92f, pitch, pos[0], pos[1], pos[2], dist);
+	}
+
+	private static Vec3 resolveListenerVec(Minecraft mc) {
+		if (mc == null) {
+			return null;
+		}
+		if (mc.gameRenderer != null) {
+			Camera cam = mc.gameRenderer.mainCamera();
+			if (cam != null && cam.isInitialized()) {
+				return cam.position();
+			}
+		}
+		return mc.player != null ? mc.player.position() : null;
 	}
 
 	public void tickConcussionAudio(Minecraft client) {

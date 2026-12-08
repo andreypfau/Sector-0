@@ -59,6 +59,22 @@ public final class DecalTextureAtlas {
 		Sector0ClientMod.MOD_ID,
 		"vfx/blood_splat"
 	);
+	public static final Identifier BULLET_HOLE_STONE_TEXTURE = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"textures/vfx/bullet_hole_stone.png"
+	);
+	public static final Identifier BULLET_HOLE_METAL_TEXTURE = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"textures/vfx/bullet_hole_metal.png"
+	);
+	public static final Identifier BULLET_HOLE_WOOD_TEXTURE = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"textures/vfx/bullet_hole_wood.png"
+	);
+	public static final Identifier GLARE_STARBURST_TEXTURE = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"textures/vfx/glare_starburst.png"
+	);
 	private boolean uploaded;
 
 	public Identifier atlasTextureId() {
@@ -186,6 +202,30 @@ public final class DecalTextureAtlas {
 
 	public Identifier bloodSplatTextureId() {
 		return bloodSplatTextureId;
+	}
+
+	public Identifier bulletHoleStoneTextureId() {
+		return BULLET_HOLE_STONE_TEXTURE;
+	}
+
+	public Identifier bulletHoleMetalTextureId() {
+		return BULLET_HOLE_METAL_TEXTURE;
+	}
+
+	public Identifier bulletHoleWoodTextureId() {
+		return BULLET_HOLE_WOOD_TEXTURE;
+	}
+
+	public Identifier glareStarburstTextureId() {
+		return GLARE_STARBURST_TEXTURE;
+	}
+
+	public static Identifier bulletHoleTextureForMaterial(int materialClass) {
+		return switch (materialClass) {
+			case 2 -> BULLET_HOLE_WOOD_TEXTURE;
+			case 6 -> BULLET_HOLE_METAL_TEXTURE;
+			default -> BULLET_HOLE_STONE_TEXTURE;
+		};
 	}
 
 	public static float[] uvBounds(DecalKind kind) {
