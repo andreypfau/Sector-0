@@ -970,6 +970,7 @@ pub(crate) fn process_explosions(
                         overpressure_kpa,
                         blast_dist_m: dist as f32,
                         impulse,
+                        ballistic_wound: None,
                     });
                 }
             }
@@ -1269,6 +1270,7 @@ pub(crate) fn process_explosions(
                                     overpressure_kpa,
                                     blast_dist_m,
                                     impulse,
+                                    ballistic_wound: None,
                                 });
                             }
                         }

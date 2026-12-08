@@ -783,6 +783,7 @@ fn process_backblasts(
                     overpressure_kpa: (hit.damage * 4.0).min(450.0),
                     blast_dist_m: (torso - bb.origin).length() as f32,
                     impulse: hit.impulse.to_array(),
+                    ballistic_wound: None,
                 });
             }
         }
@@ -2156,6 +2157,7 @@ pub fn step_projectiles(
                             overpressure_kpa: 0.0,
                             blast_dist_m: 100.0,
                             impulse: (seg_dir.as_vec3() * 1.4 + glam::Vec3::Y * 0.4).to_array(),
+                            ballistic_wound: None,
                         });
                         proj.state.alive = false;
                     }
@@ -2616,6 +2618,7 @@ pub fn step_projectiles(
                                             10.0
                                         },
                                         impulse,
+                                        ballistic_wound: None,
                                     });
                                 }
                             }
@@ -2808,6 +2811,7 @@ pub fn step_projectiles(
                     },
                     blast_dist_m: 0.5,
                     impulse: (seg_dir.as_vec3() * 3.5 + glam::Vec3::Y * 1.5).to_array(),
+                    ballistic_wound: None,
                 });
                 if proj.shell.kind == ShellKind::SmokeShell {
                     spawn_smoke_shell_cloud(

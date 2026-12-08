@@ -1,5 +1,6 @@
 use sector0_medical::armor_hook::{
-    ArmorLoadout, ArmorZonePlate, BallisticHitInput, resolve_armored_hit,
+    ArmorLoadout, ArmorSurfaceResult, ArmorZonePlate, BallisticHitInput, resolve_armored_hit,
+    resolve_armored_hit_detailed,
 };
 use sector0_medical::{
     AnatomicalBatchHit, AnatomicalHit, BodyZone, DEFAULT_BLEEDOUT_S, DRESS_BANDAGE, DRESS_PLASTER,
@@ -486,4 +487,81 @@ fn single_blast_batch_thorax_and_head_downs_instead_of_instant_kill() {
         out.life_state
     );
     assert_eq!(out.ragdoll, None);
+}
+
+#[test]
+fn ballistic_ammo_bleed_and_fracture_chances_differentiate_rounds_and_armor_surfaces() {
+    // 1) Unarmored high-bleed/fracture round on LeftLeg produces both Bleed and Fracture.
+    let mut leg_state = PlayerMedicalState::default();
+    let mut no_armor = ArmorLoadout::default();
+    let sp_leg_hit = BallisticHitInput {
+        zone: BodyZone::LeftLeg,
+        surface_side: 0,
+        surface_u: 0.5,
+        surface_v: 0.5,
+        caliber_mm: 5.45,
+        pen_power: 12.0,
+        flesh_damage: 42.0,
+        armor_damage: 10.0,
+        bleed_chance: 0.85,
+        fracture_chance: 0.80,
+        cause: DamageCause::Ballistic,
+    };
+    let (_, eval_unarmored) =
+        resolve_armored_hit_detailed(&mut leg_state, &mut no_armor, sp_leg_hit, 0.15);
+    assert_eq!(eval_unarmored.surface, ArmorSurfaceResult::Unarmored);
+    assert!(!eval_unarmored.exit_armored);
+    assert!(leg_state.zone(BodyZone::LeftLeg).bleeding);
+    assert!(leg_state.zone(BodyZone::LeftLeg).fractured);
+
+    // 2) Low-bleed round with high rng roll produces zero bleed & zero fracture on non-blacked limb.
+    let mut clean_state = PlayerMedicalState::default();
+    let ap_leg_hit = BallisticHitInput {
+        bleed_chance: 0.15,
+        fracture_chance: 0.10,
+        flesh_damage: 25.0,
+        ..sp_leg_hit
+    };
+    resolve_armored_hit_detailed(&mut clean_state, &mut no_armor, ap_leg_hit, 0.80);
+    assert!(!clean_state.zone(BodyZone::LeftLeg).bleeding);
+    assert!(!clean_state.zone(BodyZone::LeftLeg).fractured);
+
+    // 3) Front plate stops bullet -> StoppedByArmor, zero bleeding, zero wounds even with high bleed_chance!
+    let mut armored_state = PlayerMedicalState::default();
+    let thorax_mask = 1u8 << BodyZone::Thorax.wire_index();
+    let mut front_only_armor = ArmorLoadout {
+        front_plate: Some(ArmorZonePlate {
+            zone_mask: thorax_mask,
+            armor_class: 4,
+            durability: 60.0,
+            max_durability: 60.0,
+            blunt_throughput: 0.15,
+        }),
+        ..ArmorLoadout::default()
+    };
+    let stopped_hit = BallisticHitInput {
+        zone: BodyZone::Thorax,
+        surface_side: 0,
+        pen_power: 25.0,
+        flesh_damage: 55.0,
+        bleed_chance: 1.0,
+        fracture_chance: 1.0,
+        ..sp_leg_hit
+    };
+    let (_, eval_stop) =
+        resolve_armored_hit_detailed(&mut armored_state, &mut front_only_armor, stopped_hit, 0.01);
+    assert_eq!(eval_stop.surface, ArmorSurfaceResult::StoppedByArmor);
+    assert!(!armored_state.zone(BodyZone::Thorax).bleeding);
+    assert_eq!(armored_state.zone(BodyZone::Thorax).wound_count(), 0);
+
+    // 4) High-pen round pierces front plate; back is unarmored -> PenetratedArmor with exit_armored = false.
+    let pen_hit = BallisticHitInput {
+        pen_power: 52.0,
+        ..stopped_hit
+    };
+    let (_, eval_pen) =
+        resolve_armored_hit_detailed(&mut armored_state, &mut front_only_armor, pen_hit, 0.05);
+    assert_eq!(eval_pen.surface, ArmorSurfaceResult::PenetratedArmor);
+    assert!(!eval_pen.exit_armored);
+    assert!(armored_state.zone(BodyZone::Thorax).bleeding);
 }

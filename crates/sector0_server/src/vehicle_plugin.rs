@@ -6484,6 +6484,7 @@ pub fn step_vehicles(
                             },
                             0.0,
                         ],
+                        ballistic_wound: None,
                     });
                 }
             }
@@ -6746,6 +6747,7 @@ pub fn step_vehicles(
                                         impulse: (sweep_dir * sweep_speed.clamp(2.5, 6.0)
                                             + glam::Vec3::Y * 1.2)
                                             .to_array(),
+                                        ballistic_wound: None,
                                     });
                                 }
                             }
@@ -6924,6 +6926,7 @@ pub fn step_vehicles(
                                 overpressure_kpa: 0.0,
                                 blast_dist_m: 0.0,
                                 impulse: (snap.vel * 0.4).to_array(),
+                                ballistic_wound: None,
                             });
                             continue;
                         }
@@ -6969,6 +6972,7 @@ pub fn step_vehicles(
                                     blast_dist_m: 100.0,
                                     impulse: (horiz_n * closing.min(12.0) + glam::Vec3::Y * 2.5)
                                         .to_array(),
+                                    ballistic_wound: None,
                                 });
                             }
                         }

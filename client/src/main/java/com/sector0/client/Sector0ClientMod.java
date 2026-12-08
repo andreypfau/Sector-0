@@ -723,6 +723,19 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		}
 		for (WeaponBulletImpact impact : WORLD_STATE.drainPendingWeaponImpacts()) {
 			MUZZLE_BLAST_POOL.onWeaponBulletImpact(impact, solidQuery);
+			if (impact.materialClass() == 8) {
+				double[] pos = impact.pos();
+				float[] norm = impact.normal();
+				double[] exitPos = impact.exitPos().orElse(null);
+				boolean stampedNpc = RAGDOLL_NPC_MANAGER.recordFleshBulletImpact(
+					pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], exitPos
+				);
+				if (!stampedNpc) {
+					EquipmentWorldRenderer.recordPlayerFleshImpact(
+						client, pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], exitPos
+					);
+				}
+			}
 		}
 		for (WeaponBulletBounce bounce : WORLD_STATE.drainPendingWeaponBounces()) {
 			MUZZLE_BLAST_POOL.onWeaponBulletBounce(bounce);

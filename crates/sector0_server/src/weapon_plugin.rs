@@ -36,8 +36,11 @@ use mcrs_voxel::{BlockPos, BlockStateId};
 use sector0_ballistics::{BoneWorldTransforms, trace_armor_layers, trace_deco_cubes};
 use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::VehicleSpec;
-use sector0_medical::armor_hook::{ArmorLoadout, BallisticHitInput, resolve_armored_hit};
-use sector0_medical::{BodyZone, DamageCause, LifeState};
+use sector0_medical::armor_hook::{
+    ArmorLoadout, ArmorSurfaceResult, BallisticHitInput, EvaluatedArmorHit, evaluate_armored_hit,
+    resolve_armored_hit_detailed,
+};
+use sector0_medical::{BallisticWoundParams, DamageCause, LifeState};
 use sector0_protocol::messages::{
     ClientMessage, MagPackActionMsg, MagPackSessionSyncMsg, NpcPosture, PlayerStanceRequestMsg,
     PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, ServerMessage, WeaponActionRequestMsg,
@@ -820,59 +823,107 @@ pub fn evaluate_player_armor_for_event(
     armor: &mut ArmorLoadout,
     hit: BallisticHitInput,
 ) -> (f32, DamageCause, f32, bool) {
-    let plate = if hit.zone == BodyZone::Head {
-        armor.helmet.as_mut().filter(|p| p.covers(hit.zone))
-    } else {
-        match hit.surface_side {
-            0 => armor
-                .front_plate
-                .as_mut()
-                .filter(|p| p.covers(hit.zone) && p.durability > 0.0)
-                .or_else(|| {
-                    armor
-                        .soft_aramid
-                        .as_mut()
-                        .filter(|p| p.covers(hit.zone) && p.durability > 0.0)
-                }),
-            1 => armor
-                .back_plate
-                .as_mut()
-                .filter(|p| p.covers(hit.zone) && p.durability > 0.0)
-                .or_else(|| {
-                    armor
-                        .soft_aramid
-                        .as_mut()
-                        .filter(|p| p.covers(hit.zone) && p.durability > 0.0)
-                }),
-            _ => armor
-                .soft_aramid
-                .as_mut()
-                .filter(|p| p.covers(hit.zone) && p.durability > 0.0),
-        }
-    };
+    let eval = evaluate_armored_hit(armor, hit);
+    (
+        eval.effective_damage,
+        eval.effective_cause,
+        eval.effective_caliber_mm,
+        eval.surface == ArmorSurfaceResult::PenetratedArmor,
+    )
+}
 
-    if let Some(plate) = plate {
-        let stop_threshold = plate.effective_stop_threshold();
-        let pen = if hit.pen_power.is_finite() {
-            hit.pen_power.max(0.0)
-        } else {
-            0.0
-        };
-        let armor_dmg = if hit.armor_damage.is_finite() {
-            hit.armor_damage.max(0.0)
-        } else {
-            0.0
-        };
-        plate.durability = (plate.durability - armor_dmg).max(0.0);
-        if pen < stop_threshold {
-            let blunt = (hit.flesh_damage * plate.blunt_throughput.clamp(0.05, 0.35)).max(0.0);
-            return (blunt, DamageCause::BluntImpact, 0.0, false);
+const BODY_EXIT_OFFSET_M: f64 = 0.30;
+/// Protocol `WeaponBulletImpact.material_class` wire tag for unarmored flesh hits (`MuzzleBlastPool` / `Sector0AudioEngine` case 8).
+pub const MATERIAL_CLASS_FLESH: u8 = 8;
+
+/// Broadcasts armor-aware bullet impact VFX/audio/blood-stain packets for Player & `RagdollNpc` hits:
+/// - `Unarmored`: flesh impact (`material_class = 8`) + through-and-through exit if exit side is unarmored.
+/// - `StoppedByArmor`: metallic armor spark (`material_class = 6`, `penetrated = false`), zero blood.
+/// - `PenetratedArmor`: metallic entry spark on plate (`6`), plus flesh exit (`8`) only if exit side is unarmored.
+fn broadcast_body_bullet_impact(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    hit_pos: DVec3,
+    seg_dir: DVec3,
+    ammo_id: u8,
+    eval: EvaluatedArmorHit,
+) {
+    let entry_normal = (-seg_dir).as_vec3().to_array();
+    let exit_pos = (hit_pos + seg_dir * BODY_EXIT_OFFSET_M).to_array();
+    match eval.surface {
+        ArmorSurfaceResult::Unarmored => {
+            let msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                pos: hit_pos.to_array(),
+                normal: entry_normal,
+                material_class: MATERIAL_CLASS_FLESH,
+                ammo_id,
+                penetrated: !eval.exit_armored,
+                exit_pos: (!eval.exit_armored).then_some(exit_pos),
+                break_block: false,
+            });
+            broadcast_within_range(
+                packets,
+                hit_pos,
+                IMPACT_BROADCAST_RANGE_M,
+                peer_positions,
+                &msg,
+            );
         }
-        let atten = (1.0 - 0.15 * (stop_threshold / pen.max(1.0))).clamp(0.70, 1.0);
-        return (hit.flesh_damage * atten, hit.cause, hit.caliber_mm, true);
+        ArmorSurfaceResult::StoppedByArmor => {
+            let msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                pos: hit_pos.to_array(),
+                normal: entry_normal,
+                material_class: VoxelMaterialClass::MetalArmor.wire_tag(),
+                ammo_id,
+                penetrated: false,
+                exit_pos: None,
+                break_block: false,
+            });
+            broadcast_within_range(
+                packets,
+                hit_pos,
+                IMPACT_BROADCAST_RANGE_M,
+                peer_positions,
+                &msg,
+            );
+        }
+        ArmorSurfaceResult::PenetratedArmor => {
+            let entry_msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                pos: hit_pos.to_array(),
+                normal: entry_normal,
+                material_class: VoxelMaterialClass::MetalArmor.wire_tag(),
+                ammo_id,
+                penetrated: false,
+                exit_pos: None,
+                break_block: false,
+            });
+            broadcast_within_range(
+                packets,
+                hit_pos,
+                IMPACT_BROADCAST_RANGE_M,
+                peer_positions,
+                &entry_msg,
+            );
+            if !eval.exit_armored {
+                let exit_msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                    pos: exit_pos,
+                    normal: seg_dir.as_vec3().to_array(),
+                    material_class: MATERIAL_CLASS_FLESH,
+                    ammo_id,
+                    penetrated: false,
+                    exit_pos: None,
+                    break_block: false,
+                });
+                broadcast_within_range(
+                    packets,
+                    hit_pos,
+                    IMPACT_BROADCAST_RANGE_M,
+                    peer_positions,
+                    &exit_msg,
+                );
+            }
+        }
     }
-
-    (hit.flesh_damage, hit.cause, hit.caliber_mm, false)
 }
 
 /// Outcome of resolving a small-arms bullet hit on a vehicle (`deco`, `heavy armor`, or `soft skin`).
@@ -3216,6 +3267,7 @@ type SmallArmsPlayerTargetQuery<'w, 's> = Query<
     (
         Entity,
         &'static Owner,
+        Option<&'static PlayerGameMode>,
         &'static Transform,
         &'static PlayerMedical,
         &'static PlayerStanceServerState,
@@ -3270,7 +3322,7 @@ pub(crate) fn step_small_arms_bullets(
     let dim_entity = world_access.dimension.as_deref().copied();
     let peer_positions: Vec<(PlayerSession, DVec3)> = unseated_players
         .iter()
-        .map(|(_, o, tf, _, _, _)| {
+        .map(|(_, o, _, tf, _, _, _)| {
             (
                 o.0,
                 DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
@@ -3412,10 +3464,13 @@ pub(crate) fn step_small_arms_bullets(
                 }
             }
 
-            // 3) Nearest unseated player hit (honoring Prone horizontal OBB!).
+            // 3) Nearest unseated player hit (honoring Prone horizontal OBB & Creative/Spectator guard).
             let mut best_player: Option<(Entity, f64)> = None;
-            for (p_entity, _, tf, med, stance, _) in &unseated_players {
-                if p_entity == bullet.shooter || med.0.life_state == LifeState::Dead {
+            for (p_entity, _, gm, tf, med, stance, _) in &unseated_players {
+                if p_entity == bullet.shooter
+                    || med.0.life_state == LifeState::Dead
+                    || is_invulnerable_gamemode(gm)
+                {
                     continue;
                 }
                 let foot = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
@@ -3544,7 +3599,7 @@ pub(crate) fn step_small_arms_bullets(
                 }
             } else if tp <= tw && tp <= tn {
                 if let Some((p_entity, t_hit)) = best_player
-                    && let Ok((_, target_owner, tf, med, stance, mut armor)) =
+                    && let Ok((_, target_owner, _, tf, med, stance, mut armor)) =
                         unseated_players.get_mut(p_entity)
                 {
                     let hit_pos = seg_start + seg_dir * t_hit;
@@ -3565,21 +3620,46 @@ pub(crate) fn step_small_arms_bullets(
                         anat.surface_u,
                         anat.surface_v,
                     );
-                    let (eff_dmg, eff_cause, eff_cal, penetrated_armor) =
-                        evaluate_player_armor_for_event(&mut armor.0, ball_input);
+                    let rng_u01 = next_unit_f32(&mut bullet.seed);
+                    let eval = evaluate_armored_hit(&mut armor.0, ball_input);
+                    let penetrated_armor = eval.surface == ArmorSurfaceResult::PenetratedArmor;
                     let zone_hp_before = med.0.zone(anat.zone).hp;
-                    let target_downed = anat.zone.is_vital() && eff_dmg >= zone_hp_before;
+                    let target_downed = (anat.zone.is_vital()
+                        && eval.effective_damage >= zone_hp_before)
+                        || (matches!(med.0.life_state, LifeState::Downed { .. })
+                            && (anat.zone.is_vital()
+                                || eval.effective_damage >= zone_hp_before
+                                || eval.effective_damage >= 20.0))
+                        || eval.effective_damage >= med.0.total_hp();
 
                     med_damage.write(PlayerMedicalDamageEvent {
                         player: p_entity,
                         hit: anat,
-                        damage: eff_dmg,
-                        cause: eff_cause,
-                        caliber_mm: eff_cal,
+                        damage: eval.effective_damage,
+                        cause: eval.effective_cause,
+                        caliber_mm: eval.effective_caliber_mm,
                         overpressure_kpa: 0.0,
                         blast_dist_m: 100.0,
                         impulse: (seg_dir.as_vec3() * 2.0 + Vec3::Y * 0.35).to_array(),
+                        ballistic_wound: Some(BallisticWoundParams {
+                            bleed_chance: eval.bleed_chance,
+                            fracture_chance: eval.fracture_chance,
+                            rng_unit: if eval.surface == ArmorSurfaceResult::StoppedByArmor {
+                                0.99
+                            } else {
+                                rng_u01
+                            },
+                        }),
                     });
+
+                    broadcast_body_bullet_impact(
+                        &mut packets,
+                        &peer_positions,
+                        hit_pos,
+                        seg_dir,
+                        ammo.ammo_id,
+                        eval,
+                    );
 
                     let target_net_id = player_network_id(target_owner.0) as u32;
                     send_sector0_to_player(
@@ -3622,9 +3702,9 @@ pub(crate) fn step_small_arms_bullets(
                         anat.surface_v,
                     );
                     let rng_u01 = next_unit_f32(&mut bullet.seed);
-                    let mut npc_armor = ArmorLoadout::default();
-                    let outcome =
-                        resolve_armored_hit(&mut npc.medical, &mut npc_armor, ball_input, rng_u01);
+                    let RagdollNpc { medical, armor, .. } = &mut *npc;
+                    let (outcome, eval) =
+                        resolve_armored_hit_detailed(medical, armor, ball_input, rng_u01);
                     let horiz =
                         Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32).normalize_or_zero();
                     let imp = horiz * 1.9 + Vec3::Y * 0.45;
@@ -3636,13 +3716,22 @@ pub(crate) fn step_small_arms_bullets(
                     npc.sync_posture_from_medical();
                     npc.bump_event();
 
+                    broadcast_body_bullet_impact(
+                        &mut packets,
+                        &peer_positions,
+                        hit_pos,
+                        seg_dir,
+                        ammo.ammo_id,
+                        eval,
+                    );
+
                     send_sector0_to_player(
                         &mut packets,
                         bullet.shooter_session,
                         &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
                             target_entity_id: npc.npc_id,
                             body_zone: anat.zone.wire_index(),
-                            penetrated_armor: false,
+                            penetrated_armor: eval.surface == ArmorSurfaceResult::PenetratedArmor,
                             target_downed: outcome.life_state != LifeState::Alive,
                         }),
                     );
@@ -3794,6 +3883,7 @@ mod tests {
     use mcrs_minecraft_protocol::{Decode, VarInt};
     use mcrs_minecraft_protocol_game::table::game_clientbound;
     use mcrs_minecraft_resource::rl;
+    use sector0_medical::BodyZone;
     use sector0_protocol::decode_server;
     use sector0_weapons::{AmmoBoxStack, MagazineStack};
 
@@ -4595,5 +4685,187 @@ mod tests {
             "small-arms non-pen on tank armor must deal zero internal/hull module damage"
         );
         assert!(!tank.damage.knocked_out);
+    }
+
+    #[test]
+    fn small_arms_body_hits_broadcast_armor_aware_flesh_and_armor_impacts_and_skip_creative() {
+        use sector0_medical::ArmorZonePlate;
+
+        let (mut app, _, _) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        let ammo_pp = catalog.ammo(AMMO_ID_545_PP).expect("5.45 PP ammo");
+        let ammo_bs = catalog.ammo(AMMO_ID_545_BS).expect("5.45 BS ammo");
+
+        let shooter_session = PlayerSession(30);
+        let shooter = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(shooter_session),
+                PlayerGameMode(GameMode::Survival),
+                Transform::from_xyz(0.0, 0.0, -5.0),
+                PlayerMedical::default(),
+                PlayerPostureState::default(),
+                PlayerStanceServerState::default(),
+                PlayerArmorLoadout::default(),
+            ))
+            .id();
+
+        // 1) Unarmored NPC standing at (0, 0, 0) -> hit in thorax broadcasts Flesh impact + exitPos & deals wound.
+        let npc_unarmored = app
+            .world_mut()
+            .spawn(RagdollNpc::new(701, DVec3::new(0.0, 0.0, 0.0), 0.0))
+            .id();
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(0.0, 1.20, -2.5), DVec3::Z, ammo_pp, 1.0),
+            seed: 7,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+        });
+
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+
+        let npc_after = app.world().get::<RagdollNpc>(npc_unarmored).unwrap();
+        assert!(
+            npc_after.medical.zone(BodyZone::Thorax).hp < 85.0,
+            "unarmored NPC must take thorax ballistic damage"
+        );
+        let msgs_unarmored = decode_outbound_sector0(&mut app);
+        assert!(
+            msgs_unarmored.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponBulletImpact(imp)
+                    if imp.material_class == MATERIAL_CLASS_FLESH
+                    && imp.penetrated
+                    && imp.exit_pos.is_some()
+            )),
+            "unarmored NPC hit must broadcast Flesh WeaponBulletImpact with through-and-through exit"
+        );
+
+        // 2) Armored NPC (Class 4 front thorax plate) hit by 5.45 PP (pen < 40) -> MetalArmor impact ONLY, zero Flesh, zero bleed!
+        let thorax_mask = 1u8 << BodyZone::Thorax.wire_index();
+        let mut armored_npc_comp = RagdollNpc::new(702, DVec3::new(10.0, 0.0, 0.0), 0.0);
+        armored_npc_comp.armor.front_plate = Some(ArmorZonePlate {
+            zone_mask: thorax_mask,
+            armor_class: 4,
+            durability: 60.0,
+            max_durability: 60.0,
+            blunt_throughput: 0.15,
+        });
+        let npc_armored = app.world_mut().spawn(armored_npc_comp).id();
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(10.0, 1.20, -2.5), DVec3::Z, ammo_pp, 1.0),
+            seed: 13,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+        });
+
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+
+        let armored_after = app.world().get::<RagdollNpc>(npc_armored).unwrap();
+        assert!(
+            !armored_after.medical.zone(BodyZone::Thorax).bleeding,
+            "armor-stopped bullet must cause zero bleeding"
+        );
+        let msgs_stopped = decode_outbound_sector0(&mut app);
+        assert!(
+            msgs_stopped.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponBulletImpact(imp)
+                    if imp.material_class == VoxelMaterialClass::MetalArmor.wire_tag()
+                    && !imp.penetrated
+            )),
+            "armor-stopped hit must broadcast MetalArmor impact"
+        );
+        assert!(
+            !msgs_stopped.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponBulletImpact(imp)
+                    if imp.material_class == MATERIAL_CLASS_FLESH
+            )),
+            "armor-stopped hit must NEVER broadcast Flesh blood impact"
+        );
+
+        // 3) High-pen 5.45 BS pierces front thorax plate on NPC with unarmored back -> entry MetalArmor + exit Flesh!
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(10.0, 1.20, -2.5), DVec3::Z, ammo_bs, 1.0),
+            seed: 19,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+
+        let msgs_pen = decode_outbound_sector0(&mut app);
+        assert!(msgs_pen.iter().any(|m| matches!(
+            m,
+            ServerMessage::WeaponBulletImpact(imp)
+                if imp.material_class == VoxelMaterialClass::MetalArmor.wire_tag()
+        )));
+        assert!(
+            msgs_pen.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponBulletImpact(imp)
+                    if imp.material_class == MATERIAL_CLASS_FLESH
+            )),
+            "penetrating front armor with unarmored back must broadcast exit Flesh blood impact"
+        );
+
+        // 4) Creative player target is skipped cleanly without medical damage or Flesh blood.
+        let creative_session = PlayerSession(31);
+        app.world_mut().spawn((
+            Player,
+            Owner(creative_session),
+            PlayerGameMode(GameMode::Creative),
+            Transform::from_xyz(20.0, 0.0, 0.0),
+            PlayerMedical::default(),
+            PlayerPostureState::default(),
+            PlayerStanceServerState::default(),
+            PlayerArmorLoadout::default(),
+        ));
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(20.0, 1.20, -2.5), DVec3::Z, ammo_pp, 1.0),
+            seed: 23,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+
+        let dmg_events: Vec<PlayerMedicalDamageEvent> = app
+            .world_mut()
+            .resource_mut::<Messages<PlayerMedicalDamageEvent>>()
+            .drain()
+            .collect();
+        assert!(
+            dmg_events.is_empty(),
+            "Creative player must not receive ballistic medical damage events"
+        );
     }
 }

@@ -543,6 +543,7 @@ fn inbound_session_and_commit_heals_bleed_consumes_item_and_emits_detailed_state
         overpressure_kpa: 0.0,
         blast_dist_m: 10.0,
         impulse: [0.0; 3],
+        ballistic_wound: None,
     });
     server.ticks_all(2);
 
@@ -654,6 +655,7 @@ fn medic_moving_beyond_2_5m_or_disconnecting_cancels_session_and_releases_lock()
         overpressure_kpa: 0.0,
         blast_dist_m: 10.0,
         impulse: [0.0; 3],
+        ballistic_wound: None,
     });
     server.ticks_all(2);
 
@@ -784,6 +786,7 @@ fn enclosed_vehicle_fire_or_knockout_cancels_active_medical_session() {
         overpressure_kpa: 0.0,
         blast_dist_m: 10.0,
         impulse: [0.0; 3],
+        ballistic_wound: None,
     });
     server.ticks_all(2);
 
@@ -841,6 +844,7 @@ fn respawn_after_3s_resets_medical_and_postmortem_corpse_crush_leaves_live_playe
         overpressure_kpa: 0.0,
         blast_dist_m: 20.0,
         impulse: [1.0, 0.5, 0.0],
+        ballistic_wound: None,
     });
     server.ticks_all(2);
 
@@ -924,14 +928,17 @@ fn respawn_after_3s_resets_medical_and_postmortem_corpse_crush_leaves_live_playe
 #[test]
 fn fall_damage_over_8_5_mps_fractures_legs_and_sprinting_blacked_leg_drains_hp() {
     let mut server = TestServer::start();
-    let (alice, _) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0.0, -50.0, 2.0));
+    let (alice, _) = server.join_player(ALICE_UUID, "Alice", DVec3::new(-24.0, -50.0, 2.0));
 
-    // Simulate realistic 12.0 m/s (> 8.5 m/s) fall across ticks (0.60 m per 0.05 s tick) then landing.
-    for y in [-50.0, -50.60, -51.20, -51.80, -51.80] {
+    // Simulate realistic >= 5.0 block (6.0 m) fall across ticks (0.60 m per 0.05 s tick = 12 m/s) then 2 steady landing ticks.
+    for y in [
+        -50.0, -50.60, -51.20, -51.80, -52.40, -53.00, -53.60, -54.20, -54.80, -55.40, -56.00,
+        -56.00, -56.00,
+    ] {
         {
             let world = server.dim_world();
             let mut tf = world.get_mut::<Transform>(alice).unwrap();
-            *tf = tf.with_translation(DVec3::new(0.0, y, 2.0));
+            *tf = tf.with_translation(DVec3::new(-24.0, y, 2.0));
         }
         server.ticks_all(1);
     }
@@ -945,7 +952,7 @@ fn fall_damage_over_8_5_mps_fractures_legs_and_sprinting_blacked_leg_drains_hp()
     assert!(
         after_fall.zone(BodyZone::LeftLeg).fractured
             || after_fall.zone(BodyZone::RightLeg).fractured,
-        "fall impact > 8.5 m/s must fracture legs"
+        "fall impact >= 5 blocks must fracture legs"
     );
     assert!(after_fall.total_hp() < 440.0);
 
@@ -968,8 +975,8 @@ fn fall_damage_over_8_5_mps_fractures_legs_and_sprinting_blacked_leg_drains_hp()
         {
             let world = server.dim_world();
             let mut tf = world.get_mut::<Transform>(alice).unwrap();
-            // 0.30 m per 0.05 s tick = 6.0 m/s sprint!
-            *tf = tf.with_translation(DVec3::new(0.0, -60.0, 2.0 + (step as f64) * 0.30));
+            // 0.30 m per 0.05 s tick = 6.0 m/s sprint on clear flat ground!
+            *tf = tf.with_translation(DVec3::new(-24.0, -60.0, 2.0 + (step as f64) * 0.30));
         }
         server.ticks_all(1);
     }

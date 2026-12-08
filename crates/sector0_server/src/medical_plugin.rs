@@ -27,12 +27,12 @@ use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
 use sector0_medical::{
-    ActivityLevel, AnatomicalBatchHit, AnatomicalHit, BodyZone, CabContext, DamageCause,
-    DismembermentKind, LifeState, LimpMode, PlayerMedicalState, SessionCommitOutcome,
+    ActivityLevel, AnatomicalBatchHit, AnatomicalHit, BallisticWoundParams, BodyZone, CabContext,
+    DamageCause, DismembermentKind, LifeState, LimpMode, PlayerMedicalState, SessionCommitOutcome,
     SessionRejectReason, StepCommitKind, TargetRef, TreatmentLedger, apply_anatomical_damage,
-    apply_anatomical_damage_batch, apply_blacked_leg_sprint_tick, apply_provision_portion,
-    classify_unified_dismemberment, decode_blister_param, recompute_pain, required_min_charges,
-    step_physiology,
+    apply_anatomical_damage_batch, apply_anatomical_damage_with_params,
+    apply_blacked_leg_sprint_tick, apply_provision_portion, classify_unified_dismemberment,
+    decode_blister_param, recompute_pain, required_min_charges, step_physiology,
 };
 use sector0_protocol::messages::{
     BodyZone as ProtoBodyZone, ClientMessage, CorpsePostMortemUpdateMsg, CorpseRagdollMsg,
@@ -292,6 +292,7 @@ pub struct PlayerMedicalDamageEvent {
     pub overpressure_kpa: f32,
     pub blast_dist_m: f32,
     pub impulse: [f32; 3],
+    pub ballistic_wound: Option<BallisticWoundParams>,
 }
 
 impl PlayerMedicalDamageEvent {
@@ -311,6 +312,7 @@ impl PlayerMedicalDamageEvent {
             overpressure_kpa: 0.0,
             blast_dist_m: 100.0,
             impulse,
+            ballistic_wound: None,
         }
     }
 }
@@ -2196,7 +2198,7 @@ pub(crate) fn step_medical_simulation(
             )
         } else {
             (
-                apply_anatomical_damage(
+                apply_anatomical_damage_with_params(
                     &mut med.0,
                     ev.hit,
                     ev.damage,
@@ -2204,7 +2206,8 @@ pub(crate) fn step_medical_simulation(
                     ev.caliber_mm,
                     ev.overpressure_kpa,
                     ev.blast_dist_m,
-                    0.25,
+                    ev.ballistic_wound.map_or(0.25, |wp| wp.rng_unit),
+                    ev.ballistic_wound,
                 ),
                 ev.damage,
             )

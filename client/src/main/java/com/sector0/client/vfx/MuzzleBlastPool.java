@@ -1022,8 +1022,15 @@ public final class MuzzleBlastPool {
 				spawnSmallArmsSparkFan(p[0], p[1], p[2], n[0], n[1], n[2], 12, 7.5f);
 				addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 6);
 			}
-			case 8 -> { // Flesh
-				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x7A1014, 0x520A0C, 0.10f, 0.34f, 0.72f, 4);
+			case 8 -> { // Flesh (unarmored entry impact)
+				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x8A0E14, 0x56080C, 0.11f, 0.38f, 0.80f, 5);
+				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, 0x7E0B10, 7, 0.036f);
+				if (world != null) {
+					double gY = world.surfaceHeightBelow(p[0], p[1] + 0.2, p[2], 4.0).orElse(Double.NaN);
+					if (Double.isFinite(gY)) {
+						spawnBloodSplatter(p[0], gY + 0.014, p[2], nextUnitFloat() * (float) (Math.PI * 2.0), 0.18f, 0.24f, 0.72f);
+					}
+				}
 			}
 			default -> {
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x969A9E, 0xB2B6BA, 0.15f, 0.50f, 0.55f, 3);
@@ -1042,11 +1049,12 @@ public final class MuzzleBlastPool {
 				spawnMaterialChips(ex[0], ex[1], ex[2], exNx, exNy, exNz, floorY, 0x8F683E, 5, 0.048f);
 				addBulletHoleDecal(ex[0], ex[1], ex[2], exNx, exNy, exNz, 2);
 			} else if (mat == 8) {
-				spawnMaterialDust(ex[0], ex[1], ex[2], exNx, exNy, exNz, 0x6E0C10, 0x48080A, 0.12f, 0.40f, 0.78f, 4);
+				spawnMaterialDust(ex[0], ex[1], ex[2], exNx, exNy, exNz, 0x7A0C12, 0x4A060A, 0.14f, 0.46f, 0.84f, 6);
+				spawnMaterialChips(ex[0], ex[1], ex[2], exNx, exNy, exNz, floorY, 0x74090E, 9, 0.042f);
 				if (world != null) {
 					double gY = world.surfaceHeightBelow(ex[0], ex[1] + 0.2, ex[2], 4.0).orElse(Double.NaN);
 					if (Double.isFinite(gY)) {
-						spawnBloodSplatter(ex[0], gY + 0.014, ex[2], nextUnitFloat() * (float) (Math.PI * 2.0), 0.24f, 0.32f, 0.80f);
+						spawnBloodSplatter(ex[0], gY + 0.014, ex[2], nextUnitFloat() * (float) (Math.PI * 2.0), 0.26f, 0.36f, 0.84f);
 					}
 				}
 			} else if (mat == 6) {

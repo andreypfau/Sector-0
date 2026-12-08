@@ -13,10 +13,10 @@ use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::vehicle::{TrackSideDef, VehicleSpec, WheelSide};
 use sector0_medical::{
-    ActivityLevel, AnatomicalBatchHit, AnatomicalHit, BodyZone, DISMEMBER_BLAST_DIST_M,
-    DISMEMBER_CALIBER_MM, DamageCause, DismembermentKind, LifeState, PlayerMedicalState,
-    apply_anatomical_damage, apply_anatomical_damage_batch, resolve_anatomical_hit,
-    step_physiology,
+    ActivityLevel, AnatomicalBatchHit, AnatomicalHit, ArmorLoadout, BodyZone,
+    DISMEMBER_BLAST_DIST_M, DISMEMBER_CALIBER_MM, DamageCause, DismembermentKind, LifeState,
+    PlayerMedicalState, apply_anatomical_damage, apply_anatomical_damage_batch,
+    resolve_anatomical_hit, step_physiology,
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{NpcPosture, RagdollNpcBatchMsg, RagdollNpcEntry, ServerMessage};
@@ -85,6 +85,7 @@ pub struct RagdollNpc {
     pub impulse: glam::Vec3,
     pub event_seq: u16,
     pub medical: PlayerMedicalState,
+    pub armor: ArmorLoadout,
     pub get_up_timer_s: f32,
     pub corpse_age_s: f32,
 }
@@ -110,6 +111,7 @@ impl RagdollNpc {
             impulse: glam::Vec3::ZERO,
             event_seq: 0,
             medical: PlayerMedicalState::new(),
+            armor: ArmorLoadout::default(),
             get_up_timer_s: 0.0,
             corpse_age_s: 0.0,
         }

@@ -1394,6 +1394,7 @@ fn apply_vehicle_ordnance_hit(
                     overpressure_kpa,
                     blast_dist_m,
                     impulse,
+                    ballistic_wound: None,
                 });
             }
         }

@@ -51,6 +51,15 @@ impl AnatomicalHit {
     }
 }
 
+/// Optional per-round ballistic wound probabilities and deterministic roll (`0.0..1.0`).
+/// Used by small-arms rounds (e.g. 5.45 SP vs BS) and armor-stopped blunt trauma (`bleed_chance = 0.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BallisticWoundParams {
+    pub bleed_chance: f32,
+    pub fracture_chance: f32,
+    pub rng_unit: f32,
+}
+
 /// Result of applying a single damage event to a player or NPC body zone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MedicalDamageOutcome {
@@ -246,12 +255,15 @@ fn generate_cause_wounds(
     cause: DamageCause,
     caliber_mm: f32,
     rng_unit: f32,
+    wound_params: Option<BallisticWoundParams>,
 ) {
-    let r = if rng_unit.is_finite() {
-        rng_unit.clamp(0.0, 0.9999)
+    let raw_r = wound_params.map_or(rng_unit, |wp| wp.rng_unit);
+    let r = if raw_r.is_finite() {
+        raw_r.clamp(0.0, 0.9999)
     } else {
         0.5
     };
+    let r2 = (r * 0.754_877_7 + 0.31).fract();
     let z_max = state.zone(hit.zone).max_hp.max(1.0);
     let z_hp_after = state.zone(hit.zone).hp;
     let sev = (damage / z_max).clamp(0.25, 1.0);
@@ -271,7 +283,33 @@ fn generate_cause_wounds(
             }
         }
         DamageCause::Ballistic => {
-            if caliber_mm >= 12.0 {
+            if let Some(wp) = wound_params {
+                let bleed_p = if wp.bleed_chance.is_finite() {
+                    wp.bleed_chance.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let frac_p = if wp.fracture_chance.is_finite() {
+                    wp.fracture_chance.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if bleed_p > 0.0 {
+                    if (damage >= 28.0 && r < bleed_p * 0.55)
+                        || (z_hp_after <= 0.0 && r < bleed_p.max(0.45))
+                    {
+                        push_wound(state, hit, WoundKind::HeavyBleed, sev);
+                    } else if r < bleed_p || (z_hp_after <= 0.0 && bleed_p >= 0.15) {
+                        push_wound(state, hit, WoundKind::LightBleed, sev);
+                    }
+                }
+                if hit.zone.is_limb()
+                    && frac_p > 0.0
+                    && (r2 < frac_p || (z_hp_after <= 0.0 && frac_p >= 0.10))
+                {
+                    push_wound(state, hit, WoundKind::Fracture, sev);
+                }
+            } else if caliber_mm >= 12.0 {
                 if r < 0.75 || z_hp_after <= 0.0 {
                     push_wound(state, hit, WoundKind::HeavyBleed, sev);
                 } else {
@@ -312,11 +350,30 @@ fn generate_cause_wounds(
             push_wound(state, hit, WoundKind::Burn, (damage / 30.0).clamp(0.2, 1.0));
         }
         DamageCause::BluntImpact | DamageCause::TrackCrush => {
-            if hit.zone.is_limb() && (z_hp_after <= 0.0 || (damage >= 15.0 && r < 0.65)) {
-                push_wound(state, hit, WoundKind::Fracture, sev);
-            }
-            if damage >= 20.0 && r < 0.25 {
-                push_wound(state, hit, WoundKind::LightBleed, sev);
+            if let Some(wp) = wound_params {
+                let bleed_p = if wp.bleed_chance.is_finite() {
+                    wp.bleed_chance.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let frac_p = if wp.fracture_chance.is_finite() {
+                    wp.fracture_chance.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if hit.zone.is_limb() && frac_p > 0.0 && r2 < frac_p {
+                    push_wound(state, hit, WoundKind::Fracture, sev);
+                }
+                if bleed_p > 0.0 && damage >= 20.0 && r < bleed_p {
+                    push_wound(state, hit, WoundKind::LightBleed, sev);
+                }
+            } else {
+                if hit.zone.is_limb() && (z_hp_after <= 0.0 || (damage >= 15.0 && r < 0.65)) {
+                    push_wound(state, hit, WoundKind::Fracture, sev);
+                }
+                if damage >= 20.0 && r < 0.25 {
+                    push_wound(state, hit, WoundKind::LightBleed, sev);
+                }
             }
         }
         DamageCause::VehicleInterior => {
@@ -354,6 +411,32 @@ pub fn apply_anatomical_damage(
     overpressure_kpa: f32,
     blast_dist_m: f32,
     rng_unit: f32,
+) -> MedicalDamageOutcome {
+    apply_anatomical_damage_with_params(
+        state,
+        hit,
+        damage,
+        cause,
+        caliber_mm,
+        overpressure_kpa,
+        blast_dist_m,
+        rng_unit,
+        None,
+    )
+}
+
+/// Applies typed anatomical damage with optional explicit per-round ballistic wound probabilities.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_anatomical_damage_with_params(
+    state: &mut PlayerMedicalState,
+    hit: AnatomicalHit,
+    damage: f32,
+    cause: DamageCause,
+    caliber_mm: f32,
+    overpressure_kpa: f32,
+    blast_dist_m: f32,
+    rng_unit: f32,
+    wound_params: Option<BallisticWoundParams>,
 ) -> MedicalDamageOutcome {
     if !damage.is_finite() || damage <= 0.0 {
         return MedicalDamageOutcome {
@@ -393,7 +476,15 @@ pub fn apply_anatomical_damage(
     // Apply HP loss & overflow.
     let prev_hp = state.zone(hit.zone).hp;
     state.zone_mut(hit.zone).hp = (prev_hp - damage).max(0.0);
-    generate_cause_wounds(state, hit, damage, cause, caliber_mm, rng_unit);
+    generate_cause_wounds(
+        state,
+        hit,
+        damage,
+        cause,
+        caliber_mm,
+        rng_unit,
+        wound_params,
+    );
     let excess = (damage - prev_hp).max(0.0);
     if excess > 0.0 {
         propagate_overflow(state, hit.zone, excess);
@@ -587,7 +678,7 @@ pub fn apply_anatomical_damage_batch(
 
         let prev_hp = state.zone(hit.zone).hp;
         state.zone_mut(hit.zone).hp = (prev_hp - damage).max(0.0);
-        generate_cause_wounds(state, hit, damage, cause, caliber_mm, entry.rng_unit);
+        generate_cause_wounds(state, hit, damage, cause, caliber_mm, entry.rng_unit, None);
         let excess = (damage - prev_hp).max(0.0);
         if excess > 0.0 {
             propagate_overflow(state, hit.zone, excess);

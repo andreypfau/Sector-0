@@ -1586,7 +1586,7 @@ public final class ClientWorldState {
 			}
 			case WeaponBulletImpact m -> {
 				pushBounded(pendingWeaponImpacts, m, MAX_PENDING_EVENTS);
-				if (!m.penetrated()) {
+				if (!m.penetrated() || m.materialClass() == 8) {
 					removeNearestWeaponBullet(m.pos(), m.ammoId(), 8.0);
 				}
 			}
