@@ -1,10 +1,10 @@
 use sector0_protocol::limits::{
-    MAX_AMMO_SLOTS, MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_EXTRA_TARGETS, MAX_GUIDED_UPDATES,
-    MAX_JAMMED_BANDS, MAX_LASER_SPOTS, MAX_MAP_BLIPS, MAX_MAP_TILE_BYTES, MAX_MAP_TILE_REQUESTS,
-    MAX_MRSI_ROUNDS, MAX_NEARBY_VEHICLE_RADIOS, MAX_ORDNANCE_ID_LEN, MAX_PEER_RADIO_VISUALS,
-    MAX_RADIO_JAMMERS, MAX_RAGDOLL_NPCS, MAX_SEAT_OCCUPANTS, MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS,
-    MAX_SPECTRUM_PEAKS, MAX_STR_LEN, MAX_WEAPONS, MAX_WHEELS_PER_SIDE, RADIO_FREQ_MAX_KHZ,
-    RADIO_FREQ_MIN_KHZ,
+    MAX_AMMO_SLOTS, MAX_ATTACH_ID_LEN, MAX_CLIENTBOUND_FRAME, MAX_DECAL_BATCH, MAX_EXTRA_TARGETS,
+    MAX_GUIDED_UPDATES, MAX_JAMMED_BANDS, MAX_LASER_SPOTS, MAX_MAG_ROUNDS, MAX_MAP_BLIPS,
+    MAX_MAP_TILE_BYTES, MAX_MAP_TILE_REQUESTS, MAX_MRSI_ROUNDS, MAX_NEARBY_VEHICLE_RADIOS,
+    MAX_ORDNANCE_ID_LEN, MAX_PEER_RADIO_VISUALS, MAX_RADIO_JAMMERS, MAX_RAGDOLL_NPCS,
+    MAX_SEAT_OCCUPANTS, MAX_SERVERBOUND_FRAME, MAX_SPALL_RAYS, MAX_SPECTRUM_PEAKS, MAX_STR_LEN,
+    MAX_WEAPON_ID_LEN, MAX_WEAPONS, MAX_WHEELS_PER_SIDE, RADIO_FREQ_MAX_KHZ, RADIO_FREQ_MIN_KHZ,
 };
 use sector0_protocol::messages::*;
 use sector0_protocol::{
@@ -185,6 +185,9 @@ fn protocol_constants_match_contract() {
     assert_eq!(MAX_RADIO_JAMMERS, 32);
     assert_eq!(RADIO_FREQ_MIN_KHZ, 30_000);
     assert_eq!(RADIO_FREQ_MAX_KHZ, 108_000);
+    assert_eq!(MAX_MAG_ROUNDS, 60);
+    assert_eq!(MAX_ATTACH_ID_LEN, 48);
+    assert_eq!(MAX_WEAPON_ID_LEN, 48);
 }
 
 #[test]
@@ -3434,4 +3437,672 @@ fn projectile_impact_and_vehicle_hit_decal_v2_roundtrip_and_reject_invalid_field
         "0x0F golden hex parity"
     );
     assert_eq!(decode_server(&golden_decal_bytes).unwrap(), golden_decal);
+}
+
+#[test]
+fn roundtrips_all_firearms_and_stance_messages_0x30_to_0x37_with_golden_hex() {
+    let client_cases = vec![
+        ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+            shot_seq: 42,
+            muzzle_world: [10.5, 65.25, -20.0],
+            aim_dir: [0.0, 0.25, -1.0],
+            ads_active: true,
+            mounted: false,
+            obstruction_q: 0x1A,
+        }),
+        ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+            shot_seq: u32::MAX,
+            muzzle_world: [-512.75, -60.0, 1024.125],
+            aim_dir: [0.5, -0.5, 0.707],
+            ads_active: false,
+            mounted: true,
+            obstruction_q: 255,
+        }),
+        ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+            action: 0,
+            preferred_mag_slot: -1,
+        }),
+        ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+            action: 6,
+            preferred_mag_slot: 12,
+        }),
+        ClientMessage::WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg {
+            weapon_slot: 0,
+            slot_kind: 4,
+            target_inv_slot: -1,
+        }),
+        ClientMessage::WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg {
+            weapon_slot: 8,
+            slot_kind: 0,
+            target_inv_slot: 24,
+        }),
+        ClientMessage::MagPackAction(MagPackActionMsg {
+            op: 3,
+            mag_slot: 5,
+            box_slot: 12,
+        }),
+        ClientMessage::MagPackAction(MagPackActionMsg {
+            op: 4,
+            mag_slot: 0,
+            box_slot: 35,
+        }),
+        ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
+            target_stance: 2,
+            from_sprint: true,
+        }),
+        ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
+            target_stance: 0,
+            from_sprint: false,
+        }),
+        ClientMessage::WeaponObstructionSync(WeaponObstructionSyncMsg {
+            obstruction_q: 180,
+            ads_01_q: 255,
+            tactical_flags: 0x0B,
+        }),
+    ];
+
+    for msg in client_cases {
+        let bytes = encode_client(&msg).expect("encode_client firearms msg");
+        assert!(bytes.len() <= MAX_SERVERBOUND_FRAME);
+        assert_eq!(
+            decode_client(&bytes).expect("decode_client firearms msg"),
+            msg
+        );
+        for len in 0..bytes.len() {
+            assert!(
+                decode_client(&bytes[..len]).is_err(),
+                "truncated firearms client frame len={len} should fail"
+            );
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0x00);
+        assert_eq!(
+            decode_client(&trailing),
+            Err(ProtocolError::TrailingBytes(1))
+        );
+    }
+
+    let max_rounds: Vec<u8> = (0..MAX_MAG_ROUNDS as u8)
+        .map(|i| if i % 2 == 0 { 1 } else { 0xFF })
+        .collect();
+    let server_cases = vec![
+        ServerMessage::WeaponStateSync(WeaponStateSyncMsg {
+            weapon_id: "ak12_2023".into(),
+            chamber_ammo_id: 1,
+            mag_id: "mag_ak12_30".into(),
+            mag_count: 29,
+            mag_cap: 30,
+            fire_mode: 2,
+            tactical_mode: 3,
+            bolt_locked_open: false,
+            heat_q: 48,
+            reload_state: 1,
+            reload_remaining_ms: 1250,
+            equipped_attachments: [
+                "1p87".into(),
+                "dtk".into(),
+                String::new(),
+                "perst4".into(),
+                "mag_ak12_30".into(),
+            ],
+            reject_reason: 0,
+        }),
+        ServerMessage::WeaponStateSync(WeaponStateSyncMsg {
+            weapon_id: "m4a1_block2".into(),
+            chamber_ammo_id: 0,
+            mag_id: String::new(),
+            mag_count: 60,
+            mag_cap: 60,
+            fire_mode: 0,
+            tactical_mode: 0,
+            bolt_locked_open: true,
+            heat_q: 255,
+            reload_state: 3,
+            reload_remaining_ms: u16::MAX,
+            equipped_attachments: [
+                "acog_ta31".into(),
+                "rc2_suppressor".into(),
+                "tangodown_grip".into(),
+                "peq15".into(),
+                "mag_stanag_60".into(),
+            ],
+            reject_reason: 4,
+        }),
+        ServerMessage::WeaponShotBroadcast(WeaponShotBroadcastMsg {
+            shooter_entity_id: 101,
+            weapon_kind: 1,
+            muzzle_kind: 2,
+            ammo_id: 3,
+            suppressed: true,
+            muzzle_world: [12.5, 66.0, -40.25],
+            velocity: [0.0, 12.5, -830.0],
+            enclosure_q: 192,
+        }),
+        ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+            pos: [1.0, 2.0, -4.0],
+            normal: [0.0, 1.0, 0.0],
+            material_class: 3,
+            ammo_id: 2,
+            penetrated: true,
+            exit_pos: Some([1.5, 2.0, -4.5]),
+            break_block: false,
+        }),
+        ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+            pos: [14.25, 64.5, -88.0],
+            normal: [-1.0, 0.0, 0.0],
+            material_class: 5,
+            ammo_id: 1,
+            penetrated: false,
+            exit_pos: None,
+            break_block: true,
+        }),
+        ServerMessage::WeaponBulletBounce(WeaponBulletBounceMsg {
+            pos: [22.0, 64.25, -55.5],
+            normal: [0.0, 1.0, 0.0],
+            new_vel: [120.5, 45.25, -480.0],
+            material_class: 4,
+            ammo_id: 2,
+            bounce_index: 2,
+        }),
+        ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+            active: true,
+            mag_slot: 5,
+            box_slot: 12,
+            mag_id: "mag_pmag_30".into(),
+            mag_cap: 30,
+            mag_rounds: vec![1, 1, 2, 3],
+            box_ammo_id: 2,
+            box_count: 26,
+            box_cap: 30,
+            reject_reason: 0,
+        }),
+        ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+            active: false,
+            mag_slot: 0,
+            box_slot: 0,
+            mag_id: "mag_ak12_60".into(),
+            mag_cap: 60,
+            mag_rounds: max_rounds,
+            box_ammo_id: 0,
+            box_count: 0,
+            box_cap: 30,
+            reject_reason: 2,
+        }),
+        ServerMessage::PlayerStanceSync(PlayerStanceSyncMsg {
+            entity_id: 202,
+            stance: 2,
+            transition_ms: 420,
+            crawling: true,
+        }),
+        ServerMessage::PlayerWeaponVisualSync(PlayerWeaponVisualSyncMsg {
+            entity_id: 101,
+            weapon_id: "ak12_2023".into(),
+            equipped_attachments: [
+                "1p87".into(),
+                "pbs_suppressor".into(),
+                "rk1".into(),
+                "perst4".into(),
+                "mag_ak12_30".into(),
+            ],
+            tactical_flags: 0x09,
+            obstruction_q: 96,
+            ads_01_q: 240,
+            heat_q: 64,
+            bolt_locked_open: true,
+        }),
+        ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+            target_entity_id: 303,
+            body_zone: 1,
+            penetrated_armor: true,
+            target_downed: true,
+        }),
+    ];
+
+    for msg in server_cases {
+        let bytes = encode_server(&msg).expect("encode_server firearms msg");
+        assert!(bytes.len() <= MAX_CLIENTBOUND_FRAME);
+        assert_eq!(
+            decode_server(&bytes).expect("decode_server firearms msg"),
+            msg
+        );
+        for len in 0..bytes.len() {
+            assert!(
+                decode_server(&bytes[..len]).is_err(),
+                "truncated firearms server frame len={len} should fail"
+            );
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0x00);
+        assert_eq!(
+            decode_server(&trailing),
+            Err(ProtocolError::TrailingBytes(1))
+        );
+    }
+
+    // Golden hex vectors mirrored verbatim in Sector0CodecTest.java.
+    let golden_fire = ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+        shot_seq: 42,
+        muzzle_world: [10.5, 65.25, -20.0],
+        aim_dir: [0.0, 0.25, -1.0],
+        ads_active: true,
+        mounted: false,
+        obstruction_q: 0x1A,
+    });
+    let golden_fire_hex = "0002300000002a40250000000000004050500000000000c034000000000000000000003e800000bf80000001001a";
+    let golden_fire_bytes = encode_client(&golden_fire).unwrap();
+    assert_eq!(to_lower_hex(&golden_fire_bytes), golden_fire_hex);
+    assert_eq!(decode_client(&golden_fire_bytes).unwrap(), golden_fire);
+
+    let golden_action = ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+        action: 0,
+        preferred_mag_slot: -1,
+    });
+    let golden_action_hex = "00023100ff";
+    let golden_action_bytes = encode_client(&golden_action).unwrap();
+    assert_eq!(to_lower_hex(&golden_action_bytes), golden_action_hex);
+    assert_eq!(decode_client(&golden_action_bytes).unwrap(), golden_action);
+
+    let golden_state = ServerMessage::WeaponStateSync(WeaponStateSyncMsg {
+        weapon_id: "ak12_2023".into(),
+        chamber_ammo_id: 1,
+        mag_id: "mag_ak12_30".into(),
+        mag_count: 29,
+        mag_cap: 30,
+        fire_mode: 2,
+        tactical_mode: 3,
+        bolt_locked_open: false,
+        heat_q: 48,
+        reload_state: 1,
+        reload_remaining_ms: 1250,
+        equipped_attachments: [
+            "1p87".into(),
+            "dtk".into(),
+            String::new(),
+            "perst4".into(),
+            "mag_ak12_30".into(),
+        ],
+        reject_reason: 0,
+    });
+    let golden_state_hex = "0002300009616b31325f3230323301000b6d61675f616b31325f33301d1e020300300104e2000431703837000364746b00000006706572737434000b6d61675f616b31325f333000";
+    let golden_state_bytes = encode_server(&golden_state).unwrap();
+    assert_eq!(to_lower_hex(&golden_state_bytes), golden_state_hex);
+    assert_eq!(decode_server(&golden_state_bytes).unwrap(), golden_state);
+
+    let golden_impact = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+        pos: [1.0, 2.0, -4.0],
+        normal: [0.0, 1.0, 0.0],
+        material_class: 3,
+        ammo_id: 2,
+        penetrated: true,
+        exit_pos: Some([1.5, 2.0, -4.5]),
+        break_block: false,
+    });
+    let golden_impact_hex = "0002323ff00000000000004000000000000000c010000000000000000000003f80000000000000030201013ff80000000000004000000000000000c01200000000000000";
+    let golden_impact_bytes = encode_server(&golden_impact).unwrap();
+    assert_eq!(to_lower_hex(&golden_impact_bytes), golden_impact_hex);
+    assert_eq!(decode_server(&golden_impact_bytes).unwrap(), golden_impact);
+
+    let golden_mag_pack = ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+        active: true,
+        mag_slot: 5,
+        box_slot: 12,
+        mag_id: "mag_pmag_30".into(),
+        mag_cap: 30,
+        mag_rounds: vec![1, 1, 2, 3],
+        box_ammo_id: 2,
+        box_count: 26,
+        box_cap: 30,
+        reject_reason: 0,
+    });
+    let golden_mag_pack_hex = "00023401050c000b6d61675f706d61675f33301e0401010203021a1e00";
+    let golden_mag_pack_bytes = encode_server(&golden_mag_pack).unwrap();
+    assert_eq!(to_lower_hex(&golden_mag_pack_bytes), golden_mag_pack_hex);
+    assert_eq!(
+        decode_server(&golden_mag_pack_bytes).unwrap(),
+        golden_mag_pack
+    );
+}
+
+#[test]
+fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
+    // Unknown discriminants beyond defined ranges remain rejected.
+    assert_eq!(
+        decode_client(&[0x00, 0x02, 0x36]),
+        Err(ProtocolError::UnknownDiscriminant(0x36))
+    );
+    assert_eq!(
+        decode_server(&[0x00, 0x02, 0x38]),
+        Err(ProtocolError::UnknownDiscriminant(0x38))
+    );
+
+    // 1. Non-finite floats on encode & mutated wire decode.
+    let valid_fire = WeaponFireRequestMsg {
+        shot_seq: 1,
+        muzzle_world: [1.0, 2.0, 3.0],
+        aim_dir: [0.0, 0.0, -1.0],
+        ads_active: false,
+        mounted: false,
+        obstruction_q: 0,
+    };
+    let mut bad_fire = valid_fire;
+    bad_fire.muzzle_world[1] = f64::NAN;
+    assert_eq!(
+        encode_client(&ClientMessage::WeaponFireRequest(bad_fire)),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "muzzle_world"
+        })
+    );
+    let mut bad_fire = valid_fire;
+    bad_fire.aim_dir[2] = f32::INFINITY;
+    assert_eq!(
+        encode_client(&ClientMessage::WeaponFireRequest(bad_fire)),
+        Err(ProtocolError::NonFiniteFloat { field: "aim_dir" })
+    );
+    let fire_bytes = encode_client(&ClientMessage::WeaponFireRequest(valid_fire)).unwrap();
+    let mut raw_nan_muzzle = fire_bytes.clone();
+    raw_nan_muzzle[7..15].copy_from_slice(&f64::NAN.to_be_bytes());
+    assert_eq!(
+        decode_client(&raw_nan_muzzle),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "muzzle_world"
+        })
+    );
+    let mut raw_inf_dir = fire_bytes.clone();
+    raw_inf_dir[31..35].copy_from_slice(&f32::NEG_INFINITY.to_be_bytes());
+    assert_eq!(
+        decode_client(&raw_inf_dir),
+        Err(ProtocolError::NonFiniteFloat { field: "aim_dir" })
+    );
+    let mut raw_bad_bool = fire_bytes;
+    raw_bad_bool[43] = 2;
+    assert_eq!(
+        decode_client(&raw_bad_bool),
+        Err(ProtocolError::InvalidTag {
+            field: "ads_active",
+            value: 2
+        })
+    );
+
+    // S2C non-finite floats (shot broadcast, impact pos/exit_pos, bounce new_vel).
+    assert_eq!(
+        encode_server(&ServerMessage::WeaponShotBroadcast(
+            WeaponShotBroadcastMsg {
+                shooter_entity_id: 1,
+                weapon_kind: 0,
+                muzzle_kind: 0,
+                ammo_id: 1,
+                suppressed: false,
+                muzzle_world: [f64::INFINITY, 0.0, 0.0],
+                velocity: [0.0, 0.0, -800.0],
+                enclosure_q: 0,
+            }
+        )),
+        Err(ProtocolError::NonFiniteFloat {
+            field: "muzzle_world"
+        })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+            pos: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            material_class: 1,
+            ammo_id: 1,
+            penetrated: true,
+            exit_pos: Some([0.0, f64::NAN, 0.0]),
+            break_block: false,
+        })),
+        Err(ProtocolError::NonFiniteFloat { field: "exit_pos" })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::WeaponBulletBounce(WeaponBulletBounceMsg {
+            pos: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            new_vel: [0.0, f32::NAN, 0.0],
+            material_class: 1,
+            ammo_id: 1,
+            bounce_index: 1,
+        })),
+        Err(ProtocolError::NonFiniteFloat { field: "new_vel" })
+    );
+
+    // 2. Unknown action / slot_kind / op / stance tags on encode & decode.
+    assert_eq!(
+        encode_client(&ClientMessage::WeaponActionRequest(
+            WeaponActionRequestMsg {
+                action: 7,
+                preferred_mag_slot: -1,
+            }
+        )),
+        Err(ProtocolError::InvalidTag {
+            field: "action",
+            value: 7
+        })
+    );
+    assert_eq!(
+        decode_client(&[0x00, 0x02, 0x31, 0x07, 0xFF]),
+        Err(ProtocolError::InvalidTag {
+            field: "action",
+            value: 7
+        })
+    );
+    assert_eq!(
+        encode_client(&ClientMessage::WeaponAttachSwapRequest(
+            WeaponAttachSwapRequestMsg {
+                weapon_slot: 0,
+                slot_kind: 5,
+                target_inv_slot: -1,
+            }
+        )),
+        Err(ProtocolError::InvalidTag {
+            field: "slot_kind",
+            value: 5
+        })
+    );
+    assert_eq!(
+        decode_client(&[0x00, 0x02, 0x32, 0x00, 0x05, 0xFF]),
+        Err(ProtocolError::InvalidTag {
+            field: "slot_kind",
+            value: 5
+        })
+    );
+    assert_eq!(
+        encode_client(&ClientMessage::MagPackAction(MagPackActionMsg {
+            op: 5,
+            mag_slot: 0,
+            box_slot: 1,
+        })),
+        Err(ProtocolError::InvalidTag {
+            field: "op",
+            value: 5
+        })
+    );
+    assert_eq!(
+        decode_client(&[0x00, 0x02, 0x33, 0x05, 0x00, 0x01]),
+        Err(ProtocolError::InvalidTag {
+            field: "op",
+            value: 5
+        })
+    );
+    assert_eq!(
+        encode_client(&ClientMessage::PlayerStanceRequest(
+            PlayerStanceRequestMsg {
+                target_stance: 3,
+                from_sprint: false,
+            }
+        )),
+        Err(ProtocolError::InvalidTag {
+            field: "target_stance",
+            value: 3
+        })
+    );
+    assert_eq!(
+        decode_client(&[0x00, 0x02, 0x34, 0x03, 0x00]),
+        Err(ProtocolError::InvalidTag {
+            field: "target_stance",
+            value: 3
+        })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::PlayerStanceSync(PlayerStanceSyncMsg {
+            entity_id: 7,
+            stance: 3,
+            transition_ms: 200,
+            crawling: false,
+        })),
+        Err(ProtocolError::InvalidTag {
+            field: "stance",
+            value: 3
+        })
+    );
+    assert_eq!(
+        decode_server(&[
+            0x00, 0x02, 0x35, 0x00, 0x00, 0x00, 0x07, 0x03, 0x00, 0xC8, 0x00
+        ]),
+        Err(ProtocolError::InvalidTag {
+            field: "stance",
+            value: 3
+        })
+    );
+
+    // 3. Magazine rounds > 60 & mag_count / mag_cap > 60 (encode & wire decode).
+    assert_eq!(
+        encode_server(&ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+            active: true,
+            mag_slot: 1,
+            box_slot: 2,
+            mag_id: "mag_ak12_60".into(),
+            mag_cap: 60,
+            mag_rounds: vec![1; MAX_MAG_ROUNDS + 1],
+            box_ammo_id: 1,
+            box_count: 10,
+            box_cap: 30,
+            reject_reason: 0,
+        })),
+        Err(ProtocolError::LimitExceeded {
+            field: "mag_rounds",
+            len: 61,
+            max: MAX_MAG_ROUNDS
+        })
+    );
+    let raw_over_mag_rounds = [
+        0x00, 0x02, 0x34, // header
+        0x01, 0x01, 0x02, // active, mag_slot, box_slot
+        0x00, 0x01, b'm', // mag_id = "m"
+        60,   // mag_cap = 60
+        61,   // mag_rounds len = 61 (> MAX_MAG_ROUNDS)
+    ];
+    assert_eq!(
+        decode_server(&raw_over_mag_rounds),
+        Err(ProtocolError::LimitExceeded {
+            field: "mag_rounds",
+            len: 61,
+            max: MAX_MAG_ROUNDS
+        })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+            active: true,
+            mag_slot: 1,
+            box_slot: 2,
+            mag_id: "mag".into(),
+            mag_cap: 61,
+            mag_rounds: Vec::new(),
+            box_ammo_id: 1,
+            box_count: 10,
+            box_cap: 30,
+            reject_reason: 0,
+        })),
+        Err(ProtocolError::LimitExceeded {
+            field: "mag_cap",
+            len: 61,
+            max: MAX_MAG_ROUNDS
+        })
+    );
+
+    // 4. Overlong weapon_id / mag_id / equipped_attachment (> 48 bytes) & mag_count > 60.
+    let base_state = WeaponStateSyncMsg {
+        weapon_id: "ak12_2023".into(),
+        chamber_ammo_id: 1,
+        mag_id: "mag_ak12_30".into(),
+        mag_count: 30,
+        mag_cap: 30,
+        fire_mode: 1,
+        tactical_mode: 0,
+        bolt_locked_open: false,
+        heat_q: 0,
+        reload_state: 0,
+        reload_remaining_ms: 0,
+        equipped_attachments: [
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
+        reject_reason: 0,
+    };
+    let mut s = base_state.clone();
+    s.mag_count = 61;
+    assert_eq!(
+        encode_server(&ServerMessage::WeaponStateSync(s)),
+        Err(ProtocolError::LimitExceeded {
+            field: "mag_count",
+            len: 61,
+            max: MAX_MAG_ROUNDS
+        })
+    );
+    let mut s = base_state.clone();
+    s.weapon_id = "w".repeat(MAX_WEAPON_ID_LEN + 1);
+    assert_eq!(
+        encode_server(&ServerMessage::WeaponStateSync(s)),
+        Err(ProtocolError::LimitExceeded {
+            field: "weapon_id",
+            len: 49,
+            max: MAX_WEAPON_ID_LEN
+        })
+    );
+    let mut s = base_state;
+    s.equipped_attachments[2] = "a".repeat(MAX_ATTACH_ID_LEN + 1);
+    assert_eq!(
+        encode_server(&ServerMessage::WeaponStateSync(s)),
+        Err(ProtocolError::LimitExceeded {
+            field: "equipped_attachment",
+            len: 49,
+            max: MAX_ATTACH_ID_LEN
+        })
+    );
+    assert_eq!(
+        encode_server(&ServerMessage::PlayerWeaponVisualSync(
+            PlayerWeaponVisualSyncMsg {
+                entity_id: 1,
+                weapon_id: "ak12_2023".into(),
+                equipped_attachments: [
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "x".repeat(MAX_ATTACH_ID_LEN + 1),
+                ],
+                tactical_flags: 0,
+                obstruction_q: 0,
+                ads_01_q: 0,
+                heat_q: 0,
+                bolt_locked_open: false,
+            }
+        )),
+        Err(ProtocolError::LimitExceeded {
+            field: "equipped_attachment",
+            len: 49,
+            max: MAX_ATTACH_ID_LEN
+        })
+    );
+    // Raw wire decode rejection for weapon_id length 49.
+    assert_eq!(
+        decode_server(&[0x00, 0x02, 0x30, 0x00, 49]),
+        Err(ProtocolError::LimitExceeded {
+            field: "weapon_id",
+            len: 49,
+            max: MAX_WEAPON_ID_LEN
+        })
+    );
 }

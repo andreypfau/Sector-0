@@ -26,6 +26,8 @@ import com.sector0.client.protocol.Sector0Messages.JammedBand;
 import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.LrfPing;
+import com.sector0.client.protocol.Sector0Messages.MagPackAction;
+import com.sector0.client.protocol.Sector0Messages.MagPackSessionSync;
 import com.sector0.client.protocol.Sector0Messages.ManualQuadrantInput;
 import com.sector0.client.protocol.Sector0Messages.MapBlip;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
@@ -46,6 +48,9 @@ import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.PlayerStanceRequest;
+import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
@@ -85,6 +90,15 @@ import com.sector0.client.protocol.Sector0Messages.VehicleInput;
 import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.protocol.Sector0Messages.WeaponActionRequest;
+import com.sector0.client.protocol.Sector0Messages.WeaponAttachSwapRequest;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletBounce;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletImpact;
+import com.sector0.client.protocol.Sector0Messages.WeaponFireRequest;
+import com.sector0.client.protocol.Sector0Messages.WeaponHitFeedback;
+import com.sector0.client.protocol.Sector0Messages.WeaponObstructionSync;
+import com.sector0.client.protocol.Sector0Messages.WeaponShotBroadcast;
+import com.sector0.client.protocol.Sector0Messages.WeaponStateSync;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
 import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
 import java.io.ByteArrayOutputStream;
@@ -278,6 +292,43 @@ public final class Sector0Codec {
 				w.writeU32(m.targetId());
 			}
 			case MedicalRespawnRequest ignored -> w.writeU8(0x2C);
+			case WeaponFireRequest m -> {
+				w.writeU8(0x30);
+				w.writeU32(m.shotSeq());
+				w.writeVec3d("muzzle_world", m.muzzleWorld());
+				w.writeVec3f("aim_dir", m.aimDir());
+				w.writeBool(m.adsActive());
+				w.writeBool(m.mounted());
+				w.writeU8Checked("obstruction_q", m.obstructionQ());
+			}
+			case WeaponActionRequest m -> {
+				w.writeU8(0x31);
+				w.writeU8(validateTagMax("action", m.action(), 6));
+				w.writeI8(m.preferredMagSlot());
+			}
+			case WeaponAttachSwapRequest m -> {
+				w.writeU8(0x32);
+				w.writeU8Checked("weapon_slot", m.weaponSlot());
+				w.writeU8(validateTagMax("slot_kind", m.slotKind(), 4));
+				w.writeI8(m.targetInvSlot());
+			}
+			case MagPackAction m -> {
+				w.writeU8(0x33);
+				w.writeU8(validateTagMax("op", m.op(), 4));
+				w.writeU8Checked("mag_slot", m.magSlot());
+				w.writeU8Checked("box_slot", m.boxSlot());
+			}
+			case PlayerStanceRequest m -> {
+				w.writeU8(0x34);
+				w.writeU8(validateTagMax("target_stance", m.targetStance(), 2));
+				w.writeBool(m.fromSprint());
+			}
+			case WeaponObstructionSync m -> {
+				w.writeU8(0x35);
+				w.writeU8Checked("obstruction_q", m.obstructionQ());
+				w.writeU8Checked("ads_01_q", m.ads01Q());
+				w.writeU8Checked("tactical_flags", m.tacticalFlags());
+			}
 		}
 		return w.finish();
 	}
@@ -398,6 +449,37 @@ public final class Sector0Codec {
 				r.readU32()
 			);
 			case 0x2C -> new MedicalRespawnRequest();
+			case 0x30 -> new WeaponFireRequest(
+				r.readU32(),
+				r.readVec3d("muzzle_world"),
+				r.readVec3f("aim_dir"),
+				r.readBool("ads_active"),
+				r.readBool("mounted"),
+				r.readU8()
+			);
+			case 0x31 -> new WeaponActionRequest(
+				validateTagMax("action", r.readU8(), 6),
+				r.readI8()
+			);
+			case 0x32 -> new WeaponAttachSwapRequest(
+				r.readU8(),
+				validateTagMax("slot_kind", r.readU8(), 4),
+				r.readI8()
+			);
+			case 0x33 -> new MagPackAction(
+				validateTagMax("op", r.readU8(), 4),
+				r.readU8(),
+				r.readU8()
+			);
+			case 0x34 -> new PlayerStanceRequest(
+				validateTagMax("target_stance", r.readU8(), 2),
+				r.readBool("from_sprint")
+			);
+			case 0x35 -> new WeaponObstructionSync(
+				r.readU8(),
+				r.readU8(),
+				r.readU8()
+			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -658,6 +740,90 @@ public final class Sector0Codec {
 				w.writeVec3f("impulse", m.impulse());
 				w.writeU16Checked("event_seq", m.eventSeq());
 			}
+			case WeaponStateSync m -> {
+				w.writeU8(0x30);
+				w.writeStrMax("weapon_id", m.weaponId(), Sector0Limits.MAX_WEAPON_ID_LEN);
+				w.writeU8Checked("chamber_ammo_id", m.chamberAmmoId());
+				w.writeStrMax("mag_id", m.magId(), Sector0Limits.MAX_ATTACH_ID_LEN);
+				w.writeU8(validateU8Limit("mag_count", m.magCount(), Sector0Limits.MAX_MAG_ROUNDS));
+				w.writeU8(validateU8Limit("mag_cap", m.magCap(), Sector0Limits.MAX_MAG_ROUNDS));
+				w.writeU8Checked("fire_mode", m.fireMode());
+				w.writeU8Checked("tactical_mode", m.tacticalMode());
+				w.writeBool(m.boltLockedOpen());
+				w.writeU8Checked("heat_q", m.heatQ());
+				w.writeU8Checked("reload_state", m.reloadState());
+				w.writeU16Checked("reload_remaining_ms", m.reloadRemainingMs());
+				encodeEquippedAttachments(w, m.equippedAttachments());
+				w.writeU8Checked("reject_reason", m.rejectReason());
+			}
+			case WeaponShotBroadcast m -> {
+				w.writeU8(0x31);
+				w.writeU32(m.shooterEntityId());
+				w.writeU8Checked("weapon_kind", m.weaponKind());
+				w.writeU8Checked("muzzle_kind", m.muzzleKind());
+				w.writeU8Checked("ammo_id", m.ammoId());
+				w.writeBool(m.suppressed());
+				w.writeVec3d("muzzle_world", m.muzzleWorld());
+				w.writeVec3f("velocity", m.velocity());
+				w.writeU8Checked("enclosure_q", m.enclosureQ());
+			}
+			case WeaponBulletImpact m -> {
+				w.writeU8(0x32);
+				w.writeVec3d("pos", m.pos());
+				w.writeVec3f("normal", m.normal());
+				w.writeU8Checked("material_class", m.materialClass());
+				w.writeU8Checked("ammo_id", m.ammoId());
+				w.writeBool(m.penetrated());
+				w.writeOpt(m.exitPos(), (writer, pt) -> writer.writeVec3d("exit_pos", pt));
+				w.writeBool(m.breakBlock());
+			}
+			case WeaponBulletBounce m -> {
+				w.writeU8(0x33);
+				w.writeVec3d("pos", m.pos());
+				w.writeVec3f("normal", m.normal());
+				w.writeVec3f("new_vel", m.newVel());
+				w.writeU8Checked("material_class", m.materialClass());
+				w.writeU8Checked("ammo_id", m.ammoId());
+				w.writeU8Checked("bounce_index", m.bounceIndex());
+			}
+			case MagPackSessionSync m -> {
+				w.writeU8(0x34);
+				w.writeBool(m.active());
+				w.writeU8Checked("mag_slot", m.magSlot());
+				w.writeU8Checked("box_slot", m.boxSlot());
+				w.writeStrMax("mag_id", m.magId(), Sector0Limits.MAX_ATTACH_ID_LEN);
+				w.writeU8(validateU8Limit("mag_cap", m.magCap(), Sector0Limits.MAX_MAG_ROUNDS));
+				w.writeBytesU8("mag_rounds", m.magRounds(), Sector0Limits.MAX_MAG_ROUNDS);
+				w.writeU8Checked("box_ammo_id", m.boxAmmoId());
+				w.writeU8Checked("box_count", m.boxCount());
+				w.writeU8Checked("box_cap", m.boxCap());
+				w.writeU8Checked("reject_reason", m.rejectReason());
+			}
+			case PlayerStanceSync m -> {
+				w.writeU8(0x35);
+				w.writeU32(m.entityId());
+				w.writeU8(validateTagMax("stance", m.stance(), 2));
+				w.writeU16Checked("transition_ms", m.transitionMs());
+				w.writeBool(m.crawling());
+			}
+			case PlayerWeaponVisualSync m -> {
+				w.writeU8(0x36);
+				w.writeU32(m.entityId());
+				w.writeStrMax("weapon_id", m.weaponId(), Sector0Limits.MAX_WEAPON_ID_LEN);
+				encodeEquippedAttachments(w, m.equippedAttachments());
+				w.writeU8Checked("tactical_flags", m.tacticalFlags());
+				w.writeU8Checked("obstruction_q", m.obstructionQ());
+				w.writeU8Checked("ads_01_q", m.ads01Q());
+				w.writeU8Checked("heat_q", m.heatQ());
+				w.writeBool(m.boltLockedOpen());
+			}
+			case WeaponHitFeedback m -> {
+				w.writeU8(0x37);
+				w.writeU32(m.targetEntityId());
+				w.writeU8Checked("body_zone", m.bodyZone());
+				w.writeBool(m.penetratedArmor());
+				w.writeBool(m.targetDowned());
+			}
 		}
 		return w.finish();
 	}
@@ -836,6 +1002,82 @@ public final class Sector0Codec {
 				r.readU8(),
 				r.readVec3f("impulse"),
 				r.readU16()
+			);
+			case 0x30 -> new WeaponStateSync(
+				r.readStrMax("weapon_id", Sector0Limits.MAX_WEAPON_ID_LEN),
+				r.readU8(),
+				r.readStrMax("mag_id", Sector0Limits.MAX_ATTACH_ID_LEN),
+				validateU8Limit("mag_count", r.readU8(), Sector0Limits.MAX_MAG_ROUNDS),
+				validateU8Limit("mag_cap", r.readU8(), Sector0Limits.MAX_MAG_ROUNDS),
+				r.readU8(),
+				r.readU8(),
+				r.readBool("bolt_locked_open"),
+				r.readU8(),
+				r.readU8(),
+				r.readU16(),
+				decodeEquippedAttachments(r),
+				r.readU8()
+			);
+			case 0x31 -> new WeaponShotBroadcast(
+				r.readU32(),
+				r.readU8(),
+				r.readU8(),
+				r.readU8(),
+				r.readBool("suppressed"),
+				r.readVec3d("muzzle_world"),
+				r.readVec3f("velocity"),
+				r.readU8()
+			);
+			case 0x32 -> new WeaponBulletImpact(
+				r.readVec3d("pos"),
+				r.readVec3f("normal"),
+				r.readU8(),
+				r.readU8(),
+				r.readBool("penetrated"),
+				r.readOpt("exit_pos", reader -> reader.readVec3d("exit_pos")),
+				r.readBool("break_block")
+			);
+			case 0x33 -> new WeaponBulletBounce(
+				r.readVec3d("pos"),
+				r.readVec3f("normal"),
+				r.readVec3f("new_vel"),
+				r.readU8(),
+				r.readU8(),
+				r.readU8()
+			);
+			case 0x34 -> new MagPackSessionSync(
+				r.readBool("active"),
+				r.readU8(),
+				r.readU8(),
+				r.readStrMax("mag_id", Sector0Limits.MAX_ATTACH_ID_LEN),
+				validateU8Limit("mag_cap", r.readU8(), Sector0Limits.MAX_MAG_ROUNDS),
+				r.readBytesU8("mag_rounds", Sector0Limits.MAX_MAG_ROUNDS),
+				r.readU8(),
+				r.readU8(),
+				r.readU8(),
+				r.readU8()
+			);
+			case 0x35 -> new PlayerStanceSync(
+				r.readU32(),
+				validateTagMax("stance", r.readU8(), 2),
+				r.readU16(),
+				r.readBool("crawling")
+			);
+			case 0x36 -> new PlayerWeaponVisualSync(
+				r.readU32(),
+				r.readStrMax("weapon_id", Sector0Limits.MAX_WEAPON_ID_LEN),
+				decodeEquippedAttachments(r),
+				r.readU8(),
+				r.readU8(),
+				r.readU8(),
+				r.readU8(),
+				r.readBool("bolt_locked_open")
+			);
+			case 0x37 -> new WeaponHitFeedback(
+				r.readU32(),
+				r.readU8(),
+				r.readBool("penetrated_armor"),
+				r.readBool("target_downed")
 			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
@@ -1259,6 +1501,30 @@ public final class Sector0Codec {
 			throw new Sector0ProtocolException("invalid tag for " + field + ": " + value);
 		}
 		return value;
+	}
+
+	private static int validateU8Limit(String field, int value, int max) throws Sector0ProtocolException {
+		if (value < 0 || value > max) {
+			throw new Sector0ProtocolException("limit exceeded for " + field + ": " + value + " > " + max);
+		}
+		return value;
+	}
+
+	private static void encodeEquippedAttachments(Writer w, List<String> attachments) throws Sector0ProtocolException {
+		if (attachments.size() != 5) {
+			throw new Sector0ProtocolException("equipped_attachments must have length 5");
+		}
+		for (String att : attachments) {
+			w.writeStrMax("equipped_attachment", att, Sector0Limits.MAX_ATTACH_ID_LEN);
+		}
+	}
+
+	private static List<String> decodeEquippedAttachments(Reader r) throws Sector0ProtocolException {
+		List<String> out = new ArrayList<>(5);
+		for (int i = 0; i < 5; i++) {
+			out.add(r.readStrMax("equipped_attachment", Sector0Limits.MAX_ATTACH_ID_LEN));
+		}
+		return out;
 	}
 
 	private static int validateChargeIndex(int value) throws Sector0ProtocolException {
@@ -1718,6 +1984,16 @@ public final class Sector0Codec {
 			out.writeBytes(bytes);
 		}
 
+		void writeBytesU8(String field, byte[] bytes, int max) throws Sector0ProtocolException {
+			if (bytes.length > max || bytes.length > 0xFF) {
+				throw new Sector0ProtocolException(
+					"limit exceeded for " + field + ": " + bytes.length + " > " + max
+				);
+			}
+			writeU8(bytes.length);
+			out.writeBytes(bytes);
+		}
+
 		<T> void writeOpt(Optional<T> opt, WriterFn<T> fn) throws Sector0ProtocolException {
 			if (opt.isEmpty()) {
 				writeU8(0);
@@ -1887,6 +2163,19 @@ public final class Sector0Codec {
 
 		byte[] readBytes(String field, int max) throws Sector0ProtocolException {
 			int len = readU16();
+			if (len > max) {
+				throw new Sector0ProtocolException(
+					"limit exceeded for " + field + ": " + len + " > " + max
+				);
+			}
+			require(len);
+			byte[] out = new byte[len];
+			buf.get(out);
+			return out;
+		}
+
+		byte[] readBytesU8(String field, int max) throws Sector0ProtocolException {
+			int len = readU8();
 			if (len > max) {
 				throw new Sector0ProtocolException(
 					"limit exceeded for " + field + ": " + len + " > " + max

@@ -90,3 +90,12 @@ pub const MAX_WOUNDS_PER_ZONE: usize = 4;
 
 /// Maximum UTF-8 byte length for a medical/provision item identifier on the wire.
 pub const MAX_MED_ITEM_ID_LEN: usize = 32;
+
+/// Maximum cartridge rounds carried in a magazine on the wire.
+pub const MAX_MAG_ROUNDS: usize = 60;
+
+/// Maximum UTF-8 byte length for a weapon attachment or magazine identifier on the wire.
+pub const MAX_ATTACH_ID_LEN: usize = 48;
+
+/// Maximum UTF-8 byte length for a weapon identifier on the wire.
+pub const MAX_WEAPON_ID_LEN: usize = 48;

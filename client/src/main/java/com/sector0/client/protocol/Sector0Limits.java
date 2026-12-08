@@ -41,6 +41,10 @@ public final class Sector0Limits {
 	public static final int MAX_WOUNDS_PER_ZONE = 4;
 	public static final int MAX_MED_ITEM_ID_LEN = 32;
 
+	public static final int MAX_MAG_ROUNDS = 60;
+	public static final int MAX_ATTACH_ID_LEN = 48;
+	public static final int MAX_WEAPON_ID_LEN = 48;
+
 	private Sector0Limits() {
 	}
 }

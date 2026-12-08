@@ -362,6 +362,12 @@ pub enum ClientMessage {
     ProvisionConsumeAction(ProvisionConsumeActionMsg),
     MedicalInspectQuery(MedicalInspectQueryMsg),
     MedicalRespawnRequest,
+    WeaponFireRequest(WeaponFireRequestMsg),
+    WeaponActionRequest(WeaponActionRequestMsg),
+    WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg),
+    MagPackAction(MagPackActionMsg),
+    PlayerStanceRequest(PlayerStanceRequestMsg),
+    WeaponObstructionSync(WeaponObstructionSyncMsg),
 }
 
 /// Server-to-client messages on `sector0:v1`.
@@ -400,6 +406,14 @@ pub enum ServerMessage {
     MedicalSessionAck(MedicalSessionAckMsg),
     PeerMedicalVisualSync(PeerMedicalVisualSyncMsg),
     CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg),
+    WeaponStateSync(WeaponStateSyncMsg),
+    WeaponShotBroadcast(WeaponShotBroadcastMsg),
+    WeaponBulletImpact(WeaponBulletImpactMsg),
+    WeaponBulletBounce(WeaponBulletBounceMsg),
+    MagPackSessionSync(MagPackSessionSyncMsg),
+    PlayerStanceSync(PlayerStanceSyncMsg),
+    PlayerWeaponVisualSync(PlayerWeaponVisualSyncMsg),
+    WeaponHitFeedback(WeaponHitFeedbackMsg),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1205,4 +1219,161 @@ pub struct CorpsePostMortemUpdateMsg {
     pub destroyed_zones_mask: u8,
     pub impulse: [f32; 3],
     pub event_seq: u16,
+}
+
+/// Client request to fire the equipped firearm (`0x30`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponFireRequestMsg {
+    pub shot_seq: u32,
+    pub muzzle_world: [f64; 3],
+    pub aim_dir: [f32; 3],
+    pub ads_active: bool,
+    pub mounted: bool,
+    pub obstruction_q: u8,
+}
+
+/// Client discrete firearm action request (`0x31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeaponActionRequestMsg {
+    /// `0=ReloadStart, 1=ReloadCancel, 2=CycleFireMode, 3=ToggleTactical, 4=CycleTacticalMode, 5=MagCheck, 6=ToggleCustomizeMode`.
+    pub action: u8,
+    /// `-1` = auto-select fullest compatible magazine in inventory.
+    pub preferred_mag_slot: i8,
+}
+
+/// Client diegetic weapon attachment attach/detach/swap request (`0x32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeaponAttachSwapRequestMsg {
+    pub weapon_slot: u8,
+    /// `0..=4` (`0=Optic, 1=Muzzle, 2=Underbarrel, 3=Tactical, 4=Mag`).
+    pub slot_kind: u8,
+    /// `-1` = detach to inventory, `>= 0` = equip/swap with inventory slot.
+    pub target_inv_slot: i8,
+}
+
+/// Client 3D magazine-packing session action (`0x33`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MagPackActionMsg {
+    /// `0=OpenSession, 1=CloseSession, 2=SwitchBoxSlot, 3=LoadOne, 4=UnloadOne`.
+    pub op: u8,
+    pub mag_slot: u8,
+    pub box_slot: u8,
+}
+
+/// Client tactical stance transition request (`0x34`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerStanceRequestMsg {
+    /// `0=Stand, 1=Crouch, 2=Prone`.
+    pub target_stance: u8,
+    pub from_sprint: bool,
+}
+
+/// Client weapon wall-obstruction, ADS progress, and tactical/NVG flag sync (`0x35`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeaponObstructionSyncMsg {
+    pub obstruction_q: u8,
+    pub ads_01_q: u8,
+    /// Bits `0..2` = tactical mode, bit `3` = `infantry_nvg_active`.
+    pub tactical_flags: u8,
+}
+
+/// Owner-only authoritative firearm state synchronization (`0x30`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponStateSyncMsg {
+    pub weapon_id: String,
+    pub chamber_ammo_id: u8,
+    pub mag_id: String,
+    pub mag_count: u8,
+    pub mag_cap: u8,
+    pub fire_mode: u8,
+    pub tactical_mode: u8,
+    pub bolt_locked_open: bool,
+    pub heat_q: u8,
+    pub reload_state: u8,
+    pub reload_remaining_ms: u16,
+    pub equipped_attachments: [String; 5],
+    pub reject_reason: u8,
+}
+
+/// Authoritative gunshot broadcast for VFX, tracer, and delayed acoustics (`0x31`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponShotBroadcastMsg {
+    pub shooter_entity_id: u32,
+    pub weapon_kind: u8,
+    pub muzzle_kind: u8,
+    pub ammo_id: u8,
+    pub suppressed: bool,
+    pub muzzle_world: [f64; 3],
+    pub velocity: [f32; 3],
+    pub enclosure_q: u8,
+}
+
+/// Small-arms bullet impact and optional wall-penetration exit broadcast (`0x32`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponBulletImpactMsg {
+    pub pos: [f64; 3],
+    pub normal: [f32; 3],
+    pub material_class: u8,
+    pub ammo_id: u8,
+    pub penetrated: bool,
+    pub exit_pos: Option<[f64; 3]>,
+    pub break_block: bool,
+}
+
+/// Small-arms bullet ricochet broadcast (`0x33`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponBulletBounceMsg {
+    pub pos: [f64; 3],
+    pub normal: [f32; 3],
+    pub new_vel: [f32; 3],
+    pub material_class: u8,
+    pub ammo_id: u8,
+    pub bounce_index: u8,
+}
+
+/// Owner-only authoritative magazine-packing session snapshot (`0x34`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MagPackSessionSyncMsg {
+    pub active: bool,
+    pub mag_slot: u8,
+    pub box_slot: u8,
+    pub mag_id: String,
+    pub mag_cap: u8,
+    pub mag_rounds: Vec<u8>,
+    pub box_ammo_id: u8,
+    pub box_count: u8,
+    pub box_cap: u8,
+    pub reject_reason: u8,
+}
+
+/// Authoritative tactical stance broadcast for a player entity (`0x35`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerStanceSyncMsg {
+    pub entity_id: u32,
+    /// `0=Stand, 1=Crouch, 2=Prone`.
+    pub stance: u8,
+    pub transition_ms: u16,
+    pub crawling: bool,
+}
+
+/// Third-person firearm visual, attachments, obstruction, ADS, heat, and tactical sync (`0x36`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerWeaponVisualSyncMsg {
+    pub entity_id: u32,
+    pub weapon_id: String,
+    pub equipped_attachments: [String; 5],
+    pub tactical_flags: u8,
+    pub obstruction_q: u8,
+    pub ads_01_q: u8,
+    pub heat_q: u8,
+    pub bolt_locked_open: bool,
+}
+
+/// Optional shooter-only hit telemetry packet for range targets and QA (`0x37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeaponHitFeedbackMsg {
+    pub target_entity_id: u32,
+    pub body_zone: u8,
+    pub penetrated_armor: bool,
+    pub target_downed: bool,
 }

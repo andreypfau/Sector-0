@@ -356,7 +356,8 @@ public final class Sector0Messages {
 		DeployToggle, IndirectAimRequest, IndirectFireOrder, ManualQuadrantInput,
 		SpotTargetRequest, MapTilesRequest, StrategicViewCenter,
 		RadioDeviceControl, RadioPttState, EwJammerConfig, EwJammerMountAction, RadioUdpAuthRequest,
-		MedicalSessionRequest, MedicalActionCommit, ProvisionConsumeAction, MedicalInspectQuery, MedicalRespawnRequest {
+		MedicalSessionRequest, MedicalActionCommit, ProvisionConsumeAction, MedicalInspectQuery, MedicalRespawnRequest,
+		WeaponFireRequest, WeaponActionRequest, WeaponAttachSwapRequest, MagPackAction, PlayerStanceRequest, WeaponObstructionSync {
 	}
 
 	public record VehicleInput(
@@ -690,6 +691,78 @@ public final class Sector0Messages {
 	public record MedicalRespawnRequest() implements ClientMessage {
 	}
 
+	public record WeaponFireRequest(
+		int shotSeq,
+		double[] muzzleWorld,
+		float[] aimDir,
+		boolean adsActive,
+		boolean mounted,
+		int obstructionQ
+	) implements ClientMessage {
+		public WeaponFireRequest {
+			muzzleWorld = copyVec3(muzzleWorld, "muzzleWorld");
+			aimDir = copyVec3(aimDir, "aimDir");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof WeaponFireRequest other
+				&& shotSeq == other.shotSeq
+				&& Arrays.equals(muzzleWorld, other.muzzleWorld)
+				&& Arrays.equals(aimDir, other.aimDir)
+				&& adsActive == other.adsActive
+				&& mounted == other.mounted
+				&& obstructionQ == other.obstructionQ;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				shotSeq, Arrays.hashCode(muzzleWorld), Arrays.hashCode(aimDir), adsActive, mounted, obstructionQ
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "WeaponFireRequest[shotSeq=" + shotSeq + ", muzzleWorld=" + Arrays.toString(muzzleWorld)
+				+ ", aimDir=" + Arrays.toString(aimDir) + ", adsActive=" + adsActive
+				+ ", mounted=" + mounted + ", obstructionQ=" + obstructionQ + "]";
+		}
+	}
+
+	public record WeaponActionRequest(
+		int action,
+		byte preferredMagSlot
+	) implements ClientMessage {
+	}
+
+	public record WeaponAttachSwapRequest(
+		int weaponSlot,
+		int slotKind,
+		byte targetInvSlot
+	) implements ClientMessage {
+	}
+
+	public record MagPackAction(
+		int op,
+		int magSlot,
+		int boxSlot
+	) implements ClientMessage {
+	}
+
+	public record PlayerStanceRequest(
+		int targetStance,
+		boolean fromSprint
+	) implements ClientMessage {
+	}
+
+	public record WeaponObstructionSync(
+		int obstructionQ,
+		int ads01Q,
+		int tacticalFlags
+	) implements ClientMessage {
+	}
+
 	public sealed interface ServerMessage permits
 		VehicleSpawn, VehicleDespawn, VehicleState, ProjectileSpawn, ProjectileImpact,
 		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy,
@@ -697,7 +770,9 @@ public final class Sector0Messages {
 		IndirectSolution, TacticalMapSnapshot, ProjectileUpdateBatch, BackblastEvent,
 		SpotFeedback, MapTileChunk, BlastWaveEvent,
 		RadioUdpSession, RadioStateSync, RadioSpectrumSnapshot, RadioScanResult, EwJammerRadioSync,
-		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, PeerMedicalVisualSync, CorpsePostMortemUpdate {
+		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, PeerMedicalVisualSync, CorpsePostMortemUpdate,
+		WeaponStateSync, WeaponShotBroadcast, WeaponBulletImpact, WeaponBulletBounce,
+		MagPackSessionSync, PlayerStanceSync, PlayerWeaponVisualSync, WeaponHitFeedback {
 	}
 
 	public record VehicleSpawn(
@@ -2364,5 +2439,250 @@ public final class Sector0Messages {
 		public int hashCode() {
 			return Objects.hash(corpseId, ownerEntityId, posture, destroyedZonesMask, Arrays.hashCode(impulse), eventSeq);
 		}
+	}
+
+	public record WeaponStateSync(
+		String weaponId,
+		int chamberAmmoId,
+		String magId,
+		int magCount,
+		int magCap,
+		int fireMode,
+		int tacticalMode,
+		boolean boltLockedOpen,
+		int heatQ,
+		int reloadState,
+		int reloadRemainingMs,
+		List<String> equippedAttachments,
+		int rejectReason
+	) implements ServerMessage {
+		public WeaponStateSync {
+			Objects.requireNonNull(weaponId, "weaponId");
+			Objects.requireNonNull(magId, "magId");
+			equippedAttachments = List.copyOf(Objects.requireNonNull(equippedAttachments, "equippedAttachments"));
+			if (equippedAttachments.size() != 5) {
+				throw new IllegalArgumentException("equippedAttachments must have length 5");
+			}
+		}
+	}
+
+	public record WeaponShotBroadcast(
+		int shooterEntityId,
+		int weaponKind,
+		int muzzleKind,
+		int ammoId,
+		boolean suppressed,
+		double[] muzzleWorld,
+		float[] velocity,
+		int enclosureQ
+	) implements ServerMessage {
+		public WeaponShotBroadcast {
+			muzzleWorld = copyVec3(muzzleWorld, "muzzleWorld");
+			velocity = copyVec3(velocity, "velocity");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof WeaponShotBroadcast other
+				&& shooterEntityId == other.shooterEntityId
+				&& weaponKind == other.weaponKind
+				&& muzzleKind == other.muzzleKind
+				&& ammoId == other.ammoId
+				&& suppressed == other.suppressed
+				&& Arrays.equals(muzzleWorld, other.muzzleWorld)
+				&& Arrays.equals(velocity, other.velocity)
+				&& enclosureQ == other.enclosureQ;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				shooterEntityId, weaponKind, muzzleKind, ammoId, suppressed,
+				Arrays.hashCode(muzzleWorld), Arrays.hashCode(velocity), enclosureQ
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "WeaponShotBroadcast[shooterEntityId=" + shooterEntityId + ", weaponKind=" + weaponKind
+				+ ", muzzleKind=" + muzzleKind + ", ammoId=" + ammoId + ", suppressed=" + suppressed
+				+ ", muzzleWorld=" + Arrays.toString(muzzleWorld) + ", velocity=" + Arrays.toString(velocity)
+				+ ", enclosureQ=" + enclosureQ + "]";
+		}
+	}
+
+	public record WeaponBulletImpact(
+		double[] pos,
+		float[] normal,
+		int materialClass,
+		int ammoId,
+		boolean penetrated,
+		Optional<double[]> exitPos,
+		boolean breakBlock
+	) implements ServerMessage {
+		public WeaponBulletImpact {
+			pos = copyVec3(pos, "pos");
+			normal = copyVec3(normal, "normal");
+			Objects.requireNonNull(exitPos, "exitPos");
+			exitPos = exitPos.map(pt -> copyVec3(pt, "exitPos"));
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof WeaponBulletImpact other
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(normal, other.normal)
+				&& materialClass == other.materialClass
+				&& ammoId == other.ammoId
+				&& penetrated == other.penetrated
+				&& optDoubleArrayEqual(exitPos, other.exitPos)
+				&& breakBlock == other.breakBlock;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				Arrays.hashCode(pos), Arrays.hashCode(normal), materialClass, ammoId,
+				penetrated, optDoubleArrayHash(exitPos), breakBlock
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "WeaponBulletImpact[pos=" + Arrays.toString(pos) + ", normal=" + Arrays.toString(normal)
+				+ ", materialClass=" + materialClass + ", ammoId=" + ammoId + ", penetrated=" + penetrated
+				+ ", exitPos=" + exitPos.map(Arrays::toString).orElse("empty")
+				+ ", breakBlock=" + breakBlock + "]";
+		}
+	}
+
+	public record WeaponBulletBounce(
+		double[] pos,
+		float[] normal,
+		float[] newVel,
+		int materialClass,
+		int ammoId,
+		int bounceIndex
+	) implements ServerMessage {
+		public WeaponBulletBounce {
+			pos = copyVec3(pos, "pos");
+			normal = copyVec3(normal, "normal");
+			newVel = copyVec3(newVel, "newVel");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof WeaponBulletBounce other
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(normal, other.normal)
+				&& Arrays.equals(newVel, other.newVel)
+				&& materialClass == other.materialClass
+				&& ammoId == other.ammoId
+				&& bounceIndex == other.bounceIndex;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				Arrays.hashCode(pos), Arrays.hashCode(normal), Arrays.hashCode(newVel),
+				materialClass, ammoId, bounceIndex
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "WeaponBulletBounce[pos=" + Arrays.toString(pos) + ", normal=" + Arrays.toString(normal)
+				+ ", newVel=" + Arrays.toString(newVel) + ", materialClass=" + materialClass
+				+ ", ammoId=" + ammoId + ", bounceIndex=" + bounceIndex + "]";
+		}
+	}
+
+	public record MagPackSessionSync(
+		boolean active,
+		int magSlot,
+		int boxSlot,
+		String magId,
+		int magCap,
+		byte[] magRounds,
+		int boxAmmoId,
+		int boxCount,
+		int boxCap,
+		int rejectReason
+	) implements ServerMessage {
+		public MagPackSessionSync {
+			Objects.requireNonNull(magId, "magId");
+			magRounds = Objects.requireNonNull(magRounds, "magRounds").clone();
+		}
+
+		@Override
+		public byte[] magRounds() {
+			return magRounds.clone();
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof MagPackSessionSync other
+				&& active == other.active
+				&& magSlot == other.magSlot
+				&& boxSlot == other.boxSlot
+				&& magId.equals(other.magId)
+				&& magCap == other.magCap
+				&& Arrays.equals(magRounds, other.magRounds)
+				&& boxAmmoId == other.boxAmmoId
+				&& boxCount == other.boxCount
+				&& boxCap == other.boxCap
+				&& rejectReason == other.rejectReason;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				active, magSlot, boxSlot, magId, magCap, Arrays.hashCode(magRounds),
+				boxAmmoId, boxCount, boxCap, rejectReason
+			);
+		}
+
+		@Override
+		public String toString() {
+			return "MagPackSessionSync[active=" + active + ", magSlot=" + magSlot + ", boxSlot=" + boxSlot
+				+ ", magId=" + magId + ", magCap=" + magCap + ", magRoundsLen=" + magRounds.length
+				+ ", boxAmmoId=" + boxAmmoId + ", boxCount=" + boxCount + ", boxCap=" + boxCap
+				+ ", rejectReason=" + rejectReason + "]";
+		}
+	}
+
+	public record PlayerStanceSync(
+		int entityId,
+		int stance,
+		int transitionMs,
+		boolean crawling
+	) implements ServerMessage {
+	}
+
+	public record PlayerWeaponVisualSync(
+		int entityId,
+		String weaponId,
+		List<String> equippedAttachments,
+		int tacticalFlags,
+		int obstructionQ,
+		int ads01Q,
+		int heatQ,
+		boolean boltLockedOpen
+	) implements ServerMessage {
+		public PlayerWeaponVisualSync {
+			Objects.requireNonNull(weaponId, "weaponId");
+			equippedAttachments = List.copyOf(Objects.requireNonNull(equippedAttachments, "equippedAttachments"));
+			if (equippedAttachments.size() != 5) {
+				throw new IllegalArgumentException("equippedAttachments must have length 5");
+			}
+		}
+	}
+
+	public record WeaponHitFeedback(
+		int targetEntityId,
+		int bodyZone,
+		boolean penetratedArmor,
+		boolean targetDowned
+	) implements ServerMessage {
 	}
 }

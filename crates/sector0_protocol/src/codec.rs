@@ -220,6 +220,43 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
         ClientMessage::MedicalRespawnRequest => {
             w.write_u8(0x2C);
         }
+        ClientMessage::WeaponFireRequest(m) => {
+            w.write_u8(0x30);
+            w.write_u32(m.shot_seq);
+            w.write_vec3_f64("muzzle_world", m.muzzle_world)?;
+            w.write_vec3_f32("aim_dir", m.aim_dir)?;
+            w.write_bool(m.ads_active);
+            w.write_bool(m.mounted);
+            w.write_u8(m.obstruction_q);
+        }
+        ClientMessage::WeaponActionRequest(m) => {
+            w.write_u8(0x31);
+            w.write_u8(validate_tag_max("action", m.action, 6)?);
+            w.write_i8(m.preferred_mag_slot);
+        }
+        ClientMessage::WeaponAttachSwapRequest(m) => {
+            w.write_u8(0x32);
+            w.write_u8(m.weapon_slot);
+            w.write_u8(validate_tag_max("slot_kind", m.slot_kind, 4)?);
+            w.write_i8(m.target_inv_slot);
+        }
+        ClientMessage::MagPackAction(m) => {
+            w.write_u8(0x33);
+            w.write_u8(validate_tag_max("op", m.op, 4)?);
+            w.write_u8(m.mag_slot);
+            w.write_u8(m.box_slot);
+        }
+        ClientMessage::PlayerStanceRequest(m) => {
+            w.write_u8(0x34);
+            w.write_u8(validate_tag_max("target_stance", m.target_stance, 2)?);
+            w.write_bool(m.from_sprint);
+        }
+        ClientMessage::WeaponObstructionSync(m) => {
+            w.write_u8(0x35);
+            w.write_u8(m.obstruction_q);
+            w.write_u8(m.ads_01_q);
+            w.write_u8(m.tactical_flags);
+        }
     }
     w.finish()
 }
@@ -397,6 +434,37 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
             target_id: r.read_u32()?,
         }),
         0x2C => ClientMessage::MedicalRespawnRequest,
+        0x30 => ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+            shot_seq: r.read_u32()?,
+            muzzle_world: r.read_vec3_f64("muzzle_world")?,
+            aim_dir: r.read_vec3_f32("aim_dir")?,
+            ads_active: r.read_bool("ads_active")?,
+            mounted: r.read_bool("mounted")?,
+            obstruction_q: r.read_u8()?,
+        }),
+        0x31 => ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+            action: validate_tag_max("action", r.read_u8()?, 6)?,
+            preferred_mag_slot: r.read_i8()?,
+        }),
+        0x32 => ClientMessage::WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg {
+            weapon_slot: r.read_u8()?,
+            slot_kind: validate_tag_max("slot_kind", r.read_u8()?, 4)?,
+            target_inv_slot: r.read_i8()?,
+        }),
+        0x33 => ClientMessage::MagPackAction(MagPackActionMsg {
+            op: validate_tag_max("op", r.read_u8()?, 4)?,
+            mag_slot: r.read_u8()?,
+            box_slot: r.read_u8()?,
+        }),
+        0x34 => ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
+            target_stance: validate_tag_max("target_stance", r.read_u8()?, 2)?,
+            from_sprint: r.read_bool("from_sprint")?,
+        }),
+        0x35 => ClientMessage::WeaponObstructionSync(WeaponObstructionSyncMsg {
+            obstruction_q: r.read_u8()?,
+            ads_01_q: r.read_u8()?,
+            tactical_flags: r.read_u8()?,
+        }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
     r.finish()?;
@@ -720,6 +788,90 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_vec3_f32("impulse", m.impulse)?;
             w.write_u16(m.event_seq);
         }
+        ServerMessage::WeaponStateSync(m) => {
+            w.write_u8(0x30);
+            w.write_str_max("weapon_id", &m.weapon_id, MAX_WEAPON_ID_LEN)?;
+            w.write_u8(m.chamber_ammo_id);
+            w.write_str_max("mag_id", &m.mag_id, MAX_ATTACH_ID_LEN)?;
+            w.write_u8(validate_u8_limit("mag_count", m.mag_count, MAX_MAG_ROUNDS)?);
+            w.write_u8(validate_u8_limit("mag_cap", m.mag_cap, MAX_MAG_ROUNDS)?);
+            w.write_u8(m.fire_mode);
+            w.write_u8(m.tactical_mode);
+            w.write_bool(m.bolt_locked_open);
+            w.write_u8(m.heat_q);
+            w.write_u8(m.reload_state);
+            w.write_u16(m.reload_remaining_ms);
+            encode_equipped_attachments(&mut w, &m.equipped_attachments)?;
+            w.write_u8(m.reject_reason);
+        }
+        ServerMessage::WeaponShotBroadcast(m) => {
+            w.write_u8(0x31);
+            w.write_u32(m.shooter_entity_id);
+            w.write_u8(m.weapon_kind);
+            w.write_u8(m.muzzle_kind);
+            w.write_u8(m.ammo_id);
+            w.write_bool(m.suppressed);
+            w.write_vec3_f64("muzzle_world", m.muzzle_world)?;
+            w.write_vec3_f32("velocity", m.velocity)?;
+            w.write_u8(m.enclosure_q);
+        }
+        ServerMessage::WeaponBulletImpact(m) => {
+            w.write_u8(0x32);
+            w.write_vec3_f64("pos", m.pos)?;
+            w.write_vec3_f32("normal", m.normal)?;
+            w.write_u8(m.material_class);
+            w.write_u8(m.ammo_id);
+            w.write_bool(m.penetrated);
+            w.write_opt(m.exit_pos, |w, pt| w.write_vec3_f64("exit_pos", pt))?;
+            w.write_bool(m.break_block);
+        }
+        ServerMessage::WeaponBulletBounce(m) => {
+            w.write_u8(0x33);
+            w.write_vec3_f64("pos", m.pos)?;
+            w.write_vec3_f32("normal", m.normal)?;
+            w.write_vec3_f32("new_vel", m.new_vel)?;
+            w.write_u8(m.material_class);
+            w.write_u8(m.ammo_id);
+            w.write_u8(m.bounce_index);
+        }
+        ServerMessage::MagPackSessionSync(m) => {
+            w.write_u8(0x34);
+            w.write_bool(m.active);
+            w.write_u8(m.mag_slot);
+            w.write_u8(m.box_slot);
+            w.write_str_max("mag_id", &m.mag_id, MAX_ATTACH_ID_LEN)?;
+            w.write_u8(validate_u8_limit("mag_cap", m.mag_cap, MAX_MAG_ROUNDS)?);
+            w.write_bytes_u8("mag_rounds", &m.mag_rounds, MAX_MAG_ROUNDS)?;
+            w.write_u8(m.box_ammo_id);
+            w.write_u8(m.box_count);
+            w.write_u8(m.box_cap);
+            w.write_u8(m.reject_reason);
+        }
+        ServerMessage::PlayerStanceSync(m) => {
+            w.write_u8(0x35);
+            w.write_u32(m.entity_id);
+            w.write_u8(validate_tag_max("stance", m.stance, 2)?);
+            w.write_u16(m.transition_ms);
+            w.write_bool(m.crawling);
+        }
+        ServerMessage::PlayerWeaponVisualSync(m) => {
+            w.write_u8(0x36);
+            w.write_u32(m.entity_id);
+            w.write_str_max("weapon_id", &m.weapon_id, MAX_WEAPON_ID_LEN)?;
+            encode_equipped_attachments(&mut w, &m.equipped_attachments)?;
+            w.write_u8(m.tactical_flags);
+            w.write_u8(m.obstruction_q);
+            w.write_u8(m.ads_01_q);
+            w.write_u8(m.heat_q);
+            w.write_bool(m.bolt_locked_open);
+        }
+        ServerMessage::WeaponHitFeedback(m) => {
+            w.write_u8(0x37);
+            w.write_u32(m.target_entity_id);
+            w.write_u8(m.body_zone);
+            w.write_bool(m.penetrated_armor);
+            w.write_bool(m.target_downed);
+        }
     }
     w.finish()
 }
@@ -964,6 +1116,82 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             destroyed_zones_mask: r.read_u8()?,
             impulse: r.read_vec3_f32("impulse")?,
             event_seq: r.read_u16()?,
+        }),
+        0x30 => ServerMessage::WeaponStateSync(WeaponStateSyncMsg {
+            weapon_id: r.read_str_max("weapon_id", MAX_WEAPON_ID_LEN)?,
+            chamber_ammo_id: r.read_u8()?,
+            mag_id: r.read_str_max("mag_id", MAX_ATTACH_ID_LEN)?,
+            mag_count: validate_u8_limit("mag_count", r.read_u8()?, MAX_MAG_ROUNDS)?,
+            mag_cap: validate_u8_limit("mag_cap", r.read_u8()?, MAX_MAG_ROUNDS)?,
+            fire_mode: r.read_u8()?,
+            tactical_mode: r.read_u8()?,
+            bolt_locked_open: r.read_bool("bolt_locked_open")?,
+            heat_q: r.read_u8()?,
+            reload_state: r.read_u8()?,
+            reload_remaining_ms: r.read_u16()?,
+            equipped_attachments: decode_equipped_attachments(&mut r)?,
+            reject_reason: r.read_u8()?,
+        }),
+        0x31 => ServerMessage::WeaponShotBroadcast(WeaponShotBroadcastMsg {
+            shooter_entity_id: r.read_u32()?,
+            weapon_kind: r.read_u8()?,
+            muzzle_kind: r.read_u8()?,
+            ammo_id: r.read_u8()?,
+            suppressed: r.read_bool("suppressed")?,
+            muzzle_world: r.read_vec3_f64("muzzle_world")?,
+            velocity: r.read_vec3_f32("velocity")?,
+            enclosure_q: r.read_u8()?,
+        }),
+        0x32 => ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+            pos: r.read_vec3_f64("pos")?,
+            normal: r.read_vec3_f32("normal")?,
+            material_class: r.read_u8()?,
+            ammo_id: r.read_u8()?,
+            penetrated: r.read_bool("penetrated")?,
+            exit_pos: r.read_opt("exit_pos", |r| r.read_vec3_f64("exit_pos"))?,
+            break_block: r.read_bool("break_block")?,
+        }),
+        0x33 => ServerMessage::WeaponBulletBounce(WeaponBulletBounceMsg {
+            pos: r.read_vec3_f64("pos")?,
+            normal: r.read_vec3_f32("normal")?,
+            new_vel: r.read_vec3_f32("new_vel")?,
+            material_class: r.read_u8()?,
+            ammo_id: r.read_u8()?,
+            bounce_index: r.read_u8()?,
+        }),
+        0x34 => ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+            active: r.read_bool("active")?,
+            mag_slot: r.read_u8()?,
+            box_slot: r.read_u8()?,
+            mag_id: r.read_str_max("mag_id", MAX_ATTACH_ID_LEN)?,
+            mag_cap: validate_u8_limit("mag_cap", r.read_u8()?, MAX_MAG_ROUNDS)?,
+            mag_rounds: r.read_bytes_u8("mag_rounds", MAX_MAG_ROUNDS)?,
+            box_ammo_id: r.read_u8()?,
+            box_count: r.read_u8()?,
+            box_cap: r.read_u8()?,
+            reject_reason: r.read_u8()?,
+        }),
+        0x35 => ServerMessage::PlayerStanceSync(PlayerStanceSyncMsg {
+            entity_id: r.read_u32()?,
+            stance: validate_tag_max("stance", r.read_u8()?, 2)?,
+            transition_ms: r.read_u16()?,
+            crawling: r.read_bool("crawling")?,
+        }),
+        0x36 => ServerMessage::PlayerWeaponVisualSync(PlayerWeaponVisualSyncMsg {
+            entity_id: r.read_u32()?,
+            weapon_id: r.read_str_max("weapon_id", MAX_WEAPON_ID_LEN)?,
+            equipped_attachments: decode_equipped_attachments(&mut r)?,
+            tactical_flags: r.read_u8()?,
+            obstruction_q: r.read_u8()?,
+            ads_01_q: r.read_u8()?,
+            heat_q: r.read_u8()?,
+            bolt_locked_open: r.read_bool("bolt_locked_open")?,
+        }),
+        0x37 => ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+            target_entity_id: r.read_u32()?,
+            body_zone: r.read_u8()?,
+            penetrated_armor: r.read_bool("penetrated_armor")?,
+            target_downed: r.read_bool("target_downed")?,
         }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
@@ -1287,6 +1515,34 @@ fn validate_tag_max(field: &'static str, value: u8, max: u8) -> Result<u8, Proto
         return Err(ProtocolError::InvalidTag { field, value });
     }
     Ok(value)
+}
+
+fn validate_u8_limit(field: &'static str, v: u8, max: usize) -> Result<u8, ProtocolError> {
+    let len = usize::from(v);
+    if len > max {
+        return Err(ProtocolError::LimitExceeded { field, len, max });
+    }
+    Ok(v)
+}
+
+fn encode_equipped_attachments(
+    w: &mut Writer,
+    attachments: &[String; 5],
+) -> Result<(), ProtocolError> {
+    for att in attachments {
+        w.write_str_max("equipped_attachment", att, MAX_ATTACH_ID_LEN)?;
+    }
+    Ok(())
+}
+
+fn decode_equipped_attachments(r: &mut Reader<'_>) -> Result<[String; 5], ProtocolError> {
+    Ok([
+        r.read_str_max("equipped_attachment", MAX_ATTACH_ID_LEN)?,
+        r.read_str_max("equipped_attachment", MAX_ATTACH_ID_LEN)?,
+        r.read_str_max("equipped_attachment", MAX_ATTACH_ID_LEN)?,
+        r.read_str_max("equipped_attachment", MAX_ATTACH_ID_LEN)?,
+        r.read_str_max("equipped_attachment", MAX_ATTACH_ID_LEN)?,
+    ])
 }
 
 fn validate_charge_index(value: u8) -> Result<u8, ProtocolError> {
@@ -2083,6 +2339,23 @@ impl Writer {
         Ok(())
     }
 
+    fn write_bytes_u8(
+        &mut self,
+        field: &'static str,
+        bytes: &[u8],
+        max: usize,
+    ) -> Result<(), ProtocolError> {
+        let len = bytes.len();
+        if len > max {
+            return Err(ProtocolError::LimitExceeded { field, len, max });
+        }
+        let len_u8 =
+            u8::try_from(len).map_err(|_| ProtocolError::LimitExceeded { field, len, max })?;
+        self.write_u8(len_u8);
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
     fn write_opt<T>(
         &mut self,
         opt: Option<T>,
@@ -2264,6 +2537,14 @@ impl<'a> Reader<'a> {
 
     fn read_bytes(&mut self, field: &'static str, max: usize) -> Result<Vec<u8>, ProtocolError> {
         let len = usize::from(self.read_u16()?);
+        if len > max {
+            return Err(ProtocolError::LimitExceeded { field, len, max });
+        }
+        Ok(self.read_slice(len)?.to_vec())
+    }
+
+    fn read_bytes_u8(&mut self, field: &'static str, max: usize) -> Result<Vec<u8>, ProtocolError> {
+        let len = usize::from(self.read_u8()?);
         if len > max {
             return Err(ProtocolError::LimitExceeded { field, len, max });
         }

@@ -30,6 +30,8 @@ import com.sector0.client.protocol.Sector0Messages.JammedBand;
 import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.LrfPing;
+import com.sector0.client.protocol.Sector0Messages.MagPackAction;
+import com.sector0.client.protocol.Sector0Messages.MagPackSessionSync;
 import com.sector0.client.protocol.Sector0Messages.ManualQuadrantInput;
 import com.sector0.client.protocol.Sector0Messages.MapBlip;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
@@ -42,6 +44,9 @@ import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.PlayerStanceRequest;
+import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
@@ -78,6 +83,15 @@ import com.sector0.client.protocol.Sector0Messages.VehicleInput;
 import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.protocol.Sector0Messages.WeaponActionRequest;
+import com.sector0.client.protocol.Sector0Messages.WeaponAttachSwapRequest;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletBounce;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletImpact;
+import com.sector0.client.protocol.Sector0Messages.WeaponFireRequest;
+import com.sector0.client.protocol.Sector0Messages.WeaponHitFeedback;
+import com.sector0.client.protocol.Sector0Messages.WeaponObstructionSync;
+import com.sector0.client.protocol.Sector0Messages.WeaponShotBroadcast;
+import com.sector0.client.protocol.Sector0Messages.WeaponStateSync;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
 import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
 import io.netty.buffer.Unpooled;
@@ -286,6 +300,9 @@ class Sector0CodecTest {
 		assertEquals(1 << 1, Sector0Flags.CREW_GUNNER);
 		assertEquals(1 << 2, Sector0Flags.CREW_LOADER);
 		assertEquals(1 << 3, Sector0Flags.CREW_COMMANDER);
+		assertEquals(60, Sector0Limits.MAX_MAG_ROUNDS);
+		assertEquals(48, Sector0Limits.MAX_ATTACH_ID_LEN);
+		assertEquals(48, Sector0Limits.MAX_WEAPON_ID_LEN);
 	}
 
 	@Test
@@ -1892,5 +1909,226 @@ class Sector0CodecTest {
 		String goldenDecalHex = "00020f0000000e00067475727265743f0000003fa00000bf400000000000003f000000bf5db3d742f00000013e800000be000000bf76000001";
 		assertEquals(goldenDecalHex, hex.formatHex(Sector0Codec.encodeServer(goldenDecal)), "0x0F golden hex parity");
 		assertEquals(goldenDecal, Sector0Codec.decodeServer(hex.parseHex(goldenDecalHex)));
+	}
+
+	@Test
+	void roundtripsAllFirearmsAndStanceMessages0x30To0x37WithRustGoldenHex() throws Exception {
+		List<ClientMessage> clientCases = List.of(
+			new WeaponFireRequest(42, new double[] {10.5, 65.25, -20.0}, new float[] {0.0f, 0.25f, -1.0f}, true, false, 0x1A),
+			new WeaponFireRequest(0xFFFF_FFFF, new double[] {-512.75, -60.0, 1024.125}, new float[] {0.5f, -0.5f, 0.707f}, false, true, 255),
+			new WeaponActionRequest(0, (byte) -1),
+			new WeaponActionRequest(6, (byte) 12),
+			new WeaponAttachSwapRequest(0, 4, (byte) -1),
+			new WeaponAttachSwapRequest(8, 0, (byte) 24),
+			new MagPackAction(3, 5, 12),
+			new MagPackAction(4, 0, 35),
+			new PlayerStanceRequest(2, true),
+			new PlayerStanceRequest(0, false),
+			new WeaponObstructionSync(180, 255, 0x0B)
+		);
+
+		for (ClientMessage msg : clientCases) {
+			byte[] bytes = Sector0Codec.encodeClient(msg);
+			assertTrue(bytes.length <= Sector0Limits.MAX_SERVERBOUND_FRAME);
+			assertEquals(msg, Sector0Codec.decodeClient(bytes));
+			for (int len = 0; len < bytes.length; len++) {
+				byte[] prefix = Arrays.copyOf(bytes, len);
+				assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(prefix));
+			}
+			byte[] trailing = Arrays.copyOf(bytes, bytes.length + 1);
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(trailing));
+		}
+
+		byte[] maxRounds = new byte[Sector0Limits.MAX_MAG_ROUNDS];
+		for (int i = 0; i < maxRounds.length; i++) {
+			maxRounds[i] = (byte) ((i % 2 == 0) ? 1 : 0xFF);
+		}
+		List<ServerMessage> serverCases = List.of(
+			new WeaponStateSync(
+				"ak12_2023", 1, "mag_ak12_30", 29, 30, 2, 3, false, 48, 1, 1250,
+				List.of("1p87", "dtk", "", "perst4", "mag_ak12_30"), 0
+			),
+			new WeaponStateSync(
+				"m4a1_block2", 0, "", 60, 60, 0, 0, true, 255, 3, 65535,
+				List.of("acog_ta31", "rc2_suppressor", "tangodown_grip", "peq15", "mag_stanag_60"), 4
+			),
+			new WeaponShotBroadcast(
+				101, 1, 2, 3, true,
+				new double[] {12.5, 66.0, -40.25},
+				new float[] {0.0f, 12.5f, -830.0f},
+				192
+			),
+			new WeaponBulletImpact(
+				new double[] {1.0, 2.0, -4.0},
+				new float[] {0.0f, 1.0f, 0.0f},
+				3, 2, true,
+				Optional.of(new double[] {1.5, 2.0, -4.5}),
+				false
+			),
+			new WeaponBulletImpact(
+				new double[] {14.25, 64.5, -88.0},
+				new float[] {-1.0f, 0.0f, 0.0f},
+				5, 1, false,
+				Optional.empty(),
+				true
+			),
+			new WeaponBulletBounce(
+				new double[] {22.0, 64.25, -55.5},
+				new float[] {0.0f, 1.0f, 0.0f},
+				new float[] {120.5f, 45.25f, -480.0f},
+				4, 2, 2
+			),
+			new MagPackSessionSync(
+				true, 5, 12, "mag_pmag_30", 30,
+				new byte[] {1, 1, 2, 3},
+				2, 26, 30, 0
+			),
+			new MagPackSessionSync(
+				false, 0, 0, "mag_ak12_60", 60,
+				maxRounds,
+				0, 0, 30, 2
+			),
+			new PlayerStanceSync(202, 2, 420, true),
+			new PlayerWeaponVisualSync(
+				101, "ak12_2023",
+				List.of("1p87", "pbs_suppressor", "rk1", "perst4", "mag_ak12_30"),
+				0x09, 96, 240, 64, true
+			),
+			new WeaponHitFeedback(303, 1, true, true)
+		);
+
+		for (ServerMessage msg : serverCases) {
+			byte[] bytes = Sector0Codec.encodeServer(msg);
+			assertTrue(bytes.length <= Sector0Limits.MAX_CLIENTBOUND_FRAME);
+			assertEquals(msg, Sector0Codec.decodeServer(bytes));
+			for (int len = 0; len < bytes.length; len++) {
+				byte[] prefix = Arrays.copyOf(bytes, len);
+				assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(prefix));
+			}
+			byte[] trailing = Arrays.copyOf(bytes, bytes.length + 1);
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(trailing));
+		}
+
+		// Cross-language golden hex vectors mirrored verbatim in crates/sector0_protocol/tests/wire_roundtrip.rs.
+		HexFormat hex = HexFormat.of();
+
+		WeaponFireRequest goldenFire = new WeaponFireRequest(
+			42, new double[] {10.5, 65.25, -20.0}, new float[] {0.0f, 0.25f, -1.0f}, true, false, 0x1A
+		);
+		String goldenFireHex = "0002300000002a40250000000000004050500000000000c034000000000000000000003e800000bf80000001001a";
+		assertEquals(goldenFireHex, hex.formatHex(Sector0Codec.encodeClient(goldenFire)), "C2S 0x30 golden hex parity");
+		assertEquals(goldenFire, Sector0Codec.decodeClient(hex.parseHex(goldenFireHex)));
+
+		WeaponActionRequest goldenAction = new WeaponActionRequest(0, (byte) -1);
+		String goldenActionHex = "00023100ff";
+		assertEquals(goldenActionHex, hex.formatHex(Sector0Codec.encodeClient(goldenAction)), "C2S 0x31 golden hex parity");
+		assertEquals(goldenAction, Sector0Codec.decodeClient(hex.parseHex(goldenActionHex)));
+
+		WeaponStateSync goldenState = new WeaponStateSync(
+			"ak12_2023", 1, "mag_ak12_30", 29, 30, 2, 3, false, 48, 1, 1250,
+			List.of("1p87", "dtk", "", "perst4", "mag_ak12_30"), 0
+		);
+		String goldenStateHex = "0002300009616b31325f3230323301000b6d61675f616b31325f33301d1e020300300104e2000431703837000364746b00000006706572737434000b6d61675f616b31325f333000";
+		assertEquals(goldenStateHex, hex.formatHex(Sector0Codec.encodeServer(goldenState)), "S2C 0x30 golden hex parity");
+		assertEquals(goldenState, Sector0Codec.decodeServer(hex.parseHex(goldenStateHex)));
+
+		WeaponBulletImpact goldenImpact = new WeaponBulletImpact(
+			new double[] {1.0, 2.0, -4.0},
+			new float[] {0.0f, 1.0f, 0.0f},
+			3, 2, true,
+			Optional.of(new double[] {1.5, 2.0, -4.5}),
+			false
+		);
+		String goldenImpactHex = "0002323ff00000000000004000000000000000c010000000000000000000003f80000000000000030201013ff80000000000004000000000000000c01200000000000000";
+		assertEquals(goldenImpactHex, hex.formatHex(Sector0Codec.encodeServer(goldenImpact)), "S2C 0x32 golden hex parity");
+		assertEquals(goldenImpact, Sector0Codec.decodeServer(hex.parseHex(goldenImpactHex)));
+
+		MagPackSessionSync goldenMagPack = new MagPackSessionSync(
+			true, 5, 12, "mag_pmag_30", 30,
+			new byte[] {1, 1, 2, 3},
+			2, 26, 30, 0
+		);
+		String goldenMagPackHex = "00023401050c000b6d61675f706d61675f33301e0401010203021a1e00";
+		assertEquals(goldenMagPackHex, hex.formatHex(Sector0Codec.encodeServer(goldenMagPack)), "S2C 0x34 golden hex parity");
+		assertEquals(goldenMagPack, Sector0Codec.decodeServer(hex.parseHex(goldenMagPackHex)));
+	}
+
+	@Test
+	void rejectsMalformedFirearmsAndStanceFrames0x30To0x37() throws Exception {
+		// Unused discriminants beyond defined ranges remain rejected.
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, 0x36}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x02, 0x38}));
+
+		// Non-finite floats on encode & mutated wire decode.
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new WeaponFireRequest(1, new double[] {0.0, Double.NaN, 0.0}, new float[] {0f, 0f, -1f}, false, false, 0)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new WeaponFireRequest(1, new double[] {0.0, 0.0, 0.0}, new float[] {0f, 0f, Float.POSITIVE_INFINITY}, false, false, 0)
+		));
+		byte[] validFire = Sector0Codec.encodeClient(
+			new WeaponFireRequest(1, new double[] {1.0, 2.0, 3.0}, new float[] {0f, 0f, -1f}, false, false, 0)
+		);
+		byte[] rawNanMuzzle = validFire.clone();
+		ByteBuffer.wrap(rawNanMuzzle, 7, 8).order(ByteOrder.BIG_ENDIAN).putDouble(Double.NaN);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(rawNanMuzzle));
+		byte[] rawInfDir = validFire.clone();
+		ByteBuffer.wrap(rawInfDir, 31, 4).order(ByteOrder.BIG_ENDIAN).putFloat(Float.NEGATIVE_INFINITY);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(rawInfDir));
+		byte[] rawBadBool = validFire.clone();
+		rawBadBool[43] = 2;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(rawBadBool));
+
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new WeaponShotBroadcast(1, 0, 0, 1, false, new double[] {Double.POSITIVE_INFINITY, 0.0, 0.0}, new float[] {0f, 0f, -800f}, 0)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new WeaponBulletImpact(new double[3], new float[] {0f, 1f, 0f}, 1, 1, true, Optional.of(new double[] {0.0, Double.NaN, 0.0}), false)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new WeaponBulletBounce(new double[3], new float[] {0f, 1f, 0f}, new float[] {0f, Float.NaN, 0f}, 1, 1, 1)
+		));
+
+		// Unknown action / slot_kind / op / stance tags on encode & decode.
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new WeaponActionRequest(7, (byte) -1)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, 0x31, 0x07, (byte) 0xFF}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new WeaponAttachSwapRequest(0, 5, (byte) -1)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, 0x32, 0x00, 0x05, (byte) 0xFF}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new MagPackAction(5, 0, 1)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, 0x33, 0x05, 0x00, 0x01}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(new PlayerStanceRequest(3, false)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, 0x34, 0x03, 0x00}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new PlayerStanceSync(7, 3, 200, false)));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x02, 0x35, 0x00, 0x00, 0x00, 0x07, 0x03, 0x00, (byte) 0xC8, 0x00}));
+
+		// Magazine rounds > 60 & mag_count / mag_cap > 60 (encode & decode).
+		byte[] overRounds = new byte[Sector0Limits.MAX_MAG_ROUNDS + 1];
+		Arrays.fill(overRounds, (byte) 1);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new MagPackSessionSync(true, 1, 2, "mag_ak12_60", 60, overRounds, 1, 10, 30, 0)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
+			new byte[] {0x00, 0x02, 0x34, 0x01, 0x01, 0x02, 0x00, 0x01, 'm', 60, 61}
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new MagPackSessionSync(true, 1, 2, "mag", 61, new byte[0], 1, 10, 30, 0)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new WeaponStateSync("ak12_2023", 1, "mag", 61, 60, 0, 0, false, 0, 0, 0, List.of("", "", "", "", ""), 0)
+		));
+
+		// Overlong weapon_id / equipped_attachment (> 48 bytes).
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new WeaponStateSync("w".repeat(Sector0Limits.MAX_WEAPON_ID_LEN + 1), 1, "mag", 30, 30, 0, 0, false, 0, 0, 0, List.of("", "", "", "", ""), 0)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new WeaponStateSync("ak12_2023", 1, "mag", 30, 30, 0, 0, false, 0, 0, 0, List.of("", "", "a".repeat(Sector0Limits.MAX_ATTACH_ID_LEN + 1), "", ""), 0)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new PlayerWeaponVisualSync(1, "ak12_2023", List.of("", "", "", "", "x".repeat(Sector0Limits.MAX_ATTACH_ID_LEN + 1)), 0, 0, 0, 0, false)
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
+			new byte[] {0x00, 0x02, 0x30, 0x00, 49}
+		));
 	}
 }
