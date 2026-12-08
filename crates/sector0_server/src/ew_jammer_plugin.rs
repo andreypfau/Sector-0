@@ -241,6 +241,85 @@ impl EwJammerRegistry {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_system_vehicle_jammer(
+        &mut self,
+        vehicle_entity: Entity,
+        vehicle_id: u32,
+        team_id: u8,
+        spec: &VehicleSpec,
+        geo: &GeoModel,
+        vehicle: &Vehicle,
+        mode: EwJamMode,
+    ) -> u32 {
+        let bones = compute_vehicle_bones(geo, spec, vehicle);
+        let probe_eye = vehicle.chassis.pos + DVec3::Y * 4.5;
+        let hit = raycast_vehicle_surface(
+            spec,
+            geo,
+            vehicle_entity,
+            vehicle,
+            probe_eye,
+            DVec3::NEG_Y,
+            5.0,
+        );
+        let (bone_name, world_pos, world_normal, local_pos, local_normal) = match hit {
+            Some(h) => (
+                h.bone_name,
+                h.world_pos,
+                h.world_normal,
+                h.local_pos,
+                h.local_normal,
+            ),
+            None => {
+                let fallback_bone = if bones.get("turret_shell").is_some() {
+                    "turret_shell"
+                } else {
+                    "hull_body"
+                };
+                let world_p = vehicle.chassis.pos + DVec3::Y * 2.4;
+                let local_p = bones
+                    .world_to_bone_local(fallback_bone, world_p)
+                    .unwrap_or([0.0, 2.4, 0.0]);
+                (
+                    fallback_bone.to_owned(),
+                    world_p,
+                    Vec3::Y,
+                    local_p,
+                    [0.0, 1.0, 0.0],
+                )
+            }
+        };
+        let using_generator =
+            (vehicle.damage.state_flags() & (FLAG_ENGINE_DISABLED | FLAG_KNOCKED_OUT)) == 0;
+        let id = self.alloc_id();
+        self.jammers.push(EwJammerRecord {
+            jammer_id: id,
+            owner_entity: Entity::PLACEHOLDER,
+            owner_entity_id: 0,
+            team_id,
+            placement: PlacementMode::VehicleMounted,
+            active: true,
+            mode,
+            center_freq_khz: EW_DEFAULT_FREQ_KHZ,
+            pos: world_pos,
+            yaw_rad: vehicle.turret.yaw_rad,
+            world_normal,
+            attach_vehicle_entity: Some(vehicle_entity),
+            attach_vehicle_id: vehicle_id,
+            attach_bone: bone_name,
+            attach_local_pos: local_pos,
+            attach_local_normal: local_normal,
+            battery_s: EW_VEHICLE_BACKUP_BATTERY_S,
+            using_generator,
+            hp: EW_JAMMER_MAX_HP,
+            just_destroyed: false,
+            destroyed_sync_sent: false,
+        });
+        self.dirty = true;
+        id
+    }
+
     pub fn jammers(&self) -> &[EwJammerRecord] {
         &self.jammers
     }

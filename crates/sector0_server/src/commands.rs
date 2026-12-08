@@ -42,7 +42,8 @@ use crate::ballistics_plugin::detach_vehicle_turret;
 
 use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks, restore_sector_blocks};
 use crate::equipment_items::{
-    ALL_EQUIPMENT_ITEM_IDS, EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, ITEM_ID_TACTICAL_RADIO,
+    ALL_EQUIPMENT_ITEM_IDS, EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME,
+    ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_TACTICAL_RADIO,
     canonical_equipment_id, equipment_display_name, give_equipment_item,
     give_equipment_item_with_count,
 };
@@ -54,9 +55,13 @@ use crate::npc_plugin::{
     PROVING_GROUND_NPC_SPAWNS, RagdollNpc, spawn_proving_ground_npcs, spawn_ragdoll_npc,
 };
 use crate::proving_ground::{
-    PLAYER_ABRAMS_SPAWN, ProvingGroundState, SUPPLY_PAD_POS, SupplyZones, TARGET_ABRAMS_SPAWN,
+    GROUND_SURFACE_Y, PLAYER_ABRAMS_SPAWN, ProvingGroundState, SUPPLY_PAD_POS, SupplyZones,
+    TARGET_ABRAMS_SPAWN,
 };
 use crate::radio_plugin::RadioServerState;
+use crate::uav_plugin::{
+    UavCatalog, UavRegistry, spawn_launcher_for_command, spawn_strike_uav_for_command,
+};
 use crate::vehicle_plugin::{
     McrsWorldVoxelQuery, NextIds, Vehicle, VehicleCatalog, VehicleIndex, VehicleOccupant,
     spawn_vehicle_with_team,
@@ -73,6 +78,16 @@ const RADIO_FREQ_MHZ_ARG: FloatArgument = FloatArgument {
 };
 
 const UAV_GIVE_COUNT_ARG: IntegerArgument = IntegerArgument { min: 1, max: 64 };
+
+const UAV_COORD_ARG: FloatArgument = FloatArgument {
+    min: -30_000.0,
+    max: 30_000.0,
+};
+
+const UAV_ALT_ARG: FloatArgument = FloatArgument {
+    min: 20.0,
+    max: 500.0,
+};
 
 const AMMO_PRESETS: &[&str] = &[
     "apfsds",
@@ -151,6 +166,11 @@ enum S0Branch {
         item_id: &'static str,
         count: NodeId,
     },
+    UavSpawnLauncher(&'static str),
+    UavStrike {
+        has_alt: bool,
+    },
+    UavStatus,
 }
 
 #[derive(Clone, Copy)]
@@ -163,6 +183,9 @@ struct S0Command {
     radio_freq_mhz: ArgumentHandle<FloatArgument>,
     uav_give_item: ArgumentHandle<StringArgument>,
     uav_give_count: ArgumentHandle<IntegerArgument>,
+    uav_strike_x: ArgumentHandle<FloatArgument>,
+    uav_strike_z: ArgumentHandle<FloatArgument>,
+    uav_strike_alt: ArgumentHandle<FloatArgument>,
 }
 
 pub struct Sector0CommandsPlugin;
@@ -307,6 +330,26 @@ fn build_s0_command(
         let _ = r.literal(uav_give, item_id).runs(branch).id()?;
         let _ = r.arg(node, "count", UAV_GIVE_COUNT_ARG).runs(branch).id()?;
     }
+    let uav_spawn_l = r.literal(uav, "spawn_launcher").id()?;
+    let _ = r
+        .literal(uav_spawn_l, "shahed")
+        .runs(S0Branch::UavSpawnLauncher(ITEM_ID_SHAHED_LAUNCHER_RAIL))
+        .id()?;
+    let _ = r
+        .literal(uav_spawn_l, "lancet")
+        .runs(S0Branch::UavSpawnLauncher(ITEM_ID_LANCET_3_CATAPULT))
+        .id()?;
+    let uav_strike = r.literal(uav, "strike").id()?;
+    let uav_strike_x = r.arg(uav_strike, "x", UAV_COORD_ARG).id()?;
+    let uav_strike_z = r
+        .arg(uav_strike_x, "z", UAV_COORD_ARG)
+        .runs(S0Branch::UavStrike { has_alt: false })
+        .id()?;
+    let uav_strike_alt = r
+        .arg(uav_strike_z, "alt", UAV_ALT_ARG)
+        .runs(S0Branch::UavStrike { has_alt: true })
+        .id()?;
+    let _ = r.literal(uav, "status").runs(S0Branch::UavStatus).id()?;
     Ok(S0Command {
         spawn_id,
         target_id,
@@ -316,6 +359,9 @@ fn build_s0_command(
         radio_freq_mhz,
         uav_give_item,
         uav_give_count,
+        uav_strike_x,
+        uav_strike_z,
+        uav_strike_alt,
     })
 }
 
@@ -338,6 +384,8 @@ type S0PlayerQuery<'w, 's> = Query<
 struct S0RadioWorld<'w, 's> {
     radio_state: Option<ResMut<'w, RadioServerState>>,
     jammer_registry: Option<Res<'w, EwJammerRegistry>>,
+    uav_registry: Option<ResMut<'w, UavRegistry>>,
+    uav_catalog: Option<Res<'w, UavCatalog>>,
     custom_data: Query<'w, 's, &'static CustomData>,
     counts: Query<'w, 's, &'static Count>,
     table: Option<Res<'w, ItemTable>>,
@@ -1170,6 +1218,136 @@ fn run_s0_command(
             );
             Ok(i32::from(count))
         }
+        S0Branch::UavSpawnLauncher(spec_id) => {
+            let (Some(uav_reg), Some(uav_cat)) = (
+                radio.uav_registry.as_deref_mut(),
+                radio.uav_catalog.as_deref(),
+            ) else {
+                return Err(CommandFailure(Text::text(
+                    "Подсистема БПЛА не инициализирована",
+                )));
+            };
+            let (owner_ent, owner_net, pos, yaw) = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
+                .map_or_else(
+                    || {
+                        (
+                            None,
+                            0,
+                            glam::DVec3::from_array(PLAYER_ABRAMS_SPAWN)
+                                + glam::DVec3::new(0.0, 0.0, -6.0),
+                            0.0_f32,
+                        )
+                    },
+                    |(pe, o, tf, _, _, _, _)| {
+                        let mc_yaw = tf.rotation.yaw().to_radians();
+                        let pos = glam::DVec3::new(
+                            tf.translation.x - f64::from(mc_yaw.sin()) * 5.0,
+                            tf.translation.y,
+                            tf.translation.z + f64::from(mc_yaw.cos()) * 5.0,
+                        );
+                        (
+                            Some(pe),
+                            player_network_id(o.0) as u32,
+                            pos,
+                            std::f32::consts::PI - mc_yaw,
+                        )
+                    },
+                );
+            let Some(lid) = spawn_launcher_for_command(
+                uav_reg,
+                uav_cat,
+                owner_ent,
+                owner_net,
+                spec_id,
+                pos,
+                yaw,
+                TEAM_FRIENDLY,
+                true,
+                &mut world.packets,
+                &sessions,
+            ) else {
+                return Err(CommandFailure::failed());
+            };
+            let display = uav_cat
+                .get_launcher(spec_id)
+                .map_or(spec_id, |l| l.display_name.as_str());
+            output.success(
+                &call.invocation,
+                format!("Развёрнута ПУ: {display} #{lid}").into_text(),
+                Feedback::Source,
+            );
+            Ok(lid as i32)
+        }
+        S0Branch::UavStrike { has_alt } => {
+            let (Some(uav_reg), Some(uav_cat)) = (
+                radio.uav_registry.as_deref_mut(),
+                radio.uav_catalog.as_deref(),
+            ) else {
+                return Err(CommandFailure(Text::text(
+                    "Подсистема БПЛА не инициализирована",
+                )));
+            };
+            let x = f64::from(context.arg(&call.invocation, call.command.uav_strike_x)?);
+            let z = f64::from(context.arg(&call.invocation, call.command.uav_strike_z)?);
+            let alt = if has_alt {
+                context.arg(&call.invocation, call.command.uav_strike_alt)?
+            } else {
+                120.0
+            };
+            let (owner_ent, owner_net) = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
+                .map_or((None, 0), |(pe, o, _, _, _, _, _)| {
+                    (Some(pe), player_network_id(o.0) as u32)
+                });
+            let Some(uav_id) = spawn_strike_uav_for_command(
+                uav_reg,
+                uav_cat,
+                owner_ent,
+                owner_net,
+                TEAM_FRIENDLY,
+                [x, z],
+                alt,
+                f64::from(GROUND_SURFACE_Y),
+                &mut world.packets,
+                &sessions,
+            ) else {
+                return Err(CommandFailure(Text::text(
+                    "Не удалось запустить ударный БПЛА (лимит активных БПЛА)",
+                )));
+            };
+            output.success(
+                &call.invocation,
+                format!("Запущен ударный БПЛА #{uav_id} к ({x:.1}, {z:.1}) на высоте {alt:.0} м")
+                    .into_text(),
+                Feedback::SourceAndOperators,
+            );
+            Ok(uav_id as i32)
+        }
+        S0Branch::UavStatus => {
+            let Some(uav_reg) = radio.uav_registry.as_deref() else {
+                return Err(CommandFailure(Text::text(
+                    "Подсистема БПЛА не инициализирована",
+                )));
+            };
+            let active_launchers = uav_reg.launchers.iter().filter(|l| !l.despawned).count();
+            let active_uavs = uav_reg.active_uavs.len();
+            let live_cams = uav_reg.live_cameras.len();
+            let fiber_count = uav_reg
+                .active_uavs
+                .iter()
+                .filter(|u| u.fiber_track.as_ref().is_some_and(|f| !f.snapped))
+                .count();
+            output.success(
+                &call.invocation,
+                format!(
+                    "БПЛА активных: {active_uavs}, ПУ: {active_launchers}, живых камер: {live_cams}, оптоволокно: {fiber_count}"
+                )
+                .into_text(),
+                Feedback::Source,
+            );
+            Ok(active_uavs as i32)
+        }
     }
 }
 
@@ -1451,6 +1629,11 @@ mod tests {
             "s0 uav give fpv_goggles",
             "s0 uav give uav_battery 3",
             "s0 uav give unknown_xyz",
+            "s0 uav spawn_launcher shahed",
+            "s0 uav spawn_launcher lancet",
+            "s0 uav strike 0 -40",
+            "s0 uav strike 0 -40 120",
+            "s0 uav status",
         ] {
             let parsed = graph.parse(cmd, 0, &source, &mut scratch);
             assert!(
@@ -1458,5 +1641,13 @@ mod tests {
                 "expected `{cmd}` to parse cleanly"
             );
         }
+        assert_eq!(
+            suggest(&graph, "s0 uav "),
+            vec!["give", "spawn_launcher", "status", "strike"]
+        );
+        assert_eq!(
+            suggest(&graph, "s0 uav spawn_launcher "),
+            vec!["lancet", "shahed"]
+        );
     }
 }

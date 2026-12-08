@@ -7,6 +7,7 @@ use bevy_ecs::message::MessageWriter;
 use bevy_ecs::prelude::{
     Commands, IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With,
 };
+use bevy_ecs::system::SystemParam;
 use glam::DVec3;
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
@@ -18,15 +19,23 @@ use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_voxel::{BlockPos, SectionPos};
+use sector0_radio::EwJamMode;
 
 use crate::add_dimension_scoped_plugin;
+use crate::equipment_items::ITEM_ID_SHAHED_LAUNCHER_RAIL;
+use crate::ew_jammer_plugin::EwJammerRegistry;
 use crate::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
 use crate::npc_plugin::spawn_proving_ground_npcs;
-use crate::vehicle_plugin::{NextIds, VehicleCatalog, VehicleIndex, spawn_vehicle_with_team};
+use crate::uav_plugin::{UavCatalog, UavRegistry, spawn_launcher_for_command};
+use crate::vehicle_plugin::{
+    NextIds, Vehicle, VehicleCatalog, VehicleIndex, spawn_vehicle_with_team,
+};
 
 pub const GROUND_SURFACE_Y: i32 = -60;
 pub const PLAYER_ABRAMS_SPAWN: [f64; 3] = [0.0, -60.0, 8.0];
 pub const TARGET_ABRAMS_SPAWN: [f64; 3] = [0.0, -60.0, -40.0];
+pub const SHAHED_LAUNCHER_SPAWN: [f64; 3] = [-14.0, GROUND_SURFACE_Y as f64, 6.0];
+pub const QA_EW_TANK_SPAWN: [f64; 3] = [-24.0, GROUND_SURFACE_Y as f64, -58.0];
 pub const SUPPLY_PAD_POS: [f64; 3] = [14.0, GROUND_SURFACE_Y as f64, 8.0];
 
 pub const FENCE_X_RANGE: RangeInclusive<i32> = -20..=-10;
@@ -51,6 +60,24 @@ pub struct ProvingGroundState {
     pub initialized: bool,
     pub player_vehicle_id: Option<u32>,
     pub target_vehicle_id: Option<u32>,
+    pub shahed_launcher_id: Option<u32>,
+    pub qa_ew_vehicle_id: Option<u32>,
+    pub qa_ew_jammer_id: Option<u32>,
+}
+
+/// Gates the QA enemy EW tank fixture so dedicated baseline E2E suites start jammer-free.
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct ProvingGroundQaEw(pub bool);
+
+#[derive(Clone, Default)]
+pub struct EnableProvingGroundQaEwPlugin;
+
+impl Plugin for EnableProvingGroundQaEwPlugin {
+    fn build(&self, app: &mut App) {
+        add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
+            sub_app.insert_resource(ProvingGroundQaEw(true));
+        });
+    }
 }
 
 #[derive(Clone, Default)]
@@ -60,10 +87,18 @@ impl Plugin for Sector0ProvingGroundPlugin {
     fn build(&self, app: &mut App) {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.init_resource::<ProvingGroundState>();
+            sub_app.init_resource::<ProvingGroundQaEw>();
             sub_app.init_resource::<SupplyZones>();
             sub_app.add_systems(
                 FixedUpdate,
-                initialize_proving_ground.in_set(TickSet::Simulate),
+                (
+                    initialize_proving_ground,
+                    bevy_ecs::prelude::ApplyDeferred,
+                    mount_proving_ground_qa_jammer,
+                )
+                    .chain()
+                    .in_set(TickSet::Simulate)
+                    .before(crate::ew_jammer_plugin::step_ew_jammers),
             );
         });
     }
@@ -115,6 +150,47 @@ pub fn proving_ground_structure_blocks() -> Vec<([i32; 3], &'static str)> {
     ops
 }
 
+#[derive(SystemParam)]
+struct ProvingGroundQaParams<'w> {
+    qa_ew: Res<'w, ProvingGroundQaEw>,
+    uav_catalog: Option<Res<'w, UavCatalog>>,
+    uav_registry: Option<ResMut<'w, UavRegistry>>,
+}
+
+fn mount_proving_ground_qa_jammer(
+    qa_ew: Res<ProvingGroundQaEw>,
+    mut state: ResMut<ProvingGroundState>,
+    index: Res<VehicleIndex>,
+    catalog: Res<VehicleCatalog>,
+    vehicles: Query<&Vehicle>,
+    mut ew_jammers: Option<ResMut<EwJammerRegistry>>,
+) {
+    if !qa_ew.0 || !state.initialized || state.qa_ew_jammer_id.is_some() {
+        return;
+    }
+    let (Some(veh_id), Some(ew_reg)) = (state.qa_ew_vehicle_id, ew_jammers.as_deref_mut()) else {
+        return;
+    };
+    let Some(&v_ent) = index.0.get(&veh_id) else {
+        return;
+    };
+    let Ok(v) = vehicles.get(v_ent) else {
+        return;
+    };
+    let (Some(vspec), Some(geo)) = (catalog.get(&v.spec_id), catalog.geo(&v.spec_id)) else {
+        return;
+    };
+    state.qa_ew_jammer_id = Some(ew_reg.mount_system_vehicle_jammer(
+        v_ent,
+        veh_id,
+        v.team_id,
+        vspec,
+        geo,
+        v,
+        EwJamMode::UavOnly,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn initialize_proving_ground(
     dimension: Single<Entity, With<Dimension>>,
@@ -125,6 +201,7 @@ fn initialize_proving_ground(
     catalog: Res<VehicleCatalog>,
     mut next_ids: ResMut<NextIds>,
     mut index: ResMut<VehicleIndex>,
+    mut qa: ProvingGroundQaParams<'_>,
     mut sets: MessageWriter<BlockSetRequest>,
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
@@ -193,6 +270,37 @@ fn initialize_proving_ground(
         FRAC_PI_2,
         TEAM_ENEMY,
     );
+    if let (Some(uav_reg), Some(uav_cat)) =
+        (qa.uav_registry.as_deref_mut(), qa.uav_catalog.as_deref())
+    {
+        state.shahed_launcher_id = spawn_launcher_for_command(
+            uav_reg,
+            uav_cat,
+            None,
+            0,
+            ITEM_ID_SHAHED_LAUNCHER_RAIL,
+            DVec3::from_array(SHAHED_LAUNCHER_SPAWN),
+            0.0,
+            TEAM_FRIENDLY,
+            true,
+            &mut packets,
+            &sessions,
+        );
+    }
+    if qa.qa_ew.0 {
+        state.qa_ew_vehicle_id = spawn_vehicle_with_team(
+            &mut commands,
+            &catalog,
+            &mut next_ids,
+            &mut index,
+            &mut packets,
+            &sessions,
+            "t90m_proryv",
+            DVec3::from_array(QA_EW_TANK_SPAWN),
+            std::f32::consts::PI,
+            TEAM_ENEMY,
+        );
+    }
     let _ = spawn_proving_ground_npcs(&mut commands, &mut next_ids, &mut packets, &sessions);
     state.initialized = true;
 }
