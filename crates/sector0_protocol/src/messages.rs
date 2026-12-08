@@ -211,13 +211,14 @@ impl TryFrom<u8> for LifeStateKind {
     }
 }
 
-/// Ragdoll dismemberment severity on instant death.
+/// Ragdoll dismemberment severity on instant death or post-mortem trauma.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DismembermentKind {
     IntactRagdoll = 0,
     ZoneDestroyed = 1,
     FullBlastScatter = 2,
+    Crushed = 3,
 }
 
 impl TryFrom<u8> for DismembermentKind {
@@ -228,6 +229,7 @@ impl TryFrom<u8> for DismembermentKind {
             0 => Ok(Self::IntactRagdoll),
             1 => Ok(Self::ZoneDestroyed),
             2 => Ok(Self::FullBlastScatter),
+            3 => Ok(Self::Crushed),
             _ => Err(ProtocolError::InvalidTag {
                 field: "dismemberment_kind",
                 value,
@@ -355,6 +357,11 @@ pub enum ClientMessage {
     EwJammerMountAction(EwJammerMountActionMsg),
     RadioUdpAuthRequest(RadioUdpAuthRequestMsg),
     StrategicViewCenter(StrategicViewCenterMsg),
+    MedicalSessionRequest(MedicalSessionRequestMsg),
+    MedicalActionCommit(MedicalActionCommitMsg),
+    ProvisionConsumeAction(ProvisionConsumeActionMsg),
+    MedicalInspectQuery(MedicalInspectQueryMsg),
+    MedicalRespawnRequest,
 }
 
 /// Server-to-client messages on `sector0:v1`.
@@ -388,6 +395,11 @@ pub enum ServerMessage {
     RadioSpectrumSnapshot(RadioSpectrumSnapshotMsg),
     RadioScanResult(RadioScanResultMsg),
     EwJammerRadioSync(EwJammerRadioSyncMsg),
+    MedicalDetailedState(MedicalDetailedStateMsg),
+    MedicalInspectSnapshot(MedicalInspectSnapshotMsg),
+    MedicalSessionAck(MedicalSessionAckMsg),
+    PeerMedicalVisualSync(PeerMedicalVisualSyncMsg),
+    CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1035,4 +1047,162 @@ pub struct EwJammerEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EwJammerRadioSyncMsg {
     pub jammers: Vec<EwJammerEntry>,
+}
+
+/// Wire DTO for a single localized wound on a 3D body zone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WoundWireEntry {
+    pub wound_id: u8,
+    /// `0=LightBleed, 1=HeavyBleed, 2=Fracture, 3=LodgedShrapnel, 4=Burn`.
+    pub kind: u8,
+    pub severity_01: f32,
+    /// `0=Front, 1=Back, 2=Outer, 3=Inner`.
+    pub surface_side: u8,
+    pub surface_u: f32,
+    pub surface_v: f32,
+}
+
+/// Wire DTO for one body zone's detailed health, surgical cap, dressings, and wounds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetailedZoneEntry {
+    pub zone: BodyZone,
+    pub hp: f32,
+    pub max_hp_cap: f32,
+    pub base_max_hp: f32,
+    pub dressings_mask: u8,
+    pub wounds: Vec<WoundWireEntry>,
+}
+
+/// Wire DTO for weapon & procedure handling modifiers derived from arm injuries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponModsWire {
+    pub aim_sway_mult: f32,
+    pub recoil_mult: f32,
+    pub ads_speed_mult: f32,
+    pub reload_speed_mult: f32,
+    pub med_procedure_speed_mult: f32,
+    /// Bit 0 = left_arm_impaired, bit 1 = right_arm_impaired.
+    pub impaired_arm_flags: u8,
+}
+
+/// Client request to open/close inspection or start/cancel a treatment session (`0x28`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MedicalSessionRequestMsg {
+    /// `0=OpenInspect, 1=Close, 2=StartProcedure, 3=CancelProcedure`.
+    pub action: u8,
+    /// `0=Self, 1=PlayerEntity, 2=RagdollNpc`.
+    pub target_kind: u8,
+    pub target_id: u32,
+    pub zone: BodyZone,
+    pub wound_id: u8,
+    pub item_slot: u8,
+    pub item_id: String,
+}
+
+/// Client incremental step commit inside an active medical treatment session (`0x29`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MedicalActionCommitMsg {
+    pub session_id: u32,
+    /// `0..=11` matching `sector0_medical::StepCommitKind`.
+    pub step_kind: u8,
+    pub step_index: u8,
+    /// Pill count `1..=6` or quantized syringe dose (`25/50/75/100`).
+    pub param_u8: u8,
+    pub zone: BodyZone,
+    pub wound_id: u8,
+}
+
+/// Client food/water consumption action (`0x2A`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionConsumeActionMsg {
+    /// `0=Start, 1=CommitPortion, 2=Cancel`.
+    pub action: u8,
+    pub item_slot: u8,
+    pub item_id: String,
+}
+
+/// Client on-demand request for a detailed injury snapshot of an ally or `RagdollNpc` (`0x2B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MedicalInspectQueryMsg {
+    /// `1=PlayerEntity, 2=RagdollNpc`.
+    pub target_kind: u8,
+    pub target_id: u32,
+}
+
+/// Owner-only detailed medical, metabolism, pharmacology, and limp snapshot (`0x28`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MedicalDetailedStateMsg {
+    pub entity_id: u32,
+    pub life_state: LifeStateKind,
+    pub bleedout_s: f32,
+    pub death_elapsed_s: f32,
+    /// `0=Normal, 1=KnockedDown, 2=GettingUp`.
+    pub posture: u8,
+    pub knockdown_impulse: [f32; 3],
+    pub energy: f32,
+    pub hydration: f32,
+    pub pain_01: f32,
+    pub effective_pain_01: f32,
+    pub painkiller_s: f32,
+    pub painkiller_strength: f32,
+    pub toxicity_01: f32,
+    pub nausea_01: f32,
+    pub adrenaline_s: f32,
+    pub vomit_event_seq: u16,
+    pub cough_event_seq: u16,
+    /// `0=None, 1=SingleLeft, 2=SingleRight, 3=BothLegs`.
+    pub limp_mode: u8,
+    pub movement_speed_mult: f32,
+    pub weapon_mods: WeaponModsWire,
+    pub zones: [DetailedZoneEntry; 7],
+}
+
+/// On-demand detailed injury snapshot of an inspected ally or `RagdollNpc` (`0x29`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MedicalInspectSnapshotMsg {
+    /// `1=PlayerEntity, 2=RagdollNpc`.
+    pub target_kind: u8,
+    pub target_id: u32,
+    pub life_state: LifeStateKind,
+    pub bleedout_s: f32,
+    pub pain_01: f32,
+    pub toxicity_01: f32,
+    pub zones: [DetailedZoneEntry; 7],
+}
+
+/// Server acknowledgement / rejection for medical sessions and step commits (`0x2A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MedicalSessionAckMsg {
+    pub session_id: u32,
+    /// `0=Accepted, 1=StepOk, 2=Completed, 3=Cancelled, 4=RejectedCabCramped, 5=RejectedBusy, 6=RejectedOutOfRange, 7=RejectedInvalidItem`.
+    pub status: u8,
+    pub required_steps: u8,
+    pub completed_steps: u8,
+}
+
+/// Nearby-peer third-person medical/provision animation, dressings, and knockdown sync (`0x2B`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerMedicalVisualSyncMsg {
+    pub entity_id: u32,
+    /// `0=None, 1=SelfBandage, 2=SelfInject, 3=SelfPills, 4=SelfSurgery, 5=SelfEatDrink, 6=TreatAllyKneel, 7=VomitBend`.
+    pub anim_kind: u8,
+    pub held_item_id: String,
+    pub target_kind: u8,
+    pub target_id: u32,
+    pub zone_dressings: [u8; 7],
+    /// `0=Normal, 1=KnockedDown, 2=GettingUp`.
+    pub posture: u8,
+    pub knockdown_impulse: [f32; 3],
+    pub event_seq: u16,
+}
+
+/// Post-mortem corpse crush / dismemberment update for a resting player corpse (`0x2C`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorpsePostMortemUpdateMsg {
+    pub corpse_id: u32,
+    pub owner_entity_id: u32,
+    pub posture: NpcPosture,
+    pub destroyed_zones_mask: u8,
+    pub impulse: [f32; 3],
+    pub event_seq: u16,
 }

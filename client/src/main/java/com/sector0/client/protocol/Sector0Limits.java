@@ -38,6 +38,9 @@ public final class Sector0Limits {
 	public static final int RADIO_FREQ_MIN_KHZ = 30_000;
 	public static final int RADIO_FREQ_MAX_KHZ = 108_000;
 
+	public static final int MAX_WOUNDS_PER_ZONE = 4;
+	public static final int MAX_MED_ITEM_ID_LEN = 32;
+
 	private Sector0Limits() {
 	}
 }

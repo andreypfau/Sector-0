@@ -84,3 +84,9 @@ pub const RADIO_FREQ_MIN_KHZ: u32 = 30_000;
 
 /// Maximum supported radio / EW carrier frequency in kHz (`108.000 MHz`).
 pub const RADIO_FREQ_MAX_KHZ: u32 = 108_000;
+
+/// Maximum simultaneous localized wound instances per body zone on the wire.
+pub const MAX_WOUNDS_PER_ZONE: usize = 4;
+
+/// Maximum UTF-8 byte length for a medical/provision item identifier on the wire.
+pub const MAX_MED_ITEM_ID_LEN: usize = 32;

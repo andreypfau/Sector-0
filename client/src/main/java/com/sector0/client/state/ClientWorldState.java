@@ -11,13 +11,18 @@ import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
+import com.sector0.client.protocol.Sector0Messages.CorpsePostMortemUpdate;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.protocol.Sector0Messages.MedicalInspectSnapshot;
+import com.sector0.client.protocol.Sector0Messages.MedicalSessionAck;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
@@ -626,6 +631,16 @@ public final class ClientWorldState {
 			case RadioScanResult ignored -> {
 			}
 			case EwJammerRadioSync ignored -> {
+			}
+			case MedicalDetailedState ignored -> {
+			}
+			case MedicalInspectSnapshot ignored -> {
+			}
+			case MedicalSessionAck ignored -> {
+			}
+			case PeerMedicalVisualSync ignored -> {
+			}
+			case CorpsePostMortemUpdate ignored -> {
 			}
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
