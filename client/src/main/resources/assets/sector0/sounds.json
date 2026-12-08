@@ -814,5 +814,13 @@
         "attenuation_distance": 48
       }
     ]
+  },
+  "ui.uav_launch_beep": {
+    "sounds": [
+      {
+        "name": "sector0:ui/uav_launch_beep",
+        "attenuation_distance": 8
+      }
+    ]
   }
 }

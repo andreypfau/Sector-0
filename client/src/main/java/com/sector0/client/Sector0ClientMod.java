@@ -43,7 +43,10 @@ import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.UavAssetRegistry;
 import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavLauncherControlScreen;
 import com.sector0.client.uav.UavMissionScreen;
+import com.sector0.client.uav.UavWorkbenchPipRenderer;
+import com.sector0.client.uav.UavWorkbenchScreen;
 import com.sector0.client.vfx.BlastWaveScheduler;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.CorpseRagdollPool;
@@ -132,6 +135,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static BooleanSupplier uavLauncherControlScreenOpenSupplier = () -> false;
 	private static String localPreppedDroneId;
 	private static boolean localPreppedBatteryInstalled;
+	private static String localPreppedPayloadId = "";
+	private static boolean localPreppedFiberSpool;
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
 	private static float lastTrackedVelX;
@@ -294,13 +299,42 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	}
 
 	public static void setLocalPreppedDroneConfig(String droneId, boolean batteryInstalled) {
+		setLocalPreppedDroneConfig(droneId, batteryInstalled, "", false);
+	}
+
+	public static void setLocalPreppedDroneConfig(
+		String droneId,
+		boolean batteryInstalled,
+		String payloadId,
+		boolean fiberSpool
+	) {
 		localPreppedDroneId = droneId;
 		localPreppedBatteryInstalled = batteryInstalled;
+		localPreppedPayloadId = payloadId != null ? payloadId : "";
+		localPreppedFiberSpool = fiberSpool;
 	}
 
 	public static void clearLocalPreppedDroneConfig() {
 		localPreppedDroneId = null;
 		localPreppedBatteryInstalled = false;
+		localPreppedPayloadId = "";
+		localPreppedFiberSpool = false;
+	}
+
+	public static String localPreppedDroneId() {
+		return localPreppedDroneId;
+	}
+
+	public static boolean localPreppedBatteryInstalled() {
+		return localPreppedBatteryInstalled;
+	}
+
+	public static String localPreppedPayloadId() {
+		return localPreppedPayloadId;
+	}
+
+	public static boolean localPreppedFiberSpool() {
+		return localPreppedFiberSpool;
 	}
 
 	public static boolean isLocalDronePrepped(String droneId) {
@@ -337,7 +371,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		);
 		Sector0WorldRenderer.setNvgActiveSupplier(OPTICS_STATE::isNvgActive);
 		setUavCameraOrMissionActiveSupplier(
-			() -> UavCameraState.shared().isActive() || isUavMissionScreenOpen()
+			() -> UavCameraState.shared().isActive() || isUavMissionScreenOpen() || isUavWorkbenchScreenOpen()
 		);
 		EquipmentWorldRenderer.setLocalFpvGogglesLoweredSupplier(
 			() -> UavCameraState.shared().isActive()
@@ -379,9 +413,30 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			Minecraft mc = Minecraft.getInstance();
 			return mc != null && mc.gui.screen() instanceof UavMissionScreen;
 		});
+		setUavWorkbenchScreenOpener(droneId -> {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null && droneId != null) {
+				mc.gui.setScreen(new UavWorkbenchScreen(droneId));
+			}
+		});
+		setUavWorkbenchScreenOpenSupplier(() -> {
+			Minecraft mc = Minecraft.getInstance();
+			return mc != null && mc.gui.screen() instanceof UavWorkbenchScreen;
+		});
+		setUavLauncherControlScreenOpener(launcherId -> {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null) {
+				mc.gui.setScreen(new UavLauncherControlScreen(launcherId));
+			}
+		});
+		setUavLauncherControlScreenOpenSupplier(() -> {
+			Minecraft mc = Minecraft.getInstance();
+			return mc != null && mc.gui.screen() instanceof UavLauncherControlScreen;
+		});
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.OwnTankHologramRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new TacticalRadioPipRenderer());
+		PictureInPictureRendererRegistry.register(ctx -> new UavWorkbenchPipRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
 		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
 		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);

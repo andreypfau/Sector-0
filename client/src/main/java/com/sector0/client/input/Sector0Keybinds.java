@@ -325,6 +325,15 @@ public final class Sector0Keybinds {
 			|| (heldSector0ItemId != null && !heldSector0ItemId.isBlank());
 	}
 
+	public static void setLocalPreppedDroneConfig(
+		String droneId,
+		boolean batteryInstalled,
+		String payloadId,
+		boolean fiberSpool
+	) {
+		Sector0ClientMod.setLocalPreppedDroneConfig(droneId, batteryInstalled, payloadId, fiberSpool);
+	}
+
 	public static void syncExternalPttState(boolean wantPtt) {
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
 		Minecraft mc = Minecraft.getInstance();
@@ -1794,7 +1803,10 @@ public final class Sector0Keybinds {
 				if (shiftDown || !Sector0ClientMod.isLocalDronePrepped(heldItemId)) {
 					Sector0ClientMod.openUavWorkbenchScreen(heldItemId);
 				} else {
-					Sector0Network.send(new UavEquipmentAction(3, 0, eyeArr, lookArr, heldItemId, true, "", false));
+					Sector0Network.send(new UavEquipmentAction(
+						3, 0, eyeArr, lookArr, heldItemId, true,
+						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool()
+					));
 					Sector0ClientMod.clearLocalPreppedDroneConfig();
 				}
 				return true;
@@ -1809,7 +1821,10 @@ public final class Sector0Keybinds {
 					return true;
 				}
 				if (Sector0ClientMod.isLocalDronePrepped(droneSpec)) {
-					Sector0Network.send(new UavEquipmentAction(3, 0, eyeArr, lookArr, droneSpec, true, "", false));
+					Sector0Network.send(new UavEquipmentAction(
+						3, 0, eyeArr, lookArr, droneSpec, true,
+						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool()
+					));
 					Sector0ClientMod.clearLocalPreppedDroneConfig();
 					return true;
 				}

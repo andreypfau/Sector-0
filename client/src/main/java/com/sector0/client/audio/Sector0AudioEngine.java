@@ -137,6 +137,7 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent EW_JAMMER_HUM_LOOP = soundEvent("ew.jammer_hum_loop");
 	public static final SoundEvent EW_MAG_CLAMP = soundEvent("ew.mag_clamp");
 	public static final SoundEvent EW_DESTROYED_SPARKS = soundEvent("ew.destroyed_sparks");
+	public static final SoundEvent UI_UAV_LAUNCH_BEEP = soundEvent("ui.uav_launch_beep");
 
 	private static final int MAX_TRACKED_PROJECTILE_AUDIO = 512;
 	private static final double ROCKET_FLYBY_RANGE_M = 72.0;
