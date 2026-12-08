@@ -47,8 +47,8 @@ use crate::medical_items::{
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
-    ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_LEFT_LEG, ZONE_BIT_OBLITERATED, ZONE_BIT_RIGHT_ARM,
-    ZONE_BIT_RIGHT_LEG, ZONE_BIT_STOMACH, ZONE_BIT_THORAX,
+    RagdollNpc, ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_LEFT_LEG, ZONE_BIT_OBLITERATED,
+    ZONE_BIT_RIGHT_ARM, ZONE_BIT_RIGHT_LEG, ZONE_BIT_STOMACH, ZONE_BIT_THORAX,
 };
 use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::vehicle_plugin::{
@@ -760,6 +760,7 @@ fn process_medical_client_packets(
     catalog: Res<VehicleCatalog>,
     mut inbound: MessageReader<Sector0ClientPacket>,
     mut players: PacketPlayerQuery<'_, '_>,
+    mut npcs: Query<(Entity, &mut RagdollNpc)>,
     vehicles: Query<&Vehicle>,
     inv: MedPacketInventory<'_, '_>,
     mut commands: Commands,
@@ -833,7 +834,25 @@ fn process_medical_client_packets(
                                         );
                                     }
                                 }
-                                TargetRef::RagdollNpc(_) => {}
+                                TargetRef::RagdollNpc(nid) => {
+                                    if let Some((_, npc)) = npcs.iter().find(|(_, n)| n.npc_id == nid)
+                                        && (glam::DVec3::new(
+                                            sender_pos.x,
+                                            sender_pos.y,
+                                            sender_pos.z,
+                                        ) - npc.pos)
+                                            .length()
+                                            <= ALLY_TREAT_MAX_DIST_M
+                                    {
+                                        runtime.active_inspectors.insert(sender_entity, tref);
+                                        let snap = build_inspect_snapshot_msg(2, nid, &npc.medical);
+                                        send_sector0_to_player(
+                                            &mut packets,
+                                            sender_session,
+                                            &ServerMessage::MedicalInspectSnapshot(snap),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -974,6 +993,44 @@ fn process_medical_client_packets(
                                 }
                                 (TargetRef::AllyPlayer(req.target_id), Some(t_med.0.clone()))
                             }
+                            2 => {
+                                let Some((_, npc)) =
+                                    npcs.iter().find(|(_, n)| n.npc_id == req.target_id)
+                                else {
+                                    send_sector0_to_player(
+                                        &mut packets,
+                                        sender_session,
+                                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+                                            session_id: 0,
+                                            status: ACK_REJECTED_INVALID_ITEM,
+                                            required_steps: 0,
+                                            completed_steps: 0,
+                                        }),
+                                    );
+                                    continue;
+                                };
+                                if (glam::DVec3::new(sender_pos.x, sender_pos.y, sender_pos.z)
+                                    - npc.pos)
+                                    .length()
+                                    > ALLY_TREAT_MAX_DIST_M
+                                {
+                                    send_sector0_to_player(
+                                        &mut packets,
+                                        sender_session,
+                                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+                                            session_id: 0,
+                                            status: ACK_REJECTED_OUT_OF_RANGE,
+                                            required_steps: 0,
+                                            completed_steps: 0,
+                                        }),
+                                    );
+                                    continue;
+                                }
+                                (
+                                    TargetRef::RagdollNpc(req.target_id),
+                                    Some(npc.medical.clone()),
+                                )
+                            }
                             _ => (TargetRef::RagdollNpc(req.target_id), None),
                         };
                         let Some(target_state) = target_state_clone else {
@@ -1109,39 +1166,104 @@ fn process_medical_client_packets(
                     continue;
                 }
 
-                // Resolve target entity (Self or AllyPlayer).
-                let target_entity = match active_sess.target {
-                    TargetRef::SelfPlayer(_) => sender_entity,
+                // Resolve target (Self, AllyPlayer, or RagdollNpc) and stage its `PlayerMedicalState`.
+                enum CommitTarget {
+                    Player {
+                        entity: Entity,
+                        session: PlayerSession,
+                        net_id: u32,
+                        posture: PlayerPostureState,
+                        dead_s: f32,
+                    },
+                    Npc {
+                        entity: Entity,
+                        npc_id: u32,
+                    },
+                }
+                let (commit_target, mut staged_state) = match active_sess.target {
+                    TargetRef::SelfPlayer(_) => {
+                        let Ok((_, t_own, _, _, _, t_kin, t_med, t_pos, _, _)) =
+                            players.get(sender_entity)
+                        else {
+                            continue;
+                        };
+                        (
+                            CommitTarget::Player {
+                                entity: sender_entity,
+                                session: t_own.0,
+                                net_id: player_network_id(t_own.0) as u32,
+                                posture: *t_pos,
+                                dead_s: t_kin.dead_elapsed_s,
+                            },
+                            t_med.0.clone(),
+                        )
+                    }
                     TargetRef::AllyPlayer(tid) => {
                         let Some(&ent) = entity_by_net.get(&tid) else {
                             let _ = runtime.ledger.release_medic(sender_net_id);
                             continue;
                         };
-                        ent
+                        let Ok((_, t_own, _, t_tf, _, t_kin, t_med, t_pos, _, _)) =
+                            players.get(ent)
+                        else {
+                            continue;
+                        };
+                        if (t_tf.translation - sender_pos).length() > ALLY_TREAT_MAX_DIST_M {
+                            let _ = runtime.ledger.release_medic(sender_net_id);
+                            send_sector0_to_player(
+                                &mut packets,
+                                sender_session,
+                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+                                    session_id: commit.session_id,
+                                    status: ACK_REJECTED_OUT_OF_RANGE,
+                                    required_steps: active_sess.required_steps,
+                                    completed_steps: active_sess.completed_steps,
+                                }),
+                            );
+                            continue;
+                        }
+                        (
+                            CommitTarget::Player {
+                                entity: ent,
+                                session: t_own.0,
+                                net_id: player_network_id(t_own.0) as u32,
+                                posture: *t_pos,
+                                dead_s: t_kin.dead_elapsed_s,
+                            },
+                            t_med.0.clone(),
+                        )
                     }
-                    TargetRef::RagdollNpc(_) => continue,
+                    TargetRef::RagdollNpc(nid) => {
+                        let Some((n_ent, npc)) = npcs.iter().find(|(_, n)| n.npc_id == nid) else {
+                            let _ = runtime.ledger.release_medic(sender_net_id);
+                            continue;
+                        };
+                        if (glam::DVec3::new(sender_pos.x, sender_pos.y, sender_pos.z) - npc.pos)
+                            .length()
+                            > ALLY_TREAT_MAX_DIST_M
+                        {
+                            let _ = runtime.ledger.release_medic(sender_net_id);
+                            send_sector0_to_player(
+                                &mut packets,
+                                sender_session,
+                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+                                    session_id: commit.session_id,
+                                    status: ACK_REJECTED_OUT_OF_RANGE,
+                                    required_steps: active_sess.required_steps,
+                                    completed_steps: active_sess.completed_steps,
+                                }),
+                            );
+                            continue;
+                        }
+                        (
+                            CommitTarget::Npc {
+                                entity: n_ent,
+                                npc_id: nid,
+                            },
+                            npc.medical.clone(),
+                        )
+                    }
                 };
-                if target_entity != sender_entity {
-                    let in_range = players
-                        .get(target_entity)
-                        .is_ok_and(|(_, _, _, t_tf, _, _, _, _, _, _)| {
-                            (t_tf.translation - sender_pos).length() <= ALLY_TREAT_MAX_DIST_M
-                        });
-                    if !in_range {
-                        let _ = runtime.ledger.release_medic(sender_net_id);
-                        send_sector0_to_player(
-                            &mut packets,
-                            sender_session,
-                            &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                session_id: commit.session_id,
-                                status: ACK_REJECTED_OUT_OF_RANGE,
-                                required_steps: active_sess.required_steps,
-                                completed_steps: active_sess.completed_steps,
-                            }),
-                        );
-                        continue;
-                    }
-                }
 
                 // Validate available item charges before committing step.
                 let sender_creative = is_invulnerable_gamemode(sender_gm);
@@ -1173,18 +1295,6 @@ fn process_medical_client_packets(
                     );
                     continue;
                 }
-
-                // Clone target medical state so we can atomically verify charge availability before mutating.
-                let Ok((_, target_owner, _, _, _, target_kin, target_med_ref, target_posture_ref, _, _)) =
-                    players.get(target_entity)
-                else {
-                    continue;
-                };
-                let target_session = target_owner.0;
-                let target_net_id = player_network_id(target_session) as u32;
-                let target_posture_val = *target_posture_ref;
-                let target_dead_s = target_kin.dead_elapsed_s;
-                let mut staged_state = target_med_ref.0.clone();
 
                 let now = runtime.sim_time_s;
                 let mut ledger_clone = runtime.ledger.clone();
@@ -1258,12 +1368,6 @@ fn process_medical_client_packets(
 
                         // Commit ledger & staged target medical state.
                         runtime.ledger = ledger_clone;
-                        if let Ok((_, _, _, _, _, _, mut t_med, _, _, _)) =
-                            players.get_mut(target_entity)
-                        {
-                            t_med.0 = staged_state.clone();
-                        }
-
                         let (ack_status, comp_steps, req_steps, finished) = match outcome {
                             SessionCommitOutcome::StepProgress {
                                 completed_steps,
@@ -1287,37 +1391,92 @@ fn process_medical_client_packets(
                                 completed_steps: comp_steps,
                             }),
                         );
-                        broadcast_sector0(
-                            &mut packets,
-                            all_sessions.iter().copied(),
-                            &ServerMessage::MedicalState(build_medical_state_msg(
-                                target_net_id,
-                                &staged_state,
-                            )),
-                        );
-                        send_sector0_to_player(
-                            &mut packets,
-                            target_session,
-                            &ServerMessage::MedicalDetailedState(build_detailed_state_msg(
-                                target_net_id,
-                                &staged_state,
-                                target_posture_val,
-                                target_dead_s,
-                            )),
-                        );
-                        if target_entity != sender_entity {
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalInspectSnapshot(build_inspect_snapshot_msg(
-                                    1,
-                                    target_net_id,
-                                    &staged_state,
-                                )),
-                            );
+                        match commit_target {
+                            CommitTarget::Player {
+                                entity: target_entity,
+                                session: target_session,
+                                net_id: target_net_id,
+                                posture: target_posture_val,
+                                dead_s: target_dead_s,
+                            } => {
+                                if let Ok((_, _, _, _, _, _, mut t_med, _, _, _)) =
+                                    players.get_mut(target_entity)
+                                {
+                                    t_med.0 = staged_state.clone();
+                                }
+                                broadcast_sector0(
+                                    &mut packets,
+                                    all_sessions.iter().copied(),
+                                    &ServerMessage::MedicalState(build_medical_state_msg(
+                                        target_net_id,
+                                        &staged_state,
+                                    )),
+                                );
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    target_session,
+                                    &ServerMessage::MedicalDetailedState(build_detailed_state_msg(
+                                        target_net_id,
+                                        &staged_state,
+                                        target_posture_val,
+                                        target_dead_s,
+                                    )),
+                                );
+                                if target_entity != sender_entity {
+                                    send_sector0_to_player(
+                                        &mut packets,
+                                        sender_session,
+                                        &ServerMessage::MedicalInspectSnapshot(
+                                            build_inspect_snapshot_msg(
+                                                1,
+                                                target_net_id,
+                                                &staged_state,
+                                            ),
+                                        ),
+                                    );
+                                    if finished {
+                                        let t_vis = build_peer_visual_msg(
+                                            target_net_id,
+                                            &staged_state,
+                                            target_posture_val,
+                                            runtime.peer_visuals.get(&target_net_id),
+                                        );
+                                        broadcast_peer_visual_within_range(
+                                            &mut packets,
+                                            sender_pos,
+                                            &peer_positions,
+                                            &t_vis,
+                                        );
+                                    }
+                                }
+                            }
+                            CommitTarget::Npc {
+                                entity: npc_entity,
+                                npc_id,
+                            } => {
+                                if let Ok((_, mut npc)) = npcs.get_mut(npc_entity) {
+                                    let was_downed = npc.npc_is_downed();
+                                    npc.medical = staged_state.clone();
+                                    if was_downed && npc.medical.life_state == LifeState::Alive {
+                                        npc.get_up_timer_s = 0.0;
+                                        npc.posture = NpcPosture::Standing;
+                                        npc.anim_progress = 0.0;
+                                        npc.vel = glam::Vec3::ZERO;
+                                        npc.bump_event();
+                                    } else {
+                                        npc.sync_posture_from_medical();
+                                    }
+                                }
+                                send_sector0_to_player(
+                                    &mut packets,
+                                    sender_session,
+                                    &ServerMessage::MedicalInspectSnapshot(
+                                        build_inspect_snapshot_msg(2, npc_id, &staged_state),
+                                    ),
+                                );
+                            }
                         }
                         if finished {
-                            // Keep brief 3P swallow/inject visual for oral pills & syringes; clear complex anims immediately.
                             let post_visual = if active_sess.item.is_blister() {
                                 runtime.set_peer_visual(
                                     sender_net_id,
@@ -1341,8 +1500,9 @@ fn process_medical_client_packets(
                             } else {
                                 runtime.clear_peer_visual(sender_net_id)
                             };
-                            if post_visual && let Ok((_, _, _, _, _, _, s_med, s_pos, _, _)) =
-                                players.get(sender_entity)
+                            if post_visual
+                                && let Ok((_, _, _, _, _, _, s_med, s_pos, _, _)) =
+                                    players.get(sender_entity)
                             {
                                 let vis_msg = build_peer_visual_msg(
                                     sender_net_id,
@@ -1355,20 +1515,6 @@ fn process_medical_client_packets(
                                     sender_pos,
                                     &peer_positions,
                                     &vis_msg,
-                                );
-                            }
-                            if target_entity != sender_entity {
-                                let t_vis = build_peer_visual_msg(
-                                    target_net_id,
-                                    &staged_state,
-                                    target_posture_val,
-                                    runtime.peer_visuals.get(&target_net_id),
-                                );
-                                broadcast_peer_visual_within_range(
-                                    &mut packets,
-                                    sender_pos,
-                                    &peer_positions,
-                                    &t_vis,
                                 );
                             }
                         }
@@ -1543,6 +1689,18 @@ fn process_medical_client_packets(
                     && (t_tf.translation - sender_pos).length() <= ALLY_TREAT_MAX_DIST_M
                 {
                     let snap = build_inspect_snapshot_msg(1, q.target_id, &t_med.0);
+                    send_sector0_to_player(
+                        &mut packets,
+                        sender_session,
+                        &ServerMessage::MedicalInspectSnapshot(snap),
+                    );
+                } else if q.target_kind == 2
+                    && let Some((_, npc)) = npcs.iter().find(|(_, n)| n.npc_id == q.target_id)
+                    && (glam::DVec3::new(sender_pos.x, sender_pos.y, sender_pos.z) - npc.pos)
+                        .length()
+                        <= ALLY_TREAT_MAX_DIST_M
+                {
+                    let snap = build_inspect_snapshot_msg(2, q.target_id, &npc.medical);
                     send_sector0_to_player(
                         &mut packets,
                         sender_session,
@@ -1738,6 +1896,7 @@ pub(crate) fn step_medical_simulation(
     mut runtime: ResMut<MedicalRuntimeState>,
     mut events: MessageReader<PlayerMedicalDamageEvent>,
     mut players: MedicalPlayerQuery<'_, '_>,
+    npcs: Query<&RagdollNpc>,
     mut vehicles: Query<&mut Vehicle>,
     mut corpses: Query<(Entity, &mut PlayerCorpseEntity)>,
     mut commands: Commands,
@@ -2219,7 +2378,21 @@ pub(crate) fn step_medical_simulation(
                         should_cancel = true;
                     }
                 }
-                TargetRef::RagdollNpc(_) => {}
+                TargetRef::RagdollNpc(nid) => {
+                    let alive_and_near = npcs.iter().find(|n| n.npc_id == nid).is_some_and(|n| {
+                        !n.is_dead()
+                            && (glam::DVec3::new(
+                                medic_tf.translation.x,
+                                medic_tf.translation.y,
+                                medic_tf.translation.z,
+                            ) - n.pos)
+                                .length()
+                                <= ALLY_TREAT_MAX_DIST_M
+                    });
+                    if !alive_and_near {
+                        should_cancel = true;
+                    }
+                }
             }
         }
         if should_cancel {

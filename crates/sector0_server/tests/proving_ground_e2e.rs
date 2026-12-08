@@ -3114,11 +3114,14 @@ fn ragdoll_npc_direct_120mm_blowout_mg_headshot_and_commands() {
         .find(|n| n.npc_id == spawned_npc.npc_id)
         .expect("spawned NPC exists after headshot")
         .clone();
-    assert_eq!(popped.posture, NpcPosture::DeadTornOpen);
-    assert_ne!(
-        popped.destroyed_zones_mask & ZONE_BIT_HEAD,
-        0,
-        "12.7mm headshot must set ZONE_BIT_HEAD"
+    assert_eq!(
+        popped.posture,
+        NpcPosture::DeadIntact,
+        "12.7mm headshot must yield DeadIntact under unified strict dismemberment threshold"
+    );
+    assert_eq!(
+        popped.destroyed_zones_mask, 0,
+        "12.7mm headshot must not sever head under unified strict dismemberment threshold"
     );
 
     // `/s0 reset` despawns old NPCs via RagdollNpcDespawn and respawns 4 clean Standing test NPCs.

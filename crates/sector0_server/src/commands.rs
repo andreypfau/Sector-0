@@ -569,14 +569,15 @@ fn apply_debug_med_effect(
 fn apply_debug_med_effect_to_npc(
     npc: &mut RagdollNpc,
     effect: &str,
-    _zone: BodyZone,
-    _severity: f32,
+    zone: BodyZone,
+    severity: f32,
 ) {
+    let posture_opt = apply_debug_med_effect(&mut npc.medical, effect, zone, severity);
     match effect {
         "heal" => {
-            npc.hp = 100.0;
             npc.posture = sector0_protocol::messages::NpcPosture::Standing;
             npc.destroyed_zones_mask = 0;
+            npc.get_up_timer_s = 0.0;
             npc.bump_event();
         }
         "knockdown" => {
@@ -587,7 +588,10 @@ fn apply_debug_med_effect_to_npc(
             npc.bump_event();
         }
         _ => {
-            npc.hp = (npc.hp - 25.0).max(10.0);
+            if posture_opt.is_some() {
+                npc.posture = sector0_protocol::messages::NpcPosture::KnockedDown;
+            }
+            npc.sync_posture_from_medical();
             npc.bump_event();
         }
     }

@@ -473,7 +473,28 @@ fn apply_backblast_to_npc(npc: &mut RagdollNpc, hit: BackblastHit, dir_unit: gla
     if npc.is_dead() || !hit.damage.is_finite() {
         return;
     }
-    npc.hp = (npc.hp - hit.damage.max(0.0)).max(0.0);
+    let base = hit.damage.max(0.0);
+    let op = (base * 4.0).min(450.0);
+    let _ = sector0_medical::apply_anatomical_damage(
+        &mut npc.medical,
+        AnatomicalHit::default_for(BodyZone::Thorax),
+        base * 1.40,
+        DamageCause::Backblast,
+        0.0,
+        op,
+        hit.dist_m,
+        0.25,
+    );
+    let outcome = sector0_medical::apply_anatomical_damage(
+        &mut npc.medical,
+        AnatomicalHit::default_for(BodyZone::Head),
+        base * 0.60,
+        DamageCause::Backblast,
+        0.0,
+        op,
+        hit.dist_m,
+        0.25,
+    );
     let raw_horiz = glam::Vec3::new(dir_unit.x, 0.0, dir_unit.z);
     let horiz_dir = if raw_horiz.length_squared() > 1e-6 {
         raw_horiz.normalize()
@@ -483,14 +504,22 @@ fn apply_backblast_to_npc(npc: &mut RagdollNpc, hit: BackblastHit, dir_unit: gla
     npc.lean_dir_rad = angle_of_xz(horiz_dir);
     npc.impulse = hit.impulse;
     npc.vel = hit.impulse;
-    if npc.hp <= 0.0 {
-        npc.posture = NpcPosture::DeadIntact;
-        npc.anim_progress = 0.0;
-        npc.corpse_age_s = 0.0;
-    } else if hit.impulse.length() >= 3.0 {
-        npc.posture = NpcPosture::KnockedDown;
-        npc.get_up_timer_s = 4.0;
-        npc.anim_progress = 0.0;
+    match outcome.life_state {
+        LifeState::Dead => {
+            npc.posture = NpcPosture::DeadIntact;
+            npc.anim_progress = 0.0;
+            npc.corpse_age_s = 0.0;
+        }
+        LifeState::Downed { .. } => {
+            npc.posture = NpcPosture::KnockedDown;
+            npc.anim_progress = 0.0;
+        }
+        LifeState::Alive if hit.impulse.length() >= 3.0 => {
+            npc.posture = NpcPosture::KnockedDown;
+            npc.get_up_timer_s = 4.0;
+            npc.anim_progress = 0.0;
+        }
+        LifeState::Alive => {}
     }
     npc.bump_event();
 }
@@ -2922,7 +2951,7 @@ mod tests {
         let mut mid_npc = RagdollNpc::new(2, origin + DVec3::new(0.0, -1.0, mid_dist), 0.0);
         apply_backblast_to_npc(&mut mid_npc, mid_hit, dir);
         assert!(!mid_npc.is_dead());
-        assert!(mid_npc.hp < 100.0);
+        assert!(mid_npc.medical.total_hp() < 440.0);
         assert!(mid_npc.impulse.length() > 0.0 && mid_npc.impulse.length() <= 9.0 + 1e-4);
 
         // 4) Wire encode/decode roundtrip of BackblastEvent (0x14).
