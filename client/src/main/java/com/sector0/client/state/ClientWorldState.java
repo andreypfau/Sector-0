@@ -1092,6 +1092,14 @@ public final class ClientWorldState {
 	private final Map<Integer, ActiveFuelFirePatch> fuelFirePatches = new LinkedHashMap<>();
 	private final Map<Integer, FiberFilamentClientState> fiberFilaments = new LinkedHashMap<>();
 	private final Map<Integer, PeerUavVisualEntry> peerUavVisuals = new LinkedHashMap<>();
+	private static final int MAX_UAV_META = 512;
+	private static final int MAX_DETONATED_MUNITION_IDS = 512;
+
+	private record UavMeta(String specId, String payloadId) {
+	}
+
+	private final Map<Integer, UavMeta> uavMetaById = new LinkedHashMap<>();
+	private final Map<Integer, Boolean> detonatedUavOrDropIds = new LinkedHashMap<>();
 	private final ArrayDeque<UavSpawn> pendingUavSpawns = new ArrayDeque<>();
 	private final ArrayDeque<UavDespawn> pendingUavDespawns = new ArrayDeque<>();
 	private final ArrayDeque<GrenadeEvent> pendingGrenadeEvents = new ArrayDeque<>();
@@ -1267,6 +1275,7 @@ public final class ClientWorldState {
 			}
 			case UavSpawn m -> {
 				putBounded(activeUavs, m.uavId(), new UavClientEntity(m, nowNs), MAX_ACTIVE_UAVS);
+				putBounded(uavMetaById, m.uavId(), new UavMeta(m.specId(), m.payloadId()), MAX_UAV_META);
 				pushBounded(pendingUavSpawns, m, MAX_PENDING_EVENTS);
 			}
 			case UavStateBatch m -> {
@@ -1278,7 +1287,14 @@ public final class ClientWorldState {
 				}
 			}
 			case UavDespawn m -> {
-				activeUavs.remove(m.uavId());
+				UavClientEntity removed = activeUavs.remove(m.uavId());
+				if (removed != null) {
+					String pId = !removed.loadedPayloadId().isEmpty() ? removed.loadedPayloadId() : removed.payloadId();
+					putBounded(uavMetaById, m.uavId(), new UavMeta(removed.specId(), pId), MAX_UAV_META);
+				}
+				if (m.warheadDetonated()) {
+					putBounded(detonatedUavOrDropIds, m.uavId(), Boolean.TRUE, MAX_DETONATED_MUNITION_IDS);
+				}
 				FiberFilamentClientState filament = fiberFilaments.get(m.uavId());
 				if (filament != null) {
 					filament.markSnapped();
@@ -1307,6 +1323,9 @@ public final class ClientWorldState {
 						sourceUav.onDropReleased();
 					}
 				} else {
+					if (m.eventKind() == 1 || m.eventKind() == 2) {
+						putBounded(detonatedUavOrDropIds, m.dropId(), Boolean.TRUE, MAX_DETONATED_MUNITION_IDS);
+					}
 					activeUavDrops.remove(m.dropId());
 				}
 			}
@@ -1316,6 +1335,8 @@ public final class ClientWorldState {
 					UavClientEntity uav = activeUavs.get(m.uavId());
 					if (uav != null) {
 						uav.applyTelemetry(m);
+						String pId = !uav.loadedPayloadId().isEmpty() ? uav.loadedPayloadId() : uav.payloadId();
+						putBounded(uavMetaById, m.uavId(), new UavMeta(uav.specId(), pId), MAX_UAV_META);
 					}
 				}
 			}
@@ -1537,6 +1558,8 @@ public final class ClientWorldState {
 		fuelFirePatches.clear();
 		fiberFilaments.clear();
 		peerUavVisuals.clear();
+		uavMetaById.clear();
+		detonatedUavOrDropIds.clear();
 		pendingUavSpawns.clear();
 		pendingUavDespawns.clear();
 		pendingGrenadeEvents.clear();
@@ -1722,6 +1745,31 @@ public final class ClientWorldState {
 
 	public List<UavDropProjectile> drainPendingUavDropEvents() {
 		return drainQueue(pendingUavDropEvents);
+	}
+
+	public String uavSpecIdOrEmpty(int uavId) {
+		UavMeta meta = uavMetaById.get(uavId);
+		if (meta != null && meta.specId() != null) {
+			return meta.specId();
+		}
+		UavClientEntity live = activeUavs.get(uavId);
+		return live != null ? live.specId() : "";
+	}
+
+	public String uavPayloadIdOrEmpty(int uavId) {
+		UavMeta meta = uavMetaById.get(uavId);
+		if (meta != null && meta.payloadId() != null) {
+			return meta.payloadId();
+		}
+		UavClientEntity live = activeUavs.get(uavId);
+		if (live == null) {
+			return "";
+		}
+		return !live.loadedPayloadId().isEmpty() ? live.loadedPayloadId() : live.payloadId();
+	}
+
+	public boolean wasDetonatedUavOrDrop(int id) {
+		return detonatedUavOrDropIds.containsKey(id);
 	}
 
 	private static <T> void pushBounded(ArrayDeque<T> deque, T item, int max) {

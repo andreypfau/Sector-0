@@ -1200,10 +1200,10 @@ final class VfxPoolsTest {
 			DecalTextureAtlas.armorHotRimUvBounds(VehicleHitDecal.SHELL_STYLE_KINETIC_AP, ImpactKind.RICOCHET)
 		));
 
-		// 3) 128x128 VFX sprite atlas covering all 8 SpriteKind entries.
+		// 3) 128x128 VFX sprite atlas covering all 16 SpriteKind entries (rows 0..3).
 		int[] vfxAtlas = DecalTextureAtlas.generateVfxSpriteAtlasPixels();
 		assertEquals(128 * 128, vfxAtlas.length);
-		assertEquals(8, SpriteKind.values().length);
+		assertEquals(16, SpriteKind.values().length);
 		for (SpriteKind kind : SpriteKind.values()) {
 			float[] uv = DecalTextureAtlas.vfxUvBounds(kind);
 			int tx = Math.round(uv[0] * 4.0f);

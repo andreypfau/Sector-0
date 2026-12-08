@@ -4467,6 +4467,21 @@ public final class Sector0WorldRenderer {
 			}
 		}
 
+		// Warm 12 m flickering point lights for lingering fuel fire patches (e.g. Shahed-136).
+		float fireTimeS = (float) ((frameTimeNs() & 0x3FFF_FFFF_FFFFL) * 1e-9);
+		for (var fp : worldState.fuelFirePatches()) {
+			if (fp.remainingS() <= 0.0f) {
+				continue;
+			}
+			double[] p = fp.pos();
+			float flicker = 1.50f + 0.35f * (float) Math.sin(fireTimeS * 14.0f + fp.patchId() * 1.9f);
+			Sector0ShaderBridge.addPointLight(
+				p[0], p[1] + 0.65, p[2],
+				cam.x, cam.y, cam.z,
+				12.0f, 1.0f, 0.52f, 0.14f, flicker
+			);
+		}
+
 		// Moving fiery point light trailing every rocket while its solid motor is burning.
 		for (ActiveProjectile p : worldState.projectiles()) {
 			float ageS = Math.max(0.0f, p.ageSeconds() - (1.0f - partialTick) * 0.05f);

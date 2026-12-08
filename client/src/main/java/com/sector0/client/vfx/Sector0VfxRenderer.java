@@ -16,6 +16,7 @@ import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveSmokeCloud;
+import com.sector0.client.uav.FiberFilamentRenderer;
 import com.sector0.client.vfx.CorpseRagdollPool.GibCube;
 import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
 import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
@@ -251,6 +252,7 @@ public final class Sector0VfxRenderer {
 		List<CustomBillboard> customBillboards = muzzleBlastPool.customBillboards();
 		List<ActiveSmokeCloud> smokeClouds = worldState.smokeClouds();
 		Collection<BlockDecalEntry> decals = worldState.decals();
+		boolean hasFiberFilaments = !worldState.fiberFilaments().isEmpty();
 		boolean hasRagdollNpcs = !ragdollNpcManager.isEmpty();
 		boolean hasAdditiveBlast = muzzleBlastPool.hasAdditiveEffects();
 
@@ -262,6 +264,7 @@ public final class Sector0VfxRenderer {
 			&& customBillboards.isEmpty()
 			&& smokeClouds.isEmpty()
 			&& decals.isEmpty()
+			&& !hasFiberFilaments
 			&& !hasRagdollNpcs
 			&& !hasAdditiveBlast) {
 			return;
@@ -474,6 +477,10 @@ public final class Sector0VfxRenderer {
 
 		if (!smokeClouds.isEmpty() || !customBillboards.isEmpty()) {
 			submitSmokeAndBillboards(poseStack, translucentOrder, smokeClouds, customBillboards, partialTick, cam, flirActive, level);
+		}
+
+		if (hasFiberFilaments) {
+			FiberFilamentRenderer.render(poseStack, translucentOrder, atlas, worldState, cam, partialTick, flirActive, level);
 		}
 
 		if (hasAdditiveBlast) {

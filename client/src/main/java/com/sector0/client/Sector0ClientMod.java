@@ -94,16 +94,17 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final CorpseRagdollPool CORPSE_RAGDOLL_POOL = new CorpseRagdollPool();
 	private static final MuzzleBlastPool MUZZLE_BLAST_POOL = new MuzzleBlastPool();
 	private static final RagdollNpcManager RAGDOLL_NPC_MANAGER = new RagdollNpcManager();
+	private static final RadioClientState RADIO_CLIENT_STATE = new RadioClientState();
 	private static final DecalTextureAtlas DECAL_ATLAS = new DecalTextureAtlas();
 	private static final Sector0VfxRenderer VFX_RENDERER = new Sector0VfxRenderer(
 		DECAL_ATLAS, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
 	);
 	private static final Sector0ParticleEmitter PARTICLE_EMITTER = new Sector0ParticleEmitter(
-		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
+		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL,
+		MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER, RADIO_CLIENT_STATE
 	);
 	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE, ASSET_REGISTRY);
 	private static final SatelliteTileCache SATELLITE_TILE_CACHE = new SatelliteTileCache();
-	private static final RadioClientState RADIO_CLIENT_STATE = new RadioClientState();
 	private static final RadioUdpClient RADIO_UDP_CLIENT = new RadioUdpClient();
 	private static final RadioOpenAlMixer RADIO_AUDIO_MIXER = new RadioOpenAlMixer();
 	private static final MicrophoneCapture MICROPHONE_CAPTURE = new MicrophoneCapture();
