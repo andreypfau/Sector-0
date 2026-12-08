@@ -394,7 +394,7 @@ fn classify_session_mode(
 }
 
 /// Server-authoritative registry of active medical treatment sessions and per-zone locks.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TreatmentLedger {
     next_session_id: u32,
     sessions: HashMap<u32, ActiveSession>,
@@ -416,6 +416,10 @@ impl TreatmentLedger {
 
     pub fn active_session_for_medic(&self, medic_id: u32) -> Option<&ActiveSession> {
         self.sessions.values().find(|s| s.medic_id == medic_id)
+    }
+
+    pub fn iter_sessions(&self) -> impl Iterator<Item = &ActiveSession> {
+        self.sessions.values()
     }
 
     #[allow(clippy::too_many_arguments)]

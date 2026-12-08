@@ -30,7 +30,10 @@ use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
 use sector0_data::ammo::ShellKind;
 use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::VehicleSpec;
-use sector0_medical::{BodyZone, PlayerMedicalState};
+use sector0_medical::{
+    AnatomicalHit, BodyZone, DamageCause, PlayerMedicalState, WoundInstance, WoundKind,
+    recompute_pain,
+};
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{ImpactKind, ModuleDamageDelta, ServerMessage, XRayHitMsg};
 use sector0_radio::{STATION_88_KHZ, is_valid_freq_khz};
@@ -45,8 +48,11 @@ use crate::equipment_items::{
 use crate::ew_jammer_plugin::EwJammerRegistry;
 use crate::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
 use crate::medical_items::give_full_medkit;
-use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent, build_medical_state_msg};
-use crate::net_bridge::broadcast_sector0;
+use crate::medical_plugin::{
+    PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState, build_detailed_state_msg,
+    build_medical_state_msg,
+};
+use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
     PROVING_GROUND_NPC_SPAWNS, RagdollNpc, spawn_proving_ground_npcs, spawn_ragdoll_npc,
 };
@@ -68,6 +74,35 @@ const RADIO_FREQ_MHZ_ARG: FloatArgument = FloatArgument {
     min: 30.0,
     max: 108.0,
 };
+
+const MED_SEVERITY_ARG: FloatArgument = FloatArgument {
+    min: 0.0,
+    max: 1.0,
+};
+
+const MED_EFFECT_PRESETS: &[&str] = &[
+    "light_bleed",
+    "heavy_bleed",
+    "fracture",
+    "shrapnel",
+    "burn",
+    "blackout",
+    "knockdown",
+    "tox",
+    "dehydrate",
+    "starve",
+    "heal",
+];
+
+const MED_ZONE_PRESETS: &[&str] = &[
+    "head",
+    "thorax",
+    "stomach",
+    "left_arm",
+    "right_arm",
+    "left_leg",
+    "right_leg",
+];
 
 const AMMO_PRESETS: &[&str] = &[
     "apfsds",
@@ -142,6 +177,12 @@ enum S0Branch {
     RadioTestTxStopAll,
     RadioStatus,
     GiveMedkit,
+    MedPreset {
+        target_npc: bool,
+        effect: &'static str,
+        zone: Option<&'static str>,
+        severity: Option<NodeId>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -280,6 +321,42 @@ fn build_s0_command(
         .literal(root, "give_medkit")
         .runs(S0Branch::GiveMedkit)
         .id()?;
+    let med = r.literal(root, "med").id()?;
+    for (target_lit, target_npc) in [("self", false), ("npc", true)] {
+        let t_node = r.literal(med, target_lit).id()?;
+        for &effect in MED_EFFECT_PRESETS {
+            let e_node = r
+                .literal(t_node, effect)
+                .runs(S0Branch::MedPreset {
+                    target_npc,
+                    effect,
+                    zone: None,
+                    severity: None,
+                })
+                .id()?;
+            for &zone_lit in MED_ZONE_PRESETS {
+                let z_node = r
+                    .literal(e_node, zone_lit)
+                    .runs(S0Branch::MedPreset {
+                        target_npc,
+                        effect,
+                        zone: Some(zone_lit),
+                        severity: None,
+                    })
+                    .id()?;
+                let sev_handle = r.arg(z_node, "severity", MED_SEVERITY_ARG).id()?;
+                let _ = r
+                    .arg(z_node, "severity", MED_SEVERITY_ARG)
+                    .runs(S0Branch::MedPreset {
+                        target_npc,
+                        effect,
+                        zone: Some(zone_lit),
+                        severity: Some(sev_handle.node()),
+                    })
+                    .id()?;
+            }
+        }
+    }
     Ok(S0Command {
         spawn_id,
         target_id,
@@ -328,7 +405,7 @@ struct S0World<'w, 's> {
     tick_broken: ResMut<'w, TickBrokenBlocks>,
     blocks: Option<Res<'w, Blocks>>,
     vehicles: Query<'w, 's, (Entity, &'static mut Vehicle)>,
-    npcs: Query<'w, 's, (Entity, &'static RagdollNpc)>,
+    npcs: Query<'w, 's, (Entity, &'static mut RagdollNpc)>,
     players: S0PlayerQuery<'w, 's>,
     sets: MessageWriter<'w, BlockSetRequest>,
     med_damage: MessageWriter<'w, PlayerMedicalDamageEvent>,
@@ -377,6 +454,142 @@ fn parse_body_zone(arg: &str) -> Option<BodyZone> {
         "left_leg" | "lleg" => Some(BodyZone::LeftLeg),
         "right_leg" | "rleg" => Some(BodyZone::RightLeg),
         _ => None,
+    }
+}
+
+fn apply_debug_med_effect(
+    state: &mut PlayerMedicalState,
+    effect: &str,
+    zone: BodyZone,
+    severity: f32,
+) -> Option<PlayerPostureState> {
+    let sev = severity.clamp(0.1, 1.0);
+    let mut posture_out = None;
+    match effect {
+        "light_bleed" => {
+            let wid = state.alloc_wound_id();
+            state.zone_mut(zone).add_wound(WoundInstance {
+                wound_id: wid,
+                kind: WoundKind::LightBleed,
+                severity_01: sev.min(0.65),
+                surface_side: 0,
+                surface_u: 0.5,
+                surface_v: 0.5,
+            });
+        }
+        "heavy_bleed" => {
+            let wid = state.alloc_wound_id();
+            state.zone_mut(zone).add_wound(WoundInstance {
+                wound_id: wid,
+                kind: WoundKind::HeavyBleed,
+                severity_01: sev.max(0.55),
+                surface_side: 0,
+                surface_u: 0.5,
+                surface_v: 0.5,
+            });
+        }
+        "fracture" => {
+            let wid = state.alloc_wound_id();
+            state.zone_mut(zone).add_wound(WoundInstance {
+                wound_id: wid,
+                kind: WoundKind::Fracture,
+                severity_01: sev,
+                surface_side: 0,
+                surface_u: 0.5,
+                surface_v: 0.5,
+            });
+        }
+        "shrapnel" => {
+            let wid1 = state.alloc_wound_id();
+            state.zone_mut(zone).add_wound(WoundInstance {
+                wound_id: wid1,
+                kind: WoundKind::LodgedShrapnel,
+                severity_01: sev,
+                surface_side: 0,
+                surface_u: 0.45,
+                surface_v: 0.52,
+            });
+            let wid2 = state.alloc_wound_id();
+            state.zone_mut(zone).add_wound(WoundInstance {
+                wound_id: wid2,
+                kind: WoundKind::LightBleed,
+                severity_01: 0.35,
+                surface_side: 0,
+                surface_u: 0.52,
+                surface_v: 0.46,
+            });
+        }
+        "burn" => {
+            let wid = state.alloc_wound_id();
+            state.zone_mut(zone).add_wound(WoundInstance {
+                wound_id: wid,
+                kind: WoundKind::Burn,
+                severity_01: sev,
+                surface_side: 0,
+                surface_u: 0.5,
+                surface_v: 0.5,
+            });
+        }
+        "blackout" => {
+            state.zone_mut(zone).hp = 0.0;
+            if zone.is_vital() {
+                state.life_state = sector0_medical::LifeState::Downed {
+                    bleedout_s: sector0_medical::DEFAULT_BLEEDOUT_S,
+                };
+            }
+        }
+        "knockdown" => {
+            state.meta.pain_01 = (state.meta.pain_01 + 0.45).min(1.0);
+            posture_out = Some(PlayerPostureState::KnockedDown {
+                remaining_s: 3.0,
+                impulse: [0.0, 2.2, -6.8],
+            });
+        }
+        "tox" => {
+            state.meta.toxicity_01 = sev.max(0.80);
+            state.meta.nausea_01 = 0.85;
+        }
+        "dehydrate" => {
+            state.meta.hydration = 0.0;
+        }
+        "starve" => {
+            state.meta.energy = 0.0;
+        }
+        "heal" => {
+            *state = PlayerMedicalState::new();
+            posture_out = Some(PlayerPostureState::Normal);
+        }
+        _ => {}
+    }
+    recompute_pain(state);
+    state.recompute_modifiers();
+    posture_out
+}
+
+fn apply_debug_med_effect_to_npc(
+    npc: &mut RagdollNpc,
+    effect: &str,
+    _zone: BodyZone,
+    _severity: f32,
+) {
+    match effect {
+        "heal" => {
+            npc.hp = 100.0;
+            npc.posture = sector0_protocol::messages::NpcPosture::Standing;
+            npc.destroyed_zones_mask = 0;
+            npc.bump_event();
+        }
+        "knockdown" => {
+            npc.posture = sector0_protocol::messages::NpcPosture::KnockedDown;
+            npc.impulse = glam::Vec3::new(0.0, 2.2, -6.5);
+            npc.vel = npc.impulse;
+            npc.get_up_timer_s = 3.0;
+            npc.bump_event();
+        }
+        _ => {
+            npc.hp = (npc.hp - 25.0).max(10.0);
+            npc.bump_event();
+        }
     }
 }
 
@@ -677,13 +890,13 @@ fn run_s0_command(
                 else {
                     return Err(CommandFailure::failed());
                 };
-                world.med_damage.write(PlayerMedicalDamageEvent {
-                    player: p_entity,
+                world.med_damage.write(PlayerMedicalDamageEvent::simple(
+                    p_entity,
                     zone,
                     damage,
-                    is_explosive: false,
-                    impulse: [0.0, 2.0, 0.0],
-                });
+                    DamageCause::Ballistic,
+                    [0.0, 2.0, 0.0],
+                ));
                 output.success(
                     &call.invocation,
                     format!("Нанесено {damage:.1} ед. урона зоне {target_name}").into_text(),
@@ -787,9 +1000,12 @@ fn run_s0_command(
                 for &p_entity in v.seats.values() {
                     world.med_damage.write(PlayerMedicalDamageEvent {
                         player: p_entity,
-                        zone: BodyZone::Thorax,
+                        hit: AnatomicalHit::default_for(BodyZone::Thorax),
                         damage: 450.0,
-                        is_explosive: true,
+                        cause: DamageCause::Blast,
+                        caliber_mm: 125.0,
+                        overpressure_kpa: 900.0,
+                        blast_dist_m: 1.0,
                         impulse: [0.0, 5.0, 0.0],
                     });
                 }
@@ -985,6 +1201,99 @@ fn run_s0_command(
                 Feedback::Source,
             );
             Ok(granted as i32)
+        }
+        S0Branch::MedPreset {
+            target_npc,
+            effect,
+            zone,
+            severity,
+        } => {
+            let Some(session) = caller_session else {
+                return Err(CommandFailure::failed());
+            };
+            let target_zone = zone
+                .and_then(parse_body_zone)
+                .unwrap_or(BodyZone::RightArm);
+            let sev = match severity {
+                Some(node) => context
+                    .opt(&call.invocation, ArgumentHandle::<FloatArgument>::from(node))?
+                    .unwrap_or(0.55)
+                    .clamp(0.1, 1.0),
+                None => 0.55,
+            };
+
+            if target_npc {
+                let caller_pos = world
+                    .players
+                    .iter()
+                    .find(|(_, o, _, _, _, _, _)| o.0 == session)
+                    .map(|(_, _, tf, _, _, _, _)| {
+                        glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z)
+                    })
+                    .ok_or_else(CommandFailure::failed)?;
+                let mut best_ent = None;
+                let mut best_d2 = 8.0_f64 * 8.0_f64;
+                for (ent, npc) in &world.npcs {
+                    let d2 = (npc.pos - caller_pos).length_squared();
+                    if d2 <= best_d2 {
+                        best_d2 = d2;
+                        best_ent = Some(ent);
+                    }
+                }
+                let Some(npc_ent) = best_ent else {
+                    return Err(CommandFailure(Text::text(
+                        "Рядом (<= 8 м) нет тестового НПС",
+                    )));
+                };
+                if let Ok((_, mut npc)) = world.npcs.get_mut(npc_ent) {
+                    apply_debug_med_effect_to_npc(&mut npc, effect, target_zone, sev);
+                }
+                output.success(
+                    &call.invocation,
+                    format!("Применено `{effect}` на ближайшего НПС ({target_zone:?})").into_text(),
+                    Feedback::Source,
+                );
+                return Ok(1);
+            }
+
+            let mut applied = false;
+            for (p_entity, owner, _, _, mut med, _, _) in &mut world.players {
+                if owner.0 != session {
+                    continue;
+                }
+                let posture = apply_debug_med_effect(&mut med.0, effect, target_zone, sev);
+                if let Some(p) = posture {
+                    commands.entity(p_entity).insert(p);
+                }
+                let net_id = player_network_id(owner.0) as u32;
+                broadcast_sector0(
+                    &mut world.packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::MedicalState(build_medical_state_msg(net_id, &med.0)),
+                );
+                send_sector0_to_player(
+                    &mut world.packets,
+                    owner.0,
+                    &ServerMessage::MedicalDetailedState(build_detailed_state_msg(
+                        net_id,
+                        &med.0,
+                        posture.unwrap_or(PlayerPostureState::Normal),
+                        0.0,
+                    )),
+                );
+                applied = true;
+                break;
+            }
+            if !applied {
+                return Err(CommandFailure::failed());
+            }
+            output.success(
+                &call.invocation,
+                format!("Применено мед-состояние `{effect}` ({target_zone:?}, {sev:.2})")
+                    .into_text(),
+                Feedback::Source,
+            );
+            Ok(1)
         }
         S0Branch::RadioTestTx => {
             let Some(radio_state) = radio.radio_state.as_deref_mut() else {

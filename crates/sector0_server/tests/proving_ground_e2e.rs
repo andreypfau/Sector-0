@@ -7330,13 +7330,13 @@ fn creative_player_survives_direct_explosion_while_receiving_blast_wave() {
         dir: glam::DVec3::new(0.0, -1.0, 0.0),
         seed: 4242,
     });
-    server.dim_world().write_message(PlayerMedicalDamageEvent {
-        player: player_ent,
-        zone: BodyZone::Thorax,
-        damage: 120.0,
-        is_explosive: true,
-        impulse: [0.0, 5.0, 0.0],
-    });
+    server.dim_world().write_message(PlayerMedicalDamageEvent::simple(
+        player_ent,
+        BodyZone::Thorax,
+        120.0,
+        sector0_medical::DamageCause::Blast,
+        [0.0, 5.0, 0.0],
+    ));
 
     let msgs = decode_sector0_packets(&server.ticks_all(8));
     let got_blast_wave = msgs.iter().any(|m| {

@@ -53,7 +53,7 @@ use sector0_data::vehicle::{
     parse_vehicle_spec,
 };
 use sector0_destruct::BlockStrengthClass;
-use sector0_medical::{BodyZone, LifeState};
+use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState};
 use sector0_protocol::messages::{
     BLAST_SOURCE_CANNON_MUZZLE, BlastWaveEventMsg, CrewVoiceKind, EXT_FLAG_CAB_HAZARD,
     EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING, EXT_FLAG_EW_JAMMER_MOUNTED, EXT_FLAG_FCC_DISABLED,
@@ -6305,13 +6305,24 @@ pub fn step_vehicles(
                 if occ_veh == veh_entity {
                     med_damage.write(PlayerMedicalDamageEvent {
                         player: player_entity,
-                        zone: BodyZone::Thorax,
+                        hit: AnatomicalHit::default_for(BodyZone::Thorax),
                         damage: if damage_events.detach_turret {
                             220.0
                         } else {
                             85.0
                         },
-                        is_explosive: damage_events.detach_turret,
+                        cause: if damage_events.detach_turret {
+                            DamageCause::Blast
+                        } else {
+                            DamageCause::VehicleInterior
+                        },
+                        caliber_mm: 0.0,
+                        overpressure_kpa: if damage_events.detach_turret {
+                            800.0
+                        } else {
+                            0.0
+                        },
+                        blast_dist_m: if damage_events.detach_turret { 1.0 } else { 10.0 },
                         impulse: [
                             0.0,
                             if damage_events.detach_turret {
@@ -6576,9 +6587,12 @@ pub fn step_vehicles(
                                     );
                                     med_damage.write(PlayerMedicalDamageEvent {
                                         player: p_entity,
-                                        zone: BodyZone::Thorax,
+                                        hit: AnatomicalHit::default_for(BodyZone::Thorax),
                                         damage: (sweep_speed * 4.5).clamp(8.0, 20.0),
-                                        is_explosive: false,
+                                        cause: DamageCause::BluntImpact,
+                                        caliber_mm: 0.0,
+                                        overpressure_kpa: 0.0,
+                                        blast_dist_m: 100.0,
                                         impulse: (sweep_dir * sweep_speed.clamp(2.5, 6.0)
                                             + glam::Vec3::Y * 1.2)
                                             .to_array(),
@@ -6771,9 +6785,12 @@ pub fn step_vehicles(
                                 );
                                 med_damage.write(PlayerMedicalDamageEvent {
                                     player: p_entity,
-                                    zone: BodyZone::Thorax,
+                                    hit: AnatomicalHit::default_for(BodyZone::Thorax),
                                     damage: (closing * 14.0).clamp(25.0, 120.0),
-                                    is_explosive: false,
+                                    cause: DamageCause::BluntImpact,
+                                    caliber_mm: 0.0,
+                                    overpressure_kpa: 0.0,
+                                    blast_dist_m: 100.0,
                                     impulse: (horiz_n * closing.min(12.0) + glam::Vec3::Y * 2.5)
                                         .to_array(),
                                 });

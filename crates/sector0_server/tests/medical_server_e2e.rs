@@ -1,0 +1,962 @@
+#![recursion_limit = "256"]
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use bevy_app::{App, SubApp, TaskPoolOptions, TaskPoolPlugin};
+use bevy_asset::AssetPlugin;
+use bevy_ecs::entity::Entity;
+use bevy_ecs::message::Messages;
+use bevy_ecs::prelude::{Commands, Query, Res, With};
+use bevy_ecs::system::RunSystemOnce;
+use bevy_ecs::world::World;
+use bevy_math::{DVec3, Vec2};
+use bevy_state::app::{AppExtStates, StatesPlugin};
+use bevy_state::prelude::NextState;
+use bevy_time::{Fixed, Time, TimePlugin};
+use bytes::Bytes;
+use glam::DVec3 as GlamDVec3;
+use mcrs_minecraft_assets::AppState;
+use mcrs_minecraft_assets::packs::{PackLayering, PackRoots, register_pack_sources};
+use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_chunk::ColumnHeights;
+use mcrs_minecraft_command_engine::CommandPlugin;
+use mcrs_minecraft_command_vanilla::{VanillaCommands, VanillaCommandsPlugin};
+use mcrs_minecraft_dimension::Dimension as DimKey;
+use mcrs_minecraft_engine::drain_dim_spawn_queue;
+use mcrs_minecraft_engine_edge::{
+    Answers, DimInputs, DimInputsPlugin, HostAnchorRef, SessionBundle, deliver_answers,
+};
+use mcrs_minecraft_engine_host::{
+    DimCells, DimCellsPlugin, DimSubAppHandle, JoinPlaced, JoinRequested, ToDim,
+};
+use mcrs_minecraft_engine_item::{ItemPlugin, Slots};
+use mcrs_minecraft_engine_player::{
+    PersistedSnapshotExt, PlayerPersistencePlugin, player_network_id,
+};
+use mcrs_minecraft_engine_registries::{
+    install_item_table, install_registries, test_corpus, test_item_table,
+};
+use mcrs_minecraft_engine_server::Placement;
+use mcrs_minecraft_engine_shared::{
+    DefaultGameMode, DefaultOpLevel, GameProfile, InboundPlayerDespawn, InboundPlayerPacket,
+    InboundPlayerSpawn, OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket,
+    PacketPayload, PacketTarget, PersistedSnapshot, PlayerOpLevel,
+};
+use mcrs_minecraft_engine_world::entity::physics::Transform;
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+use mcrs_minecraft_engine_world::session::{
+    Owner, Place, PlayerSession, PlayerSessionCounter, SessionPlacement,
+};
+use mcrs_minecraft_engine_world::world::dimension::{Dimension as WorldDim, DimensionTypeConfig};
+use mcrs_minecraft_engine_world::world::dimension_builders::{DimensionBuild, DimensionBuilders};
+use mcrs_minecraft_engine_world::world::storage::column::{
+    ColumnIndex, ColumnPos, ColumnSections, ColumnSlot,
+};
+use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+use mcrs_minecraft_engine_world::world::storage::section_stage::SectionStage;
+use mcrs_minecraft_engine_world::world::sub_app::{
+    DimDespawnQueue, DimSpawnQueue, DimSpawnRequest,
+};
+use mcrs_minecraft_engine_world::world_placement::WorldPlacement;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
+use mcrs_minecraft_game_registries::registry_load::test_registries;
+use mcrs_minecraft_heightmap::{
+    MotionHeightmap, NoLeavesHeightmap, SolidHeightmap, SurfaceHeightmap,
+};
+use mcrs_minecraft_inventory_server::InventoryServerPlugin;
+use mcrs_minecraft_item_component::CustomData;
+use mcrs_minecraft_item_table::ItemTable;
+use mcrs_minecraft_network::ConnectionState;
+use mcrs_minecraft_network::metrics::PacketDispatcher;
+use mcrs_minecraft_protocol::packets::common;
+use mcrs_minecraft_protocol::packets::table::row_of;
+use mcrs_minecraft_protocol::uuid::Uuid;
+use mcrs_minecraft_protocol::{Bounded, Decode, Encode, Packet, VarInt};
+use mcrs_minecraft_protocol_game::serverbound::ServerboundPlayerLoaded;
+use mcrs_minecraft_protocol_game::table::game_clientbound;
+use mcrs_minecraft_registries::Resolver;
+use mcrs_minecraft_resource::{ResourceKeyBuf, rl};
+use mcrs_minecraft_vanilla_inventory::{VanillaInventoryPlugin, VanillaInventoryRequests};
+use mcrs_voxel::{BlockStateId, LocalPos, SectionPos};
+use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState, WoundKind};
+use sector0_protocol::messages::{
+    BodyZone as ProtoBodyZone, ClientMessage, MedicalActionCommitMsg, MedicalSessionRequestMsg,
+    NpcPosture, SeatActionKind, SeatActionMsg, ServerMessage,
+};
+use sector0_protocol::{decode_server, encode_client};
+use sector0_server::Sector0ServerPlugin;
+use sector0_server::equipment_items::EquipmentRequestSource;
+use sector0_server::intel_plugin::TEAM_FRIENDLY;
+use sector0_server::medical_items::{
+    ITEM_ID_ASEPTIC_BANDAGE, ITEM_ID_FIELD_PLASTER, give_full_medkit, read_slot_medical_item,
+};
+use sector0_server::medical_plugin::{
+    ACK_ACCEPTED, ACK_CANCELLED, ACK_COMPLETED, PlayerCorpseEntity, PlayerMedical,
+    PlayerMedicalDamageEvent, PlayerPostureState,
+};
+use sector0_server::proving_ground::GROUND_SURFACE_Y;
+use sector0_server::vehicle_plugin::{
+    NextIds, Vehicle, VehicleCatalog, VehicleIndex, spawn_vehicle_with_team,
+};
+
+const ALICE_UUID: Uuid = Uuid::from_u128(0x000E_2001_0001);
+const BOB_UUID: Uuid = Uuid::from_u128(0x000E_2001_0002);
+const CHARLIE_UUID: Uuid = Uuid::from_u128(0x000E_2001_0003);
+
+fn build_dimension_inventory(host: &World, _: &DimensionBuild<'_>, sub_app: &mut SubApp) {
+    if let Some(table) = host.get_resource::<ItemTable>().copied() {
+        sub_app.insert_resource(table);
+    }
+    sub_app.add_plugins((
+        ItemPlugin::default(),
+        VanillaInventoryPlugin,
+        InventoryServerPlugin,
+    ));
+}
+
+struct TestServer {
+    app: App,
+    dim: Entity,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin {
+            task_pool_options: TaskPoolOptions::with_num_threads(2),
+        });
+        register_pack_sources(
+            &mut app,
+            &PackRoots {
+                assets: ".".to_owned(),
+                vanilla: PathBuf::from("."),
+            },
+            PackLayering {
+                local_packs: Vec::new(),
+                builtin: |_| None,
+            },
+        );
+        app.add_plugins(AssetPlugin {
+            watch_for_changes_override: Some(false),
+            file_path: ".".to_owned(),
+            ..Default::default()
+        });
+        app.add_plugins(TimePlugin);
+        app.insert_resource(Time::<Fixed>::from_hz(20.0));
+        app.add_plugins(StatesPlugin);
+        app.add_plugins(PlayerPersistencePlugin);
+        app.init_state::<AppState>();
+
+        app.add_message::<OutboundPlayerPacket>();
+        app.add_message::<InboundPlayerPacket>();
+        app.add_message::<OutboundPlayerAttached>();
+        app.add_message::<InboundPlayerDespawn>();
+        app.add_message::<JoinRequested>();
+        app.add_message::<JoinPlaced>();
+        app.init_resource::<DimSpawnQueue>();
+        app.init_resource::<DimDespawnQueue>();
+        app.init_resource::<PlayerSessionCounter>();
+        app.insert_resource(WorldPlacement(Placement::Inline));
+        app.add_plugins((DimCellsPlugin, DimInputsPlugin));
+
+        let registries = test_registries().clone();
+        let (blocks, items) = test_corpus();
+        install_registries(
+            app.world_mut(),
+            registries.clone(),
+            blocks.clone(),
+            items.clone(),
+        );
+        install_item_table(app.world_mut(), test_item_table()).expect("item table installs");
+
+        app.world_mut()
+            .get_resource_or_init::<DimensionBuilders>()
+            .add(build_dimension_inventory);
+
+        app.add_plugins(CommandPlugin::<VanillaCommands>::new());
+        app.add_plugins(VanillaCommandsPlugin);
+        app.add_plugins(Sector0ServerPlugin);
+
+        app.insert_resource(OpList::new([OpListEntry {
+            uuid: ALICE_UUID,
+            name: "Alice".into(),
+            level: 4,
+            bypasses_player_limit: false,
+        }]));
+        app.insert_resource(DefaultOpLevel(PlayerOpLevel(0)));
+        app.insert_resource(DefaultGameMode(GameMode::Survival));
+
+        app.finish();
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Playing);
+        app.update();
+
+        for _ in 0..16 {
+            app.world_mut().spawn_empty();
+        }
+        let dim_type = Resolver::id(
+            &registries,
+            &ResourceKeyBuf::from_location(rl!("minecraft:overworld").into()),
+        )
+        .expect("overworld dimension type exists");
+        app.world_mut()
+            .resource_mut::<DimSpawnQueue>()
+            .0
+            .push(DimSpawnRequest {
+                dimension: ResourceKeyBuf::from_location(rl!("minecraft:overworld").into()),
+                dimension_type: dim_type,
+            });
+        drain_dim_spawn_queue(&mut app);
+
+        let dim = app
+            .world()
+            .try_query::<(Entity, &DimSubAppHandle, &ResourceKeyBuf<DimKey>)>()
+            .expect("dim handle query")
+            .iter(app.world())
+            .find(|(_, _, key)| key.as_str() == "minecraft:overworld")
+            .map(|(entity, _, _)| entity)
+            .expect("overworld spawned");
+
+        let mut server = Self { app, dim };
+        server.load_flat_columns(-2..=2, -4..=2);
+        server.ticks_all(2);
+        server
+    }
+
+    fn dim_world(&mut self) -> &mut World {
+        self.app
+            .world_mut()
+            .resource_mut::<DimCells>()
+            .into_inner()
+            .cell_sub_apps_mut(self.dim)
+            .next()
+            .expect("dim sub_app")
+            .world_mut()
+    }
+
+    fn load_flat_columns(
+        &mut self,
+        cx_range: std::ops::RangeInclusive<i32>,
+        cz_range: std::ops::RangeInclusive<i32>,
+    ) {
+        let world = self.dim_world();
+        let blocks = world.resource::<Blocks>().clone();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let dirt = blocks.default_state("minecraft:dirt").unwrap();
+        let grass = blocks.default_state("minecraft:grass_block").unwrap();
+        let bedrock = blocks.default_state("minecraft:bedrock").unwrap();
+
+        let (dimension, config) = world
+            .query_filtered::<(Entity, &DimensionTypeConfig), With<WorldDim>>()
+            .single(world)
+            .map(|(e, c)| (e, *c))
+            .unwrap();
+        let min_section = config.min_y >> 4;
+        let section_count = config.section_count as usize;
+        let flat_section = GROUND_SURFACE_Y >> 4;
+
+        for cx in cx_range {
+            for cz in cz_range.clone() {
+                let mut sections = ColumnSections::new(min_section, section_count);
+                for chunk_y in min_section..min_section + config.section_count as i32 {
+                    let states = if chunk_y < flat_section {
+                        SectionStates::homogeneous(stone)
+                    } else if chunk_y == flat_section {
+                        let mut s = SectionStates::homogeneous(BlockStateId::AIR);
+                        for lx in 0..16_u8 {
+                            for lz in 0..16_u8 {
+                                s.set(LocalPos::new(lx, 0, lz), bedrock);
+                                s.set(LocalPos::new(lx, 1, lz), dirt);
+                                s.set(LocalPos::new(lx, 2, lz), dirt);
+                                s.set(LocalPos::new(lx, 3, lz), grass);
+                            }
+                        }
+                        s
+                    } else {
+                        SectionStates::homogeneous(BlockStateId::AIR)
+                    };
+                    let section = world.spawn(SectionStage::Loaded).id();
+                    let pos = SectionPos::new(cx, chunk_y, cz);
+                    let mut index = world.get_mut::<SectionIndex>(dimension).unwrap();
+                    index.insert(pos, section);
+                    index.land(pos, section, ChunkBlocks::new(states), None, false);
+                    sections.set_loaded(chunk_y, section);
+                }
+                let mut surface = ColumnHeights::new(config.height, config.min_y);
+                for x in 0..16 {
+                    for z in 0..16 {
+                        surface.set(x, z, GROUND_SURFACE_Y);
+                    }
+                }
+                let col = world
+                    .spawn((
+                        sections,
+                        SurfaceHeightmap(surface.clone()),
+                        SolidHeightmap(surface.clone()),
+                        MotionHeightmap(surface.clone()),
+                        NoLeavesHeightmap(surface),
+                    ))
+                    .id();
+                world.get_mut::<ColumnIndex>(dimension).unwrap().insert(
+                    ColumnPos::new(cx, cz),
+                    ColumnSlot {
+                        entity: col,
+                        section_count: config.section_count,
+                    },
+                );
+            }
+        }
+    }
+
+    fn join_player(&mut self, uuid: Uuid, name: &str, pos: DVec3) -> (Entity, PlayerSession) {
+        let session = self
+            .app
+            .world_mut()
+            .resource_mut::<PlayerSessionCounter>()
+            .next();
+        let anchor = self
+            .app
+            .world_mut()
+            .spawn((
+                GameProfile {
+                    id: uuid,
+                    username: name.into(),
+                    properties: Vec::new(),
+                },
+                SessionBundle::placed(session, SessionPlacement::new(Place::Joining(self.dim), 0)),
+            ))
+            .id();
+        self.app.world_mut().spawn(HostAnchorRef(anchor));
+        let snapshot = PersistedSnapshot::joining_player(
+            uuid,
+            name.into(),
+            pos,
+            Vec2::new(0.0, 0.0),
+            None,
+        );
+        let sent = self
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .send_control(
+                self.dim,
+                ToDim::Spawn(InboundPlayerSpawn {
+                    session,
+                    snapshot,
+                    dimensions: Vec::new().into(),
+                }),
+            );
+        assert!(sent);
+        self.ticks_all(2);
+        self.send_packet(session, &ServerboundPlayerLoaded);
+        self.ticks_all(1);
+        (self.player_entity(session), session)
+    }
+
+    fn despawn_player(&mut self, session: PlayerSession) {
+        let _ = self
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .send_control(
+                self.dim,
+                ToDim::Despawn(InboundPlayerDespawn { session }),
+            );
+        self.ticks_all(2);
+    }
+
+    fn send_packet<P: Packet + Encode>(&mut self, session: PlayerSession, packet: &P) {
+        let mut data = Vec::new();
+        packet.encode(&mut data).unwrap();
+        let data = Bytes::from(data);
+        let trigger = PacketDispatcher::serverbound()
+            .with_play(mcrs_minecraft_engine_edge::GAME_SERVERBOUND)
+            .dispatch(ConnectionState::Game, P::ID, &data)
+            .unwrap();
+        let sent = self
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .try_send_serverbound(
+                self.dim,
+                InboundPlayerPacket {
+                    session,
+                    id: P::ID,
+                    data,
+                    trigger,
+                    acknowledged_tick: 0,
+                    arrival: Instant::now(),
+                },
+            );
+        assert!(sent.is_ok());
+    }
+
+    fn send_sector0(&mut self, session: PlayerSession, msg: &ClientMessage) {
+        let bytes = encode_client(msg).expect("client msg encodes");
+        let channel = rl!("sector0:v1");
+        let pkt = mcrs_minecraft_protocol_game::serverbound::ServerboundCustomPayload(
+            common::serverbound::Payload::Raw(common::serverbound::CustomPayload {
+                channel,
+                data: Bounded(mcrs_minecraft_protocol::RawBytes(&bytes)),
+            }),
+        );
+        self.send_packet(session, &pkt);
+    }
+
+    fn ticks_all(&mut self, n: usize) -> Vec<OutboundPlayerPacket> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            self.app.update();
+            mcrs_minecraft_engine_server::runner::between_ticks(&mut self.app);
+            deliver_answers(self.app.world_mut(), Answers::All);
+            out.extend(
+                self.app
+                    .world_mut()
+                    .resource_mut::<Messages<OutboundPlayerPacket>>()
+                    .drain(),
+            );
+        }
+        out
+    }
+
+    fn player_entity(&mut self, session: PlayerSession) -> Entity {
+        let world = self.dim_world();
+        world
+            .query_filtered::<(Entity, &Owner), With<Player>>()
+            .iter(world)
+            .find(|(_, owner)| owner.0 == session)
+            .map(|(e, _)| e)
+            .expect("player exists in dim")
+    }
+
+    fn give_medkit(&mut self, player: Entity) {
+        let world = self.dim_world();
+        let granted = world
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<(&Slots, Option<&PlayerGameMode>)>,
+                      table: Option<Res<ItemTable>>,
+                      vanilla_req: Option<Res<VanillaInventoryRequests>>,
+                      eq_src: Option<Res<EquipmentRequestSource>>| {
+                    let (slots, gm) = players.get(player).unwrap();
+                    give_full_medkit(
+                        player,
+                        slots,
+                        gm,
+                        table.as_deref(),
+                        vanilla_req.is_some(),
+                        eq_src.map(|s| s.0),
+                        &mut commands,
+                    )
+                },
+            )
+            .unwrap();
+        assert_eq!(granted, 16);
+        self.ticks_all(2);
+    }
+
+    fn find_med_slot(&mut self, player: Entity, want_id: &str) -> Option<(u8, u16)> {
+        let want = want_id.to_owned();
+        let world = self.dim_world();
+        world
+            .run_system_once(move |players: Query<&Slots>, cd: Query<&CustomData>| {
+                let slots = players.get(player).ok()?;
+                for idx in 0..36u16 {
+                    if let Some((id, charges, _)) = read_slot_medical_item(slots, idx, &cd)
+                        && id == want
+                    {
+                        return Some((idx as u8, charges));
+                    }
+                }
+                None
+            })
+            .unwrap()
+    }
+
+    fn spawn_vehicle(&mut self, spec_id: &str, pos: GlamDVec3) -> u32 {
+        let spec_id = spec_id.to_owned();
+        let world = self.dim_world();
+        world
+            .run_system_once(
+                move |mut commands: Commands,
+                      catalog: Res<VehicleCatalog>,
+                      mut next_ids: bevy_ecs::prelude::ResMut<NextIds>,
+                      mut index: bevy_ecs::prelude::ResMut<VehicleIndex>,
+                      mut packets: bevy_ecs::prelude::MessageWriter<OutboundPlayerPacket>| {
+                    spawn_vehicle_with_team(
+                        &mut commands,
+                        &catalog,
+                        &mut next_ids,
+                        &mut index,
+                        &mut packets,
+                        &[],
+                        &spec_id,
+                        pos,
+                        0.0,
+                        TEAM_FRIENDLY,
+                    )
+                    .expect("vehicle spawns")
+                },
+            )
+            .unwrap()
+    }
+}
+
+fn decode_for_session(
+    packets: &[OutboundPlayerPacket],
+    session: PlayerSession,
+) -> Vec<ServerMessage> {
+    let custom_payload_id = row_of(game_clientbound::NAMES, "custom_payload").unwrap();
+    let mut out = Vec::new();
+    for pkt in packets {
+        let matches = match &pkt.target {
+            PacketTarget::SinglePlayer(s) => *s == session,
+            PacketTarget::PlayerSet(set) => set.contains(&session),
+            PacketTarget::AllPlayers | PacketTarget::AllInDim(_) => true,
+        };
+        if !matches {
+            continue;
+        }
+        if let PacketPayload::OwnEntityState(bytes) = &pkt.data {
+            let mut slice = bytes.as_ref();
+            if let Ok(id) = VarInt::decode(&mut slice)
+                && id.0 == custom_payload_id
+                && let Ok(common::clientbound::Payload::Raw(raw)) =
+                    common::clientbound::Payload::decode(&mut slice)
+                && raw.channel == rl!("sector0:v1")
+            {
+                out.push(decode_server(raw.data.0.0).expect("valid server msg"));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn inbound_session_and_commit_heals_bleed_consumes_item_and_emits_detailed_state() {
+    let mut server = TestServer::start();
+    let (alice, alice_sess) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0.0, -60.0, 2.0));
+    server.give_medkit(alice);
+
+    // Apply shrapnel LightBleed (severity <= 0.65) to RightArm.
+    server.dim_world().write_message(PlayerMedicalDamageEvent {
+        player: alice,
+        hit: AnatomicalHit::default_for(BodyZone::RightArm),
+        damage: 14.0,
+        cause: DamageCause::Shrapnel,
+        caliber_mm: 0.0,
+        overpressure_kpa: 0.0,
+        blast_dist_m: 10.0,
+        impulse: [0.0; 3],
+    });
+    server.ticks_all(2);
+
+    // Ensure a light bleed wound is present and grab its wound_id.
+    let wound_id = {
+        let world = server.dim_world();
+        let med = world.get::<PlayerMedical>(alice).unwrap();
+        let z = med.0.zone(BodyZone::RightArm);
+        z.iter_wounds()
+            .find(|w| w.kind == WoundKind::LightBleed)
+            .expect("shrapnel caused LightBleed on RightArm")
+            .wound_id
+    };
+    let (plaster_slot, init_charges) = server
+        .find_med_slot(alice, ITEM_ID_FIELD_PLASTER)
+        .expect("plaster in inventory");
+    assert_eq!(init_charges, 1);
+
+    // Start Plaster session on self RightArm.
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+            action: 2, // StartProcedure
+            target_kind: 0,
+            target_id: player_network_id(alice_sess) as u32,
+            zone: ProtoBodyZone::RightArm,
+            wound_id,
+            item_slot: plaster_slot,
+            item_id: ITEM_ID_FIELD_PLASTER.to_owned(),
+        }),
+    );
+    let pkts = server.ticks_all(2);
+    let msgs = decode_for_session(&pkts, alice_sess);
+    let session_id = msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::MedicalSessionAck(ack) if ack.status == ACK_ACCEPTED => {
+                Some(ack.session_id)
+            }
+            _ => None,
+        })
+        .expect("expected MedicalSessionAck::Accepted");
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, ServerMessage::PeerMedicalVisualSync(p) if p.anim_kind != 0)),
+        "expected PeerMedicalVisualSync on procedure start"
+    );
+
+    // Wait >= 1.1 s (24 ticks = 1.2 s) then commit Plaster step.
+    server.ticks_all(24);
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
+            session_id,
+            step_kind: 0, // Plaster
+            step_index: 1,
+            param_u8: 0,
+            zone: ProtoBodyZone::RightArm,
+            wound_id,
+        }),
+    );
+    let commit_pkts = server.ticks_all(2);
+    let commit_msgs = decode_for_session(&commit_pkts, alice_sess);
+    assert!(
+        commit_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::MedicalSessionAck(ack)
+                if ack.session_id == session_id && ack.status == ACK_COMPLETED
+        )),
+        "expected MedicalSessionAck::Completed"
+    );
+    assert!(
+        commit_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalDetailedState(_))),
+        "expected MedicalDetailedState broadcast"
+    );
+
+    // Light bleed healed & plaster consumed from inventory.
+    let med = server.dim_world().get::<PlayerMedical>(alice).unwrap();
+    assert!(!med.0.zone(BodyZone::RightArm).has_wound(WoundKind::LightBleed));
+    assert!(
+        server.find_med_slot(alice, ITEM_ID_FIELD_PLASTER).is_none(),
+        "single-charge field_plaster must be removed after commit"
+    );
+}
+
+#[test]
+fn medic_moving_beyond_2_5m_or_disconnecting_cancels_session_and_releases_lock() {
+    let mut server = TestServer::start();
+    let (alice, alice_sess) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0.0, -60.0, 2.0));
+    let (bob, bob_sess) = server.join_player(BOB_UUID, "Bob", DVec3::new(1.5, -60.0, 2.0));
+    let (charlie, charlie_sess) =
+        server.join_player(CHARLIE_UUID, "Charlie", DVec3::new(1.5, -60.0, 3.2));
+    server.give_medkit(alice);
+    server.give_medkit(charlie);
+
+    // Wound Bob's Thorax with LightBleed.
+    server.dim_world().write_message(PlayerMedicalDamageEvent {
+        player: bob,
+        hit: AnatomicalHit::default_for(BodyZone::Thorax),
+        damage: 20.0,
+        cause: DamageCause::Shrapnel,
+        caliber_mm: 0.0,
+        overpressure_kpa: 0.0,
+        blast_dist_m: 10.0,
+        impulse: [0.0; 3],
+    });
+    server.ticks_all(2);
+
+    let bob_net = player_network_id(bob_sess) as u32;
+    let (alice_band_slot, _) = server
+        .find_med_slot(alice, ITEM_ID_ASEPTIC_BANDAGE)
+        .unwrap();
+    let (charlie_band_slot, _) = server
+        .find_med_slot(charlie, ITEM_ID_ASEPTIC_BANDAGE)
+        .unwrap();
+
+    // Alice starts bandaging Bob's Thorax -> Accepted.
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+            action: 2,
+            target_kind: 1,
+            target_id: bob_net,
+            zone: ProtoBodyZone::Thorax,
+            wound_id: 0,
+            item_slot: alice_band_slot,
+            item_id: ITEM_ID_ASEPTIC_BANDAGE.to_owned(),
+        }),
+    );
+    let pkts1 = server.ticks_all(2);
+    assert!(
+        decode_for_session(&pkts1, alice_sess)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalSessionAck(a) if a.status == ACK_ACCEPTED))
+    );
+
+    // Move Alice 4.0 m away (> 2.5 m) -> auto-cancelled!
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(alice).unwrap();
+        *tf = tf.with_translation(DVec3::new(-5.0, -60.0, 2.0));
+    }
+    let pkts_cancel = server.ticks_all(2);
+    assert!(
+        decode_for_session(&pkts_cancel, alice_sess)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalSessionAck(a) if a.status == ACK_CANCELLED)),
+        "moving > 2.5 m must emit MedicalSessionAck::Cancelled"
+    );
+
+    // Charlie immediately acquires the lock on Bob's Thorax -> Accepted, then Charlie disconnects -> lock released!
+    server.send_sector0(
+        charlie_sess,
+        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+            action: 2,
+            target_kind: 1,
+            target_id: bob_net,
+            zone: ProtoBodyZone::Thorax,
+            wound_id: 0,
+            item_slot: charlie_band_slot,
+            item_id: ITEM_ID_ASEPTIC_BANDAGE.to_owned(),
+        }),
+    );
+    let pkts_c = server.ticks_all(2);
+    assert!(
+        decode_for_session(&pkts_c, charlie_sess)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalSessionAck(a) if a.status == ACK_ACCEPTED))
+    );
+
+    server.despawn_player(charlie_sess);
+
+    // Move Alice back within 1.5 m -> Alice acquires lock cleanly after Charlie's disconnect.
+    {
+        let world = server.dim_world();
+        let mut tf = world.get_mut::<Transform>(alice).unwrap();
+        *tf = tf.with_translation(DVec3::new(0.5, -60.0, 2.0));
+    }
+    server.ticks_all(1);
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+            action: 2,
+            target_kind: 1,
+            target_id: bob_net,
+            zone: ProtoBodyZone::Thorax,
+            wound_id: 0,
+            item_slot: alice_band_slot,
+            item_id: ITEM_ID_ASEPTIC_BANDAGE.to_owned(),
+        }),
+    );
+    let pkts_reacquire = server.ticks_all(2);
+    assert!(
+        decode_for_session(&pkts_reacquire, alice_sess)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalSessionAck(a) if a.status == ACK_ACCEPTED)),
+        "disconnected medic's lock must be released immediately"
+    );
+}
+
+#[test]
+fn enclosed_vehicle_fire_or_knockout_cancels_active_medical_session() {
+    let mut server = TestServer::start();
+    let vid = server.spawn_vehicle("m1a2_sepv3_abrams", GlamDVec3::new(0.0, -60.0, 6.0));
+    let (alice, alice_sess) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0.0, -60.0, 3.0));
+    server.give_medkit(alice);
+
+    // Board Abrams driver seat (enclosed cab).
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: vid,
+            seat_id: "driver_main".to_owned(),
+        }),
+    );
+    server.ticks_all(2);
+    assert!(
+        server
+            .dim_world()
+            .get::<sector0_server::vehicle_plugin::VehicleOccupant>(alice)
+            .is_some(),
+        "Alice must be seated in driver_main"
+    );
+
+    // Wound Alice's RightArm with LightBleed and start bandaging inside the enclosed cab (legal on arms!).
+    server.dim_world().write_message(PlayerMedicalDamageEvent {
+        player: alice,
+        hit: AnatomicalHit::default_for(BodyZone::RightArm),
+        damage: 18.0,
+        cause: DamageCause::Shrapnel,
+        caliber_mm: 0.0,
+        overpressure_kpa: 0.0,
+        blast_dist_m: 10.0,
+        impulse: [0.0; 3],
+    });
+    server.ticks_all(2);
+
+    let (band_slot, _) = server
+        .find_med_slot(alice, ITEM_ID_ASEPTIC_BANDAGE)
+        .unwrap();
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+            action: 2,
+            target_kind: 0,
+            target_id: player_network_id(alice_sess) as u32,
+            zone: ProtoBodyZone::RightArm,
+            wound_id: 0,
+            item_slot: band_slot,
+            item_id: ITEM_ID_ASEPTIC_BANDAGE.to_owned(),
+        }),
+    );
+    let pkts_start = server.ticks_all(2);
+    assert!(
+        decode_for_session(&pkts_start, alice_sess)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalSessionAck(a) if a.status == ACK_ACCEPTED))
+    );
+
+    // Trigger interior vehicle fire -> active medical session must cancel immediately!
+    {
+        let world = server.dim_world();
+        let v_ent = *world.resource::<VehicleIndex>().0.get(&vid).unwrap();
+        let mut veh = world.get_mut::<Vehicle>(v_ent).unwrap();
+        veh.damage.fuel_fire_active = true;
+    }
+    let pkts_fire = server.ticks_all(2);
+    assert!(
+        decode_for_session(&pkts_fire, alice_sess)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalSessionAck(a) if a.status == ACK_CANCELLED)),
+        "enclosed vehicle fire must cancel active medical session"
+    );
+}
+
+#[test]
+fn respawn_after_3s_resets_medical_and_postmortem_corpse_crush_leaves_live_player_untouched() {
+    let mut server = TestServer::start();
+    let death_spot = DVec3::new(8.0, -60.0, -10.0);
+    let (alice, alice_sess) = server.join_player(ALICE_UUID, "Alice", death_spot);
+
+    // Lethal 12.7 mm headshot -> Dead (IntactRagdoll) + spawns PlayerCorpseEntity.
+    server.dim_world().write_message(PlayerMedicalDamageEvent {
+        player: alice,
+        hit: AnatomicalHit::default_for(BodyZone::Head),
+        damage: 120.0,
+        cause: DamageCause::Ballistic,
+        caliber_mm: 12.7,
+        overpressure_kpa: 0.0,
+        blast_dist_m: 20.0,
+        impulse: [1.0, 0.5, 0.0],
+    });
+    server.ticks_all(2);
+
+    assert_eq!(
+        server.dim_world().get::<PlayerMedical>(alice).unwrap().0.life_state,
+        LifeState::Dead
+    );
+    let corpse_count = {
+        let world = server.dim_world();
+        world.query::<&PlayerCorpseEntity>().iter(world).count()
+    };
+    assert_eq!(corpse_count, 1, "death must spawn a tracked PlayerCorpseEntity");
+
+    // Advance 1.5 s (30 ticks) -> early respawn request MUST be rejected!
+    server.ticks_all(30);
+    server.send_sector0(alice_sess, &ClientMessage::MedicalRespawnRequest);
+    server.ticks_all(2);
+    assert_eq!(
+        server.dim_world().get::<PlayerMedical>(alice).unwrap().0.life_state,
+        LifeState::Dead,
+        "respawn must be rejected before 3.0 s"
+    );
+
+    // Advance another 2.0 s (40 ticks -> total 3.5 s) -> respawn accepted!
+    server.ticks_all(40);
+    server.send_sector0(alice_sess, &ClientMessage::MedicalRespawnRequest);
+    server.ticks_all(2);
+    {
+        let world = server.dim_world();
+        let med = world.get::<PlayerMedical>(alice).unwrap();
+        assert_eq!(med.0.life_state, LifeState::Alive);
+        assert!((med.0.total_hp() - 440.0).abs() < 0.01);
+        assert!((med.0.meta.energy - 100.0).abs() < 0.01);
+        assert!((med.0.meta.hydration - 100.0).abs() < 0.01);
+        assert_eq!(
+            *world.get::<PlayerPostureState>(alice).unwrap(),
+            PlayerPostureState::Normal
+        );
+    }
+
+    // Drive a moving Abrams straight over the old PlayerCorpseEntity at death_spot!
+    let vid = server.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(death_spot.x, death_spot.y, death_spot.z),
+    );
+    {
+        let world = server.dim_world();
+        let v_ent = *world.resource::<VehicleIndex>().0.get(&vid).unwrap();
+        let mut veh = world.get_mut::<Vehicle>(v_ent).unwrap();
+        veh.chassis.vel = glam::DVec3::new(0.0, 0.0, -4.0);
+    }
+    let crush_pkts = server.ticks_all(4);
+    let crush_msgs = decode_for_session(&crush_pkts, alice_sess);
+    assert!(
+        crush_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::CorpsePostMortemUpdate(u) if u.posture == NpcPosture::DeadCrushed
+        )),
+        "tank track running over old PlayerCorpseEntity must emit CorpsePostMortemUpdate(DeadCrushed)"
+    );
+
+    // Live respawned player remains completely healthy at 440 HP!
+    let live_med = server.dim_world().get::<PlayerMedical>(alice).unwrap();
+    assert_eq!(live_med.0.life_state, LifeState::Alive);
+    assert!((live_med.0.total_hp() - 440.0).abs() < 0.01);
+}
+
+#[test]
+fn fall_damage_over_8_5_mps_fractures_legs_and_sprinting_blacked_leg_drains_hp() {
+    let mut server = TestServer::start();
+    let (alice, _) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0.0, -50.0, 2.0));
+
+    // Simulate realistic 12.0 m/s (> 8.5 m/s) fall across ticks (0.60 m per 0.05 s tick) then landing.
+    for y in [-50.0, -50.60, -51.20, -51.80, -51.80] {
+        {
+            let world = server.dim_world();
+            let mut tf = world.get_mut::<Transform>(alice).unwrap();
+            *tf = tf.with_translation(DVec3::new(0.0, y, 2.0));
+        }
+        server.ticks_all(1);
+    }
+
+    let after_fall = server.dim_world().get::<PlayerMedical>(alice).unwrap().0.clone();
+    assert!(
+        after_fall.zone(BodyZone::LeftLeg).fractured
+            || after_fall.zone(BodyZone::RightLeg).fractured,
+        "fall impact > 8.5 m/s must fracture legs"
+    );
+    assert!(after_fall.total_hp() < 440.0);
+
+    // Black out LeftLeg (0 HP) with active painkiller so sprint is mechanically possible, then sprint 1.0 s!
+    {
+        let world = server.dim_world();
+        let mut med = world.get_mut::<PlayerMedical>(alice).unwrap();
+        med.0.zone_mut(BodyZone::LeftLeg).hp = 0.0;
+        med.0.meta.painkiller_s = 60.0;
+        med.0.meta.painkiller_strength = 0.9;
+        med.0.recompute_modifiers();
+    }
+    let hp_before_sprint = server.dim_world().get::<PlayerMedical>(alice).unwrap().0.total_hp();
+    for step in 1..=20 {
+        {
+            let world = server.dim_world();
+            let mut tf = world.get_mut::<Transform>(alice).unwrap();
+            // 0.30 m per 0.05 s tick = 6.0 m/s sprint!
+            *tf = tf.with_translation(DVec3::new(0.0, -60.0, 2.0 + (step as f64) * 0.30));
+        }
+        server.ticks_all(1);
+    }
+    let hp_after_sprint = server.dim_world().get::<PlayerMedical>(alice).unwrap().0.total_hp();
+    assert!(
+        hp_after_sprint < hp_before_sprint - 1.0,
+        "sprinting on blacked 0 HP leg must drain body HP (before={hp_before_sprint}, after={hp_after_sprint})"
+    );
+}
