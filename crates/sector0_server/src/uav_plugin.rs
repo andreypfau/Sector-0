@@ -690,7 +690,14 @@ impl UavRegistry {
     }
 
     pub fn can_spawn_for_team(&self, team_id: u8) -> bool {
-        self.active_uavs.len() < MAX_UAV_STATES && self.team_uav_count(team_id) < MAX_UAVS_PER_TEAM
+        self.can_spawn_for_team_with_extra(team_id, &[])
+    }
+
+    pub fn can_spawn_for_team_with_extra(&self, team_id: u8, extra: &[ActiveUav]) -> bool {
+        let total = self.active_uavs.len() + extra.len();
+        let team =
+            self.team_uav_count(team_id) + extra.iter().filter(|u| u.team_id == team_id).count();
+        total < MAX_UAV_STATES && team < MAX_UAVS_PER_TEAM
     }
 
     pub fn find_uav(&self, uav_id: u32) -> Option<&ActiveUav> {
@@ -1267,6 +1274,7 @@ fn process_uav_packets(
         .map(|(_, o, _, _, _, _, _, _, _)| o.0)
         .collect();
     let mut stack_rem: TickStackRem = HashMap::new();
+    let mut pack_up_grants: HashMap<Entity, usize> = HashMap::new();
     let view = world_view.get(*dimension);
 
     for pkt in reader.read() {
@@ -1291,7 +1299,7 @@ fn process_uav_packets(
                 &mut registry,
                 &players,
                 &mut aux,
-                &mut stack_rem,
+                &mut pack_up_grants,
                 &sessions,
                 &mut commands,
                 &mut packets,
@@ -1677,7 +1685,7 @@ fn handle_launcher_interact(
     registry: &mut UavRegistry,
     players: &UavPlayerQuery<'_, '_>,
     aux: &mut UavPacketAux<'_, '_>,
-    _stack_rem: &mut TickStackRem,
+    pack_up_grants: &mut HashMap<Entity, usize>,
     sessions: &[PlayerSession],
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
@@ -1720,9 +1728,13 @@ fn handle_launcher_interact(
             );
         }
         LAUNCHER_INTERACT_ROTATE_YAW => {
-            if launcher.firing_remaining_s > 0.0 || launcher.deploy_remaining_s > 0.0 {
+            if launcher.firing_remaining_s > 0.0
+                || launcher.deploy_remaining_s > 0.0
+                || launcher.reload_remaining_s > 0.0
+            {
                 return;
             }
+            launcher.pending_launch = None;
             launcher.target_yaw_rad = Some(wrap_angle_rad(msg.target_yaw_rad));
             launcher.yaw_rotate_remaining_s = spec.operation.yaw_rotate_time_s.max(0.05);
             launcher.dirty = true;
@@ -1754,10 +1766,46 @@ fn handle_launcher_interact(
             );
         }
         LAUNCHER_INTERACT_PACK_UP => {
-            if launcher.firing_remaining_s > 0.0 {
+            let full_reserve = spec.operation.field_ammo_capacity.saturating_sub(1);
+            if launcher.deploy_remaining_s > 0.0
+                || launcher.reload_remaining_s > 0.0
+                || launcher.firing_remaining_s > 0.0
+                || launcher.pending_launch.is_some()
+                || !launcher.loaded_drone
+                || launcher.reserve_drones != full_reserve
+            {
+                return;
+            }
+            let Some(slots) = slots else {
+                return;
+            };
+            let free_slots = (0..36_usize)
+                .filter(|&idx| slots.get(idx).is_none())
+                .count();
+            let used_grants = *pack_up_grants.get(&player).unwrap_or(&0);
+            if free_slots <= used_grants {
                 return;
             }
             let item_id = spec.id.clone();
+            let given = give_equipment_item_with_count(
+                player,
+                &item_id,
+                1,
+                None,
+                true,
+                slots,
+                gm,
+                &aux.custom_data,
+                Some(&aux.counts),
+                aux.table.as_deref(),
+                aux.vanilla_req.is_some(),
+                aux.eq_src.as_deref().map(|s| s.0),
+                commands,
+            );
+            if !given {
+                return;
+            }
+            *pack_up_grants.entry(player).or_insert(0) += 1;
             launcher.despawned = true;
             let msg_wire = launcher.to_wire(spec);
             broadcast_sector0(
@@ -1765,23 +1813,6 @@ fn handle_launcher_interact(
                 sessions.iter().copied(),
                 &ServerMessage::UavLauncherState(msg_wire),
             );
-            if let Some(slots) = slots {
-                let _ = give_equipment_item_with_count(
-                    player,
-                    &item_id,
-                    1,
-                    None,
-                    true,
-                    slots,
-                    gm,
-                    &aux.custom_data,
-                    Some(&aux.counts),
-                    aux.table.as_deref(),
-                    aux.vanilla_req.is_some(),
-                    aux.eq_src.as_deref().map(|s| s.0),
-                    commands,
-                );
-            }
         }
         _ => {}
     }
@@ -2163,6 +2194,7 @@ fn handle_camera_switch(
         .filter(|u| {
             u.team_id == TEAM_FRIENDLY
                 && !u.gimbal_destroyed
+                && u.operator_live.is_none_or(|op| op == player)
                 && catalog
                     .get_uav(&u.spec_id)
                     .is_some_and(|s| s.optics.is_some())
@@ -2199,6 +2231,18 @@ fn handle_camera_switch(
         _ => return,
     };
 
+    let target_valid = registry.find_uav(target_id).is_some_and(|u| {
+        u.team_id == TEAM_FRIENDLY
+            && !u.gimbal_destroyed
+            && u.operator_live.is_none_or(|op| op == player)
+            && catalog
+                .get_uav(&u.spec_id)
+                .is_some_and(|s| s.optics.is_some())
+    });
+    if !target_valid {
+        return;
+    }
+
     if current_live != Some(target_id) {
         registry.detach_operator_camera(player);
     }
@@ -2207,11 +2251,6 @@ fn handle_camera_switch(
         let Some(uav) = registry.find_uav_mut(target_id) else {
             return;
         };
-        if let Some(other_op) = uav.operator_live
-            && other_op != player
-        {
-            return;
-        }
         uav.operator_live = Some(player);
         uav.ground_lock_pos.unwrap_or_else(|| uav.pos())
     };
@@ -2284,26 +2323,35 @@ fn handle_gimbal_control(
         msg.sensor_mode.min(1)
     };
 
-    let explicit_aim = msg.gimbal_yaw_rad.is_finite()
+    let p_min = optics.gimbal_pitch_min_deg.to_radians();
+    let p_max = optics.gimbal_pitch_max_deg.to_radians().max(p_min);
+    let aim_update = msg.gimbal_yaw_rad.is_finite()
         && msg.gimbal_pitch_rad.is_finite()
-        && (msg.gimbal_yaw_rad.abs() > 1e-4 || msg.gimbal_pitch_rad.abs() > 1e-4);
-    if optics.gimbal_yaw_bone.is_some() {
-        if explicit_aim || msg.action == GIMBAL_ACTION_UPDATE {
-            uav.gimbal_yaw_rad = wrap_angle_rad(msg.gimbal_yaw_rad);
-            let p_min = optics.gimbal_pitch_min_deg.to_radians();
-            let p_max = optics.gimbal_pitch_max_deg.to_radians().max(p_min);
-            uav.gimbal_pitch_rad =
-                finite_f32(msg.gimbal_pitch_rad, uav.gimbal_pitch_rad).clamp(p_min, p_max);
-        }
-    } else if explicit_aim {
-        uav.gimbal_yaw_rad = wrap_angle_rad(msg.gimbal_yaw_rad);
-        uav.gimbal_pitch_rad = finite_f32(msg.gimbal_pitch_rad, uav.pitch_rad()).clamp(-1.48, 1.48);
-    }
+        && matches!(
+            msg.action,
+            GIMBAL_ACTION_UPDATE | GIMBAL_ACTION_TOGGLE_GROUND_LOCK | GIMBAL_ACTION_LRF_LASER_PING
+        );
 
     let gimbal_pos = uav.gimbal_world_pos(spec);
-    let look_dir = if optics.gimbal_yaw_bone.is_none() && !explicit_aim {
-        dir_from_yaw_pitch(uav.yaw_rad(), uav.pitch_rad())
+    let look_dir = if optics.gimbal_yaw_bone.is_some() {
+        if aim_update {
+            uav.gimbal_yaw_rad = wrap_angle_rad(msg.gimbal_yaw_rad);
+            uav.gimbal_pitch_rad = msg.gimbal_pitch_rad.clamp(p_min, p_max);
+        }
+        dir_from_yaw_pitch(uav.gimbal_yaw_rad, uav.gimbal_pitch_rad)
+    } else if (p_max - p_min).abs() <= 1e-4 {
+        // Fixed nose camera (e.g. Lancet-3): strictly boresighted to airframe nose + mount offset.
+        uav.gimbal_yaw_rad = wrap_angle_rad(uav.yaw_rad());
+        let fixed_offset = 0.0_f32.clamp(p_min, p_max);
+        uav.gimbal_pitch_rad = (uav.pitch_rad() + fixed_offset).clamp(-1.48, 1.48);
+        dir_from_yaw_pitch(uav.gimbal_yaw_rad, uav.gimbal_pitch_rad)
     } else {
+        uav.gimbal_yaw_rad = wrap_angle_rad(uav.yaw_rad());
+        uav.gimbal_pitch_rad = if aim_update {
+            msg.gimbal_pitch_rad.clamp(p_min, p_max)
+        } else {
+            uav.gimbal_pitch_rad.clamp(p_min, p_max)
+        };
         dir_from_yaw_pitch(uav.gimbal_yaw_rad, uav.gimbal_pitch_rad)
     };
 
@@ -2322,6 +2370,7 @@ fn handle_gimbal_control(
                     &aux.tick_broken.0,
                     aux.vehicles.iter(),
                     &aux.vehicle_catalog,
+                    &aux.smoke_clouds.0,
                 )
                 .map(|(p, _)| p);
             }
@@ -2340,6 +2389,7 @@ fn handle_gimbal_control(
                 &aux.tick_broken.0,
                 aux.vehicles.iter(),
                 &aux.vehicle_catalog,
+                &aux.smoke_clouds.0,
             ) && let Some(intel) = aux.intel.as_deref_mut()
             {
                 intel.record_laser_spot(uav.uav_id, uav.team_id, hit_pos);
@@ -2426,6 +2476,7 @@ fn raycast_gimbal_world_hit<'a>(
     tick_broken: &HashSet<[i32; 3]>,
     vehicles: impl IntoIterator<Item = &'a Vehicle>,
     veh_catalog: &VehicleCatalog,
+    smoke_clouds: &[SmokeCloudEntry],
 ) -> Option<(DVec3, Vec3)> {
     let mut best: Option<(f64, DVec3, Vec3)> = None;
     for v in vehicles {
@@ -2439,10 +2490,11 @@ fn raycast_gimbal_world_hit<'a>(
             continue;
         };
         let bones = compute_vehicle_bones(geo, spec, v);
-        if let Some((t, n)) = first_vehicle_surface_hit(spec, &bones, origin, dir)
-            && f64::from(t) <= max_range_m
-        {
-            best = Some((f64::from(t), origin + dir * f64::from(t), n));
+        if let Some((t, n)) = first_vehicle_surface_hit(spec, &bones, origin, dir) {
+            let t_dist = f64::from(t);
+            if t_dist <= max_range_m && best.as_ref().is_none_or(|(bt, _, _)| t_dist < *bt) {
+                best = Some((t_dist, origin + dir * t_dist, n));
+            }
         }
     }
     if let (Some(dv), Some(b)) = (view, blocks)
@@ -2450,6 +2502,29 @@ fn raycast_gimbal_world_hit<'a>(
         && best.as_ref().is_none_or(|(bt, _, _)| vh.dist < *bt)
     {
         best = Some((vh.dist, vh.pos, vh.normal));
+    }
+    for cloud in smoke_clouds {
+        if cloud.remaining_s <= 0.0 || !cloud.center.is_finite() || cloud.radius_m <= 0.0 {
+            continue;
+        }
+        let oc = cloud.center - origin;
+        let proj = oc.dot(dir);
+        if proj < 0.0 {
+            continue;
+        }
+        let closest = origin + dir * proj;
+        let dist_sq = (closest - cloud.center).length_squared();
+        let r_sq = f64::from(cloud.radius_m) * f64::from(cloud.radius_m);
+        if dist_sq <= r_sq {
+            let t_enter = (proj - (r_sq - dist_sq).sqrt()).max(0.0);
+            if t_enter <= max_range_m && best.as_ref().is_none_or(|(bt, _, _)| t_enter < *bt) {
+                best = Some((
+                    t_enter,
+                    origin + dir * t_enter,
+                    (-dir).as_vec3().normalize_or(Vec3::Y),
+                ));
+            }
+        }
     }
     if best.is_none() && dir.y < -1e-4 {
         let ground_y = f64::from(GROUND_SURFACE_Y);
@@ -2546,8 +2621,16 @@ fn step_launchers_and_uavs(
         }
     }
     for idx in ready_to_fire {
+        let Some(team_id) = registry.launchers[idx].pending_launch.as_ref().map(|p| p.2) else {
+            continue;
+        };
+        if !registry.can_spawn_for_team_with_extra(team_id, &newly_spawned) {
+            // Reject queued launch cleanly without violating global/team caps or losing ammo.
+            registry.launchers[idx].pending_launch = None;
+            registry.launchers[idx].dirty = true;
+            continue;
+        }
         if let Some((op_ent, op_id, team_id, order)) = registry.launchers[idx].pending_launch.take()
-            && registry.can_spawn_for_team(team_id)
         {
             let l_spec_id = registry.launchers[idx].spec_id.clone();
             if let Some(l_spec) = catalog.get_launcher(&l_spec_id)
@@ -2719,6 +2802,7 @@ fn step_launchers_and_uavs(
         let mut step_events_fuel_exhausted = false;
         let mut step_events_ground = false;
         if let UavFlightDynamics::FixedWing(fw) = &mut uav.dynamics {
+            let mut stepped_manual = false;
             if let Some((rem_age, fpv_in)) = uav.last_fpv_input.as_mut() {
                 *rem_age -= dt;
                 if *rem_age <= 0.0
@@ -2729,18 +2813,24 @@ fn step_launchers_and_uavs(
                 } else if fw.phase == UavFlightPhase::ManualFpvFlight && spec.id == "lancet_3" {
                     let in_copy = *fpv_in;
                     step_manual_lancet_kinematics(fw, spec, &in_copy, ground_y, dt);
+                    stepped_manual = true;
                     step_events_ground = fw.pos.y <= ground_y;
-                    step_events_fuel_exhausted = fw.remaining_fuel_s <= 0.0;
+                    step_events_fuel_exhausted =
+                        fw.remaining_fuel_s <= 0.0 && spec.warhead.is_none();
                 }
             }
-            if fw.phase != UavFlightPhase::ManualFpvFlight {
+            if !stepped_manual {
+                if fw.phase == UavFlightPhase::ManualFpvFlight {
+                    fw.phase = UavFlightPhase::LoiterOrbit;
+                    fw.phase_time_s = 0.0;
+                }
                 let ev = step_fixed_wing_uav(fw, spec, target_vel_opt, ground_y, dt);
                 step_events_fuel_exhausted = ev.fuel_exhausted && spec.warhead.is_none();
                 step_events_ground = ev.ground_impact;
             }
         }
 
-        // Update stabilized gimbal orientation while Puma GroundLock is active.
+        // Update stabilized gimbal orientation while Puma GroundLock is active, or sync fixed-boresight cameras.
         if let Some(lock_pt) = uav.ground_lock_pos
             && !uav.gimbal_destroyed
         {
@@ -2748,6 +2838,16 @@ fn step_launchers_and_uavs(
             let (gy, gp_pitch) = yaw_pitch_from_dir(lock_pt - gp);
             uav.gimbal_yaw_rad = gy;
             uav.gimbal_pitch_rad = gp_pitch;
+        } else if let Some(optics) = spec.optics.as_ref()
+            && optics.gimbal_yaw_bone.is_none()
+            && (optics.gimbal_pitch_max_deg - optics.gimbal_pitch_min_deg).abs() <= 1e-2
+        {
+            let offset = 0.0_f32.clamp(
+                optics.gimbal_pitch_min_deg.to_radians(),
+                optics.gimbal_pitch_max_deg.to_radians(),
+            );
+            uav.gimbal_yaw_rad = wrap_angle_rad(uav.yaw_rad());
+            uav.gimbal_pitch_rad = (uav.pitch_rad() + offset).clamp(-1.48, 1.48);
         }
 
         // Swept vehicle / voxel / ground impact resolution.
@@ -3074,20 +3174,48 @@ fn step_manual_lancet_kinematics(
         return;
     }
     let speed = (fw.vel.length() as f32).max(spec.flight.loiter_speed_mps.max(20.0));
-    let yaw_rate = -input.yaw.clamp(-1.0, 1.0) * 1.15 - input.roll.clamp(-1.0, 1.0) * 0.65;
-    let pitch_rate = input.pitch.clamp(-1.0, 1.0) * 1.05;
+    let yaw_in = input.yaw.clamp(-1.0, 1.0);
+    let pitch_in = input.pitch.clamp(-1.0, 1.0);
+    let roll_in = input.roll.clamp(-1.0, 1.0);
+    let yaw_rate = -yaw_in * 1.15 - roll_in * 0.65;
+    let pitch_rate = pitch_in * 1.05;
     fw.yaw_rad = wrap_angle_rad(fw.yaw_rad + yaw_rate * dt_s);
     fw.pitch_rad = (fw.pitch_rad + pitch_rate * dt_s).clamp(-1.25, 0.85);
     fw.roll_rad = (-yaw_rate * 0.45).clamp(-0.95, 0.95);
 
     let thr = input.throttle.clamp(0.4, 1.0);
+    let rpm_cruise = spec.model.propeller_rpm_cruise.max(1.0);
+    let rpm_dive = spec.model.propeller_rpm_dive.max(rpm_cruise);
+    let dive_boost = (rpm_dive / rpm_cruise).powi(2).max(1.50);
+    let dive_factor = (-fw.pitch_rad.sin() / std::f32::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+    let power_blend = dive_factor.max(((thr - 0.7) / 0.3).clamp(0.0, 1.0));
+    let thrust_scale = 1.0 + (dive_boost - 1.0) * power_blend;
+    fw.prop_rpm = rpm_cruise + (rpm_dive - rpm_cruise) * thr.max(dive_factor);
+
+    let elevon_max = spec.model.elevon_max_deg.max(15.0).to_radians();
+    let e_pitch = pitch_in * elevon_max * 0.80;
+    let e_roll = (roll_in * 0.70 + yaw_in * 0.30) * elevon_max * 0.60;
+    fw.elevon_left_rad = (e_pitch + e_roll).clamp(-elevon_max, elevon_max);
+    fw.elevon_right_rad = (e_pitch - e_roll).clamp(-elevon_max, elevon_max);
+
     let max_spd = spec
         .flight
         .dive_speed_max_mps
         .max(spec.flight.cruise_speed_mps);
     let g_along = -9.81 * fw.pitch_rad.sin();
-    let thrust = spec.flight.thrust_accel_mps2.max(4.5) * (0.5 + thr);
-    let drag = spec.flight.drag_coeff_inv_m.max(0.001) * speed * speed;
+    let thrust = spec.flight.thrust_accel_mps2.max(4.5) * (0.4 + 0.6 * thr) * thrust_scale;
+    let dive_sin = spec
+        .flight
+        .dive_angle_default_deg
+        .max(48.0)
+        .to_radians()
+        .sin()
+        .max(0.5);
+    let eq_kd = (spec.flight.thrust_accel_mps2.max(4.0) * dive_boost + 9.81 * dive_sin)
+        / (max_spd * max_spd);
+    let base_kd = spec.flight.drag_coeff_inv_m.max(0.001);
+    let drag_k = base_kd + (base_kd.min(eq_kd) - base_kd) * dive_factor;
+    let drag = drag_k * speed * speed;
     let next_speed = (speed + (thrust + g_along - drag) * dt_s).clamp(15.0, max_spd);
     fw.vel = dir_from_yaw_pitch(fw.yaw_rad, fw.pitch_rad) * f64::from(next_speed);
     fw.pos += fw.vel * f64::from(dt_s);
@@ -3567,5 +3695,64 @@ mod tests {
         let he = warhead_to_shell_def(shahed).unwrap();
         assert_eq!(he.kind, sector0_data::ammo::ShellKind::He);
         assert!((he.explosive_mass_kg - 45.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn manual_lancet_steep_dive_reaches_near_83_mps_and_transitions_fuel_cleanly() {
+        let cat = UavCatalog::load_default();
+        let spec = cat.get_uav("lancet_3").unwrap();
+        let mut fw = FixedWingUavState::from_launch(
+            spec,
+            DVec3::new(0.0, 260.0, 0.0),
+            0.0,
+            0.0,
+            FixedWingTerminalMode::LoiterOrbit,
+            Vec::new(),
+            DVec3::new(0.0, -60.0, -400.0),
+            95.0,
+            160.0,
+            60.0,
+            1,
+        );
+        fw.phase = UavFlightPhase::ManualFpvFlight;
+        fw.pitch_rad = -60.0_f32.to_radians();
+        fw.vel = dir_from_yaw_pitch(fw.yaw_rad, fw.pitch_rad) * 30.5;
+
+        let input = FpvControlInputMsg {
+            uav_id: 1,
+            seq: 1,
+            flight_mode: 0,
+            throttle: 1.0,
+            pitch: -0.25,
+            roll: 0.25,
+            yaw: 0.0,
+            cam_tilt_deg: 0.0,
+            flags: 0,
+        };
+        let mut peak_speed = 0.0_f64;
+        for _ in 0..110 {
+            let mut hold = input;
+            if fw.pitch_rad <= -60.0_f32.to_radians() {
+                hold.pitch = 0.0;
+            }
+            step_manual_lancet_kinematics(&mut fw, spec, &hold, -60.0, 0.05);
+            peak_speed = peak_speed.max(fw.vel.length());
+        }
+        assert!(
+            (78.0..=83.1).contains(&peak_speed),
+            "sustained -60 deg Lancet manual dive must accelerate to ~78..83 m/s, got {peak_speed:.2}"
+        );
+        assert!(
+            fw.prop_rpm > 5000.0,
+            "dive RPM should exceed 5000, got {}",
+            fw.prop_rpm
+        );
+
+        // Deflect elevons under explicit pilot pitch+roll and verify fuel exhaustion triggers BurningSpiral.
+        fw.remaining_fuel_s = 0.03;
+        step_manual_lancet_kinematics(&mut fw, spec, &input, -60.0, 0.05);
+        assert_eq!(fw.phase, UavFlightPhase::BurningSpiral);
+        assert!(fw.engine_damaged);
+        assert_eq!(fw.prop_rpm, 0.0);
     }
 }

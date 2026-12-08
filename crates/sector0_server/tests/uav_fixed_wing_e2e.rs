@@ -98,10 +98,12 @@ use sector0_server::ballistics_plugin::{ActiveProjectiles, PendingProjectileSpaw
 use sector0_server::destruct_plugin::{ActiveFuelFirePatches, ExplosionRequest};
 use sector0_server::equipment_items::{
     EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_RQ20_PUMA,
-    ITEM_ID_SHAHED_LAUNCHER_RAIL, give_equipment_item_with_count, player_has_item_anywhere,
+    ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_TACTICAL_RADIO, give_equipment_item_with_count,
+    place_equipment_in_slot, player_has_item_anywhere,
 };
 use sector0_server::intel_plugin::{
-    TEAM_ENEMY, TEAM_FRIENDLY, UNIT_KIND_EW_JAMMER, UNIT_KIND_LOITERING_UAV, UNIT_KIND_RECON_UAV,
+    TEAM_ENEMY, TEAM_FRIENDLY, TacticalIntelState, UNIT_KIND_EW_JAMMER, UNIT_KIND_LOITERING_UAV,
+    UNIT_KIND_RECON_UAV,
 };
 use sector0_server::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use sector0_server::npc_plugin::{RagdollNpc, spawn_ragdoll_npc};
@@ -574,6 +576,58 @@ impl TestServer {
         world.commands().entity(player).select_slot(slot);
         world.flush();
         self.ticks_all(1);
+    }
+
+    fn fill_all_main_slots_with_radio(&mut self, player: Entity) {
+        let world = self.dim_world();
+        world
+            .run_system_once(
+                move |mut commands: bevy_ecs::prelude::Commands,
+                      players: bevy_ecs::prelude::Query<(&Slots, Option<&PlayerGameMode>)>,
+                      table: Option<bevy_ecs::prelude::Res<ItemTable>>,
+                      vanilla_req: Option<bevy_ecs::prelude::Res<VanillaInventoryRequests>>,
+                      eq_src: Option<bevy_ecs::prelude::Res<EquipmentRequestSource>>| {
+                    let Ok((slots, gm)) = players.get(player) else {
+                        return;
+                    };
+                    for idx in 0..36_u16 {
+                        if slots.get(usize::from(idx)).is_none() {
+                            let ok = place_equipment_in_slot(
+                                player,
+                                ITEM_ID_TACTICAL_RADIO,
+                                idx,
+                                gm,
+                                table.as_deref(),
+                                vanilla_req.is_some(),
+                                eq_src.as_deref().map(|s| s.0),
+                                &mut commands,
+                            );
+                            assert!(ok, "place_equipment_in_slot failed for slot {idx}");
+                        }
+                    }
+                },
+            )
+            .expect("fill_all_main_slots_with_radio runs");
+        self.ticks_all(1);
+    }
+
+    fn uav_nose_angle_deg(&mut self, uav_id: u32, aim_point: GlamDVec3) -> Option<(f64, f64)> {
+        let world = self.dim_world();
+        let uav = world.resource::<UavRegistry>().find_uav(uav_id)?;
+        let y = f64::from(uav.yaw_rad());
+        let p = f64::from(uav.pitch_rad());
+        let nose_dir = GlamDVec3::new(-y.sin() * p.cos(), p.sin(), -y.cos() * p.cos());
+        let to_t = aim_point - uav.pos();
+        let dist = to_t.length();
+        if dist <= 1e-3 {
+            return None;
+        }
+        let deg = nose_dir
+            .dot(to_t / dist)
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        Some((dist, deg))
     }
 
     fn has_item_anywhere(&mut self, player: Entity, item_id: &str) -> bool {
@@ -1672,23 +1726,24 @@ fn lancet_catapult_zero_backblast_and_optical_lock_ew_vs_smoke() {
         })
         .expect("Lancet spawns");
 
-    // Advance until Lancet is within optical lock range <= 320 m and high enough, then enter nose cam & request lock.
-    for _ in 0..80 {
-        s.ticks_all(1);
-        let d = {
-            let world = s.dim_world();
-            world
-                .resource::<UavRegistry>()
-                .find_uav(lancet1_id)
-                .unwrap()
-                .pos()
-                .distance(abrams_pos)
-        };
-        if d <= 260.0 {
-            break;
-        }
-    }
-
+    // First verify Review Fix #1: while Lancet's nose points north (-Z) and climbs (+22 deg),
+    // spawning an off-nose enemy target 90 deg left (-40, y, pos.z) and sending spoofed gimbal angles
+    // aimed at that side tank MUST be rejected because lancet_3 locks strictly to airframe nose boresight!
+    let lancet_z_now = {
+        let world = s.dim_world();
+        world
+            .resource::<UavRegistry>()
+            .find_uav(lancet1_id)
+            .unwrap()
+            .pos()
+            .z
+    };
+    let _off_axis_tank = s.spawn_vehicle(
+        "t55am",
+        GlamDVec3::new(-45.0, ground_y, lancet_z_now),
+        0.0,
+        TEAM_ENEMY,
+    );
     s.send_sector0(
         op_sess,
         &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
@@ -1697,25 +1752,64 @@ fn lancet_catapult_zero_backblast_and_optical_lock_ew_vs_smoke() {
         }),
     );
     s.ticks_all(1);
-    let (aim_yaw, aim_pitch) = {
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavGimbalControl(UavGimbalControlMsg {
+            uav_id: lancet1_id,
+            gimbal_yaw_rad: std::f32::consts::FRAC_PI_2,
+            gimbal_pitch_rad: -0.25,
+            zoom_index: 1,
+            sensor_mode: 0,
+            action: 3, // RequestOpticalLock spoofed 90 deg off-nose
+        }),
+    );
+    s.ticks_all(2);
+    {
         let world = s.dim_world();
         let uav = world
             .resource::<UavRegistry>()
             .find_uav(lancet1_id)
             .unwrap();
-        let to_a = (abrams_pos + GlamDVec3::Y * 1.2) - uav.pos();
-        let h = to_a.x.hypot(to_a.z).max(1e-6);
-        ((-to_a.x).atan2(-to_a.z) as f32, (to_a.y / h).atan() as f32)
-    };
+        assert_eq!(
+            uav.optical_lock_vehicle_id, 0,
+            "off-nose target (90 deg) must NEVER optically lock via spoofed gimbal angles"
+        );
+    }
+
+    // Command DiveNow so Lancet noses onto Abrams until its nose boresight falls inside 2.5 deg (<= 400 m).
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: lancet1_id,
+            action: 0,
+            new_target_pos: Some((abrams_pos + GlamDVec3::Y * 1.1).to_array()),
+        }),
+    );
+    let mut nose_aligned = false;
+    for _ in 0..220 {
+        s.ticks_all(1);
+        if let Some((dist, deg)) = s.uav_nose_angle_deg(lancet1_id, abrams_pos + GlamDVec3::Y * 1.1)
+            && (45.0..=400.0).contains(&dist)
+            && deg <= 2.5
+        {
+            nose_aligned = true;
+            break;
+        }
+    }
+    assert!(
+        nose_aligned,
+        "Lancet dive must bring airframe nose within 2.5 deg cone on Abrams"
+    );
+
     s.send_sector0(
         op_sess,
         &ClientMessage::UavGimbalControl(UavGimbalControlMsg {
             uav_id: lancet1_id,
-            gimbal_yaw_rad: aim_yaw,
-            gimbal_pitch_rad: aim_pitch,
+            gimbal_yaw_rad: 0.0,
+            gimbal_pitch_rad: 0.0,
             zoom_index: 1,
             sensor_mode: 0,
-            action: 3, // RequestOpticalLock
+            action: 3, // RequestOpticalLock along nose boresight
         }),
     );
     let lock_pkts = s.ticks_all(2);
@@ -1839,32 +1933,51 @@ fn lancet_catapult_zero_backblast_and_optical_lock_ew_vs_smoke() {
         }),
     );
     s.ticks_all(1);
-    let (u2_pos, aim2_yaw, aim2_pitch) = {
-        let world = s.dim_world();
-        let uav = world
-            .resource::<UavRegistry>()
-            .find_uav(lancet2_id)
-            .unwrap();
-        let to_a = (abrams2_pos + GlamDVec3::Y * 1.2) - uav.pos();
-        let h = to_a.x.hypot(to_a.z).max(1e-6);
-        (
-            uav.pos(),
-            (-to_a.x).atan2(-to_a.z) as f32,
-            (to_a.y / h).atan() as f32,
-        )
-    };
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: lancet2_id,
+            action: 0,
+            new_target_pos: Some((abrams2_pos + GlamDVec3::Y * 1.1).to_array()),
+        }),
+    );
+    let mut nose2_aligned = false;
+    for _ in 0..220 {
+        s.ticks_all(1);
+        if let Some((dist, deg)) =
+            s.uav_nose_angle_deg(lancet2_id, abrams2_pos + GlamDVec3::Y * 1.1)
+            && (45.0..=380.0).contains(&dist)
+            && deg <= 2.5
+        {
+            nose2_aligned = true;
+            break;
+        }
+    }
+    assert!(nose2_aligned, "Lancet #2 must align nose onto Abrams #2");
+    let u2_pos = s
+        .dim_world()
+        .resource::<UavRegistry>()
+        .find_uav(lancet2_id)
+        .unwrap()
+        .pos();
     s.send_sector0(
         op_sess,
         &ClientMessage::UavGimbalControl(UavGimbalControlMsg {
             uav_id: lancet2_id,
-            gimbal_yaw_rad: aim2_yaw,
-            gimbal_pitch_rad: aim2_pitch,
+            gimbal_yaw_rad: 0.0,
+            gimbal_pitch_rad: 0.0,
             zoom_index: 0,
             sensor_mode: 0,
-            action: 3, // RequestOpticalLock
+            action: 3, // RequestOpticalLock on airframe nose boresight
         }),
     );
-    s.ticks_all(2);
+    let l2_pkts = s.ticks_all(2);
+    assert!(
+        decode_packets_for(&l2_pkts, op_sess)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::FpvLinkTelemetry(t) if t.optical_lock_vehicle_id == abrams2_id)),
+        "Lancet #2 must engage OpticalLock when nose points at Abrams #2"
+    );
 
     // Place an ActiveSmokeCloud directly between Lancet2 and Abrams2!
     let mid_smoke = u2_pos.lerp(abrams2_pos + GlamDVec3::Y * 1.2, 0.55);
@@ -2127,7 +2240,8 @@ fn operator_forced_camera_detach_on_damage_concussion_downed_and_vehicle_entry()
     );
     s.ticks_all(2);
 
-    // 3) Re-enter Lancet camera, engage OpticalLock on enemy T-55, then hit operator with concussion >= 0.45!
+    // 3) Re-enter Lancet camera, align nose onto enemy T-55 via DiveNow, engage OpticalLock,
+    //    then hit operator with concussion >= 0.45!
     s.send_sector0(
         op_sess,
         &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
@@ -2136,24 +2250,39 @@ fn operator_forced_camera_detach_on_damage_concussion_downed_and_vehicle_entry()
         }),
     );
     s.ticks_all(1);
-    let (aim_y, aim_p) = {
-        let world = s.dim_world();
-        let u = world.resource::<UavRegistry>().find_uav(lancet_id).unwrap();
-        let d = GlamDVec3::new(0.0, ground_y + 1.1, -240.0) - u.pos();
-        (
-            (-d.x).atan2(-d.z) as f32,
-            (d.y / d.x.hypot(d.z).max(1e-6)).atan() as f32,
-        )
-    };
+    let t55_aim = GlamDVec3::new(0.0, ground_y + 1.1, -240.0);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: lancet_id,
+            action: 0,
+            new_target_pos: Some(t55_aim.to_array()),
+        }),
+    );
+    let mut t55_nose_ok = false;
+    for _ in 0..220 {
+        s.ticks_all(1);
+        if let Some((dist, deg)) = s.uav_nose_angle_deg(lancet_id, t55_aim)
+            && (45.0..=380.0).contains(&dist)
+            && deg <= 2.5
+        {
+            t55_nose_ok = true;
+            break;
+        }
+    }
+    assert!(
+        t55_nose_ok,
+        "Lancet must point nose within 2.5 deg of T-55 before OpticalLock"
+    );
     s.send_sector0(
         op_sess,
         &ClientMessage::UavGimbalControl(UavGimbalControlMsg {
             uav_id: lancet_id,
-            gimbal_yaw_rad: aim_y,
-            gimbal_pitch_rad: aim_p,
+            gimbal_yaw_rad: 0.0,
+            gimbal_pitch_rad: 0.0,
             zoom_index: 0,
             sensor_mode: 0,
-            action: 3, // RequestOpticalLock
+            action: 3, // RequestOpticalLock on nose boresight
         }),
     );
     s.ticks_all(2);
@@ -2212,4 +2341,733 @@ fn operator_forced_camera_detach_on_damage_concussion_downed_and_vehicle_entry()
         assert!(puma.operator_live.is_none());
         assert_eq!(puma.compute_flags(false, false) & UAV_FLAG_OPERATOR_LIVE, 0);
     }
+}
+
+#[test]
+fn launcher_pack_up_inventory_safety_rotate_clears_pending_and_concurrent_cap() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_op_anchor, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let (_ally_anchor, ally_sess) = s.join_player_facing(
+        ALLY_UUID,
+        "PackerFull",
+        DVec3::new(0.0, ground_y, 0.5),
+        0.0,
+        0.0,
+    );
+    let op_ent = s.player_entity(op_sess);
+    let ally_ent = s.player_entity(ally_sess);
+
+    // Give operator a Shahed launcher rail and place it at (0, ground_y, -1.9).
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_LAUNCHER_RAIL, Some(1)));
+    s.select_slot(op_ent, 1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_SHAHED_LAUNCHER_RAIL.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let rail_id = decode_all_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == "shahed_launcher_rail" => {
+                Some(ls.launcher_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    // 1) Finding #2A: PackUp with full inventory MUST fail cleanly without despawning launcher or losing item.
+    s.fill_all_main_slots_with_radio(ally_ent);
+    s.send_sector0(
+        ally_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_id,
+            action: 3, // PackUp
+            target_yaw_rad: 0.0,
+        }),
+    );
+    let full_pkts = s.ticks_all(2);
+    assert!(
+        decode_all_packets(&full_pkts)
+            .iter()
+            .all(|m| !matches!(m, ServerMessage::UavLauncherState(ls) if ls.launcher_id == rail_id && ls.state == 4)),
+        "full inventory must reject PackUp and NEVER emit LAUNCHER_STATE_DESPAWNED"
+    );
+    assert!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(rail_id)
+            .is_some(),
+        "launcher must stay deployed when PackUp fails due to full inventory"
+    );
+
+    // 2) Finding #2B: Fire 1 Shahed from rail -> spent/partial launcher MUST refuse PackUp (no free ammo exploit).
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: rail_id,
+            uav_spec_id: "shahed_136".into(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 100.0,
+            dive_angle_deg: 48.0,
+            orbit_radius_m: 120.0,
+            waypoints: Vec::new(),
+            target_pos: [0.0, ground_y, -600.0],
+        }),
+    );
+    s.ticks_all(10); // firing complete; loaded_drone=false, reserve_drones=2
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_id,
+            action: 3, // PackUp empty launcher
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(2);
+    assert!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(rail_id)
+            .is_some(),
+        "empty launcher must refuse PackUp"
+    );
+    // Reload rail -> reserve drops 2->1 -> partially spent launcher must ALSO refuse PackUp!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_id,
+            action: 2, // ReloadDrone
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(285);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_id,
+            action: 3, // PackUp with reserve < capacity-1
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(2);
+    assert!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(rail_id)
+            .is_some(),
+        "partially spent launcher must refuse PackUp"
+    );
+
+    // 3) Finding #2C: PackUp on lancet_3_catapult rejected during 3.0s deploy, succeeds once idle & full.
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3_CATAPULT, Some(2)));
+    s.select_slot(op_ent, 2);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_LANCET_3_CATAPULT.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let cpkts = s.ticks_all(2);
+    let cat1_id = decode_all_packets(&cpkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == "lancet_3_catapult" => {
+                Some(ls.launcher_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Try PackUp mid-deploy -> refused!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat1_id,
+            action: 3,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(2);
+    assert!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(cat1_id)
+            .is_some(),
+        "PackUp must be refused while launcher is still deploying"
+    );
+    // Finish deploy -> PackUp succeeds & returns lancet_3_catapult item.
+    s.ticks_all(62);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat1_id,
+            action: 3,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    let pack_ok_pkts = s.ticks_all(2);
+    assert!(
+        decode_all_packets(&pack_ok_pkts).iter().any(|m| matches!(
+            m,
+            ServerMessage::UavLauncherState(ls) if ls.launcher_id == cat1_id && ls.state == 4
+        )),
+        "clean full-ammo idle PackUp must emit LAUNCHER_STATE_DESPAWNED"
+    );
+    assert!(s.has_item_anywhere(op_ent, ITEM_ID_LANCET_3_CATAPULT));
+
+    // 4) Finding #5A: Manual RotateYaw clears stale pending_launch on auto-turn catapult.
+    s.select_slot(op_ent, 2);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_LANCET_3_CATAPULT.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let c2_pkts = s.ticks_all(62);
+    let cat_a = decode_all_packets(&c2_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == "lancet_3_catapult" => {
+                Some(ls.launcher_id)
+            }
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    // Issue off-azimuth launch (+X = 500 -> ~90 deg turn required), then immediately override with RotateYaw!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: cat_a,
+            uav_spec_id: "lancet_3".into(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 95.0,
+            dive_angle_deg: 55.0,
+            orbit_radius_m: 95.0,
+            waypoints: Vec::new(),
+            target_pos: [500.0, ground_y, 0.0],
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat_a,
+            action: 1, // RotateYaw manually
+            target_yaw_rad: 0.4,
+        }),
+    );
+    s.ticks_all(45);
+    {
+        let world = s.dim_world();
+        let reg = world.resource::<UavRegistry>();
+        let ca = reg.find_launcher(cat_a).unwrap();
+        assert!(
+            ca.loaded_drone && ca.pending_launch.is_none(),
+            "manual RotateYaw must cancel pending_launch so launcher does not auto-fire later"
+        );
+    }
+
+    // 5) Finding #5B: Two concurrent off-azimuth auto-turn launchers when 3 UAVs are active
+    //    must enforce MAX_UAVS_PER_TEAM = 4 without breaching cap or wasting ammo on the 5th.
+    assert!(s.give_item(op_ent, ITEM_ID_RQ20_PUMA, Some(3)));
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3_CATAPULT, Some(4)));
+    // Bring team UAVs to 3 active (1 Shahed in flight + 2 launched -> launch 1 Puma + 1 Shahed/Catapult).
+    s.select_slot(op_ent, 3);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 2,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.37, -0.93],
+            drone_id: ITEM_ID_RQ20_PUMA.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(2);
+    // Fire rail_id's 2nd Shahed -> now 3 friendly UAVs active (2 Shaheds + 1 Puma).
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: rail_id,
+            uav_spec_id: "shahed_136".into(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 110.0,
+            dive_angle_deg: 48.0,
+            orbit_radius_m: 120.0,
+            waypoints: Vec::new(),
+            target_pos: [0.0, ground_y, -700.0],
+        }),
+    );
+    s.ticks_all(2);
+    assert_eq!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .team_uav_count(TEAM_FRIENDLY),
+        3
+    );
+
+    // Deploy second catapult `cat_b` cleanly facing north (0.0 yaw).
+    s.select_slot(op_ent, 4);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_LANCET_3_CATAPULT.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let cb_pkts = s.ticks_all(62);
+    let cat_b = decode_all_packets(&cb_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == "lancet_3_catapult" => {
+                Some(ls.launcher_id)
+            }
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    // Reset both cat_a and cat_b yaw to 0.0 before simultaneous off-azimuth launch orders.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat_a,
+            action: 1,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(25);
+    assert_eq!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .team_uav_count(TEAM_FRIENDLY),
+        3
+    );
+
+    for lid in [cat_a, cat_b] {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+                launcher_id: lid,
+                uav_spec_id: "lancet_3".into(),
+                terminal_mode: 1,
+                default_cruise_alt_m: 95.0,
+                dive_angle_deg: 55.0,
+                orbit_radius_m: 95.0,
+                waypoints: Vec::new(),
+                target_pos: [600.0, ground_y, 0.0],
+            }),
+        );
+    }
+    s.ticks_all(40);
+    {
+        let world = s.dim_world();
+        let reg = world.resource::<UavRegistry>();
+        assert_eq!(
+            reg.team_uav_count(TEAM_FRIENDLY),
+            sector0_server::uav_plugin::MAX_UAVS_PER_TEAM,
+            "concurrent auto-turn launchers must NEVER exceed MAX_UAVS_PER_TEAM=4"
+        );
+        let la = reg.find_launcher(cat_a).unwrap();
+        let lb = reg.find_launcher(cat_b).unwrap();
+        assert_ne!(
+            la.loaded_drone, lb.loaded_drone,
+            "exactly one catapult fires while the blocked one preserves loaded_drone"
+        );
+        assert!(la.pending_launch.is_none() && lb.pending_launch.is_none());
+    }
+}
+
+#[test]
+fn camera_switch_occupancy_isolation_puma_zero_aim_closest_lrf_and_lancet_manual_dive() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_op_anchor, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let (_ally_anchor, ally_sess) = s.join_player_facing(
+        ALLY_UUID,
+        "Wingman",
+        DVec3::new(1.5, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op_ent = s.player_entity(op_sess);
+    let ally_ent = s.player_entity(ally_sess);
+
+    assert!(s.give_item(op_ent, ITEM_ID_RQ20_PUMA, Some(1)));
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3_CATAPULT, Some(2)));
+
+    // Hand-launch Puma and deploy Lancet catapult.
+    s.select_slot(op_ent, 1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 2,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.37, -0.93],
+            drone_id: ITEM_ID_RQ20_PUMA.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let pkts = s.ticks_all(4);
+    let puma_id = decode_all_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) if u.spec_id == "rq20_puma" => Some(u.uav_id),
+            _ => None,
+        })
+        .unwrap();
+
+    s.select_slot(op_ent, 2);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_LANCET_3_CATAPULT.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let c_pkts = s.ticks_all(62);
+    let cat_id = decode_all_packets(&c_pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == "lancet_3_catapult" => {
+                Some(ls.launcher_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: cat_id,
+            uav_spec_id: "lancet_3".into(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 160.0,
+            dive_angle_deg: 55.0,
+            orbit_radius_m: 95.0,
+            waypoints: Vec::new(),
+            target_pos: [0.0, ground_y, -350.0],
+        }),
+    );
+    let l_pkts = s.ticks_all(6);
+    let lancet_id = decode_all_packets(&l_pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) if u.spec_id == "lancet_3" => Some(u.uav_id),
+            _ => None,
+        })
+        .unwrap();
+
+    // 1) Finding #3: OP watches Puma, Wingman watches Lancet.
+    //    OP attempting UavCameraSwitch(Enter, lancet_id) MUST leave OP's Puma feed, StrategicCameraView,
+    //    and UAV_FLAG_OPERATOR_LIVE cleanly intact without stranding or sending FpvLinkTelemetry(0)!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0,
+            uav_id: puma_id,
+        }),
+    );
+    s.send_sector0(
+        ally_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0,
+            uav_id: lancet_id,
+        }),
+    );
+    s.ticks_all(2);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0, // Enter occupied Lancet
+            uav_id: lancet_id,
+        }),
+    );
+    let occ_pkts = s.ticks_all(1);
+    assert!(
+        decode_packets_for(&occ_pkts, op_sess)
+            .iter()
+            .all(|m| !matches!(m, ServerMessage::FpvLinkTelemetry(t) if t.uav_id == 0)),
+        "rejected switch to another player's UAV must NOT emit detach FpvLinkTelemetry(0)"
+    );
+    {
+        let world = s.dim_world();
+        assert!(world.entity(op_ent).get::<StrategicCameraView>().is_some());
+        assert!(
+            world
+                .entity(op_ent)
+                .get::<UavCameraStreamActive>()
+                .is_some()
+        );
+        let reg = world.resource::<UavRegistry>();
+        assert_eq!(
+            reg.operator_live_uav(op_ent).map(|u| u.uav_id),
+            Some(puma_id)
+        );
+        assert_eq!(
+            reg.operator_live_uav(ally_ent).map(|u| u.uav_id),
+            Some(lancet_id)
+        );
+    }
+
+    // 2) Finding #1B: Exact (0.0, 0.0) gimbal aim on Puma works on GIMBAL_ACTION_UPDATE.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavGimbalControl(UavGimbalControlMsg {
+            uav_id: puma_id,
+            gimbal_yaw_rad: 0.75,
+            gimbal_pitch_rad: -0.35,
+            zoom_index: 1,
+            sensor_mode: 0,
+            action: 0, // Update
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavGimbalControl(UavGimbalControlMsg {
+            uav_id: puma_id,
+            gimbal_yaw_rad: 0.0,
+            gimbal_pitch_rad: 0.0,
+            zoom_index: 1,
+            sensor_mode: 0,
+            action: 0, // Exact (0.0, 0.0) must NOT be ignored!
+        }),
+    );
+    let zero_aim_pkts = s.ticks_all(1);
+    let puma_entry = decode_all_packets(&zero_aim_pkts)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::UavStateBatch(b) => b.entries.into_iter().find(|e| e.uav_id == puma_id),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert!(
+        puma_entry.gimbal_yaw_rad.abs() < 1e-4 && puma_entry.gimbal_pitch_rad.abs() < 1e-4,
+        "exact (0.0, 0.0) gimbal aim must apply cleanly to rq20_puma: yaw={}, pitch={}",
+        puma_entry.gimbal_yaw_rad,
+        puma_entry.gimbal_pitch_rad
+    );
+
+    // 3) Finding #4: raycast_gimbal_world_hit chooses the CLOSEST vehicle along ray even when
+    //    far vehicle was spawned AFTER near vehicle, and blocks at SmokeCloudEntry!
+    let puma_gp = {
+        let world = s.dim_world();
+        let reg = world.resource::<UavRegistry>();
+        let cat = world.resource::<UavCatalog>();
+        let puma = reg.find_uav(puma_id).unwrap();
+        puma.gimbal_world_pos(cat.get_uav("rq20_puma").unwrap())
+    };
+    // Place near tank at (+26, -60, -85) and far tank collinear behind it along horizontal ray at (-165).
+    let near_pos = GlamDVec3::new(26.0, ground_y, -85.0);
+    let dir_ray = ((near_pos + GlamDVec3::Y * 1.1) - puma_gp).normalize();
+    let far_point = puma_gp + dir_ray * ((near_pos + GlamDVec3::Y * 1.1).distance(puma_gp) + 65.0);
+    let far_pos = GlamDVec3::new(far_point.x, ground_y, far_point.z);
+    let _near_tank = s.spawn_vehicle("m1a2_sepv3_abrams", near_pos, 0.0, TEAM_ENEMY);
+    let _far_tank = s.spawn_vehicle("t55am", far_pos, 0.0, TEAM_ENEMY);
+    s.ticks_all(1);
+    let (lrf_yaw, lrf_pitch) = {
+        let gp = {
+            let world = s.dim_world();
+            let reg = world.resource::<UavRegistry>();
+            let cat = world.resource::<UavCatalog>();
+            reg.find_uav(puma_id)
+                .unwrap()
+                .gimbal_world_pos(cat.get_uav("rq20_puma").unwrap())
+        };
+        let to_n = (near_pos + GlamDVec3::Y * 1.1) - gp;
+        let h = to_n.x.hypot(to_n.z).max(1e-6);
+        ((-to_n.x).atan2(-to_n.z) as f32, (to_n.y / h).atan() as f32)
+    };
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavGimbalControl(UavGimbalControlMsg {
+            uav_id: puma_id,
+            gimbal_yaw_rad: lrf_yaw,
+            gimbal_pitch_rad: lrf_pitch,
+            zoom_index: 1,
+            sensor_mode: 0,
+            action: 5, // LrfLaserPing
+        }),
+    );
+    s.ticks_all(1);
+    {
+        let world = s.dim_world();
+        let intel = world.resource::<TacticalIntelState>();
+        let laser_pos = intel
+            .laser_spots()
+            .iter()
+            .rfind(|l| l.spotter_id == puma_id)
+            .expect("LRF hit near vehicle")
+            .pos;
+        let d_near = laser_pos.distance(near_pos + GlamDVec3::Y * 1.1);
+        let d_far = laser_pos.distance(far_pos + GlamDVec3::Y * 1.1);
+        assert!(
+            d_near < 6.0 && d_near + 30.0 < d_far,
+            "LRF raycast must pick closest vehicle (d_near={d_near:.2}, d_far={d_far:.2})"
+        );
+    }
+
+    // Drop smoke directly between Puma and near_tank -> LRF hits smoke front surface!
+    let gp_now = {
+        let world = s.dim_world();
+        let reg = world.resource::<UavRegistry>();
+        let cat = world.resource::<UavCatalog>();
+        reg.find_uav(puma_id)
+            .unwrap()
+            .gimbal_world_pos(cat.get_uav("rq20_puma").unwrap())
+    };
+    let smoke_center = gp_now.lerp(near_pos + GlamDVec3::Y * 1.1, 0.45);
+    {
+        let world = s.dim_world();
+        let _ = world.resource_mut::<TacticalIntelState>().tick(10.0);
+        world.resource_mut::<SmokeClouds>().0.push(SmokeCloudEntry {
+            cloud_id: 9191,
+            vehicle_id: 0,
+            center: smoke_center,
+            velocity: Vec3::ZERO,
+            radius_m: 12.0,
+            remaining_s: 20.0,
+            blocks_thermal: true,
+        });
+    }
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavGimbalControl(UavGimbalControlMsg {
+            uav_id: puma_id,
+            gimbal_yaw_rad: lrf_yaw,
+            gimbal_pitch_rad: lrf_pitch,
+            zoom_index: 1,
+            sensor_mode: 0,
+            action: 5, // LrfLaserPing blocked by smoke
+        }),
+    );
+    s.ticks_all(1);
+    {
+        let world = s.dim_world();
+        let intel = world.resource::<TacticalIntelState>();
+        let hit_pos = intel
+            .laser_spots()
+            .iter()
+            .find(|l| l.spotter_id == puma_id)
+            .expect("LRF strikes smoke cloud surface")
+            .pos;
+        assert!(
+            hit_pos.distance(smoke_center) <= 13.0,
+            "LRF must terminate at smoke cloud instead of punching through to vehicle behind it"
+        );
+    }
+
+    // 4) Finding #6: Climb Lancet up to ~160 m cruise altitude first, then Ally drives
+    //    ManualFpvFlight steep dive (~-51 deg over 160 m AGL until ground impact) and accelerates
+    //    well beyond the old ~53.5 m/s cap (>= 68 m/s), with dive prop_rpm > 4500 & deflected elevons!
+    s.ticks_all(500);
+    let mut peak_speed = 0.0_f64;
+    let mut saw_dive_rpm = false;
+    let mut saw_elevon_deflection = false;
+    for seq in 2_u32..88 {
+        let pitch_cmd = if seq <= 18 { -1.0 } else { 0.0 };
+        s.send_sector0(
+            ally_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: lancet_id,
+                seq,
+                flight_mode: 0,
+                throttle: 1.0,
+                pitch: pitch_cmd,
+                roll: 0.25,
+                yaw: 0.0,
+                cam_tilt_deg: 0.0,
+                flags: 0,
+            }),
+        );
+        let mpkts = s.ticks_all(1);
+        for m in decode_all_packets(&mpkts) {
+            if let ServerMessage::UavStateBatch(b) = m
+                && let Some(e) = b.entries.iter().find(|e| e.uav_id == lancet_id)
+            {
+                let spd = GlamDVec3::from_array(e.vel.map(f64::from)).length();
+                peak_speed = peak_speed.max(spd);
+                if e.prop_rpm > 4500.0 {
+                    saw_dive_rpm = true;
+                }
+                if e.elevon_left_rad.abs() > 0.05 && e.elevon_right_rad.abs() > 0.05 {
+                    saw_elevon_deflection = true;
+                }
+            }
+        }
+        let still_airborne = s
+            .dim_world()
+            .resource::<UavRegistry>()
+            .find_uav(lancet_id)
+            .is_some();
+        if !still_airborne {
+            break;
+        }
+    }
+    assert!(
+        peak_speed >= 68.0,
+        "manual Lancet-3 steep dive from 160 m AGL must exceed old 53.5 m/s drag cap (>= 68 m/s), got {peak_speed:.2}"
+    );
+    assert!(
+        saw_dive_rpm,
+        "manual dive must ramp propeller RPM toward propeller_rpm_dive (5200)"
+    );
+    assert!(
+        saw_elevon_deflection,
+        "manual FpvControlInput must deflect elevons"
+    );
 }
