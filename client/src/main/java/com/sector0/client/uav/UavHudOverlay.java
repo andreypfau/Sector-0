@@ -12,6 +12,7 @@ import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.FiberFilamentClientState;
@@ -129,6 +130,30 @@ public final class UavHudOverlay {
 			(Double.isFinite(uavY) ? uavY : 0.0) - safeAgl,
 			(Double.isFinite(uavZ) ? uavZ : 0.0) + d[1]
 		};
+	}
+
+	/**
+	 * Computes frame-rate interpolated Mavic {@code DRIFT LEAD} ground impact position between
+	 * {@code bracket.prev()} and {@code bracket.next()} using {@code bracket.alpha()}, matching
+	 * {@link UavCameraState#computeCameraPose} so the ring never steps at 20 Hz.
+	 */
+	public static double[] computeInterpolatedMavicDriftImpactWorldPos(
+		UavSnapshotBracket bracket,
+		float aglM,
+		float tFallS
+	) {
+		if (bracket == null || bracket.prev() == null || bracket.next() == null) {
+			return null;
+		}
+		UavStateEntry prev = bracket.prev();
+		UavStateEntry next = bracket.next();
+		float alpha = bracket.alpha();
+		double uavX = InterpolationMath.lerp(prev.pos()[0], next.pos()[0], alpha);
+		double uavY = InterpolationMath.lerp(prev.pos()[1], next.pos()[1], alpha);
+		double uavZ = InterpolationMath.lerp(prev.pos()[2], next.pos()[2], alpha);
+		float vx = InterpolationMath.lerp(prev.vel()[0], next.vel()[0], alpha);
+		float vz = InterpolationMath.lerp(prev.vel()[2], next.vel()[2], alpha);
+		return computeMavicDriftImpactWorldPos(uavX, uavY, uavZ, vx, vz, aglM, tFallS);
 	}
 
 	public static float computeMavicFallTimeS(float aglM, float serverDropFallTimeS) {
@@ -422,17 +447,14 @@ public final class UavHudOverlay {
 		int crossCol = flir ? 0xEBF0F8FF : COLOR_READY;
 		drawShadowedCrosshair(gfx, cx, cy, 10, 3, crossCol);
 
-		// Dynamic DRIFT LEAD ring projected from uavPos + (velXZ * tFall * 0.88)
+		// Dynamic DRIFT LEAD ring projected from frame-interpolated uavPos + (velXZ * tFall * 0.88)
 		if (uavEntity != null && aglM > 0.5f && tFall > 0.05f) {
 			long frameNs = Sector0WorldRenderer.frameTimeNs();
 			UavSnapshotBracket bracket = uavEntity.sampleAtFrameNs(frameNs);
-			UavStateEntry curr = bracket.next();
-			double[] uavPos = curr.pos();
-			float[] vel = curr.vel();
-			double[] impactWorld = computeMavicDriftImpactWorldPos(
-				uavPos[0], uavPos[1], uavPos[2], vel[0], vel[2], aglM, tFall
-			);
-			float[] leadGui = projectWorldToGui(impactWorld[0], impactWorld[1], impactWorld[2]);
+			double[] impactWorld = computeInterpolatedMavicDriftImpactWorldPos(bracket, aglM, tFall);
+			float[] leadGui = impactWorld != null
+				? projectWorldToGui(impactWorld[0], impactWorld[1], impactWorld[2])
+				: null;
 			if (leadGui != null) {
 				int lx = Math.clamp(Math.round(leadGui[0]), 18, screenW - 18);
 				int ly = Math.clamp(Math.round(leadGui[1]), 18, screenH - 18);

@@ -13,10 +13,13 @@ import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
+import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
+import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0ShaderConfig.ShaderTier;
+import com.sector0.client.state.ClientWorldState.UavClientEntity.UavSnapshotBracket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -24,6 +27,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
@@ -171,6 +176,25 @@ class UavSignalAndHudTest {
 		assertEquals(140.0 - 70.0, impactWorld[1], 1e-4);
 		assertEquals(-200.0 - 17.6, impactWorld[2], 1e-4);
 
+		// Mid-tick interpolated DRIFT LEAD (alpha = 0.5) must smoothly blend both position and horizontal velocity.
+		UavStateEntry prevSnap = new UavStateEntry(
+			21, new double[] {100.0, 140.0, -200.0}, new float[] {8.0f, 0.0f, -4.0f},
+			0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.57f, 3200.0f,
+			UavFlightPhase.MANUAL_HOVER_RECON, 0, 180.0f, 0
+		);
+		UavStateEntry nextSnap = new UavStateEntry(
+			21, new double[] {120.0, 142.0, -210.0}, new float[] {12.0f, 0.0f, -6.0f},
+			0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.57f, 3200.0f,
+			UavFlightPhase.MANUAL_HOVER_RECON, 0, 179.95f, 0
+		);
+		UavSnapshotBracket midBracket = new UavSnapshotBracket(prevSnap, nextSnap, 0.5f);
+		double[] interpImpact = UavHudOverlay.computeInterpolatedMavicDriftImpactWorldPos(midBracket, 70.0f, tFall);
+		assertNotNull(interpImpact);
+		// Midpoint pos = (110, 141, -205), midpoint velXZ = (10, -5) => drift = (+35.2, -17.6).
+		assertEquals(110.0 + 35.2, interpImpact[0], 1e-4);
+		assertEquals(141.0 - 70.0, interpImpact[1], 1e-4);
+		assertEquals(-205.0 - 17.6, interpImpact[2], 1e-4);
+
 		// Fallback fall time sqrt(2 * agl / 9.81) * drag factor aligns around ~3.8-3.9 s at 70 m.
 		float estFall = UavHudOverlay.computeMavicFallTimeS(70.0f, 0.0f);
 		assertTrue(estFall >= 3.7f && estFall <= 4.1f, "70m fall time expected ~3.8-3.9s, got " + estFall);
@@ -266,5 +290,24 @@ class UavSignalAndHudTest {
 			"s0_uav_signal.fsh must declare U0, U1, U2 matching uav_signal.json");
 		assertTrue(fsh.contains("gl_FragCoord.xy / 2.0"), "analog RF snow must snap to coarse 2x2 pixel blocks");
 		assertTrue(fsh.contains("16.0") && fsh.contains("32.0"), "digital HD interference must use 16x16 / 32x32 macroblocks");
+
+		int totalSmoothstepCalls = fsh.split("smoothstep\\s*\\(", -1).length - 1;
+		Matcher smoothMatcher = Pattern.compile(
+			"smoothstep\\s*\\(\\s*([+-]?\\d+(?:\\.\\d+)?)\\s*,\\s*([+-]?\\d+(?:\\.\\d+)?)(?:\\s*\\+[^,]+)?\\s*,"
+		).matcher(fsh);
+		int checkedSmoothsteps = 0;
+		while (smoothMatcher.find()) {
+			double edge0 = Double.parseDouble(smoothMatcher.group(1));
+			double edge1 = Double.parseDouble(smoothMatcher.group(2));
+			assertTrue(
+				edge0 < edge1,
+				"GLSL 3.30 smoothstep requires edge0 < edge1, found: " + smoothMatcher.group(0)
+			);
+			checkedSmoothsteps++;
+		}
+		assertTrue(
+			totalSmoothstepCalls >= 7 && checkedSmoothsteps == totalSmoothstepCalls,
+			"expected all smoothstep calls (" + totalSmoothstepCalls + ") to be checked, checked=" + checkedSmoothsteps
+		);
 	}
 }

@@ -100,7 +100,7 @@ void main() {
         }
 
         // Complete signal loss darken + heavy snow veil below 5% link quality.
-        float lossMask = max(freezeHold, smoothstep(0.08, 0.02, linkQ));
+        float lossMask = max(freezeHold, 1.0 - smoothstep(0.02, 0.08, linkQ));
         if (lossMask > 0.01) {
             float lossSnow = hash12(snowCell + vec2(floor(t * 24.0) * 5.3, 17.9));
             vec3 staticVeil = vec3(0.08 + 0.36 * step(0.62, lossSnow));
@@ -168,7 +168,7 @@ void main() {
     }
 
     // Darkened freeze / signal-loss veil below 5% link quality (freezeHold01).
-    float lostMask = max(freezeHold, smoothstep(0.08, 0.02, linkQ));
+    float lostMask = max(freezeHold, 1.0 - smoothstep(0.02, 0.08, linkQ));
     if (lostMask > 0.01) {
         vec2 freezeUv = clamp((cell32 * 32.0 + vec2(16.0)) / max(OutSize, vec2(1.0)), 0.002, 0.998);
         vec3 frozenBlock = texture(InSampler, freezeUv).rgb;
