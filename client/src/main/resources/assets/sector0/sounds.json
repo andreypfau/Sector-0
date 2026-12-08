@@ -1,732 +1,732 @@
 {
-    "abrams.cannon_120mm_ext":  {
-                                    "sounds":  [
-                                                   {
-                                                       "name":  "sector0:abrams/cannon_120mm_ext",
-                                                       "attenuation_distance":  96
-                                                   }
-                                               ]
-                                },
-    "abrams.cannon_120mm_int":  {
-                                    "sounds":  [
-                                                   {
-                                                       "name":  "sector0:abrams/cannon_120mm_int",
-                                                       "attenuation_distance":  16
-                                                   }
-                                               ]
-                                },
-    "abrams.turbine_idle":  {
-                                "sounds":  [
-                                               {
-                                                   "name":  "sector0:abrams/turbine_idle",
-                                                   "attenuation_distance":  42
-                                               }
-                                           ]
-                            },
-    "abrams.turbine_high":  {
-                                "sounds":  [
-                                               {
-                                                   "name":  "sector0:abrams/turbine_high",
-                                                   "attenuation_distance":  56
-                                               }
-                                           ]
-                            },
-    "abrams.tracks_roll":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:abrams/tracks_roll",
-                                                  "attenuation_distance":  44
-                                              }
-                                          ]
-                           },
-    "abrams.turret_traverse":  {
-                                   "sounds":  [
-                                                  {
-                                                      "name":  "sector0:abrams/turret_traverse",
-                                                      "attenuation_distance":  20
-                                                  }
-                                              ]
-                               },
-    "abrams.reload_lock":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:abrams/reload_lock",
-                                                  "attenuation_distance":  14
-                                              }
-                                          ]
-                           },
-    "abrams.mg_coax":  {
-                           "sounds":  [
-                                          {
-                                              "name":  "sector0:abrams/mg_coax",
-                                              "attenuation_distance":  56
-                                          }
-                                      ]
-                       },
-    "abrams.mg_crows":  {
-                            "sounds":  [
-                                           {
-                                               "name":  "sector0:abrams/mg_crows",
-                                               "attenuation_distance":  64
-                                           }
-                                       ]
-                        },
-    "abrams.impact_pen":  {
-                              "sounds":  [
-                                             {
-                                                 "name":  "sector0:abrams/impact_pen",
-                                                 "attenuation_distance":  48
-                                             }
-                                         ]
-                          },
-    "abrams.impact_ricochet":  {
-                                   "sounds":  [
-                                                  {
-                                                      "name":  "sector0:abrams/impact_ricochet",
-                                                      "attenuation_distance":  52
-                                                  }
-                                              ]
-                               },
-    "abrams.impact_nonpen":  {
-                                 "sounds":  [
-                                                {
-                                                    "name":  "sector0:abrams/impact_nonpen",
-                                                    "attenuation_distance":  44
-                                                }
-                                            ]
-                             },
-    "abrams.smoke_launch":  {
-                                "sounds":  [
-                                               {
-                                                   "name":  "sector0:abrams/smoke_launch",
-                                                   "attenuation_distance":  36
-                                               }
-                                           ]
-                            },
-    "abrams.blowout_fire":  {
-                                "sounds":  [
-                                               {
-                                                   "name":  "sector0:abrams/blowout_fire",
-                                                   "attenuation_distance":  48
-                                               }
-                                           ]
-                            },
-    "abrams.wreck_fire":  {
-                              "sounds":  [
-                                             {
-                                                 "name":  "sector0:abrams/wreck_fire",
-                                                 "attenuation_distance":  44
-                                             }
-                                         ]
-                          },
-    "abrams.hatch_clank":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:abrams/hatch_clank",
-                                                  "attenuation_distance":  16
-                                              }
-                                          ]
-                           },
-    "abrams.lrf_ping":  {
-                            "sounds":  [
-                                           {
-                                               "name":  "sector0:abrams/lrf_ping",
-                                               "attenuation_distance":  8
-                                           }
-                                       ]
-                        },
-    "abrams.barrel_thud":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:abrams/barrel_thud",
-                                                  "attenuation_distance":  32
-                                              }
-                                          ]
-                           },
-    "abrams.track_snap":  {
-                              "sounds":  [
-                                             {
-                                                 "name":  "sector0:abrams/track_snap",
-                                                 "attenuation_distance":  44
-                                             }
-                                         ]
-                          },
-    "abrams.field_repair":  {
-                                "sounds":  [
-                                               {
-                                                   "name":  "sector0:abrams/field_repair",
-                                                   "attenuation_distance":  28
-                                               }
-                                           ]
-                            },
-    "abrams.concussion_ring":  {
-                                   "sounds":  [
-                                                  {
-                                                      "name":  "sector0:abrams/concussion_ring",
-                                                      "attenuation_distance":  12
-                                                  }
-                                              ]
-                               },
-    "abrams.cookoff_pop":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:abrams/cookoff_pop",
-                                                  "attenuation_distance":  52
-                                              }
-                                          ]
-                           },
-    "abrams.era_detonate":  {
-                                "sounds":  [
-                                               {
-                                                   "name":  "sector0:abrams/era_detonate",
-                                                   "attenuation_distance":  64
-                                               }
-                                           ]
-                            },
-    "abrams.reload_autoloader":  {
-                                     "sounds":  [
-                                                    {
-                                                        "name":  "sector0:abrams/reload_autoloader",
-                                                        "attenuation_distance":  14
-                                                    }
-                                                ]
-                                 },
-    "diesel.diesel_idle":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:diesel/diesel_idle",
-                                                  "attenuation_distance":  42
-                                              }
-                                          ]
-                           },
-    "diesel.diesel_high":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:diesel/diesel_high",
-                                                  "attenuation_distance":  56
-                                              }
-                                          ]
-                           },
-    "artillery.howitzer_155_ext":  {
-                                       "sounds":  [
-                                                      {
-                                                          "name":  "sector0:artillery/howitzer_155_ext",
-                                                          "attenuation_distance":  128
-                                                      },
-                                                      {
-                                                          "name":  "sector0:artillery/howitzer_155_ext_2",
-                                                          "attenuation_distance":  128
-                                                      }
-                                                  ]
-                                   },
-    "artillery.howitzer_155_int":  {
-                                       "sounds":  [
-                                                      {
-                                                          "name":  "sector0:artillery/howitzer_155_int",
-                                                          "attenuation_distance":  16
-                                                      }
-                                                  ]
-                                   },
-    "artillery.shell_whistle":  {
-                                    "sounds":  [
-                                                   {
-                                                       "name":  "sector0:artillery/shell_whistle",
-                                                       "attenuation_distance":  96
-                                                   }
-                                               ]
-                                },
-    "artillery.impact_heavy":  {
-                                   "sounds":  [
-                                                  {
-                                                      "name":  "sector0:artillery/impact_heavy",
-                                                      "attenuation_distance":  128
-                                                  },
-                                                  {
-                                                      "name":  "sector0:artillery/impact_heavy_2",
-                                                      "attenuation_distance":  128
-                                                  }
-                                              ]
-                               },
-    "artillery.smoke_burst":  {
-                                  "sounds":  [
-                                                 {
-                                                     "name":  "sector0:artillery/smoke_burst",
-                                                     "attenuation_distance":  64
-                                                 }
-                                             ]
-                              },
-    "artillery.casing_152_clang":  {
-                                       "sounds":  [
-                                                      {
-                                                          "name":  "sector0:artillery/casing_152_clang",
-                                                          "attenuation_distance":  24
-                                                      }
-                                                  ]
-                                   },
-    "artillery.spade_hydraulics":  {
-                                       "sounds":  [
-                                                      {
-                                                          "name":  "sector0:artillery/spade_hydraulics",
-                                                          "attenuation_distance":  36
-                                                      }
-                                                  ]
-                                   },
-    "mlrs.grad_launch":  {
-                             "sounds":  [
-                                            {
-                                                "name":  "sector0:mlrs/grad_launch",
-                                                "attenuation_distance":  128
-                                            },
-                                            {
-                                                "name":  "sector0:mlrs/grad_launch_2",
-                                                "attenuation_distance":  128
-                                            }
-                                        ]
-                         },
-    "mlrs.himars_launch":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:mlrs/himars_launch",
-                                                  "attenuation_distance":  140
-                                              }
-                                          ]
-                           },
-    "mlrs.rocket_flyby":  {
-                              "sounds":  [
-                                             {
-                                                 "name":  "sector0:mlrs/rocket_flyby",
-                                                 "attenuation_distance":  96
-                                             }
-                                         ]
-                          },
-    "mlrs.impact_grad":  {
-                             "sounds":  [
-                                            {
-                                                "name":  "sector0:mlrs/impact_grad",
-                                                "attenuation_distance":  112
-                                            },
-                                            {
-                                                "name":  "sector0:mlrs/impact_grad_2",
-                                                "attenuation_distance":  112
-                                            }
-                                        ]
-                         },
-    "mlrs.crane_reload":  {
-                              "sounds":  [
-                                             {
-                                                 "name":  "sector0:mlrs/crane_reload",
-                                                 "attenuation_distance":  32
-                                             }
-                                         ]
-                          },
-    "wheeled.tires_roll":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:wheeled/tires_roll",
-                                                  "attenuation_distance":  44
-                                              }
-                                          ]
-                           },
-    "wheeled.tire_blowout":  {
-                                 "sounds":  [
-                                                {
-                                                    "name":  "sector0:wheeled/tire_blowout",
-                                                    "attenuation_distance":  56
-                                                }
-                                            ]
-                             },
-    "ui.spot_hit":  {
-                        "sounds":  [
-                                       {
-                                           "name":  "sector0:ui/spot_hit",
-                                           "attenuation_distance":  8
-                                       }
-                                   ]
-                    },
-    "ui.spot_miss":  {
-                         "sounds":  [
-                                        {
-                                            "name":  "sector0:ui/spot_miss",
-                                            "attenuation_distance":  8
-                                        }
-                                    ]
-                     },
-    "crew.usa.penetration":  {
-                                 "sounds":  [
-                                                {
-                                                    "name":  "sector0:crew/usa/penetration",
-                                                    "attenuation_distance":  8
-                                                }
-                                            ]
-                             },
-    "crew.usa.ricochet":  {
-                              "sounds":  [
-                                             {
-                                                 "name":  "sector0:crew/usa/ricochet",
-                                                 "attenuation_distance":  8
-                                             }
-                                         ]
-                          },
-    "crew.usa.non_pen":  {
-                             "sounds":  [
-                                            {
-                                                "name":  "sector0:crew/usa/non_pen",
-                                                "attenuation_distance":  8
-                                            }
-                                        ]
-                         },
-    "crew.usa.target_destroyed":  {
-                                      "sounds":  [
-                                                     {
-                                                         "name":  "sector0:crew/usa/target_destroyed",
-                                                         "attenuation_distance":  8
-                                                     }
-                                                 ]
-                                  },
-    "crew.usa.loaded":  {
-                            "sounds":  [
-                                           {
-                                               "name":  "sector0:crew/usa/loaded",
-                                               "attenuation_distance":  8
-                                           }
-                                       ]
-                        },
-    "crew.usa.track_broken":  {
-                                  "sounds":  [
-                                                 {
-                                                     "name":  "sector0:crew/usa/track_broken",
-                                                     "attenuation_distance":  8
-                                                 }
-                                             ]
-                              },
-    "crew.usa.fire_alert":  {
-                                "sounds":  [
-                                               {
-                                                   "name":  "sector0:crew/usa/fire_alert",
-                                                   "attenuation_distance":  8
-                                               }
-                                           ]
-                            },
-    "crew.usa.barrel_damaged":  {
-                                    "sounds":  [
-                                                   {
-                                                       "name":  "sector0:crew/usa/barrel_damaged",
-                                                       "attenuation_distance":  8
-                                                   }
-                                               ]
-                                },
-    "crew.usa.range_measured":  {
-                                    "sounds":  [
-                                                   {
-                                                       "name":  "sector0:crew/usa/range_measured",
-                                                       "attenuation_distance":  8
-                                                   }
-                                               ]
-                                },
-    "crew.usa.repair_started":  {
-                                    "sounds":  [
-                                                   {
-                                                       "name":  "sector0:crew/usa/repair_started",
-                                                       "attenuation_distance":  8
-                                                   }
-                                               ]
-                                },
-    "crew.usa.repair_done":  {
-                                 "sounds":  [
-                                                {
-                                                    "name":  "sector0:crew/usa/repair_done",
-                                                    "attenuation_distance":  8
-                                                }
-                                            ]
-                             },
-    "crew.ru.penetration":  {
-                                "sounds":  [
-                                               {
-                                                   "name":  "sector0:crew/ru/penetration_1",
-                                                   "attenuation_distance":  8
-                                               },
-                                               {
-                                                   "name":  "sector0:crew/ru/penetration_2",
-                                                   "attenuation_distance":  8
-                                               },
-                                               {
-                                                   "name":  "sector0:crew/ru/penetration_3",
-                                                   "attenuation_distance":  8
-                                               }
-                                           ]
-                            },
-    "crew.ru.ricochet":  {
-                             "sounds":  [
-                                            {
-                                                "name":  "sector0:crew/ru/ricochet_1",
-                                                "attenuation_distance":  8
-                                            },
-                                            {
-                                                "name":  "sector0:crew/ru/ricochet_2",
-                                                "attenuation_distance":  8
-                                            },
-                                            {
-                                                "name":  "sector0:crew/ru/ricochet_3",
-                                                "attenuation_distance":  8
-                                            }
-                                        ]
-                         },
-    "crew.ru.non_pen":  {
-                            "sounds":  [
-                                           {
-                                               "name":  "sector0:crew/ru/non_pen_1",
-                                               "attenuation_distance":  8
-                                           },
-                                           {
-                                               "name":  "sector0:crew/ru/non_pen_2",
-                                               "attenuation_distance":  8
-                                           },
-                                           {
-                                               "name":  "sector0:crew/ru/non_pen_3",
-                                               "attenuation_distance":  8
-                                           }
-                                       ]
-                        },
-    "crew.ru.target_destroyed":  {
-                                     "sounds":  [
-                                                    {
-                                                        "name":  "sector0:crew/ru/target_destroyed_1",
-                                                        "attenuation_distance":  8
-                                                    },
-                                                    {
-                                                        "name":  "sector0:crew/ru/target_destroyed_2",
-                                                        "attenuation_distance":  8
-                                                    },
-                                                    {
-                                                        "name":  "sector0:crew/ru/target_destroyed_3",
-                                                        "attenuation_distance":  8
-                                                    }
-                                                ]
-                                 },
-    "crew.ru.loaded":  {
-                           "sounds":  [
-                                          {
-                                              "name":  "sector0:crew/ru/loaded_1",
-                                              "attenuation_distance":  8
-                                          },
-                                          {
-                                              "name":  "sector0:crew/ru/loaded_2",
-                                              "attenuation_distance":  8
-                                          },
-                                          {
-                                              "name":  "sector0:crew/ru/loaded_3",
-                                              "attenuation_distance":  8
-                                          }
-                                      ]
-                       },
-    "crew.ru.track_broken":  {
-                                 "sounds":  [
-                                                {
-                                                    "name":  "sector0:crew/ru/track_broken_1",
-                                                    "attenuation_distance":  8
-                                                },
-                                                {
-                                                    "name":  "sector0:crew/ru/track_broken_2",
-                                                    "attenuation_distance":  8
-                                                },
-                                                {
-                                                    "name":  "sector0:crew/ru/track_broken_3",
-                                                    "attenuation_distance":  8
-                                                }
-                                            ]
-                             },
-    "crew.ru.fire_alert":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:crew/ru/fire_alert_1",
-                                                  "attenuation_distance":  8
-                                              },
-                                              {
-                                                  "name":  "sector0:crew/ru/fire_alert_2",
-                                                  "attenuation_distance":  8
-                                              },
-                                              {
-                                                  "name":  "sector0:crew/ru/fire_alert_3",
-                                                  "attenuation_distance":  8
-                                              }
-                                          ]
-                           },
-    "crew.ru.barrel_damaged":  {
-                                   "sounds":  [
-                                                  {
-                                                      "name":  "sector0:crew/ru/barrel_damaged_1",
-                                                      "attenuation_distance":  8
-                                                  },
-                                                  {
-                                                      "name":  "sector0:crew/ru/barrel_damaged_2",
-                                                      "attenuation_distance":  8
-                                                  },
-                                                  {
-                                                      "name":  "sector0:crew/ru/barrel_damaged_3",
-                                                      "attenuation_distance":  8
-                                                  }
-                                              ]
-                               },
-    "crew.ru.range_measured":  {
-                                   "sounds":  [
-                                                  {
-                                                      "name":  "sector0:crew/ru/range_measured_1",
-                                                      "attenuation_distance":  8
-                                                  },
-                                                  {
-                                                      "name":  "sector0:crew/ru/range_measured_2",
-                                                      "attenuation_distance":  8
-                                                  },
-                                                  {
-                                                      "name":  "sector0:crew/ru/range_measured_3",
-                                                      "attenuation_distance":  8
-                                                  }
-                                              ]
-                               },
-    "crew.ru.repair_started":  {
-                                   "sounds":  [
-                                                  {
-                                                      "name":  "sector0:crew/ru/repair_started_1",
-                                                      "attenuation_distance":  8
-                                                  },
-                                                  {
-                                                      "name":  "sector0:crew/ru/repair_started_2",
-                                                      "attenuation_distance":  8
-                                                  },
-                                                  {
-                                                      "name":  "sector0:crew/ru/repair_started_3",
-                                                      "attenuation_distance":  8
-                                                  }
-                                              ]
-                               },
-    "crew.ru.repair_done":  {
-                                "sounds":  [
-                                               {
-                                                   "name":  "sector0:crew/ru/repair_done_1",
-                                                   "attenuation_distance":  8
-                                               },
-                                               {
-                                                   "name":  "sector0:crew/ru/repair_done_2",
-                                                   "attenuation_distance":  8
-                                               },
-                                               {
-                                                   "name":  "sector0:crew/ru/repair_done_3",
-                                                   "attenuation_distance":  8
-                                               }
-                                           ]
-                            },
-    "crew.ru.deploying":  {
-                              "sounds":  [
-                                             {
-                                                 "name":  "sector0:crew/ru/deploying_1",
-                                                 "attenuation_distance":  8
-                                             },
-                                             {
-                                                 "name":  "sector0:crew/ru/deploying_2",
-                                                 "attenuation_distance":  8
-                                             },
-                                             {
-                                                 "name":  "sector0:crew/ru/deploying_3",
-                                                 "attenuation_distance":  8
-                                             }
-                                         ]
-                          },
-    "crew.ru.deployed":  {
-                             "sounds":  [
-                                            {
-                                                "name":  "sector0:crew/ru/deployed_1",
-                                                "attenuation_distance":  8
-                                            },
-                                            {
-                                                "name":  "sector0:crew/ru/deployed_2",
-                                                "attenuation_distance":  8
-                                            },
-                                            {
-                                                "name":  "sector0:crew/ru/deployed_3",
-                                                "attenuation_distance":  8
-                                            }
-                                        ]
-                         },
-    "crew.ru.salvo_away":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:crew/ru/salvo_away_1",
-                                                  "attenuation_distance":  8
-                                              },
-                                              {
-                                                  "name":  "sector0:crew/ru/salvo_away_2",
-                                                  "attenuation_distance":  8
-                                              },
-                                              {
-                                                  "name":  "sector0:crew/ru/salvo_away_3",
-                                                  "attenuation_distance":  8
-                                              }
-                                          ]
-                           },
-    "crew.ru.target_blocked":  {
-                                   "sounds":  [
-                                                  {
-                                                      "name":  "sector0:crew/ru/target_blocked_1",
-                                                      "attenuation_distance":  8
-                                                  },
-                                                  {
-                                                      "name":  "sector0:crew/ru/target_blocked_2",
-                                                      "attenuation_distance":  8
-                                                  },
-                                                  {
-                                                      "name":  "sector0:crew/ru/target_blocked_3",
-                                                      "attenuation_distance":  8
-                                                  }
-                                              ]
-                               },
-    "crew.ru.cab_hazard":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:crew/ru/cab_hazard_1",
-                                                  "attenuation_distance":  8
-                                              },
-                                              {
-                                                  "name":  "sector0:crew/ru/cab_hazard_2",
-                                                  "attenuation_distance":  8
-                                              },
-                                              {
-                                                  "name":  "sector0:crew/ru/cab_hazard_3",
-                                                  "attenuation_distance":  8
-                                              }
-                                          ]
-                           },
-    "crew.ru.pod_reloading":  {
-                                  "sounds":  [
-                                                 {
-                                                     "name":  "sector0:crew/ru/pod_reloading_1",
-                                                     "attenuation_distance":  8
-                                                 },
-                                                 {
-                                                     "name":  "sector0:crew/ru/pod_reloading_2",
-                                                     "attenuation_distance":  8
-                                                 },
-                                                 {
-                                                     "name":  "sector0:crew/ru/pod_reloading_3",
-                                                     "attenuation_distance":  8
-                                                 }
-                                             ]
-                              },
-    "crew.ru.tire_blown":  {
-                               "sounds":  [
-                                              {
-                                                  "name":  "sector0:crew/ru/tire_blown_1",
-                                                  "attenuation_distance":  8
-                                              },
-                                              {
-                                                  "name":  "sector0:crew/ru/tire_blown_2",
-                                                  "attenuation_distance":  8
-                                              },
-                                              {
-                                                  "name":  "sector0:crew/ru/tire_blown_3",
-                                                  "attenuation_distance":  8
-                                              }
-                                          ]
-                           },
+  "abrams.cannon_120mm_ext": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/cannon_120mm_ext",
+        "attenuation_distance": 96
+      }
+    ]
+  },
+  "abrams.cannon_120mm_int": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/cannon_120mm_int",
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "abrams.turbine_idle": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/turbine_idle",
+        "attenuation_distance": 42
+      }
+    ]
+  },
+  "abrams.turbine_high": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/turbine_high",
+        "attenuation_distance": 56
+      }
+    ]
+  },
+  "abrams.tracks_roll": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/tracks_roll",
+        "attenuation_distance": 44
+      }
+    ]
+  },
+  "abrams.turret_traverse": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/turret_traverse",
+        "attenuation_distance": 20
+      }
+    ]
+  },
+  "abrams.reload_lock": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/reload_lock",
+        "attenuation_distance": 14
+      }
+    ]
+  },
+  "abrams.mg_coax": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/mg_coax",
+        "attenuation_distance": 56
+      }
+    ]
+  },
+  "abrams.mg_crows": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/mg_crows",
+        "attenuation_distance": 64
+      }
+    ]
+  },
+  "abrams.impact_pen": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/impact_pen",
+        "attenuation_distance": 48
+      }
+    ]
+  },
+  "abrams.impact_ricochet": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/impact_ricochet",
+        "attenuation_distance": 52
+      }
+    ]
+  },
+  "abrams.impact_nonpen": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/impact_nonpen",
+        "attenuation_distance": 44
+      }
+    ]
+  },
+  "abrams.smoke_launch": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/smoke_launch",
+        "attenuation_distance": 36
+      }
+    ]
+  },
+  "abrams.blowout_fire": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/blowout_fire",
+        "attenuation_distance": 48
+      }
+    ]
+  },
+  "abrams.wreck_fire": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/wreck_fire",
+        "attenuation_distance": 44
+      }
+    ]
+  },
+  "abrams.hatch_clank": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/hatch_clank",
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "abrams.lrf_ping": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/lrf_ping",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "abrams.barrel_thud": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/barrel_thud",
+        "attenuation_distance": 32
+      }
+    ]
+  },
+  "abrams.track_snap": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/track_snap",
+        "attenuation_distance": 44
+      }
+    ]
+  },
+  "abrams.field_repair": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/field_repair",
+        "attenuation_distance": 28
+      }
+    ]
+  },
+  "abrams.concussion_ring": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/concussion_ring",
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "abrams.cookoff_pop": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/cookoff_pop",
+        "attenuation_distance": 52
+      }
+    ]
+  },
+  "abrams.era_detonate": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/era_detonate",
+        "attenuation_distance": 64
+      }
+    ]
+  },
+  "abrams.reload_autoloader": {
+    "sounds": [
+      {
+        "name": "sector0:abrams/reload_autoloader",
+        "attenuation_distance": 14
+      }
+    ]
+  },
+  "diesel.diesel_idle": {
+    "sounds": [
+      {
+        "name": "sector0:diesel/diesel_idle",
+        "attenuation_distance": 42
+      }
+    ]
+  },
+  "diesel.diesel_high": {
+    "sounds": [
+      {
+        "name": "sector0:diesel/diesel_high",
+        "attenuation_distance": 56
+      }
+    ]
+  },
+  "artillery.howitzer_155_ext": {
+    "sounds": [
+      {
+        "name": "sector0:artillery/howitzer_155_ext",
+        "attenuation_distance": 128
+      },
+      {
+        "name": "sector0:artillery/howitzer_155_ext_2",
+        "attenuation_distance": 128
+      }
+    ]
+  },
+  "artillery.howitzer_155_int": {
+    "sounds": [
+      {
+        "name": "sector0:artillery/howitzer_155_int",
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "artillery.shell_whistle": {
+    "sounds": [
+      {
+        "name": "sector0:artillery/shell_whistle",
+        "attenuation_distance": 96
+      }
+    ]
+  },
+  "artillery.impact_heavy": {
+    "sounds": [
+      {
+        "name": "sector0:artillery/impact_heavy",
+        "attenuation_distance": 128
+      },
+      {
+        "name": "sector0:artillery/impact_heavy_2",
+        "attenuation_distance": 128
+      }
+    ]
+  },
+  "artillery.smoke_burst": {
+    "sounds": [
+      {
+        "name": "sector0:artillery/smoke_burst",
+        "attenuation_distance": 64
+      }
+    ]
+  },
+  "artillery.casing_152_clang": {
+    "sounds": [
+      {
+        "name": "sector0:artillery/casing_152_clang",
+        "attenuation_distance": 24
+      }
+    ]
+  },
+  "artillery.spade_hydraulics": {
+    "sounds": [
+      {
+        "name": "sector0:artillery/spade_hydraulics",
+        "attenuation_distance": 36
+      }
+    ]
+  },
+  "mlrs.grad_launch": {
+    "sounds": [
+      {
+        "name": "sector0:mlrs/grad_launch",
+        "attenuation_distance": 128
+      },
+      {
+        "name": "sector0:mlrs/grad_launch_2",
+        "attenuation_distance": 128
+      }
+    ]
+  },
+  "mlrs.himars_launch": {
+    "sounds": [
+      {
+        "name": "sector0:mlrs/himars_launch",
+        "attenuation_distance": 140
+      }
+    ]
+  },
+  "mlrs.rocket_flyby": {
+    "sounds": [
+      {
+        "name": "sector0:mlrs/rocket_flyby",
+        "attenuation_distance": 96
+      }
+    ]
+  },
+  "mlrs.impact_grad": {
+    "sounds": [
+      {
+        "name": "sector0:mlrs/impact_grad",
+        "attenuation_distance": 112
+      },
+      {
+        "name": "sector0:mlrs/impact_grad_2",
+        "attenuation_distance": 112
+      }
+    ]
+  },
+  "mlrs.crane_reload": {
+    "sounds": [
+      {
+        "name": "sector0:mlrs/crane_reload",
+        "attenuation_distance": 32
+      }
+    ]
+  },
+  "wheeled.tires_roll": {
+    "sounds": [
+      {
+        "name": "sector0:wheeled/tires_roll",
+        "attenuation_distance": 44
+      }
+    ]
+  },
+  "wheeled.tire_blowout": {
+    "sounds": [
+      {
+        "name": "sector0:wheeled/tire_blowout",
+        "attenuation_distance": 56
+      }
+    ]
+  },
+  "ui.spot_hit": {
+    "sounds": [
+      {
+        "name": "sector0:ui/spot_hit",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "ui.spot_miss": {
+    "sounds": [
+      {
+        "name": "sector0:ui/spot_miss",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.penetration": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/penetration",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.ricochet": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/ricochet",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.non_pen": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/non_pen",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.target_destroyed": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/target_destroyed",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.loaded": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/loaded",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.track_broken": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/track_broken",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.fire_alert": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/fire_alert",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.barrel_damaged": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/barrel_damaged",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.range_measured": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/range_measured",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.repair_started": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/repair_started",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.repair_done": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/repair_done",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.penetration": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/penetration_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/penetration_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/penetration_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.ricochet": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/ricochet_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/ricochet_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/ricochet_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.non_pen": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/non_pen_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/non_pen_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/non_pen_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.target_destroyed": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/target_destroyed_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/target_destroyed_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/target_destroyed_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.loaded": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/loaded_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/loaded_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/loaded_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.track_broken": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/track_broken_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/track_broken_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/track_broken_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.fire_alert": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/fire_alert_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/fire_alert_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/fire_alert_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.barrel_damaged": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/barrel_damaged_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/barrel_damaged_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/barrel_damaged_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.range_measured": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/range_measured_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/range_measured_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/range_measured_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.repair_started": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/repair_started_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/repair_started_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/repair_started_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.repair_done": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/repair_done_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/repair_done_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/repair_done_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.deploying": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/deploying_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/deploying_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/deploying_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.deployed": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/deployed_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/deployed_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/deployed_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.salvo_away": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/salvo_away_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/salvo_away_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/salvo_away_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.target_blocked": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/target_blocked_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/target_blocked_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/target_blocked_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.cab_hazard": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/cab_hazard_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/cab_hazard_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/cab_hazard_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.pod_reloading": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/pod_reloading_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/pod_reloading_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/pod_reloading_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.ru.tire_blown": {
+    "sounds": [
+      {
+        "name": "sector0:crew/ru/tire_blown_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/tire_blown_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/tire_blown_3",
+        "attenuation_distance": 8
+      }
+    ]
+  },
   "ballistics.supersonic_crack": {
     "sounds": [
       {
@@ -817,97 +817,714 @@
   },
   "med.voice.pain_groan": {
     "sounds": [
-      { "name": "sector0:med/voice/pain_groan_1", "attenuation_distance": 16 },
-      { "name": "sector0:med/voice/pain_groan_2", "attenuation_distance": 16 },
-      { "name": "sector0:med/voice/pain_groan_3", "attenuation_distance": 16 },
-      { "name": "sector0:med/voice/pain_groan_4", "attenuation_distance": 16 }
+      {
+        "name": "sector0:med/voice/pain_groan_1",
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:med/voice/pain_groan_2",
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:med/voice/pain_groan_3",
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:med/voice/pain_groan_4",
+        "attenuation_distance": 16
+      }
     ]
   },
   "med.voice.cough_stomach": {
     "sounds": [
-      { "name": "sector0:med/voice/cough_stomach_1", "attenuation_distance": 16 },
-      { "name": "sector0:med/voice/cough_stomach_2", "attenuation_distance": 16 },
-      { "name": "sector0:med/voice/cough_stomach_3", "attenuation_distance": 16 }
+      {
+        "name": "sector0:med/voice/cough_stomach_1",
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:med/voice/cough_stomach_2",
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:med/voice/cough_stomach_3",
+        "attenuation_distance": 16
+      }
     ]
   },
   "med.voice.vomit_retch": {
     "sounds": [
-      { "name": "sector0:med/voice/vomit_retch_1", "attenuation_distance": 16 },
-      { "name": "sector0:med/voice/vomit_retch_2", "attenuation_distance": 16 }
+      {
+        "name": "sector0:med/voice/vomit_retch_1",
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:med/voice/vomit_retch_2",
+        "attenuation_distance": 16
+      }
     ]
   },
   "med.voice.limp_step_grunt": {
     "sounds": [
-      { "name": "sector0:med/voice/limp_step_grunt_1", "attenuation_distance": 14 },
-      { "name": "sector0:med/voice/limp_step_grunt_2", "attenuation_distance": 14 },
-      { "name": "sector0:med/voice/limp_step_grunt_3", "attenuation_distance": 14 }
+      {
+        "name": "sector0:med/voice/limp_step_grunt_1",
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:med/voice/limp_step_grunt_2",
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:med/voice/limp_step_grunt_3",
+        "attenuation_distance": 14
+      }
     ]
   },
   "med.voice.heartbeat_loop": {
     "sounds": [
-      { "name": "sector0:med/voice/heartbeat_loop", "attenuation_distance": 8 }
+      {
+        "name": "sector0:med/voice/heartbeat_loop",
+        "attenuation_distance": 8
+      }
     ]
   },
   "med.voice.heavy_breath_loop": {
     "sounds": [
-      { "name": "sector0:med/voice/heavy_breath_loop", "attenuation_distance": 10 }
+      {
+        "name": "sector0:med/voice/heavy_breath_loop",
+        "attenuation_distance": 10
+      }
     ]
   },
   "med.fx.plaster_peel": {
-    "sounds": [{ "name": "sector0:med/fx/plaster_peel", "attenuation_distance": 10 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/plaster_peel",
+        "attenuation_distance": 10
+      }
+    ]
   },
   "med.fx.plaster_stick": {
-    "sounds": [{ "name": "sector0:med/fx/plaster_stick", "attenuation_distance": 10 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/plaster_stick",
+        "attenuation_distance": 10
+      }
+    ]
   },
   "med.fx.bandage_tear": {
-    "sounds": [{ "name": "sector0:med/fx/bandage_tear", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/bandage_tear",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.bandage_wrap_step": {
-    "sounds": [{ "name": "sector0:med/fx/bandage_wrap_step", "attenuation_distance": 10 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/bandage_wrap_step",
+        "attenuation_distance": 10
+      }
+    ]
   },
   "med.fx.tourniquet_ratchet": {
-    "sounds": [{ "name": "sector0:med/fx/tourniquet_ratchet", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/tourniquet_ratchet",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.tourniquet_lock": {
-    "sounds": [{ "name": "sector0:med/fx/tourniquet_lock", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/tourniquet_lock",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.splint_velcro": {
-    "sounds": [{ "name": "sector0:med/fx/splint_velcro", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/splint_velcro",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.ifak_zip": {
-    "sounds": [{ "name": "sector0:med/fx/ifak_zip", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/ifak_zip",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.cms_forceps_pull": {
-    "sounds": [{ "name": "sector0:med/fx/cms_forceps_pull", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/cms_forceps_pull",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.cms_staple_click": {
-    "sounds": [{ "name": "sector0:med/fx/cms_staple_click", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/cms_staple_click",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.blister_pop": {
-    "sounds": [{ "name": "sector0:med/fx/blister_pop", "attenuation_distance": 10 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/blister_pop",
+        "attenuation_distance": 10
+      }
+    ]
   },
   "med.fx.pill_swallow": {
-    "sounds": [{ "name": "sector0:med/fx/pill_swallow", "attenuation_distance": 10 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/pill_swallow",
+        "attenuation_distance": 10
+      }
+    ]
   },
   "med.fx.syringe_dial_tick": {
-    "sounds": [{ "name": "sector0:med/fx/syringe_dial_tick", "attenuation_distance": 8 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/syringe_dial_tick",
+        "attenuation_distance": 8
+      }
+    ]
   },
   "med.fx.syringe_inject": {
-    "sounds": [{ "name": "sector0:med/fx/syringe_inject", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/syringe_inject",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.canteen_open": {
-    "sounds": [{ "name": "sector0:med/fx/canteen_open", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/canteen_open",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.drink_sip": {
-    "sounds": [{ "name": "sector0:med/fx/drink_sip", "attenuation_distance": 10 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/drink_sip",
+        "attenuation_distance": 10
+      }
+    ]
   },
   "med.fx.mre_tear": {
-    "sounds": [{ "name": "sector0:med/fx/mre_tear", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/mre_tear",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.can_pop": {
-    "sounds": [{ "name": "sector0:med/fx/can_pop", "attenuation_distance": 12 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/can_pop",
+        "attenuation_distance": 12
+      }
+    ]
   },
   "med.fx.eat_bite": {
-    "sounds": [{ "name": "sector0:med/fx/eat_bite", "attenuation_distance": 10 }]
+    "sounds": [
+      {
+        "name": "sector0:med/fx/eat_bite",
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "weapon.ak12_shot_near": {
+    "subtitle": "subtitles.sector0.weapon.ak12_shot_near",
+    "sounds": [
+      {
+        "name": "sector0:weapon/ak12_shot_near",
+        "stream": false,
+        "attenuation_distance": 64
+      }
+    ]
+  },
+  "weapon.ak12_shot_mid": {
+    "subtitle": "subtitles.sector0.weapon.ak12_shot_mid",
+    "sounds": [
+      {
+        "name": "sector0:weapon/ak12_shot_mid",
+        "stream": false,
+        "attenuation_distance": 200
+      }
+    ]
+  },
+  "weapon.ak12_shot_far": {
+    "subtitle": "subtitles.sector0.weapon.ak12_shot_far",
+    "sounds": [
+      {
+        "name": "sector0:weapon/ak12_shot_far",
+        "stream": false,
+        "attenuation_distance": 480
+      }
+    ]
+  },
+  "weapon.ak12_shot_suppressed": {
+    "subtitle": "subtitles.sector0.weapon.ak12_shot_suppressed",
+    "sounds": [
+      {
+        "name": "sector0:weapon/ak12_shot_suppressed",
+        "stream": false,
+        "attenuation_distance": 96
+      }
+    ]
+  },
+  "weapon.ak12_shot_muffled": {
+    "subtitle": "subtitles.sector0.weapon.ak12_shot_muffled",
+    "sounds": [
+      {
+        "name": "sector0:weapon/ak12_shot_muffled",
+        "stream": false,
+        "attenuation_distance": 96
+      }
+    ]
+  },
+  "weapon.m4a1_shot_near": {
+    "subtitle": "subtitles.sector0.weapon.m4a1_shot_near",
+    "sounds": [
+      {
+        "name": "sector0:weapon/m4a1_shot_near",
+        "stream": false,
+        "attenuation_distance": 64
+      }
+    ]
+  },
+  "weapon.m4a1_shot_mid": {
+    "subtitle": "subtitles.sector0.weapon.m4a1_shot_mid",
+    "sounds": [
+      {
+        "name": "sector0:weapon/m4a1_shot_mid",
+        "stream": false,
+        "attenuation_distance": 200
+      }
+    ]
+  },
+  "weapon.m4a1_shot_far": {
+    "subtitle": "subtitles.sector0.weapon.m4a1_shot_far",
+    "sounds": [
+      {
+        "name": "sector0:weapon/m4a1_shot_far",
+        "stream": false,
+        "attenuation_distance": 480
+      }
+    ]
+  },
+  "weapon.m4a1_shot_suppressed": {
+    "subtitle": "subtitles.sector0.weapon.m4a1_shot_suppressed",
+    "sounds": [
+      {
+        "name": "sector0:weapon/m4a1_shot_suppressed",
+        "stream": false,
+        "attenuation_distance": 96
+      }
+    ]
+  },
+  "weapon.m4a1_shot_muffled": {
+    "subtitle": "subtitles.sector0.weapon.m4a1_shot_muffled",
+    "sounds": [
+      {
+        "name": "sector0:weapon/m4a1_shot_muffled",
+        "stream": false,
+        "attenuation_distance": 96
+      }
+    ]
+  },
+  "weapon.shot_tail_indoor": {
+    "subtitle": "subtitles.sector0.weapon.shot_tail_indoor",
+    "sounds": [
+      {
+        "name": "sector0:weapon/shot_tail_indoor",
+        "stream": false,
+        "attenuation_distance": 120
+      }
+    ]
+  },
+  "weapon.shot_tail_outdoor": {
+    "subtitle": "subtitles.sector0.weapon.shot_tail_outdoor",
+    "sounds": [
+      {
+        "name": "sector0:weapon/shot_tail_outdoor",
+        "stream": false,
+        "attenuation_distance": 450
+      }
+    ]
+  },
+  "weapon.bullet_crack_near": {
+    "subtitle": "subtitles.sector0.weapon.bullet_crack_near",
+    "sounds": [
+      {
+        "name": "sector0:weapon/bullet_crack_near",
+        "stream": false,
+        "attenuation_distance": 24
+      }
+    ]
+  },
+  "weapon.bullet_crack_mid": {
+    "subtitle": "subtitles.sector0.weapon.bullet_crack_mid",
+    "sounds": [
+      {
+        "name": "sector0:weapon/bullet_crack_mid",
+        "stream": false,
+        "attenuation_distance": 32
+      }
+    ]
+  },
+  "weapon.bullet_whiz_subsonic": {
+    "subtitle": "subtitles.sector0.weapon.bullet_whiz_subsonic",
+    "sounds": [
+      {
+        "name": "sector0:weapon/bullet_whiz_subsonic",
+        "stream": false,
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "weapon.ricochet_metal": {
+    "subtitle": "subtitles.sector0.weapon.ricochet_metal",
+    "sounds": [
+      {
+        "name": "sector0:weapon/ricochet_metal",
+        "stream": false,
+        "attenuation_distance": 48
+      }
+    ]
+  },
+  "weapon.ricochet_stone": {
+    "subtitle": "subtitles.sector0.weapon.ricochet_stone",
+    "sounds": [
+      {
+        "name": "sector0:weapon/ricochet_stone",
+        "stream": false,
+        "attenuation_distance": 44
+      }
+    ]
+  },
+  "weapon.impact_wood": {
+    "subtitle": "subtitles.sector0.weapon.impact_wood",
+    "sounds": [
+      {
+        "name": "sector0:weapon/impact_wood",
+        "stream": false,
+        "attenuation_distance": 32
+      }
+    ]
+  },
+  "weapon.impact_stone": {
+    "subtitle": "subtitles.sector0.weapon.impact_stone",
+    "sounds": [
+      {
+        "name": "sector0:weapon/impact_stone",
+        "stream": false,
+        "attenuation_distance": 36
+      }
+    ]
+  },
+  "weapon.impact_metal": {
+    "subtitle": "subtitles.sector0.weapon.impact_metal",
+    "sounds": [
+      {
+        "name": "sector0:weapon/impact_metal",
+        "stream": false,
+        "attenuation_distance": 44
+      }
+    ]
+  },
+  "weapon.impact_flesh": {
+    "subtitle": "subtitles.sector0.weapon.impact_flesh",
+    "sounds": [
+      {
+        "name": "sector0:weapon/impact_flesh",
+        "stream": false,
+        "attenuation_distance": 24
+      }
+    ]
+  },
+  "weapon.impact_dirt": {
+    "subtitle": "subtitles.sector0.weapon.impact_dirt",
+    "sounds": [
+      {
+        "name": "sector0:weapon/impact_dirt",
+        "stream": false,
+        "attenuation_distance": 28
+      }
+    ]
+  },
+  "weapon.impact_glass": {
+    "subtitle": "subtitles.sector0.weapon.impact_glass",
+    "sounds": [
+      {
+        "name": "sector0:weapon/impact_glass",
+        "stream": false,
+        "attenuation_distance": 36
+      }
+    ]
+  },
+  "weapon.bolt_clack": {
+    "subtitle": "subtitles.sector0.weapon.bolt_clack",
+    "sounds": [
+      {
+        "name": "sector0:weapon/bolt_clack",
+        "stream": false,
+        "attenuation_distance": 32
+      }
+    ]
+  },
+  "weapon.mag_out": {
+    "subtitle": "subtitles.sector0.weapon.mag_out",
+    "sounds": [
+      {
+        "name": "sector0:weapon/mag_out",
+        "stream": false,
+        "attenuation_distance": 14
+      }
+    ]
+  },
+  "weapon.mag_in": {
+    "subtitle": "subtitles.sector0.weapon.mag_in",
+    "sounds": [
+      {
+        "name": "sector0:weapon/mag_in",
+        "stream": false,
+        "attenuation_distance": 14
+      }
+    ]
+  },
+  "weapon.mag_check": {
+    "subtitle": "subtitles.sector0.weapon.mag_check",
+    "sounds": [
+      {
+        "name": "sector0:weapon/mag_check",
+        "stream": false,
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "weapon.mag_load_click": {
+    "subtitle": "subtitles.sector0.weapon.mag_load_click",
+    "sounds": [
+      {
+        "name": "sector0:weapon/mag_load_click",
+        "stream": false,
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "weapon.ak_bolt_rack": {
+    "subtitle": "subtitles.sector0.weapon.ak_bolt_rack",
+    "sounds": [
+      {
+        "name": "sector0:weapon/ak_bolt_rack",
+        "stream": false,
+        "attenuation_distance": 18
+      }
+    ]
+  },
+  "weapon.m4_bolt_release": {
+    "subtitle": "subtitles.sector0.weapon.m4_bolt_release",
+    "sounds": [
+      {
+        "name": "sector0:weapon/m4_bolt_release",
+        "stream": false,
+        "attenuation_distance": 18
+      }
+    ]
+  },
+  "weapon.bolt_lock_m4": {
+    "subtitle": "subtitles.sector0.weapon.bolt_lock_m4",
+    "sounds": [
+      {
+        "name": "sector0:weapon/bolt_lock_m4",
+        "stream": false,
+        "attenuation_distance": 14
+      }
+    ]
+  },
+  "weapon.dry_fire": {
+    "subtitle": "subtitles.sector0.weapon.dry_fire",
+    "sounds": [
+      {
+        "name": "sector0:weapon/dry_fire",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "weapon.selector_click": {
+    "subtitle": "subtitles.sector0.weapon.selector_click",
+    "sounds": [
+      {
+        "name": "sector0:weapon/selector_click",
+        "stream": false,
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "weapon.attach_detach": {
+    "subtitle": "subtitles.sector0.weapon.attach_detach",
+    "sounds": [
+      {
+        "name": "sector0:weapon/attach_detach",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "weapon.attach_click": {
+    "subtitle": "subtitles.sector0.weapon.attach_click",
+    "sounds": [
+      {
+        "name": "sector0:weapon/attach_click",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "weapon.ammo_box_open": {
+    "subtitle": "subtitles.sector0.weapon.ammo_box_open",
+    "sounds": [
+      {
+        "name": "sector0:weapon/ammo_box_open",
+        "stream": false,
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "weapon.barrel_bump": {
+    "subtitle": "subtitles.sector0.weapon.barrel_bump",
+    "sounds": [
+      {
+        "name": "sector0:weapon/barrel_bump",
+        "stream": false,
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "weapon.rest_touch": {
+    "subtitle": "subtitles.sector0.weapon.rest_touch",
+    "sounds": [
+      {
+        "name": "sector0:weapon/rest_touch",
+        "stream": false,
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "weapon.tactical_switch": {
+    "subtitle": "subtitles.sector0.weapon.tactical_switch",
+    "sounds": [
+      {
+        "name": "sector0:weapon/tactical_switch",
+        "stream": false,
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "weapon.casing_545_bounce": {
+    "subtitle": "subtitles.sector0.weapon.casing_545_bounce",
+    "sounds": [
+      {
+        "name": "sector0:weapon/casing_545_bounce",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "weapon.casing_556_bounce": {
+    "subtitle": "subtitles.sector0.weapon.casing_556_bounce",
+    "sounds": [
+      {
+        "name": "sector0:weapon/casing_556_bounce",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "weapon.nvg_toggle_on": {
+    "subtitle": "subtitles.sector0.weapon.nvg_toggle_on",
+    "sounds": [
+      {
+        "name": "sector0:weapon/nvg_toggle_on",
+        "stream": false,
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "weapon.nvg_toggle_off": {
+    "subtitle": "subtitles.sector0.weapon.nvg_toggle_off",
+    "sounds": [
+      {
+        "name": "sector0:weapon/nvg_toggle_off",
+        "stream": false,
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "player.prone_drop": {
+    "subtitle": "subtitles.sector0.player.prone_drop",
+    "sounds": [
+      {
+        "name": "sector0:player/prone_drop",
+        "stream": false,
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "player.crawl_dirt": {
+    "subtitle": "subtitles.sector0.player.crawl_dirt",
+    "sounds": [
+      {
+        "name": "sector0:player/crawl_dirt",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "player.crawl_stone": {
+    "subtitle": "subtitles.sector0.player.crawl_stone",
+    "sounds": [
+      {
+        "name": "sector0:player/crawl_stone",
+        "stream": false,
+        "attenuation_distance": 14
+      }
+    ]
+  },
+  "player.crawl_metal": {
+    "subtitle": "subtitles.sector0.player.crawl_metal",
+    "sounds": [
+      {
+        "name": "sector0:player/crawl_metal",
+        "stream": false,
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "player.helmet_bump": {
+    "subtitle": "subtitles.sector0.player.helmet_bump",
+    "sounds": [
+      {
+        "name": "sector0:player/helmet_bump",
+        "stream": false,
+        "attenuation_distance": 10
+      }
+    ]
   }
 }

@@ -55,6 +55,11 @@ processResources {
 		exclude "**/*.bbmodel"
 	}
 
+	from(file("../assets/weapons")) {
+		into "assets/sector0/weapon_models"
+		exclude "**/*.bbmodel"
+	}
+
 	from(file("../assets/equipment/tactical_radio/tactical_radio.png")) {
 		into "assets/sector0/textures/item"
 	}
