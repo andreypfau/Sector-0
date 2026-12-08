@@ -7,6 +7,7 @@ import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.UavLaunchOrder;
 import com.sector0.client.protocol.Sector0Messages.UavLauncherInteract;
+import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.RadioInteractionResolver;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit;
 import com.sector0.client.radio.ui.Pseudo3DUiToolkit.HardwareIcon;
@@ -23,11 +24,13 @@ import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.Predicate;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 
 /**
@@ -48,6 +51,25 @@ public final class UavLauncherControlScreen extends Screen {
 	private static final float ALT_STEP_M = 10.0f;
 
 	/**
+	 * Matches server pack-up rules: a friendly launcher can be packed up when empty or armed,
+	 * never while firing, reloading, or despawned.
+	 */
+	public static boolean canPackUp(int launcherState) {
+		return launcherState == UavLauncherClientState.STATE_EMPTY
+			|| launcherState == UavLauncherClientState.STATE_ARMED;
+	}
+
+	public static boolean canPackUp(UavLauncherClientState launcher) {
+		return launcher != null && canPackUp(launcher.state());
+	}
+
+	public static String requiredDroneItemForLauncher(String launcherSpecId) {
+		return UavAssetRegistry.ID_LANCET_3_CATAPULT.equals(launcherSpecId)
+			? EquipmentAssetRegistry.ID_LANCET_3
+			: EquipmentAssetRegistry.ID_SHAHED_136;
+	}
+
+	/**
 	 * Pure-Java hardware deck controller backing {@link UavLauncherControlScreen} and JUnit tests.
 	 */
 	public static final class LauncherDeckController {
@@ -57,6 +79,7 @@ public final class UavLauncherControlScreen extends Screen {
 		private final IntConsumer routeOpener;
 		private final Runnable launchBeepPlayer;
 		private final BooleanSupplier incapacitatedSupplier;
+		private final Predicate<String> hasDroneItemSupplier;
 
 		private UavMissionPlan plan;
 		private float localTargetYawRad;
@@ -78,12 +101,25 @@ public final class UavLauncherControlScreen extends Screen {
 			Runnable launchBeepPlayer,
 			BooleanSupplier incapacitatedSupplier
 		) {
+			this(launcherId, worldState, packetSender, routeOpener, launchBeepPlayer, incapacitatedSupplier, id -> true);
+		}
+
+		public LauncherDeckController(
+			int launcherId,
+			ClientWorldState worldState,
+			Consumer<ClientMessage> packetSender,
+			IntConsumer routeOpener,
+			Runnable launchBeepPlayer,
+			BooleanSupplier incapacitatedSupplier,
+			Predicate<String> hasDroneItemSupplier
+		) {
 			this.launcherId = launcherId;
 			this.worldState = Objects.requireNonNull(worldState, "worldState");
 			this.packetSender = Objects.requireNonNull(packetSender, "packetSender");
 			this.routeOpener = Objects.requireNonNull(routeOpener, "routeOpener");
 			this.launchBeepPlayer = launchBeepPlayer != null ? launchBeepPlayer : () -> {};
 			this.incapacitatedSupplier = incapacitatedSupplier != null ? incapacitatedSupplier : () -> false;
+			this.hasDroneItemSupplier = hasDroneItemSupplier != null ? hasDroneItemSupplier : id -> true;
 
 			UavLauncherClientState launcher = resolveLauncher();
 			String specId = launcher != null ? launcher.specId() : UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL;
@@ -220,7 +256,42 @@ public final class UavLauncherControlScreen extends Screen {
 
 		public boolean canReload() {
 			UavLauncherClientState l = resolveLauncher();
-			return l != null && l.state() == UavLauncherClientState.STATE_EMPTY;
+			if (l == null || l.state() != UavLauncherClientState.STATE_EMPTY) {
+				return false;
+			}
+			String requiredDrone = requiredDroneItemForLauncher(l.specId());
+			return l.reserveDrones() > 0 || hasDroneItemSupplier.test(requiredDrone);
+		}
+
+		public String reloadStatusText() {
+			UavLauncherClientState l = resolveLauncher();
+			if (l == null) {
+				return "ПУ НЕ НАЙДЕНА";
+			}
+			return switch (l.state()) {
+				case UavLauncherClientState.STATE_EMPTY -> {
+					if (canReload()) {
+						yield UavAssetRegistry.ID_LANCET_3_CATAPULT.equals(l.specId())
+							? "ЗАГРУЗИТЬ LANCET-3"
+							: "ЗАГРУЗИТЬ SHAHED-136";
+					}
+					yield "НЕТ БПЛА В ИНВЕНТАРЕ";
+				}
+				case UavLauncherClientState.STATE_RELOADING -> String.format(
+					Locale.ROOT, "ЗАРЯЖАНИЕ %d%%", Math.round(Math.clamp(l.reloadProgress(), 0.0f, 1.0f) * 100.0f)
+				);
+				case UavLauncherClientState.STATE_FIRING -> "ВЫПОЛНЯЕТСЯ ПУСК";
+				case UavLauncherClientState.STATE_ARMED -> "ГОТОВ К ПУСКУ";
+				default -> "СВЁРНУТО";
+			};
+		}
+
+		private String reloadButtonShortStamp() {
+			UavLauncherClientState l = resolveLauncher();
+			if (l != null && l.state() == UavLauncherClientState.STATE_EMPTY && !canReload()) {
+				return "НЕТ БПЛА";
+			}
+			return "ЗАГРУЗ.";
 		}
 
 		public void requestReload() {
@@ -230,12 +301,7 @@ public final class UavLauncherControlScreen extends Screen {
 		}
 
 		public boolean canPackUp() {
-			UavLauncherClientState l = resolveLauncher();
-			if (l == null || l.state() != UavLauncherClientState.STATE_ARMED) {
-				return false;
-			}
-			int fullReserve = UavAssetRegistry.ID_LANCET_3_CATAPULT.equals(l.specId()) ? 1 : 2;
-			return l.reserveDrones() == fullReserve;
+			return UavLauncherControlScreen.canPackUp(resolveLauncher());
 		}
 
 		public void requestPackUp() {
@@ -293,7 +359,10 @@ public final class UavLauncherControlScreen extends Screen {
 			modeButton.setLit(true);
 			modeButton.setLatched(loiter);
 			modeButton.setLedArgb(loiter ? 0xFFFFB238 : 0xFF38D4FF);
-			reloadButton.setLit(canReload());
+			boolean reloadReady = canReload();
+			reloadButton.setStamp(reloadButtonShortStamp());
+			reloadButton.setLedArgb(reloadReady ? 0xFFF2BE38 : 0xFFE84242);
+			reloadButton.setLit(reloadReady);
 			packUpButton.setLit(canPackUp());
 			if (!armed && guardedLaunchToggle.state().isEngaged()) {
 				guardedLaunchToggle.snapState(false);
@@ -343,9 +412,30 @@ public final class UavLauncherControlScreen extends Screen {
 				Minecraft mc = Minecraft.getInstance();
 				return mc != null && mc.player != null
 					&& RadioInteractionResolver.isIncapacitated(Sector0ClientMod.worldState(), mc.player.getId());
-			}
+			},
+			UavLauncherControlScreen::localPlayerHasDroneItem
 		);
 		this.controller.setOnPackUpClose(this::startClosing);
+	}
+
+	private static boolean localPlayerHasDroneItem(String itemId) {
+		Minecraft mc = Minecraft.getInstance();
+		LocalPlayer player = mc != null ? mc.player : null;
+		if (player == null || itemId == null || itemId.isBlank()) {
+			return false;
+		}
+		if (itemId.equals(EquipmentAssetRegistry.resolveHeldItemId(player.getMainHandItem()).orElse(null))
+			|| itemId.equals(EquipmentAssetRegistry.resolveHeldItemId(player.getOffhandItem()).orElse(null))) {
+			return true;
+		}
+		var inv = player.getInventory();
+		int size = inv.getContainerSize();
+		for (int i = 0; i < size; i++) {
+			if (itemId.equals(EquipmentAssetRegistry.resolveHeldItemId(inv.getItem(i)).orElse(null))) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	@Override
@@ -427,8 +517,31 @@ public final class UavLauncherControlScreen extends Screen {
 		controller.reloadButton().render(gfx, this.font, theme, timeSec, controller.reloadButton().contains(lx, ly), controller.canReload(), 1.0f, a);
 		controller.packUpButton().render(gfx, this.font, theme, timeSec, controller.packUpButton().contains(lx, ly), controller.canPackUp(), 1.0f, a);
 		controller.guardedLaunchToggle().render(gfx, this.font, theme, timeSec, controller.guardedLaunchToggle().contains(lx, ly), a);
+		renderBottomStatusStrip(gfx, a);
 
 		gfx.pose().popMatrix();
+	}
+
+	private void renderBottomStatusStrip(GuiGraphicsExtractor gfx, float a) {
+		UavLauncherClientState launcher = controller.resolveLauncher();
+		int state = launcher != null ? launcher.state() : UavLauncherClientState.STATE_EMPTY;
+		int sx = 18;
+		int sy = 178;
+		int sw = 276;
+		int sh = 18;
+		gfx.fill(sx, sy, sx + sw, sy + sh, Pseudo3DUiToolkit.applyAlpha(theme.glassBgArgb(), a));
+		gfx.outline(sx, sy, sw, sh, Pseudo3DUiToolkit.applyAlpha(0xFF060809, a));
+		gfx.horizontalLine(sx, sx + sw - 1, sy + sh - 1, Pseudo3DUiToolkit.applyAlpha(theme.bezelRimArgb(), a));
+		if (this.font != null) {
+			String text = controller.reloadStatusText();
+			int col = switch (state) {
+				case UavLauncherClientState.STATE_EMPTY -> controller.canReload() ? 0xFFF2BE38 : 0xFFFF5A4A;
+				case UavLauncherClientState.STATE_ARMED -> 0xFF56F08A;
+				case UavLauncherClientState.STATE_RELOADING -> 0xFFF2BE38;
+				default -> 0xFF38D4FF;
+			};
+			gfx.centeredText(this.font, text, sx + sw / 2, sy + 5, Pseudo3DUiToolkit.applyAlpha(col, a));
+		}
 	}
 
 	private void renderTopDisplayBay(GuiGraphicsExtractor gfx, float a) {

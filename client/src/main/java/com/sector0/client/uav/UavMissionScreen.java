@@ -11,6 +11,7 @@ import com.sector0.client.map.ArtilleryWorldOverlayRenderer;
 import com.sector0.client.map.SatelliteTileCache;
 import com.sector0.client.map.SatelliteTileCache.CellSample;
 import com.sector0.client.net.Sector0Network;
+import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
@@ -21,6 +22,7 @@ import com.sector0.client.protocol.Sector0Messages.UavCameraSwitch;
 import com.sector0.client.protocol.Sector0Messages.UavCommand;
 import com.sector0.client.protocol.Sector0Messages.UavLaunchOrder;
 import com.sector0.client.protocol.Sector0Messages.UavWaypointEntry;
+import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.UavClientEntity;
 import com.sector0.client.state.ClientWorldState.UavLauncherClientState;
@@ -30,11 +32,14 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.BlockHitResult;
@@ -57,7 +62,14 @@ public final class UavMissionScreen extends Screen {
 	public static final int UAV_CMD_DIVE_NOW = 0;
 	public static final int UAV_CMD_RETARGET = 1;
 	public static final int UAV_CMD_ABORT_SELF_DESTRUCT = 2;
-	public static final int UAV_CMD_RTH = 3;
+	public static final int UAV_CMD_RTH = Sector0Flags.UAV_CMD_RTH;
+
+	public static final int LAUNCHER_ID_HAND_RQ20 = 0;
+	public static final String CHIP_LABEL_RQ20_HAND_LAUNCH = "RQ-20 Puma (Ручной запуск)";
+	public static final int SELECTOR_CHIP_X = 6;
+	public static final int SELECTOR_CHIP_START_Y = 24;
+	public static final int SELECTOR_CHIP_MAX_W = 148;
+	public static final int WARNING_BANNER_GAP_PX = 8;
 
 	public static final float SHARP_TURN_MIN_INTERIOR_DEG = 45.0f;
 	public static final float ALTITUDE_STEP_M = 10.0f;
@@ -112,10 +124,31 @@ public final class UavMissionScreen extends Screen {
 	);
 	public static final UavProfile PROFILE_RQ20_PUMA = new UavProfile(
 		UavAssetRegistry.ID_RQ20_PUMA, "RQ-20 Puma", 8,
-		120.0f, 260.0f, 165.0f,
-		170.0f, 140.0f, 220.0f, 0.0f,
+		35.0f, 260.0f, 75.0f,
+		90.0f, 45.0f, 220.0f, 45.0f,
 		false, true
 	);
+
+	public record BannerRect(int x, int w) {
+	}
+
+	/**
+	 * Computes horizontal bounds for top warning banners so they stay strictly to the right of
+	 * the top-left selector chips column even on narrow GUI widths (&lt;= 480 px).
+	 */
+	public static BannerRect computeWarningBannerRect(
+		int screenWidth,
+		int leftChipsRightPx,
+		int desiredBannerWidthPx
+	) {
+		int rightMargin = 8;
+		int minX = leftChipsRightPx > 0 ? (leftChipsRightPx + WARNING_BANNER_GAP_PX) : 8;
+		int availW = Math.max(40, screenWidth - minX - rightMargin);
+		int w = Math.clamp(desiredBannerWidthPx, 40, availW);
+		int centeredX = (screenWidth - w) / 2;
+		int x = Math.max(minX, Math.min(centeredX, Math.max(minX, screenWidth - rightMargin - w)));
+		return new BannerRect(x, w);
+	}
 
 	public record SharpTurnWarning(
 		int waypointIndex,
@@ -229,7 +262,7 @@ public final class UavMissionScreen extends Screen {
 
 		public void setDiveAngleDeg(float deg) {
 			if (!profile.supportsDirectDive()) {
-				this.diveAngleDeg = 0.0f;
+				this.diveAngleDeg = profile.defaultDiveAngleDeg();
 			} else if (Float.isFinite(deg)) {
 				this.diveAngleDeg = Math.clamp(deg, 25.0f, 75.0f);
 			}
@@ -400,13 +433,19 @@ public final class UavMissionScreen extends Screen {
 			} else {
 				throw new IllegalStateException("cannot build UavLaunchOrder without target or waypoint");
 			}
+			// Sector0Codec validates defaultCruiseAltM in [20, 300], diveAngleDeg in [20, 80], orbitRadiusM in [50, 300].
+			float wireAlt = Math.clamp(defaultCruiseAltM, 20.0f, 300.0f);
+			float wireDive = !profile.supportsDirectDive()
+				? 45.0f
+				: Math.clamp(diveAngleDeg, 20.0f, 80.0f);
+			float wireOrbit = Math.clamp(orbitRadiusM, 50.0f, 300.0f);
 			return new UavLaunchOrder(
 				launcherId,
 				uavSpecId,
 				terminalMode,
-				defaultCruiseAltM,
-				diveAngleDeg,
-				orbitRadiusM,
+				wireAlt,
+				wireDive,
+				wireOrbit,
 				waypoints,
 				resolvedTarget
 			);
@@ -425,12 +464,14 @@ public final class UavMissionScreen extends Screen {
 		private final SatelliteTileCache tileCache;
 		private final Consumer<ClientMessage> packetSender;
 		private final ArtilleryStrategicCamera strategicCamera;
+		private final BooleanSupplier carriesRq20PumaSupplier;
 
 		private String mode;
 		private int selectedLauncherId;
 		private int lastStrikeLauncherId = -1;
 		private int selectedActiveUavId;
 		private UavMissionPlan plan;
+		private UavMissionPlan savedHandRq20Plan;
 		private int selectedWaypointIndex = -1;
 		private boolean placeTargetNext;
 		private double[] operatorOriginPos;
@@ -452,17 +493,32 @@ public final class UavMissionScreen extends Screen {
 			int initialLauncherId,
 			String initialMode
 		) {
+			this(worldState, tileCache, packetSender, strategicCamera, initialLauncherId, initialMode, () -> false);
+		}
+
+		public MissionController(
+			ClientWorldState worldState,
+			SatelliteTileCache tileCache,
+			Consumer<ClientMessage> packetSender,
+			ArtilleryStrategicCamera strategicCamera,
+			int initialLauncherId,
+			String initialMode,
+			BooleanSupplier carriesRq20PumaSupplier
+		) {
 			this.worldState = Objects.requireNonNull(worldState, "worldState");
 			this.tileCache = Objects.requireNonNull(tileCache, "tileCache");
 			this.packetSender = Objects.requireNonNull(packetSender, "packetSender");
 			this.strategicCamera = Objects.requireNonNull(strategicCamera, "strategicCamera");
+			this.carriesRq20PumaSupplier = carriesRq20PumaSupplier != null ? carriesRq20PumaSupplier : () -> false;
 			this.mode = MODE_RECON_ORBIT.equals(initialMode) ? MODE_RECON_ORBIT : MODE_UAV_STRIKE;
 			if (MODE_RECON_ORBIT.equals(this.mode)) {
 				if (initialLauncherId > 0) {
 					this.lastStrikeLauncherId = initialLauncherId;
 				}
-				this.selectedLauncherId = -1;
 				this.selectedActiveUavId = resolveInitialActiveUavId();
+				this.selectedLauncherId = (this.selectedActiveUavId <= 0 && carriesRq20Puma())
+					? LAUNCHER_ID_HAND_RQ20
+					: -1;
 			} else {
 				this.selectedLauncherId = resolveInitialLauncherId(initialLauncherId);
 				if (this.selectedLauncherId > 0) {
@@ -470,6 +526,10 @@ public final class UavMissionScreen extends Screen {
 					this.selectedActiveUavId = -1;
 				} else {
 					this.selectedActiveUavId = resolveInitialActiveUavId();
+					if (this.selectedActiveUavId <= 0 && carriesRq20Puma()) {
+						this.selectedLauncherId = LAUNCHER_ID_HAND_RQ20;
+						this.mode = MODE_RECON_ORBIT;
+					}
 				}
 			}
 			rebuildPlanForContext();
@@ -531,6 +591,41 @@ public final class UavMissionScreen extends Screen {
 			}
 		}
 
+		public boolean carriesRq20Puma() {
+			return carriesRq20PumaSupplier.getAsBoolean();
+		}
+
+		public boolean isHandLaunchRq20Selected() {
+			return selectedLauncherId == LAUNCHER_ID_HAND_RQ20 && carriesRq20Puma();
+		}
+
+		public boolean selectHandLaunchRq20() {
+			if (!carriesRq20Puma()) {
+				return false;
+			}
+			persistActiveLauncherPlan();
+			if (this.selectedLauncherId > 0) {
+				this.lastStrikeLauncherId = this.selectedLauncherId;
+			}
+			this.selectedLauncherId = LAUNCHER_ID_HAND_RQ20;
+			this.selectedActiveUavId = -1;
+			this.mode = MODE_RECON_ORBIT;
+			rebuildPlanForContext();
+			syncStrategicOverlay();
+			return true;
+		}
+
+		public void reconcileSelection() {
+			if (selectedLauncherId == LAUNCHER_ID_HAND_RQ20 && !carriesRq20Puma()) {
+				int activePuma = findFirstFriendlyReconUavId();
+				if (activePuma > 0) {
+					selectActiveUav(activePuma);
+				} else {
+					selectedLauncherId = -1;
+				}
+			}
+		}
+
 		public void setMode(String nextMode) {
 			String normalized = MODE_RECON_ORBIT.equals(nextMode) ? MODE_RECON_ORBIT : MODE_UAV_STRIKE;
 			if (normalized.equals(this.mode)) {
@@ -542,8 +637,10 @@ public final class UavMissionScreen extends Screen {
 				if (this.selectedLauncherId > 0) {
 					this.lastStrikeLauncherId = this.selectedLauncherId;
 				}
-				this.selectedLauncherId = -1;
 				this.selectedActiveUavId = findFirstFriendlyReconUavId();
+				this.selectedLauncherId = (this.selectedActiveUavId <= 0 && carriesRq20Puma())
+					? LAUNCHER_ID_HAND_RQ20
+					: -1;
 			} else {
 				int restored = isUsableFriendlyLauncher(this.lastStrikeLauncherId)
 					? this.lastStrikeLauncherId
@@ -861,6 +958,9 @@ public final class UavMissionScreen extends Screen {
 		}
 
 		public boolean canExecutePrimaryAction() {
+			if (isHandLaunchRq20Selected()) {
+				return plan.hasAnyRoutePoint();
+			}
 			UavLauncherClientState launcher = activeArmedLauncher();
 			if (launcher != null && MODE_UAV_STRIKE.equals(mode)) {
 				return plan.hasAnyRoutePoint();
@@ -873,6 +973,13 @@ public final class UavMissionScreen extends Screen {
 		}
 
 		public boolean executePrimaryAction() {
+			if (isHandLaunchRq20Selected() && plan.hasAnyRoutePoint()) {
+				UavLaunchOrder order = plan.buildLaunchOrder(LAUNCHER_ID_HAND_RQ20, refGroundY);
+				persistActiveLauncherPlan();
+				packetSender.accept(order);
+				Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.UI_UAV_LAUNCH_BEEP, 0.85f, 1.0f);
+				return true;
+			}
 			UavLauncherClientState launcher = activeArmedLauncher();
 			if (launcher != null && MODE_UAV_STRIKE.equals(mode) && plan.hasAnyRoutePoint()) {
 				double fallbackY = launcher.pos()[1];
@@ -908,6 +1015,21 @@ public final class UavMissionScreen extends Screen {
 			}
 			packetSender.accept(new UavCommand(uav.uavId(), UAV_CMD_RETARGET, Optional.of(target)));
 			Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.UI_UAV_LAUNCH_BEEP, 0.70f, 1.18f);
+			return true;
+		}
+
+		public boolean canSendRthCommand() {
+			UavClientEntity uav = activeSelectedUav();
+			return uav != null && uav.teamId() == 1;
+		}
+
+		public boolean sendRthCommand() {
+			UavClientEntity uav = activeSelectedUav();
+			if (uav == null || uav.teamId() != 1) {
+				return false;
+			}
+			packetSender.accept(new UavCommand(uav.uavId(), Sector0Flags.UAV_CMD_RTH, Optional.empty()));
+			Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.UI_UAV_LAUNCH_BEEP, 0.70f, 0.92f);
 			return true;
 		}
 
@@ -991,6 +1113,8 @@ public final class UavMissionScreen extends Screen {
 		public void persistActiveLauncherPlan() {
 			if (selectedLauncherId > 0 && plan != null && MODE_UAV_STRIKE.equals(mode)) {
 				savePlanForLauncher(selectedLauncherId, plan);
+			} else if (selectedLauncherId == LAUNCHER_ID_HAND_RQ20 && plan != null) {
+				savedHandRq20Plan = plan.copy();
 			}
 		}
 
@@ -1048,6 +1172,13 @@ public final class UavMissionScreen extends Screen {
 		}
 
 		private void rebuildPlanForContext() {
+			if (selectedLauncherId == LAUNCHER_ID_HAND_RQ20) {
+				this.plan = savedHandRq20Plan != null
+					? savedHandRq20Plan.copy()
+					: new UavMissionPlan(UavAssetRegistry.ID_RQ20_PUMA);
+				this.selectedWaypointIndex = this.plan.waypointCount() - 1;
+				return;
+			}
 			if (MODE_RECON_ORBIT.equals(mode)) {
 				UavClientEntity activePuma = selectedActiveUavId > 0
 					? worldState.activeUav(selectedActiveUavId).orElse(null)
@@ -1172,8 +1303,29 @@ public final class UavMissionScreen extends Screen {
 			Sector0Network::send,
 			ArtilleryStrategicCamera.shared(),
 			launcherId,
-			mode
+			mode,
+			UavMissionScreen::localPlayerCarriesRq20Puma
 		);
+	}
+
+	private static boolean localPlayerCarriesRq20Puma() {
+		Minecraft mc = Minecraft.getInstance();
+		LocalPlayer player = mc != null ? mc.player : null;
+		if (player == null) {
+			return false;
+		}
+		if (EquipmentAssetRegistry.ID_RQ20_PUMA.equals(EquipmentAssetRegistry.resolveHeldItemId(player.getMainHandItem()).orElse(null))
+			|| EquipmentAssetRegistry.ID_RQ20_PUMA.equals(EquipmentAssetRegistry.resolveHeldItemId(player.getOffhandItem()).orElse(null))) {
+			return true;
+		}
+		var inv = player.getInventory();
+		int size = inv.getContainerSize();
+		for (int i = 0; i < size; i++) {
+			if (EquipmentAssetRegistry.ID_RQ20_PUMA.equals(EquipmentAssetRegistry.resolveHeldItemId(inv.getItem(i)).orElse(null))) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	// ---- Public Static Helpers & Plan Persistence (Shared with Task 12 UavLauncherControlScreen) ----
@@ -1322,6 +1474,7 @@ public final class UavMissionScreen extends Screen {
 		) - 0.08;
 		controller.strategicCamera().setFocusGroundY(focusGroundY);
 		controller.strategicCamera().syncStrategicViewCenter();
+		controller.reconcileSelection();
 		controller.syncStrategicOverlay();
 	}
 
@@ -1329,8 +1482,8 @@ public final class UavMissionScreen extends Screen {
 	public void extractRenderState(GuiGraphicsExtractor gfx) {
 		panelButtons.clear();
 		renderProjectedWorldMarkers(gfx);
-		renderTopTelemetryAndWarnings(gfx);
-		renderSelectorChips(gfx);
+		int leftChipsRight = renderSelectorChips(gfx);
+		renderTopTelemetryAndWarnings(gfx, leftChipsRight);
 		renderBottomControlBar(gfx);
 		drawAllButtons(gfx);
 		renderCursorCrosshair(gfx);
@@ -1587,7 +1740,7 @@ public final class UavMissionScreen extends Screen {
 		}
 	}
 
-	private void renderTopTelemetryAndWarnings(GuiGraphicsExtractor gfx) {
+	private void renderTopTelemetryAndWarnings(GuiGraphicsExtractor gfx, int leftChipsRight) {
 		UavMissionPlan plan = controller.plan();
 		UavProfile prof = plan.profile();
 		String modeTag = MODE_RECON_ORBIT.equals(controller.mode()) ? "РАЗВЕДКА" : "УДАРНЫЙ";
@@ -1611,7 +1764,7 @@ public final class UavMissionScreen extends Screen {
 
 		int nextY = ty + 17;
 
-		// Yellow sharp-turn (<45 deg) geometry warning banner.
+		// Yellow sharp-turn (<45 deg) geometry warning banner (clamped strictly right of left selector chips).
 		List<SharpTurnWarning> warnings = plan.detectSharpTurns(controller.currentOriginPos());
 		if (!warnings.isEmpty()) {
 			StringBuilder sb = new StringBuilder("⚠ ОСТРЫЙ ПОВОРОТ <45°: ");
@@ -1621,12 +1774,11 @@ public final class UavMissionScreen extends Screen {
 				sb.append("WP").append(w.waypointIndex() + 1)
 					.append(String.format(Locale.ROOT, " (%.0f°)", w.interiorAngleDeg()));
 			}
-			String warn = trimToWidth(sb.toString(), this.width - 24);
-			int ww = this.font.width(warn) + 14;
-			int wx = (this.width - ww) / 2;
-			gfx.fill(wx, nextY, wx + ww, nextY + 13, 0xDF423206);
-			gfx.outline(wx, nextY, ww, 13, COL_WARN);
-			gfx.centeredText(this.font, warn, this.width / 2, nextY + 3, 0xFFFFEB99);
+			BannerRect rect = computeWarningBannerRect(this.width, leftChipsRight, this.font.width(sb.toString()) + 14);
+			String warn = trimToWidth(sb.toString(), rect.w() - 8);
+			gfx.fill(rect.x(), nextY, rect.x() + rect.w(), nextY + 13, 0xDF423206);
+			gfx.outline(rect.x(), nextY, rect.w(), 13, COL_WARN);
+			gfx.centeredText(this.font, warn, rect.x() + rect.w() / 2, nextY + 3, 0xFFFFEB99);
 			nextY += 16;
 		}
 
@@ -1640,28 +1792,38 @@ public final class UavMissionScreen extends Screen {
 					Locale.ROOT, "ПУ #%d: ДИСТ. %.0fм > %.0fм — ПОДОЙДИТЕ БЛИЖЕ ДЛЯ ПУСКА",
 					launcher.launcherId(), dist, LAUNCHER_REMOTE_RANGE_M
 				);
-				int dw = Math.min(this.width - 20, this.font.width(dWarn) + 14);
-				int dx = (this.width - dw) / 2;
-				gfx.fill(dx, nextY, dx + dw, nextY + 13, 0xD83E1010);
-				gfx.outline(dx, nextY, dw, 13, COL_DANGER);
-				gfx.centeredText(this.font, trimToWidth(dWarn, dw - 8), this.width / 2, nextY + 3, 0xFFFFB8B8);
+				BannerRect rect = computeWarningBannerRect(this.width, leftChipsRight, this.font.width(dWarn) + 14);
+				gfx.fill(rect.x(), nextY, rect.x() + rect.w(), nextY + 13, 0xD83E1010);
+				gfx.outline(rect.x(), nextY, rect.w(), 13, COL_DANGER);
+				gfx.centeredText(this.font, trimToWidth(dWarn, rect.w() - 8), rect.x() + rect.w() / 2, nextY + 3, 0xFFFFB8B8);
 				nextY += 16;
 			}
 		}
 
 		if (this.minecraft != null && !controller.strategicCamera().isCenterAreaLoaded(this.minecraft.level)) {
 			String loadText = "Загрузка сектора...";
-			int lw = this.font.width(loadText) + 14;
-			int lx = (this.width - lw) / 2;
-			gfx.fill(lx, nextY, lx + lw, nextY + 13, COL_BG_BAR);
-			gfx.outline(lx, nextY, lw, 13, COL_WARN);
-			gfx.centeredText(this.font, loadText, this.width / 2, nextY + 3, COL_WARN);
+			BannerRect rect = computeWarningBannerRect(this.width, leftChipsRight, this.font.width(loadText) + 14);
+			gfx.fill(rect.x(), nextY, rect.x() + rect.w(), nextY + 13, COL_BG_BAR);
+			gfx.outline(rect.x(), nextY, rect.w(), 13, COL_WARN);
+			gfx.centeredText(this.font, trimToWidth(loadText, rect.w() - 8), rect.x() + rect.w() / 2, nextY + 3, COL_WARN);
 		}
 	}
 
-	private void renderSelectorChips(GuiGraphicsExtractor gfx) {
-		int curY = 24;
-		int curX = 6;
+	private int renderSelectorChips(GuiGraphicsExtractor gfx) {
+		int curY = SELECTOR_CHIP_START_Y;
+		int curX = SELECTOR_CHIP_X;
+		int maxRight = 0;
+
+		if (controller.carriesRq20Puma() && curY + 16 <= this.height - BOTTOM_BAR_HEIGHT_PX - 16) {
+			boolean sel = controller.isHandLaunchRq20Selected();
+			int w = Math.min(SELECTOR_CHIP_MAX_W, this.font.width(CHIP_LABEL_RQ20_HAND_LAUNCH) + 10);
+			panelButtons.add(new PanelButton(
+				"hand_rq20", curX, curY, w, 15, CHIP_LABEL_RQ20_HAND_LAUNCH, sel, true, COL_READY,
+				controller::selectHandLaunchRq20
+			));
+			maxRight = Math.max(maxRight, curX + w);
+			curY += 18;
+		}
 		if (MODE_UAV_STRIKE.equals(controller.mode())) {
 			for (UavLauncherClientState launcher : controller.worldState().uavLaunchers()) {
 				if (launcher.teamId() != 1 || launcher.state() == UavLauncherClientState.STATE_DESPAWNED) {
@@ -1669,7 +1831,7 @@ public final class UavMissionScreen extends Screen {
 				}
 				boolean sel = launcher.launcherId() == controller.selectedLauncherId();
 				String lbl = "ПУ #" + launcher.launcherId() + " (" + profileForSpec(uavSpecForLauncherSpec(launcher.specId())).displayName() + ")";
-				int w = Math.min(148, this.font.width(lbl) + 10);
+				int w = Math.min(SELECTOR_CHIP_MAX_W, this.font.width(lbl) + 10);
 				if (curY + 16 > this.height - BOTTOM_BAR_HEIGHT_PX - 16) {
 					break;
 				}
@@ -1678,6 +1840,7 @@ public final class UavMissionScreen extends Screen {
 					"l_" + launcher.launcherId(), curX, curY, w, 15, lbl, sel, true, accent,
 					() -> controller.selectLauncher(launcher.launcherId())
 				));
+				maxRight = Math.max(maxRight, curX + w);
 				curY += 18;
 			}
 		}
@@ -1687,7 +1850,7 @@ public final class UavMissionScreen extends Screen {
 				continue;
 			}
 			boolean sel = uav.uavId() == controller.selectedActiveUavId();
-			int w = Math.min(148, this.font.width(lbl) + 10);
+			int w = Math.min(SELECTOR_CHIP_MAX_W, this.font.width(lbl) + 10);
 			if (curY + 16 > this.height - BOTTOM_BAR_HEIGHT_PX - 16) {
 				break;
 			}
@@ -1695,8 +1858,10 @@ public final class UavMissionScreen extends Screen {
 				"u_" + uav.uavId(), curX, curY, w, 15, lbl, sel, true, COL_ACCENT,
 				() -> controller.selectActiveUav(uav.uavId())
 			));
+			maxRight = Math.max(maxRight, curX + w);
 			curY += 18;
 		}
+		return maxRight;
 	}
 
 	private void renderBottomControlBar(GuiGraphicsExtractor gfx) {
@@ -1769,20 +1934,30 @@ public final class UavMissionScreen extends Screen {
 
 		UavLauncherClientState armedLauncher = controller.activeArmedLauncher();
 		UavClientEntity activeUav = controller.activeSelectedUav();
+		boolean handRq20 = controller.isHandLaunchRq20Selected();
 		boolean canExecute = controller.canExecutePrimaryAction();
-		String execLbl = (armedLauncher != null && !recon)
-			? "[Space] ПУСК"
-			: (activeUav != null && UavAssetRegistry.ID_RQ20_PUMA.equals(activeUav.specId())
-				? "[Space] НА ЦЕЛЬ"
-				: "[Space] АТАКА СЕЙЧАС");
+		String execLbl = handRq20
+			? "[Space] ЗАПУСК"
+			: ((armedLauncher != null && !recon)
+				? "[Space] ПУСК"
+				: (activeUav != null && UavAssetRegistry.ID_RQ20_PUMA.equals(activeUav.specId())
+					? "[НОВАЯ ЦЕЛЬ]"
+					: "[Space] АТАКА СЕЙЧАС"));
 		specs.add(new BtnSpec(
 			"exec", execLbl, canExecute, canExecute, COL_READY,
 			controller::executePrimaryAction
 		));
 
+		if (activeUav != null && !UavAssetRegistry.ID_RQ20_PUMA.equals(activeUav.specId()) && plan.targetPos() != null) {
+			specs.add(new BtnSpec(
+				"retarget", "[НОВАЯ ЦЕЛЬ]", false, true, COL_WARN,
+				controller::sendRetargetCommand
+			));
+		}
+
 		if (controller.canTakeControlOfActiveUav()) {
 			specs.add(new BtnSpec(
-				"take_cam", "[TAKE CONTROL (I)]", false, true, COL_ACCENT,
+				"take_cam", "[КАМЕРА (I)]", false, true, COL_ACCENT,
 				() -> {
 					if (controller.takeControlOfActiveUav()) {
 						suppressCloseDeactivate = true;
@@ -1791,6 +1966,13 @@ public final class UavMissionScreen extends Screen {
 						}
 					}
 				}
+			));
+		}
+
+		if (controller.canSendRthCommand()) {
+			specs.add(new BtnSpec(
+				"rth", "[ВОЗВРАТ / RTH]", false, true, COL_WARN,
+				controller::sendRthCommand
 			));
 		}
 

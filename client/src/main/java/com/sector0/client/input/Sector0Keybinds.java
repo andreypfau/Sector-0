@@ -64,6 +64,11 @@ import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.uav.UavCameraState.CameraFeedMode;
 import com.sector0.client.uav.UavCameraState.CameraPose;
 import com.sector0.client.uav.UavCameraState.PilotControlAxes;
+import com.sector0.client.uav.UavLauncherControlScreen;
+import com.sector0.client.uav.UavLookTargetResolver;
+import com.sector0.client.uav.UavLookTargetResolver.AimedLauncherTarget;
+import com.sector0.client.uav.UavLookTargetResolver.AimedUavTarget;
+import com.sector0.client.uav.UavMissionScreen;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.weapon.WeaponAssetRegistry;
 import com.sector0.client.weapon.WeaponCalloutRenderer;
@@ -103,6 +108,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
@@ -301,6 +307,9 @@ public final class Sector0Keybinds {
 	private static boolean grenadeCooked;
 	private static boolean grenadePendingCook;
 	private static EwJammerEntry cachedAimedWorldJammer;
+	private static AimedLauncherTarget cachedAimedLauncher;
+	private static AimedUavTarget cachedAimedRecoverableUav;
+	private static String cachedHeldEquipmentId;
 
 	private Sector0Keybinds() {
 	}
@@ -435,6 +444,26 @@ public final class Sector0Keybinds {
 
 	public static EwJammerEntry aimedWorldJammer() {
 		return cachedAimedWorldJammer;
+	}
+
+	public static AimedLauncherTarget aimedLauncher() {
+		return cachedAimedLauncher;
+	}
+
+	public static AimedUavTarget aimedRecoverableUav() {
+		return cachedAimedRecoverableUav;
+	}
+
+	public static String heldEquipmentItemId() {
+		return cachedHeldEquipmentId;
+	}
+
+	public static String enterExitKeyLabel() {
+		return formatKeyLabel(enterExit, "E");
+	}
+
+	public static String uavConnectKeyLabel() {
+		return formatKeyLabel(lrfPing, "V");
 	}
 
 	public static KeyMapping radioPttKey() {
@@ -842,11 +871,12 @@ public final class Sector0Keybinds {
 		double[] ewGroundHitPos = null;
 		int targetWorldJammerId = -1;
 		EwJammerEntry aimedWorldJammerEntry = null;
+		double blockHitDist = Double.POSITIVE_INFINITY;
 		if (!seatedBefore && !incapacitated) {
 			BlockHitResult shortClip = client.level.clip(
-				new ClipContext(eyePos, eyePos.add(lookVec.scale(4.2)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+				new ClipContext(eyePos, eyePos.add(lookVec.scale(5.2)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
 			);
-			double blockHitDist = shortClip.getType() != HitResult.Type.MISS
+			blockHitDist = shortClip.getType() != HitResult.Type.MISS
 				? shortClip.getLocation().distanceTo(eyePos)
 				: Double.POSITIVE_INFINITY;
 			Optional<EwJammerEntry> aimedJammer = RadioInteractionResolver.raycastTargetJammer(
@@ -884,12 +914,27 @@ public final class Sector0Keybinds {
 		cachedTargetWorldJammerId = targetWorldJammerId;
 		cachedAimedWorldJammer = aimedWorldJammerEntry;
 
-		UavLauncherClientState nearLauncher = (!seatedBefore && !incapacitated)
-			? findNearestFriendlyLauncher(worldState, player, 3.5)
+		AimedLauncherTarget aimedLauncher = (!seatedBefore && !incapacitated)
+			? UavLookTargetResolver.raycastLookTargetLauncher(
+				worldState.uavLaunchers(),
+				eyePos.x, eyePos.y, eyePos.z,
+				lookVec.x, lookVec.y, lookVec.z,
+				UavLookTargetResolver.LAUNCHER_LOOK_MAX_RANGE_M,
+				blockHitDist
+			)
 			: null;
-		UavClientEntity nearRecoverableUav = (!seatedBefore && !incapacitated)
-			? findNearestRecoverableFriendlyUav(worldState, player, 5.0)
+		AimedUavTarget aimedRecoverableUav = (!seatedBefore && !incapacitated && aimedLauncher == null)
+			? UavLookTargetResolver.raycastLookTargetRecoverableUav(
+				worldState.activeUavs(),
+				eyePos.x, eyePos.y, eyePos.z,
+				lookVec.x, lookVec.y, lookVec.z,
+				UavLookTargetResolver.RECOVERABLE_UAV_LOOK_MAX_RANGE_M,
+				blockHitDist
+			)
 			: null;
+		cachedAimedLauncher = aimedLauncher;
+		cachedAimedRecoverableUav = aimedRecoverableUav;
+		cachedHeldEquipmentId = (!seatedBefore && !incapacitated) ? heldItemId : null;
 
 		boolean aimingCabRadio = false;
 		ScreenAnchor cabAnchor = null;
@@ -1021,6 +1066,17 @@ public final class Sector0Keybinds {
 		boolean shiftDown = client.hasShiftDown() || client.options.keyShift.isDown() || qa.shiftHeld();
 
 		if (!seatedBefore && !incapacitated) {
+			if (consumeAllClicks(lrfPing)) {
+				boolean wearingGoggles = EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(
+					EquipmentAssetRegistry.resolveHeldItemId(player.getItemBySlot(EquipmentSlot.HEAD)).orElse(null)
+				);
+				int connectId = UavLookTargetResolver.resolveConnectableUavIdForDevice(
+					worldState.activeUavs(), heldItemId, wearingGoggles, uavCam.lastAttachedUavId(), aimedRecoverableUav
+				);
+				if (connectId > 0) {
+					Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_ENTER_FEED, connectId));
+				}
+			}
 			if (consumeAllClicks(uavCameraFeed)) {
 				int targetId = selectPreferredCameraUavId(worldState, uavCam.lastAttachedUavId());
 				if (targetId > 0) {
@@ -1071,25 +1127,33 @@ public final class Sector0Keybinds {
 		prevAttackDown = attackDown;
 
 		if (!seatedBefore && !incapacitated && resolvedLookTargetId < 0 && enterPressed) {
-			if (nearLauncher != null) {
+			if (aimedLauncher != null) {
+				UavLauncherClientState launcher = aimedLauncher.launcher();
 				drainVanillaMapping(client.options.keySwapOffhand);
 				while (client.options.keyInventory.consumeClick()) {}
 				if (shiftDown) {
-					Sector0Network.send(new UavLauncherInteract(nearLauncher.launcherId(), 3, 0.0f));
+					if (UavLauncherControlScreen.canPackUp(launcher)) {
+						Sector0Network.send(new UavLauncherInteract(launcher.launcherId(), 3, 0.0f));
+					}
+				} else if (launcher.state() == UavLauncherClientState.STATE_EMPTY
+					&& UavLookTargetResolver.isMatchingDroneItemForLauncher(heldItemId, launcher.specId())) {
+					Sector0Network.send(new UavLauncherInteract(launcher.launcherId(), 2, 0.0f));
+					Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.RADIO_TOGGLE_CLUNK, 0.78f, 1.0f);
 				} else {
-					Sector0Network.send(new UavLauncherInteract(nearLauncher.launcherId(), 0, 0.0f));
-					Sector0ClientMod.openUavLauncherControlScreen(nearLauncher.launcherId());
+					Sector0Network.send(new UavLauncherInteract(launcher.launcherId(), 0, 0.0f));
+					Sector0ClientMod.openUavLauncherControlScreen(launcher.launcherId());
 				}
 				enterPressed = false;
-			} else if (nearRecoverableUav != null) {
+			} else if (aimedRecoverableUav != null) {
+				UavClientEntity uav = aimedRecoverableUav.uav();
 				drainVanillaMapping(client.options.keySwapOffhand);
 				while (client.options.keyInventory.consumeClick()) {}
 				Sector0Network.send(new UavEquipmentAction(
 					4,
-					nearRecoverableUav.uavId(),
+					uav.uavId(),
 					new double[] {eyePos.x, eyePos.y, eyePos.z},
 					new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z},
-					nearRecoverableUav.specId(),
+					uav.specId(),
 					false, "", false
 				));
 				enterPressed = false;
@@ -1355,7 +1419,7 @@ public final class Sector0Keybinds {
 			.shiftHeld(shiftDown)
 			.cycleSeatNextPressed(seatNext.consumeClick() || qa.seatNext())
 			.cycleSeatPrevPressed(seatPrev.consumeClick() || qa.seatPrev())
-			.lrfPingPressed(lrfPing.consumeClick() || qa.lrfPing())
+			.lrfPingPressed((seatedBefore && lrfPing.consumeClick()) || qa.lrfPing())
 			.smokeDeployPressed(smokeDeploy.consumeClick() || qa.smoke())
 			.fireExtinguisherPressed(fpePressed)
 			.headlightsTogglePressed(headlights.consumeClick() || qa.headlights())
@@ -2612,7 +2676,9 @@ public final class Sector0Keybinds {
 		if (player == null) {
 			return false;
 		}
-		if (player.isCreative() || hasItemInInventory(player, EquipmentAssetRegistry.ID_UAV_TABLET)) {
+		if (player.isCreative()
+			|| hasItemInInventory(player, EquipmentAssetRegistry.ID_UAV_TABLET)
+			|| hasItemInInventory(player, EquipmentAssetRegistry.ID_RQ20_PUMA)) {
 			return true;
 		}
 		if (findNearestFriendlyLauncher(worldState, player, 120.0) != null) {
@@ -2636,7 +2702,10 @@ public final class Sector0Keybinds {
 				break;
 			}
 		}
-		String mode = (launcherId < 0 && hasActivePuma) ? "RECON_ORBIT" : "UAV_STRIKE";
+		boolean carriesPuma = hasItemInInventory(player, EquipmentAssetRegistry.ID_RQ20_PUMA);
+		String mode = (launcherId < 0 && (hasActivePuma || carriesPuma))
+			? UavMissionScreen.MODE_RECON_ORBIT
+			: UavMissionScreen.MODE_UAV_STRIKE;
 		Sector0ClientMod.openUavMissionScreen(launcherId, mode);
 	}
 
@@ -2687,12 +2756,15 @@ public final class Sector0Keybinds {
 				return true;
 			}
 			case EquipmentAssetRegistry.ID_FPV_QUAD_10, EquipmentAssetRegistry.ID_MAVIC_3T -> {
-				if (shiftDown || !Sector0ClientMod.isLocalDronePrepped(heldItemId)) {
+				if (shiftDown) {
 					Sector0ClientMod.openUavWorkbenchScreen(heldItemId);
 				} else {
-					Sector0Network.send(new UavEquipmentAction(
-						3, 0, eyeArr, lookArr, heldItemId, true,
-						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool()
+					boolean prepped = Sector0ClientMod.isLocalDronePrepped(heldItemId);
+					boolean hasBatOrCreative = player.isCreative() || hasItemInInventory(player, EquipmentAssetRegistry.ID_UAV_BATTERY);
+					Sector0Network.send(UavLookTargetResolver.buildGroundQuadPlaceAction(
+						heldItemId, eyeArr, lookArr, prepped,
+						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool(),
+						hasBatOrCreative
 					));
 				}
 				return true;
@@ -2701,15 +2773,18 @@ public final class Sector0Keybinds {
 				String droneSpec = EquipmentAssetRegistry.ID_FPV_CONTROLLER.equals(heldItemId)
 					? EquipmentAssetRegistry.ID_FPV_QUAD_10
 					: EquipmentAssetRegistry.ID_MAVIC_3T;
-				int activeMatchingId = findActiveFriendlyUavBySpec(worldState, droneSpec);
+				int activeMatchingId = UavLookTargetResolver.resolveConnectableUavIdForDevice(
+					worldState.activeUavs(), heldItemId, false, UavCameraState.shared().lastAttachedUavId(), cachedAimedRecoverableUav
+				);
 				if (activeMatchingId > 0) {
 					Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_ENTER_FEED, activeMatchingId));
 					return true;
 				}
 				if (Sector0ClientMod.isLocalDronePrepped(droneSpec)) {
-					Sector0Network.send(new UavEquipmentAction(
-						3, 0, eyeArr, lookArr, droneSpec, true,
-						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool()
+					Sector0Network.send(UavLookTargetResolver.buildGroundQuadPlaceAction(
+						droneSpec, eyeArr, lookArr, true,
+						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool(),
+						true
 					));
 					return true;
 				}
@@ -2753,44 +2828,6 @@ public final class Sector0Keybinds {
 		return best;
 	}
 
-	private static UavClientEntity findNearestRecoverableFriendlyUav(
-		ClientWorldState worldState,
-		LocalPlayer player,
-		double maxDistM
-	) {
-		double px = player.getX();
-		double py = player.getY();
-		double pz = player.getZ();
-		double maxSq = maxDistM * maxDistM;
-		UavClientEntity best = null;
-		double bestSq = maxSq;
-		for (UavClientEntity uav : worldState.activeUavs()) {
-			if (uav.teamId() != 1) {
-				continue;
-			}
-			String spec = uav.specId();
-			if (!UavAssetRegistry.ID_MAVIC_3T.equals(spec) && !UavAssetRegistry.ID_RQ20_PUMA.equals(spec)) {
-				continue;
-			}
-			var curr = uav.currEntry();
-			float[] vel = curr.vel();
-			double spdSq = (double) vel[0] * vel[0] + (double) vel[1] * vel[1] + (double) vel[2] * vel[2];
-			if (spdSq > 3.5 * 3.5) {
-				continue;
-			}
-			double[] pos = curr.pos();
-			double dx = pos[0] - px;
-			double dy = pos[1] - py;
-			double dz = pos[2] - pz;
-			double dSq = dx * dx + dy * dy + dz * dz;
-			if (dSq <= bestSq) {
-				bestSq = dSq;
-				best = uav;
-			}
-		}
-		return best;
-	}
-
 	private static int selectPreferredCameraUavId(ClientWorldState worldState, int lastAttachedId) {
 		if (lastAttachedId > 0) {
 			UavClientEntity last = worldState.activeUav(lastAttachedId).orElse(null);
@@ -2805,16 +2842,6 @@ public final class Sector0Keybinds {
 			}
 		}
 		return candidateId;
-	}
-
-	private static int findActiveFriendlyUavBySpec(ClientWorldState worldState, String specId) {
-		int matchId = -1;
-		for (UavClientEntity uav : worldState.activeUavs()) {
-			if (uav.teamId() == 1 && specId.equals(uav.specId())) {
-				matchId = uav.uavId();
-			}
-		}
-		return matchId;
 	}
 
 	private static boolean hasItemInInventory(LocalPlayer player, String itemId) {
@@ -2867,6 +2894,10 @@ public final class Sector0Keybinds {
 		cachedHoldingTacticalRadio = false;
 		cachedAimingVehicleForEwMount = false;
 		cachedTargetWorldJammerId = -1;
+		cachedAimedWorldJammer = null;
+		cachedAimedLauncher = null;
+		cachedAimedRecoverableUav = null;
+		cachedHeldEquipmentId = null;
 		cachedAimedMedicalTarget = null;
 	}
 

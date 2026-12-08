@@ -69,6 +69,7 @@ import com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.protocol.Sector0Messages.RadioSpectrumSnapshot;
 import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
+import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
 import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
@@ -83,9 +84,16 @@ import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveSmokeCloud;
 import com.sector0.client.state.ClientWorldState.ActiveXRayHit;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
+import com.sector0.client.state.ClientWorldState.UavClientEntity;
+import com.sector0.client.state.ClientWorldState.UavLauncherClientState;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.uav.UavAssetRegistry;
 import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.uav.UavHudOverlay;
+import com.sector0.client.uav.UavLauncherControlScreen;
+import com.sector0.client.uav.UavLookTargetResolver;
+import com.sector0.client.uav.UavLookTargetResolver.AimedLauncherTarget;
+import com.sector0.client.uav.UavLookTargetResolver.AimedUavTarget;
 import com.sector0.client.uav.UavWorkbenchScreen;
 import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.ArrayList;
@@ -672,7 +680,8 @@ public final class Sector0HudRenderer {
 		boolean medicalScreenOpen = activeScreen instanceof MedicalInspectionScreen
 			|| activeScreen instanceof BlisterPackScreen
 			|| activeScreen instanceof SyringeDoseScreen
-			|| activeScreen instanceof UavWorkbenchScreen;
+			|| activeScreen instanceof UavWorkbenchScreen
+			|| activeScreen instanceof UavLauncherControlScreen;
 		MedicalState med = worldState.localMedical(player.getId()).orElse(null);
 		MedicalDetailedState detMed = worldState.localDetailedMedical().orElse(null);
 		// Top-left X-Ray body hologram appears ONLY when any body part is damaged/wounded/dressed or downed,
@@ -816,7 +825,8 @@ public final class Sector0HudRenderer {
 		}
 		if (!uavCamActive) {
 			renderEquipmentPromptsAndRadioBadge(
-				gfx, client, font, worldState, assets, controller, layout, activeVehicleSeated, vehicle, optics, nowMs, screenW, screenH
+				gfx, client, font, worldState, assets, controller, layout, activeVehicleSeated, vehicle, optics,
+				enterPromptText != null, nowMs, screenW, screenH
 			);
 		}
 		CALLOUT_ANCHOR_LATCH.endFrame();
@@ -836,6 +846,7 @@ public final class Sector0HudRenderer {
 		boolean activeVehicleSeated,
 		VehicleClientEntity vehicle,
 		OpticsState optics,
+		boolean hasVehicleEnterPrompt,
 		long nowMs,
 		int screenW,
 		int screenH
@@ -920,8 +931,28 @@ public final class Sector0HudRenderer {
 				gfx, font, cam, viewProj, worldState, assets,
 				Sector0Keybinds.aimedWorldJammer(), interactKey, screenW, screenH
 			);
+		} else if (!activeVehicleSeated && client.gui.screen() == null && !hasVehicleEnterPrompt
+			&& Sector0Keybinds.aimedLauncher() != null) {
+			// 4) Tank-style floating prompt cloud when looking directly at a friendly UAV launcher.
+			renderUavLauncherCallout(
+				gfx, font, cam, viewProj,
+				Sector0Keybinds.aimedLauncher(),
+				Sector0Keybinds.heldEquipmentItemId(),
+				Sector0Keybinds.enterExitKeyLabel(),
+				screenW, screenH
+			);
+		} else if (!activeVehicleSeated && client.gui.screen() == null && !hasVehicleEnterPrompt
+			&& Sector0Keybinds.aimedRecoverableUav() != null) {
+			// 5) Tank-style floating prompt cloud when looking directly at a grounded/recoverable friendly UAV.
+			renderRecoverableUavCallout(
+				gfx, font, cam, viewProj,
+				Sector0Keybinds.aimedRecoverableUav(),
+				Sector0Keybinds.enterExitKeyLabel(),
+				Sector0Keybinds.uavConnectKeyLabel(),
+				screenW, screenH
+			);
 		} else if (!activeVehicleSeated && Sector0Keybinds.aimedMedicalTarget() != null) {
-			// 4) World-anchored [F] ally/NPC medical inspection callout.
+			// 6) World-anchored [F] ally/NPC medical inspection callout.
 			AimedMedicalTarget medTarget = Sector0Keybinds.aimedMedicalTarget();
 			renderVehicleCallout(
 				gfx, font, cam, viewProj, medTarget.worldAnchor(),
@@ -1270,6 +1301,113 @@ public final class Sector0HudRenderer {
 		);
 	}
 
+	private static void renderUavLauncherCallout(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		Camera cam,
+		Matrix4f viewProj,
+		AimedLauncherTarget aimed,
+		String heldItemId,
+		String interactKey,
+		int screenW,
+		int screenH
+	) {
+		UavLauncherClientState launcher = aimed.launcher();
+		if (launcher == null || launcher.state() == UavLauncherClientState.STATE_DESPAWNED) {
+			return;
+		}
+		boolean isLancet = UavAssetRegistry.ID_LANCET_3_CATAPULT.equals(launcher.specId());
+		String header = isLancet ? "КАТАПУЛЬТА LANCET-3" : "ПУСКОВАЯ SHAHED-136";
+		String stateBadge = switch (launcher.state()) {
+			case UavLauncherClientState.STATE_ARMED -> "ЗАРЯЖЕНА";
+			case UavLauncherClientState.STATE_FIRING -> "ЗАПУСК";
+			case UavLauncherClientState.STATE_RELOADING -> "ЗАРЯЖАНИЕ";
+			default -> "ПУСТО";
+		};
+		String key = (interactKey != null && !interactKey.isBlank()) ? interactKey : "E";
+		List<CalloutAction> actions;
+		int accentArgb;
+		switch (launcher.state()) {
+			case UavLauncherClientState.STATE_EMPTY -> {
+				boolean holdingDrone = UavLookTargetResolver.isMatchingDroneItemForLauncher(heldItemId, launcher.specId());
+				actions = List.of(
+					new CalloutAction(key, holdingDrone ? "Загрузить БПЛА" : "Пульт пусковой"),
+					new CalloutAction("Shift+" + key, "Свернуть")
+				);
+				accentArgb = holdingDrone ? COLOR_WARN : 0xBB56C8E8;
+			}
+			case UavLauncherClientState.STATE_ARMED -> {
+				actions = List.of(
+					new CalloutAction(key, "Пульт запуска"),
+					new CalloutAction("Shift+" + key, "Свернуть")
+				);
+				accentArgb = COLOR_READY;
+			}
+			case UavLauncherClientState.STATE_RELOADING -> {
+				int pct = Math.round(Math.clamp(launcher.reloadProgress(), 0.0f, 1.0f) * 100.0f);
+				actions = List.of(new CalloutAction("", String.format(Locale.ROOT, "Заряжание %d%%...", pct)));
+				accentArgb = COLOR_WARN;
+			}
+			case UavLauncherClientState.STATE_FIRING -> {
+				actions = List.of(new CalloutAction("", "Выполняется пуск..."));
+				accentArgb = COLOR_WARN;
+			}
+			default -> {
+				return;
+			}
+		}
+		double[] freshAnchor = {aimed.hitX(), aimed.hitY(), aimed.hitZ()};
+		double[] anchor = CALLOUT_ANCHOR_LATCH.resolve(
+			"uav_launcher:" + launcher.launcherId(), freshAnchor, -1, null
+		);
+		renderVehicleCallout(
+			gfx, font, cam, viewProj, anchor,
+			header, stateBadge, actions,
+			accentArgb, "uav_launcher_prompt", screenW, screenH
+		);
+	}
+
+	private static void renderRecoverableUavCallout(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		Camera cam,
+		Matrix4f viewProj,
+		AimedUavTarget aimed,
+		String interactKey,
+		String connectKey,
+		int screenW,
+		int screenH
+	) {
+		UavClientEntity uav = aimed.uav();
+		if (uav == null) {
+			return;
+		}
+		String droneName = switch (uav.specId()) {
+			case UavAssetRegistry.ID_MAVIC_3T -> "MAVIC 3T";
+			case UavAssetRegistry.ID_RQ20_PUMA -> "RQ-20 PUMA";
+			default -> "FPV-ДРОН 10\"";
+		};
+		boolean grounded = uav.currEntry().flightPhase() == UavFlightPhase.GROUNDED_IDLE;
+		String statusBadge = grounded ? "НА ЗЕМЛЕ" : "В ПОЛЁТЕ / ГОТОВ";
+		String key = (interactKey != null && !interactKey.isBlank()) ? interactKey : "E";
+		String conn = (connectKey != null && !connectKey.isBlank()) ? connectKey : "V";
+		List<CalloutAction> actions = grounded
+			? List.of(
+				new CalloutAction(key, "Подобрать"),
+				new CalloutAction("", "Пульт [" + conn + "] — подключиться")
+			)
+			: List.of(new CalloutAction(key, "Подобрать"));
+		double[] freshAnchor = {aimed.hitX(), aimed.hitY(), aimed.hitZ()};
+		double[] anchor = CALLOUT_ANCHOR_LATCH.resolve(
+			"uav_recover:" + uav.uavId(), freshAnchor, -1, null
+		);
+		renderVehicleCallout(
+			gfx, font, cam, viewProj, anchor,
+			droneName, statusBadge, actions,
+			grounded ? COLOR_CYAN : COLOR_READY, "uav_recover_prompt", screenW, screenH
+		);
+	}
+
 	/**
 	 * Renders a world-anchored translucent dark callout bubble pointing down at the vehicle door/hatch/EW unit
 	 * (two-tier layout: {@code <vehicle> <part>} header + keycap action lines + bottom pointer triangle).
@@ -1303,8 +1441,14 @@ public final class Sector0HudRenderer {
 		int headerW = font.width(safeVeh) + (safeVeh.isEmpty() || safePart.isEmpty() ? 0 : font.width(" ")) + font.width(safePart);
 		int maxRowW = headerW;
 		for (CalloutAction act : actions) {
-			int capW = Math.max(13, font.width(act.keyLabel()) + 6);
-			int rw = capW + 5 + font.width(act.label());
+			String keyStr = act.keyLabel();
+			int rw;
+			if (keyStr == null || keyStr.isBlank()) {
+				rw = font.width(act.label());
+			} else {
+				int capW = Math.max(13, font.width(keyStr) + 6);
+				rw = capW + 5 + font.width(act.label());
+			}
 			maxRowW = Math.max(maxRowW, rw);
 		}
 		int boxW = Math.min(screenW - 24, maxRowW + padX * 2);
@@ -1372,24 +1516,28 @@ public final class Sector0HudRenderer {
 			gfx.text(font, safePart, hx, hy, TEXT_BRIGHT);
 		}
 
-		// Action rows with dark raised keycap badges
+		// Action rows with dark raised keycap badges (or muted status/hint rows when keyLabel is blank)
 		int ry = y0 + padTop + headerH + 3;
 		for (CalloutAction act : actions) {
 			String keyStr = act.keyLabel();
-			int capW = Math.max(13, font.width(keyStr) + 6);
-			int capH = 12;
 			int kx = x0 + padX;
 			int ky = ry + 1;
-			gfx.fill(kx + 1, ky, kx + capW - 1, ky + capH, 0xE6141C24);
-			gfx.fill(kx, ky + 1, kx + 1, ky + capH - 1, 0xE6141C24);
-			gfx.fill(kx + capW - 1, ky + 1, kx + capW, ky + capH - 1, 0xE6141C24);
-			gfx.horizontalLine(kx + 1, kx + capW - 2, ky, 0xBB6D8DA0);
-			gfx.horizontalLine(kx + 1, kx + capW - 2, ky + capH - 1, 0xFF06090C);
-			gfx.verticalLine(kx, ky + 1, ky + capH - 2, 0x99496475);
-			gfx.verticalLine(kx + capW - 1, ky + 1, ky + capH - 2, 0x99496475);
-			int kw = font.width(keyStr);
-			gfx.text(font, keyStr, kx + (capW - kw) / 2, ky + 2, COLOR_WARN);
-			gfx.text(font, act.label(), kx + capW + 5, ky + 2, TEXT_BRIGHT);
+			if (keyStr == null || keyStr.isBlank()) {
+				gfx.text(font, act.label(), kx, ky + 2, TEXT_MUTED);
+			} else {
+				int capW = Math.max(13, font.width(keyStr) + 6);
+				int capH = 12;
+				gfx.fill(kx + 1, ky, kx + capW - 1, ky + capH, 0xE6141C24);
+				gfx.fill(kx, ky + 1, kx + 1, ky + capH - 1, 0xE6141C24);
+				gfx.fill(kx + capW - 1, ky + 1, kx + capW, ky + capH - 1, 0xE6141C24);
+				gfx.horizontalLine(kx + 1, kx + capW - 2, ky, 0xBB6D8DA0);
+				gfx.horizontalLine(kx + 1, kx + capW - 2, ky + capH - 1, 0xFF06090C);
+				gfx.verticalLine(kx, ky + 1, ky + capH - 2, 0x99496475);
+				gfx.verticalLine(kx + capW - 1, ky + 1, ky + capH - 2, 0x99496475);
+				int kw = font.width(keyStr);
+				gfx.text(font, keyStr, kx + (capW - kw) / 2, ky + 2, COLOR_WARN);
+				gfx.text(font, act.label(), kx + capW + 5, ky + 2, TEXT_BRIGHT);
+			}
 			ry += rowH + rowGap;
 		}
 	}
