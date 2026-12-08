@@ -13,6 +13,11 @@ import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.OrdnanceAssetRegistry;
 import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceAssets;
 import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentAssetRegistry.EquipmentAssets;
+import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.radio.EquipmentWorldRenderer.FirstPersonItemFraming;
+import com.sector0.client.radio.EquipmentWorldRenderer.GeoBounds;
 import com.sector0.client.protocol.Sector0Messages.FiberFilamentSync;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
 import com.sector0.client.protocol.Sector0Messages.FuelFirePatchEntry;
@@ -440,6 +445,266 @@ class UavAssetAndPoseTest {
 
 		world.tick(4.1f);
 		assertTrue(world.fiberFilaments().isEmpty(), "snapped filament must expire cleanly after 8.0s");
+	}
+
+	@Test
+	void firstPersonHeldDronesAndPartsStayInsideFrustumWithModelSpaceHandGrips() {
+		UavAssetRegistry uavReg = new UavAssetRegistry();
+		EquipmentAssetRegistry eqReg = new EquipmentAssetRegistry();
+		OrdnanceAssetRegistry ordReg = OrdnanceAssetRegistry.shared();
+
+		// Folded Mavic 3T bounds must reflect folded arms (strictly more compact than unfolded rest pose).
+		GeoModel mavicGeo = uavReg.get(EquipmentAssetRegistry.ID_MAVIC_3T).geo();
+		GeoBounds mavicRest = EquipmentWorldRenderer.computeGeoModelBounds(mavicGeo);
+		assertEquals(mavicRest, EquipmentWorldRenderer.computeGeoModelBounds(mavicGeo));
+		GeoBounds mavicFolded = EquipmentWorldRenderer.computeGeoModelBounds(
+			mavicGeo, UavWorldRenderer.computeMavicArmMotions(1.0f)
+		);
+		assertTrue(mavicFolded.spanX() < mavicRest.spanX(), "folded mavic_3t must be narrower than unfolded rest pose");
+		assertTrue(mavicFolded.spanZ() < mavicRest.spanZ(), "folded mavic_3t must be shorter than unfolded rest pose");
+		GeoBounds batteryBounds = EquipmentWorldRenderer.computeBatteryPackBounds();
+		assertTrue(batteryBounds.maxSpan() > 0.15f && batteryBounds.maxSpan() < 0.35f);
+
+		float fovDeg = 70.0f;
+		float aspect = 16.0f / 9.0f;
+		float tanHalfY = (float) Math.tan(Math.toRadians(fovDeg * 0.5));
+		float tanHalfX = tanHalfY * aspect;
+
+		Set<String> strictNoClipIds = Set.of(
+			EquipmentAssetRegistry.ID_MAVIC_3T,
+			EquipmentAssetRegistry.ID_FPV_QUAD_10,
+			EquipmentAssetRegistry.ID_FPV_CONTROLLER,
+			EquipmentAssetRegistry.ID_MAVIC_RC,
+			EquipmentAssetRegistry.ID_UAV_TABLET,
+			EquipmentAssetRegistry.ID_EW_JAMMER_DOME,
+			EquipmentAssetRegistry.ID_PG7VL_WARHEAD,
+			EquipmentAssetRegistry.ID_OG7V_WARHEAD,
+			EquipmentAssetRegistry.ID_FIBER_SPOOL_MODULE,
+			EquipmentAssetRegistry.ID_VOG_17_DROP,
+			EquipmentAssetRegistry.ID_HEDP_DROP_MUN,
+			EquipmentAssetRegistry.ID_UAV_BATTERY,
+			EquipmentAssetRegistry.ID_FPV_GOGGLES,
+			EquipmentAssetRegistry.ID_TACTICAL_RADIO
+		);
+
+		List<String> allCheckedIds = List.of(
+			// 2H UAVs, launchers, controllers, tablet & EW dome
+			EquipmentAssetRegistry.ID_MAVIC_3T,
+			EquipmentAssetRegistry.ID_FPV_QUAD_10,
+			EquipmentAssetRegistry.ID_RQ20_PUMA,
+			EquipmentAssetRegistry.ID_SHAHED_136,
+			EquipmentAssetRegistry.ID_LANCET_3,
+			EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			EquipmentAssetRegistry.ID_LANCET_3_CATAPULT,
+			EquipmentAssetRegistry.ID_FPV_CONTROLLER,
+			EquipmentAssetRegistry.ID_MAVIC_RC,
+			EquipmentAssetRegistry.ID_UAV_TABLET,
+			EquipmentAssetRegistry.ID_EW_JAMMER_DOME,
+			// 1H drone parts & equipment
+			EquipmentAssetRegistry.ID_PG7VL_WARHEAD,
+			EquipmentAssetRegistry.ID_OG7V_WARHEAD,
+			EquipmentAssetRegistry.ID_FIBER_SPOOL_MODULE,
+			EquipmentAssetRegistry.ID_VOG_17_DROP,
+			EquipmentAssetRegistry.ID_HEDP_DROP_MUN,
+			EquipmentAssetRegistry.ID_UAV_BATTERY,
+			EquipmentAssetRegistry.ID_FPV_GOGGLES,
+			EquipmentAssetRegistry.ID_TACTICAL_RADIO
+		);
+
+		for (String itemId : allCheckedIds) {
+			GeoBounds bounds = resolveTestBounds(itemId, uavReg, eqReg, ordReg);
+			FirstPersonItemFraming framing = EquipmentWorldRenderer.computeFirstPersonItemFraming(itemId, bounds);
+			assertNotNull(framing, "missing framing for " + itemId);
+			boolean expect2H = EquipmentAssetRegistry.isTwoHandedItemId(itemId);
+			assertEquals(expect2H, framing.twoHanded(), "twoHanded mismatch for " + itemId);
+
+			Matrix4f itemMat = EquipmentWorldRenderer.computeFirstPersonItemMatrix(framing, bounds, 1.0f);
+
+			// Project all 8 transformed AABB corners into view space and 70-deg 16:9 NDC.
+			float[] xs = {bounds.minX(), bounds.maxX()};
+			float[] ys = {bounds.minY(), bounds.maxY()};
+			float[] zs = {bounds.minZ(), bounds.maxZ()};
+			float vMinX = Float.POSITIVE_INFINITY, vMinY = Float.POSITIVE_INFINITY, vMinZ = Float.POSITIVE_INFINITY;
+			float vMaxX = Float.NEGATIVE_INFINITY, vMaxY = Float.NEGATIVE_INFINITY, vMaxZ = Float.NEGATIVE_INFINITY;
+			float minNdcY = Float.POSITIVE_INFINITY;
+			float maxAbsNdcX = 0.0f;
+			for (float x : xs) {
+				for (float y : ys) {
+					for (float z : zs) {
+						Vector3f vp = itemMat.transformPosition(new Vector3f(x, y, z));
+						vMinX = Math.min(vMinX, vp.x);
+						vMinY = Math.min(vMinY, vp.y);
+						vMinZ = Math.min(vMinZ, vp.z);
+						vMaxX = Math.max(vMaxX, vp.x);
+						vMaxY = Math.max(vMaxY, vp.y);
+						vMaxZ = Math.max(vMaxZ, vp.z);
+						float depth = Math.max(1e-4f, -vp.z);
+						float ndcX = vp.x / (depth * tanHalfX);
+						float ndcY = vp.y / (depth * tanHalfY);
+						minNdcY = Math.min(minNdcY, ndcY);
+						maxAbsNdcX = Math.max(maxAbsNdcX, Math.abs(ndcX));
+					}
+				}
+			}
+
+			// Every corner must remain well ahead of the 0.05 near plane (zero near-plane clipping).
+			assertTrue(
+				vMaxZ <= -0.22f,
+				itemId + " clips near plane: closest corner viewZ=" + vMaxZ
+			);
+
+			// Centroid must sit cleanly framed in lower-center / lower-right viewport.
+			Vector3f centerView = itemMat.transformPosition(
+				new Vector3f(bounds.centerX(), bounds.centerY(), bounds.centerZ())
+			);
+			float centerDepth = Math.max(1e-4f, -centerView.z);
+			float centerNdcX = centerView.x / (centerDepth * tanHalfX);
+			float centerNdcY = centerView.y / (centerDepth * tanHalfY);
+			assertTrue(
+				Math.abs(centerNdcX) <= 0.78f && centerNdcY >= -0.75f && centerNdcY <= 0.30f,
+				itemId + " centroid out of framing box: ndc=(" + centerNdcX + ", " + centerNdcY + ")"
+			);
+
+			if (strictNoClipIds.contains(itemId)) {
+				assertTrue(
+					minNdcY >= -0.98f,
+					itemId + " clips bottom viewport edge: minNdcY=" + minNdcY
+				);
+				assertTrue(
+					maxAbsNdcX <= 0.98f,
+					itemId + " clips side viewport edge: maxAbsNdcX=" + maxAbsNdcX
+				);
+			}
+
+			// Verify model-space grip anchors genuinely contact the transformed model surface and sit in view.
+			if (expect2H) {
+				Vector3f leftModel = framing.leftGripModelM();
+				Vector3f rightModel = framing.rightGripModelM();
+				Vector3f leftView = EquipmentWorldRenderer.computeFirstPersonGripViewPos(framing, bounds, itemMat, false, 1.0f);
+				Vector3f rightView = EquipmentWorldRenderer.computeFirstPersonGripViewPos(framing, bounds, itemMat, true, 1.0f);
+				assertGripContactsModelAndStaysVisible(
+					itemId + " left", leftModel, leftView, bounds, framing.scale(),
+					vMinX, vMinY, vMinZ, vMaxX, vMaxY, vMaxZ, tanHalfX, tanHalfY
+				);
+				assertGripContactsModelAndStaysVisible(
+					itemId + " right", rightModel, rightView, bounds, framing.scale(),
+					vMinX, vMinY, vMinZ, vMaxX, vMaxY, vMaxZ, tanHalfX, tanHalfY
+				);
+				float leftNdcX = leftView.x / (Math.max(1e-4f, -leftView.z) * tanHalfX);
+				float rightNdcX = rightView.x / (Math.max(1e-4f, -rightView.z) * tanHalfX);
+				assertTrue(
+					leftNdcX < rightNdcX - 0.04f,
+					itemId + " left grip must project left of right grip: leftX=" + leftNdcX + " rightX=" + rightNdcX
+				);
+			} else {
+				Vector3f gripModel = framing.rightGripModelM();
+				Vector3f gripView = EquipmentWorldRenderer.computeFirstPersonGripViewPos(framing, bounds, itemMat, true, 1.0f);
+				assertGripContactsModelAndStaysVisible(
+					itemId + " main-hand", gripModel, gripView, bounds, framing.scale(),
+					vMinX, vMinY, vMinZ, vMaxX, vMaxY, vMaxZ, tanHalfX, tanHalfY
+				);
+				// Also verify left-hand (offhand / left-handed) mirror keeps grip contacting and mirrored across X.
+				Matrix4f leftMat = EquipmentWorldRenderer.computeFirstPersonItemMatrix(framing, bounds, -1.0f);
+				Vector3f leftCenterView = leftMat.transformPosition(
+					new Vector3f(bounds.centerX(), bounds.centerY(), bounds.centerZ())
+				);
+				assertEquals(-centerView.x, leftCenterView.x, 1e-4f, itemId + " left-hand mirror X");
+				assertEquals(centerView.y, leftCenterView.y, 1e-4f, itemId + " left-hand mirror Y");
+				assertEquals(centerView.z, leftCenterView.z, 1e-4f, itemId + " left-hand mirror Z");
+				Vector3f leftGripView = EquipmentWorldRenderer.computeFirstPersonGripViewPos(framing, bounds, leftMat, false, -1.0f);
+				assertEquals(-gripView.x, leftGripView.x, 1e-4f, itemId + " left-hand grip mirror X");
+				assertEquals(gripView.y, leftGripView.y, 1e-4f, itemId + " left-hand grip mirror Y");
+				assertEquals(gripView.z, leftGripView.z, 1e-4f, itemId + " left-hand grip mirror Z");
+			}
+		}
+	}
+
+	private static GeoBounds resolveTestBounds(
+		String itemId,
+		UavAssetRegistry uavReg,
+		EquipmentAssetRegistry eqReg,
+		OrdnanceAssetRegistry ordReg
+	) {
+		if (EquipmentAssetRegistry.ID_UAV_BATTERY.equals(itemId)) {
+			return EquipmentWorldRenderer.computeBatteryPackBounds();
+		}
+		if (EquipmentAssetRegistry.isSupportedEquipmentModelId(itemId)) {
+			EquipmentAssets eq = eqReg.get(itemId);
+			return EquipmentWorldRenderer.computeGeoModelBounds(eq.geo(), eq.unitsPerMeter(), java.util.Map.of());
+		}
+		Optional<UavAssets> uav = uavReg.tryGet(itemId);
+		if (uav.isPresent()) {
+			var motions = EquipmentAssetRegistry.ID_MAVIC_3T.equals(itemId)
+				? UavWorldRenderer.computeMavicArmMotions(1.0f)
+				: java.util.Map.<String, EquipmentWorldRenderer.BoneMotion>of();
+			return EquipmentWorldRenderer.computeGeoModelBounds(uav.get().geo(), uav.get().unitsPerMeter(), motions);
+		}
+		OrdnanceAssets ord = ordReg.tryGet(itemId).orElseThrow(() -> new AssertionError("missing asset: " + itemId));
+		return EquipmentWorldRenderer.computeGeoModelBounds(ord.geo(), ord.meta().unitsPerMeter(), java.util.Map.of());
+	}
+
+	private static void assertGripContactsModelAndStaysVisible(
+		String label,
+		Vector3f gripModel,
+		Vector3f gripView,
+		GeoBounds bounds,
+		float scale,
+		float vMinX, float vMinY, float vMinZ,
+		float vMaxX, float vMaxY, float vMaxZ,
+		float tanHalfX,
+		float tanHalfY
+	) {
+		float obbSurfaceDistM = scale * distanceToAabbSurface(
+			gripModel.x, gripModel.y, gripModel.z,
+			bounds.minX(), bounds.minY(), bounds.minZ(),
+			bounds.maxX(), bounds.maxY(), bounds.maxZ()
+		);
+		float viewOutsideDistM = distanceOutsideAabb(
+			gripView.x, gripView.y, gripView.z,
+			vMinX, vMinY, vMinZ, vMaxX, vMaxY, vMaxZ
+		);
+		assertTrue(
+			obbSurfaceDistM <= 0.05f,
+			label + " grip too far from model OBB surface: " + obbSurfaceDistM + " m"
+		);
+		assertTrue(
+			viewOutsideDistM <= 0.05f,
+			label + " grip floats outside transformed view AABB: " + viewOutsideDistM + " m"
+		);
+		assertTrue(gripView.z <= -0.20f, label + " grip clips near plane: z=" + gripView.z);
+		float depth = Math.max(1e-4f, -gripView.z);
+		float ndcX = gripView.x / (depth * tanHalfX);
+		float ndcY = gripView.y / (depth * tanHalfY);
+		assertTrue(
+			Math.abs(ndcX) <= 0.95f && ndcY >= -0.95f && ndcY <= 0.25f,
+			label + " grip outside visible lower viewport: ndc=(" + ndcX + ", " + ndcY + ")"
+		);
+	}
+
+	private static float distanceOutsideAabb(
+		float x, float y, float z,
+		float minX, float minY, float minZ,
+		float maxX, float maxY, float maxZ
+	) {
+		float dx = Math.max(0.0f, Math.max(minX - x, x - maxX));
+		float dy = Math.max(0.0f, Math.max(minY - y, y - maxY));
+		float dz = Math.max(0.0f, Math.max(minZ - z, z - maxZ));
+		return (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+	}
+
+	private static float distanceToAabbSurface(
+		float x, float y, float z,
+		float minX, float minY, float minZ,
+		float maxX, float maxY, float maxZ
+	) {
+		float outside = distanceOutsideAabb(x, y, z, minX, minY, minZ, maxX, maxY, maxZ);
+		if (outside > 0.0f) {
+			return outside;
+		}
+		float dx = Math.min(x - minX, maxX - x);
+		float dy = Math.min(y - minY, maxY - y);
+		float dz = Math.min(z - minZ, maxZ - z);
+		return Math.min(dx, Math.min(dy, dz));
 	}
 
 	private static void assertHasBones(GeoModel geo, String... requiredBones) {
