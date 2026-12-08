@@ -2915,7 +2915,7 @@ fn fiber_tether_elevated_overflight_ignores_tracks_while_1800m_and_wall_corner_b
             .active_uavs
             .swap_remove(idx);
         if let Some(mut tf) = world.get_mut::<Transform>(op_ent) {
-            tf.translation = DVec3::new(-24.0, ground_y, 0.0);
+            tf.translation = DVec3::new(-23.4, ground_y, 0.0);
         }
     }
     s.ticks_all(1);
@@ -2938,7 +2938,7 @@ fn fiber_tether_elevated_overflight_ignores_tracks_while_1800m_and_wall_corner_b
         &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
             action: 3,
             target_uav_id: 0,
-            eye_pos: [-24.0, ground_y + 1.62, 0.0],
+            eye_pos: [-23.4, ground_y + 1.62, 0.0],
             look_dir: [0.0, 0.08, -0.996],
             drone_id: ITEM_ID_FPV_QUAD_10.into(),
             battery_installed: true,
@@ -2982,7 +2982,7 @@ fn fiber_tether_elevated_overflight_ignores_tracks_while_1800m_and_wall_corner_b
             }),
         );
         s.ticks_all(1);
-        if p.z <= -34.2 {
+        if p.z <= -34.6 {
             break;
         }
     }

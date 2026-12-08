@@ -72,7 +72,7 @@
     "ceiling_agl_max_m": 400.0,
     "arming_min_dist_m": 2.5,
     "arming_min_time_s": 0.08,
-    "impact_detonate_min_speed_mps": 4.0,
+    "impact_detonate_min_speed_mps": 2.0,
     "supports_acro": true,
     "supports_hover_hold": false,
     "supports_rth": false,

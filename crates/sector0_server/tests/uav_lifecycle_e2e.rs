@@ -40,6 +40,7 @@ use mcrs_minecraft_engine_shared::{
     InboundPlayerSpawn, OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket,
     PacketPayload, PersistedSnapshot, PlayerOpLevel,
 };
+use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
 use mcrs_minecraft_engine_world::session::{
@@ -75,24 +76,28 @@ use mcrs_minecraft_protocol_game::serverbound::ServerboundPlayerLoaded;
 use mcrs_minecraft_protocol_game::table::game_clientbound;
 use mcrs_minecraft_registries::Resolver;
 use mcrs_minecraft_resource::{ResourceKeyBuf, rl};
+use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_vanilla_inventory::{VanillaInventoryPlugin, VanillaInventoryRequests};
-use mcrs_voxel::{BlockStateId, LocalPos, SectionPos};
+use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
 use sector0_protocol::messages::{
     ClientMessage, FPV_INPUT_FLAG_MOTORS_ARMED, FpvControlInputMsg, ServerMessage,
-    UAV_FLAG_OPERATOR_LIVE, UavCameraSwitchMsg, UavEquipmentActionMsg, UavFlightPhase,
-    UavLaunchOrderMsg, UavLauncherInteractMsg, UavStateEntry,
+    UAV_FLAG_OPERATOR_LIVE, UavCameraSwitchMsg, UavCommandMsg, UavEquipmentActionMsg,
+    UavFlightPhase, UavLaunchOrderMsg, UavLauncherInteractMsg, UavStateEntry, UavWaypointEntry,
 };
 use sector0_protocol::{decode_server, encode_client};
 use sector0_server::Sector0ServerPlugin;
 use sector0_server::equipment_items::{
     EquipmentRequestSource, ITEM_ID_FPV_CONTROLLER, ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10,
     ITEM_ID_LANCET_3, ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC,
-    ITEM_ID_PG7VL_WARHEAD, ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL,
-    ITEM_ID_TACTICAL_RADIO, ITEM_ID_UAV_BATTERY, give_equipment_item_with_count,
-    place_equipment_in_slot, player_count_item_anywhere,
+    ITEM_ID_PG7VL_WARHEAD, ITEM_ID_RQ20_PUMA, ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL,
+    ITEM_ID_TACTICAL_RADIO, ITEM_ID_UAV_BATTERY, ITEM_ID_UAV_TABLET,
+    give_equipment_item_with_count, place_equipment_in_slot, player_count_item_anywhere,
 };
 use sector0_server::proving_ground::GROUND_SURFACE_Y;
 use sector0_server::uav_plugin::{UavChunkTicketTracker, UavFlightDynamics, UavRegistry};
+use sector0_server::vehicle_plugin::{
+    NextIds, StrategicCameraView, VehicleCatalog, VehicleIndex, spawn_vehicle_with_team,
+};
 
 const OP_UUID: Uuid = Uuid::from_u128(0x000F_8001_0001);
 
@@ -517,6 +522,53 @@ impl TestServer {
             .single(world)
             .map(|cl| cl.is_column_loaded(col))
             .unwrap_or(false)
+    }
+
+    fn set_block(&mut self, x: i32, y: i32, z: i32, name: &str) {
+        let world = self.dim_world();
+        let state = world
+            .resource::<Blocks>()
+            .default_state(name)
+            .expect("block name exists");
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        world.write_message(BlockSetRequest {
+            dimension: dim,
+            pos: BlockPos::new(x, y, z),
+            new_state: state,
+            flags: BlockUpdateFlags::CLIENTS,
+            recursion_left: 0,
+        });
+    }
+
+    fn spawn_vehicle(&mut self, spec_id: &str, pos: GlamDVec3, yaw_rad: f32, team_id: u8) -> u32 {
+        let spec_id = spec_id.to_owned();
+        let world = self.dim_world();
+        world
+            .run_system_once(
+                move |mut commands: bevy_ecs::prelude::Commands,
+                      catalog: bevy_ecs::prelude::Res<VehicleCatalog>,
+                      mut next_ids: bevy_ecs::prelude::ResMut<NextIds>,
+                      mut index: bevy_ecs::prelude::ResMut<VehicleIndex>,
+                      mut packets: bevy_ecs::prelude::MessageWriter<OutboundPlayerPacket>| {
+                    spawn_vehicle_with_team(
+                        &mut commands,
+                        &catalog,
+                        &mut next_ids,
+                        &mut index,
+                        &mut packets,
+                        &[],
+                        &spec_id,
+                        pos,
+                        yaw_rad,
+                        team_id,
+                    )
+                    .expect("vehicle spawned")
+                },
+            )
+            .expect("spawn vehicle system runs")
     }
 }
 
@@ -1201,4 +1253,448 @@ fn uav_chunk_ticket_tracker_adds_migrates_shares_and_releases_tickets() {
     assert_eq!(tracker.tracked_uav_count(), 0);
     assert_eq!(tracker.column_refcount(col_far), 0);
     assert!(!loading.is_column_loaded(col_far));
+}
+
+#[test]
+fn fpv_detonates_on_first_hard_impact_with_ground_and_vehicle() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "ImpactOp",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_FPV_QUAD_10, 2, Some(1)));
+    assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 2, Some(2)));
+    assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 2, Some(3)));
+    assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, Some(4)));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, Some(5)));
+
+    // Subcase A: grazing off-center wall impact (`0.28 m` off block face, `< 0.35 m` radius) at `~2.8 m/s` (`>= 2.0 m/s`).
+    for y in (GROUND_SURFACE_Y + 1)..=(GROUND_SURFACE_Y + 6) {
+        s.set_block(1, y, -6, "minecraft:stone");
+    }
+    s.ticks_all(2);
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let fpv1_id = decode_all_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("fpv 1 spawned");
+
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(fpv1_id).expect("fpv 1 active");
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.flight_time_s = 1.0;
+            q.warhead_armed = true;
+            q.pos = GlamDVec3::new(0.72, ground_y + 2.5, -5.85);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::new(0.0, 0.0, -2.8);
+            q.yaw_rad = 0.0;
+            q.pitch_rad = 0.0;
+            q.roll_rad = 0.0;
+        }
+    }
+    let pkts = s.ticks_all(4);
+    let msgs = decode_all_packets(&pkts);
+    let wall_despawn = msgs.iter().find_map(|m| match m {
+        ServerMessage::UavDespawn(d) if d.uav_id == fpv1_id => Some(*d),
+        _ => None,
+    });
+    assert!(
+        wall_despawn.is_some_and(|d| d.warhead_detonated && d.reason == 0),
+        "grazing 2.8 m/s off-center wall impact must detonate armed FPV on first hit, got {wall_despawn:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, ServerMessage::BlastWaveEvent(_))),
+        "FPV wall impact detonation must emit BlastWaveEvent"
+    );
+
+    // Subcase B: grazing vehicle outer hull/track corner impact at ~3.5 m/s.
+    let veh_id = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(-10.0, ground_y, -12.0),
+        0.0,
+        1,
+    );
+    s.ticks_all(2);
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let fpv2_id = decode_all_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("fpv 2 spawned");
+
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(fpv2_id).expect("fpv 2 active");
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.flight_time_s = 1.0;
+            q.warhead_armed = true;
+            q.pos = GlamDVec3::new(-10.0 + 1.85, ground_y + 0.55, -12.0 + 4.4);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::new(0.0, 0.0, -3.5);
+            q.yaw_rad = 0.0;
+        }
+    }
+    let pkts = s.ticks_all(8);
+    let msgs = decode_all_packets(&pkts);
+    let veh_despawn = msgs.iter().find_map(|m| match m {
+        ServerMessage::UavDespawn(d) if d.uav_id == fpv2_id => Some(*d),
+        _ => None,
+    });
+    assert!(
+        veh_despawn.is_some_and(|d| d.warhead_detonated && d.hit_vehicle_id == Some(veh_id)),
+        "armed FPV striking vehicle hull/track edge at 3.5 m/s must detonate on first hit with hit_vehicle_id={veh_id}, got {veh_despawn:?}"
+    );
+}
+
+#[test]
+fn fpv_self_destruct_and_shootdown_detonate_payload_warhead() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "SelfDestructOp",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_FPV_QUAD_10, 1, Some(1)));
+    assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 1, Some(2)));
+    assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 1, Some(3)));
+    assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, Some(4)));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, Some(5)));
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let fpv_id = decode_all_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("fpv spawned");
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: fpv_id,
+            action: 2, // AbortSelfDestruct
+            new_target_pos: None,
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let msgs = decode_all_packets(&pkts);
+    let despawn = msgs.iter().find_map(|m| match m {
+        ServerMessage::UavDespawn(d) if d.uav_id == fpv_id => Some(*d),
+        _ => None,
+    });
+    assert!(
+        despawn.is_some_and(|d| d.warhead_detonated && d.reason == 4),
+        "AbortSelfDestruct on FPV carrying pg7vl_warhead must detonate payload warhead, got {despawn:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, ServerMessage::BlastWaveEvent(_))),
+        "FPV payload self-destruct must emit BlastWaveEvent"
+    );
+}
+
+#[test]
+fn rq20_mission_launch_retarget_rth_and_tablet_feed() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) =
+        s.join_player_facing(OP_UUID, "PumaOp", DVec3::new(0.0, ground_y, 0.0), 0.0, 0.0);
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_UAV_TABLET, 1, Some(0)));
+    assert!(s.give_item(op, ITEM_ID_RQ20_PUMA, 1, Some(2)));
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: 0,
+            uav_spec_id: ITEM_ID_RQ20_PUMA.to_owned(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 75.0,
+            dive_angle_deg: 45.0,
+            orbit_radius_m: 85.0,
+            waypoints: vec![UavWaypointEntry {
+                x: 40.0,
+                z: -80.0,
+                cruise_alt_m: 75.0,
+            }],
+            target_pos: [120.0, ground_y, -150.0],
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let spawn = decode_all_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp),
+            _ => None,
+        })
+        .expect("RQ-20 must spawn via UavLaunchOrderMsg with launcher_id = 0");
+    assert_eq!(spawn.spec_id, ITEM_ID_RQ20_PUMA);
+    assert_eq!(spawn.waypoints.len(), 1);
+    assert!((spawn.orbit_radius_m - 85.0).abs() < 0.1);
+    assert_eq!(s.count_item(op, ITEM_ID_RQ20_PUMA), 0);
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0, // EnterFeed
+            uav_id: spawn.uav_id,
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let got_tel = decode_all_packets(&pkts)
+        .iter()
+        .any(|m| matches!(m, ServerMessage::FpvLinkTelemetry(t) if t.uav_id == spawn.uav_id));
+    assert!(
+        got_tel,
+        "operator must receive live telemetry when attaching to RQ-20"
+    );
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: spawn.uav_id,
+            action: 1, // Retarget
+            new_target_pos: Some([200.0, ground_y, -210.0]),
+        }),
+    );
+    s.ticks_all(1);
+    {
+        let world = s.dim_world();
+        let reg = world.resource::<UavRegistry>();
+        let u = reg.find_uav(spawn.uav_id).expect("RQ-20 active");
+        match &u.dynamics {
+            UavFlightDynamics::FixedWing(fw) => {
+                assert!((fw.target_pos.x - 200.0).abs() < 0.5);
+                assert!((fw.target_pos.z + 210.0).abs() < 0.5);
+            }
+            _ => panic!("expected fixed wing"),
+        }
+    }
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: spawn.uav_id,
+            action: 3, // ReturnToHome
+            new_target_pos: None,
+        }),
+    );
+    s.ticks_all(1);
+    {
+        let world = s.dim_world();
+        let reg = world.resource::<UavRegistry>();
+        let u = reg.find_uav(spawn.uav_id).expect("RQ-20 active");
+        match &u.dynamics {
+            UavFlightDynamics::FixedWing(fw) => {
+                assert!(
+                    fw.waypoints.is_empty(),
+                    "RTH must clear remaining outbound waypoints"
+                );
+                assert!(
+                    fw.target_pos.x.abs() < 5.0 && fw.target_pos.z.abs() < 5.0,
+                    "RTH must retarget RQ-20 back to operator/home, got {:?}",
+                    fw.target_pos
+                );
+            }
+            _ => panic!("expected fixed wing"),
+        }
+    }
+}
+
+#[test]
+fn strategic_camera_view_hysteresis_skips_redundant_inserts() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) =
+        s.join_player_facing(OP_UUID, "HystOp", DVec3::new(0.0, ground_y, 0.0), 0.0, 0.0);
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_MAVIC_3T, 1, Some(1)));
+    assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 1, Some(2)));
+    assert!(s.give_item(op, ITEM_ID_MAVIC_RC, 1, Some(3)));
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let uav_id = decode_all_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("mavic spawned");
+
+    let init_view = {
+        let world = s.dim_world();
+        *world
+            .entity(op)
+            .get::<StrategicCameraView>()
+            .expect("StrategicCameraView attached")
+    };
+    assert_eq!(init_view.radius, 8);
+    assert_eq!((init_view.center.x, init_view.center.z), (0, -1));
+
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        if let UavFlightDynamics::Quad(q) = &mut reg.find_uav_mut(uav_id).unwrap().dynamics {
+            q.pos = GlamDVec3::new(18.0, ground_y + 15.0, -0.75);
+            q.prev_pos = q.pos;
+        }
+    }
+    s.ticks_all(2);
+    let after_1_chunk = {
+        let world = s.dim_world();
+        *world.entity(op).get::<StrategicCameraView>().unwrap()
+    };
+    assert_eq!(
+        (after_1_chunk.center.x, after_1_chunk.center.z),
+        (0, -1),
+        "1-chunk UAV shift must stay inside hysteresis deadband without shifting StrategicCameraView"
+    );
+
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        if let UavFlightDynamics::Quad(q) = &mut reg.find_uav_mut(uav_id).unwrap().dynamics {
+            q.pos = GlamDVec3::new(36.0, ground_y + 15.0, -0.75);
+            q.prev_pos = q.pos;
+        }
+    }
+    s.ticks_all(2);
+    let after_2_chunks = {
+        let world = s.dim_world();
+        *world.entity(op).get::<StrategicCameraView>().unwrap()
+    };
+    assert_eq!(
+        (after_2_chunks.center.x, after_2_chunks.center.z),
+        (2, -1),
+        "2-chunk UAV shift must update StrategicCameraView center"
+    );
 }

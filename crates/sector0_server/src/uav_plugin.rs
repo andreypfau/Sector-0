@@ -32,14 +32,15 @@ use sector0_ballistics::uav_flight::{
     FixedWingTerminalMode, FixedWingUavState, step_fixed_wing_uav,
 };
 use sector0_ballistics::{
-    collect_blast_deco_bits, compute_overpressure_kpa, concussion_intensity_01, directional_factor,
-    first_vehicle_surface_hit, resolve_vehicle_hit,
+    BoneWorldTransforms, collect_blast_deco_bits, compute_overpressure_kpa,
+    concussion_intensity_01, directional_factor, first_vehicle_surface_hit, resolve_vehicle_hit,
 };
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::uav::{
     LauncherSpec, OrdnanceKind, OrdnanceSpec, PivotEntry, UavClass, UavHitZoneDestroyAction,
     UavSignalMode, UavSpec, parse_launcher_spec, parse_ordnance_spec, parse_uav_spec,
 };
+use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState};
 use sector0_protocol::limits::{MAX_FIBER_NODES, MAX_PEER_UAV_VISUALS, MAX_UAV_STATES};
 use sector0_protocol::messages::{
@@ -64,8 +65,8 @@ use crate::ballistics_plugin::{
     detach_vehicle_turret, shell_decal_style,
 };
 use crate::destruct_plugin::{
-    BlastWaveNotification, ExplosionRequest, TickBrokenBlocks, count_occluding_voxels,
-    is_pos_chunk_loaded, raycast_voxels,
+    BlastWaveNotification, ExplosionRequest, TickBrokenBlocks, VoxelRayHit, count_occluding_voxels,
+    is_block_solid, is_pos_chunk_loaded, raycast_voxels,
 };
 use crate::equipment_items::{
     ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_FIBER_SPOOL_MODULE, ITEM_ID_FPV_CONTROLLER,
@@ -116,6 +117,12 @@ const LAUNCHER_INTERACT_PACK_UP: u8 = 3;
 const UAV_CMD_DIVE_NOW: u8 = 0;
 const UAV_CMD_RETARGET: u8 = 1;
 const UAV_CMD_ABORT_SELF_DESTRUCT: u8 = 2;
+const UAV_CMD_RTH: u8 = 3;
+
+const UAV_CAMERA_STREAM_RADIUS: u8 = 8;
+const UAV_CAMERA_STREAM_HYSTERESIS_CHUNKS: i32 = 2;
+const FIBER_GROUND_SCAN_MAX_M: f64 = 64.0;
+const RF_OCCLUSION_CACHE_TICKS: u32 = 5;
 
 const GIMBAL_ACTION_UPDATE: u8 = 0;
 const GIMBAL_ACTION_TOGGLE_GROUND_LOCK: u8 = 1;
@@ -338,6 +345,7 @@ pub struct FiberFilamentTrack {
     pub total_length_m: f32,
     pub tension_01: f32,
     pub nodes: Vec<[f32; 3]>,
+    pub grounded: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -389,6 +397,8 @@ pub struct ActiveUav {
     pub(crate) rth_latched: bool,
     pub(crate) fiber_sync_dirty: bool,
     pub(crate) flight_tick: u32,
+    pub(crate) cached_occ_op: u32,
+    pub(crate) cached_occ_tick: u32,
 }
 
 impl ActiveUav {
@@ -690,6 +700,8 @@ pub struct UavRegistry {
     pub launchers: Vec<DeployedLauncher>,
     pub active_uavs: Vec<ActiveUav>,
     pub live_cameras: HashMap<Entity, u32>,
+    pub(crate) last_stream_chunk: HashMap<Entity, (i32, i32)>,
+    pub(crate) prev_peer_visual_non_empty: bool,
     pub(crate) prepped_payload_counts: HashMap<Entity, u8>,
     pub(crate) prev_vehicle_poses: HashMap<u32, DVec3>,
     next_uav_id: u32,
@@ -703,6 +715,8 @@ impl Default for UavRegistry {
             launchers: Vec::new(),
             active_uavs: Vec::new(),
             live_cameras: HashMap::new(),
+            last_stream_chunk: HashMap::new(),
+            prev_peer_visual_non_empty: false,
             prepped_payload_counts: HashMap::new(),
             prev_vehicle_poses: HashMap::new(),
             next_uav_id: 1,
@@ -1520,8 +1534,9 @@ fn apply_vehicle_ordnance_hit(
     }
 }
 
-fn raycast_ground_surface_y(
+fn raycast_ground_surface_y_bounded(
     pos: DVec3,
+    max_dist_m: f64,
     view: Option<&DimensionView<'_>>,
     blocks: Option<&Blocks>,
     tick_broken: &HashSet<[i32; 3]>,
@@ -1530,11 +1545,20 @@ fn raycast_ground_surface_y(
     let Some((dv, b)) = view.zip(blocks) else {
         return fallback;
     };
-    if let Some(hit) = raycast_voxels(dv, b, Some(tick_broken), pos, DVec3::NEG_Y, 600.0) {
+    if let Some(hit) = raycast_voxels(dv, b, Some(tick_broken), pos, DVec3::NEG_Y, max_dist_m) {
         hit.pos.y
     } else {
         fallback
     }
+}
+
+fn raycast_ground_surface_y(
+    pos: DVec3,
+    view: Option<&DimensionView<'_>>,
+    blocks: Option<&Blocks>,
+    tick_broken: &HashSet<[i32; 3]>,
+) -> f64 {
+    raycast_ground_surface_y_bounded(pos, 600.0, view, blocks, tick_broken)
 }
 
 fn simulate_drop_fall_time_s(agl_m: f32, drag_coeff: f32, init_vy_mps: f32) -> f32 {
@@ -1669,15 +1693,14 @@ fn attach_operator_live_camera(
         uav.ground_lock_pos.unwrap_or_else(|| uav.pos())
     };
     let sec = SectionPos::from(bevy_math::DVec3::new(focus.x, 0.0, focus.z));
+    let cx = sec.x.clamp(-1_875_000, 1_875_000);
+    let cz = sec.z.clamp(-1_875_000, 1_875_000);
     registry.live_cameras.insert(player, target_id);
+    registry.last_stream_chunk.insert(player, (cx, cz));
     commands.entity(player).insert((
         StrategicCameraView {
-            center: SectionPos::new(
-                sec.x.clamp(-1_875_000, 1_875_000),
-                0,
-                sec.z.clamp(-1_875_000, 1_875_000),
-            ),
-            radius: 10,
+            center: SectionPos::new(cx, 0, cz),
+            radius: UAV_CAMERA_STREAM_RADIUS,
         },
         UavCameraStreamActive,
     ));
@@ -1726,6 +1749,7 @@ fn force_detach_player_camera(
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
+    registry.last_stream_chunk.remove(&player);
     let Some(_prev) = registry.detach_operator_camera(player, intentional_exit) else {
         if has_stream_marker {
             commands
@@ -2289,9 +2313,13 @@ fn process_uav_packets(
                 msg,
                 &catalog,
                 &mut registry,
+                &mut prepped_loadouts,
                 &players,
+                &mut aux,
+                &mut tick_slots,
                 &mut pending_backblasts,
                 &sessions,
+                &mut commands,
                 &mut packets,
             ),
             ClientMessage::UavCommand(msg) => handle_uav_command(
@@ -2935,7 +2963,7 @@ fn handle_equipment_action(
             );
             let origin = eye + fwd_h * 0.8 + DVec3::Y * 0.2;
             let ground_y = tf.translation.y;
-            let orbit_center = origin + fwd_h * 220.0;
+            let orbit_center = origin + fwd_h * 110.0;
             let target_pos = DVec3::new(orbit_center.x, ground_y, orbit_center.z);
             let uav_id = registry.alloc_uav_id();
             let fw = FixedWingUavState::from_launch(
@@ -2982,6 +3010,8 @@ fn handle_equipment_action(
                 rth_latched: false,
                 fiber_sync_dirty: false,
                 flight_tick: 0,
+                cached_occ_op: 0,
+                cached_occ_tick: u32::MAX,
             };
             broadcast_sector0(
                 packets,
@@ -3203,7 +3233,7 @@ fn handle_equipment_action(
                     && let Some(wall) =
                         raycast_voxels(dv, b, Some(&aux.tick_broken.0), eye, fwd_h, 2.2)
                 {
-                    ahead_dist = (wall.dist - 0.35).clamp(0.4, 1.8);
+                    ahead_dist = (wall.dist - 0.35).clamp(0.05, 1.8);
                 }
                 let feet_y = player_body_pos(tf).y;
                 let fallback_xz = player_body_pos(tf) + fwd_h * ahead_dist;
@@ -3258,6 +3288,7 @@ fn spawn_quad_uav(
             total_length_m: 0.0,
             tension_01: 0.0,
             nodes: vec![origin.as_vec3().to_array()],
+            grounded: vec![true],
         })
     } else {
         None
@@ -3300,6 +3331,8 @@ fn spawn_quad_uav(
         rth_latched: false,
         fiber_sync_dirty: false,
         flight_tick: 0,
+        cached_occ_op: 0,
+        cached_occ_tick: u32::MAX,
     };
     broadcast_sector0(
         packets,
@@ -3500,12 +3533,16 @@ fn handle_launch_order(
     msg: &UavLaunchOrderMsg,
     catalog: &UavCatalog,
     registry: &mut UavRegistry,
+    prepped_loadouts: &mut PreppedDroneLoadouts,
     players: &UavPlayerQuery<'_, '_>,
+    aux: &mut UavPacketAux<'_, '_>,
+    tick_slots: &mut TickSlotState,
     pending_backblasts: &mut Option<ResMut<PendingBackblasts>>,
     sessions: &[PlayerSession],
+    commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, owner, tf, occ, med, _, _, _, _)) = players.get(player) else {
+    let Ok((_, owner, tf, occ, med, slots, selected, gm, _)) = players.get(player) else {
         return;
     };
     if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -3516,6 +3553,136 @@ fn handle_launch_order(
     }
     let team_id = TEAM_FRIENDLY;
     if !registry.can_spawn_for_team(team_id) {
+        return;
+    }
+
+    // Hand-launched RQ-20 Puma mission order from `uav_tablet` (`launcher_id == 0`).
+    if msg.launcher_id == 0 && msg.uav_spec_id == ITEM_ID_RQ20_PUMA {
+        let Some(slots) = slots else {
+            return;
+        };
+        if let Some(cfg) = prepped_loadouts.0.get(&player)
+            && cfg.drone_id == ITEM_ID_RQ20_PUMA
+            && !cfg.battery_installed
+        {
+            return;
+        }
+        let Some(puma_spec) = catalog.get_uav(ITEM_ID_RQ20_PUMA) else {
+            return;
+        };
+        let invuln = matches!(
+            gm,
+            Some(PlayerGameMode(GameMode::Creative | GameMode::Spectator))
+        );
+        let held = tick_slots.held_item(player, Some(slots), selected, aux);
+        if !invuln {
+            let pref = held
+                .filter(|(_, id)| *id == ITEM_ID_RQ20_PUMA)
+                .map(|(s, _)| s);
+            if !tick_slots.consume_item(player, ITEM_ID_RQ20_PUMA, 1, pref, slots, aux, commands) {
+                return;
+            }
+        } else if !tick_slots.has_item(player, slots, aux, ITEM_ID_RQ20_PUMA) {
+            return;
+        }
+        if prepped_loadouts
+            .0
+            .get(&player)
+            .is_some_and(|c| c.drone_id == ITEM_ID_RQ20_PUMA)
+        {
+            prepped_loadouts.0.remove(&player);
+            registry.prepped_payload_counts.remove(&player);
+        }
+
+        let body_pos = player_body_pos(tf);
+        let launch_yaw = first_waypoint_yaw(body_pos, msg);
+        let fwd_h = DVec3::new(
+            -f64::from(launch_yaw.sin()),
+            0.0,
+            -f64::from(launch_yaw.cos()),
+        );
+        let origin = player_eye_pos(tf) + fwd_h * 0.8 + DVec3::Y * 0.2;
+        let min_alt = puma_spec.flight.cruise_alt_min_m.max(35.0);
+        let max_alt = puma_spec.flight.cruise_alt_max_m.clamp(min_alt, 220.0);
+        let cruise_alt = finite_f32(
+            msg.default_cruise_alt_m,
+            puma_spec.flight.cruise_alt_default_m,
+        )
+        .clamp(min_alt, max_alt);
+        let orbit_r = finite_f32(msg.orbit_radius_m, puma_spec.flight.loiter_orbit_radius_m)
+            .clamp(45.0, 260.0);
+        let max_wp = usize::from(puma_spec.flight.max_waypoints);
+        let waypoints: Vec<UavWaypointEntry> = msg
+            .waypoints
+            .iter()
+            .take(max_wp)
+            .copied()
+            .filter(|w| w.x.is_finite() && w.z.is_finite())
+            .map(|mut w| {
+                w.cruise_alt_m = if w.cruise_alt_m.is_finite() && w.cruise_alt_m > 0.0 {
+                    w.cruise_alt_m.clamp(min_alt, max_alt)
+                } else {
+                    cruise_alt
+                };
+                w
+            })
+            .collect();
+        let target_pos = DVec3::from_array(msg.target_pos);
+        let net_id = player_network_id(owner.0) as u32;
+        let uav_id = registry.alloc_uav_id();
+        let fw = FixedWingUavState::from_launch(
+            puma_spec,
+            origin,
+            launch_yaw,
+            puma_spec.flight.hand_launch_pitch_deg,
+            FixedWingTerminalMode::LoiterOrbit,
+            waypoints,
+            target_pos,
+            orbit_r,
+            cruise_alt,
+            0.0,
+            u64::from(uav_id),
+        );
+        let uav = ActiveUav {
+            uav_id,
+            owner_launcher_id: 0,
+            owner_entity: Some(player),
+            owner_entity_id: net_id,
+            team_id,
+            spec_id: puma_spec.id.clone(),
+            payload_id: String::new(),
+            dynamics: UavFlightDynamics::FixedWing(fw),
+            launch_origin: origin,
+            gimbal_yaw_rad: launch_yaw,
+            gimbal_pitch_rad: -0.35,
+            zoom_index: 0,
+            sensor_mode: 0,
+            ground_lock_pos: None,
+            nadir_mode: false,
+            optical_lock_vehicle_id: 0,
+            optical_lock_point: None,
+            gimbal_destroyed: false,
+            fire_timer_s: None,
+            remaining_drops: 0,
+            operator_live: None,
+            link_q: 1.0,
+            jammer_intensity: 0.0,
+            last_sent_link_q: 1.0,
+            last_fpv_input: None,
+            hit_zones: runtime_hit_zones(puma_spec),
+            fiber_track: None,
+            rth_latched: false,
+            fiber_sync_dirty: false,
+            flight_tick: 0,
+            cached_occ_op: 0,
+            cached_occ_tick: u32::MAX,
+        };
+        broadcast_sector0(
+            packets,
+            sessions.iter().copied(),
+            &ServerMessage::UavSpawn(uav.to_spawn_msg()),
+        );
+        registry.active_uavs.push(uav);
         return;
     }
 
@@ -3752,6 +3919,8 @@ fn fire_uav_from_launcher(
         rth_latched: false,
         fiber_sync_dirty: false,
         flight_tick: 0,
+        cached_occ_op: 0,
+        cached_occ_tick: u32::MAX,
     }
 }
 
@@ -3768,7 +3937,7 @@ fn handle_uav_command(
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, _, _, _, med, _, _, _, _)) = players.get(player) else {
+    let Ok((_, _, tf, _, med, _, _, _, _)) = players.get(player) else {
         return;
     };
     if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -3812,7 +3981,7 @@ fn handle_uav_command(
         UAV_CMD_ABORT_SELF_DESTRUCT => {
             let uav = registry.active_uavs.remove(idx);
             let pos = uav.pos();
-            if spec.warhead.is_some() {
+            let detonated = if spec.warhead.is_some() {
                 queue_warhead_detonation(
                     &uav,
                     spec,
@@ -3824,7 +3993,27 @@ fn handle_uav_command(
                     frag_bursts,
                     None,
                 );
-            }
+                true
+            } else if !uav.payload_id.is_empty()
+                && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
+            {
+                queue_ordnance_detonation(
+                    uav.uav_id,
+                    uav.owner_entity,
+                    uav.team_id,
+                    ord,
+                    pos,
+                    Vec3::Y,
+                    Vec3::NEG_Y,
+                    true,
+                    explosions,
+                    frag_bursts,
+                    None,
+                );
+                true
+            } else {
+                false
+            };
             if let Some(op) = uav.operator_live {
                 let op_sess = players.get(op).ok().map(|p| p.1.0);
                 let has_marker = players.get(op).ok().is_some_and(|p| p.8.is_some());
@@ -3841,9 +4030,46 @@ fn handle_uav_command(
                     pos: pos.to_array(),
                     normal: [0.0, 1.0, 0.0],
                     hit_vehicle_id: None,
-                    warhead_detonated: spec.warhead.is_some(),
+                    warhead_detonated: detonated,
                 }),
             );
+        }
+        UAV_CMD_RTH => {
+            let uav = &mut registry.active_uavs[idx];
+            let home_pos = msg
+                .new_target_pos
+                .map(DVec3::from_array)
+                .filter(|p| p.is_finite())
+                .unwrap_or_else(|| player_body_pos(tf));
+            match &mut uav.dynamics {
+                UavFlightDynamics::FixedWing(fw) => {
+                    fw.waypoints.clear();
+                    fw.active_waypoint_idx = 0;
+                    fw.target_pos = home_pos;
+                    fw.terminal_mode = FixedWingTerminalMode::LoiterOrbit;
+                    if fw.phase != UavFlightPhase::BurningSpiral
+                        && fw.phase != UavFlightPhase::LoiterOrbit
+                    {
+                        fw.phase = UavFlightPhase::Cruise;
+                        fw.phase_time_s = 0.0;
+                    } else if fw.phase == UavFlightPhase::LoiterOrbit {
+                        let d_xz =
+                            DVec3::new(home_pos.x - fw.pos.x, 0.0, home_pos.z - fw.pos.z).length();
+                        if d_xz > f64::from(fw.orbit_radius_m * 1.4) {
+                            fw.phase = UavFlightPhase::Cruise;
+                            fw.phase_time_s = 0.0;
+                        }
+                    }
+                }
+                UavFlightDynamics::Quad(q) => {
+                    q.home_pos = home_pos;
+                    if q.params.supports_rth {
+                        uav.rth_latched = true;
+                        q.grounded_idle = false;
+                        q.detached_hover = false;
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -4322,7 +4548,10 @@ struct UavStepContext<'w, 's> {
     pending_backblasts: Option<ResMut<'w, PendingBackblasts>>,
 }
 
-fn decimate_fiber_nodes(nodes: &mut Vec<[f32; 3]>) {
+fn decimate_fiber_nodes(nodes: &mut Vec<[f32; 3]>, grounded: &mut Vec<bool>) {
+    if grounded.len() < nodes.len() {
+        grounded.resize(nodes.len(), false);
+    }
     if nodes.len() <= MAX_FIBER_NODES / 2 {
         return;
     }
@@ -4330,12 +4559,191 @@ fn decimate_fiber_nodes(nodes: &mut Vec<[f32; 3]>) {
     let keep_tail = 12.min(last_idx);
     let tail_start = last_idx - keep_tail;
     let mut compacted = Vec::with_capacity(nodes.len() / 2 + keep_tail + 2);
+    let mut compacted_g = Vec::with_capacity(nodes.len() / 2 + keep_tail + 2);
     for (idx, &p) in nodes.iter().enumerate() {
         if idx == 0 || idx >= tail_start || idx % 2 == 0 {
             compacted.push(p);
+            compacted_g.push(grounded.get(idx).copied().unwrap_or(false));
         }
     }
     *nodes = compacted;
+    *grounded = compacted_g;
+}
+
+/// Steps vertical terrain drape for ungrounded fiber nodes; returns `(draped_moved, scans_performed)`.
+fn step_fiber_node_ground_drape<F>(
+    track: &mut FiberFilamentTrack,
+    uav_pos: DVec3,
+    dt: f32,
+    mut scan_surface_y: F,
+) -> (bool, usize)
+where
+    F: FnMut(DVec3) -> f64,
+{
+    if track.grounded.len() < track.nodes.len() {
+        track.grounded.resize(track.nodes.len(), false);
+    }
+    let mut draped_moved = false;
+    let mut scans = 0_usize;
+    for n_idx in 1..track.nodes.len() {
+        if track.grounded[n_idx] {
+            continue;
+        }
+        let np = DVec3::from_array(track.nodes[n_idx].map(f64::from));
+        if np.distance(uav_pos) < 8.0 {
+            continue;
+        }
+        scans += 1;
+        let surf_y = scan_surface_y(np + DVec3::Y * 0.25) as f32 + 0.02;
+        if track.nodes[n_idx][1] > surf_y + 0.005 {
+            let before = track.nodes[n_idx][1];
+            track.nodes[n_idx][1] = (track.nodes[n_idx][1] - FIBER_DRAPE_RATE_MPS * dt).max(surf_y);
+            if (before - track.nodes[n_idx][1]).abs() > 0.12 {
+                draped_moved = true;
+            }
+            if track.nodes[n_idx][1] <= surf_y + 0.005 {
+                track.grounded[n_idx] = true;
+            }
+        } else {
+            track.grounded[n_idx] = true;
+        }
+    }
+    (draped_moved, scans)
+}
+
+/// Computes operator-to-UAV occlusion voxels, skipping LOS completely on fiber-optic UAVs and
+/// caching RF occlusion every `RF_OCCLUSION_CACHE_TICKS` ticks clamped to `radio_range_m`.
+fn compute_cached_operator_occlusion<F>(
+    uav: &mut ActiveUav,
+    fiber_optic: bool,
+    op_eye: DVec3,
+    radio_range_m: f64,
+    mut raycast_occ: F,
+) -> u32
+where
+    F: FnMut(DVec3, DVec3) -> u32,
+{
+    if fiber_optic {
+        uav.cached_occ_op = 0;
+        uav.cached_occ_tick = uav.flight_tick;
+        return 0;
+    }
+    if uav.cached_occ_tick == u32::MAX
+        || uav.flight_tick.wrapping_sub(uav.cached_occ_tick) >= RF_OCCLUSION_CACHE_TICKS
+    {
+        let pos = uav.pos();
+        let delta = pos - op_eye;
+        let dist = delta.length();
+        let clamped_end = if dist > radio_range_m && dist > 1e-6 {
+            op_eye + (delta / dist) * radio_range_m
+        } else {
+            pos
+        };
+        uav.cached_occ_op = raycast_occ(op_eye, clamped_end);
+        uav.cached_occ_tick = uav.flight_tick;
+    }
+    uav.cached_occ_op
+}
+
+/// Inflated multi-probe swept voxel check so grazing and nose-tip impacts detonate on first contact.
+#[allow(clippy::too_many_arguments)]
+fn sweep_uav_voxel_impact(
+    dv: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: &HashSet<[i32; 3]>,
+    prev: DVec3,
+    next: DVec3,
+    seg_dir: DVec3,
+    seg_len: f64,
+    radius_m: f64,
+) -> Option<VoxelRayHit> {
+    let ref_up = if seg_dir.y.abs() < 0.92 {
+        DVec3::Y
+    } else {
+        DVec3::X
+    };
+    let right = seg_dir.cross(ref_up).normalize_or(DVec3::X);
+    let up = right.cross(seg_dir).normalize_or(DVec3::Y);
+    let probe_len = seg_len + radius_m;
+    let offsets = [
+        DVec3::ZERO,
+        right * radius_m,
+        -right * radius_m,
+        up * radius_m,
+        -up * radius_m,
+    ];
+    let mut best: Option<VoxelRayHit> = None;
+    for off in offsets {
+        if let Some(hit) = raycast_voxels(
+            dv,
+            blocks,
+            Some(tick_broken),
+            prev + off,
+            seg_dir,
+            probe_len,
+        ) && best.as_ref().is_none_or(|b| hit.dist < b.dist)
+        {
+            best = Some(hit);
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    // Check nose/perimeter solid voxel overlap at `next` in case the probe began flush against a face.
+    let contact_points = [
+        next + seg_dir * radius_m,
+        next + right * radius_m,
+        next - right * radius_m,
+        next + up * radius_m,
+        next - up * radius_m,
+    ];
+    for pt in contact_points {
+        let vx = pt.x.floor() as i32;
+        let vy = pt.y.floor() as i32;
+        let vz = pt.z.floor() as i32;
+        if is_block_solid(dv, blocks, Some(tick_broken), vx, vy, vz) {
+            let norm = (next - pt)
+                .as_vec3()
+                .normalize_or((-seg_dir).as_vec3().normalize_or(Vec3::Y));
+            return Some(VoxelRayHit {
+                dist: seg_len,
+                pos: pt,
+                voxel: [vx, vy, vz],
+                normal: norm,
+            });
+        }
+    }
+    None
+}
+
+/// Swept inflated vehicle hull OBB fallback catching track/corner/seam impacts without over-inflating height.
+fn sweep_uav_vehicle_obb_fallback(
+    vspec: &VehicleSpec,
+    v_ro: &Vehicle,
+    prev: DVec3,
+    seg_dir: DVec3,
+    probe_dist: f64,
+    radius_m: f32,
+) -> Option<(f64, Vec3)> {
+    let inv_u = 1.0 / vspec.units_per_meter.max(1.0);
+    let hull_half = (Vec3::from_array(vspec.mobility.hull_half_extents_u) * inv_u)
+        .max(Vec3::new(1.1, 0.65, 2.0));
+    let inflated_half = hull_half + Vec3::new(radius_m, radius_m * 0.4, radius_m);
+    let rot = Quat::from_euler(
+        glam::EulerRot::YXZ,
+        v_ro.chassis.yaw_rad,
+        v_ro.chassis.pitch_rad,
+        v_ro.chassis.roll_rad,
+    );
+    let center = v_ro.chassis.pos + (rot * Vec3::new(0.0, hull_half.y, 0.0)).as_dvec3();
+    let local_prev = rot.inverse() * (prev - center).as_vec3();
+    if local_prev.x.abs() <= inflated_half.x
+        && local_prev.y.abs() <= inflated_half.y
+        && local_prev.z.abs() <= inflated_half.z
+    {
+        return Some((0.0, (-seg_dir).as_vec3().normalize_or(Vec3::Y)));
+    }
+    world_ray_hits_obb(prev, seg_dir, probe_dist, center, rot, inflated_half)
 }
 
 fn has_lateral_solid_voxel(
@@ -4621,6 +5029,20 @@ fn step_launchers_and_uavs(
             )
         })
         .collect();
+    // Pre-cache vehicle bone transforms once per tick instead of rebuilding inside inner UAV/drop loops.
+    let vehicle_bones_cache: HashMap<Entity, BoneWorldTransforms> =
+        if !registry.active_uavs.is_empty() || !drops.0.is_empty() {
+            ctx.vehicles
+                .iter()
+                .filter_map(|(v_ent, v_ro)| {
+                    let vspec = ctx.veh_catalog.get(&v_ro.spec_id)?;
+                    let geo = ctx.veh_catalog.geo(&v_ro.spec_id)?;
+                    Some((v_ent, compute_vehicle_bones(geo, vspec, v_ro)))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
     let ground_y = f64::from(GROUND_SURFACE_Y);
     let mut despawns: Vec<(usize, UavDespawnMsg, bool)> = Vec::new();
@@ -4674,11 +5096,13 @@ fn step_launchers_and_uavs(
             let fiber_intact = uav.fiber_track.as_ref().is_some_and(|f| !f.snapped);
             let op_eye = op_pos + DVec3::Y * 1.62;
             let op_dist_m = uav.pos().distance(op_eye) as f32;
-            let n_occ_op = occ_fn(op_eye, uav.pos());
             let (fiber_optic, fiber_snapped) = match &uav.fiber_track {
                 Some(f) => (true, f.snapped),
                 None => (false, !fiber_intact),
             };
+            let radio_range_m = f64::from(spec.radio_range_m.max(100.0));
+            let n_occ_op =
+                compute_cached_operator_occlusion(uav, fiber_optic, op_eye, radio_range_m, occ_fn);
             let query = UavLinkQuery::from_spec(
                 spec,
                 op_dist_m,
@@ -4898,9 +5322,10 @@ fn step_launchers_and_uavs(
                         )
                     {
                         if track.nodes.len() >= MAX_FIBER_NODES - 1 {
-                            decimate_fiber_nodes(&mut track.nodes);
+                            decimate_fiber_nodes(&mut track.nodes, &mut track.grounded);
                         }
                         track.nodes.push(q.prev_pos.as_vec3().to_array());
+                        track.grounded.push(false);
                         uav.fiber_sync_dirty = true;
                     }
                 }
@@ -4946,35 +5371,22 @@ fn step_launchers_and_uavs(
                         });
                         if need_push {
                             if track.nodes.len() >= MAX_FIBER_NODES - 1 {
-                                decimate_fiber_nodes(&mut track.nodes);
+                                decimate_fiber_nodes(&mut track.nodes, &mut track.grounded);
                             }
                             track.nodes.push(q.pos.as_vec3().to_array());
+                            track.grounded.push(false);
                             uav.fiber_sync_dirty = true;
                         }
-                        let mut draped_moved = false;
-                        for (n_idx, node) in track.nodes.iter_mut().enumerate() {
-                            if n_idx == 0 {
-                                continue;
-                            }
-                            let np = DVec3::from_array(node.map(f64::from));
-                            if np.distance(q.pos) < 8.0 {
-                                continue;
-                            }
-                            let surf_y = raycast_ground_surface_y(
-                                np + DVec3::Y * 0.25,
-                                view.as_ref(),
-                                ctx.blocks.as_deref(),
-                                &ctx.tick_broken.0,
-                            ) as f32
-                                + 0.02;
-                            if node[1] > surf_y + 0.005 {
-                                let before = node[1];
-                                node[1] = (node[1] - FIBER_DRAPE_RATE_MPS * dt).max(surf_y);
-                                if (before - node[1]).abs() > 0.12 {
-                                    draped_moved = true;
-                                }
-                            }
-                        }
+                        let (draped_moved, _) =
+                            step_fiber_node_ground_drape(track, q.pos, dt, |p| {
+                                raycast_ground_surface_y_bounded(
+                                    p,
+                                    FIBER_GROUND_SCAN_MAX_M,
+                                    view.as_ref(),
+                                    ctx.blocks.as_deref(),
+                                    &ctx.tick_broken.0,
+                                )
+                            });
                         if draped_moved {
                             uav.fiber_sync_dirty = true;
                         }
@@ -5066,33 +5478,46 @@ fn step_launchers_and_uavs(
         let ground_grace_s = if is_quad { 0.04 } else { 0.25 };
         let impact_speed_mps = (seg_len as f32 / dt).max(uav.vel().length() as f32);
 
+        let impact_radius_m: f32 = if is_quad { 0.35 } else { 0.65 };
+        let impact_radius_f64 = f64::from(impact_radius_m);
+
         let mut hit_vehicle: Option<(Entity, u32, f64, Vec3)> = None;
         if total_t > collision_grace_s {
-            let probe_dist = seg_len + 0.65;
+            let probe_dist = seg_len + impact_radius_f64;
             for (v_ent, v_ro) in ctx.vehicles.iter() {
-                if v_ro.chassis.pos.distance_squared(pos) > 100.0 {
+                if v_ro.chassis.pos.distance_squared(pos) > 256.0 {
                     continue;
                 }
                 let Some(vspec) = ctx.veh_catalog.get(&v_ro.spec_id) else {
                     continue;
                 };
-                let Some(geo) = ctx.veh_catalog.geo(&v_ro.spec_id) else {
-                    continue;
-                };
-                let bones = compute_vehicle_bones(geo, vspec, v_ro);
-                if let Some((t_hit, normal)) =
-                    first_vehicle_surface_hit(vspec, &bones, prev, seg_dir)
+                if let Some(bones) = vehicle_bones_cache.get(&v_ent)
+                    && let Some((t_hit, normal)) =
+                        first_vehicle_surface_hit(vspec, bones, prev, seg_dir)
                 {
                     let t = f64::from(t_hit);
                     if t <= probe_dist && hit_vehicle.as_ref().is_none_or(|(_, _, bt, _)| t < *bt) {
                         hit_vehicle = Some((v_ent, v_ro.id, t, normal));
                     }
                 }
+                if seg_len > 1e-4
+                    && let Some((t, normal)) = sweep_uav_vehicle_obb_fallback(
+                        vspec,
+                        v_ro,
+                        prev,
+                        seg_dir,
+                        probe_dist,
+                        impact_radius_m,
+                    )
+                    && hit_vehicle.as_ref().is_none_or(|(_, _, bt, _)| t < *bt)
+                {
+                    hit_vehicle = Some((v_ent, v_ro.id, t, normal));
+                }
             }
         }
 
         if let Some((v_ent, veh_id, t_hit, norm)) = hit_vehicle {
-            let entry_world = prev + seg_dir * t_hit.min(seg_len + 0.65);
+            let entry_world = prev + seg_dir * t_hit.min(seg_len + impact_radius_f64);
             let mut detonated = false;
             match &uav.dynamics {
                 UavFlightDynamics::FixedWing(_) => {
@@ -5132,7 +5557,7 @@ fn step_launchers_and_uavs(
                     }
                 }
                 UavFlightDynamics::Quad(q) => {
-                    let min_spd = q.params.impact_detonate_min_speed_mps.max(4.0);
+                    let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
                     if uav.spec_id == ITEM_ID_FPV_QUAD_10
                         && q.warhead_armed
                         && !uav.payload_id.is_empty()
@@ -5195,18 +5620,19 @@ fn step_launchers_and_uavs(
             continue;
         }
 
-        // Voxel or ground collision.
+        // Voxel or ground collision (inflated multi-probe sweep for reliable first-hit impact).
         let voxel_hit = if total_t > collision_grace_s
-            && seg_len > 1e-6
             && let (Some(dv), Some(blocks_ref)) = (view.as_ref(), ctx.blocks.as_deref())
         {
-            raycast_voxels(
+            sweep_uav_voxel_impact(
                 dv,
                 blocks_ref,
-                Some(&ctx.tick_broken.0),
+                &ctx.tick_broken.0,
                 prev,
+                pos,
                 seg_dir,
                 seg_len,
+                impact_radius_f64,
             )
         } else {
             None
@@ -5243,7 +5669,7 @@ fn step_launchers_and_uavs(
                     }
                 }
                 UavFlightDynamics::Quad(q) => {
-                    let min_spd = q.params.impact_detonate_min_speed_mps.max(4.0);
+                    let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
                     if uav.spec_id == ITEM_ID_FPV_QUAD_10
                         && q.warhead_armed
                         && !uav.payload_id.is_empty()
@@ -5327,7 +5753,7 @@ fn step_launchers_and_uavs(
                         }
                     }
                     UavFlightDynamics::Quad(q) => {
-                        let min_spd = q.params.impact_detonate_min_speed_mps.max(4.0);
+                        let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
                         if uav.spec_id == ITEM_ID_FPV_QUAD_10
                             && q.warhead_armed
                             && !uav.payload_id.is_empty()
@@ -5425,11 +5851,10 @@ fn step_launchers_and_uavs(
             let Some(vspec) = ctx.veh_catalog.get(&v_ro.spec_id) else {
                 continue;
             };
-            let Some(geo) = ctx.veh_catalog.geo(&v_ro.spec_id) else {
+            let Some(bones) = vehicle_bones_cache.get(&v_ent) else {
                 continue;
             };
-            let bones = compute_vehicle_bones(geo, vspec, v_ro);
-            if let Some((t_hit, normal)) = first_vehicle_surface_hit(vspec, &bones, prev, seg_dir) {
+            if let Some((t_hit, normal)) = first_vehicle_surface_hit(vspec, bones, prev, seg_dir) {
                 let t = f64::from(t_hit);
                 if t <= probe_dist && hit_veh.as_ref().is_none_or(|(_, _, bt, _)| t < *bt) {
                     hit_veh = Some((v_ent, v_ro.id, t, normal));
@@ -5929,7 +6354,7 @@ fn uav_post_tick_sync(
         );
     }
 
-    // Update StrategicCameraView center dynamically while operator watches live UAV camera.
+    // Update StrategicCameraView center only when crossing the 2-chunk hysteresis deadband.
     let live_pairs: Vec<(Entity, u32)> = registry
         .live_cameras
         .iter()
@@ -5939,17 +6364,24 @@ fn uav_post_tick_sync(
         if let Some(uav) = registry.find_uav(uav_id) {
             let focus = uav.ground_lock_pos.unwrap_or_else(|| uav.pos());
             let sec = SectionPos::from(bevy_math::DVec3::new(focus.x, 0.0, focus.z));
-            commands.entity(player).insert((
-                StrategicCameraView {
-                    center: SectionPos::new(
-                        sec.x.clamp(-1_875_000, 1_875_000),
-                        0,
-                        sec.z.clamp(-1_875_000, 1_875_000),
-                    ),
-                    radius: 10,
-                },
-                UavCameraStreamActive,
-            ));
+            let cx = sec.x.clamp(-1_875_000, 1_875_000);
+            let cz = sec.z.clamp(-1_875_000, 1_875_000);
+            let needs_update = registry
+                .last_stream_chunk
+                .get(&player)
+                .is_none_or(|&(px, pz)| {
+                    (cx - px).abs().max((cz - pz).abs()) >= UAV_CAMERA_STREAM_HYSTERESIS_CHUNKS
+                });
+            if needs_update {
+                registry.last_stream_chunk.insert(player, (cx, cz));
+                commands.entity(player).insert((
+                    StrategicCameraView {
+                        center: SectionPos::new(cx, 0, cz),
+                        radius: UAV_CAMERA_STREAM_RADIUS,
+                    },
+                    UavCameraStreamActive,
+                ));
+            }
         }
     }
 
@@ -5995,7 +6427,8 @@ fn uav_post_tick_sync(
     for uav in &mut registry.active_uavs {
         if let Some(track) = uav.fiber_track.as_ref()
             && !sessions.is_empty()
-            && (due_10hz || uav.fiber_sync_dirty)
+            && (uav.fiber_sync_dirty
+                || (due_10hz && !track.snapped && uav.vel().length_squared() > 0.01))
         {
             broadcast_sector0(
                 &mut packets,
@@ -6080,11 +6513,22 @@ fn uav_post_tick_sync(
                 grenade_spoon_popped: spoon_popped,
             });
         }
-        broadcast_sector0(
-            &mut packets,
-            sessions.iter().copied(),
-            &ServerMessage::PeerUavVisualSync(PeerUavVisualSyncMsg { peers }),
-        );
+        let any_interesting = peers.iter().any(|p| {
+            p.operator_live
+                || p.goggles_worn
+                || p.goggles_down
+                || p.grenade_pin_pulled
+                || p.grenade_spoon_popped
+                || !p.held_item_id.is_empty()
+        });
+        if any_interesting || registry.prev_peer_visual_non_empty || immediate_peer_sync {
+            registry.prev_peer_visual_non_empty = any_interesting;
+            broadcast_sector0(
+                &mut packets,
+                sessions.iter().copied(),
+                &ServerMessage::PeerUavVisualSync(PeerUavVisualSyncMsg { peers }),
+            );
+        }
     }
 }
 
@@ -6254,6 +6698,50 @@ pub(crate) fn resolve_projectile_against_uavs(
                     max_crater_depth_override: Some(0),
                 });
                 mark_atlas_dirty_for_blast(map_atlas, uav_pos, w.blast_power);
+                true
+            } else if !uav.payload_id.is_empty()
+                && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
+            {
+                if let Some(profile) = ord.fragments.as_ref() {
+                    let frag_shell = ordnance_to_shell_def(ord, 20.0);
+                    crate::ballistics_plugin::spawn_fragment_burst_entries(
+                        next_ids,
+                        &frag_shell,
+                        profile,
+                        0,
+                        uav.team_id,
+                        uav_pos,
+                        norm,
+                        true,
+                        None,
+                        seed ^ u64::from(uav.uav_id),
+                        spawned_fragments,
+                    );
+                }
+                let tnt_blast = (ord.explosive_mass_kg * ord.blast_energy_frac).max(0.015);
+                let source_kind = match ord.kind {
+                    OrdnanceKind::FragGrenade => BLAST_SOURCE_GRENADE_BLAST,
+                    OrdnanceKind::DropMunition if ord.id == ITEM_ID_VOG_17_DROP => {
+                        BLAST_SOURCE_GRENADE_BLAST
+                    }
+                    _ => BLAST_SOURCE_EXPLOSION,
+                };
+                explosions.write(ExplosionRequest {
+                    center: uav_pos,
+                    in_dir: seg_dir.as_vec3(),
+                    seed: seed ^ u64::from(uav.uav_id),
+                    blast_power: ord.blast_power,
+                    blast_radius_m: ord.blast_radius_m,
+                    max_crater_depth: 0,
+                    exclude_player: None,
+                    tnt_eq_kg_override: Some(tnt_blast),
+                    blast_source_kind: source_kind,
+                    overpressure_plate_max_mm: 0.0,
+                    overpressure_reach_m: 0.0,
+                    spawn_fuel_fire_count: 0,
+                    max_crater_depth_override: Some(0),
+                });
+                mark_atlas_dirty_for_blast(map_atlas, uav_pos, ord.blast_power);
                 true
             } else {
                 false
@@ -6447,6 +6935,8 @@ pub(crate) fn spawn_strike_uav_for_command(
         rth_latched: false,
         fiber_sync_dirty: false,
         flight_tick: 0,
+        cached_occ_op: 0,
+        cached_occ_tick: u32::MAX,
     };
     if !sessions.is_empty() {
         broadcast_sector0(
@@ -6705,5 +7195,115 @@ mod tests {
             left_fw.yaw_rad,
             left_fw.roll_rad
         );
+    }
+
+    #[test]
+    fn fiber_node_grounded_cache_and_los_skip() {
+        let mut track = FiberFilamentTrack {
+            snapped: false,
+            total_length_m: 30.0,
+            tension_01: 0.1,
+            nodes: vec![[0.0, 0.02, 0.0], [15.0, 0.5, 0.0]],
+            grounded: vec![true, false],
+        };
+        // First pass scans the ungrounded node and settles it onto ground (`y = 0.02`).
+        let (moved1, scans1) =
+            step_fiber_node_ground_drape(&mut track, DVec3::new(40.0, 5.0, 0.0), 0.05, |_| 0.0);
+        assert!(moved1);
+        assert_eq!(scans1, 1);
+        assert!(
+            track.grounded[1],
+            "node touching ground must be flagged grounded"
+        );
+        // Second pass skips scanning the grounded node completely (`scans == 0`).
+        let (moved2, scans2) =
+            step_fiber_node_ground_drape(&mut track, DVec3::new(40.0, 5.0, 0.0), 0.05, |_| 0.0);
+        assert!(!moved2);
+        assert_eq!(scans2, 0, "grounded fiber nodes must not rescan terrain");
+
+        // Verify fiber-optic UAV skips RF LOS occlusion completely while RF UAV caches for 5 ticks.
+        let cat = UavCatalog::load_default();
+        let spec = cat.get_uav(ITEM_ID_FPV_QUAD_10).unwrap();
+        let mut uav = ActiveUav {
+            uav_id: 1,
+            owner_launcher_id: 0,
+            owner_entity: None,
+            owner_entity_id: 0,
+            team_id: TEAM_FRIENDLY,
+            spec_id: spec.id.clone(),
+            payload_id: String::new(),
+            dynamics: UavFlightDynamics::Quad(QuadUavState::from_spec(
+                spec,
+                DVec3::new(200.0, 10.0, 0.0),
+                0.0,
+                true,
+            )),
+            launch_origin: DVec3::ZERO,
+            gimbal_yaw_rad: 0.0,
+            gimbal_pitch_rad: 0.0,
+            zoom_index: 0,
+            sensor_mode: 0,
+            ground_lock_pos: None,
+            nadir_mode: false,
+            optical_lock_vehicle_id: 0,
+            optical_lock_point: None,
+            gimbal_destroyed: false,
+            fire_timer_s: None,
+            remaining_drops: 0,
+            operator_live: None,
+            link_q: 1.0,
+            jammer_intensity: 0.0,
+            last_sent_link_q: 1.0,
+            last_fpv_input: None,
+            hit_zones: Vec::new(),
+            fiber_track: Some(track),
+            rth_latched: false,
+            fiber_sync_dirty: false,
+            flight_tick: 1,
+            cached_occ_op: 0,
+            cached_occ_tick: u32::MAX,
+        };
+        let mut calls = 0_usize;
+        let occ_fiber =
+            compute_cached_operator_occlusion(&mut uav, true, DVec3::ZERO, 1000.0, |_, _| {
+                calls += 1;
+                9
+            });
+        assert_eq!(occ_fiber, 0);
+        assert_eq!(
+            calls, 0,
+            "fiber-optic UAV must skip RF LOS occlusion raycast"
+        );
+
+        // RF UAV computes on first tick, reuses cache on ticks 2..5, recomputes on tick 6.
+        uav.cached_occ_tick = u32::MAX;
+        assert_eq!(
+            compute_cached_operator_occlusion(&mut uav, false, DVec3::ZERO, 1000.0, |_, _| {
+                calls += 1;
+                4
+            }),
+            4
+        );
+        assert_eq!(calls, 1);
+        for t in 2..=5 {
+            uav.flight_tick = t;
+            assert_eq!(
+                compute_cached_operator_occlusion(&mut uav, false, DVec3::ZERO, 1000.0, |_, _| {
+                    calls += 1;
+                    99
+                }),
+                4
+            );
+        }
+        assert_eq!(calls, 1, "RF LOS must remain cached for 5 ticks");
+        uav.flight_tick = 6;
+        assert_eq!(
+            compute_cached_operator_occlusion(&mut uav, false, DVec3::ZERO, 1000.0, |_, _| {
+                calls += 1;
+                7
+            }),
+            7
+        );
+        assert_eq!(calls, 2);
     }
 }
