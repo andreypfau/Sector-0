@@ -856,9 +856,13 @@ fn step_dive_pn_kinematics(
             {
                 state.dive_aligned = true;
             } else {
-                let min_standoff = ((v_horiz * v_horiz / lat_max) * 2.2).max(145.0);
-                if r_horiz >= min_standoff || cos_horiz >= 0.65 || state.phase_time_s >= 2.0 {
+                let r_turn = (v_horiz * v_horiz) / lat_max.max(1.0);
+                let min_standoff = (r_turn * 2.15).max(145.0);
+                if r_horiz >= min_standoff || cos_horiz >= 0.65 {
                     state.dive_turn_committed = true;
+                } else if r_horiz < r_turn * 1.45 && cos_horiz < 0.72 {
+                    // Break out of any tight capture circle inside 1.45 * R_turn before re-entering dive.
+                    state.dive_turn_committed = false;
                 }
                 let aim_h = DVec3::new(r.x / r_horiz.max(1.0), 0.0, r.z / r_horiz.max(1.0));
                 let fwd_h = DVec3::new(
@@ -872,7 +876,7 @@ fn step_dive_pn_kinematics(
                 } else {
                     let tang = DVec3::new(-aim_h.z, 0.0, aim_h.x);
                     let tang_sign = if tang.dot(fwd_h) >= 0.0 { 1.0 } else { -1.0 };
-                    (-aim_h * 0.55 + tang * (0.835 * tang_sign)).normalize()
+                    (-aim_h * 0.78 + tang * (0.625 * tang_sign)).normalize()
                 };
                 let sin_turn = if steer_h.dot(fwd_h) < 0.0 {
                     if steer_h.dot(left_h) >= 0.0 {

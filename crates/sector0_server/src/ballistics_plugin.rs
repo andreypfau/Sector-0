@@ -43,8 +43,8 @@ use sector0_vehicle_physics::spawn_detached_turret;
 
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{
-    ExplosionRequest, SectorRestoreJournalRes, TickBrokenBlocks, VoxelRayHit,
-    classify_block_strength, is_full_cube_decal_host, raycast_voxels,
+    BlastWaveNotification, ExplosionRequest, SectorRestoreJournalRes, TickBrokenBlocks,
+    VoxelRayHit, classify_block_strength, is_full_cube_decal_host, raycast_voxels,
 };
 use crate::ew_jammer_plugin::{EwJammerObb, EwJammerRegistry, ray_hit_jammer_obb};
 use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
@@ -56,6 +56,7 @@ use crate::npc_plugin::{
     shell_can_hit_dead_corpse,
 };
 use crate::proving_ground::GROUND_SURFACE_Y;
+use crate::uav_plugin::{UavCatalog, UavRegistry, resolve_projectile_against_uavs};
 use crate::vehicle_plugin::{
     NextIds, SmokeCloudEntry, SmokeClouds, Vehicle, VehicleCatalog, VehicleOccupant,
     compute_vehicle_bones,
@@ -184,6 +185,7 @@ pub struct PendingBackblast {
     pub max_infantry_dmg: f32,
     pub block_break_range_m: f32,
     pub intensity: f32,
+    pub blast_source_kind: u8,
 }
 
 impl PendingBackblast {
@@ -242,6 +244,7 @@ impl PendingBackblast {
             } else {
                 1.0
             },
+            blast_source_kind: BLAST_SOURCE_BACKBLAST,
         })
     }
 }
@@ -664,6 +667,7 @@ fn process_backblasts(
     mut sets: MessageWriter<BlockSetRequest>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut blast_waves: MessageWriter<BlastWaveNotification>,
     mut tick_seq: Local<u32>,
 ) {
     *tick_seq = tick_seq.wrapping_add(1);
@@ -855,11 +859,19 @@ fn process_backblasts(
                 tnt_eq_kg: bb_tnt,
                 dir: dir_unit.to_array(),
                 directivity: 0.85,
-                source_kind: BLAST_SOURCE_BACKBLAST,
+                source_kind: bb.blast_source_kind,
                 max_radius_m: 60.0,
                 emitted_tick: *tick_seq,
             }),
         );
+        blast_waves.write(BlastWaveNotification {
+            origin: bb.origin,
+            tnt_eq_kg: bb_tnt,
+            dir: dir_unit,
+            directivity: 0.85,
+            source_kind: bb.blast_source_kind,
+            max_radius_m: 60.0,
+        });
     }
 }
 
@@ -1264,7 +1276,7 @@ fn enforce_fragment_pool_cap(projectiles: &mut Vec<ActiveProjectile>, incoming_c
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_fragment_burst_entries(
+pub(crate) fn spawn_fragment_burst_entries(
     next_ids: &mut NextIds,
     shell: &ShellDef,
     profile: &FragmentProfileDef,
@@ -1466,6 +1478,7 @@ fn mark_atlas_crater_dirty(atlas: &mut MapSurfaceAtlas, center: glam::DVec3, bla
 #[allow(clippy::too_many_arguments)]
 fn emit_shell_explosion(
     explosions: &mut MessageWriter<ExplosionRequest>,
+    blast_waves: &mut MessageWriter<BlastWaveNotification>,
     map_atlas: Option<&mut MapSurfaceAtlas>,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     sessions: &[PlayerSession],
@@ -1498,6 +1511,7 @@ fn emit_shell_explosion(
         } else {
             0.25
         };
+        let max_radius_m = explosion_blast_max_radius_m(tnt_eq_kg);
         broadcast_sector0(
             packets,
             sessions.iter().copied(),
@@ -1507,10 +1521,18 @@ fn emit_shell_explosion(
                 dir: [0.0, 1.0, 0.0],
                 directivity: 0.0,
                 source_kind: BLAST_SOURCE_EXPLOSION,
-                max_radius_m: explosion_blast_max_radius_m(tnt_eq_kg),
+                max_radius_m,
                 emitted_tick,
             }),
         );
+        blast_waves.write(BlastWaveNotification {
+            origin: center,
+            tnt_eq_kg,
+            dir: glam::Vec3::Y,
+            directivity: 0.0,
+            source_kind: BLAST_SOURCE_EXPLOSION,
+            max_radius_m,
+        });
     }
 }
 
@@ -1634,6 +1656,9 @@ pub struct BallisticsAuxParams<'w> {
     smoke_clouds: Option<ResMut<'w, SmokeClouds>>,
     guided_timer: Option<ResMut<'w, GuidedUpdateTimer>>,
     ew_jammers: Option<ResMut<'w, EwJammerRegistry>>,
+    uavs: Option<ResMut<'w, UavRegistry>>,
+    uav_catalog: Option<Res<'w, UavCatalog>>,
+    blast_waves: MessageWriter<'w, BlastWaveNotification>,
 }
 
 fn jammer_projectile_damage(caliber_mm: f32) -> f32 {
@@ -2290,6 +2315,30 @@ pub fn step_projectiles(
             }
         }
 
+        let uav_stop = tv.min(tw).min(tp).min(tn).min(seg_len);
+        if let (Some(uav_reg), Some(uav_cat)) =
+            (aux.uavs.as_deref_mut(), aux.uav_catalog.as_deref())
+            && resolve_projectile_against_uavs(
+                uav_reg,
+                uav_cat,
+                &mut next_ids,
+                proj.state.prev_pos,
+                seg_dir,
+                uav_stop,
+                proj.shell.caliber_mm,
+                proj.id,
+                proj.seed,
+                &mut spawned_fragments,
+                &mut explosions,
+                aux.map_atlas.as_deref_mut(),
+                &mut packets,
+                &sessions,
+            )
+        {
+            proj.state.alive = false;
+            continue;
+        }
+
         if tv <= tw && tv <= tp && tv <= tn && tv.is_finite() {
             if let Some((veh_idx, t_hit, norm)) = best_vehicle {
                 let veh_entity = cached_vehicles[veh_idx].entity;
@@ -2542,6 +2591,7 @@ pub fn step_projectiles(
                                 }
                                 emit_shell_explosion(
                                     &mut explosions,
+                                    &mut aux.blast_waves,
                                     aux.map_atlas.as_deref_mut(),
                                     &mut packets,
                                     &sessions,
@@ -2627,6 +2677,7 @@ pub fn step_projectiles(
                 {
                     emit_shell_explosion(
                         &mut explosions,
+                        &mut aux.blast_waves,
                         aux.map_atlas.as_deref_mut(),
                         &mut packets,
                         &sessions,
@@ -2706,6 +2757,7 @@ pub fn step_projectiles(
                 {
                     emit_shell_explosion(
                         &mut explosions,
+                        &mut aux.blast_waves,
                         aux.map_atlas.as_deref_mut(),
                         &mut packets,
                         &sessions,
@@ -2755,6 +2807,7 @@ pub fn step_projectiles(
             {
                 emit_shell_explosion(
                     &mut explosions,
+                    &mut aux.blast_waves,
                     aux.map_atlas.as_deref_mut(),
                     &mut packets,
                     &sessions,

@@ -19,6 +19,7 @@ pub mod npc_plugin;
 pub mod proving_ground;
 pub mod radio_plugin;
 pub mod radio_udp;
+pub mod uav_plugin;
 pub mod vehicle_plugin;
 
 use bevy_app::{App, Plugin};
@@ -36,6 +37,7 @@ use net_bridge::Sector0NetBridgePlugin;
 use npc_plugin::Sector0NpcPlugin;
 use proving_ground::Sector0ProvingGroundPlugin;
 use radio_plugin::Sector0RadioPlugin;
+use uav_plugin::Sector0UavPlugin;
 use vehicle_plugin::Sector0VehiclePlugin;
 
 pub(crate) fn add_dimension_scoped_plugin<P: Plugin + Clone>(
@@ -65,6 +67,7 @@ impl Plugin for Sector0ServerPlugin {
             Sector0EwJammerPlugin,
             Sector0GrenadePlugin,
             Sector0RadioPlugin,
+            Sector0UavPlugin,
             Sector0NpcPlugin,
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,

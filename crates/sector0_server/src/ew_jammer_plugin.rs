@@ -691,7 +691,7 @@ fn raycast_vehicle_surface(
     best
 }
 
-fn ray_aabb_with_normal(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<(f32, Vec3)> {
+pub(crate) fn ray_aabb_with_normal(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<(f32, Vec3)> {
     let mut t_enter = f32::NEG_INFINITY;
     let mut t_exit = f32::INFINITY;
     let mut hit_axis: Option<(usize, f32)> = None;

@@ -131,6 +131,18 @@ pub struct ExplosionRequest {
     pub max_crater_depth_override: Option<i32>,
 }
 
+/// Internal server notification emitted whenever an external `BlastWaveEventMsg` fires,
+/// allowing systems such as UAV operator concussion checks to react in the same tick.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct BlastWaveNotification {
+    pub origin: glam::DVec3,
+    pub tnt_eq_kg: f32,
+    pub dir: glam::Vec3,
+    pub directivity: f32,
+    pub source_kind: u8,
+    pub max_radius_m: f32,
+}
+
 impl Default for ExplosionRequest {
     fn default() -> Self {
         Self {
@@ -161,6 +173,7 @@ impl Plugin for Sector0DestructPlugin {
             sub_app.init_resource::<TickBrokenBlocks>();
             sub_app.init_resource::<ActiveFuelFirePatches>();
             sub_app.add_message::<ExplosionRequest>();
+            sub_app.add_message::<BlastWaveNotification>();
             sub_app.add_systems(FixedPreUpdate, clear_tick_broken_blocks);
             sub_app.add_systems(
                 FixedUpdate,
@@ -517,7 +530,7 @@ type SplashPlayerQuery<'w, 's> = Query<
     (With<Player>, Without<VehicleOccupant>),
 >;
 
-fn count_occluding_voxels(
+pub(crate) fn count_occluding_voxels(
     view: &DimensionView<'_>,
     blocks: &Blocks,
     tick_broken: &HashSet<[i32; 3]>,
@@ -675,6 +688,7 @@ pub(crate) struct ExplosionAuxParams<'w, 's> {
     vehicles: Query<'w, 's, (Entity, &'static mut Vehicle)>,
     seated_players: Query<'w, 's, (Entity, &'static Owner, &'static VehicleOccupant), With<Player>>,
     fuel_fires: ResMut<'w, ActiveFuelFirePatches>,
+    blast_waves: MessageWriter<'w, BlastWaveNotification>,
 }
 
 fn explosion_hash_unit(seed: u64, salt: u64) -> f64 {
@@ -976,6 +990,7 @@ pub(crate) fn process_explosions(
 
         if let Some(tnt_eq_kg) = req.tnt_eq_kg_override.filter(|w| w.is_finite() && *w > 0.0) {
             if req.center.is_finite() {
+                let max_radius_m = explosion_blast_max_radius_m(tnt_eq_kg);
                 broadcast_sector0(
                     &mut packets,
                     sessions.iter().copied(),
@@ -985,10 +1000,18 @@ pub(crate) fn process_explosions(
                         dir: [0.0, 1.0, 0.0],
                         directivity: 0.0,
                         source_kind: req.blast_source_kind,
-                        max_radius_m: explosion_blast_max_radius_m(tnt_eq_kg),
+                        max_radius_m,
                         emitted_tick,
                     }),
                 );
+                aux.blast_waves.write(BlastWaveNotification {
+                    origin: req.center,
+                    tnt_eq_kg,
+                    dir: glam::Vec3::Y,
+                    directivity: 0.0,
+                    source_kind: req.blast_source_kind,
+                    max_radius_m,
+                });
             }
 
             if (tnt_eq_kg >= 5.0 || req.overpressure_plate_max_mm > 0.0)
