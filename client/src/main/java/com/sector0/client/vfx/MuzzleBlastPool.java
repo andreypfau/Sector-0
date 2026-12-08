@@ -27,6 +27,8 @@ public final class MuzzleBlastPool {
 	public static final int MAX_SHOCKWAVES = 64;
 	public static final int MAX_SPARKS = 800;
 	public static final int MAX_INSTANT_TRACERS = 64;
+	public static final int MAX_VAPOR_TRAILS = 96;
+	public static final float SMALL_ARMS_VAPOR_TRAIL_LIFETIME_S = 0.14f;
 	public static final int MAX_TRACK_MARKS = 480;
 	public static final int MAX_BLOOD_DECALS = 320;
 	public static final int MAX_BULLET_HOLES = 256;
@@ -357,12 +359,21 @@ public final class MuzzleBlastPool {
 		private float vz;
 		private final float lifetimeS;
 		private final int coreRgb;
+		private final float sizeScale;
 		private float ageS;
 
 		SparkStreak(
 			double x, double y, double z,
 			float vx, float vy, float vz,
 			float lifetimeS, int coreRgb
+		) {
+			this(x, y, z, vx, vy, vz, lifetimeS, coreRgb, 1.0f);
+		}
+
+		SparkStreak(
+			double x, double y, double z,
+			float vx, float vy, float vz,
+			float lifetimeS, int coreRgb, float sizeScale
 		) {
 			this.prevX = x;
 			this.prevY = y;
@@ -375,6 +386,7 @@ public final class MuzzleBlastPool {
 			this.vz = vz;
 			this.lifetimeS = lifetimeS;
 			this.coreRgb = coreRgb & 0x00FFFFFF;
+			this.sizeScale = Math.clamp(Float.isFinite(sizeScale) ? sizeScale : 1.0f, 0.10f, 2.0f);
 		}
 
 		public double prevX() { return prevX; }
@@ -389,6 +401,47 @@ public final class MuzzleBlastPool {
 		public float ageS() { return ageS; }
 		public float lifetimeS() { return lifetimeS; }
 		public int coreRgb() { return coreRgb; }
+		public float sizeScale() { return sizeScale; }
+	}
+
+	public static final class SmallArmsVaporTrail {
+		private final double x0;
+		private final double y0;
+		private final double z0;
+		private final double x1;
+		private final double y1;
+		private final double z1;
+		private final boolean tracer;
+		private final int rgb;
+		private final float lifetimeS;
+		private float ageS;
+
+		SmallArmsVaporTrail(
+			double x0, double y0, double z0,
+			double x1, double y1, double z1,
+			boolean tracer, int rgb, float lifetimeS
+		) {
+			this.x0 = x0;
+			this.y0 = y0;
+			this.z0 = z0;
+			this.x1 = x1;
+			this.y1 = y1;
+			this.z1 = z1;
+			this.tracer = tracer;
+			this.rgb = rgb & 0x00FFFFFF;
+			this.lifetimeS = Math.max(0.04f, lifetimeS);
+		}
+
+		public double x0() { return x0; }
+		public double y0() { return y0; }
+		public double z0() { return z0; }
+		public double x1() { return x1; }
+		public double y1() { return y1; }
+		public double z1() { return z1; }
+		public boolean isTracer() { return tracer; }
+		public int rgb() { return rgb; }
+		public float ageS() { return ageS; }
+		public float lifetimeS() { return lifetimeS; }
 	}
 
 	public static final class BlowoutJet {
@@ -788,6 +841,7 @@ public final class MuzzleBlastPool {
 	private final ArrayDeque<SparkStreak> sparkStreaks = new ArrayDeque<>(MAX_SPARKS);
 	private final Map<Integer, BlowoutJet> blowoutJets = new LinkedHashMap<>();
 	private final ArrayDeque<InstantTracer> instantTracers = new ArrayDeque<>(MAX_INSTANT_TRACERS);
+	private final ArrayDeque<SmallArmsVaporTrail> smallArmsVaporTrails = new ArrayDeque<>(MAX_VAPOR_TRAILS);
 	private final ArrayDeque<TrackMark> trackMarks = new ArrayDeque<>(MAX_TRACK_MARKS);
 	private final ArrayDeque<BloodDecal> bloodDecals = new ArrayDeque<>(MAX_BLOOD_DECALS);
 	private final ArrayDeque<BulletHoleDecal> bulletHoleDecals = new ArrayDeque<>(MAX_BULLET_HOLES);
@@ -950,6 +1004,73 @@ public final class MuzzleBlastPool {
 			SpriteKind.WISP,
 			isSupp ? 0.85f : 0.55f
 		);
+
+		// Compact small-arms propellant muzzle sparks (6-8 bright orange-gold unsuppressed, 1-2 faint embers suppressed)
+		Vector3f refUp = Math.abs(dir.y) > 0.92f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f right = dir.cross(refUp, new Vector3f()).normalize();
+		Vector3f up = right.cross(dir, new Vector3f()).normalize();
+		int sparkCount = isSupp ? (1 + (Math.floorMod(rngCounter, 2))) : (6 + Math.floorMod(rngCounter, 3));
+		for (int i = 0; i < sparkCount; i++) {
+			float spreadR;
+			float spreadU;
+			if (!isSupp && style == MuzzleFlashStyle.AK12_BRAKE_SIDE_FINS && i < 2) {
+				// Side-port brake spark venting slightly wider left/right
+				spreadR = (i == 0 ? -1.0f : 1.0f) * (0.48f + nextUnitFloat() * 0.25f);
+				spreadU = (nextUnitFloat() - 0.5f) * 0.26f;
+			} else {
+				float cone = isSupp ? 0.22f : 0.38f;
+				spreadR = (nextUnitFloat() - 0.5f) * 2.0f * cone;
+				spreadU = (nextUnitFloat() - 0.45f) * 2.0f * cone;
+			}
+			float sx = dir.x + right.x * spreadR + up.x * spreadU;
+			float sy = dir.y + right.y * spreadR + up.y * spreadU;
+			float sz = dir.z + right.z * spreadR + up.z * spreadU;
+			float inv = 1.0f / (float) Math.max(Math.sqrt(sx * sx + sy * sy + sz * sz), 1e-4);
+			float spd = isSupp ? (4.5f + nextUnitFloat() * 4.0f) : (10.5f + nextUnitFloat() * 10.5f);
+			float sparkLife = isSupp ? (0.06f + nextUnitFloat() * 0.05f) : (0.06f + nextUnitFloat() * 0.07f);
+			int sparkRgb = isSupp ? 0xE07422 : ((i % 3 == 0) ? 0xFFF2AA : ((i & 1) == 0 ? 0xFFAE34 : 0xFF7E1C));
+			float sparkScale = isSupp ? 0.18f : 0.22f;
+			pushBounded(sparkStreaks, new SparkStreak(
+				ox + dir.x * 0.04, oy + dir.y * 0.04, oz + dir.z * 0.04,
+				sx * inv * spd, sy * inv * spd, sz * inv * spd,
+				sparkLife, sparkRgb, sparkScale
+			), MAX_SPARKS);
+		}
+	}
+
+	/**
+	 * Spawns a crisp short-lived fading small-arms ballistic air-vapor / close-range tracer trail from
+	 * muzzle to impact so close-range instant-hit shots visually read across the air.
+	 */
+	public void spawnSmallArmsVaporTrail(
+		double x0, double y0, double z0,
+		double x1, double y1, double z1,
+		boolean isTracer,
+		int ammoId
+	) {
+		if (!Double.isFinite(x0) || !Double.isFinite(y0) || !Double.isFinite(z0)
+			|| !Double.isFinite(x1) || !Double.isFinite(y1) || !Double.isFinite(z1)) {
+			return;
+		}
+		double dx = x1 - x0;
+		double dy = y1 - y0;
+		double dz = z1 - z0;
+		double distSq = dx * dx + dy * dy + dz * dz;
+		if (distSq < 0.15 * 0.15) {
+			return;
+		}
+		double dist = Math.sqrt(distSq);
+		double leadOffset = Math.min(0.35, dist * 0.30);
+		double invDist = 1.0 / dist;
+		double sx = x0 + dx * invDist * leadOffset;
+		double sy = y0 + dy * invDist * leadOffset;
+		double sz = z0 + dz * invDist * leadOffset;
+		int rgb = isTracer
+			? (ammoId == 3 ? 0x42FF68 : (ammoId == 7 ? 0xFF4828 : 0xFFE680))
+			: 0xE4ECF2;
+		pushBounded(smallArmsVaporTrails, new SmallArmsVaporTrail(
+			sx, sy, sz, x1, y1, z1, isTracer, rgb, SMALL_ARMS_VAPOR_TRAIL_LIFETIME_S
+		), MAX_VAPOR_TRAILS);
 	}
 
 	/**
@@ -2021,13 +2142,21 @@ public final class MuzzleBlastPool {
 	}
 
 	public void spawnSpark(double x, double y, double z, float vx, float vy, float vz, float lifetimeS, int coreRgb) {
+		spawnSpark(x, y, z, vx, vy, vz, lifetimeS, coreRgb, 1.0f);
+	}
+
+	public void spawnSpark(
+		double x, double y, double z,
+		float vx, float vy, float vz,
+		float lifetimeS, int coreRgb, float sizeScale
+	) {
 		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
 			return;
 		}
 		pushBounded(sparkStreaks, new SparkStreak(
 			x, y, z,
 			finiteOrZero(vx), finiteOrZero(vy), finiteOrZero(vz),
-			Math.max(0.08f, lifetimeS), coreRgb
+			Math.max(0.04f, lifetimeS), coreRgb, sizeScale
 		), MAX_SPARKS);
 	}
 
@@ -2158,6 +2287,15 @@ public final class MuzzleBlastPool {
 			t.ageS += dt;
 			if (t.ageS >= t.lifetimeS) {
 				tracerIt.remove();
+			}
+		}
+
+		Iterator<SmallArmsVaporTrail> vaporIt = smallArmsVaporTrails.iterator();
+		while (vaporIt.hasNext()) {
+			SmallArmsVaporTrail vt = vaporIt.next();
+			vt.ageS += dt;
+			if (vt.ageS >= vt.lifetimeS) {
+				vaporIt.remove();
 			}
 		}
 
@@ -2358,7 +2496,8 @@ public final class MuzzleBlastPool {
 			|| !shockwaveRings.isEmpty()
 			|| !sparkStreaks.isEmpty()
 			|| !blowoutJets.isEmpty()
-			|| !instantTracers.isEmpty();
+			|| !instantTracers.isEmpty()
+			|| !smallArmsVaporTrails.isEmpty();
 	}
 
 	public List<MuzzleFlash> muzzleFlashes() {
@@ -2379,6 +2518,10 @@ public final class MuzzleBlastPool {
 
 	public List<InstantTracer> instantTracers() {
 		return List.copyOf(instantTracers);
+	}
+
+	public List<SmallArmsVaporTrail> smallArmsVaporTrails() {
+		return List.copyOf(smallArmsVaporTrails);
 	}
 
 	public List<TrackMark> trackMarks() {
@@ -2415,6 +2558,7 @@ public final class MuzzleBlastPool {
 		sparkStreaks.clear();
 		blowoutJets.clear();
 		instantTracers.clear();
+		smallArmsVaporTrails.clear();
 		trackMarks.clear();
 		bloodDecals.clear();
 		bulletHoleDecals.clear();

@@ -1859,8 +1859,8 @@ public final class Sector0Keybinds {
 			return false;
 		}
 
-		// Feed mouse look delta into weapon weight lag
-		if (hasLastPlayerLook) {
+		// Feed mouse look delta into weapon weight lag only when 1P render loop isn't already stepping per-frame
+		if (hasLastPlayerLook && !ws.isRenderFrameDriven(System.nanoTime())) {
 			float dYaw = player.getYRot() - lastPlayerYawDeg;
 			float dPitch = player.getXRot() - lastPlayerPitchDeg;
 			float ergo = 58.0f;
@@ -1878,8 +1878,22 @@ public final class Sector0Keybinds {
 		ItemStack mainStack = player.getMainHandItem();
 		String mainId = WeaponAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
 		String heldWeaponId = WeaponAssetRegistry.isWeaponId(mainId) ? mainId : "";
-		String[] nbtAtt = heldWeaponId.isEmpty() ? null : WeaponAssetRegistry.readWeaponAttachmentsFromNbt(mainStack, catalog);
-		ws.syncHeldItemFromPlayer(heldWeaponId, nbtAtt);
+		if (!heldWeaponId.isEmpty()) {
+			String[] nbtAtt = WeaponAssetRegistry.readWeaponAttachmentsFromNbt(mainStack, catalog);
+			int nbtChamber = WeaponAssetRegistry.readWeaponChamberAmmoId(mainStack);
+			int nbtMagCnt = WeaponAssetRegistry.readMagRounds(mainStack).length;
+			String magIdNbt = nbtAtt[AttachSlotKind.MAG.index()];
+			int nbtMagCap = catalog.attachment(magIdNbt).map(a -> a.capacity()).orElse(30);
+			boolean nbtBoltOpen = WeaponAssetRegistry.readWeaponBoltOpen(mainStack);
+			int nbtFireMode = WeaponAssetRegistry.readWeaponFireModeTag(mainStack);
+			int heldSlot = player.getInventory().getSelectedSlot();
+			long itemNonce = WeaponAssetRegistry.readItemNonce(mainStack);
+			ws.syncHeldItemFromPlayer(
+				heldWeaponId, nbtAtt, nbtChamber, nbtMagCnt, nbtMagCap, nbtBoltOpen, nbtFireMode, heldSlot, itemNonce
+			);
+		} else {
+			ws.syncHeldItemFromPlayer("", null);
+		}
 
 		// Infantry NVG toggle (K on foot)
 		if (weaponInfantryNvg != null && weaponInfantryNvg.consumeClick()) {
@@ -1973,8 +1987,21 @@ public final class Sector0Keybinds {
 
 		boolean lmbNow = rawLmb || lmbClicked;
 		boolean rmbNow = rawRmb || rmbClicked;
-		boolean sprinting = player.isSprinting() || (client.options.keySprint.isDown() && horizMps > 3.5);
-		ws.setSprintActive(sprinting && !rmbNow && !ws.isCustomizeMode());
+		// Always block vanilla F offhand swap while holding a two-handed firearm
+		boolean swapOffhandPressed = false;
+		while (client.options.keySwapOffhand.consumeClick()) {
+			swapOffhandPressed = true;
+		}
+		client.options.keySwapOffhand.setDown(false);
+
+		// Sprint-to-fire / sprint-to-ADS: pressing LMB or RMB while sprinting immediately drops sprint
+		// so the character smoothly raises the rifle forward BEFORE firing!
+		if ((lmbNow || rmbNow) && player.isSprinting()) {
+			player.setSprinting(false);
+		}
+		boolean sprinting = !lmbNow && !rmbNow && !ws.isCustomizeMode()
+			&& (player.isSprinting() || (client.options.keySprint.isDown() && horizMps > 3.5));
+		ws.setSprintActive(sprinting);
 
 		// Toggle diegetic H customize mode
 		int selectedHotbar = player.getInventory().getSelectedSlot();
@@ -2007,12 +2034,7 @@ public final class Sector0Keybinds {
 					ws.cycleSelectedSlot(1);
 				}
 
-				// F / Shift+F cycles real inventory compatible attachments (+ [∅ Снять]) while draining vanilla offhand swap!
-				boolean swapOffhandPressed = false;
-				while (client.options.keySwapOffhand.consumeClick()) {
-					swapOffhandPressed = true;
-				}
-				client.options.keySwapOffhand.setDown(false);
+				// F / Shift+F cycles real inventory compatible attachments (+ [∅ Снять]) while vanilla offhand swap stays blocked!
 				if (cabDoorsPressed || swapOffhandPressed) {
 					AttachSlotKind targetSlot = ws.selectedSlotKind();
 					List<InventoryItemRef> invItems = WeaponCalloutRenderer.scanCompatibleInventoryItems(player.getInventory());
@@ -2025,7 +2047,11 @@ public final class Sector0Keybinds {
 							Sector0Network.send(new WeaponAttachSwapRequest(
 								selectedHotbar, targetSlot.wireTag(), (byte) targetInvSlot
 							));
-							playWeaponUiSound(client, SFX_ATTACH_CLICK, 1.0f);
+							playWeaponUiSound(
+								client,
+								opt.isEmptyDetach() ? Sector0AudioEngine.WEAPON_ATTACH_DETACH : SFX_ATTACH_CLICK,
+								1.0f
+							);
 						}
 					});
 				}
@@ -2064,7 +2090,7 @@ public final class Sector0Keybinds {
 			&& "optic_acog_ta31".equals(ws.equippedAttachment(AttachSlotKind.OPTIC))) {
 			ws.toggleBackupIrons();
 		}
-		boolean canAds = !obsRes.adsCancelled() && !ws.isLocalCrawling() && !ws.isReloading();
+		boolean canAds = !ws.isLocalCrawling() && !ws.isReloading();
 		ws.setAdsActive(rmbNow && canAds);
 		ws.setHoldBreathActive(holdBreathDown && ws.isAdsActive());
 
@@ -2085,38 +2111,114 @@ public final class Sector0Keybinds {
 			));
 		}
 
-		// Firing (LMB) — strictly blocked if obstruction > 0.55, crawling, dive lockout, or reloading
+		// Firing (LMB) — blocked if obstruction > 0.55, crawling, dive lockout, reloading, or still raising from sprint!
 		if (!lmbNow) {
 			ws.setSemiTriggerLatched(false);
-		} else if (WeaponClientState.canEmitWeaponFireRequest(
+			ws.setDryFireLatched(false);
+		} else if (ws.physics().sprintBlend01() <= 0.16f && WeaponClientState.canEmitWeaponFireRequest(
 			true, ws.isCustomizeMode(), ws.isReloading(), ws.obstruction01(), ws.physics().canFireFromStance()
 		)) {
-			WeaponDef def = catalog.weapon(ws.heldWeaponId()).orElse(null);
-			long minInterval = def != null ? def.shotIntervalMs() : 92L;
-			boolean triggerReady = ws.fireMode() == FireMode.AUTO || !ws.isSemiTriggerLatched();
-			if (triggerReady && (nowMs - ws.lastShotSentMs()) >= minInterval) {
-				if (ws.fireMode() == FireMode.SEMI) {
-					ws.setSemiTriggerLatched(true);
+			if (!ws.hasRoundToFire()) {
+				// Empty chamber & empty magazine: single crisp dry hammer click, ZERO recoil / bolt cycle / air-shooting!
+				if (!ws.isDryFireLatched()) {
+					ws.onDryFireClick();
+					playWeaponUiSound(client, Sector0AudioEngine.WEAPON_DRY_FIRE, 1.0f);
+					ws.showToast("Пусто  •  [R] Перезарядка", 0xFFE5B44B, nowMs);
 				}
-				double[] muzzleWorld = ws.hasLastMuzzleTransform()
-					? ws.lastMuzzleWorldPos()
-					: new double[] {
-						eyePos.x + lookVec.x * 0.45,
-						eyePos.y + lookVec.y * 0.45 - 0.05,
-						eyePos.z + lookVec.z * 0.45
-					};
-				float[] aimDir = new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z};
-				int obsQ = Math.clamp(Math.round(ws.obstruction01() * 255.0f), 0, 255);
-				int seq = ws.nextShotSeq();
-				Sector0Network.send(new WeaponFireRequest(
-					seq, muzzleWorld, aimDir, ws.adsProgress01() > 0.5f, ws.isLocalMounted(), obsQ
-				));
-				EffectiveWeaponStats eff = catalog.effectiveStats(ws.heldWeaponId(), ws.equippedAttachments(), ws.tacticalMode());
-				float medRecoil = worldState.localDetailedMedical()
-					.map(d -> d.weaponMods().recoilMult())
-					.orElse(1.0f);
-				float pseudoRng = ((seq * 1103515245 + 12345) & 0xFFFF) / 32767.5f - 1.0f;
-				ws.onLocalShotFired(def, eff.recoilVMult(), eff.recoilHMult(), medRecoil, pseudoRng, nowMs);
+			} else {
+				WeaponDef def = catalog.weapon(ws.heldWeaponId()).orElse(null);
+				long minInterval = def != null ? def.shotIntervalMs() : 92L;
+				boolean triggerReady = ws.fireMode() == FireMode.AUTO || !ws.isSemiTriggerLatched();
+				if (triggerReady && (nowMs - ws.lastShotSentMs()) >= minInterval) {
+					if (ws.fireMode() == FireMode.SEMI) {
+						ws.setSemiTriggerLatched(true);
+					}
+					// Use live 1P Camera position & forward axis (matching rendered weaponViewPose) so bullets exit
+					// strictly from the rendered barrel without left/right drift; keep eye+look in F5 third-person.
+					Vec3 fireEye = eyePos;
+					Vec3 fireLook = lookVec;
+					if (client.options != null && client.options.getCameraType().isFirstPerson()
+						&& client.gameRenderer != null && client.gameRenderer.mainCamera() != null) {
+						Camera mainCam = client.gameRenderer.mainCamera();
+						Vec3 camPos = mainCam.position();
+						Vector3fc camFwd = mainCam.forwardVector();
+						double fl = Math.sqrt(
+							(double) camFwd.x() * camFwd.x()
+								+ (double) camFwd.y() * camFwd.y()
+								+ (double) camFwd.z() * camFwd.z()
+						);
+						if (camPos != null && Double.isFinite(camPos.x) && Double.isFinite(camPos.y) && Double.isFinite(camPos.z)
+							&& Double.isFinite(fl) && fl > 1e-4) {
+							fireEye = camPos;
+							fireLook = new Vec3(camFwd.x() / fl, camFwd.y() / fl, camFwd.z() / fl);
+						}
+					}
+					double[] muzzleWorld = ws.hasLastMuzzleTransform()
+						? ws.lastMuzzleWorldPos().clone()
+						: new double[] {
+							fireEye.x + fireLook.x * 0.55,
+							fireEye.y + fireLook.y * 0.55 - 0.05,
+							fireEye.z + fireLook.z * 0.55
+						};
+					// If barrel is pressed flush into/against a wall, clamp muzzle cleanly onto the near face so shots
+					// still fire directly from the barrel into the wall with zero side skew.
+					boolean wallPressedMuzzle = false;
+					if (client.level != null) {
+						Vec3 muzzleVec = new Vec3(muzzleWorld[0], muzzleWorld[1], muzzleWorld[2]);
+						Vec3 eyeToMuzzle = muzzleVec.subtract(fireEye);
+						double eyeToMuzzleLen = eyeToMuzzle.length();
+						if (eyeToMuzzleLen > 0.05) {
+							BlockHitResult muzzleClip = client.level.clip(
+								new ClipContext(fireEye, muzzleVec, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+							);
+							if (muzzleClip.getType() != HitResult.Type.MISS) {
+								Vec3 hitLoc = muzzleClip.getLocation();
+								Vec3 dirM = eyeToMuzzle.scale(1.0 / eyeToMuzzleLen);
+								double safeDist = Math.max(0.05, hitLoc.distanceTo(fireEye) - 0.035);
+								Vec3 safeMuzzle = fireEye.add(dirM.scale(safeDist));
+								muzzleWorld[0] = safeMuzzle.x;
+								muzzleWorld[1] = safeMuzzle.y;
+								muzzleWorld[2] = safeMuzzle.z;
+								wallPressedMuzzle = true;
+							}
+						}
+					}
+					// Converge barrel trajectory cleanly onto the exact crosshair world hit point (> 0.20 m)
+					Vec3 aimEnd = fireEye.add(fireLook.scale(160.0));
+					Vec3 aimPoint = aimEnd;
+					if (client.level != null) {
+						BlockHitResult aimHit = client.level.clip(
+							new ClipContext(fireEye, aimEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+						);
+						if (aimHit.getType() != HitResult.Type.MISS && aimHit.getLocation().distanceToSqr(fireEye) > 0.04) {
+							aimPoint = aimHit.getLocation();
+						}
+					}
+					Vec3 toTarget = new Vec3(
+						aimPoint.x - muzzleWorld[0],
+						aimPoint.y - muzzleWorld[1],
+						aimPoint.z - muzzleWorld[2]
+					);
+					Vec3 normAim = (!wallPressedMuzzle && toTarget.lengthSqr() > 1e-4)
+						? toTarget.normalize()
+						: fireLook;
+					// Never let ultra-close convergence flip backward behind camera look direction
+					if (normAim.dot(fireLook) < 0.35) {
+						normAim = fireLook;
+					}
+					float[] aimDir = new float[] {(float) normAim.x, (float) normAim.y, (float) normAim.z};
+					int obsQ = Math.clamp(Math.round(ws.obstruction01() * 255.0f), 0, 255);
+					int seq = ws.nextShotSeq();
+					Sector0Network.send(new WeaponFireRequest(
+						seq, muzzleWorld, aimDir, ws.adsProgress01() > 0.5f, ws.isLocalMounted(), obsQ
+					));
+					EffectiveWeaponStats eff = catalog.effectiveStats(ws.heldWeaponId(), ws.equippedAttachments(), ws.tacticalMode());
+					float medRecoil = worldState.localDetailedMedical()
+						.map(d -> d.weaponMods().recoilMult())
+						.orElse(1.0f);
+					float pseudoRng = ((seq * 1103515245 + 12345) & 0xFFFF) / 32767.5f - 1.0f;
+					ws.onLocalShotFired(def, eff.recoilVMult(), eff.recoilHMult(), medRecoil, pseudoRng, nowMs);
+				}
 			}
 		}
 

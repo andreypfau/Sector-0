@@ -1,5 +1,6 @@
 package com.sector0.client.weapon.ui;
 
+import com.mojang.blaze3d.platform.cursor.CursorTypes;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.net.Sector0Network;
@@ -8,11 +9,11 @@ import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MagPackAction;
 import com.sector0.client.protocol.Sector0Messages.MagPackSessionSync;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.radio.ui.Pseudo3DUiToolkit;
 import com.sector0.client.weapon.WeaponAssetRegistry;
 import com.sector0.client.weapon.WeaponClientState;
 import com.sector0.client.weapon.WeaponSpecLoader.AmmoDef;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
-import com.sector0.client.weapon.ui.MagPackingPipRenderer.HitRect;
 import com.sector0.client.weapon.ui.MagPackingPipRenderer.LayoutZones;
 import com.sector0.client.weapon.ui.MagPackingPipRenderer.MagPackPipState;
 import java.util.ArrayList;
@@ -32,10 +33,10 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 
 /**
- * Tactile, non-pausing 3D PiP magazine-packing minigame screen ({@code isPauseScreen() == false}).
- * Shows the real inventory ammo box (left, hinged {@code box_lid} swinging {@code -115°}),
- * the magazine (center, open {@code feed_lips}, depressing {@code follower}, visible top rounds),
- * and the mixed LIFO stack + compatible inventory box selector (right).
+ * Minimalist, non-pausing fullscreen 3D magazine-packing workspace ({@code isPauseScreen() == false})
+ * matching the unified Sector-0 diegetic UI style (single-layer dark dim backdrop, zero side walls,
+ * exact 3D-projected hitboxes, spring-pendulum held cartridge, drag-to-feed / hold-to-feed / click-to-feed
+ * and RMB unload).
  */
 public final class MagPackingScreen extends Screen {
 	private static final SoundEvent SFX_AMMO_BOX_OPEN = SoundEvent.createVariableRangeEvent(
@@ -45,11 +46,12 @@ public final class MagPackingScreen extends Screen {
 		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "weapon.mag_load_click")
 	);
 
-	private static final int BG_FRAME = 0x700B1117;
-	private static final int PANEL_BG = 0xB80E141A;
-	private static final int BORDER_MUTED = 0xFF33414D;
+	private static final float BG_DIM_MAX_ALPHA = 0.56f;
+	private static final float OPEN_DURATION_S = 0.20f;
+	private static final double DRAG_THRESHOLD_PX = 14.0;
 	private static final int ACCENT_TACTICAL = 0xFF6BBF73;
 	private static final int ACCENT_AMBER = 0xFFE5B44B;
+	private static final int ACCENT_CRIMSON = 0xFFE05252;
 
 	public record BoxOption(int invSlot, String boxId, int ammoId, int count, int capacity) {
 	}
@@ -60,9 +62,9 @@ public final class MagPackingScreen extends Screen {
 	 */
 	public static final class Controller {
 		public static final long MIN_SERVER_STEP_MS = 320L;
-		public static final float CONTINUOUS_FEED_INTERVAL_S = 0.48f;
-		public static final float LID_OPEN_DURATION_S = 0.45f;
-		public static final float ROUND_SEAT_DURATION_S = 0.28f;
+		public static final float CONTINUOUS_FEED_INTERVAL_S = 0.36f;
+		public static final float LID_OPEN_DURATION_S = 0.36f;
+		public static final float ROUND_SEAT_DURATION_S = 0.24f;
 
 		private final Consumer<ClientMessage> sender;
 		private int magSlot;
@@ -80,7 +82,9 @@ public final class MagPackingScreen extends Screen {
 		private boolean holdingCartridge;
 		private int heldAmmoId;
 		private boolean lmbHeldOnBox;
+		private boolean rmbHeldOnMag;
 		private float holdFeedAccumS;
+		private float holdUnloadAccumS;
 		private long lastStepSentMs = -10_000L;
 
 		private boolean seatingActive;
@@ -119,6 +123,7 @@ public final class MagPackingScreen extends Screen {
 
 		public void closeSession() {
 			lmbHeldOnBox = false;
+			rmbHeldOnMag = false;
 			holdingCartridge = false;
 			int wireBoxSlot = boxSlot >= 0 ? boxSlot : 255;
 			sender.accept(new MagPackAction(WeaponClientState.MAG_OP_CLOSE_SESSION, magSlot, wireBoxSlot));
@@ -143,12 +148,11 @@ public final class MagPackingScreen extends Screen {
 			if (this.boxCount <= 0 || this.magRounds.length >= this.magCap) {
 				this.lmbHeldOnBox = false;
 			}
+			if (this.magRounds.length <= 0) {
+				this.rmbHeldOnMag = false;
+			}
 		}
 
-		/**
-		 * Opens the cardboard ammo box lid ({@code 0° -> -115°} over {@code 0.45 s}).
-		 * Returns {@code true} on the transition from closed to open.
-		 */
 		public boolean onClickLid() {
 			if (boxSlot < 0 || lidOpen) {
 				return false;
@@ -157,10 +161,6 @@ public final class MagPackingScreen extends Screen {
 			return true;
 		}
 
-		/**
-		 * Attempts to pick up a 3D cartridge from the open ammo box to the cursor and arms
-		 * hold-to-feed if LMB remains depressed. Strictly requires {@code lidOpen == true}.
-		 */
 		public boolean onClickCartridge(long nowMs) {
 			if (!lidOpen || boxSlot < 0 || boxCount <= 0) {
 				return false;
@@ -172,11 +172,15 @@ public final class MagPackingScreen extends Screen {
 			return true;
 		}
 
-		/**
-		 * Drops or clicks a held cartridge onto the magazine {@code feed_lips} notch, depressing
-		 * the {@code follower} spring and emitting {@code MagPackAction(LoadOne)} if {@code >= 320 ms}
-		 * elapsed since the last step.
-		 */
+		public void cancelContinuousFeedForDrag() {
+			lmbHeldOnBox = false;
+		}
+
+		public void cancelHeldCartridge() {
+			holdingCartridge = false;
+			lmbHeldOnBox = false;
+		}
+
 		public boolean onClickOrDropFeedLips(long nowMs) {
 			if (!holdingCartridge || !lidOpen || boxSlot < 0 || boxCount <= 0 || magRounds.length >= magCap) {
 				holdingCartridge = false;
@@ -189,13 +193,12 @@ public final class MagPackingScreen extends Screen {
 			return commitLoadOne(nowMs);
 		}
 
-		/**
-		 * Right-clicking the top round inside the magazine unloads 1 round via {@code MagPackAction(UnloadOne)}.
-		 */
 		public boolean onRightClickTopRound(long nowMs) {
 			if (magRounds.length <= 0) {
 				return false;
 			}
+			rmbHeldOnMag = true;
+			holdUnloadAccumS = 0.0f;
 			if (nowMs - lastStepSentMs < MIN_SERVER_STEP_MS) {
 				return false;
 			}
@@ -205,16 +208,15 @@ public final class MagPackingScreen extends Screen {
 			return true;
 		}
 
-		/**
-		 * Switches the active compatible inventory ammo box on the packing bench for mixed LIFO loads.
-		 */
 		public void onSwitchBox(int newBoxSlot, String newBoxId, int newAmmoId, int newCount, int newCap) {
 			if (newBoxSlot < 0) {
 				return;
 			}
 			holdingCartridge = false;
 			lmbHeldOnBox = false;
+			rmbHeldOnMag = false;
 			holdFeedAccumS = 0.0f;
+			holdUnloadAccumS = 0.0f;
 			this.boxSlot = newBoxSlot;
 			this.boxId = newBoxId == null ? "" : newBoxId;
 			this.boxAmmoId = Math.max(0, newAmmoId);
@@ -229,11 +231,10 @@ public final class MagPackingScreen extends Screen {
 			lmbHeldOnBox = false;
 		}
 
-		/**
-		 * Steps lid animation, seating animation, follower depression, and {@code 0.48 s/round}
-		 * continuous hold-to-feed (strictly {@code >= 320 ms} and stopping at capacity or empty box).
-		 * Returns {@code true} if a new round load commit was sent on this tick.
-		 */
+		public void onReleaseRightMouse() {
+			rmbHeldOnMag = false;
+		}
+
 		public boolean tick(float dtS, long nowMs) {
 			if (!Float.isFinite(dtS) || dtS <= 0.0f) {
 				return false;
@@ -263,6 +264,17 @@ public final class MagPackingScreen extends Screen {
 					holdFeedAccumS = 0.0f;
 					holdingCartridge = false;
 					return commitLoadOne(nowMs);
+				}
+			}
+
+			if (rmbHeldOnMag && magRounds.length > 0) {
+				holdUnloadAccumS += dtS;
+				if (holdUnloadAccumS >= CONTINUOUS_FEED_INTERVAL_S && (nowMs - lastStepSentMs) >= MIN_SERVER_STEP_MS) {
+					holdUnloadAccumS = 0.0f;
+					lastStepSentMs = nowMs;
+					int wireBoxSlot = boxSlot >= 0 ? boxSlot : 255;
+					sender.accept(new MagPackAction(WeaponClientState.MAG_OP_UNLOAD_ONE, magSlot, wireBoxSlot));
+					return true;
 				}
 			}
 			return false;
@@ -303,8 +315,29 @@ public final class MagPackingScreen extends Screen {
 
 	private final Controller controller;
 	private float initialTotalHp = -1.0f;
+	private float openProgress01;
 	private float animTimeS;
-	private int vpX0, vpY0, vpW, vpH;
+	private long lastFrameNs;
+	private MagPackSessionSync lastConsumedSync;
+
+	// Spring-pendulum physics for the cursor-held 3D cartridge + clean click-vs-drag state
+	private double prevMouseX;
+	private double prevMouseY;
+	private boolean hasPrevMouse;
+	private float pendulumRollDeg;
+	private float pendulumPitchDeg;
+	private float pendulumRollVelDeg;
+	private float pendulumPitchVelDeg;
+	private boolean lmbDownFromBox;
+	private double lmbPressX;
+	private double lmbPressY;
+	private boolean draggedCartridgeAway;
+	private boolean fedDuringCurrentHold;
+
+	private String feedbackText;
+	private int feedbackColor = ACCENT_AMBER;
+	private long feedbackUntilMs;
+
 	private int closeBtnX, closeBtnY, closeBtnW, closeBtnH;
 	private final List<BoxButtonRect> boxButtons = new ArrayList<>();
 
@@ -392,19 +425,24 @@ public final class MagPackingScreen extends Screen {
 	@Override
 	protected void init() {
 		this.initialTotalHp = sampleLocalTotalHp();
+		// Ignore any stale sync packet left over from a prior packing session!
+		this.lastConsumedSync = Sector0ClientMod.weaponClientState().latestMagPackSync().orElse(null);
 		this.controller.openSession();
 	}
 
 	@Override
 	public void tick() {
 		super.tick();
-		animTimeS += 0.05f;
 		long nowMs = System.currentTimeMillis();
 
-		// Reconcile server MagPackSessionSync
+		// Apply only FRESH server MagPackSessionSync packets (never overwrite with stale prior session!)
 		MagPackSessionSync sync = Sector0ClientMod.weaponClientState().latestMagPackSync().orElse(null);
-		if (sync != null) {
+		if (sync != null && sync != lastConsumedSync) {
+			lastConsumedSync = sync;
 			controller.syncFromServer(sync);
+			if (sync.rejectReason() != 0) {
+				showRejectFeedback(sync.rejectReason(), nowMs);
+			}
 		}
 
 		// Close cleanly if seated, dead, downed, or took >= 5 HP damage since opening
@@ -424,44 +462,58 @@ public final class MagPackingScreen extends Screen {
 				return;
 			}
 		}
-
-		if (controller.tick(0.05f, nowMs)) {
-			playMagLoadClick();
-		}
 	}
 
 	@Override
 	public void extractBackground(GuiGraphicsExtractor gfx) {
-		gfx.fill(0, 0, this.width, this.height, 0x6E060A0F);
+		// Rendered cleanly as a single radio-style dark layer inside extractRenderState (zero double dim!)
 	}
 
 	@Override
 	public void extractRenderState(GuiGraphicsExtractor gfx) {
-		int pad = 12;
-		int rightW = Math.min(186, Math.max(146, this.width / 4));
-		vpX0 = pad;
-		vpY0 = 34;
-		vpW = Math.max(180, this.width - rightW - pad * 3);
-		vpH = Math.max(160, this.height - 62);
+		long nowNs = System.nanoTime();
+		float dtSec = lastFrameNs == 0L ? 0.016f : Math.clamp((nowNs - lastFrameNs) * 1e-9f, 0.0f, 0.05f);
+		lastFrameNs = nowNs;
+		animTimeS += dtSec;
+		long nowMs = System.currentTimeMillis();
+
+		if (openProgress01 < 1.0f) {
+			openProgress01 = Math.min(1.0f, openProgress01 + dtSec / OPEN_DURATION_S);
+		}
+		if (controller.tick(dtSec, nowMs)) {
+			fedDuringCurrentHold = true;
+			playMagLoadClick();
+		}
 
 		int mx = gfx.mouseX();
 		int my = gfx.mouseY();
-		LayoutZones zones = MagPackingPipRenderer.computeLayoutZones(vpX0, vpY0, vpW, vpH);
-		boolean hoverLid = !controller.isLidOpen() && zones.lidZone().contains(mx, my);
-		boolean hoverFeed = zones.feedLipsZone().contains(mx, my);
+		stepDragPendulum(dtSec, mx, my);
 
-		// Main 3D PiP viewport frame
-		gfx.fill(vpX0, vpY0, vpX0 + vpW, vpY0 + vpH, BG_FRAME);
-		gfx.horizontalLine(vpX0, vpX0 + vpW - 1, vpY0, BORDER_MUTED);
-		gfx.horizontalLine(vpX0, vpX0 + vpW - 1, vpY0 + vpH - 1, BORDER_MUTED);
-		gfx.verticalLine(vpX0, vpY0, vpY0 + vpH - 1, BORDER_MUTED);
-		gfx.verticalLine(vpX0 + vpW - 1, vpY0, vpY0 + vpH - 1, BORDER_MUTED);
+		// Cancel hold-to-feed the moment the user intentionally drags the cartridge away from the ammo box
+		if (lmbDownFromBox && !draggedCartridgeAway) {
+			double dist = Math.hypot(mx - lmbPressX, my - lmbPressY);
+			if (dist >= DRAG_THRESHOLD_PX) {
+				draggedCartridgeAway = true;
+				controller.cancelContinuousFeedForDrag();
+			}
+		}
 
-		float normX = Math.clamp(((mx - vpX0) / (float) Math.max(1, vpW)) * 2.0f - 1.0f, -1.0f, 1.0f);
-		float normY = Math.clamp(((my - vpY0) / (float) Math.max(1, vpH)) * 2.0f - 1.0f, -1.0f, 1.0f);
-		float pipScale = MagPackingPipRenderer.computeSceneScale(vpH);
+		LayoutZones zones = MagPackingPipRenderer.computeLayoutZones(0, 0, this.width, this.height);
+		float pipScale = MagPackingPipRenderer.computeSceneScale(this.width, this.height);
+		float[] cursorWorld = MagPackingPipRenderer.screenToPipWorld(mx, my, 0, 0, this.width, this.height, pipScale);
+
+		boolean hoverLid = controller.boxSlot() >= 0 && !controller.isLidOpen() && zones.lidZone().contains(mx, my);
+		boolean hoverBox = controller.boxSlot() >= 0 && controller.isLidOpen() && zones.cartridgesZone().contains(mx, my);
+		boolean hoverFeed = zones.feedLipsZone().contains(mx, my) || zones.magBodyZone().contains(mx, my);
+
+		// Stratum 0: Clean single-layer dark dim backdrop (matching MedicalInspectionScreen & UavWorkbenchScreen!)
+		float openT = Pseudo3DUiToolkit.easeOutCubic(openProgress01);
+		gfx.fill(0, 0, this.width, this.height, Pseudo3DUiToolkit.applyAlpha(0xFF000000, BG_DIM_MAX_ALPHA * openT));
+		updateCursor(gfx, hoverLid, hoverBox, hoverFeed);
+
+		// Stratum 1: Fullscreen 3D RenderPearl PiP (zero side walls, crisp large 3D box + magazine + cursor cartridge)
+		gfx.nextStratum();
 		byte[] rounds = controller.magRounds();
-
 		gfx.guiRenderState.addPicturesInPictureState(new MagPackPipState(
 			controller.magId(),
 			controller.magCap(),
@@ -477,138 +529,175 @@ public final class MagPackingScreen extends Screen {
 			controller.seatingAmmoId(),
 			controller.isHoldingCartridge(),
 			controller.heldAmmoId(),
-			normX,
-			normY,
+			cursorWorld[0],
+			cursorWorld[1],
+			pendulumRollDeg,
+			pendulumPitchDeg,
 			hoverLid,
+			hoverBox,
 			hoverFeed,
+			openProgress01,
 			animTimeS,
-			vpX0, vpY0, vpX0 + vpW, vpY0 + vpH,
+			0, 0, this.width, this.height,
 			pipScale,
 			null
 		));
 
-		// Header bar
-		String title = "СНАРЯЖЕНИЕ МАГАЗИНА: " + WeaponAssetRegistry.displayNameRu(controller.magId());
-		gfx.text(this.font, title, vpX0 + 4, 14, 0xFFEAF3F0, false);
-		String countStr = "Патронов: " + rounds.length + " / " + controller.magCap() + "   [ПКМ — вынуть 1]";
-		gfx.text(this.font, countStr, vpX0 + vpW - this.font.width(countStr) - 4, 14, ACCENT_TACTICAL, false);
-
-		// Close button
-		closeBtnW = 68;
-		closeBtnH = 18;
-		closeBtnX = this.width - closeBtnW - pad;
-		closeBtnY = 10;
-		boolean cHov = mx >= closeBtnX && mx <= closeBtnX + closeBtnW && my >= closeBtnY && my <= closeBtnY + closeBtnH;
-		gfx.fill(closeBtnX, closeBtnY, closeBtnX + closeBtnW, closeBtnY + closeBtnH, cHov ? 0xDD3D1B1F : 0xCC161C22);
-		gfx.horizontalLine(closeBtnX, closeBtnX + closeBtnW - 1, closeBtnY, 0xFF566570);
-		gfx.horizontalLine(closeBtnX, closeBtnX + closeBtnW - 1, closeBtnY + closeBtnH - 1, 0xFF566570);
-		gfx.centeredText(this.font, "Закрыть", closeBtnX + closeBtnW / 2, closeBtnY + 5, 0xFFD9E3E8);
-
-		// Tactile labels below left box & right mag inside viewport
-		int leftCx = zones.cartridgesZone().centerX();
-		int rightCx = zones.feedLipsZone().centerX();
-		int bottomLabelY = vpY0 + vpH - 22;
-		if (controller.boxSlot() < 0) {
-			gfx.centeredText(this.font, "Нет подходящей пачки (только разрядка)", leftCx, bottomLabelY, ACCENT_AMBER);
-		} else if (!controller.isLidOpen()) {
-			String boxTitle = WeaponAssetRegistry.ammoShortNameRu(controller.boxAmmoId())
-				+ " (" + controller.boxCount() + "/" + controller.boxCap() + ")";
-			gfx.centeredText(this.font, boxTitle, leftCx, vpY0 + 10, 0xFFDCE7EE);
-			gfx.centeredText(this.font, "[ЛКМ — открыть крышку]", leftCx, bottomLabelY, ACCENT_AMBER);
-		} else {
-			String boxTitle = WeaponAssetRegistry.ammoShortNameRu(controller.boxAmmoId())
-				+ " (" + controller.boxCount() + "/" + controller.boxCap() + ")";
-			gfx.centeredText(this.font, boxTitle, leftCx, vpY0 + 10, 0xFFDCE7EE);
-			String hint = controller.boxCount() <= 0
-				? "Пачка пуста"
-				: "[ЛКМ — взять / удерж. — подача]";
-			gfx.centeredText(this.font, hint, leftCx, bottomLabelY, controller.boxCount() <= 0 ? 0xFFE04848 : ACCENT_TACTICAL);
-		}
-		String magHint = rounds.length >= controller.magCap()
-			? "Магазин полон"
-			: (controller.isHoldingCartridge() ? "▼ В выемку губок [ЛКМ]" : "Выемка губок • [ПКМ — разрядить]");
-		gfx.centeredText(this.font, magHint, rightCx, bottomLabelY, controller.isHoldingCartridge() ? ACCENT_TACTICAL : 0xFFA2B4C2);
-
-		// Right panel: Mixed LIFO stack preview + compatible inventory box switcher
-		renderRightStackAndBoxPanel(gfx, this.width - rightW - pad, vpY0, rightW, vpH, rounds, mx, my);
-
+		// Stratum 2: Ultra-clean minimalist floating HUD (zero heavy boxes or side panels!)
+		gfx.nextStratum();
+		renderMinimalForegroundHud(gfx, zones, rounds, mx, my, nowMs);
 		super.extractRenderState(gfx);
 	}
 
-	private void renderRightStackAndBoxPanel(
+	private void renderMinimalForegroundHud(
 		GuiGraphicsExtractor gfx,
-		int x0,
-		int y0,
-		int w,
-		int h,
+		LayoutZones zones,
 		byte[] rounds,
 		int mx,
-		int my
+		int my,
+		long nowMs
 	) {
-		gfx.fill(x0, y0, x0 + w, y0 + h, PANEL_BG);
-		gfx.horizontalLine(x0, x0 + w - 1, y0, BORDER_MUTED);
-		gfx.horizontalLine(x0, x0 + w - 1, y0 + h - 1, BORDER_MUTED);
-		gfx.verticalLine(x0, y0, y0 + h - 1, BORDER_MUTED);
-		gfx.verticalLine(x0 + w - 1, y0, y0 + h - 1, BORDER_MUTED);
-
-		gfx.text(this.font, "СТЕК МАГАЗИНА (верх → низ)", x0 + 7, y0 + 7, 0xFFE6EEF4, false);
-		gfx.horizontalLine(x0 + 6, x0 + w - 7, y0 + 19, 0x664A5B68);
-
 		WeaponCatalog catalog = Sector0ClientMod.weaponAssetRegistry().catalog();
-		int switcherH = 68;
-		int stackEndY = y0 + h - switcherH - 6;
-		int cy = y0 + 24;
-		if (rounds.length == 0) {
-			gfx.text(this.font, "Магазин пуст", x0 + 8, cy + 4, 0xFF7D8E9A, false);
-		} else {
-			int maxVisible = Math.max(1, (stackEndY - cy) / 11);
-			for (int i = 0; i < Math.min(rounds.length, maxVisible); i++) {
-				int idx = rounds.length - 1 - i;
-				int ammoId = Byte.toUnsignedInt(rounds[idx]);
-				int dotCol = catalog.ammo(ammoId).map(AmmoDef::tipColorArgb).orElse(0xFFCFA84A);
-				gfx.fill(x0 + 8, cy + 2, x0 + 14, cy + 8, dotCol);
-				String row = (idx + 1) + ". " + WeaponAssetRegistry.ammoShortNameRu(ammoId);
-				gfx.text(this.font, row, x0 + 18, cy, i == 0 ? 0xFFFFFFFF : 0xFFC2D0DA, false);
-				cy += 11;
-			}
-			if (rounds.length > maxVisible) {
-				gfx.text(this.font, "... ещё " + (rounds.length - maxVisible), x0 + 18, cy, 0xFF7A8B98, false);
-			}
+
+		// Minimal top-left title + count + top round caliber dot (identical style to MedicalInspectionScreen)
+		String header = WeaponAssetRegistry.displayNameRu(controller.magId())
+			+ "  •  " + rounds.length + " / " + controller.magCap();
+		if (rounds.length > 0) {
+			int topAmmo = Byte.toUnsignedInt(rounds[rounds.length - 1]);
+			header += "  •  " + WeaponAssetRegistry.ammoShortNameRu(topAmmo);
 		}
+		gfx.text(this.font, header, 14, 12, 0xFFEAF3F0, true);
 
-		// Compatible inventory box switcher at bottom of right panel
-		int sy = stackEndY + 4;
-		gfx.horizontalLine(x0 + 6, x0 + w - 7, sy, 0x884A5B68);
-		gfx.text(this.font, "Сменить пачку:", x0 + 7, sy + 5, 0xFFAEC0CC, false);
+		// Compact Close button top-right (22x18, matching MedicalInspectionScreen)
+		closeBtnW = 22;
+		closeBtnH = 18;
+		closeBtnX = this.width - closeBtnW - 12;
+		closeBtnY = 10;
+		boolean ch = mx >= closeBtnX && mx <= closeBtnX + closeBtnW && my >= closeBtnY && my <= closeBtnY + closeBtnH;
+		gfx.fill(closeBtnX, closeBtnY, closeBtnX + closeBtnW, closeBtnY + closeBtnH, ch ? 0xBB541E22 : 0x6610161B);
+		gfx.outline(closeBtnX, closeBtnY, closeBtnW, closeBtnH, ch ? ACCENT_CRIMSON : 0x66566A78);
+		gfx.centeredText(this.font, "×", closeBtnX + closeBtnW / 2, closeBtnY + 5, 0xFFE8EEF0);
 
-		boxButtons.clear();
 		List<BoxOption> boxes = (this.minecraft != null && this.minecraft.player != null)
 			? scanCompatibleBoxes(this.minecraft.player.getInventory(), controller.magId(), catalog)
 			: List.of();
-		int bx = x0 + 7;
-		int by = sy + 18;
+		int totalBoxesRounds = 0;
 		for (BoxOption opt : boxes) {
-			if (by + 16 > y0 + h - 4) {
-				break;
-			}
-			String label = WeaponAssetRegistry.ammoShortNameRu(opt.ammoId()) + " ×" + opt.count();
-			int bw = Math.min(w - 14, this.font.width(label) + 12);
-			if (bx + bw > x0 + w - 7 && bx > x0 + 7) {
-				bx = x0 + 7;
-				by += 19;
-				if (by + 16 > y0 + h - 4) {
+			totalBoxesRounds += Math.max(0, opt.count());
+		}
+
+		// Clean floating micro-captions right under the 3D box & 3D magazine (clear of hotbar, zero clutter!)
+		int boxCx = zones.cartridgesZone().centerX();
+		int boxCaptionY = Math.min(this.height - 58, zones.cartridgesZone().y1() + 4);
+		if (controller.boxSlot() < 0) {
+			gfx.centeredText(this.font, "Нет пачки • ПКМ по магазину создаст пачку", boxCx, boxCaptionY, ACCENT_AMBER);
+		} else {
+			String boxLine = WeaponAssetRegistry.ammoShortNameRu(controller.boxAmmoId())
+				+ "  " + controller.boxCount() + "/" + controller.boxCap();
+			int boxCol = controller.boxCount() <= 0 ? ACCENT_CRIMSON : (controller.isLidOpen() ? 0xFFDCE7EE : ACCENT_AMBER);
+			gfx.centeredText(this.font, boxLine, boxCx, boxCaptionY, boxCol);
+			String totalLine = "В коробках: " + totalBoxesRounds + " шт."
+				+ (boxes.size() > 1 ? " (" + boxes.size() + " пач.)" : "");
+			gfx.centeredText(this.font, totalLine, boxCx, boxCaptionY + 10, 0xFF9FB8C8);
+		}
+
+		int magCx = zones.magBodyZone().centerX();
+		int magBarY = Math.min(this.height - 58, zones.magBodyZone().y1() + 2);
+		int barW = 72;
+		int bx0 = magCx - barW / 2;
+		gfx.fill(bx0, magBarY, bx0 + barW, magBarY + 3, 0x66101820);
+		float fill = Math.clamp((float) rounds.length / (float) Math.max(1, controller.magCap()), 0.0f, 1.0f);
+		int fillW = Math.round(barW * fill);
+		if (fillW > 0) {
+			int barCol = rounds.length >= controller.magCap() ? ACCENT_TACTICAL : 0xFFD8B858;
+			gfx.fill(bx0, magBarY, bx0 + fillW, magBarY + 3, barCol);
+		}
+		gfx.centeredText(this.font, "Магазин: " + rounds.length + " / " + controller.magCap(), magCx, magBarY + 6, 0xFFE4F0F6);
+
+		// Compact top-left ammo-box switcher pills below the title ONLY when 2+ boxes exist (never overlaps bottom!)
+		boxButtons.clear();
+		if (boxes.size() > 1) {
+			int px = 14;
+			int py = 27;
+			for (BoxOption opt : boxes) {
+				String label = WeaponAssetRegistry.ammoShortNameRu(opt.ammoId()) + " ×" + opt.count();
+				int bw = this.font.width(label) + 14;
+				if (px + bw > closeBtnX - 8) {
 					break;
 				}
+				boolean active = opt.invSlot() == controller.boxSlot();
+				boolean hov = mx >= px && mx <= px + bw && my >= py && my <= py + 15;
+				int bg = active ? 0xAA1C3325 : (hov ? 0x991E2A34 : 0x660E151B);
+				int border = active ? ACCENT_TACTICAL : (hov ? 0xCC7CA4B8 : 0x66566A78);
+				gfx.fill(px, py, px + bw, py + 15, bg);
+				gfx.outline(px, py, bw, 15, border);
+				int dotCol = catalog.ammo(opt.ammoId()).map(AmmoDef::tipColorArgb).orElse(0xFFD4AE4E);
+				gfx.fill(px + 4, py + 4, px + 8, py + 11, dotCol);
+				gfx.text(this.font, label, px + 11, py + 4, active ? 0xFFE8FFEC : 0xFFD0DCE4, false);
+				boxButtons.add(new BoxButtonRect(opt, px, py, px + bw, py + 15));
+				px += bw + 5;
 			}
-			boolean active = opt.invSlot() == controller.boxSlot();
-			boolean hov = mx >= bx && mx <= bx + bw && my >= by && my <= by + 16;
-			gfx.fill(bx, by, bx + bw, by + 16, active ? 0xCC223629 : (hov ? 0xCC1E2933 : 0xB0141C24));
-			int bCol = active ? ACCENT_TACTICAL : 0xFF4D5D6B;
-			gfx.horizontalLine(bx, bx + bw - 1, by, bCol);
-			gfx.horizontalLine(bx, bx + bw - 1, by + 15, bCol);
-			gfx.text(this.font, label, bx + 6, by + 4, active ? 0xFFE8FFEC : 0xFFD0DCE4, false);
-			boxButtons.add(new BoxButtonRect(opt, bx, by, bx + bw, by + 16));
-			bx += bw + 4;
+		}
+
+		// Compact single-line whisper cleanly above hotbar (never overflows narrow GUI scale!)
+		int hintY = this.height - 32;
+		if (feedbackText != null && nowMs < feedbackUntilMs) {
+			gfx.centeredText(this.font, feedbackText, this.width / 2, hintY, feedbackColor);
+		} else {
+			String hint;
+			if (controller.boxSlot() >= 0 && !controller.isLidOpen()) {
+				hint = "ЛКМ по пачке — открыть  •  ПКМ по магазину — разрядить";
+			} else if (controller.isHoldingCartridge()) {
+				hint = "Отпустите на магазине — зарядить  •  ПКМ — отмена";
+			} else if (rounds.length >= controller.magCap()) {
+				hint = "Магазин полон  •  ПКМ по магазину — разрядить";
+			} else {
+				hint = "Перетащите или держите ЛКМ на пачке  •  ПКМ — разрядить";
+			}
+			gfx.centeredText(this.font, hint, this.width / 2, hintY, 0x99B0C4D0);
+		}
+	}
+
+	private void updateCursor(GuiGraphicsExtractor gfx, boolean hoverLid, boolean hoverBox, boolean hoverFeed) {
+		if (controller.isHoldingCartridge()) {
+			gfx.requestCursor(CursorTypes.RESIZE_ALL);
+		} else if (hoverLid || hoverBox || hoverFeed) {
+			gfx.requestCursor(CursorTypes.POINTING_HAND);
+		} else {
+			gfx.requestCursor(CursorTypes.ARROW);
+		}
+	}
+
+	private void stepDragPendulum(float dtSec, double mx, double my) {
+		double vx = 0.0;
+		double vy = 0.0;
+		if (hasPrevMouse && dtSec > 1e-4f) {
+			vx = (mx - prevMouseX) / dtSec;
+			vy = (my - prevMouseY) / dtSec;
+		}
+		prevMouseX = mx;
+		prevMouseY = my;
+		hasPrevMouse = true;
+
+		if (!controller.isHoldingCartridge()) {
+			pendulumRollDeg = 0.0f;
+			pendulumPitchDeg = 0.0f;
+			pendulumRollVelDeg = 0.0f;
+			pendulumPitchVelDeg = 0.0f;
+			return;
+		}
+		float targetRoll = Math.clamp((float) (-vx * 0.032), -26.0f, 26.0f);
+		float targetPitch = Math.clamp((float) (vy * 0.024), -18.0f, 18.0f);
+		float rem = dtSec;
+		while (rem > 1e-5f) {
+			float sub = Math.min(0.01f, rem);
+			rem -= sub;
+			float k = 155.0f;
+			float c = 17.5f;
+			pendulumRollVelDeg += (k * (targetRoll - pendulumRollDeg) - c * pendulumRollVelDeg) * sub;
+			pendulumRollDeg = Math.clamp(pendulumRollDeg + pendulumRollVelDeg * sub, -35.0f, 35.0f);
+			pendulumPitchVelDeg += (k * (targetPitch - pendulumPitchDeg) - c * pendulumPitchVelDeg) * sub;
+			pendulumPitchDeg = Math.clamp(pendulumPitchDeg + pendulumPitchVelDeg * sub, -28.0f, 28.0f);
 		}
 	}
 
@@ -617,11 +706,18 @@ public final class MagPackingScreen extends Screen {
 		double mx = event.x();
 		double my = event.y();
 		long nowMs = System.currentTimeMillis();
-		LayoutZones zones = MagPackingPipRenderer.computeLayoutZones(vpX0, vpY0, vpW, vpH);
+		LayoutZones zones = MagPackingPipRenderer.computeLayoutZones(0, 0, this.width, this.height);
 
 		if (event.isRightMouse()) {
-			if (zones.topRoundZone().contains(mx, my) || zones.feedLipsZone().contains(mx, my)) {
-				if (controller.onRightClickTopRound(nowMs)) {
+			if (controller.isHoldingCartridge()) {
+				controller.cancelHeldCartridge();
+				lmbDownFromBox = false;
+				return true;
+			}
+			if (zones.magBodyZone().contains(mx, my) || zones.feedLipsZone().contains(mx, my)) {
+				if (controller.magRounds().length <= 0) {
+					showFeedback("Магазин уже пуст", ACCENT_AMBER, nowMs);
+				} else if (controller.onRightClickTopRound(nowMs)) {
 					playMagLoadClick();
 				}
 				return true;
@@ -641,29 +737,55 @@ public final class MagPackingScreen extends Screen {
 			if (btn.contains(mx, my)) {
 				BoxOption o = btn.opt();
 				controller.onSwitchBox(o.invSlot(), o.boxId(), o.ammoId(), o.count(), o.capacity());
+				playUiSound(SFX_AMMO_BOX_OPEN, 1.15f);
 				return true;
 			}
 		}
 
-		// Step 1: LMB on closed box lid swings lid open (-115 deg)
-		if (!controller.isLidOpen() && zones.lidZone().contains(mx, my)) {
+		// Step 1: LMB anywhere on closed ammo box swings lid open (-118 deg)
+		if (controller.boxSlot() >= 0 && !controller.isLidOpen()
+			&& (zones.lidZone().contains(mx, my) || zones.cartridgesZone().contains(mx, my))) {
 			if (controller.onClickLid()) {
 				playUiSound(SFX_AMMO_BOX_OPEN, 1.0f);
 			}
 			return true;
 		}
 
-		// Step 3: If already holding cartridge, LMB on magazine feed-lips notch seats it!
-		if (controller.isHoldingCartridge() && zones.feedLipsZone().contains(mx, my)) {
-			if (controller.onClickOrDropFeedLips(nowMs)) {
+		// Step 3 (click-to-place mode): If already holding a cartridge, clicking anywhere on magazine seats it!
+		if (controller.isHoldingCartridge()
+			&& (zones.feedLipsZone().contains(mx, my) || zones.magBodyZone().contains(mx, my))) {
+			if (controller.magRounds().length >= controller.magCap()) {
+				controller.cancelHeldCartridge();
+				showFeedback("Магазин полон • ПКМ по магазину — разрядить", ACCENT_AMBER, nowMs);
+			} else if (controller.onClickOrDropFeedLips(nowMs)) {
 				playMagLoadClick();
 			}
 			return true;
 		}
 
-		// Step 2: LMB on open ammo box picks cartridge & arms hold-to-feed (0.48 s/round)
+		// Step 2: LMB on open ammo box picks 3D cartridge & arms hold-to-feed (cancelled automatically if dragged)
 		if (controller.isLidOpen() && zones.cartridgesZone().contains(mx, my)) {
-			controller.onClickCartridge(nowMs);
+			if (controller.boxCount() <= 0) {
+				showFeedback("Пачка пуста", ACCENT_CRIMSON, nowMs);
+				return true;
+			}
+			if (controller.magRounds().length >= controller.magCap()) {
+				showFeedback("Магазин полон • ПКМ по магазину — разрядить", ACCENT_AMBER, nowMs);
+				return true;
+			}
+			if (controller.onClickCartridge(nowMs)) {
+				lmbDownFromBox = true;
+				lmbPressX = mx;
+				lmbPressY = my;
+				draggedCartridgeAway = false;
+				fedDuringCurrentHold = false;
+			}
+			return true;
+		}
+
+		// Clicking empty space while holding a cartridge gently puts it back into the box
+		if (controller.isHoldingCartridge()) {
+			controller.cancelHeldCartridge();
 			return true;
 		}
 
@@ -672,14 +794,31 @@ public final class MagPackingScreen extends Screen {
 
 	@Override
 	public boolean mouseReleased(MouseButtonEvent event) {
+		if (event.isRightMouse()) {
+			controller.onReleaseRightMouse();
+			return super.mouseReleased(event);
+		}
 		if (event.isLeftMouse()) {
-			LayoutZones zones = MagPackingPipRenderer.computeLayoutZones(vpX0, vpY0, vpW, vpH);
-			if (controller.isHoldingCartridge() && zones.feedLipsZone().contains(event.x(), event.y())) {
-				if (controller.onClickOrDropFeedLips(System.currentTimeMillis())) {
-					playMagLoadClick();
+			long nowMs = System.currentTimeMillis();
+			LayoutZones zones = MagPackingPipRenderer.computeLayoutZones(0, 0, this.width, this.height);
+			if (controller.isHoldingCartridge()) {
+				if (zones.feedLipsZone().contains(event.x(), event.y())
+					|| zones.magBodyZone().contains(event.x(), event.y())) {
+					if (controller.magRounds().length >= controller.magCap()) {
+						controller.cancelHeldCartridge();
+						showFeedback("Магазин полон • ПКМ по магазину — разрядить", ACCENT_AMBER, nowMs);
+					} else if (controller.onClickOrDropFeedLips(nowMs)) {
+						playMagLoadClick();
+					}
+				} else if (draggedCartridgeAway || fedDuringCurrentHold) {
+					// Dropped outside magazine after drag or hold-feed -> cleanly return cartridge to box
+					controller.cancelHeldCartridge();
 				}
 			}
 			controller.onReleaseMouse();
+			lmbDownFromBox = false;
+			draggedCartridgeAway = false;
+			fedDuringCurrentHold = false;
 		}
 		return super.mouseReleased(event);
 	}
@@ -697,6 +836,25 @@ public final class MagPackingScreen extends Screen {
 	public void removed() {
 		controller.closeSession();
 		super.removed();
+	}
+
+	private void showFeedback(String text, int color, long nowMs) {
+		this.feedbackText = text;
+		this.feedbackColor = color;
+		this.feedbackUntilMs = nowMs + 2200L;
+	}
+
+	private void showRejectFeedback(int reason, long nowMs) {
+		switch (reason) {
+			case 4 -> showFeedback("Неподходящий калибр", ACCENT_CRIMSON, nowMs);
+			case 5 -> showFeedback("Магазин полон • ПКМ по магазину — разрядить", ACCENT_AMBER, nowMs);
+			case 6 -> showFeedback("Пачка пуста", ACCENT_CRIMSON, nowMs);
+			case 7 -> showFeedback("Магазин уже пуст", ACCENT_AMBER, nowMs);
+			case 8 -> showFeedback("Нет свободного слота для разрядки патронов", ACCENT_AMBER, nowMs);
+			case 9 -> showFeedback("В пачке другой тип патронов", ACCENT_AMBER, nowMs);
+			case 10 -> showFeedback("Магазин или пачка перемещены", ACCENT_CRIMSON, nowMs);
+			default -> { }
+		}
 	}
 
 	private void closeScreenCleanly() {

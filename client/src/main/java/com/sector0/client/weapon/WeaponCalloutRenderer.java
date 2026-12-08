@@ -156,6 +156,10 @@ public final class WeaponCalloutRenderer {
 		String activeName = (equippedId == null || equippedId.isEmpty())
 			? (slot == AttachSlotKind.OPTIC ? "Штатная механика" : "Пусто")
 			: WeaponAssetRegistry.displayNameRu(equippedId);
+		if (slot == AttachSlotKind.MAG && equippedId != null && !equippedId.isEmpty()) {
+			int curMagCap = catalog.attachment(equippedId).map(m -> m.capacity()).orElse(30);
+			activeName = activeName + " (" + ws.magCountFor3DVisuals() + "/" + curMagCap + ")";
+		}
 		String footer = "[F] Сменить   [Shift+F] Назад";
 
 		int tileSize = 18;
@@ -233,6 +237,13 @@ public final class WeaponCalloutRenderer {
 					16, 16,
 					0xFFFFFFFF
 				);
+				if (slot == AttachSlotKind.MAG) {
+					int cnt = opt.equipped() ? ws.magCountFor3DVisuals() : opt.magCount();
+					String badge = Integer.toString(cnt);
+					int bw = font.width(badge);
+					gfx.fill(tx + tileSize - bw - 2, cy + tileSize - 9, tx + tileSize - 1, cy + tileSize - 1, 0xCC0A1015);
+					gfx.text(font, badge, tx + tileSize - bw - 1, cy + tileSize - 8, cnt > 0 ? 0xFFE6F4E8 : 0xFFE06868, false);
+				}
 			}
 			tx += tileSize + tileGap;
 		}

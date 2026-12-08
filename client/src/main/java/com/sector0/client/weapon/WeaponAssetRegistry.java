@@ -303,6 +303,17 @@ public final class WeaponAssetRegistry {
 		return EquipmentAssetRegistry.resolveHeldItemId(stack);
 	}
 
+	public static long readItemNonce(ItemStack stack) {
+		if (stack == null || stack.isEmpty()) {
+			return 0L;
+		}
+		CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+		if (data == null || data.isEmpty()) {
+			return 0L;
+		}
+		return data.copyTag().getLongOr(NBT_NONCE_KEY, 0L);
+	}
+
 	public static byte[] readMagRounds(ItemStack stack) {
 		if (stack == null || stack.isEmpty()) {
 			return new byte[0];
@@ -313,6 +324,49 @@ public final class WeaponAssetRegistry {
 		}
 		CompoundTag tag = data.copyTag();
 		return tag.getByteArray(NBT_MAG_ROUNDS_KEY).orElse(new byte[0]);
+	}
+
+	public static int readWeaponChamberAmmoId(ItemStack stack) {
+		if (stack == null || stack.isEmpty()) {
+			return 0;
+		}
+		CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+		if (data == null || data.isEmpty()) {
+			return 0;
+		}
+		CompoundTag tag = data.copyTag();
+		int v = tag.getIntOr(NBT_CHAMBER_KEY, -1);
+		if (v >= 0) {
+			return v;
+		}
+		return Byte.toUnsignedInt(tag.getByteOr(NBT_CHAMBER_KEY, (byte) 0));
+	}
+
+	public static boolean readWeaponBoltOpen(ItemStack stack) {
+		if (stack == null || stack.isEmpty()) {
+			return false;
+		}
+		CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+		if (data == null || data.isEmpty()) {
+			return false;
+		}
+		return data.copyTag().getBooleanOr(NBT_BOLT_OPEN_KEY, false);
+	}
+
+	public static int readWeaponFireModeTag(ItemStack stack) {
+		if (stack == null || stack.isEmpty()) {
+			return 1;
+		}
+		CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+		if (data == null || data.isEmpty()) {
+			return 1;
+		}
+		CompoundTag tag = data.copyTag();
+		int v = tag.getIntOr(NBT_FIRE_MODE_KEY, -1);
+		if (v >= 0) {
+			return v;
+		}
+		return Byte.toUnsignedInt(tag.getByteOr(NBT_FIRE_MODE_KEY, (byte) 1));
 	}
 
 	public static int readAmmoBoxAmmoId(ItemStack stack) {

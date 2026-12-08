@@ -52,8 +52,7 @@ use sector0_weapons::{
     MaterialImpactOutcome, PackReject, PlayerStance, StanceControllerState,
     StanceTransitionOutcome, TacticalMode, VoxelMaterialClass, WeaponCatalog, WeaponInstanceState,
     compute_rear_wall_pushback_xz, cool_barrel_heat, is_muzzle_shot_blocked,
-    is_obstruction_fire_blocked, resolve_anatomical_hit_for_stance, resolve_voxel_impact,
-    to_medical_hit_input,
+    resolve_anatomical_hit_for_stance, resolve_voxel_impact, to_medical_hit_input,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -70,11 +69,11 @@ use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_
 use crate::npc_plugin::{RagdollNpc, angle_of_xz};
 use crate::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones};
 use crate::weapon_items::{
-    ITEM_ID_AK12_2023, ITEM_ID_M4A1_BLOCK2, ITEM_ID_MUZZLE_AK12_BRAKE,
-    ITEM_ID_MUZZLE_AK12_SUPPRESSOR, ITEM_ID_MUZZLE_M4_SF3P, ITEM_ID_MUZZLE_SOCOM556_RC2,
-    build_ammo_box_stack, build_attachment_stack, build_magazine_stack, build_weapon_stack,
-    next_item_nonce, read_item_nonce, read_slot_ammo_box, read_slot_attachment, read_slot_magazine,
-    read_slot_weapon,
+    ITEM_ID_AK12_2023, ITEM_ID_AMMO_BOX_545, ITEM_ID_AMMO_BOX_556, ITEM_ID_M4A1_BLOCK2,
+    ITEM_ID_MUZZLE_AK12_BRAKE, ITEM_ID_MUZZLE_AK12_SUPPRESSOR, ITEM_ID_MUZZLE_M4_SF3P,
+    ITEM_ID_MUZZLE_SOCOM556_RC2, build_ammo_box_stack, build_attachment_stack,
+    build_magazine_stack, build_weapon_stack, next_item_nonce, read_item_nonce, read_slot_ammo_box,
+    read_slot_attachment, read_slot_magazine, read_slot_weapon,
 };
 
 const EMBEDDED_WEAPONS_CATALOG: &str = include_str!("../../../assets/weapons/weapons_catalog.json");
@@ -678,6 +677,56 @@ pub fn validate_muzzle_not_wall_clipped(
     let hit_t = raycast_small_arms_voxels(q, eye_pos, dir, dist, true, None)
         .map(|hit| (hit.dist / dist) as f32);
     !is_muzzle_shot_blocked(hit_t)
+}
+
+/// Resolves a safe muzzle spawn origin allowing wall-pressed shots straight out of the barrel
+/// while still rejecting forged wall-clipping muzzles deep past solid cover (`pen_depth > 0.45 m`
+/// or `dist > MAX_MUZZLE_EYE_DIST_M`).
+pub fn resolve_safe_muzzle_origin(
+    query: Option<&dyn SmallArmsVoxelQuery>,
+    eye_pos: DVec3,
+    muzzle_world: DVec3,
+) -> Option<DVec3> {
+    if !eye_pos.is_finite() || !muzzle_world.is_finite() {
+        return None;
+    }
+    let delta = muzzle_world - eye_pos;
+    let dist = delta.length();
+    if !dist.is_finite() || dist > MAX_MUZZLE_EYE_DIST_M {
+        return None;
+    }
+    let Some(q) = query else {
+        return Some(muzzle_world);
+    };
+    if dist <= 1e-5 {
+        return Some(muzzle_world);
+    }
+    let dir = delta / dist;
+    if let Some(hit) = raycast_small_arms_voxels(q, eye_pos, dir, dist, true, None) {
+        let pen_depth = dist - hit.dist;
+        if pen_depth > 0.45 {
+            return None;
+        }
+        let safe_dist = (hit.dist - 0.04).max(0.05);
+        return Some(eye_pos + dir * safe_dist);
+    }
+    let muzzle_voxel = [
+        muzzle_world.x.floor() as i32,
+        muzzle_world.y.floor() as i32,
+        muzzle_world.z.floor() as i32,
+    ];
+    if q.is_solid_collider(muzzle_voxel) {
+        let eye_voxel = [
+            eye_pos.x.floor() as i32,
+            eye_pos.y.floor() as i32,
+            eye_pos.z.floor() as i32,
+        ];
+        if q.is_solid_collider(eye_voxel) {
+            return None;
+        }
+        return Some(eye_pos + dir * 0.05);
+    }
+    Some(muzzle_world)
 }
 
 /// 6-ray acoustic enclosure probe around `muzzle_world` (`0..=255`).
@@ -1510,20 +1559,6 @@ fn handle_weapon_fire_request(
         return;
     }
 
-    let obs_01 = f32::from(req.obstruction_q) / 255.0;
-    if is_obstruction_fire_blocked(obs_01) {
-        send_sector0_to_player(
-            packets,
-            sender_session,
-            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
-                &weapon,
-                &runtime,
-                REJECT_WALL_OBSTRUCTED,
-            )),
-        );
-        return;
-    }
-
     let muzzle = DVec3::from_array(req.muzzle_world);
     let aim = DVec3::new(
         f64::from(req.aim_dir[0]),
@@ -1548,7 +1583,7 @@ fn handle_weapon_fire_request(
         tf.translation.y + f64::from(stance.controller.current_eye_height_m()),
         tf.translation.z,
     );
-    if !validate_muzzle_not_wall_clipped(voxel_query, eye_pos, muzzle) {
+    let Some(safe_muzzle) = resolve_safe_muzzle_origin(voxel_query, eye_pos, muzzle) else {
         send_sector0_to_player(
             packets,
             sender_session,
@@ -1559,7 +1594,7 @@ fn handle_weapon_fire_request(
             )),
         );
         return;
-    }
+    };
 
     let fired = match weapon.cycle_fire_shot(catalog, now_ms) {
         Ok(f) => f,
@@ -1606,7 +1641,7 @@ fn handle_weapon_fire_request(
     }
 
     let aim_dir = aim.normalize();
-    let bullet_state = BulletFlightState::spawn(muzzle, aim_dir, ammo_def, stats.vel_mult);
+    let bullet_state = BulletFlightState::spawn(safe_muzzle, aim_dir, ammo_def, stats.vel_mult);
     let vel_f32 = bullet_state.proj.vel.as_vec3().to_array();
     let bullet_seed = splitmix64(rng_state) ^ u64::from(req.shot_seq);
     commands.spawn(ActiveSmallArmsBullet {
@@ -1620,20 +1655,20 @@ fn handle_weapon_fire_request(
         last_penetrated_voxel: None,
     });
 
-    let enclosure_q = compute_enclosure_q(voxel_query, muzzle);
+    let enclosure_q = compute_enclosure_q(voxel_query, safe_muzzle);
     let shot_msg = ServerMessage::WeaponShotBroadcast(WeaponShotBroadcastMsg {
         shooter_entity_id: sender_net_id,
         weapon_kind: weapon_kind_wire(&weapon.weapon_id),
         muzzle_kind: muzzle_kind_wire(weapon.attachment_id(AttachSlotKind::Muzzle)),
         ammo_id: fired.ammo_id,
         suppressed: stats.suppressed,
-        muzzle_world: muzzle.to_array(),
+        muzzle_world: safe_muzzle.to_array(),
         velocity: vel_f32,
         enclosure_q,
     });
     broadcast_within_range(
         packets,
-        muzzle,
+        safe_muzzle,
         SHOT_BROADCAST_RANGE_M,
         peer_positions,
         &shot_msg,
@@ -1779,9 +1814,32 @@ fn handle_weapon_action_request(
             };
             let med_reload_speed = med.0.weapon_mods.reload_speed_mult.clamp(0.35, 2.0);
             let remaining_s = (base_s * mag_reload_mult / med_reload_speed).clamp(0.4, 8.0);
+            let effective_weapon_nonce = if nonce != 0 {
+                nonce
+            } else if runtime.active_weapon_nonce != 0 {
+                runtime.active_weapon_nonce
+            } else {
+                let fresh = next_item_nonce();
+                runtime.active_weapon_nonce = fresh;
+                if let Some(table_ref) = table
+                    && let Some(updated_stack) = build_weapon_stack(&weapon, fresh, table_ref)
+                {
+                    let _ = replace_slot_stack(
+                        sender_entity,
+                        u16::from(held_slot),
+                        Some((updated_stack, 1)),
+                        gm,
+                        true,
+                        vanilla_present,
+                        fallback_src,
+                        commands,
+                    );
+                }
+                fresh
+            };
             runtime.reload = Some(PendingReload {
                 weapon_slot: held_slot,
-                weapon_nonce: nonce,
+                weapon_nonce: effective_weapon_nonce,
                 mag_slot,
                 mag_nonce,
                 dry,
@@ -2294,10 +2352,10 @@ fn handle_mag_pack_action(
     match req.op {
         MAG_PACK_OPEN => {
             let mag_slot = u16::from(req.mag_slot);
+            let unload_only = req.box_slot == u8::MAX;
             let box_slot = u16::from(req.box_slot);
             if mag_slot >= MAIN_INVENTORY_SLOTS
-                || box_slot >= MAIN_INVENTORY_SLOTS
-                || mag_slot == box_slot
+                || (!unload_only && (box_slot >= MAIN_INVENTORY_SLOTS || mag_slot == box_slot))
             {
                 send_mag_pack_closed(
                     packets,
@@ -2319,6 +2377,39 @@ fn handle_mag_pack_action(
                 );
                 return;
             };
+            if mag_nonce == 0 {
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    req.mag_slot,
+                    req.box_slot,
+                    PACK_REJECT_INCOMPATIBLE_CALIBER,
+                );
+                return;
+            }
+            if unload_only {
+                let session =
+                    ActiveMagPackSession::open(req.mag_slot, u8::MAX, mag_nonce, 1, now_ms);
+                runtime.mag_pack = Some(session);
+                let mag_cap = mag.effective_capacity() as u8;
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+                        active: true,
+                        mag_slot: req.mag_slot,
+                        box_slot: u8::MAX,
+                        mag_id: mag.mag_id,
+                        mag_cap,
+                        mag_rounds: mag.rounds,
+                        box_ammo_id: 0,
+                        box_count: 0,
+                        box_cap: 30,
+                        reject_reason: PACK_REJECT_NONE,
+                    }),
+                );
+                return;
+            }
             let Some((box_item_id, box_stack, box_nonce)) =
                 read_slot_ammo_box(slots, box_slot, custom_data, catalog)
             else {
@@ -2340,7 +2431,7 @@ fn handle_mag_pack_action(
                         .any(|&aid| catalog.mag_accepts_ammo(&mag.mag_id, aid))
                 })
             };
-            if mag_nonce == 0 || box_nonce == 0 || !compatible {
+            if box_nonce == 0 || !compatible {
                 send_mag_pack_closed(
                     packets,
                     sender_session,
@@ -2518,12 +2609,8 @@ fn handle_mag_pack_action(
             };
 
             // Re-read LIVE inventory slots & nonces every single step (zero-dupe lock!).
-            let live_mag =
-                read_slot_magazine(slots, u16::from(sess.mag_slot), custom_data, catalog);
-            let live_box =
-                read_slot_ammo_box(slots, u16::from(sess.box_slot), custom_data, catalog);
-            let (Some((mut mag, cur_mag_nonce)), Some((box_item_id, mut box_stack, cur_box_nonce))) =
-                (live_mag, live_box)
+            let Some((mut mag, cur_mag_nonce)) =
+                read_slot_magazine(slots, u16::from(sess.mag_slot), custom_data, catalog)
             else {
                 runtime.mag_pack = None;
                 send_mag_pack_closed(
@@ -2532,6 +2619,116 @@ fn handle_mag_pack_action(
                     sess.mag_slot,
                     sess.box_slot,
                     PACK_REJECT_SLOT_TAMPERED,
+                );
+                return;
+            };
+
+            let mut resolved_box = if sess.box_slot == u8::MAX {
+                None
+            } else {
+                let Some((bid, bs, bn)) =
+                    read_slot_ammo_box(slots, u16::from(sess.box_slot), custom_data, catalog)
+                else {
+                    runtime.mag_pack = None;
+                    send_mag_pack_closed(
+                        packets,
+                        sender_session,
+                        sess.mag_slot,
+                        sess.box_slot,
+                        PACK_REJECT_SLOT_TAMPERED,
+                    );
+                    return;
+                };
+                if bn != sess.box_nonce {
+                    runtime.mag_pack = None;
+                    send_mag_pack_closed(
+                        packets,
+                        sender_session,
+                        sess.mag_slot,
+                        sess.box_slot,
+                        PACK_REJECT_SLOT_TAMPERED,
+                    );
+                    return;
+                }
+                Some((bid, bs, bn))
+            };
+
+            // When unloading, if no box is bound OR the bound box is full / different ammo type,
+            // auto-route into an existing non-full matching box or create a fresh box in a free slot!
+            if req.op == MAG_PACK_UNLOAD_ONE
+                && let Some(top_ammo) = mag.peek_top()
+                && resolved_box.is_none_or(|(_, bs, _)| {
+                    bs.is_full() || (bs.ammo_id != 0 && bs.ammo_id != top_ammo)
+                })
+            {
+                let mut found_partial: Option<(
+                    u8,
+                    &'static str,
+                    sector0_weapons::AmmoBoxStack,
+                    u64,
+                )> = None;
+                let mut free_slot: Option<u8> = None;
+                for s in 0..MAIN_INVENTORY_SLOTS {
+                    if s == u16::from(sess.mag_slot) {
+                        continue;
+                    }
+                    if let Some((bid, bs, bn)) = read_slot_ammo_box(slots, s, custom_data, catalog)
+                    {
+                        if bn != 0 && !bs.is_full() && (bs.ammo_id == top_ammo || bs.ammo_id == 0) {
+                            found_partial = Some((s as u8, bid, bs, bn));
+                            break;
+                        }
+                    } else if free_slot.is_none() && slots.get(usize::from(s)).is_none() {
+                        free_slot = Some(s as u8);
+                    }
+                }
+                if let Some((ns, bid, bs, bn)) = found_partial {
+                    sess.box_slot = ns;
+                    sess.box_nonce = bn;
+                    resolved_box = Some((bid, bs, bn));
+                } else if let Some(fs) = free_slot {
+                    let new_box_id = if top_ammo <= 4 {
+                        ITEM_ID_AMMO_BOX_545
+                    } else {
+                        ITEM_ID_AMMO_BOX_556
+                    };
+                    let cap = catalog.ammo_box(new_box_id).map_or(30, |b| b.capacity);
+                    let fresh_nonce = next_item_nonce();
+                    sess.box_slot = fs;
+                    sess.box_nonce = fresh_nonce;
+                    resolved_box = Some((
+                        new_box_id,
+                        sector0_weapons::AmmoBoxStack {
+                            ammo_id: top_ammo,
+                            count: 0,
+                            capacity: cap,
+                        },
+                        fresh_nonce,
+                    ));
+                }
+            }
+
+            let Some((box_item_id, mut box_stack, cur_box_nonce)) = resolved_box else {
+                let mag_cap = mag.effective_capacity() as u8;
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+                        active: true,
+                        mag_slot: sess.mag_slot,
+                        box_slot: sess.box_slot,
+                        mag_id: mag.mag_id,
+                        mag_cap,
+                        mag_rounds: mag.rounds,
+                        box_ammo_id: 0,
+                        box_count: 0,
+                        box_cap: 30,
+                        reject_reason: if req.op == MAG_PACK_UNLOAD_ONE {
+                            PACK_REJECT_BOX_FULL
+                        } else {
+                            PACK_REJECT_BOX_EMPTY
+                        },
+                    }),
                 );
                 return;
             };
@@ -2941,10 +3138,10 @@ pub(crate) fn tick_weapon_runtimes(
                         .get(usize::from(sess.mag_slot))
                         .and_then(|ent| inv.custom_data.get(ent).ok())
                         .is_some_and(|cd| read_item_nonce(cd) == sess.mag_nonce);
-                    let box_ok = s
-                        .get(usize::from(sess.box_slot))
-                        .and_then(|ent| inv.custom_data.get(ent).ok())
-                        .is_some_and(|cd| read_item_nonce(cd) == sess.box_nonce);
+                    let box_ok = sess.box_slot == u8::MAX
+                        || s.get(usize::from(sess.box_slot))
+                            .and_then(|ent| inv.custom_data.get(ent).ok())
+                            .is_some_and(|cd| read_item_nonce(cd) == sess.box_nonce);
                     mag_ok && box_ok
                 });
             if !valid {
@@ -4866,6 +5063,254 @@ mod tests {
         assert!(
             dmg_events.is_empty(),
             "Creative player must not receive ballistic medical damage events"
+        );
+    }
+
+    #[test]
+    fn resolve_safe_muzzle_origin_clamps_wall_pressed_barrel_and_rejects_deep_wall_clip() {
+        struct WallAtZ1;
+        impl SmallArmsVoxelQuery for WallAtZ1 {
+            fn sample_ballistic(&self, voxel: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+                if voxel[2] == 1 {
+                    Some((VoxelMaterialClass::StoneConcrete, 1.0))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let eye = DVec3::new(0.5, 1.6, 0.80);
+        // Wall-pressed barrel penetrating only 0.25 m into the z=1 wall -> clamped safely to wall face (z <= 0.98)
+        let wall_pressed_muzzle = DVec3::new(0.5, 1.6, 1.25);
+        let safe = resolve_safe_muzzle_origin(Some(&WallAtZ1), eye, wall_pressed_muzzle).expect(
+            "wall-pressed muzzle within 0.45 m penetration must clamp instead of rejecting",
+        );
+        assert!(
+            safe.z < 1.0 && safe.z > eye.z,
+            "clamped muzzle must sit just in front of wall face, got {safe:?}"
+        );
+
+        // Forged wall-clip muzzle 0.70 m past wall face (> 0.45 m) -> strictly rejected
+        let forged_muzzle = DVec3::new(0.5, 1.6, 1.70);
+        assert!(
+            resolve_safe_muzzle_origin(Some(&WallAtZ1), eye, forged_muzzle).is_none(),
+            "deep wall-clipped forged muzzle must still be rejected"
+        );
+    }
+
+    #[test]
+    fn mag_pack_unload_partial_mag_auto_creates_new_box_when_bound_box_full_or_absent() {
+        let (mut app, player, session) = setup_inventory_test_app();
+
+        // Slot 2: partially loaded AK-12 30rd mag (12 rounds). Slot 3: FULL 30/30 5.45 BS box.
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    let mut partial_mag = MagazineStack::new(ITEM_ID_MAG_AK12_30, 30);
+                    for _ in 0..12 {
+                        assert!(partial_mag.push_round(AMMO_ID_545_PP));
+                    }
+                    let mag_stack =
+                        build_magazine_stack(&partial_mag, next_item_nonce(), &table).unwrap();
+                    let full_box = build_ammo_box_stack(
+                        ITEM_ID_AMMO_BOX_545,
+                        AmmoBoxStack {
+                            ammo_id: AMMO_ID_545_BS,
+                            count: 30,
+                            capacity: 30,
+                        },
+                        next_item_nonce(),
+                        &table,
+                    )
+                    .unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        2,
+                        Some((mag_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+                    assert!(replace_slot_stack(
+                        player,
+                        3,
+                        Some((full_box, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // Open unload-only session with box_slot = 255 (no pre-bound box) -> must succeed!
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::MagPackAction(MagPackActionMsg {
+                    op: MAG_PACK_OPEN,
+                    mag_slot: 2,
+                    box_slot: 255,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        let open_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            open_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::MagPackSessionSync(s) if s.active && s.reject_reason == REJECT_NONE
+            )),
+            "MAG_PACK_OPEN with box_slot=255 must open cleanly, got {open_msgs:?}"
+        );
+
+        // Advance >= 320 ms and unload 1 round from partial mag -> must auto-create new 5.45 PP box with count=1!
+        app.world_mut().resource_mut::<WeaponSimClock>().now_ms += 350;
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::MagPackAction(MagPackActionMsg {
+                    op: MAG_PACK_UNLOAD_ONE,
+                    mag_slot: 2,
+                    box_slot: 3, // Even pointing at the full 30/30 BS box, server routes to a fresh PP box!
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        app.update();
+        let unload_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            unload_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::MagPackSessionSync(s)
+                    if s.active
+                    && s.reject_reason == REJECT_NONE
+                    && s.mag_rounds.len() == 11
+                    && s.box_ammo_id == AMMO_ID_545_PP
+                    && s.box_count == 1
+                    && s.box_slot != 3
+            )),
+            "MAG_PACK_UNLOAD_ONE must route unloaded round to a new PP ammo box (11 in mag + 1 in new box), got {unload_msgs:?}"
+        );
+    }
+
+    #[test]
+    fn tactical_reload_partial_magazine_succeeds_even_with_zero_initial_nonce() {
+        let (mut app, player, session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    let mut rifle = WeaponInstanceState::from_catalog_default(
+                        &catalog,
+                        ITEM_ID_AK12_2023,
+                        None,
+                    )
+                    .unwrap();
+                    rifle.chamber_ammo = Some(AMMO_ID_545_PP);
+                    let mut partial_mag = MagazineStack::new(ITEM_ID_MAG_AK12_30, 30);
+                    for _ in 0..17 {
+                        assert!(partial_mag.push_round(AMMO_ID_545_PP));
+                    }
+                    rifle.mag = Some(partial_mag);
+                    // Simulate newly given item with nonce = 0!
+                    let rifle_stack = build_weapon_stack(&rifle, 0, &table).unwrap();
+
+                    let mut fresh_mag = MagazineStack::new(ITEM_ID_MAG_AK12_30, 30);
+                    for _ in 0..30 {
+                        assert!(fresh_mag.push_round(AMMO_ID_545_PP));
+                    }
+                    let spare_stack = build_magazine_stack(&fresh_mag, 0, &table).unwrap();
+
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((rifle_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+                    assert!(replace_slot_stack(
+                        player,
+                        4,
+                        Some((spare_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // Trigger tactical reload on partial (17/30) magazine
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                    action: ACTION_RELOAD_START,
+                    preferred_mag_slot: -1,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        app.update();
+        let start_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            start_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s) if s.reload_state == 1 && s.reject_reason == REJECT_NONE
+            )),
+            "tactical reload on 17/30 partial mag must start (reload_state=1), got {start_msgs:?}"
+        );
+
+        // Advance past tactical reload duration (~2.15 s = 43 fixed ticks) and tick weapon runtimes
+        for _ in 0..50 {
+            app.world_mut().resource_mut::<WeaponSimClock>().now_ms += 50;
+            app.world_mut()
+                .run_system_cached(tick_weapon_runtimes)
+                .unwrap();
+        }
+        app.update();
+        let done_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            done_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s)
+                    if s.reload_state == 0 && s.mag_count == 30 && s.chamber_ammo_id == AMMO_ID_545_PP
+            )),
+            "tactical reload must complete with 30/30 + 1 in chamber, got {done_msgs:?}"
         );
     }
 }

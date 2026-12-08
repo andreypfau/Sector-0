@@ -49,6 +49,11 @@ public final class CameraShakeController {
 	private float seismicRollDeg;
 	private float seismicAgeS;
 	private float seismicDurationS;
+	private float flinchPitchDeg;
+	private float flinchYawDeg;
+	private float flinchRollDeg;
+	private float flinchAgeS;
+	private float flinchDurationS;
 	private float fovKickPeakDeg;
 	private float fovKickAgeS;
 	private float fovKickDurationS;
@@ -68,6 +73,33 @@ public final class CameraShakeController {
 			return;
 		}
 		trauma = Math.clamp(trauma + amount, 0.0f, 1.0f);
+	}
+
+	/**
+	 * Applies a crisp directional flinch / aim-punch impulse (near-miss supersonic bullet crack or incoming bullet hit)
+	 * that snaps immediately and settles smoothly without disturbing vehicle blast kicks.
+	 */
+	public void addFlinchKick(float pitchDeg, float yawDeg, float rollDeg, float durationS) {
+		float safeP = Float.isFinite(pitchDeg) ? Math.clamp(pitchDeg, -8.0f, 8.0f) : 0.0f;
+		float safeY = Float.isFinite(yawDeg) ? Math.clamp(yawDeg, -8.0f, 8.0f) : 0.0f;
+		float safeR = Float.isFinite(rollDeg) ? Math.clamp(rollDeg, -10.0f, 10.0f) : 0.0f;
+		float safeDur = Float.isFinite(durationS) ? Math.clamp(durationS, 0.08f, 0.65f) : 0.24f;
+		if (Math.abs(safeP) < 1e-4f && Math.abs(safeY) < 1e-4f && Math.abs(safeR) < 1e-4f) {
+			return;
+		}
+		if (flinchDurationS > 0.0f && flinchAgeS < flinchDurationS) {
+			float u = flinchAgeS / flinchDurationS;
+			float curEnv = (float) Math.exp(-3.0 * u) * (1.0f - u);
+			flinchPitchDeg = Math.clamp(flinchPitchDeg * curEnv + safeP, -8.5f, 8.5f);
+			flinchYawDeg = Math.clamp(flinchYawDeg * curEnv + safeY, -8.5f, 8.5f);
+			flinchRollDeg = Math.clamp(flinchRollDeg * curEnv + safeR, -11.0f, 11.0f);
+		} else {
+			flinchPitchDeg = safeP;
+			flinchYawDeg = safeY;
+			flinchRollDeg = safeR;
+		}
+		flinchAgeS = 0.0f;
+		flinchDurationS = safeDur;
 	}
 
 	public float trauma() {
@@ -366,6 +398,11 @@ public final class CameraShakeController {
 		seismicRollDeg = 0.0f;
 		seismicAgeS = 0.0f;
 		seismicDurationS = 0.0f;
+		flinchPitchDeg = 0.0f;
+		flinchYawDeg = 0.0f;
+		flinchRollDeg = 0.0f;
+		flinchAgeS = 0.0f;
+		flinchDurationS = 0.0f;
 		fovKickPeakDeg = 0.0f;
 		fovKickAgeS = 0.0f;
 		fovKickDurationS = 0.0f;
@@ -488,6 +525,19 @@ public final class CameraShakeController {
 				kRoll += seismicRollDeg * env * opticBlastScale;
 			} else {
 				seismicDurationS = 0.0f;
+			}
+		}
+
+		if (flinchDurationS > 0.0f && flinchAgeS < flinchDurationS) {
+			flinchAgeS += dt;
+			if (flinchAgeS < flinchDurationS) {
+				float u = flinchAgeS / flinchDurationS;
+				float env = (float) Math.exp(-3.0 * u) * (1.0f - u);
+				kPitch += flinchPitchDeg * env;
+				kYaw += flinchYawDeg * env;
+				kRoll += flinchRollDeg * env;
+			} else {
+				flinchDurationS = 0.0f;
 			}
 		}
 

@@ -17,18 +17,23 @@ import com.sector0.client.weapon.WeaponSpecLoader.WeaponDef;
 public final class WeaponProceduralPhysics {
 	public static final float CAMERA_RECOVERY_FRACTION = 0.55f;
 	public static final float CAMERA_RECOVERY_DURATION_S = 0.22f;
+	public static final float CAMERA_RECOVERY_DELAY_S = 0.135f;
+	public static final float CAMERA_RECOVERY_CAP_DEG = 6.0f;
+	private static final float CAMERA_KICK_RISE_TAU_S = 0.016f;
 	public static final float MOUNTED_RECOIL_MULT = 0.38f;
 	public static final float MOUNTED_SWAY_MULT = 0.32f;
 
-	public static final float SPRING_OMEGA_MIN = 28.0f;
-	public static final float SPRING_OMEGA_DEFAULT = 30.0f;
-	public static final float SPRING_OMEGA_MAX = 34.0f;
-	public static final float SPRING_DAMPING_ZETA = 0.68f;
+	public static final float SPRING_OMEGA_MIN = 22.0f;
+	public static final float SPRING_OMEGA_DEFAULT = 25.0f;
+	public static final float SPRING_OMEGA_MAX = 29.0f;
+	public static final float SPRING_DAMPING_ZETA = 1.05f;
 
 	public static final float HOLD_BREATH_MAX_S = 5.5f;
 	public static final float HOLD_BREATH_EXHAUST_S = 4.0f;
 	public static final float HOLD_BREATH_DAMPING_MULT = 0.18f; // 82% damping
 
+	public static final float SHOT_HEAT_BASE = 0.024f;
+	public static final float SHOT_HEAT_SUPPRESSED = 0.032f;
 	public static final float HEAT_COOL_RATE_PER_S = 0.045f;
 	public static final float HEAT_COOL_RAIN_MULT = 1.35f;
 	public static final float HEAT_COOL_WATER_MULT = 3.0f;
@@ -79,9 +84,11 @@ public final class WeaponProceduralPhysics {
 	) {
 	}
 
-	// Layer 1: Camera kick + 55% recovery
+	// Layer 1: Camera kick (smooth rise) + pause-gated 55% recovery
 	private float cameraPitchDeg;
 	private float cameraYawDeg;
+	private float queuedKickPitchDeg;
+	private float queuedKickYawDeg;
 	private float pendingRecoveryDeg;
 	private float recoveryRemainingS;
 	private float pendingApplyPitchDeltaDeg;
@@ -89,19 +96,26 @@ public final class WeaponProceduralPhysics {
 	private int burstCount;
 	private float timeSinceShotS = 10.0f;
 
-	// Layer 2: 2nd-order weapon spring-damper
+	// Layer 2: Critically damped 2nd-order weapon spring-damper (zero downward overshoot)
 	private float springZM;
 	private float springZVel;
+	private float springYM;
+	private float springYVel;
 	private float springPitchDeg;
 	private float springPitchVel;
+	private float springYawDeg;
+	private float springYawVel;
 	private float springRollDeg;
 	private float springRollVel;
 	private float springOmegaN = SPRING_OMEGA_DEFAULT;
 	private float springZeta = SPRING_DAMPING_ZETA;
 
-	// Layer 3: Weight lag & Lissajous breath sway
+	// Layer 3: Weight lag, Lissajous breath sway & full Superb-Warfare movement kinematics
 	private float lagYawDeg;
 	private float lagPitchDeg;
+	private float lagRollDeg;
+	private float lagShiftXM;
+	private float lagShiftYM;
 	private float breathPhaseS;
 	private float holdBreathUsedS;
 	private float breathExhaustedS;
@@ -109,6 +123,26 @@ public final class WeaponProceduralPhysics {
 	private float breathSwayYDeg;
 	private float walkBobPhaseS;
 	private float walkBobStrength01;
+	private float sprintBlend01;
+	private float crawlBlend01;
+	private float strafeSmooth;
+	private float forwardSmooth;
+	private float verticalLagYM;
+	private float verticalLagPitchDeg;
+	private float landingDipYM;
+	private float landingDipVel;
+	private boolean prevOnGround = true;
+	private float prevVelYMps;
+	private float peakAirFallSpeedMps;
+	private float airTimeS;
+	private float camPitchKickDeg;
+	private float camPitchKickVel;
+	private float adsBobBlend01;
+	private boolean lastMounted;
+	private float cameraBobOffsetXM;
+	private float cameraBobOffsetYM;
+	private float cameraBobRollDeg;
+	private float cameraPitchKickDeg;
 
 	// Barrel heat & smoothed obstruction
 	private float heat01;
@@ -128,6 +162,8 @@ public final class WeaponProceduralPhysics {
 	public void reset() {
 		cameraPitchDeg = 0.0f;
 		cameraYawDeg = 0.0f;
+		queuedKickPitchDeg = 0.0f;
+		queuedKickYawDeg = 0.0f;
 		pendingRecoveryDeg = 0.0f;
 		recoveryRemainingS = 0.0f;
 		pendingApplyPitchDeltaDeg = 0.0f;
@@ -136,14 +172,21 @@ public final class WeaponProceduralPhysics {
 		timeSinceShotS = 10.0f;
 		springZM = 0.0f;
 		springZVel = 0.0f;
+		springYM = 0.0f;
+		springYVel = 0.0f;
 		springPitchDeg = 0.0f;
 		springPitchVel = 0.0f;
+		springYawDeg = 0.0f;
+		springYawVel = 0.0f;
 		springRollDeg = 0.0f;
 		springRollVel = 0.0f;
 		springOmegaN = SPRING_OMEGA_DEFAULT;
 		springZeta = SPRING_DAMPING_ZETA;
 		lagYawDeg = 0.0f;
 		lagPitchDeg = 0.0f;
+		lagRollDeg = 0.0f;
+		lagShiftXM = 0.0f;
+		lagShiftYM = 0.0f;
 		breathPhaseS = 0.0f;
 		holdBreathUsedS = 0.0f;
 		breathExhaustedS = 0.0f;
@@ -151,6 +194,26 @@ public final class WeaponProceduralPhysics {
 		breathSwayYDeg = 0.0f;
 		walkBobPhaseS = 0.0f;
 		walkBobStrength01 = 0.0f;
+		sprintBlend01 = 0.0f;
+		crawlBlend01 = 0.0f;
+		strafeSmooth = 0.0f;
+		forwardSmooth = 0.0f;
+		verticalLagYM = 0.0f;
+		verticalLagPitchDeg = 0.0f;
+		landingDipYM = 0.0f;
+		landingDipVel = 0.0f;
+		prevOnGround = true;
+		prevVelYMps = 0.0f;
+		peakAirFallSpeedMps = 0.0f;
+		airTimeS = 0.0f;
+		camPitchKickDeg = 0.0f;
+		camPitchKickVel = 0.0f;
+		adsBobBlend01 = 0.0f;
+		lastMounted = false;
+		cameraBobOffsetXM = 0.0f;
+		cameraBobOffsetYM = 0.0f;
+		cameraBobRollDeg = 0.0f;
+		cameraPitchKickDeg = 0.0f;
 		heat01 = 0.0f;
 		smoothedObstruction01 = 0.0f;
 		prevStance = PlayerStance.STANDING;
@@ -206,10 +269,12 @@ public final class WeaponProceduralPhysics {
 
 		cameraPitchDeg += pitchKickDeg;
 		cameraYawDeg += yawKickDeg;
-		pendingApplyPitchDeltaDeg += pitchKickDeg;
-		pendingApplyYawDeltaDeg += yawKickDeg;
-		pendingRecoveryDeg += pitchKickDeg * CAMERA_RECOVERY_FRACTION;
-		recoveryRemainingS = CAMERA_RECOVERY_DURATION_S;
+		// Smoothly rise camera over ~45 ms instead of a single-frame teleport, and defer gentle settle
+		// until firing pauses (> 95 ms) so full-auto climbs steadily without up-down seesaw fighting.
+		queuedKickPitchDeg += pitchKickDeg;
+		queuedKickYawDeg += yawKickDeg;
+		pendingRecoveryDeg = Math.min(CAMERA_RECOVERY_CAP_DEG, pendingRecoveryDeg + pitchKickDeg * CAMERA_RECOVERY_FRACTION);
+		recoveryRemainingS = Math.max(0.04f, CAMERA_RECOVERY_DURATION_S - CAMERA_RECOVERY_DELAY_S);
 		burstCount = Math.min(burstCount + 1, 1000);
 		timeSinceShotS = 0.0f;
 
@@ -217,19 +282,26 @@ public final class WeaponProceduralPhysics {
 		springOmegaN = SPRING_OMEGA_MIN + (SPRING_OMEGA_MAX - SPRING_OMEGA_MIN) * ergo01;
 		springZeta = SPRING_DAMPING_ZETA;
 
-		float springScale = Math.clamp(postureMult * av * medR * profile, 0.25f, 2.5f);
-		float springZKickM = Math.clamp(0.038f * springScale, 0.015f, 0.048f);
-		float springPitchKickDeg = Math.clamp(4.2f * springScale, 1.6f, 5.5f);
-		float springRollKickDeg = Math.clamp(r * 1.4f * springScale, -1.4f, 1.4f);
+		float springScale = Math.clamp(postureMult * av * medR * profile, 0.25f, 2.2f);
+		float springZKickM = Math.clamp(0.046f * springScale, 0.020f, 0.062f);
+		float springYKickM = Math.clamp(0.0042f * springScale, 0.0015f, 0.0075f);
+		float springPitchKickDeg = Math.clamp(2.95f * springScale, 1.2f, 4.4f);
+		float springYawKickDeg = Math.clamp((yawBias * 0.6f + r * 0.90f) * springScale, -1.20f, 1.20f);
+		float springRollKickDeg = Math.clamp(r * 1.75f * springScale, -2.2f, 2.2f);
 
-		springZM = Math.min(0.08f, springZM + springZKickM);
-		springZVel += springZKickM * 10.0f;
-		springPitchDeg = Math.min(15.0f, springPitchDeg + springPitchKickDeg);
-		springPitchVel += springPitchKickDeg * 8.0f;
-		springRollDeg = Math.clamp(springRollDeg + springRollKickDeg, -6.0f, 6.0f);
-		springRollVel += springRollKickDeg * 8.0f;
+		springZM = Math.min(0.088f, springZM + springZKickM);
+		springZVel += springZKickM * 4.8f;
+		springYM = Math.min(0.012f, springYM + springYKickM);
+		springYVel += springYKickM * 2.5f;
+		springPitchDeg = Math.min(9.5f, springPitchDeg + springPitchKickDeg);
+		springPitchVel += springPitchKickDeg * 3.2f;
+		springYawDeg = Math.clamp(springYawDeg + springYawKickDeg, -3.8f, 3.8f);
+		springYawVel += springYawKickDeg * 4.0f;
+		springRollDeg = Math.clamp(springRollDeg + springRollKickDeg, -5.5f, 5.5f);
+		springRollVel += springRollKickDeg * 4.0f;
 
-		float heatAdd = weapon != null ? sanitizeClamped(weapon.heatPerShot(), 0.0f, 0.25f, 0.0115f) : 0.0115f;
+		float rawHeat = weapon != null ? sanitizeClamped(weapon.heatPerShot(), 0.0f, 0.25f, 0.0115f) : 0.0115f;
+		float heatAdd = Math.max(rawHeat, SHOT_HEAT_BASE);
 		heat01 = Math.clamp(heat01 + heatAdd, 0.0f, 1.0f);
 
 		return new RecoilImpulse(pitchKickDeg, yawKickDeg, springZKickM, springPitchKickDeg, springRollKickDeg);
@@ -242,10 +314,122 @@ public final class WeaponProceduralPhysics {
 		if (!Float.isFinite(dYawDeg) || !Float.isFinite(dPitchDeg)) {
 			return;
 		}
+		float dy = Math.clamp(dYawDeg, -35.0f, 35.0f);
+		float dp = Math.clamp(dPitchDeg, -35.0f, 35.0f);
 		float weightFactor = Math.clamp((100.0f - sanitizeClamped(effectiveErgo, 0.0f, 100.0f, 58.0f)) / 100.0f, 0.15f, 1.0f);
-		float gain = 0.08f + 0.18f * weightFactor;
-		lagYawDeg = Math.clamp(lagYawDeg - dYawDeg * gain, -7.5f, 7.5f);
-		lagPitchDeg = Math.clamp(lagPitchDeg - dPitchDeg * gain, -5.5f, 5.5f);
+		float rotGain = 0.10f + 0.20f * weightFactor;
+		float shiftGain = 0.00085f + 0.00115f * weightFactor;
+		lagYawDeg = Math.clamp(lagYawDeg - dy * rotGain, -8.0f, 8.0f);
+		lagPitchDeg = Math.clamp(lagPitchDeg + dp * rotGain, -6.0f, 6.0f);
+		lagRollDeg = Math.clamp(lagRollDeg - dy * rotGain * 0.55f, -5.5f, 5.5f);
+		lagShiftXM = Math.clamp(lagShiftXM - dy * shiftGain, -0.032f, 0.032f);
+		lagShiftYM = Math.clamp(lagShiftYM + dp * shiftGain, -0.024f, 0.024f);
+	}
+
+	/**
+	 * Steps smooth movement reactivity (sprint/crawl blend, strafe roll, forward inertia, jump/fall/landing spring)
+	 * at render frame rate so the held firearm/prop responds organically to every player movement.
+	 */
+	public void stepMovementKinematics(
+		float dtS,
+		boolean sprinting,
+		boolean crawlingActive,
+		float strafeMps,
+		float forwardMps,
+		float velYMps,
+		boolean onGround
+	) {
+		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
+			return;
+		}
+		float targetSprint = sprinting ? 1.0f : 0.0f;
+		float sprintAlpha = 1.0f - (float) Math.exp(-dtS / (sprinting ? 0.085f : 0.038f));
+		sprintBlend01 += (targetSprint - sprintBlend01) * sprintAlpha;
+		if (Math.abs(targetSprint - sprintBlend01) < 1e-4f) {
+			sprintBlend01 = targetSprint;
+		}
+
+		float targetCrawl = crawlingActive ? 1.0f : 0.0f;
+		float crawlAlpha = 1.0f - (float) Math.exp(-dtS / 0.11f);
+		crawlBlend01 += (targetCrawl - crawlBlend01) * crawlAlpha;
+		if (Math.abs(targetCrawl - crawlBlend01) < 1e-4f) {
+			crawlBlend01 = targetCrawl;
+		}
+
+		float normStrafe = Float.isFinite(strafeMps) ? Math.clamp(strafeMps / 4.3f, -1.25f, 1.25f) : 0.0f;
+		float normFwd = Float.isFinite(forwardMps) ? Math.clamp(forwardMps / 5.5f, -1.0f, 1.25f) : 0.0f;
+		float moveAlpha = 1.0f - (float) Math.exp(-dtS / 0.085f);
+		strafeSmooth += (normStrafe - strafeSmooth) * moveAlpha;
+		forwardSmooth += (normFwd - forwardSmooth) * moveAlpha;
+
+		float safeVy = Float.isFinite(velYMps) ? Math.clamp(velYMps, -18.0f, 12.0f) : 0.0f;
+		if (prevOnGround && !onGround) {
+			// Crisp jump push-off inertia dip on weapon + subtle upward camera lift
+			peakAirFallSpeedMps = 0.0f;
+			airTimeS = 0.0f;
+			if (safeVy > 1.8f) {
+				float jumpScale = Math.clamp(safeVy / 8.5f, 0.35f, 1.15f);
+				landingDipVel -= 0.24f * jumpScale;
+				camPitchKickVel -= 15.0f * jumpScale;
+			}
+		}
+		if (!onGround) {
+			airTimeS += dtS;
+			if (safeVy < 0.0f) {
+				peakAirFallSpeedMps = Math.max(peakAirFallSpeedMps, -safeVy);
+			}
+		} else if (!prevOnGround) {
+			// Use peakAirFallSpeedMps so 20 Hz landing ticks with dm.y == 0 still trigger weighty landing dip
+			float fallSpeed = Math.max(peakAirFallSpeedMps, Math.max(0.0f, -prevVelYMps));
+			if (fallSpeed > 1.6f || airTimeS > 0.18f) {
+				float effSpeed = Math.max(fallSpeed, airTimeS * 8.5f);
+				float impact = Math.clamp((effSpeed - 1.4f) / 10.0f, 0.22f, 1.0f);
+				verticalLagYM *= 0.20f;
+				landingDipYM -= 0.0085f * impact;
+				landingDipVel -= 0.62f * impact;
+				camPitchKickDeg = Math.clamp(camPitchKickDeg + 0.55f * impact, -3.5f, 4.5f);
+				camPitchKickVel += 26.0f * impact;
+			}
+			peakAirFallSpeedMps = 0.0f;
+			airTimeS = 0.0f;
+		}
+		prevOnGround = onGround;
+		prevVelYMps = safeVy;
+
+		float targetVertY = onGround ? 0.0f : Math.clamp(-safeVy * 0.0042f, -0.024f, 0.028f);
+		float targetVertPitch = onGround ? 0.0f : Math.clamp(-safeVy * 0.55f, -3.5f, 4.2f);
+		float vertAlpha = 1.0f - (float) Math.exp(-dtS / 0.075f);
+		verticalLagYM += (targetVertY - verticalLagYM) * vertAlpha;
+		verticalLagPitchDeg += (targetVertPitch - verticalLagPitchDeg) * vertAlpha;
+
+		// Critically damped landing dip-and-rebound & camera pitch-kick springs
+		float remaining = dtS;
+		while (remaining > 0.0f) {
+			float sub = Math.min(remaining, MAX_SPRING_SUBSTEP_S);
+			float w = 17.5f;
+			float acc = -(w * w) * landingDipYM - 2.0f * 0.90f * w * landingDipVel;
+			landingDipVel += acc * sub;
+			landingDipYM = Math.clamp(landingDipYM + landingDipVel * sub, -0.048f, 0.020f);
+
+			float wk = 17.0f;
+			float kAcc = -(wk * wk) * camPitchKickDeg - 2.0f * 0.90f * wk * camPitchKickVel;
+			camPitchKickVel += kAcc * sub;
+			camPitchKickDeg = Math.clamp(camPitchKickDeg + camPitchKickVel * sub, -3.5f, 4.5f);
+			remaining -= sub;
+		}
+
+		// Update grounded camera bob telemetry (read per-frame by CameraMixin)
+		float adsDamp = 1.0f - adsBobBlend01 * 0.65f;
+		float mountDamp = lastMounted ? 0.15f : 1.0f;
+		float groundWeight = onGround ? 1.0f : 0.15f;
+		float strideAmp = walkBobStrength01 * groundWeight * (1.0f - crawlBlend01 * 0.45f) * mountDamp;
+		float sinBob = (float) Math.sin(walkBobPhaseS);
+		float cos2Bob = (float) Math.cos(walkBobPhaseS * 2.0f);
+		cameraBobOffsetXM = sinBob * (0.011f + 0.012f * sprintBlend01) * strideAmp * adsDamp;
+		cameraBobOffsetYM = ((cos2Bob - 1.0f) * (0.012f + 0.013f * sprintBlend01) * strideAmp + landingDipYM * 1.15f) * adsDamp;
+		cameraBobRollDeg = (sinBob * (0.38f + 0.62f * sprintBlend01) * strideAmp - strafeSmooth * (0.85f * mountDamp))
+			* (1.0f - adsBobBlend01 * 0.55f);
+		cameraPitchKickDeg = camPitchKickDeg * (1.0f - adsBobBlend01 * 0.45f);
 	}
 
 	public void beginStanceTransition(PlayerStance from, PlayerStance to, float durationS, boolean fromSprint) {
@@ -308,33 +492,52 @@ public final class WeaponProceduralPhysics {
 			burstCount = 0;
 		}
 
-		// Layer 1: 55% vertical camera kick recovery over 0.22 s
-		if (pendingRecoveryDeg > 0.0f && recoveryRemainingS > 0.0f) {
-			float stepDt = Math.min(dtS, recoveryRemainingS);
-			float frac = Math.clamp(stepDt / recoveryRemainingS, 0.0f, 1.0f);
-			float recovered = pendingRecoveryDeg * frac;
-			pendingRecoveryDeg = Math.max(0.0f, pendingRecoveryDeg - recovered);
-			recoveryRemainingS = Math.max(0.0f, recoveryRemainingS - stepDt);
-			cameraPitchDeg -= recovered;
-			pendingApplyPitchDeltaDeg -= recovered;
+		// Layer 1a: Smoothly emit queued camera kick over ~45 ms (crisp climb, zero 1-frame snap)
+		if (Math.abs(queuedKickPitchDeg) > 1e-4f || Math.abs(queuedKickYawDeg) > 1e-4f) {
+			float kickAlpha = 1.0f - (float) Math.exp(-dtS / CAMERA_KICK_RISE_TAU_S);
+			float dp = Math.abs(queuedKickPitchDeg) < 0.015f ? queuedKickPitchDeg : queuedKickPitchDeg * kickAlpha;
+			float dy = Math.abs(queuedKickYawDeg) < 0.015f ? queuedKickYawDeg : queuedKickYawDeg * kickAlpha;
+			queuedKickPitchDeg -= dp;
+			queuedKickYawDeg -= dy;
+			pendingApplyPitchDeltaDeg += dp;
+			pendingApplyYawDeltaDeg += dy;
 		}
 
-		// Layer 2: substepped 2nd-order weapon spring-damper
+		// Layer 1b: 55% vertical camera settle ONLY after firing pauses (> 95 ms), never fighting mid-burst!
+		if (pendingRecoveryDeg > 0.0f && recoveryRemainingS > 0.0f && timeSinceShotS >= CAMERA_RECOVERY_DELAY_S) {
+			float activeDt = Math.min(dtS, timeSinceShotS - CAMERA_RECOVERY_DELAY_S);
+			if (activeDt > 0.0f) {
+				float stepDt = Math.min(activeDt, recoveryRemainingS);
+				float frac = Math.clamp(stepDt / recoveryRemainingS, 0.0f, 1.0f);
+				float recovered = pendingRecoveryDeg * frac;
+				pendingRecoveryDeg = Math.max(0.0f, pendingRecoveryDeg - recovered);
+				recoveryRemainingS = Math.max(0.0f, recoveryRemainingS - stepDt);
+				cameraPitchDeg -= recovered;
+				pendingApplyPitchDeltaDeg -= recovered;
+			}
+		}
+
+		// Layer 2: substepped critically damped 2nd-order weapon spring-damper
 		float omega = Math.clamp(springOmegaN, SPRING_OMEGA_MIN, SPRING_OMEGA_MAX);
-		float zeta = Math.clamp(springZeta, 0.2f, 2.0f);
+		float zeta = Math.clamp(springZeta, 0.5f, 2.0f);
 		float remaining = dtS;
 		while (remaining > 0.0f) {
 			float sub = Math.min(remaining, MAX_SPRING_SUBSTEP_S);
 			stepSpringZ(omega, zeta, sub);
+			stepSpringY(omega, zeta, sub);
 			stepSpringPitch(omega, zeta, sub);
+			stepSpringYaw(omega, zeta, sub);
 			stepSpringRoll(omega, zeta, sub);
 			remaining -= sub;
 		}
 
 		// Layer 3a: exponential weight lag damping
-		float lagDecay = (float) Math.exp(-11.0 * dtS);
+		float lagDecay = (float) Math.exp(-10.5 * dtS);
 		lagYawDeg *= lagDecay;
 		lagPitchDeg *= lagDecay;
+		lagRollDeg *= lagDecay;
+		lagShiftXM *= lagDecay;
+		lagShiftYM *= lagDecay;
 
 		// Layer 3b: Lissajous breath (0.11 Hz X, 0.22 Hz Y) + LCtrl hold-breath up to 5.5 s
 		breathPhaseS = (breathPhaseS + dtS) % 1000.0f;
@@ -365,8 +568,20 @@ public final class WeaponProceduralPhysics {
 		float safeSpeed = Float.isFinite(horizSpeedMps) ? Math.max(0.0f, horizSpeedMps) : 0.0f;
 		float targetBob = Math.clamp(safeSpeed / 4.3f, 0.0f, 1.0f);
 		walkBobStrength01 += (targetBob - walkBobStrength01) * Math.min(1.0f, dtS * 10.0f);
-		float bobFreq = safeStance == PlayerStance.PRONE ? 1.8f : (safeSpeed > 4.6f ? 2.6f : 1.9f);
+		float bobFreq;
+		if (safeStance == PlayerStance.PRONE) {
+			bobFreq = 1.05f;
+		} else if (safeSpeed > 4.6f) {
+			bobFreq = 1.55f;
+		} else if (ads) {
+			bobFreq = 0.92f;
+		} else {
+			bobFreq = 1.15f;
+		}
 		walkBobPhaseS = (walkBobPhaseS + dtS * bobFreq * (float) (Math.PI * 2.0)) % (float) (Math.PI * 200.0);
+		float targetAdsBob = ads ? 1.0f : 0.0f;
+		adsBobBlend01 += (targetAdsBob - adsBobBlend01) * (1.0f - (float) Math.exp(-dtS / 0.08f));
+		lastMounted = mounted;
 
 		// Stance eye-height & prone crawl settle timers
 		if (stanceTransDurationS > 0.0f) {
@@ -436,8 +651,16 @@ public final class WeaponProceduralPhysics {
 		return springZM;
 	}
 
+	public float springYM() {
+		return springYM;
+	}
+
 	public float springPitchDeg() {
 		return springPitchDeg;
+	}
+
+	public float springYawDeg() {
+		return springYawDeg;
 	}
 
 	public float springRollDeg() {
@@ -450,6 +673,42 @@ public final class WeaponProceduralPhysics {
 
 	public float lagPitchDeg() {
 		return lagPitchDeg;
+	}
+
+	public float lagRollDeg() {
+		return lagRollDeg;
+	}
+
+	public float lagShiftXM() {
+		return lagShiftXM;
+	}
+
+	public float lagShiftYM() {
+		return lagShiftYM;
+	}
+
+	public float sprintBlend01() {
+		return sprintBlend01;
+	}
+
+	public float crawlBlend01() {
+		return crawlBlend01;
+	}
+
+	public float strafeSmooth() {
+		return strafeSmooth;
+	}
+
+	public float forwardSmooth() {
+		return forwardSmooth;
+	}
+
+	public float verticalLagYM() {
+		return verticalLagYM + landingDipYM;
+	}
+
+	public float verticalLagPitchDeg() {
+		return verticalLagPitchDeg + landingDipYM * 95.0f;
 	}
 
 	public float breathSwayXDeg() {
@@ -470,6 +729,38 @@ public final class WeaponProceduralPhysics {
 
 	public float heat01() {
 		return heat01;
+	}
+
+	public void addHeat(float delta) {
+		if (Float.isFinite(delta)) {
+			heat01 = Math.clamp(heat01 + delta, 0.0f, 1.0f);
+		}
+	}
+
+	public void setHeat01(float value) {
+		if (Float.isFinite(value)) {
+			heat01 = Math.clamp(value, 0.0f, 1.0f);
+		}
+	}
+
+	/** Subtle vertical stride &amp; landing dip in meters, damped during ADS. */
+	public float cameraBobOffsetYM() {
+		return cameraBobOffsetYM;
+	}
+
+	/** Subtle stride &amp; strafe roll tilt in degrees. */
+	public float cameraBobRollDeg() {
+		return cameraBobRollDeg;
+	}
+
+	/** Crisp jump-lift (negative) / landing-nod (positive) camera pitch impulse in degrees. */
+	public float cameraPitchKickDeg() {
+		return cameraPitchKickDeg;
+	}
+
+	/** Subtle horizontal stride weight-shift in meters. */
+	public float cameraBobOffsetXM() {
+		return cameraBobOffsetXM;
 	}
 
 	public float smoothedObstruction01() {
@@ -554,8 +845,7 @@ public final class WeaponProceduralPhysics {
 		}
 		float obs = Math.clamp((effectiveBarrelLenM - nearest) / OBSTRUCTION_SPAN_M, 0.0f, 1.0f);
 		ObstructionPose pose = classifyObstruction(obs, upClearanceM);
-		boolean blocked = isObstructionFireBlocked(obs);
-		return new WallObstructionResult(obs, nearest, pose, blocked, blocked);
+		return new WallObstructionResult(obs, nearest, pose, false, false);
 	}
 
 	public static ObstructionPose classifyObstruction(float obstruction01, float upClearanceM) {
@@ -572,7 +862,7 @@ public final class WeaponProceduralPhysics {
 	}
 
 	public static boolean isObstructionFireBlocked(float obstruction01) {
-		return !Float.isFinite(obstruction01) || obstruction01 > OBSTRUCTION_FIRE_BLOCK_THRESHOLD;
+		return false;
 	}
 
 	/**
@@ -623,9 +913,31 @@ public final class WeaponProceduralPhysics {
 		float acc = -(omega * omega) * springZM - 2.0f * zeta * omega * springZVel;
 		springZVel += acc * dt;
 		springZM += springZVel * dt;
+		if (springZM < 0.0f) {
+			springZM = 0.0f;
+			if (springZVel < 0.0f) {
+				springZVel = 0.0f;
+			}
+		}
 		if (!Float.isFinite(springZM) || !Float.isFinite(springZVel)) {
 			springZM = 0.0f;
 			springZVel = 0.0f;
+		}
+	}
+
+	private void stepSpringY(float omega, float zeta, float dt) {
+		float acc = -(omega * omega) * springYM - 2.0f * zeta * omega * springYVel;
+		springYVel += acc * dt;
+		springYM += springYVel * dt;
+		if (springYM < 0.0f) {
+			springYM = 0.0f;
+			if (springYVel < 0.0f) {
+				springYVel = 0.0f;
+			}
+		}
+		if (!Float.isFinite(springYM) || !Float.isFinite(springYVel)) {
+			springYM = 0.0f;
+			springYVel = 0.0f;
 		}
 	}
 
@@ -633,9 +945,26 @@ public final class WeaponProceduralPhysics {
 		float acc = -(omega * omega) * springPitchDeg - 2.0f * zeta * omega * springPitchVel;
 		springPitchVel += acc * dt;
 		springPitchDeg += springPitchVel * dt;
+		// Clamp non-negative so muzzle never dips downward below rest after a shot.
+		if (springPitchDeg < 0.0f) {
+			springPitchDeg = 0.0f;
+			if (springPitchVel < 0.0f) {
+				springPitchVel = 0.0f;
+			}
+		}
 		if (!Float.isFinite(springPitchDeg) || !Float.isFinite(springPitchVel)) {
 			springPitchDeg = 0.0f;
 			springPitchVel = 0.0f;
+		}
+	}
+
+	private void stepSpringYaw(float omega, float zeta, float dt) {
+		float acc = -(omega * omega) * springYawDeg - 2.0f * zeta * omega * springYawVel;
+		springYawVel += acc * dt;
+		springYawDeg += springYawVel * dt;
+		if (!Float.isFinite(springYawDeg) || !Float.isFinite(springYawVel)) {
+			springYawDeg = 0.0f;
+			springYawVel = 0.0f;
 		}
 	}
 

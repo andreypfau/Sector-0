@@ -93,15 +93,21 @@ public final class MedicalAssetRegistry {
 	public record Keyframe3(float timeSec, float x, float y, float z) {
 	}
 
-	public record BoneTrack(List<Keyframe3> position, List<Keyframe3> rotationDeg) {
+	public record BoneTrack(List<Keyframe3> position, List<Keyframe3> rotationDeg, List<Keyframe3> scale) {
+		public BoneTrack(List<Keyframe3> position, List<Keyframe3> rotationDeg) {
+			this(position, rotationDeg, List.of());
+		}
+
 		public BoneMotion sample(float timeSec) {
-			float[] pos = sampleTrack(position, timeSec);
-			float[] rot = sampleTrack(rotationDeg, timeSec);
+			float[] pos = sampleTrack(position, timeSec, 0.0f);
+			float[] rot = sampleTrack(rotationDeg, timeSec, 0.0f);
+			float[] sc = sampleTrack(scale, timeSec, 1.0f);
 			return new BoneMotion(
 				pos[0], pos[1], pos[2],
 				(float) Math.toRadians(rot[0]),
 				(float) Math.toRadians(rot[1]),
-				(float) Math.toRadians(rot[2])
+				(float) Math.toRadians(rot[2]),
+				sc[0], sc[1], sc[2]
 			);
 		}
 	}
@@ -198,7 +204,8 @@ public final class MedicalAssetRegistry {
 						JsonObject bo = boneEntry.getValue().getAsJsonObject();
 						List<Keyframe3> pos = parseTrack(bo.get("position"));
 						List<Keyframe3> rot = parseTrack(bo.get("rotation"));
-						boneMap.put(boneEntry.getKey(), new BoneTrack(pos, rot));
+						List<Keyframe3> sc = parseTrack(bo.get("scale"));
+						boneMap.put(boneEntry.getKey(), new BoneTrack(pos, rot, sc));
 					}
 				}
 				parsed.put(entry.getKey(), new AnimationClip(entry.getKey(), len, loop, boneMap));
@@ -247,6 +254,13 @@ public final class MedicalAssetRegistry {
 
 	public static boolean isSyringeItem(String itemId) {
 		return ID_ADRENALINE_SYRINGE.equals(itemId) || ID_MORPHINE_SYRINGE.equals(itemId);
+	}
+
+	/**
+	 * Returns {@code true} for semi-transparent glass/plastic shells rendered in a second pass after opaque interior bones.
+	 */
+	public static boolean isTranslucentMedicalBone(String boneName) {
+		return boneName != null && ("barrel_glass".equals(boneName) || boneName.startsWith("dome_"));
 	}
 
 	public static int defaultInitialCharges(String itemId) {
@@ -531,6 +545,10 @@ public final class MedicalAssetRegistry {
 		if (elem == null || elem.isJsonNull()) {
 			return List.of();
 		}
+		if (elem.isJsonPrimitive()) {
+			float v = safeFloat(elem);
+			return List.of(new Keyframe3(0.0f, v, v, v));
+		}
 		if (elem.isJsonArray()) {
 			float[] v = extractVec3(elem);
 			return v == null ? List.of() : List.of(new Keyframe3(0.0f, v[0], v[1], v[2]));
@@ -566,6 +584,10 @@ public final class MedicalAssetRegistry {
 	private static float[] extractVec3(JsonElement elem) {
 		if (elem == null || elem.isJsonNull()) {
 			return null;
+		}
+		if (elem.isJsonPrimitive()) {
+			float v = safeFloat(elem);
+			return new float[] {v, v, v};
 		}
 		if (elem.isJsonArray()) {
 			JsonArray arr = elem.getAsJsonArray();
@@ -604,9 +626,9 @@ public final class MedicalAssetRegistry {
 		}
 	}
 
-	private static float[] sampleTrack(List<Keyframe3> track, float timeSec) {
+	private static float[] sampleTrack(List<Keyframe3> track, float timeSec, float defaultVal) {
 		if (track == null || track.isEmpty()) {
-			return new float[] {0.0f, 0.0f, 0.0f};
+			return new float[] {defaultVal, defaultVal, defaultVal};
 		}
 		if (track.size() == 1 || timeSec <= track.getFirst().timeSec()) {
 			Keyframe3 k = track.getFirst();

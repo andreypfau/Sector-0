@@ -187,6 +187,11 @@ final class SmallArmsAcousticsTest {
 		assertTrue(standingEv.suppressionPulse() > 0.25f, "near miss at 1.2 m must trigger suppression pulse");
 		assertTrue(Math.abs(standingEv.flinchRollDeg()) > 0.45f, "standing near miss must produce camera flinch");
 		assertFalse(standingEv.earFlinch(), "1.2 m is just outside <1.1 m ear_flinch radius");
+		CameraShakeController.ShakeOffset sampledFlinch = standingShake.sample(0.02f);
+		assertTrue(
+			Math.abs(sampledFlinch.rollDeg()) > 0.35f,
+			"near-miss directional flinch kick must propagate into CameraShakeController roll output, got " + sampledFlinch
+		);
 
 		// Prone reduces micro-flinch & trauma by exact 0.55x!
 		assertEquals(

@@ -173,6 +173,14 @@ public final class ClientWorldState {
 			this.vz = Float.isFinite(vel[2]) ? vel[2] : 0.0f;
 		}
 
+		void snapEndpointForImpact(double ix, double iy, double iz) {
+			if (Double.isFinite(ix) && Double.isFinite(iy) && Double.isFinite(iz)) {
+				this.x = ix;
+				this.y = iy;
+				this.z = iz;
+			}
+		}
+
 		void step(float dtS) {
 			this.prevX = this.x;
 			this.prevY = this.y;
@@ -1244,6 +1252,7 @@ public final class ClientWorldState {
 	private final ArrayDeque<WeaponBulletImpact> pendingWeaponImpacts = new ArrayDeque<>();
 	private final ArrayDeque<WeaponBulletBounce> pendingWeaponBounces = new ArrayDeque<>();
 	private final Map<Integer, ActiveWeaponBullet> activeWeaponBullets = new LinkedHashMap<>();
+	private final ArrayDeque<ActiveWeaponBullet> pendingTerminalWeaponBullets = new ArrayDeque<>();
 	private int nextWeaponBulletId;
 	private final ArrayDeque<VehicleCue> pendingCueEvents = new ArrayDeque<>();
 	private final ArrayDeque<BackblastEvent> pendingBackblastEvents = new ArrayDeque<>();
@@ -1807,6 +1816,7 @@ public final class ClientWorldState {
 		pendingWeaponImpacts.clear();
 		pendingWeaponBounces.clear();
 		activeWeaponBullets.clear();
+		pendingTerminalWeaponBullets.clear();
 		nextWeaponBulletId = 0;
 		pendingCueEvents.clear();
 		pendingBackblastEvents.clear();
@@ -1987,6 +1997,10 @@ public final class ClientWorldState {
 		return List.copyOf(activeWeaponBullets.values());
 	}
 
+	public List<ActiveWeaponBullet> drainPendingTerminalWeaponBullets() {
+		return drainQueue(pendingTerminalWeaponBullets);
+	}
+
 	private void removeNearestWeaponBullet(double[] pos, int ammoId, double maxDistM) {
 		if (activeWeaponBullets.isEmpty() || pos == null || pos.length < 3) {
 			return;
@@ -2005,7 +2019,11 @@ public final class ClientWorldState {
 			}
 		}
 		if (bestKey != null) {
-			activeWeaponBullets.remove(bestKey);
+			ActiveWeaponBullet removed = activeWeaponBullets.remove(bestKey);
+			if (removed != null) {
+				removed.snapEndpointForImpact(pos[0], pos[1], pos[2]);
+				pushBounded(pendingTerminalWeaponBullets, removed, MAX_PENDING_EVENTS);
+			}
 		}
 	}
 

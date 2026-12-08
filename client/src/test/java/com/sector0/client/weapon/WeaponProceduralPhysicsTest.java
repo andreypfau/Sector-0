@@ -2,14 +2,20 @@ package com.sector0.client.weapon;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.protocol.Sector0Messages.WeaponStateSync;
+import com.sector0.client.vfx.MuzzleBlastPool;
+import com.sector0.client.weapon.WeaponClientState.WeaponActionAnim;
+import com.sector0.client.weapon.WeaponClientState.WeaponFoleyCue;
 import com.sector0.client.weapon.WeaponProceduralPhysics.ObstructionPose;
 import com.sector0.client.weapon.WeaponProceduralPhysics.RecoilImpulse;
 import com.sector0.client.weapon.WeaponProceduralPhysics.WallObstructionResult;
 import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponDef;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -31,30 +37,32 @@ class WeaponProceduralPhysicsTest {
 		assertFalse(clear.fireBlocked());
 		assertFalse(clear.adsCancelled());
 
-		// At 0.72 m from wall: bare AK-12 (0.86 m) retracts (0.333 <= 0.55, can still fire),
-		// while suppressed AK-12 (1.05 m, +0.19 m) reaches 0.786 > 0.55 -> HIGH_READY & blocks fire!
+		// At 0.72 m from wall: bare AK-12 (0.86 m) retracts (0.333 <= 0.55),
+		// while suppressed AK-12 (1.05 m, +0.19 m) reaches 0.786 > 0.55 for deeper straight-back retraction
+		// without blocking fire or cancelling ADS.
 		WallObstructionResult bareMid = WeaponProceduralPhysics.solveWallObstruction(
 			bareAkLen, 0.72f, 0.80f, 0.82f, 1.00f
 		);
 		assertEquals(ObstructionPose.RETRACTED, bareMid.pose());
 		assertTrue(bareMid.obstruction01() > 0.15f && bareMid.obstruction01() <= 0.55f);
 		assertFalse(bareMid.fireBlocked());
+		assertFalse(bareMid.adsCancelled());
 
 		WallObstructionResult suppHighReady = WeaponProceduralPhysics.solveWallObstruction(
 			suppressedAkLen, 0.72f, 0.80f, 0.82f, 0.80f
 		);
 		assertEquals(ObstructionPose.HIGH_READY, suppHighReady.pose());
 		assertTrue(suppHighReady.obstruction01() > 0.55f);
-		assertTrue(suppHighReady.fireBlocked());
-		assertTrue(suppHighReady.adsCancelled());
+		assertFalse(suppHighReady.fireBlocked());
+		assertFalse(suppHighReady.adsCancelled());
 
-		// Low ceiling (< 0.45 m overhead clearance) forces SIDE_TUCK instead of HIGH_READY
+		// Low ceiling (< 0.45 m overhead clearance) classifies SIDE_TUCK while keeping firing & ADS unblocked
 		WallObstructionResult suppSideTuck = WeaponProceduralPhysics.solveWallObstruction(
 			suppressedAkLen, 0.72f, 0.80f, 0.82f, 0.30f
 		);
 		assertEquals(ObstructionPose.SIDE_TUCK, suppSideTuck.pose());
-		assertTrue(suppSideTuck.fireBlocked());
-		assertTrue(suppSideTuck.adsCancelled());
+		assertFalse(suppSideTuck.fireBlocked());
+		assertFalse(suppSideTuck.adsCancelled());
 	}
 
 	@Test
@@ -87,6 +95,52 @@ class WeaponProceduralPhysicsTest {
 		WeaponProceduralPhysics injuredPhys = new WeaponProceduralPhysics();
 		RecoilImpulse injuredImp = injuredPhys.onShot(ak12, 1.0f, 1.0f, PlayerStance.STANDING, false, 1.45f, 0.0f);
 		assertEquals(standImp.pitchKickDeg() * 1.45f, injuredImp.pitchKickDeg(), 1e-3f);
+	}
+
+	@Test
+	void fullAutoClimbsSmoothlyWithoutDownwardSeesawAndSpringNeverDipsNegative() {
+		WeaponCatalog catalog = WeaponSpecLoader.loadDefaultCatalog();
+		WeaponDef ak12 = catalog.weapon("ak12_2023").orElseThrow();
+		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
+
+		// Simulate 6-round AK-12 full-auto burst (92 ms cadence) stepped at 60 Hz (~16.6 ms frames)
+		float lastShotElapsed = 99.0f;
+		int shotsFired = 0;
+		for (int frame = 0; frame < 45; frame++) {
+			if (shotsFired < 6 && lastShotElapsed >= 0.092f) {
+				phys.onShot(ak12, 1.0f, 1.0f, PlayerStance.STANDING, false, 1.0f, (shotsFired % 2 == 0) ? 0.3f : -0.3f);
+				shotsFired++;
+				lastShotElapsed = 0.0f;
+			}
+			phys.step(1.0f / 60.0f, true, false, PlayerStance.STANDING, false, 0.0f, false, false);
+			lastShotElapsed += 1.0f / 60.0f;
+			float camDelta = phys.consumePendingApplyPitchDeltaDeg();
+			if (shotsFired < 6) {
+				assertTrue(camDelta >= -1e-4f, "camera must never jerk downward mid-burst, got " + camDelta);
+			}
+			assertTrue(phys.springPitchDeg() >= 0.0f, "weapon pitch spring must never dip negative below rest");
+			assertTrue(phys.springZM() >= 0.0f, "weapon Z recoil spring must never overshoot forward");
+		}
+		// Step 0.5 s after trigger release: spring settles cleanly to 0 without negative overshoot
+		for (int frame = 0; frame < 30; frame++) {
+			phys.step(1.0f / 60.0f, true, false, PlayerStance.STANDING, false, 0.0f, false, false);
+			assertTrue(phys.springPitchDeg() >= 0.0f, "post-burst settle must never dip negative");
+		}
+		assertTrue(phys.springPitchDeg() < 0.05f);
+
+		// Movement kinematics: sprint blends smoothly (not instant binary snap) and landing induces dip
+		phys.stepMovementKinematics(0.05f, true, false, 4.3f, 5.0f, -6.0f, false);
+		assertTrue(phys.sprintBlend01() > 0.1f && phys.sprintBlend01() < 0.9f, "sprint must blend smoothly");
+		assertTrue(phys.strafeSmooth() > 0.1f);
+		phys.stepMovementKinematics(0.02f, false, false, 0.0f, 0.0f, 0.0f, true);
+		assertTrue(phys.verticalLagYM() < 0.0f, "landing impact should dip weapon downward before rebounding");
+
+		// Empty firearm must stop firing immediately on client without shooting air
+		WeaponClientState ws = new WeaponClientState();
+		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "muzzle_ak12_brake", "", "", "mag_ak12_30"}, 1, 0, 30, false, 1);
+		assertTrue(ws.hasRoundToFire(), "1 chambered round should allow firing");
+		ws.onLocalShotFired(ak12, 1.0f, 1.0f, 1.0f, 0.0f, 1000L);
+		assertFalse(ws.hasRoundToFire(), "0 chambered and 0 mag rounds must immediately block local air-shots");
 	}
 
 	@Test
@@ -154,5 +208,220 @@ class WeaponProceduralPhysicsTest {
 			assertEquals(32.0f, ca.unitsPerMeter(), 1e-4f);
 			assertTrue(ca.geo().findBone("bullet_tip").isPresent());
 		}
+	}
+
+	@Test
+	void hipfireRecoilLagCompensationPreventsDownwardSeesawAndIdenticalRifleTriggersEquip() {
+		WeaponCatalog catalog = WeaponSpecLoader.loadDefaultCatalog();
+		WeaponDef ak12 = catalog.weapon("ak12_2023").orElseThrow();
+		WeaponClientState ws = new WeaponClientState();
+		String[] att = new String[] {"", "muzzle_ak12_brake", "", "", "mag_ak12_30"};
+
+		ws.syncHeldItemFromPlayer("ak12_2023", att, 1, 30, 30, false, 1, 0, 1001L);
+		assertEquals(WeaponActionAnim.EQUIP, ws.actionAnim());
+
+		// Advance past equip while stationary so look history is established
+		long nowNs = 1_000_000_000L;
+		for (int i = 0; i < 32; i++) {
+			nowNs += 16_666_667L;
+			ws.stepRenderFrame(nowNs, 0.0f, 0.0f, 58.0f, 0.0f, 0.0f, 0.0f, true);
+		}
+		assertEquals(WeaponActionAnim.IDLE, ws.actionAnim());
+
+		// Fire a hipfire shot, apply camera recoil with look-delta compensation, and step next frames
+		ws.onLocalShotFired(ak12, 1.0f, 1.0f, 1.0f, 0.25f, 2000L);
+		float camYaw = 0.0f;
+		float camPitch = 0.0f;
+		for (int i = 0; i < 6; i++) {
+			nowNs += 16_666_667L;
+			ws.stepRenderFrame(nowNs, camYaw, camPitch, 58.0f, 0.0f, 0.0f, 0.0f, true);
+			float dp = ws.physics().consumePendingApplyPitchDeltaDeg();
+			float dy = ws.physics().consumePendingApplyYawDeltaDeg();
+			camYaw += dy;
+			camPitch -= dp;
+			ws.compensateCameraRecoilLookDelta(dy, -dp);
+			assertTrue(Math.abs(ws.physics().lagPitchDeg()) < 1e-4f,
+				"compensated camera recoil must not pull lagPitchDeg downward, got " + ws.physics().lagPitchDeg());
+			assertTrue(Math.abs(ws.physics().lagShiftYM()) < 1e-5f,
+				"compensated camera recoil must not pull lagShiftYM downward, got " + ws.physics().lagShiftYM());
+		}
+		assertTrue(camPitch < -0.5f, "camera should have climbed upward from shot recoil");
+
+		// Switching between two identical rifles in different slots triggers EQUIP cleanly
+		ws.syncHeldSlotAndNonce("ak12_2023", 1, 1002L);
+		assertEquals(WeaponActionAnim.EQUIP, ws.actionAnim());
+	}
+
+	@Test
+	void jumpLandingDipAndCameraBobTelemetryProduceFiniteNonZeroResponses() {
+		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
+
+		// Walk with strafe so stride phase and camera bob telemetry spin up
+		for (int i = 0; i < 12; i++) {
+			phys.step(0.02f, false, false, PlayerStance.STANDING, false, 4.3f, false, false);
+			phys.stepMovementKinematics(0.02f, false, false, 2.5f, 3.8f, 0.0f, true);
+		}
+		assertTrue(Float.isFinite(phys.cameraBobOffsetXM()));
+		assertTrue(Float.isFinite(phys.cameraBobOffsetYM()));
+		assertTrue(Float.isFinite(phys.cameraBobRollDeg()));
+		assertTrue(Float.isFinite(phys.cameraPitchKickDeg()));
+		assertTrue(Math.abs(phys.cameraBobOffsetXM()) > 1e-4f, "walking must drive horizontal camera bob");
+		assertTrue(Math.abs(phys.cameraBobOffsetYM()) > 1e-4f, "walking must drive vertical camera bob");
+		assertTrue(Math.abs(phys.cameraBobRollDeg()) > 0.05f, "walking/strafing must drive camera roll tilt");
+
+		// Jump push-off triggers upward camera pitch lift (negative) and weapon inertia dip
+		phys.stepMovementKinematics(0.016f, false, false, 0.0f, 3.0f, 8.4f, false);
+		assertTrue(phys.cameraPitchKickDeg() < -0.05f, "jump push-off should lift camera pitch slightly upward");
+
+		// Peak airborne fall followed by a 20 Hz landing tick whose dm.y was already zeroed to 0.0!
+		for (int i = 0; i < 4; i++) {
+			phys.stepMovementKinematics(0.02f, false, false, 0.0f, 2.0f, -7.6f, false);
+		}
+		phys.stepMovementKinematics(0.02f, false, false, 0.0f, 0.0f, 0.0f, true);
+		assertTrue(phys.verticalLagYM() < -0.004f,
+			"peakAirFallSpeedMps must trigger weighty landing dip even when landing tick reports velY==0");
+		assertTrue(phys.cameraPitchKickDeg() > 0.20f,
+			"landing impact must trigger positive downward camera pitch nod");
+		assertTrue(phys.cameraBobOffsetYM() < -0.004f,
+			"landing impact must dip camera vertical offset");
+	}
+
+	@Test
+	void reloadFoleyCuesFireCleanlyAtEachPhaseAndCancelAndRejectToastsWork() {
+		WeaponClientState ws = new WeaponClientState();
+		List<String> akAtt = List.of("", "muzzle_ak12_brake", "", "", "mag_ak12_30");
+		ws.syncHeldItemFromPlayer("ak12_2023", akAtt.toArray(String[]::new), 0, 0, 30, false, 1);
+		ws.drainPendingFoleyCues();
+
+		// AK-12 dry reload via WeaponStateSync
+		ws.onWeaponStateSync(new WeaponStateSync(
+			"ak12_2023", 0, "mag_ak12_30", 0, 30, 1, 0, false, 0, 2, 2000, akAtt, 0
+		), 1000L);
+		List<WeaponFoleyCue> akCues = new ArrayList<>();
+		for (int i = 0; i < 22; i++) {
+			ws.stepVisualTimers(0.10f, 1.0f, 1.0f, 0.0f, false, false);
+			akCues.addAll(ws.drainPendingFoleyCues());
+		}
+		assertEquals(
+			List.of(
+				new WeaponFoleyCue(WeaponClientState.FOLEY_MAG_OUT, false),
+				new WeaponFoleyCue(WeaponClientState.FOLEY_MAG_IN, false),
+				new WeaponFoleyCue(WeaponClientState.FOLEY_AK_BOLT_RACK, false)
+			),
+			akCues
+		);
+
+		// M4A1 last-round bolt lock + dry reload bolt-catch release + selector & tactical switches
+		WeaponDef m4 = WeaponSpecLoader.loadDefaultCatalog().weapon("m4a1_block2").orElseThrow();
+		List<String> m4Att = List.of("", "muzzle_m4_sf3p", "", "", "mag_pmag_30");
+		ws.syncHeldItemFromPlayer("m4a1_block2", m4Att.toArray(String[]::new), 5, 0, 30, false, 1);
+		ws.drainPendingFoleyCues();
+		ws.onLocalShotFired(m4, 1.0f, 1.0f, 1.0f, 0.0f, 3000L);
+		assertEquals(
+			List.of(new WeaponFoleyCue(WeaponClientState.FOLEY_BOLT_LOCK_M4, true)),
+			ws.drainPendingFoleyCues()
+		);
+
+		ws.startActionAnim(WeaponActionAnim.RELOAD_DRY, 2.0f);
+		List<WeaponFoleyCue> m4Cues = new ArrayList<>();
+		for (int i = 0; i < 22; i++) {
+			ws.stepVisualTimers(0.10f, 1.0f, 1.0f, 0.0f, false, false);
+			m4Cues.addAll(ws.drainPendingFoleyCues());
+		}
+		assertEquals(
+			List.of(
+				new WeaponFoleyCue(WeaponClientState.FOLEY_MAG_OUT, true),
+				new WeaponFoleyCue(WeaponClientState.FOLEY_MAG_IN, true),
+				new WeaponFoleyCue(WeaponClientState.FOLEY_M4_BOLT_RELEASE, true)
+			),
+			m4Cues
+		);
+
+		ws.startActionAnim(WeaponActionAnim.FIRE_MODE_SWITCH, 0.32f);
+		ws.startActionAnim(WeaponActionAnim.TACTICAL_TOGGLE, 0.20f);
+		assertEquals(
+			List.of(
+				new WeaponFoleyCue(WeaponClientState.FOLEY_SELECTOR_CLICK, true),
+				new WeaponFoleyCue(WeaponClientState.FOLEY_TACTICAL_SWITCH, true)
+			),
+			ws.drainPendingFoleyCues()
+		);
+
+		// Server cancel (reloadState == 0) clears active reload actionAnim cleanly
+		ws.startActionAnim(WeaponActionAnim.RELOAD_TACTICAL, 2.0f);
+		assertTrue(ws.isReloading());
+		ws.onWeaponStateSync(new WeaponStateSync(
+			"m4a1_block2", 5, "mag_pmag_30", 20, 30, 1, 0, false, 0, 0, 0, m4Att, 10
+		), 4000L);
+		assertEquals(WeaponActionAnim.IDLE, ws.actionAnim());
+		assertEquals("Нет запасного магазина", ws.consumePendingRejectToast());
+		assertNull(ws.consumePendingRejectToast());
+
+		ws.onWeaponStateSync(new WeaponStateSync(
+			"m4a1_block2", 5, "mag_pmag_30", 30, 30, 1, 0, false, 0, 0, 0, m4Att, 11
+		), 4500L);
+		assertEquals("Обойма уже полная", ws.consumePendingRejectToast());
+		assertNull(ws.consumePendingRejectToast());
+	}
+
+	@Test
+	void wallPressedShootingAllowsFiringAndAdsWhileRetractingSmoothly() {
+		WeaponClientState ws = new WeaponClientState();
+		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "muzzle_ak12_suppressor", "", "", "mag_ak12_30"}, 1, 30, 30, false, 1);
+		ws.setAdsActive(true);
+		ws.updateWallObstruction(0.95f, ObstructionPose.HIGH_READY);
+
+		assertTrue(ws.isAdsActive(), "wall proximity must preserve ADS");
+		assertTrue(WeaponClientState.canEmitWeaponFireRequest(true, false, false, ws.obstruction01(), true),
+			"wall-pressed shooting must remain allowed at high obstruction01");
+
+		ws.stepVisualTimers(0.30f, 1.0f, 1.0f, 0.0f, false, false);
+		assertTrue(ws.adsProgress01() > 0.90f, "ADS progress must smoothly engage even when pressed against a wall");
+	}
+
+	@Test
+	void barrelHeatIncrementsOnShotsCoolsSmoothlyAndMuzzleVfxEmitSparksAndVapor() {
+		WeaponDef ak12 = WeaponSpecLoader.loadDefaultCatalog().weapon("ak12_2023").orElseThrow();
+		WeaponClientState ws = new WeaponClientState();
+		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "muzzle_ak12_brake", "", "", "mag_ak12_30"}, 1, 30, 30, false, 1);
+
+		// 30-round unsuppressed mag dump heats visibly into ~0.58-0.75 range
+		for (int i = 0; i < 30; i++) {
+			ws.onLocalShotFired(ak12, 1.0f, 1.0f, 1.0f, 0.0f, 1000L + i * 92L);
+			ws.stepVisualTimers(0.092f, 1.0f, 1.0f, 0.0f, false, false);
+		}
+		float hotPeak = ws.heat01();
+		assertEquals(ws.physics().heat01(), hotPeak, 1e-5f);
+		assertTrue(hotPeak > 0.55f && hotPeak < 0.78f, "30-round burst should heat barrel visibly, got " + hotPeak);
+
+		// Cooling dry vs in water
+		ws.stepVisualTimers(2.0f, 1.0f, 1.0f, 0.0f, false, false);
+		float afterDryCool = ws.heat01();
+		assertEquals(hotPeak - 0.09f, afterDryCool, 0.005f);
+		ws.stepVisualTimers(2.0f, 1.0f, 1.0f, 0.0f, false, true);
+		assertEquals(afterDryCool - 0.27f, ws.heat01(), 0.005f);
+
+		// Suppressed rifle heats faster (~0.032 vs ~0.024 per shot)
+		WeaponClientState suppWs = new WeaponClientState();
+		suppWs.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "muzzle_ak12_suppressor", "", "", "mag_ak12_30"}, 1, 30, 30, false, 1);
+		suppWs.onLocalShotFired(ak12, 1.0f, 1.0f, 1.0f, 0.0f, 1000L);
+		assertEquals(WeaponProceduralPhysics.SHOT_HEAT_SUPPRESSED, suppWs.heat01(), 1e-4f);
+
+		// Muzzle sparks (6-8 unsuppressed, 1-2 suppressed) and short-lived vapor trail
+		MuzzleBlastPool pool = new MuzzleBlastPool();
+		pool.spawnSmallArmsMuzzleFlash(0.0, 1.5, 0.0, 0.0f, 0.0f, -1.0f, 0, 1, false);
+		int unsuppSparks = pool.sparkStreaks().size();
+		assertTrue(unsuppSparks >= 6 && unsuppSparks <= 8, "expected 6-8 unsuppressed muzzle sparks, got " + unsuppSparks);
+		assertEquals(0.22f, pool.sparkStreaks().getFirst().sizeScale(), 1e-4f);
+
+		pool.clear();
+		pool.spawnSmallArmsMuzzleFlash(0.0, 1.5, 0.0, 0.0f, 0.0f, -1.0f, 0, 3, true);
+		int suppSparks = pool.sparkStreaks().size();
+		assertTrue(suppSparks >= 1 && suppSparks <= 2, "expected 1-2 suppressed embers, got " + suppSparks);
+
+		pool.spawnSmallArmsVaporTrail(0.0, 1.5, 0.0, 0.0, 1.5, -18.0, false, 1);
+		assertEquals(1, pool.smallArmsVaporTrails().size());
+		pool.step(0.20f);
+		assertTrue(pool.smallArmsVaporTrails().isEmpty(), "vapor trail should expire cleanly after ~0.14 s");
 	}
 }

@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
@@ -253,6 +254,21 @@ public final class MedicalInspectionPipRenderer
 		}
 	}
 
+	public record ProjectedBoneHit(
+		String boneName,
+		float minX,
+		float minY,
+		float maxX,
+		float maxY,
+		float centerX,
+		float centerY,
+		float depthZ
+	) {
+		public boolean contains(double mx, double my) {
+			return mx >= minX && mx <= maxX && my >= minY && my <= maxY;
+		}
+	}
+
 	private record ZoneBoxSpec(
 		BodyZone zone,
 		float cx,
@@ -293,19 +309,50 @@ public final class MedicalInspectionPipRenderer
 	}
 
 	public static float computeStandaloneItemScale(GeoModel geo, int viewportH) {
+		return computeStandaloneItemScale(geo, MedicalAssetRegistry.MEDICAL_UNITS_PER_METER, 0.0f, 0.0f, viewportH, viewportH);
+	}
+
+	public static float computeStandaloneItemScale(
+		GeoModel geo,
+		float unitsPerMeter,
+		float yawDeg,
+		float pitchDeg,
+		int viewportW,
+		int viewportH
+	) {
+		if (geo == null) {
+			return Math.max(1, viewportH) * 2.0f;
+		}
+		Quaternionf rot = buildViewRotation(yawDeg, pitchDeg);
+		Map<String, Matrix4f> restBones = EquipmentWorldRenderer.resolveEquipmentBones(geo, unitsPerMeter, Map.of());
+		Matrix4f rotMat = new Matrix4f().rotate(rot);
+		Matrix4f m = new Matrix4f();
+		Vector3f tmp = new Vector3f();
+		float minX = Float.POSITIVE_INFINITY;
+		float maxX = Float.NEGATIVE_INFINITY;
 		float minY = Float.POSITIVE_INFINITY;
 		float maxY = Float.NEGATIVE_INFINITY;
 		for (GeoBone bone : geo.bones()) {
+			Matrix4f bm = restBones.get(bone.name());
+			if (bm == null || bone.quads().isEmpty()) {
+				continue;
+			}
+			m.set(rotMat).mul(bm);
 			for (BakedQuad q : bone.quads()) {
 				for (BakedVertex v : q.vertices()) {
-					float y = v.y() / 16.0f;
-					minY = Math.min(minY, y);
-					maxY = Math.max(maxY, y);
+					m.transformPosition(tmp.set(v.x(), v.y(), v.z()));
+					minX = Math.min(minX, tmp.x);
+					maxX = Math.max(maxX, tmp.x);
+					minY = Math.min(minY, tmp.y);
+					maxY = Math.max(maxY, tmp.y);
 				}
 			}
 		}
-		float h = (Float.isFinite(minY) && Float.isFinite(maxY) && maxY > minY) ? (maxY - minY) : 0.30f;
-		return (0.56f * Math.max(1, viewportH)) / Math.max(0.08f, h);
+		float spanX = (Float.isFinite(minX) && maxX > minX) ? (maxX - minX) : 0.24f;
+		float spanY = (Float.isFinite(minY) && maxY > minY) ? (maxY - minY) : 0.24f;
+		float scaleX = (0.80f * Math.max(1, viewportW)) / Math.max(0.06f, spanX);
+		float scaleY = (0.78f * Math.max(1, viewportH)) / Math.max(0.06f, spanY);
+		return Math.min(scaleX, scaleY);
 	}
 
 	@Override
@@ -809,8 +856,13 @@ public final class MedicalInspectionPipRenderer
 		poseStack.scale(itemScale, itemScale, itemScale);
 		poseStack.rotate(dragRot);
 		collector.order(4).submitCustomGeometry(poseStack, solidType(assets.textureId()), (p, vc) ->
-			emitGeoModel(p, vc, assets.geo(), boneMats, centerOffset, dragLight)
+			emitGeoModelPass(p, vc, assets.geo(), boneMats, centerOffset, dragLight, false, PASS_OPAQUE)
 		);
+		if (hasTranslucentBones(assets.geo(), boneMats)) {
+			collector.order(5).submitCustomGeometry(poseStack, overlayType(assets.textureId()), (p, vc) ->
+				emitGeoModelPass(p, vc, assets.geo(), boneMats, centerOffset, dragLight, false, PASS_TRANSLUCENT)
+			);
+		}
 		poseStack.popPose();
 	}
 
@@ -835,29 +887,50 @@ public final class MedicalInspectionPipRenderer
 		poseStack.rotate(rot);
 		poseStack.translate(-metrics[0], -metrics[1], -metrics[2]);
 		collector.order(0).submitCustomGeometry(poseStack, solidType(assets.textureId()), (p, vc) ->
-			emitGeoModel(p, vc, assets.geo(), boneMats, new Matrix4f(), lightNorm)
+			emitGeoModelPass(p, vc, assets.geo(), boneMats, new Matrix4f(), lightNorm, false, PASS_OPAQUE)
 		);
+		if (hasTranslucentBones(assets.geo(), boneMats)) {
+			collector.order(1).submitCustomGeometry(poseStack, overlayType(assets.textureId()), (p, vc) ->
+				emitGeoModelPass(p, vc, assets.geo(), boneMats, new Matrix4f(), lightNorm, false, PASS_TRANSLUCENT)
+			);
+		}
 		poseStack.popPose();
+	}
+
+	private static boolean hasTranslucentBones(GeoModel geo, Map<String, Matrix4f> boneMats) {
+		for (GeoBone bone : geo.bones()) {
+			if (MedicalAssetRegistry.isTranslucentMedicalBone(bone.name())
+				&& boneMats.containsKey(bone.name())
+				&& !bone.quads().isEmpty()) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static float[] computeItemMetricsM(String itemId, MedicalModelAssets assets) {
 		return ITEM_METRICS_CACHE.computeIfAbsent(itemId, k -> {
-			float invU = 1.0f / Math.max(1.0f, assets.unitsPerMeter());
+			Map<String, Matrix4f> restBones = EquipmentWorldRenderer.resolveEquipmentBones(
+				assets.geo(), assets.unitsPerMeter(), Map.of()
+			);
+			Vector3f tmp = new Vector3f();
 			float minX = Float.POSITIVE_INFINITY, maxX = Float.NEGATIVE_INFINITY;
 			float minY = Float.POSITIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
 			float minZ = Float.POSITIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
 			for (GeoBone bone : assets.geo().bones()) {
+				Matrix4f bm = restBones.get(bone.name());
+				if (bm == null) {
+					continue;
+				}
 				for (BakedQuad q : bone.quads()) {
 					for (BakedVertex v : q.vertices()) {
-						float x = v.x() * invU;
-						float y = v.y() * invU;
-						float z = v.z() * invU;
-						minX = Math.min(minX, x);
-						maxX = Math.max(maxX, x);
-						minY = Math.min(minY, y);
-						maxY = Math.max(maxY, y);
-						minZ = Math.min(minZ, z);
-						maxZ = Math.max(maxZ, z);
+						bm.transformPosition(tmp.set(v.x(), v.y(), v.z()));
+						minX = Math.min(minX, tmp.x);
+						maxX = Math.max(maxX, tmp.x);
+						minY = Math.min(minY, tmp.y);
+						maxY = Math.max(maxY, tmp.y);
+						minZ = Math.min(minZ, tmp.z);
+						maxZ = Math.max(maxZ, tmp.z);
 					}
 				}
 			}
@@ -1076,6 +1149,87 @@ public final class MedicalInspectionPipRenderer
 		return Optional.ofNullable(best);
 	}
 
+	/**
+	 * Projects selected 3D bones of a standalone medical item (blister cells/pills, syringe plunger)
+	 * into exact 2D GUI bounding rectangles matching {@link #renderStandaloneItem}.
+	 */
+	public static List<ProjectedBoneHit> projectStandaloneBoneHitboxes(
+		MedicalModelAssets assets,
+		float yawDeg,
+		float pitchDeg,
+		Map<String, BoneMotion> motions,
+		int pipX,
+		int pipY,
+		int pipW,
+		int pipH,
+		Set<String> boneNames
+	) {
+		if (assets == null || boneNames == null || boneNames.isEmpty() || pipW <= 0 || pipH <= 0) {
+			return List.of();
+		}
+		float pipScale = computeStandaloneItemScale(assets.geo(), assets.unitsPerMeter(), yawDeg, pitchDeg, pipW, pipH);
+		Quaternionf rot = buildViewRotation(yawDeg, pitchDeg);
+		float[] metrics = computeItemMetricsM(assets.id(), assets);
+		Matrix4f sceneMat = new Matrix4f().rotate(rot).translate(-metrics[0], -metrics[1], -metrics[2]);
+		Map<String, Matrix4f> boneMats = EquipmentWorldRenderer.resolveEquipmentBones(
+			assets.geo(), assets.unitsPerMeter(), motions == null ? Map.of() : motions
+		);
+		float cxScreen = pipX + pipW * 0.5f;
+		float cyScreen = pipY + pipH * 0.5f;
+
+		List<ProjectedBoneHit> out = new ArrayList<>(boneNames.size());
+		Matrix4f m = new Matrix4f();
+		Vector3f tmp = new Vector3f();
+		for (GeoBone bone : assets.geo().bones()) {
+			if (!boneNames.contains(bone.name())) {
+				continue;
+			}
+			Matrix4f bm = boneMats.get(bone.name());
+			if (bm == null || bone.quads().isEmpty()) {
+				continue;
+			}
+			m.set(sceneMat).mul(bm);
+			float minX = Float.POSITIVE_INFINITY;
+			float minY = Float.POSITIVE_INFINITY;
+			float maxX = Float.NEGATIVE_INFINITY;
+			float maxY = Float.NEGATIVE_INFINITY;
+			float maxZ = Float.NEGATIVE_INFINITY;
+			for (BakedQuad q : bone.quads()) {
+				for (BakedVertex v : q.vertices()) {
+					m.transformPosition(tmp.set(v.x(), v.y(), v.z()));
+					float sx = cxScreen + pipScale * tmp.x;
+					float sy = cyScreen + pipScale * tmp.y;
+					float sz = -pipScale * tmp.z;
+					minX = Math.min(minX, sx);
+					minY = Math.min(minY, sy);
+					maxX = Math.max(maxX, sx);
+					maxY = Math.max(maxY, sy);
+					maxZ = Math.max(maxZ, sz);
+				}
+			}
+			if (Float.isFinite(minX)) {
+				out.add(new ProjectedBoneHit(
+					bone.name(), minX, minY, maxX, maxY,
+					(minX + maxX) * 0.5f, (minY + maxY) * 0.5f, maxZ
+				));
+			}
+		}
+		out.sort(Comparator.comparingDouble(ProjectedBoneHit::depthZ).reversed());
+		return out;
+	}
+
+	public static Optional<ProjectedBoneHit> pickBoneAt(List<ProjectedBoneHit> hits, double mx, double my) {
+		ProjectedBoneHit best = null;
+		for (ProjectedBoneHit h : hits) {
+			if (h.contains(mx, my)) {
+				if (best == null || h.depthZ() > best.depthZ()) {
+					best = h;
+				}
+			}
+		}
+		return Optional.ofNullable(best);
+	}
+
 	private static Map<BodyZone, ZoneBoxSpec> buildZoneSpecs(boolean slimArms) {
 		float armW = slimArms ? 0.1875f : 0.25f;
 		int armPxW = slimArms ? 3 : 4;
@@ -1177,14 +1331,14 @@ public final class MedicalInspectionPipRenderer
 
 	private static Quaternionf buildViewRotation(float yawDeg, float pitchDeg) {
 		return new Quaternionf()
-			.rotationX((float) Math.PI + (float) Math.toRadians(Math.clamp(Float.isFinite(pitchDeg) ? pitchDeg : 0.0f, -65.0f, 65.0f)))
+			.rotationX((float) Math.PI + (float) Math.toRadians(Math.clamp(Float.isFinite(pitchDeg) ? pitchDeg : 0.0f, -80.0f, 80.0f)))
 			.rotateY((float) Math.PI + (float) Math.toRadians(Float.isFinite(yawDeg) ? yawDeg : 0.0f));
 	}
 
 	private static Matrix3f buildLightingNormalMat(float yawDeg, float pitchDeg) {
 		return new Matrix3f().rotation(
 			new Quaternionf()
-				.rotationX((float) Math.toRadians(Math.clamp(Float.isFinite(pitchDeg) ? pitchDeg : 0.0f, -65.0f, 65.0f)))
+				.rotationX((float) Math.toRadians(Math.clamp(Float.isFinite(pitchDeg) ? pitchDeg : 0.0f, -80.0f, 80.0f)))
 				.rotateY((float) Math.PI + (float) Math.toRadians(Float.isFinite(yawDeg) ? yawDeg : 0.0f))
 		);
 	}
@@ -1540,6 +1694,10 @@ public final class MedicalInspectionPipRenderer
 		}
 	}
 
+	private static final int PASS_ALL = 0;
+	private static final int PASS_OPAQUE = 1;
+	private static final int PASS_TRANSLUCENT = 2;
+
 	private static void emitGeoModel(
 		PoseStack.Pose pose,
 		VertexConsumer vc,
@@ -1548,7 +1706,7 @@ public final class MedicalInspectionPipRenderer
 		Matrix4f localTransform,
 		Matrix3f lightNorm
 	) {
-		emitGeoModelFiltered(pose, vc, geo, boneMats, localTransform, lightNorm, false);
+		emitGeoModelPass(pose, vc, geo, boneMats, localTransform, lightNorm, false, PASS_ALL);
 	}
 
 	private static void emitGeoModelFiltered(
@@ -1560,6 +1718,19 @@ public final class MedicalInspectionPipRenderer
 		Matrix3f lightNorm,
 		boolean hidePlasterPeelWings
 	) {
+		emitGeoModelPass(pose, vc, geo, boneMats, localTransform, lightNorm, hidePlasterPeelWings, PASS_ALL);
+	}
+
+	private static void emitGeoModelPass(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		GeoModel geo,
+		Map<String, Matrix4f> boneMats,
+		Matrix4f localTransform,
+		Matrix3f lightNorm,
+		boolean hidePlasterPeelWings,
+		int passMode
+	) {
 		Matrix4f worldMat = new Matrix4f();
 		Vector3f pos = new Vector3f();
 		Vector3f norm = new Vector3f();
@@ -1567,6 +1738,12 @@ public final class MedicalInspectionPipRenderer
 			if (hidePlasterPeelWings
 				&& ("peel_wing_l".equals(bone.name()) || "peel_wing_r".equals(bone.name()))) {
 				continue;
+			}
+			if (passMode != PASS_ALL) {
+				boolean translucent = MedicalAssetRegistry.isTranslucentMedicalBone(bone.name());
+				if ((passMode == PASS_OPAQUE && translucent) || (passMode == PASS_TRANSLUCENT && !translucent)) {
+					continue;
+				}
 			}
 			Matrix4f bm = boneMats.get(bone.name());
 			if (bm == null || bone.quads().isEmpty()) {

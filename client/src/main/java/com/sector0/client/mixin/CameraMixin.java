@@ -349,13 +349,16 @@ public abstract class CameraMixin {
 			float recoilPitchDelta = wPhys.consumePendingApplyPitchDeltaDeg();
 			float recoilYawDelta = wPhys.consumePendingApplyYawDeltaDeg();
 			if (Math.abs(recoilPitchDelta) > 1e-4f || Math.abs(recoilYawDelta) > 1e-4f) {
+				float oldXRot = this.entity.getXRot();
 				float nextXRot = WeaponProceduralPhysics.clampMinecraftXRotDeg(
-					this.entity.getXRot() - recoilPitchDelta, downedNow ? PlayerStance.PRONE : ws.getLocalStance()
+					oldXRot - recoilPitchDelta, downedNow ? PlayerStance.PRONE : ws.getLocalStance()
 				);
 				this.entity.setXRot(nextXRot);
 				this.entity.xRotO = nextXRot;
 				this.entity.setYRot(this.entity.getYRot() + recoilYawDelta);
 				this.entity.yRotO += recoilYawDelta;
+				// Prevent camera recoil from feeding back into first-person weapon mouse-look lag.
+				ws.compensateCameraRecoilLookDelta(recoilYawDelta, nextXRot - oldXRot);
 			}
 			// Enforce prone camera pitch clamp [-30 deg down .. +55 deg up] -> MC xRot [-55 .. +30]
 			if (ws.getLocalStance() == PlayerStance.PRONE || downedNow) {
@@ -372,12 +375,23 @@ public abstract class CameraMixin {
 			float adsSwayYaw = ws.isHoldingFirearm() && ws.adsProgress01() > 0.25f
 				? wPhys.breathSwayXDeg() * ws.adsProgress01()
 				: 0.0f;
-			if (Math.abs(limp.eyeDyM()) > 1e-4f) {
-				this.setPosition(this.position.x, this.position.y + limp.eyeDyM(), this.position.z);
+			boolean firstPersonCam = !this.detached
+				&& (minecraft.options == null || minecraft.options.getCameraType().isFirstPerson());
+			float weaponBobX = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraBobOffsetXM() : 0.0f;
+			float weaponBobY = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraBobOffsetYM() : 0.0f;
+			float weaponBobRoll = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraBobRollDeg() : 0.0f;
+			float weaponJumpLandPitch = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraPitchKickDeg() : 0.0f;
+			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(weaponBobX) > 1e-4f || Math.abs(weaponBobY) > 1e-4f) {
+				double bobDx = -this.left.x * (double) weaponBobX + this.up.x * (double) weaponBobY;
+				double bobDy = -this.left.y * (double) weaponBobX + this.up.y * (double) weaponBobY + limp.eyeDyM();
+				double bobDz = -this.left.z * (double) weaponBobX + this.up.z * (double) weaponBobY;
+				this.setPosition(this.position.x + bobDx, this.position.y + bobDy, this.position.z + bobDz);
 			}
-			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch + adsSwayPitch + sector0$smoothPainPitch;
+			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch
+				+ weaponJumpLandPitch + adsSwayPitch + sector0$smoothPainPitch;
 			float totalYaw = onFootShake.yawDeg() + adsSwayYaw;
-			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + sector0$smoothDownedRoll + sector0$smoothPainRoll;
+			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + weaponBobRoll
+				+ sector0$smoothDownedRoll + sector0$smoothPainRoll;
 			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalYaw) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {
 				float viewYaw = this.entity.getViewYRot(partialTick);
 				float viewPitch = this.entity.getViewXRot(partialTick);

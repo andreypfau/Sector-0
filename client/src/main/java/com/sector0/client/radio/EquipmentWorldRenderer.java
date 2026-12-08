@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.audio.MedicalAudioController;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalAssetRegistry.MedicalModelAssets;
 import com.sector0.client.medical.MedicalClientState;
@@ -75,6 +76,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.player.PlayerModelType;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.LightLayer;
@@ -92,8 +94,26 @@ import org.joml.Vector3f;
  * EW units, and translucent green placement silhouettes.
  */
 public final class EquipmentWorldRenderer {
-	public record BoneMotion(float dx, float dy, float dz, float rotXRad, float rotYRad, float rotZRad) {
-		public static final BoneMotion ZERO = new BoneMotion(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+	public record BoneMotion(
+		float dx,
+		float dy,
+		float dz,
+		float rotXRad,
+		float rotYRad,
+		float rotZRad,
+		float scaleX,
+		float scaleY,
+		float scaleZ
+	) {
+		public static final BoneMotion ZERO = new BoneMotion(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f);
+
+		public BoneMotion(float dx, float dy, float dz, float rotXRad, float rotYRad, float rotZRad) {
+			this(dx, dy, dz, rotXRad, rotYRad, rotZRad, 1.0f, 1.0f, 1.0f);
+		}
+
+		public static BoneMotion ofTranslateScale(float dx, float dy, float dz, float sx, float sy, float sz) {
+			return new BoneMotion(dx, dy, dz, 0.0f, 0.0f, 0.0f, sx, sy, sz);
+		}
 	}
 
 	public record GrenadeHandPose(boolean pinPulled, float pinPullProgress01, boolean spoonPopped) {
@@ -736,14 +756,15 @@ public final class EquipmentWorldRenderer {
 		List<GeoBone> bones = geo.bones();
 		Matrix4f[] cache = new Matrix4f[bones.size()];
 		boolean[] visiting = new boolean[bones.size()];
+		boolean[] hidden = new boolean[bones.size()];
 		Map<String, BoneMotion> safeMotions = motions == null ? Map.of() : motions;
 
 		for (int i = 0; i < bones.size(); i++) {
-			resolveBoneRecursive(i, geo, bones, safeMotions, visiting, cache);
+			resolveBoneRecursive(i, geo, bones, safeMotions, visiting, hidden, cache);
 		}
 		Map<String, Matrix4f> out = new LinkedHashMap<>(bones.size());
 		for (int i = 0; i < bones.size(); i++) {
-			if (cache[i] != null) {
+			if (!hidden[i] && cache[i] != null) {
 				out.put(bones.get(i).name(), new Matrix4f(mirrorScale).mul(cache[i]));
 			}
 		}
@@ -756,8 +777,12 @@ public final class EquipmentWorldRenderer {
 		List<GeoBone> bones,
 		Map<String, BoneMotion> motions,
 		boolean[] visiting,
+		boolean[] hidden,
 		Matrix4f[] cache
 	) {
+		if (hidden[idx]) {
+			return null;
+		}
 		if (cache[idx] != null) {
 			return cache[idx];
 		}
@@ -770,7 +795,12 @@ public final class EquipmentWorldRenderer {
 		if (bone.parent() != null) {
 			int parentIdx = geo.boneIndex(bone.parent());
 			if (parentIdx >= 0) {
-				Matrix4f resolved = resolveBoneRecursive(parentIdx, geo, bones, motions, visiting, cache);
+				Matrix4f resolved = resolveBoneRecursive(parentIdx, geo, bones, motions, visiting, hidden, cache);
+				if (hidden[parentIdx]) {
+					visiting[idx] = false;
+					hidden[idx] = true;
+					return null;
+				}
 				if (resolved != null) {
 					parentMat = resolved;
 				}
@@ -779,6 +809,13 @@ public final class EquipmentWorldRenderer {
 		visiting[idx] = false;
 
 		BoneMotion motion = motions.getOrDefault(bone.name(), BoneMotion.ZERO);
+		float sx = Float.isFinite(motion.scaleX()) ? motion.scaleX() : 1.0f;
+		float sy = Float.isFinite(motion.scaleY()) ? motion.scaleY() : 1.0f;
+		float sz = Float.isFinite(motion.scaleZ()) ? motion.scaleZ() : 1.0f;
+		if (sx <= 0.001f || sy <= 0.001f || sz <= 0.001f) {
+			hidden[idx] = true;
+			return null;
+		}
 		Quaternionf liveRot = new Quaternionf()
 			.rotationZYX(motion.rotZRad(), motion.rotYRad(), motion.rotXRad());
 		Quaternionf totalRot = liveRot.mul(bone.restRotationQuat());
@@ -786,6 +823,7 @@ public final class EquipmentWorldRenderer {
 		Matrix4f local = new Matrix4f()
 			.translation(pivot[0] + motion.dx(), pivot[1] + motion.dy(), pivot[2] + motion.dz())
 			.rotate(totalRot)
+			.scale(sx, sy, sz)
 			.translate(-pivot[0], -pivot[1], -pivot[2]);
 		Matrix4f world = new Matrix4f(parentMat).mul(local);
 		cache[idx] = world;
@@ -1654,6 +1692,12 @@ public final class EquipmentWorldRenderer {
 		}
 		var useAnim = Sector0ClientMod.medicalUseAnimController();
 		boolean activeUse = useAnim.isActive() && itemId.equals(useAnim.itemId());
+		if (activeUse && useAnim.kind() == MedicalPoseAnimator.FirstPersonUseAnimController.Kind.SYRINGE_INJECT) {
+			submitFirstPersonSyringeInject(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, arm, med, useAnim
+			);
+			return;
+		}
 		ProvisionLoopController prov = Sector0ClientMod.provisionLoopController();
 		boolean activeProv = !activeUse && prov.isActive() && itemId.equals(prov.itemId());
 		boolean isDrink = MedicalAssetRegistry.ID_WATER_BOTTLE.equals(itemId)
@@ -1695,18 +1739,6 @@ public final class EquipmentWorldRenderer {
 			off.dy() * 0.65f, -off.dx() * 0.55f
 		);
 
-		// During syringe injection, raise the opposite forearm into view so the 3D syringe visibly injects into it!
-		if (activeUse && useAnim.kind() == MedicalPoseAnimator.FirstPersonUseAnimController.Kind.SYRINGE_INJECT) {
-			float p = useAnim.progress01();
-			float env = p < 0.25f ? (p / 0.25f) : (p > 0.80f ? (1.0f - (p - 0.80f) / 0.20f) : 1.0f);
-			float smooth = env * env * (3.0f - 2.0f * env);
-			submitSingleFirstPersonArm(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, arm.getOpposite(),
-				0.0f, 0.0f, 0.0f, 0.0f,
-				0.18f * smooth, 0.24f * smooth
-			);
-		}
-
 		// Center & normalize item scale so syringes, blisters, plasters, bandages, and kits sit prominently in 1P hand.
 		float scale = switch (itemId) {
 			case MedicalAssetRegistry.ID_ADRENALINE_SYRINGE, MedicalAssetRegistry.ID_MORPHINE_SYRINGE -> 1.18f;
@@ -1737,6 +1769,248 @@ public final class EquipmentWorldRenderer {
 		poseStack.scale(scale, scale, scale);
 		submitMedicalGeoModel(poseStack, collector, med, boneMats, packedLight);
 		poseStack.popPose();
+	}
+
+	/**
+	 * Visceral 4-phase 1st-person syringe injection directly into the opposite forearm:
+	 * <ol>
+	 *   <li>{@code 0.00..0.22}: sweep opposite forearm horizontally across lower-center-left, position syringe, slide &amp; hide cap.</li>
+	 *   <li>{@code 0.22..0.36}: wind-up pullback -> snappy {@code easeInCubic} plunge burying needle into forearm -> contact SFX, forearm flinch &amp; camera trauma.</li>
+	 *   <li>{@code 0.36..0.78}: needle locked in skin while plunger depresses &amp; liquid drains through translucent glass barrel with micro-tremor.</li>
+	 *   <li>{@code 0.78..1.00}: crisp needle extraction with slight skin-tug kick and smooth return of both arms.</li>
+	 * </ol>
+	 */
+	private static void submitFirstPersonSyringeInject(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		HumanoidArm arm,
+		MedicalModelAssets med,
+		MedicalPoseAnimator.FirstPersonUseAnimController useAnim
+	) {
+		if (useAnim.consumeJabImpactIfReached()) {
+			MedicalAudioController.playTactileFx(MedicalAudioController.FX_SYRINGE_INJECT, 0.85f, 1.0f);
+			Sector0ClientMod.cameraShake().addTrauma(0.16f);
+		}
+		float p = useAnim.progress01();
+		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+
+		// Needle axis direction (-Z_geo) under YP = sideSign * 74 deg, XP = -36 deg (no +180 flip!).
+		float ndx = -sideSign * 0.778f;
+		float ndy = -0.588f;
+		float ndz = -0.223f;
+
+		float raiseT;
+		if (p < 0.22f) {
+			raiseT = smoothstep01(p / 0.22f);
+		} else if (p > 0.86f) {
+			raiseT = 1.0f - smoothstep01((p - 0.86f) / 0.14f);
+		} else {
+			raiseT = 1.0f;
+		}
+
+		// Sharp forearm flinch right at needle contact (p = 0.34), settling smoothly into steady pressure.
+		float flinch = p >= MedicalPoseAnimator.FirstPersonUseAnimController.INJECT_CONTACT_PROGRESS
+			? (float) Math.exp(-(p - MedicalPoseAnimator.FirstPersonUseAnimController.INJECT_CONTACT_PROGRESS) * 24.0f)
+				* Math.min(1.0f, (p - MedicalPoseAnimator.FirstPersonUseAnimController.INJECT_CONTACT_PROGRESS) / 0.025f)
+			: 0.0f;
+
+		float drainU = Math.clamp((p - 0.36f) / 0.42f, 0.0f, 1.0f);
+		float drainEase = drainU * drainU * (3.0f - 2.0f * drainU);
+		float tremorEnv = (p >= 0.36f && p <= 0.78f) ? (float) Math.sin(drainU * Math.PI) : 0.0f;
+		float tremX = (float) Math.sin(p * 115.0f) * 0.0022f * tremorEnv;
+		float tremY = (float) Math.cos(p * 143.0f) * 0.0020f * tremorEnv;
+
+		float tug = (p >= 0.78f && p <= 0.86f)
+			? (float) Math.sin(((p - 0.78f) / 0.08f) * Math.PI)
+			: 0.0f;
+
+		// Opposite forearm swept across lower-center-left presenting mid-forearm at (-sideSign*0.16, -0.27, -0.56).
+		Vector3f oppShoulder = new Vector3f(
+			-sideSign * 0.62f,
+			-0.54f + 0.17f * raiseT,
+			-0.26f - 0.06f * raiseT
+		);
+		Vector3f oppFist = new Vector3f(
+			Mth.lerp(raiseT, -sideSign * 0.44f, sideSign * 0.06f)
+				- sideSign * 0.018f * flinch + sideSign * 0.008f * tug + tremX * 0.6f,
+			Mth.lerp(raiseT, -0.82f, -0.22f)
+				- 0.028f * flinch - 0.006f * tremorEnv + 0.014f * tug + tremY * 0.6f,
+			Mth.lerp(raiseT, -0.44f, -0.66f)
+				- 0.010f * flinch + 0.004f * tug
+		);
+		submitFirstPersonMedicalArmBetween(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+			oppShoulder, oppFist, sideSign * -22.0f, 0.74f, arm.getOpposite() == HumanoidArm.RIGHT
+		);
+
+		// Syringe origin when needle tip is cleanly buried into the opposite forearm injection site.
+		float lockX = sideSign * 0.04f;
+		float lockY = -0.15f;
+		float lockZ = -0.50f;
+		float poiseDist = 0.11f;
+		float poiseX = lockX - ndx * poiseDist;
+		float poiseY = lockY - ndy * poiseDist;
+		float poiseZ = lockZ - ndz * poiseDist;
+		float idleX = sideSign * 0.30f;
+		float idleY = -0.34f;
+		float idleZ = -0.52f;
+
+		float sx;
+		float sy;
+		float sz;
+		float yawDeg;
+		float pitchDeg;
+		float rollDeg;
+		if (p < 0.22f) {
+			float t = smoothstep01(p / 0.22f);
+			sx = Mth.lerp(t, idleX, poiseX);
+			sy = Mth.lerp(t, idleY, poiseY);
+			sz = Mth.lerp(t, idleZ, poiseZ);
+			yawDeg = sideSign * Mth.lerp(t, 28.0f, 74.0f);
+			pitchDeg = Mth.lerp(t, -18.0f, -36.0f);
+			rollDeg = sideSign * Mth.lerp(t, -8.0f, 8.0f);
+		} else if (p < 0.27f) {
+			float w = smoothstep01((p - 0.22f) / 0.05f);
+			float pull = 0.045f * w;
+			sx = poiseX - ndx * pull;
+			sy = poiseY - ndy * pull;
+			sz = poiseZ - ndz * pull;
+			yawDeg = sideSign * 74.0f;
+			pitchDeg = -36.0f + 5.0f * w;
+			rollDeg = sideSign * 8.0f;
+		} else if (p < 0.36f) {
+			float u = (p - 0.27f) / 0.09f;
+			float plunge = u * u * u; // easeInCubic accelerating into hard stop
+			float startX = poiseX - ndx * 0.045f;
+			float startY = poiseY - ndy * 0.045f;
+			float startZ = poiseZ - ndz * 0.045f;
+			sx = Mth.lerp(plunge, startX, lockX);
+			sy = Mth.lerp(plunge, startY, lockY);
+			sz = Mth.lerp(plunge, startZ, lockZ);
+			yawDeg = sideSign * 74.0f;
+			pitchDeg = Mth.lerp(plunge, -31.0f, -36.0f);
+			rollDeg = sideSign * 8.0f;
+		} else if (p < 0.78f) {
+			float push = 0.008f * drainEase;
+			sx = lockX + ndx * push + tremX;
+			sy = lockY + ndy * push - 0.012f * flinch + tremY;
+			sz = lockZ + ndz * push;
+			yawDeg = sideSign * 74.0f;
+			pitchDeg = -36.0f - 2.0f * drainEase;
+			rollDeg = sideSign * 8.0f;
+		} else if (p < 0.87f) {
+			float u = (p - 0.78f) / 0.09f;
+			float e = 1.0f - (1.0f - u) * (1.0f - u) * (1.0f - u);
+			float pull = 0.13f * e;
+			sx = lockX - ndx * pull;
+			sy = lockY - ndy * pull;
+			sz = lockZ - ndz * pull;
+			yawDeg = sideSign * 74.0f;
+			pitchDeg = Mth.lerp(e, -38.0f, -34.0f);
+			rollDeg = sideSign * 8.0f;
+		} else {
+			float r = smoothstep01((p - 0.87f) / 0.13f);
+			float extX = lockX - ndx * 0.13f;
+			float extY = lockY - ndy * 0.13f;
+			float extZ = lockZ - ndz * 0.13f;
+			sx = Mth.lerp(r, extX, idleX);
+			sy = Mth.lerp(r, extY, idleY);
+			sz = Mth.lerp(r, extZ, idleZ);
+			yawDeg = sideSign * Mth.lerp(r, 74.0f, 28.0f);
+			pitchDeg = Mth.lerp(r, -34.0f, -18.0f);
+			rollDeg = sideSign * Mth.lerp(r, 8.0f, -8.0f);
+		}
+
+		// Main hand gripping the syringe flange & advancing slightly as the thumb depresses the plunger.
+		Vector3f mainShoulder = new Vector3f(sideSign * 0.64f, -0.58f, -0.16f);
+		float flangeBack = 0.125f - 0.018f * drainEase;
+		Vector3f mainFist = new Vector3f(
+			sx - ndx * flangeBack,
+			sy - ndy * flangeBack - 0.015f,
+			sz - ndz * flangeBack
+		);
+		submitFirstPersonMedicalArmBetween(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+			mainShoulder, mainFist, sideSign * 16.0f, 0.72f, arm == HumanoidArm.RIGHT
+		);
+
+		Map<String, BoneMotion> motions = MedicalPoseAnimator.computeSyringeInjectBoneMotions(p, useAnim.startDoseFrac01());
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
+
+		poseStack.pushPose();
+		poseStack.translate(sx, sy, sz);
+		poseStack.rotateDegrees(Axis.YP, yawDeg);
+		poseStack.rotateDegrees(Axis.XP, pitchDeg);
+		poseStack.rotateDegrees(Axis.ZP, rollDeg);
+		poseStack.scale(1.20f, 1.20f, 1.20f);
+		submitMedicalGeoModel(poseStack, collector, med, boneMats, packedLight);
+		poseStack.popPose();
+	}
+
+	private static void submitFirstPersonMedicalArmBetween(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		Vector3f shoulderM,
+		Vector3f fistM,
+		float twistDeg,
+		float armScale,
+		boolean rightArm
+	) {
+		if (avatarState.isInvisible || avatarRenderer == null) {
+			return;
+		}
+		Vector3f armY = new Vector3f(fistM).sub(shoulderM);
+		float dist = armY.length();
+		if (dist < 1e-4f || !Float.isFinite(dist)) {
+			return;
+		}
+		armY.div(dist);
+
+		Vector3f upHint = Math.abs(armY.y) > 0.96f ? new Vector3f(0.0f, 0.0f, -1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f armX = new Vector3f(armY).cross(upHint);
+		if (armX.lengthSquared() < 1e-6f) {
+			armX.set(1.0f, 0.0f, 0.0f);
+		} else {
+			armX.normalize();
+		}
+		Vector3f armZ = new Vector3f(armX).cross(armY).normalize();
+		Quaternionf basisRot = new Quaternionf().setFromNormalized(new Matrix3f(armX, armY, armZ));
+
+		boolean slim = avatarState.skin != null && avatarState.skin.model() == PlayerModelType.SLIM;
+		float partPivotX = rightArm ? -5.0f / 16.0f : 5.0f / 16.0f;
+		float partPivotY = 2.0f / 16.0f;
+		float builtInZRotRad = rightArm ? 0.1f : -0.1f;
+		float cubeCenterX = (rightArm ? -1.0f : 1.0f) * (slim ? 0.5f / 16.0f : 1.0f / 16.0f);
+		float fistCubeY = 9.4f / 16.0f;
+		float lenScale = Math.max(armScale, dist / 0.68f);
+
+		poseStack.pushPose();
+		poseStack.translate(fistM.x, fistM.y, fistM.z);
+		poseStack.rotate(basisRot);
+		poseStack.rotateDegrees(Axis.YP, twistDeg);
+		poseStack.scale(armScale, lenScale, armScale);
+		poseStack.translate(-cubeCenterX, -fistCubeY, 0.0f);
+		poseStack.rotateDegrees(Axis.ZP, (float) Math.toDegrees(-builtInZRotRad));
+		poseStack.translate(-partPivotX, -partPivotY, 0.0f);
+		if (rightArm) {
+			avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
+		} else {
+			avatarRenderer.renderLeftHand(poseStack, collector, packedLight, skinTex, avatarState.showLeftSleeve);
+		}
+		poseStack.popPose();
+	}
+
+	private static float smoothstep01(float x) {
+		float t = Math.clamp(Float.isFinite(x) ? x : 0.0f, 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
 	}
 
 	private static void submitThirdPersonMedicalItem(
@@ -2305,25 +2579,53 @@ public final class EquipmentWorldRenderer {
 		Map<String, Matrix4f> boneMats,
 		int packedLight
 	) {
-		collector.submitCustomGeometry(
+		boolean hasTranslucent = false;
+		for (GeoBone bone : assets.geo().bones()) {
+			if (MedicalAssetRegistry.isTranslucentMedicalBone(bone.name())
+				&& boneMats.containsKey(bone.name())
+				&& !bone.quads().isEmpty()) {
+				hasTranslucent = true;
+				break;
+			}
+		}
+		collector.order(0).submitCustomGeometry(
 			poseStack,
 			RenderTypes.entityCutoutCull(assets.textureId()),
-			(pose, vc) -> {
-				Matrix4f worldMat = new Matrix4f();
-				Matrix3f normMat = new Matrix3f();
-				Vector3f pos = new Vector3f();
-				Vector3f norm = new Vector3f();
-				for (GeoBone bone : assets.geo().bones()) {
-					Matrix4f bm = boneMats.get(bone.name());
-					if (bm == null || bone.quads().isEmpty()) {
-						continue;
-					}
-					worldMat.set(pose.pose()).mul(bm);
-					normMat.set(pose.normal()).mul(new Matrix3f(bm));
-					Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normMat, packedLight, 0xFFFFFFFF, pos, norm);
-				}
-			}
+			(pose, vc) -> emitMedicalGeoPass(pose, vc, assets.geo(), boneMats, packedLight, false)
 		);
+		if (hasTranslucent) {
+			collector.order(1).submitCustomGeometry(
+				poseStack,
+				RenderTypes.entityTranslucent(assets.textureId()),
+				(pose, vc) -> emitMedicalGeoPass(pose, vc, assets.geo(), boneMats, packedLight, true)
+			);
+		}
+	}
+
+	private static void emitMedicalGeoPass(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		GeoModel geo,
+		Map<String, Matrix4f> boneMats,
+		int packedLight,
+		boolean translucentOnly
+	) {
+		Matrix4f worldMat = new Matrix4f();
+		Matrix3f normMat = new Matrix3f();
+		Vector3f pos = new Vector3f();
+		Vector3f norm = new Vector3f();
+		for (GeoBone bone : geo.bones()) {
+			if (MedicalAssetRegistry.isTranslucentMedicalBone(bone.name()) != translucentOnly) {
+				continue;
+			}
+			Matrix4f bm = boneMats.get(bone.name());
+			if (bm == null || bone.quads().isEmpty()) {
+				continue;
+			}
+			worldMat.set(pose.pose()).mul(bm);
+			normMat.set(pose.normal()).mul(new Matrix3f(bm));
+			Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normMat, packedLight, 0xFFFFFFFF, pos, norm);
+		}
 	}
 
 	/**

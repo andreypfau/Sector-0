@@ -33,6 +33,7 @@ import com.sector0.client.vfx.MuzzleBlastPool.InstantTracer;
 import com.sector0.client.vfx.MuzzleBlastPool.MuzzleFlash;
 import com.sector0.client.vfx.MuzzleBlastPool.MuzzleFlashStyle;
 import com.sector0.client.vfx.MuzzleBlastPool.ShockwaveRing;
+import com.sector0.client.vfx.MuzzleBlastPool.SmallArmsVaporTrail;
 import com.sector0.client.vfx.MuzzleBlastPool.SparkStreak;
 import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import com.sector0.client.vfx.MuzzleBlastPool.TrackMark;
@@ -512,6 +513,7 @@ public final class Sector0VfxRenderer {
 			List<SparkStreak> sparks = muzzleBlastPool.sparkStreaks();
 			List<BlowoutJet> jets = muzzleBlastPool.blowoutJets();
 			List<InstantTracer> instantTracers = muzzleBlastPool.instantTracers();
+			List<SmallArmsVaporTrail> vaporTrails = muzzleBlastPool.smallArmsVaporTrails();
 			double frameTimeSec = (Sector0WorldRenderer.frameTimeNs() % 3_600_000_000_000L) * 1e-9;
 			if (!rings.isEmpty()) {
 				translucentOrder.submitCustomGeometry(
@@ -546,6 +548,9 @@ public final class Sector0VfxRenderer {
 					}
 					for (InstantTracer tracer : instantTracers) {
 						emitInstantTracer(mat, vc, tracer, partialTick, cam);
+					}
+					for (SmallArmsVaporTrail trail : vaporTrails) {
+						emitSmallArmsVaporTrail(mat, vc, trail, partialTick, cam);
 					}
 				}
 			);
@@ -1598,29 +1603,34 @@ public final class Sector0VfxRenderer {
 		float tipY = (float) (wy - cam.y);
 		float tipZ = (float) (wz - cam.z);
 
-		if (b.isTracer()) {
-			// Authentic 12 m delayed tracer pyrotechnic ignition!
-			double estTraveled = b.traveledM() - (1.0 - partialTick) * speed * TICK_DT_S;
-			if (estTraveled < ActiveWeaponBullet.TRACER_IGNITION_DIST_M) {
-				return;
-			}
-			float len = Math.clamp(speed * 0.016f, 1.2f, 3.8f);
+		double stepDx = b.x() - b.prevX();
+		double stepDy = b.y() - b.prevY();
+		double stepDz = b.z() - b.prevZ();
+		double stepDist = Math.sqrt(stepDx * stepDx + stepDy * stepDy + stepDz * stepDz);
+		double estTraveled = Math.max(0.0, Math.min(b.traveledM(), b.traveledM() - (1.0 - partialTick) * stepDist));
+
+		if (b.isTracer() && estTraveled >= ActiveWeaponBullet.TRACER_IGNITION_DIST_M) {
+			// Authentic 12 m delayed tracer pyrotechnic ignition, tail strictly clamped <= traveled distance
+			float desiredLen = Math.clamp(speed * 0.016f, 1.2f, 3.8f);
 			double distPastIgn = estTraveled - ActiveWeaponBullet.TRACER_IGNITION_DIST_M;
-			len = (float) Math.min(len, Math.max(0.35, distPastIgn));
-			float tailX = tipX - dx * len;
-			float tailY = tipY - dy * len;
-			float tailZ = tipZ - dz * len;
-			int haloRgb = b.tracerRgb();
-			emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.028f, withAlpha(haloRgb, 0.0f), withAlpha(haloRgb, 0.88f));
-			emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.014f, withAlpha(haloRgb, 0.15f), 0xFFFFFFFF);
+			float len = (float) Math.min(Math.min(desiredLen, estTraveled), Math.max(0.25, distPastIgn));
+			if (len > 0.05f) {
+				float tailX = tipX - dx * len;
+				float tailY = tipY - dy * len;
+				float tailZ = tipZ - dz * len;
+				int haloRgb = b.tracerRgb();
+				emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.028f, withAlpha(haloRgb, 0.0f), withAlpha(haloRgb, 0.88f));
+				emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.014f, withAlpha(haloRgb, 0.15f), 0xFFFFFFFF);
+			}
 
 			// Render visible glowing kinked ricochet arc if this tracer just bounced!
 			if (b.hasBounced() && b.bounceKinkAgeS() < 0.14f) {
+				int haloRgb = b.tracerRgb();
 				float fade = Math.clamp(1.0f - b.bounceKinkAgeS() / 0.14f, 0.0f, 1.0f);
 				float kx = (float) (b.bounceKinkX() - cam.x);
 				float ky = (float) (b.bounceKinkY() - cam.y);
 				float kz = (float) (b.bounceKinkZ() - cam.z);
-				float preLen = 1.8f;
+				float preLen = (float) Math.min(1.8, b.traveledM());
 				float px = kx - b.preBounceDirX() * preLen;
 				float py = ky - b.preBounceDirY() * preLen;
 				float pz = kz - b.preBounceDirZ() * preLen;
@@ -1630,16 +1640,66 @@ public final class Sector0VfxRenderer {
 			return;
 		}
 
-		// Non-tracer ball/AP round: ultra-thin subtle cold-silver air-glint ONLY within < 45 m!
-		double distSq = tipX * tipX + tipY * tipY + tipZ * tipZ;
-		if (distSq > 45.0 * 45.0) {
+		// Non-tracer ball/AP (and pre-ignition tracer): subtle ballistic air-vapor streak starting 0.6 m from muzzle out to 140 m
+		if (estTraveled < 0.6) {
 			return;
 		}
-		float glintLen = 0.90f;
-		float tailX = tipX - dx * glintLen;
-		float tailY = tipY - dy * glintLen;
-		float tailZ = tipZ - dz * glintLen;
-		emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.006f, 0x00DDE6EE, withAlpha(0xDDE6EE, 0.14f));
+		double distSq = (double) tipX * tipX + (double) tipY * tipY + (double) tipZ * tipZ;
+		if (distSq > 140.0 * 140.0) {
+			return;
+		}
+		float desiredTail = Math.clamp(speed * 0.0072f, 1.2f, 6.0f);
+		float tailLen = (float) Math.min(desiredTail, Math.max(0.0, Math.min(b.traveledM(), estTraveled - 0.35)));
+		if (tailLen <= 0.05f) {
+			return;
+		}
+		float tailX = tipX - dx * tailLen;
+		float tailY = tipY - dy * tailLen;
+		float tailZ = tipZ - dz * tailLen;
+		float distFade = Math.clamp(1.0f - (float) (Math.sqrt(distSq) / 145.0), 0.18f, 1.0f);
+		emitAdditiveRibbonSegment(
+			mat, vc,
+			tailX, tailY, tailZ,
+			tipX, tipY, tipZ,
+			0.0085f,
+			0x00E4ECF2,
+			withAlpha(0xE4ECF2, 0.24f * distFade)
+		);
+	}
+
+	private static void emitSmallArmsVaporTrail(
+		Matrix4f mat,
+		VertexConsumer vc,
+		SmallArmsVaporTrail trail,
+		float partialTick,
+		Vec3 cam
+	) {
+		float age = trail.ageS() + partialTick * TICK_DT_S;
+		float t = age / Math.max(trail.lifetimeS(), 0.01f);
+		if (t >= 1.0f) {
+			return;
+		}
+		float fade = (1.0f - t) * (1.0f - t);
+		float tailU = Math.clamp(t * 0.45f, 0.0f, 0.72f);
+		double dx = trail.x1() - trail.x0();
+		double dy = trail.y1() - trail.y0();
+		double dz = trail.z1() - trail.z0();
+		float sx = (float) (trail.x0() + dx * tailU - cam.x);
+		float sy = (float) (trail.y0() + dy * tailU - cam.y);
+		float sz = (float) (trail.z0() + dz * tailU - cam.z);
+		float ex = (float) (trail.x1() - cam.x);
+		float ey = (float) (trail.y1() - cam.y);
+		float ez = (float) (trail.z1() - cam.z);
+		if ((double) ex * ex + (double) ey * ey + (double) ez * ez > 150.0 * 150.0) {
+			return;
+		}
+		int rgb = trail.rgb();
+		if (trail.isTracer()) {
+			emitAdditiveRibbonSegment(mat, vc, sx, sy, sz, ex, ey, ez, 0.022f, withAlpha(rgb, 0.0f), withAlpha(rgb, 0.62f * fade));
+			emitAdditiveRibbonSegment(mat, vc, sx, sy, sz, ex, ey, ez, 0.011f, withAlpha(rgb, 0.10f * fade), withAlpha(0xFFFFFF, 0.80f * fade));
+		} else {
+			emitAdditiveRibbonSegment(mat, vc, sx, sy, sz, ex, ey, ez, 0.0085f, rgb & 0x00FFFFFF, withAlpha(rgb, 0.26f * fade));
+		}
 	}
 
 	private static void emitAdditiveRibbonSegment(
@@ -2046,7 +2106,8 @@ public final class Sector0VfxRenderer {
 		}
 		dir.cross(refUp, right).normalize();
 		right.cross(dir, up).normalize();
-		float streakLen = Math.clamp(speed * 0.032f, 0.14f, 0.72f);
+		float sc = s.sizeScale();
+		float streakLen = Math.clamp(speed * 0.032f * sc, 0.14f * sc, 0.72f * sc);
 		float tx = hx - dir.x * streakLen;
 		float ty = hy - dir.y * streakLen;
 		float tz = hz - dir.z * streakLen;
@@ -2054,7 +2115,7 @@ public final class Sector0VfxRenderer {
 		float fade = Math.clamp(1.0f - t * t, 0.0f, 1.0f);
 		int headColor = withAlpha(s.coreRgb(), fade * 0.96f);
 		int tailColor = withAlpha(0xFF4208, 0.0f);
-		float hw = 0.024f * (0.65f + 0.35f * fade);
+		float hw = 0.024f * sc * (0.65f + 0.35f * fade);
 
 		emitDoubleSidedQuad(
 			mat, vc,

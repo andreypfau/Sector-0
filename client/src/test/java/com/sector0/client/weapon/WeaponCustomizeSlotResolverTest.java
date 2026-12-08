@@ -95,7 +95,7 @@ class WeaponCustomizeSlotResolverTest {
 	}
 
 	@Test
-	void obstructionAbove55PercentBlocksWeaponFireRequestAndCancelsAds() {
+	void obstructionRetractsWeaponAndTriggersBarrelBumpWhileAllowingWallPressedShots() {
 		WeaponClientState ws = new WeaponClientState();
 		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "muzzle_ak12_suppressor", "", "", "mag_ak12_30"});
 		ws.setAdsActive(true);
@@ -106,18 +106,18 @@ class WeaponCustomizeSlotResolverTest {
 		assertTrue(ws.isAdsActive());
 		assertTrue(WeaponClientState.canEmitWeaponFireRequest(true, false, false, ws.obstruction01(), true));
 
-		// Wall flush obstruction (> 0.55): cancels ADS and strictly blocks WeaponFireRequest!
-		WallObstructionResult blocked = WeaponProceduralPhysics.solveWallObstruction(
+		// Wall-flush obstruction (> 0.55): retracts barrel and emits barrel_bump edge while still permitting wall-pressed fire & ADS!
+		WallObstructionResult wallFlush = WeaponProceduralPhysics.solveWallObstruction(
 			1.05f, 0.70f, 0.72f, 0.75f, 1.0f
 		);
-		assertTrue(blocked.obstruction01() > 0.55f);
-		assertTrue(blocked.fireBlocked());
-		assertTrue(blocked.adsCancelled());
+		assertTrue(wallFlush.obstruction01() > 0.55f);
+		assertFalse(wallFlush.fireBlocked(), "wall-pressed rifle must remain able to fire straight from barrel");
+		assertFalse(wallFlush.adsCancelled(), "wall-pressed rifle must keep ADS available");
 
-		boolean bump = ws.updateWallObstruction(blocked.obstruction01(), blocked.pose());
+		boolean bump = ws.updateWallObstruction(wallFlush.obstruction01(), wallFlush.pose());
 		assertTrue(bump, "first contact > 0.55 should trigger barrel_bump sound edge");
-		assertFalse(ws.isAdsActive(), "obstruction > 0.55 must cancel ADS");
-		assertFalse(WeaponClientState.canEmitWeaponFireRequest(true, false, false, ws.obstruction01(), true),
-			"obstruction > 0.55 must block WeaponFireRequest");
+		assertTrue(ws.isAdsActive(), "wall-pressed contact preserves ADS");
+		assertTrue(WeaponClientState.canEmitWeaponFireRequest(true, false, false, ws.obstruction01(), true),
+			"wall-pressed contact still permits WeaponFireRequest");
 	}
 }

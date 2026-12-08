@@ -5,14 +5,23 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalAssetRegistry.MedicalModelAssets;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.medical.ui.LimbMinigameController.MinigameMode;
+import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.ProjectedBoneHit;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.MedicalActionCommit;
 import com.sector0.client.protocol.Sector0Messages.MedicalSessionRequest;
+import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 
 final class MedicalMinigamesTest {
@@ -226,5 +235,101 @@ final class MedicalMinigamesTest {
 		assertEquals(2, sent.size(), "circling around wound must complete 2 wrap commits");
 		assertTrue(Math.abs(ctrl.visualWrapAngleRad()) > 1.0f, "wrap angle must drive 3D bandage roll orbit");
 		assertFalse(ctrl.isActive());
+	}
+
+	@Test
+	void syringe_dose_motions_move_plunger_strictly_along_z_and_scale_liquid_flush() {
+		MedicalAssetRegistry reg = new MedicalAssetRegistry();
+		MedicalModelAssets syringe = reg.getMedical(MedicalAssetRegistry.ID_ADRENALINE_SYRINGE);
+
+		for (float dose : new float[] {0.25f, 0.50f, 0.75f, 1.00f}) {
+			Map<String, BoneMotion> motions = SyringeDoseScreen.buildSyringeDoseMotions(dose);
+			BoneMotion plunger = motions.get("plunger");
+			BoneMotion liquid = motions.get("liquid_col");
+			assertTrue(plunger != null && liquid != null, "both plunger and liquid_col motions must be present");
+			assertEquals(0.0f, plunger.dx(), 1e-6f, "plunger must not shift along X");
+			assertEquals(0.0f, plunger.dy(), 1e-6f, "plunger must not shift along Y");
+			assertEquals(-(1.0f - dose) * 2.24f, plunger.dz(), 1e-4f, "plunger must translate along barrel Z");
+			assertEquals(1.0f, liquid.scaleX(), 1e-6f);
+			assertEquals(1.0f, liquid.scaleY(), 1e-6f);
+			assertEquals(dose, liquid.scaleZ(), 1e-4f, "liquid_col scaleZ must match doseFrac");
+
+			// Verify resolved meter-space stopper front (geo z=1.04) sits flush against liquid back (geo z=1.04).
+			Map<String, Matrix4f> mats = EquipmentWorldRenderer.resolveEquipmentBones(
+				syringe.geo(), syringe.unitsPerMeter(), motions
+			);
+			Vector3f stopperFront = mats.get("plunger").transformPosition(new Vector3f(0.0f, 0.7f, 1.04f));
+			Vector3f liquidBack = mats.get("liquid_col").transformPosition(new Vector3f(0.0f, 0.7f, 1.04f));
+			assertEquals(liquidBack.z, stopperFront.z, 1e-4f, "rubber stopper must sit flush against liquid at dose " + dose);
+		}
+
+		// Broadside projection fits horizontally inside viewport without clipping.
+		List<ProjectedBoneHit> broadside = MedicalInspectionPipRenderer.projectStandaloneBoneHitboxes(
+			syringe, SyringeDoseScreen.SYRINGE_VIEW_YAW_DEG, SyringeDoseScreen.SYRINGE_VIEW_PITCH_DEG,
+			SyringeDoseScreen.buildSyringeDoseMotions(0.75f), 40, 40, 360, 190,
+			Set.of("barrel_glass", "plunger", "needle", "cap")
+		);
+		assertEquals(4, broadside.size());
+		for (ProjectedBoneHit hit : broadside) {
+			assertTrue(hit.minX() >= 38.0f && hit.maxX() <= 402.0f, "broadside syringe clipped horizontally: " + hit);
+		}
+	}
+
+	@Test
+	void blister_3d_cell_projection_produces_distinct_non_overlapping_rects_and_hides_consumed_pills() {
+		MedicalAssetRegistry reg = new MedicalAssetRegistry();
+		assertDistinctBlisterCellRects(reg.getMedical(MedicalAssetRegistry.ID_ANALGIN_BLISTER), 6);
+		assertDistinctBlisterCellRects(reg.getMedical(MedicalAssetRegistry.ID_CHARCOAL_BLISTER), 4);
+
+		// Consumed cell 0 hides pill_1 (scale=0 -> omitted from resolved bones), crushes dome_1, peels foil_tear_1.
+		BlisterPackScreen.BlisterModel partial = new BlisterPackScreen.BlisterModel(
+			5, 0, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_1110, msg -> {}
+		);
+		Map<String, BoneMotion> motions = BlisterPackScreen.buildBlisterBoneMotions(partial, -1, null);
+		assertEquals(0.0f, motions.get("pill_1").scaleX(), 1e-6f);
+		assertEquals(0.45f, motions.get("dome_1").scaleY(), 1e-4f);
+		assertTrue(motions.get("foil_tear_1").rotXRad() > 1.5f);
+
+		MedicalModelAssets analgin = reg.getMedical(MedicalAssetRegistry.ID_ANALGIN_BLISTER);
+		Map<String, Matrix4f> resolved = EquipmentWorldRenderer.resolveEquipmentBones(
+			analgin.geo(), analgin.unitsPerMeter(), motions
+		);
+		assertFalse(resolved.containsKey("pill_1"), "zero-scale consumed pill must be omitted from resolved bones");
+		assertTrue(resolved.containsKey("pill_2"), "intact pill must remain visible");
+		assertTrue(resolved.containsKey("dome_1"), "crushed dome must remain visible");
+	}
+
+	private static void assertDistinctBlisterCellRects(MedicalModelAssets assets, int expectedCells) {
+		Set<String> domeNames = new HashSet<>(expectedCells);
+		for (int i = 1; i <= expectedCells; i++) {
+			domeNames.add("dome_" + i);
+		}
+		int pipX = 80;
+		int pipY = 48;
+		int pipW = 380;
+		int pipH = 240;
+		List<ProjectedBoneHit> hits = MedicalInspectionPipRenderer.projectStandaloneBoneHitboxes(
+			assets, BlisterPackScreen.BLISTER_VIEW_YAW_DEG, BlisterPackScreen.BLISTER_VIEW_PITCH_DEG,
+			Map.of(), pipX, pipY, pipW, pipH, domeNames
+		);
+		assertEquals(expectedCells, hits.size(), "all blister domes must project for " + assets.id());
+		for (ProjectedBoneHit h : hits) {
+			assertTrue(h.maxX() - h.minX() >= 20.0f, "projected blister cell too narrow: " + h);
+			assertTrue(h.maxY() - h.minY() >= 20.0f, "projected blister cell too short: " + h);
+			assertTrue(h.minX() >= pipX && h.maxX() <= pipX + pipW, "blister cell clipped horizontally: " + h);
+			assertTrue(h.minY() >= pipY && h.maxY() <= pipY + pipH, "blister cell clipped vertically: " + h);
+			var picked = MedicalInspectionPipRenderer.pickBoneAt(hits, h.centerX(), h.centerY());
+			assertTrue(picked.isPresent() && picked.get().boneName().equals(h.boneName()),
+				"center pick must resolve exact cell " + h.boneName());
+		}
+		for (int i = 0; i < hits.size(); i++) {
+			for (int j = i + 1; j < hits.size(); j++) {
+				ProjectedBoneHit a = hits.get(i);
+				ProjectedBoneHit b = hits.get(j);
+				boolean separated = a.maxX() < b.minX() || b.maxX() < a.minX()
+					|| a.maxY() < b.minY() || b.maxY() < a.minY();
+				assertTrue(separated, "blister cells must not overlap: " + a + " vs " + b);
+			}
+		}
 	}
 }

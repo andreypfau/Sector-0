@@ -26,7 +26,7 @@
       "sustained_mult": 0.78,
       "reload_tactical_s": 2.15,
       "reload_dry_s": 2.85,
-      "heat_per_shot": 0.0115,
+      "heat_per_shot": 0.022,
       "slot_interfaces": {
         "optic": "picatinny_top",
         "muzzle": "ak12_bayonet_lug",
@@ -72,7 +72,7 @@
       "sustained_mult": 0.78,
       "reload_tactical_s": 1.95,
       "reload_dry_s": 2.35,
-      "heat_per_shot": 0.0115,
+      "heat_per_shot": 0.022,
       "slot_interfaces": {
         "optic": "picatinny_top",
         "muzzle": "nato_556_thread",

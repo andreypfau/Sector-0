@@ -90,6 +90,25 @@ final class MedicalFxAndHudTest {
 		}
 	}
 
+	@Test
+	void hit_flash_triggers_crimson_pain_and_tunnel_even_above_65_percent_hp_and_decays() {
+		MedicalDetailedState healthy = makeDetailedState(420.0f, 100.0f, 100.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+		MedicalFxUniforms base = MedicalShaderBridge.computeFxUniforms(healthy, false, 1.0f);
+		assertFalse(base.isActive());
+
+		MedicalFxUniforms flashed = MedicalShaderBridge.applyHitFlash(base, 0.80f);
+		assertTrue(flashed.isActive(), "incoming hit flash must activate medical FX even on healthy player");
+		assertTrue(flashed.lowHp01() >= 0.65f);
+		assertTrue(flashed.pain01() >= 0.70f);
+		assertTrue(flashed.tunnel01() >= 0.45f);
+
+		MedicalShaderBridge.resetHitFlash();
+		MedicalShaderBridge.triggerHitFlash(0.75f);
+		assertTrue(MedicalShaderBridge.hitFlash01() > 0.7f);
+		MedicalShaderBridge.tickHitFlash(0.6f);
+		assertEquals(0.0f, MedicalShaderBridge.hitFlash01(), 1e-4f, "hit flash must decay cleanly to zero");
+	}
+
 	private static MedicalDetailedState makeDetailedState(
 		float totalHp,
 		float energy,

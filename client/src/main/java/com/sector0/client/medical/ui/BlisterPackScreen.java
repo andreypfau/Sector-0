@@ -3,10 +3,12 @@ package com.sector0.client.medical.ui;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.audio.MedicalAudioController;
 import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalAssetRegistry.MedicalModelAssets;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.medical.MedicalHintProfile;
 import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.BodyViewPose;
 import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.MedicalPipState;
+import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.ProjectedBoneHit;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
@@ -14,9 +16,13 @@ import com.sector0.client.protocol.Sector0Messages.MedicalActionCommit;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalSessionAck;
 import com.sector0.client.protocol.Sector0Messages.MedicalSessionRequest;
+import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
@@ -31,6 +37,8 @@ import net.minecraft.network.chat.Component;
  */
 public final class BlisterPackScreen extends Screen {
 	public static final int MAX_SELECTABLE_PILLS = 3;
+	public static final float BLISTER_VIEW_YAW_DEG = -5.0f;
+	public static final float BLISTER_VIEW_PITCH_DEG = 72.0f;
 
 	/**
 	 * Pure unit-testable state machine for blister cell picking and face-button swallow commit.
@@ -139,13 +147,68 @@ public final class BlisterPackScreen extends Screen {
 		}
 	}
 
+	/**
+	 * Builds per-cell 3D blister motions: consumed pills vanish with crushed domes and peeled foil;
+	 * selected pills pop cleanly out of their domes; hovered available pills lift slightly.
+	 */
+	public static Map<String, BoneMotion> buildBlisterBoneMotions(
+		BlisterModel model,
+		int hoveredCellIdx,
+		float[] popAnim01
+	) {
+		if (model == null) {
+			return Map.of();
+		}
+		Map<String, BoneMotion> out = new LinkedHashMap<>();
+		for (int i = 0; i < model.totalCells(); i++) {
+			int n = i + 1;
+			if (!model.isCellAvailable(i)) {
+				out.put("pill_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+				out.put("dome_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, 0.45f, 1.0f));
+				out.put("foil_tear_" + n, new BoneMotion(0.0f, 0.0f, 0.0f, (float) Math.toRadians(120.0f), 0.0f, 0.0f));
+				continue;
+			}
+			float rawPop = (popAnim01 != null && i < popAnim01.length)
+				? Math.clamp(popAnim01[i], 0.0f, 1.0f)
+				: (model.isCellSelected(i) ? 1.0f : 0.0f);
+			if (rawPop > 0.001f) {
+				float ease = 1.0f - (1.0f - rawPop) * (1.0f - rawPop) * (1.0f - rawPop);
+				float sc = 1.0f + 0.12f * ease;
+				out.put("pill_" + n, new BoneMotion(
+					0.0f, 0.28f * ease, 0.0f,
+					(float) Math.toRadians(-10.0f * ease), 0.0f, (float) Math.toRadians(6.0f * ease),
+					sc, sc, sc
+				));
+				out.put("dome_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, 1.0f - 0.30f * ease, 1.0f));
+				out.put("foil_tear_" + n, new BoneMotion(0.0f, 0.0f, 0.0f, (float) Math.toRadians(55.0f * ease), 0.0f, 0.0f));
+			} else if (i == hoveredCellIdx) {
+				out.put("pill_" + n, BoneMotion.ofTranslateScale(0.0f, 0.08f, 0.0f, 1.06f, 1.06f, 1.06f));
+			}
+		}
+		return out;
+	}
+
+	public static Set<String> blisterCellBoneNames(int totalCells) {
+		Set<String> names = new HashSet<>(totalCells * 2);
+		for (int i = 1; i <= totalCells; i++) {
+			names.add("dome_" + i);
+			names.add("pill_" + i);
+		}
+		return names;
+	}
+
 	private final BlisterModel model;
 	private final int itemSlot;
 	private final String itemId;
 	private final Screen returnScreen;
+	private final float[] cellPopAnim;
+	private final float[][] projectedCellRects;
+	private final boolean[] projectedCellValid;
+	private int hoveredCellIdx = -1;
 	private float animTimeS;
 	private boolean sessionRequested;
-	private int faceBtnX, faceBtnY, faceBtnW, faceBtnH;
+	private int takeBtnX, takeBtnY, takeBtnW, takeBtnH;
+	private int cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH;
 
 	public BlisterPackScreen(int itemSlot, String itemId, int availableMask) {
 		this(itemSlot, itemId, availableMask, null);
@@ -157,6 +220,9 @@ public final class BlisterPackScreen extends Screen {
 		this.itemId = Objects.requireNonNull(itemId, "itemId");
 		this.returnScreen = returnScreen;
 		this.model = new BlisterModel(0, itemSlot, itemId, availableMask, Sector0Network::send);
+		this.cellPopAnim = new float[this.model.totalCells()];
+		this.projectedCellRects = new float[this.model.totalCells()][4];
+		this.projectedCellValid = new boolean[this.model.totalCells()];
 	}
 
 	@Override
@@ -185,6 +251,13 @@ public final class BlisterPackScreen extends Screen {
 	public void tick() {
 		super.tick();
 		animTimeS += 0.05f;
+		for (int i = 0; i < cellPopAnim.length; i++) {
+			float target = model.isCellSelected(i) ? 1.0f : 0.0f;
+			cellPopAnim[i] = Math.clamp(cellPopAnim[i] + (target > cellPopAnim[i] ? 0.34f : -0.34f), 0.0f, 1.0f);
+			if (Math.abs(target - cellPopAnim[i]) < 0.02f) {
+				cellPopAnim[i] = target;
+			}
+		}
 		MedicalSessionAck ack = Sector0ClientMod.medicalClientState().activeSessionAck().orElse(null);
 		if (ack != null && ack.sessionId() > 0 && model.sessionId() <= 0) {
 			model.setSessionId(ack.sessionId());
@@ -199,61 +272,82 @@ public final class BlisterPackScreen extends Screen {
 	@Override
 	public void extractRenderState(GuiGraphicsExtractor gfx) {
 		int cx = this.width / 2;
-		int cy = this.height / 2 - 12;
-		int pipW = Math.min(320, this.width - 40);
-		int pipH = Math.min(220, this.height - 110);
+		int pipW = Math.min(420, Math.max(180, this.width - 48));
+		int pipH = Math.min(264, Math.max(136, this.height - 136));
 		int x0 = cx - pipW / 2;
-		int y0 = cy - pipH / 2;
+		int y0 = Math.max(44, (this.height - 86 - pipH) / 2 + 22);
 		int x1 = x0 + pipW;
 		int y1 = y0 + pipH;
+		int mx = gfx.mouseX();
+		int my = gfx.mouseY();
 
-		// 3D blister model rendered in center PiP
-		var assets = Sector0ClientMod.medicalAssetRegistry().tryGetByItemId(itemId).orElse(null);
+		MedicalModelAssets assets = Sector0ClientMod.medicalAssetRegistry().tryGetByItemId(itemId).orElse(null);
 		if (assets != null) {
-			float scale = MedicalInspectionPipRenderer.computeStandaloneItemScale(assets.geo(), pipH);
-			BodyViewPose pose = new BodyViewPose(-8.0f + (float) Math.sin(animTimeS * 1.4f) * 4.0f, 18.0f, null, 0.0f, false, 0, false);
+			// Project current cell hitboxes first to detect hover cleanly, then render with hover lift.
+			Map<String, BoneMotion> probeMotions = buildBlisterBoneMotions(model, hoveredCellIdx, cellPopAnim);
+			refreshProjectedCellRects(assets, probeMotions, x0, y0, pipW, pipH);
+			hoveredCellIdx = pickProjectedCellAt(mx, my);
+
+			Map<String, BoneMotion> motions = buildBlisterBoneMotions(model, hoveredCellIdx, cellPopAnim);
+			refreshProjectedCellRects(assets, motions, x0, y0, pipW, pipH);
+			float scale = MedicalInspectionPipRenderer.computeStandaloneItemScale(
+				assets.geo(), assets.unitsPerMeter(), BLISTER_VIEW_YAW_DEG, BLISTER_VIEW_PITCH_DEG, pipW, pipH
+			);
+			BodyViewPose pose = new BodyViewPose(BLISTER_VIEW_YAW_DEG, BLISTER_VIEW_PITCH_DEG, null, 0.0f, false, 0, false);
 			gfx.guiRenderState.addPicturesInPictureState(new MedicalPipState(
 				pose, null, List.of(), null, 0, null, 0.0f,
-				itemId, Map.of(), animTimeS, x0, y0, x1, y1, scale, null
+				itemId, motions, animTimeS, x0, y0, x1, y1, scale, null
 			));
 		}
 
-		// Header card
-		gfx.centeredText(this.font, MedicalAssetRegistry.displayNameRu(itemId), cx, 18, 0xFFEAF4EE);
-		gfx.centeredText(this.font, "Нажмите на таблетки (1–3 шт.), затем нажмите иконку лица внизу", cx, 32, 0xFF9EB0BA);
+		// Minimal header
+		gfx.centeredText(this.font, MedicalAssetRegistry.displayNameRu(itemId), cx, 16, 0xFFEAF4EE);
+		gfx.centeredText(this.font, "Нажмите на таблетки прямо на блистере (1–3 шт.)", cx, 30, 0xFF9EB0BA);
 
-		// Interactive blister cell grid
-		int cols = model.totalCells() == 6 ? 3 : 2;
-		int rows = 2;
-		int cellW = 40;
-		int cellH = 26;
-		int gap = 8;
-		int gridW = cols * cellW + (cols - 1) * gap;
-		int gridH = rows * cellH + (rows - 1) * gap;
-		int gx0 = cx - gridW / 2;
-		int gy0 = cy - gridH / 2 + 12;
-		int mx = gfx.mouseX();
-		int my = gfx.mouseY();
+		// Subtle 3D pill highlight rings only on hovered / selected pills (no flat 2D grid buttons!)
 		for (int i = 0; i < model.totalCells(); i++) {
-			int col = i % cols;
-			int row = i / cols;
-			int bx = gx0 + col * (cellW + gap);
-			int by = gy0 + row * (cellH + gap);
+			if (!projectedCellValid[i]) {
+				continue;
+			}
 			boolean avail = model.isCellAvailable(i);
 			boolean sel = model.isCellSelected(i);
-			boolean hover = mx >= bx && mx <= bx + cellW && my >= by && my <= by + cellH;
-			int bg = !avail ? 0x66101418 : (sel ? 0xDD274A34 : (hover ? 0xCC1E2C36 : 0xAA131A20));
-			int border = !avail ? 0xFF2A3238 : (sel ? MedicalCalloutRenderer.ACCENT_TACTICAL : 0xFF556670);
-			gfx.fill(bx, by, bx + cellW, by + cellH, bg);
-			gfx.horizontalLine(bx, bx + cellW - 1, by, border);
-			gfx.horizontalLine(bx, bx + cellW - 1, by + cellH - 1, border);
-			gfx.verticalLine(bx, by, by + cellH - 1, border);
-			gfx.verticalLine(bx + cellW - 1, by, by + cellH - 1, border);
-			String txt = !avail ? "—" : (sel ? "● " + (i + 1) : "○ " + (i + 1));
-			gfx.centeredText(this.font, txt, bx + cellW / 2, by + 9, !avail ? 0xFF4D5860 : (sel ? 0xFFEFFFF4 : 0xFFC5D0D6));
+			boolean hover = i == hoveredCellIdx;
+			if (!sel && !(hover && avail)) {
+				continue;
+			}
+			int rx0 = Math.round(projectedCellRects[i][0]) - 3;
+			int ry0 = Math.round(projectedCellRects[i][1]) - 3;
+			int rx1 = Math.round(projectedCellRects[i][2]) + 3;
+			int ry1 = Math.round(projectedCellRects[i][3]) + 3;
+			int ringCol = sel
+				? (hover ? 0xFFA6F7B0 : MedicalCalloutRenderer.ACCENT_TACTICAL)
+				: 0xCCDAEBF2;
+			int subtleCol = (ringCol & 0x00FFFFFF) | 0x55000000;
+			drawPillHighlightRing(gfx, rx0, ry0, rx1, ry1, ringCol, subtleCol);
 		}
 
-		// Risk band indicator for analgin toxicity
+		// Subtle hover status label beneath 3D blister
+		if (hoveredCellIdx >= 0 && hoveredCellIdx < model.totalCells()) {
+			int pillNum = hoveredCellIdx + 1;
+			String hoverTxt;
+			int hoverCol;
+			if (!model.isCellAvailable(hoveredCellIdx)) {
+				hoverTxt = "Ячейка #" + pillNum + " — пуста";
+				hoverCol = 0xFF7B8992;
+			} else if (model.isCellSelected(hoveredCellIdx)) {
+				hoverTxt = "Таблетка #" + pillNum + " — выбрана (клик — отменить)";
+				hoverCol = MedicalCalloutRenderer.ACCENT_TACTICAL;
+			} else if (model.selectedCount() >= MAX_SELECTABLE_PILLS) {
+				hoverTxt = "Выбрано максимум (" + MAX_SELECTABLE_PILLS + " шт.)";
+				hoverCol = MedicalCalloutRenderer.ACCENT_AMBER;
+			} else {
+				hoverTxt = "Таблетка #" + pillNum + " — нажмите, чтобы вынуть";
+				hoverCol = 0xFFD9E6EC;
+			}
+			gfx.centeredText(this.font, hoverTxt, cx, Math.min(y1 + 4, this.height - 78), hoverCol);
+		}
+
+		// Risk band indicator for analgin / charcoal toxicity
 		MedicalDetailedState det = Sector0ClientMod.worldState().localDetailedMedical().orElse(null);
 		float curTox = det != null ? det.toxicity01() : 0.0f;
 		float projectedTox = MedicalAssetRegistry.ID_ANALGIN_BLISTER.equals(itemId)
@@ -266,41 +360,34 @@ public final class BlisterPackScreen extends Screen {
 			? String.format(java.util.Locale.ROOT, "Токсичность после приёма: %d%%", Math.round(projectedTox * 100.0f))
 			: String.format(java.util.Locale.ROOT, "Прогноз токсичности: %d%% %s",
 				Math.round(projectedTox * 100.0f), projectedTox >= 0.78f ? "(РИСК РВОТЫ!)" : "");
-		gfx.centeredText(this.font, riskTxt, cx, gy0 + gridH + 14, riskCol);
+		gfx.centeredText(this.font, riskTxt, cx, this.height - 62, riskCol);
 
-		// Bottom face-swallow button (as explicitly requested by the user!)
-		faceBtnW = 148;
-		faceBtnH = 34;
-		faceBtnX = cx - faceBtnW / 2;
-		faceBtnY = this.height - 62;
+		// Compact bottom action bar: [Принять выбранные (N)] + [Отмена]
+		takeBtnW = 186;
+		takeBtnH = 28;
+		cancelBtnW = 84;
+		cancelBtnH = 28;
+		int barGap = 8;
+		int totalBarW = takeBtnW + barGap + cancelBtnW;
+		takeBtnX = cx - totalBarW / 2;
+		takeBtnY = this.height - 46;
+		cancelBtnX = takeBtnX + takeBtnW + barGap;
+		cancelBtnY = takeBtnY;
+
 		boolean canSwallow = model.selectedCount() > 0 && model.sessionId() > 0;
-		boolean faceHover = mx >= faceBtnX && mx <= faceBtnX + faceBtnW && my >= faceBtnY && my <= faceBtnY + faceBtnH;
-		int fBg = canSwallow ? (faceHover ? 0xEE224E33 : 0xDD183825) : 0x99151B20;
+		boolean takeHover = mx >= takeBtnX && mx <= takeBtnX + takeBtnW && my >= takeBtnY && my <= takeBtnY + takeBtnH;
+		int fBg = canSwallow ? (takeHover ? 0xEE224E33 : 0xDD183825) : 0x99151B20;
 		int fBorder = canSwallow ? MedicalCalloutRenderer.ACCENT_TACTICAL : 0xFF3A444C;
-		gfx.fill(faceBtnX, faceBtnY, faceBtnX + faceBtnW, faceBtnY + faceBtnH, fBg);
-		gfx.horizontalLine(faceBtnX, faceBtnX + faceBtnW - 1, faceBtnY, fBorder);
-		gfx.horizontalLine(faceBtnX, faceBtnX + faceBtnW - 1, faceBtnY + faceBtnH - 1, fBorder);
-		gfx.verticalLine(faceBtnX, faceBtnY, faceBtnY + faceBtnH - 1, fBorder);
-		gfx.verticalLine(faceBtnX + faceBtnW - 1, faceBtnY, faceBtnY + faceBtnH - 1, fBorder);
-		// Minimalist pixel-art silhouette face icon on the left side of the button
-		int ix = faceBtnX + 12;
-		int iy = faceBtnY + 7;
-		int iconCol = canSwallow ? 0xFFE9F8EE : 0xFF6B7880;
-		gfx.fill(ix + 2, iy, ix + 14, iy + 18, iconCol);
-		gfx.fill(ix + 4, iy + 5, ix + 6, iy + 7, 0xFF10181D);
-		gfx.fill(ix + 10, iy + 5, ix + 12, iy + 7, 0xFF10181D);
-		gfx.fill(ix + 5, iy + 12, ix + 11, iy + 15, canSwallow ? MedicalCalloutRenderer.ACCENT_TACTICAL : 0xFF10181D);
-		String btnText = model.selectedCount() > 0
-			? "Принять (" + model.selectedCount() + " шт.)"
-			: "Выберите таблетки";
-		gfx.text(this.font, btnText, faceBtnX + 34, faceBtnY + 13, iconCol, false);
+		drawActionButton(gfx, takeBtnX, takeBtnY, takeBtnW, takeBtnH, fBg, fBorder);
+		String btnText = "Принять выбранные (" + model.selectedCount() + ")";
+		gfx.centeredText(this.font, btnText, takeBtnX + takeBtnW / 2, takeBtnY + 10, canSwallow ? 0xFFE9F8EE : 0xFF6B7880);
+
+		boolean cancelHover = mx >= cancelBtnX && mx <= cancelBtnX + cancelBtnW && my >= cancelBtnY && my <= cancelBtnY + cancelBtnH;
+		drawActionButton(gfx, cancelBtnX, cancelBtnY, cancelBtnW, cancelBtnH, cancelHover ? 0xDD273038 : 0xBB141A20, cancelHover ? 0xFF758792 : 0xFF435059);
+		gfx.centeredText(this.font, "Отмена", cancelBtnX + cancelBtnW / 2, cancelBtnY + 10, cancelHover ? 0xFFF0F6FA : 0xFFB8C6CE);
 
 		if (Sector0ClientMod.medicalHintProfile().shouldShowProcedureHint("blister")) {
-			MedicalCalloutRenderer.renderAnchoredBubble(
-				gfx, this.font, faceBtnX + faceBtnW / 2, faceBtnY - 4,
-				"Подсказка", List.of(MedicalHintProfile.procedureStepHintRu("blister")),
-				MedicalCalloutRenderer.ACCENT_AMBER, this.width, this.height
-			);
+			gfx.centeredText(this.font, MedicalHintProfile.procedureStepHintRu("blister"), cx, this.height - 13, MedicalCalloutRenderer.ACCENT_AMBER);
 		}
 		super.extractRenderState(gfx);
 	}
@@ -312,27 +399,15 @@ public final class BlisterPackScreen extends Screen {
 		}
 		double mx = event.x();
 		double my = event.y();
-		int cx = this.width / 2;
-		int cy = this.height / 2 - 12;
-		int cols = model.totalCells() == 6 ? 3 : 2;
-		int cellW = 40;
-		int cellH = 26;
-		int gap = 8;
-		int gridW = cols * cellW + (cols - 1) * gap;
-		int gridH = 2 * cellH + gap;
-		int gx0 = cx - gridW / 2;
-		int gy0 = cy - gridH / 2 + 12;
-		for (int i = 0; i < model.totalCells(); i++) {
-			int bx = gx0 + (i % cols) * (cellW + gap);
-			int by = gy0 + (i / cols) * (cellH + gap);
-			if (mx >= bx && mx <= bx + cellW && my >= by && my <= by + cellH) {
-				if (model.toggleCell(i)) {
-					MedicalAudioController.playTactileFx(MedicalAudioController.FX_BLISTER_POP, 0.65f, 1.0f);
-				}
-				return true;
+
+		int hitCell = pickProjectedCellAt(mx, my);
+		if (hitCell >= 0) {
+			if (model.toggleCell(hitCell)) {
+				MedicalAudioController.playTactileFx(MedicalAudioController.FX_BLISTER_POP, 0.72f, model.isCellSelected(hitCell) ? 1.06f : 0.90f);
 			}
+			return true;
 		}
-		if (mx >= faceBtnX && mx <= faceBtnX + faceBtnW && my >= faceBtnY && my <= faceBtnY + faceBtnH) {
+		if (mx >= takeBtnX && mx <= takeBtnX + takeBtnW && my >= takeBtnY && my <= takeBtnY + takeBtnH) {
 			if (model.commitSwallowOnFaceClick()) {
 				MedicalAudioController.playTactileFx(MedicalAudioController.FX_PILL_SWALLOW, 0.78f, 1.0f);
 				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted("blister");
@@ -343,7 +418,118 @@ public final class BlisterPackScreen extends Screen {
 				return true;
 			}
 		}
+		if (mx >= cancelBtnX && mx <= cancelBtnX + cancelBtnW && my >= cancelBtnY && my <= cancelBtnY + cancelBtnH) {
+			model.cancelIfUncommitted();
+			if (this.minecraft != null) {
+				this.minecraft.gui.setScreen(returnScreen);
+			}
+			return true;
+		}
 		return super.mouseClicked(event, isDoubleClick);
+	}
+
+	private void refreshProjectedCellRects(
+		MedicalModelAssets assets,
+		Map<String, BoneMotion> motions,
+		int pipX,
+		int pipY,
+		int pipW,
+		int pipH
+	) {
+		for (int i = 0; i < projectedCellValid.length; i++) {
+			projectedCellValid[i] = false;
+			projectedCellRects[i][0] = Float.POSITIVE_INFINITY;
+			projectedCellRects[i][1] = Float.POSITIVE_INFINITY;
+			projectedCellRects[i][2] = Float.NEGATIVE_INFINITY;
+			projectedCellRects[i][3] = Float.NEGATIVE_INFINITY;
+		}
+		List<ProjectedBoneHit> hits = MedicalInspectionPipRenderer.projectStandaloneBoneHitboxes(
+			assets, BLISTER_VIEW_YAW_DEG, BLISTER_VIEW_PITCH_DEG, motions,
+			pipX, pipY, pipW, pipH, blisterCellBoneNames(model.totalCells())
+		);
+		for (ProjectedBoneHit hit : hits) {
+			int idx = parseCellIndexFromBoneName(hit.boneName());
+			if (idx < 0 || idx >= projectedCellValid.length) {
+				continue;
+			}
+			projectedCellRects[idx][0] = Math.min(projectedCellRects[idx][0], hit.minX());
+			projectedCellRects[idx][1] = Math.min(projectedCellRects[idx][1], hit.minY());
+			projectedCellRects[idx][2] = Math.max(projectedCellRects[idx][2], hit.maxX());
+			projectedCellRects[idx][3] = Math.max(projectedCellRects[idx][3], hit.maxY());
+			projectedCellValid[idx] = true;
+		}
+	}
+
+	private int pickProjectedCellAt(double mx, double my) {
+		int best = -1;
+		double bestDistSq = Double.POSITIVE_INFINITY;
+		for (int i = 0; i < projectedCellValid.length; i++) {
+			if (!projectedCellValid[i]) {
+				continue;
+			}
+			float x0 = projectedCellRects[i][0] - 2.0f;
+			float y0 = projectedCellRects[i][1] - 2.0f;
+			float x1 = projectedCellRects[i][2] + 2.0f;
+			float y1 = projectedCellRects[i][3] + 2.0f;
+			if (mx >= x0 && mx <= x1 && my >= y0 && my <= y1) {
+				double cx = (x0 + x1) * 0.5;
+				double cy = (y0 + y1) * 0.5;
+				double dSq = (mx - cx) * (mx - cx) + (my - cy) * (my - cy);
+				if (dSq < bestDistSq) {
+					bestDistSq = dSq;
+					best = i;
+				}
+			}
+		}
+		return best;
+	}
+
+	private static int parseCellIndexFromBoneName(String name) {
+		if (name == null) {
+			return -1;
+		}
+		int us = name.lastIndexOf('_');
+		if (us < 0 || us + 1 >= name.length()) {
+			return -1;
+		}
+		try {
+			return Integer.parseInt(name.substring(us + 1)) - 1;
+		} catch (NumberFormatException ignored) {
+			return -1;
+		}
+	}
+
+	private static void drawPillHighlightRing(
+		GuiGraphicsExtractor gfx,
+		int x0,
+		int y0,
+		int x1,
+		int y1,
+		int cornerCol,
+		int edgeCol
+	) {
+		int len = Math.max(5, Math.min(10, Math.min(x1 - x0, y1 - y0) / 3));
+		gfx.horizontalLine(x0 + 1, x1 - 1, y0, edgeCol);
+		gfx.horizontalLine(x0 + 1, x1 - 1, y1, edgeCol);
+		gfx.verticalLine(x0, y0 + 1, y1 - 1, edgeCol);
+		gfx.verticalLine(x1, y0 + 1, y1 - 1, edgeCol);
+		// Crisp corner brackets
+		gfx.horizontalLine(x0, x0 + len, y0, cornerCol);
+		gfx.verticalLine(x0, y0, y0 + len, cornerCol);
+		gfx.horizontalLine(x1 - len, x1, y0, cornerCol);
+		gfx.verticalLine(x1, y0, y0 + len, cornerCol);
+		gfx.horizontalLine(x0, x0 + len, y1, cornerCol);
+		gfx.verticalLine(x0, y1 - len, y1, cornerCol);
+		gfx.horizontalLine(x1 - len, x1, y1, cornerCol);
+		gfx.verticalLine(x1, y1 - len, y1, cornerCol);
+	}
+
+	private static void drawActionButton(GuiGraphicsExtractor gfx, int x, int y, int w, int h, int bg, int border) {
+		gfx.fill(x, y, x + w, y + h, bg);
+		gfx.horizontalLine(x, x + w - 1, y, border);
+		gfx.horizontalLine(x, x + w - 1, y + h - 1, border);
+		gfx.verticalLine(x, y, y + h - 1, border);
+		gfx.verticalLine(x + w - 1, y, y + h - 1, border);
 	}
 
 	@Override

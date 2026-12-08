@@ -3,6 +3,8 @@ package com.sector0.client.medical;
 import com.sector0.client.audio.MedicalAudioController;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.ProvisionConsumeAction;
+import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -227,7 +229,8 @@ public final class MedicalPoseAnimator {
 			BANDAGE_FINISH
 		}
 
-		private static final float INJECT_DURATION_S = 1.25f;
+		public static final float INJECT_DURATION_S = 1.65f;
+		public static final float INJECT_CONTACT_PROGRESS = 0.34f;
 		private static final float PILLS_DURATION_S = 0.95f;
 		private static final float BANDAGE_DURATION_S = 0.85f;
 
@@ -235,9 +238,15 @@ public final class MedicalPoseAnimator {
 		private String itemId = "";
 		private float elapsedS;
 		private float durationS;
+		private float startDoseFrac01 = 1.0f;
+		private boolean jabSoundPlayed;
 		private long lastFrameNs;
 
 		public void triggerInject(String syringeItemId) {
+			triggerInject(syringeItemId, 1.0f);
+		}
+
+		public void triggerInject(String syringeItemId, float doseFrac01) {
 			if (syringeItemId == null || syringeItemId.isBlank()) {
 				return;
 			}
@@ -245,6 +254,8 @@ public final class MedicalPoseAnimator {
 			this.itemId = syringeItemId;
 			this.elapsedS = 0.0f;
 			this.durationS = INJECT_DURATION_S;
+			this.startDoseFrac01 = Math.clamp(Float.isFinite(doseFrac01) ? doseFrac01 : 1.0f, 0.25f, 1.0f);
+			this.jabSoundPlayed = false;
 			this.lastFrameNs = System.nanoTime();
 		}
 
@@ -256,6 +267,8 @@ public final class MedicalPoseAnimator {
 			this.itemId = blisterItemId;
 			this.elapsedS = 0.0f;
 			this.durationS = PILLS_DURATION_S;
+			this.startDoseFrac01 = 1.0f;
+			this.jabSoundPlayed = false;
 			this.lastFrameNs = System.nanoTime();
 		}
 
@@ -267,6 +280,8 @@ public final class MedicalPoseAnimator {
 			this.itemId = traumaItemId;
 			this.elapsedS = 0.0f;
 			this.durationS = BANDAGE_DURATION_S;
+			this.startDoseFrac01 = 1.0f;
+			this.jabSoundPlayed = false;
 			this.lastFrameNs = System.nanoTime();
 		}
 
@@ -275,6 +290,8 @@ public final class MedicalPoseAnimator {
 			this.itemId = "";
 			this.elapsedS = 0.0f;
 			this.durationS = 0.0f;
+			this.startDoseFrac01 = 1.0f;
+			this.jabSoundPlayed = false;
 			this.lastFrameNs = 0L;
 		}
 
@@ -321,14 +338,79 @@ public final class MedicalPoseAnimator {
 			return Math.clamp(elapsedS / durationS, 0.0f, 1.0f);
 		}
 
+		public float startDoseFrac01() {
+			return startDoseFrac01;
+		}
+
+		public boolean jabSoundPlayed() {
+			return jabSoundPlayed;
+		}
+
+		/**
+		 * Returns {@code true} exactly once when the syringe needle reaches forearm contact
+		 * ({@code progress01 >= 0.34}) so audio + camera kick fire at physical impact.
+		 */
+		public boolean consumeJabImpactIfReached() {
+			if (kind != Kind.SYRINGE_INJECT || jabSoundPlayed || progress01() < INJECT_CONTACT_PROGRESS) {
+				return false;
+			}
+			jabSoundPlayed = true;
+			return true;
+		}
+
 		public String activeClipName() {
 			return switch (kind) {
 				case SYRINGE_INJECT -> "uncap_inject";
-				case PILL_SWALLOW -> "pop";
+				case PILL_SWALLOW -> "pop_cells";
 				case BANDAGE_FINISH -> "use";
 				default -> "idle";
 			};
 		}
+	}
+
+	/**
+	 * Procedural 4-phase syringe bone choreography driven directly from {@code progress01}:
+	 * <ul>
+	 *   <li>{@code 0.00..0.22}: slide {@code cap} off {@code -Z} and hide ({@code scale = 0}).</li>
+	 *   <li>{@code 0.22..0.36}: cap hidden, plunger &amp; liquid held at {@code startDoseFrac01} during plunge.</li>
+	 *   <li>{@code 0.36..0.78}: {@code plunger} depresses smoothly to {@code -2.18} while {@code liquid_col} drains to {@code 0.04}.</li>
+	 *   <li>{@code 0.78..1.00}: empty syringe extracts cleanly.</li>
+	 * </ul>
+	 */
+	public static Map<String, BoneMotion> computeSyringeInjectBoneMotions(float progress01, float startDoseFrac01) {
+		float p = Math.clamp(Float.isFinite(progress01) ? progress01 : 0.0f, 0.0f, 1.0f);
+		float dose = Math.clamp(Float.isFinite(startDoseFrac01) ? startDoseFrac01 : 1.0f, 0.25f, 1.0f);
+
+		BoneMotion capMotion;
+		if (p < 0.06f) {
+			capMotion = BoneMotion.ZERO;
+		} else if (p < 0.18f) {
+			float c = (p - 0.06f) / 0.12f;
+			float ce = c * c * (3.0f - 2.0f * c);
+			capMotion = new BoneMotion(
+				0.45f * ce,
+				-0.85f * ce * ce,
+				-2.40f * ce,
+				(float) Math.toRadians(36.0f * ce),
+				(float) Math.toRadians(18.0f * ce),
+				(float) Math.toRadians(22.0f * ce)
+			);
+		} else {
+			capMotion = BoneMotion.ofTranslateScale(0.0f, 0.0f, -2.60f, 0.0f, 0.0f, 0.0f);
+		}
+
+		float startPlungerDz = -(1.0f - dose) * 2.24f;
+		float endPlungerDz = -2.18f;
+		float drainU = Math.clamp((p - 0.36f) / 0.42f, 0.0f, 1.0f);
+		float drainEase = drainU * drainU * (3.0f - 2.0f * drainU);
+		float plungerDz = startPlungerDz + (endPlungerDz - startPlungerDz) * drainEase;
+		float liquidScaleZ = Math.max(0.04f, dose + (0.04f - dose) * drainEase);
+
+		return Map.of(
+			"cap", capMotion,
+			"plunger", new BoneMotion(0.0f, 0.0f, plungerDz, 0.0f, 0.0f, 0.0f),
+			"liquid_col", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, 1.0f, liquidScaleZ)
+		);
 	}
 
 	public static FirstPersonHandOffset computeFirstPersonUseOffset(

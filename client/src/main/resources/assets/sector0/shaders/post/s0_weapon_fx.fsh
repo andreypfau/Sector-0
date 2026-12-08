@@ -112,23 +112,35 @@ void main() {
         }
     }
 
-    // 3) Suppression peripheral edge blur + subtle vignette (keeps central sight picture crisp).
+    // 3) Tarkov-style suppression heavy peripheral/full-field blur + dark vignette + adrenaline desaturation.
     vec2 centered = texCoord - vec2(0.5);
     float rad = length(centered * vec2(min(aspect, 1.45), 1.0));
     if (suppression > 0.002) {
-        float edgeMask = smoothstep(0.22, 0.78, rad) * suppression;
-        if (edgeMask > 0.005) {
-            vec2 stepUv = centered * (0.018 * suppression);
+        float innerStart = mix(0.24, 0.04, suppression);
+        float edgeMask = smoothstep(innerStart, 0.72, rad) * suppression;
+        float globalBlur = suppression * suppression * 0.42;
+        float blurMix = clamp(max(edgeMask * 0.92, globalBlur), 0.0, 0.92);
+        if (blurMix > 0.005) {
+            float radAmt = (0.014 + 0.020 * suppression) * (0.35 + 0.65 * clamp(rad, 0.0, 1.0));
+            vec2 rDir = rad > 1e-4 ? (centered / rad) : vec2(1.0, 0.0);
+            vec2 tDir = vec2(-rDir.y, rDir.x);
+            vec2 pxScale = vec2(1.0 / max(aspect, 1.0), 1.0);
+            vec2 stepR = rDir * radAmt * pxScale;
+            vec2 stepT = tDir * (radAmt * 0.58) * pxScale;
             vec3 blur = (
-                texture(InSampler, clamp(uv - stepUv * 0.45, 0.002, 0.998)).rgb +
-                texture(InSampler, clamp(uv + stepUv * 0.45, 0.002, 0.998)).rgb +
-                texture(InSampler, clamp(uv - stepUv * 0.95, 0.002, 0.998)).rgb +
-                texture(InSampler, clamp(uv + stepUv * 0.95, 0.002, 0.998)).rgb
-            ) * 0.25;
-            col = mix(col, blur, clamp(edgeMask * 0.72, 0.0, 0.75));
+                texture(InSampler, clamp(uv - stepR * 0.50, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv + stepR * 0.50, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv - stepR * 1.00, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv + stepR * 1.00, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv - stepT * 0.85, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv + stepT * 0.85, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv + (stepR + stepT) * 0.62, 0.002, 0.998)).rgb +
+                texture(InSampler, clamp(uv - (stepR + stepT) * 0.62, 0.002, 0.998)).rgb
+            ) * 0.125;
+            col = mix(col, blur, blurMix);
             float luma = dot(col, vec3(0.299, 0.587, 0.114));
-            col = mix(col, vec3(luma), edgeMask * 0.35);
-            col *= (1.0 - smoothstep(0.28, 0.88, rad) * (0.36 * suppression));
+            col = mix(col, vec3(luma), clamp(edgeMask * 0.48 + globalBlur * 0.30, 0.0, 0.58));
+            col *= (1.0 - smoothstep(0.18, 0.84, rad) * (0.56 * suppression));
         }
     }
 
