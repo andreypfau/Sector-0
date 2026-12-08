@@ -3337,7 +3337,7 @@ public final class Sector0HudRenderer {
 	) {
 		boolean alert = isDetailedMedicalAlert(det);
 		float alpha = alert ? 1.0f : 0.38f;
-		int panelW = 104;
+		int panelW = 118;
 		int panelH = 100;
 		int x0 = Math.max(6, baseRect.x());
 		int y0 = Math.clamp(baseRect.y(), 6, Math.max(6, screenH - panelH - 8));

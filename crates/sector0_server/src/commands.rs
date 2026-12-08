@@ -331,6 +331,16 @@ fn build_s0_command(
                     severity: None,
                 })
                 .id()?;
+            let sev_direct = r.arg(e_node, "severity", MED_SEVERITY_ARG).id()?;
+            let _ = r
+                .arg(e_node, "severity", MED_SEVERITY_ARG)
+                .runs(S0Branch::MedPreset {
+                    target_npc,
+                    effect,
+                    zone: None,
+                    severity: Some(sev_direct.node()),
+                })
+                .id()?;
             for &zone_lit in MED_ZONE_PRESETS {
                 let z_node = r
                     .literal(e_node, zone_lit)
@@ -1259,9 +1269,14 @@ fn run_s0_command(
             }
 
             let mut applied = false;
-            for (p_entity, owner, _, _, mut med, _, _) in &mut world.players {
+            for (p_entity, owner, _, _, mut med, _, gm) in &mut world.players {
                 if owner.0 != session {
                     continue;
+                }
+                if crate::medical_plugin::is_invulnerable_gamemode(gm) && effect != "heal" {
+                    return Err(CommandFailure(Text::text(
+                        "В режиме Creative/Spectator мед-состояние не применяется к себе — переключитесь на /gamemode survival или используйте /s0 med npc",
+                    )));
                 }
                 let posture = apply_debug_med_effect(&mut med.0, effect, target_zone, sev);
                 if let Some(p) = posture {
@@ -1670,6 +1685,28 @@ mod tests {
             "s0 radio test_tx 47.3 stop",
             "s0 radio test_tx stop",
             "s0 radio status",
+        ] {
+            let parsed = graph.parse(cmd, 0, &source, &mut scratch);
+            assert!(
+                parsed.check(&graph).is_ok(),
+                "expected `{cmd}` to parse cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn s0_med_command_tree_parses_direct_severity_and_zone_variants() {
+        let graph = build_s0_graph();
+        let source = Source::new(CommandLevel::Gamemasters, &NoLookup);
+        let mut scratch = ParseScratch::default();
+        for cmd in [
+            "s0 give_medkit",
+            "s0 med self tox",
+            "s0 med self tox 0.9",
+            "s0 med self light_bleed right_arm 0.4",
+            "s0 med npc heavy_bleed left_leg",
+            "s0 med self knockdown",
+            "s0 med self heal",
         ] {
             let parsed = graph.parse(cmd, 0, &source, &mut scratch);
             assert!(
