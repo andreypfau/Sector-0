@@ -66,6 +66,7 @@ public final class UavMissionScreen extends Screen {
 
 	public static final int LAUNCHER_ID_HAND_RQ20 = 0;
 	public static final String CHIP_LABEL_RQ20_HAND_LAUNCH = "RQ-20 Puma (Ручной запуск)";
+	public static final String HINT_RQ20_PUMA = "ЛКМ по карте — центр разведки · ПКМ — вращение · Колесо — масштаб";
 	public static final int SELECTOR_CHIP_X = 6;
 	public static final int SELECTOR_CHIP_START_Y = 24;
 	public static final int SELECTOR_CHIP_MAX_W = 148;
@@ -130,6 +131,15 @@ public final class UavMissionScreen extends Screen {
 	);
 
 	public record BannerRect(int x, int w) {
+	}
+
+	public record BottomButtonSpec(
+		String id,
+		String label,
+		boolean active,
+		boolean enabled,
+		int accentOverride
+	) {
 	}
 
 	/**
@@ -599,6 +609,15 @@ public final class UavMissionScreen extends Screen {
 			return selectedLauncherId == LAUNCHER_ID_HAND_RQ20 && carriesRq20Puma();
 		}
 
+		public boolean isActiveRq20PumaSelected() {
+			UavClientEntity active = activeSelectedUav();
+			return active != null && UavAssetRegistry.ID_RQ20_PUMA.equals(active.specId());
+		}
+
+		public boolean isRq20PumaSelected() {
+			return isHandLaunchRq20Selected() || isActiveRq20PumaSelected();
+		}
+
 		public boolean selectHandLaunchRq20() {
 			if (!carriesRq20Puma()) {
 				return false;
@@ -776,7 +795,20 @@ public final class UavMissionScreen extends Screen {
 				if (worldPt == null || worldPt.length != 3) {
 					return false;
 				}
-				if (shiftDown || placeTargetNext || !plan.canAddWaypoint()) {
+				if (isRq20PumaSelected()) {
+					if (isActiveRq20PumaSelected() || !shiftDown || !plan.canAddWaypoint()) {
+						plan.setTarget(worldPt[0], worldPt[1], worldPt[2]);
+						placeTargetNext = false;
+						selectedWaypointIndex = -1;
+						draggingKind = DRAG_TARGET;
+						draggingWpIndex = -1;
+					} else {
+						plan.addWaypoint(worldPt[0], worldPt[2]);
+						selectedWaypointIndex = plan.waypointCount() - 1;
+						draggingKind = DRAG_WAYPOINT;
+						draggingWpIndex = selectedWaypointIndex;
+					}
+				} else if (shiftDown || placeTargetNext || !plan.canAddWaypoint()) {
 					plan.setTarget(worldPt[0], worldPt[1], worldPt[2]);
 					placeTargetNext = false;
 					selectedWaypointIndex = -1;
@@ -918,16 +950,25 @@ public final class UavMissionScreen extends Screen {
 		public boolean onKeyPressed(int keyCode) {
 			switch (keyCode) {
 				case InputConstants.KEY_Q -> {
+					if (isActiveRq20PumaSelected()) {
+						return false;
+					}
 					plan.setDefaultCruiseAltM(plan.defaultCruiseAltM() - ALTITUDE_STEP_M);
 					syncStrategicOverlay();
 					return true;
 				}
 				case InputConstants.KEY_E -> {
+					if (isActiveRq20PumaSelected()) {
+						return false;
+					}
 					plan.setDefaultCruiseAltM(plan.defaultCruiseAltM() + ALTITUDE_STEP_M);
 					syncStrategicOverlay();
 					return true;
 				}
 				case InputConstants.KEY_TAB -> {
+					if (isRq20PumaSelected()) {
+						return false;
+					}
 					plan.toggleTerminalMode();
 					syncStrategicOverlay();
 					return true;
@@ -1830,25 +1871,23 @@ public final class UavMissionScreen extends Screen {
 			maxRight = Math.max(maxRight, curX + w);
 			curY += 18;
 		}
-		if (MODE_UAV_STRIKE.equals(controller.mode())) {
-			for (UavLauncherClientState launcher : controller.worldState().uavLaunchers()) {
-				if (launcher.teamId() != 1 || launcher.state() == UavLauncherClientState.STATE_DESPAWNED) {
-					continue;
-				}
-				boolean sel = launcher.launcherId() == controller.selectedLauncherId();
-				String lbl = "ПУ #" + launcher.launcherId() + " (" + profileForSpec(uavSpecForLauncherSpec(launcher.specId())).displayName() + ")";
-				int w = Math.min(SELECTOR_CHIP_MAX_W, this.font.width(lbl) + 10);
-				if (curY + 16 > this.height - BOTTOM_BAR_HEIGHT_PX - 16) {
-					break;
-				}
-				int accent = launcher.state() == UavLauncherClientState.STATE_ARMED ? COL_READY : COL_WARN;
-				panelButtons.add(new PanelButton(
-					"l_" + launcher.launcherId(), curX, curY, w, 15, lbl, sel, true, accent,
-					() -> controller.selectLauncher(launcher.launcherId())
-				));
-				maxRight = Math.max(maxRight, curX + w);
-				curY += 18;
+		for (UavLauncherClientState launcher : controller.worldState().uavLaunchers()) {
+			if (launcher.teamId() != 1 || launcher.state() == UavLauncherClientState.STATE_DESPAWNED) {
+				continue;
 			}
+			boolean sel = launcher.launcherId() == controller.selectedLauncherId();
+			String lbl = "ПУ #" + launcher.launcherId() + " (" + profileForSpec(uavSpecForLauncherSpec(launcher.specId())).displayName() + ")";
+			int w = Math.min(SELECTOR_CHIP_MAX_W, this.font.width(lbl) + 10);
+			if (curY + 16 > this.height - BOTTOM_BAR_HEIGHT_PX - 16) {
+				break;
+			}
+			int accent = launcher.state() == UavLauncherClientState.STATE_ARMED ? COL_READY : COL_WARN;
+			panelButtons.add(new PanelButton(
+				"l_" + launcher.launcherId(), curX, curY, w, 15, lbl, sel, true, accent,
+				() -> controller.selectLauncher(launcher.launcherId())
+			));
+			maxRight = Math.max(maxRight, curX + w);
+			curY += 18;
 		}
 		for (UavClientEntity uav : controller.modeSelectableActiveUavs()) {
 			String lbl = strategicChipLabel(uav);
@@ -1870,125 +1909,145 @@ public final class UavMissionScreen extends Screen {
 		return maxRight;
 	}
 
-	private void renderBottomControlBar(GuiGraphicsExtractor gfx) {
+	public static List<BottomButtonSpec> buildBottomControlButtonSpecs(
+		MissionController controller,
+		int initialLauncherId
+	) {
 		UavMissionPlan plan = controller.plan();
 		UavProfile prof = plan.profile();
-		record BtnSpec(String id, String label, boolean active, boolean enabled, int accentOverride, Runnable onClick) {
-		}
-		List<BtnSpec> specs = new ArrayList<>(8);
+		List<BottomButtonSpec> specs = new ArrayList<>(8);
 
+		// 1) In-flight RQ-20 Puma: strictly 3 live action buttons (zero dead pre-launch/strike controls).
+		if (controller.isActiveRq20PumaSelected()) {
+			boolean canRetarget = controller.canExecutePrimaryAction();
+			specs.add(new BottomButtonSpec("take_cam", "[КАМЕРА (I)]", false, controller.canTakeControlOfActiveUav(), COL_ACCENT));
+			specs.add(new BottomButtonSpec("exec", "[ПЕРЕНЕСТИ ОРБИТУ]", canRetarget, canRetarget, COL_READY));
+			specs.add(new BottomButtonSpec("rth", "[ДОМОЙ / RTH]", false, controller.canSendRthCommand(), COL_WARN));
+			return specs;
+		}
+
+		// 2) Pre-launch RQ-20 Puma: compact orbit-centric bar without redundant mode/target toggles.
+		if (controller.isHandLaunchRq20Selected()) {
+			if (initialLauncherId > 0) {
+				specs.add(new BottomButtonSpec("deck", "◀ ПУЛЬТ", false, true, COL_ACCENT));
+			}
+			specs.add(new BottomButtonSpec("alt_down", "-10м [Q]", false, plan.defaultCruiseAltM() > prof.minAltM() + 0.1f, 0));
+			specs.add(new BottomButtonSpec("alt_up", "+10м [E]", false, plan.defaultCruiseAltM() < prof.maxAltM() - 0.1f, 0));
+			specs.add(new BottomButtonSpec("orbit_r", String.format(Locale.ROOT, "R=%.0fм", plan.orbitRadiusM()), true, true, COL_ACCENT));
+			boolean canLaunch = controller.canExecutePrimaryAction();
+			specs.add(new BottomButtonSpec("exec", "[Space] ЗАПУСТИТЬ RQ-20", canLaunch, canLaunch, COL_READY));
+			specs.add(new BottomButtonSpec("clear", "[СБРОС]", false, plan.hasAnyRoutePoint(), 0));
+			return specs;
+		}
+
+		// 3) Strike airframes (Shahed-136, Lancet-3) & fallback mode.
 		if (initialLauncherId > 0) {
-			specs.add(new BtnSpec(
-				"deck", "◀ ПУЛЬТ", false, true, COL_ACCENT,
-				() -> {
-					controller.persistActiveLauncherPlan();
-					controller.strategicCamera().deactivate();
-					suppressCloseDeactivate = true;
-					if (this.minecraft != null) {
-						this.minecraft.gui.setScreen(null);
-					}
-					Sector0ClientMod.openUavLauncherControlScreen(initialLauncherId);
-				}
-			));
+			specs.add(new BottomButtonSpec("deck", "◀ ПУЛЬТ", false, true, COL_ACCENT));
 		}
 
 		boolean recon = MODE_RECON_ORBIT.equals(controller.mode());
-		specs.add(new BtnSpec(
-			"mode", recon ? "РЕЖИМ: РАЗВЕД." : "РЕЖИМ: УДАР", recon, true, 0,
-			controller::toggleMode
-		));
-
-		specs.add(new BtnSpec(
-			"alt_down", "-10м [Q]", false, plan.defaultCruiseAltM() > prof.minAltM() + 0.1f, 0,
-			() -> controller.onKeyPressed(InputConstants.KEY_Q)
-		));
-		specs.add(new BtnSpec(
-			"alt_up", "+10м [E]", false, plan.defaultCruiseAltM() < prof.maxAltM() - 0.1f, 0,
-			() -> controller.onKeyPressed(InputConstants.KEY_E)
-		));
+		specs.add(new BottomButtonSpec("mode", recon ? "РЕЖИМ: РАЗВЕД." : "РЕЖИМ: УДАР", recon, true, 0));
+		specs.add(new BottomButtonSpec("alt_down", "-10м [Q]", false, plan.defaultCruiseAltM() > prof.minAltM() + 0.1f, 0));
+		specs.add(new BottomButtonSpec("alt_up", "+10м [E]", false, plan.defaultCruiseAltM() < prof.maxAltM() - 0.1f, 0));
 
 		if (prof.supportsDirectDive()) {
 			boolean loiter = plan.terminalMode() == TERMINAL_LOITER_ORBIT;
-			specs.add(new BtnSpec(
+			specs.add(new BottomButtonSpec(
 				"terminal",
 				loiter ? "[Tab] ОРБИТА" : "[Tab] ПИКИРОВ.",
-				loiter, true, loiter ? COL_WARN : 0,
-				() -> controller.onKeyPressed(InputConstants.KEY_TAB)
+				loiter, true, loiter ? COL_WARN : 0
 			));
 		} else {
-			specs.add(new BtnSpec(
+			specs.add(new BottomButtonSpec(
 				"orbit_r",
 				String.format(Locale.ROOT, "R=%.0fм", plan.orbitRadiusM()),
-				true, true, COL_ACCENT,
-				() -> {
-					float next = plan.orbitRadiusM() + 20.0f;
-					if (next > prof.maxOrbitRadiusM() + 0.1f) {
-						next = prof.minOrbitRadiusM();
-					}
-					plan.setOrbitRadiusM(next);
-					controller.syncStrategicOverlay();
-				}
+				true, true, COL_ACCENT
 			));
 		}
 
-		specs.add(new BtnSpec(
+		specs.add(new BottomButtonSpec(
 			"tgt_pin",
 			controller.isPlaceTargetNext() ? "ЛКМ=ЦЕЛЬ!" : "[Shift] ЦЕЛЬ",
-			controller.isPlaceTargetNext(), true, COL_DANGER,
-			controller::togglePlaceTargetNext
+			controller.isPlaceTargetNext(), true, COL_DANGER
 		));
 
 		UavLauncherClientState armedLauncher = controller.activeArmedLauncher();
 		UavClientEntity activeUav = controller.activeSelectedUav();
-		boolean handRq20 = controller.isHandLaunchRq20Selected();
 		boolean canExecute = controller.canExecutePrimaryAction();
-		String execLbl = handRq20
-			? "[Space] ЗАПУСК"
-			: ((armedLauncher != null && !recon)
-				? "[Space] ПУСК"
-				: (activeUav != null && UavAssetRegistry.ID_RQ20_PUMA.equals(activeUav.specId())
-					? "[НОВАЯ ЦЕЛЬ]"
-					: "[Space] АТАКА СЕЙЧАС"));
-		specs.add(new BtnSpec(
-			"exec", execLbl, canExecute, canExecute, COL_READY,
-			controller::executePrimaryAction
-		));
+		String execLbl = (armedLauncher != null && !recon)
+			? "[Space] ПУСК"
+			: "[Space] АТАКА СЕЙЧАС";
+		specs.add(new BottomButtonSpec("exec", execLbl, canExecute, canExecute, COL_READY));
 
 		if (activeUav != null && !UavAssetRegistry.ID_RQ20_PUMA.equals(activeUav.specId()) && plan.targetPos() != null) {
-			specs.add(new BtnSpec(
-				"retarget", "[НОВАЯ ЦЕЛЬ]", false, true, COL_WARN,
-				controller::sendRetargetCommand
-			));
+			specs.add(new BottomButtonSpec("retarget", "[НОВАЯ ЦЕЛЬ]", false, true, COL_WARN));
 		}
-
 		if (controller.canTakeControlOfActiveUav()) {
-			specs.add(new BtnSpec(
-				"take_cam", "[КАМЕРА (I)]", false, true, COL_ACCENT,
-				() -> {
-					if (controller.takeControlOfActiveUav()) {
-						suppressCloseDeactivate = true;
-						if (this.minecraft != null) {
-							this.minecraft.gui.setScreen(null);
-						}
+			specs.add(new BottomButtonSpec("take_cam", "[КАМЕРА (I)]", false, true, COL_ACCENT));
+		}
+		if (controller.canSendRthCommand()) {
+			specs.add(new BottomButtonSpec("rth", "[ВОЗВРАТ / RTH]", false, true, COL_WARN));
+		}
+		specs.add(new BottomButtonSpec("clear", "[СБРОС]", false, plan.hasAnyRoutePoint(), 0));
+		return specs;
+	}
+
+	public static String resolveBottomHint(MissionController controller) {
+		if (controller.isRq20PumaSelected()) {
+			return HINT_RQ20_PUMA;
+		}
+		return !controller.plan().hasAnyRoutePoint()
+			? "ЛКМ +WP · Shift+ЛКМ ЦЕЛЬ · ПКМ по точке=удалить · ПКМ drag=поворот · Alt+Колесо=H точки"
+			: "Перетащите WP/TGT ЛКМ · Alt+Колесо — высота WP · Q/E — базовая H · P/Esc — закрыть";
+	}
+
+	private Runnable resolveBottomButtonAction(String id) {
+		UavMissionPlan plan = controller.plan();
+		UavProfile prof = plan.profile();
+		return switch (id) {
+			case "deck" -> () -> {
+				controller.persistActiveLauncherPlan();
+				controller.strategicCamera().deactivate();
+				suppressCloseDeactivate = true;
+				if (this.minecraft != null) {
+					this.minecraft.gui.setScreen(null);
+				}
+				Sector0ClientMod.openUavLauncherControlScreen(initialLauncherId);
+			};
+			case "mode" -> controller::toggleMode;
+			case "alt_down" -> () -> controller.onKeyPressed(InputConstants.KEY_Q);
+			case "alt_up" -> () -> controller.onKeyPressed(InputConstants.KEY_E);
+			case "terminal" -> () -> controller.onKeyPressed(InputConstants.KEY_TAB);
+			case "orbit_r" -> () -> {
+				float next = plan.orbitRadiusM() + 20.0f;
+				if (next > prof.maxOrbitRadiusM() + 0.1f) {
+					next = prof.minOrbitRadiusM();
+				}
+				plan.setOrbitRadiusM(next);
+				controller.syncStrategicOverlay();
+			};
+			case "tgt_pin" -> controller::togglePlaceTargetNext;
+			case "exec" -> controller::executePrimaryAction;
+			case "retarget" -> controller::sendRetargetCommand;
+			case "take_cam" -> () -> {
+				if (controller.takeControlOfActiveUav()) {
+					suppressCloseDeactivate = true;
+					if (this.minecraft != null) {
+						this.minecraft.gui.setScreen(null);
 					}
 				}
-			));
-		}
-
-		if (controller.canSendRthCommand()) {
-			specs.add(new BtnSpec(
-				"rth", "[ВОЗВРАТ / RTH]", false, true, COL_WARN,
-				controller::sendRthCommand
-			));
-		}
-
-		specs.add(new BtnSpec(
-			"clear", "[СБРОС]", false, plan.hasAnyRoutePoint(), 0,
-			() -> {
+			};
+			case "rth" -> controller::sendRthCommand;
+			case "clear" -> () -> {
 				plan.clearRoute();
 				controller.syncStrategicOverlay();
-			}
-		));
+			};
+			default -> () -> {};
+		};
+	}
+
+	private void renderBottomControlBar(GuiGraphicsExtractor gfx) {
+		List<BottomButtonSpec> specs = buildBottomControlButtonSpecs(controller, initialLauncherId);
 
 		int gap = 4;
 		int padX = 6;
@@ -2011,10 +2070,7 @@ public final class UavMissionScreen extends Screen {
 		this.barX1 = bx0 + barW;
 		this.barY1 = by0 + BOTTOM_BAR_HEIGHT_PX;
 
-		String hint = !plan.hasAnyRoutePoint()
-			? "ЛКМ +WP · Shift+ЛКМ ЦЕЛЬ · ПКМ по точке=удалить · ПКМ drag=поворот · Alt+Колесо=H точки"
-			: "Перетащите WP/TGT ЛКМ · Alt+Колесо — высота WP · Q/E — базовая H · P/Esc — закрыть";
-		hint = trimToWidth(hint, this.width - 20);
+		String hint = trimToWidth(resolveBottomHint(controller), this.width - 20);
 		int hw = this.font.width(hint) + 10;
 		int hx = (this.width - hw) / 2;
 		int hy = by0 - 14;
@@ -2028,12 +2084,13 @@ public final class UavMissionScreen extends Screen {
 		int curX = bx0 + padX;
 		int btnY = by0 + (BOTTOM_BAR_HEIGHT_PX - btnH) / 2;
 		for (int i = 0; i < specs.size(); i++) {
-			BtnSpec bs = specs.get(i);
+			BottomButtonSpec bs = specs.get(i);
 			int w = (i == specs.size() - 1)
 				? Math.max(24, (bx0 + barW - padX) - curX)
 				: Math.max(24, (int) Math.floor(widths[i] * shrink));
 			panelButtons.add(new PanelButton(
-				bs.id(), curX, btnY, w, btnH, bs.label(), bs.active(), bs.enabled(), bs.accentOverride(), bs.onClick()
+				bs.id(), curX, btnY, w, btnH, bs.label(), bs.active(), bs.enabled(), bs.accentOverride(),
+				resolveBottomButtonAction(bs.id())
 			));
 			curX += w + gap;
 		}

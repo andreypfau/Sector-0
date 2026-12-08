@@ -10,9 +10,12 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.map.ArtilleryMapScreen;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
+import com.sector0.client.protocol.Sector0Messages.MapBlip;
+import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.UavDespawn;
 import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
 import com.sector0.client.protocol.Sector0Messages.UavSpawn;
@@ -629,6 +632,75 @@ class UavSignalAndHudTest {
 		cam.detach();
 		assertFalse(cam.isActive());
 		assertFalse(cam.isImpactStaticHoldActive());
+	}
+
+	@Test
+	void reconHudProjectsSpottedGroundVehiclesWithClassAndDistance() {
+		Matrix4f viewProj = new Matrix4f()
+			.perspective((float) Math.toRadians(60.0), 16.0f / 9.0f, 0.1f, 800.0f)
+			.mul(new Matrix4f().lookAt(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f));
+		double camX = 0.0;
+		double camY = 100.0;
+		double camZ = 0.0;
+
+		List<MapBlip> blips = new ArrayList<>();
+		// Straight ahead 50 m -> screen center (480, 270), TANK 50м.
+		blips.add(new MapBlip(101, 2, ArtilleryMapScreen.UNIT_KIND_MBT, new double[] {0.0, 100.0, -50.0}, 0.0f, 5.5f));
+		// Ahead-left 120 m -> SPG 120м.
+		blips.add(new MapBlip(102, 2, ArtilleryMapScreen.UNIT_KIND_SPG, new double[] {-20.0, 100.0, -118.32}, 0.0f, 4.2f));
+		// Ahead-right 200 m -> MLRS 200м.
+		blips.add(new MapBlip(103, 2, ArtilleryMapScreen.UNIT_KIND_MLRS, new double[] {35.0, 100.0, -196.91}, 0.0f, 3.8f));
+		// Ahead 80 m -> INF 80м.
+		blips.add(new MapBlip(104, 2, ArtilleryMapScreen.UNIT_KIND_INFANTRY, new double[] {6.0, 100.0, -79.77}, 0.0f, 2.5f));
+		// Behind camera (+Z) -> MUST be rejected!
+		blips.add(new MapBlip(201, 2, ArtilleryMapScreen.UNIT_KIND_MBT, new double[] {0.0, 100.0, 45.0}, 0.0f, 5.0f));
+		// Unspotted friendly (remainingS == 0.0f) -> MUST be skipped!
+		blips.add(new MapBlip(202, 1, ArtilleryMapScreen.UNIT_KIND_MBT, new double[] {0.0, 100.0, -60.0}, 0.0f, 0.0f));
+		// Airborne UAV blip (unitKind == 4) -> MUST be skipped by ground recon highlighter!
+		blips.add(new MapBlip(203, 2, ArtilleryMapScreen.UNIT_KIND_RECON_UAV, new double[] {0.0, 100.0, -70.0}, 0.0f, 5.0f));
+
+		TacticalMapSnapshot snap = new TacticalMapSnapshot(42, blips, List.of());
+		List<UavHudOverlay.ReconTargetMarker> markers = UavHudOverlay.projectReconTargetMarkers(
+			snap, viewProj, camX, camY, camZ, 960, 540, UavHudOverlay.MAX_RECON_HUD_MARKERS
+		);
+
+		assertEquals(4, markers.size(), "must project only spotted on-screen ground blips (0..3), skipping behind-cam/unspotted/UAV");
+		// Sorted closest-first: 101 (50m), 104 (80m), 102 (120m), 103 (200m).
+		assertEquals(101, markers.get(0).id());
+		assertEquals("TANK", markers.get(0).classLabel());
+		assertEquals("TANK 50м", markers.get(0).distanceLabel());
+		assertEquals(480.0f, markers.get(0).screenX(), 1.5f);
+		assertEquals(270.0f, markers.get(0).screenY(), 1.5f);
+
+		assertEquals(104, markers.get(1).id());
+		assertEquals("INF", markers.get(1).classLabel());
+		assertEquals("INF 80м", markers.get(1).distanceLabel());
+
+		assertEquals(102, markers.get(2).id());
+		assertEquals("SPG", markers.get(2).classLabel());
+		assertEquals("SPG 120м", markers.get(2).distanceLabel());
+		assertTrue(markers.get(2).screenX() < 480.0f, "left target must project left of center");
+
+		assertEquals(103, markers.get(3).id());
+		assertEquals("MLRS", markers.get(3).classLabel());
+		assertEquals("MLRS 200м", markers.get(3).distanceLabel());
+		assertTrue(markers.get(3).screenX() > 480.0f, "right target must project right of center");
+
+		// Verify cap at maxMarkers (15 visible targets -> strictly 12 closest).
+		List<MapBlip> many = new ArrayList<>();
+		for (int i = 0; i < 15; i++) {
+			many.add(new MapBlip(
+				500 + i, 2, ArtilleryMapScreen.UNIT_KIND_MBT,
+				new double[] {(i - 7) * 1.5, 100.0, -(40.0 + i * 10.0)}, 0.0f, 5.0f
+			));
+		}
+		List<UavHudOverlay.ReconTargetMarker> capped = UavHudOverlay.projectReconTargetMarkers(
+			new TacticalMapSnapshot(43, many, List.of()),
+			viewProj, camX, camY, camZ, 960, 540, UavHudOverlay.MAX_RECON_HUD_MARKERS
+		);
+		assertEquals(12, capped.size());
+		assertEquals(500, capped.getFirst().id(), "closest target must be first");
+		assertEquals(511, capped.getLast().id(), "12th closest target must be last");
 	}
 
 	private static int findMatchingBrace(String src, int openIdx) {

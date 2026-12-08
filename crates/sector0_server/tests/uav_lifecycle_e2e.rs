@@ -95,10 +95,12 @@ use sector0_server::equipment_items::{
     ITEM_ID_TACTICAL_RADIO, ITEM_ID_UAV_BATTERY, ITEM_ID_UAV_TABLET, ITEM_ID_VOG_17_DROP,
     give_equipment_item_with_count, place_equipment_in_slot, player_count_item_anywhere,
 };
+use sector0_server::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY, TacticalIntelState};
 use sector0_server::proving_ground::GROUND_SURFACE_Y;
 use sector0_server::uav_plugin::{UavChunkTicketTracker, UavFlightDynamics, UavRegistry};
 use sector0_server::vehicle_plugin::{
-    NextIds, StrategicCameraView, VehicleCatalog, VehicleIndex, spawn_vehicle_with_team,
+    NextIds, SmokeCloudEntry, SmokeClouds, StrategicCameraView, Vehicle, VehicleCatalog,
+    VehicleIndex, spawn_vehicle_with_team,
 };
 
 const OP_UUID: Uuid = Uuid::from_u128(0x000F_8001_0001);
@@ -2902,4 +2904,261 @@ fn launcher_reload_broadcasts_realtime_progress_ticks() {
         intermediate_progresses.windows(2).all(|w| w[1] >= w[0]),
         "reload progress updates must be monotonically increasing: {intermediate_progresses:?}"
     );
+}
+
+#[test]
+fn recon_drones_auto_spot_vehicles_underneath_within_radius() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "ReconAutoSpotOp",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_RQ20_PUMA, 1, Some(0)));
+    assert!(s.give_item(op, ITEM_ID_MAVIC_3T, 2, Some(1)));
+    assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 2, Some(2)));
+
+    // 1) Spawn target vehicles around Puma zone (0, ground_y, -100) and Mavic zone (200, ground_y, -100).
+    let puma_enemy_in = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(0.0, ground_y, -145.0),
+        0.0,
+        TEAM_ENEMY,
+    );
+    // Unoccupied friendly vehicle (proving-ground target case) must also be spotted.
+    let puma_unmanned_in = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(45.0, ground_y, -100.0),
+        0.0,
+        TEAM_FRIENDLY,
+    );
+    let puma_ko_in = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(-35.0, ground_y, -100.0),
+        0.0,
+        TEAM_ENEMY,
+    );
+    let puma_smoke_blocked = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(65.0, ground_y, -120.0),
+        0.0,
+        TEAM_ENEMY,
+    );
+    let puma_out_of_radius = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(0.0, ground_y, -350.0),
+        0.0,
+        TEAM_ENEMY,
+    );
+    let mavic_enemy_in = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(235.0, ground_y, -100.0),
+        0.0,
+        TEAM_ENEMY,
+    );
+    let mavic_enemy_out = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(330.0, ground_y, -100.0),
+        0.0,
+        TEAM_ENEMY,
+    );
+    let grounded_mavic_nearby = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(-220.0, ground_y, 20.0),
+        0.0,
+        TEAM_ENEMY,
+    );
+
+    // Mark puma_ko_in as knocked out and place smoke cloud directly between Puma and puma_smoke_blocked.
+    {
+        let world = s.dim_world();
+        let mut q = world.query::<&mut Vehicle>();
+        for mut v in q.iter_mut(world) {
+            if v.id == puma_ko_in {
+                v.damage.knocked_out = true;
+            }
+        }
+        world.resource_mut::<SmokeClouds>().0.push(SmokeCloudEntry {
+            cloud_id: 9001,
+            vehicle_id: puma_smoke_blocked,
+            center: GlamDVec3::new(65.0, ground_y + 2.0, -120.0),
+            velocity: glam::Vec3::ZERO,
+            radius_m: 12.0,
+            remaining_s: 30.0,
+            blocks_thermal: true,
+        });
+    }
+
+    // 2) Launch RQ-20 Puma and position it airborne at (0, ground_y + 100, -100) (radius = clamp(160, 110, 190) = 160 m).
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: 0,
+            uav_spec_id: ITEM_ID_RQ20_PUMA.to_owned(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 100.0,
+            dive_angle_deg: 45.0,
+            orbit_radius_m: 90.0,
+            waypoints: Vec::new(),
+            target_pos: [0.0, ground_y, -100.0],
+        }),
+    );
+    let puma_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) if sp.spec_id == ITEM_ID_RQ20_PUMA => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("RQ-20 Puma spawned");
+
+    // 3) Place two Mavics: one airborne over (200, ground_y + 60, -100) (radius = clamp(84, 65, 120) = 84 m),
+    // and one grounded idle near grounded_mavic_nearby (-220, ground_y, 0).
+    let spawn_mavic = |s: &mut TestServer, offset_z: f64| -> u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                action: 6, // PlaceQuadGround
+                target_uav_id: 0,
+                eye_pos: [0.0, ground_y + 1.62, offset_z],
+                look_dir: [0.0, -0.4, -0.9],
+                drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+                battery_installed: true,
+                payload_id: String::new(),
+                fiber_spool: false,
+            }),
+        );
+        decode_all_packets(&s.ticks_all(2))
+            .into_iter()
+            .find_map(|m| match m {
+                ServerMessage::UavSpawn(sp) if sp.spec_id == ITEM_ID_MAVIC_3T => Some(sp.uav_id),
+                _ => None,
+            })
+            .expect("Mavic 3T spawned")
+    };
+    let airborne_mavic_id = spawn_mavic(&mut s, 0.0);
+    let grounded_mavic_id = spawn_mavic(&mut s, 0.0);
+
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        if let Some(u) = reg.find_uav_mut(puma_id)
+            && let UavFlightDynamics::FixedWing(fw) = &mut u.dynamics
+        {
+            fw.pos = GlamDVec3::new(0.0, ground_y + 100.0, -100.0);
+            fw.phase = UavFlightPhase::LoiterOrbit;
+        }
+        if let Some(u) = reg.find_uav_mut(airborne_mavic_id)
+            && let UavFlightDynamics::Quad(q) = &mut u.dynamics
+        {
+            q.pos = GlamDVec3::new(200.0, ground_y + 60.0, -100.0);
+            q.vel = GlamDVec3::ZERO;
+            q.grounded_idle = false;
+            q.phase = UavFlightPhase::ManualHoverRecon;
+        }
+        if let Some(u) = reg.find_uav_mut(grounded_mavic_id)
+            && let UavFlightDynamics::Quad(q) = &mut u.dynamics
+        {
+            q.pos = GlamDVec3::new(-220.0, ground_y + 0.1, 0.0);
+            q.vel = GlamDVec3::ZERO;
+            q.grounded_idle = true;
+            q.phase = UavFlightPhase::GroundedIdle;
+        }
+    }
+
+    // Step 12 ticks (0.6 s) so both the 4 Hz recon auto-spot scan and TacticalMapSnapshot broadcast fire.
+    let msgs = decode_all_packets(&s.ticks_all(12));
+
+    // Verify TacticalIntelState contents and untouched manual spot cooldown.
+    {
+        let world = s.dim_world();
+        let intel = world.resource::<TacticalIntelState>();
+        let spotted_ids: Vec<u32> = intel
+            .active_spots()
+            .iter()
+            .filter(|e| e.spotted_by_team == TEAM_FRIENDLY && e.remaining_s > 0.0)
+            .map(|e| e.target_id)
+            .collect();
+
+        assert!(
+            spotted_ids.contains(&puma_enemy_in),
+            "airborne RQ-20 must auto-spot living enemy tank within radius: {spotted_ids:?}"
+        );
+        assert!(
+            spotted_ids.contains(&puma_unmanned_in),
+            "airborne RQ-20 must auto-spot unoccupied target vehicle within radius: {spotted_ids:?}"
+        );
+        assert!(
+            spotted_ids.contains(&mavic_enemy_in),
+            "airborne Mavic 3T must auto-spot living enemy tank within radius: {spotted_ids:?}"
+        );
+        assert!(
+            !spotted_ids.contains(&puma_ko_in),
+            "knocked-out vehicle must NOT be auto-spotted: {spotted_ids:?}"
+        );
+        assert!(
+            !spotted_ids.contains(&puma_smoke_blocked),
+            "smoke-obscured vehicle must NOT be auto-spotted: {spotted_ids:?}"
+        );
+        assert!(
+            !spotted_ids.contains(&puma_out_of_radius),
+            "vehicle outside RQ-20 scan radius must NOT be auto-spotted: {spotted_ids:?}"
+        );
+        assert!(
+            !spotted_ids.contains(&mavic_enemy_out),
+            "vehicle outside Mavic scan radius must NOT be auto-spotted: {spotted_ids:?}"
+        );
+        assert!(
+            !spotted_ids.contains(&grounded_mavic_nearby),
+            "grounded idle Mavic must NOT auto-spot vehicles: {spotted_ids:?}"
+        );
+        assert_eq!(
+            intel.player_cooldown_s(op.to_bits()),
+            0.0,
+            "recon auto-spotting must NOT consume player manual [X] spot cooldown"
+        );
+    }
+
+    // Verify TacticalMapSnapshot emitted to operator includes the auto-spotted vehicles with positive remaining_s.
+    let latest_snap = msgs
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            ServerMessage::TacticalMapSnapshot(snap) => Some(snap),
+            _ => None,
+        })
+        .expect("operator must receive TacticalMapSnapshot broadcast");
+    for expected_id in [puma_enemy_in, puma_unmanned_in, mavic_enemy_in] {
+        let blip = latest_snap
+            .blips
+            .iter()
+            .find(|b| b.id == expected_id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected auto-spotted vehicle {expected_id} in TacticalMapSnapshot, got {:?}",
+                    latest_snap.blips
+                )
+            });
+        assert_eq!(blip.team, TEAM_ENEMY);
+        assert!(
+            blip.remaining_s > 0.0,
+            "auto-spotted blip must carry positive remaining_s, got {}",
+            blip.remaining_s
+        );
+    }
+    for excluded_id in [
+        puma_ko_in,
+        puma_smoke_blocked,
+        puma_out_of_radius,
+        mavic_enemy_out,
+        grounded_mavic_nearby,
+    ] {
+        assert!(
+            !latest_snap.blips.iter().any(|b| b.id == excluded_id),
+            "excluded vehicle {excluded_id} must NOT appear in TacticalMapSnapshot"
+        );
+    }
 }

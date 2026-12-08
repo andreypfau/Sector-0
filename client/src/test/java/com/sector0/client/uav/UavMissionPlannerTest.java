@@ -499,6 +499,148 @@ class UavMissionPlannerTest {
 		assertEquals("RQ-20 Puma #85", UavMissionScreen.strategicChipLabel(world.activeUav(85).orElseThrow()));
 	}
 
+	@Test
+	void overlayRendererIncludesSpottedGroundVehiclesIn3dOverlayPlan() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new TacticalMapSnapshot(
+			20,
+			List.of(
+				new MapBlip(101, 2, ArtilleryMapScreen.UNIT_KIND_MBT, new double[] {30.0, 65.2, -120.0}, 0.0f, 5.5f),
+				new MapBlip(102, 2, ArtilleryMapScreen.UNIT_KIND_SPG, new double[] {-40.0, 65.2, -150.0}, 0.0f, 4.0f),
+				new MapBlip(103, 1, ArtilleryMapScreen.UNIT_KIND_MBT, new double[] {0.0, 65.2, -20.0}, 0.0f, 0.0f),
+				new MapBlip(2_000_051, 1, ArtilleryMapScreen.UNIT_KIND_RECON_UAV, new double[] {10.0, 140.0, -100.0}, 0.0f, 0.0f)
+			),
+			List.of()
+		), 150L);
+
+		ArtilleryStrategicCamera stratCam = new ArtilleryStrategicCamera();
+		stratCam.activateForUav(1, 0.0, 64.0, 0.0);
+		SatelliteTileCache tileCache = new SatelliteTileCache();
+
+		UavOverlayPlan plan = ArtilleryWorldOverlayRenderer.buildUavOverlayPlan(
+			stratCam, null, world, List.of(), tileCache, 150_000_000L
+		);
+		// Must include the 2 spotted ground targets (101, 102) + 1 friendly recon UAV (2_000_051), excluding unspotted ally 103.
+		assertEquals(3, plan.uavBlipMarkers(), "UavOverlayPlan must include spotted ground vehicles (0..3, remainingS > 0) alongside UAV blips");
+
+		List<ArtilleryWorldOverlayRenderer.UavBlipMarker> groundTargets =
+			ArtilleryWorldOverlayRenderer.collectSpottedGroundTargetBlips(null, world, tileCache);
+		assertEquals(2, groundTargets.size(), "in-world spotted ground target helper must return only actively spotted ground targets");
+		assertTrue(groundTargets.stream().anyMatch(b -> b.blipId() == 101 && b.unitKind() == ArtilleryMapScreen.UNIT_KIND_MBT));
+		assertTrue(groundTargets.stream().anyMatch(b -> b.blipId() == 102 && b.unitKind() == ArtilleryMapScreen.UNIT_KIND_SPG));
+	}
+
+	@Test
+	void rq20PumaPlainLmbPlacesOrbitCenterDirectlyAndSimplifiesBottomControls() {
+		UavMissionScreen.clearAllSavedPlans();
+		ClientWorldState world = new ClientWorldState();
+		List<ClientMessage> sent = new ArrayList<>();
+		SatelliteTileCache tileCache = new SatelliteTileCache();
+		ArtilleryStrategicCamera stratCam = new ArtilleryStrategicCamera();
+
+		// 1) Pre-launch hand-carried RQ-20 Puma: plain LMB directly sets & moves orbit center (targetPos), 0 waypoints.
+		MissionController ctrl = new MissionController(
+			world, tileCache, sent::add, stratCam,
+			-1, UavMissionScreen.MODE_RECON_ORBIT,
+			() -> true
+		);
+		ctrl.activateStrategicCamera(0.0, 64.0, 0.0);
+		assertTrue(ctrl.isRq20PumaSelected());
+		assertTrue(ctrl.isHandLaunchRq20Selected());
+		assertFalse(ctrl.isActiveRq20PumaSelected());
+
+		// Plain LMB click places orbit center directly without needing Shift or tgt_pin.
+		assertTrue(ctrl.onWorldMouseClicked(0, 480.0, 270.0, new double[] {120.0, 64.0, -240.0}, false));
+		assertEquals(0, ctrl.plan().waypointCount(), "plain LMB on RQ-20 map must set orbit center directly, not add waypoint");
+		assertArrayEquals(new double[] {120.0, 64.0, -240.0}, ctrl.plan().targetPos(), 1e-6);
+		assertTrue(ctrl.canExecutePrimaryAction());
+
+		// Second plain LMB moves the orbit center directly.
+		assertTrue(ctrl.onWorldMouseClicked(0, 520.0, 250.0, new double[] {180.0, 64.0, -310.0}, false));
+		assertEquals(0, ctrl.plan().waypointCount());
+		assertArrayEquals(new double[] {180.0, 64.0, -310.0}, ctrl.plan().targetPos(), 1e-6);
+
+		// Optional Shift+LMB still allows adding a transit dogleg waypoint before orbit center.
+		assertTrue(ctrl.onWorldMouseClicked(0, 440.0, 290.0, new double[] {70.0, 64.0, -140.0}, true));
+		assertEquals(1, ctrl.plan().waypointCount());
+		assertArrayEquals(new double[] {180.0, 64.0, -310.0}, ctrl.plan().targetPos(), 1e-6);
+
+		// Pre-launch RQ-20 bottom bar (without launcher): strictly [alt_down, alt_up, orbit_r, exec, clear].
+		List<UavMissionScreen.BottomButtonSpec> preLaunchNoDeck =
+			UavMissionScreen.buildBottomControlButtonSpecs(ctrl, -1);
+		assertEquals(
+			List.of("alt_down", "alt_up", "orbit_r", "exec", "clear"),
+			preLaunchNoDeck.stream().map(UavMissionScreen.BottomButtonSpec::id).toList()
+		);
+		assertEquals(
+			"[Space] ЗАПУСТИТЬ RQ-20",
+			preLaunchNoDeck.stream().filter(b -> "exec".equals(b.id())).findFirst().orElseThrow().label()
+		);
+		assertEquals(
+			"ЛКМ по карте — центр разведки · ПКМ — вращение · Колесо — масштаб",
+			UavMissionScreen.resolveBottomHint(ctrl)
+		);
+
+		// Pre-launch RQ-20 bottom bar opened from launcher (initialLauncherId > 0): prepends deck button only.
+		List<UavMissionScreen.BottomButtonSpec> preLaunchWithDeck =
+			UavMissionScreen.buildBottomControlButtonSpecs(ctrl, 17);
+		assertEquals(
+			List.of("deck", "alt_down", "alt_up", "orbit_r", "exec", "clear"),
+			preLaunchWithDeck.stream().map(UavMissionScreen.BottomButtonSpec::id).toList()
+		);
+
+		// 2) Active in-flight RQ-20 Puma: strictly 3 buttons [take_cam, exec("ПЕРЕНЕСТИ ОРБИТУ"), rth].
+		world.apply(new UavSpawn(
+			77, 0, 10, 1, UavAssetRegistry.ID_RQ20_PUMA, "", 0,
+			new double[] {120.0, 140.0, -200.0}, new float[] {0.0f, 0.0f, -18.0f},
+			0.0f, 0.0f, 0.0f, UavMissionScreen.TERMINAL_LOITER_ORBIT, 90.0f,
+			List.of(), new double[] {180.0, 64.0, -310.0}
+		), 200L, 200_000_000L);
+		assertTrue(ctrl.selectActiveUav(77));
+		assertTrue(ctrl.isRq20PumaSelected());
+		assertTrue(ctrl.isActiveRq20PumaSelected());
+
+		List<UavMissionScreen.BottomButtonSpec> inFlightBtns =
+			UavMissionScreen.buildBottomControlButtonSpecs(ctrl, 17);
+		assertEquals(
+			List.of("take_cam", "exec", "rth"),
+			inFlightBtns.stream().map(UavMissionScreen.BottomButtonSpec::id).toList()
+		);
+		assertEquals("[КАМЕРА (I)]", inFlightBtns.get(0).label());
+		assertEquals("[ПЕРЕНЕСТИ ОРБИТУ]", inFlightBtns.get(1).label());
+		assertEquals("[ДОМОЙ / RTH]", inFlightBtns.get(2).label());
+
+		// Plain LMB on in-flight Puma moves orbit center directly and exec sends UAV_CMD_RETARGET.
+		assertTrue(ctrl.onWorldMouseClicked(0, 500.0, 260.0, new double[] {260.0, 64.0, -420.0}, false));
+		assertArrayEquals(new double[] {260.0, 64.0, -420.0}, ctrl.plan().targetPos(), 1e-6);
+		assertTrue(ctrl.executePrimaryAction());
+		assertEquals(
+			new UavCommand(77, UavMissionScreen.UAV_CMD_RETARGET, Optional.of(new double[] {260.0, 64.0, -420.0})),
+			sent.getLast()
+		);
+
+		// 3) Regression check: Shahed-136 / Lancet-3 strike UI retains mode, terminal, tgt_pin, and plain LMB waypoints.
+		world.apply(new UavLauncherState(
+			17, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL, new double[] {10.0, 64.0, 20.0}, 0.0f,
+			UavLauncherClientState.STATE_ARMED, 1.0f, 2
+		), 250L);
+		assertTrue(ctrl.selectLauncher(17));
+		assertFalse(ctrl.isRq20PumaSelected());
+		assertTrue(ctrl.onWorldMouseClicked(0, 460.0, 220.0, new double[] {90.0, 64.0, -180.0}, false));
+		assertEquals(1, ctrl.plan().waypointCount(), "Shahed-136 plain LMB must still place waypoints");
+		assertNull(ctrl.plan().targetPos());
+		List<String> strikeBtnIds = UavMissionScreen.buildBottomControlButtonSpecs(ctrl, 17).stream()
+			.map(UavMissionScreen.BottomButtonSpec::id)
+			.toList();
+		assertTrue(strikeBtnIds.contains("mode"));
+		assertTrue(strikeBtnIds.contains("terminal"));
+		assertTrue(strikeBtnIds.contains("tgt_pin"));
+		assertTrue(strikeBtnIds.contains("exec"));
+		assertTrue(strikeBtnIds.contains("clear"));
+
+		UavMissionScreen.clearAllSavedPlans();
+	}
+
 	private static Matrix4f buildReverseZViewRotProj(float yawDeg, float pitchDeg, int w, int h) {
 		Quaternionf q = new Quaternionf().rotationYXZ(
 			(float) Math.PI - (float) Math.toRadians(yawDeg),

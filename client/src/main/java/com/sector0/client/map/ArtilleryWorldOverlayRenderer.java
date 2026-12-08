@@ -756,7 +756,7 @@ public final class ArtilleryWorldOverlayRenderer {
 			}
 		}
 
-		// 4. Anti-radar UAV/EW blips strictly from TacticalMapSnapshot (UNIT_KIND 4, 5, 6).
+		// 4. Anti-radar UAV/EW blips (UNIT_KIND 4, 5, 6) + actively spotted ground vehicles (UNIT_KIND 0..3).
 		if (worldState != null) {
 			TacticalMapSnapshot snap = worldState.latestTacticalMapSnapshot().orElse(null);
 			if (snap != null) {
@@ -782,9 +782,81 @@ public final class ArtilleryWorldOverlayRenderer {
 					blips.add(new UavBlipMarker(blip.id(), kind, bp[0], mY, gY, bp[2], friendly, col));
 				}
 			}
+			blips.addAll(collectSpottedGroundTargetBlips(level, worldState, tileCache));
 		}
 
 		return new UavOverlayPlan(skySegments, beacons, circles, sharpTurns, ewDomes, blips);
+	}
+
+	/**
+	 * Collects actively spotted ground target markers ({@code unitKind 0..3}, {@code remainingS > 0})
+	 * from the latest {@link TacticalMapSnapshot}, excluding the viewer's own seated vehicle.
+	 */
+	public static List<UavBlipMarker> collectSpottedGroundTargetBlips(
+		ClientLevel level,
+		ClientWorldState worldState,
+		SatelliteTileCache tileCache
+	) {
+		if (worldState == null) {
+			return List.of();
+		}
+		TacticalMapSnapshot snap = worldState.latestTacticalMapSnapshot().orElse(null);
+		if (snap == null || snap.blips().isEmpty()) {
+			return List.of();
+		}
+		int localTeam = resolveLocalTeamId(worldState);
+		int ownVehicleId = worldState.localSeat().map(SeatBinding::vehicleId).orElse(Integer.MIN_VALUE);
+		List<UavBlipMarker> out = new ArrayList<>();
+		for (MapBlip blip : snap.blips()) {
+			int kind = blip.unitKind();
+			if (kind < ArtilleryMapScreen.UNIT_KIND_MBT || kind > ArtilleryMapScreen.UNIT_KIND_INFANTRY) {
+				continue;
+			}
+			if (blip.id() == ownVehicleId || !Float.isFinite(blip.remainingS()) || blip.remainingS() <= 0.0f) {
+				continue;
+			}
+			double[] bp = blip.pos();
+			if (bp == null || bp.length != 3 || !Double.isFinite(bp[0]) || !Double.isFinite(bp[2])) {
+				continue;
+			}
+			double gY = sampleWorldSurfaceY(level, tileCache, bp[0], bp[2], bp[1]);
+			double mY = Double.isFinite(bp[1]) ? bp[1] : gY + 1.2;
+			boolean friendly = blip.team() == localTeam;
+			int col = !friendly ? 0xFFFF6842 : COLOR_ACCENT;
+			out.add(new UavBlipMarker(blip.id(), kind, bp[0], mY, gY, bp[2], friendly, col));
+		}
+		return out;
+	}
+
+	/**
+	 * Renders glowing 3D tactical diamond + ground-tether/box highlights above spotted ground vehicles
+	 * in normal 3D world view (active UAV camera feed, on foot, and inside vehicles).
+	 */
+	public static void renderSpottedGroundTargets(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		Vec3 cam,
+		ClientLevel level,
+		ClientWorldState worldState,
+		SatelliteTileCache tileCache
+	) {
+		if (poseStack == null || collector == null || cam == null || worldState == null) {
+			return;
+		}
+		List<UavBlipMarker> targets = collectSpottedGroundTargetBlips(level, worldState, tileCache);
+		if (targets.isEmpty()) {
+			return;
+		}
+		final double camX = cam.x;
+		final double camY = cam.y;
+		final double camZ = cam.z;
+		OrderedSubmitNodeCollector overlayOrder = collector.order(2);
+		overlayOrder.submitCustomGeometry(poseStack, additiveGlowQuads(), (pose, vc) -> {
+			Matrix4f mat = pose.pose();
+			for (UavBlipMarker target : targets) {
+				emitSpottedGroundTargetMarker3D(mat, vc, camX, camY, camZ, target);
+			}
+		});
 	}
 
 	private static int resolveLocalTeamId(ClientWorldState worldState) {
@@ -1011,6 +1083,11 @@ public final class ArtilleryWorldOverlayRenderer {
 		double camX, double camY, double camZ,
 		UavBlipMarker blip
 	) {
+		if (blip.unitKind() >= ArtilleryMapScreen.UNIT_KIND_MBT
+			&& blip.unitKind() <= ArtilleryMapScreen.UNIT_KIND_INFANTRY) {
+			emitSpottedGroundTargetMarker3D(mat, vc, camX, camY, camZ, blip);
+			return;
+		}
 		float px = (float) (blip.x() - camX);
 		float py = (float) (blip.y() - camY);
 		float pz = (float) (blip.z() - camZ);
@@ -1019,6 +1096,57 @@ public final class ArtilleryWorldOverlayRenderer {
 		if (blip.y() > blip.groundY() + 3.0) {
 			emitVerticalBeacon(mat, vc, camX, camY, camZ, blip.x(), blip.groundY(), blip.z(), blip.y() - blip.groundY(), blip.argb());
 		}
+	}
+
+	private static void emitSpottedGroundTargetMarker3D(
+		Matrix4f mat,
+		VertexConsumer vc,
+		double camX, double camY, double camZ,
+		UavBlipMarker target
+	) {
+		double baseY = Math.min(target.groundY(), target.y());
+		double diamondWorldY = Math.max(target.y(), target.groundY()) + 3.4;
+		float px = (float) (target.x() - camX);
+		float dy = (float) (diamondWorldY - camY);
+		float pz = (float) (target.z() - camZ);
+		float gy = (float) (baseY + 0.14 - camY);
+		double dist = Math.sqrt(px * px + dy * dy + pz * pz);
+		float r = (float) Math.clamp(0.65 + dist * 0.008, 0.65, 2.3);
+		float edgeW = (float) Math.clamp(0.08 + dist * 0.0014, 0.08, 0.34);
+		int bright = withAlpha(target.argb(), 0.96f);
+		int soft = withAlpha(target.argb(), 0.52f);
+
+		// 1) Glowing 3D octahedron diamond hovering cleanly above the spotted vehicle.
+		float topY = dy + r;
+		float botY = dy - r;
+		float[][] eq = {
+			{px + r, dy, pz},
+			{px, dy, pz + r},
+			{px - r, dy, pz},
+			{px, dy, pz - r}
+		};
+		for (int i = 0; i < 4; i++) {
+			float[] cur = eq[i];
+			float[] nxt = eq[(i + 1) & 3];
+			emitCameraRibbon(mat, vc, px, topY, pz, cur[0], cur[1], cur[2], edgeW, 0.001f, bright);
+			emitCameraRibbon(mat, vc, px, botY, pz, cur[0], cur[1], cur[2], edgeW, 0.001f, bright);
+			emitCameraRibbon(mat, vc, cur[0], cur[1], cur[2], nxt[0], nxt[1], nxt[2], edgeW * 0.85f, 0.001f, bright);
+		}
+		float core = r * 0.28f;
+		emitTranslucentCube(mat, vc, px - core, dy - core, pz - core, px + core, dy + core, pz + core, soft);
+
+		// 2) Subtle vertical tether from vehicle base up to diamond bottom.
+		if (botY > gy + 0.3f) {
+			emitCameraRibbon(mat, vc, px, gy, pz, px, botY, pz, 0.07f, 0.0012f, withAlpha(target.argb(), 0.45f));
+		}
+
+		// 3) Ground highlight square framing vehicle/unit footprint.
+		float half = target.unitKind() == ArtilleryMapScreen.UNIT_KIND_INFANTRY ? 0.95f : 2.5f;
+		float boxW = (float) Math.clamp(0.11 + dist * 0.0016, 0.11, 0.42);
+		emitGroundRibbon(mat, vc, px - half, gy, pz - half, px + half, gy, pz - half, boxW, soft);
+		emitGroundRibbon(mat, vc, px + half, gy, pz - half, px + half, gy, pz + half, boxW, soft);
+		emitGroundRibbon(mat, vc, px + half, gy, pz + half, px - half, gy, pz + half, boxW, soft);
+		emitGroundRibbon(mat, vc, px - half, gy, pz + half, px - half, gy, pz - half, boxW, soft);
 	}
 
 	// ---- 3D Ballistic Arcs, Aiming Oval & Tactical Markers ----

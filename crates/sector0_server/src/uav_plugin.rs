@@ -4751,6 +4751,7 @@ struct UavStepContext<'w, 's> {
     ragdoll_npcs: Query<'w, 's, (Entity, &'static RagdollNpc)>,
     seated_players: Query<'w, 's, (Entity, &'static Owner, &'static VehicleOccupant), With<Player>>,
     map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
+    intel: Option<ResMut<'w, TacticalIntelState>>,
     frag_bursts: ResMut<'w, PendingFragmentBursts>,
     pending_backblasts: Option<ResMut<'w, PendingBackblasts>>,
 }
@@ -6403,6 +6404,82 @@ fn step_launchers_and_uavs(
             sessions.iter().copied(),
             &ServerMessage::UavDespawn(msg),
         );
+    }
+
+    // 2b) 4 Hz recon drone auto-spotting underneath airborne `rq20_puma` and `mavic_3t`.
+    if let Some(intel) = ctx.intel.as_deref_mut()
+        && intel.server_tick().is_multiple_of(5)
+    {
+        for uav in &registry.active_uavs {
+            if uav.team_id == TEAM_NEUTRAL {
+                continue;
+            }
+            let is_puma = uav.spec_id == ITEM_ID_RQ20_PUMA;
+            let is_mavic = uav.spec_id == ITEM_ID_MAVIC_3T;
+            if !is_puma && !is_mavic {
+                continue;
+            }
+            let is_grounded = matches!(&uav.dynamics, UavFlightDynamics::Quad(q) if q.grounded_idle)
+                || matches!(
+                    uav.phase(),
+                    UavFlightPhase::GroundedIdle | UavFlightPhase::BurningSpiral
+                );
+            if is_grounded {
+                continue;
+            }
+            let uav_pos = uav.pos();
+            if !uav_pos.is_finite() {
+                continue;
+            }
+            let surf_y = raycast_ground_surface_y_bounded(
+                uav_pos,
+                TELEMETRY_AGL_SCAN_MAX_M,
+                view.as_ref(),
+                ctx.blocks.as_deref(),
+                &ctx.tick_broken.0,
+            );
+            let agl = (uav_pos.y - surf_y).max(0.0);
+            let scan_radius_m = if is_puma {
+                (agl * 1.6).clamp(110.0, 190.0)
+            } else {
+                (agl * 1.4).clamp(65.0, 120.0)
+            };
+            let scan_radius_sq = scan_radius_m * scan_radius_m;
+
+            for (_, v) in ctx.vehicles.iter() {
+                if v.damage.knocked_out || v.team_id == TEAM_NEUTRAL || !v.chassis.pos.is_finite() {
+                    continue;
+                }
+                // Exclude only crewed allies so proving-ground unoccupied targets are spotted too.
+                if v.team_id == uav.team_id && !v.seats.is_empty() {
+                    continue;
+                }
+                if v.chassis.pos.y > uav_pos.y + 15.0 {
+                    continue;
+                }
+                let dx = v.chassis.pos.x - uav_pos.x;
+                let dz = v.chassis.pos.z - uav_pos.z;
+                if dx * dx + dz * dz > scan_radius_sq {
+                    continue;
+                }
+                let sight_pos = v.chassis.pos + DVec3::Y * 1.4;
+                if segment_intersects_smoke_clouds(uav_pos, sight_pos, &ctx.smoke_clouds.0) {
+                    continue;
+                }
+                if let (Some(dv), Some(b_ref)) = (view.as_ref(), ctx.blocks.as_deref())
+                    && count_occluding_voxels(dv, b_ref, &ctx.tick_broken.0, uav_pos, sight_pos, 1)
+                        > 0
+                {
+                    continue;
+                }
+                intel.record_recon_auto_spot(
+                    uav.team_id,
+                    v.id,
+                    v.chassis.pos + DVec3::Y * 1.2,
+                    6.0,
+                );
+            }
+        }
     }
 
     if let Ok(mut loading) = ctx.column_loading.get_mut(*ctx.dimension) {

@@ -128,6 +128,34 @@ impl TacticalIntelState {
         }
     }
 
+    /// Inserts or refreshes a recon UAV auto-spotted target entry without modifying player
+    /// manual-spot cooldowns. Ignores `TEAM_NEUTRAL` or non-finite inputs.
+    pub fn record_recon_auto_spot(
+        &mut self,
+        spotter_team: u8,
+        unit_id: u32,
+        pos: DVec3,
+        ttl_s: f32,
+    ) {
+        if spotter_team == TEAM_NEUTRAL || !pos.is_finite() || !ttl_s.is_finite() || ttl_s <= 0.0 {
+            return;
+        }
+        let clamped_ttl = ttl_s.clamp(0.0, SPOT_DURATION_S);
+        if let Some(existing) = self
+            .active_spots
+            .iter_mut()
+            .find(|e| e.target_id == unit_id && e.spotted_by_team == spotter_team)
+        {
+            existing.remaining_s = existing.remaining_s.max(clamped_ttl);
+        } else {
+            self.active_spots.push(ActiveSpotEntry {
+                target_id: unit_id,
+                spotted_by_team: spotter_team,
+                remaining_s: clamped_ttl,
+            });
+        }
+    }
+
     /// Inserts or refreshes an allied LRF laser designation (`8.0 s` TTL), capped at `MAX_LASER_SPOTS` per team.
     pub fn record_laser_spot(&mut self, spotter_id: u32, team_id: u8, pos: DVec3) {
         if !pos.is_finite() {
@@ -1073,6 +1101,47 @@ mod tests {
         assert_eq!(
             intel.nearest_laser_spot(TEAM_FRIENDLY, ref_pos, 100.0),
             None
+        );
+    }
+
+    #[test]
+    fn record_recon_auto_spot_refreshes_ttl_without_touching_manual_cooldown() {
+        let mut intel = TacticalIntelState::default();
+        let enemy = enemy_tank(301, DVec3::new(20.0, 1.2, -80.0));
+        let neutral_pos = DVec3::new(0.0, 1.2, -50.0);
+
+        // Neutral team, non-finite pos, or non-positive TTL must be ignored cleanly.
+        intel.record_recon_auto_spot(TEAM_NEUTRAL, enemy.id, enemy.pos, 6.0);
+        intel.record_recon_auto_spot(TEAM_FRIENDLY, enemy.id, DVec3::NAN, 6.0);
+        intel.record_recon_auto_spot(TEAM_FRIENDLY, enemy.id, neutral_pos, 0.0);
+        intel.record_recon_auto_spot(TEAM_FRIENDLY, enemy.id, neutral_pos, f32::NAN);
+        assert!(intel.active_spots().is_empty());
+
+        // Valid recon auto-spot creates entry with ttl=6.0 s and leaves player cooldowns untouched.
+        intel.record_recon_auto_spot(TEAM_FRIENDLY, enemy.id, enemy.pos, 6.0);
+        assert_eq!(intel.active_spots().len(), 1);
+        assert_eq!(intel.active_spots()[0].target_id, enemy.id);
+        assert_eq!(intel.active_spots()[0].spotted_by_team, TEAM_FRIENDLY);
+        assert!((intel.active_spots()[0].remaining_s - 6.0).abs() < 1e-4);
+        assert_eq!(intel.player_cooldown_s(42), 0.0);
+
+        // Snapshot immediately includes the recon-spotted target with countdown.
+        let snap = intel.build_tactical_snapshot(TEAM_FRIENDLY, None, &[enemy]);
+        let blip = snap
+            .blips
+            .iter()
+            .find(|b| b.id == enemy.id)
+            .expect("recon auto-spotted enemy must appear in TacticalMapSnapshot");
+        assert_eq!(blip.team, TEAM_ENEMY);
+        assert!((blip.remaining_s - 6.0).abs() < 1e-4);
+
+        // Longer existing TTL (e.g. 9.0 s) must NOT be shortened by a 6.0 s recon refresh.
+        intel.record_recon_auto_spot(TEAM_FRIENDLY, enemy.id, enemy.pos, 9.0);
+        assert!((intel.active_spots()[0].remaining_s - 9.0).abs() < 1e-4);
+        intel.record_recon_auto_spot(TEAM_FRIENDLY, enemy.id, enemy.pos, 6.0);
+        assert!(
+            (intel.active_spots()[0].remaining_s - 9.0).abs() < 1e-4,
+            "refresh must keep existing.max(ttl_s)"
         );
     }
 }

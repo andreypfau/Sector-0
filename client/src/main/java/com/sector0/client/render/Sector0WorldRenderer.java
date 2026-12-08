@@ -497,9 +497,14 @@ public final class Sector0WorldRenderer {
 				poseStack, collector, camState, level, worldState, assets,
 				Sector0ClientMod.satelliteTileCache(), win.getGuiScaledWidth(), win.getGuiScaledHeight()
 			);
-		} else if (UavCameraState.shared().isActive()) {
-			var win = Minecraft.getInstance().getWindow();
-			UavHudOverlay.latchCameraMatrices(camState, win.getGuiScaledWidth(), win.getGuiScaledHeight());
+		} else {
+			if (UavCameraState.shared().isActive()) {
+				var win = Minecraft.getInstance().getWindow();
+				UavHudOverlay.latchCameraMatrices(camState, win.getGuiScaledWidth(), win.getGuiScaledHeight());
+			}
+			ArtilleryWorldOverlayRenderer.renderSpottedGroundTargets(
+				poseStack, collector, camState.pos, level, worldState, Sector0ClientMod.satelliteTileCache()
+			);
 		}
 		if (!strategicViewActive) {
 			EquipmentWorldRenderer.renderWorldEws(

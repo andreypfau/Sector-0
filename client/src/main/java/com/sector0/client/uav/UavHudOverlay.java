@@ -3,11 +3,13 @@ package com.sector0.client.uav;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.hud.Sector0HudRenderer;
 import com.sector0.client.input.VehicleInputController;
+import com.sector0.client.map.ArtilleryMapScreen;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
 import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
+import com.sector0.client.protocol.Sector0Messages.MapBlip;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
 import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
@@ -20,6 +22,8 @@ import com.sector0.client.state.ClientWorldState.FiberFilamentClientState;
 import com.sector0.client.state.ClientWorldState.UavClientEntity;
 import com.sector0.client.state.ClientWorldState.UavClientEntity.UavSnapshotBracket;
 import com.sector0.client.uav.UavCameraState.CameraFeedMode;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import net.minecraft.client.Camera;
@@ -32,6 +36,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
 import org.joml.Vector3fc;
 
 /**
@@ -47,9 +52,24 @@ public final class UavHudOverlay {
 	public static final int HUD_SAFE_MARGIN = 4;
 	public static final int FPV_STICK_BOX_SIZE = 36;
 	public static final int FPV_STICK_DOT_SIZE = 4;
+	public static final int MAX_RECON_HUD_MARKERS = 12;
 	private static final float FALLBACK_DRAG_TIME_FACTOR = 1.03f;
 	private static final float MAVIC_NOMINAL_BATTERY_S = 180.0f;
 	private static final int VIEWFINDER_BRACKET = 0x66DCEAF4;
+	private static final int COLOR_RECON_HOSTILE = 0xFFFF6842;
+
+	public record ReconTargetMarker(
+		int id,
+		int team,
+		int unitKind,
+		String classLabel,
+		String distanceLabel,
+		float screenX,
+		float screenY,
+		float distanceM,
+		float remainingS
+	) {
+	}
 
 	public record HudRect(int x, int y, int w, int h) {
 		public int right() {
@@ -125,6 +145,82 @@ public final class UavHudOverlay {
 			latchedGuiW, latchedGuiH,
 			wx, wy, wz
 		);
+	}
+
+	public static String reconGroundUnitClassLabel(int unitKind) {
+		return switch (unitKind) {
+			case ArtilleryMapScreen.UNIT_KIND_MBT -> "TANK";
+			case ArtilleryMapScreen.UNIT_KIND_SPG -> "SPG";
+			case ArtilleryMapScreen.UNIT_KIND_MLRS -> "MLRS";
+			case ArtilleryMapScreen.UNIT_KIND_INFANTRY -> "INF";
+			default -> "TGT";
+		};
+	}
+
+	public static String formatReconTargetLabel(int unitKind, float distanceM) {
+		int roundedM = Float.isFinite(distanceM) ? Math.max(0, Math.round(distanceM)) : 0;
+		return reconGroundUnitClassLabel(unitKind) + " " + roundedM + "\u043c";
+	}
+
+	/**
+	 * Projects actively spotted ground target blips ({@code unitKind 0..3}, {@code remainingS > 0})
+	 * from {@link TacticalMapSnapshot} into GUI pixels using the active UAV camera matrix,
+	 * skipping behind-camera and off-screen entries and capping to the closest {@code maxMarkers}.
+	 */
+	public static List<ReconTargetMarker> projectReconTargetMarkers(
+		TacticalMapSnapshot snapshot,
+		Matrix4fc viewProj,
+		double camX,
+		double camY,
+		double camZ,
+		int screenW,
+		int screenH,
+		int maxMarkers
+	) {
+		if (snapshot == null || viewProj == null || screenW <= 0 || screenH <= 0 || maxMarkers <= 0
+			|| !Double.isFinite(camX) || !Double.isFinite(camY) || !Double.isFinite(camZ)) {
+			return List.of();
+		}
+		List<ReconTargetMarker> out = new ArrayList<>();
+		for (MapBlip blip : snapshot.blips()) {
+			int kind = blip.unitKind();
+			if (kind < ArtilleryMapScreen.UNIT_KIND_MBT || kind > ArtilleryMapScreen.UNIT_KIND_INFANTRY) {
+				continue;
+			}
+			if (!Float.isFinite(blip.remainingS()) || blip.remainingS() <= 0.0f) {
+				continue;
+			}
+			double[] pos = blip.pos();
+			if (pos == null || pos.length != 3
+				|| !Double.isFinite(pos[0]) || !Double.isFinite(pos[1]) || !Double.isFinite(pos[2])) {
+				continue;
+			}
+			float[] gui = ArtilleryStrategicCamera.projectWorldToGui(
+				viewProj, camX, camY, camZ, screenW, screenH, pos[0], pos[1], pos[2]
+			);
+			if (gui == null) {
+				continue;
+			}
+			float sx = gui[0];
+			float sy = gui[1];
+			if (sx < 8.0f || sx > screenW - 8.0f || sy < 8.0f || sy > screenH - 8.0f) {
+				continue;
+			}
+			double dx = pos[0] - camX;
+			double dy = pos[1] - camY;
+			double dz = pos[2] - camZ;
+			float distM = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+			String cls = reconGroundUnitClassLabel(kind);
+			String label = formatReconTargetLabel(kind, distM);
+			out.add(new ReconTargetMarker(
+				blip.id(), blip.team(), kind, cls, label, sx, sy, distM, blip.remainingS()
+			));
+		}
+		out.sort(Comparator.comparingDouble(ReconTargetMarker::distanceM).thenComparingInt(ReconTargetMarker::id));
+		if (out.size() > maxMarkers) {
+			return List.copyOf(out.subList(0, maxMarkers));
+		}
+		return List.copyOf(out);
 	}
 
 	public static float[] computeDriftLeadOffsetMeters(float velX, float velZ, float tFallS) {
@@ -430,7 +526,7 @@ public final class UavHudOverlay {
 				linkQ, jammerInt, batteryRatio, jitterX, jitterY, screenW, screenH, nowMs
 			);
 			case MAVIC_GIMBAL -> renderMavicNadirHud(
-				gfx, client, font, uavCam, uavEntity, tel, headingDeg, linkQ, jammerInt, batteryRatio,
+				gfx, client, font, worldState, uavCam, uavEntity, tel, headingDeg, linkQ, jammerInt, batteryRatio,
 				jitterX, jitterY, screenW, screenH, nowMs
 			);
 			case LANCET_NOSE -> renderLancetSeekerHud(
@@ -615,6 +711,7 @@ public final class UavHudOverlay {
 		GuiGraphicsExtractor gfx,
 		Minecraft client,
 		Font font,
+		ClientWorldState worldState,
 		UavCameraState uavCam,
 		UavClientEntity uavEntity,
 		FpvLinkTelemetry tel,
@@ -696,6 +793,7 @@ public final class UavHudOverlay {
 		if (frameR - frameL > 90 && frameB - frameT > 64) {
 			drawCornerBrackets(gfx, frameL, frameT, frameR - frameL, frameB - frameT, 16, VIEWFINDER_BRACKET);
 		}
+		renderReconTargetMarkers(gfx, font, worldState, screenW, screenH);
 
 		// 2) Responsive non-overlapping DJI Pilot 2 top bar (Left status | Center compass | Right RC/Power).
 		String modeStr = resolveMavicFlightModeLabel(uavEntity, groundSpeedMps);
@@ -950,7 +1048,8 @@ public final class UavHudOverlay {
 			gndLock ? COLOR_READY : TEXT_MUTED,
 			gndLock ? COLOR_READY : HAIRLINE);
 
-		// ISR reticle
+		// ISR reticle + auto-spotted ground vehicle brackets
+		renderReconTargetMarkers(gfx, font, worldState, screenW, screenH);
 		int retCol = flir ? 0xEBF2FAFF : COLOR_CYAN;
 		drawShadowedCrosshair(gfx, cx, cy, 16, 5, retCol);
 		drawCornerBrackets(gfx, cx - 26, cy - 20, 52, 40, 7, HAIRLINE);
@@ -1007,6 +1106,81 @@ public final class UavHudOverlay {
 
 		renderRfLinkWarnings(gfx, font, cx, cy - 42, linkQ, jammerInt, nowMs);
 		gfx.centeredText(font, "[SPACE] GND LOCK   [K] FLIR   [Z] ZOOM   [V] LRF   [X] SPOT", screenW / 2, screenH - 12, TEXT_MUTED);
+	}
+
+	private static void renderReconTargetMarkers(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		ClientWorldState worldState,
+		int screenW,
+		int screenH
+	) {
+		if (!hasLatchedMatrices || worldState == null) {
+			return;
+		}
+		TacticalMapSnapshot snap = worldState.latestTacticalMapSnapshot().orElse(null);
+		if (snap == null || snap.blips().isEmpty()) {
+			return;
+		}
+		List<ReconTargetMarker> markers = projectReconTargetMarkers(
+			snap, LATCHED_VIEW_PROJ, latchedCamX, latchedCamY, latchedCamZ,
+			screenW, screenH, MAX_RECON_HUD_MARKERS
+		);
+		if (markers.isEmpty()) {
+			return;
+		}
+		List<HudRect> placedLabels = new ArrayList<>(markers.size());
+		for (ReconTargetMarker m : markers) {
+			int bx = Math.clamp(Math.round(m.screenX()), 14, Math.max(14, screenW - 14));
+			int by = Math.clamp(Math.round(m.screenY()), 14, Math.max(14, screenH - 14));
+			int col = m.team() == 2 ? COLOR_RECON_HOSTILE : COLOR_CYAN;
+
+			// Shadowed tactical corner brackets around target + crisp center diamond.
+			drawCornerBrackets(gfx, bx - 9, by - 9, 18, 18, 4, SHADOW);
+			drawCornerBrackets(gfx, bx - 10, by - 10, 20, 20, 4, col);
+			drawSmallDiamond(gfx, bx, by, 3, col);
+
+			String lbl = m.distanceLabel();
+			int lw = font.width(lbl) + 6;
+			int lh = 10;
+			int lx = clampHudX(bx - lw / 2, lw, screenW);
+			int ly = clampHudY(by + 12, lh, screenH);
+			// Nudge overlapping labels vertically so clustered vehicles remain readable.
+			for (int attempt = 0; attempt < 4; attempt++) {
+				HudRect candidate = new HudRect(lx, ly, lw, lh);
+				boolean overlaps = false;
+				for (HudRect prev : placedLabels) {
+					if (rectsOverlap(candidate, prev)) {
+						overlaps = true;
+						break;
+					}
+				}
+				if (!overlaps) {
+					break;
+				}
+				int shiftedDown = by + 12 + (attempt + 1) * (lh + 1);
+				int shiftedUp = by - 12 - lh - attempt * (lh + 1);
+				ly = shiftedDown + lh <= screenH - HUD_SAFE_MARGIN
+					? clampHudY(shiftedDown, lh, screenH)
+					: clampHudY(shiftedUp, lh, screenH);
+			}
+			placedLabels.add(new HudRect(lx, ly, lw, lh));
+			gfx.fill(lx, ly, lx + lw, ly + lh, PILL_BG);
+			gfx.horizontalLine(lx, lx + lw - 1, ly + lh - 1, col);
+			gfx.text(font, lbl, lx + 3, ly + 1, col);
+		}
+	}
+
+	private static void drawSmallDiamond(GuiGraphicsExtractor gfx, int cx, int cy, int r, int color) {
+		for (int dy = -r; dy <= r; dy++) {
+			int span = r - Math.abs(dy);
+			gfx.fill(cx - span, cy + dy, cx - span + 1, cy + dy + 1, color);
+			gfx.fill(cx + span, cy + dy, cx + span + 1, cy + dy + 1, color);
+		}
+	}
+
+	private static boolean rectsOverlap(HudRect a, HudRect b) {
+		return a.x() < b.right() && a.right() > b.x() && a.y() < b.bottom() && a.bottom() > b.y();
 	}
 
 	private static void renderRfLinkWarnings(
