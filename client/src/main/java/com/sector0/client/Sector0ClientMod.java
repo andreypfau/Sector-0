@@ -74,8 +74,15 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.PictureInPictureRendererRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
+import net.fabricmc.fabric.api.creativetab.v1.FabricCreativeModeTab;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -387,6 +394,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	@Override
 	public void onInitializeClient() {
+		registerEquipmentCreativeTab();
 		Sector0Network.register(WORLD_STATE);
 		Sector0WorldRenderer.setFlirActiveSupplier(
 			() -> OPTICS_STATE.isFlirActive() || UavCameraState.shared().isFlirActive()
@@ -543,6 +551,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				tickRadioAudioPipeline(client);
 			}
 		});
+		// Pump OpenAL radio buffers & seated 3D spatial panning at render-frame rate on the render thread
+		// so 50 ms tick jitter during driving never starves the 40 ms audio stream or lags head turns.
+		LevelRenderEvents.COLLECT_SUBMITS.register(ctx -> {
+			Minecraft client = Minecraft.getInstance();
+			if (client != null && client.level != null && !client.isPaused()) {
+				tickRadioAudioPipeline(client);
+			}
+		});
 		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
 			MICROPHONE_CAPTURE.close();
 			RADIO_UDP_CLIENT.close();
@@ -569,6 +585,22 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			&& Objects.equals(spawn.specId(), localPreppedDroneId)) {
 			clearLocalPreppedDroneConfig();
 		}
+	}
+
+	private static void registerEquipmentCreativeTab() {
+		Identifier tabId = Identifier.fromNamespaceAndPath(MOD_ID, "equipment");
+		if (BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(tabId)) {
+			return;
+		}
+		CreativeModeTab tab = FabricCreativeModeTab.builder()
+			.title(Component.translatable("itemGroup." + MOD_ID + ".equipment"))
+			.icon(() -> EquipmentAssetRegistry.createEquipmentItemStack(EquipmentAssetRegistry.ID_TACTICAL_RADIO))
+			.displayItems((params, output) -> {
+				output.accept(EquipmentAssetRegistry.createEquipmentItemStack(EquipmentAssetRegistry.ID_TACTICAL_RADIO));
+				output.accept(EquipmentAssetRegistry.createEquipmentItemStack(EquipmentAssetRegistry.ID_EW_JAMMER_DOME));
+			})
+			.build();
+		Registry.register(BuiltInRegistries.CREATIVE_MODE_TAB, tabId, tab);
 	}
 
 	private static void onServerMessageRadio(ServerMessage msg) {

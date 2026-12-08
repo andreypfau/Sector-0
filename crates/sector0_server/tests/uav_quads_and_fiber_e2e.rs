@@ -2172,7 +2172,7 @@ fn operator_damage_death_and_vehicle_entry_force_exit_mavic_hovers_fpv_falls() {
 
     let abrams_id = s.spawn_vehicle(
         "m1a2_sepv3_abrams",
-        GlamDVec3::new(0.0, ground_y, 7.0),
+        GlamDVec3::new(0.0, ground_y, 5.0),
         0.0,
         TEAM_FRIENDLY,
     );

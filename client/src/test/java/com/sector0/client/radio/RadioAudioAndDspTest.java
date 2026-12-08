@@ -40,6 +40,7 @@ import javax.sound.sampled.LineListener;
 import javax.sound.sampled.LineUnavailableException;
 import javax.sound.sampled.TargetDataLine;
 import net.minecraft.sounds.SoundEvent;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 
 class RadioAudioAndDspTest {
@@ -523,6 +524,56 @@ class RadioAudioAndDspTest {
 
 		// Single linear distance curve check at 3.5 m (50% of 7.0 m max range).
 		assertEquals(0.55f * 0.5f, RadioOpenAlMixer.computePeerHandheldGain(1.0f, 3.5, 1.0f), 1e-5f);
+	}
+
+	@Test
+	void seatedCabKeeps3dDirectionalPanningWithZeroF5RolloffAndAntiStutterPreroll() {
+		// Seated inside cab uses AL_ROLLOFF_FACTOR=0.0f so switching 1st/3rd person never drops volume;
+		// standing outside keeps 1.0f world-space distance attenuation.
+		assertEquals(0.0f, RadioOpenAlMixer.resolveRolloffFactor(RadioClientState.RECEIVER_VEHICLE_CAB, true), 1e-6f);
+		assertEquals(1.0f, RadioOpenAlMixer.resolveRolloffFactor(RadioClientState.RECEIVER_VEHICLE_CAB, false), 1e-6f);
+
+		// Cab radio sits 1.0 m ahead (-Z) and 0.5 m to the right (+X) of the driver's seat eye.
+		double[] seatEye = {100.0, 66.0, 200.0};
+		double[] panelPos = {100.5, 65.8, 199.0};
+		// Camera looking North (-Z): left=(-1,0,0), up=(0,1,0), forward=(0,0,-1) -> panel is right (+X), down (-Y), front (-Z).
+		double[] relFront = RadioOpenAlMixer.computeSeatedCabRelativePos(
+			panelPos, seatEye, new Vector3f(0, 0, -1), new Vector3f(0, 1, 0), new Vector3f(-1, 0, 0)
+		);
+		assertTrue(relFront[0] > 0.3 && relFront[2] < -0.7, "panel ahead-right must map to +X, -Z in OpenAL space");
+
+		// Camera turned 90 deg left (looking West -X: forward=(-1,0,0), left=(0,0,1)) -> panel moves further right (+X).
+		double[] relTurnedLeft = RadioOpenAlMixer.computeSeatedCabRelativePos(
+			panelPos, seatEye, new Vector3f(-1, 0, 0), new Vector3f(0, 1, 0), new Vector3f(0, 0, 1)
+		);
+		assertTrue(relTurnedLeft[0] > 0.85, "turning head left must pan cab radio to the right ear, got x=" + relTurnedLeft[0]);
+
+		// Vehicle moves +500 m while driving: identical cab-local delta -> identical relative coordinates (zero velocity lag!).
+		double[] movedSeat = {600.0, 66.0, 200.0};
+		double[] movedPanel = {600.5, 65.8, 199.0};
+		double[] relDriven = RadioOpenAlMixer.computeSeatedCabRelativePos(
+			movedPanel, movedSeat, new Vector3f(0, 0, -1), new Vector3f(0, 1, 0), new Vector3f(-1, 0, 0)
+		);
+		assertArrayEquals(relFront, relDriven, 1e-6, "seated 3D radio offset must be invariant to vehicle world translation");
+
+		// Anti-stutter pre-roll: hold off alSourcePlay until 3 buffers (120 ms) queued unless forced (pttEnd) or timed out.
+		assertFalse(RadioOpenAlMixer.shouldStartOpenAlSource(false, 0, false, 0L));
+		assertFalse(RadioOpenAlMixer.shouldStartOpenAlSource(false, 1, false, 40L));
+		assertFalse(RadioOpenAlMixer.shouldStartOpenAlSource(false, 2, false, 80L));
+		assertTrue(RadioOpenAlMixer.shouldStartOpenAlSource(false, 3, false, 80L));
+		assertTrue(RadioOpenAlMixer.shouldStartOpenAlSource(false, 1, true, 0L));
+		assertTrue(RadioOpenAlMixer.shouldStartOpenAlSource(false, 1, false, RadioOpenAlMixer.START_WAIT_TIMEOUT_MS));
+		assertFalse(RadioOpenAlMixer.shouldStartOpenAlSource(true, 3, true, 200L));
+
+		// FM capture quieting: locked carrier has noticeably cleaner noise floor than empty open-squelch channel.
+		RadioDspChain idleDsp = new RadioDspChain(1234L);
+		RadioDspChain lockedDsp = new RadioDspChain(1234L);
+		float[] idleBuf = new float[640];
+		float[] lockedBuf = new float[640];
+		idleDsp.processFrame(idleBuf, SpeakerProfile.CAB_SPEAKER, 0.0f, 0.0f, 0.0f, false, 0.0);
+		lockedDsp.processFrame(lockedBuf, SpeakerProfile.CAB_SPEAKER, 0.90f, 0.0f, 0.0f, false, 0.0);
+		assertTrue(rms(lockedBuf) < rms(idleBuf) * 0.55,
+			"locked FM carrier must quiet background hiss floor: locked=" + rms(lockedBuf) + " idle=" + rms(idleBuf));
 	}
 
 	@Test

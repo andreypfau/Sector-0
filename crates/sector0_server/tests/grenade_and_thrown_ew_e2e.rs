@@ -1694,7 +1694,13 @@ fn thrown_ew_jammer_sticks_magnetically_to_abrams_and_deploys_on_ground() {
         "expected throw aimed high onto Abrams to stick magnetically onto turret bone, got `{}`",
         mounted.attach_bone
     );
-    assert!((mounted.radius_m - 65.0).abs() < 1e-3);
+    let expected_vehicle_radius =
+        sector0_radio::EwJamMode::UavOnly.effective_radius_m(PlacementMode::VehicleMounted);
+    assert!(
+        (mounted.radius_m - expected_vehicle_radius).abs() < 1e-3,
+        "expected VehicleMounted UavOnly radius {expected_vehicle_radius}, got {}",
+        mounted.radius_m
+    );
     assert!(
         mounted.battery_ratio < 0.0,
         "vehicle generator power expected"
@@ -1792,7 +1798,13 @@ fn thrown_ew_jammer_sticks_magnetically_to_abrams_and_deploys_on_ground() {
         .iter()
         .find(|j| j.placement_mode == PlacementMode::GroundDeployed as u8)
         .expect("GroundDeployed jammer present");
-    assert!((ground_j.radius_m - 55.0).abs() < 1e-3);
+    let expected_ground_radius =
+        sector0_radio::EwJamMode::UavOnly.effective_radius_m(PlacementMode::GroundDeployed);
+    assert!(
+        (ground_j.radius_m - expected_ground_radius).abs() < 1e-3,
+        "expected GroundDeployed UavOnly radius {expected_ground_radius}, got {}",
+        ground_j.radius_m
+    );
     assert!(ground_j.battery_ratio > 0.0 && ground_j.battery_ratio <= 1.0);
     assert!(ground_j.active);
 

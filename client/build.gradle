@@ -49,6 +49,14 @@ processResources {
 		into "assets/sector0/uav"
 		exclude "**/*.bbmodel"
 	}
+
+	from(file("../assets/equipment/tactical_radio/tactical_radio.png")) {
+		into "assets/sector0/textures/item"
+	}
+
+	from(file("../assets/equipment/ew_jammer_dome/ew_jammer_dome.png")) {
+		into "assets/sector0/textures/item"
+	}
 }
 
 tasks.withType(JavaCompile).configureEach {

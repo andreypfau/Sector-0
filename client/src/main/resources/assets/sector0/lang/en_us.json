@@ -31,5 +31,8 @@
   "key.sector0.uav_camera_feed": "Enter / Exit UAV Live Camera",
   "key.sector0.uav_prev": "Previous Active UAV",
   "key.sector0.uav_next": "Next Active UAV",
-  "key.sector0.uav_payload_drop": "UAV Payload Drop / Manual Detonate"
+  "key.sector0.uav_payload_drop": "UAV Payload Drop / Manual Detonate",
+  "item.sector0.tactical_radio": "Tactical Radio",
+  "item.sector0.ew_jammer_dome": "EW Jammer Dome",
+  "itemGroup.sector0.equipment": "Sector-0: Equipment"
 }

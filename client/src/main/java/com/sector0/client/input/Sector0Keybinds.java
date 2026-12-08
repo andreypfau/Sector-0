@@ -167,12 +167,15 @@ public final class Sector0Keybinds {
 	private static boolean cachedHoldingEwJammer;
 	private static boolean cachedHoldingTacticalRadio;
 	private static boolean cachedAimingVehicleForEwMount;
+	private static VehicleMountHit cachedEwMountHit;
+	private static double[] cachedEwGroundHitPos;
 	private static int cachedTargetWorldJammerId = -1;
 	private static boolean grenadePinActive;
 	private static String activeGrenadeId;
 	private static float grenadePinElapsedS;
 	private static boolean grenadeCooked;
 	private static boolean grenadePendingCook;
+	private static EwJammerEntry cachedAimedWorldJammer;
 
 	private Sector0Keybinds() {
 	}
@@ -286,8 +289,20 @@ public final class Sector0Keybinds {
 		return cachedHoldingEwJammer && cachedAimingVehicleForEwMount;
 	}
 
+	public static VehicleMountHit ewMountHit() {
+		return cachedHoldingEwJammer ? cachedEwMountHit : null;
+	}
+
+	public static double[] ewGroundHitPos() {
+		return cachedHoldingEwJammer ? cachedEwGroundHitPos : null;
+	}
+
 	public static int targetWorldJammerId() {
 		return cachedTargetWorldJammerId;
+	}
+
+	public static EwJammerEntry aimedWorldJammer() {
+		return cachedAimedWorldJammer;
 	}
 
 	public static KeyMapping radioPttKey() {
@@ -613,7 +628,9 @@ public final class Sector0Keybinds {
 
 		VehicleMountHit ewMountHit = null;
 		boolean validEwGroundHit = false;
+		double[] ewGroundHitPos = null;
 		int targetWorldJammerId = -1;
+		EwJammerEntry aimedWorldJammerEntry = null;
 		if (!seatedBefore && !incapacitated) {
 			BlockHitResult shortClip = client.level.clip(
 				new ClipContext(eyePos, eyePos.add(lookVec.scale(4.2)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
@@ -627,7 +644,8 @@ public final class Sector0Keybinds {
 				RadioInteractionResolver.EW_WORLD_INTERACT_MAX_DIST_M, blockHitDist
 			);
 			if (aimedJammer.isPresent()) {
-				targetWorldJammerId = aimedJammer.get().jammerId();
+				aimedWorldJammerEntry = aimedJammer.get();
+				targetWorldJammerId = aimedWorldJammerEntry.jammerId();
 			}
 			if (holdingEwJammerOnFoot) {
 				ewMountHit = RadioInteractionResolver.resolvePlacementSilhouette(
@@ -642,11 +660,18 @@ public final class Sector0Keybinds {
 					Vec3 gn = Vec3.atLowerCornerOf(shortClip.getDirection().getUnitVec3i());
 					validEwGroundHit = gDist <= RadioInteractionResolver.EW_GROUND_MAX_DIST_M
 						&& gn.y >= RadioInteractionResolver.EW_GROUND_MIN_NORMAL_Y;
+					if (validEwGroundHit) {
+						Vec3 gp = shortClip.getLocation();
+						ewGroundHitPos = new double[] {gp.x, gp.y, gp.z};
+					}
 				}
 			}
 		}
 		cachedAimingVehicleForEwMount = holdingEwJammerOnFoot && ewMountHit != null;
+		cachedEwMountHit = holdingEwJammerOnFoot ? ewMountHit : null;
+		cachedEwGroundHitPos = (holdingEwJammerOnFoot && validEwGroundHit) ? ewGroundHitPos : null;
 		cachedTargetWorldJammerId = targetWorldJammerId;
+		cachedAimedWorldJammer = aimedWorldJammerEntry;
 
 		UavLauncherClientState nearLauncher = (!seatedBefore && !incapacitated)
 			? findNearestFriendlyLauncher(worldState, player, 3.5)

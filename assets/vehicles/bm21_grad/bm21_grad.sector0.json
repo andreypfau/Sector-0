@@ -118,7 +118,7 @@
   "tracks_right": null,
   "wheeled": {
     "root_bone": "wheels",
-    "max_steer_deg": 32.0,
+    "max_steer_deg": 24.0,
     "steer_rate_deg_per_sec": 55.0,
     "min_intact_wheels_to_drive": 4,
     "wheels": [

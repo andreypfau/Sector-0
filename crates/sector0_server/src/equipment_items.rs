@@ -13,7 +13,8 @@ use mcrs_minecraft_engine_item::{
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_item_component::{
-    Count, CustomData, CustomName, Equippable, EquippableSlot, Kind, MaxStackSize,
+    Count, CustomData, CustomName, Equippable, EquippableSlot, ItemModel, ItemName, Kind,
+    MaxStackSize,
 };
 use mcrs_minecraft_item_stack::{ItemStack, NameLookup, NameTable, Prototypes};
 use mcrs_minecraft_item_table::ItemTable;
@@ -244,6 +245,21 @@ pub fn equipment_max_stack_size(item_id: &str) -> u8 {
     lookup_meta(item_id).map_or(1, |meta| meta.max_stack)
 }
 
+pub fn equipment_translation_key(item_id: &str) -> &'static str {
+    match item_id {
+        ITEM_ID_TACTICAL_RADIO => "item.sector0.tactical_radio",
+        ITEM_ID_EW_JAMMER_DOME => "item.sector0.ew_jammer_dome",
+        _ => "item.sector0.tactical_radio",
+    }
+}
+
+pub fn equipment_item_model(item_id: &str) -> ResourceLocation<'static> {
+    match item_id {
+        ITEM_ID_EW_JAMMER_DOME => rl!("sector0:ew_jammer_dome"),
+        _ => rl!("sector0:tactical_radio"),
+    }
+}
+
 fn default_proxy_kind(item_id: &str) -> Kind {
     lookup_meta(item_id).map_or(Kind(PROXY_KIND_TACTICAL_RADIO), |meta| {
         Kind(meta.fallback_kind)
@@ -278,8 +294,17 @@ fn build_equipment_template(
     nbt.put_string(SECTOR0_ITEM_TAG_KEY, canonical.to_owned());
     let mut template = mcrs_minecraft_item_component::ItemTemplate::new(kind, clamped_count)
         .set(CustomData(nbt))
-        .set(MaxStackSize(i32::from(max_stack)))
-        .set(CustomName(Text::text(equipment_display_name(canonical))));
+        .set(MaxStackSize(i32::from(max_stack)));
+    if canonical == ITEM_ID_TACTICAL_RADIO || canonical == ITEM_ID_EW_JAMMER_DOME {
+        template = template
+            .set(ItemName(Text::translate(
+                equipment_translation_key(canonical),
+                Vec::new(),
+            )))
+            .set(ItemModel::from_static(equipment_item_model(canonical)));
+    } else {
+        template = template.set(CustomName(Text::text(equipment_display_name(canonical))));
+    }
     if canonical == ITEM_ID_FPV_GOGGLES {
         template = template.set(Equippable::new(EquippableSlot::Head));
     }
@@ -921,11 +946,13 @@ type UninitializedPlayerQuery<'w, 's> = Query<
     (With<Player>, Without<SpawnedEquipmentGranted>),
 >;
 
-/// Auto-grants `tactical_radio` into hotbar slot `0` once per player join when inventory is ready.
+/// Auto-grants `tactical_radio` into hotbar slot `0` once per player join when inventory is ready,
+/// and upgrades any legacy persisted Sector-0 equipment stack missing its `ItemModel` component.
 pub fn auto_grant_spawned_equipment(
     mut commands: Commands,
     players: UninitializedPlayerQuery<'_, '_>,
     custom_data: Query<&CustomData>,
+    item_models: Query<&ItemModel>,
     table: Option<Res<ItemTable>>,
     vanilla_requests: Option<Res<VanillaInventoryRequests>>,
     fallback_source: Option<Res<EquipmentRequestSource>>,
@@ -939,6 +966,30 @@ pub fn auto_grant_spawned_equipment(
         let (Some(slots), Some(_holders)) = (slots, holders) else {
             continue;
         };
+        for idx in 0..MAIN_INVENTORY_SLOTS {
+            let Some(stack_ent) = slots.get(usize::from(idx)) else {
+                continue;
+            };
+            let Some(eq_id) = custom_data
+                .get(stack_ent)
+                .ok()
+                .and_then(stack_equipment_id_from_custom_data)
+            else {
+                continue;
+            };
+            if item_models.get(stack_ent).is_err() {
+                let _ = place_equipment_in_slot(
+                    player,
+                    eq_id,
+                    idx,
+                    game_mode,
+                    Some(table),
+                    vanilla_present,
+                    fallback,
+                    &mut commands,
+                );
+            }
+        }
         let _ = give_equipment_item(
             player,
             ITEM_ID_TACTICAL_RADIO,

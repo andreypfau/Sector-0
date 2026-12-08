@@ -759,8 +759,8 @@ public final class EquipmentWorldRenderer {
 			: 0.74f;
 		float vol01 = radioState != null ? Math.clamp(radioState.handheldVol(), 0.0f, 1.0f) : 0.75f;
 
-		motions.put("btn_power_side", new BoneMotion(powerOn ? 0.35f : 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
-		motions.put("btn_ptt_side", new BoneMotion(tx ? -0.30f : 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+		motions.put("btn_power_side", new BoneMotion(powerOn ? 0.12f : 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+		motions.put("btn_ptt_side", new BoneMotion(tx ? -0.12f : 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
 		motions.put("knob_freq", new BoneMotion(0.0f, 0.0f, 0.0f, 0.0f, freqNorm * (float) (Math.PI * 6.0), 0.0f));
 		motions.put("knob_vol", new BoneMotion(0.0f, 0.0f, 0.0f, 0.0f, (-135.0f + vol01 * 270.0f) * (float) Math.PI / 180.0f, 0.0f));
 		double tSec = (nowMs & 0xFFFFFL) * 0.001;

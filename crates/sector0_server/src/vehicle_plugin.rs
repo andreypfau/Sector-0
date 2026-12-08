@@ -109,7 +109,8 @@ const ABRAMS_SPEC_FALLBACK: &str =
     include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json");
 const ABRAMS_GEO_FALLBACK: &str =
     include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.geo.json");
-const SEAT_ENTER_OBB_REACH_M: f64 = 3.5;
+const SEAT_ENTER_OBB_REACH_M: f64 = 2.95;
+const CAB_DOOR_ENTER_REACH_M: f64 = 2.25;
 const FIXED_TICK_DT_S: f32 = 0.05;
 const PLAYER_EYE_HEIGHT_M: f64 = 1.62;
 const PLAYER_HALF_WIDTH_M: f32 = 0.30;
@@ -2257,8 +2258,17 @@ pub(crate) fn find_safe_exit_position(
     tick_broken: &HashSet<[i32; 3]>,
 ) -> DVec3 {
     let half = vehicle_hull_half_extents_m(spec);
-    let rot = v.chassis.rotation();
-    let side_off = half.x + 1.1;
+    let tipped = v.chassis.roll_rad.abs() > 0.70;
+    let rot = if tipped {
+        glam::Quat::from_rotation_y(v.chassis.yaw_rad)
+    } else {
+        v.chassis.rotation()
+    };
+    let side_off = if tipped {
+        half.x.max(half.y) + 1.45
+    } else {
+        half.x + 1.1
+    };
     let end_off = half.z + 1.1;
     let seat_def = spec.seats.iter().find(|s| s.id == seat_id);
     let is_cab = seat_def.is_some_and(|s| s.parent_bone == "cab");
@@ -2862,6 +2872,7 @@ pub(crate) fn process_vehicle_client_packets(
                 }
                 if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity)
                     && !v.damage.knocked_out
+                    && (!msg.deploy || v.chassis.roll_rad.abs() <= 0.95)
                     && let Some(spec) = catalog.get(&v.spec_id)
                     && spec
                         .deploy
@@ -3828,11 +3839,29 @@ fn handle_seat_action(
             let rel = (player_pos_g - v.chassis.pos).as_vec3();
             let p_local = inv_rot * rel;
 
-            let obb_min = glam::Vec3::new(-half.x, 0.0, -half.z);
-            let obb_max = glam::Vec3::new(half.x, 2.4, half.z);
+            let (obb_min, obb_max, max_reach_m) = if seat_def.parent_bone == "cab" {
+                let units_per_meter =
+                    if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
+                        spec.units_per_meter
+                    } else {
+                        16.0
+                    };
+                let seat_z = seat_def.seat_pos[2] / units_per_meter;
+                (
+                    glam::Vec3::new(-half.x, 0.0, (seat_z - 1.05).max(-half.z)),
+                    glam::Vec3::new(half.x, 2.35, (seat_z + 1.05).min(half.z)),
+                    CAB_DOOR_ENTER_REACH_M,
+                )
+            } else {
+                (
+                    glam::Vec3::new(-half.x, 0.0, -half.z),
+                    glam::Vec3::new(half.x, 2.4, half.z),
+                    SEAT_ENTER_OBB_REACH_M,
+                )
+            };
             let closest_local = p_local.clamp(obb_min, obb_max);
             let surface_dist = f64::from((p_local - closest_local).length());
-            if surface_dist > SEAT_ENTER_OBB_REACH_M {
+            if surface_dist > max_reach_m {
                 return;
             }
 
@@ -5060,6 +5089,12 @@ pub fn step_vehicles(
                 v.repair_elapsed_s += dt;
                 if v.repair_elapsed_s >= v.repair_duration_s {
                     v.damage.repair_damaged_modules();
+                    if v.chassis.roll_rad.abs() > 0.85 {
+                        v.chassis.roll_rad = 0.0;
+                        v.chassis.pitch_rad = 0.0;
+                        v.chassis.angular_vel = glam::Vec3::ZERO;
+                        v.chassis.pos.y += 0.35;
+                    }
                     v.repair_active = false;
                     v.repair_elapsed_s = 0.0;
                     v.repair_duration_s = 0.0;
@@ -5080,10 +5115,15 @@ pub fn step_vehicles(
             && horiz_speed < 0.5
         {
             let broken = v.damage.damaged_repairable_count();
-            if broken > 0 {
+            let tipped = v.chassis.roll_rad.abs() > 0.85;
+            if broken > 0 || tipped {
                 v.repair_active = true;
                 v.repair_elapsed_s = 0.0;
-                v.repair_duration_s = (10.0 + broken as f32 * 4.0).clamp(10.0, 26.0);
+                v.repair_duration_s = if broken > 0 {
+                    (10.0 + broken as f32 * 4.0).clamp(10.0, 26.0)
+                } else {
+                    6.0
+                };
                 send_crew_voice(
                     &mut packets,
                     &crew_sessions,
@@ -5132,7 +5172,7 @@ pub fn step_vehicles(
             && v.chassis.vel.length_squared() < 1e-4
             && v.chassis.angular_vel.length_squared() < 1e-4
             && v.chassis.pitch_rad.abs() < 0.08
-            && v.chassis.roll_rad.abs() < 0.08
+            && (v.chassis.roll_rad.abs() < 0.08 || v.chassis.roll_rad.abs() > 1.35)
             && v.chassis.shift_timer_s <= 0.0
             && v.chassis.turbine_spool <= 0.001
             && v.chassis.rpm <= 760.0
@@ -5879,7 +5919,13 @@ pub fn step_vehicles(
                 .barrel_heat
                 .get(idx)
                 .is_some_and(BarrelHeatState::can_fire);
-            if v.repair_active || !wants_fire || !can_fire || !ready_cd || !ready_heat {
+            if v.repair_active
+                || v.chassis.roll_rad.abs() > 0.95
+                || !wants_fire
+                || !can_fire
+                || !ready_cd
+                || !ready_heat
+            {
                 continue;
             }
             if w.role.is_primary() {

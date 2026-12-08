@@ -288,7 +288,7 @@ public final class RadioUdpClient implements AutoCloseable {
 
 			long plcSeq = nextExpectedSeq++;
 			DecodedAudioFrame ref = lastMeta != null ? lastMeta : frames.get(firstKey);
-			short[] plcPcm = synthesizeShortStaticPlc();
+			short[] plcPcm = synthesizeShortStaticPlc(lastMeta != null ? lastMeta.pcm640() : null);
 			return new DecodedAudioFrame(
 				plcSeq,
 				plcPcm,
@@ -309,9 +309,10 @@ public final class RadioUdpClient implements AutoCloseable {
 			return frames.isEmpty();
 		}
 
-		private short[] synthesizeShortStaticPlc() {
+		private short[] synthesizeShortStaticPlc(short[] prevPcm) {
 			short[] out = new short[ImaAdpcmCodec.FRAME_SAMPLES];
 			float prev = 0.0f;
+			boolean hasPrev = prevPcm != null && prevPcm.length == out.length;
 			for (int i = 0; i < out.length; i++) {
 				long x = noiseRng;
 				x ^= x << 13;
@@ -319,11 +320,12 @@ public final class RadioUdpClient implements AutoCloseable {
 				x ^= x << 17;
 				noiseRng = x == 0L ? 1L : x;
 				float white = (((x >>> 16) & 0xFFFF) / 32768.0f) - 1.0f;
-				// Gentle pink tilt + smooth attack/decay burst over first ~20 ms so gaps sound like natural RF static.
-				prev = prev * 0.55f + white * 0.45f;
+				prev = prev * 0.65f + white * 0.35f;
 				double t = i / (double) out.length;
-				double env = Math.sin(Math.min(1.0, t * 4.0) * (Math.PI * 0.5)) * Math.exp(-3.8 * t);
-				out[i] = (short) Math.clamp(Math.round(prev * 1900.0 * env), Short.MIN_VALUE, Short.MAX_VALUE);
+				double env = Math.sin(Math.min(1.0, t * 4.0) * (Math.PI * 0.5)) * Math.exp(-3.4 * t);
+				double tail = hasPrev ? prevPcm[out.length - 1 - i] * 0.38 * Math.exp(-4.2 * t) : 0.0;
+				double sample = tail + prev * 950.0 * env;
+				out[i] = (short) Math.clamp(Math.round(sample), Short.MIN_VALUE, Short.MAX_VALUE);
 			}
 			return out;
 		}

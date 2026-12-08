@@ -353,6 +353,7 @@ pub(crate) fn step_wheeled_chassis(
             0.0
         };
 
+        let is_tipped = roll_abs > 1.05;
         let v_fwd = vel_vec.dot(fwd);
         let right_horiz = Vec3::new(right.x, 0.0, right.z).normalize_or_zero();
         let v_lat = vel_vec.dot(right_horiz);
@@ -360,7 +361,7 @@ pub(crate) fn step_wheeled_chassis(
         // Ackermann steering angle with high-speed falloff; updates even at standstill so front wheels turn visibly.
         let speed_ratio = (v_fwd.abs() / max_fwd_nom.max(0.5)).clamp(0.0, 1.0);
         let max_steer_v = max_steer_0 * (1.0 - 0.58 * speed_ratio);
-        let target_steer = steer * max_steer_v;
+        let target_steer = if is_tipped { 0.0 } else { steer * max_steer_v };
         let max_steer_step = steer_rate * dt_sub;
         let steer_delta =
             (target_steer - state.steer_angle_rad).clamp(-max_steer_step, max_steer_step);
@@ -368,7 +369,7 @@ pub(crate) fn step_wheeled_chassis(
             (state.steer_angle_rad + steer_delta).clamp(-max_steer_0, max_steer_0);
 
         let mut f_long_kn = 0.0_f32;
-        if grounded_total > 0 {
+        if grounded_total > 0 && !is_tipped {
             if effective_brake {
                 let brake_decel = if !can_drive || modifiers.movement_locked {
                     10.0
@@ -427,10 +428,34 @@ pub(crate) fn step_wheeled_chassis(
             }
         }
 
-        // Lateral tire grip capped by surface mu_lat * normal load.
-        let f_lat_kn = if grounded_total > 0 {
-            let max_lat_stop = v_lat.abs() * mass / dt_sub;
-            -v_lat.signum() * max_lat_stop.min(mass * 9.81 * avg_mu_lat * traction_grip)
+        // Progressive lateral tire grip: crisp tracking at low slip, real rear-skid slide at high slip.
+        let mu_lat_eff = if v_lat.abs() > 1.8 {
+            avg_mu_lat * (0.72 + 0.28 * (1.8 / v_lat.abs()).min(1.0))
+        } else {
+            avg_mu_lat
+        };
+        let brake_skid_drop = if effective_brake && steer.abs() > 0.35 && v_fwd.abs() > 7.0 {
+            0.78
+        } else {
+            1.0
+        };
+        // Lateral grip keeps full normal weight transfer onto the outer wheels while rolling on one side
+        // (until tipped onto the hull flank), whereas engine drive traction stays attenuated.
+        let lat_tire_grip = if grounded_total == 0 || is_tipped {
+            0.0
+        } else if both_sides_grounded {
+            (grounded_total as f32 / 3.0).clamp(0.75, 1.0)
+        } else {
+            (grounded_total as f32 / 3.0).clamp(0.75, 1.0) * state.roll_rad.cos().clamp(0.35, 1.0)
+        };
+        let f_lat_kn = if grounded_total > 0 && !is_tipped {
+            let max_lat_cap = mass * 9.81 * mu_lat_eff * brake_skid_drop * lat_tire_grip;
+            let raw_lat = if v_lat.abs() < 0.35 {
+                v_lat.abs() * mass / dt_sub
+            } else {
+                v_lat.abs() * mass * 5.2
+            };
+            -v_lat.signum() * raw_lat.min(max_lat_cap)
         } else {
             0.0
         };
@@ -443,60 +468,103 @@ pub(crate) fn step_wheeled_chassis(
         let f_traction_world = traction_fwd * f_long_kn + right_horiz * f_lat_kn;
         force_world += f_traction_world;
 
-        if grounded_total > 0 {
+        // Tipped-over side-hull sliding friction so a rolled truck skids smoothly to a halt on its side.
+        if is_tipped {
+            let horiz_vel = Vec3::new(vel_vec.x, 0.0, vel_vec.z);
+            let h_spd = horiz_vel.length();
+            if h_spd > 1e-4 {
+                let stop_mag = (h_spd * mass / dt_sub).min(mass * 9.81 * 0.58);
+                force_world -= (horiz_vel / h_spd) * stop_mag;
+            }
+        }
+
+        if grounded_total > 0 && !is_tipped {
             let lever_scale = if modifiers.movement_locked {
                 1.0 / deploy_damping_mult.max(1.0)
             } else {
                 1.0
             };
-            torque_world += (-up * (CG_HEIGHT_M * lever_scale)).cross(f_traction_world);
+            // Real MLRS roll physics: stable on normal turns (|v_lat| <= 2.0 m/s), while a deep
+            // sideways skid / Scandinavian flick trips the tall launcher over its outer tires even on grass/dirt.
+            let f_long_world = traction_fwd * f_long_kn;
+            let f_lat_world = right_horiz * f_lat_kn;
+            let trip_extra = ((v_lat.abs() - 2.0) / 2.2).clamp(0.0, 1.0);
+            let f_trip_world = if trip_extra > 0.0 {
+                -right_horiz * (v_lat.signum() * mass * 9.81 * lat_tire_grip * 0.62 * trip_extra)
+            } else {
+                Vec3::ZERO
+            };
+            torque_world += (-up * (CG_HEIGHT_M * lever_scale)).cross(f_long_world)
+                + (-up * (1.10 * lever_scale)).cross(f_lat_world)
+                + (-up * (1.55 * lever_scale)).cross(f_trip_world);
         }
 
-        // Ackermann yaw response — strictly NO neutral steer at |v_fwd| < 0.05 m/s.
+        // Ackermann yaw response — strictly NO neutral steer at |v_fwd| < 0.05 m/s; allows rear-axle
+        // oversteer / drift breakaway when pushed hard above lateral grip at high speed or under braking.
         let current_yaw_rate = state.angular_vel.dot(up);
         let at_standstill = v_fwd.abs() < STANDSTILL_SPEED_EPS_MPS;
-        let target_yaw_rate = if grounded_total > 0 && !modifiers.movement_locked && !at_standstill
-        {
-            let eff_steer = (state.steer_angle_rad + effective_pull_rad)
-                .clamp(-max_steer_0 * 1.25, max_steer_0 * 1.25);
-            let lat_grip_scale = (avg_mu_lat / 0.75).clamp(0.45, 1.0);
-            let raw_omega = -(v_fwd / wheelbase_m) * eff_steer.tan() * lat_grip_scale;
-            let max_lat_omega = (avg_mu_lat * 9.81) / v_fwd.abs().max(0.5);
-            raw_omega.clamp(-max_lat_omega, max_lat_omega)
-        } else {
-            0.0
-        };
+        let target_yaw_rate =
+            if grounded_total > 0 && !modifiers.movement_locked && !at_standstill && !is_tipped {
+                let eff_steer = (state.steer_angle_rad + effective_pull_rad)
+                    .clamp(-max_steer_0 * 1.25, max_steer_0 * 1.25);
+                let lat_grip_scale = (avg_mu_lat / 0.75).clamp(0.45, 1.0);
+                let raw_omega = -(v_fwd / wheelbase_m) * eff_steer.tan() * lat_grip_scale;
+                let base_lat_omega = (avg_mu_lat * 9.81) / v_fwd.abs().max(0.5);
+                let oversteer_mult = if effective_brake && steer.abs() > 0.35 && v_fwd.abs() > 7.0 {
+                    1.45
+                } else if (v_fwd * raw_omega).abs() > avg_mu_lat * 9.81 * 1.05 && v_fwd.abs() > 11.0
+                {
+                    1.28
+                } else {
+                    1.0
+                };
+                let max_lat_omega = base_lat_omega * oversteer_mult;
+                raw_omega.clamp(-max_lat_omega, max_lat_omega)
+            } else {
+                0.0
+            };
 
-        let yaw_gain = if grounded_total > 0 {
+        let yaw_gain = if grounded_total > 0 && !is_tipped {
             let gain_mult = if at_standstill { 12.0 } else { 6.5 };
             hull.inertia_local.y * gain_mult * grounded_frac
+        } else if is_tipped {
+            hull.inertia_local.y * 2.5
         } else {
             0.0
         };
         torque_world += up * ((target_yaw_rate - current_yaw_rate) * yaw_gain);
 
-        // Passive pitch/roll damping (scaled by deploy_damping_mult) + righting moment.
+        // Passive pitch/roll damping + realistic sway-bar stability below tipping angle (~32 deg)
+        // transitioning to real overturning gravity moment past the CG balance point (~35 deg).
         let ang_local = rot.inverse() * state.angular_vel;
-        let mut righting_roll_torque = 0.0_f32;
-        if grounded_total > 0 && !both_sides_grounded && state.roll_rad.abs() > 0.12 {
-            let excess_roll = state.roll_rad.abs() - 0.12;
-            let righting_k = hull.inertia_local.z * (4.2 + excess_roll * 7.5);
-            righting_roll_torque = -state.roll_rad.signum() * excess_roll * righting_k;
-        } else if grounded_total > 0 && state.roll_rad.abs() > 0.42 {
-            let excess_roll = state.roll_rad.abs() - 0.42;
-            righting_roll_torque =
-                -state.roll_rad.signum() * excess_roll * hull.inertia_local.z * 6.5;
+        let mut roll_stability_torque = 0.0_f32;
+        if grounded_total > 0 && !is_tipped && roll_abs <= 0.56 {
+            if !both_sides_grounded && roll_abs > 0.14 {
+                let excess_roll = roll_abs - 0.14;
+                let sway_k = hull.inertia_local.z * 2.4;
+                roll_stability_torque = -state.roll_rad.signum() * excess_roll * sway_k;
+            }
+        } else if roll_abs > 0.60 && roll_abs < 1.50 {
+            // Past CG-over-wheel tipping point: gravity pulls the tall MLRS smoothly over onto its side.
+            let over_frac = ((roll_abs - 0.60) / 0.90).clamp(0.0, 1.0);
+            let grav_overturn = mass * 9.81 * 0.52 * roll_abs.sin() * (0.35 + 0.65 * over_frac);
+            roll_stability_torque = state.roll_rad.signum() * grav_overturn;
         }
-        let roll_damp_mult = if !both_sides_grounded && state.roll_rad.abs() > 0.20 {
-            2.4
+        let roll_damp_mult = if is_tipped {
+            3.6
+        } else if !both_sides_grounded && roll_abs > 0.22 {
+            1.35
         } else {
             0.75
         };
         let damp_local = Vec3::new(
-            -ang_local.x * hull.inertia_local.x * 0.75 * deploy_damping_mult,
+            -ang_local.x
+                * hull.inertia_local.x
+                * (if is_tipped { 2.4 } else { 0.75 })
+                * deploy_damping_mult,
             0.0,
             -ang_local.z * hull.inertia_local.z * roll_damp_mult * deploy_damping_mult
-                + righting_roll_torque,
+                + roll_stability_torque,
         );
         torque_world += rot * damp_local;
 
@@ -527,7 +595,7 @@ pub(crate) fn step_wheeled_chassis(
         let (yaw_next, pitch_next, roll_next) = q_next.to_euler(EulerRot::YXZ);
         state.yaw_rad = yaw_next;
         state.pitch_rad = pitch_next.clamp(-1.15, 1.15);
-        let clamped_roll = roll_next.clamp(-0.68, 0.68);
+        let clamped_roll = roll_next.clamp(-1.60, 1.60);
         if (clamped_roll - roll_next).abs() > 1e-4 {
             let mut local_w = q_next.inverse() * state.angular_vel;
             if local_w.z * roll_next.signum() > 0.0 {
@@ -545,6 +613,7 @@ pub(crate) fn step_wheeled_chassis(
             rear_wheel_z,
             travel_up_m,
             dt_sub,
+            true,
             world,
         );
 
@@ -610,6 +679,7 @@ fn step_bare_hull(
             hull.half_l * 0.65,
             0.0,
             dt_sub,
+            true,
             world,
         );
     }

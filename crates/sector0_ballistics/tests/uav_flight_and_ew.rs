@@ -522,17 +522,32 @@ fn ew_signal_fiber_immunity_radio_tier5_and_armor_faraday_cut() {
     assert_eq!(fiber_res.jammer_intensity_01, 0.0);
     assert_eq!(fiber_res.signal_tier, 1);
 
-    // 2) Radio FPV at 15 m from active EW jammer -> link_q < 0.05 (Tier 5).
-    let j_at_15m = compute_uav_jamming(DVec3::new(15.0, 2.0, 0.0), 1, &[jammer], |_, _| 0);
+    // 2) Radio FPV inside active EW jammer dome (12 m horizontal / 35 m overhead under 3x upward reach) -> link_q < 0.05 (Tier 5).
+    let j_at_12m = compute_uav_jamming(DVec3::new(12.0, 2.0, 0.0), 1, &[jammer], |_, _| 0);
     let radio_res = compute_uav_link_quality(&UavLinkQuery::from_spec(
-        &fpv, 500.0, 0, false, false, false, j_at_15m,
+        &fpv, 500.0, 0, false, false, false, j_at_12m,
     ));
     assert!(
         radio_res.link_q < 0.05,
-        "Radio FPV at 15 m from active EW jammer must have link_q < 0.05, got {}",
+        "Radio FPV at 12 m from active EW jammer must have link_q < 0.05, got {}",
         radio_res.link_q
     );
     assert_eq!(radio_res.signal_tier, 5);
+    let j_overhead_35m = compute_uav_jamming(DVec3::new(0.0, 37.0, 0.0), 1, &[jammer], |_, _| 0);
+    let radio_overhead = compute_uav_link_quality(&UavLinkQuery::from_spec(
+        &fpv,
+        500.0,
+        0,
+        false,
+        false,
+        false,
+        j_overhead_35m,
+    ));
+    assert!(
+        radio_overhead.link_q < 0.05,
+        "Radio FPV 35 m overhead (3x upward dome) must have link_q < 0.05, got {}",
+        radio_overhead.link_q
+    );
 
     // 3) operator_enclosed_in_armor == true cuts S_ctrl by 45% (multiplies by 0.55).
     let s_open = compute_operator_signal_strength(500.0, fpv.radio_range_m, 2, false);

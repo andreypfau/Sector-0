@@ -42,9 +42,10 @@ import org.joml.Vector3f;
 /**
  * Hardware-accelerated RenderPearl 3D Picture-in-Picture renderer for {@link TacticalRadioScreen}.
  * Drives procedural bone rotations ({@code knob_freq}, {@code knob_vol}, damped spring {@code antenna}),
- * inward Bedrock-sign button travel ({@code btn_power_side +0.35 u X}, {@code btn_ptt_side -0.30 u X},
- * front keypad {@code +0.25 u Z}), emissive {@code led_status}, hover rim highlight, and exact shared
- * orthographic projection helpers for Z-ordered bone hit-testing and live {@code screen_glass} LCD alignment.
+ * inward Bedrock-sign button travel ({@code btn_power_side +0.12 u X}, {@code btn_ptt_side -0.12 u X},
+ * front keypad {@code +0.07 u Z}, all staying proudly outside the housing wall), emissive {@code led_status},
+ * hover rim highlight, and exact shared orthographic projection helpers for Z-ordered bone hit-testing
+ * and live {@code screen_glass} LCD alignment.
  */
 public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<TacticalRadioPipRenderer.TacticalRadioPipState> {
 	public static final String BONE_BODY = "body";
@@ -74,7 +75,8 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 	// Studio 3-point lighting in view space (+X right, +Y up, +Z toward viewer).
 	private static final Vector3f KEY_LIGHT = new Vector3f(-0.42f, 0.68f, 0.60f).normalize();
 	private static final Vector3f FILL_LIGHT = new Vector3f(0.64f, 0.22f, 0.73f).normalize();
-	private static final float TARGET_VIEWPORT_HEIGHT_FRAC = 0.68f;
+	// Scale & orbit anchor on the radio chassis + knobs (excluding the tall whip antenna) so the body is large & readable.
+	private static final float TARGET_BODY_VIEWPORT_HEIGHT_FRAC = 0.58f;
 	private static final float HOVER_RIM_INFLATE_GEO = 0.048f;
 	private static final int HOVER_RIM_ARGB = 0xFFFFCA58;
 
@@ -140,7 +142,7 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 			ScreenRectangle scissorArea,
 			ScreenRectangle bounds
 		) {
-			this(radioPose, 0.0f, 0.02f, 1.0f, x0, y0, x1, y1, scale, scissorArea, bounds);
+			this(radioPose, 0.0f, TacticalRadioScreen.CENTER_OFFSET_Y, 1.0f, x0, y0, x1, y1, scale, scissorArea, bounds);
 		}
 
 		public TacticalRadioPipState(
@@ -153,7 +155,7 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 			ScreenRectangle scissorArea
 		) {
 			this(
-				radioPose, 0.0f, 0.02f, 1.0f, x0, y0, x1, y1, scale, scissorArea,
+				radioPose, 0.0f, TacticalRadioScreen.CENTER_OFFSET_Y, 1.0f, x0, y0, x1, y1, scale, scissorArea,
 				PictureInPictureRenderState.getBounds(x0, y0, x1, y1, scissorArea)
 			);
 		}
@@ -310,21 +312,22 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 		float swayRad = (float) Math.toRadians(clampFinite(p.antennaSwayDeg(), -25.0f, 25.0f, 0.0f));
 		motions.put(BONE_ANTENNA, new BoneMotion(0.0f, 0.0f, 0.0f, swayRad * 0.45f, 0.0f, swayRad));
 
-		// btn_power_side sits on -X_geo side -> +0.35 u X pushes inward; btn_ptt_side on +X_geo -> -0.30 u X pushes inward.
-		motions.put(BONE_BTN_POWER_SIDE, new BoneMotion(0.35f * clamp01(p.powerPress01()), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
-		motions.put(BONE_BTN_PTT_SIDE, new BoneMotion(-0.30f * clamp01(p.pttPress01()), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+		// btn_power_side protrudes 0.22 u past -1.34 u wall -> +0.12 u leaves 0.10 u proud (never sinks inside body).
+		// btn_ptt_side protrudes 0.22 u past +1.32 u wall -> -0.12 u leaves 0.10 u proud.
+		motions.put(BONE_BTN_POWER_SIDE, new BoneMotion(0.12f * clamp01(p.powerPress01()), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+		motions.put(BONE_BTN_PTT_SIDE, new BoneMotion(-0.12f * clamp01(p.pttPress01()), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
 
-		// Front keypad buttons sit on -Z_geo face -> +0.25 u Z pushes inward into body.
-		motions.put(BONE_BTN_STEP_MINUS, new BoneMotion(0.0f, 0.0f, 0.25f * clamp01(p.minusPress01()), 0.0f, 0.0f, 0.0f));
-		motions.put(BONE_BTN_STEP_PLUS, new BoneMotion(0.0f, 0.0f, 0.25f * clamp01(p.plusPress01()), 0.0f, 0.0f, 0.0f));
-		motions.put(BONE_BTN_SCAN, new BoneMotion(0.0f, 0.0f, 0.25f * clamp01(p.scanPress01()), 0.0f, 0.0f, 0.0f));
-		motions.put(BONE_BTN_SQUELCH, new BoneMotion(0.0f, 0.0f, 0.25f * clamp01(p.squelchPress01()), 0.0f, 0.0f, 0.0f));
+		// Front keypad buttons protrude 0.12 u past -0.84 u face -> +0.07 u leaves 0.05 u proud.
+		motions.put(BONE_BTN_STEP_MINUS, new BoneMotion(0.0f, 0.0f, 0.07f * clamp01(p.minusPress01()), 0.0f, 0.0f, 0.0f));
+		motions.put(BONE_BTN_STEP_PLUS, new BoneMotion(0.0f, 0.0f, 0.07f * clamp01(p.plusPress01()), 0.0f, 0.0f, 0.0f));
+		motions.put(BONE_BTN_SCAN, new BoneMotion(0.0f, 0.0f, 0.07f * clamp01(p.scanPress01()), 0.0f, 0.0f, 0.0f));
+		motions.put(BONE_BTN_SQUELCH, new BoneMotion(0.0f, 0.0f, 0.07f * clamp01(p.squelchPress01()), 0.0f, 0.0f, 0.0f));
 		return motions;
 	}
 
 	public static float computePipScale(GeoModel geo, int viewportH) {
 		ModelMetrics metrics = computeModelMetrics(geo, EquipmentAssetRegistry.EQUIPMENT_UNITS_PER_METER);
-		return (TARGET_VIEWPORT_HEIGHT_FRAC * Math.max(1, viewportH)) / Math.max(0.1f, metrics.heightM());
+		return (TARGET_BODY_VIEWPORT_HEIGHT_FRAC * Math.max(1, viewportH)) / Math.max(0.1f, metrics.heightM());
 	}
 
 	public static List<ProjectedBoneHit> projectBoneHitboxes(
@@ -335,7 +338,7 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 		int viewportW,
 		int viewportH
 	) {
-		return projectBoneHitboxes(geo, pose, 0.0f, 0.02f, 1.0f, viewportX0, viewportY0, viewportW, viewportH);
+		return projectBoneHitboxes(geo, pose, 0.0f, TacticalRadioScreen.CENTER_OFFSET_Y, 1.0f, viewportX0, viewportY0, viewportW, viewportH);
 	}
 
 	public static List<ProjectedBoneHit> projectBoneHitboxes(
@@ -352,7 +355,7 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 		Objects.requireNonNull(geo, "geo");
 		float uPerM = EquipmentAssetRegistry.EQUIPMENT_UNITS_PER_METER;
 		ModelMetrics metrics = computeModelMetrics(geo, uPerM);
-		float basePipScale = (TARGET_VIEWPORT_HEIGHT_FRAC * Math.max(1, viewportH)) / Math.max(0.1f, metrics.heightM());
+		float basePipScale = (TARGET_BODY_VIEWPORT_HEIGHT_FRAC * Math.max(1, viewportH)) / Math.max(0.1f, metrics.heightM());
 		Map<String, Matrix4f> boneMats = EquipmentWorldRenderer.resolveEquipmentBones(geo, uPerM, buildBoneMotions(pose));
 		Matrix4f sceneMat = buildSceneMatrix(
 			pose, offsetXNorm, offsetYNorm, modelScale,
@@ -451,7 +454,7 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 		}
 		float uPerM = EquipmentAssetRegistry.EQUIPMENT_UNITS_PER_METER;
 		ModelMetrics metrics = computeModelMetrics(geo, uPerM);
-		float basePipScale = (TARGET_VIEWPORT_HEIGHT_FRAC * Math.max(1, viewportH)) / Math.max(0.1f, metrics.heightM());
+		float basePipScale = (TARGET_BODY_VIEWPORT_HEIGHT_FRAC * Math.max(1, viewportH)) / Math.max(0.1f, metrics.heightM());
 		Map<String, Matrix4f> boneMats = EquipmentWorldRenderer.resolveEquipmentBones(geo, uPerM, buildBoneMotions(pose));
 		Matrix4f sceneMat = buildSceneMatrix(
 			pose, offsetXNorm, offsetYNorm, modelScale,
@@ -525,7 +528,7 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 		int viewportW,
 		int viewportH
 	) {
-		return projectScreenGlassQuad(geo, pose, 0.0f, 0.02f, 1.0f, viewportX0, viewportY0, viewportW, viewportH);
+		return projectScreenGlassQuad(geo, pose, 0.0f, TacticalRadioScreen.CENTER_OFFSET_Y, 1.0f, viewportX0, viewportY0, viewportW, viewportH);
 	}
 
 	/**
@@ -546,7 +549,7 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 		Objects.requireNonNull(geo, "geo");
 		float uPerM = EquipmentAssetRegistry.EQUIPMENT_UNITS_PER_METER;
 		ModelMetrics metrics = computeModelMetrics(geo, uPerM);
-		float basePipScale = (TARGET_VIEWPORT_HEIGHT_FRAC * Math.max(1, viewportH)) / Math.max(0.1f, metrics.heightM());
+		float basePipScale = (TARGET_BODY_VIEWPORT_HEIGHT_FRAC * Math.max(1, viewportH)) / Math.max(0.1f, metrics.heightM());
 		Map<String, Matrix4f> boneMats = EquipmentWorldRenderer.resolveEquipmentBones(geo, uPerM, buildBoneMotions(pose));
 		Matrix4f sceneMat = buildSceneMatrix(
 			pose, offsetXNorm, offsetYNorm, modelScale,
@@ -799,7 +802,7 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 	private static Quaternionf buildViewRotation(float yawDeg, float pitchDeg, float rollDeg) {
 		return new Quaternionf()
 			.rotationX((float) Math.PI + (float) Math.toRadians(clampFinite(pitchDeg, -89.0f, 89.0f, 0.0f)))
-			.rotateY((float) Math.PI + (float) Math.toRadians(clampFinite(yawDeg, -180.0f, 180.0f, 0.0f)))
+			.rotateY((float) Math.PI + (float) Math.toRadians(wrapDegrees(yawDeg)))
 			.rotateZ((float) Math.toRadians(clampFinite(rollDeg, -45.0f, 45.0f, 0.0f)));
 	}
 
@@ -807,28 +810,38 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 		return new Matrix3f().rotation(
 			new Quaternionf()
 				.rotationX((float) Math.toRadians(clampFinite(pitchDeg, -89.0f, 89.0f, 0.0f)))
-				.rotateY((float) Math.PI + (float) Math.toRadians(clampFinite(yawDeg, -180.0f, 180.0f, 0.0f)))
+				.rotateY((float) Math.PI + (float) Math.toRadians(wrapDegrees(yawDeg)))
 				.rotateZ((float) Math.toRadians(clampFinite(rollDeg, -45.0f, 45.0f, 0.0f)))
 		);
 	}
 
 	private static ModelMetrics computeModelMetrics(GeoModel geo, float unitsPerMeter) {
 		float invU = 1.0f / Math.max(1.0f, unitsPerMeter);
-		float minY = Float.POSITIVE_INFINITY;
-		float maxY = Float.NEGATIVE_INFINITY;
+		float bodyMinY = Float.POSITIVE_INFINITY;
+		float bodyMaxY = Float.NEGATIVE_INFINITY;
+		float allMinY = Float.POSITIVE_INFINITY;
+		float allMaxY = Float.NEGATIVE_INFINITY;
 		for (GeoBone bone : geo.bones()) {
+			boolean isAntenna = BONE_ANTENNA.equals(bone.name());
 			for (BakedQuad q : bone.quads()) {
 				for (BakedVertex v : q.vertices()) {
 					float y = v.y() * invU;
-					minY = Math.min(minY, y);
-					maxY = Math.max(maxY, y);
+					allMinY = Math.min(allMinY, y);
+					allMaxY = Math.max(allMaxY, y);
+					if (!isAntenna) {
+						bodyMinY = Math.min(bodyMinY, y);
+						bodyMaxY = Math.max(bodyMaxY, y);
+					}
 				}
 			}
 		}
-		if (!Float.isFinite(minY) || !Float.isFinite(maxY) || maxY <= minY) {
-			return new ModelMetrics(0.35f, 0.71f);
+		if (Float.isFinite(bodyMinY) && Float.isFinite(bodyMaxY) && bodyMaxY > bodyMinY) {
+			return new ModelMetrics((bodyMinY + bodyMaxY) * 0.5f, bodyMaxY - bodyMinY);
 		}
-		return new ModelMetrics((minY + maxY) * 0.5f, maxY - minY);
+		if (!Float.isFinite(allMinY) || !Float.isFinite(allMaxY) || allMaxY <= allMinY) {
+			return new ModelMetrics(0.185f, 0.373f);
+		}
+		return new ModelMetrics((allMinY + allMaxY) * 0.5f, allMaxY - allMinY);
 	}
 
 	private static void collectScreenQuads(
@@ -1000,5 +1013,18 @@ public final class TacticalRadioPipRenderer extends PictureInPictureRenderer<Tac
 
 	private static float clampFinite(float v, float min, float max, float fallback) {
 		return Float.isFinite(v) ? Math.clamp(v, min, max) : fallback;
+	}
+
+	private static float wrapDegrees(float deg) {
+		if (!Float.isFinite(deg)) {
+			return 0.0f;
+		}
+		float wrapped = deg % 360.0f;
+		if (wrapped > 180.0f) {
+			wrapped -= 360.0f;
+		} else if (wrapped < -180.0f) {
+			wrapped += 360.0f;
+		}
+		return wrapped;
 	}
 }

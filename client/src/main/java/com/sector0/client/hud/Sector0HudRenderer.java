@@ -18,7 +18,10 @@ import com.sector0.client.hud.XRayProjection.VerdictKind;
 import com.sector0.client.input.BallisticReticleMath;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.Sector0Keybinds;
+import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.input.VehicleInputController;
+import com.sector0.client.input.VehicleInputController.CalloutAction;
+import com.sector0.client.input.VehicleInputController.InteractionCallout;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
@@ -43,6 +46,7 @@ import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
@@ -57,6 +61,7 @@ import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaTelemetryCollector.HudRect;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.radio.RadioClientState;
+import com.sector0.client.radio.RadioInteractionResolver.VehicleMountHit;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -89,6 +94,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import org.joml.Vector3fc;
 
@@ -138,6 +144,76 @@ public final class Sector0HudRenderer {
 	private static long mlrsLastFrameNs;
 	private static OwnHologramCacheKey lastOwnHologramKey;
 	private static SceneData lastOwnHologramScene;
+	private static final CalloutAnchorLatch CALLOUT_ANCHOR_LATCH = new CalloutAnchorLatch();
+
+	/**
+	 * Latches a callout bubble's 3D anchor to the exact spot where the player first looked at the target
+	 * (in vehicle hull-local coordinates when on a vehicle, or world coordinates on ground) so the bubble
+	 * never chases the crosshair/camera until the player looks away onto air and back again.
+	 */
+	static final class CalloutAnchorLatch {
+		private String activeKey;
+		private double[] latchedWorld;
+		private int latchedVehicleId = -1;
+		private float[] latchedHullLocal;
+		private boolean touchedThisFrame;
+
+		void beginFrame() {
+			touchedThisFrame = false;
+		}
+
+		void endFrame() {
+			if (!touchedThisFrame) {
+				clear();
+			}
+		}
+
+		void clear() {
+			activeKey = null;
+			latchedWorld = null;
+			latchedVehicleId = -1;
+			latchedHullLocal = null;
+		}
+
+		double[] resolve(String key, double[] freshWorld, int vehicleId, InterpolatedVehiclePose vehiclePose) {
+			touchedThisFrame = true;
+			if (key == null) {
+				return freshWorld;
+			}
+			if (!key.equals(activeKey) || (latchedWorld == null && latchedHullLocal == null)) {
+				activeKey = key;
+				latchedVehicleId = -1;
+				latchedHullLocal = null;
+				latchedWorld = null;
+				if (freshWorld != null && freshWorld.length == 3
+					&& Double.isFinite(freshWorld[0]) && Double.isFinite(freshWorld[1]) && Double.isFinite(freshWorld[2])) {
+					if (vehicleId >= 0 && vehiclePose != null) {
+						Vector3f rel = new Vector3f(
+							(float) (freshWorld[0] - vehiclePose.x()),
+							(float) (freshWorld[1] - vehiclePose.y()),
+							(float) (freshWorld[2] - vehiclePose.z())
+						);
+						new Quaternionf(vehiclePose.chassisRot()).conjugate().transform(rel);
+						latchedVehicleId = vehicleId;
+						latchedHullLocal = new float[] {rel.x, rel.y, rel.z};
+					} else {
+						latchedWorld = freshWorld.clone();
+					}
+				}
+			}
+			if (latchedHullLocal != null && vehiclePose != null && vehicleId == latchedVehicleId) {
+				Vector3f wOff = vehiclePose.chassisRot().transform(
+					new Vector3f(latchedHullLocal[0], latchedHullLocal[1], latchedHullLocal[2])
+				);
+				return new double[] {
+					vehiclePose.x() + wOff.x,
+					vehiclePose.y() + wOff.y,
+					vehiclePose.z() + wOff.z
+				};
+			}
+			return latchedWorld != null ? latchedWorld : freshWorld;
+		}
+	}
 
 	private record OwnHologramCacheKey(
 		String specId,
@@ -568,6 +644,7 @@ public final class Sector0HudRenderer {
 		if (qaActive) {
 			QaBridgeServer.telemetry().beginHudFrame(screenW, screenH);
 		}
+		CALLOUT_ANCHOR_LATCH.beginFrame();
 
 		Font font = client.font;
 		SeatBinding seat = worldState.localSeat().orElse(null);
@@ -653,8 +730,44 @@ public final class Sector0HudRenderer {
 			);
 		} else if (uavCamActive) {
 			UavHudOverlay.renderActiveUavHud(gfx, client, font, worldState, controller, screenW, screenH, nowMs);
-		} else if (enterPromptText != null && layout.enterPrompt() != null) {
-			renderEnterPrompt(gfx, font, enterPromptText, layout.enterPrompt());
+		} else if (enterPromptText != null) {
+			InteractionCallout callout = controller.enterableCallout(holdTacticalRadio).orElse(null);
+			if (callout != null) {
+				Camera cam = client.gameRenderer != null ? client.gameRenderer.mainCamera() : null;
+				Matrix4f viewProj = (cam != null && cam.isInitialized())
+					? cam.getViewRotationProjectionMatrix(new Matrix4f())
+					: null;
+				double[] freshAnchor = null;
+				InterpolatedVehiclePose targetPose = null;
+				int targetVehId = -1;
+				VehicleClientEntity targetVeh = controller.lookTargetVehicle().orElse(null);
+				if (targetVeh != null) {
+					targetVehId = targetVeh.vehicleId();
+					try {
+						long frameNs = Sector0WorldRenderer.frameTimeNs();
+						VehicleAssets targetAssets = assets.get(targetVeh.specId());
+						targetPose = Sector0WorldRenderer.interpolatePoseNs(targetVeh, targetAssets, frameNs);
+						Vec3 eye = player.getEyePosition();
+						Vec3 look = player.getLookAngle();
+						freshAnchor = VehicleCollisionHelper.computeLookHitPointWorld(
+							eye.x, eye.y, eye.z, look.x, look.y, look.z,
+							targetVeh, targetAssets, targetPose, callout.leftSide(), frameNs
+						).orElse(null);
+					} catch (RuntimeException ignored) {
+					}
+				}
+				String latchKey = callout.cabDoor()
+					? ("veh:" + targetVehId + ":door:" + (callout.leftSide() ? "L" : "R"))
+					: ("veh:" + targetVehId + ":hull");
+				double[] anchorWorld = CALLOUT_ANCHOR_LATCH.resolve(latchKey, freshAnchor, targetVehId, targetPose);
+				renderVehicleCallout(
+					gfx, font, cam, viewProj, anchorWorld,
+					callout.vehicleName(), callout.partLabel(), callout.actions(),
+					0x9956C8E8, "enter_prompt", screenW, screenH
+				);
+			} else if (layout.enterPrompt() != null) {
+				renderEnterPrompt(gfx, font, enterPromptText, layout.enterPrompt());
+			}
 		}
 
 		if (spotState.visible() && layout.spotPill() != null) {
@@ -668,9 +781,10 @@ public final class Sector0HudRenderer {
 		}
 		if (!uavCamActive) {
 			renderEquipmentPromptsAndRadioBadge(
-				gfx, font, layout, activeVehicleSeated, vehicle, optics, nowMs, screenW, screenH
+				gfx, client, font, worldState, assets, controller, layout, activeVehicleSeated, vehicle, optics, nowMs, screenW, screenH
 			);
 		}
+		CALLOUT_ANCHOR_LATCH.endFrame();
 		if (qaActive) {
 			QaBridgeServer.telemetry().endHudFrame();
 		}
@@ -678,7 +792,11 @@ public final class Sector0HudRenderer {
 
 	private static void renderEquipmentPromptsAndRadioBadge(
 		GuiGraphicsExtractor gfx,
+		Minecraft client,
 		Font font,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		VehicleInputController controller,
 		HudLayout layout,
 		boolean activeVehicleSeated,
 		VehicleClientEntity vehicle,
@@ -687,32 +805,86 @@ public final class Sector0HudRenderer {
 		int screenW,
 		int screenH
 	) {
-		int cx = screenW / 2;
-		int cy = screenH / 2;
+		Camera cam = client.gameRenderer != null ? client.gameRenderer.mainCamera() : null;
+		Matrix4f viewProj = (cam != null && cam.isInitialized())
+			? cam.getViewRotationProjectionMatrix(new Matrix4f())
+			: null;
+		String interactKey = (controller != null && controller.cabDoorsKeyLabel() != null && !controller.cabDoorsKeyLabel().isBlank())
+			? controller.cabDoorsKeyLabel()
+			: "F";
 
-		// 1) Minimal cab radio panel [ПКМ] + radio-wave icon when aiming at dashboard faceplate.
+		// 1) World-anchored callout for cab radio panel when aiming at dashboard faceplate in 1P cab.
 		if (activeVehicleSeated && vehicle != null && optics.isFirstPersonCab()
 			&& Sector0Keybinds.isAimingCabRadio(vehicle.vehicleId())) {
-			String keyTxt = "[ПКМ]";
-			int pillW = 20 + font.width(keyTxt);
-			int pillH = 15;
-			int px = cx + 14;
-			int py = cy - 7;
-			gfx.fill(px, py, px + pillW, py + pillH, PILL_ACTIVE_BG);
-			gfx.horizontalLine(px, px + pillW - 1, py + pillH - 1, COLOR_WARN);
-			drawRadioWaveIcon(gfx, px + 3, py + 1, 12, COLOR_WARN, true, false);
-			gfx.text(font, keyTxt, px + 17, py + 4, TEXT_BRIGHT);
-		} else if (!activeVehicleSeated && Sector0Keybinds.isAimingVehicleForEwMount()) {
-			// 2) Minimal [F] + magnet icon when aiming held ew_jammer_dome at any mountable vehicle <= 3.8 m.
-			String keyTxt = "[F]";
-			int pillW = 20 + font.width(keyTxt);
-			int pillH = 15;
-			int px = cx - pillW / 2;
-			int py = cy + 18;
-			gfx.fill(px, py, px + pillW, py + pillH, PILL_ACTIVE_BG);
-			gfx.horizontalLine(px, px + pillW - 1, py + pillH - 1, 0xFF44FF78);
-			drawMagnetIcon(gfx, px + 3, py + 2, 0xFF44FF78);
-			gfx.text(font, keyTxt, px + 16, py + 4, TEXT_BRIGHT);
+			String vehName = vehicle.specId();
+			double[] radioWorld = null;
+			InterpolatedVehiclePose radioPose = null;
+			try {
+				VehicleAssets va = assets.get(vehicle.specId());
+				vehName = va.spec().displayName();
+				if (va.spec().cabRadio() != null) {
+					radioPose = Sector0WorldRenderer.interpolatePoseNs(
+						vehicle, va, Sector0WorldRenderer.frameTimeNs()
+					);
+					String bone = radioPose.hullBones().containsKey(va.spec().cabRadio().panelBone())
+						? va.spec().cabRadio().panelBone()
+						: va.spec().cabRadio().parentBone();
+					radioWorld = radioPose.toWorldPoint(bone, va.spec().cabRadio().centerU(), 1.8f);
+				}
+			} catch (RuntimeException ignored) {
+			}
+			double[] latchedRadio = CALLOUT_ANCHOR_LATCH.resolve(
+				"cab_radio:" + vehicle.vehicleId(), radioWorld, vehicle.vehicleId(), radioPose
+			);
+			renderVehicleCallout(
+				gfx, font, cam, viewProj, latchedRadio,
+				vehName, "Рация", List.of(new CalloutAction("ПКМ", "Открыть рацию")),
+				COLOR_WARN, "cab_radio_prompt", screenW, screenH
+			);
+		} else if (!activeVehicleSeated && Sector0Keybinds.isHoldingEwJammerOnFoot()) {
+			// 2) World-anchored callout when holding ew_jammer_dome aiming at vehicle or flat ground.
+			VehicleMountHit mountHit = Sector0Keybinds.ewMountHit();
+			double[] groundPos = Sector0Keybinds.ewGroundHitPos();
+			EwJammerEntry aimedJammer = Sector0Keybinds.aimedWorldJammer();
+			if (mountHit != null) {
+				String vehName = "Техника";
+				InterpolatedVehiclePose mountPose = null;
+				VehicleClientEntity targetVeh = worldState.vehicle(mountHit.vehicleId()).orElse(null);
+				if (targetVeh != null) {
+					try {
+						VehicleAssets tva = assets.get(targetVeh.specId());
+						vehName = tva.spec().displayName();
+						mountPose = Sector0WorldRenderer.interpolatePoseNs(
+							targetVeh, tva, Sector0WorldRenderer.frameTimeNs()
+						);
+					} catch (RuntimeException ignored) {
+						vehName = targetVeh.specId();
+					}
+				}
+				double[] latchedMount = CALLOUT_ANCHOR_LATCH.resolve(
+					"ew_mount:" + mountHit.vehicleId(), mountHit.worldPos(), mountHit.vehicleId(), mountPose
+				);
+				renderVehicleCallout(
+					gfx, font, cam, viewProj, latchedMount,
+					vehName, "Купол РЭБ", List.of(new CalloutAction(interactKey, "Установить на технику")),
+					0xBB44FF78, "ew_mount_prompt", screenW, screenH
+				);
+			} else if (groundPos != null) {
+				double[] latchedGround = CALLOUT_ANCHOR_LATCH.resolve("ew_ground", groundPos, -1, null);
+				renderVehicleCallout(
+					gfx, font, cam, viewProj, latchedGround,
+					"Купол РЭБ", "На грунт", List.of(new CalloutAction(interactKey, "Установить на землю")),
+					0xBB44FF78, "ew_ground_prompt", screenW, screenH
+				);
+			} else if (aimedJammer != null) {
+				renderWorldEwJammerCallout(gfx, font, cam, viewProj, worldState, assets, aimedJammer, interactKey, screenW, screenH);
+			}
+		} else if (!activeVehicleSeated && Sector0Keybinds.aimedWorldJammer() != null) {
+			// 3) World-anchored callout when aiming at a mounted or ground-deployed EW jammer (detach / configure).
+			renderWorldEwJammerCallout(
+				gfx, font, cam, viewProj, worldState, assets,
+				Sector0Keybinds.aimedWorldJammer(), interactKey, screenW, screenH
+			);
 		}
 
 		// 3) Minimal bottom-right handheld radio status indicator when powered on.
@@ -916,20 +1088,30 @@ public final class Sector0HudRenderer {
 		if (seatDef != null && client.player != null
 			&& (optics.isFirstPersonCab() || vehicle.isCabDoorExitHintActive(System.currentTimeMillis()))) {
 			float hullRelYawDeg = VehicleInputController.computeHullRelativeYawDeg(interp, client.player.getYRot());
-			String cabDoorPrompt = VehicleInputController.computeInsideCabDoorPrompt(
+			InteractionCallout cabCallout = VehicleInputController.computeInsideCabDoorCallout(
 				vehicle, va, seatDef, optics, hullRelYawDeg,
-				controller.cabDoorsKeyLabel(), controller.isInsideCabDoorPromptAllowed(vehicle)
+				controller.cabDoorsKeyLabel(), controller.isInsideCabDoorPromptAllowed(vehicle),
+				System.currentTimeMillis()
 			).orElse(null);
-			if (cabDoorPrompt != null) {
-				int pW = Math.min(Math.max(88, screenW - 24), Math.max(88, font.width(cabDoorPrompt) + 16));
-				int pH = 15;
-				int pY = screenH / 2 + 22;
-				if (layout.quadrant() != null) {
-					pY = Math.min(pY, layout.quadrant().y() - pH - 4);
-				} else if (layout.weaponBar() != null) {
-					pY = Math.min(pY, layout.weaponBar().y() - pH - 4);
+			if (cabCallout != null) {
+				double[] doorAnchor = null;
+				if (!vehicle.isCabDoorExitHintActive(System.currentTimeMillis())) {
+					Vec3 eye = client.player.getEyePosition();
+					double[] freshDoor = VehicleCollisionHelper.computeInteractionAnchorWorld(
+						vehicle, va, interp, cabCallout.leftSide(), eye.x, eye.y, eye.z
+					).orElse(null);
+					doorAnchor = CALLOUT_ANCHOR_LATCH.resolve(
+						"inside_door:" + vehicle.vehicleId() + ":" + (cabCallout.leftSide() ? "L" : "R"),
+						freshDoor,
+						vehicle.vehicleId(),
+						interp
+					);
 				}
-				renderEnterPrompt(gfx, font, cabDoorPrompt, new HudRect("cab_door_prompt", (screenW - pW) / 2, pY, pW, pH));
+				renderVehicleCallout(
+					gfx, font, cam, viewProj, doorAnchor,
+					cabCallout.vehicleName(), cabCallout.partLabel(), cabCallout.actions(),
+					0x9956C8E8, "cab_door_prompt", screenW, screenH
+				);
 			}
 		}
 		renderCompass(gfx, font, cam, interp, layout.compass());
@@ -968,6 +1150,184 @@ public final class Sector0HudRenderer {
 			}
 		}
 		return targets == null ? List.of() : targets;
+	}
+
+	private static void renderWorldEwJammerCallout(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		Camera cam,
+		Matrix4f viewProj,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		EwJammerEntry jammer,
+		String interactKey,
+		int screenW,
+		int screenH
+	) {
+		boolean mounted = jammer.placementMode() == RadioClientState.PLACEMENT_VEHICLE_MOUNTED;
+		String prefix = "Полевой";
+		InterpolatedVehiclePose vehPose = null;
+		int attachVehId = -1;
+		if (mounted && jammer.attachVehicleId() > 0) {
+			attachVehId = jammer.attachVehicleId();
+			VehicleClientEntity veh = worldState.vehicle(attachVehId).orElse(null);
+			if (veh != null) {
+				try {
+					VehicleAssets tva = assets.get(veh.specId());
+					prefix = tva.spec().displayName();
+					vehPose = Sector0WorldRenderer.interpolatePoseNs(veh, tva, Sector0WorldRenderer.frameTimeNs());
+				} catch (RuntimeException ignored) {
+					prefix = veh.specId();
+				}
+			} else {
+				prefix = "Техника";
+			}
+		}
+		double[] base = jammer.pos();
+		float[] n = jammer.attachLocalNormal();
+		double[] freshAnchor = (base != null && base.length == 3)
+			? new double[] {
+				base[0] + (n != null && n.length == 3 ? n[0] * 0.28 : 0.0),
+				base[1] + (n != null && n.length == 3 ? n[1] * 0.28 : 0.28),
+				base[2] + (n != null && n.length == 3 ? n[2] * 0.28 : 0.0)
+			}
+			: null;
+		double[] anchor = CALLOUT_ANCHOR_LATCH.resolve(
+			"ew_world:" + jammer.jammerId(), freshAnchor, attachVehId, vehPose
+		);
+		renderVehicleCallout(
+			gfx, font, cam, viewProj, anchor,
+			prefix, "Купол РЭБ",
+			List.of(
+				new CalloutAction("ПКМ", "Настроить РЭБ"),
+				new CalloutAction(interactKey, mounted ? "Снять с техники" : "Забрать РЭБ")
+			),
+			0xBB56C8E8, "ew_world_prompt", screenW, screenH
+		);
+	}
+
+	/**
+	 * Renders a world-anchored translucent dark callout bubble pointing down at the vehicle door/hatch/EW unit
+	 * (two-tier layout: {@code <vehicle> <part>} header + keycap action lines + bottom pointer triangle).
+	 */
+	private static void renderVehicleCallout(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		Camera cam,
+		Matrix4f viewProj,
+		double[] anchorWorld,
+		String vehicleName,
+		String partLabel,
+		List<CalloutAction> actions,
+		int accentArgb,
+		String qaRectName,
+		int screenW,
+		int screenH
+	) {
+		if (actions == null || actions.isEmpty()) {
+			return;
+		}
+		String safeVeh = vehicleName == null ? "" : vehicleName;
+		String safePart = partLabel == null ? "" : partLabel;
+		int padX = 7;
+		int padTop = 5;
+		int padBot = 5;
+		int headerH = 11;
+		int rowH = 14;
+		int rowGap = 2;
+
+		int headerW = font.width(safeVeh) + (safeVeh.isEmpty() || safePart.isEmpty() ? 0 : font.width(" ")) + font.width(safePart);
+		int maxRowW = headerW;
+		for (CalloutAction act : actions) {
+			int capW = Math.max(13, font.width(act.keyLabel()) + 6);
+			int rw = capW + 5 + font.width(act.label());
+			maxRowW = Math.max(maxRowW, rw);
+		}
+		int boxW = Math.min(screenW - 24, maxRowW + padX * 2);
+		int boxH = padTop + headerH + 3 + actions.size() * rowH + Math.max(0, actions.size() - 1) * rowGap + padBot;
+		int pointerH = 5;
+
+		int tipX = screenW / 2;
+		int tipY = screenH / 2 - 8;
+		if (anchorWorld != null && anchorWorld.length == 3 && cam != null && viewProj != null
+			&& Double.isFinite(anchorWorld[0]) && Double.isFinite(anchorWorld[1]) && Double.isFinite(anchorWorld[2])) {
+			Vec3 camPos = cam.position();
+			Vector3f camRel = new Vector3f(
+				(float) (anchorWorld[0] - camPos.x),
+				(float) (anchorWorld[1] - camPos.y),
+				(float) (anchorWorld[2] - camPos.z)
+			);
+			var proj = BallisticReticleMath.projectWorldToScreen(camRel, viewProj, screenW, screenH);
+			if (proj.isPresent()) {
+				float[] pt = proj.get();
+				tipX = Math.clamp(Math.round(pt[0]), 20, screenW - 20);
+				tipY = Math.clamp(Math.round(pt[1]) - 6, boxH + pointerH + 10, screenH - 22);
+			}
+		}
+
+		int x0 = Math.clamp(tipX - boxW / 2, 10, Math.max(10, screenW - boxW - 10));
+		int y0 = Math.clamp(tipY - pointerH - boxH, 10, Math.max(10, screenH - boxH - pointerH - 10));
+		int x1 = x0 + boxW;
+		int y1 = y0 + boxH;
+		int clampedTipX = Math.clamp(tipX, x0 + 8, x1 - 8);
+
+		recordQaHudRect(new HudRect(qaRectName, x0, y0, boxW, boxH + pointerH));
+
+		int bgCol = 0xA80B1014;
+		int borderCol = accentArgb;
+		// Rounded 1 px dark translucent card body
+		gfx.fill(x0 + 1, y0, x1 - 1, y1, bgCol);
+		gfx.fill(x0, y0 + 1, x0 + 1, y1 - 1, bgCol);
+		gfx.fill(x1 - 1, y0 + 1, x1, y1 - 1, bgCol);
+		// Perimeter border with clean gap at pointer triangle base
+		gfx.horizontalLine(x0 + 1, x1 - 2, y0, borderCol);
+		gfx.verticalLine(x0, y0 + 1, y1 - 2, borderCol);
+		gfx.verticalLine(x1 - 1, y0 + 1, y1 - 2, borderCol);
+		int triHalf = pointerH - 1;
+		gfx.horizontalLine(x0 + 1, clampedTipX - triHalf - 1, y1 - 1, borderCol);
+		gfx.horizontalLine(clampedTipX + triHalf + 1, x1 - 2, y1 - 1, borderCol);
+		// Downward pointer triangle anchored toward the vehicle interaction point
+		for (int dy = 0; dy < pointerH; dy++) {
+			int halfSpan = pointerH - 1 - dy;
+			int py = y1 + dy;
+			if (halfSpan > 0) {
+				gfx.fill(clampedTipX - halfSpan, py, clampedTipX + halfSpan + 1, py + 1, bgCol);
+			}
+			gfx.fill(clampedTipX - halfSpan, py, clampedTipX - halfSpan + 1, py + 1, borderCol);
+			gfx.fill(clampedTipX + halfSpan, py, clampedTipX + halfSpan + 1, py + 1, borderCol);
+		}
+
+		// Row 1: "<Vehicle> <Part>" header (muted vehicle name + bright part name)
+		int hx = x0 + padX;
+		int hy = y0 + padTop;
+		if (!safeVeh.isEmpty()) {
+			gfx.text(font, safeVeh, hx, hy, TEXT_MUTED);
+			hx += font.width(safeVeh) + font.width(" ");
+		}
+		if (!safePart.isEmpty()) {
+			gfx.text(font, safePart, hx, hy, TEXT_BRIGHT);
+		}
+
+		// Action rows with dark raised keycap badges
+		int ry = y0 + padTop + headerH + 3;
+		for (CalloutAction act : actions) {
+			String keyStr = act.keyLabel();
+			int capW = Math.max(13, font.width(keyStr) + 6);
+			int capH = 12;
+			int kx = x0 + padX;
+			int ky = ry + 1;
+			gfx.fill(kx + 1, ky, kx + capW - 1, ky + capH, 0xE6141C24);
+			gfx.fill(kx, ky + 1, kx + 1, ky + capH - 1, 0xE6141C24);
+			gfx.fill(kx + capW - 1, ky + 1, kx + capW, ky + capH - 1, 0xE6141C24);
+			gfx.horizontalLine(kx + 1, kx + capW - 2, ky, 0xBB6D8DA0);
+			gfx.horizontalLine(kx + 1, kx + capW - 2, ky + capH - 1, 0xFF06090C);
+			gfx.verticalLine(kx, ky + 1, ky + capH - 2, 0x99496475);
+			gfx.verticalLine(kx + capW - 1, ky + 1, ky + capH - 2, 0x99496475);
+			int kw = font.width(keyStr);
+			gfx.text(font, keyStr, kx + (capW - kw) / 2, ky + 2, COLOR_WARN);
+			gfx.text(font, act.label(), kx + capW + 5, ky + 2, TEXT_BRIGHT);
+			ry += rowH + rowGap;
+		}
 	}
 
 	private static void renderEnterPrompt(GuiGraphicsExtractor gfx, Font font, String prompt, HudRect rect) {

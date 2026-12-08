@@ -803,8 +803,15 @@ class GeoAndTrackSolverTest {
 			// 1P cab torso top sits well below eye_pos (clear of 0.05 m near plane) and legs bend toward pedals.
 			Vector3f eyeHull = rest.get("cab").transformPosition(new Vector3f(driverSeat.eyePos()));
 			float torsoTopY = poseRest.torsoCenterHullM().y + (4.0f / 16.0f);
+			float headBotY = poseRest.headCenterHullM().y - (2.72f / 16.0f);
 			assertTrue(eyeHull.y - torsoTopY >= 0.20f,
 				specId + ": 1P torso must clear eye near plane (>= 0.20 m below eye), gap=" + (eyeHull.y - torsoTopY));
+			assertTrue(headBotY > torsoTopY + 0.04f,
+				specId + ": seated head bottom must perch cleanly on neck above torso top (headBot="
+					+ headBotY + ", torsoTop=" + torsoTopY + ")");
+			assertTrue(Math.abs(poseRest.headCenterHullM().z - poseRest.torsoCenterHullM().z) <= 0.025f,
+				specId + ": seated head must align vertically over torso spine (headZ="
+					+ poseRest.headCenterHullM().z + ", torsoZ=" + poseRest.torsoCenterHullM().z + ")");
 			assertTrue(poseRest.leftFootHullM().z < poseRest.leftHipHullM().z - 0.25f,
 				specId + ": seated driver legs must bend forward toward pedals");
 			assertTrue(poseRest.rightFootHullM().z < poseRest.rightHipHullM().z - 0.25f,

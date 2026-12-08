@@ -3,6 +3,8 @@ use glam::DVec3;
 use crate::{EwJamMode, PlacementMode};
 
 pub const RADIO_JAM_POWER_P: f32 = 12.0;
+/// Upward vertical reach multiplier relative to horizontal ground radius (tall sky-ward EW dome).
+pub const JAMMER_UPWARD_REACH_MULT: f32 = 3.0;
 
 impl EwJamMode {
     pub const fn half_bandwidth_khz(self) -> u16 {
@@ -15,17 +17,32 @@ impl EwJamMode {
 
     pub const fn effective_radius_m(self, placement: PlacementMode) -> f32 {
         match (self, placement) {
-            (Self::UavOnly, PlacementMode::Carried) => 40.0,
-            (Self::UavOnly, PlacementMode::GroundDeployed) => 55.0,
-            (Self::UavOnly, PlacementMode::VehicleMounted) => 65.0,
-            (Self::RadioNarrow, PlacementMode::Carried) => 140.0,
-            (Self::RadioNarrow, PlacementMode::GroundDeployed) => 200.0,
-            (Self::RadioNarrow, PlacementMode::VehicleMounted) => 280.0,
-            (Self::RadioWide, PlacementMode::Carried) => 55.0,
-            (Self::RadioWide, PlacementMode::GroundDeployed) => 80.0,
-            (Self::RadioWide, PlacementMode::VehicleMounted) => 110.0,
+            (Self::UavOnly, PlacementMode::Carried) => 28.0,
+            (Self::UavOnly, PlacementMode::GroundDeployed) => 38.5,
+            (Self::UavOnly, PlacementMode::VehicleMounted) => 45.5,
+            (Self::RadioNarrow, PlacementMode::Carried) => 98.0,
+            (Self::RadioNarrow, PlacementMode::GroundDeployed) => 140.0,
+            (Self::RadioNarrow, PlacementMode::VehicleMounted) => 196.0,
+            (Self::RadioWide, PlacementMode::Carried) => 38.5,
+            (Self::RadioWide, PlacementMode::GroundDeployed) => 56.0,
+            (Self::RadioWide, PlacementMode::VehicleMounted) => 77.0,
         }
     }
+}
+
+/// Anisotropic dome distance: horizontal (`XZ`) uses full scale (`1.0`), while upward altitude
+/// (`+Y`, `dy > 0`) is scaled by `1 / JAMMER_UPWARD_REACH_MULT` so the jammer projects a tall sky-ward
+/// dome without spilling as far horizontally around the ground.
+pub fn jammer_dome_distance(target_pos: DVec3, jammer_pos: DVec3) -> f32 {
+    let dx = target_pos.x - jammer_pos.x;
+    let dz = target_pos.z - jammer_pos.z;
+    let dy = target_pos.y - jammer_pos.y;
+    let eff_dy = if dy > 0.0 {
+        dy / f64::from(JAMMER_UPWARD_REACH_MULT)
+    } else {
+        dy
+    };
+    (dx * dx + dz * dz + eff_dy * eff_dy).sqrt() as f32
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,19 +88,20 @@ pub fn compute_radio_jamming(
         if !j.active || !j.pos.is_finite() {
             continue;
         }
-        let d = rx_pos.distance(j.pos) as f32;
-        if !d.is_finite() {
-            continue;
-        }
         match j.mode {
             EwJamMode::UavOnly => {
-                if d < 6.0 {
-                    total += 0.25 * (1.0 - d / 6.0);
+                let raw_d = rx_pos.distance(j.pos) as f32;
+                if raw_d.is_finite() && raw_d < 6.0 {
+                    total += 0.25 * (1.0 - raw_d / 6.0);
                 }
             }
             EwJamMode::RadioNarrow | EwJamMode::RadioWide => {
                 let overlap = band_overlap(rx_freq_khz, j.center_freq_khz, j.half_bw_khz);
                 if overlap <= 0.0 {
+                    continue;
+                }
+                let d = jammer_dome_distance(rx_pos, j.pos);
+                if !d.is_finite() {
                     continue;
                 }
                 let r_jam = j.mode.effective_radius_m(j.placement);
@@ -135,7 +153,7 @@ pub fn compute_uav_jamming(
         if !j.active || j.mode != EwJamMode::UavOnly || !j.pos.is_finite() {
             continue;
         }
-        let d = uav_pos.distance(j.pos) as f32;
+        let d = jammer_dome_distance(uav_pos, j.pos);
         if !d.is_finite() {
             continue;
         }

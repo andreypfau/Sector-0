@@ -604,6 +604,7 @@ pub fn step_chassis_with_modifiers(
             rear_wheel_z,
             travel_up_m,
             dt_sub,
+            false,
             world,
         );
 
@@ -729,11 +730,13 @@ pub(crate) fn resolve_hull_terrain_constraints(
     rear_wheel_z: f32,
     travel_up_m: f32,
     dt_sub: f32,
+    allow_rollover: bool,
     world: &impl VoxelSolidQuery,
 ) {
     let half_w = hull.half_w;
     let half_h = hull.half_h;
     let half_l = hull.half_l;
+    let max_roll_rad = if allow_rollover { 1.62_f32 } else { 0.68_f32 };
 
     // 1) Underside track + belly grid prevents either track or lower hull from sinking into steps,
     // using penetration-weighted average support lever so symmetric steps produce zero spurious roll
@@ -781,6 +784,38 @@ pub(crate) fn resolve_hull_terrain_constraints(
         }
     }
 
+    // When a rollover-capable wheeled vehicle tilts heavily onto its flank, support the side-wall
+    // and upper cab/launcher edge against terrain so the fallen truck rests solidly on the ground.
+    if allow_rollover && state.roll_rad.abs() > 0.45 {
+        let side_sign = -state.roll_rad.signum(); // +roll dips -X left side, -roll dips +X right side
+        let side_x = side_sign * half_w;
+        let side_y_levels = [0.35_f32, half_h, (half_h * 2.15).max(1.85)];
+        for &ly in &side_y_levels {
+            for zi in 0..5 {
+                let frac = (zi as f32) / 4.0;
+                let lz = -z_span + frac * (2.0 * z_span);
+                let r_world = rot * Vec3::new(side_x, ly, lz);
+                let p_world = state.pos + r_world.as_dvec3();
+                let Some(ground_y) =
+                    world.surface_height_below(p_world.x, p_world.y + 1.25, p_world.z, 2.0)
+                else {
+                    continue;
+                };
+                let raw_pen = ground_y - p_world.y;
+                if raw_pen > 0.0 {
+                    let ceiling_taper =
+                        f64::from(smoothstep_f32(1.25, 1.00, (ground_y - p_world.y) as f32));
+                    let pen = raw_pen * ceiling_taper;
+                    if pen > 0.0 {
+                        max_pen_y = max_pen_y.max(pen);
+                        sum_pen += pen;
+                        sum_pen_r += r_world.as_dvec3() * pen;
+                    }
+                }
+            }
+        }
+    }
+
     if max_pen_y > 0.0 && sum_pen > 1e-9 {
         // Bound per-substep positional lift and contact impulse so step/pit edges never snap hull.
         let avg_r = (sum_pen_r / sum_pen).as_vec3();
@@ -797,7 +832,7 @@ pub(crate) fn resolve_hull_terrain_constraints(
             let (yaw_c, pitch_c, roll_c) = q_corr.to_euler(EulerRot::YXZ);
             state.yaw_rad = yaw_c;
             state.pitch_rad = pitch_c.clamp(-1.15, 1.15);
-            state.roll_rad = roll_c.clamp(-0.68, 0.68);
+            state.roll_rad = roll_c.clamp(-max_roll_rad, max_roll_rad);
 
             // Damp downward velocity smoothly with bounded upward impulse and pitch/roll angular step.
             let v_c = state.vel.as_vec3() + state.angular_vel.cross(avg_r);
@@ -1173,7 +1208,8 @@ fn sanitize_state(state: &mut VehicleChassisState, spec: &VehicleSpec) {
     }
     state.yaw_rad = finite_or(state.yaw_rad, 0.0);
     state.pitch_rad = finite_or(state.pitch_rad, 0.0).clamp(-1.15, 1.15);
-    state.roll_rad = finite_or(state.roll_rad, 0.0).clamp(-1.15, 1.15);
+    state.roll_rad =
+        finite_or(state.roll_rad, 0.0).clamp(-std::f32::consts::PI, std::f32::consts::PI);
     state.left_track_distance = finite_or(state.left_track_distance, 0.0);
     state.right_track_distance = finite_or(state.right_track_distance, 0.0);
     state.rpm = finite_or(state.rpm, 750.0).clamp(0.0, 4000.0);

@@ -12,8 +12,11 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
 
 /**
@@ -145,6 +148,29 @@ public final class EquipmentAssetRegistry {
 
 	public static boolean isGrenadeItemId(String itemId) {
 		return ID_M67_GRENADE.equals(itemId) || ID_F1_GRENADE.equals(itemId);
+	}
+
+	/**
+	 * Builds a modded-appearance client {@link ItemStack} matching the server's vanilla-protocol
+	 * proxy item + {@code CUSTOM_DATA}, {@code ITEM_MODEL}, {@code ITEM_NAME}, and {@code MAX_STACK_SIZE}.
+	 */
+	public static ItemStack createEquipmentItemStack(String equipmentId) {
+		boolean isJammer = ID_EW_JAMMER_DOME.equals(equipmentId);
+		String canonicalId = isJammer ? ID_EW_JAMMER_DOME : ID_TACTICAL_RADIO;
+		ItemStack stack = new ItemStack(isJammer ? Items.HEAVY_WEIGHTED_PRESSURE_PLATE : Items.IRON_INGOT, 1);
+		CompoundTag tag = new CompoundTag();
+		tag.putString(ITEM_TAG_KEY, canonicalId);
+		stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+		stack.set(DataComponents.MAX_STACK_SIZE, 1);
+		stack.set(
+			DataComponents.ITEM_MODEL,
+			Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, canonicalId)
+		);
+		stack.set(
+			DataComponents.ITEM_NAME,
+			Component.translatable("item." + Sector0ClientMod.MOD_ID + "." + canonicalId)
+		);
+		return stack;
 	}
 
 	/**

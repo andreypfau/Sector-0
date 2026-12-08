@@ -31,5 +31,8 @@
   "key.sector0.uav_camera_feed": "Войти / выйти из камеры БПЛА",
   "key.sector0.uav_prev": "Предыдущий активный БПЛА",
   "key.sector0.uav_next": "Следующий активный БПЛА",
-  "key.sector0.uav_payload_drop": "Сброс боеприпаса / ручной подрыв"
+  "key.sector0.uav_payload_drop": "Сброс боеприпаса / ручной подрыв",
+  "item.sector0.tactical_radio": "Тактическая рация",
+  "item.sector0.ew_jammer_dome": "Купол РЭБ",
+  "itemGroup.sector0.equipment": "Sector-0: Снаряжение"
 }

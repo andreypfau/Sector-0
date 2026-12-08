@@ -410,7 +410,8 @@ public final class VehicleInputController {
 			SeatDef exitSeatDef = exitAssets == null ? null : exitAssets.spec().findSeat(seat.seatId()).orElse(null);
 			boolean cabDoorExit = exitVeh != null
 				&& hasCabDoors(exitAssets)
-				&& OpticsState.hasCabInterior(exitAssets, exitSeatDef);
+				&& OpticsState.hasCabInterior(exitAssets, exitSeatDef)
+				&& Math.abs(exitVeh.currState().rollRad()) <= 0.85f;
 			boolean leftDoor = isLeftCabDoorSeat(exitSeatDef, seat.seatId());
 			if (cabDoorExit && !exitVeh.isCabDoorOpen(leftDoor)) {
 				if (!input.cabDoorsPressed()) {
@@ -858,6 +859,110 @@ public final class VehicleInputController {
 		return Optional.empty();
 	}
 
+	public record CalloutAction(String keyLabel, String label) {
+	}
+
+	public record InteractionCallout(
+		String vehicleName,
+		String partLabel,
+		List<CalloutAction> actions,
+		boolean cabDoor,
+		boolean leftSide
+	) {
+	}
+
+	public boolean lookTargetLeftSide() {
+		return lookTargetLeftSide;
+	}
+
+	/**
+	 * Structured inside-cab door callout matching the world-anchored tooltip style.
+	 */
+	public static Optional<InteractionCallout> computeInsideCabDoorCallout(
+		VehicleClientEntity vehicle,
+		VehicleAssets va,
+		SeatDef seatDef,
+		OpticsState optics,
+		float hullRelYawDeg,
+		String cabDoorsKeyLabel,
+		boolean cabDoorPromptAllowed,
+		long nowMs
+	) {
+		if (!cabDoorPromptAllowed || vehicle == null || va == null || seatDef == null || optics == null
+			|| !hasCabDoors(va) || !OpticsState.hasCabInterior(va, seatDef)) {
+			return Optional.empty();
+		}
+		String key = (cabDoorsKeyLabel == null || cabDoorsKeyLabel.isBlank()) ? "F" : cabDoorsKeyLabel;
+		String vehName = va.spec().displayName();
+		boolean leftDoor = isLeftCabDoorSeat(seatDef, seatDef.id());
+		String partLabel = leftDoor ? "Левая дверь" : "Правая дверь";
+		if (vehicle.isCabDoorExitHintActive(nowMs) && !vehicle.isCabDoorOpen(leftDoor)) {
+			return Optional.of(new InteractionCallout(
+				vehName, partLabel, List.of(new CalloutAction(key, "Сначала откройте дверь")), true, leftDoor
+			));
+		}
+		if (!optics.isFirstPersonCab() || !Float.isFinite(hullRelYawDeg)) {
+			return Optional.empty();
+		}
+		float seatGeoX = seatDef.seatPos()[0];
+		if (seatGeoX > 1.0f && hullRelYawDeg > 35.0f) {
+			boolean open = vehicle.isCabDoorOpen(true);
+			return Optional.of(new InteractionCallout(
+				vehName, "Левая дверь", List.of(new CalloutAction(key, open ? "Закрыть дверь" : "Открыть дверь")), true, true
+			));
+		}
+		if (seatGeoX < -1.0f && hullRelYawDeg < -35.0f) {
+			boolean open = vehicle.isCabDoorOpen(false);
+			return Optional.of(new InteractionCallout(
+				vehName, "Правая дверь", List.of(new CalloutAction(key, open ? "Закрыть дверь" : "Открыть дверь")), true, false
+			));
+		}
+		return Optional.empty();
+	}
+
+	/**
+	 * Structured on-foot interaction callout (vehicle name + door/hatch part + keycap action lines).
+	 */
+	public Optional<InteractionCallout> enterableCallout(boolean holdingTacticalRadio) {
+		return lookTargetVehicle().map(veh -> {
+			VehicleAssets va = resolveAssets(veh.specId());
+			VehicleSpec spec = va != null ? va.spec() : null;
+			String name = spec != null ? spec.displayName() : veh.specId();
+			if (hasCabDoors(va)) {
+				String partLabel = lookTargetLeftSide ? "Левая дверь" : "Правая дверь";
+				if (veh.isCabDoorOpen(lookTargetLeftSide)) {
+					String seatId = pickCabSideEntrySeatId(
+						spec, lookTargetLeftSide, false,
+						worldState.seatOccupants(veh.vehicleId()), localPlayerEntityId
+					);
+					if (seatId == null) {
+						return new InteractionCallout(
+							name, partLabel, List.of(new CalloutAction(cabDoorsKeyLabel, "Закрыть дверь")), true, lookTargetLeftSide
+						);
+					}
+					String seatLabel = formatSeatPromptLabel(spec, seatId);
+					String boardKey = holdingTacticalRadio ? enterExitKeyLabel : "ПКМ";
+					return new InteractionCallout(
+						name,
+						partLabel,
+						List.of(
+							new CalloutAction(boardKey, "Сесть (" + seatLabel + ")"),
+							new CalloutAction(cabDoorsKeyLabel, "Закрыть дверь")
+						),
+						true,
+						lookTargetLeftSide
+					);
+				}
+				return new InteractionCallout(
+					name, partLabel, List.of(new CalloutAction(cabDoorsKeyLabel, "Открыть дверь")), true, lookTargetLeftSide
+				);
+			}
+			return new InteractionCallout(
+				name, "Люк", List.of(new CalloutAction(enterExitKeyLabel, "Сесть")), false, true
+			);
+		});
+	}
+
 	/**
 	 * Dynamic HUD boarding prompt reflecting cab door state and bound key labels:
 	 * {@code "[F] Открыть дверь"} -> {@code "[ПКМ] Сесть (Водитель) | [F] Закрыть дверь"} (or {@code "[E] ..."}
@@ -1073,15 +1178,20 @@ public final class VehicleInputController {
 	 */
 	public static double[] computeLocalExitPosition(VehicleClientEntity vehicle, VehicleSpec spec, String seatId) {
 		VehicleState s = vehicle.currState();
-		Quaternionf rot = InterpolationMath.chassisRotationYXZ(s.yawRad(), s.pitchRad(), s.rollRad());
+		boolean tipped = Math.abs(s.rollRad()) > 0.70f;
+		Quaternionf rot = tipped
+			? InterpolationMath.chassisRotationYXZ(s.yawRad(), 0.0f, 0.0f)
+			: InterpolationMath.chassisRotationYXZ(s.yawRad(), s.pitchRad(), s.rollRad());
 		SeatDef seatDef = (spec != null && seatId != null) ? spec.findSeat(seatId).orElse(null) : null;
 		if (seatDef != null && "cab".equals(seatDef.parentBone())) {
 			float unitsPerMeter = Float.isFinite(spec.unitsPerMeter()) && spec.unitsPerMeter() > 0.0f
 				? spec.unitsPerMeter()
 				: 16.0f;
 			float halfWidth = spec.mobility().hullHalfExtentsU()[0] / unitsPerMeter;
+			float halfHeight = spec.mobility().hullHalfExtentsU()[1] / unitsPerMeter;
 			boolean leftDoor = isLeftCabDoorSeat(seatDef, seatId);
-			float sideOffset = leftDoor ? -(halfWidth + 1.15f) : (halfWidth + 1.15f);
+			float clearance = tipped ? Math.max(halfWidth, halfHeight) + 1.45f : halfWidth + 1.15f;
+			float sideOffset = leftDoor ? -clearance : clearance;
 			float seatZ = seatDef.seatPos()[2] / unitsPerMeter;
 			Vector3f worldOff = rot.transform(new Vector3f(sideOffset, 0.0f, seatZ));
 			return new double[] {

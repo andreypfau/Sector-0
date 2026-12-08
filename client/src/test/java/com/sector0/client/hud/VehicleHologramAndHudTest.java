@@ -1,5 +1,6 @@
 package com.sector0.client.hud;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -957,7 +958,8 @@ class VehicleHologramAndHudTest {
 			"key.sector0.indirect_charge", "key.sector0.indirect_arc", "key.sector0.cab_doors",
 			"key.sector0.radio_ptt", "key.sector0.ew_toggle",
 			"key.sector0.uav_tablet", "key.sector0.uav_camera_feed", "key.sector0.uav_prev",
-			"key.sector0.uav_next", "key.sector0.uav_payload_drop"
+			"key.sector0.uav_next", "key.sector0.uav_payload_drop",
+			"item.sector0.tactical_radio", "item.sector0.ew_jammer_dome", "itemGroup.sector0.equipment"
 		);
 		for (String locale : List.of("ru_ru", "en_us")) {
 			try (var in = getClass().getResourceAsStream("/assets/sector0/lang/" + locale + ".json")) {
@@ -1095,6 +1097,33 @@ class VehicleHologramAndHudTest {
 		} else if ("msta_s_2s19m2".equals(specId)) {
 			assertEquals(DamageVisualTier.DESTROYED, boneTiers.get("spade_rear"));
 		}
+	}
+
+	@Test
+	void calloutAnchorLatchStaysPinnedUntilLookingAtAirThenRelatches() {
+		Sector0HudRenderer.CalloutAnchorLatch latch = new Sector0HudRenderer.CalloutAnchorLatch();
+
+		// Frame 1: first gaze lands on (1.0, 65.5, -2.0) on vehicle 7 -> latches that exact spot.
+		latch.beginFrame();
+		double[] first = latch.resolve("veh:7:hull", new double[] {1.0, 65.5, -2.0}, -1, null);
+		latch.endFrame();
+		assertArrayEquals(new double[] {1.0, 65.5, -2.0}, first, 1e-6);
+
+		// Frame 2: player moves camera/crosshair across vehicle 7 to (1.8, 66.1, -0.4) -> MUST stay pinned at first spot!
+		latch.beginFrame();
+		double[] pinned = latch.resolve("veh:7:hull", new double[] {1.8, 66.1, -0.4}, -1, null);
+		latch.endFrame();
+		assertArrayEquals(new double[] {1.0, 65.5, -2.0}, pinned, 1e-6);
+
+		// Frame 3: player looks away onto air (no callout rendered) -> latch clears!
+		latch.beginFrame();
+		latch.endFrame();
+
+		// Frame 4: player looks back at vehicle 7 at (1.8, 66.1, -0.4) -> latches the new spot!
+		latch.beginFrame();
+		double[] relatched = latch.resolve("veh:7:hull", new double[] {1.8, 66.1, -0.4}, -1, null);
+		latch.endFrame();
+		assertArrayEquals(new double[] {1.8, 66.1, -0.4}, relatched, 1e-6);
 	}
 
 	private static int firstGroupFill(List<ProjectedQuad> quads, String groupId) {

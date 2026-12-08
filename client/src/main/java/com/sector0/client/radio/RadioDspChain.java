@@ -8,7 +8,8 @@ import java.util.Objects;
  */
 public final class RadioDspChain {
 	public static final double SAMPLE_RATE_HZ = 16_000.0;
-	private static final double TANH_1_45 = Math.tanh(1.45);
+	private static final double TANH_CAB = Math.tanh(1.12);
+	private static final double TANH_HANDHELD = Math.tanh(1.18);
 	private static final float NOISE_FLOOR_MINUS_36_DB = (float) Math.pow(10.0, -36.0 / 20.0);
 
 	public enum SpeakerProfile {
@@ -80,13 +81,13 @@ public final class RadioDspChain {
 		}
 	}
 
-	private final Biquad hhHpf = Biquad.highPass(SAMPLE_RATE_HZ, 340.0, 0.7071);
-	private final Biquad hhLpf = Biquad.lowPass(SAMPLE_RATE_HZ, 3_200.0, 0.7071);
-	private final Biquad hhPeak = Biquad.peakingEq(SAMPLE_RATE_HZ, 1_450.0, 1.6, 4.5);
+	private final Biquad hhHpf = Biquad.highPass(SAMPLE_RATE_HZ, 300.0, 0.7071);
+	private final Biquad hhLpf = Biquad.lowPass(SAMPLE_RATE_HZ, 3_500.0, 0.7071);
+	private final Biquad hhPeak = Biquad.peakingEq(SAMPLE_RATE_HZ, 1_450.0, 1.4, 3.5);
 
-	private final Biquad cabHpf = Biquad.highPass(SAMPLE_RATE_HZ, 130.0, 0.7071);
-	private final Biquad cabLpf = Biquad.lowPass(SAMPLE_RATE_HZ, 6_200.0, 0.7071);
-	private final Biquad cabPeak = Biquad.peakingEq(SAMPLE_RATE_HZ, 320.0, 1.0, 2.0);
+	private final Biquad cabHpf = Biquad.highPass(SAMPLE_RATE_HZ, 95.0, 0.7071);
+	private final Biquad cabLpf = Biquad.lowPass(SAMPLE_RATE_HZ, 6_600.0, 0.7071);
+	private final Biquad cabPeak = Biquad.peakingEq(SAMPLE_RATE_HZ, 240.0, 0.9, 1.5);
 
 	private SpeakerProfile lastProfile;
 	private long rng;
@@ -94,7 +95,7 @@ public final class RadioDspChain {
 	private float pinkB1;
 	private float pinkB2;
 	private float squelchGain;
-	private double sawPhase;
+	private float crackleDipGain = 1.0f;
 	private double jamDipSamplesLeft;
 	private boolean jamDipActive;
 
@@ -137,30 +138,36 @@ public final class RadioDspChain {
 		float detuneSigGain = (float) Math.pow(1.0 - safeDetune, 1.6);
 		boolean gateClosed = squelchOn && safeQ < 0.08f && safeJam < 0.15f;
 
-		final Biquad hpf = safeProfile == SpeakerProfile.CAB_SPEAKER ? cabHpf : hhHpf;
-		final Biquad lpf = safeProfile == SpeakerProfile.CAB_SPEAKER ? cabLpf : hhLpf;
-		final Biquad peak = safeProfile == SpeakerProfile.CAB_SPEAKER ? cabPeak : hhPeak;
+		final boolean isCab = safeProfile == SpeakerProfile.CAB_SPEAKER;
+		final Biquad hpf = isCab ? cabHpf : hhHpf;
+		final Biquad lpf = isCab ? cabLpf : hhLpf;
+		final Biquad peak = isCab ? cabPeak : hhPeak;
+		final double drive = isCab ? 1.12 : 1.18;
+		final double invTanhDrive = 1.0 / (isCab ? TANH_CAB : TANH_HANDHELD);
+		// Real FM capture quieting: strong locked carriers quiet the constant noise floor & tame crackles.
+		final float floorScale = 1.0f - 0.65f * safeQ * (1.0f - safeDetune);
+		final float crackleScale = 1.0f - 0.50f * safeQ * (1.0f - safeDetune);
 
 		for (int i = 0; i < pcm640.length; i++) {
 			float x = Float.isFinite(pcm640[i]) ? pcm640[i] : 0.0f;
 			x = peak.process(lpf.process(hpf.process(x)));
-			float sat = (float) (Math.tanh(1.45 * x) / TANH_1_45);
+			float sat = (float) (Math.tanh(drive * x) * invTanhDrive);
 			float sig = sat * sigPresence * detuneSigGain;
 
 			double t = baseTime + i / SAMPLE_RATE_HZ;
 			if (safeDetune > 0.001f) {
 				double hetFreq = 750.0 + 1_350.0 * safeDetune;
 				float whistle = 0.11f * safeDetune * (float) Math.sin(2.0 * Math.PI * hetFreq * t);
-				float hiss = 0.38f * safeDetune * nextPinkNoise();
+				float hiss = 0.36f * safeDetune * nextPinkNoise();
 				sig += whistle + hiss;
 			}
 
-			// Natural atmospheric floor (-36 dB) + rare 8-22 s fading/crackle episodes.
-			float natCrackle = stepNaturalCrackle();
-			if (crackleEpisodeSamplesLeft > 0) {
-				sig *= 0.75f;
-			}
-			float out = sig + NOISE_FLOOR_MINUS_36_DB * nextPinkNoise() + natCrackle;
+			// Natural atmospheric floor + smooth rare 8-22 s RF flicker/crackle episodes (no hard gain clicks).
+			float natCrackle = stepNaturalCrackle() * crackleScale;
+			float targetDip = crackleEpisodeSamplesLeft > 0 ? 0.90f : 1.0f;
+			crackleDipGain += (targetDip - crackleDipGain) * 0.02f;
+			sig *= crackleDipGain;
+			float out = sig + (NOISE_FLOOR_MINUS_36_DB * floorScale) * nextPinkNoise() + natCrackle;
 
 			// 3-tier EW jamming model.
 			if (safeJam > 0.10f) {
@@ -197,21 +204,17 @@ public final class RadioDspChain {
 		}
 		if (jam <= 0.80f) {
 			float norm = (jam - 0.45f) / 0.35f;
-			double sweepFrac = (t * 3.7) - Math.floor(t * 3.7);
-			double fSweep = 240.0 + 1_900.0 * sweepFrac;
-			sawPhase = (sawPhase + fSweep / SAMPLE_RATE_HZ) % 1.0;
-			float saw = (float) (2.0 * sawPhase - 1.0);
-			float chop = (Math.sin(2.0 * Math.PI * 19.0 * t) > -0.2) ? (1.0f - 0.65f * norm) : 0.08f;
-			float noiseMix = 0.45f + 0.30f * norm;
-			float jamSignal = (0.28f * saw + 0.72f * white) * noiseMix;
-			return sig * chop * (1.0f - 0.55f * norm) + jamSignal;
+			if (--jamDipSamplesLeft <= 0.0) {
+				jamDipSamplesLeft = 160.0 + nextUnit() * 900.0;
+				jamDipActive = nextUnit() < (0.40f + 0.35f * norm);
+			}
+			float chop = jamDipActive ? 0.08f : (1.0f - 0.65f * norm);
+			float noiseMix = 0.48f + 0.32f * norm;
+			float jamStatic = (0.68f * white + 0.32f * pink) * noiseMix;
+			return sig * chop * (1.0f - 0.55f * norm) + jamStatic;
 		}
-		// > 0.80: roaring EW barrage completely drowning useful carrier (< 5%).
-		double sweepFrac = (t * 3.7) - Math.floor(t * 3.7);
-		double fSweep = 240.0 + 1_900.0 * sweepFrac;
-		sawPhase = (sawPhase + fSweep / SAMPLE_RATE_HZ) % 1.0;
-		float saw = (float) (2.0 * sawPhase - 1.0);
-		float roar = 0.62f * white + 0.22f * pink + 0.24f * saw;
+		// > 0.80: heavy broadband RF barrage static completely drowning useful carrier (< 5%).
+		float roar = 0.72f * white + 0.30f * pink;
 		return sig * 0.03f + roar;
 	}
 
@@ -227,7 +230,7 @@ public final class RadioDspChain {
 		crackleEpisodeSamplesLeft--;
 		if (crackleBurstSamplesLeft > 0) {
 			crackleBurstSamplesLeft--;
-			return nextWhiteNoise() * 0.14f;
+			return nextWhiteNoise() * 0.105f;
 		}
 		if (--samplesUntilNextPop <= 0) {
 			crackleBurstSamplesLeft = nextRangeSamples(0.002, 0.005); // 2-5 ms pop
