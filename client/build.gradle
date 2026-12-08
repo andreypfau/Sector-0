@@ -45,6 +45,11 @@ processResources {
 		exclude "**/*.bbmodel"
 	}
 
+	from(file("../assets/uav")) {
+		into "assets/sector0/uav"
+		exclude "**/*.bbmodel"
+	}
+
 	from(file("../assets/medical")) {
 		into "assets/sector0/medical_models"
 		exclude "**/*.bbmodel"

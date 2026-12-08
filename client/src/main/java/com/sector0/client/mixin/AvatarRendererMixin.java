@@ -8,6 +8,7 @@ import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
@@ -78,18 +79,45 @@ public abstract class AvatarRendererMixin {
 
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
 		PeerRadioVisual peer = radioState.peerVisual(avatar.getId()).orElse(null);
+		PeerUavVisualEntry peerUav = Sector0ClientMod.worldState().peerUavVisual(avatar.getId()).orElse(null);
 
-		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
-		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		String headId = EquipmentAssetRegistry.resolveHeldItemId(state.headEquipment).orElse(null);
+		if (EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(headId)) {
+			// Clear vanilla proxy item (carved_pumpkin) so only the 3D fpv_goggles layer renders.
+			state.headItem.clear();
+		}
+
+		String rawRightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
+		String rawLeftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		String rightId = EquipmentAssetRegistry.isSector0ItemId(rawRightId) ? rawRightId : null;
+		String leftId = EquipmentAssetRegistry.isSector0ItemId(rawLeftId) ? rawLeftId : null;
+		boolean rightMed = MedicalAssetRegistry.isMedicalOrProvision(rawRightId);
+		boolean leftMed = MedicalAssetRegistry.isMedicalOrProvision(rawLeftId);
+
+		if (rightId == null && leftId == null) {
+			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rightId = peerUav.heldItemId();
+				} else {
+					leftId = peerUav.heldItemId();
+				}
+			} else if (peer != null && peer.radioHeld()) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rightId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				} else {
+					leftId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				}
+			}
+		}
 
 		// Sector-0 firearms, magazines & ammo boxes: hide vanilla proxy item and apply tactical rifle grip pose.
 		PlayerWeaponVisualSync weaponVis = avatar.getId() == localPlayerId
 			? weaponState.getLocalWeaponVisual(localPlayerId).orElse(null)
 			: weaponState.getRemoteWeaponVisual(avatar.getId()).orElse(null);
-		boolean rightFirearm = WeaponAssetRegistry.isWeaponId(rightId);
-		boolean leftFirearm = WeaponAssetRegistry.isWeaponId(leftId);
-		boolean rightWeaponProp = WeaponAssetRegistry.isMagazineId(rightId) || WeaponAssetRegistry.isAmmoBoxId(rightId);
-		boolean leftWeaponProp = WeaponAssetRegistry.isMagazineId(leftId) || WeaponAssetRegistry.isAmmoBoxId(leftId);
+		boolean rightFirearm = WeaponAssetRegistry.isWeaponId(rawRightId);
+		boolean leftFirearm = WeaponAssetRegistry.isWeaponId(rawLeftId);
+		boolean rightWeaponProp = WeaponAssetRegistry.isMagazineId(rawRightId) || WeaponAssetRegistry.isAmmoBoxId(rawRightId);
+		boolean leftWeaponProp = WeaponAssetRegistry.isMagazineId(rawLeftId) || WeaponAssetRegistry.isAmmoBoxId(rawLeftId);
 		if (rightFirearm || leftFirearm || (weaponVis != null && WeaponAssetRegistry.isWeaponId(weaponVis.weaponId()))) {
 			boolean ads3p = weaponVis != null && weaponVis.ads01Q() > 110;
 			HumanoidModel.ArmPose riflePose = (ads3p && !crawling)
@@ -115,13 +143,14 @@ public abstract class AvatarRendererMixin {
 				state.leftHandItemState.clear();
 				state.leftArmPose = HumanoidModel.ArmPose.ITEM;
 			}
-			return;
+			if (!rightMed && !leftMed && rightId == null && leftId == null) {
+				return;
+			}
 		}
-		boolean rightMed = MedicalAssetRegistry.isMedicalOrProvision(rightId);
-		boolean leftMed = MedicalAssetRegistry.isMedicalOrProvision(leftId);
 		PeerMedicalVisualSync peerMed = Sector0ClientMod.worldState().peerMedicalVisual(avatar.getId()).orElse(null);
 		boolean peerAnimActive = peerMed != null && peerMed.animKind() != MedicalClientState.ANIM_NONE;
 		boolean peerBackpackMed = peerAnimActive && !rightMed && !leftMed
+			&& rightId == null && leftId == null
 			&& MedicalAssetRegistry.isMedicalOrProvision(peerMed.heldItemId());
 		if (rightMed || leftMed || peerAnimActive) {
 			int anim = peerMed != null ? peerMed.animKind() : MedicalClientState.ANIM_NONE;
@@ -142,18 +171,13 @@ public abstract class AvatarRendererMixin {
 			if (anim == MedicalClientState.ANIM_TREAT_ALLY_KNEEL || anim == MedicalClientState.ANIM_VOMIT_BEND) {
 				state.isCrouching = true;
 			}
-			if (!EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(rightId)
-				&& !EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(leftId)
-				&& !EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(rightId)
-				&& !EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(leftId)) {
-				return;
-			}
 		}
-		boolean hasJammer = EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(rightId)
-			|| EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(leftId)
-			|| (peer != null && peer.jammerHeld());
-		if (hasJammer) {
-			// Clear vanilla proxy items (heavy_weighted_pressure_plate) and enforce two-handed carry pose.
+
+		String twoHandedId = EquipmentWorldRenderer.resolveDominantTwoHandedItem(
+			rightId, leftId, state.mainArm == HumanoidArm.RIGHT
+		);
+		if (twoHandedId != null || (peer != null && peer.jammerHeld())) {
+			// Clear vanilla proxy items and enforce two-handed carry pose for any 2H Sector-0 item.
 			state.rightHandItemState.clear();
 			state.leftHandItemState.clear();
 			state.rightArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
@@ -161,32 +185,53 @@ public abstract class AvatarRendererMixin {
 			return;
 		}
 
-		boolean rightRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(rightId);
-		boolean leftRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(leftId);
-		if (!rightRadio && !leftRadio && peer != null && peer.radioHeld()) {
-			if (state.mainArm == HumanoidArm.RIGHT) {
-				rightRadio = true;
-			} else {
-				leftRadio = true;
-			}
-		}
-		if (!rightRadio && !leftRadio) {
+		if (rightId == null && leftId == null) {
 			return;
 		}
+
 		Minecraft mc = Minecraft.getInstance();
 		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
-		boolean tx = avatar.getId() == localId
-			? radioState.handheldTx()
-			: (peer != null && peer.txActive());
-		HumanoidModel.ArmPose radioPose = tx ? HumanoidModel.ArmPose.TOOT_HORN : HumanoidModel.ArmPose.ITEM;
-		if (rightRadio) {
+		boolean isLocal = avatar.getId() == localId;
+		boolean tx = isLocal ? radioState.handheldTx() : (peer != null && peer.txActive());
+
+		if (rightId != null) {
 			state.rightHandItemState.clear();
-			state.rightArmPose = radioPose;
+			state.rightArmPose = sector0$resolveSingleHandArmPose(rightId, avatar.getId(), isLocal, tx, peerUav);
 		}
-		if (leftRadio) {
+		if (leftId != null) {
 			state.leftHandItemState.clear();
-			state.leftArmPose = radioPose;
+			state.leftArmPose = sector0$resolveSingleHandArmPose(leftId, avatar.getId(), isLocal, tx, peerUav);
 		}
+		if (leftId == null && !leftMed && !leftWeaponProp && rightId != null && state.rightArmPose == HumanoidModel.ArmPose.CROSSBOW_HOLD) {
+			state.leftArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
+		} else if (rightId == null && !rightMed && !rightWeaponProp && leftId != null && state.leftArmPose == HumanoidModel.ArmPose.CROSSBOW_HOLD) {
+			state.rightArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
+		}
+	}
+
+	@Unique
+	private static HumanoidModel.ArmPose sector0$resolveSingleHandArmPose(
+		String itemId,
+		int entityId,
+		boolean isLocal,
+		boolean radioTx,
+		PeerUavVisualEntry peerUav
+	) {
+		if (EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(itemId)) {
+			return radioTx ? HumanoidModel.ArmPose.TOOT_HORN : HumanoidModel.ArmPose.ITEM;
+		}
+		if (EquipmentAssetRegistry.isGrenadeItemId(itemId)) {
+			EquipmentWorldRenderer.GrenadeHandPose gPose = EquipmentWorldRenderer.resolveEntityGrenadeHandPose(
+				entityId, isLocal, peerUav, System.currentTimeMillis()
+			);
+			if (gPose.spoonPopped()) {
+				return HumanoidModel.ArmPose.THROW_TRIDENT;
+			}
+			if (gPose.pinPulled()) {
+				return HumanoidModel.ArmPose.CROSSBOW_HOLD;
+			}
+		}
+		return HumanoidModel.ArmPose.ITEM;
 	}
 
 	@Inject(

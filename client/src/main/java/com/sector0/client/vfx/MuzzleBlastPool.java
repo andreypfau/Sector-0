@@ -105,7 +105,15 @@ public final class MuzzleBlastPool {
 		SHOCKWAVE,
 		SHOCK_DOME,
 		EJECTA_PLUME,
-		WISP
+		WISP,
+		PIXEL_FLASH,
+		AIRBURST_STAR,
+		SHAPED_JET,
+		FRAG_SPARK,
+		VOXEL_FLAME,
+		PROP_DUST,
+		EW_PULSE,
+		RATO_PLUME
 	}
 	public static final float INSTANT_TRACER_LIFETIME_S = 0.14f;
 	public static final float CANNON_INSTANT_TRACER_LIFETIME_S = 0.24f;
@@ -217,6 +225,7 @@ public final class MuzzleBlastPool {
 		public double y() { return y; }
 		public double z() { return z; }
 		public float rangeM() { return rangeM; }
+		public float peakIntensity() { return peakIntensity; }
 		public float ageS() { return ageS; }
 		public float lifetimeS() { return lifetimeS; }
 
@@ -785,8 +794,26 @@ public final class MuzzleBlastPool {
 	private final Map<Long, BloodyTrackState> bloodyTrackByKey = new LinkedHashMap<>();
 	private final ArrayDeque<CustomBillboard> customBillboards = new ArrayDeque<>(MAX_BILLBOARDS);
 	private final ArrayDeque<DirtClod> dirtClods = new ArrayDeque<>(MAX_DIRT_CLODS);
+	private static final class DelayedShahedBurst {
+		final double x;
+		final double y;
+		final double z;
+		final boolean airburst;
+		final float delayS;
+		float ageS;
+
+		DelayedShahedBurst(double x, double y, double z, boolean airburst, float delayS) {
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.airburst = airburst;
+			this.delayS = Math.max(0.05f, delayS);
+		}
+	}
+
 	private final ArrayDeque<BlastFlash> blastFlashes = new ArrayDeque<>(MAX_BLAST_FLASHES);
 	private final ArrayDeque<CraterSmolder> craterSmolders = new ArrayDeque<>(MAX_CRATER_SMOLDERS);
+	private final ArrayDeque<DelayedShahedBurst> delayedShahedBursts = new ArrayDeque<>(16);
 	private final Map<Integer, TrackedShot> recentShotOrigins = new LinkedHashMap<>();
 	private int rngCounter;
 
@@ -1369,6 +1396,29 @@ public final class MuzzleBlastPool {
 			return;
 		}
 		pushBounded(blastFlashes, new BlastFlash(x, y, z, rangeM, peakIntensity, lifetimeS), MAX_BLAST_FLASHES);
+	}
+
+	public void spawnShockwaveRing(
+		double x, double y, double z,
+		float startRadiusM,
+		float endRadiusM,
+		float lifetimeS,
+		int baseRgb
+	) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+			|| !Float.isFinite(startRadiusM) || !Float.isFinite(endRadiusM) || !Float.isFinite(lifetimeS)) {
+			return;
+		}
+		pushBounded(shockwaveRings, new ShockwaveRing(
+			x, y, z, Math.max(0.05f, startRadiusM), Math.max(0.2f, endRadiusM), Math.max(0.05f, lifetimeS), baseRgb
+		), MAX_SHOCKWAVES);
+	}
+
+	public void scheduleShahedStage2(double x, double y, double z, boolean airburst, float delayS) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		pushBounded(delayedShahedBursts, new DelayedShahedBurst(x, y, z, airburst, delayS), 16);
 	}
 
 	public void spawnCraterSmolder(double x, double y, double z, float radiusM, float durationS) {
@@ -2054,6 +2104,16 @@ public final class MuzzleBlastPool {
 			}
 		}
 
+		Iterator<DelayedShahedBurst> delayedIt = delayedShahedBursts.iterator();
+		while (delayedIt.hasNext()) {
+			DelayedShahedBurst db = delayedIt.next();
+			db.ageS += dt;
+			if (db.ageS >= db.delayS) {
+				delayedIt.remove();
+				emitShahedStage2Expansion(db);
+			}
+		}
+
 		float sparkDrag = Math.clamp(1.0f - SPARK_DRAG_PER_S * dt, 0.0f, 1.0f);
 		Iterator<SparkStreak> sparkIt = sparkStreaks.iterator();
 		while (sparkIt.hasNext()) {
@@ -2207,6 +2267,72 @@ public final class MuzzleBlastPool {
 		}
 	}
 
+	private void emitShahedStage2Expansion(DelayedShahedBurst db) {
+		// ~30 m billowing mushroom crown, soot stem & incandescent ember tongues (~22 s cloud persistence).
+		int capCount = 18;
+		for (int i = 0; i < capCount; i++) {
+			double theta = (2.0 * Math.PI * i) / capCount + (nextUnitFloat() - 0.5) * 0.25;
+			float rOff = 1.6f + nextUnitFloat() * 4.2f;
+			float rSpd = 3.6f + nextUnitFloat() * 4.8f;
+			float upSpd = 3.8f + nextUnitFloat() * 4.6f;
+			boolean ember = i < 5;
+			int startRgb = ember ? 0x9C4418 : ((i & 1) == 0 ? 0x1E1C1A : 0x36322E);
+			float lifeS = 18.5f + nextUnitFloat() * 5.0f;
+			spawnBillboard(
+				db.x + Math.cos(theta) * rOff,
+				db.y + 1.8 + nextUnitFloat() * 3.5,
+				db.z + Math.sin(theta) * rOff,
+				(float) Math.cos(theta) * rSpd,
+				upSpd,
+				(float) Math.sin(theta) * rSpd,
+				0.52f, 0.62f,
+				2.6f + nextUnitFloat() * 0.9f,
+				7.8f + nextUnitFloat() * 3.8f,
+				(nextUnitFloat() - 0.5f) * 0.75f,
+				startRgb, 0x524E4A,
+				0.84f, false, true,
+				SpriteKind.SMOKE,
+				lifeS
+			);
+		}
+		for (int i = 0; i < 8; i++) {
+			double theta = (2.0 * Math.PI * i) / 8.0 + nextUnitFloat() * 0.3;
+			float rSpd = 2.2f + nextUnitFloat() * 3.2f;
+			spawnBillboard(
+				db.x + Math.cos(theta) * 1.8,
+				db.y + 1.4 + nextUnitFloat() * 2.6,
+				db.z + Math.sin(theta) * 1.8,
+				(float) Math.cos(theta) * rSpd,
+				4.8f + nextUnitFloat() * 4.2f,
+				(float) Math.sin(theta) * rSpd,
+				0.95f, 1.45f,
+				1.6f + nextUnitFloat() * 0.6f,
+				4.8f + nextUnitFloat() * 1.8f,
+				(nextUnitFloat() - 0.5f) * 1.8f,
+				0xFFD452, 0xD82E08,
+				0.88f, true, true,
+				SpriteKind.VOXEL_FLAME,
+				0.85f + nextUnitFloat() * 0.55f
+			);
+		}
+		if (!db.airburst) {
+			for (int i = 0; i < 16; i++) {
+				double theta = (2.0 * Math.PI * i) / 16.0;
+				float spd = 5.0f + nextUnitFloat() * 8.0f;
+				spawnSpark(
+					db.x + Math.cos(theta) * 2.2,
+					db.y + 2.4,
+					db.z + Math.sin(theta) * 2.2,
+					(float) Math.cos(theta) * spd,
+					6.5f + nextUnitFloat() * 6.5f,
+					(float) Math.sin(theta) * spd,
+					0.95f + nextUnitFloat() * 0.55f,
+					(i & 1) == 0 ? 0xFFF2AA : 0xFF7B1C
+				);
+			}
+		}
+	}
+
 	public boolean isEmpty() {
 		return !hasAdditiveEffects()
 			&& trackMarks.isEmpty()
@@ -2215,7 +2341,8 @@ public final class MuzzleBlastPool {
 			&& customBillboards.isEmpty()
 			&& dirtClods.isEmpty()
 			&& blastFlashes.isEmpty()
-			&& craterSmolders.isEmpty();
+			&& craterSmolders.isEmpty()
+			&& delayedShahedBursts.isEmpty();
 	}
 
 	public boolean hasAdditiveEffects() {
@@ -2288,6 +2415,7 @@ public final class MuzzleBlastPool {
 		dirtClods.clear();
 		blastFlashes.clear();
 		craterSmolders.clear();
+		delayedShahedBursts.clear();
 		recentShotOrigins.clear();
 	}
 

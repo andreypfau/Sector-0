@@ -15,6 +15,7 @@ import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.uav.UavCameraState;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -280,6 +281,18 @@ public final class RadioOpenAlMixer {
 		RadioUdpClient udpClient,
 		float worldDuck
 	) {
+		tick(client, radioState, worldState, assets, udpClient, worldDuck, worldDuck);
+	}
+
+	public void tick(
+		Minecraft client,
+		RadioClientState radioState,
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		RadioUdpClient udpClient,
+		float headsetDuck,
+		float worldDuck
+	) {
 		Objects.requireNonNull(radioState, "radioState");
 		Objects.requireNonNull(worldState, "worldState");
 		Objects.requireNonNull(udpClient, "udpClient");
@@ -301,7 +314,7 @@ public final class RadioOpenAlMixer {
 		for (StreamKey key : udpClient.activeStreamKeys()) {
 			SinkMix mix = resolveSinkMix(
 				key.receiverKind(), key.receiverId(), radioState, worldState, assets, client,
-				listenerPos, localSeat, worldDuck, mcPlayersVol
+				listenerPos, localSeat, headsetDuck, worldDuck, mcPlayersVol
 			);
 			if (mix == null || mix.gain <= 0.001f) {
 				// Drain buffered frames cleanly even when muted/out-of-range so jitter buffer doesn't stagnate.
@@ -363,7 +376,7 @@ public final class RadioOpenAlMixer {
 			float sigQ = snap != null ? snap.signalQ() : 0.0f;
 			float det = snap != null ? snap.detune01() : 0.0f;
 			float jam = snap != null ? snap.jammer01() : 0.0f;
-			float gain = computeOwnHandheldGain(radioState.handheldVol(), worldDuck) * mcPlayersVol;
+			float gain = computeOwnHandheldGain(radioState.handheldVol(), headsetDuck) * mcPlayersVol;
 			StreamKey idleKey = new StreamKey(RadioClientState.RECEIVER_OWN_HANDHELD, 0, IDLE_STATIC_STREAM_ID);
 			float[] idleOut = stepIdleStaticStream(
 				idleKey, SpeakerProfile.HANDHELD_SPEAKER, true, 0.0, 0.0, 0.0, gain, 1.0f, 16.0f,
@@ -385,7 +398,7 @@ public final class RadioOpenAlMixer {
 				float jam = snap != null ? snap.jammer01() : 0.0f;
 				SinkMix cabMix = resolveSinkMix(
 					RadioClientState.RECEIVER_VEHICLE_CAB, seatedVehicleId, radioState, worldState, assets, client,
-					listenerPos, localSeat, worldDuck, mcPlayersVol
+					listenerPos, localSeat, headsetDuck, worldDuck, mcPlayersVol
 				);
 				if (cabMix != null && cabMix.gain > 0.001f) {
 					StreamKey idleKey = new StreamKey(RadioClientState.RECEIVER_VEHICLE_CAB, seatedVehicleId, IDLE_STATIC_STREAM_ID);
@@ -509,6 +522,7 @@ public final class RadioOpenAlMixer {
 		Minecraft client,
 		double[] listenerPos,
 		SeatBinding localSeat,
+		float headsetDuck,
 		float worldDuck,
 		float mcPlayersVol
 	) {
@@ -517,7 +531,7 @@ public final class RadioOpenAlMixer {
 			if (!radioState.handheldPower()) {
 				return null;
 			}
-			float gain = computeOwnHandheldGain(radioState.handheldVol(), worldDuck) * mcPlayersVol;
+			float gain = computeOwnHandheldGain(radioState.handheldVol(), headsetDuck) * mcPlayersVol;
 			return new SinkMix(
 				SpeakerProfile.HANDHELD_SPEAKER, radioState.handheldSquelch(),
 				true, 0.0, 0.0, 0.0, gain, 1.0f, 16.0f,
@@ -637,6 +651,10 @@ public final class RadioOpenAlMixer {
 	private static double[] resolveListenerPos(Minecraft mc) {
 		if (mc == null) {
 			return null;
+		}
+		if (UavCameraState.shared().isActive() && mc.player != null) {
+			Vec3 p = mc.player.getEyePosition();
+			return new double[] {p.x, p.y, p.z};
 		}
 		if (mc.gameRenderer != null) {
 			Camera cam = mc.gameRenderer.mainCamera();

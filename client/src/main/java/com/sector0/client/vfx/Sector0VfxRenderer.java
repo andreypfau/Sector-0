@@ -23,6 +23,7 @@ import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveSmokeCloud;
 import com.sector0.client.state.ClientWorldState.ActiveWeaponBullet;
+import com.sector0.client.uav.FiberFilamentRenderer;
 import com.sector0.client.vfx.MuzzleBlastPool.BloodDecal;
 import com.sector0.client.vfx.MuzzleBlastPool.BlowoutJet;
 import com.sector0.client.vfx.MuzzleBlastPool.BulletHoleDecal;
@@ -291,6 +292,7 @@ public final class Sector0VfxRenderer {
 		List<ActiveSmokeCloud> smokeClouds = worldState.smokeClouds();
 		List<ActiveWeaponBullet> weaponBullets = worldState.activeWeaponBullets();
 		Collection<BlockDecalEntry> decals = worldState.decals();
+		boolean hasFiberFilaments = !worldState.fiberFilaments().isEmpty();
 		boolean hasRagdollNpcs = !ragdollNpcManager.isEmpty();
 		boolean hasAdditiveBlast = muzzleBlastPool.hasAdditiveEffects();
 		boolean hasTacticalBeams = hasActiveTacticalBeams(worldState);
@@ -305,6 +307,7 @@ public final class Sector0VfxRenderer {
 			&& smokeClouds.isEmpty()
 			&& weaponBullets.isEmpty()
 			&& decals.isEmpty()
+			&& !hasFiberFilaments
 			&& !hasRagdollNpcs
 			&& !hasAdditiveBlast
 			&& !hasTacticalBeams) {
@@ -497,6 +500,10 @@ public final class Sector0VfxRenderer {
 
 		if (!smokeClouds.isEmpty() || !customBillboards.isEmpty()) {
 			submitSmokeAndBillboards(poseStack, translucentOrder, smokeClouds, customBillboards, partialTick, cam, flirActive, level);
+		}
+
+		if (hasFiberFilaments) {
+			FiberFilamentRenderer.render(poseStack, translucentOrder, atlas, worldState, cam, partialTick, flirActive, level);
 		}
 
 		if (hasAdditiveBlast) {
@@ -872,7 +879,7 @@ public final class Sector0VfxRenderer {
 		}
 	}
 
-	static RenderType translucentNoDepthWriteQuads(Identifier textureId) {
+	public static RenderType translucentNoDepthWriteQuads(Identifier textureId) {
 		return TRANSLUCENT_NO_DEPTH_WRITE_TYPES.computeIfAbsent(
 			Objects.requireNonNull(textureId, "textureId"),
 			id -> RenderType.create(

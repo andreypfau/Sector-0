@@ -177,7 +177,19 @@ public final class DecalTextureAtlas {
 			case SHOCK_DOME -> tileUv4x4(1, 1);
 			case EJECTA_PLUME -> tileUv4x4(2, 1);
 			case WISP -> tileUv4x4(3, 1);
+			case PIXEL_FLASH -> tileUv4x4(0, 2);
+			case AIRBURST_STAR -> tileUv4x4(1, 2);
+			case SHAPED_JET -> tileUv4x4(2, 2);
+			case FRAG_SPARK -> tileUv4x4(3, 2);
+			case VOXEL_FLAME -> tileUv4x4(0, 3);
+			case PROP_DUST -> tileUv4x4(1, 3);
+			case EW_PULSE -> tileUv4x4(2, 3);
+			case RATO_PLUME -> tileUv4x4(3, 3);
 		};
+	}
+
+	public static FilterMode vfxSpriteAtlasFilterMode() {
+		return FilterMode.NEAREST;
 	}
 
 	public static float[] vfxSmokeUvBounds() {
@@ -267,7 +279,8 @@ public final class DecalTextureAtlas {
 		}
 
 		uploadRgba(manager, smokePuffTextureId, SMOKE_PUFF_PX, generateSmokePuffPixels(SMOKE_PUFF_PX), nearestClamp);
-		uploadRgba(manager, vfxSpriteAtlasId, VFX_ATLAS_PX, generateVfxSpriteAtlasPixels(), nearestClamp);
+		GpuSampler vfxSampler = RenderSystem.getSamplerCache().getClampToEdge(vfxSpriteAtlasFilterMode());
+		uploadRgba(manager, vfxSpriteAtlasId, VFX_ATLAS_PX, generateVfxSpriteAtlasPixels(), vfxSampler);
 		uploadRgba(manager, trackTreadTextureId, TRACK_TREAD_PX, generateTrackTreadPixels(TRACK_TREAD_PX), linearClamp);
 		uploadRgba(manager, bloodSplatTextureId, BLOOD_SPLAT_PX, generateBloodSplatPixels(BLOOD_SPLAT_PX), linearClamp);
 
@@ -737,7 +750,198 @@ public final class DecalTextureAtlas {
 			}
 		}
 
+		// Row 2 & 3 (slots 8..15): crisp 2x2 blocky Minecraft pixel-art sprites for UAV/grenade VFX.
+		paintVfxPixelFlash(out, 0, 2 * s);
+		paintVfxAirburstStar(out, s, 2 * s);
+		paintVfxShapedJet(out, 2 * s, 2 * s);
+		paintVfxFragSpark(out, 3 * s, 2 * s);
+		paintVfxVoxelFlame(out, 0, 3 * s);
+		paintVfxPropDust(out, s, 3 * s);
+		paintVfxEwPulse(out, 2 * s, 3 * s);
+		paintVfxRatoPlume(out, 3 * s, 3 * s);
+
 		return out;
+	}
+
+	private static void fillVfxBlock2x2(int[] out, int ox, int oy, int bx, int by, int argb) {
+		if (argb == 0 || bx == 0 && by == 0) {
+			return;
+		}
+		int row0 = (oy + by) * VFX_ATLAS_PX + (ox + bx);
+		int row1 = row0 + VFX_ATLAS_PX;
+		out[row0] = argb;
+		out[row0 + 1] = argb;
+		out[row1] = argb;
+		out[row1 + 1] = argb;
+	}
+
+	private static float vfxNormCoord(int blockStart) {
+		return ((blockStart + 1.0f) / VFX_TILE_PX) * 2.0f - 1.0f;
+	}
+
+	private static void paintVfxPixelFlash(int[] out, int ox, int oy) {
+		for (int by = 0; by < VFX_TILE_PX; by += 2) {
+			float ny = vfxNormCoord(by);
+			for (int bx = 0; bx < VFX_TILE_PX; bx += 2) {
+				float nx = vfxNormCoord(bx);
+				float ax = Math.abs(nx);
+				float ay = Math.abs(ny);
+				boolean cardinalSpike = (ax <= 0.14f && ay <= 0.88f) || (ay <= 0.14f && ax <= 0.88f);
+				boolean diagDiamond = (ax + ay) <= 0.62f;
+				if (!cardinalSpike && !diagDiamond) {
+					continue;
+				}
+				float manhattan = ax + ay;
+				int a = manhattan <= 0.34f ? 255 : (manhattan <= 0.62f ? 215 : 155);
+				int lum = manhattan <= 0.34f ? 255 : 225;
+				fillVfxBlock2x2(out, ox, oy, bx, by, (a << 24) | (lum << 16) | (lum << 8) | lum);
+			}
+		}
+	}
+
+	private static void paintVfxAirburstStar(int[] out, int ox, int oy) {
+		for (int by = 0; by < VFX_TILE_PX; by += 2) {
+			float ny = vfxNormCoord(by);
+			for (int bx = 0; bx < VFX_TILE_PX; bx += 2) {
+				float nx = vfxNormCoord(bx);
+				float r = (float) Math.hypot(nx, ny);
+				if (r > 0.90f) {
+					continue;
+				}
+				float ax = Math.abs(nx);
+				float ay = Math.abs(ny);
+				boolean core = r <= 0.34f;
+				boolean diagonalRay = Math.abs(ax - ay) <= 0.14f && r <= 0.78f;
+				boolean cardinalPellet = (ax <= 0.10f || ay <= 0.10f) && r >= 0.44f && r <= 0.86f
+					&& ((pixelHash(bx, by, 907) % 3) != 0);
+				if (!core && !diagonalRay && !cardinalPellet) {
+					continue;
+				}
+				int a = core ? 255 : (diagonalRay ? 205 : 175);
+				int lum = core ? 255 : 230;
+				fillVfxBlock2x2(out, ox, oy, bx, by, (a << 24) | (lum << 16) | (lum << 8) | lum);
+			}
+		}
+	}
+
+	private static void paintVfxShapedJet(int[] out, int ox, int oy) {
+		for (int by = 0; by < VFX_TILE_PX; by += 2) {
+			float ny = vfxNormCoord(by);
+			for (int bx = 0; bx < VFX_TILE_PX; bx += 2) {
+				float nx = vfxNormCoord(bx);
+				float ax = Math.abs(nx);
+				boolean lance = ax <= 0.14f && Math.abs(ny) <= 0.90f;
+				boolean throat = ax <= 0.38f && ny >= 0.16f && ny <= 0.68f;
+				boolean chevron = Math.abs(Math.abs(ny - 0.18f) - ax * 1.45f) <= 0.16f && ax <= 0.62f && ny >= -0.35f;
+				if (!lance && !throat && !chevron) {
+					continue;
+				}
+				int a = lance ? 255 : (throat ? 225 : 165);
+				int lum = lance ? 255 : 220;
+				fillVfxBlock2x2(out, ox, oy, bx, by, (a << 24) | (lum << 16) | (lum << 8) | lum);
+			}
+		}
+	}
+
+	private static void paintVfxFragSpark(int[] out, int ox, int oy) {
+		for (int by = 2; by < VFX_TILE_PX - 2; by += 2) {
+			float ny = vfxNormCoord(by);
+			for (int bx = 2; bx < VFX_TILE_PX - 2; bx += 2) {
+				float nx = vfxNormCoord(bx);
+				float r = (float) Math.hypot(nx, ny);
+				int h = pixelHash(bx, by, 1013);
+				boolean centerCross = (Math.abs(nx) <= 0.10f && Math.abs(ny) <= 0.42f)
+					|| (Math.abs(ny) <= 0.10f && Math.abs(nx) <= 0.42f);
+				boolean outerSpeck = r >= 0.38f && r <= 0.86f && (h % 5) == 0;
+				if (!centerCross && !outerSpeck) {
+					continue;
+				}
+				int a = r <= 0.20f ? 255 : (centerCross ? 215 : 190);
+				int lum = (h & 1) == 0 ? 255 : 225;
+				fillVfxBlock2x2(out, ox, oy, bx, by, (a << 24) | (lum << 16) | (lum << 8) | lum);
+			}
+		}
+	}
+
+	private static void paintVfxVoxelFlame(int[] out, int ox, int oy) {
+		// Minecraft-style stepped voxel flame: blocky hot base + jagged climbing flame tongues.
+		for (int by = 0; by < VFX_TILE_PX; by += 2) {
+			float ny = vfxNormCoord(by); // -1 top, +1 bottom
+			float baseWidth = 0.72f * (1.0f - smoothstep(-0.85f, 0.82f, -ny));
+			for (int bx = 0; bx < VFX_TILE_PX; bx += 2) {
+				float nx = vfxNormCoord(bx);
+				if (ny > 0.88f || ny < -0.88f) {
+					continue;
+				}
+				int h = pixelHash(bx, by, 1129);
+				float tongueEdge = baseWidth + ((h % 3) - 1) * 0.11f;
+				boolean inFlame = Math.abs(nx) <= tongueEdge && (ny >= -0.30f || (h % 4) != 0);
+				boolean floatingEmber = ny < -0.35f && ny >= -0.82f && Math.abs(nx) <= 0.36f && (h % 7) == 0;
+				if (!inFlame && !floatingEmber) {
+					continue;
+				}
+				boolean core = Math.abs(nx) <= 0.28f && ny >= 0.08f && ny <= 0.68f;
+				int a = core ? 255 : (inFlame ? 215 : 175);
+				int lum = core ? 255 : (ny > 0.15f ? 235 : 195);
+				fillVfxBlock2x2(out, ox, oy, bx, by, (a << 24) | (lum << 16) | (lum << 8) | lum);
+			}
+		}
+	}
+
+	private static void paintVfxPropDust(int[] out, int ox, int oy) {
+		for (int by = 0; by < VFX_TILE_PX; by += 2) {
+			float ny = vfxNormCoord(by);
+			for (int bx = 0; bx < VFX_TILE_PX; bx += 2) {
+				float nx = vfxNormCoord(bx);
+				float ellip = (float) Math.hypot(nx / 0.90f, ny / 0.56f);
+				if (ellip > 0.96f || (ellip < 0.24f && (pixelHash(bx, by, 1217) & 1) == 0)) {
+					continue;
+				}
+				int step = Math.clamp(Math.round((1.0f - ellip * 0.65f) * 5.0f), 1, 5);
+				int a = Math.clamp(step * 42, 42, 210);
+				int lum = 200 + (step * 10);
+				fillVfxBlock2x2(out, ox, oy, bx, by, (a << 24) | (lum << 16) | (lum << 8) | lum);
+			}
+		}
+	}
+
+	private static void paintVfxEwPulse(int[] out, int ox, int oy) {
+		for (int by = 0; by < VFX_TILE_PX; by += 2) {
+			float ny = vfxNormCoord(by);
+			for (int bx = 0; bx < VFX_TILE_PX; bx += 2) {
+				float nx = vfxNormCoord(bx);
+				float r = (float) Math.hypot(nx, ny);
+				boolean outerRing = r >= 0.66f && r <= 0.88f;
+				boolean innerRing = r >= 0.28f && r <= 0.42f;
+				boolean cardinalGap = (Math.abs(nx) <= 0.10f || Math.abs(ny) <= 0.10f) && r > 0.55f;
+				if (!(outerRing && !cardinalGap) && !innerRing) {
+					continue;
+				}
+				int a = innerRing ? 205 : 165;
+				int lum = innerRing ? 255 : 225;
+				fillVfxBlock2x2(out, ox, oy, bx, by, (a << 24) | (lum << 16) | (lum << 8) | lum);
+			}
+		}
+	}
+
+	private static void paintVfxRatoPlume(int[] out, int ox, int oy) {
+		for (int by = 0; by < VFX_TILE_PX; by += 2) {
+			float ny = vfxNormCoord(by);
+			for (int bx = 0; bx < VFX_TILE_PX; bx += 2) {
+				float nx = vfxNormCoord(bx);
+				float dMain = (float) Math.hypot(nx * 1.05f, (ny - 0.08f) * 0.95f);
+				float dUpper = (float) Math.hypot((nx - 0.22f) * 1.35f, (ny + 0.34f) * 1.35f);
+				float dSide = (float) Math.hypot((nx + 0.28f) * 1.35f, (ny - 0.12f) * 1.35f);
+				float d = Math.min(dMain, Math.min(dUpper, dSide));
+				if (d > 0.82f) {
+					continue;
+				}
+				int step = Math.clamp(Math.round((1.0f - d * 0.72f) * 6.0f), 2, 6);
+				int a = Math.clamp(step * 40, 80, 240);
+				int lum = dMain <= 0.32f ? 255 : (195 + step * 8);
+				fillVfxBlock2x2(out, ox, oy, bx, by, (a << 24) | (lum << 16) | (lum << 8) | lum);
+			}
+		}
 	}
 
 	/**

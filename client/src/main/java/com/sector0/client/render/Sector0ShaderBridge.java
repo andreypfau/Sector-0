@@ -370,6 +370,33 @@ public final class Sector0ShaderBridge {
 		return pendingLightCount;
 	}
 
+	public static double frameCamX() {
+		return frameCamX;
+	}
+
+	public static double frameCamY() {
+		return frameCamY;
+	}
+
+	public static double frameCamZ() {
+		return frameCamZ;
+	}
+
+	public static float[] pendingLightPosRange(int index) {
+		if (index < 0 || index >= pendingLightCount) {
+			return null;
+		}
+		PackedLight l = LIGHT_POOL[index];
+		return new float[] {l.relX, l.relY, l.relZ, l.rangeM};
+	}
+
+	public static float pendingLightIntensity(int index) {
+		if (index < 0 || index >= pendingLightCount) {
+			return 0.0f;
+		}
+		return LIGHT_POOL[index].intensity;
+	}
+
 	/**
 	 * Packs up to {@link #MAX_LIGHTS} highest-priority lights into the frame's std140 UBO buffer
 	 * and binds it into {@code customUniforms} under {@link #UNIFORM_BLOCK_NAME}.

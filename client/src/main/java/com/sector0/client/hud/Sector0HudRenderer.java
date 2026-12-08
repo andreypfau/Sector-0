@@ -77,6 +77,8 @@ import com.sector0.client.state.ClientWorldState.ActiveSmokeCloud;
 import com.sector0.client.state.ClientWorldState.ActiveXRayHit;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavHudOverlay;
 import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -657,19 +659,22 @@ public final class Sector0HudRenderer {
 		VehicleClientEntity vehicle = seat != null ? worldState.vehicle(seat.vehicleId()).orElse(null) : null;
 		boolean activeVehicleSeated = seat != null && vehicle != null && !vehicle.isKnockedOut();
 
+		boolean uavCamActive = UavCameraState.shared().isActive();
 		MedicalState med = worldState.localMedical(player.getId()).orElse(null);
 		MedicalDetailedState detMed = worldState.localDetailedMedical().orElse(null);
-		boolean medicalVisible = (!activeVehicleSeated && (detMed != null || med != null))
-			|| (detMed != null && isDetailedMedicalAlert(detMed))
-			|| (med != null && shouldShowMedical(med));
+		boolean medicalVisible = !uavCamActive && (
+			(!activeVehicleSeated && (detMed != null || med != null))
+				|| (detMed != null && isDetailedMedicalAlert(detMed))
+				|| (med != null && shouldShowMedical(med))
+		);
 
 		ActiveXRayHit activeXRay = worldState.activeXRay().orElse(null);
 		boolean xrayVisible = activeXRay != null && !XRayProjection.isExpired(activeXRay.ageSeconds());
 
-		boolean holdEwJammer = !activeVehicleSeated && Sector0Keybinds.isHoldingEwJammerOnFoot();
-		boolean holdTacticalRadio = !activeVehicleSeated && !holdEwJammer && Sector0Keybinds.isHoldingTacticalRadioOnFoot();
-		boolean aimingWorldJammer = !activeVehicleSeated && Sector0Keybinds.targetWorldJammerId() > 0;
-		String enterPromptText = (activeVehicleSeated || holdEwJammer || aimingWorldJammer)
+		boolean holdEwJammer = !activeVehicleSeated && !uavCamActive && Sector0Keybinds.isHoldingEwJammerOnFoot();
+		boolean holdTacticalRadio = !activeVehicleSeated && !uavCamActive && !holdEwJammer && Sector0Keybinds.isHoldingTacticalRadioOnFoot();
+		boolean aimingWorldJammer = !activeVehicleSeated && !uavCamActive && Sector0Keybinds.targetWorldJammerId() > 0;
+		String enterPromptText = (activeVehicleSeated || uavCamActive || holdEwJammer || aimingWorldJammer)
 			? null
 			: controller.enterablePrompt(holdTacticalRadio).orElse(null);
 
@@ -736,6 +741,8 @@ public final class Sector0HudRenderer {
 				gfx, client, font, worldState, assets, va, optics, controller, seatDef, activeOptic, activeWeapon, activeShell,
 				vehicle, opticsHeaderStr, layout, screenW, screenH
 			);
+		} else if (uavCamActive) {
+			UavHudOverlay.renderActiveUavHud(gfx, client, font, worldState, controller, screenW, screenH, nowMs);
 		} else if (enterPromptText != null) {
 			InteractionCallout callout = controller.enterableCallout(holdTacticalRadio).orElse(null);
 			if (callout != null) {
@@ -789,9 +796,11 @@ public final class Sector0HudRenderer {
 				renderMedicalHud(gfx, font, med, layout.medical(), screenW, screenH);
 			}
 		}
-		renderEquipmentPromptsAndRadioBadge(
-			gfx, client, font, worldState, assets, controller, layout, activeVehicleSeated, vehicle, optics, nowMs, screenW, screenH
-		);
+		if (!uavCamActive) {
+			renderEquipmentPromptsAndRadioBadge(
+				gfx, client, font, worldState, assets, controller, layout, activeVehicleSeated, vehicle, optics, nowMs, screenW, screenH
+			);
+		}
 		CALLOUT_ANCHOR_LATCH.endFrame();
 		if (qaActive) {
 			QaBridgeServer.telemetry().endHudFrame();
@@ -926,7 +935,8 @@ public final class Sector0HudRenderer {
 
 		// 3) Minimal bottom-right handheld radio status indicator when powered on.
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
-		if (radioState.handheldPresent() && radioState.handheldPower()) {
+		boolean radioBadgeVisible = radioState.handheldPresent() && radioState.handheldPower();
+		if (radioBadgeVisible) {
 			int freqKhz = radioState.handheldFreqKhz();
 			String freqStr = (freqKhz % 100) == 0
 				? String.format(Locale.ROOT, "%.1f", freqKhz / 1000.0)
@@ -947,6 +957,11 @@ public final class Sector0HudRenderer {
 			drawRadioWaveIcon(gfx, bx + 2, by + 1, 16, ledArgb, tx || rx, jammed);
 			gfx.text(font, freqStr, bx + 19, by + 5, TEXT_BRIGHT);
 			gfx.fill(bx + badgeW - 7, by + 7, bx + badgeW - 3, by + 11, ledArgb);
+		}
+
+		// 4) On-foot infantry grenade pin/cooking & carried active EW jammer mini-HUD.
+		if (!activeVehicleSeated) {
+			UavHudOverlay.renderInfantryMiniHud(gfx, Minecraft.getInstance(), font, radioBadgeVisible, screenW, screenH, nowMs);
 		}
 	}
 

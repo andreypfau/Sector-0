@@ -82,6 +82,9 @@ public final class ArtilleryMapScreen extends Screen {
 	public static final int UNIT_KIND_SPG = 1;
 	public static final int UNIT_KIND_MLRS = 2;
 	public static final int UNIT_KIND_INFANTRY = 3;
+	public static final int UNIT_KIND_RECON_UAV = 4;
+	public static final int UNIT_KIND_LOITERING_UAV = 5;
+	public static final int UNIT_KIND_EW_JAMMER = 6;
 
 	public static final double MIN_ZOOM = 0.5;
 	public static final double MAX_ZOOM = 4.0;
@@ -1797,7 +1800,7 @@ public final class ArtilleryMapScreen extends Screen {
 		// 1. 2D badges projected cleanly over real 3D world objects (strict anti-radar TacticalMapSnapshot!).
 		renderProjectedTacticalBadges(gfx, ownVeh, spec, sol, theme);
 
-		// 2. Slim top telemetry pill + high-contrast red rejection banner only when rejected.
+		// 2. Slim top telemetry pill + compact UAV/EW icon legend + high-contrast red rejection banner only when rejected.
 		renderTopTelemetryStrip(gfx, ownVeh, spec, sol, theme);
 
 		// 3. Compact Russian horizontal bottom tactical bar (~36 px tall, >92% pure unobstructed 3D world!).
@@ -1980,9 +1983,10 @@ public final class ArtilleryMapScreen extends Screen {
 				String tag = friendly
 					? unitKindLabel(blip.unitKind())
 					: String.format(Locale.ROOT, "%s %.1fс", unitKindLabel(blip.unitKind()), blip.remainingS());
-				int col = friendly ? theme.allyBlip() : theme.danger();
-				gfx.fill(bx - 3, by - 3, bx + 4, by + 4, withAlpha(col, 0.35f));
-				gfx.outline(bx - 3, by - 3, 7, 7, col);
+				int col = !friendly
+					? theme.danger()
+					: (blip.unitKind() == UNIT_KIND_EW_JAMMER ? 0xFF7CAEFF : theme.allyBlip());
+				drawTacticalBlipIcon(gfx, bx, by, blip.unitKind(), col);
 				gfx.text(this.font, tag, bx + 6, by - 4, col, true);
 			}
 
@@ -2084,6 +2088,7 @@ public final class ArtilleryMapScreen extends Screen {
 		gfx.fill(tx, ty, tx + tw, ty + 14, theme.barBg());
 		gfx.outline(tx, ty, tw, 14, theme.border());
 		gfx.centeredText(this.font, trimToWidth(topText, tw - 8), this.width / 2, ty + 3, theme.textBright());
+		renderCompactUnitLegend(gfx, tx, tw, ty, theme);
 
 		// Compact red warning strip when rejected or carrying an advisory mid-flight obstacle hit.
 		boolean obstacleWarn = sol != null && sol.obstacleHit().isPresent();
@@ -2805,8 +2810,90 @@ public final class ArtilleryMapScreen extends Screen {
 			case UNIT_KIND_SPG -> "САУ";
 			case UNIT_KIND_MLRS -> "РСЗО";
 			case UNIT_KIND_INFANTRY -> "ПЕХ";
+			case UNIT_KIND_RECON_UAV -> "БПЛА-Р";
+			case UNIT_KIND_LOITERING_UAV -> "БПЛА-У";
+			case UNIT_KIND_EW_JAMMER -> "РЭБ";
 			default -> "ЦЕЛЬ";
 		};
+	}
+
+	/**
+	 * Draws a compact crisp vector symbol for any tactical unit kind across artillery and UAV screens.
+	 */
+	public static void drawTacticalBlipIcon(GuiGraphicsExtractor gfx, int bx, int by, int unitKind, int col) {
+		int fillCol = withAlpha(col, 0.34f);
+		switch (unitKind) {
+			case UNIT_KIND_RECON_UAV -> {
+				// Swept recon delta wing chevron pointing up + nose dot.
+				gfx.fill(bx - 1, by - 4, bx + 2, by + 3, fillCol);
+				gfx.verticalLine(bx, by - 4, by + 3, col);
+				gfx.horizontalLine(bx - 4, bx + 4, by + 1, col);
+				gfx.horizontalLine(bx - 2, bx + 2, by - 1, col);
+				gfx.fill(bx - 4, by + 1, bx - 3, by + 3, col);
+				gfx.fill(bx + 4, by + 1, bx + 5, by + 3, col);
+			}
+			case UNIT_KIND_LOITERING_UAV -> {
+				// Cross-wing loitering munition silhouette + central diamond warhead.
+				gfx.fill(bx - 2, by - 2, bx + 3, by + 3, fillCol);
+				gfx.verticalLine(bx, by - 4, by + 4, col);
+				gfx.horizontalLine(bx - 4, bx + 4, by - 1, col);
+				gfx.horizontalLine(bx - 3, bx + 3, by + 2, col);
+				gfx.outline(bx - 2, by - 2, 5, 5, col);
+			}
+			case UNIT_KIND_EW_JAMMER -> {
+				// EW dipole mast + twin emission wave ticks.
+				gfx.fill(bx - 3, by - 3, bx + 4, by + 4, withAlpha(col, 0.22f));
+				gfx.verticalLine(bx, by - 4, by + 4, col);
+				gfx.horizontalLine(bx - 2, bx + 2, by + 3, col);
+				gfx.verticalLine(bx - 3, by - 3, by + 1, col);
+				gfx.verticalLine(bx + 3, by - 3, by + 1, col);
+				gfx.fill(bx - 1, by - 4, bx + 2, by - 2, col);
+			}
+			case UNIT_KIND_MLRS -> {
+				// Three stacked rocket rail bars.
+				gfx.fill(bx - 3, by - 3, bx + 4, by + 4, fillCol);
+				gfx.outline(bx - 3, by - 3, 7, 7, col);
+				gfx.horizontalLine(bx - 2, bx + 2, by - 1, col);
+				gfx.horizontalLine(bx - 2, bx + 2, by + 1, col);
+			}
+			case UNIT_KIND_SPG -> {
+				// Self-propelled howitzer box + elevated gun line.
+				gfx.fill(bx - 3, by - 2, bx + 4, by + 4, fillCol);
+				gfx.outline(bx - 3, by - 2, 7, 6, col);
+				gfx.verticalLine(bx + 1, by - 5, by - 1, col);
+			}
+			default -> {
+				gfx.fill(bx - 3, by - 3, bx + 4, by + 4, fillCol);
+				gfx.outline(bx - 3, by - 3, 7, 7, col);
+				if (unitKind == UNIT_KIND_MBT) {
+					gfx.horizontalLine(bx, bx + 5, by, col);
+				}
+			}
+		}
+	}
+
+	private void renderCompactUnitLegend(GuiGraphicsExtractor gfx, int topBarX, int topBarW, int ty, Theme theme) {
+		int[] kinds = {UNIT_KIND_RECON_UAV, UNIT_KIND_LOITERING_UAV, UNIT_KIND_EW_JAMMER};
+		int[] cols = {theme.allyBlip(), theme.warn(), 0xFF7CAEFF};
+		int totalW = 8;
+		for (int kind : kinds) {
+			totalW += 12 + this.font.width(unitKindLabel(kind)) + 6;
+		}
+		int rightSpace = this.width - (topBarX + topBarW) - 10;
+		if (rightSpace < totalW) {
+			return;
+		}
+		int lx = this.width - totalW - 6;
+		gfx.fill(lx, ty, lx + totalW, ty + 14, theme.barBg());
+		gfx.outline(lx, ty, totalW, 14, theme.border());
+		int cx = lx + 8;
+		int cy = ty + 7;
+		for (int i = 0; i < kinds.length; i++) {
+			String lbl = unitKindLabel(kinds[i]);
+			drawTacticalBlipIcon(gfx, cx, cy, kinds[i], cols[i]);
+			gfx.text(this.font, lbl, cx + 6, ty + 3, cols[i], false);
+			cx += 12 + this.font.width(lbl) + 6;
+		}
 	}
 
 	private String trimToWidth(String text, int maxPx) {

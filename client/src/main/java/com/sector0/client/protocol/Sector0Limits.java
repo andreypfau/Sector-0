@@ -38,6 +38,11 @@ public final class Sector0Limits {
 	public static final int RADIO_FREQ_MIN_KHZ = 30_000;
 	public static final int RADIO_FREQ_MAX_KHZ = 108_000;
 
+	public static final int MAX_UAV_WAYPOINTS = 8;
+	public static final int MAX_UAV_STATES = 16;
+	public static final int MAX_FIBER_NODES = 96;
+	public static final int MAX_FUEL_FIRE_PATCHES = 24;
+	public static final int MAX_PEER_UAV_VISUALS = 32;
 	public static final int MAX_WOUNDS_PER_ZONE = 4;
 	public static final int MAX_MED_ITEM_ID_LEN = 32;
 

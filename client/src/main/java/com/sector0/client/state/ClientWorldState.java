@@ -2,6 +2,7 @@ package com.sector0.client.state;
 
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec;
+import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Limits;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.DetachedTurretSim.HullObstacleObb;
@@ -15,6 +16,11 @@ import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpsePostMortemUpdate;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
+import com.sector0.client.protocol.Sector0Messages.FiberFilamentSync;
+import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
+import com.sector0.client.protocol.Sector0Messages.FuelFirePatchEntry;
+import com.sector0.client.protocol.Sector0Messages.FuelFirePatchSync;
+import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MagPackSessionSync;
@@ -25,6 +31,8 @@ import com.sector0.client.protocol.Sector0Messages.MedicalSessionAck;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
@@ -45,6 +53,14 @@ import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.UavDespawn;
+import com.sector0.client.protocol.Sector0Messages.UavDropProjectile;
+import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
+import com.sector0.client.protocol.Sector0Messages.UavLauncherState;
+import com.sector0.client.protocol.Sector0Messages.UavSpawn;
+import com.sector0.client.protocol.Sector0Messages.UavStateBatch;
+import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
+import com.sector0.client.protocol.Sector0Messages.UavWaypointEntry;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
@@ -86,6 +102,17 @@ public final class ClientWorldState {
 	private static final int MAX_WEAPON_BULLETS = 256;
 	private static final int MAX_SMOKE_CLOUDS = 256;
 	private static final int MAX_PENDING_EVENTS = 512;
+	private static final int MAX_UAV_LAUNCHERS = 64;
+	private static final int MAX_ACTIVE_UAVS = 64;
+	private static final int MAX_ACTIVE_GRENADES = 128;
+	private static final int MAX_ACTIVE_UAV_DROPS = 128;
+	private static final int MAX_RATO_DEBRIS = 32;
+	private static final int MAX_FIBER_FILAMENTS = 64;
+	private static final float RATO_DEBRIS_LIFETIME_S = 4.0f;
+	private static final float RATO_TUMBLE_RAD_S = (float) Math.toRadians(220.0);
+	private static final float FIBER_SNAPPED_FADE_S = 8.0f;
+	private static final float GRENADE_MAX_AGE_S = 10.0f;
+	private static final float UAV_DROP_MAX_AGE_S = 20.0f;
 
 	public static final class ActiveWeaponBullet {
 		public static final float TRACER_IGNITION_DIST_M = 12.0f;
@@ -612,6 +639,592 @@ public final class ClientWorldState {
 		public int eventSeq() { return currEntry.eventSeq(); }
 	}
 
+	public static final class UavLauncherClientState {
+		public static final int STATE_ARMED = 0;
+		public static final int STATE_FIRING = 1;
+		public static final int STATE_RELOADING = 2;
+		public static final int STATE_EMPTY = 3;
+		public static final int STATE_DESPAWNED = 4;
+
+		private final int launcherId;
+		private int teamId;
+		private String specId;
+		private double[] pos;
+		private float prevYawRad;
+		private float currYawRad;
+		private int state;
+		private float reloadProgress;
+		private int reserveDrones;
+		private float firingElapsedS;
+		private long prevTimeNs;
+		private long currTimeNs;
+
+		UavLauncherClientState(UavLauncherState msg, long nowNs) {
+			this.launcherId = msg.launcherId();
+			this.teamId = msg.teamId();
+			this.specId = msg.specId();
+			this.pos = msg.pos();
+			this.prevYawRad = msg.yawRad();
+			this.currYawRad = msg.yawRad();
+			this.state = msg.state();
+			this.reloadProgress = msg.reloadProgress();
+			this.reserveDrones = msg.reserveDrones();
+			this.prevTimeNs = nowNs;
+			this.currTimeNs = nowNs;
+		}
+
+		void apply(UavLauncherState msg, long nowNs) {
+			this.teamId = msg.teamId();
+			this.specId = msg.specId();
+			this.pos = msg.pos();
+			this.prevYawRad = this.currYawRad;
+			this.currYawRad = msg.yawRad();
+			if (this.state != STATE_FIRING && msg.state() == STATE_FIRING) {
+				this.firingElapsedS = 0.0f;
+			} else if (msg.state() != STATE_FIRING) {
+				this.firingElapsedS = 0.0f;
+			}
+			this.state = msg.state();
+			this.reloadProgress = msg.reloadProgress();
+			this.reserveDrones = msg.reserveDrones();
+			this.prevTimeNs = this.currTimeNs;
+			this.currTimeNs = nowNs;
+		}
+
+		void step(float dtSeconds) {
+			if (state == STATE_FIRING) {
+				firingElapsedS += dtSeconds;
+			}
+		}
+
+		public int launcherId() { return launcherId; }
+		public int teamId() { return teamId; }
+		public String specId() { return specId; }
+		public double[] pos() { return pos.clone(); }
+		public float yawRad() { return currYawRad; }
+		public int state() { return state; }
+		public float reloadProgress() { return reloadProgress; }
+		public int reserveDrones() { return reserveDrones; }
+		public float firingElapsedS() { return firingElapsedS; }
+
+		public float interpolatedYawRad(long frameNs) {
+			float alpha = InterpolationMath.snapshotAlphaNs(prevTimeNs, currTimeNs, frameNs - 45_000_000L);
+			return InterpolationMath.lerpAngleRad(prevYawRad, currYawRad, alpha);
+		}
+
+		public float firingSlideFraction(float slideDurationS) {
+			if (state != STATE_FIRING || !(slideDurationS > 0.0f) || !Float.isFinite(slideDurationS)) {
+				return 0.0f;
+			}
+			float t = Math.clamp(firingElapsedS / slideDurationS, 0.0f, 1.0f);
+			return t * t;
+		}
+
+		public boolean isFiringSlideActive(float slideDurationS) {
+			return state == STATE_FIRING && Float.isFinite(slideDurationS) && slideDurationS > 0.0f && firingElapsedS < slideDurationS;
+		}
+	}
+
+	public static final class UavClientEntity {
+		private static final int SNAPSHOT_CAPACITY = 8;
+
+		public record TimedUavSnapshot(UavStateEntry entry, long timelineNs) {
+			public TimedUavSnapshot {
+				Objects.requireNonNull(entry, "entry");
+			}
+		}
+
+		public record UavSnapshotBracket(UavStateEntry prev, UavStateEntry next, float alpha) {
+			public UavSnapshotBracket {
+				Objects.requireNonNull(prev, "prev");
+				Objects.requireNonNull(next, "next");
+			}
+		}
+
+		private final int uavId;
+		private final int ownerLauncherId;
+		private final int ownerEntityId;
+		private final int teamId;
+		private final String specId;
+		private final String payloadId;
+		private final int terminalMode;
+		private final float orbitRadiusM;
+		private final List<UavWaypointEntry> waypoints;
+		private final double[] targetPos;
+		private final long spawnTimeNs;
+
+		private final TimedUavSnapshot[] ring = new TimedUavSnapshot[SNAPSHOT_CAPACITY];
+		private int ringHead;
+		private int ringSize;
+		private UavStateEntry prevEntry;
+		private UavStateEntry currEntry;
+		private int prevFlags;
+		private float propAnchorPhaseRad;
+		private long propAnchorTimeNs;
+		private float propCurrRpm;
+		private int remainingDrops;
+		private String loadedPayloadId;
+		private boolean hasStateBatch;
+
+		UavClientEntity(UavSpawn spawn, long nowNs) {
+			this.uavId = spawn.uavId();
+			this.ownerLauncherId = spawn.ownerLauncherId();
+			this.ownerEntityId = spawn.ownerEntityId();
+			this.teamId = spawn.teamId();
+			this.specId = spawn.specId();
+			this.payloadId = spawn.payloadId();
+			this.terminalMode = spawn.terminalMode();
+			this.orbitRadiusM = spawn.orbitRadiusM();
+			this.waypoints = spawn.waypoints();
+			this.targetPos = spawn.targetPos();
+			this.spawnTimeNs = nowNs;
+			this.loadedPayloadId = spawn.payloadId();
+			this.remainingDrops = "vog_17_drop".equals(spawn.payloadId())
+				? 2
+				: (spawn.payloadId().isEmpty() ? 0 : 1);
+
+			UavStateEntry initial = new UavStateEntry(
+				spawn.uavId(),
+				spawn.pos(),
+				spawn.vel(),
+				spawn.yawRad(),
+				spawn.pitchRad(),
+				spawn.rollRad(),
+				0.0f,
+				0.0f,
+				spawn.yawRad(),
+				spawn.pitchRad(),
+				defaultInitialRpm(spawn.specId()),
+				(spawn.flags() & Sector0Flags.UAV_FLAG_RATO_ATTACHED) != 0
+					? UavFlightPhase.RATO_BOOST
+					: UavFlightPhase.CRUISE,
+				spawn.flags(),
+				180.0f,
+				0
+			);
+			this.prevEntry = initial;
+			this.currEntry = initial;
+			this.prevFlags = spawn.flags();
+			this.propAnchorTimeNs = nowNs;
+			this.propCurrRpm = initial.propRpm();
+			pushRing(new TimedUavSnapshot(initial, nowNs));
+		}
+
+		private static float defaultInitialRpm(String specId) {
+			return switch (specId) {
+				case "shahed_136", "fpv_quad_10" -> 4200.0f;
+				case "lancet_3" -> 3600.0f;
+				case "mavic_3t" -> 3200.0f;
+				case "rq20_puma" -> 2800.0f;
+				default -> 3000.0f;
+			};
+		}
+
+		boolean applyState(UavStateEntry next, long nowNs) {
+			Objects.requireNonNull(next, "next");
+			this.hasStateBatch = true;
+			boolean ratoJettisoned = (prevFlags & Sector0Flags.UAV_FLAG_RATO_ATTACHED) != 0
+				&& (next.flags() & Sector0Flags.UAV_FLAG_RATO_ATTACHED) == 0;
+			this.prevFlags = next.flags();
+			this.prevEntry = this.currEntry;
+			this.currEntry = next;
+			this.propAnchorPhaseRad = propPhaseAtNs(nowNs);
+			this.propAnchorTimeNs = nowNs;
+			this.propCurrRpm = Float.isFinite(next.propRpm()) ? Math.max(0.0f, next.propRpm()) : 0.0f;
+
+			long timelineNs = nowNs;
+			if (ringSize > 0) {
+				TimedUavSnapshot last = getRing(ringSize - 1);
+				if (timelineNs <= last.timelineNs()) {
+					timelineNs = last.timelineNs() + 1_000_000L;
+				}
+			}
+			pushRing(new TimedUavSnapshot(next, timelineNs));
+			return ratoJettisoned;
+		}
+
+		void applyTelemetry(FpvLinkTelemetry telemetry) {
+			this.remainingDrops = Math.max(0, telemetry.remainingDrops());
+			if (!telemetry.loadedPayloadId().isEmpty()) {
+				this.loadedPayloadId = telemetry.loadedPayloadId();
+			} else if (this.remainingDrops == 0) {
+				this.loadedPayloadId = "";
+			}
+		}
+
+		void onDropReleased() {
+			if (remainingDrops > 0) {
+				remainingDrops--;
+			}
+		}
+
+		public UavSnapshotBracket sampleAtFrameNs(long frameTimeNs) {
+			return sampleAtRenderNs(frameTimeNs - VehicleClientEntity.JITTER_BUFFER_NS);
+		}
+
+		public UavSnapshotBracket sampleAtRenderNs(long renderTimeNs) {
+			if (ringSize == 0) {
+				return new UavSnapshotBracket(currEntry, currEntry, 1.0f);
+			}
+			TimedUavSnapshot first = getRing(0);
+			if (ringSize == 1 || renderTimeNs <= first.timelineNs()) {
+				return new UavSnapshotBracket(first.entry(), first.entry(), 1.0f);
+			}
+			TimedUavSnapshot last = getRing(ringSize - 1);
+			if (renderTimeNs >= last.timelineNs()) {
+				return new UavSnapshotBracket(last.entry(), last.entry(), 1.0f);
+			}
+			for (int i = 0; i < ringSize - 1; i++) {
+				TimedUavSnapshot a = getRing(i);
+				TimedUavSnapshot b = getRing(i + 1);
+				if (renderTimeNs >= a.timelineNs() && renderTimeNs <= b.timelineNs()) {
+					float alpha = InterpolationMath.snapshotAlphaNs(a.timelineNs(), b.timelineNs(), renderTimeNs);
+					return new UavSnapshotBracket(a.entry(), b.entry(), alpha);
+				}
+			}
+			return new UavSnapshotBracket(last.entry(), last.entry(), 1.0f);
+		}
+
+		public float propPhaseAtNs(long frameNs) {
+			double dtS = Math.max(0.0, (double) (frameNs - propAnchorTimeNs) * 1e-9);
+			double rad = propAnchorPhaseRad + ((double) propCurrRpm / 60.0) * (Math.PI * 2.0) * dtS;
+			double wrapped = rad % (Math.PI * 2.0);
+			return (float) (wrapped < 0.0 ? wrapped + Math.PI * 2.0 : wrapped);
+		}
+
+		public int uavId() { return uavId; }
+		public int ownerLauncherId() { return ownerLauncherId; }
+		public int ownerEntityId() { return ownerEntityId; }
+		public int teamId() { return teamId; }
+		public String specId() { return specId; }
+		public String payloadId() { return payloadId; }
+		public String loadedPayloadId() { return loadedPayloadId; }
+		public int remainingDrops() { return remainingDrops; }
+		public int terminalMode() { return terminalMode; }
+		public float orbitRadiusM() { return orbitRadiusM; }
+		public List<UavWaypointEntry> waypoints() { return waypoints; }
+		public double[] targetPos() { return targetPos.clone(); }
+		public long spawnTimeNs() { return spawnTimeNs; }
+		public UavStateEntry prevEntry() { return prevEntry; }
+		public UavStateEntry currEntry() { return currEntry; }
+		public boolean hasStateBatch() { return hasStateBatch; }
+
+		private TimedUavSnapshot getRing(int index) {
+			return ring[(ringHead + index) % SNAPSHOT_CAPACITY];
+		}
+
+		private void pushRing(TimedUavSnapshot snap) {
+			if (ringSize < SNAPSHOT_CAPACITY) {
+				ring[(ringHead + ringSize) % SNAPSHOT_CAPACITY] = snap;
+				ringSize++;
+			} else {
+				ring[ringHead] = snap;
+				ringHead = (ringHead + 1) % SNAPSHOT_CAPACITY;
+			}
+		}
+	}
+
+	public static final class RatoJettisonDebris {
+		private final float yawRad;
+		private double prevX;
+		private double prevY;
+		private double prevZ;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private float prevRotXRad;
+		private float rotXRad;
+		private float ageSeconds;
+
+		RatoJettisonDebris(UavStateEntry uav) {
+			double[] p = uav.pos();
+			float[] v = uav.vel();
+			Quaternionf rot = InterpolationMath.chassisRotationYXZ(uav.yawRad(), uav.pitchRad(), uav.rollRad());
+			Vector3f offset = rot.transform(new Vector3f(0.0f, -4.4f / 16.0f, 15.0f / 16.0f));
+			Vector3f kick = rot.transform(new Vector3f(0.0f, -1.6f, 2.2f));
+			this.x = p[0] + offset.x;
+			this.y = p[1] + offset.y;
+			this.z = p[2] + offset.z;
+			this.prevX = this.x;
+			this.prevY = this.y;
+			this.prevZ = this.z;
+			this.vx = v[0] + kick.x;
+			this.vy = v[1] + kick.y;
+			this.vz = v[2] + kick.z;
+			this.yawRad = uav.yawRad();
+			this.rotXRad = uav.pitchRad();
+			this.prevRotXRad = this.rotXRad;
+		}
+
+		void step(float dtSeconds) {
+			prevX = x;
+			prevY = y;
+			prevZ = z;
+			prevRotXRad = rotXRad;
+			float drag = Math.clamp(1.0f - 0.18f * dtSeconds, 0.0f, 1.0f);
+			vx *= drag;
+			vy = (vy - GRAVITY_MPS2 * dtSeconds) * drag;
+			vz *= drag;
+			x += vx * (double) dtSeconds;
+			y += vy * (double) dtSeconds;
+			z += vz * (double) dtSeconds;
+			rotXRad += RATO_TUMBLE_RAD_S * dtSeconds;
+			ageSeconds += dtSeconds;
+		}
+
+		public double prevX() { return prevX; }
+		public double prevY() { return prevY; }
+		public double prevZ() { return prevZ; }
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float yawRad() { return yawRad; }
+		public float prevRotXRad() { return prevRotXRad; }
+		public float rotXRad() { return rotXRad; }
+		public float ageSeconds() { return ageSeconds; }
+	}
+
+	public static final class ActiveGrenade {
+		private final int grenadeEntityId;
+		private final int throwerEntityId;
+		private final String grenadeId;
+		private double prevX;
+		private double prevY;
+		private double prevZ;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private float remainingFuzeS;
+		private float ageSeconds;
+
+		ActiveGrenade(GrenadeEvent msg) {
+			this.grenadeEntityId = msg.grenadeEntityId();
+			this.throwerEntityId = msg.throwerEntityId();
+			this.grenadeId = msg.grenadeId();
+			double[] p = msg.pos();
+			float[] v = msg.vel();
+			this.prevX = p[0];
+			this.prevY = p[1];
+			this.prevZ = p[2];
+			this.x = p[0];
+			this.y = p[1];
+			this.z = p[2];
+			this.vx = v[0];
+			this.vy = v[1];
+			this.vz = v[2];
+			this.remainingFuzeS = msg.remainingFuzeS();
+		}
+
+		void apply(GrenadeEvent msg) {
+			double[] p = msg.pos();
+			float[] v = msg.vel();
+			this.prevX = this.x;
+			this.prevY = this.y;
+			this.prevZ = this.z;
+			this.x = p[0];
+			this.y = p[1];
+			this.z = p[2];
+			this.vx = v[0];
+			this.vy = v[1];
+			this.vz = v[2];
+			this.remainingFuzeS = msg.remainingFuzeS();
+		}
+
+		void step(float dtSeconds, DetachedTurretSim.SolidBlockQuery solidWorld) {
+			prevX = x;
+			prevY = y;
+			prevZ = z;
+			float speed = (float) Math.sqrt(vx * vx + vy * vy + vz * vz);
+			float drag = speed > 1e-3f ? 1.0f / (1.0f + 0.005f * speed * dtSeconds) : 1.0f;
+			float nextVx = vx * drag;
+			float nextVy = (vy - GRAVITY_MPS2 * dtSeconds) * drag;
+			float nextVz = vz * drag;
+			double nx = x + (vx + nextVx) * 0.5 * dtSeconds;
+			double ny = y + (vy + nextVy) * 0.5 * dtSeconds;
+			double nz = z + (vz + nextVz) * 0.5 * dtSeconds;
+			if (solidWorld != null && nextVy < 0.0f
+				&& solidWorld.isSolid((int) Math.floor(nx), (int) Math.floor(ny - 0.06), (int) Math.floor(nz))) {
+				ny = Math.floor(ny - 0.06) + 1.06;
+				nextVy = Math.abs(nextVy) < 0.8f ? 0.0f : -nextVy * 0.34f;
+				nextVx *= 0.65f;
+				nextVz *= 0.65f;
+			}
+			x = nx;
+			y = ny;
+			z = nz;
+			vx = nextVx;
+			vy = nextVy;
+			vz = nextVz;
+			remainingFuzeS = Math.max(0.0f, remainingFuzeS - dtSeconds);
+			ageSeconds += dtSeconds;
+		}
+
+		public int grenadeEntityId() { return grenadeEntityId; }
+		public int throwerEntityId() { return throwerEntityId; }
+		public String grenadeId() { return grenadeId; }
+		public double prevX() { return prevX; }
+		public double prevY() { return prevY; }
+		public double prevZ() { return prevZ; }
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float vx() { return vx; }
+		public float vy() { return vy; }
+		public float vz() { return vz; }
+		public float remainingFuzeS() { return remainingFuzeS; }
+		public float ageSeconds() { return ageSeconds; }
+	}
+
+	public static final class ActiveUavDrop {
+		private final int dropId;
+		private final int sourceUavId;
+		private final String ordnanceId;
+		private double prevX;
+		private double prevY;
+		private double prevZ;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private float remainingFuzeS;
+		private float ageSeconds;
+
+		ActiveUavDrop(UavDropProjectile msg) {
+			this.dropId = msg.dropId();
+			this.sourceUavId = msg.sourceUavId();
+			this.ordnanceId = msg.ordnanceId();
+			double[] p = msg.pos();
+			float[] v = msg.vel();
+			this.prevX = p[0];
+			this.prevY = p[1];
+			this.prevZ = p[2];
+			this.x = p[0];
+			this.y = p[1];
+			this.z = p[2];
+			this.vx = v[0];
+			this.vy = v[1];
+			this.vz = v[2];
+			this.remainingFuzeS = msg.remainingFuzeS();
+		}
+
+		void step(float dtSeconds) {
+			prevX = x;
+			prevY = y;
+			prevZ = z;
+			float speed = (float) Math.sqrt(vx * vx + vy * vy + vz * vz);
+			float drag = speed > 1e-3f ? 1.0f / (1.0f + 0.0045f * speed * dtSeconds) : 1.0f;
+			float nextVx = vx * drag;
+			float nextVy = (vy - GRAVITY_MPS2 * dtSeconds) * drag;
+			float nextVz = vz * drag;
+			x += (vx + nextVx) * 0.5 * dtSeconds;
+			y += (vy + nextVy) * 0.5 * dtSeconds;
+			z += (vz + nextVz) * 0.5 * dtSeconds;
+			vx = nextVx;
+			vy = nextVy;
+			vz = nextVz;
+			if (remainingFuzeS > 0.0f) {
+				remainingFuzeS = Math.max(0.0f, remainingFuzeS - dtSeconds);
+			}
+			ageSeconds += dtSeconds;
+		}
+
+		public int dropId() { return dropId; }
+		public int sourceUavId() { return sourceUavId; }
+		public String ordnanceId() { return ordnanceId; }
+		public double prevX() { return prevX; }
+		public double prevY() { return prevY; }
+		public double prevZ() { return prevZ; }
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float vx() { return vx; }
+		public float vy() { return vy; }
+		public float vz() { return vz; }
+		public float remainingFuzeS() { return remainingFuzeS; }
+		public float ageSeconds() { return ageSeconds; }
+	}
+
+	public static final class ActiveFuelFirePatch {
+		private final int patchId;
+		private final double[] pos;
+		private final float radiusM;
+		private float remainingS;
+
+		ActiveFuelFirePatch(FuelFirePatchEntry entry) {
+			this.patchId = entry.patchId();
+			this.pos = entry.pos();
+			this.radiusM = entry.radiusM();
+			this.remainingS = entry.remainingS();
+		}
+
+		void step(float dtSeconds) {
+			remainingS -= dtSeconds;
+		}
+
+		public int patchId() { return patchId; }
+		public double[] pos() { return pos.clone(); }
+		public float radiusM() { return radiusM; }
+		public float remainingS() { return remainingS; }
+	}
+
+	public static final class FiberFilamentClientState {
+		private final int uavId;
+		private boolean snapped;
+		private float totalLengthM;
+		private List<float[]> nodes;
+		private float fadeRemainingS;
+
+		FiberFilamentClientState(FiberFilamentSync msg) {
+			this.uavId = msg.uavId();
+			this.snapped = msg.snapped();
+			this.totalLengthM = msg.totalLengthM();
+			this.nodes = msg.nodes();
+			this.fadeRemainingS = FIBER_SNAPPED_FADE_S;
+		}
+
+		void apply(FiberFilamentSync msg) {
+			if (msg.snapped()) {
+				markSnapped();
+			} else {
+				this.snapped = false;
+				this.fadeRemainingS = FIBER_SNAPPED_FADE_S;
+			}
+			this.totalLengthM = msg.totalLengthM();
+			this.nodes = msg.nodes();
+		}
+
+		void markSnapped() {
+			if (!this.snapped) {
+				this.snapped = true;
+				this.fadeRemainingS = FIBER_SNAPPED_FADE_S;
+			}
+		}
+
+		void step(float dtSeconds) {
+			if (snapped) {
+				fadeRemainingS -= dtSeconds;
+			}
+		}
+
+		public int uavId() { return uavId; }
+		public boolean snapped() { return snapped; }
+		public float totalLengthM() { return totalLengthM; }
+		public List<float[]> nodes() { return nodes; }
+		public float fadeRemainingS() { return fadeRemainingS; }
+
+		public float alphaMultiplier() {
+			return snapped ? Math.clamp(fadeRemainingS / FIBER_SNAPPED_FADE_S, 0.0f, 1.0f) : 1.0f;
+		}
+	}
+
 	private final Map<Integer, VehicleClientEntity> vehicles = new LinkedHashMap<>();
 	private final Map<Integer, RagdollNpcClientState> ragdollNpcs = new LinkedHashMap<>();
 	private final Map<Integer, Map<String, Integer>> seatOccupantsByVehicle = new LinkedHashMap<>();
@@ -627,7 +1240,6 @@ public final class ClientWorldState {
 	private final Set<Integer> deadEntitiesWithCorpse = new HashSet<>();
 	private final ArrayDeque<CorpseRagdoll> pendingRagdolls = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
-	private final ArrayDeque<ProjectileImpact> pendingImpactEvents = new ArrayDeque<>();
 	private final ArrayDeque<WeaponShotBroadcast> pendingWeaponShots = new ArrayDeque<>();
 	private final ArrayDeque<WeaponBulletImpact> pendingWeaponImpacts = new ArrayDeque<>();
 	private final ArrayDeque<WeaponBulletBounce> pendingWeaponBounces = new ArrayDeque<>();
@@ -636,6 +1248,58 @@ public final class ClientWorldState {
 	private final ArrayDeque<VehicleCue> pendingCueEvents = new ArrayDeque<>();
 	private final ArrayDeque<BackblastEvent> pendingBackblastEvents = new ArrayDeque<>();
 	private final ArrayDeque<MapTileChunk> pendingMapTileChunks = new ArrayDeque<>();
+	private final Map<Integer, UavLauncherClientState> uavLaunchers = new LinkedHashMap<>();
+	private final Map<Integer, UavClientEntity> activeUavs = new LinkedHashMap<>();
+	private final Map<Integer, ActiveGrenade> activeGrenades = new LinkedHashMap<>();
+	private final Map<Integer, ActiveUavDrop> activeUavDrops = new LinkedHashMap<>();
+	private final ArrayDeque<RatoJettisonDebris> ratoDebris = new ArrayDeque<>();
+	private final Map<Integer, ActiveFuelFirePatch> fuelFirePatches = new LinkedHashMap<>();
+	private final Map<Integer, FiberFilamentClientState> fiberFilaments = new LinkedHashMap<>();
+	private final Map<Integer, PeerUavVisualEntry> peerUavVisuals = new LinkedHashMap<>();
+	private static final int MAX_UAV_META = 512;
+	private static final int MAX_DETONATION_MARKERS = 64;
+	private static final long DETONATION_DEDUP_WINDOW_MS = 250L;
+	private static final float DETONATION_DEDUP_WINDOW_S = 0.25f;
+	private static final double DETONATION_DEDUP_MAX_DIST_SQ_M = 64.0; // 8.0 m
+
+	private record UavMeta(String specId, String payloadId) {
+	}
+
+	public record RecordedImpact(ProjectileImpact event, boolean spawnedBallistic, long arrivalMs) {
+	}
+
+	private static final class PendingDetonationMarker {
+		final int id;
+		final double x;
+		final double y;
+		final double z;
+		final long arrivalMs;
+		float remainingS;
+
+		PendingDetonationMarker(int id, double[] pos, long arrivalMs) {
+			this.id = id;
+			this.x = pos[0];
+			this.y = pos[1];
+			this.z = pos[2];
+			this.arrivalMs = arrivalMs;
+			this.remainingS = DETONATION_DEDUP_WINDOW_S;
+		}
+	}
+
+	private final Map<Integer, UavMeta> uavMetaById = new LinkedHashMap<>();
+	private final ArrayDeque<PendingDetonationMarker> pendingDetonationMarkers = new ArrayDeque<>();
+	private final ArrayDeque<RecordedImpact> pendingImpactRecords = new ArrayDeque<>();
+	private final ArrayDeque<UavSpawn> pendingUavSpawns = new ArrayDeque<>();
+	private final ArrayDeque<UavDespawn> pendingUavDespawns = new ArrayDeque<>();
+	private final ArrayDeque<GrenadeEvent> pendingGrenadeEvents = new ArrayDeque<>();
+	private final ArrayDeque<UavDropProjectile> pendingUavDropEvents = new ArrayDeque<>();
+	// Separate audio drain queues prevent VFX and audio from stealing from the same destructive deque.
+	private final ArrayDeque<RecordedImpact> pendingAudioImpactRecords = new ArrayDeque<>();
+	private final ArrayDeque<UavSpawn> pendingAudioUavSpawns = new ArrayDeque<>();
+	private final ArrayDeque<UavDespawn> pendingAudioUavDespawns = new ArrayDeque<>();
+	private final ArrayDeque<GrenadeEvent> pendingAudioGrenadeEvents = new ArrayDeque<>();
+	private final ArrayDeque<UavDropProjectile> pendingAudioUavDropEvents = new ArrayDeque<>();
+	private final ArrayDeque<BlastWaveEvent> pendingAudioBlastWaveEvents = new ArrayDeque<>();
 	private final List<Runnable> clearListeners = new ArrayList<>();
 	private final List<Consumer<ServerMessage>> applyListeners = new ArrayList<>();
 	private final WeaponClientState weaponState = new WeaponClientState();
@@ -646,6 +1310,7 @@ public final class ClientWorldState {
 	private IndirectSolution latestIndirectSolution;
 	private TacticalMapSnapshot latestTacticalMapSnapshot;
 	private SpotFeedback latestSpotFeedback;
+	private FpvLinkTelemetry latestFpvTelemetry;
 
 	public void setLocalPlayerEntityId(int localPlayerEntityId) {
 		this.localPlayerEntityId = localPlayerEntityId;
@@ -695,8 +1360,10 @@ public final class ClientWorldState {
 				}
 			}
 			case ProjectileImpact m -> {
-				projectiles.remove(m.projectileId());
-				pushBounded(pendingImpactEvents, m, MAX_PENDING_EVENTS);
+				boolean spawnedBallistic = projectiles.remove(m.projectileId()) != null;
+				RecordedImpact record = new RecordedImpact(m, spawnedBallistic, nowMs);
+				pushBounded(pendingImpactRecords, record, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioImpactRecords, record, MAX_PENDING_EVENTS);
 			}
 			case XRayHit m -> {
 				VehicleClientEntity target = vehicles.get(m.targetVehicleId());
@@ -781,8 +1448,7 @@ public final class ClientWorldState {
 			case BackblastEvent m -> pushBounded(pendingBackblastEvents, m, MAX_PENDING_EVENTS);
 			case SpotFeedback m -> latestSpotFeedback = m;
 			case MapTileChunk m -> pushBounded(pendingMapTileChunks, m, MAX_PENDING_EVENTS);
-			case BlastWaveEvent ignored -> {
-			}
+			case BlastWaveEvent m -> pushBounded(pendingAudioBlastWaveEvents, m, MAX_PENDING_EVENTS);
 			case RadioUdpSession ignored -> {
 			}
 			case RadioStateSync ignored -> {
@@ -792,6 +1458,111 @@ public final class ClientWorldState {
 			case RadioScanResult ignored -> {
 			}
 			case EwJammerRadioSync ignored -> {
+			}
+			case UavLauncherState m -> {
+				if (m.state() == UavLauncherClientState.STATE_DESPAWNED) {
+					uavLaunchers.remove(m.launcherId());
+				} else {
+					UavLauncherClientState existing = uavLaunchers.get(m.launcherId());
+					if (existing != null) {
+						existing.apply(m, nowNs);
+					} else {
+						putBounded(uavLaunchers, m.launcherId(), new UavLauncherClientState(m, nowNs), MAX_UAV_LAUNCHERS);
+					}
+				}
+			}
+			case UavSpawn m -> {
+				putBounded(activeUavs, m.uavId(), new UavClientEntity(m, nowNs), MAX_ACTIVE_UAVS);
+				putBounded(uavMetaById, m.uavId(), new UavMeta(m.specId(), m.payloadId()), MAX_UAV_META);
+				pushBounded(pendingUavSpawns, m, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioUavSpawns, m, MAX_PENDING_EVENTS);
+			}
+			case UavStateBatch m -> {
+				for (UavStateEntry entry : m.entries()) {
+					UavClientEntity uav = activeUavs.get(entry.uavId());
+					if (uav != null && uav.applyState(entry, nowNs)) {
+						pushBounded(ratoDebris, new RatoJettisonDebris(entry), MAX_RATO_DEBRIS);
+					}
+				}
+			}
+			case UavDespawn m -> {
+				UavClientEntity removed = activeUavs.remove(m.uavId());
+				if (removed != null) {
+					String pId = !removed.loadedPayloadId().isEmpty() ? removed.loadedPayloadId() : removed.payloadId();
+					putBounded(uavMetaById, m.uavId(), new UavMeta(removed.specId(), pId), MAX_UAV_META);
+				}
+				if (m.warheadDetonated()) {
+					pushBounded(pendingDetonationMarkers, new PendingDetonationMarker(m.uavId(), m.pos(), nowMs), MAX_DETONATION_MARKERS);
+				}
+				FiberFilamentClientState filament = fiberFilaments.get(m.uavId());
+				if (filament != null) {
+					filament.markSnapped();
+				}
+				pushBounded(pendingUavDespawns, m, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioUavDespawns, m, MAX_PENDING_EVENTS);
+			}
+			case GrenadeEvent m -> {
+				pushBounded(pendingGrenadeEvents, m, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioGrenadeEvents, m, MAX_PENDING_EVENTS);
+				if (m.eventKind() == 2 || m.eventKind() == 3) {
+					ActiveGrenade existing = activeGrenades.get(m.grenadeEntityId());
+					if (existing != null) {
+						existing.apply(m);
+					} else {
+						putBounded(activeGrenades, m.grenadeEntityId(), new ActiveGrenade(m), MAX_ACTIVE_GRENADES);
+					}
+				} else if (m.eventKind() == 4 || m.eventKind() == 5) {
+					activeGrenades.remove(m.grenadeEntityId());
+				}
+			}
+			case UavDropProjectile m -> {
+				pushBounded(pendingUavDropEvents, m, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioUavDropEvents, m, MAX_PENDING_EVENTS);
+				if (m.eventKind() == 0) {
+					putBounded(activeUavDrops, m.dropId(), new ActiveUavDrop(m), MAX_ACTIVE_UAV_DROPS);
+					UavClientEntity sourceUav = activeUavs.get(m.sourceUavId());
+					if (sourceUav != null) {
+						sourceUav.onDropReleased();
+					}
+				} else {
+					if (m.eventKind() == 1 || m.eventKind() == 2) {
+						pushBounded(pendingDetonationMarkers, new PendingDetonationMarker(m.dropId(), m.pos(), nowMs), MAX_DETONATION_MARKERS);
+					}
+					activeUavDrops.remove(m.dropId());
+				}
+			}
+			case FpvLinkTelemetry m -> {
+				latestFpvTelemetry = m;
+				if (m.uavId() > 0) {
+					UavClientEntity uav = activeUavs.get(m.uavId());
+					if (uav != null) {
+						uav.applyTelemetry(m);
+						String pId = !uav.loadedPayloadId().isEmpty() ? uav.loadedPayloadId() : uav.payloadId();
+						putBounded(uavMetaById, m.uavId(), new UavMeta(uav.specId(), pId), MAX_UAV_META);
+					}
+				}
+			}
+			case FuelFirePatchSync m -> {
+				fuelFirePatches.clear();
+				for (FuelFirePatchEntry entry : m.patches()) {
+					if (entry.remainingS() > 0.0f) {
+						fuelFirePatches.put(entry.patchId(), new ActiveFuelFirePatch(entry));
+					}
+				}
+			}
+			case FiberFilamentSync m -> {
+				FiberFilamentClientState existing = fiberFilaments.get(m.uavId());
+				if (existing != null) {
+					existing.apply(m);
+				} else {
+					putBounded(fiberFilaments, m.uavId(), new FiberFilamentClientState(m), MAX_FIBER_FILAMENTS);
+				}
+			}
+			case PeerUavVisualSync m -> {
+				peerUavVisuals.clear();
+				for (PeerUavVisualEntry entry : m.peers()) {
+					peerUavVisuals.put(entry.entityId(), entry);
+				}
 			}
 			case MedicalDetailedState m -> {
 				latestDetailedMedical = m;
@@ -963,6 +1734,57 @@ public final class ClientWorldState {
 				activeXRay = null;
 			}
 		}
+		for (UavLauncherClientState launcher : uavLaunchers.values()) {
+			launcher.step(dtSeconds);
+		}
+		Iterator<RatoJettisonDebris> ratoIt = ratoDebris.iterator();
+		while (ratoIt.hasNext()) {
+			RatoJettisonDebris d = ratoIt.next();
+			d.step(dtSeconds);
+			if (d.ageSeconds() >= RATO_DEBRIS_LIFETIME_S) {
+				ratoIt.remove();
+			}
+		}
+		Iterator<ActiveGrenade> grenIt = activeGrenades.values().iterator();
+		while (grenIt.hasNext()) {
+			ActiveGrenade g = grenIt.next();
+			g.step(dtSeconds, solidWorld);
+			if (g.ageSeconds() >= GRENADE_MAX_AGE_S) {
+				grenIt.remove();
+			}
+		}
+		Iterator<ActiveUavDrop> dropIt = activeUavDrops.values().iterator();
+		while (dropIt.hasNext()) {
+			ActiveUavDrop d = dropIt.next();
+			d.step(dtSeconds);
+			if (d.ageSeconds() >= UAV_DROP_MAX_AGE_S) {
+				dropIt.remove();
+			}
+		}
+		Iterator<ActiveFuelFirePatch> fireIt = fuelFirePatches.values().iterator();
+		while (fireIt.hasNext()) {
+			ActiveFuelFirePatch fp = fireIt.next();
+			fp.step(dtSeconds);
+			if (fp.remainingS() <= 0.0f) {
+				fireIt.remove();
+			}
+		}
+		Iterator<PendingDetonationMarker> markerIt = pendingDetonationMarkers.iterator();
+		while (markerIt.hasNext()) {
+			PendingDetonationMarker marker = markerIt.next();
+			marker.remainingS -= dtSeconds;
+			if (marker.remainingS <= 0.0f) {
+				markerIt.remove();
+			}
+		}
+		Iterator<FiberFilamentClientState> fiberIt = fiberFilaments.values().iterator();
+		while (fiberIt.hasNext()) {
+			FiberFilamentClientState ff = fiberIt.next();
+			ff.step(dtSeconds);
+			if (ff.snapped() && ff.fadeRemainingS() <= 0.0f) {
+				fiberIt.remove();
+			}
+		}
 	}
 
 	public void clear() {
@@ -981,7 +1803,6 @@ public final class ClientWorldState {
 		deadEntitiesWithCorpse.clear();
 		pendingRagdolls.clear();
 		pendingShotEvents.clear();
-		pendingImpactEvents.clear();
 		pendingWeaponShots.clear();
 		pendingWeaponImpacts.clear();
 		pendingWeaponBounces.clear();
@@ -990,11 +1811,33 @@ public final class ClientWorldState {
 		pendingCueEvents.clear();
 		pendingBackblastEvents.clear();
 		pendingMapTileChunks.clear();
+		uavLaunchers.clear();
+		activeUavs.clear();
+		activeGrenades.clear();
+		activeUavDrops.clear();
+		ratoDebris.clear();
+		fuelFirePatches.clear();
+		fiberFilaments.clear();
+		peerUavVisuals.clear();
+		uavMetaById.clear();
+		pendingDetonationMarkers.clear();
+		pendingImpactRecords.clear();
+		pendingUavSpawns.clear();
+		pendingUavDespawns.clear();
+		pendingGrenadeEvents.clear();
+		pendingUavDropEvents.clear();
+		pendingAudioImpactRecords.clear();
+		pendingAudioUavSpawns.clear();
+		pendingAudioUavDespawns.clear();
+		pendingAudioGrenadeEvents.clear();
+		pendingAudioUavDropEvents.clear();
+		pendingAudioBlastWaveEvents.clear();
 		localSeat = null;
 		activeXRay = null;
 		latestIndirectSolution = null;
 		latestTacticalMapSnapshot = null;
 		latestSpotFeedback = null;
+		latestFpvTelemetry = null;
 		weaponState.clear();
 		for (Runnable listener : clearListeners) {
 			listener.run();
@@ -1113,7 +1956,19 @@ public final class ClientWorldState {
 	}
 
 	public List<ProjectileImpact> drainPendingImpactEvents() {
-		return drainQueue(pendingImpactEvents);
+		if (pendingImpactRecords.isEmpty()) {
+			return List.of();
+		}
+		List<ProjectileImpact> drained = new ArrayList<>(pendingImpactRecords.size());
+		for (RecordedImpact record : pendingImpactRecords) {
+			drained.add(record.event());
+		}
+		pendingImpactRecords.clear();
+		return List.copyOf(drained);
+	}
+
+	public List<RecordedImpact> drainPendingImpactRecords() {
+		return drainQueue(pendingImpactRecords);
 	}
 
 	public List<WeaponShotBroadcast> drainPendingWeaponShots() {
@@ -1221,6 +2076,150 @@ public final class ClientWorldState {
 
 	public WeaponClientState weaponState() {
 		return weaponState;
+	}
+
+	public Optional<UavLauncherClientState> uavLauncher(int launcherId) {
+		return Optional.ofNullable(uavLaunchers.get(launcherId));
+	}
+
+	public Collection<UavLauncherClientState> uavLaunchers() {
+		return Collections.unmodifiableCollection(uavLaunchers.values());
+	}
+
+	public Optional<UavClientEntity> activeUav(int uavId) {
+		return Optional.ofNullable(activeUavs.get(uavId));
+	}
+
+	public Collection<UavClientEntity> activeUavs() {
+		return Collections.unmodifiableCollection(activeUavs.values());
+	}
+
+	public Collection<ActiveGrenade> activeGrenades() {
+		return Collections.unmodifiableCollection(activeGrenades.values());
+	}
+
+	public Collection<ActiveUavDrop> activeUavDrops() {
+		return Collections.unmodifiableCollection(activeUavDrops.values());
+	}
+
+	public Collection<RatoJettisonDebris> ratoDebris() {
+		return Collections.unmodifiableCollection(ratoDebris);
+	}
+
+	public Collection<ActiveFuelFirePatch> fuelFirePatches() {
+		return Collections.unmodifiableCollection(fuelFirePatches.values());
+	}
+
+	public Collection<FiberFilamentClientState> fiberFilaments() {
+		return Collections.unmodifiableCollection(fiberFilaments.values());
+	}
+
+	public Optional<PeerUavVisualEntry> peerUavVisual(int entityId) {
+		return Optional.ofNullable(peerUavVisuals.get(entityId));
+	}
+
+	public Collection<PeerUavVisualEntry> peerUavVisuals() {
+		return Collections.unmodifiableCollection(peerUavVisuals.values());
+	}
+
+	public Optional<FpvLinkTelemetry> latestFpvTelemetry() {
+		return Optional.ofNullable(latestFpvTelemetry);
+	}
+
+	public List<UavSpawn> drainPendingUavSpawns() {
+		return drainQueue(pendingUavSpawns);
+	}
+
+	public List<UavDespawn> drainPendingUavDespawns() {
+		return drainQueue(pendingUavDespawns);
+	}
+
+	public List<GrenadeEvent> drainPendingGrenadeEvents() {
+		return drainQueue(pendingGrenadeEvents);
+	}
+
+	public List<UavDropProjectile> drainPendingUavDropEvents() {
+		return drainQueue(pendingUavDropEvents);
+	}
+
+	public List<UavSpawn> drainPendingAudioUavSpawns() {
+		return drainQueue(pendingAudioUavSpawns);
+	}
+
+	public List<UavDespawn> drainPendingAudioUavDespawns() {
+		return drainQueue(pendingAudioUavDespawns);
+	}
+
+	public List<GrenadeEvent> drainPendingAudioGrenadeEvents() {
+		return drainQueue(pendingAudioGrenadeEvents);
+	}
+
+	public List<UavDropProjectile> drainPendingAudioUavDropEvents() {
+		return drainQueue(pendingAudioUavDropEvents);
+	}
+
+	public List<BlastWaveEvent> drainPendingAudioBlastWaveEvents() {
+		return drainQueue(pendingAudioBlastWaveEvents);
+	}
+
+	public List<RecordedImpact> drainPendingAudioImpactRecords() {
+		return drainQueue(pendingAudioImpactRecords);
+	}
+
+	public String uavSpecIdOrEmpty(int uavId) {
+		UavMeta meta = uavMetaById.get(uavId);
+		if (meta != null && meta.specId() != null) {
+			return meta.specId();
+		}
+		UavClientEntity live = activeUavs.get(uavId);
+		return live != null ? live.specId() : "";
+	}
+
+	public String uavPayloadIdOrEmpty(int uavId) {
+		UavMeta meta = uavMetaById.get(uavId);
+		if (meta != null && meta.payloadId() != null) {
+			return meta.payloadId();
+		}
+		UavClientEntity live = activeUavs.get(uavId);
+		if (live == null) {
+			return "";
+		}
+		return !live.loadedPayloadId().isEmpty() ? live.loadedPayloadId() : live.payloadId();
+	}
+
+	public boolean tryConsumeMatchingUavOrDropDetonation(RecordedImpact recorded) {
+		if (recorded == null || recorded.spawnedBallistic()) {
+			return false;
+		}
+		ProjectileImpact impact = recorded.event();
+		if (impact.tntEqKg() <= 0.0f || impact.hitVehicleId().isEmpty()) {
+			return false;
+		}
+		double[] pos = impact.pos();
+		Iterator<PendingDetonationMarker> it = pendingDetonationMarkers.iterator();
+		while (it.hasNext()) {
+			PendingDetonationMarker marker = it.next();
+			if (marker.remainingS <= 0.0f) {
+				it.remove();
+				continue;
+			}
+			if (marker.id != impact.projectileId()) {
+				continue;
+			}
+			long dtMs = Math.abs(recorded.arrivalMs() - marker.arrivalMs);
+			if (dtMs > DETONATION_DEDUP_WINDOW_MS) {
+				continue;
+			}
+			double dx = pos[0] - marker.x;
+			double dy = pos[1] - marker.y;
+			double dz = pos[2] - marker.z;
+			double distSq = dx * dx + dy * dy + dz * dz;
+			if (Double.isFinite(distSq) && distSq <= DETONATION_DEDUP_MAX_DIST_SQ_M) {
+				it.remove();
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static <T> void pushBounded(ArrayDeque<T> deque, T item, int max) {

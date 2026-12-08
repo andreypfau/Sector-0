@@ -7,6 +7,7 @@ import com.sector0.client.medical.ui.MedicalInspectionScreen;
 import com.sector0.client.medical.ui.SyringeDoseScreen;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaControlState;
+import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.weapon.WeaponClientState;
 import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import com.sector0.client.weapon.ui.MagPackingScreen;
@@ -30,7 +31,9 @@ public abstract class KeyboardInputMixin extends ClientInput {
 			.map(det -> det.lifeState() == com.sector0.client.protocol.Sector0Messages.LifeStateKind.DEAD
 				|| det.posture() != com.sector0.client.vfx.HumanoidRagdollSolver.POSTURE_NORMAL)
 			.orElse(false);
-		if (worldState.localSeat().isPresent() || lockedMedical) {
+		if (worldState.localSeat().isPresent()
+			|| UavCameraState.shared().shouldSuppressVanillaControls()
+			|| lockedMedical) {
 			this.keyPresses = Input.EMPTY;
 			this.moveVector = Vec2.ZERO;
 			return;

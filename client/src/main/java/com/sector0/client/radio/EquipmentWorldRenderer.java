@@ -12,30 +12,45 @@ import com.sector0.client.medical.MedicalPoseAnimator.FirstPersonHandOffset;
 import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
 import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.GeoBone;
+import com.sector0.client.model.OrdnanceAssetRegistry;
+import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceAssets;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec.CabRadioDef;
 import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.RadioSpectrumSnapshot;
+import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.radio.EquipmentAssetRegistry.EquipmentAssets;
 import com.sector0.client.radio.RadioInteractionResolver.VehicleMountHit;
+import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.render.Sector0WorldRenderer;
-import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
+import com.sector0.client.uav.UavAssetRegistry;
+import com.sector0.client.uav.UavAssetRegistry.UavAssets;
+import com.sector0.client.uav.UavWorldRenderer;
+import com.sector0.client.vfx.DecalTextureAtlas;
 import com.sector0.client.vfx.MuzzleBlastPool;
+import com.sector0.client.weapon.WeaponAssetRegistry;
 import com.sector0.client.weapon.WeaponWorldRenderer;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.player.PlayerModel;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -54,6 +69,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
@@ -67,22 +83,560 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 /**
- * Renders 1st-person and 3rd-person held {@code tactical_radio} &amp; two-handed {@code ew_jammer_dome},
- * deployed/vehicle-mounted EW units, translucent green magnetic placement silhouettes,
- * live cab {@code radio_panel} highlights, and EW destruction electrical sparks.
+ * Renders 1st-person and 3rd-person Sector-0 equipment, controllers, head-mounted FPV goggles,
+ * portable UAVs/launchers/ordnance, animated grenades with spinning spoon debris, deployed/mounted
+ * EW units, and translucent green placement silhouettes.
  */
 public final class EquipmentWorldRenderer {
 	public record BoneMotion(float dx, float dy, float dz, float rotXRad, float rotYRad, float rotZRad) {
 		public static final BoneMotion ZERO = new BoneMotion(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 	}
 
+	public record GrenadeHandPose(boolean pinPulled, float pinPullProgress01, boolean spoonPopped) {
+		public static final GrenadeHandPose IDLE = new GrenadeHandPose(false, 0.0f, false);
+	}
+
+	public static final class GrenadeSpoonDebris {
+		private final String grenadeId;
+		private double prevX;
+		private double prevY;
+		private double prevZ;
+		private double x;
+		private double y;
+		private double z;
+		private float vx;
+		private float vy;
+		private float vz;
+		private float prevRotXRad;
+		private float rotXRad;
+		private float prevRotZRad;
+		private float rotZRad;
+		private final float spinXRadPerS;
+		private final float spinZRadPerS;
+		private float ageSeconds;
+		private boolean resting;
+
+		GrenadeSpoonDebris(
+			String grenadeId,
+			double x, double y, double z,
+			float vx, float vy, float vz,
+			float spinXRadPerS, float spinZRadPerS
+		) {
+			this.grenadeId = EquipmentAssetRegistry.ID_F1_GRENADE.equals(grenadeId)
+				? EquipmentAssetRegistry.ID_F1_GRENADE
+				: EquipmentAssetRegistry.ID_M67_GRENADE;
+			this.x = Double.isFinite(x) ? x : 0.0;
+			this.y = Double.isFinite(y) ? y : 0.0;
+			this.z = Double.isFinite(z) ? z : 0.0;
+			this.prevX = this.x;
+			this.prevY = this.y;
+			this.prevZ = this.z;
+			this.vx = Float.isFinite(vx) ? vx : 0.0f;
+			this.vy = Float.isFinite(vy) ? vy : 0.0f;
+			this.vz = Float.isFinite(vz) ? vz : 0.0f;
+			this.spinXRadPerS = Float.isFinite(spinXRadPerS) ? spinXRadPerS : 12.0f;
+			this.spinZRadPerS = Float.isFinite(spinZRadPerS) ? spinZRadPerS : 18.0f;
+		}
+
+		void step(float dtSeconds, SolidBlockQuery solidWorld) {
+			prevX = x;
+			prevY = y;
+			prevZ = z;
+			prevRotXRad = rotXRad;
+			prevRotZRad = rotZRad;
+			ageSeconds += dtSeconds;
+			if (resting) {
+				return;
+			}
+			float drag = Math.clamp(1.0f - 0.35f * dtSeconds, 0.0f, 1.0f);
+			vx *= drag;
+			vy = (vy - GRAVITY_MPS2 * dtSeconds) * drag;
+			vz *= drag;
+			double nx = x + vx * (double) dtSeconds;
+			double ny = y + vy * (double) dtSeconds;
+			double nz = z + vz * (double) dtSeconds;
+			if (solidWorld != null && vy < 0.0f) {
+				OptionalDouble surf = solidWorld.surfaceHeightBelow(nx, Math.max(prevY, ny) + 0.12, nz, Math.abs(prevY - ny) + 0.4);
+				if (surf.isPresent() && ny <= surf.getAsDouble() + 0.02) {
+					ny = surf.getAsDouble() + 0.02;
+					if (Math.abs(vy) < 0.7f) {
+						vx = 0.0f;
+						vy = 0.0f;
+						vz = 0.0f;
+						resting = true;
+					} else {
+						vy = -vy * 0.28f;
+						vx *= 0.55f;
+						vz *= 0.55f;
+					}
+				}
+			}
+			x = nx;
+			y = ny;
+			z = nz;
+			if (!resting) {
+				rotXRad += spinXRadPerS * dtSeconds;
+				rotZRad += spinZRadPerS * dtSeconds;
+			}
+		}
+
+		public String grenadeId() { return grenadeId; }
+		public double prevX() { return prevX; }
+		public double prevY() { return prevY; }
+		public double prevZ() { return prevZ; }
+		public double x() { return x; }
+		public double y() { return y; }
+		public double z() { return z; }
+		public float prevRotXRad() { return prevRotXRad; }
+		public float rotXRad() { return rotXRad; }
+		public float prevRotZRad() { return prevRotZRad; }
+		public float rotZRad() { return rotZRad; }
+		public float ageSeconds() { return ageSeconds; }
+		public boolean resting() { return resting; }
+	}
+
+	private static final class EntityGrenadeAnimState {
+		String grenadeId = EquipmentAssetRegistry.ID_M67_GRENADE;
+		boolean pinPulled;
+		long pinPullStartMs;
+		boolean spoonPopped;
+		boolean spoonDebrisSpawned;
+	}
+
+	public static final float CONTROLLER_STICK_MAX_TILT_DEG = 22.0f;
+	public static final float FPV_GOGGLES_IDLE_PITCH_DEG = -32.0f;
+	public static final float FPV_GOGGLES_LIVE_PITCH_DEG = 0.0f;
+	public static final float GRENADE_PIN_PULL_DURATION_S = 0.42f;
+	public static final double LAUNCHER_PLACE_MAX_DIST_M = 3.5;
+
+	private static final float GRAVITY_MPS2 = 9.81f;
+	private static final float SPOON_DEBRIS_LIFETIME_S = 3.2f;
+	private static final float SPOON_DEBRIS_SCALE = 0.28f;
+	private static final int MAX_SPOON_DEBRIS = 32;
+	private static final double SHAHED_MAX_SLOPE_COS = Math.cos(Math.toRadians(12.0));
+	private static final double LANCET_MAX_SLOPE_COS = Math.cos(Math.toRadians(15.0));
+	private static final Identifier FALLBACK_SOLID_WHITE_TEX = Identifier.fromNamespaceAndPath(
+		Sector0ClientMod.MOD_ID,
+		"vfx/solid_white"
+	);
+
 	private static final Set<Integer> SEEN_DESTROYED_SPARK_IDS = new HashSet<>();
+	private static final ArrayDeque<GrenadeSpoonDebris> SPOON_DEBRIS = new ArrayDeque<>(MAX_SPOON_DEBRIS);
+	private static final Map<Integer, EntityGrenadeAnimState> ENTITY_GRENADE_STATES = new HashMap<>();
+	private static final Map<Integer, Float> GOGGLES_SMOOTH_PITCH_DEG = new HashMap<>();
+
+	private static float localStickLeftX;
+	private static float localStickLeftY;
+	private static float localStickRightX;
+	private static float localStickRightY;
+	private static String localGrenadeId;
+	private static float localGrenadePinPullProgress01;
+	private static boolean localGrenadeSpoonPopped;
+	private static boolean localGrenadeSpoonDebrisSpawned;
+	private static long localGrenadeCookStartMs;
+	private static boolean localFpvGogglesLowered;
+	private static BooleanSupplier localFpvGogglesLoweredSupplier = () -> false;
 
 	private EquipmentWorldRenderer() {
 	}
 
 	public static void clearEphemeralState() {
 		SEEN_DESTROYED_SPARK_IDS.clear();
+		SPOON_DEBRIS.clear();
+		ENTITY_GRENADE_STATES.clear();
+		GOGGLES_SMOOTH_PITCH_DEG.clear();
+		localStickLeftX = 0.0f;
+		localStickLeftY = 0.0f;
+		localStickRightX = 0.0f;
+		localStickRightY = 0.0f;
+		localGrenadeId = null;
+		localGrenadePinPullProgress01 = 0.0f;
+		localGrenadeSpoonPopped = false;
+		localGrenadeSpoonDebrisSpawned = false;
+		localGrenadeCookStartMs = 0L;
+		localFpvGogglesLowered = false;
+	}
+
+	public static void setControllerStickInput(float leftX, float leftY, float rightX, float rightY) {
+		localStickLeftX = clampStickAxis(leftX);
+		localStickLeftY = clampStickAxis(leftY);
+		localStickRightX = clampStickAxis(rightX);
+		localStickRightY = clampStickAxis(rightY);
+	}
+
+	public static float[] controllerStickInput() {
+		return new float[] {localStickLeftX, localStickLeftY, localStickRightX, localStickRightY};
+	}
+
+	public static void setLocalGrenadeHandState(String grenadeId, float pinPullProgress01, boolean spoonPopped) {
+		String cleanId = EquipmentAssetRegistry.isGrenadeItemId(grenadeId) ? grenadeId : null;
+		float clamped = Float.isFinite(pinPullProgress01) ? Math.clamp(pinPullProgress01, 0.0f, 1.0f) : 0.0f;
+		boolean triggerDebris = spoonPopped && !localGrenadeSpoonDebrisSpawned;
+		boolean wasCooked = localGrenadeSpoonPopped;
+		localGrenadeId = cleanId;
+		localGrenadePinPullProgress01 = clamped;
+		localGrenadeSpoonPopped = spoonPopped;
+		if (!spoonPopped || cleanId == null) {
+			localGrenadeSpoonDebrisSpawned = false;
+			localGrenadeCookStartMs = 0L;
+			return;
+		}
+		if (!wasCooked) {
+			localGrenadeCookStartMs = System.currentTimeMillis();
+		}
+		if (triggerDebris) {
+			localGrenadeSpoonDebrisSpawned = true;
+			spawnLocalGrenadeSpoonDebris(cleanId);
+		}
+	}
+
+	public static String localGrenadeId() {
+		return localGrenadeId;
+	}
+
+	public static boolean isLocalGrenadePinPulled() {
+		return localGrenadeId != null;
+	}
+
+	public static boolean isLocalGrenadeCooked() {
+		return localGrenadeId != null && localGrenadeSpoonPopped;
+	}
+
+	public static float localGrenadePinPullProgress01() {
+		return localGrenadePinPullProgress01;
+	}
+
+	public static float localGrenadeCookElapsedS(long nowMs) {
+		if (!isLocalGrenadeCooked() || localGrenadeCookStartMs <= 0L) {
+			return 0.0f;
+		}
+		return Math.max(0.0f, (nowMs - localGrenadeCookStartMs) * 0.001f);
+	}
+
+	public static void setLocalFpvGogglesLowered(boolean lowered) {
+		localFpvGogglesLowered = lowered;
+	}
+
+	public static void setLocalFpvGogglesLoweredSupplier(BooleanSupplier supplier) {
+		localFpvGogglesLoweredSupplier = supplier != null ? supplier : () -> false;
+	}
+
+	public static boolean isLocalFpvGogglesLowered() {
+		return localFpvGogglesLowered || localFpvGogglesLoweredSupplier.getAsBoolean();
+	}
+
+	public static boolean shouldHideFirstPersonHands() {
+		return shouldHideFirstPersonHands(
+			Sector0ClientMod.worldState().localSeat().isPresent(),
+			Sector0ClientMod.isTacticalRadioScreenOpen(),
+			Sector0ClientMod.isUavCameraOrMissionActive()
+		);
+	}
+
+	public static boolean shouldHideFirstPersonHands(
+		boolean seated,
+		boolean tacticalRadioOpen,
+		boolean uavCameraOrMissionActive
+	) {
+		return seated || tacticalRadioOpen || uavCameraOrMissionActive;
+	}
+
+	public static float computeStickTiltRad(float axis01) {
+		return (float) Math.toRadians(CONTROLLER_STICK_MAX_TILT_DEG) * clampStickAxis(axis01);
+	}
+
+	/**
+	 * Builds live {@code stick_left} and {@code stick_right} rotations in Bedrock geo coordinates.
+	 * Geo X-mirror + 1P YP 180° places {@code stick_right} (-X_geo) on screen-left and
+	 * {@code stick_left} (+X_geo) on screen-right, so viewer left/right inputs map accordingly.
+	 */
+	public static Map<String, BoneMotion> buildControllerMotions(
+		float leftX,
+		float leftY,
+		float rightX,
+		float rightY
+	) {
+		return Map.of(
+			"stick_right", new BoneMotion(0.0f, 0.0f, 0.0f, computeStickTiltRad(leftY), -computeStickTiltRad(leftX), 0.0f),
+			"stick_left", new BoneMotion(0.0f, 0.0f, 0.0f, computeStickTiltRad(rightY), -computeStickTiltRad(rightX), 0.0f)
+		);
+	}
+
+	/**
+	 * Resolves the dominant held two-handed Sector-0 item ID across left and right hands,
+	 * preferring the player's main arm when both hands hold two-handed items.
+	 */
+	public static String resolveDominantTwoHandedItem(String rightId, String leftId, boolean rightHanded) {
+		boolean right2h = EquipmentAssetRegistry.isTwoHandedItemId(rightId);
+		boolean left2h = EquipmentAssetRegistry.isTwoHandedItemId(leftId);
+		if (right2h && left2h) {
+			return rightHanded ? rightId : leftId;
+		}
+		if (right2h) {
+			return rightId;
+		}
+		if (left2h) {
+			return leftId;
+		}
+		return null;
+	}
+
+	public static float computeFpvGogglesVisorPitchDeg(boolean lowered) {
+		return lowered ? FPV_GOGGLES_LIVE_PITCH_DEG : FPV_GOGGLES_IDLE_PITCH_DEG;
+	}
+
+	public static Map<String, BoneMotion> buildFpvGogglesMotions(float visorPitchDeg) {
+		float safePitch = Float.isFinite(visorPitchDeg) ? Math.clamp(visorPitchDeg, -45.0f, 15.0f) : FPV_GOGGLES_IDLE_PITCH_DEG;
+		// Negate Bedrock pitch sign so -32 deg pitches the visor UP onto the forehead.
+		return Map.of("visor", new BoneMotion(0.0f, 0.0f, 0.0f, (float) Math.toRadians(-safePitch), 0.0f, 0.0f));
+	}
+
+	public static float computeGrenadePinPullProgress(float elapsedSeconds) {
+		if (!Float.isFinite(elapsedSeconds) || elapsedSeconds <= 0.0f) {
+			return 0.0f;
+		}
+		return Math.clamp(elapsedSeconds / GRENADE_PIN_PULL_DURATION_S, 0.0f, 1.0f);
+	}
+
+	public static Map<String, BoneMotion> buildGrenadeHandMotions(float pinPullProgress01) {
+		float p = Float.isFinite(pinPullProgress01) ? Math.clamp(pinPullProgress01, 0.0f, 1.0f) : 0.0f;
+		if (p <= 1e-5f) {
+			return Map.of();
+		}
+		float eased = p * p * (3.0f - 2.0f * p);
+		return Map.of(
+			"pin_ring",
+			new BoneMotion(
+				-5.2f * eased,
+				0.8f * eased * eased,
+				0.0f,
+				0.0f,
+				(float) Math.toRadians(-30.0f * eased),
+				(float) Math.toRadians(22.0f * eased)
+			)
+		);
+	}
+
+	public static Set<String> computeHiddenGrenadeHandBones(boolean spoonPopped) {
+		return spoonPopped ? Set.of("safety_spoon", "pin_ring") : Set.of();
+	}
+
+	public static boolean isValidLauncherGroundTarget(
+		String itemId,
+		boolean hasHit,
+		double distM,
+		double normalY
+	) {
+		if (!hasHit || !EquipmentAssetRegistry.isLauncherItemId(itemId)) {
+			return false;
+		}
+		if (!Double.isFinite(distM) || distM < 0.0 || distM > LAUNCHER_PLACE_MAX_DIST_M) {
+			return false;
+		}
+		double minNy = EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL.equals(itemId)
+			? SHAHED_MAX_SLOPE_COS
+			: LANCET_MAX_SLOPE_COS;
+		return Double.isFinite(normalY) && normalY >= minNy;
+	}
+
+	public static float resolveLauncherGroundYawRad(double lookX, double lookZ) {
+		if (!Double.isFinite(lookX) || !Double.isFinite(lookZ) || (lookX * lookX + lookZ * lookZ) <= 1e-8) {
+			return 0.0f;
+		}
+		return (float) Math.atan2(-lookX, -lookZ);
+	}
+
+	public static void onServerMessage(ServerMessage msg) {
+		long nowMs = System.currentTimeMillis();
+		if (msg instanceof GrenadeEvent event) {
+			onGrenadeEvent(event, nowMs);
+		} else if (msg instanceof PeerUavVisualSync sync) {
+			onPeerUavVisualSync(sync, nowMs);
+		}
+	}
+
+	public static void onGrenadeEvent(GrenadeEvent event, long nowMs) {
+		if (event == null) {
+			return;
+		}
+		int throwerId = event.throwerEntityId();
+		EntityGrenadeAnimState state = ENTITY_GRENADE_STATES.computeIfAbsent(throwerId, ignored -> new EntityGrenadeAnimState());
+		if (EquipmentAssetRegistry.isGrenadeItemId(event.grenadeId())) {
+			state.grenadeId = event.grenadeId();
+		}
+		switch (event.eventKind()) {
+			case 0 -> { // PinPulled
+				if (!state.pinPulled) {
+					state.pinPullStartMs = nowMs;
+				}
+				state.pinPulled = true;
+				state.spoonPopped = false;
+				state.spoonDebrisSpawned = false;
+			}
+			case 1 -> { // SpoonPopped
+				state.pinPulled = true;
+				state.spoonPopped = true;
+				int localId = resolveLocalPlayerId();
+				boolean alreadySpawnedLocally = (throwerId == localId) && localGrenadeSpoonDebrisSpawned;
+				if (!state.spoonDebrisSpawned && !alreadySpawnedLocally) {
+					state.spoonDebrisSpawned = true;
+					double[] p = event.pos();
+					spawnSpoonDebrisAt(state.grenadeId, p[0], p[1], p[2], 1.6f, 2.2f, 0.8f);
+				}
+			}
+			case 2, 6 -> { // SpawnThrown or PinCancelled
+				state.pinPulled = false;
+				state.spoonPopped = false;
+				state.spoonDebrisSpawned = false;
+			}
+			default -> {
+			}
+		}
+	}
+
+	public static void onPeerUavVisualSync(PeerUavVisualSync sync, long nowMs) {
+		if (sync == null) {
+			return;
+		}
+		int localId = resolveLocalPlayerId();
+		for (PeerUavVisualEntry entry : sync.peers()) {
+			if (entry == null) {
+				continue;
+			}
+			EntityGrenadeAnimState state = ENTITY_GRENADE_STATES.computeIfAbsent(
+				entry.entityId(), ignored -> new EntityGrenadeAnimState()
+			);
+			if (EquipmentAssetRegistry.isGrenadeItemId(entry.heldItemId())) {
+				state.grenadeId = entry.heldItemId();
+			}
+			if (entry.grenadePinPulled()) {
+				if (!state.pinPulled) {
+					state.pinPullStartMs = nowMs;
+				}
+				state.pinPulled = true;
+			} else if (!entry.grenadeSpoonPopped()) {
+				state.pinPulled = false;
+				state.spoonPopped = false;
+				state.spoonDebrisSpawned = false;
+			}
+			if (entry.grenadeSpoonPopped()) {
+				boolean wasPopped = state.spoonPopped;
+				state.spoonPopped = true;
+				boolean alreadyLocal = (entry.entityId() == localId) && localGrenadeSpoonDebrisSpawned;
+				if (!wasPopped && !state.spoonDebrisSpawned && !alreadyLocal) {
+					state.spoonDebrisSpawned = true;
+					spawnSpoonDebrisForEntityId(entry.entityId(), state.grenadeId);
+				}
+			}
+		}
+	}
+
+	public static GrenadeHandPose resolveEntityGrenadeHandPose(
+		int entityId,
+		boolean isLocal,
+		PeerUavVisualEntry peerUav,
+		long nowMs
+	) {
+		if (isLocal && (localGrenadePinPullProgress01 > 0.0f || localGrenadeSpoonPopped)) {
+			return new GrenadeHandPose(true, localGrenadePinPullProgress01, localGrenadeSpoonPopped);
+		}
+		EntityGrenadeAnimState tracked = ENTITY_GRENADE_STATES.get(entityId);
+		boolean pinPulled = (tracked != null && tracked.pinPulled)
+			|| (peerUav != null && peerUav.grenadePinPulled());
+		boolean spoonPopped = (tracked != null && tracked.spoonPopped)
+			|| (peerUav != null && peerUav.grenadeSpoonPopped());
+		if (!pinPulled && !spoonPopped) {
+			return GrenadeHandPose.IDLE;
+		}
+		float progress = spoonPopped
+			? 1.0f
+			: (tracked != null && tracked.pinPullStartMs > 0L
+				? computeGrenadePinPullProgress((nowMs - tracked.pinPullStartMs) * 0.001f)
+				: 1.0f);
+		return new GrenadeHandPose(true, progress, spoonPopped);
+	}
+
+	public static void tickEffects(float dtSeconds, SolidBlockQuery solidWorld) {
+		if (!Float.isFinite(dtSeconds) || dtSeconds <= 0.0f) {
+			return;
+		}
+		Iterator<GrenadeSpoonDebris> it = SPOON_DEBRIS.iterator();
+		while (it.hasNext()) {
+			GrenadeSpoonDebris d = it.next();
+			d.step(dtSeconds, solidWorld);
+			if (d.ageSeconds() >= SPOON_DEBRIS_LIFETIME_S) {
+				it.remove();
+			}
+		}
+		int localId = resolveLocalPlayerId();
+		boolean localDown = isLocalFpvGogglesLowered()
+			|| Sector0ClientMod.worldState().peerUavVisual(localId).map(PeerUavVisualEntry::gogglesDown).orElse(false);
+		stepGogglesSmoothPitch(localId, localDown, dtSeconds);
+		for (PeerUavVisualEntry peer : Sector0ClientMod.worldState().peerUavVisuals()) {
+			if (peer.entityId() != localId) {
+				stepGogglesSmoothPitch(peer.entityId(), peer.gogglesDown(), dtSeconds);
+			}
+		}
+	}
+
+	public static List<GrenadeSpoonDebris> activeGrenadeSpoonDebris() {
+		return List.copyOf(SPOON_DEBRIS);
+	}
+
+	public static void renderSpoonDebris(
+		SubmitNodeCollector collector,
+		PoseStack poseStack,
+		Vec3 cam,
+		float partialTick,
+		boolean flirActive,
+		ClientLevel level
+	) {
+		if (collector == null || poseStack == null || cam == null || SPOON_DEBRIS.isEmpty()) {
+			return;
+		}
+		OrdnanceAssetRegistry ordReg = OrdnanceAssetRegistry.shared();
+		for (GrenadeSpoonDebris d : SPOON_DEBRIS) {
+			OrdnanceAssets ord = ordReg.tryGet(d.grenadeId()).orElse(null);
+			if (ord == null) {
+				continue;
+			}
+			GeoBone spoonBone = ord.geo().findBone("safety_spoon").orElse(null);
+			if (spoonBone == null || spoonBone.quads().isEmpty()) {
+				continue;
+			}
+			Map<String, Matrix4f> restMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), Map.of());
+			Matrix4f spoonMat = restMats.get("safety_spoon");
+			if (spoonMat == null) {
+				continue;
+			}
+			double wx = InterpolationMath.lerp(d.prevX(), d.x(), partialTick);
+			double wy = InterpolationMath.lerp(d.prevY(), d.y(), partialTick);
+			double wz = InterpolationMath.lerp(d.prevZ(), d.z(), partialTick);
+			float rx = InterpolationMath.lerpAngleRad(d.prevRotXRad(), d.rotXRad(), partialTick);
+			float rz = InterpolationMath.lerpAngleRad(d.prevRotZRad(), d.rotZRad(), partialTick);
+			int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleBlockLight(level, wx, wy, wz);
+			int tint = flirActive ? 0xFFE6E6E6 : 0xFFFFFFFF;
+			float[] pivot = spoonBone.pivot();
+			float invU = 1.0f / ord.meta().unitsPerMeter();
+
+			poseStack.pushPose();
+			poseStack.translate(wx - cam.x, wy - cam.y, wz - cam.z);
+			poseStack.rotate(new Quaternionf().rotationZYX(rz, 0.0f, rx));
+			poseStack.scale(SPOON_DEBRIS_SCALE, SPOON_DEBRIS_SCALE, SPOON_DEBRIS_SCALE);
+			poseStack.translate(pivot[0] * invU, -pivot[1] * invU, -pivot[2] * invU);
+			collector.submitCustomGeometry(
+				poseStack,
+				RenderTypes.entityCutoutCull(ord.textureId()),
+				(pose, vc) -> {
+					Matrix4f worldMat = new Matrix4f(pose.pose()).mul(spoonMat);
+					Matrix3f normalMat = new Matrix3f(pose.normal()).mul(new Matrix3f(spoonMat)).scale(ord.meta().unitsPerMeter());
+					Sector0WorldRenderer.emitQuads(
+						vc, spoonBone.quads(), worldMat, normalMat, light, tint, new Vector3f(), new Vector3f()
+					);
+				}
+			);
+			poseStack.popPose();
+		}
 	}
 
 	public static int tacticalRadioLedArgb(
@@ -232,8 +786,8 @@ public final class EquipmentWorldRenderer {
 	}
 
 	/**
-	 * Submits custom 1st-person hands + 3D equipment models when holding {@code tactical_radio}
-	 * or two-handed {@code ew_jammer_dome}.
+	 * Submits custom 1st-person hands + 3D models for all 19 Sector-0 items (radios, EW jammers,
+	 * UAV tablet/controllers/goggles, portable UAVs/launchers, ordnance modules, animated grenades, and batteries).
 	 */
 	public static void submitFirstPersonHands(
 		FirstPersonHandsAndItemsRenderer vanillaRenderer,
@@ -252,41 +806,14 @@ public final class EquipmentWorldRenderer {
 			WeaponWorldRenderer.submitFirstPersonWeapon(partialTicks, poseStack, collector, playerState, fph);
 			return;
 		}
-		String equippedId = EquipmentAssetRegistry.resolveEquippedId(mainStack, offStack).orElse(null);
-		String mainItemId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
-		String offItemId = EquipmentAssetRegistry.resolveHeldItemId(offStack).orElse(null);
-		boolean hasMedMain = MedicalAssetRegistry.isMedicalOrProvision(mainItemId);
-		boolean hasMedOff = MedicalAssetRegistry.isMedicalOrProvision(offItemId);
-		if (equippedId == null && !hasMedMain && !hasMedOff) {
+		String rawMainId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
+		String rawOffId = EquipmentAssetRegistry.resolveHeldItemId(offStack).orElse(null);
+		String mainId = EquipmentAssetRegistry.isSector0ItemId(rawMainId) ? rawMainId : null;
+		String offId = EquipmentAssetRegistry.isSector0ItemId(rawOffId) ? rawOffId : null;
+		boolean hasMedMain = MedicalAssetRegistry.isMedicalOrProvision(rawMainId);
+		boolean hasMedOff = MedicalAssetRegistry.isMedicalOrProvision(rawOffId);
+		if (mainId == null && offId == null && !hasMedMain && !hasMedOff) {
 			vanillaRenderer.submitHandsWithItems(partialTicks, poseStack, collector, playerState, fph);
-			return;
-		}
-		if (equippedId == null) {
-			Minecraft mc = Minecraft.getInstance();
-			int packedLight = resolveLocalPlayerLight(mc, playerState);
-			long nowMs = System.currentTimeMillis();
-			AvatarRenderState avatarState = playerState.avatarRenderState;
-			@SuppressWarnings("unchecked")
-			AvatarRenderer<?> avatarRenderer = mc.getEntityRenderDispatcher().getRenderer(avatarState);
-			Identifier skinTex = avatarState.skin.body().texturePath();
-			poseStack.pushPose();
-			poseStack.rotateDegrees(Axis.XP, (fph.viewXRot - fph.xBob) * 0.1f);
-			poseStack.rotateDegrees(Axis.YP, (fph.viewYRot - fph.yBob) * 0.1f);
-			if (hasMedMain && (fph.handRenderSelection == null || fph.handRenderSelection.renderMainHand)) {
-				float eq = 1.0f - Mth.lerp(partialTicks, fph.oldMainHandHeight, fph.mainHandHeight);
-				submitFirstPersonMedicalHand(
-					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-					avatarState.mainArm, mainItemId, eq, nowMs
-				);
-			}
-			if (hasMedOff && (fph.handRenderSelection == null || fph.handRenderSelection.renderOffHand)) {
-				float eq = 1.0f - Mth.lerp(partialTicks, fph.oldOffHandHeight, fph.offHandHeight);
-				submitFirstPersonMedicalHand(
-					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-					avatarState.mainArm.getOpposite(), offItemId, eq, nowMs
-				);
-			}
-			poseStack.popPose();
 			return;
 		}
 
@@ -303,48 +830,59 @@ public final class EquipmentWorldRenderer {
 		poseStack.rotateDegrees(Axis.XP, (fph.viewXRot - fph.xBob) * 0.1f);
 		poseStack.rotateDegrees(Axis.YP, (fph.viewYRot - fph.yBob) * 0.1f);
 
-		if (EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(equippedId)) {
-			boolean mainIsJammer = EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(
-				EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse("")
-			);
-			float equipProgress = mainIsJammer
+		boolean rightHanded = avatarState.mainArm == HumanoidArm.RIGHT;
+		String rightId = rightHanded ? mainId : offId;
+		String leftId = rightHanded ? offId : mainId;
+		String twoHandedId = resolveDominantTwoHandedItem(rightId, leftId, rightHanded);
+
+		if (twoHandedId != null) {
+			boolean mainTwoHanded = twoHandedId.equals(mainId);
+			float equipProgress = mainTwoHanded
 				? (1.0f - Mth.lerp(partialTicks, fph.oldMainHandHeight, fph.mainHandHeight))
 				: (1.0f - Mth.lerp(partialTicks, fph.oldOffHandHeight, fph.offHandHeight));
-			submitFirstPersonTwoHandedJammer(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, equipProgress, nowMs
+			submitFirstPersonTwoHandedItem(
+				twoHandedId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, equipProgress, nowMs
 			);
 			poseStack.popPose();
 			return;
 		}
 
-		// tactical_radio (single-handed in main or off hand; vanilla may still draw the other hand if non-empty!).
-		String mainId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
-		String offId = EquipmentAssetRegistry.resolveHeldItemId(offStack).orElse(null);
-		boolean mainIsRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(mainId);
-		boolean offIsRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(offId);
-
-		if (mainIsRadio && (fph.handRenderSelection == null || fph.handRenderSelection.renderMainHand)) {
+		if (fph.handRenderSelection == null || fph.handRenderSelection.renderMainHand) {
 			float equipProgress = 1.0f - Mth.lerp(partialTicks, fph.oldMainHandHeight, fph.mainHandHeight);
-			float swing = fph.attackHand == InteractionHand.MAIN_HAND ? avatarState.swingAnimation : 0.0f;
-			submitFirstPersonTacticalRadioHand(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				avatarState.mainArm, equipProgress, swing, nowMs
-			);
+			if (mainId != null) {
+				float swing = fph.attackHand == InteractionHand.MAIN_HAND ? avatarState.swingAnimation : 0.0f;
+				submitFirstPersonSingleHandItem(
+					mainId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+					avatarState.mainArm, equipProgress, swing, nowMs
+				);
+			} else if (hasMedMain) {
+				submitFirstPersonMedicalHand(
+					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+					avatarState.mainArm, rawMainId, equipProgress, nowMs
+				);
+			}
 		}
-		if (offIsRadio && (fph.handRenderSelection == null || fph.handRenderSelection.renderOffHand)) {
+		if (fph.handRenderSelection == null || fph.handRenderSelection.renderOffHand) {
 			float equipProgress = 1.0f - Mth.lerp(partialTicks, fph.oldOffHandHeight, fph.offHandHeight);
-			float swing = fph.attackHand == InteractionHand.OFF_HAND ? avatarState.swingAnimation : 0.0f;
-			submitFirstPersonTacticalRadioHand(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				avatarState.mainArm.getOpposite(), equipProgress, swing, nowMs
-			);
+			if (offId != null) {
+				float swing = fph.attackHand == InteractionHand.OFF_HAND ? avatarState.swingAnimation : 0.0f;
+				submitFirstPersonSingleHandItem(
+					offId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+					avatarState.mainArm.getOpposite(), equipProgress, swing, nowMs
+				);
+			} else if (hasMedOff) {
+				submitFirstPersonMedicalHand(
+					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+					avatarState.mainArm.getOpposite(), rawOffId, equipProgress, nowMs
+				);
+			}
 		}
 		poseStack.popPose();
 
-		// Preserve vanilla rendering ONLY for the non-radio opposite hand if it holds a normal item.
-		boolean needVanillaMain = !mainIsRadio && !mainStack.isEmpty()
+		// Preserve vanilla rendering ONLY for an opposite hand holding an unrelated non-Sector-0/non-medical item.
+		boolean needVanillaMain = mainId == null && !hasMedMain && !mainStack.isEmpty()
 			&& (fph.handRenderSelection == null || fph.handRenderSelection.renderMainHand);
-		boolean needVanillaOff = !offIsRadio && !offStack.isEmpty()
+		boolean needVanillaOff = offId == null && !hasMedOff && !offStack.isEmpty()
 			&& (fph.handRenderSelection == null || fph.handRenderSelection.renderOffHand);
 		if (needVanillaMain || needVanillaOff) {
 			HandRenderSelection saved = fph.handRenderSelection;
@@ -357,7 +895,8 @@ public final class EquipmentWorldRenderer {
 		}
 	}
 
-	private static void submitFirstPersonTwoHandedJammer(
+	private static void submitFirstPersonTwoHandedItem(
+		String itemId,
 		PoseStack poseStack,
 		SubmitNodeCollector collector,
 		AvatarRenderer<?> avatarRenderer,
@@ -367,54 +906,293 @@ public final class EquipmentWorldRenderer {
 		float equipProgress,
 		long nowMs
 	) {
-		Minecraft mc = Minecraft.getInstance();
-		RadioClientState radioState = Sector0ClientMod.radioClientState();
-		int localEntityId = mc != null && mc.player != null ? mc.player.getId() : Sector0ClientMod.worldState().localPlayerEntityId();
-		EwJammerEntry carried = radioState.carriedJammer(localEntityId).orElse(null);
-		boolean active = carried != null && carried.active();
-		int jamMode = carried != null ? carried.jamMode() : RadioClientState.JAM_MODE_UAV_ONLY;
-		int ledArgb = ewJammerLedArgb(active, jamMode, false, nowMs);
-
 		double tSec = (nowMs & 0xFFFFFL) * 0.001;
 		float breatheY = (float) Math.sin(tSec * 2.2) * 0.008f;
 		float breatheRoll = (float) Math.cos(tSec * 1.6) * 0.9f;
 
-		// Both forearms gripping the side frame using vanilla two-handed map arm geometry.
-		if (!avatarState.isInvisible && avatarRenderer != null) {
+		submitTwoHandedForearms(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, equipProgress, breatheY
+		);
+
+		if (EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(itemId)) {
+			Minecraft mc = Minecraft.getInstance();
+			RadioClientState radioState = Sector0ClientMod.radioClientState();
+			int localEntityId = mc != null && mc.player != null ? mc.player.getId() : Sector0ClientMod.worldState().localPlayerEntityId();
+			EwJammerEntry carried = radioState.carriedJammer(localEntityId).orElse(null);
+			boolean active = carried != null && carried.active();
+			int jamMode = carried != null ? carried.jamMode() : RadioClientState.JAM_MODE_UAV_ONLY;
+			int ledArgb = ewJammerLedArgb(active, jamMode, false, nowMs);
+			EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(EquipmentAssetRegistry.ID_EW_JAMMER_DOME).orElse(null);
+			if (assets == null) {
+				return;
+			}
+			Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), Map.of());
 			poseStack.pushPose();
-			poseStack.translate(0.0f, -0.26f - equipProgress * 0.8f + breatheY, -0.72f);
-			poseStack.rotateDegrees(Axis.XP, -22.0f);
-			poseStack.rotateDegrees(Axis.YP, 90.0f);
-			for (boolean rightSide : new boolean[] {false, true}) {
-				float sideSign = rightSide ? 1.0f : -1.0f;
-				poseStack.pushPose();
-				poseStack.rotateDegrees(Axis.YP, 92.0f);
-				poseStack.rotateDegrees(Axis.XP, 45.0f);
-				poseStack.rotateDegrees(Axis.ZP, sideSign * -41.0f);
-				poseStack.translate(sideSign * 0.30f, -1.10f, 0.45f);
-				if (rightSide) {
-					avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
-				} else {
-					avatarRenderer.renderLeftHand(poseStack, collector, packedLight, skinTex, avatarState.showLeftSleeve);
-				}
-				poseStack.popPose();
+			poseStack.translate(0.0f, -0.36f - equipProgress * 0.8f + breatheY, -0.74f);
+			poseStack.rotateDegrees(Axis.XP, 16.0f);
+			poseStack.rotateDegrees(Axis.ZP, breatheRoll);
+			poseStack.rotateDegrees(Axis.YP, 180.0f);
+			poseStack.scale(0.84f, 0.84f, 0.84f);
+			submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, "led_status", ledArgb, null, 0);
+			poseStack.popPose();
+			return;
+		}
+
+		if (EquipmentAssetRegistry.isSupportedEquipmentModelId(itemId)) {
+			EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(itemId).orElse(null);
+			if (assets == null) {
+				return;
+			}
+			Map<String, BoneMotion> motions = (EquipmentAssetRegistry.ID_FPV_CONTROLLER.equals(itemId)
+				|| EquipmentAssetRegistry.ID_MAVIC_RC.equals(itemId))
+				? buildControllerMotions(localStickLeftX, localStickLeftY, localStickRightX, localStickRightY)
+				: Map.of();
+			Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), motions);
+			boolean isTablet = EquipmentAssetRegistry.ID_UAV_TABLET.equals(itemId);
+			poseStack.pushPose();
+			poseStack.translate(0.0f, -0.34f - equipProgress * 0.8f + breatheY, isTablet ? -0.68f : -0.66f);
+			poseStack.rotateDegrees(Axis.XP, isTablet ? -24.0f : -26.0f);
+			poseStack.rotateDegrees(Axis.ZP, breatheRoll * 0.5f);
+			poseStack.rotateDegrees(Axis.YP, 180.0f);
+			poseStack.scale(0.68f, 0.68f, 0.68f);
+			submitGeoEquipmentModel(
+				poseStack, collector, assets.geo(), assets.textureId(), assets.unitsPerMeter(),
+				boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, "screen", 0xFFFFFFFF, true
+			);
+			poseStack.popPose();
+			return;
+		}
+
+		UavAssets uavAssets = Sector0ClientMod.uavAssetRegistry().tryGet(itemId).orElse(null);
+		if (uavAssets == null) {
+			return;
+		}
+		Map<String, BoneMotion> motions = EquipmentAssetRegistry.ID_MAVIC_3T.equals(itemId)
+			? UavWorldRenderer.computeMavicArmMotions(1.0f)
+			: Map.of();
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(uavAssets.geo(), uavAssets.unitsPerMeter(), motions);
+		float scale = switch (itemId) {
+			case EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL -> 0.18f;
+			case EquipmentAssetRegistry.ID_LANCET_3_CATAPULT -> 0.28f;
+			case EquipmentAssetRegistry.ID_RQ20_PUMA -> 0.30f;
+			case EquipmentAssetRegistry.ID_FPV_QUAD_10 -> 0.46f;
+			case EquipmentAssetRegistry.ID_MAVIC_3T -> 0.56f;
+			default -> 0.40f;
+		};
+		boolean isLauncher = EquipmentAssetRegistry.isLauncherItemId(itemId);
+		poseStack.pushPose();
+		poseStack.translate(0.0f, (isLauncher ? -0.37f : -0.30f) - equipProgress * 0.8f + breatheY, isLauncher ? -0.82f : -0.74f);
+		poseStack.rotateDegrees(Axis.XP, isLauncher ? 12.0f : 15.0f);
+		poseStack.rotateDegrees(Axis.ZP, breatheRoll * 0.4f);
+		poseStack.rotateDegrees(Axis.YP, EquipmentAssetRegistry.ID_RQ20_PUMA.equals(itemId) || isLauncher ? 145.0f : 155.0f);
+		poseStack.scale(scale, scale, scale);
+		submitGeoEquipmentModel(
+			poseStack, collector, uavAssets.geo(), uavAssets.textureId(), uavAssets.unitsPerMeter(),
+			boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, null, 0, false
+		);
+		poseStack.popPose();
+	}
+
+	private static void submitFirstPersonSingleHandItem(
+		String itemId,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		HumanoidArm arm,
+		float equipProgress,
+		float swingProgress,
+		long nowMs
+	) {
+		if (EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(itemId)) {
+			submitFirstPersonTacticalRadioHand(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, arm, equipProgress, swingProgress, nowMs
+			);
+			return;
+		}
+		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+		float swingSqrt = Mth.sqrt(swingProgress);
+		float swingSin = Mth.sin(swingProgress * (float) Math.PI);
+		float swingSqrtSin = Mth.sin(swingSqrt * (float) Math.PI);
+
+		int localId = resolveLocalPlayerId();
+		PeerUavVisualEntry localPeer = Sector0ClientMod.worldState().peerUavVisual(localId).orElse(null);
+		GrenadeHandPose grenadePose = EquipmentAssetRegistry.isGrenadeItemId(itemId)
+			? resolveEntityGrenadeHandPose(localId, true, localPeer, nowMs)
+			: GrenadeHandPose.IDLE;
+		float readyLift = grenadePose.spoonPopped() ? 0.06f : (grenadePose.pinPulled() ? 0.03f : 0.0f);
+
+		submitSingleFirstPersonArm(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, arm,
+			equipProgress, swingProgress, swingSin, swingSqrtSin, readyLift, grenadePose.pinPulled() ? 0.04f : 0.0f
+		);
+
+		if (EquipmentAssetRegistry.ID_UAV_BATTERY.equals(itemId)) {
+			poseStack.pushPose();
+			poseStack.translate(
+				sideSign * 0.34f - sideSign * swingSqrtSin * 0.14f,
+				-0.42f - equipProgress * 0.6f + swingSin * 0.10f,
+				-0.62f - swingSqrtSin * 0.16f
+			);
+			poseStack.rotateDegrees(Axis.YP, sideSign * -28.0f);
+			poseStack.rotateDegrees(Axis.XP, 18.0f);
+			poseStack.scale(1.1f, 1.1f, 1.1f);
+			submitBatteryPackMesh(poseStack, collector, packedLight);
+			poseStack.popPose();
+			return;
+		}
+
+		if (EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(itemId)) {
+			EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(itemId).orElse(null);
+			if (assets == null) {
+				return;
+			}
+			Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), Map.of());
+			poseStack.pushPose();
+			poseStack.translate(
+				sideSign * 0.34f - sideSign * swingSqrtSin * 0.14f,
+				-0.42f - equipProgress * 0.6f + swingSin * 0.10f,
+				-0.62f - swingSqrtSin * 0.16f
+			);
+			poseStack.rotateDegrees(Axis.YP, sideSign * -22.0f + 160.0f);
+			poseStack.rotateDegrees(Axis.XP, -14.0f);
+			poseStack.scale(0.46f, 0.46f, 0.46f);
+			submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, null, 0, null, 0);
+			poseStack.popPose();
+			return;
+		}
+
+		OrdnanceAssets ord = OrdnanceAssetRegistry.shared().tryGet(itemId).orElse(null);
+		if (ord == null) {
+			return;
+		}
+		if (EquipmentAssetRegistry.isGrenadeItemId(itemId)) {
+			Map<String, BoneMotion> motions = buildGrenadeHandMotions(grenadePose.pinPullProgress01());
+			Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), motions);
+			Set<String> hidden = computeHiddenGrenadeHandBones(grenadePose.spoonPopped());
+			poseStack.pushPose();
+			poseStack.translate(
+				sideSign * 0.34f - sideSign * (swingSqrtSin * 0.14f + (grenadePose.pinPulled() ? 0.05f : 0.0f)),
+				-0.44f - equipProgress * 0.6f + swingSin * 0.10f + readyLift,
+				-0.60f - swingSqrtSin * 0.16f
+			);
+			poseStack.rotateDegrees(Axis.YP, sideSign * -18.0f + 180.0f);
+			poseStack.rotateDegrees(Axis.XP, grenadePose.spoonPopped() ? -12.0f : 8.0f);
+			poseStack.rotateDegrees(Axis.ZP, sideSign * -6.0f);
+			poseStack.scale(0.35f, 0.35f, 0.35f);
+			submitGeoEquipmentModel(
+				poseStack, collector, ord.geo(), ord.textureId(), ord.meta().unitsPerMeter(),
+				boneMats, hidden, packedLight, 0xFFFFFFFF, null, 0, null, 0, false
+			);
+			poseStack.popPose();
+			return;
+		}
+
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), Map.of());
+		boolean verticalDrop = EquipmentAssetRegistry.ID_VOG_17_DROP.equals(itemId)
+			|| EquipmentAssetRegistry.ID_HEDP_DROP_MUN.equals(itemId);
+		poseStack.pushPose();
+		poseStack.translate(
+			sideSign * 0.35f - sideSign * swingSqrtSin * 0.14f,
+			-0.42f - equipProgress * 0.6f + swingSin * 0.10f,
+			-0.64f - swingSqrtSin * 0.16f
+		);
+		if (verticalDrop) {
+			poseStack.rotateDegrees(Axis.YP, sideSign * -18.0f + 180.0f);
+			poseStack.rotateDegrees(Axis.XP, 10.0f);
+			poseStack.scale(0.36f, 0.36f, 0.36f);
+		} else {
+			float s = EquipmentAssetRegistry.ID_FIBER_SPOOL_MODULE.equals(itemId) ? 0.66f : 0.56f;
+			poseStack.rotateDegrees(Axis.YP, sideSign * 35.0f);
+			poseStack.rotateDegrees(Axis.XP, 28.0f);
+			poseStack.scale(s, s, s);
+		}
+		submitGeoEquipmentModel(
+			poseStack, collector, ord.geo(), ord.textureId(), ord.meta().unitsPerMeter(),
+			boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, null, 0, false
+		);
+		poseStack.popPose();
+	}
+
+	private static void submitTwoHandedForearms(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		float equipProgress,
+		float breatheY
+	) {
+		if (avatarState.isInvisible || avatarRenderer == null) {
+			return;
+		}
+		poseStack.pushPose();
+		poseStack.translate(0.0f, -0.26f - equipProgress * 0.8f + breatheY, -0.72f);
+		poseStack.rotateDegrees(Axis.XP, -22.0f);
+		poseStack.rotateDegrees(Axis.YP, 90.0f);
+		for (boolean rightSide : new boolean[] {false, true}) {
+			float sideSign = rightSide ? 1.0f : -1.0f;
+			poseStack.pushPose();
+			poseStack.rotateDegrees(Axis.YP, 92.0f);
+			poseStack.rotateDegrees(Axis.XP, 45.0f);
+			poseStack.rotateDegrees(Axis.ZP, sideSign * -41.0f);
+			poseStack.translate(sideSign * 0.30f, -1.10f, 0.45f);
+			if (rightSide) {
+				avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
+			} else {
+				avatarRenderer.renderLeftHand(poseStack, collector, packedLight, skinTex, avatarState.showLeftSleeve);
 			}
 			poseStack.popPose();
 		}
+		poseStack.popPose();
+	}
 
-		EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(EquipmentAssetRegistry.ID_EW_JAMMER_DOME).orElse(null);
-		if (assets == null) {
+	private static void submitSingleFirstPersonArm(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		HumanoidArm arm,
+		float equipProgress,
+		float swingProgress,
+		float swingSin,
+		float swingSqrtSin,
+		float extraLiftY,
+		float extraInwardX
+	) {
+		if (avatarState.isInvisible || avatarRenderer == null) {
 			return;
 		}
-		Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), Map.of());
-
+		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+		float swingSqrt = Mth.sqrt(swingProgress);
+		float f3 = -0.3f * swingSqrtSin;
+		float f4 = 0.4f * Mth.sin(swingSqrt * (float) (Math.PI * 2.0));
+		float f5 = -0.4f * swingSin;
+		float f6 = Mth.sin(swingProgress * swingProgress * (float) Math.PI);
 		poseStack.pushPose();
-		poseStack.translate(0.0f, -0.36f - equipProgress * 0.8f + breatheY, -0.74f);
-		poseStack.rotateDegrees(Axis.XP, 16.0f);
-		poseStack.rotateDegrees(Axis.ZP, breatheRoll);
-		poseStack.rotateDegrees(Axis.YP, 180.0f);
-		poseStack.scale(0.84f, 0.84f, 0.84f);
-		submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, "led_status", ledArgb, null, 0);
+		poseStack.translate(
+			sideSign * (f3 + 0.50f - extraInwardX),
+			f4 - 0.56f + equipProgress * -0.6f + extraLiftY,
+			f5 - 0.72f
+		);
+		poseStack.rotateDegrees(Axis.YP, sideSign * 45.0f);
+		poseStack.rotateDegrees(Axis.YP, sideSign * swingSqrtSin * 70.0f);
+		poseStack.rotateDegrees(Axis.ZP, sideSign * f6 * -20.0f);
+		poseStack.translate(sideSign * -1.0f, 3.6f, 3.5f);
+		poseStack.rotateDegrees(Axis.ZP, sideSign * 120.0f);
+		poseStack.rotateDegrees(Axis.XP, 200.0f);
+		poseStack.rotateDegrees(Axis.YP, sideSign * -135.0f);
+		poseStack.translate(sideSign * 5.6f, 0.0f, 0.0f);
+		if (arm == HumanoidArm.RIGHT) {
+			avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
+		} else {
+			avatarRenderer.renderLeftHand(poseStack, collector, packedLight, skinTex, avatarState.showLeftSleeve);
+		}
 		poseStack.popPose();
 	}
 
@@ -443,32 +1221,10 @@ public final class EquipmentWorldRenderer {
 		float swingSin = Mth.sin(swingProgress * (float) Math.PI);
 		float swingSqrtSin = Mth.sin(swingSqrt * (float) Math.PI);
 
-		if (!avatarState.isInvisible && avatarRenderer != null) {
-			float f3 = -0.3f * swingSqrtSin;
-			float f4 = 0.4f * Mth.sin(swingSqrt * (float) (Math.PI * 2.0));
-			float f5 = -0.4f * swingSin;
-			float f6 = Mth.sin(swingProgress * swingProgress * (float) Math.PI);
-			poseStack.pushPose();
-			poseStack.translate(
-				sideSign * (f3 + 0.50f - (tx ? 0.08f : 0.0f)),
-				f4 - 0.56f + equipProgress * -0.6f + txLift,
-				f5 - 0.72f
-			);
-			poseStack.rotateDegrees(Axis.YP, sideSign * 45.0f);
-			poseStack.rotateDegrees(Axis.YP, sideSign * swingSqrtSin * 70.0f);
-			poseStack.rotateDegrees(Axis.ZP, sideSign * f6 * -20.0f);
-			poseStack.translate(sideSign * -1.0f, 3.6f, 3.5f);
-			poseStack.rotateDegrees(Axis.ZP, sideSign * 120.0f);
-			poseStack.rotateDegrees(Axis.XP, 200.0f);
-			poseStack.rotateDegrees(Axis.YP, sideSign * -135.0f);
-			poseStack.translate(sideSign * 5.6f, 0.0f, 0.0f);
-			if (arm == HumanoidArm.RIGHT) {
-				avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
-			} else {
-				avatarRenderer.renderLeftHand(poseStack, collector, packedLight, skinTex, avatarState.showLeftSleeve);
-			}
-			poseStack.popPose();
-		}
+		submitSingleFirstPersonArm(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, arm,
+			equipProgress, swingProgress, swingSin, swingSqrtSin, txLift, tx ? 0.08f : 0.0f
+		);
 
 		EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(EquipmentAssetRegistry.ID_TACTICAL_RADIO).orElse(null);
 		if (assets == null) {
@@ -495,7 +1251,7 @@ public final class EquipmentWorldRenderer {
 	}
 
 	/**
-	 * Submits 3rd-person carried {@code tactical_radio} or two-handed {@code ew_jammer_dome} on a player avatar.
+	 * Submits 3rd-person head-mounted {@code fpv_goggles} and carried Sector-0 equipment/UAVs/grenades.
 	 */
 	public static void submitThirdPersonPlayerEquipment(
 		PlayerModel model,
@@ -506,102 +1262,271 @@ public final class EquipmentWorldRenderer {
 		RadioClientState radioState,
 		long nowMs
 	) {
+		submitThirdPersonPlayerEquipment(
+			model, poseStack, collector, packedLight, state, radioState, Sector0ClientMod.worldState(), nowMs
+		);
+	}
+
+	public static void submitThirdPersonPlayerEquipment(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		AvatarRenderState state,
+		RadioClientState radioState,
+		ClientWorldState worldState,
+		long nowMs
+	) {
 		if (model == null || state == null || state.isInvisible) {
 			return;
 		}
 		// Render persistent 3D body dressings (plaster, bandage wrap, tourniquet, splint, tamponade) on limbs/torso.
 		submitThirdPersonBodyDressings(model, poseStack, collector, packedLight, state);
 
+		int localId = resolveLocalPlayerId();
+		boolean isLocal = state.id == localId;
+		PeerUavVisualEntry peerUav = worldState != null ? worldState.peerUavVisual(state.id).orElse(null) : null;
+
+		String headId = EquipmentAssetRegistry.resolveHeldItemId(state.headEquipment).orElse(null);
+		boolean gogglesLowered = isLocal
+			? (isLocalFpvGogglesLowered() || (peerUav != null && peerUav.gogglesDown()))
+			: (peerUav != null && peerUav.gogglesDown());
+		boolean gogglesVisible = EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(headId)
+			|| (peerUav != null && (peerUav.gogglesWorn() || peerUav.gogglesDown()))
+			|| gogglesLowered;
+		if (gogglesVisible) {
+			submitThirdPersonHeadGoggles(model, poseStack, collector, packedLight, state.id, gogglesLowered);
+		}
+
+		String rawRightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
+		String rawLeftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
 		if (WeaponWorldRenderer.submitThirdPersonWeapon(model, poseStack, collector, packedLight, state, nowMs)) {
+			boolean rOther = EquipmentAssetRegistry.isSector0ItemId(rawRightId)
+				|| MedicalAssetRegistry.isMedicalOrProvision(rawRightId);
+			boolean lOther = EquipmentAssetRegistry.isSector0ItemId(rawLeftId)
+				|| MedicalAssetRegistry.isMedicalOrProvision(rawLeftId);
+			if (!rOther && !lOther) {
+				return;
+			}
+		}
+		String rightId = EquipmentAssetRegistry.isSector0ItemId(rawRightId) ? rawRightId : null;
+		String leftId = EquipmentAssetRegistry.isSector0ItemId(rawLeftId) ? rawLeftId : null;
+		PeerRadioVisual peerRadio = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
+
+		if (rightId == null && leftId == null) {
+			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rightId = peerUav.heldItemId();
+				} else {
+					leftId = peerUav.heldItemId();
+				}
+			} else if (peerRadio != null && peerRadio.radioHeld()) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rightId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				} else {
+					leftId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				}
+			}
+		}
+
+		String twoHandedId = resolveDominantTwoHandedItem(rightId, leftId, state.mainArm == HumanoidArm.RIGHT);
+		if (EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(twoHandedId)
+			|| (twoHandedId == null && peerRadio != null && peerRadio.jammerHeld())) {
+			submitThirdPersonJammer(model, poseStack, collector, packedLight, state.id, radioState, nowMs);
+			return;
+		}
+		if (twoHandedId != null) {
+			submitThirdPersonTwoHandedItem(
+				twoHandedId, model, poseStack, collector, packedLight, isLocal, peerUav
+			);
 			return;
 		}
 
-		String mainId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
-		String offId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
-		PeerRadioVisual peer = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
-
-		// Render held medical/provision 3D items in 3rd-person hands (including backpack items during active peer anim).
-		PeerMedicalVisualSync peerMed = Sector0ClientMod.worldState().peerMedicalVisual(state.id).orElse(null);
+		PeerMedicalVisualSync peerMed = worldState != null
+			? worldState.peerMedicalVisual(state.id).orElse(null)
+			: Sector0ClientMod.worldState().peerMedicalVisual(state.id).orElse(null);
 		int peerAnim = peerMed != null ? peerMed.animKind() : MedicalClientState.ANIM_NONE;
-		boolean renderedRightMed = MedicalAssetRegistry.isMedicalOrProvision(mainId);
-		boolean renderedLeftMed = MedicalAssetRegistry.isMedicalOrProvision(offId);
+		boolean renderedRightMed = rightId == null && MedicalAssetRegistry.isMedicalOrProvision(rawRightId);
+		boolean renderedLeftMed = leftId == null && MedicalAssetRegistry.isMedicalOrProvision(rawLeftId);
 		if (renderedRightMed) {
-			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.RIGHT, mainId, peerAnim, nowMs);
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.RIGHT, rawRightId, peerAnim, nowMs);
 		}
 		if (renderedLeftMed) {
-			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.LEFT, offId, peerAnim, nowMs);
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.LEFT, rawLeftId, peerAnim, nowMs);
 		}
-		if (!renderedRightMed && !renderedLeftMed && peerAnim != MedicalClientState.ANIM_NONE
+		if (!renderedRightMed && !renderedLeftMed && rightId == null && leftId == null
+			&& peerAnim != MedicalClientState.ANIM_NONE
 			&& MedicalAssetRegistry.isMedicalOrProvision(peerMed.heldItemId())) {
 			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, state.mainArm, peerMed.heldItemId(), peerAnim, nowMs);
 		}
 
-		boolean hasJammer = EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(mainId)
-			|| EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(offId)
-			|| (peer != null && peer.jammerHeld());
-		if (hasJammer) {
-			EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(EquipmentAssetRegistry.ID_EW_JAMMER_DOME).orElse(null);
-			if (assets == null) {
-				return;
-			}
-			EwJammerEntry carried = radioState != null ? radioState.carriedJammer(state.id).orElse(null) : null;
-			int ledArgb = ewJammerLedArgb(
-				carried != null && carried.active(),
-				carried != null ? carried.jamMode() : RadioClientState.JAM_MODE_UAV_ONLY,
-				false,
-				nowMs
+		if (rightId != null) {
+			submitThirdPersonSingleHandItem(
+				rightId, HumanoidArm.RIGHT, model, poseStack, collector, packedLight, state,
+				radioState, peerRadio, peerUav, isLocal, nowMs
 			);
-			Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), Map.of());
+		}
+		if (leftId != null) {
+			submitThirdPersonSingleHandItem(
+				leftId, HumanoidArm.LEFT, model, poseStack, collector, packedLight, state,
+				radioState, peerRadio, peerUav, isLocal, nowMs
+			);
+		}
+	}
 
-			poseStack.pushPose();
-			model.root().translateAndRotate(poseStack);
-			model.body.translateAndRotate(poseStack);
-			// Mounted directly in chest/forearm cradle at center-front of torso (`-Z` in player model coords).
-			poseStack.translate(0.0f, 0.42f, -0.34f);
-			poseStack.rotateDegrees(Axis.XP, 180.0f);
-			poseStack.scale(0.84f, 0.84f, 0.84f);
-			submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, "led_status", ledArgb, null, 0);
+	private static void submitThirdPersonHeadGoggles(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		int entityId,
+		boolean gogglesLowered
+	) {
+		EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(EquipmentAssetRegistry.ID_FPV_GOGGLES).orElse(null);
+		if (assets == null) {
+			return;
+		}
+		Float smoothPitch = GOGGLES_SMOOTH_PITCH_DEG.get(entityId);
+		float pitchDeg = smoothPitch != null ? smoothPitch : computeFpvGogglesVisorPitchDeg(gogglesLowered);
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(
+			assets.geo(), assets.unitsPerMeter(), buildFpvGogglesMotions(pitchDeg)
+		);
+
+		poseStack.pushPose();
+		model.root().translateAndRotate(poseStack);
+		model.head.translateAndRotate(poseStack);
+		poseStack.translate(0.0f, -0.11f, -0.02f);
+		poseStack.rotateDegrees(Axis.ZP, 180.0f);
+		poseStack.scale(1.10f, 1.08f, 1.38f);
+		submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, null, 0, null, 0);
+		poseStack.popPose();
+	}
+
+	private static void submitThirdPersonJammer(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		int entityId,
+		RadioClientState radioState,
+		long nowMs
+	) {
+		EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(EquipmentAssetRegistry.ID_EW_JAMMER_DOME).orElse(null);
+		if (assets == null) {
+			return;
+		}
+		EwJammerEntry carried = radioState != null ? radioState.carriedJammer(entityId).orElse(null) : null;
+		int ledArgb = ewJammerLedArgb(
+			carried != null && carried.active(),
+			carried != null ? carried.jamMode() : RadioClientState.JAM_MODE_UAV_ONLY,
+			false,
+			nowMs
+		);
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), Map.of());
+
+		poseStack.pushPose();
+		model.root().translateAndRotate(poseStack);
+		model.body.translateAndRotate(poseStack);
+		poseStack.translate(0.0f, 0.42f, -0.34f);
+		poseStack.rotateDegrees(Axis.XP, 180.0f);
+		poseStack.scale(0.84f, 0.84f, 0.84f);
+		submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, "led_status", ledArgb, null, 0);
+		poseStack.popPose();
+	}
+
+	private static void submitThirdPersonTwoHandedItem(
+		String itemId,
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		boolean isLocal,
+		PeerUavVisualEntry peerUav
+	) {
+		poseStack.pushPose();
+		model.root().translateAndRotate(poseStack);
+		model.body.translateAndRotate(poseStack);
+
+		if (EquipmentAssetRegistry.isSupportedEquipmentModelId(itemId)) {
+			EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(itemId).orElse(null);
+			if (assets != null) {
+				Map<String, BoneMotion> motions = Map.of();
+				if (EquipmentAssetRegistry.ID_FPV_CONTROLLER.equals(itemId) || EquipmentAssetRegistry.ID_MAVIC_RC.equals(itemId)) {
+					float slx = isLocal ? localStickLeftX : (peerUav != null ? peerUav.stickLeftX() : 0.0f);
+					float sly = isLocal ? localStickLeftY : (peerUav != null ? peerUav.stickLeftY() : 0.0f);
+					float srx = isLocal ? localStickRightX : (peerUav != null ? peerUav.stickRightX() : 0.0f);
+					float sry = isLocal ? localStickRightY : (peerUav != null ? peerUav.stickRightY() : 0.0f);
+					motions = buildControllerMotions(slx, sly, srx, sry);
+				}
+				Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), motions);
+				poseStack.translate(0.0f, 0.36f, -0.34f);
+				poseStack.rotateDegrees(Axis.XP, 152.0f);
+				poseStack.scale(0.64f, 0.64f, 0.64f);
+				submitGeoEquipmentModel(
+					poseStack, collector, assets.geo(), assets.textureId(), assets.unitsPerMeter(),
+					boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, "screen", 0xFFFFFFFF, true
+				);
+			}
 			poseStack.popPose();
 			return;
 		}
 
-		// Single-handed tactical_radio (either item tag or peer visual fallback).
-		boolean rightRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(mainId);
-		boolean leftRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(offId);
-		if (!rightRadio && !leftRadio && peer != null && peer.radioHeld()) {
-			if (state.mainArm == HumanoidArm.RIGHT) {
-				rightRadio = true;
-			} else {
-				leftRadio = true;
-			}
+		UavAssets uavAssets = Sector0ClientMod.uavAssetRegistry().tryGet(itemId).orElse(null);
+		if (uavAssets != null) {
+			Map<String, BoneMotion> motions = EquipmentAssetRegistry.ID_MAVIC_3T.equals(itemId)
+				? UavWorldRenderer.computeMavicArmMotions(1.0f)
+				: Map.of();
+			Map<String, Matrix4f> boneMats = resolveEquipmentBones(uavAssets.geo(), uavAssets.unitsPerMeter(), motions);
+			float scale = switch (itemId) {
+				case EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL -> 0.24f;
+				case EquipmentAssetRegistry.ID_LANCET_3_CATAPULT -> 0.36f;
+				case EquipmentAssetRegistry.ID_RQ20_PUMA -> 0.42f;
+				case EquipmentAssetRegistry.ID_FPV_QUAD_10 -> 0.50f;
+				case EquipmentAssetRegistry.ID_MAVIC_3T -> 0.56f;
+				default -> 0.42f;
+			};
+			poseStack.translate(0.0f, 0.42f, -0.36f);
+			poseStack.rotateDegrees(Axis.XP, 180.0f);
+			poseStack.scale(scale, scale, scale);
+			submitGeoEquipmentModel(
+				poseStack, collector, uavAssets.geo(), uavAssets.textureId(), uavAssets.unitsPerMeter(),
+				boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, null, 0, false
+			);
 		}
-		if (!rightRadio && !leftRadio) {
-			return;
-		}
-		EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(EquipmentAssetRegistry.ID_TACTICAL_RADIO).orElse(null);
-		if (assets == null) {
-			return;
-		}
-		int localId = Minecraft.getInstance() != null && Minecraft.getInstance().player != null
-			? Minecraft.getInstance().player.getId()
-			: Integer.MIN_VALUE;
-		boolean isLocal = state.id == localId;
-		boolean powerOn = isLocal
-			? (radioState != null && radioState.handheldPower())
-			: (peer != null && peer.radioPower());
-		boolean tx = isLocal
-			? (radioState != null && radioState.handheldTx())
-			: (peer != null && peer.txActive());
-		int ledArgb = tacticalRadioLedArgb(powerOn, tx, false, false, nowMs);
-		Map<String, BoneMotion> motions = isLocal && radioState != null
-			? buildLocalTacticalRadioMotions(radioState, nowMs)
-			: Map.of("btn_ptt_side", new BoneMotion(tx ? -0.30f : 0.0f, 0, 0, 0, 0, 0));
-		Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), motions);
+		poseStack.popPose();
+	}
 
-		HumanoidArm[] arms = rightRadio && leftRadio
-			? new HumanoidArm[] {HumanoidArm.RIGHT, HumanoidArm.LEFT}
-			: new HumanoidArm[] {rightRadio ? HumanoidArm.RIGHT : HumanoidArm.LEFT};
-		for (HumanoidArm arm : arms) {
+	private static void submitThirdPersonSingleHandItem(
+		String itemId,
+		HumanoidArm arm,
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		AvatarRenderState state,
+		RadioClientState radioState,
+		PeerRadioVisual peerRadio,
+		PeerUavVisualEntry peerUav,
+		boolean isLocal,
+		long nowMs
+	) {
+		if (EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(itemId)) {
+			EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(EquipmentAssetRegistry.ID_TACTICAL_RADIO).orElse(null);
+			if (assets == null) {
+				return;
+			}
+			boolean powerOn = isLocal
+				? (radioState != null && radioState.handheldPower())
+				: (peerRadio != null && peerRadio.radioPower());
+			boolean tx = isLocal
+				? (radioState != null && radioState.handheldTx())
+				: (peerRadio != null && peerRadio.txActive());
+			int ledArgb = tacticalRadioLedArgb(powerOn, tx, false, false, nowMs);
+			Map<String, BoneMotion> motions = isLocal && radioState != null
+				? buildLocalTacticalRadioMotions(radioState, nowMs)
+				: Map.of("btn_ptt_side", new BoneMotion(tx ? -0.30f : 0.0f, 0, 0, 0, 0, 0));
+			Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), motions);
+
 			poseStack.pushPose();
 			model.translateToHand(state, arm, poseStack);
 			poseStack.rotateDegrees(Axis.XP, -92.0f);
@@ -610,7 +1535,57 @@ public final class EquipmentWorldRenderer {
 			poseStack.scale(0.85f, 0.85f, 0.85f);
 			submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, "led_status", ledArgb, null, 0);
 			poseStack.popPose();
+			return;
 		}
+
+		poseStack.pushPose();
+		model.translateToHand(state, arm, poseStack);
+		poseStack.rotateDegrees(Axis.XP, -90.0f);
+		poseStack.rotateDegrees(Axis.YP, 180.0f);
+		poseStack.translate((arm == HumanoidArm.LEFT ? -1.0f : 1.0f) / 16.0f, 0.02f, -0.58f);
+
+		if (EquipmentAssetRegistry.ID_UAV_BATTERY.equals(itemId)) {
+			poseStack.scale(0.95f, 0.95f, 0.95f);
+			submitBatteryPackMesh(poseStack, collector, packedLight);
+			poseStack.popPose();
+			return;
+		}
+		if (EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(itemId)) {
+			EquipmentAssets assets = Sector0ClientMod.equipmentAssetRegistry().tryGet(itemId).orElse(null);
+			if (assets != null) {
+				Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), Map.of());
+				poseStack.scale(0.45f, 0.45f, 0.45f);
+				submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, null, 0, null, 0);
+			}
+			poseStack.popPose();
+			return;
+		}
+
+		OrdnanceAssets ord = OrdnanceAssetRegistry.shared().tryGet(itemId).orElse(null);
+		if (ord != null) {
+			if (EquipmentAssetRegistry.isGrenadeItemId(itemId)) {
+				GrenadeHandPose gPose = resolveEntityGrenadeHandPose(state.id, isLocal, peerUav, nowMs);
+				Map<String, BoneMotion> motions = buildGrenadeHandMotions(gPose.pinPullProgress01());
+				Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), motions);
+				Set<String> hidden = computeHiddenGrenadeHandBones(gPose.spoonPopped());
+				poseStack.scale(0.32f, 0.32f, 0.32f);
+				submitGeoEquipmentModel(
+					poseStack, collector, ord.geo(), ord.textureId(), ord.meta().unitsPerMeter(),
+					boneMats, hidden, packedLight, 0xFFFFFFFF, null, 0, null, 0, false
+				);
+			} else {
+				Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), Map.of());
+				float s = (EquipmentAssetRegistry.ID_VOG_17_DROP.equals(itemId) || EquipmentAssetRegistry.ID_HEDP_DROP_MUN.equals(itemId))
+					? 0.34f
+					: 0.62f;
+				poseStack.scale(s, s, s);
+				submitGeoEquipmentModel(
+					poseStack, collector, ord.geo(), ord.textureId(), ord.meta().unitsPerMeter(),
+					boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, null, 0, false
+				);
+			}
+		}
+		poseStack.popPose();
 	}
 
 	private static void submitFirstPersonMedicalHand(
@@ -855,7 +1830,8 @@ public final class EquipmentWorldRenderer {
 
 	/**
 	 * Renders all deployed ground &amp; vehicle-mounted {@code ew_jammer_dome} entities, triggers destruction
-	 * sparks on {@code justDestroyed}, and renders the translucent green magnetic placement silhouette.
+	 * sparks, renders client-side grenade spoon debris, and draws translucent green placement silhouettes
+	 * for {@code ew_jammer_dome} (vehicle) and UAV launchers ({@code shahed_launcher_rail}, {@code lancet_3_catapult}) on ground blocks.
 	 */
 	public static void renderWorldEws(
 		PoseStack poseStack,
@@ -868,6 +1844,23 @@ public final class EquipmentWorldRenderer {
 		boolean flirActive,
 		ClientLevel level
 	) {
+		renderWorldEws(poseStack, collector, translucentOrder, worldState, vehicleAssets, cam, frameNs, flirActive, level, 1.0f);
+	}
+
+	public static void renderWorldEws(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		OrderedSubmitNodeCollector translucentOrder,
+		ClientWorldState worldState,
+		VehicleAssetRegistry vehicleAssets,
+		Vec3 cam,
+		long frameNs,
+		boolean flirActive,
+		ClientLevel level,
+		float partialTick
+	) {
+		renderSpoonDebris(collector, poseStack, cam, partialTick, flirActive, level);
+
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
 		long nowMs = System.currentTimeMillis();
 		List<EwJammerEntry> jammers = radioState.jammers();
@@ -919,10 +1912,11 @@ public final class EquipmentWorldRenderer {
 			}
 		}
 
-		// Translucent green magnetic placement silhouette when unseated, alive player holds ew_jammer_dome looking at a vehicle <= 3.8 m.
+		// Translucent green magnetic placement silhouette (EW on vehicle or UAV launcher on ground block).
 		Minecraft mc = Minecraft.getInstance();
 		ClientLevel clipLevel = level != null ? level : (mc != null ? mc.level : null);
-		if (mc != null && mc.player != null && clipLevel != null && worldState.localSeat().isEmpty()) {
+		if (mc != null && mc.player != null && clipLevel != null
+			&& worldState.localSeat().isEmpty() && !Sector0ClientMod.isUavCameraOrMissionActive()) {
 			String heldId = EquipmentAssetRegistry.resolveEquippedId(mc.player.getMainHandItem(), mc.player.getOffhandItem()).orElse(null);
 			boolean incapacitated = RadioInteractionResolver.isIncapacitated(worldState, mc.player.getId());
 			if (!incapacitated && EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(heldId)) {
@@ -953,6 +1947,24 @@ public final class EquipmentWorldRenderer {
 				if (preview != null) {
 					submitPlacementSilhouette(poseStack, translucentOrder, preview, cam, nowMs);
 				}
+			} else if (!incapacitated && EquipmentAssetRegistry.isLauncherItemId(heldId)) {
+				Vec3 eyePos = mc.player.getEyePosition(1.0f);
+				Vec3 lookVec = mc.player.getViewVector(1.0f);
+				BlockHitResult blockClip = clipLevel.clip(new ClipContext(
+					eyePos,
+					eyePos.add(lookVec.scale(LAUNCHER_PLACE_MAX_DIST_M)),
+					ClipContext.Block.COLLIDER,
+					ClipContext.Fluid.NONE,
+					mc.player
+				));
+				boolean hasHit = blockClip.getType() != HitResult.Type.MISS;
+				double distM = hasHit ? blockClip.getLocation().distanceTo(eyePos) : Double.POSITIVE_INFINITY;
+				double ny = hasHit ? blockClip.getDirection().getUnitVec3().y : 0.0;
+				if (isValidLauncherGroundTarget(heldId, hasHit, distM, ny)) {
+					Vec3 hitLoc = blockClip.getLocation();
+					float yawRad = resolveLauncherGroundYawRad(lookVec.x, lookVec.z);
+					submitLauncherPlacementSilhouette(poseStack, translucentOrder, heldId, hitLoc, yawRad, cam, nowMs);
+				}
 			}
 		}
 	}
@@ -968,20 +1980,57 @@ public final class EquipmentWorldRenderer {
 		if (jammerAssets == null) {
 			return;
 		}
-		Sector0ClientMod.decalAtlas().ensureUploaded();
-		Identifier whiteTex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
-		Map<String, Matrix4f> jammerBones = resolveEquipmentBones(jammerAssets.geo(), jammerAssets.unitsPerMeter(), Map.of());
-
 		double[] hp = hit.worldPos();
 		float[] hn = hit.worldNormal();
 		Quaternionf orient = orientationFromNormalAndYaw(hn[0], hn[1], hn[2], hit.yawRad());
-		float pulse = 0.75f + 0.25f * (float) Math.sin((nowMs * 0.001) * Math.PI * 2.0 * 3.0);
-		int fillArgb = ((Math.round(0x6C * pulse) & 0xFF) << 24) | 0x38FF78;
+		Map<String, Matrix4f> jammerBones = resolveEquipmentBones(jammerAssets.geo(), jammerAssets.unitsPerMeter(), Map.of());
 
 		poseStack.pushPose();
 		poseStack.translate(hp[0] - cam.x + hn[0] * 0.01f, hp[1] - cam.y + hn[1] * 0.01f, hp[2] - cam.z + hn[2] * 0.01f);
 		poseStack.rotate(orient);
 		poseStack.scale(1.03f, 1.03f, 1.03f);
+		submitGreenHologramGeo(
+			poseStack, translucentOrder, jammerAssets.geo(), jammerAssets.unitsPerMeter(), jammerBones, nowMs
+		);
+		poseStack.popPose();
+	}
+
+	private static void submitLauncherPlacementSilhouette(
+		PoseStack poseStack,
+		OrderedSubmitNodeCollector translucentOrder,
+		String launcherId,
+		Vec3 hitPos,
+		float yawRad,
+		Vec3 cam,
+		long nowMs
+	) {
+		UavAssets launcherAssets = Sector0ClientMod.uavAssetRegistry().tryGet(launcherId).orElse(null);
+		if (launcherAssets == null || translucentOrder == null) {
+			return;
+		}
+		Map<String, Matrix4f> bones = resolveEquipmentBones(launcherAssets.geo(), launcherAssets.unitsPerMeter(), Map.of());
+
+		poseStack.pushPose();
+		poseStack.translate(hitPos.x - cam.x, hitPos.y - cam.y + 0.01f, hitPos.z - cam.z);
+		poseStack.rotate(new Quaternionf().rotationY(yawRad));
+		poseStack.scale(1.01f, 1.01f, 1.01f);
+		submitGreenHologramGeo(
+			poseStack, translucentOrder, launcherAssets.geo(), launcherAssets.unitsPerMeter(), bones, nowMs
+		);
+		poseStack.popPose();
+	}
+
+	private static void submitGreenHologramGeo(
+		PoseStack poseStack,
+		OrderedSubmitNodeCollector translucentOrder,
+		GeoModel geo,
+		float unitsPerMeter,
+		Map<String, Matrix4f> boneMats,
+		long nowMs
+	) {
+		Identifier whiteTex = resolveSolidWhiteTexture();
+		float pulse = 0.75f + 0.25f * (float) Math.sin((nowMs * 0.001) * Math.PI * 2.0 * 3.0);
+		int fillArgb = ((Math.round(0x6C * pulse) & 0xFF) << 24) | 0x38FF78;
 
 		translucentOrder.submitCustomGeometry(
 			poseStack,
@@ -994,19 +2043,18 @@ public final class EquipmentWorldRenderer {
 				Matrix3f boneRot = new Matrix3f();
 				Vector3f pos = new Vector3f();
 				Vector3f norm = new Vector3f();
-				for (GeoBone bone : jammerAssets.geo().bones()) {
-					Matrix4f bm = jammerBones.get(bone.name());
+				for (GeoBone bone : geo.bones()) {
+					Matrix4f bm = boneMats.get(bone.name());
 					if (bm == null || bone.quads().isEmpty()) {
 						continue;
 					}
 					worldMat.set(basePose).mul(bm);
 					boneRot.set(bm);
-					normalMat.set(baseNorm).mul(boneRot).scale(jammerAssets.unitsPerMeter());
+					normalMat.set(baseNorm).mul(boneRot).scale(unitsPerMeter);
 					Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normalMat, LightCoordsUtil.FULL_BRIGHT, fillArgb, pos, norm);
 				}
 			}
 		);
-		poseStack.popPose();
 	}
 
 	/**
@@ -1030,8 +2078,7 @@ public final class EquipmentWorldRenderer {
 		if (panelMat == null) {
 			return;
 		}
-		Sector0ClientMod.decalAtlas().ensureUploaded();
-		Identifier whiteTex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
+		Identifier whiteTex = resolveSolidWhiteTexture();
 		float pulse = 0.72f + 0.28f * (float) Math.sin((nowMs * 0.001) * Math.PI * 2.0 * 3.0);
 		int baseRgb = cabRadio.style() == CabRadioStyle.USA_TACTICAL_GREEN ? 0x54F278 : 0xFFB238;
 		int glowArgb = ((Math.round(0xCC * pulse) & 0xFF) << 24) | baseRgb;
@@ -1054,7 +2101,6 @@ public final class EquipmentWorldRenderer {
 			(pose, vc) -> {
 				Matrix4f worldMat = new Matrix4f(pose.pose()).mul(finalPanelMat);
 				Vector3f pos = new Vector3f();
-				// Four glowing border strips on the crew-facing front of the cab faceplate.
 				emitGeoStripQuad(vc, worldMat, x0, y1 - edge, x1, y1 + edge, zFace, glowArgb, pos);
 				emitGeoStripQuad(vc, worldMat, x0, y0 - edge, x1, y0 + edge, zFace, glowArgb, pos);
 				emitGeoStripQuad(vc, worldMat, x0 - edge, y0, x0 + edge, y1, zFace, glowArgb, pos);
@@ -1094,12 +2140,38 @@ public final class EquipmentWorldRenderer {
 		String screenBoneName,
 		int screenArgb
 	) {
-		if (assets == null || boneMats == null || boneMats.isEmpty()) {
+		if (assets == null) {
 			return;
 		}
+		submitGeoEquipmentModel(
+			poseStack, collector, assets.geo(), assets.textureId(), assets.unitsPerMeter(),
+			boneMats, Set.of(), packedLight, tintArgb, ledBoneName, ledArgb, screenBoneName, screenArgb, false
+		);
+	}
+
+	private static void submitGeoEquipmentModel(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		GeoModel geo,
+		Identifier textureId,
+		float unitsPerMeter,
+		Map<String, Matrix4f> boneMats,
+		Set<String> hiddenBones,
+		int packedLight,
+		int tintArgb,
+		String ledBoneName,
+		int ledArgb,
+		String screenBoneName,
+		int screenArgb,
+		boolean texturedScreen
+	) {
+		if (geo == null || textureId == null || boneMats == null || boneMats.isEmpty()) {
+			return;
+		}
+		Set<String> hidden = hiddenBones != null ? hiddenBones : Set.of();
 		collector.submitCustomGeometry(
 			poseStack,
-			RenderTypes.entityCutoutCull(assets.textureId()),
+			RenderTypes.entityCutoutCull(textureId),
 			(pose, vc) -> {
 				Matrix4f basePose = pose.pose();
 				Matrix3f baseNorm = pose.normal();
@@ -1108,9 +2180,9 @@ public final class EquipmentWorldRenderer {
 				Matrix3f boneRot = new Matrix3f();
 				Vector3f pos = new Vector3f();
 				Vector3f norm = new Vector3f();
-				for (GeoBone bone : assets.geo().bones()) {
+				for (GeoBone bone : geo.bones()) {
 					String name = bone.name();
-					if (name.equals(ledBoneName) || name.equals(screenBoneName)) {
+					if (hidden.contains(name) || name.equals(ledBoneName) || name.equals(screenBoneName)) {
 						continue;
 					}
 					Matrix4f bm = boneMats.get(name);
@@ -1119,53 +2191,121 @@ public final class EquipmentWorldRenderer {
 					}
 					worldMat.set(basePose).mul(bm);
 					boneRot.set(bm);
-					normalMat.set(baseNorm).mul(boneRot).scale(assets.unitsPerMeter());
+					normalMat.set(baseNorm).mul(boneRot).scale(unitsPerMeter);
 					Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normalMat, packedLight, tintArgb, pos, norm);
 				}
 			}
 		);
 
-		if (ledBoneName != null) {
-			GeoBone ledBone = assets.geo().findBone(ledBoneName).orElse(null);
-			Matrix4f ledMat = boneMats.get(ledBoneName);
-			if (ledBone != null && ledMat != null && !ledBone.quads().isEmpty()) {
-				Sector0ClientMod.decalAtlas().ensureUploaded();
-				Identifier whiteTex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
-				collector.submitCustomGeometry(
-					poseStack,
-					RenderTypes.entityCutoutCull(whiteTex),
-					(pose, vc) -> {
-						Matrix4f worldMat = new Matrix4f(pose.pose()).mul(ledMat);
-						Matrix3f normalMat = new Matrix3f(pose.normal()).mul(new Matrix3f(ledMat)).scale(assets.unitsPerMeter());
-						Sector0WorldRenderer.emitQuads(
-							vc, ledBone.quads(), worldMat, normalMat,
-							LightCoordsUtil.FULL_BRIGHT, ledArgb, new Vector3f(), new Vector3f()
-						);
-					}
-				);
-			}
+		if (ledBoneName != null && !hidden.contains(ledBoneName)) {
+			submitEmissiveSingleBone(
+				poseStack, collector, geo, boneMats, unitsPerMeter,
+				resolveSolidWhiteTexture(), ledBoneName, ledArgb
+			);
 		}
+		if (screenBoneName != null && !hidden.contains(screenBoneName)) {
+			Identifier screenTex = texturedScreen ? textureId : resolveSolidWhiteTexture();
+			submitEmissiveSingleBone(
+				poseStack, collector, geo, boneMats, unitsPerMeter,
+				screenTex, screenBoneName, screenArgb
+			);
+		}
+	}
 
-		if (screenBoneName != null) {
-			GeoBone scrBone = assets.geo().findBone(screenBoneName).orElse(null);
-			Matrix4f scrMat = boneMats.get(screenBoneName);
-			if (scrBone != null && scrMat != null && !scrBone.quads().isEmpty()) {
-				Sector0ClientMod.decalAtlas().ensureUploaded();
-				Identifier whiteTex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
-				collector.submitCustomGeometry(
-					poseStack,
-					RenderTypes.entityCutoutCull(whiteTex),
-					(pose, vc) -> {
-						Matrix4f worldMat = new Matrix4f(pose.pose()).mul(scrMat);
-						Matrix3f normalMat = new Matrix3f(pose.normal()).mul(new Matrix3f(scrMat)).scale(assets.unitsPerMeter());
-						Sector0WorldRenderer.emitQuads(
-							vc, scrBone.quads(), worldMat, normalMat,
-							LightCoordsUtil.FULL_BRIGHT, screenArgb, new Vector3f(), new Vector3f()
-						);
-					}
+	private static void submitEmissiveSingleBone(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		GeoModel geo,
+		Map<String, Matrix4f> boneMats,
+		float unitsPerMeter,
+		Identifier textureId,
+		String boneName,
+		int argb
+	) {
+		GeoBone bone = geo.findBone(boneName).orElse(null);
+		Matrix4f mat = boneMats.get(boneName);
+		if (bone == null || mat == null || bone.quads().isEmpty()) {
+			return;
+		}
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityCutoutCull(textureId),
+			(pose, vc) -> {
+				Matrix4f worldMat = new Matrix4f(pose.pose()).mul(mat);
+				Matrix3f normalMat = new Matrix3f(pose.normal()).mul(new Matrix3f(mat)).scale(unitsPerMeter);
+				Sector0WorldRenderer.emitQuads(
+					vc, bone.quads(), worldMat, normalMat, LightCoordsUtil.FULL_BRIGHT, argb, new Vector3f(), new Vector3f()
 				);
 			}
-		}
+		);
+	}
+
+	private static void submitBatteryPackMesh(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight
+	) {
+		Identifier whiteTex = resolveSolidWhiteTexture();
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityCutoutCull(whiteTex),
+			(pose, vc) -> {
+				Matrix4f mat = pose.pose();
+				Matrix3f normMat = pose.normal();
+				Vector3f p = new Vector3f();
+				Vector3f n = new Vector3f();
+				emitAxisBox(vc, mat, normMat, -0.065f, 0.000f, -0.105f, 0.065f, 0.075f, 0.105f, 0xFF3A4246, packedLight, p, n);
+				emitAxisBox(vc, mat, normMat, -0.068f, -0.002f, -0.024f, 0.068f, 0.078f, 0.024f, 0xFF1F2225, packedLight, p, n);
+				emitAxisBox(vc, mat, normMat, -0.067f, 0.048f, -0.098f, 0.067f, 0.062f, -0.042f, 0xFFE8B428, packedLight, p, n);
+				emitAxisBox(vc, mat, normMat, -0.024f, 0.022f, -0.122f, 0.024f, 0.056f, -0.105f, 0xFFE4AE20, packedLight, p, n);
+				emitAxisBox(vc, mat, normMat, -0.018f, 0.028f, -0.128f, -0.004f, 0.048f, -0.122f, 0xFFD43228, packedLight, p, n);
+				emitAxisBox(vc, mat, normMat, 0.004f, 0.028f, -0.128f, 0.018f, 0.048f, -0.122f, 0xFF242428, packedLight, p, n);
+			}
+		);
+	}
+
+	private static void emitAxisBox(
+		VertexConsumer vc,
+		Matrix4f mat,
+		Matrix3f normMat,
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		int argb,
+		int light,
+		Vector3f p,
+		Vector3f n
+	) {
+		emitQuad(vc, mat, normMat, x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0, 0, 1, 0, argb, light, p, n);
+		emitQuad(vc, mat, normMat, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0, argb, light, p, n);
+		emitQuad(vc, mat, normMat, x0, y0, z0, x0, y1, z0, x1, y1, z0, x1, y0, z0, 0, 0, -1, argb, light, p, n);
+		emitQuad(vc, mat, normMat, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1, argb, light, p, n);
+		emitQuad(vc, mat, normMat, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0, argb, light, p, n);
+		emitQuad(vc, mat, normMat, x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1, 1, 0, 0, argb, light, p, n);
+	}
+
+	private static void emitQuad(
+		VertexConsumer vc,
+		Matrix4f mat,
+		Matrix3f normMat,
+		float ax, float ay, float az,
+		float bx, float by, float bz,
+		float cx, float cy, float cz,
+		float dx, float dy, float dz,
+		float nx, float ny, float nz,
+		int argb,
+		int light,
+		Vector3f p,
+		Vector3f n
+	) {
+		normMat.transform(n.set(nx, ny, nz)).normalize();
+		mat.transformPosition(p.set(ax, ay, az));
+		vc.addVertex(p.x, p.y, p.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, n.x, n.y, n.z);
+		mat.transformPosition(p.set(bx, by, bz));
+		vc.addVertex(p.x, p.y, p.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, n.x, n.y, n.z);
+		mat.transformPosition(p.set(cx, cy, cz));
+		vc.addVertex(p.x, p.y, p.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, n.x, n.y, n.z);
+		mat.transformPosition(p.set(dx, dy, dz));
+		vc.addVertex(p.x, p.y, p.z, argb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, light, n.x, n.y, n.z);
 	}
 
 	private static void spawnEwDestructionSparks(double[] worldPos) {
@@ -1185,6 +2325,88 @@ public final class EquipmentWorldRenderer {
 			int sparkRgb = (i % 3 == 0) ? 0xFFF4FBFF : (i % 3 == 1 ? 0xFF7CE8FF : 0xFFB8F2FF);
 			pool.spawnSpark(px, py, pz, vx, vy, vz, 0.34f + (i % 3) * 0.12f, sparkRgb);
 		}
+	}
+
+	private static void spawnLocalGrenadeSpoonDebris(String grenadeId) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && mc.player != null) {
+			Vec3 eye = mc.player.getEyePosition(1.0f);
+			Vec3 look = mc.player.getViewVector(1.0f);
+			Vec3 right = look.cross(new Vec3(0.0, 1.0, 0.0));
+			if (right.lengthSqr() < 1e-6) {
+				right = new Vec3(1.0, 0.0, 0.0);
+			} else {
+				right = right.normalize();
+			}
+			Vec3 spawnPos = eye.add(look.scale(0.45)).add(right.scale(0.24)).add(0.0, -0.22, 0.0);
+			Vec3 eject = right.scale(2.4).add(look.scale(0.8)).add(0.0, 2.3, 0.0);
+			spawnSpoonDebrisAt(
+				grenadeId,
+				spawnPos.x, spawnPos.y, spawnPos.z,
+				(float) eject.x, (float) eject.y, (float) eject.z
+			);
+			return;
+		}
+		spawnSpoonDebrisAt(grenadeId, 0.0, 1.4, 0.0, 1.8f, 2.2f, 0.5f);
+	}
+
+	private static void spawnSpoonDebrisForEntityId(int entityId, String grenadeId) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && mc.level != null) {
+			Entity ent = mc.level.getEntity(entityId);
+			if (ent != null) {
+				double px = ent.getX();
+				double py = ent.getY() + 1.25;
+				double pz = ent.getZ();
+				float yaw = (float) Math.toRadians(ent.getYRot());
+				float rx = (float) Math.cos(yaw);
+				float rz = (float) Math.sin(yaw);
+				spawnSpoonDebrisAt(grenadeId, px + rx * 0.28, py, pz + rz * 0.28, rx * 2.1f, 2.2f, rz * 2.1f);
+			}
+		}
+	}
+
+	private static void spawnSpoonDebrisAt(
+		String grenadeId,
+		double x, double y, double z,
+		float vx, float vy, float vz
+	) {
+		while (SPOON_DEBRIS.size() >= MAX_SPOON_DEBRIS) {
+			SPOON_DEBRIS.pollFirst();
+		}
+		SPOON_DEBRIS.addLast(new GrenadeSpoonDebris(grenadeId, x, y, z, vx, vy, vz, 14.0f, -22.0f));
+	}
+
+	private static void stepGogglesSmoothPitch(int entityId, boolean lowered, float dtS) {
+		float target = computeFpvGogglesVisorPitchDeg(lowered);
+		float prev = GOGGLES_SMOOTH_PITCH_DEG.getOrDefault(entityId, target);
+		float alpha = Math.clamp(1.0f - (float) Math.exp(-16.0f * dtS), 0.0f, 1.0f);
+		float next = prev + (target - prev) * alpha;
+		if (Math.abs(target - next) < 0.05f) {
+			next = target;
+		}
+		GOGGLES_SMOOTH_PITCH_DEG.put(entityId, next);
+	}
+
+	private static int resolveLocalPlayerId() {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && mc.player != null) {
+			return mc.player.getId();
+		}
+		return Sector0ClientMod.worldState().localPlayerEntityId();
+	}
+
+	private static float clampStickAxis(float v) {
+		return Float.isFinite(v) ? Math.clamp(v, -1.0f, 1.0f) : 0.0f;
+	}
+
+	private static Identifier resolveSolidWhiteTexture() {
+		if (Minecraft.getInstance() != null) {
+			DecalTextureAtlas atlas = Sector0ClientMod.decalAtlas();
+			atlas.ensureUploaded();
+			return atlas.solidWhiteTextureId();
+		}
+		return FALLBACK_SOLID_WHITE_TEX;
 	}
 
 	public static Quaternionf orientationFromNormalAndYaw(float nx, float ny, float nz, float yawRad) {

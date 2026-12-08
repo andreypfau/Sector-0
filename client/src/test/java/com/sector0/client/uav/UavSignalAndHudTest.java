@@ -1,0 +1,313 @@
+package com.sector0.client.uav;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.map.ArtilleryStrategicCamera;
+import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
+import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
+import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
+import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.render.Sector0ShaderBridge;
+import com.sector0.client.render.Sector0ShaderConfig.ShaderTier;
+import com.sector0.client.state.ClientWorldState.UavClientEntity.UavSnapshotBracket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import net.minecraft.resources.Identifier;
+import org.joml.Matrix4f;
+import org.junit.jupiter.api.Test;
+
+class UavSignalAndHudTest {
+	@Test
+	void packs48ByteStd140UavSignalDataAndForcesFiberBypass() {
+		assertEquals(3, UavSignalShaderBridge.UBO_VEC4_COUNT);
+		assertEquals(48, UavSignalShaderBridge.UBO_SIZE_BYTES);
+		assertEquals("UavSignalData", UavSignalShaderBridge.UNIFORM_BLOCK_NAME);
+		// Anti-cheat isolation invariant: 57-vec4 Sector0ShaderData remains strictly untouched.
+		assertEquals(57, Sector0ShaderBridge.UBO_VEC4_COUNT);
+		assertEquals(57 * 16, Sector0ShaderBridge.UBO_SIZE_BYTES);
+
+		// 1) Radio FPV with severe EW jamming keeps degraded linkQ and nonzero jammerInt.
+		ByteBuffer radioBuf = ByteBuffer.allocate(UavSignalShaderBridge.UBO_SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+		UavSignalShaderBridge.packStd140(
+			radioBuf,
+			UavSignalShaderBridge.SIGNAL_ANALOG_FPV,
+			0.18f,
+			0.82f,
+			0.0f,
+			0.45f,
+			0.0f,
+			0.0f,
+			0.24f,
+			12.5f,
+			0.30f,
+			0.0f,
+			0.0f
+		);
+		assertEquals(48, radioBuf.position(), "packStd140 must write exactly 48 bytes (3 vec4)");
+		radioBuf.rewind();
+		assertEquals(1.0f, radioBuf.getFloat(0), 1e-6f, "U0.x = signalMode (analogFpv=1)");
+		assertEquals(0.18f, radioBuf.getFloat(4), 1e-6f, "U0.y = linkQ");
+		assertEquals(0.82f, radioBuf.getFloat(8), 1e-6f, "U0.z = jammerInt");
+		assertEquals(0.0f, radioBuf.getFloat(12), 1e-6f, "U0.w = fiberFlag (0)");
+		assertEquals(0.45f, radioBuf.getFloat(16), 1e-6f, "U1.x = vSyncRollPhase");
+		assertEquals(0.0f, radioBuf.getFloat(20), 1e-6f, "U1.y = freezeHold01");
+		assertEquals(0.0f, radioBuf.getFloat(24), 1e-6f, "U1.z = flirFeed01");
+		assertEquals(0.24f, radioBuf.getFloat(28), 1e-6f, "U1.w = scanlineStrength");
+		assertEquals(12.5f, radioBuf.getFloat(32), 1e-6f, "U2.x = timeSec");
+		assertEquals(0.30f, radioBuf.getFloat(36), 1e-6f, "U2.y = vignetteStr");
+
+		// 2) Fiber-optic intact (fiberFlag = 1.0) MUST force linkQ = 1.0 and jammerInt = 0.0 regardless of raw inputs.
+		ByteBuffer fiberBuf = ByteBuffer.allocate(UavSignalShaderBridge.UBO_SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+		UavSignalShaderBridge.packStd140(
+			fiberBuf,
+			UavSignalShaderBridge.SIGNAL_ANALOG_FPV,
+			0.05f,
+			0.99f,
+			1.0f,
+			0.77f,
+			0.95f,
+			0.0f,
+			0.40f,
+			25.0f,
+			0.50f,
+			0.0f,
+			0.0f
+		);
+		assertEquals(48, fiberBuf.position());
+		fiberBuf.rewind();
+		assertEquals(1.0f, fiberBuf.getFloat(0), 1e-6f);
+		assertEquals(1.0f, fiberBuf.getFloat(4), 1e-6f, "fiberFlag=1.0 must force linkQ=1.0");
+		assertEquals(0.0f, fiberBuf.getFloat(8), 1e-6f, "fiberFlag=1.0 must force jammerInt=0.0");
+		assertEquals(1.0f, fiberBuf.getFloat(12), 1e-6f, "fiberFlag must stay 1.0");
+		assertEquals(0.0f, fiberBuf.getFloat(20), 1e-6f, "fiberFlag=1.0 must clear freezeHold01");
+		assertEquals(0.05f, fiberBuf.getFloat(28), 1e-6f, "fiberFlag=1.0 must use subtle 5% scanlines");
+		assertEquals(0.12f, fiberBuf.getFloat(36), 1e-6f, "fiberFlag=1.0 must use subtle 0.12 vignette");
+
+		// 3) Telemetry helper respects intact fiber vs snapped fiber.
+		FpvLinkTelemetry intactFiberTel = new FpvLinkTelemetry(
+			11, 1, 0.10f, 0.95f, true, 900.0f, 1800.0f, 0.25f,
+			0.85f, 22.0f, 0.0f, 0, new double[] {0, 0, 0}, 0, ""
+		);
+		var intactData = UavSignalShaderBridge.buildUniformData(intactFiberTel, UavCameraState.CameraFeedMode.FPV_CAM, false, false, 5.0f);
+		assertEquals(1.0f, intactData.fiberFlag(), 1e-6f);
+		assertEquals(1.0f, intactData.linkQ(), 1e-6f);
+		assertEquals(0.0f, intactData.jammerInt(), 1e-6f);
+
+		var snappedData = UavSignalShaderBridge.buildUniformData(intactFiberTel, UavCameraState.CameraFeedMode.FPV_CAM, true, false, 5.0f);
+		assertEquals(0.0f, snappedData.fiberFlag(), 1e-6f, "snapped fiber must disable fiber bypass");
+		assertEquals(0.0f, snappedData.linkQ(), 1e-6f, "snapped fiber must drop linkQ to 0.0");
+		assertEquals(1.0f, snappedData.freezeHold01(), 1e-6f);
+	}
+
+	@Test
+	void resolvesUavSignalPostEffectAtHighOffAndStrictlyAfterFlir() {
+		Identifier uavSignalId = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "uav_signal");
+		Identifier flirId = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "flir");
+		Identifier cinemaHighId = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "cinema_high");
+
+		// 1) ShaderTier.HIGH + EO UAV feed -> cinema_high followed strictly by uav_signal.
+		List<Identifier> highEo = UavSignalShaderBridge.resolveActivePostEffects(
+			null, ShaderTier.HIGH, false, false, false, false, true, false, false, true, true, true, null
+		);
+		assertEquals(List.of(cinemaHighId, uavSignalId), highEo);
+		assertEquals(uavSignalId, highEo.getLast());
+
+		// 2) ShaderTier.OFF + EO UAV feed -> uav_signal STILL runs (anti-cheat!).
+		List<Identifier> offEo = UavSignalShaderBridge.resolveActivePostEffects(
+			null, ShaderTier.OFF, false, false, false, false, true, false, false, true, true, true, null
+		);
+		assertEquals(List.of(uavSignalId), offEo);
+
+		// 3) ShaderTier.HIGH + External Iris active -> uav_signal STILL runs!
+		List<Identifier> irisActive = UavSignalShaderBridge.resolveActivePostEffects(
+			null, ShaderTier.HIGH, false, false, false, false, true, false, true, true, true, true, null
+		);
+		assertEquals(List.of(uavSignalId), irisActive);
+
+		// 4) UAV FLIR active (Mavic/Puma) at HIGH and at OFF -> flir runs first, uav_signal STRICTLY AFTER flir.
+		List<Identifier> highFlir = UavSignalShaderBridge.resolveActivePostEffects(
+			null, ShaderTier.HIGH, false, false, false, false, true, true, false, true, true, true, null
+		);
+		assertEquals(List.of(flirId, uavSignalId), highFlir);
+		assertTrue(highFlir.indexOf(uavSignalId) > highFlir.indexOf(flirId));
+
+		List<Identifier> offFlir = UavSignalShaderBridge.resolveActivePostEffects(
+			null, ShaderTier.OFF, false, false, false, false, true, true, false, true, true, true, null
+		);
+		assertEquals(List.of(flirId, uavSignalId), offFlir);
+		assertTrue(offFlir.indexOf(uavSignalId) > offFlir.indexOf(flirId));
+
+		// 5) Outside UAV camera -> uav_signal never injected; concussion still works on foot.
+		Identifier concId = Sector0ShaderBridge.CONCUSSION_POST_EFFECT_ID;
+		List<Identifier> onFootConc = UavSignalShaderBridge.resolveActivePostEffects(
+			null, ShaderTier.OFF, false, false, false, false, false, false, false, true, true, true, concId
+		);
+		assertEquals(List.of(concId), onFootConc);
+		assertFalse(onFootConc.contains(uavSignalId));
+	}
+
+	@Test
+	void computesMavicDriftLeadOffsetAndAirburstOptCorridor() {
+		// DRIFT LEAD horizontal displacement = velXZ * tFall * 0.88.
+		float tFall = 4.0f;
+		float[] drift = UavHudOverlay.computeDriftLeadOffsetMeters(10.0f, -5.0f, tFall);
+		assertEquals(10.0f * 4.0f * 0.88f, drift[0], 1e-4f);
+		assertEquals(-5.0f * 4.0f * 0.88f, drift[1], 1e-4f);
+
+		double[] impactWorld = UavHudOverlay.computeMavicDriftImpactWorldPos(100.0, 140.0, -200.0, 10.0f, -5.0f, 70.0f, tFall);
+		assertEquals(100.0 + 35.2, impactWorld[0], 1e-4);
+		assertEquals(140.0 - 70.0, impactWorld[1], 1e-4);
+		assertEquals(-200.0 - 17.6, impactWorld[2], 1e-4);
+
+		// Mid-tick interpolated DRIFT LEAD (alpha = 0.5) must smoothly blend both position and horizontal velocity.
+		UavStateEntry prevSnap = new UavStateEntry(
+			21, new double[] {100.0, 140.0, -200.0}, new float[] {8.0f, 0.0f, -4.0f},
+			0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.57f, 3200.0f,
+			UavFlightPhase.MANUAL_HOVER_RECON, 0, 180.0f, 0
+		);
+		UavStateEntry nextSnap = new UavStateEntry(
+			21, new double[] {120.0, 142.0, -210.0}, new float[] {12.0f, 0.0f, -6.0f},
+			0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.57f, 3200.0f,
+			UavFlightPhase.MANUAL_HOVER_RECON, 0, 179.95f, 0
+		);
+		UavSnapshotBracket midBracket = new UavSnapshotBracket(prevSnap, nextSnap, 0.5f);
+		double[] interpImpact = UavHudOverlay.computeInterpolatedMavicDriftImpactWorldPos(midBracket, 70.0f, tFall);
+		assertNotNull(interpImpact);
+		// Midpoint pos = (110, 141, -205), midpoint velXZ = (10, -5) => drift = (+35.2, -17.6).
+		assertEquals(110.0 + 35.2, interpImpact[0], 1e-4);
+		assertEquals(141.0 - 70.0, interpImpact[1], 1e-4);
+		assertEquals(-205.0 - 17.6, interpImpact[2], 1e-4);
+
+		// Fallback fall time sqrt(2 * agl / 9.81) * drag factor aligns around ~3.8-3.9 s at 70 m.
+		float estFall = UavHudOverlay.computeMavicFallTimeS(70.0f, 0.0f);
+		assertTrue(estFall >= 3.7f && estFall <= 4.1f, "70m fall time expected ~3.8-3.9s, got " + estFall);
+		assertEquals(3.92f, UavHudOverlay.computeMavicFallTimeS(70.0f, 3.92f), 1e-5f);
+
+		// AIRBURST OPT corridor: strictly [66, 78] m AND only for M67 / F-1 frag grenades.
+		assertFalse(UavHudOverlay.isMavicAirburstOptimal(EquipmentAssetRegistry.ID_M67_GRENADE, 65.9f));
+		assertTrue(UavHudOverlay.isMavicAirburstOptimal(EquipmentAssetRegistry.ID_M67_GRENADE, 66.0f));
+		assertTrue(UavHudOverlay.isMavicAirburstOptimal(EquipmentAssetRegistry.ID_M67_GRENADE, 72.0f));
+		assertTrue(UavHudOverlay.isMavicAirburstOptimal(EquipmentAssetRegistry.ID_F1_GRENADE, 78.0f));
+		assertFalse(UavHudOverlay.isMavicAirburstOptimal(EquipmentAssetRegistry.ID_F1_GRENADE, 78.1f));
+		assertFalse(UavHudOverlay.isMavicAirburstOptimal(EquipmentAssetRegistry.ID_VOG_17_DROP, 72.0f));
+		assertFalse(UavHudOverlay.isMavicAirburstOptimal(EquipmentAssetRegistry.ID_HEDP_DROP_MUN, 72.0f));
+
+		assertEquals("2/2 VOG-17", UavHudOverlay.formatMavicDropsLabel(EquipmentAssetRegistry.ID_VOG_17_DROP, 2));
+		assertEquals("1/1 HEDP", UavHudOverlay.formatMavicDropsLabel(EquipmentAssetRegistry.ID_HEDP_DROP_MUN, 1));
+		assertEquals("1/1 M67", UavHudOverlay.formatMavicDropsLabel(EquipmentAssetRegistry.ID_M67_GRENADE, 1));
+		assertEquals("1/1 F-1", UavHudOverlay.formatMavicDropsLabel(EquipmentAssetRegistry.ID_F1_GRENADE, 1));
+
+		// Infantry mini-HUD formatting helpers.
+		assertEquals("M67 PIN PULLED", UavHudOverlay.resolveInfantryGrenadeLabel(EquipmentAssetRegistry.ID_M67_GRENADE, true, false));
+		assertEquals("F-1 COOKING!", UavHudOverlay.resolveInfantryGrenadeLabel(EquipmentAssetRegistry.ID_F1_GRENADE, true, true));
+		EwJammerEntry activeJammer = new EwJammerEntry(
+			7, 101, 1, 0, true, 0, 2400_000, 100_000,
+			new double[] {0, 64, 0}, 0.0f, 0, "", new float[] {0, 0, 0}, new float[] {0, 1, 0},
+			40.0f, 0.9f, 1.0f, false
+		);
+		assertEquals("EW ACTIVE 40m", UavHudOverlay.resolveCarriedEwBadgeText(activeJammer));
+
+		// EquipmentWorldRenderer local grenade hand state getters for mini-HUD.
+		EquipmentWorldRenderer.clearEphemeralState();
+		assertFalse(EquipmentWorldRenderer.isLocalGrenadePinPulled());
+		EquipmentWorldRenderer.setLocalGrenadeHandState(EquipmentAssetRegistry.ID_M67_GRENADE, 0.5f, false);
+		assertTrue(EquipmentWorldRenderer.isLocalGrenadePinPulled());
+		assertFalse(EquipmentWorldRenderer.isLocalGrenadeCooked());
+		assertEquals(0.5f, EquipmentWorldRenderer.localGrenadePinPullProgress01(), 1e-5f);
+		EquipmentWorldRenderer.setLocalGrenadeHandState(EquipmentAssetRegistry.ID_M67_GRENADE, 1.0f, true);
+		assertTrue(EquipmentWorldRenderer.isLocalGrenadePinPulled());
+		assertTrue(EquipmentWorldRenderer.isLocalGrenadeCooked());
+		EquipmentWorldRenderer.clearEphemeralState();
+
+		// 3D->GUI projection used by Lancet [LOCKED] box and Mavic DRIFT LEAD ring.
+		Matrix4f viewProj = new Matrix4f()
+			.perspective((float) Math.toRadians(62.0), 16.0f / 9.0f, 0.1f, 500.0f)
+			.mul(new Matrix4f().lookAt(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f));
+		float[] projectedCenter = ArtilleryStrategicCamera.projectWorldToGui(
+			viewProj, 10.0, 100.0, 20.0, 960, 540, 10.0, 100.0, -30.0
+		);
+		assertNotNull(projectedCenter);
+		assertEquals(480.0f, projectedCenter[0], 1.0f);
+		assertEquals(270.0f, projectedCenter[1], 1.0f);
+	}
+
+	@Test
+	void uavSignalPostEffectJsonAndFragmentShaderMatchUniformContract() throws Exception {
+		Path jsonPath = Path.of("src/main/resources/assets/sector0/post_effect/uav_signal.json");
+		Path fshPath = Path.of("src/main/resources/assets/sector0/shaders/post/s0_uav_signal.fsh");
+		assertTrue(Files.isRegularFile(jsonPath), "missing post_effect/uav_signal.json");
+		assertTrue(Files.isRegularFile(fshPath), "missing shaders/post/s0_uav_signal.fsh");
+
+		String jsonRaw = Files.readString(jsonPath, StandardCharsets.UTF_8);
+		JsonObject root = JsonParser.parseString(jsonRaw).getAsJsonObject();
+		assertTrue(root.has("targets") && root.get("targets").isJsonObject(), "uav_signal.json must declare targets");
+		JsonArray passes = root.getAsJsonArray("passes");
+		assertNotNull(passes, "uav_signal.json must declare passes array");
+		assertTrue(passes.size() >= 2, "uav_signal.json must render to target and blit back to minecraft:main");
+
+		JsonObject mainPass = passes.get(0).getAsJsonObject();
+		assertEquals("sector0:post/s0_uav_signal", mainPass.get("fragment_shader").getAsString());
+		JsonObject uniforms = mainPass.getAsJsonObject("uniforms");
+		assertNotNull(uniforms);
+		assertTrue(uniforms.has("UavSignalData"), "main pass must declare UavSignalData uniform block");
+		JsonArray fields = uniforms.getAsJsonArray("UavSignalData");
+		assertEquals(3, fields.size(), "UavSignalData must contain exact 3 vec4 entries (U0, U1, U2)");
+		List<String> jsonNames = new ArrayList<>();
+		for (JsonElement el : fields) {
+			JsonObject obj = el.getAsJsonObject();
+			assertEquals("vec4", obj.get("type").getAsString());
+			assertEquals(4, obj.getAsJsonArray("value").size());
+			jsonNames.add(obj.get("name").getAsString());
+		}
+		assertEquals(List.of("U0", "U1", "U2"), jsonNames);
+
+		JsonObject finalPass = passes.get(passes.size() - 1).getAsJsonObject();
+		assertEquals("minecraft:main", finalPass.get("output").getAsString());
+
+		String fsh = Files.readString(fshPath, StandardCharsets.UTF_8);
+		assertTrue(fsh.contains("#version 330"), "s0_uav_signal.fsh must declare #version 330");
+		assertTrue(fsh.contains("uniform sampler2D InSampler;"), "s0_uav_signal.fsh must declare InSampler");
+		assertTrue(fsh.contains("layout(std140) uniform SamplerInfo"), "s0_uav_signal.fsh must declare SamplerInfo");
+		assertTrue(fsh.contains("layout(std140) uniform UavSignalData"), "s0_uav_signal.fsh must declare UavSignalData");
+		assertTrue(fsh.contains("vec4 U0;") && fsh.contains("vec4 U1;") && fsh.contains("vec4 U2;"),
+			"s0_uav_signal.fsh must declare U0, U1, U2 matching uav_signal.json");
+		assertTrue(fsh.contains("gl_FragCoord.xy / 2.0"), "analog RF snow must snap to coarse 2x2 pixel blocks");
+		assertTrue(fsh.contains("16.0") && fsh.contains("32.0"), "digital HD interference must use 16x16 / 32x32 macroblocks");
+
+		int totalSmoothstepCalls = fsh.split("smoothstep\\s*\\(", -1).length - 1;
+		Matcher smoothMatcher = Pattern.compile(
+			"smoothstep\\s*\\(\\s*([+-]?\\d+(?:\\.\\d+)?)\\s*,\\s*([+-]?\\d+(?:\\.\\d+)?)(?:\\s*\\+[^,]+)?\\s*,"
+		).matcher(fsh);
+		int checkedSmoothsteps = 0;
+		while (smoothMatcher.find()) {
+			double edge0 = Double.parseDouble(smoothMatcher.group(1));
+			double edge1 = Double.parseDouble(smoothMatcher.group(2));
+			assertTrue(
+				edge0 < edge1,
+				"GLSL 3.30 smoothstep requires edge0 < edge1, found: " + smoothMatcher.group(0)
+			);
+			checkedSmoothsteps++;
+		}
+		assertTrue(
+			totalSmoothstepCalls >= 7 && checkedSmoothsteps == totalSmoothstepCalls,
+			"expected all smoothstep calls (" + totalSmoothstepCalls + ") to be checked, checked=" + checkedSmoothsteps
+		);
+	}
+}

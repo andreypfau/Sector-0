@@ -9,6 +9,7 @@ pub mod commands;
 pub mod destruct_plugin;
 pub mod equipment_items;
 pub mod ew_jammer_plugin;
+pub mod grenade_plugin;
 pub mod indirect_fire;
 pub mod intel_plugin;
 pub mod map_atlas;
@@ -19,6 +20,7 @@ pub mod npc_plugin;
 pub mod proving_ground;
 pub mod radio_plugin;
 pub mod radio_udp;
+pub mod uav_plugin;
 pub mod vehicle_plugin;
 pub mod weapon_items;
 pub mod weapon_plugin;
@@ -30,6 +32,7 @@ use ballistics_plugin::Sector0BallisticsPlugin;
 use commands::Sector0CommandsPlugin;
 use destruct_plugin::Sector0DestructPlugin;
 use ew_jammer_plugin::Sector0EwJammerPlugin;
+use grenade_plugin::Sector0GrenadePlugin;
 use intel_plugin::Sector0IntelPlugin;
 use map_atlas::Sector0MapAtlasPlugin;
 use medical_plugin::Sector0MedicalPlugin;
@@ -37,6 +40,7 @@ use net_bridge::Sector0NetBridgePlugin;
 use npc_plugin::Sector0NpcPlugin;
 use proving_ground::Sector0ProvingGroundPlugin;
 use radio_plugin::Sector0RadioPlugin;
+use uav_plugin::Sector0UavPlugin;
 use vehicle_plugin::Sector0VehiclePlugin;
 use weapon_plugin::Sector0WeaponPlugin;
 
@@ -66,7 +70,9 @@ impl Plugin for Sector0ServerPlugin {
             Sector0MedicalPlugin,
             Sector0WeaponPlugin,
             Sector0EwJammerPlugin,
+            Sector0GrenadePlugin,
             Sector0RadioPlugin,
+            Sector0UavPlugin,
             Sector0NpcPlugin,
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,

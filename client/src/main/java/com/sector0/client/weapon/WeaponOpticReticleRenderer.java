@@ -2,6 +2,7 @@ package com.sector0.client.weapon;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
 import net.minecraft.client.Minecraft;
@@ -165,11 +166,13 @@ public final class WeaponOpticReticleRenderer {
 	 * and backup 1× irons are NOT active) AND the anti-cheat Iris 2D HUD blinding glare + starburst fallback.
 	 */
 	public static void renderHudScopeAndIrisFallback(GuiGraphicsExtractor gfx, Minecraft mc, int screenW, int screenH) {
-		if (gfx == null || mc == null) {
+		if (gfx == null || mc == null || UavCameraState.shared().isActive()) {
 			return;
 		}
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();
-		boolean holding = ws.isHoldingFirearm() && !ws.isCustomizeMode();
+		boolean holding = ws.isHoldingFirearm()
+			&& !ws.isCustomizeMode()
+			&& Sector0ClientMod.worldState().localSeat().isEmpty();
 		if (holding) {
 			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
 			boolean magnifiedActive = isMagnifiedScope(opticId)

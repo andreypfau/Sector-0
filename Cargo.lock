@@ -5768,6 +5768,7 @@ dependencies = [
  "glam 0.30.10",
  "sector0_data",
  "sector0_protocol",
+ "sector0_radio",
 ]
 
 [[package]]

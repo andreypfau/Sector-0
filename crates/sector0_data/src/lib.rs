@@ -6,11 +6,16 @@
 pub mod ammo;
 pub mod armor;
 pub mod geo;
+pub mod uav;
 pub mod validate;
 pub mod vehicle;
 
 pub use ammo::{GuidanceDef, GuidanceMode, PropellantChargeDef, RocketMotorDef, ShellKind};
 pub use armor::ModuleKind;
+pub use uav::{
+    FragmentProfileDef, LauncherSpec, OrdnanceKind, OrdnanceSpec, UavClass,
+    UavHitZoneDestroyAction, UavSignalMode, UavSpec,
+};
 pub use vehicle::{
     BackblastDef, CabExclusionZoneDef, CabRadioDef, CabRadioStyle, ChassisKind, DeployBoneAnimDef,
     DeployKind, DeploySpec, IndirectFireSpec, MlrsFireMode, PodReloadDef, PodReloadMode,

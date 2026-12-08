@@ -11,6 +11,7 @@ import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
 import com.sector0.client.render.Sector0WorldRenderer;
+import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.weapon.WeaponAssetRegistry.WeaponModelAssets;
 import com.sector0.client.weapon.WeaponClientState.WeaponActionAnim;
 import com.sector0.client.weapon.WeaponProceduralPhysics.ObstructionPose;
@@ -528,7 +529,7 @@ public final class WeaponWorldRenderer {
 			poseStack.rotateDegrees(Axis.XP, -14.0f);
 		}
 
-		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive();
+		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive() || UavCameraState.shared().isFlirActive();
 		float heat3p = visual != null ? visual.heatQ() / 255.0f : 0.0f;
 		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, 0, heat3p, flir3p, false);
 		for (AttachSlotKind slot : AttachSlotKind.ALL) {

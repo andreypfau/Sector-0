@@ -56,6 +56,11 @@ import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
 import com.sector0.client.state.VehicleClientEntity.TimedHitDecal;
+import com.sector0.client.uav.UavAssetRegistry;
+import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavHudOverlay;
+import com.sector0.client.uav.UavSignalShaderBridge;
+import com.sector0.client.uav.UavWorldRenderer;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.weapon.FlashlightGlareSolver;
 import com.sector0.client.weapon.FlashlightGlareSolver.GlareResult;
@@ -460,7 +465,9 @@ public final class Sector0WorldRenderer {
 
 		float camNight = computeHeadlightNightFactor(level, cam.x, cam.y, cam.z, partialTick);
 		float rainLvl = level != null ? level.getRainLevel(partialTick) : 0.0f;
-		boolean firstPersonOnFoot = camState.isFirstPerson && worldState.localSeat().isEmpty();
+		boolean firstPersonOnFoot = camState.isFirstPerson
+			&& worldState.localSeat().isEmpty()
+			&& !UavCameraState.shared().isActive();
 		Sector0ShaderBridge.beginFrame(
 			camState.projectionMatrix,
 			camState.viewRotationMatrix,
@@ -470,6 +477,7 @@ public final class Sector0WorldRenderer {
 			firstPersonOnFoot,
 			cam.x, cam.y, cam.z
 		);
+		UavSignalShaderBridge.beginFrame();
 		submitVfxDynamicLights(worldState, assets, cam, partialTick, flirActive, nvgActive, camNight, level);
 		updateWeaponShaderFrameState(worldState, camState.viewRotationMatrix, cam, frameNs, nvgActive, camNight, level);
 
@@ -489,12 +497,20 @@ public final class Sector0WorldRenderer {
 				poseStack, collector, camState, level, worldState, assets,
 				Sector0ClientMod.satelliteTileCache(), win.getGuiScaledWidth(), win.getGuiScaledHeight()
 			);
+		} else if (UavCameraState.shared().isActive()) {
+			var win = Minecraft.getInstance().getWindow();
+			UavHudOverlay.latchCameraMatrices(camState, win.getGuiScaledWidth(), win.getGuiScaledHeight());
 		}
 		if (!strategicViewActive) {
 			EquipmentWorldRenderer.renderWorldEws(
-				poseStack, collector, translucentOrder, worldState, assets, cam, frameNs, flirActive, level
+				poseStack, collector, translucentOrder, worldState, assets, cam, frameNs, flirActive, level, partialTick
 			);
 		}
+		submitPreVehicleGuardWorldEntities(
+			poseStack, collector, translucentOrder, worldState,
+			Sector0ClientMod.uavAssetRegistry(), OrdnanceAssetRegistry.shared(),
+			cam, partialTick, frameNs, flirActive, level, strategicViewActive
+		);
 		if (vehicles.isEmpty() && projectiles.isEmpty()) {
 			return;
 		}
@@ -4527,6 +4543,20 @@ public final class Sector0WorldRenderer {
 		// Tactical weapon flashlights (local + remote players within 48 m)
 		submitTacticalFlashlightDynamicLights(worldState, cam, camNight, level);
 
+		// Warm 12 m flickering point lights for lingering fuel fire patches (e.g. Shahed-136).
+		float fireTimeS = (float) ((frameTimeNs() & 0x3FFF_FFFF_FFFFL) * 1e-9);
+		for (var fp : worldState.fuelFirePatches()) {
+			if (fp.remainingS() <= 0.0f) {
+				continue;
+			}
+			double[] p = fp.pos();
+			float flicker = 1.50f + 0.35f * (float) Math.sin(fireTimeS * 14.0f + fp.patchId() * 1.9f);
+			Sector0ShaderBridge.addPointLight(
+				p[0], p[1] + 0.65, p[2],
+				cam.x, cam.y, cam.z,
+				12.0f, 1.0f, 0.52f, 0.14f, flicker
+			);
+		}
 		// Moving fiery point light trailing every rocket while its solid motor is burning.
 		for (ActiveProjectile p : worldState.projectiles()) {
 			float ageS = Math.max(0.0f, p.ageSeconds() - (1.0f - partialTick) * 0.05f);
@@ -4705,7 +4735,10 @@ public final class Sector0WorldRenderer {
 		float eyeOffY = 0.0f;
 		float scopeR = 0.38f;
 		float chrom = 0.0f;
-		if (ws.isHoldingFirearm() && !ws.isCustomizeMode() && worldState.localSeat().isEmpty()) {
+		if (!UavCameraState.shared().isActive()
+			&& ws.isHoldingFirearm()
+			&& !ws.isCustomizeMode()
+			&& worldState.localSeat().isEmpty()) {
 			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
 			if (WeaponOpticReticleRenderer.isMagnifiedScope(opticId)
 				&& !ws.isBackupIronsActive()
@@ -4754,7 +4787,34 @@ public final class Sector0WorldRenderer {
 		return Math.clamp(1.0f - openDaylight + rainScatter, 0.0f, 1.0f);
 	}
 
-	private static int sampleWorldLight(ClientLevel level, double x, double y, double z) {
+	/**
+	 * Submits world UAVs, launchers, grenades, and drop munitions before the vehicle/projectile early
+	 * return guard so aerial and infantry-launched ordnance renders even with 0 vehicles present.
+	 */
+	public static void submitPreVehicleGuardWorldEntities(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		OrderedSubmitNodeCollector translucentOrder,
+		ClientWorldState worldState,
+		UavAssetRegistry uavAssets,
+		OrdnanceAssetRegistry ordnanceAssets,
+		Vec3 cam,
+		float partialTick,
+		long frameNs,
+		boolean flirActive,
+		ClientLevel level,
+		boolean strategicViewActive
+	) {
+		if (strategicViewActive) {
+			return;
+		}
+		UavWorldRenderer.renderWorldUavs(
+			poseStack, collector, translucentOrder, worldState, uavAssets, ordnanceAssets,
+			cam, partialTick, frameNs, flirActive, level
+		);
+	}
+
+	public static int sampleWorldLight(ClientLevel level, double x, double y, double z) {
 		if (level == null || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
 			return LightCoordsUtil.FULL_SKY;
 		}

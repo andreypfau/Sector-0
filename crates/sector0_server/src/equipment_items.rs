@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bevy_ecs::component::Component;
@@ -7,11 +8,14 @@ use bevy_ecs::prelude::{Commands, Query, Res, Resource, With, Without};
 use bevy_ecs::world::World;
 use mcrs_minecraft_engine_item::{
     HolderCommandsExt, ItemCommandsExt, Request, RequestId, RequestResult, RequestSource, Selected,
-    SlotRef, Slots, Stacks,
+    SlotRef, Slots, StackCommandsExt, Stacks,
 };
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
-use mcrs_minecraft_item_component::{Count, CustomData, ItemModel, ItemName, Kind, MaxStackSize};
+use mcrs_minecraft_item_component::{
+    Count, CustomData, CustomName, Equippable, EquippableSlot, ItemModel, ItemName, Kind,
+    MaxStackSize,
+};
 use mcrs_minecraft_item_stack::{ItemStack, NameLookup, NameTable, Prototypes};
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_nbt::compound::NbtCompound;
@@ -22,12 +26,204 @@ use mcrs_minecraft_vanilla_inventory::{PlayerInventoryCommandsExt, VanillaInvent
 
 pub const ITEM_ID_TACTICAL_RADIO: &str = "tactical_radio";
 pub const ITEM_ID_EW_JAMMER_DOME: &str = "ew_jammer_dome";
+pub const ITEM_ID_UAV_TABLET: &str = "uav_tablet";
+pub const ITEM_ID_FPV_CONTROLLER: &str = "fpv_controller";
+pub const ITEM_ID_FPV_GOGGLES: &str = "fpv_goggles";
+pub const ITEM_ID_MAVIC_RC: &str = "mavic_rc";
+pub const ITEM_ID_M67_FRAG_GRENADE: &str = "m67_frag_grenade";
+pub const ITEM_ID_F1_FRAG_GRENADE: &str = "f1_frag_grenade";
+pub const ITEM_ID_RQ20_PUMA: &str = "rq20_puma";
+pub const ITEM_ID_FPV_QUAD_10: &str = "fpv_quad_10";
+pub const ITEM_ID_MAVIC_3T: &str = "mavic_3t";
+pub const ITEM_ID_SHAHED_LAUNCHER_RAIL: &str = "shahed_launcher_rail";
+pub const ITEM_ID_LANCET_3_CATAPULT: &str = "lancet_3_catapult";
+pub const ITEM_ID_PG7VL_WARHEAD: &str = "pg7vl_warhead";
+pub const ITEM_ID_OG7V_WARHEAD: &str = "og7v_warhead";
+pub const ITEM_ID_FIBER_SPOOL_MODULE: &str = "fiber_spool_module";
+pub const ITEM_ID_VOG_17_DROP: &str = "vog_17_drop";
+pub const ITEM_ID_HEDP_DROP_MUN: &str = "hedp_drop_mun";
+pub const ITEM_ID_UAV_BATTERY: &str = "uav_battery";
+
+pub const ALL_EQUIPMENT_ITEM_IDS: &[&str] = &[
+    ITEM_ID_TACTICAL_RADIO,
+    ITEM_ID_EW_JAMMER_DOME,
+    ITEM_ID_UAV_TABLET,
+    ITEM_ID_FPV_CONTROLLER,
+    ITEM_ID_FPV_GOGGLES,
+    ITEM_ID_MAVIC_RC,
+    ITEM_ID_M67_FRAG_GRENADE,
+    ITEM_ID_F1_FRAG_GRENADE,
+    ITEM_ID_RQ20_PUMA,
+    ITEM_ID_FPV_QUAD_10,
+    ITEM_ID_MAVIC_3T,
+    ITEM_ID_SHAHED_LAUNCHER_RAIL,
+    ITEM_ID_LANCET_3_CATAPULT,
+    ITEM_ID_PG7VL_WARHEAD,
+    ITEM_ID_OG7V_WARHEAD,
+    ITEM_ID_FIBER_SPOOL_MODULE,
+    ITEM_ID_VOG_17_DROP,
+    ITEM_ID_HEDP_DROP_MUN,
+    ITEM_ID_UAV_BATTERY,
+];
+
 pub const SECTOR0_ITEM_TAG_KEY: &str = "sector0_item_id";
 
 const PROXY_KIND_TACTICAL_RADIO: u16 = 1041;
 const PROXY_KIND_EW_JAMMER_DOME: u16 = 897;
 const HOTBAR_SLOTS: usize = 9;
 const MAIN_INVENTORY_SLOTS: u16 = 36;
+pub const ARMOR_SLOTS: std::ops::Range<usize> = 36..40;
+pub const HEAD_ARMOR_SLOT: usize = 39;
+pub const OFFHAND_SLOT: usize = 40;
+pub const PLAYER_TOTAL_SLOTS: u16 = 41;
+
+struct EquipmentItemMeta {
+    id: &'static str,
+    display_name: &'static str,
+    max_stack: u8,
+    fallback_kind: u16,
+    vanilla_item: ResourceLocation<'static>,
+}
+
+const EQUIPMENT_META: &[EquipmentItemMeta] = &[
+    EquipmentItemMeta {
+        id: ITEM_ID_TACTICAL_RADIO,
+        display_name: "Тактическая рация",
+        max_stack: 1,
+        fallback_kind: PROXY_KIND_TACTICAL_RADIO,
+        vanilla_item: rl!("minecraft:iron_ingot"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_EW_JAMMER_DOME,
+        display_name: "Купол РЭБ",
+        max_stack: 1,
+        fallback_kind: PROXY_KIND_EW_JAMMER_DOME,
+        vanilla_item: rl!("minecraft:heavy_weighted_pressure_plate"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_UAV_TABLET,
+        display_name: "Планшет БПЛА",
+        max_stack: 1,
+        fallback_kind: 1042,
+        vanilla_item: rl!("minecraft:compass"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_FPV_CONTROLLER,
+        display_name: "Пульт FPV",
+        max_stack: 1,
+        fallback_kind: 1043,
+        vanilla_item: rl!("minecraft:clock"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_FPV_GOGGLES,
+        display_name: "Видеоочки FPV",
+        max_stack: 1,
+        fallback_kind: 1044,
+        vanilla_item: rl!("minecraft:carved_pumpkin"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_MAVIC_RC,
+        display_name: "Пульт Mavic RC",
+        max_stack: 1,
+        fallback_kind: 1045,
+        vanilla_item: rl!("minecraft:spyglass"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_M67_FRAG_GRENADE,
+        display_name: "Граната M67",
+        max_stack: 16,
+        fallback_kind: 1046,
+        vanilla_item: rl!("minecraft:slime_ball"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_F1_FRAG_GRENADE,
+        display_name: "Граната Ф-1",
+        max_stack: 16,
+        fallback_kind: 1047,
+        vanilla_item: rl!("minecraft:magma_cream"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_RQ20_PUMA,
+        display_name: "БПЛА RQ-20 Puma",
+        max_stack: 1,
+        fallback_kind: 1048,
+        vanilla_item: rl!("minecraft:feather"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_FPV_QUAD_10,
+        display_name: "FPV-дрон 10\"",
+        max_stack: 1,
+        fallback_kind: 1049,
+        vanilla_item: rl!("minecraft:phantom_membrane"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_MAVIC_3T,
+        display_name: "БПЛА Mavic 3T",
+        max_stack: 1,
+        fallback_kind: 1050,
+        vanilla_item: rl!("minecraft:recovery_compass"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_SHAHED_LAUNCHER_RAIL,
+        display_name: "Пусковая рельса Shahed-136",
+        max_stack: 1,
+        fallback_kind: 1051,
+        vanilla_item: rl!("minecraft:iron_bars"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_LANCET_3_CATAPULT,
+        display_name: "Катапульта Lancet-3",
+        max_stack: 1,
+        fallback_kind: 1052,
+        vanilla_item: rl!("minecraft:tripwire_hook"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_PG7VL_WARHEAD,
+        display_name: "БЧ ПГ-7ВЛ",
+        max_stack: 8,
+        fallback_kind: 1053,
+        vanilla_item: rl!("minecraft:fire_charge"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_OG7V_WARHEAD,
+        display_name: "БЧ ОГ-7В",
+        max_stack: 8,
+        fallback_kind: 1054,
+        vanilla_item: rl!("minecraft:arrow"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_FIBER_SPOOL_MODULE,
+        display_name: "Катушка оптоволокна (1800 м)",
+        max_stack: 8,
+        fallback_kind: 1055,
+        vanilla_item: rl!("minecraft:string"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_VOG_17_DROP,
+        display_name: "Сброс ВОГ-17М",
+        max_stack: 16,
+        fallback_kind: 1056,
+        vanilla_item: rl!("minecraft:snowball"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_HEDP_DROP_MUN,
+        display_name: "Сброс HEDP 40 мм",
+        max_stack: 16,
+        fallback_kind: 1057,
+        vanilla_item: rl!("minecraft:egg"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_UAV_BATTERY,
+        display_name: "Батарея БПЛА",
+        max_stack: 8,
+        fallback_kind: 1058,
+        vanilla_item: rl!("minecraft:redstone"),
+    },
+];
+
+fn lookup_meta(item_id: &str) -> Option<&'static EquipmentItemMeta> {
+    EQUIPMENT_META.iter().find(|meta| meta.id == item_id)
+}
 
 /// Marker inserted once a spawned player has been granted starting equipment.
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -38,19 +234,15 @@ pub struct SpawnedEquipmentGranted;
 pub struct EquipmentRequestSource(pub RequestSource);
 
 pub fn canonical_equipment_id(raw: &str) -> Option<&'static str> {
-    match raw {
-        ITEM_ID_TACTICAL_RADIO => Some(ITEM_ID_TACTICAL_RADIO),
-        ITEM_ID_EW_JAMMER_DOME => Some(ITEM_ID_EW_JAMMER_DOME),
-        _ => None,
-    }
+    lookup_meta(raw).map(|meta| meta.id)
 }
 
 pub fn equipment_display_name(item_id: &str) -> &'static str {
-    match item_id {
-        ITEM_ID_TACTICAL_RADIO => "Тактическая рация",
-        ITEM_ID_EW_JAMMER_DOME => "Купол РЭБ",
-        _ => "Снаряжение Sector-0",
-    }
+    lookup_meta(item_id).map_or("Снаряжение Sector-0", |meta| meta.display_name)
+}
+
+pub fn equipment_max_stack_size(item_id: &str) -> u8 {
+    lookup_meta(item_id).map_or(1, |meta| meta.max_stack)
 }
 
 pub fn equipment_translation_key(item_id: &str) -> &'static str {
@@ -69,18 +261,15 @@ pub fn equipment_item_model(item_id: &str) -> ResourceLocation<'static> {
 }
 
 fn default_proxy_kind(item_id: &str) -> Kind {
-    match item_id {
-        ITEM_ID_EW_JAMMER_DOME => Kind(PROXY_KIND_EW_JAMMER_DOME),
-        _ => Kind(PROXY_KIND_TACTICAL_RADIO),
-    }
+    lookup_meta(item_id).map_or(Kind(PROXY_KIND_TACTICAL_RADIO), |meta| {
+        Kind(meta.fallback_kind)
+    })
 }
 
 fn resolve_proxy_kind(item_id: &str, table: &ItemTable) -> Kind {
-    let name = match item_id {
-        ITEM_ID_EW_JAMMER_DOME => rl!("minecraft:heavy_weighted_pressure_plate"),
-        _ => rl!("minecraft:iron_ingot"),
-    };
-    if let Some(id) = table.id(NameTable::Item, name) {
+    if let Some(meta) = lookup_meta(item_id)
+        && let Some(id) = table.id(NameTable::Item, meta.vanilla_item)
+    {
         return Kind(id);
     }
     let fallback = default_proxy_kind(item_id);
@@ -96,29 +285,56 @@ fn resolve_proxy_kind(item_id: &str, table: &ItemTable) -> Kind {
 fn build_equipment_template(
     kind: Kind,
     item_id: &str,
+    count: u8,
 ) -> mcrs_minecraft_item_component::ItemTemplate {
+    let canonical = canonical_equipment_id(item_id).unwrap_or(item_id);
+    let max_stack = equipment_max_stack_size(canonical);
+    let clamped_count = Count::new(count.clamp(1, max_stack)).unwrap_or(Count::ONE);
     let mut nbt = NbtCompound::new();
-    nbt.put_string(SECTOR0_ITEM_TAG_KEY, item_id.to_owned());
-    mcrs_minecraft_item_component::ItemTemplate::new(kind, Count::ONE)
+    nbt.put_string(SECTOR0_ITEM_TAG_KEY, canonical.to_owned());
+    let mut template = mcrs_minecraft_item_component::ItemTemplate::new(kind, clamped_count)
         .set(CustomData(nbt))
-        .set(MaxStackSize(1))
-        .set(ItemName(Text::translate(
-            equipment_translation_key(item_id),
-            Vec::new(),
-        )))
-        .set(ItemModel::from_static(equipment_item_model(item_id)))
+        .set(MaxStackSize(i32::from(max_stack)));
+    if canonical == ITEM_ID_TACTICAL_RADIO || canonical == ITEM_ID_EW_JAMMER_DOME {
+        template = template
+            .set(ItemName(Text::translate(
+                equipment_translation_key(canonical),
+                Vec::new(),
+            )))
+            .set(ItemModel::from_static(equipment_item_model(canonical)));
+    } else {
+        template = template.set(CustomName(Text::text(equipment_display_name(canonical))));
+    }
+    if canonical == ITEM_ID_FPV_GOGGLES {
+        template = template.set(Equippable::new(EquippableSlot::Head));
+    }
+    template
 }
 
-/// Builds a tagged proxy `ItemStack` for a Sector-0 equipment ID (`tactical_radio` or `ew_jammer_dome`).
+/// Builds a tagged proxy `ItemStack` (`Count = 1`) for a Sector-0 equipment ID.
 pub fn build_equipment_stack(item_id: &str) -> ItemStack {
-    let template = build_equipment_template(default_proxy_kind(item_id), item_id);
+    build_equipment_stack_with_count(item_id, 1)
+}
+
+/// Builds a tagged proxy `ItemStack` with `count` clamped to the item's `MaxStackSize`.
+pub fn build_equipment_stack_with_count(item_id: &str, count: u8) -> ItemStack {
+    let template = build_equipment_template(default_proxy_kind(item_id), item_id, count);
     ItemStack::normalize(template, &[][..])
 }
 
 /// Builds a tagged proxy `ItemStack` resolving its vanilla item `Kind` against `table`.
 pub fn build_equipment_stack_for_table(item_id: &str, table: &ItemTable) -> ItemStack {
+    build_equipment_stack_for_table_with_count(item_id, 1, table)
+}
+
+/// Builds a tagged proxy `ItemStack` with `count` resolving its vanilla item `Kind` against `table`.
+pub fn build_equipment_stack_for_table_with_count(
+    item_id: &str,
+    count: u8,
+    table: &ItemTable,
+) -> ItemStack {
     let kind = resolve_proxy_kind(item_id, table);
-    let template = build_equipment_template(kind, item_id);
+    let template = build_equipment_template(kind, item_id, count);
     ItemStack::normalize(template, table)
 }
 
@@ -174,12 +390,95 @@ pub fn player_has_equipment_by_data(
     custom_data: &Query<&CustomData>,
     item_id: &str,
 ) -> bool {
-    slots.occupied().any(|stack| {
+    player_has_item_anywhere(slots, custom_data, item_id)
+}
+
+fn is_valid_equipment_slot_for(idx: usize, canonical: &str) -> bool {
+    !(ARMOR_SLOTS.contains(&idx) && (idx != HEAD_ARMOR_SLOT || canonical != ITEM_ID_FPV_GOGGLES))
+}
+
+/// Returns `true` if `item_id` is present anywhere in hotbar (`0..9`), main inventory (`9..36`),
+/// head armor slot (`39` exclusively for `fpv_goggles`), or offhand (`40`).
+pub fn player_has_item_anywhere(
+    slots: &Slots,
+    custom_data: &Query<&CustomData>,
+    item_id: &str,
+) -> bool {
+    let Some(canonical) = canonical_equipment_id(item_id) else {
+        return false;
+    };
+    let limit = slots.len().min(usize::from(PLAYER_TOTAL_SLOTS));
+    (0..limit).any(|idx| {
+        if !is_valid_equipment_slot_for(idx, canonical) {
+            return false;
+        }
+        slots.get(idx).is_some_and(|stack| {
+            custom_data
+                .get(stack)
+                .ok()
+                .and_then(stack_equipment_id_from_custom_data)
+                == Some(canonical)
+        })
+    })
+}
+
+/// Returns total count of `item_id` across valid slots, honoring per-stack pre-flush remaining
+/// counts in `stack_remaining` so multiple same-tick consumptions stay consistent.
+pub fn player_count_item_with_overlay(
+    slots: &Slots,
+    custom_data: &Query<&CustomData>,
+    counts: &Query<&Count>,
+    item_id: &str,
+    stack_remaining: &HashMap<Entity, u8>,
+) -> u32 {
+    let Some(canonical) = canonical_equipment_id(item_id) else {
+        return 0;
+    };
+    let limit = slots.len().min(usize::from(PLAYER_TOTAL_SLOTS));
+    let mut total = 0_u32;
+    for idx in 0..limit {
+        if !is_valid_equipment_slot_for(idx, canonical) {
+            continue;
+        }
+        let Some(stack) = slots.get(idx) else {
+            continue;
+        };
+        let is_match = custom_data
+            .get(stack)
+            .ok()
+            .and_then(stack_equipment_id_from_custom_data)
+            == Some(canonical);
+        if is_match {
+            let stack_count = stack_remaining
+                .get(&stack)
+                .copied()
+                .unwrap_or_else(|| counts.get(stack).map_or(1, |c| c.get()));
+            total = total.saturating_add(u32::from(stack_count));
+        }
+    }
+    total
+}
+
+/// Returns total count of `item_id` across hotbar, main inventory, head armor slot (`39` for
+/// `fpv_goggles`), and offhand.
+pub fn player_count_item_anywhere(
+    slots: &Slots,
+    custom_data: &Query<&CustomData>,
+    counts: &Query<&Count>,
+    item_id: &str,
+) -> u32 {
+    let empty = HashMap::new();
+    player_count_item_with_overlay(slots, custom_data, counts, item_id, &empty)
+}
+
+/// Returns `true` if `fpv_goggles` is actively equipped in the player's helmet slot (`39`).
+pub fn player_has_goggles_worn(slots: &Slots, custom_data: &Query<&CustomData>) -> bool {
+    slots.get(HEAD_ARMOR_SLOT).is_some_and(|stack| {
         custom_data
             .get(stack)
             .ok()
             .and_then(stack_equipment_id_from_custom_data)
-            == Some(item_id)
+            == Some(ITEM_ID_FPV_GOGGLES)
     })
 }
 
@@ -219,11 +518,23 @@ fn despawn_if_rejected(world: &mut World, player: Entity, stack: Entity, id: Req
     }
 }
 
-/// Atomically replaces or clears an inventory slot `0..36` in both Creative and Survival modes.
-/// When `replacement` is `Some((stack, count))`, Survival writes use `EquipmentRequestSource` and
-/// despawn the staged stack entity if the request is rejected.
+fn can_dispatch_slot_write(
+    game_mode: Option<&PlayerGameMode>,
+    table: Option<&ItemTable>,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+) -> bool {
+    if table.is_none() {
+        return false;
+    }
+    if game_mode.is_some_and(|gm| gm.0 == GameMode::Creative) && vanilla_requests_present {
+        return true;
+    }
+    fallback_source.is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn replace_slot_stack(
+fn apply_slot_replacement(
     player: Entity,
     target_slot: u16,
     replacement: Option<(ItemStack, u8)>,
@@ -233,9 +544,6 @@ pub fn replace_slot_stack(
     fallback_source: Option<RequestSource>,
     commands: &mut Commands,
 ) -> bool {
-    if target_slot >= MAIN_INVENTORY_SLOTS {
-        return false;
-    }
     let slot_ref = SlotRef {
         holder: player,
         index: target_slot,
@@ -286,7 +594,36 @@ pub fn replace_slot_stack(
     }
 }
 
-/// Places a Sector-0 equipment stack into an explicit slot index `0..36`.
+/// Atomically replaces or clears an inventory slot `0..36` in both Creative and Survival modes.
+/// When `replacement` is `Some((stack, count))`, Survival writes use `EquipmentRequestSource` and
+/// despawn the staged stack entity if the request is rejected.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_slot_stack(
+    player: Entity,
+    target_slot: u16,
+    replacement: Option<(ItemStack, u8)>,
+    game_mode: Option<&PlayerGameMode>,
+    table_present: bool,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    if target_slot >= MAIN_INVENTORY_SLOTS {
+        return false;
+    }
+    apply_slot_replacement(
+        player,
+        target_slot,
+        replacement,
+        game_mode,
+        table_present,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
+}
+
+/// Places a single Sector-0 equipment item (`Count = 1`) into an explicit slot index (`0..36`, `39` for goggles, or `40` offhand).
 #[allow(clippy::too_many_arguments)]
 pub fn place_equipment_in_slot(
     player: Entity,
@@ -298,14 +635,57 @@ pub fn place_equipment_in_slot(
     fallback_source: Option<RequestSource>,
     commands: &mut Commands,
 ) -> bool {
+    place_equipment_in_slot_with_count(
+        player,
+        item_id,
+        1,
+        target_slot,
+        game_mode,
+        table,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
+}
+
+/// Places `count` of `item_id` (within its `MaxStackSize`) into an explicit player inventory slot.
+#[allow(clippy::too_many_arguments)]
+pub fn place_equipment_in_slot_with_count(
+    player: Entity,
+    item_id: &str,
+    count: u8,
+    target_slot: u16,
+    game_mode: Option<&PlayerGameMode>,
+    table: Option<&ItemTable>,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    let Some(canonical) = canonical_equipment_id(item_id) else {
+        return false;
+    };
+    if target_slot >= PLAYER_TOTAL_SLOTS {
+        return false;
+    }
+    let target_usize = usize::from(target_slot);
+    if ARMOR_SLOTS.contains(&target_usize)
+        && (target_usize != HEAD_ARMOR_SLOT || canonical != ITEM_ID_FPV_GOGGLES)
+    {
+        return false;
+    }
+    let max_stack = equipment_max_stack_size(canonical);
+    if count == 0 || count > max_stack {
+        return false;
+    }
     let Some(table) = table else {
         return false;
     };
-    let stack = build_equipment_stack_for_table(item_id, table);
-    replace_slot_stack(
+    let stack = build_equipment_stack_for_table_with_count(canonical, count, table);
+    let actual_count = stack.count().get();
+    apply_slot_replacement(
         player,
         target_slot,
-        Some((stack, 1)),
+        Some((stack, actual_count)),
         game_mode,
         true,
         vanilla_requests_present,
@@ -314,7 +694,7 @@ pub fn place_equipment_in_slot(
     )
 }
 
-/// Places a Sector-0 equipment stack into `requested_hotbar_slot` or the first empty inventory slot.
+/// Places a single Sector-0 equipment stack into `requested_hotbar_slot` or the first empty inventory slot.
 #[allow(clippy::too_many_arguments)]
 pub fn give_equipment_item(
     player: Entity,
@@ -329,24 +709,246 @@ pub fn give_equipment_item(
     fallback_source: Option<RequestSource>,
     commands: &mut Commands,
 ) -> bool {
-    if !allow_duplicate && player_has_equipment_by_data(slots, custom_data, item_id) {
-        return false;
-    }
-    let Some(target_slot) = find_available_equipment_slot(requested_hotbar_slot, |idx| {
-        slots.get(usize::from(idx)).is_some()
-    }) else {
-        return false;
-    };
-    place_equipment_in_slot(
+    give_equipment_item_with_count(
         player,
         item_id,
-        target_slot,
+        1,
+        requested_hotbar_slot,
+        allow_duplicate,
+        slots,
         game_mode,
+        custom_data,
+        None,
         table,
         vanilla_requests_present,
         fallback_source,
         commands,
     )
+}
+
+/// Places `count` of a Sector-0 equipment item into `requested_hotbar_slot` / main inventory (`0..36`),
+/// merging into partial stacks when `counts` is provided and splitting across free slots if needed.
+/// Atomically returns `false` without mutating inventory if the full `count` cannot fit.
+#[allow(clippy::too_many_arguments)]
+pub fn give_equipment_item_with_count(
+    player: Entity,
+    item_id: &str,
+    count: u8,
+    requested_hotbar_slot: Option<u8>,
+    allow_duplicate: bool,
+    slots: &Slots,
+    game_mode: Option<&PlayerGameMode>,
+    custom_data: &Query<&CustomData>,
+    counts: Option<&Query<&Count>>,
+    table: Option<&ItemTable>,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    let Some(canonical) = canonical_equipment_id(item_id) else {
+        return false;
+    };
+    if count == 0
+        || !can_dispatch_slot_write(game_mode, table, vanilla_requests_present, fallback_source)
+    {
+        return false;
+    }
+    if !allow_duplicate && player_has_item_anywhere(slots, custom_data, canonical) {
+        return false;
+    }
+
+    let max_stack = equipment_max_stack_size(canonical);
+    let mut occupied = [false; MAIN_INVENTORY_SLOTS as usize];
+    for (idx, occ) in occupied.iter_mut().enumerate() {
+        *occ = slots.get(idx).is_some();
+    }
+
+    let mut writes: Vec<(u16, u8)> = Vec::new();
+    let mut remaining = count;
+
+    if allow_duplicate
+        && max_stack > 1
+        && let Some(counts_q) = counts
+    {
+        let mut merge_order = Vec::with_capacity(MAIN_INVENTORY_SLOTS as usize);
+        if let Some(req) = requested_hotbar_slot.filter(|&s| usize::from(s) < HOTBAR_SLOTS) {
+            merge_order.push(u16::from(req));
+        }
+        for idx in 0..MAIN_INVENTORY_SLOTS {
+            if Some(idx) != requested_hotbar_slot.map(u16::from) {
+                merge_order.push(idx);
+            }
+        }
+        for idx in merge_order {
+            if remaining == 0 {
+                break;
+            }
+            let Some(stack) = slots.get(usize::from(idx)) else {
+                continue;
+            };
+            let matches_id = custom_data
+                .get(stack)
+                .ok()
+                .and_then(stack_equipment_id_from_custom_data)
+                == Some(canonical);
+            if !matches_id {
+                continue;
+            }
+            let cur = counts_q.get(stack).map_or(1, |c| c.get());
+            if cur >= max_stack {
+                continue;
+            }
+            let add = remaining.min(max_stack - cur);
+            writes.push((idx, cur + add));
+            remaining -= add;
+        }
+    }
+
+    let mut prefer = requested_hotbar_slot;
+    while remaining > 0 {
+        let Some(target_slot) =
+            find_available_equipment_slot(prefer.take(), |idx| occupied[usize::from(idx)])
+        else {
+            return false;
+        };
+        occupied[usize::from(target_slot)] = true;
+        let put = remaining.min(max_stack);
+        writes.push((target_slot, put));
+        remaining -= put;
+    }
+
+    for (slot_idx, final_count) in writes {
+        if !place_equipment_in_slot_with_count(
+            player,
+            canonical,
+            final_count,
+            slot_idx,
+            game_mode,
+            table,
+            vanilla_requests_present,
+            fallback_source,
+            commands,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Atomically consumes `count` of `item_id` from the player's slots (`preferred_slot`, hotbar, offhand,
+/// main inventory, and head slot for `fpv_goggles`). Returns `false` with zero side effects if fewer
+/// than `count` items exist.
+#[allow(clippy::too_many_arguments)]
+pub fn consume_equipment_item(
+    player: Entity,
+    item_id: &str,
+    count: u8,
+    preferred_slot: Option<u16>,
+    slots: &Slots,
+    custom_data: &Query<&CustomData>,
+    counts: &Query<&Count>,
+    commands: &mut Commands,
+) -> bool {
+    let mut empty = HashMap::new();
+    consume_equipment_item_with_overlay(
+        player,
+        item_id,
+        count,
+        preferred_slot,
+        slots,
+        custom_data,
+        counts,
+        &mut empty,
+        commands,
+    )
+}
+
+/// Variant of [`consume_equipment_item`] tracking per-stack pre-flush remaining counts in
+/// `stack_remaining`, allowing repeated consumptions across split stacks within the same tick.
+#[allow(clippy::too_many_arguments)]
+pub fn consume_equipment_item_with_overlay(
+    _player: Entity,
+    item_id: &str,
+    count: u8,
+    preferred_slot: Option<u16>,
+    slots: &Slots,
+    custom_data: &Query<&CustomData>,
+    counts: &Query<&Count>,
+    stack_remaining: &mut HashMap<Entity, u8>,
+    commands: &mut Commands,
+) -> bool {
+    let Some(canonical) = canonical_equipment_id(item_id) else {
+        return false;
+    };
+    if count == 0 {
+        return false;
+    }
+
+    let limit = slots.len().min(usize::from(PLAYER_TOTAL_SLOTS));
+    let mut search_order: Vec<usize> = Vec::with_capacity(limit);
+    let mut seen = [false; PLAYER_TOTAL_SLOTS as usize];
+    let mut push_slot = |idx: usize| {
+        if idx < limit && !seen[idx] && is_valid_equipment_slot_for(idx, canonical) {
+            seen[idx] = true;
+            search_order.push(idx);
+        }
+    };
+
+    if let Some(pref) = preferred_slot {
+        push_slot(usize::from(pref));
+    }
+    for idx in 0..HOTBAR_SLOTS {
+        push_slot(idx);
+    }
+    push_slot(OFFHAND_SLOT);
+    for idx in HOTBAR_SLOTS..usize::from(MAIN_INVENTORY_SLOTS) {
+        push_slot(idx);
+    }
+    push_slot(HEAD_ARMOR_SLOT);
+
+    let mut matched: Vec<(Entity, u8)> = Vec::new();
+    let mut available = 0_u32;
+    for idx in search_order {
+        let Some(stack) = slots.get(idx) else {
+            continue;
+        };
+        let is_match = custom_data
+            .get(stack)
+            .ok()
+            .and_then(stack_equipment_id_from_custom_data)
+            == Some(canonical);
+        if !is_match {
+            continue;
+        }
+        let stack_count = stack_remaining
+            .get(&stack)
+            .copied()
+            .unwrap_or_else(|| counts.get(stack).map_or(1, |c| c.get()));
+        if stack_count == 0 {
+            continue;
+        }
+        matched.push((stack, stack_count));
+        available = available.saturating_add(u32::from(stack_count));
+        if available >= u32::from(count) {
+            break;
+        }
+    }
+
+    if available < u32::from(count) {
+        return false;
+    }
+
+    let mut rem = count;
+    for (stack, stack_count) in matched {
+        if rem == 0 {
+            break;
+        }
+        let take = rem.min(stack_count);
+        stack_remaining.insert(stack, stack_count - take);
+        commands.entity(stack).consume(take);
+        rem -= take;
+    }
+    true
 }
 
 /// Clears an explicit hotbar slot `0..9`. Returns `false` if dispatch preconditions fail.
@@ -469,5 +1071,42 @@ pub fn auto_grant_spawned_equipment(
             &mut commands,
         );
         commands.entity(player).insert(SpawnedEquipmentGranted);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_19_equipment_ids_resolve_distinct_metadata_and_head_slot_goggles() {
+        assert_eq!(ALL_EQUIPMENT_ITEM_IDS.len(), 19);
+        for &id in ALL_EQUIPMENT_ITEM_IDS {
+            assert_eq!(canonical_equipment_id(id), Some(id));
+            let stack = build_equipment_stack_with_count(id, 4);
+            assert!(stack.count().get() >= 1);
+            assert!(stack.count().get() <= equipment_max_stack_size(id));
+        }
+        assert_eq!(canonical_equipment_id("nonexistent_item"), None);
+
+        let m67 = build_equipment_stack_with_count(ITEM_ID_M67_FRAG_GRENADE, 4);
+        let goggles = build_equipment_stack(ITEM_ID_FPV_GOGGLES);
+        assert_eq!(goggles.count().get(), 1);
+        assert_eq!(m67.count().get(), 4);
+        assert_eq!(
+            build_equipment_stack_with_count(ITEM_ID_FPV_GOGGLES, 4)
+                .count()
+                .get(),
+            1
+        );
+        assert_eq!(
+            build_equipment_stack_with_count(ITEM_ID_M67_FRAG_GRENADE, 64)
+                .count()
+                .get(),
+            16
+        );
+        assert_eq!(HEAD_ARMOR_SLOT, 39);
+        assert_eq!(OFFHAND_SLOT, 40);
+        assert!(ARMOR_SLOTS.contains(&HEAD_ARMOR_SLOT));
     }
 }

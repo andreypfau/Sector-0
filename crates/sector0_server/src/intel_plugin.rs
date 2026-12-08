@@ -18,6 +18,10 @@ pub const UNIT_KIND_MBT: u8 = 0;
 pub const UNIT_KIND_SPG: u8 = 1;
 pub const UNIT_KIND_MLRS: u8 = 2;
 pub const UNIT_KIND_INFANTRY: u8 = 3;
+pub const UNIT_KIND_RECON_UAV: u8 = 4;
+pub const UNIT_KIND_LOITERING_UAV: u8 = 5;
+pub const UNIT_KIND_EW_JAMMER: u8 = 6;
+pub const SPOT_FLAG_FROM_UAV: u8 = 1 << 0;
 
 pub const SPOT_COOLDOWN_S: f32 = 5.0;
 pub const SPOT_MISS_COOLDOWN_S: f32 = 0.4;
@@ -199,8 +203,7 @@ impl TacticalIntelState {
             .map(|(_, pos)| pos)
     }
 
-    /// Resolves a manual `SpotTargetRequest` (`0x0A`) with a 3.0° cone, smoke/voxel LOS checks,
-    /// full 5.0 s cooldown on confirmed hits, and a brief 0.4 s anti-spam guard on misses.
+    /// Resolves a manual `SpotTargetRequest` (`0x0A`) with default `SPOT_MAX_RANGE_M` (`900 m`).
     #[allow(clippy::too_many_arguments)]
     pub fn process_spot_request<F>(
         &mut self,
@@ -210,6 +213,35 @@ impl TacticalIntelState {
         req: &SpotTargetRequestMsg,
         candidates: &[SpotCandidate],
         smoke_clouds: &[SmokeSphere],
+        voxel_occluded: F,
+    ) -> SpotFeedbackMsg
+    where
+        F: FnMut(DVec3, DVec3) -> bool,
+    {
+        self.process_spot_request_with_range(
+            spotter_key,
+            spotter_team,
+            spotter_own_unit_id,
+            req,
+            candidates,
+            smoke_clouds,
+            SPOT_MAX_RANGE_M,
+            voxel_occluded,
+        )
+    }
+
+    /// Resolves a manual `SpotTargetRequest` (`0x0A`) with configurable range (e.g., `1100 m` from UAV gimbal),
+    /// 3.0° cone, smoke/voxel LOS checks, full 5.0 s cooldown on hits, and 0.4 s anti-spam guard on misses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_spot_request_with_range<F>(
+        &mut self,
+        spotter_key: u64,
+        spotter_team: u8,
+        spotter_own_unit_id: Option<u32>,
+        req: &SpotTargetRequestMsg,
+        candidates: &[SpotCandidate],
+        smoke_clouds: &[SmokeSphere],
+        max_range_m: f64,
         mut voxel_occluded: F,
     ) -> SpotFeedbackMsg
     where
@@ -272,8 +304,14 @@ impl TacticalIntelState {
                 }
                 let to_target = c.pos - eye_pos;
                 let dist_sq = to_target.length_squared();
-                sphere_intersects_spot_cone(to_target, dist_sq, look_dir, c.radius_m.max(0.0))
-                    .then_some((dist_sq, c))
+                sphere_intersects_spot_cone(
+                    to_target,
+                    dist_sq,
+                    look_dir,
+                    c.radius_m.max(0.0),
+                    max_range_m,
+                )
+                .then_some((dist_sq, c))
             })
             .collect();
         in_cone.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -395,12 +433,13 @@ fn sphere_intersects_spot_cone(
     dist_sq: f64,
     look_dir: DVec3,
     radius_m: f64,
+    max_range_m: f64,
 ) -> bool {
     if !dist_sq.is_finite() {
         return false;
     }
     let dist = dist_sq.sqrt();
-    if dist > SPOT_MAX_RANGE_M {
+    if dist > max_range_m {
         return false;
     }
     let along = to_target.dot(look_dir);

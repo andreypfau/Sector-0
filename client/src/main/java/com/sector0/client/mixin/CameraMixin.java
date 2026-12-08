@@ -19,6 +19,8 @@ import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavCameraState.CameraPose;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.HumanoidRagdollSolver;
 import com.sector0.client.vfx.HumanoidRagdollSolver.HeadCameraSample;
@@ -150,11 +152,16 @@ public abstract class CameraMixin {
 			return;
 		}
 		ClientWorldState worldState = Sector0ClientMod.worldState();
-		if (worldState.localSeat().isPresent()) {
+		if (worldState.localSeat().isPresent() || UavCameraState.shared().isActive()) {
 			return;
 		}
-		var medOpt = worldState.localMedical(entity.getId());
-		if (medOpt.isPresent() && medOpt.get().lifeState() == LifeStateKind.DOWNED) {
+		boolean downed = worldState.localDetailedMedical()
+			.filter(d -> d.entityId() == entity.getId() && d.lifeState() == LifeStateKind.DOWNED)
+			.isPresent()
+			|| worldState.localMedical(entity.getId())
+				.map(m -> m.lifeState() == LifeStateKind.DOWNED)
+				.orElse(false);
+		if (downed) {
 			this.eyeHeight = this.eyeHeightOld + (DOWNED_EYE_HEIGHT_M - this.eyeHeightOld) * 0.5f;
 			return;
 		}
@@ -178,23 +185,75 @@ public abstract class CameraMixin {
 		sector0$lastFrameNs = frameNs;
 
 		ClientWorldState worldState = Sector0ClientMod.worldState();
-		float aimSwayMult = worldState.localMedical(entity.getId())
-			.map(MedicalState::aimSwayMult)
-			.orElse(1.0f);
+		float concussionOnFoot = ConcussionController.shared().intensity();
+		UavCameraState uavCam = UavCameraState.shared();
+		uavCam.reconcile(worldState, concussionOnFoot);
+
+		if (uavCam.isActive()) {
+			CameraPose uavPose = uavCam.computeCameraPose(
+				worldState,
+				Sector0ClientMod.uavAssetRegistry(),
+				frameNs,
+				dtS,
+				Sector0ClientMod.cameraShake()
+			).orElse(null);
+			if (uavPose != null) {
+				ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
+				if (!Sector0ClientMod.isUavMissionScreenOpen()) {
+					stratCam.deactivate();
+					stratCam.clearSavedPlan();
+				}
+				sector0$hasSmoothPivot = false;
+				sector0$wasInBoresightOptic = false;
+				sector0$wasInFirstPersonCab = false;
+				Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
+				this.sector0$applyRotationWithRoll(uavPose.yawDeg(), uavPose.pitchDeg(), uavPose.rollDeg());
+				this.setPosition(uavPose.x(), uavPose.y(), uavPose.z());
+				this.detached = true;
+				return;
+			}
+		}
+
+		MedicalDetailedState det = worldState.localDetailedMedical()
+			.filter(d -> d.entityId() == entity.getId())
+			.orElse(null);
+		float aimSwayMult = det != null
+			? det.weaponMods().aimSwayMult()
+			: worldState.localMedical(entity.getId()).map(MedicalState::aimSwayMult).orElse(1.0f);
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat == null) {
 			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
-			stratCam.deactivate();
-			stratCam.clearSavedPlan();
+			boolean keepStrategic = Sector0ClientMod.isUavMissionScreenOpen();
+			if (!keepStrategic) {
+				stratCam.deactivate();
+				stratCam.clearSavedPlan();
+			}
 			sector0$hasSmoothPivot = false;
 			sector0$lastVehicleId = Integer.MIN_VALUE;
 			sector0$lastSeatId = "";
 			sector0$wasInBoresightOptic = false;
 			sector0$wasInFirstPersonCab = false;
 			Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
-			float concussion = ConcussionController.shared().intensity();
-			ShakeOffset onFootShake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussion, aimSwayMult);
-			MedicalDetailedState det = worldState.localDetailedMedical().orElse(null);
+			if (keepStrategic && stratCam.isActive()) {
+				stratCam.stepSmoothing(dtS);
+				int renderDist = this.minecraft.options != null
+					? this.minecraft.options.getEffectiveRenderDistance()
+					: 12;
+				double maxSectionTopY = this.level != null
+					? ArtilleryStrategicCamera.maxSectionTopBlockY(this.level.getMaxSectionY())
+					: 320.0;
+				ArtilleryStrategicCamera.CameraPose stratPose = stratCam.computeCameraPose(
+					this.entity.getX(), this.entity.getZ(),
+					this.entity.getX(), this.entity.getZ(),
+					renderDist,
+					maxSectionTopY
+				);
+				this.setRotation(stratPose.yawDeg(), stratPose.pitchDeg());
+				this.setPosition(stratPose.x(), stratPose.y(), stratPose.z());
+				this.detached = true;
+				return;
+			}
+			ShakeOffset onFootShake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussionOnFoot, aimSwayMult);
 			if (det != null) {
 				if (det.vomitEventSeq() != sector0$lastVomitSeq) {
 					sector0$lastVomitSeq = det.vomitEventSeq();
@@ -581,8 +640,13 @@ public abstract class CameraMixin {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
 			return;
 		}
+		UavCameraState uavCam = UavCameraState.shared();
+		if (uavCam.isActive()) {
+			cir.setReturnValue(Math.clamp(uavCam.currentFovDeg(), 1.0f, 170.0f));
+			return;
+		}
 		boolean seated = Sector0ClientMod.worldState().localSeat().isPresent();
-		if (seated && ArtilleryStrategicCamera.shared().isActive()) {
+		if ((seated || Sector0ClientMod.isUavMissionScreenOpen()) && ArtilleryStrategicCamera.shared().isActive()) {
 			cir.setReturnValue(ArtilleryStrategicCamera.STRATEGIC_FOV_DEG);
 			return;
 		}

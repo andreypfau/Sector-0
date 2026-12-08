@@ -3,6 +3,7 @@ package com.sector0.client.mixin;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.map.ArtilleryStrategicCamera;
+import com.sector0.client.uav.UavCameraState;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
@@ -25,7 +26,9 @@ public abstract class LevelRendererMixin {
 		LevelRenderState levelState,
 		CallbackInfo ci
 	) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		if (Sector0ClientMod.worldState().localSeat().isPresent()
+			|| UavCameraState.shared().shouldSuppressVanillaControls()
+			|| Sector0ClientMod.isUavMissionScreenOpen()) {
 			ci.cancel();
 		}
 	}

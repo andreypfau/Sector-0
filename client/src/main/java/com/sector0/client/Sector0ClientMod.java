@@ -29,6 +29,7 @@ import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.RadioUdpSession;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.UavSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.WeaponBulletBounce;
@@ -53,6 +54,14 @@ import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.uav.UavAssetRegistry;
+import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavHudOverlay;
+import com.sector0.client.uav.UavLauncherControlScreen;
+import com.sector0.client.uav.UavMissionScreen;
+import com.sector0.client.uav.UavSignalShaderBridge;
+import com.sector0.client.uav.UavWorkbenchPipRenderer;
+import com.sector0.client.uav.UavWorkbenchScreen;
 import com.sector0.client.vfx.BlastWaveScheduler;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.DecalTextureAtlas;
@@ -78,6 +87,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -114,20 +125,22 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final HumanoidRagdollSolver HUMANOID_RAGDOLL_SOLVER = new HumanoidRagdollSolver();
 	private static final MuzzleBlastPool MUZZLE_BLAST_POOL = new MuzzleBlastPool();
 	private static final RagdollNpcManager RAGDOLL_NPC_MANAGER = new RagdollNpcManager();
+	private static final RadioClientState RADIO_CLIENT_STATE = new RadioClientState();
 	private static final DecalTextureAtlas DECAL_ATLAS = new DecalTextureAtlas();
 	private static final Sector0VfxRenderer VFX_RENDERER = new Sector0VfxRenderer(
 		DECAL_ATLAS, SHELL_CASING_POOL, HUMANOID_RAGDOLL_SOLVER, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
 	);
 	private static final Sector0ParticleEmitter PARTICLE_EMITTER = new Sector0ParticleEmitter(
-		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, HUMANOID_RAGDOLL_SOLVER, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
+		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, HUMANOID_RAGDOLL_SOLVER,
+		MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER, RADIO_CLIENT_STATE
 	);
 	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE, ASSET_REGISTRY);
 	private static final SatelliteTileCache SATELLITE_TILE_CACHE = new SatelliteTileCache();
-	private static final RadioClientState RADIO_CLIENT_STATE = new RadioClientState();
 	private static final RadioUdpClient RADIO_UDP_CLIENT = new RadioUdpClient();
 	private static final RadioOpenAlMixer RADIO_AUDIO_MIXER = new RadioOpenAlMixer();
 	private static final MicrophoneCapture MICROPHONE_CAPTURE = new MicrophoneCapture();
 	private static final EquipmentAssetRegistry EQUIPMENT_ASSET_REGISTRY = new EquipmentAssetRegistry();
+	private static final UavAssetRegistry UAV_ASSET_REGISTRY = UavAssetRegistry.shared();
 	private static final MedicalAssetRegistry MEDICAL_ASSET_REGISTRY = new MedicalAssetRegistry();
 	private static final MedicalClientState MEDICAL_CLIENT_STATE = new MedicalClientState();
 	private static final MedicalHintProfile MEDICAL_HINT_PROFILE = MedicalHintProfile.loadDefault();
@@ -145,10 +158,27 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		void open(int jammerId);
 	}
 
+	@FunctionalInterface
+	public interface UavMissionScreenOpener {
+		void open(int launcherId, String mode);
+	}
+
 	private static VehicleRadioScreenOpener vehicleRadioScreenOpener;
 	private static Runnable tacticalRadioScreenOpener;
 	private static EwJammerScreenOpener ewJammerScreenOpener;
+	private static UavMissionScreenOpener uavMissionScreenOpener;
+	private static Consumer<String> uavWorkbenchScreenOpener;
+	private static IntConsumer uavLauncherControlScreenOpener;
 	private static BooleanSupplier tacticalRadioScreenOpenSupplier = () -> false;
+	private static BooleanSupplier uavCameraOrMissionActiveSupplier = () -> false;
+	private static BooleanSupplier uavMissionScreenOpenSupplier = () -> false;
+	private static BooleanSupplier uavWorkbenchScreenOpenSupplier = () -> false;
+	private static BooleanSupplier uavLauncherControlScreenOpenSupplier = () -> false;
+	private static String localPreppedDroneId;
+	private static boolean localPreppedBatteryInstalled;
+	private static String localPreppedPayloadId = "";
+	private static int localPreppedPayloadCount;
+	private static boolean localPreppedFiberSpool;
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
 	private static float lastTrackedVelX;
@@ -248,6 +278,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return WORLD_STATE.weaponState();
 	}
 
+	public static UavAssetRegistry uavAssetRegistry() {
+		return UAV_ASSET_REGISTRY;
+	}
+
 	public static void setVehicleRadioScreenOpener(VehicleRadioScreenOpener opener) {
 		vehicleRadioScreenOpener = opener;
 	}
@@ -266,6 +300,132 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static boolean isTacticalRadioScreenOpen() {
 		return tacticalRadioScreenOpenSupplier.getAsBoolean();
+	}
+
+	public static void setUavCameraOrMissionActiveSupplier(BooleanSupplier supplier) {
+		uavCameraOrMissionActiveSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static boolean isUavCameraOrMissionActive() {
+		return uavCameraOrMissionActiveSupplier.getAsBoolean();
+	}
+
+	public static void setUavMissionScreenOpener(UavMissionScreenOpener opener) {
+		uavMissionScreenOpener = opener;
+	}
+
+	public static void setUavMissionScreenOpenSupplier(BooleanSupplier supplier) {
+		uavMissionScreenOpenSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static boolean isUavMissionScreenOpen() {
+		return uavMissionScreenOpenSupplier.getAsBoolean();
+	}
+
+	public static void openUavMissionScreen(int launcherId, String mode) {
+		if (uavMissionScreenOpener != null) {
+			uavMissionScreenOpener.open(launcherId, mode);
+		}
+	}
+
+	public static void setUavWorkbenchScreenOpener(Consumer<String> opener) {
+		uavWorkbenchScreenOpener = opener;
+	}
+
+	public static void setUavWorkbenchScreenOpenSupplier(BooleanSupplier supplier) {
+		uavWorkbenchScreenOpenSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static boolean isUavWorkbenchScreenOpen() {
+		return uavWorkbenchScreenOpenSupplier.getAsBoolean();
+	}
+
+	public static void openUavWorkbenchScreen(String droneItemId) {
+		if (uavWorkbenchScreenOpener != null && droneItemId != null) {
+			uavWorkbenchScreenOpener.accept(droneItemId);
+		}
+	}
+
+	public static void setUavLauncherControlScreenOpener(IntConsumer opener) {
+		uavLauncherControlScreenOpener = opener;
+	}
+
+	public static void setUavLauncherControlScreenOpenSupplier(BooleanSupplier supplier) {
+		uavLauncherControlScreenOpenSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static boolean isUavLauncherControlScreenOpen() {
+		return uavLauncherControlScreenOpenSupplier.getAsBoolean();
+	}
+
+	public static void openUavLauncherControlScreen(int launcherId) {
+		if (uavLauncherControlScreenOpener != null) {
+			uavLauncherControlScreenOpener.accept(launcherId);
+		}
+	}
+
+	public static void setLocalPreppedDroneConfig(String droneId, boolean batteryInstalled) {
+		setLocalPreppedDroneConfig(droneId, batteryInstalled, "", 0, false);
+	}
+
+	public static void setLocalPreppedDroneConfig(
+		String droneId,
+		boolean batteryInstalled,
+		String payloadId,
+		boolean fiberSpool
+	) {
+		int count = (payloadId != null && !payloadId.isEmpty()) ? 1 : 0;
+		setLocalPreppedDroneConfig(droneId, batteryInstalled, payloadId, count, fiberSpool);
+	}
+
+	public static void setLocalPreppedDroneConfig(
+		String droneId,
+		boolean batteryInstalled,
+		String payloadId,
+		int payloadCount,
+		boolean fiberSpool
+	) {
+		localPreppedDroneId = droneId;
+		localPreppedBatteryInstalled = batteryInstalled;
+		localPreppedPayloadId = payloadId != null ? payloadId : "";
+		localPreppedPayloadCount = localPreppedPayloadId.isEmpty() ? 0 : Math.clamp(payloadCount, 1, 2);
+		localPreppedFiberSpool = fiberSpool;
+	}
+
+	public static void clearLocalPreppedDroneConfig() {
+		localPreppedDroneId = null;
+		localPreppedBatteryInstalled = false;
+		localPreppedPayloadId = "";
+		localPreppedPayloadCount = 0;
+		localPreppedFiberSpool = false;
+	}
+
+	public static String localPreppedDroneId() {
+		return localPreppedDroneId;
+	}
+
+	public static boolean localPreppedBatteryInstalled() {
+		return localPreppedBatteryInstalled;
+	}
+
+	public static String localPreppedPayloadId() {
+		return localPreppedPayloadId;
+	}
+
+	public static int localPreppedPayloadCount() {
+		return localPreppedPayloadCount;
+	}
+
+	public static boolean localPreppedFiberSpool() {
+		return localPreppedFiberSpool;
+	}
+
+	public static boolean isLocalDronePrepped(String droneId) {
+		return droneId != null && droneId.equals(localPreppedDroneId) && localPreppedBatteryInstalled;
+	}
+
+	public static boolean isLocalPumaDepletedOfBattery() {
+		return EquipmentAssetRegistry.ID_RQ20_PUMA.equals(localPreppedDroneId) && !localPreppedBatteryInstalled;
 	}
 
 	public static void openVehicleRadioScreen(int vehicleId, CabRadioStyle style, ScreenAnchor anchor) {
@@ -290,10 +450,21 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	public void onInitializeClient() {
 		registerEquipmentCreativeTab();
 		Sector0Network.register(WORLD_STATE);
-		Sector0WorldRenderer.setFlirActiveSupplier(OPTICS_STATE::isFlirActive);
+		Sector0WorldRenderer.setFlirActiveSupplier(
+			() -> OPTICS_STATE.isFlirActive() || UavCameraState.shared().isFlirActive()
+		);
 		Sector0WorldRenderer.setNvgActiveSupplier(() ->
 			OPTICS_STATE.isNvgActive()
-				|| (WORLD_STATE.localSeat().isEmpty() && WORLD_STATE.weaponState().isInfantryNvgActive())
+				|| (WORLD_STATE.localSeat().isEmpty()
+					&& !UavCameraState.shared().isActive()
+					&& WORLD_STATE.weaponState().isInfantryNvgActive())
+		);
+		setUavCameraOrMissionActiveSupplier(
+			() -> UavCameraState.shared().isActive() || isUavMissionScreenOpen() || isUavWorkbenchScreenOpen()
+		);
+		EquipmentWorldRenderer.setLocalFpvGogglesLoweredSupplier(
+			() -> UavCameraState.shared().isActive()
+				&& UavCameraState.shared().feedMode() == UavCameraState.CameraFeedMode.FPV_CAM
 		);
 		Sector0WorldRenderer.setFirstPersonOpticRoleResolver(OPTICS_STATE::activeFirstPersonOpticRole);
 		Sector0WorldRenderer.setVfxRenderer(VFX_RENDERER);
@@ -321,9 +492,40 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			Minecraft mc = Minecraft.getInstance();
 			return mc != null && mc.gui.screen() instanceof TacticalRadioScreen;
 		});
+		setUavMissionScreenOpener((launcherId, mode) -> {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null) {
+				mc.gui.setScreen(new UavMissionScreen(launcherId, mode));
+			}
+		});
+		setUavMissionScreenOpenSupplier(() -> {
+			Minecraft mc = Minecraft.getInstance();
+			return mc != null && mc.gui.screen() instanceof UavMissionScreen;
+		});
+		setUavWorkbenchScreenOpener(droneId -> {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null && droneId != null) {
+				mc.gui.setScreen(new UavWorkbenchScreen(droneId));
+			}
+		});
+		setUavWorkbenchScreenOpenSupplier(() -> {
+			Minecraft mc = Minecraft.getInstance();
+			return mc != null && mc.gui.screen() instanceof UavWorkbenchScreen;
+		});
+		setUavLauncherControlScreenOpener(launcherId -> {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null) {
+				mc.gui.setScreen(new UavLauncherControlScreen(launcherId));
+			}
+		});
+		setUavLauncherControlScreenOpenSupplier(() -> {
+			Minecraft mc = Minecraft.getInstance();
+			return mc != null && mc.gui.screen() instanceof UavLauncherControlScreen;
+		});
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.OwnTankHologramRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new TacticalRadioPipRenderer());
+		PictureInPictureRendererRegistry.register(ctx -> new UavWorkbenchPipRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new MedicalInspectionPipRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new MagPackingPipRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
@@ -356,6 +558,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
 			stratCam.deactivate();
 			stratCam.clearSavedPlan();
+			UavMissionScreen.clearAllSavedPlans();
+			UavCameraState.shared().reset();
+			UavHudOverlay.clearMatrices();
+			clearLocalPreppedDroneConfig();
 		});
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
 		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
@@ -364,6 +570,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageRadio);
+		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageUav);
+		WORLD_STATE.addApplyListener(EquipmentWorldRenderer::onServerMessage);
+		WORLD_STATE.addApplyListener(msg -> UavCameraState.shared().onServerMessage(msg, WORLD_STATE));
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
 				int entityId = client.player.getId();
@@ -373,6 +582,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			if (client.level != null && !client.isPaused()) {
 				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
+				EquipmentWorldRenderer.tickEffects(0.05f, solidQuery);
 				MEDICAL_CLIENT_STATE.syncFromWorld(WORLD_STATE, System.currentTimeMillis());
 				tickLocalWeaponTimers(client);
 				processWeaponVfxEvents(client, solidQuery);
@@ -436,6 +646,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			RADIO_UDP_CLIENT.close();
 			RADIO_AUDIO_MIXER.clear();
 			Sector0ShaderBridge.close();
+			UavSignalShaderBridge.close();
 			MedicalShaderBridge.close();
 			WeaponShaderBridge.close();
 			SATELLITE_TILE_CACHE.close();
@@ -508,6 +719,22 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		}
 		for (WeaponBulletBounce bounce : WORLD_STATE.drainPendingWeaponBounces()) {
 			MUZZLE_BLAST_POOL.onWeaponBulletBounce(bounce);
+		}
+	}
+
+	public static void onServerMessageUav(ServerMessage msg) {
+		onServerMessageUav(msg, WORLD_STATE);
+	}
+
+	public static void onServerMessageUav(ServerMessage msg, ClientWorldState worldState) {
+		if (msg instanceof UavSpawn spawn
+			&& worldState != null
+			&& localPreppedDroneId != null
+			&& worldState.localPlayerEntityId() != Integer.MIN_VALUE
+			&& spawn.ownerLauncherId() == 0
+			&& spawn.ownerEntityId() == worldState.localPlayerEntityId()
+			&& Objects.equals(spawn.specId(), localPreppedDroneId)) {
+			clearLocalPreppedDroneConfig();
 		}
 	}
 
@@ -608,6 +835,15 @@ public final class Sector0ClientMod implements ClientModInitializer {
 					}
 				}
 			}
+			case MedicalDetailedState det -> {
+				if (det.entityId() == WORLD_STATE.localPlayerEntityId() && det.lifeState() != LifeStateKind.ALIVE) {
+					MICROPHONE_CAPTURE.setTransmitting(false);
+					RADIO_CLIENT_STATE.setLocalPttHeld(false);
+					if (det.lifeState() == LifeStateKind.DEAD) {
+						RADIO_UDP_CLIENT.disconnect();
+					}
+				}
+			}
 			default -> {
 			}
 		}
@@ -617,6 +853,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		boolean alive = client.player != null
 			&& WORLD_STATE.localMedical(client.player.getId())
 				.map(m -> m.lifeState() == LifeStateKind.ALIVE)
+				.orElse(true)
+			&& WORLD_STATE.localDetailedMedical()
+				.map(d -> d.lifeState() == LifeStateKind.ALIVE)
 				.orElse(true);
 		boolean canTx = alive && RADIO_CLIENT_STATE.handheldPresent() && RADIO_CLIENT_STATE.handheldPower();
 		if (!canTx && MICROPHONE_CAPTURE.isTransmitting()) {
@@ -630,8 +869,11 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				RADIO_UDP_CLIENT.sendVoiceFrame(freqKhz, f.pttStartEdge(), f.pttEndEdge(), f.pcm640());
 			}
 		}
-		float worldDuck = AUDIO_ENGINE.concussionAudioMixer().worldDuckGain();
-		RADIO_AUDIO_MIXER.tick(client, RADIO_CLIENT_STATE, WORLD_STATE, ASSET_REGISTRY, RADIO_UDP_CLIENT, worldDuck);
+		float headsetDuck = AUDIO_ENGINE.concussionAudioMixer().worldDuckGain();
+		float worldDuck = AUDIO_ENGINE.effectiveWorldDuckGain();
+		RADIO_AUDIO_MIXER.tick(
+			client, RADIO_CLIENT_STATE, WORLD_STATE, ASSET_REGISTRY, RADIO_UDP_CLIENT, headsetDuck, worldDuck
+		);
 	}
 
 	private static InetAddress resolveServerAddress(Minecraft mc) {
@@ -667,6 +909,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	}
 
 	private static float resolveListenerYawDeg(Minecraft mc) {
+		if (UavCameraState.shared().isActive() && mc != null && mc.player != null) {
+			return mc.player.getYRot();
+		}
 		if (mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null
 			&& mc.gameRenderer.mainCamera().isInitialized()) {
 			return mc.gameRenderer.mainCamera().yRot();

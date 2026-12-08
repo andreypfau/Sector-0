@@ -213,6 +213,11 @@ public final class RadioInteractionResolver {
 		if (worldState == null) {
 			return false;
 		}
+		if (worldState.localDetailedMedical()
+			.filter(m -> m.entityId() == playerEntityId && m.lifeState() != LifeStateKind.ALIVE)
+			.isPresent()) {
+			return true;
+		}
 		return worldState.localMedical(playerEntityId)
 			.map(m -> m.lifeState() != LifeStateKind.ALIVE)
 			.orElse(false);

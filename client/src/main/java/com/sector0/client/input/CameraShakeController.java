@@ -53,6 +53,7 @@ public final class CameraShakeController {
 	private float fovKickAgeS;
 	private float fovKickDurationS;
 	private double timeS;
+	private double uavTimeS;
 	private int kickParity = 1;
 	private float targetInertiaPitchDeg;
 	private float targetInertiaRollDeg;
@@ -375,6 +376,35 @@ public final class CameraShakeController {
 		inertiaRollDeg = 0.0f;
 		inertiaRollVel = 0.0f;
 		gunfireSwayIntensity = 0.0f;
+		timeS = 0.0;
+		uavTimeS = 0.0;
+	}
+
+	/**
+	 * Samples subtle propwash micro-tremor and high-speed aerodynamic dive buffeting for live UAV cameras
+	 * without touching armored-vehicle trauma or motion inertia state.
+	 */
+	public ShakeOffset sampleUavShake(
+		float dtSeconds,
+		float propwashIntensity01,
+		float diveBuffetIntensity01
+	) {
+		float dt = Float.isFinite(dtSeconds) ? Math.clamp(dtSeconds, 0.0f, 0.1f) : 0.0f;
+		float prop = Float.isFinite(propwashIntensity01) ? Math.clamp(propwashIntensity01, 0.0f, 1.0f) : 0.0f;
+		float dive = Float.isFinite(diveBuffetIntensity01) ? Math.clamp(diveBuffetIntensity01, 0.0f, 1.0f) : 0.0f;
+		uavTimeS += dt;
+		if (prop <= 1e-4f && dive <= 1e-4f) {
+			return ShakeOffset.ZERO;
+		}
+		float p = prop * (0.45f + 0.55f * prop);
+		float d = dive * (0.50f + 0.50f * dive);
+		float yawDeg = 0.055f * p * (float) (0.6 * Math.sin(uavTimeS * 53.0 + 0.4) + 0.4 * Math.cos(uavTimeS * 89.0))
+			+ 0.18f * d * (float) (0.65 * Math.sin(uavTimeS * 29.0 + 1.1) + 0.35 * Math.cos(uavTimeS * 47.0));
+		float pitchDeg = 0.075f * p * (float) (0.65 * Math.sin(uavTimeS * 61.0 + 1.3) + 0.35 * Math.sin(uavTimeS * 97.0))
+			+ 0.28f * d * (float) (0.60 * Math.sin(uavTimeS * 34.0 + 2.2) + 0.40 * Math.cos(uavTimeS * 58.0));
+		float rollDeg = 0.110f * p * (float) (0.60 * Math.cos(uavTimeS * 47.0 + 0.7) + 0.40 * Math.sin(uavTimeS * 79.0))
+			+ 0.34f * d * (float) (0.70 * Math.sin(uavTimeS * 26.0 + 0.2) + 0.30 * Math.cos(uavTimeS * 51.0));
+		return new ShakeOffset(yawDeg, pitchDeg, rollDeg);
 	}
 
 	public ShakeOffset sample(float dtSeconds) {

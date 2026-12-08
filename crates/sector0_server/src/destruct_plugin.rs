@@ -4,6 +4,7 @@ use bevy_app::{App, FixedPreUpdate, FixedUpdate, Plugin};
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
 use bevy_ecs::prelude::{IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With, Without};
+use bevy_ecs::system::SystemParam;
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_player::player_network_id;
 use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, send_own_entity_state};
@@ -21,24 +22,32 @@ use mcrs_minecraft_protocol_game::clientbound::ClientboundSetEntityMotion;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::{Access, BlockVolume, Volume};
 use mcrs_voxel::{BlockPos, BlockStateId, SectionPos};
+use sector0_ballistics::{
+    collect_blast_deco_bits, explosion_blast_max_radius_m, resolve_vehicle_blast_splash_with_los,
+};
 use sector0_destruct::{
     BlockStrengthClass, CraterSurfaceMaterial, DecalKind, DestructWorldQuery, ExplosionOptions,
     SectorRestoreJournal, resolve_he_explosion_with_options, resolve_ramming,
 };
-use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState};
+use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState, apply_anatomical_damage};
+use sector0_protocol::limits::MAX_FUEL_FIRE_PATCHES;
 use sector0_protocol::messages::{
-    BlockDecalBatchMsg, BlockDecalEntry, DecalKind as ProtoDecalKind, ServerMessage,
+    BlastWaveEventMsg, BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind,
+    DecalKind as ProtoDecalKind, FuelFirePatchEntry, FuelFirePatchSyncMsg, ServerMessage,
+    VehicleCueKind, VehicleCueMsg,
 };
 
 use crate::add_dimension_scoped_plugin;
+use crate::ballistics_plugin::detach_vehicle_turret;
+use crate::intel_plugin::TacticalIntelState;
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{
     PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_postmortem_corpse_damage,
     is_invulnerable_gamemode,
 };
-use crate::net_bridge::broadcast_sector0;
+use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{RagdollNpc, apply_blast_splash_to_npc};
-use crate::vehicle_plugin::VehicleOccupant;
+use crate::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones};
 
 #[derive(Resource, Default)]
 pub struct SectorRestoreJournalRes(pub SectorRestoreJournal);
@@ -47,6 +56,66 @@ pub struct SectorRestoreJournalRes(pub SectorRestoreJournal);
 /// flushes `BlockSetRequest`, ensuring physics and rays treat them as Air immediately.
 #[derive(Resource, Default)]
 pub struct TickBrokenBlocks(pub HashSet<[i32; 3]>);
+
+pub const DEFAULT_FUEL_FIRE_DURATION_S: f32 = 12.0;
+pub const DEFAULT_FUEL_FIRE_DPS: f32 = 14.0;
+pub const DEFAULT_FUEL_FIRE_RADIUS_M: f32 = 1.65;
+const FUEL_FIRE_TICK_DT_S: f32 = 0.05;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FuelFirePatch {
+    pub id: u32,
+    pub pos: glam::DVec3,
+    pub radius_m: f32,
+    pub remaining_s: f32,
+    pub dps: f32,
+}
+
+#[derive(Resource, Default, Debug, Clone)]
+pub struct ActiveFuelFirePatches {
+    pub patches: Vec<FuelFirePatch>,
+    next_id: u32,
+    just_spawned_ids: HashSet<u32>,
+}
+
+impl ActiveFuelFirePatches {
+    pub fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id.max(1);
+        self.next_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn push_patch(&mut self, patch: FuelFirePatch) {
+        if self.patches.len() >= MAX_FUEL_FIRE_PATCHES
+            && let Some((evict_idx, _)) = self
+                .patches
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.remaining_s.total_cmp(&b.remaining_s))
+        {
+            let removed = self.patches.remove(evict_idx);
+            self.just_spawned_ids.remove(&removed.id);
+        }
+        self.just_spawned_ids.insert(patch.id);
+        self.patches.push(patch);
+    }
+
+    pub fn to_sync_msg(&self) -> FuelFirePatchSyncMsg {
+        FuelFirePatchSyncMsg {
+            patches: self
+                .patches
+                .iter()
+                .take(MAX_FUEL_FIRE_PATCHES)
+                .map(|p| FuelFirePatchEntry {
+                    patch_id: p.id,
+                    pos: p.pos.to_array(),
+                    radius_m: p.radius_m.max(0.0),
+                    remaining_s: p.remaining_s.max(0.0),
+                })
+                .collect(),
+        }
+    }
+}
 
 #[derive(Message, Clone, Copy, Debug)]
 pub struct ExplosionRequest {
@@ -57,6 +126,44 @@ pub struct ExplosionRequest {
     pub blast_radius_m: f32,
     pub max_crater_depth: i32,
     pub exclude_player: Option<Entity>,
+    pub tnt_eq_kg_override: Option<f32>,
+    pub blast_source_kind: u8,
+    pub overpressure_plate_max_mm: f32,
+    pub overpressure_reach_m: f32,
+    pub spawn_fuel_fire_count: u8,
+    pub max_crater_depth_override: Option<i32>,
+}
+
+/// Internal server notification emitted whenever an external `BlastWaveEventMsg` fires,
+/// allowing systems such as UAV operator concussion checks to react in the same tick.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct BlastWaveNotification {
+    pub origin: glam::DVec3,
+    pub tnt_eq_kg: f32,
+    pub dir: glam::Vec3,
+    pub directivity: f32,
+    pub source_kind: u8,
+    pub max_radius_m: f32,
+}
+
+impl Default for ExplosionRequest {
+    fn default() -> Self {
+        Self {
+            center: glam::DVec3::ZERO,
+            in_dir: glam::Vec3::NEG_Y,
+            seed: 0,
+            blast_power: 0.0,
+            blast_radius_m: 0.0,
+            max_crater_depth: 0,
+            exclude_player: None,
+            tnt_eq_kg_override: None,
+            blast_source_kind: 0,
+            overpressure_plate_max_mm: 0.0,
+            overpressure_reach_m: 0.0,
+            spawn_fuel_fire_count: 0,
+            max_crater_depth_override: None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -67,13 +174,22 @@ impl Plugin for Sector0DestructPlugin {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.init_resource::<SectorRestoreJournalRes>();
             sub_app.init_resource::<TickBrokenBlocks>();
+            sub_app.init_resource::<ActiveFuelFirePatches>();
             sub_app.add_message::<ExplosionRequest>();
+            sub_app.add_message::<BlastWaveNotification>();
             sub_app.add_systems(FixedPreUpdate, clear_tick_broken_blocks);
             sub_app.add_systems(
                 FixedUpdate,
-                process_explosions
-                    .in_set(TickSet::Simulate)
-                    .after(crate::ballistics_plugin::step_projectiles),
+                (
+                    process_explosions
+                        .in_set(TickSet::Simulate)
+                        .after(crate::ballistics_plugin::step_projectiles),
+                    step_fuel_fire_patches
+                        .in_set(TickSet::Simulate)
+                        .after(process_explosions)
+                        .before(crate::medical_plugin::step_medical_simulation)
+                        .before(crate::npc_plugin::step_ragdoll_npcs),
+                ),
             );
         });
     }
@@ -417,7 +533,7 @@ type SplashPlayerQuery<'w, 's> = Query<
     (With<Player>, Without<VehicleOccupant>),
 >;
 
-fn count_occluding_voxels(
+pub(crate) fn count_occluding_voxels(
     view: &DimensionView<'_>,
     blocks: &Blocks,
     tick_broken: &HashSet<[i32; 3]>,
@@ -568,6 +684,43 @@ fn resolve_replacement_state(blocks: &Blocks, name: &str) -> Option<BlockStateId
     }
 }
 
+#[derive(SystemParam)]
+pub(crate) struct ExplosionAuxParams<'w, 's> {
+    intel: Option<Res<'w, TacticalIntelState>>,
+    catalog: Option<Res<'w, VehicleCatalog>>,
+    vehicles: Query<'w, 's, (Entity, &'static mut Vehicle)>,
+    seated_players: Query<'w, 's, (Entity, &'static Owner, &'static VehicleOccupant), With<Player>>,
+    fuel_fires: ResMut<'w, ActiveFuelFirePatches>,
+    blast_waves: MessageWriter<'w, BlastWaveNotification>,
+}
+
+fn explosion_hash_unit(seed: u64, salt: u64) -> f64 {
+    let mut x = seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let bits = ((x ^ (x >> 31)) >> 40) as u32;
+    f64::from(bits) / f64::from(1_u32 << 24)
+}
+
+fn find_fuel_fire_surface_y(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: &HashSet<[i32; 3]>,
+    bx: i32,
+    center_y: f64,
+    bz: i32,
+) -> f64 {
+    let cy = center_y.floor() as i32;
+    for by in (cy.saturating_sub(8)..=cy.saturating_add(4)).rev() {
+        if is_block_solid(view, blocks, Some(tick_broken), bx, by, bz)
+            && !is_block_solid(view, blocks, Some(tick_broken), bx, by + 1, bz)
+        {
+            return f64::from(by + 1);
+        }
+    }
+    center_y
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_explosions(
     mut reader: MessageReader<ExplosionRequest>,
@@ -584,6 +737,7 @@ pub(crate) fn process_explosions(
     mut sets: MessageWriter<BlockSetRequest>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut aux: ExplosionAuxParams<'_, '_>,
 ) {
     let Some(blocks) = blocks else {
         reader.clear();
@@ -593,19 +747,29 @@ pub(crate) fn process_explosions(
         reader.clear();
         return;
     };
+    let sessions: Vec<PlayerSession> = all_players.iter().map(|o| o.0).collect();
+    let emitted_tick = aux
+        .intel
+        .as_deref()
+        .map_or(0, TacticalIntelState::server_tick);
     let mut batched_decals = Vec::new();
+    let mut fuel_fires_created = false;
     for req in reader.read() {
         let query = McrsDestructWorldQuery {
             view: &view,
             blocks: &blocks,
             tick_broken: &tick_broken.0,
         };
+        let max_crater_depth = req
+            .max_crater_depth_override
+            .unwrap_or(req.max_crater_depth)
+            .max(0);
         let res = resolve_he_explosion_with_options(
             &query,
             &mut journal.0,
             req.center.to_array(),
             req.blast_power,
-            req.max_crater_depth,
+            max_crater_depth,
             ExplosionOptions {
                 in_dir: req.in_dir.to_array(),
                 seed: req.seed,
@@ -891,6 +1055,266 @@ pub(crate) fn process_explosions(
                 );
             }
         }
+
+        if let Some(tnt_eq_kg) = req.tnt_eq_kg_override.filter(|w| w.is_finite() && *w > 0.0) {
+            if req.center.is_finite() {
+                let max_radius_m = explosion_blast_max_radius_m(tnt_eq_kg);
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+                        origin: req.center.to_array(),
+                        tnt_eq_kg,
+                        dir: [0.0, 1.0, 0.0],
+                        directivity: 0.0,
+                        source_kind: req.blast_source_kind,
+                        max_radius_m,
+                        emitted_tick,
+                    }),
+                );
+                aux.blast_waves.write(BlastWaveNotification {
+                    origin: req.center,
+                    tnt_eq_kg,
+                    dir: glam::Vec3::Y,
+                    directivity: 0.0,
+                    source_kind: req.blast_source_kind,
+                    max_radius_m,
+                });
+            }
+
+            if (tnt_eq_kg >= 5.0 || req.overpressure_plate_max_mm > 0.0)
+                && req.blast_radius_m.is_finite()
+                && req.blast_radius_m > 0.0
+                && let Some(catalog) = aux.catalog.as_deref()
+            {
+                let broadphase = f64::from(req.blast_radius_m) + 12.0;
+                for (veh_entity, mut v) in &mut aux.vehicles {
+                    if !v.chassis.pos.is_finite()
+                        || (v.chassis.pos - req.center).length() > broadphase
+                    {
+                        continue;
+                    }
+                    let Some(spec) = catalog.get(&v.spec_id) else {
+                        continue;
+                    };
+                    let Some(geo) = catalog.geo(&v.spec_id) else {
+                        continue;
+                    };
+                    let bones = compute_vehicle_bones(geo, spec, &v);
+                    let veh_target = v.chassis.pos + glam::DVec3::new(0.0, 1.2, 0.0);
+                    let occluding = count_occluding_voxels(
+                        &view,
+                        &blocks,
+                        &tick_broken.0,
+                        req.center,
+                        veh_target,
+                        3,
+                    );
+                    let los_mult = match occluding {
+                        0 => 1.0_f32,
+                        1 => 0.35_f32,
+                        _ => 0.0_f32,
+                    };
+                    if los_mult <= 0.0 {
+                        continue;
+                    }
+                    let was_on_fire = v.damage.fuel_fire_active;
+                    let outcome = resolve_vehicle_blast_splash_with_los(
+                        spec,
+                        &bones,
+                        &mut v.damage,
+                        req.center,
+                        tnt_eq_kg,
+                        req.blast_radius_m,
+                        req.overpressure_plate_max_mm,
+                        req.overpressure_reach_m,
+                        los_mult,
+                    );
+                    if outcome.overpressure_kpa >= 40.0
+                        && let Some(deco_cubes) = catalog.deco_cubes(&v.spec_id)
+                    {
+                        let deco_bits = collect_blast_deco_bits(
+                            deco_cubes,
+                            v.destroyed_deco_mask,
+                            &bones,
+                            req.center,
+                            (req.blast_radius_m * 0.6).min(7.5),
+                        );
+                        v.destroyed_deco_mask |= deco_bits;
+                    }
+                    if !outcome.era_depleted_plates.is_empty() {
+                        broadcast_sector0(
+                            &mut packets,
+                            sessions.iter().copied(),
+                            &ServerMessage::VehicleCue(VehicleCueMsg {
+                                vehicle_id: v.id,
+                                kind: VehicleCueKind::EraDetonate,
+                                pos: req.center.to_array(),
+                                intensity: 1.0,
+                            }),
+                        );
+                    }
+                    let victim_sessions: Vec<PlayerSession> = aux
+                        .seated_players
+                        .iter()
+                        .filter(|(_, _, occ)| occ.vehicle_entity == veh_entity)
+                        .map(|(_, o, _)| o.0)
+                        .collect();
+                    if outcome.track_broken_now {
+                        broadcast_sector0(
+                            &mut packets,
+                            sessions.iter().copied(),
+                            &ServerMessage::VehicleCue(VehicleCueMsg {
+                                vehicle_id: v.id,
+                                kind: VehicleCueKind::TrackSnap,
+                                pos: req.center.to_array(),
+                                intensity: 1.0,
+                            }),
+                        );
+                        for &vs in &victim_sessions {
+                            send_sector0_to_player(
+                                &mut packets,
+                                vs,
+                                &ServerMessage::VehicleCue(VehicleCueMsg {
+                                    vehicle_id: v.id,
+                                    kind: VehicleCueKind::CrewVoice(CrewVoiceKind::TrackBroken),
+                                    pos: v.chassis.pos.to_array(),
+                                    intensity: 1.0,
+                                }),
+                            );
+                        }
+                    }
+                    if outcome.barrel_damaged_now {
+                        for &vs in &victim_sessions {
+                            send_sector0_to_player(
+                                &mut packets,
+                                vs,
+                                &ServerMessage::VehicleCue(VehicleCueMsg {
+                                    vehicle_id: v.id,
+                                    kind: VehicleCueKind::CrewVoice(CrewVoiceKind::BarrelDamaged),
+                                    pos: v.chassis.pos.to_array(),
+                                    intensity: 1.0,
+                                }),
+                            );
+                        }
+                    }
+                    if !was_on_fire && v.damage.fuel_fire_active {
+                        for &vs in &victim_sessions {
+                            send_sector0_to_player(
+                                &mut packets,
+                                vs,
+                                &ServerMessage::VehicleCue(VehicleCueMsg {
+                                    vehicle_id: v.id,
+                                    kind: VehicleCueKind::CrewVoice(CrewVoiceKind::FireAlert),
+                                    pos: v.chassis.pos.to_array(),
+                                    intensity: 1.0,
+                                }),
+                            );
+                        }
+                    }
+                    if outcome.catastrophic_detonation {
+                        detach_vehicle_turret(&mut v, catalog, &mut packets, &sessions, req.seed);
+                    }
+
+                    let hull_kill = outcome.overpressure_kill
+                        || outcome.thin_armor_breached
+                        || outcome.catastrophic_detonation;
+                    if hull_kill || !outcome.exposed_seat_damage.is_empty() {
+                        let delta = v.chassis.pos - req.center;
+                        let horiz = glam::DVec3::new(delta.x, 0.0, delta.z);
+                        let dir = if horiz.length_squared() > 1e-6 {
+                            horiz.normalize().as_vec3()
+                        } else {
+                            glam::Vec3::Y
+                        };
+                        let impulse = (dir * 4.0 + glam::Vec3::Y * 3.0).to_array();
+                        for (p_entity, _, occ) in &aux.seated_players {
+                            if occ.vehicle_entity != veh_entity {
+                                continue;
+                            }
+                            let seat_is_enclosed = spec
+                                .seats
+                                .iter()
+                                .find(|s| s.id == occ.seat_id)
+                                .is_none_or(|s| s.is_enclosed);
+                            let dmg = if hull_kill {
+                                outcome.crew_blast_damage.max(250.0)
+                            } else if !seat_is_enclosed {
+                                outcome
+                                    .exposed_seat_damage
+                                    .iter()
+                                    .find(|(id, _)| *id == occ.seat_id)
+                                    .map_or(0.0, |(_, d)| *d)
+                            } else {
+                                0.0
+                            };
+                            if dmg > 0.0 {
+                                let dist_m = (v.chassis.pos - req.center).length() as f32;
+                                let overpressure_kpa = if outcome.catastrophic_detonation {
+                                    outcome.overpressure_kpa.max(700.0)
+                                } else {
+                                    outcome.overpressure_kpa
+                                };
+                                let blast_dist_m = if outcome.catastrophic_detonation {
+                                    1.0
+                                } else {
+                                    dist_m
+                                };
+                                med_damage.write(PlayerMedicalDamageEvent {
+                                    player: p_entity,
+                                    hit: AnatomicalHit::default_for(BodyZone::Thorax),
+                                    damage: dmg,
+                                    cause: DamageCause::Blast,
+                                    caliber_mm: 0.0,
+                                    overpressure_kpa,
+                                    blast_dist_m,
+                                    impulse,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if req.spawn_fuel_fire_count > 0 && req.center.is_finite() {
+            let count = usize::from(req.spawn_fuel_fire_count).min(MAX_FUEL_FIRE_PATCHES);
+            for i in 0..count {
+                let salt = (i as u64).wrapping_add(1);
+                let jitter_a = explosion_hash_unit(req.seed, salt * 3 + 1);
+                let jitter_r = explosion_hash_unit(req.seed, salt * 3 + 2);
+                let jitter_rad = explosion_hash_unit(req.seed, salt * 3 + 3) as f32;
+                let angle =
+                    (i as f64 / count as f64) * std::f64::consts::TAU + (jitter_a - 0.5) * 0.65;
+                let dist = 3.5 + jitter_r * 4.0;
+                let px = req.center.x + dist * angle.cos();
+                let pz = req.center.z + dist * angle.sin();
+                let py = find_fuel_fire_surface_y(
+                    &view,
+                    &blocks,
+                    &tick_broken.0,
+                    px.floor() as i32,
+                    req.center.y,
+                    pz.floor() as i32,
+                );
+                let id = aux.fuel_fires.alloc_id();
+                aux.fuel_fires.push_patch(FuelFirePatch {
+                    id,
+                    pos: glam::DVec3::new(px, py, pz),
+                    radius_m: DEFAULT_FUEL_FIRE_RADIUS_M + jitter_rad * 0.35,
+                    remaining_s: DEFAULT_FUEL_FIRE_DURATION_S,
+                    dps: DEFAULT_FUEL_FIRE_DPS,
+                });
+                fuel_fires_created = true;
+            }
+        }
+    }
+    if fuel_fires_created {
+        broadcast_sector0(
+            &mut packets,
+            sessions.iter().copied(),
+            &ServerMessage::FuelFirePatchSync(aux.fuel_fires.to_sync_msg()),
+        );
     }
     if !batched_decals.is_empty() {
         for chunk in batched_decals.chunks(sector0_protocol::limits::MAX_DECAL_BATCH) {
@@ -902,6 +1326,131 @@ pub(crate) fn process_explosions(
                 }),
             );
         }
+    }
+}
+
+type FuelFirePlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Owner,
+        Option<&'static PlayerGameMode>,
+        &'static Transform,
+        &'static PlayerMedical,
+        Option<&'static VehicleOccupant>,
+    ),
+    With<Player>,
+>;
+
+pub(crate) fn step_fuel_fire_patches(
+    mut fuel_fires: ResMut<ActiveFuelFirePatches>,
+    catalog: Option<Res<VehicleCatalog>>,
+    vehicles: Query<&Vehicle>,
+    players: FuelFirePlayerQuery<'_, '_>,
+    mut ragdoll_npcs: Query<&mut RagdollNpc>,
+    mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    if fuel_fires.patches.is_empty() {
+        fuel_fires.just_spawned_ids.clear();
+        return;
+    }
+
+    let dt = FUEL_FIRE_TICK_DT_S;
+    let just_spawned = std::mem::take(&mut fuel_fires.just_spawned_ids);
+
+    // Apply DoT (14 DPS default) to exposed players and living NPCs standing inside active patches.
+    // Enclosed vehicle occupants (`seat.is_enclosed == true`) are strictly immune.
+    for (p_entity, _, gm, tf, med, occ) in &players {
+        if med.0.life_state == LifeState::Dead || is_invulnerable_gamemode(gm) {
+            continue;
+        }
+        let is_enclosed = occ.is_some_and(|o| {
+            let spec_id = vehicles
+                .iter()
+                .find(|v| v.id == o.vehicle_id)
+                .map(|v| v.spec_id.as_str());
+            let spec = spec_id.and_then(|id| catalog.as_deref()?.get(id));
+            spec.and_then(|s| s.seats.iter().find(|sd| sd.id == o.seat_id))
+                .is_none_or(|sd| sd.is_enclosed)
+        });
+        if is_enclosed {
+            continue;
+        }
+        let mut max_dps = 0.0_f32;
+        for patch in &fuel_fires.patches {
+            if just_spawned.contains(&patch.id) {
+                continue;
+            }
+            let dx = tf.translation.x - patch.pos.x;
+            let dz = tf.translation.z - patch.pos.z;
+            let dy = (tf.translation.y - patch.pos.y).abs();
+            let r = f64::from(patch.radius_m);
+            if dx * dx + dz * dz <= r * r && dy <= 1.8 {
+                max_dps = max_dps.max(patch.dps);
+            }
+        }
+        if max_dps > 0.0 {
+            med_damage.write(PlayerMedicalDamageEvent::simple(
+                p_entity,
+                BodyZone::Thorax,
+                max_dps * dt,
+                DamageCause::Fire,
+                [0.0; 3],
+            ));
+        }
+    }
+
+    for mut npc in &mut ragdoll_npcs {
+        if npc.is_dead() {
+            continue;
+        }
+        let mut max_dps = 0.0_f32;
+        for patch in &fuel_fires.patches {
+            if just_spawned.contains(&patch.id) {
+                continue;
+            }
+            let dx = npc.pos.x - patch.pos.x;
+            let dz = npc.pos.z - patch.pos.z;
+            let dy = (npc.pos.y - patch.pos.y).abs();
+            let r = f64::from(patch.radius_m);
+            if dx * dx + dz * dz <= r * r && dy <= 1.8 {
+                max_dps = max_dps.max(patch.dps);
+            }
+        }
+        if max_dps > 0.0 {
+            let outcome = apply_anatomical_damage(
+                &mut npc.medical,
+                AnatomicalHit::default_for(BodyZone::Thorax),
+                max_dps * dt,
+                DamageCause::Fire,
+                0.0,
+                0.0,
+                100.0,
+                0.5,
+            );
+            npc.sync_posture_from_medical();
+            if outcome.life_state == LifeState::Dead {
+                npc.corpse_age_s = 0.0;
+            }
+        }
+    }
+
+    let before_len = fuel_fires.patches.len();
+    for patch in &mut fuel_fires.patches {
+        if !just_spawned.contains(&patch.id) {
+            patch.remaining_s -= dt;
+        }
+    }
+    fuel_fires.patches.retain(|p| p.remaining_s > 1e-4);
+
+    if fuel_fires.patches.len() != before_len {
+        broadcast_sector0(
+            &mut packets,
+            players.iter().map(|(_, o, _, _, _, _)| o.0),
+            &ServerMessage::FuelFirePatchSync(fuel_fires.to_sync_msg()),
+        );
     }
 }
 

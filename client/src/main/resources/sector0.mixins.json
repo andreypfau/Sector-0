@@ -16,6 +16,7 @@
 		"MinecraftMixin",
 		"MouseHandlerMixin",
 		"PostPassMixin",
+		"SoundEngineMixin",
 		"VideoSettingsScreenMixin"
 	],
 	"injectors": {

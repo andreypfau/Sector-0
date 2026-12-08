@@ -35,6 +35,30 @@ pub const EXT_FLAG_EW_JAMMER_MOUNTED: u16 = 1 << 10;
 pub const BLAST_SOURCE_EXPLOSION: u8 = 0;
 pub const BLAST_SOURCE_CANNON_MUZZLE: u8 = 1;
 pub const BLAST_SOURCE_BACKBLAST: u8 = 2;
+pub const BLAST_SOURCE_RATO_LAUNCH: u8 = 3;
+pub const BLAST_SOURCE_SHAHED_DETONATION: u8 = 4;
+pub const BLAST_SOURCE_GRENADE_BLAST: u8 = 5;
+
+/// UAV state bitflags carried in `UavSpawnMsg::flags` and `UavStateEntry::flags`.
+pub const UAV_FLAG_RATO_ATTACHED: u16 = 1 << 0;
+pub const UAV_FLAG_ENGINE_DAMAGED: u16 = 1 << 1;
+pub const UAV_FLAG_WING_LEFT_DESTROYED: u16 = 1 << 2;
+pub const UAV_FLAG_WING_RIGHT_DESTROYED: u16 = 1 << 3;
+pub const UAV_FLAG_ON_FIRE: u16 = 1 << 4;
+pub const UAV_FLAG_FUEL_LEAK: u16 = 1 << 5;
+pub const UAV_FLAG_WARHEAD_ARMED: u16 = 1 << 6;
+pub const UAV_FLAG_FIBER_OPTIC: u16 = 1 << 7;
+pub const UAV_FLAG_OPTICAL_LOCK: u16 = 1 << 8;
+pub const UAV_FLAG_PAYLOAD_ATTACHED: u16 = 1 << 9;
+pub const UAV_FLAG_FLIR_FEED: u16 = 1 << 10;
+pub const UAV_FLAG_EW_DEGRADED: u16 = 1 << 11;
+pub const UAV_FLAG_EW_LOST_LINK: u16 = 1 << 12;
+pub const UAV_FLAG_OPERATOR_LIVE: u16 = 1 << 13;
+pub const UAV_FLAG_ACRO_MODE: u16 = 1 << 14;
+
+/// Pilot input flags carried in `FpvControlInputMsg::flags`.
+pub const FPV_INPUT_FLAG_DETONATE_MANUAL: u8 = 1 << 0;
+pub const FPV_INPUT_FLAG_RTH_REQUEST: u8 = 1 << 1;
 
 /// Armor decal shell style tags carried in `VehicleHitDecalMsg::shell_style`.
 pub const SHELL_STYLE_KINETIC_AP: u8 = 0;
@@ -337,6 +361,54 @@ pub enum VehicleCueKind {
     CrewVoice(CrewVoiceKind),
 }
 
+/// Authoritative UAV flight phase over the wire (`0..=10`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UavFlightPhase {
+    RatoBoost = 0,
+    Climb = 1,
+    Cruise = 2,
+    LoiterOrbit = 3,
+    TerminalDive = 4,
+    BurningSpiral = 5,
+    ManualFpvFlight = 6,
+    ManualHoverRecon = 7,
+    OpticalTerminalLock = 8,
+    FailsafeRthOrHover = 9,
+    HandLaunchClimb = 10,
+}
+
+impl UavFlightPhase {
+    /// Returns the wire discriminant byte (`0..=10`).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+impl TryFrom<u8> for UavFlightPhase {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::RatoBoost),
+            1 => Ok(Self::Climb),
+            2 => Ok(Self::Cruise),
+            3 => Ok(Self::LoiterOrbit),
+            4 => Ok(Self::TerminalDive),
+            5 => Ok(Self::BurningSpiral),
+            6 => Ok(Self::ManualFpvFlight),
+            7 => Ok(Self::ManualHoverRecon),
+            8 => Ok(Self::OpticalTerminalLock),
+            9 => Ok(Self::FailsafeRthOrHover),
+            10 => Ok(Self::HandLaunchClimb),
+            _ => Err(ProtocolError::InvalidTag {
+                field: "flight_phase",
+                value,
+            }),
+        }
+    }
+}
+
 /// Client-to-server messages on `sector0:v1`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMessage {
@@ -351,6 +423,15 @@ pub enum ClientMessage {
     ManualQuadrantInput(ManualQuadrantInputMsg),
     SpotTargetRequest(SpotTargetRequestMsg),
     MapTilesRequest(MapTilesRequestMsg),
+    UavLauncherInteract(UavLauncherInteractMsg),
+    UavLaunchOrder(UavLaunchOrderMsg),
+    UavCommand(UavCommandMsg),
+    ThrowGrenade(ThrowGrenadeMsg),
+    UavEquipmentAction(UavEquipmentActionMsg),
+    FpvControlInput(FpvControlInputMsg),
+    UavGimbalControl(UavGimbalControlMsg),
+    UavPayloadDrop(UavPayloadDropMsg),
+    UavCameraSwitch(UavCameraSwitchMsg),
     RadioDeviceControl(RadioDeviceControlMsg),
     RadioPttState(RadioPttStateMsg),
     EwJammerConfig(EwJammerConfigMsg),
@@ -395,12 +476,22 @@ pub enum ServerMessage {
     BackblastEvent(BackblastEventMsg),
     SpotFeedback(SpotFeedbackMsg),
     MapTileChunk(MapTileChunkMsg),
+    UavLauncherState(UavLauncherStateMsg),
+    UavSpawn(UavSpawnMsg),
+    UavStateBatch(UavStateBatchMsg),
+    UavDespawn(UavDespawnMsg),
     BlastWaveEvent(BlastWaveEventMsg),
+    GrenadeEvent(GrenadeEventMsg),
+    UavDropProjectile(UavDropProjectileMsg),
+    FpvLinkTelemetry(FpvLinkTelemetryMsg),
+    FuelFirePatchSync(FuelFirePatchSyncMsg),
+    FiberFilamentSync(FiberFilamentSyncMsg),
     RadioUdpSession(RadioUdpSessionMsg),
     RadioStateSync(RadioStateSyncMsg),
     RadioSpectrumSnapshot(RadioSpectrumSnapshotMsg),
     RadioScanResult(RadioScanResultMsg),
     EwJammerRadioSync(EwJammerRadioSyncMsg),
+    PeerUavVisualSync(PeerUavVisualSyncMsg),
     MedicalDetailedState(MedicalDetailedStateMsg),
     MedicalInspectSnapshot(MedicalInspectSnapshotMsg),
     MedicalSessionAck(MedicalSessionAckMsg),
@@ -892,7 +983,7 @@ pub struct BlastWaveEventMsg {
     pub dir: [f32; 3],
     /// `0.0` = omnidirectional, `> 0.0` = directional muzzle/backblast factor.
     pub directivity: f32,
-    /// `0 = Explosion`, `1 = CannonMuzzle`, `2 = Backblast`.
+    /// `0 = Explosion`, `1 = CannonMuzzle`, `2 = Backblast`, `3 = RatoLaunch`, `4 = ShahedDetonation`, `5 = GrenadeBlast`.
     pub source_kind: u8,
     pub max_radius_m: f32,
     pub emitted_tick: u32,
@@ -1061,6 +1152,284 @@ pub struct EwJammerEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EwJammerRadioSyncMsg {
     pub jammers: Vec<EwJammerEntry>,
+}
+
+/// Route waypoint entry in `UavLaunchOrderMsg` and `UavSpawnMsg`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UavWaypointEntry {
+    pub x: f64,
+    pub z: f64,
+    pub cruise_alt_m: f32,
+}
+
+/// Infantry interaction with a deployed UAV launcher (`0x0C`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UavLauncherInteractMsg {
+    pub launcher_id: u32,
+    /// `0 = OpenTablet`, `1 = RotateYaw`, `2 = ReloadDrone`, `3 = PackUp`.
+    pub action: u8,
+    pub target_yaw_rad: f32,
+}
+
+/// Flight mission and launch order for a fixed-wing UAV (`0x0D`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UavLaunchOrderMsg {
+    pub launcher_id: u32,
+    pub uav_spec_id: String,
+    /// `0 = DirectDive`, `1 = LoiterOrbit`.
+    pub terminal_mode: u8,
+    pub default_cruise_alt_m: f32,
+    pub dive_angle_deg: f32,
+    pub orbit_radius_m: f32,
+    pub waypoints: Vec<UavWaypointEntry>,
+    pub target_pos: [f64; 3],
+}
+
+/// In-flight command for an active loitering/recon UAV (`0x0E`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UavCommandMsg {
+    pub uav_id: u32,
+    /// `0 = DiveNow`, `1 = Retarget`, `2 = AbortSelfDestruct`.
+    pub action: u8,
+    pub new_target_pos: Option<[f64; 3]>,
+}
+
+/// Infantry hand-thrown frag grenade lifecycle action (`0x0F`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThrowGrenadeMsg {
+    pub grenade_id: String,
+    /// `0 = StartPinPull`, `1 = StartCook`, `2 = ThrowHigh`, `3 = ThrowUnderhand`, `4 = CancelPin`.
+    pub action: u8,
+    pub eye_pos: [f64; 3],
+    pub throw_dir: [f32; 3],
+}
+
+/// On-foot UAV, launcher, thrown EW jammer, recovery, and 3D workbench loadout action (`0x10`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UavEquipmentActionMsg {
+    /// `0 = ThrowEwJammer`, `1 = PlaceLauncher`, `2 = HandLaunchPuma`, `3 = LaunchQuad`, `4 = RecoverUav`, `5 = ConfigureDroneLoadout`.
+    pub action: u8,
+    pub target_uav_id: u32,
+    pub eye_pos: [f64; 3],
+    pub look_dir: [f32; 3],
+    pub drone_id: String,
+    pub battery_installed: bool,
+    pub payload_id: String,
+    pub fiber_spool: bool,
+}
+
+/// High-frequency pilot control input for FPV, Mavic 3T, and manual Lancet-3 dive (`0x11`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FpvControlInputMsg {
+    pub uav_id: u32,
+    pub seq: u32,
+    /// `0 = Stabilized`, `1 = Acro`, `2 = HoverRecon`.
+    pub flight_mode: u8,
+    pub throttle: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub yaw: f32,
+    pub cam_tilt_deg: f32,
+    /// `bit 0 = detonate_manual`, `bit 1 = rth_request`.
+    pub flags: u8,
+}
+
+/// Gimbal, zoom, FLIR, ground lock, nadir, optical lock, and LRF laser control (`0x12`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UavGimbalControlMsg {
+    pub uav_id: u32,
+    pub gimbal_yaw_rad: f32,
+    pub gimbal_pitch_rad: f32,
+    /// `0..=3`.
+    pub zoom_index: u8,
+    /// `0 = Normal`, `1 = Nvg`, `2 = Flir`.
+    pub sensor_mode: u8,
+    /// `0 = Update`, `1 = ToggleGroundLock`, `2 = ToggleNadir`, `3 = RequestOpticalLock`, `4 = ClearOpticalLock`, `5 = LrfLaserPing`.
+    pub action: u8,
+}
+
+/// Mavic 3T ordnance drop release command (`0x13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UavPayloadDropMsg {
+    pub uav_id: u32,
+    /// `0..=1`.
+    pub slot_index: u8,
+}
+
+/// Live UAV camera feed enter, exit, and cycle command (`0x14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UavCameraSwitchMsg {
+    /// `0 = EnterFeed`, `1 = ExitFeed`, `2 = CycleNext`, `3 = CyclePrev`.
+    pub action: u8,
+    pub uav_id: u32,
+}
+
+/// Authoritative field UAV launcher state sync (`0x17`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UavLauncherStateMsg {
+    pub launcher_id: u32,
+    pub team_id: u8,
+    pub spec_id: String,
+    pub pos: [f64; 3],
+    pub yaw_rad: f32,
+    /// `0 = Armed`, `1 = Firing`, `2 = Reloading`, `3 = Empty`, `4 = Despawned`.
+    pub state: u8,
+    pub reload_progress: f32,
+    pub reserve_drones: u8,
+}
+
+/// Authoritative UAV spawn broadcast (`0x18`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UavSpawnMsg {
+    pub uav_id: u32,
+    pub owner_launcher_id: u32,
+    pub owner_entity_id: u32,
+    pub team_id: u8,
+    pub spec_id: String,
+    pub payload_id: String,
+    pub flags: u16,
+    pub pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    /// `0 = DirectDive`, `1 = LoiterOrbit`.
+    pub terminal_mode: u8,
+    pub orbit_radius_m: f32,
+    pub waypoints: Vec<UavWaypointEntry>,
+    pub target_pos: [f64; 3],
+}
+
+/// Single UAV kinematic snapshot entry inside `UavStateBatchMsg`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UavStateEntry {
+    pub uav_id: u32,
+    pub pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    pub elevon_left_rad: f32,
+    pub elevon_right_rad: f32,
+    pub gimbal_yaw_rad: f32,
+    pub gimbal_pitch_rad: f32,
+    pub prop_rpm: f32,
+    pub flight_phase: UavFlightPhase,
+    pub flags: u16,
+    pub remaining_fuel_s: f32,
+    pub active_waypoint_idx: u8,
+}
+
+/// Batched UAV state telemetry snapshot (`0x19`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UavStateBatchMsg {
+    pub entries: Vec<UavStateEntry>,
+}
+
+/// Authoritative UAV despawn / detonation / recovery notification (`0x1A`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UavDespawnMsg {
+    pub uav_id: u32,
+    /// `0 = ImpactDetonation`, `1 = AirburstWarheadHit`, `2 = CrashDetonation`, `3 = FuelExhausted`, `4 = Despawned`, `5 = Recovered`.
+    pub reason: u8,
+    pub pos: [f64; 3],
+    pub normal: [f32; 3],
+    pub hit_vehicle_id: Option<u32>,
+    pub warhead_detonated: bool,
+}
+
+/// Authoritative infantry grenade lifecycle and bounce event (`0x1C`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrenadeEventMsg {
+    pub grenade_entity_id: u32,
+    pub thrower_entity_id: u32,
+    pub grenade_id: String,
+    /// `0 = PinPulled`, `1 = SpoonPopped`, `2 = SpawnThrown`, `3 = Bounce`, `4 = Detonate`, `5 = Despawn`, `6 = PinCancelled`.
+    pub event_kind: u8,
+    pub pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub normal: [f32; 3],
+    pub remaining_fuze_s: f32,
+}
+
+/// Drone-dropped munition release / detonation event (`0x1D`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UavDropProjectileMsg {
+    pub drop_id: u32,
+    pub source_uav_id: u32,
+    pub ordnance_id: String,
+    /// `0 = Released`, `1 = ImpactDetonate`, `2 = AirburstDetonate`.
+    pub event_kind: u8,
+    pub pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub remaining_fuze_s: f32,
+}
+
+/// Personal operator UAV RF/fiber/HUD telemetry (`0x1E`). `uav_id = 0` forces camera detach.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FpvLinkTelemetryMsg {
+    pub uav_id: u32,
+    /// `0 = None`, `1 = AnalogFpv`, `2 = DigitalHd`, `3 = LancetCam`.
+    pub signal_mode: u8,
+    pub link_q: f32,
+    pub jammer_intensity: f32,
+    pub fiber_optic: bool,
+    pub fiber_used_m: f32,
+    pub fiber_max_m: f32,
+    pub fiber_tension_01: f32,
+    pub battery_ratio: f32,
+    pub agl_altitude_m: f32,
+    pub drop_fall_time_s: f32,
+    pub optical_lock_vehicle_id: u32,
+    pub optical_lock_world_pos: [f64; 3],
+    pub remaining_drops: u8,
+    pub loaded_payload_id: String,
+}
+
+/// Active residual fuel fire patch entry inside `FuelFirePatchSyncMsg`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FuelFirePatchEntry {
+    pub patch_id: u32,
+    pub pos: [f64; 3],
+    pub radius_m: f32,
+    pub remaining_s: f32,
+}
+
+/// Snapshot of active residual burning fuel patches (`0x1F`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FuelFirePatchSyncMsg {
+    pub patches: Vec<FuelFirePatchEntry>,
+}
+
+/// Fiber-optic spool filament polyline sync (`0x20`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FiberFilamentSyncMsg {
+    pub uav_id: u32,
+    pub snapped: bool,
+    pub total_length_m: f32,
+    pub nodes: Vec<[f32; 3]>,
+}
+
+/// Third-person equipment and grenade visual state entry for a nearby peer player.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerUavVisualEntry {
+    pub entity_id: u32,
+    pub held_item_id: String,
+    pub goggles_worn: bool,
+    pub goggles_down: bool,
+    pub operator_live: bool,
+    pub stick_left_x: f32,
+    pub stick_left_y: f32,
+    pub stick_right_x: f32,
+    pub stick_right_y: f32,
+    pub grenade_pin_pulled: bool,
+    pub grenade_spoon_popped: bool,
+}
+
+/// Batch of third-person UAV operator and grenade visual states (`0x26`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerUavVisualSyncMsg {
+    pub peers: Vec<PeerUavVisualEntry>,
 }
 
 /// Wire DTO for a single localized wound on a 3D body zone.

@@ -313,7 +313,8 @@ final class Sector0AudioEngineTest {
 			Sector0AudioEngine.TIRES_ROLL,
 			Sector0AudioEngine.TIRE_BLOWOUT,
 			Sector0AudioEngine.SPOT_HIT,
-			Sector0AudioEngine.SPOT_MISS
+			Sector0AudioEngine.SPOT_MISS,
+			Sector0AudioEngine.UI_UAV_LAUNCH_BEEP
 		};
 		for (SoundEvent ev : phase5Events) {
 			assertNotNull(ev);

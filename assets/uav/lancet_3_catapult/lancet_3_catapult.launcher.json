@@ -1,0 +1,50 @@
+{
+  "id": "lancet_3_catapult",
+  "display_name": "Lancet-3 Folding Elastic Catapult",
+  "nation": "ru",
+  "units_per_meter": 16,
+  "uav_id": "lancet_3",
+  "is_enclosed_armor": false,
+  "model": {
+    "geo": "lancet_3_catapult.geo.json",
+    "texture": "lancet_3_catapult.png",
+    "animation_preview": "lancet_3_catapult.animation.json",
+    "geometry_id": "geometry.lancet_3_catapult",
+    "dimensions_u": [35.0, 17.1, 16.3],
+    "bones": {
+      "root": "root",
+      "base_tripod": "base_tripod",
+      "rail_assembly": "rail_assembly",
+      "drone_mount": "drone_mount"
+    },
+    "rail_pivot_u": [0.0, 9.0, 9.0],
+    "rail_pitch_deg": 22.0,
+    "rail_bedrock_rotation_deg": [-22.0, 0.0, 0.0],
+    "drone_mount_local_pivot_u": [0.0, 11.75, -1.5],
+    "drone_mount_world_pos_u": [0.0, 15.48, 0.30],
+    "drone_mount_world_pos_m": [0.0, 0.968, 0.018],
+    "rail_slide_length_m": 1.85,
+    "rail_slide_length_u": 29.6,
+    "rail_slide_duration_s": 0.22
+  },
+  "operation": {
+    "interact_range_m": 3.5,
+    "tablet_remote_range_m": 15.0,
+    "max_slope_deg": 15.0,
+    "clear_forward_m": 6.0,
+    "clear_rear_m": 1.5,
+    "yaw_step_deg": 15.0,
+    "yaw_rotate_time_s": 1.5,
+    "auto_turn_tolerance_deg": 35.0,
+    "reload_time_s": 6.0,
+    "deploy_time_s": 3.0,
+    "field_ammo_capacity": 2,
+    "hp": 80.0
+  },
+  "backblast": null,
+  "audio": {
+    "launch_beep": "sector0:ui.uav_launch_beep",
+    "rato_launch": null,
+    "catapult_launch": "sector0:uav.catapult_launch"
+  }
+}

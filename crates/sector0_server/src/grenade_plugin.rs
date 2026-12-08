@@ -1,0 +1,1332 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use bevy_app::{App, FixedUpdate, Plugin};
+use bevy_ecs::entity::Entity;
+use bevy_ecs::message::{MessageReader, MessageWriter};
+use bevy_ecs::prelude::{IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With};
+use bevy_ecs::system::SystemParam;
+use glam::{DVec3, Vec3};
+use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_engine_item::{Selected, Slots};
+use mcrs_minecraft_engine_player::player_network_id;
+use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_world::entity::physics::Transform;
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
+use mcrs_minecraft_engine_world::tick::TickSet;
+use mcrs_minecraft_engine_world::world::dimension::Dimension;
+use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_item_component::{Count, CustomData};
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::BlockPos;
+use sector0_ballistics::trace_armor_layers;
+use sector0_data::geo::{GeoModel, is_destructible_deco_cube};
+use sector0_data::uav::{OrdnanceKind, OrdnanceSpec, parse_ordnance_spec};
+use sector0_data::vehicle::VehicleSpec;
+use sector0_medical::LifeState;
+use sector0_protocol::messages::{
+    BLAST_SOURCE_GRENADE_BLAST, ClientMessage, GrenadeEventMsg, ServerMessage, ThrowGrenadeMsg,
+};
+
+use crate::add_dimension_scoped_plugin;
+use crate::ballistics_plugin::{CustomFragmentBurst, PendingFragmentBursts};
+use crate::destruct_plugin::{ExplosionRequest, TickBrokenBlocks, raycast_voxels};
+use crate::equipment_items::{
+    ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_M67_FRAG_GRENADE, OFFHAND_SLOT,
+    consume_equipment_item_with_overlay, player_count_item_with_overlay,
+    stack_equipment_id_from_custom_data,
+};
+use crate::intel_plugin::TEAM_FRIENDLY;
+use crate::medical_plugin::PlayerMedical;
+use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0};
+use crate::vehicle_plugin::{
+    NextIds, Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones,
+};
+
+pub const GRENADE_ACTION_START_PIN_PULL: u8 = 0;
+pub const GRENADE_ACTION_START_COOK: u8 = 1;
+pub const GRENADE_ACTION_THROW_HIGH: u8 = 2;
+pub const GRENADE_ACTION_THROW_UNDERHAND: u8 = 3;
+pub const GRENADE_ACTION_CANCEL_PIN: u8 = 4;
+
+pub const GRENADE_EVENT_PIN_PULLED: u8 = 0;
+pub const GRENADE_EVENT_SPOON_POPPED: u8 = 1;
+pub const GRENADE_EVENT_SPAWN_THROWN: u8 = 2;
+pub const GRENADE_EVENT_BOUNCE: u8 = 3;
+pub const GRENADE_EVENT_DETONATE: u8 = 4;
+pub const GRENADE_EVENT_DESPAWN: u8 = 5;
+pub const GRENADE_EVENT_PIN_CANCELLED: u8 = 6;
+
+pub const GRENADE_RADIUS_M: f64 = 0.06;
+pub const GRENADE_RESTITUTION: f32 = 0.34;
+pub const GRENADE_FRICTION_HARD: f32 = 0.24;
+pub const GRENADE_FRICTION_SOFT: f32 = 0.52;
+
+const FIXED_TICK_DT_S: f32 = 0.05;
+const GRENADE_GRAVITY_MPS2: f32 = 9.81;
+const GRENADE_BOUNCE_EVENT_MIN_VN_MPS: f32 = 1.2;
+const GRENADE_EYE_TOLERANCE_M: f64 = 2.5;
+const GRENADE_HIGH_THROW_LOFT_RAD: f32 = 5.0_f32.to_radians();
+const FUZE_DETONATE_EPS_S: f32 = 1e-4;
+const DEFAULT_HIGH_THROW_MPS: f32 = 19.5;
+const DEFAULT_UNDERHAND_THROW_MPS: f32 = 9.2;
+
+const M67_SPEC_FALLBACK: &str =
+    include_str!("../../../assets/ordnance/m67_frag_grenade/m67_frag_grenade.ordnance.json");
+const F1_SPEC_FALLBACK: &str =
+    include_str!("../../../assets/ordnance/f1_frag_grenade/f1_frag_grenade.ordnance.json");
+
+#[derive(Resource, Clone, Debug)]
+pub struct OrdnanceCatalog {
+    entries: HashMap<String, OrdnanceSpec>,
+}
+
+impl OrdnanceCatalog {
+    pub fn load_default() -> Self {
+        let mut entries = HashMap::new();
+        let root = [
+            PathBuf::from("assets/ordnance"),
+            PathBuf::from("../../assets/ordnance"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/ordnance"),
+        ]
+        .into_iter()
+        .find(|p| p.is_dir());
+
+        if let Some(root) = root
+            && let Ok(read_dir) = std::fs::read_dir(&root)
+        {
+            for dir_entry in read_dir.flatten() {
+                let path = dir_entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let spec_path = path.join(format!("{dir_name}.ordnance.json"));
+                if !spec_path.is_file() {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read_to_string(&spec_path)
+                    && let Ok(spec) = parse_ordnance_spec(&raw)
+                {
+                    entries.insert(spec.id.clone(), spec);
+                }
+            }
+        }
+
+        for fallback in [M67_SPEC_FALLBACK, F1_SPEC_FALLBACK] {
+            if let Ok(spec) = parse_ordnance_spec(fallback) {
+                entries.entry(spec.id.clone()).or_insert(spec);
+            }
+        }
+
+        Self { entries }
+    }
+
+    pub fn get(&self, id: &str) -> Option<&OrdnanceSpec> {
+        self.entries.get(id)
+    }
+
+    pub fn available_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HandGrenadePhase {
+    PinPulled,
+    Cooking { remaining_fuze_s: f32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct HeldGrenadeState {
+    pub grenade_id: String,
+    pub thrower_net_id: u32,
+    pub team_id: u8,
+    pub last_pos: DVec3,
+    pub last_look_dir: Vec3,
+    pub phase: HandGrenadePhase,
+}
+
+/// Authoritative per-player in-hand grenade pin/cook state.
+#[derive(Resource, Default, Debug)]
+pub struct PlayerGrenadeHands(pub HashMap<Entity, HeldGrenadeState>);
+
+/// Active in-flight or resting live frag grenade stepped at 20 Hz.
+#[derive(Debug, Clone)]
+pub struct ActiveGrenade {
+    pub id: u32,
+    pub thrower_entity: Option<Entity>,
+    pub thrower_net_id: u32,
+    pub team_id: u8,
+    pub grenade_id: String,
+    pub pos: DVec3,
+    pub vel: Vec3,
+    pub remaining_fuze_s: f32,
+    pub last_surface_normal: Vec3,
+    pub resting: bool,
+}
+
+/// Active live grenades in the dimension world.
+#[derive(Resource, Default, Debug)]
+pub struct ActiveGrenades(pub Vec<ActiveGrenade>);
+
+#[derive(Clone, Default)]
+pub struct Sector0GrenadePlugin;
+
+impl Plugin for Sector0GrenadePlugin {
+    fn build(&self, app: &mut App) {
+        add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
+            sub_app.insert_resource(OrdnanceCatalog::load_default());
+            sub_app.init_resource::<PlayerGrenadeHands>();
+            sub_app.init_resource::<ActiveGrenades>();
+            sub_app.add_systems(
+                FixedUpdate,
+                (process_grenade_packets, step_grenades)
+                    .chain()
+                    .in_set(TickSet::Simulate)
+                    .after(crate::vehicle_plugin::step_vehicles)
+                    .before(crate::ballistics_plugin::spawn_fragment_bursts),
+            );
+            sub_app.add_systems(
+                FixedUpdate,
+                drop_cooked_grenades_on_incapacitation
+                    .in_set(TickSet::Simulate)
+                    .after(crate::medical_plugin::step_medical_simulation)
+                    .before(crate::ew_jammer_plugin::step_ew_jammers),
+            );
+        });
+    }
+}
+
+type GrenadePlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Owner,
+        &'static Transform,
+        Option<&'static VehicleOccupant>,
+        Option<&'static PlayerMedical>,
+        Option<&'static Slots>,
+        Option<&'static Selected>,
+    ),
+    With<Player>,
+>;
+
+#[derive(SystemParam)]
+struct GrenadePacketContext<'w, 's> {
+    ordnance: Res<'w, OrdnanceCatalog>,
+    vehicle_catalog: Res<'w, VehicleCatalog>,
+    vehicles: Query<'w, 's, &'static Vehicle>,
+    custom_data: Query<'w, 's, &'static CustomData>,
+    counts: Query<'w, 's, &'static Count>,
+    next_ids: ResMut<'w, NextIds>,
+    packets: MessageWriter<'w, OutboundPlayerPacket>,
+}
+
+fn canonical_grenade_id(raw: &str) -> Option<&'static str> {
+    match raw {
+        ITEM_ID_M67_FRAG_GRENADE => Some(ITEM_ID_M67_FRAG_GRENADE),
+        ITEM_ID_F1_FRAG_GRENADE => Some(ITEM_ID_F1_FRAG_GRENADE),
+        _ => None,
+    }
+}
+
+fn grenade_fuze_s(spec: &OrdnanceSpec) -> f32 {
+    spec.fuze_time_s
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .unwrap_or(4.0)
+}
+
+fn player_hand_drop_pos(tf: &Transform) -> DVec3 {
+    DVec3::new(tf.translation.x, tf.translation.y + 1.15, tf.translation.z)
+}
+
+fn player_eye_pos(tf: &Transform) -> DVec3 {
+    DVec3::new(tf.translation.x, tf.translation.y + 1.62, tf.translation.z)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_grenade_event(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    grenade_entity_id: u32,
+    thrower_entity_id: u32,
+    grenade_id: &str,
+    event_kind: u8,
+    pos: DVec3,
+    vel: Vec3,
+    normal: Vec3,
+    remaining_fuze_s: f32,
+) {
+    let safe_pos = if pos.is_finite() {
+        pos.to_array()
+    } else {
+        [0.0; 3]
+    };
+    let safe_vel = if vel.is_finite() {
+        vel.to_array()
+    } else {
+        [0.0; 3]
+    };
+    let safe_normal = if normal.is_finite() && normal.length_squared() > 1e-8 {
+        normal.normalize().to_array()
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    broadcast_sector0(
+        packets,
+        sessions.iter().copied(),
+        &ServerMessage::GrenadeEvent(GrenadeEventMsg {
+            grenade_entity_id,
+            thrower_entity_id,
+            grenade_id: grenade_id.to_owned(),
+            event_kind,
+            pos: safe_pos,
+            vel: safe_vel,
+            normal: safe_normal,
+            remaining_fuze_s: if remaining_fuze_s.is_finite() {
+                remaining_fuze_s.max(0.0)
+            } else {
+                0.0
+            },
+        }),
+    );
+}
+
+fn preferred_slot_for_grenade(
+    slots: &Slots,
+    selected: Option<&Selected>,
+    custom_data: &Query<&CustomData>,
+    grenade_id: &str,
+) -> Option<u16> {
+    if let Some(sel) = selected.filter(|s| s.0 < 9)
+        && let Some(stack) = slots.get(usize::from(sel.0))
+        && custom_data
+            .get(stack)
+            .ok()
+            .and_then(stack_equipment_id_from_custom_data)
+            == Some(grenade_id)
+    {
+        return Some(u16::from(sel.0));
+    }
+    if let Some(stack) = slots.get(OFFHAND_SLOT)
+        && custom_data
+            .get(stack)
+            .ok()
+            .and_then(stack_equipment_id_from_custom_data)
+            == Some(grenade_id)
+    {
+        return Some(OFFHAND_SLOT as u16);
+    }
+    None
+}
+
+fn apply_throw_loft(dir: Vec3, loft_rad: f32) -> Vec3 {
+    let d = dir.normalize_or_zero();
+    if d.length_squared() <= 1e-8 {
+        return Vec3::NEG_Z;
+    }
+    let horiz = (d.x * d.x + d.z * d.z).sqrt();
+    if horiz < 0.08 {
+        return d;
+    }
+    (d + Vec3::Y * (loft_rad.tan() * horiz)).normalize_or(d)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consume_one_grenade_in_tick(
+    player: Entity,
+    grenade_id: &'static str,
+    slots: &Slots,
+    selected: Option<&Selected>,
+    custom_data: &Query<&CustomData>,
+    counts: &Query<&Count>,
+    stack_remaining: &mut HashMap<Entity, u8>,
+    commands: &mut bevy_ecs::prelude::Commands,
+) -> bool {
+    let pref = preferred_slot_for_grenade(slots, selected, custom_data, grenade_id);
+    consume_equipment_item_with_overlay(
+        player,
+        grenade_id,
+        1,
+        pref,
+        slots,
+        custom_data,
+        counts,
+        stack_remaining,
+        commands,
+    )
+}
+
+fn process_grenade_packets(
+    mut reader: MessageReader<Sector0ClientPacket>,
+    mut hands: ResMut<PlayerGrenadeHands>,
+    mut active: ResMut<ActiveGrenades>,
+    players: GrenadePlayerQuery<'_, '_>,
+    mut ctx: GrenadePacketContext<'_, '_>,
+    mut commands: bevy_ecs::prelude::Commands,
+) {
+    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _, _, _, _)| o.0).collect();
+    let mut stack_remaining: HashMap<Entity, u8> = HashMap::new();
+
+    for pkt in reader.read() {
+        let ClientMessage::ThrowGrenade(msg) = &pkt.message else {
+            continue;
+        };
+        handle_throw_grenade_packet(
+            pkt.entity,
+            msg,
+            &sessions,
+            &mut hands,
+            &mut active,
+            &players,
+            &mut ctx,
+            &mut stack_remaining,
+            &mut commands,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_throw_grenade_packet(
+    player: Entity,
+    msg: &ThrowGrenadeMsg,
+    sessions: &[PlayerSession],
+    hands: &mut PlayerGrenadeHands,
+    active: &mut ActiveGrenades,
+    players: &GrenadePlayerQuery<'_, '_>,
+    ctx: &mut GrenadePacketContext<'_, '_>,
+    stack_remaining: &mut HashMap<Entity, u8>,
+    commands: &mut bevy_ecs::prelude::Commands,
+) {
+    let Some(canonical) = canonical_grenade_id(&msg.grenade_id) else {
+        return;
+    };
+    let Some(spec) = ctx
+        .ordnance
+        .get(canonical)
+        .filter(|s| s.kind == OrdnanceKind::FragGrenade)
+    else {
+        return;
+    };
+    let Ok((_, owner, tf, occ, med, slots, selected)) = players.get(player) else {
+        return;
+    };
+    if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+        return;
+    }
+    if let Some(occ) = occ {
+        let is_enclosed = ctx
+            .vehicles
+            .get(occ.vehicle_entity)
+            .ok()
+            .and_then(|v| ctx.vehicle_catalog.get(&v.spec_id))
+            .and_then(|vspec| vspec.seats.iter().find(|s| s.id == occ.seat_id))
+            .is_none_or(|s| s.is_enclosed);
+        if is_enclosed {
+            return;
+        }
+    }
+    let Some(slots) = slots else {
+        return;
+    };
+
+    let eye = DVec3::from_array(msg.eye_pos);
+    let throw_raw = Vec3::from_array(msg.throw_dir);
+    if !eye.is_finite() || !throw_raw.is_finite() {
+        return;
+    }
+    let server_eye = player_eye_pos(tf);
+    let eye_ok = eye.distance(server_eye) <= GRENADE_EYE_TOLERANCE_M
+        || occ
+            .and_then(|o| ctx.vehicles.get(o.vehicle_entity).ok())
+            .is_some_and(|v| eye.distance(v.chassis.pos) <= 4.5);
+    if !eye_ok {
+        return;
+    }
+
+    let net_id = player_network_id(owner.0) as u32;
+    let full_fuze = grenade_fuze_s(spec);
+
+    match msg.action {
+        GRENADE_ACTION_START_PIN_PULL => {
+            if hands.0.contains_key(&player) {
+                return;
+            }
+            let available = player_count_item_with_overlay(
+                slots,
+                &ctx.custom_data,
+                &ctx.counts,
+                canonical,
+                stack_remaining,
+            );
+            if available == 0 {
+                return;
+            }
+            let look = throw_raw.normalize_or(Vec3::NEG_Z);
+            hands.0.insert(
+                player,
+                HeldGrenadeState {
+                    grenade_id: canonical.to_owned(),
+                    thrower_net_id: net_id,
+                    team_id: TEAM_FRIENDLY,
+                    last_pos: player_hand_drop_pos(tf),
+                    last_look_dir: look,
+                    phase: HandGrenadePhase::PinPulled,
+                },
+            );
+            emit_grenade_event(
+                &mut ctx.packets,
+                sessions,
+                0,
+                net_id,
+                canonical,
+                GRENADE_EVENT_PIN_PULLED,
+                eye,
+                Vec3::ZERO,
+                Vec3::Y,
+                full_fuze,
+            );
+        }
+        GRENADE_ACTION_CANCEL_PIN => {
+            let Some(held) = hands.0.get(&player) else {
+                return;
+            };
+            if held.grenade_id != canonical || held.phase != HandGrenadePhase::PinPulled {
+                return;
+            }
+            hands.0.remove(&player);
+            emit_grenade_event(
+                &mut ctx.packets,
+                sessions,
+                0,
+                net_id,
+                canonical,
+                GRENADE_EVENT_PIN_CANCELLED,
+                eye,
+                Vec3::ZERO,
+                Vec3::Y,
+                full_fuze,
+            );
+        }
+        GRENADE_ACTION_START_COOK => {
+            let is_pin_pulled = hands.0.get(&player).is_some_and(|h| {
+                h.grenade_id == canonical && h.phase == HandGrenadePhase::PinPulled
+            });
+            if !is_pin_pulled {
+                return;
+            }
+            if !consume_one_grenade_in_tick(
+                player,
+                canonical,
+                slots,
+                selected,
+                &ctx.custom_data,
+                &ctx.counts,
+                stack_remaining,
+                commands,
+            ) {
+                hands.0.remove(&player);
+                return;
+            }
+            if let Some(held) = hands.0.get_mut(&player) {
+                held.last_pos = player_hand_drop_pos(tf);
+                held.phase = HandGrenadePhase::Cooking {
+                    remaining_fuze_s: full_fuze,
+                };
+            }
+            emit_grenade_event(
+                &mut ctx.packets,
+                sessions,
+                0,
+                net_id,
+                canonical,
+                GRENADE_EVENT_SPOON_POPPED,
+                eye,
+                Vec3::ZERO,
+                Vec3::Y,
+                full_fuze,
+            );
+        }
+        GRENADE_ACTION_THROW_HIGH | GRENADE_ACTION_THROW_UNDERHAND => {
+            if throw_raw.length_squared() <= 1e-8 {
+                return;
+            }
+            let Some(held) = hands.0.get(&player).cloned() else {
+                return;
+            };
+            if held.grenade_id != canonical {
+                return;
+            }
+            let remaining_fuze_s = match held.phase {
+                HandGrenadePhase::PinPulled => {
+                    if !consume_one_grenade_in_tick(
+                        player,
+                        canonical,
+                        slots,
+                        selected,
+                        &ctx.custom_data,
+                        &ctx.counts,
+                        stack_remaining,
+                        commands,
+                    ) {
+                        hands.0.remove(&player);
+                        return;
+                    }
+                    emit_grenade_event(
+                        &mut ctx.packets,
+                        sessions,
+                        0,
+                        net_id,
+                        canonical,
+                        GRENADE_EVENT_SPOON_POPPED,
+                        eye,
+                        Vec3::ZERO,
+                        Vec3::Y,
+                        full_fuze,
+                    );
+                    full_fuze
+                }
+                HandGrenadePhase::Cooking { remaining_fuze_s } => remaining_fuze_s.max(0.0),
+            };
+            hands.0.remove(&player);
+
+            let raw_dir = throw_raw.normalize();
+            let (dir, speed) = if msg.action == GRENADE_ACTION_THROW_HIGH {
+                let s = if spec.throw_speed_high_mps > 0.0 {
+                    spec.throw_speed_high_mps
+                } else {
+                    DEFAULT_HIGH_THROW_MPS
+                };
+                (apply_throw_loft(raw_dir, GRENADE_HIGH_THROW_LOFT_RAD), s)
+            } else {
+                let s = if spec.throw_speed_underhand_mps > 0.0 {
+                    spec.throw_speed_underhand_mps
+                } else {
+                    DEFAULT_UNDERHAND_THROW_MPS
+                };
+                (raw_dir, s)
+            };
+            let vel = dir * speed;
+            let grenade_id_num = ctx.next_ids.alloc_projectile();
+            active.0.push(ActiveGrenade {
+                id: grenade_id_num,
+                thrower_entity: Some(player),
+                thrower_net_id: net_id,
+                team_id: TEAM_FRIENDLY,
+                grenade_id: canonical.to_owned(),
+                pos: eye,
+                vel,
+                remaining_fuze_s,
+                last_surface_normal: Vec3::Y,
+                resting: false,
+            });
+            emit_grenade_event(
+                &mut ctx.packets,
+                sessions,
+                grenade_id_num,
+                net_id,
+                canonical,
+                GRENADE_EVENT_SPAWN_THROWN,
+                eye,
+                vel,
+                dir,
+                remaining_fuze_s,
+            );
+        }
+        _ => {}
+    }
+}
+
+#[derive(SystemParam)]
+struct GrenadeSimContext<'w, 's> {
+    dimension: Single<'w, 's, Entity, With<Dimension>>,
+    world_view: WorldView<'w, 's>,
+    blocks: Option<Res<'w, Blocks>>,
+    tick_broken: Res<'w, TickBrokenBlocks>,
+    ordnance: Res<'w, OrdnanceCatalog>,
+    vehicle_catalog: Res<'w, VehicleCatalog>,
+    vehicles: Query<'w, 's, &'static Vehicle>,
+    next_ids: ResMut<'w, NextIds>,
+    explosions: MessageWriter<'w, ExplosionRequest>,
+    fragment_bursts: ResMut<'w, PendingFragmentBursts>,
+    packets: MessageWriter<'w, OutboundPlayerPacket>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_dropped_cooked_grenade(
+    active: &mut ActiveGrenades,
+    next_ids: &mut NextIds,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    thrower_entity: Option<Entity>,
+    held: &HeldGrenadeState,
+    drop_pos: DVec3,
+    remaining_fuze_s: f32,
+) {
+    let grenade_id_num = next_ids.alloc_projectile();
+    let drop_vel = Vec3::new(0.0, 0.2, 0.0);
+    active.0.push(ActiveGrenade {
+        id: grenade_id_num,
+        thrower_entity,
+        thrower_net_id: held.thrower_net_id,
+        team_id: held.team_id,
+        grenade_id: held.grenade_id.clone(),
+        pos: drop_pos,
+        vel: drop_vel,
+        remaining_fuze_s: remaining_fuze_s.max(0.0),
+        last_surface_normal: Vec3::Y,
+        resting: false,
+    });
+    emit_grenade_event(
+        packets,
+        sessions,
+        grenade_id_num,
+        held.thrower_net_id,
+        &held.grenade_id,
+        GRENADE_EVENT_SPAWN_THROWN,
+        drop_pos,
+        drop_vel,
+        Vec3::Y,
+        remaining_fuze_s.max(0.0),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detonate_grenade(
+    id: u32,
+    thrower_entity: Option<Entity>,
+    thrower_net_id: u32,
+    team_id: u8,
+    grenade_id: &str,
+    pos: DVec3,
+    vel: Vec3,
+    surface_normal: Vec3,
+    airborne: bool,
+    spec: &OrdnanceSpec,
+    sessions: &[PlayerSession],
+    explosions: &mut MessageWriter<ExplosionRequest>,
+    fragment_bursts: &mut PendingFragmentBursts,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    let norm = if surface_normal.is_finite() && surface_normal.length_squared() > 1e-8 {
+        surface_normal.normalize()
+    } else {
+        Vec3::Y
+    };
+    emit_grenade_event(
+        packets,
+        sessions,
+        id,
+        thrower_net_id,
+        grenade_id,
+        GRENADE_EVENT_DETONATE,
+        pos,
+        vel,
+        norm,
+        0.0,
+    );
+    let tnt_eq_kg = (spec.explosive_mass_kg * spec.blast_energy_frac).max(0.005);
+    let seed = u64::from(id)
+        ^ pos.x.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ pos.z.to_bits().rotate_left(17);
+    explosions.write(ExplosionRequest {
+        center: pos,
+        in_dir: Vec3::NEG_Y,
+        seed,
+        blast_power: spec.blast_power,
+        blast_radius_m: spec.blast_radius_m,
+        max_crater_depth: i32::from(spec.max_crater_depth),
+        exclude_player: None,
+        tnt_eq_kg_override: Some(tnt_eq_kg),
+        blast_source_kind: BLAST_SOURCE_GRENADE_BLAST,
+        overpressure_plate_max_mm: 0.0,
+        overpressure_reach_m: 0.0,
+        spawn_fuel_fire_count: 0,
+        max_crater_depth_override: Some(i32::from(spec.max_crater_depth)),
+    });
+    if let Some(profile) = spec.fragments.clone() {
+        fragment_bursts.0.push(CustomFragmentBurst {
+            origin: pos,
+            normal: norm,
+            spherical: airborne,
+            profile,
+            owner_entity: thrower_entity,
+            team_id,
+        });
+    }
+}
+
+fn step_grenades(
+    mut hands: ResMut<PlayerGrenadeHands>,
+    mut active: ResMut<ActiveGrenades>,
+    players: Query<(Entity, &Owner, &Transform, Option<&PlayerMedical>), With<Player>>,
+    mut sim: GrenadeSimContext<'_, '_>,
+) {
+    let dt = FIXED_TICK_DT_S;
+    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _)| o.0).collect();
+    let view = sim.world_view.get(*sim.dimension);
+
+    // 1) Advance cooking timers and handle disconnects, incapacitation, or hand overcook.
+    let hand_keys: Vec<Entity> = hands.0.keys().copied().collect();
+    for p_ent in hand_keys {
+        let Some(mut held) = hands.0.remove(&p_ent) else {
+            continue;
+        };
+        let player_info = players.get(p_ent).ok();
+        let (alive, live_pos) = match player_info {
+            Some((_, owner, tf, med)) => {
+                held.thrower_net_id = player_network_id(owner.0) as u32;
+                let pos = player_hand_drop_pos(tf);
+                held.last_pos = pos;
+                let is_alive = med.is_none_or(|m| m.0.life_state == LifeState::Alive);
+                (is_alive, pos)
+            }
+            None => (false, held.last_pos),
+        };
+
+        match held.phase {
+            HandGrenadePhase::PinPulled => {
+                if alive {
+                    hands.0.insert(p_ent, held);
+                } else {
+                    emit_grenade_event(
+                        &mut sim.packets,
+                        &sessions,
+                        0,
+                        held.thrower_net_id,
+                        &held.grenade_id,
+                        GRENADE_EVENT_PIN_CANCELLED,
+                        live_pos,
+                        Vec3::ZERO,
+                        Vec3::Y,
+                        0.0,
+                    );
+                }
+            }
+            HandGrenadePhase::Cooking { remaining_fuze_s } => {
+                if !alive {
+                    spawn_dropped_cooked_grenade(
+                        &mut active,
+                        &mut sim.next_ids,
+                        &mut sim.packets,
+                        &sessions,
+                        player_info.map(|(e, _, _, _)| e),
+                        &held,
+                        live_pos,
+                        remaining_fuze_s,
+                    );
+                    continue;
+                }
+                let next_fuze = remaining_fuze_s - dt;
+                if next_fuze <= FUZE_DETONATE_EPS_S {
+                    if let Some(spec) = sim.ordnance.get(&held.grenade_id) {
+                        let gid = sim.next_ids.alloc_projectile();
+                        let airborne = is_pos_airborne(
+                            live_pos,
+                            false,
+                            view.as_ref(),
+                            sim.blocks.as_deref(),
+                            &sim.tick_broken.0,
+                        );
+                        detonate_grenade(
+                            gid,
+                            Some(p_ent),
+                            held.thrower_net_id,
+                            held.team_id,
+                            &held.grenade_id,
+                            live_pos,
+                            Vec3::ZERO,
+                            Vec3::Y,
+                            airborne,
+                            spec,
+                            &sessions,
+                            &mut sim.explosions,
+                            &mut sim.fragment_bursts,
+                            &mut sim.packets,
+                        );
+                    }
+                } else {
+                    held.phase = HandGrenadePhase::Cooking {
+                        remaining_fuze_s: next_fuze,
+                    };
+                    hands.0.insert(p_ent, held);
+                }
+            }
+        }
+    }
+
+    if active.0.is_empty() {
+        return;
+    }
+
+    // 2) Pre-compute vehicle bone transforms once for this tick if any active grenades exist.
+    let cached_vehicles: Vec<(
+        &VehicleSpec,
+        &GeoModel,
+        sector0_ballistics::BoneWorldTransforms,
+        DVec3,
+    )> = sim
+        .vehicles
+        .iter()
+        .filter_map(|v| {
+            let spec = sim.vehicle_catalog.get(&v.spec_id)?;
+            let geo = sim.vehicle_catalog.geo(&v.spec_id)?;
+            let bones = compute_vehicle_bones(geo, spec, v);
+            Some((spec, geo, bones, v.chassis.pos))
+        })
+        .collect();
+
+    // 3) Integrate active grenades, resolve block/vehicle bounces, and detonate on fuze expiry.
+    let mut idx = 0;
+    while idx < active.0.len() {
+        let drag_coeff = sim
+            .ordnance
+            .get(&active.0[idx].grenade_id)
+            .map_or(0.0048, |s| s.drag_coeff.max(0.0));
+
+        step_active_grenade_kinematics(
+            &mut active.0[idx],
+            dt,
+            drag_coeff,
+            view.as_ref(),
+            sim.blocks.as_deref(),
+            &sim.tick_broken.0,
+            &cached_vehicles,
+            &sessions,
+            &mut sim.packets,
+        );
+
+        active.0[idx].remaining_fuze_s -= dt;
+        if active.0[idx].remaining_fuze_s <= FUZE_DETONATE_EPS_S {
+            let g = active.0.swap_remove(idx);
+            if let Some(spec) = sim.ordnance.get(&g.grenade_id) {
+                let airborne = is_pos_airborne(
+                    g.pos,
+                    g.resting,
+                    view.as_ref(),
+                    sim.blocks.as_deref(),
+                    &sim.tick_broken.0,
+                );
+                detonate_grenade(
+                    g.id,
+                    g.thrower_entity,
+                    g.thrower_net_id,
+                    g.team_id,
+                    &g.grenade_id,
+                    g.pos,
+                    g.vel,
+                    g.last_surface_normal,
+                    airborne,
+                    spec,
+                    &sessions,
+                    &mut sim.explosions,
+                    &mut sim.fragment_bursts,
+                    &mut sim.packets,
+                );
+            }
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+fn drop_cooked_grenades_on_incapacitation(
+    mut hands: ResMut<PlayerGrenadeHands>,
+    mut active: ResMut<ActiveGrenades>,
+    players: Query<(Entity, &Owner, &Transform, Option<&PlayerMedical>), With<Player>>,
+    mut next_ids: ResMut<NextIds>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    if hands.0.is_empty() {
+        return;
+    }
+    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _)| o.0).collect();
+    let keys: Vec<Entity> = hands.0.keys().copied().collect();
+    for p_ent in keys {
+        let Some(held) = hands.0.get(&p_ent) else {
+            continue;
+        };
+        let (incapacitated, drop_pos) = match players.get(p_ent) {
+            Ok((_, _, tf, med)) => {
+                let down_or_dead = med.is_some_and(|m| m.0.life_state != LifeState::Alive);
+                (down_or_dead, player_hand_drop_pos(tf))
+            }
+            Err(_) => (true, held.last_pos),
+        };
+        if !incapacitated {
+            continue;
+        }
+        let Some(held) = hands.0.remove(&p_ent) else {
+            continue;
+        };
+        match held.phase {
+            HandGrenadePhase::Cooking { remaining_fuze_s } => {
+                spawn_dropped_cooked_grenade(
+                    &mut active,
+                    &mut next_ids,
+                    &mut packets,
+                    &sessions,
+                    players.get(p_ent).ok().map(|(e, _, _, _)| e),
+                    &held,
+                    drop_pos,
+                    remaining_fuze_s,
+                );
+            }
+            HandGrenadePhase::PinPulled => {
+                emit_grenade_event(
+                    &mut packets,
+                    &sessions,
+                    0,
+                    held.thrower_net_id,
+                    &held.grenade_id,
+                    GRENADE_EVENT_PIN_CANCELLED,
+                    drop_pos,
+                    Vec3::ZERO,
+                    Vec3::Y,
+                    0.0,
+                );
+            }
+        }
+    }
+}
+
+fn is_pos_airborne(
+    pos: DVec3,
+    resting: bool,
+    view: Option<&DimensionView<'_>>,
+    blocks: Option<&Blocks>,
+    tick_broken: &std::collections::HashSet<[i32; 3]>,
+) -> bool {
+    if resting {
+        return false;
+    }
+    let Some((dim_view, blocks_ref)) = view.zip(blocks) else {
+        return true;
+    };
+    raycast_voxels(
+        dim_view,
+        blocks_ref,
+        Some(tick_broken),
+        pos,
+        DVec3::NEG_Y,
+        0.35,
+    )
+    .is_none()
+}
+
+fn block_surface_friction(view: &DimensionView<'_>, blocks: &Blocks, voxel: [i32; 3]) -> f32 {
+    let Ok(state) = view.block(BlockPos::new(voxel[0], voxel[1], voxel[2])) else {
+        return GRENADE_FRICTION_HARD;
+    };
+    let Some(owner) = blocks.0.owner(state) else {
+        return GRENADE_FRICTION_HARD;
+    };
+    let name = owner.identifier.path();
+    if matches!(
+        name,
+        "dirt"
+            | "grass_block"
+            | "coarse_dirt"
+            | "podzol"
+            | "rooted_dirt"
+            | "mud"
+            | "mycelium"
+            | "sand"
+            | "red_sand"
+            | "gravel"
+            | "clay"
+            | "snow"
+            | "snow_block"
+            | "moss_block"
+            | "farmland"
+    ) || name.contains("leaves")
+        || name.contains("wool")
+    {
+        GRENADE_FRICTION_SOFT
+    } else {
+        GRENADE_FRICTION_HARD
+    }
+}
+
+struct BounceSurfaceHit {
+    dist: f64,
+    normal: Vec3,
+    friction: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_active_grenade_kinematics(
+    g: &mut ActiveGrenade,
+    dt: f32,
+    drag_coeff: f32,
+    view: Option<&DimensionView<'_>>,
+    blocks: Option<&Blocks>,
+    tick_broken: &std::collections::HashSet<[i32; 3]>,
+    cached_vehicles: &[(
+        &VehicleSpec,
+        &GeoModel,
+        sector0_ballistics::BoneWorldTransforms,
+        DVec3,
+    )],
+    sessions: &[PlayerSession],
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    if g.resting {
+        let supported = view.zip(blocks).is_some_and(|(dv, b)| {
+            raycast_voxels(dv, b, Some(tick_broken), g.pos, DVec3::NEG_Y, 0.14).is_some()
+        });
+        if supported {
+            let mu = view
+                .zip(blocks)
+                .and_then(|(dv, b)| {
+                    raycast_voxels(dv, b, Some(tick_broken), g.pos, DVec3::NEG_Y, 0.14)
+                        .map(|h| block_surface_friction(dv, b, h.voxel))
+                })
+                .unwrap_or(GRENADE_FRICTION_HARD);
+            let damp = (1.0 - mu * 0.45).clamp(0.0, 1.0);
+            g.vel.x *= damp;
+            g.vel.z *= damp;
+            g.vel.y = 0.0;
+            if g.vel.length_squared() <= 1e-4 {
+                g.vel = Vec3::ZERO;
+                return;
+            }
+        } else {
+            g.resting = false;
+        }
+    }
+
+    let mut rem_dt = dt;
+    for _ in 0..3 {
+        if rem_dt <= 1e-5 {
+            break;
+        }
+        let speed = g.vel.length();
+        let drag = -drag_coeff * speed * g.vel;
+        let accel = if g.resting {
+            drag
+        } else {
+            drag + Vec3::new(0.0, -GRENADE_GRAVITY_MPS2, 0.0)
+        };
+
+        let avg_vel = g.vel + accel * (0.5 * rem_dt);
+        let seg = avg_vel * rem_dt;
+        let seg_len = f64::from(seg.length());
+        if seg_len <= 1e-6 || !seg_len.is_finite() {
+            g.vel += accel * rem_dt;
+            break;
+        }
+        let seg_dir = seg.as_dvec3() / seg_len;
+        let max_dist = seg_len + GRENADE_RADIUS_M;
+
+        let mut best_hit: Option<BounceSurfaceHit> = None;
+
+        if let Some((dv, b)) = view.zip(blocks)
+            && let Some(vh) = raycast_voxels(dv, b, Some(tick_broken), g.pos, seg_dir, max_dist)
+        {
+            best_hit = Some(BounceSurfaceHit {
+                dist: vh.dist,
+                normal: vh.normal.normalize_or(Vec3::Y),
+                friction: block_surface_friction(dv, b, vh.voxel),
+            });
+        }
+
+        for (spec, geo, bones, veh_pos) in cached_vehicles {
+            if veh_pos.distance_squared(g.pos) > 144.0 {
+                continue;
+            }
+            if let Some(vh) =
+                raycast_vehicle_bounce_surface(spec, geo, bones, g.pos, seg_dir, max_dist)
+                && best_hit.as_ref().is_none_or(|b| vh.dist < b.dist)
+            {
+                best_hit = Some(vh);
+            }
+        }
+
+        let Some(hit) = best_hit else {
+            g.pos += seg.as_dvec3();
+            g.vel += accel * rem_dt;
+            g.resting = false;
+            break;
+        };
+
+        let travel = (hit.dist - GRENADE_RADIUS_M).max(0.0);
+        let frac = (travel / seg_len).clamp(0.0, 1.0) as f32;
+        g.pos += seg_dir * travel + hit.normal.as_dvec3() * 0.002;
+        g.vel += accel * (rem_dt * frac);
+
+        let v_n = g.vel.dot(hit.normal);
+        if v_n < 0.0 {
+            let impact_vn = -v_n;
+            let v_t = g.vel - hit.normal * v_n;
+            g.vel = v_t * (1.0 - hit.friction) - hit.normal * (GRENADE_RESTITUTION * v_n);
+            g.last_surface_normal = hit.normal;
+            if impact_vn > GRENADE_BOUNCE_EVENT_MIN_VN_MPS {
+                emit_grenade_event(
+                    packets,
+                    sessions,
+                    g.id,
+                    g.thrower_net_id,
+                    &g.grenade_id,
+                    GRENADE_EVENT_BOUNCE,
+                    g.pos,
+                    g.vel,
+                    hit.normal,
+                    g.remaining_fuze_s,
+                );
+            }
+            if hit.normal.y > 0.7 && g.vel.y.abs() < 0.65 && impact_vn < 1.6 {
+                g.resting = true;
+                g.vel.y = 0.0;
+                break;
+            }
+        }
+        rem_dt *= (1.0 - frac).max(0.0);
+    }
+}
+
+fn raycast_vehicle_bounce_surface(
+    spec: &VehicleSpec,
+    geo: &GeoModel,
+    bones: &sector0_ballistics::BoneWorldTransforms,
+    origin: DVec3,
+    dir: DVec3,
+    max_dist: f64,
+) -> Option<BounceSurfaceHit> {
+    let mut best: Option<BounceSurfaceHit> = None;
+    let hits = trace_armor_layers(spec, bones, origin, dir);
+    if let Some(hit) = hits.first() {
+        let dist = f64::from(hit.t_enter);
+        if dist <= max_dist {
+            best = Some(BounceSurfaceHit {
+                dist,
+                normal: hit.normal_world.normalize_or(Vec3::Y),
+                friction: GRENADE_FRICTION_HARD,
+            });
+        }
+    }
+
+    let dir_f = dir.as_vec3();
+    for bone in &geo.bones {
+        let Some(bone_mat) = bones.get(&bone.name) else {
+            continue;
+        };
+        if !bone_mat.is_finite() || bone_mat.determinant().abs() < 1e-12 {
+            continue;
+        }
+        let inv = bone_mat.inverse();
+        let o_bone = inv.transform_point3(origin.as_vec3());
+        let d_bone = inv.transform_vector3(dir_f);
+        for cube in &bone.cubes {
+            if is_destructible_deco_cube(&bone.name, cube) {
+                continue;
+            }
+            let min = Vec3::from_array(cube.origin);
+            let max = min + Vec3::from_array(cube.size);
+            if let Some((t_hit, n_bone)) = ray_aabb_with_normal(o_bone, d_bone, min, max) {
+                let dist = f64::from(t_hit);
+                if dist <= max_dist && best.as_ref().is_none_or(|b| dist < b.dist) {
+                    let n_world = bone_mat.transform_vector3(n_bone).normalize_or(Vec3::Y);
+                    best = Some(BounceSurfaceHit {
+                        dist,
+                        normal: n_world,
+                        friction: GRENADE_FRICTION_HARD,
+                    });
+                }
+            }
+        }
+    }
+    best
+}
+
+fn ray_aabb_with_normal(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<(f32, Vec3)> {
+    let mut t_enter = f32::NEG_INFINITY;
+    let mut t_exit = f32::INFINITY;
+    let mut hit_axis: Option<(usize, f32)> = None;
+    for axis in 0..3 {
+        let da = d[axis];
+        let oa = o[axis];
+        if da.abs() < 1e-8 {
+            if oa < min[axis] || oa > max[axis] {
+                return None;
+            }
+            continue;
+        }
+        let inv_d = 1.0 / da;
+        let t1 = (min[axis] - oa) * inv_d;
+        let t2 = (max[axis] - oa) * inv_d;
+        let (t_min_i, sign_i, t_max_i) = if t1 <= t2 {
+            (t1, -1.0_f32, t2)
+        } else {
+            (t2, 1.0_f32, t1)
+        };
+        if t_min_i > t_enter {
+            t_enter = t_min_i;
+            hit_axis = Some((axis, sign_i));
+        }
+        t_exit = t_exit.min(t_max_i);
+        if t_enter > t_exit {
+            return None;
+        }
+    }
+    if t_exit <= 1e-5 || t_enter < -0.02 {
+        return None;
+    }
+    let n = match hit_axis {
+        Some((0, s)) => Vec3::new(s, 0.0, 0.0),
+        Some((1, s)) => Vec3::new(0.0, s, 0.0),
+        Some((_, s)) => Vec3::new(0.0, 0.0, s),
+        None => return None,
+    };
+    Some((t_enter.max(0.0), n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordnance_catalog_loads_m67_and_f1_with_exact_specs() {
+        let cat = OrdnanceCatalog::load_default();
+        let m67 = cat.get(ITEM_ID_M67_FRAG_GRENADE).expect("M67 loaded");
+        assert_eq!(m67.fuze_time_s, Some(4.2));
+        assert_eq!(m67.fragments.as_ref().map(|f| f.ground_count), Some(55));
+
+        let f1 = cat.get(ITEM_ID_F1_FRAG_GRENADE).expect("F-1 loaded");
+        assert_eq!(f1.fuze_time_s, Some(3.8));
+        assert_eq!(f1.fragments.as_ref().map(|f| f.ground_count), Some(72));
+    }
+
+    #[test]
+    fn apply_throw_loft_raises_horizontal_pitch_and_preserves_vertical_edge() {
+        let lofted = apply_throw_loft(Vec3::NEG_Z, GRENADE_HIGH_THROW_LOFT_RAD);
+        assert!(lofted.y > 0.08 && lofted.y < 0.10);
+        assert!(lofted.z < -0.99);
+
+        let straight_up = apply_throw_loft(Vec3::Y, GRENADE_HIGH_THROW_LOFT_RAD);
+        assert!((straight_up - Vec3::Y).length() < 1e-5);
+    }
+
+    #[test]
+    fn bounce_impulse_distinguishes_hard_armor_and_soft_ground_friction() {
+        let incoming = Vec3::new(10.0, -4.0, 0.0);
+        let n = Vec3::Y;
+        let v_n = incoming.dot(n);
+        let v_t = incoming - n * v_n;
+        let hard_out = v_t * (1.0 - GRENADE_FRICTION_HARD) - n * (GRENADE_RESTITUTION * v_n);
+        let soft_out = v_t * (1.0 - GRENADE_FRICTION_SOFT) - n * (GRENADE_RESTITUTION * v_n);
+
+        assert!((hard_out.y - 4.0 * 0.34).abs() < 1e-5);
+        assert!((soft_out.y - 4.0 * 0.34).abs() < 1e-5);
+        assert!((hard_out.x - 10.0 * (1.0 - 0.24)).abs() < 1e-5);
+        assert!((soft_out.x - 10.0 * (1.0 - 0.52)).abs() < 1e-5);
+        assert!(soft_out.x < hard_out.x);
+    }
+}

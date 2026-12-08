@@ -1141,7 +1141,7 @@ public final class Pseudo3DUiToolkit {
 		private final int y;
 		private final int w;
 		private final int h;
-		private final String stamp;
+		private String stamp;
 		private final HardwareIcon icon;
 		private final boolean latchable;
 		private final boolean pulseWhenLit;
@@ -1185,6 +1185,10 @@ public final class Pseudo3DUiToolkit {
 
 		public void setLedArgb(int ledArgb) {
 			this.ledArgb = ledArgb;
+		}
+
+		public void setStamp(String stamp) {
+			this.stamp = stamp == null ? "" : stamp;
 		}
 
 		public void setLatched(boolean latched) {
@@ -1446,6 +1450,8 @@ public final class Pseudo3DUiToolkit {
 		private final int h;
 		private final GuardedToggleState state;
 		private final java.util.function.Consumer<Boolean> onToggleCommitted;
+		private final String topLabel;
+		private final String bottomLabel;
 		private float beaconGlow;
 
 		public static GuardedToggleLayout computeLayout(int y, int h) {
@@ -1474,10 +1480,25 @@ public final class Pseudo3DUiToolkit {
 			boolean initialOn,
 			java.util.function.Consumer<Boolean> onToggleCommitted
 		) {
+			this(x, y, w, h, "TX", "PWR", initialOn, onToggleCommitted);
+		}
+
+		public Pseudo3DGuardedToggle(
+			int x,
+			int y,
+			int w,
+			int h,
+			String topLabel,
+			String bottomLabel,
+			boolean initialOn,
+			java.util.function.Consumer<Boolean> onToggleCommitted
+		) {
 			this.x = x;
 			this.y = y;
 			this.w = w;
 			this.h = h;
+			this.topLabel = topLabel != null ? topLabel : "TX";
+			this.bottomLabel = bottomLabel != null ? bottomLabel : "PWR";
 			this.state = new GuardedToggleState(initialOn);
 			this.beaconGlow = initialOn ? 1.0f : 0.0f;
 			this.onToggleCommitted = Objects.requireNonNull(onToggleCommitted, "onToggleCommitted");
@@ -1548,8 +1569,8 @@ public final class Pseudo3DUiToolkit {
 			gfx.fill(beaconCx - 2, beaconCy - 2, beaconCx, beaconCy, applyAlpha(lerpArgb(0xFF522220, 0xFFFFC0B8, glow), alpha));
 
 			if (font != null) {
-				int txW = font.width("TX");
-				gfx.text(font, "TX", beaconCx - txW / 2, layout.txLabelY(), applyAlpha(glow > 0.3f ? 0xFFFF6E5E : theme.labelStampArgb(), alpha), false);
+				int txW = font.width(topLabel);
+				gfx.text(font, topLabel, beaconCx - txW / 2, layout.txLabelY(), applyAlpha(glow > 0.3f ? 0xFFFF6E5E : theme.labelStampArgb(), alpha), false);
 			}
 
 			// Recessed switch socket
@@ -1607,10 +1628,10 @@ public final class Pseudo3DUiToolkit {
 			// Steel hinge bracket at top of switch socket
 			gfx.fill(swX0 - 2, hingeY - 1, swX0 + swW + 2, hingeY + 2, applyAlpha(0xFF606870, alpha));
 
-			// Bottom PWR stamp
+			// Bottom plate stamp
 			if (font != null) {
-				int pW = font.width("PWR");
-				gfx.text(font, "PWR", swCx - pW / 2, layout.pwrLabelY(), applyAlpha(theme.labelStampArgb(), alpha), false);
+				int pW = font.width(bottomLabel);
+				gfx.text(font, bottomLabel, swCx - pW / 2, layout.pwrLabelY(), applyAlpha(theme.labelStampArgb(), alpha), false);
 			}
 		}
 	}

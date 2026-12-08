@@ -132,6 +132,7 @@ fn serve() -> AppExit {
         },
         Sector0ServerPlugin,
     ));
+    app.add_dimension_plugin(sector0_server::proving_ground::EnableProvingGroundQaEwPlugin);
     forward_shutdown_signal(&mut app);
     mcrs_minecraft_engine_server::run_server_loop_with(app, |world| {
         log_console_answers(world);

@@ -76,10 +76,12 @@ use sector0_vehicle_physics::{
 use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::{PendingBackblast, PendingBackblasts, PendingProjectileSpawn};
 use crate::destruct_plugin::{
-    SectorRestoreJournalRes, TickBrokenBlocks, apply_vehicle_ram, classify_block_strength,
-    is_block_chunk_loaded, is_block_solid, is_pos_chunk_loaded, raycast_voxels,
+    BlastWaveNotification, SectorRestoreJournalRes, TickBrokenBlocks, apply_vehicle_ram,
+    classify_block_strength, is_block_chunk_loaded, is_block_solid, is_pos_chunk_loaded,
+    raycast_voxels,
 };
 use crate::equipment_items::{ITEM_ID_EW_JAMMER_DOME, player_held_equipment_by_data};
+use crate::ew_jammer_plugin::EwJammerRegistry;
 use crate::indirect_fire::{
     ActiveIndirectOrder, CachedIndirectPlan, HIMARS_PIN_INITIAL_BLOOM, MAX_AIM_BLOOM,
     MODE_MLRS_MULTI_TARGET, MODE_SPG_MRSI, MRSI_COOLDOWN_S, ORDER_CANCEL, ORDER_EXECUTE,
@@ -90,8 +92,9 @@ use crate::indirect_fire::{
     unit_kind_for_vehicle,
 };
 use crate::intel_plugin::{
-    SmokeSphere, SpotCandidate, TEAM_FRIENDLY, TacticalIntelState, UNIT_KIND_INFANTRY,
-    UNIT_KIND_MBT,
+    SPOT_FLAG_FROM_UAV, SPOT_MAX_RANGE_M, SmokeSphere, SpotCandidate, TEAM_FRIENDLY,
+    TacticalIntelState, UNIT_KIND_EW_JAMMER, UNIT_KIND_INFANTRY, UNIT_KIND_LOITERING_UAV,
+    UNIT_KIND_MBT, UNIT_KIND_RECON_UAV,
 };
 use crate::map_atlas::{MapSurfaceAtlas, flat_ground_cell, sample_mcrs_column};
 use crate::medical_plugin::{
@@ -100,6 +103,9 @@ use crate::medical_plugin::{
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::RagdollNpc;
 use crate::proving_ground::{GROUND_SURFACE_Y, SupplyZones};
+use crate::uav_plugin::{
+    EW_JAMMER_SPOT_ID_BASE, UAV_SPOT_ID_BASE, UavCameraStreamActive, UavCatalog, UavRegistry,
+};
 
 const ABRAMS_SPEC_FALLBACK: &str =
     include_str!("../../../assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.sector0.json");
@@ -2341,6 +2347,10 @@ pub(crate) struct VehiclePacketAux<'w, 's> {
     ragdoll_npcs: Query<'w, 's, &'static RagdollNpc>,
     player_slots: Query<'w, 's, (Option<&'static Slots>, Option<&'static Selected>), With<Player>>,
     stack_data: Query<'w, 's, &'static CustomData>,
+    uavs: Option<Res<'w, UavRegistry>>,
+    uav_catalog: Option<Res<'w, UavCatalog>>,
+    ew_jammers: Option<Res<'w, EwJammerRegistry>>,
+    uav_streams: Query<'w, 's, &'static UavCameraStreamActive>,
 }
 
 fn resolve_primary_shell<'a>(
@@ -2544,6 +2554,9 @@ fn collect_spot_candidates<'a>(
     catalog: &VehicleCatalog,
     vehicles: impl IntoIterator<Item = &'a Vehicle>,
     npcs: impl IntoIterator<Item = &'a RagdollNpc>,
+    uavs: Option<&UavRegistry>,
+    uav_catalog: Option<&UavCatalog>,
+    ew_jammers: Option<&EwJammerRegistry>,
 ) -> Vec<SpotCandidate> {
     let mut out = Vec::new();
     for v in vehicles {
@@ -2575,6 +2588,44 @@ fn collect_spot_candidates<'a>(
             alive: !npc.is_dead(),
             occupied: true,
         });
+    }
+    if let (Some(reg), Some(ucat)) = (uavs, uav_catalog) {
+        for u in &reg.active_uavs {
+            let unit_kind = ucat
+                .get_uav(&u.spec_id)
+                .map_or(UNIT_KIND_LOITERING_UAV, |s| match s.class {
+                    sector0_data::uav::UavClass::ReconFixedWing
+                    | sector0_data::uav::UavClass::HoverReconBomber => UNIT_KIND_RECON_UAV,
+                    _ => UNIT_KIND_LOITERING_UAV,
+                });
+            out.push(SpotCandidate {
+                id: UAV_SPOT_ID_BASE.saturating_add(u.uav_id),
+                team_id: u.team_id,
+                unit_kind,
+                pos: u.pos(),
+                yaw_rad: u.yaw_rad(),
+                radius_m: 1.6,
+                alive: true,
+                occupied: true,
+            });
+        }
+    }
+    if let Some(jreg) = ew_jammers {
+        for j in jreg.jammers() {
+            if !j.active || j.just_destroyed || j.hp <= 0.0 {
+                continue;
+            }
+            out.push(SpotCandidate {
+                id: EW_JAMMER_SPOT_ID_BASE.saturating_add(j.jammer_id),
+                team_id: j.team_id,
+                unit_kind: UNIT_KIND_EW_JAMMER,
+                pos: j.pos,
+                yaw_rad: j.yaw_rad,
+                radius_m: 0.7,
+                alive: true,
+                occupied: true,
+            });
+        }
     }
     out
 }
@@ -3387,9 +3438,57 @@ pub(crate) fn process_vehicle_client_packets(
                     .and_then(|o| vehicles.get(o.vehicle_entity).ok())
                     .map_or(TEAM_FRIENDLY, |v| v.team_id);
 
+                let live_uav = aux
+                    .uavs
+                    .as_deref()
+                    .and_then(|reg| reg.operator_live_uav(pkt.entity))
+                    .and_then(|uav| {
+                        aux.uav_catalog
+                            .as_deref()
+                            .and_then(|cat| cat.get_uav(&uav.spec_id))
+                            .and_then(|uspec| uspec.optics.as_ref().map(|opt| (uav, uspec, opt)))
+                    });
+                let (effective_req, max_range_m, effective_own_id) = match live_uav {
+                    Some((uav, uspec, opt))
+                        if !uav.gimbal_destroyed
+                            && uav.link_q >= 0.05
+                            && opt.spot_range_m > 0.0 =>
+                    {
+                        let mut req = *msg;
+                        req.eye_pos = uav.gimbal_world_pos(uspec).to_array();
+                        (
+                            req,
+                            f64::from(opt.spot_range_m).max(SPOT_MAX_RANGE_M),
+                            Some(UAV_SPOT_ID_BASE.saturating_add(uav.uav_id)),
+                        )
+                    }
+                    _ if (msg.flags & SPOT_FLAG_FROM_UAV) != 0 => {
+                        send_sector0_to_player(
+                            &mut packets,
+                            requester_session,
+                            &ServerMessage::SpotFeedback(
+                                sector0_protocol::messages::SpotFeedbackMsg {
+                                    hit: false,
+                                    cooldown_s: 0.4,
+                                    target_id: None,
+                                    target_pos: None,
+                                },
+                            ),
+                        );
+                        continue;
+                    }
+                    _ => (*msg, SPOT_MAX_RANGE_M, spotter_own_unit_id),
+                };
+
                 if let Some(intel) = aux.intel.as_deref_mut() {
-                    let candidates =
-                        collect_spot_candidates(&catalog, vehicles.iter(), aux.ragdoll_npcs.iter());
+                    let candidates = collect_spot_candidates(
+                        &catalog,
+                        vehicles.iter(),
+                        aux.ragdoll_npcs.iter(),
+                        aux.uavs.as_deref(),
+                        aux.uav_catalog.as_deref(),
+                        aux.ew_jammers.as_deref(),
+                    );
                     let smokes: Vec<SmokeSphere> = smoke_clouds
                         .0
                         .iter()
@@ -3398,13 +3497,14 @@ pub(crate) fn process_vehicle_client_packets(
                             radius_m: f64::from(c.radius_m),
                         })
                         .collect();
-                    let feedback = intel.process_spot_request(
+                    let feedback = intel.process_spot_request_with_range(
                         spotter_key,
                         spotter_team,
-                        spotter_own_unit_id,
-                        msg,
+                        effective_own_id,
+                        &effective_req,
                         &candidates,
                         &smokes,
+                        max_range_m,
                         |eye, target| {
                             let (Some(dim_view), Some(blocks_ref)) =
                                 (view.as_ref(), blocks.as_deref())
@@ -3469,6 +3569,15 @@ pub(crate) fn process_vehicle_client_packets(
             | sector0_protocol::ClientMessage::EwJammerConfig(_)
             | sector0_protocol::ClientMessage::EwJammerMountAction(_)
             | sector0_protocol::ClientMessage::RadioUdpAuthRequest(_)
+            | sector0_protocol::ClientMessage::UavLauncherInteract(_)
+            | sector0_protocol::ClientMessage::UavLaunchOrder(_)
+            | sector0_protocol::ClientMessage::UavCommand(_)
+            | sector0_protocol::ClientMessage::ThrowGrenade(_)
+            | sector0_protocol::ClientMessage::UavEquipmentAction(_)
+            | sector0_protocol::ClientMessage::FpvControlInput(_)
+            | sector0_protocol::ClientMessage::UavGimbalControl(_)
+            | sector0_protocol::ClientMessage::UavPayloadDrop(_)
+            | sector0_protocol::ClientMessage::UavCameraSwitch(_)
             | sector0_protocol::ClientMessage::MedicalSessionRequest(_)
             | sector0_protocol::ClientMessage::MedicalActionCommit(_)
             | sector0_protocol::ClientMessage::ProvisionConsumeAction(_)
@@ -3485,9 +3594,16 @@ pub(crate) fn process_vehicle_client_packets(
                     continue;
                 };
                 if !msg.active || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
-                    commands.entity(pkt.entity).remove::<StrategicCameraView>();
+                    if med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+                        || !aux.uav_streams.contains(pkt.entity)
+                    {
+                        commands.entity(pkt.entity).remove::<StrategicCameraView>();
+                    }
                     continue;
                 }
+                commands
+                    .entity(pkt.entity)
+                    .remove::<UavCameraStreamActive>();
                 let cx = msg.chunk_x.clamp(-1_875_000, 1_875_000);
                 let cz = msg.chunk_z.clamp(-1_875_000, 1_875_000);
                 let radius = msg.radius.clamp(6, 22);
@@ -4353,6 +4469,7 @@ pub struct VehicleStepAux<'w> {
     smoke_clouds: ResMut<'w, SmokeClouds>,
     pending_backblasts: Option<ResMut<'w, PendingBackblasts>>,
     supply_zones: Option<Res<'w, SupplyZones>>,
+    blast_waves: MessageWriter<'w, BlastWaveNotification>,
 }
 
 /// Advances rocket-pod resupply: manual `O` reload (`PodSwap` or `PerTube`) AND
@@ -6233,6 +6350,14 @@ pub fn step_vehicles(
                         emitted_tick: v.tick_counter,
                     }),
                 );
+                step_aux.blast_waves.write(BlastWaveNotification {
+                    origin: spawn_origin,
+                    tnt_eq_kg,
+                    dir: dir_f,
+                    directivity: 0.65,
+                    source_kind: BLAST_SOURCE_CANNON_MUZZLE,
+                    max_radius_m: 95.0,
+                });
             }
 
             if w.role.is_primary() && indirect_shot.is_some() {
@@ -7161,11 +7286,15 @@ fn step_smoke_clouds(mut clouds: ResMut<SmokeClouds>) {
     clouds.0.retain(|c| c.remaining_s > 0.0);
 }
 
-fn step_tactical_intel(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_tactical_intel(
     mut intel: Option<ResMut<TacticalIntelState>>,
     catalog: Res<VehicleCatalog>,
     vehicles: Query<&Vehicle>,
     ragdoll_npcs: Query<&RagdollNpc>,
+    uavs: Option<Res<UavRegistry>>,
+    uav_catalog: Option<Res<UavCatalog>>,
+    ew_jammers: Option<Res<EwJammerRegistry>>,
     players: Query<(&Owner, Option<&VehicleOccupant>), With<Player>>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
@@ -7189,7 +7318,14 @@ fn step_tactical_intel(
     if grouped_sessions.is_empty() {
         return;
     }
-    let live_units = collect_spot_candidates(&catalog, vehicles.iter(), ragdoll_npcs.iter());
+    let live_units = collect_spot_candidates(
+        &catalog,
+        vehicles.iter(),
+        ragdoll_npcs.iter(),
+        uavs.as_deref(),
+        uav_catalog.as_deref(),
+        ew_jammers.as_deref(),
+    );
     for ((team, own_veh), sessions) in grouped_sessions {
         let snapshot = intel.build_tactical_snapshot(team, own_veh, &live_units);
         broadcast_sector0(

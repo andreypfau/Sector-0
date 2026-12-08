@@ -1,6 +1,7 @@
 package com.sector0.client.weapon;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.weapon.WeaponClientState.DiegeticToast;
 import com.sector0.client.weapon.WeaponClientState.InventoryItemRef;
 import com.sector0.client.weapon.WeaponClientState.ProjectedSlotAnchor;
@@ -88,7 +89,7 @@ public final class WeaponCalloutRenderer {
 		// 0) Magnified optic BDC reticle (1P78/ACOG) & anti-cheat Iris 2D HUD glare fallback
 		WeaponOpticReticleRenderer.renderHudScopeAndIrisFallback(gfx, mc, screenW, screenH);
 
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		if (Sector0ClientMod.worldState().localSeat().isPresent() || UavCameraState.shared().isActive()) {
 			return;
 		}
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();

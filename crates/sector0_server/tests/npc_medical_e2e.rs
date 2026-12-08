@@ -537,7 +537,12 @@ fn npc_takes_anatomical_shrapnel_bleeds_and_is_healed_via_medical_session() {
         let world = server.dim_world();
         let mut q = world.query::<&mut RagdollNpc>();
         let mut npc = q.iter_mut(world).find(|n| n.npc_id == npc_id).unwrap();
-        apply_shrapnel_hit_to_npc(&mut npc, GlamDVec3::new(-1.0, 0.0, 0.0), 18.0);
+        apply_shrapnel_hit_to_npc(
+            &mut npc,
+            GlamDVec3::new(1.2, -60.0 + 1.18, 2.0),
+            GlamDVec3::new(-1.0, 0.0, 0.0),
+            18.0,
+        );
         // Ensure a LightBleed wound is present on RightArm for plaster test.
         let wid = npc.medical.alloc_wound_id();
         npc.medical

@@ -947,6 +947,7 @@ class VehicleHologramAndHudTest {
 		// 8) Keybind & item localization JSONs are valid UTF-8 without BOM and define all expected keys identically across locales.
 		List<String> expectedLangKeys = List.of(
 			"key.category.sector0.vehicle",
+			"key.category.sector0.uav",
 			"key.sector0.enter_exit", "key.sector0.seat_prev", "key.sector0.seat_next",
 			"key.sector0.lrf", "key.sector0.smoke", "key.sector0.fpe",
 			"key.sector0.headlights", "key.sector0.stabilizer", "key.sector0.zoom",
@@ -955,7 +956,9 @@ class VehicleHologramAndHudTest {
 			"key.sector0.ir_spotlight", "key.sector0.shaders_menu", "key.sector0.artillery_map",
 			"key.sector0.deploy_toggle", "key.sector0.pod_reload", "key.sector0.spot_target",
 			"key.sector0.indirect_charge", "key.sector0.indirect_arc", "key.sector0.cab_doors",
-			"key.sector0.radio_ptt", "key.sector0.ew_toggle", "key.sector0.medical_inspect",
+			"key.sector0.radio_ptt", "key.sector0.ew_toggle",
+			"key.sector0.uav_tablet", "key.sector0.uav_camera_feed", "key.sector0.uav_prev",
+			"key.sector0.uav_next", "key.sector0.uav_payload_drop", "key.sector0.medical_inspect",
 			"item.sector0.tactical_radio", "item.sector0.ew_jammer_dome",
 			"item.sector0.field_plaster", "item.sector0.aseptic_bandage",
 			"item.sector0.tourniquet_cat", "item.sector0.alu_splint",
@@ -965,7 +968,13 @@ class VehicleHologramAndHudTest {
 			"item.sector0.canteen_water", "item.sector0.water_bottle",
 			"item.sector0.mre_ration", "item.sector0.tushonka_can",
 			"item.sector0.ration_bar", "item.sector0.energy_drink",
-			"itemGroup.sector0.equipment"
+			"itemGroup.sector0.equipment",
+			"itemGroup.sector0.weapons",
+			"key.category.sector0.weapons",
+			"key.sector0.prone", "key.sector0.reload", "key.sector0.fire_mode",
+			"key.sector0.tactical_toggle", "key.sector0.infantry_nvg", "key.sector0.mag_check",
+			"key.sector0.customize_weapon", "key.sector0.hold_breath",
+			"item.sector0.ak12_2023", "item.sector0.m4a1_block2"
 		);
 		java.util.Map<String, java.util.Set<String>> keysByLocale = new java.util.LinkedHashMap<>();
 		for (String locale : List.of("ru_ru", "en_us")) {

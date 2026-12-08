@@ -139,6 +139,79 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
                 Ok(())
             })?;
         }
+        ClientMessage::UavLauncherInteract(m) => {
+            w.write_u8(0x0C);
+            w.write_u32(m.launcher_id);
+            w.write_u8(validate_tag_max("action", m.action, 3)?);
+            w.write_f32("target_yaw_rad", m.target_yaw_rad)?;
+        }
+        ClientMessage::UavLaunchOrder(m) => {
+            w.write_u8(0x0D);
+            encode_uav_launch_order(&mut w, m)?;
+        }
+        ClientMessage::UavCommand(m) => {
+            w.write_u8(0x0E);
+            w.write_u32(m.uav_id);
+            w.write_u8(validate_tag_max("action", m.action, 2)?);
+            w.write_opt(m.new_target_pos, |w, pos| {
+                w.write_vec3_f64("new_target_pos", pos)
+            })?;
+        }
+        ClientMessage::ThrowGrenade(m) => {
+            w.write_u8(0x0F);
+            w.write_str_max("grenade_id", &m.grenade_id, MAX_ORDNANCE_ID_LEN)?;
+            w.write_u8(validate_tag_max("action", m.action, 4)?);
+            w.write_vec3_f64("eye_pos", m.eye_pos)?;
+            w.write_vec3_f32("throw_dir", m.throw_dir)?;
+        }
+        ClientMessage::UavEquipmentAction(m) => {
+            w.write_u8(0x10);
+            w.write_u8(validate_tag_max("action", m.action, 5)?);
+            w.write_u32(m.target_uav_id);
+            w.write_vec3_f64("eye_pos", m.eye_pos)?;
+            w.write_vec3_f32("look_dir", m.look_dir)?;
+            w.write_str_max("drone_id", &m.drone_id, MAX_ORDNANCE_ID_LEN)?;
+            w.write_bool(m.battery_installed);
+            w.write_str_max("payload_id", &m.payload_id, MAX_ORDNANCE_ID_LEN)?;
+            w.write_bool(m.fiber_spool);
+        }
+        ClientMessage::FpvControlInput(m) => {
+            w.write_u8(0x11);
+            w.write_u32(m.uav_id);
+            w.write_u32(m.seq);
+            w.write_u8(validate_tag_max("flight_mode", m.flight_mode, 2)?);
+            w.write_f32(
+                "throttle",
+                validate_range_f32("throttle", m.throttle, -1.0, 1.0)?,
+            )?;
+            w.write_f32("pitch", validate_range_f32("pitch", m.pitch, -1.0, 1.0)?)?;
+            w.write_f32("roll", validate_range_f32("roll", m.roll, -1.0, 1.0)?)?;
+            w.write_f32("yaw", validate_range_f32("yaw", m.yaw, -1.0, 1.0)?)?;
+            w.write_f32(
+                "cam_tilt_deg",
+                validate_range_f32("cam_tilt_deg", m.cam_tilt_deg, -90.0, 60.0)?,
+            )?;
+            w.write_u8(m.flags);
+        }
+        ClientMessage::UavGimbalControl(m) => {
+            w.write_u8(0x12);
+            w.write_u32(m.uav_id);
+            w.write_f32("gimbal_yaw_rad", m.gimbal_yaw_rad)?;
+            w.write_f32("gimbal_pitch_rad", m.gimbal_pitch_rad)?;
+            w.write_u8(validate_tag_max("zoom_index", m.zoom_index, 3)?);
+            w.write_u8(validate_tag_max("sensor_mode", m.sensor_mode, 2)?);
+            w.write_u8(validate_tag_max("action", m.action, 5)?);
+        }
+        ClientMessage::UavPayloadDrop(m) => {
+            w.write_u8(0x13);
+            w.write_u32(m.uav_id);
+            w.write_u8(validate_tag_max("slot_index", m.slot_index, 1)?);
+        }
+        ClientMessage::UavCameraSwitch(m) => {
+            w.write_u8(0x14);
+            w.write_u8(validate_tag_max("action", m.action, 3)?);
+            w.write_u32(m.uav_id);
+        }
         ClientMessage::RadioDeviceControl(m) => {
             w.write_u8(0x15);
             w.write_u8(validate_tag_max("target", m.target, 1)?);
@@ -369,6 +442,65 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
                     known_revision: r.read_u32()?,
                 })
             })?,
+        }),
+        0x0C => ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: r.read_u32()?,
+            action: validate_tag_max("action", r.read_u8()?, 3)?,
+            target_yaw_rad: r.read_f32("target_yaw_rad")?,
+        }),
+        0x0D => ClientMessage::UavLaunchOrder(decode_uav_launch_order(&mut r)?),
+        0x0E => ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: r.read_u32()?,
+            action: validate_tag_max("action", r.read_u8()?, 2)?,
+            new_target_pos: r.read_opt("new_target_pos", |r| r.read_vec3_f64("new_target_pos"))?,
+        }),
+        0x0F => ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+            grenade_id: r.read_str_max("grenade_id", MAX_ORDNANCE_ID_LEN)?,
+            action: validate_tag_max("action", r.read_u8()?, 4)?,
+            eye_pos: r.read_vec3_f64("eye_pos")?,
+            throw_dir: r.read_vec3_f32("throw_dir")?,
+        }),
+        0x10 => ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: validate_tag_max("action", r.read_u8()?, 5)?,
+            target_uav_id: r.read_u32()?,
+            eye_pos: r.read_vec3_f64("eye_pos")?,
+            look_dir: r.read_vec3_f32("look_dir")?,
+            drone_id: r.read_str_max("drone_id", MAX_ORDNANCE_ID_LEN)?,
+            battery_installed: r.read_bool("battery_installed")?,
+            payload_id: r.read_str_max("payload_id", MAX_ORDNANCE_ID_LEN)?,
+            fiber_spool: r.read_bool("fiber_spool")?,
+        }),
+        0x11 => ClientMessage::FpvControlInput(FpvControlInputMsg {
+            uav_id: r.read_u32()?,
+            seq: r.read_u32()?,
+            flight_mode: validate_tag_max("flight_mode", r.read_u8()?, 2)?,
+            throttle: validate_range_f32("throttle", r.read_f32("throttle")?, -1.0, 1.0)?,
+            pitch: validate_range_f32("pitch", r.read_f32("pitch")?, -1.0, 1.0)?,
+            roll: validate_range_f32("roll", r.read_f32("roll")?, -1.0, 1.0)?,
+            yaw: validate_range_f32("yaw", r.read_f32("yaw")?, -1.0, 1.0)?,
+            cam_tilt_deg: validate_range_f32(
+                "cam_tilt_deg",
+                r.read_f32("cam_tilt_deg")?,
+                -90.0,
+                60.0,
+            )?,
+            flags: r.read_u8()?,
+        }),
+        0x12 => ClientMessage::UavGimbalControl(UavGimbalControlMsg {
+            uav_id: r.read_u32()?,
+            gimbal_yaw_rad: r.read_f32("gimbal_yaw_rad")?,
+            gimbal_pitch_rad: r.read_f32("gimbal_pitch_rad")?,
+            zoom_index: validate_tag_max("zoom_index", r.read_u8()?, 3)?,
+            sensor_mode: validate_tag_max("sensor_mode", r.read_u8()?, 2)?,
+            action: validate_tag_max("action", r.read_u8()?, 5)?,
+        }),
+        0x13 => ClientMessage::UavPayloadDrop(UavPayloadDropMsg {
+            uav_id: r.read_u32()?,
+            slot_index: validate_tag_max("slot_index", r.read_u8()?, 1)?,
+        }),
+        0x14 => ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: validate_tag_max("action", r.read_u8()?, 3)?,
+            uav_id: r.read_u32()?,
         }),
         0x15 => ClientMessage::RadioDeviceControl(RadioDeviceControlMsg {
             target: validate_tag_max("target", r.read_u8()?, 1)?,
@@ -706,6 +838,40 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(m.side_cells);
             w.write_bytes("zlib_payload", &m.zlib_payload, MAX_MAP_TILE_BYTES)?;
         }
+        ServerMessage::UavLauncherState(m) => {
+            w.write_u8(0x17);
+            w.write_u32(m.launcher_id);
+            w.write_u8(m.team_id);
+            w.write_str_max("spec_id", &m.spec_id, MAX_ORDNANCE_ID_LEN)?;
+            w.write_vec3_f64("pos", m.pos)?;
+            w.write_f32("yaw_rad", m.yaw_rad)?;
+            w.write_u8(validate_tag_max("state", m.state, 4)?);
+            w.write_f32(
+                "reload_progress",
+                validate_unit_progress("reload_progress", m.reload_progress)?,
+            )?;
+            w.write_u8(m.reserve_drones);
+        }
+        ServerMessage::UavSpawn(m) => {
+            w.write_u8(0x18);
+            encode_uav_spawn(&mut w, m)?;
+        }
+        ServerMessage::UavStateBatch(m) => {
+            w.write_u8(0x19);
+            encode_uav_state_batch(&mut w, m)?;
+        }
+        ServerMessage::UavDespawn(m) => {
+            w.write_u8(0x1A);
+            w.write_u32(m.uav_id);
+            w.write_u8(validate_tag_max("reason", m.reason, 5)?);
+            w.write_vec3_f64("pos", m.pos)?;
+            w.write_vec3_f32("normal", m.normal)?;
+            w.write_opt(m.hit_vehicle_id, |w, id| {
+                w.write_u32(id);
+                Ok(())
+            })?;
+            w.write_bool(m.warhead_detonated);
+        }
         ServerMessage::BlastWaveEvent(m) => {
             w.write_u8(0x1B);
             w.write_vec3_f64("origin", m.origin)?;
@@ -718,12 +884,68 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
                 "directivity",
                 validate_non_negative("directivity", m.directivity)?,
             )?;
-            w.write_u8(validate_tag_max("source_kind", m.source_kind, 2)?);
+            w.write_u8(validate_tag_max("source_kind", m.source_kind, 5)?);
             w.write_f32(
                 "max_radius_m",
                 validate_non_negative("max_radius_m", m.max_radius_m)?,
             )?;
             w.write_u32(m.emitted_tick);
+        }
+        ServerMessage::GrenadeEvent(m) => {
+            w.write_u8(0x1C);
+            w.write_u32(m.grenade_entity_id);
+            w.write_u32(m.thrower_entity_id);
+            w.write_str_max("grenade_id", &m.grenade_id, MAX_ORDNANCE_ID_LEN)?;
+            w.write_u8(validate_tag_max("event_kind", m.event_kind, 6)?);
+            w.write_vec3_f64("pos", m.pos)?;
+            w.write_vec3_f32("vel", m.vel)?;
+            w.write_vec3_f32("normal", m.normal)?;
+            w.write_f32(
+                "remaining_fuze_s",
+                validate_non_negative("remaining_fuze_s", m.remaining_fuze_s)?,
+            )?;
+        }
+        ServerMessage::UavDropProjectile(m) => {
+            w.write_u8(0x1D);
+            w.write_u32(m.drop_id);
+            w.write_u32(m.source_uav_id);
+            w.write_str_max("ordnance_id", &m.ordnance_id, MAX_ORDNANCE_ID_LEN)?;
+            w.write_u8(validate_tag_max("event_kind", m.event_kind, 2)?);
+            w.write_vec3_f64("pos", m.pos)?;
+            w.write_vec3_f32("vel", m.vel)?;
+            w.write_f32(
+                "remaining_fuze_s",
+                validate_non_negative("remaining_fuze_s", m.remaining_fuze_s)?,
+            )?;
+        }
+        ServerMessage::FpvLinkTelemetry(m) => {
+            w.write_u8(0x1E);
+            encode_fpv_link_telemetry(&mut w, m)?;
+        }
+        ServerMessage::FuelFirePatchSync(m) => {
+            w.write_u8(0x1F);
+            w.write_slice_u8("patches", &m.patches, MAX_FUEL_FIRE_PATCHES, |w, p| {
+                w.write_u32(p.patch_id);
+                w.write_vec3_f64("pos", p.pos)?;
+                w.write_f32("radius_m", validate_non_negative("radius_m", p.radius_m)?)?;
+                w.write_f32(
+                    "remaining_s",
+                    validate_non_negative("remaining_s", p.remaining_s)?,
+                )?;
+                Ok(())
+            })?;
+        }
+        ServerMessage::FiberFilamentSync(m) => {
+            w.write_u8(0x20);
+            w.write_u32(m.uav_id);
+            w.write_bool(m.snapped);
+            w.write_f32(
+                "total_length_m",
+                validate_non_negative("total_length_m", m.total_length_m)?,
+            )?;
+            w.write_slice_u8("nodes", &m.nodes, MAX_FIBER_NODES, |w, &node| {
+                w.write_vec3_f32("node", node)
+            })?;
         }
         ServerMessage::RadioUdpSession(m) => {
             w.write_u8(0x21);
@@ -749,6 +971,10 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
         ServerMessage::EwJammerRadioSync(m) => {
             w.write_u8(0x25);
             encode_ew_jammer_radio_sync(&mut w, m)?;
+        }
+        ServerMessage::PeerUavVisualSync(m) => {
+            w.write_u8(0x26);
+            encode_peer_uav_visual_sync(&mut w, m)?;
         }
         ServerMessage::MedicalDetailedState(m) => {
             w.write_u8(0x28);
@@ -1048,14 +1274,79 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             side_cells: r.read_u8()?,
             zlib_payload: r.read_bytes("zlib_payload", MAX_MAP_TILE_BYTES)?,
         }),
+        0x17 => ServerMessage::UavLauncherState(UavLauncherStateMsg {
+            launcher_id: r.read_u32()?,
+            team_id: r.read_u8()?,
+            spec_id: r.read_str_max("spec_id", MAX_ORDNANCE_ID_LEN)?,
+            pos: r.read_vec3_f64("pos")?,
+            yaw_rad: r.read_f32("yaw_rad")?,
+            state: validate_tag_max("state", r.read_u8()?, 4)?,
+            reload_progress: validate_unit_progress(
+                "reload_progress",
+                r.read_f32("reload_progress")?,
+            )?,
+            reserve_drones: r.read_u8()?,
+        }),
+        0x18 => ServerMessage::UavSpawn(decode_uav_spawn(&mut r)?),
+        0x19 => ServerMessage::UavStateBatch(decode_uav_state_batch(&mut r)?),
+        0x1A => ServerMessage::UavDespawn(UavDespawnMsg {
+            uav_id: r.read_u32()?,
+            reason: validate_tag_max("reason", r.read_u8()?, 5)?,
+            pos: r.read_vec3_f64("pos")?,
+            normal: r.read_vec3_f32("normal")?,
+            hit_vehicle_id: r.read_opt("hit_vehicle_id", |r| r.read_u32())?,
+            warhead_detonated: r.read_bool("warhead_detonated")?,
+        }),
         0x1B => ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
             origin: r.read_vec3_f64("origin")?,
             tnt_eq_kg: validate_non_negative("tnt_eq_kg", r.read_f32("tnt_eq_kg")?)?,
             dir: r.read_vec3_f32("dir")?,
             directivity: validate_non_negative("directivity", r.read_f32("directivity")?)?,
-            source_kind: validate_tag_max("source_kind", r.read_u8()?, 2)?,
+            source_kind: validate_tag_max("source_kind", r.read_u8()?, 5)?,
             max_radius_m: validate_non_negative("max_radius_m", r.read_f32("max_radius_m")?)?,
             emitted_tick: r.read_u32()?,
+        }),
+        0x1C => ServerMessage::GrenadeEvent(GrenadeEventMsg {
+            grenade_entity_id: r.read_u32()?,
+            thrower_entity_id: r.read_u32()?,
+            grenade_id: r.read_str_max("grenade_id", MAX_ORDNANCE_ID_LEN)?,
+            event_kind: validate_tag_max("event_kind", r.read_u8()?, 6)?,
+            pos: r.read_vec3_f64("pos")?,
+            vel: r.read_vec3_f32("vel")?,
+            normal: r.read_vec3_f32("normal")?,
+            remaining_fuze_s: validate_non_negative(
+                "remaining_fuze_s",
+                r.read_f32("remaining_fuze_s")?,
+            )?,
+        }),
+        0x1D => ServerMessage::UavDropProjectile(UavDropProjectileMsg {
+            drop_id: r.read_u32()?,
+            source_uav_id: r.read_u32()?,
+            ordnance_id: r.read_str_max("ordnance_id", MAX_ORDNANCE_ID_LEN)?,
+            event_kind: validate_tag_max("event_kind", r.read_u8()?, 2)?,
+            pos: r.read_vec3_f64("pos")?,
+            vel: r.read_vec3_f32("vel")?,
+            remaining_fuze_s: validate_non_negative(
+                "remaining_fuze_s",
+                r.read_f32("remaining_fuze_s")?,
+            )?,
+        }),
+        0x1E => ServerMessage::FpvLinkTelemetry(decode_fpv_link_telemetry(&mut r)?),
+        0x1F => ServerMessage::FuelFirePatchSync(FuelFirePatchSyncMsg {
+            patches: r.read_vec_u8("patches", MAX_FUEL_FIRE_PATCHES, |r| {
+                Ok(FuelFirePatchEntry {
+                    patch_id: r.read_u32()?,
+                    pos: r.read_vec3_f64("pos")?,
+                    radius_m: validate_non_negative("radius_m", r.read_f32("radius_m")?)?,
+                    remaining_s: validate_non_negative("remaining_s", r.read_f32("remaining_s")?)?,
+                })
+            })?,
+        }),
+        0x20 => ServerMessage::FiberFilamentSync(FiberFilamentSyncMsg {
+            uav_id: r.read_u32()?,
+            snapped: r.read_bool("snapped")?,
+            total_length_m: validate_non_negative("total_length_m", r.read_f32("total_length_m")?)?,
+            nodes: r.read_vec_u8("nodes", MAX_FIBER_NODES, |r| r.read_vec3_f32("node"))?,
         }),
         0x21 => ServerMessage::RadioUdpSession(RadioUdpSessionMsg {
             udp_port: r.read_u16()?,
@@ -1071,6 +1362,7 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             current_freq_khz: validate_freq_khz("current_freq_khz", r.read_u32()?)?,
         }),
         0x25 => ServerMessage::EwJammerRadioSync(decode_ew_jammer_radio_sync(&mut r)?),
+        0x26 => ServerMessage::PeerUavVisualSync(decode_peer_uav_visual_sync(&mut r)?),
         0x28 => ServerMessage::MedicalDetailedState(decode_medical_detailed_state(&mut r)?),
         0x29 => ServerMessage::MedicalInspectSnapshot(decode_medical_inspect_snapshot(&mut r)?),
         0x2A => ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
@@ -1480,14 +1772,23 @@ fn decode_zone(r: &mut Reader<'_>) -> Result<ZoneHealthEntry, ProtocolError> {
     })
 }
 
-fn validate_unit_progress(field: &'static str, v: f32) -> Result<f32, ProtocolError> {
+fn validate_range_f32(
+    field: &'static str,
+    v: f32,
+    min: f32,
+    max: f32,
+) -> Result<f32, ProtocolError> {
     if !v.is_finite() {
         return Err(ProtocolError::NonFiniteFloat { field });
     }
-    if !(0.0..=1.0).contains(&v) {
+    if !(min..=max).contains(&v) {
         return Err(ProtocolError::OutOfRange { field });
     }
     Ok(v)
+}
+
+fn validate_unit_progress(field: &'static str, v: f32) -> Result<f32, ProtocolError> {
+    validate_range_f32(field, v, 0.0, 1.0)
 }
 
 fn validate_non_negative(field: &'static str, v: f32) -> Result<f32, ProtocolError> {
@@ -1794,6 +2095,322 @@ fn decode_ew_jammer_radio_sync(r: &mut Reader<'_>) -> Result<EwJammerRadioSyncMs
                 )?,
                 hp_ratio: validate_unit_progress("hp_ratio", r.read_f32("hp_ratio")?)?,
                 just_destroyed: r.read_bool("just_destroyed")?,
+            })
+        })?,
+    })
+}
+
+fn encode_uav_waypoints(
+    w: &mut Writer,
+    waypoints: &[UavWaypointEntry],
+) -> Result<(), ProtocolError> {
+    w.write_slice_u8("waypoints", waypoints, MAX_UAV_WAYPOINTS, |w, wp| {
+        w.write_f64("x", wp.x)?;
+        w.write_f64("z", wp.z)?;
+        w.write_f32(
+            "cruise_alt_m",
+            validate_range_f32("cruise_alt_m", wp.cruise_alt_m, 20.0, 300.0)?,
+        )?;
+        Ok(())
+    })
+}
+
+fn decode_uav_waypoints(r: &mut Reader<'_>) -> Result<Vec<UavWaypointEntry>, ProtocolError> {
+    r.read_vec_u8("waypoints", MAX_UAV_WAYPOINTS, |r| {
+        Ok(UavWaypointEntry {
+            x: r.read_f64("x")?,
+            z: r.read_f64("z")?,
+            cruise_alt_m: validate_range_f32(
+                "cruise_alt_m",
+                r.read_f32("cruise_alt_m")?,
+                20.0,
+                300.0,
+            )?,
+        })
+    })
+}
+
+fn encode_uav_launch_order(w: &mut Writer, m: &UavLaunchOrderMsg) -> Result<(), ProtocolError> {
+    w.write_u32(m.launcher_id);
+    w.write_str_max("uav_spec_id", &m.uav_spec_id, MAX_ORDNANCE_ID_LEN)?;
+    w.write_u8(validate_tag_max("terminal_mode", m.terminal_mode, 1)?);
+    w.write_f32(
+        "default_cruise_alt_m",
+        validate_range_f32("default_cruise_alt_m", m.default_cruise_alt_m, 20.0, 300.0)?,
+    )?;
+    w.write_f32(
+        "dive_angle_deg",
+        validate_range_f32("dive_angle_deg", m.dive_angle_deg, 20.0, 80.0)?,
+    )?;
+    w.write_f32(
+        "orbit_radius_m",
+        validate_range_f32("orbit_radius_m", m.orbit_radius_m, 50.0, 300.0)?,
+    )?;
+    encode_uav_waypoints(w, &m.waypoints)?;
+    w.write_vec3_f64("target_pos", m.target_pos)?;
+    Ok(())
+}
+
+fn decode_uav_launch_order(r: &mut Reader<'_>) -> Result<UavLaunchOrderMsg, ProtocolError> {
+    Ok(UavLaunchOrderMsg {
+        launcher_id: r.read_u32()?,
+        uav_spec_id: r.read_str_max("uav_spec_id", MAX_ORDNANCE_ID_LEN)?,
+        terminal_mode: validate_tag_max("terminal_mode", r.read_u8()?, 1)?,
+        default_cruise_alt_m: validate_range_f32(
+            "default_cruise_alt_m",
+            r.read_f32("default_cruise_alt_m")?,
+            20.0,
+            300.0,
+        )?,
+        dive_angle_deg: validate_range_f32(
+            "dive_angle_deg",
+            r.read_f32("dive_angle_deg")?,
+            20.0,
+            80.0,
+        )?,
+        orbit_radius_m: validate_range_f32(
+            "orbit_radius_m",
+            r.read_f32("orbit_radius_m")?,
+            50.0,
+            300.0,
+        )?,
+        waypoints: decode_uav_waypoints(r)?,
+        target_pos: r.read_vec3_f64("target_pos")?,
+    })
+}
+
+fn encode_uav_spawn(w: &mut Writer, m: &UavSpawnMsg) -> Result<(), ProtocolError> {
+    w.write_u32(m.uav_id);
+    w.write_u32(m.owner_launcher_id);
+    w.write_u32(m.owner_entity_id);
+    w.write_u8(m.team_id);
+    w.write_str_max("spec_id", &m.spec_id, MAX_ORDNANCE_ID_LEN)?;
+    w.write_str_max("payload_id", &m.payload_id, MAX_ORDNANCE_ID_LEN)?;
+    w.write_u16(m.flags);
+    w.write_vec3_f64("pos", m.pos)?;
+    w.write_vec3_f32("vel", m.vel)?;
+    w.write_f32("yaw_rad", m.yaw_rad)?;
+    w.write_f32("pitch_rad", m.pitch_rad)?;
+    w.write_f32("roll_rad", m.roll_rad)?;
+    w.write_u8(validate_tag_max("terminal_mode", m.terminal_mode, 1)?);
+    w.write_f32(
+        "orbit_radius_m",
+        validate_non_negative("orbit_radius_m", m.orbit_radius_m)?,
+    )?;
+    encode_uav_waypoints(w, &m.waypoints)?;
+    w.write_vec3_f64("target_pos", m.target_pos)?;
+    Ok(())
+}
+
+fn decode_uav_spawn(r: &mut Reader<'_>) -> Result<UavSpawnMsg, ProtocolError> {
+    Ok(UavSpawnMsg {
+        uav_id: r.read_u32()?,
+        owner_launcher_id: r.read_u32()?,
+        owner_entity_id: r.read_u32()?,
+        team_id: r.read_u8()?,
+        spec_id: r.read_str_max("spec_id", MAX_ORDNANCE_ID_LEN)?,
+        payload_id: r.read_str_max("payload_id", MAX_ORDNANCE_ID_LEN)?,
+        flags: r.read_u16()?,
+        pos: r.read_vec3_f64("pos")?,
+        vel: r.read_vec3_f32("vel")?,
+        yaw_rad: r.read_f32("yaw_rad")?,
+        pitch_rad: r.read_f32("pitch_rad")?,
+        roll_rad: r.read_f32("roll_rad")?,
+        terminal_mode: validate_tag_max("terminal_mode", r.read_u8()?, 1)?,
+        orbit_radius_m: validate_non_negative("orbit_radius_m", r.read_f32("orbit_radius_m")?)?,
+        waypoints: decode_uav_waypoints(r)?,
+        target_pos: r.read_vec3_f64("target_pos")?,
+    })
+}
+
+fn encode_uav_state_batch(w: &mut Writer, m: &UavStateBatchMsg) -> Result<(), ProtocolError> {
+    w.write_slice_u8("entries", &m.entries, MAX_UAV_STATES, |w, e| {
+        w.write_u32(e.uav_id);
+        w.write_vec3_f64("pos", e.pos)?;
+        w.write_vec3_f32("vel", e.vel)?;
+        w.write_f32("yaw_rad", e.yaw_rad)?;
+        w.write_f32("pitch_rad", e.pitch_rad)?;
+        w.write_f32("roll_rad", e.roll_rad)?;
+        w.write_f32("elevon_left_rad", e.elevon_left_rad)?;
+        w.write_f32("elevon_right_rad", e.elevon_right_rad)?;
+        w.write_f32("gimbal_yaw_rad", e.gimbal_yaw_rad)?;
+        w.write_f32("gimbal_pitch_rad", e.gimbal_pitch_rad)?;
+        w.write_f32("prop_rpm", validate_non_negative("prop_rpm", e.prop_rpm)?)?;
+        w.write_u8(e.flight_phase.as_u8());
+        w.write_u16(e.flags);
+        w.write_f32(
+            "remaining_fuel_s",
+            validate_non_negative("remaining_fuel_s", e.remaining_fuel_s)?,
+        )?;
+        w.write_u8(e.active_waypoint_idx);
+        Ok(())
+    })
+}
+
+fn decode_uav_state_batch(r: &mut Reader<'_>) -> Result<UavStateBatchMsg, ProtocolError> {
+    Ok(UavStateBatchMsg {
+        entries: r.read_vec_u8("entries", MAX_UAV_STATES, |r| {
+            Ok(UavStateEntry {
+                uav_id: r.read_u32()?,
+                pos: r.read_vec3_f64("pos")?,
+                vel: r.read_vec3_f32("vel")?,
+                yaw_rad: r.read_f32("yaw_rad")?,
+                pitch_rad: r.read_f32("pitch_rad")?,
+                roll_rad: r.read_f32("roll_rad")?,
+                elevon_left_rad: r.read_f32("elevon_left_rad")?,
+                elevon_right_rad: r.read_f32("elevon_right_rad")?,
+                gimbal_yaw_rad: r.read_f32("gimbal_yaw_rad")?,
+                gimbal_pitch_rad: r.read_f32("gimbal_pitch_rad")?,
+                prop_rpm: validate_non_negative("prop_rpm", r.read_f32("prop_rpm")?)?,
+                flight_phase: UavFlightPhase::try_from(r.read_u8()?)?,
+                flags: r.read_u16()?,
+                remaining_fuel_s: validate_non_negative(
+                    "remaining_fuel_s",
+                    r.read_f32("remaining_fuel_s")?,
+                )?,
+                active_waypoint_idx: r.read_u8()?,
+            })
+        })?,
+    })
+}
+
+fn encode_fpv_link_telemetry(w: &mut Writer, m: &FpvLinkTelemetryMsg) -> Result<(), ProtocolError> {
+    w.write_u32(m.uav_id);
+    w.write_u8(validate_tag_max("signal_mode", m.signal_mode, 3)?);
+    w.write_f32("link_q", validate_unit_progress("link_q", m.link_q)?)?;
+    w.write_f32(
+        "jammer_intensity",
+        validate_unit_progress("jammer_intensity", m.jammer_intensity)?,
+    )?;
+    w.write_bool(m.fiber_optic);
+    w.write_f32(
+        "fiber_used_m",
+        validate_non_negative("fiber_used_m", m.fiber_used_m)?,
+    )?;
+    w.write_f32(
+        "fiber_max_m",
+        validate_non_negative("fiber_max_m", m.fiber_max_m)?,
+    )?;
+    w.write_f32(
+        "fiber_tension_01",
+        validate_unit_progress("fiber_tension_01", m.fiber_tension_01)?,
+    )?;
+    w.write_f32(
+        "battery_ratio",
+        validate_unit_progress("battery_ratio", m.battery_ratio)?,
+    )?;
+    w.write_f32("agl_altitude_m", m.agl_altitude_m)?;
+    w.write_f32(
+        "drop_fall_time_s",
+        validate_non_negative("drop_fall_time_s", m.drop_fall_time_s)?,
+    )?;
+    w.write_u32(m.optical_lock_vehicle_id);
+    w.write_vec3_f64("optical_lock_world_pos", m.optical_lock_world_pos)?;
+    w.write_u8(m.remaining_drops);
+    w.write_str_max(
+        "loaded_payload_id",
+        &m.loaded_payload_id,
+        MAX_ORDNANCE_ID_LEN,
+    )?;
+    Ok(())
+}
+
+fn decode_fpv_link_telemetry(r: &mut Reader<'_>) -> Result<FpvLinkTelemetryMsg, ProtocolError> {
+    Ok(FpvLinkTelemetryMsg {
+        uav_id: r.read_u32()?,
+        signal_mode: validate_tag_max("signal_mode", r.read_u8()?, 3)?,
+        link_q: validate_unit_progress("link_q", r.read_f32("link_q")?)?,
+        jammer_intensity: validate_unit_progress(
+            "jammer_intensity",
+            r.read_f32("jammer_intensity")?,
+        )?,
+        fiber_optic: r.read_bool("fiber_optic")?,
+        fiber_used_m: validate_non_negative("fiber_used_m", r.read_f32("fiber_used_m")?)?,
+        fiber_max_m: validate_non_negative("fiber_max_m", r.read_f32("fiber_max_m")?)?,
+        fiber_tension_01: validate_unit_progress(
+            "fiber_tension_01",
+            r.read_f32("fiber_tension_01")?,
+        )?,
+        battery_ratio: validate_unit_progress("battery_ratio", r.read_f32("battery_ratio")?)?,
+        agl_altitude_m: r.read_f32("agl_altitude_m")?,
+        drop_fall_time_s: validate_non_negative(
+            "drop_fall_time_s",
+            r.read_f32("drop_fall_time_s")?,
+        )?,
+        optical_lock_vehicle_id: r.read_u32()?,
+        optical_lock_world_pos: r.read_vec3_f64("optical_lock_world_pos")?,
+        remaining_drops: r.read_u8()?,
+        loaded_payload_id: r.read_str_max("loaded_payload_id", MAX_ORDNANCE_ID_LEN)?,
+    })
+}
+
+fn encode_peer_uav_visual_sync(
+    w: &mut Writer,
+    m: &PeerUavVisualSyncMsg,
+) -> Result<(), ProtocolError> {
+    w.write_slice_u8("peers", &m.peers, MAX_PEER_UAV_VISUALS, |w, p| {
+        w.write_u32(p.entity_id);
+        w.write_str_max("held_item_id", &p.held_item_id, MAX_ORDNANCE_ID_LEN)?;
+        w.write_bool(p.goggles_worn);
+        w.write_bool(p.goggles_down);
+        w.write_bool(p.operator_live);
+        w.write_f32(
+            "stick_left_x",
+            validate_range_f32("stick_left_x", p.stick_left_x, -1.0, 1.0)?,
+        )?;
+        w.write_f32(
+            "stick_left_y",
+            validate_range_f32("stick_left_y", p.stick_left_y, -1.0, 1.0)?,
+        )?;
+        w.write_f32(
+            "stick_right_x",
+            validate_range_f32("stick_right_x", p.stick_right_x, -1.0, 1.0)?,
+        )?;
+        w.write_f32(
+            "stick_right_y",
+            validate_range_f32("stick_right_y", p.stick_right_y, -1.0, 1.0)?,
+        )?;
+        w.write_bool(p.grenade_pin_pulled);
+        w.write_bool(p.grenade_spoon_popped);
+        Ok(())
+    })
+}
+
+fn decode_peer_uav_visual_sync(r: &mut Reader<'_>) -> Result<PeerUavVisualSyncMsg, ProtocolError> {
+    Ok(PeerUavVisualSyncMsg {
+        peers: r.read_vec_u8("peers", MAX_PEER_UAV_VISUALS, |r| {
+            Ok(PeerUavVisualEntry {
+                entity_id: r.read_u32()?,
+                held_item_id: r.read_str_max("held_item_id", MAX_ORDNANCE_ID_LEN)?,
+                goggles_worn: r.read_bool("goggles_worn")?,
+                goggles_down: r.read_bool("goggles_down")?,
+                operator_live: r.read_bool("operator_live")?,
+                stick_left_x: validate_range_f32(
+                    "stick_left_x",
+                    r.read_f32("stick_left_x")?,
+                    -1.0,
+                    1.0,
+                )?,
+                stick_left_y: validate_range_f32(
+                    "stick_left_y",
+                    r.read_f32("stick_left_y")?,
+                    -1.0,
+                    1.0,
+                )?,
+                stick_right_x: validate_range_f32(
+                    "stick_right_x",
+                    r.read_f32("stick_right_x")?,
+                    -1.0,
+                    1.0,
+                )?,
+                stick_right_y: validate_range_f32(
+                    "stick_right_y",
+                    r.read_f32("stick_right_y")?,
+                    -1.0,
+                    1.0,
+                )?,
+                grenade_pin_pulled: r.read_bool("grenade_pin_pulled")?,
+                grenade_spoon_popped: r.read_bool("grenade_spoon_popped")?,
             })
         })?,
     })

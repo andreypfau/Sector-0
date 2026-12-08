@@ -4,7 +4,7 @@ use bevy_app::{App, FixedUpdate, Plugin};
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
 use bevy_ecs::prelude::{
-    Commands, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, Single, With,
+    Commands, Component, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, Single, With,
 };
 use bevy_ecs::system::SystemParam;
 use glam::{DVec3, Quat, Vec3};
@@ -19,7 +19,7 @@ use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
 use mcrs_minecraft_game_mode::PlayerGameMode;
-use mcrs_minecraft_item_component::CustomData;
+use mcrs_minecraft_item_component::{Count, CustomData};
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
 use sector0_ballistics::{BoneWorldTransforms, trace_armor_layers};
@@ -29,7 +29,7 @@ use sector0_medical::LifeState;
 use sector0_protocol::limits::MAX_RADIO_JAMMERS;
 use sector0_protocol::messages::{
     ClientMessage, EwJammerConfigMsg, EwJammerEntry, EwJammerMountActionMsg, EwJammerRadioSyncMsg,
-    FLAG_ENGINE_DISABLED, FLAG_KNOCKED_OUT, ServerMessage,
+    FLAG_ENGINE_DISABLED, FLAG_KNOCKED_OUT, ServerMessage, UavEquipmentActionMsg,
 };
 use sector0_radio::jamming::{JammerEmitter, compute_uav_jamming};
 use sector0_radio::{EwJamMode, PlacementMode, STATION_88_KHZ, clamp_freq_khz};
@@ -37,9 +37,9 @@ use sector0_radio::{EwJamMode, PlacementMode, STATION_88_KHZ, clamp_freq_khz};
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, raycast_voxels};
 use crate::equipment_items::{
-    EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, auto_grant_spawned_equipment,
-    clear_equipment_slot, find_available_equipment_slot, place_equipment_in_slot,
-    player_held_equipment_by_data, stack_equipment_id_from_custom_data,
+    EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, OFFHAND_SLOT, auto_grant_spawned_equipment,
+    clear_equipment_slot, consume_equipment_item, find_available_equipment_slot,
+    place_equipment_in_slot, player_held_equipment_by_data, stack_equipment_id_from_custom_data,
 };
 use crate::intel_plugin::TEAM_FRIENDLY;
 use crate::medical_plugin::PlayerMedical;
@@ -63,11 +63,34 @@ pub const EW_PICKUP_MAX_DIST_M: f64 = 3.2;
 pub const EW_CONFIG_MAX_DIST_M: f64 = 3.6;
 pub const EW_EYE_SERVER_TOLERANCE_M: f64 = 2.5;
 pub const EW_DEFAULT_FREQ_KHZ: u32 = STATION_88_KHZ;
+pub const EW_THROW_SPEED_MPS: f32 = 7.5;
+const EW_THROW_GRAVITY_MPS2: f32 = 9.81;
+const EW_THROW_MAX_AGE_S: f32 = 10.0;
 
 const ACTION_ATTACH_VEHICLE: u8 = 0;
 const ACTION_PLACE_GROUND: u8 = 1;
 const ACTION_PICK_UP: u8 = 2;
 const ACTION_TOGGLE_CARRIED: u8 = 3;
+const UAV_ACTION_THROW_EW_JAMMER: u8 = 0;
+
+/// In-flight parabolic `ew_jammer_dome` projectile spawned by `UavEquipmentAction::ThrowEwJammer`.
+#[derive(Component, Debug, Clone)]
+pub struct ThrownEwJammer {
+    pub thrower_entity: Entity,
+    pub thrower_net_id: u32,
+    pub team_id: u8,
+    pub pos: DVec3,
+    pub vel: Vec3,
+    pub yaw_rad: f32,
+    pub mode: EwJamMode,
+    pub center_freq_khz: u32,
+    pub active: bool,
+    pub age_s: f32,
+}
+
+/// Active thrown EW jammer projectiles stepped at 20 Hz in `FixedUpdate`.
+#[derive(Resource, Default, Debug)]
+pub struct ActiveThrownEwJammers(pub Vec<ThrownEwJammer>);
 
 #[derive(Message, Clone, Copy, Debug)]
 pub struct EwJammerDamageEvent {
@@ -215,6 +238,85 @@ impl EwJammerRegistry {
     fn alloc_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_system_vehicle_jammer(
+        &mut self,
+        vehicle_entity: Entity,
+        vehicle_id: u32,
+        team_id: u8,
+        spec: &VehicleSpec,
+        geo: &GeoModel,
+        vehicle: &Vehicle,
+        mode: EwJamMode,
+    ) -> u32 {
+        let bones = compute_vehicle_bones(geo, spec, vehicle);
+        let probe_eye = vehicle.chassis.pos + DVec3::Y * 4.5;
+        let hit = raycast_vehicle_surface(
+            spec,
+            geo,
+            vehicle_entity,
+            vehicle,
+            probe_eye,
+            DVec3::NEG_Y,
+            5.0,
+        );
+        let (bone_name, world_pos, world_normal, local_pos, local_normal) = match hit {
+            Some(h) => (
+                h.bone_name,
+                h.world_pos,
+                h.world_normal,
+                h.local_pos,
+                h.local_normal,
+            ),
+            None => {
+                let fallback_bone = if bones.get("turret_shell").is_some() {
+                    "turret_shell"
+                } else {
+                    "hull_body"
+                };
+                let world_p = vehicle.chassis.pos + DVec3::Y * 2.4;
+                let local_p = bones
+                    .world_to_bone_local(fallback_bone, world_p)
+                    .unwrap_or([0.0, 2.4, 0.0]);
+                (
+                    fallback_bone.to_owned(),
+                    world_p,
+                    Vec3::Y,
+                    local_p,
+                    [0.0, 1.0, 0.0],
+                )
+            }
+        };
+        let using_generator =
+            (vehicle.damage.state_flags() & (FLAG_ENGINE_DISABLED | FLAG_KNOCKED_OUT)) == 0;
+        let id = self.alloc_id();
+        self.jammers.push(EwJammerRecord {
+            jammer_id: id,
+            owner_entity: Entity::PLACEHOLDER,
+            owner_entity_id: 0,
+            team_id,
+            placement: PlacementMode::VehicleMounted,
+            active: true,
+            mode,
+            center_freq_khz: EW_DEFAULT_FREQ_KHZ,
+            pos: world_pos,
+            yaw_rad: vehicle.turret.yaw_rad,
+            world_normal,
+            attach_vehicle_entity: Some(vehicle_entity),
+            attach_vehicle_id: vehicle_id,
+            attach_bone: bone_name,
+            attach_local_pos: local_pos,
+            attach_local_normal: local_normal,
+            battery_s: EW_VEHICLE_BACKUP_BATTERY_S,
+            using_generator,
+            hp: EW_JAMMER_MAX_HP,
+            just_destroyed: false,
+            destroyed_sync_sent: false,
+        });
+        self.dirty = true;
         id
     }
 
@@ -442,12 +544,14 @@ impl Plugin for Sector0EwJammerPlugin {
                 sub_app.insert_resource(EquipmentRequestSource(source));
             }
             sub_app.init_resource::<EwJammerRegistry>();
+            sub_app.init_resource::<ActiveThrownEwJammers>();
             sub_app.add_message::<EwJammerDamageEvent>();
             sub_app.add_systems(
                 FixedUpdate,
                 (
                     auto_grant_spawned_equipment,
                     process_ew_jammer_packets,
+                    step_thrown_ew_jammers,
                     sync_vehicle_ew_flags,
                 )
                     .chain()
@@ -666,7 +770,7 @@ fn raycast_vehicle_surface(
     best
 }
 
-fn ray_aabb_with_normal(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<(f32, Vec3)> {
+pub(crate) fn ray_aabb_with_normal(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<(f32, Vec3)> {
     let mut t_enter = f32::NEG_INFINITY;
     let mut t_exit = f32::INFINITY;
     let mut hit_axis: Option<(usize, f32)> = None;
@@ -733,6 +837,7 @@ struct EwPacketContext<'w, 's> {
     catalog: Res<'w, VehicleCatalog>,
     index: Res<'w, VehicleIndex>,
     custom_data: Query<'w, 's, &'static CustomData>,
+    counts: Query<'w, 's, &'static Count>,
     table: Option<Res<'w, ItemTable>>,
     vanilla_requests: Option<Res<'w, VanillaInventoryRequests>>,
     fallback_source: Option<Res<'w, EquipmentRequestSource>>,
@@ -824,6 +929,7 @@ fn consume_held_jammer_slot(
 fn process_ew_jammer_packets(
     mut reader: MessageReader<Sector0ClientPacket>,
     mut registry: ResMut<EwJammerRegistry>,
+    mut thrown: ResMut<ActiveThrownEwJammers>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
     players: EwPlayerQuery<'_, '_>,
     ctx: EwPacketContext<'_, '_>,
@@ -852,6 +958,19 @@ fn process_ew_jammer_packets(
                     &players,
                     &ctx,
                     view.as_ref(),
+                    &mut slot_overlay,
+                    &mut commands,
+                );
+            }
+            ClientMessage::UavEquipmentAction(msg) if msg.action == UAV_ACTION_THROW_EW_JAMMER => {
+                handle_throw_ew_jammer(
+                    pkt.entity,
+                    msg,
+                    &mut registry,
+                    &mut thrown,
+                    &vehicles,
+                    &players,
+                    &ctx,
                     &mut slot_overlay,
                     &mut commands,
                 );
@@ -1053,37 +1172,18 @@ fn handle_ew_mount_action(
                 return;
             }
             let (mode, freq, active) = take_carried_jammer_state(registry, player);
-            let using_generator = vehicles.get(hit.vehicle_entity).ok().is_some_and(|(_, v)| {
-                (v.damage.state_flags() & (FLAG_ENGINE_DISABLED | FLAG_KNOCKED_OUT)) == 0
-            });
-            let id = registry.alloc_id();
-            registry.jammers.push(EwJammerRecord {
-                jammer_id: id,
-                owner_entity: player,
-                owner_entity_id: net_id,
-                team_id: TEAM_FRIENDLY,
-                placement: PlacementMode::VehicleMounted,
-                active,
+            deploy_vehicle_mounted_jammer(
+                registry,
+                vehicles,
+                player,
+                net_id,
+                TEAM_FRIENDLY,
+                hit,
+                look_dir_to_yaw(look),
                 mode,
-                center_freq_khz: freq,
-                pos: hit.world_pos,
-                yaw_rad: look_dir_to_yaw(look),
-                world_normal: hit.world_normal,
-                attach_vehicle_entity: Some(hit.vehicle_entity),
-                attach_vehicle_id: hit.vehicle_id,
-                attach_bone: hit.bone_name,
-                attach_local_pos: hit.local_pos,
-                attach_local_normal: hit.local_normal,
-                battery_s: EW_VEHICLE_BACKUP_BATTERY_S,
-                using_generator,
-                hp: EW_JAMMER_MAX_HP,
-                just_destroyed: false,
-                destroyed_sync_sent: false,
-            });
-            if let Ok((_, mut v)) = vehicles.get_mut(hit.vehicle_entity) {
-                v.ew_jammer_mounted = true;
-            }
-            registry.dirty = true;
+                freq,
+                active,
+            );
         }
         ACTION_PLACE_GROUND => {
             if look.length_squared() <= 1e-8 {
@@ -1123,31 +1223,18 @@ fn handle_ew_mount_action(
                 return;
             }
             let (mode, freq, active) = take_carried_jammer_state(registry, player);
-            let id = registry.alloc_id();
-            registry.jammers.push(EwJammerRecord {
-                jammer_id: id,
-                owner_entity: player,
-                owner_entity_id: net_id,
-                team_id: TEAM_FRIENDLY,
-                placement: PlacementMode::GroundDeployed,
-                active,
+            deploy_ground_jammer(
+                registry,
+                player,
+                net_id,
+                TEAM_FRIENDLY,
+                hit.pos,
+                look_dir_to_yaw(look),
+                hit.normal.normalize_or(Vec3::Y),
                 mode,
-                center_freq_khz: freq,
-                pos: hit.pos,
-                yaw_rad: look_dir_to_yaw(look),
-                world_normal: hit.normal.normalize_or(Vec3::Y),
-                attach_vehicle_entity: None,
-                attach_vehicle_id: 0,
-                attach_bone: String::new(),
-                attach_local_pos: [0.0; 3],
-                attach_local_normal: [0.0, 1.0, 0.0],
-                battery_s: EW_GROUND_BATTERY_S,
-                using_generator: false,
-                hp: EW_JAMMER_MAX_HP,
-                just_destroyed: false,
-                destroyed_sync_sent: false,
-            });
-            registry.dirty = true;
+                freq,
+                active,
+            );
         }
         ACTION_PICK_UP => {
             let pickup_reach = |placement: PlacementMode| -> f64 {
@@ -1239,6 +1326,7 @@ fn take_carried_jammer_state(
         .position(|j| j.placement == PlacementMode::Carried && j.owner_entity == player)
     {
         let rec = registry.jammers.remove(pos);
+        registry.dirty = true;
         registry.carried_configs.insert(
             player,
             CarriedConfig {
@@ -1255,6 +1343,339 @@ fn take_carried_jammer_state(
         .copied()
         .unwrap_or_default();
     (cfg.mode, cfg.center_freq_khz, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deploy_vehicle_mounted_jammer(
+    registry: &mut EwJammerRegistry,
+    vehicles: &mut Query<(Entity, &mut Vehicle)>,
+    owner_entity: Entity,
+    owner_entity_id: u32,
+    team_id: u8,
+    hit: VehicleSurfaceHit,
+    yaw_rad: f32,
+    mode: EwJamMode,
+    center_freq_khz: u32,
+    active: bool,
+) {
+    let using_generator = vehicles.get(hit.vehicle_entity).ok().is_some_and(|(_, v)| {
+        (v.damage.state_flags() & (FLAG_ENGINE_DISABLED | FLAG_KNOCKED_OUT)) == 0
+    });
+    let id = registry.alloc_id();
+    registry.jammers.push(EwJammerRecord {
+        jammer_id: id,
+        owner_entity,
+        owner_entity_id,
+        team_id,
+        placement: PlacementMode::VehicleMounted,
+        active,
+        mode,
+        center_freq_khz,
+        pos: hit.world_pos,
+        yaw_rad,
+        world_normal: hit.world_normal,
+        attach_vehicle_entity: Some(hit.vehicle_entity),
+        attach_vehicle_id: hit.vehicle_id,
+        attach_bone: hit.bone_name,
+        attach_local_pos: hit.local_pos,
+        attach_local_normal: hit.local_normal,
+        battery_s: EW_VEHICLE_BACKUP_BATTERY_S,
+        using_generator,
+        hp: EW_JAMMER_MAX_HP,
+        just_destroyed: false,
+        destroyed_sync_sent: false,
+    });
+    if let Ok((_, mut v)) = vehicles.get_mut(hit.vehicle_entity) {
+        v.ew_jammer_mounted = true;
+    }
+    registry.dirty = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deploy_ground_jammer(
+    registry: &mut EwJammerRegistry,
+    owner_entity: Entity,
+    owner_entity_id: u32,
+    team_id: u8,
+    pos: DVec3,
+    yaw_rad: f32,
+    world_normal: Vec3,
+    mode: EwJamMode,
+    center_freq_khz: u32,
+    active: bool,
+) {
+    let id = registry.alloc_id();
+    registry.jammers.push(EwJammerRecord {
+        jammer_id: id,
+        owner_entity,
+        owner_entity_id,
+        team_id,
+        placement: PlacementMode::GroundDeployed,
+        active,
+        mode,
+        center_freq_khz,
+        pos,
+        yaw_rad,
+        world_normal,
+        attach_vehicle_entity: None,
+        attach_vehicle_id: 0,
+        attach_bone: String::new(),
+        attach_local_pos: [0.0; 3],
+        attach_local_normal: [0.0, 1.0, 0.0],
+        battery_s: EW_GROUND_BATTERY_S,
+        using_generator: false,
+        hp: EW_JAMMER_MAX_HP,
+        just_destroyed: false,
+        destroyed_sync_sent: false,
+    });
+    registry.dirty = true;
+}
+
+fn find_unspent_jammer_slot(
+    player: Entity,
+    slots: &Slots,
+    selected: Option<&Selected>,
+    custom_data: &Query<&CustomData>,
+    slot_overlay: &TickSlotOverlay,
+) -> Option<u16> {
+    let mut order: Vec<u16> = Vec::with_capacity(37);
+    if let Some(sel) = held_slot_index(selected) {
+        order.push(sel);
+    }
+    order.push(OFFHAND_SLOT as u16);
+    for idx in 0..36_u16 {
+        if !order.contains(&idx) {
+            order.push(idx);
+        }
+    }
+    for idx in order {
+        if let Some(overridden) = slot_overlay.get(&player).and_then(|m| m.get(&idx)) {
+            if *overridden == Some(ITEM_ID_EW_JAMMER_DOME) {
+                return Some(idx);
+            }
+            continue;
+        }
+        if let Some(stack) = slots.get(usize::from(idx))
+            && custom_data
+                .get(stack)
+                .ok()
+                .and_then(stack_equipment_id_from_custom_data)
+                == Some(ITEM_ID_EW_JAMMER_DOME)
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_throw_ew_jammer(
+    player: Entity,
+    msg: &UavEquipmentActionMsg,
+    registry: &mut EwJammerRegistry,
+    thrown: &mut ActiveThrownEwJammers,
+    vehicles: &Query<(Entity, &mut Vehicle)>,
+    players: &EwPlayerQuery<'_, '_>,
+    ctx: &EwPacketContext<'_, '_>,
+    slot_overlay: &mut TickSlotOverlay,
+    commands: &mut Commands,
+) {
+    let Ok((_, owner, tf, occ, med, slots, selected, _)) = players.get(player) else {
+        return;
+    };
+    if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+        return;
+    }
+    if let Some(occ) = occ {
+        let is_enclosed = vehicles
+            .get(occ.vehicle_entity)
+            .ok()
+            .and_then(|(_, v)| ctx.catalog.get(&v.spec_id))
+            .and_then(|spec| spec.seats.iter().find(|s| s.id == occ.seat_id))
+            .is_none_or(|s| s.is_enclosed);
+        if is_enclosed {
+            return;
+        }
+    }
+    let Some(slots) = slots else {
+        return;
+    };
+    let eye = DVec3::from_array(msg.eye_pos);
+    let look_raw = Vec3::from_array(msg.look_dir);
+    if !eye.is_finite() || !look_raw.is_finite() || look_raw.length_squared() <= 1e-8 {
+        return;
+    }
+    let server_eye = DVec3::new(tf.translation.x, tf.translation.y + 1.62, tf.translation.z);
+    let eye_ok = eye.distance(server_eye) <= EW_EYE_SERVER_TOLERANCE_M
+        || occ
+            .and_then(|o| vehicles.get(o.vehicle_entity).ok())
+            .is_some_and(|(_, v)| eye.distance(v.chassis.pos) <= 4.5);
+    if !eye_ok {
+        return;
+    }
+
+    let Some(consume_slot) =
+        find_unspent_jammer_slot(player, slots, selected, &ctx.custom_data, slot_overlay)
+    else {
+        return;
+    };
+    if !consume_equipment_item(
+        player,
+        ITEM_ID_EW_JAMMER_DOME,
+        1,
+        Some(consume_slot),
+        slots,
+        &ctx.custom_data,
+        &ctx.counts,
+        commands,
+    ) {
+        return;
+    }
+    slot_overlay
+        .entry(player)
+        .or_default()
+        .insert(consume_slot, None);
+
+    let (mode, center_freq_khz, _) = take_carried_jammer_state(registry, player);
+    let look = look_raw.normalize();
+    let loft = 0.22 * (1.0 - look.y.abs()).max(0.0);
+    let dir = (look + Vec3::Y * loft).normalize_or(look);
+    let net_id = player_network_id(owner.0) as u32;
+
+    thrown.0.push(ThrownEwJammer {
+        thrower_entity: player,
+        thrower_net_id: net_id,
+        team_id: TEAM_FRIENDLY,
+        pos: eye,
+        vel: dir * EW_THROW_SPEED_MPS,
+        yaw_rad: look_dir_to_yaw(look),
+        mode,
+        center_freq_khz,
+        active: true,
+        age_s: 0.0,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_thrown_ew_jammers(
+    dimension: Single<Entity, With<Dimension>>,
+    world_view: WorldView,
+    blocks: Option<Res<Blocks>>,
+    tick_broken: Res<TickBrokenBlocks>,
+    catalog: Res<VehicleCatalog>,
+    mut registry: ResMut<EwJammerRegistry>,
+    mut thrown: ResMut<ActiveThrownEwJammers>,
+    mut vehicles: Query<(Entity, &mut Vehicle)>,
+) {
+    if thrown.0.is_empty() {
+        return;
+    }
+    let dt = FIXED_TICK_DT_S;
+    let dt_f64 = f64::from(dt);
+    let view = world_view.get(*dimension);
+    let min_normal_y = EW_GROUND_MAX_SLOPE_DEG.to_radians().cos();
+
+    let mut idx = 0;
+    while idx < thrown.0.len() {
+        let remove = {
+            let proj = &mut thrown.0[idx];
+            let prev_pos = proj.pos;
+            let next_pos = prev_pos
+                + proj.vel.as_dvec3() * dt_f64
+                + DVec3::new(
+                    0.0,
+                    -0.5 * f64::from(EW_THROW_GRAVITY_MPS2) * dt_f64 * dt_f64,
+                    0.0,
+                );
+            proj.vel.y -= EW_THROW_GRAVITY_MPS2 * dt;
+            proj.age_s += dt;
+
+            let seg = next_pos - prev_pos;
+            let seg_len = seg.length();
+            if seg_len <= 1e-8 || !seg_len.is_finite() {
+                proj.age_s >= EW_THROW_MAX_AGE_S
+            } else {
+                let seg_dir = seg / seg_len;
+                let voxel_hit = view.as_ref().zip(blocks.as_deref()).and_then(|(dv, b)| {
+                    raycast_voxels(dv, b, Some(&tick_broken.0), prev_pos, seg_dir, seg_len)
+                });
+                let max_veh_dist = voxel_hit.map_or(seg_len, |vh| vh.dist);
+
+                let mut best_veh: Option<VehicleSurfaceHit> = None;
+                for (veh_entity, v) in vehicles.iter() {
+                    if v.damage.knocked_out
+                        || registry.vehicle_mounted_count(v.id) >= EW_MAX_MOUNTED_PER_VEHICLE
+                        || v.chassis.pos.distance_squared(prev_pos) > 225.0
+                    {
+                        continue;
+                    }
+                    let (Some(spec), Some(geo)) =
+                        (catalog.get(&v.spec_id), catalog.geo(&v.spec_id))
+                    else {
+                        continue;
+                    };
+                    if let Some(hit) = raycast_vehicle_surface(
+                        spec,
+                        geo,
+                        veh_entity,
+                        v,
+                        prev_pos,
+                        seg_dir,
+                        max_veh_dist,
+                    ) && best_veh.as_ref().is_none_or(|b| hit.dist < b.dist)
+                    {
+                        best_veh = Some(hit);
+                    }
+                }
+
+                if let Some(hit) = best_veh {
+                    deploy_vehicle_mounted_jammer(
+                        &mut registry,
+                        &mut vehicles,
+                        proj.thrower_entity,
+                        proj.thrower_net_id,
+                        proj.team_id,
+                        hit,
+                        proj.yaw_rad,
+                        proj.mode,
+                        proj.center_freq_khz,
+                        proj.active,
+                    );
+                    true
+                } else if let Some(vhit) = voxel_hit {
+                    if vhit.normal.y >= min_normal_y {
+                        deploy_ground_jammer(
+                            &mut registry,
+                            proj.thrower_entity,
+                            proj.thrower_net_id,
+                            proj.team_id,
+                            vhit.pos,
+                            proj.yaw_rad,
+                            Vec3::Y,
+                            proj.mode,
+                            proj.center_freq_khz,
+                            proj.active,
+                        );
+                        true
+                    } else {
+                        let vel_n = proj.vel.dot(vhit.normal);
+                        proj.vel =
+                            (proj.vel - vhit.normal * vel_n) * 0.4 - vhit.normal * (0.25 * vel_n);
+                        proj.pos = vhit.pos + vhit.normal.as_dvec3() * 0.05;
+                        proj.age_s >= EW_THROW_MAX_AGE_S
+                    }
+                } else {
+                    proj.pos = next_pos;
+                    proj.age_s >= EW_THROW_MAX_AGE_S
+                }
+            }
+        };
+        if remove {
+            thrown.0.swap_remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
 }
 
 fn sync_vehicle_ew_flags(registry: Res<EwJammerRegistry>, mut vehicles: Query<&mut Vehicle>) {

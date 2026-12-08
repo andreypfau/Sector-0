@@ -5,6 +5,10 @@ use thiserror::Error;
 use crate::ammo::{GuidanceMode, ShellKind};
 use crate::armor::ModuleKind;
 use crate::geo::GeoModel;
+use crate::uav::{
+    FragmentProfileDef, LauncherSpec, OrdnanceKind, OrdnanceSpec, PivotEntry, QuadFlightDef,
+    UavClass, UavOpticsDef, UavSpec, UavWarheadDef,
+};
 use crate::vehicle::{
     CabRadioDef, ChassisKind, DeploySpec, IndirectFireSpec, TrackSideDef, VehicleSpec,
     WheeledChassisDef,
@@ -1056,6 +1060,903 @@ pub fn validate_vehicle_against_geo(
         check_bone(geo, &exhaust.parent_bone, &ctx, &mut errs);
         check_finite_slice(&exhaust.pos, &format!("{ctx}.pos"), &mut errs);
         check_dir(exhaust.dir, &format!("{ctx}.dir"), &mut errs);
+    }
+
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+fn check_range_inclusive(
+    val: f32,
+    min: f32,
+    max: f32,
+    context: &str,
+    errs: &mut Vec<ValidationError>,
+) {
+    if !(val.is_finite() && val >= min && val <= max) {
+        errs.push(ValidationError::InvalidConstraint {
+            context: context.to_owned(),
+            reason: format!("must be finite and in {min}..={max}, got {val}"),
+        });
+    }
+}
+
+fn check_ordered_pair(lo: f32, hi: f32, context: &str, errs: &mut Vec<ValidationError>) {
+    if lo.is_finite() && hi.is_finite() && lo > hi {
+        errs.push(ValidationError::InvalidConstraint {
+            context: context.to_owned(),
+            reason: format!("expected min <= max, got {lo} > {hi}"),
+        });
+    }
+}
+
+fn validate_fragment_profile(
+    frags: &FragmentProfileDef,
+    ctx: &str,
+    errs: &mut Vec<ValidationError>,
+) {
+    if frags.ground_count == 0 && frags.airburst_count == 0 {
+        errs.push(ValidationError::InvalidConstraint {
+            context: ctx.to_owned(),
+            reason: "at least one of ground_count or airburst_count must be > 0".into(),
+        });
+    }
+    check_pos(frags.speed_min_mps, &format!("{ctx}.speed_min_mps"), errs);
+    check_pos(frags.speed_max_mps, &format!("{ctx}.speed_max_mps"), errs);
+    check_ordered_pair(
+        frags.speed_min_mps,
+        frags.speed_max_mps,
+        &format!("{ctx}.speed_range"),
+        errs,
+    );
+    check_non_neg(frags.drag_min_inv_m, &format!("{ctx}.drag_min_inv_m"), errs);
+    check_non_neg(frags.drag_max_inv_m, &format!("{ctx}.drag_max_inv_m"), errs);
+    check_ordered_pair(
+        frags.drag_min_inv_m,
+        frags.drag_max_inv_m,
+        &format!("{ctx}.drag_range"),
+        errs,
+    );
+    check_pos(
+        frags.hitbox_radius_m,
+        &format!("{ctx}.hitbox_radius_m"),
+        errs,
+    );
+    check_pos(frags.mass_min_g, &format!("{ctx}.mass_min_g"), errs);
+    check_pos(frags.mass_max_g, &format!("{ctx}.mass_max_g"), errs);
+    check_ordered_pair(
+        frags.mass_min_g,
+        frags.mass_max_g,
+        &format!("{ctx}.mass_range"),
+        errs,
+    );
+    check_non_neg(frags.rha_pen_min_mm, &format!("{ctx}.rha_pen_min_mm"), errs);
+    check_non_neg(frags.rha_pen_max_mm, &format!("{ctx}.rha_pen_max_mm"), errs);
+    check_ordered_pair(
+        frags.rha_pen_min_mm,
+        frags.rha_pen_max_mm,
+        &format!("{ctx}.rha_pen_range"),
+        errs,
+    );
+}
+
+fn validate_uav_quad(
+    quad: &QuadFlightDef,
+    class: UavClass,
+    geo: &GeoModel,
+    errs: &mut Vec<ValidationError>,
+) {
+    check_pos(
+        quad.max_thrust_accel_mps2,
+        "uav.quad.max_thrust_accel_mps2",
+        errs,
+    );
+    check_non_neg(
+        quad.fiber_thrust_accel_mps2,
+        "uav.quad.fiber_thrust_accel_mps2",
+        errs,
+    );
+    check_non_neg(quad.drag_coeff_inv_m, "uav.quad.drag_coeff_inv_m", errs);
+    check_pos(quad.max_speed_mps, "uav.quad.max_speed_mps", errs);
+    check_non_neg(
+        quad.fiber_max_speed_mps,
+        "uav.quad.fiber_max_speed_mps",
+        errs,
+    );
+    check_non_neg(quad.fiber_battery_s, "uav.quad.fiber_battery_s", errs);
+    check_non_neg(quad.fiber_max_length_m, "uav.quad.fiber_max_length_m", errs);
+    check_non_neg(quad.fiber_mass_kg, "uav.quad.fiber_mass_kg", errs);
+    check_range_inclusive(
+        quad.fiber_snap_bend_deg,
+        0.0,
+        180.0,
+        "uav.quad.fiber_snap_bend_deg",
+        errs,
+    );
+    check_non_neg(
+        quad.fiber_snap_min_speed_mps,
+        "uav.quad.fiber_snap_min_speed_mps",
+        errs,
+    );
+    check_non_neg(quad.fiber_snap_warn_s, "uav.quad.fiber_snap_warn_s", errs);
+    check_range_inclusive(
+        quad.stabilized_max_tilt_deg,
+        0.01,
+        90.0,
+        "uav.quad.stabilized_max_tilt_deg",
+        errs,
+    );
+    check_non_neg(
+        quad.acro_yaw_rate_deg_per_s,
+        "uav.quad.acro_yaw_rate_deg_per_s",
+        errs,
+    );
+    check_non_neg(
+        quad.acro_pitch_rate_deg_per_s,
+        "uav.quad.acro_pitch_rate_deg_per_s",
+        errs,
+    );
+    check_non_neg(
+        quad.acro_roll_rate_deg_per_s,
+        "uav.quad.acro_roll_rate_deg_per_s",
+        errs,
+    );
+    check_finite_slice(
+        &[
+            quad.cam_tilt_min_deg,
+            quad.cam_tilt_default_deg,
+            quad.cam_tilt_max_deg,
+        ],
+        "uav.quad.cam_tilt_deg",
+        errs,
+    );
+    check_ordered_pair(
+        quad.cam_tilt_min_deg,
+        quad.cam_tilt_default_deg,
+        "uav.quad.cam_tilt_min_default",
+        errs,
+    );
+    check_ordered_pair(
+        quad.cam_tilt_default_deg,
+        quad.cam_tilt_max_deg,
+        "uav.quad.cam_tilt_default_max",
+        errs,
+    );
+    check_non_neg(quad.ceiling_agl_min_m, "uav.quad.ceiling_agl_min_m", errs);
+    check_non_neg(quad.ceiling_agl_max_m, "uav.quad.ceiling_agl_max_m", errs);
+    check_ordered_pair(
+        quad.ceiling_agl_min_m,
+        quad.ceiling_agl_max_m,
+        "uav.quad.ceiling_agl",
+        errs,
+    );
+    check_non_neg(quad.arming_min_dist_m, "uav.quad.arming_min_dist_m", errs);
+    check_non_neg(quad.arming_min_time_s, "uav.quad.arming_min_time_s", errs);
+    check_non_neg(
+        quad.impact_detonate_min_speed_mps,
+        "uav.quad.impact_detonate_min_speed_mps",
+        errs,
+    );
+    let _payload_ids = check_unique_ids(
+        "compatible_payload",
+        quad.compatible_payloads.iter().map(String::as_str),
+        errs,
+    );
+
+    match class {
+        UavClass::FpvQuad => {
+            check_bone(geo, "payload_mount", "uav.quad.payload_mount", errs);
+            if quad.supports_fiber_spool {
+                check_bone(geo, "spool_mount", "uav.quad.spool_mount", errs);
+            }
+        }
+        UavClass::HoverReconBomber => {
+            check_bone(geo, "drop_mount", "uav.quad.drop_mount", errs);
+        }
+        _ => {}
+    }
+}
+
+fn validate_uav_optics(optics: &UavOpticsDef, geo: &GeoModel, errs: &mut Vec<ValidationError>) {
+    check_bone(geo, &optics.camera_bone, "uav.optics.camera_bone", errs);
+    if let Some(ref yaw_bone) = optics.gimbal_yaw_bone {
+        check_bone(geo, yaw_bone, "uav.optics.gimbal_yaw_bone", errs);
+    }
+    check_range_inclusive(
+        optics.base_fov_deg,
+        0.1,
+        179.9,
+        "uav.optics.base_fov_deg",
+        errs,
+    );
+    if optics.zoom_levels.is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "uav.optics.zoom_levels".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    for (idx, z) in optics.zoom_levels.iter().enumerate() {
+        check_pos(*z, &format!("uav.optics.zoom_levels[{idx}]"), errs);
+    }
+    check_non_neg(optics.lrf_range_m, "uav.optics.lrf_range_m", errs);
+    check_non_neg(optics.spot_range_m, "uav.optics.spot_range_m", errs);
+    check_non_neg(optics.spot_cooldown_s, "uav.optics.spot_cooldown_s", errs);
+    check_finite_slice(
+        &[optics.gimbal_pitch_min_deg, optics.gimbal_pitch_max_deg],
+        "uav.optics.gimbal_pitch",
+        errs,
+    );
+    check_ordered_pair(
+        optics.gimbal_pitch_min_deg,
+        optics.gimbal_pitch_max_deg,
+        "uav.optics.gimbal_pitch",
+        errs,
+    );
+    if let Some(range) = optics.optical_lock_range_m {
+        check_pos(range, "uav.optics.optical_lock_range_m", errs);
+    }
+    if let Some(cone) = optics.optical_lock_cone_deg {
+        check_range_inclusive(cone, 0.05, 90.0, "uav.optics.optical_lock_cone_deg", errs);
+    }
+}
+
+fn validate_uav_warhead(warhead: &UavWarheadDef, errs: &mut Vec<ValidationError>) {
+    if warhead.shell_id.trim().is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "uav.warhead.shell_id".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    check_pos(warhead.tnt_eq_kg, "uav.warhead.tnt_eq_kg", errs);
+    check_range_inclusive(
+        warhead.blast_energy_frac,
+        0.001,
+        1.0,
+        "uav.warhead.blast_energy_frac",
+        errs,
+    );
+    check_non_neg(
+        warhead.residual_fuel_kg_min,
+        "uav.warhead.residual_fuel_kg_min",
+        errs,
+    );
+    check_non_neg(
+        warhead.residual_fuel_kg_max,
+        "uav.warhead.residual_fuel_kg_max",
+        errs,
+    );
+    check_ordered_pair(
+        warhead.residual_fuel_kg_min,
+        warhead.residual_fuel_kg_max,
+        "uav.warhead.residual_fuel_kg",
+        errs,
+    );
+    check_pos(warhead.caliber_mm, "uav.warhead.caliber_mm", errs);
+    check_non_neg(warhead.pen_0deg_mm, "uav.warhead.pen_0deg_mm", errs);
+    check_non_neg(warhead.pen_60deg_mm, "uav.warhead.pen_60deg_mm", errs);
+    check_non_neg(
+        warhead.overpressure_plate_max_mm,
+        "uav.warhead.overpressure_plate_max_mm",
+        errs,
+    );
+    check_non_neg(
+        warhead.overpressure_reach_m,
+        "uav.warhead.overpressure_reach_m",
+        errs,
+    );
+    check_pos(warhead.blast_power, "uav.warhead.blast_power", errs);
+    check_pos(warhead.blast_radius_m, "uav.warhead.blast_radius_m", errs);
+    if warhead.fuel_fire_patches_min > warhead.fuel_fire_patches_max {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "uav.warhead.fuel_fire_patches".into(),
+            reason: format!(
+                "min ({}) > max ({})",
+                warhead.fuel_fire_patches_min, warhead.fuel_fire_patches_max
+            ),
+        });
+    }
+    check_non_neg(
+        warhead.fuel_fire_duration_s,
+        "uav.warhead.fuel_fire_duration_s",
+        errs,
+    );
+    check_non_neg(warhead.fuel_fire_dps, "uav.warhead.fuel_fire_dps", errs);
+    validate_fragment_profile(&warhead.fragments, "uav.warhead.fragments", errs);
+}
+
+/// Validates every bone reference, geometry identifier, and numeric invariant of a [`UavSpec`]
+/// against `geo`.
+pub fn validate_uav_against_geo(
+    spec: &UavSpec,
+    geo: &GeoModel,
+) -> Result<(), Vec<ValidationError>> {
+    let mut errs = Vec::new();
+
+    if spec.id.trim().is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "uav.id".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    check_pos(spec.units_per_meter, "uav.units_per_meter", &mut errs);
+    check_non_neg(spec.radio_range_m, "uav.radio_range_m", &mut errs);
+    check_range_inclusive(
+        spec.ew_susceptibility,
+        0.0,
+        1.0,
+        "uav.ew_susceptibility",
+        &mut errs,
+    );
+
+    let m = &spec.model;
+    if !m.geometry_id.is_empty() && m.geometry_id != geo.identifier {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "uav.model.geometry_id".into(),
+            reason: format!(
+                "expected `{}` matching .geo.json, got `{}`",
+                geo.identifier, m.geometry_id
+            ),
+        });
+    }
+    check_pos3(m.dimensions_u, "uav.model.dimensions_u", &mut errs);
+    if m.bones.is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "uav.model.bones".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    for (role, bone_name) in &m.bones {
+        check_bone(
+            geo,
+            bone_name,
+            &format!("uav.model.bones.{role}"),
+            &mut errs,
+        );
+    }
+    for (key, entry) in &m.pivots_u {
+        let ctx = format!("uav.model.pivots_u.{key}");
+        match entry {
+            PivotEntry::Vec3(v) => check_finite_slice(v, &ctx, &mut errs),
+            PivotEntry::Scalar(s) => check_finite_slice(&[*s], &ctx, &mut errs),
+        }
+    }
+    check_non_neg(
+        m.propeller_rpm_cruise,
+        "uav.model.propeller_rpm_cruise",
+        &mut errs,
+    );
+    check_non_neg(
+        m.propeller_rpm_dive,
+        "uav.model.propeller_rpm_dive",
+        &mut errs,
+    );
+    check_non_neg(m.elevon_max_deg, "uav.model.elevon_max_deg", &mut errs);
+    check_range_inclusive(
+        m.flir_engine_heat,
+        0.0,
+        1.0,
+        "uav.model.flir_engine_heat",
+        &mut errs,
+    );
+    check_non_neg(
+        m.flir_detect_range_m,
+        "uav.model.flir_detect_range_m",
+        &mut errs,
+    );
+
+    let f = &spec.flight;
+    check_pos(f.mass_kg, "uav.flight.mass_kg", &mut errs);
+    check_non_neg(f.rato_duration_s, "uav.flight.rato_duration_s", &mut errs);
+    check_non_neg(f.rato_accel_mps2, "uav.flight.rato_accel_mps2", &mut errs);
+    check_non_neg(
+        f.rato_exit_speed_mps,
+        "uav.flight.rato_exit_speed_mps",
+        &mut errs,
+    );
+    check_non_neg(
+        f.hand_launch_speed_mps,
+        "uav.flight.hand_launch_speed_mps",
+        &mut errs,
+    );
+    check_non_neg(
+        f.hand_launch_pitch_deg,
+        "uav.flight.hand_launch_pitch_deg",
+        &mut errs,
+    );
+    check_non_neg(
+        f.catapult_exit_speed_mps,
+        "uav.flight.catapult_exit_speed_mps",
+        &mut errs,
+    );
+    check_pos(f.cruise_speed_mps, "uav.flight.cruise_speed_mps", &mut errs);
+    check_non_neg(f.loiter_speed_mps, "uav.flight.loiter_speed_mps", &mut errs);
+    check_non_neg(
+        f.dive_speed_max_mps,
+        "uav.flight.dive_speed_max_mps",
+        &mut errs,
+    );
+    check_non_neg(
+        f.thrust_accel_mps2,
+        "uav.flight.thrust_accel_mps2",
+        &mut errs,
+    );
+    check_non_neg(f.drag_coeff_inv_m, "uav.flight.drag_coeff_inv_m", &mut errs);
+    check_non_neg(
+        f.climb_rate_max_mps,
+        "uav.flight.climb_rate_max_mps",
+        &mut errs,
+    );
+    check_non_neg(
+        f.descent_rate_max_mps,
+        "uav.flight.descent_rate_max_mps",
+        &mut errs,
+    );
+    check_non_neg(f.cruise_alt_min_m, "uav.flight.cruise_alt_min_m", &mut errs);
+    check_non_neg(f.cruise_alt_max_m, "uav.flight.cruise_alt_max_m", &mut errs);
+    check_non_neg(
+        f.cruise_alt_default_m,
+        "uav.flight.cruise_alt_default_m",
+        &mut errs,
+    );
+    if f.cruise_alt_max_m > 0.0 {
+        check_ordered_pair(
+            f.cruise_alt_min_m,
+            f.cruise_alt_default_m,
+            "uav.flight.cruise_alt_min_default",
+            &mut errs,
+        );
+        check_ordered_pair(
+            f.cruise_alt_default_m,
+            f.cruise_alt_max_m,
+            "uav.flight.cruise_alt_default_max",
+            &mut errs,
+        );
+    }
+    check_non_neg(
+        f.terrain_clearance_min_m,
+        "uav.flight.terrain_clearance_min_m",
+        &mut errs,
+    );
+    check_non_neg(f.l1_lookahead_m, "uav.flight.l1_lookahead_m", &mut errs);
+    check_non_neg(
+        f.lat_accel_max_mps2,
+        "uav.flight.lat_accel_max_mps2",
+        &mut errs,
+    );
+    check_non_neg(
+        f.dive_lat_accel_max_mps2,
+        "uav.flight.dive_lat_accel_max_mps2",
+        &mut errs,
+    );
+    check_non_neg(f.bank_max_deg, "uav.flight.bank_max_deg", &mut errs);
+    check_non_neg(f.bank_tau_s, "uav.flight.bank_tau_s", &mut errs);
+    check_non_neg(
+        f.loiter_orbit_radius_m,
+        "uav.flight.loiter_orbit_radius_m",
+        &mut errs,
+    );
+    check_non_neg(
+        f.loiter_orbit_radius_min_m,
+        "uav.flight.loiter_orbit_radius_min_m",
+        &mut errs,
+    );
+    check_non_neg(
+        f.loiter_orbit_radius_max_m,
+        "uav.flight.loiter_orbit_radius_max_m",
+        &mut errs,
+    );
+    if f.loiter_orbit_radius_max_m > 0.0 {
+        check_ordered_pair(
+            f.loiter_orbit_radius_min_m,
+            f.loiter_orbit_radius_m,
+            "uav.flight.loiter_orbit_radius_min_default",
+            &mut errs,
+        );
+        check_ordered_pair(
+            f.loiter_orbit_radius_m,
+            f.loiter_orbit_radius_max_m,
+            "uav.flight.loiter_orbit_radius_default_max",
+            &mut errs,
+        );
+    }
+    check_non_neg(
+        f.dive_angle_min_deg,
+        "uav.flight.dive_angle_min_deg",
+        &mut errs,
+    );
+    check_non_neg(
+        f.dive_angle_max_deg,
+        "uav.flight.dive_angle_max_deg",
+        &mut errs,
+    );
+    check_non_neg(
+        f.dive_angle_default_deg,
+        "uav.flight.dive_angle_default_deg",
+        &mut errs,
+    );
+    if f.dive_angle_max_deg > 0.0 {
+        check_ordered_pair(
+            f.dive_angle_min_deg,
+            f.dive_angle_default_deg,
+            "uav.flight.dive_angle_min_default",
+            &mut errs,
+        );
+        check_ordered_pair(
+            f.dive_angle_default_deg,
+            f.dive_angle_max_deg,
+            "uav.flight.dive_angle_default_max",
+            &mut errs,
+        );
+        check_range_inclusive(
+            f.dive_angle_max_deg,
+            0.0,
+            90.0,
+            "uav.flight.dive_angle_max_deg",
+            &mut errs,
+        );
+    }
+    check_pos(f.max_fuel_s, "uav.flight.max_fuel_s", &mut errs);
+
+    if let Some(ref quad) = spec.quad {
+        validate_uav_quad(quad, spec.class, geo, &mut errs);
+    } else if matches!(spec.class, UavClass::FpvQuad | UavClass::HoverReconBomber) {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "uav.quad".into(),
+            reason: "quadrotor UAV class requires a `quad` flight block".into(),
+        });
+    }
+
+    if let Some(ref optics) = spec.optics {
+        validate_uav_optics(optics, geo, &mut errs);
+    }
+
+    if let Some(ref warhead) = spec.warhead {
+        validate_uav_warhead(warhead, &mut errs);
+    }
+
+    if spec.hitboxes.is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "uav.hitboxes".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    let _hb_ids = check_unique_ids(
+        "uav_hitbox",
+        spec.hitboxes.iter().map(|h| h.id.as_str()),
+        &mut errs,
+    );
+    for hb in &spec.hitboxes {
+        let ctx = format!("uav.hitbox `{}`", hb.id);
+        check_bone(geo, &hb.bone, &ctx, &mut errs);
+        check_finite_slice(&hb.center_u, &format!("{ctx}.center_u"), &mut errs);
+        check_pos3(
+            hb.half_extents_u,
+            &format!("{ctx}.half_extents_u"),
+            &mut errs,
+        );
+        check_pos(hb.hp, &format!("{ctx}.hp"), &mut errs);
+    }
+
+    if spec.audio.engine_loop.trim().is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "uav.audio.engine_loop".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    check_pos(
+        spec.audio.audible_range_m,
+        "uav.audio.audible_range_m",
+        &mut errs,
+    );
+    check_pos(
+        spec.audio.nominal_speed_mps,
+        "uav.audio.nominal_speed_mps",
+        &mut errs,
+    );
+
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// Validates every bone reference, rail geometry invariant, operation bound, and backblast cone
+/// of a [`LauncherSpec`] against `geo`.
+pub fn validate_launcher_against_geo(
+    spec: &LauncherSpec,
+    geo: &GeoModel,
+) -> Result<(), Vec<ValidationError>> {
+    let mut errs = Vec::new();
+
+    if spec.id.trim().is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "launcher.id".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    if spec.uav_id.trim().is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "launcher.uav_id".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    check_pos(spec.units_per_meter, "launcher.units_per_meter", &mut errs);
+
+    let m = &spec.model;
+    if !m.geometry_id.is_empty() && m.geometry_id != geo.identifier {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "launcher.model.geometry_id".into(),
+            reason: format!(
+                "expected `{}` matching .geo.json, got `{}`",
+                geo.identifier, m.geometry_id
+            ),
+        });
+    }
+    check_pos3(m.dimensions_u, "launcher.model.dimensions_u", &mut errs);
+    if m.bones.is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "launcher.model.bones".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    for (role, bone_name) in &m.bones {
+        check_bone(
+            geo,
+            bone_name,
+            &format!("launcher.model.bones.{role}"),
+            &mut errs,
+        );
+    }
+    check_bone(geo, "drone_mount", "launcher.model.drone_mount", &mut errs);
+    check_finite_slice(&m.rail_pivot_u, "launcher.model.rail_pivot_u", &mut errs);
+    check_range_inclusive(
+        m.rail_pitch_deg,
+        -90.0,
+        90.0,
+        "launcher.model.rail_pitch_deg",
+        &mut errs,
+    );
+    check_finite_slice(
+        &m.rail_bedrock_rotation_deg,
+        "launcher.model.rail_bedrock_rotation_deg",
+        &mut errs,
+    );
+    check_finite_slice(
+        &m.drone_mount_local_pivot_u,
+        "launcher.model.drone_mount_local_pivot_u",
+        &mut errs,
+    );
+    if let Some(pos_u) = m.drone_mount_world_pos_u {
+        check_finite_slice(&pos_u, "launcher.model.drone_mount_world_pos_u", &mut errs);
+    }
+    if let Some(pos_m) = m.drone_mount_world_pos_m {
+        check_finite_slice(&pos_m, "launcher.model.drone_mount_world_pos_m", &mut errs);
+    }
+    check_pos(
+        m.rail_slide_length_m,
+        "launcher.model.rail_slide_length_m",
+        &mut errs,
+    );
+    check_pos(
+        m.rail_slide_length_u,
+        "launcher.model.rail_slide_length_u",
+        &mut errs,
+    );
+    check_pos(
+        m.rail_slide_duration_s,
+        "launcher.model.rail_slide_duration_s",
+        &mut errs,
+    );
+
+    let op = &spec.operation;
+    check_pos(
+        op.interact_range_m,
+        "launcher.operation.interact_range_m",
+        &mut errs,
+    );
+    check_pos(
+        op.tablet_remote_range_m,
+        "launcher.operation.tablet_remote_range_m",
+        &mut errs,
+    );
+    check_range_inclusive(
+        op.max_slope_deg,
+        0.1,
+        89.9,
+        "launcher.operation.max_slope_deg",
+        &mut errs,
+    );
+    check_pos(
+        op.clear_forward_m,
+        "launcher.operation.clear_forward_m",
+        &mut errs,
+    );
+    check_non_neg(
+        op.clear_rear_m,
+        "launcher.operation.clear_rear_m",
+        &mut errs,
+    );
+    check_pos(
+        op.yaw_step_deg,
+        "launcher.operation.yaw_step_deg",
+        &mut errs,
+    );
+    check_pos(
+        op.yaw_rotate_time_s,
+        "launcher.operation.yaw_rotate_time_s",
+        &mut errs,
+    );
+    check_pos(
+        op.auto_turn_tolerance_deg,
+        "launcher.operation.auto_turn_tolerance_deg",
+        &mut errs,
+    );
+    check_pos(
+        op.reload_time_s,
+        "launcher.operation.reload_time_s",
+        &mut errs,
+    );
+    check_non_neg(
+        op.deploy_time_s,
+        "launcher.operation.deploy_time_s",
+        &mut errs,
+    );
+    if op.field_ammo_capacity == 0 {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "launcher.operation.field_ammo_capacity".into(),
+            reason: "must be > 0".into(),
+        });
+    }
+    check_pos(op.hp, "launcher.operation.hp", &mut errs);
+
+    if let Some(ref bb) = spec.backblast {
+        check_finite_slice(
+            &bb.origin_local_u,
+            "launcher.backblast.origin_local_u",
+            &mut errs,
+        );
+        check_pos(
+            bb.cone_length_m,
+            "launcher.backblast.cone_length_m",
+            &mut errs,
+        );
+        check_range_inclusive(
+            bb.cone_half_angle_deg,
+            0.1,
+            80.0,
+            "launcher.backblast.cone_half_angle_deg",
+            &mut errs,
+        );
+        check_non_neg(
+            bb.max_damage_hp,
+            "launcher.backblast.max_damage_hp",
+            &mut errs,
+        );
+        check_non_neg(
+            bb.blast_tnt_eq_kg,
+            "launcher.backblast.blast_tnt_eq_kg",
+            &mut errs,
+        );
+    }
+
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// Validates every required bone and ballistic/fragmentation invariant of an [`OrdnanceSpec`]
+/// against `geo`.
+pub fn validate_ordnance_against_geo(
+    spec: &OrdnanceSpec,
+    geo: &GeoModel,
+) -> Result<(), Vec<ValidationError>> {
+    let mut errs = Vec::new();
+
+    if spec.id.trim().is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "ordnance.id".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    if spec.required_bones.is_empty() {
+        errs.push(ValidationError::InvalidConstraint {
+            context: "ordnance.required_bones".into(),
+            reason: "must not be empty".into(),
+        });
+    }
+    for (idx, bone) in spec.required_bones.iter().enumerate() {
+        check_bone(
+            geo,
+            bone,
+            &format!("ordnance.required_bones[{idx}]"),
+            &mut errs,
+        );
+    }
+
+    check_non_neg(spec.pen_0deg_mm, "ordnance.pen_0deg_mm", &mut errs);
+    check_non_neg(spec.pen_60deg_mm, "ordnance.pen_60deg_mm", &mut errs);
+    check_non_neg(
+        spec.throw_speed_high_mps,
+        "ordnance.throw_speed_high_mps",
+        &mut errs,
+    );
+    check_non_neg(
+        spec.throw_speed_underhand_mps,
+        "ordnance.throw_speed_underhand_mps",
+        &mut errs,
+    );
+    check_non_neg(spec.drag_coeff, "ordnance.drag_coeff", &mut errs);
+    check_non_neg(spec.mass_kg, "ordnance.mass_kg", &mut errs);
+
+    match spec.kind {
+        OrdnanceKind::FiberSpool => {
+            check_non_neg(spec.caliber_mm, "ordnance.caliber_mm", &mut errs);
+            check_non_neg(
+                spec.explosive_mass_kg,
+                "ordnance.explosive_mass_kg",
+                &mut errs,
+            );
+            check_non_neg(
+                spec.blast_energy_frac,
+                "ordnance.blast_energy_frac",
+                &mut errs,
+            );
+            check_non_neg(spec.blast_power, "ordnance.blast_power", &mut errs);
+            check_non_neg(spec.blast_radius_m, "ordnance.blast_radius_m", &mut errs);
+            match spec.fiber_length_m {
+                Some(len) => check_pos(len, "ordnance.fiber_length_m", &mut errs),
+                None => errs.push(ValidationError::InvalidConstraint {
+                    context: "ordnance.fiber_length_m".into(),
+                    reason: "fiber_spool ordnance requires fiber_length_m > 0".into(),
+                }),
+            }
+        }
+        OrdnanceKind::FpvWarhead | OrdnanceKind::DropMunition | OrdnanceKind::FragGrenade => {
+            if spec.shell_kind.is_none() {
+                errs.push(ValidationError::InvalidConstraint {
+                    context: "ordnance.shell_kind".into(),
+                    reason: "explosive ordnance requires a shell_kind".into(),
+                });
+            }
+            check_pos(spec.caliber_mm, "ordnance.caliber_mm", &mut errs);
+            check_pos(
+                spec.explosive_mass_kg,
+                "ordnance.explosive_mass_kg",
+                &mut errs,
+            );
+            check_range_inclusive(
+                spec.blast_energy_frac,
+                0.001,
+                1.0,
+                "ordnance.blast_energy_frac",
+                &mut errs,
+            );
+            check_pos(spec.blast_power, "ordnance.blast_power", &mut errs);
+            check_pos(spec.blast_radius_m, "ordnance.blast_radius_m", &mut errs);
+            if let Some(len) = spec.fiber_length_m {
+                check_pos(len, "ordnance.fiber_length_m", &mut errs);
+            }
+        }
+    }
+
+    if spec.kind == OrdnanceKind::FragGrenade {
+        match spec.fuze_time_s {
+            Some(t) => check_pos(t, "ordnance.fuze_time_s", &mut errs),
+            None => errs.push(ValidationError::InvalidConstraint {
+                context: "ordnance.fuze_time_s".into(),
+                reason: "frag_grenade requires fuze_time_s > 0".into(),
+            }),
+        }
+        check_pos(
+            spec.throw_speed_high_mps,
+            "ordnance.throw_speed_high_mps",
+            &mut errs,
+        );
+        check_pos(
+            spec.throw_speed_underhand_mps,
+            "ordnance.throw_speed_underhand_mps",
+            &mut errs,
+        );
+    } else if let Some(t) = spec.fuze_time_s {
+        check_pos(t, "ordnance.fuze_time_s", &mut errs);
+    }
+
+    if let Some(ref frags) = spec.fragments {
+        validate_fragment_profile(frags, "ordnance.fragments", &mut errs);
     }
 
     if errs.is_empty() { Ok(()) } else { Err(errs) }
