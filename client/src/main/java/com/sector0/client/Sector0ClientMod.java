@@ -43,6 +43,7 @@ import com.sector0.client.radio.ui.EwJammerConfigScreen;
 import com.sector0.client.radio.ui.TacticalRadioPipRenderer;
 import com.sector0.client.radio.ui.TacticalRadioScreen;
 import com.sector0.client.radio.ui.VehicleRadioScreen;
+import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
@@ -395,6 +396,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			RADIO_UDP_CLIENT.close();
 			RADIO_AUDIO_MIXER.clear();
 			Sector0ShaderBridge.close();
+			MedicalShaderBridge.close();
 			SATELLITE_TILE_CACHE.close();
 		});
 		QaBridgeServer.startIfEnabled();

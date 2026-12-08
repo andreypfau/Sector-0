@@ -1,6 +1,7 @@
 package com.sector0.client.medical.ui;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.audio.MedicalAudioController;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.medical.MedicalHintProfile;
@@ -322,6 +323,7 @@ public final class SyringeDoseScreen extends Screen {
 		}
 		if (mx >= injectBtnX && mx <= injectBtnX + injectBtnW && my >= injectBtnY && my <= injectBtnY + injectBtnH) {
 			if (model.commitInject()) {
+				MedicalAudioController.playTactileFx(MedicalAudioController.FX_SYRINGE_INJECT, 0.80f, 1.0f);
 				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted("syringe");
 				if (this.minecraft != null) {
 					this.minecraft.gui.setScreen(returnScreen);
@@ -351,6 +353,7 @@ public final class SyringeDoseScreen extends Screen {
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
 		if (Math.abs(scrollY) > 1e-4) {
 			model.stepDose(scrollY > 0.0 ? 1 : -1);
+			MedicalAudioController.playTactileFx(MedicalAudioController.FX_SYRINGE_DIAL, 0.55f, 1.0f);
 			return true;
 		}
 		return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);

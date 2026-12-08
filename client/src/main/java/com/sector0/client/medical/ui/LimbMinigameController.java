@@ -1,5 +1,6 @@
 package com.sector0.client.medical.ui;
 
+import com.sector0.client.audio.MedicalAudioController;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
@@ -299,9 +300,27 @@ public final class LimbMinigameController {
 		completedSteps++;
 		stepDwellS = 0.0f;
 		stepProgress01 = 0.0f;
+		playStepSound(stepKind);
 		sender.accept(new MedicalActionCommit(sessionId, stepKind, completedSteps, paramU8, zone, woundId));
 		if (completedSteps >= requiredSteps) {
 			active = false;
+		}
+	}
+
+	private static void playStepSound(int stepKind) {
+		var ev = switch (stepKind) {
+			case MedicalClientState.STEP_PLASTER -> MedicalAudioController.FX_PLASTER_STICK;
+			case MedicalClientState.STEP_BANDAGE_WRAP, MedicalClientState.STEP_TAMPONADE_STEP -> MedicalAudioController.FX_BANDAGE_WRAP;
+			case MedicalClientState.STEP_TOURNIQUET_TURN -> MedicalAudioController.FX_TOURNIQUET_RATCHET;
+			case MedicalClientState.STEP_TOURNIQUET_LOCK -> MedicalAudioController.FX_TOURNIQUET_LOCK;
+			case MedicalClientState.STEP_SPLINT_STRAP -> MedicalAudioController.FX_SPLINT_VELCRO;
+			case MedicalClientState.STEP_IFAK_TICK, MedicalClientState.STEP_IFAK_REVIVE_TICK -> MedicalAudioController.FX_IFAK_ZIP;
+			case MedicalClientState.STEP_CMS_EXTRACT -> MedicalAudioController.FX_CMS_FORCEPS;
+			case MedicalClientState.STEP_CMS_STAPLE -> MedicalAudioController.FX_CMS_STAPLE;
+			default -> null;
+		};
+		if (ev != null) {
+			MedicalAudioController.playTactileFx(ev, 0.72f, 1.0f);
 		}
 	}
 

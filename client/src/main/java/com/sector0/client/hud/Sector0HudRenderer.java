@@ -25,8 +25,12 @@ import com.sector0.client.input.VehicleInputController.CalloutAction;
 import com.sector0.client.input.VehicleInputController.InteractionCallout;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.medical.MedicalHintProfile;
 import com.sector0.client.medical.ui.MedicalCalloutRenderer;
+import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.protocol.Sector0Messages.WoundWireEntry;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleRigSolver;
@@ -654,7 +658,10 @@ public final class Sector0HudRenderer {
 		boolean activeVehicleSeated = seat != null && vehicle != null && !vehicle.isKnockedOut();
 
 		MedicalState med = worldState.localMedical(player.getId()).orElse(null);
-		boolean medicalVisible = med != null && shouldShowMedical(med);
+		MedicalDetailedState detMed = worldState.localDetailedMedical().orElse(null);
+		boolean medicalVisible = (!activeVehicleSeated && (detMed != null || med != null))
+			|| (detMed != null && isDetailedMedicalAlert(detMed))
+			|| (med != null && shouldShowMedical(med));
 
 		ActiveXRayHit activeXRay = worldState.activeXRay().orElse(null);
 		boolean xrayVisible = activeXRay != null && !XRayProjection.isExpired(activeXRay.ageSeconds());
@@ -776,7 +783,11 @@ public final class Sector0HudRenderer {
 			renderXRayHitcam(gfx, font, worldState, assets, activeXRay, layout.xray());
 		}
 		if (medicalVisible && layout.medical() != null) {
-			renderMedicalHud(gfx, font, med, layout.medical(), screenW, screenH);
+			if (detMed != null) {
+				renderDetailedMedicalHud(gfx, font, detMed, layout.medical(), screenW, screenH);
+			} else if (med != null) {
+				renderMedicalHud(gfx, font, med, layout.medical(), screenW, screenH);
+			}
 		}
 		renderEquipmentPromptsAndRadioBadge(
 			gfx, client, font, worldState, assets, controller, layout, activeVehicleSeated, vehicle, optics, nowMs, screenW, screenH
@@ -3293,6 +3304,202 @@ public final class Sector0HudRenderer {
 		gfx.fill(0, screenH - edge, screenW, screenH, col);
 		gfx.fill(0, edge, edge, screenH - edge, col);
 		gfx.fill(screenW - edge, edge, screenW, screenH - edge, col);
+	}
+
+	private static final Identifier MED_ICONS_TEXTURE =
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "textures/hud/med_icons.png");
+
+	private static boolean isDetailedMedicalAlert(MedicalDetailedState det) {
+		if (det.lifeState() != LifeStateKind.ALIVE
+			|| det.effectivePain01() > 0.05f
+			|| det.painkillerS() > 0.0f
+			|| det.adrenalineS() > 0.0f
+			|| det.nausea01() > 0.05f
+			|| det.hydration() < 85.0f
+			|| det.energy() < 85.0f) {
+			return true;
+		}
+		for (DetailedZoneEntry z : det.zones()) {
+			if (!z.wounds().isEmpty() || z.dressingsMask() != 0 || z.hp() < z.baseMaxHp() - 0.5f) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static void renderDetailedMedicalHud(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		MedicalDetailedState det,
+		HudRect baseRect,
+		int screenW,
+		int screenH
+	) {
+		boolean alert = isDetailedMedicalAlert(det);
+		float alpha = alert ? 1.0f : 0.38f;
+		int panelW = 104;
+		int panelH = 100;
+		int x0 = Math.max(6, baseRect.x());
+		int y0 = Math.clamp(baseRect.y(), 6, Math.max(6, screenH - panelH - 8));
+		recordQaHudRect(new HudRect("medical_hud", x0, y0, panelW, panelH));
+
+		boolean downed = det.lifeState() == LifeStateKind.DOWNED;
+		boolean dead = det.lifeState() == LifeStateKind.DEAD;
+		int bgCol = withAlpha(0xFF0A0F14, 0.72f * alpha);
+		int topLine = withAlpha(downed || dead ? COLOR_ALERT : 0xFF475762, alpha);
+		gfx.fill(x0, y0, x0 + panelW, y0 + panelH, bgCol);
+		gfx.horizontalLine(x0, x0 + panelW - 1, y0, topLine);
+		gfx.horizontalLine(x0, x0 + panelW - 1, y0 + panelH - 1, withAlpha(0xFF28323A, alpha));
+
+		EnumMap<BodyZone, DetailedZoneEntry> zones = new EnumMap<>(BodyZone.class);
+		boolean hasLight = false, hasHeavy = false, hasFrac = false, hasShrap = false, hasBurn = false, hasDress = false;
+		for (DetailedZoneEntry z : det.zones()) {
+			zones.put(z.zone(), z);
+			if (z.dressingsMask() != 0) {
+				hasDress = true;
+			}
+			for (WoundWireEntry w : z.wounds()) {
+				switch (w.kind()) {
+					case MedicalClientState.WOUND_LIGHT_BLEED -> hasLight = true;
+					case MedicalClientState.WOUND_HEAVY_BLEED -> hasHeavy = true;
+					case MedicalClientState.WOUND_FRACTURE -> hasFrac = true;
+					case MedicalClientState.WOUND_LODGED_SHRAPNEL -> hasShrap = true;
+					case MedicalClientState.WOUND_BURN -> hasBurn = true;
+					default -> {}
+				}
+			}
+		}
+
+		// Sleek 52x96 anatomical silhouette doll on left half (x0 + 4 .. x0 + 52)
+		drawDetailedZoneBox(gfx, zones.get(BodyZone.HEAD), x0 + 20, y0 + 6, 11, 11, alpha);
+		drawDetailedZoneBox(gfx, zones.get(BodyZone.THORAX), x0 + 16, y0 + 19, 19, 17, alpha);
+		drawDetailedZoneBox(gfx, zones.get(BodyZone.STOMACH), x0 + 17, y0 + 38, 17, 13, alpha);
+		drawDetailedZoneBox(gfx, zones.get(BodyZone.RIGHT_ARM), x0 + 7, y0 + 19, 7, 26, alpha);
+		drawDetailedZoneBox(gfx, zones.get(BodyZone.LEFT_ARM), x0 + 37, y0 + 19, 7, 26, alpha);
+		drawDetailedZoneBox(gfx, zones.get(BodyZone.RIGHT_LEG), x0 + 16, y0 + 53, 8, 30, alpha);
+		drawDetailedZoneBox(gfx, zones.get(BodyZone.LEFT_LEG), x0 + 27, y0 + 53, 8, 30, alpha);
+
+		// Right half: total HP, Water & Energy bars, 10x10 status icon strip, [~] hint
+		int rx = x0 + 52;
+		int rw = panelW - 56;
+		float totalHp = MedicalClientState.totalHp(det.zones());
+		float maxHp = MedicalClientState.totalMaxHp(det.zones());
+		String hpStr = Math.round(totalHp) + "/" + Math.round(maxHp);
+		int hpCol = withAlpha(totalHp < maxHp * 0.35f ? COLOR_ALERT : (totalHp < maxHp * 0.70f ? COLOR_WARN : TEXT_BRIGHT), alpha);
+		gfx.text(font, hpStr, rx, y0 + 6, hpCol, false);
+
+		// Water bar (cyan)
+		int hydPct = Math.round(Math.clamp(det.hydration(), 0.0f, 100.0f));
+		drawMetabolismMiniBar(gfx, font, rx, y0 + 19, rw, hydPct, 0xFF44B8E8, "В", alpha);
+		// Energy bar (amber)
+		int engPct = Math.round(Math.clamp(det.energy(), 0.0f, 100.0f));
+		drawMetabolismMiniBar(gfx, font, rx, y0 + 34, rw, engPct, 0xFFE8B044, "Э", alpha);
+
+		// 10x10 pixel-art status icon badges from med_icons.png (indices 0..9)
+		int[] activeIcons = new int[10];
+		int iconCount = 0;
+		if (hasLight) activeIcons[iconCount++] = 0;
+		if (hasHeavy) activeIcons[iconCount++] = 1;
+		if (hasFrac) activeIcons[iconCount++] = 2;
+		if (hasShrap) activeIcons[iconCount++] = 3;
+		if (hasBurn) activeIcons[iconCount++] = 4;
+		if (det.effectivePain01() >= 0.15f) activeIcons[iconCount++] = 5;
+		if (det.painkillerS() > 0.0f) activeIcons[iconCount++] = 6;
+		if (det.adrenalineS() > 0.0f) activeIcons[iconCount++] = 7;
+		if (det.nausea01() >= 0.15f) activeIcons[iconCount++] = 8;
+		if (hasDress) activeIcons[iconCount++] = 9;
+
+		int tint = withAlpha(0xFFFFFFFF, alpha);
+		for (int i = 0; i < iconCount && i < 8; i++) {
+			int col = i % 4;
+			int row = i / 4;
+			int ix = rx + col * 12;
+			int iy = y0 + 51 + row * 12;
+			gfx.blit(
+				GuiPipeline.TEXTURED, MED_ICONS_TEXTURE,
+				ix, iy, activeIcons[i] * 10.0f, 0.0f,
+				10, 10, 10, 10, 100, 10, tint
+			);
+		}
+
+		// Compact bottom hint & speed percentage
+		int spdPct = Math.round(Math.clamp(det.movementSpeedMult(), 0.0f, 1.5f) * 100.0f);
+		String foot = spdPct < 95 ? (spdPct + "% [~]") : "[~] ОСМОТР";
+		gfx.text(font, foot, rx, y0 + 86, withAlpha(spdPct < 70 ? COLOR_WARN : TEXT_MUTED, alpha), false);
+
+		if (downed) {
+			int bx = screenW / 2 - 84;
+			int by = screenH / 2 - 48;
+			gfx.fill(bx, by, bx + 168, by + 26, 0xCC2A0808);
+			gfx.outline(bx, by, 168, 26, COLOR_ALERT);
+			gfx.centeredText(font, "НОКАУТ — ТРЕБУЕТСЯ ПОМОЩЬ", screenW / 2, by + 4, COLOR_ALERT);
+			gfx.centeredText(
+				font,
+				String.format(Locale.ROOT, "КРОВОПОТЕРЯ: %.1f с", Math.max(0.0f, det.bleedoutS())),
+				screenW / 2, by + 14, COLOR_WARN
+			);
+		}
+	}
+
+	private static void drawDetailedZoneBox(
+		GuiGraphicsExtractor gfx,
+		DetailedZoneEntry entry,
+		int x, int y, int w, int h,
+		float alpha
+	) {
+		float baseMax = (entry != null && entry.baseMaxHp() > 1e-3f) ? entry.baseMaxHp() : 100.0f;
+		float cap = entry != null ? Math.clamp(entry.maxHpCap(), 0.0f, baseMax) : baseMax;
+		float hp = entry != null ? Math.clamp(entry.hp(), 0.0f, cap) : baseMax;
+		boolean destroyed = entry != null && hp <= 0.01f;
+		float ratio = hp / baseMax;
+
+		int fillCol = destroyed ? 0xFF281014 : XRayProjection.moduleColorArgb(ratio, false);
+		gfx.fill(x, y, x + w, y + h, withAlpha(fillCol, alpha));
+
+		// Diagonal surgical hatching for lost max_hp_cap (from CMS field surgery)
+		if (entry != null && cap < baseMax - 0.5f) {
+			int lostH = Math.clamp(Math.round(((baseMax - cap) / baseMax) * h), 1, h);
+			int hatchCol = withAlpha(0xFF14181E, alpha);
+			gfx.fill(x, y, x + w, y + lostH, hatchCol);
+			int stripeCol = withAlpha(0xFF6B7680, alpha);
+			for (int dy = 0; dy < lostH; dy++) {
+				for (int dx = 0; dx < w; dx++) {
+					if (((dx + dy) & 3) == 0) {
+						gfx.fill(x + dx, y + dy, x + dx + 1, y + dy + 1, stripeCol);
+					}
+				}
+			}
+		}
+
+		boolean hasBleed = entry != null && entry.wounds().stream().anyMatch(
+			wd -> wd.kind() == MedicalClientState.WOUND_LIGHT_BLEED || wd.kind() == MedicalClientState.WOUND_HEAVY_BLEED
+		);
+		boolean hasFrac = entry != null && entry.wounds().stream().anyMatch(
+			wd -> wd.kind() == MedicalClientState.WOUND_FRACTURE
+		);
+		int border = hasBleed ? COLOR_ALERT : (hasFrac ? COLOR_WARN : 0xFF1D262C);
+		gfx.outline(x, y, w, h, withAlpha(border, alpha));
+		if (entry != null && entry.dressingsMask() != 0) {
+			gfx.fill(x + w - 3, y + 1, x + w - 1, y + 3, withAlpha(0xFFEAF6EE, alpha));
+		}
+	}
+
+	private static void drawMetabolismMiniBar(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		int x, int y, int w,
+		int pct,
+		int barColor,
+		String tag,
+		float alpha
+	) {
+		gfx.text(font, tag + " " + pct, x, y, withAlpha(pct < 25 ? COLOR_ALERT : 0xFFD0DBE0, alpha), false);
+		int by = y + 9;
+		gfx.fill(x, by, x + w, by + 3, withAlpha(0xFF131A20, alpha));
+		int fw = Math.round(w * (Math.clamp(pct, 0, 100) / 100.0f));
+		if (fw > 0) {
+			gfx.fill(x, by, x + fw, by + 3, withAlpha(pct < 25 ? COLOR_ALERT : barColor, alpha));
+		}
 	}
 
 	private static boolean shouldShowMedical(MedicalState med) {

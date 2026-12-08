@@ -235,6 +235,7 @@ public final class Sector0AudioEngine {
 	private final Set<Integer> seenDestroyedJammerIds = new HashSet<>();
 	private boolean jammerSyncInitialized;
 	private final ConcussionAudioMixer concussionAudioMixer = new ConcussionAudioMixer();
+	private final MedicalAudioController medicalAudioController = new MedicalAudioController();
 	private SeatBinding lastLocalSeat;
 	private long lastImpactSoundMs = Long.MIN_VALUE;
 	private long lastCrewVoiceMs = Long.MIN_VALUE;
@@ -592,6 +593,7 @@ public final class Sector0AudioEngine {
 		if (soundManager == null) {
 			return;
 		}
+		medicalAudioController.tick(client, worldState, concussionAudioMixer.worldDuckGain());
 
 		checkSeatTransition(soundManager);
 		tickConcussionAudio(client);
@@ -745,6 +747,7 @@ public final class Sector0AudioEngine {
 		loopsByVehicle.clear();
 		lastMgSoundMsByVehicle.clear();
 		lastSmokeSoundMsByVehicle.clear();
+		medicalAudioController.clear();
 		lastReloadByVehicle.clear();
 		lastLrfByVehicle.clear();
 		lastExtFlagsByVehicle.clear();
@@ -1252,6 +1255,7 @@ public final class Sector0AudioEngine {
 		if (soundManager == null) {
 			return;
 		}
+		medicalAudioController.tick(client, worldState, concussionAudioMixer.worldDuckGain());
 		float safeVol = Math.clamp(finiteOrZero(volume), 0.05f, 1.4f);
 		float safePitch = Math.clamp(Float.isFinite(pitch) ? pitch : 1.0f, 0.5f, 2.0f);
 		playPositional(soundManager, SUPERSONIC_CRACK, safeVol, safePitch, x, y, z);

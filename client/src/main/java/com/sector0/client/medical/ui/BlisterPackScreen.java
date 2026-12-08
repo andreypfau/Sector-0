@@ -1,6 +1,7 @@
 package com.sector0.client.medical.ui;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.audio.MedicalAudioController;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.medical.MedicalHintProfile;
@@ -317,12 +318,15 @@ public final class BlisterPackScreen extends Screen {
 			int bx = gx0 + (i % cols) * (cellW + gap);
 			int by = gy0 + (i / cols) * (cellH + gap);
 			if (mx >= bx && mx <= bx + cellW && my >= by && my <= by + cellH) {
-				model.toggleCell(i);
+				if (model.toggleCell(i)) {
+					MedicalAudioController.playTactileFx(MedicalAudioController.FX_BLISTER_POP, 0.65f, 1.0f);
+				}
 				return true;
 			}
 		}
 		if (mx >= faceBtnX && mx <= faceBtnX + faceBtnW && my >= faceBtnY && my <= faceBtnY + faceBtnH) {
 			if (model.commitSwallowOnFaceClick()) {
+				MedicalAudioController.playTactileFx(MedicalAudioController.FX_PILL_SWALLOW, 0.78f, 1.0f);
 				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted("blister");
 				if (this.minecraft != null) {
 					this.minecraft.gui.setScreen(null);

@@ -814,5 +814,100 @@
         "attenuation_distance": 48
       }
     ]
+  },
+  "med.voice.pain_groan": {
+    "sounds": [
+      { "name": "sector0:med/voice/pain_groan_1", "attenuation_distance": 16 },
+      { "name": "sector0:med/voice/pain_groan_2", "attenuation_distance": 16 },
+      { "name": "sector0:med/voice/pain_groan_3", "attenuation_distance": 16 },
+      { "name": "sector0:med/voice/pain_groan_4", "attenuation_distance": 16 }
+    ]
+  },
+  "med.voice.cough_stomach": {
+    "sounds": [
+      { "name": "sector0:med/voice/cough_stomach_1", "attenuation_distance": 16 },
+      { "name": "sector0:med/voice/cough_stomach_2", "attenuation_distance": 16 },
+      { "name": "sector0:med/voice/cough_stomach_3", "attenuation_distance": 16 }
+    ]
+  },
+  "med.voice.vomit_retch": {
+    "sounds": [
+      { "name": "sector0:med/voice/vomit_retch_1", "attenuation_distance": 16 },
+      { "name": "sector0:med/voice/vomit_retch_2", "attenuation_distance": 16 }
+    ]
+  },
+  "med.voice.limp_step_grunt": {
+    "sounds": [
+      { "name": "sector0:med/voice/limp_step_grunt_1", "attenuation_distance": 14 },
+      { "name": "sector0:med/voice/limp_step_grunt_2", "attenuation_distance": 14 },
+      { "name": "sector0:med/voice/limp_step_grunt_3", "attenuation_distance": 14 }
+    ]
+  },
+  "med.voice.heartbeat_loop": {
+    "sounds": [
+      { "name": "sector0:med/voice/heartbeat_loop", "attenuation_distance": 8 }
+    ]
+  },
+  "med.voice.heavy_breath_loop": {
+    "sounds": [
+      { "name": "sector0:med/voice/heavy_breath_loop", "attenuation_distance": 10 }
+    ]
+  },
+  "med.fx.plaster_peel": {
+    "sounds": [{ "name": "sector0:med/fx/plaster_peel", "attenuation_distance": 10 }]
+  },
+  "med.fx.plaster_stick": {
+    "sounds": [{ "name": "sector0:med/fx/plaster_stick", "attenuation_distance": 10 }]
+  },
+  "med.fx.bandage_tear": {
+    "sounds": [{ "name": "sector0:med/fx/bandage_tear", "attenuation_distance": 12 }]
+  },
+  "med.fx.bandage_wrap_step": {
+    "sounds": [{ "name": "sector0:med/fx/bandage_wrap_step", "attenuation_distance": 10 }]
+  },
+  "med.fx.tourniquet_ratchet": {
+    "sounds": [{ "name": "sector0:med/fx/tourniquet_ratchet", "attenuation_distance": 12 }]
+  },
+  "med.fx.tourniquet_lock": {
+    "sounds": [{ "name": "sector0:med/fx/tourniquet_lock", "attenuation_distance": 12 }]
+  },
+  "med.fx.splint_velcro": {
+    "sounds": [{ "name": "sector0:med/fx/splint_velcro", "attenuation_distance": 12 }]
+  },
+  "med.fx.ifak_zip": {
+    "sounds": [{ "name": "sector0:med/fx/ifak_zip", "attenuation_distance": 12 }]
+  },
+  "med.fx.cms_forceps_pull": {
+    "sounds": [{ "name": "sector0:med/fx/cms_forceps_pull", "attenuation_distance": 12 }]
+  },
+  "med.fx.cms_staple_click": {
+    "sounds": [{ "name": "sector0:med/fx/cms_staple_click", "attenuation_distance": 12 }]
+  },
+  "med.fx.blister_pop": {
+    "sounds": [{ "name": "sector0:med/fx/blister_pop", "attenuation_distance": 10 }]
+  },
+  "med.fx.pill_swallow": {
+    "sounds": [{ "name": "sector0:med/fx/pill_swallow", "attenuation_distance": 10 }]
+  },
+  "med.fx.syringe_dial_tick": {
+    "sounds": [{ "name": "sector0:med/fx/syringe_dial_tick", "attenuation_distance": 8 }]
+  },
+  "med.fx.syringe_inject": {
+    "sounds": [{ "name": "sector0:med/fx/syringe_inject", "attenuation_distance": 12 }]
+  },
+  "med.fx.canteen_open": {
+    "sounds": [{ "name": "sector0:med/fx/canteen_open", "attenuation_distance": 12 }]
+  },
+  "med.fx.drink_sip": {
+    "sounds": [{ "name": "sector0:med/fx/drink_sip", "attenuation_distance": 10 }]
+  },
+  "med.fx.mre_tear": {
+    "sounds": [{ "name": "sector0:med/fx/mre_tear", "attenuation_distance": 12 }]
+  },
+  "med.fx.can_pop": {
+    "sounds": [{ "name": "sector0:med/fx/can_pop", "attenuation_distance": 12 }]
+  },
+  "med.fx.eat_bite": {
+    "sounds": [{ "name": "sector0:med/fx/eat_bite", "attenuation_distance": 10 }]
   }
 }

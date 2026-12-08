@@ -11,6 +11,7 @@ import com.sector0.client.medical.ui.SyringeDoseScreen;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.vfx.ConcussionController;
@@ -83,6 +84,14 @@ public abstract class GameRendererMixin {
 				Identifier conc = Sector0ShaderBridge.resolveConcussionFallbackPostEffect(this.minecraft, flirActive, nvgActive);
 				if (conc != null && !this.requestedPostEffects.contains(conc)) {
 					this.requestedPostEffects.add(conc);
+				}
+			}
+			// Chain standalone s0_medical_fx post-effect after cinema & concussion only when injured/medicated.
+			if (!strategicActive) {
+				var detMed = Sector0ClientMod.worldState().localDetailedMedical().orElse(null);
+				Identifier medFx = MedicalShaderBridge.resolveActivePostEffect(this.minecraft, detMed, flirActive || nvgActive);
+				if (medFx != null && !this.requestedPostEffects.contains(medFx)) {
+					this.requestedPostEffects.add(medFx);
 				}
 			}
 		}

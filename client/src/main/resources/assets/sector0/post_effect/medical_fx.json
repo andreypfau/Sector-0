@@ -1,0 +1,48 @@
+{
+  "targets": {
+    "med_out": {}
+  },
+  "passes": [
+    {
+      "vertex_shader": "minecraft:core/screentriangle",
+      "fragment_shader": "sector0:post/s0_medical_fx",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "minecraft:main",
+          "bilinear": true
+        },
+        {
+          "sampler_name": "Capillary",
+          "location": "sector0:capillaries_mask",
+          "width": 256,
+          "height": 256,
+          "bilinear": false
+        }
+      ],
+      "output": "med_out",
+      "uniforms": {
+        "MedicalFxData": [
+          { "name": "MedFx0", "type": "vec4", "value": [0.0, 0.0, 0.0, 0.0] },
+          { "name": "MedFx1", "type": "vec4", "value": [0.0, 0.0, 1.0, 0.0] }
+        ]
+      }
+    },
+    {
+      "vertex_shader": "minecraft:core/screentriangle",
+      "fragment_shader": "minecraft:post/blit",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "med_out"
+        }
+      ],
+      "output": "minecraft:main",
+      "uniforms": {
+        "BlitConfig": [
+          { "name": "ColorModulate", "type": "vec4", "value": [1.0, 1.0, 1.0, 1.0] }
+        ]
+      }
+    }
+  ]
+}

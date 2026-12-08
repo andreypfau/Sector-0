@@ -3,6 +3,7 @@ package com.sector0.client.mixin;
 import com.sector0.client.Sector0ClientMod;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.Hud;
+import net.minecraft.world.entity.player.Player;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -30,5 +31,44 @@ public abstract class HudMixin {
 		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
 			ci.cancel();
 		}
+	}
+
+	// Always hide vanilla hearts, armor, and hunger bars (replaced by Sector-0 anatomical HUD)
+	// while keeping on-foot hotbar, XP bar, underwater air bubbles, and crosshair intact.
+	@Inject(
+		method = "extractHearts(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)V",
+		at = @At("HEAD"),
+		cancellable = true
+	)
+	private void sector0$alwaysHideVanillaHearts(
+		GuiGraphicsExtractor graphics, Player player, int x, int y, int lineHeight, int regenIndex,
+		float maxHealth, int currentHealth, int displayHealth, int absorption, boolean blinking,
+		CallbackInfo ci
+	) {
+		ci.cancel();
+	}
+
+	@Inject(
+		method = "extractArmor(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIII)V",
+		at = @At("HEAD"),
+		cancellable = true
+	)
+	private static void sector0$alwaysHideVanillaArmor(
+		GuiGraphicsExtractor graphics, Player player, int y, int heartRows, int rowHeight, int x,
+		CallbackInfo ci
+	) {
+		ci.cancel();
+	}
+
+	@Inject(
+		method = "extractFood(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)V",
+		at = @At("HEAD"),
+		cancellable = true
+	)
+	private void sector0$alwaysHideVanillaFood(
+		GuiGraphicsExtractor graphics, Player player, int y, int rightX,
+		CallbackInfo ci
+	) {
+		ci.cancel();
 	}
 }

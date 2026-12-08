@@ -1,5 +1,6 @@
 package com.sector0.client.medical;
 
+import com.sector0.client.audio.MedicalAudioController;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.ProvisionConsumeAction;
 import java.util.Objects;
@@ -82,6 +83,7 @@ public final class MedicalPoseAnimator {
 				this.phase = Phase.OPENING;
 				this.phaseTimeS = 0.0f;
 				this.portionsCommitted = 0;
+				playOpenSound(itemId);
 				sender.accept(new ProvisionConsumeAction(MedicalClientState.PROV_START, slot, itemId));
 				return true;
 			}
@@ -114,6 +116,7 @@ public final class MedicalPoseAnimator {
 					if (phaseTimeS >= PORTION_DURATION_S) {
 						phaseTimeS = 0.0f;
 						portionsCommitted++;
+						playConsumeSound(itemId);
 						sender.accept(new ProvisionConsumeAction(
 							MedicalClientState.PROV_COMMIT_PORTION, itemSlot, itemId
 						));
@@ -187,6 +190,25 @@ public final class MedicalPoseAnimator {
 				case CLOSING -> "close";
 				default -> "idle";
 			};
+		}
+
+		private static void playOpenSound(String id) {
+			var ev = switch (id) {
+				case MedicalAssetRegistry.ID_CANTEEN_WATER, MedicalAssetRegistry.ID_WATER_BOTTLE -> MedicalAudioController.FX_CANTEEN_OPEN;
+				case MedicalAssetRegistry.ID_TUSHONKA_CAN, MedicalAssetRegistry.ID_ENERGY_DRINK -> MedicalAudioController.FX_CAN_POP;
+				default -> MedicalAudioController.FX_MRE_TEAR;
+			};
+			MedicalAudioController.playTactileFx(ev, 0.72f, 1.0f);
+		}
+
+		private static void playConsumeSound(String id) {
+			boolean drink = MedicalAssetRegistry.ID_WATER_BOTTLE.equals(id)
+				|| MedicalAssetRegistry.ID_CANTEEN_WATER.equals(id)
+				|| MedicalAssetRegistry.ID_ENERGY_DRINK.equals(id);
+			MedicalAudioController.playTactileFx(
+				drink ? MedicalAudioController.FX_DRINK_SIP : MedicalAudioController.FX_EAT_BITE,
+				0.74f, 1.0f
+			);
 		}
 	}
 
