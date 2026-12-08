@@ -4,9 +4,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.radio.EquipmentWorldRenderer.PlayerBodyBloodStain;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.vfx.RagdollNpcManager.DetachedLimb;
@@ -246,5 +249,151 @@ final class RagdollGoreTest {
 			Math.abs(bd.x() - 8.0) < 1.2 && bd.maxRadiusZ() >= 0.90f
 		);
 		assertTrue(hasLandingSmear, "high-impulse blast-flung torso must stamp a landing blood smear upon touchdown");
+	}
+
+	@Test
+	void unarmoredBulletImpactsLeavePersistentLimbBloodMarksAndRespectArmorHook() {
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			404,
+			new double[] { 2.0, -60.0, 0.0 },
+			new float[3],
+			0.0f,
+			NpcPosture.STANDING,
+			0.0f,
+			0.0f,
+			0,
+			new float[3],
+			1
+		))), 1000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+
+		List<RenderBox> beforeBoxes = new ArrayList<>();
+		mgr.collectRenderBoxes(1.0f, beforeBoxes);
+
+		// 1) Unarmored chest bullet hit (front + exit behind) stamps entry & exit marks on TORSO.
+		boolean claimed = mgr.recordFleshBulletImpact(
+			2.0, -58.90, -0.14,
+			0.0f, 0.0f, -1.0f,
+			new double[] { 2.0, -58.90, 0.16 }
+		);
+		assertTrue(claimed, "flesh bullet impact on standing NPC torso must be claimed");
+		TrackedNpc npc = mgr.npc(404).orElseThrow();
+		assertEquals(2, npc.bloodMarks().size(), "unarmored through-and-through hit must stamp entry + exit blood marks");
+		assertEquals(SoldierLimb.TORSO, npc.bloodMarks().get(0).limb());
+
+		List<RenderBox> afterBoxes = new ArrayList<>();
+		mgr.collectRenderBoxes(1.0f, afterBoxes);
+		assertTrue(afterBoxes.size() > beforeBoxes.size() + 4, "limb blood marks must emit layered crimson RenderBoxes");
+
+		// 2) Armor hook suppressing torso front plate skips entry mark while still allowing unarmored exit mark!
+		int countBeforeArmored = npc.bloodMarks().size();
+		mgr.recordFleshBulletImpact(
+			2.0, -58.90, -0.14,
+			0.0f, 0.0f, -1.0f,
+			new double[] { 2.0, -58.90, 0.16 },
+			(id, limb, ly, lz) -> limb == SoldierLimb.TORSO && lz < 0.0f
+		);
+		assertEquals(
+			countBeforeArmored + 1,
+			npc.bloodMarks().size(),
+			"armored front surface must suppress entry stain while unarmored back still gets exit blood mark"
+		);
+
+		// 3) 3rd-person Player blood traces resolve anatomical zone & respect future armor predicate.
+		EquipmentWorldRenderer.clearEphemeralState();
+		boolean stamped = EquipmentWorldRenderer.recordPlayerFleshImpactForPose(
+			99,
+			0.0, -60.0, 0.0,
+			180.0f, // facing -Z
+			0.0, -58.80, -0.15,
+			0.0f, 0.0f, -1.0f,
+			new double[] { 0.0, -58.80, 0.15 },
+			(entId, zone, side) -> zone == BodyZone.THORAX && side == 0 // front thorax plate armored
+		);
+		assertTrue(stamped, "unarmored back exit must still stamp blood stain when front plate is armored");
+		List<PlayerBodyBloodStain> stains = EquipmentWorldRenderer.playerBloodStains(99);
+		assertEquals(1, stains.size(), "armored front thorax must receive zero blood stain; only unarmored back exit stains");
+		assertEquals(BodyZone.THORAX, stains.get(0).zone());
+		assertEquals(1, stains.get(0).surfaceSide());
+		assertTrue(stains.get(0).isExit());
+
+		// Unarmored limb shot stamps both entry & exit.
+		EquipmentWorldRenderer.recordPlayerFleshImpactForPose(
+			99,
+			0.0, -60.0, 0.0,
+			180.0f,
+			-0.30, -58.90, -0.10,
+			0.0f, 0.0f, -1.0f,
+			new double[] { -0.30, -58.90, 0.10 },
+			EquipmentWorldRenderer::isPlayerZoneArmored
+		);
+		assertEquals(3, EquipmentWorldRenderer.playerBloodStains(99).size());
+		EquipmentWorldRenderer.clearEphemeralState();
+		assertTrue(EquipmentWorldRenderer.playerBloodStains(99).isEmpty());
+	}
+
+	@Test
+	void deadIntactNpcFallsCleanlyAndTwitchesWithBloodWhenShotOnGround() {
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+
+		// Drop a DEAD_INTACT NPC from 1.5m above ground with zero impulse.
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			505,
+			new double[] { 6.0, -58.5, 1.0 },
+			new float[3],
+			0.0f,
+			NpcPosture.DEAD_INTACT,
+			0.0f,
+			1.0f,
+			0,
+			new float[3],
+			1
+		))), 1000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		TrackedNpc npc = mgr.npc(505).orElseThrow();
+		assertTrue(
+			npc.limb(SoldierLimb.TORSO).y() > -59.0,
+			"midair death should start near npc.smoothY instead of snapping straight to ground"
+		);
+
+		for (int i = 1; i <= 80; i++) {
+			world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+				505,
+				new double[] { 6.0, -60.0, 1.0 },
+				new float[3],
+				0.0f,
+				NpcPosture.DEAD_INTACT,
+				0.0f,
+				1.0f,
+				0,
+				new float[3],
+				1
+			))), 1000L + i * 50L);
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+		var torso = npc.limb(SoldierLimb.TORSO);
+		assertTrue(torso.y() < -59.55, "dead intact NPC must settle flat near floor, got y=" + torso.y());
+
+		double preX = torso.x();
+		double preZ = torso.z();
+		boolean hit = mgr.recordFleshBulletImpact(
+			torso.x(), torso.y() + 0.12, torso.z(),
+			-1.0f, 0.0f, 0.0f,
+			null
+		);
+		assertTrue(hit, "bullet impact on lying DEAD_INTACT NPC torso must be claimed");
+		assertEquals(1, npc.bloodMarks().size(), "shot lying dead NPC must receive persistent blood mark");
+
+		// Step 2 ticks and verify kinetic bullet twitch shifts the corpse slightly!
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		double shift = Math.hypot(npc.limb(SoldierLimb.TORSO).x() - preX, npc.limb(SoldierLimb.TORSO).z() - preZ);
+		assertTrue(shift > 0.01, "shot dead NPC must physically twitch on impact, shift=" + shift);
 	}
 }

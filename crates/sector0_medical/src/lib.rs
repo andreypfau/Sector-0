@@ -9,14 +9,17 @@ pub mod metabolism;
 pub mod treatment;
 pub mod zones;
 
-pub use armor_hook::{ArmorLoadout, ArmorZonePlate, BallisticHitInput, resolve_armored_hit};
+pub use armor_hook::{
+    ArmorLoadout, ArmorSurfaceResult, ArmorZonePlate, BallisticHitInput, EvaluatedArmorHit,
+    evaluate_armored_hit, opposite_surface_side, resolve_armored_hit, resolve_armored_hit_detailed,
+};
 pub use damage::{
-    AnatomicalBatchHit, AnatomicalHit, DEFAULT_BLEEDOUT_S, DISMEMBER_BLAST_DIST_M,
-    DISMEMBER_CALIBER_MM, DISMEMBER_OVERPRESSURE_KPA, DamageCause, MedicalDamageOutcome,
-    OVERKILL_EXPLOSIVE_SCATTER, OVERKILL_INSTANT_DEATH, OVERKILL_ZONE_DESTROYED,
-    apply_anatomical_damage, apply_anatomical_damage_batch, apply_blacked_leg_sprint_tick,
-    apply_zone_damage, classify_unified_dismemberment, resolve_anatomical_hit, step_medical,
-    zone_bleed_dps,
+    AnatomicalBatchHit, AnatomicalHit, BallisticWoundParams, DEFAULT_BLEEDOUT_S,
+    DISMEMBER_BLAST_DIST_M, DISMEMBER_CALIBER_MM, DISMEMBER_OVERPRESSURE_KPA, DamageCause,
+    MedicalDamageOutcome, OVERKILL_EXPLOSIVE_SCATTER, OVERKILL_INSTANT_DEATH,
+    OVERKILL_ZONE_DESTROYED, apply_anatomical_damage, apply_anatomical_damage_batch,
+    apply_anatomical_damage_with_params, apply_blacked_leg_sprint_tick, apply_zone_damage,
+    classify_unified_dismemberment, resolve_anatomical_hit, step_medical, zone_bleed_dps,
 };
 pub use metabolism::{
     ActivityLevel, BlisterDrug, MetabolismState, MetabolismStepEvents, ProvisionKind, SyringeDrug,

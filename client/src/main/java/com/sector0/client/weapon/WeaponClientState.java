@@ -12,6 +12,7 @@ import com.sector0.client.weapon.WeaponSpecLoader.FireMode;
 import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import com.sector0.client.weapon.WeaponSpecLoader.TacticalMode;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -44,6 +45,20 @@ public final class WeaponClientState {
 
 	public static final int TACTICAL_FLAG_INFANTRY_NVG = 1 << 3;
 	public static final long TOAST_DURATION_MS = 2200L;
+
+	public static final int FOLEY_MAG_OUT = 0;
+	public static final int FOLEY_MAG_IN = 1;
+	public static final int FOLEY_AK_BOLT_RACK = 2;
+	public static final int FOLEY_M4_BOLT_RELEASE = 3;
+	public static final int FOLEY_BOLT_LOCK_M4 = 4;
+	public static final int FOLEY_SELECTOR_CLICK = 5;
+	public static final int FOLEY_TACTICAL_SWITCH = 6;
+
+	public static final float RELOAD_DRY_MAG_PHASE_END = 0.62f;
+	public static final float RELOAD_TAC_MAG_PHASE_END = 0.88f;
+
+	public record WeaponFoleyCue(int kind, boolean isM4) {
+	}
 
 	public enum WeaponActionAnim {
 		IDLE,
@@ -99,12 +114,15 @@ public final class WeaponClientState {
 	private final Map<Integer, RemoteStanceState> remoteStances = new ConcurrentHashMap<>();
 	private final Map<Integer, PlayerWeaponVisualSync> remoteWeaponVisuals = new ConcurrentHashMap<>();
 	private final EnumMap<AttachSlotKind, ProjectedSlotAnchor> slotAnchors = new EnumMap<>(AttachSlotKind.class);
+	private final ArrayDeque<WeaponFoleyCue> pendingFoleyCues = new ArrayDeque<>(16);
 
 	private WeaponStateSync latestWeaponState;
 	private MagPackSessionSync latestMagPackSync;
 	private WeaponHitFeedback latestHitFeedback;
 
 	private String heldWeaponId = "";
+	private int lastHeldSlotIndex = -1;
+	private long lastHeldItemNonce;
 	private final String[] activeAttachments = new String[] {"", "", "", "", ""};
 	private int chamberAmmoId;
 	private int magCount;
@@ -141,12 +159,16 @@ public final class WeaponClientState {
 	private WeaponActionAnim actionAnim = WeaponActionAnim.IDLE;
 	private float actionAnimTimeS;
 	private float actionAnimDurationS;
+	private boolean foleyMagOutFired;
+	private boolean foleyMagInFired;
+	private boolean foleyBoltRackFired;
 	private float boltKickU;
 	private float triggerPull01;
 
 	private int shotSeq;
 	private long lastShotSentMs;
 	private boolean semiTriggerLatched;
+	private boolean dryFireLatched;
 	private long lastObstructionSyncMs;
 	private int lastSyncedObstructionQ = -1;
 	private int lastSyncedAdsQ = -1;
@@ -159,6 +181,18 @@ public final class WeaponClientState {
 	private boolean hasLastEjectPortPos;
 
 	private DiegeticToast activeToast;
+	private String pendingRejectToast;
+
+	// Per-frame 60-144 Hz visual physics clock & cached tick environment inputs
+	private long lastRenderFrameNs;
+	private float lastFrameYawDeg;
+	private float lastFramePitchDeg;
+	private boolean hasLastFrameLook;
+	private float cachedAdsTimeMult = 1.0f;
+	private float cachedMedAdsMult = 1.0f;
+	private float cachedHorizSpeedMps;
+	private boolean cachedInRain;
+	private boolean cachedInWater;
 
 	public WeaponProceduralPhysics physics() {
 		return physics;
@@ -169,10 +203,13 @@ public final class WeaponClientState {
 		remoteStances.clear();
 		remoteWeaponVisuals.clear();
 		slotAnchors.clear();
+		pendingFoleyCues.clear();
 		latestWeaponState = null;
 		latestMagPackSync = null;
 		latestHitFeedback = null;
 		heldWeaponId = "";
+		lastHeldSlotIndex = -1;
+		lastHeldItemNonce = 0L;
 		Arrays.fill(activeAttachments, "");
 		chamberAmmoId = 0;
 		magCount = 0;
@@ -205,11 +242,15 @@ public final class WeaponClientState {
 		actionAnim = WeaponActionAnim.IDLE;
 		actionAnimTimeS = 0.0f;
 		actionAnimDurationS = 0.0f;
+		foleyMagOutFired = false;
+		foleyMagInFired = false;
+		foleyBoltRackFired = false;
 		boltKickU = 0.0f;
 		triggerPull01 = 0.0f;
 		shotSeq = 0;
 		lastShotSentMs = 0L;
 		semiTriggerLatched = false;
+		dryFireLatched = false;
 		lastObstructionSyncMs = 0L;
 		lastSyncedObstructionQ = -1;
 		lastSyncedAdsQ = -1;
@@ -217,6 +258,14 @@ public final class WeaponClientState {
 		hasLastMuzzleTransform = false;
 		hasLastEjectPortPos = false;
 		activeToast = null;
+		pendingRejectToast = null;
+		lastRenderFrameNs = 0L;
+		hasLastFrameLook = false;
+		cachedAdsTimeMult = 1.0f;
+		cachedMedAdsMult = 1.0f;
+		cachedHorizSpeedMps = 0.0f;
+		cachedInRain = false;
+		cachedInWater = false;
 	}
 
 	public synchronized void onWeaponStateSync(WeaponStateSync sync, long nowMs) {
@@ -231,8 +280,15 @@ public final class WeaponClientState {
 		this.magCap = Math.max(1, sync.magCap());
 		FireMode nextMode = FireMode.fromWireTag(sync.fireMode());
 		TacticalMode nextTac = TacticalMode.fromWireTag(sync.tacticalMode());
+		boolean wasBoltLocked = this.boltLockedOpen;
 		this.boltLockedOpen = sync.boltLockedOpen();
-		this.heat01 = Math.clamp(sync.heatQ() / 255.0f, 0.0f, 1.0f);
+		if (!wasBoltLocked && this.boltLockedOpen && WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(sync.weaponId())) {
+			enqueueFoleyCue(FOLEY_BOLT_LOCK_M4, true);
+		}
+		float syncedHeat = Math.clamp(sync.heatQ() / 255.0f, 0.0f, 1.0f);
+		float mergedHeat = Math.max(physics.heat01(), syncedHeat);
+		physics.setHeat01(mergedHeat);
+		this.heat01 = mergedHeat;
 		this.reloadState = sync.reloadState();
 		this.reloadRemainingMs = sync.reloadRemainingMs();
 
@@ -262,6 +318,16 @@ public final class WeaponClientState {
 				sync.reloadState() == 2 ? WeaponActionAnim.RELOAD_DRY : WeaponActionAnim.RELOAD_TACTICAL,
 				dur
 			);
+		} else if (sync.reloadState() == 0
+			&& (actionAnim == WeaponActionAnim.RELOAD_TACTICAL || actionAnim == WeaponActionAnim.RELOAD_DRY)) {
+			clearActionAnimInternal();
+		}
+		if (sync.rejectReason() == 10) {
+			this.pendingRejectToast = "Нет запасного магазина";
+			showToast(this.pendingRejectToast, 0xFFE5B44B, nowMs);
+		} else if (sync.rejectReason() == 11) {
+			this.pendingRejectToast = "Обойма уже полная";
+			showToast(this.pendingRejectToast, 0xFFE5B44B, nowMs);
 		}
 		this.fireMode = nextMode;
 		this.tacticalMode = nextTac;
@@ -317,27 +383,237 @@ public final class WeaponClientState {
 	}
 
 	public synchronized void syncHeldItemFromPlayer(String weaponId, String[] fallbackAttachments) {
+		syncHeldItemFromPlayer(weaponId, fallbackAttachments, -1, -1, -1, false, -1, -1, 0L);
+	}
+
+	public synchronized void syncHeldItemFromPlayer(
+		String weaponId,
+		String[] fallbackAttachments,
+		int nbtChamberAmmoId,
+		int nbtMagCount,
+		int nbtMagCap,
+		boolean nbtBoltOpen,
+		int nbtFireModeTag
+	) {
+		syncHeldItemFromPlayer(
+			weaponId, fallbackAttachments,
+			nbtChamberAmmoId, nbtMagCount, nbtMagCap, nbtBoltOpen, nbtFireModeTag,
+			-1, 0L
+		);
+	}
+
+	public synchronized void syncHeldItemFromPlayer(
+		String weaponId,
+		String[] fallbackAttachments,
+		int nbtChamberAmmoId,
+		int nbtMagCount,
+		int nbtMagCap,
+		boolean nbtBoltOpen,
+		int nbtFireModeTag,
+		int heldSlotIndex,
+		long itemNonce
+	) {
 		String norm = weaponId == null ? "" : weaponId;
-		if (!norm.equals(this.heldWeaponId)) {
+		boolean idChanged = !norm.equals(this.heldWeaponId);
+		boolean slotChanged = !norm.isEmpty() && heldSlotIndex >= 0 && this.lastHeldSlotIndex >= 0
+			&& heldSlotIndex != this.lastHeldSlotIndex;
+		boolean nonceChanged = !norm.isEmpty() && itemNonce != 0L && this.lastHeldItemNonce != 0L
+			&& itemNonce != this.lastHeldItemNonce;
+		if (idChanged || slotChanged || nonceChanged) {
 			this.heldWeaponId = norm;
+			this.latestWeaponState = null;
 			this.ejectPortFlapOpen = false;
 			this.backupIronsActive = false;
 			this.customizeMode = false;
 			this.customizeWeaponSlot = -1;
 			this.semiTriggerLatched = false;
+			this.dryFireLatched = false;
+			this.reloadState = 0;
+			this.reloadRemainingMs = 0;
+			this.heat01 = 0.0f;
+			physics.setHeat01(0.0f);
 			if (!norm.isEmpty()) {
+				if (heldSlotIndex >= 0) {
+					this.lastHeldSlotIndex = heldSlotIndex;
+				}
+				if (itemNonce != 0L) {
+					this.lastHeldItemNonce = itemNonce;
+				}
 				startActionAnim(WeaponActionAnim.EQUIP, 0.45f);
 				if (fallbackAttachments != null && fallbackAttachments.length == 5) {
 					System.arraycopy(fallbackAttachments, 0, this.activeAttachments, 0, 5);
 				}
+				if (nbtChamberAmmoId >= 0) {
+					this.chamberAmmoId = nbtChamberAmmoId;
+				}
+				if (nbtMagCount >= 0) {
+					this.magCount = nbtMagCount;
+				}
+				if (nbtMagCap > 0) {
+					this.magCap = nbtMagCap;
+				}
+				this.boltLockedOpen = nbtBoltOpen;
+				if (nbtFireModeTag >= 0) {
+					this.fireMode = FireMode.fromWireTag(nbtFireModeTag);
+				}
 			} else {
+				this.lastHeldSlotIndex = -1;
+				this.lastHeldItemNonce = 0L;
 				Arrays.fill(this.activeAttachments, "");
+				this.chamberAmmoId = 0;
+				this.magCount = 0;
+				this.boltLockedOpen = false;
 				this.adsActive = false;
 				this.adsProgress01 = 0.0f;
+				clearActionAnimInternal();
 			}
-		} else if (!norm.isEmpty() && latestWeaponState == null && fallbackAttachments != null && fallbackAttachments.length == 5) {
-			System.arraycopy(fallbackAttachments, 0, this.activeAttachments, 0, 5);
+		} else if (!norm.isEmpty()) {
+			if (heldSlotIndex >= 0) {
+				this.lastHeldSlotIndex = heldSlotIndex;
+			}
+			if (itemNonce != 0L) {
+				this.lastHeldItemNonce = itemNonce;
+			}
+			if (latestWeaponState == null) {
+				if (fallbackAttachments != null && fallbackAttachments.length == 5) {
+					System.arraycopy(fallbackAttachments, 0, this.activeAttachments, 0, 5);
+				}
+				if (nbtChamberAmmoId >= 0) {
+					this.chamberAmmoId = nbtChamberAmmoId;
+				}
+				if (nbtMagCount >= 0) {
+					this.magCount = nbtMagCount;
+				}
+				if (nbtMagCap > 0) {
+					this.magCap = nbtMagCap;
+				}
+				this.boltLockedOpen = nbtBoltOpen;
+			}
 		}
+	}
+
+	/**
+	 * Tracks hotbar slot index and item nonce on the 1P render loop so switching between two identical
+	 * rifles immediately triggers the {@link WeaponActionAnim#EQUIP} draw animation.
+	 */
+	public synchronized void syncHeldSlotAndNonce(String weaponId, int heldSlotIndex, long itemNonce) {
+		if (weaponId == null || weaponId.isEmpty() || !weaponId.equals(this.heldWeaponId)) {
+			return;
+		}
+		boolean slotChanged = heldSlotIndex >= 0 && this.lastHeldSlotIndex >= 0 && heldSlotIndex != this.lastHeldSlotIndex;
+		boolean nonceChanged = itemNonce != 0L && this.lastHeldItemNonce != 0L && itemNonce != this.lastHeldItemNonce;
+		if (heldSlotIndex >= 0) {
+			this.lastHeldSlotIndex = heldSlotIndex;
+		}
+		if (itemNonce != 0L) {
+			this.lastHeldItemNonce = itemNonce;
+		}
+		if (slotChanged || nonceChanged) {
+			this.latestWeaponState = null;
+			this.ejectPortFlapOpen = false;
+			this.backupIronsActive = false;
+			this.customizeMode = false;
+			this.customizeWeaponSlot = -1;
+			this.semiTriggerLatched = false;
+			this.dryFireLatched = false;
+			this.reloadState = 0;
+			this.reloadRemainingMs = 0;
+			this.heat01 = 0.0f;
+			physics.setHeat01(0.0f);
+			startActionAnim(WeaponActionAnim.EQUIP, 0.45f);
+		}
+	}
+
+	/**
+	 * Shifts the stored previous-frame look angles by self-applied camera recoil so {@code addMouseLookDelta}
+	 * does not mistake camera recoil for mouse input and pull weapon lag downward against recoil.
+	 */
+	public synchronized void compensateCameraRecoilLookDelta(float yawDeg, float pitchDeg) {
+		if (!hasLastFrameLook) {
+			return;
+		}
+		if (Float.isFinite(yawDeg)) {
+			lastFrameYawDeg += yawDeg;
+		}
+		if (Float.isFinite(pitchDeg)) {
+			lastFramePitchDeg += pitchDeg;
+		}
+	}
+
+	public synchronized boolean hasRoundToFire() {
+		return !heldWeaponId.isEmpty() && !boltLockedOpen && (chamberAmmoId > 0 || magCount > 0);
+	}
+
+	public synchronized void onDryFireClick() {
+		this.triggerPull01 = 0.85f;
+		this.dryFireLatched = true;
+	}
+
+	public synchronized boolean isDryFireLatched() {
+		return dryFireLatched;
+	}
+
+	public synchronized void setDryFireLatched(boolean latched) {
+		this.dryFireLatched = latched;
+	}
+
+	public synchronized boolean isRenderFrameDriven(long nowNs) {
+		return lastRenderFrameNs != 0L && (nowNs - lastRenderFrameNs) < 120_000_000L;
+	}
+
+	/**
+	 * Advances all procedural weapon physics, ADS/customize blends, movement kinematics, and mouse look lag
+	 * at full render frame rate (60-144+ Hz) instead of choppy 20 Hz game ticks.
+	 */
+	public synchronized void stepRenderFrame(
+		long nowNs,
+		float playerYawDeg,
+		float playerPitchDeg,
+		float effectiveErgo,
+		float strafeMps,
+		float forwardMps,
+		float velYMps,
+		boolean onGround
+	) {
+		if (nowNs <= 0L) {
+			return;
+		}
+		float dtS;
+		if (lastRenderFrameNs == 0L || (nowNs - lastRenderFrameNs) > 150_000_000L) {
+			dtS = 1.0f / 60.0f;
+			hasLastFrameLook = false;
+		} else {
+			long deltaNs = nowNs - lastRenderFrameNs;
+			if (deltaNs < 500_000L) {
+				return; // already stepped this render frame
+			}
+			dtS = Math.clamp(deltaNs * 1e-9f, 0.0005f, 0.05f);
+		}
+		lastRenderFrameNs = nowNs;
+
+		if (hasLastFrameLook && Float.isFinite(playerYawDeg) && Float.isFinite(playerPitchDeg)) {
+			float dYaw = playerYawDeg - lastFrameYawDeg;
+			while (dYaw > 180.0f) {
+				dYaw -= 360.0f;
+			}
+			while (dYaw < -180.0f) {
+				dYaw += 360.0f;
+			}
+			float dPitch = playerPitchDeg - lastFramePitchDeg;
+			physics.addMouseLookDelta(dYaw, dPitch, effectiveErgo);
+		}
+		if (Float.isFinite(playerYawDeg) && Float.isFinite(playerPitchDeg)) {
+			lastFrameYawDeg = playerYawDeg;
+			lastFramePitchDeg = playerPitchDeg;
+			hasLastFrameLook = true;
+		}
+
+		float horizMps = (float) Math.hypot(strafeMps, forwardMps);
+		cachedHorizSpeedMps = horizMps;
+		boolean sprintPose = sprintActive && !customizeMode && adsProgress01 < 0.15f && !isReloading();
+		physics.stepMovementKinematics(dtS, sprintPose, isLocalCrawling(), strafeMps, forwardMps, velYMps, onGround);
+		physics.stepSmoothedObstruction(obstruction01, dtS);
+		advanceTimersInternal(dtS, cachedAdsTimeMult, cachedMedAdsMult, horizMps, cachedInRain, cachedInWater);
 	}
 
 	public synchronized void stepVisualTimers(
@@ -348,22 +624,41 @@ public final class WeaponClientState {
 		boolean inRain,
 		boolean inWater
 	) {
+		cachedAdsTimeMult = Float.isFinite(adsTimeMult) && adsTimeMult > 0.0f ? adsTimeMult : 1.0f;
+		cachedMedAdsMult = Float.isFinite(medAdsSpeedMult) && medAdsSpeedMult > 0.0f ? medAdsSpeedMult : 1.0f;
+		cachedHorizSpeedMps = Float.isFinite(horizSpeedMps) ? Math.max(0.0f, horizSpeedMps) : 0.0f;
+		cachedInRain = inRain;
+		cachedInWater = inWater;
 		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
 			return;
 		}
+		// Skip tick-stepping when 1P render loop is actively stepping smoothly at monitor FPS.
+		if (isRenderFrameDriven(System.nanoTime())) {
+			return;
+		}
+		advanceTimersInternal(dtS, cachedAdsTimeMult, cachedMedAdsMult, cachedHorizSpeedMps, inRain, inWater);
+	}
+
+	private void advanceTimersInternal(
+		float dtS,
+		float adsTimeMult,
+		float medAdsSpeedMult,
+		float horizSpeedMps,
+		boolean inRain,
+		boolean inWater
+	) {
 		float targetAds = (adsActive && !customizeMode && !sprintActive
-			&& !WeaponProceduralPhysics.isObstructionFireBlocked(obstruction01)
 			&& !(localStance == PlayerStance.PRONE && localCrawling)) ? 1.0f : 0.0f;
-		float safeAdsDur = Math.max(0.10f, 0.24f * adsTimeMult / Math.max(0.35f, medAdsSpeedMult));
+		float safeAdsDur = Math.max(0.10f, 0.22f * adsTimeMult / Math.max(0.35f, medAdsSpeedMult));
 		float adsStep = dtS / safeAdsDur;
 		if (adsProgress01 < targetAds) {
 			adsProgress01 = Math.min(targetAds, adsProgress01 + adsStep);
 		} else if (adsProgress01 > targetAds) {
-			adsProgress01 = Math.max(targetAds, adsProgress01 - adsStep * 1.25f);
+			adsProgress01 = Math.max(targetAds, adsProgress01 - adsStep * 1.3f);
 		}
 
 		float targetCust = customizeMode ? 1.0f : 0.0f;
-		float custRate = dtS / (customizeMode ? 0.32f : 0.22f);
+		float custRate = dtS / (customizeMode ? 0.30f : 0.20f);
 		if (customizeProgress01 < targetCust) {
 			customizeProgress01 = Math.min(targetCust, customizeProgress01 + custRate);
 		} else if (customizeProgress01 > targetCust) {
@@ -376,15 +671,14 @@ public final class WeaponClientState {
 
 		if (actionAnim != WeaponActionAnim.IDLE) {
 			actionAnimTimeS += dtS;
+			emitReloadFoleyForCurrentPhase();
 			if (actionAnimDurationS > 0.0f && actionAnimTimeS >= actionAnimDurationS) {
-				actionAnim = WeaponActionAnim.IDLE;
-				actionAnimTimeS = 0.0f;
-				actionAnimDurationS = 0.0f;
+				clearActionAnimInternal();
 			}
 		}
 
-		boltKickU = Math.max(0.0f, boltKickU - dtS * 34.0f);
-		triggerPull01 = Math.max(0.0f, triggerPull01 - dtS * 12.0f);
+		boltKickU = Math.max(0.0f, boltKickU - dtS * 36.0f);
+		triggerPull01 = Math.max(0.0f, triggerPull01 - dtS * 14.0f);
 
 		physics.step(
 			dtS,
@@ -396,6 +690,7 @@ public final class WeaponClientState {
 			inRain,
 			inWater
 		);
+		this.heat01 = physics.heat01();
 	}
 
 	public synchronized void onLocalShotFired(
@@ -410,12 +705,36 @@ public final class WeaponClientState {
 		this.ejectPortFlapOpen = true;
 		this.boltKickU = 2.6f;
 		this.triggerPull01 = 1.0f;
+		boolean wasBoltLocked = this.boltLockedOpen;
+		// Optimistic local ammo decrement so an empty weapon stops firing on the exact last round
+		// without waiting for server round-trip latency (reconciled authoritatively by WeaponStateSync).
+		if (chamberAmmoId > 0) {
+			if (magCount > 0) {
+				magCount--;
+			} else {
+				chamberAmmoId = 0;
+				if (WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId)) {
+					boltLockedOpen = true;
+				}
+			}
+		} else if (magCount > 0) {
+			magCount--;
+		}
+		if (!wasBoltLocked && this.boltLockedOpen && isCurrentWeaponM4()) {
+			enqueueFoleyCue(FOLEY_BOLT_LOCK_M4, true);
+		}
 		if (actionAnim == WeaponActionAnim.IDLE || actionAnim == WeaponActionAnim.FIRE) {
 			startActionAnim(WeaponActionAnim.FIRE, 0.09f);
 		}
 		if (weapon != null) {
 			physics.onShot(weapon, attachVMult, attachHMult, localStance, localMounted, medRecoilMult, rngSigned);
+		} else {
+			physics.addHeat(WeaponProceduralPhysics.SHOT_HEAT_BASE);
 		}
+		if (isCurrentMuzzleSuppressed()) {
+			physics.addHeat(WeaponProceduralPhysics.SHOT_HEAT_SUPPRESSED - WeaponProceduralPhysics.SHOT_HEAT_BASE);
+		}
+		this.heat01 = physics.heat01();
 	}
 
 	public synchronized int nextShotSeq() {
@@ -438,6 +757,81 @@ public final class WeaponClientState {
 		this.actionAnim = anim == null ? WeaponActionAnim.IDLE : anim;
 		this.actionAnimTimeS = 0.0f;
 		this.actionAnimDurationS = Math.max(0.05f, durationS);
+		this.foleyMagOutFired = false;
+		this.foleyMagInFired = false;
+		this.foleyBoltRackFired = false;
+		if (this.actionAnim == WeaponActionAnim.FIRE_MODE_SWITCH) {
+			enqueueFoleyCue(FOLEY_SELECTOR_CLICK, isCurrentWeaponM4());
+		} else if (this.actionAnim == WeaponActionAnim.TACTICAL_TOGGLE) {
+			enqueueFoleyCue(FOLEY_TACTICAL_SWITCH, isCurrentWeaponM4());
+		}
+	}
+
+	public synchronized List<WeaponFoleyCue> drainPendingFoleyCues() {
+		if (pendingFoleyCues.isEmpty()) {
+			return List.of();
+		}
+		List<WeaponFoleyCue> drained = List.copyOf(pendingFoleyCues);
+		pendingFoleyCues.clear();
+		return drained;
+	}
+
+	public synchronized String consumePendingRejectToast() {
+		String msg = this.pendingRejectToast;
+		this.pendingRejectToast = null;
+		return msg;
+	}
+
+	private void clearActionAnimInternal() {
+		this.actionAnim = WeaponActionAnim.IDLE;
+		this.actionAnimTimeS = 0.0f;
+		this.actionAnimDurationS = 0.0f;
+		this.foleyMagOutFired = false;
+		this.foleyMagInFired = false;
+		this.foleyBoltRackFired = false;
+	}
+
+	private void emitReloadFoleyForCurrentPhase() {
+		if (actionAnim != WeaponActionAnim.RELOAD_TACTICAL && actionAnim != WeaponActionAnim.RELOAD_DRY) {
+			return;
+		}
+		boolean dry = actionAnim == WeaponActionAnim.RELOAD_DRY;
+		float dur = Math.max(0.05f, actionAnimDurationS);
+		float t = Math.clamp(actionAnimTimeS / dur, 0.0f, 1.0f);
+		float magEnd = dry ? RELOAD_DRY_MAG_PHASE_END : RELOAD_TAC_MAG_PHASE_END;
+		float uMag = Math.clamp(t / magEnd, 0.0f, 1.0f);
+		boolean isM4 = isCurrentWeaponM4();
+		if (!foleyMagOutFired && uMag >= 0.16f) {
+			foleyMagOutFired = true;
+			enqueueFoleyCue(FOLEY_MAG_OUT, isM4);
+		}
+		if (!foleyMagInFired && uMag >= 0.74f) {
+			foleyMagInFired = true;
+			enqueueFoleyCue(FOLEY_MAG_IN, isM4);
+		}
+		if (dry && !foleyBoltRackFired && t > magEnd) {
+			float uBolt = Math.clamp((t - magEnd) / (1.0f - magEnd), 0.0f, 1.0f);
+			if (uBolt >= 0.32f) {
+				foleyBoltRackFired = true;
+				enqueueFoleyCue(isM4 ? FOLEY_M4_BOLT_RELEASE : FOLEY_AK_BOLT_RACK, isM4);
+			}
+		}
+	}
+
+	private void enqueueFoleyCue(int kind, boolean isM4) {
+		while (pendingFoleyCues.size() >= 16) {
+			pendingFoleyCues.pollFirst();
+		}
+		pendingFoleyCues.addLast(new WeaponFoleyCue(kind, isM4));
+	}
+
+	private boolean isCurrentWeaponM4() {
+		return WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId);
+	}
+
+	private boolean isCurrentMuzzleSuppressed() {
+		String muz = activeAttachments[AttachSlotKind.MUZZLE.index()];
+		return "muzzle_ak12_suppressor".equals(muz) || "muzzle_socom556_rc2".equals(muz);
 	}
 
 	public synchronized void triggerMagCheck(long nowMs) {
@@ -767,20 +1161,16 @@ public final class WeaponClientState {
 	}
 
 	/**
-	 * Updates wall-obstruction state and returns {@code true} on the initial rising edge into hard contact
-	 * ({@code obstruction01 > 0.55f}) so caller can play {@code weapon.barrel_bump}.
+	 * Updates wall-obstruction state for smooth straight-back visual retraction (never cancels ADS or blocks fire)
+	 * and returns {@code true} on the initial rising edge into close contact ({@code > 0.55f}) for barrel-bump foley.
 	 */
 	public synchronized boolean updateWallObstruction(float newObstruction01, ObstructionPose newPose) {
 		float clamped = Float.isFinite(newObstruction01) ? Math.clamp(newObstruction01, 0.0f, 1.0f) : 0.0f;
 		this.obstruction01 = clamped;
 		this.obstructionPose = newPose == null ? ObstructionPose.CLEAR : newPose;
-		boolean blocked = WeaponProceduralPhysics.isObstructionFireBlocked(clamped);
-		if (blocked) {
-			this.adsActive = false;
-			this.holdBreathActive = false;
-		}
-		boolean bumpEdge = blocked && !barrelBumpedThisContact;
-		if (blocked) {
+		boolean deepContact = clamped > WeaponProceduralPhysics.OBSTRUCTION_FIRE_BLOCK_THRESHOLD;
+		boolean bumpEdge = deepContact && !barrelBumpedThisContact;
+		if (deepContact) {
 			barrelBumpedThisContact = true;
 		} else if (clamped < 0.30f) {
 			barrelBumpedThisContact = false;
@@ -794,6 +1184,10 @@ public final class WeaponClientState {
 
 	public synchronized float actionAnimTimeS() {
 		return actionAnimTimeS;
+	}
+
+	public synchronized float actionAnimDurationS() {
+		return actionAnimDurationS;
 	}
 
 	public synchronized float boltKickU() {
@@ -919,8 +1313,8 @@ public final class WeaponClientState {
 	}
 
 	/**
-	 * Determines whether a fire request may be emitted given live obstruction, stance/crawling,
-	 * dive lockout, and customize state. Obstruction {@code > 0.55} strictly blocks firing and cancels ADS.
+	 * Determines whether a fire request may be emitted given stance/crawling, dive lockout, reload, and customize state.
+	 * Wall proximity retracts the weapon straight back along the bore axis without blocking firing.
 	 */
 	public static boolean canEmitWeaponFireRequest(
 		boolean holdingFirearm,
@@ -929,9 +1323,6 @@ public final class WeaponClientState {
 		float obstruction01,
 		boolean stanceCanFire
 	) {
-		if (!holdingFirearm || customizeMode || reloading || !stanceCanFire) {
-			return false;
-		}
-		return !WeaponProceduralPhysics.isObstructionFireBlocked(obstruction01);
+		return holdingFirearm && !customizeMode && !reloading && stanceCanFire;
 	}
 }

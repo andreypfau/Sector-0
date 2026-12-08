@@ -1,5 +1,6 @@
 package com.sector0.client.state;
 
+import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.protocol.Sector0Flags;
@@ -15,6 +16,7 @@ import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.CorpsePostMortemUpdate;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
+import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
 import com.sector0.client.protocol.Sector0Messages.FiberFilamentSync;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
@@ -71,7 +73,9 @@ import com.sector0.client.protocol.Sector0Messages.WeaponBulletImpact;
 import com.sector0.client.protocol.Sector0Messages.WeaponHitFeedback;
 import com.sector0.client.protocol.Sector0Messages.WeaponShotBroadcast;
 import com.sector0.client.protocol.Sector0Messages.WeaponStateSync;
+import com.sector0.client.protocol.Sector0Messages.WoundWireEntry;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
+import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -171,6 +175,14 @@ public final class ClientWorldState {
 			this.vx = Float.isFinite(vel[0]) ? vel[0] : 0.0f;
 			this.vy = Float.isFinite(vel[1]) ? vel[1] : 0.0f;
 			this.vz = Float.isFinite(vel[2]) ? vel[2] : 0.0f;
+		}
+
+		void snapEndpointForImpact(double ix, double iy, double iz) {
+			if (Double.isFinite(ix) && Double.isFinite(iy) && Double.isFinite(iz)) {
+				this.x = ix;
+				this.y = iy;
+				this.z = iz;
+			}
 		}
 
 		void step(float dtS) {
@@ -1272,9 +1284,12 @@ public final class ClientWorldState {
 	private final Map<Integer, ActiveSmokeCloud> smokeClouds = new LinkedHashMap<>();
 	private final ArrayDeque<BlockDecalEntry> decals = new ArrayDeque<>();
 	private final Map<Integer, MedicalState> medicalByEntity = new HashMap<>();
+	private final Map<Integer, Long> medicalReceivedAtNs = new HashMap<>();
 	private MedicalDetailedState latestDetailedMedical;
+	private long latestDetailedMedicalReceivedAtNs;
 	private final Map<Integer, PeerMedicalVisualSync> peerMedicalVisuals = new HashMap<>();
 	private MedicalInspectSnapshot latestInspectSnapshot;
+	private long latestInspectSnapshotReceivedAtNs;
 	private final ArrayDeque<MedicalSessionAck> pendingSessionAcks = new ArrayDeque<>();
 	private final ArrayDeque<CorpsePostMortemUpdate> pendingCorpseUpdates = new ArrayDeque<>();
 	private final Set<Integer> deadEntitiesWithCorpse = new HashSet<>();
@@ -1284,6 +1299,7 @@ public final class ClientWorldState {
 	private final ArrayDeque<WeaponBulletImpact> pendingWeaponImpacts = new ArrayDeque<>();
 	private final ArrayDeque<WeaponBulletBounce> pendingWeaponBounces = new ArrayDeque<>();
 	private final Map<Integer, ActiveWeaponBullet> activeWeaponBullets = new LinkedHashMap<>();
+	private final ArrayDeque<ActiveWeaponBullet> pendingTerminalWeaponBullets = new ArrayDeque<>();
 	private int nextWeaponBulletId;
 	private final ArrayDeque<VehicleCue> pendingCueEvents = new ArrayDeque<>();
 	private final ArrayDeque<BackblastEvent> pendingBackblastEvents = new ArrayDeque<>();
@@ -1430,6 +1446,7 @@ public final class ClientWorldState {
 			}
 			case MedicalState m -> {
 				medicalByEntity.put(m.entityId(), m);
+				medicalReceivedAtNs.put(m.entityId(), nowNs);
 				if (m.lifeState() == LifeStateKind.DEAD) {
 					deadEntitiesWithCorpse.add(m.entityId());
 				} else {
@@ -1606,6 +1623,7 @@ public final class ClientWorldState {
 			}
 			case MedicalDetailedState m -> {
 				latestDetailedMedical = m;
+				latestDetailedMedicalReceivedAtNs = nowNs;
 				if (localPlayerEntityId != Integer.MIN_VALUE) {
 					if (m.lifeState() == LifeStateKind.DEAD) {
 						deadEntitiesWithCorpse.add(localPlayerEntityId);
@@ -1614,7 +1632,10 @@ public final class ClientWorldState {
 					}
 				}
 			}
-			case MedicalInspectSnapshot m -> latestInspectSnapshot = m;
+			case MedicalInspectSnapshot m -> {
+				latestInspectSnapshot = m;
+				latestInspectSnapshotReceivedAtNs = nowNs;
+			}
 			case MedicalSessionAck m -> pushBounded(pendingSessionAcks, m, MAX_PENDING_EVENTS);
 			case PeerMedicalVisualSync m -> peerMedicalVisuals.put(m.entityId(), m);
 			case CorpsePostMortemUpdate m -> pushBounded(pendingCorpseUpdates, m, MAX_PENDING_EVENTS);
@@ -1626,7 +1647,7 @@ public final class ClientWorldState {
 			}
 			case WeaponBulletImpact m -> {
 				pushBounded(pendingWeaponImpacts, m, MAX_PENDING_EVENTS);
-				if (!m.penetrated()) {
+				if (!m.penetrated() || m.materialClass() == 8) {
 					removeNearestWeaponBullet(m.pos(), m.ammoId(), 8.0);
 				}
 			}
@@ -1835,9 +1856,12 @@ public final class ClientWorldState {
 		smokeClouds.clear();
 		decals.clear();
 		medicalByEntity.clear();
+		medicalReceivedAtNs.clear();
 		latestDetailedMedical = null;
+		latestDetailedMedicalReceivedAtNs = 0L;
 		peerMedicalVisuals.clear();
 		latestInspectSnapshot = null;
+		latestInspectSnapshotReceivedAtNs = 0L;
 		pendingSessionAcks.clear();
 		pendingCorpseUpdates.clear();
 		deadEntitiesWithCorpse.clear();
@@ -1847,6 +1871,7 @@ public final class ClientWorldState {
 		pendingWeaponImpacts.clear();
 		pendingWeaponBounces.clear();
 		activeWeaponBullets.clear();
+		pendingTerminalWeaponBullets.clear();
 		nextWeaponBulletId = 0;
 		pendingCueEvents.clear();
 		pendingBackblastEvents.clear();
@@ -1946,6 +1971,102 @@ public final class ClientWorldState {
 
 	public void clearInspectSnapshot() {
 		this.latestInspectSnapshot = null;
+		this.latestInspectSnapshotReceivedAtNs = 0L;
+	}
+
+	public long localDetailedMedicalReceivedAtNs() {
+		return latestDetailedMedicalReceivedAtNs;
+	}
+
+	public long latestInspectSnapshotReceivedAtNs() {
+		return latestInspectSnapshotReceivedAtNs;
+	}
+
+	public long medicalReceivedAtNs(int entityId) {
+		return medicalReceivedAtNs.getOrDefault(entityId, 0L);
+	}
+
+	/**
+	 * Smoothly extrapolates downed bleedout countdown between server snapshots,
+	 * mirroring {@code sector0_medical::damage::step_medical} drain rates ({@code 2.0 / 1.0 / 0.35}).
+	 */
+	public static float extrapolatedBleedoutS(
+		float baseBleedoutS,
+		long receivedAtNs,
+		boolean hasHeavyBleed,
+		boolean hasLightBleed
+	) {
+		return extrapolatedBleedoutS(baseBleedoutS, receivedAtNs, System.nanoTime(), hasHeavyBleed, hasLightBleed);
+	}
+
+	public static float extrapolatedBleedoutS(
+		float baseBleedoutS,
+		long receivedAtNs,
+		long nowNs,
+		boolean hasHeavyBleed,
+		boolean hasLightBleed
+	) {
+		if (!Float.isFinite(baseBleedoutS) || baseBleedoutS <= 0.0f) {
+			return 0.0f;
+		}
+		if (receivedAtNs <= 0L || nowNs <= receivedAtNs) {
+			return baseBleedoutS;
+		}
+		float elapsedS = Math.clamp((nowNs - receivedAtNs) * 1e-9f, 0.0f, 3.0f);
+		float rate = hasHeavyBleed ? 2.0f : (hasLightBleed ? 1.0f : 0.35f);
+		return Math.max(0.0f, baseBleedoutS - elapsedS * rate);
+	}
+
+	public float extrapolatedLocalDetailedBleedoutS(long nowNs) {
+		MedicalDetailedState det = latestDetailedMedical;
+		if (det == null || det.lifeState() != LifeStateKind.DOWNED) {
+			return 0.0f;
+		}
+		return extrapolatedBleedoutForZones(det.bleedoutS(), latestDetailedMedicalReceivedAtNs, nowNs, det.zones());
+	}
+
+	public float extrapolatedInspectBleedoutS(int targetKind, int targetId, long nowNs) {
+		MedicalInspectSnapshot snap = latestInspectSnapshot;
+		if (snap == null || snap.targetKind() != targetKind || snap.targetId() != targetId
+			|| snap.lifeState() != LifeStateKind.DOWNED) {
+			return 0.0f;
+		}
+		return extrapolatedBleedoutForZones(snap.bleedoutS(), latestInspectSnapshotReceivedAtNs, nowNs, snap.zones());
+	}
+
+	public float extrapolatedLocalMedicalBleedoutS(int entityId, long nowNs) {
+		MedicalState med = medicalByEntity.get(entityId);
+		if (med == null || med.lifeState() != LifeStateKind.DOWNED) {
+			return 0.0f;
+		}
+		boolean anyBleed = false;
+		for (ZoneHealthEntry z : med.zones()) {
+			if (z.bleeding()) {
+				anyBleed = true;
+				break;
+			}
+		}
+		return extrapolatedBleedoutS(med.bleedoutS(), medicalReceivedAtNs(entityId), nowNs, false, anyBleed);
+	}
+
+	private static float extrapolatedBleedoutForZones(
+		float baseBleedoutS,
+		long receivedAtNs,
+		long nowNs,
+		List<DetailedZoneEntry> zones
+	) {
+		boolean hasHeavy = false;
+		boolean hasLight = false;
+		for (DetailedZoneEntry z : zones) {
+			for (WoundWireEntry w : z.wounds()) {
+				if (w.kind() == MedicalClientState.WOUND_HEAVY_BLEED) {
+					hasHeavy = true;
+				} else if (w.kind() == MedicalClientState.WOUND_LIGHT_BLEED) {
+					hasLight = true;
+				}
+			}
+		}
+		return extrapolatedBleedoutS(baseBleedoutS, receivedAtNs, nowNs, hasHeavy, hasLight);
 	}
 
 	public List<MedicalSessionAck> drainPendingSessionAcks() {
@@ -2027,6 +2148,10 @@ public final class ClientWorldState {
 		return List.copyOf(activeWeaponBullets.values());
 	}
 
+	public List<ActiveWeaponBullet> drainPendingTerminalWeaponBullets() {
+		return drainQueue(pendingTerminalWeaponBullets);
+	}
+
 	private void removeNearestWeaponBullet(double[] pos, int ammoId, double maxDistM) {
 		if (activeWeaponBullets.isEmpty() || pos == null || pos.length < 3) {
 			return;
@@ -2045,7 +2170,11 @@ public final class ClientWorldState {
 			}
 		}
 		if (bestKey != null) {
-			activeWeaponBullets.remove(bestKey);
+			ActiveWeaponBullet removed = activeWeaponBullets.remove(bestKey);
+			if (removed != null) {
+				removed.snapEndpointForImpact(pos[0], pos[1], pos[2]);
+				pushBounded(pendingTerminalWeaponBullets, removed, MAX_PENDING_EVENTS);
+			}
 		}
 	}
 

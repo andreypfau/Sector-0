@@ -18,6 +18,9 @@ import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.weapon.WeaponAssetRegistry;
 import com.sector0.client.weapon.WeaponClientState;
 import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
+import com.sector0.client.weapon.WeaponWorldRenderer;
+import com.sector0.client.weapon.WeaponWorldRenderer.ProneAnimParams;
+import net.minecraft.util.Mth;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.HumanoidModel;
@@ -284,24 +287,16 @@ public abstract class AvatarRendererMixin {
 		if (state == null || poseStack == null) {
 			return;
 		}
-		Minecraft mc = Minecraft.getInstance();
-		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
-		WeaponClientState ws = Sector0ClientMod.weaponClientState();
-		boolean downed = sector0$isEntityDowned(state.id, localId);
-		float proneT = downed
-			? 1.0f
-			: ((state.id == localId)
-				? ws.physics().proneProgress01()
-				: (ws.getEffectiveStance(state.id, localId) == PlayerStance.PRONE ? 1.0f : 0.0f));
-		if (proneT <= 0.001f) {
+		ProneAnimParams p = WeaponWorldRenderer.resolveProneAnimParams(state);
+		if (p.proneT() <= 0.001f) {
 			return;
 		}
 		// Lay body horizontally face-down onto elbows without vanilla swim flailing.
-		poseStack.rotateDegrees(Axis.XP, -90.0f * proneT);
-		poseStack.translate(0.0f, -1.0f * proneT, 0.30f * proneT);
-		if (ws.isEntityCrawling(state.id, localId) || downed) {
-			float phase = (System.currentTimeMillis() & 0xFFFFFL) * 0.001f * (downed ? 3.5f : 11.3f);
-			poseStack.rotateDegrees(Axis.ZP, (float) Math.sin(phase) * (downed ? 2.5f : 6.0f) * proneT);
+		poseStack.rotateDegrees(Axis.XP, -90.0f * p.proneT());
+		poseStack.translate(0.0f, -1.0f * p.proneT(), 0.24f * p.proneT());
+		if (p.crawlAmp() > 0.001f) {
+			float rollDeg = p.downed() ? 2.2f : (p.holdingWeapon() ? 3.5f : 4.5f);
+			poseStack.rotateDegrees(Axis.ZP, Mth.sin(p.crawlPhase()) * rollDeg * p.crawlAmp() * p.proneT());
 		}
 	}
 

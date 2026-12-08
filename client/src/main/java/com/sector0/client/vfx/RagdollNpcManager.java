@@ -232,6 +232,31 @@ public final class RagdollNpcManager {
 		new LocalDetailBox(0.0f, -0.26f, 0.02f, 0.24f, 0.20f, 0.27f, COL_BOOT)
 	);
 
+	private static final int MAX_BLOOD_MARKS_PER_NPC = 24;
+	private static final int COL_BLOOD_SOAK = 0xFF5A090D;
+	private static final int COL_BLOOD_CORE = 0xFF8E0F15;
+	private static final int COL_BLOOD_HOLE = 0xFF280305;
+	private static final int COL_BLOOD_DRIP = 0xFF6B0A0F;
+
+	/**
+	 * Armor-coverage hook for future wearable NPC body armor. Returns {@code true} when the struck
+	 * local region on an NPC limb is covered by intact armor, suppressing body blood stains there.
+	 */
+	@FunctionalInterface
+	public interface NpcArmorPredicate {
+		boolean isArmored(int npcId, SoldierLimb limb, float localY, float localZ);
+	}
+
+	public static boolean isNpcRegionArmored(int npcId, SoldierLimb limb, float localY, float localZ) {
+		return false;
+	}
+
+	/**
+	 * Persistent limb-local blood trace stamped onto an unarmored NPC body part upon flesh bullet impact.
+	 */
+	public record LimbBloodMark(SoldierLimb limb, List<LocalDetailBox> boxes) {
+	}
+
 	public static List<LocalDetailBox> tornTorsoLocalBoxes() {
 		return TORN_TORSO_BOXES;
 	}
@@ -395,6 +420,7 @@ public final class RagdollNpcManager {
 		private final LimbPose[] getUpStart = new LimbPose[SoldierLimb.values().length];
 		private final List<DetachedLimb> detachedLimbs = new ArrayList<>();
 		private final List<GibParticle> gibs = new ArrayList<>();
+		private final List<LimbBloodMark> bloodMarks = new ArrayList<>();
 
 		private RagdollNpcEntry latestEntry;
 		private NpcPosture prevPosture;
@@ -452,6 +478,7 @@ public final class RagdollNpcManager {
 		public LimbPose limb(SoldierLimb limb) { return limbs[limb.index]; }
 		public List<DetachedLimb> detachedLimbs() { return List.copyOf(detachedLimbs); }
 		public List<GibParticle> gibs() { return List.copyOf(gibs); }
+		public List<LimbBloodMark> bloodMarks() { return List.copyOf(bloodMarks); }
 		public float deadAgeS() { return deadAgeS; }
 		public boolean isLiving() {
 			return switch (latestEntry.posture()) {
@@ -482,6 +509,294 @@ public final class RagdollNpcManager {
 
 	public void clear() {
 		npcs.clear();
+	}
+
+	/**
+	 * Stamps persistent 3D blood traces directly onto the struck unarmored limb(s) of the nearest
+	 * tracked {@link TrackedNpc} when a flesh bullet impact ({@code materialClass == 8}) arrives.
+	 *
+	 * @return {@code true} if an NPC claimed the flesh impact
+	 */
+	public boolean recordFleshBulletImpact(
+		double hitX,
+		double hitY,
+		double hitZ,
+		float nx,
+		float ny,
+		float nz,
+		double[] exitPos
+	) {
+		return recordFleshBulletImpact(
+			hitX, hitY, hitZ, nx, ny, nz, exitPos, RagdollNpcManager::isNpcRegionArmored
+		);
+	}
+
+	public boolean recordFleshBulletImpact(
+		double hitX,
+		double hitY,
+		double hitZ,
+		float nx,
+		float ny,
+		float nz,
+		double[] exitPos,
+		NpcArmorPredicate armorCheck
+	) {
+		if (!Double.isFinite(hitX) || !Double.isFinite(hitY) || !Double.isFinite(hitZ)) {
+			return false;
+		}
+		NpcArmorPredicate predicate = armorCheck != null ? armorCheck : RagdollNpcManager::isNpcRegionArmored;
+		float safeNx = finiteOrZero(nx);
+		float safeNy = finiteOrZero(ny);
+		float safeNz = finiteOrZero(nz);
+		float nLen = (float) Math.sqrt(safeNx * safeNx + safeNy * safeNy + safeNz * safeNz);
+		if (nLen > 1e-4f) {
+			safeNx /= nLen;
+			safeNy /= nLen;
+			safeNz /= nLen;
+		} else {
+			safeNx = 0.0f;
+			safeNy = 0.0f;
+			safeNz = 1.0f;
+		}
+
+		TrackedNpc bestNpc = null;
+		SoldierLimb bestLimb = null;
+		double bestDist = 0.55;
+		Vector3f bestLocal = new Vector3f();
+		Vector3f bestLocalNormal = new Vector3f();
+		Quaternionf invRot = new Quaternionf();
+		Vector3f tmpLocal = new Vector3f();
+		Vector3f tmpNorm = new Vector3f();
+
+		for (TrackedNpc npc : npcs.values()) {
+			if (npc.isObliterated()) {
+				continue;
+			}
+			for (SoldierLimb limb : SoldierLimb.values()) {
+				LimbPose lp = npc.limbs[limb.index];
+				if (!lp.visible || !lp.posed) {
+					continue;
+				}
+				double dx = hitX - lp.x;
+				double dy = hitY - lp.y;
+				double dz = hitZ - lp.z;
+				if (dx * dx + dy * dy + dz * dz > 1.8 * 1.8) {
+					continue;
+				}
+				invRot.set(lp.rot).conjugate().normalize();
+				invRot.transform(tmpLocal.set((float) dx, (float) dy, (float) dz));
+				float sx = Math.max(0.15f, lp.scaleX);
+				float sy = Math.max(0.15f, lp.scaleY);
+				float sz = Math.max(0.15f, lp.scaleZ);
+				tmpLocal.x /= sx;
+				tmpLocal.y /= sy;
+				tmpLocal.z /= sz;
+
+				float hx = limb.sizeX * 0.5f;
+				float hy = limb.sizeY * 0.5f;
+				float hz = limb.sizeZ * 0.5f;
+				float ox = Math.max(0.0f, Math.abs(tmpLocal.x) - hx);
+				float oy = Math.max(0.0f, Math.abs(tmpLocal.y) - hy);
+				float oz = Math.max(0.0f, Math.abs(tmpLocal.z) - hz);
+				double dist = Math.sqrt(ox * ox + oy * oy + oz * oz);
+				if (dist < bestDist) {
+					bestDist = dist;
+					bestNpc = npc;
+					bestLimb = limb;
+					bestLocal.set(tmpLocal);
+					invRot.transform(tmpNorm.set(safeNx, safeNy, safeNz));
+					bestLocalNormal.set(tmpNorm);
+				}
+			}
+		}
+
+		if (bestNpc == null || bestLimb == null) {
+			return false;
+		}
+
+		stampLimbBloodMark(bestNpc, bestLimb, bestLocal, bestLocalNormal, false, predicate);
+
+		if (exitPos != null && exitPos.length >= 3
+			&& Double.isFinite(exitPos[0]) && Double.isFinite(exitPos[1]) && Double.isFinite(exitPos[2])) {
+			LimbPose lp = bestNpc.limbs[bestLimb.index];
+			invRot.set(lp.rot).conjugate().normalize();
+			Vector3f exitLocal = invRot.transform(new Vector3f(
+				(float) (exitPos[0] - lp.x),
+				(float) (exitPos[1] - lp.y),
+				(float) (exitPos[2] - lp.z)
+			));
+			exitLocal.x /= Math.max(0.15f, lp.scaleX);
+			exitLocal.y /= Math.max(0.15f, lp.scaleY);
+			exitLocal.z /= Math.max(0.15f, lp.scaleZ);
+			Vector3f exitNorm = new Vector3f(-bestLocalNormal.x, -bestLocalNormal.y, -bestLocalNormal.z);
+			stampLimbBloodMark(bestNpc, bestLimb, exitLocal, exitNorm, true, predicate);
+		}
+		if (bestNpc.pbdInitialized) {
+			float imp = (exitPos != null && exitPos.length >= 3) ? 2.5f : 1.85f;
+			float tx = -safeNx * imp;
+			float ty = -safeNy * imp;
+			float tz = -safeNz * imp;
+			if (Math.hypot(tx, tz) < 0.55f) {
+				int h = Float.floatToIntBits((float) (hitX * 31.0 + hitZ * 47.0)) ^ bestNpc.npcId;
+				double ang = (h & 255) * (Math.PI * 2.0 / 256.0);
+				tx += (float) Math.cos(ang) * (imp * 0.55f);
+				tz += (float) Math.sin(ang) * (imp * 0.55f);
+			}
+			ty = Math.clamp(ty, -imp, 0.35f);
+			applyLimbTwitchImpulse(bestNpc, bestLimb, tx, ty, tz);
+		}
+		return true;
+	}
+
+	private static void applyLimbTwitchImpulse(
+		TrackedNpc npc,
+		SoldierLimb limb,
+		float ix,
+		float iy,
+		float iz
+	) {
+		switch (limb) {
+			case HEAD -> {
+				addNodeVel(npc.nodes[N_HEAD], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_CHEST], ix * 0.40f, iy * 0.30f, iz * 0.40f);
+			}
+			case TORSO -> {
+				addNodeVel(npc.nodes[N_CHEST], ix * 0.85f, iy * 0.65f, iz * 0.85f);
+				addNodeVel(npc.nodes[N_PELVIS], ix * 0.70f, iy * 0.50f, iz * 0.70f);
+			}
+			case LEFT_ARM -> {
+				addNodeVel(npc.nodes[N_LHAND], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_CHEST], ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			case RIGHT_ARM -> {
+				addNodeVel(npc.nodes[N_RHAND], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_CHEST], ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			case LEFT_LEG -> {
+				addNodeVel(npc.nodes[N_LFOOT], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_PELVIS], ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			case RIGHT_LEG -> {
+				addNodeVel(npc.nodes[N_RFOOT], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_PELVIS], ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+		}
+	}
+
+	private static void addNodeVel(PbdNode node, float dvx, float dvy, float dvz) {
+		node.vx = clampSpeed(node.vx + finiteOrZero(dvx));
+		node.vy = clampSpeed(node.vy + finiteOrZero(dvy));
+		node.vz = clampSpeed(node.vz + finiteOrZero(dvz));
+	}
+
+	private static void stampLimbBloodMark(
+		TrackedNpc npc,
+		SoldierLimb limb,
+		Vector3f localPos,
+		Vector3f localNorm,
+		boolean isExit,
+		NpcArmorPredicate armorCheck
+	) {
+		float hy = limb.sizeY * 0.5f;
+		float clampedY = Math.clamp(localPos.y, -(hy - 0.055f), hy - 0.055f);
+		float hx = surfaceHalfX(limb, clampedY);
+		float clampedX = Math.clamp(localPos.x, -(hx - 0.045f), hx - 0.045f);
+		float hz = surfaceHalfZ(limb, clampedX, clampedY, localNorm.z);
+		float clampedZ = Math.clamp(localPos.z, -(hz - 0.045f), hz - 0.045f);
+
+		float ax = Math.abs(localNorm.x);
+		float ay = Math.abs(localNorm.y);
+		float az = Math.abs(localNorm.z);
+		int faceAxis;
+		float sign;
+		if (az >= ax && az >= ay) {
+			faceAxis = 2;
+			sign = localNorm.z >= 0.0f ? 1.0f : -1.0f;
+		} else if (ax >= ay) {
+			faceAxis = 0;
+			sign = localNorm.x >= 0.0f ? 1.0f : -1.0f;
+		} else {
+			faceAxis = 1;
+			sign = localNorm.y >= 0.0f ? 1.0f : -1.0f;
+		}
+
+		float testZ = faceAxis == 2 ? sign * hz : clampedZ;
+		if (armorCheck.isArmored(npc.npcId, limb, clampedY, testZ)) {
+			return;
+		}
+
+		// Deterministic spatial hash for organic asymmetric blood splatter & staggered gravity drips.
+		int hSeed = Float.floatToIntBits(clampedX * 37.0f + clampedY * 91.0f + testZ * 53.0f) ^ (isExit ? 0x5A3C91 : 0x1F2E4B);
+		float jx = (((hSeed & 0xFF) / 255.0f) - 0.5f) * 0.036f;
+		float jy = ((((hSeed >>> 8) & 0xFF) / 255.0f) - 0.5f) * 0.032f;
+		float j2 = ((((hSeed >>> 16) & 0xFF) / 255.0f) - 0.5f) * 0.044f;
+
+		float baseW = isExit ? 0.145f : 0.108f;
+		float baseH = isExit ? 0.155f : 0.118f;
+		float maxSpanX = Math.max(0.075f, hx * 1.55f);
+		float maxSpanY = Math.max(0.085f, hy * 1.35f);
+		float maxSpanZ = Math.max(0.075f, hz * 1.55f);
+
+		List<LocalDetailBox> boxes = new ArrayList<>(6);
+		if (faceAxis == 2) {
+			float w = Math.min(baseW, maxSpanX);
+			float h = Math.min(baseH, maxSpanY);
+			float faceZ = sign * hz;
+			// Asymmetric soaked crimson base + ragged secondary lobe + arterial core + tiny bullet puncture + tapered drips
+			boxes.add(new LocalDetailBox(clampedX + jx * 0.5f, clampedY + jy * 0.4f, faceZ + sign * 0.004f, w, h * 0.88f, 0.007f, COL_BLOOD_SOAK));
+			boxes.add(new LocalDetailBox(Math.clamp(clampedX - jx * 1.4f, -(hx - 0.03f), hx - 0.03f), Math.clamp(clampedY - h * 0.18f + jy, -(hy - 0.04f), hy - 0.04f), faceZ + sign * 0.005f, w * 0.68f, h * 0.66f, 0.007f, COL_BLOOD_DRIP));
+			boxes.add(new LocalDetailBox(clampedX + jx * 0.25f, clampedY + jy * 0.2f, faceZ + sign * 0.007f, w * 0.54f, h * 0.50f, 0.007f, COL_BLOOD_CORE));
+			boxes.add(new LocalDetailBox(clampedX, clampedY, faceZ + sign * 0.010f, Math.min(0.028f, w * 0.24f), Math.min(0.028f, h * 0.24f), 0.007f, COL_BLOOD_HOLE));
+			float drip1Y = Math.max(-(hy - 0.04f), clampedY - h * 0.56f);
+			float drip2Y = Math.max(-(hy - 0.03f), clampedY - h * 0.88f);
+			boxes.add(new LocalDetailBox(Math.clamp(clampedX + j2 * 0.5f, -(hx - 0.02f), hx - 0.02f), drip1Y, faceZ + sign * 0.004f, Math.min(0.026f, w * 0.24f), Math.min(0.075f, h * 0.58f), 0.006f, COL_BLOOD_DRIP));
+			boxes.add(new LocalDetailBox(Math.clamp(clampedX + j2 * 0.7f, -(hx - 0.02f), hx - 0.02f), drip2Y, faceZ + sign * 0.003f, Math.min(0.015f, w * 0.14f), Math.min(0.055f, h * 0.42f), 0.005f, COL_BLOOD_SOAK));
+		} else if (faceAxis == 0) {
+			float w = Math.min(baseW, maxSpanZ);
+			float h = Math.min(baseH, maxSpanY);
+			float faceX = sign * hx;
+			boxes.add(new LocalDetailBox(faceX + sign * 0.004f, clampedY + jy * 0.4f, clampedZ + jx * 0.5f, 0.007f, h * 0.88f, w, COL_BLOOD_SOAK));
+			boxes.add(new LocalDetailBox(faceX + sign * 0.005f, Math.clamp(clampedY - h * 0.18f + jy, -(hy - 0.04f), hy - 0.04f), Math.clamp(clampedZ - jx * 1.4f, -(hz - 0.03f), hz - 0.03f), 0.007f, h * 0.66f, w * 0.68f, COL_BLOOD_DRIP));
+			boxes.add(new LocalDetailBox(faceX + sign * 0.007f, clampedY + jy * 0.2f, clampedZ + jx * 0.25f, 0.007f, h * 0.50f, w * 0.54f, COL_BLOOD_CORE));
+			boxes.add(new LocalDetailBox(faceX + sign * 0.010f, clampedY, clampedZ, 0.007f, Math.min(0.028f, h * 0.24f), Math.min(0.028f, w * 0.24f), COL_BLOOD_HOLE));
+			float drip1Y = Math.max(-(hy - 0.04f), clampedY - h * 0.56f);
+			boxes.add(new LocalDetailBox(faceX + sign * 0.004f, drip1Y, Math.clamp(clampedZ + j2 * 0.5f, -(hz - 0.02f), hz - 0.02f), 0.006f, Math.min(0.075f, h * 0.58f), Math.min(0.024f, w * 0.22f), COL_BLOOD_DRIP));
+		} else {
+			float w = Math.min(baseW, maxSpanX);
+			float d = Math.min(baseW, maxSpanZ);
+			float faceY = sign * hy;
+			boxes.add(new LocalDetailBox(clampedX + jx * 0.4f, faceY + sign * 0.004f, clampedZ + jy * 0.4f, w, 0.007f, d * 0.88f, COL_BLOOD_SOAK));
+			boxes.add(new LocalDetailBox(clampedX, faceY + sign * 0.007f, clampedZ, w * 0.54f, 0.007f, d * 0.50f, COL_BLOOD_CORE));
+			boxes.add(new LocalDetailBox(clampedX, faceY + sign * 0.010f, clampedZ, Math.min(0.028f, w * 0.24f), 0.007f, Math.min(0.028f, d * 0.24f), COL_BLOOD_HOLE));
+		}
+
+		if (npc.bloodMarks.size() >= MAX_BLOOD_MARKS_PER_NPC) {
+			npc.bloodMarks.remove(0);
+		}
+		npc.bloodMarks.add(new LimbBloodMark(limb, List.copyOf(boxes)));
+	}
+
+	private static float surfaceHalfX(SoldierLimb limb, float localY) {
+		return switch (limb) {
+			case HEAD -> localY > 0.02f ? 0.242f : 0.222f;
+			case TORSO -> localY < -0.20f ? 0.252f : 0.242f;
+			case LEFT_ARM, RIGHT_ARM -> localY > 0.20f ? 0.122f : 0.112f;
+			case LEFT_LEG, RIGHT_LEG -> localY < -0.16f ? 0.122f : 0.117f;
+		};
+	}
+
+	private static float surfaceHalfZ(SoldierLimb limb, float localX, float localY, float normZ) {
+		return switch (limb) {
+			case HEAD -> localY > 0.02f ? 0.242f : 0.222f;
+			case TORSO -> {
+				if (localY >= -0.18f && localY <= 0.28f && Math.abs(localX) <= 0.21f) {
+					yield 0.152f;
+				}
+				yield localY < -0.20f ? 0.147f : 0.132f;
+			}
+			case LEFT_ARM, RIGHT_ARM -> localY > 0.20f ? 0.122f : 0.112f;
+			case LEFT_LEG, RIGHT_LEG -> (localY >= -0.04f && localY <= 0.08f && normZ > 0.0f) ? 0.137f : 0.117f;
+		};
 	}
 
 	public void tick(
@@ -600,6 +915,18 @@ public final class RagdollNpcManager {
 				onCrushEvent(npc, entry, groundY, vehicles, vfxPool);
 			} else if (posture == NpcPosture.DEAD_TORN_OPEN) {
 				onTornOpenEvent(npc, entry, groundY, vfxPool);
+			} else if (posture == NpcPosture.DEAD_INTACT && npc.pbdInitialized && !postureChanged) {
+				float[] imp = entry.impulse();
+				float ix = finiteOrZero(imp[0]);
+				float iy = finiteOrZero(imp[1]);
+				float iz = finiteOrZero(imp[2]);
+				if (ix * ix + iy * iy + iz * iz > 1e-4f) {
+					for (int i = 0; i < NODE_COUNT; i++) {
+						float scale = (i == N_HEAD || i == N_CHEST) ? 0.65f : 0.45f;
+						float jitter = (((npc.npcId + entry.eventSeq() * 19 + i * 37) & 15) / 15.0f - 0.5f) * 0.45f;
+						addNodeVel(npc.nodes[i], ix * scale + jitter, iy * scale, iz * scale - jitter * 0.8f);
+					}
+				}
 			}
 		}
 		npc.lastEventSeq = entry.eventSeq();
@@ -747,10 +1074,11 @@ public final class RagdollNpcManager {
 		float[] vel = entry.vel();
 		float[] imp = entry.impulse();
 		float vx = clampSpeed(finiteOrZero(vel[0]) + finiteOrZero(imp[0]) * 0.45f);
-		float vy = clampSpeed(Math.max(-1.0f, finiteOrZero(vel[1]) + finiteOrZero(imp[1]) * 0.35f));
+		float vy = clampSpeed(finiteOrZero(vel[1]) + finiteOrZero(imp[1]) * 0.35f);
 		float vz = clampSpeed(finiteOrZero(vel[2]) + finiteOrZero(imp[2]) * 0.45f);
 
 		double bx = npc.smoothX;
+		double baseY = Math.max(groundY, npc.smoothY);
 		double bz = npc.smoothZ;
 		boolean hadLean = npc.limbs[SoldierLimb.TORSO.index].posed
 			&& npc.limbs[SoldierLimb.TORSO.index].y > groundY + 0.25
@@ -765,14 +1093,14 @@ public final class RagdollNpcManager {
 
 			Vector3f tUp = torso.rot.transform(new Vector3f(0.0f, 1.0f, 0.0f));
 			npc.nodes[N_PELVIS].set(torso.x - tUp.x * 0.34, Math.max(groundY + 0.16, torso.y - tUp.y * 0.34), torso.z - tUp.z * 0.34, vx * 0.85f, vy, vz * 0.85f);
-			npc.nodes[N_CHEST].set(torso.x + tUp.x * 0.34, Math.max(groundY + 0.20, torso.y + tUp.y * 0.34), torso.z + tUp.z * 0.34, vx * 1.10f, vy + 0.4f, vz * 1.10f);
-			npc.nodes[N_HEAD].set(head.x, Math.max(groundY + 0.24, head.y), head.z, vx * 1.18f, vy + 0.5f, vz * 1.18f);
-			npc.nodes[N_LHAND].set(lArm.x + leftX * 0.22, Math.max(groundY + 0.14, lArm.y), lArm.z + leftZ * 0.22, vx + leftX * 1.1f, vy + 0.5f, vz + leftZ * 1.1f);
-			npc.nodes[N_RHAND].set(rArm.x - leftX * 0.22, Math.max(groundY + 0.14, rArm.y), rArm.z - leftZ * 0.22, vx - leftX * 1.1f, vy + 0.4f, vz - leftZ * 1.1f);
+			npc.nodes[N_CHEST].set(torso.x + tUp.x * 0.34, Math.max(groundY + 0.20, torso.y + tUp.y * 0.34), torso.z + tUp.z * 0.34, vx * 1.10f, vy, vz * 1.10f);
+			npc.nodes[N_HEAD].set(head.x, Math.max(groundY + 0.24, head.y), head.z, vx * 1.18f, vy, vz * 1.18f);
+			npc.nodes[N_LHAND].set(lArm.x + leftX * 0.22, Math.max(groundY + 0.14, lArm.y), lArm.z + leftZ * 0.22, vx + leftX * 1.1f, vy, vz + leftZ * 1.1f);
+			npc.nodes[N_RHAND].set(rArm.x - leftX * 0.22, Math.max(groundY + 0.14, rArm.y), rArm.z - leftZ * 0.22, vx - leftX * 1.1f, vy, vz - leftZ * 1.1f);
 			npc.nodes[N_LFOOT].set(lLeg.x, Math.max(groundY + 0.13, lLeg.y - 0.32), lLeg.z, vx * 0.5f, vy * 0.3f, vz * 0.5f);
 			npc.nodes[N_RFOOT].set(rLeg.x, Math.max(groundY + 0.13, rLeg.y - 0.32), rLeg.z, vx * 0.6f, vy * 0.3f, vz * 0.6f);
 		} else {
-			// Initialize falling into a natural asymmetric sprawl with head along lean_dir_vec(leanDir).
+			// Initialize falling into a natural asymmetric sprawl relative to npc.smoothY (midair deaths fall naturally).
 			float fallX = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lx : (float) Math.sin(yaw);
 			float fallZ = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lz : (float) Math.cos(yaw);
 			float sideX = fallZ;
@@ -789,23 +1117,23 @@ public final class RagdollNpcManager {
 			float legSkew = (poseStyle & 1) == 0 ? 0.14f : -0.16f;
 			float spinPush = (poseStyle == 1 ? -1.0f : (poseStyle == 2 ? 1.0f : 0.0f)) * 0.95f;
 
-			npc.nodes[N_PELVIS].set(bx, groundY + 0.62, bz, vx * 0.90f, vy, vz * 0.90f);
-			npc.nodes[N_CHEST].set(bx + fallX * 0.44 + sideX * (sideBias * 0.4f), groundY + 0.86,
+			npc.nodes[N_PELVIS].set(bx, baseY + 0.62, bz, vx * 0.90f, vy, vz * 0.90f);
+			npc.nodes[N_CHEST].set(bx + fallX * 0.44 + sideX * (sideBias * 0.4f), baseY + 0.86,
 				bz + fallZ * 0.44 + sideZ * (sideBias * 0.4f),
-				vx * 1.12f + sideX * spinPush, vy + 0.3f, vz * 1.12f + sideZ * spinPush);
-			npc.nodes[N_HEAD].set(bx + fallX * 0.72 + sideX * (sideBias * 0.7f), groundY + 1.02,
+				vx * 1.12f + sideX * spinPush, vy, vz * 1.12f + sideZ * spinPush);
+			npc.nodes[N_HEAD].set(bx + fallX * 0.72 + sideX * (sideBias * 0.7f), baseY + 1.02,
 				bz + fallZ * 0.72 + sideZ * (sideBias * 0.7f),
-				vx * 1.20f + sideX * (spinPush * 1.2f), vy + 0.4f, vz * 1.20f + sideZ * (spinPush * 1.2f));
-			npc.nodes[N_LHAND].set(bx + fallX * lArmFwd + sideX * (0.62 + sideBias), groundY + 0.78,
+				vx * 1.20f + sideX * (spinPush * 1.2f), vy, vz * 1.20f + sideZ * (spinPush * 1.2f));
+			npc.nodes[N_LHAND].set(bx + fallX * lArmFwd + sideX * (0.62 + sideBias), baseY + 0.78,
 				bz + fallZ * lArmFwd + sideZ * (0.62 + sideBias),
-				vx + sideX * (1.4f + spinPush), vy + 0.5f, vz + sideZ * (1.4f + spinPush));
-			npc.nodes[N_RHAND].set(bx + fallX * rArmFwd - sideX * (0.68 - sideBias), groundY + 0.72,
+				vx + sideX * (1.4f + spinPush), vy, vz + sideZ * (1.4f + spinPush));
+			npc.nodes[N_RHAND].set(bx + fallX * rArmFwd - sideX * (0.68 - sideBias), baseY + 0.72,
 				bz + fallZ * rArmFwd - sideZ * (0.68 - sideBias),
-				vx - sideX * (1.5f - spinPush), vy + 0.4f, vz - sideZ * (1.5f - spinPush));
-			npc.nodes[N_LFOOT].set(bx - fallX * (0.50 + legSkew) + sideX * (0.24 + sideBias * 0.4f), groundY + 0.22,
+				vx - sideX * (1.5f - spinPush), vy, vz - sideZ * (1.5f - spinPush));
+			npc.nodes[N_LFOOT].set(bx - fallX * (0.50 + legSkew) + sideX * (0.24 + sideBias * 0.4f), baseY + 0.22,
 				bz - fallZ * (0.50 + legSkew) + sideZ * (0.24 + sideBias * 0.4f),
 				vx * 0.65f + sideX * 0.45f, vy * 0.25f, vz * 0.65f + sideZ * 0.45f);
-			npc.nodes[N_RFOOT].set(bx - fallX * (0.48 - legSkew) - sideX * (0.28 - sideBias * 0.4f), groundY + 0.24,
+			npc.nodes[N_RFOOT].set(bx - fallX * (0.48 - legSkew) - sideX * (0.28 - sideBias * 0.4f), baseY + 0.24,
 				bz - fallZ * (0.48 - legSkew) - sideZ * (0.28 - sideBias * 0.4f),
 				vx * 0.70f - sideX * 0.50f, vy * 0.25f, vz * 0.70f - sideZ * 0.50f);
 		}
@@ -910,16 +1238,13 @@ public final class RagdollNpcManager {
 				float nvy = (float) ((n.y - preY[i]) * invDt) * 0.94f;
 				float nvz = (float) ((n.z - preZ[i]) * invDt) * 0.94f;
 				if (onGround) {
-					nvx = InterpolationMath.lerp(nvx, svx, 0.18f) * 0.70f;
-					nvz = InterpolationMath.lerp(nvz, svz, 0.18f) * 0.70f;
-					if (nvy < 0.0f) {
-						nvy = 0.0f;
-					} else {
-						nvy *= 0.25f;
-					}
-					if (nvx * nvx + nvy * nvy + nvz * nvz < 0.015f) {
+					float horizFric = npc.isLiving() ? 0.70f : 0.56f;
+					nvx = InterpolationMath.lerp(nvx, svx, 0.18f) * horizFric;
+					nvz = InterpolationMath.lerp(nvz, svz, 0.18f) * horizFric;
+					// Completely inelastic ground contact: zero upward constraint bounce!
+					nvy = 0.0f;
+					if (nvx * nvx + nvz * nvz < 0.02f) {
 						nvx = 0.0f;
-						nvy = 0.0f;
 						nvz = 0.0f;
 					}
 				}
@@ -1495,6 +1820,15 @@ public final class RagdollNpcManager {
 		int newMask = mask & ~prevProcessed;
 		npc.tornZonesProcessedMask |= mask;
 
+		float[] imp = entry.impulse();
+		float ix = clampGibSpeed(finiteOrZero(imp[0]));
+		float iy = clampGibSpeed(finiteOrZero(imp[1]));
+		float iz = clampGibSpeed(finiteOrZero(imp[2]));
+		float impLen = (float) Math.sqrt(ix * ix + iy * iy + iz * iz);
+		if (!obliterated && !firstTornEvent && newMask == 0 && impLen <= 6.0f) {
+			// Small post-mortem bullet impulse on an already-settled torn corpse: do not reset tumble upright!
+			return;
+		}
 		npc.tornTumbleAgeS = 0.0f;
 		npc.tornLandingSmearSpawned = false;
 		npc.restingBloodPoolSpawned = obliterated;
@@ -1510,14 +1844,10 @@ public final class RagdollNpcManager {
 		double cz = npc.smoothZ;
 		double bloodY = groundY + BLOOD_GROUND_EPS;
 
-		float[] imp = entry.impulse();
-		float ix = clampGibSpeed(finiteOrZero(imp[0]));
-		float iy = clampGibSpeed(finiteOrZero(imp[1]));
-		float iz = clampGibSpeed(finiteOrZero(imp[2]));
 		npc.tornVelX = ix;
 		npc.tornVelY = Math.max(1.2f, iy);
 		npc.tornVelZ = iz;
-		npc.tornImpulseLen = (float) Math.sqrt(ix * ix + iy * iy + iz * iz);
+		npc.tornImpulseLen = impLen;
 
 		float dirX = ix;
 		float dirZ = iz;
@@ -1746,7 +2076,7 @@ public final class RagdollNpcManager {
 				boolean bounced = dl.vy < -1.1f;
 				dl.y = minY;
 				if (bounced) {
-					dl.vy = -dl.vy * 0.24f;
+					dl.vy = -dl.vy * 0.06f;
 				} else {
 					dl.vy = 0.0f;
 				}
@@ -1832,7 +2162,7 @@ public final class RagdollNpcManager {
 					);
 				}
 				if (g.vy < -0.9f) {
-					g.vy = -g.vy * 0.22f;
+					g.vy = -g.vy * 0.06f;
 				} else {
 					g.vy = 0.0f;
 				}
@@ -1926,6 +2256,13 @@ public final class RagdollNpcManager {
 
 				List<LocalDetailBox> parts = detailBoxesFor(limb, tornTorso);
 				emitDetailBoxes(out, parts, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+				if (!npc.bloodMarks.isEmpty() && !(limb == SoldierLimb.TORSO && tornTorso)) {
+					for (LimbBloodMark mark : npc.bloodMarks) {
+						if (mark.limb() == limb) {
+							emitDetailBoxes(out, mark.boxes(), lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+						}
+					}
+				}
 				if (limb == SoldierLimb.TORSO) {
 					int dMask = npc.destroyedZonesMask();
 					if (headless) {
@@ -1952,6 +2289,13 @@ public final class RagdollNpcManager {
 				double lz = InterpolationMath.lerp(dl.prevZ, dl.z, pt);
 				Quaternionf rot = dl.prevRot.slerp(dl.rot, pt, new Quaternionf()).normalize();
 				emitDetailBoxes(out, detailBoxesFor(dl.limb, false), lx, ly, lz, rot, 1.0f, 1.0f, 1.0f, false, deadAge, localOff);
+				if (!npc.bloodMarks.isEmpty()) {
+					for (LimbBloodMark mark : npc.bloodMarks) {
+						if (mark.limb() == dl.limb) {
+							emitDetailBoxes(out, mark.boxes(), lx, ly, lz, rot, 1.0f, 1.0f, 1.0f, false, deadAge, localOff);
+						}
+					}
+				}
 			}
 
 			for (GibParticle g : npc.gibs) {

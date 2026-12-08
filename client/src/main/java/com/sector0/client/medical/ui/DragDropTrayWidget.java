@@ -183,6 +183,30 @@ public final class DragDropTrayWidget {
 		boolean targetDowned
 	) {
 		List<WoundWireEntry> wounds = zoneWounds == null ? List.of() : zoneWounds;
+		boolean hasZoneBleed = wounds.stream().anyMatch(
+			w -> w.kind() == MedicalClientState.WOUND_LIGHT_BLEED || w.kind() == MedicalClientState.WOUND_HEAVY_BLEED
+		);
+		boolean nonLimbHeavy = selectedZone != null && !MedicalClientState.isLimb(selectedZone)
+			&& wounds.stream().anyMatch(w -> w.kind() == MedicalClientState.WOUND_HEAVY_BLEED);
+		return evaluateCompatibility(
+			entries, selectedZone, zoneWounds, zoneDamaged, zoneBlackedOut,
+			enclosedCab, vehicleMoving, targetDowned, hasZoneBleed, nonLimbHeavy
+		);
+	}
+
+	public static List<TrayItemCard> evaluateCompatibility(
+		List<InventoryEntry> entries,
+		BodyZone selectedZone,
+		List<WoundWireEntry> zoneWounds,
+		boolean zoneDamaged,
+		boolean zoneBlackedOut,
+		boolean enclosedCab,
+		boolean vehicleMoving,
+		boolean targetDowned,
+		boolean anyBodyBleeding,
+		boolean anyNonLimbHeavyBleed
+	) {
+		List<WoundWireEntry> wounds = zoneWounds == null ? List.of() : zoneWounds;
 		boolean hasLight = wounds.stream().anyMatch(w -> w.kind() == MedicalClientState.WOUND_LIGHT_BLEED);
 		boolean hasHeavy = wounds.stream().anyMatch(w -> w.kind() == MedicalClientState.WOUND_HEAVY_BLEED);
 		boolean hasFracture = wounds.stream().anyMatch(w -> w.kind() == MedicalClientState.WOUND_FRACTURE);
@@ -207,7 +231,7 @@ public final class DragDropTrayWidget {
 			}
 			boolean compat = !disabled && isItemCompatible(
 				id, selectedZone, isLimb, hasLight, hasHeavy, hasFracture, hasShrapnel, hasBurn,
-				zoneDamaged, zoneBlackedOut, targetDowned
+				zoneDamaged, zoneBlackedOut, targetDowned, anyBodyBleeding, anyNonLimbHeavyBleed
 			);
 			out.add(new TrayItemCard(entry, compat, disabled, reason));
 		}
@@ -225,13 +249,21 @@ public final class DragDropTrayWidget {
 		boolean hasBurn,
 		boolean zoneDamaged,
 		boolean zoneBlackedOut,
-		boolean targetDowned
+		boolean targetDowned,
+		boolean anyBodyBleeding,
+		boolean anyNonLimbHeavyBleed
 	) {
-		if (MedicalAssetRegistry.isBlisterItem(id) || MedicalAssetRegistry.isSyringeItem(id)) {
+		if (MedicalAssetRegistry.isSyringeItem(id)) {
 			return true;
 		}
+		if (MedicalAssetRegistry.isBlisterItem(id)) {
+			return !targetDowned;
+		}
 		if (targetDowned && MedicalAssetRegistry.ID_IFAK_MEDKIT.equals(id)) {
-			return true;
+			if (selectedZone == null) {
+				return !anyBodyBleeding || anyNonLimbHeavyBleed;
+			}
+			return (!isLimb && hasHeavy) || (MedicalClientState.isVital(selectedZone) && !anyBodyBleeding);
 		}
 		if (selectedZone == null) {
 			return false;
@@ -242,7 +274,7 @@ public final class DragDropTrayWidget {
 			case MedicalAssetRegistry.ID_TOURNIQUET_CAT -> hasHeavy && isLimb;
 			case MedicalAssetRegistry.ID_ALU_SPLINT -> hasFracture && isLimb;
 			case MedicalAssetRegistry.ID_IFAK_MEDKIT -> hasLight || (hasHeavy && !isLimb) || hasBurn || zoneDamaged;
-			case MedicalAssetRegistry.ID_CMS_KIT -> hasShrapnel || (zoneBlackedOut && isLimb);
+			case MedicalAssetRegistry.ID_CMS_KIT -> hasShrapnel || (zoneBlackedOut && !MedicalClientState.isVital(selectedZone));
 			default -> false;
 		};
 	}

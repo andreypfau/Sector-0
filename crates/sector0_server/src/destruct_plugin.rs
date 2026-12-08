@@ -46,7 +46,9 @@ use crate::medical_plugin::{
     is_invulnerable_gamemode,
 };
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
-use crate::npc_plugin::{RagdollNpc, apply_blast_splash_to_npc};
+use crate::npc_plugin::{
+    RagdollNpc, apply_blast_splash_to_npc_with_tnt, compute_blast_overpressure_kpa,
+};
 use crate::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones};
 
 #[derive(Resource, Default)]
@@ -881,23 +883,28 @@ pub(crate) fn process_explosions(
                 {
                     continue;
                 }
-                let torso_y = if matches!(med.0.life_state, LifeState::Downed { .. }) {
-                    0.45
-                } else {
-                    1.0
-                };
-                let torso = glam::DVec3::new(
+                let downed = matches!(med.0.life_state, LifeState::Downed { .. });
+                let body_top_y = tf.translation.y + if downed { 0.48 } else { 1.70 };
+                let closest_y = req.center.y.clamp(tf.translation.y, body_top_y);
+                let closest_body = glam::DVec3::new(tf.translation.x, closest_y, tf.translation.z);
+                let los_target = glam::DVec3::new(
                     tf.translation.x,
-                    tf.translation.y + torso_y,
+                    tf.translation.y + if downed { 0.45 } else { 1.0 },
                     tf.translation.z,
                 );
-                let delta = torso - req.center;
+                let delta = closest_body - req.center;
                 let dist = delta.length();
                 if !dist.is_finite() || dist > f64::from(outer_radius) {
                     continue;
                 }
-                let occluding =
-                    count_occluding_voxels(&view, &blocks, &tick_broken.0, req.center, torso, 3);
+                let occluding = count_occluding_voxels(
+                    &view,
+                    &blocks,
+                    &tick_broken.0,
+                    req.center,
+                    los_target,
+                    3,
+                );
                 let los_mult = match occluding {
                     0 => 1.0_f32,
                     1 | 2 => 0.25_f32,
@@ -951,14 +958,24 @@ pub(crate) fn process_explosions(
                     (BodyZone::Thorax, 0.46),
                     (BodyZone::Head, 0.18),
                 ];
-                let overpressure_kpa = if req.blast_power >= 6.0 {
-                    (req.blast_power
-                        * 150.0
-                        * (1.0 - ((dist as f32) / outer_radius).clamp(0.0, 1.0))
-                        * los_mult)
-                        .max(0.0)
+                let overpressure_kpa = compute_blast_overpressure_kpa(
+                    req.tnt_eq_kg_override,
+                    req.blast_power,
+                    outer_radius,
+                    dist as f32,
+                    los_mult,
+                );
+                let direct_limb_sever = req.tnt_eq_kg_override.is_some()
+                    && occluding == 0
+                    && (dist as f32) <= 1.25
+                    && overpressure_kpa >= 180.0
+                    && total_dmg >= 85.0;
+                let sever_zone = if (req.center.y - tf.translation.y) < 0.72 {
+                    BodyZone::LeftLeg
+                } else if (req.center.y - tf.translation.y) > 1.38 {
+                    BodyZone::Head
                 } else {
-                    (req.blast_power * 90.0 * factor * los_mult).max(0.0)
+                    BodyZone::Thorax
                 };
                 for (zone, share) in ZONE_SHARES {
                     med_damage.write(PlayerMedicalDamageEvent {
@@ -966,10 +983,15 @@ pub(crate) fn process_explosions(
                         hit: AnatomicalHit::default_for(zone),
                         damage: total_dmg * share,
                         cause: DamageCause::Blast,
-                        caliber_mm: 0.0,
+                        caliber_mm: if direct_limb_sever && zone == sever_zone {
+                            30.0
+                        } else {
+                            0.0
+                        },
                         overpressure_kpa,
                         blast_dist_m: dist as f32,
                         impulse,
+                        ballistic_wound: None,
                     });
                 }
             }
@@ -990,15 +1012,13 @@ pub(crate) fn process_explosions(
                     1 | 2 => 0.25_f32,
                     _ => continue,
                 };
-                let overpressure_kpa = if req.blast_power >= 6.0 {
-                    (req.blast_power
-                        * 150.0
-                        * (1.0 - ((dist as f32) / outer_radius).clamp(0.0, 1.0))
-                        * los_mult)
-                        .max(0.0)
-                } else {
-                    0.0
-                };
+                let overpressure_kpa = compute_blast_overpressure_kpa(
+                    req.tnt_eq_kg_override,
+                    req.blast_power,
+                    outer_radius,
+                    dist as f32,
+                    los_mult,
+                );
                 let horiz = glam::DVec3::new(delta.x, 0.0, delta.z);
                 let horiz_dir = if horiz.length_squared() > 1e-6 {
                     horiz.normalize().as_vec3()
@@ -1046,12 +1066,13 @@ pub(crate) fn process_explosions(
                 }
                 let occluding =
                     count_occluding_voxels(&view, &blocks, &tick_broken.0, req.center, torso, 3);
-                apply_blast_splash_to_npc(
+                apply_blast_splash_to_npc_with_tnt(
                     &mut npc,
                     req.center,
                     req.blast_radius_m,
                     req.blast_power,
                     occluding,
+                    req.tnt_eq_kg_override,
                 );
             }
         }
@@ -1269,6 +1290,7 @@ pub(crate) fn process_explosions(
                                     overpressure_kpa,
                                     blast_dist_m,
                                     impulse,
+                                    ballistic_wound: None,
                                 });
                             }
                         }

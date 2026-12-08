@@ -158,6 +158,18 @@ public abstract class CameraMixin {
 	@Unique
 	private float sector0$smoothDownedRoll;
 
+	@Unique
+	private float sector0$smoothPainPitch;
+
+	@Unique
+	private float sector0$smoothPainRoll;
+
+	@Unique
+	private float sector0$prevPainForWince;
+
+	@Unique
+	private float sector0$painWinceImpulse;
+
 	@Inject(method = "tick()V", at = @At("TAIL"))
 	private void sector0$applyDownedCrawlEyeHeight(CallbackInfo ci) {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
@@ -326,19 +338,47 @@ public abstract class CameraMixin {
 			float targetDownedRoll = downedNow ? -9.5f : 0.0f;
 			float downedAlpha = dtS > 0.0f ? (1.0f - (float) Math.exp(-dtS / 0.14f)) : 1.0f;
 			sector0$smoothDownedRoll += (targetDownedRoll - sector0$smoothDownedRoll) * downedAlpha;
+
+			// Smooth, organic painful breathing heave + brief physical wince on fresh injury (zero harsh jitter!)
+			float effPain = (det != null && Float.isFinite(det.effectivePain01()))
+				? Math.clamp(det.effectivePain01(), 0.0f, 1.0f)
+				: 0.0f;
+			if (!downedNow && effPain >= 0.18f && (effPain - sector0$prevPainForWince) >= 0.12f) {
+				sector0$painWinceImpulse = Math.max(sector0$painWinceImpulse, Math.min(2.6f, effPain * 3.0f));
+			}
+			sector0$prevPainForWince = effPain;
+			if (dtS > 0.0f && sector0$painWinceImpulse > 1e-4f) {
+				sector0$painWinceImpulse *= (float) Math.exp(-dtS / 0.35f);
+			} else if (effPain < 0.05f) {
+				sector0$painWinceImpulse = 0.0f;
+			}
+			float painTargetPitch = 0.0f;
+			float painTargetRoll = 0.0f;
+			if (!downedNow && effPain >= 0.20f) {
+				float pTime = (float) ((frameNs & 0x3FFF_FFFF_FFFFL) * 1e-9);
+				painTargetPitch = (float) Math.sin(pTime * 2.45f) * 0.48f * effPain + sector0$painWinceImpulse;
+				painTargetRoll = (float) Math.cos(pTime * 1.70f) * 0.85f * effPain + sector0$painWinceImpulse * 0.55f;
+			}
+			float painAlpha = dtS > 0.0f ? (1.0f - (float) Math.exp(-dtS / 0.12f)) : 1.0f;
+			sector0$smoothPainPitch += (painTargetPitch - sector0$smoothPainPitch) * painAlpha;
+			sector0$smoothPainRoll += (painTargetRoll - sector0$smoothPainRoll) * painAlpha;
+
 			float vomitPitch = HumanoidRagdollSolver.computeVomitPitchDeg(sector0$vomitElapsedS);
 			WeaponClientState ws = Sector0ClientMod.weaponClientState();
 			WeaponProceduralPhysics wPhys = ws.physics();
 			float recoilPitchDelta = wPhys.consumePendingApplyPitchDeltaDeg();
 			float recoilYawDelta = wPhys.consumePendingApplyYawDeltaDeg();
 			if (Math.abs(recoilPitchDelta) > 1e-4f || Math.abs(recoilYawDelta) > 1e-4f) {
+				float oldXRot = this.entity.getXRot();
 				float nextXRot = WeaponProceduralPhysics.clampMinecraftXRotDeg(
-					this.entity.getXRot() - recoilPitchDelta, downedNow ? PlayerStance.PRONE : ws.getLocalStance()
+					oldXRot - recoilPitchDelta, downedNow ? PlayerStance.PRONE : ws.getLocalStance()
 				);
 				this.entity.setXRot(nextXRot);
 				this.entity.xRotO = nextXRot;
 				this.entity.setYRot(this.entity.getYRot() + recoilYawDelta);
 				this.entity.yRotO += recoilYawDelta;
+				// Prevent camera recoil from feeding back into first-person weapon mouse-look lag.
+				ws.compensateCameraRecoilLookDelta(recoilYawDelta, nextXRot - oldXRot);
 			}
 			// Enforce prone camera pitch clamp [-30 deg down .. +55 deg up] -> MC xRot [-55 .. +30]
 			if (ws.getLocalStance() == PlayerStance.PRONE || downedNow) {
@@ -355,12 +395,34 @@ public abstract class CameraMixin {
 			float adsSwayYaw = ws.isHoldingFirearm() && ws.adsProgress01() > 0.25f
 				? wPhys.breathSwayXDeg() * ws.adsProgress01()
 				: 0.0f;
-			if (Math.abs(limp.eyeDyM()) > 1e-4f) {
-				this.setPosition(this.position.x, this.position.y + limp.eyeDyM(), this.position.z);
+			boolean firstPersonCam = !this.detached
+				&& (minecraft.options == null || minecraft.options.getCameraType().isFirstPerson());
+			float weaponBobX = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraBobOffsetXM() : 0.0f;
+			float weaponBobY = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraBobOffsetYM() : 0.0f;
+			float weaponBobRoll = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraBobRollDeg() : 0.0f;
+			float weaponJumpLandPitch = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraPitchKickDeg() : 0.0f;
+			float crawlCamT = Math.clamp(wPhys.crawlBlend01() * wPhys.proneProgress01(), 0.0f, 1.0f);
+			if (firstPersonCam && !downedNow && crawlCamT > 0.01f && this.entity instanceof LivingEntity living) {
+				float crawlPhase = living.walkAnimation.position(partialTick) * 1.45f;
+				float sinC = (float) Math.sin(crawlPhase);
+				float heave = Math.abs(sinC);
+				float adsDamp = ws.isHoldingFirearm() ? (1.0f - ws.adsProgress01() * 0.75f) : 1.0f;
+				float crawlScale = crawlCamT * adsDamp;
+				weaponBobX += sinC * 0.018f * crawlScale;
+				weaponBobY += (-0.020f * heave) * crawlScale;
+				weaponBobRoll += sinC * 1.65f * crawlScale;
 			}
-			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch + adsSwayPitch;
+			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(weaponBobX) > 1e-4f || Math.abs(weaponBobY) > 1e-4f) {
+				double bobDx = -this.left.x * (double) weaponBobX + this.up.x * (double) weaponBobY;
+				double bobDy = -this.left.y * (double) weaponBobX + this.up.y * (double) weaponBobY + limp.eyeDyM();
+				double bobDz = -this.left.z * (double) weaponBobX + this.up.z * (double) weaponBobY;
+				this.setPosition(this.position.x + bobDx, this.position.y + bobDy, this.position.z + bobDz);
+			}
+			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch
+				+ weaponJumpLandPitch + adsSwayPitch + sector0$smoothPainPitch;
 			float totalYaw = onFootShake.yawDeg() + adsSwayYaw;
-			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + sector0$smoothDownedRoll;
+			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + weaponBobRoll
+				+ sector0$smoothDownedRoll + sector0$smoothPainRoll;
 			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalYaw) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {
 				float viewYaw = this.entity.getViewYRot(partialTick);
 				float viewPitch = this.entity.getViewXRot(partialTick);

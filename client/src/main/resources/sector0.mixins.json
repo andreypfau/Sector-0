@@ -15,6 +15,7 @@
 		"LivingEntityRendererAccessor",
 		"MinecraftMixin",
 		"MouseHandlerMixin",
+		"PlayerModelMixin",
 		"PostPassMixin",
 		"SoundEngineMixin",
 		"VideoSettingsScreenMixin"

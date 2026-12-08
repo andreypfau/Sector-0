@@ -1110,6 +1110,7 @@ fn run_s0_command(
                         overpressure_kpa: 900.0,
                         blast_dist_m: 1.0,
                         impulse: [0.0, 5.0, 0.0],
+                        ballistic_wound: None,
                     });
                 }
             }

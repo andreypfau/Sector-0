@@ -680,7 +680,12 @@ public final class Sector0AudioEngine {
 	}
 
 	public float effectiveWorldDuckGain() {
-		return computeWorldDuckGain(concussionAudioMixer.worldDuckGain(), uavCameraState.isActive());
+		float base = computeWorldDuckGain(concussionAudioMixer.worldDuckGain(), uavCameraState.isActive());
+		long nowMs = System.currentTimeMillis();
+		if (earFlinchUntilMs != Long.MIN_VALUE && nowMs < earFlinchUntilMs) {
+			return base * 0.55f;
+		}
+		return base;
 	}
 
 	public static boolean isSoundDuckedByOperatorCamera(SoundEvent event) {
@@ -1959,7 +1964,7 @@ public final class Sector0AudioEngine {
 			? WEAPON_BULLET_WHIZ_SUBSONIC
 			: (event.nearCrack() ? WEAPON_BULLET_CRACK_NEAR : WEAPON_BULLET_CRACK_MID);
 		if (event.earFlinch()) {
-			earFlinchUntilMs = System.currentTimeMillis() + 140L;
+			earFlinchUntilMs = Math.max(earFlinchUntilMs, System.currentTimeMillis() + 260L);
 		}
 		float vol = Math.clamp(finiteOrZero(event.volume()), 0.08f, 1.35f);
 		float pitch = Math.clamp(Float.isFinite(event.pitch()) ? event.pitch() : 1.0f, 0.55f, 1.80f);

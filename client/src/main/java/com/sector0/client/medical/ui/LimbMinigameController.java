@@ -46,7 +46,9 @@ public final class LimbMinigameController {
 	}
 
 	private static final float MIN_DWELL_WRAP_S = 0.36f;
+	static final float MIN_DWELL_IFAK_S = 0.42f;
 	private static final float MIN_DWELL_PLASTER_S = 1.06f;
+	private static final float MAX_HOLD_REMAINDER_S = 0.05f;
 	private static final float CMS_JERK_SPEED_PX_S = 850.0f;
 
 	private final Consumer<ClientMessage> sender;
@@ -64,6 +66,7 @@ public final class LimbMinigameController {
 	private int completedSteps;
 
 	private float stepDwellS;
+	private float holdStepTimerS;
 	private float stepProgress01;
 	private int lastSweepSign;
 	private double sweepAccumPx;
@@ -77,6 +80,7 @@ public final class LimbMinigameController {
 	private String slipWarningText;
 	private float slipWarningTimerS;
 	private boolean holdingPointer;
+	private boolean plasterPeelSoundPlayed;
 
 	public LimbMinigameController(Consumer<ClientMessage> sender) {
 		this.sender = Objects.requireNonNull(sender, "sender");
@@ -102,11 +106,11 @@ public final class LimbMinigameController {
 			case MedicalAssetRegistry.ID_TOURNIQUET_CAT -> MinigameMode.TOURNIQUET;
 			case MedicalAssetRegistry.ID_ALU_SPLINT -> MinigameMode.SPLINT_STRAPS;
 			case MedicalAssetRegistry.ID_IFAK_MEDKIT -> {
-				if (targetDowned) {
-					yield MinigameMode.IFAK_REVIVE;
-				}
 				if (!isLimb && hasHeavy) {
 					yield MinigameMode.TORSO_TAMPONADE;
+				}
+				if (targetDowned) {
+					yield MinigameMode.IFAK_REVIVE;
 				}
 				yield MinigameMode.IFAK_HEAL;
 			}
@@ -146,6 +150,7 @@ public final class LimbMinigameController {
 		this.requiredSteps = Math.max(1, requiredSteps);
 		this.completedSteps = 0;
 		this.stepDwellS = 0.0f;
+		this.holdStepTimerS = 0.0f;
 		this.stepProgress01 = 0.0f;
 		this.lastSweepSign = 0;
 		this.sweepAccumPx = 0.0;
@@ -155,6 +160,7 @@ public final class LimbMinigameController {
 		this.slipWarningText = null;
 		this.slipWarningTimerS = 0.0f;
 		this.holdingPointer = false;
+		this.plasterPeelSoundPlayed = false;
 	}
 
 	/**
@@ -180,10 +186,21 @@ public final class LimbMinigameController {
 			return;
 		}
 		this.requiredSteps = Math.max(1, requiredSteps);
-		this.completedSteps = Math.clamp(completedSteps, 0, this.requiredSteps);
+		int clamped = Math.clamp(completedSteps, 0, this.requiredSteps);
+		// Monotonic during an active session so stale in-flight ACKs never roll progress backward.
+		this.completedSteps = Math.max(this.completedSteps, clamped);
 		if (this.completedSteps >= this.requiredSteps) {
+			this.stepProgress01 = 0.0f;
+			this.holdStepTimerS = 0.0f;
 			this.active = false;
 		}
+	}
+
+	public void abortFromServer() {
+		this.active = false;
+		this.holdingPointer = false;
+		this.holdStepTimerS = 0.0f;
+		this.stepProgress01 = 0.0f;
 	}
 
 	public void tick(float dtSec) {
@@ -198,17 +215,33 @@ public final class LimbMinigameController {
 			}
 		}
 		if (mode == MinigameMode.PLASTER && holdingPointer) {
-			stepProgress01 = Math.min(1.0f, stepProgress01 + dtSec / MIN_DWELL_PLASTER_S);
-			if (stepProgress01 >= 1.0f && stepDwellS >= MIN_DWELL_PLASTER_S) {
+			if (!plasterPeelSoundPlayed) {
+				plasterPeelSoundPlayed = true;
+				MedicalAudioController.playTactileFx(MedicalAudioController.FX_PLASTER_PEEL, 0.78f, 1.0f);
+			}
+			holdStepTimerS += dtSec;
+			stepProgress01 = Math.clamp(holdStepTimerS / MIN_DWELL_PLASTER_S, 0.0f, 1.0f);
+			if (holdStepTimerS >= MIN_DWELL_PLASTER_S && stepDwellS >= MIN_DWELL_PLASTER_S) {
+				holdStepTimerS = 0.0f;
 				emitNextStep(MedicalClientState.STEP_PLASTER, 0);
 			}
 		} else if ((mode == MinigameMode.IFAK_HEAL || mode == MinigameMode.IFAK_REVIVE) && holdingPointer) {
-			stepProgress01 = Math.min(1.0f, stepProgress01 + dtSec / MIN_DWELL_WRAP_S);
-			if (stepProgress01 >= 1.0f && stepDwellS >= MIN_DWELL_WRAP_S) {
+			holdStepTimerS += dtSec;
+			if (holdStepTimerS >= MIN_DWELL_IFAK_S && stepDwellS >= MIN_DWELL_IFAK_S) {
+				float remainderS = Math.clamp(holdStepTimerS - MIN_DWELL_IFAK_S, 0.0f, MAX_HOLD_REMAINDER_S);
 				int kind = mode == MinigameMode.IFAK_REVIVE
 					? MedicalClientState.STEP_IFAK_REVIVE_TICK
 					: MedicalClientState.STEP_IFAK_TICK;
 				emitNextStep(kind, 0);
+				if (active) {
+					holdStepTimerS = remainderS;
+					stepDwellS = remainderS;
+					stepProgress01 = Math.clamp(holdStepTimerS / MIN_DWELL_IFAK_S, 0.0f, 1.0f);
+				} else {
+					holdStepTimerS = 0.0f;
+				}
+			} else {
+				stepProgress01 = Math.clamp(holdStepTimerS / MIN_DWELL_IFAK_S, 0.0f, 1.0f);
 			}
 		}
 	}
@@ -223,6 +256,10 @@ public final class LimbMinigameController {
 		}
 		if (mode == MinigameMode.PLASTER) {
 			holdingPointer = true;
+			if (!plasterPeelSoundPlayed) {
+				plasterPeelSoundPlayed = true;
+				MedicalAudioController.playTactileFx(MedicalAudioController.FX_PLASTER_PEEL, 0.78f, 1.0f);
+			}
 			if (stepDwellS >= MIN_DWELL_PLASTER_S) {
 				emitNextStep(MedicalClientState.STEP_PLASTER, 0);
 			}
@@ -354,6 +391,9 @@ public final class LimbMinigameController {
 			return;
 		}
 		active = false;
+		holdingPointer = false;
+		holdStepTimerS = 0.0f;
+		stepProgress01 = 0.0f;
 		sender.accept(new MedicalSessionRequest(
 			MedicalClientState.REQ_CANCEL_PROCEDURE, targetKind, targetId, zone, woundId, itemSlot, itemId
 		));

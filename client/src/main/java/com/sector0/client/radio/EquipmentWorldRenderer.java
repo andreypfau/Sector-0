@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.audio.MedicalAudioController;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalAssetRegistry.MedicalModelAssets;
 import com.sector0.client.medical.MedicalClientState;
@@ -21,6 +22,7 @@ import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
@@ -28,6 +30,7 @@ import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.RadioSpectrumSnapshot;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.WoundWireEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry.EquipmentAssets;
 import com.sector0.client.radio.RadioInteractionResolver.VehicleMountHit;
 import com.sector0.client.render.InterpolationMath;
@@ -40,8 +43,11 @@ import com.sector0.client.uav.UavWorldRenderer;
 import com.sector0.client.vfx.DecalTextureAtlas;
 import com.sector0.client.vfx.MuzzleBlastPool;
 import com.sector0.client.weapon.WeaponAssetRegistry;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import com.sector0.client.weapon.WeaponWorldRenderer;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -71,6 +77,8 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.HumanoidArm;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.player.PlayerModelType;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.LightLayer;
@@ -88,8 +96,26 @@ import org.joml.Vector3f;
  * EW units, and translucent green placement silhouettes.
  */
 public final class EquipmentWorldRenderer {
-	public record BoneMotion(float dx, float dy, float dz, float rotXRad, float rotYRad, float rotZRad) {
-		public static final BoneMotion ZERO = new BoneMotion(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+	public record BoneMotion(
+		float dx,
+		float dy,
+		float dz,
+		float rotXRad,
+		float rotYRad,
+		float rotZRad,
+		float scaleX,
+		float scaleY,
+		float scaleZ
+	) {
+		public static final BoneMotion ZERO = new BoneMotion(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f);
+
+		public BoneMotion(float dx, float dy, float dz, float rotXRad, float rotYRad, float rotZRad) {
+			this(dx, dy, dz, rotXRad, rotYRad, rotZRad, 1.0f, 1.0f, 1.0f);
+		}
+
+		public static BoneMotion ofTranslateScale(float dx, float dy, float dz, float sx, float sy, float sz) {
+			return new BoneMotion(dx, dy, dz, 0.0f, 0.0f, 0.0f, sx, sy, sz);
+		}
 	}
 
 	public record GrenadeHandPose(boolean pinPulled, float pinPullProgress01, boolean spoonPopped) {
@@ -251,6 +277,34 @@ public final class EquipmentWorldRenderer {
 	private static final ArrayDeque<GrenadeSpoonDebris> SPOON_DEBRIS = new ArrayDeque<>(MAX_SPOON_DEBRIS);
 	private static final Map<Integer, EntityGrenadeAnimState> ENTITY_GRENADE_STATES = new HashMap<>();
 	private static final Map<Integer, Float> GOGGLES_SMOOTH_PITCH_DEG = new HashMap<>();
+	private static final int MAX_PLAYER_BLOOD_STAINS = 18;
+	private static final Map<Integer, List<PlayerBodyBloodStain>> PLAYER_BLOOD_STAINS = new HashMap<>();
+
+	/**
+	 * Armor-coverage hook for future wearable player armor. Returns {@code true} when
+	 * {@code (zone, surfaceSide)} is covered by intact armor, suppressing blood traces on that surface.
+	 */
+	@FunctionalInterface
+	public interface PlayerArmorPredicate {
+		boolean isArmored(int entityId, BodyZone zone, int surfaceSide);
+	}
+
+	public static boolean isPlayerZoneArmored(int entityId, BodyZone zone, int surfaceSide) {
+		return false;
+	}
+
+	/**
+	 * Persistent 3rd-person body blood stain anchored to an unarmored {@link BodyZone} surface.
+	 */
+	public record PlayerBodyBloodStain(
+		BodyZone zone,
+		int surfaceSide,
+		float surfaceU,
+		float surfaceV,
+		boolean isExit,
+		boolean heavy
+	) {
+	}
 
 	private static float localStickLeftX;
 	private static float localStickLeftY;
@@ -272,6 +326,7 @@ public final class EquipmentWorldRenderer {
 		SPOON_DEBRIS.clear();
 		ENTITY_GRENADE_STATES.clear();
 		GOGGLES_SMOOTH_PITCH_DEG.clear();
+		PLAYER_BLOOD_STAINS.clear();
 		localStickLeftX = 0.0f;
 		localStickLeftY = 0.0f;
 		localStickRightX = 0.0f;
@@ -730,14 +785,15 @@ public final class EquipmentWorldRenderer {
 		List<GeoBone> bones = geo.bones();
 		Matrix4f[] cache = new Matrix4f[bones.size()];
 		boolean[] visiting = new boolean[bones.size()];
+		boolean[] hidden = new boolean[bones.size()];
 		Map<String, BoneMotion> safeMotions = motions == null ? Map.of() : motions;
 
 		for (int i = 0; i < bones.size(); i++) {
-			resolveBoneRecursive(i, geo, bones, safeMotions, visiting, cache);
+			resolveBoneRecursive(i, geo, bones, safeMotions, visiting, hidden, cache);
 		}
 		Map<String, Matrix4f> out = new LinkedHashMap<>(bones.size());
 		for (int i = 0; i < bones.size(); i++) {
-			if (cache[i] != null) {
+			if (!hidden[i] && cache[i] != null) {
 				out.put(bones.get(i).name(), new Matrix4f(mirrorScale).mul(cache[i]));
 			}
 		}
@@ -750,8 +806,12 @@ public final class EquipmentWorldRenderer {
 		List<GeoBone> bones,
 		Map<String, BoneMotion> motions,
 		boolean[] visiting,
+		boolean[] hidden,
 		Matrix4f[] cache
 	) {
+		if (hidden[idx]) {
+			return null;
+		}
 		if (cache[idx] != null) {
 			return cache[idx];
 		}
@@ -764,7 +824,12 @@ public final class EquipmentWorldRenderer {
 		if (bone.parent() != null) {
 			int parentIdx = geo.boneIndex(bone.parent());
 			if (parentIdx >= 0) {
-				Matrix4f resolved = resolveBoneRecursive(parentIdx, geo, bones, motions, visiting, cache);
+				Matrix4f resolved = resolveBoneRecursive(parentIdx, geo, bones, motions, visiting, hidden, cache);
+				if (hidden[parentIdx]) {
+					visiting[idx] = false;
+					hidden[idx] = true;
+					return null;
+				}
 				if (resolved != null) {
 					parentMat = resolved;
 				}
@@ -773,6 +838,13 @@ public final class EquipmentWorldRenderer {
 		visiting[idx] = false;
 
 		BoneMotion motion = motions.getOrDefault(bone.name(), BoneMotion.ZERO);
+		float sx = Float.isFinite(motion.scaleX()) ? motion.scaleX() : 1.0f;
+		float sy = Float.isFinite(motion.scaleY()) ? motion.scaleY() : 1.0f;
+		float sz = Float.isFinite(motion.scaleZ()) ? motion.scaleZ() : 1.0f;
+		if (sx <= 0.001f || sy <= 0.001f || sz <= 0.001f) {
+			hidden[idx] = true;
+			return null;
+		}
 		Quaternionf liveRot = new Quaternionf()
 			.rotationZYX(motion.rotZRad(), motion.rotYRad(), motion.rotXRad());
 		Quaternionf totalRot = liveRot.mul(bone.restRotationQuat());
@@ -780,6 +852,7 @@ public final class EquipmentWorldRenderer {
 		Matrix4f local = new Matrix4f()
 			.translation(pivot[0] + motion.dx(), pivot[1] + motion.dy(), pivot[2] + motion.dz())
 			.rotate(totalRot)
+			.scale(sx, sy, sz)
 			.translate(-pivot[0], -pivot[1], -pivot[2]);
 		Matrix4f world = new Matrix4f(parentMat).mul(local);
 		cache[idx] = world;
@@ -844,6 +917,10 @@ public final class EquipmentWorldRenderer {
 		boolean hasMedMain = MedicalAssetRegistry.isMedicalOrProvision(rawMainId);
 		boolean hasMedOff = MedicalAssetRegistry.isMedicalOrProvision(rawOffId);
 		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !activeMedUseAnim) {
+			if (mainStack.isEmpty() && offStack.isEmpty()
+				&& trySubmitUnarmedProneCrawlHands(partialTicks, poseStack, collector, playerState, fph)) {
+				return;
+			}
 			vanillaRenderer.submitHandsWithItems(partialTicks, poseStack, collector, playerState, fph);
 			return;
 		}
@@ -1402,7 +1479,8 @@ public final class EquipmentWorldRenderer {
 		if (model == null || state == null || state.isInvisible) {
 			return;
 		}
-		// Render persistent 3D body dressings (plaster, bandage wrap, tourniquet, splint, tamponade) on limbs/torso.
+		// Render persistent 3D blood traces on unarmored body zones first, then dressings layered over them.
+		submitThirdPersonBodyBloodStains(model, poseStack, collector, packedLight, state, worldState);
 		submitThirdPersonBodyDressings(model, poseStack, collector, packedLight, state);
 
 		int localId = resolveLocalPlayerId();
@@ -1731,6 +1809,12 @@ public final class EquipmentWorldRenderer {
 		}
 		var useAnim = Sector0ClientMod.medicalUseAnimController();
 		boolean activeUse = useAnim.isActive() && itemId.equals(useAnim.itemId());
+		if (activeUse && useAnim.kind() == MedicalPoseAnimator.FirstPersonUseAnimController.Kind.SYRINGE_INJECT) {
+			submitFirstPersonSyringeInject(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, arm, med, useAnim
+			);
+			return;
+		}
 		ProvisionLoopController prov = Sector0ClientMod.provisionLoopController();
 		boolean activeProv = !activeUse && prov.isActive() && itemId.equals(prov.itemId());
 		boolean isDrink = MedicalAssetRegistry.ID_WATER_BOTTLE.equals(itemId)
@@ -1772,18 +1856,6 @@ public final class EquipmentWorldRenderer {
 			off.dy() * 0.65f, -off.dx() * 0.55f
 		);
 
-		// During syringe injection, raise the opposite forearm into view so the 3D syringe visibly injects into it!
-		if (activeUse && useAnim.kind() == MedicalPoseAnimator.FirstPersonUseAnimController.Kind.SYRINGE_INJECT) {
-			float p = useAnim.progress01();
-			float env = p < 0.25f ? (p / 0.25f) : (p > 0.80f ? (1.0f - (p - 0.80f) / 0.20f) : 1.0f);
-			float smooth = env * env * (3.0f - 2.0f * env);
-			submitSingleFirstPersonArm(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, arm.getOpposite(),
-				0.0f, 0.0f, 0.0f, 0.0f,
-				0.18f * smooth, 0.24f * smooth
-			);
-		}
-
 		// Center & normalize item scale so syringes, blisters, plasters, bandages, and kits sit prominently in 1P hand.
 		float scale = switch (itemId) {
 			case MedicalAssetRegistry.ID_ADRENALINE_SYRINGE, MedicalAssetRegistry.ID_MORPHINE_SYRINGE -> 1.18f;
@@ -1814,6 +1886,337 @@ public final class EquipmentWorldRenderer {
 		poseStack.scale(scale, scale, scale);
 		submitMedicalGeoModel(poseStack, collector, med, boneMats, packedLight);
 		poseStack.popPose();
+	}
+
+	/**
+	 * Visceral 4-phase 1st-person syringe injection directly into the opposite forearm:
+	 * <ol>
+	 *   <li>{@code 0.00..0.22}: sweep opposite forearm horizontally across lower-center-left, position syringe, slide &amp; hide cap.</li>
+	 *   <li>{@code 0.22..0.36}: wind-up pullback -> snappy {@code easeInCubic} plunge burying needle into forearm -> contact SFX, forearm flinch &amp; camera trauma.</li>
+	 *   <li>{@code 0.36..0.78}: needle locked in skin while plunger depresses &amp; liquid drains through translucent glass barrel with micro-tremor.</li>
+	 *   <li>{@code 0.78..1.00}: crisp needle extraction with slight skin-tug kick and smooth return of both arms.</li>
+	 * </ol>
+	 */
+	private static void submitFirstPersonSyringeInject(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		HumanoidArm arm,
+		MedicalModelAssets med,
+		MedicalPoseAnimator.FirstPersonUseAnimController useAnim
+	) {
+		if (useAnim.consumeJabImpactIfReached()) {
+			MedicalAudioController.playTactileFx(MedicalAudioController.FX_SYRINGE_INJECT, 0.85f, 1.0f);
+			Sector0ClientMod.cameraShake().addTrauma(0.16f);
+		}
+		float p = useAnim.progress01();
+		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+
+		// Needle axis direction (-Z_geo) under YP = sideSign * 74 deg, XP = -36 deg (no +180 flip!).
+		float ndx = -sideSign * 0.778f;
+		float ndy = -0.588f;
+		float ndz = -0.223f;
+
+		float raiseT;
+		if (p < 0.22f) {
+			raiseT = smoothstep01(p / 0.22f);
+		} else if (p > 0.86f) {
+			raiseT = 1.0f - smoothstep01((p - 0.86f) / 0.14f);
+		} else {
+			raiseT = 1.0f;
+		}
+
+		// Sharp forearm flinch right at needle contact (p = 0.34), settling smoothly into steady pressure.
+		float flinch = p >= MedicalPoseAnimator.FirstPersonUseAnimController.INJECT_CONTACT_PROGRESS
+			? (float) Math.exp(-(p - MedicalPoseAnimator.FirstPersonUseAnimController.INJECT_CONTACT_PROGRESS) * 24.0f)
+				* Math.min(1.0f, (p - MedicalPoseAnimator.FirstPersonUseAnimController.INJECT_CONTACT_PROGRESS) / 0.025f)
+			: 0.0f;
+
+		float drainU = Math.clamp((p - 0.36f) / 0.42f, 0.0f, 1.0f);
+		float drainEase = drainU * drainU * (3.0f - 2.0f * drainU);
+		float tremorEnv = (p >= 0.36f && p <= 0.78f) ? (float) Math.sin(drainU * Math.PI) : 0.0f;
+		float tremX = (float) Math.sin(p * 115.0f) * 0.0022f * tremorEnv;
+		float tremY = (float) Math.cos(p * 143.0f) * 0.0020f * tremorEnv;
+
+		float tug = (p >= 0.78f && p <= 0.86f)
+			? (float) Math.sin(((p - 0.78f) / 0.08f) * Math.PI)
+			: 0.0f;
+
+		// Opposite forearm swept across lower-center-left presenting mid-forearm at (-sideSign*0.16, -0.27, -0.56).
+		Vector3f oppShoulder = new Vector3f(
+			-sideSign * 0.62f,
+			-0.54f + 0.17f * raiseT,
+			-0.26f - 0.06f * raiseT
+		);
+		Vector3f oppFist = new Vector3f(
+			Mth.lerp(raiseT, -sideSign * 0.44f, sideSign * 0.06f)
+				- sideSign * 0.018f * flinch + sideSign * 0.008f * tug + tremX * 0.6f,
+			Mth.lerp(raiseT, -0.82f, -0.22f)
+				- 0.028f * flinch - 0.006f * tremorEnv + 0.014f * tug + tremY * 0.6f,
+			Mth.lerp(raiseT, -0.44f, -0.66f)
+				- 0.010f * flinch + 0.004f * tug
+		);
+		submitFirstPersonMedicalArmBetween(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+			oppShoulder, oppFist, sideSign * -22.0f, 0.74f, arm.getOpposite() == HumanoidArm.RIGHT
+		);
+
+		// Syringe origin when needle tip is cleanly buried into the opposite forearm injection site.
+		float lockX = sideSign * 0.04f;
+		float lockY = -0.15f;
+		float lockZ = -0.50f;
+		float poiseDist = 0.11f;
+		float poiseX = lockX - ndx * poiseDist;
+		float poiseY = lockY - ndy * poiseDist;
+		float poiseZ = lockZ - ndz * poiseDist;
+		float idleX = sideSign * 0.30f;
+		float idleY = -0.34f;
+		float idleZ = -0.52f;
+
+		float sx;
+		float sy;
+		float sz;
+		float yawDeg;
+		float pitchDeg;
+		float rollDeg;
+		if (p < 0.22f) {
+			float t = smoothstep01(p / 0.22f);
+			sx = Mth.lerp(t, idleX, poiseX);
+			sy = Mth.lerp(t, idleY, poiseY);
+			sz = Mth.lerp(t, idleZ, poiseZ);
+			yawDeg = sideSign * Mth.lerp(t, 28.0f, 74.0f);
+			pitchDeg = Mth.lerp(t, -18.0f, -36.0f);
+			rollDeg = sideSign * Mth.lerp(t, -8.0f, 8.0f);
+		} else if (p < 0.27f) {
+			float w = smoothstep01((p - 0.22f) / 0.05f);
+			float pull = 0.045f * w;
+			sx = poiseX - ndx * pull;
+			sy = poiseY - ndy * pull;
+			sz = poiseZ - ndz * pull;
+			yawDeg = sideSign * 74.0f;
+			pitchDeg = -36.0f + 5.0f * w;
+			rollDeg = sideSign * 8.0f;
+		} else if (p < 0.36f) {
+			float u = (p - 0.27f) / 0.09f;
+			float plunge = u * u * u; // easeInCubic accelerating into hard stop
+			float startX = poiseX - ndx * 0.045f;
+			float startY = poiseY - ndy * 0.045f;
+			float startZ = poiseZ - ndz * 0.045f;
+			sx = Mth.lerp(plunge, startX, lockX);
+			sy = Mth.lerp(plunge, startY, lockY);
+			sz = Mth.lerp(plunge, startZ, lockZ);
+			yawDeg = sideSign * 74.0f;
+			pitchDeg = Mth.lerp(plunge, -31.0f, -36.0f);
+			rollDeg = sideSign * 8.0f;
+		} else if (p < 0.78f) {
+			float push = 0.008f * drainEase;
+			sx = lockX + ndx * push + tremX;
+			sy = lockY + ndy * push - 0.012f * flinch + tremY;
+			sz = lockZ + ndz * push;
+			yawDeg = sideSign * 74.0f;
+			pitchDeg = -36.0f - 2.0f * drainEase;
+			rollDeg = sideSign * 8.0f;
+		} else if (p < 0.87f) {
+			float u = (p - 0.78f) / 0.09f;
+			float e = 1.0f - (1.0f - u) * (1.0f - u) * (1.0f - u);
+			float pull = 0.13f * e;
+			sx = lockX - ndx * pull;
+			sy = lockY - ndy * pull;
+			sz = lockZ - ndz * pull;
+			yawDeg = sideSign * 74.0f;
+			pitchDeg = Mth.lerp(e, -38.0f, -34.0f);
+			rollDeg = sideSign * 8.0f;
+		} else {
+			float r = smoothstep01((p - 0.87f) / 0.13f);
+			float extX = lockX - ndx * 0.13f;
+			float extY = lockY - ndy * 0.13f;
+			float extZ = lockZ - ndz * 0.13f;
+			sx = Mth.lerp(r, extX, idleX);
+			sy = Mth.lerp(r, extY, idleY);
+			sz = Mth.lerp(r, extZ, idleZ);
+			yawDeg = sideSign * Mth.lerp(r, 74.0f, 28.0f);
+			pitchDeg = Mth.lerp(r, -34.0f, -18.0f);
+			rollDeg = sideSign * Mth.lerp(r, 8.0f, -8.0f);
+		}
+
+		// Main hand gripping the syringe flange & advancing slightly as the thumb depresses the plunger.
+		Vector3f mainShoulder = new Vector3f(sideSign * 0.64f, -0.58f, -0.16f);
+		float flangeBack = 0.125f - 0.018f * drainEase;
+		Vector3f mainFist = new Vector3f(
+			sx - ndx * flangeBack,
+			sy - ndy * flangeBack - 0.015f,
+			sz - ndz * flangeBack
+		);
+		submitFirstPersonMedicalArmBetween(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+			mainShoulder, mainFist, sideSign * 16.0f, 0.72f, arm == HumanoidArm.RIGHT
+		);
+
+		Map<String, BoneMotion> motions = MedicalPoseAnimator.computeSyringeInjectBoneMotions(p, useAnim.startDoseFrac01());
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
+
+		poseStack.pushPose();
+		poseStack.translate(sx, sy, sz);
+		poseStack.rotateDegrees(Axis.YP, yawDeg);
+		poseStack.rotateDegrees(Axis.XP, pitchDeg);
+		poseStack.rotateDegrees(Axis.ZP, rollDeg);
+		poseStack.scale(1.20f, 1.20f, 1.20f);
+		submitMedicalGeoModel(poseStack, collector, med, boneMats, packedLight);
+		poseStack.popPose();
+	}
+
+	private static void submitFirstPersonMedicalArmBetween(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		Vector3f shoulderM,
+		Vector3f fistM,
+		float twistDeg,
+		float armScale,
+		boolean rightArm
+	) {
+		if (avatarState.isInvisible || avatarRenderer == null) {
+			return;
+		}
+		Vector3f armY = new Vector3f(fistM).sub(shoulderM);
+		float dist = armY.length();
+		if (dist < 1e-4f || !Float.isFinite(dist)) {
+			return;
+		}
+		armY.div(dist);
+
+		Vector3f upHint = Math.abs(armY.y) > 0.96f ? new Vector3f(0.0f, 0.0f, -1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f armX = new Vector3f(armY).cross(upHint);
+		if (armX.lengthSquared() < 1e-6f) {
+			armX.set(1.0f, 0.0f, 0.0f);
+		} else {
+			armX.normalize();
+		}
+		Vector3f armZ = new Vector3f(armX).cross(armY).normalize();
+		Quaternionf basisRot = new Quaternionf().setFromNormalized(new Matrix3f(armX, armY, armZ));
+
+		boolean slim = avatarState.skin != null && avatarState.skin.model() == PlayerModelType.SLIM;
+		float partPivotX = rightArm ? -5.0f / 16.0f : 5.0f / 16.0f;
+		float partPivotY = 2.0f / 16.0f;
+		float builtInZRotRad = rightArm ? 0.1f : -0.1f;
+		float cubeCenterX = (rightArm ? -1.0f : 1.0f) * (slim ? 0.5f / 16.0f : 1.0f / 16.0f);
+		float fistCubeY = 9.4f / 16.0f;
+		float lenScale = Math.max(armScale, dist / 0.68f);
+
+		poseStack.pushPose();
+		poseStack.translate(fistM.x, fistM.y, fistM.z);
+		poseStack.rotate(basisRot);
+		poseStack.rotateDegrees(Axis.YP, twistDeg);
+		poseStack.scale(armScale, lenScale, armScale);
+		poseStack.translate(-cubeCenterX, -fistCubeY, 0.0f);
+		poseStack.rotateDegrees(Axis.ZP, (float) Math.toDegrees(-builtInZRotRad));
+		poseStack.translate(-partPivotX, -partPivotY, 0.0f);
+		if (rightArm) {
+			avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
+		} else {
+			avatarRenderer.renderLeftHand(poseStack, collector, packedLight, skinTex, avatarState.showLeftSleeve);
+		}
+		poseStack.popPose();
+	}
+
+	/**
+	 * Renders alternating 1st-person army-crawl forearms along the lower screen when unarmed and
+	 * actively prone-crawling, using the existing 2-point IK arm helper.
+	 */
+	private static boolean trySubmitUnarmedProneCrawlHands(
+		float partialTicks,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		PlayerRenderState playerState,
+		FirstPersonHandsAndItemsRenderState fph
+	) {
+		Minecraft mc = Minecraft.getInstance();
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		if (mc != null && mc.player != null
+			&& (ws.getLocalStance() == PlayerStance.PRONE
+				|| ws.physics().proneProgress01() > 0.001f
+				|| ws.physics().crawlBlend01() > 0.001f)) {
+			Vec3 dm = mc.player.getDeltaMovement();
+			float vx = (float) dm.x * 20.0f;
+			float vy = (float) dm.y * 20.0f;
+			float vz = (float) dm.z * 20.0f;
+			float yawRad = (float) Math.toRadians(mc.player.getYRot());
+			float fwdX = -(float) Math.sin(yawRad);
+			float fwdZ = (float) Math.cos(yawRad);
+			float rightX = -(float) Math.cos(yawRad);
+			float rightZ = -(float) Math.sin(yawRad);
+			ws.stepRenderFrame(
+				Sector0WorldRenderer.frameTimeNs(),
+				mc.player.getYRot(),
+				mc.player.getXRot(),
+				64.0f,
+				vx * rightX + vz * rightZ,
+				vx * fwdX + vz * fwdZ,
+				vy,
+				mc.player.onGround()
+			);
+		}
+		float proneT = ws.physics().proneProgress01();
+		float crawlT = ws.physics().crawlBlend01();
+		if (proneT <= 0.05f || crawlT <= 0.05f) {
+			return false;
+		}
+		AvatarRenderState avatarState = playerState.avatarRenderState;
+		if (avatarState == null || avatarState.isInvisible || mc == null) {
+			return false;
+		}
+		@SuppressWarnings("unchecked")
+		AvatarRenderer<?> avatarRenderer = mc.getEntityRenderDispatcher().getRenderer(avatarState);
+		if (avatarRenderer == null) {
+			return false;
+		}
+		int packedLight = resolveLocalPlayerLight(mc, playerState);
+		Identifier skinTex = avatarState.skin.body().texturePath();
+		float walkPos = mc.player != null
+			? mc.player.walkAnimation.position(partialTicks)
+			: avatarState.walkAnimationPos;
+		float phase = walkPos * 1.45f;
+		float blend = smoothstep01(proneT) * smoothstep01(crawlT);
+
+		poseStack.pushPose();
+		poseStack.rotateDegrees(Axis.XP, (fph.viewXRot - fph.xBob) * 0.1f);
+		poseStack.rotateDegrees(Axis.YP, (fph.viewYRot - fph.yBob) * 0.1f);
+		for (int side = 0; side < 2; side++) {
+			boolean rightArm = side == 1;
+			float sideSign = rightArm ? 1.0f : -1.0f;
+			float armPhase = rightArm ? phase : (phase + (float) Math.PI);
+			float reach = Mth.sin(armPhase);
+			float lift = Math.max(0.0f, Mth.cos(armPhase));
+			float pullPress = Math.max(0.0f, -reach);
+
+			Vector3f shoulder = new Vector3f(
+				sideSign * (0.48f - reach * 0.04f),
+				Mth.lerp(blend, -0.82f, -0.46f + lift * 0.03f),
+				-0.14f - reach * 0.06f
+			);
+			Vector3f fist = new Vector3f(
+				sideSign * (0.20f + (1.0f - reach) * 0.07f),
+				Mth.lerp(blend, -0.78f, -0.34f + lift * 0.095f - pullPress * 0.045f),
+				-0.58f - reach * 0.22f
+			);
+			submitFirstPersonMedicalArmBetween(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+				shoulder, fist, sideSign * (-18.0f + reach * 12.0f), 0.72f, rightArm
+			);
+		}
+		poseStack.popPose();
+		return true;
+	}
+
+	private static float smoothstep01(float x) {
+		float t = Math.clamp(Float.isFinite(x) ? x : 0.0f, 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
 	}
 
 	private static void submitThirdPersonMedicalItem(
@@ -1859,6 +2262,410 @@ public final class EquipmentWorldRenderer {
 			default -> "use";
 		};
 		return med.animations().findClip(preferred).isPresent() ? preferred : "idle";
+	}
+
+	public static List<PlayerBodyBloodStain> playerBloodStains(int entityId) {
+		List<PlayerBodyBloodStain> list = PLAYER_BLOOD_STAINS.get(entityId);
+		return list != null ? List.copyOf(list) : List.of();
+	}
+
+	/**
+	 * Maps an incoming world-space flesh bullet impact ({@code materialClass == 8}) onto the nearest
+	 * live player's unarmored body zone so persistent 3rd-person blood traces appear on the hit part.
+	 */
+	public static boolean recordPlayerFleshImpact(
+		Minecraft client,
+		double hitX,
+		double hitY,
+		double hitZ,
+		float nx,
+		float ny,
+		float nz,
+		double[] exitPos
+	) {
+		if (client == null || client.level == null
+			|| !Double.isFinite(hitX) || !Double.isFinite(hitY) || !Double.isFinite(hitZ)) {
+			return false;
+		}
+		Player best = null;
+		double bestDistSq = 0.78 * 0.78;
+		for (Player player : client.level.players()) {
+			if (player == null || player.isSpectator() || player.isInvisible()) {
+				continue;
+			}
+			double dy = hitY - player.getY();
+			if (dy < -0.25 || dy > 2.10) {
+				continue;
+			}
+			double dx = hitX - player.getX();
+			double dz = hitZ - player.getZ();
+			double dSq = dx * dx + dz * dz;
+			if (dSq < bestDistSq) {
+				bestDistSq = dSq;
+				best = player;
+			}
+		}
+		if (best == null) {
+			return false;
+		}
+		return recordPlayerFleshImpactForPose(
+			best.getId(),
+			best.getX(), best.getY(), best.getZ(),
+			best.getYRot(),
+			hitX, hitY, hitZ,
+			nx, ny, nz,
+			exitPos,
+			EquipmentWorldRenderer::isPlayerZoneArmored
+		);
+	}
+
+	/**
+	 * Pure pose-space flesh bullet blood stamper (also used by unit tests).
+	 */
+	public static boolean recordPlayerFleshImpactForPose(
+		int entityId,
+		double footX,
+		double footY,
+		double footZ,
+		float mcYawDeg,
+		double hitX,
+		double hitY,
+		double hitZ,
+		float nx,
+		float ny,
+		float nz,
+		double[] exitPos,
+		PlayerArmorPredicate armorCheck
+	) {
+		if (!Double.isFinite(footX) || !Double.isFinite(footY) || !Double.isFinite(footZ)
+			|| !Double.isFinite(hitX) || !Double.isFinite(hitY) || !Double.isFinite(hitZ)
+			|| !Float.isFinite(mcYawDeg)) {
+			return false;
+		}
+		PlayerArmorPredicate predicate = armorCheck != null ? armorCheck : EquipmentWorldRenderer::isPlayerZoneArmored;
+		float dx = (float) (hitX - footX);
+		float localY = (float) (hitY - footY);
+		float dz = (float) (hitZ - footZ);
+		// Server convention: s0_yaw = PI - toRadians(mc_yaw), facing -Z at yaw=0.
+		double s0Yaw = Math.PI - Math.toRadians(mcYawDeg);
+		float sinY = (float) Math.sin(s0Yaw);
+		float cosY = (float) Math.cos(s0Yaw);
+		float localX = dx * cosY - dz * sinY;
+		float localFwd = -dx * sinY - dz * cosY;
+
+		BodyZone zone;
+		float segMinY;
+		float segMaxY;
+		float segCenterX;
+		float segHalfW;
+		if (localY >= 1.42f) {
+			zone = BodyZone.HEAD;
+			segMinY = 1.42f;
+			segMaxY = 1.88f;
+			segCenterX = 0.0f;
+			segHalfW = 0.24f;
+		} else if (localY >= 1.00f) {
+			if (localX <= -0.21f) {
+				zone = BodyZone.LEFT_ARM;
+				segMinY = 0.72f;
+				segMaxY = 1.42f;
+				segCenterX = -0.34f;
+				segHalfW = 0.14f;
+			} else if (localX >= 0.21f) {
+				zone = BodyZone.RIGHT_ARM;
+				segMinY = 0.72f;
+				segMaxY = 1.42f;
+				segCenterX = 0.34f;
+				segHalfW = 0.14f;
+			} else {
+				zone = BodyZone.THORAX;
+				segMinY = 1.00f;
+				segMaxY = 1.42f;
+				segCenterX = 0.0f;
+				segHalfW = 0.22f;
+			}
+		} else if (localY >= 0.72f) {
+			if (localX <= -0.22f) {
+				zone = BodyZone.LEFT_ARM;
+				segMinY = 0.72f;
+				segMaxY = 1.42f;
+				segCenterX = -0.34f;
+				segHalfW = 0.14f;
+			} else if (localX >= 0.22f) {
+				zone = BodyZone.RIGHT_ARM;
+				segMinY = 0.72f;
+				segMaxY = 1.42f;
+				segCenterX = 0.34f;
+				segHalfW = 0.14f;
+			} else {
+				zone = BodyZone.STOMACH;
+				segMinY = 0.72f;
+				segMaxY = 1.00f;
+				segCenterX = 0.0f;
+				segHalfW = 0.22f;
+			}
+		} else if (localX < 0.0f) {
+			zone = BodyZone.LEFT_LEG;
+			segMinY = 0.0f;
+			segMaxY = 0.72f;
+			segCenterX = -0.13f;
+			segHalfW = 0.14f;
+		} else {
+			zone = BodyZone.RIGHT_LEG;
+			segMinY = 0.0f;
+			segMaxY = 0.72f;
+			segCenterX = 0.13f;
+			segHalfW = 0.14f;
+		}
+
+		// Incoming bullet direction is opposite of entry surface normal (-n).
+		float inX = Float.isFinite(nx) ? -nx : 0.0f;
+		float inZ = Float.isFinite(nz) ? -nz : -1.0f;
+		float dirX = inX * cosY - inZ * sinY;
+		float dirFwd = -inX * sinY - inZ * cosY;
+		int surfaceSide;
+		if (Math.abs(dirFwd) >= Math.abs(dirX)) {
+			surfaceSide = dirFwd <= 0.0f ? 0 : 1;
+		} else {
+			boolean isLeft = zone == BodyZone.LEFT_ARM || zone == BodyZone.LEFT_LEG;
+			boolean hitFromRight = dirX < 0.0f;
+			surfaceSide = ((isLeft && !hitFromRight) || (!isLeft && hitFromRight)) ? 2 : 3;
+		}
+
+		float surfaceV = Math.clamp((localY - segMinY) / Math.max(0.1f, segMaxY - segMinY), 0.15f, 0.85f);
+		float uRaw = surfaceSide <= 1
+			? (0.5f + ((localX - segCenterX) / (segHalfW * 2.0f)))
+			: (0.5f + (localFwd / 0.30f));
+		float surfaceU = Math.clamp(uRaw, 0.15f, 0.85f);
+
+		boolean stampedAny = false;
+		if (!predicate.isArmored(entityId, zone, surfaceSide)) {
+			addPlayerBloodStain(entityId, new PlayerBodyBloodStain(zone, surfaceSide, surfaceU, surfaceV, false, false));
+			stampedAny = true;
+		}
+		if (exitPos != null && exitPos.length >= 3
+			&& Double.isFinite(exitPos[0]) && Double.isFinite(exitPos[1]) && Double.isFinite(exitPos[2])) {
+			int exitSide = oppositeSurfaceSide(surfaceSide);
+			if (!predicate.isArmored(entityId, zone, exitSide)) {
+				addPlayerBloodStain(entityId, new PlayerBodyBloodStain(zone, exitSide, 1.0f - surfaceU, surfaceV, true, true));
+				stampedAny = true;
+			}
+		}
+		return stampedAny;
+	}
+
+	private static int oppositeSurfaceSide(int side) {
+		return switch (side & 3) {
+			case 0 -> 1;
+			case 1 -> 0;
+			case 2 -> 3;
+			default -> 2;
+		};
+	}
+
+	private static void addPlayerBloodStain(int entityId, PlayerBodyBloodStain stain) {
+		List<PlayerBodyBloodStain> list = PLAYER_BLOOD_STAINS.computeIfAbsent(entityId, k -> new ArrayList<>());
+		if (list.size() >= MAX_PLAYER_BLOOD_STAINS) {
+			list.remove(0);
+		}
+		list.add(stain);
+	}
+
+	private static void submitThirdPersonBodyBloodStains(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		AvatarRenderState state,
+		ClientWorldState worldState
+	) {
+		int entityId = state.id;
+		List<PlayerBodyBloodStain> stains = new ArrayList<>();
+		int localId = worldState != null ? worldState.localPlayerEntityId() : resolveLocalPlayerId();
+		if (entityId == localId && worldState != null) {
+			MedicalDetailedState det = worldState.localDetailedMedical().orElse(null);
+			if (det != null) {
+				boolean hasAnyWound = false;
+				boolean allFullHp = true;
+				for (DetailedZoneEntry z : det.zones()) {
+					if (z.hp() < z.baseMaxHp() - 0.5f) {
+						allFullHp = false;
+					}
+					for (WoundWireEntry w : z.wounds()) {
+						hasAnyWound = true;
+						int kind = w.kind();
+						if (kind == MedicalClientState.WOUND_LIGHT_BLEED
+							|| kind == MedicalClientState.WOUND_HEAVY_BLEED
+							|| kind == MedicalClientState.WOUND_LODGED_SHRAPNEL
+							|| kind == MedicalClientState.WOUND_BURN) {
+							int side = w.surfaceSide() & 3;
+							if (!isPlayerZoneArmored(entityId, z.zone(), side)) {
+								stains.add(new PlayerBodyBloodStain(
+									z.zone(),
+									side,
+									Float.isFinite(w.surfaceU()) ? Math.clamp(w.surfaceU(), 0.15f, 0.85f) : 0.5f,
+									Float.isFinite(w.surfaceV()) ? Math.clamp(w.surfaceV(), 0.15f, 0.85f) : 0.5f,
+									false,
+									kind == MedicalClientState.WOUND_HEAVY_BLEED
+								));
+							}
+						}
+					}
+				}
+				if (det.lifeState() == LifeStateKind.ALIVE && !hasAnyWound && allFullHp) {
+					PLAYER_BLOOD_STAINS.remove(entityId);
+				}
+			}
+		}
+
+		List<PlayerBodyBloodStain> recorded = PLAYER_BLOOD_STAINS.get(entityId);
+		if (recorded != null) {
+			for (PlayerBodyBloodStain s : recorded) {
+				if (!isPlayerZoneArmored(entityId, s.zone(), s.surfaceSide())) {
+					stains.add(s);
+				}
+			}
+		}
+		if (stains.isEmpty()) {
+			return;
+		}
+
+		Identifier whiteTex = resolveSolidWhiteTexture();
+		for (PlayerBodyBloodStain stain : stains) {
+			submitSingleThirdPersonBloodStain(model, poseStack, collector, whiteTex, packedLight, stain);
+		}
+	}
+
+	private static void submitSingleThirdPersonBloodStain(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		Identifier whiteTex,
+		int packedLight,
+		PlayerBodyBloodStain stain
+	) {
+		BodyZone zone = stain.zone();
+		float cx;
+		float cy;
+		float hx;
+		float hy;
+		float hz;
+		float eps;
+		switch (zone) {
+			case HEAD -> {
+				cx = 0.0f; cy = -0.25f; hx = 0.25f; hy = 0.25f; hz = 0.25f; eps = 0.036f;
+			}
+			case THORAX -> {
+				cx = 0.0f; cy = 0.20f; hx = 0.25f; hy = 0.20f; hz = 0.125f; eps = 0.022f;
+			}
+			case STOMACH -> {
+				cx = 0.0f; cy = 0.56f; hx = 0.25f; hy = 0.16f; hz = 0.125f; eps = 0.022f;
+			}
+			case LEFT_ARM -> {
+				cx = 0.0625f; cy = 0.25f; hx = 0.125f; hy = 0.375f; hz = 0.125f; eps = 0.022f;
+			}
+			case RIGHT_ARM -> {
+				cx = -0.0625f; cy = 0.25f; hx = 0.125f; hy = 0.375f; hz = 0.125f; eps = 0.022f;
+			}
+			case LEFT_LEG, RIGHT_LEG -> {
+				cx = 0.0f; cy = 0.375f; hx = 0.125f; hy = 0.375f; hz = 0.125f; eps = 0.022f;
+			}
+			default -> {
+				return;
+			}
+		}
+
+		float u = Math.clamp(stain.surfaceU(), 0.15f, 0.85f) - 0.5f;
+		float v = Math.clamp(stain.surfaceV(), 0.15f, 0.85f);
+		// In PlayerModel space, +Y points downward (v=0 bottom -> larger +Y, v=1 top -> smaller +Y).
+		float localY = cy + (0.5f - v) * (hy * 1.45f);
+		float soakW = Math.min((stain.heavy() || stain.isExit()) ? 0.16f : 0.125f, hx * 1.60f);
+		float soakH = Math.min((stain.heavy() || stain.isExit()) ? 0.17f : 0.135f, hy * 1.50f);
+		int side = stain.surfaceSide() & 3;
+		boolean isLeftLimb = zone == BodyZone.LEFT_ARM || zone == BodyZone.LEFT_LEG;
+
+		poseStack.pushPose();
+		model.root().translateAndRotate(poseStack);
+		switch (zone) {
+			case HEAD -> model.head.translateAndRotate(poseStack);
+			case THORAX, STOMACH -> model.body.translateAndRotate(poseStack);
+			case LEFT_ARM -> model.leftArm.translateAndRotate(poseStack);
+			case RIGHT_ARM -> model.rightArm.translateAndRotate(poseStack);
+			case LEFT_LEG -> model.leftLeg.translateAndRotate(poseStack);
+			case RIGHT_LEG -> model.rightLeg.translateAndRotate(poseStack);
+		}
+
+		final float fCx = cx;
+		final float fHx = hx;
+		final float fHz = hz;
+		final float fEps = eps;
+		final float fLocalY = localY;
+		final float fSoakW = soakW;
+		final float fSoakH = soakH;
+		final float fU = u;
+		final float fMaxY = cy + hy - 0.03f;
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityCutoutCull(whiteTex),
+			(pose, vc) -> {
+				Matrix4f mat = pose.pose();
+				Matrix3f normMat = pose.normal();
+				Vector3f p = new Vector3f();
+				Vector3f n = new Vector3f();
+				int seed = Float.floatToIntBits(fU * 47.0f + fLocalY * 83.0f) ^ (stain.isExit() ? 0x5A3C : 0x1F2E);
+				float jx = (((seed & 0xFF) / 255.0f) - 0.5f) * 0.028f;
+				float jy = ((((seed >>> 8) & 0xFF) / 255.0f) - 0.5f) * 0.024f;
+				if (side == 0 || side == 1) {
+					float zSign = side == 0 ? -1.0f : 1.0f;
+					// PlayerModel -X is player's right whereas damage.rs/surfaceU uses +X = right.
+					float sx = fCx + (side == 0 ? -fU : fU) * (fHx * 1.35f);
+					float zBase = zSign * (fHz + fEps);
+					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.4f, fLocalY + jy * 0.3f, zBase, zSign, fSoakW * 0.46f, fSoakH * 0.40f, 0.004f, 0xFF5A090D, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx - jx * 1.1f, Math.min(fMaxY, fLocalY + fSoakH * 0.16f + jy), zBase + zSign * 0.001f, zSign, fSoakW * 0.32f, fSoakH * 0.30f, 0.004f, 0xFF6B0A0F, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.2f, fLocalY, zBase + zSign * 0.003f, zSign, fSoakW * 0.26f, fSoakH * 0.24f, 0.004f, 0xFF8E0F15, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx, fLocalY, zBase + zSign * 0.005f, zSign, Math.min(0.015f, fSoakW * 0.12f), Math.min(0.015f, fSoakH * 0.12f), 0.004f, 0xFF280305, packedLight, p, n);
+					float drip1Y = Math.min(fMaxY, fLocalY + fSoakH * 0.52f);
+					float drip2Y = Math.min(fMaxY, fLocalY + fSoakH * 0.84f);
+					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.6f, drip1Y, zBase - zSign * 0.001f, zSign, Math.min(0.014f, fSoakW * 0.13f), Math.min(0.042f, fSoakH * 0.30f), 0.003f, 0xFF6B0A0F, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.8f, drip2Y, zBase - zSign * 0.0015f, zSign, Math.min(0.008f, fSoakW * 0.08f), Math.min(0.028f, fSoakH * 0.20f), 0.003f, 0xFF52080B, packedLight, p, n);
+				} else {
+					boolean plusX = (side == 2) == isLeftLimb;
+					float xSign = plusX ? 1.0f : -1.0f;
+					float sz = fU * (fHz * 1.35f);
+					float xBase = fCx + xSign * (fHx + fEps);
+					float wZ = Math.min(fSoakW, fHz * 1.55f);
+					emitFlatStainX(vc, mat, normMat, xBase, fLocalY + jy * 0.3f, sz + jx * 0.4f, xSign, wZ * 0.46f, fSoakH * 0.40f, 0.004f, 0xFF5A090D, packedLight, p, n);
+					emitFlatStainX(vc, mat, normMat, xBase + xSign * 0.001f, Math.min(fMaxY, fLocalY + fSoakH * 0.16f + jy), sz - jx * 1.1f, xSign, wZ * 0.32f, fSoakH * 0.30f, 0.004f, 0xFF6B0A0F, packedLight, p, n);
+					emitFlatStainX(vc, mat, normMat, xBase + xSign * 0.003f, fLocalY, sz + jx * 0.2f, xSign, wZ * 0.26f, fSoakH * 0.24f, 0.004f, 0xFF8E0F15, packedLight, p, n);
+					emitFlatStainX(vc, mat, normMat, xBase + xSign * 0.005f, fLocalY, sz, xSign, Math.min(0.015f, wZ * 0.12f), Math.min(0.015f, fSoakH * 0.12f), 0.004f, 0xFF280305, packedLight, p, n);
+					float drip1Y = Math.min(fMaxY, fLocalY + fSoakH * 0.52f);
+					emitFlatStainX(vc, mat, normMat, xBase - xSign * 0.001f, drip1Y, sz + jx * 0.6f, xSign, Math.min(0.014f, wZ * 0.13f), Math.min(0.042f, fSoakH * 0.30f), 0.003f, 0xFF6B0A0F, packedLight, p, n);
+				}
+			}
+		);
+		poseStack.popPose();
+	}
+
+	private static void emitFlatStainZ(
+		VertexConsumer vc, Matrix4f mat, Matrix3f normMat,
+		float x, float y, float z, float zSign,
+		float halfW, float halfH, float thick,
+		int argb, int light, Vector3f p, Vector3f n
+	) {
+		float z0 = zSign > 0.0f ? z - thick * 0.5f : z - thick;
+		float z1 = zSign > 0.0f ? z + thick : z + thick * 0.5f;
+		emitAxisBox(vc, mat, normMat, x - halfW, y - halfH, z0, x + halfW, y + halfH, z1, argb, light, p, n);
+	}
+
+	private static void emitFlatStainX(
+		VertexConsumer vc, Matrix4f mat, Matrix3f normMat,
+		float x, float y, float z, float xSign,
+		float halfZ, float halfH, float thick,
+		int argb, int light, Vector3f p, Vector3f n
+	) {
+		float x0 = xSign > 0.0f ? x - thick * 0.5f : x - thick;
+		float x1 = xSign > 0.0f ? x + thick : x + thick * 0.5f;
+		emitAxisBox(vc, mat, normMat, x0, y - halfH, z - halfZ, x1, y + halfH, z + halfZ, argb, light, p, n);
 	}
 
 	private static void submitThirdPersonBodyDressings(
@@ -1979,25 +2786,53 @@ public final class EquipmentWorldRenderer {
 		Map<String, Matrix4f> boneMats,
 		int packedLight
 	) {
-		collector.submitCustomGeometry(
+		boolean hasTranslucent = false;
+		for (GeoBone bone : assets.geo().bones()) {
+			if (MedicalAssetRegistry.isTranslucentMedicalBone(bone.name())
+				&& boneMats.containsKey(bone.name())
+				&& !bone.quads().isEmpty()) {
+				hasTranslucent = true;
+				break;
+			}
+		}
+		collector.order(0).submitCustomGeometry(
 			poseStack,
 			RenderTypes.entityCutoutCull(assets.textureId()),
-			(pose, vc) -> {
-				Matrix4f worldMat = new Matrix4f();
-				Matrix3f normMat = new Matrix3f();
-				Vector3f pos = new Vector3f();
-				Vector3f norm = new Vector3f();
-				for (GeoBone bone : assets.geo().bones()) {
-					Matrix4f bm = boneMats.get(bone.name());
-					if (bm == null || bone.quads().isEmpty()) {
-						continue;
-					}
-					worldMat.set(pose.pose()).mul(bm);
-					normMat.set(pose.normal()).mul(new Matrix3f(bm));
-					Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normMat, packedLight, 0xFFFFFFFF, pos, norm);
-				}
-			}
+			(pose, vc) -> emitMedicalGeoPass(pose, vc, assets.geo(), boneMats, packedLight, false)
 		);
+		if (hasTranslucent) {
+			collector.order(1).submitCustomGeometry(
+				poseStack,
+				RenderTypes.entityTranslucent(assets.textureId()),
+				(pose, vc) -> emitMedicalGeoPass(pose, vc, assets.geo(), boneMats, packedLight, true)
+			);
+		}
+	}
+
+	private static void emitMedicalGeoPass(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		GeoModel geo,
+		Map<String, Matrix4f> boneMats,
+		int packedLight,
+		boolean translucentOnly
+	) {
+		Matrix4f worldMat = new Matrix4f();
+		Matrix3f normMat = new Matrix3f();
+		Vector3f pos = new Vector3f();
+		Vector3f norm = new Vector3f();
+		for (GeoBone bone : geo.bones()) {
+			if (MedicalAssetRegistry.isTranslucentMedicalBone(bone.name()) != translucentOnly) {
+				continue;
+			}
+			Matrix4f bm = boneMats.get(bone.name());
+			if (bm == null || bone.quads().isEmpty()) {
+				continue;
+			}
+			worldMat.set(pose.pose()).mul(bm);
+			normMat.set(pose.normal()).mul(new Matrix3f(bm));
+			Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normMat, packedLight, 0xFFFFFFFF, pos, norm);
+		}
 	}
 
 	/**

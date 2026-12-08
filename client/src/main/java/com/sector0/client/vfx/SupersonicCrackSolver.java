@@ -279,17 +279,18 @@ public final class SupersonicCrackSolver {
 			if (nearCrack) {
 				float prox = Math.clamp(1.0f - (float) (distM / SMALL_ARMS_NEAR_CRACK_DIST_M), 0.0f, 1.0f);
 				float stanceScale = seatEnclosed ? ENCLOSED_FLINCH_SCALE : (prone ? PRONE_FLINCH_SCALE : 1.0f);
-				suppressionPulse = (seatEnclosed ? 0.10f : 1.0f) * (0.26f + 0.32f * prox);
-				float flinchMag = (0.45f + 0.80f * prox) * stanceScale;
-				// Roll away from the side the bullet passed on.
+				suppressionPulse = (seatEnclosed ? 0.12f : 1.0f) * (0.38f + 0.48f * prox);
+				float flinchMag = (0.85f + 1.45f * prox) * stanceScale;
+				// Roll away from the side the bullet passed on (sharp Tarkov-style involuntary flinch).
 				double crossY = dirZ * lx - dirX * lz;
 				float sideSign = crossY >= 0.0 ? 1.0f : -1.0f;
 				flinchRollDeg = sideSign * flinchMag;
-				flinchPitchDeg = -0.35f * flinchMag;
-				flinchTrauma = (0.045f + 0.055f * prox) * stanceScale;
+				flinchPitchDeg = -0.45f * flinchMag;
+				flinchTrauma = (0.065f + 0.085f * prox) * stanceScale;
 				earFlinch = !seatEnclosed && distM < SMALL_ARMS_EAR_FLINCH_DIST_M;
 				if (shakeController != null && flinchTrauma > 0.0f) {
 					shakeController.addTrauma(flinchTrauma);
+					shakeController.addFlinchKick(flinchPitchDeg, sideSign * flinchMag * 0.32f, flinchRollDeg, 0.26f);
 				}
 			}
 
@@ -359,42 +360,94 @@ public final class SupersonicCrackSolver {
 		Sector0AudioEngine audioEngine,
 		Minecraft client
 	) {
-		if (bullets == null || bullets.isEmpty()) {
+		return processSmallArmsBullets(
+			bullets, java.util.List.of(), localPlayerEntityId,
+			listenerX, listenerY, listenerZ, prone, seatEnclosed, shakeController, audioEngine, client
+		);
+	}
+
+	/**
+	 * Scans active client small-arms bullets plus short-range terminal segments (bullets that impacted on
+	 * the same tick they spawned), playing supersonic crack or subsonic Doppler whiz, pulsing Tarkov
+	 * suppression blur/vignette, and applying directional camera flinch.
+	 */
+	public int processSmallArmsBullets(
+		Collection<ActiveWeaponBullet> bullets,
+		Collection<ActiveWeaponBullet> terminalBullets,
+		int localPlayerEntityId,
+		double listenerX, double listenerY, double listenerZ,
+		boolean prone,
+		boolean seatEnclosed,
+		CameraShakeController shakeController,
+		Sector0AudioEngine audioEngine,
+		Minecraft client
+	) {
+		boolean noActive = bullets == null || bullets.isEmpty();
+		boolean noTerm = terminalBullets == null || terminalBullets.isEmpty();
+		if (noActive && noTerm) {
 			triggeredSmallArmsIds.clear();
 			return 0;
 		}
-		Set<Integer> activeIds = new HashSet<>(bullets.size());
+		Set<Integer> activeIds = new HashSet<>((bullets != null ? bullets.size() : 0) + (terminalBullets != null ? terminalBullets.size() : 0));
 		int fired = 0;
-		for (ActiveWeaponBullet b : bullets) {
-			int bid = b.bulletId();
-			activeIds.add(bid);
-			if (localPlayerEntityId != Integer.MIN_VALUE && b.shooterEntityId() == localPlayerEntityId && !b.hasBounced()) {
-				continue;
+		if (!noActive) {
+			for (ActiveWeaponBullet b : bullets) {
+				fired += evaluateAndDispatchBullet(
+					b, activeIds, localPlayerEntityId,
+					listenerX, listenerY, listenerZ, prone, seatEnclosed, shakeController, audioEngine, client
+				);
 			}
-			Optional<SmallArmsFlybyEvent> evOpt = evaluateSmallArmsFlyby(
-				bid,
-				b.prevX(), b.prevY(), b.prevZ(),
-				b.x(), b.y(), b.z(),
-				b.speedMps(),
-				b.caliberMm(),
-				listenerX, listenerY, listenerZ,
-				prone,
-				seatEnclosed,
-				shakeController
-			);
-			if (evOpt.isPresent()) {
-				SmallArmsFlybyEvent ev = evOpt.get();
-				if (ev.suppressionPulse() > 0.0f) {
-					WeaponShaderBridge.addSuppressionPulse(ev.suppressionPulse());
-				}
-				if (audioEngine != null) {
-					audioEngine.playSmallArmsFlyby(client, ev);
-				}
-				fired++;
+		}
+		if (!noTerm) {
+			for (ActiveWeaponBullet b : terminalBullets) {
+				fired += evaluateAndDispatchBullet(
+					b, activeIds, localPlayerEntityId,
+					listenerX, listenerY, listenerZ, prone, seatEnclosed, shakeController, audioEngine, client
+				);
 			}
 		}
 		triggeredSmallArmsIds.retainAll(activeIds);
 		return fired;
+	}
+
+	private int evaluateAndDispatchBullet(
+		ActiveWeaponBullet b,
+		Set<Integer> activeIds,
+		int localPlayerEntityId,
+		double listenerX, double listenerY, double listenerZ,
+		boolean prone,
+		boolean seatEnclosed,
+		CameraShakeController shakeController,
+		Sector0AudioEngine audioEngine,
+		Minecraft client
+	) {
+		int bid = b.bulletId();
+		activeIds.add(bid);
+		if (localPlayerEntityId != Integer.MIN_VALUE && b.shooterEntityId() == localPlayerEntityId && !b.hasBounced()) {
+			return 0;
+		}
+		Optional<SmallArmsFlybyEvent> evOpt = evaluateSmallArmsFlyby(
+			bid,
+			b.prevX(), b.prevY(), b.prevZ(),
+			b.x(), b.y(), b.z(),
+			b.speedMps(),
+			b.caliberMm(),
+			listenerX, listenerY, listenerZ,
+			prone,
+			seatEnclosed,
+			shakeController
+		);
+		if (evOpt.isPresent()) {
+			SmallArmsFlybyEvent ev = evOpt.get();
+			if (ev.suppressionPulse() > 0.0f) {
+				WeaponShaderBridge.addSuppressionPulse(ev.suppressionPulse());
+			}
+			if (audioEngine != null) {
+				audioEngine.playSmallArmsFlyby(client, ev);
+			}
+			return 1;
+		}
+		return 0;
 	}
 
 	/**

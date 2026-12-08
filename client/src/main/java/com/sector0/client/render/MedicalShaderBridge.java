@@ -57,8 +57,62 @@ public final class MedicalShaderBridge {
 	private static final Set<GpuBuffer> OWNED_RING_BUFFERS = Collections.newSetFromMap(new IdentityHashMap<>());
 	private static MedicalFxUniforms currentFrameUniforms = MedicalFxUniforms.INACTIVE;
 	private static boolean frameUploaded;
+	private static float hitFlash01;
+	private static final float HIT_FLASH_DECAY_PER_S = 1.65f;
 
 	private MedicalShaderBridge() {
+	}
+
+	/**
+	 * Triggers a Tarkov-style visceral hit-on-player impact flash (instant crimson vignette + radial blur
+	 * + tunnel pulse) even when HP stays above 65% or painkillers are active.
+	 */
+	public static void triggerHitFlash(float severity01) {
+		if (!Float.isFinite(severity01) || severity01 <= 0.0f) {
+			return;
+		}
+		hitFlash01 = Math.clamp(Math.max(hitFlash01, severity01), 0.0f, 1.0f);
+	}
+
+	public static float hitFlash01() {
+		return hitFlash01;
+	}
+
+	public static void tickHitFlash(float dtS) {
+		if (!Float.isFinite(dtS) || dtS <= 0.0f || hitFlash01 <= 0.0f) {
+			return;
+		}
+		hitFlash01 = Math.max(0.0f, hitFlash01 - HIT_FLASH_DECAY_PER_S * dtS);
+		if (hitFlash01 < 0.002f) {
+			hitFlash01 = 0.0f;
+		}
+	}
+
+	public static void resetHitFlash() {
+		hitFlash01 = 0.0f;
+	}
+
+	/**
+	 * Pure combiner folding decaying incoming-hit flash into the 32-byte {@link MedicalFxUniforms} UBO.
+	 */
+	public static MedicalFxUniforms applyHitFlash(MedicalFxUniforms base, float flash01) {
+		if (base == null) {
+			base = MedicalFxUniforms.INACTIVE;
+		}
+		float f = Float.isFinite(flash01) ? Math.clamp(flash01, 0.0f, 1.0f) : 0.0f;
+		if (f <= 0.005f) {
+			return base;
+		}
+		return new MedicalFxUniforms(
+			Math.max(base.lowHp01(), f * 0.85f),
+			Math.max(base.tunnel01(), f * 0.62f),
+			Math.max(base.pain01(), f * 0.92f),
+			base.painkiller01(),
+			base.nausea01(),
+			base.adrenaline01(),
+			base.tintScale(),
+			base.timeSec()
+		);
 	}
 
 	/**
@@ -86,7 +140,7 @@ public final class MedicalShaderBridge {
 		float exhaustion01 = Math.clamp((20.0f - finite(state.energy())) / 20.0f, 0.0f, 1.0f);
 		float pain01 = Math.clamp(finite(state.effectivePain01()), 0.0f, 1.0f);
 		float tunnel01 = Math.clamp(
-			lowHp01 * 0.78f + pain01 * 0.25f + dehydration01 * 0.35f + exhaustion01 * 0.35f,
+			lowHp01 * 0.78f + pain01 * 0.44f + dehydration01 * 0.35f + exhaustion01 * 0.35f,
 			0.0f, 1.0f
 		);
 		float painkiller01 = state.painkillerS() > 0.0f
@@ -110,7 +164,7 @@ public final class MedicalShaderBridge {
 		boolean flirOrNvgActive
 	) {
 		float tSec = (float) ((System.nanoTime() & 0x3FFF_FFFF_FFFFL) * 1e-9);
-		currentFrameUniforms = computeFxUniforms(state, flirOrNvgActive, tSec);
+		currentFrameUniforms = applyHitFlash(computeFxUniforms(state, flirOrNvgActive, tSec), hitFlash01);
 		frameUploaded = false;
 		if (!currentFrameUniforms.isActive()) {
 			return null;
@@ -163,6 +217,7 @@ public final class MedicalShaderBridge {
 		OWNED_RING_BUFFERS.clear();
 		currentFrameUniforms = MedicalFxUniforms.INACTIVE;
 		frameUploaded = false;
+		hitFlash01 = 0.0f;
 	}
 
 	private static void uploadToBuffer(GpuBuffer buffer, MedicalFxUniforms u) {

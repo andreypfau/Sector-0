@@ -37,8 +37,8 @@ public final class WeaponShaderBridge {
 	public static final float ACTIVE_EPS = 0.002f;
 
 	private static final int RING_BUFFER_USAGE = 130; // USAGE_UNIFORM (128) | USAGE_MAP_WRITE (2)
-	private static final float SUPPRESSION_DECAY_PER_S = 1.9f;
-	private static final float MAX_SUPPRESSION = 0.85f;
+	private static final float SUPPRESSION_DECAY_PER_S = 0.65f;
+	private static final float MAX_SUPPRESSION = 0.95f;
 
 	public record WeaponFxUniforms(
 		float glareIntensity,
@@ -185,8 +185,8 @@ public final class WeaponShaderBridge {
 			glareScreenV = Math.clamp(targetScreenV, -0.25f, 1.25f);
 		}
 		nvgActiveFlag = nvgActive;
-		heatShimmer01 = (heat01 > 0.50f && adsProgress01 > 0.35f)
-			? Math.clamp((heat01 - 0.50f) / 0.50f, 0.0f, 1.0f) * adsProgress01
+		heatShimmer01 = (heat01 > 0.34f && adsProgress01 > 0.25f)
+			? Math.clamp((heat01 - 0.34f) / 0.66f, 0.0f, 1.0f) * adsProgress01
 			: 0.0f;
 		scopeVignette01 = Float.isFinite(scopeVig01) ? Math.clamp(scopeVig01, 0.0f, 1.0f) : 0.0f;
 		scopeEyeOffX = Float.isFinite(eyeOffX) ? Math.clamp(eyeOffX, -0.18f, 0.18f) : 0.0f;

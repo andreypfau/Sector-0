@@ -54,6 +54,7 @@ import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.ActiveWeaponBullet;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.FiberFilamentRenderer;
@@ -78,9 +79,12 @@ import com.sector0.client.vfx.SupersonicCrackSolver;
 import com.sector0.client.weapon.WeaponAssetRegistry;
 import com.sector0.client.weapon.WeaponCalloutRenderer;
 import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponClientState.WeaponFoleyCue;
 import com.sector0.client.weapon.WeaponShaderBridge;
+import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
 import com.sector0.client.weapon.WeaponSpecLoader.EffectiveWeaponStats;
 import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
+import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
 import com.sector0.client.weapon.ui.MagPackingPipRenderer;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -95,9 +99,11 @@ import java.util.function.IntConsumer;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback;
 import net.fabricmc.fabric.api.client.rendering.v1.PictureInPictureRendererRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.fabricmc.fabric.api.creativetab.v1.FabricCreativeModeTab;
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.player.AbstractClientPlayer;
@@ -110,6 +116,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.PlayerModelType;
 import net.minecraft.world.entity.player.PlayerSkin;
 import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -190,6 +197,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static float lastTrackedVelY;
 	private static float lastTrackedVelZ;
 	private static final Set<Integer> DETACHED_TURRET_SHAKE_SEEN = new HashSet<>();
+	private static float barrelWispAccumS;
+	private static float lastTrackedLocalHp = -1.0f;
+	private static int hitFlinchParity = 1;
 
 	public static ClientWorldState worldState() {
 		return WORLD_STATE;
@@ -539,6 +549,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		PictureInPictureRendererRegistry.register(ctx -> new MagPackingPipRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
 		WeaponCalloutRenderer.register();
+		registerWeaponAmmoTooltips();
 		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
 		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);
 		WORLD_STATE.addClearListener(() -> {
@@ -577,6 +588,11 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
 		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);
 		WORLD_STATE.addClearListener(WeaponShaderBridge::reset);
+		WORLD_STATE.addClearListener(() -> {
+			MedicalShaderBridge.resetHitFlash();
+			barrelWispAccumS = 0.0f;
+			lastTrackedLocalHp = -1.0f;
+		});
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageRadio);
@@ -595,8 +611,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				EquipmentWorldRenderer.tickEffects(0.05f, solidQuery);
 				MEDICAL_CLIENT_STATE.syncFromWorld(WORLD_STATE, System.currentTimeMillis());
 				tickLocalWeaponTimers(client);
-				processWeaponVfxEvents(client, solidQuery);
+				java.util.List<ActiveWeaponBullet> terminalBullets = WORLD_STATE.drainPendingTerminalWeaponBullets();
+				processWeaponVfxEvents(client, solidQuery, terminalBullets);
 				WeaponShaderBridge.tick(0.05f);
+				MedicalShaderBridge.tickHitFlash(0.05f);
 				syncLivePlayerRagdollsAndDeathScreen(client);
 				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				PARTICLE_EMITTER.tick(client.level);
@@ -627,6 +645,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 					);
 					SupersonicCrackSolver.shared().processSmallArmsBullets(
 						WORLD_STATE.activeWeaponBullets(),
+						terminalBullets,
 						localPlayerId,
 						listenerPos[0], listenerPos[1], listenerPos[2],
 						localProne,
@@ -684,17 +703,112 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		float horizSpeedMps = (float) Math.hypot(dm.x, dm.z) * 20.0f;
 		boolean inRain = client.level != null && client.level.isRainingAt(client.player.blockPosition());
 		boolean inWater = client.player.isInWater();
+		if (!ws.isRenderFrameDriven(System.nanoTime())) {
+			float vx = (float) dm.x * 20.0f;
+			float vy = (float) dm.y * 20.0f;
+			float vz = (float) dm.z * 20.0f;
+			float yawRad = (float) Math.toRadians(client.player.getYRot());
+			float fwdX = -(float) Math.sin(yawRad);
+			float fwdZ = (float) Math.cos(yawRad);
+			float rightX = -(float) Math.cos(yawRad);
+			float rightZ = -(float) Math.sin(yawRad);
+			boolean sprintPose = ws.isSprintActive() && !ws.isCustomizeMode() && ws.adsProgress01() < 0.15f && !ws.isReloading();
+			ws.physics().stepMovementKinematics(
+				0.05f, sprintPose, ws.isLocalCrawling(),
+				vx * rightX + vz * rightZ, vx * fwdX + vz * fwdZ, vy, client.player.onGround()
+			);
+		}
 		ws.stepVisualTimers(0.05f, adsTimeMult, medAdsMult, horizSpeedMps, inRain, inWater);
 
-		// Overheated rifle barrel wisps (heat01 > 0.35 after sustained firing)
-		if (ws.isHoldingFirearm() && ws.heat01() > 0.35f && ws.hasLastMuzzleTransform()
-			&& (System.currentTimeMillis() / 160L) % 2L == 0L) {
-			double[] mp = ws.lastMuzzleWorldPos();
-			MUZZLE_BLAST_POOL.spawnBarrelOverheatWisp(mp[0], mp[1] + 0.02, mp[2], ws.heat01());
+		// Drain phase-timed reload, bolt-lock, fire-selector, and tactical-device foley audio cues.
+		for (WeaponFoleyCue cue : ws.drainPendingFoleyCues()) {
+			net.minecraft.sounds.SoundEvent sfx = switch (cue.kind()) {
+				case WeaponClientState.FOLEY_MAG_OUT -> Sector0AudioEngine.WEAPON_MAG_OUT;
+				case WeaponClientState.FOLEY_MAG_IN -> Sector0AudioEngine.WEAPON_MAG_IN;
+				case WeaponClientState.FOLEY_AK_BOLT_RACK -> Sector0AudioEngine.WEAPON_AK_BOLT_RACK;
+				case WeaponClientState.FOLEY_M4_BOLT_RELEASE -> Sector0AudioEngine.WEAPON_M4_BOLT_RELEASE;
+				case WeaponClientState.FOLEY_BOLT_LOCK_M4 -> Sector0AudioEngine.WEAPON_BOLT_LOCK_M4;
+				case WeaponClientState.FOLEY_SELECTOR_CLICK -> Sector0AudioEngine.WEAPON_SELECTOR_CLICK;
+				case WeaponClientState.FOLEY_TACTICAL_SWITCH -> Sector0AudioEngine.WEAPON_TACTICAL_SWITCH;
+				default -> null;
+			};
+			if (sfx != null) {
+				float vol = (cue.kind() == WeaponClientState.FOLEY_SELECTOR_CLICK
+					|| cue.kind() == WeaponClientState.FOLEY_TACTICAL_SWITCH) ? 0.72f : 0.92f;
+				AUDIO_ENGINE.playWeaponFoley(client, sfx, vol, cue.isM4() ? 1.03f : 0.98f);
+			}
+		}
+
+		// Surface server reload rejection hints ("Нет запасного магазина" / "Обойма уже полная").
+		String rejectToast = ws.consumePendingRejectToast();
+		if (rejectToast != null && !rejectToast.isEmpty()) {
+			ws.showToast(rejectToast, 0xFFE5B44B, System.currentTimeMillis());
+		}
+
+		// Smooth barrel heat smoke wisps starting at heat01 > 0.18 with cadence ramping up as barrel gets hotter.
+		if (ws.isHoldingFirearm() && ws.heat01() > 0.18f && ws.hasLastMuzzleTransform()) {
+			barrelWispAccumS += 0.05f;
+			float intervalS = Math.clamp(0.46f - 0.36f * ws.heat01(), 0.10f, 0.46f);
+			if (barrelWispAccumS >= intervalS) {
+				barrelWispAccumS = 0.0f;
+				double[] mp = ws.lastMuzzleWorldPos();
+				MUZZLE_BLAST_POOL.spawnBarrelOverheatWisp(mp[0], mp[1] + 0.02, mp[2], ws.heat01());
+			}
+		} else {
+			barrelWispAccumS = 0.0f;
 		}
 	}
 
-	private static void processWeaponVfxEvents(Minecraft client, LevelSolidBlockQuery solidQuery) {
+	private static void registerWeaponAmmoTooltips() {
+		ItemTooltipCallback.EVENT.register((stack, ctx, flag, lines) -> {
+			if (stack == null || stack.isEmpty() || lines == null) {
+				return;
+			}
+			String itemId = WeaponAssetRegistry.resolveHeldItemId(stack).orElse("");
+			if (itemId.isEmpty()) {
+				return;
+			}
+			WeaponCatalog catalog = WEAPON_ASSET_REGISTRY.catalog();
+			if (WeaponAssetRegistry.isMagazineId(itemId)) {
+				byte[] rounds = WeaponAssetRegistry.readMagRounds(stack);
+				int cap = catalog.attachment(itemId).map(m -> m.capacity()).orElse(30);
+				String topAmmo = rounds.length > 0
+					? " • " + WeaponAssetRegistry.ammoShortNameRu(rounds[rounds.length - 1] & 0xFF)
+					: "";
+				ChatFormatting col = rounds.length == 0
+					? ChatFormatting.RED
+					: (rounds.length >= cap ? ChatFormatting.GREEN : ChatFormatting.YELLOW);
+				lines.add(Component.literal("Патроны: " + rounds.length + " / " + cap + topAmmo).withStyle(col));
+			} else if (WeaponAssetRegistry.isAmmoBoxId(itemId)) {
+				int count = WeaponAssetRegistry.readAmmoBoxCount(stack);
+				int ammoId = WeaponAssetRegistry.readAmmoBoxAmmoId(stack);
+				int cap = catalog.ammoBox(itemId).map(b -> b.capacity()).orElse(30);
+				String ammoName = ammoId > 0 ? " • " + WeaponAssetRegistry.ammoShortNameRu(ammoId) : "";
+				ChatFormatting col = count <= 0 ? ChatFormatting.RED : ChatFormatting.GOLD;
+				lines.add(Component.literal("В пачке: " + count + " / " + cap + ammoName).withStyle(col));
+			} else if (catalog.weapon(itemId).isPresent()) {
+				String[] atts = WeaponAssetRegistry.readWeaponAttachmentsFromNbt(stack, catalog);
+				String magId = atts.length > AttachSlotKind.MAG.ordinal() ? atts[AttachSlotKind.MAG.ordinal()] : "";
+				int chamber = WeaponAssetRegistry.readWeaponChamberAmmoId(stack);
+				if (magId != null && !magId.isEmpty()) {
+					byte[] rounds = WeaponAssetRegistry.readMagRounds(stack);
+					int cap = catalog.attachment(magId).map(m -> m.capacity()).orElse(30);
+					String extra = chamber > 0 ? " (+1 в стволе)" : "";
+					lines.add(Component.literal("Магазин: " + rounds.length + " / " + cap + extra).withStyle(ChatFormatting.GRAY));
+				} else if (chamber > 0) {
+					lines.add(Component.literal("Без магазина (+1 в стволе)").withStyle(ChatFormatting.YELLOW));
+				} else {
+					lines.add(Component.literal("Без магазина").withStyle(ChatFormatting.RED));
+				}
+			}
+		});
+	}
+
+	private static void processWeaponVfxEvents(
+		Minecraft client,
+		LevelSolidBlockQuery solidQuery,
+		java.util.List<ActiveWeaponBullet> terminalBullets
+	) {
 		int localId = client.player != null ? client.player.getId() : Integer.MIN_VALUE;
 		WeaponClientState ws = WORLD_STATE.weaponState();
 		for (WeaponShotBroadcast shot : WORLD_STATE.drainPendingWeaponShots()) {
@@ -724,8 +838,38 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			}
 			SHELL_CASING_POOL.spawnRifleCasing(ex, ey, ez, vel[0], vel[1], vel[2], isM4);
 		}
+		for (ActiveWeaponBullet tb : terminalBullets) {
+			double dx = tb.x() - tb.prevX();
+			double dy = tb.y() - tb.prevY();
+			double dz = tb.z() - tb.prevZ();
+			if (dx * dx + dy * dy + dz * dz >= 0.0625) {
+				MUZZLE_BLAST_POOL.spawnSmallArmsVaporTrail(
+					tb.prevX(), tb.prevY(), tb.prevZ(),
+					tb.x(), tb.y(), tb.z(),
+					tb.isTracer(), tb.ammoId()
+				);
+			}
+		}
 		for (WeaponBulletImpact impact : WORLD_STATE.drainPendingWeaponImpacts()) {
 			MUZZLE_BLAST_POOL.onWeaponBulletImpact(impact, solidQuery);
+			if (impact.materialClass() == 8) {
+				double[] pos = impact.pos();
+				float[] norm = impact.normal();
+				double[] exitPos = impact.exitPos().orElse(null);
+				boolean stampedNpc = RAGDOLL_NPC_MANAGER.recordFleshBulletImpact(
+					pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], exitPos
+				);
+				if (!stampedNpc) {
+					boolean stampedPlayer = EquipmentWorldRenderer.recordPlayerFleshImpact(
+						client, pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], exitPos
+					);
+					if (!stampedPlayer) {
+						HUMANOID_RAGDOLL_SOLVER.recordFleshBulletImpact(
+							pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], exitPos != null
+						);
+					}
+				}
+			}
 		}
 		for (WeaponBulletBounce bounce : WORLD_STATE.drainPendingWeaponBounces()) {
 			MUZZLE_BLAST_POOL.onWeaponBulletBounce(bounce);
@@ -886,11 +1030,35 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				}
 			}
 			case MedicalDetailedState det -> {
-				if (det.entityId() == WORLD_STATE.localPlayerEntityId() && det.lifeState() != LifeStateKind.ALIVE) {
-					MICROPHONE_CAPTURE.setTransmitting(false);
-					RADIO_CLIENT_STATE.setLocalPttHeld(false);
+				if (det.entityId() == WORLD_STATE.localPlayerEntityId()) {
+					float newHp = MedicalClientState.totalHp(det.zones());
 					if (det.lifeState() == LifeStateKind.DEAD) {
-						RADIO_UDP_CLIENT.disconnect();
+						lastTrackedLocalHp = -1.0f;
+					} else {
+						if (lastTrackedLocalHp > 0.0f) {
+							float drop = lastTrackedLocalHp - newHp;
+							if (drop >= 2.0f) {
+								float sev = Math.clamp(0.35f + drop / 65.0f, 0.35f, 1.0f);
+								hitFlinchParity = -hitFlinchParity;
+								MedicalShaderBridge.triggerHitFlash(sev);
+								WeaponShaderBridge.addSuppressionPulse(sev * 0.45f);
+								CAMERA_SHAKE.addTrauma(0.18f * sev);
+								CAMERA_SHAKE.addFlinchKick(
+									-1.75f * sev,
+									hitFlinchParity * 1.45f * sev,
+									hitFlinchParity * 3.25f * sev,
+									0.32f
+								);
+							}
+						}
+						lastTrackedLocalHp = newHp;
+					}
+					if (det.lifeState() != LifeStateKind.ALIVE) {
+						MICROPHONE_CAPTURE.setTransmitting(false);
+						RADIO_CLIENT_STATE.setLocalPttHeld(false);
+						if (det.lifeState() == LifeStateKind.DEAD) {
+							RADIO_UDP_CLIENT.disconnect();
+						}
 					}
 				}
 			}

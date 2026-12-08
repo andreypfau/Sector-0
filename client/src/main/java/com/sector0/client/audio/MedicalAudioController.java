@@ -78,7 +78,10 @@ public final class MedicalAudioController {
 	private float heartbeatTimerS;
 	private float breathTimerS;
 	private float groanTimerS;
+	private float groanCooldownS;
+	private float prevEffectivePain01;
 	private float limpGruntTimerS;
+	private int groanVariationSeq;
 
 	public static float computeHeartbeatBpm(float totalHp, float maxHp, float pain01, float adrenalineS) {
 		float safeMax = (Float.isFinite(maxHp) && maxHp > 1.0f) ? maxHp : 440.0f;
@@ -130,17 +133,18 @@ public final class MedicalAudioController {
 			lastCoughSeq = det.coughEventSeq();
 		}
 
-		// 2) Heartbeat cadence when total HP < 55%, adrenaline active, or Downed
+		// 2) Heartbeat cadence when total HP < 70%, sharp pain, adrenaline active, or Downed
 		float totalHp = MedicalClientState.totalHp(det.zones());
 		float maxHp = MedicalClientState.totalMaxHp(det.zones());
 		float hpFrac = totalHp / Math.max(1.0f, maxHp);
-		if (hpFrac < 0.55f || det.adrenalineS() > 0.0f || det.lifeState() == LifeStateKind.DOWNED) {
-			float bpm = computeHeartbeatBpm(totalHp, maxHp, det.effectivePain01(), det.adrenalineS());
+		float pain = Float.isFinite(det.effectivePain01()) ? Math.clamp(det.effectivePain01(), 0.0f, 1.0f) : 0.0f;
+		if (hpFrac < 0.70f || pain >= 0.38f || det.adrenalineS() > 0.0f || det.lifeState() == LifeStateKind.DOWNED) {
+			float bpm = computeHeartbeatBpm(totalHp, maxHp, pain, det.adrenalineS());
 			float intervalS = Math.max(0.42f, 60.0f / bpm * 2.0f);
 			heartbeatTimerS += dt;
 			if (heartbeatTimerS >= intervalS) {
 				heartbeatTimerS = 0.0f;
-				float vol = Math.clamp((1.0f - hpFrac) * 0.75f + (det.adrenalineS() > 0.0f ? 0.35f : 0.0f), 0.18f, 0.85f);
+				float vol = Math.clamp((1.0f - hpFrac) * 0.72f + pain * 0.34f + (det.adrenalineS() > 0.0f ? 0.35f : 0.0f), 0.22f, 0.88f);
 				float pitch = Math.clamp(0.85f + (bpm - 65.0f) / 160.0f, 0.85f, 1.35f);
 				playTactileFx(VOICE_HEARTBEAT, vol, pitch);
 			}
@@ -148,36 +152,53 @@ public final class MedicalAudioController {
 			heartbeatTimerS = 0.0f;
 		}
 
-		// 3) Heavy breathing when low HP, dehydrated, or exhausted
-		if (hpFrac < 0.45f || det.energy() < 20.0f || det.hydration() < 20.0f) {
+		// 3) Ragged heavy breathing when injured, in pain, dehydrated, or exhausted
+		if (hpFrac < 0.65f || pain >= 0.35f || det.energy() < 25.0f || det.hydration() < 25.0f) {
 			breathTimerS += dt;
-			if (breathTimerS >= 2.8f) {
+			float breathInterval = Math.clamp(3.1f - pain * 0.7f, 2.2f, 3.1f);
+			if (breathTimerS >= breathInterval) {
 				breathTimerS = 0.0f;
-				playTactileFx(VOICE_HEAVY_BREATH, 0.48f * duck, 1.0f);
+				float bVol = Math.clamp((0.48f + pain * 0.28f + (1.0f - hpFrac) * 0.22f) * duck, 0.45f, 0.88f);
+				playTactileFx(VOICE_HEAVY_BREATH, bVol, 1.0f);
 			}
 		} else {
 			breathTimerS = 0.0f;
 		}
 
-		// 4) Periodic pain groans when unsuppressed pain is high
-		if (det.effectivePain01() >= 0.45f) {
+		// 4) Immediate pain-spike reaction groan + natural periodic pain groans (silenced by painkillers!)
+		groanCooldownS = Math.max(0.0f, groanCooldownS - dt);
+		boolean painSpiked = pain >= 0.18f && (pain - prevEffectivePain01) >= 0.12f;
+		if (painSpiked && groanCooldownS <= 0.0f) {
+			groanCooldownS = 2.0f;
+			groanTimerS = 0.0f;
+			float pitch = 0.96f + ((groanVariationSeq++ % 3) * 0.04f);
+			float vol = Math.clamp((0.72f + pain * 0.28f) * duck, 0.62f, 1.0f);
+			playTactileFx(VOICE_PAIN_GROAN, vol, pitch);
+		} else if (pain >= 0.20f) {
+			float interval = Math.clamp(6.8f - pain * 3.8f, 2.8f, 5.8f);
+			if (prevEffectivePain01 < 0.20f && groanCooldownS <= 0.0f) {
+				groanTimerS = Math.max(groanTimerS, interval - 1.4f);
+			}
 			groanTimerS += dt;
-			float interval = Math.max(3.5f, 9.0f - det.effectivePain01() * 5.0f);
-			if (groanTimerS >= interval) {
+			if (groanTimerS >= interval && groanCooldownS <= 0.0f) {
 				groanTimerS = 0.0f;
-				playTactileFx(VOICE_PAIN_GROAN, (0.45f + det.effectivePain01() * 0.35f) * duck, 1.0f);
+				groanCooldownS = 1.8f;
+				float pitch = 0.96f + ((groanVariationSeq++ % 3) * 0.04f);
+				float vol = Math.clamp((0.64f + pain * 0.34f) * duck, 0.56f, 0.98f);
+				playTactileFx(VOICE_PAIN_GROAN, vol, pitch);
 			}
 		} else {
 			groanTimerS = 0.0f;
 		}
+		prevEffectivePain01 = pain;
 
 		// 5) Limp step grunt while walking on broken leg(s) without strong painkiller
 		boolean pkSuppressed = det.painkillerStrength() >= 0.70f || det.adrenalineS() > 0.0f;
 		if (det.limpMode() > 0 && !pkSuppressed && client.player.walkAnimation.speed(1.0f) > 0.15f) {
 			limpGruntTimerS += dt;
-			if (limpGruntTimerS >= 1.65f) {
+			if (limpGruntTimerS >= 1.35f) {
 				limpGruntTimerS = 0.0f;
-				playTactileFx(VOICE_LIMP_GRUNT, 0.55f * duck, 1.0f);
+				playTactileFx(VOICE_LIMP_GRUNT, 0.76f * duck, 1.0f);
 			}
 		} else {
 			limpGruntTimerS = 0.0f;
@@ -190,7 +211,10 @@ public final class MedicalAudioController {
 		heartbeatTimerS = 0.0f;
 		breathTimerS = 0.0f;
 		groanTimerS = 0.0f;
+		groanCooldownS = 0.0f;
+		prevEffectivePain01 = 0.0f;
 		limpGruntTimerS = 0.0f;
+		groanVariationSeq = 0;
 	}
 
 	private static SoundEvent soundEvent(String path) {

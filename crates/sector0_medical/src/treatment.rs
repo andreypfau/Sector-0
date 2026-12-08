@@ -11,7 +11,7 @@ use crate::zones::{
 
 const MIN_STEP_DWELL_WRAP_S: f32 = 0.35;
 const MIN_STEP_DWELL_PLASTER_S: f32 = 1.05;
-const MIN_STEP_DWELL_IFAK_TICK_S: f32 = 0.35;
+const MIN_STEP_DWELL_IFAK_TICK_S: f32 = 0.30;
 const MIN_STEP_DWELL_QUICK_DRUG_S: f32 = 0.25;
 const IFAK_HEAL_PER_TICK: f32 = 15.0;
 const IFAK_REVIVE_TOTAL_CHARGE: u16 = 60;
@@ -365,16 +365,16 @@ fn classify_session_mode(
             Ok((SessionMode::SplintFracture, straps))
         }
         MedItemKind::IfakMedkit => {
-            // 1. Revive Downed target on vital zone once all bleeds are stopped.
+            // 1. Hemostatic tamponade for HeavyBleed on Head/Thorax/Stomach (works on both Alive and Downed).
+            if !zone.is_limb() && z.has_wound(WoundKind::HeavyBleed) {
+                return Ok((SessionMode::IfakTorsoTamponade, 3));
+            }
+            // 2. Revive Downed target on vital zone once all bleeds are stopped.
             if matches!(target_state.life_state, LifeState::Downed { .. }) {
                 if !zone.is_vital() || target_state.any_bleeding() {
                     return Err(SessionRejectReason::InvalidItemOrTarget);
                 }
                 return Ok((SessionMode::IfakReviveDowned, 4));
-            }
-            // 2. Hemostatic tamponade for HeavyBleed on Head/Thorax/Stomach.
-            if !zone.is_limb() && z.has_wound(WoundKind::HeavyBleed) {
-                return Ok((SessionMode::IfakTorsoTamponade, 3));
             }
             // 3. Standard HP & burn healing (requires hp > 0 and no active bleeds on zone).
             if z.hp <= 0.0 || z.bleeding {
