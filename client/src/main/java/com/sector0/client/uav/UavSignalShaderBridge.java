@@ -65,6 +65,31 @@ public final class UavSignalShaderBridge {
 	) {
 	}
 
+	public record BaselineSignalParams(
+		float scanlineStrength,
+		float vignetteStrength,
+		float compressionFloor
+	) {
+	}
+
+	public static BaselineSignalParams computeBaselineDigitalParams(int signalMode, float linkQ) {
+		float safeLink = clamp01(linkQ);
+		float bad = 1.0f - safeLink;
+		return switch (signalMode) {
+			case SIGNAL_ANALOG_FPV -> new BaselineSignalParams(
+				0.11f + bad * 0.21f,
+				0.18f + bad * 0.24f,
+				0.35f + bad * 0.65f
+			);
+			case SIGNAL_DIGITAL_HD, SIGNAL_LANCET_CAM -> new BaselineSignalParams(
+				0.055f + bad * 0.125f,
+				0.20f + bad * 0.16f,
+				0.28f + bad * 0.72f
+			);
+			default -> new BaselineSignalParams(0.0f, 0.0f, 0.0f);
+		};
+	}
+
 	private static MappableRingBuffer ringBuffer;
 	private static final Set<GpuBuffer> OWNED_RING_BUFFERS = Collections.newSetFromMap(new IdentityHashMap<>());
 	private static boolean frameUploaded;
@@ -94,7 +119,7 @@ public final class UavSignalShaderBridge {
 		float safeTime = finiteOr(timeSec, 0.0f);
 		float safeFlir = clamp01(flirFeed01);
 		float safeThermal = clamp01(thermalGain);
-		float safeReserved = finiteOr(reserved, 0.0f);
+		float safeReserved = clamp01(reserved);
 
 		if (finiteOr(fiberFlag, 0.0f) > 0.5f) {
 			return new SignalUniformData(
@@ -207,12 +232,7 @@ public final class UavSignalShaderBridge {
 			? (float) ((timeSec * (1.15 + 2.35 * bad)) % 1.0)
 			: 0.0f;
 		float freezeHold01 = linkQ < 0.05f ? 1.0f : 0.0f;
-		float scanlineStr = mode == SIGNAL_ANALOG_FPV
-			? (0.08f + bad * 0.22f)
-			: (0.04f + bad * 0.14f);
-		float vignetteStr = mode == SIGNAL_ANALOG_FPV
-			? (0.16f + bad * 0.24f)
-			: (0.14f + bad * 0.18f);
+		BaselineSignalParams baseline = computeBaselineDigitalParams(mode, linkQ);
 
 		return sanitizeUniformData(
 			mode,
@@ -222,11 +242,11 @@ public final class UavSignalShaderBridge {
 			rollPhase,
 			freezeHold01,
 			flirActive ? 1.0f : 0.0f,
-			scanlineStr,
+			baseline.scanlineStrength(),
 			timeSec,
-			vignetteStr,
+			baseline.vignetteStrength(),
 			flirActive ? 1.0f : 0.0f,
-			0.0f
+			baseline.compressionFloor()
 		);
 	}
 

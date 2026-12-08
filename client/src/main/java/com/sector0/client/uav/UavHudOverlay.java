@@ -9,6 +9,7 @@ import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
 import com.sector0.client.protocol.Sector0Messages.LaserSpotBlip;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
+import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
 import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
@@ -43,7 +44,29 @@ public final class UavHudOverlay {
 	public static final float MAVIC_AIRBURST_MIN_AGL_M = 66.0f;
 	public static final float MAVIC_AIRBURST_MAX_AGL_M = 78.0f;
 	public static final float GRAVITY_MPS2 = 9.81f;
+	public static final int HUD_SAFE_MARGIN = 4;
+	public static final int FPV_STICK_BOX_SIZE = 36;
+	public static final int FPV_STICK_DOT_SIZE = 4;
 	private static final float FALLBACK_DRAG_TIME_FACTOR = 1.03f;
+	private static final float MAVIC_NOMINAL_BATTERY_S = 180.0f;
+	private static final int VIEWFINDER_BRACKET = 0x66DCEAF4;
+
+	public record HudRect(int x, int y, int w, int h) {
+		public int right() {
+			return x + w;
+		}
+
+		public int bottom() {
+			return y + h;
+		}
+	}
+
+	public record MavicTopBarLayout(
+		HudRect leftStatus,
+		HudRect centerCompass,
+		HudRect rightPowerLink
+	) {
+	}
 
 	private static final int PILL_BG = 0x7A080D12;
 	private static final int PILL_WARN_BG = 0x9C240B0D;
@@ -210,6 +233,113 @@ public final class UavHudOverlay {
 		return "EW ACTIVE " + radius + "m";
 	}
 
+	public static int clampHudX(int x, int width, int screenW) {
+		int maxX = Math.max(HUD_SAFE_MARGIN, screenW - Math.max(0, width) - HUD_SAFE_MARGIN);
+		return Math.clamp(x, HUD_SAFE_MARGIN, maxX);
+	}
+
+	public static int clampHudY(int y, int height, int screenH) {
+		int maxY = Math.max(HUD_SAFE_MARGIN, screenH - Math.max(0, height) - HUD_SAFE_MARGIN);
+		return Math.clamp(y, HUD_SAFE_MARGIN, maxY);
+	}
+
+	public static MavicTopBarLayout computeMavicTopBarLayout(
+		int screenW,
+		int leftDesiredW,
+		int rightDesiredW,
+		int jitterX,
+		int jitterY
+	) {
+		int safeW = Math.max(80, screenW);
+		int barH = 14;
+		int gap = 4;
+		int minCompassW = 48;
+		int maxCompassW = 160;
+		int usableW = Math.max(0, safeW - HUD_SAFE_MARGIN * 2);
+
+		int reqL = Math.max(24, leftDesiredW);
+		int reqR = Math.max(24, rightDesiredW);
+		int maxSideTotal = Math.max(48, usableW - minCompassW - gap * 2);
+		int leftW = reqL;
+		int rightW = reqR;
+		if (leftW + rightW > maxSideTotal) {
+			float scale = (float) maxSideTotal / (float) (leftW + rightW);
+			leftW = Math.max(24, (int) Math.floor(leftW * scale));
+			rightW = Math.max(24, maxSideTotal - leftW);
+		}
+
+		int baseY = Math.max(HUD_SAFE_MARGIN, 6 + jitterY);
+		int maxLeftX = Math.max(HUD_SAFE_MARGIN, safeW - HUD_SAFE_MARGIN - rightW - gap * 2 - minCompassW - leftW);
+		int leftX = Math.clamp(HUD_SAFE_MARGIN + 2 + jitterX, HUD_SAFE_MARGIN, maxLeftX);
+		int leftRight = leftX + leftW;
+
+		int minRightX = leftRight + gap * 2 + minCompassW;
+		int maxRightX = Math.max(HUD_SAFE_MARGIN, safeW - HUD_SAFE_MARGIN - rightW);
+		int rightX = Math.clamp(
+			safeW - HUD_SAFE_MARGIN - 2 - rightW + jitterX,
+			Math.min(minRightX, maxRightX),
+			maxRightX
+		);
+		if (rightX < minRightX) {
+			leftX = HUD_SAFE_MARGIN;
+			leftRight = leftX + leftW;
+			rightX = Math.clamp(Math.max(leftRight + gap * 2 + minCompassW, maxRightX), HUD_SAFE_MARGIN, maxRightX);
+		}
+
+		int availLeft = leftRight + gap;
+		int availRight = rightX - gap;
+		int availW = Math.max(0, availRight - availLeft);
+		int compassW = Math.min(maxCompassW, availW);
+		int idealCompassX = safeW / 2 - compassW / 2 + jitterX;
+		int compassX = availW >= compassW
+			? Math.clamp(idealCompassX, availLeft, availRight - compassW)
+			: availLeft;
+
+		return new MavicTopBarLayout(
+			new HudRect(leftX, baseY, leftW, barH),
+			new HudRect(compassX, baseY, compassW, barH),
+			new HudRect(rightX, baseY, rightW, barH)
+		);
+	}
+
+	public static int[] mapStickAxesToBoxCenter(
+		int boxX,
+		int boxY,
+		int boxSize,
+		int dotSize,
+		float stickX,
+		float stickY
+	) {
+		float clampedX = Float.isFinite(stickX) ? Math.clamp(stickX, -1.0f, 1.0f) : 0.0f;
+		float clampedY = Float.isFinite(stickY) ? Math.clamp(stickY, -1.0f, 1.0f) : 0.0f;
+		int safeSize = Math.max(4, boxSize);
+		int safeDot = Math.clamp(dotSize, 2, safeSize);
+		int centerX = boxX + safeSize / 2;
+		int centerY = boxY + safeSize / 2;
+		int maxOffset = Math.max(0, (safeSize - safeDot) / 2);
+		int px = centerX + Math.round(clampedX * maxOffset);
+		int py = centerY + Math.round(-clampedY * maxOffset);
+		return new int[] {px, py};
+	}
+
+	static String resolveMavicFlightModeLabel(UavClientEntity uavEntity, float horizSpeedMps) {
+		if (uavEntity == null) {
+			return "HOVER";
+		}
+		return switch (uavEntity.currEntry().flightPhase()) {
+			case GROUNDED_IDLE -> "GROUNDED";
+			case FAILSAFE_RTH_OR_HOVER -> "RTH";
+			case MANUAL_FPV_FLIGHT -> "MANUAL";
+			case MANUAL_HOVER_RECON -> horizSpeedMps >= 1.5f ? "MANUAL" : "HOVER";
+			default -> "HOVER";
+		};
+	}
+
+	static String formatFlightTimeMmSs(float remainingSeconds) {
+		int totalS = Float.isFinite(remainingSeconds) ? Math.max(0, Math.round(remainingSeconds)) : 0;
+		return String.format(Locale.ROOT, "%02d:%02d", totalS / 60, totalS % 60);
+	}
+
 	public static void renderActiveUavHud(
 		GuiGraphicsExtractor gfx,
 		Minecraft client,
@@ -256,7 +386,12 @@ public final class UavHudOverlay {
 			jitterY = (Math.floorMod(bucket * 31L, 7L) == 0L) ? 1 : 0;
 		}
 
-		renderUavCompassRibbon(gfx, font, screenW / 2 + jitterX, 6, headingDeg);
+		if (mode != CameraFeedMode.MAVIC_GIMBAL) {
+			int compassW = Math.min(160, Math.max(64, screenW - 216));
+			int compassX = clampHudX(screenW / 2 - compassW / 2 + jitterX, compassW, screenW);
+			int compassY = clampHudY(6 + (mode == CameraFeedMode.LANCET_NOSE ? 0 : jitterY), 22, screenH);
+			renderUavCompassRibbon(gfx, font, compassX, compassY, compassW, headingDeg);
+		}
 
 		switch (mode) {
 			case FPV_CAM -> renderFpvAnalogOsd(
@@ -264,7 +399,7 @@ public final class UavHudOverlay {
 				linkQ, jammerInt, batteryRatio, jitterX, jitterY, screenW, screenH, nowMs
 			);
 			case MAVIC_GIMBAL -> renderMavicNadirHud(
-				gfx, font, uavCam, uavEntity, tel, linkQ, jammerInt, batteryRatio,
+				gfx, client, font, uavCam, uavEntity, tel, headingDeg, linkQ, jammerInt, batteryRatio,
 				jitterX, jitterY, screenW, screenH, nowMs
 			);
 			case LANCET_NOSE -> renderLancetSeekerHud(
@@ -349,21 +484,34 @@ public final class UavHudOverlay {
 		int screenH,
 		long nowMs
 	) {
-		int cx = screenW / 2 + jitterX;
-		int cy = screenH / 2 + jitterY;
+		int cx = Math.clamp(screenW / 2 + jitterX, 24, Math.max(24, screenW - 24));
+		int cy = Math.clamp(screenH / 2 + jitterY, 24, Math.max(24, screenH - 24));
 		int flags = uavEntity != null ? uavEntity.currEntry().flags() : 0;
 		boolean acro = uavCam.isAcroMode();
-		boolean armed = (flags & Sector0Flags.UAV_FLAG_WARHEAD_ARMED) != 0;
+		boolean motorsArmed = uavCam.flightPredictor().isMotorsArmed();
+		boolean grounded = uavEntity != null && uavEntity.currEntry().flightPhase() == UavFlightPhase.GROUNDED_IDLE;
+		boolean warheadArmed = (flags & Sector0Flags.UAV_FLAG_WARHEAD_ARMED) != 0;
 
-		// Top-left OSD tags: FPV | STAB/ACRO | CAM tilt
+		// Top-left OSD tags: FPV ACRO/STAB [TAB], motor ARMED/DISARMED [N], and GROUNDED badge.
 		String modeStr = acro ? "ACRO" : "STAB";
-		String topLeft = String.format(Locale.ROOT, "FPV %s | CAM %.0f\u00b0", modeStr, uavCam.camTiltDeg());
-		drawPill(gfx, font, 8 + jitterX, 8 + jitterY, topLeft, acro ? COLOR_WARN : TEXT_BRIGHT, acro ? COLOR_WARN : HAIRLINE);
+		String topLeft = "FPV " + modeStr + " [TAB]";
+		drawClampedPill(gfx, font, 8 + jitterX, 8 + jitterY, screenW, screenH, topLeft,
+			acro ? COLOR_WARN : COLOR_CYAN, acro ? COLOR_WARN : COLOR_CYAN);
 
-		// Top-right armed/safe status
+		String motorArmStr = motorsArmed ? "ARMED [N]" : "DISARMED [N]";
+		int motorCol = motorsArmed ? COLOR_READY : COLOR_WARN;
+		drawClampedPill(gfx, font, 8 + jitterX, 23 + jitterY, screenW, screenH, motorArmStr, motorCol, motorCol);
+		if (grounded) {
+			drawClampedPill(gfx, font, 8 + jitterX, 38 + jitterY, screenW, screenH, "GROUNDED", COLOR_WARN, COLOR_WARN);
+		}
+
+		// Top-right camera tilt and warhead safety/armed status
+		String camStr = String.format(Locale.ROOT, "CAM %.0f\u00b0", uavCam.camTiltDeg());
+		drawClampedPillRight(gfx, font, screenW - 8 + jitterX, 8 + jitterY, screenW, screenH, camStr, TEXT_BRIGHT, HAIRLINE);
 		String payloadTag = compactPayloadTag(uavEntity != null ? uavEntity.loadedPayloadId() : (tel != null ? tel.loadedPayloadId() : ""));
-		String armStr = (armed ? "ARMED" : "SAFE") + (payloadTag.isEmpty() ? "" : " " + payloadTag);
-		drawPillRight(gfx, font, screenW - 8 + jitterX, 24 + jitterY, armStr, armed ? COLOR_ALERT : COLOR_READY, armed ? COLOR_ALERT : COLOR_READY);
+		String armStr = (warheadArmed ? "WH ARMED" : "WH SAFE") + (payloadTag.isEmpty() ? "" : " " + payloadTag);
+		drawClampedPillRight(gfx, font, screenW - 8 + jitterX, 23 + jitterY, screenW, screenH, armStr,
+			warheadArmed ? COLOR_ALERT : COLOR_READY, warheadArmed ? COLOR_ALERT : COLOR_READY);
 
 		// Analog crosshair + slight bank ticks
 		int retCol = 0xE8F0F4F8;
@@ -376,46 +524,68 @@ public final class UavHudOverlay {
 			gfx.fill(cx + dx - 1, cy + dy - 1, cx + dx + 2, cy + dy + 2, COLOR_WARN);
 		}
 
-		// Bottom-left Battery + Link / Fiber HUD
-		int baseY = screenH - 36 + jitterY;
-		int lx = 8 + jitterX;
+		// Bottom-left Battery + Link / Fiber HUD (jitter-clamped)
+		int barW = 108;
+		int lx = clampHudX(8 + jitterX, barW, screenW);
+		int baseY = clampHudY(screenH - 36 + jitterY, 14, screenH);
 		int batPct = Math.round(batteryRatio * 100.0f);
 		int batCol = batPct <= 20 ? COLOR_ALERT : (batPct <= 40 ? COLOR_WARN : COLOR_READY);
-		drawLabeledBar(gfx, font, lx, baseY, 108, "BAT " + batPct + "%", batteryRatio, batCol);
+		drawLabeledBar(gfx, font, lx, baseY, barW, "BAT " + batPct + "%", batteryRatio, batCol);
 
+		int warnY = clampHudY(cy - 34, 14, screenH);
 		if (fiberOptic) {
 			float usedM = tel != null ? Math.max(0.0f, tel.fiberUsedM()) : 0.0f;
 			float maxM = (tel != null && tel.fiberMaxM() > 1.0f) ? tel.fiberMaxM() : 1800.0f;
 			float tension = fiberSnapped ? 1.0f : (tel != null ? clamp01(tel.fiberTension01()) : 0.0f);
 			String fiberLabel = String.format(Locale.ROOT, "FIBER %.0f/%.0f m", usedM, maxM);
 			int fCol = fiberSnapped ? COLOR_ALERT : (tension >= 0.65f ? COLOR_WARN : COLOR_READY);
-			drawPill(gfx, font, lx, baseY - 34, fiberLabel, fCol, fCol);
-			drawLabeledBar(gfx, font, lx, baseY - 17, 108, "TENSION " + Math.round(tension * 100.0f) + "%", tension,
+			drawClampedPill(gfx, font, lx, baseY - 34, screenW, screenH, fiberLabel, fCol, fCol);
+			drawLabeledBar(gfx, font, lx, clampHudY(baseY - 17, 14, screenH), barW,
+				"TENSION " + Math.round(tension * 100.0f) + "%", tension,
 				fiberSnapped ? COLOR_ALERT : (tension >= 0.65f ? COLOR_WARN : COLOR_CYAN));
 
 			if (fiberSnapped) {
 				if (((nowMs / 200L) & 1L) == 0L) {
-					drawCenterWarningBanner(gfx, font, cx, cy - 34, "FIBER SNAPPED", COLOR_ALERT);
+					drawCenterWarningBanner(gfx, font, cx, warnY, "FIBER SNAPPED", COLOR_ALERT, screenW);
 				}
 			} else if (tension >= 0.65f && ((nowMs / 240L) & 1L) == 0L) {
-				drawCenterWarningBanner(gfx, font, cx, cy - 34, "! FIBER TENSION !", COLOR_WARN);
+				drawCenterWarningBanner(gfx, font, cx, warnY, "! FIBER TENSION !", COLOR_WARN, screenW);
 			}
 		} else {
 			int lqPct = Math.round(linkQ * 100.0f);
 			int lqCol = linkQ < 0.25f ? COLOR_ALERT : (linkQ < 0.60f ? COLOR_WARN : COLOR_READY);
-			drawLabeledBar(gfx, font, lx, baseY - 18, 108, "LQ " + lqPct + "%", linkQ, lqCol);
-			renderRfLinkWarnings(gfx, font, cx, cy - 34, linkQ, jammerInt, nowMs);
+			drawLabeledBar(gfx, font, lx, clampHudY(baseY - 18, 14, screenH), barW, "LQ " + lqPct + "%", linkQ, lqCol);
+			renderRfLinkWarnings(gfx, font, cx, warnY, linkQ, jammerInt, nowMs, screenW);
 		}
 
-		gfx.centeredText(font, "[TAB] ACRO   [LMB] DETONATE   [I] EXIT", screenW / 2, screenH - 12, TEXT_MUTED);
+		// Compact FPVtoMinecraft-style dual stick overlay (36x36 boxes at cx - 44 and cx + 8, above bottom hint).
+		int stickPairW = FPV_STICK_BOX_SIZE * 2 + 16; // 88px => left=cx-44, right=cx+8
+		int pairX = clampHudX(screenW / 2 - 44 + jitterX, stickPairW, screenW);
+		int boxY = clampHudY(screenH - 64 + jitterY, FPV_STICK_BOX_SIZE + 10, screenH);
+		int dotCol = motorsArmed ? COLOR_CYAN : COLOR_WARN;
+		drawFpvStickBox(gfx, font, pairX, boxY, uavCam.getLeftStickX(), uavCam.getLeftStickY(), "THR/YAW", dotCol);
+		drawFpvStickBox(gfx, font, pairX + 52, boxY, uavCam.getRightStickX(), uavCam.getRightStickY(), "PIT/ROL", dotCol);
+
+		if (grounded && !motorsArmed) {
+			String prompt = "[N] ARM  /  [W] THROTTLE";
+			int pw = font.width(prompt) + 10;
+			int px = clampHudX(screenW / 2 - pw / 2 + jitterX, pw, screenW);
+			int py = clampHudY(boxY - 15, 13, screenH);
+			drawPill(gfx, font, px, py, prompt, COLOR_WARN, COLOR_WARN);
+		}
+
+		String hint = "[N] ARM   [TAB] ACRO/STAB   [LMB] DETONATE   [I] EXIT";
+		gfx.centeredText(font, hint, screenW / 2, clampHudY(screenH - 12, 9, screenH), TEXT_MUTED);
 	}
 
 	private static void renderMavicNadirHud(
 		GuiGraphicsExtractor gfx,
+		Minecraft client,
 		Font font,
 		UavCameraState uavCam,
 		UavClientEntity uavEntity,
 		FpvLinkTelemetry tel,
+		double headingDeg,
 		float linkQ,
 		float jammerInt,
 		float batteryRatio,
@@ -425,71 +595,223 @@ public final class UavHudOverlay {
 		int screenH,
 		long nowMs
 	) {
-		int cx = screenW / 2 + jitterX;
-		int cy = screenH / 2 + jitterY;
+		int cx = Math.clamp(screenW / 2 + jitterX, 28, Math.max(28, screenW - 28));
+		int cy = Math.clamp(screenH / 2 + jitterY, 28, Math.max(28, screenH - 28));
 		boolean flir = uavCam.isFlirActive();
 		boolean nadir = uavCam.isNadirMode();
-		String zoomStr = formatZoom(uavCam.currentZoomFactor());
+		float zoom = uavCam.currentZoomFactor();
+		String zoomStr = formatZoom(zoom);
 		String sensorStr = flir ? "FLIR" : "EO";
-		String tiltStr = nadir ? "NADIR" : String.format(Locale.ROOT, "%.0f\u00b0", uavCam.camTiltDeg());
-		String topLeft = "MAVIC 3T  " + zoomStr + "  " + sensorStr + "  " + tiltStr;
-		drawPill(gfx, font, 8 + jitterX, 8 + jitterY, topLeft, flir ? COLOR_CYAN : TEXT_BRIGHT, nadir ? COLOR_READY : HAIRLINE);
 
+		UavSnapshotBracket bracket = uavEntity != null
+			? uavEntity.sampleAtFrameNs(Sector0WorldRenderer.frameTimeNs())
+			: null;
+		double uavX = 0.0;
+		double uavZ = 0.0;
+		float vx = 0.0f;
+		float vy = 0.0f;
+		float vz = 0.0f;
+		if (bracket != null && bracket.prev() != null && bracket.next() != null) {
+			float alpha = bracket.alpha();
+			uavX = InterpolationMath.lerp(bracket.prev().pos()[0], bracket.next().pos()[0], alpha);
+			uavZ = InterpolationMath.lerp(bracket.prev().pos()[2], bracket.next().pos()[2], alpha);
+			vx = InterpolationMath.lerp(bracket.prev().vel()[0], bracket.next().vel()[0], alpha);
+			vy = InterpolationMath.lerp(bracket.prev().vel()[1], bracket.next().vel()[1], alpha);
+			vz = InterpolationMath.lerp(bracket.prev().vel()[2], bracket.next().vel()[2], alpha);
+		} else if (uavEntity != null) {
+			UavStateEntry curr = uavEntity.currEntry();
+			uavX = curr.pos()[0];
+			uavZ = curr.pos()[2];
+			vx = curr.vel()[0];
+			vy = curr.vel()[1];
+			vz = curr.vel()[2];
+		}
+
+		float groundSpeedMps = (float) Math.hypot(vx, vz);
+		float verticalSpeedMps = vy;
 		float aglM = tel != null ? Math.max(0.0f, tel.aglAltitudeM()) : 0.0f;
+		float distM = 0.0f;
+		if (uavEntity != null && client != null && client.player != null) {
+			distM = (float) Math.hypot(uavX - client.player.getX(), uavZ - client.player.getZ());
+		}
+
 		float serverFall = tel != null ? tel.dropFallTimeS() : 0.0f;
 		float tFall = computeMavicFallTimeS(aglM, serverFall);
 		String payloadId = (tel != null && !tel.loadedPayloadId().isEmpty())
 			? tel.loadedPayloadId()
 			: (uavEntity != null ? uavEntity.loadedPayloadId() : "");
 		int remDrops = tel != null ? tel.remainingDrops() : (uavEntity != null ? uavEntity.remainingDrops() : 0);
+		float remainingFuelS = (uavEntity != null && Float.isFinite(uavEntity.currEntry().remainingFuelS())
+			&& uavEntity.currEntry().remainingFuelS() > 0.0f)
+			? uavEntity.currEntry().remainingFuelS()
+			: batteryRatio * MAVIC_NOMINAL_BATTERY_S;
+		float liveGimbalPitchDeg = Math.clamp(
+			nadir
+				? UavCameraState.MAVIC_MIN_PITCH_DEG
+				: (uavCam.flightPredictor().hasMavicYawInitialized()
+					? uavCam.flightPredictor().smoothMavicPitchDeg()
+					: uavCam.camTiltDeg()),
+			UavCameraState.MAVIC_MIN_PITCH_DEG,
+			UavCameraState.MAVIC_MAX_PITCH_DEG
+		);
 
-		// Center crosshair + nadir drop box
+		// 1) Crisp translucent viewfinder corner framing brackets inset from screen edges.
+		int frameL = 14;
+		int frameR = screenW - 14;
+		int frameT = 28;
+		int frameB = screenH - 36;
+		if (frameR - frameL > 90 && frameB - frameT > 64) {
+			drawCornerBrackets(gfx, frameL, frameT, frameR - frameL, frameB - frameT, 16, VIEWFINDER_BRACKET);
+		}
+
+		// 2) Responsive non-overlapping DJI Pilot 2 top bar (Left status | Center compass | Right RC/Power).
+		String modeStr = resolveMavicFlightModeLabel(uavEntity, groundSpeedMps);
+		int modeCol = switch (modeStr) {
+			case "RTH", "GROUNDED" -> COLOR_WARN;
+			case "MANUAL" -> COLOR_CYAN;
+			default -> COLOR_READY;
+		};
+		int lqPct = Math.round(linkQ * 100.0f);
+		int lqCol = linkQ < 0.25f ? COLOR_ALERT : (linkQ < 0.60f ? COLOR_WARN : COLOR_READY);
+		int batPct = Math.round(batteryRatio * 100.0f);
+		int batCol = batPct <= 20 ? COLOR_ALERT : (batPct <= 40 ? COLOR_WARN : COLOR_READY);
+		String lqStr = lqPct + "%";
+		String batStr = batPct + "% " + formatFlightTimeMmSs(remainingFuelS);
+
+		int leftDesiredW = 8 + font.width(modeStr) + 6 + font.width(sensorStr) + 6 + font.width(zoomStr)
+			+ (nadir ? (6 + font.width("NADIR")) : 0);
+		int rightDesiredW = 10 + 11 + 3 + font.width(lqStr) + 6 + 14 + 3 + font.width(batStr);
+		MavicTopBarLayout topBar = computeMavicTopBarLayout(screenW, leftDesiredW, rightDesiredW, jitterX, jitterY);
+
+		// Left status block
+		HudRect leftRect = topBar.leftStatus();
+		gfx.fill(leftRect.x(), leftRect.y(), leftRect.right(), leftRect.bottom(), PILL_BG);
+		gfx.horizontalLine(leftRect.x(), leftRect.right() - 1, leftRect.bottom() - 1, nadir ? COLOR_READY : HAIRLINE);
+		gfx.enableScissor(leftRect.x() + 1, leftRect.y(), Math.max(leftRect.x() + 2, leftRect.right() - 1), leftRect.bottom());
+		int lxCursor = leftRect.x() + 4;
+		int lyText = leftRect.y() + 3;
+		gfx.text(font, modeStr, lxCursor, lyText, modeCol);
+		lxCursor += font.width(modeStr) + 3;
+		gfx.verticalLine(lxCursor, leftRect.y() + 3, leftRect.bottom() - 3, HAIRLINE);
+		lxCursor += 3;
+		gfx.text(font, sensorStr, lxCursor, lyText, flir ? COLOR_CYAN : TEXT_BRIGHT);
+		lxCursor += font.width(sensorStr) + 3;
+		gfx.verticalLine(lxCursor, leftRect.y() + 3, leftRect.bottom() - 3, HAIRLINE);
+		lxCursor += 3;
+		gfx.text(font, zoomStr, lxCursor, lyText, zoom > 1.05f ? COLOR_WARN : TEXT_BRIGHT);
+		if (nadir) {
+			lxCursor += font.width(zoomStr) + 3;
+			gfx.verticalLine(lxCursor, leftRect.y() + 3, leftRect.bottom() - 3, COLOR_READY);
+			lxCursor += 3;
+			gfx.text(font, "NADIR", lxCursor, lyText, COLOR_READY);
+		}
+		gfx.disableScissor();
+
+		// Center compact compass ribbon (dynamically clamped width)
+		HudRect compRect = topBar.centerCompass();
+		renderUavCompassRibbon(gfx, font, compRect.x(), compRect.y(), compRect.w(), headingDeg);
+
+		// Top-right signal bars + LQ % + battery icon + % + remaining flight time MM:SS
+		HudRect rightRect = topBar.rightPowerLink();
+		gfx.fill(rightRect.x(), rightRect.y(), rightRect.right(), rightRect.bottom(), PILL_BG);
+		gfx.horizontalLine(rightRect.x(), rightRect.right() - 1, rightRect.bottom() - 1,
+			(linkQ < 0.25f || batPct <= 20) ? COLOR_ALERT : HAIRLINE);
+		gfx.enableScissor(rightRect.x() + 1, rightRect.y(), Math.max(rightRect.x() + 2, rightRect.right() - 1), rightRect.bottom());
+		int rxCursor = rightRect.x() + 5;
+		int ryText = rightRect.y() + 3;
+		drawSignalBars(gfx, rxCursor, rightRect.y() + 2, linkQ, lqCol);
+		rxCursor += 13;
+		gfx.text(font, lqStr, rxCursor, ryText, lqCol);
+		rxCursor += font.width(lqStr) + 5;
+		drawBatteryIcon(gfx, rxCursor, rightRect.y() + 3, batteryRatio, batCol);
+		rxCursor += 16;
+		gfx.text(font, batStr, rxCursor, ryText, batCol);
+		gfx.disableScissor();
+
+		// 3) Center tactical reticle with dynamic zoom brackets (tighten smoothly 1x -> 4x -> 12x -> 28x).
 		int crossCol = flir ? 0xEBF0F8FF : COLOR_READY;
+		float zoomT = Math.clamp((float) (Math.log(Math.max(1.0f, zoom)) / Math.log(28.0)), 0.0f, 1.0f);
+		int zHalfW = Math.round(InterpolationMath.lerp(36.0f, 14.0f, zoomT));
+		int zHalfH = Math.round(InterpolationMath.lerp(24.0f, 10.0f, zoomT));
+		int zCornerLen = Math.max(4, Math.round(InterpolationMath.lerp(9.0f, 4.0f, zoomT)));
+		int zBracketCol = flir ? 0xB8DCEAF4 : 0xB04BE365;
+		drawCornerBrackets(gfx, cx - zHalfW + 1, cy - zHalfH + 1, zHalfW * 2, zHalfH * 2, zCornerLen, SHADOW);
+		drawCornerBrackets(gfx, cx - zHalfW, cy - zHalfH, zHalfW * 2, zHalfH * 2, zCornerLen, zBracketCol);
 		drawShadowedCrosshair(gfx, cx, cy, 10, 3, crossCol);
 
-		// Dynamic DRIFT LEAD ring projected from frame-interpolated uavPos + (velXZ * tFall * 0.88)
-		if (uavEntity != null && aglM > 0.5f && tFall > 0.05f) {
-			long frameNs = Sector0WorldRenderer.frameTimeNs();
-			UavSnapshotBracket bracket = uavEntity.sampleAtFrameNs(frameNs);
+		// 4) Dynamic DRIFT LEAD ring when carrying drops (aglM > 0.5 && tFall > 0.05).
+		if (uavEntity != null && remDrops > 0 && aglM > 0.5f && tFall > 0.05f) {
 			double[] impactWorld = computeInterpolatedMavicDriftImpactWorldPos(bracket, aglM, tFall);
 			float[] leadGui = impactWorld != null
 				? projectWorldToGui(impactWorld[0], impactWorld[1], impactWorld[2])
 				: null;
 			if (leadGui != null) {
-				int lx = Math.clamp(Math.round(leadGui[0]), 18, screenW - 18);
-				int ly = Math.clamp(Math.round(leadGui[1]), 18, screenH - 18);
+				int lx = Math.clamp(Math.round(leadGui[0]), 18, Math.max(18, screenW - 18));
+				int ly = Math.clamp(Math.round(leadGui[1]), 18, Math.max(18, screenH - 18));
 				drawDashedLine(gfx, cx, cy, lx, ly, 0x99F2BE38);
 				drawPixelRing(gfx, lx, ly, 10, COLOR_WARN);
 				gfx.fill(lx - 1, ly - 1, lx + 2, ly + 2, COLOR_WARN);
-				gfx.text(font, "DRIFT LEAD", Math.min(screenW - 60, lx + 12), ly - 4, COLOR_WARN);
+				int driftLblW = font.width("DRIFT LEAD");
+				int driftX = clampHudX(lx + 12, driftLblW, screenW);
+				int driftY = clampHudY(ly - 4, 9, screenH);
+				gfx.text(font, "DRIFT LEAD", driftX, driftY, COLOR_WARN);
 			}
 		}
 
-		// Right telemetry strip (AGL, T_fall, Drops, Airburst Opt)
-		int rightEdge = screenW - 8 + jitterX;
-		int ry = 36 + jitterY;
-		drawPillRight(gfx, font, rightEdge, ry, String.format(Locale.ROOT, "AGL %.1f m", aglM), TEXT_BRIGHT, HAIRLINE);
-		drawPillRight(gfx, font, rightEdge, ry + 17, String.format(Locale.ROOT, "T_fall %.2f s", tFall), COLOR_CYAN, HAIRLINE);
-		String dropLabel = formatMavicDropsLabel(payloadId, remDrops);
-		drawPillRight(gfx, font, rightEdge, ry + 34, dropLabel, remDrops > 0 ? COLOR_WARN : TEXT_MUTED, remDrops > 0 ? COLOR_WARN : HAIRLINE);
+		// 5) Right vertical gimbal pitch ladder (0 deg to -90 deg) + compact ballistic/ordnance stack below.
+		int ladderH = Math.clamp(screenH / 4, 54, 78);
+		int ladderTop = clampHudY(34 + jitterY, ladderH + 10, screenH);
+		int ladderBottom = ladderTop + ladderH;
+		drawMavicGimbalPitchLadder(gfx, font, ladderTop, ladderH, liveGimbalPitchDeg, nadir, jitterX, screenW, screenH);
 
+		int rightEdge = screenW - 8 + jitterX;
+		int ry = ladderBottom + 10;
+		drawClampedPillRight(gfx, font, rightEdge, ry, screenW, screenH,
+			String.format(Locale.ROOT, "AGL %.1f m", aglM), TEXT_BRIGHT, HAIRLINE);
+		drawClampedPillRight(gfx, font, rightEdge, ry + 15, screenW, screenH,
+			String.format(Locale.ROOT, "T_fall %.2f s", tFall), COLOR_CYAN, HAIRLINE);
+		String dropLabel = formatMavicDropsLabel(payloadId, remDrops);
+		drawClampedPillRight(gfx, font, rightEdge, ry + 30, screenW, screenH,
+			dropLabel, remDrops > 0 ? COLOR_WARN : TEXT_MUTED, remDrops > 0 ? COLOR_WARN : HAIRLINE);
 		if (isMavicAirburstCapablePayload(payloadId)) {
 			boolean opt = isMavicAirburstOptimal(payloadId, aglM);
 			int airCol = opt ? COLOR_READY : COLOR_WARN;
-			drawPillRight(gfx, font, rightEdge, ry + 52, "AIRBURST OPT: 66\u201378 m", airCol, airCol);
+			drawClampedPillRight(gfx, font, rightEdge, ry + 45, screenW, screenH,
+				"AIRBURST OPT: 66\u201378 m", airCol, airCol);
 		}
 
-		// Bottom-left Battery & LQ
-		int baseY = screenH - 36 + jitterY;
-		int batPct = Math.round(batteryRatio * 100.0f);
-		drawLabeledBar(gfx, font, 8 + jitterX, baseY, 104, "BAT " + batPct + "%", batteryRatio,
-			batPct <= 20 ? COLOR_ALERT : (batPct <= 40 ? COLOR_WARN : COLOR_READY));
-		int lqPct = Math.round(linkQ * 100.0f);
-		drawLabeledBar(gfx, font, 8 + jitterX, baseY - 18, 104, "LQ " + lqPct + "%", linkQ,
-			linkQ < 0.25f ? COLOR_ALERT : (linkQ < 0.60f ? COLOR_WARN : COLOR_READY));
+		// 6) Bottom-left DJI telemetry strip: ALT, DIST, SPD, V/S (raised above control legend, jitter-clamped).
+		String telRow1 = String.format(Locale.ROOT, "ALT %.0f m   DIST %.0f m", aglM, distM);
+		String telRow2 = String.format(Locale.ROOT, "SPD %.1f m/s   V/S %+.1f m/s", groundSpeedMps, verticalSpeedMps);
+		int stripW = Math.max(font.width(telRow1), font.width(telRow2)) + 12;
+		int stripH = 25;
+		int stripX = clampHudX(8 + jitterX, stripW, screenW);
+		int stripY = clampHudY(screenH - 66 + jitterY, stripH, screenH);
+		gfx.fill(stripX, stripY, stripX + stripW, stripY + stripH, PILL_BG);
+		gfx.fill(stripX, stripY, stripX + 2, stripY + stripH, COLOR_CYAN);
+		gfx.text(font, telRow1, stripX + 6, stripY + 3, TEXT_BRIGHT);
+		gfx.text(font, telRow2, stripX + 6, stripY + 14, TEXT_MUTED);
 
-		renderRfLinkWarnings(gfx, font, cx, cy - 38, linkQ, jammerInt, nowMs);
-		gfx.centeredText(font, "[TAB] NADIR   [K] FLIR   [Z] ZOOM   [LMB] DROP   [R] RTH", screenW / 2, screenH - 12, TEXT_MUTED);
+		renderRfLinkWarnings(gfx, font, cx, clampHudY(cy - 40, 14, screenH), linkQ, jammerInt, nowMs, screenW);
+
+		// 7) Concise bottom control legend raised cleanly above chat/actionbar line (with [I] ВЫХОД).
+		String legendFull = "[WASD] \u041f\u043e\u043b\u0451\u0442  [Space/Shift] \u0412\u044b\u0441\u043e\u0442\u0430  [Z] \u0417\u0443\u043c  [K] FLIR  [TAB] \u041d\u0430\u0434\u0438\u0440  [\u041b\u041a\u041c] \u0421\u0431\u0440\u043e\u0441  [R] RTH  [I] \u0412\u042b\u0425\u041e\u0414";
+		int fullW = font.width(legendFull) + 12;
+		if (fullW <= screenW - HUD_SAFE_MARGIN * 2) {
+			int ly = clampHudY(screenH - 25, 13, screenH);
+			int lx = clampHudX(screenW / 2 - fullW / 2, fullW, screenW);
+			gfx.fill(lx, ly, lx + fullW, ly + 13, PILL_BG);
+			gfx.centeredText(font, legendFull, lx + fullW / 2, ly + 3, TEXT_MUTED);
+		} else {
+			String line1 = "[WASD] \u041f\u043e\u043b\u0451\u0442  [Space/Shift] \u0412\u044b\u0441\u043e\u0442\u0430  [Z] \u0417\u0443\u043c  [K] FLIR";
+			String line2 = "[TAB] \u041d\u0430\u0434\u0438\u0440  [\u041b\u041a\u041c] \u0421\u0431\u0440\u043e\u0441  [R] RTH  [I] \u0412\u042b\u0425\u041e\u0414";
+			int w = Math.min(screenW - HUD_SAFE_MARGIN * 2, Math.max(font.width(line1), font.width(line2)) + 12);
+			int lx = clampHudX(screenW / 2 - w / 2, w, screenW);
+			int ly = clampHudY(screenH - 35, 22, screenH);
+			gfx.fill(lx, ly, lx + w, ly + 22, PILL_BG);
+			gfx.centeredText(font, line1, lx + w / 2, ly + 2, TEXT_MUTED);
+			gfx.centeredText(font, line2, lx + w / 2, ly + 12, TEXT_BRIGHT);
+		}
 	}
 
 	private static void renderLancetSeekerHud(
@@ -663,13 +985,26 @@ public final class UavHudOverlay {
 		float jammerInt,
 		long nowMs
 	) {
+		renderRfLinkWarnings(gfx, font, cx, y, linkQ, jammerInt, nowMs, 0);
+	}
+
+	private static void renderRfLinkWarnings(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		int cx,
+		int y,
+		float linkQ,
+		float jammerInt,
+		long nowMs,
+		int screenW
+	) {
 		if (linkQ < 0.05f) {
 			if (((nowMs / 200L) & 1L) == 0L) {
-				drawCenterWarningBanner(gfx, font, cx, y, "NO SIGNAL", COLOR_ALERT);
+				drawCenterWarningBanner(gfx, font, cx, y, "NO SIGNAL", COLOR_ALERT, screenW);
 			}
 		} else if (linkQ < 0.60f || jammerInt >= 0.25f) {
 			if (((nowMs / 280L) & 1L) == 0L) {
-				drawCenterWarningBanner(gfx, font, cx, y, "! RF INTERFERENCE !", COLOR_WARN);
+				drawCenterWarningBanner(gfx, font, cx, y, "! RF INTERFERENCE !", COLOR_WARN, screenW);
 			}
 		}
 	}
@@ -677,23 +1012,25 @@ public final class UavHudOverlay {
 	private static void renderUavCompassRibbon(
 		GuiGraphicsExtractor gfx,
 		Font font,
-		int cx,
+		int x0,
 		int y0,
+		int barW,
 		double headingDeg
 	) {
-		int barW = 160;
-		int x0 = cx - barW / 2;
+		int safeBarW = Math.max(32, barW);
+		int cx = x0 + safeBarW / 2;
 		int ribbonH = 12;
-		gfx.fill(x0, y0, x0 + barW, y0 + ribbonH, 0x48080D12);
-		gfx.horizontalLine(x0, x0 + barW - 1, y0 + ribbonH, HAIRLINE);
+		gfx.fill(x0, y0, x0 + safeBarW, y0 + ribbonH, 0x48080D12);
+		gfx.horizontalLine(x0, x0 + safeBarW - 1, y0 + ribbonH, HAIRLINE);
 
-		double pxPerDeg = barW / 120.0;
+		double fovSpanDeg = safeBarW < 100 ? 90.0 : 120.0;
+		double pxPerDeg = safeBarW / fovSpanDeg;
 		int left = x0 + 2;
-		int right = x0 + barW - 2;
-		gfx.enableScissor(left, y0, right, y0 + ribbonH + 1);
+		int right = x0 + safeBarW - 2;
+		gfx.enableScissor(left, y0, Math.max(left + 1, right), y0 + ribbonH + 1);
 		for (int deg = 0; deg < 360; deg += 15) {
 			double delta = wrapDegrees(deg - headingDeg);
-			if (Math.abs(delta) > 65.0) {
+			if (Math.abs(delta) > fovSpanDeg * 0.55) {
 				continue;
 			}
 			int tx = cx + (int) Math.round(delta * pxPerDeg);
@@ -720,6 +1057,98 @@ public final class UavHudOverlay {
 		gfx.centeredText(font, hdg, cx, py + 1, TEXT_BRIGHT);
 	}
 
+	private static void drawFpvStickBox(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		int boxX,
+		int boxY,
+		float stickX,
+		float stickY,
+		String label,
+		int dotColor
+	) {
+		int size = FPV_STICK_BOX_SIZE;
+		int dot = FPV_STICK_DOT_SIZE;
+		gfx.fill(boxX, boxY, boxX + size, boxY + size, 0x6E080D12);
+		gfx.outline(boxX, boxY, size, size, HAIRLINE);
+		int midX = boxX + size / 2;
+		int midY = boxY + size / 2;
+		gfx.horizontalLine(boxX + 2, boxX + size - 3, midY, 0x4490A8B8);
+		gfx.verticalLine(midX, boxY + 2, boxY + size - 3, 0x4490A8B8);
+
+		int[] dotCenter = mapStickAxesToBoxCenter(boxX, boxY, size, dot, stickX, stickY);
+		int dx0 = dotCenter[0] - dot / 2;
+		int dy0 = dotCenter[1] - dot / 2;
+		gfx.fill(dx0 - 1, dy0 - 1, dx0 + dot + 1, dy0 + dot + 1, SHADOW);
+		gfx.fill(dx0, dy0, dx0 + dot, dy0 + dot, dotColor);
+
+		gfx.centeredText(font, label, midX, boxY + size + 2, TEXT_MUTED);
+	}
+
+	private static void drawSignalBars(GuiGraphicsExtractor gfx, int x, int y, float linkQ, int activeCol) {
+		int litBars = linkQ < 0.05f ? 0 : (linkQ < 0.25f ? 1 : (linkQ < 0.55f ? 2 : (linkQ < 0.80f ? 3 : 4)));
+		int baseY = y + 9;
+		for (int i = 0; i < 4; i++) {
+			int bh = 3 + i * 2;
+			int bx = x + i * 3;
+			int col = i < litBars ? activeCol : 0x55364552;
+			gfx.fill(bx, baseY - bh, bx + 2, baseY, col);
+		}
+	}
+
+	private static void drawBatteryIcon(GuiGraphicsExtractor gfx, int x, int y, float ratio01, int fillCol) {
+		int w = 12;
+		int h = 7;
+		gfx.outline(x, y, w, h, HAIRLINE);
+		gfx.fill(x + w, y + 2, x + w + 2, y + h - 2, HAIRLINE);
+		int innerW = Math.round((w - 2) * clamp01(ratio01));
+		if (innerW > 0) {
+			gfx.fill(x + 1, y + 1, x + 1 + innerW, y + h - 1, fillCol);
+		}
+	}
+
+	private static void drawMavicGimbalPitchLadder(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		int ladderTop,
+		int ladderH,
+		float pitchDeg,
+		boolean nadir,
+		int jitterX,
+		int screenW,
+		int screenH
+	) {
+		int spineX = clampHudX(screenW - 34 + jitterX, 30, screenW);
+		int ladderBottom = ladderTop + ladderH;
+		gfx.fill(spineX - 4, ladderTop - 3, Math.min(screenW - HUD_SAFE_MARGIN, spineX + 30), ladderBottom + 6, 0x56080D12);
+		gfx.verticalLine(spineX, ladderTop, ladderBottom, HAIRLINE);
+
+		for (int deg = 0; deg >= -90; deg -= 15) {
+			float frac = -deg / 90.0f;
+			int ty = ladderTop + Math.round(frac * ladderH);
+			boolean major = (deg % 30) == 0;
+			gfx.horizontalLine(spineX, spineX + (major ? 4 : 2), ty, major ? TEXT_BRIGHT : TEXT_MUTED);
+			if (major) {
+				String lbl = deg + "\u00b0";
+				gfx.text(font, lbl, spineX + 6, ty - 3, TEXT_MUTED);
+			}
+		}
+
+		float clampedPitch = Math.clamp(pitchDeg, -90.0f, 0.0f);
+		int pointerY = ladderTop + Math.round((-clampedPitch / 90.0f) * ladderH);
+		int pointerCol = nadir ? COLOR_READY : COLOR_CYAN;
+		gfx.horizontalLine(spineX - 5, spineX, pointerY, pointerCol);
+		gfx.fill(spineX - 2, pointerY - 1, spineX, pointerY + 2, pointerCol);
+
+		String readout = String.format(Locale.ROOT, "%.0f\u00b0", clampedPitch);
+		int rw = Math.max(22, font.width(readout) + 8);
+		int rx = clampHudX(spineX - 7 - rw, rw, screenW);
+		int ry = clampHudY(Math.clamp(pointerY - 6, ladderTop - 2, ladderBottom - 10), 12, screenH);
+		gfx.fill(rx, ry, rx + rw, ry + 12, PILL_BG);
+		gfx.horizontalLine(rx, rx + rw - 1, ry + 11, pointerCol);
+		gfx.text(font, readout, rx + 4, ry + 2, pointerCol);
+	}
+
 	private static void drawPill(
 		GuiGraphicsExtractor gfx,
 		Font font,
@@ -736,6 +1165,22 @@ public final class UavHudOverlay {
 		gfx.text(font, text, x + 5, y + 3, textCol);
 	}
 
+	private static void drawClampedPill(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		int x,
+		int y,
+		int screenW,
+		int screenH,
+		String text,
+		int textCol,
+		int borderCol
+	) {
+		int w = Math.max(24, font.width(text) + 10);
+		int h = 13;
+		drawPill(gfx, font, clampHudX(x, w, screenW), clampHudY(y, h, screenH), text, textCol, borderCol);
+	}
+
 	private static void drawPillRight(
 		GuiGraphicsExtractor gfx,
 		Font font,
@@ -747,6 +1192,22 @@ public final class UavHudOverlay {
 	) {
 		int w = Math.max(24, font.width(text) + 10);
 		drawPill(gfx, font, rightEdgeX - w, y, text, textCol, borderCol);
+	}
+
+	private static void drawClampedPillRight(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		int rightEdgeX,
+		int y,
+		int screenW,
+		int screenH,
+		String text,
+		int textCol,
+		int borderCol
+	) {
+		int w = Math.max(24, font.width(text) + 10);
+		int h = 13;
+		drawPill(gfx, font, clampHudX(rightEdgeX - w, w, screenW), clampHudY(y, h, screenH), text, textCol, borderCol);
 	}
 
 	private static void drawLabeledBar(
@@ -776,14 +1237,15 @@ public final class UavHudOverlay {
 		int cx,
 		int y,
 		String text,
-		int color
+		int color,
+		int screenW
 	) {
 		int w = font.width(text) + 16;
 		int h = 14;
-		int x = cx - w / 2;
+		int x = screenW > 0 ? clampHudX(cx - w / 2, w, screenW) : (cx - w / 2);
 		gfx.fill(x, y, x + w, y + h, PILL_WARN_BG);
 		gfx.outline(x, y, w, h, color);
-		gfx.centeredText(font, text, cx, y + 3, color);
+		gfx.centeredText(font, text, x + w / 2, y + 3, color);
 	}
 
 	private static void drawShadowedCrosshair(

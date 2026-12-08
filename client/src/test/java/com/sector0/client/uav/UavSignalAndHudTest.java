@@ -315,4 +315,245 @@ class UavSignalAndHudTest {
 			"expected all smoothstep calls (" + totalSmoothstepCalls + ") to be checked, checked=" + checkedSmoothsteps
 		);
 	}
+
+	@Test
+	void uavSignalShaderAppliesBaselineDigitalDegradationAtFullLink() throws Exception {
+		Path jsonPath = Path.of("src/main/resources/assets/sector0/post_effect/uav_signal.json");
+		Path fshPath = Path.of("src/main/resources/assets/sector0/shaders/post/s0_uav_signal.fsh");
+		String fsh = Files.readString(fshPath, StandardCharsets.UTF_8);
+		String jsonRaw = Files.readString(jsonPath, StandardCharsets.UTF_8);
+
+		// Verify GLSL brace balance and UBO consistency with uav_signal.json.
+		int braceDepth = 0;
+		for (int i = 0; i < fsh.length(); i++) {
+			char c = fsh.charAt(i);
+			if (c == '{') {
+				braceDepth++;
+			} else if (c == '}') {
+				braceDepth--;
+				assertTrue(braceDepth >= 0, "GLSL closing brace without matching opening brace at index " + i);
+			}
+		}
+		assertEquals(0, braceDepth, "s0_uav_signal.fsh must have balanced braces");
+		JsonObject root = JsonParser.parseString(jsonRaw).getAsJsonObject();
+		JsonArray fields = root.getAsJsonArray("passes").get(0).getAsJsonObject()
+			.getAsJsonObject("uniforms").getAsJsonArray("UavSignalData");
+		assertEquals(3, fields.size(), "uav_signal.json UavSignalData must remain 3 vec4s");
+		assertTrue(fsh.contains("vec4 U0;") && fsh.contains("vec4 U1;") && fsh.contains("vec4 U2;"));
+
+		int mode1If = fsh.indexOf("if (mode < 1.5)");
+		assertTrue(mode1If >= 0, "shader must contain Mode 1 branch");
+		int mode1End = findMatchingBrace(fsh, fsh.indexOf('{', mode1If));
+		assertTrue(mode1End > mode1If, "Mode 1 branch must have matching closing brace");
+
+		String mode1Body = fsh.substring(mode1If, mode1End + 1);
+		String mode2Body = fsh.substring(mode1End + 1);
+
+		// Mode 1 (analog radio FPV) must apply baseline NTSC softness/quantization and static grain floor outside bad/loss branches.
+		String mode1RadioUnconditional = stripIfBlock(
+			stripIfBlock(stripIfBlock(mode1Body, "if (fiberIntact)"), "if (bad > 0.28"),
+			"if (lossMask > 0.01)"
+		);
+		assertTrue(
+			mode1RadioUnconditional.contains("480.0") && mode1RadioUnconditional.contains("270.0"),
+			"Mode 1 analog radio must apply ~480x270 virtual NTSC resolution feel at full link"
+		);
+		assertTrue(
+			mode1RadioUnconditional.contains("baseAnalogGrain") || mode1RadioUnconditional.contains("0.032"),
+			"Mode 1 analog radio must apply non-zero baseline static grain floor (~0.032) at linkQ=1.0"
+		);
+
+		// Mode 2/3 (digital HD / OcuSync) must apply virtual resolution quantization, 4:2:0 chroma subsampling / DCT compression,
+		// and CMOS temporal grain strictly OUTSIDE the bad > 0.14 / linkQ < 0.25 / bad > 0.55 / lostMask > 0.01 blocks.
+		String mode2Unconditional = mode2Body;
+		mode2Unconditional = stripIfBlock(mode2Unconditional, "if (bad > 0.14)");
+		mode2Unconditional = stripIfBlock(mode2Unconditional, "if (linkQ < 0.25)");
+		mode2Unconditional = stripIfBlock(mode2Unconditional, "if (bad > 0.55)");
+		mode2Unconditional = stripIfBlock(mode2Unconditional, "if (lostMask > 0.01)");
+
+		assertTrue(
+			mode2Unconditional.contains("virtualRes") && mode2Unconditional.contains("quantUv") && mode2Unconditional.contains("floor("),
+			"Mode 2/3 must perform virtual sensor resolution UV quantization outside bad > 0.14"
+		);
+		assertTrue(
+			mode2Unconditional.contains("uvChroma") && mode2Unconditional.contains("baseCompression"),
+			"Mode 2/3 must perform 4:2:0 chroma subsampling and baseline compression outside bad > 0.14"
+		);
+		assertTrue(
+			mode2Unconditional.contains("isoGrainAmt") && mode2Unconditional.contains("0.028"),
+			"Mode 2/3 must apply always-on CMOS ISO temporal grain (~0.028 baseline) outside bad > 0.14"
+		);
+		assertTrue(
+			mode2Unconditional.contains("fringeAmt"),
+			"Mode 2/3 must apply slight radial lens chromatic edge fringing outside bad > 0.14"
+		);
+		// Existing heavy degradation branches must remain intact in Mode 2/3.
+		assertTrue(mode2Body.contains("if (bad > 0.14)"), "existing macroblock degradation branch must remain");
+		assertTrue(mode2Body.contains("if (linkQ < 0.25)"), "existing horizontal tear branch must remain");
+		assertTrue(mode2Body.contains("if (bad > 0.55)"), "existing YUV corruption branch must remain");
+		assertTrue(mode2Body.contains("if (lostMask > 0.01)"), "existing freeze veil branch must remain");
+	}
+
+	@Test
+	void signalBridgeProducesNonZeroBaselineForMavicAndFpvAtFullLink() {
+		var offBaseline = UavSignalShaderBridge.computeBaselineDigitalParams(UavSignalShaderBridge.SIGNAL_OFF, 1.0f);
+		assertEquals(0.0f, offBaseline.scanlineStrength(), 1e-6f);
+		assertEquals(0.0f, offBaseline.vignetteStrength(), 1e-6f);
+		assertEquals(0.0f, offBaseline.compressionFloor(), 1e-6f);
+
+		var mavicFull = UavSignalShaderBridge.computeBaselineDigitalParams(UavSignalShaderBridge.SIGNAL_DIGITAL_HD, 1.0f);
+		assertTrue(mavicFull.scanlineStrength() > 0.03f, "Mavic baseline scanlines must be non-zero at linkQ=1.0");
+		assertTrue(mavicFull.vignetteStrength() >= 0.18f, "Mavic baseline vignette must be ~0.20 at linkQ=1.0");
+		assertTrue(mavicFull.compressionFloor() >= 0.20f, "Mavic baseline compression floor must be non-zero at linkQ=1.0");
+
+		var mavicDegraded = UavSignalShaderBridge.computeBaselineDigitalParams(UavSignalShaderBridge.SIGNAL_DIGITAL_HD, 0.35f);
+		assertTrue(mavicDegraded.scanlineStrength() > mavicFull.scanlineStrength());
+		assertTrue(mavicDegraded.vignetteStrength() > mavicFull.vignetteStrength());
+		assertTrue(mavicDegraded.compressionFloor() > mavicFull.compressionFloor());
+
+		var fpvFull = UavSignalShaderBridge.computeBaselineDigitalParams(UavSignalShaderBridge.SIGNAL_ANALOG_FPV, 1.0f);
+		assertTrue(fpvFull.scanlineStrength() >= 0.10f, "FPV analog baseline scanlines must be ~0.11 at linkQ=1.0");
+		assertTrue(fpvFull.vignetteStrength() >= 0.16f, "FPV analog baseline vignette must be non-zero at linkQ=1.0");
+		assertTrue(fpvFull.compressionFloor() > 0.20f, "FPV analog baseline floor must be non-zero at linkQ=1.0");
+
+		FpvLinkTelemetry cleanMavicTel = new FpvLinkTelemetry(
+			31, UavSignalShaderBridge.SIGNAL_DIGITAL_HD, 1.0f, 0.0f, false,
+			0.0f, 0.0f, 0.0f, 0.95f, 70.0f, 3.85f, 0, new double[] {0, 0, 0}, 2, EquipmentAssetRegistry.ID_VOG_17_DROP
+		);
+		var mavicUniforms = UavSignalShaderBridge.buildUniformData(
+			cleanMavicTel, UavCameraState.CameraFeedMode.MAVIC_GIMBAL, false, false, 10.0f
+		);
+		assertEquals(UavSignalShaderBridge.SIGNAL_DIGITAL_HD, mavicUniforms.signalMode(), 1e-6f);
+		assertEquals(1.0f, mavicUniforms.linkQ(), 1e-6f);
+		assertTrue(mavicUniforms.scanlineStrength() > 0.03f);
+		assertTrue(mavicUniforms.vignetteStr() >= 0.18f);
+		assertTrue(mavicUniforms.reserved() >= 0.20f, "U2.w compression floor must be non-zero for Mavic at linkQ=1.0");
+
+		ByteBuffer ubo = ByteBuffer.allocate(UavSignalShaderBridge.UBO_SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+		UavSignalShaderBridge.packStd140(ubo, mavicUniforms);
+		assertEquals(48, ubo.position());
+		assertEquals(mavicUniforms.reserved(), ubo.getFloat(44), 1e-6f, "U2.w must pack cleanly into byte offset 44");
+
+		FpvLinkTelemetry cleanFpvTel = new FpvLinkTelemetry(
+			32, UavSignalShaderBridge.SIGNAL_ANALOG_FPV, 1.0f, 0.0f, false,
+			0.0f, 0.0f, 0.0f, 0.90f, 15.0f, 0.0f, 0, new double[] {0, 0, 0}, 0, ""
+		);
+		var fpvUniforms = UavSignalShaderBridge.buildUniformData(
+			cleanFpvTel, UavCameraState.CameraFeedMode.FPV_CAM, false, false, 10.0f
+		);
+		assertTrue(fpvUniforms.scanlineStrength() >= 0.10f);
+		assertTrue(fpvUniforms.vignetteStr() >= 0.16f);
+		assertTrue(fpvUniforms.reserved() > 0.20f);
+	}
+
+	@Test
+	void mavicHudTopBarNeverOverlapsOnNarrowScreensAndClampsJitter() {
+		int[] widths = {360, 480, 960};
+		int[] jittersX = {-12, -3, 0, 3, 12};
+		int[] jittersY = {-10, 0, 4};
+		int[][] desiredPairs = {
+			{138, 122},
+			{160, 140},
+			{210, 190}
+		};
+
+		for (int screenW : widths) {
+			for (int[] pair : desiredPairs) {
+				for (int jx : jittersX) {
+					for (int jy : jittersY) {
+						UavHudOverlay.MavicTopBarLayout layout = UavHudOverlay.computeMavicTopBarLayout(
+							screenW, pair[0], pair[1], jx, jy
+						);
+						UavHudOverlay.HudRect left = layout.leftStatus();
+						UavHudOverlay.HudRect compass = layout.centerCompass();
+						UavHudOverlay.HudRect right = layout.rightPowerLink();
+
+						assertTrue(left.x() >= 4, "left.x must stay >= 4 at screenW=" + screenW + ", jx=" + jx);
+						assertTrue(left.right() <= compass.x(),
+							"left (" + left.right() + ") must not overlap compass (" + compass.x() + ") at screenW=" + screenW);
+						assertTrue(compass.right() <= right.x(),
+							"compass (" + compass.right() + ") must not overlap right (" + right.x() + ") at screenW=" + screenW);
+						assertTrue(right.right() <= screenW - 4,
+							"right.right (" + right.right() + ") must stay <= screenW-4 at screenW=" + screenW + ", jx=" + jx);
+						assertTrue(compass.w() >= 48, "compass width must remain readable (>= 48 px), got " + compass.w());
+						assertTrue(left.y() >= 4 && compass.y() >= 4 && right.y() >= 4, "top bar y must clamp >= 4");
+					}
+				}
+			}
+		}
+
+		// Verify generic jitter-coordinate clamps keep widgets strictly within [4, screenW - 4] and [4, screenH - 4].
+		assertEquals(4, UavHudOverlay.clampHudX(-20, 60, 360));
+		assertEquals(360 - 60 - 4, UavHudOverlay.clampHudX(340, 60, 360));
+		assertEquals(4, UavHudOverlay.clampHudY(-15, 16, 240));
+		assertEquals(240 - 16 - 4, UavHudOverlay.clampHudY(235, 16, 240));
+	}
+
+	@Test
+	void fpvStickOverlayMapsStickAxesToBoxCoordinates() {
+		int boxX = 100;
+		int boxY = 200;
+		int boxSize = UavHudOverlay.FPV_STICK_BOX_SIZE; // 36
+		int dotSize = UavHudOverlay.FPV_STICK_DOT_SIZE; // 4
+		assertEquals(36, boxSize);
+		assertEquals(4, dotSize);
+
+		// (0, 0) -> exact box center (118, 218).
+		int[] center = UavHudOverlay.mapStickAxesToBoxCenter(boxX, boxY, boxSize, dotSize, 0.0f, 0.0f);
+		assertEquals(118, center[0]);
+		assertEquals(218, center[1]);
+
+		// (-1, +1) -> top-left corner (102, 202), keeping 4x4 dot strictly inside [100..136, 200..236].
+		int[] topLeft = UavHudOverlay.mapStickAxesToBoxCenter(boxX, boxY, boxSize, dotSize, -1.0f, 1.0f);
+		assertEquals(102, topLeft[0]);
+		assertEquals(202, topLeft[1]);
+
+		// (+1, -1) -> bottom-right corner (134, 234).
+		int[] bottomRight = UavHudOverlay.mapStickAxesToBoxCenter(boxX, boxY, boxSize, dotSize, 1.0f, -1.0f);
+		assertEquals(134, bottomRight[0]);
+		assertEquals(234, bottomRight[1]);
+
+		// Out-of-range values clamp cleanly to corners; NaN/Inf fall back to center.
+		int[] clampedHigh = UavHudOverlay.mapStickAxesToBoxCenter(boxX, boxY, boxSize, dotSize, 3.5f, -4.0f);
+		assertEquals(134, clampedHigh[0]);
+		assertEquals(234, clampedHigh[1]);
+		int[] clampedLow = UavHudOverlay.mapStickAxesToBoxCenter(boxX, boxY, boxSize, dotSize, -2.5f, 8.0f);
+		assertEquals(102, clampedLow[0]);
+		assertEquals(202, clampedLow[1]);
+		int[] nonFinite = UavHudOverlay.mapStickAxesToBoxCenter(boxX, boxY, boxSize, dotSize, Float.NaN, Float.POSITIVE_INFINITY);
+		assertEquals(118, nonFinite[0]);
+		assertEquals(218, nonFinite[1]);
+	}
+
+	private static int findMatchingBrace(String src, int openIdx) {
+		if (openIdx < 0 || openIdx >= src.length() || src.charAt(openIdx) != '{') {
+			return -1;
+		}
+		int depth = 0;
+		for (int i = openIdx; i < src.length(); i++) {
+			char c = src.charAt(i);
+			if (c == '{') {
+				depth++;
+			} else if (c == '}') {
+				depth--;
+				if (depth == 0) {
+					return i;
+				}
+			}
+		}
+		return -1;
+	}
+
+	private static String stripIfBlock(String src, String marker) {
+		int idx = src.indexOf(marker);
+		if (idx < 0) {
+			return src;
+		}
+		int open = src.indexOf('{', idx);
+		int close = findMatchingBrace(src, open);
+		if (open < 0 || close < 0) {
+			return src;
+		}
+		return src.substring(0, idx) + src.substring(close + 1);
+	}
 }
