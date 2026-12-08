@@ -90,6 +90,7 @@ public final class Sector0ShaderConfig {
 	private static volatile boolean dynamicLightsEnabled = true;
 	private static volatile boolean bloomEnabled = true;
 	private static volatile boolean atmosphereEnabled = true;
+	private static volatile boolean scopePeripheralDofEnabled = true;
 	private static volatile boolean loaded;
 
 	private Sector0ShaderConfig() {
@@ -111,6 +112,7 @@ public final class Sector0ShaderConfig {
 			dynamicLightsEnabled = Boolean.parseBoolean(props.getProperty("dynamicLights", "true"));
 			bloomEnabled = Boolean.parseBoolean(props.getProperty("bloom", "true"));
 			atmosphereEnabled = Boolean.parseBoolean(props.getProperty("atmosphere", "true"));
+			scopePeripheralDofEnabled = Boolean.parseBoolean(props.getProperty("scopePeripheralDof", "true"));
 		} catch (IOException ignored) {
 			// Fall back safely to balanced MEDIUM defaults.
 		}
@@ -126,6 +128,7 @@ public final class Sector0ShaderConfig {
 		props.setProperty("dynamicLights", Boolean.toString(dynamicLightsEnabled));
 		props.setProperty("bloom", Boolean.toString(bloomEnabled));
 		props.setProperty("atmosphere", Boolean.toString(atmosphereEnabled));
+		props.setProperty("scopePeripheralDof", Boolean.toString(scopePeripheralDofEnabled));
 		try {
 			Files.createDirectories(path.getParent());
 			try (OutputStream out = Files.newOutputStream(path)) {
@@ -191,6 +194,17 @@ public final class Sector0ShaderConfig {
 		save();
 	}
 
+	public static boolean scopePeripheralDofEnabled() {
+		ensureLoaded();
+		return scopePeripheralDofEnabled;
+	}
+
+	public static void setScopePeripheralDofEnabled(boolean enabled) {
+		ensureLoaded();
+		scopePeripheralDofEnabled = enabled;
+		save();
+	}
+
 	public static String summaryLabel() {
 		return tier().label();
 	}
@@ -201,6 +215,7 @@ public final class Sector0ShaderConfig {
 		dynamicLightsEnabled = true;
 		bloomEnabled = true;
 		atmosphereEnabled = true;
+		scopePeripheralDofEnabled = true;
 		save();
 	}
 }

@@ -4744,26 +4744,29 @@ public final class Sector0WorldRenderer {
 			}
 		}
 
-		// Magnified optic ocular eye-relief vignette + recoil shift
-		float scopeVig = 0.0f;
-		float eyeOffX = 0.0f;
-		float eyeOffY = 0.0f;
-		float scopeR = 0.38f;
+		// Non-fullscreen 3D ocular lens rim chromatic aberration + gentle depth-guarded peripheral DoF
+		float scopeDof = 0.0f;
+		float lensU = 0.5f;
+		float lensV = 0.5f;
+		float lensRadiusY = 0.0f;
 		float chrom = 0.0f;
 		if (!UavCameraState.shared().isActive()
 			&& ws.isHoldingFirearm()
 			&& !ws.isCustomizeMode()
-			&& worldState.localSeat().isEmpty()) {
+			&& worldState.localSeat().isEmpty()
+			&& ws.isLensProjectedVisible()) {
 			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
-			if (WeaponOpticReticleRenderer.isMagnifiedScope(opticId)
-				&& !ws.isBackupIronsActive()
-				&& ws.adsProgress01() > 0.55f) {
-				scopeVig = Math.clamp((ws.adsProgress01() - 0.55f) / 0.25f, 0.0f, 1.0f);
-				WeaponProceduralPhysics phys = ws.physics();
-				eyeOffX = Math.clamp(phys.lagYawDeg() * 0.0045f + phys.springRollDeg() * 0.005f, -0.10f, 0.10f);
-				eyeOffY = Math.clamp(phys.springPitchDeg() * 0.0085f + phys.lagPitchDeg() * 0.004f, -0.10f, 0.10f);
-				scopeR = "optic_acog_ta31".equals(opticId) ? 0.36f : 0.39f;
-				chrom = 0.0045f;
+			if (WeaponOpticReticleRenderer.isMagnifiedOcular3DActive(
+				opticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode()
+			)) {
+				lensU = ws.lensScreenU();
+				lensV = ws.lensScreenV();
+				lensRadiusY = ws.lensScreenRadiusY();
+				Sector0ShaderConfig.ShaderTier shaderTier = Sector0ShaderConfig.tier();
+				scopeDof = WeaponShaderBridge.computeScopePeripheralDof01(
+					ws.adsProgress01(), shaderTier, Sector0ShaderConfig.scopePeripheralDofEnabled()
+				);
+				chrom = shaderTier != Sector0ShaderConfig.ShaderTier.OFF ? 0.0045f : 0.0f;
 			}
 		}
 
@@ -4775,10 +4778,10 @@ public final class Sector0WorldRenderer {
 			nvgActive,
 			ws.heat01(),
 			ws.adsProgress01(),
-			scopeVig,
-			eyeOffX,
-			eyeOffY,
-			scopeR,
+			scopeDof,
+			lensU,
+			lensV,
+			lensRadiusY,
 			chrom
 		);
 	}

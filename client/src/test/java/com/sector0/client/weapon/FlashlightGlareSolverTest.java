@@ -185,6 +185,36 @@ final class FlashlightGlareSolverTest {
 		assertEquals(ShellCasingPool.RIFLE_CASING_LENGTH_M, casings.active().get(0).lengthM(), 1e-5f);
 	}
 
+	@Test
+	void weaponFxShaderRemovesFullscreenBlackoutAndGuardsForegroundDof() throws IOException {
+		assertEquals(192, WeaponShaderBridge.UBO_SIZE_BYTES);
+		assertEquals(12, WeaponShaderBridge.UBO_VEC4_COUNT);
+
+		byte[] fshBytes = readResourceBytes("/assets/sector0/shaders/post/s0_weapon_fx.fsh");
+		assertNoUtf8Bom(fshBytes, "s0_weapon_fx.fsh");
+		String fsh = new String(fshBytes, StandardCharsets.UTF_8);
+
+		assertFalse(fsh.contains("vec3(0.015, 0.018, 0.022)"),
+			"s0_weapon_fx.fsh must not paint the outer viewport black during ADS");
+		assertFalse(fsh.contains("outerTube * 0.94"),
+			"legacy fullscreen black outerTube mask must be removed");
+		assertTrue(fsh.contains("MainDepthSampler") && fsh.contains("linearizeViewZ"),
+			"s0_weapon_fx.fsh must guard peripheral DoF with MainDepthSampler + linearizeViewZ");
+
+		// Verify peripheral DoF strength contract: 0 at OFF, 0 below 0.65 ADS, 0 when config disabled, <= 0.45 at HIGH.
+		assertEquals(0.0f, WeaponShaderBridge.computeScopePeripheralDof01(1.0f, ShaderTier.OFF, true), 1e-6f);
+		assertEquals(0.0f, WeaponShaderBridge.computeScopePeripheralDof01(0.65f, ShaderTier.HIGH, true), 1e-6f);
+		assertEquals(0.0f, WeaponShaderBridge.computeScopePeripheralDof01(1.0f, ShaderTier.HIGH, false), 1e-6f);
+		assertEquals(0.0f, WeaponShaderBridge.computeScopePeripheralDof01(Float.NaN, ShaderTier.HIGH, true), 1e-6f);
+
+		float highDof = WeaponShaderBridge.computeScopePeripheralDof01(1.0f, ShaderTier.HIGH, true);
+		float medDof = WeaponShaderBridge.computeScopePeripheralDof01(1.0f, ShaderTier.MEDIUM, true);
+		float lowDof = WeaponShaderBridge.computeScopePeripheralDof01(1.0f, ShaderTier.LOW, true);
+		assertTrue(highDof > 0.20f && highDof <= 0.45f, "HIGH peripheral DoF must be gentle (0.20..0.45), got " + highDof);
+		assertTrue(medDof > 0.15f && medDof <= highDof, "MEDIUM DoF must scale cleanly <= HIGH, got " + medDof);
+		assertTrue(lowDof > 0.05f && lowDof <= medDof, "LOW DoF must scale cleanly <= MEDIUM, got " + lowDof);
+	}
+
 	private static byte[] readResourceBytes(String path) throws IOException {
 		try (var in = FlashlightGlareSolverTest.class.getResourceAsStream(path)) {
 			assertNotNull(in, "Missing resource: " + path);

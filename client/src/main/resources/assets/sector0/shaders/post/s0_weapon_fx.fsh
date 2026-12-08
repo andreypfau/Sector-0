@@ -13,11 +13,11 @@ layout(std140) uniform SamplerInfo {
 
 layout(std140) uniform WeaponFxData {
     vec4 Glare0;      // x=glareIntensity, y=glareScreenX, z=glareScreenY, w=nvgActive
-    vec4 Glare1;      // x=suppression01, y=heatShimmer01, z=scopeVignette01, w=timeSec
+    vec4 Glare1;      // x=suppression01, y=heatShimmer01, z=scopePeripheralDof01, w=timeSec
     vec4 SpotPosR;    // xyz=spotPosViewSpace, w=spotRangeM
     vec4 SpotDirC;    // xyz=spotDirViewSpace, w=spotCosOuter
     vec4 SpotColI;    // rgb=spotColor, w=spotIntensity
-    vec4 ScopeParams; // x=eyeOffsetX, y=eyeOffsetY, z=scopeRadius, w=chromaticEdge
+    vec4 ScopeParams; // x=lensScreenU, y=lensScreenV, z=lensScreenRadiusY (0 if inactive), w=chromaticEdge
     vec4 HeatPlume0;  // x=screenU, y=screenV, z=viewZ_m, w=intensity01
     vec4 HeatPlume1;
     vec4 HeatPlume2;
@@ -85,7 +85,8 @@ void main() {
     float nvgActive = clamp(Glare0.w, 0.0, 1.0);
     float suppression = clamp(Glare1.x, 0.0, 1.0);
     float heatShimmer = clamp(Glare1.y, 0.0, 1.0);
-    float scopeVig = clamp(Glare1.z, 0.0, 1.0);
+    float scopeDof = clamp(Glare1.z, 0.0, 0.45);
+    float scopeChrom = clamp(ScopeParams.w, 0.0, 0.015);
     float timeSec = Glare1.w;
     float spotIntensity = max(SpotColI.w, 0.0);
     float maxPlume = max(
@@ -93,8 +94,8 @@ void main() {
         max(HeatPlume4.w, HeatPlume5.w)
     );
 
-    if (glare <= 0.002 && suppression <= 0.002 && heatShimmer <= 0.002 && scopeVig <= 0.002
-        && spotIntensity <= 0.002 && maxPlume <= 0.005) {
+    if (glare <= 0.002 && suppression <= 0.002 && heatShimmer <= 0.002 && scopeDof <= 0.002
+        && scopeChrom <= 0.0004 && spotIntensity <= 0.002 && maxPlume <= 0.005) {
         fragColor = texture(InSampler, texCoord);
         return;
     }
@@ -143,7 +144,7 @@ void main() {
             float viewZ = linearizeViewZ(rawD);
             if (viewZ > 0.42 && viewZ < SpotPosR.w + 8.0) {
                 vec2 ndc = texCoord * 2.0 - 1.0;
-                float tanHalfY = mix(0.7002, 0.24, scopeVig);
+                float tanHalfY = mix(0.7002, 0.26, step(0.04, ScopeParams.z));
                 vec3 posView = vec3(ndc.x * aspect * tanHalfY * viewZ, ndc.y * tanHalfY * viewZ, -viewZ);
                 vec3 toSurf = posView - SpotPosR.xyz;
                 float dist = length(toSurf);
@@ -208,21 +209,53 @@ void main() {
         }
     }
 
-    // 4) Magnified optic ocular eye-relief shadow + recoil offset + mild chromatic rim.
-    if (scopeVig > 0.002) {
-        vec2 scopeCenter = vec2(0.5) + ScopeParams.xy;
-        float scopeR = clamp(ScopeParams.z, 0.18, 0.55);
-        float rScope = length((texCoord - scopeCenter) * vec2(aspect, 1.0));
-        float chrom = clamp(ScopeParams.w, 0.0, 0.02) * smoothstep(scopeR * 0.72, scopeR * 1.02, rScope) * scopeVig;
-        if (chrom > 0.0004) {
-            vec2 dirOut = normalize(texCoord - scopeCenter + vec2(1e-5));
-            col.r = texture(InSampler, clamp(uv + dirOut * chrom, 0.002, 0.998)).r;
-            col.b = texture(InSampler, clamp(uv - dirOut * chrom, 0.002, 0.998)).b;
+    // 4) Non-fullscreen 3D ocular lens rim chromatic aberration + depth-guarded peripheral DoF.
+    if (ScopeParams.z > 0.04 && (scopeDof > 0.002 || scopeChrom > 0.0004)) {
+        vec2 lensCenter = clamp(ScopeParams.xy, vec2(0.05), vec2(0.95));
+        float lensR = clamp(ScopeParams.z, 0.05, 0.45);
+        vec2 deltaLens = (texCoord - lensCenter) * vec2(aspect, 1.0);
+        float rScope = length(deltaLens);
+
+        if (rScope <= lensR && scopeChrom > 0.0004) {
+            float bevelMask = smoothstep(lensR * 0.78, lensR, rScope);
+            float chromAmt = scopeChrom * bevelMask;
+            if (chromAmt > 0.00025) {
+                vec2 dirOut = rScope > 1e-4 ? (deltaLens / rScope) * vec2(1.0 / max(aspect, 1.0), 1.0) : vec2(1.0, 0.0);
+                col.r = texture(InSampler, clamp(uv + dirOut * chromAmt, 0.002, 0.998)).r;
+                col.b = texture(InSampler, clamp(uv - dirOut * chromAmt, 0.002, 0.998)).b;
+            }
+        } else if (rScope > lensR * 1.04 && scopeDof > 0.002) {
+            // Foreground depth guard: NEVER blur the 3D scope housing, receiver, or 1P hands (viewZ <= 1.25 m)!
+            float rawCenterD = texture(MainDepthSampler, texCoord).r;
+            float centerZ = isSkyDepth(rawCenterD) ? 256.0 : linearizeViewZ(rawCenterD);
+            if (centerZ > 1.25) {
+                float outerMask = smoothstep(lensR * 1.04, lensR * 1.38, rScope);
+                float blurMix = clamp(scopeDof, 0.0, 0.45) * outerMask;
+                if (blurMix > 0.004) {
+                    vec2 pxScale = vec2(1.0 / max(aspect, 1.0), 1.0);
+                    float bokehR = (0.0042 + 0.0058 * outerMask) * (0.65 + 0.85 * scopeDof);
+                    vec2 dirs[8] = vec2[8](
+                        vec2( 1.000,  0.000), vec2( 0.707,  0.707),
+                        vec2( 0.000,  1.000), vec2(-0.707,  0.707),
+                        vec2(-1.000,  0.000), vec2(-0.707, -0.707),
+                        vec2( 0.000, -1.000), vec2( 0.707, -0.707)
+                    );
+                    vec3 accum = col;
+                    float totalW = 1.0;
+                    for (int k = 0; k < 8; k++) {
+                        vec2 tapUv = clamp(uv + dirs[k] * bokehR * pxScale, 0.002, 0.998);
+                        float tapRawD = texture(MainDepthSampler, tapUv).r;
+                        float tapZ = isSkyDepth(tapRawD) ? 256.0 : linearizeViewZ(tapRawD);
+                        // Reject foreground gun/scope taps so dark scope silhouettes never bleed halos onto background!
+                        if (tapZ > 1.25) {
+                            accum += texture(InSampler, tapUv).rgb;
+                            totalW += 1.0;
+                        }
+                    }
+                    col = mix(col, accum / totalW, blurMix);
+                }
+            }
         }
-        float innerShadow = smoothstep(scopeR * 0.84, scopeR * 1.01, rScope);
-        float outerTube = smoothstep(scopeR * 0.97, scopeR * 1.04, rScope);
-        col *= mix(1.0, 0.16, innerShadow * 0.55 * scopeVig);
-        col = mix(col, vec3(0.015, 0.018, 0.022), outerTube * 0.94 * scopeVig);
     }
 
     // 5) Tarkov-style blinding flashlight / NVG IR flood radial veiling glare.

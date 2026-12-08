@@ -124,7 +124,7 @@ public final class WeaponShaderBridge {
 			0.0f, 0.0f, 0.0f, 0.0f,
 			0.0f, 0.0f, -1.0f, 0.9135f,
 			0.933f, 0.961f, 1.0f, 0.0f,
-			0.0f, 0.0f, 0.38f, 0.0f,
+			0.5f, 0.5f, 0.0f, 0.0f,
 			EMPTY_PLUMES
 		);
 
@@ -142,6 +142,7 @@ public final class WeaponShaderBridge {
 				|| suppression01 > ACTIVE_EPS
 				|| heatShimmer01 > ACTIVE_EPS
 				|| scopeVignette01 > ACTIVE_EPS
+				|| chromaticEdge > 0.0004f
 				|| spotIntensity > ACTIVE_EPS
 				|| hasActiveHeatPlume();
 		}
@@ -159,9 +160,9 @@ public final class WeaponShaderBridge {
 	private static float suppression01;
 	private static float heatShimmer01;
 	private static float scopeVignette01;
-	private static float scopeEyeOffX;
-	private static float scopeEyeOffY;
-	private static float scopeRadius = 0.38f;
+	private static float scopeEyeOffX = 0.5f;
+	private static float scopeEyeOffY = 0.5f;
+	private static float scopeRadius = 0.0f;
 	private static float scopeChromatic;
 	private static boolean nvgActiveFlag;
 
@@ -229,8 +230,35 @@ public final class WeaponShaderBridge {
 	}
 
 	/**
-	 * Updates live frame inputs from world rendering (flashlight glare, barrel heat shimmer, magnified optic
-	 * eye-relief vignette, and primary NVG/flashlight spotlight in camera view space).
+	 * Computes gentle peripheral DoF blur mix ({@code 0.0..0.45}) outside the projected 3D ocular lens circle.
+	 * Strictly {@code 0.0} at {@link ShaderTier#OFF}, when config-disabled, or below {@code adsProgress01 = 0.65}.
+	 */
+	public static float computeScopePeripheralDof01(
+		float adsProgress01,
+		ShaderTier tier,
+		boolean enabled
+	) {
+		if (!enabled
+			|| tier == null
+			|| tier == ShaderTier.OFF
+			|| !Float.isFinite(adsProgress01)
+			|| adsProgress01 <= 0.65f) {
+			return 0.0f;
+		}
+		float t = Math.clamp((adsProgress01 - 0.65f) / 0.35f, 0.0f, 1.0f);
+		float smooth = t * t * (3.0f - 2.0f * t);
+		float tierMax = switch (tier) {
+			case LOW -> 0.18f;
+			case MEDIUM -> 0.32f;
+			case HIGH -> 0.42f;
+			case OFF -> 0.0f;
+		};
+		return smooth * tierMax;
+	}
+
+	/**
+	 * Updates live frame inputs from world rendering (flashlight glare, barrel heat shimmer, 3D ocular lens
+	 * screen projection + peripheral DoF, and primary NVG/flashlight spotlight in camera view space).
 	 */
 	public static void updateFrameState(
 		float dtS,
@@ -240,10 +268,10 @@ public final class WeaponShaderBridge {
 		boolean nvgActive,
 		float heat01,
 		float adsProgress01,
-		float scopeVig01,
-		float eyeOffX,
-		float eyeOffY,
-		float opticRadius,
+		float scopeDof01,
+		float lensScreenU,
+		float lensScreenV,
+		float lensRadiusNormY,
 		float chromaticEdge
 	) {
 		smoothedGlare01 = FlashlightGlareSolver.stepPupil(smoothedGlare01, targetGlare01, dtS);
@@ -255,11 +283,11 @@ public final class WeaponShaderBridge {
 		heatShimmer01 = (heat01 > 0.34f && adsProgress01 > 0.25f)
 			? Math.clamp((heat01 - 0.34f) / 0.66f, 0.0f, 1.0f) * adsProgress01
 			: 0.0f;
-		scopeVignette01 = Float.isFinite(scopeVig01) ? Math.clamp(scopeVig01, 0.0f, 1.0f) : 0.0f;
-		scopeEyeOffX = Float.isFinite(eyeOffX) ? Math.clamp(eyeOffX, -0.18f, 0.18f) : 0.0f;
-		scopeEyeOffY = Float.isFinite(eyeOffY) ? Math.clamp(eyeOffY, -0.18f, 0.18f) : 0.0f;
-		scopeRadius = Float.isFinite(opticRadius) ? Math.clamp(opticRadius, 0.18f, 0.55f) : 0.38f;
-		scopeChromatic = Float.isFinite(chromaticEdge) ? Math.clamp(chromaticEdge, 0.0f, 0.02f) : 0.0f;
+		scopeVignette01 = Float.isFinite(scopeDof01) ? Math.clamp(scopeDof01, 0.0f, 0.45f) : 0.0f;
+		scopeEyeOffX = Float.isFinite(lensScreenU) ? Math.clamp(lensScreenU, 0.05f, 0.95f) : 0.5f;
+		scopeEyeOffY = Float.isFinite(lensScreenV) ? Math.clamp(lensScreenV, 0.05f, 0.95f) : 0.5f;
+		scopeRadius = Float.isFinite(lensRadiusNormY) ? Math.clamp(lensRadiusNormY, 0.0f, 0.45f) : 0.0f;
+		scopeChromatic = Float.isFinite(chromaticEdge) ? Math.clamp(chromaticEdge, 0.0f, 0.015f) : 0.0f;
 	}
 
 	public static void clearPrimarySpotLight() {
@@ -554,9 +582,9 @@ public final class WeaponShaderBridge {
 		suppression01 = 0.0f;
 		heatShimmer01 = 0.0f;
 		scopeVignette01 = 0.0f;
-		scopeEyeOffX = 0.0f;
-		scopeEyeOffY = 0.0f;
-		scopeRadius = 0.38f;
+		scopeEyeOffX = 0.5f;
+		scopeEyeOffY = 0.5f;
+		scopeRadius = 0.0f;
 		scopeChromatic = 0.0f;
 		nvgActiveFlag = false;
 		clearPrimarySpotLight();
