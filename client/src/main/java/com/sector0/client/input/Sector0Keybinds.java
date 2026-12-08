@@ -1913,7 +1913,7 @@ public final class Sector0Keybinds {
 		prevJumpDown = jumpDown;
 
 		PlayerStance curStance = ws.getLocalStance();
-		if (weaponProne != null && weaponProne.consumeClick()) {
+		if ((weaponProne != null && weaponProne.consumeClick()) || qa.stabilizer()) {
 			if (curStance == PlayerStance.PRONE) {
 				tryRiseFromProne(client, player, ws, PlayerStance.STANDING, nowMs);
 			} else {

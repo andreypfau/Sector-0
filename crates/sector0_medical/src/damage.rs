@@ -2,7 +2,7 @@ use crate::zones::{
     BodyZone, DismembermentKind, LifeState, PlayerMedicalState, WoundInstance, WoundKind,
 };
 
-pub const DEFAULT_BLEEDOUT_S: f32 = 30.0;
+pub const DEFAULT_BLEEDOUT_S: f32 = 60.0;
 pub const OVERKILL_INSTANT_DEATH: f32 = 2.5;
 pub const OVERKILL_EXPLOSIVE_SCATTER: f32 = 3.0;
 pub const OVERKILL_ZONE_DESTROYED: f32 = 5.0;
@@ -270,15 +270,15 @@ fn generate_cause_wounds(
 
     match cause {
         DamageCause::Shrapnel => {
-            if damage >= 22.0 && r < 0.45 {
+            if damage >= 20.0 && r < 0.48 {
                 push_wound(state, hit, WoundKind::HeavyBleed, sev);
-            } else if damage >= 8.0 || z_hp_after <= 0.0 {
+            } else if damage >= 3.5 || z_hp_after <= 0.0 {
                 push_wound(state, hit, WoundKind::LightBleed, sev);
             }
-            if z_hp_after <= 0.0 || (damage >= 14.0 && r < 0.60) {
+            if z_hp_after <= 0.0 || (damage >= 6.0 && r < 0.72) {
                 push_wound(state, hit, WoundKind::LodgedShrapnel, sev);
             }
-            if hit.zone.is_limb() && (z_hp_after <= 0.0 || (damage >= 28.0 && r < 0.35)) {
+            if hit.zone.is_limb() && (z_hp_after <= 0.0 || (damage >= 24.0 && r < 0.35)) {
                 push_wound(state, hit, WoundKind::Fracture, sev);
             }
         }

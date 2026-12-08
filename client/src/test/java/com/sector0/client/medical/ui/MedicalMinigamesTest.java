@@ -238,6 +238,70 @@ final class MedicalMinigamesTest {
 	}
 
 	@Test
+	void ifak_hold_progress_is_strictly_monotonic_under_stale_acks_and_respects_server_dwell() {
+		// Downed Thorax with HeavyBleed must choose TORSO_TAMPONADE, while bleed-free Downed Thorax chooses IFAK_REVIVE.
+		assertEquals(
+			MinigameMode.TORSO_TAMPONADE,
+			LimbMinigameController.inferMode(
+				MedicalAssetRegistry.ID_IFAK_MEDKIT, BodyZone.THORAX, false, true, false, true, true
+			)
+		);
+		assertEquals(
+			MinigameMode.IFAK_REVIVE,
+			LimbMinigameController.inferMode(
+				MedicalAssetRegistry.ID_IFAK_MEDKIT, BodyZone.THORAX, false, false, false, true, true
+			)
+		);
+
+		List<ClientMessage> sent = new ArrayList<>();
+		LimbMinigameController ctrl = new LimbMinigameController(sent::add);
+		ctrl.startSession(
+			55, MinigameMode.IFAK_HEAL, MedicalClientState.TARGET_SELF, 1,
+			BodyZone.THORAX, 0, 2, MedicalAssetRegistry.ID_IFAK_MEDKIT, 4
+		);
+		ctrl.setPointerHeld(true);
+
+		float prevProgress = 0.0f;
+		float simTime = 0.0f;
+		float lastCommitTime = 0.0f;
+		int prevCommits = 0;
+		for (int frame = 0; frame < 140 && ctrl.isActive(); frame++) {
+			float dt = 0.016f;
+			simTime += dt;
+			ctrl.tick(dt);
+			// Simulate stale server ACK lagging 1 step behind every 3 ticks (50 ms server tick grid).
+			if (frame % 3 == 0 && ctrl.isActive()) {
+				int staleServerSteps = Math.max(0, ctrl.completedSteps() - 1);
+				ctrl.syncServerProgress(staleServerSteps, 4);
+			}
+			float prog = ctrl.totalProgress01();
+			assertTrue(prog + 1e-6f >= prevProgress,
+				"IFAK progress snapped backwards at frame " + frame + ": " + prevProgress + " -> " + prog);
+			prevProgress = prog;
+
+			if (sent.size() > prevCommits) {
+				if (prevCommits > 0) {
+					float interval = simTime - lastCommitTime;
+					assertTrue(interval >= 0.37f,
+						"IFAK step interval too fast for server dwell: " + interval + "s");
+				}
+				lastCommitTime = simTime;
+				prevCommits = sent.size();
+			}
+		}
+
+		assertEquals(4, sent.size(), "must emit all 4 IFAK steps smoothly");
+		for (int i = 0; i < 4; i++) {
+			MedicalActionCommit c = (MedicalActionCommit) sent.get(i);
+			assertEquals(55, c.sessionId());
+			assertEquals(MedicalClientState.STEP_IFAK_TICK, c.stepKind());
+			assertEquals(i + 1, c.stepIndex());
+		}
+		assertEquals(1.0f, ctrl.totalProgress01(), 1e-5f);
+		assertTrue(ctrl.isComplete());
+	}
+
+	@Test
 	void syringe_dose_motions_move_plunger_strictly_along_z_and_scale_liquid_flush() {
 		MedicalAssetRegistry reg = new MedicalAssetRegistry();
 		MedicalModelAssets syringe = reg.getMedical(MedicalAssetRegistry.ID_ADRENALINE_SYRINGE);

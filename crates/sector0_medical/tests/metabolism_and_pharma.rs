@@ -137,7 +137,7 @@ fn downed_bleedout_ticks_realtime_doubles_on_heavy_bleed_slows_when_stopped_and_
         0.5,
     );
     assert!(
-        matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 30.0).abs() < 1e-3)
+        matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 60.0).abs() < 1e-3)
     );
 
     // Ensure a HeavyBleed is active on Thorax.
@@ -152,31 +152,31 @@ fn downed_bleedout_ticks_realtime_doubles_on_heavy_bleed_slows_when_stopped_and_
         surface_v: 0.5,
     });
 
-    // Ticking 2.0s with HeavyBleed drains bleedout_s at 2.0x -> -4.0s (26.0s remaining).
+    // Ticking 2.0s with HeavyBleed drains bleedout_s at 2.0x -> -4.0s (56.0s remaining).
     step_physiology(&mut state, 2.0, ActivityLevel::Idle);
     assert!(
-        matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 26.0).abs() < 0.05),
-        "expected 26.0s remaining, got {:?}",
+        matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 56.0).abs() < 0.05),
+        "expected 56.0s remaining, got {:?}",
         state.life_state
     );
 
     // IFAK revive must fail while bleeding is still active!
     assert!(!revive_downed_with_ifak(&mut state, BodyZone::Thorax));
 
-    // Morphine 0.50 ml extends bleedout_s by +15.0s -> 41.0s.
+    // Morphine 0.50 ml extends bleedout_s by +15.0s -> 71.0s.
     apply_syringe_dose(&mut state, SyringeDrug::Morphine, 50);
     assert!(
-        matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 41.0).abs() < 0.05),
-        "expected 41.0s after morphine, got {:?}",
+        matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 71.0).abs() < 0.05),
+        "expected 71.0s after morphine, got {:?}",
         state.life_state
     );
 
-    // Stop active bleeding -> bleedout ticks at 0.35x over 2.0s (-0.70s -> 40.3s).
+    // Stop active bleeding -> bleedout ticks at 0.35x over 2.0s (-0.70s -> 70.3s).
     state.zone_mut(BodyZone::Thorax).remove_wound_by_id(wid);
     step_physiology(&mut state, 2.0, ActivityLevel::Idle);
     assert!(
-        matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 40.3).abs() < 0.05),
-        "expected 40.3s after bleeding stopped, got {:?}",
+        matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 70.3).abs() < 0.05),
+        "expected 70.3s after bleeding stopped, got {:?}",
         state.life_state
     );
 
@@ -207,4 +207,79 @@ fn downed_bleedout_ticks_realtime_doubles_on_heavy_bleed_slows_when_stopped_and_
         state_adren.any_heavy_bleeding(),
         "adrenaline revive must NOT magically stop bleeds"
     );
+}
+
+#[test]
+fn downed_torso_heavy_bleed_allows_ifak_tamponade_then_revive_and_bare_shrapnel_wounds() {
+    use sector0_medical::{CabContext, MedItemKind, SessionMode, TargetRef, TreatmentLedger};
+
+    // 1) Bare-skin light drone shrapnel (7.0 HP on LeftArm) reliably leaves LightBleed + LodgedShrapnel.
+    let mut shrap = PlayerMedicalState::default();
+    apply_anatomical_damage(
+        &mut shrap,
+        AnatomicalHit::default_for(BodyZone::LeftArm),
+        7.0,
+        DamageCause::Shrapnel,
+        0.0,
+        0.0,
+        100.0,
+        0.2,
+    );
+    assert!(shrap.zone(BodyZone::LeftArm).bleeding);
+    assert!(
+        shrap
+            .zone(BodyZone::LeftArm)
+            .has_wound(WoundKind::LodgedShrapnel)
+    );
+
+    // 2) Downed target with HeavyBleed on Thorax: IFAK starts IfakTorsoTamponade (not rejected!),
+    // then after bleed stops, IFAK starts IfakReviveDowned.
+    let medic = PlayerMedicalState::default();
+    let mut downed = PlayerMedicalState::default();
+    downed.zone_mut(BodyZone::Thorax).hp = 0.0;
+    downed.life_state = LifeState::Downed { bleedout_s: 60.0 };
+    let wid = downed.alloc_wound_id();
+    downed.zone_mut(BodyZone::Thorax).add_wound(WoundInstance {
+        wound_id: wid,
+        kind: WoundKind::HeavyBleed,
+        severity_01: 0.75,
+        surface_side: 0,
+        surface_u: 0.5,
+        surface_v: 0.5,
+    });
+    let mut ledger = TreatmentLedger::default();
+    let s1 = ledger
+        .start_session(
+            1,
+            &medic,
+            TargetRef::AllyPlayer(2),
+            &downed,
+            BodyZone::Thorax,
+            wid,
+            MedItemKind::IfakMedkit,
+            0,
+            CabContext::OnFoot,
+            0.0,
+        )
+        .expect("IFAK tamponade must be allowed on downed bleeding torso");
+    assert_eq!(s1.mode, SessionMode::IfakTorsoTamponade);
+    assert!(ledger.cancel_session(s1.session_id, 1));
+
+    // Once bleeding stops, IFAK starts IfakReviveDowned.
+    downed.zone_mut(BodyZone::Thorax).remove_wound_by_id(wid);
+    let s2 = ledger
+        .start_session(
+            1,
+            &medic,
+            TargetRef::AllyPlayer(2),
+            &downed,
+            BodyZone::Thorax,
+            0,
+            MedItemKind::IfakMedkit,
+            0,
+            CabContext::OnFoot,
+            1.0,
+        )
+        .expect("IFAK revive must start once all bleeds are stopped");
+    assert_eq!(s2.mode, SessionMode::IfakReviveDowned);
 }

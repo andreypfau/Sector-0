@@ -43,6 +43,8 @@ import com.sector0.client.uav.UavWorldRenderer;
 import com.sector0.client.vfx.DecalTextureAtlas;
 import com.sector0.client.vfx.MuzzleBlastPool;
 import com.sector0.client.weapon.WeaponAssetRegistry;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import com.sector0.client.weapon.WeaponWorldRenderer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -888,6 +890,10 @@ public final class EquipmentWorldRenderer {
 		boolean hasMedMain = MedicalAssetRegistry.isMedicalOrProvision(rawMainId);
 		boolean hasMedOff = MedicalAssetRegistry.isMedicalOrProvision(rawOffId);
 		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !activeMedUseAnim) {
+			if (mainStack.isEmpty() && offStack.isEmpty()
+				&& trySubmitUnarmedProneCrawlHands(partialTicks, poseStack, collector, playerState, fph)) {
+				return;
+			}
 			vanillaRenderer.submitHandsWithItems(partialTicks, poseStack, collector, playerState, fph);
 			return;
 		}
@@ -2008,6 +2014,95 @@ public final class EquipmentWorldRenderer {
 		poseStack.popPose();
 	}
 
+	/**
+	 * Renders alternating 1st-person army-crawl forearms along the lower screen when unarmed and
+	 * actively prone-crawling, using the existing 2-point IK arm helper.
+	 */
+	private static boolean trySubmitUnarmedProneCrawlHands(
+		float partialTicks,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		PlayerRenderState playerState,
+		FirstPersonHandsAndItemsRenderState fph
+	) {
+		Minecraft mc = Minecraft.getInstance();
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		if (mc != null && mc.player != null
+			&& (ws.getLocalStance() == PlayerStance.PRONE
+				|| ws.physics().proneProgress01() > 0.001f
+				|| ws.physics().crawlBlend01() > 0.001f)) {
+			Vec3 dm = mc.player.getDeltaMovement();
+			float vx = (float) dm.x * 20.0f;
+			float vy = (float) dm.y * 20.0f;
+			float vz = (float) dm.z * 20.0f;
+			float yawRad = (float) Math.toRadians(mc.player.getYRot());
+			float fwdX = -(float) Math.sin(yawRad);
+			float fwdZ = (float) Math.cos(yawRad);
+			float rightX = -(float) Math.cos(yawRad);
+			float rightZ = -(float) Math.sin(yawRad);
+			ws.stepRenderFrame(
+				Sector0WorldRenderer.frameTimeNs(),
+				mc.player.getYRot(),
+				mc.player.getXRot(),
+				64.0f,
+				vx * rightX + vz * rightZ,
+				vx * fwdX + vz * fwdZ,
+				vy,
+				mc.player.onGround()
+			);
+		}
+		float proneT = ws.physics().proneProgress01();
+		float crawlT = ws.physics().crawlBlend01();
+		if (proneT <= 0.05f || crawlT <= 0.05f) {
+			return false;
+		}
+		AvatarRenderState avatarState = playerState.avatarRenderState;
+		if (avatarState == null || avatarState.isInvisible || mc == null) {
+			return false;
+		}
+		@SuppressWarnings("unchecked")
+		AvatarRenderer<?> avatarRenderer = mc.getEntityRenderDispatcher().getRenderer(avatarState);
+		if (avatarRenderer == null) {
+			return false;
+		}
+		int packedLight = resolveLocalPlayerLight(mc, playerState);
+		Identifier skinTex = avatarState.skin.body().texturePath();
+		float walkPos = mc.player != null
+			? mc.player.walkAnimation.position(partialTicks)
+			: avatarState.walkAnimationPos;
+		float phase = walkPos * 1.45f;
+		float blend = smoothstep01(proneT) * smoothstep01(crawlT);
+
+		poseStack.pushPose();
+		poseStack.rotateDegrees(Axis.XP, (fph.viewXRot - fph.xBob) * 0.1f);
+		poseStack.rotateDegrees(Axis.YP, (fph.viewYRot - fph.yBob) * 0.1f);
+		for (int side = 0; side < 2; side++) {
+			boolean rightArm = side == 1;
+			float sideSign = rightArm ? 1.0f : -1.0f;
+			float armPhase = rightArm ? phase : (phase + (float) Math.PI);
+			float reach = Mth.sin(armPhase);
+			float lift = Math.max(0.0f, Mth.cos(armPhase));
+			float pullPress = Math.max(0.0f, -reach);
+
+			Vector3f shoulder = new Vector3f(
+				sideSign * (0.48f - reach * 0.04f),
+				Mth.lerp(blend, -0.82f, -0.46f + lift * 0.03f),
+				-0.14f - reach * 0.06f
+			);
+			Vector3f fist = new Vector3f(
+				sideSign * (0.20f + (1.0f - reach) * 0.07f),
+				Mth.lerp(blend, -0.78f, -0.34f + lift * 0.095f - pullPress * 0.045f),
+				-0.58f - reach * 0.22f
+			);
+			submitFirstPersonMedicalArmBetween(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+				shoulder, fist, sideSign * (-18.0f + reach * 12.0f), 0.72f, rightArm
+			);
+		}
+		poseStack.popPose();
+		return true;
+	}
+
 	private static float smoothstep01(float x) {
 		float t = Math.clamp(Float.isFinite(x) ? x : 0.0f, 0.0f, 1.0f);
 		return t * t * (3.0f - 2.0f * t);
@@ -2411,7 +2506,8 @@ public final class EquipmentWorldRenderer {
 				float jy = ((((seed >>> 8) & 0xFF) / 255.0f) - 0.5f) * 0.024f;
 				if (side == 0 || side == 1) {
 					float zSign = side == 0 ? -1.0f : 1.0f;
-					float sx = fCx + (side == 0 ? fU : -fU) * (fHx * 1.35f);
+					// PlayerModel -X is player's right whereas damage.rs/surfaceU uses +X = right.
+					float sx = fCx + (side == 0 ? -fU : fU) * (fHx * 1.35f);
 					float zBase = zSign * (fHz + fEps);
 					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.4f, fLocalY + jy * 0.3f, zBase, zSign, fSoakW * 0.46f, fSoakH * 0.40f, 0.004f, 0xFF5A090D, packedLight, p, n);
 					emitFlatStainZ(vc, mat, normMat, sx - jx * 1.1f, Math.min(fMaxY, fLocalY + fSoakH * 0.16f + jy), zBase + zSign * 0.001f, zSign, fSoakW * 0.32f, fSoakH * 0.30f, 0.004f, 0xFF6B0A0F, packedLight, p, n);

@@ -445,7 +445,7 @@ pub fn apply_syringe_dose(state: &mut PlayerMedicalState, drug: SyringeDrug, dos
             if let LifeState::Downed { bleedout_s } = state.life_state {
                 let bonus = if q >= 50 { 15.0 } else { 8.0 };
                 state.life_state = LifeState::Downed {
-                    bleedout_s: (bleedout_s + bonus).min(90.0),
+                    bleedout_s: (bleedout_s + bonus).min(120.0),
                 };
             }
         }

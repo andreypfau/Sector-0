@@ -60,7 +60,7 @@ use sector0_protocol::messages::{
 use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::{
     CustomFragmentBurst, PendingBackblast, PendingBackblasts, PendingFragmentBursts,
-    detach_vehicle_turret, shell_decal_style,
+    detach_vehicle_turret, ray_segment_capsule_hit, shell_decal_style,
 };
 use crate::destruct_plugin::{
     BlastWaveNotification, ExplosionRequest, TickBrokenBlocks, count_occluding_voxels,
@@ -84,6 +84,7 @@ use crate::intel_plugin::{TEAM_FRIENDLY, TEAM_NEUTRAL, TacticalIntelState};
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
+use crate::npc_plugin::RagdollNpc;
 use crate::proving_ground::{GROUND_SURFACE_Y, SupplyZones};
 use crate::vehicle_plugin::{
     NextIds, SmokeCloudEntry, SmokeClouds, StrategicCameraView, Vehicle, VehicleCatalog,
@@ -3954,6 +3955,7 @@ struct UavStepContext<'w, 's> {
     veh_catalog: Res<'w, VehicleCatalog>,
     vehicle_index: Res<'w, VehicleIndex>,
     vehicles: Query<'w, 's, (Entity, &'static mut Vehicle)>,
+    ragdoll_npcs: Query<'w, 's, (Entity, &'static RagdollNpc)>,
     seated_players: Query<'w, 's, (Entity, &'static Owner, &'static VehicleOccupant), With<Player>>,
     map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
     frag_bursts: ResMut<'w, PendingFragmentBursts>,
@@ -4711,6 +4713,117 @@ fn step_launchers_and_uavs(
             }
         }
 
+        // Direct UAV collision against living/downed/dead characters (players & RagdollNpcs),
+        // so armed FPVs and loitering munitions detonate right on contact instead of passing through!
+        let mut hit_character: Option<(f64, DVec3, Vec3)> = None;
+        if total_t > collision_grace_s {
+            let char_probe = seg_len + 0.45;
+            let uav_extra_r = if is_quad { 0.30 } else { 0.45 };
+            for (_, npc) in &ctx.ragdoll_npcs {
+                if npc.is_obliterated() {
+                    continue;
+                }
+                let (h, r) = npc.capsule_dimensions();
+                let foot = bevy_math::DVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
+                if let Some(t) =
+                    ray_segment_capsule_hit(prev, seg_dir, char_probe, foot, h, r + uav_extra_r)
+                    && hit_character.as_ref().is_none_or(|(bt, _, _)| t < *bt)
+                {
+                    let hp = prev + seg_dir * t.min(char_probe);
+                    hit_character = Some((t, hp, (-seg_dir).as_vec3().normalize_or(Vec3::Y)));
+                }
+            }
+            for (p_ent, _, tf, occ) in &players {
+                if occ.is_some()
+                    || (uav.owner_entity == Some(p_ent) && total_t < 1.0)
+                    || (uav.operator_live == Some(p_ent) && total_t < 1.0)
+                {
+                    continue;
+                }
+                if let Some(t) = ray_segment_capsule_hit(
+                    prev,
+                    seg_dir,
+                    char_probe,
+                    tf.translation,
+                    1.8,
+                    0.38 + uav_extra_r,
+                ) && hit_character.as_ref().is_none_or(|(bt, _, _)| t < *bt)
+                {
+                    let hp = prev + seg_dir * t.min(char_probe);
+                    hit_character = Some((t, hp, (-seg_dir).as_vec3().normalize_or(Vec3::Y)));
+                }
+            }
+        }
+
+        let char_closer_than_veh = hit_character
+            .as_ref()
+            .is_some_and(|(tc, _, _)| hit_vehicle.as_ref().is_none_or(|(_, _, tv, _)| *tc < *tv));
+        if char_closer_than_veh && let Some((_, hit_pos, norm)) = hit_character {
+            let detonated = match &uav.dynamics {
+                UavFlightDynamics::FixedWing(_) => {
+                    if spec.warhead.is_some() {
+                        queue_warhead_detonation(
+                            uav,
+                            spec,
+                            hit_pos,
+                            norm,
+                            seg_dir.as_vec3(),
+                            false,
+                            &mut explosions,
+                            &mut ctx.frag_bursts,
+                            ctx.map_atlas.as_deref_mut(),
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                UavFlightDynamics::Quad(q) => {
+                    let min_spd = q.params.impact_detonate_min_speed_mps.max(4.0);
+                    if uav.spec_id == ITEM_ID_FPV_QUAD_10
+                        && q.warhead_armed
+                        && !uav.payload_id.is_empty()
+                        && impact_speed_mps >= min_spd
+                        && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
+                    {
+                        queue_ordnance_detonation(
+                            uav.uav_id,
+                            uav.owner_entity,
+                            uav.team_id,
+                            ord,
+                            hit_pos,
+                            norm,
+                            seg_dir.as_vec3(),
+                            false,
+                            &mut explosions,
+                            &mut ctx.frag_bursts,
+                            ctx.map_atlas.as_deref_mut(),
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            despawns.push((
+                idx,
+                UavDespawnMsg {
+                    uav_id: uav.uav_id,
+                    reason: if detonated {
+                        DESPAWN_REASON_IMPACT
+                    } else {
+                        DESPAWN_REASON_CRASH
+                    },
+                    pos: hit_pos.to_array(),
+                    normal: norm.to_array(),
+                    hit_vehicle_id: None,
+                    warhead_detonated: detonated,
+                },
+                detonated,
+            ));
+            continue;
+        }
+
         if let Some((v_ent, veh_id, t_hit, norm)) = hit_vehicle {
             let entry_world = prev + seg_dir * t_hit.min(seg_len + 0.65);
             let mut detonated = false;
@@ -5068,6 +5181,39 @@ fn step_launchers_and_uavs(
         if let Some((v_ent, _, t, n)) = hit_veh {
             let hp = prev + seg_dir * t.min(seg_len);
             best_surface = Some((t, hp, n, Some(v_ent)));
+        }
+        if !is_timed {
+            for (_, npc) in &ctx.ragdoll_npcs {
+                if npc.is_obliterated() {
+                    continue;
+                }
+                let (h, r) = npc.capsule_dimensions();
+                let foot = bevy_math::DVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
+                if let Some(t) =
+                    ray_segment_capsule_hit(prev, seg_dir, probe_dist, foot, h, r + radius + 0.12)
+                    && best_surface.as_ref().is_none_or(|(bt, _, _, _)| t < *bt)
+                {
+                    let hp = prev + seg_dir * t.min(seg_len);
+                    best_surface = Some((t, hp, Vec3::Y, None));
+                }
+            }
+            for (_, _, tf, occ) in &players {
+                if occ.is_some() {
+                    continue;
+                }
+                if let Some(t) = ray_segment_capsule_hit(
+                    prev,
+                    seg_dir,
+                    probe_dist,
+                    tf.translation,
+                    1.8,
+                    0.38 + radius + 0.12,
+                ) && best_surface.as_ref().is_none_or(|(bt, _, _, _)| t < *bt)
+                {
+                    let hp = prev + seg_dir * t.min(seg_len);
+                    best_surface = Some((t, hp, Vec3::Y, None));
+                }
+            }
         }
         if let Some((t, hp, n)) = voxel_hit
             && best_surface.as_ref().is_none_or(|(bt, _, _, _)| t < *bt)

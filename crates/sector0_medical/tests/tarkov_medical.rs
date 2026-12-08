@@ -21,7 +21,7 @@ fn leg_blackout_drops_movement_speed_and_keeps_player_alive() {
     assert_eq!(state.zone(BodyZone::RightArm).max_hp, 60.0);
     assert_eq!(state.zone(BodyZone::LeftLeg).max_hp, 65.0);
     assert_eq!(state.zone(BodyZone::RightLeg).max_hp, 65.0);
-    assert_eq!(DEFAULT_BLEEDOUT_S, 30.0);
+    assert_eq!(DEFAULT_BLEEDOUT_S, 60.0);
     assert_eq!(OVERKILL_ZONE_DESTROYED, 5.0);
     assert_eq!(MAX_WOUNDS_PER_ZONE, 4);
 
@@ -76,8 +76,8 @@ fn moderate_overkill_transitions_to_downed_not_dead() {
 
     let finishing = apply_zone_damage(&mut state, BodyZone::Thorax, 25.0, false);
     assert!(
-        matches!(finishing.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 30.0).abs() < 1e-3),
-        "expected Downed(30.0), got {:?}",
+        matches!(finishing.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 60.0).abs() < 1e-3),
+        "expected Downed(60.0), got {:?}",
         finishing.life_state
     );
     assert_eq!(finishing.ragdoll, None);

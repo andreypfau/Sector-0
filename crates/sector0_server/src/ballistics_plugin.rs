@@ -29,7 +29,10 @@ use sector0_data::ammo::{GuidanceMode, ShellDef, ShellKind};
 use sector0_data::uav::FragmentProfileDef;
 use sector0_data::vehicle::{BackblastDef, VehicleSpec};
 use sector0_destruct::BlockStrengthClass;
-use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState, resolve_anatomical_hit};
+use sector0_medical::armor_hook::{ArmorSurfaceResult, BallisticHitInput, evaluate_armored_hit};
+use sector0_medical::{
+    AnatomicalHit, BallisticWoundParams, BodyZone, DamageCause, LifeState, resolve_anatomical_hit,
+};
 use sector0_protocol::limits::MAX_GUIDED_UPDATES;
 use sector0_protocol::messages::{
     BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BackblastEventMsg, BlastWaveEventMsg,
@@ -37,9 +40,10 @@ use sector0_protocol::messages::{
     ProjectileImpactMsg, ProjectileSpawnMsg, ProjectileUpdateBatchMsg, ProjectileUpdateEntry,
     SHELL_STYLE_AUTOCANNON_BULLET, SHELL_STYLE_HE_BLAST, SHELL_STYLE_HEAT, SHELL_STYLE_KINETIC_AP,
     ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind, VehicleCueMsg,
-    VehicleHitDecalMsg,
+    VehicleHitDecalMsg, WeaponBulletImpactMsg,
 };
 use sector0_vehicle_physics::spawn_detached_turret;
+use sector0_weapons::{PlayerStance, VoxelMaterialClass, resolve_anatomical_hit_for_stance};
 
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{
@@ -50,18 +54,22 @@ use crate::ew_jammer_plugin::{EwJammerObb, EwJammerRegistry, ray_hit_jammer_obb}
 use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{
-    PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_postmortem_corpse_damage,
+    PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_corpse_kinetic_impulse,
+    apply_postmortem_corpse_damage,
 };
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
-    RagdollNpc, angle_of_xz, apply_projectile_hit_to_npc, apply_shrapnel_hit_to_npc,
-    shell_can_hit_dead_corpse,
+    RagdollNpc, ZONE_BIT_OBLITERATED, angle_of_xz, apply_projectile_hit_to_npc,
+    apply_shrapnel_hit_to_npc_armored, shell_can_hit_dead_corpse,
 };
 use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::uav_plugin::{UavCatalog, UavRegistry, resolve_projectile_against_uavs};
 use crate::vehicle_plugin::{
     NextIds, SmokeCloudEntry, SmokeClouds, Vehicle, VehicleCatalog, VehicleOccupant,
     compute_vehicle_bones,
+};
+use crate::weapon_plugin::{
+    MATERIAL_CLASS_FLESH, PlayerArmorLoadout, ray_segment_corpse_obb_hit, s0_yaw_from_mc_yaw_deg,
 };
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -70,6 +78,7 @@ pub const FRAGMENT_MAX_AGE_S: f32 = 1.60;
 pub const MAX_ACTIVE_FRAGMENTS: usize = 384;
 const FRAGMENT_MIN_SPEED_MPS: f32 = 65.0;
 const MAX_FRAGMENT_IMPACTS_PER_TICK: usize = 16;
+const MAX_FRAGMENT_FLESH_IMPACTS_PER_TICK: usize = 48;
 const VEHICLE_BROADPHASE_RADIUS_SQ: f64 = 100.0;
 pub const GUIDED_UPDATE_INTERVAL_S: f32 = 0.20;
 const GUIDED_TIMER_EPS_S: f32 = 1e-5;
@@ -708,7 +717,7 @@ fn process_backblasts(
     let view = world.get(*dimension);
     let sessions: Vec<PlayerSession> = unseated_players
         .iter()
-        .map(|(_, o, _, _)| o.0)
+        .map(|(_, o, _, _, _)| o.0)
         .chain(seated_players.iter().map(|o| o.0))
         .collect();
 
@@ -751,7 +760,7 @@ fn process_backblasts(
             }
         }
 
-        for (p_entity, _, tf, med) in &unseated_players {
+        for (p_entity, _, tf, med, _) in &unseated_players {
             if med.0.life_state == LifeState::Dead {
                 continue;
             }
@@ -1033,6 +1042,7 @@ fn ray_segment_swept_capsule_hit(
     best.is_finite().then_some(best)
 }
 
+#[cfg(test)]
 fn classify_player_hit_zone(
     foot_pos: glam::DVec3,
     yaw_rad: f32,
@@ -1124,6 +1134,7 @@ type UnseatedPlayerQuery<'w, 's> = Query<
         &'static Owner,
         &'static Transform,
         &'static PlayerMedical,
+        Option<&'static mut PlayerArmorLoadout>,
     ),
     (With<Player>, Without<VehicleOccupant>),
 >;
@@ -1816,8 +1827,8 @@ pub fn step_projectiles(
     mut active: ResMut<ActiveProjectiles>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
     mut ragdoll_npcs: Query<(Entity, &mut RagdollNpc)>,
-    mut player_corpses: Query<&mut PlayerCorpseEntity>,
-    unseated_players: UnseatedPlayerQuery<'_, '_>,
+    mut player_corpses: Query<(Entity, &mut PlayerCorpseEntity)>,
+    mut unseated_players: UnseatedPlayerQuery<'_, '_>,
     seated_players: Query<(Entity, &Owner, &VehicleOccupant), With<Player>>,
     mut explosions: MessageWriter<ExplosionRequest>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
@@ -1839,7 +1850,7 @@ pub fn step_projectiles(
     let view = world.get(*dimension);
     let sessions: Vec<PlayerSession> = unseated_players
         .iter()
-        .map(|(_, o, _, _)| o.0)
+        .map(|(_, o, _, _, _)| o.0)
         .chain(seated_players.iter().map(|(_, o, _)| o.0))
         .collect();
 
@@ -1871,6 +1882,7 @@ pub fn step_projectiles(
     let mut shrapnel_decals: Vec<BlockDecalEntry> = Vec::new();
     let mut seen_decal_faces: HashSet<([i32; 3], u8)> = HashSet::new();
     let mut frag_impact_count = 0_usize;
+    let mut frag_flesh_impact_count = 0_usize;
 
     for proj in &mut active.0 {
         if !proj.state.alive {
@@ -1890,6 +1902,7 @@ pub fn step_projectiles(
                     )
                 })
             });
+        let pre_step_speed = proj.state.vel.length() as f32;
         let _ = step_guided_projectile(&mut proj.state, dt, active_laser_spot);
         let seg = proj.state.pos - proj.state.prev_pos;
         let seg_len = seg.length();
@@ -1900,7 +1913,12 @@ pub fn step_projectiles(
             continue;
         }
         let seg_dir = seg / seg_len;
-        let impact_speed = proj.state.vel.length() as f32;
+        let post_step_speed = proj.state.vel.length() as f32;
+        let impact_speed = post_step_speed;
+        let speed_at_t = |t_hit: f64| -> f32 {
+            let frac = (t_hit / seg_len).clamp(0.0, 1.0) as f32;
+            (pre_step_speed + (post_step_speed - pre_step_speed) * frac).max(1.0)
+        };
 
         // Earliest voxel terrain hit up to seg_len, with superflat y = -60 fallback for unloaded chunks.
         let loaded_voxel = match (view.as_ref(), blocks.as_deref()) {
@@ -1933,7 +1951,7 @@ pub fn step_projectiles(
             0.0
         };
         let mut best_player: Option<(Entity, f64, glam::DVec3, f32, bool)> = None;
-        for (p_entity, _, tf, med) in &unseated_players {
+        for (p_entity, _, tf, med, _) in &unseated_players {
             if med.0.life_state == LifeState::Dead {
                 continue;
             }
@@ -1966,37 +1984,49 @@ pub fn step_projectiles(
                     p_entity,
                     t,
                     glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
-                    tf.rotation.yaw().to_radians(),
+                    tf.rotation.yaw(),
                     downed,
                 ));
             }
         }
 
-        // Earliest ragdoll NPC hit (living NPCs for all rounds; non-obliterated corpses for heavy cannon/explosives).
+        // Earliest ragdoll NPC hit (living NPCs for all rounds; non-obliterated corpses for shrapnel & heavy cannon/explosives).
         let is_heavy_apfsds = !proj.is_fragment
             && proj.shell.kind == ShellKind::Apfsds
             && proj.shell.caliber_mm >= 40.0;
-        let can_hit_corpse = !proj.is_fragment && shell_can_hit_dead_corpse(&proj.shell);
+        let can_hit_corpse = proj.is_fragment || shell_can_hit_dead_corpse(&proj.shell);
         let mut best_npc: Option<(Entity, f64)> = None;
         let mut apfsds_npc_hits: Vec<(Entity, f64)> = Vec::new();
         for (n_entity, npc) in &ragdoll_npcs {
             if npc.is_obliterated() || (npc.is_dead() && !can_hit_corpse) {
                 continue;
             }
-            let (h, r) = npc.capsule_dimensions();
-            let foot = bevy_math::DVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
-            let hit_t = if proj.is_fragment {
-                ray_segment_swept_capsule_hit(
+            let hit_t = if proj.is_fragment
+                && !matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
+            {
+                ray_segment_corpse_obb_hit(
                     proj.state.prev_pos,
                     seg_dir,
                     seg_len,
-                    foot,
-                    h,
-                    r,
-                    frag_radius,
+                    npc.pos,
+                    npc.lean_dir_rad,
                 )
             } else {
-                ray_segment_capsule_hit(proj.state.prev_pos, seg_dir, seg_len, foot, h, r)
+                let (h, r) = npc.capsule_dimensions();
+                let foot = bevy_math::DVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
+                if proj.is_fragment {
+                    ray_segment_swept_capsule_hit(
+                        proj.state.prev_pos,
+                        seg_dir,
+                        seg_len,
+                        foot,
+                        h,
+                        r,
+                        frag_radius,
+                    )
+                } else {
+                    ray_segment_capsule_hit(proj.state.prev_pos, seg_dir, seg_len, foot, h, r)
+                }
             };
             if let Some(t) = hit_t {
                 if is_heavy_apfsds {
@@ -2007,11 +2037,32 @@ pub fn step_projectiles(
             }
         }
 
+        let mut best_frag_corpse: Option<(Entity, f64)> = None;
+        if proj.is_fragment {
+            for (c_entity, corpse) in &player_corpses {
+                if (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0 {
+                    continue;
+                }
+                let corpse_pos = glam::DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
+                if let Some(t) = ray_segment_corpse_obb_hit(
+                    proj.state.prev_pos,
+                    seg_dir,
+                    seg_len,
+                    corpse_pos,
+                    corpse.lean_dir_rad,
+                ) && best_frag_corpse.as_ref().is_none_or(|(_, ct)| t < *ct)
+                {
+                    best_frag_corpse = Some((c_entity, t));
+                }
+            }
+        }
+
         let tw = best_voxel.as_ref().map_or(f64::INFINITY, |h| h.dist);
         let tp = best_player
             .as_ref()
             .map_or(f64::INFINITY, |(_, t, _, _, _)| *t);
         let tn = best_npc.as_ref().map_or(f64::INFINITY, |(_, t)| *t);
+        let tc = best_frag_corpse.as_ref().map_or(f64::INFINITY, |(_, t)| *t);
 
         if proj.is_fragment {
             // Lightweight physical shrapnel fragment: never triggers explosions, X-ray popups, or recursive fragments.
@@ -2124,41 +2175,174 @@ pub fn step_projectiles(
 
             if !hit_vehicle {
                 let mut rng = proj.seed ^ 0x9E37_79B9_7F4A_7C15;
-                let frag_dmg = if let Some(meta) = proj.fragment_meta {
-                    let ratio = (impact_speed / meta.initial_speed_mps.max(1.0)).clamp(0.05, 1.25);
-                    (14.0 + 1.4 * meta.mass_g.max(0.0)) * ratio.powf(1.15)
-                } else {
-                    18.0 + next_unit_f32(&mut rng) * 16.0
+                let calc_frag_dmg_and_pen = |t_hit: f64, rng_s: &mut u64| -> (f32, f32) {
+                    let hit_spd = speed_at_t(t_hit);
+                    if let Some(meta) = proj.fragment_meta {
+                        let ratio = (hit_spd / meta.initial_speed_mps.max(1.0)).clamp(0.05, 1.25);
+                        let dmg = (14.0 + 1.4 * meta.mass_g.max(0.0)) * ratio.powf(1.15);
+                        let pen = meta.rha_pen_mm.max(0.0) * ratio;
+                        (dmg, pen)
+                    } else {
+                        (18.0 + next_unit_f32(rng_s) * 16.0, 2.0)
+                    }
                 };
 
-                if tn <= tp && tn <= tw && tn.is_finite() {
+                if tn <= tp && tn <= tc && tn <= tw && tn.is_finite() {
                     if let Some((n_entity, t_hit)) = best_npc
                         && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
                     {
                         let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
-                        apply_shrapnel_hit_to_npc(&mut npc, hit_pos, seg_dir, frag_dmg);
+                        let (frag_dmg, rha_pen) = calc_frag_dmg_and_pen(t_hit, &mut rng);
+                        let (_, surface) = apply_shrapnel_hit_to_npc_armored(
+                            &mut npc, hit_pos, seg_dir, frag_dmg, rha_pen,
+                        );
+                        if frag_flesh_impact_count < MAX_FRAGMENT_FLESH_IMPACTS_PER_TICK {
+                            frag_flesh_impact_count += 1;
+                            let mat_class = if surface == ArmorSurfaceResult::StoppedByArmor {
+                                VoxelMaterialClass::MetalArmor.wire_tag()
+                            } else {
+                                MATERIAL_CLASS_FLESH
+                            };
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                                    pos: hit_pos.to_array(),
+                                    normal: (-seg_dir).as_vec3().to_array(),
+                                    material_class: mat_class,
+                                    ammo_id: 0,
+                                    penetrated: false,
+                                    exit_pos: None,
+                                    break_block: false,
+                                }),
+                            );
+                        }
                         proj.state.alive = false;
                     }
-                } else if tp <= tw && tp.is_finite() {
-                    if let Some((p_entity, t_hit, p_foot, p_yaw, p_downed)) = best_player {
+                } else if tp <= tc && tp <= tw && tp.is_finite() {
+                    if let Some((p_entity, t_hit, p_foot, p_yaw_deg, p_downed)) = best_player {
                         let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
-                        let zone = classify_player_hit_zone(p_foot, p_yaw, p_downed, hit_pos);
+                        let (frag_dmg, rha_pen) = calc_frag_dmg_and_pen(t_hit, &mut rng);
+                        let s0_yaw = s0_yaw_from_mc_yaw_deg(p_yaw_deg);
+                        let anat = resolve_anatomical_hit_for_stance(
+                            p_foot.to_array(),
+                            s0_yaw,
+                            if p_downed {
+                                PlayerStance::Prone
+                            } else {
+                                PlayerStance::Standing
+                            },
+                            hit_pos.to_array(),
+                            seg_dir.as_vec3().to_array(),
+                        );
+                        let ball_input = BallisticHitInput {
+                            zone: anat.zone,
+                            surface_side: anat.surface_side,
+                            surface_u: anat.surface_u,
+                            surface_v: anat.surface_v,
+                            caliber_mm: 4.5,
+                            pen_power: (rha_pen.max(0.0) * 3.5).clamp(0.0, 60.0),
+                            flesh_damage: frag_dmg,
+                            armor_damage: (frag_dmg * 0.35).clamp(1.0, 25.0),
+                            bleed_chance: 0.85,
+                            fracture_chance: 0.15,
+                            cause: DamageCause::Shrapnel,
+                        };
+                        let (eff_dmg, cause, wound_params, surface) =
+                            if let Ok((_, _, _, _, Some(mut armor))) =
+                                unseated_players.get_mut(p_entity)
+                            {
+                                let eval = evaluate_armored_hit(&mut armor.0, ball_input);
+                                if eval.surface == ArmorSurfaceResult::StoppedByArmor {
+                                    (
+                                        eval.effective_damage,
+                                        DamageCause::BluntImpact,
+                                        Some(BallisticWoundParams {
+                                            bleed_chance: 0.0,
+                                            fracture_chance: 0.0,
+                                            rng_unit: 0.99,
+                                        }),
+                                        eval.surface,
+                                    )
+                                } else {
+                                    (
+                                        eval.effective_damage,
+                                        DamageCause::Shrapnel,
+                                        None,
+                                        eval.surface,
+                                    )
+                                }
+                            } else {
+                                (
+                                    frag_dmg,
+                                    DamageCause::Shrapnel,
+                                    None,
+                                    ArmorSurfaceResult::Unarmored,
+                                )
+                            };
                         med_damage.write(PlayerMedicalDamageEvent {
                             player: p_entity,
-                            hit: AnatomicalHit {
-                                zone,
-                                surface_side: (splitmix64(&mut rng) % 4) as u8,
-                                surface_u: 0.25 + next_unit_f32(&mut rng) * 0.50,
-                                surface_v: 0.25 + next_unit_f32(&mut rng) * 0.50,
-                            },
-                            damage: frag_dmg,
-                            cause: DamageCause::Shrapnel,
+                            hit: anat,
+                            damage: eff_dmg,
+                            cause,
                             caliber_mm: 0.0,
                             overpressure_kpa: 0.0,
                             blast_dist_m: 100.0,
                             impulse: (seg_dir.as_vec3() * 1.4 + glam::Vec3::Y * 0.4).to_array(),
-                            ballistic_wound: None,
+                            ballistic_wound: wound_params,
                         });
+                        if frag_flesh_impact_count < MAX_FRAGMENT_FLESH_IMPACTS_PER_TICK {
+                            frag_flesh_impact_count += 1;
+                            let mat_class = if surface == ArmorSurfaceResult::StoppedByArmor {
+                                VoxelMaterialClass::MetalArmor.wire_tag()
+                            } else {
+                                MATERIAL_CLASS_FLESH
+                            };
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                                    pos: hit_pos.to_array(),
+                                    normal: (-seg_dir).as_vec3().to_array(),
+                                    material_class: mat_class,
+                                    ammo_id: 0,
+                                    penetrated: false,
+                                    exit_pos: None,
+                                    break_block: false,
+                                }),
+                            );
+                        }
+                        proj.state.alive = false;
+                    }
+                } else if tc <= tw && tc.is_finite() {
+                    if let Some((c_entity, t_hit)) = best_frag_corpse
+                        && let Ok((_, mut corpse)) = player_corpses.get_mut(c_entity)
+                    {
+                        let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
+                        let imp = (seg_dir.as_vec3() * 0.95 + glam::Vec3::Y * 0.18).to_array();
+                        if let Some(upd) = apply_corpse_kinetic_impulse(&mut corpse, imp) {
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::CorpsePostMortemUpdate(upd),
+                            );
+                        }
+                        if frag_flesh_impact_count < MAX_FRAGMENT_FLESH_IMPACTS_PER_TICK {
+                            frag_flesh_impact_count += 1;
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                                    pos: hit_pos.to_array(),
+                                    normal: (-seg_dir).as_vec3().to_array(),
+                                    material_class: MATERIAL_CLASS_FLESH,
+                                    ammo_id: 0,
+                                    penetrated: false,
+                                    exit_pos: None,
+                                    break_block: false,
+                                }),
+                            );
+                        }
                         proj.state.alive = false;
                     }
                 } else if let Some(vhit) = best_voxel {
@@ -2776,7 +2960,7 @@ pub fn step_projectiles(
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
                 let yaw_rad = unseated_players
                     .get(p_entity)
-                    .map_or(0.0, |(_, _, tf, _)| tf.rotation.yaw().to_radians());
+                    .map_or(0.0, |(_, _, tf, _, _)| tf.rotation.yaw().to_radians());
                 let anat_hit = resolve_anatomical_hit(
                     p_foot.to_array(),
                     yaw_rad,
@@ -2864,7 +3048,7 @@ pub fn step_projectiles(
         } else {
             // Check direct >= 30 mm cannon hits against resting post-mortem `PlayerCorpseEntity` bodies.
             if proj.shell.caliber_mm >= sector0_medical::DISMEMBER_CALIBER_MM {
-                for mut corpse in &mut player_corpses {
+                for (_, mut corpse) in &mut player_corpses {
                     let center = glam::DVec3::new(corpse.pos.x, corpse.pos.y + 0.35, corpse.pos.z);
                     let to_c = center - proj.state.prev_pos;
                     let proj_t = to_c.dot(seg_dir);

@@ -188,6 +188,7 @@ pub struct PlayerCorpseEntity {
     pub corpse_id: u32,
     pub owner_entity_id: u32,
     pub pos: DVec3,
+    pub lean_dir_rad: f32,
     pub posture: NpcPosture,
     pub destroyed_zones_mask: u8,
     pub lifetime_s: f32,
@@ -615,6 +616,30 @@ pub fn apply_postmortem_corpse_damage(
         posture: corpse.posture,
         destroyed_zones_mask: corpse.destroyed_zones_mask,
         impulse: sanitize_impulse(impulse),
+        event_seq: corpse.event_seq,
+    })
+}
+
+/// Applies a non-dismembering kinetic twitch impulse (e.g. small-arms or shrapnel hit)
+/// to an existing resting `PlayerCorpseEntity`, bumping `event_seq` for client ragdoll jolt.
+pub fn apply_corpse_kinetic_impulse(
+    corpse: &mut PlayerCorpseEntity,
+    impulse: [f32; 3],
+) -> Option<CorpsePostMortemUpdateMsg> {
+    if (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0 {
+        return None;
+    }
+    let safe = sanitize_impulse(impulse);
+    if safe[0] * safe[0] + safe[1] * safe[1] + safe[2] * safe[2] <= 1e-6 {
+        return None;
+    }
+    corpse.event_seq = corpse.event_seq.wrapping_add(1);
+    Some(CorpsePostMortemUpdateMsg {
+        corpse_id: corpse.corpse_id,
+        owner_entity_id: corpse.owner_entity_id,
+        posture: corpse.posture,
+        destroyed_zones_mask: corpse.destroyed_zones_mask,
+        impulse: safe,
         event_seq: corpse.event_seq,
     })
 }
@@ -1992,10 +2017,16 @@ fn build_and_broadcast_player_corpse(
     );
     let corpse_id = runtime.alloc_corpse_id();
     let (posture, mask) = dismember_to_corpse_posture(kind);
+    let lean_dir_rad = if safe_imp[0] * safe_imp[0] + safe_imp[2] * safe_imp[2] > 1e-4 {
+        crate::npc_plugin::angle_of_xz(glam::Vec3::new(safe_imp[0], 0.0, safe_imp[2]))
+    } else {
+        0.0
+    };
     let corpse = PlayerCorpseEntity {
         corpse_id,
         owner_entity_id,
         pos,
+        lean_dir_rad,
         posture,
         destroyed_zones_mask: mask,
         lifetime_s: PLAYER_CORPSE_LIFETIME_S,
@@ -2272,10 +2303,11 @@ pub(crate) fn step_medical_simulation(
                 );
                 pending_corpses.insert(net_id, corpse);
             } else if let Some(pending) = pending_corpses.get_mut(&net_id) {
+                let pm_overkill = total_damage / med.0.zone(ev.hit.zone).base_max_hp.max(1.0);
                 if let Some(upd) = apply_postmortem_corpse_damage(
                     pending,
                     ev.hit.zone,
-                    total_damage,
+                    pm_overkill,
                     ev.cause,
                     ev.caliber_mm,
                     ev.overpressure_kpa,
@@ -2294,7 +2326,7 @@ pub(crate) fn step_medical_simulation(
                 && let Some(upd) = apply_postmortem_corpse_damage(
                     &mut existing_corpse,
                     ev.hit.zone,
-                    total_damage,
+                    total_damage / med.0.zone(ev.hit.zone).base_max_hp.max(1.0),
                     ev.cause,
                     ev.caliber_mm,
                     ev.overpressure_kpa,

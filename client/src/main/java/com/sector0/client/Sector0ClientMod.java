@@ -700,6 +700,21 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		float horizSpeedMps = (float) Math.hypot(dm.x, dm.z) * 20.0f;
 		boolean inRain = client.level != null && client.level.isRainingAt(client.player.blockPosition());
 		boolean inWater = client.player.isInWater();
+		if (!ws.isRenderFrameDriven(System.nanoTime())) {
+			float vx = (float) dm.x * 20.0f;
+			float vy = (float) dm.y * 20.0f;
+			float vz = (float) dm.z * 20.0f;
+			float yawRad = (float) Math.toRadians(client.player.getYRot());
+			float fwdX = -(float) Math.sin(yawRad);
+			float fwdZ = (float) Math.cos(yawRad);
+			float rightX = -(float) Math.cos(yawRad);
+			float rightZ = -(float) Math.sin(yawRad);
+			boolean sprintPose = ws.isSprintActive() && !ws.isCustomizeMode() && ws.adsProgress01() < 0.15f && !ws.isReloading();
+			ws.physics().stepMovementKinematics(
+				0.05f, sprintPose, ws.isLocalCrawling(),
+				vx * rightX + vz * rightZ, vx * fwdX + vz * fwdZ, vy, client.player.onGround()
+			);
+		}
 		ws.stepVisualTimers(0.05f, adsTimeMult, medAdsMult, horizSpeedMps, inRain, inWater);
 
 		// Drain phase-timed reload, bolt-lock, fire-selector, and tactical-device foley audio cues.
@@ -842,9 +857,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 					pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], exitPos
 				);
 				if (!stampedNpc) {
-					EquipmentWorldRenderer.recordPlayerFleshImpact(
+					boolean stampedPlayer = EquipmentWorldRenderer.recordPlayerFleshImpact(
 						client, pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], exitPos
 					);
+					if (!stampedPlayer) {
+						HUMANOID_RAGDOLL_SOLVER.recordFleshBulletImpact(
+							pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], exitPos != null
+						);
+					}
 				}
 			}
 		}

@@ -10,13 +10,15 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
+use sector0_ballistics::compute_overpressure_kpa;
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::vehicle::{TrackSideDef, VehicleSpec, WheelSide};
+use sector0_medical::armor_hook::{ArmorSurfaceResult, BallisticHitInput, evaluate_armored_hit};
 use sector0_medical::{
-    ActivityLevel, AnatomicalBatchHit, AnatomicalHit, ArmorLoadout, BodyZone,
+    ActivityLevel, AnatomicalBatchHit, AnatomicalHit, ArmorLoadout, BallisticWoundParams, BodyZone,
     DISMEMBER_BLAST_DIST_M, DISMEMBER_CALIBER_MM, DamageCause, DismembermentKind, LifeState,
     PlayerMedicalState, apply_anatomical_damage, apply_anatomical_damage_batch,
-    resolve_anatomical_hit, step_physiology,
+    apply_anatomical_damage_with_params, resolve_anatomical_hit, step_physiology,
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{NpcPosture, RagdollNpcBatchMsg, RagdollNpcEntry, ServerMessage};
@@ -703,18 +705,40 @@ pub fn apply_projectile_hit_to_npc(
     npc.bump_event();
 }
 
-/// Applies a physical shrapnel fragment hit at `hit_world` to a living `RagdollNpc`,
-/// classifying `BodyZone` by hit position (`Head x2.0`, `Thorax x1.1`, `Stomach x0.9`,
-/// limbs `x0.75`) and applying directional knockback / fall pose.
-pub fn apply_shrapnel_hit_to_npc(
+/// Computes blast peak overpressure (`kPa`) using real Sadovsky TNT scaling when `tnt_eq_kg`
+/// is supplied (e.g. UAV warheads, FPV payloads, grenades), falling back to legacy power scaling
+/// for callers without an explicit TNT override.
+pub fn compute_blast_overpressure_kpa(
+    tnt_eq_kg: Option<f32>,
+    blast_power: f32,
+    outer_radius: f32,
+    eff_dist: f32,
+    los_mult: f32,
+) -> f32 {
+    if let Some(tnt) = tnt_eq_kg.filter(|w| w.is_finite() && *w > 0.0) {
+        return compute_overpressure_kpa(tnt, eff_dist, los_mult);
+    }
+    let frac = (1.0 - (eff_dist / outer_radius.max(0.1)).clamp(0.0, 1.0)).max(0.0);
+    if blast_power >= 6.0 {
+        (blast_power * 150.0 * frac * los_mult).max(0.0)
+    } else {
+        (blast_power * 90.0 * frac * los_mult).max(0.0)
+    }
+}
+
+/// Applies a physical shrapnel fragment hit at `hit_world` to a `RagdollNpc` (living, downed, or
+/// non-obliterated corpse), evaluating wearable armor coverage before applying bare-skin shrapnel
+/// wounds (`LightBleed` / `HeavyBleed` / `LodgedShrapnel`).
+pub fn apply_shrapnel_hit_to_npc_armored(
     npc: &mut RagdollNpc,
     hit_world: glam::DVec3,
     seg_dir: glam::DVec3,
     damage: f32,
-) -> BodyZone {
+    rha_pen_mm: f32,
+) -> (BodyZone, ArmorSurfaceResult) {
     let zone = classify_npc_hit_zone(npc, hit_world);
-    if npc.is_dead() {
-        return zone;
+    if npc.is_obliterated() {
+        return (zone, ArmorSurfaceResult::Unarmored);
     }
     let raw_horiz = glam::Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32);
     let horiz_dir = if raw_horiz.length_squared() > 1e-6 {
@@ -731,18 +755,57 @@ pub fn apply_shrapnel_hit_to_npc(
     };
     let effective_dmg = safe_dmg * zone_mult;
 
+    let body_yaw = if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
+        npc.yaw_rad
+    } else {
+        npc.lean_dir_rad
+    };
+    let anat_hit = resolve_anatomical_hit(
+        npc.pos.to_array(),
+        body_yaw,
+        hit_world.to_array(),
+        seg_dir.as_vec3().to_array(),
+    );
+    let ball_input = BallisticHitInput {
+        zone,
+        surface_side: anat_hit.surface_side,
+        surface_u: anat_hit.surface_u,
+        surface_v: anat_hit.surface_v,
+        caliber_mm: 4.5,
+        pen_power: (finite_f32(rha_pen_mm).max(0.0) * 3.5).clamp(0.0, 60.0),
+        flesh_damage: effective_dmg,
+        armor_damage: (effective_dmg * 0.35).clamp(1.0, 25.0),
+        bleed_chance: 0.85,
+        fracture_chance: 0.15,
+        cause: DamageCause::Shrapnel,
+    };
+    let eval = evaluate_armored_hit(&mut npc.armor, ball_input);
+
+    if npc.is_dead() {
+        let twitch = clamp_vec3_len(horiz_dir * 0.95 + glam::Vec3::Y * 0.18, 2.2);
+        npc.impulse = twitch;
+        npc.bump_event();
+        return (zone, eval.surface);
+    }
+
     let hit_hash = u64::from(npc.npc_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ u64::from(npc.event_seq).wrapping_mul(0x94D0_49BB_1331_11EB)
         ^ hit_world.x.to_bits()
         ^ hit_world.y.to_bits().rotate_left(13);
-    let anat_hit = resolve_anatomical_hit(
-        npc.pos.to_array(),
-        npc.yaw_rad,
-        hit_world.to_array(),
-        seg_dir.as_vec3().to_array(),
-    );
     let rng_unit = ((hit_hash & 0xFF) as f32) / 255.0;
-    let outcome = apply_anatomical_damage(
+    let (cause, wound_params) = if eval.surface == ArmorSurfaceResult::StoppedByArmor {
+        (
+            DamageCause::BluntImpact,
+            Some(BallisticWoundParams {
+                bleed_chance: 0.0,
+                fracture_chance: 0.0,
+                rng_unit: 0.99,
+            }),
+        )
+    } else {
+        (DamageCause::Shrapnel, None)
+    };
+    let outcome = apply_anatomical_damage_with_params(
         &mut npc.medical,
         AnatomicalHit {
             zone,
@@ -750,12 +813,13 @@ pub fn apply_shrapnel_hit_to_npc(
             surface_u: anat_hit.surface_u,
             surface_v: anat_hit.surface_v,
         },
-        effective_dmg,
-        DamageCause::Shrapnel,
+        eval.effective_damage,
+        cause,
         0.0,
         0.0,
         100.0,
         rng_unit,
+        wound_params,
     );
 
     let jitter = (((hit_hash >> 4) & 15) as f32 / 15.0 - 0.5) * 0.50;
@@ -802,17 +866,52 @@ pub fn apply_shrapnel_hit_to_npc(
         LifeState::Alive => {}
     }
     npc.bump_event();
-    zone
+    (zone, eval.surface)
+}
+
+/// Applies a physical shrapnel fragment hit at `hit_world` to a living `RagdollNpc`,
+/// classifying `BodyZone` by hit position (`Head x2.0`, `Thorax x1.1`, `Stomach x0.9`,
+/// limbs `x0.75`) and applying directional knockback / fall pose.
+pub fn apply_shrapnel_hit_to_npc(
+    npc: &mut RagdollNpc,
+    hit_world: glam::DVec3,
+    seg_dir: glam::DVec3,
+    damage: f32,
+) -> BodyZone {
+    if npc.is_dead() {
+        return classify_npc_hit_zone(npc, hit_world);
+    }
+    apply_shrapnel_hit_to_npc_armored(npc, hit_world, seg_dir, damage, 0.0).0
 }
 
 /// Applies HE / HEAT / artillery explosive blast splash to a living `RagdollNpc` or non-obliterated corpse
-/// using the exact unified strict dismemberment threshold (`>= 600 kPa` / `blast_power >= 6.0` within `<= 3.5 m`).
+/// using the exact unified strict dismemberment threshold (`>= 600 kPa` within `<= 3.5 m`).
 pub fn apply_blast_splash_to_npc(
     npc: &mut RagdollNpc,
     blast_center: glam::DVec3,
     blast_radius_m: f32,
     blast_power: f32,
     occluding_voxels: u8,
+) {
+    apply_blast_splash_to_npc_with_tnt(
+        npc,
+        blast_center,
+        blast_radius_m,
+        blast_power,
+        occluding_voxels,
+        None,
+    );
+}
+
+/// Applies explosive blast splash with optional explicit TNT equivalent (`kg`) for realistic
+/// Sadovsky overpressure scaling on UAV warheads, FPV payloads, and dropped ordnance.
+pub fn apply_blast_splash_to_npc_with_tnt(
+    npc: &mut RagdollNpc,
+    blast_center: glam::DVec3,
+    blast_radius_m: f32,
+    blast_power: f32,
+    occluding_voxels: u8,
+    tnt_eq_kg: Option<f32>,
 ) {
     if npc.is_obliterated()
         || !blast_center.is_finite()
@@ -826,13 +925,11 @@ pub fn apply_blast_splash_to_npc(
     if occluding_voxels >= 3 {
         return;
     }
-    let torso_y = if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
-        1.0
-    } else {
-        0.45
-    };
-    let torso = glam::DVec3::new(npc.pos.x, npc.pos.y + torso_y, npc.pos.z);
-    let delta = torso - blast_center;
+    let standing = matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning);
+    let body_top_y = npc.pos.y + if standing { 1.70 } else { 0.48 };
+    let closest_y = blast_center.y.clamp(npc.pos.y, body_top_y);
+    let closest_body = glam::DVec3::new(npc.pos.x, closest_y, npc.pos.z);
+    let delta = closest_body - blast_center;
     let dist = delta.length();
     let outer_radius = blast_radius_m * 1.5;
     if !dist.is_finite() || dist > f64::from(outer_radius) {
@@ -850,12 +947,8 @@ pub fn apply_blast_splash_to_npc(
     };
 
     let los_mult = if occluding_voxels > 0 { 0.25 } else { 1.0 };
-    let overpressure_kpa = if blast_power >= 6.0 {
-        (blast_power * 150.0 * (1.0 - (eff_dist / outer_radius).clamp(0.0, 1.0)) * los_mult)
-            .max(0.0)
-    } else {
-        (blast_power * 90.0 * (1.0 - (eff_dist / outer_radius).clamp(0.0, 1.0)) * los_mult).max(0.0)
-    };
+    let overpressure_kpa =
+        compute_blast_overpressure_kpa(tnt_eq_kg, blast_power, outer_radius, eff_dist, los_mult);
     let mid_radius = blast_radius_m * 1.15;
 
     if eff_dist <= DISMEMBER_BLAST_DIST_M
@@ -872,6 +965,40 @@ pub fn apply_blast_splash_to_npc(
         npc.posture = NpcPosture::DeadTornOpen;
         npc.destroyed_zones_mask |= ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
         npc.anim_progress = 1.0;
+        npc.lean_dir_rad = angle_of_xz(horiz_dir);
+        npc.impulse = impulse;
+        npc.vel = impulse;
+        npc.corpse_age_s = 0.0;
+        npc.bump_event();
+    } else if tnt_eq_kg.is_some()
+        && occluding_voxels == 0
+        && eff_dist <= 1.25
+        && overpressure_kpa >= 180.0
+    {
+        // Close-range direct/grazing FPV or drop-munition detonation (e.g. VOG-17/HEDP/OG-7V):
+        // kills and severs the nearest exposed limb(s) into DeadTornOpen instead of pristine intact body.
+        let prox = 1.0 - (eff_dist / 1.25).clamp(0.0, 1.0);
+        let horiz_speed = (9.0 + 4.5 * prox).clamp(9.0, 14.0);
+        let vert_speed = (3.2 + 1.8 * prox).clamp(3.2, 5.2);
+        let impulse = clamp_vec3_len(horiz_dir * horiz_speed + glam::Vec3::Y * vert_speed, 15.0);
+        let dy_foot = (blast_center.y - npc.pos.y) as f32;
+        let sever_mask = if dy_foot < 0.72 {
+            ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG
+        } else if dy_foot > 1.38 {
+            ZONE_BIT_HEAD
+        } else {
+            let right_side = (npc.pos.x - blast_center.x) >= 0.0;
+            if right_side {
+                ZONE_BIT_LEFT_ARM | ZONE_BIT_STOMACH
+            } else {
+                ZONE_BIT_RIGHT_ARM | ZONE_BIT_STOMACH
+            }
+        };
+        npc.medical.life_state = LifeState::Dead;
+        npc.medical.recompute_modifiers();
+        npc.posture = NpcPosture::DeadTornOpen;
+        npc.destroyed_zones_mask |= sever_mask;
+        npc.anim_progress = 0.0;
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
@@ -917,10 +1044,14 @@ pub fn apply_blast_splash_to_npc(
                 LifeState::Dead => {
                     npc.posture = match outcome.ragdoll {
                         Some(DismembermentKind::Crushed) => NpcPosture::DeadCrushed,
-                        Some(
-                            DismembermentKind::ZoneDestroyed(_)
-                            | DismembermentKind::FullBlastScatter,
-                        ) => NpcPosture::DeadTornOpen,
+                        Some(DismembermentKind::ZoneDestroyed(z)) => {
+                            npc.destroyed_zones_mask |= 1_u8 << z.wire_index();
+                            NpcPosture::DeadTornOpen
+                        }
+                        Some(DismembermentKind::FullBlastScatter) => {
+                            npc.destroyed_zones_mask |= ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
+                            NpcPosture::DeadTornOpen
+                        }
                         _ => NpcPosture::DeadIntact,
                     };
                     npc.anim_progress = 0.0;
@@ -2108,5 +2239,82 @@ mod tests {
         assert!(lethal_npc.is_dead());
         assert_eq!(lethal_npc.posture, NpcPosture::DeadIntact);
         assert!(lethal_npc.impulse.length() > 0.0);
+    }
+
+    #[test]
+    fn drone_warheads_dismember_at_close_range_and_bare_skin_shrapnel_leaves_wounds() {
+        // 1) Lancet-3 (`blast_power=5.5`, `tnt_blast=2.4 kg`) at 1.6 m -> obliterates NPC cleanly!
+        let mut lancet_target = RagdollNpc::new(201, glam::DVec3::new(1.6, -60.0, 0.0), 0.0);
+        apply_blast_splash_to_npc_with_tnt(
+            &mut lancet_target,
+            glam::DVec3::new(0.0, -59.5, 0.0),
+            4.5,
+            5.5,
+            0,
+            Some(2.4),
+        );
+        assert_eq!(lancet_target.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(lancet_target.destroyed_zones_mask, 0xFF);
+
+        // 2) FPV PG-7VL (`blast_power=3.2`, `tnt_blast=0.5475 kg`) at 1.0 m -> obliterates NPC!
+        let mut pg7_target = RagdollNpc::new(202, glam::DVec3::new(1.0, -60.0, 0.0), 0.0);
+        apply_blast_splash_to_npc_with_tnt(
+            &mut pg7_target,
+            glam::DVec3::new(0.0, -59.8, 0.0),
+            3.0,
+            3.2,
+            0,
+            Some(0.5475),
+        );
+        assert_eq!(pg7_target.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(pg7_target.destroyed_zones_mask, 0xFF);
+
+        // 3) Direct-drop VOG-17 (`blast_power=1.9`, `tnt_blast=0.02 kg`) at feet (0.3 m) -> severs legs!
+        let mut vog_target = RagdollNpc::new(203, glam::DVec3::new(0.3, -60.0, 0.0), 0.0);
+        apply_blast_splash_to_npc_with_tnt(
+            &mut vog_target,
+            glam::DVec3::new(0.0, -59.95, 0.0),
+            2.5,
+            1.9,
+            0,
+            Some(0.02),
+        );
+        assert_eq!(vog_target.posture, NpcPosture::DeadTornOpen);
+        assert_ne!(
+            vog_target.destroyed_zones_mask & (ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG),
+            0
+        );
+
+        // 4) Light bare-skin drone shrapnel (8 HP on arm -> 6 HP effective) leaves bleeding wound!
+        let mut shrap_target = RagdollNpc::new(204, glam::DVec3::new(0.0, -60.0, 0.0), 0.0);
+        let (zone, surface) = apply_shrapnel_hit_to_npc_armored(
+            &mut shrap_target,
+            glam::DVec3::new(0.30, -58.9, 0.0),
+            glam::DVec3::NEG_Z,
+            8.0,
+            2.0,
+        );
+        assert_eq!(surface, ArmorSurfaceResult::Unarmored);
+        assert!(
+            shrap_target.medical.zone(zone).bleeding,
+            "bare-skin drone shrapnel hit must create a bleeding wound on zone {:?}",
+            zone
+        );
+
+        // 5) Shrapnel hitting an already-dead intact NPC still bumps event_seq with twitch impulse.
+        let mut dead_npc = RagdollNpc::new(205, glam::DVec3::new(0.0, -60.0, 0.0), 0.0);
+        dead_npc.medical.life_state = LifeState::Dead;
+        dead_npc.posture = NpcPosture::DeadIntact;
+        let prev_seq = dead_npc.event_seq;
+        let (_, dead_surf) = apply_shrapnel_hit_to_npc_armored(
+            &mut dead_npc,
+            glam::DVec3::new(0.0, -59.8, 0.0),
+            glam::DVec3::NEG_Z,
+            12.0,
+            2.0,
+        );
+        assert_eq!(dead_surf, ArmorSurfaceResult::Unarmored);
+        assert_eq!(dead_npc.event_seq, prev_seq + 1);
+        assert!(dead_npc.impulse.length() > 0.2);
     }
 }

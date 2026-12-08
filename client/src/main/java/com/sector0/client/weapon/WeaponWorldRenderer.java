@@ -8,6 +8,7 @@ import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.GeoModel.GeoBone;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
 import com.sector0.client.render.Sector0WorldRenderer;
@@ -17,6 +18,7 @@ import com.sector0.client.weapon.WeaponAssetRegistry.WeaponModelAssets;
 import com.sector0.client.weapon.WeaponClientState.WeaponActionAnim;
 import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
 import com.sector0.client.weapon.WeaponSpecLoader.FireMode;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponModelMeta;
 import java.util.HashMap;
@@ -83,6 +85,71 @@ public final class WeaponWorldRenderer {
 	}
 
 	private static final ConcurrentHashMap<String, PropBoundsGeo> PROP_BOUNDS_CACHE = new ConcurrentHashMap<>();
+
+	/**
+	 * Shared travel-driven prone/crawl state so {@code AvatarRendererMixin}, {@code PlayerModelMixin},
+	 * and 3rd-person firearm rendering stay 100% phase-locked with zero limb skating.
+	 */
+	public record ProneAnimParams(
+		float proneT,
+		boolean downed,
+		boolean holdingWeapon,
+		boolean leftHandWeapon,
+		float crawlAmp,
+		float crawlPhase
+	) {
+		public static final ProneAnimParams NONE = new ProneAnimParams(0.0f, false, false, false, 0.0f, 0.0f);
+	}
+
+	public static ProneAnimParams resolveProneAnimParams(AvatarRenderState state) {
+		if (state == null) {
+			return ProneAnimParams.NONE;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+		boolean isLocal = state.id == localId;
+		var worldState = Sector0ClientMod.worldState();
+		boolean downed = (isLocal && worldState.localDetailedMedical()
+				.map(d -> d.lifeState() == LifeStateKind.DOWNED)
+				.orElse(false))
+			|| worldState.localMedical(state.id)
+				.map(m -> m.lifeState() == LifeStateKind.DOWNED)
+				.orElse(false);
+
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		float proneT = downed
+			? 1.0f
+			: (isLocal
+				? ws.physics().proneProgress01()
+				: (ws.getEffectiveStance(state.id, localId) == PlayerStance.PRONE ? 1.0f : 0.0f));
+		if (proneT <= 0.001f) {
+			return ProneAnimParams.NONE;
+		}
+
+		PlayerWeaponVisualSync visual = isLocal
+			? ws.getLocalWeaponVisual(localId).orElse(null)
+			: ws.getRemoteWeaponVisual(state.id).orElse(null);
+		String rightId = WeaponAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
+		String leftId = WeaponAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		String weaponId = visual != null && WeaponAssetRegistry.isWeaponId(visual.weaponId())
+			? visual.weaponId()
+			: (WeaponAssetRegistry.isWeaponId(rightId) ? rightId : (WeaponAssetRegistry.isWeaponId(leftId) ? leftId : null));
+		boolean holdingWeapon = weaponId != null;
+		boolean leftHandWeapon = holdingWeapon && weaponId.equals(leftId) && !weaponId.equals(rightId);
+
+		float walkAmp = Math.clamp(state.walkAnimationSpeed / 0.14f, 0.0f, 1.0f);
+		float rawAmp;
+		if (downed) {
+			rawAmp = walkAmp;
+		} else if (isLocal) {
+			rawAmp = Math.max(walkAmp, ws.physics().crawlBlend01());
+		} else {
+			rawAmp = ws.isEntityCrawling(state.id, localId) ? Math.max(walkAmp, 0.75f) : walkAmp;
+		}
+		float crawlAmp = smoothstep(rawAmp);
+		float crawlPhase = state.walkAnimationPos * 1.45f;
+		return new ProneAnimParams(proneT, downed, holdingWeapon, leftHandWeapon, crawlAmp, crawlPhase);
+	}
 
 	private WeaponWorldRenderer() {
 	}
@@ -223,7 +290,8 @@ public final class WeaponWorldRenderer {
 		float custT = smoothstep(ws.customizeProgress01());
 		float obsT = phys.smoothedObstruction01();
 		float sprintT = smoothstep(phys.sprintBlend01()) * (1.0f - custT) * (1.0f - adsT);
-		float crawlT = smoothstep(phys.crawlBlend01()) * (1.0f - custT);
+		float proneT = smoothstep(phys.proneProgress01()) * (1.0f - custT);
+		float crawlT = smoothstep(phys.crawlBlend01()) * (1.0f - custT) * (1.0f - adsT);
 
 		// Tactile shouldered hipfire framing (+6% scale) vs pixel-perfect centered ADS sight picture.
 		// Vanilla equipProgress dip is omitted because server NBT round mutations reset mainHandHeight on every shot;
@@ -247,7 +315,7 @@ public final class WeaponWorldRenderer {
 		// Living figure-8 stride cadence: refined 3.5-5 mm ADS sight weave, lively hipfire walk, and athletic tactical sprint
 		float mountScale = ws.isLocalMounted() ? 0.12f : 1.0f;
 		float bobPhase = phys.walkBobPhaseRad();
-		float bobAmp = phys.walkBobStrength01() * (1.0f - custT) * mountScale;
+		float bobAmp = phys.walkBobStrength01() * (1.0f - custT) * mountScale * (1.0f - crawlT * 0.85f);
 		float sprintWeight = sprintT * (1.0f - custT);
 		float sinBob = (float) Math.sin(bobPhase);
 		float cos2Bob = (float) Math.cos(bobPhase * 2.0f);
@@ -309,14 +377,29 @@ public final class WeaponWorldRenderer {
 			rotRoll += 14.5f * sprintT;
 		}
 
-		// Smoothly blended active prone crawling rhythm
+		// Subtle elbow-braced framing when stationary prone (not ADS, not actively crawling)
+		float proneBraced = proneT * (1.0f - adsT) * (1.0f - crawlT);
+		if (proneBraced > 0.001f) {
+			posY += -0.012f * proneBraced;
+			posZ += 0.014f * proneBraced;
+			rotRoll += -1.2f * proneBraced;
+		}
+
+		// Travel-driven tactical rifle low-crawl cradle (alternating elbow-pull cadence, straightens cleanly on stop/ADS)
 		if (crawlT > 0.001f) {
-			float crawlSway = (float) Math.sin(bobPhase);
-			posX += -0.068f * crawlT;
-			posY += (-0.055f - Math.abs(crawlSway) * 0.022f) * crawlT;
-			rotYaw += (40.0f + crawlSway * 6.5f) * crawlT;
-			rotPitch += -11.0f * crawlT;
-			rotRoll += (22.0f + crawlSway * 9.0f) * crawlT;
+			float walkPos = (mc != null && mc.player != null)
+				? mc.player.walkAnimation.position(partialTicks)
+				: avatarState.walkAnimationPos;
+			float crawlPhase = walkPos * 1.45f;
+			float crawlSin = Mth.sin(crawlPhase);
+			float crawlCos = Mth.cos(crawlPhase);
+			float crawlHeave = Math.abs(crawlSin);
+			posX += (-0.085f + crawlSin * 0.022f) * crawlT;
+			posY += (-0.068f - crawlHeave * 0.026f) * crawlT;
+			posZ += (0.042f + crawlCos * 0.014f) * crawlT;
+			rotYaw += (44.0f + crawlSin * 7.5f) * crawlT;
+			rotPitch += (-9.5f - crawlHeave * 3.5f) * crawlT;
+			rotRoll += (26.0f + crawlSin * 11.5f) * crawlT;
 		}
 
 		// Reload / mag-check / equip tactical cant & handling motion
@@ -597,10 +680,11 @@ public final class WeaponWorldRenderer {
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 
 		float obs01 = visual != null ? visual.obstructionQ() / 255.0f : 0.0f;
-		boolean crawling = ws.isEntityCrawling(state.id, localId);
+		ProneAnimParams prone = resolveProneAnimParams(state);
 		HumanoidArm holdArm = weaponId.equals(leftId) && !weaponId.equals(rightId)
 			? HumanoidArm.LEFT
 			: HumanoidArm.RIGHT;
+		float armSign = holdArm == HumanoidArm.LEFT ? -1.0f : 1.0f;
 
 		poseStack.pushPose();
 		model.translateToHand(state, holdArm, poseStack);
@@ -614,10 +698,15 @@ public final class WeaponWorldRenderer {
 			poseStack.translate(0.0f, -0.01f * s, 0.24f * s);
 			poseStack.rotateDegrees(Axis.ZP, 4.0f * s);
 		}
-		if (crawling) {
-			float t = (nowMs & 0xFFFFFL) * 0.001f;
-			poseStack.rotateDegrees(Axis.YP, 45.0f + (float) Math.sin(t * 11.3f) * 8.0f);
-			poseStack.rotateDegrees(Axis.XP, -14.0f);
+		// Prone 3P rifle alignment: stationary aims level forward parallel to ground; crawling cradles flat diagonally across forearms.
+		if (prone.proneT() > 0.001f) {
+			float pt = prone.proneT();
+			float ca = prone.crawlAmp() * pt;
+			float crawlSway = Mth.sin(prone.crawlPhase());
+			poseStack.translate(-0.08f * armSign * ca, 0.06f * pt + 0.02f * ca, 0.14f * pt + 0.06f * ca);
+			poseStack.rotateDegrees(Axis.YP, armSign * (-7.0f * pt + (38.0f + crawlSway * 6.0f) * ca));
+			poseStack.rotateDegrees(Axis.XP, 20.0f * pt - (6.0f - Math.abs(crawlSway) * 2.0f) * ca);
+			poseStack.rotateDegrees(Axis.ZP, armSign * (10.0f + crawlSway * 4.5f) * ca);
 		}
 
 		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive() || UavCameraState.shared().isFlirActive();

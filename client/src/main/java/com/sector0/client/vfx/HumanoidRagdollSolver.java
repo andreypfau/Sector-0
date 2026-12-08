@@ -32,6 +32,7 @@ import org.joml.Vector3f;
  */
 public final class HumanoidRagdollSolver {
 	public static final int MAX_CORPSES = 64;
+	public static final int MAX_BLOOD_MARKS = 28;
 	public static final float CORPSE_LIFETIME_S = 60.0f;
 
 	public static final int POSTURE_NORMAL = 0;
@@ -50,6 +51,14 @@ public final class HumanoidRagdollSolver {
 	public static final int N_RFOOT = 6;
 	public static final int NODE_COUNT = 7;
 
+	public static final int BONE_TORSO = 0;
+	public static final int BONE_HEAD = 1;
+	public static final int BONE_LEFT_ARM = 2;
+	public static final int BONE_RIGHT_ARM = 3;
+	public static final int BONE_LEFT_LEG = 4;
+	public static final int BONE_RIGHT_LEG = 5;
+	private static final int BONE_COUNT = 6;
+
 	private static final float GRAVITY_MPS2 = 9.81f;
 	private static final float MAX_NODE_SPEED_MPS = 14.0f;
 	private static final float LEG_LEN = 0.72f;
@@ -57,12 +66,25 @@ public final class HumanoidRagdollSolver {
 	private static final float ARM_LEN = 0.68f;
 	private static final float HEAD_OFFSET_Y = 0.34f;
 	private static final int PBD_SUBSTEPS = 2;
-	private static final int PBD_CONSTRAINT_ITERS = 3;
+	private static final int PBD_CONSTRAINT_ITERS = 6;
 
 	private static final float[] NODE_CLEARANCE = {
 		0.14f, 0.15f, 0.23f, 0.11f, 0.11f, 0.12f, 0.12f
 	};
 	private static final int[] GIB_PALETTE = {0xFF8C0D12, 0xFFB0141A, 0xFF6B080B, 0xFF5A0609};
+	private static final int COL_BLOOD_SOAK = 0xFF5A090D;
+	private static final int COL_BLOOD_CORE = 0xFF8E0F15;
+	private static final int COL_BLOOD_HOLE = 0xFF280305;
+
+	public record CorpseBloodMark(
+		int boneIdx,
+		float localX,
+		float localY,
+		float localZ,
+		float size,
+		boolean heavy
+	) {
+	}
 
 	public record HeadCameraSample(
 		double x,
@@ -140,6 +162,10 @@ public final class HumanoidRagdollSolver {
 		final float[] vx = new float[NODE_COUNT];
 		final float[] vy = new float[NODE_COUNT];
 		final float[] vz = new float[NODE_COUNT];
+		private final double[] preX = new double[NODE_COUNT];
+		private final double[] preY = new double[NODE_COUNT];
+		private final double[] preZ = new double[NODE_COUNT];
+		private final double[] floorY = new double[NODE_COUNT];
 		boolean resting;
 
 		public void initStanding(double footX, double footY, double footZ, float yawRad) {
@@ -150,14 +176,23 @@ public final class HumanoidRagdollSolver {
 			float cosY = (float) Math.cos(yawRad);
 			float rightX = cosY;
 			float rightZ = -sinY;
+			float fwdX = sinY;
+			float fwdZ = cosY;
 
-			setNode(N_PELVIS, fx, fy + LEG_LEN, fz);
-			setNode(N_CHEST, fx, fy + LEG_LEN + TORSO_LEN, fz);
-			setNode(N_HEAD, fx, fy + LEG_LEN + TORSO_LEN + HEAD_OFFSET_Y, fz);
-			setNode(N_LHAND, fx - rightX * 0.36, fy + LEG_LEN + 0.04, fz - rightZ * 0.36);
-			setNode(N_RHAND, fx + rightX * 0.36, fy + LEG_LEN + 0.04, fz + rightZ * 0.36);
-			setNode(N_LFOOT, fx - rightX * 0.14, fy + 0.12, fz - rightZ * 0.14);
-			setNode(N_RFOOT, fx + rightX * 0.14, fy + 0.12, fz + rightZ * 0.14);
+			// Exact rest-length initialization with natural forward/lateral lean:
+			// zero pre-loaded spring bounce on tick 0, yet reliably buckles at hips & torso to collapse flat on drop.
+			double footY0 = fy + 0.12;
+			double pelvisY = footY0 + 0.7017;
+			double chestX = fx + fwdX * 0.11 + rightX * 0.03;
+			double chestY = pelvisY + 0.7109;
+			double chestZ = fz + fwdZ * 0.11 + rightZ * 0.03;
+			setNode(N_PELVIS, fx, pelvisY, fz);
+			setNode(N_CHEST, chestX, chestY, chestZ);
+			setNode(N_HEAD, chestX + fwdX * 0.08 + rightX * 0.02, chestY + 0.3298, chestZ + fwdZ * 0.08 + rightZ * 0.02);
+			setNode(N_LHAND, chestX - rightX * 0.34, chestY - 0.5889, chestZ - rightZ * 0.34);
+			setNode(N_RHAND, chestX + rightX * 0.34, chestY - 0.5889, chestZ + rightZ * 0.34);
+			setNode(N_LFOOT, fx - rightX * 0.14 - fwdX * 0.08, footY0, fz - rightZ * 0.14 - fwdZ * 0.08);
+			setNode(N_RFOOT, fx + rightX * 0.14 - fwdX * 0.08, footY0, fz + rightZ * 0.14 - fwdZ * 0.08);
 			resting = false;
 		}
 
@@ -181,10 +216,32 @@ public final class HumanoidRagdollSolver {
 				float jitter = (((seed + i * 37) & 15) / 15.0f - 0.5f) * 0.65f;
 				float topScale = (i == N_HEAD || i == N_CHEST) ? 1.15f : 0.85f;
 				vx[i] = clamp(vx[i] + sx * topScale + jitter, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
-				vy[i] = clamp(vy[i] + sy * topScale + 0.25f, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+				vy[i] = clamp(vy[i] + sy * topScale, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
 				vz[i] = clamp(vz[i] + sz * topScale - jitter * 0.8f, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
 			}
 			resting = false;
+		}
+
+		void applyToppleNudge(int seed) {
+			double ang = ((seed * 137) & 255) * (Math.PI * 2.0 / 256.0);
+			float dx = (float) Math.cos(ang);
+			float dz = (float) Math.sin(ang);
+			addNodeVelocity(N_CHEST, dx * 1.10f, 0.0f, dz * 1.10f);
+			addNodeVelocity(N_HEAD, dx * 1.25f, 0.0f, dz * 1.25f);
+			addNodeVelocity(N_PELVIS, dx * 0.35f, 0.0f, dz * 0.35f);
+			addNodeVelocity(N_LFOOT, -dx * 0.25f, 0.0f, -dz * 0.25f);
+			addNodeVelocity(N_RFOOT, -dx * 0.25f, 0.0f, -dz * 0.25f);
+		}
+
+		void addNodeVelocity(int idx, float dvx, float dvy, float dvz) {
+			vx[idx] = clamp(vx[idx] + finite(dvx), -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+			vy[idx] = clamp(vy[idx] + finite(dvy), -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+			vz[idx] = clamp(vz[idx] + finite(dvz), -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+			resting = false;
+		}
+
+		private boolean isNodeOnGround(int idx) {
+			return Double.isFinite(floorY[idx]) && y[idx] <= floorY[idx] + NODE_CLEARANCE[idx] + 0.025;
 		}
 
 		public void step(float dt, SolidBlockQuery world, List<WorldObb> vehicleObbs) {
@@ -197,7 +254,7 @@ public final class HumanoidRagdollSolver {
 				prevZ[i] = z[i];
 			}
 			if (resting && world != null) {
-				OptionalDouble below = world.surfaceHeightBelow(x[N_PELVIS], y[N_PELVIS] + 0.2, z[N_PELVIS], 0.65);
+				OptionalDouble below = world.surfaceHeightBelow(x[N_PELVIS], y[N_PELVIS] + 0.65, z[N_PELVIS], 1.2);
 				if (below.isPresent() && Math.abs(y[N_PELVIS] - (below.getAsDouble() + NODE_CLEARANCE[N_PELVIS])) < 0.20) {
 					return;
 				}
@@ -205,9 +262,13 @@ public final class HumanoidRagdollSolver {
 			}
 
 			float subDt = dt / PBD_SUBSTEPS;
-			float maxSpeedSq = 0.0f;
+			float invSubDt = 1.0f / subDt;
 			for (int s = 0; s < PBD_SUBSTEPS; s++) {
 				for (int i = 0; i < NODE_COUNT; i++) {
+					preX[i] = x[i];
+					preY[i] = y[i];
+					preZ[i] = z[i];
+
 					vy[i] -= GRAVITY_MPS2 * subDt;
 					float spd = (float) Math.sqrt(vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i]);
 					if (spd > MAX_NODE_SPEED_MPS) {
@@ -219,6 +280,14 @@ public final class HumanoidRagdollSolver {
 					x[i] += vx[i] * subDt;
 					y[i] += vy[i] * subDt;
 					z[i] += vz[i] * subDt;
+
+					if (world != null) {
+						double probeY = Math.max(preY[i], y[i]) + 0.65;
+						OptionalDouble floor = world.surfaceHeightBelow(x[i], probeY, z[i], 3.5);
+						floorY[i] = floor.isPresent() ? floor.getAsDouble() : Double.NEGATIVE_INFINITY;
+					} else {
+						floorY[i] = Double.NEGATIVE_INFINITY;
+					}
 				}
 
 				for (int iter = 0; iter < PBD_CONSTRAINT_ITERS; iter++) {
@@ -228,50 +297,69 @@ public final class HumanoidRagdollSolver {
 					constrainDist(N_CHEST, N_RHAND, ARM_LEN, 0.85f);
 					constrainDist(N_PELVIS, N_LFOOT, LEG_LEN, 0.88f);
 					constrainDist(N_PELVIS, N_RFOOT, LEG_LEN, 0.88f);
-					constrainMinDist(N_LFOOT, N_RFOOT, 0.20f);
-					constrainMinDist(N_LHAND, N_RHAND, 0.30f);
+					constrainMinDist(N_LFOOT, N_RFOOT, 0.24f);
+					constrainMinDist(N_LHAND, N_RHAND, 0.34f);
 					constrainMinDist(N_HEAD, N_PELVIS, 0.85f);
-				}
 
-				for (int i = 0; i < NODE_COUNT; i++) {
-					if (world != null) {
-						OptionalDouble floor = world.surfaceHeightBelow(x[i], y[i] + 0.35, z[i], 3.0);
-						double minY = floor.isPresent() ? floor.getAsDouble() + NODE_CLEARANCE[i] : Double.NEGATIVE_INFINITY;
-						if (y[i] < minY) {
-							y[i] = minY;
-							if (vy[i] < 0.0f) {
-								vy[i] = -vy[i] * 0.15f;
-								if (Math.abs(vy[i]) < 0.35f) {
-									vy[i] = 0.0f;
+					for (int i = 0; i < NODE_COUNT; i++) {
+						if (Double.isFinite(floorY[i])) {
+							double minY = floorY[i] + NODE_CLEARANCE[i];
+							if (y[i] < minY) {
+								y[i] = minY;
+							}
+						}
+						if (vehicleObbs != null && !vehicleObbs.isEmpty()) {
+							for (WorldObb obb : vehicleObbs) {
+								if (obb.containsPoint(x[i], y[i], z[i], NODE_CLEARANCE[i])) {
+									double[] pushed = pushPointOutOfObb(obb, x[i], y[i], z[i], NODE_CLEARANCE[i]);
+									x[i] = pushed[0];
+									y[i] = pushed[1];
+									z[i] = pushed[2];
 								}
 							}
-							float fric = Math.max(0.0f, 1.0f - 7.5f * subDt);
-							vx[i] *= fric;
-							vz[i] *= fric;
 						}
 					}
-					if (vehicleObbs != null && !vehicleObbs.isEmpty()) {
-						for (WorldObb obb : vehicleObbs) {
-							if (obb.containsPoint(x[i], y[i], z[i], NODE_CLEARANCE[i])) {
-								double[] pushed = pushPointOutOfObb(obb, x[i], y[i], z[i], NODE_CLEARANCE[i]);
-								x[i] = pushed[0];
-								y[i] = pushed[1];
-								z[i] = pushed[2];
-								vx[i] *= 0.4f;
-								vz[i] *= 0.4f;
+				}
+
+				// True PBD velocity derivation: inelastic ground impact (zero floor bounce) + Coulomb friction.
+				for (int i = 0; i < NODE_COUNT; i++) {
+					boolean onGround = false;
+					if (Double.isFinite(floorY[i])) {
+						double minY = floorY[i] + NODE_CLEARANCE[i];
+						if (y[i] <= minY + 0.020) {
+							if (y[i] < minY) {
+								y[i] = minY;
 							}
+							onGround = true;
 						}
 					}
+					float nvx = (float) ((x[i] - preX[i]) * invSubDt) * 0.985f;
+					float nvy = (float) ((y[i] - preY[i]) * invSubDt) * 0.985f;
+					float nvz = (float) ((z[i] - preZ[i]) * invSubDt) * 0.985f;
+					if (onGround) {
+						nvx *= 0.58f;
+						nvz *= 0.58f;
+						nvy = 0.0f;
+						if (nvx * nvx + nvz * nvz < 0.02f) {
+							nvx = 0.0f;
+							nvz = 0.0f;
+						}
+					}
+					vx[i] = clamp(nvx, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+					vy[i] = clamp(nvy, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+					vz[i] = clamp(nvz, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
 				}
 			}
 
+			float maxSpeedSq = 0.0f;
 			for (int i = 0; i < NODE_COUNT; i++) {
 				float spdSq = vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i];
 				if (spdSq > maxSpeedSq) {
 					maxSpeedSq = spdSq;
 				}
 			}
-			if (maxSpeedSq < 0.015f) {
+			boolean torsoSupported = (world == null) || isNodeOnGround(N_PELVIS) || isNodeOnGround(N_CHEST);
+			if (maxSpeedSq < 0.018f && torsoSupported) {
 				for (int i = 0; i < NODE_COUNT; i++) {
 					vx[i] = 0.0f;
 					vy[i] = 0.0f;
@@ -405,14 +493,25 @@ public final class HumanoidRagdollSolver {
 		final boolean slim;
 		final PbdSkeleton skeleton = new PbdSkeleton();
 		final List<GibCube> gibs = new ArrayList<>();
+		final List<CorpseBloodMark> bloodMarks = new ArrayList<>();
 
 		CorpseEntry(int ownerEntityId, double x, double y, double z, float[] impulse, DismembermentKind kind, Optional<BodyZone> destroyedZone, Identifier skin, boolean slim) {
 			this.ownerEntityId = ownerEntityId;
 			this.skinTextureId = skin;
 			this.slim = slim;
-			this.skeleton.initStanding(x, y, z, 0.0f);
+			float impX = (impulse != null && impulse.length == 3) ? finite(impulse[0]) : 0.0f;
+			float impY = (impulse != null && impulse.length == 3) ? finite(impulse[1]) : 0.0f;
+			float impZ = (impulse != null && impulse.length == 3) ? finite(impulse[2]) : 0.0f;
+			double horizImp = Math.hypot(impX, impZ);
+			float initYaw = horizImp > 0.2
+				? (float) Math.atan2(impX, impZ)
+				: (float) (((ownerEntityId * 137) & 255) * (Math.PI * 2.0 / 256.0));
+			this.skeleton.initStanding(x, y, z, initYaw);
 			if (impulse != null && impulse.length == 3) {
-				this.skeleton.applyImpulse(impulse[0], impulse[1], impulse[2], ownerEntityId);
+				this.skeleton.applyImpulse(impX, impY, impZ, ownerEntityId);
+			}
+			if (horizImp < 0.8) {
+				this.skeleton.applyToppleNudge(ownerEntityId);
 			}
 			switch (kind) {
 				case INTACT_RAGDOLL -> {
@@ -467,6 +566,10 @@ public final class HumanoidRagdollSolver {
 
 		public int destroyedZonesMask() {
 			return destroyedZonesMask;
+		}
+
+		public List<CorpseBloodMark> bloodMarks() {
+			return List.copyOf(bloodMarks);
 		}
 	}
 
@@ -629,18 +732,183 @@ public final class HumanoidRagdollSolver {
 		target.destroyedZonesMask |= upd.destroyedZonesMask();
 		boolean escalatedCrush = upd.posture() == NpcPosture.DEAD_CRUSHED
 			&& !(initialBind && prevPosture == NpcPosture.DEAD_CRUSHED);
+		float[] imp = upd.impulse();
+		boolean hasImpulse = imp != null && imp.length == 3
+			&& (finite(imp[0]) * finite(imp[0]) + finite(imp[1]) * finite(imp[1]) + finite(imp[2]) * finite(imp[2])) > 1e-4f;
 		if (escalatedCrush || newlyDestroyed != 0) {
-			target.skeleton.applyImpulse(upd.impulse()[0], upd.impulse()[1], upd.impulse()[2], upd.corpseId());
+			if (imp != null && imp.length == 3) {
+				target.skeleton.applyImpulse(imp[0], imp[1], imp[2], upd.corpseId());
+			}
 			target.spawnGibs(
 				target.skeleton.x[N_PELVIS],
 				target.skeleton.y[N_PELVIS],
 				target.skeleton.z[N_PELVIS],
-				upd.impulse(),
+				imp,
 				upd.posture() == NpcPosture.DEAD_CRUSHED ? 12 : 14,
 				upd.corpseId() + upd.eventSeq()
 			);
+		} else if (!initialBind && hasImpulse) {
+			// Post-mortem bullet impact with no new dismemberment still jolts/twitches the corpse physically.
+			target.skeleton.applyImpulse(imp[0], imp[1], imp[2], upd.corpseId() + upd.eventSeq());
 		}
 		return true;
+	}
+
+	/**
+	 * Matches an incoming flesh bullet impact against active player corpses, stamps a persistent
+	 * bone-local 3D blood wound on the nearest limb/torso/head, and injects a crisp kinetic twitch impulse.
+	 */
+	public boolean recordFleshBulletImpact(
+		double wx,
+		double wy,
+		double wz,
+		float nx,
+		float ny,
+		float nz,
+		boolean heavy
+	) {
+		if (!Double.isFinite(wx) || !Double.isFinite(wy) || !Double.isFinite(wz) || corpses.isEmpty()) {
+			return false;
+		}
+		float safeNx = finite(nx);
+		float safeNy = finite(ny);
+		float safeNz = finite(nz);
+		float nLen = (float) Math.sqrt(safeNx * safeNx + safeNy * safeNy + safeNz * safeNz);
+		if (nLen > 1e-4f) {
+			safeNx /= nLen;
+			safeNy /= nLen;
+			safeNz /= nLen;
+		} else {
+			safeNx = 0.0f;
+			safeNy = 1.0f;
+			safeNz = 0.0f;
+		}
+
+		CorpseEntry bestCorpse = null;
+		int bestBone = -1;
+		double bestDist = 0.55;
+		Vector3f bestLocal = new Vector3f();
+		Vector3f bestLocalNorm = new Vector3f();
+		float bestHx = 0.2f;
+		float bestHy = 0.2f;
+		float bestHz = 0.2f;
+
+		Quaternionf boneRot = new Quaternionf();
+		Quaternionf invRot = new Quaternionf();
+		Vector3f tmpLocal = new Vector3f();
+		Vector3f tmpNorm = new Vector3f();
+		double[] center = new double[3];
+		float[] sizes = new float[3];
+
+		for (CorpseEntry c : corpses) {
+			if ((c.destroyedZonesMask & RagdollNpcManager.BIT_OBLITERATED) != 0) {
+				continue;
+			}
+			boolean crushed = c.posture == NpcPosture.DEAD_CRUSHED;
+			for (int bone = 0; bone < BONE_COUNT; bone++) {
+				if (!isBoneVisible(c.destroyedZonesMask, bone)) {
+					continue;
+				}
+				resolveBoneFrame(c.skeleton, bone, crushed, c.slim, 1.0f, center, boneRot, sizes);
+				double dx = wx - center[0];
+				double dy = wy - center[1];
+				double dz = wz - center[2];
+				if (dx * dx + dy * dy + dz * dz > 1.8 * 1.8) {
+					continue;
+				}
+				invRot.set(boneRot).conjugate().normalize();
+				invRot.transform(tmpLocal.set((float) dx, (float) dy, (float) dz));
+				float hx = sizes[0] * 0.5f;
+				float hy = sizes[1] * 0.5f;
+				float hz = sizes[2] * 0.5f;
+				float ox = Math.max(0.0f, Math.abs(tmpLocal.x) - hx);
+				float oy = Math.max(0.0f, Math.abs(tmpLocal.y) - hy);
+				float oz = Math.max(0.0f, Math.abs(tmpLocal.z) - hz);
+				double dist = Math.sqrt(ox * ox + oy * oy + oz * oz);
+				if (dist < bestDist) {
+					bestDist = dist;
+					bestCorpse = c;
+					bestBone = bone;
+					bestLocal.set(tmpLocal);
+					invRot.transform(tmpNorm.set(safeNx, safeNy, safeNz));
+					bestLocalNorm.set(tmpNorm);
+					bestHx = hx;
+					bestHy = hy;
+					bestHz = hz;
+				}
+			}
+		}
+
+		if (bestCorpse == null || bestBone < 0) {
+			return false;
+		}
+
+		// Project wound onto the struck surface face in bone-local coordinates.
+		float ax = Math.abs(bestLocalNorm.x);
+		float ay = Math.abs(bestLocalNorm.y);
+		float az = Math.abs(bestLocalNorm.z);
+		float lx = clamp(bestLocal.x, -(bestHx - 0.03f), bestHx - 0.03f);
+		float ly = clamp(bestLocal.y, -(bestHy - 0.03f), bestHy - 0.03f);
+		float lz = clamp(bestLocal.z, -(bestHz - 0.03f), bestHz - 0.03f);
+		if (az >= ax && az >= ay) {
+			lz = (bestLocalNorm.z >= 0.0f ? 1.0f : -1.0f) * bestHz;
+		} else if (ax >= ay) {
+			lx = (bestLocalNorm.x >= 0.0f ? 1.0f : -1.0f) * bestHx;
+		} else {
+			ly = (bestLocalNorm.y >= 0.0f ? 1.0f : -1.0f) * bestHy;
+		}
+		float markSize = heavy ? 0.145f : 0.105f;
+		if (bestCorpse.bloodMarks.size() >= MAX_BLOOD_MARKS) {
+			bestCorpse.bloodMarks.remove(0);
+		}
+		bestCorpse.bloodMarks.add(new CorpseBloodMark(bestBone, lx, ly, lz, markSize, heavy));
+
+		// Apply crisp kinetic bullet twitch along incoming travel direction (-normal) to the struck bone's nodes.
+		float imp = heavy ? 2.6f : 1.85f;
+		float tx = -safeNx * imp;
+		float ty = -safeNy * imp;
+		float tz = -safeNz * imp;
+		if (Math.hypot(tx, tz) < 0.55f) {
+			// Top-down shot into a flat corpse still jolts the struck limb slightly laterally on the ground.
+			int h = Float.floatToIntBits((float) (wx * 31.0 + wz * 47.0)) ^ bestCorpse.ownerEntityId;
+			double ang = (h & 255) * (Math.PI * 2.0 / 256.0);
+			tx += (float) Math.cos(ang) * (imp * 0.55f);
+			tz += (float) Math.sin(ang) * (imp * 0.55f);
+		}
+		ty = clamp(ty, -imp, 0.35f);
+		applyBoneTwitchImpulse(bestCorpse.skeleton, bestBone, tx, ty, tz);
+		return true;
+	}
+
+	private static void applyBoneTwitchImpulse(PbdSkeleton skel, int bone, float ix, float iy, float iz) {
+		switch (bone) {
+			case BONE_TORSO -> {
+				skel.addNodeVelocity(N_CHEST, ix * 0.85f, iy * 0.65f, iz * 0.85f);
+				skel.addNodeVelocity(N_PELVIS, ix * 0.70f, iy * 0.50f, iz * 0.70f);
+			}
+			case BONE_HEAD -> {
+				skel.addNodeVelocity(N_HEAD, ix, iy * 0.75f, iz);
+				skel.addNodeVelocity(N_CHEST, ix * 0.40f, iy * 0.30f, iz * 0.40f);
+			}
+			case BONE_LEFT_ARM -> {
+				skel.addNodeVelocity(N_LHAND, ix, iy * 0.75f, iz);
+				skel.addNodeVelocity(N_CHEST, ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			case BONE_RIGHT_ARM -> {
+				skel.addNodeVelocity(N_RHAND, ix, iy * 0.75f, iz);
+				skel.addNodeVelocity(N_CHEST, ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			case BONE_LEFT_LEG -> {
+				skel.addNodeVelocity(N_LFOOT, ix, iy * 0.75f, iz);
+				skel.addNodeVelocity(N_PELVIS, ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			case BONE_RIGHT_LEG -> {
+				skel.addNodeVelocity(N_RFOOT, ix, iy * 0.75f, iz);
+				skel.addNodeVelocity(N_PELVIS, ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			default -> {
+			}
+		}
 	}
 
 	public Optional<NpcPosture> corpsePosture(int corpseId) {
@@ -726,12 +994,12 @@ public final class HumanoidRagdollSolver {
 	public void collectRenderBoxes(float partialTick, List<RenderBox> out) {
 		float alpha = Math.clamp(Float.isFinite(partialTick) ? partialTick : 1.0f, 0.0f, 1.0f);
 		for (LivePlayerRagdoll r : livePlayers.values()) {
-			emitSkeletonBoxes(r.skeleton, 0, false, r.slim, true, 0.0f, alpha, out);
+			emitSkeletonBoxes(r.skeleton, 0, false, r.slim, true, 0.0f, alpha, null, out);
 		}
 		for (CorpseEntry c : corpses) {
 			boolean crushed = c.posture == NpcPosture.DEAD_CRUSHED;
 			if ((c.destroyedZonesMask & RagdollNpcManager.BIT_OBLITERATED) == 0) {
-				emitSkeletonBoxes(c.skeleton, c.destroyedZonesMask, crushed, c.slim, false, c.ageSeconds, alpha, out);
+				emitSkeletonBoxes(c.skeleton, c.destroyedZonesMask, crushed, c.slim, false, c.ageSeconds, alpha, c.bloodMarks, out);
 			}
 			for (GibCube g : c.gibs) {
 				double gx = InterpolationMath.lerp(g.prevX, g.x, alpha);
@@ -739,6 +1007,91 @@ public final class HumanoidRagdollSolver {
 				double gz = InterpolationMath.lerp(g.prevZ, g.z, alpha);
 				out.add(new RenderBox(gx, gy, gz, new Quaternionf(), g.sizeM, g.sizeM, g.sizeM, g.colorArgb, false, c.ageSeconds));
 			}
+		}
+	}
+
+	private static boolean isBoneVisible(int destroyedMask, int bone) {
+		return switch (bone) {
+			case BONE_TORSO -> (destroyedMask & RagdollNpcManager.MASK_TORSO_CAVITY) != RagdollNpcManager.MASK_TORSO_CAVITY;
+			case BONE_HEAD -> (destroyedMask & RagdollNpcManager.BIT_HEAD) == 0;
+			case BONE_LEFT_ARM -> (destroyedMask & RagdollNpcManager.BIT_LEFT_ARM) == 0;
+			case BONE_RIGHT_ARM -> (destroyedMask & RagdollNpcManager.BIT_RIGHT_ARM) == 0;
+			case BONE_LEFT_LEG -> (destroyedMask & RagdollNpcManager.BIT_LEFT_LEG) == 0;
+			case BONE_RIGHT_LEG -> (destroyedMask & RagdollNpcManager.BIT_RIGHT_LEG) == 0;
+			default -> false;
+		};
+	}
+
+	private static int boneColorArgb(int bone) {
+		return switch (bone) {
+			case BONE_TORSO -> 0xFF4A583B;
+			case BONE_HEAD -> 0xFFD4AC8B;
+			case BONE_LEFT_ARM, BONE_RIGHT_ARM -> 0xFF536142;
+			default -> 0xFF3E4533;
+		};
+	}
+
+	private static void resolveBoneFrame(
+		PbdSkeleton skel,
+		int bone,
+		boolean crushed,
+		boolean slim,
+		float alpha,
+		double[] outCenter,
+		Quaternionf outRot,
+		float[] outSize
+	) {
+		float armW = slim ? 0.175f : 0.22f;
+		float thickScale = crushed ? RagdollNpcManager.CRUSH_SCALE_THICK : 1.0f;
+		float wideScale = crushed ? RagdollNpcManager.CRUSH_SCALE_WIDE : 1.0f;
+		if (bone == BONE_HEAD) {
+			outCenter[0] = InterpolationMath.lerp(skel.prevX[N_HEAD], skel.x[N_HEAD], alpha);
+			outCenter[1] = InterpolationMath.lerp(skel.prevY[N_HEAD], skel.y[N_HEAD], alpha);
+			outCenter[2] = InterpolationMath.lerp(skel.prevZ[N_HEAD], skel.z[N_HEAD], alpha);
+			outRot.identity();
+			outSize[0] = 0.44f * wideScale;
+			outSize[1] = 0.44f * thickScale;
+			outSize[2] = 0.44f * wideScale;
+			return;
+		}
+		int a;
+		int b;
+		switch (bone) {
+			case BONE_TORSO -> {
+				a = N_PELVIS; b = N_CHEST;
+				outSize[0] = 0.46f * wideScale; outSize[1] = 0.72f; outSize[2] = 0.25f * thickScale;
+			}
+			case BONE_LEFT_ARM -> {
+				a = N_CHEST; b = N_LHAND;
+				outSize[0] = armW * wideScale; outSize[1] = 0.68f; outSize[2] = armW * thickScale;
+			}
+			case BONE_RIGHT_ARM -> {
+				a = N_CHEST; b = N_RHAND;
+				outSize[0] = armW * wideScale; outSize[1] = 0.68f; outSize[2] = armW * thickScale;
+			}
+			case BONE_LEFT_LEG -> {
+				a = N_PELVIS; b = N_LFOOT;
+				outSize[0] = 0.22f * wideScale; outSize[1] = 0.72f; outSize[2] = 0.22f * thickScale;
+			}
+			default -> {
+				a = N_PELVIS; b = N_RFOOT;
+				outSize[0] = 0.22f * wideScale; outSize[1] = 0.72f; outSize[2] = 0.22f * thickScale;
+			}
+		}
+		double ax = InterpolationMath.lerp(skel.prevX[a], skel.x[a], alpha);
+		double ay = InterpolationMath.lerp(skel.prevY[a], skel.y[a], alpha);
+		double az = InterpolationMath.lerp(skel.prevZ[a], skel.z[a], alpha);
+		double bx = InterpolationMath.lerp(skel.prevX[b], skel.x[b], alpha);
+		double by = InterpolationMath.lerp(skel.prevY[b], skel.y[b], alpha);
+		double bz = InterpolationMath.lerp(skel.prevZ[b], skel.z[b], alpha);
+		outCenter[0] = (ax + bx) * 0.5;
+		outCenter[1] = (ay + by) * 0.5;
+		outCenter[2] = (az + bz) * 0.5;
+		Vector3f dir = new Vector3f((float) (bx - ax), (float) (by - ay), (float) (bz - az));
+		outRot.identity();
+		if (dir.lengthSquared() > 1e-6f) {
+			dir.normalize();
+			outRot.rotationTo(new Vector3f(0.0f, 1.0f, 0.0f), dir);
 		}
 	}
 
@@ -750,64 +1103,97 @@ public final class HumanoidRagdollSolver {
 		boolean livingWarm,
 		float deadAgeS,
 		float alpha,
+		List<CorpseBloodMark> bloodMarks,
 		List<RenderBox> out
 	) {
-		float armW = slim ? 0.175f : 0.22f;
-		float thickScale = crushed ? RagdollNpcManager.CRUSH_SCALE_THICK : 1.0f;
-		float wideScale = crushed ? RagdollNpcManager.CRUSH_SCALE_WIDE : 1.0f;
-
-		// Torso (pelvis -> chest)
-		if ((destroyedMask & RagdollNpcManager.MASK_TORSO_CAVITY) != RagdollNpcManager.MASK_TORSO_CAVITY) {
-			addLimbBox(skel, N_PELVIS, N_CHEST, 0.46f * wideScale, 0.72f, 0.25f * thickScale, 0xFF4A583B, livingWarm, deadAgeS, alpha, out);
-		}
-		// Head
-		if ((destroyedMask & RagdollNpcManager.BIT_HEAD) == 0) {
-			double hx = InterpolationMath.lerp(skel.prevX[N_HEAD], skel.x[N_HEAD], alpha);
-			double hy = InterpolationMath.lerp(skel.prevY[N_HEAD], skel.y[N_HEAD], alpha);
-			double hz = InterpolationMath.lerp(skel.prevZ[N_HEAD], skel.z[N_HEAD], alpha);
-			out.add(new RenderBox(hx, hy, hz, new Quaternionf(), 0.44f * wideScale, 0.44f * thickScale, 0.44f * wideScale, 0xFFD4AC8B, livingWarm, deadAgeS));
-		}
-		if ((destroyedMask & RagdollNpcManager.BIT_LEFT_ARM) == 0) {
-			addLimbBox(skel, N_CHEST, N_LHAND, armW * wideScale, 0.68f, armW * thickScale, 0xFF536142, livingWarm, deadAgeS, alpha, out);
-		}
-		if ((destroyedMask & RagdollNpcManager.BIT_RIGHT_ARM) == 0) {
-			addLimbBox(skel, N_CHEST, N_RHAND, armW * wideScale, 0.68f, armW * thickScale, 0xFF536142, livingWarm, deadAgeS, alpha, out);
-		}
-		if ((destroyedMask & RagdollNpcManager.BIT_LEFT_LEG) == 0) {
-			addLimbBox(skel, N_PELVIS, N_LFOOT, 0.22f * wideScale, 0.72f, 0.22f * thickScale, 0xFF3E4533, livingWarm, deadAgeS, alpha, out);
-		}
-		if ((destroyedMask & RagdollNpcManager.BIT_RIGHT_LEG) == 0) {
-			addLimbBox(skel, N_PELVIS, N_RFOOT, 0.22f * wideScale, 0.72f, 0.22f * thickScale, 0xFF3E4533, livingWarm, deadAgeS, alpha, out);
+		double[] center = new double[3];
+		float[] sizes = new float[3];
+		Vector3f scratch = new Vector3f();
+		for (int bone = 0; bone < BONE_COUNT; bone++) {
+			if (!isBoneVisible(destroyedMask, bone)) {
+				continue;
+			}
+			Quaternionf rot = new Quaternionf();
+			resolveBoneFrame(skel, bone, crushed, slim, alpha, center, rot, sizes);
+			out.add(new RenderBox(center[0], center[1], center[2], rot, sizes[0], sizes[1], sizes[2], boneColorArgb(bone), livingWarm, deadAgeS));
+			if (bloodMarks != null && !bloodMarks.isEmpty()) {
+				float hx = sizes[0] * 0.5f;
+				float hy = sizes[1] * 0.5f;
+				float hz = sizes[2] * 0.5f;
+				for (CorpseBloodMark mark : bloodMarks) {
+					if (mark.boneIdx() == bone) {
+						emitBloodMarkBoxes(center, rot, hx, hy, hz, mark, livingWarm, deadAgeS, scratch, out);
+					}
+				}
+			}
 		}
 	}
 
-	private static void addLimbBox(
-		PbdSkeleton skel,
-		int a,
-		int b,
+	private static void emitBloodMarkBoxes(
+		double[] center,
+		Quaternionf rot,
+		float hx,
+		float hy,
+		float hz,
+		CorpseBloodMark mark,
+		boolean livingWarm,
+		float deadAgeS,
+		Vector3f scratch,
+		List<RenderBox> out
+	) {
+		float rx = hx > 1e-4f ? Math.abs(mark.localX()) / hx : 0.0f;
+		float ry = hy > 1e-4f ? Math.abs(mark.localY()) / hy : 0.0f;
+		float rz = hz > 1e-4f ? Math.abs(mark.localZ()) / hz : 0.0f;
+		float sz = mark.size();
+		if (rz >= rx && rz >= ry) {
+			float sign = mark.localZ() >= 0.0f ? 1.0f : -1.0f;
+			float w = Math.min(sz, Math.max(0.06f, hx * 1.55f));
+			float h = Math.min(sz * 1.08f, Math.max(0.06f, hy * 1.35f));
+			float zBase = sign * hz;
+			emitLocalDecalBox(center, rot, mark.localX(), mark.localY(), zBase + sign * 0.004f, w, h * 0.90f, 0.006f, COL_BLOOD_SOAK, livingWarm, deadAgeS, scratch, out);
+			emitLocalDecalBox(center, rot, mark.localX(), mark.localY(), zBase + sign * 0.007f, w * 0.56f, h * 0.52f, 0.006f, COL_BLOOD_CORE, livingWarm, deadAgeS, scratch, out);
+			emitLocalDecalBox(center, rot, mark.localX(), mark.localY(), zBase + sign * 0.010f, Math.min(0.028f, w * 0.25f), Math.min(0.028f, h * 0.25f), 0.006f, COL_BLOOD_HOLE, livingWarm, deadAgeS, scratch, out);
+		} else if (rx >= ry) {
+			float sign = mark.localX() >= 0.0f ? 1.0f : -1.0f;
+			float w = Math.min(sz, Math.max(0.06f, hz * 1.55f));
+			float h = Math.min(sz * 1.08f, Math.max(0.06f, hy * 1.35f));
+			float xBase = sign * hx;
+			emitLocalDecalBox(center, rot, xBase + sign * 0.004f, mark.localY(), mark.localZ(), 0.006f, h * 0.90f, w, COL_BLOOD_SOAK, livingWarm, deadAgeS, scratch, out);
+			emitLocalDecalBox(center, rot, xBase + sign * 0.007f, mark.localY(), mark.localZ(), 0.006f, h * 0.52f, w * 0.56f, COL_BLOOD_CORE, livingWarm, deadAgeS, scratch, out);
+			emitLocalDecalBox(center, rot, xBase + sign * 0.010f, mark.localY(), mark.localZ(), 0.006f, Math.min(0.028f, h * 0.25f), Math.min(0.028f, w * 0.25f), COL_BLOOD_HOLE, livingWarm, deadAgeS, scratch, out);
+		} else {
+			float sign = mark.localY() >= 0.0f ? 1.0f : -1.0f;
+			float w = Math.min(sz, Math.max(0.06f, hx * 1.55f));
+			float d = Math.min(sz, Math.max(0.06f, hz * 1.55f));
+			float yBase = sign * hy;
+			emitLocalDecalBox(center, rot, mark.localX(), yBase + sign * 0.004f, mark.localZ(), w, 0.006f, d * 0.90f, COL_BLOOD_SOAK, livingWarm, deadAgeS, scratch, out);
+			emitLocalDecalBox(center, rot, mark.localX(), yBase + sign * 0.007f, mark.localZ(), w * 0.56f, 0.006f, d * 0.52f, COL_BLOOD_CORE, livingWarm, deadAgeS, scratch, out);
+			emitLocalDecalBox(center, rot, mark.localX(), yBase + sign * 0.010f, mark.localZ(), Math.min(0.028f, w * 0.25f), 0.006f, Math.min(0.028f, d * 0.25f), COL_BLOOD_HOLE, livingWarm, deadAgeS, scratch, out);
+		}
+	}
+
+	private static void emitLocalDecalBox(
+		double[] center,
+		Quaternionf rot,
+		float lx, float ly, float lz,
 		float sx, float sy, float sz,
 		int colorArgb,
 		boolean livingWarm,
 		float deadAgeS,
-		float alpha,
+		Vector3f scratch,
 		List<RenderBox> out
 	) {
-		double ax = InterpolationMath.lerp(skel.prevX[a], skel.x[a], alpha);
-		double ay = InterpolationMath.lerp(skel.prevY[a], skel.y[a], alpha);
-		double az = InterpolationMath.lerp(skel.prevZ[a], skel.z[a], alpha);
-		double bx = InterpolationMath.lerp(skel.prevX[b], skel.x[b], alpha);
-		double by = InterpolationMath.lerp(skel.prevY[b], skel.y[b], alpha);
-		double bz = InterpolationMath.lerp(skel.prevZ[b], skel.z[b], alpha);
-		double mx = (ax + bx) * 0.5;
-		double my = (ay + by) * 0.5;
-		double mz = (az + bz) * 0.5;
-		Vector3f dir = new Vector3f((float) (bx - ax), (float) (by - ay), (float) (bz - az));
-		Quaternionf rot = new Quaternionf();
-		if (dir.lengthSquared() > 1e-6f) {
-			dir.normalize();
-			rot.rotationTo(new Vector3f(0.0f, 1.0f, 0.0f), dir);
-		}
-		out.add(new RenderBox(mx, my, mz, rot, sx, sy, sz, colorArgb, livingWarm, deadAgeS));
+		rot.transform(scratch.set(lx, ly, lz));
+		out.add(new RenderBox(
+			center[0] + scratch.x,
+			center[1] + scratch.y,
+			center[2] + scratch.z,
+			rot,
+			sx, sy, sz,
+			colorArgb,
+			livingWarm,
+			deadAgeS
+		));
 	}
 
 	private static double[] pushPointOutOfObb(WorldObb obb, double px, double py, double pz, float margin) {

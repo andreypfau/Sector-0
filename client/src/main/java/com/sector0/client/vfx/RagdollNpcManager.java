@@ -561,7 +561,7 @@ public final class RagdollNpcManager {
 
 		TrackedNpc bestNpc = null;
 		SoldierLimb bestLimb = null;
-		double bestDist = 0.52;
+		double bestDist = 0.55;
 		Vector3f bestLocal = new Vector3f();
 		Vector3f bestLocalNormal = new Vector3f();
 		Quaternionf invRot = new Quaternionf();
@@ -631,7 +631,62 @@ public final class RagdollNpcManager {
 			Vector3f exitNorm = new Vector3f(-bestLocalNormal.x, -bestLocalNormal.y, -bestLocalNormal.z);
 			stampLimbBloodMark(bestNpc, bestLimb, exitLocal, exitNorm, true, predicate);
 		}
+		if (bestNpc.pbdInitialized) {
+			float imp = (exitPos != null && exitPos.length >= 3) ? 2.5f : 1.85f;
+			float tx = -safeNx * imp;
+			float ty = -safeNy * imp;
+			float tz = -safeNz * imp;
+			if (Math.hypot(tx, tz) < 0.55f) {
+				int h = Float.floatToIntBits((float) (hitX * 31.0 + hitZ * 47.0)) ^ bestNpc.npcId;
+				double ang = (h & 255) * (Math.PI * 2.0 / 256.0);
+				tx += (float) Math.cos(ang) * (imp * 0.55f);
+				tz += (float) Math.sin(ang) * (imp * 0.55f);
+			}
+			ty = Math.clamp(ty, -imp, 0.35f);
+			applyLimbTwitchImpulse(bestNpc, bestLimb, tx, ty, tz);
+		}
 		return true;
+	}
+
+	private static void applyLimbTwitchImpulse(
+		TrackedNpc npc,
+		SoldierLimb limb,
+		float ix,
+		float iy,
+		float iz
+	) {
+		switch (limb) {
+			case HEAD -> {
+				addNodeVel(npc.nodes[N_HEAD], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_CHEST], ix * 0.40f, iy * 0.30f, iz * 0.40f);
+			}
+			case TORSO -> {
+				addNodeVel(npc.nodes[N_CHEST], ix * 0.85f, iy * 0.65f, iz * 0.85f);
+				addNodeVel(npc.nodes[N_PELVIS], ix * 0.70f, iy * 0.50f, iz * 0.70f);
+			}
+			case LEFT_ARM -> {
+				addNodeVel(npc.nodes[N_LHAND], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_CHEST], ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			case RIGHT_ARM -> {
+				addNodeVel(npc.nodes[N_RHAND], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_CHEST], ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			case LEFT_LEG -> {
+				addNodeVel(npc.nodes[N_LFOOT], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_PELVIS], ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+			case RIGHT_LEG -> {
+				addNodeVel(npc.nodes[N_RFOOT], ix, iy * 0.75f, iz);
+				addNodeVel(npc.nodes[N_PELVIS], ix * 0.35f, iy * 0.25f, iz * 0.35f);
+			}
+		}
+	}
+
+	private static void addNodeVel(PbdNode node, float dvx, float dvy, float dvz) {
+		node.vx = clampSpeed(node.vx + finiteOrZero(dvx));
+		node.vy = clampSpeed(node.vy + finiteOrZero(dvy));
+		node.vz = clampSpeed(node.vz + finiteOrZero(dvz));
 	}
 
 	private static void stampLimbBloodMark(
@@ -860,6 +915,18 @@ public final class RagdollNpcManager {
 				onCrushEvent(npc, entry, groundY, vehicles, vfxPool);
 			} else if (posture == NpcPosture.DEAD_TORN_OPEN) {
 				onTornOpenEvent(npc, entry, groundY, vfxPool);
+			} else if (posture == NpcPosture.DEAD_INTACT && npc.pbdInitialized && !postureChanged) {
+				float[] imp = entry.impulse();
+				float ix = finiteOrZero(imp[0]);
+				float iy = finiteOrZero(imp[1]);
+				float iz = finiteOrZero(imp[2]);
+				if (ix * ix + iy * iy + iz * iz > 1e-4f) {
+					for (int i = 0; i < NODE_COUNT; i++) {
+						float scale = (i == N_HEAD || i == N_CHEST) ? 0.65f : 0.45f;
+						float jitter = (((npc.npcId + entry.eventSeq() * 19 + i * 37) & 15) / 15.0f - 0.5f) * 0.45f;
+						addNodeVel(npc.nodes[i], ix * scale + jitter, iy * scale, iz * scale - jitter * 0.8f);
+					}
+				}
 			}
 		}
 		npc.lastEventSeq = entry.eventSeq();
@@ -1007,10 +1074,11 @@ public final class RagdollNpcManager {
 		float[] vel = entry.vel();
 		float[] imp = entry.impulse();
 		float vx = clampSpeed(finiteOrZero(vel[0]) + finiteOrZero(imp[0]) * 0.45f);
-		float vy = clampSpeed(Math.max(-1.0f, finiteOrZero(vel[1]) + finiteOrZero(imp[1]) * 0.35f));
+		float vy = clampSpeed(finiteOrZero(vel[1]) + finiteOrZero(imp[1]) * 0.35f);
 		float vz = clampSpeed(finiteOrZero(vel[2]) + finiteOrZero(imp[2]) * 0.45f);
 
 		double bx = npc.smoothX;
+		double baseY = Math.max(groundY, npc.smoothY);
 		double bz = npc.smoothZ;
 		boolean hadLean = npc.limbs[SoldierLimb.TORSO.index].posed
 			&& npc.limbs[SoldierLimb.TORSO.index].y > groundY + 0.25
@@ -1025,14 +1093,14 @@ public final class RagdollNpcManager {
 
 			Vector3f tUp = torso.rot.transform(new Vector3f(0.0f, 1.0f, 0.0f));
 			npc.nodes[N_PELVIS].set(torso.x - tUp.x * 0.34, Math.max(groundY + 0.16, torso.y - tUp.y * 0.34), torso.z - tUp.z * 0.34, vx * 0.85f, vy, vz * 0.85f);
-			npc.nodes[N_CHEST].set(torso.x + tUp.x * 0.34, Math.max(groundY + 0.20, torso.y + tUp.y * 0.34), torso.z + tUp.z * 0.34, vx * 1.10f, vy + 0.4f, vz * 1.10f);
-			npc.nodes[N_HEAD].set(head.x, Math.max(groundY + 0.24, head.y), head.z, vx * 1.18f, vy + 0.5f, vz * 1.18f);
-			npc.nodes[N_LHAND].set(lArm.x + leftX * 0.22, Math.max(groundY + 0.14, lArm.y), lArm.z + leftZ * 0.22, vx + leftX * 1.1f, vy + 0.5f, vz + leftZ * 1.1f);
-			npc.nodes[N_RHAND].set(rArm.x - leftX * 0.22, Math.max(groundY + 0.14, rArm.y), rArm.z - leftZ * 0.22, vx - leftX * 1.1f, vy + 0.4f, vz - leftZ * 1.1f);
+			npc.nodes[N_CHEST].set(torso.x + tUp.x * 0.34, Math.max(groundY + 0.20, torso.y + tUp.y * 0.34), torso.z + tUp.z * 0.34, vx * 1.10f, vy, vz * 1.10f);
+			npc.nodes[N_HEAD].set(head.x, Math.max(groundY + 0.24, head.y), head.z, vx * 1.18f, vy, vz * 1.18f);
+			npc.nodes[N_LHAND].set(lArm.x + leftX * 0.22, Math.max(groundY + 0.14, lArm.y), lArm.z + leftZ * 0.22, vx + leftX * 1.1f, vy, vz + leftZ * 1.1f);
+			npc.nodes[N_RHAND].set(rArm.x - leftX * 0.22, Math.max(groundY + 0.14, rArm.y), rArm.z - leftZ * 0.22, vx - leftX * 1.1f, vy, vz - leftZ * 1.1f);
 			npc.nodes[N_LFOOT].set(lLeg.x, Math.max(groundY + 0.13, lLeg.y - 0.32), lLeg.z, vx * 0.5f, vy * 0.3f, vz * 0.5f);
 			npc.nodes[N_RFOOT].set(rLeg.x, Math.max(groundY + 0.13, rLeg.y - 0.32), rLeg.z, vx * 0.6f, vy * 0.3f, vz * 0.6f);
 		} else {
-			// Initialize falling into a natural asymmetric sprawl with head along lean_dir_vec(leanDir).
+			// Initialize falling into a natural asymmetric sprawl relative to npc.smoothY (midair deaths fall naturally).
 			float fallX = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lx : (float) Math.sin(yaw);
 			float fallZ = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lz : (float) Math.cos(yaw);
 			float sideX = fallZ;
@@ -1049,23 +1117,23 @@ public final class RagdollNpcManager {
 			float legSkew = (poseStyle & 1) == 0 ? 0.14f : -0.16f;
 			float spinPush = (poseStyle == 1 ? -1.0f : (poseStyle == 2 ? 1.0f : 0.0f)) * 0.95f;
 
-			npc.nodes[N_PELVIS].set(bx, groundY + 0.62, bz, vx * 0.90f, vy, vz * 0.90f);
-			npc.nodes[N_CHEST].set(bx + fallX * 0.44 + sideX * (sideBias * 0.4f), groundY + 0.86,
+			npc.nodes[N_PELVIS].set(bx, baseY + 0.62, bz, vx * 0.90f, vy, vz * 0.90f);
+			npc.nodes[N_CHEST].set(bx + fallX * 0.44 + sideX * (sideBias * 0.4f), baseY + 0.86,
 				bz + fallZ * 0.44 + sideZ * (sideBias * 0.4f),
-				vx * 1.12f + sideX * spinPush, vy + 0.3f, vz * 1.12f + sideZ * spinPush);
-			npc.nodes[N_HEAD].set(bx + fallX * 0.72 + sideX * (sideBias * 0.7f), groundY + 1.02,
+				vx * 1.12f + sideX * spinPush, vy, vz * 1.12f + sideZ * spinPush);
+			npc.nodes[N_HEAD].set(bx + fallX * 0.72 + sideX * (sideBias * 0.7f), baseY + 1.02,
 				bz + fallZ * 0.72 + sideZ * (sideBias * 0.7f),
-				vx * 1.20f + sideX * (spinPush * 1.2f), vy + 0.4f, vz * 1.20f + sideZ * (spinPush * 1.2f));
-			npc.nodes[N_LHAND].set(bx + fallX * lArmFwd + sideX * (0.62 + sideBias), groundY + 0.78,
+				vx * 1.20f + sideX * (spinPush * 1.2f), vy, vz * 1.20f + sideZ * (spinPush * 1.2f));
+			npc.nodes[N_LHAND].set(bx + fallX * lArmFwd + sideX * (0.62 + sideBias), baseY + 0.78,
 				bz + fallZ * lArmFwd + sideZ * (0.62 + sideBias),
-				vx + sideX * (1.4f + spinPush), vy + 0.5f, vz + sideZ * (1.4f + spinPush));
-			npc.nodes[N_RHAND].set(bx + fallX * rArmFwd - sideX * (0.68 - sideBias), groundY + 0.72,
+				vx + sideX * (1.4f + spinPush), vy, vz + sideZ * (1.4f + spinPush));
+			npc.nodes[N_RHAND].set(bx + fallX * rArmFwd - sideX * (0.68 - sideBias), baseY + 0.72,
 				bz + fallZ * rArmFwd - sideZ * (0.68 - sideBias),
-				vx - sideX * (1.5f - spinPush), vy + 0.4f, vz - sideZ * (1.5f - spinPush));
-			npc.nodes[N_LFOOT].set(bx - fallX * (0.50 + legSkew) + sideX * (0.24 + sideBias * 0.4f), groundY + 0.22,
+				vx - sideX * (1.5f - spinPush), vy, vz - sideZ * (1.5f - spinPush));
+			npc.nodes[N_LFOOT].set(bx - fallX * (0.50 + legSkew) + sideX * (0.24 + sideBias * 0.4f), baseY + 0.22,
 				bz - fallZ * (0.50 + legSkew) + sideZ * (0.24 + sideBias * 0.4f),
 				vx * 0.65f + sideX * 0.45f, vy * 0.25f, vz * 0.65f + sideZ * 0.45f);
-			npc.nodes[N_RFOOT].set(bx - fallX * (0.48 - legSkew) - sideX * (0.28 - sideBias * 0.4f), groundY + 0.24,
+			npc.nodes[N_RFOOT].set(bx - fallX * (0.48 - legSkew) - sideX * (0.28 - sideBias * 0.4f), baseY + 0.24,
 				bz - fallZ * (0.48 - legSkew) - sideZ * (0.28 - sideBias * 0.4f),
 				vx * 0.70f - sideX * 0.50f, vy * 0.25f, vz * 0.70f - sideZ * 0.50f);
 		}
@@ -1170,16 +1238,13 @@ public final class RagdollNpcManager {
 				float nvy = (float) ((n.y - preY[i]) * invDt) * 0.94f;
 				float nvz = (float) ((n.z - preZ[i]) * invDt) * 0.94f;
 				if (onGround) {
-					nvx = InterpolationMath.lerp(nvx, svx, 0.18f) * 0.70f;
-					nvz = InterpolationMath.lerp(nvz, svz, 0.18f) * 0.70f;
-					if (nvy < 0.0f) {
-						nvy = 0.0f;
-					} else {
-						nvy *= 0.25f;
-					}
-					if (nvx * nvx + nvy * nvy + nvz * nvz < 0.015f) {
+					float horizFric = npc.isLiving() ? 0.70f : 0.56f;
+					nvx = InterpolationMath.lerp(nvx, svx, 0.18f) * horizFric;
+					nvz = InterpolationMath.lerp(nvz, svz, 0.18f) * horizFric;
+					// Completely inelastic ground contact: zero upward constraint bounce!
+					nvy = 0.0f;
+					if (nvx * nvx + nvz * nvz < 0.02f) {
 						nvx = 0.0f;
-						nvy = 0.0f;
 						nvz = 0.0f;
 					}
 				}
@@ -1755,6 +1820,15 @@ public final class RagdollNpcManager {
 		int newMask = mask & ~prevProcessed;
 		npc.tornZonesProcessedMask |= mask;
 
+		float[] imp = entry.impulse();
+		float ix = clampGibSpeed(finiteOrZero(imp[0]));
+		float iy = clampGibSpeed(finiteOrZero(imp[1]));
+		float iz = clampGibSpeed(finiteOrZero(imp[2]));
+		float impLen = (float) Math.sqrt(ix * ix + iy * iy + iz * iz);
+		if (!obliterated && !firstTornEvent && newMask == 0 && impLen <= 6.0f) {
+			// Small post-mortem bullet impulse on an already-settled torn corpse: do not reset tumble upright!
+			return;
+		}
 		npc.tornTumbleAgeS = 0.0f;
 		npc.tornLandingSmearSpawned = false;
 		npc.restingBloodPoolSpawned = obliterated;
@@ -1770,14 +1844,10 @@ public final class RagdollNpcManager {
 		double cz = npc.smoothZ;
 		double bloodY = groundY + BLOOD_GROUND_EPS;
 
-		float[] imp = entry.impulse();
-		float ix = clampGibSpeed(finiteOrZero(imp[0]));
-		float iy = clampGibSpeed(finiteOrZero(imp[1]));
-		float iz = clampGibSpeed(finiteOrZero(imp[2]));
 		npc.tornVelX = ix;
 		npc.tornVelY = Math.max(1.2f, iy);
 		npc.tornVelZ = iz;
-		npc.tornImpulseLen = (float) Math.sqrt(ix * ix + iy * iy + iz * iz);
+		npc.tornImpulseLen = impLen;
 
 		float dirX = ix;
 		float dirZ = iz;
@@ -2006,7 +2076,7 @@ public final class RagdollNpcManager {
 				boolean bounced = dl.vy < -1.1f;
 				dl.y = minY;
 				if (bounced) {
-					dl.vy = -dl.vy * 0.24f;
+					dl.vy = -dl.vy * 0.06f;
 				} else {
 					dl.vy = 0.0f;
 				}
@@ -2092,7 +2162,7 @@ public final class RagdollNpcManager {
 					);
 				}
 				if (g.vy < -0.9f) {
-					g.vy = -g.vy * 0.22f;
+					g.vy = -g.vy * 0.06f;
 				} else {
 					g.vy = 0.0f;
 				}

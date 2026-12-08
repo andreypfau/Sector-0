@@ -804,11 +804,14 @@ public final class Sector0HudRenderer {
 			renderXRayHitcam(gfx, font, worldState, assets, activeXRay, layout.xray());
 		}
 		if (medicalVisible && layout.medical() != null) {
+			long nowNs = System.nanoTime();
 			if (detMed != null) {
 				boolean slim = player.getSkin() != null && player.getSkin().model() == PlayerModelType.SLIM;
-				renderDetailedMedicalHud(gfx, font, detMed, slim, layout.medical(), screenW, screenH);
+				float bleedoutS = worldState.extrapolatedLocalDetailedBleedoutS(nowNs);
+				renderDetailedMedicalHud(gfx, font, detMed, bleedoutS, slim, layout.medical(), screenW, screenH);
 			} else if (med != null) {
-				renderMedicalHud(gfx, font, med, layout.medical(), screenW, screenH);
+				float bleedoutS = worldState.extrapolatedLocalMedicalBleedoutS(player.getId(), nowNs);
+				renderMedicalHud(gfx, font, med, bleedoutS, layout.medical(), screenW, screenH);
 			}
 		}
 		if (!activeVehicleSeated && !uavCamActive && !medicalScreenOpen && detMed != null && !player.isSpectator()) {
@@ -3456,6 +3459,7 @@ public final class Sector0HudRenderer {
 		GuiGraphicsExtractor gfx,
 		Font font,
 		MedicalDetailedState det,
+		float bleedoutS,
 		boolean slimArms,
 		HudRect baseRect,
 		int screenW,
@@ -3540,7 +3544,7 @@ public final class Sector0HudRenderer {
 			gfx.centeredText(font, "НОКАУТ — ТРЕБУЕТСЯ ПОМОЩЬ", screenW / 2, by + 4, COLOR_ALERT);
 			gfx.centeredText(
 				font,
-				String.format(Locale.ROOT, "КРОВОПОТЕРЯ: %.1f с", Math.max(0.0f, det.bleedoutS())),
+				String.format(Locale.ROOT, "КРОВОПОТЕРЯ: %.1f с", Math.max(0.0f, bleedoutS)),
 				screenW / 2, by + 14, COLOR_WARN
 			);
 		}
@@ -3562,6 +3566,7 @@ public final class Sector0HudRenderer {
 		GuiGraphicsExtractor gfx,
 		Font font,
 		MedicalState med,
+		float bleedoutS,
 		HudRect rect,
 		int screenW,
 		int screenH
@@ -3612,7 +3617,7 @@ public final class Sector0HudRenderer {
 			gfx.centeredText(font, "РАНЕН \u2014 ПОЛЗКОМ", screenW / 2, by + 3, COLOR_ALERT);
 			gfx.centeredText(
 				font,
-				String.format(Locale.ROOT, "КРОВОПОТЕРЯ %.1fс", Math.max(0.0f, med.bleedoutS())),
+				String.format(Locale.ROOT, "КРОВОПОТЕРЯ %.1fс", Math.max(0.0f, bleedoutS)),
 				screenW / 2,
 				by + 13,
 				COLOR_WARN

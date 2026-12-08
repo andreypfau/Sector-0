@@ -335,4 +335,65 @@ final class RagdollGoreTest {
 		EquipmentWorldRenderer.clearEphemeralState();
 		assertTrue(EquipmentWorldRenderer.playerBloodStains(99).isEmpty());
 	}
+
+	@Test
+	void deadIntactNpcFallsCleanlyAndTwitchesWithBloodWhenShotOnGround() {
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+
+		// Drop a DEAD_INTACT NPC from 1.5m above ground with zero impulse.
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			505,
+			new double[] { 6.0, -58.5, 1.0 },
+			new float[3],
+			0.0f,
+			NpcPosture.DEAD_INTACT,
+			0.0f,
+			1.0f,
+			0,
+			new float[3],
+			1
+		))), 1000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		TrackedNpc npc = mgr.npc(505).orElseThrow();
+		assertTrue(
+			npc.limb(SoldierLimb.TORSO).y() > -59.0,
+			"midair death should start near npc.smoothY instead of snapping straight to ground"
+		);
+
+		for (int i = 1; i <= 80; i++) {
+			world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+				505,
+				new double[] { 6.0, -60.0, 1.0 },
+				new float[3],
+				0.0f,
+				NpcPosture.DEAD_INTACT,
+				0.0f,
+				1.0f,
+				0,
+				new float[3],
+				1
+			))), 1000L + i * 50L);
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		}
+		var torso = npc.limb(SoldierLimb.TORSO);
+		assertTrue(torso.y() < -59.55, "dead intact NPC must settle flat near floor, got y=" + torso.y());
+
+		double preX = torso.x();
+		double preZ = torso.z();
+		boolean hit = mgr.recordFleshBulletImpact(
+			torso.x(), torso.y() + 0.12, torso.z(),
+			-1.0f, 0.0f, 0.0f,
+			null
+		);
+		assertTrue(hit, "bullet impact on lying DEAD_INTACT NPC torso must be claimed");
+		assertEquals(1, npc.bloodMarks().size(), "shot lying dead NPC must receive persistent blood mark");
+
+		// Step 2 ticks and verify kinetic bullet twitch shifts the corpse slightly!
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y_NEG60, vfx);
+		double shift = Math.hypot(npc.limb(SoldierLimb.TORSO).x() - preX, npc.limb(SoldierLimb.TORSO).z() - preZ);
+		assertTrue(shift > 0.01, "shot dead NPC must physically twitch on impact, shift=" + shift);
+	}
 }

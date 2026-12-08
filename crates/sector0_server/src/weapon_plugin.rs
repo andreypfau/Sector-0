@@ -63,7 +63,8 @@ use crate::ballistics_plugin::{
 use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks};
 use crate::equipment_items::{EquipmentRequestSource, replace_slot_stack};
 use crate::medical_plugin::{
-    PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState, is_invulnerable_gamemode,
+    PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState,
+    apply_corpse_kinetic_impulse, apply_postmortem_corpse_damage, is_invulnerable_gamemode,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{RagdollNpc, angle_of_xz};
@@ -839,6 +840,65 @@ pub fn ray_segment_prone_obb_hit(
     ];
     let b_min = [-0.36_f64, 0.0_f64, -0.95_f64];
     let b_max = [0.36_f64, 0.56_f64, 0.75_f64];
+
+    let mut tmin = 0.0_f64;
+    let mut tmax = seg_len;
+    for axis in 0..3 {
+        let d = d_local[axis];
+        let o = o_local[axis];
+        if d.abs() < 1e-12 {
+            if o < b_min[axis] || o > b_max[axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (b_min[axis] - o) * inv;
+            let mut t2 = (b_max[axis] - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+/// Ray-segment intersection against a horizontal lying corpse / downed-NPC OBB
+/// (`local_x ∈ [-0.52, +0.52]`, `local_y ∈ [0.0, 0.50]`, `local_fwd ∈ [-0.95, +0.95]`).
+pub fn ray_segment_corpse_obb_hit(
+    origin: DVec3,
+    dir: DVec3,
+    seg_len: f64,
+    foot_pos: DVec3,
+    lean_dir_rad: f32,
+) -> Option<f64> {
+    if !origin.is_finite()
+        || !dir.is_finite()
+        || !seg_len.is_finite()
+        || seg_len <= 0.0
+        || !foot_pos.is_finite()
+        || !lean_dir_rad.is_finite()
+    {
+        return None;
+    }
+    let (sin_y, cos_y) = f64::from(lean_dir_rad).sin_cos();
+    let rel = origin - foot_pos;
+    let o_local = [
+        rel.x * cos_y - rel.z * sin_y,
+        rel.y,
+        -rel.x * sin_y - rel.z * cos_y,
+    ];
+    let d_local = [
+        dir.x * cos_y - dir.z * sin_y,
+        dir.y,
+        -dir.x * sin_y - dir.z * cos_y,
+    ];
+    let b_min = [-0.52_f64, 0.0_f64, -0.95_f64];
+    let b_max = [0.52_f64, 0.50_f64, 0.95_f64];
 
     let mut tmin = 0.0_f64;
     let mut tmax = seg_len;
@@ -3505,6 +3565,7 @@ pub(crate) fn step_small_arms_bullets(
     mut bullets: Query<(Entity, &mut ActiveSmallArmsBullet)>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
     mut ragdoll_npcs: Query<(Entity, &mut RagdollNpc)>,
+    mut player_corpses: Query<(Entity, &mut PlayerCorpseEntity)>,
     mut unseated_players: SmallArmsPlayerTargetQuery<'_, '_>,
     seated_players: SeatedPlayerPeerQuery<'_, '_>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
@@ -3689,18 +3750,48 @@ pub(crate) fn step_small_arms_bullets(
                 }
             }
 
-            // 4) Nearest living RagdollNpc hit.
+            // 4) Nearest non-obliterated RagdollNpc hit (living, downed, or dead corpse).
             let mut best_npc: Option<(Entity, f64)> = None;
             for (n_entity, npc) in &ragdoll_npcs {
-                if npc.is_dead() {
+                if npc.is_obliterated() {
                     continue;
                 }
-                let (h, r) = npc.capsule_dimensions();
-                let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
-                if let Some(t) = ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, h, r)
+                let hit_t = if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
+                    let (h, r) = npc.capsule_dimensions();
+                    let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
+                    ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, h, r)
+                } else {
+                    ray_segment_corpse_obb_hit(
+                        seg_start,
+                        seg_dir,
+                        seg_len,
+                        npc.pos,
+                        npc.lean_dir_rad,
+                    )
+                };
+                if let Some(t) = hit_t
                     && best_npc.is_none_or(|(_, bt)| t < bt)
                 {
                     best_npc = Some((n_entity, t));
+                }
+            }
+
+            // 5) Nearest resting non-obliterated PlayerCorpseEntity hit.
+            let mut best_corpse: Option<(Entity, f64)> = None;
+            for (c_entity, corpse) in &player_corpses {
+                if (corpse.destroyed_zones_mask & crate::npc_plugin::ZONE_BIT_OBLITERATED) != 0 {
+                    continue;
+                }
+                let corpse_pos = DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
+                if let Some(t) = ray_segment_corpse_obb_hit(
+                    seg_start,
+                    seg_dir,
+                    seg_len,
+                    corpse_pos,
+                    corpse.lean_dir_rad,
+                ) && best_corpse.is_none_or(|(_, bt)| t < bt)
+                {
+                    best_corpse = Some((c_entity, t));
                 }
             }
 
@@ -3709,12 +3800,13 @@ pub(crate) fn step_small_arms_bullets(
             let tw = best_voxel.map_or(f64::INFINITY, |h| h.dist);
             let tp = best_player.map_or(f64::INFINITY, |(_, t)| t);
             let tn = best_npc.map_or(f64::INFINITY, |(_, t)| t);
-            let nearest = tv.min(tw).min(tp).min(tn);
+            let tc = best_corpse.map_or(f64::INFINITY, |(_, t)| t);
+            let nearest = tv.min(tw).min(tp).min(tn).min(tc);
             if !nearest.is_finite() {
                 break;
             }
 
-            if tv <= tw && tv <= tp && tv <= tn {
+            if tv <= tw && tv <= tp && tv <= tn && tv <= tc {
                 if let Some((veh_idx, t_hit)) = best_veh
                     && let Some(vcat) = vehicle_catalog.as_deref()
                     && let Some(spec) = vcat.get(&cached_vehicles[veh_idx].spec_id)
@@ -3794,7 +3886,7 @@ pub(crate) fn step_small_arms_bullets(
                 } else {
                     break;
                 }
-            } else if tp <= tw && tp <= tn {
+            } else if tp <= tw && tp <= tn && tp <= tc {
                 if let Some((p_entity, t_hit)) = best_player
                     && let Ok((_, target_owner, _, tf, med, stance, mut armor)) =
                         unseated_players.get_mut(p_entity)
@@ -3872,20 +3964,26 @@ pub(crate) fn step_small_arms_bullets(
                     bullet.state.proj.alive = false;
                     break;
                 }
-            } else if tn <= tw {
+            } else if tn <= tw && tn <= tc {
                 if let Some((n_entity, t_hit)) = best_npc
                     && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
                 {
                     let hit_pos = seg_start + seg_dir * t_hit;
-                    let npc_stance =
-                        if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
-                            PlayerStance::Standing
-                        } else {
-                            PlayerStance::Prone
-                        };
+                    let is_standing =
+                        matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning);
+                    let npc_stance = if is_standing {
+                        PlayerStance::Standing
+                    } else {
+                        PlayerStance::Prone
+                    };
+                    let body_yaw = if is_standing {
+                        npc.yaw_rad
+                    } else {
+                        npc.lean_dir_rad
+                    };
                     let anat = resolve_anatomical_hit_for_stance(
                         npc.pos.to_array(),
-                        npc.yaw_rad,
+                        body_yaw,
                         npc_stance,
                         hit_pos.to_array(),
                         seg_dir.as_vec3().to_array(),
@@ -3898,21 +3996,82 @@ pub(crate) fn step_small_arms_bullets(
                         anat.surface_u,
                         anat.surface_v,
                     );
-                    let rng_u01 = next_unit_f32(&mut bullet.seed);
-                    let RagdollNpc { medical, armor, .. } = &mut *npc;
-                    let (outcome, eval) =
-                        resolve_armored_hit_detailed(medical, armor, ball_input, rng_u01);
                     let horiz =
                         Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32).normalize_or_zero();
-                    let imp = horiz * 1.9 + Vec3::Y * 0.45;
-                    npc.impulse = imp;
-                    npc.vel = (npc.vel + imp).clamp_length_max(3.5);
-                    if outcome.life_state != LifeState::Alive {
-                        npc.lean_dir_rad = angle_of_xz(horiz);
-                    }
-                    npc.sync_posture_from_medical();
-                    npc.bump_event();
+                    if npc.is_dead() {
+                        let eval = evaluate_armored_hit(&mut npc.armor, ball_input);
+                        let twitch = horiz * 1.25 + Vec3::Y * 0.22;
+                        npc.impulse = twitch;
+                        npc.bump_event();
 
+                        broadcast_body_bullet_impact(
+                            &mut packets,
+                            &peer_positions,
+                            hit_pos,
+                            seg_dir,
+                            ammo.ammo_id,
+                            eval,
+                        );
+                    } else {
+                        let rng_u01 = next_unit_f32(&mut bullet.seed);
+                        let RagdollNpc { medical, armor, .. } = &mut *npc;
+                        let (outcome, eval) =
+                            resolve_armored_hit_detailed(medical, armor, ball_input, rng_u01);
+                        let imp = horiz * 1.9 + Vec3::Y * 0.45;
+                        npc.impulse = imp;
+                        npc.vel = (npc.vel + imp).clamp_length_max(3.5);
+                        if outcome.life_state != LifeState::Alive {
+                            npc.lean_dir_rad = angle_of_xz(horiz);
+                        }
+                        npc.sync_posture_from_medical();
+                        npc.bump_event();
+
+                        broadcast_body_bullet_impact(
+                            &mut packets,
+                            &peer_positions,
+                            hit_pos,
+                            seg_dir,
+                            ammo.ammo_id,
+                            eval,
+                        );
+
+                        send_sector0_to_player(
+                            &mut packets,
+                            bullet.shooter_session,
+                            &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+                                target_entity_id: npc.npc_id,
+                                body_zone: anat.zone.wire_index(),
+                                penetrated_armor: eval.surface
+                                    == ArmorSurfaceResult::PenetratedArmor,
+                                target_downed: outcome.life_state != LifeState::Alive,
+                            }),
+                        );
+                    }
+                    bullet.state.proj.alive = false;
+                    break;
+                }
+            } else if tc <= tw {
+                if let Some((c_entity, t_hit)) = best_corpse
+                    && let Ok((_, mut corpse)) = player_corpses.get_mut(c_entity)
+                {
+                    let hit_pos = seg_start + seg_dir * t_hit;
+                    let anat = resolve_anatomical_hit_for_stance(
+                        corpse.pos.to_array(),
+                        corpse.lean_dir_rad,
+                        PlayerStance::Prone,
+                        hit_pos.to_array(),
+                        seg_dir.as_vec3().to_array(),
+                    );
+                    let ball_input = to_medical_hit_input(
+                        &bullet.state,
+                        ammo,
+                        anat.zone,
+                        anat.surface_side,
+                        anat.surface_u,
+                        anat.surface_v,
+                    );
+                    let mut bare = ArmorLoadout::default();
+                    let eval = evaluate_armored_hit(&mut bare, ball_input);
                     broadcast_body_bullet_impact(
                         &mut packets,
                         &peer_positions,
@@ -3921,17 +4080,27 @@ pub(crate) fn step_small_arms_bullets(
                         ammo.ammo_id,
                         eval,
                     );
-
-                    send_sector0_to_player(
-                        &mut packets,
-                        bullet.shooter_session,
-                        &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
-                            target_entity_id: npc.npc_id,
-                            body_zone: anat.zone.wire_index(),
-                            penetrated_armor: eval.surface == ArmorSurfaceResult::PenetratedArmor,
-                            target_downed: outcome.life_state != LifeState::Alive,
-                        }),
-                    );
+                    let imp = (seg_dir.as_vec3() * 1.35 + Vec3::Y * 0.22).to_array();
+                    let pm_upd = apply_postmortem_corpse_damage(
+                        &mut corpse,
+                        anat.zone,
+                        eval.effective_damage / 60.0,
+                        eval.effective_cause,
+                        eval.effective_caliber_mm,
+                        0.0,
+                        100.0,
+                        imp,
+                    )
+                    .or_else(|| apply_corpse_kinetic_impulse(&mut corpse, imp));
+                    if let Some(upd) = pm_upd {
+                        broadcast_within_range(
+                            &mut packets,
+                            hit_pos,
+                            IMPACT_BROADCAST_RANGE_M,
+                            &peer_positions,
+                            &ServerMessage::CorpsePostMortemUpdate(upd),
+                        );
+                    }
                     bullet.state.proj.alive = false;
                     break;
                 }
@@ -5311,6 +5480,106 @@ mod tests {
                     if s.reload_state == 0 && s.mag_count == 30 && s.chamber_ammo_id == AMMO_ID_545_PP
             )),
             "tactical reload must complete with 30/30 + 1 in chamber, got {done_msgs:?}"
+        );
+    }
+
+    #[test]
+    fn shooting_dead_npc_and_player_corpse_broadcasts_flesh_blood_and_twitch() {
+        let (mut app, shooter, shooter_session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        let ammo_pp = catalog.ammo(AMMO_ID_545_PP).unwrap();
+
+        // 1) Dead intact RagdollNpc lying along +Z at (0.5, 0.0, 5.0).
+        let mut dead_npc = RagdollNpc::new(77, DVec3::new(0.5, 0.0, 5.0), 0.0);
+        dead_npc.medical.life_state = LifeState::Dead;
+        dead_npc.posture = NpcPosture::DeadIntact;
+        dead_npc.lean_dir_rad = 0.0;
+        dead_npc.event_seq = 3;
+        let npc_ent = app.world_mut().spawn(dead_npc).id();
+
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(0.5, 0.22, 2.0), DVec3::Z, ammo_pp, 1.0),
+            seed: 9001,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let npc_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            npc_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponBulletImpact(imp) if imp.material_class == MATERIAL_CLASS_FLESH
+            )),
+            "shooting dead NPC must broadcast MATERIAL_CLASS_FLESH blood impact, got {npc_msgs:?}"
+        );
+        let npc_after = app.world().get::<RagdollNpc>(npc_ent).unwrap();
+        assert_eq!(
+            npc_after.event_seq, 4,
+            "shooting dead NPC must bump event_seq"
+        );
+        assert!(
+            npc_after.impulse.length() > 0.5,
+            "shooting dead NPC must impart twitch impulse"
+        );
+
+        // 2) Resting PlayerCorpseEntity at (-4.0, 0.0, 5.0).
+        let corpse_ent = app
+            .world_mut()
+            .spawn(PlayerCorpseEntity {
+                corpse_id: 55,
+                owner_entity_id: 999,
+                pos: BevyDVec3::new(-4.0, 0.0, 5.0),
+                lean_dir_rad: 0.0,
+                posture: NpcPosture::DeadIntact,
+                destroyed_zones_mask: 0,
+                lifetime_s: 60.0,
+                event_seq: 1,
+            })
+            .id();
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(-4.0, 0.22, 2.0), DVec3::Z, ammo_pp, 1.0),
+            seed: 9002,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let corpse_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            corpse_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponBulletImpact(imp) if imp.material_class == MATERIAL_CLASS_FLESH
+            )),
+            "shooting dead PlayerCorpseEntity must broadcast MATERIAL_CLASS_FLESH, got {corpse_msgs:?}"
+        );
+        assert!(
+            corpse_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::CorpsePostMortemUpdate(u) if u.corpse_id == 55 && u.event_seq == 2
+            )),
+            "shooting dead PlayerCorpseEntity must emit CorpsePostMortemUpdate twitch, got {corpse_msgs:?}"
+        );
+        assert_eq!(
+            app.world()
+                .get::<PlayerCorpseEntity>(corpse_ent)
+                .unwrap()
+                .event_seq,
+            2
         );
     }
 }

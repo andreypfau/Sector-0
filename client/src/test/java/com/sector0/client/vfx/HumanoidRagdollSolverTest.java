@@ -10,8 +10,11 @@ import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalRespawnRequest;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
+import com.sector0.client.vfx.HumanoidRagdollSolver.CorpseEntry;
 import com.sector0.client.vfx.HumanoidRagdollSolver.HeadCameraSample;
 import com.sector0.client.vfx.HumanoidRagdollSolver.LimpCameraOffset;
+import com.sector0.client.vfx.HumanoidRagdollSolver.PbdSkeleton;
+import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.OptionalDouble;
@@ -148,5 +151,96 @@ final class HumanoidRagdollSolverTest {
 		assertTrue(MedicalDeathOverlay.tryTriggerRespawn(3.0f, sent::add));
 		assertEquals(1, sent.size());
 		assertInstanceOf(MedicalRespawnRequest.class, sent.getFirst());
+	}
+
+	@Test
+	void pbdSkeletonDropFromHeightNeverBouncesAndSettlesFlat() {
+		PbdSkeleton skel = new PbdSkeleton();
+		skel.initStanding(0.0, 1.5, 0.0, 0.0f);
+
+		boolean[] contacted = new boolean[HumanoidRagdollSolver.NODE_COUNT];
+		float maxPositiveVyAfterContact = 0.0f;
+		for (int tick = 0; tick < 120; tick++) {
+			skel.step(0.05f, FLAT_FLOOR, List.of());
+			for (int i = 0; i < HumanoidRagdollSolver.NODE_COUNT; i++) {
+				assertTrue(Double.isFinite(skel.x[i]) && Double.isFinite(skel.y[i]) && Double.isFinite(skel.z[i]));
+				assertTrue(skel.y[i] >= 0.0, "node " + i + " tunneled below floor: " + skel.y[i]);
+				if (skel.y[i] <= 0.28) {
+					contacted[i] = true;
+				}
+				if (contacted[i] && skel.vy[i] > maxPositiveVyAfterContact) {
+					maxPositiveVyAfterContact = skel.vy[i];
+				}
+			}
+		}
+
+		assertTrue(
+			maxPositiveVyAfterContact <= 0.05f,
+			"dead ragdoll must never bounce upward after ground contact, max vy=" + maxPositiveVyAfterContact
+		);
+		assertTrue(skel.y[HumanoidRagdollSolver.N_PELVIS] < 0.35, "pelvis must settle flat on floor: " + skel.y[HumanoidRagdollSolver.N_PELVIS]);
+		assertTrue(skel.y[HumanoidRagdollSolver.N_CHEST] < 0.35, "chest must settle flat on floor: " + skel.y[HumanoidRagdollSolver.N_CHEST]);
+		assertTrue(skel.y[HumanoidRagdollSolver.N_HEAD] < 0.42, "head must settle flat on floor: " + skel.y[HumanoidRagdollSolver.N_HEAD]);
+		assertTrue(skel.resting, "collapsed skeleton must enter resting state after 120 ticks");
+	}
+
+	@Test
+	void shootingSettledCorpseStampsBloodMarkAndTwitchesPhysically() {
+		HumanoidRagdollSolver solver = new HumanoidRagdollSolver();
+		solver.spawnCorpse(
+			new CorpseRagdoll(
+				55,
+				new double[] {3.0, 0.0, -2.0},
+				new float[] {0.0f, 0.0f, 0.0f},
+				DismembermentKind.INTACT_RAGDOLL,
+				java.util.Optional.empty(),
+				false
+			),
+			null,
+			false
+		);
+		solver.applyPostMortemUpdate(new CorpsePostMortemUpdate(
+			505, 55, NpcPosture.DEAD_INTACT, 0, new float[] {0.0f, 0.0f, 0.0f}, 1
+		));
+
+		for (int i = 0; i < 120; i++) {
+			solver.step(0.05f, FLAT_FLOOR, List.of());
+		}
+		CorpseEntry corpse = solver.activeCorpses().getFirst();
+		assertTrue(corpse.isResting(), "corpse with zero impulse must topple and settle to rest");
+
+		List<RenderBox> beforeBoxes = new ArrayList<>();
+		solver.collectRenderBoxes(1.0f, beforeBoxes);
+
+		double tx = 0.5 * (corpse.skeleton.x[HumanoidRagdollSolver.N_PELVIS] + corpse.skeleton.x[HumanoidRagdollSolver.N_CHEST]);
+		double ty = 0.5 * (corpse.skeleton.y[HumanoidRagdollSolver.N_PELVIS] + corpse.skeleton.y[HumanoidRagdollSolver.N_CHEST]);
+		double tz = 0.5 * (corpse.skeleton.z[HumanoidRagdollSolver.N_PELVIS] + corpse.skeleton.z[HumanoidRagdollSolver.N_CHEST]);
+
+		boolean hit = solver.recordFleshBulletImpact(tx, ty + 0.12, tz, 0.0f, 1.0f, 0.0f, false);
+		assertTrue(hit, "flesh bullet impact on settled corpse must be claimed");
+		assertEquals(1, corpse.bloodMarks().size(), "shot corpse must record persistent CorpseBloodMark");
+		assertFalse(corpse.skeleton.resting, "shot corpse must wake from resting to twitch");
+
+		double chestSpeed = Math.hypot(
+			corpse.skeleton.vx[HumanoidRagdollSolver.N_CHEST],
+			corpse.skeleton.vz[HumanoidRagdollSolver.N_CHEST]
+		);
+		assertTrue(chestSpeed > 0.35, "shot corpse must receive crisp horizontal twitch velocity, got " + chestSpeed);
+
+		List<RenderBox> afterBoxes = new ArrayList<>();
+		solver.collectRenderBoxes(1.0f, afterBoxes);
+		assertTrue(afterBoxes.size() >= beforeBoxes.size() + 3, "CorpseBloodMark must emit layered crimson RenderBoxes");
+
+		// Re-settle, then verify server post-mortem twitch update with newlyDestroyed==0 wakes corpse without gibs.
+		for (int i = 0; i < 80; i++) {
+			solver.step(0.05f, FLAT_FLOOR, List.of());
+		}
+		assertTrue(corpse.isResting(), "twitched corpse must settle back to rest without bouncing");
+		int gibsBefore = corpse.gibCount();
+		assertTrue(solver.applyPostMortemUpdate(new CorpsePostMortemUpdate(
+			505, 55, NpcPosture.DEAD_INTACT, 0, new float[] {2.0f, 0.0f, -1.2f}, 2
+		)));
+		assertFalse(corpse.skeleton.resting, "post-mortem impulse update must wake corpse even with newlyDestroyed==0");
+		assertEquals(gibsBefore, corpse.gibCount(), "intact post-mortem twitch must not burst gibs");
 	}
 }

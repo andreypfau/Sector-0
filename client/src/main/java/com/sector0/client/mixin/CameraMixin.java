@@ -381,6 +381,17 @@ public abstract class CameraMixin {
 			float weaponBobY = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraBobOffsetYM() : 0.0f;
 			float weaponBobRoll = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraBobRollDeg() : 0.0f;
 			float weaponJumpLandPitch = (ws.isHoldingFirearm() && firstPersonCam && !downedNow) ? wPhys.cameraPitchKickDeg() : 0.0f;
+			float crawlCamT = Math.clamp(wPhys.crawlBlend01() * wPhys.proneProgress01(), 0.0f, 1.0f);
+			if (firstPersonCam && !downedNow && crawlCamT > 0.01f && this.entity instanceof LivingEntity living) {
+				float crawlPhase = living.walkAnimation.position(partialTick) * 1.45f;
+				float sinC = (float) Math.sin(crawlPhase);
+				float heave = Math.abs(sinC);
+				float adsDamp = ws.isHoldingFirearm() ? (1.0f - ws.adsProgress01() * 0.75f) : 1.0f;
+				float crawlScale = crawlCamT * adsDamp;
+				weaponBobX += sinC * 0.018f * crawlScale;
+				weaponBobY += (-0.020f * heave) * crawlScale;
+				weaponBobRoll += sinC * 1.65f * crawlScale;
+			}
 			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(weaponBobX) > 1e-4f || Math.abs(weaponBobY) > 1e-4f) {
 				double bobDx = -this.left.x * (double) weaponBobX + this.up.x * (double) weaponBobY;
 				double bobDy = -this.left.y * (double) weaponBobX + this.up.y * (double) weaponBobY + limp.eyeDyM();

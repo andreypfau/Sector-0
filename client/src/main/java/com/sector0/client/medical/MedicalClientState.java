@@ -85,7 +85,9 @@ public final class MedicalClientState {
 
 	private MedicalSessionAck activeSessionAck;
 	private int lastCompletedSessionId;
+	private boolean sessionRejected;
 	private String statusBanner;
+	private boolean statusBannerIsError;
 	private long statusBannerExpiresMs;
 	private int pendingInspectTargetKind = TARGET_SELF;
 	private int pendingInspectTargetId;
@@ -99,6 +101,7 @@ public final class MedicalClientState {
 		}
 		if (statusBanner != null && nowMs >= statusBannerExpiresMs) {
 			statusBanner = null;
+			statusBannerIsError = false;
 		}
 	}
 
@@ -107,28 +110,39 @@ public final class MedicalClientState {
 			return;
 		}
 		switch (ack.status()) {
-			case ACK_ACCEPTED, ACK_STEP_OK -> activeSessionAck = ack;
+			case ACK_ACCEPTED, ACK_STEP_OK -> {
+				activeSessionAck = ack;
+				sessionRejected = false;
+			}
 			case ACK_COMPLETED -> {
 				activeSessionAck = null;
+				sessionRejected = false;
 				lastCompletedSessionId = ack.sessionId();
-				showBanner("Процедура завершена", nowMs, 1800L);
+				showBanner("Процедура завершена", nowMs, 1800L, false);
 			}
-			case ACK_CANCELLED -> activeSessionAck = null;
+			case ACK_CANCELLED -> {
+				activeSessionAck = null;
+				sessionRejected = true;
+			}
 			case ACK_REJECTED_CAB_CRAMPED -> {
 				activeSessionAck = null;
-				showBanner("Тесно в кабине — выйдите из техники", nowMs, 2600L);
+				sessionRejected = true;
+				showBanner("Тесно в кабине — выйдите из техники", nowMs, 2600L, true);
 			}
 			case ACK_REJECTED_BUSY -> {
 				activeSessionAck = null;
-				showBanner("Боец уже получает помощь", nowMs, 2200L);
+				sessionRejected = true;
+				showBanner("Боец уже получает помощь", nowMs, 2200L, true);
 			}
 			case ACK_REJECTED_OUT_OF_RANGE -> {
 				activeSessionAck = null;
-				showBanner("Цель слишком далеко (> 2.5 м)", nowMs, 2200L);
+				sessionRejected = true;
+				showBanner("Цель слишком далеко (> 2.5 м)", nowMs, 2200L, true);
 			}
 			case ACK_REJECTED_INVALID_ITEM -> {
 				activeSessionAck = null;
-				showBanner("Неподходящее средство для этой травмы", nowMs, 2200L);
+				sessionRejected = true;
+				showBanner("Неподходящее средство для этой травмы", nowMs, 2200L, true);
 			}
 			default -> {
 			}
@@ -136,7 +150,12 @@ public final class MedicalClientState {
 	}
 
 	public void showBanner(String text, long nowMs, long durationMs) {
+		showBanner(text, nowMs, durationMs, false);
+	}
+
+	public void showBanner(String text, long nowMs, long durationMs, boolean error) {
 		this.statusBanner = text;
+		this.statusBannerIsError = error;
 		this.statusBannerExpiresMs = nowMs + Math.max(500L, durationMs);
 	}
 
@@ -151,12 +170,24 @@ public final class MedicalClientState {
 		return id;
 	}
 
+	/** Returns and clears whether the server rejected or cancelled the last session request. */
+	public boolean consumeSessionRejected() {
+		boolean rejected = sessionRejected;
+		sessionRejected = false;
+		return rejected;
+	}
+
 	public void clearActiveSession() {
 		this.activeSessionAck = null;
+		this.sessionRejected = false;
 	}
 
 	public Optional<String> activeBanner() {
 		return Optional.ofNullable(statusBanner);
+	}
+
+	public boolean isBannerError() {
+		return statusBanner != null && statusBannerIsError;
 	}
 
 	public void setPendingInspectTarget(int targetKind, int targetId) {
@@ -175,7 +206,9 @@ public final class MedicalClientState {
 	public void clear() {
 		activeSessionAck = null;
 		lastCompletedSessionId = 0;
+		sessionRejected = false;
 		statusBanner = null;
+		statusBannerIsError = false;
 		statusBannerExpiresMs = 0L;
 		pendingInspectTargetKind = TARGET_SELF;
 		pendingInspectTargetId = 0;
@@ -247,6 +280,24 @@ public final class MedicalClientState {
 
 	public static boolean isLeg(BodyZone zone) {
 		return zone == BodyZone.LEFT_LEG || zone == BodyZone.RIGHT_LEG;
+	}
+
+	public static boolean isVital(BodyZone zone) {
+		return zone == BodyZone.HEAD || zone == BodyZone.THORAX;
+	}
+
+	public static boolean anyBleeding(List<DetailedZoneEntry> zones) {
+		if (zones == null) {
+			return false;
+		}
+		for (DetailedZoneEntry z : zones) {
+			for (WoundWireEntry w : z.wounds()) {
+				if (w.kind() == WOUND_LIGHT_BLEED || w.kind() == WOUND_HEAVY_BLEED) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	public static String zoneNameRu(BodyZone zone) {
