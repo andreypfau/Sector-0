@@ -1609,62 +1609,72 @@ public final class Sector0VfxRenderer {
 		double stepDist = Math.sqrt(stepDx * stepDx + stepDy * stepDy + stepDz * stepDz);
 		double estTraveled = Math.max(0.0, Math.min(b.traveledM(), b.traveledM() - (1.0 - partialTick) * stepDist));
 
+		double tipDist = Math.sqrt((double) tipX * tipX + (double) tipY * tipY + (double) tipZ * tipZ);
 		if (b.isTracer() && estTraveled >= ActiveWeaponBullet.TRACER_IGNITION_DIST_M) {
-			// Authentic 12 m delayed tracer pyrotechnic ignition, tail strictly clamped <= traveled distance
-			float desiredLen = Math.clamp(speed * 0.016f, 1.2f, 3.8f);
+			// Luminous distance-compensated tracer streak + camera-facing incandescent head glow so the shooter
+			// AND distant observers unmistakably see vivid green (5.45 T) / red-orange (5.56 M856) bolts out to 350 m!
+			float desiredLen = Math.clamp(speed * 0.028f, 6.0f, 22.0f);
 			double distPastIgn = estTraveled - ActiveWeaponBullet.TRACER_IGNITION_DIST_M;
-			float len = (float) Math.min(Math.min(desiredLen, estTraveled), Math.max(0.25, distPastIgn));
-			if (len > 0.05f) {
+			float len = (float) Math.min(Math.min(desiredLen, estTraveled), Math.max(1.5, distPastIgn + 1.5));
+			int haloRgb = b.tracerRgb();
+			if (len > 0.08f) {
 				float tailX = tipX - dx * len;
 				float tailY = tipY - dy * len;
 				float tailZ = tipZ - dz * len;
-				int haloRgb = b.tracerRgb();
-				emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.028f, withAlpha(haloRgb, 0.0f), withAlpha(haloRgb, 0.88f));
-				emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, 0.014f, withAlpha(haloRgb, 0.15f), 0xFFFFFFFF);
+				float midDist = (float) Math.max(1.0, tipDist - len * 0.35);
+				float haloHalfW = Math.clamp(Math.max(0.060f, midDist * 0.0034f), 0.060f, 0.65f);
+				float coreHalfW = Math.clamp(Math.max(0.026f, midDist * 0.0016f), 0.026f, 0.28f);
+				emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, haloHalfW, withAlpha(haloRgb, 0.08f), withAlpha(haloRgb, 0.98f));
+				emitAdditiveRibbonSegment(mat, vc, tailX, tailY, tailZ, tipX, tipY, tipZ, coreHalfW, withAlpha(haloRgb, 0.35f), 0xFFFFFFFF);
 			}
+			// Camera-facing blazing tracer core bloom (always bright even when flying straight away from your eye!)
+			float headR = Math.clamp(Math.max(0.095f, (float) tipDist * 0.0060f), 0.095f, 1.10f);
+			emitCameraFacingGlowDiamond(mat, vc, tipX, tipY, tipZ, headR, withAlpha(haloRgb, 0.95f));
+			emitCameraFacingGlowDiamond(mat, vc, tipX, tipY, tipZ, headR * 0.48f, 0xFFFFFFFF);
 
 			// Render visible glowing kinked ricochet arc if this tracer just bounced!
-			if (b.hasBounced() && b.bounceKinkAgeS() < 0.14f) {
-				int haloRgb = b.tracerRgb();
-				float fade = Math.clamp(1.0f - b.bounceKinkAgeS() / 0.14f, 0.0f, 1.0f);
+			if (b.hasBounced() && b.bounceKinkAgeS() < 0.20f) {
+				float fade = Math.clamp(1.0f - b.bounceKinkAgeS() / 0.20f, 0.0f, 1.0f);
 				float kx = (float) (b.bounceKinkX() - cam.x);
 				float ky = (float) (b.bounceKinkY() - cam.y);
 				float kz = (float) (b.bounceKinkZ() - cam.z);
-				float preLen = (float) Math.min(1.8, b.traveledM());
+				float kinkDist = (float) Math.max(1.0, Math.sqrt((double) kx * kx + (double) ky * ky + (double) kz * kz));
+				float bounceW = Math.clamp(Math.max(0.050f, kinkDist * 0.0028f), 0.050f, 0.48f);
+				float preLen = (float) Math.min(3.2, b.traveledM());
 				float px = kx - b.preBounceDirX() * preLen;
 				float py = ky - b.preBounceDirY() * preLen;
 				float pz = kz - b.preBounceDirZ() * preLen;
-				emitAdditiveRibbonSegment(mat, vc, px, py, pz, kx, ky, kz, 0.026f, withAlpha(haloRgb, 0.0f), withAlpha(haloRgb, 0.75f * fade));
-				emitAdditiveRibbonSegment(mat, vc, kx, ky, kz, tipX, tipY, tipZ, 0.026f, withAlpha(haloRgb, 0.82f * fade), 0xFFFFFFFF);
+				emitAdditiveRibbonSegment(mat, vc, px, py, pz, kx, ky, kz, bounceW, withAlpha(haloRgb, 0.0f), withAlpha(haloRgb, 0.88f * fade));
+				emitAdditiveRibbonSegment(mat, vc, kx, ky, kz, tipX, tipY, tipZ, bounceW, withAlpha(haloRgb, 0.92f * fade), 0xFFFFFFFF);
 			}
 			return;
 		}
 
-		// Non-tracer ball/AP (and pre-ignition tracer): subtle ballistic air-vapor streak starting 0.6 m from muzzle out to 140 m
-		if (estTraveled < 0.6) {
+		// Non-tracer ball/AP: crisp supersonic air-wake streak + subtle hot jacket glint out to 220 m
+		if (estTraveled < 0.35 || tipDist > 220.0) {
 			return;
 		}
-		double distSq = (double) tipX * tipX + (double) tipY * tipY + (double) tipZ * tipZ;
-		if (distSq > 140.0 * 140.0) {
-			return;
-		}
-		float desiredTail = Math.clamp(speed * 0.0072f, 1.2f, 6.0f);
-		float tailLen = (float) Math.min(desiredTail, Math.max(0.0, Math.min(b.traveledM(), estTraveled - 0.35)));
-		if (tailLen <= 0.05f) {
+		float desiredTail = Math.clamp(speed * 0.022f, 4.0f, 16.0f);
+		float tailLen = (float) Math.min(desiredTail, Math.max(0.0, Math.min(b.traveledM(), estTraveled - 0.20)));
+		if (tailLen <= 0.08f) {
 			return;
 		}
 		float tailX = tipX - dx * tailLen;
 		float tailY = tipY - dy * tailLen;
 		float tailZ = tipZ - dz * tailLen;
-		float distFade = Math.clamp(1.0f - (float) (Math.sqrt(distSq) / 145.0), 0.18f, 1.0f);
+		float midDist = (float) Math.max(1.0, tipDist - tailLen * 0.4);
+		float airHalfW = Math.clamp(Math.max(0.018f, midDist * 0.00115f), 0.018f, 0.19f);
+		float distFade = Math.clamp(1.0f - (float) (tipDist / 225.0), 0.25f, 1.0f);
 		emitAdditiveRibbonSegment(
 			mat, vc,
 			tailX, tailY, tailZ,
 			tipX, tipY, tipZ,
-			0.0085f,
-			0x00E4ECF2,
-			withAlpha(0xE4ECF2, 0.24f * distFade)
+			airHalfW,
+			0x00E8F1F8,
+			withAlpha(0xF0F6FC, 0.56f * distFade)
 		);
+		float glintR = Math.clamp(Math.max(0.032f, (float) tipDist * 0.0019f), 0.032f, 0.28f);
+		emitCameraFacingGlowDiamond(mat, vc, tipX, tipY, tipZ, glintR, withAlpha(0xFFE6B8, 0.62f * distFade));
 	}
 
 	private static void emitSmallArmsVaporTrail(
@@ -1679,8 +1689,8 @@ public final class Sector0VfxRenderer {
 		if (t >= 1.0f) {
 			return;
 		}
-		float fade = (1.0f - t) * (1.0f - t);
-		float tailU = Math.clamp(t * 0.45f, 0.0f, 0.72f);
+		float fade = (1.0f - t) * (1.0f - t * 0.45f);
+		float tailU = Math.clamp(t * 0.35f, 0.0f, 0.65f);
 		double dx = trail.x1() - trail.x0();
 		double dy = trail.y1() - trail.y0();
 		double dz = trail.z1() - trail.z0();
@@ -1690,16 +1700,53 @@ public final class Sector0VfxRenderer {
 		float ex = (float) (trail.x1() - cam.x);
 		float ey = (float) (trail.y1() - cam.y);
 		float ez = (float) (trail.z1() - cam.z);
-		if ((double) ex * ex + (double) ey * ey + (double) ez * ez > 150.0 * 150.0) {
+		double endDistSq = (double) ex * ex + (double) ey * ey + (double) ez * ez;
+		if (endDistSq > 280.0 * 280.0) {
 			return;
 		}
+		float mx = (sx + ex) * 0.5f;
+		float my = (sy + ey) * 0.5f;
+		float mz = (sz + ez) * 0.5f;
+		float midDist = (float) Math.max(1.0, Math.sqrt((double) mx * mx + (double) my * my + (double) mz * mz));
 		int rgb = trail.rgb();
 		if (trail.isTracer()) {
-			emitAdditiveRibbonSegment(mat, vc, sx, sy, sz, ex, ey, ez, 0.022f, withAlpha(rgb, 0.0f), withAlpha(rgb, 0.62f * fade));
-			emitAdditiveRibbonSegment(mat, vc, sx, sy, sz, ex, ey, ez, 0.011f, withAlpha(rgb, 0.10f * fade), withAlpha(0xFFFFFF, 0.80f * fade));
+			float haloW = Math.clamp(Math.max(0.054f, midDist * 0.0031f), 0.054f, 0.55f);
+			float coreW = Math.clamp(Math.max(0.024f, midDist * 0.0014f), 0.024f, 0.24f);
+			emitAdditiveRibbonSegment(mat, vc, sx, sy, sz, ex, ey, ez, haloW, withAlpha(rgb, 0.08f * fade), withAlpha(rgb, 0.94f * fade));
+			emitAdditiveRibbonSegment(mat, vc, sx, sy, sz, ex, ey, ez, coreW, withAlpha(rgb, 0.30f * fade), withAlpha(0xFFFFFF, 0.98f * fade));
+			float endDist = (float) Math.max(1.0, Math.sqrt(endDistSq));
+			float tipR = Math.clamp(Math.max(0.085f, endDist * 0.0052f), 0.085f, 0.95f);
+			emitCameraFacingGlowDiamond(mat, vc, ex, ey, ez, tipR, withAlpha(rgb, 0.90f * fade));
+			emitCameraFacingGlowDiamond(mat, vc, ex, ey, ez, tipR * 0.45f, withAlpha(0xFFFFFF, 0.95f * fade));
 		} else {
-			emitAdditiveRibbonSegment(mat, vc, sx, sy, sz, ex, ey, ez, 0.0085f, rgb & 0x00FFFFFF, withAlpha(rgb, 0.26f * fade));
+			float airW = Math.clamp(Math.max(0.018f, midDist * 0.0011f), 0.018f, 0.18f);
+			emitAdditiveRibbonSegment(mat, vc, sx, sy, sz, ex, ey, ez, airW, rgb & 0x00FFFFFF, withAlpha(rgb, 0.52f * fade));
 		}
+	}
+
+	private static void emitCameraFacingGlowDiamond(
+		Matrix4f mat,
+		VertexConsumer vc,
+		float cx, float cy, float cz,
+		float radius,
+		int color
+	) {
+		float distSq = cx * cx + cy * cy + cz * cz;
+		if (distSq < 1e-4f || radius <= 1e-4f) {
+			return;
+		}
+		float invD = 1.0f / (float) Math.sqrt(distSq);
+		Vector3f toCam = new Vector3f(-cx * invD, -cy * invD, -cz * invD);
+		Vector3f refUp = Math.abs(toCam.y) > 0.94f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f r = toCam.cross(refUp, new Vector3f()).normalize().mul(radius);
+		Vector3f u = r.cross(toCam, new Vector3f()).normalize().mul(radius);
+		emitDoubleSidedQuad(
+			mat, vc,
+			cx - r.x, cy - r.y, cz - r.z, color,
+			cx + u.x, cy + u.y, cz + u.z, color,
+			cx + r.x, cy + r.y, cz + r.z, color,
+			cx - u.x, cy - u.y, cz - u.z, color
+		);
 	}
 
 	private static void emitAdditiveRibbonSegment(
@@ -1716,6 +1763,20 @@ public final class Sector0VfxRenderer {
 			return;
 		}
 		dir.normalize();
+		// Camera-facing billboarded ribbon perpendicular to BOTH bullet velocity and view ray so the shooter
+		// sees a crisp luminous streak converging from barrel to crosshair instead of an edge-on plane!
+		Vector3f mid = new Vector3f((x0 + x1) * 0.5f, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f);
+		Vector3f billSide = dir.cross(mid, new Vector3f());
+		if (billSide.lengthSquared() > 1e-6f) {
+			billSide.normalize().mul(halfWidth);
+			emitDoubleSidedQuad(
+				mat, vc,
+				x0 - billSide.x, y0 - billSide.y, z0 - billSide.z, tailColor,
+				x0 + billSide.x, y0 + billSide.y, z0 + billSide.z, tailColor,
+				x1 + billSide.x, y1 + billSide.y, z1 + billSide.z, tipColor,
+				x1 - billSide.x, y1 - billSide.y, z1 - billSide.z, tipColor
+			);
+		}
 		Vector3f refUp = Math.abs(dir.y) > 0.94f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
 		Vector3f right = dir.cross(refUp, new Vector3f()).normalize().mul(halfWidth);
 		Vector3f up = right.cross(dir, new Vector3f()).normalize().mul(halfWidth);

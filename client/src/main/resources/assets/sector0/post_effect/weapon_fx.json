@@ -26,7 +26,13 @@
           { "name": "SpotPosR", "type": "vec4", "value": [0.0, 0.0, 0.0, 0.0] },
           { "name": "SpotDirC", "type": "vec4", "value": [0.0, 0.0, -1.0, 0.9135] },
           { "name": "SpotColI", "type": "vec4", "value": [0.933, 0.961, 1.0, 0.0] },
-          { "name": "ScopeParams", "type": "vec4", "value": [0.0, 0.0, 0.38, 0.0] }
+          { "name": "ScopeParams", "type": "vec4", "value": [0.0, 0.0, 0.38, 0.0] },
+          { "name": "HeatPlume0", "type": "vec4", "value": [0.0, 0.0, 0.0, 0.0] },
+          { "name": "HeatPlume1", "type": "vec4", "value": [0.0, 0.0, 0.0, 0.0] },
+          { "name": "HeatPlume2", "type": "vec4", "value": [0.0, 0.0, 0.0, 0.0] },
+          { "name": "HeatPlume3", "type": "vec4", "value": [0.0, 0.0, 0.0, 0.0] },
+          { "name": "HeatPlume4", "type": "vec4", "value": [0.0, 0.0, 0.0, 0.0] },
+          { "name": "HeatPlume5", "type": "vec4", "value": [0.0, 0.0, 0.0, 0.0] }
         ]
       }
     },

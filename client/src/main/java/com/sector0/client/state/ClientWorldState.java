@@ -119,7 +119,7 @@ public final class ClientWorldState {
 	private static final float UAV_DROP_MAX_AGE_S = 20.0f;
 
 	public static final class ActiveWeaponBullet {
-		public static final float TRACER_IGNITION_DIST_M = 12.0f;
+		public static final float TRACER_IGNITION_DIST_M = 2.5f;
 		private static final float MAX_FLIGHT_S = 2.4f;
 		private static final float BALLISTIC_DRAG_PER_M = 0.00145f;
 

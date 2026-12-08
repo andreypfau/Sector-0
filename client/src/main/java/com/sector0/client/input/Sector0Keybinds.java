@@ -167,6 +167,7 @@ public final class Sector0Keybinds {
 	private static KeyMapping weaponMagCheck;
 	private static KeyMapping weaponCustomize;
 	private static KeyMapping weaponHoldBreath;
+	private static KeyMapping weaponRoll;
 
 	public static final int DEFAULT_KEY_PRONE = InputConstants.KEY_Z;
 	public static final int DEFAULT_KEY_RELOAD = InputConstants.KEY_R;
@@ -174,8 +175,9 @@ public final class Sector0Keybinds {
 	public static final int DEFAULT_KEY_TACTICAL_TOGGLE = InputConstants.KEY_U;
 	public static final int DEFAULT_KEY_INFANTRY_NVG = InputConstants.KEY_K;
 	public static final int DEFAULT_KEY_MAG_CHECK = InputConstants.KEY_J;
-	public static final int DEFAULT_KEY_CUSTOMIZE = InputConstants.KEY_H;
+	public static final int DEFAULT_KEY_CUSTOMIZE = InputConstants.KEY_C;
 	public static final int DEFAULT_KEY_HOLD_BREATH = InputConstants.KEY_LCONTROL;
+	public static final int DEFAULT_KEY_ROLL = InputConstants.KEY_CAPSLOCK;
 	public static final int DEFAULT_KEY_RADIO_PTT = InputConstants.KEY_LALT;
 	public static final int DEFAULT_KEY_MEDICAL_INSPECT = InputConstants.KEY_GRAVE;
 	public static final int DEFAULT_KEY_VANILLA_CHAT = InputConstants.KEY_T;
@@ -196,7 +198,8 @@ public final class Sector0Keybinds {
 			new KeybindEntry("key.sector0.infantry_nvg", DEFAULT_KEY_INFANTRY_NVG, true),
 			new KeybindEntry("key.sector0.mag_check", DEFAULT_KEY_MAG_CHECK, true),
 			new KeybindEntry("key.sector0.customize_weapon", DEFAULT_KEY_CUSTOMIZE, true),
-			new KeybindEntry("key.sector0.hold_breath", DEFAULT_KEY_HOLD_BREATH, true)
+			new KeybindEntry("key.sector0.hold_breath", DEFAULT_KEY_HOLD_BREATH, true),
+			new KeybindEntry("key.sector0.combat_roll", DEFAULT_KEY_ROLL, true)
 		);
 	}
 
@@ -630,6 +633,9 @@ public final class Sector0Keybinds {
 			);
 			weaponHoldBreath = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.hold_breath", DEFAULT_KEY_HOLD_BREATH, weaponCategory)
+			);
+			weaponRoll = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.combat_roll", DEFAULT_KEY_ROLL, weaponCategory)
 			);
 			registered = true;
 		}
@@ -1904,6 +1910,9 @@ public final class Sector0Keybinds {
 		if (weaponCustomize != null) {
 			while (weaponCustomize.consumeClick()) {}
 		}
+		if (weaponRoll != null) {
+			while (weaponRoll.consumeClick()) {}
+		}
 	}
 
 	private static boolean handleOnFootWeaponAndStanceInput(
@@ -2016,6 +2025,54 @@ public final class Sector0Keybinds {
 		double horizMps = Math.hypot(dmNow.x, dmNow.z) * 20.0;
 		ws.setLocalCrawling(ws.getLocalStance() == PlayerStance.PRONE && horizMps > 0.25);
 
+		// Tactical Combat Roll (CapsLock) — works ARMED AND UNARMED, standing, crouching, or prone!
+		boolean rollPressed = weaponRoll != null && weaponRoll.consumeClick();
+		if (rollPressed && player.onGround() && !player.isInWater()) {
+			float moveFwd = (client.options.keyUp.isDown() ? 1.0f : 0.0f) - (client.options.keyDown.isDown() ? 1.0f : 0.0f);
+			float moveRight = (client.options.keyRight.isDown() ? 1.0f : 0.0f) - (client.options.keyLeft.isDown() ? 1.0f : 0.0f);
+			boolean isProneRoll = ws.getLocalStance() == PlayerStance.PRONE;
+			float effRight = isProneRoll
+				? (moveRight < -0.15f ? -1.0f : 1.0f)
+				: ((Math.abs(moveRight) < 0.15f && Math.abs(moveFwd) < 0.15f) ? 0.35f : moveRight);
+			float effFwd = isProneRoll
+				? 0.0f
+				: ((Math.abs(moveRight) < 0.15f && Math.abs(moveFwd) < 0.15f) ? 1.0f : moveFwd);
+			float yawRad = (float) Math.toRadians(player.getYRot());
+			float fwdX = -(float) Math.sin(yawRad);
+			float fwdZ = (float) Math.cos(yawRad);
+			float rightX = -(float) Math.cos(yawRad);
+			float rightZ = -(float) Math.sin(yawRad);
+			float worldDirX = fwdX * effFwd + rightX * effRight;
+			float worldDirZ = fwdZ * effFwd + rightZ * effRight;
+			if (ws.physics().tryStartCombatRoll(isProneRoll, moveRight, moveFwd, worldDirX, worldDirZ)) {
+				ws.setAdsActive(false);
+				ws.setHoldBreathActive(false);
+				if (ws.isCustomizeMode()) {
+					ws.setCustomizeMode(false, -1);
+					Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
+				}
+				playWeaponUiSound(client, SFX_PRONE_DROP, isProneRoll ? 1.08f : 0.96f);
+				playWeaponUiSound(client, Sector0AudioEngine.PLAYER_CRAWL_DIRT, 1.05f);
+			}
+		}
+		if (ws.physics().isRolling()) {
+			float impSpd = ws.physics().rollImpulseSpeedMps();
+			if (impSpd > 0.05f && player.onGround()) {
+				float rdx = ws.physics().rollWorldDirX();
+				float rdz = ws.physics().rollWorldDirZ();
+				// Wall clearance check so rolling into a solid block stops cleanly instead of clipping
+				Vec3 probeStart = new Vec3(player.getX(), player.getY() + 0.35, player.getZ());
+				BlockHitResult wallHit = client.level.clip(new ClipContext(
+					probeStart, probeStart.add(rdx * 0.72, 0.0, rdz * 0.72),
+					ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player
+				));
+				if (wallHit.getType() == HitResult.Type.MISS) {
+					double tickSpd = impSpd / 20.0;
+					player.setDeltaMovement(rdx * tickSpd, Math.min(dmNow.y, 0.0), rdz * tickSpd);
+				}
+			}
+		}
+
 		// Open tactile 3D MagPackingScreen on RMB when holding a magazine or ammo box
 		if (WeaponAssetRegistry.isMagazineId(mainId) || WeaponAssetRegistry.isAmmoBoxId(mainId)) {
 			boolean useClicked = false;
@@ -2093,10 +2150,12 @@ public final class Sector0Keybinds {
 				ws.setCustomizeMode(false, -1);
 				Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
 			} else {
-				// Select slot by crosshair proximity over projected 3D slot_* bones, or [ ] / Left / Right keys
+				// Look-driven slot selection: wherever you look across the one-handed raised rifle selects that 3D slot!
 				int sw = client.getWindow().getGuiScaledWidth();
 				int sh = client.getWindow().getGuiScaledHeight();
-				ws.pickNearestSlotAtScreen(sw * 0.5f, sh * 0.5f, 44.0f).ifPresent(ws::setSelectedSlotKind);
+				float gazeX = WeaponClientState.customizeGazeScreenX(sw, ws.customizeGazeX());
+				float gazeY = WeaponClientState.customizeGazeScreenY(sh, ws.customizeGazeY());
+				ws.pickNearestSlotAtScreen(gazeX, gazeY, 260.0f).ifPresent(ws::setSelectedSlotKind);
 
 				boolean leftArr = InputConstants.isKeyDown(InputConstants.KEY_LEFT);
 				boolean rightArr = InputConstants.isKeyDown(InputConstants.KEY_RIGHT);
@@ -2110,14 +2169,18 @@ public final class Sector0Keybinds {
 					ws.cycleSelectedSlot(1);
 				}
 
-				// F / Shift+F cycles real inventory compatible attachments (+ [∅ Снять]) while vanilla offhand swap stays blocked!
-				if (cabDoorsPressed || swapOffhandPressed) {
+				// Mouse wheel cycles compatible modifications on the looked-at slot (F / Shift+F kept as keyboard fallback).
+				int scrollSwap = ws.consumeCustomizeScrollDelta();
+				int swapDir = scrollSwap != 0
+					? (scrollSwap > 0 ? 1 : -1)
+					: ((cabDoorsPressed || swapOffhandPressed) ? (shiftDown ? -1 : 1) : 0);
+				if (swapDir != 0) {
 					AttachSlotKind targetSlot = ws.selectedSlotKind();
 					List<InventoryItemRef> invItems = WeaponCalloutRenderer.scanCompatibleInventoryItems(player.getInventory());
 					List<SlotOption> opts = WeaponClientState.resolveCompatibleSlotOptions(
 						catalog, ws.heldWeaponId(), targetSlot, ws.equippedAttachment(targetSlot), invItems
 					);
-					WeaponClientState.resolveNextSwapOption(opts, shiftDown ? -1 : 1).ifPresent(opt -> {
+					WeaponClientState.resolveNextSwapOption(opts, swapDir).ifPresent(opt -> {
 						int targetInvSlot = opt.isEmptyDetach() ? -1 : opt.invSlot();
 						if (targetInvSlot >= -1) {
 							Sector0Network.send(new WeaponAttachSwapRequest(

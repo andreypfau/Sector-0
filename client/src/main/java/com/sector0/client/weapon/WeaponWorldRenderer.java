@@ -63,7 +63,7 @@ public final class WeaponWorldRenderer {
 	private static final float OUTLINE_NORMAL_PUSH_U = 0.065f;
 	private static final int OUTLINE_COLOR_WHITE = 0xFFFFFFFF;
 	private static final int EMPTY_SLOT_MARKER_ARGB = 0xDDFFFFFF;
-	private static final float WEAPON_1P_SCALE = 1.06f;
+	private static final float WEAPON_1P_SCALE = 1.12f;
 
 	private record PropBoundsGeo(
 		float cx, float cy, float cz,
@@ -290,43 +290,54 @@ public final class WeaponWorldRenderer {
 		float custT = smoothstep(ws.customizeProgress01());
 		float obsT = phys.smoothedObstruction01();
 		float sprintT = smoothstep(phys.sprintBlend01()) * (1.0f - custT) * (1.0f - adsT);
+		float crouchT = smoothstep(phys.crouchBlend01()) * (1.0f - custT) * (1.0f - adsT);
 		float proneT = smoothstep(phys.proneProgress01()) * (1.0f - custT);
 		float crawlT = smoothstep(phys.crawlBlend01()) * (1.0f - custT) * (1.0f - adsT);
+		float rollT = phys.isRolling() ? Mth.sin(phys.rollProgress01() * Mth.PI) : 0.0f;
 
-		// Tactile shouldered hipfire framing (+6% scale) vs pixel-perfect centered ADS sight picture.
-		// Vanilla equipProgress dip is omitted because server NBT round mutations reset mainHandHeight on every shot;
-		// real draw/holster transitions are driven cleanly by WeaponActionAnim.EQUIP.
-		float hipX = 0.168f;
-		float hipY = -0.172f;
-		float hipZ = -0.355f;
+		// Heroic MCSP/SBW foreground framing: substantial, shouldered, slightly angled inward toward crosshair,
+		// transitioning along a weighted curved ADS arc to a dead-center sight picture.
+		float hipX = 0.160f;
+		float hipY = -0.156f;
+		float hipZ = -0.312f;
 
 		float adsEyeY = resolveAdsEyeOffsetMetersY(rifleAssets, attachments, ws.isBackupIronsActive()) * WEAPON_1P_SCALE;
 		float adsX = 0.0f;
 		float adsY = -adsEyeY;
-		float adsZ = -0.225f;
+		float adsZ = -0.220f;
 
-		float posX = Mth.lerp(adsT, hipX, adsX);
-		float posY = Mth.lerp(adsT, hipY, adsY);
-		float posZ = Mth.lerp(adsT, hipZ, adsZ);
-		float rotPitch = Mth.lerp(adsT, 0.7f, 0.0f);
-		float rotYaw = Mth.lerp(adsT, 1.8f, 0.0f);
-		float rotRoll = Mth.lerp(adsT, -1.4f, 0.0f);
+		float adsArc = Mth.sin(adsT * Mth.PI) * (1.0f - custT);
+		float posX = Mth.lerp(adsT, hipX, adsX) - 0.010f * adsArc;
+		float posY = Mth.lerp(adsT, hipY, adsY) - 0.017f * adsArc;
+		float posZ = Mth.lerp(adsT, hipZ, adsZ) + 0.014f * adsArc;
+		float rotPitch = Mth.lerp(adsT, 1.5f, 0.0f) - 1.6f * adsArc;
+		float rotYaw = Mth.lerp(adsT, 4.2f, 0.0f) + 2.2f * adsArc;
+		float rotRoll = Mth.lerp(adsT, -2.4f, 0.0f) - 6.8f * adsArc;
 
-		// Living figure-8 stride cadence: refined 3.5-5 mm ADS sight weave, lively hipfire walk, and athletic tactical sprint
+		// Subtle tactical crouch cant when kneeling out of ADS
+		if (crouchT > 0.001f) {
+			posX += -0.012f * crouchT;
+			posY += -0.010f * crouchT;
+			posZ += 0.008f * crouchT;
+			rotRoll += -5.2f * crouchT;
+			rotYaw += 1.8f * crouchT;
+		}
+
+		// Living figure-8 stride cadence: refined ADS sight weave, lively grounded walk, athletic diagonal sprint swing
 		float mountScale = ws.isLocalMounted() ? 0.12f : 1.0f;
 		float bobPhase = phys.walkBobPhaseRad();
-		float bobAmp = phys.walkBobStrength01() * (1.0f - custT) * mountScale * (1.0f - crawlT * 0.85f);
+		float bobAmp = phys.walkBobStrength01() * (1.0f - custT) * mountScale * (1.0f - crawlT) * (1.0f - rollT * 0.85f);
 		float sprintWeight = sprintT * (1.0f - custT);
 		float sinBob = (float) Math.sin(bobPhase);
 		float cos2Bob = (float) Math.cos(bobPhase * 2.0f);
 		float sin2Bob = (float) Math.sin(bobPhase * 2.0f);
 
-		float walkAmpX = Mth.lerp(adsT, 0.0075f, 0.0042f) + 0.0185f * sprintWeight;
-		float walkAmpY = Mth.lerp(adsT, 0.0072f, 0.0038f) + 0.0085f * sprintWeight;
-		float walkAmpZ = Mth.lerp(adsT, 0.0035f, 0.0014f) + 0.0055f * sprintWeight;
-		float walkRollDeg = Mth.lerp(adsT, 1.15f, 0.46f) + 3.65f * sprintWeight;
-		float walkPitchDeg = Mth.lerp(adsT, 0.72f, 0.24f) + 1.65f * sprintWeight;
-		float walkYawDeg = Mth.lerp(adsT, 0.55f, 0.18f) + 3.05f * sprintWeight;
+		float walkAmpX = Mth.lerp(adsT, 0.0115f, 0.0040f) + 0.024f * sprintWeight;
+		float walkAmpY = Mth.lerp(adsT, 0.0105f, 0.0036f) + 0.013f * sprintWeight;
+		float walkAmpZ = Mth.lerp(adsT, 0.0048f, 0.0014f) + 0.0075f * sprintWeight;
+		float walkRollDeg = Mth.lerp(adsT, 1.85f, 0.45f) + 4.8f * sprintWeight;
+		float walkPitchDeg = Mth.lerp(adsT, 1.15f, 0.24f) + 2.4f * sprintWeight;
+		float walkYawDeg = Mth.lerp(adsT, 0.95f, 0.18f) + 4.2f * sprintWeight;
 
 		posX += sinBob * walkAmpX * bobAmp;
 		posY += (cos2Bob - 1.0f) * walkAmpY * bobAmp;
@@ -338,43 +349,47 @@ public final class WeaponWorldRenderer {
 		// Strafe sight-picture lean, forward/back weight inertia & weighty jump/landing dip
 		float strafe = phys.strafeSmooth();
 		float fwd = phys.forwardSmooth();
-		float kinMask = (1.0f - custT) * mountScale;
-		posX -= strafe * Mth.lerp(adsT, 0.017f, 0.0045f) * kinMask;
-		posZ += fwd * Mth.lerp(adsT, 0.009f, 0.0028f) * kinMask;
-		posY += phys.verticalLagYM() * (1.0f - adsT * 0.58f) * (1.0f - custT);
-		rotRoll -= strafe * Mth.lerp(adsT, 3.2f, 0.95f) * kinMask;
-		rotYaw -= strafe * Mth.lerp(adsT, 1.2f, 0.35f) * kinMask;
-		rotPitch += phys.verticalLagPitchDeg() * (1.0f - adsT * 0.64f) * (1.0f - custT);
+		float kinMask = (1.0f - custT) * mountScale * (1.0f - crawlT * 0.70f);
+		posX -= strafe * Mth.lerp(adsT, 0.023f, 0.0052f) * kinMask;
+		posZ += fwd * Mth.lerp(adsT, 0.012f, 0.0032f) * kinMask;
+		posY += phys.verticalLagYM() * (1.0f - adsT * 0.56f) * (1.0f - custT);
+		rotRoll -= strafe * Mth.lerp(adsT, 4.4f, 1.15f) * kinMask;
+		rotYaw -= strafe * Mth.lerp(adsT, 1.8f, 0.45f) * kinMask;
+		rotPitch += phys.verticalLagPitchDeg() * (1.0f - adsT * 0.62f) * (1.0f - custT);
 
-		// Smooth per-frame mouse turn lag + organic idle breathing micro-sway (damped on LCtrl hold-breath)
+		// Spring-damped mouse-turn inertia + organic living idle breathing micro-motion
 		float swayScale = 1.0f - custT;
-		float lagAdsAtten = 1.0f - adsT * 0.70f;
-		float breathPosScale = (1.0f - adsT * 0.55f) * swayScale;
+		float lagAdsAtten = 1.0f - adsT * 0.68f;
+		float breathPosScale = (1.0f - adsT * 0.58f) * swayScale * mountScale;
 		float breathX = phys.breathSwayXDeg();
 		float breathY = phys.breathSwayYDeg();
-		posX += phys.lagShiftXM() * lagAdsAtten * swayScale + breathX * 0.0045f * breathPosScale;
-		posY += phys.lagShiftYM() * lagAdsAtten * swayScale + breathY * 0.0055f * breathPosScale;
-		rotYaw += (phys.lagYawDeg() * lagAdsAtten + breathX * 1.35f) * swayScale;
-		rotPitch += (phys.lagPitchDeg() * lagAdsAtten + breathY * 1.35f) * swayScale;
-		rotRoll += (phys.lagRollDeg() * lagAdsAtten + breathX * 0.65f * (1.0f - adsT * 0.50f)) * swayScale;
+		float idleT = phys.breathPhaseS();
+		float idleMicroX = ((float) Math.sin(idleT * 1.45) * 0.0022f + (float) Math.sin(idleT * 3.10) * 0.0007f) * breathPosScale;
+		float idleMicroY = ((float) Math.cos(idleT * 1.15) * 0.0026f + (float) Math.cos(idleT * 2.55) * 0.0008f) * breathPosScale;
+		float idleMicroRoll = ((float) Math.sin(idleT * 1.35) * 0.55f) * breathPosScale;
+		posX += phys.lagShiftXM() * lagAdsAtten * swayScale + breathX * 0.0052f * breathPosScale + idleMicroX;
+		posY += phys.lagShiftYM() * lagAdsAtten * swayScale + breathY * 0.0062f * breathPosScale + idleMicroY;
+		rotYaw += (phys.lagYawDeg() * lagAdsAtten + breathX * 1.45f) * swayScale;
+		rotPitch += (phys.lagPitchDeg() * lagAdsAtten + breathY * 1.45f) * swayScale;
+		rotRoll += (phys.lagRollDeg() * lagAdsAtten + breathX * 0.78f * (1.0f - adsT * 0.50f)) * swayScale + idleMicroRoll;
 
 		// Layer 2 crisp shoulder-back recoil kick (clean straight-back punch +Z, controlled upward muzzle rise +X)
-		float recoilPosScale = 1.0f - adsT * 0.30f;
-		float recoilPitchScale = 1.0f - adsT * 0.45f;
+		float recoilPosScale = 1.0f - adsT * 0.28f;
+		float recoilPitchScale = 1.0f - adsT * 0.42f;
 		posZ += phys.springZM() * recoilPosScale;
-		posY += phys.springYM() * (1.0f - adsT * 0.50f);
+		posY += phys.springYM() * (1.0f - adsT * 0.48f);
 		rotPitch += phys.springPitchDeg() * recoilPitchScale;
 		rotYaw += phys.springYawDeg() * recoilPitchScale;
-		rotRoll += phys.springRollDeg() * (1.0f - adsT * 0.35f);
+		rotRoll += phys.springRollDeg() * (1.0f - adsT * 0.32f);
 
-		// Smoothly blended Sprint Low-Ready across chest with rhythmic arm-swing cadence
+		// Smoothly blended Sprint Low-Ready across chest with athletic arm-swing cadence
 		if (sprintT > 0.001f) {
-			posX += -0.068f * sprintT;
-			posY += -0.058f * sprintT;
-			posZ += 0.032f * sprintT;
-			rotYaw += 34.0f * sprintT;
-			rotPitch += -12.5f * sprintT;
-			rotRoll += 14.5f * sprintT;
+			posX += -0.074f * sprintT;
+			posY += -0.064f * sprintT;
+			posZ += 0.036f * sprintT;
+			rotYaw += 36.0f * sprintT;
+			rotPitch += -13.5f * sprintT;
+			rotRoll += 16.5f * sprintT;
 		}
 
 		// Subtle elbow-braced framing when stationary prone (not ADS, not actively crawling)
@@ -385,21 +400,28 @@ public final class WeaponWorldRenderer {
 			rotRoll += -1.2f * proneBraced;
 		}
 
-		// Travel-driven tactical rifle low-crawl cradle (alternating elbow-pull cadence, straightens cleanly on stop/ADS)
+		// Smooth, grounded low-crawl cradle (continuous phase integrated from velocity, zero |sin| cusp shaking!)
 		if (crawlT > 0.001f) {
-			float walkPos = (mc != null && mc.player != null)
-				? mc.player.walkAnimation.position(partialTicks)
-				: avatarState.walkAnimationPos;
-			float crawlPhase = walkPos * 1.45f;
+			float crawlPhase = phys.crawlPhaseRad();
 			float crawlSin = Mth.sin(crawlPhase);
 			float crawlCos = Mth.cos(crawlPhase);
-			float crawlHeave = Math.abs(crawlSin);
-			posX += (-0.085f + crawlSin * 0.022f) * crawlT;
-			posY += (-0.068f - crawlHeave * 0.026f) * crawlT;
-			posZ += (0.042f + crawlCos * 0.014f) * crawlT;
-			rotYaw += (44.0f + crawlSin * 7.5f) * crawlT;
-			rotPitch += (-9.5f - crawlHeave * 3.5f) * crawlT;
-			rotRoll += (26.0f + crawlSin * 11.5f) * crawlT;
+			float crawlBobY = (Mth.cos(crawlPhase * 2.0f) - 1.0f) * 0.5f;
+			posX += (-0.072f + crawlSin * 0.009f) * crawlT;
+			posY += (-0.060f + crawlBobY * 0.006f) * crawlT;
+			posZ += (0.036f + crawlCos * 0.006f) * crawlT;
+			rotYaw += (38.0f + crawlSin * 2.0f) * crawlT;
+			rotPitch += (-7.5f + crawlBobY * 1.1f) * crawlT;
+			rotRoll += (20.0f + crawlSin * 2.8f) * crawlT;
+		}
+
+		// Safe chest-tuck pose during CapsLock tactical combat roll
+		if (rollT > 0.001f && custT < 0.1f) {
+			posX += -0.09f * rollT;
+			posY += -0.14f * rollT;
+			posZ += 0.08f * rollT;
+			rotYaw += 42.0f * rollT;
+			rotPitch += -22.0f * rollT;
+			rotRoll += 32.0f * rollT;
 		}
 
 		// Reload / mag-check / equip tactical cant & handling motion
@@ -419,27 +441,23 @@ public final class WeaponWorldRenderer {
 			rotRoll += 4.0f * obsEase * (1.0f - adsT * 0.65f);
 		}
 
-		// Diegetic H-customize sideways inspection pose (turns smoothly toward targeted slot!)
+		// Diegetic C-key customization: rifle raises UP and FORWARD held in ONE hand (right hand),
+		// angled cleanly so all 5 attachment zones spread across screen and subtly counter-tilts as you look around!
 		if (custT > 0.001f) {
-			float slotTurnYaw = switch (ws.selectedSlotKind()) {
-				case TACTICAL_SIDE -> 74.0f;
-				case MUZZLE -> 46.0f;
-				case UNDERBARREL -> 62.0f;
-				case MAG -> 58.0f;
-				case OPTIC -> 52.0f;
-			};
-			float slotShiftX = switch (ws.selectedSlotKind()) {
-				case MUZZLE -> -0.13f;
-				case TACTICAL_SIDE, UNDERBARREL -> -0.05f;
-				default -> 0.02f;
-			};
-			float slotShiftY = ws.selectedSlotKind() == AttachSlotKind.MAG ? -0.02f : -0.10f;
-			posX = Mth.lerp(custT, posX, slotShiftX);
-			posY = Mth.lerp(custT, posY, slotShiftY);
-			posZ = Mth.lerp(custT, posZ, -0.45f);
-			rotYaw = Mth.lerp(custT, rotYaw, slotTurnYaw);
-			rotPitch = Mth.lerp(custT, rotPitch, 6.0f);
-			rotRoll = Mth.lerp(custT, rotRoll, -8.0f);
+			float gazeX = ws.customizeGazeX();
+			float gazeY = ws.customizeGazeY();
+			float targetCustX = 0.032f - gazeX * 0.038f;
+			float targetCustY = -0.052f + gazeY * 0.028f;
+			float targetCustZ = -0.355f;
+			float targetCustYaw = 40.0f - gazeX * 14.0f;
+			float targetCustPitch = 8.5f - gazeY * 10.5f;
+			float targetCustRoll = -13.0f - gazeX * 4.5f;
+			posX = Mth.lerp(custT, posX, targetCustX);
+			posY = Mth.lerp(custT, posY, targetCustY);
+			posZ = Mth.lerp(custT, posZ, targetCustZ);
+			rotYaw = Mth.lerp(custT, rotYaw, targetCustYaw);
+			rotPitch = Mth.lerp(custT, rotPitch, targetCustPitch);
+			rotRoll = Mth.lerp(custT, rotRoll, targetCustRoll);
 		}
 
 		// Subtle micro-kick on freshly swapped attachment
@@ -600,9 +618,13 @@ public final class WeaponWorldRenderer {
 			if (reloadPose.leftHandBlend() > 1e-4f && reloadPose.leftHandOverrideM() != null) {
 				leftFistM.lerp(reloadPose.leftHandOverrideM(), reloadPose.leftHandBlend());
 			}
+			// Drop left arm cleanly off-screen in C-key customize mode so rifle is raised forward in ONE hand!
+			if (custT > 0.001f) {
+				leftFistM.lerp(new Vector3f(-0.26f, -0.52f, 0.34f), custT);
+			}
 			submitFirstPersonWeaponHands(
 				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				rightIkM, leftFistM, adsT, hasVertGrip
+				rightIkM, leftFistM, adsT, custT, hasVertGrip
 			);
 		}
 
@@ -1353,11 +1375,12 @@ public final class WeaponWorldRenderer {
 		Vector3f rightIkM,
 		Vector3f leftIkM,
 		float adsT,
+		float custT,
 		boolean hasVerticalGrip
 	) {
 		// Solid natural-proportion Minecraft forearms aimed via exact 2-point IK from off-screen shoulders directly onto
 		// pistol grip (hand_right_ik) and tucked cleanly underneath the mid-handguard (far back from barrel/muzzle!).
-		float armScale = Mth.lerp(adsT, 0.62f, 0.55f);
+		float armScale = Mth.lerp(adsT, 0.64f, 0.56f);
 
 		Vector3f rightFist = new Vector3f(rightIkM.x + 0.008f, rightIkM.y - 0.032f, rightIkM.z + 0.020f);
 		Vector3f rightShoulder = new Vector3f(rightFist.x + 0.18f, rightFist.y - 0.24f, rightFist.z + 0.36f);
@@ -1366,12 +1389,14 @@ public final class WeaponWorldRenderer {
 			rightShoulder, rightFist, -16.0f, armScale, true
 		);
 
-		Vector3f leftFist = new Vector3f(leftIkM);
-		Vector3f leftShoulder = new Vector3f(leftFist.x - 0.27f, leftFist.y - 0.28f, leftFist.z + 0.34f);
-		submitFirstPersonArmBetween(
-			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-			leftShoulder, leftFist, hasVerticalGrip ? 8.0f : 18.0f, armScale, false
-		);
+		if (custT < 0.72f) {
+			Vector3f leftFist = new Vector3f(leftIkM);
+			Vector3f leftShoulder = new Vector3f(leftFist.x - 0.27f, leftFist.y - 0.28f, leftFist.z + 0.34f);
+			submitFirstPersonArmBetween(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+				leftShoulder, leftFist, hasVerticalGrip ? 8.0f : 18.0f, armScale, false
+			);
+		}
 	}
 
 	/**

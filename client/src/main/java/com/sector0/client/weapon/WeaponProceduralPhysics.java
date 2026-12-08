@@ -50,6 +50,12 @@ public final class WeaponProceduralPhysics {
 	public static final float PRONE_CRAWL_STOP_READY_S = 0.22f;
 	public static final float PRONE_DIVE_NOD_PEAK_DEG = 3.5f;
 
+	public static final float ROLL_DURATION_S = 0.56f;
+	public static final float ROLL_COOLDOWN_S = 1.05f;
+	public static final float ROLL_IMPULSE_WINDOW_S = 0.34f;
+	public static final float ROLL_PRONE_SPEED_MPS = 4.5f;
+	public static final float ROLL_UPRIGHT_SPEED_MPS = 5.4f;
+
 	public static final float COVER_MOUNT_MIN_DIST_M = 0.35f;
 	public static final float COVER_MOUNT_MAX_DIST_M = 0.78f;
 	public static final float COVER_MOUNT_MIN_DROP_M = 0.15f;
@@ -110,12 +116,17 @@ public final class WeaponProceduralPhysics {
 	private float springOmegaN = SPRING_OMEGA_DEFAULT;
 	private float springZeta = SPRING_DAMPING_ZETA;
 
-	// Layer 3: Weight lag, Lissajous breath sway & full Superb-Warfare movement kinematics
+	// Layer 3: Spring-damped weight lag, Lissajous breath sway & full on-foot movement kinematics
 	private float lagYawDeg;
+	private float lagYawVel;
 	private float lagPitchDeg;
+	private float lagPitchVel;
 	private float lagRollDeg;
+	private float lagRollVel;
 	private float lagShiftXM;
+	private float lagShiftXVel;
 	private float lagShiftYM;
+	private float lagShiftYVel;
 	private float breathPhaseS;
 	private float holdBreathUsedS;
 	private float breathExhaustedS;
@@ -123,7 +134,9 @@ public final class WeaponProceduralPhysics {
 	private float breathSwayYDeg;
 	private float walkBobPhaseS;
 	private float walkBobStrength01;
+	private float crawlPhaseRad;
 	private float sprintBlend01;
+	private float crouchBlend01;
 	private float crawlBlend01;
 	private float strafeSmooth;
 	private float forwardSmooth;
@@ -131,6 +144,7 @@ public final class WeaponProceduralPhysics {
 	private float verticalLagPitchDeg;
 	private float landingDipYM;
 	private float landingDipVel;
+	private float pendingLandingSoundImpact01;
 	private boolean prevOnGround = true;
 	private float prevVelYMps;
 	private float peakAirFallSpeedMps;
@@ -143,6 +157,16 @@ public final class WeaponProceduralPhysics {
 	private float cameraBobOffsetYM;
 	private float cameraBobRollDeg;
 	private float cameraPitchKickDeg;
+
+	// Tactical combat roll (CapsLock, works armed & unarmed, standing/crouching/prone)
+	private boolean rollActive;
+	private boolean rollProne;
+	private float rollDirSide;
+	private float rollDirFwd;
+	private float rollElapsedS;
+	private float rollCooldownS;
+	private float rollWorldDirX;
+	private float rollWorldDirZ;
 
 	// Barrel heat & smoothed obstruction
 	private float heat01;
@@ -183,10 +207,15 @@ public final class WeaponProceduralPhysics {
 		springOmegaN = SPRING_OMEGA_DEFAULT;
 		springZeta = SPRING_DAMPING_ZETA;
 		lagYawDeg = 0.0f;
+		lagYawVel = 0.0f;
 		lagPitchDeg = 0.0f;
+		lagPitchVel = 0.0f;
 		lagRollDeg = 0.0f;
+		lagRollVel = 0.0f;
 		lagShiftXM = 0.0f;
+		lagShiftXVel = 0.0f;
 		lagShiftYM = 0.0f;
+		lagShiftYVel = 0.0f;
 		breathPhaseS = 0.0f;
 		holdBreathUsedS = 0.0f;
 		breathExhaustedS = 0.0f;
@@ -194,7 +223,9 @@ public final class WeaponProceduralPhysics {
 		breathSwayYDeg = 0.0f;
 		walkBobPhaseS = 0.0f;
 		walkBobStrength01 = 0.0f;
+		crawlPhaseRad = 0.0f;
 		sprintBlend01 = 0.0f;
+		crouchBlend01 = 0.0f;
 		crawlBlend01 = 0.0f;
 		strafeSmooth = 0.0f;
 		forwardSmooth = 0.0f;
@@ -202,6 +233,7 @@ public final class WeaponProceduralPhysics {
 		verticalLagPitchDeg = 0.0f;
 		landingDipYM = 0.0f;
 		landingDipVel = 0.0f;
+		pendingLandingSoundImpact01 = 0.0f;
 		prevOnGround = true;
 		prevVelYMps = 0.0f;
 		peakAirFallSpeedMps = 0.0f;
@@ -214,6 +246,14 @@ public final class WeaponProceduralPhysics {
 		cameraBobOffsetYM = 0.0f;
 		cameraBobRollDeg = 0.0f;
 		cameraPitchKickDeg = 0.0f;
+		rollActive = false;
+		rollProne = false;
+		rollDirSide = 0.0f;
+		rollDirFwd = 0.0f;
+		rollElapsedS = 0.0f;
+		rollCooldownS = 0.0f;
+		rollWorldDirX = 0.0f;
+		rollWorldDirZ = 0.0f;
 		heat01 = 0.0f;
 		smoothedObstruction01 = 0.0f;
 		prevStance = PlayerStance.STANDING;
@@ -317,13 +357,172 @@ public final class WeaponProceduralPhysics {
 		float dy = Math.clamp(dYawDeg, -35.0f, 35.0f);
 		float dp = Math.clamp(dPitchDeg, -35.0f, 35.0f);
 		float weightFactor = Math.clamp((100.0f - sanitizeClamped(effectiveErgo, 0.0f, 100.0f, 58.0f)) / 100.0f, 0.15f, 1.0f);
-		float rotGain = 0.10f + 0.20f * weightFactor;
-		float shiftGain = 0.00085f + 0.00115f * weightFactor;
-		lagYawDeg = Math.clamp(lagYawDeg - dy * rotGain, -8.0f, 8.0f);
-		lagPitchDeg = Math.clamp(lagPitchDeg + dp * rotGain, -6.0f, 6.0f);
-		lagRollDeg = Math.clamp(lagRollDeg - dy * rotGain * 0.55f, -5.5f, 5.5f);
-		lagShiftXM = Math.clamp(lagShiftXM - dy * shiftGain, -0.032f, 0.032f);
-		lagShiftYM = Math.clamp(lagShiftYM + dp * shiftGain, -0.024f, 0.024f);
+		float rotGain = 0.14f + 0.24f * weightFactor;
+		float shiftGain = 0.00115f + 0.00145f * weightFactor;
+		lagYawDeg = Math.clamp(lagYawDeg - dy * rotGain, -10.5f, 10.5f);
+		lagYawVel = Math.clamp(lagYawVel - dy * rotGain * 4.5f, -95.0f, 95.0f);
+		lagPitchDeg = Math.clamp(lagPitchDeg + dp * rotGain, -7.8f, 7.8f);
+		lagPitchVel = Math.clamp(lagPitchVel + dp * rotGain * 4.5f, -80.0f, 80.0f);
+		lagRollDeg = Math.clamp(lagRollDeg - dy * rotGain * 0.72f, -7.5f, 7.5f);
+		lagRollVel = Math.clamp(lagRollVel - dy * rotGain * 3.4f, -85.0f, 85.0f);
+		lagShiftXM = Math.clamp(lagShiftXM - dy * shiftGain, -0.044f, 0.044f);
+		lagShiftXVel = Math.clamp(lagShiftXVel - dy * shiftGain * 4.0f, -0.45f, 0.45f);
+		lagShiftYM = Math.clamp(lagShiftYM + dp * shiftGain, -0.032f, 0.032f);
+		lagShiftYVel = Math.clamp(lagShiftYVel + dp * shiftGain * 4.0f, -0.38f, 0.38f);
+	}
+
+	/**
+	 * Starts a directional tactical combat roll ({@code CapsLock}) in any stance (standing, crouching, or prone)
+	 * and regardless of whether a weapon is held.
+	 */
+	public boolean tryStartCombatRoll(
+		boolean prone,
+		float moveRight,
+		float moveFwd,
+		float worldDirX,
+		float worldDirZ
+	) {
+		if (rollActive || rollCooldownS > 0.0f) {
+			return false;
+		}
+		float safeRight = Float.isFinite(moveRight) ? Math.clamp(moveRight, -1.0f, 1.0f) : 0.0f;
+		float safeFwd = Float.isFinite(moveFwd) ? Math.clamp(moveFwd, -1.0f, 1.0f) : 0.0f;
+		if (prone) {
+			// Prone rolls laterally left/right (defaults right when no strafe key is held)
+			this.rollDirSide = safeRight < -0.15f ? -1.0f : 1.0f;
+			this.rollDirFwd = 0.0f;
+		} else {
+			if (Math.abs(safeRight) < 0.15f && Math.abs(safeFwd) < 0.15f) {
+				this.rollDirFwd = 1.0f;
+				this.rollDirSide = 0.35f;
+			} else {
+				this.rollDirSide = safeRight;
+				this.rollDirFwd = safeFwd;
+			}
+		}
+		float len = (float) Math.hypot(worldDirX, worldDirZ);
+		if (Float.isFinite(len) && len > 1e-4f) {
+			this.rollWorldDirX = worldDirX / len;
+			this.rollWorldDirZ = worldDirZ / len;
+		} else {
+			this.rollWorldDirX = 0.0f;
+			this.rollWorldDirZ = 0.0f;
+		}
+		this.rollActive = true;
+		this.rollProne = prone;
+		this.rollElapsedS = 0.0f;
+		this.rollCooldownS = ROLL_COOLDOWN_S;
+		this.fireLockoutS = Math.max(this.fireLockoutS, ROLL_DURATION_S * 0.85f);
+		return true;
+	}
+
+	public boolean isRolling() {
+		return rollActive;
+	}
+
+	public boolean isRollProne() {
+		return rollProne;
+	}
+
+	public float rollProgress01() {
+		return rollActive ? Math.clamp(rollElapsedS / ROLL_DURATION_S, 0.0f, 1.0f) : 0.0f;
+	}
+
+	public float rollCooldownRemainingS() {
+		return rollCooldownS;
+	}
+
+	public float rollWorldDirX() {
+		return rollWorldDirX;
+	}
+
+	public float rollWorldDirZ() {
+		return rollWorldDirZ;
+	}
+
+	/**
+	 * Smoothly tapered horizontal push multiplier during the active roll impulse window.
+	 */
+	public float rollImpulseSpeedMps() {
+		if (!rollActive || rollElapsedS >= ROLL_IMPULSE_WINDOW_S) {
+			return 0.0f;
+		}
+		float u = Math.clamp(rollElapsedS / ROLL_IMPULSE_WINDOW_S, 0.0f, 1.0f);
+		float env = (float) Math.sin(u * Math.PI);
+		float peak = rollProne ? ROLL_PRONE_SPEED_MPS : ROLL_UPRIGHT_SPEED_MPS;
+		return peak * (0.35f + 0.65f * env);
+	}
+
+	/**
+	 * Smooth C2 camera roll angle (degrees) during a tactical combat roll:
+	 * full 360-degree barrel roll when rolling laterally/prone, or athletic shoulder roll when tumbling forward.
+	 */
+	public float rollCameraRollDeg() {
+		if (!rollActive) {
+			return 0.0f;
+		}
+		float u = rollProgress01();
+		float smoothU = u * u * (3.0f - 2.0f * u);
+		boolean lateralRoll = rollProne || (Math.abs(rollDirSide) > 0.55f && Math.abs(rollDirFwd) < 0.35f);
+		if (lateralRoll) {
+			float sign = rollDirSide < 0.0f ? -1.0f : 1.0f;
+			return 360.0f * smoothU * sign;
+		}
+		float sign = rollDirSide < -0.1f ? -1.0f : 1.0f;
+		return (float) Math.sin(u * Math.PI) * 42.0f * sign;
+	}
+
+	/**
+	 * Smooth forward/backward shoulder-tuck camera pitch (degrees) during an upright tactical roll.
+	 */
+	public float rollCameraPitchDeg() {
+		if (!rollActive) {
+			return 0.0f;
+		}
+		float u = rollProgress01();
+		float arch = (float) Math.sin(u * Math.PI);
+		if (rollProne) {
+			return 4.5f * arch;
+		}
+		if (Math.abs(rollDirFwd) >= 0.35f) {
+			return (rollDirFwd >= 0.0f ? 46.0f : -26.0f) * arch;
+		}
+		return 14.0f * arch;
+	}
+
+	/**
+	 * Smooth vertical camera tuck offset (meters) during a combat roll (dips to ground/shoulder height and rebounds).
+	 */
+	public float rollCameraEyeDyM() {
+		if (!rollActive) {
+			return 0.0f;
+		}
+		float u = rollProgress01();
+		float arch = (float) Math.sin(u * Math.PI);
+		if (rollProne) {
+			return 0.09f * arch;
+		}
+		float dipDepth = currStance == PlayerStance.CROUCHING ? -0.56f : -0.84f;
+		return dipDepth * arch;
+	}
+
+	/**
+	 * 3rd-person body barrel-roll rotation angle (degrees) for F5 / avatar rendering.
+	 */
+	public float rollBodyAngleDeg() {
+		if (!rollActive) {
+			return 0.0f;
+		}
+		float u = rollProgress01();
+		float smoothU = u * u * (3.0f - 2.0f * u);
+		float sign = rollDirSide < -0.1f ? -1.0f : 1.0f;
+		return 360.0f * smoothU * sign;
+	}
+
+	public float consumeLandingSoundImpact01() {
+		float v = pendingLandingSoundImpact01;
+		pendingLandingSoundImpact01 = 0.0f;
+		return v;
 	}
 
 	/**
@@ -349,11 +548,38 @@ public final class WeaponProceduralPhysics {
 			sprintBlend01 = targetSprint;
 		}
 
+		if (rollCooldownS > 0.0f) {
+			rollCooldownS = Math.max(0.0f, rollCooldownS - dtS);
+		}
+		if (rollActive) {
+			rollElapsedS += dtS;
+			if (rollElapsedS >= ROLL_DURATION_S) {
+				rollActive = false;
+				rollElapsedS = 0.0f;
+			}
+		}
+
 		float targetCrawl = crawlingActive ? 1.0f : 0.0f;
-		float crawlAlpha = 1.0f - (float) Math.exp(-dtS / 0.11f);
+		float crawlAlpha = 1.0f - (float) Math.exp(-dtS / 0.16f);
 		crawlBlend01 += (targetCrawl - crawlBlend01) * crawlAlpha;
 		if (Math.abs(targetCrawl - crawlBlend01) < 1e-4f) {
 			crawlBlend01 = targetCrawl;
+		}
+		if (crawlBlend01 > 0.002f) {
+			float horiz = (float) Math.hypot(
+				Float.isFinite(strafeMps) ? strafeMps : 0.0f,
+				Float.isFinite(forwardMps) ? forwardMps : 0.0f
+			);
+			// Calm, heavy low-crawl alternating elbow cadence (~0.75 Hz, zero erratic shaking)
+			float crawlRate = Math.clamp(horiz, 0.45f, 1.8f) * 3.15f;
+			crawlPhaseRad = (crawlPhaseRad + dtS * crawlRate) % (float) (Math.PI * 200.0);
+		}
+
+		float targetCrouch = (currStance == PlayerStance.CROUCHING) ? 1.0f : 0.0f;
+		float crouchAlpha = 1.0f - (float) Math.exp(-dtS / 0.10f);
+		crouchBlend01 += (targetCrouch - crouchBlend01) * crouchAlpha;
+		if (Math.abs(targetCrouch - crouchBlend01) < 1e-4f) {
+			crouchBlend01 = targetCrouch;
 		}
 
 		float normStrafe = Float.isFinite(strafeMps) ? Math.clamp(strafeMps / 4.3f, -1.25f, 1.25f) : 0.0f;
@@ -389,6 +615,9 @@ public final class WeaponProceduralPhysics {
 				landingDipVel -= 0.62f * impact;
 				camPitchKickDeg = Math.clamp(camPitchKickDeg + 0.55f * impact, -3.5f, 4.5f);
 				camPitchKickVel += 26.0f * impact;
+				if (effSpeed >= 3.2f) {
+					pendingLandingSoundImpact01 = Math.max(pendingLandingSoundImpact01, impact);
+				}
 			}
 			peakAirFallSpeedMps = 0.0f;
 			airTimeS = 0.0f;
@@ -418,18 +647,27 @@ public final class WeaponProceduralPhysics {
 			remaining -= sub;
 		}
 
-		// Update grounded camera bob telemetry (read per-frame by CameraMixin)
+		// Update grounded camera bob telemetry (read per-frame by CameraMixin — works armed & unarmed!)
 		float adsDamp = 1.0f - adsBobBlend01 * 0.65f;
 		float mountDamp = lastMounted ? 0.15f : 1.0f;
 		float groundWeight = onGround ? 1.0f : 0.15f;
-		float strideAmp = walkBobStrength01 * groundWeight * (1.0f - crawlBlend01 * 0.45f) * mountDamp;
+		float rollDamp = rollActive ? 0.15f : 1.0f;
+		float strideAmp = walkBobStrength01 * groundWeight * (1.0f - crawlBlend01) * mountDamp * rollDamp;
 		float sinBob = (float) Math.sin(walkBobPhaseS);
 		float cos2Bob = (float) Math.cos(walkBobPhaseS * 2.0f);
-		cameraBobOffsetXM = sinBob * (0.011f + 0.012f * sprintBlend01) * strideAmp * adsDamp;
-		cameraBobOffsetYM = ((cos2Bob - 1.0f) * (0.012f + 0.013f * sprintBlend01) * strideAmp + landingDipYM * 1.15f) * adsDamp;
-		cameraBobRollDeg = (sinBob * (0.38f + 0.62f * sprintBlend01) * strideAmp - strafeSmooth * (0.85f * mountDamp))
+		float sinCrawl = (float) Math.sin(crawlPhaseRad);
+		float cos2Crawl = (float) Math.cos(crawlPhaseRad * 2.0f);
+		float crawlCamScale = crawlBlend01 * (1.0f - adsBobBlend01 * 0.70f) * rollDamp;
+
+		cameraBobOffsetXM = (sinBob * (0.013f + 0.014f * sprintBlend01) * strideAmp + sinCrawl * 0.011f * crawlCamScale) * adsDamp;
+		cameraBobOffsetYM = ((cos2Bob - 1.0f) * (0.014f + 0.016f * sprintBlend01) * strideAmp
+			+ (cos2Crawl - 1.0f) * 0.0045f * crawlCamScale
+			+ landingDipYM * 1.25f) * adsDamp;
+		cameraBobRollDeg = (sinBob * (0.46f + 0.72f * sprintBlend01) * strideAmp
+			+ sinCrawl * 1.05f * crawlCamScale
+			- strafeSmooth * (0.95f * mountDamp * rollDamp))
 			* (1.0f - adsBobBlend01 * 0.55f);
-		cameraPitchKickDeg = camPitchKickDeg * (1.0f - adsBobBlend01 * 0.45f);
+		cameraPitchKickDeg = camPitchKickDeg * (1.0f - adsBobBlend01 * 0.45f) * rollDamp;
 	}
 
 	public void beginStanceTransition(PlayerStance from, PlayerStance to, float durationS, boolean fromSprint) {
@@ -531,13 +769,31 @@ public final class WeaponProceduralPhysics {
 			remaining -= sub;
 		}
 
-		// Layer 3a: exponential weight lag damping
-		float lagDecay = (float) Math.exp(-10.5 * dtS);
-		lagYawDeg *= lagDecay;
-		lagPitchDeg *= lagDecay;
-		lagRollDeg *= lagDecay;
-		lagShiftXM *= lagDecay;
-		lagShiftYM *= lagDecay;
+		// Layer 3a: lively 2nd-order spring-damped weight lag (subtle tactile settle overshoot like MCSP/SBW)
+		float lagOmega = 14.5f;
+		float lagZeta = 0.72f;
+		float lagRem = dtS;
+		while (lagRem > 0.0f) {
+			float sub = Math.min(lagRem, MAX_SPRING_SUBSTEP_S);
+			float k = lagOmega * lagOmega;
+			float c = 2.0f * lagZeta * lagOmega;
+
+			lagYawVel += (-k * lagYawDeg - c * lagYawVel) * sub;
+			lagYawDeg = Math.clamp(lagYawDeg + lagYawVel * sub, -12.0f, 12.0f);
+
+			lagPitchVel += (-k * lagPitchDeg - c * lagPitchVel) * sub;
+			lagPitchDeg = Math.clamp(lagPitchDeg + lagPitchVel * sub, -9.0f, 9.0f);
+
+			lagRollVel += (-k * lagRollDeg - c * lagRollVel) * sub;
+			lagRollDeg = Math.clamp(lagRollDeg + lagRollVel * sub, -9.0f, 9.0f);
+
+			lagShiftXVel += (-k * lagShiftXM - c * lagShiftXVel) * sub;
+			lagShiftXM = Math.clamp(lagShiftXM + lagShiftXVel * sub, -0.052f, 0.052f);
+
+			lagShiftYVel += (-k * lagShiftYM - c * lagShiftYVel) * sub;
+			lagShiftYM = Math.clamp(lagShiftYM + lagShiftYVel * sub, -0.038f, 0.038f);
+			lagRem -= sub;
+		}
 
 		// Layer 3b: Lissajous breath (0.11 Hz X, 0.22 Hz Y) + LCtrl hold-breath up to 5.5 s
 		breathPhaseS = (breathPhaseS + dtS) % 1000.0f;
@@ -691,8 +947,20 @@ public final class WeaponProceduralPhysics {
 		return sprintBlend01;
 	}
 
+	public float crouchBlend01() {
+		return crouchBlend01;
+	}
+
 	public float crawlBlend01() {
 		return crawlBlend01;
+	}
+
+	public float crawlPhaseRad() {
+		return crawlPhaseRad;
+	}
+
+	public float breathPhaseS() {
+		return breathPhaseS;
 	}
 
 	public float strafeSmooth() {
@@ -810,7 +1078,7 @@ public final class WeaponProceduralPhysics {
 	}
 
 	public boolean canFireFromStance() {
-		return fireLockoutS <= 0.0f && !crawling && crawlReadyDelayS <= 0.0f;
+		return !rollActive && fireLockoutS <= 0.0f && !crawling && crawlReadyDelayS <= 0.0f;
 	}
 
 	public boolean isCrawling() {

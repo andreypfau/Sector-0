@@ -287,16 +287,27 @@ public abstract class AvatarRendererMixin {
 		if (state == null || poseStack == null) {
 			return;
 		}
+		Minecraft mc = Minecraft.getInstance();
+		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		boolean localRolling = state.id == localId && ws.physics().isRolling();
 		ProneAnimParams p = WeaponWorldRenderer.resolveProneAnimParams(state);
-		if (p.proneT() <= 0.001f) {
-			return;
-		}
-		// Lay body horizontally face-down onto elbows without vanilla swim flailing.
-		poseStack.rotateDegrees(Axis.XP, -90.0f * p.proneT());
-		poseStack.translate(0.0f, -1.0f * p.proneT(), 0.24f * p.proneT());
-		if (p.crawlAmp() > 0.001f) {
-			float rollDeg = p.downed() ? 2.2f : (p.holdingWeapon() ? 3.5f : 4.5f);
-			poseStack.rotateDegrees(Axis.ZP, Mth.sin(p.crawlPhase()) * rollDeg * p.crawlAmp() * p.proneT());
+		if (p.proneT() > 0.001f) {
+			// Lay body horizontally face-down onto elbows without vanilla swim flailing.
+			poseStack.rotateDegrees(Axis.XP, -90.0f * p.proneT());
+			poseStack.translate(0.0f, -1.0f * p.proneT(), 0.24f * p.proneT());
+			if (localRolling) {
+				poseStack.rotateDegrees(Axis.YP, ws.physics().rollBodyAngleDeg());
+			} else if (p.crawlAmp() > 0.001f) {
+				float rollDeg = p.downed() ? 2.2f : (p.holdingWeapon() ? 2.4f : 3.2f);
+				poseStack.rotateDegrees(Axis.ZP, Mth.sin(p.crawlPhase()) * rollDeg * p.crawlAmp() * p.proneT());
+			}
+		} else if (localRolling) {
+			float u = ws.physics().rollProgress01();
+			float arch = Mth.sin(u * Mth.PI);
+			poseStack.translate(0.0f, 0.55f * arch, 0.0f);
+			poseStack.rotateDegrees(Axis.XP, -360.0f * u * u * (3.0f - 2.0f * u));
+			poseStack.translate(0.0f, -0.55f * arch, 0.0f);
 		}
 	}
 

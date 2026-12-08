@@ -160,7 +160,7 @@ public final class WeaponCalloutRenderer {
 			int curMagCap = catalog.attachment(equippedId).map(m -> m.capacity()).orElse(30);
 			activeName = activeName + " (" + ws.magCountFor3DVisuals() + "/" + curMagCap + ")";
 		}
-		String footer = "[F] Сменить   [Shift+F] Назад";
+		String footer = "[Колёсико] Сменить   [C] Выход";
 
 		int tileSize = 18;
 		int tileGap = 4;
@@ -183,6 +183,32 @@ public final class WeaponCalloutRenderer {
 		int x1 = x0 + cardW;
 		int y1 = y0 + cardH;
 		int clampedTipX = Math.clamp(tipX, x0 + 10, x1 - 10);
+
+		// Draw subtle 3D slot node dots on all visible attachment anchors + crisp gaze reticle ring
+		for (AttachSlotKind candidate : AttachSlotKind.ALL) {
+			ProjectedSlotAnchor node = ws.slotAnchor(candidate).filter(ProjectedSlotAnchor::visible).orElse(null);
+			if (node == null) {
+				continue;
+			}
+			int nx = Math.round(node.screenX());
+			int ny = Math.round(node.screenY());
+			boolean selected = candidate == slot;
+			int r = selected ? 4 : 2;
+			int dotCol = selected ? CARD_BORDER_WHITE : 0xAA8A9BA8;
+			gfx.fill(nx - r, ny - r, nx + r + 1, ny + r + 1, selected ? 0xCC121B22 : 0x8810161C);
+			gfx.horizontalLine(nx - r, nx + r, ny - r, dotCol);
+			gfx.horizontalLine(nx - r, nx + r, ny + r, dotCol);
+			gfx.verticalLine(nx - r, ny - r, ny + r, dotCol);
+			gfx.verticalLine(nx + r, ny - r, ny + r, dotCol);
+		}
+		int gx = Math.round(WeaponClientState.customizeGazeScreenX(screenW, ws.customizeGazeX()));
+		int gy = Math.round(WeaponClientState.customizeGazeScreenY(screenH, ws.customizeGazeY()));
+		int gr = 6;
+		gfx.horizontalLine(gx - gr, gx - 2, gy, 0xEEFFFFFF);
+		gfx.horizontalLine(gx + 2, gx + gr, gy, 0xEEFFFFFF);
+		gfx.verticalLine(gx, gy - gr, gy - 2, 0xEEFFFFFF);
+		gfx.verticalLine(gx, gy + 2, gy + gr, 0xEEFFFFFF);
+		gfx.fill(gx, gy, gx + 1, gy + 1, 0xFFFFFFFF);
 
 		// Dark tactical glass backdrop + crisp 1 px white frame + bottom pointer triangle
 		gfx.fill(x0, y0, x1, y1, CARD_BG);

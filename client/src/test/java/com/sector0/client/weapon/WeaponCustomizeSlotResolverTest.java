@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.input.Sector0Keybinds.KeybindEntry;
 import com.sector0.client.weapon.WeaponClientState.InventoryItemRef;
@@ -71,7 +72,9 @@ class WeaponCustomizeSlotResolverTest {
 	@Test
 	void keybindMatrixHasZeroConflictWithVehicleRadioMedicalAndVanillaChat() {
 		List<KeybindEntry> matrix = Sector0Keybinds.infantryWeaponKeybindMatrix();
-		assertEquals(8, matrix.size());
+		assertEquals(9, matrix.size());
+		assertEquals(InputConstants.KEY_C, Sector0Keybinds.DEFAULT_KEY_CUSTOMIZE);
+		assertEquals(InputConstants.KEY_CAPSLOCK, Sector0Keybinds.DEFAULT_KEY_ROLL);
 
 		// Every infantry weapon key must be distinct and strictly gated to on-foot (!seatedBefore)
 		Set<Integer> seenKeys = new HashSet<>();
@@ -119,5 +122,26 @@ class WeaponCustomizeSlotResolverTest {
 		assertTrue(ws.isAdsActive(), "wall-pressed contact preserves ADS");
 		assertTrue(WeaponClientState.canEmitWeaponFireRequest(true, false, false, ws.obstruction01(), true),
 			"wall-pressed contact still permits WeaponFireRequest");
+	}
+
+	@Test
+	void cCustomizeGazeSelectsLookedAtSlotAndQueuesScrollSwap() {
+		WeaponClientState ws = new WeaponClientState();
+		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "muzzle_ak12_brake", "", "", "mag_ak12_30"});
+		ws.setCustomizeMode(true, 0);
+		ws.updateSlotAnchor(AttachSlotKind.OPTIC, 500.0f, 180.0f, true);
+		ws.updateSlotAnchor(AttachSlotKind.MUZZLE, 240.0f, 300.0f, true);
+		ws.updateSlotAnchor(AttachSlotKind.MAG, 560.0f, 440.0f, true);
+
+		// Looking left moves gaze toward MUZZLE anchor
+		ws.addCustomizeLookDelta(-35.0f, 0.0f);
+		float gx = WeaponClientState.customizeGazeScreenX(1000, ws.customizeGazeX());
+		float gy = WeaponClientState.customizeGazeScreenY(600, ws.customizeGazeY());
+		assertEquals(Optional.of(AttachSlotKind.MUZZLE), ws.pickNearestSlotAtScreen(gx, gy, 260.0f));
+
+		// Scroll wheel queues +1 / -1 modification swaps cleanly and drains once
+		ws.queueCustomizeScrollDelta(1);
+		assertEquals(1, ws.consumeCustomizeScrollDelta());
+		assertEquals(0, ws.consumeCustomizeScrollDelta());
 	}
 }

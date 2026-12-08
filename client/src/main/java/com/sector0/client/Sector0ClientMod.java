@@ -108,6 +108,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.resources.DefaultPlayerSkin;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
@@ -198,6 +199,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static float lastTrackedVelZ;
 	private static final Set<Integer> DETACHED_TURRET_SHAKE_SEEN = new HashSet<>();
 	private static float barrelWispAccumS;
+	private static float crawlFoleyAccumS;
 	private static float lastTrackedLocalHp = -1.0f;
 	private static int hitFlinchParity = 1;
 
@@ -739,6 +741,32 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			}
 		}
 
+		// Surface-aware prone crawl foley & grounded landing gear thud — works BOTH armed AND unarmed!
+		if (WORLD_STATE.localSeat().isEmpty() && !UavCameraState.shared().isActive()) {
+			float landImp = ws.physics().consumeLandingSoundImpact01();
+			if (landImp > 0.12f) {
+				AUDIO_ENGINE.playWeaponFoley(
+					client,
+					Sector0AudioEngine.PLAYER_PRONE_DROP,
+					Math.clamp(0.24f + 0.42f * landImp, 0.24f, 0.68f),
+					0.92f + 0.16f * (1.0f - landImp)
+				);
+			}
+			if (ws.isLocalCrawling() && client.player.onGround()) {
+				crawlFoleyAccumS += 0.05f;
+				if (crawlFoleyAccumS >= 0.46f) {
+					crawlFoleyAccumS = 0.0f;
+					net.minecraft.sounds.SoundEvent crawlSfx = resolveCrawlSurfaceSound(client);
+					AUDIO_ENGINE.playWeaponFoley(client, crawlSfx, 0.56f, 0.94f + (System.nanoTime() & 0x7) * 0.015f);
+				}
+			} else {
+				crawlFoleyAccumS = 0.30f;
+			}
+		} else {
+			ws.physics().consumeLandingSoundImpact01();
+			crawlFoleyAccumS = 0.0f;
+		}
+
 		// Surface server reload rejection hints ("Нет запасного магазина" / "Обойма уже полная").
 		String rejectToast = ws.consumePendingRejectToast();
 		if (rejectToast != null && !rejectToast.isEmpty()) {
@@ -757,6 +785,24 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		} else {
 			barrelWispAccumS = 0.0f;
 		}
+	}
+
+	private static net.minecraft.sounds.SoundEvent resolveCrawlSurfaceSound(Minecraft client) {
+		if (client == null || client.level == null || client.player == null) {
+			return Sector0AudioEngine.PLAYER_CRAWL_DIRT;
+		}
+		BlockPos below = BlockPos.containing(client.player.getX(), client.player.getY() - 0.25, client.player.getZ());
+		var state = client.level.getBlockState(below);
+		String key = state.getBlock().getDescriptionId();
+		if (key.contains("iron") || key.contains("copper") || key.contains("anvil") || key.contains("chain") || key.contains("metal")) {
+			return Sector0AudioEngine.PLAYER_CRAWL_METAL;
+		}
+		if (key.contains("stone") || key.contains("cobble") || key.contains("brick") || key.contains("concrete")
+			|| key.contains("slate") || key.contains("andesite") || key.contains("granite") || key.contains("diorite")
+			|| key.contains("terracotta") || key.contains("obsidian") || key.contains("basalt") || key.contains("quartz")) {
+			return Sector0AudioEngine.PLAYER_CRAWL_STONE;
+		}
+		return Sector0AudioEngine.PLAYER_CRAWL_DIRT;
 	}
 
 	private static void registerWeaponAmmoTooltips() {
@@ -837,6 +883,40 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				ez = muzzle[2] - vel[2] * inv * 0.48;
 			}
 			SHELL_CASING_POOL.spawnRifleCasing(ex, ey, ez, vel[0], vel[1], vel[2], isM4);
+			// Guarantee an immediate parallax-sweeping air-wake / blazing tracer streak from muzzle downrange on shot 0!
+			float shotSpd = (float) Math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+			if (shotSpd > 25.0f) {
+				boolean isTracer = shot.ammoId() == 3 || shot.ammoId() == 7;
+				float invS = 1.0f / shotSpd;
+				double startDist = isTracer ? 1.4 : 0.65;
+				double endDist = Math.min(shotSpd * 0.042, 34.0);
+				MUZZLE_BLAST_POOL.spawnSmallArmsVaporTrail(
+					muzzle[0] + vel[0] * invS * startDist,
+					muzzle[1] + vel[1] * invS * startDist,
+					muzzle[2] + vel[2] * invS * startDist,
+					muzzle[0] + vel[0] * invS * endDist,
+					muzzle[1] + vel[1] * invS * endDist,
+					muzzle[2] + vel[2] * invS * endDist,
+					isTracer,
+					shot.ammoId()
+				);
+			}
+		}
+		// Persistent fading flight wake / glowing tracer trails on active bullets so even open-sky & long-range
+		// shots leave crisp visible ballistic streaks through the air!
+		for (ActiveWeaponBullet ab : WORLD_STATE.activeWeaponBullets()) {
+			if (ab.ageS() <= 0.36f) {
+				double adx = ab.x() - ab.prevX();
+				double ady = ab.y() - ab.prevY();
+				double adz = ab.z() - ab.prevZ();
+				if (adx * adx + ady * ady + adz * adz >= 0.25) {
+					MUZZLE_BLAST_POOL.spawnSmallArmsVaporTrail(
+						ab.prevX(), ab.prevY(), ab.prevZ(),
+						ab.x(), ab.y(), ab.z(),
+						ab.isTracer(), ab.ammoId()
+					);
+				}
+			}
 		}
 		for (ActiveWeaponBullet tb : terminalBullets) {
 			double dx = tb.x() - tb.prevX();

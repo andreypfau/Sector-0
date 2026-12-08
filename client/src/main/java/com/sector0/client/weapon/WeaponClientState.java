@@ -153,6 +153,9 @@ public final class WeaponClientState {
 	private int customizeWeaponSlot = -1;
 	private AttachSlotKind selectedSlotKind = AttachSlotKind.OPTIC;
 	private float customizeProgress01;
+	private float customizeGazeX;
+	private float customizeGazeY;
+	private int pendingCustomizeScrollDelta;
 	private float attachSwapAnimS;
 	private AttachSlotKind lastSwappedSlot;
 
@@ -863,10 +866,53 @@ public final class WeaponClientState {
 	public synchronized void setCustomizeMode(boolean enabled, int weaponSlot) {
 		this.customizeMode = enabled;
 		this.customizeWeaponSlot = enabled ? weaponSlot : -1;
+		this.customizeGazeX = 0.0f;
+		this.customizeGazeY = 0.0f;
+		this.pendingCustomizeScrollDelta = 0;
 		if (enabled) {
 			this.adsActive = false;
 			this.holdBreathActive = false;
 		}
+	}
+
+	public synchronized void addCustomizeLookDelta(float dYawDeg, float dPitchDeg) {
+		if (!customizeMode) {
+			return;
+		}
+		if (Float.isFinite(dYawDeg)) {
+			this.customizeGazeX = Math.clamp(this.customizeGazeX + dYawDeg * 0.022f, -1.0f, 1.0f);
+		}
+		if (Float.isFinite(dPitchDeg)) {
+			this.customizeGazeY = Math.clamp(this.customizeGazeY + dPitchDeg * 0.022f, -1.0f, 1.0f);
+		}
+	}
+
+	public synchronized float customizeGazeX() {
+		return customizeGazeX;
+	}
+
+	public synchronized float customizeGazeY() {
+		return customizeGazeY;
+	}
+
+	public synchronized void queueCustomizeScrollDelta(int delta) {
+		if (customizeMode && delta != 0) {
+			this.pendingCustomizeScrollDelta += delta > 0 ? 1 : -1;
+		}
+	}
+
+	public synchronized int consumeCustomizeScrollDelta() {
+		int d = this.pendingCustomizeScrollDelta;
+		this.pendingCustomizeScrollDelta = 0;
+		return d;
+	}
+
+	public static float customizeGazeScreenX(int screenW, float gazeX) {
+		return screenW * (0.5f + Math.clamp(gazeX, -1.0f, 1.0f) * 0.36f);
+	}
+
+	public static float customizeGazeScreenY(int screenH, float gazeY) {
+		return screenH * (0.5f + Math.clamp(gazeY, -1.0f, 1.0f) * 0.34f);
 	}
 
 	public synchronized int customizeWeaponSlot() {

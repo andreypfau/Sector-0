@@ -1297,7 +1297,10 @@ fn default_fragment_shell(profile: &FragmentProfileDef) -> ShellDef {
     }
 }
 
-fn enforce_fragment_pool_cap(projectiles: &mut Vec<ActiveProjectile>, incoming_count: usize) {
+pub(crate) fn enforce_fragment_pool_cap(
+    projectiles: &mut Vec<ActiveProjectile>,
+    incoming_count: usize,
+) {
     let keep = MAX_ACTIVE_FRAGMENTS.saturating_sub(incoming_count.min(MAX_ACTIVE_FRAGMENTS));
     let current_frags = projectiles
         .iter()

@@ -16,9 +16,12 @@ import net.minecraft.client.renderer.MappableRingBuffer;
 import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import org.joml.Vector4f;
 
 /**
- * Standalone 96-byte UBO bridge for {@code sector0:weapon_fx} ({@code s0_weapon_fx.fsh}).
+ * Standalone 192-byte UBO bridge for {@code sector0:weapon_fx} ({@code s0_weapon_fx.fsh}):
+ * flashlight/NVG veiling glare, suppression, magnified optic vignette, NVG spotlight, and up to
+ * 6 live depth-guarded rising thermal refraction plumes above fire/lava/campfires/hot barrels.
  * Never modifies {@code Sector0ShaderData} (57 vec4) or {@code MedicalFxData} (2 vec4).
  *
  * <p>Anti-cheat invariants:
@@ -30,8 +33,9 @@ import org.joml.Vector3f;
  */
 public final class WeaponShaderBridge {
 	public static final String UNIFORM_BLOCK_NAME = "WeaponFxData";
-	public static final int UBO_VEC4_COUNT = 6;
-	public static final int UBO_SIZE_BYTES = UBO_VEC4_COUNT * 16; // 96 bytes
+	public static final int MAX_HEAT_PLUMES = 6;
+	public static final int UBO_VEC4_COUNT = 6 + MAX_HEAT_PLUMES;
+	public static final int UBO_SIZE_BYTES = UBO_VEC4_COUNT * 16; // 192 bytes
 	public static final Identifier WEAPON_FX_POST_EFFECT_ID =
 		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "weapon_fx");
 	public static final float ACTIVE_EPS = 0.002f;
@@ -64,23 +68,82 @@ public final class WeaponShaderBridge {
 		float eyeOffsetX,
 		float eyeOffsetY,
 		float scopeRadius,
-		float chromaticEdge
+		float chromaticEdge,
+		float[] heatPlumes
 	) {
+		private static final float[] EMPTY_PLUMES = new float[MAX_HEAT_PLUMES * 4];
+
+		public WeaponFxUniforms {
+			float[] copy = new float[MAX_HEAT_PLUMES * 4];
+			if (heatPlumes != null) {
+				System.arraycopy(heatPlumes, 0, copy, 0, Math.min(heatPlumes.length, copy.length));
+			}
+			heatPlumes = copy;
+		}
+
+		public WeaponFxUniforms(
+			float glareIntensity,
+			float glareScreenX,
+			float glareScreenY,
+			float nvgActive,
+			float suppression01,
+			float heatShimmer01,
+			float scopeVignette01,
+			float timeSec,
+			float spotRelX,
+			float spotRelY,
+			float spotRelZ,
+			float spotRangeM,
+			float spotDirX,
+			float spotDirY,
+			float spotDirZ,
+			float spotCosOuter,
+			float spotR,
+			float spotG,
+			float spotB,
+			float spotIntensity,
+			float eyeOffsetX,
+			float eyeOffsetY,
+			float scopeRadius,
+			float chromaticEdge
+		) {
+			this(
+				glareIntensity, glareScreenX, glareScreenY, nvgActive,
+				suppression01, heatShimmer01, scopeVignette01, timeSec,
+				spotRelX, spotRelY, spotRelZ, spotRangeM,
+				spotDirX, spotDirY, spotDirZ, spotCosOuter,
+				spotR, spotG, spotB, spotIntensity,
+				eyeOffsetX, eyeOffsetY, scopeRadius, chromaticEdge,
+				EMPTY_PLUMES
+			);
+		}
+
 		public static final WeaponFxUniforms INACTIVE = new WeaponFxUniforms(
 			0.0f, 0.5f, 0.5f, 0.0f,
 			0.0f, 0.0f, 0.0f, 0.0f,
 			0.0f, 0.0f, 0.0f, 0.0f,
 			0.0f, 0.0f, -1.0f, 0.9135f,
 			0.933f, 0.961f, 1.0f, 0.0f,
-			0.0f, 0.0f, 0.38f, 0.0f
+			0.0f, 0.0f, 0.38f, 0.0f,
+			EMPTY_PLUMES
 		);
+
+		public boolean hasActiveHeatPlume() {
+			for (int i = 0; i < MAX_HEAT_PLUMES; i++) {
+				if (heatPlumes[i * 4 + 3] > 0.005f) {
+					return true;
+				}
+			}
+			return false;
+		}
 
 		public boolean isActive() {
 			return glareIntensity > ACTIVE_EPS
 				|| suppression01 > ACTIVE_EPS
 				|| heatShimmer01 > ACTIVE_EPS
 				|| scopeVignette01 > ACTIVE_EPS
-				|| spotIntensity > ACTIVE_EPS;
+				|| spotIntensity > ACTIVE_EPS
+				|| hasActiveHeatPlume();
 		}
 	}
 
@@ -115,6 +178,10 @@ public final class WeaponShaderBridge {
 	private static float spotG = 0.961f;
 	private static float spotB = 1.0f;
 	private static float spotIntensity;
+
+	// Live world fire/lava/barrel thermal refraction plumes (each slot: screenU, screenV, viewZ_m, intensity01)
+	private static final float[] activeHeatPlumes = new float[MAX_HEAT_PLUMES * 4];
+	private static int activeHeatPlumeCount;
 
 	private WeaponShaderBridge() {
 	}
@@ -200,6 +267,87 @@ public final class WeaponShaderBridge {
 		spotRangeM = 0.0f;
 	}
 
+	public static void clearHeatPlumes() {
+		java.util.Arrays.fill(activeHeatPlumes, 0.0f);
+		activeHeatPlumeCount = 0;
+	}
+
+	/**
+	 * Projects a live world heat emitter (fire, campfire, lava, burning wreck, hot barrel) relative to the
+	 * camera into screen-space {@code (u, v, viewZ_m, intensity01)} and retains the top {@link #MAX_HEAT_PLUMES}
+	 * closest/strongest thermal refraction plumes.
+	 */
+	public static void addHeatPlumeWorld(
+		Matrix4f viewProj,
+		Matrix4f viewRotationMatrix,
+		double relX,
+		double relY,
+		double relZ,
+		float intensity01
+	) {
+		if (viewProj == null || !Float.isFinite(intensity01) || intensity01 <= 0.01f) {
+			return;
+		}
+		if (!Double.isFinite(relX) || !Double.isFinite(relY) || !Double.isFinite(relZ)) {
+			return;
+		}
+		float viewZ;
+		if (viewRotationMatrix != null) {
+			Vector3f posV = new Vector3f((float) relX, (float) relY, (float) relZ);
+			viewRotationMatrix.transformDirection(posV);
+			viewZ = -posV.z;
+		} else {
+			viewZ = (float) Math.sqrt(relX * relX + relY * relY + relZ * relZ);
+		}
+		if (!Float.isFinite(viewZ) || viewZ < 0.35f || viewZ > 28.0f) {
+			return;
+		}
+		Vector4f clip = new Vector4f((float) relX, (float) relY, (float) relZ, 1.0f).mul(viewProj);
+		if (!Float.isFinite(clip.w) || clip.w <= 1e-4f) {
+			return;
+		}
+		float u = (clip.x / clip.w) * 0.5f + 0.5f;
+		float v = (clip.y / clip.w) * 0.5f + 0.5f;
+		if (!Float.isFinite(u) || !Float.isFinite(v) || u < -0.25f || u > 1.25f || v < -0.35f || v > 1.15f) {
+			return;
+		}
+		float distAtten = Math.clamp(1.0f - (viewZ - 4.0f) / 24.0f, 0.15f, 1.0f);
+		addHeatPlumeScreen(u, v, viewZ, Math.clamp(intensity01 * distAtten, 0.0f, 1.5f));
+	}
+
+	public static void addHeatPlumeScreen(float screenU, float screenV, float viewZM, float intensity01) {
+		if (!Float.isFinite(screenU) || !Float.isFinite(screenV)
+			|| !Float.isFinite(viewZM) || !Float.isFinite(intensity01)
+			|| intensity01 <= 0.005f || viewZM <= 0.25f) {
+			return;
+		}
+		float score = intensity01 / Math.max(viewZM, 1.0f);
+		int targetIdx = -1;
+		if (activeHeatPlumeCount < MAX_HEAT_PLUMES) {
+			targetIdx = activeHeatPlumeCount++;
+		} else {
+			float weakestScore = score;
+			for (int i = 0; i < MAX_HEAT_PLUMES; i++) {
+				float existingScore = activeHeatPlumes[i * 4 + 3] / Math.max(activeHeatPlumes[i * 4 + 2], 1.0f);
+				if (existingScore < weakestScore) {
+					weakestScore = existingScore;
+					targetIdx = i;
+				}
+			}
+		}
+		if (targetIdx >= 0) {
+			int base = targetIdx * 4;
+			activeHeatPlumes[base] = screenU;
+			activeHeatPlumes[base + 1] = screenV;
+			activeHeatPlumes[base + 2] = viewZM;
+			activeHeatPlumes[base + 3] = intensity01;
+		}
+	}
+
+	public static int activeHeatPlumeCount() {
+		return activeHeatPlumeCount;
+	}
+
 	/**
 	 * Sets the primary spotlight for {@code s0_weapon_fx.fsh} depth illumination (transforms world-relative
 	 * emitter position & direction into camera view space using {@code viewRotationMatrix}).
@@ -259,6 +407,14 @@ public final class WeaponShaderBridge {
 		heatShimmer01 = currentUniforms.heatShimmer01();
 		scopeVignette01 = currentUniforms.scopeVignette01();
 		spotIntensity = currentUniforms.spotIntensity();
+		System.arraycopy(currentUniforms.heatPlumes(), 0, activeHeatPlumes, 0, activeHeatPlumes.length);
+		int cnt = 0;
+		for (int i = 0; i < MAX_HEAT_PLUMES; i++) {
+			if (activeHeatPlumes[i * 4 + 3] > 0.005f) {
+				cnt++;
+			}
+		}
+		activeHeatPlumeCount = cnt;
 		frameUploaded = false;
 	}
 
@@ -276,7 +432,8 @@ public final class WeaponShaderBridge {
 			spotViewX, spotViewY, spotViewZ, spotRangeM,
 			spotDirViewX, spotDirViewY, spotDirViewZ, spotCosOuter,
 			spotR, spotG, spotB, spotIntensity,
-			scopeEyeOffX, scopeEyeOffY, scopeRadius, scopeChromatic
+			scopeEyeOffX, scopeEyeOffY, scopeRadius, scopeChromatic,
+			activeHeatPlumes
 		);
 	}
 
@@ -403,6 +560,7 @@ public final class WeaponShaderBridge {
 		scopeChromatic = 0.0f;
 		nvgActiveFlag = false;
 		clearPrimarySpotLight();
+		clearHeatPlumes();
 		currentUniforms = WeaponFxUniforms.INACTIVE;
 		frameUploaded = false;
 	}
@@ -428,6 +586,11 @@ public final class WeaponShaderBridge {
 			out.putVec4(u.spotDirX(), u.spotDirY(), u.spotDirZ(), u.spotCosOuter());
 			out.putVec4(u.spotR(), u.spotG(), u.spotB(), u.spotIntensity());
 			out.putVec4(u.eyeOffsetX(), u.eyeOffsetY(), u.scopeRadius(), u.chromaticEdge());
+			float[] plumes = u.heatPlumes();
+			for (int i = 0; i < MAX_HEAT_PLUMES; i++) {
+				int b = i * 4;
+				out.putVec4(plumes[b], plumes[b + 1], plumes[b + 2], plumes[b + 3]);
+			}
 		}
 	}
 }

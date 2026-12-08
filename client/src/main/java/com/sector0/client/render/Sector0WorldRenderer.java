@@ -104,6 +104,9 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.PlayerModelType;
 import net.minecraft.world.entity.player.PlayerSkin;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CampfireBlock;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3f;
@@ -175,6 +178,8 @@ public final class Sector0WorldRenderer {
 	private static volatile long currentFrameTimeNs;
 	private static long lastDoorAnimFrameNs;
 	private static long lastWeaponFxFrameNs;
+	private static long lastHeatBlockScanMs;
+	private static final List<double[]> CACHED_WORLD_HEAT_SOURCES = new ArrayList<>(24);
 	private static final ConcurrentHashMap<Integer, Float> VISUAL_STEER_WHEEL_DEG = new ConcurrentHashMap<>();
 	private static BooleanSupplier flirActiveSupplier = () -> false;
 	private static BooleanSupplier nvgActiveSupplier = () -> false;
@@ -4674,7 +4679,12 @@ public final class Sector0WorldRenderer {
 		lastWeaponFxFrameNs = frameNs;
 
 		WeaponShaderBridge.clearPrimarySpotLight();
+		WeaponShaderBridge.clearHeatPlumes();
 		WeaponClientState ws = worldState.weaponState();
+		Matrix4f viewProj = Sector0ShaderBridge.lastViewProjMatrix();
+		if (viewProj != null) {
+			collectWorldHeatPlumes(level, worldState, ws, cam, viewProj, viewRotationMatrix);
+		}
 		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
 
 		// Camera world forward direction
@@ -4766,6 +4776,93 @@ public final class Sector0WorldRenderer {
 			scopeR,
 			chrom
 		);
+	}
+
+	private static void collectWorldHeatPlumes(
+		ClientLevel level,
+		ClientWorldState worldState,
+		WeaponClientState ws,
+		Vec3 cam,
+		Matrix4f viewProj,
+		Matrix4f viewRotationMatrix
+	) {
+		long nowMs = System.currentTimeMillis();
+		if (level != null && (nowMs - lastHeatBlockScanMs >= 100L || lastHeatBlockScanMs == 0L)) {
+			lastHeatBlockScanMs = nowMs;
+			CACHED_WORLD_HEAT_SOURCES.clear();
+			int cx = (int) Math.floor(cam.x);
+			int cy = (int) Math.floor(cam.y);
+			int cz = (int) Math.floor(cam.z);
+			BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+			outer:
+			for (int dy = -5; dy <= 5; dy++) {
+				for (int dz = -12; dz <= 12; dz++) {
+					for (int dx = -12; dx <= 12; dx++) {
+						if (dx * dx + dz * dz > 144) {
+							continue;
+						}
+						mpos.set(cx + dx, cy + dy, cz + dz);
+						BlockState st = level.getBlockState(mpos);
+						float intensity = 0.0f;
+						double yOff = 0.35;
+						if (st.is(Blocks.FIRE) || st.is(Blocks.SOUL_FIRE)) {
+							intensity = 1.0f;
+							yOff = 0.68;
+						} else if ((st.is(Blocks.CAMPFIRE) || st.is(Blocks.SOUL_CAMPFIRE))
+							&& st.hasProperty(CampfireBlock.LIT) && st.getValue(CampfireBlock.LIT)) {
+							intensity = 1.15f;
+							yOff = 0.72;
+						} else if (st.is(Blocks.LAVA)) {
+							intensity = 0.90f;
+							yOff = 0.90;
+						}
+						if (intensity > 0.0f) {
+							CACHED_WORLD_HEAT_SOURCES.add(new double[] {
+								mpos.getX() + 0.5, mpos.getY() + yOff, mpos.getZ() + 0.5, intensity
+							});
+							if (CACHED_WORLD_HEAT_SOURCES.size() >= 24) {
+								break outer;
+							}
+						}
+					}
+				}
+			}
+		}
+		for (double[] src : CACHED_WORLD_HEAT_SOURCES) {
+			WeaponShaderBridge.addHeatPlumeWorld(
+				viewProj, viewRotationMatrix,
+				src[0] - cam.x, src[1] - cam.y, src[2] - cam.z,
+				(float) src[3]
+			);
+		}
+		for (var fp : worldState.fuelFirePatches()) {
+			if (fp.remainingS() > 0.0f) {
+				double[] p = fp.pos();
+				WeaponShaderBridge.addHeatPlumeWorld(
+					viewProj, viewRotationMatrix,
+					p[0] - cam.x, p[1] + 0.35 - cam.y, p[2] - cam.z,
+					1.35f
+				);
+			}
+		}
+		if (Sector0ClientMod.muzzleBlastPool() != null) {
+			for (var jet : Sector0ClientMod.muzzleBlastPool().blowoutJets()) {
+				WeaponShaderBridge.addHeatPlumeWorld(
+					viewProj, viewRotationMatrix,
+					jet.x() - cam.x, jet.y() + 1.0 - cam.y, jet.z() - cam.z,
+					1.45f
+				);
+			}
+		}
+		if (ws.isHoldingFirearm() && ws.heat01() > 0.28f && ws.hasLastMuzzleTransform()) {
+			double[] mp = ws.lastMuzzleWorldPos();
+			float barrelInt = Math.clamp((ws.heat01() - 0.28f) / 0.72f, 0.0f, 1.0f) * 0.85f;
+			WeaponShaderBridge.addHeatPlumeWorld(
+				viewProj, viewRotationMatrix,
+				mp[0] - cam.x, mp[1] - cam.y, mp[2] - cam.z,
+				barrelInt
+			);
+		}
 	}
 
 	/**
