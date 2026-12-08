@@ -29,6 +29,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.ItemStack;
 
 /**
  * Interactive 3D blister pack screen ({@code analgin_blister} / {@code charcoal_blister}):
@@ -48,7 +49,7 @@ public final class BlisterPackScreen extends Screen {
 		private final int itemSlot;
 		private final String itemId;
 		private final int totalCells;
-		private final int availableMask;
+		private int availableMask;
 		private int selectedMask;
 		private boolean committed;
 		private final Consumer<ClientMessage> sender;
@@ -79,6 +80,21 @@ public final class BlisterPackScreen extends Screen {
 
 		public int totalCells() {
 			return totalCells;
+		}
+
+		public int availableMask() {
+			return availableMask;
+		}
+
+		public int selectedMask() {
+			return selectedMask;
+		}
+
+		/** Updates live available cells from authoritative inventory sync and drops stale selection bits. */
+		public void syncAvailableMask(int freshMask) {
+			int validBits = (1 << totalCells) - 1;
+			this.availableMask = freshMask & validBits;
+			this.selectedMask &= this.availableMask;
 		}
 
 		public boolean isCellAvailable(int idx) {
@@ -148,8 +164,30 @@ public final class BlisterPackScreen extends Screen {
 	}
 
 	/**
+	 * Builds consumed-cell bone motions for any blister pack given its live available bitmask:
+	 * consumed pills vanish ({@code scale = 0}), domes crush ({@code scaleY = 0.45}), foil peels ({@code 120°}).
+	 */
+	public static Map<String, BoneMotion> buildConsumedBlisterBoneMotions(String itemId, int availableMask) {
+		int totalCells = MedicalAssetRegistry.ID_ANALGIN_BLISTER.equals(itemId) ? 6
+			: (MedicalAssetRegistry.ID_CHARCOAL_BLISTER.equals(itemId) ? 4 : 0);
+		if (totalCells == 0) {
+			return Map.of();
+		}
+		Map<String, BoneMotion> out = new LinkedHashMap<>();
+		for (int i = 0; i < totalCells; i++) {
+			if ((availableMask & (1 << i)) == 0) {
+				int n = i + 1;
+				out.put("pill_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+				out.put("dome_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, 0.45f, 1.0f));
+				out.put("foil_tear_" + n, new BoneMotion(0.0f, 0.0f, 0.0f, (float) Math.toRadians(120.0f), 0.0f, 0.0f));
+			}
+		}
+		return out;
+	}
+
+	/**
 	 * Builds per-cell 3D blister motions: consumed pills vanish with crushed domes and peeled foil;
-	 * selected pills pop cleanly out of their domes; hovered available pills lift slightly.
+	 * selected pills pop up out of their domes and vanish into the hand; hovered available pills lift slightly.
 	 */
 	public static Map<String, BoneMotion> buildBlisterBoneMotions(
 		BlisterModel model,
@@ -172,15 +210,32 @@ public final class BlisterPackScreen extends Screen {
 				? Math.clamp(popAnim01[i], 0.0f, 1.0f)
 				: (model.isCellSelected(i) ? 1.0f : 0.0f);
 			if (rawPop > 0.001f) {
-				float ease = 1.0f - (1.0f - rawPop) * (1.0f - rawPop) * (1.0f - rawPop);
-				float sc = 1.0f + 0.12f * ease;
-				out.put("pill_" + n, new BoneMotion(
-					0.0f, 0.28f * ease, 0.0f,
-					(float) Math.toRadians(-10.0f * ease), 0.0f, (float) Math.toRadians(6.0f * ease),
-					sc, sc, sc
-				));
-				out.put("dome_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, 1.0f - 0.30f * ease, 1.0f));
-				out.put("foil_tear_" + n, new BoneMotion(0.0f, 0.0f, 0.0f, (float) Math.toRadians(55.0f * ease), 0.0f, 0.0f));
+				if (rawPop >= 0.99f) {
+					out.put("pill_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+					out.put("dome_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, 0.45f, 1.0f));
+					out.put("foil_tear_" + n, new BoneMotion(0.0f, 0.0f, 0.0f, (float) Math.toRadians(120.0f), 0.0f, 0.0f));
+				} else if (rawPop < 0.55f) {
+					float p = rawPop / 0.55f;
+					float ease = 1.0f - (1.0f - p) * (1.0f - p);
+					float sc = 1.0f + 0.08f * ease;
+					out.put("pill_" + n, new BoneMotion(
+						0.0f, 0.52f * ease, 0.0f,
+						(float) Math.toRadians(-14.0f * ease), 0.0f, (float) Math.toRadians(8.0f * ease),
+						sc, sc, sc
+					));
+					out.put("dome_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, 1.0f - 0.35f * ease, 1.0f));
+					out.put("foil_tear_" + n, new BoneMotion(0.0f, 0.0f, 0.0f, (float) Math.toRadians(85.0f * ease), 0.0f, 0.0f));
+				} else {
+					float q = (rawPop - 0.55f) / 0.45f;
+					float sc = Math.max(0.0f, 1.0f - q) * 1.08f;
+					out.put("pill_" + n, new BoneMotion(
+						0.0f, 0.52f + 0.36f * q, 0.0f,
+						(float) Math.toRadians(-14.0f - 18.0f * q), 0.0f, (float) Math.toRadians(8.0f + 12.0f * q),
+						sc, sc, sc
+					));
+					out.put("dome_" + n, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, 0.65f - 0.20f * q, 1.0f));
+					out.put("foil_tear_" + n, new BoneMotion(0.0f, 0.0f, 0.0f, (float) Math.toRadians(85.0f + 35.0f * q), 0.0f, 0.0f));
+				}
 			} else if (i == hoveredCellIdx) {
 				out.put("pill_" + n, BoneMotion.ofTranslateScale(0.0f, 0.08f, 0.0f, 1.06f, 1.06f, 1.06f));
 			}
@@ -257,6 +312,13 @@ public final class BlisterPackScreen extends Screen {
 			if (Math.abs(target - cellPopAnim[i]) < 0.02f) {
 				cellPopAnim[i] = target;
 			}
+		}
+		if (this.minecraft != null && this.minecraft.player != null) {
+			ItemStack slotStack = this.minecraft.player.getInventory().getItem(itemSlot);
+			int liveMask = Sector0ClientMod.medicalClientState().resolveBlisterMask(
+				itemSlot, slotStack, System.currentTimeMillis()
+			);
+			model.syncAvailableMask(liveMask);
 		}
 		MedicalSessionAck ack = Sector0ClientMod.medicalClientState().activeSessionAck().orElse(null);
 		if (ack != null && ack.sessionId() > 0 && model.sessionId() <= 0) {
@@ -408,10 +470,18 @@ public final class BlisterPackScreen extends Screen {
 			return true;
 		}
 		if (mx >= takeBtnX && mx <= takeBtnX + takeBtnW && my >= takeBtnY && my <= takeBtnY + takeBtnH) {
+			int poppedMask = model.selectedMask();
+			int remainingMask = model.availableMask() & ~poppedMask;
 			if (model.commitSwallowOnFaceClick()) {
+				int stackCount = (this.minecraft != null && this.minecraft.player != null)
+					? this.minecraft.player.getInventory().getItem(itemSlot).getCount()
+					: 1;
+				Sector0ClientMod.medicalClientState().recordOptimisticBlisterMask(
+					itemSlot, itemId, remainingMask, stackCount, System.currentTimeMillis()
+				);
 				MedicalAudioController.playTactileFx(MedicalAudioController.FX_PILL_SWALLOW, 0.78f, 1.0f);
 				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted("blister");
-				Sector0ClientMod.medicalUseAnimController().triggerPills(itemId);
+				Sector0ClientMod.medicalUseAnimController().triggerPills(itemId, poppedMask, remainingMask);
 				if (this.minecraft != null) {
 					this.minecraft.gui.setScreen(null);
 				}

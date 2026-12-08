@@ -4,6 +4,7 @@ import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.state.ClientWorldState;
 import java.util.List;
 import net.minecraft.client.Minecraft;
@@ -90,8 +91,56 @@ public final class MedicalAudioController {
 		float safeAdren = Float.isFinite(adrenalineS) ? Math.max(0.0f, adrenalineS) : 0.0f;
 
 		float missingFrac = 1.0f - (safeHp / safeMax);
-		float bpm = 65.0f + missingFrac * 52.0f + safePain * 18.0f + (safeAdren > 0.0f ? 28.0f : 0.0f);
+		float bpm = 65.0f + missingFrac * 52.0f + safePain * 18.0f;
+		if (safeAdren > 0.0f) {
+			float adrenBpm = 116.0f + missingFrac * 20.0f + safePain * 10.0f;
+			bpm = Math.max(bpm + 28.0f, adrenBpm);
+		}
 		return Math.clamp(bpm, 65.0f, 145.0f);
+	}
+
+	/**
+	 * World sound volume gain under Adrenaline ({@code 1.0 -> 0.70}) and Morphine ({@code 1.0 -> 0.72}).
+	 */
+	public static float computeDrugVolumeMultiplier(float adren01, float morph01) {
+		float a = Float.isFinite(adren01) ? Math.clamp(adren01, 0.0f, 1.0f) : 0.0f;
+		float m = Float.isFinite(morph01) ? Math.clamp(morph01, 0.0f, 1.0f) : 0.0f;
+		if (a <= 0.01f && m <= 0.01f) {
+			return 1.0f;
+		}
+		return Math.clamp((1.0f - 0.30f * a) * (1.0f - 0.28f * m), 0.45f, 1.0f);
+	}
+
+	/**
+	 * World sound pitch warp: slow woozy downward drift under Morphine, taut micro-shift under Adrenaline.
+	 */
+	public static float computeDrugPitchMultiplier(float adren01, float morph01, float timeSec) {
+		float a = Float.isFinite(adren01) ? Math.clamp(adren01, 0.0f, 1.0f) : 0.0f;
+		float m = Float.isFinite(morph01) ? Math.clamp(morph01, 0.0f, 1.0f) : 0.0f;
+		float safeT = Float.isFinite(timeSec) ? timeSec : 0.0f;
+		if (m > 0.05f) {
+			float drift = (float) Math.sin(safeT * 1.35) * 0.045f * m;
+			return Math.clamp(1.0f - 0.16f * m + drift, 0.5f, 2.0f);
+		}
+		if (a > 0.05f) {
+			return Math.clamp(1.0f - 0.03f * a, 0.5f, 2.0f);
+		}
+		return 1.0f;
+	}
+
+	/**
+	 * OpenAL EFX {@code AL_LOWPASS_GAINHF} target: {@code 1.0 -> 0.44} under Adrenaline,
+	 * {@code 1.0 -> 0.22} under Morphine, returning {@code 1.0} when inactive.
+	 */
+	public static float computeDrugLowPassGainHf(float adren01, float morph01) {
+		float a = Float.isFinite(adren01) ? Math.clamp(adren01, 0.0f, 1.0f) : 0.0f;
+		float m = Float.isFinite(morph01) ? Math.clamp(morph01, 0.0f, 1.0f) : 0.0f;
+		if (a <= 0.01f && m <= 0.01f) {
+			return 1.0f;
+		}
+		float adrenHf = 1.0f - 0.56f * a;
+		float morphHf = 1.0f - 0.78f * m;
+		return Math.clamp(Math.min(adrenHf, morphHf), 0.15f, 1.0f);
 	}
 
 	public static void playTactileFx(SoundEvent event, float volume, float pitch) {
@@ -113,6 +162,7 @@ public final class MedicalAudioController {
 			return;
 		}
 		MedicalDetailedState det = worldState.localDetailedMedical().orElse(null);
+		MedicalShaderBridge.stepDrugRampsIfStale(det, 0.05f);
 		if (det == null || det.lifeState() == LifeStateKind.DEAD) {
 			return;
 		}
@@ -138,13 +188,20 @@ public final class MedicalAudioController {
 		float maxHp = MedicalClientState.totalMaxHp(det.zones());
 		float hpFrac = totalHp / Math.max(1.0f, maxHp);
 		float pain = Float.isFinite(det.effectivePain01()) ? Math.clamp(det.effectivePain01(), 0.0f, 1.0f) : 0.0f;
-		if (hpFrac < 0.70f || pain >= 0.38f || det.adrenalineS() > 0.0f || det.lifeState() == LifeStateKind.DOWNED) {
+		boolean adrenActive = det.adrenalineS() > 0.0f;
+		boolean morphineActive = det.painkillerS() > 0.0f
+			&& det.painkillerStrength() >= MedicalShaderBridge.MORPHINE_STRENGTH_THRESHOLD;
+		if (hpFrac < 0.70f || pain >= 0.38f || adrenActive || det.lifeState() == LifeStateKind.DOWNED) {
 			float bpm = computeHeartbeatBpm(totalHp, maxHp, pain, det.adrenalineS());
-			float intervalS = Math.max(0.42f, 60.0f / bpm * 2.0f);
+			float intervalS = adrenActive
+				? Math.max(0.46f, 60.0f / bpm)
+				: Math.max(0.42f, 60.0f / bpm * 2.0f);
 			heartbeatTimerS += dt;
 			if (heartbeatTimerS >= intervalS) {
 				heartbeatTimerS = 0.0f;
-				float vol = Math.clamp((1.0f - hpFrac) * 0.72f + pain * 0.34f + (det.adrenalineS() > 0.0f ? 0.35f : 0.0f), 0.22f, 0.88f);
+				float vol = adrenActive
+					? Math.clamp(0.72f + (1.0f - hpFrac) * 0.14f + pain * 0.08f, 0.72f, 0.90f)
+					: Math.clamp((1.0f - hpFrac) * 0.72f + pain * 0.34f, 0.22f, 0.88f);
 				float pitch = Math.clamp(0.85f + (bpm - 65.0f) / 160.0f, 0.85f, 1.35f);
 				playTactileFx(VOICE_HEARTBEAT, vol, pitch);
 			}
@@ -152,14 +209,20 @@ public final class MedicalAudioController {
 			heartbeatTimerS = 0.0f;
 		}
 
-		// 3) Ragged heavy breathing when injured, in pain, dehydrated, or exhausted
+		// 3) Ragged heavy breathing when injured/exhausted, or slow narcotic exhale under Morphine
 		if (hpFrac < 0.65f || pain >= 0.35f || det.energy() < 25.0f || det.hydration() < 25.0f) {
 			breathTimerS += dt;
 			float breathInterval = Math.clamp(3.1f - pain * 0.7f, 2.2f, 3.1f);
 			if (breathTimerS >= breathInterval) {
 				breathTimerS = 0.0f;
 				float bVol = Math.clamp((0.48f + pain * 0.28f + (1.0f - hpFrac) * 0.22f) * duck, 0.45f, 0.88f);
-				playTactileFx(VOICE_HEAVY_BREATH, bVol, 1.0f);
+				playTactileFx(VOICE_HEAVY_BREATH, bVol, morphineActive && !adrenActive ? 0.86f : 1.0f);
+			}
+		} else if (morphineActive && !adrenActive) {
+			breathTimerS += dt;
+			if (breathTimerS >= 5.2f) {
+				breathTimerS = 0.0f;
+				playTactileFx(VOICE_HEAVY_BREATH, 0.26f * duck, 0.78f);
 			}
 		} else {
 			breathTimerS = 0.0f;

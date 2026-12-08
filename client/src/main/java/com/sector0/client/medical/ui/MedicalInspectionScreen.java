@@ -605,13 +605,20 @@ public final class MedicalInspectionScreen extends Screen {
 		}
 		float eased = UavWorkbenchScreen.easeOutBack(dragPullProgress01);
 		float scale = 0.36f + (1.0f - 0.36f) * eased;
+		int blisterMask = -1;
+		if (MedicalAssetRegistry.isBlisterItem(drag.itemId()) && this.minecraft != null && this.minecraft.player != null) {
+			blisterMask = Sector0ClientMod.medicalClientState().resolveBlisterMask(
+				drag.slot(), this.minecraft.player.getInventory().getItem(drag.slot()), System.currentTimeMillis()
+			);
+		}
 		return new DraggedMedicalPose(
 			drag.itemId(),
 			(float) dragMouseX,
 			(float) dragMouseY,
 			scale,
 			pendulumRollDeg,
-			pendulumPitchDeg
+			pendulumPitchDeg,
+			blisterMask
 		);
 	}
 
@@ -897,7 +904,9 @@ public final class MedicalInspectionScreen extends Screen {
 			}
 			int mask = 0b0011_1111;
 			if (this.minecraft != null && this.minecraft.player != null) {
-				mask = MedicalAssetRegistry.readBlisterMask(this.minecraft.player.getInventory().getItem(entry.slot()));
+				mask = Sector0ClientMod.medicalClientState().resolveBlisterMask(
+					entry.slot(), this.minecraft.player.getInventory().getItem(entry.slot()), System.currentTimeMillis()
+				);
 			}
 			tray.clearDrag();
 			if (this.minecraft != null) {

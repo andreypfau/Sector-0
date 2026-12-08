@@ -5,6 +5,7 @@
 	"client": [
 		"AvatarRendererMixin",
 		"CameraMixin",
+		"ChannelMixin",
 		"EntityCollisionMixin",
 		"EntityRenderDispatcherMixin",
 		"FogRendererMixin",

@@ -44,6 +44,7 @@ import com.sector0.client.protocol.Sector0Messages.WeaponBulletBounce;
 import com.sector0.client.protocol.Sector0Messages.WeaponBulletImpact;
 import com.sector0.client.protocol.Sector0Messages.WeaponShotBroadcast;
 import com.sector0.client.radio.RadioClientState;
+import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveProjectile;
@@ -90,6 +91,14 @@ import net.minecraft.world.phys.Vec3;
  * RPM-crossfaded AGT1500 turbine loops, track clatter, turret traverse servo, and blowout fire.
  */
 public final class Sector0AudioEngine {
+	/**
+	 * Duck interface implemented by {@code ChannelMixin} on {@code com.mojang.blaze3d.audio.Channel}
+	 * to control per-source OpenAL EFX low-pass filtering ({@code 1.0f} = bypass).
+	 */
+	public interface LowPassFilterAccess {
+		void sector0$setLowPass(float gainHf);
+	}
+
 	public static final float SPEED_OF_SOUND_MPS = 343.0f;
 	public static final float SOUND_DELAY_THRESHOLD_M = 30.0f;
 	public static final float TURRET_TRAVERSE_THRESHOLD_RAD_S = 0.06f;
@@ -681,6 +690,13 @@ public final class Sector0AudioEngine {
 
 	public float effectiveWorldDuckGain() {
 		float base = computeWorldDuckGain(concussionAudioMixer.worldDuckGain(), uavCameraState.isActive());
+		float drugIntensity = Math.max(
+			MedicalShaderBridge.adrenalineIntensity01(),
+			MedicalShaderBridge.morphineIntensity01()
+		);
+		if (drugIntensity > 0.01f) {
+			base *= (1.0f - 0.15f * drugIntensity);
+		}
 		long nowMs = System.currentTimeMillis();
 		if (earFlinchUntilMs != Long.MIN_VALUE && nowMs < earFlinchUntilMs) {
 			return base * 0.55f;

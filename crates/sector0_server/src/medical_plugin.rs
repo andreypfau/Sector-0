@@ -1398,9 +1398,12 @@ fn process_medical_client_packets(
                 };
 
                 // Validate available item charges before committing step.
+                // Blister packs consume real cells even in Creative so pills visibly disappear.
                 let sender_creative = is_invulnerable_gamemode(sender_gm);
                 let expected_id = crate::medical_items::med_item_id_from_kind(active_sess.item);
-                let avail_charges = if sender_creative {
+                let enforce_slot_charges =
+                    !sender_creative || step_kind == StepCommitKind::BlisterTake;
+                let avail_charges = if !enforce_slot_charges {
                     u16::MAX
                 } else {
                     sender_slots
@@ -1449,7 +1452,7 @@ fn process_medical_client_packets(
                                 consume_charges
                             }
                         };
-                        if !sender_creative && charges_needed > avail_charges {
+                        if enforce_slot_charges && charges_needed > avail_charges {
                             let _ = runtime.ledger.release_medic(sender_net_id);
                             if runtime.clear_peer_visual(sender_net_id)
                                 && let Ok((_, _, _, s_tf, _, _, s_med, s_posture, _, _)) =
@@ -1480,7 +1483,8 @@ fn process_medical_client_packets(
                             );
                             continue;
                         }
-                        if !sender_creative && charges_needed > 0 {
+                        let should_consume_charges = charges_needed > 0 && enforce_slot_charges;
+                        if should_consume_charges {
                             let Ok((_, _, gm_ref, s_tf, _, _, s_med, s_posture, _, slots_ref)) =
                                 players.get(sender_entity)
                             else {
@@ -2417,7 +2421,19 @@ pub(crate) fn step_medical_simulation(
         &mut players
     {
         if is_invulnerable_gamemode(gm) {
-            let healthy = PlayerMedicalState::new();
+            let mut healthy = PlayerMedicalState::new();
+            // Preserve & tick active pharma buffs (Adrenaline / Morphine / Analgin) in Creative
+            // so players can still experience drug sensory FX while remaining invulnerable.
+            let prev_adren = (med.0.meta.adrenaline_s - FIXED_TICK_DT_S).max(0.0);
+            let prev_pk = (med.0.meta.painkiller_s - FIXED_TICK_DT_S).max(0.0);
+            healthy.meta.adrenaline_s = prev_adren;
+            healthy.meta.painkiller_s = prev_pk;
+            healthy.meta.painkiller_strength = if prev_pk > 0.0 {
+                med.0.meta.painkiller_strength
+            } else {
+                0.0
+            };
+            healthy.recompute_modifiers();
             if med.0 != healthy || *posture != PlayerPostureState::Normal {
                 med.0 = healthy;
                 *posture = PlayerPostureState::Normal;

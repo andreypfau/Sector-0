@@ -28,7 +28,13 @@ void main() {
     float tintScale = clamp(MedFx1.z, 0.0, 1.0);
     float t = MedFx1.w;
 
-    // 1) Vestibular nausea UV sway when overdosed/sick.
+    vec2 centered = texCoord - vec2(0.5);
+    float aspect = OutSize.x / max(OutSize.y, 1.0);
+    float rad = length(centered * vec2(min(aspect, 1.45), 1.0));
+    // Analgin sits at pk ~= 0.78 (morph == 0.0); Morphine ramps 0.78 -> 0.95 (morph -> 1.0).
+    float morph = smoothstep(0.84, 0.94, pk);
+
+    // 1) Vestibular nausea UV sway & hypnotic Morphine slow screen swim.
     vec2 uv = texCoord;
     if (nausea > 0.01) {
         vec2 sway = vec2(
@@ -37,12 +43,21 @@ void main() {
         ) * nausea;
         uv = clamp(uv + sway, 0.002, 0.998);
     }
+    if (morph > 0.005) {
+        // Gentle multi-frequency UV wave attenuated near dead-center so crosshair stays usable.
+        float centerAtten = mix(0.28, 1.0, smoothstep(0.04, 0.34, rad));
+        vec2 morphSwim = vec2(
+            sin(uv.y * 5.2 + t * 1.15) * 0.0028 + cos(uv.x * 3.1 - t * 0.72) * 0.0018,
+            cos(uv.x * 4.7 + t * 0.92) * 0.0024 + sin(uv.y * 2.9 + t * 0.65) * 0.0016
+        ) * morph * centerAtten;
+        uv = clamp(uv + morphSwim, 0.002, 0.998);
+    }
 
     vec4 baseSample = texture(InSampler, uv);
     vec3 col = baseSample.rgb;
 
     // 2) Tarkov painkiller / adrenaline unsharp-mask clarity + faint micro-grain.
-    float sharpStrength = clamp(pk * 0.42 + adren * 0.25, 0.0, 0.55);
+    float sharpStrength = clamp(pk * 0.42 * (1.0 - 0.55 * morph) + adren * 0.42, 0.0, 0.62);
     if (sharpStrength > 0.01) {
         vec2 px = 1.0 / max(InSize, vec2(1.0));
         vec3 blur = (
@@ -52,13 +67,12 @@ void main() {
             texture(InSampler, clamp(uv - vec2(0.0, px.y), 0.002, 0.998)).rgb
         ) * 0.25;
         col = clamp(col + (col - blur) * sharpStrength, 0.0, 1.0);
-        float grain = fract(sin(dot(texCoord * InSize + vec2(t * 37.0, t * 17.0), vec2(12.9898, 78.233))) * 43758.5453);
-        col += (grain - 0.5) * (0.025 * pk * tintScale);
+        float grainWeight = 0.025 * pk * (1.0 - 0.85 * morph) * tintScale;
+        if (grainWeight > 0.001) {
+            float grain = fract(sin(dot(texCoord * InSize + vec2(t * 37.0, t * 17.0), vec2(12.9898, 78.233))) * 43758.5453);
+            col += (grain - 0.5) * grainWeight;
+        }
     }
-
-    vec2 centered = texCoord - vec2(0.5);
-    float aspect = OutSize.x / max(OutSize.y, 1.0);
-    float rad = length(centered * vec2(min(aspect, 1.45), 1.0));
 
     // 3) Visceral unsuppressed pain peripheral throb, edge blur & chromatic ache (suppressed by Analgin/Morphine!).
     if (pain > 0.02) {
@@ -101,13 +115,60 @@ void main() {
         col = mix(col, vec3(0.24, 0.34, 0.12), edgeMask);
     }
 
-    // 6) Adrenaline cool cyan-white micro-edge focus.
-    if (adren > 0.01) {
-        float edgeMask = smoothstep(0.35, 0.82, rad) * adren * 0.16 * tintScale;
-        col = mix(col, col * vec3(0.92, 0.98, 1.06) + vec3(0.03, 0.06, 0.08), edgeMask);
+    // 6) Morphine dreamy radial chromatic aberration, golden-amber narcotic haze & soft warm edge bloom.
+    if (morph > 0.005) {
+        vec2 radDir = rad > 0.001 ? normalize(centered) : vec2(0.0);
+        float caAmt = morph * smoothstep(0.06, 0.75, rad) * 0.0042 * tintScale;
+        float rM = texture(InSampler, clamp(uv + radDir * caAmt, 0.002, 0.998)).r;
+        float bM = texture(InSampler, clamp(uv - radDir * caAmt, 0.002, 0.998)).b;
+        col = mix(col, vec3(rM, col.g, bM), clamp(morph * 0.68 * tintScale, 0.0, 0.68));
+
+        vec2 haloOff = vec2(0.0045, 0.0045 * aspect) * (0.65 + 0.35 * sin(t * 0.85));
+        vec3 haze = (
+            texture(InSampler, clamp(uv + vec2(haloOff.x, 0.0), 0.002, 0.998)).rgb +
+            texture(InSampler, clamp(uv - vec2(haloOff.x, 0.0), 0.002, 0.998)).rgb +
+            texture(InSampler, clamp(uv + vec2(0.0, haloOff.y), 0.002, 0.998)).rgb +
+            texture(InSampler, clamp(uv - vec2(0.0, haloOff.y), 0.002, 0.998)).rgb
+        ) * 0.25;
+        float edgeBloom = smoothstep(0.18, 0.85, rad);
+        vec3 warmHaze = haze * vec3(1.10, 1.01, 0.86) + vec3(0.035, 0.022, 0.006);
+        col = mix(col, warmHaze, morph * (0.14 + 0.22 * edgeBloom) * tintScale);
+
+        vec3 amberGrade = col * vec3(1.06, 1.01, 0.90) + vec3(0.024, 0.015, 0.003);
+        col = mix(col, amberGrade, morph * 0.42 * tintScale);
+
+        float warmRim = smoothstep(0.30, 0.86, rad) * morph * 0.22 * tintScale;
+        col = mix(col, max(col, vec3(0.32, 0.22, 0.09)) + vec3(0.06, 0.04, 0.012), warmRim);
     }
 
-    // 7) Progressive FOV tunnel vision vignette (persists under FLIR/NVG for clear trauma readability).
+    // 7) Adrenaline hyper-alert cool-steel color grade + rhythmic ~116 BPM lub-dub heartbeat edge vignette.
+    if (adren > 0.01) {
+        // Double-thump heartbeat (s1^6 + 0.55 * s2^8) without pow(0.0, ...) driver edge cases.
+        float s1 = max(0.0, sin(t * 6.07));
+        float s2 = max(0.0, sin(t * 6.07 - 0.55));
+        float s1_2 = s1 * s1;
+        float s2_2 = s2 * s2;
+        float s2_4 = s2_2 * s2_2;
+        float beat = clamp(s1_2 * s1_2 * s1_2 + 0.55 * s2_4 * s2_4, 0.0, 1.0);
+
+        // ~28% desaturation + crisp contrast S-curve + cool steel-cyan/teal shadows.
+        float aLuma = dot(col, vec3(0.299, 0.587, 0.114));
+        vec3 steelCol = mix(col, vec3(aLuma), 0.28 * adren * tintScale);
+        vec3 sCurve = steelCol * steelCol * (3.0 - 2.0 * steelCol);
+        steelCol = mix(steelCol, sCurve, 0.32 * adren * tintScale);
+        float shadowW = clamp(1.0 - aLuma * 1.15, 0.0, 1.0);
+        vec3 coolGrade = steelCol * vec3(0.84, 1.00, 1.15) + vec3(0.00, 0.028, 0.052) * shadowW;
+        col = mix(col, coolGrade, adren * (0.82 + 0.14 * beat) * tintScale);
+
+        // Rhythmic cold-tinted tunnel focus vignette breathing with each heartbeat.
+        float pulseInner = mix(0.45, 0.32, adren * (0.55 + 0.45 * beat));
+        float pulseOuter = mix(0.90, 0.75, adren * (0.50 + 0.50 * beat));
+        float edgeMask = smoothstep(pulseInner, pulseOuter, rad) * adren;
+        col *= 1.0 - edgeMask * (0.34 + 0.20 * beat);
+        col = mix(col, vec3(0.05, 0.16, 0.24), edgeMask * (0.28 + 0.20 * beat) * tintScale);
+    }
+
+    // 8) Progressive FOV tunnel vision vignette (persists under FLIR/NVG for clear trauma readability).
     if (tunnel > 0.01) {
         float innerR = mix(0.48, 0.20, tunnel);
         float outerR = mix(0.92, 0.66, tunnel);

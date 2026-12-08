@@ -244,6 +244,12 @@ public final class MedicalAssetRegistry {
 		return itemId != null && PROVISION_IDS.contains(itemId);
 	}
 
+	public static boolean isDrinkProvision(String itemId) {
+		return ID_CANTEEN_WATER.equals(itemId)
+			|| ID_WATER_BOTTLE.equals(itemId)
+			|| ID_ENERGY_DRINK.equals(itemId);
+	}
+
 	public static boolean isMedicalOrProvision(String itemId) {
 		return isMedicalItem(itemId) || isProvisionItem(itemId);
 	}
@@ -260,7 +266,30 @@ public final class MedicalAssetRegistry {
 	 * Returns {@code true} for semi-transparent glass/plastic shells rendered in a second pass after opaque interior bones.
 	 */
 	public static boolean isTranslucentMedicalBone(String boneName) {
-		return boneName != null && ("barrel_glass".equals(boneName) || boneName.startsWith("dome_"));
+		return boneName != null
+			&& ("barrel_glass".equals(boneName) || "bottle_glass".equals(boneName) || boneName.startsWith("dome_"));
+	}
+
+	/**
+	 * Builds shared per-cell bone overrides hiding every consumed pill cell in a blister pack
+	 * ({@code pill_k} hidden, {@code dome_k} crushed to {@code scaleY = 0.42}, {@code foil_tear_k} peeled {@code 120°}).
+	 */
+	public static Map<String, BoneMotion> buildBlisterStateBoneMotions(String itemId, int availableMask) {
+		int totalCells = ID_ANALGIN_BLISTER.equals(itemId) ? 6 : (ID_CHARCOAL_BLISTER.equals(itemId) ? 4 : 0);
+		if (totalCells == 0) {
+			return Map.of();
+		}
+		Map<String, BoneMotion> out = new LinkedHashMap<>();
+		float foilPeeledRad = (float) Math.toRadians(120.0f);
+		for (int i = 0; i < totalCells; i++) {
+			if ((availableMask & (1 << i)) == 0) {
+				int k = i + 1;
+				out.put("pill_" + k, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+				out.put("dome_" + k, BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, 0.42f, 1.0f));
+				out.put("foil_tear_" + k, new BoneMotion(0.0f, 0.0f, 0.0f, foilPeeledRad, 0.0f, 0.0f));
+			}
+		}
+		return out;
 	}
 
 	public static int defaultInitialCharges(String itemId) {

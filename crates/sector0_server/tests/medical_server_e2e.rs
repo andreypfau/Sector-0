@@ -90,7 +90,9 @@ use sector0_server::Sector0ServerPlugin;
 use sector0_server::equipment_items::EquipmentRequestSource;
 use sector0_server::intel_plugin::TEAM_FRIENDLY;
 use sector0_server::medical_items::{
-    ITEM_ID_ASEPTIC_BANDAGE, ITEM_ID_FIELD_PLASTER, give_full_medkit, read_slot_medical_item,
+    ITEM_ID_ADRENALINE_SYRINGE, ITEM_ID_ANALGIN_BLISTER, ITEM_ID_ASEPTIC_BANDAGE,
+    ITEM_ID_FIELD_PLASTER, give_full_medkit, read_blister_mask_from_custom_data,
+    read_slot_medical_item,
 };
 use sector0_server::medical_plugin::{
     ACK_ACCEPTED, ACK_CANCELLED, ACK_COMPLETED, PlayerCorpseEntity, PlayerMedical,
@@ -989,5 +991,146 @@ fn fall_damage_over_8_5_mps_fractures_legs_and_sprinting_blacked_leg_drains_hp()
     assert!(
         hp_after_sprint < hp_before_sprint - 1.0,
         "sprinting on blacked 0 HP leg must drain body HP (before={hp_before_sprint}, after={hp_after_sprint})"
+    );
+}
+
+#[test]
+fn creative_blister_consumes_exact_pills_and_preserves_pharma_effects() {
+    let mut server = TestServer::start();
+    let (alice, alice_sess) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0.0, -60.0, 2.0));
+    server.give_medkit(alice);
+
+    // Switch Alice to Creative mode so invulnerable player path is exercised end-to-end.
+    {
+        let world = server.dim_world();
+        if let Some(mut gm) = world.get_mut::<PlayerGameMode>(alice) {
+            gm.0 = GameMode::Creative;
+        }
+    }
+    server.ticks_all(2);
+
+    let (blister_slot, init_pills) = server
+        .find_med_slot(alice, ITEM_ID_ANALGIN_BLISTER)
+        .expect("analgin blister in inventory");
+    assert_eq!(init_pills, 6);
+
+    // Open Analgin blister session and pop cells #1 and #3 (bits 0 and 2 -> mask 0b0000_0101) quickly (100 ms)!
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+            action: 2,
+            target_kind: 0,
+            target_id: player_network_id(alice_sess) as u32,
+            zone: ProtoBodyZone::Head,
+            wound_id: 0,
+            item_slot: blister_slot,
+            item_id: ITEM_ID_ANALGIN_BLISTER.to_owned(),
+        }),
+    );
+    let pkts = server.ticks_all(2);
+    let session_id = decode_for_session(&pkts, alice_sess)
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::MedicalSessionAck(ack) if ack.status == ACK_ACCEPTED => {
+                Some(ack.session_id)
+            }
+            _ => None,
+        })
+        .expect("blister session accepted");
+
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
+            session_id,
+            step_kind: 8, // BlisterTake
+            step_index: 1,
+            param_u8: 0x80 | 0b0000_0101,
+            zone: ProtoBodyZone::Head,
+            wound_id: 0,
+        }),
+    );
+    let pkts = server.ticks_all(3);
+    let msgs = decode_for_session(&pkts, alice_sess);
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, ServerMessage::MedicalSessionAck(a) if a.status == ACK_COMPLETED)),
+        "fast Creative blister take must complete"
+    );
+
+    // Blister pack in Creative must now have 4 pills left and exact bitmask 0b0011_1010!
+    let (_, after_pills) = server
+        .find_med_slot(alice, ITEM_ID_ANALGIN_BLISTER)
+        .expect("remaining analgin blister");
+    assert_eq!(after_pills, 4);
+    let after_mask = server
+        .dim_world()
+        .run_system_once(
+            move |q: Query<&Slots, With<Player>>, cd: Query<&CustomData>| {
+                let slots = q.get(alice).unwrap();
+                let ent = slots.get(usize::from(blister_slot)).unwrap();
+                read_blister_mask_from_custom_data(cd.get(ent).unwrap())
+            },
+        )
+        .unwrap();
+    assert_eq!(after_mask, Some(0b0011_1010));
+
+    // Analgin painkiller timer must survive Creative mode invulnerability ticks!
+    let med_after_pills = server
+        .dim_world()
+        .get::<PlayerMedical>(alice)
+        .unwrap()
+        .0
+        .clone();
+    assert!(med_after_pills.meta.painkiller_s > 60.0);
+    assert!((med_after_pills.meta.painkiller_strength - 0.78).abs() < 1e-3);
+
+    // Inject Adrenaline syringe in Creative and verify adrenaline_s survives ticks!
+    let (adr_slot, _) = server
+        .find_med_slot(alice, ITEM_ID_ADRENALINE_SYRINGE)
+        .expect("adrenaline syringe in inventory");
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+            action: 2,
+            target_kind: 0,
+            target_id: player_network_id(alice_sess) as u32,
+            zone: ProtoBodyZone::LeftArm,
+            wound_id: 0,
+            item_slot: adr_slot,
+            item_id: ITEM_ID_ADRENALINE_SYRINGE.to_owned(),
+        }),
+    );
+    let pkts = server.ticks_all(2);
+    let adr_session = decode_for_session(&pkts, alice_sess)
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::MedicalSessionAck(ack) if ack.status == ACK_ACCEPTED => {
+                Some(ack.session_id)
+            }
+            _ => None,
+        })
+        .expect("adrenaline session accepted");
+    server.send_sector0(
+        alice_sess,
+        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
+            session_id: adr_session,
+            step_kind: 9, // SyringeInject
+            step_index: 1,
+            param_u8: 50,
+            zone: ProtoBodyZone::LeftArm,
+            wound_id: 0,
+        }),
+    );
+    server.ticks_all(10);
+    let med_after_adr = server
+        .dim_world()
+        .get::<PlayerMedical>(alice)
+        .unwrap()
+        .0
+        .clone();
+    assert!(
+        med_after_adr.meta.adrenaline_s > 20.0,
+        "Creative mode must preserve active adrenaline_s (got {})",
+        med_after_adr.meta.adrenaline_s
     );
 }

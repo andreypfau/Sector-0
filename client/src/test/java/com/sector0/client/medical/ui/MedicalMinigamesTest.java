@@ -363,6 +363,62 @@ final class MedicalMinigamesTest {
 		assertTrue(resolved.containsKey("dome_1"), "crushed dome must remain visible");
 	}
 
+	@Test
+	void blister_selected_pill_pops_and_vanishes_and_sync_updates_mask_with_optimistic_rtt_cache() {
+		MedicalAssetRegistry reg = new MedicalAssetRegistry();
+		MedicalModelAssets analgin = reg.getMedical(MedicalAssetRegistry.ID_ANALGIN_BLISTER);
+		BlisterPackScreen.BlisterModel model = new BlisterPackScreen.BlisterModel(
+			8, 2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_1111, msg -> {}
+		);
+		assertTrue(model.toggleCell(1)); // pill_2
+
+		// Mid-pop: pill_2 rises out of its dome before shrinking away.
+		float[] midPop = new float[] {0.0f, 0.30f, 0.0f, 0.0f, 0.0f, 0.0f};
+		Map<String, BoneMotion> midMotions = BlisterPackScreen.buildBlisterBoneMotions(model, -1, midPop);
+		assertTrue(midMotions.get("pill_2").dy() > 0.2f);
+		assertTrue(midMotions.get("pill_2").scaleX() > 0.5f);
+
+		// End-pop: selected pill_2 visibly vanishes (scale=0 -> omitted), dome crushes, foil peels.
+		float[] fullPop = new float[] {0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+		Map<String, BoneMotion> doneMotions = BlisterPackScreen.buildBlisterBoneMotions(model, -1, fullPop);
+		assertEquals(0.0f, doneMotions.get("pill_2").scaleX(), 1e-6f);
+		assertEquals(0.45f, doneMotions.get("dome_2").scaleY(), 1e-4f);
+		assertTrue(doneMotions.get("foil_tear_2").rotXRad() > 1.5f);
+		Map<String, Matrix4f> resolved = EquipmentWorldRenderer.resolveEquipmentBones(
+			analgin.geo(), analgin.unitsPerMeter(), doneMotions
+		);
+		assertFalse(resolved.containsKey("pill_2"), "selected popped pill must vanish cleanly from 3D blister");
+		assertTrue(resolved.containsKey("dome_2"), "dome hitbox must stay clickable for undo");
+
+		// Live inventory sync strips consumed cells from both availableMask and selectedMask.
+		assertTrue(model.toggleCell(3)); // pill_4
+		model.syncAvailableMask(0b0011_1101); // cell 1 now consumed by server
+		assertFalse(model.isCellAvailable(1));
+		assertFalse(model.isCellSelected(1));
+		assertTrue(model.isCellSelected(3));
+
+		// Shared consumed-cell bone motion builder for dragged 3D items hides missing pills.
+		Map<String, BoneMotion> consumed = BlisterPackScreen.buildConsumedBlisterBoneMotions(
+			MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_1010
+		);
+		assertEquals(0.0f, consumed.get("pill_1").scaleX(), 1e-6f);
+		assertEquals(0.0f, consumed.get("pill_3").scaleX(), 1e-6f);
+		assertFalse(consumed.containsKey("pill_2"));
+
+		// Optimistic RTT mask cache masks stale server slot briefly, then clears on sync, stack change, or expiry.
+		MedicalClientState state = new MedicalClientState();
+		state.recordOptimisticBlisterMask(2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_1010, 2, 1000L);
+		assertEquals(0b0011_1010, state.resolveBlisterMaskRaw(2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_1111, 2, 1100L));
+		// Once server catches up with updated mask, cache clears cleanly.
+		assertEquals(0b0011_1010, state.resolveBlisterMaskRaw(2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_1010, 2, 1200L));
+		// Stack count drop (e.g. fresh blister from stack of 2 -> 1) never masks the fresh blister.
+		state.recordOptimisticBlisterMask(2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0, 2, 2000L);
+		assertEquals(0b0011_1111, state.resolveBlisterMaskRaw(2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_1111, 1, 2100L));
+		// Expiry after 2 s reverts cleanly to live stack mask.
+		state.recordOptimisticBlisterMask(2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_0000, 1, 3000L);
+		assertEquals(0b0011_1111, state.resolveBlisterMaskRaw(2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_1111, 1, 5100L));
+	}
+
 	private static void assertDistinctBlisterCellRects(MedicalModelAssets assets, int expectedCells) {
 		Set<String> domeNames = new HashSet<>(expectedCells);
 		for (int i = 1; i <= expectedCells; i++) {

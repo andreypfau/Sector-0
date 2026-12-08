@@ -908,15 +908,22 @@ public final class EquipmentWorldRenderer {
 		}
 		var useAnim = Sector0ClientMod.medicalUseAnimController();
 		useAnim.stepFrame();
+		var provCtrl = Sector0ClientMod.provisionLoopController();
+		if (provCtrl.isActive()) {
+			long frameNs = Sector0WorldRenderer.frameTimeNs();
+			provCtrl.stepRenderFrame(frameNs != 0L ? frameNs : System.nanoTime());
+		}
 		boolean activeMedUseAnim = useAnim.isActive()
 			&& MedicalAssetRegistry.isMedicalOrProvision(useAnim.itemId());
+		boolean activeProvAnim = !activeMedUseAnim && provCtrl.isActive()
+			&& MedicalAssetRegistry.isProvisionItem(provCtrl.itemId());
 		String rawMainId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
 		String rawOffId = EquipmentAssetRegistry.resolveHeldItemId(offStack).orElse(null);
 		String mainId = EquipmentAssetRegistry.isSector0ItemId(rawMainId) ? rawMainId : null;
 		String offId = EquipmentAssetRegistry.isSector0ItemId(rawOffId) ? rawOffId : null;
 		boolean hasMedMain = MedicalAssetRegistry.isMedicalOrProvision(rawMainId);
 		boolean hasMedOff = MedicalAssetRegistry.isMedicalOrProvision(rawOffId);
-		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !activeMedUseAnim) {
+		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !activeMedUseAnim && !activeProvAnim) {
 			if (mainStack.isEmpty() && offStack.isEmpty()
 				&& trySubmitUnarmedProneCrawlHands(partialTicks, poseStack, collector, playerState, fph)) {
 				return;
@@ -956,9 +963,20 @@ public final class EquipmentWorldRenderer {
 		}
 
 		if (activeMedUseAnim) {
+			ItemStack animStack = useAnim.itemId().equals(rawMainId) ? mainStack
+				: (useAnim.itemId().equals(rawOffId) ? offStack : ItemStack.EMPTY);
 			submitFirstPersonMedicalHand(
 				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				avatarState.mainArm, useAnim.itemId(), 0.0f, 0.0f, nowMs
+				avatarState.mainArm, useAnim.itemId(), animStack, 0.0f, 0.0f, nowMs
+			);
+			poseStack.popPose();
+			return;
+		}
+		if (activeProvAnim) {
+			ItemStack provStack = provCtrl.itemId().equals(rawMainId) ? mainStack : ItemStack.EMPTY;
+			submitFirstPersonProvision(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+				avatarState.mainArm, provCtrl.itemId(), provStack, provCtrl, nowMs
 			);
 			poseStack.popPose();
 			return;
@@ -975,7 +993,7 @@ public final class EquipmentWorldRenderer {
 			} else if (hasMedMain) {
 				submitFirstPersonMedicalHand(
 					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-					avatarState.mainArm, rawMainId, equipProgress, swing, nowMs
+					avatarState.mainArm, rawMainId, mainStack, equipProgress, swing, nowMs
 				);
 			}
 		}
@@ -990,7 +1008,7 @@ public final class EquipmentWorldRenderer {
 			} else if (hasMedOff) {
 				submitFirstPersonMedicalHand(
 					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-					avatarState.mainArm.getOpposite(), rawOffId, equipProgress, swing, nowMs
+					avatarState.mainArm.getOpposite(), rawOffId, offStack, equipProgress, swing, nowMs
 				);
 			}
 		}
@@ -1549,15 +1567,16 @@ public final class EquipmentWorldRenderer {
 		boolean renderedRightMed = rightId == null && MedicalAssetRegistry.isMedicalOrProvision(rawRightId);
 		boolean renderedLeftMed = leftId == null && MedicalAssetRegistry.isMedicalOrProvision(rawLeftId);
 		if (renderedRightMed) {
-			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.RIGHT, rawRightId, peerAnim, nowMs);
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.RIGHT, rawRightId, state.rightHandItemStack, peerAnim, nowMs);
 		}
 		if (renderedLeftMed) {
-			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.LEFT, rawLeftId, peerAnim, nowMs);
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.LEFT, rawLeftId, state.leftHandItemStack, peerAnim, nowMs);
 		}
 		if (!renderedRightMed && !renderedLeftMed && rightId == null && leftId == null
 			&& peerAnim != MedicalClientState.ANIM_NONE
 			&& MedicalAssetRegistry.isMedicalOrProvision(peerMed.heldItemId())) {
-			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, state.mainArm, peerMed.heldItemId(), peerAnim, nowMs);
+			ItemStack peerStack = state.mainArm == HumanoidArm.RIGHT ? state.rightHandItemStack : state.leftHandItemStack;
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, state.mainArm, peerMed.heldItemId(), peerStack, peerAnim, nowMs);
 		}
 
 		if (rightId != null) {
@@ -1790,6 +1809,35 @@ public final class EquipmentWorldRenderer {
 		poseStack.popPose();
 	}
 
+	private static float firstPersonMedicalScale(String itemId) {
+		return switch (itemId) {
+			case MedicalAssetRegistry.ID_ADRENALINE_SYRINGE, MedicalAssetRegistry.ID_MORPHINE_SYRINGE -> 1.18f;
+			case MedicalAssetRegistry.ID_FIELD_PLASTER, MedicalAssetRegistry.ID_ANALGIN_BLISTER,
+				MedicalAssetRegistry.ID_CHARCOAL_BLISTER -> 1.15f;
+			case MedicalAssetRegistry.ID_ASEPTIC_BANDAGE, MedicalAssetRegistry.ID_TOURNIQUET_CAT -> 1.05f;
+			case MedicalAssetRegistry.ID_IFAK_MEDKIT, MedicalAssetRegistry.ID_CMS_KIT -> 0.80f;
+			case MedicalAssetRegistry.ID_ALU_SPLINT -> 0.78f;
+			case MedicalAssetRegistry.ID_CANTEEN_WATER -> 1.02f;
+			case MedicalAssetRegistry.ID_WATER_BOTTLE -> 0.96f;
+			case MedicalAssetRegistry.ID_ENERGY_DRINK, MedicalAssetRegistry.ID_TUSHONKA_CAN -> 1.04f;
+			case MedicalAssetRegistry.ID_MRE_RATION -> 0.90f;
+			case MedicalAssetRegistry.ID_RATION_BAR -> 1.12f;
+			default -> 0.92f;
+		};
+	}
+
+	private static float firstPersonMedicalBasePitchDeg(String itemId) {
+		return switch (itemId) {
+			case MedicalAssetRegistry.ID_FIELD_PLASTER, MedicalAssetRegistry.ID_ANALGIN_BLISTER,
+				MedicalAssetRegistry.ID_CHARCOAL_BLISTER -> -34.0f;
+			case MedicalAssetRegistry.ID_RATION_BAR -> -28.0f;
+			case MedicalAssetRegistry.ID_ADRENALINE_SYRINGE, MedicalAssetRegistry.ID_MORPHINE_SYRINGE -> -18.0f;
+			case MedicalAssetRegistry.ID_TUSHONKA_CAN -> -10.0f;
+			case MedicalAssetRegistry.ID_MRE_RATION -> -6.0f;
+			default -> -8.0f;
+		};
+	}
+
 	private static void submitFirstPersonMedicalHand(
 		PoseStack poseStack,
 		SubmitNodeCollector collector,
@@ -1799,6 +1847,7 @@ public final class EquipmentWorldRenderer {
 		int packedLight,
 		HumanoidArm arm,
 		String itemId,
+		ItemStack stack,
 		float equipProgress,
 		float swingProgress,
 		long nowMs
@@ -1816,10 +1865,13 @@ public final class EquipmentWorldRenderer {
 			return;
 		}
 		ProvisionLoopController prov = Sector0ClientMod.provisionLoopController();
-		boolean activeProv = !activeUse && prov.isActive() && itemId.equals(prov.itemId());
-		boolean isDrink = MedicalAssetRegistry.ID_WATER_BOTTLE.equals(itemId)
-			|| MedicalAssetRegistry.ID_CANTEEN_WATER.equals(itemId)
-			|| MedicalAssetRegistry.ID_ENERGY_DRINK.equals(itemId);
+		if (!activeUse && prov.isActive() && itemId.equals(prov.itemId())) {
+			submitFirstPersonProvision(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+				arm, itemId, stack, prov, nowMs
+			);
+			return;
+		}
 
 		FirstPersonHandOffset off;
 		String clipName;
@@ -1828,10 +1880,6 @@ public final class EquipmentWorldRenderer {
 			off = MedicalPoseAnimator.computeFirstPersonUseOffset(useAnim.kind(), useAnim.progress01());
 			clipName = useAnim.activeClipName();
 			animTime = useAnim.elapsedS();
-		} else if (activeProv) {
-			off = MedicalPoseAnimator.computeFirstPersonProvisionOffset(prov.phase(), prov.phaseTimeS(), isDrink);
-			clipName = prov.activeClipName();
-			animTime = prov.phaseTimeS();
 		} else {
 			off = FirstPersonHandOffset.ZERO;
 			clipName = "idle";
@@ -1841,7 +1889,33 @@ public final class EquipmentWorldRenderer {
 		if (med.animations().findClip(clipName).isEmpty()) {
 			clipName = "idle";
 		}
-		Map<String, BoneMotion> motions = med.animations().sampleAll(clipName, animTime);
+		Map<String, BoneMotion> motions = new LinkedHashMap<>(med.animations().sampleAll(clipName, animTime));
+		if (MedicalAssetRegistry.isBlisterItem(itemId)) {
+			int stackMask = -1;
+			if (stack != null && !stack.isEmpty()) {
+				Minecraft mc = Minecraft.getInstance();
+				int slot = (mc != null && mc.player != null) ? mc.player.getInventory().getSelectedSlot() : -1;
+				stackMask = slot >= 0
+					? Sector0ClientMod.medicalClientState().resolveBlisterMask(slot, stack, nowMs)
+					: MedicalAssetRegistry.readBlisterMask(stack);
+			}
+			if (activeUse && useAnim.kind() == MedicalPoseAnimator.FirstPersonUseAnimController.Kind.PILL_SWALLOW) {
+				int remMask = useAnim.remainingBlisterMask() >= 0
+					? (stackMask >= 0 ? (stackMask & useAnim.remainingBlisterMask()) : useAnim.remainingBlisterMask())
+					: (stackMask >= 0 ? stackMask : Byte.toUnsignedInt(MedicalAssetRegistry.defaultBlisterMask(itemId)));
+				if (useAnim.poppedBlisterMask() != 0) {
+					motions = new LinkedHashMap<>(MedicalPoseAnimator.computeBlisterPopBoneMotions(
+						itemId, useAnim.poppedBlisterMask(), remMask, useAnim.progress01()
+					));
+				} else {
+					motions.putAll(MedicalAssetRegistry.buildBlisterStateBoneMotions(itemId, remMask));
+				}
+			} else if (stackMask >= 0) {
+				motions.putAll(MedicalAssetRegistry.buildBlisterStateBoneMotions(itemId, stackMask));
+			}
+		} else if (MedicalAssetRegistry.isProvisionItem(itemId)) {
+			applyProvisionStateBoneMotions(motions, itemId, stack, -1, ProvisionLoopController.Phase.IDLE, 0.0f);
+		}
 		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
 
 		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
@@ -1856,22 +1930,8 @@ public final class EquipmentWorldRenderer {
 			off.dy() * 0.65f, -off.dx() * 0.55f
 		);
 
-		// Center & normalize item scale so syringes, blisters, plasters, bandages, and kits sit prominently in 1P hand.
-		float scale = switch (itemId) {
-			case MedicalAssetRegistry.ID_ADRENALINE_SYRINGE, MedicalAssetRegistry.ID_MORPHINE_SYRINGE -> 1.18f;
-			case MedicalAssetRegistry.ID_FIELD_PLASTER, MedicalAssetRegistry.ID_ANALGIN_BLISTER,
-				MedicalAssetRegistry.ID_CHARCOAL_BLISTER -> 1.15f;
-			case MedicalAssetRegistry.ID_ASEPTIC_BANDAGE, MedicalAssetRegistry.ID_TOURNIQUET_CAT -> 1.05f;
-			case MedicalAssetRegistry.ID_IFAK_MEDKIT, MedicalAssetRegistry.ID_CMS_KIT -> 0.80f;
-			case MedicalAssetRegistry.ID_ALU_SPLINT -> 0.78f;
-			default -> 0.92f;
-		};
-		float extraPitchDeg = switch (itemId) {
-			case MedicalAssetRegistry.ID_FIELD_PLASTER, MedicalAssetRegistry.ID_ANALGIN_BLISTER,
-				MedicalAssetRegistry.ID_CHARCOAL_BLISTER -> -34.0f;
-			case MedicalAssetRegistry.ID_ADRENALINE_SYRINGE, MedicalAssetRegistry.ID_MORPHINE_SYRINGE -> -18.0f;
-			default -> -8.0f;
-		};
+		float scale = firstPersonMedicalScale(itemId);
+		float extraPitchDeg = firstPersonMedicalBasePitchDeg(itemId);
 		float idleBreatheY = (float) Math.sin(((nowMs & 0xFFFFFL) * 0.001) * 1.9) * 0.006f;
 
 		poseStack.pushPose();
@@ -1886,6 +1946,331 @@ public final class EquipmentWorldRenderer {
 		poseStack.scale(scale, scale, scale);
 		submitMedicalGeoModel(poseStack, collector, med, boneMats, packedLight);
 		poseStack.popPose();
+	}
+
+	/**
+	 * Tarkov-style articulated dual-arm 1st-person eating &amp; drinking renderer for all 6 provisions.
+	 * Drives child bones directly from each provision's real Bedrock {@code .animation.json} clip
+	 * while tracking moving caps, tabs, tear strips, pull rings, wrappers, and spoons via 2-point arm IK.
+	 */
+	private static void submitFirstPersonProvision(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		HumanoidArm arm,
+		String itemId,
+		ItemStack stack,
+		ProvisionLoopController prov,
+		long nowMs
+	) {
+		MedicalModelAssets med = Sector0ClientMod.medicalAssetRegistry().tryGetByItemId(itemId).orElse(null);
+		if (med == null) {
+			return;
+		}
+		ProvisionLoopController.Phase phase = prov.phase();
+		float animTime = prov.renderPhaseTimeS();
+		float phaseDur = Math.max(0.05f, prov.currentPhaseDurationS());
+		float u = Math.clamp(animTime / phaseDur, 0.0f, 1.0f);
+
+		String clipName = prov.activeClipName();
+		Map<String, BoneMotion> motions = new LinkedHashMap<>();
+		if (med.animations().findClip(clipName).isPresent()) {
+			motions.putAll(med.animations().sampleAll(clipName, animTime));
+		}
+		// Drive 1P framing exclusively from computeFirstPersonProvisionOffset so root tracks never double-tilt or clip near-plane.
+		motions.remove("root");
+		applyProvisionStateBoneMotions(motions, itemId, stack, prov.localRemainingCharges(), phase, u);
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
+
+		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+		FirstPersonHandOffset off = MedicalPoseAnimator.computeFirstPersonProvisionOffset(itemId, phase, animTime);
+		float scale = firstPersonMedicalScale(itemId);
+		float extraPitchDeg = firstPersonMedicalBasePitchDeg(itemId);
+		float idleBreatheY = (float) Math.sin(((nowMs & 0xFFFFFL) * 0.001) * 1.9) * 0.004f;
+
+		float itemX = sideSign * (0.28f + off.dx());
+		float itemY = -0.44f + idleBreatheY + off.dy();
+		float itemZ = -0.68f + off.dz();
+		float itemYawDeg = sideSign * -24.0f + 180.0f + sideSign * off.yawDeg();
+		float itemPitchDeg = extraPitchDeg + off.pitchDeg();
+		float itemRollDeg = sideSign * -10.0f + sideSign * off.rollDeg();
+
+		Matrix4f itemCamMat = new Matrix4f()
+			.translate(itemX, itemY, itemZ)
+			.rotateY((float) Math.toRadians(itemYawDeg))
+			.rotateX((float) Math.toRadians(itemPitchDeg))
+			.rotateZ((float) Math.toRadians(itemRollDeg))
+			.scale(scale, scale, scale);
+
+		// Main arm firmly grips the provision body from lower-right at natural Tarkov depth.
+		Vector3f mainShoulder = new Vector3f(sideSign * 0.74f, -0.82f, -0.34f);
+		Vector3f mainFallback = new Vector3f(itemX + sideSign * 0.06f, itemY + 0.02f, itemZ + 0.02f);
+		Vector3f mainFist = switch (itemId) {
+			case MedicalAssetRegistry.ID_CANTEEN_WATER ->
+				resolveBonePointInCamSpace(itemCamMat, boneMats, "body_olive", sideSign * 1.25f, 1.45f, 0.25f, mainFallback);
+			case MedicalAssetRegistry.ID_WATER_BOTTLE ->
+				resolveBonePointInCamSpace(itemCamMat, boneMats, "bottle_glass", sideSign * 0.95f, 1.75f, 0.25f, mainFallback);
+			case MedicalAssetRegistry.ID_ENERGY_DRINK ->
+				resolveBonePointInCamSpace(itemCamMat, boneMats, "can_body", sideSign * 0.85f, 1.75f, 0.25f, mainFallback);
+			case MedicalAssetRegistry.ID_MRE_RATION ->
+				resolveBonePointInCamSpace(itemCamMat, boneMats, "pouch_body", sideSign * 1.65f, 1.85f, 0.30f, mainFallback);
+			case MedicalAssetRegistry.ID_TUSHONKA_CAN ->
+				resolveBonePointInCamSpace(itemCamMat, boneMats, "can_body", sideSign * 1.25f, 1.15f, 0.25f, mainFallback);
+			case MedicalAssetRegistry.ID_RATION_BAR ->
+				resolveBonePointInCamSpace(itemCamMat, boneMats, "wrapper_base", sideSign * 0.55f, 0.15f, 1.35f, mainFallback);
+			default -> mainFallback;
+		};
+		mainFist.add(sideSign * 0.032f, -0.042f, 0.024f);
+		submitFirstPersonMedicalArmBetween(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+			mainShoulder, mainFist, sideSign * 14.0f, 0.48f, arm == HumanoidArm.RIGHT
+		);
+
+		// Articulated off-arm choreography entering cleanly from lower-left without blocking crosshair.
+		Vector3f offShoulder = new Vector3f(-sideSign * 0.76f, -0.80f, -0.38f);
+		Vector3f offRest = new Vector3f(-sideSign * 0.62f, -0.96f, -0.46f);
+		Vector3f offHoldLow = new Vector3f(-sideSign * 0.34f, -0.58f, -0.60f);
+		Vector3f offFist = new Vector3f(offRest);
+		float offTwistDeg = -sideSign * 16.0f;
+
+		switch (itemId) {
+			case MedicalAssetRegistry.ID_WATER_BOTTLE -> {
+				Vector3f capWait = new Vector3f(-sideSign * 0.32f, -0.58f + (float) Math.sin(u * Math.PI * 2.0) * 0.010f, -0.60f);
+				if (phase == ProvisionLoopController.Phase.OPENING) {
+					Vector3f capPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "cap", 0.0f, 5.88f, 0.0f, offHoldLow);
+					capPos.add(-sideSign * 0.028f, -0.024f, 0.018f);
+					float enter = smoothstep01(u / 0.22f);
+					float stow = smoothstep01((u - 0.80f) / 0.20f);
+					offFist = lerpVec(lerpVec(offRest, capPos, enter), capWait, stow);
+					offTwistDeg = -sideSign * (14.0f + 26.0f * (float) Math.sin(u * Math.PI * 3.5) * smoothstep01((u - 0.14f) / 0.18f) * (1.0f - stow));
+				} else if (phase == ProvisionLoopController.Phase.CONSUMING) {
+					offFist = capWait;
+				} else if (phase == ProvisionLoopController.Phase.CLOSING) {
+					Vector3f capPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "cap", 0.0f, 5.88f, 0.0f, offHoldLow);
+					capPos.add(-sideSign * 0.028f, -0.024f, 0.018f);
+					float enterC = smoothstep01(u / 0.18f);
+					float exitC = smoothstep01((u - 0.68f) / 0.32f);
+					offFist = lerpVec(lerpVec(capWait, capPos, enterC), offRest, exitC);
+					offTwistDeg = -sideSign * (14.0f - 25.0f * (float) Math.sin(u * Math.PI * 3.5) * (1.0f - exitC));
+				}
+			}
+			case MedicalAssetRegistry.ID_CANTEEN_WATER -> {
+				Vector3f cradlePos = resolveBonePointInCamSpace(itemCamMat, boneMats, "body_olive", -sideSign * 1.45f, 0.85f, 0.25f, offHoldLow);
+				cradlePos.add(-sideSign * 0.026f, -0.030f, 0.018f);
+				if (phase == ProvisionLoopController.Phase.OPENING) {
+					Vector3f capPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "cap", 0.0f, 4.92f, 0.0f, offHoldLow);
+					capPos.add(-sideSign * 0.026f, -0.022f, 0.018f);
+					float enter = smoothstep01(u / 0.20f);
+					float release = smoothstep01((u - 0.70f) / 0.30f);
+					offFist = lerpVec(lerpVec(offRest, capPos, enter), cradlePos, release);
+					offTwistDeg = -sideSign * (16.0f + 26.0f * (float) Math.sin(u * Math.PI * 3.5) * (1.0f - release));
+				} else if (phase == ProvisionLoopController.Phase.CONSUMING) {
+					offFist = cradlePos;
+					offTwistDeg = -sideSign * 18.0f;
+				} else if (phase == ProvisionLoopController.Phase.CLOSING) {
+					Vector3f capPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "cap", 0.0f, 4.92f, 0.0f, offHoldLow);
+					capPos.add(-sideSign * 0.026f, -0.022f, 0.018f);
+					float reach = smoothstep01(u / 0.22f);
+					float exitC = smoothstep01((u - 0.68f) / 0.32f);
+					offFist = lerpVec(lerpVec(cradlePos, capPos, reach), offRest, exitC);
+					offTwistDeg = -sideSign * (16.0f - 24.0f * (float) Math.sin(u * Math.PI * 3.5) * (1.0f - exitC));
+				}
+			}
+			case MedicalAssetRegistry.ID_ENERGY_DRINK -> {
+				if (phase == ProvisionLoopController.Phase.OPENING) {
+					Vector3f tabPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "tab_lever", 0.0f, 4.98f, 0.35f, offHoldLow);
+					tabPos.add(-sideSign * 0.024f, -0.022f, 0.018f);
+					float enter = smoothstep01(u / 0.22f);
+					float exit = smoothstep01((u - 0.64f) / 0.36f);
+					offFist = lerpVec(lerpVec(offRest, tabPos, enter), offRest, exit);
+					offTwistDeg = -sideSign * (24.0f - 18.0f * smoothstep01((u - 0.24f) / 0.36f));
+				}
+			}
+			case MedicalAssetRegistry.ID_MRE_RATION -> {
+				if (phase == ProvisionLoopController.Phase.OPENING) {
+					Vector3f stripPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "tear_strip", sideSign * 0.90f, 5.72f, -0.15f, offHoldLow);
+					stripPos.add(-sideSign * 0.032f, -0.026f, 0.016f);
+					float enter = smoothstep01(u / 0.18f);
+					float discard = smoothstep01((u - 0.84f) / 0.16f);
+					offFist = lerpVec(lerpVec(offRest, stripPos, enter), offHoldLow, discard);
+					offTwistDeg = -sideSign * (12.0f + 22.0f * smoothstep01((u - 0.18f) / 0.62f));
+				} else if (phase == ProvisionLoopController.Phase.CONSUMING) {
+					Vector3f spoonHandle = resolveBonePointInCamSpace(itemCamMat, boneMats, "spoon", -0.62f, 3.85f, 0.0f, offHoldLow);
+					spoonHandle.add(-sideSign * 0.032f, -0.032f, 0.012f);
+					spoonHandle.y = Math.min(spoonHandle.y, -0.18f);
+					spoonHandle.z = Math.min(spoonHandle.z, -0.46f);
+					if (prov.portionsCommitted() == 0 && u < 0.14f) {
+						offFist = lerpVec(offHoldLow, spoonHandle, smoothstep01(u / 0.14f));
+					} else {
+						offFist = spoonHandle;
+					}
+					offTwistDeg = -sideSign * (18.0f + 14.0f * (float) Math.sin(u * Math.PI));
+				} else if (phase == ProvisionLoopController.Phase.CLOSING) {
+					Vector3f foldPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "pouch_body", -sideSign * 0.35f, 4.95f, -0.25f, offHoldLow);
+					foldPos.add(-sideSign * 0.028f, -0.026f, 0.016f);
+					float enterC = smoothstep01(u / 0.20f);
+					float exitC = smoothstep01((u - 0.62f) / 0.38f);
+					offFist = lerpVec(lerpVec(offHoldLow, foldPos, enterC), offRest, exitC);
+					offTwistDeg = -sideSign * 26.0f;
+				}
+			}
+			case MedicalAssetRegistry.ID_TUSHONKA_CAN -> {
+				if (phase == ProvisionLoopController.Phase.OPENING) {
+					Vector3f ringPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "pull_ring", 0.0f, 3.12f, 0.10f, offHoldLow);
+					ringPos.add(-sideSign * 0.030f, -0.024f, 0.016f);
+					float enter = smoothstep01(u / 0.18f);
+					float release = smoothstep01((u - 0.84f) / 0.16f);
+					offFist = lerpVec(lerpVec(offRest, ringPos, enter), offHoldLow, release);
+					offTwistDeg = -sideSign * (10.0f + 24.0f * smoothstep01((u - 0.22f) / 0.58f));
+				} else if (phase == ProvisionLoopController.Phase.CONSUMING) {
+					Vector3f spoonHandle = resolveBonePointInCamSpace(itemCamMat, boneMats, "spoon", 0.0f, 2.75f, 1.80f, offHoldLow);
+					spoonHandle.add(-sideSign * 0.032f, -0.032f, 0.012f);
+					spoonHandle.y = Math.min(spoonHandle.y, -0.18f);
+					spoonHandle.z = Math.min(spoonHandle.z, -0.46f);
+					if (prov.portionsCommitted() == 0 && u < 0.14f) {
+						offFist = lerpVec(offHoldLow, spoonHandle, smoothstep01(u / 0.14f));
+					} else {
+						offFist = spoonHandle;
+					}
+					offTwistDeg = -sideSign * (16.0f + 16.0f * (float) Math.sin(u * Math.PI));
+				} else if (phase == ProvisionLoopController.Phase.CLOSING) {
+					offFist = lerpVec(offHoldLow, offRest, smoothstep01(u / 0.65f));
+				}
+			}
+			case MedicalAssetRegistry.ID_RATION_BAR -> {
+				if (phase == ProvisionLoopController.Phase.OPENING) {
+					Vector3f wrapPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "wrapper_top", 0.0f, 0.45f, -1.25f, offHoldLow);
+					wrapPos.add(-sideSign * 0.026f, -0.024f, 0.016f);
+					float enter = smoothstep01(u / 0.22f);
+					float exit = smoothstep01((u - 0.78f) / 0.22f);
+					offFist = lerpVec(lerpVec(offRest, wrapPos, enter), offRest, exit);
+					offTwistDeg = -sideSign * (14.0f + 18.0f * smoothstep01((u - 0.22f) / 0.55f));
+				}
+			}
+			default -> {
+			}
+		}
+
+		if (offFist.y > -0.92f) {
+			submitFirstPersonMedicalArmBetween(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+				offShoulder, offFist, offTwistDeg, 0.46f, arm.getOpposite() == HumanoidArm.RIGHT
+			);
+		}
+
+		poseStack.pushPose();
+		poseStack.translate(itemX, itemY, itemZ);
+		poseStack.rotateDegrees(Axis.YP, itemYawDeg);
+		poseStack.rotateDegrees(Axis.XP, itemPitchDeg);
+		poseStack.rotateDegrees(Axis.ZP, itemRollDeg);
+		poseStack.scale(scale, scale, scale);
+		submitMedicalGeoModel(poseStack, collector, med, boneMats, packedLight);
+		poseStack.popPose();
+	}
+
+	private static void applyProvisionStateBoneMotions(
+		Map<String, BoneMotion> motions,
+		String itemId,
+		ItemStack stack,
+		int optimisticRemainingCharges,
+		ProvisionLoopController.Phase phase,
+		float phaseProgress01
+	) {
+		int maxCharges = Math.max(1, stack != null && !stack.isEmpty()
+			? MedicalAssetRegistry.readMaxCharges(stack)
+			: MedicalAssetRegistry.defaultInitialCharges(itemId));
+		int curCharges = optimisticRemainingCharges >= 0
+			? optimisticRemainingCharges
+			: (stack != null && !stack.isEmpty() ? MedicalAssetRegistry.readCharges(stack) : maxCharges);
+		curCharges = Math.clamp(curCharges, 0, maxCharges);
+
+		float baseFill = (float) curCharges / maxCharges;
+		float fill01 = baseFill;
+		if (phase == ProvisionLoopController.Phase.CONSUMING) {
+			float drainU = smoothstep01((phaseProgress01 - 0.25f) / 0.57f);
+			fill01 = Mth.lerp(drainU, baseFill, Math.max(0.0f, (curCharges - 1.0f) / maxCharges));
+		}
+
+		switch (itemId) {
+			case MedicalAssetRegistry.ID_WATER_BOTTLE -> {
+				float ly = fill01 <= 0.02f ? 0.0f : Math.max(0.08f, fill01);
+				motions.put("liquid_lvl", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, ly, 1.0f));
+			}
+			case MedicalAssetRegistry.ID_ENERGY_DRINK -> {
+				if (phase == ProvisionLoopController.Phase.CLOSING) {
+					motions.put("tab_lever", new BoneMotion(0.0f, 0.0f, 0.0f, (float) Math.toRadians(12.0f), 0.0f, 0.0f));
+				}
+			}
+			case MedicalAssetRegistry.ID_MRE_RATION -> {
+				if (phase == ProvisionLoopController.Phase.OPENING || phase == ProvisionLoopController.Phase.CLOSING) {
+					motions.put("spoon", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+				}
+				if (phase == ProvisionLoopController.Phase.CLOSING && curCharges == 0) {
+					motions.put("food_chunk", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+				}
+			}
+			case MedicalAssetRegistry.ID_TUSHONKA_CAN -> {
+				float my = fill01 <= 0.02f ? 0.0f : Math.max(0.12f, fill01);
+				motions.put("meat_level", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, my, 1.0f));
+				if (phase != ProvisionLoopController.Phase.CONSUMING) {
+					motions.put("spoon", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+				}
+				if (phase == ProvisionLoopController.Phase.CLOSING) {
+					float openRad = (float) Math.toRadians(105.0f);
+					motions.put("lid", new BoneMotion(0.0f, 0.0f, 0.0f, openRad, 0.0f, 0.0f));
+					motions.put("pull_ring", new BoneMotion(0.0f, 1.85f, 2.35f, openRad, 0.0f, 0.0f));
+				}
+			}
+			case MedicalAssetRegistry.ID_RATION_BAR -> {
+				if (phase == ProvisionLoopController.Phase.IDLE && curCharges <= 1) {
+					motions.put("bar_piece_1", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+				} else if (phase == ProvisionLoopController.Phase.CONSUMING && curCharges <= 1) {
+					motions.put("bar_piece_1", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+					if (phaseProgress01 >= 0.48f) {
+						motions.put("bar_piece_2", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+					}
+				} else if (phase == ProvisionLoopController.Phase.CLOSING) {
+					motions.put("wrapper_top", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+					motions.put("bar_piece_1", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+					if (curCharges == 0) {
+						motions.put("bar_piece_2", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+					}
+				}
+			}
+			default -> {
+			}
+		}
+	}
+
+	private static Vector3f resolveBonePointInCamSpace(
+		Matrix4f itemCamMat,
+		Map<String, Matrix4f> boneMats,
+		String boneName,
+		float gx,
+		float gy,
+		float gz,
+		Vector3f fallbackCamPos
+	) {
+		Matrix4f bm = boneMats != null ? boneMats.get(boneName) : null;
+		if (bm == null) {
+			return new Vector3f(fallbackCamPos);
+		}
+		Vector3f p = new Vector3f(gx, gy, gz);
+		bm.transformPosition(p);
+		itemCamMat.transformPosition(p);
+		return p.isFinite() ? p : new Vector3f(fallbackCamPos);
+	}
+
+	private static Vector3f lerpVec(Vector3f a, Vector3f b, float t) {
+		float c = Math.clamp(Float.isFinite(t) ? t : 0.0f, 0.0f, 1.0f);
+		return new Vector3f(
+			Mth.lerp(c, a.x, b.x),
+			Mth.lerp(c, a.y, b.y),
+			Mth.lerp(c, a.z, b.z)
+		);
 	}
 
 	/**
@@ -2227,6 +2612,7 @@ public final class EquipmentWorldRenderer {
 		AvatarRenderState state,
 		HumanoidArm arm,
 		String itemId,
+		ItemStack stack,
 		int peerAnimKind,
 		long nowMs
 	) {
@@ -2236,7 +2622,17 @@ public final class EquipmentWorldRenderer {
 		}
 		float animTime = (nowMs & 0xFFFFFL) * 0.001f;
 		String clip = pickMedicalClip(med, itemId, peerAnimKind);
-		Map<String, BoneMotion> motions = med.animations().sampleAll(clip, animTime);
+		Map<String, BoneMotion> motions = new LinkedHashMap<>(med.animations().sampleAll(clip, animTime));
+		if (MedicalAssetRegistry.isBlisterItem(itemId) && stack != null && !stack.isEmpty()) {
+			motions.putAll(MedicalAssetRegistry.buildBlisterStateBoneMotions(
+				itemId, MedicalAssetRegistry.readBlisterMask(stack)
+			));
+		} else if (MedicalAssetRegistry.isProvisionItem(itemId) && stack != null && !stack.isEmpty()) {
+			ProvisionLoopController.Phase peerPhase = peerAnimKind == MedicalClientState.ANIM_SELF_EAT_DRINK
+				? ProvisionLoopController.Phase.CONSUMING
+				: ProvisionLoopController.Phase.IDLE;
+			applyProvisionStateBoneMotions(motions, itemId, stack, -1, peerPhase, 0.25f);
+		}
 		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
 		poseStack.pushPose();
 		model.translateToHand(state, arm, poseStack);
@@ -2255,10 +2651,8 @@ public final class EquipmentWorldRenderer {
 		String preferred = switch (peerAnimKind) {
 			case MedicalClientState.ANIM_SELF_INJECT -> "uncap_inject";
 			case MedicalClientState.ANIM_SELF_EAT_DRINK ->
-				(MedicalAssetRegistry.ID_CANTEEN_WATER.equals(itemId) || MedicalAssetRegistry.ID_ENERGY_DRINK.equals(itemId))
-					? "drink"
-					: "eat";
-			case MedicalClientState.ANIM_SELF_PILLS -> "pop";
+				ProvisionLoopController.clipNameFor(itemId, ProvisionLoopController.Phase.CONSUMING);
+			case MedicalClientState.ANIM_SELF_PILLS -> "pop_cells";
 			default -> "use";
 		};
 		return med.animations().findClip(preferred).isPresent() ? preferred : "idle";

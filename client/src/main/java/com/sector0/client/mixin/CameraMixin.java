@@ -6,6 +6,7 @@ import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.OpticsState.FirstPersonOpticRole;
 import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.map.ArtilleryStrategicCamera;
+import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.OpticDef;
@@ -14,6 +15,7 @@ import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.render.InterpolationMath;
+import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
@@ -171,6 +173,9 @@ public abstract class CameraMixin {
 	@Unique
 	private float sector0$painWinceImpulse;
 
+	@Unique
+	private float sector0$smoothProvisionPitch;
+
 	@Inject(method = "tick()V", at = @At("TAIL"))
 	private void sector0$applyDownedCrawlEyeHeight(CallbackInfo ci) {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
@@ -243,6 +248,7 @@ public abstract class CameraMixin {
 				sector0$hasSmoothPivot = false;
 				sector0$wasInBoresightOptic = false;
 				sector0$wasInFirstPersonCab = false;
+				sector0$smoothProvisionPitch = 0.0f;
 				Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
 				ShakeOffset blastOverlay = Sector0ClientMod.cameraShake().sampleOperatorBlastOverlay(dtS);
 				float uavPitch = blastOverlay.isZero()
@@ -353,10 +359,10 @@ public abstract class CameraMixin {
 			} else if (effPain < 0.05f) {
 				sector0$painWinceImpulse = 0.0f;
 			}
+			float pTime = (float) ((frameNs & 0x3FFF_FFFF_FFFFL) * 1e-9);
 			float painTargetPitch = 0.0f;
 			float painTargetRoll = 0.0f;
 			if (!downedNow && effPain >= 0.20f) {
-				float pTime = (float) ((frameNs & 0x3FFF_FFFF_FFFFL) * 1e-9);
 				painTargetPitch = (float) Math.sin(pTime * 2.45f) * 0.48f * effPain + sector0$painWinceImpulse;
 				painTargetRoll = (float) Math.cos(pTime * 1.70f) * 0.85f * effPain + sector0$painWinceImpulse * 0.55f;
 			}
@@ -435,11 +441,42 @@ public abstract class CameraMixin {
 				double bobDz = -this.left.z * (double) onFootBobX + this.up.z * (double) onFootBobY;
 				this.setPosition(this.position.x + bobDx, this.position.y + bobDy, this.position.z + bobDz);
 			}
+			float adsT = ws.isHoldingFirearm() ? ws.adsProgress01() : 0.0f;
+			float adsDamp = 1.0f - adsT * 0.85f;
+			float adrenCam = MedicalShaderBridge.adrenalineIntensity01();
+			float morphCam = MedicalShaderBridge.morphineIntensity01();
+			float drugPitch = 0.0f;
+			float drugRoll = 0.0f;
+			if (!downedNow && morphCam > 0.005f) {
+				drugRoll += (float) Math.sin(pTime * 0.68) * 1.15f * morphCam * adsDamp;
+				drugPitch += (float) Math.cos(pTime * 0.51) * 0.60f * morphCam * adsDamp;
+			}
+			if (!downedNow && adrenCam > 0.005f) {
+				drugPitch += 0.18f * adrenCam * MedicalShaderBridge.adrenalineHeartbeatPulse01(pTime);
+			}
+			float provTargetPitch = 0.0f;
+			if (firstPersonCam && !downedNow) {
+				ProvisionLoopController prov = Sector0ClientMod.provisionLoopController();
+				if (prov.phase() == ProvisionLoopController.Phase.CONSUMING) {
+					float dur = Math.max(0.1f, prov.currentPhaseDurationS());
+					float u = Math.clamp(prov.renderPhaseTimeS() / dur, 0.0f, 1.0f);
+					if (prov.activeClipName().startsWith("drink")) {
+						provTargetPitch = u < 0.70f
+							? -2.5f * (float) Math.sin((u / 0.70f) * Math.PI)
+							: 1.5f * (float) Math.sin(((u - 0.70f) / 0.30f) * Math.PI);
+					} else {
+						provTargetPitch = (float) (Math.sin(u * Math.PI * 4.0) * 1.2 * Math.sin(u * Math.PI));
+					}
+				}
+			}
+			float provAlpha = dtS > 0.0f ? (1.0f - (float) Math.exp(-dtS / 0.08f)) : 1.0f;
+			sector0$smoothProvisionPitch += (provTargetPitch - sector0$smoothProvisionPitch) * provAlpha;
 			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch
-				+ onFootJumpLandPitch + adsSwayPitch + sector0$smoothPainPitch;
+				+ onFootJumpLandPitch + adsSwayPitch + sector0$smoothPainPitch
+				+ drugPitch + sector0$smoothProvisionPitch;
 			float totalYaw = onFootShake.yawDeg() + adsSwayYaw;
 			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + onFootBobRoll
-				+ sector0$smoothDownedRoll + sector0$smoothPainRoll;
+				+ sector0$smoothDownedRoll + sector0$smoothPainRoll + drugRoll;
 			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalYaw) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {
 				float viewYaw = this.entity.getViewYRot(partialTick);
 				float viewPitch = this.entity.getViewXRot(partialTick);
@@ -457,6 +494,7 @@ public abstract class CameraMixin {
 			}
 			return;
 		}
+		sector0$smoothProvisionPitch = 0.0f;
 		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
 		if (vehicle == null || vehicle.isKnockedOut()) {
 			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
@@ -773,6 +811,7 @@ public abstract class CameraMixin {
 		float baseFov = cir.getReturnValueF();
 		float outFov = baseFov;
 		boolean firstPersonOptic = false;
+		float adsT = 0.0f;
 		if (seated) {
 			OpticsState optics = Sector0ClientMod.opticsState();
 			if (optics.firstPersonOptics()) {
@@ -785,17 +824,31 @@ public abstract class CameraMixin {
 			}
 		} else {
 			WeaponClientState ws = Sector0ClientMod.weaponClientState();
-			float adsT = ws.adsProgress01();
-			if (ws.isHoldingFirearm() && adsT > 0.001f) {
+			adsT = ws.isHoldingFirearm() ? ws.adsProgress01() : 0.0f;
+			if (adsT > 0.001f) {
 				String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
 				float fovMult = Sector0ClientMod.weaponAssetRegistry().catalog().adsFovMult(opticId, ws.isBackupIronsActive());
 				float targetFov = baseFov * fovMult;
 				outFov = Math.clamp(baseFov + (targetFov - baseFov) * adsT, 12.0f, 170.0f);
 			}
 		}
+		float drugFovDelta = 0.0f;
+		if (!firstPersonOptic && adsT <= 0.001f) {
+			float adren = MedicalShaderBridge.adrenalineIntensity01();
+			float morph = MedicalShaderBridge.morphineIntensity01();
+			if (adren > 0.005f || morph > 0.005f) {
+				float tSec = (float) ((System.nanoTime() & 0x3FFF_FFFF_FFFFL) * 1e-9);
+				if (adren > 0.005f) {
+					drugFovDelta += 3.8f * adren + 0.55f * adren * MedicalShaderBridge.adrenalineHeartbeatPulse01(tSec);
+				}
+				if (morph > 0.005f) {
+					drugFovDelta += -2.2f * morph + 0.45f * morph * (float) Math.sin(tSec * 0.85);
+				}
+			}
+		}
 		float fovKick = Sector0ClientMod.cameraShake().sampleFovKickDeg(firstPersonOptic);
-		if (fovKick > 1e-4f || outFov != baseFov) {
-			cir.setReturnValue(Math.clamp(outFov + fovKick, 1.0f, 170.0f));
+		if (fovKick > 1e-4f || Math.abs(drugFovDelta) > 1e-4f || outFov != baseFov) {
+			cir.setReturnValue(Math.clamp(outFov + fovKick + drugFovDelta, 1.0f, 170.0f));
 		}
 	}
 

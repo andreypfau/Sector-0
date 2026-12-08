@@ -2,24 +2,34 @@ package com.sector0.client.mixin;
 
 import com.mojang.blaze3d.audio.Listener;
 import com.mojang.blaze3d.audio.ListenerTransform;
+import com.sector0.client.audio.MedicalAudioController;
+import com.sector0.client.audio.Sector0AudioEngine.LowPassFilterAccess;
+import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.uav.UavCameraState;
+import java.util.Map;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.resources.sounds.SoundInstance;
+import net.minecraft.client.sounds.ChannelAccess;
 import net.minecraft.client.sounds.SoundEngine;
 import net.minecraft.client.sounds.SoundEngineExecutor;
+import net.minecraft.resources.Identifier;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Keeps OpenAL's 3D listener anchored to the operator's physical body eye/look pose while viewing
- * a remote UAV camera feed ({@link UavCameraState#isActive()}), so nearby footsteps, armor, grenades,
- * and jammers remain spatially audible around the operator instead of jumping kilometers to the drone.
+ * Anchors OpenAL's 3D listener to the operator's physical body while viewing a remote UAV feed
+ * and drives real-time Adrenaline/Morphine OpenAL low-pass muffling, volume focus ducking, and
+ * Morphine pitch warp across world sounds (keeping own medical heartbeat/voice/UI crisp).
  */
 @Mixin(SoundEngine.class)
 public abstract class SoundEngineMixin {
@@ -33,6 +43,36 @@ public abstract class SoundEngineMixin {
 	@Shadow
 	@Final
 	private SoundEngineExecutor executor;
+
+	@Shadow
+	@Final
+	private Map<SoundInstance, ChannelAccess.ChannelHandle> instanceToChannel;
+
+	@Shadow
+	private float calculateVolume(SoundInstance soundInstance) {
+		throw new AssertionError();
+	}
+
+	@Shadow
+	private float calculatePitch(SoundInstance soundInstance) {
+		throw new AssertionError();
+	}
+
+	@Unique
+	private boolean sector0$wasDrugAudioActive;
+
+	@Unique
+	private static boolean sector0$shouldApplyDrugAudio(SoundInstance sound) {
+		if (sound == null) {
+			return false;
+		}
+		SoundSource src = sound.getSource();
+		if (src == SoundSource.MASTER || src == SoundSource.UI) {
+			return false;
+		}
+		Identifier id = sound.getIdentifier();
+		return id == null || !id.getPath().startsWith("med.");
+	}
 
 	@Inject(method = "updateSource(Lnet/minecraft/client/Camera;)V", at = @At("HEAD"), cancellable = true)
 	private void sector0$anchorListenerToOperatorBodyInUavCam(Camera camera, CallbackInfo ci) {
@@ -51,5 +91,90 @@ public abstract class SoundEngineMixin {
 		ListenerTransform bodyTransform = new ListenerTransform(bodyEyePos, bodyForward, bodyUp);
 		this.executor.execute(() -> this.listener.setTransform(bodyTransform));
 		ci.cancel();
+	}
+
+	@Inject(method = "calculateVolume(Lnet/minecraft/client/resources/sounds/SoundInstance;)F", at = @At("RETURN"), cancellable = true)
+	private void sector0$applyDrugVolumeMuffle(SoundInstance sound, CallbackInfoReturnable<Float> cir) {
+		if (!sector0$shouldApplyDrugAudio(sound)) {
+			return;
+		}
+		float adren = MedicalShaderBridge.adrenalineIntensity01();
+		float morph = MedicalShaderBridge.morphineIntensity01();
+		if (adren <= 0.01f && morph <= 0.01f) {
+			return;
+		}
+		float mult = MedicalAudioController.computeDrugVolumeMultiplier(adren, morph);
+		cir.setReturnValue(Math.clamp(cir.getReturnValueF() * mult, 0.0f, 1.0f));
+	}
+
+	@Inject(method = "calculatePitch(Lnet/minecraft/client/resources/sounds/SoundInstance;)F", at = @At("RETURN"), cancellable = true)
+	private void sector0$applyDrugPitchWarp(SoundInstance sound, CallbackInfoReturnable<Float> cir) {
+		if (!sector0$shouldApplyDrugAudio(sound)) {
+			return;
+		}
+		float adren = MedicalShaderBridge.adrenalineIntensity01();
+		float morph = MedicalShaderBridge.morphineIntensity01();
+		if (adren <= 0.05f && morph <= 0.05f) {
+			return;
+		}
+		float tSec = (float) ((System.nanoTime() & 0x3FFF_FFFF_FFFFL) * 1e-9);
+		float mult = MedicalAudioController.computeDrugPitchMultiplier(adren, morph, tSec);
+		if (Math.abs(mult - 1.0f) > 1e-4f) {
+			cir.setReturnValue(Math.clamp(cir.getReturnValueF() * mult, 0.5f, 2.0f));
+		}
+	}
+
+	@Inject(
+		method = "play(Lnet/minecraft/client/resources/sounds/SoundInstance;)Lnet/minecraft/client/sounds/SoundEngine$PlayResult;",
+		at = @At("RETURN")
+	)
+	private void sector0$applyDrugAudioOnPlay(SoundInstance sound, CallbackInfoReturnable<SoundEngine.PlayResult> cir) {
+		if (!this.loaded || cir.getReturnValue() == SoundEngine.PlayResult.NOT_STARTED || !sector0$shouldApplyDrugAudio(sound)) {
+			return;
+		}
+		float adren = MedicalShaderBridge.adrenalineIntensity01();
+		float morph = MedicalShaderBridge.morphineIntensity01();
+		if (adren <= 0.01f && morph <= 0.01f) {
+			return;
+		}
+		ChannelAccess.ChannelHandle handle = this.instanceToChannel.get(sound);
+		if (handle == null || handle.isStopped()) {
+			return;
+		}
+		float gainHf = MedicalAudioController.computeDrugLowPassGainHf(adren, morph);
+		float targetVol = this.calculateVolume(sound);
+		handle.execute(channel -> {
+			((LowPassFilterAccess) channel).sector0$setLowPass(gainHf);
+			channel.setVolume(targetVol);
+		});
+	}
+
+	@Inject(method = "tickInGameSound()V", at = @At("TAIL"))
+	private void sector0$updateLiveDrugAudioFilters(CallbackInfo ci) {
+		if (!this.loaded) {
+			return;
+		}
+		float adren = MedicalShaderBridge.adrenalineIntensity01();
+		float morph = MedicalShaderBridge.morphineIntensity01();
+		boolean active = adren > 0.01f || morph > 0.01f;
+		if (!active && !this.sector0$wasDrugAudioActive) {
+			return;
+		}
+		this.sector0$wasDrugAudioActive = active;
+		float gainHf = active ? MedicalAudioController.computeDrugLowPassGainHf(adren, morph) : 1.0f;
+		for (Map.Entry<SoundInstance, ChannelAccess.ChannelHandle> entry : this.instanceToChannel.entrySet()) {
+			SoundInstance sound = entry.getKey();
+			ChannelAccess.ChannelHandle handle = entry.getValue();
+			if (handle == null || handle.isStopped() || sound == null || sound.getSound() == null || !sector0$shouldApplyDrugAudio(sound)) {
+				continue;
+			}
+			float targetVol = this.calculateVolume(sound);
+			float targetPitch = this.calculatePitch(sound);
+			handle.execute(channel -> {
+				((LowPassFilterAccess) channel).sector0$setLowPass(gainHf);
+				channel.setVolume(targetVol);
+				channel.setPitch(targetPitch);
+			});
+		}
 	}
 }

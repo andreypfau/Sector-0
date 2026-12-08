@@ -8,6 +8,7 @@ import com.sector0.client.input.VehicleInputController.InputSnapshot;
 import com.sector0.client.map.ArtilleryMapScreen;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
 import com.sector0.client.medical.ui.BlisterPackScreen;
 import com.sector0.client.medical.ui.DragDropTrayWidget;
 import com.sector0.client.medical.ui.DragDropTrayWidget.InventoryEntry;
@@ -654,6 +655,7 @@ public final class Sector0Keybinds {
 			drainAllClicks();
 			resetEdges(true);
 			clearGrenadeLocalState();
+			Sector0ClientMod.provisionLoopController().resetSilent();
 			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
 			clearCachedTargets();
 			return;
@@ -1272,9 +1274,10 @@ public final class Sector0Keybinds {
 				int slot = player.getInventory().getSelectedSlot();
 				ItemStack stack = player.getMainHandItem();
 				if (MedicalAssetRegistry.isBlisterItem(heldMedMain)) {
-					client.gui.setScreen(new BlisterPackScreen(
-						slot, heldMedMain, MedicalAssetRegistry.readBlisterMask(stack)
-					));
+					int mask = Sector0ClientMod.medicalClientState().resolveBlisterMask(
+						slot, stack, System.currentTimeMillis()
+					);
+					client.gui.setScreen(new BlisterPackScreen(slot, heldMedMain, mask));
 				} else if (MedicalAssetRegistry.isSyringeItem(heldMedMain)) {
 					client.gui.setScreen(new SyringeDoseScreen(
 						MedicalClientState.TARGET_SELF, player.getId(), BodyZone.LEFT_ARM,
@@ -1298,17 +1301,23 @@ public final class Sector0Keybinds {
 				useClicked = true;
 			}
 			int slot = player.getInventory().getSelectedSlot();
+			if (provCtrl.isActive() && (slot != provCtrl.itemSlot() || !heldMedMain.equals(provCtrl.itemId()))) {
+				provCtrl.cancel();
+			}
 			ItemStack stack = player.getMainHandItem();
 			int charges = MedicalAssetRegistry.readCharges(stack);
-			boolean isDrink = MedicalAssetRegistry.ID_WATER_BOTTLE.equals(heldMedMain)
-				|| MedicalAssetRegistry.ID_CANTEEN_WATER.equals(heldMedMain)
-				|| MedicalAssetRegistry.ID_ENERGY_DRINK.equals(heldMedMain);
+			boolean isDrink = MedicalAssetRegistry.isDrinkProvision(heldMedMain);
 			boolean statFull = worldState.localDetailedMedical()
-				.map(d -> isDrink ? d.hydration() >= 99.5f : d.energy() >= 99.5f)
+				.map(d -> {
+					if (MedicalAssetRegistry.ID_ENERGY_DRINK.equals(heldMedMain)) {
+						return d.hydration() >= 99.5f && d.energy() >= 99.5f;
+					}
+					return isDrink ? d.hydration() >= 99.5f : d.energy() >= 99.5f;
+				})
 				.orElse(false);
 			if ((useRising || useClicked) && charges > 0) {
 				Sector0ClientMod.medicalHintProfile().markFirstPickupSeen(heldMedMain);
-				provCtrl.beginOrContinue(slot, heldMedMain, true, useDown, statFull);
+				provCtrl.beginOrContinue(slot, heldMedMain, true, useDown, statFull, charges);
 			}
 			if (provCtrl.isActive()) {
 				boolean lmbDown = client.options.keyAttack.isDown();
@@ -1316,7 +1325,18 @@ public final class Sector0Keybinds {
 				provCtrl.tick(0.05f, useDown, lmbDown, sprinting, statFull || charges <= 0);
 			}
 		} else if (provCtrl.isActive()) {
-			provCtrl.cancel();
+			boolean finishingExhaustedClose = !seatedBefore && !incapacitated
+				&& provCtrl.phase() == ProvisionLoopController.Phase.CLOSING
+				&& provCtrl.localRemainingCharges() == 0
+				&& player.getMainHandItem().isEmpty()
+				&& player.getInventory().getSelectedSlot() == provCtrl.itemSlot();
+			if (finishingExhaustedClose) {
+				boolean lmbDown = client.options.keyAttack.isDown();
+				boolean sprinting = player.isSprinting() || client.options.keySprint.isDown();
+				provCtrl.tick(0.05f, false, lmbDown, sprinting, true);
+			} else {
+				provCtrl.cancel();
+			}
 		}
 
 		boolean arrowLeft = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_LEFT);
