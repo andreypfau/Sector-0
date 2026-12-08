@@ -85,6 +85,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -658,6 +659,10 @@ public final class ClientWorldState {
 		public static final int STATE_EMPTY = 3;
 		public static final int STATE_DESPAWNED = 4;
 
+		public static final float DEFAULT_SHAHED_RELOAD_DURATION_S = 6.0f;
+		public static final float DEFAULT_LANCET_RELOAD_DURATION_S = 4.0f;
+		public static final float DEFAULT_LANCET_DEPLOY_DURATION_S = 3.0f;
+
 		private final int launcherId;
 		private int teamId;
 		private String specId;
@@ -666,10 +671,19 @@ public final class ClientWorldState {
 		private float currYawRad;
 		private int state;
 		private float reloadProgress;
+		private float lastSyncProgress;
+		private float estimatedDurationS;
+		private long lastReloadSyncNs;
 		private int reserveDrones;
 		private float firingElapsedS;
 		private long prevTimeNs;
 		private long currTimeNs;
+
+		public static float defaultReloadDurationS(String specId) {
+			return "lancet_3_catapult".equals(specId)
+				? DEFAULT_LANCET_RELOAD_DURATION_S
+				: DEFAULT_SHAHED_RELOAD_DURATION_S;
+		}
 
 		UavLauncherClientState(UavLauncherState msg, long nowNs) {
 			this.launcherId = msg.launcherId();
@@ -679,7 +693,11 @@ public final class ClientWorldState {
 			this.prevYawRad = msg.yawRad();
 			this.currYawRad = msg.yawRad();
 			this.state = msg.state();
-			this.reloadProgress = msg.reloadProgress();
+			float p = Float.isFinite(msg.reloadProgress()) ? Math.clamp(msg.reloadProgress(), 0.0f, 1.0f) : 0.0f;
+			this.reloadProgress = p;
+			this.lastSyncProgress = p;
+			this.estimatedDurationS = defaultReloadDurationS(msg.specId());
+			this.lastReloadSyncNs = nowNs;
 			this.reserveDrones = msg.reserveDrones();
 			this.prevTimeNs = nowNs;
 			this.currTimeNs = nowNs;
@@ -696,16 +714,46 @@ public final class ClientWorldState {
 			} else if (msg.state() != STATE_FIRING) {
 				this.firingElapsedS = 0.0f;
 			}
+			float incoming = Float.isFinite(msg.reloadProgress()) ? Math.clamp(msg.reloadProgress(), 0.0f, 1.0f) : 0.0f;
+			if (msg.state() == STATE_RELOADING) {
+				if (this.state == STATE_RELOADING && incoming > this.lastSyncProgress + 0.005f) {
+					double dtSyncS = (nowNs - this.lastReloadSyncNs) * 1e-9;
+					if (dtSyncS >= 0.04 && dtSyncS <= 3.0) {
+						float observedDur = (float) (dtSyncS / (incoming - this.lastSyncProgress));
+						if (Float.isFinite(observedDur)) {
+							this.estimatedDurationS = Math.clamp(observedDur, 0.5f, 30.0f);
+						}
+					}
+				} else if (this.state != STATE_RELOADING) {
+					this.estimatedDurationS = defaultReloadDurationS(msg.specId());
+				}
+			} else {
+				this.estimatedDurationS = defaultReloadDurationS(msg.specId());
+			}
 			this.state = msg.state();
-			this.reloadProgress = msg.reloadProgress();
+			this.lastSyncProgress = incoming;
+			this.reloadProgress = incoming;
+			this.lastReloadSyncNs = nowNs;
 			this.reserveDrones = msg.reserveDrones();
 			this.prevTimeNs = this.currTimeNs;
 			this.currTimeNs = nowNs;
 		}
 
-		void step(float dtSeconds) {
+		public void step(float dtSeconds) {
+			step(dtSeconds, estimatedDurationS);
+		}
+
+		public void step(float dtSeconds, float reloadDurationS) {
+			if (!Float.isFinite(dtSeconds) || dtSeconds <= 0.0f) {
+				return;
+			}
 			if (state == STATE_FIRING) {
 				firingElapsedS += dtSeconds;
+			} else if (state == STATE_RELOADING) {
+				float dur = (Float.isFinite(reloadDurationS) && reloadDurationS > 0.05f)
+					? reloadDurationS
+					: defaultReloadDurationS(specId);
+				reloadProgress = Math.clamp(reloadProgress + dtSeconds / dur, 0.0f, 1.0f);
 			}
 		}
 
@@ -716,8 +764,39 @@ public final class ClientWorldState {
 		public float yawRad() { return currYawRad; }
 		public int state() { return state; }
 		public float reloadProgress() { return reloadProgress; }
+		public float lastSyncProgress() { return lastSyncProgress; }
+		public float estimatedDurationS() { return estimatedDurationS; }
 		public int reserveDrones() { return reserveDrones; }
 		public float firingElapsedS() { return firingElapsedS; }
+
+		public float estimatedRemainingSeconds() {
+			return estimatedRemainingSeconds(estimatedDurationS);
+		}
+
+		public float estimatedRemainingSeconds(float totalDurationS) {
+			if (state != STATE_RELOADING) {
+				return 0.0f;
+			}
+			float dur = (Float.isFinite(totalDurationS) && totalDurationS > 0.0f)
+				? totalDurationS
+				: defaultReloadDurationS(specId);
+			float p = Float.isFinite(reloadProgress) ? Math.clamp(reloadProgress, 0.0f, 1.0f) : 0.0f;
+			return Math.max(0.0f, (1.0f - p) * dur);
+		}
+
+		public String formatReloadProgressText() {
+			return formatReloadProgressText(estimatedDurationS);
+		}
+
+		public String formatReloadProgressText(float totalDurationS) {
+			float p = Float.isFinite(reloadProgress) ? Math.clamp(reloadProgress, 0.0f, 1.0f) : 0.0f;
+			int pct = Math.round(p * 100.0f);
+			float rem = estimatedRemainingSeconds(totalDurationS);
+			if (rem > 0.05f && pct < 100) {
+				return String.format(Locale.ROOT, "%d%% (~%.1f \u0441)", pct, rem);
+			}
+			return pct + "%";
+		}
 
 		public float interpolatedYawRad(long frameNs) {
 			float alpha = InterpolationMath.snapshotAlphaNs(prevTimeNs, currTimeNs, frameNs - 45_000_000L);

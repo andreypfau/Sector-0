@@ -1364,8 +1364,12 @@ fn queue_ordnance_detonation(
         exclude_player: None,
         tnt_eq_kg_override: Some(tnt_blast),
         blast_source_kind: source_kind,
-        overpressure_plate_max_mm: 0.0,
-        overpressure_reach_m: 0.0,
+        overpressure_plate_max_mm: ord.pen_0deg_mm.max(if ord.blast_power >= 2.0 {
+            10.0
+        } else {
+            6.0
+        }),
+        overpressure_reach_m: (ord.blast_radius_m * 0.85).clamp(1.8, 5.0),
         spawn_fuel_fire_count: 0,
         max_crater_depth_override: Some(crater_depth),
     });
@@ -1401,20 +1405,20 @@ fn apply_vehicle_ordnance_hit(
     med_damage: &mut MessageWriter<PlayerMedicalDamageEvent>,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     sessions: &[PlayerSession],
-) {
+) -> bool {
     let Ok((_, mut target)) = vehicles.get_mut(v_ent) else {
-        return;
+        return false;
     };
     let (Some(vspec), Some(geo)) = (
         veh_catalog.get(&target.spec_id),
         veh_catalog.geo(&target.spec_id),
     ) else {
-        return;
+        return false;
     };
     let bones = compute_vehicle_bones(geo, vspec, &target);
     let was_on_fire = target.damage.fuel_fire_active;
     let seed = u64::from(source_id) ^ u64::from(target.id);
-    let Some(mut outcome) = resolve_vehicle_hit(
+    let primary = resolve_vehicle_hit(
         vspec,
         &mut target.damage,
         &bones,
@@ -1423,8 +1427,46 @@ fn apply_vehicle_ordnance_hit(
         seg_dir,
         speed_mps,
         seed,
-    ) else {
-        return;
+    );
+    let (mut outcome, resolved_dir) = if let Some(out) = primary {
+        (out, seg_dir)
+    } else {
+        // Inflated OBB fallback or grazing/proximity blast missed thin plate ray: re-aim toward hull/turret center.
+        let chassis_pos = target.chassis.pos;
+        let aim_center = chassis_pos + DVec3::Y * 1.15;
+        let to_center = aim_center - entry_world;
+        let probe_dir = if to_center.length_squared() > 1e-6 {
+            to_center.normalize()
+        } else {
+            DVec3::NEG_Y
+        };
+        let probe_origin = entry_world - probe_dir * 0.45;
+        let probe_speed = speed_mps.max(40.0);
+        if let Some(out) = resolve_vehicle_hit(
+            vspec,
+            &mut target.damage,
+            &bones,
+            shell,
+            probe_origin,
+            probe_dir,
+            probe_speed,
+            seed ^ 0x517C_C1B7_2722_0A95,
+        ) {
+            (out, probe_dir)
+        } else if let Some(roof_out) = resolve_vehicle_hit(
+            vspec,
+            &mut target.damage,
+            &bones,
+            shell,
+            chassis_pos + DVec3::Y * 4.5,
+            DVec3::NEG_Y,
+            probe_speed,
+            seed ^ 0xA24B_AED4_963E_E407,
+        ) {
+            (roof_out, DVec3::NEG_Y)
+        } else {
+            return false;
+        }
     };
 
     // Spec §2.4: 40mm HEDP penetrating engine/fuel compartment has 45% MTO fire chance.
@@ -1464,7 +1506,7 @@ fn apply_vehicle_ordnance_hit(
             normal: norm.to_array(),
             kind: outcome.kind,
             hit_vehicle_id: Some(target.id),
-            in_dir: seg_dir.as_vec3().to_array(),
+            in_dir: resolved_dir.as_vec3().to_array(),
             caliber_mm: shell.caliber_mm,
             tnt_eq_kg: shell.explosive_mass_kg,
         }),
@@ -1542,7 +1584,7 @@ fn apply_vehicle_ordnance_hit(
         } else {
             (250.0, DamageCause::VehicleInterior, 0.0, 10.0)
         };
-        let impulse = (seg_dir.as_vec3() * 4.0 + Vec3::Y * 3.0).to_array();
+        let impulse = (resolved_dir.as_vec3() * 4.0 + Vec3::Y * 3.0).to_array();
         for (pe, _, occ) in seated_players {
             if occ.vehicle_entity == v_ent {
                 med_damage.write(PlayerMedicalDamageEvent {
@@ -1558,6 +1600,107 @@ fn apply_vehicle_ordnance_hit(
                 });
             }
         }
+    }
+    true
+}
+
+fn dist_point_to_vehicle_hull_m(
+    vspec: &sector0_data::vehicle::VehicleSpec,
+    v: &Vehicle,
+    pos: DVec3,
+) -> f64 {
+    let inv_u = 1.0 / vspec.units_per_meter.max(1.0);
+    let hull_half = (Vec3::from_array(vspec.mobility.hull_half_extents_u) * inv_u)
+        .max(Vec3::new(1.1, 1.15, 2.0));
+    let rot = Quat::from_euler(
+        glam::EulerRot::YXZ,
+        v.chassis.yaw_rad,
+        v.chassis.pitch_rad,
+        v.chassis.roll_rad,
+    );
+    let hull_center = v.chassis.pos + (rot * Vec3::new(0.0, hull_half.y, 0.0)).as_dvec3();
+    let local = rot.inverse() * (pos - hull_center).as_vec3();
+    let clamped = local.clamp(-hull_half, hull_half);
+    f64::from((local - clamped).length())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_proximity_vehicle_ordnance_hits(
+    source_id: u32,
+    owner_entity: Option<Entity>,
+    detonation_pos: DVec3,
+    shell: &ShellDef,
+    blast_radius_m: f32,
+    impact_speed_mps: f32,
+    exclude_vehicle: Option<Entity>,
+    vehicles: &mut Query<(Entity, &mut Vehicle)>,
+    veh_catalog: &VehicleCatalog,
+    seated_players: &Query<(Entity, &Owner, &VehicleOccupant), With<Player>>,
+    players: &Query<(Entity, &Owner, &Transform, Option<&VehicleOccupant>), With<Player>>,
+    med_damage: &mut MessageWriter<PlayerMedicalDamageEvent>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+) -> Option<u32> {
+    let max_dist_m = f64::from(blast_radius_m.max(0.5) + 1.5);
+    let coarse_r_sq = (max_dist_m + 8.0) * (max_dist_m + 8.0);
+    let mut best: Option<(bool, f64, Entity, u32, DVec3)> = None;
+    for (v_ent, v_ro) in vehicles.iter() {
+        if exclude_vehicle == Some(v_ent) {
+            continue;
+        }
+        if v_ro.chassis.pos.distance_squared(detonation_pos) > coarse_r_sq {
+            continue;
+        }
+        let Some(vspec) = veh_catalog.get(&v_ro.spec_id) else {
+            continue;
+        };
+        let dist_m = dist_point_to_vehicle_hull_m(vspec, v_ro, detonation_pos);
+        if dist_m > max_dist_m {
+            continue;
+        }
+        let alive = !v_ro.damage.knocked_out;
+        let is_better = match best {
+            None => true,
+            Some((best_alive, best_dist, _, _, _)) => {
+                (alive && !best_alive) || (alive == best_alive && dist_m < best_dist)
+            }
+        };
+        if is_better {
+            best = Some((alive, dist_m, v_ent, v_ro.id, v_ro.chassis.pos));
+        }
+    }
+    let (_, _, v_ent, veh_id, veh_pos) = best?;
+    let aim_center = veh_pos + DVec3::Y * 1.15;
+    let to_center = aim_center - detonation_pos;
+    let seg_dir = if to_center.length_squared() > 1e-6 {
+        to_center.normalize()
+    } else {
+        DVec3::NEG_Y
+    };
+    let prev = detonation_pos - seg_dir * 0.35;
+    let norm = (-seg_dir).as_vec3().normalize_or(Vec3::Y);
+    if apply_vehicle_ordnance_hit(
+        source_id,
+        owner_entity,
+        v_ent,
+        prev,
+        detonation_pos,
+        seg_dir,
+        norm,
+        impact_speed_mps.max(40.0),
+        shell,
+        blast_radius_m,
+        vehicles,
+        veh_catalog,
+        seated_players,
+        players,
+        med_damage,
+        packets,
+        sessions,
+    ) {
+        Some(veh_id)
+    } else {
+        None
     }
 }
 
@@ -5082,6 +5225,7 @@ fn step_launchers_and_uavs(
     mut registry: ResMut<UavRegistry>,
     mut ticket_tracker: ResMut<UavChunkTicketTracker>,
     mut drops: ResMut<ActiveDroppedMunitions>,
+    mut step_tick: Local<u32>,
     players: Query<(Entity, &Owner, &Transform, Option<&VehicleOccupant>), With<Player>>,
     mut ctx: UavStepContext<'_, '_>,
     mut explosions: MessageWriter<ExplosionRequest>,
@@ -5089,6 +5233,8 @@ fn step_launchers_and_uavs(
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
     let dt = FIXED_TICK_DT_S;
+    *step_tick = step_tick.wrapping_add(1);
+    let server_tick = *step_tick;
     let view = ctx.world_view.get(*ctx.dimension);
     let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _)| o.0).collect();
 
@@ -5104,7 +5250,7 @@ fn step_launchers_and_uavs(
         };
         if l.deploy_remaining_s > 0.0 {
             l.deploy_remaining_s = (l.deploy_remaining_s - dt).max(0.0);
-            if l.deploy_remaining_s <= 0.0 {
+            if l.deploy_remaining_s <= 0.0 || server_tick.is_multiple_of(4) {
                 l.dirty = true;
             }
         }
@@ -5112,6 +5258,8 @@ fn step_launchers_and_uavs(
             l.reload_remaining_s = (l.reload_remaining_s - dt).max(0.0);
             if l.reload_remaining_s <= 0.0 {
                 l.loaded_drone = true;
+                l.dirty = true;
+            } else if server_tick.is_multiple_of(4) {
                 l.dirty = true;
             }
         }
@@ -5584,6 +5732,24 @@ fn step_launchers_and_uavs(
         {
             let pos = uav.pos();
             let dir = dir_from_yaw_pitch(uav.yaw_rad(), uav.pitch_rad()).as_vec3();
+            let det_speed = (uav.vel().length() as f32).max(40.0);
+            let shell = ordnance_to_shell_def(ord, det_speed);
+            let prox_hit_veh_id = apply_proximity_vehicle_ordnance_hits(
+                uav.uav_id,
+                uav.operator_live.or(uav.owner_entity),
+                pos,
+                &shell,
+                ord.blast_radius_m,
+                det_speed,
+                None,
+                &mut ctx.vehicles,
+                &ctx.veh_catalog,
+                &ctx.seated_players,
+                &players,
+                &mut med_damage,
+                &mut packets,
+                &sessions,
+            );
             queue_ordnance_detonation(
                 uav.uav_id,
                 uav.owner_entity,
@@ -5604,7 +5770,7 @@ fn step_launchers_and_uavs(
                     reason: DESPAWN_REASON_IMPACT,
                     pos: pos.to_array(),
                     normal: [0.0, 1.0, 0.0],
-                    hit_vehicle_id: None,
+                    hit_vehicle_id: prox_hit_veh_id,
                     warhead_detonated: true,
                 },
                 true,
@@ -5745,9 +5911,28 @@ fn step_launchers_and_uavs(
             .as_ref()
             .is_some_and(|(tc, _, _)| hit_vehicle.as_ref().is_none_or(|(_, _, tv, _)| *tc < *tv));
         if char_closer_than_veh && let Some((_, hit_pos, norm)) = hit_character {
-            let detonated = match &uav.dynamics {
+            let (detonated, prox_veh_id) = match &uav.dynamics {
                 UavFlightDynamics::FixedWing(_) => {
                     if spec.warhead.is_some() {
+                        let prox_id = warhead_to_shell_def(spec).and_then(|shell| {
+                            let rad = spec.warhead.as_ref().map_or(1.5, |w| w.blast_radius_m);
+                            apply_proximity_vehicle_ordnance_hits(
+                                uav.uav_id,
+                                uav.operator_live.or(uav.owner_entity),
+                                hit_pos,
+                                &shell,
+                                rad,
+                                speed_mps.max(40.0),
+                                None,
+                                &mut ctx.vehicles,
+                                &ctx.veh_catalog,
+                                &ctx.seated_players,
+                                &players,
+                                &mut med_damage,
+                                &mut packets,
+                                &sessions,
+                            )
+                        });
                         queue_warhead_detonation(
                             uav,
                             spec,
@@ -5759,9 +5944,9 @@ fn step_launchers_and_uavs(
                             &mut ctx.frag_bursts,
                             ctx.map_atlas.as_deref_mut(),
                         );
-                        true
+                        (true, prox_id)
                     } else {
-                        false
+                        (false, None)
                     }
                 }
                 UavFlightDynamics::Quad(q) => {
@@ -5772,6 +5957,23 @@ fn step_launchers_and_uavs(
                         && impact_speed_mps >= min_spd
                         && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
                     {
+                        let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
+                        let prox_id = apply_proximity_vehicle_ordnance_hits(
+                            uav.uav_id,
+                            uav.operator_live.or(uav.owner_entity),
+                            hit_pos,
+                            &shell,
+                            ord.blast_radius_m,
+                            impact_speed_mps.max(40.0),
+                            None,
+                            &mut ctx.vehicles,
+                            &ctx.veh_catalog,
+                            &ctx.seated_players,
+                            &players,
+                            &mut med_damage,
+                            &mut packets,
+                            &sessions,
+                        );
                         queue_ordnance_detonation(
                             uav.uav_id,
                             uav.owner_entity,
@@ -5785,9 +5987,9 @@ fn step_launchers_and_uavs(
                             &mut ctx.frag_bursts,
                             ctx.map_atlas.as_deref_mut(),
                         );
-                        true
+                        (true, prox_id)
                     } else {
-                        false
+                        (false, None)
                     }
                 }
             };
@@ -5802,7 +6004,7 @@ fn step_launchers_and_uavs(
                     },
                     pos: hit_pos.to_array(),
                     normal: norm.to_array(),
-                    hit_vehicle_id: None,
+                    hit_vehicle_id: prox_veh_id,
                     warhead_detonated: detonated,
                 },
                 detonated,
@@ -5944,9 +6146,28 @@ fn step_launchers_and_uavs(
                 q.rotor_rpm = q.params.rpm_cruise * 0.4;
                 continue;
             }
-            let detonated = match &uav.dynamics {
+            let (detonated, prox_veh_id) = match &uav.dynamics {
                 UavFlightDynamics::FixedWing(_) => {
                     if spec.warhead.is_some() {
+                        let prox_id = warhead_to_shell_def(spec).and_then(|shell| {
+                            let rad = spec.warhead.as_ref().map_or(1.5, |w| w.blast_radius_m);
+                            apply_proximity_vehicle_ordnance_hits(
+                                uav.uav_id,
+                                uav.operator_live.or(uav.owner_entity),
+                                vhit.pos,
+                                &shell,
+                                rad,
+                                speed_mps.max(40.0),
+                                None,
+                                &mut ctx.vehicles,
+                                &ctx.veh_catalog,
+                                &ctx.seated_players,
+                                &players,
+                                &mut med_damage,
+                                &mut packets,
+                                &sessions,
+                            )
+                        });
                         queue_warhead_detonation(
                             uav,
                             spec,
@@ -5958,9 +6179,9 @@ fn step_launchers_and_uavs(
                             &mut ctx.frag_bursts,
                             ctx.map_atlas.as_deref_mut(),
                         );
-                        true
+                        (true, prox_id)
                     } else {
-                        false
+                        (false, None)
                     }
                 }
                 UavFlightDynamics::Quad(q) => {
@@ -5971,6 +6192,23 @@ fn step_launchers_and_uavs(
                         && impact_speed_mps >= min_spd
                         && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
                     {
+                        let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
+                        let prox_id = apply_proximity_vehicle_ordnance_hits(
+                            uav.uav_id,
+                            uav.operator_live.or(uav.owner_entity),
+                            vhit.pos,
+                            &shell,
+                            ord.blast_radius_m,
+                            impact_speed_mps.max(40.0),
+                            None,
+                            &mut ctx.vehicles,
+                            &ctx.veh_catalog,
+                            &ctx.seated_players,
+                            &players,
+                            &mut med_damage,
+                            &mut packets,
+                            &sessions,
+                        );
                         queue_ordnance_detonation(
                             uav.uav_id,
                             uav.owner_entity,
@@ -5984,9 +6222,9 @@ fn step_launchers_and_uavs(
                             &mut ctx.frag_bursts,
                             ctx.map_atlas.as_deref_mut(),
                         );
-                        true
+                        (true, prox_id)
                     } else {
-                        false
+                        (false, None)
                     }
                 }
             };
@@ -6002,7 +6240,7 @@ fn step_launchers_and_uavs(
                     reason,
                     pos: vhit.pos.to_array(),
                     normal: vhit.normal.to_array(),
-                    hit_vehicle_id: None,
+                    hit_vehicle_id: prox_veh_id,
                     warhead_detonated: detonated,
                 },
                 detonated,
@@ -6025,62 +6263,103 @@ fn step_launchers_and_uavs(
                 continue;
             }
             let impact_pos = DVec3::new(pos.x, pos.y.max(ground_y), pos.z);
-            let detonated = if step_events_fuel_exhausted {
-                false
-            } else {
-                match &uav.dynamics {
-                    UavFlightDynamics::FixedWing(_) => {
-                        if spec.warhead.is_some() {
-                            queue_warhead_detonation(
-                                uav,
-                                spec,
-                                impact_pos,
-                                Vec3::Y,
-                                seg_dir.as_vec3(),
-                                false,
-                                &mut explosions,
-                                &mut ctx.frag_bursts,
-                                ctx.map_atlas.as_deref_mut(),
-                            );
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    UavFlightDynamics::Quad(q) => {
-                        let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
-                        if uav.spec_id == ITEM_ID_FPV_QUAD_10
-                            && q.warhead_armed
-                            && !uav.payload_id.is_empty()
-                            && impact_speed_mps >= min_spd
-                            && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
-                        {
-                            queue_ordnance_detonation(
+            let (detonated, prox_veh_id) = match &uav.dynamics {
+                UavFlightDynamics::FixedWing(_) => {
+                    if !step_events_fuel_exhausted && spec.warhead.is_some() {
+                        let prox_id = warhead_to_shell_def(spec).and_then(|shell| {
+                            let rad = spec.warhead.as_ref().map_or(1.5, |w| w.blast_radius_m);
+                            apply_proximity_vehicle_ordnance_hits(
                                 uav.uav_id,
-                                uav.owner_entity,
-                                uav.team_id,
-                                ord,
+                                uav.operator_live.or(uav.owner_entity),
                                 impact_pos,
-                                Vec3::Y,
-                                seg_dir.as_vec3(),
-                                false,
-                                &mut explosions,
-                                &mut ctx.frag_bursts,
-                                ctx.map_atlas.as_deref_mut(),
-                            );
-                            true
-                        } else {
-                            false
-                        }
+                                &shell,
+                                rad,
+                                speed_mps.max(40.0),
+                                None,
+                                &mut ctx.vehicles,
+                                &ctx.veh_catalog,
+                                &ctx.seated_players,
+                                &players,
+                                &mut med_damage,
+                                &mut packets,
+                                &sessions,
+                            )
+                        });
+                        queue_warhead_detonation(
+                            uav,
+                            spec,
+                            impact_pos,
+                            Vec3::Y,
+                            seg_dir.as_vec3(),
+                            false,
+                            &mut explosions,
+                            &mut ctx.frag_bursts,
+                            ctx.map_atlas.as_deref_mut(),
+                        );
+                        (true, prox_id)
+                    } else {
+                        (false, None)
+                    }
+                }
+                UavFlightDynamics::Quad(q) => {
+                    let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
+                    let armed_fpv = uav.spec_id == ITEM_ID_FPV_QUAD_10
+                        && q.warhead_armed
+                        && !uav.payload_id.is_empty();
+                    let ground_hit = step_events_ground || pos.y <= ground_y + 0.15;
+                    if armed_fpv
+                        && (impact_speed_mps >= min_spd
+                            || (step_events_fuel_exhausted && ground_hit))
+                        && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
+                    {
+                        let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
+                        let prox_id = apply_proximity_vehicle_ordnance_hits(
+                            uav.uav_id,
+                            uav.operator_live.or(uav.owner_entity),
+                            impact_pos,
+                            &shell,
+                            ord.blast_radius_m,
+                            impact_speed_mps.max(40.0),
+                            None,
+                            &mut ctx.vehicles,
+                            &ctx.veh_catalog,
+                            &ctx.seated_players,
+                            &players,
+                            &mut med_damage,
+                            &mut packets,
+                            &sessions,
+                        );
+                        queue_ordnance_detonation(
+                            uav.uav_id,
+                            uav.owner_entity,
+                            uav.team_id,
+                            ord,
+                            impact_pos,
+                            Vec3::Y,
+                            seg_dir.as_vec3(),
+                            false,
+                            &mut explosions,
+                            &mut ctx.frag_bursts,
+                            ctx.map_atlas.as_deref_mut(),
+                        );
+                        (true, prox_id)
+                    } else {
+                        (false, None)
                     }
                 }
             };
-            let reason = if step_events_fuel_exhausted {
+            let reason = if detonated {
+                if uav.phase() == UavFlightPhase::BurningSpiral
+                    && matches!(&uav.dynamics, UavFlightDynamics::FixedWing(_))
+                {
+                    DESPAWN_REASON_CRASH
+                } else {
+                    DESPAWN_REASON_IMPACT
+                }
+            } else if step_events_fuel_exhausted {
                 DESPAWN_REASON_FUEL_EXHAUSTED
-            } else if uav.phase() == UavFlightPhase::BurningSpiral || !detonated {
-                DESPAWN_REASON_CRASH
             } else {
-                DESPAWN_REASON_IMPACT
+                DESPAWN_REASON_CRASH
             };
             despawns.push((
                 idx,
@@ -6089,7 +6368,7 @@ fn step_launchers_and_uavs(
                     reason,
                     pos: impact_pos.to_array(),
                     normal: [0.0, 1.0, 0.0],
-                    hit_vehicle_id: None,
+                    hit_vehicle_id: prox_veh_id,
                     warhead_detonated: detonated,
                 },
                 detonated,
@@ -6146,17 +6425,32 @@ fn step_launchers_and_uavs(
             let Some(vspec) = ctx.veh_catalog.get(&v_ro.spec_id) else {
                 continue;
             };
-            let Some(geo) = ctx.veh_catalog.geo(&v_ro.spec_id) else {
-                continue;
-            };
-            let bones = vehicle_bones_cache
-                .entry(v_ent)
-                .or_insert_with(|| compute_vehicle_bones(geo, vspec, v_ro));
-            if let Some((t_hit, normal)) = first_vehicle_surface_hit(vspec, bones, prev, seg_dir) {
+            let bones_opt = ctx.veh_catalog.geo(&v_ro.spec_id).map(|geo| {
+                &*vehicle_bones_cache
+                    .entry(v_ent)
+                    .or_insert_with(|| compute_vehicle_bones(geo, vspec, v_ro))
+            });
+            let mut exact_hit = false;
+            if let Some(bones) = bones_opt
+                && let Some((t_hit, normal)) =
+                    first_vehicle_surface_hit(vspec, bones, prev, seg_dir)
+            {
                 let t = f64::from(t_hit);
-                if t <= probe_dist && hit_veh.as_ref().is_none_or(|(_, _, bt, _)| t < *bt) {
-                    hit_veh = Some((v_ent, v_ro.id, t, normal));
+                if t <= probe_dist {
+                    exact_hit = true;
+                    if hit_veh.as_ref().is_none_or(|(_, _, bt, _)| t < *bt) {
+                        hit_veh = Some((v_ent, v_ro.id, t, normal));
+                    }
                 }
+            }
+            if !exact_hit
+                && seg_len > 1e-4
+                && let Some((t, normal)) = sweep_uav_vehicle_obb_fallback(
+                    vspec, v_ro, bones_opt, prev, seg_dir, probe_dist, true,
+                )
+                && hit_veh.as_ref().is_none_or(|(_, _, bt, _)| t < *bt)
+            {
+                hit_veh = Some((v_ent, v_ro.id, t, normal));
             }
         }
 
@@ -6284,6 +6578,23 @@ fn step_launchers_and_uavs(
                         remaining_fuze_s: 0.0,
                     }),
                 );
+                let shell = ordnance_to_shell_def(ord, 40.0);
+                apply_proximity_vehicle_ordnance_hits(
+                    d.drop_id,
+                    d.owner_entity,
+                    d.pos,
+                    &shell,
+                    ord.blast_radius_m,
+                    40.0,
+                    None,
+                    &mut ctx.vehicles,
+                    &ctx.veh_catalog,
+                    &ctx.seated_players,
+                    &players,
+                    &mut med_damage,
+                    &mut packets,
+                    &sessions,
+                );
                 queue_ordnance_detonation(
                     d.drop_id,
                     d.owner_entity,
@@ -6302,8 +6613,8 @@ fn step_launchers_and_uavs(
         } else if let Some((_, hit_pos, norm, veh_ent_opt)) = best_surface {
             let d = drops.0.swap_remove(d_idx);
             let impact_spd = (d.vel + accel * dt).length().max(15.0);
-            if let Some(v_ent) = veh_ent_opt {
-                let shell = ordnance_to_shell_def(ord, impact_spd);
+            let shell = ordnance_to_shell_def(ord, impact_spd.max(40.0));
+            let direct_resolved = if let Some(v_ent) = veh_ent_opt {
                 apply_vehicle_ordnance_hit(
                     d.drop_id,
                     d.owner_entity,
@@ -6315,6 +6626,26 @@ fn step_launchers_and_uavs(
                     impact_spd,
                     &shell,
                     ord.blast_radius_m,
+                    &mut ctx.vehicles,
+                    &ctx.veh_catalog,
+                    &ctx.seated_players,
+                    &players,
+                    &mut med_damage,
+                    &mut packets,
+                    &sessions,
+                )
+            } else {
+                false
+            };
+            if !direct_resolved {
+                apply_proximity_vehicle_ordnance_hits(
+                    d.drop_id,
+                    d.owner_entity,
+                    hit_pos,
+                    &shell,
+                    ord.blast_radius_m,
+                    impact_spd.max(40.0),
+                    None,
                     &mut ctx.vehicles,
                     &ctx.veh_catalog,
                     &ctx.seated_players,

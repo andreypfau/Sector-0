@@ -13,13 +13,18 @@ import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
+import com.sector0.client.protocol.Sector0Messages.UavDespawn;
 import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
+import com.sector0.client.protocol.Sector0Messages.UavSpawn;
 import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0ShaderConfig.ShaderTier;
+import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.UavClientEntity.UavSnapshotBracket;
+import com.sector0.client.uav.UavCameraState.CameraPose;
+import java.util.Optional;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -523,6 +528,107 @@ class UavSignalAndHudTest {
 		int[] nonFinite = UavHudOverlay.mapStickAxesToBoxCenter(boxX, boxY, boxSize, dotSize, Float.NaN, Float.POSITIVE_INFINITY);
 		assertEquals(118, nonFinite[0]);
 		assertEquals(218, nonFinite[1]);
+	}
+
+	@Test
+	void fpvWarheadDetonationHoldsCameraBrieflyAndFormatsPayloadStatusBadge() {
+		// 1) Payload status badge formatting for FPV and Mavic HUDs.
+		assertEquals(
+			"БЧ: ПГ-7ВЛ [ВЗВЕДЕНА]",
+			UavHudOverlay.formatFpvPayloadStatusBadge(EquipmentAssetRegistry.ID_PG7VL_WARHEAD, true)
+		);
+		assertEquals(
+			"БЧ: ОГ-7В [ОЖИДАНИЕ]",
+			UavHudOverlay.formatFpvPayloadStatusBadge(EquipmentAssetRegistry.ID_OG7V_WARHEAD, false)
+		);
+		assertEquals(
+			"БЕЗ БЧ (Shift+ПКМ)",
+			UavHudOverlay.formatFpvPayloadStatusBadge("", false)
+		);
+		assertEquals(
+			"СБРОС: ВОГ-17 ×2",
+			UavHudOverlay.formatMavicPayloadStatusBadge(EquipmentAssetRegistry.ID_VOG_17_DROP, 2)
+		);
+		assertEquals(
+			"СБРОС: M67 ×1",
+			UavHudOverlay.formatMavicPayloadStatusBadge(EquipmentAssetRegistry.ID_M67_GRENADE, 1)
+		);
+		assertEquals(
+			"БЕЗ СБРОСА",
+			UavHudOverlay.formatMavicPayloadStatusBadge("", 0)
+		);
+
+		// 2) FPV warhead detonation holds camera frozen near impact point with static for 0.65 s before auto-detach.
+		ClientWorldState world = new ClientWorldState();
+		world.setLocalPlayerEntityId(101);
+		UavCameraState cam = new UavCameraState();
+		world.apply(new UavSpawn(
+			88, 0, 101, 1, UavAssetRegistry.ID_FPV_QUAD_10, EquipmentAssetRegistry.ID_PG7VL_WARHEAD, 0,
+			new double[] {10.0, 72.0, -30.0}, new float[] {0.0f, -4.0f, -18.0f},
+			0.0f, -0.25f, 0.0f, 0, 0.0f, List.of(), new double[] {10.0, 64.0, -50.0}
+		), 100L, 100_000_000L);
+		FpvLinkTelemetry activeTel = new FpvLinkTelemetry(
+			88, 1, 0.95f, 0.0f, false, 0.0f, 1800.0f, 0.0f,
+			0.80f, 8.0f, 0.0f, 0, new double[] {0, 0, 0}, 1, EquipmentAssetRegistry.ID_PG7VL_WARHEAD
+		);
+		cam.onServerMessage(activeTel, world);
+		assertTrue(cam.isActive());
+		assertTrue(cam.computeCameraPose(world, UavAssetRegistry.shared(), 100_000_000L, 0.05f, null).isPresent());
+
+		UavDespawn blastDespawn = new UavDespawn(
+			88, 0, new double[] {10.0, 65.5, -45.0}, new float[] {0.0f, 1.0f, 0.0f}, Optional.of(55), true
+		);
+		world.apply(blastDespawn, 200L, 200_000_000L);
+		cam.onServerMessage(blastDespawn, world);
+
+		// Same-tick FpvLinkTelemetry(uavId=0) from server must NOT cancel the 0.65 s detonation hold!
+		FpvLinkTelemetry detachTel = new FpvLinkTelemetry(
+			0, 0, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f,
+			0.0f, 0.0f, 0.0f, 0, new double[] {0, 0, 0}, 0, ""
+		);
+		cam.onServerMessage(detachTel, world);
+
+		assertTrue(cam.isActive(), "detonated FPV must hold camera active during impact static window");
+		assertTrue(cam.isImpactStaticHoldActive(), "detonated FPV must enter impact static hold");
+		assertEquals(UavCameraState.IMPACT_STATIC_HOLD_DURATION_S, cam.impactStaticHoldRemainingS(), 1e-4f);
+		assertTrue(cam.reconcile(world, 0.0f), "reconcile must keep impact hold alive after UavDespawn removes UAV");
+
+		Optional<CameraPose> heldPose = cam.computeCameraPose(world, UavAssetRegistry.shared(), 300_000_000L, 0.30f, null);
+		assertTrue(heldPose.isPresent(), "camera must stay frozen near impact during hold");
+		double dx = heldPose.get().x() - 10.0;
+		double dy = heldPose.get().y() - 65.5;
+		double dz = heldPose.get().z() - (-45.0);
+		assertTrue(Math.sqrt(dx * dx + dy * dy + dz * dz) <= 3.0, "held camera must stay near detonation site");
+
+		var staticUniforms = UavSignalShaderBridge.buildImpactStaticUniformData(
+			cam.feedMode(), cam.impactStaticHoldRemainingS(), 1.25f
+		);
+		assertEquals(0.0f, staticUniforms.linkQ(), 1e-5f, "impact static must force zero linkQ");
+		assertEquals(1.0f, staticUniforms.freezeHold01(), 1e-5f, "impact static must maximize static/freeze veil");
+
+		// Advancing past remaining ~0.35 s auto-detaches cleanly back to operator.
+		Optional<CameraPose> afterHold = cam.computeCameraPose(world, UavAssetRegistry.shared(), 750_000_000L, 0.40f, null);
+		assertFalse(afterHold.isPresent(), "once hold timer expires, camera must return empty and detach");
+		assertFalse(cam.isActive(), "camera must auto-detach once impact static hold expires");
+		assertFalse(cam.isImpactStaticHoldActive());
+
+		// Manual [I]/Esc detach during hold must immediately clear hold.
+		world.apply(new UavSpawn(
+			89, 0, 101, 1, UavAssetRegistry.ID_FPV_QUAD_10, EquipmentAssetRegistry.ID_PG7VL_WARHEAD, 0,
+			new double[] {0.0, 70.0, 0.0}, new float[] {0.0f, 0.0f, -15.0f},
+			0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), new double[] {0.0, 64.0, -30.0}
+		), 800L, 800_000_000L);
+		cam.onServerMessage(new FpvLinkTelemetry(
+			89, 1, 1.0f, 0.0f, false, 0.0f, 0.0f, 0.0f,
+			1.0f, 6.0f, 0.0f, 0, new double[] {0, 0, 0}, 1, EquipmentAssetRegistry.ID_PG7VL_WARHEAD
+		), world);
+		UavDespawn blast2 = new UavDespawn(89, 0, new double[] {0.0, 64.0, -20.0}, new float[] {0, 1, 0}, Optional.empty(), true);
+		world.apply(blast2, 900L, 900_000_000L);
+		cam.onServerMessage(blast2, world);
+		assertTrue(cam.isImpactStaticHoldActive());
+		cam.detach();
+		assertFalse(cam.isActive());
+		assertFalse(cam.isImpactStaticHoldActive());
 	}
 
 	private static int findMatchingBrace(String src, int openIdx) {

@@ -75,6 +75,7 @@ public final class UavCameraState {
 	public static final int FLIGHT_MODE_HOVER_RECON = 2;
 
 	public static final float FORCE_DETACH_CONCUSSION_THRESHOLD = 0.45f;
+	public static final float IMPACT_STATIC_HOLD_DURATION_S = 0.65f;
 	public static final float BASE_FOV_FPV_DEG = 110.0f;
 	public static final float BASE_FOV_OPTIC_DEG = 62.0f;
 
@@ -136,6 +137,9 @@ public final class UavCameraState {
 	private boolean lancetManualEngaged;
 	private float lastLocalHp = Float.NaN;
 	private float lastLocalDetailedHp = Float.NaN;
+	private float impactStaticHoldRemainingS;
+	private CameraPose frozenImpactPose;
+	private CameraPose lastComputedPose;
 
 	public UavCameraState() {
 	}
@@ -158,6 +162,35 @@ public final class UavCameraState {
 
 	public boolean isCameraAttachedTo(int candidateUavId) {
 		return isActive() && uavId == candidateUavId;
+	}
+
+	public boolean isImpactStaticHoldActive() {
+		return active && impactStaticHoldRemainingS > 0.0f && frozenImpactPose != null;
+	}
+
+	public float impactStaticHoldRemainingS() {
+		return isImpactStaticHoldActive() ? impactStaticHoldRemainingS : 0.0f;
+	}
+
+	public float impactStaticElapsed01() {
+		if (!isImpactStaticHoldActive()) {
+			return 0.0f;
+		}
+		return 1.0f - Math.clamp(impactStaticHoldRemainingS / IMPACT_STATIC_HOLD_DURATION_S, 0.0f, 1.0f);
+	}
+
+	public boolean tickImpactStaticHold(float dtSeconds) {
+		if (!isImpactStaticHoldActive()) {
+			return false;
+		}
+		if (Float.isFinite(dtSeconds) && dtSeconds > 0.0f) {
+			impactStaticHoldRemainingS = Math.max(0.0f, impactStaticHoldRemainingS - dtSeconds);
+		}
+		if (impactStaticHoldRemainingS <= 0.0f) {
+			detachFromServer();
+			return false;
+		}
+		return true;
 	}
 
 	public CameraFeedMode feedMode() {
@@ -358,7 +391,9 @@ public final class UavCameraState {
 		if (resolved == null) {
 			return;
 		}
-		boolean sameUav = active && this.uavId == uav.uavId() && this.feedMode == resolved;
+		boolean sameUav = active && this.uavId == uav.uavId() && this.feedMode == resolved && !isImpactStaticHoldActive();
+		this.impactStaticHoldRemainingS = 0.0f;
+		this.frozenImpactPose = null;
 		this.active = true;
 		this.uavId = uav.uavId();
 		this.pendingAttachUavId = -1;
@@ -455,12 +490,16 @@ public final class UavCameraState {
 	}
 
 	private void detachLocal(boolean notifyServer) {
-		if (notifyServer && this.active && this.uavId > 0) {
+		boolean wasImpactHold = isImpactStaticHoldActive();
+		if (notifyServer && this.active && this.uavId > 0 && !wasImpactHold) {
 			this.pendingServerExitUavId = this.uavId;
 		}
 		this.active = false;
 		this.uavId = -1;
 		this.pendingAttachUavId = -1;
+		this.impactStaticHoldRemainingS = 0.0f;
+		this.frozenImpactPose = null;
+		this.lastComputedPose = null;
 		this.zoomIndex = 0;
 		this.flirActive = false;
 		this.acroMode = false;
@@ -571,11 +610,14 @@ public final class UavCameraState {
 		}
 		switch (msg) {
 			case FpvLinkTelemetry tel -> {
-				this.latestTelemetry = tel;
 				if (tel.uavId() <= 0) {
-					detachFromServer();
+					if (!isImpactStaticHoldActive()) {
+						this.latestTelemetry = tel;
+						detachFromServer();
+					}
 				} else {
-					boolean same = isActive() && this.uavId == tel.uavId();
+					this.latestTelemetry = tel;
+					boolean same = isActive() && !isImpactStaticHoldActive() && this.uavId == tel.uavId();
 					if (!same) {
 						UavClientEntity uav = worldState != null
 							? worldState.activeUav(tel.uavId()).orElse(null)
@@ -597,7 +639,13 @@ public final class UavCameraState {
 				}
 			}
 			case UavDespawn despawn -> {
-				if (despawn.uavId() == this.uavId || despawn.uavId() == this.pendingAttachUavId) {
+				if (despawn.uavId() == this.uavId) {
+					if (this.active && despawn.warheadDetonated()) {
+						enterImpactStaticHold(despawn);
+					} else {
+						detachFromServer();
+					}
+				} else if (despawn.uavId() == this.pendingAttachUavId) {
 					detachFromServer();
 				}
 			}
@@ -657,6 +705,9 @@ public final class UavCameraState {
 		if (seated || incapacitated || concussed) {
 			detachWithServerNotify();
 			return false;
+		}
+		if (isImpactStaticHoldActive()) {
+			return true;
 		}
 		UavClientEntity uav = worldState.activeUav(uavId).orElse(null);
 		if (uav == null || feedModeForSpec(uav.specId()).isEmpty()) {
@@ -846,6 +897,13 @@ public final class UavCameraState {
 		if (!isActive() || worldState == null) {
 			return Optional.empty();
 		}
+		if (isImpactStaticHoldActive()) {
+			CameraPose pose = frozenImpactPose;
+			if (!tickImpactStaticHold(dtS)) {
+				return Optional.empty();
+			}
+			return Optional.of(pose);
+		}
 		UavClientEntity uav = worldState.activeUav(uavId).orElse(null);
 		if (uav == null) {
 			return Optional.empty();
@@ -1001,7 +1059,39 @@ public final class UavCameraState {
 			}
 		}
 
-		return Optional.of(new CameraPose(eyeX, eyeY, eyeZ, outYawDeg, outPitchDeg, outRollDeg, fovDeg));
+		CameraPose pose = new CameraPose(eyeX, eyeY, eyeZ, outYawDeg, outPitchDeg, outRollDeg, fovDeg);
+		this.lastComputedPose = pose;
+		return Optional.of(pose);
+	}
+
+	private void enterImpactStaticHold(UavDespawn despawn) {
+		CameraPose ref = this.lastComputedPose;
+		float yawDeg = ref != null ? ref.yawDeg() : InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(gimbalYawRad));
+		float pitchDeg = ref != null ? ref.pitchDeg() : 0.0f;
+		float rollDeg = ref != null ? ref.rollDeg() : 0.0f;
+		float fovDeg = ref != null ? ref.fovDeg() : currentFovDeg();
+		double[] dp = despawn.pos();
+		double ax = (dp != null && dp.length >= 3 && Double.isFinite(dp[0])) ? dp[0] : (ref != null ? ref.x() : 0.0);
+		double ay = (dp != null && dp.length >= 3 && Double.isFinite(dp[1])) ? dp[1] : (ref != null ? ref.y() : 0.0);
+		double az = (dp != null && dp.length >= 3 && Double.isFinite(dp[2])) ? dp[2] : (ref != null ? ref.z() : 0.0);
+		// Pull camera back ~1.35 m along -forward (plus slight upward clearance) so blast flash/smoke stays visible.
+		double yawRad = Math.toRadians(yawDeg);
+		double pitchRad = Math.toRadians(pitchDeg);
+		double cosP = Math.cos(pitchRad);
+		double fwdX = -Math.sin(yawRad) * cosP;
+		double fwdY = -Math.sin(pitchRad);
+		double fwdZ = Math.cos(yawRad) * cosP;
+		double holdX = ax - fwdX * 1.35;
+		double holdY = Math.max(ay + 0.25, ay - fwdY * 1.35);
+		double holdZ = az - fwdZ * 1.35;
+		this.frozenImpactPose = new CameraPose(holdX, holdY, holdZ, yawDeg, pitchDeg, rollDeg, fovDeg);
+		this.impactStaticHoldRemainingS = IMPACT_STATIC_HOLD_DURATION_S;
+		this.liveForwardDown = false;
+		this.liveBackwardDown = false;
+		this.liveLeftDown = false;
+		this.liveRightDown = false;
+		this.liveClimbDown = false;
+		this.liveDescendDown = false;
 	}
 
 	private void updateFlightFeel(

@@ -536,4 +536,49 @@ final class UavLauncherRaycastAndUiTest {
 			"grounded quad in front of launcher must resolve closer (" + frontQuad.distM() + " < " + validHit.distM() + ")"
 		);
 	}
+
+	@Test
+	void launcherClientStateExtrapolatesReloadProgressAndRemainingSecondsSmoothly() {
+		ClientWorldState world = new ClientWorldState();
+		long t0 = 1_000_000_000L;
+		world.apply(new UavLauncherState(
+			71, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {0.0, 64.0, -3.0}, 0.0f,
+			UavLauncherClientState.STATE_RELOADING, 0.25f, 1
+		), 1000L, t0);
+
+		UavLauncherClientState launcher = world.uavLauncher(71).orElseThrow();
+		assertEquals(0.25f, launcher.reloadProgress(), 1e-4f);
+		assertEquals(0.25f, launcher.lastSyncProgress(), 1e-4f);
+
+		// Step smoothly over 1.2 s (24 ticks @ 0.05 s) on 6.0 s Shahed reload -> +0.20 progress => ~0.45.
+		for (int i = 0; i < 24; i++) {
+			world.tick(0.05f);
+		}
+		assertEquals(0.45f, launcher.reloadProgress(), 0.015f,
+			"reloadProgress should extrapolate smoothly between server ticks");
+		float remS = launcher.estimatedRemainingSeconds(6.0f);
+		assertEquals(3.3f, remS, 0.15f, "remaining seconds should match (1 - 0.45) * 6.0s");
+
+		String formatted = launcher.formatReloadProgressText(6.0f);
+		assertTrue(formatted.contains("45%") && formatted.contains("3.3") && formatted.contains("с"),
+			"formatted reload status must include live % and remaining seconds, got: " + formatted);
+
+		// LauncherDeckController reloadStatusText() must surface live % and seconds during STATE_RELOADING.
+		LauncherDeckController deck = new LauncherDeckController(
+			71, world, msg -> {}, id -> {}, () -> {}, () -> false
+		);
+		String deckText = deck.reloadStatusText();
+		assertTrue(deckText.startsWith("ЗАРЯЖАНИЕ ") && deckText.contains("%") && deckText.contains("с"),
+			"deck reloadStatusText must include live % and seconds, got: " + deckText);
+
+		// Sync at 1.0 (or completing extrapolation) formats cleanly as 100% with zero remaining seconds.
+		world.apply(new UavLauncherState(
+			71, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {0.0, 64.0, -3.0}, 0.0f,
+			UavLauncherClientState.STATE_RELOADING, 1.0f, 1
+		), 2000L, t0 + 1_000_000_000L);
+		assertEquals(0.0f, launcher.estimatedRemainingSeconds(6.0f), 1e-4f);
+		assertEquals("100%", launcher.formatReloadProgressText(6.0f));
+	}
 }

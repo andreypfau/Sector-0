@@ -217,6 +217,33 @@ public final class UavHudOverlay {
 		return rem > 0 ? rem + "/" + rem + " DROP" : "0/0 EMPTY";
 	}
 
+	public static String formatFpvPayloadStatusBadge(String payloadId, boolean warheadArmed) {
+		if (payloadId == null || payloadId.isBlank()) {
+			return "\u0411\u0415\u0417 \u0411\u0427 (Shift+\u041f\u041a\u041c)";
+		}
+		String label = switch (payloadId) {
+			case EquipmentAssetRegistry.ID_PG7VL_WARHEAD -> "\u041f\u0413-7\u0412\u041b";
+			case EquipmentAssetRegistry.ID_OG7V_WARHEAD -> "\u041e\u0413-7\u0412";
+			default -> compactPayloadTag(payloadId);
+		};
+		return "\u0411\u0427: " + label + (warheadArmed ? " [\u0412\u0417\u0412\u0415\u0414\u0415\u041d\u0410]" : " [\u041e\u0416\u0418\u0414\u0410\u041d\u0418\u0415]");
+	}
+
+	public static String formatMavicPayloadStatusBadge(String payloadId, int remainingDrops) {
+		int rem = Math.max(0, remainingDrops);
+		if (rem <= 0 || payloadId == null || payloadId.isBlank()) {
+			return "\u0411\u0415\u0417 \u0421\u0411\u0420\u041e\u0421\u0410";
+		}
+		String label = switch (payloadId) {
+			case EquipmentAssetRegistry.ID_VOG_17_DROP -> "\u0412\u041e\u0413-17";
+			case EquipmentAssetRegistry.ID_HEDP_DROP_MUN -> "HEDP";
+			case EquipmentAssetRegistry.ID_M67_GRENADE -> "M67";
+			case EquipmentAssetRegistry.ID_F1_GRENADE -> "\u0424-1";
+			default -> compactPayloadTag(payloadId);
+		};
+		return "\u0421\u0411\u0420\u041e\u0421: " + label + " \u00d7" + rem;
+	}
+
 	public static String resolveInfantryGrenadeLabel(String grenadeId, boolean pinPulled, boolean cooked) {
 		if (!pinPulled || !EquipmentAssetRegistry.isGrenadeItemId(grenadeId)) {
 			return "";
@@ -352,6 +379,10 @@ public final class UavHudOverlay {
 	) {
 		UavCameraState uavCam = UavCameraState.shared();
 		if (!uavCam.isActive() || client == null || font == null || worldState == null) {
+			return;
+		}
+		if (uavCam.isImpactStaticHoldActive()) {
+			renderImpactDetonationStaticOverlay(gfx, font, uavCam, screenW, screenH, nowMs);
 			return;
 		}
 		int uavId = uavCam.activeUavId();
@@ -505,13 +536,15 @@ public final class UavHudOverlay {
 			drawClampedPill(gfx, font, 8 + jitterX, 38 + jitterY, screenW, screenH, "GROUNDED", COLOR_WARN, COLOR_WARN);
 		}
 
-		// Top-right camera tilt and warhead safety/armed status
+		// Top-right camera tilt and warhead/payload status badge
 		String camStr = String.format(Locale.ROOT, "CAM %.0f\u00b0", uavCam.camTiltDeg());
 		drawClampedPillRight(gfx, font, screenW - 8 + jitterX, 8 + jitterY, screenW, screenH, camStr, TEXT_BRIGHT, HAIRLINE);
-		String payloadTag = compactPayloadTag(uavEntity != null ? uavEntity.loadedPayloadId() : (tel != null ? tel.loadedPayloadId() : ""));
-		String armStr = (warheadArmed ? "WH ARMED" : "WH SAFE") + (payloadTag.isEmpty() ? "" : " " + payloadTag);
-		drawClampedPillRight(gfx, font, screenW - 8 + jitterX, 23 + jitterY, screenW, screenH, armStr,
-			warheadArmed ? COLOR_ALERT : COLOR_READY, warheadArmed ? COLOR_ALERT : COLOR_READY);
+		String rawPayloadId = resolveLoadedPayloadId(uavEntity, tel);
+		boolean hasPayload = !rawPayloadId.isEmpty();
+		String payloadBadge = formatFpvPayloadStatusBadge(rawPayloadId, warheadArmed);
+		int badgeCol = !hasPayload ? COLOR_ALERT : (warheadArmed ? COLOR_ALERT : COLOR_WARN);
+		drawClampedPillRight(gfx, font, screenW - 8 + jitterX, 23 + jitterY, screenW, screenH, payloadBadge,
+			badgeCol, badgeCol);
 
 		// Analog crosshair + slight bank ticks
 		int retCol = 0xE8F0F4F8;
@@ -770,7 +803,7 @@ public final class UavHudOverlay {
 			String.format(Locale.ROOT, "AGL %.1f m", aglM), TEXT_BRIGHT, HAIRLINE);
 		drawClampedPillRight(gfx, font, rightEdge, ry + 15, screenW, screenH,
 			String.format(Locale.ROOT, "T_fall %.2f s", tFall), COLOR_CYAN, HAIRLINE);
-		String dropLabel = formatMavicDropsLabel(payloadId, remDrops);
+		String dropLabel = formatMavicPayloadStatusBadge(payloadId, remDrops);
 		drawClampedPillRight(gfx, font, rightEdge, ry + 30, screenW, screenH,
 			dropLabel, remDrops > 0 ? COLOR_WARN : TEXT_MUTED, remDrops > 0 ? COLOR_WARN : HAIRLINE);
 		if (isMavicAirburstCapablePayload(payloadId)) {
@@ -1390,6 +1423,47 @@ public final class UavHudOverlay {
 			return (deg % 360.0 + 360.0) % 360.0;
 		}
 		return 0.0;
+	}
+
+	private static void renderImpactDetonationStaticOverlay(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		UavCameraState uavCam,
+		int screenW,
+		int screenH,
+		long nowMs
+	) {
+		float elapsed01 = uavCam.impactStaticElapsed01();
+		// Crisp detonation flash in first ~30% of the 0.65 s hold, then dark analog static cut-out.
+		if (elapsed01 < 0.32f) {
+			float flashT = 1.0f - (elapsed01 / 0.32f);
+			int alpha = Math.clamp(Math.round(flashT * flashT * 215.0f), 0, 220);
+			gfx.fill(0, 0, screenW, screenH, (alpha << 24) | 0xFFF5E6);
+		}
+		int cx = screenW / 2;
+		int cy = screenH / 2;
+		if (((nowMs / 80L) & 1L) == 0L || elapsed01 > 0.25f) {
+			drawCenterWarningBanner(
+				gfx, font, cx, clampHudY(cy - 8, 16, screenH),
+				"\u0421\u0418\u0413\u041d\u0410\u041b \u041f\u041e\u0422\u0415\u0420\u042f\u041d // \u041f\u041e\u0414\u0420\u042b\u0412",
+				COLOR_ALERT, screenW
+			);
+		}
+	}
+
+	private static String resolveLoadedPayloadId(UavClientEntity uavEntity, FpvLinkTelemetry tel) {
+		if (tel != null && tel.loadedPayloadId() != null && !tel.loadedPayloadId().isEmpty()) {
+			return tel.loadedPayloadId();
+		}
+		if (uavEntity != null) {
+			if (uavEntity.loadedPayloadId() != null && !uavEntity.loadedPayloadId().isEmpty()) {
+				return uavEntity.loadedPayloadId();
+			}
+			if (uavEntity.payloadId() != null && !uavEntity.payloadId().isEmpty()) {
+				return uavEntity.payloadId();
+			}
+		}
+		return "";
 	}
 
 	private static String compactPayloadTag(String payloadId) {

@@ -80,19 +80,20 @@ use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_vanilla_inventory::{VanillaInventoryPlugin, VanillaInventoryRequests};
 use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
 use sector0_protocol::messages::{
-    ClientMessage, FPV_INPUT_FLAG_MOTORS_ARMED, FpvControlInputMsg, ServerMessage,
-    UAV_FLAG_OPERATOR_LIVE, UavCameraSwitchMsg, UavCommandMsg, UavEquipmentActionMsg,
-    UavFlightPhase, UavLaunchOrderMsg, UavLauncherInteractMsg, UavStateEntry, UavWaypointEntry,
+    ClientMessage, FPV_INPUT_FLAG_DETONATE_MANUAL, FPV_INPUT_FLAG_MOTORS_ARMED, FpvControlInputMsg,
+    ServerMessage, UAV_FLAG_OPERATOR_LIVE, UavCameraSwitchMsg, UavCommandMsg,
+    UavEquipmentActionMsg, UavFlightPhase, UavLaunchOrderMsg, UavLauncherInteractMsg,
+    UavPayloadDropMsg, UavStateEntry, UavWaypointEntry,
 };
 use sector0_protocol::{decode_server, encode_client};
 use sector0_server::Sector0ServerPlugin;
 use sector0_server::equipment_items::{
     EquipmentRequestSource, ITEM_ID_FIBER_SPOOL_MODULE, ITEM_ID_FPV_CONTROLLER,
-    ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10, ITEM_ID_LANCET_3, ITEM_ID_LANCET_3_CATAPULT,
-    ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC, ITEM_ID_PG7VL_WARHEAD, ITEM_ID_RQ20_PUMA,
-    ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_TACTICAL_RADIO, ITEM_ID_UAV_BATTERY,
-    ITEM_ID_UAV_TABLET, give_equipment_item_with_count, place_equipment_in_slot,
-    player_count_item_anywhere,
+    ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10, ITEM_ID_HEDP_DROP_MUN, ITEM_ID_LANCET_3,
+    ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_M67_FRAG_GRENADE, ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC,
+    ITEM_ID_PG7VL_WARHEAD, ITEM_ID_RQ20_PUMA, ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL,
+    ITEM_ID_TACTICAL_RADIO, ITEM_ID_UAV_BATTERY, ITEM_ID_UAV_TABLET, ITEM_ID_VOG_17_DROP,
+    give_equipment_item_with_count, place_equipment_in_slot, player_count_item_anywhere,
 };
 use sector0_server::proving_ground::GROUND_SURFACE_Y;
 use sector0_server::uav_plugin::{UavChunkTicketTracker, UavFlightDynamics, UavRegistry};
@@ -2323,4 +2324,459 @@ fn grounded_fpv_mode2_acro_ramp_takes_off_cleanly_radio_and_fiber() {
         );
         s.ticks_all(1);
     }
+}
+
+#[test]
+fn armed_fpv_ground_impact_detonates_even_when_battery_exhausted() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "EmptyBattFpvOp",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_FPV_QUAD_10, 1, Some(1)));
+    assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 1, Some(2)));
+    assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 1, Some(3)));
+    assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, Some(4)));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, Some(5)));
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let fpv_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("fpv spawned");
+
+    // Place armed FPV with exhausted battery right above unloaded ground slamming down.
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(fpv_id).expect("fpv active");
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.flight_time_s = 2.0;
+            q.warhead_armed = true;
+            q.remaining_battery_s = 0.0;
+            q.pos = GlamDVec3::new(160.0, ground_y + 0.12, -160.0);
+            q.prev_pos = GlamDVec3::new(160.0, ground_y + 1.0, -160.0);
+            q.vel = GlamDVec3::new(0.0, -12.0, 0.0);
+        }
+    }
+
+    let msgs = decode_all_packets(&s.ticks_all(4));
+    let despawn = msgs.iter().find_map(|m| match m {
+        ServerMessage::UavDespawn(d) if d.uav_id == fpv_id => Some(*d),
+        _ => None,
+    });
+    assert!(
+        despawn.is_some_and(|d| d.warhead_detonated && d.reason == 0),
+        "armed FPV slamming into ground with empty battery MUST detonate with DESPAWN_REASON_IMPACT (0), got {despawn:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, ServerMessage::BlastWaveEvent(_))),
+        "armed empty-battery FPV ground impact must emit BlastWaveEvent"
+    );
+}
+
+#[test]
+fn manual_fpv_detonation_and_mavic_drops_emit_xray_hit_on_vehicle() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "XRayDroneOp",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_FPV_QUAD_10, 1, None));
+    assert!(s.give_item(op, ITEM_ID_MAVIC_3T, 3, None));
+    assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 5, None));
+    assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 1, None));
+    assert!(s.give_item(op, ITEM_ID_VOG_17_DROP, 2, None));
+    assert!(s.give_item(op, ITEM_ID_M67_FRAG_GRENADE, 1, None));
+    assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, None));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, None));
+    assert!(s.give_item(op, ITEM_ID_MAVIC_RC, 1, None));
+    assert!(s.give_item(op, ITEM_ID_HEDP_DROP_MUN, 1, None));
+
+    // 1) Manual FPV detonation (LMB) hovering 1.2 m beside/above target Abrams -> must emit XRayHit to operator!
+    let tank1_pos = GlamDVec3::new(0.0, ground_y, -28.0);
+    let tank1_id = s.spawn_vehicle("m1a2_sepv3_abrams", tank1_pos, 0.0, 2);
+    s.ticks_all(2);
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let fpv_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("fpv spawned");
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0,
+            uav_id: fpv_id,
+        }),
+    );
+    s.ticks_all(1);
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(fpv_id).expect("fpv active");
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.flight_time_s = 2.0;
+            q.warhead_armed = true;
+            q.pos = GlamDVec3::new(tank1_pos.x + 2.4, ground_y + 1.8, tank1_pos.z);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::ZERO;
+        }
+    }
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::FpvControlInput(FpvControlInputMsg {
+            uav_id: fpv_id,
+            seq: 10,
+            flight_mode: 0,
+            throttle: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            yaw: 0.0,
+            cam_tilt_deg: 25.0,
+            flags: FPV_INPUT_FLAG_MOTORS_ARMED | FPV_INPUT_FLAG_DETONATE_MANUAL,
+        }),
+    );
+    let manual_msgs = decode_all_packets(&s.ticks_all(3));
+    assert!(
+        manual_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::XRayHit(x) if x.target_vehicle_id == tank1_id)),
+        "manual FPV detonation near tank must emit ServerMessage::XRayHit for vehicle {tank1_id}"
+    );
+
+    // 2) Impact-fuzed VOG-17 dropped from Mavic onto/beside Abrams -> must emit XRayHit to operator!
+    let tank2_pos = GlamDVec3::new(24.0, ground_y, -28.0);
+    let tank2_id = s.spawn_vehicle("m1a2_sepv3_abrams", tank2_pos, 0.0, 2);
+    s.ticks_all(2);
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_VOG_17_DROP.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_VOG_17_DROP.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let mavic_vog_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("mavic vog spawned");
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(mavic_vog_id).expect("mavic active");
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            // Offset slightly off-center near tank side/roof edge so proximity/OBB path is exercised too.
+            q.pos = GlamDVec3::new(tank2_pos.x + 2.35, ground_y + 8.0, tank2_pos.z);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::ZERO;
+        }
+    }
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavPayloadDrop(UavPayloadDropMsg {
+            uav_id: mavic_vog_id,
+            slot_index: 0,
+        }),
+    );
+    let vog_msgs = decode_all_packets(&s.ticks_all(40));
+    assert!(
+        vog_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::XRayHit(x) if x.target_vehicle_id == tank2_id)),
+        "VOG-17 dropped from Mavic onto/beside Abrams must emit ServerMessage::XRayHit for vehicle {tank2_id}"
+    );
+
+    // 3) Timed M67 frag grenade dropped from Mavic onto Abrams roof -> on fuze detonation must emit XRayHit!
+    let tank3_pos = GlamDVec3::new(-24.0, ground_y, -28.0);
+    let tank3_id = s.spawn_vehicle("m1a2_sepv3_abrams", tank3_pos, 0.0, 2);
+    s.ticks_all(2);
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_M67_FRAG_GRENADE.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_M67_FRAG_GRENADE.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let mavic_m67_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("mavic m67 spawned");
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(mavic_m67_id).expect("mavic m67 active");
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.pos = GlamDVec3::new(tank3_pos.x, ground_y + 7.5, tank3_pos.z);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::ZERO;
+        }
+    }
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavPayloadDrop(UavPayloadDropMsg {
+            uav_id: mavic_m67_id,
+            slot_index: 0,
+        }),
+    );
+    // M67 fuze is 4.2 s = 84 ticks; tick 100 to guarantee detonation.
+    let m67_msgs = decode_all_packets(&s.ticks_all(100));
+    assert!(
+        m67_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::XRayHit(x) if x.target_vehicle_id == tank3_id)),
+        "timed M67 grenade dropped from Mavic onto Abrams must emit ServerMessage::XRayHit on detonation for vehicle {tank3_id}"
+    );
+
+    // 4) Impact-fuzed 40mm HEDP dropped from Mavic onto Abrams turret/hull OBB edge -> must emit XRayHit!
+    let tank4_pos = GlamDVec3::new(0.0, ground_y, -56.0);
+    let tank4_id = s.spawn_vehicle("m1a2_sepv3_abrams", tank4_pos, 0.0, 2);
+    s.ticks_all(2);
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_HEDP_DROP_MUN.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_HEDP_DROP_MUN.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let mavic_hedp_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("mavic hedp spawned");
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(mavic_hedp_id).expect("mavic hedp active");
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.pos = GlamDVec3::new(tank4_pos.x + 1.95, ground_y + 7.0, tank4_pos.z + 0.5);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::ZERO;
+        }
+    }
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavPayloadDrop(UavPayloadDropMsg {
+            uav_id: mavic_hedp_id,
+            slot_index: 0,
+        }),
+    );
+    let hedp_msgs = decode_all_packets(&s.ticks_all(40));
+    assert!(
+        hedp_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::XRayHit(x) if x.target_vehicle_id == tank4_id)),
+        "HEDP dropped from Mavic onto Abrams OBB edge must emit ServerMessage::XRayHit for vehicle {tank4_id}"
+    );
+}
+
+#[test]
+fn launcher_reload_broadcasts_realtime_progress_ticks() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "LauncherTimerOp",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_SHAHED_LAUNCHER_RAIL, 1, Some(1)));
+    assert!(s.give_item(op, ITEM_ID_SHAHED_136, 1, Some(2)));
+
+    // Deploy Shahed rail launcher directly in front of player.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1, // PlaceLauncher
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_SHAHED_LAUNCHER_RAIL.to_owned(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let launcher_id = decode_all_packets(&s.ticks_all(3))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavLauncherState(st) => Some(st.launcher_id),
+            _ => None,
+        })
+        .expect("shahed launcher deployed");
+
+    // Start reload (action = 2).
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+
+    let mut intermediate_progresses = Vec::new();
+    for _ in 0..130 {
+        let msgs = decode_all_packets(&s.ticks_all(1));
+        for m in msgs {
+            if let ServerMessage::UavLauncherState(st) = m
+                && st.launcher_id == launcher_id
+                && st.state == 2 // STATE_RELOADING
+                && st.reload_progress > 0.01
+                && st.reload_progress < 0.99
+            {
+                intermediate_progresses.push(st.reload_progress);
+            }
+        }
+    }
+    assert!(
+        intermediate_progresses.len() >= 10,
+        "launcher reload must broadcast multiple intermediate 5 Hz progress ticks (0 < p < 1), got {} ({intermediate_progresses:?})",
+        intermediate_progresses.len()
+    );
+    assert!(
+        intermediate_progresses.windows(2).all(|w| w[1] >= w[0]),
+        "reload progress updates must be monotonically increasing: {intermediate_progresses:?}"
+    );
 }

@@ -250,11 +250,38 @@ public final class UavSignalShaderBridge {
 		);
 	}
 
+	public static SignalUniformData buildImpactStaticUniformData(
+		CameraFeedMode feedMode,
+		float remainingS,
+		float timeSec
+	) {
+		int mode = feedMode == CameraFeedMode.LANCET_NOSE ? SIGNAL_LANCET_CAM : SIGNAL_ANALOG_FPV;
+		float safeTime = finiteOr(timeSec, 0.0f);
+		float rollPhase = (float) ((safeTime * 3.5) % 1.0);
+		return sanitizeUniformData(
+			mode,
+			0.0f,
+			1.0f,
+			0.0f,
+			rollPhase,
+			1.0f,
+			0.0f,
+			0.34f,
+			safeTime,
+			0.42f,
+			0.0f,
+			1.0f
+		);
+	}
+
 	public static SignalUniformData resolveCurrentUniformData() {
 		UavCameraState uavCam = UavCameraState.shared();
 		float timeSec = (float) ((System.nanoTime() & 0x3FFF_FFFF_FFFFL) * 1e-9);
 		if (!uavCam.isActive()) {
 			return sanitizeUniformData(0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, timeSec, 0.0f, 0.0f, 0.0f);
+		}
+		if (uavCam.isImpactStaticHoldActive()) {
+			return buildImpactStaticUniformData(uavCam.feedMode(), uavCam.impactStaticHoldRemainingS(), timeSec);
 		}
 		int activeId = uavCam.activeUavId();
 		ClientWorldState worldState = Sector0ClientMod.worldState();

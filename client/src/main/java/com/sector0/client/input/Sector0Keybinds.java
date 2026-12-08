@@ -2538,10 +2538,17 @@ public final class Sector0Keybinds {
 
 		int activeUavId = uavCam.activeUavId();
 		if (consumeAllClicks(uavCameraFeed)) {
+			boolean wasImpactHold = uavCam.isImpactStaticHoldActive();
 			uavCam.detach();
-			Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_EXIT_FEED, activeUavId));
+			if (!wasImpactHold && activeUavId > 0) {
+				Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_EXIT_FEED, activeUavId));
+			}
 			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
 			onExternalUavCameraExit(client);
+			return;
+		}
+		if (uavCam.isImpactStaticHoldActive()) {
+			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
 			return;
 		}
 		if (consumeAllClicks(uavNext)) {

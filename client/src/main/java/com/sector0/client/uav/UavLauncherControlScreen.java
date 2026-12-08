@@ -301,9 +301,8 @@ public final class UavLauncherControlScreen extends Screen {
 					}
 					yield "НЕТ БПЛА В ИНВЕНТАРЕ";
 				}
-				case UavLauncherClientState.STATE_RELOADING -> String.format(
-					Locale.ROOT, "ЗАРЯЖАНИЕ %d%%", Math.round(Math.clamp(l.reloadProgress(), 0.0f, 1.0f) * 100.0f)
-				);
+				case UavLauncherClientState.STATE_RELOADING ->
+					"\u0417\u0410\u0420\u042f\u0416\u0410\u041d\u0418\u0415 " + l.formatReloadProgressText();
 				case UavLauncherClientState.STATE_FIRING -> "ВЫПОЛНЯЕТСЯ ПУСК";
 				case UavLauncherClientState.STATE_ARMED -> "ГОТОВ К ПУСКУ";
 				default -> "СВЁРНУТО";
@@ -614,9 +613,16 @@ public final class UavLauncherControlScreen extends Screen {
 		);
 		if (state == UavLauncherClientState.STATE_RELOADING && launcher != null) {
 			Pseudo3DUiToolkit.drawLedLevelBar(
-				gfx, gx + 8, gy + 50, 8, 12, 7, 2,
+				gfx, gx + 8, gy + 50, 7, 10, 7, 2,
 				launcher.reloadProgress(), 0xFFF2BE38, 0, a
 			);
+			if (this.font != null) {
+				float rem = launcher.estimatedRemainingSeconds();
+				String eta = rem > 0.05f
+					? String.format(Locale.ROOT, "~%.1f\u0441", rem)
+					: "100%";
+				gfx.text(this.font, eta, gx + 96, gy + 50, Pseudo3DUiToolkit.applyAlpha(0xFFF2BE38, a), false);
+			}
 		} else if (this.font != null) {
 			String tgtMode = controller.plan().hasAnyRoutePoint() ? "ROUTE LOCKED" : "AUTO AZIMUTH";
 			int col = controller.plan().hasAnyRoutePoint() ? 0xFF56F08A : 0xFFB0BCB4;

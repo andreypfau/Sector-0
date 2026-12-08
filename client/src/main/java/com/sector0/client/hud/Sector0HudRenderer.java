@@ -1347,8 +1347,7 @@ public final class Sector0HudRenderer {
 				accentArgb = COLOR_READY;
 			}
 			case UavLauncherClientState.STATE_RELOADING -> {
-				int pct = Math.round(Math.clamp(launcher.reloadProgress(), 0.0f, 1.0f) * 100.0f);
-				actions = List.of(new CalloutAction("", String.format(Locale.ROOT, "Заряжание %d%%...", pct)));
+				actions = List.of(new CalloutAction("", "\u0417\u0430\u0440\u044f\u0436\u0430\u043d\u0438\u0435 " + launcher.formatReloadProgressText()));
 				accentArgb = COLOR_WARN;
 			}
 			case UavLauncherClientState.STATE_FIRING -> {
