@@ -1,0 +1,553 @@
+package com.sector0.client.medical;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.model.GeoModel;
+import com.sector0.client.model.GeoModelLoader;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.CustomData;
+
+/**
+ * Thread-safe classpath registry for all 10 medical 3D models, 6 provision 3D models,
+ * 6 body-dressing/shrapnel 3D overlays, Bedrock {@code .animation.json} keyframe sets,
+ * and NBT medical charge inspection.
+ */
+public final class MedicalAssetRegistry {
+	public static final String ITEM_TAG_KEY = EquipmentAssetRegistry.ITEM_TAG_KEY;
+	public static final String NBT_CHARGES_KEY = "sector0_med_charges";
+	public static final String NBT_MAX_CHARGES_KEY = "sector0_med_max_charges";
+	public static final String NBT_BLISTER_MASK_KEY = "sector0_blister_mask";
+	public static final float MEDICAL_UNITS_PER_METER = 16.0f;
+
+	public static final String ID_FIELD_PLASTER = "field_plaster";
+	public static final String ID_ASEPTIC_BANDAGE = "aseptic_bandage";
+	public static final String ID_TOURNIQUET_CAT = "tourniquet_cat";
+	public static final String ID_ALU_SPLINT = "alu_splint";
+	public static final String ID_IFAK_MEDKIT = "ifak_medkit";
+	public static final String ID_CMS_KIT = "cms_kit";
+	public static final String ID_ANALGIN_BLISTER = "analgin_blister";
+	public static final String ID_CHARCOAL_BLISTER = "charcoal_blister";
+	public static final String ID_ADRENALINE_SYRINGE = "adrenaline_syringe";
+	public static final String ID_MORPHINE_SYRINGE = "morphine_syringe";
+
+	public static final String ID_CANTEEN_WATER = "canteen_water";
+	public static final String ID_WATER_BOTTLE = "water_bottle";
+	public static final String ID_MRE_RATION = "mre_ration";
+	public static final String ID_TUSHONKA_CAN = "tushonka_can";
+	public static final String ID_RATION_BAR = "ration_bar";
+	public static final String ID_ENERGY_DRINK = "energy_drink";
+
+	public static final String OVERLAY_SHRAPNEL = "wound_shrapnel_shard";
+	public static final String OVERLAY_PLASTER = "applied_plaster";
+	public static final String OVERLAY_BANDAGE = "applied_bandage_wrap";
+	public static final String OVERLAY_TOURNIQUET = "applied_tourniquet";
+	public static final String OVERLAY_SPLINT = "applied_splint";
+	public static final String OVERLAY_TAMPONADE = "applied_tamponade_pad";
+
+	public static final Set<String> MEDICAL_IDS = Set.of(
+		ID_FIELD_PLASTER, ID_ASEPTIC_BANDAGE, ID_TOURNIQUET_CAT, ID_ALU_SPLINT, ID_IFAK_MEDKIT,
+		ID_CMS_KIT, ID_ANALGIN_BLISTER, ID_CHARCOAL_BLISTER, ID_ADRENALINE_SYRINGE, ID_MORPHINE_SYRINGE
+	);
+
+	public static final Set<String> PROVISION_IDS = Set.of(
+		ID_CANTEEN_WATER, ID_WATER_BOTTLE, ID_MRE_RATION, ID_TUSHONKA_CAN, ID_RATION_BAR, ID_ENERGY_DRINK
+	);
+
+	public static final Set<String> OVERLAY_IDS = Set.of(
+		OVERLAY_SHRAPNEL, OVERLAY_PLASTER, OVERLAY_BANDAGE, OVERLAY_TOURNIQUET, OVERLAY_SPLINT, OVERLAY_TAMPONADE
+	);
+
+	private static final Pattern SAFE_ID = Pattern.compile("[a-z0-9_.-]+");
+
+	public record Keyframe3(float timeSec, float x, float y, float z) {
+	}
+
+	public record BoneTrack(List<Keyframe3> position, List<Keyframe3> rotationDeg) {
+		public BoneMotion sample(float timeSec) {
+			float[] pos = sampleTrack(position, timeSec);
+			float[] rot = sampleTrack(rotationDeg, timeSec);
+			return new BoneMotion(
+				pos[0], pos[1], pos[2],
+				(float) Math.toRadians(rot[0]),
+				(float) Math.toRadians(rot[1]),
+				(float) Math.toRadians(rot[2])
+			);
+		}
+	}
+
+	public record AnimationClip(String name, float lengthSec, boolean loop, Map<String, BoneTrack> bones) {
+		public Map<String, BoneMotion> sampleAll(float timeSec) {
+			float t = normalizeTime(timeSec);
+			Map<String, BoneMotion> out = new LinkedHashMap<>(bones.size());
+			for (var e : bones.entrySet()) {
+				out.put(e.getKey(), e.getValue().sample(t));
+			}
+			return out;
+		}
+
+		public BoneMotion sampleBone(String boneName, float timeSec) {
+			BoneTrack track = bones.get(boneName);
+			return track == null ? BoneMotion.ZERO : track.sample(normalizeTime(timeSec));
+		}
+
+		private float normalizeTime(float timeSec) {
+			float safe = Float.isFinite(timeSec) ? Math.max(0.0f, timeSec) : 0.0f;
+			if (lengthSec <= 1e-4f) {
+				return 0.0f;
+			}
+			return loop ? (safe % lengthSec) : Math.min(safe, lengthSec);
+		}
+	}
+
+	public static final class GeoAnimationSet {
+		public static final GeoAnimationSet EMPTY = new GeoAnimationSet(Map.of());
+
+		private final Map<String, AnimationClip> clips;
+
+		private GeoAnimationSet(Map<String, AnimationClip> clips) {
+			this.clips = Collections.unmodifiableMap(clips);
+		}
+
+		public Set<String> clipNames() {
+			return clips.keySet();
+		}
+
+		public Optional<AnimationClip> findClip(String shortOrFullName) {
+			if (shortOrFullName == null || shortOrFullName.isBlank()) {
+				return Optional.empty();
+			}
+			AnimationClip exact = clips.get(shortOrFullName);
+			if (exact != null) {
+				return Optional.of(exact);
+			}
+			String suffix = "." + shortOrFullName;
+			for (var entry : clips.entrySet()) {
+				if (entry.getKey().endsWith(suffix)) {
+					return Optional.of(entry.getValue());
+				}
+			}
+			return Optional.empty();
+		}
+
+		public Map<String, BoneMotion> sampleAll(String clipName, float timeSec) {
+			return findClip(clipName).map(c -> c.sampleAll(timeSec)).orElse(Map.of());
+		}
+
+		public BoneMotion sampleBone(String clipName, String boneName, float timeSec) {
+			return findClip(clipName).map(c -> c.sampleBone(boneName, timeSec)).orElse(BoneMotion.ZERO);
+		}
+
+		public static GeoAnimationSet parse(String json) {
+			if (json == null || json.isBlank()) {
+				return EMPTY;
+			}
+			JsonObject root = JsonParser.parseString(json).getAsJsonObject();
+			JsonObject animsObj = root.getAsJsonObject("animations");
+			if (animsObj == null || animsObj.isEmpty()) {
+				return EMPTY;
+			}
+			Map<String, AnimationClip> parsed = new LinkedHashMap<>();
+			for (var entry : animsObj.entrySet()) {
+				if (!entry.getValue().isJsonObject()) {
+					continue;
+				}
+				JsonObject clipObj = entry.getValue().getAsJsonObject();
+				float len = clipObj.has("animation_length") && clipObj.get("animation_length").isJsonPrimitive()
+					? Math.max(0.0f, clipObj.get("animation_length").getAsFloat())
+					: 1.0f;
+				boolean loop = clipObj.has("loop") && clipObj.get("loop").isJsonPrimitive()
+					&& ("true".equalsIgnoreCase(clipObj.get("loop").getAsString()));
+				Map<String, BoneTrack> boneMap = new LinkedHashMap<>();
+				if (clipObj.has("bones") && clipObj.get("bones").isJsonObject()) {
+					JsonObject bonesObj = clipObj.getAsJsonObject("bones");
+					for (var boneEntry : bonesObj.entrySet()) {
+						if (!boneEntry.getValue().isJsonObject()) {
+							continue;
+						}
+						JsonObject bo = boneEntry.getValue().getAsJsonObject();
+						List<Keyframe3> pos = parseTrack(bo.get("position"));
+						List<Keyframe3> rot = parseTrack(bo.get("rotation"));
+						boneMap.put(boneEntry.getKey(), new BoneTrack(pos, rot));
+					}
+				}
+				parsed.put(entry.getKey(), new AnimationClip(entry.getKey(), len, loop, boneMap));
+			}
+			return new GeoAnimationSet(parsed);
+		}
+	}
+
+	public record MedicalModelAssets(
+		String id,
+		GeoModel geo,
+		Identifier textureId,
+		float unitsPerMeter,
+		GeoAnimationSet animations
+	) {
+		public MedicalModelAssets {
+			id = Objects.requireNonNull(id, "id");
+			geo = Objects.requireNonNull(geo, "geo");
+			textureId = Objects.requireNonNull(textureId, "textureId");
+			animations = animations == null ? GeoAnimationSet.EMPTY : animations;
+			if (!Float.isFinite(unitsPerMeter) || unitsPerMeter <= 0.0f) {
+				throw new IllegalArgumentException("unitsPerMeter must be positive");
+			}
+		}
+	}
+
+	private final ConcurrentHashMap<String, MedicalModelAssets> medicalCache = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<String, MedicalModelAssets> provisionCache = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<String, MedicalModelAssets> overlayCache = new ConcurrentHashMap<>();
+
+	public static boolean isMedicalItem(String itemId) {
+		return itemId != null && MEDICAL_IDS.contains(itemId);
+	}
+
+	public static boolean isProvisionItem(String itemId) {
+		return itemId != null && PROVISION_IDS.contains(itemId);
+	}
+
+	public static boolean isMedicalOrProvision(String itemId) {
+		return isMedicalItem(itemId) || isProvisionItem(itemId);
+	}
+
+	public static boolean isBlisterItem(String itemId) {
+		return ID_ANALGIN_BLISTER.equals(itemId) || ID_CHARCOAL_BLISTER.equals(itemId);
+	}
+
+	public static boolean isSyringeItem(String itemId) {
+		return ID_ADRENALINE_SYRINGE.equals(itemId) || ID_MORPHINE_SYRINGE.equals(itemId);
+	}
+
+	public static int defaultInitialCharges(String itemId) {
+		if (itemId == null) {
+			return 0;
+		}
+		return switch (itemId) {
+			case ID_FIELD_PLASTER, ID_TOURNIQUET_CAT, ID_ALU_SPLINT -> 1;
+			case ID_ASEPTIC_BANDAGE, ID_TUSHONKA_CAN, ID_RATION_BAR, ID_ENERGY_DRINK -> 2;
+			case ID_WATER_BOTTLE, ID_MRE_RATION -> 3;
+			case ID_CHARCOAL_BLISTER, ID_CANTEEN_WATER -> 4;
+			case ID_CMS_KIT -> 5;
+			case ID_ANALGIN_BLISTER -> 6;
+			case ID_ADRENALINE_SYRINGE, ID_MORPHINE_SYRINGE -> 100;
+			case ID_IFAK_MEDKIT -> 300;
+			default -> 0;
+		};
+	}
+
+	public static String displayNameRu(String itemId) {
+		if (itemId == null) {
+			return "";
+		}
+		return switch (itemId) {
+			case ID_FIELD_PLASTER -> "Полевой пластырь";
+			case ID_ASEPTIC_BANDAGE -> "Стерильный бинт";
+			case ID_TOURNIQUET_CAT -> "Жгут CAT";
+			case ID_ALU_SPLINT -> "Складная шина";
+			case ID_IFAK_MEDKIT -> "Аптечка IFAK";
+			case ID_CMS_KIT -> "Хирургический набор CMS";
+			case ID_ANALGIN_BLISTER -> "Анальгин";
+			case ID_CHARCOAL_BLISTER -> "Активированный уголь";
+			case ID_ADRENALINE_SYRINGE -> "Шприц адреналина";
+			case ID_MORPHINE_SYRINGE -> "Шприц-тюбик морфина";
+			case ID_CANTEEN_WATER -> "Армейская фляга";
+			case ID_WATER_BOTTLE -> "Бутылка воды";
+			case ID_MRE_RATION -> "Сухой паёк ИРП";
+			case ID_TUSHONKA_CAN -> "Тушёнка";
+			case ID_RATION_BAR -> "Армейский батончик";
+			case ID_ENERGY_DRINK -> "Энергетик";
+			default -> itemId;
+		};
+	}
+
+	public static int readCharges(ItemStack stack) {
+		Optional<String> idOpt = EquipmentAssetRegistry.resolveHeldItemId(stack);
+		if (idOpt.isEmpty()) {
+			return 0;
+		}
+		String id = idOpt.get();
+		int max = readMaxCharges(stack);
+		CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+		if (data == null || data.isEmpty()) {
+			return max;
+		}
+		CompoundTag tag = data.copyTag();
+		if (tag.contains(NBT_CHARGES_KEY)) {
+			return Math.clamp(tag.getIntOr(NBT_CHARGES_KEY, max), 0, Math.max(1, max));
+		}
+		return max;
+	}
+
+	public static int readMaxCharges(ItemStack stack) {
+		Optional<String> idOpt = EquipmentAssetRegistry.resolveHeldItemId(stack);
+		if (idOpt.isEmpty()) {
+			return 0;
+		}
+		int defMax = defaultInitialCharges(idOpt.get());
+		CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+		if (data == null || data.isEmpty()) {
+			return defMax;
+		}
+		int stored = data.copyTag().getIntOr(NBT_MAX_CHARGES_KEY, defMax);
+		return stored > 0 ? stored : defMax;
+	}
+
+	public static int readBlisterMask(ItemStack stack) {
+		Optional<String> idOpt = EquipmentAssetRegistry.resolveHeldItemId(stack);
+		if (idOpt.isEmpty()) {
+			return 0;
+		}
+		String id = idOpt.get();
+		int fullMask = ID_ANALGIN_BLISTER.equals(id) ? 0b0011_1111
+			: (ID_CHARCOAL_BLISTER.equals(id) ? 0b0000_1111 : 0);
+		if (fullMask == 0) {
+			return 0;
+		}
+		CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+		if (data == null || data.isEmpty()) {
+			return fullMask;
+		}
+		CompoundTag tag = data.copyTag();
+		if (tag.contains(NBT_BLISTER_MASK_KEY)) {
+			return Byte.toUnsignedInt(tag.getByteOr(NBT_BLISTER_MASK_KEY, (byte) fullMask)) & fullMask;
+		}
+		int charges = readCharges(stack);
+		int mask = 0;
+		for (int i = 0; i < charges && i < 6; i++) {
+			mask |= (1 << i);
+		}
+		return mask & fullMask;
+	}
+
+	public MedicalModelAssets getMedical(String id) {
+		String safe = validateId(id);
+		return medicalCache.computeIfAbsent(safe, MedicalAssetRegistry::loadMedical);
+	}
+
+	public MedicalModelAssets getProvision(String id) {
+		String safe = validateId(id);
+		return provisionCache.computeIfAbsent(safe, MedicalAssetRegistry::loadProvision);
+	}
+
+	public MedicalModelAssets getOverlay(String id) {
+		String safe = validateId(id);
+		return overlayCache.computeIfAbsent(safe, MedicalAssetRegistry::loadOverlay);
+	}
+
+	public Optional<MedicalModelAssets> tryGetByItemId(String itemId) {
+		if (itemId == null || itemId.isBlank()) {
+			return Optional.empty();
+		}
+		try {
+			if (isMedicalItem(itemId)) {
+				return Optional.of(getMedical(itemId));
+			}
+			if (isProvisionItem(itemId)) {
+				return Optional.of(getProvision(itemId));
+			}
+			return Optional.empty();
+		} catch (RuntimeException ex) {
+			return Optional.empty();
+		}
+	}
+
+	public Optional<MedicalModelAssets> tryGetOverlay(String overlayId) {
+		if (overlayId == null || !OVERLAY_IDS.contains(overlayId)) {
+			return Optional.empty();
+		}
+		try {
+			return Optional.of(getOverlay(overlayId));
+		} catch (RuntimeException ex) {
+			return Optional.empty();
+		}
+	}
+
+	private static String validateId(String raw) {
+		Objects.requireNonNull(raw, "id");
+		String trimmed = raw.trim();
+		if (!SAFE_ID.matcher(trimmed).matches() || trimmed.contains("..")) {
+			throw new IllegalArgumentException("invalid medical asset id: " + raw);
+		}
+		return trimmed;
+	}
+
+	private static MedicalModelAssets loadMedical(String id) {
+		String base = "/assets/" + Sector0ClientMod.MOD_ID + "/medical_models/" + id + "/" + id;
+		GeoModel geo = GeoModelLoader.parse(readUtf8Required(base + ".geo.json"));
+		GeoAnimationSet anims = readUtf8Optional(base + ".animation.json")
+			.map(GeoAnimationSet::parse)
+			.orElse(GeoAnimationSet.EMPTY);
+		Identifier tex = Identifier.fromNamespaceAndPath(
+			Sector0ClientMod.MOD_ID,
+			"medical_models/" + id + "/" + id + ".png"
+		);
+		return new MedicalModelAssets(id, geo, tex, MEDICAL_UNITS_PER_METER, anims);
+	}
+
+	private static MedicalModelAssets loadProvision(String id) {
+		String base = "/assets/" + Sector0ClientMod.MOD_ID + "/provisions_models/" + id + "/" + id;
+		GeoModel geo = GeoModelLoader.parse(readUtf8Required(base + ".geo.json"));
+		GeoAnimationSet anims = readUtf8Optional(base + ".animation.json")
+			.map(GeoAnimationSet::parse)
+			.orElse(GeoAnimationSet.EMPTY);
+		Identifier tex = Identifier.fromNamespaceAndPath(
+			Sector0ClientMod.MOD_ID,
+			"provisions_models/" + id + "/" + id + ".png"
+		);
+		return new MedicalModelAssets(id, geo, tex, MEDICAL_UNITS_PER_METER, anims);
+	}
+
+	private static MedicalModelAssets loadOverlay(String id) {
+		String base = "/assets/" + Sector0ClientMod.MOD_ID + "/medical_models/_overlays/" + id;
+		GeoModel geo = GeoModelLoader.parse(readUtf8Required(base + ".geo.json"));
+		Identifier tex = Identifier.fromNamespaceAndPath(
+			Sector0ClientMod.MOD_ID,
+			"medical_models/_overlays/" + id + ".png"
+		);
+		return new MedicalModelAssets(id, geo, tex, MEDICAL_UNITS_PER_METER, GeoAnimationSet.EMPTY);
+	}
+
+	private static String readUtf8Required(String resourcePath) {
+		return readUtf8Optional(resourcePath).orElseThrow(
+			() -> new IllegalArgumentException("missing medical asset resource: " + resourcePath)
+		);
+	}
+
+	private static Optional<String> readUtf8Optional(String resourcePath) {
+		try (InputStream in = MedicalAssetRegistry.class.getResourceAsStream(resourcePath)) {
+			if (in == null) {
+				return Optional.empty();
+			}
+			return Optional.of(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+		} catch (IOException ex) {
+			throw new IllegalStateException("failed to read medical asset resource: " + resourcePath, ex);
+		}
+	}
+
+	private static List<Keyframe3> parseTrack(JsonElement elem) {
+		if (elem == null || elem.isJsonNull()) {
+			return List.of();
+		}
+		if (elem.isJsonArray()) {
+			float[] v = extractVec3(elem);
+			return v == null ? List.of() : List.of(new Keyframe3(0.0f, v[0], v[1], v[2]));
+		}
+		if (!elem.isJsonObject()) {
+			return List.of();
+		}
+		JsonObject obj = elem.getAsJsonObject();
+		if (obj.has("vector")) {
+			float[] v = extractVec3(obj.get("vector"));
+			return v == null ? List.of() : List.of(new Keyframe3(0.0f, v[0], v[1], v[2]));
+		}
+		List<Keyframe3> out = new ArrayList<>();
+		for (var entry : obj.entrySet()) {
+			float t;
+			try {
+				t = Float.parseFloat(entry.getKey());
+			} catch (NumberFormatException ignored) {
+				continue;
+			}
+			if (!Float.isFinite(t)) {
+				continue;
+			}
+			float[] v = extractVec3(entry.getValue());
+			if (v != null) {
+				out.add(new Keyframe3(t, v[0], v[1], v[2]));
+			}
+		}
+		out.sort(Comparator.comparingDouble(Keyframe3::timeSec));
+		return Collections.unmodifiableList(out);
+	}
+
+	private static float[] extractVec3(JsonElement elem) {
+		if (elem == null || elem.isJsonNull()) {
+			return null;
+		}
+		if (elem.isJsonArray()) {
+			JsonArray arr = elem.getAsJsonArray();
+			if (arr.size() < 3) {
+				return null;
+			}
+			float x = safeFloat(arr.get(0));
+			float y = safeFloat(arr.get(1));
+			float z = safeFloat(arr.get(2));
+			return new float[] {x, y, z};
+		}
+		if (elem.isJsonObject()) {
+			JsonObject o = elem.getAsJsonObject();
+			if (o.has("vector")) {
+				return extractVec3(o.get("vector"));
+			}
+			if (o.has("post")) {
+				return extractVec3(o.get("post"));
+			}
+			if (o.has("pre")) {
+				return extractVec3(o.get("pre"));
+			}
+		}
+		return null;
+	}
+
+	private static float safeFloat(JsonElement e) {
+		if (e == null || !e.isJsonPrimitive()) {
+			return 0.0f;
+		}
+		try {
+			float v = e.getAsFloat();
+			return Float.isFinite(v) ? v : 0.0f;
+		} catch (RuntimeException ignored) {
+			return 0.0f;
+		}
+	}
+
+	private static float[] sampleTrack(List<Keyframe3> track, float timeSec) {
+		if (track == null || track.isEmpty()) {
+			return new float[] {0.0f, 0.0f, 0.0f};
+		}
+		if (track.size() == 1 || timeSec <= track.getFirst().timeSec()) {
+			Keyframe3 k = track.getFirst();
+			return new float[] {k.x(), k.y(), k.z()};
+		}
+		Keyframe3 last = track.getLast();
+		if (timeSec >= last.timeSec()) {
+			return new float[] {last.x(), last.y(), last.z()};
+		}
+		for (int i = 0; i < track.size() - 1; i++) {
+			Keyframe3 a = track.get(i);
+			Keyframe3 b = track.get(i + 1);
+			if (timeSec >= a.timeSec() && timeSec <= b.timeSec()) {
+				float span = Math.max(1e-5f, b.timeSec() - a.timeSec());
+				float alpha = Math.clamp((timeSec - a.timeSec()) / span, 0.0f, 1.0f);
+				return new float[] {
+					a.x() + (b.x() - a.x()) * alpha,
+					a.y() + (b.y() - a.y()) * alpha,
+					a.z() + (b.z() - a.z()) * alpha
+				};
+			}
+		}
+		return new float[] {last.x(), last.y(), last.z()};
+	}
+}
