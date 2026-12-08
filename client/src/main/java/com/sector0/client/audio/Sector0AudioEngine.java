@@ -75,13 +75,16 @@ import java.util.Optional;
 import java.util.Set;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.resources.sounds.SoundInstance.Attenuation;
 import net.minecraft.client.sounds.SoundManager;
+import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -90,6 +93,10 @@ import net.minecraft.world.phys.Vec3;
  * RPM-crossfaded AGT1500 turbine loops, track clatter, turret traverse servo, and blowout fire.
  */
 public final class Sector0AudioEngine {
+	public interface LowPassFilterAccess {
+		void sector0$setLowPass(float gainHf);
+	}
+
 	public static final float SPEED_OF_SOUND_MPS = 343.0f;
 	public static final float SOUND_DELAY_THRESHOLD_M = 30.0f;
 	public static final float TURRET_TRAVERSE_THRESHOLD_RAD_S = 0.06f;
@@ -108,6 +115,11 @@ public final class Sector0AudioEngine {
 	private static final float RELOAD_LOCK_THRESHOLD = 0.95f;
 	private static final long SMOKE_THROTTLE_MS = 120L;
 	private static final float TICK_DT_S = 0.05f;
+	private static final long UAV_OCCLUSION_CHECK_INTERVAL_NS = 200_000_000L; // 5 Hz per audible UAV
+	private static final int UAV_OCCLUSION_MAX_STEPS = 64;
+	private static final int UAV_OCCLUSION_MAX_BLOCKS = 8;
+	private static final double UAV_OCCLUSION_ENDPOINT_MARGIN_M = 0.8;
+	private static final double UAV_OCCLUSION_NEAR_BAND_M = 46.4;
 
 	public static final SoundEvent CANNON_120MM_EXT = soundEvent("abrams.cannon_120mm_ext");
 	public static final SoundEvent CANNON_120MM_INT = soundEvent("abrams.cannon_120mm_int");
@@ -451,6 +463,9 @@ public final class Sector0AudioEngine {
 		UavStateEntry lastRecordedEntry;
 		RetardedLoopSound primaryLoop;
 		RetardedLoopSound secondaryLoop;
+		int cachedOccludingBlocks;
+		double cachedGroundY;
+		long lastOcclusionCheckNs = Long.MIN_VALUE;
 
 		void stopAll(SoundManager soundManager) {
 			stopRetardedOne(primaryLoop, soundManager);
@@ -2185,8 +2200,8 @@ public final class Sector0AudioEngine {
 		prevListenerCameraActive = camActive;
 		hasPrevListener = true;
 
-		float enclosedGain = seatEnclosed ? 0.35f : 1.0f;
 		Set<Integer> liveIds = new HashSet<>();
+		ClientLevel level = client != null ? client.level : null;
 		for (UavClientEntity uav : worldState.activeUavs()) {
 			int uavId = uav.uavId();
 			liveIds.add(uavId);
@@ -2207,22 +2222,48 @@ public final class Sector0AudioEngine {
 			double sy = sol.valid() ? sol.y() : pos[1];
 			double sz = sol.valid() ? sol.z() : pos[2];
 			float doppler = sol.valid() ? sol.dopplerRatio() : 1.0f;
+			double dxToListener = listener.x - sx;
+			double dyToListener = listener.y - sy;
+			double dzToListener = listener.z - sz;
 			double d = sol.valid()
 				? sol.distanceM()
-				: Math.sqrt(
-					(listener.x - pos[0]) * (listener.x - pos[0])
-						+ (listener.y - pos[1]) * (listener.y - pos[1])
-						+ (listener.z - pos[2]) * (listener.z - pos[2])
-				);
+				: Math.sqrt(dxToListener * dxToListener + dyToListener * dyToListener + dzToListener * dzToListener);
 
-			double airHf = Math.exp(-0.00045 * Math.min(d, 1000.0));
-			float commonGain = (float) (enclosedGain * airHf * worldDuck);
-			float speed = (float) Math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
 			double maxRange = uavLoopAttenuationDistanceM(uav.specId());
 			if (maxRange <= 0.0 || d >= maxRange) {
 				loops.stopAll(soundManager);
 				continue;
 			}
+
+			if (loops.lastOcclusionCheckNs == Long.MIN_VALUE
+				|| nowNs < loops.lastOcclusionCheckNs
+				|| nowNs - loops.lastOcclusionCheckNs >= UAV_OCCLUSION_CHECK_INTERVAL_NS) {
+				loops.cachedOccludingBlocks = sampleAcousticOcclusionBlocks(
+					level, listener.x, listener.y, listener.z, sx, sy, sz
+				);
+				loops.cachedGroundY = sampleGroundYOrFallback(level, sx, sz, listener.y);
+				loops.lastOcclusionCheckNs = nowNs;
+			}
+
+			double aglM = Math.max(0.0, sy - loops.cachedGroundY);
+			UavAcousticPhysics.AcousticPropagationResult prop = UavAcousticPhysics.computeSample(
+				uav.specId(),
+				d,
+				maxRange,
+				dxToListener,
+				dyToListener,
+				dzToListener,
+				curr.yawRad(),
+				curr.pitchRad(),
+				aglM,
+				loops.cachedOccludingBlocks,
+				seatEnclosed,
+				uavId,
+				nowSec
+			);
+			float commonGain = Math.clamp(prop.compensatedVolume() * worldDuck, 0.0f, 1.0f);
+			float lowPassGainHf = prop.lowPassGainHf();
+			float speed = (float) Math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
 
 			switch (uav.specId()) {
 				case UavAssetRegistry.ID_SHAHED_136 -> {
@@ -2239,10 +2280,12 @@ public final class Sector0AudioEngine {
 						: 0.0f;
 					float screamPitch = Math.clamp(doppler * (0.94f + 0.24f * diveFrac), 0.50f, 2.0f);
 					loops.primaryLoop = syncRetardedLoop(
-						soundManager, loops.primaryLoop, UAV_SHAHED_ENGINE_LOOP, sx, sy, sz, engineVol, enginePitch, false
+						soundManager, loops.primaryLoop, UAV_SHAHED_ENGINE_LOOP,
+						sx, sy, sz, engineVol, enginePitch, false, lowPassGainHf
 					);
 					loops.secondaryLoop = syncRetardedLoop(
-						soundManager, loops.secondaryLoop, UAV_SHAHED_DIVE_SCREAM, sx, sy, sz, screamVol, screamPitch, false
+						soundManager, loops.secondaryLoop, UAV_SHAHED_DIVE_SCREAM,
+						sx, sy, sz, screamVol, screamPitch, false, lowPassGainHf
 					);
 				}
 				case UavAssetRegistry.ID_RQ20_PUMA -> {
@@ -2254,7 +2297,8 @@ public final class Sector0AudioEngine {
 					float rpmScale = Math.clamp(0.88f + 0.16f * (curr.propRpm() / 2800.0f), 0.80f, 1.15f);
 					float pitch = Math.clamp(doppler * rpmScale, 0.50f, 2.0f);
 					loops.primaryLoop = syncRetardedLoop(
-						soundManager, loops.primaryLoop, UAV_PUMA_MOTOR_LOOP, sx, sy, sz, vol, pitch, false
+						soundManager, loops.primaryLoop, UAV_PUMA_MOTOR_LOOP,
+						sx, sy, sz, vol, pitch, false, lowPassGainHf
 					);
 				}
 				case UavAssetRegistry.ID_LANCET_3 -> {
@@ -2270,7 +2314,8 @@ public final class Sector0AudioEngine {
 					float vol = Math.clamp((0.68f + 0.32f * diveBoost) * commonGain, 0.0f, 1.0f);
 					float pitch = Math.clamp(doppler * (0.86f + 0.38f * diveBoost), 0.50f, 2.0f);
 					loops.primaryLoop = syncRetardedLoop(
-						soundManager, loops.primaryLoop, UAV_LANCET_DIVE_WHINE, sx, sy, sz, vol, pitch, false
+						soundManager, loops.primaryLoop, UAV_LANCET_DIVE_WHINE,
+						sx, sy, sz, vol, pitch, false, lowPassGainHf
 					);
 				}
 				case UavAssetRegistry.ID_FPV_QUAD_10 -> {
@@ -2282,7 +2327,8 @@ public final class Sector0AudioEngine {
 					float vol = Math.clamp((0.64f + 0.36f * throttle01) * commonGain, 0.0f, 1.0f);
 					float pitch = computeFpvLoopPitch(doppler, throttle01);
 					loops.primaryLoop = syncRetardedLoop(
-						soundManager, loops.primaryLoop, UAV_FPV_SCREAM_LOOP, sx, sy, sz, vol, pitch, false
+						soundManager, loops.primaryLoop, UAV_FPV_SCREAM_LOOP,
+						sx, sy, sz, vol, pitch, false, lowPassGainHf
 					);
 				}
 				case UavAssetRegistry.ID_MAVIC_3T -> {
@@ -2298,7 +2344,8 @@ public final class Sector0AudioEngine {
 						2.0f
 					);
 					loops.primaryLoop = syncRetardedLoop(
-						soundManager, loops.primaryLoop, UAV_MAVIC_BUZZ_LOOP, sx, sy, sz, vol, pitch, false
+						soundManager, loops.primaryLoop, UAV_MAVIC_BUZZ_LOOP,
+						sx, sy, sz, vol, pitch, false, lowPassGainHf
 					);
 				}
 				default -> loops.stopAll(soundManager);
@@ -2713,6 +2760,134 @@ public final class Sector0AudioEngine {
 		}
 	}
 
+	private static int sampleAcousticOcclusionBlocks(
+		ClientLevel level,
+		double lx, double ly, double lz,
+		double sx, double sy, double sz
+	) {
+		if (level == null) {
+			return 0;
+		}
+		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+		return countAcousticOcclusionBlocks(
+			(x, y, z) -> {
+				if (!level.hasChunk(x >> 4, z >> 4)) {
+					return false;
+				}
+				cursor.set(x, y, z);
+				return !level.getBlockState(cursor).getCollisionShape(level, cursor).isEmpty();
+			},
+			lx, ly, lz, sx, sy, sz
+		);
+	}
+
+	static int countAcousticOcclusionBlocks(
+		SolidBlockQuery world,
+		double lx, double ly, double lz,
+		double sx, double sy, double sz
+	) {
+		if (world == null
+			|| !Double.isFinite(lx) || !Double.isFinite(ly) || !Double.isFinite(lz)
+			|| !Double.isFinite(sx) || !Double.isFinite(sy) || !Double.isFinite(sz)) {
+			return 0;
+		}
+		double dx = sx - lx;
+		double dy = sy - ly;
+		double dz = sz - lz;
+		double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (len <= 2.0 * UAV_OCCLUSION_ENDPOINT_MARGIN_M) {
+			return 0;
+		}
+		double startS = UAV_OCCLUSION_ENDPOINT_MARGIN_M;
+		double endS = len - UAV_OCCLUSION_ENDPOINT_MARGIN_M;
+		double invLen = 1.0 / len;
+		double dirX = dx * invLen;
+		double dirY = dy * invLen;
+		double dirZ = dz * invLen;
+
+		int lastBx = Integer.MIN_VALUE;
+		int lastBy = Integer.MIN_VALUE;
+		int lastBz = Integer.MIN_VALUE;
+		int solidCount = 0;
+
+		double span = endS - startS;
+		if (span <= UAV_OCCLUSION_NEAR_BAND_M) {
+			int steps = Math.clamp((int) Math.ceil(span / 0.75), 2, UAV_OCCLUSION_MAX_STEPS - 1);
+			for (int i = 0; i <= steps; i++) {
+				double s = startS + (span * i) / steps;
+				int bx = (int) Math.floor(lx + dirX * s);
+				int by = (int) Math.floor(ly + dirY * s);
+				int bz = (int) Math.floor(lz + dirZ * s);
+				if (bx == lastBx && by == lastBy && bz == lastBz) {
+					continue;
+				}
+				lastBx = bx;
+				lastBy = by;
+				lastBz = bz;
+				if (world.isSolid(bx, by, bz) && ++solidCount >= UAV_OCCLUSION_MAX_BLOCKS) {
+					return UAV_OCCLUSION_MAX_BLOCKS;
+				}
+			}
+			return solidCount;
+		}
+
+		// Hybrid 2-band O(1) raymarch (<= 64 queries): dense 0.75 m near listener catches 1-block walls/roofs,
+		// then uniform far steps catch hills/buildings across the rest of the segment.
+		double splitS = startS + 18.0;
+		int nearSteps = 24;
+		for (int i = 0; i <= nearSteps; i++) {
+			double s = startS + ((splitS - startS) * i) / nearSteps;
+			int bx = (int) Math.floor(lx + dirX * s);
+			int by = (int) Math.floor(ly + dirY * s);
+			int bz = (int) Math.floor(lz + dirZ * s);
+			if (bx == lastBx && by == lastBy && bz == lastBz) {
+				continue;
+			}
+			lastBx = bx;
+			lastBy = by;
+			lastBz = bz;
+			if (world.isSolid(bx, by, bz) && ++solidCount >= UAV_OCCLUSION_MAX_BLOCKS) {
+				return UAV_OCCLUSION_MAX_BLOCKS;
+			}
+		}
+		int farSteps = UAV_OCCLUSION_MAX_STEPS - nearSteps - 1;
+		double farSpan = endS - splitS;
+		for (int i = 1; i <= farSteps; i++) {
+			double s = splitS + (farSpan * i) / farSteps;
+			int bx = (int) Math.floor(lx + dirX * s);
+			int by = (int) Math.floor(ly + dirY * s);
+			int bz = (int) Math.floor(lz + dirZ * s);
+			if (bx == lastBx && by == lastBy && bz == lastBz) {
+				continue;
+			}
+			lastBx = bx;
+			lastBy = by;
+			lastBz = bz;
+			if (world.isSolid(bx, by, bz) && ++solidCount >= UAV_OCCLUSION_MAX_BLOCKS) {
+				return UAV_OCCLUSION_MAX_BLOCKS;
+			}
+		}
+		return solidCount;
+	}
+
+	private static double sampleGroundYOrFallback(
+		ClientLevel level,
+		double sx,
+		double sz,
+		double fallbackY
+	) {
+		if (level == null || !Double.isFinite(sx) || !Double.isFinite(sz)) {
+			return fallbackY;
+		}
+		int bx = (int) Math.floor(sx);
+		int bz = (int) Math.floor(sz);
+		if (!level.hasChunk(bx >> 4, bz >> 4)) {
+			return fallbackY;
+		}
+		int surfaceY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx, bz);
+		return surfaceY > level.getMinY() ? surfaceY : fallbackY;
+	}
+
 	private RetardedLoopSound syncRetardedLoop(
 		SoundManager soundManager,
 		RetardedLoopSound current,
@@ -2722,6 +2897,22 @@ public final class Sector0AudioEngine {
 		float targetPitch,
 		boolean relative
 	) {
+		return syncRetardedLoop(
+			soundManager, current, event, x, y, z, targetVol, targetPitch, relative,
+			UavAcousticPhysics.MAX_LOWPASS_GAIN_HF
+		);
+	}
+
+	private RetardedLoopSound syncRetardedLoop(
+		SoundManager soundManager,
+		RetardedLoopSound current,
+		SoundEvent event,
+		double x, double y, double z,
+		float targetVol,
+		float targetPitch,
+		boolean relative,
+		float targetLowPassGainHf
+	) {
 		if (targetVol <= LOOP_ACTIVE_EPS) {
 			stopRetardedOne(current, soundManager);
 			return null;
@@ -2730,13 +2921,13 @@ public final class Sector0AudioEngine {
 			stopRetardedOne(current, soundManager);
 			float startVol = relative ? targetVol : Math.min(targetVol, 0.04f);
 			RetardedLoopSound created = new RetardedLoopSound(
-				event, SoundSource.PLAYERS, x, y, z, startVol, targetPitch, relative
+				event, SoundSource.PLAYERS, x, y, z, startVol, targetPitch, relative, targetLowPassGainHf
 			);
-			created.updateTarget(x, y, z, targetVol, targetPitch);
+			created.updateTarget(x, y, z, targetVol, targetPitch, targetLowPassGainHf);
 			soundManager.play(created);
 			return created;
 		}
-		current.updateTarget(x, y, z, targetVol, targetPitch);
+		current.updateTarget(x, y, z, targetVol, targetPitch, targetLowPassGainHf);
 		return current;
 	}
 

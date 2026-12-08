@@ -13,12 +13,15 @@ import net.minecraft.sounds.SoundSource;
 public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 	private static final float VOLUME_LERP = 0.35f;
 	private static final float PITCH_LERP = 0.35f;
+	private static final float LOWPASS_LERP = 0.30f;
 
 	private double targetX;
 	private double targetY;
 	private double targetZ;
 	private float targetVolume;
 	private float targetPitch;
+	private float lowPassGainHf = UavAcousticPhysics.MAX_LOWPASS_GAIN_HF;
+	private float targetLowPassGainHf = UavAcousticPhysics.MAX_LOWPASS_GAIN_HF;
 
 	public RetardedLoopSound(
 		SoundEvent event,
@@ -29,6 +32,23 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 		float initialVolume,
 		float initialPitch,
 		boolean relative
+	) {
+		this(
+			event, source, x, y, z, initialVolume, initialPitch, relative,
+			UavAcousticPhysics.MAX_LOWPASS_GAIN_HF
+		);
+	}
+
+	public RetardedLoopSound(
+		SoundEvent event,
+		SoundSource source,
+		double x,
+		double y,
+		double z,
+		float initialVolume,
+		float initialPitch,
+		boolean relative,
+		float initialLowPassGainHf
 	) {
 		super(event, source, SoundInstance.createUnseededRandom());
 		this.looping = true;
@@ -45,6 +65,8 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 		this.targetVolume = this.volume;
 		this.pitch = clampPitch(initialPitch);
 		this.targetPitch = this.pitch;
+		this.lowPassGainHf = clampLowPassGainHf(initialLowPassGainHf);
+		this.targetLowPassGainHf = this.lowPassGainHf;
 	}
 
 	@Override
@@ -53,6 +75,17 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 	}
 
 	public void updateTarget(double x, double y, double z, float volume, float pitch) {
+		updateTarget(x, y, z, volume, pitch, UavAcousticPhysics.MAX_LOWPASS_GAIN_HF);
+	}
+
+	public void updateTarget(
+		double x,
+		double y,
+		double z,
+		float volume,
+		float pitch,
+		float lowPassGainHf
+	) {
 		if (Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)) {
 			this.targetX = x;
 			this.targetY = y;
@@ -60,6 +93,15 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 		}
 		this.targetVolume = clampVolume(volume);
 		this.targetPitch = clampPitch(pitch);
+		this.targetLowPassGainHf = clampLowPassGainHf(lowPassGainHf);
+	}
+
+	public float lowPassGainHf() {
+		return lowPassGainHf;
+	}
+
+	public float targetLowPassGainHf() {
+		return targetLowPassGainHf;
 	}
 
 	public float currentVolume() {
@@ -90,6 +132,9 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 		this.z = this.targetZ;
 		this.volume = clampVolume(this.volume + (this.targetVolume - this.volume) * VOLUME_LERP);
 		this.pitch = clampPitch(this.pitch + (this.targetPitch - this.pitch) * PITCH_LERP);
+		this.lowPassGainHf = clampLowPassGainHf(
+			this.lowPassGainHf + (this.targetLowPassGainHf - this.lowPassGainHf) * LOWPASS_LERP
+		);
 	}
 
 	private static double finiteOrZero(double v) {
@@ -102,5 +147,11 @@ public final class RetardedLoopSound extends AbstractTickableSoundInstance {
 
 	private static float clampPitch(float p) {
 		return Float.isFinite(p) ? Math.clamp(p, 0.5f, 2.0f) : 1.0f;
+	}
+
+	private static float clampLowPassGainHf(float gainHf) {
+		return Float.isFinite(gainHf)
+			? Math.clamp(gainHf, UavAcousticPhysics.MIN_LOWPASS_GAIN_HF, UavAcousticPhysics.MAX_LOWPASS_GAIN_HF)
+			: UavAcousticPhysics.MAX_LOWPASS_GAIN_HF;
 	}
 }
