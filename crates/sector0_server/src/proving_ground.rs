@@ -35,7 +35,7 @@ pub const GROUND_SURFACE_Y: i32 = -60;
 pub const PLAYER_ABRAMS_SPAWN: [f64; 3] = [0.0, -60.0, 8.0];
 pub const TARGET_ABRAMS_SPAWN: [f64; 3] = [0.0, -60.0, -40.0];
 pub const SHAHED_LAUNCHER_SPAWN: [f64; 3] = [-14.0, GROUND_SURFACE_Y as f64, 6.0];
-pub const QA_EW_TANK_SPAWN: [f64; 3] = [-24.0, GROUND_SURFACE_Y as f64, -58.0];
+pub const QA_EW_TANK_SPAWN: [f64; 3] = [-95.0, GROUND_SURFACE_Y as f64, -85.0];
 pub const SUPPLY_PAD_POS: [f64; 3] = [14.0, GROUND_SURFACE_Y as f64, 8.0];
 
 pub const FENCE_X_RANGE: RangeInclusive<i32> = -20..=-10;

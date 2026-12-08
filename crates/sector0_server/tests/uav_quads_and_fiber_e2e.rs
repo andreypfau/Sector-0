@@ -103,9 +103,12 @@ use sector0_server::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
 use sector0_server::medical_plugin::PlayerMedicalDamageEvent;
 use sector0_server::npc_plugin::{RagdollNpc, spawn_ragdoll_npc};
 use sector0_server::proving_ground::{
-    EnableProvingGroundQaEwPlugin, GROUND_SURFACE_Y, ProvingGroundState, SHAHED_LAUNCHER_SPAWN,
+    EnableProvingGroundQaEwPlugin, GROUND_SURFACE_Y, ProvingGroundState, QA_EW_TANK_SPAWN,
+    SHAHED_LAUNCHER_SPAWN, TARGET_ABRAMS_SPAWN,
 };
-use sector0_server::uav_plugin::{PreppedDroneLoadouts, UavCameraStreamActive, UavRegistry};
+use sector0_server::uav_plugin::{
+    PreppedDroneLoadouts, UavCameraStreamActive, UavFlightDynamics, UavRegistry,
+};
 use sector0_server::vehicle_plugin::{
     NextIds, Vehicle, VehicleCatalog, VehicleIndex, spawn_vehicle_with_team,
 };
@@ -233,7 +236,7 @@ impl TestServer {
             .expect("overworld spawned");
 
         let mut server = Self { app, dim };
-        server.load_flat_columns(-3..=3, -10..=3);
+        server.load_flat_columns(-7..=3, -10..=3);
         server.ticks_all(3);
         server
     }
@@ -724,6 +727,18 @@ fn fpv_radio_jammed_vs_fiber_immunes_and_snaps_on_blast_tracks_bend_and_proving_
         let qa_ew_vid = pg
             .qa_ew_vehicle_id
             .expect("QA proving ground spawns enemy tank under active EW jammer");
+        let qa_veh_ent = *world.resource::<VehicleIndex>().0.get(&qa_ew_vid).unwrap();
+        let qa_veh_pos = world.get::<Vehicle>(qa_veh_ent).unwrap().chassis.pos;
+        assert!(
+            qa_veh_pos.distance(GlamDVec3::from_array(QA_EW_TANK_SPAWN)) < 0.5,
+            "QA EW tank must spawn at isolated lane {:?}",
+            QA_EW_TANK_SPAWN
+        );
+        assert!(
+            qa_veh_pos.distance(GlamDVec3::from_array(TARGET_ABRAMS_SPAWN)) > 80.0
+                && qa_veh_pos.distance(GlamDVec3::from_array(SHAHED_LAUNCHER_SPAWN)) > 80.0,
+            "QA EW tank must stay cleanly outside r_eff=65m of main target Abrams and Shahed launcher, got {qa_veh_pos:?}"
+        );
         let jam_reg = world.resource::<EwJammerRegistry>();
         assert!(
             jam_reg.vehicle_has_mounted_jammer(qa_ew_vid),
@@ -2335,4 +2350,850 @@ fn operator_damage_death_and_vehicle_entry_force_exit_mavic_hovers_fpv_falls() {
             .is_none(),
         "Uncontrolled falling FPV quad must impact ground"
     );
+}
+
+#[test]
+fn same_tick_configure_loadout_burst_conserves_partial_stacks_without_duplication() {
+    let mut s = TestServer::start(false);
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_op_anchor, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op_ent = s.player_entity(op_sess);
+
+    // Give 3x vog_17_drop (max_stack=2 -> prepped 2 leaves partial stack S0(count=1) in slot!),
+    // plus 1x mavic_3t, 1x mavic_rc, 1x uav_battery, 1x f1_frag_grenade.
+    assert!(s.give_item_count(op_ent, ITEM_ID_MAVIC_3T, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_MAVIC_RC, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_UAV_BATTERY, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_VOG_17_DROP, 3, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_F1_FRAG_GRENADE, 1, None));
+
+    // Attach 2x vog_17_drop + 1x battery first so a partial stack S0(count=1) remains in inventory.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_VOG_17_DROP.into(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(2);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_VOG_17_DROP), 1);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_UAV_BATTERY), 0);
+
+    // Same-tick burst BEFORE Commands flush:
+    // 1) Swap payload -> f1_frag_grenade + detach battery (merges onto partial stack S0 + places new stack).
+    // 2) Immediately re-swap back -> vog_17_drop + attach battery (would double-consume unretired S0 if bugged!).
+    // 3) Clear everything back into inventory.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: false,
+            payload_id: ITEM_ID_F1_FRAG_GRENADE.into(),
+            fiber_spool: false,
+        }),
+    );
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_VOG_17_DROP.into(),
+            fiber_spool: false,
+        }),
+    );
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: String::new(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(3);
+
+    // Exact item conservation across every item class (0 duplication, 0 loss).
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_MAVIC_3T), 1);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_MAVIC_RC), 1);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_UAV_BATTERY), 1);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_VOG_17_DROP), 3);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_F1_FRAG_GRENADE), 1);
+
+    // Verify re-configure + immediate same-tick launch also conserves exact counts!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_VOG_17_DROP.into(),
+            fiber_spool: false,
+        }),
+    );
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_VOG_17_DROP.into(),
+            fiber_spool: false,
+        }),
+    );
+    let pkts = s.ticks_all(3);
+    assert!(
+        decode_all_packets(&pkts)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::UavSpawn(u) if u.spec_id == ITEM_ID_MAVIC_3T))
+    );
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_MAVIC_3T), 0);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_UAV_BATTERY), 0);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_VOG_17_DROP), 1);
+}
+
+#[test]
+fn proving_ground_qa_ew_lane_leaves_target_abrams_mavic_hedp_strike_unjammed() {
+    let mut s = TestServer::start(true);
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_op_anchor, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 12.0),
+        0.0,
+        0.0,
+    );
+    let op_ent = s.player_entity(op_sess);
+    assert!(s.give_item_count(op_ent, ITEM_ID_MAVIC_3T, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_MAVIC_RC, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_UAV_BATTERY, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_HEDP_DROP_MUN, 1, None));
+
+    let target_id = s
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .target_vehicle_id
+        .expect("proving ground spawns target_vehicle_id");
+    let target_engine_before = s
+        .vehicle_clone(target_id)
+        .damage
+        .modules
+        .iter()
+        .find(|m| m.id == "engine")
+        .unwrap()
+        .hp;
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_HEDP_DROP_MUN.into(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 12.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_HEDP_DROP_MUN.into(),
+            fiber_spool: false,
+        }),
+    );
+    let mavic_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) => Some(u.uav_id),
+            _ => None,
+        })
+        .expect("Mavic spawns with QA EW enabled");
+
+    // Position Mavic cleanly over TARGET_ABRAMS_SPAWN ([0, -60, -40], yaw=FRAC_PI_2 -> engine deck +3.25 along +X).
+    let target_v = s.vehicle_clone(target_id);
+    let target_pos = target_v.chassis.pos;
+    let deck_offset =
+        glam::Quat::from_rotation_y(target_v.chassis.yaw_rad) * Vec3::new(0.0, 0.0, 3.25);
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let m = reg.find_uav_mut(mavic_id).unwrap();
+        if let UavFlightDynamics::Quad(q) = &mut m.dynamics {
+            q.pos = GlamDVec3::new(
+                target_pos.x + f64::from(deck_offset.x),
+                ground_y + 20.0,
+                target_pos.z + f64::from(deck_offset.z),
+            );
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::ZERO;
+        }
+    }
+    let pkts_tel = s.ticks_all(6);
+    let tel = decode_packets_for(&pkts_tel, op_sess)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::FpvLinkTelemetry(t) if t.uav_id == mavic_id => Some(t),
+            _ => None,
+        })
+        .next_back()
+        .expect("telemetry emitted over TARGET_ABRAMS_SPAWN");
+    assert!(
+        tel.link_q >= 0.70,
+        "Mavic over TARGET_ABRAMS_SPAWN must remain well clear of QA EW dome (link_q >= 0.70), got {}",
+        tel.link_q
+    );
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavPayloadDrop(UavPayloadDropMsg {
+            uav_id: mavic_id,
+            slot_index: 0,
+        }),
+    );
+    let mut dropped = false;
+    for _ in 0..80 {
+        let msgs = decode_all_packets(&s.ticks_all(1));
+        if msgs.iter().any(|m| {
+            matches!(m, ServerMessage::UavDropProjectile(dp) if dp.source_uav_id == mavic_id && dp.event_kind == 1)
+        }) {
+            dropped = true;
+            break;
+        }
+    }
+    assert!(
+        dropped,
+        "HEDP drop over TARGET_ABRAMS_SPAWN must release & detonate cleanly"
+    );
+    let target_engine_after = s
+        .vehicle_clone(target_id)
+        .damage
+        .modules
+        .iter()
+        .find(|m| m.id == "engine")
+        .unwrap()
+        .hp;
+    assert!(
+        target_engine_after < target_engine_before,
+        "HEDP dropped on TARGET_ABRAMS_SPAWN must penetrate 45 mm engine deck: before={target_engine_before}, after={target_engine_after}"
+    );
+}
+
+#[test]
+fn fiber_tether_elevated_overflight_ignores_tracks_while_1800m_and_wall_corner_bend_snap() {
+    let mut s = TestServer::start(false);
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_op_anchor, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op_ent = s.player_entity(op_sess);
+    assert!(s.give_item_count(op_ent, ITEM_ID_FPV_QUAD_10, 4, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_FPV_CONTROLLER, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_FPV_GOGGLES, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_UAV_BATTERY, 4, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_PG7VL_WARHEAD, 4, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_FIBER_SPOOL_MODULE, 4, None));
+
+    // A) Elevated diagonal tether overflying a fast-moving tank below MUST NOT snap!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.45, -0.893],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    let elev_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) => Some(u.uav_id),
+            _ => None,
+        })
+        .expect("Elevated Fiber FPV spawns");
+
+    // Climb diagonally to (0, ground_y + 20, -45) while launch node stays on ground at (0, ground_y, 0).
+    for seq in 1..=35_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: elev_id,
+                seq,
+                flight_mode: 0,
+                throttle: 0.75,
+                pitch: 0.9,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: 0,
+            }),
+        );
+        s.ticks_all(1);
+    }
+    // Pin an elevated span whose root sits at ground level far behind (-10) while elevated span passes
+    // +14 m directly over a fast-moving tank at (0, ground_y, -28).
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(elev_id).unwrap();
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.pos = GlamDVec3::new(0.0, ground_y + 22.0, -45.0);
+            q.prev_pos = q.pos;
+        }
+        if let Some(track) = u.fiber_track.as_mut() {
+            track.nodes = vec![
+                [0.0, (ground_y + 0.02) as f32, 0.0],
+                [0.0, (ground_y + 14.0) as f32, -28.0],
+            ];
+        }
+    }
+    let tank_under_id = s.spawn_vehicle(
+        "m1a2_sepv3_abrams",
+        GlamDVec3::new(-4.0, ground_y, -28.0),
+        0.0,
+        TEAM_ENEMY,
+    );
+    s.ticks_all(2);
+    {
+        let world = s.dim_world();
+        let ent = *world
+            .resource::<VehicleIndex>()
+            .0
+            .get(&tank_under_id)
+            .unwrap();
+        let mut v = world.get_mut::<Vehicle>(ent).unwrap();
+        v.chassis.pos.x = 0.0;
+        v.chassis.vel = GlamDVec3::new(8.0, 0.0, 0.0);
+    }
+    let over_msgs = decode_all_packets(&s.ticks_all(2));
+    assert!(
+        over_msgs
+            .iter()
+            .all(|m| !matches!(m, ServerMessage::FiberFilamentSync(f) if f.uav_id == elev_id && f.snapped)),
+        "Elevated diagonal fiber span (+14..+22 m above moving tank) MUST NOT snap!"
+    );
+    assert!(
+        !s.dim_world()
+            .resource::<UavRegistry>()
+            .find_uav(elev_id)
+            .unwrap()
+            .fiber_track
+            .as_ref()
+            .unwrap()
+            .snapped
+    );
+
+    // Cleanly abort/despawn elevated UAV slot via manual ground smash.
+    {
+        let world = s.dim_world();
+        let idx = world
+            .resource::<UavRegistry>()
+            .active_uavs
+            .iter()
+            .position(|u| u.uav_id == elev_id)
+            .unwrap();
+        world
+            .resource_mut::<UavRegistry>()
+            .active_uavs
+            .swap_remove(idx);
+    }
+
+    // B) Flat open-field low-AGL 180-deg turn MUST NOT falsify wall corner bend snap!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    let flat_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) => Some(u.uav_id),
+            _ => None,
+        })
+        .expect("Open-field Fiber FPV spawns");
+    for seq in 1..=35_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: flat_id,
+                seq,
+                flight_mode: 0,
+                throttle: 0.05,
+                pitch: 1.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: 0,
+            }),
+        );
+        s.ticks_all(1);
+    }
+    // Reverse 180 deg across open flat ground at >15 m/s for 0.9 s -> no solid wall => NOT snapped!
+    for seq in 36..=54_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: flat_id,
+                seq,
+                flight_mode: 0,
+                throttle: 0.05,
+                pitch: -1.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: 0,
+            }),
+        );
+        s.ticks_all(1);
+    }
+    assert!(
+        !s.dim_world()
+            .resource::<UavRegistry>()
+            .find_uav(flat_id)
+            .unwrap()
+            .fiber_track
+            .as_ref()
+            .unwrap()
+            .snapped,
+        "180-deg turn over flat open ground MUST NOT falsely trigger sharp-bend snag!"
+    );
+
+    // C) Build a solid brick wall corner at (-26..-25, -60..=-55, -34..-33) (clear of all proving
+    // ground fences/tanks), fly north beside it along x = -24.0 at ~2.2 m AGL, hook West around
+    // the corner, then whip South at > 14 m/s past 14 m node drops -> MUST snap after 0.6 s!
+    for by in GROUND_SURFACE_Y..=(GROUND_SURFACE_Y + 5) {
+        s.set_block(-26, by, -34, "minecraft:bricks");
+        s.set_block(-25, by, -34, "minecraft:bricks");
+        s.set_block(-26, by, -33, "minecraft:bricks");
+    }
+    s.ticks_all(2);
+
+    {
+        let world = s.dim_world();
+        let idx = world
+            .resource::<UavRegistry>()
+            .active_uavs
+            .iter()
+            .position(|u| u.uav_id == flat_id)
+            .unwrap();
+        world
+            .resource_mut::<UavRegistry>()
+            .active_uavs
+            .swap_remove(idx);
+        if let Some(mut tf) = world.get_mut::<Transform>(op_ent) {
+            tf.translation = DVec3::new(-24.0, ground_y, 0.0);
+        }
+    }
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [-24.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.08, -0.996],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    let corner_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) => Some(u.uav_id),
+            _ => None,
+        })
+        .expect("Corner Fiber FPV spawns");
+
+    // Fly north past z = -34.2 right beside the brick wall corner (x ≈ -24.0, y ≈ ground_y + 2.2).
+    for seq in 1..=60_u32 {
+        let upos = {
+            let world = s.dim_world();
+            world
+                .resource::<UavRegistry>()
+                .find_uav(corner_id)
+                .map(|u| u.pos())
+        };
+        let Some(p) = upos else {
+            panic!("Corner FPV crashed unexpectedly on north approach at seq={seq}");
+        };
+        let thr = ((ground_y + 2.2 - p.y) as f32 * 0.45).clamp(-0.3, 0.7);
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: corner_id,
+                seq,
+                flight_mode: 0,
+                throttle: thr,
+                pitch: 1.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: 0,
+            }),
+        );
+        s.ticks_all(1);
+        if p.z <= -34.2 {
+            break;
+        }
+    }
+    // Hook West (-X) around the brick corner (-26..-25, -34..-33) to x <= -26.8, then pull South (+Z)
+    // at > 14 m/s so the tether bends >= 165 deg around the wall corner and snaps after 0.6 s!
+    let mut corner_snapped = false;
+    for seq in 61..=200_u32 {
+        let upos = s
+            .dim_world()
+            .resource::<UavRegistry>()
+            .find_uav(corner_id)
+            .map(|u| u.pos());
+        let Some(p) = upos else {
+            break;
+        };
+        let thr = ((ground_y + 2.2 - p.y) as f32 * 0.45).clamp(-0.3, 0.7);
+        let (pitch, roll) = if p.x > -26.0 {
+            (-0.2, -0.8)
+        } else {
+            (-1.0, 0.0)
+        };
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: corner_id,
+                seq,
+                flight_mode: 0,
+                throttle: thr,
+                pitch,
+                roll,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: 0,
+            }),
+        );
+        for m in decode_all_packets(&s.ticks_all(1)) {
+            if let ServerMessage::FiberFilamentSync(f) = m
+                && f.uav_id == corner_id
+                && f.snapped
+            {
+                corner_snapped = true;
+            }
+        }
+        if corner_snapped {
+            break;
+        }
+    }
+    assert!(
+        corner_snapped,
+        "Sustained 180-deg turn >14 m/s for 0.6 s around brick wall corner must snap fiber!"
+    );
+
+    // D) 1800 m spool exhaustion snap -> immediate link_q=0.0, FiberFilamentSync(snapped=true), motors cut!
+    {
+        let world = s.dim_world();
+        if let Some(mut tf) = world.get_mut::<Transform>(op_ent) {
+            tf.translation = DVec3::new(-40.0, ground_y, 0.0);
+        }
+    }
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [-40.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.25, -0.968],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    let len_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) => Some(u.uav_id),
+            _ => None,
+        })
+        .expect("Length-limit Fiber FPV spawns");
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(len_id).unwrap();
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.pos = GlamDVec3::new(-40.0, ground_y + 12.0, -30.0);
+            q.fiber_used_m = 1799.2;
+        }
+    }
+    let mut len_snapped = false;
+    let mut len_rpm_zero = false;
+    for seq in 1..=12_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: len_id,
+                seq,
+                flight_mode: 0,
+                throttle: 0.05,
+                pitch: 1.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: 0,
+            }),
+        );
+        let msgs = decode_all_packets(&s.ticks_all(1));
+        if msgs.iter().any(
+            |m| matches!(m, ServerMessage::FiberFilamentSync(f) if f.uav_id == len_id && f.snapped),
+        ) {
+            len_snapped = true;
+        }
+        if let Some(st) = latest_uav_state(&msgs, len_id)
+            && st.flight_phase == UavFlightPhase::FailsafeRthOrHover
+            && st.prop_rpm == 0.0
+        {
+            len_rpm_zero = true;
+        }
+        if len_snapped && len_rpm_zero {
+            break;
+        }
+    }
+    assert!(len_snapped, "Crossing 1800 m spool must snap fiber tether");
+    assert!(
+        len_rpm_zero,
+        "1800 m snap must cut FPV motors to FailsafeRthOrHover"
+    );
+}
+
+#[test]
+fn mavic_autonomous_rth_descends_to_recoverable_agl_and_recovers_without_manual_descent() {
+    let mut s = TestServer::start(false);
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_op_anchor, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op_ent = s.player_entity(op_sess);
+    assert!(s.give_item_count(op_ent, ITEM_ID_MAVIC_3T, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_MAVIC_RC, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_UAV_BATTERY, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_VOG_17_DROP, 2, None));
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_VOG_17_DROP.into(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_VOG_17_DROP.into(),
+            fiber_spool: false,
+        }),
+    );
+    let mavic_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) => Some(u.uav_id),
+            _ => None,
+        })
+        .expect("Mavic spawns for full autonomous RTH -> RecoverUav test");
+
+    // Place Mavic away from home (~35 m out, +28 m AGL) and engage RTH ONLY (no manual descent!).
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let m = reg.find_uav_mut(mavic_id).unwrap();
+        if let UavFlightDynamics::Quad(q) = &mut m.dynamics {
+            q.pos = GlamDVec3::new(0.0, ground_y + 28.0, -35.0);
+            q.prev_pos = q.pos;
+        }
+    }
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::FpvControlInput(FpvControlInputMsg {
+            uav_id: mavic_id,
+            seq: 1,
+            flight_mode: 2,
+            throttle: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            yaw: 0.0,
+            cam_tilt_deg: -25.0,
+            flags: FPV_INPUT_FLAG_RTH_REQUEST,
+        }),
+    );
+
+    // Zero manual input after RTH: let autonomous RTH climb, transit home, and descend <= 2.5 m AGL!
+    let mut arrived_low_enough = false;
+    for _ in 0..550 {
+        s.ticks_all(1);
+        let world = s.dim_world();
+        let m = world.resource::<UavRegistry>().find_uav(mavic_id).unwrap();
+        if let UavFlightDynamics::Quad(q) = &m.dynamics {
+            let horiz =
+                GlamDVec3::new(q.pos.x - q.home_pos.x, 0.0, q.pos.z - q.home_pos.z).length();
+            let agl = q.pos.y - ground_y;
+            let spd = q.vel.length();
+            if horiz < 2.5 && agl <= 2.2 && spd < 1.5 {
+                arrived_low_enough = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        arrived_low_enough,
+        "Autonomous Mavic RTH must descend safely to <= 2.2 m AGL (< 2.5 m RecoverUav ceiling) over home!"
+    );
+
+    // Recover immediately with ZERO manual descent inputs!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 4, // RecoverUav
+            target_uav_id: mavic_id,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: String::new(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let rec_msgs = decode_all_packets(&s.ticks_all(2));
+    assert!(
+        rec_msgs.iter().any(
+            |m| matches!(m, ServerMessage::UavDespawn(d) if d.uav_id == mavic_id && d.reason == 5)
+        ),
+        "RecoverUav after autonomous RTH landing must emit UavDespawn(reason=5)"
+    );
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_MAVIC_3T), 1);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_UAV_BATTERY), 1);
+    assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_VOG_17_DROP), 2);
 }

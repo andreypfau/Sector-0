@@ -11,7 +11,7 @@ use bevy_ecs::prelude::{
 use bevy_ecs::system::SystemParam;
 use glam::{DVec3, Quat, Vec3};
 use mcrs_minecraft_block::definition::Blocks;
-use mcrs_minecraft_engine_item::{Selected, Slots};
+use mcrs_minecraft_engine_item::{Selected, Slots, StackCommandsExt};
 use mcrs_minecraft_engine_player::{player_network_id, process_movement};
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
@@ -73,7 +73,7 @@ use crate::equipment_items::{
     ITEM_ID_UAV_BATTERY, ITEM_ID_VOG_17_DROP, OFFHAND_SLOT, canonical_equipment_id,
     consume_equipment_item_with_overlay, equipment_max_stack_size,
     place_equipment_in_slot_with_count, player_count_item_with_overlay, player_has_goggles_worn,
-    player_has_item_anywhere, stack_equipment_id_from_custom_data,
+    stack_equipment_id_from_custom_data,
 };
 use crate::ew_jammer_plugin::{EwJammerRegistry, ray_aabb_with_normal};
 use crate::grenade_plugin::{
@@ -1635,21 +1635,207 @@ struct UavPacketAux<'w, 's> {
 
 type TickStackRem = HashMap<Entity, u8>;
 
+struct PendingSlotWrite {
+    item_id: &'static str,
+    count: u8,
+    replaced_stack: Option<(Entity, u8)>,
+}
+
 #[derive(Default)]
 struct TickSlotState {
     stack_rem: TickStackRem,
     used_empty_slots: HashMap<Entity, HashSet<u16>>,
-    slot_writes: HashMap<(Entity, u16), (&'static str, u8)>,
+    slot_writes: HashMap<(Entity, u16), PendingSlotWrite>,
 }
 
 impl TickSlotState {
+    fn count_item(
+        &self,
+        player: Entity,
+        slots: &Slots,
+        aux: &UavPacketAux<'_, '_>,
+        canonical: &'static str,
+    ) -> u32 {
+        let real = player_count_item_with_overlay(
+            slots,
+            &aux.custom_data,
+            &aux.counts,
+            canonical,
+            &self.stack_rem,
+        );
+        let pending: u32 = self
+            .slot_writes
+            .iter()
+            .filter_map(|(&(pe, _), pw)| {
+                (pe == player && pw.item_id == canonical).then_some(u32::from(pw.count))
+            })
+            .sum();
+        real.saturating_add(pending)
+    }
+
+    fn has_item(
+        &self,
+        player: Entity,
+        slots: &Slots,
+        aux: &UavPacketAux<'_, '_>,
+        canonical: &'static str,
+    ) -> bool {
+        self.count_item(player, slots, aux, canonical) > 0
+    }
+
+    fn held_item(
+        &self,
+        player: Entity,
+        slots: Option<&Slots>,
+        selected: Option<&Selected>,
+        aux: &UavPacketAux<'_, '_>,
+    ) -> Option<(u16, &'static str)> {
+        let slots = slots?;
+        let slot = selected.map_or(0, |s| s.0);
+        if slot < 9 {
+            let s_idx = u16::from(slot);
+            if let Some(pw) = self.slot_writes.get(&(player, s_idx)) {
+                return Some((s_idx, pw.item_id));
+            }
+            if let Some(stack) = slots.get(usize::from(s_idx))
+                && self.stack_rem.get(&stack).copied() != Some(0)
+                && let Some(id) = aux
+                    .custom_data
+                    .get(stack)
+                    .ok()
+                    .and_then(stack_equipment_id_from_custom_data)
+            {
+                return Some((s_idx, id));
+            }
+        }
+        let off = OFFHAND_SLOT as u16;
+        if let Some(pw) = self.slot_writes.get(&(player, off)) {
+            return Some((off, pw.item_id));
+        }
+        slots
+            .get(OFFHAND_SLOT)
+            .filter(|stack| self.stack_rem.get(stack).copied() != Some(0))
+            .and_then(|stack| {
+                aux.custom_data
+                    .get(stack)
+                    .ok()
+                    .and_then(stack_equipment_id_from_custom_data)
+                    .map(|id| (off, id))
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consume_item(
+        &mut self,
+        player: Entity,
+        canonical: &'static str,
+        qty: u8,
+        pref_slot: Option<u16>,
+        slots: &Slots,
+        aux: &UavPacketAux<'_, '_>,
+        commands: &mut Commands,
+    ) -> bool {
+        if qty == 0 || self.count_item(player, slots, aux, canonical) < u32::from(qty) {
+            return false;
+        }
+        let mut rem = qty;
+
+        // 1) Respect explicit preferred slot if that slot holds a buffered same-tick write.
+        if let Some(pref) = pref_slot
+            && self
+                .slot_writes
+                .get(&(player, pref))
+                .is_some_and(|pw| pw.item_id == canonical && pw.count > 0)
+        {
+            rem = self.drain_pending_write(player, pref, rem, commands);
+        }
+
+        // 2) Drain untouched / remaining pre-existing slot entities.
+        if rem > 0 {
+            let real_avail = player_count_item_with_overlay(
+                slots,
+                &aux.custom_data,
+                &aux.counts,
+                canonical,
+                &self.stack_rem,
+            );
+            let take_real = rem.min(real_avail.min(u32::from(u8::MAX)) as u8);
+            if take_real > 0 {
+                if !consume_equipment_item_with_overlay(
+                    player,
+                    canonical,
+                    take_real,
+                    pref_slot,
+                    slots,
+                    &aux.custom_data,
+                    &aux.counts,
+                    &mut self.stack_rem,
+                    commands,
+                ) {
+                    return false;
+                }
+                rem -= take_real;
+            }
+        }
+
+        // 3) Drain any remaining amount from buffered same-tick writes deterministically by slot index.
+        if rem > 0 {
+            let mut write_slots: Vec<u16> = self
+                .slot_writes
+                .iter()
+                .filter_map(|(&(pe, slot_idx), pw)| {
+                    (pe == player && pw.item_id == canonical && pw.count > 0).then_some(slot_idx)
+                })
+                .collect();
+            write_slots.sort_unstable();
+            for slot_idx in write_slots {
+                if rem == 0 {
+                    break;
+                }
+                rem = self.drain_pending_write(player, slot_idx, rem, commands);
+            }
+        }
+        rem == 0
+    }
+
+    fn drain_pending_write(
+        &mut self,
+        player: Entity,
+        slot_idx: u16,
+        rem: u8,
+        commands: &mut Commands,
+    ) -> u8 {
+        if rem == 0 {
+            return 0;
+        }
+        let Some(pw) = self.slot_writes.get_mut(&(player, slot_idx)) else {
+            return rem;
+        };
+        let take = rem.min(pw.count);
+        pw.count -= take;
+        if pw.count == 0 {
+            let removed = self.slot_writes.remove(&(player, slot_idx));
+            if let Some(PendingSlotWrite {
+                replaced_stack: Some((old_ent, old_cnt)),
+                ..
+            }) = removed
+            {
+                // Retire the original stack physically if its buffered write was later completely drained.
+                commands.entity(old_ent).consume(old_cnt);
+            } else if let Some(used) = self.used_empty_slots.get_mut(&player) {
+                used.remove(&slot_idx);
+            }
+        }
+        rem - take
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan_and_apply_delta(
         &mut self,
         player: Entity,
         invuln: bool,
         slots: &Slots,
-        gm: Option<&PlayerGameMode>,
+        _gm: Option<&PlayerGameMode>,
         aux: &UavPacketAux<'_, '_>,
         takes: &[(&'static str, u8)],
         pref_take_slot: Option<u16>,
@@ -1659,7 +1845,7 @@ impl TickSlotState {
         if invuln {
             return true;
         }
-        // 1) Verify every requested consumption is backed by actual player inventory stacks.
+        // 1) Verify every requested consumption against combined live slots + buffered tick writes.
         if !takes.is_empty() {
             let mut required: HashMap<&'static str, u32> = HashMap::new();
             for &(id, qty) in takes {
@@ -1668,20 +1854,13 @@ impl TickSlotState {
                 }
             }
             for (id, qty) in required {
-                let avail = player_count_item_with_overlay(
-                    slots,
-                    &aux.custom_data,
-                    &aux.counts,
-                    id,
-                    &self.stack_rem,
-                );
-                if avail < qty {
+                if self.count_item(player, slots, aux, id) < qty {
                     return false;
                 }
             }
         }
 
-        // 2) Pre-plan all inventory returns atomically without modifying `commands` on failure.
+        // 2) Pre-plan all inventory returns atomically without modifying state or `commands` on failure.
         let mut sim_used = self
             .used_empty_slots
             .get(&player)
@@ -1690,7 +1869,9 @@ impl TickSlotState {
         let mut sim_writes: HashMap<u16, (&'static str, u8)> = self
             .slot_writes
             .iter()
-            .filter_map(|(&(pe, slot), &val)| (pe == player).then_some((slot, val)))
+            .filter_map(|(&(pe, slot), pw)| {
+                (pe == player).then_some((slot, (pw.item_id, pw.count)))
+            })
             .collect();
         let mut planned_order: Vec<u16> = Vec::new();
 
@@ -1754,7 +1935,9 @@ impl TickSlotState {
 
                 while remaining > 0 {
                     let Some(target_slot) = (0..36_u16).find(|idx| {
-                        slots.get(usize::from(*idx)).is_none() && !sim_used.contains(idx)
+                        slots.get(usize::from(*idx)).is_none()
+                            && !sim_used.contains(idx)
+                            && !sim_writes.contains_key(idx)
                     }) else {
                         return false;
                     };
@@ -1769,49 +1952,74 @@ impl TickSlotState {
             }
         }
 
-        // 3) Commit both consumptions and slot returns now that the whole transaction is validated.
+        // 3) Commit buffered writes & retire any displaced pre-existing stack entities immediately in `stack_rem`,
+        // BEFORE executing `takes`, so a same-tick follow-up packet can never double-consume displaced `S0`.
+        for slot_idx in planned_order {
+            let Some(&(canonical, final_count)) = sim_writes.get(&slot_idx) else {
+                continue;
+            };
+            if let Some(existing) = self.slot_writes.get_mut(&(player, slot_idx)) {
+                existing.item_id = canonical;
+                existing.count = final_count;
+            } else {
+                let replaced_stack = slots.get(usize::from(slot_idx)).map(|orig_stack| {
+                    let orig_cnt = aux.counts.get(orig_stack).map_or(1, |c| c.get());
+                    self.stack_rem.insert(orig_stack, 0);
+                    (orig_stack, orig_cnt)
+                });
+                self.slot_writes.insert(
+                    (player, slot_idx),
+                    PendingSlotWrite {
+                        item_id: canonical,
+                        count: final_count,
+                        replaced_stack,
+                    },
+                );
+            }
+        }
+        self.used_empty_slots.insert(player, sim_used);
+
+        // 4) Commit all consumptions through the unified overlay (`slots` first, then `slot_writes`).
         for &(id, qty) in takes {
-            if qty > 0
-                && !consume_equipment_item_with_overlay(
-                    player,
-                    id,
-                    qty,
-                    pref_take_slot,
-                    slots,
-                    &aux.custom_data,
-                    &aux.counts,
-                    &mut self.stack_rem,
-                    commands,
-                )
+            if qty > 0 && !self.consume_item(player, id, qty, pref_take_slot, slots, aux, commands)
             {
                 return false;
             }
         }
+        true
+    }
 
+    fn flush_writes(
+        &self,
+        players: &UavPlayerQuery<'_, '_>,
+        aux: &UavPacketAux<'_, '_>,
+        commands: &mut Commands,
+    ) {
+        if self.slot_writes.is_empty() {
+            return;
+        }
         let fallback = aux.eq_src.as_deref().map(|s| s.0);
         let vanilla_req = aux.vanilla_req.is_some();
-        for slot_idx in planned_order {
-            if let Some(&(canonical, final_count)) = sim_writes.get(&slot_idx) {
-                let placed = place_equipment_in_slot_with_count(
-                    player,
-                    canonical,
-                    final_count,
-                    slot_idx,
-                    gm,
-                    aux.table.as_deref(),
-                    vanilla_req,
-                    fallback,
-                    commands,
-                );
-                if !placed {
-                    return false;
-                }
-                self.slot_writes
-                    .insert((player, slot_idx), (canonical, final_count));
+        let mut sorted: Vec<((Entity, u16), &PendingSlotWrite)> =
+            self.slot_writes.iter().map(|(&k, v)| (k, v)).collect();
+        sorted.sort_by_key(|&((pe, slot), _)| (pe.index_u32(), slot));
+        for ((player, slot_idx), pw) in sorted {
+            if pw.count == 0 {
+                continue;
             }
+            let gm = players.get(player).ok().and_then(|p| p.7);
+            let _ = place_equipment_in_slot_with_count(
+                player,
+                pw.item_id,
+                pw.count,
+                slot_idx,
+                gm,
+                aux.table.as_deref(),
+                vanilla_req,
+                fallback,
+                commands,
+            );
         }
-        self.used_empty_slots.insert(player, sim_used);
-        true
     }
 }
 
@@ -2036,6 +2244,7 @@ fn process_uav_packets(
             _ => {}
         }
     }
+    tick_slots.flush_writes(&players, &aux, &mut commands);
 }
 
 fn canonical_launcher_id(raw: &str) -> Option<&'static str> {
@@ -2176,15 +2385,7 @@ fn handle_equipment_action(
         else {
             return;
         };
-        if !invuln
-            && player_count_item_with_overlay(
-                slots,
-                &aux.custom_data,
-                &aux.counts,
-                can_drone,
-                &tick_slots.stack_rem,
-            ) == 0
-        {
+        if !invuln && !tick_slots.has_item(player, slots, aux, can_drone) {
             return;
         }
 
@@ -2205,13 +2406,7 @@ fn handle_equipment_action(
         } else if invuln {
             max_pay_qty
         } else {
-            let avail = player_count_item_with_overlay(
-                slots,
-                &aux.custom_data,
-                &aux.counts,
-                can_pay,
-                &tick_slots.stack_rem,
-            );
+            let avail = tick_slots.count_item(player, slots, aux, can_pay);
             let existing = if old_pay == can_pay {
                 u32::from(old_cnt)
             } else {
@@ -2380,12 +2575,7 @@ fn handle_equipment_action(
             let Some(slots) = slots else {
                 return;
             };
-            let held = held_item_with_overlay(
-                Some(slots),
-                selected,
-                &aux.custom_data,
-                &tick_slots.stack_rem,
-            );
+            let held = tick_slots.held_item(player, Some(slots), selected, aux);
             let launcher_id_str = canonical_launcher_id(&msg.drone_id)
                 .or_else(|| held.and_then(|(_, id)| canonical_launcher_id(id)));
             let Some(launcher_spec_id) = launcher_id_str else {
@@ -2395,17 +2585,8 @@ fn handle_equipment_action(
                 return;
             };
 
-            if !invuln {
-                let avail = player_count_item_with_overlay(
-                    slots,
-                    &aux.custom_data,
-                    &aux.counts,
-                    launcher_spec_id,
-                    &tick_slots.stack_rem,
-                );
-                if avail == 0 {
-                    return;
-                }
+            if !invuln && !tick_slots.has_item(player, slots, aux, launcher_spec_id) {
+                return;
             }
 
             let max_dist = f64::from(spec.operation.interact_range_m.max(3.5));
@@ -2484,17 +2665,8 @@ fn handle_equipment_action(
                 let pref = held
                     .filter(|(_, id)| *id == launcher_spec_id)
                     .map(|(s, _)| s);
-                if !consume_equipment_item_with_overlay(
-                    player,
-                    launcher_spec_id,
-                    1,
-                    pref,
-                    slots,
-                    &aux.custom_data,
-                    &aux.counts,
-                    &mut tick_slots.stack_rem,
-                    commands,
-                ) {
+                if !tick_slots.consume_item(player, launcher_spec_id, 1, pref, slots, aux, commands)
+                {
                     return;
                 }
             }
@@ -2544,25 +2716,18 @@ fn handle_equipment_action(
             let Some(puma_spec) = catalog.get_uav(ITEM_ID_RQ20_PUMA) else {
                 return;
             };
-            let held = held_item_with_overlay(
-                Some(slots),
-                selected,
-                &aux.custom_data,
-                &tick_slots.stack_rem,
-            );
+            let held = tick_slots.held_item(player, Some(slots), selected, aux);
             if !invuln {
                 let pref = held
                     .filter(|(_, id)| *id == ITEM_ID_RQ20_PUMA)
                     .map(|(s, _)| s);
-                if !consume_equipment_item_with_overlay(
+                if !tick_slots.consume_item(
                     player,
                     ITEM_ID_RQ20_PUMA,
                     1,
                     pref,
                     slots,
-                    &aux.custom_data,
-                    &aux.counts,
-                    &mut tick_slots.stack_rem,
+                    aux,
                     commands,
                 ) {
                     return;
@@ -2666,21 +2831,16 @@ fn handle_equipment_action(
             };
             if !invuln {
                 let has_controls = if canonical_drone == ITEM_ID_FPV_QUAD_10 {
-                    player_has_item_anywhere(slots, &aux.custom_data, ITEM_ID_FPV_CONTROLLER)
-                        && player_has_item_anywhere(slots, &aux.custom_data, ITEM_ID_FPV_GOGGLES)
+                    tick_slots.has_item(player, slots, aux, ITEM_ID_FPV_CONTROLLER)
+                        && tick_slots.has_item(player, slots, aux, ITEM_ID_FPV_GOGGLES)
                 } else {
-                    player_has_item_anywhere(slots, &aux.custom_data, ITEM_ID_MAVIC_RC)
+                    tick_slots.has_item(player, slots, aux, ITEM_ID_MAVIC_RC)
                 };
                 if !has_controls {
                     return;
                 }
             }
-            let held = held_item_with_overlay(
-                Some(slots),
-                selected,
-                &aux.custom_data,
-                &tick_slots.stack_rem,
-            );
+            let held = tick_slots.held_item(player, Some(slots), selected, aux);
             let pref = held
                 .filter(|(_, id)| *id == canonical_drone)
                 .map(|(s, _)| s);
@@ -3790,7 +3950,7 @@ fn decimate_fiber_nodes(nodes: &mut Vec<[f32; 3]>) {
     *nodes = compacted;
 }
 
-fn has_adjacent_solid_voxel(
+fn has_lateral_solid_voxel(
     pos: DVec3,
     view: Option<&DimensionView<'_>>,
     blocks: Option<&Blocks>,
@@ -3800,11 +3960,13 @@ fn has_adjacent_solid_voxel(
         return false;
     };
     let bx = pos.x.floor() as i32;
-    let by = pos.y.floor() as i32;
+    let by = (pos.y + 0.02).floor() as i32;
     let bz = pos.z.floor() as i32;
-    for dx in -1..=1 {
-        for dy in -1..=1 {
-            for dz in -1..=1 {
+    // Check lateral obstacle/wall blocks at and immediately above apex level (`dy in 0..=1`),
+    // deliberately excluding `dy = -1` so flat open ground directly underneath never falsifies a wall snag.
+    for dx in -2..=2 {
+        for dy in 0..=1 {
+            for dz in -2..=2 {
                 if crate::destruct_plugin::is_block_solid(
                     dv,
                     b,
@@ -3832,18 +3994,24 @@ fn compute_fiber_snag_bend_deg(
         return None;
     }
     let len = track.nodes.len();
-    let prev = DVec3::from_array(track.nodes[len - 2].map(f64::from));
-    let apex = DVec3::from_array(track.nodes[len - 1].map(f64::from));
-    let u = apex - prev;
-    let v = current_pos - apex;
-    if u.length_squared() <= 0.25 || v.length_squared() <= 0.25 {
-        return None;
+    let start_idx = len.saturating_sub(6).max(1);
+    let mut max_bend: Option<f32> = None;
+    for idx in start_idx..len {
+        let prev = DVec3::from_array(track.nodes[idx - 1].map(f64::from));
+        let apex = DVec3::from_array(track.nodes[idx].map(f64::from));
+        let u = apex - prev;
+        let v = current_pos - apex;
+        if u.length_squared() <= 0.25 || v.length_squared() <= 0.25 {
+            continue;
+        }
+        if !has_lateral_solid_voxel(apex, view, blocks, tick_broken) {
+            continue;
+        }
+        let dot = u.normalize().dot(v.normalize()).clamp(-1.0, 1.0);
+        let deg = dot.acos().to_degrees() as f32;
+        max_bend = Some(max_bend.map_or(deg, |m| m.max(deg)));
     }
-    if !has_adjacent_solid_voxel(apex, view, blocks, tick_broken) {
-        return None;
-    }
-    let dot = u.normalize().dot(v.normalize()).clamp(-1.0, 1.0);
-    Some(dot.acos().to_degrees() as f32)
+    max_bend
 }
 
 fn point_to_segment_dist_sq(p: DVec3, a: DVec3, b: DVec3) -> f64 {
@@ -3863,7 +4031,7 @@ fn segment_intersects_local_xz_rect(
     yaw_rad: f32,
     half_w: f64,
     half_l: f64,
-) -> bool {
+) -> Option<(f64, f64)> {
     let inv = Quat::from_rotation_y(yaw_rad).inverse();
     let la = inv * (a_world - center).as_vec3();
     let lb = inv * (b_world - center).as_vec3();
@@ -3873,7 +4041,7 @@ fn segment_intersects_local_xz_rect(
     for (p0, d, limit) in [(f64::from(la.x), dx, half_w), (f64::from(la.z), dz, half_l)] {
         if d.abs() <= 1e-9 {
             if p0 < -limit || p0 > limit {
-                return false;
+                return None;
             }
         } else {
             let mut ta = (-limit - p0) / d;
@@ -3884,11 +4052,28 @@ fn segment_intersects_local_xz_rect(
             t0 = t0.max(ta);
             t1 = t1.min(tb);
             if t0 > t1 {
-                return false;
+                return None;
             }
         }
     }
-    true
+    Some((t0, t1))
+}
+
+fn segment_touches_vehicle_track_at_crossing(
+    a: DVec3,
+    b: DVec3,
+    center: DVec3,
+    yaw_rad: f32,
+    half_w: f64,
+    half_l: f64,
+) -> bool {
+    let Some((t0, t1)) = segment_intersects_local_xz_rect(a, b, center, yaw_rad, half_w, half_l)
+    else {
+        return false;
+    };
+    let y0 = a.y + (b.y - a.y) * t0;
+    let y1 = a.y + (b.y - a.y) * t1;
+    y0.min(y1) <= center.y + 0.85
 }
 
 fn vehicle_track_half_extents(spec: &sector0_data::vehicle::VehicleSpec) -> (f64, f64) {
@@ -4203,12 +4388,6 @@ fn step_launchers_and_uavs(
                 let mut manual_det = false;
                 let (mut mode, mut throttle, mut pitch, mut roll, mut yaw, cam_tilt_deg) =
                     if uav.rth_latched && q.params.supports_rth {
-                        let dist_home_xz =
-                            DVec3::new(q.home_pos.x - q.pos.x, 0.0, q.home_pos.z - q.pos.z)
-                                .length();
-                        if dist_home_xz < 3.0 {
-                            q.rth_altitude_target_y = Some(q.home_pos.y + 1.2);
-                        }
                         (QuadFlightMode::FailsafeRthOrHover, 0.0, 0.0, 0.0, 0.0, None)
                     } else if uav.operator_live.is_some() {
                         if let Some((rem_age, fpv_in)) = uav.last_fpv_input.as_mut() {
@@ -4279,6 +4458,43 @@ fn step_launchers_and_uavs(
                 }
                 if link_lost && !q.params.supports_rth {
                     mode = QuadFlightMode::FailsafeRthOrHover;
+                }
+                if q.params.supports_rth && (uav.rth_latched || link_lost) {
+                    let dist_home_xz =
+                        DVec3::new(q.home_pos.x - q.pos.x, 0.0, q.home_pos.z - q.pos.z).length();
+                    if dist_home_xz < 3.0 {
+                        let home_surface_y = raycast_ground_surface_y(
+                            DVec3::new(q.home_pos.x, q.home_pos.y + 1.0, q.home_pos.z),
+                            view.as_ref(),
+                            ctx.blocks.as_deref(),
+                            &ctx.tick_broken.0,
+                        );
+                        q.rth_altitude_target_y = Some(home_surface_y + 1.2);
+                    }
+                }
+
+                // Capture an anchor vertex when flying closely alongside a solid wall/corner (`<= 2 m` laterally)
+                // so smooth-turning trajectories still wrap the tether around obstacle corners.
+                if let Some(track) = uav.fiber_track.as_mut()
+                    && !track.snapped
+                    && let Some(last_arr) = track.nodes.last().copied()
+                {
+                    let last_node = DVec3::from_array(last_arr.map(f64::from));
+                    let incoming = q.prev_pos - last_node;
+                    if incoming.length_squared() >= 16.0
+                        && has_lateral_solid_voxel(
+                            q.prev_pos,
+                            view.as_ref(),
+                            ctx.blocks.as_deref(),
+                            &ctx.tick_broken.0,
+                        )
+                    {
+                        if track.nodes.len() >= MAX_FIBER_NODES - 1 {
+                            decimate_fiber_nodes(&mut track.nodes);
+                        }
+                        track.nodes.push(q.prev_pos.as_vec3().to_array());
+                        uav.fiber_sync_dirty = true;
+                    }
                 }
 
                 let bend_deg = uav.fiber_track.as_ref().and_then(|t| {
@@ -5138,10 +5354,8 @@ fn uav_post_tick_sync(
                 }
                 if !cut_now
                     && moving_tracks.iter().any(|&(prev_v, cur_v, yaw, hw, hl)| {
-                        let ground_close = a.y.min(b.y) <= cur_v.y + 0.85;
-                        ground_close
-                            && (segment_intersects_local_xz_rect(a, b, cur_v, yaw, hw, hl)
-                                || segment_intersects_local_xz_rect(a, b, prev_v, yaw, hw, hl))
+                        segment_touches_vehicle_track_at_crossing(a, b, cur_v, yaw, hw, hl)
+                            || segment_touches_vehicle_track_at_crossing(a, b, prev_v, yaw, hw, hl)
                     })
                 {
                     cut_now = true;
@@ -5933,7 +6147,7 @@ mod tests {
 
     #[test]
     fn sharp_fiber_segment_geometry_and_vehicle_track_xz_detection() {
-        assert!(segment_intersects_local_xz_rect(
+        assert!(segment_touches_vehicle_track_at_crossing(
             DVec3::new(-24.0, -59.98, -14.0),
             DVec3::new(-24.0, -59.98, -28.0),
             DVec3::new(-24.0, -60.0, -20.0),
@@ -5941,10 +6155,20 @@ mod tests {
             1.8,
             3.8,
         ));
-        assert!(!segment_intersects_local_xz_rect(
+        assert!(!segment_touches_vehicle_track_at_crossing(
             DVec3::new(-24.0, -59.98, -14.0),
             DVec3::new(-24.0, -59.98, -28.0),
             DVec3::new(-30.0, -60.0, -20.0),
+            0.0,
+            1.8,
+            3.8,
+        ));
+        // Elevated diagonal tether anchored on the ground far behind the tank must NOT snap
+        // when crossing overhead well above vehicle hull height.
+        assert!(!segment_touches_vehicle_track_at_crossing(
+            DVec3::new(-24.0, -59.98, 20.0),
+            DVec3::new(-24.0, -30.0, -60.0),
+            DVec3::new(-24.0, -60.0, -20.0),
             0.0,
             1.8,
             3.8,
