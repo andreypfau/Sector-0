@@ -25,8 +25,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
 
 /**
@@ -65,6 +68,12 @@ public final class MedicalAssetRegistry {
 	public static final String OVERLAY_TOURNIQUET = "applied_tourniquet";
 	public static final String OVERLAY_SPLINT = "applied_splint";
 	public static final String OVERLAY_TAMPONADE = "applied_tamponade_pad";
+
+	public static final List<String> CREATIVE_MEDICAL_ITEM_IDS = List.of(
+		ID_FIELD_PLASTER, ID_ASEPTIC_BANDAGE, ID_TOURNIQUET_CAT, ID_ALU_SPLINT, ID_IFAK_MEDKIT,
+		ID_CMS_KIT, ID_ANALGIN_BLISTER, ID_CHARCOAL_BLISTER, ID_ADRENALINE_SYRINGE, ID_MORPHINE_SYRINGE,
+		ID_CANTEEN_WATER, ID_WATER_BOTTLE, ID_MRE_RATION, ID_TUSHONKA_CAN, ID_RATION_BAR, ID_ENERGY_DRINK
+	);
 
 	public static final Set<String> MEDICAL_IDS = Set.of(
 		ID_FIELD_PLASTER, ID_ASEPTIC_BANDAGE, ID_TOURNIQUET_CAT, ID_ALU_SPLINT, ID_IFAK_MEDKIT,
@@ -255,6 +264,78 @@ public final class MedicalAssetRegistry {
 			case ID_IFAK_MEDKIT -> 300;
 			default -> 0;
 		};
+	}
+
+	public static int maxStackSize(String itemId) {
+		if (itemId == null) {
+			return 1;
+		}
+		return switch (itemId) {
+			case ID_FIELD_PLASTER -> 6;
+			case ID_ASEPTIC_BANDAGE -> 3;
+			case ID_TOURNIQUET_CAT, ID_ALU_SPLINT -> 2;
+			default -> 1;
+		};
+	}
+
+	public static byte defaultBlisterMask(String itemId) {
+		if (ID_ANALGIN_BLISTER.equals(itemId)) {
+			return (byte) 0b0011_1111;
+		}
+		if (ID_CHARCOAL_BLISTER.equals(itemId)) {
+			return (byte) 0b0000_1111;
+		}
+		return 0;
+	}
+
+	private static Item proxyVanillaItem(String itemId) {
+		return switch (itemId) {
+			case ID_FIELD_PLASTER -> Items.PAPER;
+			case ID_ASEPTIC_BANDAGE -> Items.WOOL.white();
+			case ID_TOURNIQUET_CAT -> Items.LEAD;
+			case ID_ALU_SPLINT -> Items.STICK;
+			case ID_IFAK_MEDKIT -> Items.DYE.red();
+			case ID_CMS_KIT -> Items.SHEARS;
+			case ID_ANALGIN_BLISTER -> Items.SUGAR;
+			case ID_CHARCOAL_BLISTER -> Items.CHARCOAL;
+			case ID_ADRENALINE_SYRINGE -> Items.BLAZE_ROD;
+			case ID_MORPHINE_SYRINGE -> Items.BREEZE_ROD;
+			case ID_CANTEEN_WATER -> Items.POTION;
+			case ID_WATER_BOTTLE -> Items.GLASS_BOTTLE;
+			case ID_MRE_RATION -> Items.COOKED_BEEF;
+			case ID_TUSHONKA_CAN -> Items.RABBIT_STEW;
+			case ID_RATION_BAR -> Items.COOKIE;
+			case ID_ENERGY_DRINK -> Items.HONEY_BOTTLE;
+			default -> Items.PAPER;
+		};
+	}
+
+	/**
+	 * Builds a full-charge Creative {@link ItemStack} matching {@code crates/sector0_server/src/medical_items.rs} 1:1.
+	 */
+	public static ItemStack createMedicalOrProvisionItemStack(String itemId) {
+		String canonicalId = isMedicalOrProvision(itemId) ? itemId : ID_FIELD_PLASTER;
+		int maxCharges = defaultInitialCharges(canonicalId);
+		ItemStack stack = new ItemStack(proxyVanillaItem(canonicalId), 1);
+		CompoundTag tag = new CompoundTag();
+		tag.putString(ITEM_TAG_KEY, canonicalId);
+		tag.putInt(NBT_CHARGES_KEY, maxCharges);
+		tag.putInt(NBT_MAX_CHARGES_KEY, maxCharges);
+		byte blisterMask = defaultBlisterMask(canonicalId);
+		if (blisterMask != 0) {
+			tag.putByte(NBT_BLISTER_MASK_KEY, blisterMask);
+		}
+		stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+		stack.set(DataComponents.MAX_STACK_SIZE, maxStackSize(canonicalId));
+		stack.set(
+			DataComponents.ITEM_MODEL,
+			Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, canonicalId)
+		);
+		stack.set(
+			DataComponents.ITEM_NAME,
+			Component.translatable("item." + Sector0ClientMod.MOD_ID + "." + canonicalId)
+		);
+		return stack;
 	}
 
 	public static String displayNameRu(String itemId) {

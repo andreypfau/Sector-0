@@ -13,8 +13,7 @@ use mcrs_minecraft_engine_item::{
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_item_component::{
-    Count, CustomData, CustomName, Equippable, EquippableSlot, ItemModel, ItemName, Kind,
-    MaxStackSize,
+    Count, CustomData, Equippable, EquippableSlot, ItemModel, ItemName, Kind, MaxStackSize,
 };
 use mcrs_minecraft_item_stack::{ItemStack, NameLookup, NameTable, Prototypes};
 use mcrs_minecraft_item_table::ItemTable;
@@ -249,13 +248,48 @@ pub fn equipment_translation_key(item_id: &str) -> &'static str {
     match item_id {
         ITEM_ID_TACTICAL_RADIO => "item.sector0.tactical_radio",
         ITEM_ID_EW_JAMMER_DOME => "item.sector0.ew_jammer_dome",
+        ITEM_ID_UAV_TABLET => "item.sector0.uav_tablet",
+        ITEM_ID_FPV_CONTROLLER => "item.sector0.fpv_controller",
+        ITEM_ID_FPV_GOGGLES => "item.sector0.fpv_goggles",
+        ITEM_ID_MAVIC_RC => "item.sector0.mavic_rc",
+        ITEM_ID_M67_FRAG_GRENADE => "item.sector0.m67_frag_grenade",
+        ITEM_ID_F1_FRAG_GRENADE => "item.sector0.f1_frag_grenade",
+        ITEM_ID_RQ20_PUMA => "item.sector0.rq20_puma",
+        ITEM_ID_FPV_QUAD_10 => "item.sector0.fpv_quad_10",
+        ITEM_ID_MAVIC_3T => "item.sector0.mavic_3t",
+        ITEM_ID_SHAHED_LAUNCHER_RAIL => "item.sector0.shahed_launcher_rail",
+        ITEM_ID_LANCET_3_CATAPULT => "item.sector0.lancet_3_catapult",
+        ITEM_ID_PG7VL_WARHEAD => "item.sector0.pg7vl_warhead",
+        ITEM_ID_OG7V_WARHEAD => "item.sector0.og7v_warhead",
+        ITEM_ID_FIBER_SPOOL_MODULE => "item.sector0.fiber_spool_module",
+        ITEM_ID_VOG_17_DROP => "item.sector0.vog_17_drop",
+        ITEM_ID_HEDP_DROP_MUN => "item.sector0.hedp_drop_mun",
+        ITEM_ID_UAV_BATTERY => "item.sector0.uav_battery",
         _ => "item.sector0.tactical_radio",
     }
 }
 
 pub fn equipment_item_model(item_id: &str) -> ResourceLocation<'static> {
     match item_id {
+        ITEM_ID_TACTICAL_RADIO => rl!("sector0:tactical_radio"),
         ITEM_ID_EW_JAMMER_DOME => rl!("sector0:ew_jammer_dome"),
+        ITEM_ID_UAV_TABLET => rl!("sector0:uav_tablet"),
+        ITEM_ID_FPV_CONTROLLER => rl!("sector0:fpv_controller"),
+        ITEM_ID_FPV_GOGGLES => rl!("sector0:fpv_goggles"),
+        ITEM_ID_MAVIC_RC => rl!("sector0:mavic_rc"),
+        ITEM_ID_M67_FRAG_GRENADE => rl!("sector0:m67_frag_grenade"),
+        ITEM_ID_F1_FRAG_GRENADE => rl!("sector0:f1_frag_grenade"),
+        ITEM_ID_RQ20_PUMA => rl!("sector0:rq20_puma"),
+        ITEM_ID_FPV_QUAD_10 => rl!("sector0:fpv_quad_10"),
+        ITEM_ID_MAVIC_3T => rl!("sector0:mavic_3t"),
+        ITEM_ID_SHAHED_LAUNCHER_RAIL => rl!("sector0:shahed_launcher_rail"),
+        ITEM_ID_LANCET_3_CATAPULT => rl!("sector0:lancet_3_catapult"),
+        ITEM_ID_PG7VL_WARHEAD => rl!("sector0:pg7vl_warhead"),
+        ITEM_ID_OG7V_WARHEAD => rl!("sector0:og7v_warhead"),
+        ITEM_ID_FIBER_SPOOL_MODULE => rl!("sector0:fiber_spool_module"),
+        ITEM_ID_VOG_17_DROP => rl!("sector0:vog_17_drop"),
+        ITEM_ID_HEDP_DROP_MUN => rl!("sector0:hedp_drop_mun"),
+        ITEM_ID_UAV_BATTERY => rl!("sector0:uav_battery"),
         _ => rl!("sector0:tactical_radio"),
     }
 }
@@ -294,17 +328,12 @@ fn build_equipment_template(
     nbt.put_string(SECTOR0_ITEM_TAG_KEY, canonical.to_owned());
     let mut template = mcrs_minecraft_item_component::ItemTemplate::new(kind, clamped_count)
         .set(CustomData(nbt))
-        .set(MaxStackSize(i32::from(max_stack)));
-    if canonical == ITEM_ID_TACTICAL_RADIO || canonical == ITEM_ID_EW_JAMMER_DOME {
-        template = template
-            .set(ItemName(Text::translate(
-                equipment_translation_key(canonical),
-                Vec::new(),
-            )))
-            .set(ItemModel::from_static(equipment_item_model(canonical)));
-    } else {
-        template = template.set(CustomName(Text::text(equipment_display_name(canonical))));
-    }
+        .set(MaxStackSize(i32::from(max_stack)))
+        .set(ItemName(Text::translate(
+            equipment_translation_key(canonical),
+            Vec::new(),
+        )))
+        .set(ItemModel::from_static(equipment_item_model(canonical)));
     if canonical == ITEM_ID_FPV_GOGGLES {
         template = template.set(Equippable::new(EquippableSlot::Head));
     }
@@ -1083,6 +1112,11 @@ mod tests {
         assert_eq!(ALL_EQUIPMENT_ITEM_IDS.len(), 19);
         for &id in ALL_EQUIPMENT_ITEM_IDS {
             assert_eq!(canonical_equipment_id(id), Some(id));
+            assert_eq!(equipment_translation_key(id), format!("item.sector0.{id}"));
+            assert_eq!(
+                equipment_item_model(id).to_string(),
+                format!("sector0:{id}")
+            );
             let stack = build_equipment_stack_with_count(id, 4);
             assert!(stack.count().get() >= 1);
             assert!(stack.count().get() <= equipment_max_stack_size(id));

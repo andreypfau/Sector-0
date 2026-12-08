@@ -11,6 +11,8 @@ import com.sector0.client.weapon.WeaponSpecLoader.WeaponModelMeta;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -18,8 +20,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
 
 /**
@@ -29,6 +34,7 @@ import net.minecraft.world.item.component.CustomData;
  */
 public final class WeaponAssetRegistry {
 	public static final String ITEM_TAG_KEY = EquipmentAssetRegistry.ITEM_TAG_KEY;
+	public static final String NBT_NONCE_KEY = "sector0_nonce";
 	public static final String NBT_CHAMBER_KEY = "sector0_chamber";
 	public static final String NBT_FIRE_MODE_KEY = "sector0_fire_mode";
 	public static final String NBT_TAC_MODE_KEY = "sector0_tac_mode";
@@ -39,8 +45,17 @@ public final class WeaponAssetRegistry {
 	public static final String NBT_ATT_MUZZLE_KEY = "sector0_att_muzzle";
 	public static final String NBT_ATT_UNDERBARREL_KEY = "sector0_att_underbarrel";
 	public static final String NBT_ATT_TACTICAL_KEY = "sector0_att_tactical";
+	public static final String NBT_SHOTS_TOTAL_KEY = "sector0_shots_total";
 	public static final String NBT_AMMO_ID_KEY = "sector0_ammo_id";
 	public static final String NBT_AMMO_COUNT_KEY = "sector0_ammo_count";
+
+	public static final int AMMO_ID_545_PP = 1;
+	public static final int AMMO_ID_545_BS = 2;
+	public static final int AMMO_ID_545_T = 3;
+	public static final int AMMO_ID_545_US = 4;
+	public static final int AMMO_ID_556_M855A1 = 5;
+	public static final int AMMO_ID_556_M995 = 6;
+	public static final int AMMO_ID_556_M856 = 7;
 
 	public static final String ID_AK12_2023 = "ak12_2023";
 	public static final String ID_M4A1_BLOCK2 = "m4a1_block2";
@@ -48,6 +63,23 @@ public final class WeaponAssetRegistry {
 	public static final String ID_AMMO_BOX_556 = "ammo_box_556";
 	public static final String ID_CARTRIDGE_545 = "cartridge_545";
 	public static final String ID_CARTRIDGE_556 = "cartridge_556";
+
+	public static final List<String> CREATIVE_WEAPON_IDS = List.of(ID_AK12_2023, ID_M4A1_BLOCK2);
+	public static final List<String> CREATIVE_MAGAZINE_IDS = List.of(
+		"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60"
+	);
+	public static final List<Integer> CREATIVE_AMMO_IDS = List.of(
+		AMMO_ID_545_PP, AMMO_ID_545_BS, AMMO_ID_545_T, AMMO_ID_545_US,
+		AMMO_ID_556_M855A1, AMMO_ID_556_M995, AMMO_ID_556_M856
+	);
+	public static final List<String> CREATIVE_ATTACHMENT_IDS = List.of(
+		"optic_1p87", "optic_eotech_exps3", "optic_1p78_kashtan", "optic_acog_ta31",
+		"muzzle_ak12_brake", "muzzle_ak12_suppressor", "muzzle_m4_sf3p", "muzzle_socom556_rc2",
+		"grip_rk1_vert", "grip_afg2_angled",
+		"tac_perst4", "tac_peq15", "tac_klesh2ps"
+	);
+
+	private static final long CREATIVE_NONCE_BASE = 0x5330_4352_0000_0001L;
 
 	public static final Set<String> WEAPON_IDS = Set.of(ID_AK12_2023, ID_M4A1_BLOCK2);
 	public static final Set<String> AMMO_BOX_IDS = Set.of(ID_AMMO_BOX_545, ID_AMMO_BOX_556);
@@ -122,6 +154,144 @@ public final class WeaponAssetRegistry {
 
 	public static boolean isFirearmRelatedItem(String id) {
 		return isWeaponId(id) || isAttachmentId(id) || isAmmoBoxId(id);
+	}
+
+	public static String ammoTranslationKey(int ammoId) {
+		return switch (ammoId) {
+			case AMMO_ID_545_PP -> "ammo.sector0.545_pp";
+			case AMMO_ID_545_BS -> "ammo.sector0.545_bs";
+			case AMMO_ID_545_T -> "ammo.sector0.545_t";
+			case AMMO_ID_545_US -> "ammo.sector0.545_us";
+			case AMMO_ID_556_M855A1 -> "ammo.sector0.556_m855a1";
+			case AMMO_ID_556_M995 -> "ammo.sector0.556_m995";
+			case AMMO_ID_556_M856 -> "ammo.sector0.556_m856";
+			default -> "item.sector0.ammo_box_545";
+		};
+	}
+
+	public static String ammoBoxIdForAmmo(int ammoId) {
+		return switch (ammoId) {
+			case AMMO_ID_556_M855A1, AMMO_ID_556_M995, AMMO_ID_556_M856 -> ID_AMMO_BOX_556;
+			default -> ID_AMMO_BOX_545;
+		};
+	}
+
+	private static Item proxyVanillaItem(String itemId) {
+		return switch (itemId) {
+			case ID_AK12_2023 -> Items.IRON_HOE;
+			case ID_M4A1_BLOCK2 -> Items.GOLDEN_HOE;
+			case "optic_1p87", "optic_eotech_exps3", "optic_1p78_kashtan", "optic_acog_ta31" -> Items.AMETHYST_SHARD;
+			case "muzzle_ak12_brake", "muzzle_ak12_suppressor", "tac_perst4" -> Items.IRON_NUGGET;
+			case "muzzle_m4_sf3p", "muzzle_socom556_rc2", "tac_peq15", "tac_klesh2ps" -> Items.GOLD_NUGGET;
+			case "grip_rk1_vert", "grip_afg2_angled",
+				"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60" -> Items.FLINT;
+			case ID_AMMO_BOX_545 -> Items.BRICK;
+			case ID_AMMO_BOX_556 -> Items.NETHER_BRICK;
+			default -> Items.IRON_HOE;
+		};
+	}
+
+	/**
+	 * Builds a loaded Creative firearm {@link ItemStack} matching {@code crates/sector0_server/src/weapon_items.rs}.
+	 */
+	public static ItemStack createWeaponItemStack(String weaponId) {
+		boolean isM4 = ID_M4A1_BLOCK2.equals(weaponId);
+		String canonicalId = isM4 ? ID_M4A1_BLOCK2 : ID_AK12_2023;
+		byte ammoId = (byte) (isM4 ? AMMO_ID_556_M855A1 : AMMO_ID_545_PP);
+		String defaultMag = isM4 ? "mag_pmag_30" : "mag_ak12_30";
+		String defaultMuzzle = isM4 ? "muzzle_m4_sf3p" : "muzzle_ak12_brake";
+		byte[] rounds = new byte[30];
+		Arrays.fill(rounds, ammoId);
+
+		CompoundTag tag = new CompoundTag();
+		tag.putString(ITEM_TAG_KEY, canonicalId);
+		tag.putLong(NBT_NONCE_KEY, CREATIVE_NONCE_BASE + (isM4 ? 2L : 1L));
+		tag.putByte(NBT_CHAMBER_KEY, ammoId);
+		tag.putByte(NBT_FIRE_MODE_KEY, (byte) 1); // FireMode::Auto
+		tag.putByte(NBT_TAC_MODE_KEY, (byte) 0);  // TacticalMode::Off
+		tag.putBoolean(NBT_BOLT_OPEN_KEY, false);
+		tag.putString(NBT_MAG_ID_KEY, defaultMag);
+		tag.putByteArray(NBT_MAG_ROUNDS_KEY, rounds);
+		tag.putString(NBT_ATT_OPTIC_KEY, "");
+		tag.putString(NBT_ATT_MUZZLE_KEY, defaultMuzzle);
+		tag.putString(NBT_ATT_UNDERBARREL_KEY, "");
+		tag.putString(NBT_ATT_TACTICAL_KEY, "");
+		tag.putInt(NBT_SHOTS_TOTAL_KEY, 0);
+
+		ItemStack stack = new ItemStack(proxyVanillaItem(canonicalId), 1);
+		stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+		stack.set(DataComponents.MAX_STACK_SIZE, 1);
+		stack.set(DataComponents.ITEM_MODEL, Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, canonicalId));
+		stack.set(DataComponents.ITEM_NAME, Component.translatable("item." + Sector0ClientMod.MOD_ID + "." + canonicalId));
+		return stack;
+	}
+
+	/**
+	 * Builds a full Creative magazine {@link ItemStack} with non-zero {@code sector0_nonce}.
+	 */
+	public static ItemStack createMagazineItemStack(String magId) {
+		String canonicalId = isMagazineId(magId) ? magId : "mag_ak12_30";
+		int capacity = ("mag_ak_6l31_60".equals(canonicalId) || "mag_surefire_60".equals(canonicalId)) ? 60 : 30;
+		byte ammoId = (byte) (("mag_pmag_30".equals(canonicalId) || "mag_surefire_60".equals(canonicalId))
+			? AMMO_ID_556_M855A1
+			: AMMO_ID_545_PP);
+		byte[] rounds = new byte[capacity];
+		Arrays.fill(rounds, ammoId);
+		int ordinal = Math.max(0, CREATIVE_MAGAZINE_IDS.indexOf(canonicalId));
+
+		CompoundTag tag = new CompoundTag();
+		tag.putString(ITEM_TAG_KEY, canonicalId);
+		tag.putLong(NBT_NONCE_KEY, CREATIVE_NONCE_BASE + 10L + ordinal);
+		tag.putByteArray(NBT_MAG_ROUNDS_KEY, rounds);
+
+		ItemStack stack = new ItemStack(proxyVanillaItem(canonicalId), 1);
+		stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+		stack.set(DataComponents.MAX_STACK_SIZE, 1);
+		stack.set(DataComponents.ITEM_MODEL, Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, canonicalId));
+		stack.set(DataComponents.ITEM_NAME, Component.translatable("item." + Sector0ClientMod.MOD_ID + "." + canonicalId));
+		return stack;
+	}
+
+	/**
+	 * Builds a full 30-round Creative ammo-pack {@link ItemStack} for any {@code ammoId} ({@code 1..7}).
+	 */
+	public static ItemStack createAmmoBoxItemStack(int ammoId) {
+		int safeAmmo = (ammoId >= AMMO_ID_545_PP && ammoId <= AMMO_ID_556_M856) ? ammoId : AMMO_ID_545_PP;
+		String boxId = ammoBoxIdForAmmo(safeAmmo);
+
+		CompoundTag tag = new CompoundTag();
+		tag.putString(ITEM_TAG_KEY, boxId);
+		tag.putLong(NBT_NONCE_KEY, CREATIVE_NONCE_BASE + 30L + safeAmmo);
+		tag.putByte(NBT_AMMO_ID_KEY, (byte) safeAmmo);
+		tag.putByte(NBT_AMMO_COUNT_KEY, (byte) 30);
+
+		ItemStack stack = new ItemStack(proxyVanillaItem(boxId), 1);
+		stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+		stack.set(DataComponents.MAX_STACK_SIZE, 1);
+		stack.set(DataComponents.ITEM_MODEL, Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, boxId));
+		stack.set(DataComponents.ITEM_NAME, Component.translatable(ammoTranslationKey(safeAmmo)));
+		return stack;
+	}
+
+	/**
+	 * Builds a standalone non-magazine weapon attachment {@link ItemStack} with non-zero {@code sector0_nonce}.
+	 */
+	public static ItemStack createAttachmentItemStack(String attachId) {
+		String canonicalId = (attachId != null && CREATIVE_ATTACHMENT_IDS.contains(attachId))
+			? attachId
+			: "optic_1p87";
+		int ordinal = Math.max(0, CREATIVE_ATTACHMENT_IDS.indexOf(canonicalId));
+
+		CompoundTag tag = new CompoundTag();
+		tag.putString(ITEM_TAG_KEY, canonicalId);
+		tag.putLong(NBT_NONCE_KEY, CREATIVE_NONCE_BASE + 50L + ordinal);
+
+		ItemStack stack = new ItemStack(proxyVanillaItem(canonicalId), 1);
+		stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+		stack.set(DataComponents.MAX_STACK_SIZE, 1);
+		stack.set(DataComponents.ITEM_MODEL, Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, canonicalId));
+		stack.set(DataComponents.ITEM_NAME, Component.translatable("item." + Sector0ClientMod.MOD_ID + "." + canonicalId));
+		return stack;
 	}
 
 	public static Optional<String> resolveHeldWeaponId(ItemStack stack) {

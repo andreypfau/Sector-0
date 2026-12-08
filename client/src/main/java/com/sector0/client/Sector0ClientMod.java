@@ -448,7 +448,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	@Override
 	public void onInitializeClient() {
-		registerEquipmentCreativeTab();
+		registerCreativeTabs();
 		Sector0Network.register(WORLD_STATE);
 		Sector0WorldRenderer.setFlirActiveSupplier(
 			() -> OPTICS_STATE.isFlirActive() || UavCameraState.shared().isFlirActive()
@@ -803,18 +803,58 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		);
 	}
 
-	private static void registerEquipmentCreativeTab() {
-		Identifier tabId = Identifier.fromNamespaceAndPath(MOD_ID, "equipment");
+	private static void registerCreativeTabs() {
+		registerCreativeTab(
+			"equipment",
+			() -> EquipmentAssetRegistry.createEquipmentItemStack(EquipmentAssetRegistry.ID_TACTICAL_RADIO),
+			output -> {
+				for (String id : EquipmentAssetRegistry.CREATIVE_EQUIPMENT_ITEM_IDS) {
+					output.accept(EquipmentAssetRegistry.createEquipmentItemStack(id));
+				}
+			}
+		);
+		registerCreativeTab(
+			"weapons",
+			() -> WeaponAssetRegistry.createWeaponItemStack(WeaponAssetRegistry.ID_AK12_2023),
+			output -> {
+				for (String weaponId : WeaponAssetRegistry.CREATIVE_WEAPON_IDS) {
+					output.accept(WeaponAssetRegistry.createWeaponItemStack(weaponId));
+				}
+				for (String magId : WeaponAssetRegistry.CREATIVE_MAGAZINE_IDS) {
+					output.accept(WeaponAssetRegistry.createMagazineItemStack(magId));
+				}
+				for (int ammoId : WeaponAssetRegistry.CREATIVE_AMMO_IDS) {
+					output.accept(WeaponAssetRegistry.createAmmoBoxItemStack(ammoId));
+				}
+				for (String attachId : WeaponAssetRegistry.CREATIVE_ATTACHMENT_IDS) {
+					output.accept(WeaponAssetRegistry.createAttachmentItemStack(attachId));
+				}
+			}
+		);
+		registerCreativeTab(
+			"medical",
+			() -> MedicalAssetRegistry.createMedicalOrProvisionItemStack(MedicalAssetRegistry.ID_IFAK_MEDKIT),
+			output -> {
+				for (String id : MedicalAssetRegistry.CREATIVE_MEDICAL_ITEM_IDS) {
+					output.accept(MedicalAssetRegistry.createMedicalOrProvisionItemStack(id));
+				}
+			}
+		);
+	}
+
+	private static void registerCreativeTab(
+		String tabName,
+		java.util.function.Supplier<net.minecraft.world.item.ItemStack> iconSupplier,
+		java.util.function.Consumer<CreativeModeTab.Output> populator
+	) {
+		Identifier tabId = Identifier.fromNamespaceAndPath(MOD_ID, tabName);
 		if (BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(tabId)) {
 			return;
 		}
 		CreativeModeTab tab = FabricCreativeModeTab.builder()
-			.title(Component.translatable("itemGroup." + MOD_ID + ".equipment"))
-			.icon(() -> EquipmentAssetRegistry.createEquipmentItemStack(EquipmentAssetRegistry.ID_TACTICAL_RADIO))
-			.displayItems((params, output) -> {
-				output.accept(EquipmentAssetRegistry.createEquipmentItemStack(EquipmentAssetRegistry.ID_TACTICAL_RADIO));
-				output.accept(EquipmentAssetRegistry.createEquipmentItemStack(EquipmentAssetRegistry.ID_EW_JAMMER_DOME));
-			})
+			.title(Component.translatable("itemGroup." + MOD_ID + "." + tabName))
+			.icon(iconSupplier)
+			.displayItems((params, output) -> populator.accept(output))
 			.build();
 		Registry.register(BuiltInRegistries.CREATIVE_MODE_TAB, tabId, tab);
 	}

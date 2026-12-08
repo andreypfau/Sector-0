@@ -14,6 +14,10 @@
 - **Data-driven multi-tank design:** Extend `VehicleSpec` (`.sector0.json` + `.geo.json`) for new vehicles (T-90M, Leopard 2A7V, T-72B3, T-55AM, SPGs, MLRS) instead of hardcoding Abrams-specific IDs in simulation or client rendering.
 - **Realistic ballistics:** Never artificially inflate penetration or explosive mass values (`M829A4`, `M830A1`, `M908 HE`, etc.). Fix armor/fuze/overpressure physics rather than tweaking stats away from real-world values.
 - **Crew voice language (ALL nations):** Crew voice lines for every nation MUST be spoken in **Russian with that nation's accent** (e.g., USA = Russian with American accent, DE = Russian with German accent, RU = native Russian). Never mix raw English or German lines into `crew.*` sound events.
+- **Creative Inventory Contract (ALL non-vehicle items):** Every player-holdable or consumable Sector-0 item (weapons, magazines, ammo packs, attachments, medical gear, provisions, UAVs, controllers, launchers, warheads, grenades, radios, EW jammers — everything except command-spawned armored/wheeled vehicles) MUST be added to its matching Sector-0 `CreativeModeTab` in `Sector0ClientMod.registerCreativeTabs()` (`sector0:equipment`, `sector0:weapons`, or `sector0:medical`), with:
+  1. Server-compatible NBT (`sector0_item_id` plus any required charges/blister mask/ammo/magazine/non-zero `sector0_nonce`/head `Equippable`) matching `crates/sector0_server/src/{equipment_items,medical_items,weapon_items}.rs` 1:1;
+  2. Client item definition (`assets/sector0/items/<id>.json`), model (`assets/sector0/models/item/<id>.json`), pixel-art icon texture (`assets/sector0/textures/item/<id>.png`, or 3D item model), and `item.sector0.<id>` translations in both `en_us.json` and `ru_ru.json`;
+  3. Coverage verified by `CreativeInventoryParityTest.java` and `VehicleHologramAndHudTest.java`.
 
 ## Rust ↔ Java Lockstep Parity
 Keep these pairs strictly synchronized whenever changed:
