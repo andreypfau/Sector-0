@@ -60,6 +60,11 @@ import com.sector0.client.vfx.Sector0ParticleEmitter;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.vfx.ShellCasingPool;
 import com.sector0.client.vfx.SupersonicCrackSolver;
+import com.sector0.client.weapon.WeaponAssetRegistry;
+import com.sector0.client.weapon.WeaponCalloutRenderer;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponSpecLoader.EffectiveWeaponStats;
+import com.sector0.client.weapon.ui.MagPackingPipRenderer;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
@@ -123,6 +128,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final MedicalHintProfile MEDICAL_HINT_PROFILE = MedicalHintProfile.loadDefault();
 	private static final ProvisionLoopController PROVISION_LOOP_CONTROLLER =
 		new ProvisionLoopController(Sector0Network::send);
+	private static final WeaponAssetRegistry WEAPON_ASSET_REGISTRY = new WeaponAssetRegistry();
 
 	@FunctionalInterface
 	public interface VehicleRadioScreenOpener {
@@ -229,6 +235,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return EQUIPMENT_ASSET_REGISTRY;
 	}
 
+	public static WeaponAssetRegistry weaponAssetRegistry() {
+		return WEAPON_ASSET_REGISTRY;
+	}
+
+	public static WeaponClientState weaponClientState() {
+		return WORLD_STATE.weaponState();
+	}
+
 	public static void setVehicleRadioScreenOpener(VehicleRadioScreenOpener opener) {
 		vehicleRadioScreenOpener = opener;
 	}
@@ -303,7 +317,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new TacticalRadioPipRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new MedicalInspectionPipRenderer());
+		PictureInPictureRendererRegistry.register(ctx -> new MagPackingPipRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
+		WeaponCalloutRenderer.register();
 		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
 		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);
 		WORLD_STATE.addClearListener(() -> {
@@ -349,6 +365,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
 				MEDICAL_CLIENT_STATE.syncFromWorld(WORLD_STATE, System.currentTimeMillis());
+				tickLocalWeaponTimers(client);
 				syncLivePlayerRagdollsAndDeathScreen(client);
 				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				PARTICLE_EMITTER.tick(client.level);
@@ -401,6 +418,28 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		});
 		QaBridgeServer.startIfEnabled();
 		LOGGER.info("Sector-0 Fabric client initialized");
+	}
+
+	private static void tickLocalWeaponTimers(Minecraft client) {
+		if (client == null || client.player == null) {
+			return;
+		}
+		WeaponClientState ws = WORLD_STATE.weaponState();
+		float adsTimeMult = 1.0f;
+		if (ws.isHoldingFirearm()) {
+			EffectiveWeaponStats stats = WEAPON_ASSET_REGISTRY.catalog().effectiveStats(
+				ws.heldWeaponId(), ws.equippedAttachments(), ws.tacticalMode()
+			);
+			adsTimeMult = stats.adsTimeMult();
+		}
+		float medAdsMult = WORLD_STATE.localDetailedMedical()
+			.map(d -> d.weaponMods().adsSpeedMult())
+			.orElse(1.0f);
+		Vec3 dm = client.player.getDeltaMovement();
+		float horizSpeedMps = (float) Math.hypot(dm.x, dm.z) * 20.0f;
+		boolean inRain = client.level != null && client.level.isRainingAt(client.player.blockPosition());
+		boolean inWater = client.player.isInWater();
+		ws.stepVisualTimers(0.05f, adsTimeMult, medAdsMult, horizSpeedMps, inRain, inWater);
 	}
 
 	private static void syncLivePlayerRagdollsAndDeathScreen(Minecraft client) {

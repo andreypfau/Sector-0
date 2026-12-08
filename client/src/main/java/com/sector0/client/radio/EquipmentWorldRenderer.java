@@ -28,6 +28,7 @@ import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.vfx.MuzzleBlastPool;
+import com.sector0.client.weapon.WeaponWorldRenderer;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -247,6 +248,10 @@ public final class EquipmentWorldRenderer {
 		}
 		ItemStack mainStack = fph.mainHandItem == null ? ItemStack.EMPTY : fph.mainHandItem;
 		ItemStack offStack = fph.offHandItem == null ? ItemStack.EMPTY : fph.offHandItem;
+		if (WeaponWorldRenderer.shouldHandleFirstPerson(mainStack, offStack)) {
+			WeaponWorldRenderer.submitFirstPersonWeapon(partialTicks, poseStack, collector, playerState, fph);
+			return;
+		}
 		String equippedId = EquipmentAssetRegistry.resolveEquippedId(mainStack, offStack).orElse(null);
 		String mainItemId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
 		String offItemId = EquipmentAssetRegistry.resolveHeldItemId(offStack).orElse(null);
@@ -506,6 +511,10 @@ public final class EquipmentWorldRenderer {
 		}
 		// Render persistent 3D body dressings (plaster, bandage wrap, tourniquet, splint, tamponade) on limbs/torso.
 		submitThirdPersonBodyDressings(model, poseStack, collector, packedLight, state);
+
+		if (WeaponWorldRenderer.submitThirdPersonWeapon(model, poseStack, collector, packedLight, state, nowMs)) {
+			return;
+		}
 
 		String mainId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
 		String offId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);

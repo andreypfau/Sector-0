@@ -5,6 +5,7 @@ import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.protocol.Sector0Limits;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.DetachedTurretSim.HullObstacleObb;
+import com.sector0.client.weapon.WeaponClientState;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
@@ -16,6 +17,7 @@ import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MagPackSessionSync;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalInspectSnapshot;
@@ -23,6 +25,8 @@ import com.sector0.client.protocol.Sector0Messages.MedicalSessionAck;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
@@ -46,6 +50,11 @@ import com.sector0.client.protocol.Sector0Messages.VehicleDespawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleHitDecal;
 import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletBounce;
+import com.sector0.client.protocol.Sector0Messages.WeaponBulletImpact;
+import com.sector0.client.protocol.Sector0Messages.WeaponHitFeedback;
+import com.sector0.client.protocol.Sector0Messages.WeaponShotBroadcast;
+import com.sector0.client.protocol.Sector0Messages.WeaponStateSync;
 import com.sector0.client.protocol.Sector0Messages.XRayHit;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -483,6 +492,7 @@ public final class ClientWorldState {
 	private final ArrayDeque<MapTileChunk> pendingMapTileChunks = new ArrayDeque<>();
 	private final List<Runnable> clearListeners = new ArrayList<>();
 	private final List<Consumer<ServerMessage>> applyListeners = new ArrayList<>();
+	private final WeaponClientState weaponState = new WeaponClientState();
 
 	private int localPlayerEntityId = Integer.MIN_VALUE;
 	private SeatBinding localSeat;
@@ -651,6 +661,17 @@ public final class ClientWorldState {
 			case MedicalSessionAck m -> pushBounded(pendingSessionAcks, m, MAX_PENDING_EVENTS);
 			case PeerMedicalVisualSync m -> peerMedicalVisuals.put(m.entityId(), m);
 			case CorpsePostMortemUpdate m -> pushBounded(pendingCorpseUpdates, m, MAX_PENDING_EVENTS);
+			case WeaponStateSync m -> weaponState.onWeaponStateSync(m, nowMs);
+			case WeaponShotBroadcast ignored -> {
+			}
+			case WeaponBulletImpact ignored -> {
+			}
+			case WeaponBulletBounce ignored -> {
+			}
+			case MagPackSessionSync m -> weaponState.onMagPackSessionSync(m, nowMs);
+			case PlayerStanceSync m -> weaponState.onPlayerStanceSync(m, localPlayerEntityId, nowMs);
+			case PlayerWeaponVisualSync m -> weaponState.onPlayerWeaponVisualSync(m, localPlayerEntityId);
+			case WeaponHitFeedback m -> weaponState.onWeaponHitFeedback(m, nowMs);
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);
@@ -806,6 +827,7 @@ public final class ClientWorldState {
 		latestIndirectSolution = null;
 		latestTacticalMapSnapshot = null;
 		latestSpotFeedback = null;
+		weaponState.clear();
 		for (Runnable listener : clearListeners) {
 			listener.run();
 		}
@@ -948,6 +970,10 @@ public final class ClientWorldState {
 
 	public List<MapTileChunk> drainPendingMapTileChunks() {
 		return drainQueue(pendingMapTileChunks);
+	}
+
+	public WeaponClientState weaponState() {
+		return weaponState;
 	}
 
 	private static <T> void pushBounded(ArrayDeque<T> deque, T item, int max) {

@@ -1,17 +1,22 @@
 package com.sector0.client.mixin;
 
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.math.Axis;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.weapon.WeaponAssetRegistry;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.HumanoidModel;
@@ -57,11 +62,61 @@ public abstract class AvatarRendererMixin {
 		if (avatar == null || state == null) {
 			return;
 		}
+		Minecraft mcLocal = Minecraft.getInstance();
+		int localPlayerId = mcLocal != null && mcLocal.player != null ? mcLocal.player.getId() : Integer.MIN_VALUE;
+		WeaponClientState weaponState = Sector0ClientMod.weaponClientState();
+		PlayerStance stance = weaponState.getEffectiveStance(avatar.getId(), localPlayerId);
+		boolean crawling = weaponState.isEntityCrawling(avatar.getId(), localPlayerId);
+		if (stance == PlayerStance.PRONE) {
+			// Override vanilla swim flailing with authentic horizontal tactical prone posture.
+			state.swimAmount = 0.0f;
+			state.isVisuallySwimming = false;
+			state.isCrouching = false;
+		} else if (stance == PlayerStance.CROUCHING) {
+			state.isCrouching = true;
+		}
+
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
 		PeerRadioVisual peer = radioState.peerVisual(avatar.getId()).orElse(null);
 
 		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
 		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+
+		// Sector-0 firearms, magazines & ammo boxes: hide vanilla proxy item and apply tactical rifle grip pose.
+		PlayerWeaponVisualSync weaponVis = avatar.getId() == localPlayerId
+			? weaponState.getLocalWeaponVisual(localPlayerId).orElse(null)
+			: weaponState.getRemoteWeaponVisual(avatar.getId()).orElse(null);
+		boolean rightFirearm = WeaponAssetRegistry.isWeaponId(rightId);
+		boolean leftFirearm = WeaponAssetRegistry.isWeaponId(leftId);
+		boolean rightWeaponProp = WeaponAssetRegistry.isMagazineId(rightId) || WeaponAssetRegistry.isAmmoBoxId(rightId);
+		boolean leftWeaponProp = WeaponAssetRegistry.isMagazineId(leftId) || WeaponAssetRegistry.isAmmoBoxId(leftId);
+		if (rightFirearm || leftFirearm || (weaponVis != null && WeaponAssetRegistry.isWeaponId(weaponVis.weaponId()))) {
+			boolean ads3p = weaponVis != null && weaponVis.ads01Q() > 110;
+			HumanoidModel.ArmPose riflePose = (ads3p && !crawling)
+				? HumanoidModel.ArmPose.BOW_AND_ARROW
+				: HumanoidModel.ArmPose.CROSSBOW_HOLD;
+			if (rightFirearm || !leftFirearm) {
+				state.rightHandItemState.clear();
+				state.rightArmPose = riflePose;
+				state.leftArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
+			} else {
+				state.leftHandItemState.clear();
+				state.leftArmPose = riflePose;
+				state.rightArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
+			}
+			return;
+		}
+		if (rightWeaponProp || leftWeaponProp) {
+			if (rightWeaponProp) {
+				state.rightHandItemState.clear();
+				state.rightArmPose = HumanoidModel.ArmPose.ITEM;
+			}
+			if (leftWeaponProp) {
+				state.leftHandItemState.clear();
+				state.leftArmPose = HumanoidModel.ArmPose.ITEM;
+			}
+			return;
+		}
 		boolean rightMed = MedicalAssetRegistry.isMedicalOrProvision(rightId);
 		boolean leftMed = MedicalAssetRegistry.isMedicalOrProvision(leftId);
 		PeerMedicalVisualSync peerMed = Sector0ClientMod.worldState().peerMedicalVisual(avatar.getId()).orElse(null);
@@ -166,6 +221,38 @@ public abstract class AvatarRendererMixin {
 			worldState, Sector0ClientMod.assetRegistry(), Sector0WorldRenderer.frameTimeNs()
 		)) {
 			cir.setReturnValue(false);
+		}
+	}
+
+	@Inject(
+		method = "setupRotations(Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;FF)V",
+		at = @At("TAIL")
+	)
+	private void sector0$applyProneHorizontalPose(
+		AvatarRenderState state,
+		PoseStack poseStack,
+		float bodyRot,
+		float scale,
+		CallbackInfo ci
+	) {
+		if (state == null || poseStack == null) {
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		float proneT = (state.id == localId)
+			? ws.physics().proneProgress01()
+			: (ws.getEffectiveStance(state.id, localId) == PlayerStance.PRONE ? 1.0f : 0.0f);
+		if (proneT <= 0.001f) {
+			return;
+		}
+		// Lay body horizontally face-down onto elbows without vanilla swim flailing.
+		poseStack.rotateDegrees(Axis.XP, -90.0f * proneT);
+		poseStack.translate(0.0f, -1.0f * proneT, 0.30f * proneT);
+		if (ws.isEntityCrawling(state.id, localId)) {
+			float phase = (System.currentTimeMillis() & 0xFFFFFL) * 0.001f * 11.3f;
+			poseStack.rotateDegrees(Axis.ZP, (float) Math.sin(phase) * 6.0f * proneT);
 		}
 	}
 

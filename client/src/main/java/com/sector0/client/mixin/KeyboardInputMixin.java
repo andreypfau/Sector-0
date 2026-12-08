@@ -7,6 +7,9 @@ import com.sector0.client.medical.ui.MedicalInspectionScreen;
 import com.sector0.client.medical.ui.SyringeDoseScreen;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaControlState;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
+import com.sector0.client.weapon.ui.MagPackingScreen;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.ClientInput;
@@ -47,6 +50,27 @@ public abstract class KeyboardInputMixin extends ClientInput {
 			this.moveVector = new Vec2(norm.x * 0.55f, norm.y * 0.55f);
 			return;
 		}
+		if (screen instanceof MagPackingScreen magScreen) {
+			boolean sprint = InputConstants.isKeyDown(InputConstants.KEY_LCONTROL);
+			boolean jump = InputConstants.isKeyDown(InputConstants.KEY_SPACE);
+			if (sprint || jump) {
+				magScreen.cancelFromMovementInterrupt();
+				this.keyPresses = Input.EMPTY;
+				this.moveVector = Vec2.ZERO;
+				return;
+			}
+			// Slow 0.25x crouch creep while packing magazines.
+			boolean fwd = InputConstants.isKeyDown(InputConstants.KEY_W);
+			boolean bwd = InputConstants.isKeyDown(InputConstants.KEY_S);
+			boolean lft = InputConstants.isKeyDown(InputConstants.KEY_A);
+			boolean rgt = InputConstants.isKeyDown(InputConstants.KEY_D);
+			this.keyPresses = new Input(fwd, bwd, lft, rgt, false, true, false);
+			float fImp = (fwd == bwd) ? 0.0f : (fwd ? 1.0f : -1.0f);
+			float lImp = (lft == rgt) ? 0.0f : (lft ? 1.0f : -1.0f);
+			Vec2 norm = new Vec2(lImp, fImp).normalized();
+			this.moveVector = new Vec2(norm.x * 0.25f, norm.y * 0.25f);
+			return;
+		}
 		if (screen instanceof MedicalInspectionScreen medScreen) {
 			if (medScreen.isComplexMinigameActive()) {
 				boolean sprint = InputConstants.isKeyDown(InputConstants.KEY_LCONTROL);
@@ -58,6 +82,22 @@ public abstract class KeyboardInputMixin extends ClientInput {
 			this.keyPresses = Input.EMPTY;
 			this.moveVector = Vec2.ZERO;
 			return;
+		}
+		WeaponClientState weaponState = Sector0ClientMod.weaponClientState();
+		if (weaponState.isCustomizeMode()) {
+			Input base = this.keyPresses;
+			this.keyPresses = new Input(
+				base.forward(), base.backward(), base.left(), base.right(),
+				base.jump(), base.shift(), false
+			);
+			this.moveVector = new Vec2(this.moveVector.x * 0.45f, this.moveVector.y * 0.45f);
+		} else if (weaponState.getLocalStance() == PlayerStance.PRONE) {
+			Input base = this.keyPresses;
+			this.keyPresses = new Input(
+				base.forward(), base.backward(), base.left(), base.right(),
+				false, false, false
+			);
+			this.moveVector = new Vec2(this.moveVector.x * 0.25f, this.moveVector.y * 0.25f);
 		}
 		if (!QaBridgeServer.isActive()) {
 			return;

@@ -23,7 +23,12 @@ import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
+import com.sector0.client.protocol.Sector0Messages.PlayerStanceRequest;
 import com.sector0.client.protocol.Sector0Messages.RadioPttState;
+import com.sector0.client.protocol.Sector0Messages.WeaponActionRequest;
+import com.sector0.client.protocol.Sector0Messages.WeaponAttachSwapRequest;
+import com.sector0.client.protocol.Sector0Messages.WeaponFireRequest;
+import com.sector0.client.protocol.Sector0Messages.WeaponObstructionSync;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaControlState;
 import com.sector0.client.radio.EquipmentAssetRegistry;
@@ -41,6 +46,22 @@ import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.RagdollNpcClientState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.weapon.WeaponAssetRegistry;
+import com.sector0.client.weapon.WeaponCalloutRenderer;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponClientState.InventoryItemRef;
+import com.sector0.client.weapon.WeaponClientState.SlotOption;
+import com.sector0.client.weapon.WeaponProceduralPhysics;
+import com.sector0.client.weapon.WeaponProceduralPhysics.WallObstructionResult;
+import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
+import com.sector0.client.weapon.WeaponSpecLoader.EffectiveWeaponStats;
+import com.sector0.client.weapon.WeaponSpecLoader.FireMode;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
+import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
+import com.sector0.client.weapon.WeaponSpecLoader.WeaponDef;
+import com.sector0.client.weapon.ui.MagPackingScreen;
+import com.sector0.client.weapon.ui.MagPackingScreen.BoxOption;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
@@ -54,17 +75,23 @@ import net.minecraft.client.KeyMapping.Category;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
+import net.minecraft.sounds.SoundEvent;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Vector3fc;
+import org.lwjgl.sdl.SDLMouse;
 
 /**
  * Registers Sector-0 keybindings and bridges Minecraft tick input, LOS boarding rays,
@@ -98,6 +125,71 @@ public final class Sector0Keybinds {
 	private static KeyMapping radioPtt;
 	private static KeyMapping ewToggle;
 	private static KeyMapping medicalInspect;
+	private static KeyMapping weaponProne;
+	private static KeyMapping weaponReload;
+	private static KeyMapping weaponFireMode;
+	private static KeyMapping weaponTacticalToggle;
+	private static KeyMapping weaponInfantryNvg;
+	private static KeyMapping weaponMagCheck;
+	private static KeyMapping weaponCustomize;
+	private static KeyMapping weaponHoldBreath;
+
+	public static final int DEFAULT_KEY_PRONE = InputConstants.KEY_Z;
+	public static final int DEFAULT_KEY_RELOAD = InputConstants.KEY_R;
+	public static final int DEFAULT_KEY_FIRE_MODE = InputConstants.KEY_B;
+	public static final int DEFAULT_KEY_TACTICAL_TOGGLE = InputConstants.KEY_U;
+	public static final int DEFAULT_KEY_INFANTRY_NVG = InputConstants.KEY_K;
+	public static final int DEFAULT_KEY_MAG_CHECK = InputConstants.KEY_J;
+	public static final int DEFAULT_KEY_CUSTOMIZE = InputConstants.KEY_H;
+	public static final int DEFAULT_KEY_HOLD_BREATH = InputConstants.KEY_LCONTROL;
+	public static final int DEFAULT_KEY_RADIO_PTT = InputConstants.KEY_LALT;
+	public static final int DEFAULT_KEY_MEDICAL_INSPECT = InputConstants.KEY_GRAVE;
+	public static final int DEFAULT_KEY_VANILLA_CHAT = InputConstants.KEY_T;
+	public static final int DEFAULT_KEY_VANILLA_CROUCH = InputConstants.KEY_LSHIFT;
+
+	public record KeybindEntry(String id, int defaultKeyCode, boolean onFootOnlyGated) {
+	}
+
+	/**
+	 * Canonical conflict-free infantry keybind specification (Spec §9.1) exposed for automated verification.
+	 */
+	public static List<KeybindEntry> infantryWeaponKeybindMatrix() {
+		return List.of(
+			new KeybindEntry("key.sector0.prone", DEFAULT_KEY_PRONE, true),
+			new KeybindEntry("key.sector0.reload", DEFAULT_KEY_RELOAD, true),
+			new KeybindEntry("key.sector0.fire_mode", DEFAULT_KEY_FIRE_MODE, true),
+			new KeybindEntry("key.sector0.tactical_toggle", DEFAULT_KEY_TACTICAL_TOGGLE, true),
+			new KeybindEntry("key.sector0.infantry_nvg", DEFAULT_KEY_INFANTRY_NVG, true),
+			new KeybindEntry("key.sector0.mag_check", DEFAULT_KEY_MAG_CHECK, true),
+			new KeybindEntry("key.sector0.customize_weapon", DEFAULT_KEY_CUSTOMIZE, true),
+			new KeybindEntry("key.sector0.hold_breath", DEFAULT_KEY_HOLD_BREATH, true)
+		);
+	}
+
+	private static final SoundEvent SFX_BARREL_BUMP = SoundEvent.createVariableRangeEvent(
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "weapon.barrel_bump")
+	);
+	private static final SoundEvent SFX_REST_TOUCH = SoundEvent.createVariableRangeEvent(
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "weapon.rest_touch")
+	);
+	private static final SoundEvent SFX_HELMET_BUMP = SoundEvent.createVariableRangeEvent(
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "player.helmet_bump")
+	);
+	private static final SoundEvent SFX_PRONE_DROP = SoundEvent.createVariableRangeEvent(
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "player.prone_drop")
+	);
+	private static final SoundEvent SFX_NVG_ON = SoundEvent.createVariableRangeEvent(
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "weapon.nvg_toggle_on")
+	);
+	private static final SoundEvent SFX_NVG_OFF = SoundEvent.createVariableRangeEvent(
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "weapon.nvg_toggle_off")
+	);
+	private static final SoundEvent SFX_ATTACH_CLICK = SoundEvent.createVariableRangeEvent(
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "weapon.attach_click")
+	);
+	private static final SoundEvent SFX_MAG_CHECK = SoundEvent.createVariableRangeEvent(
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "weapon.mag_check")
+	);
 
 	public record AimedMedicalTarget(
 		int targetKind,
@@ -114,6 +206,13 @@ public final class Sector0Keybinds {
 	private static boolean registered;
 	private static boolean prevUseDown;
 	private static boolean prevShiftDown;
+	private static boolean prevJumpDown;
+	private static boolean prevArrowLeftOnFoot;
+	private static boolean prevArrowRightOnFoot;
+	private static boolean prevMountedCover;
+	private static float lastPlayerYawDeg;
+	private static float lastPlayerPitchDeg;
+	private static boolean hasLastPlayerLook;
 	private static boolean prevMmbDown;
 	private static boolean prevRadioPttDown;
 	private static final boolean[] prevAmmoSlotDown = new boolean[4];
@@ -197,7 +296,10 @@ public final class Sector0Keybinds {
 			return true;
 		}
 		String mainId = EquipmentAssetRegistry.resolveHeldItemId(mc.player.getMainHandItem()).orElse(null);
-		return MedicalAssetRegistry.isMedicalOrProvision(mainId);
+		return MedicalAssetRegistry.isMedicalOrProvision(mainId)
+			|| WeaponAssetRegistry.isWeaponId(mainId)
+			|| WeaponAssetRegistry.isMagazineId(mainId)
+			|| WeaponAssetRegistry.isAmmoBoxId(mainId);
 	}
 
 	public static void syncExternalPttState(boolean wantPtt) {
@@ -310,6 +412,33 @@ public final class Sector0Keybinds {
 			);
 			medicalInspect = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.medical_inspect", InputConstants.KEY_GRAVE, category)
+			);
+			Category weaponCategory = Category.register(
+				Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "weapons")
+			);
+			weaponProne = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.prone", DEFAULT_KEY_PRONE, weaponCategory)
+			);
+			weaponReload = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.reload", DEFAULT_KEY_RELOAD, weaponCategory)
+			);
+			weaponFireMode = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.fire_mode", DEFAULT_KEY_FIRE_MODE, weaponCategory)
+			);
+			weaponTacticalToggle = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.tactical_toggle", DEFAULT_KEY_TACTICAL_TOGGLE, weaponCategory)
+			);
+			weaponInfantryNvg = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.infantry_nvg", DEFAULT_KEY_INFANTRY_NVG, weaponCategory)
+			);
+			weaponMagCheck = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.mag_check", DEFAULT_KEY_MAG_CHECK, weaponCategory)
+			);
+			weaponCustomize = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.customize_weapon", DEFAULT_KEY_CUSTOMIZE, weaponCategory)
+			);
+			weaponHoldBreath = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.hold_breath", DEFAULT_KEY_HOLD_BREATH, weaponCategory)
 			);
 			registered = true;
 		}
@@ -599,7 +728,8 @@ public final class Sector0Keybinds {
 				default -> {}
 			}
 			cabDoorsPressed = false;
-		} else if (cabDoorsPressed && !seatedBefore && !incapacitated && cachedAimedMedicalTarget != null) {
+		} else if (cabDoorsPressed && !seatedBefore && !incapacitated
+			&& !Sector0ClientMod.weaponClientState().isCustomizeMode() && cachedAimedMedicalTarget != null) {
 			drainVanillaMapping(client.options.keySwapOffhand);
 			InventoryEntry preArmed = resolveSelectedMedicalEntry(player);
 			if (preArmed != null) {
@@ -648,6 +778,15 @@ public final class Sector0Keybinds {
 		boolean mmbPressed = mmbDown && !prevMmbDown;
 		prevMmbDown = mmbDown;
 		boolean spotPressed = (spotTarget != null && spotTarget.consumeClick()) || mmbPressed;
+
+		// Infantry firearms, diegetic customization (H/F), prone posture (Z), NVG (K), and mag-packing (RMB).
+		boolean weaponConsumedRmb = handleOnFootWeaponAndStanceInput(
+			client, player, worldState, assets, seatedBefore, incapacitated,
+			shiftDown, useDown, useRising, cabDoorsPressed, qa, eyePos, lookVec, nowMs
+		);
+		if (weaponConsumedRmb) {
+			cabDoorsPressed = false;
+		}
 
 		RightClickResolution rmbRes = RadioInteractionResolver.resolveRightClick(
 			incapacitated,
@@ -760,7 +899,7 @@ public final class Sector0Keybinds {
 		int quadrantElStep = (arrowUp ? 1 : 0) - (arrowDown ? 1 : 0);
 		boolean anyArrowDown = arrowLeft || arrowRight || arrowUp || arrowDown;
 
-		boolean allowRmbBoardFallback = rmbRes.action() == RightClickAction.FALLBACK_VANILLA_OR_VEHICLE;
+		boolean allowRmbBoardFallback = !weaponConsumedRmb && rmbRes.action() == RightClickAction.FALLBACK_VANILLA_OR_VEHICLE;
 		boolean rmbBoardPressed = false;
 		if (!seatedBefore && resolvedLookTargetId >= 0 && allowRmbBoardFallback) {
 			VehicleClientEntity lookVehicle = worldState.vehicle(resolvedLookTargetId).orElse(null);
@@ -1307,7 +1446,546 @@ public final class Sector0Keybinds {
 		if (medicalInspect != null) {
 			while (medicalInspect.consumeClick()) {}
 		}
+		drainInfantryWeaponClicks();
 		pendingScrollDelta = 0;
+	}
+
+	private static void drainInfantryWeaponClicks() {
+		if (weaponProne != null) {
+			while (weaponProne.consumeClick()) {}
+		}
+		if (weaponReload != null) {
+			while (weaponReload.consumeClick()) {}
+		}
+		if (weaponFireMode != null) {
+			while (weaponFireMode.consumeClick()) {}
+		}
+		if (weaponTacticalToggle != null) {
+			while (weaponTacticalToggle.consumeClick()) {}
+		}
+		if (weaponInfantryNvg != null) {
+			while (weaponInfantryNvg.consumeClick()) {}
+		}
+		if (weaponMagCheck != null) {
+			while (weaponMagCheck.consumeClick()) {}
+		}
+		if (weaponCustomize != null) {
+			while (weaponCustomize.consumeClick()) {}
+		}
+	}
+
+	private static boolean handleOnFootWeaponAndStanceInput(
+		Minecraft client,
+		LocalPlayer player,
+		ClientWorldState worldState,
+		VehicleAssetRegistry vehicleAssets,
+		boolean seatedBefore,
+		boolean incapacitated,
+		boolean shiftDown,
+		boolean useDown,
+		boolean useRising,
+		boolean cabDoorsPressed,
+		QaControlState.VehicleFrame qa,
+		Vec3 eyePos,
+		Vec3 lookVec,
+		long nowMs
+	) {
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		if (seatedBefore || incapacitated) {
+			drainInfantryWeaponClicks();
+			ws.setAdsActive(false);
+			ws.setHoldBreathActive(false);
+			ws.setSprintActive(false);
+			if (ws.isCustomizeMode()) {
+				ws.setCustomizeMode(false, -1);
+			}
+			hasLastPlayerLook = false;
+			return false;
+		}
+
+		// Feed mouse look delta into weapon weight lag
+		if (hasLastPlayerLook) {
+			float dYaw = player.getYRot() - lastPlayerYawDeg;
+			float dPitch = player.getXRot() - lastPlayerPitchDeg;
+			float ergo = 58.0f;
+			if (ws.isHoldingFirearm()) {
+				ergo = Sector0ClientMod.weaponAssetRegistry().catalog()
+					.effectiveStats(ws.heldWeaponId(), ws.equippedAttachments(), ws.tacticalMode()).ergo();
+			}
+			ws.physics().addMouseLookDelta(dYaw, dPitch, ergo);
+		}
+		lastPlayerYawDeg = player.getYRot();
+		lastPlayerPitchDeg = player.getXRot();
+		hasLastPlayerLook = true;
+
+		WeaponCatalog catalog = Sector0ClientMod.weaponAssetRegistry().catalog();
+		ItemStack mainStack = player.getMainHandItem();
+		String mainId = WeaponAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
+		String heldWeaponId = WeaponAssetRegistry.isWeaponId(mainId) ? mainId : "";
+		String[] nbtAtt = heldWeaponId.isEmpty() ? null : WeaponAssetRegistry.readWeaponAttachmentsFromNbt(mainStack, catalog);
+		ws.syncHeldItemFromPlayer(heldWeaponId, nbtAtt);
+
+		// Infantry NVG toggle (K on foot)
+		if (weaponInfantryNvg != null && weaponInfantryNvg.consumeClick()) {
+			boolean on = ws.toggleInfantryNvg(nowMs);
+			playWeaponUiSound(client, on ? SFX_NVG_ON : SFX_NVG_OFF, 1.0f);
+			Sector0Network.send(new WeaponObstructionSync(
+				Math.clamp(Math.round(ws.obstruction01() * 255.0f), 0, 255),
+				Math.clamp(Math.round(ws.adsProgress01() * 255.0f), 0, 255),
+				ws.buildTacticalFlags()
+			));
+		}
+
+		// Tactical Prone (Z) + Crouch (LShift) + Stand (Space) with ceiling clearance validation
+		boolean jumpDown = client.options.keyJump.isDown();
+		boolean jumpRising = jumpDown && !prevJumpDown;
+		boolean shiftRising = shiftDown && !prevShiftDown;
+		prevJumpDown = jumpDown;
+
+		PlayerStance curStance = ws.getLocalStance();
+		if (weaponProne != null && weaponProne.consumeClick()) {
+			if (curStance == PlayerStance.PRONE) {
+				tryRiseFromProne(client, player, ws, PlayerStance.STANDING, nowMs);
+			} else {
+				Vec3 dm = player.getDeltaMovement();
+				boolean fromSprint = player.isSprinting() || (Math.hypot(dm.x, dm.z) * 20.0 > 4.6);
+				ws.setLocalStancePredicted(PlayerStance.PRONE, fromSprint);
+				Sector0Network.send(new PlayerStanceRequest(PlayerStance.PRONE.wireTag(), fromSprint));
+				playWeaponUiSound(client, SFX_PRONE_DROP, 1.0f);
+			}
+		} else if (curStance == PlayerStance.PRONE) {
+			if (shiftRising) {
+				tryRiseFromProne(client, player, ws, PlayerStance.CROUCHING, nowMs);
+			} else if (jumpRising) {
+				tryRiseFromProne(client, player, ws, PlayerStance.STANDING, nowMs);
+			}
+		} else {
+			PlayerStance desiredUpright = shiftDown ? PlayerStance.CROUCHING : PlayerStance.STANDING;
+			if (desiredUpright != curStance) {
+				ws.setLocalStancePredicted(desiredUpright, false);
+				Sector0Network.send(new PlayerStanceRequest(desiredUpright.wireTag(), false));
+			}
+		}
+		Vec3 dmNow = player.getDeltaMovement();
+		double horizMps = Math.hypot(dmNow.x, dmNow.z) * 20.0;
+		ws.setLocalCrawling(ws.getLocalStance() == PlayerStance.PRONE && horizMps > 0.25);
+
+		// Open tactile 3D MagPackingScreen on RMB when holding a magazine or ammo box
+		if (WeaponAssetRegistry.isMagazineId(mainId) || WeaponAssetRegistry.isAmmoBoxId(mainId)) {
+			boolean useClicked = false;
+			while (client.options.keyUse.consumeClick()) {
+				useClicked = true;
+			}
+			client.options.keyUse.setDown(false);
+			if (useRising || useClicked) {
+				openMagPackingScreenForHeldItem(client, player, mainId, catalog, ws, nowMs);
+				return true;
+			}
+		}
+
+		if (!ws.isHoldingFirearm()) {
+			drainInfantryWeaponClicks();
+			ws.setAdsActive(false);
+			ws.setHoldBreathActive(false);
+			ws.setSprintActive(false);
+			ws.setLocalMounted(false);
+			return false;
+		}
+
+		// Live 3-ray Wall Obstruction + Cover Mount solver
+		float effBarrelLen = catalog.effectiveBarrelLenM(ws.heldWeaponId(), ws.equippedAttachments());
+		WallObstructionResult obsRes = probeWallObstruction(
+			client, player, worldState, vehicleAssets, eyePos, lookVec, effBarrelLen
+		);
+		ws.physics().stepSmoothedObstruction(obsRes.obstruction01(), 0.05f);
+		if (ws.updateWallObstruction(obsRes.obstruction01(), obsRes.pose())) {
+			playWeaponUiSound(client, SFX_BARREL_BUMP, 1.0f);
+		}
+
+		boolean rawRmb = isRawMouseButtonDown(client, false) || useDown || qa.opticsToggle();
+		boolean rawLmb = isRawMouseButtonDown(client, true) || client.options.keyAttack.isDown() || qa.firePrimary();
+		boolean lmbClicked = false;
+		while (client.options.keyAttack.consumeClick()) {
+			lmbClicked = true;
+		}
+		client.options.keyAttack.setDown(false);
+		boolean rmbClicked = false;
+		while (client.options.keyUse.consumeClick()) {
+			rmbClicked = true;
+		}
+		client.options.keyUse.setDown(false);
+
+		boolean lmbNow = rawLmb || lmbClicked;
+		boolean rmbNow = rawRmb || rmbClicked;
+		boolean sprinting = player.isSprinting() || (client.options.keySprint.isDown() && horizMps > 3.5);
+		ws.setSprintActive(sprinting && !rmbNow && !ws.isCustomizeMode());
+
+		// Toggle diegetic H customize mode
+		int selectedHotbar = player.getInventory().getSelectedSlot();
+		if (weaponCustomize != null && weaponCustomize.consumeClick()) {
+			boolean nextCust = !ws.isCustomizeMode();
+			ws.setCustomizeMode(nextCust, selectedHotbar);
+			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
+		}
+
+		if (ws.isCustomizeMode()) {
+			boolean cancelCust = lmbClicked || rmbClicked || sprinting || selectedHotbar != ws.customizeWeaponSlot();
+			if (cancelCust) {
+				ws.setCustomizeMode(false, -1);
+				Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
+			} else {
+				// Select slot by crosshair proximity over projected 3D slot_* bones, or [ ] / Left / Right keys
+				int sw = client.getWindow().getGuiScaledWidth();
+				int sh = client.getWindow().getGuiScaledHeight();
+				ws.pickNearestSlotAtScreen(sw * 0.5f, sh * 0.5f, 44.0f).ifPresent(ws::setSelectedSlotKind);
+
+				boolean leftArr = InputConstants.isKeyDown(InputConstants.KEY_LEFT);
+				boolean rightArr = InputConstants.isKeyDown(InputConstants.KEY_RIGHT);
+				boolean stepPrev = (leftArr && !prevArrowLeftOnFoot) || (seatPrev != null && seatPrev.consumeClick());
+				boolean stepNext = (rightArr && !prevArrowRightOnFoot) || (seatNext != null && seatNext.consumeClick());
+				prevArrowLeftOnFoot = leftArr;
+				prevArrowRightOnFoot = rightArr;
+				if (stepPrev) {
+					ws.cycleSelectedSlot(-1);
+				} else if (stepNext) {
+					ws.cycleSelectedSlot(1);
+				}
+
+				// F / Shift+F cycles real inventory compatible attachments (+ [∅ Снять]) while draining vanilla offhand swap!
+				boolean swapOffhandPressed = false;
+				while (client.options.keySwapOffhand.consumeClick()) {
+					swapOffhandPressed = true;
+				}
+				client.options.keySwapOffhand.setDown(false);
+				if (cabDoorsPressed || swapOffhandPressed) {
+					AttachSlotKind targetSlot = ws.selectedSlotKind();
+					List<InventoryItemRef> invItems = WeaponCalloutRenderer.scanCompatibleInventoryItems(player.getInventory());
+					List<SlotOption> opts = WeaponClientState.resolveCompatibleSlotOptions(
+						catalog, ws.heldWeaponId(), targetSlot, ws.equippedAttachment(targetSlot), invItems
+					);
+					WeaponClientState.resolveNextSwapOption(opts, shiftDown ? -1 : 1).ifPresent(opt -> {
+						int targetInvSlot = opt.isEmptyDetach() ? -1 : opt.invSlot();
+						if (targetInvSlot >= -1) {
+							Sector0Network.send(new WeaponAttachSwapRequest(
+								selectedHotbar, targetSlot.wireTag(), (byte) targetInvSlot
+							));
+							playWeaponUiSound(client, SFX_ATTACH_CLICK, 1.0f);
+						}
+					});
+				}
+			}
+			// Consume unused weapon clicks while in customize mode
+			if (weaponReload != null) { while (weaponReload.consumeClick()) {} }
+			if (weaponFireMode != null) { while (weaponFireMode.consumeClick()) {} }
+			if (weaponTacticalToggle != null) { while (weaponTacticalToggle.consumeClick()) {} }
+			if (weaponMagCheck != null) { while (weaponMagCheck.consumeClick()) {} }
+			ws.setAdsActive(false);
+			ws.setHoldBreathActive(false);
+			ws.setLocalMounted(false);
+			return true;
+		}
+
+		// Combat weapon actions (R reload, B fire mode, U/Shift+U tactical, J mag check)
+		if (weaponReload != null && weaponReload.consumeClick()) {
+			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_RELOAD_START, (byte) -1));
+		}
+		if (weaponFireMode != null && weaponFireMode.consumeClick()) {
+			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_CYCLE_FIRE_MODE, (byte) -1));
+		}
+		if (weaponTacticalToggle != null && weaponTacticalToggle.consumeClick()) {
+			int act = shiftDown ? WeaponClientState.ACTION_CYCLE_TACTICAL_MODE : WeaponClientState.ACTION_TOGGLE_TACTICAL;
+			Sector0Network.send(new WeaponActionRequest(act, (byte) -1));
+		}
+		if (weaponMagCheck != null && weaponMagCheck.consumeClick()) {
+			ws.triggerMagCheck(nowMs);
+			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_MAG_CHECK, (byte) -1));
+			playWeaponUiSound(client, SFX_MAG_CHECK, 1.0f);
+		}
+
+		// ADS (RMB) + Hold Breath (LCtrl) + ACOG 1x Backup Irons (LCtrl + RMB rising edge)
+		boolean holdBreathDown = weaponHoldBreath != null && weaponHoldBreath.isDown();
+		if (holdBreathDown && (useRising || rmbClicked)
+			&& "optic_acog_ta31".equals(ws.equippedAttachment(AttachSlotKind.OPTIC))) {
+			ws.toggleBackupIrons();
+		}
+		boolean canAds = !obsRes.adsCancelled() && !ws.isLocalCrawling() && !ws.isReloading();
+		ws.setAdsActive(rmbNow && canAds);
+		ws.setHoldBreathActive(holdBreathDown && ws.isAdsActive());
+
+		// Cover mount detection over waist/chest block with clear sightline
+		boolean mounted = probeCoverMountInLevel(client, player, ws.getLocalStance(), ws.isAdsActive(), horizMps > 0.20, eyePos, lookVec);
+		ws.setLocalMounted(mounted);
+		if (mounted && !prevMountedCover) {
+			playWeaponUiSound(client, SFX_REST_TOUCH, 1.0f);
+		}
+		prevMountedCover = mounted;
+
+		// Periodic/delta WeaponObstructionSync (0x35) including bit 3 = infantry_nvg_active
+		if (ws.shouldSendObstructionSync(nowMs)) {
+			Sector0Network.send(new WeaponObstructionSync(
+				Math.clamp(Math.round(ws.obstruction01() * 255.0f), 0, 255),
+				Math.clamp(Math.round(ws.adsProgress01() * 255.0f), 0, 255),
+				ws.buildTacticalFlags()
+			));
+		}
+
+		// Firing (LMB) — strictly blocked if obstruction > 0.55, crawling, dive lockout, or reloading
+		if (!lmbNow) {
+			ws.setSemiTriggerLatched(false);
+		} else if (WeaponClientState.canEmitWeaponFireRequest(
+			true, ws.isCustomizeMode(), ws.isReloading(), ws.obstruction01(), ws.physics().canFireFromStance()
+		)) {
+			WeaponDef def = catalog.weapon(ws.heldWeaponId()).orElse(null);
+			long minInterval = def != null ? def.shotIntervalMs() : 92L;
+			boolean triggerReady = ws.fireMode() == FireMode.AUTO || !ws.isSemiTriggerLatched();
+			if (triggerReady && (nowMs - ws.lastShotSentMs()) >= minInterval) {
+				if (ws.fireMode() == FireMode.SEMI) {
+					ws.setSemiTriggerLatched(true);
+				}
+				double[] muzzleWorld = ws.hasLastMuzzleTransform()
+					? ws.lastMuzzleWorldPos()
+					: new double[] {
+						eyePos.x + lookVec.x * 0.45,
+						eyePos.y + lookVec.y * 0.45 - 0.05,
+						eyePos.z + lookVec.z * 0.45
+					};
+				float[] aimDir = new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z};
+				int obsQ = Math.clamp(Math.round(ws.obstruction01() * 255.0f), 0, 255);
+				int seq = ws.nextShotSeq();
+				Sector0Network.send(new WeaponFireRequest(
+					seq, muzzleWorld, aimDir, ws.adsProgress01() > 0.5f, ws.isLocalMounted(), obsQ
+				));
+				EffectiveWeaponStats eff = catalog.effectiveStats(ws.heldWeaponId(), ws.equippedAttachments(), ws.tacticalMode());
+				float medRecoil = worldState.localDetailedMedical()
+					.map(d -> d.weaponMods().recoilMult())
+					.orElse(1.0f);
+				float pseudoRng = ((seq * 1103515245 + 12345) & 0xFFFF) / 32767.5f - 1.0f;
+				ws.onLocalShotFired(def, eff.recoilVMult(), eff.recoilHMult(), medRecoil, pseudoRng, nowMs);
+			}
+		}
+
+		return true;
+	}
+
+	private static void tryRiseFromProne(
+		Minecraft client,
+		LocalPlayer player,
+		WeaponClientState ws,
+		PlayerStance target,
+		long nowMs
+	) {
+		double clearance = measureCeilingClearanceM(client, player);
+		if (target == PlayerStance.STANDING && clearance < PlayerStance.STANDING.hitboxHeightM()) {
+			if (clearance >= PlayerStance.CROUCHING.hitboxHeightM()) {
+				ws.setLocalStancePredicted(PlayerStance.CROUCHING, false);
+				Sector0Network.send(new PlayerStanceRequest(PlayerStance.CROUCHING.wireTag(), false));
+				return;
+			}
+			ws.showToast("Слишком низкий потолок", 0xFFE5B44B, nowMs);
+			playWeaponUiSound(client, SFX_HELMET_BUMP, 1.0f);
+			return;
+		}
+		if (target == PlayerStance.CROUCHING && clearance < PlayerStance.CROUCHING.hitboxHeightM()) {
+			ws.showToast("Слишком низкий потолок", 0xFFE5B44B, nowMs);
+			playWeaponUiSound(client, SFX_HELMET_BUMP, 1.0f);
+			return;
+		}
+		ws.setLocalStancePredicted(target, false);
+		Sector0Network.send(new PlayerStanceRequest(target.wireTag(), false));
+	}
+
+	private static double measureCeilingClearanceM(Minecraft client, LocalPlayer player) {
+		if (client == null || client.level == null || player == null) {
+			return 2.0;
+		}
+		Vec3 feet = new Vec3(player.getX(), player.getY() + 0.08, player.getZ());
+		double minClear = 2.2;
+		double[] offsets = {0.0, 0.22, -0.22};
+		for (double ox : offsets) {
+			for (double oz : offsets) {
+				Vec3 s = feet.add(ox, 0.0, oz);
+				Vec3 e = s.add(0.0, 2.2, 0.0);
+				BlockHitResult hit = client.level.clip(
+					new ClipContext(s, e, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+				);
+				if (hit.getType() != HitResult.Type.MISS) {
+					minClear = Math.min(minClear, hit.getLocation().y - player.getY());
+				}
+			}
+		}
+		return minClear;
+	}
+
+	private static WallObstructionResult probeWallObstruction(
+		Minecraft client,
+		LocalPlayer player,
+		ClientWorldState worldState,
+		VehicleAssetRegistry vehicleAssets,
+		Vec3 eyePos,
+		Vec3 lookVec,
+		float effBarrelLenM
+	) {
+		Vec3 upWorld = new Vec3(0.0, 1.0, 0.0);
+		Vec3 right = lookVec.cross(upWorld);
+		right = right.lengthSqr() > 1e-6 ? right.normalize() : new Vec3(1.0, 0.0, 0.0);
+		Vec3 up = right.cross(lookVec).normalize();
+		Vec3 shoulder = eyePos.add(right.scale(0.14)).add(up.scale(-0.08));
+		double rayLen = effBarrelLenM + 0.05;
+		float spread = WeaponProceduralPhysics.OBSTRUCTION_RAY_SPREAD_M;
+
+		float dCenter = castObstructionRay(client, player, worldState, vehicleAssets, shoulder, lookVec, rayLen);
+		float dLeft = castObstructionRay(client, player, worldState, vehicleAssets, shoulder.add(right.scale(-spread)).add(up.scale(spread)), lookVec, rayLen);
+		float dRight = castObstructionRay(client, player, worldState, vehicleAssets, shoulder.add(right.scale(spread)).add(up.scale(-spread)), lookVec, rayLen);
+
+		// Upward clearance probe for High-Ready vs Side-Tuck
+		float upClear = 1.0f;
+		Vec3 upEnd = shoulder.add(0.0, 0.70, 0.0);
+		BlockHitResult upHit = client.level.clip(
+			new ClipContext(shoulder, upEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+		);
+		if (upHit.getType() != HitResult.Type.MISS) {
+			upClear = (float) upHit.getLocation().distanceTo(shoulder);
+		}
+		return WeaponProceduralPhysics.solveWallObstruction(effBarrelLenM, dCenter, dLeft, dRight, upClear);
+	}
+
+	private static float castObstructionRay(
+		Minecraft client,
+		LocalPlayer player,
+		ClientWorldState worldState,
+		VehicleAssetRegistry vehicleAssets,
+		Vec3 start,
+		Vec3 dir,
+		double maxDist
+	) {
+		double best = Double.POSITIVE_INFINITY;
+		BlockHitResult hit = client.level.clip(
+			new ClipContext(start, start.add(dir.scale(maxDist)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+		);
+		if (hit.getType() != HitResult.Type.MISS) {
+			best = Math.min(best, hit.getLocation().distanceTo(start));
+		}
+		OptionalDouble vehDist = VehicleCollisionHelper.raycastOtherVehicleDistance(
+			start.x, start.y, start.z,
+			dir.x, dir.y, dir.z,
+			maxDist, Integer.MIN_VALUE, worldState, vehicleAssets, Sector0WorldRenderer.frameTimeNs()
+		);
+		if (vehDist.isPresent()) {
+			best = Math.min(best, vehDist.getAsDouble());
+		}
+		return Double.isFinite(best) ? (float) best : Float.POSITIVE_INFINITY;
+	}
+
+	private static boolean probeCoverMountInLevel(
+		Minecraft client,
+		LocalPlayer player,
+		PlayerStance stance,
+		boolean adsActive,
+		boolean moving,
+		Vec3 eyePos,
+		Vec3 lookVec
+	) {
+		if (!adsActive || moving || stance == PlayerStance.PRONE || client.level == null) {
+			return false;
+		}
+		Vec3 horizFwd = new Vec3(lookVec.x, 0.0, lookVec.z);
+		if (horizFwd.lengthSqr() < 1e-6) {
+			return false;
+		}
+		horizFwd = horizFwd.normalize();
+
+		// Check forward sightline >= 1.2 m
+		BlockHitResult sightHit = client.level.clip(
+			new ClipContext(eyePos, eyePos.add(lookVec.scale(1.6)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+		);
+		float sightClearM = sightHit.getType() == HitResult.Type.MISS
+			? 1.6f
+			: (float) sightHit.getLocation().distanceTo(eyePos);
+
+		// Probe solid waist/chest-high block directly below the barrel at 0.55 m ahead
+		float supportDist = 0.55f;
+		Vec3 downStart = eyePos.add(horizFwd.scale(supportDist)).add(0.0, -0.05, 0.0);
+		Vec3 downEnd = downStart.add(0.0, -0.60, 0.0);
+		BlockHitResult supHit = client.level.clip(
+			new ClipContext(downStart, downEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+		);
+		boolean hasSupport = supHit.getType() != HitResult.Type.MISS;
+		float dropM = hasSupport ? (float) (eyePos.y - supHit.getLocation().y) : 99.0f;
+
+		return WeaponProceduralPhysics.detectCoverMount(
+			stance, adsActive, moving, hasSupport, supportDist, dropM, sightClearM
+		);
+	}
+
+	private static void openMagPackingScreenForHeldItem(
+		Minecraft client,
+		LocalPlayer player,
+		String heldId,
+		WeaponCatalog catalog,
+		WeaponClientState ws,
+		long nowMs
+	) {
+		int heldSlot = player.getInventory().getSelectedSlot();
+		int magSlot;
+		String magId;
+		int boxSlot = -1;
+		String boxId = "";
+		int boxAmmoId = 0;
+		int boxCount = 0;
+		int boxCap = 30;
+
+		if (WeaponAssetRegistry.isMagazineId(heldId)) {
+			magSlot = heldSlot;
+			magId = heldId;
+			List<BoxOption> boxes = MagPackingScreen.scanCompatibleBoxes(player.getInventory(), magId, catalog);
+			if (!boxes.isEmpty()) {
+				BoxOption first = boxes.getFirst();
+				boxSlot = first.invSlot();
+				boxId = first.boxId();
+				boxAmmoId = first.ammoId();
+				boxCount = first.count();
+				boxCap = first.capacity();
+			}
+		} else {
+			boxSlot = heldSlot;
+			boxId = heldId;
+			ItemStack boxStack = player.getMainHandItem();
+			boxAmmoId = WeaponAssetRegistry.readAmmoBoxAmmoId(boxStack);
+			boxCount = WeaponAssetRegistry.readAmmoBoxCount(boxStack);
+			boxCap = catalog.ammoBox(boxId).map(b -> b.capacity()).orElse(30);
+			magSlot = MagPackingScreen.findFirstCompatibleMagazineSlot(player.getInventory(), boxId, catalog);
+			if (magSlot < 0) {
+				ws.showToast("Нет подходящего магазина в инвентаре", 0xFFE5B44B, nowMs);
+				return;
+			}
+			magId = WeaponAssetRegistry.resolveHeldItemId(player.getInventory().getItem(magSlot)).orElse("");
+		}
+
+		ItemStack magStack = player.getInventory().getItem(magSlot);
+		byte[] initialRounds = WeaponAssetRegistry.readMagRounds(magStack);
+		int magCap = catalog.attachment(magId).map(a -> a.capacity()).orElse(30);
+		client.gui.setScreen(new MagPackingScreen(
+			magSlot, magId, magCap, initialRounds,
+			boxSlot, boxId, boxAmmoId, boxCount, boxCap
+		));
+	}
+
+	private static boolean isRawMouseButtonDown(Minecraft client, boolean left) {
+		if (client == null || client.mouseHandler == null || !client.mouseHandler.isMouseGrabbed()) {
+			return false;
+		}
+		try {
+			int mask = SDLMouse.nSDL_GetMouseState(0L, 0L);
+			return (mask & (left ? SDLMouse.SDL_BUTTON_LMASK : SDLMouse.SDL_BUTTON_RMASK)) != 0;
+		} catch (Throwable ignored) {
+			return false;
+		}
+	}
+
+	private static void playWeaponUiSound(Minecraft client, SoundEvent ev, float pitch) {
+		if (client != null && client.getSoundManager() != null && ev != null) {
+			client.getSoundManager().play(SimpleSoundInstance.forUI(ev, pitch, 0.85f));
+		}
 	}
 
 	private static String formatKeyLabel(KeyMapping km, String fallback) {
@@ -1441,6 +2119,11 @@ public final class Sector0Keybinds {
 	private static void resetEdges(boolean forceReleasePtt) {
 		prevUseDown = false;
 		prevShiftDown = false;
+		prevJumpDown = false;
+		prevArrowLeftOnFoot = false;
+		prevArrowRightOnFoot = false;
+		prevMountedCover = false;
+		hasLastPlayerLook = false;
 		prevMmbDown = false;
 		if (forceReleasePtt && prevRadioPttDown) {
 			applyPttTransition(false, false);

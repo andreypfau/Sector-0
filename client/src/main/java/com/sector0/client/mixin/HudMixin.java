@@ -1,6 +1,8 @@
 package com.sector0.client.mixin;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.weapon.WeaponAssetRegistry;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.Hud;
 import net.minecraft.world.entity.player.Player;
@@ -18,6 +20,13 @@ public abstract class HudMixin {
 	)
 	private void sector0$hideVanillaCrosshairWhileSeated(GuiGraphicsExtractor graphics, CallbackInfo ci) {
 		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+			ci.cancel();
+			return;
+		}
+		// Hardcore firearms HUD: hide vanilla crosshair in both hipfire and ADS while holding any rifle.
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && mc.player != null
+			&& WeaponAssetRegistry.resolveHeldWeaponId(mc.player.getMainHandItem()).isPresent()) {
 			ci.cancel();
 		}
 	}

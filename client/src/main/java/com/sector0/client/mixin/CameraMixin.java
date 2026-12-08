@@ -23,6 +23,10 @@ import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.HumanoidRagdollSolver;
 import com.sector0.client.vfx.HumanoidRagdollSolver.HeadCameraSample;
 import com.sector0.client.vfx.HumanoidRagdollSolver.LimpCameraOffset;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponProceduralPhysics;
+import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
@@ -152,6 +156,13 @@ public abstract class CameraMixin {
 		var medOpt = worldState.localMedical(entity.getId());
 		if (medOpt.isPresent() && medOpt.get().lifeState() == LifeStateKind.DOWNED) {
 			this.eyeHeight = this.eyeHeightOld + (DOWNED_EYE_HEIGHT_M - this.eyeHeightOld) * 0.5f;
+			return;
+		}
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		WeaponProceduralPhysics wPhys = ws.physics();
+		if (ws.getLocalStance() != PlayerStance.STANDING || wPhys.stanceTransitionProgress01() < 0.999f) {
+			float targetEye = wPhys.currentEyeHeightM();
+			this.eyeHeight = this.eyeHeightOld + (targetEye - this.eyeHeightOld) * 0.65f;
 		}
 	}
 
@@ -216,20 +227,52 @@ public abstract class CameraMixin {
 				}
 			}
 			float vomitPitch = HumanoidRagdollSolver.computeVomitPitchDeg(sector0$vomitElapsedS);
+			WeaponClientState ws = Sector0ClientMod.weaponClientState();
+			WeaponProceduralPhysics wPhys = ws.physics();
+			float recoilPitchDelta = wPhys.consumePendingApplyPitchDeltaDeg();
+			float recoilYawDelta = wPhys.consumePendingApplyYawDeltaDeg();
+			if (Math.abs(recoilPitchDelta) > 1e-4f || Math.abs(recoilYawDelta) > 1e-4f) {
+				float nextXRot = WeaponProceduralPhysics.clampMinecraftXRotDeg(
+					this.entity.getXRot() - recoilPitchDelta, ws.getLocalStance()
+				);
+				this.entity.setXRot(nextXRot);
+				this.entity.xRotO = nextXRot;
+				this.entity.setYRot(this.entity.getYRot() + recoilYawDelta);
+				this.entity.yRotO += recoilYawDelta;
+			}
+			// Enforce prone camera pitch clamp [-30 deg down .. +55 deg up] -> MC xRot [-55 .. +30]
+			if (ws.getLocalStance() == PlayerStance.PRONE) {
+				float clampedX = WeaponProceduralPhysics.clampMinecraftXRotDeg(this.entity.getXRot(), PlayerStance.PRONE);
+				if (Math.abs(this.entity.getXRot() - clampedX) > 1e-3f) {
+					this.entity.setXRot(clampedX);
+					this.entity.xRotO = clampedX;
+				}
+			}
+			float diveNodPitch = wPhys.diveNodPitchDeg();
+			float adsSwayPitch = ws.isHoldingFirearm() && ws.adsProgress01() > 0.25f
+				? -wPhys.breathSwayYDeg() * ws.adsProgress01()
+				: 0.0f;
+			float adsSwayYaw = ws.isHoldingFirearm() && ws.adsProgress01() > 0.25f
+				? wPhys.breathSwayXDeg() * ws.adsProgress01()
+				: 0.0f;
 			if (Math.abs(limp.eyeDyM()) > 1e-4f) {
 				this.setPosition(this.position.x, this.position.y + limp.eyeDyM(), this.position.z);
 			}
-			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch;
+			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch + adsSwayPitch;
+			float totalYaw = onFootShake.yawDeg() + adsSwayYaw;
 			float totalRoll = onFootShake.rollDeg() + limp.rollDeg();
-			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {
+			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalYaw) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {
 				float viewYaw = this.entity.getViewYRot(partialTick);
 				float viewPitch = this.entity.getViewXRot(partialTick);
 				boolean mirrored = minecraft.options != null && minecraft.options.getCameraType().isMirrored();
 				float baseYaw = mirrored ? (viewYaw + 180.0f) : viewYaw;
 				float basePitch = mirrored ? -viewPitch : viewPitch;
+				float finalPitch = mirrored
+					? Math.clamp(basePitch + totalPitch, -89.5f, 89.5f)
+					: WeaponProceduralPhysics.clampMinecraftXRotDeg(basePitch + totalPitch, ws.getLocalStance());
 				sector0$applyRotationWithRoll(
-					baseYaw + onFootShake.yawDeg(),
-					Math.clamp(basePitch + totalPitch, -89.5f, 89.5f),
+					baseYaw + totalYaw,
+					finalPitch,
 					totalRoll
 				);
 			}
@@ -555,6 +598,15 @@ public abstract class CameraMixin {
 				if (divisor > 1.0f) {
 					outFov = Math.clamp(baseFov / divisor, 1.0f, 170.0f);
 				}
+			}
+		} else {
+			WeaponClientState ws = Sector0ClientMod.weaponClientState();
+			float adsT = ws.adsProgress01();
+			if (ws.isHoldingFirearm() && adsT > 0.001f) {
+				String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
+				float fovMult = Sector0ClientMod.weaponAssetRegistry().catalog().adsFovMult(opticId, ws.isBackupIronsActive());
+				float targetFov = baseFov * fovMult;
+				outFov = Math.clamp(baseFov + (targetFov - baseFov) * adsT, 12.0f, 170.0f);
 			}
 		}
 		float fovKick = Sector0ClientMod.cameraShake().sampleFovKickDeg(firstPersonOptic);
