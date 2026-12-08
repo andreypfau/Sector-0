@@ -12,6 +12,7 @@ import com.sector0.client.map.SatelliteTileCache;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.medical.MedicalHintProfile;
+import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
 import com.sector0.client.medical.ui.MedicalDeathOverlay;
 import com.sector0.client.medical.ui.MedicalInspectionPipRenderer;
 import com.sector0.client.model.VehicleAssetRegistry;
@@ -119,6 +120,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final MedicalAssetRegistry MEDICAL_ASSET_REGISTRY = new MedicalAssetRegistry();
 	private static final MedicalClientState MEDICAL_CLIENT_STATE = new MedicalClientState();
 	private static final MedicalHintProfile MEDICAL_HINT_PROFILE = MedicalHintProfile.loadDefault();
+	private static final ProvisionLoopController PROVISION_LOOP_CONTROLLER =
+		new ProvisionLoopController(Sector0Network::send);
 
 	@FunctionalInterface
 	public interface VehicleRadioScreenOpener {
@@ -179,6 +182,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static MedicalHintProfile medicalHintProfile() {
 		return MEDICAL_HINT_PROFILE;
+	}
+
+	public static ProvisionLoopController provisionLoopController() {
+		return PROVISION_LOOP_CONTROLLER;
 	}
 
 	public static MuzzleBlastPool muzzleBlastPool() {
@@ -308,6 +315,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
 		WORLD_STATE.addClearListener(HUMANOID_RAGDOLL_SOLVER::clear);
 		WORLD_STATE.addClearListener(MEDICAL_CLIENT_STATE::clear);
+		WORLD_STATE.addClearListener(PROVISION_LOOP_CONTROLLER::resetSilent);
 		WORLD_STATE.addClearListener(MUZZLE_BLAST_POOL::clear);
 		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
 		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);

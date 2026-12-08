@@ -3,6 +3,9 @@ package com.sector0.client.mixin;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.VehicleCollisionHelper;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
@@ -59,6 +62,35 @@ public abstract class AvatarRendererMixin {
 
 		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
 		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		boolean rightMed = MedicalAssetRegistry.isMedicalOrProvision(rightId);
+		boolean leftMed = MedicalAssetRegistry.isMedicalOrProvision(leftId);
+		PeerMedicalVisualSync peerMed = Sector0ClientMod.worldState().peerMedicalVisual(avatar.getId()).orElse(null);
+		if (rightMed || leftMed || (peerMed != null && peerMed.animKind() != MedicalClientState.ANIM_NONE)) {
+			int anim = peerMed != null ? peerMed.animKind() : MedicalClientState.ANIM_NONE;
+			HumanoidModel.ArmPose medPose = switch (anim) {
+				case MedicalClientState.ANIM_SELF_EAT_DRINK, MedicalClientState.ANIM_SELF_PILLS -> HumanoidModel.ArmPose.TOOT_HORN;
+				case MedicalClientState.ANIM_SELF_BANDAGE, MedicalClientState.ANIM_SELF_SURGERY,
+					MedicalClientState.ANIM_TREAT_ALLY_KNEEL -> HumanoidModel.ArmPose.CROSSBOW_HOLD;
+				default -> HumanoidModel.ArmPose.ITEM;
+			};
+			if (rightMed) {
+				state.rightHandItemState.clear();
+				state.rightArmPose = medPose;
+			}
+			if (leftMed) {
+				state.leftHandItemState.clear();
+				state.leftArmPose = medPose;
+			}
+			if (anim == MedicalClientState.ANIM_TREAT_ALLY_KNEEL || anim == MedicalClientState.ANIM_VOMIT_BEND) {
+				state.isCrouching = true;
+			}
+			if (!EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(rightId)
+				&& !EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(leftId)
+				&& !EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(rightId)
+				&& !EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(leftId)) {
+				return;
+			}
+		}
 		boolean hasJammer = EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(rightId)
 			|| EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(leftId)
 			|| (peer != null && peer.jammerHeld());

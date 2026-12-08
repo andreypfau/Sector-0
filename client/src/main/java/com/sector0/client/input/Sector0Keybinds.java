@@ -723,6 +723,35 @@ public final class Sector0Keybinds {
 			}
 		}
 
+		// On-foot single-click / hold RMB Tarkov provision consumption loop (0x2A).
+		var provCtrl = Sector0ClientMod.provisionLoopController();
+		if (!seatedBefore && !incapacitated && heldMedMain != null && MedicalAssetRegistry.isProvisionItem(heldMedMain)) {
+			boolean useClicked = false;
+			while (client.options.keyUse.consumeClick()) {
+				useClicked = true;
+			}
+			int slot = player.getInventory().getSelectedSlot();
+			ItemStack stack = player.getMainHandItem();
+			int charges = MedicalAssetRegistry.readCharges(stack);
+			boolean isDrink = MedicalAssetRegistry.ID_WATER_BOTTLE.equals(heldMedMain)
+				|| MedicalAssetRegistry.ID_CANTEEN_WATER.equals(heldMedMain)
+				|| MedicalAssetRegistry.ID_ENERGY_DRINK.equals(heldMedMain);
+			boolean statFull = worldState.localDetailedMedical()
+				.map(d -> isDrink ? d.hydration() >= 99.5f : d.energy() >= 99.5f)
+				.orElse(false);
+			if ((useRising || useClicked) && charges > 0) {
+				Sector0ClientMod.medicalHintProfile().markFirstPickupSeen(heldMedMain);
+				provCtrl.beginOrContinue(slot, heldMedMain, true, useDown, statFull);
+			}
+			if (provCtrl.isActive()) {
+				boolean lmbDown = client.options.keyAttack.isDown();
+				boolean sprinting = player.isSprinting() || client.options.keySprint.isDown();
+				provCtrl.tick(0.05f, useDown, lmbDown, sprinting, statFull || charges <= 0);
+			}
+		} else if (provCtrl.isActive()) {
+			provCtrl.cancel();
+		}
+
 		boolean arrowLeft = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_LEFT);
 		boolean arrowRight = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_RIGHT);
 		boolean arrowUp = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_UP);

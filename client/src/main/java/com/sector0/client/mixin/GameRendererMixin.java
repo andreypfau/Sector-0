@@ -5,6 +5,9 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.map.ArtilleryStrategicCamera;
+import com.sector0.client.medical.ui.BlisterPackScreen;
+import com.sector0.client.medical.ui.MedicalInspectionScreen;
+import com.sector0.client.medical.ui.SyringeDoseScreen;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.radio.EquipmentWorldRenderer;
@@ -96,7 +99,13 @@ public abstract class GameRendererMixin {
 		GpuTextureView depthTexture,
 		CallbackInfo ci
 	) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent() || Sector0ClientMod.isTacticalRadioScreenOpen()) {
+		var curScreen = this.minecraft != null ? this.minecraft.gui.screen() : null;
+		boolean medScreenOpen = curScreen instanceof MedicalInspectionScreen
+			|| curScreen instanceof BlisterPackScreen
+			|| curScreen instanceof SyringeDoseScreen;
+		if (Sector0ClientMod.worldState().localSeat().isPresent()
+			|| Sector0ClientMod.isTacticalRadioScreenOpen()
+			|| medScreenOpen) {
 			ci.cancel();
 		}
 	}
