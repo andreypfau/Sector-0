@@ -66,6 +66,74 @@ public final class WeaponWorldRenderer {
 	private static final int EMPTY_SLOT_MARKER_ARGB = 0xDDFFFFFF;
 	private static final float WEAPON_1P_SCALE = 1.12f;
 	private static final float WEAPON_3P_SCALE = 1.10f;
+	public static final int SKIP_BONE_IRONS_REAR = 4;
+	public static final int SKIP_BONE_IRONS_FRONT = 8;
+
+	private record ScopeInteriorCull(
+		float lensCenterX,
+		float lensCenterY,
+		float lensRearZ,
+		float eyeZ,
+		float ocularRadiusU
+	) {
+	}
+
+	/**
+	 * Computes skipped base-rifle iron-sight bone bits when an optic is mounted:
+	 * on {@code ak12_2023}, removes the rail-mounted diopter {@code irons_rear} whenever any optic is mounted
+	 * (preventing collision with {@code 1P78} {@code ocular_rim}) and optically defocuses {@code irons_front}
+	 * during 1st-person magnified ADS so the front sight hood never blocks the lower prism reticle.
+	 */
+	public static int computeSkippedRifleSightMask(
+		String rifleId,
+		String opticId,
+		float adsProgress01,
+		boolean backupIronsActive,
+		boolean firstPerson
+	) {
+		if (!WeaponAssetRegistry.ID_AK12_2023.equals(rifleId) || opticId == null || opticId.isEmpty()) {
+			return 0;
+		}
+		int mask = SKIP_BONE_IRONS_REAR;
+		if (firstPerson
+			&& WeaponOpticReticleRenderer.isMagnifiedOcular3DActive(opticId, backupIronsActive, adsProgress01, false)
+			&& adsProgress01 > 0.35f) {
+			mask |= SKIP_BONE_IRONS_FRONT;
+		}
+		return mask;
+	}
+
+	/**
+	 * True when a forward {@code scope_body} quad projects strictly inside the rear ocular glass aperture cone
+	 * in 1st-person magnified ADS (preventing a dark narrow straw tunnel from occluding the ~37% lens window),
+	 * while keeping {@code ocular_rim}, {@code mount}, {@code fiber_tube_red}, and exterior parts 100% solid.
+	 */
+	public static boolean shouldCullScopeInteriorQuadInAds(
+		String boneName,
+		BakedQuad q,
+		float lensCenterX,
+		float lensCenterY,
+		float lensRearZ,
+		float eyeZ,
+		float ocularRadiusU
+	) {
+		if (!"scope_body".equals(boneName) || q == null || eyeZ <= lensRearZ + 0.10f || ocularRadiusU <= 0.05f) {
+			return false;
+		}
+		float qz = (q.v0().z() + q.v1().z() + q.v2().z() + q.v3().z()) * 0.25f;
+		if (qz >= lensRearZ - 0.12f) {
+			return false;
+		}
+		float qx = (q.v0().x() + q.v1().x() + q.v2().x() + q.v3().x()) * 0.25f;
+		float qy = (q.v0().y() + q.v1().y() + q.v2().y() + q.v3().y()) * 0.25f;
+		float dz = eyeZ - qz;
+		if (dz <= 0.10f) {
+			return false;
+		}
+		float r = (float) Math.hypot(qx - lensCenterX, qy - lensCenterY);
+		float lensTan = (ocularRadiusU * 1.12f) / (eyeZ - lensRearZ);
+		return (r / dz) < lensTan;
+	}
 
 	/** Pure pose descriptor used by 1P customize mode and 3P prone alignment (exposed for unit verification). */
 	public record RiflePoseTransform(
@@ -529,7 +597,10 @@ public final class WeaponWorldRenderer {
 		// Non-fullscreen 3D optics (Approach A): base rifle, hollow scope housing & hands ALWAYS render in ADS.
 		boolean flirActive = Sector0ClientMod.opticsState().isFlirActive();
 		float barrelHeat = ws.heat01();
-		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, 0, barrelHeat, flirActive, false);
+		int rifleSightSkipMask = computeSkippedRifleSightMask(
+			rifleAssets.id(), equippedOpticId, ws.adsProgress01(), ws.isBackupIronsActive(), true
+		);
+		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, rifleSightSkipMask, barrelHeat, flirActive, false, null);
 
 		// Render docked child attachments on canonical slot_* anchor frames + outline on selected slot in C mode
 		boolean showOutline = ws.isCustomizeMode() && custT > 0.25f;
@@ -588,7 +659,24 @@ public final class WeaponWorldRenderer {
 
 			int skipMagRoundMask = (slot == AttachSlotKind.MAG) ? computeHiddenMagRoundMask(ws.magCountFor3DVisuals()) : 0;
 			boolean isHotMuzzle = slot == AttachSlotKind.MUZZLE && barrelHeat > 0.22f;
-			submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, skipMagRoundMask, isHotMuzzle ? barrelHeat : 0.0f, flirActive, isHotMuzzle);
+			ScopeInteriorCull scopeCull = null;
+			if (slot == AttachSlotKind.OPTIC
+				&& ws.adsProgress01() >= 0.45f
+				&& WeaponOpticReticleRenderer.isMagnifiedOcular3DActive(
+					attId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode()
+				)) {
+				GeoBone lrBone = attAssets.geo().findBone("lens_rear").orElse(null);
+				GeoBone eyeBone = attAssets.geo().findBone("eye_anchor").orElse(lrBone);
+				if (lrBone != null && eyeBone != null) {
+					float reliefU = (opticDef != null ? opticDef.adsEyeReliefZM() : 0.092f) / Math.max(invU, 1e-4f);
+					float lensRadU = (opticDef != null && opticDef.ocularLensRadiusU() > 0.01f) ? opticDef.ocularLensRadiusU() : 0.70f;
+					scopeCull = new ScopeInteriorCull(
+						lrBone.pivot()[0], lrBone.pivot()[1], lrBone.pivot()[2],
+						eyeBone.pivot()[2] + reliefU, lensRadU
+					);
+				}
+			}
+			submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, skipMagRoundMask, isHotMuzzle ? barrelHeat : 0.0f, flirActive, isHotMuzzle, scopeCull);
 
 			if (highlightThis) {
 				submitWhiteInvertedHullOutline(poseStack, collector, attAssets.geo(), rawAttBones, attRootMeterMat, skipMagRoundMask);
@@ -815,7 +903,9 @@ public final class WeaponWorldRenderer {
 
 		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive() || UavCameraState.shared().isFlirActive();
 		float heat3p = visual != null ? visual.heatQ() / 255.0f : 0.0f;
-		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, 0, heat3p, flir3p, false);
+		String optic3p = attachments.size() > AttachSlotKind.OPTIC.index() ? attachments.get(AttachSlotKind.OPTIC.index()) : "";
+		int sightSkip3p = computeSkippedRifleSightMask(rifleAssets.id(), optic3p, 0.0f, false, false);
+		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, sightSkip3p, heat3p, flir3p, false, null);
 		for (AttachSlotKind slot : AttachSlotKind.ALL) {
 			if (slot.index() >= attachments.size()) {
 				continue;
@@ -1669,6 +1759,26 @@ public final class WeaponWorldRenderer {
 		boolean flirActive,
 		boolean allBonesHot
 	) {
+		submitGeoModelWithHeat(
+			poseStack, collector, assets, rawGeoBones, rootMeterMat, packedLight, tintArgb,
+			skipMagRoundMask, heat01, flirActive, allBonesHot, null
+		);
+	}
+
+	private static void submitGeoModelWithHeat(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		WeaponModelAssets assets,
+		Map<String, Matrix4f> rawGeoBones,
+		Matrix4f rootMeterMat,
+		int packedLight,
+		int tintArgb,
+		int skipMagRoundMask,
+		float heat01,
+		boolean flirActive,
+		boolean allBonesHot,
+		ScopeInteriorCull scopeCull
+	) {
 		final Matrix4f rootCopy = new Matrix4f(rootMeterMat);
 		final float hotFrac = heat01 > 0.22f ? Math.clamp((heat01 - 0.22f) / 0.78f, 0.0f, 1.0f) : 0.0f;
 		if (flirActive && hotFrac > 0.02f && allBonesHot) {
@@ -1713,7 +1823,23 @@ public final class WeaponWorldRenderer {
 					worldMat.set(basePose).mul(rootCopy).mul(bmGeo);
 					boneRot.set(rootCopy).mul(new Matrix3f(bmGeo));
 					normalMat.set(baseNorm).mul(boneRot).scale(assets.unitsPerMeter());
-					Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normalMat, boneLight, boneTint, pos, norm);
+					List<BakedQuad> quadsToEmit = bone.quads();
+					if (scopeCull != null && "scope_body".equals(bone.name())) {
+						List<BakedQuad> filtered = new java.util.ArrayList<>(quadsToEmit.size());
+						for (BakedQuad q : quadsToEmit) {
+							if (!shouldCullScopeInteriorQuadInAds(
+								bone.name(), q,
+								scopeCull.lensCenterX(), scopeCull.lensCenterY(),
+								scopeCull.lensRearZ(), scopeCull.eyeZ(), scopeCull.ocularRadiusU()
+							)) {
+								filtered.add(q);
+							}
+						}
+						quadsToEmit = filtered;
+					}
+					if (!quadsToEmit.isEmpty()) {
+						Sector0WorldRenderer.emitQuads(vc, quadsToEmit, worldMat, normalMat, boneLight, boneTint, pos, norm);
+					}
 				}
 			}
 		);
@@ -2030,7 +2156,13 @@ public final class WeaponWorldRenderer {
 		if ((skipMask & 1) != 0 && "round_top_1".equals(boneName)) {
 			return true;
 		}
-		return (skipMask & 2) != 0 && "round_top_2".equals(boneName);
+		if ((skipMask & 2) != 0 && "round_top_2".equals(boneName)) {
+			return true;
+		}
+		if ((skipMask & SKIP_BONE_IRONS_REAR) != 0 && "irons_rear".equals(boneName)) {
+			return true;
+		}
+		return (skipMask & SKIP_BONE_IRONS_FRONT) != 0 && "irons_front".equals(boneName);
 	}
 
 	private static float smoothstep(float t) {

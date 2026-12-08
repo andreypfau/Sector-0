@@ -327,7 +327,6 @@ public final class WeaponOpticReticleRenderer {
 			: computeEyeReliefShadowOffset(0.0f, 0.0f, 0.0f, 0.0f, adsProgress01, lensRadiusM);
 		final float radiusM = Math.clamp(lensRadiusM, 0.005f, 0.08f);
 		final Matrix4f lensLocal = new Matrix4f(opticRootMeterMat).mul(lensRearGeo);
-		final Matrix4f reticleLocal = new Matrix4f(opticRootMeterMat).mul(reticleGeo != null ? reticleGeo : lensRearGeo);
 
 		float fade01 = Math.clamp((adsProgress01 - MAGNIFIED_OCULAR_3D_ADS_THRESHOLD) / 0.35f, 0.0f, 1.0f);
 		int retAlpha = Math.clamp(Math.round((0.18f + 0.82f * fade01) * 255.0f), 0, 255);
@@ -335,18 +334,18 @@ public final class WeaponOpticReticleRenderer {
 			? ((Math.round(retAlpha * 0.78f) << 24) | 0x90FFA0)
 			: ((retAlpha << 24) | 0xFFFFFF);
 
-		// 1) Circularly clipped 16-segment BDC reticle (alpha-blended so black stadia AND lit chevron both render crisp)
+		// 1) Circularly clipped 16-segment BDC reticle placed right inside lens_rear (-0.0025m behind eye-relief shadow)
 		if (retAlpha > 4) {
 			collector.submitCustomGeometry(
 				poseStack,
 				Sector0VfxRenderer.translucentNoDepthWriteQuads(reticleTex),
 				(pose, vc) -> {
-					Matrix4f viewFromRet = new Matrix4f(pose.pose()).mul(reticleLocal);
+					Matrix4f viewFromRet = new Matrix4f(pose.pose()).mul(lensLocal);
 					OcularPlaneBasis basis = resolveViewFacingOcularBasis(viewFromRet);
 					if (basis == null) {
 						return;
 					}
-					Vector3f centerV = basis.centerV();
+					Vector3f centerV = new Vector3f(basis.centerV()).fma(-0.0025f, basis.backV());
 					Vector3f rightV = basis.rightV();
 					Vector3f upV = basis.upV();
 
@@ -410,8 +409,9 @@ public final class WeaponOpticReticleRenderer {
 				Vector3f rightV = basis.rightV();
 				Vector3f upV = basis.upV();
 
-				float outerR = radiusM * 1.02f;
-				float innerR = Math.min(safeShadow.innerClearRadiusM(), outerR * 0.99f);
+				// Extend outer ring into octagonal ocular_rim corners (depth-tested behind opaque 3D rim -> zero leak!)
+				float outerR = radiusM * 1.14f;
+				float innerR = Math.min(safeShadow.innerClearRadiusM(), radiusM * 0.99f);
 				float softR = innerR * 0.84f;
 				float cx = safeShadow.offXM();
 				float cy = safeShadow.offYM();

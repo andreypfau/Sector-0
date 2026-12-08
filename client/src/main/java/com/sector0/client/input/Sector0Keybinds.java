@@ -2407,8 +2407,8 @@ public final class Sector0Keybinds {
 			ws.syncHeldItemFromPlayer("", null);
 		}
 
-		// Infantry NVG toggle (K on foot)
-		if (weaponInfantryNvg != null && weaponInfantryNvg.consumeClick()) {
+		// Infantry NVG toggle (K on foot, or QA sensorToggle pulse)
+		if ((weaponInfantryNvg != null && weaponInfantryNvg.consumeClick()) || qa.sensorToggle()) {
 			boolean on = ws.toggleInfantryNvg(nowMs);
 			playWeaponUiSound(client, on ? SFX_NVG_ON : SFX_NVG_OFF, 1.0f);
 			Sector0Network.send(new WeaponObstructionSync(
@@ -2567,9 +2567,9 @@ public final class Sector0Keybinds {
 			&& (player.isSprinting() || (client.options.keySprint.isDown() && horizMps > 3.5));
 		ws.setSprintActive(sprinting);
 
-		// Toggle diegetic H customize mode
+		// Toggle diegetic C customize mode (or QA hunterKiller pulse)
 		int selectedHotbar = player.getInventory().getSelectedSlot();
-		if (weaponCustomize != null && weaponCustomize.consumeClick()) {
+		if ((weaponCustomize != null && weaponCustomize.consumeClick()) || qa.hunterKiller()) {
 			boolean nextCust = !ws.isCustomizeMode();
 			ws.setCustomizeMode(nextCust, selectedHotbar);
 			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
@@ -2590,8 +2590,8 @@ public final class Sector0Keybinds {
 
 				boolean leftArr = InputConstants.isKeyDown(InputConstants.KEY_LEFT);
 				boolean rightArr = InputConstants.isKeyDown(InputConstants.KEY_RIGHT);
-				boolean stepPrev = (leftArr && !prevArrowLeftOnFoot) || (seatPrev != null && seatPrev.consumeClick());
-				boolean stepNext = (rightArr && !prevArrowRightOnFoot) || (seatNext != null && seatNext.consumeClick());
+				boolean stepPrev = (leftArr && !prevArrowLeftOnFoot) || (seatPrev != null && seatPrev.consumeClick()) || qa.seatPrev();
+				boolean stepNext = (rightArr && !prevArrowRightOnFoot) || (seatNext != null && seatNext.consumeClick()) || qa.seatNext();
 				prevArrowLeftOnFoot = leftArr;
 				prevArrowRightOnFoot = rightArr;
 				if (stepPrev) {
@@ -2654,9 +2654,9 @@ public final class Sector0Keybinds {
 			playWeaponUiSound(client, SFX_MAG_CHECK, 1.0f);
 		}
 
-		// ADS (RMB) + Hold Breath (LCtrl) + ACOG 1x Backup Irons (LCtrl + RMB rising edge)
+		// ADS (RMB) + Hold Breath (LCtrl) + ACOG 1x Backup Irons (LCtrl + RMB rising edge, or QA zoomCycle pulse)
 		boolean holdBreathDown = weaponHoldBreath != null && weaponHoldBreath.isDown();
-		if (holdBreathDown && (useRising || rmbClicked)
+		if (((holdBreathDown && (useRising || rmbClicked)) || qa.zoomCycle())
 			&& "optic_acog_ta31".equals(ws.equippedAttachment(AttachSlotKind.OPTIC))) {
 			ws.toggleBackupIrons();
 		}

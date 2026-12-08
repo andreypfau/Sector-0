@@ -26,13 +26,13 @@ final class WeaponOpticAndRigTest {
 		AttachmentDef kashtan = cat.attachment("optic_1p78_kashtan").orElseThrow();
 		assertEquals(0.42f, cat.adsFovMult("optic_1p78_kashtan", false), 1e-4f);
 		assertEquals(0.72f, kashtan.ocularLensRadiusU(), 1e-4f);
-		assertEquals(0.145f, kashtan.adsEyeReliefZM(), 1e-4f);
+		assertEquals(0.092f, kashtan.adsEyeReliefZM(), 1e-4f);
 
 		AttachmentDef acog = cat.attachment("optic_acog_ta31").orElseThrow();
 		assertEquals(0.30f, cat.adsFovMult("optic_acog_ta31", false), 1e-4f);
 		assertEquals(0.88f, cat.adsFovMult("optic_acog_ta31", true), 1e-4f);
 		assertEquals(0.68f, acog.ocularLensRadiusU(), 1e-4f);
-		assertEquals(0.140f, acog.adsEyeReliefZM(), 1e-4f);
+		assertEquals(0.088f, acog.adsEyeReliefZM(), 1e-4f);
 
 		AttachmentDef valday = cat.attachment("optic_1p87").orElseThrow();
 		assertEquals(0.85f, cat.adsFovMult("optic_1p87", false), 1e-4f);
@@ -262,12 +262,22 @@ final class WeaponOpticAndRigTest {
 			WeaponModelAssets assets = reg.tryGetAttachment(opticId).orElseThrow();
 			AttachmentDef def = cat.attachment(opticId).orElseThrow();
 			GeoModel geo = assets.geo();
+			var boneMats = WeaponWorldRenderer.resolveRawGeoBones(geo, java.util.Map.of());
 			GeoBone lensRear = geo.findBone("lens_rear").orElseThrow();
+			GeoBone eyeAnchor = geo.findBone("eye_anchor").orElseThrow();
 			float cx = lensRear.pivot()[0];
 			float cy = lensRear.pivot()[1];
+			float lensRearZ = lensRear.pivot()[2];
 			float ringR = 0.80f * def.ocularLensRadiusU();
 
-			// 9 parallel rays along -Z (center + 8 perimeter points at 0.80 * ocular_lens_radius_u)
+			// Verify projected ocular opening diameter in 70-deg hand FOV sits within Spec §3.2 [32%, 44%] viewport height
+			float invU = 1.12f / 32.0f;
+			float distEyeToLensM = def.adsEyeReliefZM() + Math.max(0.0f, eyeAnchor.pivot()[2] - lensRearZ) * invU;
+			float diamFrac = (2.0f * def.ocularLensRadiusU() * invU) / (2.0f * distEyeToLensM * (float) Math.tan(Math.toRadians(35.0)));
+			assertTrue(diamFrac >= 0.32f && diamFrac <= 0.44f,
+				opticId + " ocular lens viewport height fraction must sit in [0.32, 0.44], got " + diamFrac);
+
+			// 9 parallel 3D rays along -Z from lens_rear.z (center + 8 ring points at 0.80 * ocularLensRadiusU)
 			float[][] rayXY = new float[9][2];
 			rayXY[0][0] = cx;
 			rayXY[0][1] = cy;
@@ -279,18 +289,82 @@ final class WeaponOpticAndRigTest {
 
 			int hits = 0;
 			for (GeoBone bone : geo.bones()) {
+				Matrix4f bm = boneMats.get(bone.name());
+				if (bm == null) {
+					continue;
+				}
 				for (BakedQuad q : bone.quads()) {
+					Vector3f p0 = bm.transformPosition(new Vector3f(q.v0().x(), q.v0().y(), q.v0().z()));
+					Vector3f p1 = bm.transformPosition(new Vector3f(q.v1().x(), q.v1().y(), q.v1().z()));
+					Vector3f p2 = bm.transformPosition(new Vector3f(q.v2().x(), q.v2().y(), q.v2().z()));
+					Vector3f p3 = bm.transformPosition(new Vector3f(q.v3().x(), q.v3().y(), q.v3().z()));
 					for (float[] ray : rayXY) {
-						if (rayAlongNegZHitsTriangle(ray[0], ray[1], q.v0(), q.v1(), q.v2())
-							|| rayAlongNegZHitsTriangle(ray[0], ray[1], q.v0(), q.v2(), q.v3())) {
+						if (rayAlongNegZHitsTriangle3D(ray[0], ray[1], lensRearZ, p0, p1, p2)
+							|| rayAlongNegZHitsTriangle3D(ray[0], ray[1], lensRearZ, p0, p2, p3)) {
 							hits++;
 						}
 					}
 				}
 			}
 			assertEquals(0, hits,
-				opticId + " hollow octagonal bore must have 0 opaque quad intersections at 0.80*ocularLensRadiusU, got " + hits);
+				opticId + " hollow octagonal bore must have 0 opaque 3D quad hits along -Z from lens_rear, got " + hits);
 		}
+
+		// Collimators must also have clear center sightline along -Z from lens_rear
+		for (String colId : List.of("optic_1p87", "optic_eotech_exps3")) {
+			GeoModel geo = reg.tryGetAttachment(colId).orElseThrow().geo();
+			var boneMats = WeaponWorldRenderer.resolveRawGeoBones(geo, java.util.Map.of());
+			GeoBone lensRear = geo.findBone("lens_rear").orElseThrow();
+			int centerHits = 0;
+			for (GeoBone bone : geo.bones()) {
+				Matrix4f bm = boneMats.get(bone.name());
+				if (bm == null) continue;
+				for (BakedQuad q : bone.quads()) {
+					Vector3f p0 = bm.transformPosition(new Vector3f(q.v0().x(), q.v0().y(), q.v0().z()));
+					Vector3f p1 = bm.transformPosition(new Vector3f(q.v1().x(), q.v1().y(), q.v1().z()));
+					Vector3f p2 = bm.transformPosition(new Vector3f(q.v2().x(), q.v2().y(), q.v2().z()));
+					Vector3f p3 = bm.transformPosition(new Vector3f(q.v3().x(), q.v3().y(), q.v3().z()));
+					if (rayAlongNegZHitsTriangle3D(lensRear.pivot()[0], lensRear.pivot()[1], lensRear.pivot()[2], p0, p1, p2)
+						|| rayAlongNegZHitsTriangle3D(lensRear.pivot()[0], lensRear.pivot()[1], lensRear.pivot()[2], p0, p2, p3)) {
+						centerHits++;
+					}
+				}
+			}
+			assertEquals(0, centerHits, colId + " collimator window center must have 0 opaque hits, got " + centerHits);
+		}
+
+		// AK-12 sight clearance under mounted optics + scope interior tunnel culling in 1P ADS
+		assertEquals(0, WeaponWorldRenderer.computeSkippedRifleSightMask("ak12_2023", "", 1.0f, false, true));
+		int akCollimatorMask = WeaponWorldRenderer.computeSkippedRifleSightMask("ak12_2023", "optic_1p87", 1.0f, false, true);
+		assertTrue((akCollimatorMask & WeaponWorldRenderer.SKIP_BONE_IRONS_REAR) != 0,
+			"AK-12 removable rail diopter must hide when any optic is mounted");
+		assertEquals(0, akCollimatorMask & WeaponWorldRenderer.SKIP_BONE_IRONS_FRONT,
+			"AK-12 front sight stays visible under 1x collimators");
+		int akScopeAdsMask = WeaponWorldRenderer.computeSkippedRifleSightMask("ak12_2023", "optic_1p78_kashtan", 0.90f, false, true);
+		assertTrue((akScopeAdsMask & WeaponWorldRenderer.SKIP_BONE_IRONS_REAR) != 0);
+		assertTrue((akScopeAdsMask & WeaponWorldRenderer.SKIP_BONE_IRONS_FRONT) != 0,
+			"AK-12 front sight defocuses out of 1P magnified ADS so it never blocks lower reticle");
+		int akScope3pMask = WeaponWorldRenderer.computeSkippedRifleSightMask("ak12_2023", "optic_1p78_kashtan", 0.0f, false, false);
+		assertTrue((akScope3pMask & WeaponWorldRenderer.SKIP_BONE_IRONS_REAR) != 0);
+		assertEquals(0, akScope3pMask & WeaponWorldRenderer.SKIP_BONE_IRONS_FRONT,
+			"AK-12 front sight tower stays visible in 3P / hipfire");
+		assertEquals(0, WeaponWorldRenderer.computeSkippedRifleSightMask("m4a1_block2", "optic_acog_ta31", 1.0f, false, true),
+			"M4A1 folds physical KAC irons instead of hiding them");
+
+		// Inner tunnel quad inside ocular cone is culled in ADS, while ocular_rim and fiber_tube_red are NEVER culled!
+		BakedQuad innerWall = new BakedQuad(
+			new BakedVertex(0.80f, 1.44f, -1.0f, 0, 0),
+			new BakedVertex(0.80f, 1.44f, -2.0f, 0, 0),
+			new BakedVertex(0.76f, 1.64f, -2.0f, 0, 0),
+			new BakedVertex(0.76f, 1.64f, -1.0f, 0, 0),
+			-1, 0, 0
+		);
+		assertTrue(WeaponWorldRenderer.shouldCullScopeInteriorQuadInAds("scope_body", innerWall, 0.0f, 1.44f, 2.25f, 5.03f, 0.72f),
+			"forward inner tube quad projecting inside ocular glass cone must be culled in 1P ADS");
+		assertFalse(WeaponWorldRenderer.shouldCullScopeInteriorQuadInAds("ocular_rim", innerWall, 0.0f, 1.44f, 2.25f, 5.03f, 0.72f),
+			"ocular_rim eyepiece bezel must NEVER be culled");
+		assertFalse(WeaponWorldRenderer.shouldCullScopeInteriorQuadInAds("fiber_tube_red", innerWall, 0.0f, 1.44f, 2.25f, 5.03f, 0.72f),
+			"ACOG fiber_tube_red must NEVER be culled");
 
 		for (String muzzleId : List.of("muzzle_ak12_brake", "muzzle_ak12_suppressor", "muzzle_m4_sf3p", "muzzle_socom556_rc2")) {
 			GeoModel geo = reg.tryGetAttachment(muzzleId).orElseThrow().geo();
@@ -321,23 +395,28 @@ final class WeaponOpticAndRigTest {
 			modelId + "." + boneName + " parent mismatch");
 	}
 
-	private static boolean rayAlongNegZHitsTriangle(
-		float rx, float ry,
-		BakedVertex a, BakedVertex b, BakedVertex c
+	private static boolean rayAlongNegZHitsTriangle3D(
+		float rx, float ry, float rayStartZ,
+		Vector3f a, Vector3f b, Vector3f c
 	) {
-		float ax = a.x() - rx, ay = a.y() - ry;
-		float bx = b.x() - rx, by = b.y() - ry;
-		float cx = c.x() - rx, cy = c.y() - ry;
-		float c0 = ax * by - ay * bx;
-		float c1 = bx * cy - by * cx;
-		float c2 = cx * ay - cy * ax;
-		float area2 = (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x());
+		float ax = a.x - rx, ay = a.y - ry;
+		float bx = b.x - rx, by = b.y - ry;
+		float cx = c.x - rx, cy = c.y - ry;
+		float area2 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 		if (Math.abs(area2) < 1e-6f) {
 			return false;
 		}
-		boolean allPos = c0 >= -1e-5f && c1 >= -1e-5f && c2 >= -1e-5f;
-		boolean allNeg = c0 <= 1e-5f && c1 <= 1e-5f && c2 <= 1e-5f;
-		return allPos || allNeg;
+		float w0 = bx * cy - by * cx;
+		float w1 = cx * ay - cy * ax;
+		float w2 = ax * by - ay * bx;
+		boolean allPos = w0 >= -1e-5f && w1 >= -1e-5f && w2 >= -1e-5f;
+		boolean allNeg = w0 <= 1e-5f && w1 <= 1e-5f && w2 <= 1e-5f;
+		if (!allPos && !allNeg) {
+			return false;
+		}
+		float invArea = 1.0f / area2;
+		float hitZ = (w0 * a.z + w1 * b.z + w2 * c.z) * invArea;
+		return hitZ <= rayStartZ + 1e-4f;
 	}
 
 	private static GeoBone dummyBone(String name, String parent, float px, float py, float pz) {
