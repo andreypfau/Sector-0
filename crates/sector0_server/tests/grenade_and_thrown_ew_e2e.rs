@@ -81,7 +81,7 @@ use mcrs_minecraft_vanilla_inventory::{
     PlayerInventoryCommandsExt, VanillaInventoryPlugin, VanillaInventoryRequests,
 };
 use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
-use sector0_medical::{BodyZone, LifeState, PlayerMedicalState};
+use sector0_medical::{BodyZone, DamageCause, LifeState, PlayerMedicalState};
 use sector0_protocol::messages::{
     BLAST_SOURCE_GRENADE_BLAST, ClientMessage, EXT_FLAG_EW_JAMMER_MOUNTED, EwJammerMountActionMsg,
     EwJammerRadioSyncMsg, GrenadeEventMsg, SeatActionKind, SeatActionMsg, ServerMessage,
@@ -1133,7 +1133,7 @@ fn grenade_pin_cancel_cook_bounce_and_fragment_detonation_m67_and_f1() {
     );
     server.ticks_all(4);
     assert!(
-        server.npc_clone(wall_npc_id).hp < 100.0,
+        server.npc_clone(wall_npc_id).medical.total_hp() < 440.0,
         "M67 shrapnel near wall must wound/kill exposed NPC"
     );
     assert!(server.dim_world().resource::<ActiveGrenades>().0.is_empty());
@@ -1258,13 +1258,15 @@ fn cooked_grenade_drops_on_downed_dead_disconnect_and_overcook_detonates() {
     server.ticks_all(10); // cooked 0.50 s
 
     let bystander_down_npc = server.spawn_npc(GlamDVec3::new(1.5, ground_y, 10.0), 0.0);
-    server.dim_world().write_message(PlayerMedicalDamageEvent {
-        player: player_a,
-        zone: BodyZone::Thorax,
-        damage: 85.0,
-        is_explosive: false,
-        impulse: [0.0; 3],
-    });
+    server
+        .dim_world()
+        .write_message(PlayerMedicalDamageEvent::simple(
+            player_a,
+            BodyZone::Thorax,
+            85.0,
+            DamageCause::Ballistic,
+            [0.0; 3],
+        ));
     let pkts_down = server.ticks_all(1);
     assert!(matches!(
         server
@@ -1302,7 +1304,7 @@ fn cooked_grenade_drops_on_downed_dead_disconnect_and_overcook_detonates() {
     );
     server.ticks_all(4);
     assert!(
-        server.npc_clone(bystander_down_npc).hp < 100.0,
+        server.npc_clone(bystander_down_npc).medical.total_hp() < 440.0,
         "Dropped cooked grenade must honestly damage/kill nearby targets"
     );
 
@@ -1406,7 +1408,7 @@ fn cooked_grenade_drops_on_downed_dead_disconnect_and_overcook_detonates() {
     );
     server.ticks_all(4);
     assert!(
-        server.npc_clone(disc_npc).hp < 100.0,
+        server.npc_clone(disc_npc).medical.total_hp() < 440.0,
         "Dropped cooked grenade after disconnect must explode and hit nearby NPC"
     );
 
@@ -1454,13 +1456,15 @@ fn cooked_grenade_drops_on_downed_dead_disconnect_and_overcook_detonates() {
             throw_dir: [0.0, 0.0, -1.0],
         }),
     );
-    server.dim_world().write_message(PlayerMedicalDamageEvent {
-        player: player_a,
-        zone: BodyZone::Head,
-        damage: 100.0,
-        is_explosive: false,
-        impulse: [0.0; 3],
-    });
+    server
+        .dim_world()
+        .write_message(PlayerMedicalDamageEvent::simple(
+            player_a,
+            BodyZone::Head,
+            100.0,
+            DamageCause::Ballistic,
+            [0.0; 3],
+        ));
     let pkts_dead_drop = server.ticks_all(1);
     assert_eq!(
         server
@@ -1485,7 +1489,7 @@ fn cooked_grenade_drops_on_downed_dead_disconnect_and_overcook_detonates() {
     );
     server.ticks_all(4);
     assert!(
-        server.npc_clone(dead_npc).hp < 100.0,
+        server.npc_clone(dead_npc).medical.total_hp() < 440.0,
         "Dropped cooked grenade after instant Dead state must explode and hit nearby NPC"
     );
 }

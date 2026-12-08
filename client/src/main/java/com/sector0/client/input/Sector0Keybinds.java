@@ -6,6 +6,13 @@ import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.hud.Sector0ShadersScreen;
 import com.sector0.client.input.VehicleInputController.InputSnapshot;
 import com.sector0.client.map.ArtilleryMapScreen;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.medical.ui.BlisterPackScreen;
+import com.sector0.client.medical.ui.DragDropTrayWidget;
+import com.sector0.client.medical.ui.DragDropTrayWidget.InventoryEntry;
+import com.sector0.client.medical.ui.MedicalInspectionScreen;
+import com.sector0.client.medical.ui.SyringeDoseScreen;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec.CabRadioDef;
@@ -13,9 +20,11 @@ import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
 import com.sector0.client.protocol.Sector0Messages.FpvControlInput;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.RadioPttState;
 import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
 import com.sector0.client.protocol.Sector0Messages.ThrowGrenade;
@@ -40,6 +49,7 @@ import com.sector0.client.radio.RadioInteractionResolver.VehicleMountHit;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.RagdollNpcClientState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.ClientWorldState.UavClientEntity;
 import com.sector0.client.state.ClientWorldState.UavLauncherClientState;
@@ -69,6 +79,8 @@ import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -113,6 +125,19 @@ public final class Sector0Keybinds {
 	private static KeyMapping uavPrev;
 	private static KeyMapping uavNext;
 	private static KeyMapping uavPayloadDrop;
+	private static KeyMapping medicalInspect;
+
+	public record AimedMedicalTarget(
+		int targetKind,
+		int targetId,
+		String label,
+		double[] worldAnchor
+	) {
+	}
+
+	private static AimedMedicalTarget cachedAimedMedicalTarget;
+	private static String cachedHeldMedicalItemId;
+	private static long heldMedicalItemStartMs;
 
 	private static final Map<String, Integer> DEFAULT_KEY_CODES;
 
@@ -149,6 +174,7 @@ public final class Sector0Keybinds {
 		keys.put("key.sector0.uav_prev", InputConstants.KEY_COMMA);
 		keys.put("key.sector0.uav_next", InputConstants.KEY_PERIOD);
 		keys.put("key.sector0.uav_payload_drop", InputConstants.KEY_BACKSLASH);
+		keys.put("key.sector0.medical_inspect", InputConstants.KEY_GRAVE);
 		DEFAULT_KEY_CODES = Collections.unmodifiableMap(keys);
 	}
 
@@ -309,6 +335,18 @@ public final class Sector0Keybinds {
 		return radioPtt;
 	}
 
+	public static AimedMedicalTarget aimedMedicalTarget() {
+		return cachedAimedMedicalTarget;
+	}
+
+	public static String heldMedicalItemForPickupHint() {
+		return cachedHeldMedicalItemId;
+	}
+
+	public static long heldMedicalItemStartMs() {
+		return heldMedicalItemStartMs;
+	}
+
 	public static boolean shouldBlockVanillaUseItem() {
 		boolean seated = Sector0ClientMod.worldState().localSeat().isPresent();
 		UavCameraState uavCam = UavCameraState.shared();
@@ -325,7 +363,11 @@ public final class Sector0Keybinds {
 		String heldId = EquipmentAssetRegistry.resolveEquippedId(
 			mc.player.getMainHandItem(), mc.player.getOffhandItem()
 		).orElse(null);
-		return shouldBlockVanillaUseItem(false, uavCam, cachedTargetWorldJammerId, heldId);
+		if (shouldBlockVanillaUseItem(false, uavCam, cachedTargetWorldJammerId, heldId)) {
+			return true;
+		}
+		String mainId = EquipmentAssetRegistry.resolveHeldItemId(mc.player.getMainHandItem()).orElse(null);
+		return MedicalAssetRegistry.isMedicalOrProvision(mainId);
 	}
 
 	public static boolean shouldBlockVanillaUseItem(
@@ -423,6 +465,7 @@ public final class Sector0Keybinds {
 			uavPrev = registerKey("key.sector0.uav_prev", uavCategory);
 			uavNext = registerKey("key.sector0.uav_next", uavCategory);
 			uavPayloadDrop = registerKey("key.sector0.uav_payload_drop", uavCategory);
+			medicalInspect = registerKey("key.sector0.medical_inspect", category);
 			registered = true;
 		}
 
@@ -520,6 +563,31 @@ public final class Sector0Keybinds {
 				));
 				return;
 			}
+		}
+		if (uavCam.isActive()) {
+			drainKeyClicks(medicalInspect);
+		} else if (medicalInspect != null && medicalInspect.consumeClick()) {
+			if (!worldState.isEntityDead(player.getId())) {
+				InventoryEntry preArmed = resolveSelectedMedicalEntry(player);
+				if (preArmed != null) {
+					Sector0ClientMod.medicalHintProfile().markFirstPickupSeen(preArmed.itemId());
+				}
+				client.gui.setScreen(new MedicalInspectionScreen(
+					MedicalClientState.TARGET_SELF, player.getId(), "Ваше состояние", preArmed
+				));
+				return;
+			}
+		}
+
+		// Track first-pickup held medical/provision item for MLRS-style callout cloud
+		String heldMedMain = EquipmentAssetRegistry.resolveHeldItemId(player.getMainHandItem()).orElse(null);
+		if (MedicalAssetRegistry.isMedicalOrProvision(heldMedMain)) {
+			if (!heldMedMain.equals(cachedHeldMedicalItemId)) {
+				cachedHeldMedicalItemId = heldMedMain;
+				heldMedicalItemStartMs = nowMs;
+			}
+		} else {
+			cachedHeldMedicalItemId = null;
 		}
 
 		boolean seatedEarly = worldState.localSeat().isPresent();
@@ -720,6 +788,10 @@ public final class Sector0Keybinds {
 		cachedAimingCabRadioVehicleId = aimingCabRadio && seatedVehicle != null ? seatedVehicle.vehicleId() : -1;
 		cachedCabRadioAnchor = cabAnchor;
 
+		cachedAimedMedicalTarget = (!seatedBefore && !incapacitated)
+			? findAimedMedicalTarget(client, player, worldState, eyePos, lookVec)
+			: null;
+
 		boolean enterPressed = enterExit.consumeClick() || qa.enterExit();
 		boolean cabDoorsPressed = (cabDoors != null && cabDoors.consumeClick()) || qa.cabDoors();
 		boolean shareCabKey = cabDoors != null && enterExit != null && enterExit.same(cabDoors);
@@ -756,6 +828,20 @@ public final class Sector0Keybinds {
 				default -> {}
 			}
 			cabDoorsPressed = false;
+		} else if (cabDoorsPressed && !seatedBefore && !incapacitated && cachedAimedMedicalTarget != null) {
+			drainVanillaMapping(client.options.keySwapOffhand);
+			InventoryEntry preArmed = resolveSelectedMedicalEntry(player);
+			if (preArmed != null) {
+				Sector0ClientMod.medicalHintProfile().markFirstPickupSeen(preArmed.itemId());
+			}
+			client.gui.setScreen(new MedicalInspectionScreen(
+				cachedAimedMedicalTarget.targetKind(),
+				cachedAimedMedicalTarget.targetId(),
+				cachedAimedMedicalTarget.label(),
+				preArmed
+			));
+			cabDoorsPressed = false;
+			return;
 		}
 
 		boolean fpeKeyPressed = fireExtinguisher.consumeClick();
@@ -938,6 +1024,64 @@ public final class Sector0Keybinds {
 					player, worldState, heldItemId, shiftDown, eyePos, lookVec
 				);
 			}
+		}
+
+		if (!rmbHandledByEquipment && !seatedBefore && !incapacitated && heldMedMain != null && MedicalAssetRegistry.isMedicalItem(heldMedMain)) {
+			boolean useClicked = false;
+			while (client.options.keyUse.consumeClick()) {
+				useClicked = true;
+			}
+			client.options.keyUse.setDown(false);
+			if (useRising || useClicked) {
+				Sector0ClientMod.medicalHintProfile().markFirstPickupSeen(heldMedMain);
+				int slot = player.getInventory().getSelectedSlot();
+				ItemStack stack = player.getMainHandItem();
+				if (MedicalAssetRegistry.isBlisterItem(heldMedMain)) {
+					client.gui.setScreen(new BlisterPackScreen(
+						slot, heldMedMain, MedicalAssetRegistry.readBlisterMask(stack)
+					));
+				} else if (MedicalAssetRegistry.isSyringeItem(heldMedMain)) {
+					client.gui.setScreen(new SyringeDoseScreen(
+						MedicalClientState.TARGET_SELF, player.getId(), BodyZone.LEFT_ARM,
+						slot, heldMedMain, MedicalAssetRegistry.readCharges(stack), null
+					));
+				} else {
+					InventoryEntry entry = resolveSelectedMedicalEntry(player);
+					client.gui.setScreen(new MedicalInspectionScreen(
+						MedicalClientState.TARGET_SELF, player.getId(), "Ваше состояние", entry
+					));
+				}
+				rmbHandledByEquipment = true;
+			}
+		}
+
+		// On-foot single-click / hold RMB Tarkov provision consumption loop (0x2A).
+		var provCtrl = Sector0ClientMod.provisionLoopController();
+		if (!seatedBefore && !incapacitated && heldMedMain != null && MedicalAssetRegistry.isProvisionItem(heldMedMain)) {
+			boolean useClicked = false;
+			while (client.options.keyUse.consumeClick()) {
+				useClicked = true;
+			}
+			int slot = player.getInventory().getSelectedSlot();
+			ItemStack stack = player.getMainHandItem();
+			int charges = MedicalAssetRegistry.readCharges(stack);
+			boolean isDrink = MedicalAssetRegistry.ID_WATER_BOTTLE.equals(heldMedMain)
+				|| MedicalAssetRegistry.ID_CANTEEN_WATER.equals(heldMedMain)
+				|| MedicalAssetRegistry.ID_ENERGY_DRINK.equals(heldMedMain);
+			boolean statFull = worldState.localDetailedMedical()
+				.map(d -> isDrink ? d.hydration() >= 99.5f : d.energy() >= 99.5f)
+				.orElse(false);
+			if ((useRising || useClicked) && charges > 0) {
+				Sector0ClientMod.medicalHintProfile().markFirstPickupSeen(heldMedMain);
+				provCtrl.beginOrContinue(slot, heldMedMain, true, useDown, statFull);
+			}
+			if (provCtrl.isActive()) {
+				boolean lmbDown = client.options.keyAttack.isDown();
+				boolean sprinting = player.isSprinting() || client.options.keySprint.isDown();
+				provCtrl.tick(0.05f, useDown, lmbDown, sprinting, statFull || charges <= 0);
+			}
+		} else if (provCtrl.isActive()) {
+			provCtrl.cancel();
 		}
 
 		boolean arrowLeft = seatedBefore && InputConstants.isKeyDown(InputConstants.KEY_LEFT);
@@ -1496,6 +1640,7 @@ public final class Sector0Keybinds {
 		drainKeyClicks(uavPrev);
 		drainKeyClicks(uavNext);
 		drainKeyClicks(uavPayloadDrop);
+		drainKeyClicks(medicalInspect);
 		pendingScrollDelta = 0;
 	}
 
@@ -2014,6 +2159,101 @@ public final class Sector0Keybinds {
 		cachedHoldingTacticalRadio = false;
 		cachedAimingVehicleForEwMount = false;
 		cachedTargetWorldJammerId = -1;
+		cachedAimedMedicalTarget = null;
+	}
+
+	private static InventoryEntry resolveSelectedMedicalEntry(LocalPlayer player) {
+		int slot = player.getInventory().getSelectedSlot();
+		ItemStack stack = player.getMainHandItem();
+		String id = EquipmentAssetRegistry.resolveHeldItemId(stack).orElse(null);
+		if (id == null || !MedicalAssetRegistry.isMedicalOrProvision(id)) {
+			return null;
+		}
+		int maxC = Math.max(1, MedicalAssetRegistry.readMaxCharges(stack));
+		int c = MedicalAssetRegistry.readCharges(stack);
+		if (c <= 0) {
+			return null;
+		}
+		return new InventoryEntry(slot, id, c, maxC, stack.getCount());
+	}
+
+	private static AimedMedicalTarget findAimedMedicalTarget(
+		Minecraft client,
+		LocalPlayer localPlayer,
+		ClientWorldState worldState,
+		Vec3 eyePos,
+		Vec3 lookVec
+	) {
+		final double maxDist = 2.5;
+		AimedMedicalTarget best = null;
+		double bestScore = Double.POSITIVE_INFINITY;
+
+		// 1) Peer players within <= 2.5 m (living or Downed)
+		if (client.level != null) {
+			for (Player peer : client.level.players()) {
+				if (peer == localPlayer || worldState.isEntityDead(peer.getId())) {
+					continue;
+				}
+				double tx = peer.getX();
+				double ty = peer.getY() + 1.1;
+				double tz = peer.getZ();
+				double dx = tx - eyePos.x;
+				double dy = ty - eyePos.y;
+				double dz = tz - eyePos.z;
+				double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+				if (dist > maxDist || dist < 0.25) {
+					continue;
+				}
+				double dot = (dx * lookVec.x + dy * lookVec.y + dz * lookVec.z) / dist;
+				if (dot < 0.80) {
+					continue;
+				}
+				double score = dist * (2.0 - dot);
+				if (score < bestScore) {
+					bestScore = score;
+					best = new AimedMedicalTarget(
+						MedicalClientState.TARGET_ALLY_PLAYER,
+						peer.getId(),
+						peer.getName().getString(),
+						new double[] {tx, ty + 0.35, tz}
+					);
+				}
+			}
+		}
+
+		// 2) Living or Downed RagdollNpcs within <= 2.5 m
+		for (RagdollNpcClientState npc : worldState.ragdollNpcs()) {
+			NpcPosture p = npc.posture();
+			if (p == NpcPosture.DEAD_INTACT || p == NpcPosture.DEAD_CRUSHED || p == NpcPosture.DEAD_TORN_OPEN) {
+				continue;
+			}
+			double[] pos = npc.pos();
+			double tx = pos[0];
+			double ty = pos[1] + 1.05;
+			double tz = pos[2];
+			double dx = tx - eyePos.x;
+			double dy = ty - eyePos.y;
+			double dz = tz - eyePos.z;
+			double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+			if (dist > maxDist || dist < 0.20) {
+				continue;
+			}
+			double dot = (dx * lookVec.x + dy * lookVec.y + dz * lookVec.z) / dist;
+			if (dot < 0.78) {
+				continue;
+			}
+			double score = dist * (2.0 - dot);
+			if (score < bestScore) {
+				bestScore = score;
+				best = new AimedMedicalTarget(
+					MedicalClientState.TARGET_RAGDOLL_NPC,
+					npc.npcId(),
+					"Боец #" + npc.npcId(),
+					new double[] {tx, ty + 0.35, tz}
+				);
+			}
+		}
+		return best;
 	}
 
 	private static void resetEdges(boolean forceReleasePtt) {

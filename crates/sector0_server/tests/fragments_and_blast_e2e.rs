@@ -815,9 +815,9 @@ fn one_block_voxel_wall_completely_blocks_55_m67_spherical_fragments() {
 
     let protected_npc = server.npc_clone(protected_npc_id);
     assert!(
-        (protected_npc.hp - 100.0).abs() < 1e-4,
-        "1-block wall must block all 55 M67 fragments from damaging NPC behind wall, hp={}",
-        protected_npc.hp
+        (protected_npc.medical.total_hp() - baseline.total_hp()).abs() < 1e-4,
+        "1-block wall must block all 55 M67 fragments from damaging NPC behind wall, total_hp={}",
+        protected_npc.medical.total_hp()
     );
     assert_eq!(protected_npc.posture, NpcPosture::Standing);
 
@@ -833,8 +833,8 @@ fn one_block_voxel_wall_completely_blocks_55_m67_spherical_fragments() {
     assert!(
         saw_wall_shrapnel_decal,
         "M67 fragments stopping on the front face of the 1-block wall (z=-10) must stamp ShrapnelChips decals; open NPCs: {} & {}",
-        server.npc_clone(open_npc_id).hp,
-        server.npc_clone(open_npc_b).hp
+        server.npc_clone(open_npc_id).medical.total_hp(),
+        server.npc_clone(open_npc_b).medical.total_hp()
     );
 }
 
@@ -876,7 +876,7 @@ fn open_field_f1_fragments_at_12m_hit_targets_via_capsule_with_accurate_body_zon
 
     let hit_ring_count = ring_npcs
         .iter()
-        .filter(|&&id| server.npc_clone(id).hp < 100.0)
+        .filter(|&&id| server.npc_clone(id).medical.total_hp() < 440.0)
         .count();
     assert!(
         hit_ring_count >= 2,
@@ -1037,8 +1037,8 @@ fn open_field_f1_fragments_at_12m_hit_targets_via_capsule_with_accurate_body_zon
     server.ticks_all(2);
     let head_npc = server.npc_clone(npc_head_id);
     let legs_npc = server.npc_clone(npc_legs_id);
-    let head_dmg = 100.0 - head_npc.hp;
-    let legs_dmg = 100.0 - legs_npc.hp;
+    let head_dmg = 440.0 - head_npc.medical.total_hp();
+    let legs_dmg = 440.0 - legs_npc.medical.total_hp();
     assert!(
         head_dmg > legs_dmg * 1.8 && legs_dmg > 10.0,
         "NPC fragment BodyZone multiplier must deal ~2.67x more damage on Head ({head_dmg:.1}) than Legs ({legs_dmg:.1})"
@@ -1201,10 +1201,11 @@ fn shahed_explosion_digs_deep_crater_spawns_fuel_fires_and_splashes_tank_without
     let fire_npc_id = server.spawn_npc(patches[0].pos, 0.0);
     server.ticks_all(20); // 1.0 s -> ~14 DPS
     let fire_npc_after = server.npc_clone(fire_npc_id);
+    let fire_dmg = 440.0 - fire_npc_after.medical.total_hp();
     assert!(
-        fire_npc_after.hp <= 87.5 && fire_npc_after.hp >= 83.0,
-        "FuelFirePatch must deal ~14 DPS over 1.0 s (expected ~86 HP, got {})",
-        fire_npc_after.hp
+        (12.5..=17.0).contains(&fire_dmg),
+        "FuelFirePatch must deal ~14 DPS over 1.0 s (expected ~14 dmg / ~426 total_hp, got total_hp={})",
+        fire_npc_after.medical.total_hp()
     );
 
     // Enclosed tank crew still untouched by nearby FuelFirePatches.
@@ -1464,10 +1465,18 @@ fn bm21_grad_sub_breach_blast_spares_enclosed_cab_crew_even_when_exposed_gunner_
         .unwrap()
         .0
         .clone();
-    assert_eq!(
-        gunner_med.life_state,
-        LifeState::Dead,
-        "exposed gunner_override occupant must take lethal blast damage under sub-breach wave"
+    assert!(
+        matches!(
+            gunner_med.life_state,
+            LifeState::Downed { .. } | LifeState::Dead
+        ),
+        "exposed gunner_override occupant must be downed or killed by sub-breach blast wave, got {:?}",
+        gunner_med.life_state
+    );
+    assert!(
+        gunner_med.zone(BodyZone::Thorax).hp <= 0.0,
+        "exposed gunner_override Thorax must be depleted by sub-breach blast wave: {:?}",
+        gunner_med.zone(BodyZone::Thorax)
     );
 
     let baseline = PlayerMedicalState::new();

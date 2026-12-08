@@ -1,9 +1,15 @@
 package com.sector0.client.mixin;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.medical.ui.BlisterPackScreen;
+import com.sector0.client.medical.ui.MedicalInspectionScreen;
+import com.sector0.client.medical.ui.SyringeDoseScreen;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaControlState;
 import com.sector0.client.uav.UavCameraState;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.ClientInput;
 import net.minecraft.client.player.KeyboardInput;
 import net.minecraft.world.entity.player.Input;
@@ -17,8 +23,41 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class KeyboardInputMixin extends ClientInput {
 	@Inject(method = "tick()V", at = @At("TAIL"))
 	private void sector0$suppressVanillaMovementWhileSeated(CallbackInfo ci) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()
-			|| UavCameraState.shared().shouldSuppressVanillaControls()) {
+		var worldState = Sector0ClientMod.worldState();
+		boolean lockedMedical = worldState.localDetailedMedical()
+			.map(det -> det.lifeState() == com.sector0.client.protocol.Sector0Messages.LifeStateKind.DEAD
+				|| det.posture() != com.sector0.client.vfx.HumanoidRagdollSolver.POSTURE_NORMAL)
+			.orElse(false);
+		if (worldState.localSeat().isPresent()
+			|| UavCameraState.shared().shouldSuppressVanillaControls()
+			|| lockedMedical) {
+			this.keyPresses = Input.EMPTY;
+			this.moveVector = Vec2.ZERO;
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		Screen screen = mc != null ? mc.gui.screen() : null;
+		if (screen instanceof BlisterPackScreen || screen instanceof SyringeDoseScreen) {
+			// Raw GLFW passthrough: allow 0.55x slow walk while measuring blister/syringe doses.
+			boolean fwd = InputConstants.isKeyDown(InputConstants.KEY_W);
+			boolean bwd = InputConstants.isKeyDown(InputConstants.KEY_S);
+			boolean lft = InputConstants.isKeyDown(InputConstants.KEY_A);
+			boolean rgt = InputConstants.isKeyDown(InputConstants.KEY_D);
+			this.keyPresses = new Input(fwd, bwd, lft, rgt, false, false, false);
+			float fImp = (fwd == bwd) ? 0.0f : (fwd ? 1.0f : -1.0f);
+			float lImp = (lft == rgt) ? 0.0f : (lft ? 1.0f : -1.0f);
+			Vec2 norm = new Vec2(lImp, fImp).normalized();
+			this.moveVector = new Vec2(norm.x * 0.55f, norm.y * 0.55f);
+			return;
+		}
+		if (screen instanceof MedicalInspectionScreen medScreen) {
+			if (medScreen.isComplexMinigameActive()) {
+				boolean sprint = InputConstants.isKeyDown(InputConstants.KEY_LCONTROL);
+				boolean jump = InputConstants.isKeyDown(InputConstants.KEY_SPACE);
+				if (sprint || jump) {
+					medScreen.cancelComplexProcedureFromMovement();
+				}
+			}
 			this.keyPresses = Input.EMPTY;
 			this.moveVector = Vec2.ZERO;
 			return;

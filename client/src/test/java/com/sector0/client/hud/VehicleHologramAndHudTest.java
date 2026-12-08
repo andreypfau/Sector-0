@@ -944,7 +944,7 @@ class VehicleHologramAndHudTest {
 			}
 		}
 
-		// 8) Keybind localization JSONs are valid UTF-8 without BOM and define all 31 keys + 2 categories.
+		// 8) Keybind & item localization JSONs are valid UTF-8 without BOM and define all expected keys identically across locales.
 		List<String> expectedLangKeys = List.of(
 			"key.category.sector0.vehicle",
 			"key.category.sector0.uav",
@@ -958,8 +958,17 @@ class VehicleHologramAndHudTest {
 			"key.sector0.indirect_charge", "key.sector0.indirect_arc", "key.sector0.cab_doors",
 			"key.sector0.radio_ptt", "key.sector0.ew_toggle",
 			"key.sector0.uav_tablet", "key.sector0.uav_camera_feed", "key.sector0.uav_prev",
-			"key.sector0.uav_next", "key.sector0.uav_payload_drop",
-			"item.sector0.tactical_radio", "item.sector0.ew_jammer_dome", "itemGroup.sector0.equipment"
+			"key.sector0.uav_next", "key.sector0.uav_payload_drop", "key.sector0.medical_inspect",
+			"item.sector0.tactical_radio", "item.sector0.ew_jammer_dome",
+			"item.sector0.field_plaster", "item.sector0.aseptic_bandage",
+			"item.sector0.tourniquet_cat", "item.sector0.alu_splint",
+			"item.sector0.ifak_medkit", "item.sector0.cms_kit",
+			"item.sector0.analgin_blister", "item.sector0.charcoal_blister",
+			"item.sector0.adrenaline_syringe", "item.sector0.morphine_syringe",
+			"item.sector0.canteen_water", "item.sector0.water_bottle",
+			"item.sector0.mre_ration", "item.sector0.tushonka_can",
+			"item.sector0.ration_bar", "item.sector0.energy_drink",
+			"itemGroup.sector0.equipment"
 		);
 		for (String locale : List.of("ru_ru", "en_us")) {
 			try (var in = getClass().getResourceAsStream("/assets/sector0/lang/" + locale + ".json")) {

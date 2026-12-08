@@ -9,13 +9,21 @@ import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.map.SatelliteTileCache;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.medical.MedicalHintProfile;
+import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
+import com.sector0.client.medical.ui.MedicalDeathOverlay;
+import com.sector0.client.medical.ui.MedicalInspectionPipRenderer;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.RadioUdpSession;
@@ -36,6 +44,7 @@ import com.sector0.client.radio.ui.EwJammerConfigScreen;
 import com.sector0.client.radio.ui.TacticalRadioPipRenderer;
 import com.sector0.client.radio.ui.TacticalRadioScreen;
 import com.sector0.client.radio.ui.VehicleRadioScreen;
+import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
@@ -52,8 +61,8 @@ import com.sector0.client.uav.UavWorkbenchPipRenderer;
 import com.sector0.client.uav.UavWorkbenchScreen;
 import com.sector0.client.vfx.BlastWaveScheduler;
 import com.sector0.client.vfx.ConcussionController;
-import com.sector0.client.vfx.CorpseRagdollPool;
 import com.sector0.client.vfx.DecalTextureAtlas;
+import com.sector0.client.vfx.HumanoidRagdollSolver;
 import com.sector0.client.vfx.MuzzleBlastPool;
 import com.sector0.client.vfx.RagdollNpcManager;
 import com.sector0.client.vfx.Sector0ParticleEmitter;
@@ -78,10 +87,15 @@ import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.fabricmc.fabric.api.creativetab.v1.FabricCreativeModeTab;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.PlayerModelType;
+import net.minecraft.world.entity.player.PlayerSkin;
 import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
@@ -98,16 +112,16 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, Sector0Network::send
 	);
 	private static final ShellCasingPool SHELL_CASING_POOL = new ShellCasingPool();
-	private static final CorpseRagdollPool CORPSE_RAGDOLL_POOL = new CorpseRagdollPool();
+	private static final HumanoidRagdollSolver HUMANOID_RAGDOLL_SOLVER = new HumanoidRagdollSolver();
 	private static final MuzzleBlastPool MUZZLE_BLAST_POOL = new MuzzleBlastPool();
 	private static final RagdollNpcManager RAGDOLL_NPC_MANAGER = new RagdollNpcManager();
 	private static final RadioClientState RADIO_CLIENT_STATE = new RadioClientState();
 	private static final DecalTextureAtlas DECAL_ATLAS = new DecalTextureAtlas();
 	private static final Sector0VfxRenderer VFX_RENDERER = new Sector0VfxRenderer(
-		DECAL_ATLAS, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
+		DECAL_ATLAS, SHELL_CASING_POOL, HUMANOID_RAGDOLL_SOLVER, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
 	);
 	private static final Sector0ParticleEmitter PARTICLE_EMITTER = new Sector0ParticleEmitter(
-		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL,
+		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, HUMANOID_RAGDOLL_SOLVER,
 		MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER, RADIO_CLIENT_STATE
 	);
 	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE, ASSET_REGISTRY);
@@ -117,6 +131,11 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final MicrophoneCapture MICROPHONE_CAPTURE = new MicrophoneCapture();
 	private static final EquipmentAssetRegistry EQUIPMENT_ASSET_REGISTRY = new EquipmentAssetRegistry();
 	private static final UavAssetRegistry UAV_ASSET_REGISTRY = UavAssetRegistry.shared();
+	private static final MedicalAssetRegistry MEDICAL_ASSET_REGISTRY = new MedicalAssetRegistry();
+	private static final MedicalClientState MEDICAL_CLIENT_STATE = new MedicalClientState();
+	private static final MedicalHintProfile MEDICAL_HINT_PROFILE = MedicalHintProfile.loadDefault();
+	private static final ProvisionLoopController PROVISION_LOOP_CONTROLLER =
+		new ProvisionLoopController(Sector0Network::send);
 
 	@FunctionalInterface
 	public interface VehicleRadioScreenOpener {
@@ -180,8 +199,24 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return SHELL_CASING_POOL;
 	}
 
-	public static CorpseRagdollPool corpseRagdollPool() {
-		return CORPSE_RAGDOLL_POOL;
+	public static HumanoidRagdollSolver humanoidRagdollSolver() {
+		return HUMANOID_RAGDOLL_SOLVER;
+	}
+
+	public static MedicalAssetRegistry medicalAssetRegistry() {
+		return MEDICAL_ASSET_REGISTRY;
+	}
+
+	public static MedicalClientState medicalClientState() {
+		return MEDICAL_CLIENT_STATE;
+	}
+
+	public static MedicalHintProfile medicalHintProfile() {
+		return MEDICAL_HINT_PROFILE;
+	}
+
+	public static ProvisionLoopController provisionLoopController() {
+		return PROVISION_LOOP_CONTROLLER;
 	}
 
 	public static MuzzleBlastPool muzzleBlastPool() {
@@ -467,6 +502,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		PictureInPictureRendererRegistry.register(ctx -> new VehicleXRayPipRenderer.XRayHitcamRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new TacticalRadioPipRenderer());
 		PictureInPictureRendererRegistry.register(ctx -> new UavWorkbenchPipRenderer());
+		PictureInPictureRendererRegistry.register(ctx -> new MedicalInspectionPipRenderer());
 		Sector0HudRenderer.register(WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, INPUT_CONTROLLER);
 		WORLD_STATE.addClearListener(OPTICS_STATE::resetAll);
 		WORLD_STATE.addClearListener(CAMERA_SHAKE::reset);
@@ -478,7 +514,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			DETACHED_TURRET_SHAKE_SEEN.clear();
 		});
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
-		WORLD_STATE.addClearListener(CORPSE_RAGDOLL_POOL::clear);
+		WORLD_STATE.addClearListener(HUMANOID_RAGDOLL_SOLVER::clear);
+		WORLD_STATE.addClearListener(MEDICAL_CLIENT_STATE::clear);
+		WORLD_STATE.addClearListener(PROVISION_LOOP_CONTROLLER::resetSilent);
 		WORLD_STATE.addClearListener(MUZZLE_BLAST_POOL::clear);
 		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
 		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
@@ -518,6 +556,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
 				EquipmentWorldRenderer.tickEffects(0.05f, solidQuery);
+				MEDICAL_CLIENT_STATE.syncFromWorld(WORLD_STATE, System.currentTimeMillis());
+				syncLivePlayerRagdollsAndDeathScreen(client);
 				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				PARTICLE_EMITTER.tick(client.level);
 
@@ -565,6 +605,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			RADIO_AUDIO_MIXER.clear();
 			Sector0ShaderBridge.close();
 			UavSignalShaderBridge.close();
+			MedicalShaderBridge.close();
 			SATELLITE_TILE_CACHE.close();
 		});
 		QaBridgeServer.startIfEnabled();
@@ -585,6 +626,71 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			&& Objects.equals(spawn.specId(), localPreppedDroneId)) {
 			clearLocalPreppedDroneConfig();
 		}
+	}
+
+	private static void syncLivePlayerRagdollsAndDeathScreen(Minecraft client) {
+		if (client == null || client.level == null) {
+			return;
+		}
+		if (client.player != null) {
+			MedicalDetailedState det = WORLD_STATE.localDetailedMedical().orElse(null);
+			int posture = (det != null && det.lifeState() != LifeStateKind.DEAD)
+				? det.posture()
+				: HumanoidRagdollSolver.POSTURE_NORMAL;
+			float[] localImp = det != null ? det.knockdownImpulse() : null;
+			syncPlayerRagdollFromEntity(client.player, posture, localImp);
+			if (det != null && det.lifeState() == LifeStateKind.DEAD) {
+				if (!(client.gui.screen() instanceof MedicalDeathOverlay)
+					&& !(client.gui.screen() instanceof net.minecraft.client.gui.screens.PauseScreen)) {
+					client.gui.setScreen(new MedicalDeathOverlay());
+				}
+			} else if (client.gui.screen() instanceof MedicalDeathOverlay) {
+				client.gui.setScreen(null);
+			}
+		}
+		int localId = client.player != null ? client.player.getId() : Integer.MIN_VALUE;
+		for (PeerMedicalVisualSync peer : WORLD_STATE.peerMedicalVisuals().values()) {
+			if (peer.entityId() == localId) {
+				continue;
+			}
+			int peerPosture = WORLD_STATE.isEntityDead(peer.entityId())
+				? HumanoidRagdollSolver.POSTURE_NORMAL
+				: peer.posture();
+			Entity ent = client.level.getEntity(peer.entityId());
+			if (ent instanceof AbstractClientPlayer acp) {
+				syncPlayerRagdollFromEntity(acp, peerPosture, peer.knockdownImpulse());
+			}
+		}
+	}
+
+	private static void syncPlayerRagdollFromEntity(AbstractClientPlayer player, int posture, float[] serverImpulse) {
+		Identifier skinTex = DefaultPlayerSkin.getDefaultTexture();
+		boolean slim = false;
+		PlayerSkin skin = player.getSkin();
+		if (skin != null) {
+			if (skin.body() != null && skin.body().texturePath() != null) {
+				skinTex = skin.body().texturePath();
+			}
+			slim = skin.model() == PlayerModelType.SLIM;
+		}
+		float[] imp;
+		if (serverImpulse != null && serverImpulse.length == 3
+			&& Float.isFinite(serverImpulse[0]) && Float.isFinite(serverImpulse[1]) && Float.isFinite(serverImpulse[2])
+			&& (serverImpulse[0] * serverImpulse[0] + serverImpulse[1] * serverImpulse[1] + serverImpulse[2] * serverImpulse[2]) > 1e-4f) {
+			imp = serverImpulse;
+		} else {
+			Vec3 vel = player.getDeltaMovement();
+			imp = new float[] {(float) vel.x * 10.0f, Math.max(0.8f, (float) vel.y * 8.0f), (float) vel.z * 10.0f};
+		}
+		HUMANOID_RAGDOLL_SOLVER.syncLivePlayerPosture(
+			player.getId(),
+			player.getX(), player.getY(), player.getZ(),
+			(float) Math.toRadians(player.getYRot()),
+			posture,
+			imp,
+			skinTex,
+			slim
+		);
 	}
 
 	private static void registerEquipmentCreativeTab() {
@@ -619,6 +725,15 @@ public final class Sector0ClientMod implements ClientModInitializer {
 					}
 				}
 			}
+			case MedicalDetailedState det -> {
+				if (det.entityId() == WORLD_STATE.localPlayerEntityId() && det.lifeState() != LifeStateKind.ALIVE) {
+					MICROPHONE_CAPTURE.setTransmitting(false);
+					RADIO_CLIENT_STATE.setLocalPttHeld(false);
+					if (det.lifeState() == LifeStateKind.DEAD) {
+						RADIO_UDP_CLIENT.disconnect();
+					}
+				}
+			}
 			default -> {
 			}
 		}
@@ -628,6 +743,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		boolean alive = client.player != null
 			&& WORLD_STATE.localMedical(client.player.getId())
 				.map(m -> m.lifeState() == LifeStateKind.ALIVE)
+				.orElse(true)
+			&& WORLD_STATE.localDetailedMedical()
+				.map(d -> d.lifeState() == LifeStateKind.ALIVE)
 				.orElse(true);
 		boolean canTx = alive && RADIO_CLIENT_STATE.handheldPresent() && RADIO_CLIENT_STATE.handheldPower();
 		if (!canTx && MICROPHONE_CAPTURE.isTransmitting()) {

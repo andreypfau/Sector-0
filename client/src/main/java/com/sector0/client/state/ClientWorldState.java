@@ -12,6 +12,7 @@ import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
+import com.sector0.client.protocol.Sector0Messages.CorpsePostMortemUpdate;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.EwJammerRadioSync;
 import com.sector0.client.protocol.Sector0Messages.FiberFilamentSync;
@@ -22,8 +23,12 @@ import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
 import com.sector0.client.protocol.Sector0Messages.IndirectSolution;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.protocol.Sector0Messages.MedicalInspectSnapshot;
+import com.sector0.client.protocol.Sector0Messages.MedicalSessionAck;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
@@ -1077,6 +1082,11 @@ public final class ClientWorldState {
 	private final Map<Integer, ActiveSmokeCloud> smokeClouds = new LinkedHashMap<>();
 	private final ArrayDeque<BlockDecalEntry> decals = new ArrayDeque<>();
 	private final Map<Integer, MedicalState> medicalByEntity = new HashMap<>();
+	private MedicalDetailedState latestDetailedMedical;
+	private final Map<Integer, PeerMedicalVisualSync> peerMedicalVisuals = new HashMap<>();
+	private MedicalInspectSnapshot latestInspectSnapshot;
+	private final ArrayDeque<MedicalSessionAck> pendingSessionAcks = new ArrayDeque<>();
+	private final ArrayDeque<CorpsePostMortemUpdate> pendingCorpseUpdates = new ArrayDeque<>();
 	private final Set<Integer> deadEntitiesWithCorpse = new HashSet<>();
 	private final ArrayDeque<CorpseRagdoll> pendingRagdolls = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
@@ -1398,6 +1408,20 @@ public final class ClientWorldState {
 					peerUavVisuals.put(entry.entityId(), entry);
 				}
 			}
+			case MedicalDetailedState m -> {
+				latestDetailedMedical = m;
+				if (localPlayerEntityId != Integer.MIN_VALUE) {
+					if (m.lifeState() == LifeStateKind.DEAD) {
+						deadEntitiesWithCorpse.add(localPlayerEntityId);
+					} else {
+						deadEntitiesWithCorpse.remove(localPlayerEntityId);
+					}
+				}
+			}
+			case MedicalInspectSnapshot m -> latestInspectSnapshot = m;
+			case MedicalSessionAck m -> pushBounded(pendingSessionAcks, m, MAX_PENDING_EVENTS);
+			case PeerMedicalVisualSync m -> peerMedicalVisuals.put(m.entityId(), m);
+			case CorpsePostMortemUpdate m -> pushBounded(pendingCorpseUpdates, m, MAX_PENDING_EVENTS);
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);
@@ -1587,6 +1611,11 @@ public final class ClientWorldState {
 		smokeClouds.clear();
 		decals.clear();
 		medicalByEntity.clear();
+		latestDetailedMedical = null;
+		peerMedicalVisuals.clear();
+		latestInspectSnapshot = null;
+		pendingSessionAcks.clear();
+		pendingCorpseUpdates.clear();
 		deadEntitiesWithCorpse.clear();
 		pendingRagdolls.clear();
 		pendingShotEvents.clear();
@@ -1669,7 +1698,38 @@ public final class ClientWorldState {
 		return Optional.ofNullable(medicalByEntity.get(localPlayerEntityId));
 	}
 
+	public Optional<MedicalDetailedState> localDetailedMedical() {
+		return Optional.ofNullable(latestDetailedMedical);
+	}
+
+	public Optional<PeerMedicalVisualSync> peerMedicalVisual(int entityId) {
+		return Optional.ofNullable(peerMedicalVisuals.get(entityId));
+	}
+
+	public Map<Integer, PeerMedicalVisualSync> peerMedicalVisuals() {
+		return Collections.unmodifiableMap(peerMedicalVisuals);
+	}
+
+	public Optional<MedicalInspectSnapshot> latestInspectSnapshot() {
+		return Optional.ofNullable(latestInspectSnapshot);
+	}
+
+	public void clearInspectSnapshot() {
+		this.latestInspectSnapshot = null;
+	}
+
+	public List<MedicalSessionAck> drainPendingSessionAcks() {
+		return drainQueue(pendingSessionAcks);
+	}
+
+	public List<CorpsePostMortemUpdate> drainPendingCorpseUpdates() {
+		return drainQueue(pendingCorpseUpdates);
+	}
+
 	public boolean isEntityDead(int entityId) {
+		if (entityId == localPlayerEntityId && latestDetailedMedical != null) {
+			return latestDetailedMedical.lifeState() == LifeStateKind.DEAD;
+		}
 		MedicalState med = medicalByEntity.get(entityId);
 		if (med != null) {
 			return med.lifeState() == LifeStateKind.DEAD;

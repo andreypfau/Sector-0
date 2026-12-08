@@ -29,19 +29,22 @@ use sector0_destruct::{
     BlockStrengthClass, CraterSurfaceMaterial, DecalKind, DestructWorldQuery, ExplosionOptions,
     SectorRestoreJournal, resolve_he_explosion_with_options, resolve_ramming,
 };
-use sector0_medical::{BodyZone, LifeState};
+use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState, apply_anatomical_damage};
 use sector0_protocol::limits::MAX_FUEL_FIRE_PATCHES;
 use sector0_protocol::messages::{
     BlastWaveEventMsg, BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind,
-    DecalKind as ProtoDecalKind, FuelFirePatchEntry, FuelFirePatchSyncMsg, NpcPosture,
-    ServerMessage, VehicleCueKind, VehicleCueMsg,
+    DecalKind as ProtoDecalKind, FuelFirePatchEntry, FuelFirePatchSyncMsg, ServerMessage,
+    VehicleCueKind, VehicleCueMsg,
 };
 
 use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::detach_vehicle_turret;
 use crate::intel_plugin::TacticalIntelState;
 use crate::map_atlas::MapSurfaceAtlas;
-use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent, is_invulnerable_gamemode};
+use crate::medical_plugin::{
+    PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_postmortem_corpse_damage,
+    is_invulnerable_gamemode,
+};
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{RagdollNpc, apply_blast_splash_to_npc};
 use crate::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones};
@@ -727,6 +730,7 @@ pub(crate) fn process_explosions(
     all_players: Query<&Owner, With<Player>>,
     mut unseated_players: SplashPlayerQuery<'_, '_>,
     mut ragdoll_npcs: Query<&mut RagdollNpc>,
+    mut player_corpses: Query<&mut PlayerCorpseEntity>,
     mut journal: ResMut<SectorRestoreJournalRes>,
     mut tick_broken: ResMut<TickBrokenBlocks>,
     mut map_atlas: Option<ResMut<MapSurfaceAtlas>>,
@@ -947,14 +951,78 @@ pub(crate) fn process_explosions(
                     (BodyZone::Thorax, 0.46),
                     (BodyZone::Head, 0.18),
                 ];
+                let overpressure_kpa = if req.blast_power >= 6.0 {
+                    (req.blast_power
+                        * 150.0
+                        * (1.0 - ((dist as f32) / outer_radius).clamp(0.0, 1.0))
+                        * los_mult)
+                        .max(0.0)
+                } else {
+                    (req.blast_power * 90.0 * factor * los_mult).max(0.0)
+                };
                 for (zone, share) in ZONE_SHARES {
                     med_damage.write(PlayerMedicalDamageEvent {
                         player: p_entity,
-                        zone,
+                        hit: AnatomicalHit::default_for(zone),
                         damage: total_dmg * share,
-                        is_explosive: true,
+                        cause: DamageCause::Blast,
+                        caliber_mm: 0.0,
+                        overpressure_kpa,
+                        blast_dist_m: dist as f32,
                         impulse,
                     });
+                }
+            }
+
+            // Apply post-mortem blast trauma to tracked resting `PlayerCorpseEntity` records.
+            let all_sessions: Vec<PlayerSession> = all_players.iter().map(|o| o.0).collect();
+            for mut corpse in &mut player_corpses {
+                let torso = glam::DVec3::new(corpse.pos.x, corpse.pos.y + 0.45, corpse.pos.z);
+                let delta = torso - req.center;
+                let dist = delta.length();
+                if !dist.is_finite() || dist > f64::from(outer_radius) {
+                    continue;
+                }
+                let occluding =
+                    count_occluding_voxels(&view, &blocks, &tick_broken.0, req.center, torso, 3);
+                let los_mult = match occluding {
+                    0 => 1.0_f32,
+                    1 | 2 => 0.25_f32,
+                    _ => continue,
+                };
+                let overpressure_kpa = if req.blast_power >= 6.0 {
+                    (req.blast_power
+                        * 150.0
+                        * (1.0 - ((dist as f32) / outer_radius).clamp(0.0, 1.0))
+                        * los_mult)
+                        .max(0.0)
+                } else {
+                    0.0
+                };
+                let horiz = glam::DVec3::new(delta.x, 0.0, delta.z);
+                let horiz_dir = if horiz.length_squared() > 1e-6 {
+                    horiz.normalize().as_vec3()
+                } else {
+                    glam::Vec3::Z
+                };
+                let imp = (horiz_dir * (req.blast_power * 1.8).clamp(4.0, 18.0)
+                    + glam::Vec3::Y * 4.5)
+                    .to_array();
+                if let Some(upd) = apply_postmortem_corpse_damage(
+                    &mut corpse,
+                    BodyZone::Thorax,
+                    6.0,
+                    DamageCause::Blast,
+                    0.0,
+                    overpressure_kpa,
+                    dist as f32,
+                    imp,
+                ) {
+                    broadcast_sector0(
+                        &mut packets,
+                        all_sessions.iter().copied(),
+                        &ServerMessage::CorpsePostMortemUpdate(upd),
+                    );
                 }
             }
 
@@ -1181,11 +1249,25 @@ pub(crate) fn process_explosions(
                                 0.0
                             };
                             if dmg > 0.0 {
+                                let dist_m = (v.chassis.pos - req.center).length() as f32;
+                                let overpressure_kpa = if outcome.catastrophic_detonation {
+                                    outcome.overpressure_kpa.max(700.0)
+                                } else {
+                                    outcome.overpressure_kpa
+                                };
+                                let blast_dist_m = if outcome.catastrophic_detonation {
+                                    1.0
+                                } else {
+                                    dist_m
+                                };
                                 med_damage.write(PlayerMedicalDamageEvent {
                                     player: p_entity,
-                                    zone: BodyZone::Thorax,
+                                    hit: AnatomicalHit::default_for(BodyZone::Thorax),
                                     damage: dmg,
-                                    is_explosive: true,
+                                    cause: DamageCause::Blast,
+                                    caliber_mm: 0.0,
+                                    overpressure_kpa,
+                                    blast_dist_m,
                                     impulse,
                                 });
                             }
@@ -1310,13 +1392,13 @@ pub(crate) fn step_fuel_fire_patches(
             }
         }
         if max_dps > 0.0 {
-            med_damage.write(PlayerMedicalDamageEvent {
-                player: p_entity,
-                zone: BodyZone::Thorax,
-                damage: max_dps * dt,
-                is_explosive: false,
-                impulse: [0.0; 3],
-            });
+            med_damage.write(PlayerMedicalDamageEvent::simple(
+                p_entity,
+                BodyZone::Thorax,
+                max_dps * dt,
+                DamageCause::Fire,
+                [0.0; 3],
+            ));
         }
     }
 
@@ -1338,12 +1420,19 @@ pub(crate) fn step_fuel_fire_patches(
             }
         }
         if max_dps > 0.0 {
-            npc.hp = (npc.hp - max_dps * dt).max(0.0);
-            if npc.hp <= 0.0 {
-                npc.posture = NpcPosture::DeadIntact;
-                npc.anim_progress = 0.0;
+            let outcome = apply_anatomical_damage(
+                &mut npc.medical,
+                AnatomicalHit::default_for(BodyZone::Thorax),
+                max_dps * dt,
+                DamageCause::Fire,
+                0.0,
+                0.0,
+                100.0,
+                0.5,
+            );
+            npc.sync_posture_from_medical();
+            if outcome.life_state == LifeState::Dead {
                 npc.corpse_age_s = 0.0;
-                npc.bump_event();
             }
         }
     }

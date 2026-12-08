@@ -36,7 +36,8 @@ public abstract class EntityRenderDispatcherMixin {
 		Minecraft mc = Minecraft.getInstance();
 		if ((mc != null && player == mc.player && worldState.localSeat().isPresent())
 			|| worldState.isPlayerSeated(player.getId())
-			|| worldState.isEntityDead(player.getId())) {
+			|| worldState.isEntityDead(player.getId())
+			|| Sector0ClientMod.humanoidRagdollSolver().isPlayerInRagdoll(player.getId())) {
 			cir.setReturnValue(false);
 			return;
 		}

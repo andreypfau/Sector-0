@@ -1,6 +1,13 @@
+use sector0_medical::armor_hook::{
+    ArmorLoadout, ArmorZonePlate, BallisticHitInput, resolve_armored_hit,
+};
 use sector0_medical::{
-    BodyZone, DEFAULT_BLEEDOUT_S, DismembermentKind, LifeState, PlayerMedicalState,
-    apply_zone_damage, step_medical,
+    AnatomicalBatchHit, AnatomicalHit, BodyZone, DEFAULT_BLEEDOUT_S, DRESS_BANDAGE, DRESS_PLASTER,
+    DRESS_SPLINT, DRESS_STAPLES, DRESS_TAMPONADE, DRESS_TOURNIQUET, DamageCause, DismembermentKind,
+    LifeState, LimpMode, MAX_WOUNDS_PER_ZONE, OVERKILL_ZONE_DESTROYED, PlayerMedicalState,
+    WoundKind, apply_anatomical_damage, apply_anatomical_damage_batch,
+    apply_blacked_leg_sprint_tick, apply_zone_damage, classify_unified_dismemberment,
+    resolve_anatomical_hit, step_medical,
 };
 
 #[test]
@@ -13,6 +20,9 @@ fn leg_blackout_drops_movement_speed_and_keeps_player_alive() {
     assert_eq!(state.zone(BodyZone::RightArm).max_hp, 60.0);
     assert_eq!(state.zone(BodyZone::LeftLeg).max_hp, 65.0);
     assert_eq!(state.zone(BodyZone::RightLeg).max_hp, 65.0);
+    assert_eq!(DEFAULT_BLEEDOUT_S, 30.0);
+    assert_eq!(OVERKILL_ZONE_DESTROYED, 5.0);
+    assert_eq!(MAX_WOUNDS_PER_ZONE, 4);
 
     let outcome = apply_zone_damage(&mut state, BodyZone::LeftLeg, 65.0, false);
 
@@ -24,21 +34,36 @@ fn leg_blackout_drops_movement_speed_and_keeps_player_alive() {
     assert_eq!(leg.hp, 0.0);
     assert!(leg.fractured);
     assert!(leg.bleeding);
+    assert_eq!(state.limp_mode, LimpMode::SingleLeg { left_injured: true });
     assert!(
-        state.movement_speed_mult <= 0.45 && state.movement_speed_mult > 0.0,
-        "expected movement_speed_mult <= 0.45 and > 0.0, got {}",
+        (state.movement_speed_mult - 0.55).abs() < 1e-3,
+        "expected SingleLeg movement_speed_mult == 0.55, got {}",
         state.movement_speed_mult
     );
 }
 
 #[test]
-fn arm_blackout_increases_aim_sway_while_alive() {
+fn arm_blackout_increases_aim_sway_and_weapon_penalties_while_alive() {
     let mut state = PlayerMedicalState::default();
     let outcome = apply_zone_damage(&mut state, BodyZone::RightArm, 60.0, false);
 
     assert_eq!(outcome.life_state, LifeState::Alive);
     assert!(state.zone(BodyZone::RightArm).fractured);
-    assert!(state.aim_sway_mult > 1.5);
+    assert!(state.aim_sway_mult >= 2.2);
+    assert!(state.weapon_mods.right_arm_impaired);
+    assert!(!state.weapon_mods.left_arm_impaired);
+    assert!((state.weapon_mods.recoil_mult - 1.45).abs() < 1e-3);
+    assert!((state.weapon_mods.ads_speed_mult - 0.70).abs() < 1e-3);
+    assert!((state.weapon_mods.reload_speed_mult - 0.72).abs() < 1e-3);
+    assert!((state.weapon_mods.med_procedure_speed_mult - 0.80).abs() < 1e-3);
+
+    // Black out second arm too -> double-arm penalties.
+    apply_zone_damage(&mut state, BodyZone::LeftArm, 60.0, false);
+    assert!(state.weapon_mods.left_arm_impaired);
+    assert!((state.weapon_mods.recoil_mult - 2.10).abs() < 1e-3);
+    assert!((state.weapon_mods.ads_speed_mult - 0.45).abs() < 1e-3);
+    assert!((state.weapon_mods.reload_speed_mult - 0.48).abs() < 1e-3);
+    assert!((state.weapon_mods.med_procedure_speed_mult - 0.62).abs() < 1e-3);
 }
 
 #[test]
@@ -50,8 +75,8 @@ fn moderate_overkill_transitions_to_downed_not_dead() {
 
     let finishing = apply_zone_damage(&mut state, BodyZone::Thorax, 25.0, false);
     assert!(
-        matches!(finishing.life_state, LifeState::Downed { bleedout_s } if bleedout_s > 0.0),
-        "expected Downed, got {:?}",
+        matches!(finishing.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 30.0).abs() < 1e-3),
+        "expected Downed(30.0), got {:?}",
         finishing.life_state
     );
     assert_eq!(finishing.ragdoll, None);
@@ -65,7 +90,8 @@ fn extreme_overkill_headshot_destroys_zone_and_spawns_blood_pool() {
     assert_eq!(chip.life_state, LifeState::Alive);
     assert!((state.zone(BodyZone::Head).hp - 28.0).abs() < 1e-4);
 
-    let shell = apply_zone_damage(&mut state, BodyZone::Head, 140.0, false);
+    // 180 / 35 = 5.14 >= 5.0 strict zone destruction threshold against base_max_hp.
+    let shell = apply_zone_damage(&mut state, BodyZone::Head, 180.0, false);
     assert_eq!(shell.life_state, LifeState::Dead);
     assert_eq!(
         shell.ragdoll,
@@ -77,7 +103,7 @@ fn extreme_overkill_headshot_destroys_zone_and_spawns_blood_pool() {
 #[test]
 fn moderate_overkill_headshot_yields_intact_ragdoll() {
     let mut state = PlayerMedicalState::default();
-    // 90 / 35 = 2.57 (>= 2.5 instant death, < 4.0 zone destruction)
+    // 90 / 35 = 2.57 (>= 2.5 instant death, < 5.0 zone destruction)
     let hit = apply_zone_damage(&mut state, BodyZone::Head, 90.0, false);
     assert_eq!(hit.life_state, LifeState::Dead);
     assert_eq!(hit.ragdoll, Some(DismembermentKind::IntactRagdoll));
@@ -87,11 +113,247 @@ fn moderate_overkill_headshot_yields_intact_ragdoll() {
 #[test]
 fn massive_explosive_yields_full_blast_scatter() {
     let mut state = PlayerMedicalState::default();
-    // 300 / 85 = 3.53 (>= 3.0 explosive threshold)
-    let blast = apply_zone_damage(&mut state, BodyZone::Thorax, 300.0, true);
+    let blast = apply_anatomical_damage(
+        &mut state,
+        AnatomicalHit::default_for(BodyZone::Thorax),
+        300.0,
+        DamageCause::Blast,
+        0.0,
+        650.0,
+        2.0,
+        0.5,
+    );
     assert_eq!(blast.life_state, LifeState::Dead);
     assert_eq!(blast.ragdoll, Some(DismembermentKind::FullBlastScatter));
     assert!(blast.spawn_blood_pool);
+}
+
+#[test]
+fn anatomical_hit_splits_left_right_arms_and_legs_by_local_x() {
+    // Facing -Z (yaw_rad = 0): right is +X, left is -X.
+    let foot = [10.0, 0.0, 20.0];
+    let left_arm = resolve_anatomical_hit(foot, 0.0, [9.70, 1.15, 20.0], [0.0, 0.0, 1.0]);
+    assert_eq!(left_arm.zone, BodyZone::LeftArm);
+    assert!((0.15..=0.85).contains(&left_arm.surface_u));
+    assert!((0.15..=0.85).contains(&left_arm.surface_v));
+
+    let right_arm = resolve_anatomical_hit(foot, 0.0, [10.30, 1.15, 20.0], [0.0, 0.0, 1.0]);
+    assert_eq!(right_arm.zone, BodyZone::RightArm);
+
+    let thorax = resolve_anatomical_hit(foot, 0.0, [10.05, 1.20, 20.0], [0.0, 0.0, 1.0]);
+    assert_eq!(thorax.zone, BodyZone::Thorax);
+
+    let stomach = resolve_anatomical_hit(foot, 0.0, [10.05, 0.85, 20.0], [0.0, 0.0, 1.0]);
+    assert_eq!(stomach.zone, BodyZone::Stomach);
+
+    let left_leg = resolve_anatomical_hit(foot, 0.0, [9.82, 0.40, 20.0], [0.0, 0.0, 1.0]);
+    assert_eq!(left_leg.zone, BodyZone::LeftLeg);
+
+    let right_leg = resolve_anatomical_hit(foot, 0.0, [10.18, 0.40, 20.0], [0.0, 0.0, 1.0]);
+    assert_eq!(right_leg.zone, BodyZone::RightLeg);
+
+    let head = resolve_anatomical_hit(foot, 0.0, [10.0, 1.55, 20.0], [0.0, 0.0, 1.0]);
+    assert_eq!(head.zone, BodyZone::Head);
+}
+
+#[test]
+fn single_vs_double_leg_fracture_limp_modes_and_sprint_tick() {
+    let mut state = PlayerMedicalState::default();
+    apply_anatomical_damage(
+        &mut state,
+        AnatomicalHit::default_for(BodyZone::RightLeg),
+        65.0,
+        DamageCause::Fall,
+        0.0,
+        0.0,
+        0.0,
+        0.1,
+    );
+    assert_eq!(
+        state.limp_mode,
+        LimpMode::SingleLeg {
+            left_injured: false
+        }
+    );
+    assert!((state.movement_speed_mult - 0.55).abs() < 1e-3);
+
+    let hp_before = state.total_hp();
+    apply_blacked_leg_sprint_tick(&mut state, 0.75);
+    // 2.5 HP * 0.70 limb overflow = 1.75 HP total lost across live zones.
+    let lost = hp_before - state.total_hp();
+    assert!(
+        (lost - 1.75).abs() < 0.05,
+        "expected ~1.75 HP overflow on single blacked leg sprint, lost {lost}"
+    );
+
+    apply_anatomical_damage(
+        &mut state,
+        AnatomicalHit::default_for(BodyZone::LeftLeg),
+        65.0,
+        DamageCause::Fall,
+        0.0,
+        0.0,
+        0.0,
+        0.1,
+    );
+    assert_eq!(state.limp_mode, LimpMode::BothLegs);
+    assert!((state.movement_speed_mult - 0.32).abs() < 1e-3);
+
+    let hp_before_2 = state.total_hp();
+    apply_blacked_leg_sprint_tick(&mut state, 0.75);
+    // 4.5 HP * 0.70 limb overflow = 3.15 HP lost.
+    let lost_2 = hp_before_2 - state.total_hp();
+    assert!(
+        (lost_2 - 3.15).abs() < 0.05,
+        "expected ~3.15 HP overflow on double blacked leg sprint, lost {lost_2}"
+    );
+}
+
+#[test]
+fn stomach_zero_hp_overflow_is_1_5x_and_limb_is_0_7x() {
+    let mut s_limb = PlayerMedicalState::default();
+    apply_zone_damage(&mut s_limb, BodyZone::LeftArm, 60.0, false);
+    let before_limb = s_limb.total_hp();
+    apply_zone_damage(&mut s_limb, BodyZone::LeftArm, 20.0, false);
+    assert!((before_limb - s_limb.total_hp() - 14.0).abs() < 0.05);
+
+    let mut s_stomach = PlayerMedicalState::default();
+    apply_zone_damage(&mut s_stomach, BodyZone::Stomach, 70.0, false);
+    let before_stomach = s_stomach.total_hp();
+    apply_zone_damage(&mut s_stomach, BodyZone::Stomach, 20.0, false);
+    assert!((before_stomach - s_stomach.total_hp() - 30.0).abs() < 0.05);
+}
+
+#[test]
+fn strict_dismemberment_threshold_for_living_downed_and_postmortem() {
+    // 12.7 mm bullet lethal hit (< 30 mm, overkill < 5.0) -> IntactRagdoll.
+    assert_eq!(
+        classify_unified_dismemberment(BodyZone::Head, 2.8, DamageCause::Ballistic, 12.7, 0.0, 0.0),
+        DismembermentKind::IntactRagdoll
+    );
+    // 30 mm cannon direct hit -> ZoneDestroyed.
+    assert_eq!(
+        classify_unified_dismemberment(
+            BodyZone::RightArm,
+            1.2,
+            DamageCause::Ballistic,
+            30.0,
+            0.0,
+            0.0
+        ),
+        DismembermentKind::ZoneDestroyed(BodyZone::RightArm)
+    );
+    // Tank track crush (including post-mortem) -> Crushed.
+    assert_eq!(
+        classify_unified_dismemberment(
+            BodyZone::Thorax,
+            1.0,
+            DamageCause::TrackCrush,
+            0.0,
+            0.0,
+            0.0
+        ),
+        DismembermentKind::Crushed
+    );
+    // Point-blank blast epicenter (>= 600 kPa, dist <= 3.5 m) -> FullBlastScatter.
+    assert_eq!(
+        classify_unified_dismemberment(BodyZone::Thorax, 1.5, DamageCause::Blast, 0.0, 620.0, 2.5),
+        DismembermentKind::FullBlastScatter
+    );
+    // Distant blast (> 3.5 m) -> IntactRagdoll.
+    assert_eq!(
+        classify_unified_dismemberment(BodyZone::Thorax, 1.5, DamageCause::Blast, 0.0, 620.0, 5.0),
+        DismembermentKind::IntactRagdoll
+    );
+    // Post-mortem crush on already-Dead state still reports Crushed.
+    let mut dead_state = PlayerMedicalState {
+        life_state: LifeState::Dead,
+        ..PlayerMedicalState::default()
+    };
+    let pm = apply_anatomical_damage(
+        &mut dead_state,
+        AnatomicalHit::default_for(BodyZone::Thorax),
+        200.0,
+        DamageCause::TrackCrush,
+        0.0,
+        0.0,
+        0.0,
+        0.5,
+    );
+    assert_eq!(pm.life_state, LifeState::Dead);
+    assert_eq!(pm.ragdoll, Some(DismembermentKind::Crushed));
+}
+
+#[test]
+fn armor_hook_stops_sub_pen_round_and_applies_blunt_without_bleed() {
+    let mut state = PlayerMedicalState::default();
+    let mut armor = ArmorLoadout {
+        front_plate: Some(ArmorZonePlate {
+            zone_mask: (1 << BodyZone::Thorax.wire_index()) | (1 << BodyZone::Stomach.wire_index()),
+            armor_class: 4,
+            durability: 50.0,
+            max_durability: 50.0,
+            blunt_throughput: 0.15,
+        }),
+        ..ArmorLoadout::default()
+    };
+    let hit = BallisticHitInput {
+        zone: BodyZone::Thorax,
+        surface_side: 0, // Front
+        surface_u: 0.5,
+        surface_v: 0.5,
+        caliber_mm: 5.45,
+        pen_power: 28.0, // < class 4 * 10 = 40.0
+        flesh_damage: 50.0,
+        armor_damage: 12.0,
+        bleed_chance: 0.9,
+        fracture_chance: 0.0,
+        cause: DamageCause::Ballistic,
+    };
+
+    let out = resolve_armored_hit(&mut state, &mut armor, hit, 0.2);
+    assert_eq!(out.life_state, LifeState::Alive);
+    // 50 * 0.15 = 7.5 blunt damage -> Thorax 85 - 7.5 = 77.5
+    assert!((state.zone(BodyZone::Thorax).hp - 77.5).abs() < 0.05);
+    assert!(!state.zone(BodyZone::Thorax).bleeding);
+    assert_eq!(state.zone(BodyZone::Thorax).wound_count(), 0);
+    assert!((armor.front_plate.unwrap().durability - 38.0).abs() < 0.05);
+
+    // Verify all 6 dressing bitflags are distinct non-zero powers of two.
+    let masks = [
+        DRESS_PLASTER,
+        DRESS_BANDAGE,
+        DRESS_TOURNIQUET,
+        DRESS_SPLINT,
+        DRESS_STAPLES,
+        DRESS_TAMPONADE,
+    ];
+    let combined = masks.iter().fold(0u8, |acc, &m| acc | m);
+    assert_eq!(combined.count_ones(), 6);
+}
+
+#[test]
+fn shrapnel_creates_lodged_shrapnel_and_bleed_wounds() {
+    let mut state = PlayerMedicalState::default();
+    let hit = AnatomicalHit {
+        zone: BodyZone::RightArm,
+        surface_side: 2,
+        surface_u: 0.4,
+        surface_v: 0.6,
+    };
+    apply_anatomical_damage(
+        &mut state,
+        hit,
+        24.0,
+        DamageCause::Shrapnel,
+        0.0,
+        0.0,
+        0.0,
+        0.2,
+    );
+    let arm = state.zone(BodyZone::RightArm);
+    assert!(arm.has_wound(WoundKind::HeavyBleed) || arm.has_wound(WoundKind::LightBleed));
+    assert!(arm.has_wound(WoundKind::LodgedShrapnel));
 }
 
 #[test]
@@ -100,7 +362,6 @@ fn zero_hp_guard_never_nan_and_downed_followup_transitions_to_dead() {
     apply_zone_damage(&mut state, BodyZone::LeftLeg, 65.0, false);
     assert_eq!(state.zone(BodyZone::LeftLeg).hp, 0.0);
 
-    // Follow-up hit to an already-0.0 HP zone must not divide by zero or produce NaN.
     let zero_hit = apply_zone_damage(&mut state, BodyZone::LeftLeg, 5.0, false);
     assert_eq!(zero_hit.life_state, LifeState::Alive);
     for z in &state.zones {
@@ -110,24 +371,19 @@ fn zero_hp_guard_never_nan_and_downed_followup_transitions_to_dead() {
     assert!(state.movement_speed_mult.is_finite());
     assert!(state.aim_sway_mult.is_finite());
 
-    // Down the player via Thorax depletion.
     apply_zone_damage(&mut state, BodyZone::Thorax, 60.0, false);
     let downed = apply_zone_damage(&mut state, BodyZone::Thorax, 25.0, false);
     assert!(matches!(downed.life_state, LifeState::Downed { .. }));
 
-    // Tick bleedout partially.
     assert_eq!(step_medical(&mut state, 2.0), None);
     assert!(matches!(state.life_state, LifeState::Downed { .. }));
 
-    // Lethal follow-up to Head (even with overkill_ratio = 1.0) must transition to Dead,
-    // NOT re-enter Downed.
     let mut state_head = state.clone();
     let finish_head = apply_zone_damage(&mut state_head, BodyZone::Head, 35.0, false);
     assert_eq!(finish_head.life_state, LifeState::Dead);
     assert_eq!(finish_head.ragdoll, Some(DismembermentKind::IntactRagdoll));
     assert!(finish_head.spawn_blood_pool);
 
-    // Lethal follow-up to already-0.0 Thorax while Downed must also transition cleanly to Dead.
     let finish_thorax = apply_zone_damage(&mut state, BodyZone::Thorax, 15.0, false);
     assert_eq!(finish_thorax.life_state, LifeState::Dead);
     assert!(finish_thorax.ragdoll.is_some());
@@ -141,7 +397,6 @@ fn downed_bleedout_ticks_to_death_and_ignores_invalid_inputs() {
     apply_zone_damage(&mut state, BodyZone::Thorax, 20.0, false);
     assert!(matches!(state.life_state, LifeState::Downed { .. }));
 
-    // Non-finite or non-positive inputs are safely ignored.
     let before = state.clone();
     let nan_out = apply_zone_damage(&mut state, BodyZone::Head, f32::NAN, false);
     assert_eq!(nan_out.life_state, before.life_state);
@@ -153,33 +408,82 @@ fn downed_bleedout_ticks_to_death_and_ignores_invalid_inputs() {
     assert_eq!(step_medical(&mut state, -1.0), None);
     assert_eq!(state, before);
 
-    // Advance bleedout to completion.
-    let ragdoll = step_medical(&mut state, DEFAULT_BLEEDOUT_S + 0.5);
+    // Advance bleedout to completion (works even if bleeds slowed or active).
+    let ragdoll = step_medical(&mut state, DEFAULT_BLEEDOUT_S * 3.0);
     assert_eq!(ragdoll, Some(DismembermentKind::IntactRagdoll));
     assert_eq!(state.life_state, LifeState::Dead);
     assert_eq!(state.movement_speed_mult, 0.0);
 
-    // Further ticks/hits after death do nothing.
     assert_eq!(step_medical(&mut state, 1.0), None);
-    let after_dead = apply_zone_damage(&mut state, BodyZone::Head, 100.0, true);
+    // Normal ballistic hit on already-dead body does not trigger dismemberment.
+    let after_dead = apply_anatomical_damage(
+        &mut state,
+        AnatomicalHit::default_for(BodyZone::Head),
+        40.0,
+        DamageCause::Ballistic,
+        7.62,
+        0.0,
+        0.0,
+        0.5,
+    );
     assert_eq!(after_dead.life_state, LifeState::Dead);
     assert_eq!(after_dead.ragdoll, None);
-    assert!(!after_dead.spawn_blood_pool);
 }
 
 #[test]
 fn active_bleeding_drains_hp_and_can_down_player() {
     let mut state = PlayerMedicalState::default();
-    // Black out LeftLeg -> bleeding = true, and chip Thorax low so bleed overflow downs player.
     apply_zone_damage(&mut state, BodyZone::LeftLeg, 65.0, false);
     apply_zone_damage(&mut state, BodyZone::Thorax, 84.0, false);
     assert_eq!(state.life_state, LifeState::Alive);
 
-    // Tick 10s of bleeding from LeftLeg (0.0 HP) -> overflows across live zones including Thorax.
-    assert_eq!(step_medical(&mut state, 10.0), None);
+    assert_eq!(step_medical(&mut state, 25.0), None);
     assert!(
         matches!(state.life_state, LifeState::Downed { .. }),
         "expected bleeding overflow to down low-Thorax player, got {:?}",
         state.life_state
     );
+}
+
+#[test]
+fn worn_down_head_hit_by_small_round_downs_without_decapitation() {
+    let mut state = PlayerMedicalState::default();
+    state.zone_mut(BodyZone::Head).hp = 1.0;
+    let out = apply_anatomical_damage(
+        &mut state,
+        AnatomicalHit::default_for(BodyZone::Head),
+        6.0,
+        DamageCause::Ballistic,
+        7.62,
+        0.0,
+        0.0,
+        0.5,
+    );
+    assert!(matches!(out.life_state, LifeState::Downed { .. }));
+    assert_eq!(out.ragdoll, None);
+}
+
+#[test]
+fn single_blast_batch_thorax_and_head_downs_instead_of_instant_kill() {
+    let mut state = PlayerMedicalState::default();
+    let batch = [
+        AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::Thorax),
+            damage: 90.0,
+            rng_unit: 0.2,
+        },
+        AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::Head),
+            damage: 25.0,
+            rng_unit: 0.3,
+        },
+    ];
+    let out =
+        apply_anatomical_damage_batch(&mut state, &batch, DamageCause::Blast, 0.0, 120.0, 6.0);
+    assert!(
+        matches!(out.life_state, LifeState::Downed { .. }),
+        "single survivable blast batch must leave victim Downed, got {:?}",
+        out.life_state
+    );
+    assert_eq!(out.ragdoll, None);
 }

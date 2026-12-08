@@ -13,6 +13,7 @@ pub mod grenade_plugin;
 pub mod indirect_fire;
 pub mod intel_plugin;
 pub mod map_atlas;
+pub mod medical_items;
 pub mod medical_plugin;
 pub mod net_bridge;
 pub mod npc_plugin;

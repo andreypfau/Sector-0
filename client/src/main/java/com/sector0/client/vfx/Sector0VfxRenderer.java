@@ -17,9 +17,6 @@ import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveSmokeCloud;
 import com.sector0.client.uav.FiberFilamentRenderer;
-import com.sector0.client.vfx.CorpseRagdollPool.GibCube;
-import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
-import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
 import com.sector0.client.vfx.MuzzleBlastPool.BloodDecal;
 import com.sector0.client.vfx.MuzzleBlastPool.BlowoutJet;
 import com.sector0.client.vfx.MuzzleBlastPool.CustomBillboard;
@@ -199,37 +196,37 @@ public final class Sector0VfxRenderer {
 
 	private final DecalTextureAtlas atlas;
 	private final ShellCasingPool casingPool;
-	private final CorpseRagdollPool ragdollPool;
+	private final HumanoidRagdollSolver ragdollSolver;
 	private final MuzzleBlastPool muzzleBlastPool;
 	private final RagdollNpcManager ragdollNpcManager;
 
 	public Sector0VfxRenderer(
 		DecalTextureAtlas atlas,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool
+		HumanoidRagdollSolver ragdollSolver
 	) {
-		this(atlas, casingPool, ragdollPool, new MuzzleBlastPool(), new RagdollNpcManager());
+		this(atlas, casingPool, ragdollSolver, new MuzzleBlastPool(), new RagdollNpcManager());
 	}
 
 	public Sector0VfxRenderer(
 		DecalTextureAtlas atlas,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool,
+		HumanoidRagdollSolver ragdollSolver,
 		MuzzleBlastPool muzzleBlastPool
 	) {
-		this(atlas, casingPool, ragdollPool, muzzleBlastPool, new RagdollNpcManager());
+		this(atlas, casingPool, ragdollSolver, muzzleBlastPool, new RagdollNpcManager());
 	}
 
 	public Sector0VfxRenderer(
 		DecalTextureAtlas atlas,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool,
+		HumanoidRagdollSolver ragdollSolver,
 		MuzzleBlastPool muzzleBlastPool,
 		RagdollNpcManager ragdollNpcManager
 	) {
 		this.atlas = Objects.requireNonNull(atlas, "atlas");
 		this.casingPool = Objects.requireNonNull(casingPool, "casingPool");
-		this.ragdollPool = Objects.requireNonNull(ragdollPool, "ragdollPool");
+		this.ragdollSolver = Objects.requireNonNull(ragdollSolver, "ragdollSolver");
 		this.muzzleBlastPool = Objects.requireNonNull(muzzleBlastPool, "muzzleBlastPool");
 		this.ragdollNpcManager = Objects.requireNonNull(ragdollNpcManager, "ragdollNpcManager");
 	}
@@ -245,7 +242,7 @@ public final class Sector0VfxRenderer {
 		ClientLevel level
 	) {
 		List<ShellCasing> casings = casingPool.active();
-		List<RagdollInstance> ragdolls = ragdollPool.active();
+		boolean hasPlayerRagdolls = !ragdollSolver.isEmpty();
 		List<DirtClod> dirtClods = muzzleBlastPool.dirtClods();
 		List<TrackMark> trackMarks = muzzleBlastPool.trackMarks();
 		List<BloodDecal> bloodDecals = muzzleBlastPool.bloodDecals();
@@ -257,7 +254,7 @@ public final class Sector0VfxRenderer {
 		boolean hasAdditiveBlast = muzzleBlastPool.hasAdditiveEffects();
 
 		if (casings.isEmpty()
-			&& ragdolls.isEmpty()
+			&& !hasPlayerRagdolls
 			&& dirtClods.isEmpty()
 			&& trackMarks.isEmpty()
 			&& bloodDecals.isEmpty()
@@ -339,8 +336,10 @@ public final class Sector0VfxRenderer {
 			);
 		}
 
-		if (!fallbackCasings.isEmpty() || !ragdolls.isEmpty() || !dirtClods.isEmpty() || hasRagdollNpcs) {
-			List<RenderBox> npcBoxes = hasRagdollNpcs ? new ArrayList<>(ragdollNpcManager.activeCount() * 24) : List.of();
+		if (!fallbackCasings.isEmpty() || hasPlayerRagdolls || !dirtClods.isEmpty() || hasRagdollNpcs) {
+			List<RenderBox> npcBoxes = (hasRagdollNpcs || hasPlayerRagdolls)
+				? new ArrayList<>(ragdollNpcManager.activeCount() * 24 + 16)
+				: List.of();
 			if (hasRagdollNpcs) {
 				boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
 				ragdollNpcManager.collectRenderBoxes(
@@ -350,6 +349,9 @@ public final class Sector0VfxRenderer {
 						? npcId -> ArtilleryStrategicCamera.isNpcVisibleInStrategicView(npcId, true, worldState)
 						: null
 				);
+			}
+			if (hasPlayerRagdolls) {
+				ragdollSolver.collectRenderBoxes(partialTick, npcBoxes);
 			}
 			collector.submitCustomGeometry(
 				poseStack,
@@ -372,36 +374,6 @@ public final class Sector0VfxRenderer {
 							(float) (wx - cam.x), (float) (wy - cam.y), (float) (wz - cam.z),
 							rot, c, flirOverride, light
 						);
-					}
-					for (RagdollInstance r : ragdolls) {
-						int flirColor = flirHotColor(r.ageSeconds(), CorpseRagdollPool.LIFETIME_S, 0xFFECECEC, 0xFF969696);
-						for (LimbPart limb : r.limbs()) {
-							double wx = InterpolationMath.lerp(limb.prevX(), limb.x(), partialTick);
-							double wy = InterpolationMath.lerp(limb.prevY(), limb.y(), partialTick);
-							double wz = InterpolationMath.lerp(limb.prevZ(), limb.z(), partialTick);
-							Quaternionf rot = limb.prevRotation().slerp(limb.rotation(), partialTick, new Quaternionf());
-							int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, wx, wy, wz);
-							int color = flirActive ? flirColor : limb.colorArgb();
-							emitOrientedBox(
-								vc, basePose, baseNormal,
-								(float) (wx - cam.x), (float) (wy - cam.y), (float) (wz - cam.z),
-								rot, limb.sizeX(), limb.sizeY(), limb.sizeZ(), color, light
-							);
-						}
-						for (GibCube gib : r.gibs()) {
-							double wx = InterpolationMath.lerp(gib.prevX(), gib.x(), partialTick);
-							double wy = InterpolationMath.lerp(gib.prevY(), gib.y(), partialTick);
-							double wz = InterpolationMath.lerp(gib.prevZ(), gib.z(), partialTick);
-							Quaternionf rot = gib.prevRotation().slerp(gib.rotation(), partialTick, new Quaternionf());
-							int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, wx, wy, wz);
-							int color = flirActive ? flirColor : gib.colorArgb();
-							float s = gib.sizeM();
-							emitOrientedBox(
-								vc, basePose, baseNormal,
-								(float) (wx - cam.x), (float) (wy - cam.y), (float) (wz - cam.z),
-								rot, s, s, s, color, light
-							);
-						}
 					}
 					for (RenderBox b : npcBoxes) {
 						int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, b.x(), b.y(), b.z());

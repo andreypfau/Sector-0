@@ -5,9 +5,13 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.map.ArtilleryStrategicCamera;
+import com.sector0.client.medical.ui.BlisterPackScreen;
+import com.sector0.client.medical.ui.MedicalInspectionScreen;
+import com.sector0.client.medical.ui.SyringeDoseScreen;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.uav.UavSignalShaderBridge;
@@ -83,6 +87,17 @@ public abstract class GameRendererMixin {
 				this.requestedPostEffects.add(id);
 			}
 		}
+		// Chain standalone s0_medical_fx post-effect after cinema & concussion only when injured/medicated,
+		// while ensuring anti-cheat uav_signal still runs strictly last whenever a live UAV feed is active.
+		if (!strategicActive) {
+			var detMed = Sector0ClientMod.worldState().localDetailedMedical().orElse(null);
+			Identifier medFx = MedicalShaderBridge.resolveActivePostEffect(
+				this.minecraft, detMed, seatFlirActive || seatNvgActive || uavFlirActive
+			);
+			if (medFx != null && !this.requestedPostEffects.contains(medFx)) {
+				this.requestedPostEffects.add(medFx);
+			}
+		}
 		if (!strategicActive && uavCamActive && effects.contains(UavSignalShaderBridge.UAV_SIGNAL_POST_EFFECT_ID)) {
 			this.requestedPostEffects.remove(UavSignalShaderBridge.UAV_SIGNAL_POST_EFFECT_ID);
 			this.requestedPostEffects.add(UavSignalShaderBridge.UAV_SIGNAL_POST_EFFECT_ID);
@@ -100,7 +115,11 @@ public abstract class GameRendererMixin {
 		GpuTextureView depthTexture,
 		CallbackInfo ci
 	) {
-		if (EquipmentWorldRenderer.shouldHideFirstPersonHands()) {
+		var curScreen = this.minecraft != null ? this.minecraft.gui.screen() : null;
+		boolean medScreenOpen = curScreen instanceof MedicalInspectionScreen
+			|| curScreen instanceof BlisterPackScreen
+			|| curScreen instanceof SyringeDoseScreen;
+		if (EquipmentWorldRenderer.shouldHideFirstPersonHands() || medScreenOpen) {
 			ci.cancel();
 		}
 	}

@@ -11,6 +11,7 @@ import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.render.Sector0WorldRenderer;
@@ -21,10 +22,14 @@ import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.uav.UavCameraState.CameraPose;
 import com.sector0.client.vfx.ConcussionController;
+import com.sector0.client.vfx.HumanoidRagdollSolver;
+import com.sector0.client.vfx.HumanoidRagdollSolver.HeadCameraSample;
+import com.sector0.client.vfx.HumanoidRagdollSolver.LimpCameraOffset;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
@@ -131,17 +136,28 @@ public abstract class CameraMixin {
 	@Unique
 	private float sector0$lastCabHullYawDeg;
 
+	@Unique
+	private int sector0$lastVomitSeq;
+
+	@Unique
+	private float sector0$vomitElapsedS = HumanoidRagdollSolver.VOMIT_DURATION_S;
+
 	@Inject(method = "tick()V", at = @At("TAIL"))
 	private void sector0$applyDownedCrawlEyeHeight(CallbackInfo ci) {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
 			return;
 		}
 		ClientWorldState worldState = Sector0ClientMod.worldState();
-		if (worldState.localSeat().isPresent()) {
+		if (worldState.localSeat().isPresent() || UavCameraState.shared().isActive()) {
 			return;
 		}
-		var medOpt = worldState.localMedical(entity.getId());
-		if (medOpt.isPresent() && medOpt.get().lifeState() == LifeStateKind.DOWNED) {
+		boolean downed = worldState.localDetailedMedical()
+			.filter(d -> d.entityId() == entity.getId() && d.lifeState() == LifeStateKind.DOWNED)
+			.isPresent()
+			|| worldState.localMedical(entity.getId())
+				.map(m -> m.lifeState() == LifeStateKind.DOWNED)
+				.orElse(false);
+		if (downed) {
 			this.eyeHeight = this.eyeHeightOld + (DOWNED_EYE_HEIGHT_M - this.eyeHeightOld) * 0.5f;
 		}
 	}
@@ -187,9 +203,12 @@ public abstract class CameraMixin {
 			}
 		}
 
-		float aimSwayMult = worldState.localMedical(entity.getId())
-			.map(MedicalState::aimSwayMult)
-			.orElse(1.0f);
+		MedicalDetailedState det = worldState.localDetailedMedical()
+			.filter(d -> d.entityId() == entity.getId())
+			.orElse(null);
+		float aimSwayMult = det != null
+			? det.weaponMods().aimSwayMult()
+			: worldState.localMedical(entity.getId()).map(MedicalState::aimSwayMult).orElse(1.0f);
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat == null) {
 			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
@@ -224,7 +243,44 @@ public abstract class CameraMixin {
 				return;
 			}
 			ShakeOffset onFootShake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussionOnFoot, aimSwayMult);
-			if (!onFootShake.isZero()) {
+			if (det != null) {
+				if (det.vomitEventSeq() != sector0$lastVomitSeq) {
+					sector0$lastVomitSeq = det.vomitEventSeq();
+					sector0$vomitElapsedS = 0.0f;
+				} else if (sector0$vomitElapsedS < HumanoidRagdollSolver.VOMIT_DURATION_S) {
+					sector0$vomitElapsedS += dtS;
+				}
+			}
+			HeadCameraSample ragdollHead = Sector0ClientMod.humanoidRagdollSolver()
+				.sampleHeadCamera(entity.getId(), partialTick)
+				.orElse(null);
+			if (ragdollHead != null) {
+				this.setPosition(ragdollHead.x(), ragdollHead.y(), ragdollHead.z());
+				sector0$applyRotationWithRoll(
+					ragdollHead.yawDeg() + onFootShake.yawDeg(),
+					Math.clamp(ragdollHead.pitchDeg() + onFootShake.pitchDeg(), -89.5f, 89.5f),
+					Math.clamp(ragdollHead.rollDeg() + onFootShake.rollDeg(), -HumanoidRagdollSolver.MAX_HEAD_CAMERA_ROLL_DEG, HumanoidRagdollSolver.MAX_HEAD_CAMERA_ROLL_DEG)
+				);
+				this.detached = false;
+				return;
+			}
+			LimpCameraOffset limp = LimpCameraOffset.ZERO;
+			if (det != null && det.limpMode() > 0 && entity instanceof LivingEntity living) {
+				boolean pkSuppressed = det.painkillerStrength() >= 0.70f || det.adrenalineS() > 0.0f;
+				float walkSpeed = Math.clamp(living.walkAnimation.speed(partialTick), 0.0f, 1.0f);
+				if (walkSpeed > 0.02f) {
+					float cycles = living.walkAnimation.position(partialTick) / (float) (Math.PI * 2.0);
+					LimpCameraOffset raw = HumanoidRagdollSolver.computeLimpCameraOffset(det.limpMode(), cycles, pkSuppressed);
+					limp = new LimpCameraOffset(raw.eyeDyM() * walkSpeed, raw.pitchDeg() * walkSpeed, raw.rollDeg() * walkSpeed);
+				}
+			}
+			float vomitPitch = HumanoidRagdollSolver.computeVomitPitchDeg(sector0$vomitElapsedS);
+			if (Math.abs(limp.eyeDyM()) > 1e-4f) {
+				this.setPosition(this.position.x, this.position.y + limp.eyeDyM(), this.position.z);
+			}
+			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch;
+			float totalRoll = onFootShake.rollDeg() + limp.rollDeg();
+			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {
 				float viewYaw = this.entity.getViewYRot(partialTick);
 				float viewPitch = this.entity.getViewXRot(partialTick);
 				boolean mirrored = minecraft.options != null && minecraft.options.getCameraType().isMirrored();
@@ -232,8 +288,8 @@ public abstract class CameraMixin {
 				float basePitch = mirrored ? -viewPitch : viewPitch;
 				sector0$applyRotationWithRoll(
 					baseYaw + onFootShake.yawDeg(),
-					Math.clamp(basePitch + onFootShake.pitchDeg(), -89.5f, 89.5f),
-					onFootShake.rollDeg()
+					Math.clamp(basePitch + totalPitch, -89.5f, 89.5f),
+					totalRoll
 				);
 			}
 			return;

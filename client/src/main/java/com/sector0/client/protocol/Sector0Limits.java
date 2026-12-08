@@ -43,6 +43,8 @@ public final class Sector0Limits {
 	public static final int MAX_FIBER_NODES = 96;
 	public static final int MAX_FUEL_FIRE_PATCHES = 24;
 	public static final int MAX_PEER_UAV_VISUALS = 32;
+	public static final int MAX_WOUNDS_PER_ZONE = 4;
+	public static final int MAX_MED_ITEM_ID_LEN = 32;
 
 	private Sector0Limits() {
 	}

@@ -99,3 +99,9 @@ pub const MAX_FUEL_FIRE_PATCHES: usize = 24;
 
 /// Maximum nearby peer UAV/grenade visual entries per `PeerUavVisualSyncMsg`.
 pub const MAX_PEER_UAV_VISUALS: usize = 32;
+
+/// Maximum simultaneous localized wound instances per body zone on the wire.
+pub const MAX_WOUNDS_PER_ZONE: usize = 4;
+
+/// Maximum UTF-8 byte length for a medical/provision item identifier on the wire.
+pub const MAX_MED_ITEM_ID_LEN: usize = 32;

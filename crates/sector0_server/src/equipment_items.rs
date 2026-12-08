@@ -533,6 +533,96 @@ fn can_dispatch_slot_write(
     fallback_source.is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_slot_replacement(
+    player: Entity,
+    target_slot: u16,
+    replacement: Option<(ItemStack, u8)>,
+    game_mode: Option<&PlayerGameMode>,
+    table_present: bool,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    let slot_ref = SlotRef {
+        holder: player,
+        index: target_slot,
+    };
+    let use_creative = game_mode.is_some_and(|gm| gm.0 == GameMode::Creative)
+        && vanilla_requests_present
+        && table_present;
+    match replacement {
+        Some((stack, count)) => {
+            if use_creative {
+                commands.entity(player).creative_set(slot_ref, Some(stack));
+                return true;
+            }
+            let Some(source) = fallback_source else {
+                return false;
+            };
+            let spawned = commands.spawn_stack(stack).id();
+            let id = RequestId {
+                source,
+                serial: next_request_serial(),
+            };
+            commands.entity(player).request(Request::new(id).set(
+                slot_ref,
+                Some(spawned),
+                count.max(1),
+            ));
+            commands
+                .queue(move |world: &mut World| despawn_if_rejected(world, player, spawned, id));
+            true
+        }
+        None => {
+            if use_creative {
+                commands.entity(player).creative_set(slot_ref, None);
+                return true;
+            }
+            let Some(source) = fallback_source else {
+                return false;
+            };
+            let id = RequestId {
+                source,
+                serial: next_request_serial(),
+            };
+            commands
+                .entity(player)
+                .request(Request::new(id).set(slot_ref, None, 0));
+            true
+        }
+    }
+}
+
+/// Atomically replaces or clears an inventory slot `0..36` in both Creative and Survival modes.
+/// When `replacement` is `Some((stack, count))`, Survival writes use `EquipmentRequestSource` and
+/// despawn the staged stack entity if the request is rejected.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_slot_stack(
+    player: Entity,
+    target_slot: u16,
+    replacement: Option<(ItemStack, u8)>,
+    game_mode: Option<&PlayerGameMode>,
+    table_present: bool,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    if target_slot >= MAIN_INVENTORY_SLOTS {
+        return false;
+    }
+    apply_slot_replacement(
+        player,
+        target_slot,
+        replacement,
+        game_mode,
+        table_present,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
+}
+
 /// Places a single Sector-0 equipment item (`Count = 1`) into an explicit slot index (`0..36`, `39` for goggles, or `40` offhand).
 #[allow(clippy::too_many_arguments)]
 pub fn place_equipment_in_slot(
@@ -592,27 +682,16 @@ pub fn place_equipment_in_slot_with_count(
     };
     let stack = build_equipment_stack_for_table_with_count(canonical, count, table);
     let actual_count = stack.count().get();
-    let slot_ref = SlotRef {
-        holder: player,
-        index: target_slot,
-    };
-    if game_mode.is_some_and(|gm| gm.0 == GameMode::Creative) && vanilla_requests_present {
-        commands.entity(player).creative_set(slot_ref, Some(stack));
-        return true;
-    }
-    let Some(source) = fallback_source else {
-        return false;
-    };
-    let spawned = commands.spawn_stack(stack).id();
-    let id = RequestId {
-        source,
-        serial: next_request_serial(),
-    };
-    commands
-        .entity(player)
-        .request(Request::new(id).set(slot_ref, Some(spawned), actual_count));
-    commands.queue(move |world: &mut World| despawn_if_rejected(world, player, spawned, id));
-    true
+    apply_slot_replacement(
+        player,
+        target_slot,
+        Some((stack, actual_count)),
+        game_mode,
+        true,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
 }
 
 /// Places a single Sector-0 equipment stack into `requested_hotbar_slot` or the first empty inventory slot.
@@ -885,28 +964,16 @@ pub fn clear_equipment_slot(
     if usize::from(slot) >= HOTBAR_SLOTS {
         return false;
     }
-    let slot_ref = SlotRef {
-        holder: player,
-        index: u16::from(slot),
-    };
-    if game_mode.is_some_and(|gm| gm.0 == GameMode::Creative)
-        && vanilla_requests_present
-        && table_present
-    {
-        commands.entity(player).creative_set(slot_ref, None);
-        return true;
-    }
-    let Some(source) = fallback_source else {
-        return false;
-    };
-    let id = RequestId {
-        source,
-        serial: next_request_serial(),
-    };
-    commands
-        .entity(player)
-        .request(Request::new(id).set(slot_ref, None, 0));
-    true
+    replace_slot_stack(
+        player,
+        u16::from(slot),
+        None,
+        game_mode,
+        table_present,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
 }
 
 /// Clears the player's active hotbar slot after mounting or ground-deploying held equipment.

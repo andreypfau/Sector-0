@@ -3,10 +3,12 @@ package com.sector0.client.uav;
 import com.sector0.client.input.CameraShakeController;
 import com.sector0.client.input.CameraShakeController.ShakeOffset;
 import com.sector0.client.input.OpticsState;
+import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.UavDespawn;
@@ -122,6 +124,7 @@ public final class UavCameraState {
 	private float pendingRollRateAxis;
 	private boolean lancetManualEngaged;
 	private float lastLocalHp = Float.NaN;
+	private float lastLocalDetailedHp = Float.NaN;
 
 	public UavCameraState() {
 	}
@@ -386,6 +389,7 @@ public final class UavCameraState {
 		this.latestTelemetry = null;
 		this.fpvSeq = 0;
 		this.lastLocalHp = Float.NaN;
+		this.lastLocalDetailedHp = Float.NaN;
 	}
 
 	public void setFlirActive(boolean requested) {
@@ -505,6 +509,16 @@ public final class UavCameraState {
 					}
 				}
 			}
+			case MedicalDetailedState det -> {
+				if (worldState != null && det.entityId() == worldState.localPlayerEntityId()) {
+					float totalHp = MedicalClientState.totalHp(det.zones());
+					boolean damaged = Float.isFinite(lastLocalDetailedHp) && totalHp + 1e-3f < lastLocalDetailedHp;
+					lastLocalDetailedHp = totalHp;
+					if (isActive() && (det.lifeState() != LifeStateKind.ALIVE || damaged)) {
+						detachWithServerNotify();
+					}
+				}
+			}
 			default -> {
 			}
 		}
@@ -522,6 +536,9 @@ public final class UavCameraState {
 		boolean incapacitated = localId != Integer.MIN_VALUE && (
 			worldState.isEntityDead(localId)
 				|| worldState.localMedical(localId).map(m -> m.lifeState() != LifeStateKind.ALIVE).orElse(false)
+				|| worldState.localDetailedMedical()
+					.filter(d -> d.entityId() == localId && d.lifeState() != LifeStateKind.ALIVE)
+					.isPresent()
 		);
 		boolean concussed = Float.isFinite(concussionIntensity01)
 			&& concussionIntensity01 >= FORCE_DETACH_CONCUSSION_THRESHOLD;

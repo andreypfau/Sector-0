@@ -385,6 +385,7 @@ public final class Sector0AudioEngine {
 	private long prevListenerNs;
 	private boolean prevListenerCameraActive;
 	private boolean hasPrevListener;
+	private final MedicalAudioController medicalAudioController = new MedicalAudioController();
 	private SeatBinding lastLocalSeat;
 	private long lastImpactSoundMs = Long.MIN_VALUE;
 	private long lastCrewVoiceMs = Long.MIN_VALUE;
@@ -920,6 +921,7 @@ public final class Sector0AudioEngine {
 		if (soundManager == null) {
 			return;
 		}
+		medicalAudioController.tick(client, worldState, concussionAudioMixer.worldDuckGain());
 
 		long nowNs = System.nanoTime();
 		checkSeatTransition(soundManager);
@@ -1095,6 +1097,7 @@ public final class Sector0AudioEngine {
 		hasPrevListener = false;
 		lastMgSoundMsByVehicle.clear();
 		lastSmokeSoundMsByVehicle.clear();
+		medicalAudioController.clear();
 		lastReloadByVehicle.clear();
 		lastLrfByVehicle.clear();
 		lastExtFlagsByVehicle.clear();

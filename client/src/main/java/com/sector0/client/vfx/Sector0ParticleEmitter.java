@@ -24,6 +24,7 @@ import com.sector0.client.model.VehicleSpec.WheelSide;
 import com.sector0.client.model.VehicleSpec.WheeledChassisDef;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
+import com.sector0.client.protocol.Sector0Messages.CorpsePostMortemUpdate;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
@@ -48,6 +49,9 @@ import com.sector0.client.state.ClientWorldState.RecordedImpact;
 import com.sector0.client.state.ClientWorldState.UavClientEntity;
 import com.sector0.client.state.ClientWorldState.UavLauncherClientState;
 import com.sector0.client.state.DetachedTurretSim;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.UavAssetRegistry;
 import java.util.HashMap;
@@ -60,9 +64,15 @@ import java.util.Set;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.Identifier;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.PlayerModelType;
+import net.minecraft.world.entity.player.PlayerSkin;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -136,7 +146,7 @@ public final class Sector0ParticleEmitter {
 	private final ClientWorldState worldState;
 	private final VehicleAssetRegistry assets;
 	private final ShellCasingPool casingPool;
-	private final CorpseRagdollPool ragdollPool;
+	private final HumanoidRagdollSolver ragdollSolver;
 	private final MuzzleBlastPool muzzleBlastPool;
 	private final RagdollNpcManager ragdollNpcManager;
 	private final RadioClientState radioClientState;
@@ -155,37 +165,37 @@ public final class Sector0ParticleEmitter {
 		ClientWorldState worldState,
 		VehicleAssetRegistry assets,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool
+		HumanoidRagdollSolver ragdollSolver
 	) {
-		this(worldState, assets, casingPool, ragdollPool, new MuzzleBlastPool());
+		this(worldState, assets, casingPool, ragdollSolver, new MuzzleBlastPool());
 	}
 
 	public Sector0ParticleEmitter(
 		ClientWorldState worldState,
 		VehicleAssetRegistry assets,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool,
+		HumanoidRagdollSolver ragdollSolver,
 		MuzzleBlastPool muzzleBlastPool
 	) {
-		this(worldState, assets, casingPool, ragdollPool, muzzleBlastPool, null, null);
+		this(worldState, assets, casingPool, ragdollSolver, muzzleBlastPool, null, null);
 	}
 
 	public Sector0ParticleEmitter(
 		ClientWorldState worldState,
 		VehicleAssetRegistry assets,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool,
+		HumanoidRagdollSolver ragdollSolver,
 		MuzzleBlastPool muzzleBlastPool,
 		RagdollNpcManager ragdollNpcManager
 	) {
-		this(worldState, assets, casingPool, ragdollPool, muzzleBlastPool, ragdollNpcManager, null);
+		this(worldState, assets, casingPool, ragdollSolver, muzzleBlastPool, ragdollNpcManager, null);
 	}
 
 	public Sector0ParticleEmitter(
 		ClientWorldState worldState,
 		VehicleAssetRegistry assets,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool,
+		HumanoidRagdollSolver ragdollSolver,
 		MuzzleBlastPool muzzleBlastPool,
 		RagdollNpcManager ragdollNpcManager,
 		RadioClientState radioClientState
@@ -193,7 +203,7 @@ public final class Sector0ParticleEmitter {
 		this.worldState = Objects.requireNonNull(worldState, "worldState");
 		this.assets = Objects.requireNonNull(assets, "assets");
 		this.casingPool = Objects.requireNonNull(casingPool, "casingPool");
-		this.ragdollPool = Objects.requireNonNull(ragdollPool, "ragdollPool");
+		this.ragdollSolver = Objects.requireNonNull(ragdollSolver, "ragdollSolver");
 		this.muzzleBlastPool = Objects.requireNonNull(muzzleBlastPool, "muzzleBlastPool");
 		this.ragdollNpcManager = ragdollNpcManager;
 		this.radioClientState = radioClientState;
@@ -224,7 +234,25 @@ public final class Sector0ParticleEmitter {
 			handleBackblast(level, backblast);
 		}
 		for (CorpseRagdoll ragdoll : worldState.drainPendingRagdolls()) {
-			ragdollPool.spawn(ragdoll).ifPresent(worldState::addDecal);
+			Identifier skinTex = DefaultPlayerSkin.getDefaultTexture();
+			boolean slim = false;
+			Entity ent = level.getEntity(ragdoll.entityId());
+			if (ent instanceof AbstractClientPlayer acp) {
+				PlayerSkin skin = acp.getSkin();
+				if (skin != null) {
+					if (skin.body() != null && skin.body().texturePath() != null) {
+						skinTex = skin.body().texturePath();
+					}
+					slim = skin.model() == PlayerModelType.SLIM;
+				}
+			}
+			ragdollSolver.spawnCorpse(ragdoll, skinTex, slim).ifPresent(worldState::addDecal);
+		}
+		for (CorpsePostMortemUpdate upd : worldState.drainPendingCorpseUpdates()) {
+			ragdollSolver.applyPostMortemUpdate(upd);
+		}
+		if ((tickCounter % 3) == 0) {
+			emitMedicalVomitParticles(level, worldState);
 		}
 
 		tickActiveUavsAndLaunchers(level, solidQuery);
@@ -359,13 +387,14 @@ public final class Sector0ParticleEmitter {
 		prevDestroyedDecoMaskByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		lastTrackStampByKey.keySet().removeIf(key -> worldState.vehicle((int) (key >> 1)).isEmpty());
 
-		List<WorldObb> casingColliders = collectCasingSolidColliders(nowMs);
+		List<WorldObb> vehicleObbs = collectVehicleSolidColliders(nowMs);
+		List<WorldObb> casingColliders = collectCasingSolidColliders(vehicleObbs);
 		casingPool.step(TICK_DT_S, solidQuery, casingColliders);
-		ragdollPool.step(TICK_DT_S, solidQuery);
+		ragdollSolver.step(TICK_DT_S, solidQuery, vehicleObbs);
 	}
 
-	private List<WorldObb> collectCasingSolidColliders(long nowMs) {
-		if (casingPool.isEmpty()) {
+	private List<WorldObb> collectVehicleSolidColliders(long nowMs) {
+		if (casingPool.isEmpty() && ragdollSolver.isEmpty()) {
 			return List.of();
 		}
 		List<WorldObb> out = new ArrayList<>(24);
@@ -379,11 +408,20 @@ public final class Sector0ParticleEmitter {
 			} catch (RuntimeException ignored) {
 			}
 		}
+		return out;
+	}
+
+	private List<WorldObb> collectCasingSolidColliders(List<WorldObb> vehicleObbs) {
+		if (casingPool.isEmpty()) {
+			return List.of();
+		}
+		List<WorldObb> out = new ArrayList<>(vehicleObbs.size() + 16);
+		out.addAll(vehicleObbs);
 		if (ragdollNpcManager != null && !ragdollNpcManager.isEmpty()) {
 			ragdollNpcManager.collectCollisionObbs(out);
 		}
-		if (!ragdollPool.active().isEmpty()) {
-			ragdollPool.collectCollisionObbs(out);
+		if (!ragdollSolver.isEmpty()) {
+			ragdollSolver.collectCollisionObbs(out);
 		}
 		return out;
 	}
@@ -3490,6 +3528,62 @@ public final class Sector0ParticleEmitter {
 		h = ((h >>> ((h >>> 28) + 4)) ^ h) * 277803737;
 		h = h ^ (h >>> 22);
 		return (h & 0xFFFF) / 65535.0f;
+	}
+
+	private int lastLocalVomitSeq;
+	private int localVomitBurstTicks;
+
+	private void emitMedicalVomitParticles(ClientLevel level, ClientWorldState worldState) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && mc.player != null) {
+			MedicalDetailedState det = worldState.localDetailedMedical().orElse(null);
+			if (det != null) {
+				if (det.vomitEventSeq() != lastLocalVomitSeq) {
+					lastLocalVomitSeq = det.vomitEventSeq();
+					localVomitBurstTicks = 10;
+				}
+				if (localVomitBurstTicks > 0) {
+					localVomitBurstTicks--;
+					spawnVomitBurst(mc.player);
+				}
+			}
+		}
+		int localId = (mc != null && mc.player != null) ? mc.player.getId() : Integer.MIN_VALUE;
+		for (PeerMedicalVisualSync peer : worldState.peerMedicalVisuals().values()) {
+			if (peer.entityId() == localId || peer.animKind() != MedicalClientState.ANIM_VOMIT_BEND) {
+				continue;
+			}
+			Entity ent = level.getEntity(peer.entityId());
+			if (ent != null) {
+				spawnVomitBurst(ent);
+			}
+		}
+	}
+
+	private void spawnVomitBurst(Entity ent) {
+		double yawRad = Math.toRadians(ent.getYRot());
+		double fwdX = -Math.sin(yawRad);
+		double fwdZ = Math.cos(yawRad);
+		double mx = ent.getX() + fwdX * 0.32;
+		double my = ent.getY() + 1.12;
+		double mz = ent.getZ() + fwdZ * 0.32;
+		for (int i = 0; i < 3; i++) {
+			float spreadX = (nextUnit() - 0.5f) * 0.35f;
+			float spreadZ = (nextUnit() - 0.5f) * 0.35f;
+			muzzleBlastPool.spawnBillboard(
+				mx, my, mz,
+				(float) (fwdX * 1.1) + spreadX,
+				-0.6f - nextUnit() * 0.8f,
+				(float) (fwdZ * 1.1) + spreadZ,
+				1.2f, -3.5f,
+				0.07f, 0.14f,
+				(nextUnit() - 0.5f) * 2.0f,
+				0x7A8C38, 0x556426,
+				0.82f, false, false,
+				SpriteKind.SMOKE,
+				0.55f + nextUnit() * 0.25f
+			);
+		}
 	}
 
 	private static int lerpRgb(int c0, int c1, float t) {

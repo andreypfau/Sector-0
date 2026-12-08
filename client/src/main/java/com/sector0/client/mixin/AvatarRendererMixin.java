@@ -3,6 +3,9 @@ package com.sector0.client.mixin;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.VehicleCollisionHelper;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
@@ -65,12 +68,12 @@ public abstract class AvatarRendererMixin {
 			state.headItem.clear();
 		}
 
-		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack)
-			.filter(EquipmentAssetRegistry::isSector0ItemId)
-			.orElse(null);
-		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack)
-			.filter(EquipmentAssetRegistry::isSector0ItemId)
-			.orElse(null);
+		String rawRightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
+		String rawLeftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		String rightId = EquipmentAssetRegistry.isSector0ItemId(rawRightId) ? rawRightId : null;
+		String leftId = EquipmentAssetRegistry.isSector0ItemId(rawLeftId) ? rawLeftId : null;
+		boolean rightMed = MedicalAssetRegistry.isMedicalOrProvision(rawRightId);
+		boolean leftMed = MedicalAssetRegistry.isMedicalOrProvision(rawLeftId);
 
 		if (rightId == null && leftId == null) {
 			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
@@ -85,6 +88,32 @@ public abstract class AvatarRendererMixin {
 				} else {
 					leftId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
 				}
+			}
+		}
+
+		PeerMedicalVisualSync peerMed = Sector0ClientMod.worldState().peerMedicalVisual(avatar.getId()).orElse(null);
+		boolean peerAnimActive = peerMed != null && peerMed.animKind() != MedicalClientState.ANIM_NONE;
+		boolean peerBackpackMed = peerAnimActive && !rightMed && !leftMed
+			&& rightId == null && leftId == null
+			&& MedicalAssetRegistry.isMedicalOrProvision(peerMed.heldItemId());
+		if (rightMed || leftMed || peerAnimActive) {
+			int anim = peerMed != null ? peerMed.animKind() : MedicalClientState.ANIM_NONE;
+			HumanoidModel.ArmPose medPose = switch (anim) {
+				case MedicalClientState.ANIM_SELF_EAT_DRINK, MedicalClientState.ANIM_SELF_PILLS -> HumanoidModel.ArmPose.TOOT_HORN;
+				case MedicalClientState.ANIM_SELF_BANDAGE, MedicalClientState.ANIM_SELF_SURGERY,
+					MedicalClientState.ANIM_SELF_INJECT, MedicalClientState.ANIM_TREAT_ALLY_KNEEL -> HumanoidModel.ArmPose.CROSSBOW_HOLD;
+				default -> HumanoidModel.ArmPose.ITEM;
+			};
+			if (rightMed || (peerBackpackMed && state.mainArm == HumanoidArm.RIGHT)) {
+				state.rightHandItemState.clear();
+				state.rightArmPose = medPose;
+			}
+			if (leftMed || (peerBackpackMed && state.mainArm == HumanoidArm.LEFT)) {
+				state.leftHandItemState.clear();
+				state.leftArmPose = medPose;
+			}
+			if (anim == MedicalClientState.ANIM_TREAT_ALLY_KNEEL || anim == MedicalClientState.ANIM_VOMIT_BEND) {
+				state.isCrouching = true;
 			}
 		}
 
@@ -117,9 +146,9 @@ public abstract class AvatarRendererMixin {
 			state.leftHandItemState.clear();
 			state.leftArmPose = sector0$resolveSingleHandArmPose(leftId, avatar.getId(), isLocal, tx, peerUav);
 		}
-		if (leftId == null && rightId != null && state.rightArmPose == HumanoidModel.ArmPose.CROSSBOW_HOLD) {
+		if (leftId == null && !leftMed && rightId != null && state.rightArmPose == HumanoidModel.ArmPose.CROSSBOW_HOLD) {
 			state.leftArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
-		} else if (rightId == null && leftId != null && state.leftArmPose == HumanoidModel.ArmPose.CROSSBOW_HOLD) {
+		} else if (rightId == null && !rightMed && leftId != null && state.leftArmPose == HumanoidModel.ArmPose.CROSSBOW_HOLD) {
 			state.rightArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
 		}
 	}

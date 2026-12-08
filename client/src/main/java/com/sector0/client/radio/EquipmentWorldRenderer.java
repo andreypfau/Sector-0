@@ -4,6 +4,12 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalAssetRegistry.MedicalModelAssets;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.medical.MedicalPoseAnimator;
+import com.sector0.client.medical.MedicalPoseAnimator.FirstPersonHandOffset;
+import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
 import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.model.OrdnanceAssetRegistry;
@@ -11,8 +17,12 @@ import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceAssets;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec.CabRadioDef;
 import com.sector0.client.model.VehicleSpec.CabRadioStyle;
+import com.sector0.client.protocol.Sector0Messages.BodyZone;
+import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
@@ -790,13 +800,13 @@ public final class EquipmentWorldRenderer {
 		}
 		ItemStack mainStack = fph.mainHandItem == null ? ItemStack.EMPTY : fph.mainHandItem;
 		ItemStack offStack = fph.offHandItem == null ? ItemStack.EMPTY : fph.offHandItem;
-		String mainId = EquipmentAssetRegistry.resolveHeldItemId(mainStack)
-			.filter(EquipmentAssetRegistry::isSector0ItemId)
-			.orElse(null);
-		String offId = EquipmentAssetRegistry.resolveHeldItemId(offStack)
-			.filter(EquipmentAssetRegistry::isSector0ItemId)
-			.orElse(null);
-		if (mainId == null && offId == null) {
+		String rawMainId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
+		String rawOffId = EquipmentAssetRegistry.resolveHeldItemId(offStack).orElse(null);
+		String mainId = EquipmentAssetRegistry.isSector0ItemId(rawMainId) ? rawMainId : null;
+		String offId = EquipmentAssetRegistry.isSector0ItemId(rawOffId) ? rawOffId : null;
+		boolean hasMedMain = MedicalAssetRegistry.isMedicalOrProvision(rawMainId);
+		boolean hasMedOff = MedicalAssetRegistry.isMedicalOrProvision(rawOffId);
+		if (mainId == null && offId == null && !hasMedMain && !hasMedOff) {
 			vanillaRenderer.submitHandsWithItems(partialTicks, poseStack, collector, playerState, fph);
 			return;
 		}
@@ -831,28 +841,42 @@ public final class EquipmentWorldRenderer {
 			return;
 		}
 
-		if (mainId != null && (fph.handRenderSelection == null || fph.handRenderSelection.renderMainHand)) {
+		if (fph.handRenderSelection == null || fph.handRenderSelection.renderMainHand) {
 			float equipProgress = 1.0f - Mth.lerp(partialTicks, fph.oldMainHandHeight, fph.mainHandHeight);
-			float swing = fph.attackHand == InteractionHand.MAIN_HAND ? avatarState.swingAnimation : 0.0f;
-			submitFirstPersonSingleHandItem(
-				mainId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				avatarState.mainArm, equipProgress, swing, nowMs
-			);
+			if (mainId != null) {
+				float swing = fph.attackHand == InteractionHand.MAIN_HAND ? avatarState.swingAnimation : 0.0f;
+				submitFirstPersonSingleHandItem(
+					mainId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+					avatarState.mainArm, equipProgress, swing, nowMs
+				);
+			} else if (hasMedMain) {
+				submitFirstPersonMedicalHand(
+					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+					avatarState.mainArm, rawMainId, equipProgress, nowMs
+				);
+			}
 		}
-		if (offId != null && (fph.handRenderSelection == null || fph.handRenderSelection.renderOffHand)) {
+		if (fph.handRenderSelection == null || fph.handRenderSelection.renderOffHand) {
 			float equipProgress = 1.0f - Mth.lerp(partialTicks, fph.oldOffHandHeight, fph.offHandHeight);
-			float swing = fph.attackHand == InteractionHand.OFF_HAND ? avatarState.swingAnimation : 0.0f;
-			submitFirstPersonSingleHandItem(
-				offId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				avatarState.mainArm.getOpposite(), equipProgress, swing, nowMs
-			);
+			if (offId != null) {
+				float swing = fph.attackHand == InteractionHand.OFF_HAND ? avatarState.swingAnimation : 0.0f;
+				submitFirstPersonSingleHandItem(
+					offId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+					avatarState.mainArm.getOpposite(), equipProgress, swing, nowMs
+				);
+			} else if (hasMedOff) {
+				submitFirstPersonMedicalHand(
+					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+					avatarState.mainArm.getOpposite(), rawOffId, equipProgress, nowMs
+				);
+			}
 		}
 		poseStack.popPose();
 
-		// Preserve vanilla rendering ONLY for an opposite hand holding a non-Sector-0 item.
-		boolean needVanillaMain = mainId == null && !mainStack.isEmpty()
+		// Preserve vanilla rendering ONLY for an opposite hand holding an unrelated non-Sector-0/non-medical item.
+		boolean needVanillaMain = mainId == null && !hasMedMain && !mainStack.isEmpty()
 			&& (fph.handRenderSelection == null || fph.handRenderSelection.renderMainHand);
-		boolean needVanillaOff = offId == null && !offStack.isEmpty()
+		boolean needVanillaOff = offId == null && !hasMedOff && !offStack.isEmpty()
 			&& (fph.handRenderSelection == null || fph.handRenderSelection.renderOffHand);
 		if (needVanillaMain || needVanillaOff) {
 			HandRenderSelection saved = fph.handRenderSelection;
@@ -1250,6 +1274,9 @@ public final class EquipmentWorldRenderer {
 		if (model == null || state == null || state.isInvisible) {
 			return;
 		}
+		// Render persistent 3D body dressings (plaster, bandage wrap, tourniquet, splint, tamponade) on limbs/torso.
+		submitThirdPersonBodyDressings(model, poseStack, collector, packedLight, state);
+
 		int localId = resolveLocalPlayerId();
 		boolean isLocal = state.id == localId;
 		PeerUavVisualEntry peerUav = worldState != null ? worldState.peerUavVisual(state.id).orElse(null) : null;
@@ -1265,12 +1292,10 @@ public final class EquipmentWorldRenderer {
 			submitThirdPersonHeadGoggles(model, poseStack, collector, packedLight, state.id, gogglesLowered);
 		}
 
-		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack)
-			.filter(EquipmentAssetRegistry::isSector0ItemId)
-			.orElse(null);
-		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack)
-			.filter(EquipmentAssetRegistry::isSector0ItemId)
-			.orElse(null);
+		String rawRightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
+		String rawLeftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		String rightId = EquipmentAssetRegistry.isSector0ItemId(rawRightId) ? rawRightId : null;
+		String leftId = EquipmentAssetRegistry.isSector0ItemId(rawLeftId) ? rawLeftId : null;
 		PeerRadioVisual peerRadio = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
 
 		if (rightId == null && leftId == null) {
@@ -1300,6 +1325,24 @@ public final class EquipmentWorldRenderer {
 				twoHandedId, model, poseStack, collector, packedLight, isLocal, peerUav
 			);
 			return;
+		}
+
+		PeerMedicalVisualSync peerMed = worldState != null
+			? worldState.peerMedicalVisual(state.id).orElse(null)
+			: Sector0ClientMod.worldState().peerMedicalVisual(state.id).orElse(null);
+		int peerAnim = peerMed != null ? peerMed.animKind() : MedicalClientState.ANIM_NONE;
+		boolean renderedRightMed = rightId == null && MedicalAssetRegistry.isMedicalOrProvision(rawRightId);
+		boolean renderedLeftMed = leftId == null && MedicalAssetRegistry.isMedicalOrProvision(rawLeftId);
+		if (renderedRightMed) {
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.RIGHT, rawRightId, peerAnim, nowMs);
+		}
+		if (renderedLeftMed) {
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, HumanoidArm.LEFT, rawLeftId, peerAnim, nowMs);
+		}
+		if (!renderedRightMed && !renderedLeftMed && rightId == null && leftId == null
+			&& peerAnim != MedicalClientState.ANIM_NONE
+			&& MedicalAssetRegistry.isMedicalOrProvision(peerMed.heldItemId())) {
+			submitThirdPersonMedicalItem(model, poseStack, collector, packedLight, state, state.mainArm, peerMed.heldItemId(), peerAnim, nowMs);
 		}
 
 		if (rightId != null) {
@@ -1528,6 +1571,246 @@ public final class EquipmentWorldRenderer {
 			}
 		}
 		poseStack.popPose();
+	}
+
+	private static void submitFirstPersonMedicalHand(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		HumanoidArm arm,
+		String itemId,
+		float equipProgress,
+		long nowMs
+	) {
+		MedicalModelAssets med = Sector0ClientMod.medicalAssetRegistry().tryGetByItemId(itemId).orElse(null);
+		if (med == null) {
+			return;
+		}
+		ProvisionLoopController prov = Sector0ClientMod.provisionLoopController();
+		boolean activeProv = prov.isActive() && itemId.equals(prov.itemId());
+		boolean isDrink = MedicalAssetRegistry.ID_WATER_BOTTLE.equals(itemId)
+			|| MedicalAssetRegistry.ID_CANTEEN_WATER.equals(itemId)
+			|| MedicalAssetRegistry.ID_ENERGY_DRINK.equals(itemId);
+		FirstPersonHandOffset off = activeProv
+			? MedicalPoseAnimator.computeFirstPersonProvisionOffset(prov.phase(), prov.phaseTimeS(), isDrink)
+			: FirstPersonHandOffset.ZERO;
+		String clipName = activeProv ? prov.activeClipName() : "idle";
+		float animTime = activeProv ? prov.phaseTimeS() : ((nowMs & 0xFFFFFL) * 0.001f);
+		Map<String, BoneMotion> motions = med.animations().sampleAll(clipName, animTime);
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
+
+		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+		poseStack.pushPose();
+		poseStack.translate(
+			sideSign * (0.36f + off.dx()),
+			-0.46f - equipProgress * 0.55f + off.dy(),
+			-0.62f + off.dz()
+		);
+		poseStack.rotateDegrees(Axis.YP, sideSign * -18.0f + 180.0f + off.yawDeg());
+		poseStack.rotateDegrees(Axis.XP, 10.0f + off.pitchDeg());
+		poseStack.rotateDegrees(Axis.ZP, sideSign * -6.0f + off.rollDeg());
+		poseStack.scale(0.90f, 0.90f, 0.90f);
+		submitMedicalGeoModel(poseStack, collector, med, boneMats, packedLight);
+		poseStack.popPose();
+
+		// Render matching 1P bare sleeve forearm beneath held item
+		poseStack.pushPose();
+		poseStack.translate(sideSign * (0.54f + off.dx() * 0.6f), -0.62f - equipProgress * 0.55f + off.dy() * 0.6f, -0.58f + off.dz() * 0.6f);
+		poseStack.rotateDegrees(Axis.YP, sideSign * 42.0f);
+		poseStack.rotateDegrees(Axis.XP, -22.0f + off.pitchDeg() * 0.35f);
+		if (arm == HumanoidArm.RIGHT) {
+			avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
+		} else {
+			avatarRenderer.renderLeftHand(poseStack, collector, packedLight, skinTex, avatarState.showLeftSleeve);
+		}
+		poseStack.popPose();
+	}
+
+	private static void submitThirdPersonMedicalItem(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		AvatarRenderState state,
+		HumanoidArm arm,
+		String itemId,
+		int peerAnimKind,
+		long nowMs
+	) {
+		MedicalModelAssets med = Sector0ClientMod.medicalAssetRegistry().tryGetByItemId(itemId).orElse(null);
+		if (med == null) {
+			return;
+		}
+		float animTime = (nowMs & 0xFFFFFL) * 0.001f;
+		String clip = pickMedicalClip(med, itemId, peerAnimKind);
+		Map<String, BoneMotion> motions = med.animations().sampleAll(clip, animTime);
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
+		poseStack.pushPose();
+		model.translateToHand(state, arm, poseStack);
+		poseStack.rotateDegrees(Axis.XP, -90.0f);
+		poseStack.rotateDegrees(Axis.YP, 180.0f);
+		poseStack.translate((arm == HumanoidArm.LEFT ? -1.0f : 1.0f) / 16.0f, -0.04f, -0.58f);
+		poseStack.scale(0.85f, 0.85f, 0.85f);
+		submitMedicalGeoModel(poseStack, collector, med, boneMats, packedLight);
+		poseStack.popPose();
+	}
+
+	private static String pickMedicalClip(MedicalModelAssets med, String itemId, int peerAnimKind) {
+		if (peerAnimKind == MedicalClientState.ANIM_NONE) {
+			return "idle";
+		}
+		String preferred = switch (peerAnimKind) {
+			case MedicalClientState.ANIM_SELF_INJECT -> "uncap_inject";
+			case MedicalClientState.ANIM_SELF_EAT_DRINK ->
+				(MedicalAssetRegistry.ID_CANTEEN_WATER.equals(itemId) || MedicalAssetRegistry.ID_ENERGY_DRINK.equals(itemId))
+					? "drink"
+					: "eat";
+			case MedicalClientState.ANIM_SELF_PILLS -> "pop";
+			default -> "use";
+		};
+		return med.animations().findClip(preferred).isPresent() ? preferred : "idle";
+	}
+
+	private static void submitThirdPersonBodyDressings(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		AvatarRenderState state
+	) {
+		int[] masks = resolveZoneDressingMasks(state.id);
+		if (masks == null) {
+			return;
+		}
+		MedicalAssetRegistry reg = Sector0ClientMod.medicalAssetRegistry();
+		for (BodyZone zone : BodyZone.values()) {
+			int mask = masks[zone.wireTag()];
+			if (mask == 0) {
+				continue;
+			}
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_PLASTER, MedicalAssetRegistry.OVERLAY_PLASTER);
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_BANDAGE, MedicalAssetRegistry.OVERLAY_BANDAGE);
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TOURNIQUET, MedicalAssetRegistry.OVERLAY_TOURNIQUET);
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_SPLINT, MedicalAssetRegistry.OVERLAY_SPLINT);
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TAMPONADE, MedicalAssetRegistry.OVERLAY_TAMPONADE);
+		}
+	}
+
+	private static void submitLimbDressingBit(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		MedicalAssetRegistry reg,
+		BodyZone zone,
+		int mask,
+		int bit,
+		String overlayId
+	) {
+		if ((mask & bit) == 0) {
+			return;
+		}
+		MedicalModelAssets ov;
+		try {
+			ov = reg.getOverlay(overlayId);
+		} catch (RuntimeException ex) {
+			return;
+		}
+		Map<String, Matrix4f> boneMats = resolveEquipmentBones(ov.geo(), ov.unitsPerMeter(), Map.of());
+		poseStack.pushPose();
+		model.root().translateAndRotate(poseStack);
+		switch (zone) {
+			case HEAD -> {
+				model.head.translateAndRotate(poseStack);
+				poseStack.translate(0.0f, -0.25f, 0.0f);
+			}
+			case THORAX -> {
+				model.body.translateAndRotate(poseStack);
+				poseStack.translate(0.0f, 0.22f, 0.0f);
+			}
+			case STOMACH -> {
+				model.body.translateAndRotate(poseStack);
+				poseStack.translate(0.0f, 0.54f, 0.0f);
+			}
+			case LEFT_ARM -> {
+				model.leftArm.translateAndRotate(poseStack);
+				poseStack.translate(0.06f, 0.34f, 0.0f);
+			}
+			case RIGHT_ARM -> {
+				model.rightArm.translateAndRotate(poseStack);
+				poseStack.translate(-0.06f, 0.34f, 0.0f);
+			}
+			case LEFT_LEG -> {
+				model.leftLeg.translateAndRotate(poseStack);
+				poseStack.translate(0.0f, 0.34f, 0.0f);
+			}
+			case RIGHT_LEG -> {
+				model.rightLeg.translateAndRotate(poseStack);
+				poseStack.translate(0.0f, 0.34f, 0.0f);
+			}
+		}
+		poseStack.rotateDegrees(Axis.XP, 180.0f);
+		submitMedicalGeoModel(poseStack, collector, ov, boneMats, packedLight);
+		poseStack.popPose();
+	}
+
+	private static int[] resolveZoneDressingMasks(int entityId) {
+		var ws = Sector0ClientMod.worldState();
+		if (entityId == ws.localPlayerEntityId()) {
+			MedicalDetailedState det = ws.localDetailedMedical().orElse(null);
+			if (det != null) {
+				int[] masks = new int[7];
+				boolean any = false;
+				for (DetailedZoneEntry z : det.zones()) {
+					masks[z.zone().wireTag()] = z.dressingsMask();
+					if (z.dressingsMask() != 0) {
+						any = true;
+					}
+				}
+				return any ? masks : null;
+			}
+		}
+		PeerMedicalVisualSync peer = ws.peerMedicalVisual(entityId).orElse(null);
+		if (peer != null) {
+			int[] arr = peer.zoneDressings();
+			for (int m : arr) {
+				if (m != 0) {
+					return arr;
+				}
+			}
+		}
+		return null;
+	}
+
+	private static void submitMedicalGeoModel(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		MedicalModelAssets assets,
+		Map<String, Matrix4f> boneMats,
+		int packedLight
+	) {
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityCutoutCull(assets.textureId()),
+			(pose, vc) -> {
+				Matrix4f worldMat = new Matrix4f();
+				Matrix3f normMat = new Matrix3f();
+				Vector3f pos = new Vector3f();
+				Vector3f norm = new Vector3f();
+				for (GeoBone bone : assets.geo().bones()) {
+					Matrix4f bm = boneMats.get(bone.name());
+					if (bm == null || bone.quads().isEmpty()) {
+						continue;
+					}
+					worldMat.set(pose.pose()).mul(bm);
+					normMat.set(pose.normal()).mul(new Matrix3f(bm));
+					Sector0WorldRenderer.emitQuads(vc, bone.quads(), worldMat, normMat, packedLight, 0xFFFFFFFF, pos, norm);
+				}
+			}
+		);
 	}
 
 	/**

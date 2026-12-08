@@ -260,6 +260,39 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_i32(m.chunk_z);
             w.write_u8(m.radius);
         }
+        ClientMessage::MedicalSessionRequest(m) => {
+            w.write_u8(0x28);
+            w.write_u8(validate_tag_max("action", m.action, 3)?);
+            w.write_u8(validate_tag_max("target_kind", m.target_kind, 2)?);
+            w.write_u32(m.target_id);
+            w.write_u8(m.zone as u8);
+            w.write_u8(m.wound_id);
+            w.write_u8(validate_tag_max("item_slot", m.item_slot, 35)?);
+            w.write_str_max("item_id", &m.item_id, MAX_MED_ITEM_ID_LEN)?;
+        }
+        ClientMessage::MedicalActionCommit(m) => {
+            w.write_u8(0x29);
+            w.write_u32(m.session_id);
+            w.write_u8(validate_tag_max("step_kind", m.step_kind, 11)?);
+            w.write_u8(m.step_index);
+            w.write_u8(m.param_u8);
+            w.write_u8(m.zone as u8);
+            w.write_u8(m.wound_id);
+        }
+        ClientMessage::ProvisionConsumeAction(m) => {
+            w.write_u8(0x2A);
+            w.write_u8(validate_tag_max("action", m.action, 2)?);
+            w.write_u8(validate_tag_max("item_slot", m.item_slot, 35)?);
+            w.write_str_max("item_id", &m.item_id, MAX_MED_ITEM_ID_LEN)?;
+        }
+        ClientMessage::MedicalInspectQuery(m) => {
+            w.write_u8(0x2B);
+            w.write_u8(validate_tag_max("target_kind", m.target_kind, 2)?);
+            w.write_u32(m.target_id);
+        }
+        ClientMessage::MedicalRespawnRequest => {
+            w.write_u8(0x2C);
+        }
     }
     w.finish()
 }
@@ -469,6 +502,33 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
                 radius: r.read_u8()?,
             })
         }
+        0x28 => ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+            action: validate_tag_max("action", r.read_u8()?, 3)?,
+            target_kind: validate_tag_max("target_kind", r.read_u8()?, 2)?,
+            target_id: r.read_u32()?,
+            zone: BodyZone::try_from(r.read_u8()?)?,
+            wound_id: r.read_u8()?,
+            item_slot: validate_tag_max("item_slot", r.read_u8()?, 35)?,
+            item_id: r.read_str_max("item_id", MAX_MED_ITEM_ID_LEN)?,
+        }),
+        0x29 => ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
+            session_id: r.read_u32()?,
+            step_kind: validate_tag_max("step_kind", r.read_u8()?, 11)?,
+            step_index: r.read_u8()?,
+            param_u8: r.read_u8()?,
+            zone: BodyZone::try_from(r.read_u8()?)?,
+            wound_id: r.read_u8()?,
+        }),
+        0x2A => ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
+            action: validate_tag_max("action", r.read_u8()?, 2)?,
+            item_slot: validate_tag_max("item_slot", r.read_u8()?, 35)?,
+            item_id: r.read_str_max("item_id", MAX_MED_ITEM_ID_LEN)?,
+        }),
+        0x2B => ClientMessage::MedicalInspectQuery(MedicalInspectQueryMsg {
+            target_kind: validate_tag_max("target_kind", r.read_u8()?, 2)?,
+            target_id: r.read_u32()?,
+        }),
+        0x2C => ClientMessage::MedicalRespawnRequest,
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
     r.finish()?;
@@ -848,6 +908,44 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(0x26);
             encode_peer_uav_visual_sync(&mut w, m)?;
         }
+        ServerMessage::MedicalDetailedState(m) => {
+            w.write_u8(0x28);
+            encode_medical_detailed_state(&mut w, m)?;
+        }
+        ServerMessage::MedicalInspectSnapshot(m) => {
+            w.write_u8(0x29);
+            encode_medical_inspect_snapshot(&mut w, m)?;
+        }
+        ServerMessage::MedicalSessionAck(m) => {
+            w.write_u8(0x2A);
+            w.write_u32(m.session_id);
+            w.write_u8(validate_tag_max("status", m.status, 7)?);
+            w.write_u8(m.required_steps);
+            w.write_u8(m.completed_steps);
+        }
+        ServerMessage::PeerMedicalVisualSync(m) => {
+            w.write_u8(0x2B);
+            w.write_u32(m.entity_id);
+            w.write_u8(validate_tag_max("anim_kind", m.anim_kind, 7)?);
+            w.write_str_max("held_item_id", &m.held_item_id, MAX_MED_ITEM_ID_LEN)?;
+            w.write_u8(validate_tag_max("target_kind", m.target_kind, 2)?);
+            w.write_u32(m.target_id);
+            for d in m.zone_dressings {
+                w.write_u8(d);
+            }
+            w.write_u8(validate_tag_max("posture", m.posture, 2)?);
+            w.write_vec3_f32("knockdown_impulse", m.knockdown_impulse)?;
+            w.write_u16(m.event_seq);
+        }
+        ServerMessage::CorpsePostMortemUpdate(m) => {
+            w.write_u8(0x2C);
+            w.write_u32(m.corpse_id);
+            w.write_u32(m.owner_entity_id);
+            w.write_u8(m.posture as u8);
+            w.write_u8(m.destroyed_zones_mask);
+            w.write_vec3_f32("impulse", m.impulse)?;
+            w.write_u16(m.event_seq);
+        }
     }
     w.finish()
 }
@@ -1113,6 +1211,52 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
         }),
         0x25 => ServerMessage::EwJammerRadioSync(decode_ew_jammer_radio_sync(&mut r)?),
         0x26 => ServerMessage::PeerUavVisualSync(decode_peer_uav_visual_sync(&mut r)?),
+        0x28 => ServerMessage::MedicalDetailedState(decode_medical_detailed_state(&mut r)?),
+        0x29 => ServerMessage::MedicalInspectSnapshot(decode_medical_inspect_snapshot(&mut r)?),
+        0x2A => ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+            session_id: r.read_u32()?,
+            status: validate_tag_max("status", r.read_u8()?, 7)?,
+            required_steps: r.read_u8()?,
+            completed_steps: r.read_u8()?,
+        }),
+        0x2B => {
+            let entity_id = r.read_u32()?;
+            let anim_kind = validate_tag_max("anim_kind", r.read_u8()?, 7)?;
+            let held_item_id = r.read_str_max("held_item_id", MAX_MED_ITEM_ID_LEN)?;
+            let target_kind = validate_tag_max("target_kind", r.read_u8()?, 2)?;
+            let target_id = r.read_u32()?;
+            let zone_dressings = [
+                r.read_u8()?,
+                r.read_u8()?,
+                r.read_u8()?,
+                r.read_u8()?,
+                r.read_u8()?,
+                r.read_u8()?,
+                r.read_u8()?,
+            ];
+            let posture = validate_tag_max("posture", r.read_u8()?, 2)?;
+            let knockdown_impulse = r.read_vec3_f32("knockdown_impulse")?;
+            let event_seq = r.read_u16()?;
+            ServerMessage::PeerMedicalVisualSync(PeerMedicalVisualSyncMsg {
+                entity_id,
+                anim_kind,
+                held_item_id,
+                target_kind,
+                target_id,
+                zone_dressings,
+                posture,
+                knockdown_impulse,
+                event_seq,
+            })
+        }
+        0x2C => ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+            corpse_id: r.read_u32()?,
+            owner_entity_id: r.read_u32()?,
+            posture: NpcPosture::try_from(r.read_u8()?)?,
+            destroyed_zones_mask: r.read_u8()?,
+            impulse: r.read_vec3_f32("impulse")?,
+            event_seq: r.read_u16()?,
+        }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
     r.finish()?;
@@ -2187,6 +2331,250 @@ fn decode_ragdoll_npc_batch(r: &mut Reader<'_>) -> Result<RagdollNpcBatchMsg, Pr
         });
     }
     Ok(RagdollNpcBatchMsg { npcs })
+}
+
+fn encode_detailed_zones(
+    w: &mut Writer,
+    zones: &[DetailedZoneEntry; 7],
+) -> Result<(), ProtocolError> {
+    for z in zones {
+        w.write_u8(z.zone as u8);
+        w.write_f32("hp", z.hp)?;
+        w.write_f32("max_hp_cap", z.max_hp_cap)?;
+        w.write_f32("base_max_hp", z.base_max_hp)?;
+        w.write_u8(z.dressings_mask);
+        w.write_slice_u8("wounds", &z.wounds, MAX_WOUNDS_PER_ZONE, |w, wound| {
+            w.write_u8(wound.wound_id);
+            w.write_u8(validate_tag_max("wound_kind", wound.kind, 4)?);
+            w.write_f32(
+                "severity_01",
+                validate_unit_progress("severity_01", wound.severity_01)?,
+            )?;
+            w.write_u8(validate_tag_max("surface_side", wound.surface_side, 3)?);
+            w.write_f32(
+                "surface_u",
+                validate_unit_progress("surface_u", wound.surface_u)?,
+            )?;
+            w.write_f32(
+                "surface_v",
+                validate_unit_progress("surface_v", wound.surface_v)?,
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn decode_detailed_zones(r: &mut Reader<'_>) -> Result<[DetailedZoneEntry; 7], ProtocolError> {
+    let mut vec = Vec::with_capacity(7);
+    for _ in 0..7 {
+        let zone = BodyZone::try_from(r.read_u8()?)?;
+        let hp = r.read_f32("hp")?;
+        let max_hp_cap = r.read_f32("max_hp_cap")?;
+        let base_max_hp = r.read_f32("base_max_hp")?;
+        let dressings_mask = r.read_u8()?;
+        let wounds = r.read_vec_u8("wounds", MAX_WOUNDS_PER_ZONE, |r| {
+            Ok(WoundWireEntry {
+                wound_id: r.read_u8()?,
+                kind: validate_tag_max("wound_kind", r.read_u8()?, 4)?,
+                severity_01: validate_unit_progress("severity_01", r.read_f32("severity_01")?)?,
+                surface_side: validate_tag_max("surface_side", r.read_u8()?, 3)?,
+                surface_u: validate_unit_progress("surface_u", r.read_f32("surface_u")?)?,
+                surface_v: validate_unit_progress("surface_v", r.read_f32("surface_v")?)?,
+            })
+        })?;
+        vec.push(DetailedZoneEntry {
+            zone,
+            hp,
+            max_hp_cap,
+            base_max_hp,
+            dressings_mask,
+            wounds,
+        });
+    }
+    vec.try_into().map_err(|_| ProtocolError::UnexpectedEof)
+}
+
+fn encode_medical_detailed_state(
+    w: &mut Writer,
+    m: &MedicalDetailedStateMsg,
+) -> Result<(), ProtocolError> {
+    w.write_u32(m.entity_id);
+    w.write_u8(m.life_state as u8);
+    w.write_f32(
+        "bleedout_s",
+        validate_non_negative("bleedout_s", m.bleedout_s)?,
+    )?;
+    w.write_f32(
+        "death_elapsed_s",
+        validate_non_negative("death_elapsed_s", m.death_elapsed_s)?,
+    )?;
+    w.write_u8(validate_tag_max("posture", m.posture, 2)?);
+    w.write_vec3_f32("knockdown_impulse", m.knockdown_impulse)?;
+    w.write_f32("energy", validate_non_negative("energy", m.energy)?)?;
+    w.write_f32(
+        "hydration",
+        validate_non_negative("hydration", m.hydration)?,
+    )?;
+    w.write_f32("pain_01", validate_unit_progress("pain_01", m.pain_01)?)?;
+    w.write_f32(
+        "effective_pain_01",
+        validate_unit_progress("effective_pain_01", m.effective_pain_01)?,
+    )?;
+    w.write_f32(
+        "painkiller_s",
+        validate_non_negative("painkiller_s", m.painkiller_s)?,
+    )?;
+    w.write_f32(
+        "painkiller_strength",
+        validate_unit_progress("painkiller_strength", m.painkiller_strength)?,
+    )?;
+    w.write_f32(
+        "toxicity_01",
+        validate_non_negative("toxicity_01", m.toxicity_01)?,
+    )?;
+    w.write_f32(
+        "nausea_01",
+        validate_unit_progress("nausea_01", m.nausea_01)?,
+    )?;
+    w.write_f32(
+        "adrenaline_s",
+        validate_non_negative("adrenaline_s", m.adrenaline_s)?,
+    )?;
+    w.write_u16(m.vomit_event_seq);
+    w.write_u16(m.cough_event_seq);
+    w.write_u8(validate_tag_max("limp_mode", m.limp_mode, 3)?);
+    w.write_f32(
+        "movement_speed_mult",
+        validate_non_negative("movement_speed_mult", m.movement_speed_mult)?,
+    )?;
+    w.write_f32(
+        "aim_sway_mult",
+        validate_non_negative("aim_sway_mult", m.weapon_mods.aim_sway_mult)?,
+    )?;
+    w.write_f32(
+        "recoil_mult",
+        validate_non_negative("recoil_mult", m.weapon_mods.recoil_mult)?,
+    )?;
+    w.write_f32(
+        "ads_speed_mult",
+        validate_non_negative("ads_speed_mult", m.weapon_mods.ads_speed_mult)?,
+    )?;
+    w.write_f32(
+        "reload_speed_mult",
+        validate_non_negative("reload_speed_mult", m.weapon_mods.reload_speed_mult)?,
+    )?;
+    w.write_f32(
+        "med_procedure_speed_mult",
+        validate_non_negative(
+            "med_procedure_speed_mult",
+            m.weapon_mods.med_procedure_speed_mult,
+        )?,
+    )?;
+    w.write_u8(validate_tag_max(
+        "impaired_arm_flags",
+        m.weapon_mods.impaired_arm_flags,
+        3,
+    )?);
+    encode_detailed_zones(w, &m.zones)
+}
+
+fn decode_medical_detailed_state(
+    r: &mut Reader<'_>,
+) -> Result<MedicalDetailedStateMsg, ProtocolError> {
+    let entity_id = r.read_u32()?;
+    let life_state = LifeStateKind::try_from(r.read_u8()?)?;
+    let bleedout_s = validate_non_negative("bleedout_s", r.read_f32("bleedout_s")?)?;
+    let death_elapsed_s = validate_non_negative("death_elapsed_s", r.read_f32("death_elapsed_s")?)?;
+    let posture = validate_tag_max("posture", r.read_u8()?, 2)?;
+    let knockdown_impulse = r.read_vec3_f32("knockdown_impulse")?;
+    let energy = validate_non_negative("energy", r.read_f32("energy")?)?;
+    let hydration = validate_non_negative("hydration", r.read_f32("hydration")?)?;
+    let pain_01 = validate_unit_progress("pain_01", r.read_f32("pain_01")?)?;
+    let effective_pain_01 =
+        validate_unit_progress("effective_pain_01", r.read_f32("effective_pain_01")?)?;
+    let painkiller_s = validate_non_negative("painkiller_s", r.read_f32("painkiller_s")?)?;
+    let painkiller_strength =
+        validate_unit_progress("painkiller_strength", r.read_f32("painkiller_strength")?)?;
+    let toxicity_01 = validate_non_negative("toxicity_01", r.read_f32("toxicity_01")?)?;
+    let nausea_01 = validate_unit_progress("nausea_01", r.read_f32("nausea_01")?)?;
+    let adrenaline_s = validate_non_negative("adrenaline_s", r.read_f32("adrenaline_s")?)?;
+    let vomit_event_seq = r.read_u16()?;
+    let cough_event_seq = r.read_u16()?;
+    let limp_mode = validate_tag_max("limp_mode", r.read_u8()?, 3)?;
+    let movement_speed_mult =
+        validate_non_negative("movement_speed_mult", r.read_f32("movement_speed_mult")?)?;
+    let weapon_mods = WeaponModsWire {
+        aim_sway_mult: validate_non_negative("aim_sway_mult", r.read_f32("aim_sway_mult")?)?,
+        recoil_mult: validate_non_negative("recoil_mult", r.read_f32("recoil_mult")?)?,
+        ads_speed_mult: validate_non_negative("ads_speed_mult", r.read_f32("ads_speed_mult")?)?,
+        reload_speed_mult: validate_non_negative(
+            "reload_speed_mult",
+            r.read_f32("reload_speed_mult")?,
+        )?,
+        med_procedure_speed_mult: validate_non_negative(
+            "med_procedure_speed_mult",
+            r.read_f32("med_procedure_speed_mult")?,
+        )?,
+        impaired_arm_flags: validate_tag_max("impaired_arm_flags", r.read_u8()?, 3)?,
+    };
+    let zones = decode_detailed_zones(r)?;
+    Ok(MedicalDetailedStateMsg {
+        entity_id,
+        life_state,
+        bleedout_s,
+        death_elapsed_s,
+        posture,
+        knockdown_impulse,
+        energy,
+        hydration,
+        pain_01,
+        effective_pain_01,
+        painkiller_s,
+        painkiller_strength,
+        toxicity_01,
+        nausea_01,
+        adrenaline_s,
+        vomit_event_seq,
+        cough_event_seq,
+        limp_mode,
+        movement_speed_mult,
+        weapon_mods,
+        zones,
+    })
+}
+
+fn encode_medical_inspect_snapshot(
+    w: &mut Writer,
+    m: &MedicalInspectSnapshotMsg,
+) -> Result<(), ProtocolError> {
+    w.write_u8(validate_tag_max("target_kind", m.target_kind, 2)?);
+    w.write_u32(m.target_id);
+    w.write_u8(m.life_state as u8);
+    w.write_f32(
+        "bleedout_s",
+        validate_non_negative("bleedout_s", m.bleedout_s)?,
+    )?;
+    w.write_f32("pain_01", validate_unit_progress("pain_01", m.pain_01)?)?;
+    w.write_f32(
+        "toxicity_01",
+        validate_non_negative("toxicity_01", m.toxicity_01)?,
+    )?;
+    encode_detailed_zones(w, &m.zones)
+}
+
+fn decode_medical_inspect_snapshot(
+    r: &mut Reader<'_>,
+) -> Result<MedicalInspectSnapshotMsg, ProtocolError> {
+    Ok(MedicalInspectSnapshotMsg {
+        target_kind: validate_tag_max("target_kind", r.read_u8()?, 2)?,
+        target_id: r.read_u32()?,
+        life_state: LifeStateKind::try_from(r.read_u8()?)?,
+        bleedout_s: validate_non_negative("bleedout_s", r.read_f32("bleedout_s")?)?,
+        pain_01: validate_unit_progress("pain_01", r.read_f32("pain_01")?)?,
+        toxicity_01: validate_non_negative("toxicity_01", r.read_f32("toxicity_01")?)?,
+        zones: decode_detailed_zones(r)?,
+    })
 }
 
 struct Writer {

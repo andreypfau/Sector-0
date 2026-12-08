@@ -39,7 +39,7 @@ use sector0_data::uav::{
     LauncherSpec, OrdnanceKind, OrdnanceSpec, PivotEntry, UavClass, UavHitZoneDestroyAction,
     UavSignalMode, UavSpec, parse_launcher_spec, parse_ordnance_spec, parse_uav_spec,
 };
-use sector0_medical::{BodyZone, LifeState};
+use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState};
 use sector0_protocol::limits::{MAX_FIBER_NODES, MAX_PEER_UAV_VISUALS, MAX_UAV_STATES};
 use sector0_protocol::messages::{
     BLAST_SOURCE_EXPLOSION, BLAST_SOURCE_GRENADE_BLAST, BLAST_SOURCE_RATO_LAUNCH,
@@ -1372,15 +1372,27 @@ fn apply_vehicle_ordnance_hit(
         detach_vehicle_turret(&mut target, veh_catalog, packets, sessions, seed);
     }
     if outcome.knocked_out_now || outcome.crew_blast_damage > 0.0 {
-        let dmg = outcome.crew_blast_damage.max(250.0);
+        let (dmg, cause, overpressure_kpa, blast_dist_m) = if outcome.crew_blast_damage > 0.0 {
+            (
+                outcome.crew_blast_damage.max(250.0),
+                DamageCause::Blast,
+                if outcome.detach_turret { 800.0 } else { 650.0 },
+                if outcome.detach_turret { 1.0 } else { 2.0 },
+            )
+        } else {
+            (250.0, DamageCause::VehicleInterior, 0.0, 10.0)
+        };
         let impulse = (seg_dir.as_vec3() * 4.0 + Vec3::Y * 3.0).to_array();
         for (pe, _, occ) in seated_players {
             if occ.vehicle_entity == v_ent {
                 med_damage.write(PlayerMedicalDamageEvent {
                     player: pe,
-                    zone: BodyZone::Thorax,
+                    hit: AnatomicalHit::default_for(BodyZone::Thorax),
                     damage: dmg,
-                    is_explosive: true,
+                    cause,
+                    caliber_mm: shell.caliber_mm,
+                    overpressure_kpa,
+                    blast_dist_m,
                     impulse,
                 });
             }
@@ -5408,8 +5420,10 @@ fn uav_post_tick_sync(
     for (pe, owner, tf, occ, med, _, _, _, has_marker) in &players {
         alive_entities.insert(pe);
         let cur_hp: f32 = med.map_or(0.0, |m| m.0.zones.iter().map(|z| z.hp).sum());
+        // Acute non-event trauma (fall >= 16 HP, blacked-leg sprint >= 2.5 HP) detaches camera;
+        // passive bleed/starvation trickle (<= ~0.13 HP/tick) must not lock injured pilots out of camera.
         if let Some(prev) = prev_hps.0.insert(pe, cur_hp)
-            && cur_hp + 1e-4 < prev
+            && cur_hp + 1.0 <= prev
         {
             damaged_players.insert(pe);
         }

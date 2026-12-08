@@ -164,7 +164,8 @@ public final class Sector0Messages {
 	public enum DismembermentKind implements WireTagged {
 		INTACT_RAGDOLL(0),
 		ZONE_DESTROYED(1),
-		FULL_BLAST_SCATTER(2);
+		FULL_BLAST_SCATTER(2),
+		CRUSHED(3);
 
 		private final int wireTag;
 
@@ -386,7 +387,8 @@ public final class Sector0Messages {
 		UavLauncherInteract, UavLaunchOrder, UavCommand, ThrowGrenade, UavEquipmentAction,
 		FpvControlInput, UavGimbalControl, UavPayloadDrop, UavCameraSwitch,
 		StrategicViewCenter,
-		RadioDeviceControl, RadioPttState, EwJammerConfig, EwJammerMountAction, RadioUdpAuthRequest {
+		RadioDeviceControl, RadioPttState, EwJammerConfig, EwJammerMountAction, RadioUdpAuthRequest,
+		MedicalSessionRequest, MedicalActionCommit, ProvisionConsumeAction, MedicalInspectQuery, MedicalRespawnRequest {
 	}
 
 	public record VehicleInput(
@@ -673,6 +675,53 @@ public final class Sector0Messages {
 	public record StrategicViewCenter(boolean active, int chunkX, int chunkZ, int radius) implements ClientMessage {
 	}
 
+	public record MedicalSessionRequest(
+		int action,
+		int targetKind,
+		int targetId,
+		BodyZone zone,
+		int woundId,
+		int itemSlot,
+		String itemId
+	) implements ClientMessage {
+		public MedicalSessionRequest {
+			Objects.requireNonNull(zone, "zone");
+			Objects.requireNonNull(itemId, "itemId");
+		}
+	}
+
+	public record MedicalActionCommit(
+		int sessionId,
+		int stepKind,
+		int stepIndex,
+		int paramU8,
+		BodyZone zone,
+		int woundId
+	) implements ClientMessage {
+		public MedicalActionCommit {
+			Objects.requireNonNull(zone, "zone");
+		}
+	}
+
+	public record ProvisionConsumeAction(
+		int action,
+		int itemSlot,
+		String itemId
+	) implements ClientMessage {
+		public ProvisionConsumeAction {
+			Objects.requireNonNull(itemId, "itemId");
+		}
+	}
+
+	public record MedicalInspectQuery(
+		int targetKind,
+		int targetId
+	) implements ClientMessage {
+	}
+
+	public record MedicalRespawnRequest() implements ClientMessage {
+	}
+
 	public sealed interface ServerMessage permits
 		VehicleSpawn, VehicleDespawn, VehicleState, ProjectileSpawn, ProjectileImpact,
 		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy,
@@ -683,7 +732,8 @@ public final class Sector0Messages {
 		BlastWaveEvent, GrenadeEvent, UavDropProjectile, FpvLinkTelemetry,
 		FuelFirePatchSync, FiberFilamentSync,
 		RadioUdpSession, RadioStateSync, RadioSpectrumSnapshot, RadioScanResult, EwJammerRadioSync,
-		PeerUavVisualSync {
+		PeerUavVisualSync,
+		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, PeerMedicalVisualSync, CorpsePostMortemUpdate {
 	}
 
 	public record VehicleSpawn(
@@ -2801,6 +2851,210 @@ public final class Sector0Messages {
 	public record PeerUavVisualSync(List<PeerUavVisualEntry> peers) implements ServerMessage {
 		public PeerUavVisualSync {
 			peers = List.copyOf(Objects.requireNonNull(peers, "peers"));
+		}
+	}
+
+	public record WoundWireEntry(
+		int woundId,
+		int kind,
+		float severity01,
+		int surfaceSide,
+		float surfaceU,
+		float surfaceV
+	) {
+	}
+
+	public record DetailedZoneEntry(
+		BodyZone zone,
+		float hp,
+		float maxHpCap,
+		float baseMaxHp,
+		int dressingsMask,
+		List<WoundWireEntry> wounds
+	) {
+		public DetailedZoneEntry {
+			Objects.requireNonNull(zone, "zone");
+			wounds = List.copyOf(Objects.requireNonNull(wounds, "wounds"));
+		}
+	}
+
+	public record WeaponModsWire(
+		float aimSwayMult,
+		float recoilMult,
+		float adsSpeedMult,
+		float reloadSpeedMult,
+		float medProcedureSpeedMult,
+		int impairedArmFlags
+	) {
+	}
+
+	public record MedicalDetailedState(
+		int entityId,
+		LifeStateKind lifeState,
+		float bleedoutS,
+		float deathElapsedS,
+		int posture,
+		float[] knockdownImpulse,
+		float energy,
+		float hydration,
+		float pain01,
+		float effectivePain01,
+		float painkillerS,
+		float painkillerStrength,
+		float toxicity01,
+		float nausea01,
+		float adrenalineS,
+		int vomitEventSeq,
+		int coughEventSeq,
+		int limpMode,
+		float movementSpeedMult,
+		WeaponModsWire weaponMods,
+		List<DetailedZoneEntry> zones
+	) implements ServerMessage {
+		public MedicalDetailedState {
+			Objects.requireNonNull(lifeState, "lifeState");
+			knockdownImpulse = copyVec3(knockdownImpulse, "knockdownImpulse");
+			Objects.requireNonNull(weaponMods, "weaponMods");
+			zones = List.copyOf(Objects.requireNonNull(zones, "zones"));
+			if (zones.size() != 7) {
+				throw new IllegalArgumentException("zones must have length 7");
+			}
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof MedicalDetailedState other
+				&& entityId == other.entityId
+				&& lifeState == other.lifeState
+				&& Float.compare(bleedoutS, other.bleedoutS) == 0
+				&& Float.compare(deathElapsedS, other.deathElapsedS) == 0
+				&& posture == other.posture
+				&& Arrays.equals(knockdownImpulse, other.knockdownImpulse)
+				&& Float.compare(energy, other.energy) == 0
+				&& Float.compare(hydration, other.hydration) == 0
+				&& Float.compare(pain01, other.pain01) == 0
+				&& Float.compare(effectivePain01, other.effectivePain01) == 0
+				&& Float.compare(painkillerS, other.painkillerS) == 0
+				&& Float.compare(painkillerStrength, other.painkillerStrength) == 0
+				&& Float.compare(toxicity01, other.toxicity01) == 0
+				&& Float.compare(nausea01, other.nausea01) == 0
+				&& Float.compare(adrenalineS, other.adrenalineS) == 0
+				&& vomitEventSeq == other.vomitEventSeq
+				&& coughEventSeq == other.coughEventSeq
+				&& limpMode == other.limpMode
+				&& Float.compare(movementSpeedMult, other.movementSpeedMult) == 0
+				&& weaponMods.equals(other.weaponMods)
+				&& zones.equals(other.zones);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				entityId, lifeState, bleedoutS, deathElapsedS, posture, Arrays.hashCode(knockdownImpulse),
+				energy, hydration, pain01, effectivePain01, painkillerS, painkillerStrength,
+				toxicity01, nausea01, adrenalineS, vomitEventSeq, coughEventSeq, limpMode,
+				movementSpeedMult, weaponMods, zones
+			);
+		}
+	}
+
+	public record MedicalInspectSnapshot(
+		int targetKind,
+		int targetId,
+		LifeStateKind lifeState,
+		float bleedoutS,
+		float pain01,
+		float toxicity01,
+		List<DetailedZoneEntry> zones
+	) implements ServerMessage {
+		public MedicalInspectSnapshot {
+			Objects.requireNonNull(lifeState, "lifeState");
+			zones = List.copyOf(Objects.requireNonNull(zones, "zones"));
+			if (zones.size() != 7) {
+				throw new IllegalArgumentException("zones must have length 7");
+			}
+		}
+	}
+
+	public record MedicalSessionAck(
+		int sessionId,
+		int status,
+		int requiredSteps,
+		int completedSteps
+	) implements ServerMessage {
+	}
+
+	public record PeerMedicalVisualSync(
+		int entityId,
+		int animKind,
+		String heldItemId,
+		int targetKind,
+		int targetId,
+		int[] zoneDressings,
+		int posture,
+		float[] knockdownImpulse,
+		int eventSeq
+	) implements ServerMessage {
+		public PeerMedicalVisualSync {
+			Objects.requireNonNull(heldItemId, "heldItemId");
+			Objects.requireNonNull(zoneDressings, "zoneDressings");
+			if (zoneDressings.length != 7) {
+				throw new IllegalArgumentException("zoneDressings must have length 7");
+			}
+			zoneDressings = zoneDressings.clone();
+			knockdownImpulse = copyVec3(knockdownImpulse, "knockdownImpulse");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof PeerMedicalVisualSync other
+				&& entityId == other.entityId
+				&& animKind == other.animKind
+				&& heldItemId.equals(other.heldItemId)
+				&& targetKind == other.targetKind
+				&& targetId == other.targetId
+				&& Arrays.equals(zoneDressings, other.zoneDressings)
+				&& posture == other.posture
+				&& Arrays.equals(knockdownImpulse, other.knockdownImpulse)
+				&& eventSeq == other.eventSeq;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(
+				entityId, animKind, heldItemId, targetKind, targetId,
+				Arrays.hashCode(zoneDressings), posture, Arrays.hashCode(knockdownImpulse), eventSeq
+			);
+		}
+	}
+
+	public record CorpsePostMortemUpdate(
+		int corpseId,
+		int ownerEntityId,
+		NpcPosture posture,
+		int destroyedZonesMask,
+		float[] impulse,
+		int eventSeq
+	) implements ServerMessage {
+		public CorpsePostMortemUpdate {
+			Objects.requireNonNull(posture, "posture");
+			impulse = copyVec3(impulse, "impulse");
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			return o instanceof CorpsePostMortemUpdate other
+				&& corpseId == other.corpseId
+				&& ownerEntityId == other.ownerEntityId
+				&& posture == other.posture
+				&& destroyedZonesMask == other.destroyedZonesMask
+				&& Arrays.equals(impulse, other.impulse)
+				&& eventSeq == other.eventSeq;
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(corpseId, ownerEntityId, posture, destroyedZonesMask, Arrays.hashCode(impulse), eventSeq);
 		}
 	}
 }

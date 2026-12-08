@@ -80,7 +80,7 @@ use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_vanilla_inventory::{VanillaInventoryPlugin, VanillaInventoryRequests};
 use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
 use sector0_data::ammo::{ShellDef, ShellKind};
-use sector0_medical::BodyZone;
+use sector0_medical::{BodyZone, DamageCause};
 use sector0_protocol::messages::{
     ClientMessage, FPV_INPUT_FLAG_DETONATE_MANUAL, FPV_INPUT_FLAG_RTH_REQUEST, FpvControlInputMsg,
     ImpactKind, NpcPosture, SeatActionKind, SeatActionMsg, ServerMessage, UAV_FLAG_ENGINE_DAMAGED,
@@ -1857,9 +1857,9 @@ fn mavic_3t_airburst_f1_hedp_engine_penetration_ew_drop_block_rth_recover_and_s0
     s.ticks_all(6);
     let trench_state = s.npc_clone(trench_npc);
     assert!(
-        trench_state.hp < 100.0 && trench_state.posture != NpcPosture::Standing,
+        trench_state.medical.total_hp() < 440.0 && trench_state.posture != NpcPosture::Standing,
         "Overhead F-1 airburst 2..6 m AGL must wound/knock down or kill trench NPC below, got hp={} posture={:?}",
-        trench_state.hp,
+        trench_state.medical.total_hp(),
         trench_state.posture
     );
 
@@ -2232,13 +2232,14 @@ fn operator_damage_death_and_vehicle_entry_force_exit_mavic_hovers_fpv_falls() {
     }
 
     // Inflict non-fatal medical damage on operator -> forced exit, Mavic enters/keeps safe ManualHoverRecon!
-    s.dim_world().write_message(PlayerMedicalDamageEvent {
-        player: op_ent,
-        zone: BodyZone::LeftArm,
-        damage: 14.0,
-        is_explosive: false,
-        impulse: [0.0; 3],
-    });
+    s.dim_world()
+        .write_message(PlayerMedicalDamageEvent::simple(
+            op_ent,
+            BodyZone::LeftArm,
+            14.0,
+            DamageCause::Ballistic,
+            [0.0; 3],
+        ));
     let dmg_msgs = decode_all_packets(&s.ticks_all(2));
     assert!(
         dmg_msgs
@@ -2363,13 +2364,14 @@ fn operator_damage_death_and_vehicle_entry_force_exit_mavic_hovers_fpv_falls() {
     }
 
     // Incapacitate / kill operator while flying FPV -> forced exit, FPV drops ballistically (rpm=0)!
-    s.dim_world().write_message(PlayerMedicalDamageEvent {
-        player: op_ent,
-        zone: BodyZone::Thorax,
-        damage: 90.0,
-        is_explosive: false,
-        impulse: [0.0; 3],
-    });
+    s.dim_world()
+        .write_message(PlayerMedicalDamageEvent::simple(
+            op_ent,
+            BodyZone::Thorax,
+            90.0,
+            DamageCause::Ballistic,
+            [0.0; 3],
+        ));
     let down_msgs = decode_all_packets(&s.ticks_all(2));
     assert!(
         down_msgs

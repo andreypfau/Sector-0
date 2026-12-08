@@ -3,11 +3,33 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod armor_hook;
 pub mod damage;
+pub mod metabolism;
+pub mod treatment;
 pub mod zones;
 
+pub use armor_hook::{ArmorLoadout, ArmorZonePlate, BallisticHitInput, resolve_armored_hit};
 pub use damage::{
-    DEFAULT_BLEEDOUT_S, MedicalDamageOutcome, OVERKILL_EXPLOSIVE_SCATTER, OVERKILL_INSTANT_DEATH,
-    OVERKILL_ZONE_DESTROYED, apply_zone_damage, step_medical,
+    AnatomicalBatchHit, AnatomicalHit, DEFAULT_BLEEDOUT_S, DISMEMBER_BLAST_DIST_M,
+    DISMEMBER_CALIBER_MM, DISMEMBER_OVERPRESSURE_KPA, DamageCause, MedicalDamageOutcome,
+    OVERKILL_EXPLOSIVE_SCATTER, OVERKILL_INSTANT_DEATH, OVERKILL_ZONE_DESTROYED,
+    apply_anatomical_damage, apply_anatomical_damage_batch, apply_blacked_leg_sprint_tick,
+    apply_zone_damage, classify_unified_dismemberment, resolve_anatomical_hit, step_medical,
+    zone_bleed_dps,
 };
-pub use zones::{BodyZone, DismembermentKind, LifeState, PlayerMedicalState, ZoneHealth};
+pub use metabolism::{
+    ActivityLevel, BlisterDrug, MetabolismState, MetabolismStepEvents, ProvisionKind, SyringeDrug,
+    apply_blister_pills, apply_provision_portion, apply_syringe_dose, recompute_pain,
+    revive_downed_with_adrenaline, revive_downed_with_ifak, step_physiology,
+};
+pub use treatment::{
+    ActiveSession, BLISTER_MASK_FLAG, CabContext, MedItemKind, SessionCommitOutcome, SessionMode,
+    SessionRejectReason, StepCommitKind, TargetRef, TreatmentLedger, can_treat_target,
+    decode_blister_param, required_min_charges,
+};
+pub use zones::{
+    BodyZone, DRESS_BANDAGE, DRESS_PLASTER, DRESS_SPLINT, DRESS_STAPLES, DRESS_TAMPONADE,
+    DRESS_TOURNIQUET, DismembermentKind, LifeState, LimpMode, MAX_WOUNDS_PER_ZONE,
+    PlayerMedicalState, WeaponHandlingModifiers, WoundInstance, WoundKind, ZoneHealth,
+};

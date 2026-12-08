@@ -50,6 +50,16 @@ processResources {
 		exclude "**/*.bbmodel"
 	}
 
+	from(file("../assets/medical")) {
+		into "assets/sector0/medical_models"
+		exclude "**/*.bbmodel"
+	}
+
+	from(file("../assets/provisions")) {
+		into "assets/sector0/provisions_models"
+		exclude "**/*.bbmodel"
+	}
+
 	from(file("../assets/equipment/tactical_radio/tactical_radio.png")) {
 		into "assets/sector0/textures/item"
 	}

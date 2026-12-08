@@ -82,7 +82,7 @@ use mcrs_minecraft_vanilla_inventory::{
 };
 use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
 use sector0_data::ammo::{ShellDef, ShellKind};
-use sector0_medical::{BodyZone, LifeState};
+use sector0_medical::{BodyZone, DamageCause, LifeState, PlayerMedicalState};
 use sector0_protocol::messages::{
     BLAST_SOURCE_RATO_LAUNCH, BLAST_SOURCE_SHAHED_DETONATION, BlastWaveEventMsg, ClientMessage,
     EXT_FLAG_EW_JAMMER_MOUNTED, EwJammerMountActionMsg, FpvControlInputMsg, FuelFirePatchSyncMsg,
@@ -894,7 +894,7 @@ fn shahed_launcher_rato_mission_loiter_dive_and_45kg_strike() {
     );
     let npc_after_bb = s.npc_clone(back_npc);
     assert!(
-        npc_after_bb.is_dead() || npc_after_bb.hp < 100.0,
+        npc_after_bb.is_dead() || npc_after_bb.medical.total_hp() < 440.0,
         "soldier standing in RATO backblast cone must take damage"
     );
 
@@ -2064,13 +2064,13 @@ fn operator_forced_camera_detach_on_damage_concussion_downed_and_vehicle_entry()
     s.ticks_all(1);
     {
         let world = s.dim_world();
-        world.write_message(PlayerMedicalDamageEvent {
-            player: op_ent,
-            zone: BodyZone::LeftArm,
-            damage: 12.0,
-            is_explosive: false,
-            impulse: [0.0; 3],
-        });
+        world.write_message(PlayerMedicalDamageEvent::simple(
+            op_ent,
+            BodyZone::LeftArm,
+            12.0,
+            DamageCause::Ballistic,
+            [0.0; 3],
+        ));
     }
     let dmg_pkts = s.ticks_all(2);
     let msgs = decode_packets_for(&dmg_pkts, op_sess);
@@ -2093,11 +2093,7 @@ fn operator_forced_camera_detach_on_damage_concussion_downed_and_vehicle_entry()
     {
         let world = s.dim_world();
         if let Some(mut med) = world.get_mut::<PlayerMedical>(op_ent) {
-            for z in &mut med.0.zones {
-                z.hp = z.max_hp;
-                z.bleeding = false;
-            }
-            med.0.life_state = LifeState::Alive;
+            med.0 = PlayerMedicalState::new();
         }
     }
     s.send_sector0(
@@ -2124,10 +2120,7 @@ fn operator_forced_camera_detach_on_damage_concussion_downed_and_vehicle_entry()
     {
         let world = s.dim_world();
         let mut med = world.get_mut::<PlayerMedical>(op_ent).unwrap();
-        med.0.life_state = LifeState::Alive;
-        for z in &mut med.0.zones {
-            z.hp = z.max_hp;
-        }
+        med.0 = PlayerMedicalState::new();
     }
     s.select_slot(op_ent, 2);
     s.send_sector0(

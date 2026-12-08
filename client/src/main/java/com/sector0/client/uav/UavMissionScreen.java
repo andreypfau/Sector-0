@@ -1286,9 +1286,15 @@ public final class UavMissionScreen extends Screen {
 			onClose();
 			return;
 		}
-		boolean alive = controller.worldState().localMedical(this.minecraft.player.getId())
-			.map(m -> m.lifeState() == LifeStateKind.ALIVE)
-			.orElse(true);
+		int localId = this.minecraft.player.getId();
+		boolean alive = !controller.worldState().isEntityDead(localId)
+			&& controller.worldState().localMedical(localId)
+				.map(m -> m.lifeState() == LifeStateKind.ALIVE)
+				.orElse(true)
+			&& controller.worldState().localDetailedMedical()
+				.filter(d -> d.entityId() == localId)
+				.map(d -> d.lifeState() == LifeStateKind.ALIVE)
+				.orElse(true);
 		if (!alive) {
 			onClose();
 			return;

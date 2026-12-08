@@ -6,10 +6,12 @@ import com.sector0.client.protocol.Sector0Messages.BlockDecalBatch;
 import com.sector0.client.protocol.Sector0Messages.BlockDecalEntry;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
+import com.sector0.client.protocol.Sector0Messages.CorpsePostMortemUpdate;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DeployToggle;
+import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
 import com.sector0.client.protocol.Sector0Messages.DismembermentKind;
 import com.sector0.client.protocol.Sector0Messages.EwJammerConfig;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
@@ -35,12 +37,20 @@ import com.sector0.client.protocol.Sector0Messages.MapBlip;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MapTileRequestEntry;
 import com.sector0.client.protocol.Sector0Messages.MapTilesRequest;
+import com.sector0.client.protocol.Sector0Messages.MedicalActionCommit;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.protocol.Sector0Messages.MedicalInspectQuery;
+import com.sector0.client.protocol.Sector0Messages.MedicalInspectSnapshot;
+import com.sector0.client.protocol.Sector0Messages.MedicalRespawnRequest;
+import com.sector0.client.protocol.Sector0Messages.MedicalSessionAck;
+import com.sector0.client.protocol.Sector0Messages.MedicalSessionRequest;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.ModuleDamageDelta;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
@@ -48,6 +58,7 @@ import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateBatch;
 import com.sector0.client.protocol.Sector0Messages.ProjectileUpdateEntry;
+import com.sector0.client.protocol.Sector0Messages.ProvisionConsumeAction;
 import com.sector0.client.protocol.Sector0Messages.RadioDeviceControl;
 import com.sector0.client.protocol.Sector0Messages.RadioPttState;
 import com.sector0.client.protocol.Sector0Messages.RadioScanResult;
@@ -72,6 +83,8 @@ import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
 import com.sector0.client.protocol.Sector0Messages.StrategicViewCenter;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
 import com.sector0.client.protocol.Sector0Messages.ThrowGrenade;
+import com.sector0.client.protocol.Sector0Messages.WeaponModsWire;
+import com.sector0.client.protocol.Sector0Messages.WoundWireEntry;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.UavCameraSwitch;
 import com.sector0.client.protocol.Sector0Messages.UavCommand;
@@ -323,6 +336,37 @@ public final class Sector0Codec {
 				w.writeU32(m.chunkZ());
 				w.writeU8Checked("radius", m.radius());
 			}
+			case MedicalSessionRequest m -> {
+				w.writeU8(0x28);
+				w.writeU8(validateTagMax("action", m.action(), 3));
+				w.writeU8(validateTagMax("target_kind", m.targetKind(), 2));
+				w.writeU32(m.targetId());
+				w.writeU8(m.zone().wireTag());
+				w.writeU8Checked("wound_id", m.woundId());
+				w.writeU8(validateTagMax("item_slot", m.itemSlot(), 35));
+				w.writeStrMax("item_id", m.itemId(), Sector0Limits.MAX_MED_ITEM_ID_LEN);
+			}
+			case MedicalActionCommit m -> {
+				w.writeU8(0x29);
+				w.writeU32(m.sessionId());
+				w.writeU8(validateTagMax("step_kind", m.stepKind(), 11));
+				w.writeU8Checked("step_index", m.stepIndex());
+				w.writeU8Checked("param_u8", m.paramU8());
+				w.writeU8(m.zone().wireTag());
+				w.writeU8Checked("wound_id", m.woundId());
+			}
+			case ProvisionConsumeAction m -> {
+				w.writeU8(0x2A);
+				w.writeU8(validateTagMax("action", m.action(), 2));
+				w.writeU8(validateTagMax("item_slot", m.itemSlot(), 35));
+				w.writeStrMax("item_id", m.itemId(), Sector0Limits.MAX_MED_ITEM_ID_LEN);
+			}
+			case MedicalInspectQuery m -> {
+				w.writeU8(0x2B);
+				w.writeU8(validateTagMax("target_kind", m.targetKind(), 2));
+				w.writeU32(m.targetId());
+			}
+			case MedicalRespawnRequest ignored -> w.writeU8(0x2C);
 		}
 		return w.finish();
 	}
@@ -470,6 +514,33 @@ public final class Sector0Codec {
 				r.readU32(),
 				r.readU8()
 			);
+			case 0x28 -> new MedicalSessionRequest(
+				validateTagMax("action", r.readU8(), 3),
+				validateTagMax("target_kind", r.readU8(), 2),
+				r.readU32(),
+				BodyZone.fromWire(r.readU8()),
+				r.readU8(),
+				validateTagMax("item_slot", r.readU8(), 35),
+				r.readStrMax("item_id", Sector0Limits.MAX_MED_ITEM_ID_LEN)
+			);
+			case 0x29 -> new MedicalActionCommit(
+				r.readU32(),
+				validateTagMax("step_kind", r.readU8(), 11),
+				r.readU8(),
+				r.readU8(),
+				BodyZone.fromWire(r.readU8()),
+				r.readU8()
+			);
+			case 0x2A -> new ProvisionConsumeAction(
+				validateTagMax("action", r.readU8(), 2),
+				validateTagMax("item_slot", r.readU8(), 35),
+				r.readStrMax("item_id", Sector0Limits.MAX_MED_ITEM_ID_LEN)
+			);
+			case 0x2B -> new MedicalInspectQuery(
+				validateTagMax("target_kind", r.readU8(), 2),
+				r.readU32()
+			);
+			case 0x2C -> new MedicalRespawnRequest();
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -766,6 +837,44 @@ public final class Sector0Codec {
 				w.writeU8(0x26);
 				encodePeerUavVisualSync(w, m);
 			}
+			case MedicalDetailedState m -> {
+				w.writeU8(0x28);
+				encodeMedicalDetailedState(w, m);
+			}
+			case MedicalInspectSnapshot m -> {
+				w.writeU8(0x29);
+				encodeMedicalInspectSnapshot(w, m);
+			}
+			case MedicalSessionAck m -> {
+				w.writeU8(0x2A);
+				w.writeU32(m.sessionId());
+				w.writeU8(validateTagMax("status", m.status(), 7));
+				w.writeU8Checked("required_steps", m.requiredSteps());
+				w.writeU8Checked("completed_steps", m.completedSteps());
+			}
+			case PeerMedicalVisualSync m -> {
+				w.writeU8(0x2B);
+				w.writeU32(m.entityId());
+				w.writeU8(validateTagMax("anim_kind", m.animKind(), 7));
+				w.writeStrMax("held_item_id", m.heldItemId(), Sector0Limits.MAX_MED_ITEM_ID_LEN);
+				w.writeU8(validateTagMax("target_kind", m.targetKind(), 2));
+				w.writeU32(m.targetId());
+				for (int d : m.zoneDressings()) {
+					w.writeU8Checked("zone_dressing", d);
+				}
+				w.writeU8(validateTagMax("posture", m.posture(), 2));
+				w.writeVec3f("knockdown_impulse", m.knockdownImpulse());
+				w.writeU16Checked("event_seq", m.eventSeq());
+			}
+			case CorpsePostMortemUpdate m -> {
+				w.writeU8(0x2C);
+				w.writeU32(m.corpseId());
+				w.writeU32(m.ownerEntityId());
+				w.writeU8(m.posture().wireTag());
+				w.writeU8Checked("destroyed_zones_mask", m.destroyedZonesMask());
+				w.writeVec3f("impulse", m.impulse());
+				w.writeU16Checked("event_seq", m.eventSeq());
+			}
 		}
 		return w.finish();
 	}
@@ -985,6 +1094,23 @@ public final class Sector0Codec {
 			);
 			case 0x25 -> decodeEwJammerRadioSync(r);
 			case 0x26 -> decodePeerUavVisualSync(r);
+			case 0x28 -> decodeMedicalDetailedState(r);
+			case 0x29 -> decodeMedicalInspectSnapshot(r);
+			case 0x2A -> new MedicalSessionAck(
+				r.readU32(),
+				validateTagMax("status", r.readU8(), 7),
+				r.readU8(),
+				r.readU8()
+			);
+			case 0x2B -> decodePeerMedicalVisualSync(r);
+			case 0x2C -> new CorpsePostMortemUpdate(
+				r.readU32(),
+				r.readU32(),
+				NpcPosture.fromWire(r.readU8()),
+				r.readU8(),
+				r.readVec3f("impulse"),
+				r.readU16()
+			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -1789,6 +1915,153 @@ public final class Sector0Codec {
 		)));
 	}
 
+	private static void encodeDetailedZones(Writer w, List<DetailedZoneEntry> zones) throws Sector0ProtocolException {
+		if (zones.size() != 7) {
+			throw new Sector0ProtocolException("zones must have length 7");
+		}
+		for (DetailedZoneEntry z : zones) {
+			w.writeU8(z.zone().wireTag());
+			w.writeF32("hp", z.hp());
+			w.writeF32("max_hp_cap", z.maxHpCap());
+			w.writeF32("base_max_hp", z.baseMaxHp());
+			w.writeU8Checked("dressings_mask", z.dressingsMask());
+			w.writeListU8("wounds", z.wounds(), Sector0Limits.MAX_WOUNDS_PER_ZONE, (writer, wound) -> {
+				writer.writeU8Checked("wound_id", wound.woundId());
+				writer.writeU8(validateTagMax("wound_kind", wound.kind(), 4));
+				writer.writeF32("severity_01", validateUnitProgress("severity_01", wound.severity01()));
+				writer.writeU8(validateTagMax("surface_side", wound.surfaceSide(), 3));
+				writer.writeF32("surface_u", validateUnitProgress("surface_u", wound.surfaceU()));
+				writer.writeF32("surface_v", validateUnitProgress("surface_v", wound.surfaceV()));
+			});
+		}
+	}
+
+	private static List<DetailedZoneEntry> decodeDetailedZones(Reader r) throws Sector0ProtocolException {
+		List<DetailedZoneEntry> out = new ArrayList<>(7);
+		for (int i = 0; i < 7; i++) {
+			BodyZone zone = BodyZone.fromWire(r.readU8());
+			float hp = r.readF32("hp");
+			float maxHpCap = r.readF32("max_hp_cap");
+			float baseMaxHp = r.readF32("base_max_hp");
+			int dressingsMask = r.readU8();
+			List<WoundWireEntry> wounds = r.readListU8("wounds", Sector0Limits.MAX_WOUNDS_PER_ZONE, reader -> new WoundWireEntry(
+				reader.readU8(),
+				validateTagMax("wound_kind", reader.readU8(), 4),
+				validateUnitProgress("severity_01", reader.readF32("severity_01")),
+				validateTagMax("surface_side", reader.readU8(), 3),
+				validateUnitProgress("surface_u", reader.readF32("surface_u")),
+				validateUnitProgress("surface_v", reader.readF32("surface_v"))
+			));
+			out.add(new DetailedZoneEntry(zone, hp, maxHpCap, baseMaxHp, dressingsMask, wounds));
+		}
+		return out;
+	}
+
+	private static void encodeMedicalDetailedState(Writer w, MedicalDetailedState m) throws Sector0ProtocolException {
+		w.writeU32(m.entityId());
+		w.writeU8(m.lifeState().wireTag());
+		w.writeF32("bleedout_s", validateNonNegative("bleedout_s", m.bleedoutS()));
+		w.writeF32("death_elapsed_s", validateNonNegative("death_elapsed_s", m.deathElapsedS()));
+		w.writeU8(validateTagMax("posture", m.posture(), 2));
+		w.writeVec3f("knockdown_impulse", m.knockdownImpulse());
+		w.writeF32("energy", validateNonNegative("energy", m.energy()));
+		w.writeF32("hydration", validateNonNegative("hydration", m.hydration()));
+		w.writeF32("pain_01", validateUnitProgress("pain_01", m.pain01()));
+		w.writeF32("effective_pain_01", validateUnitProgress("effective_pain_01", m.effectivePain01()));
+		w.writeF32("painkiller_s", validateNonNegative("painkiller_s", m.painkillerS()));
+		w.writeF32("painkiller_strength", validateUnitProgress("painkiller_strength", m.painkillerStrength()));
+		w.writeF32("toxicity_01", validateNonNegative("toxicity_01", m.toxicity01()));
+		w.writeF32("nausea_01", validateUnitProgress("nausea_01", m.nausea01()));
+		w.writeF32("adrenaline_s", validateNonNegative("adrenaline_s", m.adrenalineS()));
+		w.writeU16Checked("vomit_event_seq", m.vomitEventSeq());
+		w.writeU16Checked("cough_event_seq", m.coughEventSeq());
+		w.writeU8(validateTagMax("limp_mode", m.limpMode(), 3));
+		w.writeF32("movement_speed_mult", validateNonNegative("movement_speed_mult", m.movementSpeedMult()));
+		w.writeF32("aim_sway_mult", validateNonNegative("aim_sway_mult", m.weaponMods().aimSwayMult()));
+		w.writeF32("recoil_mult", validateNonNegative("recoil_mult", m.weaponMods().recoilMult()));
+		w.writeF32("ads_speed_mult", validateNonNegative("ads_speed_mult", m.weaponMods().adsSpeedMult()));
+		w.writeF32("reload_speed_mult", validateNonNegative("reload_speed_mult", m.weaponMods().reloadSpeedMult()));
+		w.writeF32("med_procedure_speed_mult", validateNonNegative("med_procedure_speed_mult", m.weaponMods().medProcedureSpeedMult()));
+		w.writeU8(validateTagMax("impaired_arm_flags", m.weaponMods().impairedArmFlags(), 3));
+		encodeDetailedZones(w, m.zones());
+	}
+
+	private static MedicalDetailedState decodeMedicalDetailedState(Reader r) throws Sector0ProtocolException {
+		int entityId = r.readU32();
+		LifeStateKind lifeState = LifeStateKind.fromWire(r.readU8());
+		float bleedoutS = validateNonNegative("bleedout_s", r.readF32("bleedout_s"));
+		float deathElapsedS = validateNonNegative("death_elapsed_s", r.readF32("death_elapsed_s"));
+		int posture = validateTagMax("posture", r.readU8(), 2);
+		float[] knockdownImpulse = r.readVec3f("knockdown_impulse");
+		float energy = validateNonNegative("energy", r.readF32("energy"));
+		float hydration = validateNonNegative("hydration", r.readF32("hydration"));
+		float pain01 = validateUnitProgress("pain_01", r.readF32("pain_01"));
+		float effectivePain01 = validateUnitProgress("effective_pain_01", r.readF32("effective_pain_01"));
+		float painkillerS = validateNonNegative("painkiller_s", r.readF32("painkiller_s"));
+		float painkillerStrength = validateUnitProgress("painkiller_strength", r.readF32("painkiller_strength"));
+		float toxicity01 = validateNonNegative("toxicity_01", r.readF32("toxicity_01"));
+		float nausea01 = validateUnitProgress("nausea_01", r.readF32("nausea_01"));
+		float adrenalineS = validateNonNegative("adrenaline_s", r.readF32("adrenaline_s"));
+		int vomitEventSeq = r.readU16();
+		int coughEventSeq = r.readU16();
+		int limpMode = validateTagMax("limp_mode", r.readU8(), 3);
+		float movementSpeedMult = validateNonNegative("movement_speed_mult", r.readF32("movement_speed_mult"));
+		WeaponModsWire weaponMods = new WeaponModsWire(
+			validateNonNegative("aim_sway_mult", r.readF32("aim_sway_mult")),
+			validateNonNegative("recoil_mult", r.readF32("recoil_mult")),
+			validateNonNegative("ads_speed_mult", r.readF32("ads_speed_mult")),
+			validateNonNegative("reload_speed_mult", r.readF32("reload_speed_mult")),
+			validateNonNegative("med_procedure_speed_mult", r.readF32("med_procedure_speed_mult")),
+			validateTagMax("impaired_arm_flags", r.readU8(), 3)
+		);
+		List<DetailedZoneEntry> zones = decodeDetailedZones(r);
+		return new MedicalDetailedState(
+			entityId, lifeState, bleedoutS, deathElapsedS, posture, knockdownImpulse,
+			energy, hydration, pain01, effectivePain01, painkillerS, painkillerStrength,
+			toxicity01, nausea01, adrenalineS, vomitEventSeq, coughEventSeq, limpMode,
+			movementSpeedMult, weaponMods, zones
+		);
+	}
+
+	private static void encodeMedicalInspectSnapshot(Writer w, MedicalInspectSnapshot m) throws Sector0ProtocolException {
+		w.writeU8(validateTagMax("target_kind", m.targetKind(), 2));
+		w.writeU32(m.targetId());
+		w.writeU8(m.lifeState().wireTag());
+		w.writeF32("bleedout_s", validateNonNegative("bleedout_s", m.bleedoutS()));
+		w.writeF32("pain_01", validateUnitProgress("pain_01", m.pain01()));
+		w.writeF32("toxicity_01", validateNonNegative("toxicity_01", m.toxicity01()));
+		encodeDetailedZones(w, m.zones());
+	}
+
+	private static MedicalInspectSnapshot decodeMedicalInspectSnapshot(Reader r) throws Sector0ProtocolException {
+		return new MedicalInspectSnapshot(
+			validateTagMax("target_kind", r.readU8(), 2),
+			r.readU32(),
+			LifeStateKind.fromWire(r.readU8()),
+			validateNonNegative("bleedout_s", r.readF32("bleedout_s")),
+			validateUnitProgress("pain_01", r.readF32("pain_01")),
+			validateNonNegative("toxicity_01", r.readF32("toxicity_01")),
+			decodeDetailedZones(r)
+		);
+	}
+
+	private static PeerMedicalVisualSync decodePeerMedicalVisualSync(Reader r) throws Sector0ProtocolException {
+		int entityId = r.readU32();
+		int animKind = validateTagMax("anim_kind", r.readU8(), 7);
+		String heldItemId = r.readStrMax("held_item_id", Sector0Limits.MAX_MED_ITEM_ID_LEN);
+		int targetKind = validateTagMax("target_kind", r.readU8(), 2);
+		int targetId = r.readU32();
+		int[] zoneDressings = new int[7];
+		for (int i = 0; i < 7; i++) {
+			zoneDressings[i] = r.readU8();
+		}
+		int posture = validateTagMax("posture", r.readU8(), 2);
+		float[] knockdownImpulse = r.readVec3f("knockdown_impulse");
+		int eventSeq = r.readU16();
+		return new PeerMedicalVisualSync(
+			entityId, animKind, heldItemId, targetKind, targetId, zoneDressings, posture, knockdownImpulse, eventSeq
+		);
+	}
 	@FunctionalInterface
 	private interface WriterFn<T> {
 		void write(Writer w, T value) throws Sector0ProtocolException;

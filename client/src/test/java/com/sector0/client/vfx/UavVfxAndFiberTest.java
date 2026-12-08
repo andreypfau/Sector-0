@@ -128,7 +128,7 @@ final class UavVfxAndFiberTest {
 				ClientWorldState ws = new ClientWorldState();
 				MuzzleBlastPool pool = new MuzzleBlastPool();
 				Sector0ParticleEmitter emitter = new Sector0ParticleEmitter(
-					ws, new VehicleAssetRegistry(), new ShellCasingPool(), new CorpseRagdollPool(), pool
+					ws, new VehicleAssetRegistry(), new ShellCasingPool(), new HumanoidRagdollSolver(), pool
 				);
 
 				Sector0ShaderBridge.beginFrame(new Matrix4f(), new Matrix4f(), 0.8f, 0.0f, 0.2f, 0.2f, 0.3f, false, 10.0, 64.0, 10.0);
@@ -175,7 +175,7 @@ final class UavVfxAndFiberTest {
 		ClientWorldState ws = new ClientWorldState();
 		MuzzleBlastPool pool = new MuzzleBlastPool();
 		Sector0ParticleEmitter emitter = new Sector0ParticleEmitter(
-			ws, new VehicleAssetRegistry(), new ShellCasingPool(), new CorpseRagdollPool(), pool
+			ws, new VehicleAssetRegistry(), new ShellCasingPool(), new HumanoidRagdollSolver(), pool
 		);
 
 		// 1) Airburst grenade produces spherical AIRBURST_STAR + spark hedgehog without ground clods/ring.
@@ -238,7 +238,7 @@ final class UavVfxAndFiberTest {
 		ClientWorldState ws = new ClientWorldState();
 		MuzzleBlastPool pool = new MuzzleBlastPool();
 		Sector0ParticleEmitter emitter = new Sector0ParticleEmitter(
-			ws, new VehicleAssetRegistry(), new ShellCasingPool(), new CorpseRagdollPool(), pool
+			ws, new VehicleAssetRegistry(), new ShellCasingPool(), new HumanoidRagdollSolver(), pool
 		);
 
 		// Spawn tank 1 and FPV quad 101 armed with PG-7VL.

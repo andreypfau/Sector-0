@@ -3,6 +3,7 @@ package com.sector0.client.mixin;
 import com.mojang.blaze3d.resource.ResourceHandle;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.uav.UavSignalShaderBridge;
 import java.util.Map;
@@ -33,11 +34,13 @@ public abstract class PostPassMixin {
 	) {
 		Sector0ShaderBridge.bindPerFrameUniforms(this.customUniforms);
 		UavSignalShaderBridge.bindPerFrameUniforms(this.customUniforms);
+		MedicalShaderBridge.bindPerFrameUniforms(this.customUniforms);
 	}
 
 	@Inject(method = "close()V", at = @At("HEAD"))
 	private void sector0$detachSharedUniformRing(CallbackInfo ci) {
 		Sector0ShaderBridge.detachBeforePassClose(this.customUniforms);
 		UavSignalShaderBridge.detachBeforePassClose(this.customUniforms);
+		MedicalShaderBridge.detachBeforePassClose(this.customUniforms);
 	}
 }

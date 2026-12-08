@@ -12,9 +12,12 @@ import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
+import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.WeaponModsWire;
 import com.sector0.client.protocol.Sector0Messages.ThrowGrenade;
 import com.sector0.client.protocol.Sector0Messages.UavDespawn;
 import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
@@ -25,6 +28,7 @@ import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.radio.EquipmentWorldRenderer.GrenadeHandPose;
+import com.sector0.client.radio.RadioInteractionResolver;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.VehicleClientEntity;
@@ -213,9 +217,9 @@ class UavCameraAndInputTest {
 	}
 
 	@Test
-	void allThirtyOneKeyMappingsHaveZeroDefaultCollisions() {
+	void allKeyMappingsHaveZeroDefaultCollisions() {
 		Map<String, Integer> defaults = Sector0Keybinds.defaultKeyCodes();
-		assertEquals(31, defaults.size(), "must preserve all 26 existing KeyMappings + 5 new UAV keys");
+		assertEquals(32, defaults.size(), "must preserve all 26 existing KeyMappings + 5 UAV + 1 medical key");
 		assertEquals(InputConstants.KEY_P, defaults.get("key.sector0.uav_tablet"));
 		assertEquals(InputConstants.KEY_I, defaults.get("key.sector0.uav_camera_feed"));
 		assertEquals(InputConstants.KEY_COMMA, defaults.get("key.sector0.uav_prev"));
@@ -225,9 +229,10 @@ class UavCameraAndInputTest {
 		assertEquals(InputConstants.KEY_F, defaults.get("key.sector0.cab_doors"));
 		assertEquals(InputConstants.KEY_SEMICOLON, defaults.get("key.sector0.ew_toggle"));
 		assertEquals(InputConstants.KEY_LALT, defaults.get("key.sector0.radio_ptt"));
+		assertEquals(InputConstants.KEY_GRAVE, defaults.get("key.sector0.medical_inspect"));
 
 		Set<Integer> usedCodes = new HashSet<>(defaults.values());
-		assertEquals(defaults.size(), usedCodes.size(), "all 31 KeyMappings must map to distinct default key codes");
+		assertEquals(defaults.size(), usedCodes.size(), "all 32 KeyMappings must map to distinct default key codes");
 	}
 
 	@Test
@@ -301,6 +306,32 @@ class UavCameraAndInputTest {
 		assertFalse(cam.reconcile(world, 0.0f));
 		assertFalse(cam.isActive());
 
+		// (d2) MedicalDetailedState DOWNED / HP drop also force-detaches and marks incapacitated.
+		world.apply(new MedicalState(
+			LOCAL_PLAYER_ID, LifeStateKind.ALIVE, 100.0f, 1.0f, 1.0f,
+			List.of(new ZoneHealthEntry(BodyZone.THORAX, 100.0f, 100.0f, false, false))
+		), 210L);
+		MedicalDetailedState aliveDet = detailedState(LifeStateKind.ALIVE, 85.0f);
+		world.apply(aliveDet, 215L);
+		cam.onServerMessage(aliveDet, world);
+		cam.onServerMessage(telemetryFor(30, 2), world);
+		assertTrue(cam.isActive());
+		assertFalse(RadioInteractionResolver.isIncapacitated(world, LOCAL_PLAYER_ID));
+		MedicalDetailedState damagedDet = detailedState(LifeStateKind.ALIVE, 60.0f);
+		world.apply(damagedDet, 220L);
+		cam.onServerMessage(damagedDet, world);
+		assertFalse(cam.isActive(), "HP drop in MedicalDetailedState must detach UAV camera");
+		assertTrue(cam.consumePendingServerExitUavId() > 0);
+
+		cam.onServerMessage(telemetryFor(30, 2), world);
+		assertTrue(cam.isActive());
+		MedicalDetailedState downedDet = detailedState(LifeStateKind.DOWNED, 20.0f);
+		world.apply(downedDet, 230L);
+		assertFalse(cam.reconcile(world, 0.0f));
+		assertFalse(cam.isActive());
+		assertTrue(RadioInteractionResolver.isIncapacitated(world, LOCAL_PLAYER_ID));
+		world.apply(detailedState(LifeStateKind.ALIVE, 85.0f), 240L);
+
 		// (e) Active UAV despawn force-detaches.
 		world.apply(new MedicalState(
 			LOCAL_PLAYER_ID, LifeStateKind.ALIVE, 100.0f, 1.0f, 1.0f,
@@ -312,6 +343,27 @@ class UavCameraAndInputTest {
 		world.apply(despawn, 300L);
 		cam.onServerMessage(despawn, world);
 		assertFalse(cam.isActive());
+	}
+
+	private static MedicalDetailedState detailedState(LifeStateKind lifeState, float thoraxHp) {
+		return new MedicalDetailedState(
+			LOCAL_PLAYER_ID, lifeState,
+			lifeState == LifeStateKind.DOWNED ? 30.0f : 0.0f,
+			lifeState == LifeStateKind.DEAD ? 1.0f : 0.0f,
+			0, new float[3],
+			100.0f, 100.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+			0, 0, 0, 1.0f,
+			new WeaponModsWire(1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0),
+			List.of(
+				new DetailedZoneEntry(BodyZone.HEAD, 35.0f, 35.0f, 35.0f, 0, List.of()),
+				new DetailedZoneEntry(BodyZone.THORAX, thoraxHp, 85.0f, 85.0f, 0, List.of()),
+				new DetailedZoneEntry(BodyZone.STOMACH, 70.0f, 70.0f, 70.0f, 0, List.of()),
+				new DetailedZoneEntry(BodyZone.LEFT_ARM, 60.0f, 60.0f, 60.0f, 0, List.of()),
+				new DetailedZoneEntry(BodyZone.RIGHT_ARM, 60.0f, 60.0f, 60.0f, 0, List.of()),
+				new DetailedZoneEntry(BodyZone.LEFT_LEG, 65.0f, 65.0f, 65.0f, 0, List.of()),
+				new DetailedZoneEntry(BodyZone.RIGHT_LEG, 65.0f, 65.0f, 65.0f, 0, List.of())
+			)
+		);
 	}
 
 	@Test

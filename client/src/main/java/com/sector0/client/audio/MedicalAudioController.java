@@ -1,0 +1,199 @@
+package com.sector0.client.audio;
+
+import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
+import com.sector0.client.state.ClientWorldState;
+import java.util.List;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.client.sounds.SoundManager;
+import net.minecraft.resources.Identifier;
+import net.minecraft.sounds.SoundEvent;
+
+/**
+ * Physiological &amp; tactile medical audio controller: scales heartbeat cadence ({@code 65..145 BPM}),
+ * triggers Russian groans, stomach coughs, nausea/vomit retches, limp step grunts, heavy breathing,
+ * and plays all 19 tactile procedure &amp; provision SFX cues.
+ */
+public final class MedicalAudioController {
+	public static final SoundEvent VOICE_PAIN_GROAN = soundEvent("med.voice.pain_groan");
+	public static final SoundEvent VOICE_COUGH_STOMACH = soundEvent("med.voice.cough_stomach");
+	public static final SoundEvent VOICE_VOMIT_RETCH = soundEvent("med.voice.vomit_retch");
+	public static final SoundEvent VOICE_LIMP_GRUNT = soundEvent("med.voice.limp_step_grunt");
+	public static final SoundEvent VOICE_HEARTBEAT = soundEvent("med.voice.heartbeat_loop");
+	public static final SoundEvent VOICE_HEAVY_BREATH = soundEvent("med.voice.heavy_breath_loop");
+
+	public static final SoundEvent FX_PLASTER_PEEL = soundEvent("med.fx.plaster_peel");
+	public static final SoundEvent FX_PLASTER_STICK = soundEvent("med.fx.plaster_stick");
+	public static final SoundEvent FX_BANDAGE_TEAR = soundEvent("med.fx.bandage_tear");
+	public static final SoundEvent FX_BANDAGE_WRAP = soundEvent("med.fx.bandage_wrap_step");
+	public static final SoundEvent FX_TOURNIQUET_RATCHET = soundEvent("med.fx.tourniquet_ratchet");
+	public static final SoundEvent FX_TOURNIQUET_LOCK = soundEvent("med.fx.tourniquet_lock");
+	public static final SoundEvent FX_SPLINT_VELCRO = soundEvent("med.fx.splint_velcro");
+	public static final SoundEvent FX_IFAK_ZIP = soundEvent("med.fx.ifak_zip");
+	public static final SoundEvent FX_CMS_FORCEPS = soundEvent("med.fx.cms_forceps_pull");
+	public static final SoundEvent FX_CMS_STAPLE = soundEvent("med.fx.cms_staple_click");
+	public static final SoundEvent FX_BLISTER_POP = soundEvent("med.fx.blister_pop");
+	public static final SoundEvent FX_PILL_SWALLOW = soundEvent("med.fx.pill_swallow");
+	public static final SoundEvent FX_SYRINGE_DIAL = soundEvent("med.fx.syringe_dial_tick");
+	public static final SoundEvent FX_SYRINGE_INJECT = soundEvent("med.fx.syringe_inject");
+	public static final SoundEvent FX_CANTEEN_OPEN = soundEvent("med.fx.canteen_open");
+	public static final SoundEvent FX_DRINK_SIP = soundEvent("med.fx.drink_sip");
+	public static final SoundEvent FX_MRE_TEAR = soundEvent("med.fx.mre_tear");
+	public static final SoundEvent FX_CAN_POP = soundEvent("med.fx.can_pop");
+	public static final SoundEvent FX_EAT_BITE = soundEvent("med.fx.eat_bite");
+
+	public static final List<String> ALL_MED_SOUND_EVENT_KEYS = List.of(
+		"med.voice.pain_groan",
+		"med.voice.cough_stomach",
+		"med.voice.vomit_retch",
+		"med.voice.limp_step_grunt",
+		"med.voice.heartbeat_loop",
+		"med.voice.heavy_breath_loop",
+		"med.fx.plaster_peel",
+		"med.fx.plaster_stick",
+		"med.fx.bandage_tear",
+		"med.fx.bandage_wrap_step",
+		"med.fx.tourniquet_ratchet",
+		"med.fx.tourniquet_lock",
+		"med.fx.splint_velcro",
+		"med.fx.ifak_zip",
+		"med.fx.cms_forceps_pull",
+		"med.fx.cms_staple_click",
+		"med.fx.blister_pop",
+		"med.fx.pill_swallow",
+		"med.fx.syringe_dial_tick",
+		"med.fx.syringe_inject",
+		"med.fx.canteen_open",
+		"med.fx.drink_sip",
+		"med.fx.mre_tear",
+		"med.fx.can_pop",
+		"med.fx.eat_bite"
+	);
+
+	private int lastVomitSeq;
+	private int lastCoughSeq;
+	private float heartbeatTimerS;
+	private float breathTimerS;
+	private float groanTimerS;
+	private float limpGruntTimerS;
+
+	public static float computeHeartbeatBpm(float totalHp, float maxHp, float pain01, float adrenalineS) {
+		float safeMax = (Float.isFinite(maxHp) && maxHp > 1.0f) ? maxHp : 440.0f;
+		float safeHp = Float.isFinite(totalHp) ? Math.clamp(totalHp, 0.0f, safeMax) : safeMax;
+		float safePain = Float.isFinite(pain01) ? Math.clamp(pain01, 0.0f, 1.0f) : 0.0f;
+		float safeAdren = Float.isFinite(adrenalineS) ? Math.max(0.0f, adrenalineS) : 0.0f;
+
+		float missingFrac = 1.0f - (safeHp / safeMax);
+		float bpm = 65.0f + missingFrac * 52.0f + safePain * 18.0f + (safeAdren > 0.0f ? 28.0f : 0.0f);
+		return Math.clamp(bpm, 65.0f, 145.0f);
+	}
+
+	public static void playTactileFx(SoundEvent event, float volume, float pitch) {
+		if (event == null) {
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null) {
+			return;
+		}
+		SoundManager sm = mc.getSoundManager();
+		if (sm != null) {
+			sm.play(SimpleSoundInstance.forUI(event, Math.clamp(pitch, 0.6f, 1.5f), Math.clamp(volume, 0.05f, 1.0f)));
+		}
+	}
+
+	public void tick(Minecraft client, ClientWorldState worldState, float worldDuckGain) {
+		if (client == null || client.player == null || worldState == null) {
+			return;
+		}
+		MedicalDetailedState det = worldState.localDetailedMedical().orElse(null);
+		if (det == null || det.lifeState() == LifeStateKind.DEAD) {
+			return;
+		}
+		float dt = 0.05f;
+		float duck = Math.clamp(Float.isFinite(worldDuckGain) ? worldDuckGain : 1.0f, 0.25f, 1.0f);
+
+		// 1) Discrete server-driven cough & vomit episodes
+		if (det.vomitEventSeq() != lastVomitSeq) {
+			if (lastVomitSeq != 0) {
+				playTactileFx(VOICE_VOMIT_RETCH, 0.85f * duck, 1.0f);
+			}
+			lastVomitSeq = det.vomitEventSeq();
+		}
+		if (det.coughEventSeq() != lastCoughSeq) {
+			if (lastCoughSeq != 0) {
+				playTactileFx(VOICE_COUGH_STOMACH, 0.72f * duck, 1.0f);
+			}
+			lastCoughSeq = det.coughEventSeq();
+		}
+
+		// 2) Heartbeat cadence when total HP < 55%, adrenaline active, or Downed
+		float totalHp = MedicalClientState.totalHp(det.zones());
+		float maxHp = MedicalClientState.totalMaxHp(det.zones());
+		float hpFrac = totalHp / Math.max(1.0f, maxHp);
+		if (hpFrac < 0.55f || det.adrenalineS() > 0.0f || det.lifeState() == LifeStateKind.DOWNED) {
+			float bpm = computeHeartbeatBpm(totalHp, maxHp, det.effectivePain01(), det.adrenalineS());
+			float intervalS = Math.max(0.42f, 60.0f / bpm * 2.0f);
+			heartbeatTimerS += dt;
+			if (heartbeatTimerS >= intervalS) {
+				heartbeatTimerS = 0.0f;
+				float vol = Math.clamp((1.0f - hpFrac) * 0.75f + (det.adrenalineS() > 0.0f ? 0.35f : 0.0f), 0.18f, 0.85f);
+				float pitch = Math.clamp(0.85f + (bpm - 65.0f) / 160.0f, 0.85f, 1.35f);
+				playTactileFx(VOICE_HEARTBEAT, vol, pitch);
+			}
+		} else {
+			heartbeatTimerS = 0.0f;
+		}
+
+		// 3) Heavy breathing when low HP, dehydrated, or exhausted
+		if (hpFrac < 0.45f || det.energy() < 20.0f || det.hydration() < 20.0f) {
+			breathTimerS += dt;
+			if (breathTimerS >= 2.8f) {
+				breathTimerS = 0.0f;
+				playTactileFx(VOICE_HEAVY_BREATH, 0.48f * duck, 1.0f);
+			}
+		} else {
+			breathTimerS = 0.0f;
+		}
+
+		// 4) Periodic pain groans when unsuppressed pain is high
+		if (det.effectivePain01() >= 0.45f) {
+			groanTimerS += dt;
+			float interval = Math.max(3.5f, 9.0f - det.effectivePain01() * 5.0f);
+			if (groanTimerS >= interval) {
+				groanTimerS = 0.0f;
+				playTactileFx(VOICE_PAIN_GROAN, (0.45f + det.effectivePain01() * 0.35f) * duck, 1.0f);
+			}
+		} else {
+			groanTimerS = 0.0f;
+		}
+
+		// 5) Limp step grunt while walking on broken leg(s) without strong painkiller
+		boolean pkSuppressed = det.painkillerStrength() >= 0.70f || det.adrenalineS() > 0.0f;
+		if (det.limpMode() > 0 && !pkSuppressed && client.player.walkAnimation.speed(1.0f) > 0.15f) {
+			limpGruntTimerS += dt;
+			if (limpGruntTimerS >= 1.65f) {
+				limpGruntTimerS = 0.0f;
+				playTactileFx(VOICE_LIMP_GRUNT, 0.55f * duck, 1.0f);
+			}
+		} else {
+			limpGruntTimerS = 0.0f;
+		}
+	}
+
+	public void clear() {
+		lastVomitSeq = 0;
+		lastCoughSeq = 0;
+		heartbeatTimerS = 0.0f;
+		breathTimerS = 0.0f;
+		groanTimerS = 0.0f;
+		limpGruntTimerS = 0.0f;
+	}
+
+	private static SoundEvent soundEvent(String path) {
+		return SoundEvent.createVariableRangeEvent(Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, path));
+	}
+}

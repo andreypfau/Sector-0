@@ -29,7 +29,7 @@ use sector0_data::ammo::{GuidanceMode, ShellDef, ShellKind};
 use sector0_data::uav::FragmentProfileDef;
 use sector0_data::vehicle::{BackblastDef, VehicleSpec};
 use sector0_destruct::BlockStrengthClass;
-use sector0_medical::{BodyZone, LifeState};
+use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState, resolve_anatomical_hit};
 use sector0_protocol::limits::MAX_GUIDED_UPDATES;
 use sector0_protocol::messages::{
     BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BackblastEventMsg, BlastWaveEventMsg,
@@ -49,7 +49,9 @@ use crate::destruct_plugin::{
 use crate::ew_jammer_plugin::{EwJammerObb, EwJammerRegistry, ray_hit_jammer_obb};
 use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
 use crate::map_atlas::MapSurfaceAtlas;
-use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
+use crate::medical_plugin::{
+    PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_postmortem_corpse_damage,
+};
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
     RagdollNpc, angle_of_xz, apply_projectile_hit_to_npc, apply_shrapnel_hit_to_npc,
@@ -502,7 +504,28 @@ fn apply_backblast_to_npc(npc: &mut RagdollNpc, hit: BackblastHit, dir_unit: gla
     if npc.is_dead() || !hit.damage.is_finite() {
         return;
     }
-    npc.hp = (npc.hp - hit.damage.max(0.0)).max(0.0);
+    let base = hit.damage.max(0.0);
+    let op = (base * 4.0).min(450.0);
+    let batch_hits = [
+        sector0_medical::AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::Thorax),
+            damage: base * 1.40,
+            rng_unit: 0.25,
+        },
+        sector0_medical::AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::Head),
+            damage: base * 0.75,
+            rng_unit: 0.25,
+        },
+    ];
+    let outcome = sector0_medical::apply_anatomical_damage_batch(
+        &mut npc.medical,
+        &batch_hits,
+        DamageCause::Backblast,
+        0.0,
+        op,
+        hit.dist_m,
+    );
     let raw_horiz = glam::Vec3::new(dir_unit.x, 0.0, dir_unit.z);
     let horiz_dir = if raw_horiz.length_squared() > 1e-6 {
         raw_horiz.normalize()
@@ -512,14 +535,22 @@ fn apply_backblast_to_npc(npc: &mut RagdollNpc, hit: BackblastHit, dir_unit: gla
     npc.lean_dir_rad = angle_of_xz(horiz_dir);
     npc.impulse = hit.impulse;
     npc.vel = hit.impulse;
-    if npc.hp <= 0.0 {
-        npc.posture = NpcPosture::DeadIntact;
-        npc.anim_progress = 0.0;
-        npc.corpse_age_s = 0.0;
-    } else if hit.impulse.length() >= 3.0 {
-        npc.posture = NpcPosture::KnockedDown;
-        npc.get_up_timer_s = 4.0;
-        npc.anim_progress = 0.0;
+    match outcome.life_state {
+        LifeState::Dead => {
+            npc.posture = NpcPosture::DeadIntact;
+            npc.anim_progress = 0.0;
+            npc.corpse_age_s = 0.0;
+        }
+        LifeState::Downed { .. } => {
+            npc.posture = NpcPosture::KnockedDown;
+            npc.anim_progress = 0.0;
+        }
+        LifeState::Alive if hit.impulse.length() >= 3.0 => {
+            npc.posture = NpcPosture::KnockedDown;
+            npc.get_up_timer_s = 4.0;
+            npc.anim_progress = 0.0;
+        }
+        LifeState::Alive => {}
     }
     npc.bump_event();
 }
@@ -745,9 +776,12 @@ fn process_backblasts(
             {
                 med_damage.write(PlayerMedicalDamageEvent {
                     player: p_entity,
-                    zone: BodyZone::Thorax,
+                    hit: AnatomicalHit::default_for(BodyZone::Thorax),
                     damage: hit.damage,
-                    is_explosive: true,
+                    cause: DamageCause::Backblast,
+                    caliber_mm: 0.0,
+                    overpressure_kpa: (hit.damage * 4.0).min(450.0),
+                    blast_dist_m: (torso - bb.origin).length() as f32,
                     impulse: hit.impulse.to_array(),
                 });
             }
@@ -1781,6 +1815,7 @@ pub fn step_projectiles(
     mut active: ResMut<ActiveProjectiles>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
     mut ragdoll_npcs: Query<(Entity, &mut RagdollNpc)>,
+    mut player_corpses: Query<&mut PlayerCorpseEntity>,
     unseated_players: UnseatedPlayerQuery<'_, '_>,
     seated_players: Query<(Entity, &Owner, &VehicleOccupant), With<Player>>,
     mut explosions: MessageWriter<ExplosionRequest>,
@@ -2109,9 +2144,17 @@ pub fn step_projectiles(
                         let zone = classify_player_hit_zone(p_foot, p_yaw, p_downed, hit_pos);
                         med_damage.write(PlayerMedicalDamageEvent {
                             player: p_entity,
-                            zone,
+                            hit: AnatomicalHit {
+                                zone,
+                                surface_side: (splitmix64(&mut rng) % 4) as u8,
+                                surface_u: 0.25 + next_unit_f32(&mut rng) * 0.50,
+                                surface_v: 0.25 + next_unit_f32(&mut rng) * 0.50,
+                            },
                             damage: frag_dmg,
-                            is_explosive: false,
+                            cause: DamageCause::Shrapnel,
+                            caliber_mm: 0.0,
+                            overpressure_kpa: 0.0,
+                            blast_dist_m: 100.0,
                             impulse: (seg_dir.as_vec3() * 1.4 + glam::Vec3::Y * 0.4).to_array(),
                         });
                         proj.state.alive = false;
@@ -2554,9 +2597,24 @@ pub fn step_projectiles(
                                 if occ.vehicle_entity == veh_entity {
                                     med_damage.write(PlayerMedicalDamageEvent {
                                         player: player_entity,
-                                        zone: BodyZone::Thorax,
+                                        hit: AnatomicalHit::default_for(BodyZone::Thorax),
                                         damage: blast_dmg,
-                                        is_explosive,
+                                        cause: if is_explosive {
+                                            DamageCause::Blast
+                                        } else {
+                                            DamageCause::VehicleInterior
+                                        },
+                                        caliber_mm: proj.shell.caliber_mm,
+                                        overpressure_kpa: if outcome.detach_turret {
+                                            800.0
+                                        } else {
+                                            0.0
+                                        },
+                                        blast_dist_m: if outcome.detach_turret {
+                                            1.0
+                                        } else {
+                                            10.0
+                                        },
                                         impulse,
                                     });
                                 }
@@ -2713,18 +2771,15 @@ pub fn step_projectiles(
         } else if tp <= tw && tp.is_finite() {
             if let Some((p_entity, t_hit, p_foot, _, _)) = best_player {
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
-                let rel_y = (hit_pos.y - p_foot.y) as f32;
-                let hit_zone = if rel_y >= 1.42 {
-                    BodyZone::Head
-                } else if rel_y >= 0.98 {
-                    BodyZone::Thorax
-                } else if rel_y >= 0.72 {
-                    BodyZone::Stomach
-                } else if hit_pos.x >= p_foot.x {
-                    BodyZone::LeftLeg
-                } else {
-                    BodyZone::RightLeg
-                };
+                let yaw_rad = unseated_players
+                    .get(p_entity)
+                    .map_or(0.0, |(_, _, tf, _)| tf.rotation.yaw().to_radians());
+                let anat_hit = resolve_anatomical_hit(
+                    p_foot.to_array(),
+                    yaw_rad,
+                    hit_pos.to_array(),
+                    seg_dir.as_vec3().to_array(),
+                );
                 // Players must NEVER die or get downed from 1 single MG bullet (even Head = 35 HP
                 // or a simultaneous Coax 7.62 + CROWS 12.7 tap on Thorax = 85 HP); 20mm+ cannons stay lethal.
                 let base_dmg = if proj.shell.caliber_mm >= 20.0 {
@@ -2734,12 +2789,24 @@ pub fn step_projectiles(
                 } else {
                     16.0
                 };
+                let is_expl =
+                    proj.shell.kind != ShellKind::SmokeShell && proj.shell.explosive_mass_kg > 0.1;
                 med_damage.write(PlayerMedicalDamageEvent {
                     player: p_entity,
-                    zone: hit_zone,
+                    hit: anat_hit,
                     damage: base_dmg,
-                    is_explosive: proj.shell.kind != ShellKind::SmokeShell
-                        && proj.shell.explosive_mass_kg > 0.1,
+                    cause: if is_expl {
+                        DamageCause::Blast
+                    } else {
+                        DamageCause::Ballistic
+                    },
+                    caliber_mm: proj.shell.caliber_mm,
+                    overpressure_kpa: if is_expl && proj.shell.explosive_mass_kg >= 1.5 {
+                        700.0
+                    } else {
+                        0.0
+                    },
+                    blast_dist_m: 0.5,
                     impulse: (seg_dir.as_vec3() * 3.5 + glam::Vec3::Y * 1.5).to_array(),
                 });
                 if proj.shell.kind == ShellKind::SmokeShell {
@@ -2790,84 +2857,124 @@ pub fn step_projectiles(
                 );
                 proj.state.alive = false;
             }
-        } else if let Some(vhit) = best_voxel {
-            let kind = if proj.shell.kind == ShellKind::SmokeShell {
-                spawn_smoke_shell_cloud(
-                    &mut next_ids,
-                    aux.smoke_clouds.as_deref_mut(),
-                    &mut packets,
-                    &sessions,
-                    proj.owner_vehicle_id,
-                    &proj.shell,
-                    vhit.pos,
-                );
-                ImpactKind::NonPenetration
-            } else if let Some((blast_power, max_crater_depth)) =
-                shell_explosion_params(&proj.shell)
-            {
-                emit_shell_explosion(
-                    &mut explosions,
-                    &mut aux.blast_waves,
-                    aux.map_atlas.as_deref_mut(),
-                    &mut packets,
-                    &sessions,
-                    emitted_tick,
-                    vhit.pos,
-                    seg_dir.as_vec3(),
-                    proj.seed,
-                    proj.shell.explosive_mass_kg,
-                    blast_power,
-                    proj.shell.blast_radius_m,
-                    max_crater_depth,
-                    None,
-                );
-                ImpactKind::TerrainBlast
-            } else {
-                let face = normal_to_mc_face(vhit.normal);
-                if let Some(decal_kind) = kinetic_terrain_decal_kind(&proj.shell, face) {
-                    let host_full = match (view.as_ref(), blocks.as_deref()) {
-                        (Some(dim_view), Some(blocks_ref)) => dim_view
-                            .block(BlockPos::new(vhit.voxel[0], vhit.voxel[1], vhit.voxel[2]))
-                            .ok()
-                            .is_some_and(|st| is_full_cube_decal_host(blocks_ref, st)),
-                        _ => true,
-                    };
-                    if host_full && seen_decal_faces.insert((vhit.voxel, face)) {
-                        shrapnel_decals.push(BlockDecalEntry {
-                            pos: vhit.voxel,
-                            face,
-                            kind: decal_kind,
-                        });
+        } else {
+            // Check direct >= 30 mm cannon hits against resting post-mortem `PlayerCorpseEntity` bodies.
+            if proj.shell.caliber_mm >= sector0_medical::DISMEMBER_CALIBER_MM {
+                for mut corpse in &mut player_corpses {
+                    let center = glam::DVec3::new(corpse.pos.x, corpse.pos.y + 0.35, corpse.pos.z);
+                    let to_c = center - proj.state.prev_pos;
+                    let proj_t = to_c.dot(seg_dir);
+                    if proj_t < 0.0 || proj_t > seg_len {
+                        continue;
+                    }
+                    let closest = proj.state.prev_pos + seg_dir * proj_t;
+                    if (closest - center).length_squared() <= 0.65 * 0.65 {
+                        let is_expl = proj.shell.kind != ShellKind::SmokeShell
+                            && proj.shell.explosive_mass_kg >= 1.5;
+                        let imp = (seg_dir.as_vec3() * 12.0 + glam::Vec3::Y * 4.0).to_array();
+                        if let Some(upd) = apply_postmortem_corpse_damage(
+                            &mut corpse,
+                            BodyZone::Thorax,
+                            6.0,
+                            if is_expl {
+                                DamageCause::Blast
+                            } else {
+                                DamageCause::Ballistic
+                            },
+                            proj.shell.caliber_mm,
+                            if is_expl { 750.0 } else { 0.0 },
+                            0.5,
+                            imp,
+                        ) {
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::CorpsePostMortemUpdate(upd),
+                            );
+                        }
+                        break;
                     }
                 }
-                ImpactKind::NonPenetration
-            };
-            spawn_shrapnel_fragments(
-                &mut next_ids,
-                &proj.shell,
-                proj.owner_vehicle_id,
-                vhit.pos,
-                vhit.normal,
-                None,
-                proj.seed ^ 0xF1A9_0002,
-                &mut spawned_fragments,
-            );
-            let voxel_tnt = external_detonation_tnt_kg(&proj.shell, kind, false);
-            broadcast_sector0(
-                &mut packets,
-                sessions.iter().copied(),
-                &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
-                    projectile_id: proj.id,
-                    pos: vhit.pos.to_array(),
-                    normal: vhit.normal.to_array(),
-                    kind,
-                    hit_vehicle_id: None,
-                    in_dir: seg_dir.as_vec3().to_array(),
-                    caliber_mm: proj.shell.caliber_mm.max(0.0),
-                    tnt_eq_kg: voxel_tnt,
-                }),
-            );
-            proj.state.alive = false;
+            }
+            if let Some(vhit) = best_voxel {
+                let kind = if proj.shell.kind == ShellKind::SmokeShell {
+                    spawn_smoke_shell_cloud(
+                        &mut next_ids,
+                        aux.smoke_clouds.as_deref_mut(),
+                        &mut packets,
+                        &sessions,
+                        proj.owner_vehicle_id,
+                        &proj.shell,
+                        vhit.pos,
+                    );
+                    ImpactKind::NonPenetration
+                } else if let Some((blast_power, max_crater_depth)) =
+                    shell_explosion_params(&proj.shell)
+                {
+                    emit_shell_explosion(
+                        &mut explosions,
+                        &mut aux.blast_waves,
+                        aux.map_atlas.as_deref_mut(),
+                        &mut packets,
+                        &sessions,
+                        emitted_tick,
+                        vhit.pos,
+                        seg_dir.as_vec3(),
+                        proj.seed,
+                        proj.shell.explosive_mass_kg,
+                        blast_power,
+                        proj.shell.blast_radius_m,
+                        max_crater_depth,
+                        None,
+                    );
+                    ImpactKind::TerrainBlast
+                } else {
+                    let face = normal_to_mc_face(vhit.normal);
+                    if let Some(decal_kind) = kinetic_terrain_decal_kind(&proj.shell, face) {
+                        let host_full = match (view.as_ref(), blocks.as_deref()) {
+                            (Some(dim_view), Some(blocks_ref)) => dim_view
+                                .block(BlockPos::new(vhit.voxel[0], vhit.voxel[1], vhit.voxel[2]))
+                                .ok()
+                                .is_some_and(|st| is_full_cube_decal_host(blocks_ref, st)),
+                            _ => true,
+                        };
+                        if host_full && seen_decal_faces.insert((vhit.voxel, face)) {
+                            shrapnel_decals.push(BlockDecalEntry {
+                                pos: vhit.voxel,
+                                face,
+                                kind: decal_kind,
+                            });
+                        }
+                    }
+                    ImpactKind::NonPenetration
+                };
+                spawn_shrapnel_fragments(
+                    &mut next_ids,
+                    &proj.shell,
+                    proj.owner_vehicle_id,
+                    vhit.pos,
+                    vhit.normal,
+                    None,
+                    proj.seed ^ 0xF1A9_0002,
+                    &mut spawned_fragments,
+                );
+                let voxel_tnt = external_detonation_tnt_kg(&proj.shell, kind, false);
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+                        projectile_id: proj.id,
+                        pos: vhit.pos.to_array(),
+                        normal: vhit.normal.to_array(),
+                        kind,
+                        hit_vehicle_id: None,
+                        in_dir: seg_dir.as_vec3().to_array(),
+                        caliber_mm: proj.shell.caliber_mm.max(0.0),
+                        tnt_eq_kg: voxel_tnt,
+                    }),
+                );
+                proj.state.alive = false;
+            }
         }
 
         if proj.state.age_s > proj.max_age_s {
@@ -3337,7 +3444,7 @@ mod tests {
         let mut mid_npc = RagdollNpc::new(2, origin + DVec3::new(0.0, -1.0, mid_dist), 0.0);
         apply_backblast_to_npc(&mut mid_npc, mid_hit, dir);
         assert!(!mid_npc.is_dead());
-        assert!(mid_npc.hp < 100.0);
+        assert!(mid_npc.medical.total_hp() < 440.0);
         assert!(mid_npc.impulse.length() > 0.0 && mid_npc.impulse.length() <= 9.0 + 1e-4);
 
         // 4) Wire encode/decode roundtrip of BackblastEvent (0x14).
