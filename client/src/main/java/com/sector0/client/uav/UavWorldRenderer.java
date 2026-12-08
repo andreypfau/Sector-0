@@ -96,7 +96,8 @@ public final class UavWorldRenderer {
 		long frameNs = System.nanoTime();
 		Minecraft mc = Minecraft.getInstance();
 		ClientLevel level = mc != null ? mc.level : null;
-		boolean flirActive = Sector0ClientMod.opticsState().isFlirActive();
+		boolean flirActive = Sector0ClientMod.opticsState().isFlirActive()
+			|| UavCameraState.shared().isFlirActive();
 		SubmitNodeCollector collector = ctx.submitNodeCollector();
 		renderWorldUavs(
 			ctx.poseStack(),
@@ -137,6 +138,9 @@ public final class UavWorldRenderer {
 			renderLauncher(poseStack, collector, worldState, launcher, uavReg, cam, frameNs, nowMs, flirActive, level);
 		}
 		for (UavClientEntity uav : worldState.activeUavs()) {
+			if (UavCameraState.shared().isCameraAttachedTo(uav.uavId())) {
+				continue;
+			}
 			renderActiveUav(poseStack, collector, translucentOrder, uav, uavReg, ordReg, cam, frameNs, flirActive, level);
 		}
 		for (RatoJettisonDebris debris : worldState.ratoDebris()) {

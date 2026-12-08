@@ -2,9 +2,15 @@ package com.sector0.client.mixin;
 
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.Sector0Keybinds;
+import com.sector0.client.net.Sector0Network;
+import com.sector0.client.protocol.Sector0Messages.UavCameraSwitch;
+import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.uav.UavCameraState;
 import net.minecraft.client.CameraType;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
+import net.minecraft.client.gui.Gui;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -23,16 +29,20 @@ public abstract class MinecraftMixin {
 	@Final
 	public Options options;
 
+	@Shadow
+	@Final
+	public Gui gui;
+
 	@Inject(method = "startAttack()Z", at = @At("HEAD"), cancellable = true)
 	private void sector0$blockStartAttackWhileSeated(CallbackInfoReturnable<Boolean> cir) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		if (Sector0Keybinds.shouldBlockVanillaAttack()) {
 			cir.setReturnValue(false);
 		}
 	}
 
 	@Inject(method = "continueAttack(Z)V", at = @At("HEAD"), cancellable = true)
 	private void sector0$blockContinueAttackWhileSeated(boolean leftClick, CallbackInfo ci) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		if (Sector0Keybinds.shouldBlockVanillaAttack()) {
 			if (this.gameMode != null) {
 				this.gameMode.stopDestroyBlock();
 			}
@@ -49,19 +59,50 @@ public abstract class MinecraftMixin {
 
 	@Inject(method = "pickBlockOrEntity()V", at = @At("HEAD"), cancellable = true)
 	private void sector0$blockPickBlockWhileSeated(CallbackInfo ci) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		if (Sector0ClientMod.worldState().localSeat().isPresent()
+			|| UavCameraState.shared().shouldSuppressVanillaControls()) {
 			ci.cancel();
 		}
 	}
 
 	@Inject(method = "handleKeybinds()V", at = @At("HEAD"))
 	private void sector0$blockF5TogglePerspectiveWhileSeated(CallbackInfo ci) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		boolean seated = Sector0ClientMod.worldState().localSeat().isPresent();
+		boolean uavSuppressed = UavCameraState.shared().shouldSuppressVanillaControls();
+		if (seated || uavSuppressed) {
 			while (this.options.keyTogglePerspective.consumeClick()) {
 			}
 			if (this.options.getCameraType() != CameraType.FIRST_PERSON) {
 				this.options.setCameraType(CameraType.FIRST_PERSON);
 			}
+		}
+		if (uavSuppressed) {
+			for (KeyMapping hotbarKey : this.options.keyHotbarSlots) {
+				while (hotbarKey.consumeClick()) {
+				}
+			}
+			while (this.options.keySwapOffhand.consumeClick()) {
+			}
+			while (this.options.keyDrop.consumeClick()) {
+			}
+			while (this.options.keyInventory.consumeClick()) {
+			}
+			while (this.options.keyPlayerList.consumeClick()) {
+			}
+			this.options.keyPlayerList.setDown(false);
+		}
+	}
+
+	@Inject(method = "pauseGame(Z)V", at = @At("HEAD"), cancellable = true)
+	private void sector0$exitUavCameraOnEscape(boolean pauseOnly, CallbackInfo ci) {
+		if (!pauseOnly && this.gui != null && this.gui.screen() == null && UavCameraState.shared().isActive()) {
+			int activeId = UavCameraState.shared().activeUavId();
+			UavCameraState.shared().detach();
+			if (activeId > 0) {
+				Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_EXIT_FEED, activeId));
+			}
+			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
+			ci.cancel();
 		}
 	}
 }

@@ -10,6 +10,7 @@ import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.render.Sector0ShaderBridge;
 import com.sector0.client.render.Sector0WorldRenderer;
+import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.List;
@@ -55,6 +56,7 @@ public abstract class GameRendererMixin {
 		boolean flirActive = false;
 		boolean nvgActive = false;
 		boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
+		boolean uavCamActive = UavCameraState.shared().isActive();
 		if (!strategicActive && Sector0ClientMod.worldState().localSeat().isPresent()) {
 			OpticsState optics = Sector0ClientMod.opticsState();
 			OpticDef activeOptic = Sector0ClientMod.inputController().currentOptic().orElse(null);
@@ -69,6 +71,11 @@ public abstract class GameRendererMixin {
 					this.requestedPostEffects.add(NVG_POST_EFFECT);
 				}
 			}
+		} else if (!strategicActive && uavCamActive && UavCameraState.shared().isFlirActive()) {
+			flirActive = true;
+			if (!this.requestedPostEffects.contains(FLIR_POST_EFFECT)) {
+				this.requestedPostEffects.add(FLIR_POST_EFFECT);
+			}
 		}
 		if (this.minecraft.level != null) {
 			Identifier cinema = Sector0ShaderBridge.resolveActivePostEffect(this.minecraft, flirActive, nvgActive);
@@ -76,7 +83,7 @@ public abstract class GameRendererMixin {
 				this.requestedPostEffects.add(cinema);
 			}
 			// Chain standalone concussion/glare post-effect only while active (zero extra FBO when idle).
-			if (!strategicActive && ConcussionController.shared().hasAnyPostEffect()) {
+			if (!strategicActive && !uavCamActive && ConcussionController.shared().hasAnyPostEffect()) {
 				Identifier conc = Sector0ShaderBridge.resolveConcussionFallbackPostEffect(this.minecraft, flirActive, nvgActive);
 				if (conc != null && !this.requestedPostEffects.contains(conc)) {
 					this.requestedPostEffects.add(conc);

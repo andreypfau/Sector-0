@@ -55,6 +55,7 @@ import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
 import com.sector0.client.state.VehicleClientEntity.TimedHitDecal;
 import com.sector0.client.uav.UavAssetRegistry;
+import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.uav.UavWorldRenderer;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import java.util.ArrayList;
@@ -451,7 +452,9 @@ public final class Sector0WorldRenderer {
 
 		float camNight = computeHeadlightNightFactor(level, cam.x, cam.y, cam.z, partialTick);
 		float rainLvl = level != null ? level.getRainLevel(partialTick) : 0.0f;
-		boolean firstPersonOnFoot = camState.isFirstPerson && worldState.localSeat().isEmpty();
+		boolean firstPersonOnFoot = camState.isFirstPerson
+			&& worldState.localSeat().isEmpty()
+			&& !UavCameraState.shared().isActive();
 		Sector0ShaderBridge.beginFrame(
 			camState.projectionMatrix,
 			camState.viewRotationMatrix,

@@ -42,6 +42,7 @@ import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.UavAssetRegistry;
+import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.vfx.BlastWaveScheduler;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.CorpseRagdollPool;
@@ -60,6 +61,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -110,11 +113,24 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		void open(int jammerId);
 	}
 
+	@FunctionalInterface
+	public interface UavMissionScreenOpener {
+		void open(int launcherId, String mode);
+	}
+
 	private static VehicleRadioScreenOpener vehicleRadioScreenOpener;
 	private static Runnable tacticalRadioScreenOpener;
 	private static EwJammerScreenOpener ewJammerScreenOpener;
+	private static UavMissionScreenOpener uavMissionScreenOpener;
+	private static Consumer<String> uavWorkbenchScreenOpener;
+	private static IntConsumer uavLauncherControlScreenOpener;
 	private static BooleanSupplier tacticalRadioScreenOpenSupplier = () -> false;
 	private static BooleanSupplier uavCameraOrMissionActiveSupplier = () -> false;
+	private static BooleanSupplier uavMissionScreenOpenSupplier = () -> false;
+	private static BooleanSupplier uavWorkbenchScreenOpenSupplier = () -> false;
+	private static BooleanSupplier uavLauncherControlScreenOpenSupplier = () -> false;
+	private static String localPreppedDroneId;
+	private static boolean localPreppedBatteryInstalled;
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
 	private static float lastTrackedVelX;
@@ -222,6 +238,78 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return uavCameraOrMissionActiveSupplier.getAsBoolean();
 	}
 
+	public static void setUavMissionScreenOpener(UavMissionScreenOpener opener) {
+		uavMissionScreenOpener = opener;
+	}
+
+	public static void setUavMissionScreenOpenSupplier(BooleanSupplier supplier) {
+		uavMissionScreenOpenSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static boolean isUavMissionScreenOpen() {
+		return uavMissionScreenOpenSupplier.getAsBoolean();
+	}
+
+	public static void openUavMissionScreen(int launcherId, String mode) {
+		if (uavMissionScreenOpener != null) {
+			uavMissionScreenOpener.open(launcherId, mode);
+		}
+	}
+
+	public static void setUavWorkbenchScreenOpener(Consumer<String> opener) {
+		uavWorkbenchScreenOpener = opener;
+	}
+
+	public static void setUavWorkbenchScreenOpenSupplier(BooleanSupplier supplier) {
+		uavWorkbenchScreenOpenSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static boolean isUavWorkbenchScreenOpen() {
+		return uavWorkbenchScreenOpenSupplier.getAsBoolean();
+	}
+
+	public static void openUavWorkbenchScreen(String droneItemId) {
+		if (uavWorkbenchScreenOpener != null && droneItemId != null) {
+			uavWorkbenchScreenOpener.accept(droneItemId);
+		}
+	}
+
+	public static void setUavLauncherControlScreenOpener(IntConsumer opener) {
+		uavLauncherControlScreenOpener = opener;
+	}
+
+	public static void setUavLauncherControlScreenOpenSupplier(BooleanSupplier supplier) {
+		uavLauncherControlScreenOpenSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static boolean isUavLauncherControlScreenOpen() {
+		return uavLauncherControlScreenOpenSupplier.getAsBoolean();
+	}
+
+	public static void openUavLauncherControlScreen(int launcherId) {
+		if (uavLauncherControlScreenOpener != null) {
+			uavLauncherControlScreenOpener.accept(launcherId);
+		}
+	}
+
+	public static void setLocalPreppedDroneConfig(String droneId, boolean batteryInstalled) {
+		localPreppedDroneId = droneId;
+		localPreppedBatteryInstalled = batteryInstalled;
+	}
+
+	public static void clearLocalPreppedDroneConfig() {
+		localPreppedDroneId = null;
+		localPreppedBatteryInstalled = false;
+	}
+
+	public static boolean isLocalDronePrepped(String droneId) {
+		return droneId != null && droneId.equals(localPreppedDroneId) && localPreppedBatteryInstalled;
+	}
+
+	public static boolean isLocalPumaDepletedOfBattery() {
+		return EquipmentAssetRegistry.ID_RQ20_PUMA.equals(localPreppedDroneId) && !localPreppedBatteryInstalled;
+	}
+
 	public static void openVehicleRadioScreen(int vehicleId, CabRadioStyle style, ScreenAnchor anchor) {
 		if (vehicleRadioScreenOpener != null) {
 			vehicleRadioScreenOpener.open(vehicleId, style, anchor);
@@ -243,8 +331,17 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	@Override
 	public void onInitializeClient() {
 		Sector0Network.register(WORLD_STATE);
-		Sector0WorldRenderer.setFlirActiveSupplier(OPTICS_STATE::isFlirActive);
+		Sector0WorldRenderer.setFlirActiveSupplier(
+			() -> OPTICS_STATE.isFlirActive() || UavCameraState.shared().isFlirActive()
+		);
 		Sector0WorldRenderer.setNvgActiveSupplier(OPTICS_STATE::isNvgActive);
+		setUavCameraOrMissionActiveSupplier(
+			() -> UavCameraState.shared().isActive() || isUavMissionScreenOpen()
+		);
+		EquipmentWorldRenderer.setLocalFpvGogglesLoweredSupplier(
+			() -> UavCameraState.shared().isActive()
+				&& UavCameraState.shared().feedMode() == UavCameraState.CameraFeedMode.FPV_CAM
+		);
 		Sector0WorldRenderer.setFirstPersonOpticRoleResolver(OPTICS_STATE::activeFirstPersonOpticRole);
 		Sector0WorldRenderer.setVfxRenderer(VFX_RENDERER);
 		Sector0WorldRenderer.register(WORLD_STATE, ASSET_REGISTRY);
@@ -301,6 +398,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
 			stratCam.deactivate();
 			stratCam.clearSavedPlan();
+			UavCameraState.shared().reset();
+			clearLocalPreppedDroneConfig();
 		});
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
 		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
@@ -309,6 +408,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageRadio);
 		WORLD_STATE.addApplyListener(EquipmentWorldRenderer::onServerMessage);
+		WORLD_STATE.addApplyListener(msg -> UavCameraState.shared().onServerMessage(msg, WORLD_STATE));
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
 				int entityId = client.player.getId();

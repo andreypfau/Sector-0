@@ -1,0 +1,903 @@
+package com.sector0.client.uav;
+
+import com.sector0.client.input.CameraShakeController;
+import com.sector0.client.input.CameraShakeController.ShakeOffset;
+import com.sector0.client.input.OpticsState;
+import com.sector0.client.model.GeoModel.GeoBone;
+import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.UavDespawn;
+import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
+import com.sector0.client.protocol.Sector0Messages.UavSpawn;
+import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
+import com.sector0.client.protocol.Sector0Messages.ZoneHealthEntry;
+import com.sector0.client.render.InterpolationMath;
+import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.UavClientEntity;
+import com.sector0.client.state.ClientWorldState.UavClientEntity.UavSnapshotBracket;
+import com.sector0.client.uav.UavAssetRegistry.UavAssets;
+import java.util.Objects;
+import java.util.Optional;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
+
+/**
+ * Pure-Java client live UAV camera state and pose solver for {@code fpv_quad_10},
+ * {@code mavic_3t}, {@code rq20_puma}, and {@code lancet_3}. Tracks zoom, FLIR gating,
+ * ACRO/Nadir/GroundLock modes, flight-feel propwash/dive vibration, and forced detach guards.
+ */
+public final class UavCameraState {
+	public enum CameraFeedMode {
+		FPV_CAM,
+		MAVIC_GIMBAL,
+		PUMA_GIMBAL,
+		LANCET_NOSE
+	}
+
+	public record CameraPose(
+		double x,
+		double y,
+		double z,
+		float yawDeg,
+		float pitchDeg,
+		float rollDeg,
+		float fovDeg
+	) {
+	}
+
+	public record PilotControlAxes(
+		int flightMode,
+		float throttle,
+		float pitch,
+		float roll,
+		float yaw,
+		float camTiltDeg,
+		boolean hasActiveInput
+	) {
+	}
+
+	public static final int SWITCH_ENTER_FEED = 0;
+	public static final int SWITCH_EXIT_FEED = 1;
+	public static final int SWITCH_CYCLE_NEXT = 2;
+	public static final int SWITCH_CYCLE_PREV = 3;
+
+	public static final int SENSOR_NORMAL = 0;
+	public static final int SENSOR_NVG = 1;
+	public static final int SENSOR_FLIR = 2;
+
+	public static final int FLIGHT_MODE_STABILIZED = 0;
+	public static final int FLIGHT_MODE_ACRO = 1;
+	public static final int FLIGHT_MODE_HOVER_RECON = 2;
+
+	public static final float FORCE_DETACH_CONCUSSION_THRESHOLD = 0.45f;
+	public static final float BASE_FOV_FPV_DEG = 105.0f;
+	public static final float BASE_FOV_OPTIC_DEG = 62.0f;
+
+	public static final float FPV_DEFAULT_CAM_TILT_DEG = 25.0f;
+	public static final float FPV_MIN_CAM_TILT_DEG = 15.0f;
+	public static final float FPV_MAX_CAM_TILT_DEG = 45.0f;
+	public static final float MAVIC_DEFAULT_PITCH_DEG = -25.0f;
+	public static final float MAVIC_MIN_PITCH_DEG = -90.0f;
+	public static final float MAVIC_MAX_PITCH_DEG = 0.0f;
+	public static final float PUMA_DEFAULT_PITCH_DEG = -20.0f;
+	public static final float PUMA_MIN_PITCH_DEG = -90.0f;
+	public static final float PUMA_MAX_PITCH_DEG = 10.0f;
+
+	private static final float[] ZOOM_FPV = {1.0f};
+	private static final float[] ZOOM_LANCET = {1.0f, 2.0f, 4.0f};
+	private static final float[] ZOOM_PUMA = {1.0f, 4.0f, 8.0f, 16.0f};
+	private static final float[] ZOOM_MAVIC = {1.0f, 4.0f, 12.0f, 28.0f};
+
+	private static final float[] EYE_FPV_U = {0.0f, 1.85f, -3.1f};
+	private static final float[] EYE_LANCET_U = {0.0f, 0.0f, -12.6f};
+	private static final float[] EYE_PUMA_U = {0.0f, -2.35f, -5.0f};
+	private static final float[] EYE_MAVIC_U = {0.0f, 1.25f, -3.1f};
+
+	private static final UavCameraState SHARED = new UavCameraState();
+
+	private boolean active;
+	private int uavId = -1;
+	private int pendingAttachUavId = -1;
+	private int lastAttachedUavId = -1;
+	private int pendingServerExitUavId = -1;
+	private CameraFeedMode feedMode = CameraFeedMode.FPV_CAM;
+	private int zoomIndex;
+	private boolean flirActive;
+	private boolean acroMode;
+	private boolean nadirMode;
+	private boolean groundLock;
+	private float camTiltDeg = FPV_DEFAULT_CAM_TILT_DEG;
+	private float gimbalYawRad;
+	private float gimbalPitchRad;
+	private float propwashShakeIntensity;
+	private float diveBuffetIntensity;
+	private float acroThrottle = 0.50f;
+	private int fpvSeq;
+	private FpvLinkTelemetry latestTelemetry;
+	private float pendingYawRateAxis;
+	private float pendingPitchRateAxis;
+	private float pendingRollRateAxis;
+	private boolean lancetManualEngaged;
+	private float lastLocalHp = Float.NaN;
+
+	public UavCameraState() {
+	}
+
+	public static UavCameraState shared() {
+		return SHARED;
+	}
+
+	public boolean isActive() {
+		return active && uavId > 0;
+	}
+
+	public int activeUavId() {
+		return isActive() ? uavId : -1;
+	}
+
+	public int lastAttachedUavId() {
+		return lastAttachedUavId;
+	}
+
+	public boolean isCameraAttachedTo(int candidateUavId) {
+		return isActive() && uavId == candidateUavId;
+	}
+
+	public CameraFeedMode feedMode() {
+		return feedMode;
+	}
+
+	public int zoomIndex() {
+		return zoomIndex;
+	}
+
+	public boolean supportsFlir() {
+		return feedMode == CameraFeedMode.PUMA_GIMBAL || feedMode == CameraFeedMode.MAVIC_GIMBAL;
+	}
+
+	public boolean isFlirActive() {
+		return isActive() && supportsFlir() && flirActive;
+	}
+
+	public int sensorModeWire() {
+		return isFlirActive() ? SENSOR_FLIR : SENSOR_NORMAL;
+	}
+
+	public boolean isAcroMode() {
+		return active && feedMode == CameraFeedMode.FPV_CAM && acroMode;
+	}
+
+	public boolean isNadirMode() {
+		return active && feedMode == CameraFeedMode.MAVIC_GIMBAL && nadirMode;
+	}
+
+	public boolean isGroundLock() {
+		return active && feedMode == CameraFeedMode.PUMA_GIMBAL && groundLock;
+	}
+
+	public float camTiltDeg() {
+		return camTiltDeg;
+	}
+
+	public float gimbalYawRad() {
+		return gimbalYawRad;
+	}
+
+	public float gimbalPitchRad() {
+		return gimbalPitchRad;
+	}
+
+	public float propwashShakeIntensity() {
+		return propwashShakeIntensity;
+	}
+
+	public float diveBuffetIntensity() {
+		return diveBuffetIntensity;
+	}
+
+	public float acroThrottle() {
+		return acroThrottle;
+	}
+
+	public void setAcroThrottle(float throttle01) {
+		this.acroThrottle = Float.isFinite(throttle01) ? Math.clamp(throttle01, 0.0f, 1.0f) : 0.50f;
+	}
+
+	public int nextFpvSeq() {
+		fpvSeq++;
+		return fpvSeq;
+	}
+
+	public Optional<FpvLinkTelemetry> latestTelemetry() {
+		return Optional.ofNullable(latestTelemetry);
+	}
+
+	public boolean shouldSuppressVanillaControls() {
+		return isActive();
+	}
+
+	public int consumePendingServerExitUavId() {
+		int out = pendingServerExitUavId;
+		pendingServerExitUavId = -1;
+		return out;
+	}
+
+	public static Optional<CameraFeedMode> feedModeForSpec(String specId) {
+		if (specId == null) {
+			return Optional.empty();
+		}
+		return switch (specId) {
+			case UavAssetRegistry.ID_FPV_QUAD_10 -> Optional.of(CameraFeedMode.FPV_CAM);
+			case UavAssetRegistry.ID_MAVIC_3T -> Optional.of(CameraFeedMode.MAVIC_GIMBAL);
+			case UavAssetRegistry.ID_RQ20_PUMA -> Optional.of(CameraFeedMode.PUMA_GIMBAL);
+			case UavAssetRegistry.ID_LANCET_3 -> Optional.of(CameraFeedMode.LANCET_NOSE);
+			default -> Optional.empty();
+		};
+	}
+
+	public static float[] zoomDivisors(CameraFeedMode mode) {
+		if (mode == null) {
+			return ZOOM_FPV;
+		}
+		return switch (mode) {
+			case FPV_CAM -> ZOOM_FPV;
+			case LANCET_NOSE -> ZOOM_LANCET;
+			case PUMA_GIMBAL -> ZOOM_PUMA;
+			case MAVIC_GIMBAL -> ZOOM_MAVIC;
+		};
+	}
+
+	public static float fovFor(CameraFeedMode mode, int zoomIndex) {
+		if (mode == null || mode == CameraFeedMode.FPV_CAM) {
+			return BASE_FOV_FPV_DEG;
+		}
+		float[] table = zoomDivisors(mode);
+		int idx = Math.clamp(zoomIndex, 0, table.length - 1);
+		return Math.clamp(BASE_FOV_OPTIC_DEG / table[idx], 1.0f, 170.0f);
+	}
+
+	public float currentZoomFactor() {
+		float[] table = zoomDivisors(feedMode);
+		int idx = Math.clamp(zoomIndex, 0, table.length - 1);
+		return table[idx];
+	}
+
+	public float currentFovDeg() {
+		return fovFor(feedMode, zoomIndex);
+	}
+
+	public void attach(UavClientEntity uav) {
+		if (uav == null) {
+			return;
+		}
+		CameraFeedMode resolved = feedModeForSpec(uav.specId()).orElse(null);
+		if (resolved == null) {
+			return;
+		}
+		boolean sameUav = active && this.uavId == uav.uavId() && this.feedMode == resolved;
+		this.active = true;
+		this.uavId = uav.uavId();
+		this.pendingAttachUavId = -1;
+		this.lastAttachedUavId = uav.uavId();
+		this.pendingServerExitUavId = -1;
+		if (sameUav) {
+			return;
+		}
+		UavStateEntry curr = uav.currEntry();
+		this.feedMode = resolved;
+		this.zoomIndex = 0;
+		this.flirActive = false;
+		this.acroMode = resolved == CameraFeedMode.FPV_CAM
+			&& (curr.flags() & Sector0Flags.UAV_FLAG_ACRO_MODE) != 0;
+		this.nadirMode = false;
+		this.groundLock = false;
+		this.propwashShakeIntensity = 0.0f;
+		this.diveBuffetIntensity = 0.0f;
+		this.acroThrottle = 0.50f;
+		this.pendingYawRateAxis = 0.0f;
+		this.pendingPitchRateAxis = 0.0f;
+		this.pendingRollRateAxis = 0.0f;
+		this.lancetManualEngaged = resolved == CameraFeedMode.LANCET_NOSE
+			&& curr.flightPhase() == UavFlightPhase.MANUAL_FPV_FLIGHT;
+		switch (resolved) {
+			case FPV_CAM -> {
+				float gPitchDeg = (float) Math.toDegrees(curr.gimbalPitchRad());
+				this.camTiltDeg = (gPitchDeg >= FPV_MIN_CAM_TILT_DEG && gPitchDeg <= FPV_MAX_CAM_TILT_DEG)
+					? gPitchDeg
+					: FPV_DEFAULT_CAM_TILT_DEG;
+				this.gimbalYawRad = curr.yawRad();
+				this.gimbalPitchRad = (float) Math.toRadians(this.camTiltDeg);
+			}
+			case MAVIC_GIMBAL -> {
+				float gPitchDeg = (float) Math.toDegrees(curr.gimbalPitchRad());
+				this.camTiltDeg = (gPitchDeg >= MAVIC_MIN_PITCH_DEG && gPitchDeg <= MAVIC_MAX_PITCH_DEG)
+					? gPitchDeg
+					: MAVIC_DEFAULT_PITCH_DEG;
+				this.nadirMode = this.camTiltDeg <= -88.0f;
+				this.gimbalYawRad = curr.yawRad();
+				this.gimbalPitchRad = (float) Math.toRadians(this.camTiltDeg);
+			}
+			case PUMA_GIMBAL -> {
+				this.gimbalYawRad = wrapAngleRad(curr.gimbalYawRad());
+				this.gimbalPitchRad = clampPumaPitchRad(curr.gimbalPitchRad());
+				this.camTiltDeg = (float) Math.toDegrees(this.gimbalPitchRad);
+			}
+			case LANCET_NOSE -> {
+				this.gimbalYawRad = wrapAngleRad(curr.yawRad());
+				this.gimbalPitchRad = curr.pitchRad();
+				this.camTiltDeg = 0.0f;
+			}
+		}
+	}
+
+	public void detach() {
+		detachLocal(false);
+	}
+
+	public void detachFromServer() {
+		detachLocal(false);
+	}
+
+	private void detachWithServerNotify() {
+		detachLocal(true);
+	}
+
+	private void detachLocal(boolean notifyServer) {
+		if (notifyServer && this.active && this.uavId > 0) {
+			this.pendingServerExitUavId = this.uavId;
+		}
+		this.active = false;
+		this.uavId = -1;
+		this.pendingAttachUavId = -1;
+		this.zoomIndex = 0;
+		this.flirActive = false;
+		this.acroMode = false;
+		this.nadirMode = false;
+		this.groundLock = false;
+		this.propwashShakeIntensity = 0.0f;
+		this.diveBuffetIntensity = 0.0f;
+		this.pendingYawRateAxis = 0.0f;
+		this.pendingPitchRateAxis = 0.0f;
+		this.pendingRollRateAxis = 0.0f;
+		this.lancetManualEngaged = false;
+	}
+
+	public void reset() {
+		detachLocal(false);
+		this.lastAttachedUavId = -1;
+		this.pendingServerExitUavId = -1;
+		this.latestTelemetry = null;
+		this.fpvSeq = 0;
+		this.lastLocalHp = Float.NaN;
+	}
+
+	public void setFlirActive(boolean requested) {
+		if (!isActive() || !supportsFlir()) {
+			this.flirActive = false;
+			return;
+		}
+		this.flirActive = requested;
+	}
+
+	public boolean toggleFlir() {
+		if (!isActive() || !supportsFlir()) {
+			this.flirActive = false;
+			return false;
+		}
+		this.flirActive = !this.flirActive;
+		return this.flirActive;
+	}
+
+	public int adjustZoom(int delta) {
+		if (!isActive() || delta == 0) {
+			return zoomIndex;
+		}
+		float[] table = zoomDivisors(feedMode);
+		zoomIndex = Math.clamp(zoomIndex + (delta > 0 ? 1 : -1), 0, table.length - 1);
+		return zoomIndex;
+	}
+
+	public int cycleZoom() {
+		if (!isActive()) {
+			return zoomIndex;
+		}
+		float[] table = zoomDivisors(feedMode);
+		if (table.length <= 1) {
+			zoomIndex = 0;
+			return 0;
+		}
+		zoomIndex = (zoomIndex + 1) % table.length;
+		return zoomIndex;
+	}
+
+	public boolean toggleAcroMode() {
+		if (!isActive() || feedMode != CameraFeedMode.FPV_CAM) {
+			return false;
+		}
+		acroMode = !acroMode;
+		if (acroMode) {
+			acroThrottle = 0.50f;
+		}
+		pendingYawRateAxis = 0.0f;
+		pendingPitchRateAxis = 0.0f;
+		pendingRollRateAxis = 0.0f;
+		return acroMode;
+	}
+
+	public boolean toggleNadirMode() {
+		if (!isActive() || feedMode != CameraFeedMode.MAVIC_GIMBAL) {
+			return false;
+		}
+		nadirMode = !nadirMode;
+		camTiltDeg = nadirMode ? MAVIC_MIN_PITCH_DEG : MAVIC_DEFAULT_PITCH_DEG;
+		gimbalPitchRad = (float) Math.toRadians(camTiltDeg);
+		return nadirMode;
+	}
+
+	public boolean toggleGroundLock() {
+		if (!isActive() || feedMode != CameraFeedMode.PUMA_GIMBAL) {
+			return false;
+		}
+		groundLock = !groundLock;
+		return groundLock;
+	}
+
+	public void onServerMessage(ServerMessage msg, ClientWorldState worldState) {
+		if (msg == null) {
+			return;
+		}
+		switch (msg) {
+			case FpvLinkTelemetry tel -> {
+				this.latestTelemetry = tel;
+				if (tel.uavId() <= 0) {
+					detachFromServer();
+				} else {
+					boolean same = isActive() && this.uavId == tel.uavId();
+					if (!same) {
+						UavClientEntity uav = worldState != null
+							? worldState.activeUav(tel.uavId()).orElse(null)
+							: null;
+						if (uav != null) {
+							attach(uav);
+						} else {
+							this.pendingAttachUavId = tel.uavId();
+						}
+					}
+				}
+			}
+			case UavSpawn spawn -> {
+				if (this.pendingAttachUavId == spawn.uavId() && worldState != null) {
+					UavClientEntity uav = worldState.activeUav(spawn.uavId()).orElse(null);
+					if (uav != null) {
+						attach(uav);
+					}
+				}
+			}
+			case UavDespawn despawn -> {
+				if (despawn.uavId() == this.uavId || despawn.uavId() == this.pendingAttachUavId) {
+					detachFromServer();
+				}
+			}
+			case MedicalState med -> {
+				if (worldState != null && med.entityId() == worldState.localPlayerEntityId()) {
+					float totalHp = totalZoneHp(med);
+					boolean damaged = Float.isFinite(lastLocalHp) && totalHp + 1e-3f < lastLocalHp;
+					lastLocalHp = totalHp;
+					if (isActive() && (med.lifeState() != LifeStateKind.ALIVE || damaged)) {
+						detachWithServerNotify();
+					}
+				}
+			}
+			default -> {
+			}
+		}
+	}
+
+	public boolean reconcile(ClientWorldState worldState, float concussionIntensity01) {
+		if (worldState == null) {
+			if (isActive()) {
+				detachWithServerNotify();
+			}
+			return false;
+		}
+		boolean seated = worldState.localSeat().isPresent();
+		int localId = worldState.localPlayerEntityId();
+		boolean incapacitated = localId != Integer.MIN_VALUE && (
+			worldState.isEntityDead(localId)
+				|| worldState.localMedical(localId).map(m -> m.lifeState() != LifeStateKind.ALIVE).orElse(false)
+		);
+		boolean concussed = Float.isFinite(concussionIntensity01)
+			&& concussionIntensity01 >= FORCE_DETACH_CONCUSSION_THRESHOLD;
+
+		if (!isActive() && pendingAttachUavId > 0 && !seated && !incapacitated && !concussed) {
+			UavClientEntity pendingUav = worldState.activeUav(pendingAttachUavId).orElse(null);
+			if (pendingUav != null) {
+				attach(pendingUav);
+			}
+		}
+		if (!isActive()) {
+			return false;
+		}
+		if (seated || incapacitated || concussed) {
+			detachWithServerNotify();
+			return false;
+		}
+		UavClientEntity uav = worldState.activeUav(uavId).orElse(null);
+		if (uav == null || feedModeForSpec(uav.specId()).isEmpty()) {
+			detachFromServer();
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Routes on-foot mouse movement (in screen degrees, matching MC sensitivity) directly into the
+	 * active UAV camera or control axes without rotating the operator's physical head.
+	 *
+	 * @param yawDeltaDeg   positive = mouse moved right
+	 * @param pitchDeltaDeg positive = mouse moved down
+	 */
+	public void consumeMouseDelta(double yawDeltaDeg, double pitchDeltaDeg) {
+		if (!isActive() || !Double.isFinite(yawDeltaDeg) || !Double.isFinite(pitchDeltaDeg)) {
+			return;
+		}
+		float dx = (float) yawDeltaDeg;
+		float dy = (float) pitchDeltaDeg;
+		switch (feedMode) {
+			case PUMA_GIMBAL -> {
+				if (!groundLock) {
+					double sensScale = OpticsState.scopeSensitivityMultiplier(currentZoomFactor());
+					float dYaw = (float) Math.toRadians(dx * sensScale);
+					float dPitch = (float) Math.toRadians(dy * sensScale);
+					gimbalYawRad = wrapAngleRad(gimbalYawRad - dYaw);
+					gimbalPitchRad = clampPumaPitchRad(gimbalPitchRad - dPitch);
+					camTiltDeg = (float) Math.toDegrees(gimbalPitchRad);
+				}
+			}
+			case MAVIC_GIMBAL -> {
+				if (!nadirMode) {
+					double sensScale = OpticsState.scopeSensitivityMultiplier(currentZoomFactor());
+					camTiltDeg = Math.clamp(camTiltDeg - (float) (dy * sensScale * 0.65), MAVIC_MIN_PITCH_DEG, MAVIC_MAX_PITCH_DEG);
+					gimbalPitchRad = (float) Math.toRadians(camTiltDeg);
+				}
+				pendingYawRateAxis = Math.clamp(pendingYawRateAxis + dx * 0.14f, -1.0f, 1.0f);
+			}
+			case FPV_CAM -> {
+				if (acroMode) {
+					pendingRollRateAxis = Math.clamp(pendingRollRateAxis + dx * 0.08f, -1.0f, 1.0f);
+					pendingPitchRateAxis = Math.clamp(pendingPitchRateAxis + dy * 0.08f, -1.0f, 1.0f);
+				} else {
+					pendingYawRateAxis = Math.clamp(pendingYawRateAxis + dx * 0.12f, -1.0f, 1.0f);
+					camTiltDeg = Math.clamp(camTiltDeg - dy * 0.25f, FPV_MIN_CAM_TILT_DEG, FPV_MAX_CAM_TILT_DEG);
+					gimbalPitchRad = (float) Math.toRadians(camTiltDeg);
+				}
+			}
+			case LANCET_NOSE -> {
+				if (Math.abs(dx) > 1e-4f || Math.abs(dy) > 1e-4f) {
+					lancetManualEngaged = true;
+				}
+				pendingYawRateAxis = Math.clamp(pendingYawRateAxis + dx * 0.09f, -1.0f, 1.0f);
+				// Server step_manual_lancet_kinematics adds pitch_in: positive raises nose, so mouse UP (-dy) -> +pitchAxis.
+				pendingPitchRateAxis = Math.clamp(pendingPitchRateAxis - dy * 0.09f, -1.0f, 1.0f);
+			}
+		}
+	}
+
+	/**
+	 * Computes 20 Hz {@code FpvControlInput} axes from held movement keys plus pending mouse deltas,
+	 * decaying accumulated mouse impulse cleanly each tick.
+	 */
+	public PilotControlAxes sampleAndConsumePilotAxes(
+		UavClientEntity uav,
+		boolean forwardDown,
+		boolean backwardDown,
+		boolean leftDown,
+		boolean rightDown,
+		boolean climbDown,
+		boolean descendDown,
+		float dtS
+	) {
+		float mouseYaw = pendingYawRateAxis;
+		float mousePitch = pendingPitchRateAxis;
+		float mouseRoll = pendingRollRateAxis;
+		pendingYawRateAxis *= 0.25f;
+		pendingPitchRateAxis *= 0.25f;
+		pendingRollRateAxis *= 0.25f;
+		if (Math.abs(pendingYawRateAxis) < 0.01f) {
+			pendingYawRateAxis = 0.0f;
+		}
+		if (Math.abs(pendingPitchRateAxis) < 0.01f) {
+			pendingPitchRateAxis = 0.0f;
+		}
+		if (Math.abs(pendingRollRateAxis) < 0.01f) {
+			pendingRollRateAxis = 0.0f;
+		}
+
+		boolean anyKey = forwardDown || backwardDown || leftDown || rightDown || climbDown || descendDown;
+		boolean anyMouse = Math.abs(mouseYaw) > 0.01f || Math.abs(mousePitch) > 0.01f || Math.abs(mouseRoll) > 0.01f;
+
+		if (feedMode == CameraFeedMode.LANCET_NOSE) {
+			UavStateEntry curr = uav != null ? uav.currEntry() : null;
+			boolean opticalLocked = curr != null && (
+				curr.flightPhase() == UavFlightPhase.OPTICAL_TERMINAL_LOCK
+					|| (curr.flags() & Sector0Flags.UAV_FLAG_OPTICAL_LOCK) != 0
+			);
+			if (opticalLocked) {
+				lancetManualEngaged = false;
+				return new PilotControlAxes(FLIGHT_MODE_STABILIZED, 0.7f, 0.0f, 0.0f, 0.0f, 0.0f, false);
+			}
+			if (curr != null && curr.flightPhase() == UavFlightPhase.MANUAL_FPV_FLIGHT) {
+				lancetManualEngaged = true;
+			}
+			if (!lancetManualEngaged && !anyKey && !anyMouse) {
+				return new PilotControlAxes(FLIGHT_MODE_STABILIZED, 0.7f, 0.0f, 0.0f, 0.0f, 0.0f, false);
+			}
+			lancetManualEngaged = true;
+			float thr = forwardDown ? 1.0f : (backwardDown ? 0.4f : 0.7f);
+			float rollKey = (rightDown ? 1.0f : 0.0f) - (leftDown ? 1.0f : 0.0f);
+			float yaw = Math.clamp(mouseYaw + rollKey * 0.65f, -1.0f, 1.0f);
+			float pitch = Math.clamp(mousePitch, -1.0f, 1.0f);
+			return new PilotControlAxes(FLIGHT_MODE_STABILIZED, thr, pitch, rollKey, yaw, 0.0f, true);
+		}
+
+		if (feedMode == CameraFeedMode.PUMA_GIMBAL) {
+			return new PilotControlAxes(FLIGHT_MODE_STABILIZED, 0.0f, 0.0f, 0.0f, 0.0f, camTiltDeg, false);
+		}
+
+		if (feedMode == CameraFeedMode.FPV_CAM && acroMode) {
+			float thrDelta = (forwardDown ? 1.0f : 0.0f) - (backwardDown ? 1.0f : 0.0f);
+			float safeDt = Float.isFinite(dtS) ? Math.clamp(dtS, 0.0f, 0.1f) : 0.05f;
+			acroThrottle = Math.clamp(acroThrottle + thrDelta * 0.85f * safeDt, 0.0f, 1.0f);
+			float yaw = (rightDown ? 1.0f : 0.0f) - (leftDown ? 1.0f : 0.0f);
+			return new PilotControlAxes(
+				FLIGHT_MODE_ACRO, acroThrottle, mousePitch, mouseRoll, yaw, camTiltDeg, true
+			);
+		}
+
+		// Stabilized FPV or HoverRecon Mavic.
+		float pitch = (forwardDown ? 1.0f : 0.0f) - (backwardDown ? 1.0f : 0.0f);
+		float roll = (rightDown ? 1.0f : 0.0f) - (leftDown ? 1.0f : 0.0f);
+		float throttle = (climbDown ? 1.0f : 0.0f) - (descendDown ? 1.0f : 0.0f);
+		int mode = feedMode == CameraFeedMode.MAVIC_GIMBAL ? FLIGHT_MODE_HOVER_RECON : FLIGHT_MODE_STABILIZED;
+		return new PilotControlAxes(
+			mode,
+			throttle,
+			pitch,
+			roll,
+			mouseYaw,
+			feedMode == CameraFeedMode.MAVIC_GIMBAL && nadirMode ? MAVIC_MIN_PITCH_DEG : camTiltDeg,
+			true
+		);
+	}
+
+	public Optional<CameraPose> computeCameraPose(
+		ClientWorldState worldState,
+		UavAssetRegistry uavAssets,
+		long frameTimeNs,
+		float dtS,
+		CameraShakeController shakeController
+	) {
+		if (!isActive() || worldState == null) {
+			return Optional.empty();
+		}
+		UavClientEntity uav = worldState.activeUav(uavId).orElse(null);
+		if (uav == null) {
+			return Optional.empty();
+		}
+		UavSnapshotBracket bracket = uav.sampleAtFrameNs(frameTimeNs);
+		UavStateEntry prev = bracket.prev();
+		UavStateEntry curr = bracket.next();
+		float alpha = bracket.alpha();
+
+		double x = InterpolationMath.lerp(prev.pos()[0], curr.pos()[0], alpha);
+		double y = InterpolationMath.lerp(prev.pos()[1], curr.pos()[1], alpha);
+		double z = InterpolationMath.lerp(prev.pos()[2], curr.pos()[2], alpha);
+		float yawRad = InterpolationMath.lerpAngleRad(prev.yawRad(), curr.yawRad(), alpha);
+		float pitchRad = InterpolationMath.lerpAngleRad(prev.pitchRad(), curr.pitchRad(), alpha);
+		float rollRad = InterpolationMath.lerpAngleRad(prev.rollRad(), curr.rollRad(), alpha);
+		float gimbalYawInterp = InterpolationMath.lerpAngleRad(prev.gimbalYawRad(), curr.gimbalYawRad(), alpha);
+		float gimbalPitchInterp = InterpolationMath.lerpAngleRad(prev.gimbalPitchRad(), curr.gimbalPitchRad(), alpha);
+		float vx = InterpolationMath.lerp(prev.vel()[0], curr.vel()[0], alpha);
+		float vy = InterpolationMath.lerp(prev.vel()[1], curr.vel()[1], alpha);
+		float vz = InterpolationMath.lerp(prev.vel()[2], curr.vel()[2], alpha);
+		float propRpm = InterpolationMath.lerp(prev.propRpm(), curr.propRpm(), alpha);
+
+		float dAng = Math.abs(wrapAngleRad(curr.yawRad() - prev.yawRad()))
+			+ Math.abs(wrapAngleRad(curr.pitchRad() - prev.pitchRad()))
+			+ Math.abs(wrapAngleRad(curr.rollRad() - prev.rollRad()));
+		float angRateNorm = Math.clamp(dAng / 0.25f, 0.0f, 1.0f);
+		float speedMps = (float) Math.sqrt(vx * vx + vy * vy + vz * vz);
+		float sqrtZoom = (float) Math.sqrt(Math.max(1.0f, currentZoomFactor()));
+
+		updateFlightFeel(speedMps, vy, propRpm, angRateNorm, sqrtZoom);
+
+		ShakeOffset shake = shakeController != null
+			? shakeController.sampleUavShake(dtS, propwashShakeIntensity, diveBuffetIntensity)
+			: ShakeOffset.ZERO;
+
+		Quaternionf bodyRot = InterpolationMath.chassisRotationYXZ(yawRad, pitchRad, rollRad);
+		Vector3f localEyeM = resolveCameraBoneOffsetMeters(uav.specId(), uavAssets);
+		bodyRot.transform(localEyeM);
+		double eyeX = x + localEyeM.x;
+		double eyeY = y + localEyeM.y;
+		double eyeZ = z + localEyeM.z;
+
+		float fovDeg = currentFovDeg();
+		float outYawDeg;
+		float outPitchDeg;
+		float outRollDeg;
+
+		switch (feedMode) {
+			case FPV_CAM -> {
+				Quaternionf qCam = new Quaternionf(bodyRot)
+					.rotateX((float) Math.toRadians(camTiltDeg));
+				if (!shake.isZero()) {
+					qCam.rotateYXZ(
+						(float) Math.toRadians(-shake.yawDeg()),
+						(float) Math.toRadians(-shake.pitchDeg()),
+						(float) Math.toRadians(shake.rollDeg())
+					);
+				}
+				Vector3f euler = qCam.getEulerAnglesYXZ(new Vector3f());
+				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(euler.y));
+				outPitchDeg = (float) -Math.toDegrees(euler.x);
+				outRollDeg = InterpolationMath.wrapDegrees((float) Math.toDegrees(euler.z));
+			}
+			case LANCET_NOSE -> {
+				Quaternionf qCam = new Quaternionf(bodyRot);
+				if (!shake.isZero()) {
+					float invZ = 1.0f / sqrtZoom;
+					qCam.rotateYXZ(
+						(float) Math.toRadians(-shake.yawDeg() * invZ),
+						(float) Math.toRadians(-shake.pitchDeg() * invZ),
+						(float) Math.toRadians(shake.rollDeg() * invZ)
+					);
+				}
+				Vector3f euler = qCam.getEulerAnglesYXZ(new Vector3f());
+				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(euler.y));
+				outPitchDeg = (float) -Math.toDegrees(euler.x);
+				outRollDeg = InterpolationMath.wrapDegrees((float) Math.toDegrees(euler.z));
+			}
+			case PUMA_GIMBAL -> {
+				if (groundLock) {
+					gimbalYawRad = gimbalYawInterp;
+					gimbalPitchRad = gimbalPitchInterp;
+					camTiltDeg = (float) Math.toDegrees(gimbalPitchRad);
+				}
+				float invZ = 1.0f / sqrtZoom;
+				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(gimbalYawRad) + shake.yawDeg() * invZ);
+				outPitchDeg = Math.clamp((float) -Math.toDegrees(gimbalPitchRad) + shake.pitchDeg() * invZ, -89.95f, 89.95f);
+				outRollDeg = 0.0f;
+			}
+			case MAVIC_GIMBAL -> {
+				float invZ = 1.0f / sqrtZoom;
+				float targetPitchDeg = nadirMode ? MAVIC_MIN_PITCH_DEG : camTiltDeg;
+				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(yawRad) + shake.yawDeg() * invZ);
+				outPitchDeg = Math.clamp(-targetPitchDeg + shake.pitchDeg() * invZ, -89.95f, 90.0f);
+				outRollDeg = 0.0f;
+			}
+			default -> {
+				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(yawRad));
+				outPitchDeg = (float) -Math.toDegrees(pitchRad);
+				outRollDeg = InterpolationMath.wrapDegrees((float) Math.toDegrees(rollRad));
+			}
+		}
+
+		return Optional.of(new CameraPose(eyeX, eyeY, eyeZ, outYawDeg, outPitchDeg, outRollDeg, fovDeg));
+	}
+
+	private void updateFlightFeel(
+		float speedMps,
+		float velYMps,
+		float propRpm,
+		float angRateNorm,
+		float sqrtZoom
+	) {
+		switch (feedMode) {
+			case FPV_CAM -> {
+				float rpmNorm = Math.clamp((propRpm - 2200.0f) / 4300.0f, 0.0f, 1.0f);
+				float thrBoost = acroMode ? Math.max(rpmNorm, acroThrottle) : rpmNorm;
+				propwashShakeIntensity = Math.clamp(
+					0.08f + 0.42f * thrBoost + 0.35f * Math.clamp(speedMps / 34.0f, 0.0f, 1.0f) + 0.25f * angRateNorm,
+					0.0f, 1.0f
+				);
+				diveBuffetIntensity = (speedMps > 24.0f && velYMps < -6.0f)
+					? Math.clamp(((speedMps - 24.0f) / 14.0f) * Math.min(1.0f, -velYMps / 15.0f) * 0.45f, 0.0f, 0.55f)
+					: 0.0f;
+			}
+			case LANCET_NOSE -> {
+				propwashShakeIntensity = Math.clamp(
+					0.06f + 0.22f * Math.clamp(speedMps / 50.0f, 0.0f, 1.0f) + 0.16f * angRateNorm,
+					0.0f, 0.50f
+				);
+				diveBuffetIntensity = speedMps > 50.0f
+					? Math.clamp((speedMps - 50.0f) / 33.0f, 0.0f, 1.0f)
+					: 0.0f;
+			}
+			case MAVIC_GIMBAL -> {
+				propwashShakeIntensity = Math.clamp(
+					(0.04f + 0.12f * Math.clamp(speedMps / 18.0f, 0.0f, 1.0f)) / sqrtZoom,
+					0.0f, 0.25f
+				);
+				diveBuffetIntensity = 0.0f;
+			}
+			case PUMA_GIMBAL -> {
+				propwashShakeIntensity = Math.clamp(
+					(0.03f + 0.10f * Math.clamp(speedMps / 22.0f, 0.0f, 1.0f)) / sqrtZoom,
+					0.0f, 0.20f
+				);
+				diveBuffetIntensity = 0.0f;
+			}
+		}
+	}
+
+	private static Vector3f resolveCameraBoneOffsetMeters(String specId, UavAssetRegistry uavAssets) {
+		String boneName;
+		float[] fallbackU;
+		switch (specId) {
+			case UavAssetRegistry.ID_FPV_QUAD_10 -> {
+				boneName = "fpv_cam";
+				fallbackU = EYE_FPV_U;
+			}
+			case UavAssetRegistry.ID_LANCET_3 -> {
+				boneName = "camera_nose";
+				fallbackU = EYE_LANCET_U;
+			}
+			case UavAssetRegistry.ID_RQ20_PUMA -> {
+				boneName = "gimbal_pitch";
+				fallbackU = EYE_PUMA_U;
+			}
+			case UavAssetRegistry.ID_MAVIC_3T -> {
+				boneName = "gimbal_pitch";
+				fallbackU = EYE_MAVIC_U;
+			}
+			default -> {
+				return new Vector3f();
+			}
+		}
+		float invU = 1.0f / UavAssetRegistry.UAV_UNITS_PER_METER;
+		float[] pivot = fallbackU;
+		if (uavAssets != null) {
+			UavAssets assets = uavAssets.tryGet(specId).orElse(null);
+			if (assets != null) {
+				invU = 1.0f / Math.max(assets.unitsPerMeter(), 1.0f);
+				GeoBone bone = assets.geo().findBone(boneName).orElse(null);
+				if (bone != null) {
+					pivot = bone.pivot();
+				}
+			}
+		}
+		// Match Bedrock X-mirror convention used across EquipmentWorldRenderer & UavWorldRenderer.
+		return new Vector3f(-pivot[0] * invU, pivot[1] * invU, pivot[2] * invU);
+	}
+
+	private static float clampPumaPitchRad(float pitchRad) {
+		float minR = (float) Math.toRadians(PUMA_MIN_PITCH_DEG);
+		float maxR = (float) Math.toRadians(PUMA_MAX_PITCH_DEG);
+		return Float.isFinite(pitchRad) ? Math.clamp(pitchRad, minR, maxR) : (float) Math.toRadians(PUMA_DEFAULT_PITCH_DEG);
+	}
+
+	private static float totalZoneHp(MedicalState med) {
+		float sum = 0.0f;
+		for (ZoneHealthEntry z : med.zones()) {
+			if (Float.isFinite(z.hp())) {
+				sum += z.hp();
+			}
+		}
+		return sum;
+	}
+
+	private static float wrapAngleRad(float angle) {
+		if (!Float.isFinite(angle)) {
+			return 0.0f;
+		}
+		double wrapped = ((double) angle + Math.PI) % (2.0 * Math.PI);
+		if (wrapped < 0.0) {
+			wrapped += 2.0 * Math.PI;
+		}
+		return (float) (wrapped - Math.PI);
+	}
+}

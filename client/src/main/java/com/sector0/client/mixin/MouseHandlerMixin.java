@@ -4,6 +4,7 @@ import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.OpticsState;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.model.VehicleSpec.OpticDef;
+import com.sector0.client.uav.UavCameraState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
 import org.spongepowered.asm.mixin.Final;
@@ -42,6 +43,15 @@ public abstract class MouseHandlerMixin {
 		double vertical,
 		CallbackInfo ci
 	) {
+		UavCameraState uavCam = UavCameraState.shared();
+		if (uavCam.shouldSuppressVanillaControls()) {
+			double delta = vertical != 0.0 ? vertical : -horizontal;
+			if (Double.isFinite(delta) && delta != 0.0) {
+				uavCam.adjustZoom(delta > 0.0 ? 1 : -1);
+			}
+			ci.cancel();
+			return;
+		}
 		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
 			return;
 		}
@@ -55,8 +65,24 @@ public abstract class MouseHandlerMixin {
 		ci.cancel();
 	}
 
-	@Inject(method = "turnPlayer(D)V", at = @At("HEAD"))
+	@Inject(method = "turnPlayer(D)V", at = @At("HEAD"), cancellable = true)
 	private void sector0$scaleOpticsAimSensitivity(double movementTime, CallbackInfo ci) {
+		UavCameraState uavCam = UavCameraState.shared();
+		if (uavCam.shouldSuppressVanillaControls()) {
+			if (this.minecraft != null && this.minecraft.options != null) {
+				double sens = this.minecraft.options.sensitivity().get() * 0.6 + 0.2;
+				double degPerPx = sens * sens * sens * 8.0 * 0.15;
+				double dxDeg = this.accumulatedDX * degPerPx
+					* (this.minecraft.options.invertMouseX().get() ? -1.0 : 1.0);
+				double dyDeg = this.accumulatedDY * degPerPx
+					* (this.minecraft.options.invertMouseY().get() ? -1.0 : 1.0);
+				uavCam.consumeMouseDelta(dxDeg, dyDeg);
+			}
+			this.accumulatedDX = 0.0;
+			this.accumulatedDY = 0.0;
+			ci.cancel();
+			return;
+		}
 		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
 			return;
 		}

@@ -943,9 +943,10 @@ class VehicleHologramAndHudTest {
 			}
 		}
 
-		// 8) Keybind localization JSONs are valid UTF-8 without BOM and define all 26 keys + category.
+		// 8) Keybind localization JSONs are valid UTF-8 without BOM and define all 31 keys + 2 categories.
 		List<String> expectedLangKeys = List.of(
 			"key.category.sector0.vehicle",
+			"key.category.sector0.uav",
 			"key.sector0.enter_exit", "key.sector0.seat_prev", "key.sector0.seat_next",
 			"key.sector0.lrf", "key.sector0.smoke", "key.sector0.fpe",
 			"key.sector0.headlights", "key.sector0.stabilizer", "key.sector0.zoom",
@@ -954,7 +955,9 @@ class VehicleHologramAndHudTest {
 			"key.sector0.ir_spotlight", "key.sector0.shaders_menu", "key.sector0.artillery_map",
 			"key.sector0.deploy_toggle", "key.sector0.pod_reload", "key.sector0.spot_target",
 			"key.sector0.indirect_charge", "key.sector0.indirect_arc", "key.sector0.cab_doors",
-			"key.sector0.radio_ptt", "key.sector0.ew_toggle"
+			"key.sector0.radio_ptt", "key.sector0.ew_toggle",
+			"key.sector0.uav_tablet", "key.sector0.uav_camera_feed", "key.sector0.uav_prev",
+			"key.sector0.uav_next", "key.sector0.uav_payload_drop"
 		);
 		for (String locale : List.of("ru_ru", "en_us")) {
 			try (var in = getClass().getResourceAsStream("/assets/sector0/lang/" + locale + ".json")) {

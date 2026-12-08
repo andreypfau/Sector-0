@@ -57,6 +57,8 @@ public final class Sector0Flags {
 	public static final int FPV_INPUT_FLAG_DETONATE_MANUAL = 1 << 0;
 	public static final int FPV_INPUT_FLAG_RTH_REQUEST = 1 << 1;
 
+	public static final int SPOT_FLAG_FROM_UAV = 1 << 0;
+
 	private Sector0Flags() {
 	}
 }

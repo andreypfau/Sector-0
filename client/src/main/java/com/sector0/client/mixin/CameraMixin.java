@@ -18,6 +18,8 @@ import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavCameraState.CameraPose;
 import com.sector0.client.vfx.ConcussionController;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
@@ -156,22 +158,72 @@ public abstract class CameraMixin {
 		sector0$lastFrameNs = frameNs;
 
 		ClientWorldState worldState = Sector0ClientMod.worldState();
+		float concussionOnFoot = ConcussionController.shared().intensity();
+		UavCameraState uavCam = UavCameraState.shared();
+		uavCam.reconcile(worldState, concussionOnFoot);
+
+		if (uavCam.isActive()) {
+			CameraPose uavPose = uavCam.computeCameraPose(
+				worldState,
+				Sector0ClientMod.uavAssetRegistry(),
+				frameNs,
+				dtS,
+				Sector0ClientMod.cameraShake()
+			).orElse(null);
+			if (uavPose != null) {
+				ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
+				if (!Sector0ClientMod.isUavMissionScreenOpen()) {
+					stratCam.deactivate();
+					stratCam.clearSavedPlan();
+				}
+				sector0$hasSmoothPivot = false;
+				sector0$wasInBoresightOptic = false;
+				sector0$wasInFirstPersonCab = false;
+				Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
+				this.sector0$applyRotationWithRoll(uavPose.yawDeg(), uavPose.pitchDeg(), uavPose.rollDeg());
+				this.setPosition(uavPose.x(), uavPose.y(), uavPose.z());
+				this.detached = true;
+				return;
+			}
+		}
+
 		float aimSwayMult = worldState.localMedical(entity.getId())
 			.map(MedicalState::aimSwayMult)
 			.orElse(1.0f);
 		SeatBinding seat = worldState.localSeat().orElse(null);
 		if (seat == null) {
 			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();
-			stratCam.deactivate();
-			stratCam.clearSavedPlan();
+			boolean keepStrategic = Sector0ClientMod.isUavMissionScreenOpen();
+			if (!keepStrategic) {
+				stratCam.deactivate();
+				stratCam.clearSavedPlan();
+			}
 			sector0$hasSmoothPivot = false;
 			sector0$lastVehicleId = Integer.MIN_VALUE;
 			sector0$lastSeatId = "";
 			sector0$wasInBoresightOptic = false;
 			sector0$wasInFirstPersonCab = false;
 			Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
-			float concussion = ConcussionController.shared().intensity();
-			ShakeOffset onFootShake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussion, aimSwayMult);
+			if (keepStrategic && stratCam.isActive()) {
+				stratCam.stepSmoothing(dtS);
+				int renderDist = this.minecraft.options != null
+					? this.minecraft.options.getEffectiveRenderDistance()
+					: 12;
+				double maxSectionTopY = this.level != null
+					? ArtilleryStrategicCamera.maxSectionTopBlockY(this.level.getMaxSectionY())
+					: 320.0;
+				ArtilleryStrategicCamera.CameraPose stratPose = stratCam.computeCameraPose(
+					this.entity.getX(), this.entity.getZ(),
+					this.entity.getX(), this.entity.getZ(),
+					renderDist,
+					maxSectionTopY
+				);
+				this.setRotation(stratPose.yawDeg(), stratPose.pitchDeg());
+				this.setPosition(stratPose.x(), stratPose.y(), stratPose.z());
+				this.detached = true;
+				return;
+			}
+			ShakeOffset onFootShake = Sector0ClientMod.cameraShake().sampleWithSway(dtS, concussionOnFoot, aimSwayMult);
 			if (!onFootShake.isZero()) {
 				float viewYaw = this.entity.getViewYRot(partialTick);
 				float viewPitch = this.entity.getViewXRot(partialTick);
@@ -480,8 +532,13 @@ public abstract class CameraMixin {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
 			return;
 		}
+		UavCameraState uavCam = UavCameraState.shared();
+		if (uavCam.isActive()) {
+			cir.setReturnValue(Math.clamp(uavCam.currentFovDeg(), 1.0f, 170.0f));
+			return;
+		}
 		boolean seated = Sector0ClientMod.worldState().localSeat().isPresent();
-		if (seated && ArtilleryStrategicCamera.shared().isActive()) {
+		if ((seated || Sector0ClientMod.isUavMissionScreenOpen()) && ArtilleryStrategicCamera.shared().isActive()) {
 			cir.setReturnValue(ArtilleryStrategicCamera.STRATEGIC_FOV_DEG);
 			return;
 		}

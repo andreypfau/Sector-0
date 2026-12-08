@@ -1,6 +1,7 @@
 package com.sector0.client.mixin;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.uav.UavCameraState;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.Hud;
 import org.spongepowered.asm.mixin.Mixin;
@@ -16,7 +17,8 @@ public abstract class HudMixin {
 		cancellable = true
 	)
 	private void sector0$hideVanillaCrosshairWhileSeated(GuiGraphicsExtractor graphics, CallbackInfo ci) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		if (Sector0ClientMod.worldState().localSeat().isPresent()
+			|| UavCameraState.shared().shouldSuppressVanillaControls()) {
 			ci.cancel();
 		}
 	}
@@ -27,7 +29,8 @@ public abstract class HudMixin {
 		cancellable = true
 	)
 	private void sector0$hideVanillaHotbarAndBarsWhileSeated(GuiGraphicsExtractor graphics, CallbackInfo ci) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		if (Sector0ClientMod.worldState().localSeat().isPresent()
+			|| UavCameraState.shared().shouldSuppressVanillaControls()) {
 			ci.cancel();
 		}
 	}
