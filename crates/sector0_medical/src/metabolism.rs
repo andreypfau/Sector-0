@@ -157,12 +157,12 @@ pub fn recompute_pain(state: &mut PlayerMedicalState) {
         }
     }
 
-    let raw = (light_bleeds as f32) * 0.16
-        + (heavy_bleeds as f32) * 0.28
-        + (fractures as f32) * 0.35
-        + (shrapnel as f32) * 0.25
-        + burn_sum * 0.30
-        + (blacked as f32) * 0.22
+    let raw = (light_bleeds as f32) * 0.24
+        + (heavy_bleeds as f32) * 0.45
+        + (fractures as f32) * 0.50
+        + (shrapnel as f32) * 0.38
+        + burn_sum * 0.40
+        + (blacked as f32) * 0.34
         + state.pain_shock_01.max(0.0);
     state.meta.pain_01 = raw.clamp(0.0, 1.0);
     let suppression = if state.meta.painkiller_s > 0.0 {

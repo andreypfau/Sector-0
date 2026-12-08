@@ -77,6 +77,7 @@ public final class LimbMinigameController {
 	private String slipWarningText;
 	private float slipWarningTimerS;
 	private boolean holdingPointer;
+	private boolean plasterPeelSoundPlayed;
 
 	public LimbMinigameController(Consumer<ClientMessage> sender) {
 		this.sender = Objects.requireNonNull(sender, "sender");
@@ -155,6 +156,7 @@ public final class LimbMinigameController {
 		this.slipWarningText = null;
 		this.slipWarningTimerS = 0.0f;
 		this.holdingPointer = false;
+		this.plasterPeelSoundPlayed = false;
 	}
 
 	/**
@@ -198,6 +200,10 @@ public final class LimbMinigameController {
 			}
 		}
 		if (mode == MinigameMode.PLASTER && holdingPointer) {
+			if (!plasterPeelSoundPlayed) {
+				plasterPeelSoundPlayed = true;
+				MedicalAudioController.playTactileFx(MedicalAudioController.FX_PLASTER_PEEL, 0.78f, 1.0f);
+			}
 			stepProgress01 = Math.min(1.0f, stepProgress01 + dtSec / MIN_DWELL_PLASTER_S);
 			if (stepProgress01 >= 1.0f && stepDwellS >= MIN_DWELL_PLASTER_S) {
 				emitNextStep(MedicalClientState.STEP_PLASTER, 0);
@@ -223,6 +229,10 @@ public final class LimbMinigameController {
 		}
 		if (mode == MinigameMode.PLASTER) {
 			holdingPointer = true;
+			if (!plasterPeelSoundPlayed) {
+				plasterPeelSoundPlayed = true;
+				MedicalAudioController.playTactileFx(MedicalAudioController.FX_PLASTER_PEEL, 0.78f, 1.0f);
+			}
 			if (stepDwellS >= MIN_DWELL_PLASTER_S) {
 				emitNextStep(MedicalClientState.STEP_PLASTER, 0);
 			}

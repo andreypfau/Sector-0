@@ -620,23 +620,64 @@ public final class MedicalInspectionPipRenderer
 		}
 
 		if (MedicalAssetRegistry.ID_FIELD_PLASTER.equals(toolId)) {
-			// Plaster visibly peels backing and presses flat down onto exact wound!
-			float distOut = 0.085f * (1.0f - prog);
-			float tiltDeg = 32.0f * (1.0f - prog);
-			collector.order(2).submitCustomGeometry(poseStack, solidType(whiteTex), (p, vc) -> {
-				Matrix4f mat = new Matrix4f(p.pose()).mul(zm)
-					.translate(
-						woundLocal.x + woundNorm.x * (0.006f + distOut),
-						woundLocal.y + woundNorm.y * (0.006f + distOut),
-						woundLocal.z + woundNorm.z * (0.006f + distOut)
-					)
-					.rotateX((float) Math.toRadians(tiltDeg))
-					.scale(0.085f, 0.036f, 0.007f);
-				emitUnitBoxShaded(vc, mat, lightNorm, 0xFFD9B68C, false, new Vector3f(), new Vector3f());
-				// White gauze pad center
-				Matrix4f pad = new Matrix4f(mat).scale(0.42f, 0.72f, 1.35f);
-				emitUnitBoxShaded(vc, pad, lightNorm, 0xFFF4EFE6, false, new Vector3f(), new Vector3f());
-			});
+			// Real 3D rigged field_plaster peel-and-stick choreography oriented to exact wound surface normal!
+			// Stage 1 (0.00..0.50): hover off wound while peel_wing_l & peel_wing_r visibly curl outward & pull off.
+			// Stage 2 (0.50..0.86): backing wings gone; sterile pad_body straightens and glides flush onto the cut.
+			// Stage 3 (0.86..1.00): gentle thumb-smoothing press flush onto the skin before committing stick.
+			float peelPhase = Math.clamp(prog / 0.50f, 0.0f, 1.0f);
+			float peelEase = Pseudo3DUiToolkit.easeOutCubic(peelPhase);
+			float pressPhase = Math.clamp((prog - 0.50f) / 0.36f, 0.0f, 1.0f);
+			float pressEase = pressPhase * pressPhase * (3.0f - 2.0f * pressPhase);
+			float smoothPhase = Math.clamp((prog - 0.86f) / 0.14f, 0.0f, 1.0f);
+
+			float distOut = 0.074f * (1.0f - pressEase) + 0.004f * (1.0f - smoothPhase);
+			float approachTiltDeg = (22.0f - 6.0f * peelEase) * (1.0f - pressEase);
+			float settleRockDeg = (float) Math.sin(smoothPhase * Math.PI * 2.0) * 3.8f * (1.0f - smoothPhase * 0.4f);
+
+			Matrix4f baseMat = new Matrix4f(zm).translate(
+				woundLocal.x + woundNorm.x * distOut,
+				woundLocal.y + woundNorm.y * distOut,
+				woundLocal.z + woundNorm.z * distOut
+			);
+			// Orient model's +Y (red-cross top face) along outward wound normal so adhesive -Y faces the skin!
+			int side = targetWound != null ? (targetWound.surfaceSide() & 3) : 0;
+			switch (side) {
+				case 0 -> baseMat.rotateX((float) (-Math.PI * 0.5));
+				case 1 -> baseMat.rotateX((float) (Math.PI * 0.5));
+				case 2 -> baseMat.rotateZ((float) (-Math.PI * 0.5));
+				default -> baseMat.rotateZ((float) (Math.PI * 0.5));
+			}
+			// Natural slight diagonal orientation across the cut + approach tilt & smooth-down settle
+			baseMat
+				.rotateY((float) Math.toRadians(side <= 1 ? -14.0f : 14.0f))
+				.rotateX((float) Math.toRadians(approachTiltDeg + settleRockDeg))
+				.rotateZ((float) Math.toRadians(settleRockDeg * 0.65f));
+
+			if (toolAssets != null) {
+				float wingAngleRad = (float) Math.toRadians(145.0f * peelEase);
+				float wingPullX = 1.55f * peelEase;
+				float wingPullY = -1.05f * peelEase;
+				float wingPullZ = 0.25f * peelEase;
+				Map<String, BoneMotion> plasterMotions = Map.of(
+					"pad_body", new BoneMotion(0.0f, 0.14f * peelEase * (1.0f - pressEase), 0.0f, (float) Math.toRadians(-3.5f * peelEase * (1.0f - pressEase)), 0.0f, 0.0f),
+					"peel_wing_l", new BoneMotion(wingPullX, wingPullY, wingPullZ, 0.0f, 0.0f, wingAngleRad),
+					"peel_wing_r", new BoneMotion(-wingPullX, wingPullY, wingPullZ, 0.0f, 0.0f, -wingAngleRad)
+				);
+				Map<String, Matrix4f> toolBones = EquipmentWorldRenderer.resolveEquipmentBones(
+					toolAssets.geo(), toolAssets.unitsPerMeter(), plasterMotions
+				);
+				boolean hidePeeledWings = prog >= 0.52f;
+				float plasterScale = (spec.sx >= 0.40f) ? 0.62f : 0.48f;
+				Matrix4f geoMat = new Matrix4f(baseMat).scale(plasterScale);
+				collector.order(3).submitCustomGeometry(poseStack, solidType(toolAssets.textureId()), (p, vc) ->
+					emitGeoModelFiltered(p, vc, toolAssets.geo(), toolBones, geoMat, lightNorm, hidePeeledWings)
+				);
+			} else {
+				collector.order(2).submitCustomGeometry(poseStack, solidType(whiteTex), (p, vc) -> {
+					Matrix4f mat = new Matrix4f(p.pose()).mul(baseMat).scale(0.085f, 0.008f, 0.12f);
+					emitUnitBoxShaded(vc, mat, lightNorm, 0xFFD9B68C, false, new Vector3f(), new Vector3f());
+				});
+			}
 			return;
 		}
 
@@ -688,7 +729,22 @@ public final class MedicalInspectionPipRenderer
 			return;
 		}
 
-		// Default active tool (IFAK / CMS): clean animated 3D model hovering right beside the wound.
+		// Default active tool (IFAK / CMS): clean animated 3D model hovering right beside the wound,
+		// plus hemostatic gauze tamponade packing pad directly over heavy non-limb bleeds!
+		if (MedicalAssetRegistry.ID_IFAK_MEDKIT.equals(toolId) && targetWound != null
+			&& targetWound.kind() == MedicalClientState.WOUND_HEAVY_BLEED) {
+			float pressOsc = 0.008f + 0.014f * (float) Math.abs(Math.sin(state.animTimeS() * 6.0f));
+			collector.order(2).submitCustomGeometry(poseStack, solidType(whiteTex), (p, vc) -> {
+				Matrix4f padMat = new Matrix4f(p.pose()).mul(zm).translate(
+					woundLocal.x + woundNorm.x * (0.008f + pressOsc * (1.0f - prog * 0.65f)),
+					woundLocal.y + woundNorm.y * (0.008f + pressOsc * (1.0f - prog * 0.65f)),
+					woundLocal.z + woundNorm.z * (0.008f + pressOsc * (1.0f - prog * 0.65f))
+				);
+				int padCol = Pseudo3DUiToolkit.lerpArgb(0xFFF2ECE0, 0xFFB8242C, 0.25f + prog * 0.35f);
+				padMat.scale(0.11f, 0.095f, 0.022f + prog * 0.012f);
+				emitUnitBoxShaded(vc, padMat, lightNorm, padCol, false, new Vector3f(), new Vector3f());
+			});
+		}
 		if (toolAssets != null) {
 			float hoverY = woundY + (float) Math.cos(state.animTimeS() * 2.5f) * 0.012f;
 			float pullOff = MedicalAssetRegistry.ID_CMS_KIT.equals(toolId) ? prog * 0.12f : 0.0f;
@@ -858,11 +914,28 @@ public final class MedicalInspectionPipRenderer
 			return;
 		}
 		Map<String, Matrix4f> bones = EquipmentWorldRenderer.resolveEquipmentBones(ov.geo(), ov.unitsPerMeter(), Map.of());
-		Matrix4f mat = new Matrix4f(zoneMat).scale(
-			Math.max(0.7f, spec.sx / 0.25f),
-			Math.max(0.7f, spec.sy / 0.72f),
-			Math.max(0.7f, spec.sz / 0.25f)
-		);
+		Matrix4f mat;
+		if (MedicalAssetRegistry.OVERLAY_PLASTER.equals(overlayId)) {
+			// applied_plaster lies flat in XZ (+Y top): mount flush on the front (-Z) skin face!
+			float sc = (spec.sx >= 0.40f) ? 0.85f : 0.65f;
+			mat = new Matrix4f(zoneMat)
+				.translate(0.0f, 0.0f, -(spec.sz * 0.5f + 0.009f))
+				.rotateX((float) (-Math.PI * 0.5))
+				.rotateY((float) Math.toRadians(-14.0f))
+				.scale(sc);
+		} else if (MedicalAssetRegistry.OVERLAY_TAMPONADE.equals(overlayId)) {
+			// applied_tamponade_pad spans y=0..4.2 (center 2.1/16 = 0.131 m) facing -Z: mount flush on front skin!
+			float sc = (spec.sx >= 0.40f) ? 0.82f : 0.62f;
+			mat = new Matrix4f(zoneMat)
+				.translate(0.0f, -0.131f * sc, -(spec.sz * 0.5f + 0.012f))
+				.scale(sc);
+		} else {
+			mat = new Matrix4f(zoneMat).scale(
+				Math.max(0.7f, spec.sx / 0.25f),
+				Math.max(0.7f, spec.sy / 0.72f),
+				Math.max(0.7f, spec.sz / 0.25f)
+			);
+		}
 		collector.order(2).submitCustomGeometry(poseStack, solidType(ov.textureId()), (p, vc) ->
 			emitGeoModel(p, vc, ov.geo(), bones, mat, lightNorm)
 		);
@@ -1009,7 +1082,7 @@ public final class MedicalInspectionPipRenderer
 		Map<BodyZone, ZoneBoxSpec> map = new EnumMap<>(BodyZone.class);
 		map.put(BodyZone.HEAD, new ZoneBoxSpec(BodyZone.HEAD, 0.0f, 1.69f, 0.0f, 0.48f, 0.48f, 0.48f, 0, 0, 8, 8, 8));
 		map.put(BodyZone.THORAX, new ZoneBoxSpec(BodyZone.THORAX, 0.0f, 1.24f, 0.0f, 0.50f, 0.42f, 0.25f, 16, 16, 8, 7, 4));
-		map.put(BodyZone.STOMACH, new ZoneBoxSpec(BodyZone.STOMACH, 0.0f, 0.88f, 0.0f, 0.48f, 0.30f, 0.24f, 16, 23, 8, 5, 4));
+		map.put(BodyZone.STOMACH, new ZoneBoxSpec(BodyZone.STOMACH, 0.0f, 0.88f, 0.0f, 0.50f, 0.30f, 0.25f, 16, 23, 8, 5, 4));
 		map.put(BodyZone.LEFT_ARM, new ZoneBoxSpec(BodyZone.LEFT_ARM, -(0.25f + armW * 0.5f + 0.01f), 1.09f, 0.0f, armW, 0.72f, 0.24f, 32, 48, armPxW, 12, 4));
 		map.put(BodyZone.RIGHT_ARM, new ZoneBoxSpec(BodyZone.RIGHT_ARM, 0.25f + armW * 0.5f + 0.01f, 1.09f, 0.0f, armW, 0.72f, 0.24f, 40, 16, armPxW, 12, 4));
 		map.put(BodyZone.LEFT_LEG, new ZoneBoxSpec(BodyZone.LEFT_LEG, -0.13f, 0.36f, 0.0f, 0.24f, 0.72f, 0.24f, 16, 48, 4, 12, 4));
@@ -1133,7 +1206,7 @@ public final class MedicalInspectionPipRenderer
 	private static void woundLocalSurfacePos(ZoneBoxSpec spec, WoundWireEntry w, Vector3f out) {
 		float u = Math.clamp(Float.isFinite(w.surfaceU()) ? w.surfaceU() : 0.5f, 0.1f, 0.9f) - 0.5f;
 		float v = Math.clamp(Float.isFinite(w.surfaceV()) ? w.surfaceV() : 0.5f, 0.1f, 0.9f) - 0.5f;
-		float eps = 0.006f;
+		float eps = 0.012f;
 		// Side 0 = Front (-Z -> faces camera at yaw=0), 1 = Back (+Z), 2 = Left (-X / +X), 3 = Right
 		switch (w.surfaceSide() & 3) {
 			case 0 -> out.set(u * spec.sx, v * spec.sy, -(spec.sz * 0.5f + eps));
@@ -1174,10 +1247,10 @@ public final class MedicalInspectionPipRenderer
 			float pulse = 0.5f + 0.5f * (float) Math.sin(timeS * 6.5f);
 			return Pseudo3DUiToolkit.lerpArgb(0xFFD9262E, 0xFFFF5252, pulse);
 		}
-		float base = Math.max(1.0f, entry.baseMaxHp());
-		float ratio = Math.clamp(entry.hp() / base, 0.0f, 1.0f);
-		if (ratio < 0.99f) {
-			return XRayProjection.moduleColorArgb(ratio, false);
+		boolean hasLight = entry.wounds().stream().anyMatch(w -> w.kind() == MedicalClientState.WOUND_LIGHT_BLEED);
+		if (hasLight) {
+			float pulse = 0.5f + 0.5f * (float) Math.sin(timeS * 4.5f);
+			return Pseudo3DUiToolkit.lerpArgb(0xFFD63232, 0xFFFF684A, pulse);
 		}
 		boolean hasFrac = entry.wounds().stream().anyMatch(w -> w.kind() == MedicalClientState.WOUND_FRACTURE);
 		if (hasFrac) {
@@ -1185,6 +1258,11 @@ public final class MedicalInspectionPipRenderer
 		}
 		if (!entry.wounds().isEmpty()) {
 			return 0xFFE86832;
+		}
+		float base = Math.max(1.0f, entry.baseMaxHp());
+		float ratio = Math.clamp(entry.hp() / base, 0.0f, 1.0f);
+		if (ratio < 0.99f) {
+			return XRayProjection.moduleColorArgb(ratio, false);
 		}
 		return 0xFF56C88A; // Dressed / recovering
 	}
@@ -1248,22 +1326,40 @@ public final class MedicalInspectionPipRenderer
 			case 2 -> axisU.set(0.0f, 0.0f, 1.0f);
 			default -> axisU.set(0.0f, 0.0f, -1.0f);
 		}
-		float sz = 0.036f + 0.022f * Math.clamp(w.severity01(), 0.0f, 1.0f);
+		float zoneScale = (spec.sx >= 0.40f) ? 1.45f : 1.15f;
+		float sz = (0.042f + 0.024f * Math.clamp(w.severity01(), 0.0f, 1.0f)) * zoneScale;
 		int baseCol = MedicalClientState.woundColorArgb(w.kind());
 		if (hovered) {
-			emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 1.45f, sz * 1.45f, 0xBBFFE082, tmp);
+			emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 1.38f, sz * 1.38f, 0x48FFE082, tmp);
 		}
 		switch (w.kind()) {
 			case MedicalClientState.WOUND_LIGHT_BLEED -> {
-				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 0.9f, sz * 0.45f, 0xFFD92B36, tmp);
-				float drip = ((timeS * 0.7f + w.woundId() * 0.3f) % 1.0f) * sz * 1.6f;
-				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, -drip, sz * 0.24f, sz * 0.55f, 0xCC9E121B, tmp);
+				float pulse = 0.90f + 0.14f * (float) Math.sin(timeS * 5.0f + w.woundId());
+				// Soaked blood halo + crisp scarlet laceration + dark deep cut core + specular droplet highlight
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 1.18f * pulse, sz * 0.72f * pulse, 0xDD6C0810, tmp);
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 0.96f, sz * 0.44f, 0xFFFF2432, tmp);
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 0.68f, sz * 0.16f, 0xFF75040A, tmp);
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, -sz * 0.25f, sz * 0.12f, sz * 0.22f, sz * 0.08f, 0xCCFFA4A8, tmp);
+				// Two animated trickling blood droplets running down skin
+				float maxDrip = Math.min(sz * 1.45f, spec.sy * 0.36f);
+				float drip1 = ((timeS * 0.65f + w.woundId() * 0.31f) % 1.0f) * maxDrip;
+				float drip2 = ((timeS * 0.48f + w.woundId() * 0.73f + 0.45f) % 1.0f) * maxDrip;
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, -sz * 0.22f, -drip1, sz * 0.24f, sz * 0.48f, 0xEEB8101C, tmp);
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, sz * 0.28f, -drip2, sz * 0.18f, sz * 0.38f, 0xDD960C16, tmp);
 			}
 			case MedicalClientState.WOUND_HEAVY_BLEED -> {
-				float pulse = 0.85f + 0.28f * (float) Math.sin(timeS * 7.0f + w.woundId());
-				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 1.25f * pulse, sz * 0.95f * pulse, 0xEEB80D18, tmp);
-				emitSurfacePatch(vc, worldMat, center, axisU, axisV, -sz * 0.35f, -sz * 0.9f, sz * 0.26f, sz * 1.15f, 0xDD8C0810, tmp);
-				emitSurfacePatch(vc, worldMat, center, axisU, axisV, sz * 0.30f, -sz * 1.1f, sz * 0.22f, sz * 1.35f, 0xCC70060C, tmp);
+				float pulse = 0.88f + 0.26f * (float) Math.sin(timeS * 7.2f + w.woundId());
+				float maxStream = Math.min(sz * 1.55f, spec.sy * 0.38f);
+				// Wide pulsing arterial blood soak + bright scarlet pulsing gash + three heavy blood rivulets
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 1.48f * pulse, sz * 1.05f * pulse, 0xEE5C040A, tmp);
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 1.15f * pulse, sz * 0.72f * pulse, 0xFFFF1A26, tmp);
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.0f, 0.0f, sz * 0.76f, sz * 0.28f, 0xFF6B0308, tmp);
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, -sz * 0.32f, sz * 0.18f, sz * 0.28f, sz * 0.12f, 0xDDFF9EA4, tmp);
+				float flow1 = ((timeS * 1.05f + w.woundId() * 0.2f) % 1.0f) * maxStream * 0.45f;
+				float flow2 = ((timeS * 0.85f + w.woundId() * 0.6f + 0.5f) % 1.0f) * maxStream * 0.45f;
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, -sz * 0.42f, -(maxStream * 0.45f + flow1), sz * 0.26f, maxStream * 0.52f, 0xEE9E0A14, tmp);
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, 0.02f, -(maxStream * 0.50f + flow2), sz * 0.30f, maxStream * 0.58f, 0xFFCC101C, tmp);
+				emitSurfacePatch(vc, worldMat, center, axisU, axisV, sz * 0.44f, -(maxStream * 0.40f + flow1 * 0.8f), sz * 0.22f, maxStream * 0.46f, 0xDD84060E, tmp);
 			}
 			case MedicalClientState.WOUND_FRACTURE -> {
 				emitSurfacePatch(vc, worldMat, center, axisU, axisV, -sz * 0.35f, sz * 0.25f, sz * 0.55f, sz * 0.18f, 0xFFF5D050, tmp);
@@ -1452,10 +1548,26 @@ public final class MedicalInspectionPipRenderer
 		Matrix4f localTransform,
 		Matrix3f lightNorm
 	) {
+		emitGeoModelFiltered(pose, vc, geo, boneMats, localTransform, lightNorm, false);
+	}
+
+	private static void emitGeoModelFiltered(
+		PoseStack.Pose pose,
+		VertexConsumer vc,
+		GeoModel geo,
+		Map<String, Matrix4f> boneMats,
+		Matrix4f localTransform,
+		Matrix3f lightNorm,
+		boolean hidePlasterPeelWings
+	) {
 		Matrix4f worldMat = new Matrix4f();
 		Vector3f pos = new Vector3f();
 		Vector3f norm = new Vector3f();
 		for (GeoBone bone : geo.bones()) {
+			if (hidePlasterPeelWings
+				&& ("peel_wing_l".equals(bone.name()) || "peel_wing_r".equals(bone.name()))) {
+				continue;
+			}
 			Matrix4f bm = boneMats.get(bone.name());
 			if (bm == null || bone.quads().isEmpty()) {
 				continue;

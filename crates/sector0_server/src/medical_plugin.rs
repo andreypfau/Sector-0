@@ -63,7 +63,9 @@ const BASE_WALK_SPEED_MPS: f64 = 4.35;
 const BASE_PAINKILLER_SPRINT_MPS: f64 = 6.6;
 const SPRINT_DETECT_SPEED_MPS: f64 = 5.0;
 const WALK_DETECT_SPEED_MPS: f64 = 0.6;
-const FALL_DAMAGE_MIN_MPS: f32 = 8.5;
+const FALL_DAMAGE_MIN_BLOCKS: f32 = 5.0;
+const FALL_TELEPORT_MAX_STEP_Y_M: f64 = 6.0;
+const FALL_LANDING_STEADY_TICKS: u8 = 2;
 const KNOCKDOWN_MIN_IMPULSE_MPS: f32 = 5.5;
 const GETTING_UP_DURATION_S: f32 = 1.1;
 const RESPAWN_DELAY_S: f32 = 3.0;
@@ -135,8 +137,47 @@ pub(crate) struct LastTrackedPos(pub Option<DVec3>);
 #[derive(Component, Debug, Clone, Copy, Default)]
 pub struct LastVerticalVelocity {
     pub prev_sim_pos: Option<DVec3>,
-    pub peak_fall_speed_mps: f32,
+    pub fall_distance_m: f32,
+    pub steady_ground_ticks: u8,
     pub dead_elapsed_s: f32,
+}
+
+/// Tracks continuous vertical descent in blocks and returns `Some(fall_blocks)` only upon landing
+/// from a drop of at least `5.0` blocks (immune to normal 1.25-block jumps and 1-tick TCP lulls).
+pub fn step_fall_impact_blocks(
+    kin: &mut LastVerticalVelocity,
+    dy: f64,
+    horiz_dist: f64,
+) -> Option<f32> {
+    if !dy.is_finite()
+        || !horiz_dist.is_finite()
+        || horiz_dist > 3.5
+        || dy < -FALL_TELEPORT_MAX_STEP_Y_M
+        || dy > 4.0
+    {
+        kin.fall_distance_m = 0.0;
+        kin.steady_ground_ticks = 0;
+        return None;
+    }
+    if dy < -0.005 {
+        kin.fall_distance_m = (kin.fall_distance_m + (-dy) as f32).min(128.0);
+        kin.steady_ground_ticks = 0;
+        return None;
+    }
+    if dy > 0.02 {
+        let impact = (kin.fall_distance_m >= FALL_DAMAGE_MIN_BLOCKS).then_some(kin.fall_distance_m);
+        kin.fall_distance_m = 0.0;
+        kin.steady_ground_ticks = 0;
+        return impact;
+    }
+    kin.steady_ground_ticks = kin.steady_ground_ticks.saturating_add(1);
+    if kin.steady_ground_ticks >= FALL_LANDING_STEADY_TICKS {
+        let impact = (kin.fall_distance_m >= FALL_DAMAGE_MIN_BLOCKS).then_some(kin.fall_distance_m);
+        kin.fall_distance_m = 0.0;
+        kin.steady_ground_ticks = 0;
+        return impact;
+    }
+    None
 }
 
 /// Independent resting corpse record tracked for `60 s` so tank tracks, large shells, and heavy
@@ -1833,7 +1874,8 @@ fn process_medical_client_packets(
                 med.0 = PlayerMedicalState::new();
                 *posture = PlayerPostureState::Normal;
                 kin.dead_elapsed_s = 0.0;
-                kin.peak_fall_speed_mps = 0.0;
+                kin.fall_distance_m = 0.0;
+                kin.steady_ground_ticks = 0;
                 let respawn_pos = DVec3::from_array(PLAYER_RESPAWN_POS);
                 *tf = tf.with_translation(respawn_pos);
                 last_pos.0 = Some(respawn_pos);
@@ -2345,7 +2387,8 @@ pub(crate) fn step_medical_simulation(
                 med.0 = healthy;
                 *posture = PlayerPostureState::Normal;
                 kin.dead_elapsed_s = 0.0;
-                kin.peak_fall_speed_mps = 0.0;
+                kin.fall_distance_m = 0.0;
+                kin.steady_ground_ticks = 0;
                 if !dirty_players.contains(&entity) {
                     dirty_players.push(entity);
                 }
@@ -2358,7 +2401,8 @@ pub(crate) fn step_medical_simulation(
         // Track fall impact & horizontal sprint activity when unseated and alive.
         let mut activity = ActivityLevel::Idle;
         if occupant.is_some() {
-            kin.peak_fall_speed_mps = 0.0;
+            kin.fall_distance_m = 0.0;
+            kin.steady_ground_ticks = 0;
             kin.prev_sim_pos = None;
         } else {
             if let Some(prev_pos) = kin.prev_sim_pos
@@ -2368,45 +2412,37 @@ pub(crate) fn step_medical_simulation(
                 let dy = transform.translation.y - prev_pos.y;
                 let dz = transform.translation.z - prev_pos.z;
                 let horiz_dist = (dx * dx + dz * dz).sqrt();
-                if horiz_dist > 3.5 {
-                    // Teleport / server warp: reset fall tracking rather than applying bogus fall damage.
-                    kin.peak_fall_speed_mps = 0.0;
-                } else {
-                    let vy_mps = (dy / f64::from(dt)) as f32;
-                    if vy_mps < -0.5 {
-                        kin.peak_fall_speed_mps = kin.peak_fall_speed_mps.max(-vy_mps);
-                    } else if kin.peak_fall_speed_mps > FALL_DAMAGE_MIN_MPS {
-                        let impact_mps = kin.peak_fall_speed_mps.min(45.0);
-                        kin.peak_fall_speed_mps = 0.0;
-                        let total_fall_dmg = (impact_mps - FALL_DAMAGE_MIN_MPS) * 9.5 + 16.0;
-                        let half = total_fall_dmg * 0.5;
-                        let _ = apply_anatomical_damage(
-                            &mut med.0,
-                            AnatomicalHit::default_for(BodyZone::LeftLeg),
-                            half,
-                            DamageCause::Fall,
-                            0.0,
-                            0.0,
-                            100.0,
-                            0.15,
-                        );
-                        let _ = apply_anatomical_damage(
-                            &mut med.0,
-                            AnatomicalHit::default_for(BodyZone::RightLeg),
-                            half,
-                            DamageCause::Fall,
-                            0.0,
-                            0.0,
-                            100.0,
-                            0.15,
-                        );
-                        if !dirty_players.contains(&entity) {
-                            dirty_players.push(entity);
-                        }
-                    } else {
-                        kin.peak_fall_speed_mps = 0.0;
+                if let Some(fall_blocks) = step_fall_impact_blocks(&mut kin, dy, horiz_dist) {
+                    let excess_m = (fall_blocks - FALL_DAMAGE_MIN_BLOCKS).clamp(0.0, 30.0);
+                    let total_fall_dmg = 38.0 + excess_m * 11.0;
+                    let half = total_fall_dmg * 0.5;
+                    let _ = apply_anatomical_damage(
+                        &mut med.0,
+                        AnatomicalHit::default_for(BodyZone::LeftLeg),
+                        half,
+                        DamageCause::Fall,
+                        0.0,
+                        0.0,
+                        100.0,
+                        0.15,
+                    );
+                    let _ = apply_anatomical_damage(
+                        &mut med.0,
+                        AnatomicalHit::default_for(BodyZone::RightLeg),
+                        half,
+                        DamageCause::Fall,
+                        0.0,
+                        0.0,
+                        100.0,
+                        0.15,
+                    );
+                    recompute_pain(&mut med.0);
+                    if !dirty_players.contains(&entity) {
+                        dirty_players.push(entity);
                     }
+                }
 
+                if horiz_dist <= 3.5 {
                     let horiz_mps = horiz_dist / f64::from(dt);
                     if horiz_mps >= SPRINT_DETECT_SPEED_MPS {
                         activity = ActivityLevel::Sprint;
@@ -2420,7 +2456,8 @@ pub(crate) fn step_medical_simulation(
                     }
                 }
             } else {
-                kin.peak_fall_speed_mps = 0.0;
+                kin.fall_distance_m = 0.0;
+                kin.steady_ground_ticks = 0;
             }
             kin.prev_sim_pos = Some(transform.translation);
         }
@@ -2783,5 +2820,72 @@ fn override_downed_pose(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fall_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn normal_jump_and_short_drop_never_trigger_leg_fracture() {
+        let mut kin = LastVerticalVelocity::default();
+        // Normal Minecraft jump (~1.25 blocks up, then ~1.25 blocks down with realistic MC gravity ~0.48 m/tick!)
+        for dy in [
+            0.42, 0.33, 0.25, 0.16, 0.08, -0.08, -0.24, -0.45, -0.48, 0.0, 0.0,
+        ] {
+            assert_eq!(
+                step_fall_impact_blocks(&mut kin, dy, 0.22),
+                None,
+                "normal jump tick dy={dy} must never trigger fall damage"
+            );
+        }
+
+        // 4.5-block drop (< 5.0 blocks threshold) must also deal 0 fall damage
+        for dy in [-0.5, -0.8, -1.0, -1.1, -1.1, 0.0, 0.0] {
+            assert_eq!(
+                step_fall_impact_blocks(&mut kin, dy, 0.15),
+                None,
+                "4.5-block fall must remain below 5-block fracture threshold"
+            );
+        }
+    }
+
+    #[test]
+    fn five_block_fall_and_tcp_gap_trigger_leg_fracture_damage() {
+        let mut kin = LastVerticalVelocity::default();
+        // 5.2-block fall with a 1-tick TCP zero-dy lull mid-air
+        let mut triggered = None;
+        for dy in [-0.6, -0.9, -1.1, 0.0, -1.3, -1.3, 0.0, 0.0] {
+            if let Some(blocks) = step_fall_impact_blocks(&mut kin, dy, 0.15) {
+                triggered = Some(blocks);
+            }
+        }
+        let blocks = triggered.expect("5.2-block fall must trigger impact after landing");
+        assert!((blocks - 5.2).abs() < 1e-3, "got {blocks}");
+
+        // Verify resulting fall damage fractures legs
+        let mut state = PlayerMedicalState::new();
+        let half = (38.0 + (blocks - FALL_DAMAGE_MIN_BLOCKS).max(0.0) * 11.0) * 0.5;
+        let _ = apply_anatomical_damage(
+            &mut state,
+            AnatomicalHit::default_for(BodyZone::LeftLeg),
+            half,
+            DamageCause::Fall,
+            0.0,
+            0.0,
+            100.0,
+            0.15,
+        );
+        assert!(state.zone(BodyZone::LeftLeg).fractured);
+        assert!(state.meta.effective_pain_01 >= 0.45);
+    }
+
+    #[test]
+    fn teleport_drop_resets_without_bogus_fall_damage() {
+        let mut kin = LastVerticalVelocity::default();
+        assert_eq!(step_fall_impact_blocks(&mut kin, -12.0, 0.0), None);
+        assert_eq!(step_fall_impact_blocks(&mut kin, 0.0, 0.0), None);
+        assert_eq!(step_fall_impact_blocks(&mut kin, 0.0, 0.0), None);
     }
 }

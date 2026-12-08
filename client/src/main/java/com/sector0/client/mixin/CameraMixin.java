@@ -158,6 +158,18 @@ public abstract class CameraMixin {
 	@Unique
 	private float sector0$smoothDownedRoll;
 
+	@Unique
+	private float sector0$smoothPainPitch;
+
+	@Unique
+	private float sector0$smoothPainRoll;
+
+	@Unique
+	private float sector0$prevPainForWince;
+
+	@Unique
+	private float sector0$painWinceImpulse;
+
 	@Inject(method = "tick()V", at = @At("TAIL"))
 	private void sector0$applyDownedCrawlEyeHeight(CallbackInfo ci) {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
@@ -306,6 +318,31 @@ public abstract class CameraMixin {
 			float targetDownedRoll = downedNow ? -9.5f : 0.0f;
 			float downedAlpha = dtS > 0.0f ? (1.0f - (float) Math.exp(-dtS / 0.14f)) : 1.0f;
 			sector0$smoothDownedRoll += (targetDownedRoll - sector0$smoothDownedRoll) * downedAlpha;
+
+			// Smooth, organic painful breathing heave + brief physical wince on fresh injury (zero harsh jitter!)
+			float effPain = (det != null && Float.isFinite(det.effectivePain01()))
+				? Math.clamp(det.effectivePain01(), 0.0f, 1.0f)
+				: 0.0f;
+			if (!downedNow && effPain >= 0.18f && (effPain - sector0$prevPainForWince) >= 0.12f) {
+				sector0$painWinceImpulse = Math.max(sector0$painWinceImpulse, Math.min(2.6f, effPain * 3.0f));
+			}
+			sector0$prevPainForWince = effPain;
+			if (dtS > 0.0f && sector0$painWinceImpulse > 1e-4f) {
+				sector0$painWinceImpulse *= (float) Math.exp(-dtS / 0.35f);
+			} else if (effPain < 0.05f) {
+				sector0$painWinceImpulse = 0.0f;
+			}
+			float painTargetPitch = 0.0f;
+			float painTargetRoll = 0.0f;
+			if (!downedNow && effPain >= 0.20f) {
+				float pTime = (float) ((frameNs & 0x3FFF_FFFF_FFFFL) * 1e-9);
+				painTargetPitch = (float) Math.sin(pTime * 2.45f) * 0.48f * effPain + sector0$painWinceImpulse;
+				painTargetRoll = (float) Math.cos(pTime * 1.70f) * 0.85f * effPain + sector0$painWinceImpulse * 0.55f;
+			}
+			float painAlpha = dtS > 0.0f ? (1.0f - (float) Math.exp(-dtS / 0.12f)) : 1.0f;
+			sector0$smoothPainPitch += (painTargetPitch - sector0$smoothPainPitch) * painAlpha;
+			sector0$smoothPainRoll += (painTargetRoll - sector0$smoothPainRoll) * painAlpha;
+
 			float vomitPitch = HumanoidRagdollSolver.computeVomitPitchDeg(sector0$vomitElapsedS);
 			WeaponClientState ws = Sector0ClientMod.weaponClientState();
 			WeaponProceduralPhysics wPhys = ws.physics();
@@ -338,9 +375,9 @@ public abstract class CameraMixin {
 			if (Math.abs(limp.eyeDyM()) > 1e-4f) {
 				this.setPosition(this.position.x, this.position.y + limp.eyeDyM(), this.position.z);
 			}
-			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch + adsSwayPitch;
+			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch + adsSwayPitch + sector0$smoothPainPitch;
 			float totalYaw = onFootShake.yawDeg() + adsSwayYaw;
-			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + sector0$smoothDownedRoll;
+			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + sector0$smoothDownedRoll + sector0$smoothPainRoll;
 			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalYaw) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {
 				float viewYaw = this.entity.getViewYRot(partialTick);
 				float viewPitch = this.entity.getViewXRot(partialTick);

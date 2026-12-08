@@ -443,6 +443,7 @@ pub fn apply_anatomical_damage(
         state.life_state = LifeState::Downed {
             bleedout_s: remaining,
         };
+        crate::metabolism::recompute_pain(state);
         state.recompute_modifiers();
         return MedicalDamageOutcome {
             life_state: state.life_state,
@@ -482,6 +483,7 @@ pub fn apply_anatomical_damage(
         state.life_state = LifeState::Downed {
             bleedout_s: DEFAULT_BLEEDOUT_S,
         };
+        crate::metabolism::recompute_pain(state);
         state.recompute_modifiers();
         return MedicalDamageOutcome {
             life_state: state.life_state,
@@ -490,6 +492,7 @@ pub fn apply_anatomical_damage(
         };
     }
 
+    crate::metabolism::recompute_pain(state);
     state.recompute_modifiers();
     MedicalDamageOutcome {
         life_state: LifeState::Alive,
@@ -650,6 +653,7 @@ pub fn apply_anatomical_damage_batch(
         state.life_state = LifeState::Downed {
             bleedout_s: remaining,
         };
+        crate::metabolism::recompute_pain(state);
         state.recompute_modifiers();
         return MedicalDamageOutcome {
             life_state: state.life_state,
@@ -674,6 +678,7 @@ pub fn apply_anatomical_damage_batch(
         state.life_state = LifeState::Downed {
             bleedout_s: DEFAULT_BLEEDOUT_S,
         };
+        crate::metabolism::recompute_pain(state);
         state.recompute_modifiers();
         return MedicalDamageOutcome {
             life_state: state.life_state,
@@ -682,6 +687,7 @@ pub fn apply_anatomical_damage_batch(
         };
     }
 
+    crate::metabolism::recompute_pain(state);
     state.recompute_modifiers();
     MedicalDamageOutcome {
         life_state: LifeState::Alive,

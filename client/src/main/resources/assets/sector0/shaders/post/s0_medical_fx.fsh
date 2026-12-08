@@ -60,19 +60,38 @@ void main() {
     float aspect = OutSize.x / max(OutSize.y, 1.0);
     float rad = length(centered * vec2(min(aspect, 1.45), 1.0));
 
-    // 3) Desaturation & pain edge ache.
-    float desat = clamp((lowHp * 0.52 + pain * 0.30) * tintScale, 0.0, 0.72);
+    // 3) Visceral unsuppressed pain peripheral throb, edge blur & chromatic ache (suppressed by Analgin/Morphine!).
+    if (pain > 0.02) {
+        float painPulse = 0.58 + 0.42 * pow(0.5 + 0.5 * sin(t * (4.8 + pain * 4.5)), 2.0);
+        float edgeAche = smoothstep(0.18, 0.78, rad) * pain * painPulse;
+        vec2 radDir = rad > 0.001 ? normalize(centered) : vec2(0.0);
+        float blurOff = edgeAche * 0.011;
+        vec3 pBlur = (
+            texture(InSampler, clamp(uv + radDir * blurOff, 0.002, 0.998)).rgb +
+            texture(InSampler, clamp(uv - radDir * blurOff * 0.7, 0.002, 0.998)).rgb
+        ) * 0.5;
+        col = mix(col, pBlur, clamp(edgeAche * 0.72, 0.0, 0.65));
+        float caOff = edgeAche * 0.0065 * tintScale;
+        float rCh = texture(InSampler, clamp(uv + radDir * caOff, 0.002, 0.998)).r;
+        float bCh = texture(InSampler, clamp(uv - radDir * caOff, 0.002, 0.998)).b;
+        col = mix(col, vec3(rCh, col.g, bCh), clamp(edgeAche * 0.65 * tintScale, 0.0, 0.55));
+        float painTint = smoothstep(0.22, 0.84, rad) * pain * painPulse * 0.46 * tintScale;
+        col = mix(col, vec3(0.42, 0.04, 0.05), painTint);
+    }
+
+    // 4) Desaturation & pain shock dulling.
+    float desat = clamp((lowHp * 0.52 + pain * 0.36) * tintScale, 0.0, 0.76);
     if (desat > 0.005) {
         float luma = dot(col, vec3(0.299, 0.587, 0.114));
         col = mix(col, vec3(luma), desat);
     }
 
-    // 4) Corner capillaries web mask (scales strongly as total HP drops, beats with pulse).
-    if (lowHp > 0.01 || pain > 0.05) {
+    // 5) Corner capillaries web mask (scales strongly as HP drops or pain throbs, beats with pulse).
+    if (lowHp > 0.01 || pain > 0.04) {
         vec4 capTex = texture(CapillarySampler, texCoord);
-        float pulse = 0.86 + 0.14 * sin(t * (5.8 + lowHp * 6.0));
-        float capWeight = clamp((lowHp * 0.92 + pain * 0.24) * capTex.a * pulse * tintScale, 0.0, 0.95);
-        vec3 capCol = mix(vec3(0.46, 0.03, 0.04), vec3(0.74, 0.07, 0.08), capTex.r);
+        float pulse = 0.82 + 0.18 * sin(t * (5.6 + max(lowHp, pain) * 6.0));
+        float capWeight = clamp((lowHp * 0.92 + pain * 0.54) * capTex.a * pulse * tintScale, 0.0, 0.95);
+        vec3 capCol = mix(vec3(0.46, 0.03, 0.04), vec3(0.78, 0.07, 0.08), capTex.r);
         col = mix(col, capCol, capWeight);
     }
 

@@ -86,7 +86,7 @@ public final class MedicalShaderBridge {
 		float exhaustion01 = Math.clamp((20.0f - finite(state.energy())) / 20.0f, 0.0f, 1.0f);
 		float pain01 = Math.clamp(finite(state.effectivePain01()), 0.0f, 1.0f);
 		float tunnel01 = Math.clamp(
-			lowHp01 * 0.78f + pain01 * 0.25f + dehydration01 * 0.35f + exhaustion01 * 0.35f,
+			lowHp01 * 0.78f + pain01 * 0.44f + dehydration01 * 0.35f + exhaustion01 * 0.35f,
 			0.0f, 1.0f
 		);
 		float painkiller01 = state.painkillerS() > 0.0f
