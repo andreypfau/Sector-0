@@ -1,15 +1,57 @@
-use crate::zones::{BodyZone, DismembermentKind, LifeState, PlayerMedicalState};
+use crate::zones::{
+    BodyZone, DismembermentKind, LifeState, PlayerMedicalState, WoundInstance, WoundKind,
+};
 
-pub const DEFAULT_BLEEDOUT_S: f32 = 20.0;
+pub const DEFAULT_BLEEDOUT_S: f32 = 30.0;
 pub const OVERKILL_INSTANT_DEATH: f32 = 2.5;
 pub const OVERKILL_EXPLOSIVE_SCATTER: f32 = 3.0;
-pub const OVERKILL_ZONE_DESTROYED: f32 = 4.0;
+pub const OVERKILL_ZONE_DESTROYED: f32 = 5.0;
+pub const DISMEMBER_CALIBER_MM: f32 = 30.0;
+pub const DISMEMBER_OVERPRESSURE_KPA: f32 = 600.0;
+pub const DISMEMBER_BLAST_DIST_M: f32 = 3.5;
 
-const BLEED_DPS: f32 = 2.0;
+const LIGHT_BLEED_BASE_DPS: f32 = 0.65;
+const HEAVY_BLEED_BASE_DPS: f32 = 2.20;
 const BLEED_TRIGGER_FRAC: f32 = 0.5;
 const DOWNED_FINISH_DAMAGE: f32 = 20.0;
+const SPRINT_TRAUMA_INTERVAL_S: f32 = 0.75;
 
-/// Result of applying a single damage event to a player body zone.
+/// Physical cause of a damage event driving wound generation and dismemberment rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DamageCause {
+    Shrapnel,
+    Ballistic,
+    Blast,
+    Backblast,
+    Fire,
+    BluntImpact,
+    TrackCrush,
+    VehicleInterior,
+    Fall,
+}
+
+/// Exact anatomical hit location on a humanoid body for 3D wound placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnatomicalHit {
+    pub zone: BodyZone,
+    /// `0=Front, 1=Back, 2=Outer, 3=Inner`.
+    pub surface_side: u8,
+    pub surface_u: f32,
+    pub surface_v: f32,
+}
+
+impl AnatomicalHit {
+    pub const fn default_for(zone: BodyZone) -> Self {
+        Self {
+            zone,
+            surface_side: 0,
+            surface_u: 0.5,
+            surface_v: 0.5,
+        }
+    }
+}
+
+/// Result of applying a single damage event to a player or NPC body zone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MedicalDamageOutcome {
     pub life_state: LifeState,
@@ -17,24 +59,150 @@ pub struct MedicalDamageOutcome {
     pub spawn_blood_pool: bool,
 }
 
-fn classify_dismemberment(
-    zone: BodyZone,
-    overkill_ratio: f32,
-    is_explosive: bool,
-) -> DismembermentKind {
-    if is_explosive && overkill_ratio >= OVERKILL_EXPLOSIVE_SCATTER {
-        DismembermentKind::FullBlastScatter
-    } else if overkill_ratio >= OVERKILL_ZONE_DESTROYED {
-        DismembermentKind::ZoneDestroyed(zone)
+/// Resolves world hit coordinates into an anatomical body zone (including Left/Right limb split)
+/// and normalized surface coordinates `(surface_side, u, v)` for 3D wound rendering.
+///
+/// Coordinate convention (`AGENTS.md`): `yaw_rad = 0` faces `-Z`, right is `+X`, up is `+Y`.
+pub fn resolve_anatomical_hit(
+    foot_pos: [f64; 3],
+    yaw_rad: f32,
+    hit_pos: [f64; 3],
+    incoming_dir: [f32; 3],
+) -> AnatomicalHit {
+    if !foot_pos.iter().all(|v| v.is_finite())
+        || !hit_pos.iter().all(|v| v.is_finite())
+        || !yaw_rad.is_finite()
+    {
+        return AnatomicalHit::default_for(BodyZone::Thorax);
+    }
+
+    let dx = (hit_pos[0] - foot_pos[0]) as f32;
+    let local_y = (hit_pos[1] - foot_pos[1]) as f32;
+    let dz = (hit_pos[2] - foot_pos[2]) as f32;
+
+    // Facing -Z at yaw=0: forward = (-sin(yaw), 0, -cos(yaw)), right = (cos(yaw), 0, -sin(yaw)).
+    let (sin_y, cos_y) = yaw_rad.sin_cos();
+    let local_x = dx * cos_y - dz * sin_y;
+    let local_fwd = -dx * sin_y - dz * cos_y;
+
+    let (zone, seg_min_y, seg_max_y, seg_center_x, seg_half_w): (BodyZone, f32, f32, f32, f32) =
+        if local_y >= 1.42 {
+        (BodyZone::Head, 1.42, 1.88, 0.0, 0.24)
+    } else if local_y >= 1.00 {
+        if local_x <= -0.21 {
+            (BodyZone::LeftArm, 0.72, 1.42, -0.34, 0.14)
+        } else if local_x >= 0.21 {
+            (BodyZone::RightArm, 0.72, 1.42, 0.34, 0.14)
+        } else {
+            (BodyZone::Thorax, 1.00, 1.42, 0.0, 0.22)
+        }
+    } else if local_y >= 0.72 {
+        if local_x <= -0.22 {
+            (BodyZone::LeftArm, 0.72, 1.42, -0.34, 0.14)
+        } else if local_x >= 0.22 {
+            (BodyZone::RightArm, 0.72, 1.42, 0.34, 0.14)
+        } else {
+            (BodyZone::Stomach, 0.72, 1.00, 0.0, 0.22)
+        }
+    } else if local_x < 0.0 {
+        (BodyZone::LeftLeg, 0.0, 0.72, -0.13, 0.14)
     } else {
-        DismembermentKind::IntactRagdoll
+        (BodyZone::RightLeg, 0.0, 0.72, 0.13, 0.14)
+    };
+
+    let (dir_x, dir_fwd) = if incoming_dir.iter().all(|v| v.is_finite()) {
+        (
+            incoming_dir[0] * cos_y - incoming_dir[2] * sin_y,
+            -incoming_dir[0] * sin_y - incoming_dir[2] * cos_y,
+        )
+    } else {
+        (0.0, -1.0)
+    };
+
+    // Incoming vector points along projectile motion: coming toward player's front has dir_fwd < 0.
+    let surface_side = if dir_fwd.abs() >= dir_x.abs() {
+        if dir_fwd <= 0.0 { 0 } else { 1 }
+    } else {
+        let is_left_limb = matches!(zone, BodyZone::LeftArm | BodyZone::LeftLeg);
+        let hit_from_right = dir_x < 0.0;
+        if (is_left_limb && !hit_from_right) || (!is_left_limb && hit_from_right) {
+            2 // Outer
+        } else {
+            3 // Inner
+        }
+    };
+
+    let span_y = (seg_max_y - seg_min_y).max(0.1);
+    let surface_v = ((local_y - seg_min_y) / span_y).clamp(0.15, 0.85);
+    let u_raw = if surface_side <= 1 {
+        0.5 + ((local_x - seg_center_x) / (seg_half_w * 2.0))
+    } else {
+        0.5 + (local_fwd / 0.30)
+    };
+    let surface_u = u_raw.clamp(0.15, 0.85);
+
+    AnatomicalHit {
+        zone,
+        surface_side,
+        surface_u,
+        surface_v,
     }
 }
 
-fn propagate_overflow(state: &mut PlayerMedicalState, source_zone: BodyZone, excess: f32) {
-    if !excess.is_finite() || excess <= 0.0 {
+/// Unified strict massive-trauma dismemberment threshold shared by both Players and `RagdollNpc`
+/// (including `KnockedDown`, `Downed`, and post-mortem `Dead` corpses).
+pub fn classify_unified_dismemberment(
+    zone: BodyZone,
+    overkill_ratio: f32,
+    cause: DamageCause,
+    caliber_mm: f32,
+    overpressure_kpa: f32,
+    blast_dist_m: f32,
+) -> DismembermentKind {
+    let ok = if overkill_ratio.is_finite() {
+        overkill_ratio
+    } else {
+        0.0
+    };
+    let cal = if caliber_mm.is_finite() {
+        caliber_mm
+    } else {
+        0.0
+    };
+    let op = if overpressure_kpa.is_finite() {
+        overpressure_kpa
+    } else {
+        0.0
+    };
+    let dist = if blast_dist_m.is_finite() {
+        blast_dist_m
+    } else {
+        f32::INFINITY
+    };
+
+    if cause == DamageCause::TrackCrush {
+        return DismembermentKind::Crushed;
+    }
+    if (cause == DamageCause::Blast && op >= DISMEMBER_OVERPRESSURE_KPA && dist <= DISMEMBER_BLAST_DIST_M)
+        || (cause == DamageCause::VehicleInterior && ok >= OVERKILL_EXPLOSIVE_SCATTER)
+    {
+        return DismembermentKind::FullBlastScatter;
+    }
+    if cal >= DISMEMBER_CALIBER_MM || ok >= OVERKILL_ZONE_DESTROYED {
+        return DismembermentKind::ZoneDestroyed(zone);
+    }
+    DismembermentKind::IntactRagdoll
+}
+
+pub(crate) fn propagate_overflow(
+    state: &mut PlayerMedicalState,
+    source_zone: BodyZone,
+    raw_excess: f32,
+) {
+    if !raw_excess.is_finite() || raw_excess <= 0.0 {
         return;
     }
+    let excess = raw_excess * source_zone.blackout_overflow_mult();
     let total_other_hp: f32 = state
         .zones
         .iter()
@@ -52,45 +220,140 @@ fn propagate_overflow(state: &mut PlayerMedicalState, source_zone: BodyZone, exc
     }
 }
 
-fn apply_hit_trauma(
+fn push_wound(
     state: &mut PlayerMedicalState,
-    zone: BodyZone,
-    damage: f32,
-    is_explosive: bool,
+    hit: AnatomicalHit,
+    kind: WoundKind,
+    severity_01: f32,
 ) {
-    let z = state.zone_mut(zone);
-    let prev_hp = z.hp;
-    z.hp = (prev_hp - damage).max(0.0);
+    let id = state.alloc_wound_id();
+    state.zone_mut(hit.zone).add_wound(WoundInstance {
+        wound_id: id,
+        kind,
+        severity_01: severity_01.clamp(0.15, 1.0),
+        surface_side: hit.surface_side,
+        surface_u: hit.surface_u,
+        surface_v: hit.surface_v,
+    });
+}
 
-    if z.hp == 0.0 || damage >= z.max_hp * BLEED_TRIGGER_FRAC || (is_explosive && damage >= 15.0) {
-        z.bleeding = true;
-    }
-    if (zone.is_limb() && (z.hp == 0.0 || damage >= z.max_hp * BLEED_TRIGGER_FRAC))
-        || (is_explosive && damage >= z.max_hp * 0.75)
-    {
-        z.fractured = true;
-    }
+fn generate_cause_wounds(
+    state: &mut PlayerMedicalState,
+    hit: AnatomicalHit,
+    damage: f32,
+    cause: DamageCause,
+    caliber_mm: f32,
+    rng_unit: f32,
+) {
+    let r = if rng_unit.is_finite() {
+        rng_unit.clamp(0.0, 0.9999)
+    } else {
+        0.5
+    };
+    let z_max = state.zone(hit.zone).max_hp.max(1.0);
+    let z_hp_after = state.zone(hit.zone).hp;
+    let sev = (damage / z_max).clamp(0.25, 1.0);
 
-    let excess = (damage - prev_hp).max(0.0);
-    if excess > 0.0 {
-        propagate_overflow(state, zone, excess);
+    match cause {
+        DamageCause::Shrapnel => {
+            if damage >= 22.0 && r < 0.45 {
+                push_wound(state, hit, WoundKind::HeavyBleed, sev);
+            } else if damage >= 8.0 || z_hp_after <= 0.0 {
+                push_wound(state, hit, WoundKind::LightBleed, sev);
+            }
+            if z_hp_after <= 0.0 || (damage >= 14.0 && r < 0.60) {
+                push_wound(state, hit, WoundKind::LodgedShrapnel, sev);
+            }
+            if hit.zone.is_limb() && (z_hp_after <= 0.0 || (damage >= 28.0 && r < 0.35)) {
+                push_wound(state, hit, WoundKind::Fracture, sev);
+            }
+        }
+        DamageCause::Ballistic => {
+            if caliber_mm >= 12.0 {
+                if r < 0.75 || z_hp_after <= 0.0 {
+                    push_wound(state, hit, WoundKind::HeavyBleed, sev);
+                } else {
+                    push_wound(state, hit, WoundKind::LightBleed, sev);
+                }
+                if hit.zone.is_limb() && (z_hp_after <= 0.0 || r < 0.60) {
+                    push_wound(state, hit, WoundKind::Fracture, sev);
+                }
+            } else {
+                if r < 0.30 && damage >= 18.0 {
+                    push_wound(state, hit, WoundKind::HeavyBleed, sev);
+                } else if damage >= 8.0 || z_hp_after <= 0.0 {
+                    push_wound(state, hit, WoundKind::LightBleed, sev);
+                }
+                if hit.zone.is_limb() && (z_hp_after <= 0.0 || damage >= z_max * BLEED_TRIGGER_FRAC)
+                {
+                    push_wound(state, hit, WoundKind::Fracture, sev);
+                }
+            }
+        }
+        DamageCause::Blast => {
+            if damage >= 26.0 || z_hp_after <= 0.0 {
+                push_wound(state, hit, WoundKind::HeavyBleed, sev);
+            } else if damage >= 10.0 {
+                push_wound(state, hit, WoundKind::LightBleed, sev);
+            }
+            if hit.zone.is_limb() && (z_hp_after <= 0.0 || damage >= z_max * 0.45) {
+                push_wound(state, hit, WoundKind::Fracture, sev);
+            }
+        }
+        DamageCause::Backblast => {
+            push_wound(state, hit, WoundKind::Burn, sev.clamp(0.4, 1.0));
+            if r < 0.35 || z_hp_after <= 0.0 {
+                push_wound(state, hit, WoundKind::LightBleed, sev);
+            }
+        }
+        DamageCause::Fire => {
+            push_wound(state, hit, WoundKind::Burn, (damage / 30.0).clamp(0.2, 1.0));
+        }
+        DamageCause::BluntImpact | DamageCause::TrackCrush => {
+            if hit.zone.is_limb() && (z_hp_after <= 0.0 || (damage >= 15.0 && r < 0.65)) {
+                push_wound(state, hit, WoundKind::Fracture, sev);
+            }
+            if damage >= 20.0 && r < 0.25 {
+                push_wound(state, hit, WoundKind::LightBleed, sev);
+            }
+        }
+        DamageCause::VehicleInterior => {
+            push_wound(state, hit, WoundKind::Burn, sev);
+            push_wound(state, hit, WoundKind::HeavyBleed, sev);
+            if r < 0.55 {
+                push_wound(state, hit, WoundKind::LodgedShrapnel, sev);
+            }
+        }
+        DamageCause::Fall => {
+            if hit.zone.is_leg() && (z_hp_after <= 0.0 || damage >= 18.0) {
+                push_wound(state, hit, WoundKind::Fracture, sev);
+            }
+            if damage >= 35.0 {
+                push_wound(state, hit, WoundKind::LightBleed, sev);
+            }
+        }
     }
 }
 
-fn vital_zones_depleted(state: &PlayerMedicalState) -> bool {
+pub(crate) fn vital_zones_depleted(state: &PlayerMedicalState) -> bool {
     state.zone(BodyZone::Head).hp <= 0.0
         || state.zone(BodyZone::Thorax).hp <= 0.0
         || state.total_hp() <= 0.0
 }
 
-/// Applies ballistic or explosive damage to a body zone and updates life/ragdoll state.
-pub fn apply_zone_damage(
+/// Applies typed anatomical damage to a player or NPC (including post-mortem dismemberment check).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_anatomical_damage(
     state: &mut PlayerMedicalState,
-    zone: BodyZone,
+    hit: AnatomicalHit,
     damage: f32,
-    is_explosive: bool,
+    cause: DamageCause,
+    caliber_mm: f32,
+    overpressure_kpa: f32,
+    blast_dist_m: f32,
+    rng_unit: f32,
 ) -> MedicalDamageOutcome {
-    if !damage.is_finite() || damage <= 0.0 || state.life_state == LifeState::Dead {
+    if !damage.is_finite() || damage <= 0.0 {
         return MedicalDamageOutcome {
             life_state: state.life_state,
             ragdoll: None,
@@ -98,25 +361,63 @@ pub fn apply_zone_damage(
         };
     }
 
-    let current_hp = state.zone(zone).hp.max(0.0);
-    // Floor denominator at 1.0 HP so blacked-out (0.0 HP) zones never divide by zero or yield NaN.
+    // Already-Dead body can still suffer post-mortem dismemberment under extreme trauma!
+    if state.life_state == LifeState::Dead {
+        let base_hp = state.zone(hit.zone).base_max_hp.max(1.0);
+        let pm_overkill = damage / base_hp;
+        let kind = classify_unified_dismemberment(
+            hit.zone,
+            pm_overkill,
+            cause,
+            caliber_mm,
+            overpressure_kpa,
+            blast_dist_m,
+        );
+        let escalated = kind != DismembermentKind::IntactRagdoll;
+        return MedicalDamageOutcome {
+            life_state: LifeState::Dead,
+            ragdoll: escalated.then_some(kind),
+            spawn_blood_pool: escalated,
+        };
+    }
+
+    let current_hp = state.zone(hit.zone).hp.max(0.0);
     let overkill_ratio = damage / current_hp.max(1.0);
     let downed_bleedout = match state.life_state {
         LifeState::Downed { bleedout_s } => Some(bleedout_s),
         LifeState::Alive | LifeState::Dead => None,
     };
 
-    apply_hit_trauma(state, zone, damage, is_explosive);
+    // Apply HP loss & overflow.
+    let prev_hp = state.zone(hit.zone).hp;
+    state.zone_mut(hit.zone).hp = (prev_hp - damage).max(0.0);
+    generate_cause_wounds(state, hit, damage, cause, caliber_mm, rng_unit);
+    let excess = (damage - prev_hp).max(0.0);
+    if excess > 0.0 {
+        propagate_overflow(state, hit.zone, excess);
+    }
+
+    // Hit pain shock spike (decays over 4–7s in metabolism step).
+    let shock = (damage / 55.0).clamp(0.18, 0.80);
+    state.pain_shock_01 = state.pain_shock_01.max(shock);
 
     if let Some(bleedout_s) = downed_bleedout {
-        let lethal_followup = zone.is_vital()
-            || state.zone(zone).hp <= 0.0
+        let lethal_followup = hit.zone.is_vital()
+            || state.zone(hit.zone).hp <= 0.0
             || overkill_ratio >= OVERKILL_INSTANT_DEATH
             || damage >= DOWNED_FINISH_DAMAGE
+            || cause == DamageCause::TrackCrush
             || state.total_hp() <= 0.0;
 
         if lethal_followup {
-            let kind = classify_dismemberment(zone, overkill_ratio, is_explosive);
+            let kind = classify_unified_dismemberment(
+                hit.zone,
+                overkill_ratio,
+                cause,
+                caliber_mm,
+                overpressure_kpa,
+                blast_dist_m,
+            );
             state.life_state = LifeState::Dead;
             state.recompute_modifiers();
             return MedicalDamageOutcome {
@@ -149,11 +450,24 @@ pub fn apply_zone_damage(
     }
 
     let vital_depleted = vital_zones_depleted(state);
-    let massive_trauma = damage >= state.zone(zone).max_hp * OVERKILL_INSTANT_DEATH;
+    let massive_trauma = damage >= state.zone(hit.zone).max_hp * OVERKILL_INSTANT_DEATH
+        || cause == DamageCause::TrackCrush;
 
     if vital_depleted || massive_trauma {
-        if overkill_ratio >= OVERKILL_INSTANT_DEATH {
-            let kind = classify_dismemberment(zone, overkill_ratio, is_explosive);
+        let instant_death = overkill_ratio >= OVERKILL_INSTANT_DEATH
+            || cause == DamageCause::TrackCrush
+            || (cause == DamageCause::Blast
+                && overpressure_kpa >= DISMEMBER_OVERPRESSURE_KPA
+                && blast_dist_m <= DISMEMBER_BLAST_DIST_M);
+        if instant_death {
+            let kind = classify_unified_dismemberment(
+                hit.zone,
+                overkill_ratio,
+                cause,
+                caliber_mm,
+                overpressure_kpa,
+                blast_dist_m,
+            );
             state.life_state = LifeState::Dead;
             state.recompute_modifiers();
             return MedicalDamageOutcome {
@@ -182,6 +496,87 @@ pub fn apply_zone_damage(
     }
 }
 
+/// Backward-compatible wrapper preserving legacy callers during server migration.
+pub fn apply_zone_damage(
+    state: &mut PlayerMedicalState,
+    zone: BodyZone,
+    damage: f32,
+    is_explosive: bool,
+) -> MedicalDamageOutcome {
+    let cause = if is_explosive {
+        DamageCause::Blast
+    } else {
+        DamageCause::Ballistic
+    };
+    let (overpressure_kpa, blast_dist_m) = if is_explosive && damage >= 200.0 {
+        (650.0, 2.0)
+    } else {
+        (0.0, 10.0)
+    };
+    apply_anatomical_damage(
+        state,
+        AnatomicalHit::default_for(zone),
+        damage,
+        cause,
+        0.0,
+        overpressure_kpa,
+        blast_dist_m,
+        0.5,
+    )
+}
+
+/// Applies Tarkov-style damage (`2.5 HP` for 1 leg, `4.5 HP` for 2 legs every `0.75 s`)
+/// when sprinting on `0 HP` blacked-out legs (even under painkillers!).
+pub fn apply_blacked_leg_sprint_tick(state: &mut PlayerMedicalState, dt: f32) -> bool {
+    if !dt.is_finite() || dt <= 0.0 || state.life_state != LifeState::Alive {
+        return false;
+    }
+    let left_zero = state.zone(BodyZone::LeftLeg).hp <= 0.0;
+    let right_zero = state.zone(BodyZone::RightLeg).hp <= 0.0;
+    if !left_zero && !right_zero {
+        state.sprint_trauma_accum_s = 0.0;
+        return false;
+    }
+    state.sprint_trauma_accum_s += dt;
+    if state.sprint_trauma_accum_s + 1e-5 < SPRINT_TRAUMA_INTERVAL_S {
+        return false;
+    }
+    state.sprint_trauma_accum_s = (state.sprint_trauma_accum_s - SPRINT_TRAUMA_INTERVAL_S).max(0.0);
+    let (source_zone, raw_dmg) = if left_zero && right_zero {
+        (BodyZone::LeftLeg, 4.5)
+    } else if left_zero {
+        (BodyZone::LeftLeg, 2.5)
+    } else {
+        (BodyZone::RightLeg, 2.5)
+    };
+    propagate_overflow(state, source_zone, raw_dmg);
+    state.pain_shock_01 = (state.pain_shock_01 + 0.18).min(1.0);
+    if vital_zones_depleted(state) {
+        state.life_state = LifeState::Downed {
+            bleedout_s: DEFAULT_BLEEDOUT_S,
+        };
+    }
+    state.recompute_modifiers();
+    true
+}
+
+/// Computes total per-second bleed HP drain for a single zone from its active wounds.
+pub fn zone_bleed_dps(state: &PlayerMedicalState, zone: BodyZone) -> f32 {
+    let mut dps = 0.0_f32;
+    for w in state.zone(zone).iter_wounds() {
+        match w.kind {
+            WoundKind::LightBleed => {
+                dps += LIGHT_BLEED_BASE_DPS * (0.7 + 0.6 * w.severity_01);
+            }
+            WoundKind::HeavyBleed => {
+                dps += HEAVY_BLEED_BASE_DPS * (0.8 + 0.4 * w.severity_01);
+            }
+            WoundKind::Fracture | WoundKind::LodgedShrapnel | WoundKind::Burn => {}
+        }
+    }
+    dps
+}
+
 /// Advances active bleeding and downed bleedout timers by `dt` seconds.
 pub fn step_medical(state: &mut PlayerMedicalState, dt: f32) -> Option<DismembermentKind> {
     if !dt.is_finite() || dt <= 0.0 {
@@ -191,7 +586,14 @@ pub fn step_medical(state: &mut PlayerMedicalState, dt: f32) -> Option<Dismember
     match state.life_state {
         LifeState::Dead => None,
         LifeState::Downed { bleedout_s } => {
-            let remaining = (bleedout_s - dt).max(0.0);
+            let rate = if state.any_heavy_bleeding() {
+                2.0
+            } else if state.any_bleeding() {
+                1.0
+            } else {
+                0.35
+            };
+            let remaining = (bleedout_s - dt * rate).max(0.0);
             if remaining <= 0.0 {
                 state.life_state = LifeState::Dead;
                 state.recompute_modifiers();
@@ -204,12 +606,12 @@ pub fn step_medical(state: &mut PlayerMedicalState, dt: f32) -> Option<Dismember
             }
         }
         LifeState::Alive => {
-            let drain_per_zone = BLEED_DPS * dt;
             for zone in BodyZone::ALL {
-                if state.zone(zone).bleeding {
+                let drain = zone_bleed_dps(state, zone) * dt;
+                if drain > 0.0 {
                     let prev_hp = state.zone(zone).hp;
-                    state.zone_mut(zone).hp = (prev_hp - drain_per_zone).max(0.0);
-                    let excess = (drain_per_zone - prev_hp).max(0.0);
+                    state.zone_mut(zone).hp = (prev_hp - drain).max(0.0);
+                    let excess = (drain - prev_hp).max(0.0);
                     if excess > 0.0 {
                         propagate_overflow(state, zone, excess);
                     }
