@@ -1,4 +1,4 @@
-use crate::damage::{DEFAULT_BLEEDOUT_S, step_medical, vital_zones_depleted};
+use crate::damage::{enter_downed_or_repeat_death, step_medical, vital_zones_depleted};
 use crate::zones::{BodyZone, DismembermentKind, LifeState, PlayerMedicalState, WoundKind};
 
 const BASE_ENERGY_DRAIN_PER_S: f32 = 0.028;
@@ -314,10 +314,8 @@ pub fn step_physiology(
             state.meta.vomit_cooldown_s = (state.meta.vomit_cooldown_s - dt).max(0.0);
         }
 
-        if vital_zones_depleted(state) {
-            state.life_state = LifeState::Downed {
-                bleedout_s: DEFAULT_BLEEDOUT_S,
-            };
+        if vital_zones_depleted(state) && enter_downed_or_repeat_death(state, None) {
+            out.died = Some(DismembermentKind::IntactRagdoll);
         }
     }
 
@@ -464,8 +462,9 @@ pub fn revive_downed_with_ifak(state: &mut PlayerMedicalState, vital_zone: BodyZ
         return false;
     }
     for vz in [BodyZone::Head, BodyZone::Thorax] {
-        let z = state.zone_mut(vz);
-        if z.hp <= 0.0 {
+        if state.zone(vz).hp <= 0.0 {
+            state.prior_knockout_zones_mask |= vz.bit();
+            let z = state.zone_mut(vz);
             z.hp = (z.max_hp * 0.25).max(1.0);
         }
     }
@@ -482,8 +481,9 @@ pub fn revive_downed_with_adrenaline(state: &mut PlayerMedicalState, dose_ml_q: 
         return false;
     }
     for vz in [BodyZone::Head, BodyZone::Thorax] {
-        let z = state.zone_mut(vz);
-        if z.hp <= 0.0 {
+        if state.zone(vz).hp <= 0.0 {
+            state.prior_knockout_zones_mask |= vz.bit();
+            let z = state.zone_mut(vz);
             z.hp = (z.max_hp * 0.20).max(1.0);
         }
     }

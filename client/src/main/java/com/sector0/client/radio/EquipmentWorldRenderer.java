@@ -1391,91 +1391,91 @@ public final class EquipmentWorldRenderer {
 		return switch (itemId) {
 			case EquipmentAssetRegistry.ID_MAVIC_3T -> new FirstPersonItemFraming(
 				0.0f, -0.21f, -0.70f, 20.0f, 155.0f, 0.0f, 0.42f, 0.4f, true,
-				new Vector3f(0.185f, 0.060f, 0.035f), new Vector3f(-0.165f, 0.060f, -0.010f),
-				-14.0f, 14.0f, 0.56f
+				new Vector3f(0.185f, 0.055f, 0.035f), new Vector3f(-0.165f, 0.055f, -0.010f),
+				-14.0f, 14.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_FPV_QUAD_10 -> new FirstPersonItemFraming(
 				0.0f, -0.19f, -0.76f, 20.0f, 155.0f, 0.0f, 0.30f, 0.4f, true,
-				new Vector3f(0.340f, 0.075f, 0.020f), new Vector3f(-0.340f, 0.075f, 0.020f),
-				-14.0f, 14.0f, 0.58f
+				new Vector3f(0.340f, 0.060f, 0.020f), new Vector3f(-0.340f, 0.060f, 0.020f),
+				-14.0f, 14.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_RQ20_PUMA -> new FirstPersonItemFraming(
-				0.0f, -0.23f, -0.82f, 18.0f, 140.0f, 0.0f, 0.22f, 0.4f, true,
-				new Vector3f(0.200f, -0.115f, -0.340f), new Vector3f(-0.160f, -0.115f, 0.320f),
-				-16.0f, 16.0f, 0.60f
+				0.0f, -0.22f, -0.82f, 18.0f, 140.0f, 0.0f, 0.22f, 0.4f, true,
+				new Vector3f(0.200f, -0.130f, -0.340f), new Vector3f(-0.160f, -0.130f, 0.320f),
+				-16.0f, 16.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_SHAHED_136 -> new FirstPersonItemFraming(
-				0.0f, -0.24f, -0.84f, 18.0f, 140.0f, 0.0f, 0.16f, 0.4f, true,
-				new Vector3f(0.520f, -0.180f, -0.220f), new Vector3f(-0.520f, -0.180f, 0.260f),
-				-16.0f, 16.0f, 0.60f
+				0.0f, -0.23f, -0.84f, 18.0f, 140.0f, 0.0f, 0.16f, 0.4f, true,
+				new Vector3f(0.520f, -0.200f, -0.220f), new Vector3f(-0.520f, -0.200f, 0.260f),
+				-16.0f, 16.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_LANCET_3 -> new FirstPersonItemFraming(
 				0.0f, -0.22f, -0.80f, 16.0f, 140.0f, 0.0f, 0.24f, 0.4f, true,
-				new Vector3f(0.320f, -0.430f, -0.180f), new Vector3f(-0.280f, -0.420f, 0.460f),
-				-16.0f, 16.0f, 0.58f
+				new Vector3f(0.320f, -0.445f, -0.180f), new Vector3f(-0.280f, -0.435f, 0.460f),
+				-16.0f, 16.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL -> new FirstPersonItemFraming(
 				0.0f, -0.25f, -0.84f, 12.0f, 142.0f, 0.0f, 0.13f, 0.4f, true,
-				new Vector3f(0.850f, 0.520f, -0.350f), new Vector3f(-0.820f, 0.520f, 0.350f),
-				-16.0f, 16.0f, 0.60f
+				new Vector3f(0.850f, 0.500f, -0.350f), new Vector3f(-0.820f, 0.500f, 0.350f),
+				-16.0f, 16.0f, 0.46f
 			);
 			case EquipmentAssetRegistry.ID_LANCET_3_CATAPULT -> new FirstPersonItemFraming(
 				0.0f, -0.24f, -0.82f, 12.0f, 142.0f, 0.0f, 0.21f, 0.4f, true,
-				new Vector3f(0.450f, 0.520f, -0.400f), new Vector3f(-0.450f, 0.520f, 0.250f),
-				-16.0f, 16.0f, 0.60f
+				new Vector3f(0.450f, 0.500f, -0.400f), new Vector3f(-0.450f, 0.500f, 0.250f),
+				-16.0f, 16.0f, 0.46f
 			);
 			case EquipmentAssetRegistry.ID_FPV_CONTROLLER -> new FirstPersonItemFraming(
 				0.0f, -0.22f, -0.66f, -24.0f, 180.0f, 0.0f, 0.52f, 0.5f, true,
 				new Vector3f(0.320f, 0.175f, 0.030f), new Vector3f(-0.320f, 0.175f, 0.030f),
-				-12.0f, 12.0f, 0.58f
+				-12.0f, 12.0f, 0.45f
 			);
 			case EquipmentAssetRegistry.ID_MAVIC_RC -> new FirstPersonItemFraming(
 				0.0f, -0.22f, -0.66f, -24.0f, 180.0f, 0.0f, 0.50f, 0.5f, true,
 				new Vector3f(0.335f, 0.180f, 0.025f), new Vector3f(-0.335f, 0.180f, 0.025f),
-				-12.0f, 12.0f, 0.58f
+				-12.0f, 12.0f, 0.45f
 			);
 			case EquipmentAssetRegistry.ID_UAV_TABLET -> new FirstPersonItemFraming(
 				0.0f, -0.21f, -0.68f, -22.0f, 180.0f, 0.0f, 0.46f, 0.5f, true,
 				new Vector3f(0.365f, 0.245f, 0.018f), new Vector3f(-0.365f, 0.245f, 0.018f),
-				-10.0f, 10.0f, 0.58f
+				-10.0f, 10.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_EW_JAMMER_DOME -> new FirstPersonItemFraming(
 				0.0f, -0.21f, -0.72f, 16.0f, 180.0f, 0.0f, 0.50f, 1.0f, true,
 				new Vector3f(0.275f, 0.130f, 0.010f), new Vector3f(-0.275f, 0.130f, 0.010f),
-				-14.0f, 14.0f, 0.60f
+				-14.0f, 14.0f, 0.46f
 			);
 			// Single-hand drone parts & equipment (right-hand canonical pose; mirrored for left hand via sideSign).
 			case EquipmentAssetRegistry.ID_PG7VL_WARHEAD -> new FirstPersonItemFraming(
 				0.30f, -0.22f, -0.60f, 22.0f, 32.0f, -10.0f, 0.46f, 0.35f, false,
-				null, new Vector3f(0.025f, -0.045f, 0.065f), 0.0f, 18.0f, 0.62f
+				null, new Vector3f(0.030f, -0.055f, 0.060f), 0.0f, 18.0f, 0.46f
 			);
 			case EquipmentAssetRegistry.ID_OG7V_WARHEAD -> new FirstPersonItemFraming(
 				0.30f, -0.22f, -0.60f, 22.0f, 32.0f, -10.0f, 0.48f, 0.35f, false,
-				null, new Vector3f(0.020f, -0.035f, 0.055f), 0.0f, 18.0f, 0.62f
+				null, new Vector3f(0.025f, -0.045f, 0.055f), 0.0f, 18.0f, 0.46f
 			);
 			case EquipmentAssetRegistry.ID_FIBER_SPOOL_MODULE -> new FirstPersonItemFraming(
 				0.30f, -0.23f, -0.60f, 22.0f, 30.0f, -8.0f, 0.66f, 0.35f, false,
-				null, new Vector3f(0.035f, -0.055f, 0.055f), 0.0f, 16.0f, 0.62f
+				null, new Vector3f(0.038f, -0.060f, 0.050f), 0.0f, 16.0f, 0.46f
 			);
 			case EquipmentAssetRegistry.ID_VOG_17_DROP -> new FirstPersonItemFraming(
-				0.30f, -0.22f, -0.60f, 12.0f, 162.0f, -8.0f, 0.46f, 0.35f, false,
-				null, new Vector3f(0.020f, 0.220f, 0.055f), 0.0f, 16.0f, 0.60f
+				0.30f, -0.20f, -0.60f, 10.0f, 162.0f, -8.0f, 0.46f, 0.35f, false,
+				null, new Vector3f(-0.045f, 0.155f, 0.025f), 0.0f, 16.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_HEDP_DROP_MUN -> new FirstPersonItemFraming(
-				0.30f, -0.22f, -0.60f, 12.0f, 162.0f, -8.0f, 0.44f, 0.35f, false,
-				null, new Vector3f(0.025f, 0.240f, 0.065f), 0.0f, 16.0f, 0.60f
+				0.30f, -0.20f, -0.60f, 10.0f, 162.0f, -8.0f, 0.44f, 0.35f, false,
+				null, new Vector3f(-0.050f, 0.175f, 0.030f), 0.0f, 16.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_UAV_BATTERY -> new FirstPersonItemFraming(
 				0.30f, -0.20f, -0.62f, 20.0f, -28.0f, -8.0f, 1.05f, 0.35f, false,
-				null, new Vector3f(0.045f, 0.010f, 0.035f), 0.0f, 16.0f, 0.60f
+				null, new Vector3f(0.045f, 0.005f, 0.035f), 0.0f, 16.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_FPV_GOGGLES -> new FirstPersonItemFraming(
 				0.31f, -0.20f, -0.64f, -10.0f, 142.0f, -6.0f, 0.44f, 0.35f, false,
-				null, new Vector3f(-0.220f, 0.145f, -0.020f), 0.0f, 14.0f, 0.60f
+				null, new Vector3f(-0.220f, 0.140f, -0.020f), 0.0f, 14.0f, 0.45f
 			);
 			case EquipmentAssetRegistry.ID_TACTICAL_RADIO -> new FirstPersonItemFraming(
-				0.30f, -0.21f, -0.60f, 8.0f, 162.0f, -8.0f, 0.46f, 0.35f, false,
-				null, new Vector3f(-0.045f, 0.130f, 0.030f), 0.0f, 16.0f, 0.60f
+				0.30f, -0.20f, -0.59f, 8.0f, 162.0f, -8.0f, 0.46f, 0.35f, false,
+				null, new Vector3f(-0.045f, 0.125f, 0.025f), 0.0f, 16.0f, 0.44f
 			);
 			default -> {
 				boolean is2h = EquipmentAssetRegistry.isTwoHandedItemId(itemId);
@@ -1486,13 +1486,13 @@ public final class EquipmentWorldRenderer {
 						0.0f, -0.22f, -0.72f, 16.0f, 160.0f, 0.0f, autoScale, 0.4f, true,
 						new Vector3f(b.centerX() + b.halfSpanX() * 0.85f, b.centerY(), b.centerZ()),
 						new Vector3f(b.centerX() - b.halfSpanX() * 0.85f, b.centerY(), b.centerZ()),
-						-14.0f, 14.0f, 0.58f
+						-14.0f, 14.0f, 0.44f
 					);
 				}
 				yield new FirstPersonItemFraming(
 					0.30f, -0.22f, -0.60f, 12.0f, 162.0f, -8.0f, autoScale, 0.35f, false,
 					null, new Vector3f(b.centerX(), b.centerY() - b.halfSpanY() * 0.35f, b.centerZ()),
-					0.0f, 16.0f, 0.60f
+					0.0f, 16.0f, 0.44f
 				);
 			}
 		};
@@ -1586,6 +1586,28 @@ public final class EquipmentWorldRenderer {
 	}
 
 	/**
+	 * Offsets the arm centerline outward, downward, and slightly back from the model contact point
+	 * by the hand half-thickness so the blocky Minecraft forearm cradles the item from outside/underneath
+	 * instead of piercing through wings, frames, or slender ordnance bodies.
+	 */
+	public static Vector3f computeFirstPersonArmFistPos(
+		FirstPersonItemFraming framing,
+		GeoBounds bounds,
+		Matrix4f itemMatrix,
+		boolean rightHand,
+		float sideSign
+	) {
+		Vector3f contact = computeFirstPersonGripViewPos(framing, bounds, itemMatrix, rightHand, sideSign);
+		float armHalfWidth = 0.125f * framing.armScale();
+		if (framing.twoHanded()) {
+			float handSign = rightHand ? 1.0f : -1.0f;
+			return contact.add(handSign * armHalfWidth * 0.88f, -armHalfWidth * 1.18f, 0.032f);
+		}
+		float handSign = sideSign < 0.0f ? -1.0f : 1.0f;
+		return contact.add(handSign * armHalfWidth * 0.96f, -armHalfWidth * 0.92f, 0.036f);
+	}
+
+	/**
 	 * Projects the 1st-person left or right hand IK grip anchor into NDC {@code [ndcX, ndcY]}
 	 * using the exact same centroid-centered model matrix as {@link #submitFirstPersonTwoHandedItem}.
 	 */
@@ -1646,11 +1668,11 @@ public final class EquipmentWorldRenderer {
 			framing, bounds, 1.0f, 0.0f, offsetY, 0.0f, 0.0f, 0.0f, extraRollDeg
 		);
 
-		// Drive both forearms via 2-point IK straight onto the transformed model-space grip anchors.
-		Vector3f leftShoulder = new Vector3f(-0.38f, -0.54f - equipProgress * 0.30f, -0.14f);
-		Vector3f rightShoulder = new Vector3f(0.38f, -0.54f - equipProgress * 0.30f, -0.14f);
-		Vector3f leftFist = computeFirstPersonGripViewPos(framing, bounds, itemMat, false, 1.0f);
-		Vector3f rightFist = computeFirstPersonGripViewPos(framing, bounds, itemMat, true, 1.0f);
+		// Drive both forearms via 2-point IK cradling the model from outside & underneath (zero wing/frame piercing).
+		Vector3f leftShoulder = new Vector3f(-0.64f, -0.74f - equipProgress * 0.30f, -0.24f);
+		Vector3f rightShoulder = new Vector3f(0.64f, -0.74f - equipProgress * 0.30f, -0.24f);
+		Vector3f leftFist = computeFirstPersonArmFistPos(framing, bounds, itemMat, false, 1.0f);
+		Vector3f rightFist = computeFirstPersonArmFistPos(framing, bounds, itemMat, true, 1.0f);
 		submitFirstPersonArmBetween(
 			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
 			leftShoulder, leftFist, framing.leftTwistDeg(), framing.armScale(), false
@@ -1776,8 +1798,8 @@ public final class EquipmentWorldRenderer {
 			framing, bounds, sideSign, offsetX, offsetY, offsetZ, 0.0f, 0.0f, extraRollDeg
 		);
 
-		Vector3f shoulder = new Vector3f(sideSign * 0.40f, -0.54f - equipProgress * 0.25f, -0.16f);
-		Vector3f fist = computeFirstPersonGripViewPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign);
+		Vector3f shoulder = new Vector3f(sideSign * 0.62f, -0.74f - equipProgress * 0.25f, -0.24f);
+		Vector3f fist = computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign);
 		submitFirstPersonArmBetween(
 			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
 			shoulder, fist, sideSign * framing.rightTwistDeg(), framing.armScale(), arm == HumanoidArm.RIGHT
@@ -1952,9 +1974,9 @@ public final class EquipmentWorldRenderer {
 		float armedRelYaw = 20.0f;
 		float armedRoll = 10.0f * s;
 
-		Vector3f offRestWrist = new Vector3f(-0.38f * s, -0.62f, -0.40f);
+		Vector3f offRestWrist = new Vector3f(-0.44f * s, -0.68f, -0.40f);
 		Vector3f offHeldPinPos = new Vector3f(-0.14f * s, -0.17f, -0.50f);
-		Vector3f offWristFromPin = new Vector3f(-0.018f * s, -0.006f, 0.005f);
+		Vector3f offWristFromPin = new Vector3f(-0.042f * s, -0.036f, 0.026f);
 		float offHeldPinPitch = 14.0f;
 		float offHeldPinYaw = grenadeYawDeg(28.0f, s);
 		float offHeldPinRoll = -24.0f * s;
@@ -1969,8 +1991,8 @@ public final class EquipmentWorldRenderer {
 		float underApexRelYaw = 6.0f;
 		float underApexRoll = -8.0f * s;
 
-		Vector3f mainShoulder = new Vector3f(0.42f * s, -0.54f, -0.16f);
-		Vector3f offShoulder = new Vector3f(-0.42f * s, -0.54f, -0.16f);
+		Vector3f mainShoulder = new Vector3f(0.62f * s, -0.74f, -0.24f);
+		Vector3f offShoulder = new Vector3f(-0.62f * s, -0.74f, -0.24f);
 		float mainTwist = 16.0f * s;
 		float offTwist = -18.0f * s;
 
@@ -2029,7 +2051,7 @@ public final class EquipmentWorldRenderer {
 				gYaw = grenadeYawDeg(lerpf(armedRelYaw, targetRelYaw, u), s);
 				gRoll = lerpf(armedRoll, targetRoll, u);
 				if (!underhand) {
-					mainShoulder.set(lerpf(0.42f * s, 0.56f * s, u), lerpf(-0.54f, -0.26f, u), lerpf(-0.16f, -0.12f, u));
+					mainShoulder.set(lerpf(0.62f * s, 0.68f * s, u), lerpf(-0.74f, -0.34f, u), lerpf(-0.24f, -0.14f, u));
 					mainTwist = lerpf(16.0f * s, 28.0f * s, u);
 				} else {
 					mainTwist = lerpf(16.0f * s, 6.0f * s, u);
@@ -2047,7 +2069,9 @@ public final class EquipmentWorldRenderer {
 
 		Matrix4f grenadeMat = buildGrenadeViewMatrix(gPos, gPitch, gYaw, gRoll, scale, centroid);
 		Vector3f fuzeHeadViewPos = grenadeMat.transformPosition(new Vector3f(pinSocket));
-		Vector3f mainWrist = grenadeMat.transformPosition(new Vector3f(bodyGrip));
+		// Offset arm centerline outward, downward, and slightly back so the palm cradles the lower grenade body cleanly.
+		Vector3f mainWrist = grenadeMat.transformPosition(new Vector3f(bodyGrip))
+			.add(0.046f * s, -0.048f, 0.032f);
 
 		if (p == GrenadeAnimPhase.THROW_FOLLOW_THROUGH) {
 			float u = easeOutCubic(t);
@@ -2056,7 +2080,7 @@ public final class EquipmentWorldRenderer {
 				Vector3f midCtrl = new Vector3f(0.14f * s, -0.14f, -0.96f);
 				Vector3f endWrist = new Vector3f(-0.04f * s, -0.48f, -0.58f);
 				mainWrist = quadBezier(startWrist, midCtrl, endWrist, u);
-				mainShoulder.set(lerpf(0.56f * s, 0.42f * s, u), lerpf(-0.26f, -0.54f, u), lerpf(-0.12f, -0.16f, u));
+				mainShoulder.set(lerpf(0.68f * s, 0.62f * s, u), lerpf(-0.34f, -0.74f, u), lerpf(-0.14f, -0.24f, u));
 				mainTwist = lerpf(28.0f * s, -14.0f * s, u);
 			} else {
 				Vector3f midCtrl = new Vector3f(0.24f * s, -0.12f, -0.84f);
@@ -2218,12 +2242,12 @@ public final class EquipmentWorldRenderer {
 
 		submitFirstPersonArmBetween(
 			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-			mainShoulder, mainWrist, pose.mainHandTwistDeg(), 0.62f, arm == HumanoidArm.RIGHT
+			mainShoulder, mainWrist, pose.mainHandTwistDeg(), 0.46f, arm == HumanoidArm.RIGHT
 		);
 		if (pose.offHandVisible()) {
 			submitFirstPersonArmBetween(
 				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				pose.offHandShoulder(), pose.offHandWrist(), pose.offHandTwistDeg(), 0.60f, arm != HumanoidArm.RIGHT
+				pose.offHandShoulder(), pose.offHandWrist(), pose.offHandTwistDeg(), 0.44f, arm != HumanoidArm.RIGHT
 			);
 		}
 
@@ -2386,8 +2410,8 @@ public final class EquipmentWorldRenderer {
 			framing, bounds, sideSign, offsetX, offsetY, offsetZ, extraPitchDeg, 0.0f, extraRollDeg
 		);
 
-		Vector3f shoulder = new Vector3f(sideSign * 0.40f, -0.54f - equipProgress * 0.25f, -0.16f);
-		Vector3f fist = computeFirstPersonGripViewPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign);
+		Vector3f shoulder = new Vector3f(sideSign * 0.62f, -0.74f - equipProgress * 0.25f, -0.24f);
+		Vector3f fist = computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign);
 		submitFirstPersonArmBetween(
 			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
 			shoulder, fist, sideSign * framing.rightTwistDeg(), framing.armScale(), arm == HumanoidArm.RIGHT
@@ -2915,15 +2939,21 @@ public final class EquipmentWorldRenderer {
 
 		String clipName = prov.activeClipName();
 		Map<String, BoneMotion> motions = new LinkedHashMap<>();
-		if (med.animations().findClip(clipName).isPresent()) {
-			motions.putAll(med.animations().sampleAll(clipName, animTime));
+		var clipOpt = med.animations().findClip(clipName);
+		if (clipOpt.isPresent()) {
+			var clip = clipOpt.get();
+			// Scale clip playback proportionally to phase duration so slowed provisions (e.g. water_bottle) never loop twice per sip.
+			float clipTime = clip.lengthSec() > 1e-4f ? (u * clip.lengthSec()) : animTime;
+			motions.putAll(clip.sampleAll(clipTime));
 		}
 		// Drive 1P framing exclusively from computeFirstPersonProvisionOffset so root tracks never double-tilt or clip near-plane.
 		motions.remove("root");
-		applyProvisionStateBoneMotions(motions, itemId, stack, prov.localRemainingCharges(), phase, u);
+		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+		applyProvisionStateBoneMotions(
+			motions, itemId, stack, prov.localRemainingCharges(), phase, u, prov.portionsCommitted(), sideSign
+		);
 		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
 
-		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
 		FirstPersonHandOffset off = MedicalPoseAnimator.computeFirstPersonProvisionOffset(itemId, phase, animTime);
 		float scale = firstPersonMedicalScale(itemId);
 		float extraPitchDeg = firstPersonMedicalBasePitchDeg(itemId);
@@ -3032,26 +3062,22 @@ public final class EquipmentWorldRenderer {
 					Vector3f stripPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "tear_strip", sideSign * 0.90f, 5.72f, -0.15f, offHoldLow);
 					stripPos.add(-sideSign * 0.032f, -0.026f, 0.016f);
 					float enter = smoothstep01(u / 0.18f);
-					float discard = smoothstep01((u - 0.84f) / 0.16f);
-					offFist = lerpVec(lerpVec(offRest, stripPos, enter), offHoldLow, discard);
+					float discard = smoothstep01((u - 0.80f) / 0.20f);
+					offFist = lerpVec(lerpVec(offRest, stripPos, enter), offRest, discard);
 					offTwistDeg = -sideSign * (12.0f + 22.0f * smoothstep01((u - 0.18f) / 0.62f));
 				} else if (phase == ProvisionLoopController.Phase.CONSUMING) {
-					Vector3f spoonHandle = resolveBonePointInCamSpace(itemCamMat, boneMats, "spoon", -0.62f, 3.85f, 0.0f, offHoldLow);
-					spoonHandle.add(-sideSign * 0.032f, -0.032f, 0.012f);
-					spoonHandle.y = Math.min(spoonHandle.y, -0.18f);
-					spoonHandle.z = Math.min(spoonHandle.z, -0.46f);
-					if (prov.portionsCommitted() == 0 && u < 0.14f) {
-						offFist = lerpVec(offHoldLow, spoonHandle, smoothstep01(u / 0.14f));
+					if (!isProvisionSpoonVisible(phase, prov.portionsCommitted(), u)) {
+						offFist = new Vector3f(offRest);
 					} else {
-						offFist = spoonHandle;
+						offFist = resolveProvisionSpoonFistPos(itemCamMat, boneMats, itemId, sideSign, offHoldLow);
+						offTwistDeg = -sideSign * (12.0f + 8.0f * (float) Math.sin(u * Math.PI));
 					}
-					offTwistDeg = -sideSign * (18.0f + 14.0f * (float) Math.sin(u * Math.PI));
 				} else if (phase == ProvisionLoopController.Phase.CLOSING) {
 					Vector3f foldPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "pouch_body", -sideSign * 0.35f, 4.95f, -0.25f, offHoldLow);
 					foldPos.add(-sideSign * 0.028f, -0.026f, 0.016f);
 					float enterC = smoothstep01(u / 0.20f);
 					float exitC = smoothstep01((u - 0.62f) / 0.38f);
-					offFist = lerpVec(lerpVec(offHoldLow, foldPos, enterC), offRest, exitC);
+					offFist = lerpVec(lerpVec(offRest, foldPos, enterC), offRest, exitC);
 					offTwistDeg = -sideSign * 26.0f;
 				}
 			}
@@ -3060,22 +3086,18 @@ public final class EquipmentWorldRenderer {
 					Vector3f ringPos = resolveBonePointInCamSpace(itemCamMat, boneMats, "pull_ring", 0.0f, 3.12f, 0.10f, offHoldLow);
 					ringPos.add(-sideSign * 0.030f, -0.024f, 0.016f);
 					float enter = smoothstep01(u / 0.18f);
-					float release = smoothstep01((u - 0.84f) / 0.16f);
-					offFist = lerpVec(lerpVec(offRest, ringPos, enter), offHoldLow, release);
+					float release = smoothstep01((u - 0.80f) / 0.20f);
+					offFist = lerpVec(lerpVec(offRest, ringPos, enter), offRest, release);
 					offTwistDeg = -sideSign * (10.0f + 24.0f * smoothstep01((u - 0.22f) / 0.58f));
 				} else if (phase == ProvisionLoopController.Phase.CONSUMING) {
-					Vector3f spoonHandle = resolveBonePointInCamSpace(itemCamMat, boneMats, "spoon", 0.0f, 2.75f, 1.80f, offHoldLow);
-					spoonHandle.add(-sideSign * 0.032f, -0.032f, 0.012f);
-					spoonHandle.y = Math.min(spoonHandle.y, -0.18f);
-					spoonHandle.z = Math.min(spoonHandle.z, -0.46f);
-					if (prov.portionsCommitted() == 0 && u < 0.14f) {
-						offFist = lerpVec(offHoldLow, spoonHandle, smoothstep01(u / 0.14f));
+					if (!isProvisionSpoonVisible(phase, prov.portionsCommitted(), u)) {
+						offFist = new Vector3f(offRest);
 					} else {
-						offFist = spoonHandle;
+						offFist = resolveProvisionSpoonFistPos(itemCamMat, boneMats, itemId, sideSign, offHoldLow);
+						offTwistDeg = -sideSign * (12.0f + 8.0f * (float) Math.sin(u * Math.PI));
 					}
-					offTwistDeg = -sideSign * (16.0f + 16.0f * (float) Math.sin(u * Math.PI));
 				} else if (phase == ProvisionLoopController.Phase.CLOSING) {
-					offFist = lerpVec(offHoldLow, offRest, smoothstep01(u / 0.65f));
+					offFist = lerpVec(offHoldLow, offRest, smoothstep01(u / 0.50f));
 				}
 			}
 			case MedicalAssetRegistry.ID_RATION_BAR -> {
@@ -3093,9 +3115,13 @@ public final class EquipmentWorldRenderer {
 		}
 
 		if (offFist.y > -0.92f) {
+			float offArmScale = (MedicalAssetRegistry.ID_MRE_RATION.equals(itemId) || MedicalAssetRegistry.ID_TUSHONKA_CAN.equals(itemId))
+				&& phase == ProvisionLoopController.Phase.CONSUMING
+				? 0.42f
+				: 0.45f;
 			submitFirstPersonArmBetween(
 				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				offShoulder, offFist, offTwistDeg, 0.46f, arm.getOpposite() == HumanoidArm.RIGHT
+				offShoulder, offFist, offTwistDeg, offArmScale, arm.getOpposite() == HumanoidArm.RIGHT
 			);
 		}
 
@@ -3109,6 +3135,68 @@ public final class EquipmentWorldRenderer {
 		poseStack.popPose();
 	}
 
+	static final float PROVISION_SPOON_FIRST_APPEAR_U = 0.22f;
+	static final float PROVISION_SPOON_FIRST_SETTLE_U = 0.42f;
+
+	static boolean isProvisionSpoonVisible(
+		ProvisionLoopController.Phase phase,
+		int portionsCommitted,
+		float phaseProgress01
+	) {
+		if (phase != ProvisionLoopController.Phase.CONSUMING) {
+			return false;
+		}
+		return portionsCommitted > 0 || phaseProgress01 >= PROVISION_SPOON_FIRST_APPEAR_U;
+	}
+
+	static BoneMotion computeProvisionSpoonBoneMotion(
+		BoneMotion baseMotion,
+		ProvisionLoopController.Phase phase,
+		int portionsCommitted,
+		float phaseProgress01,
+		float sideSign
+	) {
+		if (!isProvisionSpoonVisible(phase, portionsCommitted, phaseProgress01)) {
+			return BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+		}
+		BoneMotion src = baseMotion != null ? baseMotion : BoneMotion.ZERO;
+		float enterT = portionsCommitted > 0
+			? 1.0f
+			: smoothstep01((phaseProgress01 - PROVISION_SPOON_FIRST_APPEAR_U)
+				/ (PROVISION_SPOON_FIRST_SETTLE_U - PROVISION_SPOON_FIRST_APPEAR_U));
+		float revealScale = portionsCommitted > 0
+			? 1.0f
+			: smoothstep01((phaseProgress01 - PROVISION_SPOON_FIRST_APPEAR_U) / 0.06f);
+		// Bring spoon in together with the off-hand from lower-left so it never pops into mid-air detached from the hand.
+		float entryLag = 1.0f - enterT;
+		float dx = src.dx() - sideSign * 4.0f * entryLag;
+		float dy = src.dy() - 4.4f * entryLag;
+		float dz = src.dz() + 0.6f * entryLag;
+		// Tilt upper handle toward off-hand forearm (+Z_rot in model space -> camera -X for right-handed player) instead of away.
+		float alignedRotZ = sideSign * (float) Math.toRadians(24.0f);
+		return new BoneMotion(
+			dx, dy, dz,
+			src.rotXRad(), src.rotYRad(), alignedRotZ,
+			src.scaleX() * revealScale, src.scaleY() * revealScale, src.scaleZ() * revealScale
+		);
+	}
+
+	static Vector3f resolveProvisionSpoonFistPos(
+		Matrix4f itemCamMat,
+		Map<String, Matrix4f> boneMats,
+		String itemId,
+		float sideSign,
+		Vector3f fallbackCamPos
+	) {
+		Vector3f handlePos = MedicalAssetRegistry.ID_MRE_RATION.equals(itemId)
+			? resolveBonePointInCamSpace(itemCamMat, boneMats, "spoon", -0.62f, 4.42f, -0.03f, fallbackCamPos)
+			: resolveBonePointInCamSpace(itemCamMat, boneMats, "spoon", 0.0f, 2.82f, 1.80f, fallbackCamPos);
+		handlePos.add(-sideSign * 0.012f, -0.008f, 0.008f);
+		// Near-plane-only Z safety guard so the off-hand stays rigidly locked to the spoon handle all the way up to mouth height.
+		handlePos.z = Math.min(handlePos.z, -0.24f);
+		return handlePos;
+	}
+
 	private static void applyProvisionStateBoneMotions(
 		Map<String, BoneMotion> motions,
 		String itemId,
@@ -3116,6 +3204,19 @@ public final class EquipmentWorldRenderer {
 		int optimisticRemainingCharges,
 		ProvisionLoopController.Phase phase,
 		float phaseProgress01
+	) {
+		applyProvisionStateBoneMotions(motions, itemId, stack, optimisticRemainingCharges, phase, phaseProgress01, 0, 1.0f);
+	}
+
+	private static void applyProvisionStateBoneMotions(
+		Map<String, BoneMotion> motions,
+		String itemId,
+		ItemStack stack,
+		int optimisticRemainingCharges,
+		ProvisionLoopController.Phase phase,
+		float phaseProgress01,
+		int portionsCommitted,
+		float sideSign
 	) {
 		int maxCharges = Math.max(1, stack != null && !stack.isEmpty()
 			? MedicalAssetRegistry.readMaxCharges(stack)
@@ -3143,9 +3244,9 @@ public final class EquipmentWorldRenderer {
 				}
 			}
 			case MedicalAssetRegistry.ID_MRE_RATION -> {
-				if (phase == ProvisionLoopController.Phase.OPENING || phase == ProvisionLoopController.Phase.CLOSING) {
-					motions.put("spoon", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
-				}
+				motions.put("spoon", computeProvisionSpoonBoneMotion(
+					motions.get("spoon"), phase, portionsCommitted, phaseProgress01, sideSign
+				));
 				if (phase == ProvisionLoopController.Phase.CLOSING && curCharges == 0) {
 					motions.put("food_chunk", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
 				}
@@ -3153,9 +3254,9 @@ public final class EquipmentWorldRenderer {
 			case MedicalAssetRegistry.ID_TUSHONKA_CAN -> {
 				float my = fill01 <= 0.02f ? 0.0f : Math.max(0.12f, fill01);
 				motions.put("meat_level", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 1.0f, my, 1.0f));
-				if (phase != ProvisionLoopController.Phase.CONSUMING) {
-					motions.put("spoon", BoneMotion.ofTranslateScale(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
-				}
+				motions.put("spoon", computeProvisionSpoonBoneMotion(
+					motions.get("spoon"), phase, portionsCommitted, phaseProgress01, sideSign
+				));
 				if (phase == ProvisionLoopController.Phase.CLOSING) {
 					float openRad = (float) Math.toRadians(105.0f);
 					motions.put("lid", new BoneMotion(0.0f, 0.0f, 0.0f, openRad, 0.0f, 0.0f));

@@ -182,6 +182,26 @@ final class HumanoidRagdollSolverTest {
 		assertTrue(skel.y[HumanoidRagdollSolver.N_CHEST] < 0.35, "chest must settle flat on floor: " + skel.y[HumanoidRagdollSolver.N_CHEST]);
 		assertTrue(skel.y[HumanoidRagdollSolver.N_HEAD] < 0.42, "head must settle flat on floor: " + skel.y[HumanoidRagdollSolver.N_HEAD]);
 		assertTrue(skel.resting, "collapsed skeleton must enter resting state after 120 ticks");
+
+		// Limbs must obey anatomical limits and never fold onto torso or stack on top of each other.
+		assertTrue(nodeDist(skel, HumanoidRagdollSolver.N_CHEST, HumanoidRagdollSolver.N_LFOOT) >= 0.98,
+			"left leg must not fold back onto chest");
+		assertTrue(nodeDist(skel, HumanoidRagdollSolver.N_CHEST, HumanoidRagdollSolver.N_RFOOT) >= 0.98,
+			"right leg must not fold back onto chest");
+		assertTrue(nodeDist(skel, HumanoidRagdollSolver.N_LFOOT, HumanoidRagdollSolver.N_RFOOT) >= 0.27,
+			"left and right legs must remain separated instead of stacking");
+		assertTrue(nodeDist(skel, HumanoidRagdollSolver.N_LHAND, HumanoidRagdollSolver.N_RHAND) >= 0.48,
+			"left and right arms must remain separated instead of crossing");
+		assertTrue(nodeDist(skel, HumanoidRagdollSolver.N_HEAD, HumanoidRagdollSolver.N_LHAND) >= 0.45
+			&& nodeDist(skel, HumanoidRagdollSolver.N_HEAD, HumanoidRagdollSolver.N_RHAND) >= 0.45,
+			"arms must not fold into the head");
+	}
+
+	private static double nodeDist(PbdSkeleton skel, int a, int b) {
+		double dx = skel.x[b] - skel.x[a];
+		double dy = skel.y[b] - skel.y[a];
+		double dz = skel.z[b] - skel.z[a];
+		return Math.sqrt(dx * dx + dy * dy + dz * dz);
 	}
 
 	@Test

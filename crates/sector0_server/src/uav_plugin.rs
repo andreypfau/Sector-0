@@ -5971,11 +5971,8 @@ fn step_launchers_and_uavs(
                 }
                 UavFlightDynamics::Quad(q) => {
                     let min_spd = q.params.impact_detonate_min_speed_mps.max(1.5);
-                    if uav.spec_id == ITEM_ID_FPV_QUAD_10
-                        && q.warhead_armed
-                        && !uav.payload_id.is_empty()
-                        && impact_speed_mps >= min_spd
-                        && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
+                    if let Some(ord) =
+                        quad_impact_ordnance(uav, q, &catalog, impact_speed_mps, false, min_spd)
                     {
                         let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
                         let prox_id = apply_proximity_vehicle_ordnance_hits(
@@ -6074,14 +6071,11 @@ fn step_launchers_and_uavs(
                 }
                 UavFlightDynamics::Quad(q) => {
                     let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
-                    if uav.spec_id == ITEM_ID_FPV_QUAD_10
-                        && q.warhead_armed
-                        && !uav.payload_id.is_empty()
-                        && impact_speed_mps >= min_spd
-                        && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
+                    if let Some(ord) =
+                        quad_impact_ordnance(uav, q, &catalog, impact_speed_mps, true, min_spd)
                     {
                         detonated = true;
-                        let shell = ordnance_to_shell_def(ord, impact_speed_mps);
+                        let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
                         apply_vehicle_ordnance_hit(
                             uav.uav_id,
                             uav.operator_live.or(uav.owner_entity),
@@ -6090,7 +6084,7 @@ fn step_launchers_and_uavs(
                             entry_world,
                             seg_dir,
                             norm,
-                            impact_speed_mps,
+                            impact_speed_mps.max(40.0),
                             &shell,
                             ord.blast_radius_m,
                             &mut ctx.vehicles,
@@ -6157,6 +6151,7 @@ fn step_launchers_and_uavs(
         if let Some(vhit) = voxel_hit {
             if let UavFlightDynamics::Quad(q) = &mut uav.dynamics
                 && q.params.supports_hover_hold
+                && !q.engine_damaged
                 && vhit.normal.y > 0.65
                 && q.remaining_battery_s > 0.0
                 && impact_speed_mps <= 7.5
@@ -6206,11 +6201,8 @@ fn step_launchers_and_uavs(
                 }
                 UavFlightDynamics::Quad(q) => {
                     let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
-                    if uav.spec_id == ITEM_ID_FPV_QUAD_10
-                        && q.warhead_armed
-                        && !uav.payload_id.is_empty()
-                        && impact_speed_mps >= min_spd
-                        && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
+                    if let Some(ord) =
+                        quad_impact_ordnance(uav, q, &catalog, impact_speed_mps, true, min_spd)
                     {
                         let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
                         let prox_id = apply_proximity_vehicle_ordnance_hits(
@@ -6323,14 +6315,14 @@ fn step_launchers_and_uavs(
                 }
                 UavFlightDynamics::Quad(q) => {
                     let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
-                    let armed_fpv = uav.spec_id == ITEM_ID_FPV_QUAD_10
-                        && q.warhead_armed
-                        && !uav.payload_id.is_empty();
                     let ground_hit = step_events_ground || pos.y <= ground_y + 0.15;
-                    if armed_fpv
-                        && (impact_speed_mps >= min_spd
-                            || (step_events_fuel_exhausted && ground_hit))
-                        && let Some(ord) = catalog.get_ordnance(&uav.payload_id)
+                    let eff_speed = if step_events_fuel_exhausted && ground_hit {
+                        impact_speed_mps.max(min_spd)
+                    } else {
+                        impact_speed_mps
+                    };
+                    if let Some(ord) =
+                        quad_impact_ordnance(uav, q, &catalog, eff_speed, ground_hit, min_spd)
                     {
                         let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
                         let prox_id = apply_proximity_vehicle_ordnance_hits(
@@ -7561,12 +7553,49 @@ pub(crate) fn resolve_projectile_against_uavs_detailed(
         }
         UavHitZoneDestroyAction::EngineKillSpiral => {
             let uav = &mut registry.active_uavs[u_idx];
+            let uav_pos = uav.pos();
+            let uav_id = uav.uav_id;
             match &mut uav.dynamics {
                 UavFlightDynamics::FixedWing(fw) => {
                     fw.trigger_burning_spiral(false, false, true);
                 }
                 UavFlightDynamics::Quad(q) => {
-                    q.kill_motors();
+                    let dir_v = seg_dir.as_vec3().normalize_or_zero();
+                    let horiz = Vec3::new(dir_v.x, 0.0, dir_v.z);
+                    let h_dir = if horiz.length_squared() > 1e-4 {
+                        horiz.normalize()
+                    } else {
+                        let ang = ((seed ^ u64::from(uav_id)) % 360) as f32 * std::f32::consts::TAU
+                            / 360.0;
+                        Vec3::new(ang.cos(), 0.0, ang.sin())
+                    };
+                    // Horizontal knockback + slight downward drop so shot-down quads tumble immediately without popping upward.
+                    let kick = h_dir * 2.6 + Vec3::new(0.0, -0.45, 0.0);
+                    let lever = (hit_pos - uav_pos).as_vec3();
+                    let torque = lever.cross(dir_v) * 18.0;
+                    let spin_sign = if ((seed ^ u64::from(uav_id)) & 1) == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let omega = Vec3::new(
+                        if torque.x.abs() > 2.5 {
+                            torque.x
+                        } else {
+                            -spin_sign * 5.2
+                        },
+                        if torque.y.abs() > 2.5 {
+                            torque.y
+                        } else {
+                            spin_sign * 6.0
+                        },
+                        if torque.z.abs() > 2.5 {
+                            torque.z
+                        } else {
+                            spin_sign * 8.4
+                        },
+                    );
+                    q.kill_motors_with_impulse(kick, omega);
                     uav.rth_latched = false;
                     uav.link_q = 0.0;
                     uav.last_fpv_input = None;
@@ -7593,6 +7622,39 @@ pub(crate) fn resolve_projectile_against_uavs_detailed(
         }
     }
     Some((hit_pos, norm, true))
+}
+
+/// Resolves whether a crashing or impacting quadrotor detonates its mounted ordnance:
+/// - Armed FPV kamikaze strikes detonate at `>= min_armed_speed_mps`.
+/// - Shot-down (`engine_damaged`) quads carrying a live warhead (FPV) or remaining drop munitions (Mavic)
+///   detonate upon hitting terrain, voxels, vehicles, or characters; unloaded quads crash without exploding.
+fn quad_impact_ordnance<'a>(
+    uav: &ActiveUav,
+    q: &QuadUavState,
+    catalog: &'a UavCatalog,
+    impact_speed_mps: f32,
+    ground_or_voxel_hit: bool,
+    min_armed_speed_mps: f32,
+) -> Option<&'a OrdnanceSpec> {
+    if uav.payload_id.is_empty() {
+        return None;
+    }
+    let has_live_payload = if uav.spec_id == ITEM_ID_FPV_QUAD_10 {
+        true
+    } else {
+        uav.remaining_drops > 0
+    };
+    if !has_live_payload {
+        return None;
+    }
+    let normal_armed_strike = uav.spec_id == ITEM_ID_FPV_QUAD_10
+        && q.warhead_armed
+        && impact_speed_mps >= min_armed_speed_mps;
+    let shot_down_crash = q.engine_damaged && (ground_or_voxel_hit || impact_speed_mps >= 1.2);
+    if !normal_armed_strike && !shot_down_crash {
+        return None;
+    }
+    catalog.get_ordnance(&uav.payload_id)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -972,16 +972,16 @@ fn step_burning_spiral_kinematics(
         } else {
             -1.0_f32
         };
-        (sign * 140.0_f32.to_radians(), -0.58_f32, 48.0_f32)
+        (sign * 175.0_f32.to_radians(), -0.62_f32, 48.0_f32)
     } else {
-        (18.0_f32.to_radians(), -0.45_f32, 26.0_f32)
+        (115.0_f32.to_radians(), -0.58_f32, 32.0_f32)
     };
 
     let next_roll = wrap_angle_rad(state.roll_rad + roll_rate_rad_s * dt_s);
     let turn_rate = if has_wing_break {
         (roll_rate_rad_s * 0.45) as f64
     } else {
-        0.15_f64
+        (roll_rate_rad_s * 0.35) as f64
     };
     let next_yaw = wrap_angle_rad(state.yaw_rad + (turn_rate * dt) as f32);
     let next_pitch =

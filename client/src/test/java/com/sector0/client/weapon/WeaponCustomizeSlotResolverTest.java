@@ -14,10 +14,13 @@ import com.sector0.client.weapon.WeaponProceduralPhysics.ObstructionPose;
 import com.sector0.client.weapon.WeaponProceduralPhysics.WallObstructionResult;
 import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
+import com.sector0.client.weapon.WeaponWorldRenderer.RiflePoseTransform;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 
 class WeaponCustomizeSlotResolverTest {
@@ -143,5 +146,53 @@ class WeaponCustomizeSlotResolverTest {
 		ws.queueCustomizeScrollDelta(1);
 		assertEquals(1, ws.consumeCustomizeScrollDelta());
 		assertEquals(0, ws.consumeCustomizeScrollDelta());
+	}
+
+	@Test
+	void firstPersonCustomizePointsBarrelForwardLeftAndThirdPersonProneCradlesInwardAboveArms() {
+		// 1) 1P customize mode: barrel must point clearly forward-left & slightly upward (not 90 deg sideways).
+		RiflePoseTransform cust = WeaponWorldRenderer.computeFirstPersonCustomizePose(0.0f, 0.0f);
+		Matrix4f viewPose = new Matrix4f()
+			.translation(cust.tx(), cust.ty(), cust.tz())
+			.rotateY((float) Math.toRadians(cust.yawDeg()))
+			.rotateX((float) Math.toRadians(cust.pitchDeg()))
+			.rotateZ((float) Math.toRadians(cust.rollDeg()));
+		Vector3f grip = viewPose.transformPosition(new Vector3f(0.0f, -0.04f, 0.01f));
+		Vector3f muzzle = viewPose.transformPosition(new Vector3f(0.0f, 0.06f, -0.60f));
+		assertTrue(muzzle.z < grip.z - 0.35f,
+			"customize muzzle must point forward (-Z) rather than sideways: muzzleZ=" + muzzle.z + " gripZ=" + grip.z);
+		assertTrue(muzzle.x < grip.x - 0.15f && muzzle.y > grip.y + 0.08f,
+			"customize rifle must angle forward-left and slightly upward across the viewport");
+		float tanHalfY = (float) Math.tan(Math.toRadians(35.0));
+		float tanHalfX = tanHalfY * (16.0f / 9.0f);
+		float muzzleNdcX = muzzle.x / (-muzzle.z * tanHalfX);
+		float muzzleNdcY = muzzle.y / (-muzzle.z * tanHalfY);
+		assertTrue(Math.abs(muzzleNdcX) < 0.85f && Math.abs(muzzleNdcY) < 0.85f,
+			"customize muzzle must remain comfortably inside 16:9 viewport: ndc=(" + muzzleNdcX + "," + muzzleNdcY + ")");
+
+		// 2) 3P prone & crawling: lifted cleanly above forearm, never buried back into chest (+Z), cradling inward across both arms.
+		for (float armSign : new float[] {1.0f, -1.0f}) {
+			RiflePoseTransform statProne = WeaponWorldRenderer.computeThirdPersonProneRiflePose(1.0f, 0.0f, 0.0f, armSign);
+			assertTrue(statProne.ty() >= 0.06f, "stationary prone rifle must sit above forearm");
+			assertTrue(statProne.tz() <= 0.0f, "stationary prone rifle must not be shoved backward (+Z) into arm/chest");
+
+			RiflePoseTransform crawlProne = WeaponWorldRenderer.computeThirdPersonProneRiflePose(1.0f, 1.0f, 0.0f, armSign);
+			assertTrue(crawlProne.ty() >= 0.07f, "crawling prone rifle must stay lifted above forearm & grass");
+			assertTrue(crawlProne.tz() <= 0.0f, "crawling prone rifle must not bury stock/receiver backward into arm");
+			assertTrue(crawlProne.tx() * armSign < -0.10f, "crawling rifle must tuck inward toward support arm");
+			assertTrue(crawlProne.yawDeg() * armSign < -20.0f, "crawling muzzle must sweep inward across forearms, not outward");
+		}
+
+		// 3) Magnified ocular scope hides 3D rifle/housing ONLY when scoped (ACOG / 1P78 >= 0.72 ADS, no backup irons, not customize).
+		assertTrue(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_acog_ta31", false, 0.85f, false));
+		assertTrue(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_1p78_kashtan", false, 0.72f, false));
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_acog_ta31", true, 1.0f, false),
+			"ACOG 1x backup irons must keep 3D rifle visible");
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_acog_ta31", false, 1.0f, true),
+			"customize mode must keep 3D rifle visible");
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_eotech_exps3", false, 1.0f, false),
+			"1x collimator must keep 3D rifle and lens reticle visible");
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_1p78_kashtan", false, 0.50f, false),
+			"below ADS threshold 3D rifle stays visible during raise");
 	}
 }

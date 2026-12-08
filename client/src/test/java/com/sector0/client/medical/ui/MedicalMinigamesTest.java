@@ -417,6 +417,21 @@ final class MedicalMinigamesTest {
 		// Expiry after 2 s reverts cleanly to live stack mask.
 		state.recordOptimisticBlisterMask(2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_0000, 1, 3000L);
 		assertEquals(0b0011_1111, state.resolveBlisterMaskRaw(2, MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b0011_1111, 1, 5100L));
+
+		// Cell pop animation must settle strictly at 1.0 when selected and 0.0 when deselected without tick oscillation!
+		float pop = 0.0f;
+		for (int t = 0; t < 12; t++) {
+			float next = BlisterPackScreen.stepCellPopAnim(pop, true, 0.34f);
+			assertTrue(next >= pop, "selected pill pop anim must be monotonic (no oscillation): " + pop + " -> " + next);
+			pop = next;
+		}
+		assertEquals(1.0f, pop, 1e-6f);
+		for (int t = 0; t < 12; t++) {
+			float next = BlisterPackScreen.stepCellPopAnim(pop, false, 0.34f);
+			assertTrue(next <= pop, "deselected pill pop anim must return monotonically: " + pop + " -> " + next);
+			pop = next;
+		}
+		assertEquals(0.0f, pop, 1e-6f);
 	}
 
 	private static void assertDistinctBlisterCellRects(MedicalModelAssets assets, int expectedCells) {

@@ -7,6 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalAssetRegistry.MedicalModelAssets;
+import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
 import com.sector0.client.model.OrdnanceAssetRegistry;
 import com.sector0.client.model.OrdnanceAssetRegistry.OrdnanceAssets;
 import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
@@ -343,5 +346,59 @@ class UavEquipmentPoseTest {
 			)
 		);
 		assertNull(EquipmentWorldRenderer.resolveDominantTwoHandedItem(null, null, false));
+	}
+
+	@Test
+	void provisionSpoonHidesUntilHandEntersAndStaysLockedAlignedToOffHandGrip() {
+		// Spoon must stay hidden in IDLE, OPENING, CLOSING, and early first-scoop CONSUMING before the off-hand brings it in.
+		assertFalse(EquipmentWorldRenderer.isProvisionSpoonVisible(ProvisionLoopController.Phase.IDLE, 0, 0.0f));
+		assertFalse(EquipmentWorldRenderer.isProvisionSpoonVisible(ProvisionLoopController.Phase.OPENING, 0, 0.95f));
+		assertFalse(EquipmentWorldRenderer.isProvisionSpoonVisible(ProvisionLoopController.Phase.CLOSING, 1, 0.10f));
+		assertFalse(EquipmentWorldRenderer.isProvisionSpoonVisible(ProvisionLoopController.Phase.CONSUMING, 0, 0.15f));
+		assertTrue(EquipmentWorldRenderer.isProvisionSpoonVisible(ProvisionLoopController.Phase.CONSUMING, 0, 0.25f));
+		assertTrue(EquipmentWorldRenderer.isProvisionSpoonVisible(ProvisionLoopController.Phase.CONSUMING, 1, 0.05f));
+
+		BoneMotion hidden = EquipmentWorldRenderer.computeProvisionSpoonBoneMotion(
+			BoneMotion.ZERO, ProvisionLoopController.Phase.CONSUMING, 0, 0.10f, 1.0f
+		);
+		assertEquals(0.0f, hidden.scaleX(), 1e-6f);
+
+		BoneMotion aligned = EquipmentWorldRenderer.computeProvisionSpoonBoneMotion(
+			new BoneMotion(0.0f, 2.0f, -1.8f, 0.8f, 0.0f, -0.2f),
+			ProvisionLoopController.Phase.CONSUMING, 0, 0.65f, 1.0f
+		);
+		assertEquals(1.0f, aligned.scaleX(), 1e-5f);
+		assertTrue(aligned.rotZRad() > 0.30f, "right-handed spoon handle must tilt toward left off-hand (+rotZ)");
+
+		// Verify off-hand fist tracks the spoon handle throughout peak lift without getting detached by an old -0.18f Y clamp.
+		MedicalAssetRegistry medReg = new MedicalAssetRegistry();
+		for (String id : List.of(MedicalAssetRegistry.ID_TUSHONKA_CAN, MedicalAssetRegistry.ID_MRE_RATION)) {
+			MedicalModelAssets med = medReg.getProvision(id);
+			var clip = med.animations().findClip("eat_spoon_loop").orElseThrow();
+			Map<String, BoneMotion> motions = new java.util.LinkedHashMap<>(clip.sampleAll(clip.lengthSec() * 0.70f));
+			motions.remove("root");
+			motions.put("spoon", EquipmentWorldRenderer.computeProvisionSpoonBoneMotion(
+				motions.get("spoon"), ProvisionLoopController.Phase.CONSUMING, 1, 0.70f, 1.0f
+			));
+			Map<String, Matrix4f> boneMats = EquipmentWorldRenderer.resolveEquipmentBones(
+				med.geo(), med.unitsPerMeter(), motions
+			);
+			Matrix4f itemCamMat = new Matrix4f()
+				.translate(0.24f, -0.36f, -0.60f)
+				.rotateY((float) Math.toRadians(156.0f))
+				.rotateX((float) Math.toRadians(-10.0f))
+				.rotateZ((float) Math.toRadians(-10.0f))
+				.scale(1.0f, 1.0f, 1.0f);
+			Vector3f fist = EquipmentWorldRenderer.resolveProvisionSpoonFistPos(
+				itemCamMat, boneMats, id, 1.0f, new Vector3f(-0.34f, -0.58f, -0.60f)
+			);
+			Vector3f rawHandle = MedicalAssetRegistry.ID_MRE_RATION.equals(id)
+				? new Vector3f(-0.62f, 4.42f, -0.03f)
+				: new Vector3f(0.0f, 2.82f, 1.80f);
+			boneMats.get("spoon").transformPosition(rawHandle);
+			itemCamMat.transformPosition(rawHandle);
+			assertTrue(fist.distance(rawHandle) < 0.03f,
+				id + " off-hand fist must stay locked onto spoon handle at peak scoop lift, dist=" + fist.distance(rawHandle));
+		}
 	}
 }

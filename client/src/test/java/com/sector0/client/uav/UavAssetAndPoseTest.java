@@ -596,6 +596,15 @@ class UavAssetAndPoseTest {
 					leftNdcX < rightNdcX - 0.04f,
 					itemId + " left grip must project left of right grip: leftX=" + leftNdcX + " rightX=" + rightNdcX
 				);
+				// Arm centerline must sit below and outward of the contact surface so blocky forearms never pierce wings/frames.
+				Vector3f leftArmFist = EquipmentWorldRenderer.computeFirstPersonArmFistPos(framing, bounds, itemMat, false, 1.0f);
+				Vector3f rightArmFist = EquipmentWorldRenderer.computeFirstPersonArmFistPos(framing, bounds, itemMat, true, 1.0f);
+				float armHalfW = 0.125f * framing.armScale();
+				assertTrue(framing.armScale() <= 0.48f, itemId + " 1P armScale must stay slender (<=0.48), got " + framing.armScale());
+				assertTrue(leftArmFist.x < leftView.x - 0.03f && rightArmFist.x > rightView.x + 0.03f,
+					itemId + " 2H arm centerlines must cradle from outside the contact anchors");
+				assertTrue(leftArmFist.y + armHalfW <= leftView.y && rightArmFist.y + armHalfW <= rightView.y,
+					itemId + " top face of 2H forearms must stay at or below contact surface (no poking through wings)");
 			} else {
 				Vector3f gripModel = framing.rightGripModelM();
 				Vector3f gripView = EquipmentWorldRenderer.computeFirstPersonGripViewPos(framing, bounds, itemMat, true, 1.0f);
@@ -603,6 +612,10 @@ class UavAssetAndPoseTest {
 					itemId + " main-hand", gripModel, gripView, bounds, framing.scale(),
 					vMinX, vMinY, vMinZ, vMaxX, vMaxY, vMaxZ, tanHalfX, tanHalfY
 				);
+				Vector3f rightArmFist = EquipmentWorldRenderer.computeFirstPersonArmFistPos(framing, bounds, itemMat, true, 1.0f);
+				assertTrue(framing.armScale() <= 0.48f, itemId + " 1P armScale must stay slender (<=0.48), got " + framing.armScale());
+				assertTrue(rightArmFist.x > gripView.x + 0.035f && rightArmFist.y < gripView.y - 0.035f && rightArmFist.z > gripView.z + 0.02f,
+					itemId + " 1H arm centerline must sit outward/downward/behind grip contact so hand never swallows model");
 				// Also verify left-hand (offhand / left-handed) mirror keeps grip contacting and mirrored across X.
 				Matrix4f leftMat = EquipmentWorldRenderer.computeFirstPersonItemMatrix(framing, bounds, -1.0f);
 				Vector3f leftCenterView = leftMat.transformPosition(
@@ -615,6 +628,8 @@ class UavAssetAndPoseTest {
 				assertEquals(-gripView.x, leftGripView.x, 1e-4f, itemId + " left-hand grip mirror X");
 				assertEquals(gripView.y, leftGripView.y, 1e-4f, itemId + " left-hand grip mirror Y");
 				assertEquals(gripView.z, leftGripView.z, 1e-4f, itemId + " left-hand grip mirror Z");
+				Vector3f leftArmFist = EquipmentWorldRenderer.computeFirstPersonArmFistPos(framing, bounds, leftMat, false, -1.0f);
+				assertEquals(-rightArmFist.x, leftArmFist.x, 1e-4f, itemId + " left-hand arm fist mirror X");
 			}
 		}
 	}

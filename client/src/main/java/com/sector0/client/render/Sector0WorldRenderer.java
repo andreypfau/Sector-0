@@ -4757,8 +4757,8 @@ public final class Sector0WorldRenderer {
 			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
 			if (WeaponOpticReticleRenderer.isMagnifiedScope(opticId)
 				&& !ws.isBackupIronsActive()
-				&& ws.adsProgress01() > 0.45f) {
-				scopeVig = Math.clamp((ws.adsProgress01() - 0.45f) / 0.55f, 0.0f, 1.0f);
+				&& ws.adsProgress01() > 0.55f) {
+				scopeVig = Math.clamp((ws.adsProgress01() - 0.55f) / 0.25f, 0.0f, 1.0f);
 				WeaponProceduralPhysics phys = ws.physics();
 				eyeOffX = Math.clamp(phys.lagYawDeg() * 0.0045f + phys.springRollDeg() * 0.005f, -0.10f, 0.10f);
 				eyeOffY = Math.clamp(phys.springPitchDeg() * 0.0085f + phys.lagPitchDeg() * 0.004f, -0.10f, 0.10f);

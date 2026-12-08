@@ -355,14 +355,21 @@ final class GrenadeHandAnimationAndInputTest {
 			assertFalse(idle.offHandVisible(), grenadeId + " off-hand must stay lowered in IDLE");
 			assertEquals(0.0f, idle.pinRingViewPos().distance(idle.fuzeHeadViewPos()), 1e-4f,
 				grenadeId + " pin_ring must sit seated in fuze_head at IDLE");
+			// Main-hand centerline must sit cleanly outward/below grenade body so arm never pierces through the shell.
+			assertTrue(
+				idle.mainHandWrist().x > idle.grenadePos().x + 0.045f
+					&& idle.mainHandWrist().y < idle.grenadePos().y - 0.035f,
+				grenadeId + " main wrist must hold grenade from outer-lower palm without clipping into body"
+			);
 
-			// 2) PIN_PULLING -> off-hand hooks onto pin_ring and extracts it cleanly sideways.
+			// 2) PIN_PULLING -> off-hand hooks onto pin_ring at palm-surface radius and extracts it cleanly sideways.
 			GrenadeFirstPersonPose hookPose = EquipmentWorldRenderer.computeGrenadePose(
 				grenadeId, GrenadeAnimPhase.PIN_PULLING, 0.48f, 0.18f, false, false, 1.0f
 			);
 			assertTrue(hookPose.offHandVisible());
-			assertTrue(hookPose.offHandWrist().distance(hookPose.pinRingViewPos()) < 0.03f,
-				grenadeId + " off-hand must hook onto pin_ring during pull");
+			float hookDist = hookPose.offHandWrist().distance(hookPose.pinRingViewPos());
+			assertTrue(hookDist >= 0.04f && hookDist <= 0.075f,
+				grenadeId + " off-hand must hook pin_ring at palm-surface clearance (0.04..0.075m), got " + hookDist);
 
 			// 3) PIN_HELD -> detached pin_ring visibly carried in left hand, separated from fuze_head,
 			//    with smooth, bounded multi-frequency adrenaline tremor on BOTH hands!
@@ -381,8 +388,8 @@ final class GrenadeHandAnimationAndInputTest {
 			assertTrue(heldA.offHandVisible(), grenadeId + " off-hand must stay visible holding pin in PIN_HELD");
 			assertTrue(heldA.spoonVisible(), grenadeId + " spoon stays intact when uncooked");
 			float wristToPin = heldA.offHandWrist().distance(heldA.pinRingViewPos());
-			assertTrue(wristToPin < 0.03f,
-				grenadeId + " left wrist must hold detached pin_ring (< 0.03m), got " + wristToPin);
+			assertTrue(wristToPin >= 0.04f && wristToPin <= 0.075f,
+				grenadeId + " left wrist must hold detached pin_ring at palm clearance (0.04..0.075m), got " + wristToPin);
 			float pinToFuze = heldA.pinRingViewPos().distance(heldA.fuzeHeadViewPos());
 			assertTrue(pinToFuze >= 0.10f,
 				grenadeId + " detached pin_ring must separate clearly from fuze_head (>= 0.10m), got " + pinToFuze);
@@ -401,8 +408,9 @@ final class GrenadeHandAnimationAndInputTest {
 						grenadeId, GrenadeAnimPhase.PIN_HELD, 0.5f, t, cooked, false, 1.0f
 					);
 					assertEquals(!cooked, p.spoonVisible(), grenadeId + " spoon hides when cooked");
-					assertTrue(p.offHandWrist().distance(p.pinRingViewPos()) < 0.03f,
-						grenadeId + " pin_ring must stay locked to off-hand during tremor");
+					float tremorPinDist = p.offHandWrist().distance(p.pinRingViewPos());
+					assertTrue(tremorPinDist >= 0.04f && tremorPinDist <= 0.075f,
+						grenadeId + " pin_ring must stay locked to off-hand at palm clearance during tremor, got " + tremorPinDist);
 					Vector3f mt = p.mainHandTremor();
 					Vector3f ot = p.offHandTremor();
 					maxMainNorm = Math.max(maxMainNorm, mt.length());

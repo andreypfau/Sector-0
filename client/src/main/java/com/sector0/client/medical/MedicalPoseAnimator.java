@@ -78,8 +78,8 @@ public final class MedicalPoseAnimator {
 			String id = itemId == null ? "" : itemId;
 			return switch (phase) {
 				case OPENING -> switch (id) {
-					case MedicalAssetRegistry.ID_CANTEEN_WATER -> 0.60f;
-					case MedicalAssetRegistry.ID_WATER_BOTTLE -> 0.50f;
+					case MedicalAssetRegistry.ID_CANTEEN_WATER -> 0.68f;
+					case MedicalAssetRegistry.ID_WATER_BOTTLE -> 0.78f;
 					case MedicalAssetRegistry.ID_ENERGY_DRINK -> 0.50f;
 					case MedicalAssetRegistry.ID_MRE_RATION -> 0.85f;
 					case MedicalAssetRegistry.ID_TUSHONKA_CAN -> 0.88f;
@@ -87,8 +87,8 @@ public final class MedicalPoseAnimator {
 					default -> 0.50f;
 				};
 				case CONSUMING -> switch (id) {
-					case MedicalAssetRegistry.ID_CANTEEN_WATER -> 1.15f;
-					case MedicalAssetRegistry.ID_WATER_BOTTLE -> 1.05f;
+					case MedicalAssetRegistry.ID_CANTEEN_WATER -> 1.35f;
+					case MedicalAssetRegistry.ID_WATER_BOTTLE -> 1.85f;
 					case MedicalAssetRegistry.ID_ENERGY_DRINK -> 1.00f;
 					case MedicalAssetRegistry.ID_MRE_RATION -> 1.40f;
 					case MedicalAssetRegistry.ID_TUSHONKA_CAN -> 1.45f;
@@ -96,8 +96,8 @@ public final class MedicalPoseAnimator {
 					default -> 1.10f;
 				};
 				case CLOSING -> switch (id) {
-					case MedicalAssetRegistry.ID_CANTEEN_WATER -> 0.50f;
-					case MedicalAssetRegistry.ID_WATER_BOTTLE -> 0.45f;
+					case MedicalAssetRegistry.ID_CANTEEN_WATER -> 0.55f;
+					case MedicalAssetRegistry.ID_WATER_BOTTLE -> 0.68f;
 					case MedicalAssetRegistry.ID_ENERGY_DRINK -> 0.38f;
 					case MedicalAssetRegistry.ID_MRE_RATION -> 0.50f;
 					case MedicalAssetRegistry.ID_TUSHONKA_CAN -> 0.40f;
@@ -190,7 +190,8 @@ public final class MedicalPoseAnimator {
 			if (phase == Phase.IDLE || !Float.isFinite(dtSec) || dtSec <= 0.0f) {
 				return;
 			}
-			if (lmbPressed || sprintDown) {
+			// Running/sprinting is allowed while eating & drinking; only explicit LMB interrupts.
+			if (lmbPressed) {
 				cancel();
 				return;
 			}
@@ -775,16 +776,21 @@ public final class MedicalPoseAnimator {
 			}
 			case CONSUMING -> {
 				if (isDrink) {
-					float lift = smoothEnvelope(u, 0.0f, 0.24f, 0.74f, 1.0f);
+					boolean isWaterBottle = MedicalAssetRegistry.ID_WATER_BOTTLE.equals(id);
+					float lift = smoothEnvelope(u, 0.0f, 0.26f, 0.74f, 1.0f);
 					float gulpU = Math.clamp((u - 0.22f) / 0.56f, 0.0f, 1.0f);
-					float gulp = (float) Math.sin(gulpU * Math.PI * 4.0) * (float) Math.sin(gulpU * Math.PI);
+					float gulpFreq = isWaterBottle ? 2.0f : 3.0f;
+					float gulp = (float) Math.sin(gulpU * Math.PI * gulpFreq) * (float) Math.sin(gulpU * Math.PI);
+					float gulpAmpY = isWaterBottle ? 0.008f : 0.012f;
+					float gulpAmpPitch = isWaterBottle ? 4.2f : 6.0f;
+					float gulpAmpRoll = isWaterBottle ? 1.8f : 2.5f;
 					yield new FirstPersonHandOffset(
 						rDx - 0.09f * lift,
-						rDy + 0.13f * lift + 0.014f * gulp,
+						rDy + 0.13f * lift + gulpAmpY * gulp,
 						rDz + 0.05f * lift,
-						rPitch - 46.0f * lift - 7.5f * gulp,
+						rPitch - 44.0f * lift - gulpAmpPitch * gulp,
 						rYaw + 6.0f * lift,
-						rRoll - 10.0f * lift - 3.0f * gulp
+						rRoll - 10.0f * lift - gulpAmpRoll * gulp
 					);
 				}
 				if (isBar) {

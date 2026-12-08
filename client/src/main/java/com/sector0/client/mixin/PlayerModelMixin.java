@@ -75,20 +75,21 @@ public abstract class PlayerModelMixin {
 			headY = yawRad * 0.22f;
 			headZ = -yawRad * 0.85f + cheekWeld;
 
-			// Stationary prone rifle stance (arms propped forward parallel to ground) -> tactical low-crawl cradle.
-			float primStatX = -2.76f + aimPitch;
-			float primStatY = -0.12f;
-			float primStatZ = 0.14f;
-			float suppStatX = -2.84f + aimPitch;
-			float suppStatY = 0.32f;
-			float suppStatZ = -0.32f;
+			// Stationary prone rifle stance (arms lifted parallel above grass, left arm reaching across onto handguard)
+			// -> tactical low-crawl cradle (both elbows tucked cleanly above grass carrying rifle diagonally across forearms).
+			float primStatX = -3.02f + aimPitch;
+			float primStatY = -0.08f;
+			float primStatZ = 0.22f;
+			float suppStatX = -3.06f + aimPitch;
+			float suppStatY = 0.28f;
+			float suppStatZ = -0.36f;
 
-			float primMoveX = -2.74f + c * 0.10f;
-			float primMoveY = -0.18f + s * 0.10f;
-			float primMoveZ = -0.14f + c * 0.18f;
-			float suppMoveX = -2.76f - c * 0.12f;
-			float suppMoveY = 0.34f + s * 0.10f;
-			float suppMoveZ = 0.18f + c * 0.18f;
+			float primMoveX = -2.94f + c * 0.08f;
+			float primMoveY = -0.14f + s * 0.08f;
+			float primMoveZ = 0.16f + c * 0.14f;
+			float suppMoveX = -2.96f - c * 0.10f;
+			float suppMoveY = 0.32f + s * 0.08f;
+			float suppMoveZ = -0.30f + c * 0.14f;
 
 			float pX = Mth.lerp(amp, primStatX, primMoveX);
 			float pY = Mth.lerp(amp, primStatY, primMoveY);

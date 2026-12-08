@@ -19,18 +19,25 @@ import org.junit.jupiter.api.Test;
 
 final class MedicalPoseAnimatorTest {
 	@Test
-	void provision_single_rmb_commits_one_portion_while_hold_loops_and_sprint_cancels() {
+	void provision_single_rmb_commits_one_portion_allows_running_and_lmb_cancels() {
 		List<ClientMessage> sent = new ArrayList<>();
 		ProvisionLoopController ctrl = new ProvisionLoopController(sent::add);
 
-		// Single click RMB: Start -> open (0.50 s) -> portion 1 (1.05 s) -> close (0.45 s) cleanly!
+		// Water bottle must use unhurried drinking cadence (> 3.0 s total for open + 1 sip + close).
+		float bottleOpen = ProvisionLoopController.phaseDurationS(MedicalAssetRegistry.ID_WATER_BOTTLE, ProvisionLoopController.Phase.OPENING);
+		float bottleSip = ProvisionLoopController.phaseDurationS(MedicalAssetRegistry.ID_WATER_BOTTLE, ProvisionLoopController.Phase.CONSUMING);
+		float bottleClose = ProvisionLoopController.phaseDurationS(MedicalAssetRegistry.ID_WATER_BOTTLE, ProvisionLoopController.Phase.CLOSING);
+		assertTrue(bottleSip >= 1.75f, "water_bottle sip must not feel rushed, got " + bottleSip);
+		assertTrue(bottleOpen + bottleSip + bottleClose >= 3.1f, "water_bottle full cycle must be >= 3.1s");
+
+		// Single click RMB while sprinting: Start -> open -> portion 1 -> close without sprint interruption.
 		assertTrue(ctrl.beginOrContinue(2, MedicalAssetRegistry.ID_WATER_BOTTLE, true, false, false));
 		assertEquals(1, sent.size());
 		assertEquals(MedicalClientState.PROV_START, ((ProvisionConsumeAction) sent.get(0)).action());
 
-		// Release RMB immediately -> commits exactly 1 portion then finishes cleanly.
-		for (int i = 0; i < 42; i++) {
-			ctrl.tick(0.05f, false, false, false, false);
+		// Release RMB immediately while sprinting=true -> still commits 1 portion then finishes cleanly.
+		for (int i = 0; i < 72; i++) {
+			ctrl.tick(0.05f, false, false, true, false);
 		}
 		assertFalse(ctrl.isActive(), "single RMB click must stop after 1 portion");
 		long commitCount = sent.stream()
@@ -38,25 +45,25 @@ final class MedicalPoseAnimatorTest {
 			.map(ProvisionConsumeAction.class::cast)
 			.filter(m -> m.action() == MedicalClientState.PROV_COMMIT_PORTION)
 			.count();
-		assertEquals(1L, commitCount, "single RMB click must commit exactly 1 portion");
+		assertEquals(1L, commitCount, "single RMB click while running must commit exactly 1 portion");
 
-		// Holding RMB loops multiple portions, then sprinting cancels cleanly after current portion.
+		// Holding RMB while sprinting loops multiple portions; explicit LMB still cancels cleanly.
 		sent.clear();
 		assertTrue(ctrl.beginOrContinue(3, MedicalAssetRegistry.ID_MRE_RATION, true, false, false));
 		for (int i = 0; i < 76; i++) {
-			ctrl.tick(0.05f, true, false, false, false);
+			ctrl.tick(0.05f, true, false, true, false);
 		}
 		long holdCommits = sent.stream()
 			.filter(ProvisionConsumeAction.class::isInstance)
 			.map(ProvisionConsumeAction.class::cast)
 			.filter(m -> m.action() == MedicalClientState.PROV_COMMIT_PORTION)
 			.count();
-		assertTrue(holdCommits >= 2L, "holding RMB must loop multiple portions, got " + holdCommits);
+		assertTrue(holdCommits >= 2L, "holding RMB while running must loop multiple portions, got " + holdCommits);
 		assertTrue(ctrl.isActive());
 
-		// Sprint interrupt cancels cleanly and emits PROV_CANCEL.
-		ctrl.tick(0.05f, true, false, true, false);
-		assertFalse(ctrl.isActive(), "sprint must cancel active provision loop");
+		// LMB interrupt cancels cleanly and emits PROV_CANCEL.
+		ctrl.tick(0.05f, true, true, false, false);
+		assertFalse(ctrl.isActive(), "LMB must cancel active provision loop");
 		ProvisionConsumeAction last = (ProvisionConsumeAction) sent.getLast();
 		assertEquals(MedicalClientState.PROV_CANCEL, last.action());
 	}

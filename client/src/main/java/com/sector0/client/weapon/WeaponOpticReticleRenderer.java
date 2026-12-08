@@ -51,6 +51,23 @@ public final class WeaponOpticReticleRenderer {
 		return "optic_1p78_kashtan".equals(opticId) || "optic_acog_ta31".equals(opticId);
 	}
 
+	/**
+	 * True once a magnified ocular scope ({@code 1P78} / {@code ACOG}) is fully engaged in ADS
+	 * (not backup 1x irons, not customize mode) so the 2D ocular reticle &amp; vignette take over cleanly
+	 * and the 3D 1st-person rifle/scope mesh hides instead of blocking the sight picture.
+	 */
+	public static boolean isMagnifiedScopeOverlayActive(
+		String opticId,
+		boolean backupIronsActive,
+		float adsProgress01,
+		boolean customizeMode
+	) {
+		return !customizeMode
+			&& isMagnifiedScope(opticId)
+			&& !backupIronsActive
+			&& adsProgress01 >= MAGNIFIED_SCOPE_ADS_THRESHOLD;
+	}
+
 	public static Identifier reticleTextureFor(String opticId) {
 		if (opticId == null) {
 			return null;
@@ -175,10 +192,7 @@ public final class WeaponOpticReticleRenderer {
 			&& Sector0ClientMod.worldState().localSeat().isEmpty();
 		if (holding) {
 			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
-			boolean magnifiedActive = isMagnifiedScope(opticId)
-				&& !ws.isBackupIronsActive()
-				&& ws.adsProgress01() >= MAGNIFIED_SCOPE_ADS_THRESHOLD;
-			if (magnifiedActive) {
+			if (isMagnifiedScopeOverlayActive(opticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode())) {
 				renderMagnifiedScopeReticle(gfx, ws, opticId, screenW, screenH);
 			}
 		}

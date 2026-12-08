@@ -302,16 +302,21 @@ public final class BlisterPackScreen extends Screen {
 		}
 	}
 
+	static float stepCellPopAnim(float current, boolean selected, float maxStep) {
+		float target = selected ? 1.0f : 0.0f;
+		float diff = target - current;
+		if (Math.abs(diff) <= maxStep) {
+			return target;
+		}
+		return Math.clamp(current + Math.copySign(maxStep, diff), 0.0f, 1.0f);
+	}
+
 	@Override
 	public void tick() {
 		super.tick();
 		animTimeS += 0.05f;
 		for (int i = 0; i < cellPopAnim.length; i++) {
-			float target = model.isCellSelected(i) ? 1.0f : 0.0f;
-			cellPopAnim[i] = Math.clamp(cellPopAnim[i] + (target > cellPopAnim[i] ? 0.34f : -0.34f), 0.0f, 1.0f);
-			if (Math.abs(target - cellPopAnim[i]) < 0.02f) {
-				cellPopAnim[i] = target;
-			}
+			cellPopAnim[i] = stepCellPopAnim(cellPopAnim[i], model.isCellSelected(i), 0.34f);
 		}
 		if (this.minecraft != null && this.minecraft.player != null) {
 			ItemStack slotStack = this.minecraft.player.getInventory().getItem(itemSlot);
@@ -345,13 +350,11 @@ public final class BlisterPackScreen extends Screen {
 
 		MedicalModelAssets assets = Sector0ClientMod.medicalAssetRegistry().tryGetByItemId(itemId).orElse(null);
 		if (assets != null) {
-			// Project current cell hitboxes first to detect hover cleanly, then render with hover lift.
-			Map<String, BoneMotion> probeMotions = buildBlisterBoneMotions(model, hoveredCellIdx, cellPopAnim);
-			refreshProjectedCellRects(assets, probeMotions, x0, y0, pipW, pipH);
+			// Project static rest cell hitboxes so hover/pop motion never shifts its own hitbox or corner bracket.
+			refreshProjectedCellRects(assets, Map.of(), x0, y0, pipW, pipH);
 			hoveredCellIdx = pickProjectedCellAt(mx, my);
 
 			Map<String, BoneMotion> motions = buildBlisterBoneMotions(model, hoveredCellIdx, cellPopAnim);
-			refreshProjectedCellRects(assets, motions, x0, y0, pipW, pipH);
 			float scale = MedicalInspectionPipRenderer.computeStandaloneItemScale(
 				assets.geo(), assets.unitsPerMeter(), BLISTER_VIEW_YAW_DEG, BLISTER_VIEW_PITCH_DEG, pipW, pipH
 			);

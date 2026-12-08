@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import net.minecraft.resources.Identifier;
+import org.joml.Matrix3f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
@@ -66,7 +67,7 @@ public final class HumanoidRagdollSolver {
 	private static final float ARM_LEN = 0.68f;
 	private static final float HEAD_OFFSET_Y = 0.34f;
 	private static final int PBD_SUBSTEPS = 2;
-	private static final int PBD_CONSTRAINT_ITERS = 6;
+	private static final int PBD_CONSTRAINT_ITERS = 8;
 
 	private static final float[] NODE_CLEARANCE = {
 		0.14f, 0.15f, 0.23f, 0.11f, 0.11f, 0.12f, 0.12f
@@ -297,9 +298,25 @@ public final class HumanoidRagdollSolver {
 					constrainDist(N_CHEST, N_RHAND, ARM_LEN, 0.85f);
 					constrainDist(N_PELVIS, N_LFOOT, LEG_LEN, 0.88f);
 					constrainDist(N_PELVIS, N_RFOOT, LEG_LEN, 0.88f);
-					constrainMinDist(N_LFOOT, N_RFOOT, 0.24f);
-					constrainMinDist(N_LHAND, N_RHAND, 0.34f);
-					constrainMinDist(N_HEAD, N_PELVIS, 0.85f);
+
+					// Anatomical joint-angle & non-overlap limits: legs cannot fold over torso/head,
+					// arms cannot clip into head/pelvis, and left/right limbs cannot stack or cross.
+					constrainMinDist(N_HEAD, N_PELVIS, 0.88f);
+					constrainMinDist(N_CHEST, N_LFOOT, 1.08f);
+					constrainMinDist(N_CHEST, N_RFOOT, 1.08f);
+					constrainMinDist(N_HEAD, N_LFOOT, 1.32f);
+					constrainMinDist(N_HEAD, N_RFOOT, 1.32f);
+					constrainMinDist(N_PELVIS, N_LHAND, 0.38f);
+					constrainMinDist(N_PELVIS, N_RHAND, 0.38f);
+					constrainMinDist(N_HEAD, N_LHAND, 0.52f);
+					constrainMinDist(N_HEAD, N_RHAND, 0.52f);
+					constrainMinDist(N_LFOOT, N_RFOOT, 0.30f);
+					constrainMinDist(N_LHAND, N_RHAND, 0.54f);
+					constrainMinDist(N_LHAND, N_LFOOT, 0.62f);
+					constrainMinDist(N_RHAND, N_RFOOT, 0.62f);
+					constrainMinDist(N_LHAND, N_RFOOT, 0.62f);
+					constrainMinDist(N_RHAND, N_LFOOT, 0.62f);
+					enforceBilateralSides();
 
 					for (int i = 0; i < NODE_COUNT; i++) {
 						if (Double.isFinite(floorY[i])) {
@@ -397,16 +414,73 @@ public final class HumanoidRagdollSolver {
 			if (dist >= minLen || dist < 1e-6) {
 				return;
 			}
-			double diff = (minLen - dist) / dist * 0.4;
+			double diff = (minLen - dist) / dist * 0.45;
 			double cx = dx * diff;
 			double cy = dy * diff;
 			double cz = dz * diff;
+			// Never let pairwise separation bounce grounded nodes upward off the floor.
+			double cyA = isNodeOnGround(a) && -cy > 0.0 ? 0.0 : -cy;
+			double cyB = isNodeOnGround(b) && cy > 0.0 ? 0.0 : cy;
 			x[a] -= cx;
-			y[a] -= cy;
+			y[a] += cyA;
 			z[a] -= cz;
 			x[b] += cx;
-			y[b] += cy;
+			y[b] += cyB;
 			z[b] += cz;
+		}
+
+		private void enforceBilateralSides() {
+			double sx = x[N_CHEST] - x[N_PELVIS];
+			double sy = y[N_CHEST] - y[N_PELVIS];
+			double sz = z[N_CHEST] - z[N_PELVIS];
+			double sLen = Math.sqrt(sx * sx + sy * sy + sz * sz);
+			if (sLen < 1e-4) {
+				return;
+			}
+			sx /= sLen;
+			sy /= sLen;
+			sz /= sLen;
+			// Compute horizontal right-axis perpendicular to torso spine so separation stays flat along XZ (zero bounce).
+			double rx = -sz;
+			double rz = sx;
+			double rLen = Math.hypot(rx, rz);
+			if (rLen < 1e-3) {
+				double hx = (x[N_RHAND] - x[N_LHAND]) + (x[N_RFOOT] - x[N_LFOOT]);
+				double hz = (z[N_RHAND] - z[N_LHAND]) + (z[N_RFOOT] - z[N_LFOOT]);
+				double hLen = Math.hypot(hx, hz);
+				if (hLen < 1e-4) {
+					return;
+				}
+				rx = hx / hLen;
+				rz = hz / hLen;
+			} else {
+				rx /= rLen;
+				rz /= rLen;
+				// Align rightAxis sign with current (R - L) span so lying face-up vs face-down preserves handedness.
+				double spanDot = ((x[N_RHAND] - x[N_LHAND]) + (x[N_RFOOT] - x[N_LFOOT])) * rx
+					+ ((z[N_RHAND] - z[N_LHAND]) + (z[N_RFOOT] - z[N_LFOOT])) * rz;
+				if (spanDot < 0.0) {
+					rx = -rx;
+					rz = -rz;
+				}
+			}
+			pushToSideXZ(N_LHAND, N_CHEST, rx, rz, -0.22, -1.0);
+			pushToSideXZ(N_RHAND, N_CHEST, rx, rz, 0.22, 1.0);
+			pushToSideXZ(N_LFOOT, N_PELVIS, rx, rz, -0.13, -1.0);
+			pushToSideXZ(N_RFOOT, N_PELVIS, rx, rz, 0.13, 1.0);
+		}
+
+		private void pushToSideXZ(int node, int anchor, double rx, double rz, double limitProj, double sideSign) {
+			double proj = (x[node] - x[anchor]) * rx + (z[node] - z[anchor]) * rz;
+			if (sideSign > 0.0 && proj < limitProj) {
+				double push = (limitProj - proj) * 0.40;
+				x[node] += rx * push;
+				z[node] += rz * push;
+			} else if (sideSign < 0.0 && proj > limitProj) {
+				double push = (limitProj - proj) * 0.40;
+				x[node] += rx * push;
+				z[node] += rz * push;
+			}
 		}
 	}
 
@@ -1044,55 +1118,118 @@ public final class HumanoidRagdollSolver {
 		float armW = slim ? 0.175f : 0.22f;
 		float thickScale = crushed ? RagdollNpcManager.CRUSH_SCALE_THICK : 1.0f;
 		float wideScale = crushed ? RagdollNpcManager.CRUSH_SCALE_WIDE : 1.0f;
+
+		double px = InterpolationMath.lerp(skel.prevX[N_PELVIS], skel.x[N_PELVIS], alpha);
+		double py = InterpolationMath.lerp(skel.prevY[N_PELVIS], skel.y[N_PELVIS], alpha);
+		double pz = InterpolationMath.lerp(skel.prevZ[N_PELVIS], skel.z[N_PELVIS], alpha);
+		double cx = InterpolationMath.lerp(skel.prevX[N_CHEST], skel.x[N_CHEST], alpha);
+		double cy = InterpolationMath.lerp(skel.prevY[N_CHEST], skel.y[N_CHEST], alpha);
+		double cz = InterpolationMath.lerp(skel.prevZ[N_CHEST], skel.z[N_CHEST], alpha);
+		double lhx = InterpolationMath.lerp(skel.prevX[N_LHAND], skel.x[N_LHAND], alpha);
+		double lhy = InterpolationMath.lerp(skel.prevY[N_LHAND], skel.y[N_LHAND], alpha);
+		double lhz = InterpolationMath.lerp(skel.prevZ[N_LHAND], skel.z[N_LHAND], alpha);
+		double rhx = InterpolationMath.lerp(skel.prevX[N_RHAND], skel.x[N_RHAND], alpha);
+		double rhy = InterpolationMath.lerp(skel.prevY[N_RHAND], skel.y[N_RHAND], alpha);
+		double rhz = InterpolationMath.lerp(skel.prevZ[N_RHAND], skel.z[N_RHAND], alpha);
+
+		Vector3f spine = new Vector3f((float) (cx - px), (float) (cy - py), (float) (cz - pz));
+		if (spine.lengthSquared() < 1e-6f) {
+			spine.set(0.0f, 1.0f, 0.0f);
+		} else {
+			spine.normalize();
+		}
+		Vector3f rightHint = new Vector3f((float) (rhx - lhx), (float) (rhy - lhy), (float) (rhz - lhz));
+		Quaternionf torsoRot = buildOrientedBasis(spine, rightHint);
+		Vector3f rightAxis = torsoRot.transform(new Vector3f(1.0f, 0.0f, 0.0f)).normalize();
+
 		if (bone == BONE_HEAD) {
-			outCenter[0] = InterpolationMath.lerp(skel.prevX[N_HEAD], skel.x[N_HEAD], alpha);
-			outCenter[1] = InterpolationMath.lerp(skel.prevY[N_HEAD], skel.y[N_HEAD], alpha);
-			outCenter[2] = InterpolationMath.lerp(skel.prevZ[N_HEAD], skel.z[N_HEAD], alpha);
-			outRot.identity();
+			double hx = InterpolationMath.lerp(skel.prevX[N_HEAD], skel.x[N_HEAD], alpha);
+			double hy = InterpolationMath.lerp(skel.prevY[N_HEAD], skel.y[N_HEAD], alpha);
+			double hz = InterpolationMath.lerp(skel.prevZ[N_HEAD], skel.z[N_HEAD], alpha);
+			outCenter[0] = hx;
+			outCenter[1] = hy;
+			outCenter[2] = hz;
+			Vector3f neck = new Vector3f((float) (hx - cx), (float) (hy - cy), (float) (hz - cz));
+			outRot.set(neck.lengthSquared() > 1e-5f ? buildOrientedBasis(neck.normalize(), rightAxis) : torsoRot);
 			outSize[0] = 0.44f * wideScale;
 			outSize[1] = 0.44f * thickScale;
 			outSize[2] = 0.44f * wideScale;
 			return;
 		}
-		int a;
-		int b;
+		if (bone == BONE_TORSO) {
+			outCenter[0] = (px + cx) * 0.5;
+			outCenter[1] = (py + cy) * 0.5;
+			outCenter[2] = (pz + cz) * 0.5;
+			outRot.set(torsoRot);
+			outSize[0] = 0.46f * wideScale;
+			outSize[1] = 0.72f;
+			outSize[2] = 0.25f * thickScale;
+			return;
+		}
+
+		// Anchor limbs at anatomical shoulder/hip sockets instead of torso centerline so bones never stack inside torso.
+		double ax;
+		double ay;
+		double az;
+		double bx;
+		double by;
+		double bz;
 		switch (bone) {
-			case BONE_TORSO -> {
-				a = N_PELVIS; b = N_CHEST;
-				outSize[0] = 0.46f * wideScale; outSize[1] = 0.72f; outSize[2] = 0.25f * thickScale;
-			}
 			case BONE_LEFT_ARM -> {
-				a = N_CHEST; b = N_LHAND;
+				ax = cx - rightAxis.x * 0.28;
+				ay = cy - rightAxis.y * 0.28;
+				az = cz - rightAxis.z * 0.28;
+				bx = lhx; by = lhy; bz = lhz;
 				outSize[0] = armW * wideScale; outSize[1] = 0.68f; outSize[2] = armW * thickScale;
 			}
 			case BONE_RIGHT_ARM -> {
-				a = N_CHEST; b = N_RHAND;
+				ax = cx + rightAxis.x * 0.28;
+				ay = cy + rightAxis.y * 0.28;
+				az = cz + rightAxis.z * 0.28;
+				bx = rhx; by = rhy; bz = rhz;
 				outSize[0] = armW * wideScale; outSize[1] = 0.68f; outSize[2] = armW * thickScale;
 			}
 			case BONE_LEFT_LEG -> {
-				a = N_PELVIS; b = N_LFOOT;
+				ax = px - rightAxis.x * 0.12;
+				ay = py - rightAxis.y * 0.12;
+				az = pz - rightAxis.z * 0.12;
+				bx = InterpolationMath.lerp(skel.prevX[N_LFOOT], skel.x[N_LFOOT], alpha);
+				by = InterpolationMath.lerp(skel.prevY[N_LFOOT], skel.y[N_LFOOT], alpha);
+				bz = InterpolationMath.lerp(skel.prevZ[N_LFOOT], skel.z[N_LFOOT], alpha);
 				outSize[0] = 0.22f * wideScale; outSize[1] = 0.72f; outSize[2] = 0.22f * thickScale;
 			}
 			default -> {
-				a = N_PELVIS; b = N_RFOOT;
+				ax = px + rightAxis.x * 0.12;
+				ay = py + rightAxis.y * 0.12;
+				az = pz + rightAxis.z * 0.12;
+				bx = InterpolationMath.lerp(skel.prevX[N_RFOOT], skel.x[N_RFOOT], alpha);
+				by = InterpolationMath.lerp(skel.prevY[N_RFOOT], skel.y[N_RFOOT], alpha);
+				bz = InterpolationMath.lerp(skel.prevZ[N_RFOOT], skel.z[N_RFOOT], alpha);
 				outSize[0] = 0.22f * wideScale; outSize[1] = 0.72f; outSize[2] = 0.22f * thickScale;
 			}
 		}
-		double ax = InterpolationMath.lerp(skel.prevX[a], skel.x[a], alpha);
-		double ay = InterpolationMath.lerp(skel.prevY[a], skel.y[a], alpha);
-		double az = InterpolationMath.lerp(skel.prevZ[a], skel.z[a], alpha);
-		double bx = InterpolationMath.lerp(skel.prevX[b], skel.x[b], alpha);
-		double by = InterpolationMath.lerp(skel.prevY[b], skel.y[b], alpha);
-		double bz = InterpolationMath.lerp(skel.prevZ[b], skel.z[b], alpha);
 		outCenter[0] = (ax + bx) * 0.5;
 		outCenter[1] = (ay + by) * 0.5;
 		outCenter[2] = (az + bz) * 0.5;
 		Vector3f dir = new Vector3f((float) (bx - ax), (float) (by - ay), (float) (bz - az));
-		outRot.identity();
-		if (dir.lengthSquared() > 1e-6f) {
-			dir.normalize();
-			outRot.rotationTo(new Vector3f(0.0f, 1.0f, 0.0f), dir);
+		outRot.set(dir.lengthSquared() > 1e-6f ? buildOrientedBasis(dir.normalize(), rightAxis) : torsoRot);
+	}
+
+	private static Quaternionf buildOrientedBasis(Vector3f yAxis, Vector3f xHint) {
+		Vector3f y = new Vector3f(yAxis);
+		if (y.lengthSquared() < 1e-6f) {
+			return new Quaternionf();
 		}
+		y.normalize();
+		Vector3f x = new Vector3f(xHint);
+		x.fma(-x.dot(y), y);
+		if (x.lengthSquared() < 1e-6f) {
+			Vector3f ref = Math.abs(y.y) < 0.9f ? new Vector3f(0.0f, 1.0f, 0.0f) : new Vector3f(1.0f, 0.0f, 0.0f);
+			x.set(ref).cross(y);
+		}
+		x.normalize();
+		Vector3f z = new Vector3f(x).cross(y).normalize();
+		return new Quaternionf().setFromNormalized(new Matrix3f(x, y, z)).normalize();
 	}
 
 	private static void emitSkeletonBoxes(

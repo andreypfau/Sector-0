@@ -3534,3 +3534,162 @@ fn aa_hit_destroying_fpv_quad_and_mavic_hitboxes_kills_motors_snaps_fiber_and_fa
         "shot-down mavic_3t must fall ballistically to ground impact and despawn without RTH/hover/soft-land"
     );
 }
+
+#[test]
+fn shot_down_quads_physically_tumble_and_detonate_on_ground_only_when_carrying_ordnance() {
+    let mut s = TestServer::start(false);
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "TumblePilot",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item_count(op, ITEM_ID_FPV_QUAD_10, 2, None));
+    assert!(s.give_item_count(op, ITEM_ID_FPV_CONTROLLER, 1, None));
+    assert!(s.give_item_count(op, ITEM_ID_FPV_GOGGLES, 1, None));
+    assert!(s.give_item_count(op, ITEM_ID_MAVIC_3T, 1, None));
+    assert!(s.give_item_count(op, ITEM_ID_MAVIC_RC, 1, None));
+    assert!(s.give_item_count(op, ITEM_ID_UAV_BATTERY, 4, None));
+    assert!(s.give_item_count(op, ITEM_ID_PG7VL_WARHEAD, 1, None));
+    assert!(s.give_item_count(op, ITEM_ID_VOG_17_DROP, 2, None));
+
+    // Helper: place quad, lift to +18 m AGL, shoot down, observe tumble rotation while falling and ground detonation.
+    let run_case = |s: &mut TestServer,
+                    drone_id: &str,
+                    payload_id: &str,
+                    hitbox_id: &str|
+     -> (f32, sector0_protocol::UavDespawnMsg) {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                action: 5,
+                target_uav_id: 0,
+                eye_pos: [0.0; 3],
+                look_dir: [0.0; 3],
+                drone_id: drone_id.into(),
+                battery_installed: true,
+                payload_id: payload_id.into(),
+                fiber_spool: false,
+            }),
+        );
+        s.ticks_all(1);
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                action: 3,
+                target_uav_id: 0,
+                eye_pos: [0.0, ground_y + 1.62, 0.0],
+                look_dir: [0.0, 0.0, -1.0],
+                drone_id: drone_id.into(),
+                battery_installed: true,
+                payload_id: payload_id.into(),
+                fiber_spool: false,
+            }),
+        );
+        let uav_id = decode_all_packets(&s.ticks_all(2))
+            .into_iter()
+            .find_map(|m| match m {
+                ServerMessage::UavSpawn(u) => Some(u.uav_id),
+                _ => None,
+            })
+            .expect("quad spawns");
+
+        {
+            let world = s.dim_world();
+            let mut reg = world.resource_mut::<UavRegistry>();
+            let u = reg.find_uav_mut(uav_id).unwrap();
+            if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+                q.grounded_idle = false;
+                q.pos = GlamDVec3::new(0.0, ground_y + 18.0, -20.0);
+                q.prev_pos = q.pos;
+                q.vel = GlamDVec3::ZERO;
+                q.warhead_armed = false; // Explicitly unarmed (close hover) to verify shot-down crash still detonates live ordnance.
+            }
+        }
+
+        let hb_center = {
+            let world = s.dim_world();
+            let reg = world.resource::<UavRegistry>();
+            let cat = world.resource::<UavCatalog>();
+            let u = reg.find_uav(uav_id).unwrap();
+            let spec = cat.get_uav(drone_id).unwrap();
+            let zi = u.hit_zones.iter().position(|z| z.id == hitbox_id).unwrap();
+            u.world_hitbox_obb(zi, spec.units_per_meter).unwrap().0
+        };
+        s.spawn_bullet(
+            5.45,
+            hb_center - GlamDVec3::Z * 4.0,
+            GlamDVec3::Z,
+            880.0,
+            TEAM_ENEMY,
+        );
+        // Fire second rifle round to ensure 10-12 HP hitbox is destroyed by 5.45 small arms.
+        s.spawn_bullet(
+            5.45,
+            hb_center - GlamDVec3::Z * 5.0,
+            GlamDVec3::Z,
+            880.0,
+            TEAM_ENEMY,
+        );
+        s.ticks_all(1);
+
+        let mut max_attitude_rad = 0.0_f32;
+        let mut despawn = None;
+        for _ in 0..100 {
+            let msgs = decode_all_packets(&s.ticks_all(1));
+            if let Some(st) = latest_uav_state(&msgs, uav_id) {
+                let att = st.roll_rad.abs().max(st.pitch_rad.abs());
+                max_attitude_rad = max_attitude_rad.max(att);
+            }
+            if let Some(d) = msgs.into_iter().find_map(|m| match m {
+                ServerMessage::UavDespawn(d) if d.uav_id == uav_id => Some(d),
+                _ => None,
+            }) {
+                despawn = Some(d);
+                break;
+            }
+        }
+        (
+            max_attitude_rad,
+            despawn.expect("shot-down quad must hit ground and despawn"),
+        )
+    };
+
+    // 1) Loaded FPV (PG-7VL) -> tumbles wildly (> 0.6 rad tilt/roll) and DETONATES on ground crash!
+    let (fpv_loaded_att, fpv_loaded_desp) =
+        run_case(&mut s, ITEM_ID_FPV_QUAD_10, ITEM_ID_PG7VL_WARHEAD, "frame");
+    assert!(
+        fpv_loaded_att > 0.6,
+        "shot-down loaded FPV must physically tumble while falling, max attitude={fpv_loaded_att}"
+    );
+    assert!(
+        fpv_loaded_desp.warhead_detonated,
+        "shot-down FPV carrying pg7vl_warhead must detonate on ground crash"
+    );
+
+    // 2) Unloaded FPV (no warhead) -> tumbles wildly and does NOT detonate!
+    let (fpv_empty_att, fpv_empty_desp) = run_case(&mut s, ITEM_ID_FPV_QUAD_10, "", "frame");
+    assert!(
+        fpv_empty_att > 0.6,
+        "shot-down empty FPV must physically tumble while falling, max attitude={fpv_empty_att}"
+    );
+    assert!(
+        !fpv_empty_desp.warhead_detonated,
+        "shot-down FPV without payload must NOT detonate on ground crash"
+    );
+
+    // 3) Loaded Mavic 3T (VOG-17 drops onboard) -> tumbles wildly and DETONATES on ground crash!
+    let (mavic_loaded_att, mavic_loaded_desp) =
+        run_case(&mut s, ITEM_ID_MAVIC_3T, ITEM_ID_VOG_17_DROP, "body");
+    assert!(
+        mavic_loaded_att > 0.6,
+        "shot-down loaded Mavic 3T must physically tumble while falling, max attitude={mavic_loaded_att}"
+    );
+    assert!(
+        mavic_loaded_desp.warhead_detonated,
+        "shot-down Mavic 3T carrying remaining VOG-17 drops must detonate on ground crash"
+    );
+}

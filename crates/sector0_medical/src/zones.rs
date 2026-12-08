@@ -47,6 +47,10 @@ impl BodyZone {
         }
     }
 
+    pub const fn bit(self) -> u8 {
+        1u8 << self.wire_index()
+    }
+
     /// Default Tarkov-inspired max HP for each zone (total = 440.0).
     pub const fn default_max_hp(self) -> f32 {
         match self {
@@ -377,6 +381,9 @@ pub struct PlayerMedicalState {
     pub pain_shock_01: f32,
     /// Temporary sprint-on-blacked-leg accumulator (triggers every `0.75 s`).
     pub sprint_trauma_accum_s: f32,
+    /// Bitmask of `BodyZone::bit()` values that have already caused a knockout (`Alive -> Downed`) in this life.
+    /// Persists across revivals; a 2nd knockout in any previously knocked-out zone is immediately fatal (`Dead`).
+    pub prior_knockout_zones_mask: u8,
     pub meta: MetabolismState,
 }
 
@@ -400,6 +407,7 @@ impl PlayerMedicalState {
             next_wound_id: 1,
             pain_shock_01: 0.0,
             sprint_trauma_accum_s: 0.0,
+            prior_knockout_zones_mask: 0,
             meta: MetabolismState::new(),
         }
     }

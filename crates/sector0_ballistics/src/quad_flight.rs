@@ -341,8 +341,14 @@ impl QuadUavState {
         }
     }
 
-    /// Permanently kills motors, battery/power, and flight control after lethal frame/motor AA fire.
+    /// Permanently kills motors, battery/power, and flight control after lethal frame/motor AA fire,
+    /// imparting a realistic asymmetric dead-motor tumble impulse.
     pub fn kill_motors(&mut self) {
+        self.kill_motors_with_impulse(Vec3::new(0.0, -0.45, 0.0), Vec3::new(-4.8, 5.4, 7.6));
+    }
+
+    /// Permanently kills motors and applies physical projectile knockback and 3-axis tumble spin.
+    pub fn kill_motors_with_impulse(&mut self, impact_vel_kick: Vec3, tumble_omega_rad_s: Vec3) {
         self.engine_damaged = true;
         self.grounded_idle = false;
         self.detached_hover = false;
@@ -351,6 +357,14 @@ impl QuadUavState {
         self.rth_altitude_target_y = None;
         self.mode = QuadFlightMode::FailsafeRthOrHover;
         self.phase = UavFlightPhase::BurningSpiral;
+        if impact_vel_kick.is_finite() {
+            self.vel += impact_vel_kick.as_dvec3();
+        }
+        if tumble_omega_rad_s.is_finite() {
+            self.smooth_pitch_rate = tumble_omega_rad_s.x.clamp(-14.0, 14.0);
+            self.smooth_yaw_rate = tumble_omega_rad_s.y.clamp(-14.0, 14.0);
+            self.smooth_roll_rate = tumble_omega_rad_s.z.clamp(-14.0, 14.0);
+        }
         if self.fiber_optic {
             self.fiber_snapped = true;
             self.fiber_tension_01 = 1.0;
@@ -571,22 +585,10 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
                     state.smooth_roll_rate,
                 ) * dt_s;
                 state.rot = (state.rot * Quat::from_scaled_axis(delta_axis)).normalize();
-
-                // Extract YXZ Euler cleanly without gimbal-lock jumps near +-90 deg pitch.
-                let fwd = state.rot * Vec3::NEG_Z;
-                let right = state.rot * Vec3::X;
-                let pitch = fwd.y.clamp(-1.0, 1.0).asin();
-                let yaw = if fwd.y.abs() < 0.9995 {
-                    wrap_angle_rad((-fwd.x).atan2(-fwd.z))
-                } else {
-                    state.yaw_rad
-                };
-                let q_yp = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
-                let x_yp = q_yp * Vec3::X;
-                let y_yp = q_yp * Vec3::Y;
+                let (yaw, pitch, roll) = extract_yxz_euler(state.rot, state.yaw_rad);
                 state.yaw_rad = yaw;
                 state.pitch_rad = pitch;
-                state.roll_rad = wrap_angle_rad(right.dot(y_yp).atan2(right.dot(x_yp)));
+                state.roll_rad = roll;
 
                 let u_thr = if input.throttle.is_finite() {
                     input.throttle.clamp(0.0, 1.0)
@@ -641,8 +643,31 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
                     state.rotor_rpm = state.params.rpm_cruise;
                     prev_vel + a_net * dt_s
                 } else {
-                    // Uncontrolled ballistic tumble after fiber snap, radio link loss, or dead battery.
+                    // Uncontrolled physical ballistic tumble after motor kill, fiber snap, radio link loss, or dead battery.
                     state.rotor_rpm = 0.0;
+                    let omega_sum = state.smooth_pitch_rate.abs()
+                        + state.smooth_yaw_rate.abs()
+                        + state.smooth_roll_rate.abs();
+                    if omega_sum < 0.75 {
+                        state.smooth_pitch_rate = -4.2;
+                        state.smooth_yaw_rate = 4.8;
+                        state.smooth_roll_rate = 6.8;
+                    }
+                    let ang_damp = (-0.18 * dt_s).exp();
+                    state.smooth_pitch_rate *= ang_damp;
+                    state.smooth_yaw_rate *= ang_damp;
+                    state.smooth_roll_rate *= ang_damp;
+                    let delta_axis = Vec3::new(
+                        state.smooth_pitch_rate,
+                        state.smooth_yaw_rate,
+                        state.smooth_roll_rate,
+                    ) * dt_s;
+                    state.rot = (state.rot * Quat::from_scaled_axis(delta_axis)).normalize();
+                    let (yaw, pitch, roll) = extract_yxz_euler(state.rot, state.yaw_rad);
+                    state.yaw_rad = yaw;
+                    state.pitch_rad = pitch;
+                    state.roll_rad = roll;
+
                     let drag_vec = prev_vel * (-k_d * speed);
                     let a_net = drag_vec - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
                     prev_vel + a_net * dt_s
@@ -706,6 +731,22 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
     }
 
     events
+}
+
+fn extract_yxz_euler(rot: Quat, fallback_yaw: f32) -> (f32, f32, f32) {
+    let fwd = rot * Vec3::NEG_Z;
+    let right = rot * Vec3::X;
+    let pitch = fwd.y.clamp(-1.0, 1.0).asin();
+    let yaw = if fwd.y.abs() < 0.9995 {
+        wrap_angle_rad((-fwd.x).atan2(-fwd.z))
+    } else {
+        fallback_yaw
+    };
+    let q_yp = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    let x_yp = q_yp * Vec3::X;
+    let y_yp = q_yp * Vec3::Y;
+    let roll = wrap_angle_rad(right.dot(y_yp).atan2(right.dot(x_yp)));
+    (yaw, pitch, roll)
 }
 
 #[allow(clippy::too_many_arguments)]

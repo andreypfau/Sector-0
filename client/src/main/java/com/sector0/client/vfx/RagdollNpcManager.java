@@ -53,7 +53,7 @@ public final class RagdollNpcManager {
 	private static final float UNDER_TANK_CLEARANCE_Y = 0.34f;
 	private static final float BLOOD_GROUND_EPS = 0.022f;
 	private static final int PBD_SUBSTEPS = 2;
-	private static final int PBD_CONSTRAINT_ITERS = 3;
+	private static final int PBD_CONSTRAINT_ITERS = 6;
 
 	// Soldier proportions (total standing height ~1.90 m, feet planted cleanly at y = pos.y).
 	private static final float LEG_LEN = 0.72f;
@@ -1202,12 +1202,23 @@ public final class RagdollNpcManager {
 				enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_LFOOT], 0.72, 0.75, 0.25);
 				enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_RFOOT], 0.72, 0.75, 0.25);
 
-				// Keep splayed limbs organically separated (never collapses into a stick or crumpled ball).
-				enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_HEAD], 0.82, 0.65);
-				enforceMinDistance(npc.nodes[N_LFOOT], npc.nodes[N_RFOOT], 0.34, 0.45);
-				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_RHAND], 0.68, 0.45);
-				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_LFOOT], 0.55, 0.30);
-				enforceMinDistance(npc.nodes[N_RHAND], npc.nodes[N_RFOOT], 0.55, 0.30);
+				// Keep splayed limbs organically separated with anatomical hip/shoulder limits (never folds limbs onto torso).
+				enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_HEAD], 0.86, 0.65);
+				enforceMinDistance(npc.nodes[N_CHEST], npc.nodes[N_LFOOT], 1.06, 0.55);
+				enforceMinDistance(npc.nodes[N_CHEST], npc.nodes[N_RFOOT], 1.06, 0.55);
+				enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_LFOOT], 1.30, 0.45);
+				enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_RFOOT], 1.30, 0.45);
+				enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_LHAND], 0.42, 0.45);
+				enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_RHAND], 0.42, 0.45);
+				enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_LHAND], 0.52, 0.45);
+				enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_RHAND], 0.52, 0.45);
+				enforceMinDistance(npc.nodes[N_LFOOT], npc.nodes[N_RFOOT], 0.34, 0.50);
+				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_RHAND], 0.68, 0.50);
+				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_LFOOT], 0.60, 0.35);
+				enforceMinDistance(npc.nodes[N_RHAND], npc.nodes[N_RFOOT], 0.60, 0.35);
+				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_RFOOT], 0.60, 0.35);
+				enforceMinDistance(npc.nodes[N_RHAND], npc.nodes[N_LFOOT], 0.60, 0.35);
+				enforceNpcBilateralSides(npc.nodes);
 
 				// Enforce ground & under-tank belly clearance inside every iteration.
 				for (int i = 0; i < NODE_COUNT; i++) {
@@ -1319,6 +1330,51 @@ public final class RagdollNpcManager {
 		double rHipY = pelvis.y - leftAxis.y * HIP_HALF_X;
 		double rHipZ = pelvis.z - leftAxis.z * HIP_HALF_X;
 		placeLimbBetween(npc, SoldierLimb.RIGHT_LEG, rHipX, rHipY, rHipZ, rFoot.x, rFoot.y, rFoot.z, leftAxis);
+	}
+
+	private static void enforceNpcBilateralSides(PbdNode[] nodes) {
+		PbdNode pelvis = nodes[N_PELVIS];
+		PbdNode chest = nodes[N_CHEST];
+		double sx = chest.x - pelvis.x;
+		double sy = chest.y - pelvis.y;
+		double sz = chest.z - pelvis.z;
+		double sLen = Math.sqrt(sx * sx + sy * sy + sz * sz);
+		if (sLen < 1e-4) {
+			return;
+		}
+		sx /= sLen;
+		sz /= sLen;
+		double lx = sz;
+		double lz = -sx;
+		double lLen = Math.hypot(lx, lz);
+		if (lLen < 1e-3) {
+			return;
+		}
+		lx /= lLen;
+		lz /= lLen;
+		double spanDot = ((nodes[N_LHAND].x - nodes[N_RHAND].x) + (nodes[N_LFOOT].x - nodes[N_RFOOT].x)) * lx
+			+ ((nodes[N_LHAND].z - nodes[N_RHAND].z) + (nodes[N_LFOOT].z - nodes[N_RFOOT].z)) * lz;
+		if (spanDot < 0.0) {
+			lx = -lx;
+			lz = -lz;
+		}
+		pushNpcSideXZ(nodes[N_LHAND], chest, lx, lz, 0.24, 1.0);
+		pushNpcSideXZ(nodes[N_RHAND], chest, lx, lz, -0.24, -1.0);
+		pushNpcSideXZ(nodes[N_LFOOT], pelvis, lx, lz, 0.14, 1.0);
+		pushNpcSideXZ(nodes[N_RFOOT], pelvis, lx, lz, -0.14, -1.0);
+	}
+
+	private static void pushNpcSideXZ(PbdNode node, PbdNode anchor, double lx, double lz, double limitProj, double sideSign) {
+		double proj = (node.x - anchor.x) * lx + (node.z - anchor.z) * lz;
+		if (sideSign > 0.0 && proj < limitProj) {
+			double push = (limitProj - proj) * 0.40;
+			node.x += lx * push;
+			node.z += lz * push;
+		} else if (sideSign < 0.0 && proj > limitProj) {
+			double push = (limitProj - proj) * 0.40;
+			node.x += lx * push;
+			node.z += lz * push;
+		}
 	}
 
 	private void captureGetUpStartPose(TrackedNpc npc, double groundY) {

@@ -283,3 +283,91 @@ fn downed_torso_heavy_bleed_allows_ifak_tamponade_then_revive_and_bare_shrapnel_
         .expect("IFAK revive must start once all bleeds are stopped");
     assert_eq!(s2.mode, SessionMode::IfakReviveDowned);
 }
+
+#[test]
+fn repeat_knockout_in_same_vital_zone_kills_immediately_after_revive() {
+    let mut state = PlayerMedicalState::default();
+
+    // 1) First headshot knockout (35 dmg zeroes Head without 2x overkill) -> Downed.
+    let ko1 = apply_anatomical_damage(
+        &mut state,
+        AnatomicalHit::default_for(BodyZone::Head),
+        36.0,
+        DamageCause::Ballistic,
+        5.45,
+        0.0,
+        100.0,
+        0.5,
+    );
+    assert!(matches!(ko1.life_state, LifeState::Downed { .. }));
+
+    // Clear bleeds & revive with IFAK -> Alive, Head restored to 25% HP, Head KO bit remembered.
+    state.zone_mut(BodyZone::Head).wounds = [None; 4];
+    state.zone_mut(BodyZone::Head).sync_legacy_flags();
+    assert!(revive_downed_with_ifak(&mut state, BodyZone::Head));
+    assert_eq!(state.life_state, LifeState::Alive);
+    assert!(state.zone(BodyZone::Head).hp > 0.0);
+
+    // 2) Second headshot knockout -> MUST die immediately instead of entering Downed again!
+    let ko2 = apply_anatomical_damage(
+        &mut state,
+        AnatomicalHit::default_for(BodyZone::Head),
+        20.0,
+        DamageCause::Ballistic,
+        5.45,
+        0.0,
+        100.0,
+        0.5,
+    );
+    assert_eq!(ko2.life_state, LifeState::Dead);
+    assert!(ko2.ragdoll.is_some());
+    assert!(ko2.spawn_blood_pool);
+
+    // 3) Separate target: Head KO -> revive -> Thorax KO (different zone!) still downs once,
+    // then revive -> second Thorax KO kills immediately!
+    let mut other = PlayerMedicalState::default();
+    let head_ko = apply_anatomical_damage(
+        &mut other,
+        AnatomicalHit::default_for(BodyZone::Head),
+        36.0,
+        DamageCause::Ballistic,
+        5.45,
+        0.0,
+        100.0,
+        0.5,
+    );
+    assert!(matches!(head_ko.life_state, LifeState::Downed { .. }));
+    assert!(revive_downed_with_adrenaline(&mut other, 50));
+    assert_eq!(other.life_state, LifeState::Alive);
+
+    let thorax_ko1 = apply_anatomical_damage(
+        &mut other,
+        AnatomicalHit::default_for(BodyZone::Thorax),
+        90.0,
+        DamageCause::Ballistic,
+        5.45,
+        0.0,
+        100.0,
+        0.5,
+    );
+    assert!(
+        matches!(thorax_ko1.life_state, LifeState::Downed { .. }),
+        "first Thorax KO after prior Head KO is a different zone and should still down once"
+    );
+    assert!(revive_downed_with_adrenaline(&mut other, 50));
+    let thorax_ko2 = apply_anatomical_damage(
+        &mut other,
+        AnatomicalHit::default_for(BodyZone::Thorax),
+        30.0,
+        DamageCause::Ballistic,
+        5.45,
+        0.0,
+        100.0,
+        0.5,
+    );
+    assert_eq!(
+        thorax_ko2.life_state,
+        LifeState::Dead,
+        "second Thorax KO must kill immediately"
+    );
+}

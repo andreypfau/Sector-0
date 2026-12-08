@@ -400,6 +400,36 @@ pub(crate) fn vital_zones_depleted(state: &PlayerMedicalState) -> bool {
         || state.total_hp() <= 0.0
 }
 
+/// Evaluates an `Alive -> Downed` knockout transition and records the triggering zone(s) in
+/// `prior_knockout_zones_mask`. Returns `true` (fatal -> `Dead`) if any newly knocked-out zone
+/// ALREADY caused a knockout earlier in this life before revival.
+pub(crate) fn enter_downed_or_repeat_death(
+    state: &mut PlayerMedicalState,
+    trigger_zone: Option<BodyZone>,
+) -> bool {
+    let mut ko_mask = 0u8;
+    if state.zone(BodyZone::Head).hp <= 0.0 {
+        ko_mask |= BodyZone::Head.bit();
+    }
+    if state.zone(BodyZone::Thorax).hp <= 0.0 {
+        ko_mask |= BodyZone::Thorax.bit();
+    }
+    if ko_mask == 0
+        && let Some(z) = trigger_zone
+    {
+        ko_mask |= z.bit();
+    }
+    if ko_mask != 0 && (state.prior_knockout_zones_mask & ko_mask) != 0 {
+        state.life_state = LifeState::Dead;
+        return true;
+    }
+    state.prior_knockout_zones_mask |= ko_mask;
+    state.life_state = LifeState::Downed {
+        bleedout_s: DEFAULT_BLEEDOUT_S,
+    };
+    false
+}
+
 /// Applies typed anatomical damage to a player or NPC (including post-mortem dismemberment check).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_anatomical_damage(
@@ -553,7 +583,7 @@ pub fn apply_anatomical_damage_with_params(
             || (cause == DamageCause::Blast
                 && overpressure_kpa >= DISMEMBER_OVERPRESSURE_KPA
                 && blast_dist_m <= DISMEMBER_BLAST_DIST_M);
-        if instant_death {
+        if instant_death || enter_downed_or_repeat_death(state, Some(hit.zone)) {
             let kind = classify_unified_dismemberment(
                 hit.zone,
                 overkill_ratio,
@@ -571,9 +601,6 @@ pub fn apply_anatomical_damage_with_params(
             };
         }
 
-        state.life_state = LifeState::Downed {
-            bleedout_s: DEFAULT_BLEEDOUT_S,
-        };
         crate::metabolism::recompute_pain(state);
         state.recompute_modifiers();
         return MedicalDamageOutcome {
@@ -757,7 +784,7 @@ pub fn apply_anatomical_damage_batch(
     let both_vitals_zeroed =
         state.zone(BodyZone::Head).hp <= 0.0 && state.zone(BodyZone::Thorax).hp <= 0.0;
     if vital_depleted || any_massive_trauma {
-        if any_instant_death || both_vitals_zeroed {
+        if any_instant_death || both_vitals_zeroed || enter_downed_or_repeat_death(state, None) {
             state.life_state = LifeState::Dead;
             state.recompute_modifiers();
             return MedicalDamageOutcome {
@@ -766,9 +793,6 @@ pub fn apply_anatomical_damage_batch(
                 spawn_blood_pool: true,
             };
         }
-        state.life_state = LifeState::Downed {
-            bleedout_s: DEFAULT_BLEEDOUT_S,
-        };
         crate::metabolism::recompute_pain(state);
         state.recompute_modifiers();
         return MedicalDamageOutcome {
@@ -843,9 +867,7 @@ pub fn apply_blacked_leg_sprint_tick(state: &mut PlayerMedicalState, dt: f32) ->
     propagate_overflow(state, source_zone, raw_dmg);
     state.pain_shock_01 = (state.pain_shock_01 + 0.18).min(1.0);
     if vital_zones_depleted(state) {
-        state.life_state = LifeState::Downed {
-            bleedout_s: DEFAULT_BLEEDOUT_S,
-        };
+        let _ = enter_downed_or_repeat_death(state, Some(source_zone));
     }
     state.recompute_modifiers();
     true
@@ -909,10 +931,9 @@ pub fn step_medical(state: &mut PlayerMedicalState, dt: f32) -> Option<Dismember
                 }
             }
 
-            if vital_zones_depleted(state) {
-                state.life_state = LifeState::Downed {
-                    bleedout_s: DEFAULT_BLEEDOUT_S,
-                };
+            if vital_zones_depleted(state) && enter_downed_or_repeat_death(state, None) {
+                state.recompute_modifiers();
+                return Some(DismembermentKind::IntactRagdoll);
             }
             state.recompute_modifiers();
             None

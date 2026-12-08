@@ -64,6 +64,48 @@ public final class WeaponWorldRenderer {
 	private static final int OUTLINE_COLOR_WHITE = 0xFFFFFFFF;
 	private static final int EMPTY_SLOT_MARKER_ARGB = 0xDDFFFFFF;
 	private static final float WEAPON_1P_SCALE = 1.12f;
+	private static final float WEAPON_3P_SCALE = 1.10f;
+
+	/** Pure pose descriptor used by 1P customize mode and 3P prone alignment (exposed for unit verification). */
+	public record RiflePoseTransform(
+		float tx, float ty, float tz,
+		float pitchDeg, float yawDeg, float rollDeg
+	) {
+	}
+
+	public static RiflePoseTransform computeFirstPersonCustomizePose(float gazeX, float gazeY) {
+		// Muzzle points forward-left (~32 deg) and slightly up (+13 deg), canted gently (-14 deg roll) so the
+		// entire left profile, top rail, handguard, magazine, and muzzle stay inside the viewport with both hands gripping.
+		return new RiflePoseTransform(
+			0.115f - gazeX * 0.036f,
+			-0.105f + gazeY * 0.026f,
+			-0.340f,
+			13.0f - gazeY * 9.0f,
+			32.0f - gazeX * 12.0f,
+			-14.0f - gazeX * 4.0f
+		);
+	}
+
+	public static RiflePoseTransform computeThirdPersonProneRiflePose(
+		float proneT,
+		float crawlAmp,
+		float crawlPhase,
+		float armSign
+	) {
+		float pt = Math.clamp(proneT, 0.0f, 1.0f);
+		float ca = Math.clamp(crawlAmp, 0.0f, 1.0f) * pt;
+		float sway = Mth.sin(crawlPhase);
+		// Stationary prone: lift rifle cleanly above forearm, level forward downrange;
+		// Crawling prone: cradle inward (-X, -YP) across BOTH forearms above the grass instead of sticking sideways/buried.
+		return new RiflePoseTransform(
+			armSign * (-0.045f * pt - 0.095f * ca),
+			0.075f * pt + 0.015f * ca,
+			-0.025f * pt - 0.045f * ca,
+			6.0f * pt + (4.0f + Math.abs(sway) * 2.0f) * ca,
+			armSign * (-4.0f * pt - (26.0f - sway * 5.0f) * ca),
+			armSign * (-18.0f + sway * 4.0f) * ca
+		);
+	}
 
 	private record PropBoundsGeo(
 		float cx, float cy, float cz,
@@ -441,23 +483,16 @@ public final class WeaponWorldRenderer {
 			rotRoll += 4.0f * obsEase * (1.0f - adsT * 0.65f);
 		}
 
-		// Diegetic C-key customization: rifle raises UP and FORWARD held in ONE hand (right hand),
-		// angled cleanly so all 5 attachment zones spread across screen and subtly counter-tilts as you look around!
+		// Diegetic C-key customization: muzzle points forward-left & slightly up with BOTH hands gripping cleanly,
+		// keeping barrel tip through pistol grip inside the frame while subtly counter-tilting as you look around!
 		if (custT > 0.001f) {
-			float gazeX = ws.customizeGazeX();
-			float gazeY = ws.customizeGazeY();
-			float targetCustX = 0.032f - gazeX * 0.038f;
-			float targetCustY = -0.052f + gazeY * 0.028f;
-			float targetCustZ = -0.355f;
-			float targetCustYaw = 40.0f - gazeX * 14.0f;
-			float targetCustPitch = 8.5f - gazeY * 10.5f;
-			float targetCustRoll = -13.0f - gazeX * 4.5f;
-			posX = Mth.lerp(custT, posX, targetCustX);
-			posY = Mth.lerp(custT, posY, targetCustY);
-			posZ = Mth.lerp(custT, posZ, targetCustZ);
-			rotYaw = Mth.lerp(custT, rotYaw, targetCustYaw);
-			rotPitch = Mth.lerp(custT, rotPitch, targetCustPitch);
-			rotRoll = Mth.lerp(custT, rotRoll, targetCustRoll);
+			RiflePoseTransform cust = computeFirstPersonCustomizePose(ws.customizeGazeX(), ws.customizeGazeY());
+			posX = Mth.lerp(custT, posX, cust.tx());
+			posY = Mth.lerp(custT, posY, cust.ty());
+			posZ = Mth.lerp(custT, posZ, cust.tz());
+			rotYaw = Mth.lerp(custT, rotYaw, cust.yawDeg());
+			rotPitch = Mth.lerp(custT, rotPitch, cust.pitchDeg());
+			rotRoll = Mth.lerp(custT, rotRoll, cust.rollDeg());
 		}
 
 		// Subtle micro-kick on freshly swapped attachment
@@ -481,12 +516,19 @@ public final class WeaponWorldRenderer {
 			.rotate(Axis.XP.rotationDegrees(rotPitch))
 			.rotate(Axis.ZP.rotationDegrees(rotRoll));
 
-		// Render base rifle geometry (with additive blackbody / FLIR hot glow on barrel_assembly when heat01 > 0.22)
+		String equippedOpticId = attachments.get(AttachSlotKind.OPTIC.index());
+		boolean hideForMagnifiedScope = WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive(
+			equippedOpticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode()
+		);
+
+		// Render base rifle geometry (hidden once magnified ocular scope overlay takes over so 3D housing never blocks lens)
 		boolean flirActive = Sector0ClientMod.opticsState().isFlirActive();
 		float barrelHeat = ws.heat01();
-		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, 0, barrelHeat, flirActive, false);
+		if (!hideForMagnifiedScope) {
+			submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, 0, barrelHeat, flirActive, false);
+		}
 
-		// Render docked child attachments on canonical slot_* anchor frames + outline on selected slot in H mode
+		// Render docked child attachments on canonical slot_* anchor frames + outline on selected slot in C mode
 		boolean showOutline = ws.isCustomizeMode() && custT > 0.25f;
 		AttachSlotKind targetSlot = ws.selectedSlotKind();
 		Vector3f dynamicMuzzleLocalM = null;
@@ -542,25 +584,28 @@ public final class WeaponWorldRenderer {
 
 			int skipMagRoundMask = (slot == AttachSlotKind.MAG) ? computeHiddenMagRoundMask(ws.magCountFor3DVisuals()) : 0;
 			boolean isHotMuzzle = slot == AttachSlotKind.MUZZLE && barrelHeat > 0.22f;
-			submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, skipMagRoundMask, isHotMuzzle ? barrelHeat : 0.0f, flirActive, isHotMuzzle);
+			if (!hideForMagnifiedScope) {
+				submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, skipMagRoundMask, isHotMuzzle ? barrelHeat : 0.0f, flirActive, isHotMuzzle);
 
-			if (highlightThis) {
-				submitWhiteInvertedHullOutline(poseStack, collector, attAssets.geo(), rawAttBones, attRootMeterMat, skipMagRoundMask);
+				if (highlightThis) {
+					submitWhiteInvertedHullOutline(poseStack, collector, attAssets.geo(), rawAttBones, attRootMeterMat, skipMagRoundMask);
+				}
+
+				if (slot == AttachSlotKind.OPTIC && !ws.isCustomizeMode() && WeaponOpticReticleRenderer.isCollimatorOptic(attId)) {
+					Matrix4f reticleGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "reticle_plane");
+					if (reticleGeo == null) {
+						reticleGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "glass");
+					}
+					if (reticleGeo == null) {
+						// Fallback slightly above rail anchor if model doesn't define a dedicated reticle bone
+						reticleGeo = new Matrix4f().translation(0.0f, 1.05f, 0.0f);
+					}
+					WeaponOpticReticleRenderer.submitFirstPersonCollimatorReticle(
+						poseStack, collector, attId, attRootMeterMat, reticleGeo, ws.isInfantryNvgActive(), ws.adsProgress01()
+					);
+				}
 			}
-
-			if (slot == AttachSlotKind.OPTIC && !ws.isCustomizeMode() && WeaponOpticReticleRenderer.isCollimatorOptic(attId)) {
-				Matrix4f reticleGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "reticle_plane");
-				if (reticleGeo == null) {
-					reticleGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "glass");
-				}
-				if (reticleGeo == null) {
-					// Fallback slightly above rail anchor if model doesn't define a dedicated reticle bone
-					reticleGeo = new Matrix4f().translation(0.0f, 1.05f, 0.0f);
-				}
-				WeaponOpticReticleRenderer.submitFirstPersonCollimatorReticle(
-					poseStack, collector, attId, attRootMeterMat, reticleGeo, ws.isInfantryNvgActive(), ws.adsProgress01()
-				);
-			} else if (slot == AttachSlotKind.MUZZLE) {
+			if (slot == AttachSlotKind.MUZZLE) {
 				Matrix4f tipGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "muzzle_tip");
 				if (tipGeo != null) {
 					Vector3f p = new Vector3f();
@@ -602,8 +647,8 @@ public final class WeaponWorldRenderer {
 			}
 		}
 
-		// Render solid Minecraft 1P arms cleanly gripping pistol grip & mid-handguard (or grabbing mag / charging handle dead-on during reload!)
-		if (!avatarState.isInvisible && avatarRenderer != null) {
+		// Render solid Minecraft 1P arms cleanly gripping pistol grip & mid-handguard (hidden when magnified scope is active)
+		if (!hideForMagnifiedScope && !avatarState.isInvisible && avatarRenderer != null) {
 			Vector3f rightIkM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "hand_right_ik", 0.0f, -0.036f, 0.012f);
 			boolean hasVertGrip = "grip_rk1_vert".equals(attachments.get(AttachSlotKind.UNDERBARREL.index()));
 			Vector3f baseLeftFist = gripLeftHandLocalM != null
@@ -618,13 +663,9 @@ public final class WeaponWorldRenderer {
 			if (reloadPose.leftHandBlend() > 1e-4f && reloadPose.leftHandOverrideM() != null) {
 				leftFistM.lerp(reloadPose.leftHandOverrideM(), reloadPose.leftHandBlend());
 			}
-			// Drop left arm cleanly off-screen in C-key customize mode so rifle is raised forward in ONE hand!
-			if (custT > 0.001f) {
-				leftFistM.lerp(new Vector3f(-0.26f, -0.52f, 0.34f), custT);
-			}
 			submitFirstPersonWeaponHands(
 				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				rightIkM, leftFistM, adsT, custT, hasVertGrip
+				rightIkM, leftFistM, adsT, hasVertGrip
 			);
 		}
 
@@ -698,7 +739,7 @@ public final class WeaponWorldRenderer {
 		}
 
 		Map<String, Matrix4f> rawBaseBones = resolveRawGeoBones(rifleAssets.geo(), motions);
-		float invU = 1.0f / rifleAssets.unitsPerMeter();
+		float invU = WEAPON_3P_SCALE / rifleAssets.unitsPerMeter();
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 
 		float obs01 = visual != null ? visual.obstructionQ() / 255.0f : 0.0f;
@@ -720,15 +761,15 @@ public final class WeaponWorldRenderer {
 			poseStack.translate(0.0f, -0.01f * s, 0.24f * s);
 			poseStack.rotateDegrees(Axis.ZP, 4.0f * s);
 		}
-		// Prone 3P rifle alignment: stationary aims level forward parallel to ground; crawling cradles flat diagonally across forearms.
+		// Prone 3P rifle alignment: stationary aims level forward above elbows; crawling cradles inward across both forearms.
 		if (prone.proneT() > 0.001f) {
-			float pt = prone.proneT();
-			float ca = prone.crawlAmp() * pt;
-			float crawlSway = Mth.sin(prone.crawlPhase());
-			poseStack.translate(-0.08f * armSign * ca, 0.06f * pt + 0.02f * ca, 0.14f * pt + 0.06f * ca);
-			poseStack.rotateDegrees(Axis.YP, armSign * (-7.0f * pt + (38.0f + crawlSway * 6.0f) * ca));
-			poseStack.rotateDegrees(Axis.XP, 20.0f * pt - (6.0f - Math.abs(crawlSway) * 2.0f) * ca);
-			poseStack.rotateDegrees(Axis.ZP, armSign * (10.0f + crawlSway * 4.5f) * ca);
+			RiflePoseTransform pp = computeThirdPersonProneRiflePose(
+				prone.proneT(), prone.crawlAmp(), prone.crawlPhase(), armSign
+			);
+			poseStack.translate(pp.tx(), pp.ty(), pp.tz());
+			poseStack.rotateDegrees(Axis.YP, pp.yawDeg());
+			poseStack.rotateDegrees(Axis.XP, pp.pitchDeg());
+			poseStack.rotateDegrees(Axis.ZP, pp.rollDeg());
 		}
 
 		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive() || UavCameraState.shared().isFlirActive();
@@ -1212,7 +1253,7 @@ public final class WeaponWorldRenderer {
 			case MAG_CHECK -> "mag_check";
 			case FIRE_MODE_SWITCH -> "fire_mode_switch";
 			case TACTICAL_TOGGLE -> "tactical_toggle";
-			default -> ws.isCustomizeMode() ? "inspect_customize" : "idle";
+			default -> "idle";
 		};
 		float animT = ws.actionAnim() == WeaponActionAnim.IDLE
 			? ((System.currentTimeMillis() & 0xFFFFFL) * 0.001f)
@@ -1375,11 +1416,10 @@ public final class WeaponWorldRenderer {
 		Vector3f rightIkM,
 		Vector3f leftIkM,
 		float adsT,
-		float custT,
 		boolean hasVerticalGrip
 	) {
 		// Solid natural-proportion Minecraft forearms aimed via exact 2-point IK from off-screen shoulders directly onto
-		// pistol grip (hand_right_ik) and tucked cleanly underneath the mid-handguard (far back from barrel/muzzle!).
+		// pistol grip (hand_right_ik) and tucked cleanly underneath the mid-handguard (including C-key customize mode!).
 		float armScale = Mth.lerp(adsT, 0.64f, 0.56f);
 
 		Vector3f rightFist = new Vector3f(rightIkM.x + 0.008f, rightIkM.y - 0.032f, rightIkM.z + 0.020f);
@@ -1389,14 +1429,12 @@ public final class WeaponWorldRenderer {
 			rightShoulder, rightFist, -16.0f, armScale, true
 		);
 
-		if (custT < 0.72f) {
-			Vector3f leftFist = new Vector3f(leftIkM);
-			Vector3f leftShoulder = new Vector3f(leftFist.x - 0.27f, leftFist.y - 0.28f, leftFist.z + 0.34f);
-			submitFirstPersonArmBetween(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				leftShoulder, leftFist, hasVerticalGrip ? 8.0f : 18.0f, armScale, false
-			);
-		}
+		Vector3f leftFist = new Vector3f(leftIkM);
+		Vector3f leftShoulder = new Vector3f(leftFist.x - 0.27f, leftFist.y - 0.28f, leftFist.z + 0.34f);
+		submitFirstPersonArmBetween(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+			leftShoulder, leftFist, hasVerticalGrip ? 8.0f : 18.0f, armScale, false
+		);
 	}
 
 	/**
