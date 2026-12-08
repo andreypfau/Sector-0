@@ -9,6 +9,7 @@ pub mod commands;
 pub mod destruct_plugin;
 pub mod equipment_items;
 pub mod ew_jammer_plugin;
+pub mod grenade_plugin;
 pub mod indirect_fire;
 pub mod intel_plugin;
 pub mod map_atlas;
@@ -27,6 +28,7 @@ use ballistics_plugin::Sector0BallisticsPlugin;
 use commands::Sector0CommandsPlugin;
 use destruct_plugin::Sector0DestructPlugin;
 use ew_jammer_plugin::Sector0EwJammerPlugin;
+use grenade_plugin::Sector0GrenadePlugin;
 use intel_plugin::Sector0IntelPlugin;
 use map_atlas::Sector0MapAtlasPlugin;
 use medical_plugin::Sector0MedicalPlugin;
@@ -61,6 +63,7 @@ impl Plugin for Sector0ServerPlugin {
             Sector0DestructPlugin,
             Sector0MedicalPlugin,
             Sector0EwJammerPlugin,
+            Sector0GrenadePlugin,
             Sector0RadioPlugin,
             Sector0NpcPlugin,
             Sector0ProvingGroundPlugin,

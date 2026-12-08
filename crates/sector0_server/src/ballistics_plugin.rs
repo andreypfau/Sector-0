@@ -932,12 +932,18 @@ fn ray_segment_swept_capsule_hit(
     frag_radius: f64,
 ) -> Option<f64> {
     let r = body_radius + frag_radius.max(0.0);
-    if r <= 0.0 || height <= 0.0 || seg_len < 0.0 {
+    if !origin.is_finite()
+        || !dir.is_finite()
+        || !foot_pos.is_finite()
+        || r <= 0.0
+        || height <= 0.0
+        || seg_len < 0.0
+    {
         return None;
     }
     let cap_off = body_radius.min(height * 0.5);
     let y_lo = foot_pos.y + cap_off;
-    let y_hi = foot_pos.y + height - cap_off;
+    let y_hi = (foot_pos.y + height - cap_off).max(y_lo);
     let r_sq = r * r;
 
     let ox = origin.x - foot_pos.x;
@@ -1403,7 +1409,7 @@ fn spawn_shrapnel_fragments(
     );
 }
 
-fn spawn_fragment_bursts(
+pub(crate) fn spawn_fragment_bursts(
     mut bursts: ResMut<PendingFragmentBursts>,
     mut next_ids: ResMut<NextIds>,
     mut active: ResMut<ActiveProjectiles>,
@@ -3481,6 +3487,19 @@ mod tests {
                 DVec3::new(0.0, -58.80, -0.30)
             ),
             BodyZone::RightArm
+        );
+        // Downed capsule (height = 0.65, body_radius = 0.38 -> cap_off = 0.325) at negative Y must never panic in clamp.
+        assert!(
+            ray_segment_swept_capsule_hit(
+                DVec3::new(0.0, -59.60, 2.0),
+                DVec3::NEG_Z,
+                5.0,
+                bevy_math::DVec3::new(g_foot.x, g_foot.y, g_foot.z),
+                0.65,
+                0.38,
+                0.055,
+            )
+            .is_some()
         );
     }
 

@@ -6,7 +6,9 @@ use bevy_ecs::entity::Entity;
 use bevy_ecs::message::MessageWriter;
 use bevy_ecs::prelude::{Commands, In, Query, Res, ResMut, Single, With};
 use bevy_ecs::system::SystemParam;
-use mcrs_command::{ArgumentHandle, BuildError, FloatArgument, NodeId, StringArgument};
+use mcrs_command::{
+    ArgumentHandle, BuildError, FloatArgument, IntegerArgument, NodeId, StringArgument,
+};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_command::{CommandLevel, PermissionCheck};
 use mcrs_minecraft_command_engine::{
@@ -23,7 +25,7 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use mcrs_minecraft_game_mode::PlayerGameMode;
-use mcrs_minecraft_item_component::CustomData;
+use mcrs_minecraft_item_component::{Count, CustomData};
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_text::{IntoText, Text};
 use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
@@ -40,7 +42,9 @@ use crate::ballistics_plugin::detach_vehicle_turret;
 
 use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks, restore_sector_blocks};
 use crate::equipment_items::{
-    EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, ITEM_ID_TACTICAL_RADIO, give_equipment_item,
+    ALL_EQUIPMENT_ITEM_IDS, EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, ITEM_ID_TACTICAL_RADIO,
+    canonical_equipment_id, equipment_display_name, give_equipment_item,
+    give_equipment_item_with_count,
 };
 use crate::ew_jammer_plugin::EwJammerRegistry;
 use crate::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
@@ -67,6 +71,8 @@ const RADIO_FREQ_MHZ_ARG: FloatArgument = FloatArgument {
     min: 30.0,
     max: 108.0,
 };
+
+const UAV_GIVE_COUNT_ARG: IntegerArgument = IntegerArgument { min: 1, max: 64 };
 
 const AMMO_PRESETS: &[&str] = &[
     "apfsds",
@@ -140,6 +146,11 @@ enum S0Branch {
     RadioTestTxStop,
     RadioTestTxStopAll,
     RadioStatus,
+    UavGive,
+    UavGivePreset {
+        item_id: &'static str,
+        count: NodeId,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -150,6 +161,8 @@ struct S0Command {
     hit_target: ArgumentHandle<StringArgument>,
     hit_damage: ArgumentHandle<FloatArgument>,
     radio_freq_mhz: ArgumentHandle<FloatArgument>,
+    uav_give_item: ArgumentHandle<StringArgument>,
+    uav_give_count: ArgumentHandle<IntegerArgument>,
 }
 
 pub struct Sector0CommandsPlugin;
@@ -274,6 +287,26 @@ fn build_s0_command(
         .literal(radio, "status")
         .runs(S0Branch::RadioStatus)
         .id()?;
+    let uav = r.literal(root, "uav").id()?;
+    let uav_give = r.literal(uav, "give").id()?;
+    let uav_give_item = r
+        .arg(uav_give, "item_id", StringArgument::Word)
+        .runs(S0Branch::UavGive)
+        .id()?;
+    let uav_give_count = r
+        .arg(uav_give_item, "count", UAV_GIVE_COUNT_ARG)
+        .runs(S0Branch::UavGive)
+        .id()?;
+    for &item_id in ALL_EQUIPMENT_ITEM_IDS {
+        let node = r.literal(uav_give, item_id).id()?;
+        let count_arg = r.arg(node, "count", UAV_GIVE_COUNT_ARG).id()?;
+        let branch = S0Branch::UavGivePreset {
+            item_id,
+            count: count_arg.node(),
+        };
+        let _ = r.literal(uav_give, item_id).runs(branch).id()?;
+        let _ = r.arg(node, "count", UAV_GIVE_COUNT_ARG).runs(branch).id()?;
+    }
     Ok(S0Command {
         spawn_id,
         target_id,
@@ -281,6 +314,8 @@ fn build_s0_command(
         hit_target,
         hit_damage,
         radio_freq_mhz,
+        uav_give_item,
+        uav_give_count,
     })
 }
 
@@ -304,6 +339,7 @@ struct S0RadioWorld<'w, 's> {
     radio_state: Option<ResMut<'w, RadioServerState>>,
     jammer_registry: Option<Res<'w, EwJammerRegistry>>,
     custom_data: Query<'w, 's, &'static CustomData>,
+    counts: Query<'w, 's, &'static Count>,
     table: Option<Res<'w, ItemTable>>,
     vanilla_requests: Option<Res<'w, VanillaInventoryRequests>>,
     fallback_source: Option<Res<'w, EquipmentRequestSource>>,
@@ -1071,6 +1107,69 @@ fn run_s0_command(
             output.success(&call.invocation, status_text.into_text(), Feedback::Source);
             Ok(1)
         }
+        S0Branch::UavGive | S0Branch::UavGivePreset { .. } => {
+            let (raw_item, count_arg) = match call.branch {
+                S0Branch::UavGivePreset { item_id, count } => (
+                    item_id.to_owned(),
+                    ArgumentHandle::<IntegerArgument>::from(count),
+                ),
+                _ => (
+                    context
+                        .arg(&call.invocation, call.command.uav_give_item)?
+                        .chars()
+                        .collect(),
+                    call.command.uav_give_count,
+                ),
+            };
+            let Some(canonical) = canonical_equipment_id(&raw_item) else {
+                let avail = ALL_EQUIPMENT_ITEM_IDS.join(", ");
+                return Err(CommandFailure(Text::text(format!(
+                    "Неизвестный предмет экипировки `{raw_item}`, доступно: {avail}"
+                ))));
+            };
+            let count_i32 = context.opt(&call.invocation, count_arg)?.unwrap_or(1);
+            let count = u8::try_from(count_i32).unwrap_or(1).clamp(1, 64);
+            let Some(session) = caller_session else {
+                return Err(CommandFailure::failed());
+            };
+            let Some((p_entity, _, _, _, _, slots, game_mode)) = world
+                .players
+                .iter()
+                .find(|(_, o, _, _, _, _, _)| o.0 == session)
+            else {
+                return Err(CommandFailure::failed());
+            };
+            let Some(slots) = slots else {
+                return Err(CommandFailure(Text::text("Инвентарь игрока недоступен")));
+            };
+            let granted = give_equipment_item_with_count(
+                p_entity,
+                canonical,
+                count,
+                None,
+                true,
+                slots,
+                game_mode,
+                &radio.custom_data,
+                Some(&radio.counts),
+                radio.table.as_deref(),
+                radio.vanilla_requests.is_some(),
+                radio.fallback_source.as_deref().map(|r| r.0),
+                &mut commands,
+            );
+            if !granted {
+                return Err(CommandFailure(Text::text(
+                    "Недостаточно свободных слотов в инвентаре",
+                )));
+            }
+            let label = equipment_display_name(canonical);
+            output.success(
+                &call.invocation,
+                format!("Выдано снаряжение: {label} x{count}").into_text(),
+                Feedback::Source,
+            );
+            Ok(i32::from(count))
+        }
     }
 }
 
@@ -1318,6 +1417,40 @@ mod tests {
             "s0 radio test_tx 47.3 stop",
             "s0 radio test_tx stop",
             "s0 radio status",
+        ] {
+            let parsed = graph.parse(cmd, 0, &source, &mut scratch);
+            assert!(
+                parsed.check(&graph).is_ok(),
+                "expected `{cmd}` to parse cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn s0_uav_give_command_tree_registers_all_items_and_count() {
+        let graph = build_s0_graph();
+        let s0 = find_literal_child(&graph, NodeId::ROOT, "s0").expect("/s0 registered");
+        let uav = find_literal_child(&graph, s0, "uav").expect("uav literal registered");
+        let give = find_literal_child(&graph, uav, "give").expect("give literal registered");
+
+        let mut expected: Vec<String> = ALL_EQUIPMENT_ITEM_IDS
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(literal_children(&graph, give), expected);
+        assert!(has_argument_child(&graph, give, "item_id"));
+        assert_eq!(suggest(&graph, "s0 uav give "), expected);
+
+        let source = Source::new(CommandLevel::Gamemasters, &NoLookup);
+        let mut scratch = ParseScratch::default();
+        for cmd in [
+            "s0 uav give m67_frag_grenade",
+            "s0 uav give m67_frag_grenade 4",
+            "s0 uav give f1_frag_grenade 2",
+            "s0 uav give fpv_goggles",
+            "s0 uav give uav_battery 3",
+            "s0 uav give unknown_xyz",
         ] {
             let parsed = graph.parse(cmd, 0, &source, &mut scratch);
             assert!(
