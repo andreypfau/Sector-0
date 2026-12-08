@@ -431,17 +431,33 @@ public final class FiberFilamentRenderer {
 		float x = node[0];
 		float y = node[1];
 		float z = node[2];
-		boolean groundResting = solidQuery != null
+		boolean resting = isGroundResting(x, y, z, solidQuery);
+		float baseY = resting ? drapedGroundY(y) : y;
+		resolveNodeWithWindSway(x, baseY, z, resting, airborneEligible, timeSec, nodeIndex, outPos);
+	}
+
+	private static boolean isGroundResting(float x, float y, float z, SolidBlockQuery solidQuery) {
+		return solidQuery != null
 			&& solidQuery.isSolid((int) Math.floor(x), (int) Math.floor(y - 0.12), (int) Math.floor(z))
 			&& !solidQuery.isSolid((int) Math.floor(x), (int) Math.floor(y + 0.08), (int) Math.floor(z));
-		if (groundResting) {
-			float frac = y - (float) Math.floor(y);
-			outPos[0] = x;
-			outPos[1] = frac < 0.015f ? y + TERRAIN_DRAPE_OFFSET_M : y;
-			outPos[2] = z;
-			return;
-		}
-		if (airborneEligible) {
+	}
+
+	private static float drapedGroundY(float y) {
+		float frac = y - (float) Math.floor(y);
+		return frac < 0.015f ? y + TERRAIN_DRAPE_OFFSET_M : y;
+	}
+
+	private static void resolveNodeWithWindSway(
+		float x,
+		float y,
+		float z,
+		boolean groundResting,
+		boolean airborneEligible,
+		float timeSec,
+		int nodeIndex,
+		float[] outPos
+	) {
+		if (!groundResting && airborneEligible) {
 			float phase = timeSec * 2.2f + nodeIndex * 1.15f;
 			outPos[0] = x + (float) Math.sin(phase) * WIND_SWAY_AMPLITUDE_M;
 			outPos[1] = y + (float) Math.cos(phase * 1.3f) * (WIND_SWAY_AMPLITUDE_M * 0.5f);
@@ -478,11 +494,9 @@ public final class FiberFilamentRenderer {
 			float nx = node[0];
 			float ny = node[1];
 			float nz = node[2];
-			boolean resting = solidQuery != null
-				&& solidQuery.isSolid((int) Math.floor(nx), (int) Math.floor(ny - 0.12), (int) Math.floor(nz))
-				&& !solidQuery.isSolid((int) Math.floor(nx), (int) Math.floor(ny + 0.08), (int) Math.floor(nz));
+			boolean resting = isGroundResting(nx, ny, nz, solidQuery);
 			cache.baseX[i] = nx;
-			cache.baseY[i] = (resting && (ny - (float) Math.floor(ny)) < 0.015f) ? ny + TERRAIN_DRAPE_OFFSET_M : ny;
+			cache.baseY[i] = resting ? drapedGroundY(ny) : ny;
 			cache.baseZ[i] = nz;
 			cache.groundResting[i] = resting;
 		}
@@ -528,19 +542,16 @@ public final class FiberFilamentRenderer {
 		float timeSec,
 		float[] outPos
 	) {
-		float x = cache.baseX[nodeIndex];
-		float y = cache.baseY[nodeIndex];
-		float z = cache.baseZ[nodeIndex];
-		if (!cache.groundResting[nodeIndex] && airborneEligible) {
-			float phase = timeSec * 2.2f + nodeIndex * 1.15f;
-			outPos[0] = x + (float) Math.sin(phase) * WIND_SWAY_AMPLITUDE_M;
-			outPos[1] = y + (float) Math.cos(phase * 1.3f) * (WIND_SWAY_AMPLITUDE_M * 0.5f);
-			outPos[2] = z + (float) Math.cos(phase * 0.85f) * WIND_SWAY_AMPLITUDE_M;
-			return;
-		}
-		outPos[0] = x;
-		outPos[1] = y;
-		outPos[2] = z;
+		resolveNodeWithWindSway(
+			cache.baseX[nodeIndex],
+			cache.baseY[nodeIndex],
+			cache.baseZ[nodeIndex],
+			cache.groundResting[nodeIndex],
+			airborneEligible,
+			timeSec,
+			nodeIndex,
+			outPos
+		);
 	}
 
 	private static float resolveFovRad() {

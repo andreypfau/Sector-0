@@ -351,6 +351,169 @@ class FpvFlightPredictorTest {
 		assertFalse(mixer.hasActiveStreams());
 	}
 
+	@Test
+	void acroMouseStickIsInvariantBetween60HzAnd240HzWith125HzMouse() {
+		float degPerSec = 450.0f;
+
+		// 1) 60 Hz display with mouse report every frame (7.5 deg/frame).
+		FpvFlightPredictor pred60 = new FpvFlightPredictor();
+		pred60.resetForFpvAttach(new Quaternionf(), false, FpvFlightPredictor.REFERENCE_MASS_KG);
+		float dt60 = 1.0f / 60.0f;
+		double sum60 = 0.0;
+		int count60 = 0;
+		for (int f = 0; f < 60; f++) {
+			pred60.accumulateMouseDelta(degPerSec * dt60, 0.0f);
+			pred60.stepAcro(dt60, false, false, false, false, false, null);
+			if (f >= 6) { // skip initial 100 ms ramp-in
+				sum60 += pred60.getRightStickX();
+				count60++;
+			}
+		}
+		double avg60 = sum60 / count60;
+
+		// 2) 240 Hz display with 125 Hz mouse reports (~every 8 ms -> ~48% empty frames).
+		FpvFlightPredictor pred240 = new FpvFlightPredictor();
+		pred240.resetForFpvAttach(new Quaternionf(), false, FpvFlightPredictor.REFERENCE_MASS_KG);
+		float dt240 = 1.0f / 240.0f;
+		float mousePeriod = 1.0f / 125.0f;
+		float nextReportTime = mousePeriod;
+		double sum240 = 0.0;
+		int count240 = 0;
+		for (int f = 0; f < 240; f++) {
+			float tEnd = (f + 1) * dt240;
+			while (nextReportTime <= tEnd + 1e-6f) {
+				pred240.accumulateMouseDelta(degPerSec * mousePeriod, 0.0f);
+				nextReportTime += mousePeriod;
+			}
+			pred240.stepAcro(dt240, false, false, false, false, false, null);
+			if (f >= 24) { // skip initial 100 ms ramp-in
+				sum240 += pred240.getRightStickX();
+				count240++;
+			}
+		}
+		double avg240 = sum240 / count240;
+
+		assertTrue(avg60 > 0.45 && avg60 < 0.55, "60 Hz steady 450 deg/s expected ~0.50 rollAxis, got " + avg60);
+		double relDiff = Math.abs(avg240 - avg60) / avg60;
+		assertTrue(
+			relDiff < 0.15,
+			"240 Hz / 125 Hz mouse average rollAxis (" + avg240 + ") must match 60 Hz (" + avg60 + ") within 15%, relDiff=" + relDiff
+		);
+	}
+
+	@Test
+	void mavicZeroDtPoseUsesPredictedYawAndSmoothPitch() {
+		ClientWorldState world = new ClientWorldState();
+		world.setLocalPlayerEntityId(101);
+		long spawnNs = 1_000_000_000L;
+		world.apply(new UavSpawn(
+			73, 0, 101, 1, UavAssetRegistry.ID_MAVIC_3T, "", Sector0Flags.UAV_FLAG_OPERATOR_LIVE,
+			new double[] {0.0, 110.0, 0.0}, new float[3], 0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), new double[3]
+		), 1000L, spawnNs);
+
+		UavCameraState cam = new UavCameraState();
+		cam.onServerMessage(telemetryFor(73, 2), world);
+
+		// Sweep mouse right & down and advance several render frames so local yaw/pitch glide off server values.
+		cam.consumeMouseDelta(12.0, 10.0);
+		long frameNs = spawnNs;
+		for (int i = 0; i < 6; i++) {
+			frameNs += 16_000_000L;
+			cam.computeCameraPose(world, UavAssetRegistry.shared(), frameNs, 0.016f, null);
+		}
+		float expectedYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(cam.predictedMavicYawRad()));
+		float expectedPitchDeg = -cam.flightPredictor().smoothMavicPitchDeg();
+		assertTrue(Math.abs(InterpolationMath.wrapDegrees(expectedYawDeg - 180.0f)) > 3.0f,
+			"predicted Mavic yaw must have moved away from server yaw 0");
+
+		// Spot Target / pause call passes dtS = 0.0f -> MUST return predicted yaw & smooth pitch, not stale server yaw.
+		UavCameraState.CameraPose zeroDtPose = cam.computeCameraPose(world, UavAssetRegistry.shared(), frameNs, 0.0f, null)
+			.orElseThrow();
+		assertEquals(expectedYawDeg, zeroDtPose.yawDeg(), 1e-3f, "dtS=0 pose must match predictedMavicYawRad");
+		assertEquals(expectedPitchDeg, zeroDtPose.pitchDeg(), 1e-3f, "dtS=0 pose must match smoothMavicPitchDeg");
+	}
+
+	@Test
+	void mavicYawControllerTracksUnbufferedCurrYawInsteadOfJitterBuffer() {
+		ClientWorldState world = new ClientWorldState();
+		world.setLocalPlayerEntityId(101);
+		long spawnNs = 1_000_000_000L;
+		world.apply(new UavSpawn(
+			74, 0, 101, 1, UavAssetRegistry.ID_MAVIC_3T, "", Sector0Flags.UAV_FLAG_OPERATOR_LIVE,
+			new double[] {0.0, 120.0, 0.0}, new float[3], 0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), new double[3]
+		), 1000L, spawnNs);
+
+		long t100 = 1_050_000_000L;
+		world.apply(new UavStateBatch(100, List.of(new UavStateEntry(
+			74, new double[] {0.0, 120.0, 0.0}, new float[3], 0.0f, 0.0f, 0.0f, 0f, 0f, 0.0f,
+			(float) Math.toRadians(-25.0), 3200f, UavFlightPhase.MANUAL_HOVER_RECON,
+			Sector0Flags.UAV_FLAG_OPERATOR_LIVE, 180f, 0
+		))), 1050L, t100);
+
+		UavCameraState cam = new UavCameraState();
+		cam.onServerMessage(telemetryFor(74, 2), world);
+
+		// Sweep mouse right by 20 deg -> targetMavicYawRad moves to -11 deg (-0.19199 rad).
+		cam.consumeMouseDelta(20.0, 0.0);
+		float targetYaw = cam.targetMavicYawRad();
+		assertTrue(targetYaw < -0.15f);
+
+		// Server tick 101 arrives already aligned with targetYaw, while 85 ms jitter-buffered sampleAtFrameNs at t100 + 85ms still sees yaw=0.
+		long t101 = 1_100_000_000L;
+		world.apply(new UavStateBatch(101, List.of(new UavStateEntry(
+			74, new double[] {0.0, 120.0, 0.0}, new float[3], targetYaw, 0.0f, 0.0f, 0f, 0f, targetYaw,
+			(float) Math.toRadians(-25.0), 3200f, UavFlightPhase.MANUAL_HOVER_RECON,
+			Sector0Flags.UAV_FLAG_OPERATOR_LIVE, 180f, 0
+		))), 1100L, t101);
+
+		long delayedSampleFrameNs = t100 + VehicleClientEntity.JITTER_BUFFER_NS;
+		UavClientEntity entity = world.activeUav(74).orElseThrow();
+		assertEquals(0.0f, entity.sampleAtFrameNs(delayedSampleFrameNs).prev().yawRad(), 1e-4f,
+			"sanity check: jitter-buffered bracket still holds old yaw=0");
+
+		cam.computeCameraPose(world, UavAssetRegistry.shared(), delayedSampleFrameNs, 0.016f, null);
+		var axes = cam.sampleAndConsumePilotAxes(entity, false, false, false, false, false, false, 0.05f);
+		assertEquals(0.0f, axes.yaw(), 1e-3f,
+			"Mavic yaw P-controller must close feedback against unbuffered curr.yawRad(), not delayed jitter buffer");
+	}
+
+	@Test
+	void groundedMavicLocksYawAndFailsafeFpvLocksAcroAngularIntegration() {
+		// 1) Grounded Mavic locks target & predicted yaw to server yaw with zero yaw stick.
+		FpvFlightPredictor mavicPred = new FpvFlightPredictor();
+		mavicPred.resetForMavicAttach(0.5f, -25.0f, true);
+		mavicPred.consumeMavicMouseDelta(25.0f, 0.0f, 1.0f, false);
+		mavicPred.stepMavic(0.016f, false, false, false, false, false, false, true, 0.5f, false, false);
+		assertEquals(0.5f, mavicPred.targetMavicYawRad(), 1e-5f, "grounded Mavic must lock target yaw to server yaw");
+		assertEquals(0.5f, mavicPred.predictedMavicYawRad(), 1e-5f, "grounded Mavic must lock predicted yaw to server yaw");
+		assertEquals(0.0f, mavicPred.getLeftStickX(), 1e-5f, "grounded Mavic must not output yaw stick");
+
+		// 2) FPV in FAILSAFE_RTH_OR_HOVER and BURNING_SPIRAL locks local Acro angular integration.
+		ClientWorldState world = new ClientWorldState();
+		world.setLocalPlayerEntityId(101);
+		long t0 = 1_000_000_000L;
+		world.apply(new UavSpawn(
+			95, 0, 101, 1, UavAssetRegistry.ID_FPV_QUAD_10, "", Sector0Flags.UAV_FLAG_OPERATOR_LIVE,
+			new double[] {0.0, 90.0, 0.0}, new float[3], 0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), new double[3]
+		), 1000L, t0);
+		UavCameraState cam = new UavCameraState();
+		cam.onServerMessage(telemetryFor(95, 1), world);
+
+		for (UavFlightPhase lockedPhase : new UavFlightPhase[] {UavFlightPhase.FAILSAFE_RTH_OR_HOVER, UavFlightPhase.BURNING_SPIRAL}) {
+			t0 += 50_000_000L;
+			world.apply(new UavStateBatch(lockedPhase == UavFlightPhase.FAILSAFE_RTH_OR_HOVER ? 10 : 11, List.of(new UavStateEntry(
+				95, new double[] {0.0, 85.0, 0.0}, new float[] {0, -8, 0}, 0.0f, 0.0f, 0.0f, 0f, 0f, 0f,
+				(float) Math.toRadians(25.0), 0f, lockedPhase, Sector0Flags.UAV_FLAG_OPERATOR_LIVE, 100f, 0
+			))), t0 / 1_000_000L, t0);
+			cam.consumeMouseDelta(15.0, 15.0);
+			cam.computeCameraPose(world, UavAssetRegistry.shared(), t0 + VehicleClientEntity.JITTER_BUFFER_NS, 0.016f, null);
+			assertEquals(0.0f, cam.flightPredictor().smoothRollRateDegS(), 1e-5f,
+				"FPV local angular integration must be locked during " + lockedPhase);
+			assertEquals(0.0f, cam.flightPredictor().smoothPitchRateDegS(), 1e-5f,
+				"FPV local pitch integration must be locked during " + lockedPhase);
+		}
+	}
+
 	private static final class NoopVertexConsumer implements VertexConsumer {
 		@Override public VertexConsumer addVertex(float x, float y, float z) { return this; }
 		@Override public VertexConsumer setColor(int r, int g, int b, int a) { return this; }

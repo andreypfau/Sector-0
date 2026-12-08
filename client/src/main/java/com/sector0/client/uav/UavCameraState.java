@@ -775,6 +775,7 @@ public final class UavCameraState {
 
 		UavStateEntry curr = uav != null ? uav.currEntry() : null;
 		boolean groundedIdle = curr != null && curr.flightPhase() == UavFlightPhase.GROUNDED_IDLE;
+		boolean angularLocked = curr != null && isFpvLocalIntegrationLocked(curr.flightPhase());
 		this.lastGroundedIdle = groundedIdle;
 
 		if (feedMode == CameraFeedMode.FPV_CAM && acroMode) {
@@ -783,7 +784,7 @@ public final class UavCameraState {
 					? InterpolationMath.chassisRotationYXZ(curr.yawRad(), curr.pitchRad(), curr.rollRad())
 					: null;
 				predictor.stepAcroTickFallback(
-					safeDt, forwardDown, backwardDown, leftDown, rightDown, groundedIdle, srvRot
+					safeDt, forwardDown, backwardDown, leftDown, rightDown, groundedIdle, angularLocked, srvRot
 				);
 			}
 			float thr = predictor.throttle01();
@@ -802,6 +803,8 @@ public final class UavCameraState {
 					safeDt, forwardDown, backwardDown, leftDown, rightDown,
 					climbDown, descendDown, groundedIdle, serverYaw, nadirMode, forceSnapYaw
 				);
+			} else {
+				predictor.refreshMavicYawCommand(serverYaw, groundedIdle, forceSnapYaw);
 			}
 			float fwd = predictor.forwardAxis();
 			float str = predictor.strafeAxis();
@@ -866,7 +869,10 @@ public final class UavCameraState {
 		float vz = InterpolationMath.lerp(prev.vel()[2], curr.vel()[2], alpha);
 		float propRpm = InterpolationMath.lerp(prev.propRpm(), curr.propRpm(), alpha);
 
-		boolean groundedIdle = curr.flightPhase() == UavFlightPhase.GROUNDED_IDLE;
+		UavStateEntry latest = uav.currEntry();
+		boolean groundedIdle = latest.flightPhase() == UavFlightPhase.GROUNDED_IDLE;
+		boolean fpvAngularLocked = isFpvLocalIntegrationLocked(curr.flightPhase())
+			|| isFpvLocalIntegrationLocked(latest.flightPhase());
 		this.lastGroundedIdle = groundedIdle;
 		this.lastServerBodyRot.set(serverBodyRot);
 
@@ -882,7 +888,7 @@ public final class UavCameraState {
 				if (acroMode) {
 					predictor.stepAcro(
 						dtS, liveForwardDown, liveBackwardDown, liveLeftDown, liveRightDown,
-						groundedIdle, serverBodyRot
+						groundedIdle, fpvAngularLocked, serverBodyRot
 					);
 				} else {
 					predictor.stepStabilized(
@@ -891,10 +897,11 @@ public final class UavCameraState {
 					);
 				}
 			} else if (feedMode == CameraFeedMode.MAVIC_GIMBAL) {
-				boolean forceSnap = curr.flightPhase() == UavFlightPhase.FAILSAFE_RTH_OR_HOVER;
+				// Close Mavic yaw P-controller feedback against latest unbuffered server yaw (not 85 ms jitter-buffered bracket).
+				boolean forceSnap = latest.flightPhase() == UavFlightPhase.FAILSAFE_RTH_OR_HOVER;
 				predictor.stepMavic(
 					dtS, liveForwardDown, liveBackwardDown, liveLeftDown, liveRightDown,
-					liveClimbDown, liveDescendDown, groundedIdle, serverYawRad, nadirMode, forceSnap
+					liveClimbDown, liveDescendDown, groundedIdle, latest.yawRad(), nadirMode, forceSnap
 				);
 			}
 		}
@@ -912,7 +919,7 @@ public final class UavCameraState {
 			? shakeController.sampleUavShake(dtS, propwashShakeIntensity, diveBuffetIntensity)
 			: ShakeOffset.ZERO;
 
-		float effectiveMavicYawRad = (feedMode == CameraFeedMode.MAVIC_GIMBAL && Float.isFinite(dtS) && dtS > 0.0f)
+		float effectiveMavicYawRad = (feedMode == CameraFeedMode.MAVIC_GIMBAL && predictor.hasMavicYawInitialized())
 			? predictor.predictedMavicYawRad()
 			: serverYawRad;
 		Quaternionf bodyRot;
@@ -979,7 +986,7 @@ public final class UavCameraState {
 			}
 			case MAVIC_GIMBAL -> {
 				float invZ = 1.0f / sqrtZoom;
-				float targetPitchDeg = (Float.isFinite(dtS) && dtS > 0.0f)
+				float targetPitchDeg = predictor.hasMavicYawInitialized()
 					? predictor.smoothMavicPitchDeg()
 					: (nadirMode ? MAVIC_MIN_PITCH_DEG : camTiltDeg);
 				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(effectiveMavicYawRad) + shake.yawDeg() * invZ);
@@ -1080,6 +1087,12 @@ public final class UavCameraState {
 		}
 		// Match Bedrock X-mirror convention used across EquipmentWorldRenderer & UavWorldRenderer.
 		return new Vector3f(-pivot[0] * invU, pivot[1] * invU, pivot[2] * invU);
+	}
+
+	private static boolean isFpvLocalIntegrationLocked(UavFlightPhase phase) {
+		return phase == UavFlightPhase.GROUNDED_IDLE
+			|| phase == UavFlightPhase.FAILSAFE_RTH_OR_HOVER
+			|| phase == UavFlightPhase.BURNING_SPIRAL;
 	}
 
 	private static float clampPumaPitchRad(float pitchRad) {

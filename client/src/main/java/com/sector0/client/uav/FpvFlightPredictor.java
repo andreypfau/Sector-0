@@ -36,10 +36,11 @@ public final class FpvFlightPredictor {
 
 	public static final float MAVIC_LOOK_SENS_DEG_PER_DEG = 0.55f;
 	public static final float MAVIC_GIMBAL_SMOOTH_TAU_S = 0.035f;
-	public static final float MAVIC_YAW_KP_INV_DEG = 16.0f;
+	public static final float MAVIC_YAW_KP_INV_DEG = 26.0f;
 	public static final float MAVIC_MAX_YAW_LEAD_RAD = (float) Math.toRadians(60.0);
 
-	private static final float MOUSE_RELEASE_TAU_S = 0.025f;
+	private static final float ACRO_MOUSE_SMOOTH_TAU_S = 0.008f;
+	private static final float MAX_RAW_MOUSE_PULSE_AXIS = 4.0f;
 	private static final float STAB_YAW_SMOOTH_TAU_S = 0.035f;
 	private static final float REFERENCE_FRAME_DT_S = 1.0f / 60.0f;
 	private static final float MAVIC_IDLE_RECONCILE_DELAY_S = 0.35f;
@@ -54,6 +55,8 @@ public final class FpvFlightPredictor {
 	// Mode-2 Acro stick state
 	private float throttle01;
 	private float yawAxis;
+	private float rollAxisRaw;
+	private float pitchAxisRaw;
 	private float rollAxis;
 	private float pitchAxis;
 
@@ -61,6 +64,7 @@ public final class FpvFlightPredictor {
 	private float forwardAxis;
 	private float strafeAxis;
 	private float verticalAxis;
+	private float stabYawAxisRaw;
 	private float stabYawAxis;
 
 	// 40 ms angular inertia LPF state (deg/s)
@@ -171,11 +175,14 @@ public final class FpvFlightPredictor {
 		this.motorsArmed = false;
 		this.throttle01 = 0.0f;
 		this.yawAxis = 0.0f;
+		this.rollAxisRaw = 0.0f;
+		this.pitchAxisRaw = 0.0f;
 		this.rollAxis = 0.0f;
 		this.pitchAxis = 0.0f;
 		this.forwardAxis = 0.0f;
 		this.strafeAxis = 0.0f;
 		this.verticalAxis = 0.0f;
+		this.stabYawAxisRaw = 0.0f;
 		this.stabYawAxis = 0.0f;
 		this.smoothYawRate = 0.0f;
 		this.smoothPitchRate = 0.0f;
@@ -212,9 +219,12 @@ public final class FpvFlightPredictor {
 			this.forwardAxis = 0.0f;
 			this.strafeAxis = 0.0f;
 			this.verticalAxis = 0.0f;
+			this.stabYawAxisRaw = 0.0f;
 			this.stabYawAxis = 0.0f;
 		}
 		this.yawAxis = 0.0f;
+		this.rollAxisRaw = 0.0f;
+		this.pitchAxisRaw = 0.0f;
 		this.rollAxis = 0.0f;
 		this.pitchAxis = 0.0f;
 		clearMouseAndTickAccumulators();
@@ -266,6 +276,10 @@ public final class FpvFlightPredictor {
 
 	public boolean hasOrientationInitialized() {
 		return orientationInitialized;
+	}
+
+	public boolean hasMavicYawInitialized() {
+		return mavicYawInitialized;
 	}
 
 	public float targetMavicYawRad() {
@@ -347,7 +361,26 @@ public final class FpvFlightPredictor {
 		boolean groundedIdle,
 		Quaternionf serverOrientation
 	) {
-		stepAcroInternal(dtS, throttleUp, throttleDown, yawLeft, yawRight, groundedIdle, serverOrientation, true);
+		stepAcroInternal(
+			dtS, throttleUp, throttleDown, yawLeft, yawRight,
+			groundedIdle, groundedIdle, serverOrientation, true
+		);
+	}
+
+	public void stepAcro(
+		float dtS,
+		boolean throttleUp,
+		boolean throttleDown,
+		boolean yawLeft,
+		boolean yawRight,
+		boolean groundedIdle,
+		boolean angularIntegrationLocked,
+		Quaternionf serverOrientation
+	) {
+		stepAcroInternal(
+			dtS, throttleUp, throttleDown, yawLeft, yawRight,
+			groundedIdle, groundedIdle || angularIntegrationLocked, serverOrientation, true
+		);
 	}
 
 	void stepAcroTickFallback(
@@ -357,9 +390,13 @@ public final class FpvFlightPredictor {
 		boolean yawLeft,
 		boolean yawRight,
 		boolean groundedIdle,
+		boolean angularIntegrationLocked,
 		Quaternionf serverOrientation
 	) {
-		stepAcroInternal(dtS, throttleUp, throttleDown, yawLeft, yawRight, groundedIdle, serverOrientation, false);
+		stepAcroInternal(
+			dtS, throttleUp, throttleDown, yawLeft, yawRight,
+			groundedIdle, groundedIdle || angularIntegrationLocked, serverOrientation, false
+		);
 	}
 
 	private void stepAcroInternal(
@@ -369,6 +406,7 @@ public final class FpvFlightPredictor {
 		boolean yawLeft,
 		boolean yawRight,
 		boolean groundedIdle,
+		boolean angularIntegrationLocked,
 		Quaternionf serverOrientation,
 		boolean normalizeMouseTo60Hz
 	) {
@@ -377,28 +415,36 @@ public final class FpvFlightPredictor {
 		}
 		float clampedDt = Math.min(dtS, 0.1f);
 		float frameScale = normalizeMouseTo60Hz
-			? (REFERENCE_FRAME_DT_S / Math.clamp(clampedDt, 1.0f / 240.0f, 0.05f))
+			? (REFERENCE_FRAME_DT_S / Math.clamp(clampedDt, 1.0f / 480.0f, 0.05f))
 			: 1.0f;
 
-		if (Math.abs(pendingMouseDxDeg) > 1e-6f) {
-			rollAxis = Math.clamp(pendingMouseDxDeg * MOUSE_AXIS_SCALE * frameScale, -1.0f, 1.0f);
-			pendingMouseDxDeg = 0.0f;
-		} else {
-			rollAxis *= (float) Math.exp(-clampedDt / MOUSE_RELEASE_TAU_S);
-			if (Math.abs(rollAxis) < 0.005f) {
-				rollAxis = 0.0f;
-			}
-		}
+		// Continuous-time EMA toward every frame's velocity-equivalent mouse pulse (including 0 on empty frames)
+		// keeps time-averaged stick deflection invariant across 60..240+ Hz frame rates and 125..1000 Hz mice.
+		float mouseAlpha = normalizeMouseTo60Hz
+			? (1.0f - (float) Math.exp(-clampedDt / ACRO_MOUSE_SMOOTH_TAU_S))
+			: 1.0f;
 
-		if (Math.abs(pendingMouseDyDeg) > 1e-6f) {
-			pitchAxis = Math.clamp(pendingMouseDyDeg * MOUSE_AXIS_SCALE * frameScale, -1.0f, 1.0f);
-			pendingMouseDyDeg = 0.0f;
-		} else {
-			pitchAxis *= (float) Math.exp(-clampedDt / MOUSE_RELEASE_TAU_S);
-			if (Math.abs(pitchAxis) < 0.005f) {
-				pitchAxis = 0.0f;
-			}
+		float rawRoll = 0.0f;
+		if (Math.abs(pendingMouseDxDeg) > 1e-6f) {
+			rawRoll = Math.clamp(pendingMouseDxDeg * MOUSE_AXIS_SCALE * frameScale, -MAX_RAW_MOUSE_PULSE_AXIS, MAX_RAW_MOUSE_PULSE_AXIS);
+			pendingMouseDxDeg = 0.0f;
 		}
+		rollAxisRaw += mouseAlpha * (rawRoll - rollAxisRaw);
+		if (Math.abs(rollAxisRaw) < 0.005f && rawRoll == 0.0f) {
+			rollAxisRaw = 0.0f;
+		}
+		rollAxis = Math.clamp(rollAxisRaw, -1.0f, 1.0f);
+
+		float rawPitch = 0.0f;
+		if (Math.abs(pendingMouseDyDeg) > 1e-6f) {
+			rawPitch = Math.clamp(pendingMouseDyDeg * MOUSE_AXIS_SCALE * frameScale, -MAX_RAW_MOUSE_PULSE_AXIS, MAX_RAW_MOUSE_PULSE_AXIS);
+			pendingMouseDyDeg = 0.0f;
+		}
+		pitchAxisRaw += mouseAlpha * (rawPitch - pitchAxisRaw);
+		if (Math.abs(pitchAxisRaw) < 0.005f && rawPitch == 0.0f) {
+			pitchAxisRaw = 0.0f;
+		}
+		pitchAxis = Math.clamp(pitchAxisRaw, -1.0f, 1.0f);
 
 		if (!groundedIdle) {
 			motorsArmed = true;
@@ -421,7 +467,7 @@ public final class FpvFlightPredictor {
 			float yawStepSpeed = yawTarget != 0.0f ? YAW_RAMP_SPEED : YAW_DECAY_SPEED;
 			yawAxis = moveToward(yawAxis, yawTarget, yawStepSpeed * subDt);
 
-			if (groundedIdle) {
+			if (angularIntegrationLocked) {
 				smoothYawRate = 0.0f;
 				smoothPitchRate = 0.0f;
 				smoothRollRate = 0.0f;
@@ -450,7 +496,7 @@ public final class FpvFlightPredictor {
 			if (!orientationInitialized) {
 				bodyOrientation.set(serverOrientation).normalize();
 				orientationInitialized = true;
-			} else if (groundedIdle) {
+			} else if (angularIntegrationLocked) {
 				float blend = 1.0f - (float) Math.exp(-clampedDt / 0.05f);
 				bodyOrientation.slerp(serverOrientation, blend).normalize();
 			} else {
@@ -529,15 +575,16 @@ public final class FpvFlightPredictor {
 
 		float rawYaw = 0.0f;
 		if (Math.abs(pendingMouseDxDeg) > 1e-6f) {
-			rawYaw = Math.clamp(pendingMouseDxDeg * MOUSE_AXIS_SCALE * frameScale, -1.0f, 1.0f);
+			rawYaw = Math.clamp(pendingMouseDxDeg * MOUSE_AXIS_SCALE * frameScale, -MAX_RAW_MOUSE_PULSE_AXIS, MAX_RAW_MOUSE_PULSE_AXIS);
 			pendingMouseDxDeg = 0.0f;
 		}
 		pendingMouseDyDeg = 0.0f;
-		float yawAlpha = clampedDt / (clampedDt + STAB_YAW_SMOOTH_TAU_S);
-		stabYawAxis += yawAlpha * (rawYaw - stabYawAxis);
-		if (Math.abs(stabYawAxis) < 0.005f && rawYaw == 0.0f) {
-			stabYawAxis = 0.0f;
+		float yawAlpha = 1.0f - (float) Math.exp(-clampedDt / STAB_YAW_SMOOTH_TAU_S);
+		stabYawAxisRaw += yawAlpha * (rawYaw - stabYawAxisRaw);
+		if (Math.abs(stabYawAxisRaw) < 0.005f && rawYaw == 0.0f) {
+			stabYawAxisRaw = 0.0f;
 		}
+		stabYawAxis = Math.clamp(stabYawAxisRaw, -1.0f, 1.0f);
 
 		tickStabYawWeightedSum += stabYawAxis * clampedDt;
 		tickAccumDtS += clampedDt;
@@ -578,7 +625,7 @@ public final class FpvFlightPredictor {
 		float wrappedServerYaw = wrapAngleRad(serverYawRad);
 		lastServerMavicYawRad = wrappedServerYaw;
 
-		if (!mavicYawInitialized || forceSnapYaw) {
+		if (!mavicYawInitialized || forceSnapYaw || groundedIdle) {
 			targetMavicYawRad = wrappedServerYaw;
 			predictedMavicYawRad = wrappedServerYaw;
 			mavicYawInitialized = true;
@@ -606,12 +653,24 @@ public final class FpvFlightPredictor {
 		float pitchAlpha = 1.0f - (float) Math.exp(-clampedDt / MAVIC_GIMBAL_SMOOTH_TAU_S);
 		smoothMavicPitchDeg += (desiredPitch - smoothMavicPitchDeg) * pitchAlpha;
 
+		refreshMavicYawCommand(wrappedServerYaw, groundedIdle, forceSnapYaw);
+
+		tickAccumDtS += clampedDt;
+	}
+
+	void refreshMavicYawCommand(float authoritativeServerYawRad, boolean groundedIdle, boolean forceSnapYaw) {
+		float wrappedServerYaw = wrapAngleRad(authoritativeServerYawRad);
+		lastServerMavicYawRad = wrappedServerYaw;
+		if (groundedIdle || forceSnapYaw) {
+			targetMavicYawRad = wrappedServerYaw;
+			predictedMavicYawRad = wrappedServerYaw;
+			stabYawAxis = 0.0f;
+			return;
+		}
 		float yawErrDeg = (float) Math.toDegrees(-wrapAngleRad(targetMavicYawRad - wrappedServerYaw));
 		stabYawAxis = Math.abs(yawErrDeg) < 1e-4f
 			? 0.0f
 			: Math.clamp(yawErrDeg / MAVIC_YAW_KP_INV_DEG, -1.0f, 1.0f);
-
-		tickAccumDtS += clampedDt;
 	}
 
 	boolean hasSteppedSinceLastTick() {
