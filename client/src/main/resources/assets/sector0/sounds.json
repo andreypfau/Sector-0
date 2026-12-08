@@ -822,5 +822,149 @@
         "attenuation_distance": 8
       }
     ]
+  },
+  "ballistics.shrapnel_whiz": {
+    "sounds": [
+      {
+        "name": "sector0:ballistics/shrapnel_whiz",
+        "attenuation_distance": 48
+      }
+    ]
+  },
+  "ballistics.shrapnel_armor_ping": {
+    "sounds": [
+      {
+        "name": "sector0:ballistics/shrapnel_armor_ping",
+        "attenuation_distance": 64
+      }
+    ]
+  },
+  "uav.shahed_engine_loop": {
+    "sounds": [
+      {
+        "name": "sector0:uav/shahed_engine_loop",
+        "attenuation_distance": 1000
+      }
+    ]
+  },
+  "uav.shahed_dive_scream": {
+    "sounds": [
+      {
+        "name": "sector0:uav/shahed_dive_scream",
+        "attenuation_distance": 1000
+      }
+    ]
+  },
+  "uav.rato_launch": {
+    "sounds": [
+      {
+        "name": "sector0:uav/rato_launch",
+        "attenuation_distance": 950
+      }
+    ]
+  },
+  "uav.shahed_explosion": {
+    "sounds": [
+      {
+        "name": "sector0:uav/shahed_explosion",
+        "attenuation_distance": 1400
+      }
+    ]
+  },
+  "uav.puma_motor_loop": {
+    "sounds": [
+      {
+        "name": "sector0:uav/puma_motor_loop",
+        "attenuation_distance": 360
+      }
+    ]
+  },
+  "uav.lancet_dive_whine": {
+    "sounds": [
+      {
+        "name": "sector0:uav/lancet_dive_whine",
+        "attenuation_distance": 520
+      }
+    ]
+  },
+  "uav.fpv_scream_loop": {
+    "sounds": [
+      {
+        "name": "sector0:uav/fpv_scream_loop",
+        "attenuation_distance": 260
+      }
+    ]
+  },
+  "uav.mavic_buzz_loop": {
+    "sounds": [
+      {
+        "name": "sector0:uav/mavic_buzz_loop",
+        "attenuation_distance": 180
+      }
+    ]
+  },
+  "uav.catapult_launch": {
+    "sounds": [
+      {
+        "name": "sector0:uav/catapult_launch",
+        "attenuation_distance": 96
+      }
+    ]
+  },
+  "uav.drop_servo_click": {
+    "sounds": [
+      {
+        "name": "sector0:uav/drop_servo_click",
+        "attenuation_distance": 24
+      }
+    ]
+  },
+  "ew.radio_static_loop": {
+    "sounds": [
+      {
+        "name": "sector0:ew/radio_static_loop",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "ew.signal_lost_beep": {
+    "sounds": [
+      {
+        "name": "sector0:ew/signal_lost_beep",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "grenade.pin_pull": {
+    "sounds": [
+      {
+        "name": "sector0:grenade/pin_pull",
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "grenade.spoon_pop": {
+    "sounds": [
+      {
+        "name": "sector0:grenade/spoon_pop",
+        "attenuation_distance": 20
+      }
+    ]
+  },
+  "grenade.bounce": {
+    "sounds": [
+      {
+        "name": "sector0:grenade/bounce",
+        "attenuation_distance": 28
+      }
+    ]
+  },
+  "grenade.frag_blast": {
+    "sounds": [
+      {
+        "name": "sector0:grenade/frag_blast",
+        "attenuation_distance": 320
+      }
+    ]
   }
 }

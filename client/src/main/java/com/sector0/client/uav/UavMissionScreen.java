@@ -2,6 +2,7 @@ package com.sector0.client.uav;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.map.ArtilleryMapScreen;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.map.ArtilleryStrategicCamera.UavOverlayState;
@@ -877,6 +878,7 @@ public final class UavMissionScreen extends Screen {
 				UavLaunchOrder order = plan.buildLaunchOrder(launcher.launcherId(), fallbackY);
 				persistActiveLauncherPlan();
 				packetSender.accept(order);
+				Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.UI_UAV_LAUNCH_BEEP, 0.85f, 1.0f);
 				return true;
 			}
 			UavClientEntity uav = activeSelectedUav();

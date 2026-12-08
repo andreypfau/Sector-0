@@ -1128,6 +1128,13 @@ public final class ClientWorldState {
 	private final ArrayDeque<UavDespawn> pendingUavDespawns = new ArrayDeque<>();
 	private final ArrayDeque<GrenadeEvent> pendingGrenadeEvents = new ArrayDeque<>();
 	private final ArrayDeque<UavDropProjectile> pendingUavDropEvents = new ArrayDeque<>();
+	// Separate audio drain queues prevent VFX and audio from stealing from the same destructive deque.
+	private final ArrayDeque<RecordedImpact> pendingAudioImpactRecords = new ArrayDeque<>();
+	private final ArrayDeque<UavSpawn> pendingAudioUavSpawns = new ArrayDeque<>();
+	private final ArrayDeque<UavDespawn> pendingAudioUavDespawns = new ArrayDeque<>();
+	private final ArrayDeque<GrenadeEvent> pendingAudioGrenadeEvents = new ArrayDeque<>();
+	private final ArrayDeque<UavDropProjectile> pendingAudioUavDropEvents = new ArrayDeque<>();
+	private final ArrayDeque<BlastWaveEvent> pendingAudioBlastWaveEvents = new ArrayDeque<>();
 	private final List<Runnable> clearListeners = new ArrayList<>();
 	private final List<Consumer<ServerMessage>> applyListeners = new ArrayList<>();
 
@@ -1188,7 +1195,9 @@ public final class ClientWorldState {
 			}
 			case ProjectileImpact m -> {
 				boolean spawnedBallistic = projectiles.remove(m.projectileId()) != null;
-				pushBounded(pendingImpactRecords, new RecordedImpact(m, spawnedBallistic, nowMs), MAX_PENDING_EVENTS);
+				RecordedImpact record = new RecordedImpact(m, spawnedBallistic, nowMs);
+				pushBounded(pendingImpactRecords, record, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioImpactRecords, record, MAX_PENDING_EVENTS);
 			}
 			case XRayHit m -> {
 				VehicleClientEntity target = vehicles.get(m.targetVehicleId());
@@ -1273,8 +1282,7 @@ public final class ClientWorldState {
 			case BackblastEvent m -> pushBounded(pendingBackblastEvents, m, MAX_PENDING_EVENTS);
 			case SpotFeedback m -> latestSpotFeedback = m;
 			case MapTileChunk m -> pushBounded(pendingMapTileChunks, m, MAX_PENDING_EVENTS);
-			case BlastWaveEvent ignored -> {
-			}
+			case BlastWaveEvent m -> pushBounded(pendingAudioBlastWaveEvents, m, MAX_PENDING_EVENTS);
 			case RadioUdpSession ignored -> {
 			}
 			case RadioStateSync ignored -> {
@@ -1301,6 +1309,7 @@ public final class ClientWorldState {
 				putBounded(activeUavs, m.uavId(), new UavClientEntity(m, nowNs), MAX_ACTIVE_UAVS);
 				putBounded(uavMetaById, m.uavId(), new UavMeta(m.specId(), m.payloadId()), MAX_UAV_META);
 				pushBounded(pendingUavSpawns, m, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioUavSpawns, m, MAX_PENDING_EVENTS);
 			}
 			case UavStateBatch m -> {
 				for (UavStateEntry entry : m.entries()) {
@@ -1324,9 +1333,11 @@ public final class ClientWorldState {
 					filament.markSnapped();
 				}
 				pushBounded(pendingUavDespawns, m, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioUavDespawns, m, MAX_PENDING_EVENTS);
 			}
 			case GrenadeEvent m -> {
 				pushBounded(pendingGrenadeEvents, m, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioGrenadeEvents, m, MAX_PENDING_EVENTS);
 				if (m.eventKind() == 2 || m.eventKind() == 3) {
 					ActiveGrenade existing = activeGrenades.get(m.grenadeEntityId());
 					if (existing != null) {
@@ -1340,6 +1351,7 @@ public final class ClientWorldState {
 			}
 			case UavDropProjectile m -> {
 				pushBounded(pendingUavDropEvents, m, MAX_PENDING_EVENTS);
+				pushBounded(pendingAudioUavDropEvents, m, MAX_PENDING_EVENTS);
 				if (m.eventKind() == 0) {
 					putBounded(activeUavDrops, m.dropId(), new ActiveUavDrop(m), MAX_ACTIVE_UAV_DROPS);
 					UavClientEntity sourceUav = activeUavs.get(m.sourceUavId());
@@ -1596,6 +1608,12 @@ public final class ClientWorldState {
 		pendingUavDespawns.clear();
 		pendingGrenadeEvents.clear();
 		pendingUavDropEvents.clear();
+		pendingAudioImpactRecords.clear();
+		pendingAudioUavSpawns.clear();
+		pendingAudioUavDespawns.clear();
+		pendingAudioGrenadeEvents.clear();
+		pendingAudioUavDropEvents.clear();
+		pendingAudioBlastWaveEvents.clear();
 		localSeat = null;
 		activeXRay = null;
 		latestIndirectSolution = null;
@@ -1789,6 +1807,30 @@ public final class ClientWorldState {
 
 	public List<UavDropProjectile> drainPendingUavDropEvents() {
 		return drainQueue(pendingUavDropEvents);
+	}
+
+	public List<UavSpawn> drainPendingAudioUavSpawns() {
+		return drainQueue(pendingAudioUavSpawns);
+	}
+
+	public List<UavDespawn> drainPendingAudioUavDespawns() {
+		return drainQueue(pendingAudioUavDespawns);
+	}
+
+	public List<GrenadeEvent> drainPendingAudioGrenadeEvents() {
+		return drainQueue(pendingAudioGrenadeEvents);
+	}
+
+	public List<UavDropProjectile> drainPendingAudioUavDropEvents() {
+		return drainQueue(pendingAudioUavDropEvents);
+	}
+
+	public List<BlastWaveEvent> drainPendingAudioBlastWaveEvents() {
+		return drainQueue(pendingAudioBlastWaveEvents);
+	}
+
+	public List<RecordedImpact> drainPendingAudioImpactRecords() {
+		return drainQueue(pendingAudioImpactRecords);
 	}
 
 	public String uavSpecIdOrEmpty(int uavId) {
