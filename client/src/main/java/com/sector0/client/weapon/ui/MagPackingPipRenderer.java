@@ -40,17 +40,30 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 /**
- * Hardware-accelerated RenderPearl 3D Picture-in-Picture renderer for the tactile Sector-0
- * magazine-packing minigame: renders the real inventory ammo box with hinged {@code box_lid}
- * ({@code 0° -> -115°}) and exact remaining 3D cartridges on the left, the magazine with open
- * {@code feed_lips}, animated depressing {@code follower}, visible {@code round_top_1/2} and
- * witness window in the center, plus the animated seating / cursor-held 3D cartridge.
+ * Fullscreen hardware-accelerated RenderPearl 3D Picture-in-Picture renderer for the tactile Sector-0
+ * magazine-packing workspace: renders the real inventory ammo box (left, hinged {@code box_lid}
+ * swinging {@code 0° -> -115°} with exact remaining 3D cartridges), the centered magazine (right,
+ * open {@code feed_lips}, depressing {@code follower}, visible {@code round_top_1/2}), and exact
+ * 1:1 cursor-tracked 3D cartridge with spring-pendulum sway &amp; smooth seating arc.
  */
 public final class MagPackingPipRenderer
 	extends PictureInPictureRenderer<MagPackingPipRenderer.MagPackPipState> {
 
 	private static final Vector3f KEY_LIGHT = new Vector3f(-0.38f, 0.68f, 0.63f).normalize();
 	private static final Vector3f FILL_LIGHT = new Vector3f(0.58f, 0.24f, 0.78f).normalize();
+
+	// Canonical PiP world-space layout constants shared identically between rendering and 3D hitbox projection!
+	private static final float BOX_POS_X = -0.175f;
+	private static final float BOX_POS_Y = -0.005f;
+	private static final float BOX_YAW_DEG = 24.0f;
+	private static final float BOX_PITCH_DEG = 34.0f;
+	private static final float BOX_SCALE = 1.88f;
+
+	private static final float MAG_POS_X = 0.155f;
+	private static final float MAG_POS_Y = -0.025f;
+	private static final float MAG_YAW_DEG = -32.0f;
+	private static final float MAG_PITCH_DEG = 24.0f;
+	private static final float MAG_SCALE = 1.32f;
 
 	private static final EntityRenderPipelineVariant MAG_SOLID_VARIANT = new EntityRenderPipelineVariant(
 		"sector0_mag_pack_pip_solid",
@@ -84,14 +97,26 @@ public final class MagPackingPipRenderer
 		public int centerY() {
 			return (y0 + y1) / 2;
 		}
+
+		public int width() {
+			return Math.max(0, x1 - x0);
+		}
+
+		public int height() {
+			return Math.max(0, y1 - y0);
+		}
 	}
 
 	public record LayoutZones(
 		HitRect lidZone,
 		HitRect cartridgesZone,
 		HitRect feedLipsZone,
-		HitRect topRoundZone
+		HitRect topRoundZone,
+		HitRect magBodyZone
 	) {
+		public LayoutZones(HitRect lidZone, HitRect cartridgesZone, HitRect feedLipsZone, HitRect topRoundZone) {
+			this(lidZone, cartridgesZone, feedLipsZone, topRoundZone, feedLipsZone);
+		}
 	}
 
 	public record MagPackPipState(
@@ -109,10 +134,14 @@ public final class MagPackingPipRenderer
 		int seatingAmmoId,
 		boolean holdingCartridge,
 		int heldAmmoId,
-		float cursorNormX,
-		float cursorNormY,
+		float cursorWorldX,
+		float cursorWorldY,
+		float pendulumRollDeg,
+		float pendulumPitchDeg,
 		boolean hoverLid,
+		boolean hoverBox,
 		boolean hoverFeedLips,
+		float openProgress01,
 		float animTimeS,
 		int x0,
 		int y0,
@@ -137,10 +166,14 @@ public final class MagPackingPipRenderer
 			int seatingAmmoId,
 			boolean holdingCartridge,
 			int heldAmmoId,
-			float cursorNormX,
-			float cursorNormY,
+			float cursorWorldX,
+			float cursorWorldY,
+			float pendulumRollDeg,
+			float pendulumPitchDeg,
 			boolean hoverLid,
+			boolean hoverBox,
 			boolean hoverFeedLips,
+			float openProgress01,
 			float animTimeS,
 			int x0,
 			int y0,
@@ -164,10 +197,14 @@ public final class MagPackingPipRenderer
 				seatingAmmoId,
 				holdingCartridge,
 				heldAmmoId,
-				Float.isFinite(cursorNormX) ? cursorNormX : 0.0f,
-				Float.isFinite(cursorNormY) ? cursorNormY : 0.0f,
+				Float.isFinite(cursorWorldX) ? cursorWorldX : 0.0f,
+				Float.isFinite(cursorWorldY) ? cursorWorldY : 0.0f,
+				Float.isFinite(pendulumRollDeg) ? Math.clamp(pendulumRollDeg, -45.0f, 45.0f) : 0.0f,
+				Float.isFinite(pendulumPitchDeg) ? Math.clamp(pendulumPitchDeg, -45.0f, 45.0f) : 0.0f,
 				hoverLid,
+				hoverBox,
 				hoverFeedLips,
+				Math.clamp(Float.isFinite(openProgress01) ? openProgress01 : 1.0f, 0.0f, 1.0f),
 				animTimeS,
 				x0, y0, x1, y1, scale, scissorArea,
 				PictureInPictureRenderState.getBounds(x0, y0, x1, y1, scissorArea)
@@ -175,26 +212,116 @@ public final class MagPackingPipRenderer
 		}
 	}
 
-	public static LayoutZones computeLayoutZones(int vpX0, int vpY0, int vpW, int vpH) {
-		int leftCx = vpX0 + Math.round(vpW * 0.27f);
-		int rightCx = vpX0 + Math.round(vpW * 0.68f);
-		int midY = vpY0 + Math.round(vpH * 0.52f);
-		int boxHalfW = Math.max(38, Math.round(vpW * 0.17f));
-		int boxHalfH = Math.max(28, Math.round(vpH * 0.16f));
-
-		HitRect lidZone = new HitRect(leftCx - boxHalfW, midY - boxHalfH - 22, leftCx + boxHalfW, midY + 4);
-		HitRect cartridgesZone = new HitRect(leftCx - boxHalfW, midY - boxHalfH, leftCx + boxHalfW, midY + boxHalfH + 10);
-
-		int magHalfW = Math.max(36, Math.round(vpW * 0.15f));
-		int feedY0 = vpY0 + Math.round(vpH * 0.18f);
-		int feedY1 = vpY0 + Math.round(vpH * 0.50f);
-		HitRect feedLipsZone = new HitRect(rightCx - magHalfW, feedY0, rightCx + magHalfW, feedY1);
-		HitRect topRoundZone = new HitRect(rightCx - magHalfW, feedY0 + 8, rightCx + magHalfW, feedY1 + 12);
-		return new LayoutZones(lidZone, cartridgesZone, feedLipsZone, topRoundZone);
+	public static float computeSceneScale(int viewportH) {
+		return computeSceneScale(Math.round(viewportH * 1.77f), viewportH);
 	}
 
-	public static float computeSceneScale(int viewportH) {
-		return Math.max(60.0f, viewportH * 1.95f);
+	public static float computeSceneScale(int viewportW, int viewportH) {
+		float effectiveH = Math.min(viewportW * 0.62f, (float) viewportH);
+		return Math.max(105.0f, effectiveH * 1.56f);
+	}
+
+	/**
+	 * Converts GUI cursor coordinates {@code (mx, my)} directly into exact PiP world coordinates
+	 * so the 3D held cartridge follows the mouse tip 1:1 at every screen resolution and aspect ratio.
+	 */
+	public static float[] screenToPipWorld(double mx, double my, int vpX0, int vpY0, int vpW, int vpH, float scale) {
+		float safeScale = Math.max(1.0f, scale);
+		float cx = vpX0 + vpW * 0.5f;
+		float cy = vpY0 + vpH * 0.5f;
+		return new float[] {
+			(float) ((mx - cx) / safeScale),
+			(float) ((my - cy) / safeScale)
+		};
+	}
+
+	/**
+	 * Projects exact 3D screen-space interaction hitboxes directly from the same transforms used by
+	 * {@link #renderToTexture} so clicking the lid, picking cartridges, dropping onto feed lips, and
+	 * right-click unloading match the rendered 3D models identically at every resolution.
+	 */
+	public static LayoutZones computeLayoutZones(int vpX0, int vpY0, int vpW, int vpH) {
+		float scale = computeSceneScale(vpW, vpH);
+		float cx = vpX0 + vpW * 0.5f;
+		float cy = vpY0 + vpH * 0.5f;
+
+		// Project ammo box 3D bounds: geo [-1.5..1.5, 0..2.2, -1.0..0.9] at 32 u/m
+		Matrix4f boxMat = buildBoxModelMatrix(1.0f / 32.0f);
+		HitRect boxProj = projectBoxAabb(boxMat, -1.55f, 0.0f, -1.05f, 1.55f, 2.35f, 1.0f, cx, cy, scale, 14);
+		HitRect lidZone = new HitRect(
+			boxProj.x0() - 6, boxProj.y0() - 10,
+			boxProj.x1() + 6, boxProj.y1() + 6
+		);
+		HitRect cartridgesZone = new HitRect(
+			boxProj.x0() - 8, boxProj.y0() - 16,
+			boxProj.x1() + 8, boxProj.y1() + 8
+		);
+
+		// Project magazine 3D bounds: geo [-0.8..0.8, -7.2..0.7, -1.8..1.3] at 32 u/m
+		Matrix4f magMat = buildMagModelMatrix(1.0f / 32.0f);
+		HitRect magFull = projectBoxAabb(magMat, -0.85f, -7.2f, -1.9f, 0.85f, 0.75f, 1.35f, cx, cy, scale, 14);
+		HitRect feedTop = projectBoxAabb(magMat, -0.95f, -2.0f, -1.6f, 0.95f, 1.6f, 1.4f, cx, cy, scale, 18);
+		// Generous feed-lips apron covering upper magazine + drop zone above lips for effortless drag-drop
+		HitRect feedLipsZone = new HitRect(
+			Math.max(vpX0, Math.min(magFull.x0(), feedTop.x0()) - 8),
+			Math.max(vpY0, Math.min(magFull.y0(), feedTop.y0()) - 14),
+			Math.min(vpX0 + vpW, Math.max(magFull.x1(), feedTop.x1()) + 8),
+			Math.min(vpY0 + vpH, Math.max(feedTop.y1(), (magFull.y0() + magFull.y1()) / 2 + 12))
+		);
+		HitRect topRoundZone = magFull;
+		return new LayoutZones(lidZone, cartridgesZone, feedLipsZone, topRoundZone, magFull);
+	}
+
+	private static Matrix4f buildBoxModelMatrix(float invU) {
+		return new Matrix4f()
+			.translate(BOX_POS_X, BOX_POS_Y, 0.0f)
+			.rotate(buildViewRotation(BOX_YAW_DEG, BOX_PITCH_DEG))
+			.scale(BOX_SCALE)
+			.translate(0.0f, -0.032f, 0.0f)
+			.scale(-invU, invU, invU);
+	}
+
+	private static Matrix4f buildMagModelMatrix(float invU) {
+		return new Matrix4f()
+			.translate(MAG_POS_X, MAG_POS_Y, 0.0f)
+			.rotate(buildViewRotation(MAG_YAW_DEG, MAG_PITCH_DEG))
+			.scale(MAG_SCALE)
+			.translate(0.0f, 0.102f, 0.0f)
+			.scale(-invU, invU, invU);
+	}
+
+	private static HitRect projectBoxAabb(
+		Matrix4f m,
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		float cx, float cy, float scale,
+		int padPx
+	) {
+		float minSx = Float.POSITIVE_INFINITY, minSy = Float.POSITIVE_INFINITY;
+		float maxSx = Float.NEGATIVE_INFINITY, maxSy = Float.NEGATIVE_INFINITY;
+		Vector3f v = new Vector3f();
+		float[] xs = {x0, x1};
+		float[] ys = {y0, y1};
+		float[] zs = {z0, z1};
+		for (float x : xs) {
+			for (float y : ys) {
+				for (float z : zs) {
+					m.transformPosition(v.set(x, y, z));
+					float sx = cx + v.x * scale;
+					float sy = cy + v.y * scale;
+					minSx = Math.min(minSx, sx);
+					minSy = Math.min(minSy, sy);
+					maxSx = Math.max(maxSx, sx);
+					maxSy = Math.max(maxSy, sy);
+				}
+			}
+		}
+		return new HitRect(
+			Math.round(minSx) - padPx,
+			Math.round(minSy) - padPx,
+			Math.round(maxSx) + padPx,
+			Math.round(maxSy) + padPx
+		);
 	}
 
 	@Override
@@ -230,6 +357,14 @@ public final class MagPackingPipRenderer
 		String cartId = is556 ? WeaponAssetRegistry.ID_CARTRIDGE_556 : WeaponAssetRegistry.ID_CARTRIDGE_545;
 		WeaponModelAssets cartAssets = reg.tryGetAmmo(cartId).orElse(null);
 
+		float openT = Pseudo3DUiToolkit.easeOutCubic(state.openProgress01());
+		float introY = (1.0f - openT) * 0.06f;
+		float introScale = 0.88f + 0.12f * openT;
+
+		poseStack.pushPose();
+		poseStack.translate(0.0f, introY, 0.0f);
+		poseStack.scale(introScale, introScale, introScale);
+
 		// 1) Left: Ammo Box + Hinged Lid (-115 deg) + exact boxCount 3D cartridges
 		if (!state.boxId().isEmpty()) {
 			WeaponModelAssets boxAssets = reg.tryGetAmmo(state.boxId()).orElse(null);
@@ -238,13 +373,15 @@ public final class MagPackingPipRenderer
 			}
 		}
 
-		// 2) Right/Center: Magazine with animated follower, top rounds & feed-lips notch marker
+		// 2) Right: Magazine with animated follower, top rounds & subtle feed-lips target cue
 		WeaponModelAssets magAssets = reg.tryGetAttachment(state.magId()).orElse(null);
 		if (magAssets != null) {
 			renderMagazineAndSeating(state, poseStack, collector, magAssets, cartAssets, catalog, whiteTex);
 		}
 
-		// 3) Cursor-held 3D cartridge hovering toward the magazine feed lips
+		poseStack.popPose();
+
+		// 3) Exact 1:1 cursor-tracked 3D cartridge with spring-pendulum sway
 		if (state.holdingCartridge() && cartAssets != null) {
 			renderHeldCartridge(state, poseStack, collector, cartAssets, catalog);
 		}
@@ -260,30 +397,30 @@ public final class MagPackingPipRenderer
 	) {
 		float invU = 1.0f / boxAssets.unitsPerMeter();
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
-		float lidAngleRad = (float) Math.toRadians(-115.0f * state.lidOpen01());
+		float lidAngleRad = (float) Math.toRadians(-118.0f * Pseudo3DUiToolkit.easeOutCubic(state.lidOpen01()));
 		Map<String, BoneMotion> boxMotions = Map.of(
 			"box_lid", new BoneMotion(0, 0, 0, lidAngleRad, 0, 0)
 		);
 		Map<String, Matrix4f> boxBones = WeaponWorldRenderer.resolveRawGeoBones(boxAssets.geo(), boxMotions);
 
-		float yawDeg = 22.0f;
-		float pitchDeg = 32.0f;
-		Quaternionf rot = buildViewRotation(yawDeg, pitchDeg);
-		Matrix3f lightNorm = buildLightingNormalMat(yawDeg, pitchDeg);
-		int boxTint = state.hoverLid() && state.lidOpen01() < 0.5f ? 0xFFFFF4C8 : 0xFFFFFFFF;
+		Quaternionf rot = buildViewRotation(BOX_YAW_DEG, BOX_PITCH_DEG);
+		Matrix3f lightNorm = buildLightingNormalMat(BOX_YAW_DEG, BOX_PITCH_DEG);
+		int boxTint = (state.hoverLid() && state.lidOpen01() < 0.5f)
+			? 0xFFFFF4CC
+			: (state.hoverBox() && state.lidOpen01() >= 0.5f ? 0xFFF2FFF5 : 0xFFFFFFFF);
 
 		poseStack.pushPose();
-		poseStack.translate(-0.145f, 0.03f, 0.0f);
+		poseStack.translate(BOX_POS_X, BOX_POS_Y, 0.0f);
 		poseStack.rotate(rot);
-		poseStack.scale(1.55f, 1.55f, 1.55f);
-		poseStack.translate(0.0f, -0.03f, 0.0f);
+		poseStack.scale(BOX_SCALE, BOX_SCALE, BOX_SCALE);
+		poseStack.translate(0.0f, -0.032f, 0.0f);
 
 		collector.order(0).submitCustomGeometry(poseStack, solidType(boxAssets.textureId()), (p, vc) ->
 			emitGeoModel(p, vc, boxAssets.geo(), boxBones, mirrorScale, lightNorm, boxTint, null, 0, 0)
 		);
 
-		// Render exact remaining 3D cartridges standing in 6x5 tray grid when lid starts opening
-		if (cartAssets != null && state.boxCount() > 0 && state.lidOpen01() > 0.08f) {
+		// Render exact remaining 3D cartridges standing in 6x5 tray grid inside the open box
+		if (cartAssets != null && state.boxCount() > 0 && state.lidOpen01() > 0.06f) {
 			Map<String, Matrix4f> cartBones = WeaponWorldRenderer.resolveRawGeoBones(cartAssets.geo(), Map.of());
 			int tipColor = catalog.ammo(state.boxAmmoId()).map(AmmoDef::tipColorArgb).orElse(0xFFCFA84A);
 			int visibleCount = Math.min(state.boxCount(), 30);
@@ -296,11 +433,13 @@ public final class MagPackingPipRenderer
 					int row = idx / 6;
 					float gx = -1.02f + col * 0.41f;
 					float gz = -0.62f + row * 0.31f;
-					float gy = 1.05f;
+					// Slightly lift the next top cartridge when hovering over the open box for instant tactile affordance!
+					float hoverLift = (state.hoverBox() && idx == visibleCount - 1 && !state.holdingCartridge()) ? 0.38f : 0.0f;
+					float gy = 1.12f + hoverLift;
 					Matrix4f slotMat = new Matrix4f(cMirror)
 						.translate(gx, gy, gz)
-						.rotateX((float) Math.toRadians(90.0f)) // stand bullet_tip straight up (+Y)
-						.scale(0.88f);
+						.rotateX((float) Math.toRadians(90.0f))
+						.scale(0.90f);
 					emitGeoModel(p, vc, cartAssets.geo(), cartBones, slotMat, lightNorm, 0xFFFFFFFF, "bullet_tip", tipColor, 0);
 				}
 			});
@@ -322,7 +461,7 @@ public final class MagPackingPipRenderer
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 		int count = state.magRounds().length;
 		float fill01 = Math.clamp((float) count / (float) state.magCap(), 0.0f, 1.0f);
-		float followerDropU = -2.2f * fill01 - 0.35f * state.followerDepress01();
+		float followerDropU = -2.2f * fill01 - 0.42f * state.followerDepress01();
 
 		Map<String, BoneMotion> magMotions = new HashMap<>();
 		magMotions.put("follower", new BoneMotion(0.0f, followerDropU, 0.0f, 0.0f, 0.0f, 0.0f));
@@ -337,58 +476,59 @@ public final class MagPackingPipRenderer
 			skipMask |= 2;
 		}
 
-		float yawDeg = -34.0f;
-		float pitchDeg = 28.0f;
-		Quaternionf rot = buildViewRotation(yawDeg, pitchDeg);
-		Matrix3f lightNorm = buildLightingNormalMat(yawDeg, pitchDeg);
+		Quaternionf rot = buildViewRotation(MAG_YAW_DEG, MAG_PITCH_DEG);
+		Matrix3f lightNorm = buildLightingNormalMat(MAG_YAW_DEG, MAG_PITCH_DEG);
+		// Subtle downward recoil nudge on the whole magazine as each round snaps under the feed lips
+		float seatBumpY = state.followerDepress01() * 0.008f;
 
 		poseStack.pushPose();
-		poseStack.translate(0.115f, -0.06f, 0.0f);
+		poseStack.translate(MAG_POS_X, MAG_POS_Y + seatBumpY, 0.0f);
 		poseStack.rotate(rot);
-		poseStack.scale(1.18f, 1.18f, 1.18f);
-		poseStack.translate(0.0f, 0.095f, 0.0f);
+		poseStack.scale(MAG_SCALE, MAG_SCALE, MAG_SCALE);
+		poseStack.translate(0.0f, 0.102f, 0.0f);
 
 		final int finalSkipMask = skipMask;
+		int magTint = (state.hoverFeedLips() && state.holdingCartridge()) ? 0xFFF0FFF4 : 0xFFFFFFFF;
 		collector.order(0).submitCustomGeometry(poseStack, solidType(magAssets.textureId()), (p, vc) ->
-			emitGeoModel(p, vc, magAssets.geo(), magBones, mirrorScale, lightNorm, 0xFFFFFFFF, null, 0, finalSkipMask)
+			emitGeoModel(p, vc, magAssets.geo(), magBones, mirrorScale, lightNorm, magTint, null, 0, finalSkipMask)
 		);
 
-		// Diegetic feed-lips notch guide & side witness fill column
-		int guideColor = state.hoverFeedLips()
-			? 0xDD6BBF73
-			: (state.holdingCartridge() ? 0xBBFFE082 : 0x5588A8B8);
-		float pulse = 0.85f + 0.15f * (float) Math.sin(state.animTimeS() * 5.0f);
+		// Subtle diegetic feed-lips notch cue (visible only when holding/hovering) + live brass witness strip
+		boolean showGuide = state.holdingCartridge() || state.hoverFeedLips();
+		int guideColor = state.hoverFeedLips() ? 0xE66BBF73 : 0x99F0D878;
+		float pulse = 0.85f + 0.15f * (float) Math.sin(state.animTimeS() * 6.0f);
 		collector.order(2).submitCustomGeometry(poseStack, overlayType(whiteTex), (p, vc) -> {
 			Matrix4f worldMat = new Matrix4f(p.pose()).mul(mirrorScale);
 			Vector3f tmp = new Vector3f();
-			// Subtle notch frame above feed_lips
-			float yGuide = 0.78f + (1.0f - pulse) * 0.08f;
-			emitFlatQuad(vc, worldMat, -0.34f, yGuide, -0.82f, 0.34f, yGuide, -0.70f, guideColor, tmp);
-			emitFlatQuad(vc, worldMat, -0.34f, yGuide, 0.70f, 0.34f, yGuide, 0.82f, guideColor, tmp);
-			emitFlatQuad(vc, worldMat, -0.36f, yGuide, -0.82f, -0.26f, yGuide, 0.82f, guideColor, tmp);
-			emitFlatQuad(vc, worldMat, 0.26f, yGuide, -0.82f, 0.36f, yGuide, 0.82f, guideColor, tmp);
-
-			// Side witness window live brass/steel fill column (reflects actual LIFO rounds loaded)
+			if (showGuide && count < state.magCap()) {
+				float yGuide = 0.82f + (1.0f - pulse) * 0.10f;
+				emitFlatQuad(vc, worldMat, -0.36f, yGuide, -0.86f, 0.36f, yGuide, -0.72f, guideColor, tmp);
+				emitFlatQuad(vc, worldMat, -0.36f, yGuide, 0.72f, 0.36f, yGuide, 0.86f, guideColor, tmp);
+				emitFlatQuad(vc, worldMat, -0.38f, yGuide, -0.86f, -0.26f, yGuide, 0.86f, guideColor, tmp);
+				emitFlatQuad(vc, worldMat, 0.26f, yGuide, -0.86f, 0.38f, yGuide, 0.86f, guideColor, tmp);
+			}
 			if (count > 0) {
 				int topAmmoId = Byte.toUnsignedInt(state.magRounds()[count - 1]);
 				int winCol = catalog.ammo(topAmmoId).map(AmmoDef::tipColorArgb).orElse(0xFFD4AE4E);
-				float barH = Math.max(0.25f, 3.2f * fill01);
+				float barH = Math.max(0.25f, 3.3f * fill01);
 				emitVerticalStrip(vc, worldMat, 0.47f, -6.2f, -6.2f + barH, -0.32f, 0.14f, winCol, tmp);
 			}
 		});
 
-		// Animated seating 3D cartridge dropping down onto follower and snapping under feed_lips (0.28 s)
+		// Tactile 3D cartridge dropping smoothly into feed lips and snapping back under the spring
 		if (state.seatingActive() && cartAssets != null) {
 			float t = state.seatingProgress01();
-			float yDrop = Mth.lerp(Math.min(1.0f, t * 1.6f), 2.1f, 0.36f);
-			float zSlide = t < 0.5f ? -0.55f : Mth.lerp((t - 0.5f) * 2.0f, -0.55f, 0.0f);
-			float tiltDeg = Mth.lerp(Math.min(1.0f, t * 1.4f), -18.0f, 0.0f);
+			float dropT = Pseudo3DUiToolkit.easeOutCubic(Math.min(1.0f, t * 1.45f));
+			float slideT = t < 0.42f ? 0.0f : Pseudo3DUiToolkit.easeOutCubic((t - 0.42f) / 0.58f);
+			float yDrop = Mth.lerp(dropT, 2.65f, 0.34f);
+			float zSlide = Mth.lerp(slideT, -0.78f, 0.0f);
+			float tiltDeg = Mth.lerp(dropT, -26.0f, 0.0f);
 			Map<String, Matrix4f> cartBones = WeaponWorldRenderer.resolveRawGeoBones(cartAssets.geo(), Map.of());
 			int tipCol = catalog.ammo(state.seatingAmmoId()).map(AmmoDef::tipColorArgb).orElse(0xFFCFA84A);
 			Matrix4f seatMat = new Matrix4f(mirrorScale)
 				.translate(0.0f, yDrop, zSlide)
 				.rotateX((float) Math.toRadians(tiltDeg))
-				.scale(1.12f);
+				.scale(1.16f);
 			collector.order(1).submitCustomGeometry(poseStack, solidType(cartAssets.textureId()), (p, vc) ->
 				emitGeoModel(p, vc, cartAssets.geo(), cartBones, seatMat, lightNorm, 0xFFFFFFFF, "bullet_tip", tipCol, 0)
 			);
@@ -409,15 +549,18 @@ public final class MagPackingPipRenderer
 		Map<String, Matrix4f> cartBones = WeaponWorldRenderer.resolveRawGeoBones(cartAssets.geo(), Map.of());
 		int tipCol = catalog.ammo(state.heldAmmoId()).map(AmmoDef::tipColorArgb).orElse(0xFFCFA84A);
 
-		float cx = state.cursorNormX() * 0.25f;
-		float cy = state.cursorNormY() * 0.16f;
-		Quaternionf rot = buildViewRotation(-52.0f, 18.0f);
-		Matrix3f lightNorm = buildLightingNormalMat(-52.0f, 18.0f);
+		// Align cartridge angle smoothly when hovering over the magazine feed lips!
+		float yawDeg = state.hoverFeedLips() ? -34.0f : (-52.0f + state.pendulumRollDeg() * 0.45f);
+		float pitchDeg = state.hoverFeedLips() ? 32.0f : (18.0f + state.pendulumPitchDeg() * 0.55f);
+		Quaternionf rot = buildViewRotation(yawDeg, pitchDeg)
+			.rotateZ((float) Math.toRadians(state.pendulumRollDeg()));
+		Matrix3f lightNorm = buildLightingNormalMat(yawDeg, pitchDeg);
 
 		poseStack.pushPose();
-		poseStack.translate(cx, cy, -0.06f);
+		poseStack.translate(state.cursorWorldX(), state.cursorWorldY(), -0.10f);
 		poseStack.rotate(rot);
-		poseStack.scale(1.65f, 1.65f, 1.65f);
+		float s = state.hoverFeedLips() ? 1.85f : 1.72f;
+		poseStack.scale(s, s, s);
 		collector.order(3).submitCustomGeometry(poseStack, solidType(cartAssets.textureId()), (p, vc) ->
 			emitGeoModel(p, vc, cartAssets.geo(), cartBones, mirrorScale, lightNorm, 0xFFFFFFFF, "bullet_tip", tipCol, 0)
 		);
@@ -521,7 +664,7 @@ public final class MagPackingPipRenderer
 		float key = Math.max(0.0f, viewNorm.dot(KEY_LIGHT)) * 0.42f;
 		float fill = Math.max(0.0f, viewNorm.dot(FILL_LIGHT)) * 0.22f;
 		float rim = (float) Math.pow(Math.max(0.0f, 1.0f - Math.abs(viewNorm.z)), 2.0) * 0.14f;
-		float intensity = Math.clamp(0.56f + key + fill + rim, 0.46f, 1.15f);
+		float intensity = Math.clamp(0.58f + key + fill + rim, 0.48f, 1.15f);
 		return Pseudo3DUiToolkit.scaleRgb(baseTintArgb, intensity);
 	}
 

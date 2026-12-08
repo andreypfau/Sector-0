@@ -18,6 +18,7 @@ import com.sector0.client.uav.UavSignalShaderBridge;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.OpticPostEffectController;
 import com.sector0.client.weapon.WeaponShaderBridge;
+import com.sector0.client.weapon.ui.MagPackingScreen;
 import java.util.List;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
@@ -133,8 +134,24 @@ public abstract class GameRendererMixin {
 		var curScreen = this.minecraft != null ? this.minecraft.gui.screen() : null;
 		boolean medScreenOpen = curScreen instanceof MedicalInspectionScreen
 			|| curScreen instanceof BlisterPackScreen
-			|| curScreen instanceof SyringeDoseScreen;
+			|| curScreen instanceof SyringeDoseScreen
+			|| curScreen instanceof MagPackingScreen;
 		if (EquipmentWorldRenderer.shouldHideFirstPersonHands() || medScreenOpen) {
+			ci.cancel();
+		}
+	}
+
+	@Inject(
+		method = "bobView(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;)V",
+		at = @At("HEAD"),
+		cancellable = true
+	)
+	private void sector0$suppressVanillaBobWhileHoldingFirearm(
+		CameraRenderState cameraState,
+		PoseStack poseStack,
+		CallbackInfo ci
+	) {
+		if (Sector0ClientMod.weaponClientState().isHoldingFirearm()) {
 			ci.cancel();
 		}
 	}

@@ -80,6 +80,11 @@ public abstract class MinecraftMixin {
 				this.options.setCameraType(CameraType.FIRST_PERSON);
 			}
 		}
+		if (Sector0ClientMod.weaponClientState().isHoldingFirearm()) {
+			while (this.options.keySwapOffhand.consumeClick()) {
+			}
+			this.options.keySwapOffhand.setDown(false);
+		}
 		if (uavSuppressed) {
 			for (KeyMapping hotbarKey : this.options.keyHotbarSlots) {
 				while (hotbarKey.consumeClick()) {

@@ -441,6 +441,7 @@ public final class QaBridgeServer {
 		CONTROL_STATE.apply(cmd, System.currentTimeMillis());
 
 		Integer hotbarSlot = optInt(body, "hotbarSlot");
+		double[] swapSlots = optDoubleArray(body, "swapSlots", 2);
 		double[] guiMove = optDoubleArray(body, "guiMove", 2);
 		double[] guiClick = optDoubleArray(body, "guiClick", 2);
 		double[] guiRightClick = optDoubleArray(body, "guiRightClick", 2);
@@ -458,6 +459,14 @@ public final class QaBridgeServer {
 				}
 				if (hotbarSlot != null && client.player != null && hotbarSlot >= 0 && hotbarSlot < 9) {
 					client.player.getInventory().setSelectedSlot(hotbarSlot);
+				}
+				if (swapSlots != null && client.player != null && client.gameMode != null) {
+					int invSlot = Math.clamp((int) Math.round(swapSlots[0]), 9, 35);
+					int hbSlot = Math.clamp((int) Math.round(swapSlots[1]), 0, 8);
+					client.gameMode.handleContainerInput(
+						client.player.inventoryMenu.containerId, invSlot, hbSlot,
+						net.minecraft.world.inventory.ContainerInput.SWAP, client.player
+					);
 				}
 				dispatchGuiInput(client, guiMove, guiClick, guiRightClick, guiMousePress, guiMouseRelease, guiDrag, guiScroll);
 			});

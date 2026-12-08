@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.MagPackAction;
 import com.sector0.client.protocol.Sector0Messages.MagPackSessionSync;
+import com.sector0.client.weapon.ui.MagPackingPipRenderer;
+import com.sector0.client.weapon.ui.MagPackingPipRenderer.LayoutZones;
 import com.sector0.client.weapon.ui.MagPackingScreen.Controller;
 import java.util.ArrayList;
 import java.util.List;
@@ -153,5 +155,24 @@ class MagPackingInteractionTest {
 		assertEquals(WeaponClientState.MAG_OP_SWITCH_BOX_SLOT, switchBox.op());
 		assertEquals(3, switchBox.magSlot());
 		assertEquals(15, switchBox.boxSlot());
+	}
+
+	@Test
+	void projected3DHitboxesSeparateBoxAndMagazineAndMapCursorExactly() {
+		int[][] viewports = {{640, 360}, {427, 240}, {800, 600}};
+		for (int[] vp : viewports) {
+			int w = vp[0];
+			int h = vp[1];
+			LayoutZones zones = MagPackingPipRenderer.computeLayoutZones(0, 0, w, h);
+			assertTrue(zones.cartridgesZone().centerX() < w / 2, "ammo box must project left of center");
+			assertTrue(zones.magBodyZone().centerX() > w / 2, "magazine must project right of center");
+			assertTrue(zones.cartridgesZone().x1() < zones.magBodyZone().x0() + 20, "box and mag zones should not wildly overlap");
+			assertTrue(zones.feedLipsZone().y0() >= 0 && zones.magBodyZone().y1() <= h, "magazine must stay inside viewport");
+
+			float scale = MagPackingPipRenderer.computeSceneScale(w, h);
+			float[] centerWorld = MagPackingPipRenderer.screenToPipWorld(w * 0.5, h * 0.5, 0, 0, w, h, scale);
+			assertEquals(0.0f, centerWorld[0], 1e-4f);
+			assertEquals(0.0f, centerWorld[1], 1e-4f);
+		}
 	}
 }

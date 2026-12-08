@@ -144,54 +144,6 @@
     "fire": {
       "animation_length": 0.14,
       "bones": {
-        "weapon_body": {
-          "rotation": {
-            "0.0": {
-              "vector": [
-                0,
-                0,
-                0
-              ]
-            },
-            "0.0417": {
-              "vector": [
-                -3.8,
-                -0.4,
-                0.8
-              ]
-            },
-            "0.125": {
-              "vector": [
-                0,
-                0,
-                0
-              ]
-            }
-          },
-          "position": {
-            "0.0": {
-              "vector": [
-                0,
-                0,
-                0
-              ]
-            },
-            "0.0417": {
-              "vector": [
-                0,
-                0.16,
-                1.15
-              ]
-            },
-            "0.125": {
-              "vector": [
-                0,
-                0,
-                0
-              ]
-            }
-          }
-        },
         "bolt_carrier": {
           "position": {
             "0.0": {
@@ -247,54 +199,6 @@
     "fire_last_round": {
       "animation_length": 0.16,
       "bones": {
-        "weapon_body": {
-          "rotation": {
-            "0.0": {
-              "vector": [
-                0,
-                0,
-                0
-              ]
-            },
-            "0.0417": {
-              "vector": [
-                -4.1,
-                -0.5,
-                1
-              ]
-            },
-            "0.1667": {
-              "vector": [
-                0,
-                0,
-                0
-              ]
-            }
-          },
-          "position": {
-            "0.0": {
-              "vector": [
-                0,
-                0,
-                0
-              ]
-            },
-            "0.0417": {
-              "vector": [
-                0,
-                0.18,
-                1.25
-              ]
-            },
-            "0.1667": {
-              "vector": [
-                0,
-                0,
-                0
-              ]
-            }
-          }
-        },
         "bolt_carrier": {
           "position": {
             "0.0": {
