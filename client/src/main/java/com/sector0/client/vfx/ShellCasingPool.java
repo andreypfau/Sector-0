@@ -35,11 +35,11 @@ public final class ShellCasingPool {
 
 	private static final float GRAVITY_MPS2 = 9.81f;
 	private static final float AIR_DRAG_PER_S = 0.2f;
-	private static final float BOUNCE_RESTITUTION = 0.36f;
-	private static final float BOUNCE_MIN_VEL_MPS = 0.6f;
-	private static final float GROUND_FRICTION_PER_S = 7.5f;
-	private static final float ANGULAR_DAMPING_PER_S = 9.0f;
-	private static final float WALL_BOUNCE_RESTITUTION = 0.35f;
+	private static final float BOUNCE_RESTITUTION = 0.44f;
+	private static final float BOUNCE_MIN_VEL_MPS = 0.55f;
+	private static final float GROUND_FRICTION_PER_S = 6.5f;
+	private static final float ANGULAR_DAMPING_PER_S = 7.5f;
+	private static final float WALL_BOUNCE_RESTITUTION = 0.42f;
 	private static final float REST_LIN_SQ = 0.015f;
 	private static final float REST_ANG_SQ = 0.08f;
 
@@ -234,13 +234,23 @@ public final class ShellCasingPool {
 		casings.addLast(new ShellCasing(x, y, z, vx, vy, vz, ax, ay, az, caliberMm, casingModelId, renderScale));
 	}
 
+	public void spawnRifleCasing(
+		double x, double y, double z,
+		float fwdX, float fwdY, float fwdZ,
+		boolean isM4A1
+	) {
+		spawnRifleCasing(x, y, z, fwdX, fwdY, fwdZ, 0.0f, 0.0f, 0.0f, isM4A1);
+	}
+
 	/**
 	 * Spawns an authentic small-arms rifle casing ({@code casing_545_steel} for AK-12 ejected forward-right
-	 * at 2 o'clock; {@code casing_556_brass} for M4A1 ejected right-rear at 4 o'clock) with {@code 25-45 rad/s} spin.
+	 * at ~2:30 o'clock; {@code casing_556_brass} for M4A1 ejected right-forward at ~3:30 o'clock so brass
+	 * arcs visibly across the right periphery instead of vanishing behind the camera) inheriting shooter velocity.
 	 */
 	public void spawnRifleCasing(
 		double x, double y, double z,
 		float fwdX, float fwdY, float fwdZ,
+		float shooterVx, float shooterVy, float shooterVz,
 		boolean isM4A1
 	) {
 		while (casings.size() >= MAX_CASINGS) {
@@ -268,23 +278,26 @@ public final class ShellCasingPool {
 		float uz = rx * fy - ry * fx;
 
 		int seed = ++spawnCounter;
-		float j0 = ((seed * 37 % 19) - 9) * 0.045f;
+		float j0 = ((seed * 37 % 19) - 9) * 0.042f;
 		float j1 = ((seed * 53 % 17) - 8) * 0.045f;
-		float j2 = ((seed * 67 % 23) - 11) * 0.035f;
+		float j2 = ((seed * 67 % 23) - 11) * 0.038f;
 
-		// AK-12: 2 o'clock ([3.4 right, 1.5 up, +1.8 forward]); M4A1: 4 o'clock ([2.5 right, 1.2 up, -1.1 back])
-		float localR = (isM4A1 ? 2.5f : 3.4f) + j0;
-		float localU = (isM4A1 ? 1.2f : 1.5f) + j1;
-		float localF = (isM4A1 ? -1.1f : 1.8f) + j2;
+		float localR = (isM4A1 ? 1.90f : 2.05f) + j0;
+		float localU = (isM4A1 ? 1.25f : 1.32f) + j1;
+		float localF = (isM4A1 ? 0.30f : 0.95f) + j2;
 
-		float vx = rx * localR + ux * localU + fx * localF;
-		float vy = ry * localR + uy * localU + fy * localF;
-		float vz = rz * localR + uz * localU + fz * localF;
+		float svx = Float.isFinite(shooterVx) ? shooterVx : 0.0f;
+		float svy = Float.isFinite(shooterVy) ? shooterVy : 0.0f;
+		float svz = Float.isFinite(shooterVz) ? shooterVz : 0.0f;
 
-		// Authentic brisk 25-45 rad/s rifle ejection tumble spin
-		float ax = ((seed & 1) == 0 ? 1.0f : -1.0f) * (25.0f + (seed * 29 % 20));
-		float ay = ((seed & 2) == 0 ? 1.0f : -1.0f) * (22.0f + (seed * 41 % 18));
-		float az = ((seed & 4) == 0 ? 1.0f : -1.0f) * (26.0f + (seed * 59 % 19));
+		float vx = svx + rx * localR + ux * localU + fx * localF;
+		float vy = svy + ry * localR + uy * localU + fy * localF;
+		float vz = svz + rz * localR + uz * localU + fz * localF;
+
+		// Brisk realistic 18-38 rad/s rifle ejection tumble spin
+		float ax = ((seed & 1) == 0 ? 1.0f : -1.0f) * (18.0f + (seed * 29 % 20));
+		float ay = ((seed & 2) == 0 ? 1.0f : -1.0f) * (16.0f + (seed * 41 % 18));
+		float az = ((seed & 4) == 0 ? 1.0f : -1.0f) * (20.0f + (seed * 59 % 18));
 
 		float caliber = isM4A1 ? 5.56f : 5.45f;
 		String modelId = isM4A1 ? CASING_556_BRASS : CASING_545_STEEL;

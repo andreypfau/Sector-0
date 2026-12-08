@@ -152,6 +152,61 @@ final class WeaponOpticAndRigTest {
 	}
 
 	@Test
+	void ocularBasisWorksInAllFourCompassDirectionsAndVerticalPitch() {
+		// In GameRenderer.renderItemInHand, pose.pose() bakes world camera yaw & pitch rotation into the matrix!
+		// The ocular basis MUST NEVER vanish when facing East (+X), South (+Z), West (-X), or looking up/down!
+		float[][] yawPitchDeg = {
+			{0.0f, 0.0f},      // North (-Z)
+			{-90.0f, 0.0f},    // East (+X) — exact direction from user playtest screenshot!
+			{180.0f, 0.0f},    // South (+Z)
+			{90.0f, 0.0f},     // West (-X)
+			{-45.0f, -65.0f},  // Looking steep up
+			{135.0f, 65.0f}    // Looking steep down
+		};
+		for (float[] yp : yawPitchDeg) {
+			Matrix4f worldRotatedPose = new Matrix4f()
+				.rotateY((float) Math.toRadians(yp[0]))
+				.rotateX((float) Math.toRadians(yp[1]))
+				.translate(0.0f, 0.0f, -0.10f)
+				.scale(-0.035f, 0.035f, 0.035f);
+			OcularPlaneBasis basis = WeaponOpticReticleRenderer.resolveViewFacingOcularBasis(worldRotatedPose);
+			assertNotNull(basis, "ocular reticle/shadow must NEVER vanish at yaw=" + yp[0] + " pitch=" + yp[1]);
+			Vector3f toEye = new Vector3f(basis.centerV()).negate().normalize();
+			assertTrue(basis.backV().dot(toEye) > 0.95f,
+				"backV must face eye at yaw=" + yp[0] + " pitch=" + yp[1]);
+			Vector3f winding = new Vector3f(basis.rightV()).cross(basis.upV());
+			assertTrue(winding.dot(toEye) > 0.95f,
+				"quad winding must stay CCW front-facing toward eye at yaw=" + yp[0] + " pitch=" + yp[1]);
+		}
+	}
+
+	@Test
+	void bulletHoleDecalBasisFacesOutwardOnAllSixBlockFaces() {
+		float[][] faces = {
+			{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}
+		};
+		Vector3f right = new Vector3f();
+		Vector3f up = new Vector3f();
+		for (float[] n : faces) {
+			com.sector0.client.vfx.Sector0VfxRenderer.computeOutwardDecalBasis(n[0], n[1], n[2], right, up);
+			Vector3f faceNormal = new Vector3f(right).cross(up);
+			float dot = faceNormal.x * n[0] + faceNormal.y * n[1] + faceNormal.z * n[2];
+			assertTrue(dot > 0.99f,
+				"bullet hole quad winding right x up must face OUTWARD along surface normal ("
+					+ n[0] + "," + n[1] + "," + n[2] + "), got dot=" + dot);
+		}
+	}
+
+	@Test
+	void riflesHeatGraduallyOverMultipleMagazines() {
+		WeaponCatalog cat = WeaponSpecLoader.loadDefaultCatalog();
+		float akHeat = cat.weapon("ak12_2023").orElseThrow().heatPerShot();
+		float m4Heat = cat.weapon("m4a1_block2").orElseThrow().heatPerShot();
+		assertTrue(akHeat > 0.002f && akHeat <= 0.008f, "AK-12 heat_per_shot should stay mild (<=0.008), got " + akHeat);
+		assertTrue(m4Heat > 0.002f && m4Heat <= 0.008f, "M4A1 heat_per_shot should stay mild (<=0.008), got " + m4Heat);
+	}
+
+	@Test
 	void swappingOpticResetsBackupIronsAndNonBackupScopeIgnoresFlag() {
 		// 1P78 has no backup irons, so even a stale backupIronsActive=true must NEVER disable its 3D ocular scope
 		assertTrue(WeaponOpticReticleRenderer.isMagnifiedOcular3DActive("optic_1p78_kashtan", true, 0.90f, false));

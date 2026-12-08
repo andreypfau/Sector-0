@@ -35,7 +35,7 @@ public final class MuzzleBlastPool {
 	public static final int MAX_BULLET_HOLES = 256;
 	public static final int MAX_BILLBOARDS = 1800;
 	public static final float BULLET_HOLE_LIFETIME_S = 60.0f;
-	public static final float BULLET_HOLE_SIZE_M = 0.09f;
+	public static final float BULLET_HOLE_SIZE_M = 0.15f;
 
 	public enum MuzzleFlashStyle {
 		STANDARD,
@@ -1148,6 +1148,9 @@ public final class MuzzleBlastPool {
 				int rgb = mat == 7 ? 0xB8D8EE : 0x7A6244;
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], rgb, 0x9C886C, 0.18f, 0.65f, 0.65f, 4);
 				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, mat == 7 ? 0xCBE6F8 : 0x5A452C, 5, 0.055f);
+				if (mat == 3) {
+					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 3);
+				}
 			}
 			case 4, 5 -> { // BrickPlaster / StoneConcrete
 				int dustRgb = mat == 4 ? 0xB46B54 : 0x969A9E;

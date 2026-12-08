@@ -170,12 +170,12 @@ public final class Sector0VfxRenderer {
 		12.7f, ShellCasingPool.SMALL_CARTRIDGE_WIDTH_M, ShellCasingPool.SMALL_CARTRIDGE_LENGTH_M
 	);
 	private static final List<CasingQuad> RIFLE_545_STEEL_MESH = buildRifleCasingMesh(
-		ShellCasingPool.RIFLE_CASING_WIDTH_M, ShellCasingPool.RIFLE_CASING_LENGTH_M,
-		0xFF5A6254, 0xFF4D5547, 0xFFB87446
+		ShellCasingPool.RIFLE_CASING_WIDTH_M * 1.28f, ShellCasingPool.RIFLE_CASING_LENGTH_M * 1.28f,
+		0xFF7B856E, 0xFF626B56, 0xFFD0864E
 	);
 	private static final List<CasingQuad> RIFLE_556_BRASS_MESH = buildRifleCasingMesh(
-		ShellCasingPool.RIFLE_CASING_WIDTH_M, ShellCasingPool.RIFLE_CASING_LENGTH_M,
-		0xFFD4AE4E, 0xFFC29B3E, 0xFFAE8246
+		ShellCasingPool.RIFLE_CASING_WIDTH_M * 1.28f, ShellCasingPool.RIFLE_CASING_LENGTH_M * 1.28f,
+		0xFFF2CC5A, 0xFFD9AE3E, 0xFFC29032
 	);
 
 	private static final EntityRenderPipelineVariant TRANSLUCENT_CULL_NO_DEPTH_WRITE =
@@ -1513,6 +1513,28 @@ public final class Sector0VfxRenderer {
 		}
 	}
 
+	/**
+	 * Builds a right-handed tangent basis {@code (rightOut, upOut)} on a surface with outward normal
+	 * {@code (nx, ny, nz)} such that {@code rightOut × upOut == +normal} (CCW front-facing outward!).
+	 */
+	public static void computeOutwardDecalBasis(
+		float nx, float ny, float nz,
+		Vector3f rightOut,
+		Vector3f upOut
+	) {
+		Vector3f axis = new Vector3f(nx, ny, nz);
+		if (!axis.isFinite() || axis.lengthSquared() < 1e-6f) {
+			axis.set(0.0f, 1.0f, 0.0f);
+		} else {
+			axis.normalize();
+		}
+		Vector3f ref = Math.abs(axis.y) > 0.92f
+			? new Vector3f(1.0f, 0.0f, 0.0f)
+			: new Vector3f(0.0f, 1.0f, 0.0f);
+		axis.cross(ref, rightOut).normalize();
+		axis.cross(rightOut, upOut).normalize();
+	}
+
 	private void submitBulletHoleDecals(
 		PoseStack poseStack,
 		OrderedSubmitNodeCollector translucentOrder,
@@ -1556,9 +1578,7 @@ public final class Sector0VfxRenderer {
 							continue;
 						}
 						axis.set(h.nx(), h.ny(), h.nz()).normalize();
-						ref.set(Math.abs(axis.y) > 0.92f ? 1.0f : 0.0f, Math.abs(axis.y) > 0.92f ? 0.0f : 1.0f, 0.0f);
-						axis.cross(ref, right).normalize();
-						right.cross(axis, up).normalize();
+						computeOutwardDecalBasis(axis.x, axis.y, axis.z, right, up);
 						float half = h.sizeM() * 0.5f;
 						float cs = (float) Math.cos(h.rollRad()) * half;
 						float sn = (float) Math.sin(h.rollRad()) * half;

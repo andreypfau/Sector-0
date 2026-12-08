@@ -100,7 +100,8 @@ public final class WeaponOpticReticleRenderer {
 			return null;
 		}
 		Vector3f centerV = viewFromPlane.transformPosition(new Vector3f(0.0f, 0.0f, 0.0f));
-		if (!centerV.isFinite() || centerV.z >= -0.02f) {
+		// pose.pose() in renderItemInHand has world camera yaw/pitch baked in: check 3D distance from eye, NOT view Z!
+		if (!centerV.isFinite() || centerV.lengthSquared() < 0.02f * 0.02f) {
 			return null;
 		}
 		Vector3f backV = viewFromPlane.transformDirection(new Vector3f(0.0f, 0.0f, 1.0f));
@@ -167,8 +168,8 @@ public final class WeaponOpticReticleRenderer {
 		float safeSpringPitch = Float.isFinite(springPitchDeg) ? springPitchDeg : 0.0f;
 		float ads = Float.isFinite(adsProgress01) ? Math.clamp(adsProgress01, 0.0f, 1.0f) : 0.0f;
 
-		float rawX = (-safeLagYaw * 0.085f + safeSpringYaw * 0.11f) * lensR;
-		float rawY = (safeSpringPitch * 0.14f - safeLagPitch * 0.085f) * lensR;
+		float rawX = (-safeLagYaw * 0.14f + safeSpringYaw * 0.14f) * lensR;
+		float rawY = (safeSpringPitch * 0.19f - safeLagPitch * 0.14f) * lensR;
 		float maxOff = lensR * 0.65f;
 		float mag = (float) Math.hypot(rawX, rawY);
 		float offX = rawX;
@@ -184,11 +185,11 @@ public final class WeaponOpticReticleRenderer {
 		float adsOpen = adsT * adsT * (3.0f - 2.0f * adsT);
 		float disp01 = Math.clamp(mag / Math.max(maxOff, 1e-5f), 0.0f, 1.0f);
 		float innerRatio = Math.clamp(
-			(0.42f + (0.96f - 0.42f) * adsOpen) - disp01 * 0.24f,
-			0.38f,
+			(0.38f + (0.96f - 0.38f) * adsOpen) - disp01 * 0.34f,
+			0.36f,
 			0.96f
 		);
-		float alpha01 = Math.clamp(0.45f + 0.55f * (1.0f - adsOpen) + 0.35f * disp01, 0.45f, 0.98f);
+		float alpha01 = Math.clamp(0.82f + 0.18f * (1.0f - adsOpen) + 0.18f * disp01, 0.82f, 1.00f);
 		return new EyeReliefShadowParams(offX, offY, lensR * innerRatio, alpha01);
 	}
 
@@ -389,12 +390,12 @@ public final class WeaponOpticReticleRenderer {
 		// 2) Dynamic 24-segment eye-relief crescent scope shadow inside lens_rear (+0.001m toward eye to avoid z-fight)
 		Sector0ClientMod.decalAtlas().ensureUploaded();
 		Identifier whiteTex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
-		int shadowAlpha = Math.clamp(Math.round(safeShadow.alpha01() * 255.0f), 0, 252);
+		int shadowAlpha = Math.clamp(Math.round(safeShadow.alpha01() * 255.0f), 0, 255);
 		if (shadowAlpha <= 4) {
 			return;
 		}
-		final int outerShadowArgb = (shadowAlpha << 24) | 0x040507;
-		final int softZeroArgb = 0x00040507;
+		final int outerShadowArgb = (shadowAlpha << 24) | 0x020304;
+		final int softZeroArgb = 0x00020304;
 
 		collector.submitCustomGeometry(
 			poseStack,
@@ -412,7 +413,7 @@ public final class WeaponOpticReticleRenderer {
 				// Extend outer ring into octagonal ocular_rim corners (depth-tested behind opaque 3D rim -> zero leak!)
 				float outerR = radiusM * 1.14f;
 				float innerR = Math.min(safeShadow.innerClearRadiusM(), radiusM * 0.99f);
-				float softR = innerR * 0.84f;
+				float softR = innerR * 0.80f;
 				float cx = safeShadow.offXM();
 				float cy = safeShadow.offYM();
 

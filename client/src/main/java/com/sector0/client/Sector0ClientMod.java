@@ -882,7 +882,16 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				ey = muzzle[1] - vel[1] * inv * 0.48;
 				ez = muzzle[2] - vel[2] * inv * 0.48;
 			}
-			SHELL_CASING_POOL.spawnRifleCasing(ex, ey, ez, vel[0], vel[1], vel[2], isM4);
+			float shooterVx = 0.0f;
+			float shooterVy = 0.0f;
+			float shooterVz = 0.0f;
+			if (localId != Integer.MIN_VALUE && shot.shooterEntityId() == localId && client.player != null) {
+				var dm = client.player.getDeltaMovement();
+				shooterVx = (float) (dm.x * 20.0);
+				shooterVy = (float) (dm.y * 20.0);
+				shooterVz = (float) (dm.z * 20.0);
+			}
+			SHELL_CASING_POOL.spawnRifleCasing(ex, ey, ez, vel[0], vel[1], vel[2], shooterVx, shooterVy, shooterVz, isM4);
 			// Guarantee an immediate parallax-sweeping air-wake / blazing tracer streak from muzzle downrange on shot 0!
 			float shotSpd = (float) Math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
 			if (shotSpd > 25.0f) {

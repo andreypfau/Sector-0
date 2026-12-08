@@ -410,9 +410,9 @@ public final class WeaponWorldRenderer {
 
 		// Heroic MCSP/SBW foreground framing: substantial, shouldered, slightly angled inward toward crosshair,
 		// transitioning along a weighted curved ADS arc to a dead-center sight picture driven by optic eye_anchor.
-		float hipX = 0.160f;
-		float hipY = -0.156f;
-		float hipZ = -0.312f;
+		float hipX = 0.176f;
+		float hipY = -0.172f;
+		float hipZ = -0.326f;
 
 		String equippedOpticId = attachments.get(AttachSlotKind.OPTIC.index());
 		WeaponModelAssets opticAssets = (equippedOpticId != null && !equippedOpticId.isEmpty())
@@ -1648,8 +1648,16 @@ public final class WeaponWorldRenderer {
 			rightShoulder, rightFist, -16.0f, armScale, true
 		);
 
-		Vector3f leftFist = new Vector3f(leftIkM);
-		Vector3f leftShoulder = new Vector3f(leftFist.x - 0.27f, leftFist.y - 0.28f, leftFist.z + 0.34f);
+		Vector3f leftFist = new Vector3f(
+			leftIkM.x + 0.010f * adsT,
+			leftIkM.y - 0.022f * adsT,
+			leftIkM.z
+		);
+		Vector3f leftShoulder = new Vector3f(
+			leftFist.x - Mth.lerp(adsT, 0.21f, 0.14f),
+			leftFist.y - Mth.lerp(adsT, 0.31f, 0.36f),
+			leftFist.z + Mth.lerp(adsT, 0.32f, 0.26f)
+		);
 		submitFirstPersonArmBetween(
 			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
 			leftShoulder, leftFist, hasVerticalGrip ? 8.0f : 18.0f, armScale, false
