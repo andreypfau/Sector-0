@@ -27,9 +27,7 @@ use sector0_ballistics::{
 use sector0_data::ammo::{GuidanceMode, ShellDef, ShellKind};
 use sector0_data::vehicle::{BackblastDef, VehicleSpec};
 use sector0_destruct::BlockStrengthClass;
-use sector0_medical::{
-    AnatomicalHit, BodyZone, DamageCause, LifeState, resolve_anatomical_hit,
-};
+use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState, resolve_anatomical_hit};
 use sector0_protocol::limits::MAX_GUIDED_UPDATES;
 use sector0_protocol::messages::{
     BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BackblastEventMsg, BlastWaveEventMsg,
@@ -2130,7 +2128,11 @@ pub fn step_projectiles(
                                         } else {
                                             0.0
                                         },
-                                        blast_dist_m: if outcome.detach_turret { 1.0 } else { 10.0 },
+                                        blast_dist_m: if outcome.detach_turret {
+                                            1.0
+                                        } else {
+                                            10.0
+                                        },
                                         impulse,
                                     });
                                 }
@@ -2304,8 +2306,8 @@ pub fn step_projectiles(
                 } else {
                     16.0
                 };
-                let is_expl = proj.shell.kind != ShellKind::SmokeShell
-                    && proj.shell.explosive_mass_kg > 0.1;
+                let is_expl =
+                    proj.shell.kind != ShellKind::SmokeShell && proj.shell.explosive_mass_kg > 0.1;
                 med_damage.write(PlayerMedicalDamageEvent {
                     player: p_entity,
                     hit: anat_hit,
@@ -2411,83 +2413,83 @@ pub fn step_projectiles(
                 }
             }
             if let Some(vhit) = best_voxel {
-            let kind = if proj.shell.kind == ShellKind::SmokeShell {
-                spawn_smoke_shell_cloud(
-                    &mut next_ids,
-                    aux.smoke_clouds.as_deref_mut(),
-                    &mut packets,
-                    &sessions,
-                    proj.owner_vehicle_id,
-                    &proj.shell,
-                    vhit.pos,
-                );
-                ImpactKind::NonPenetration
-            } else if let Some((blast_power, max_crater_depth)) =
-                shell_explosion_params(&proj.shell)
-            {
-                emit_shell_explosion(
-                    &mut explosions,
-                    aux.map_atlas.as_deref_mut(),
-                    &mut packets,
-                    &sessions,
-                    emitted_tick,
-                    vhit.pos,
-                    seg_dir.as_vec3(),
-                    proj.seed,
-                    proj.shell.explosive_mass_kg,
-                    blast_power,
-                    proj.shell.blast_radius_m,
-                    max_crater_depth,
-                    None,
-                );
-                ImpactKind::TerrainBlast
-            } else {
-                let face = normal_to_mc_face(vhit.normal);
-                if let Some(decal_kind) = kinetic_terrain_decal_kind(&proj.shell, face) {
-                    let host_full = match (view.as_ref(), blocks.as_deref()) {
-                        (Some(dim_view), Some(blocks_ref)) => dim_view
-                            .block(BlockPos::new(vhit.voxel[0], vhit.voxel[1], vhit.voxel[2]))
-                            .ok()
-                            .is_some_and(|st| is_full_cube_decal_host(blocks_ref, st)),
-                        _ => true,
-                    };
-                    if host_full && seen_decal_faces.insert((vhit.voxel, face)) {
-                        shrapnel_decals.push(BlockDecalEntry {
-                            pos: vhit.voxel,
-                            face,
-                            kind: decal_kind,
-                        });
+                let kind = if proj.shell.kind == ShellKind::SmokeShell {
+                    spawn_smoke_shell_cloud(
+                        &mut next_ids,
+                        aux.smoke_clouds.as_deref_mut(),
+                        &mut packets,
+                        &sessions,
+                        proj.owner_vehicle_id,
+                        &proj.shell,
+                        vhit.pos,
+                    );
+                    ImpactKind::NonPenetration
+                } else if let Some((blast_power, max_crater_depth)) =
+                    shell_explosion_params(&proj.shell)
+                {
+                    emit_shell_explosion(
+                        &mut explosions,
+                        aux.map_atlas.as_deref_mut(),
+                        &mut packets,
+                        &sessions,
+                        emitted_tick,
+                        vhit.pos,
+                        seg_dir.as_vec3(),
+                        proj.seed,
+                        proj.shell.explosive_mass_kg,
+                        blast_power,
+                        proj.shell.blast_radius_m,
+                        max_crater_depth,
+                        None,
+                    );
+                    ImpactKind::TerrainBlast
+                } else {
+                    let face = normal_to_mc_face(vhit.normal);
+                    if let Some(decal_kind) = kinetic_terrain_decal_kind(&proj.shell, face) {
+                        let host_full = match (view.as_ref(), blocks.as_deref()) {
+                            (Some(dim_view), Some(blocks_ref)) => dim_view
+                                .block(BlockPos::new(vhit.voxel[0], vhit.voxel[1], vhit.voxel[2]))
+                                .ok()
+                                .is_some_and(|st| is_full_cube_decal_host(blocks_ref, st)),
+                            _ => true,
+                        };
+                        if host_full && seen_decal_faces.insert((vhit.voxel, face)) {
+                            shrapnel_decals.push(BlockDecalEntry {
+                                pos: vhit.voxel,
+                                face,
+                                kind: decal_kind,
+                            });
+                        }
                     }
-                }
-                ImpactKind::NonPenetration
-            };
-            spawn_shrapnel_fragments(
-                &mut next_ids,
-                &proj.shell,
-                proj.owner_vehicle_id,
-                vhit.pos,
-                vhit.normal,
-                None,
-                proj.seed ^ 0xF1A9_0002,
-                existing_fragments,
-                &mut spawned_fragments,
-            );
-            let voxel_tnt = external_detonation_tnt_kg(&proj.shell, kind, false);
-            broadcast_sector0(
-                &mut packets,
-                sessions.iter().copied(),
-                &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
-                    projectile_id: proj.id,
-                    pos: vhit.pos.to_array(),
-                    normal: vhit.normal.to_array(),
-                    kind,
-                    hit_vehicle_id: None,
-                    in_dir: seg_dir.as_vec3().to_array(),
-                    caliber_mm: proj.shell.caliber_mm.max(0.0),
-                    tnt_eq_kg: voxel_tnt,
-                }),
-            );
-            proj.state.alive = false;
+                    ImpactKind::NonPenetration
+                };
+                spawn_shrapnel_fragments(
+                    &mut next_ids,
+                    &proj.shell,
+                    proj.owner_vehicle_id,
+                    vhit.pos,
+                    vhit.normal,
+                    None,
+                    proj.seed ^ 0xF1A9_0002,
+                    existing_fragments,
+                    &mut spawned_fragments,
+                );
+                let voxel_tnt = external_detonation_tnt_kg(&proj.shell, kind, false);
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+                        projectile_id: proj.id,
+                        pos: vhit.pos.to_array(),
+                        normal: vhit.normal.to_array(),
+                        kind,
+                        hit_vehicle_id: None,
+                        in_dir: seg_dir.as_vec3().to_array(),
+                        caliber_mm: proj.shell.caliber_mm.max(0.0),
+                        tnt_eq_kg: voxel_tnt,
+                    }),
+                );
+                proj.state.alive = false;
             }
         }
 

@@ -330,13 +330,8 @@ impl TestServer {
             ))
             .id();
         self.app.world_mut().spawn(HostAnchorRef(anchor));
-        let snapshot = PersistedSnapshot::joining_player(
-            uuid,
-            name.into(),
-            pos,
-            Vec2::new(0.0, 0.0),
-            None,
-        );
+        let snapshot =
+            PersistedSnapshot::joining_player(uuid, name.into(), pos, Vec2::new(0.0, 0.0), None);
         let sent = self
             .app
             .world_mut()
@@ -361,10 +356,7 @@ impl TestServer {
             .app
             .world_mut()
             .resource_mut::<DimInputs>()
-            .send_control(
-                self.dim,
-                ToDim::Despawn(InboundPlayerDespawn { session }),
-            );
+            .send_control(self.dim, ToDim::Despawn(InboundPlayerDespawn { session }));
         self.ticks_all(2);
     }
 
@@ -631,7 +623,11 @@ fn inbound_session_and_commit_heals_bleed_consumes_item_and_emits_detailed_state
 
     // Light bleed healed & plaster consumed from inventory.
     let med = server.dim_world().get::<PlayerMedical>(alice).unwrap();
-    assert!(!med.0.zone(BodyZone::RightArm).has_wound(WoundKind::LightBleed));
+    assert!(
+        !med.0
+            .zone(BodyZone::RightArm)
+            .has_wound(WoundKind::LightBleed)
+    );
     assert!(
         server.find_med_slot(alice, ITEM_ID_FIELD_PLASTER).is_none(),
         "single-charge field_plaster must be removed after commit"
@@ -849,21 +845,34 @@ fn respawn_after_3s_resets_medical_and_postmortem_corpse_crush_leaves_live_playe
     server.ticks_all(2);
 
     assert_eq!(
-        server.dim_world().get::<PlayerMedical>(alice).unwrap().0.life_state,
+        server
+            .dim_world()
+            .get::<PlayerMedical>(alice)
+            .unwrap()
+            .0
+            .life_state,
         LifeState::Dead
     );
     let corpse_count = {
         let world = server.dim_world();
         world.query::<&PlayerCorpseEntity>().iter(world).count()
     };
-    assert_eq!(corpse_count, 1, "death must spawn a tracked PlayerCorpseEntity");
+    assert_eq!(
+        corpse_count, 1,
+        "death must spawn a tracked PlayerCorpseEntity"
+    );
 
     // Advance 1.5 s (30 ticks) -> early respawn request MUST be rejected!
     server.ticks_all(30);
     server.send_sector0(alice_sess, &ClientMessage::MedicalRespawnRequest);
     server.ticks_all(2);
     assert_eq!(
-        server.dim_world().get::<PlayerMedical>(alice).unwrap().0.life_state,
+        server
+            .dim_world()
+            .get::<PlayerMedical>(alice)
+            .unwrap()
+            .0
+            .life_state,
         LifeState::Dead,
         "respawn must be rejected before 3.0 s"
     );
@@ -927,7 +936,12 @@ fn fall_damage_over_8_5_mps_fractures_legs_and_sprinting_blacked_leg_drains_hp()
         server.ticks_all(1);
     }
 
-    let after_fall = server.dim_world().get::<PlayerMedical>(alice).unwrap().0.clone();
+    let after_fall = server
+        .dim_world()
+        .get::<PlayerMedical>(alice)
+        .unwrap()
+        .0
+        .clone();
     assert!(
         after_fall.zone(BodyZone::LeftLeg).fractured
             || after_fall.zone(BodyZone::RightLeg).fractured,
@@ -944,7 +958,12 @@ fn fall_damage_over_8_5_mps_fractures_legs_and_sprinting_blacked_leg_drains_hp()
         med.0.meta.painkiller_strength = 0.9;
         med.0.recompute_modifiers();
     }
-    let hp_before_sprint = server.dim_world().get::<PlayerMedical>(alice).unwrap().0.total_hp();
+    let hp_before_sprint = server
+        .dim_world()
+        .get::<PlayerMedical>(alice)
+        .unwrap()
+        .0
+        .total_hp();
     for step in 1..=20 {
         {
             let world = server.dim_world();
@@ -954,7 +973,12 @@ fn fall_damage_over_8_5_mps_fractures_legs_and_sprinting_blacked_leg_drains_hp()
         }
         server.ticks_all(1);
     }
-    let hp_after_sprint = server.dim_world().get::<PlayerMedical>(alice).unwrap().0.total_hp();
+    let hp_after_sprint = server
+        .dim_world()
+        .get::<PlayerMedical>(alice)
+        .unwrap()
+        .0
+        .total_hp();
     assert!(
         hp_after_sprint < hp_before_sprint - 1.0,
         "sprinting on blacked 0 HP leg must drain body HP (before={hp_before_sprint}, after={hp_after_sprint})"

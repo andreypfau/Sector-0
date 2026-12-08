@@ -1481,15 +1481,15 @@ fn ground_deployed_battery_pickup_and_carried_disables_on_stow_or_downed() {
         1
     );
 
-    server
-        .dim_world()
-        .write_message(sector0_server::medical_plugin::PlayerMedicalDamageEvent::simple(
+    server.dim_world().write_message(
+        sector0_server::medical_plugin::PlayerMedicalDamageEvent::simple(
             player,
             sector0_medical::BodyZone::Thorax,
             85.0,
             sector0_medical::DamageCause::Ballistic,
             [0.0; 3],
-        ));
+        ),
+    );
     server.ticks_all(2);
     assert!(
         matches!(

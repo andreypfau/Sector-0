@@ -227,14 +227,7 @@ fn stomach_zero_hp_overflow_is_1_5x_and_limb_is_0_7x() {
 fn strict_dismemberment_threshold_for_living_downed_and_postmortem() {
     // 12.7 mm bullet lethal hit (< 30 mm, overkill < 5.0) -> IntactRagdoll.
     assert_eq!(
-        classify_unified_dismemberment(
-            BodyZone::Head,
-            2.8,
-            DamageCause::Ballistic,
-            12.7,
-            0.0,
-            0.0
-        ),
+        classify_unified_dismemberment(BodyZone::Head, 2.8, DamageCause::Ballistic, 12.7, 0.0, 0.0),
         DismembermentKind::IntactRagdoll
     );
     // 30 mm cannon direct hit -> ZoneDestroyed.
@@ -263,26 +256,12 @@ fn strict_dismemberment_threshold_for_living_downed_and_postmortem() {
     );
     // Point-blank blast epicenter (>= 600 kPa, dist <= 3.5 m) -> FullBlastScatter.
     assert_eq!(
-        classify_unified_dismemberment(
-            BodyZone::Thorax,
-            1.5,
-            DamageCause::Blast,
-            0.0,
-            620.0,
-            2.5
-        ),
+        classify_unified_dismemberment(BodyZone::Thorax, 1.5, DamageCause::Blast, 0.0, 620.0, 2.5),
         DismembermentKind::FullBlastScatter
     );
     // Distant blast (> 3.5 m) -> IntactRagdoll.
     assert_eq!(
-        classify_unified_dismemberment(
-            BodyZone::Thorax,
-            1.5,
-            DamageCause::Blast,
-            0.0,
-            620.0,
-            5.0
-        ),
+        classify_unified_dismemberment(BodyZone::Thorax, 1.5, DamageCause::Blast, 0.0, 620.0, 5.0),
         DismembermentKind::IntactRagdoll
     );
     // Post-mortem crush on already-Dead state still reports Crushed.
@@ -361,7 +340,16 @@ fn shrapnel_creates_lodged_shrapnel_and_bleed_wounds() {
         surface_u: 0.4,
         surface_v: 0.6,
     };
-    apply_anatomical_damage(&mut state, hit, 24.0, DamageCause::Shrapnel, 0.0, 0.0, 0.0, 0.2);
+    apply_anatomical_damage(
+        &mut state,
+        hit,
+        24.0,
+        DamageCause::Shrapnel,
+        0.0,
+        0.0,
+        0.0,
+        0.2,
+    );
     let arm = state.zone(BodyZone::RightArm);
     assert!(arm.has_wound(WoundKind::HeavyBleed) || arm.has_wound(WoundKind::LightBleed));
     assert!(arm.has_wound(WoundKind::LodgedShrapnel));

@@ -381,7 +381,11 @@ pub fn apply_blister_pills(state: &mut PlayerMedicalState, drug: BlisterDrug, pi
                 1 => (95.0, 6.0, 0.16),
                 2 => (185.0, 12.0, 0.34),
                 3 => (230.0, 20.0, 0.58),
-                extra => (250.0, 20.0 + f32::from(extra - 3) * 8.0, 0.58 + f32::from(extra - 3) * 0.24),
+                extra => (
+                    250.0,
+                    20.0 + f32::from(extra - 3) * 8.0,
+                    0.58 + f32::from(extra - 3) * 0.24,
+                ),
             };
             state.meta.painkiller_s = (state.meta.painkiller_s + dur).min(360.0);
             state.meta.painkiller_strength = state.meta.painkiller_strength.max(0.78);

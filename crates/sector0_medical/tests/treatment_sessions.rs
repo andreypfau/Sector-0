@@ -98,8 +98,15 @@ fn heavy_bleed_limb_requires_tourniquet_while_head_torso_uses_tamponade() {
         }
     }
     assert!(completed);
-    assert!(!target.zone(BodyZone::Thorax).has_wound(WoundKind::HeavyBleed));
-    assert_ne!(target.zone(BodyZone::Thorax).dressings_mask & DRESS_TAMPONADE, 0);
+    assert!(
+        !target
+            .zone(BodyZone::Thorax)
+            .has_wound(WoundKind::HeavyBleed)
+    );
+    assert_ne!(
+        target.zone(BodyZone::Thorax).dressings_mask & DRESS_TAMPONADE,
+        0
+    );
 
     // Limb HeavyBleed succeeds with TourniquetCat (ratchet turns + lock).
     let t_sess = ledger
@@ -143,9 +150,19 @@ fn heavy_bleed_limb_requires_tourniquet_while_head_torso_uses_tamponade() {
             t_now,
         )
         .expect("lock");
-    assert!(matches!(done, SessionCommitOutcome::Completed { consume_charges: 1 }));
-    assert!(!target.zone(BodyZone::LeftLeg).has_wound(WoundKind::HeavyBleed));
-    assert_ne!(target.zone(BodyZone::LeftLeg).dressings_mask & DRESS_TOURNIQUET, 0);
+    assert!(matches!(
+        done,
+        SessionCommitOutcome::Completed { consume_charges: 1 }
+    ));
+    assert!(
+        !target
+            .zone(BodyZone::LeftLeg)
+            .has_wound(WoundKind::HeavyBleed)
+    );
+    assert_ne!(
+        target.zone(BodyZone::LeftLeg).dressings_mask & DRESS_TOURNIQUET,
+        0
+    );
 }
 
 #[test]
@@ -247,7 +264,12 @@ fn cms_extracts_shrapnel_then_staples_and_reduces_max_hp_cap() {
     let medic = PlayerMedicalState::default();
     let mut target = PlayerMedicalState::default();
     target.zone_mut(BodyZone::RightArm).hp = 0.0;
-    let shard_id = add_wound(&mut target, BodyZone::RightArm, WoundKind::LodgedShrapnel, 0.7);
+    let shard_id = add_wound(
+        &mut target,
+        BodyZone::RightArm,
+        WoundKind::LodgedShrapnel,
+        0.7,
+    );
 
     let sess = ledger
         .start_session(
@@ -291,7 +313,11 @@ fn cms_extracts_shrapnel_then_staples_and_reduces_max_hp_cap() {
             now,
         )
         .expect("shrapnel extraction");
-    assert!(!target.zone(BodyZone::RightArm).has_wound(WoundKind::LodgedShrapnel));
+    assert!(
+        !target
+            .zone(BodyZone::RightArm)
+            .has_wound(WoundKind::LodgedShrapnel)
+    );
 
     let mut finished = false;
     for step in 2..=sess.required_steps {
@@ -314,7 +340,10 @@ fn cms_extracts_shrapnel_then_staples_and_reduces_max_hp_cap() {
     assert!(finished);
     assert!((target.zone(BodyZone::RightArm).hp - 1.0).abs() < 1e-3);
     assert!((target.zone(BodyZone::RightArm).max_hp - 39.0).abs() < 0.05);
-    assert_ne!(target.zone(BodyZone::RightArm).dressings_mask & DRESS_STAPLES, 0);
+    assert_ne!(
+        target.zone(BodyZone::RightArm).dressings_mask & DRESS_STAPLES,
+        0
+    );
 
     // Second CMS on same blacked arm degrades max_hp to 80% of 39.0 = 31.2.
     target.zone_mut(BodyZone::RightArm).hp = 0.0;
@@ -464,11 +493,27 @@ fn anti_speedhack_and_forged_params_rejected() {
         )
         .expect("blister start");
     assert_eq!(
-        ledger.commit_step(sb.session_id, 1, &mut target, StepCommitKind::BlisterTake, 1, 0, 12.5),
+        ledger.commit_step(
+            sb.session_id,
+            1,
+            &mut target,
+            StepCommitKind::BlisterTake,
+            1,
+            0,
+            12.5
+        ),
         Err(SessionRejectReason::InvalidItemOrTarget)
     );
     assert_eq!(
-        ledger.commit_step(sb.session_id, 1, &mut target, StepCommitKind::BlisterTake, 1, 7, 12.5),
+        ledger.commit_step(
+            sb.session_id,
+            1,
+            &mut target,
+            StepCommitKind::BlisterTake,
+            1,
+            7,
+            12.5
+        ),
         Err(SessionRejectReason::InvalidItemOrTarget)
     );
     ledger.cancel_session(sb.session_id, 1);
@@ -488,7 +533,15 @@ fn anti_speedhack_and_forged_params_rejected() {
         )
         .expect("syringe start");
     assert_eq!(
-        ledger.commit_step(ss.session_id, 1, &mut target, StepCommitKind::SyringeInject, 1, 33, 14.5),
+        ledger.commit_step(
+            ss.session_id,
+            1,
+            &mut target,
+            StepCommitKind::SyringeInject,
+            1,
+            33,
+            14.5
+        ),
         Err(SessionRejectReason::InvalidItemOrTarget)
     );
 }
@@ -522,7 +575,15 @@ fn target_dying_mid_session_cancels_active_session() {
     let cancelled = ledger.cancel_sessions_for_target(TargetRef::AllyPlayer(6));
     assert_eq!(cancelled, vec![(s.session_id, 5)]);
     assert_eq!(
-        ledger.commit_step(s.session_id, 5, &mut ally, StepCommitKind::IfakReviveTick, 1, 0, 1.0),
+        ledger.commit_step(
+            s.session_id,
+            5,
+            &mut ally,
+            StepCommitKind::IfakReviveTick,
+            1,
+            0,
+            1.0
+        ),
         Err(SessionRejectReason::InvalidItemOrTarget)
     );
 }

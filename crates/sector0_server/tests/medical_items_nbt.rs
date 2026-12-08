@@ -76,8 +76,8 @@ fn all_16_items_have_canonical_ids_proxy_kinds_and_initial_charges() {
 #[test]
 fn survival_charge_decrement_replaces_stack_and_clears_on_zero() {
     // Consuming 2 pills from 6 leaves 4 remaining (keep stack).
-    let after_pills = compute_charge_consumption(ITEM_ID_ANALGIN_BLISTER, 6, 2)
-        .expect("2 of 6 pills valid");
+    let after_pills =
+        compute_charge_consumption(ITEM_ID_ANALGIN_BLISTER, 6, 2).expect("2 of 6 pills valid");
     assert_eq!(after_pills, Some(4));
 
     // Consuming final 25 (0.25 ml) from adrenaline_syringe clears stack to None.
@@ -86,13 +86,13 @@ fn survival_charge_decrement_replaces_stack_and_clears_on_zero() {
     assert_eq!(after_syringe, None);
 
     // Consuming final sip from canteen_water leaves 0 charges (kept refillable, NOT destroyed).
-    let after_canteen = compute_charge_consumption(ITEM_ID_CANTEEN_WATER, 1, 1)
-        .expect("final canteen sip valid");
+    let after_canteen =
+        compute_charge_consumption(ITEM_ID_CANTEEN_WATER, 1, 1).expect("final canteen sip valid");
     assert_eq!(after_canteen, Some(0));
 
     // Consuming final 15 HP from IFAK clears stack to None.
-    let after_ifak = compute_charge_consumption(ITEM_ID_IFAK_MEDKIT, 15, 15)
-        .expect("final 15 HP valid");
+    let after_ifak =
+        compute_charge_consumption(ITEM_ID_IFAK_MEDKIT, 15, 15).expect("final 15 HP valid");
     assert_eq!(after_ifak, None);
 }
 

@@ -3590,25 +3590,30 @@ fn ragdoll_npc_zone_diverse_shooting_and_track_runover_deaths() {
     );
 
     // 4) 7.62mm stomach vs leg shots produce distinct fall directions on DeadIntact!
+    // Under the unified Tarkov 440 HP anatomical model, limb/stomach hits require sustained bursts to kill.
     let mut stomach_victim = RagdollNpc::new(901, glam::DVec3::new(0.0, ground_y, 0.0), 0.0);
     let mut leg_victim = RagdollNpc::new(902, glam::DVec3::new(0.0, ground_y, 0.0), 0.0);
-    for _ in 0..4 {
-        sector0_server::npc_plugin::apply_projectile_hit_to_npc(
-            &mut stomach_victim,
-            &coax_762,
-            glam::DVec3::new(0.0, ground_y + 0.85, 0.0),
-            glam::DVec3::new(0.0, 0.0, -1.0),
-            830.0,
-            8001,
-        );
-        sector0_server::npc_plugin::apply_projectile_hit_to_npc(
-            &mut leg_victim,
-            &coax_762,
-            glam::DVec3::new(0.18, ground_y + 0.35, 0.0),
-            glam::DVec3::new(0.0, 0.0, -1.0),
-            830.0,
-            8001,
-        );
+    for _ in 0..16 {
+        if stomach_victim.posture != NpcPosture::DeadIntact {
+            sector0_server::npc_plugin::apply_projectile_hit_to_npc(
+                &mut stomach_victim,
+                &coax_762,
+                glam::DVec3::new(0.0, ground_y + 0.85, 0.0),
+                glam::DVec3::new(0.0, 0.0, -1.0),
+                830.0,
+                8001,
+            );
+        }
+        if leg_victim.posture != NpcPosture::DeadIntact {
+            sector0_server::npc_plugin::apply_projectile_hit_to_npc(
+                &mut leg_victim,
+                &coax_762,
+                glam::DVec3::new(0.18, ground_y + 0.35, 0.0),
+                glam::DVec3::new(0.0, 0.0, -1.0),
+                830.0,
+                8001,
+            );
+        }
     }
     assert_eq!(stomach_victim.posture, NpcPosture::DeadIntact);
     assert_eq!(leg_victim.posture, NpcPosture::DeadIntact);
@@ -7333,13 +7338,15 @@ fn creative_player_survives_direct_explosion_while_receiving_blast_wave() {
         dir: glam::DVec3::new(0.0, -1.0, 0.0),
         seed: 4242,
     });
-    server.dim_world().write_message(PlayerMedicalDamageEvent::simple(
-        player_ent,
-        BodyZone::Thorax,
-        120.0,
-        sector0_medical::DamageCause::Blast,
-        [0.0, 5.0, 0.0],
-    ));
+    server
+        .dim_world()
+        .write_message(PlayerMedicalDamageEvent::simple(
+            player_ent,
+            BodyZone::Thorax,
+            120.0,
+            sector0_medical::DamageCause::Blast,
+            [0.0, 5.0, 0.0],
+        ));
 
     let msgs = decode_sector0_packets(&server.ticks_all(8));
     let got_blast_wave = msgs.iter().any(|m| {

@@ -1,6 +1,4 @@
-use crate::damage::{
-    AnatomicalHit, DamageCause, MedicalDamageOutcome, apply_anatomical_damage,
-};
+use crate::damage::{AnatomicalHit, DamageCause, MedicalDamageOutcome, apply_anatomical_damage};
 use crate::zones::{BodyZone, PlayerMedicalState};
 
 /// Future body-armor plate or helmet zone specification (GOST / NIJ class `1..6`).

@@ -564,9 +564,21 @@ pub fn apply_postmortem_corpse_damage(
 
 fn sanitize_impulse(v: [f32; 3]) -> [f32; 3] {
     [
-        if v[0].is_finite() { v[0].clamp(-25.0, 25.0) } else { 0.0 },
-        if v[1].is_finite() { v[1].clamp(-25.0, 25.0) } else { 0.0 },
-        if v[2].is_finite() { v[2].clamp(-25.0, 25.0) } else { 0.0 },
+        if v[0].is_finite() {
+            v[0].clamp(-25.0, 25.0)
+        } else {
+            0.0
+        },
+        if v[1].is_finite() {
+            v[1].clamp(-25.0, 25.0)
+        } else {
+            0.0
+        },
+        if v[2].is_finite() {
+            v[2].clamp(-25.0, 25.0)
+        } else {
+            0.0
+        },
     ]
 }
 
@@ -581,10 +593,7 @@ fn reject_reason_to_ack(reason: SessionRejectReason) -> u8 {
     }
 }
 
-fn anim_kind_for_session(
-    target: TargetRef,
-    item: sector0_medical::MedItemKind,
-) -> u8 {
+fn anim_kind_for_session(target: TargetRef, item: sector0_medical::MedItemKind) -> u8 {
     if !target.is_self() {
         return ANIM_TREAT_ALLY_KNEEL;
     }
@@ -835,7 +844,8 @@ fn process_medical_client_packets(
                                     }
                                 }
                                 TargetRef::RagdollNpc(nid) => {
-                                    if let Some((_, npc)) = npcs.iter().find(|(_, n)| n.npc_id == nid)
+                                    if let Some((_, npc)) =
+                                        npcs.iter().find(|(_, n)| n.npc_id == nid)
                                         && (glam::DVec3::new(
                                             sender_pos.x,
                                             sender_pos.y,
@@ -1140,8 +1150,18 @@ fn process_medical_client_packets(
                 if active_sess.medic_id != sender_net_id {
                     continue;
                 }
-                let Ok((_, _, sender_gm, sender_tf, _, _, sender_med, sender_posture, sender_occ, sender_slots)) =
-                    players.get(sender_entity)
+                let Ok((
+                    _,
+                    _,
+                    sender_gm,
+                    sender_tf,
+                    _,
+                    _,
+                    sender_med,
+                    sender_posture,
+                    sender_occ,
+                    sender_slots,
+                )) = players.get(sender_entity)
                 else {
                     continue;
                 };
@@ -1310,7 +1330,9 @@ fn process_medical_client_packets(
                 match res {
                     Ok(outcome) => {
                         let charges_needed = match outcome {
-                            SessionCommitOutcome::StepProgress { consume_charges, .. }
+                            SessionCommitOutcome::StepProgress {
+                                consume_charges, ..
+                            }
                             | SessionCommitOutcome::Completed { consume_charges } => {
                                 consume_charges
                             }
@@ -1931,11 +1953,7 @@ pub(crate) fn step_medical_simulation(
     let expired_visual_ids: Vec<u32> = runtime
         .peer_visuals
         .iter()
-        .filter_map(|(&nid, e)| {
-            e.expires_at_s
-                .filter(|&t| now_s >= t)
-                .map(|_| nid)
-        })
+        .filter_map(|(&nid, e)| e.expires_at_s.filter(|&t| now_s >= t).map(|_| nid))
         .collect();
     for nid in expired_visual_ids {
         if runtime.clear_peer_visual(nid)
@@ -1948,8 +1966,17 @@ pub(crate) fn step_medical_simulation(
 
     // 1) Process incoming anatomical damage events.
     for ev in events.read() {
-        let Ok((entity, owner, gm, mut transform, mut last_pos, mut kin, mut med, mut posture, occupant)) =
-            players.get_mut(ev.player)
+        let Ok((
+            entity,
+            owner,
+            gm,
+            mut transform,
+            mut last_pos,
+            mut kin,
+            mut med,
+            mut posture,
+            occupant,
+        )) = players.get_mut(ev.player)
         else {
             continue;
         };
@@ -2115,62 +2142,73 @@ pub(crate) fn step_medical_simulation(
 
         // Track fall impact & horizontal sprint activity when unseated and alive.
         let mut activity = ActivityLevel::Idle;
-        if let Some(prev_pos) = kin.prev_sim_pos
-            && occupant.is_none()
-            && med.0.life_state == LifeState::Alive
-        {
-            let dy = transform.translation.y - prev_pos.y;
-            let vy_mps = (dy / f64::from(dt)) as f32;
-            if vy_mps < -0.5 {
-                kin.peak_fall_speed_mps = kin.peak_fall_speed_mps.max(-vy_mps);
-            } else if kin.peak_fall_speed_mps > FALL_DAMAGE_MIN_MPS {
-                let impact_mps = kin.peak_fall_speed_mps.min(45.0);
-                kin.peak_fall_speed_mps = 0.0;
-                let total_fall_dmg = (impact_mps - FALL_DAMAGE_MIN_MPS) * 9.5 + 16.0;
-                let half = total_fall_dmg * 0.5;
-                let _ = apply_anatomical_damage(
-                    &mut med.0,
-                    AnatomicalHit::default_for(BodyZone::LeftLeg),
-                    half,
-                    DamageCause::Fall,
-                    0.0,
-                    0.0,
-                    100.0,
-                    0.15,
-                );
-                let _ = apply_anatomical_damage(
-                    &mut med.0,
-                    AnatomicalHit::default_for(BodyZone::RightLeg),
-                    half,
-                    DamageCause::Fall,
-                    0.0,
-                    0.0,
-                    100.0,
-                    0.15,
-                );
-                if !dirty_players.contains(&entity) {
-                    dirty_players.push(entity);
+        if occupant.is_some() {
+            kin.peak_fall_speed_mps = 0.0;
+            kin.prev_sim_pos = None;
+        } else {
+            if let Some(prev_pos) = kin.prev_sim_pos
+                && med.0.life_state == LifeState::Alive
+            {
+                let dx = transform.translation.x - prev_pos.x;
+                let dy = transform.translation.y - prev_pos.y;
+                let dz = transform.translation.z - prev_pos.z;
+                let horiz_dist = (dx * dx + dz * dz).sqrt();
+                if horiz_dist > 3.5 {
+                    // Teleport / server warp: reset fall tracking rather than applying bogus fall damage.
+                    kin.peak_fall_speed_mps = 0.0;
+                } else {
+                    let vy_mps = (dy / f64::from(dt)) as f32;
+                    if vy_mps < -0.5 {
+                        kin.peak_fall_speed_mps = kin.peak_fall_speed_mps.max(-vy_mps);
+                    } else if kin.peak_fall_speed_mps > FALL_DAMAGE_MIN_MPS {
+                        let impact_mps = kin.peak_fall_speed_mps.min(45.0);
+                        kin.peak_fall_speed_mps = 0.0;
+                        let total_fall_dmg = (impact_mps - FALL_DAMAGE_MIN_MPS) * 9.5 + 16.0;
+                        let half = total_fall_dmg * 0.5;
+                        let _ = apply_anatomical_damage(
+                            &mut med.0,
+                            AnatomicalHit::default_for(BodyZone::LeftLeg),
+                            half,
+                            DamageCause::Fall,
+                            0.0,
+                            0.0,
+                            100.0,
+                            0.15,
+                        );
+                        let _ = apply_anatomical_damage(
+                            &mut med.0,
+                            AnatomicalHit::default_for(BodyZone::RightLeg),
+                            half,
+                            DamageCause::Fall,
+                            0.0,
+                            0.0,
+                            100.0,
+                            0.15,
+                        );
+                        if !dirty_players.contains(&entity) {
+                            dirty_players.push(entity);
+                        }
+                    } else {
+                        kin.peak_fall_speed_mps = 0.0;
+                    }
+
+                    let horiz_mps = horiz_dist / f64::from(dt);
+                    if horiz_mps >= SPRINT_DETECT_SPEED_MPS {
+                        activity = ActivityLevel::Sprint;
+                        if apply_blacked_leg_sprint_tick(&mut med.0, dt)
+                            && !dirty_players.contains(&entity)
+                        {
+                            dirty_players.push(entity);
+                        }
+                    } else if horiz_mps >= WALK_DETECT_SPEED_MPS {
+                        activity = ActivityLevel::Walk;
+                    }
                 }
             } else {
                 kin.peak_fall_speed_mps = 0.0;
             }
-
-            let dx = transform.translation.x - prev_pos.x;
-            let dz = transform.translation.z - prev_pos.z;
-            let horiz_mps = (dx * dx + dz * dz).sqrt() / f64::from(dt);
-            if horiz_mps >= SPRINT_DETECT_SPEED_MPS {
-                activity = ActivityLevel::Sprint;
-                if apply_blacked_leg_sprint_tick(&mut med.0, dt) && !dirty_players.contains(&entity)
-                {
-                    dirty_players.push(entity);
-                }
-            } else if horiz_mps >= WALK_DETECT_SPEED_MPS {
-                activity = ActivityLevel::Walk;
-            }
-        } else {
-            kin.peak_fall_speed_mps = 0.0;
+            kin.prev_sim_pos = Some(transform.translation);
         }
-        kin.prev_sim_pos = Some(transform.translation);
 
         // Advance KnockedDown -> GettingUp -> Normal posture state machine.
         match *posture {
@@ -2466,7 +2504,9 @@ pub(crate) fn step_medical_simulation(
     }
 
     // 5) Broadcast updated `MedicalState (0x0A)`, owner-only `MedicalDetailedState (0x28)`, and `PeerMedicalVisualSync (0x2B)`.
-    let periodic_sync = runtime.sync_tick.is_multiple_of(DETAILED_PERIODIC_SYNC_TICKS);
+    let periodic_sync = runtime
+        .sync_tick
+        .is_multiple_of(DETAILED_PERIODIC_SYNC_TICKS);
     for (entity, owner, gm, _, _, kin, med, posture, _) in &players {
         let is_dirty = dirty_players.contains(&entity);
         let net_id = player_network_id(owner.0) as u32;
@@ -2494,12 +2534,8 @@ pub(crate) fn step_medical_simulation(
     for entity in dirty_visuals {
         if let Ok((_, owner, _, tf, _, _, med, posture, _)) = players.get(entity) {
             let net_id = player_network_id(owner.0) as u32;
-            let vis = build_peer_visual_msg(
-                net_id,
-                &med.0,
-                *posture,
-                runtime.peer_visuals.get(&net_id),
-            );
+            let vis =
+                build_peer_visual_msg(net_id, &med.0, *posture, runtime.peer_visuals.get(&net_id));
             broadcast_peer_visual_within_range(&mut packets, tf.translation, &peer_positions, &vis);
         }
     }

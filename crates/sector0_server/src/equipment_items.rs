@@ -257,10 +257,13 @@ pub fn replace_slot_stack(
                 source,
                 serial: next_request_serial(),
             };
+            commands.entity(player).request(Request::new(id).set(
+                slot_ref,
+                Some(spawned),
+                count.max(1),
+            ));
             commands
-                .entity(player)
-                .request(Request::new(id).set(slot_ref, Some(spawned), count.max(1)));
-            commands.queue(move |world: &mut World| despawn_if_rejected(world, player, spawned, id));
+                .queue(move |world: &mut World| despawn_if_rejected(world, player, spawned, id));
             true
         }
         None => {

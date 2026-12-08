@@ -261,7 +261,8 @@ fn build_medical_template(
     nbt.put_int(SECTOR0_MED_CHARGES_KEY, i32::from(clamped_charges));
     nbt.put_int(SECTOR0_MED_MAX_CHARGES_KEY, i32::from(max_charges));
     if let Some(default_mask) = default_blister_mask(item_id) {
-        let mask = blister_mask.unwrap_or_else(|| mask_for_charge_count(default_mask, clamped_charges));
+        let mask =
+            blister_mask.unwrap_or_else(|| mask_for_charge_count(default_mask, clamped_charges));
         nbt.put_byte(SECTOR0_BLISTER_MASK_KEY, mask as i8);
     }
     let max_stack = medical_item_max_stack(item_id);
@@ -319,7 +320,9 @@ pub fn build_medical_or_provision_stack_with_details(
 }
 
 /// Reads `(canonical_id, current_charges, max_charges)` from a stack's `CustomData`.
-pub fn read_medical_charges_from_custom_data(data: &CustomData) -> Option<(&'static str, u16, u16)> {
+pub fn read_medical_charges_from_custom_data(
+    data: &CustomData,
+) -> Option<(&'static str, u16, u16)> {
     let id = data
         .0
         .get_string(SECTOR0_ITEM_TAG_KEY)
@@ -435,7 +438,8 @@ pub fn consume_slot_charges(
     let Ok(data) = custom_data.get(stack_ent) else {
         return false;
     };
-    let Some((item_id, current_charges, _max_charges)) = read_medical_charges_from_custom_data(data)
+    let Some((item_id, current_charges, _max_charges)) =
+        read_medical_charges_from_custom_data(data)
     else {
         return false;
     };

@@ -87,28 +87,28 @@ pub fn resolve_anatomical_hit(
 
     let (zone, seg_min_y, seg_max_y, seg_center_x, seg_half_w): (BodyZone, f32, f32, f32, f32) =
         if local_y >= 1.42 {
-        (BodyZone::Head, 1.42, 1.88, 0.0, 0.24)
-    } else if local_y >= 1.00 {
-        if local_x <= -0.21 {
-            (BodyZone::LeftArm, 0.72, 1.42, -0.34, 0.14)
-        } else if local_x >= 0.21 {
-            (BodyZone::RightArm, 0.72, 1.42, 0.34, 0.14)
+            (BodyZone::Head, 1.42, 1.88, 0.0, 0.24)
+        } else if local_y >= 1.00 {
+            if local_x <= -0.21 {
+                (BodyZone::LeftArm, 0.72, 1.42, -0.34, 0.14)
+            } else if local_x >= 0.21 {
+                (BodyZone::RightArm, 0.72, 1.42, 0.34, 0.14)
+            } else {
+                (BodyZone::Thorax, 1.00, 1.42, 0.0, 0.22)
+            }
+        } else if local_y >= 0.72 {
+            if local_x <= -0.22 {
+                (BodyZone::LeftArm, 0.72, 1.42, -0.34, 0.14)
+            } else if local_x >= 0.22 {
+                (BodyZone::RightArm, 0.72, 1.42, 0.34, 0.14)
+            } else {
+                (BodyZone::Stomach, 0.72, 1.00, 0.0, 0.22)
+            }
+        } else if local_x < 0.0 {
+            (BodyZone::LeftLeg, 0.0, 0.72, -0.13, 0.14)
         } else {
-            (BodyZone::Thorax, 1.00, 1.42, 0.0, 0.22)
-        }
-    } else if local_y >= 0.72 {
-        if local_x <= -0.22 {
-            (BodyZone::LeftArm, 0.72, 1.42, -0.34, 0.14)
-        } else if local_x >= 0.22 {
-            (BodyZone::RightArm, 0.72, 1.42, 0.34, 0.14)
-        } else {
-            (BodyZone::Stomach, 0.72, 1.00, 0.0, 0.22)
-        }
-    } else if local_x < 0.0 {
-        (BodyZone::LeftLeg, 0.0, 0.72, -0.13, 0.14)
-    } else {
-        (BodyZone::RightLeg, 0.0, 0.72, 0.13, 0.14)
-    };
+            (BodyZone::RightLeg, 0.0, 0.72, 0.13, 0.14)
+        };
 
     let (dir_x, dir_fwd) = if incoming_dir.iter().all(|v| v.is_finite()) {
         (
@@ -183,7 +183,9 @@ pub fn classify_unified_dismemberment(
     if cause == DamageCause::TrackCrush {
         return DismembermentKind::Crushed;
     }
-    if (cause == DamageCause::Blast && op >= DISMEMBER_OVERPRESSURE_KPA && dist <= DISMEMBER_BLAST_DIST_M)
+    if (cause == DamageCause::Blast
+        && op >= DISMEMBER_OVERPRESSURE_KPA
+        && dist <= DISMEMBER_BLAST_DIST_M)
         || (cause == DamageCause::VehicleInterior && ok >= OVERKILL_EXPLOSIVE_SCATTER)
     {
         return DismembermentKind::FullBlastScatter;

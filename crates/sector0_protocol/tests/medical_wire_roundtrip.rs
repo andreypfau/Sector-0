@@ -81,7 +81,10 @@ fn roundtrips_all_medical_client_messages_0x28_to_0x2c() {
 
 #[test]
 fn roundtrips_all_medical_server_messages_0x28_to_0x2c_and_crushed_dismember() {
-    assert_eq!(DismembermentKind::try_from(3), Ok(DismembermentKind::Crushed));
+    assert_eq!(
+        DismembermentKind::try_from(3),
+        Ok(DismembermentKind::Crushed)
+    );
 
     let detailed = ServerMessage::MedicalDetailedState(MedicalDetailedStateMsg {
         entity_id: 7,
@@ -175,7 +178,10 @@ fn rejects_malformed_tags_oversized_wounds_and_non_finite_floats() {
     });
     assert!(matches!(
         encode_client(&bad_req),
-        Err(ProtocolError::LimitExceeded { field: "item_id", .. })
+        Err(ProtocolError::LimitExceeded {
+            field: "item_id",
+            ..
+        })
     ));
 
     // Invalid action tag (> 3)
@@ -190,7 +196,10 @@ fn rejects_malformed_tags_oversized_wounds_and_non_finite_floats() {
     });
     assert!(matches!(
         encode_client(&bad_tag),
-        Err(ProtocolError::InvalidTag { field: "action", value: 9 })
+        Err(ProtocolError::InvalidTag {
+            field: "action",
+            value: 9
+        })
     ));
 
     // Too many wounds (> 4) and NaN float rejected
@@ -216,7 +225,10 @@ fn rejects_malformed_tags_oversized_wounds_and_non_finite_floats() {
     });
     assert!(matches!(
         encode_server(&bad_snap),
-        Err(ProtocolError::LimitExceeded { field: "wounds", .. })
+        Err(ProtocolError::LimitExceeded {
+            field: "wounds",
+            ..
+        })
     ));
 
     let bad_nan = ServerMessage::MedicalInspectSnapshot(MedicalInspectSnapshotMsg {
@@ -237,17 +249,21 @@ fn rejects_malformed_tags_oversized_wounds_and_non_finite_floats() {
     let respawn = encode_client(&ClientMessage::MedicalRespawnRequest).expect("respawn");
     assert_eq!(respawn, [0x00, 0x02, 0x2C]);
 
-    let commit = encode_client(&ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
-        session_id: 0x0000_0007,
-        step_kind: 9,
-        step_index: 1,
-        param_u8: 50,
-        zone: BodyZone::LeftArm,
-        wound_id: 0,
-    }))
+    let commit = encode_client(&ClientMessage::MedicalActionCommit(
+        MedicalActionCommitMsg {
+            session_id: 0x0000_0007,
+            step_kind: 9,
+            step_index: 1,
+            param_u8: 50,
+            zone: BodyZone::LeftArm,
+            wound_id: 0,
+        },
+    ))
     .expect("commit");
     assert_eq!(
         commit,
-        [0x00, 0x02, 0x29, 0x00, 0x00, 0x00, 0x07, 0x09, 0x01, 0x32, 0x03, 0x00]
+        [
+            0x00, 0x02, 0x29, 0x00, 0x00, 0x00, 0x07, 0x09, 0x01, 0x32, 0x03, 0x00
+        ]
     );
 }

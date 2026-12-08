@@ -75,10 +75,7 @@ const RADIO_FREQ_MHZ_ARG: FloatArgument = FloatArgument {
     max: 108.0,
 };
 
-const MED_SEVERITY_ARG: FloatArgument = FloatArgument {
-    min: 0.0,
-    max: 1.0,
-};
+const MED_SEVERITY_ARG: FloatArgument = FloatArgument { min: 0.0, max: 1.0 };
 
 const MED_EFFECT_PRESETS: &[&str] = &[
     "light_bleed",
@@ -1215,12 +1212,13 @@ fn run_s0_command(
             let Some(session) = caller_session else {
                 return Err(CommandFailure::failed());
             };
-            let target_zone = zone
-                .and_then(parse_body_zone)
-                .unwrap_or(BodyZone::RightArm);
+            let target_zone = zone.and_then(parse_body_zone).unwrap_or(BodyZone::RightArm);
             let sev = match severity {
                 Some(node) => context
-                    .opt(&call.invocation, ArgumentHandle::<FloatArgument>::from(node))?
+                    .opt(
+                        &call.invocation,
+                        ArgumentHandle::<FloatArgument>::from(node),
+                    )?
                     .unwrap_or(0.55)
                     .clamp(0.1, 1.0),
                 None => 0.55,

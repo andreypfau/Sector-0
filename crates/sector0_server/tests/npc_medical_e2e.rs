@@ -323,13 +323,8 @@ impl TestServer {
             ))
             .id();
         self.app.world_mut().spawn(HostAnchorRef(anchor));
-        let snapshot = PersistedSnapshot::joining_player(
-            uuid,
-            name.into(),
-            pos,
-            Vec2::new(0.0, 0.0),
-            None,
-        );
+        let snapshot =
+            PersistedSnapshot::joining_player(uuid, name.into(), pos, Vec2::new(0.0, 0.0), None);
         assert!(
             self.app
                 .world_mut()
@@ -545,14 +540,16 @@ fn npc_takes_anatomical_shrapnel_bleeds_and_is_healed_via_medical_session() {
         apply_shrapnel_hit_to_npc(&mut npc, GlamDVec3::new(-1.0, 0.0, 0.0), 18.0);
         // Ensure a LightBleed wound is present on RightArm for plaster test.
         let wid = npc.medical.alloc_wound_id();
-        npc.medical.zone_mut(BodyZone::RightArm).add_wound(WoundInstance {
-            wound_id: wid,
-            kind: WoundKind::LightBleed,
-            severity_01: 0.40,
-            surface_side: 0,
-            surface_u: 0.5,
-            surface_v: 0.5,
-        });
+        npc.medical
+            .zone_mut(BodyZone::RightArm)
+            .add_wound(WoundInstance {
+                wound_id: wid,
+                kind: WoundKind::LightBleed,
+                severity_01: 0.40,
+                surface_side: 0,
+                surface_u: 0.5,
+                surface_v: 0.5,
+            });
         npc.medical.recompute_modifiers();
     }
 
@@ -632,7 +629,11 @@ fn npc_takes_anatomical_shrapnel_bleeds_and_is_healed_via_medical_session() {
         .iter(world)
         .find(|n| n.npc_id == npc_id)
         .unwrap();
-    assert!(!npc.medical.zone(BodyZone::RightArm).has_wound(WoundKind::LightBleed));
+    assert!(
+        !npc.medical
+            .zone(BodyZone::RightArm)
+            .has_wound(WoundKind::LightBleed)
+    );
 }
 
 #[test]
@@ -654,7 +655,9 @@ fn npc_downed_can_be_revived_by_player_ifak_or_adrenaline() {
     }
 
     // Revive with IFAK (4 IfakReviveTick steps) OR Adrenaline (>= 50). Test Adrenaline first!
-    let adr_slot = server.find_med_slot(medic, ITEM_ID_ADRENALINE_SYRINGE).unwrap();
+    let adr_slot = server
+        .find_med_slot(medic, ITEM_ID_ADRENALINE_SYRINGE)
+        .unwrap();
     server.send_sector0(
         medic_sess,
         &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {

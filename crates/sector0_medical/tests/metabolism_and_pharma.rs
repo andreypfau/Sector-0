@@ -136,7 +136,9 @@ fn downed_bleedout_ticks_realtime_doubles_on_heavy_bleed_slows_when_stopped_and_
         0.0,
         0.5,
     );
-    assert!(matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 30.0).abs() < 1e-3));
+    assert!(
+        matches!(state.life_state, LifeState::Downed { bleedout_s } if (bleedout_s - 30.0).abs() < 1e-3)
+    );
 
     // Ensure a HeavyBleed is active on Thorax.
     state.zone_mut(BodyZone::Thorax).wounds = [None; 4];
@@ -188,16 +190,21 @@ fn downed_bleedout_ticks_realtime_doubles_on_heavy_bleed_slows_when_stopped_and_
     state_adren.zone_mut(BodyZone::Thorax).hp = 0.0;
     state_adren.life_state = LifeState::Downed { bleedout_s: 12.0 };
     let bid = state_adren.alloc_wound_id();
-    state_adren.zone_mut(BodyZone::LeftArm).add_wound(WoundInstance {
-        wound_id: bid,
-        kind: WoundKind::HeavyBleed,
-        severity_01: 0.7,
-        surface_side: 0,
-        surface_u: 0.5,
-        surface_v: 0.5,
-    });
+    state_adren
+        .zone_mut(BodyZone::LeftArm)
+        .add_wound(WoundInstance {
+            wound_id: bid,
+            kind: WoundKind::HeavyBleed,
+            severity_01: 0.7,
+            surface_side: 0,
+            surface_u: 0.5,
+            surface_v: 0.5,
+        });
     assert!(revive_downed_with_adrenaline(&mut state_adren, 50));
     assert_eq!(state_adren.life_state, LifeState::Alive);
     assert!((state_adren.zone(BodyZone::Thorax).hp - 17.0).abs() < 0.05);
-    assert!(state_adren.any_heavy_bleeding(), "adrenaline revive must NOT magically stop bleeds");
+    assert!(
+        state_adren.any_heavy_bleeding(),
+        "adrenaline revive must NOT magically stop bleeds"
+    );
 }

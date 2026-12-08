@@ -6322,7 +6322,11 @@ pub fn step_vehicles(
                         } else {
                             0.0
                         },
-                        blast_dist_m: if damage_events.detach_turret { 1.0 } else { 10.0 },
+                        blast_dist_m: if damage_events.detach_turret {
+                            1.0
+                        } else {
+                            10.0
+                        },
                         impulse: [
                             0.0,
                             if damage_events.detach_turret {

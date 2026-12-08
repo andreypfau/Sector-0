@@ -680,7 +680,12 @@ pub fn apply_projectile_hit_to_npc(
         LifeState::Dead => {
             npc.corpse_age_s = 0.0;
             npc.lean_dir_rad = angle_of_xz(final_fall_dir);
-            if !npc.is_dead() || !matches!(npc.posture, NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen) {
+            if !npc.is_dead()
+                || !matches!(
+                    npc.posture,
+                    NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen
+                )
+            {
                 npc.posture = NpcPosture::DeadIntact;
                 npc.anim_progress = 0.0;
             }

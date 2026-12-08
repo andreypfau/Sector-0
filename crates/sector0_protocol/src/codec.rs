@@ -1729,10 +1729,19 @@ fn encode_detailed_zones(
         w.write_slice_u8("wounds", &z.wounds, MAX_WOUNDS_PER_ZONE, |w, wound| {
             w.write_u8(wound.wound_id);
             w.write_u8(validate_tag_max("wound_kind", wound.kind, 4)?);
-            w.write_f32("severity_01", validate_unit_progress("severity_01", wound.severity_01)?)?;
+            w.write_f32(
+                "severity_01",
+                validate_unit_progress("severity_01", wound.severity_01)?,
+            )?;
             w.write_u8(validate_tag_max("surface_side", wound.surface_side, 3)?);
-            w.write_f32("surface_u", validate_unit_progress("surface_u", wound.surface_u)?)?;
-            w.write_f32("surface_v", validate_unit_progress("surface_v", wound.surface_v)?)?;
+            w.write_f32(
+                "surface_u",
+                validate_unit_progress("surface_u", wound.surface_u)?,
+            )?;
+            w.write_f32(
+                "surface_v",
+                validate_unit_progress("surface_v", wound.surface_v)?,
+            )?;
             Ok(())
         })?;
     }
@@ -1775,29 +1784,81 @@ fn encode_medical_detailed_state(
 ) -> Result<(), ProtocolError> {
     w.write_u32(m.entity_id);
     w.write_u8(m.life_state as u8);
-    w.write_f32("bleedout_s", validate_non_negative("bleedout_s", m.bleedout_s)?)?;
-    w.write_f32("death_elapsed_s", validate_non_negative("death_elapsed_s", m.death_elapsed_s)?)?;
+    w.write_f32(
+        "bleedout_s",
+        validate_non_negative("bleedout_s", m.bleedout_s)?,
+    )?;
+    w.write_f32(
+        "death_elapsed_s",
+        validate_non_negative("death_elapsed_s", m.death_elapsed_s)?,
+    )?;
     w.write_u8(validate_tag_max("posture", m.posture, 2)?);
     w.write_vec3_f32("knockdown_impulse", m.knockdown_impulse)?;
     w.write_f32("energy", validate_non_negative("energy", m.energy)?)?;
-    w.write_f32("hydration", validate_non_negative("hydration", m.hydration)?)?;
+    w.write_f32(
+        "hydration",
+        validate_non_negative("hydration", m.hydration)?,
+    )?;
     w.write_f32("pain_01", validate_unit_progress("pain_01", m.pain_01)?)?;
-    w.write_f32("effective_pain_01", validate_unit_progress("effective_pain_01", m.effective_pain_01)?)?;
-    w.write_f32("painkiller_s", validate_non_negative("painkiller_s", m.painkiller_s)?)?;
-    w.write_f32("painkiller_strength", validate_unit_progress("painkiller_strength", m.painkiller_strength)?)?;
-    w.write_f32("toxicity_01", validate_non_negative("toxicity_01", m.toxicity_01)?)?;
-    w.write_f32("nausea_01", validate_unit_progress("nausea_01", m.nausea_01)?)?;
-    w.write_f32("adrenaline_s", validate_non_negative("adrenaline_s", m.adrenaline_s)?)?;
+    w.write_f32(
+        "effective_pain_01",
+        validate_unit_progress("effective_pain_01", m.effective_pain_01)?,
+    )?;
+    w.write_f32(
+        "painkiller_s",
+        validate_non_negative("painkiller_s", m.painkiller_s)?,
+    )?;
+    w.write_f32(
+        "painkiller_strength",
+        validate_unit_progress("painkiller_strength", m.painkiller_strength)?,
+    )?;
+    w.write_f32(
+        "toxicity_01",
+        validate_non_negative("toxicity_01", m.toxicity_01)?,
+    )?;
+    w.write_f32(
+        "nausea_01",
+        validate_unit_progress("nausea_01", m.nausea_01)?,
+    )?;
+    w.write_f32(
+        "adrenaline_s",
+        validate_non_negative("adrenaline_s", m.adrenaline_s)?,
+    )?;
     w.write_u16(m.vomit_event_seq);
     w.write_u16(m.cough_event_seq);
     w.write_u8(validate_tag_max("limp_mode", m.limp_mode, 3)?);
-    w.write_f32("movement_speed_mult", validate_non_negative("movement_speed_mult", m.movement_speed_mult)?)?;
-    w.write_f32("aim_sway_mult", validate_non_negative("aim_sway_mult", m.weapon_mods.aim_sway_mult)?)?;
-    w.write_f32("recoil_mult", validate_non_negative("recoil_mult", m.weapon_mods.recoil_mult)?)?;
-    w.write_f32("ads_speed_mult", validate_non_negative("ads_speed_mult", m.weapon_mods.ads_speed_mult)?)?;
-    w.write_f32("reload_speed_mult", validate_non_negative("reload_speed_mult", m.weapon_mods.reload_speed_mult)?)?;
-    w.write_f32("med_procedure_speed_mult", validate_non_negative("med_procedure_speed_mult", m.weapon_mods.med_procedure_speed_mult)?)?;
-    w.write_u8(validate_tag_max("impaired_arm_flags", m.weapon_mods.impaired_arm_flags, 3)?);
+    w.write_f32(
+        "movement_speed_mult",
+        validate_non_negative("movement_speed_mult", m.movement_speed_mult)?,
+    )?;
+    w.write_f32(
+        "aim_sway_mult",
+        validate_non_negative("aim_sway_mult", m.weapon_mods.aim_sway_mult)?,
+    )?;
+    w.write_f32(
+        "recoil_mult",
+        validate_non_negative("recoil_mult", m.weapon_mods.recoil_mult)?,
+    )?;
+    w.write_f32(
+        "ads_speed_mult",
+        validate_non_negative("ads_speed_mult", m.weapon_mods.ads_speed_mult)?,
+    )?;
+    w.write_f32(
+        "reload_speed_mult",
+        validate_non_negative("reload_speed_mult", m.weapon_mods.reload_speed_mult)?,
+    )?;
+    w.write_f32(
+        "med_procedure_speed_mult",
+        validate_non_negative(
+            "med_procedure_speed_mult",
+            m.weapon_mods.med_procedure_speed_mult,
+        )?,
+    )?;
+    w.write_u8(validate_tag_max(
+        "impaired_arm_flags",
+        m.weapon_mods.impaired_arm_flags,
+        3,
+    )?);
     encode_detailed_zones(w, &m.zones)
 }
 
@@ -1873,9 +1934,15 @@ fn encode_medical_inspect_snapshot(
     w.write_u8(validate_tag_max("target_kind", m.target_kind, 2)?);
     w.write_u32(m.target_id);
     w.write_u8(m.life_state as u8);
-    w.write_f32("bleedout_s", validate_non_negative("bleedout_s", m.bleedout_s)?)?;
+    w.write_f32(
+        "bleedout_s",
+        validate_non_negative("bleedout_s", m.bleedout_s)?,
+    )?;
     w.write_f32("pain_01", validate_unit_progress("pain_01", m.pain_01)?)?;
-    w.write_f32("toxicity_01", validate_non_negative("toxicity_01", m.toxicity_01)?)?;
+    w.write_f32(
+        "toxicity_01",
+        validate_non_negative("toxicity_01", m.toxicity_01)?,
+    )?;
     encode_detailed_zones(w, &m.zones)
 }
 

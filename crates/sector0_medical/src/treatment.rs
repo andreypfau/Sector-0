@@ -299,7 +299,11 @@ fn classify_session_mode(
         MedItemKind::FieldPlaster => {
             let wound = specific_wound
                 .filter(|w| w.kind == WoundKind::LightBleed)
-                .or_else(|| z.iter_wounds().find(|w| w.kind == WoundKind::LightBleed).copied())
+                .or_else(|| {
+                    z.iter_wounds()
+                        .find(|w| w.kind == WoundKind::LightBleed)
+                        .copied()
+                })
                 .ok_or(SessionRejectReason::InvalidItemOrTarget)?;
             if wound.severity_01 > 0.65 {
                 return Err(SessionRejectReason::InvalidItemOrTarget);
@@ -311,7 +315,11 @@ fn classify_session_mode(
             if !zone.is_limb() {
                 let heavy = specific_wound
                     .filter(|w| w.kind == WoundKind::HeavyBleed)
-                    .or_else(|| z.iter_wounds().find(|w| w.kind == WoundKind::HeavyBleed).copied());
+                    .or_else(|| {
+                        z.iter_wounds()
+                            .find(|w| w.kind == WoundKind::HeavyBleed)
+                            .copied()
+                    });
                 if let Some(w) = heavy {
                     let steps = scale_steps(6, 8, w.severity_01, arm_speed_mult).min(8);
                     return Ok((SessionMode::BandageTorsoTamponade, steps));
@@ -319,7 +327,11 @@ fn classify_session_mode(
             }
             let light = specific_wound
                 .filter(|w| w.kind == WoundKind::LightBleed)
-                .or_else(|| z.iter_wounds().find(|w| w.kind == WoundKind::LightBleed).copied())
+                .or_else(|| {
+                    z.iter_wounds()
+                        .find(|w| w.kind == WoundKind::LightBleed)
+                        .copied()
+                })
                 .ok_or(SessionRejectReason::InvalidItemOrTarget)?;
             let steps = scale_steps(4, 6, light.severity_01, arm_speed_mult).min(7);
             Ok((SessionMode::BandageLightBleed, steps))
@@ -330,7 +342,11 @@ fn classify_session_mode(
             }
             let heavy = specific_wound
                 .filter(|w| w.kind == WoundKind::HeavyBleed)
-                .or_else(|| z.iter_wounds().find(|w| w.kind == WoundKind::HeavyBleed).copied())
+                .or_else(|| {
+                    z.iter_wounds()
+                        .find(|w| w.kind == WoundKind::HeavyBleed)
+                        .copied()
+                })
                 .ok_or(SessionRejectReason::InvalidItemOrTarget)?;
             // 3..5 ratchet turns + 1 final clip lock.
             let turns = scale_steps(3, 5, heavy.severity_01, arm_speed_mult).min(5);
@@ -339,7 +355,11 @@ fn classify_session_mode(
         MedItemKind::AluSplint => {
             let frac = specific_wound
                 .filter(|w| w.kind == WoundKind::Fracture)
-                .or_else(|| z.iter_wounds().find(|w| w.kind == WoundKind::Fracture).copied())
+                .or_else(|| {
+                    z.iter_wounds()
+                        .find(|w| w.kind == WoundKind::Fracture)
+                        .copied()
+                })
                 .ok_or(SessionRejectReason::InvalidItemOrTarget)?;
             let straps = scale_steps(2, 3, frac.severity_01, arm_speed_mult).min(3);
             Ok((SessionMode::SplintFracture, straps))
@@ -632,7 +652,8 @@ impl TreatmentLedger {
                 consume_charges = spent.max(1);
             }
             SessionMode::IfakTorsoTamponade => {
-                if step_kind != StepCommitKind::TamponadeStep && step_kind != StepCommitKind::IfakTick
+                if step_kind != StepCommitKind::TamponadeStep
+                    && step_kind != StepCommitKind::IfakTick
                 {
                     return Err(SessionRejectReason::InvalidItemOrTarget);
                 }

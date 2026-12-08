@@ -206,10 +206,7 @@ impl ZoneHealth {
     }
 
     pub fn has_wound(&self, kind: WoundKind) -> bool {
-        self.wounds
-            .iter()
-            .flatten()
-            .any(|wound| wound.kind == kind)
+        self.wounds.iter().flatten().any(|wound| wound.kind == kind)
     }
 
     pub fn find_wound(&self, wound_id: u8) -> Option<&WoundInstance> {
@@ -468,7 +465,9 @@ impl PlayerMedicalState {
     }
 
     pub fn any_heavy_bleeding(&self) -> bool {
-        self.zones.iter().any(|z| z.has_wound(WoundKind::HeavyBleed))
+        self.zones
+            .iter()
+            .any(|z| z.has_wound(WoundKind::HeavyBleed))
     }
 
     /// Recomputes `limp_mode`, `movement_speed_mult`, `aim_sway_mult`, and `weapon_mods`.

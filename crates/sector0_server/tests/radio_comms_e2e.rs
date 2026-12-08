@@ -1519,13 +1519,15 @@ fn disconnect_or_death_immediately_halts_ptt_and_revokes_udp_session() {
     std::thread::sleep(Duration::from_millis(40));
 
     // Down Alice first -> immediately halts PTT, then revive & kill Alice -> revokes UDP session.
-    server.dim_world().write_message(PlayerMedicalDamageEvent::simple(
-        alice_ent,
-        BodyZone::Thorax,
-        85.0,
-        sector0_medical::DamageCause::Ballistic,
-        [0.0; 3],
-    ));
+    server
+        .dim_world()
+        .write_message(PlayerMedicalDamageEvent::simple(
+            alice_ent,
+            BodyZone::Thorax,
+            85.0,
+            sector0_medical::DamageCause::Ballistic,
+            [0.0; 3],
+        ));
     let pkts_downed = server.ticks_all(2);
     assert!(
         matches!(
@@ -1543,13 +1545,15 @@ fn disconnect_or_death_immediately_halts_ptt_and_revokes_udp_session() {
     );
 
     // Kill Alice -> immediately halts PTT & revokes Alice's UDP session token.
-    server.dim_world().write_message(PlayerMedicalDamageEvent::simple(
-        alice_ent,
-        BodyZone::Head,
-        250.0,
-        sector0_medical::DamageCause::Ballistic,
-        [0.0; 3],
-    ));
+    server
+        .dim_world()
+        .write_message(PlayerMedicalDamageEvent::simple(
+            alice_ent,
+            BodyZone::Head,
+            250.0,
+            sector0_medical::DamageCause::Ballistic,
+            [0.0; 3],
+        ));
     let pkts_dead = server.ticks_all(2);
     assert_eq!(
         server
