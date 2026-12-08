@@ -5,6 +5,7 @@
 
 pub mod armor_hook;
 pub mod damage;
+pub mod metabolism;
 pub mod zones;
 
 pub use armor_hook::{ArmorLoadout, ArmorZonePlate, BallisticHitInput, resolve_armored_hit};
@@ -14,6 +15,11 @@ pub use damage::{
     OVERKILL_INSTANT_DEATH, OVERKILL_ZONE_DESTROYED, apply_anatomical_damage,
     apply_blacked_leg_sprint_tick, apply_zone_damage, classify_unified_dismemberment,
     resolve_anatomical_hit, step_medical, zone_bleed_dps,
+};
+pub use metabolism::{
+    ActivityLevel, BlisterDrug, MetabolismState, MetabolismStepEvents, ProvisionKind, SyringeDrug,
+    apply_blister_pills, apply_provision_portion, apply_syringe_dose, recompute_pain,
+    revive_downed_with_adrenaline, revive_downed_with_ifak, step_physiology,
 };
 pub use zones::{
     BodyZone, DRESS_BANDAGE, DRESS_PLASTER, DRESS_SPLINT, DRESS_STAPLES, DRESS_TAMPONADE,

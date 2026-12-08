@@ -1,3 +1,5 @@
+use crate::metabolism::MetabolismState;
+
 /// Maximum number of simultaneous localized wound instances tracked per body zone.
 pub const MAX_WOUNDS_PER_ZONE: usize = 4;
 
@@ -378,6 +380,7 @@ pub struct PlayerMedicalState {
     pub pain_shock_01: f32,
     /// Temporary sprint-on-blacked-leg accumulator (triggers every `0.75 s`).
     pub sprint_trauma_accum_s: f32,
+    pub meta: MetabolismState,
 }
 
 impl PlayerMedicalState {
@@ -400,6 +403,7 @@ impl PlayerMedicalState {
             next_wound_id: 1,
             pain_shock_01: 0.0,
             sprint_trauma_accum_s: 0.0,
+            meta: MetabolismState::new(),
         }
     }
 
@@ -647,7 +651,15 @@ impl PlayerMedicalState {
     }
 
     pub fn recompute_modifiers(&mut self) {
-        self.recompute_modifiers_with_context(0.0, false, false, 1.0);
+        let pk_str = if self.meta.painkiller_s > 0.0 {
+            self.meta.painkiller_strength
+        } else {
+            0.0
+        };
+        let adren = self.meta.adrenaline_s > 0.0;
+        let comedown = !adren && self.meta.adrenaline_comedown_s > 0.0;
+        let energy_ratio = (self.meta.energy / 100.0).clamp(0.0, 1.0);
+        self.recompute_modifiers_with_context(pk_str, adren, comedown, energy_ratio);
     }
 }
 
