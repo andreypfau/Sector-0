@@ -122,12 +122,17 @@ class UavSignalAndHudTest {
 		Identifier flirId = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "flir");
 		Identifier cinemaHighId = Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "cinema_high");
 
-		// 1) ShaderTier.HIGH + EO UAV feed -> cinema_high followed strictly by uav_signal.
+		// 1) ShaderTier.HIGH + EO UAV feed -> omits cinema_high so ONLY uav_signal runs (no stacked double pass);
+		// on-foot ShaderTier.HIGH still runs cinema_high cleanly.
 		List<Identifier> highEo = UavSignalShaderBridge.resolveActivePostEffects(
 			null, ShaderTier.HIGH, false, false, false, false, true, false, false, true, true, true, null
 		);
-		assertEquals(List.of(cinemaHighId, uavSignalId), highEo);
+		assertEquals(List.of(uavSignalId), highEo);
 		assertEquals(uavSignalId, highEo.getLast());
+		List<Identifier> highOnFoot = UavSignalShaderBridge.resolveActivePostEffects(
+			null, ShaderTier.HIGH, false, false, false, false, false, false, false, true, true, true, null
+		);
+		assertEquals(List.of(cinemaHighId), highOnFoot);
 
 		// 2) ShaderTier.OFF + EO UAV feed -> uav_signal STILL runs (anti-cheat!).
 		List<Identifier> offEo = UavSignalShaderBridge.resolveActivePostEffects(

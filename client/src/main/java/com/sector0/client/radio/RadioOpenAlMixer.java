@@ -172,7 +172,18 @@ public final class RadioOpenAlMixer {
 		}
 	}
 
+	private static final float[] ZERO_OSC_SAMPLES = new float[RadioClientState.OSCILLOSCOPE_SAMPLES];
+
 	private final Map<StreamKey, AlSinkStream> activeStreams = new HashMap<>();
+	private boolean oscZeroed = true;
+
+	public boolean hasActiveStreams() {
+		return !activeStreams.isEmpty();
+	}
+
+	public boolean isIdle() {
+		return activeStreams.isEmpty() && oscZeroed;
+	}
 
 	public static float resolveRolloffFactor(int receiverKind) {
 		return resolveRolloffFactor(receiverKind, false);
@@ -297,21 +308,32 @@ public final class RadioOpenAlMixer {
 		Objects.requireNonNull(worldState, "worldState");
 		Objects.requireNonNull(udpClient, "udpClient");
 
+		SeatBinding localSeat = worldState.localSeat().orElse(null);
+		int seatedVehicleId = localSeat != null ? localSeat.vehicleId() : Integer.MIN_VALUE;
+		boolean cabPowered = seatedVehicleId != Integer.MIN_VALUE
+			&& radioState.vehicleRadio(seatedVehicleId).map(VehicleRadioVisual::powerOn).orElse(false);
+		boolean hasUdpStreams = udpClient.hasActiveStreams();
+		if (activeStreams.isEmpty() && !hasUdpStreams && !radioState.handheldPower() && !cabPowered) {
+			if (!oscZeroed) {
+				radioState.pushOscilloscopeSamples(ZERO_OSC_SAMPLES);
+				oscZeroed = true;
+			}
+			return;
+		}
+
 		long nowMs = System.currentTimeMillis();
 		boolean hasOpenAl = isOpenAlReady();
 		float mcPlayersVol = (client != null && client.options != null)
 			? client.options.getFinalSoundSourceVolume(SoundSource.PLAYERS)
 			: 1.0f;
 		double[] listenerPos = resolveListenerPos(client);
-		SeatBinding localSeat = worldState.localSeat().orElse(null);
-		int seatedVehicleId = localSeat != null ? localSeat.vehicleId() : Integer.MIN_VALUE;
 
 		Set<Long> activeSinkReceivers = new HashSet<>();
 		float[] oscSamples = null;
 		int oscPriority = -1;
 
 		// 1) Drain incoming UDP streams and route through RadioDspChain into OpenAL ring buffers.
-		for (StreamKey key : udpClient.activeStreamKeys()) {
+		for (StreamKey key : hasUdpStreams ? udpClient.activeStreamKeys() : java.util.List.<StreamKey>of()) {
 			SinkMix mix = resolveSinkMix(
 				key.receiverKind(), key.receiverId(), radioState, worldState, assets, client,
 				listenerPos, localSeat, headsetDuck, worldDuck, mcPlayersVol
@@ -417,8 +439,10 @@ public final class RadioOpenAlMixer {
 
 		if (oscSamples != null) {
 			radioState.pushOscilloscopeSamples(oscSamples);
-		} else if (activeSinkReceivers.isEmpty()) {
-			radioState.pushOscilloscopeSamples(new float[RadioClientState.OSCILLOSCOPE_SAMPLES]);
+			oscZeroed = false;
+		} else if (activeSinkReceivers.isEmpty() && !oscZeroed) {
+			radioState.pushOscilloscopeSamples(ZERO_OSC_SAMPLES);
+			oscZeroed = true;
 		}
 
 		// 3) Clean up expired OpenAL sources & UDP idle streams.
@@ -440,6 +464,7 @@ public final class RadioOpenAlMixer {
 			stream.destroy();
 		}
 		activeStreams.clear();
+		oscZeroed = true;
 	}
 
 	static int computeMaxFramesPerTick(boolean hasOpenAl, int freeBufferCount) {

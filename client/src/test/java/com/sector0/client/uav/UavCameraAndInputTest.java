@@ -91,9 +91,9 @@ class UavCameraAndInputTest {
 
 	@Test
 	void computesExactFovZoomDivisorsAcrossAllFourCameraFeeds() {
-		// FPV wide lens fixed at 105.0 deg.
-		assertEquals(105.0f, UavCameraState.fovFor(CameraFeedMode.FPV_CAM, 0), 1e-4f);
-		assertEquals(105.0f, UavCameraState.fovFor(CameraFeedMode.FPV_CAM, 3), 1e-4f);
+		// FPV wide lens fixed at 110.0 deg.
+		assertEquals(110.0f, UavCameraState.fovFor(CameraFeedMode.FPV_CAM, 0), 1e-4f);
+		assertEquals(110.0f, UavCameraState.fovFor(CameraFeedMode.FPV_CAM, 3), 1e-4f);
 
 		// Lancet-3 nose seeker: 62 deg / [1, 2, 4].
 		assertEquals(62.0f, UavCameraState.fovFor(CameraFeedMode.LANCET_NOSE, 0), 1e-4f);
@@ -131,7 +131,7 @@ class UavCameraAndInputTest {
 		assertTrue(cam.shouldSuppressVanillaControls());
 
 		CameraPose fpvPose = cam.computeCameraPose(world, uavAssets, 100_000_000L, 0.0f, null).orElseThrow();
-		assertEquals(105.0f, fpvPose.fovDeg(), 1e-4f);
+		assertEquals(110.0f, fpvPose.fovDeg(), 1e-4f);
 
 		// Check fpv_cam bone offset [0, 1.85, -3.1] u @ 16 u/m rotated by airframe orientation.
 		Quaternionf bodyQ = InterpolationMath.chassisRotationYXZ(airYaw, airPitch, airRoll);
@@ -407,26 +407,27 @@ class UavCameraAndInputTest {
 		ClientWorldState world = new ClientWorldState();
 		UavCameraState cam = new UavCameraState();
 
-		// FPV Stabilized -> ACRO toggle and sign checks.
+		// FPV defaults to Mode-2 ACRO, then TAB toggles to smooth Stabilized mode.
 		world.apply(spawnUav(50, UavAssetRegistry.ID_FPV_QUAD_10, 0, 80, 0, 0, 0, 0, Sector0Flags.UAV_FLAG_OPERATOR_LIVE), 10L);
 		cam.onServerMessage(telemetryFor(50, 1), world);
-		float initTilt = cam.camTiltDeg();
-		cam.consumeMouseDelta(5.0, -4.0);
-		assertTrue(cam.camTiltDeg() > initTilt, "mouse up raises FPV camera uptilt within [15, 45]");
-		PilotControlAxes stab = cam.sampleAndConsumePilotAxes(world.activeUav(50).orElseThrow(), true, false, false, true, true, false, 0.05f);
-		assertEquals(UavCameraState.FLIGHT_MODE_STABILIZED, stab.flightMode());
-		assertEquals(1.0f, stab.pitch(), 1e-4f);
-		assertEquals(1.0f, stab.roll(), 1e-4f);
-		assertEquals(1.0f, stab.throttle(), 1e-4f);
-		assertTrue(stab.yaw() > 0.0f, "mouse right -> positive yaw turn");
-
-		assertTrue(cam.toggleAcroMode());
+		assertTrue(cam.isAcroMode(), "FPV_CAM must default to Mode-2 Acro");
 		cam.consumeMouseDelta(6.0, 4.0);
 		PilotControlAxes acro = cam.sampleAndConsumePilotAxes(world.activeUav(50).orElseThrow(), true, false, false, false, false, false, 0.05f);
 		assertEquals(UavCameraState.FLIGHT_MODE_ACRO, acro.flightMode());
-		assertTrue(acro.throttle() > 0.50f);
+		assertTrue(acro.throttle() > FpvFlightPredictor.DEFAULT_AIRBORNE_THROTTLE);
 		assertTrue(acro.roll() > 0.0f);
 		assertTrue(acro.pitch() > 0.0f);
+
+		assertFalse(cam.toggleAcroMode(), "TAB toggles FPV_CAM from Acro to smooth Stabilized");
+		float initTilt = cam.camTiltDeg();
+		cam.consumeMouseDelta(5.0, -4.0);
+		assertTrue(cam.camTiltDeg() > initTilt, "mouse up raises FPV camera uptilt within [-15, 55]");
+		PilotControlAxes stab = cam.sampleAndConsumePilotAxes(world.activeUav(50).orElseThrow(), true, false, false, true, true, false, 0.05f);
+		assertEquals(UavCameraState.FLIGHT_MODE_STABILIZED, stab.flightMode());
+		assertTrue(stab.pitch() > 0.0f && stab.pitch() < 1.0f, "Stabilized W ramps smoothly instead of binary snap");
+		assertTrue(stab.roll() > 0.0f && stab.roll() < 1.0f, "Stabilized D ramps smoothly instead of binary snap");
+		assertTrue(stab.throttle() > 0.0f && stab.throttle() < 1.0f, "Stabilized Space ramps smoothly");
+		assertTrue(stab.yaw() > 0.0f, "mouse right -> positive yaw turn");
 
 		// Lancet-3 manual dive preserves cruise autopilot when idle, activates on mouse UP (+pitch_in raises nose), stops on OpticalLock.
 		world.apply(spawnUav(51, UavAssetRegistry.ID_LANCET_3, 0, 140, 0, 0, -0.3f, 0, Sector0Flags.UAV_FLAG_OPERATOR_LIVE), 20L);

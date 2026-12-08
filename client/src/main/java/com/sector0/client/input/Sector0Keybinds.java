@@ -2401,6 +2401,7 @@ public final class Sector0Keybinds {
 
 		boolean dropKeyClicked = consumeAllClicks(uavPayloadDrop);
 		boolean repairClicked = consumeAllClicks(fieldRepair);
+		boolean armToggleClicked = consumeAllClicks(deployToggle);
 		boolean lrfClicked = consumeAllClicks(lrfPing);
 		boolean clearLockClicked = consumeAllClicks(hunterKiller);
 		boolean spotClicked = consumeAllClicks(spotTarget) || mmbRising;
@@ -2408,6 +2409,17 @@ public final class Sector0Keybinds {
 		CameraFeedMode mode = uavCam.feedMode();
 		int gimbalAction = 0;
 		int fpvFlags = 0;
+
+		if (armToggleClicked && (mode == CameraFeedMode.FPV_CAM || mode == CameraFeedMode.MAVIC_GIMBAL)) {
+			uavCam.toggleMotorsArmed();
+		}
+		if (mode == CameraFeedMode.FPV_CAM) {
+			boolean pageUpDown = InputConstants.isKeyDown(InputConstants.KEY_PAGEUP);
+			boolean pageDownDown = InputConstants.isKeyDown(InputConstants.KEY_PAGEDOWN);
+			if (pageUpDown != pageDownDown) {
+				uavCam.adjustFpvCamTilt(pageUpDown ? 2.5f : -2.5f);
+			}
+		}
 
 		if (tabRising) {
 			if (mode == CameraFeedMode.FPV_CAM) {
@@ -2470,9 +2482,13 @@ public final class Sector0Keybinds {
 			0.05f
 		);
 
+		if ((mode == CameraFeedMode.FPV_CAM || mode == CameraFeedMode.MAVIC_GIMBAL) && uavCam.isMotorsArmed()) {
+			fpvFlags |= Sector0Flags.FPV_INPUT_FLAG_MOTORS_ARMED;
+		}
+
 		if (mode == CameraFeedMode.FPV_CAM || mode == CameraFeedMode.MAVIC_GIMBAL) {
 			EquipmentWorldRenderer.setControllerStickInput(
-				axes.yaw(), axes.throttle(), axes.roll(), axes.pitch()
+				uavCam.getLeftStickX(), uavCam.getLeftStickY(), uavCam.getRightStickX(), uavCam.getRightStickY()
 			);
 		} else {
 			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);

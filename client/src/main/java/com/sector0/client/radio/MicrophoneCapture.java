@@ -184,6 +184,10 @@ public final class MicrophoneCapture implements AutoCloseable {
 		}
 	}
 
+	public boolean hasPendingFrames() {
+		return !outboundQueue.isEmpty();
+	}
+
 	public Optional<CapturedVoiceFrame> pollEncodedFrame() {
 		return Optional.ofNullable(outboundQueue.poll());
 	}

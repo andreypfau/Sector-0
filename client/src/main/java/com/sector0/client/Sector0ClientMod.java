@@ -32,6 +32,7 @@ import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
 import com.sector0.client.protocol.Sector0Messages.UavSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
+import com.sector0.client.protocol.Sector0Messages.VehicleRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.protocol.Sector0Messages.WeaponBulletBounce;
 import com.sector0.client.protocol.Sector0Messages.WeaponBulletImpact;
@@ -55,6 +56,7 @@ import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.uav.FiberFilamentRenderer;
 import com.sector0.client.uav.UavAssetRegistry;
 import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.uav.UavHudOverlay;
@@ -568,6 +570,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			UavMissionScreen.clearAllSavedPlans();
 			UavCameraState.shared().reset();
 			UavHudOverlay.clearMatrices();
+			FiberFilamentRenderer.clearCache();
 			clearLocalPreppedDroneConfig();
 		});
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
@@ -897,6 +900,16 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	}
 
 	private static void tickRadioAudioPipeline(Minecraft client) {
+		boolean handheldOn = RADIO_CLIENT_STATE.handheldPower();
+		boolean seatedCabOn = WORLD_STATE.localSeat()
+			.flatMap(seat -> RADIO_CLIENT_STATE.vehicleRadio(seat.vehicleId()))
+			.map(VehicleRadioVisual::powerOn)
+			.orElse(false);
+		boolean hasMicActivity = MICROPHONE_CAPTURE.isTransmitting() || MICROPHONE_CAPTURE.hasPendingFrames();
+		boolean hasRadioStreams = RADIO_UDP_CLIENT.hasActiveStreams() || !RADIO_AUDIO_MIXER.isIdle();
+		if (!handheldOn && !seatedCabOn && !hasMicActivity && !hasRadioStreams) {
+			return;
+		}
 		boolean alive = client.player != null
 			&& WORLD_STATE.localMedical(client.player.getId())
 				.map(m -> m.lifeState() == LifeStateKind.ALIVE)

@@ -727,6 +727,10 @@ public final class ClientWorldState {
 
 	public static final class UavClientEntity {
 		private static final int SNAPSHOT_CAPACITY = 8;
+		private static final long SERVER_TICK_NS = 50_000_000L;
+		private static final long CLOCK_RESET_THRESHOLD_NS = 250_000_000L;
+		private static final long MIN_SNAPSHOT_STEP_NS = 1_000_000L;
+		private static final double CLOCK_DRIFT_ALPHA = 0.08;
 
 		public record TimedUavSnapshot(UavStateEntry entry, long timelineNs) {
 			public TimedUavSnapshot {
@@ -756,6 +760,8 @@ public final class ClientWorldState {
 		private final TimedUavSnapshot[] ring = new TimedUavSnapshot[SNAPSHOT_CAPACITY];
 		private int ringHead;
 		private int ringSize;
+		private boolean clockAnchored;
+		private long clockOffsetNs;
 		private UavStateEntry prevEntry;
 		private UavStateEntry currEntry;
 		private int prevFlags;
@@ -821,8 +827,10 @@ public final class ClientWorldState {
 			};
 		}
 
-		boolean applyState(UavStateEntry next, int serverTick, long nowNs) {
+		public boolean applyState(int serverTick, UavStateEntry next, long arrivalNowNs) {
 			Objects.requireNonNull(next, "next");
+			int prevTick = this.lastServerTick;
+			boolean hadBatch = this.hasStateBatch;
 			this.hasStateBatch = true;
 			this.lastServerTick = serverTick;
 			boolean ratoJettisoned = (prevFlags & Sector0Flags.UAV_FLAG_RATO_ATTACHED) != 0
@@ -830,15 +838,37 @@ public final class ClientWorldState {
 			this.prevFlags = next.flags();
 			this.prevEntry = this.currEntry;
 			this.currEntry = next;
-			this.propAnchorPhaseRad = propPhaseAtNs(nowNs);
-			this.propAnchorTimeNs = nowNs;
+			this.propAnchorPhaseRad = propPhaseAtNs(arrivalNowNs);
+			this.propAnchorTimeNs = arrivalNowNs;
 			this.propCurrRpm = Float.isFinite(next.propRpm()) ? Math.max(0.0f, next.propRpm()) : 0.0f;
 
-			long timelineNs = nowNs;
+			long timelineNs;
+			if (serverTick == 0) {
+				timelineNs = arrivalNowNs;
+			} else {
+				long serverTimeNs = Integer.toUnsignedLong(serverTick) * SERVER_TICK_NS;
+				long rawOffsetNs = arrivalNowNs - serverTimeNs;
+				if (!clockAnchored) {
+					clockOffsetNs = rawOffsetNs;
+					clockAnchored = true;
+				} else if (Math.abs(rawOffsetNs - clockOffsetNs) > CLOCK_RESET_THRESHOLD_NS) {
+					clockOffsetNs = rawOffsetNs;
+					ringHead = 0;
+					ringSize = 0;
+				} else {
+					clockOffsetNs += Math.round((rawOffsetNs - clockOffsetNs) * CLOCK_DRIFT_ALPHA);
+				}
+				timelineNs = serverTimeNs + clockOffsetNs;
+			}
+
 			if (ringSize > 0) {
 				TimedUavSnapshot last = getRing(ringSize - 1);
+				if (hadBatch && serverTick != 0 && serverTick == prevTick) {
+					setRing(ringSize - 1, new TimedUavSnapshot(next, Math.max(timelineNs, last.timelineNs())));
+					return ratoJettisoned;
+				}
 				if (timelineNs <= last.timelineNs()) {
-					timelineNs = last.timelineNs() + 1_000_000L;
+					timelineNs = last.timelineNs() + MIN_SNAPSHOT_STEP_NS;
 				}
 			}
 			pushRing(new TimedUavSnapshot(next, timelineNs));
@@ -914,6 +944,10 @@ public final class ClientWorldState {
 
 		private TimedUavSnapshot getRing(int index) {
 			return ring[(ringHead + index) % SNAPSHOT_CAPACITY];
+		}
+
+		private void setRing(int index, TimedUavSnapshot snap) {
+			ring[(ringHead + index) % SNAPSHOT_CAPACITY] = snap;
 		}
 
 		private void pushRing(TimedUavSnapshot snap) {
@@ -1184,6 +1218,7 @@ public final class ClientWorldState {
 		private float totalLengthM;
 		private List<float[]> nodes;
 		private float fadeRemainingS;
+		private int syncVersion = 1;
 
 		FiberFilamentClientState(FiberFilamentSync msg) {
 			this.uavId = msg.uavId();
@@ -1202,6 +1237,7 @@ public final class ClientWorldState {
 			}
 			this.totalLengthM = msg.totalLengthM();
 			this.nodes = msg.nodes();
+			this.syncVersion++;
 		}
 
 		void markSnapped() {
@@ -1222,6 +1258,7 @@ public final class ClientWorldState {
 		public float totalLengthM() { return totalLengthM; }
 		public List<float[]> nodes() { return nodes; }
 		public float fadeRemainingS() { return fadeRemainingS; }
+		public int syncVersion() { return syncVersion; }
 
 		public float alphaMultiplier() {
 			return snapped ? Math.clamp(fadeRemainingS / FIBER_SNAPPED_FADE_S, 0.0f, 1.0f) : 1.0f;
@@ -1483,7 +1520,7 @@ public final class ClientWorldState {
 			case UavStateBatch m -> {
 				for (UavStateEntry entry : m.entries()) {
 					UavClientEntity uav = activeUavs.get(entry.uavId());
-					if (uav != null && uav.applyState(entry, m.serverTick(), nowNs)) {
+					if (uav != null && uav.applyState(m.serverTick(), entry, nowNs)) {
 						pushBounded(ratoDebris, new RatoJettisonDebris(entry), MAX_RATO_DEBRIS);
 					}
 				}

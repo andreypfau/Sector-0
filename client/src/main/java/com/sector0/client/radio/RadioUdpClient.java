@@ -581,6 +581,10 @@ public final class RadioUdpClient implements AutoCloseable {
 		sendRaw(sock, addr, port, encodePacket(pkt));
 	}
 
+	public boolean hasActiveStreams() {
+		return !currentBuffers().isEmpty();
+	}
+
 	public List<StreamKey> activeStreamKeys() {
 		return List.copyOf(currentBuffers().keySet());
 	}

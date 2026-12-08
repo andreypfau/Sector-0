@@ -75,12 +75,15 @@ public final class UavCameraState {
 	public static final int FLIGHT_MODE_HOVER_RECON = 2;
 
 	public static final float FORCE_DETACH_CONCUSSION_THRESHOLD = 0.45f;
-	public static final float BASE_FOV_FPV_DEG = 105.0f;
+	public static final float BASE_FOV_FPV_DEG = 110.0f;
 	public static final float BASE_FOV_OPTIC_DEG = 62.0f;
 
 	public static final float FPV_DEFAULT_CAM_TILT_DEG = 25.0f;
-	public static final float FPV_MIN_CAM_TILT_DEG = 15.0f;
-	public static final float FPV_MAX_CAM_TILT_DEG = 45.0f;
+	public static final float FPV_MIN_CAM_TILT_DEG = -15.0f;
+	public static final float FPV_MAX_CAM_TILT_DEG = 55.0f;
+	public static final float FPV_CAM_TILT_SCROLL_STEP_DEG = 5.0f;
+	private static final float FPV_RADIO_MASS_KG = 1.8f;
+	private static final float FPV_FIBER_MASS_KG = 2.65f;
 	public static final float MAVIC_DEFAULT_PITCH_DEG = -25.0f;
 	public static final float MAVIC_MIN_PITCH_DEG = -90.0f;
 	public static final float MAVIC_MAX_PITCH_DEG = 0.0f;
@@ -100,6 +103,16 @@ public final class UavCameraState {
 
 	private static final UavCameraState SHARED = new UavCameraState();
 
+	private final FpvFlightPredictor predictor = new FpvFlightPredictor();
+	private final Quaternionf lastServerBodyRot = new Quaternionf();
+	private boolean lastGroundedIdle;
+	private boolean liveForwardDown;
+	private boolean liveBackwardDown;
+	private boolean liveLeftDown;
+	private boolean liveRightDown;
+	private boolean liveClimbDown;
+	private boolean liveDescendDown;
+
 	private boolean active;
 	private int uavId = -1;
 	private int pendingAttachUavId = -1;
@@ -116,12 +129,10 @@ public final class UavCameraState {
 	private float gimbalPitchRad;
 	private float propwashShakeIntensity;
 	private float diveBuffetIntensity;
-	private float acroThrottle = 0.50f;
 	private int fpvSeq;
 	private FpvLinkTelemetry latestTelemetry;
 	private float pendingYawRateAxis;
 	private float pendingPitchRateAxis;
-	private float pendingRollRateAxis;
 	private boolean lancetManualEngaged;
 	private float lastLocalHp = Float.NaN;
 	private float lastLocalDetailedHp = Float.NaN;
@@ -202,11 +213,78 @@ public final class UavCameraState {
 	}
 
 	public float acroThrottle() {
-		return acroThrottle;
+		return predictor.throttle01();
 	}
 
 	public void setAcroThrottle(float throttle01) {
-		this.acroThrottle = Float.isFinite(throttle01) ? Math.clamp(throttle01, 0.0f, 1.0f) : 0.50f;
+		predictor.setThrottle01(throttle01);
+	}
+
+	public FpvFlightPredictor flightPredictor() {
+		return predictor;
+	}
+
+	public boolean isMotorsArmed() {
+		return predictor.isMotorsArmed();
+	}
+
+	public void setMotorsArmed(boolean armed) {
+		predictor.setMotorsArmed(armed);
+	}
+
+	public boolean toggleMotorsArmed() {
+		if (!isActive() || (feedMode != CameraFeedMode.FPV_CAM && feedMode != CameraFeedMode.MAVIC_GIMBAL)) {
+			return false;
+		}
+		return predictor.toggleMotorsArmed();
+	}
+
+	public float getLeftStickX() {
+		return predictor.getLeftStickX();
+	}
+
+	public float getLeftStickY() {
+		return predictor.getLeftStickY();
+	}
+
+	public float getRightStickX() {
+		return predictor.getRightStickX();
+	}
+
+	public float getRightStickY() {
+		return predictor.getRightStickY();
+	}
+
+	public float predictedMavicYawRad() {
+		return predictor.predictedMavicYawRad();
+	}
+
+	public float targetMavicYawRad() {
+		return predictor.targetMavicYawRad();
+	}
+
+	public void adjustFpvCamTilt(float deltaDeg) {
+		if (!isActive() || feedMode != CameraFeedMode.FPV_CAM || !Float.isFinite(deltaDeg)) {
+			return;
+		}
+		this.camTiltDeg = Math.clamp(this.camTiltDeg + deltaDeg, FPV_MIN_CAM_TILT_DEG, FPV_MAX_CAM_TILT_DEG);
+		this.gimbalPitchRad = (float) Math.toRadians(this.camTiltDeg);
+	}
+
+	public void setLiveKeyInputs(
+		boolean forwardDown,
+		boolean backwardDown,
+		boolean leftDown,
+		boolean rightDown,
+		boolean climbDown,
+		boolean descendDown
+	) {
+		this.liveForwardDown = forwardDown;
+		this.liveBackwardDown = backwardDown;
+		this.liveLeftDown = leftDown;
+		this.liveRightDown = rightDown;
+		this.liveClimbDown = climbDown;
+		this.liveDescendDown = descendDown;
 	}
 
 	public int nextFpvSeq() {
@@ -293,19 +371,26 @@ public final class UavCameraState {
 		this.feedMode = resolved;
 		this.zoomIndex = 0;
 		this.flirActive = false;
-		this.acroMode = resolved == CameraFeedMode.FPV_CAM
-			&& (curr.flags() & Sector0Flags.UAV_FLAG_ACRO_MODE) != 0;
+		this.acroMode = resolved == CameraFeedMode.FPV_CAM;
 		this.nadirMode = false;
 		this.groundLock = false;
 		this.propwashShakeIntensity = 0.0f;
 		this.diveBuffetIntensity = 0.0f;
-		this.acroThrottle = 0.50f;
 		this.pendingYawRateAxis = 0.0f;
 		this.pendingPitchRateAxis = 0.0f;
-		this.pendingRollRateAxis = 0.0f;
 		this.lancetManualEngaged = resolved == CameraFeedMode.LANCET_NOSE
 			&& curr.flightPhase() == UavFlightPhase.MANUAL_FPV_FLIGHT;
+		this.liveForwardDown = false;
+		this.liveBackwardDown = false;
+		this.liveLeftDown = false;
+		this.liveRightDown = false;
+		this.liveClimbDown = false;
+		this.liveDescendDown = false;
 		boolean hasBatch = uav.hasStateBatch();
+		boolean groundedIdle = curr.flightPhase() == UavFlightPhase.GROUNDED_IDLE;
+		this.lastGroundedIdle = groundedIdle;
+		Quaternionf initRot = InterpolationMath.chassisRotationYXZ(curr.yawRad(), curr.pitchRad(), curr.rollRad());
+		this.lastServerBodyRot.set(initRot);
 		switch (resolved) {
 			case FPV_CAM -> {
 				if (hasBatch) {
@@ -318,6 +403,10 @@ public final class UavCameraState {
 				}
 				this.gimbalYawRad = curr.yawRad();
 				this.gimbalPitchRad = (float) Math.toRadians(this.camTiltDeg);
+				float massKg = (curr.flags() & Sector0Flags.UAV_FLAG_FIBER_OPTIC) != 0
+					? FPV_FIBER_MASS_KG
+					: FPV_RADIO_MASS_KG;
+				this.predictor.resetForFpvAttach(initRot, groundedIdle, massKg);
 			}
 			case MAVIC_GIMBAL -> {
 				if (hasBatch) {
@@ -331,6 +420,7 @@ public final class UavCameraState {
 				this.nadirMode = this.camTiltDeg <= -88.0f;
 				this.gimbalYawRad = curr.yawRad();
 				this.gimbalPitchRad = (float) Math.toRadians(this.camTiltDeg);
+				this.predictor.resetForMavicAttach(curr.yawRad(), this.camTiltDeg, groundedIdle);
 			}
 			case PUMA_GIMBAL -> {
 				if (hasBatch) {
@@ -341,11 +431,13 @@ public final class UavCameraState {
 					this.gimbalPitchRad = (float) Math.toRadians(PUMA_DEFAULT_PITCH_DEG);
 				}
 				this.camTiltDeg = (float) Math.toDegrees(this.gimbalPitchRad);
+				this.predictor.reset();
 			}
 			case LANCET_NOSE -> {
 				this.gimbalYawRad = wrapAngleRad(curr.yawRad());
 				this.gimbalPitchRad = curr.pitchRad();
 				this.camTiltDeg = 0.0f;
+				this.predictor.reset();
 			}
 		}
 	}
@@ -378,8 +470,16 @@ public final class UavCameraState {
 		this.diveBuffetIntensity = 0.0f;
 		this.pendingYawRateAxis = 0.0f;
 		this.pendingPitchRateAxis = 0.0f;
-		this.pendingRollRateAxis = 0.0f;
 		this.lancetManualEngaged = false;
+		this.liveForwardDown = false;
+		this.liveBackwardDown = false;
+		this.liveLeftDown = false;
+		this.liveRightDown = false;
+		this.liveClimbDown = false;
+		this.liveDescendDown = false;
+		this.lastGroundedIdle = false;
+		this.lastServerBodyRot.identity();
+		this.predictor.reset();
 	}
 
 	public void reset() {
@@ -413,6 +513,10 @@ public final class UavCameraState {
 		if (!isActive() || delta == 0) {
 			return zoomIndex;
 		}
+		if (feedMode == CameraFeedMode.FPV_CAM) {
+			adjustFpvCamTilt(delta > 0 ? FPV_CAM_TILT_SCROLL_STEP_DEG : -FPV_CAM_TILT_SCROLL_STEP_DEG);
+			return 0;
+		}
 		float[] table = zoomDivisors(feedMode);
 		zoomIndex = Math.clamp(zoomIndex + (delta > 0 ? 1 : -1), 0, table.length - 1);
 		return zoomIndex;
@@ -436,12 +540,9 @@ public final class UavCameraState {
 			return false;
 		}
 		acroMode = !acroMode;
-		if (acroMode) {
-			acroThrottle = 0.50f;
-		}
+		predictor.setAcroMode(acroMode, lastGroundedIdle, lastServerBodyRot);
 		pendingYawRateAxis = 0.0f;
 		pendingPitchRateAxis = 0.0f;
-		pendingRollRateAxis = 0.0f;
 		return acroMode;
 	}
 
@@ -452,6 +553,7 @@ public final class UavCameraState {
 		nadirMode = !nadirMode;
 		camTiltDeg = nadirMode ? MAVIC_MIN_PITCH_DEG : MAVIC_DEFAULT_PITCH_DEG;
 		gimbalPitchRad = (float) Math.toRadians(camTiltDeg);
+		predictor.snapMavicPitchDeg(camTiltDeg);
 		return nadirMode;
 	}
 
@@ -589,21 +691,18 @@ public final class UavCameraState {
 				}
 			}
 			case MAVIC_GIMBAL -> {
+				predictor.consumeMavicMouseDelta(dx, dy, currentZoomFactor(), nadirMode);
 				if (!nadirMode) {
-					double sensScale = OpticsState.scopeSensitivityMultiplier(currentZoomFactor());
-					camTiltDeg = Math.clamp(camTiltDeg - (float) (dy * sensScale * 0.65), MAVIC_MIN_PITCH_DEG, MAVIC_MAX_PITCH_DEG);
+					camTiltDeg = predictor.targetMavicPitchDeg();
 					gimbalPitchRad = (float) Math.toRadians(camTiltDeg);
 				}
-				pendingYawRateAxis = Math.clamp(pendingYawRateAxis + dx * 0.14f, -1.0f, 1.0f);
 			}
 			case FPV_CAM -> {
 				if (acroMode) {
-					pendingRollRateAxis = Math.clamp(pendingRollRateAxis + dx * 0.08f, -1.0f, 1.0f);
-					pendingPitchRateAxis = Math.clamp(pendingPitchRateAxis + dy * 0.08f, -1.0f, 1.0f);
+					predictor.accumulateMouseDelta(dx, dy);
 				} else {
-					pendingYawRateAxis = Math.clamp(pendingYawRateAxis + dx * 0.12f, -1.0f, 1.0f);
-					camTiltDeg = Math.clamp(camTiltDeg - dy * 0.25f, FPV_MIN_CAM_TILT_DEG, FPV_MAX_CAM_TILT_DEG);
-					gimbalPitchRad = (float) Math.toRadians(camTiltDeg);
+					predictor.accumulateMouseDelta(dx, 0.0f);
+					adjustFpvCamTilt(-dy * 0.25f);
 				}
 			}
 			case LANCET_NOSE -> {
@@ -618,8 +717,8 @@ public final class UavCameraState {
 	}
 
 	/**
-	 * Computes 20 Hz {@code FpvControlInput} axes from held movement keys plus pending mouse deltas,
-	 * decaying accumulated mouse impulse cleanly each tick.
+	 * Computes 20 Hz {@code FpvControlInput} axes from smoothly ramped predictor state (updated at
+	 * render framerate with tick-fallback when no render frame ran) or Lancet manual dive controls.
 	 */
 	public PilotControlAxes sampleAndConsumePilotAxes(
 		UavClientEntity uav,
@@ -631,26 +730,22 @@ public final class UavCameraState {
 		boolean descendDown,
 		float dtS
 	) {
-		float mouseYaw = pendingYawRateAxis;
-		float mousePitch = pendingPitchRateAxis;
-		float mouseRoll = pendingRollRateAxis;
-		pendingYawRateAxis *= 0.25f;
-		pendingPitchRateAxis *= 0.25f;
-		pendingRollRateAxis *= 0.25f;
-		if (Math.abs(pendingYawRateAxis) < 0.01f) {
-			pendingYawRateAxis = 0.0f;
-		}
-		if (Math.abs(pendingPitchRateAxis) < 0.01f) {
-			pendingPitchRateAxis = 0.0f;
-		}
-		if (Math.abs(pendingRollRateAxis) < 0.01f) {
-			pendingRollRateAxis = 0.0f;
-		}
-
-		boolean anyKey = forwardDown || backwardDown || leftDown || rightDown || climbDown || descendDown;
-		boolean anyMouse = Math.abs(mouseYaw) > 0.01f || Math.abs(mousePitch) > 0.01f || Math.abs(mouseRoll) > 0.01f;
+		setLiveKeyInputs(forwardDown, backwardDown, leftDown, rightDown, climbDown, descendDown);
+		float safeDt = Float.isFinite(dtS) ? Math.clamp(dtS, 0.0f, 0.1f) : 0.05f;
 
 		if (feedMode == CameraFeedMode.LANCET_NOSE) {
+			float mouseYaw = pendingYawRateAxis;
+			float mousePitch = pendingPitchRateAxis;
+			pendingYawRateAxis *= 0.25f;
+			pendingPitchRateAxis *= 0.25f;
+			if (Math.abs(pendingYawRateAxis) < 0.01f) {
+				pendingYawRateAxis = 0.0f;
+			}
+			if (Math.abs(pendingPitchRateAxis) < 0.01f) {
+				pendingPitchRateAxis = 0.0f;
+			}
+			boolean anyKey = forwardDown || backwardDown || leftDown || rightDown || climbDown || descendDown;
+			boolean anyMouse = Math.abs(mouseYaw) > 0.01f || Math.abs(mousePitch) > 0.01f;
 			UavStateEntry curr = uav != null ? uav.currEntry() : null;
 			boolean opticalLocked = curr != null && (
 				curr.flightPhase() == UavFlightPhase.OPTICAL_TERMINAL_LOCK
@@ -678,30 +773,64 @@ public final class UavCameraState {
 			return new PilotControlAxes(FLIGHT_MODE_STABILIZED, 0.0f, 0.0f, 0.0f, 0.0f, camTiltDeg, false);
 		}
 
+		UavStateEntry curr = uav != null ? uav.currEntry() : null;
+		boolean groundedIdle = curr != null && curr.flightPhase() == UavFlightPhase.GROUNDED_IDLE;
+		this.lastGroundedIdle = groundedIdle;
+
 		if (feedMode == CameraFeedMode.FPV_CAM && acroMode) {
-			float thrDelta = (forwardDown ? 1.0f : 0.0f) - (backwardDown ? 1.0f : 0.0f);
-			float safeDt = Float.isFinite(dtS) ? Math.clamp(dtS, 0.0f, 0.1f) : 0.05f;
-			acroThrottle = Math.clamp(acroThrottle + thrDelta * 0.85f * safeDt, 0.0f, 1.0f);
-			float yaw = (rightDown ? 1.0f : 0.0f) - (leftDown ? 1.0f : 0.0f);
+			if (!predictor.hasSteppedSinceLastTick()) {
+				Quaternionf srvRot = curr != null
+					? InterpolationMath.chassisRotationYXZ(curr.yawRad(), curr.pitchRad(), curr.rollRad())
+					: null;
+				predictor.stepAcroTickFallback(
+					safeDt, forwardDown, backwardDown, leftDown, rightDown, groundedIdle, srvRot
+				);
+			}
+			float thr = predictor.throttle01();
+			float yaw = predictor.yawAxis();
+			float roll = predictor.consumeTickAvgRoll();
+			float pitch = predictor.consumeTickAvgPitch();
+			predictor.resetTickAccumulators();
+			return new PilotControlAxes(FLIGHT_MODE_ACRO, thr, pitch, roll, yaw, camTiltDeg, true);
+		}
+
+		if (feedMode == CameraFeedMode.MAVIC_GIMBAL) {
+			float serverYaw = curr != null ? curr.yawRad() : predictor.targetMavicYawRad();
+			boolean forceSnapYaw = curr != null && curr.flightPhase() == UavFlightPhase.FAILSAFE_RTH_OR_HOVER;
+			if (!predictor.hasSteppedSinceLastTick()) {
+				predictor.stepMavic(
+					safeDt, forwardDown, backwardDown, leftDown, rightDown,
+					climbDown, descendDown, groundedIdle, serverYaw, nadirMode, forceSnapYaw
+				);
+			}
+			float fwd = predictor.forwardAxis();
+			float str = predictor.strafeAxis();
+			float vert = predictor.verticalAxis();
+			float yaw = predictor.stabYawAxis();
+			predictor.resetTickAccumulators();
 			return new PilotControlAxes(
-				FLIGHT_MODE_ACRO, acroThrottle, mousePitch, mouseRoll, yaw, camTiltDeg, true
+				FLIGHT_MODE_HOVER_RECON,
+				vert,
+				fwd,
+				str,
+				yaw,
+				nadirMode ? MAVIC_MIN_PITCH_DEG : camTiltDeg,
+				true
 			);
 		}
 
-		// Stabilized FPV or HoverRecon Mavic.
-		float pitch = (forwardDown ? 1.0f : 0.0f) - (backwardDown ? 1.0f : 0.0f);
-		float roll = (rightDown ? 1.0f : 0.0f) - (leftDown ? 1.0f : 0.0f);
-		float throttle = (climbDown ? 1.0f : 0.0f) - (descendDown ? 1.0f : 0.0f);
-		int mode = feedMode == CameraFeedMode.MAVIC_GIMBAL ? FLIGHT_MODE_HOVER_RECON : FLIGHT_MODE_STABILIZED;
-		return new PilotControlAxes(
-			mode,
-			throttle,
-			pitch,
-			roll,
-			mouseYaw,
-			feedMode == CameraFeedMode.MAVIC_GIMBAL && nadirMode ? MAVIC_MIN_PITCH_DEG : camTiltDeg,
-			true
-		);
+		// Smooth Stabilized FPV mode.
+		if (!predictor.hasSteppedSinceLastTick()) {
+			predictor.stepStabilizedTickFallback(
+				safeDt, forwardDown, backwardDown, leftDown, rightDown, climbDown, descendDown, groundedIdle
+			);
+		}
+		float fwd = predictor.forwardAxis();
+		float str = predictor.strafeAxis();
+		float vert = predictor.verticalAxis();
+		float yaw = predictor.consumeTickAvgStabYaw();
+		predictor.resetTickAccumulators();
+		return new PilotControlAxes(FLIGHT_MODE_STABILIZED, vert, fwd, str, yaw, camTiltDeg, true);
 	}
 
 	public Optional<CameraPose> computeCameraPose(
@@ -726,15 +855,49 @@ public final class UavCameraState {
 		double x = InterpolationMath.lerp(prev.pos()[0], curr.pos()[0], alpha);
 		double y = InterpolationMath.lerp(prev.pos()[1], curr.pos()[1], alpha);
 		double z = InterpolationMath.lerp(prev.pos()[2], curr.pos()[2], alpha);
-		float yawRad = InterpolationMath.lerpAngleRad(prev.yawRad(), curr.yawRad(), alpha);
-		float pitchRad = InterpolationMath.lerpAngleRad(prev.pitchRad(), curr.pitchRad(), alpha);
-		float rollRad = InterpolationMath.lerpAngleRad(prev.rollRad(), curr.rollRad(), alpha);
+		Quaternionf prevRot = InterpolationMath.chassisRotationYXZ(prev.yawRad(), prev.pitchRad(), prev.rollRad());
+		Quaternionf nextRot = InterpolationMath.chassisRotationYXZ(curr.yawRad(), curr.pitchRad(), curr.rollRad());
+		Quaternionf serverBodyRot = new Quaternionf(prevRot).slerp(nextRot, alpha).normalize();
+		float serverYawRad = InterpolationMath.lerpAngleRad(prev.yawRad(), curr.yawRad(), alpha);
 		float gimbalYawInterp = InterpolationMath.lerpAngleRad(prev.gimbalYawRad(), curr.gimbalYawRad(), alpha);
 		float gimbalPitchInterp = InterpolationMath.lerpAngleRad(prev.gimbalPitchRad(), curr.gimbalPitchRad(), alpha);
 		float vx = InterpolationMath.lerp(prev.vel()[0], curr.vel()[0], alpha);
 		float vy = InterpolationMath.lerp(prev.vel()[1], curr.vel()[1], alpha);
 		float vz = InterpolationMath.lerp(prev.vel()[2], curr.vel()[2], alpha);
 		float propRpm = InterpolationMath.lerp(prev.propRpm(), curr.propRpm(), alpha);
+
+		boolean groundedIdle = curr.flightPhase() == UavFlightPhase.GROUNDED_IDLE;
+		this.lastGroundedIdle = groundedIdle;
+		this.lastServerBodyRot.set(serverBodyRot);
+
+		if (feedMode == CameraFeedMode.FPV_CAM) {
+			float massKg = (curr.flags() & Sector0Flags.UAV_FLAG_FIBER_OPTIC) != 0
+				? FPV_FIBER_MASS_KG
+				: FPV_RADIO_MASS_KG;
+			predictor.setMassKg(massKg);
+		}
+
+		if (Float.isFinite(dtS) && dtS > 0.0f) {
+			if (feedMode == CameraFeedMode.FPV_CAM) {
+				if (acroMode) {
+					predictor.stepAcro(
+						dtS, liveForwardDown, liveBackwardDown, liveLeftDown, liveRightDown,
+						groundedIdle, serverBodyRot
+					);
+				} else {
+					predictor.stepStabilized(
+						dtS, liveForwardDown, liveBackwardDown, liveLeftDown, liveRightDown,
+						liveClimbDown, liveDescendDown, groundedIdle
+					);
+				}
+			} else if (feedMode == CameraFeedMode.MAVIC_GIMBAL) {
+				boolean forceSnap = curr.flightPhase() == UavFlightPhase.FAILSAFE_RTH_OR_HOVER;
+				predictor.stepMavic(
+					dtS, liveForwardDown, liveBackwardDown, liveLeftDown, liveRightDown,
+					liveClimbDown, liveDescendDown, groundedIdle, serverYawRad, nadirMode, forceSnap
+				);
+			}
+		}
 
 		float dAng = Math.abs(wrapAngleRad(curr.yawRad() - prev.yawRad()))
 			+ Math.abs(wrapAngleRad(curr.pitchRad() - prev.pitchRad()))
@@ -749,7 +912,18 @@ public final class UavCameraState {
 			? shakeController.sampleUavShake(dtS, propwashShakeIntensity, diveBuffetIntensity)
 			: ShakeOffset.ZERO;
 
-		Quaternionf bodyRot = InterpolationMath.chassisRotationYXZ(yawRad, pitchRad, rollRad);
+		float effectiveMavicYawRad = (feedMode == CameraFeedMode.MAVIC_GIMBAL && Float.isFinite(dtS) && dtS > 0.0f)
+			? predictor.predictedMavicYawRad()
+			: serverYawRad;
+		Quaternionf bodyRot;
+		if (feedMode == CameraFeedMode.FPV_CAM && acroMode && predictor.hasOrientationInitialized()) {
+			bodyRot = predictor.bodyOrientation(new Quaternionf());
+		} else if (feedMode == CameraFeedMode.MAVIC_GIMBAL) {
+			// Stabilized gimbal eye follows level Mavic yaw only so body pitch/roll tilts never jerk eye position.
+			bodyRot = new Quaternionf().rotationY(effectiveMavicYawRad);
+		} else {
+			bodyRot = serverBodyRot;
+		}
 		Vector3f localEyeM = resolveCameraBoneOffsetMeters(uav.specId(), uavAssets);
 		bodyRot.transform(localEyeM);
 		double eyeX = x + localEyeM.x;
@@ -774,7 +948,7 @@ public final class UavCameraState {
 				}
 				Vector3f euler = qCam.getEulerAnglesYXZ(new Vector3f());
 				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(euler.y));
-				outPitchDeg = (float) -Math.toDegrees(euler.x);
+				outPitchDeg = Float.isFinite(euler.x) ? (float) -Math.toDegrees(euler.x) : 0.0f;
 				outRollDeg = InterpolationMath.wrapDegrees((float) Math.toDegrees(euler.z));
 			}
 			case LANCET_NOSE -> {
@@ -789,7 +963,7 @@ public final class UavCameraState {
 				}
 				Vector3f euler = qCam.getEulerAnglesYXZ(new Vector3f());
 				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(euler.y));
-				outPitchDeg = (float) -Math.toDegrees(euler.x);
+				outPitchDeg = Float.isFinite(euler.x) ? (float) -Math.toDegrees(euler.x) : 0.0f;
 				outRollDeg = InterpolationMath.wrapDegrees((float) Math.toDegrees(euler.z));
 			}
 			case PUMA_GIMBAL -> {
@@ -805,15 +979,18 @@ public final class UavCameraState {
 			}
 			case MAVIC_GIMBAL -> {
 				float invZ = 1.0f / sqrtZoom;
-				float targetPitchDeg = nadirMode ? MAVIC_MIN_PITCH_DEG : camTiltDeg;
-				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(yawRad) + shake.yawDeg() * invZ);
+				float targetPitchDeg = (Float.isFinite(dtS) && dtS > 0.0f)
+					? predictor.smoothMavicPitchDeg()
+					: (nadirMode ? MAVIC_MIN_PITCH_DEG : camTiltDeg);
+				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(effectiveMavicYawRad) + shake.yawDeg() * invZ);
 				outPitchDeg = Math.clamp(-targetPitchDeg + shake.pitchDeg() * invZ, -89.95f, 90.0f);
 				outRollDeg = 0.0f;
 			}
 			default -> {
-				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(yawRad));
-				outPitchDeg = (float) -Math.toDegrees(pitchRad);
-				outRollDeg = InterpolationMath.wrapDegrees((float) Math.toDegrees(rollRad));
+				Vector3f euler = serverBodyRot.getEulerAnglesYXZ(new Vector3f());
+				outYawDeg = InterpolationMath.wrapDegrees(180.0f - (float) Math.toDegrees(euler.y));
+				outPitchDeg = (float) -Math.toDegrees(euler.x);
+				outRollDeg = InterpolationMath.wrapDegrees((float) Math.toDegrees(euler.z));
 			}
 		}
 
@@ -830,7 +1007,7 @@ public final class UavCameraState {
 		switch (feedMode) {
 			case FPV_CAM -> {
 				float rpmNorm = Math.clamp((propRpm - 2200.0f) / 4300.0f, 0.0f, 1.0f);
-				float thrBoost = acroMode ? Math.max(rpmNorm, acroThrottle) : rpmNorm;
+				float thrBoost = acroMode ? Math.max(rpmNorm, predictor.throttle01()) : rpmNorm;
 				propwashShakeIntensity = Math.clamp(
 					0.08f + 0.42f * thrBoost + 0.35f * Math.clamp(speedMps / 34.0f, 0.0f, 1.0f) + 0.25f * angRateNorm,
 					0.0f, 1.0f

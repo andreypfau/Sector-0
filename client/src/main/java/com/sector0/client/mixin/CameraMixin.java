@@ -202,6 +202,18 @@ public abstract class CameraMixin {
 		uavCam.reconcile(worldState, concussionOnFoot);
 
 		if (uavCam.isActive()) {
+			if (minecraft.options != null && minecraft.gui.screen() == null && !minecraft.isPaused()) {
+				uavCam.setLiveKeyInputs(
+					minecraft.options.keyUp.isDown(),
+					minecraft.options.keyDown.isDown(),
+					minecraft.options.keyLeft.isDown(),
+					minecraft.options.keyRight.isDown(),
+					minecraft.options.keyJump.isDown(),
+					minecraft.options.keyShift.isDown()
+				);
+			} else {
+				uavCam.setLiveKeyInputs(false, false, false, false, false, false);
+			}
 			CameraPose uavPose = uavCam.computeCameraPose(
 				worldState,
 				Sector0ClientMod.uavAssetRegistry(),

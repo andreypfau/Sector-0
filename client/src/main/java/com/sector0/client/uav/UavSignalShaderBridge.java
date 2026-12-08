@@ -311,7 +311,8 @@ public final class UavSignalShaderBridge {
 		}
 
 		Identifier cinemaId = null;
-		if (!flirActive && !nvgActive && !externalIrisActive && tier != null && tier != ShaderTier.OFF
+		boolean suppressCinemaForUav = !strategicActive && uavCamActive;
+		if (!suppressCinemaForUav && !flirActive && !nvgActive && !externalIrisActive && tier != null && tier != ShaderTier.OFF
 			&& (dynamicLightsEnabled || bloomEnabled || atmosphereEnabled)) {
 			Identifier cand = Sector0ShaderBridge.postEffectIdFor(tier);
 			if (isPostEffectValid(minecraft, cand)) {
@@ -380,7 +381,11 @@ public final class UavSignalShaderBridge {
 		} else if (!strategicActive && !uavCamActive && infantryNvgActive) {
 			nvgActive = true;
 		}
-		Identifier cinemaId = Sector0ShaderBridge.resolveActivePostEffect(minecraft, flirActive, nvgActive);
+		boolean suppressCinemaForUav = !strategicActive && uavCamActive;
+		// Suppress cinema_* during active UAV feeds so uav_signal never stacks with Kawase bloom / dynamic-light pass.
+		Identifier cinemaId = Sector0ShaderBridge.resolveActivePostEffect(
+			minecraft, flirActive || suppressCinemaForUav, nvgActive
+		);
 		Identifier concId = (!strategicActive && !uavCamActive && concussionActive)
 			? Sector0ShaderBridge.resolveConcussionFallbackPostEffect(minecraft, flirActive, nvgActive, strategicActive)
 			: null;

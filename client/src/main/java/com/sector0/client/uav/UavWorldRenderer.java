@@ -93,7 +93,7 @@ public final class UavWorldRenderer {
 		var camState = ctx.levelState().cameraRenderState;
 		Vec3 cam = camState.pos;
 		float partialTick = Math.clamp(ctx.levelState().worldPartialTicks, 0.0f, 1.0f);
-		long frameNs = System.nanoTime();
+		long frameNs = Sector0WorldRenderer.frameTimeNs();
 		Minecraft mc = Minecraft.getInstance();
 		ClientLevel level = mc != null ? mc.level : null;
 		boolean flirActive = Sector0ClientMod.opticsState().isFlirActive()
@@ -251,14 +251,22 @@ public final class UavWorldRenderer {
 		float worldGimbalYawRad,
 		float worldGimbalPitchRad
 	) {
+		Quaternionf airframeRot = InterpolationMath.chassisRotationYXZ(
+			airframeYawRad, airframePitchRad, airframeRollRad
+		);
+		return computePumaGimbalMotions(airframeRot, worldGimbalYawRad, worldGimbalPitchRad);
+	}
+
+	private static Map<String, BoneMotion> computePumaGimbalMotions(
+		Quaternionf airframeRot,
+		float worldGimbalYawRad,
+		float worldGimbalPitchRad
+	) {
 		float cp = (float) Math.cos(worldGimbalPitchRad);
 		Vector3f worldLook = new Vector3f(
 			(float) -Math.sin(worldGimbalYawRad) * cp,
 			(float) Math.sin(worldGimbalPitchRad),
 			(float) -Math.cos(worldGimbalYawRad) * cp
-		);
-		Quaternionf airframeRot = InterpolationMath.chassisRotationYXZ(
-			airframeYawRad, airframePitchRad, airframeRollRad
 		);
 		Vector3f localLook = airframeRot.conjugate(new Quaternionf()).transform(worldLook);
 		float localYawRad = (float) Math.atan2(-localLook.x, -localLook.z);
@@ -437,9 +445,9 @@ public final class UavWorldRenderer {
 		double x = InterpolationMath.lerp(prev.pos()[0], curr.pos()[0], alpha);
 		double y = InterpolationMath.lerp(prev.pos()[1], curr.pos()[1], alpha);
 		double z = InterpolationMath.lerp(prev.pos()[2], curr.pos()[2], alpha);
-		float yawRad = InterpolationMath.lerpAngleRad(prev.yawRad(), curr.yawRad(), alpha);
-		float pitchRad = InterpolationMath.lerpAngleRad(prev.pitchRad(), curr.pitchRad(), alpha);
-		float rollRad = InterpolationMath.lerpAngleRad(prev.rollRad(), curr.rollRad(), alpha);
+		Quaternionf prevRot = InterpolationMath.chassisRotationYXZ(prev.yawRad(), prev.pitchRad(), prev.rollRad());
+		Quaternionf nextRot = InterpolationMath.chassisRotationYXZ(curr.yawRad(), curr.pitchRad(), curr.rollRad());
+		Quaternionf bodyRot = new Quaternionf(prevRot).slerp(nextRot, alpha).normalize();
 		float elevonL = InterpolationMath.lerp(prev.elevonLeftRad(), curr.elevonLeftRad(), alpha);
 		float elevonR = InterpolationMath.lerp(prev.elevonRightRad(), curr.elevonRightRad(), alpha);
 		float gimbalYaw = InterpolationMath.lerpAngleRad(prev.gimbalYawRad(), curr.gimbalYawRad(), alpha);
@@ -448,7 +456,7 @@ public final class UavWorldRenderer {
 		float propPhaseRad = entity.propPhaseAtNs(frameNs);
 
 		Map<String, BoneMotion> motions = buildActiveUavMotions(
-			uavAssets.id(), yawRad, pitchRad, rollRad, elevonL, elevonR, gimbalYaw, gimbalPitch, propPhaseRad
+			uavAssets.id(), bodyRot, elevonL, elevonR, gimbalYaw, gimbalPitch, propPhaseRad
 		);
 		Map<String, Matrix4f> uavBones = EquipmentWorldRenderer.resolveEquipmentBones(
 			uavAssets.geo(), uavAssets.unitsPerMeter(), motions
@@ -467,7 +475,7 @@ public final class UavWorldRenderer {
 
 		poseStack.pushPose();
 		poseStack.translate(x - cam.x, y - cam.y, z - cam.z);
-		poseStack.rotate(InterpolationMath.chassisRotationYXZ(yawRad, pitchRad, rollRad));
+		poseStack.rotate(bodyRot);
 
 		submitGeoModel(
 			poseStack, collector, uavAssets.geo(), uavAssets.textureId(),
@@ -485,9 +493,7 @@ public final class UavWorldRenderer {
 
 	private static Map<String, BoneMotion> buildActiveUavMotions(
 		String specId,
-		float yawRad,
-		float pitchRad,
-		float rollRad,
+		Quaternionf airframeRot,
 		float elevonL,
 		float elevonR,
 		float gimbalYaw,
@@ -503,7 +509,7 @@ public final class UavWorldRenderer {
 			}
 			case UavAssetRegistry.ID_RQ20_PUMA -> {
 				motions.put("propeller", new BoneMotion(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, propPhaseRad));
-				motions.putAll(computePumaGimbalMotions(yawRad, pitchRad, rollRad, gimbalYaw, gimbalPitch));
+				motions.putAll(computePumaGimbalMotions(airframeRot, gimbalYaw, gimbalPitch));
 			}
 			case UavAssetRegistry.ID_FPV_QUAD_10 -> {
 				putQuadRotorMotions(motions, propPhaseRad);
