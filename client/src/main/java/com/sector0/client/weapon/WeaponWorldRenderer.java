@@ -17,6 +17,7 @@ import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.weapon.WeaponAssetRegistry.WeaponModelAssets;
 import com.sector0.client.weapon.WeaponClientState.WeaponActionAnim;
 import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
+import com.sector0.client.weapon.WeaponSpecLoader.AttachmentDef;
 import com.sector0.client.weapon.WeaponSpecLoader.FireMode;
 import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
@@ -277,6 +278,7 @@ public final class WeaponWorldRenderer {
 		ItemStack mainStack = fph.mainHandItem == null ? ItemStack.EMPTY : fph.mainHandItem;
 		String mainId = WeaponAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
 		if (mainId == null) {
+			Sector0ClientMod.weaponClientState().clearProjectedOcularLens();
 			return;
 		}
 		Minecraft mc = Minecraft.getInstance();
@@ -291,6 +293,7 @@ public final class WeaponWorldRenderer {
 		stepFirstPersonRenderKinematics(mc, ws, reg, mainId, mainStack);
 
 		if (!WeaponAssetRegistry.isWeaponId(mainId)) {
+			ws.clearProjectedOcularLens();
 			if (WeaponAssetRegistry.isFirearmRelatedItem(mainId)) {
 				submitFirstPersonStandaloneProp(
 					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
@@ -338,15 +341,22 @@ public final class WeaponWorldRenderer {
 		float rollT = phys.isRolling() ? Mth.sin(phys.rollProgress01() * Mth.PI) : 0.0f;
 
 		// Heroic MCSP/SBW foreground framing: substantial, shouldered, slightly angled inward toward crosshair,
-		// transitioning along a weighted curved ADS arc to a dead-center sight picture.
+		// transitioning along a weighted curved ADS arc to a dead-center sight picture driven by optic eye_anchor.
 		float hipX = 0.160f;
 		float hipY = -0.156f;
 		float hipZ = -0.312f;
 
-		float adsEyeY = resolveAdsEyeOffsetMetersY(rifleAssets, attachments, ws.isBackupIronsActive()) * WEAPON_1P_SCALE;
-		float adsX = 0.0f;
-		float adsY = -adsEyeY;
-		float adsZ = -0.220f;
+		String equippedOpticId = attachments.get(AttachSlotKind.OPTIC.index());
+		WeaponModelAssets opticAssets = (equippedOpticId != null && !equippedOpticId.isEmpty())
+			? reg.tryGetAttachment(equippedOpticId).orElse(null)
+			: null;
+		AttachmentDef opticDef = (equippedOpticId != null && !equippedOpticId.isEmpty())
+			? catalog.attachment(equippedOpticId).orElse(null)
+			: null;
+		Vector3f adsEyeM = resolveAdsEyeTransformMeters(rifleAssets, opticAssets, opticDef, ws.isBackupIronsActive());
+		float adsX = adsEyeM.x;
+		float adsY = adsEyeM.y;
+		float adsZ = adsEyeM.z;
 
 		float adsArc = Mth.sin(adsT * Mth.PI) * (1.0f - custT);
 		float posX = Mth.lerp(adsT, hipX, adsX) - 0.010f * adsArc;
@@ -516,23 +526,17 @@ public final class WeaponWorldRenderer {
 			.rotate(Axis.XP.rotationDegrees(rotPitch))
 			.rotate(Axis.ZP.rotationDegrees(rotRoll));
 
-		String equippedOpticId = attachments.get(AttachSlotKind.OPTIC.index());
-		boolean hideForMagnifiedScope = WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive(
-			equippedOpticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode()
-		);
-
-		// Render base rifle geometry (hidden once magnified ocular scope overlay takes over so 3D housing never blocks lens)
+		// Non-fullscreen 3D optics (Approach A): base rifle, hollow scope housing & hands ALWAYS render in ADS.
 		boolean flirActive = Sector0ClientMod.opticsState().isFlirActive();
 		float barrelHeat = ws.heat01();
-		if (!hideForMagnifiedScope) {
-			submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, 0, barrelHeat, flirActive, false);
-		}
+		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, 0, barrelHeat, flirActive, false);
 
 		// Render docked child attachments on canonical slot_* anchor frames + outline on selected slot in C mode
 		boolean showOutline = ws.isCustomizeMode() && custT > 0.25f;
 		AttachSlotKind targetSlot = ws.selectedSlotKind();
 		Vector3f dynamicMuzzleLocalM = null;
 		Vector3f gripLeftHandLocalM = null;
+		boolean projectedMagnifiedLens = false;
 
 		for (AttachSlotKind slot : AttachSlotKind.ALL) {
 			String attId = attachments.get(slot.index());
@@ -584,25 +588,58 @@ public final class WeaponWorldRenderer {
 
 			int skipMagRoundMask = (slot == AttachSlotKind.MAG) ? computeHiddenMagRoundMask(ws.magCountFor3DVisuals()) : 0;
 			boolean isHotMuzzle = slot == AttachSlotKind.MUZZLE && barrelHeat > 0.22f;
-			if (!hideForMagnifiedScope) {
-				submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, skipMagRoundMask, isHotMuzzle ? barrelHeat : 0.0f, flirActive, isHotMuzzle);
+			submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, skipMagRoundMask, isHotMuzzle ? barrelHeat : 0.0f, flirActive, isHotMuzzle);
 
-				if (highlightThis) {
-					submitWhiteInvertedHullOutline(poseStack, collector, attAssets.geo(), rawAttBones, attRootMeterMat, skipMagRoundMask);
-				}
+			if (highlightThis) {
+				submitWhiteInvertedHullOutline(poseStack, collector, attAssets.geo(), rawAttBones, attRootMeterMat, skipMagRoundMask);
+			}
 
-				if (slot == AttachSlotKind.OPTIC && !ws.isCustomizeMode() && WeaponOpticReticleRenderer.isCollimatorOptic(attId)) {
+			if (slot == AttachSlotKind.OPTIC && !ws.isCustomizeMode()) {
+				if (WeaponOpticReticleRenderer.isCollimatorOptic(attId)) {
 					Matrix4f reticleGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "reticle_plane");
 					if (reticleGeo == null) {
 						reticleGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "glass");
 					}
 					if (reticleGeo == null) {
-						// Fallback slightly above rail anchor if model doesn't define a dedicated reticle bone
 						reticleGeo = new Matrix4f().translation(0.0f, 1.05f, 0.0f);
 					}
 					WeaponOpticReticleRenderer.submitFirstPersonCollimatorReticle(
 						poseStack, collector, attId, attRootMeterMat, reticleGeo, ws.isInfantryNvgActive(), ws.adsProgress01()
 					);
+				} else if (WeaponOpticReticleRenderer.isMagnifiedOcular3DActive(
+					attId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode()
+				)) {
+					Matrix4f lensRearGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "lens_rear");
+					if (lensRearGeo == null) {
+						lensRearGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "eye_anchor");
+					}
+					if (lensRearGeo == null) {
+						lensRearGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "reticle_plane");
+					}
+					if (lensRearGeo == null) {
+						lensRearGeo = new Matrix4f().translation(0.0f, 1.40f, 1.20f);
+					}
+					Matrix4f reticleGeo = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "reticle_plane");
+					if (reticleGeo == null) {
+						reticleGeo = new Matrix4f(lensRearGeo).translate(0.0f, 0.0f, -0.60f);
+					}
+					float lensRadiusU = opticDef != null && opticDef.ocularLensRadiusU() > 0.01f
+						? opticDef.ocularLensRadiusU()
+						: 0.70f;
+					float lensRadiusM = lensRadiusU * invU;
+					WeaponOpticReticleRenderer.EyeReliefShadowParams shadow =
+						WeaponOpticReticleRenderer.computeEyeReliefShadowOffset(
+							phys.lagYawDeg(), phys.lagPitchDeg(),
+							phys.springYawDeg(), phys.springPitchDeg(),
+							ws.adsProgress01(), lensRadiusM
+						);
+					WeaponOpticReticleRenderer.submitFirstPersonMagnifiedOcularScope(
+						poseStack, collector, attId, attRootMeterMat, lensRearGeo, reticleGeo,
+						lensRadiusM, shadow, ws.isInfantryNvgActive(), ws.adsProgress01()
+					);
+					if (mc != null && projectViewOcularLensCircle(mc, weaponViewPose, attRootMeterMat, lensRearGeo, lensRadiusM, ws)) {
+						projectedMagnifiedLens = true;
+					}
 				}
 			}
 			if (slot == AttachSlotKind.MUZZLE) {
@@ -647,8 +684,12 @@ public final class WeaponWorldRenderer {
 			}
 		}
 
-		// Render solid Minecraft 1P arms cleanly gripping pistol grip & mid-handguard (hidden when magnified scope is active)
-		if (!hideForMagnifiedScope && !avatarState.isInvisible && avatarRenderer != null) {
+		if (!projectedMagnifiedLens) {
+			ws.clearProjectedOcularLens();
+		}
+
+		// Render solid Minecraft 1P arms cleanly gripping pistol grip & mid-handguard (always visible in Approach A!)
+		if (!avatarState.isInvisible && avatarRenderer != null) {
 			Vector3f rightIkM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "hand_right_ik", 0.0f, -0.036f, 0.012f);
 			boolean hasVertGrip = "grip_rk1_vert".equals(attachments.get(AttachSlotKind.UNDERBARREL.index()));
 			Vector3f baseLeftFist = gripLeftHandLocalM != null
@@ -1381,29 +1422,117 @@ public final class WeaponWorldRenderer {
 		return out;
 	}
 
-	private static float resolveAdsEyeOffsetMetersY(
+	/**
+	 * Resolves the 1st-person ADS rifle translation {@code (adsX, adsY, adsZ)} in view-space meters so the
+	 * camera eye aligns dead-center through the equipped optic's {@code eye_anchor} (or {@code backup_eye_anchor}
+	 * for ACOG 1× top irons) at {@link AttachmentDef#adsEyeReliefZM()}, with safe fallback to iron sights.
+	 */
+	public static Vector3f resolveAdsEyeTransformMeters(
 		WeaponModelAssets rifleAssets,
-		List<String> attachments,
+		WeaponModelAssets opticAssets,
+		AttachmentDef opticDef,
 		boolean backupIrons
 	) {
-		WeaponModelMeta meta = rifleAssets.meta();
-		float invU = 1.0f / rifleAssets.unitsPerMeter();
-		float ironY = (meta != null && meta.adsIronEyeOffsetU().length >= 2)
-			? meta.adsIronEyeOffsetU()[1] * invU
-			: 0.115f;
-		String opticId = attachments.size() > AttachSlotKind.OPTIC.index()
-			? attachments.get(AttachSlotKind.OPTIC.index())
-			: "";
-		if (opticId == null || opticId.isEmpty()) {
-			return ironY;
+		float unitsPerM = (rifleAssets != null && Float.isFinite(rifleAssets.unitsPerMeter()) && rifleAssets.unitsPerMeter() > 0.0f)
+			? rifleAssets.unitsPerMeter()
+			: WeaponSpecLoader.DEFAULT_UNITS_PER_METER;
+		float invU = WEAPON_1P_SCALE / unitsPerM;
+		WeaponModelMeta meta = rifleAssets != null ? rifleAssets.meta() : null;
+		float[] ironU = (meta != null && meta.adsIronEyeOffsetU().length >= 2)
+			? meta.adsIronEyeOffsetU()
+			: new float[] {0.0f, 3.68f, 5.2f};
+		float fallbackX = Float.isFinite(ironU[0]) ? ironU[0] * invU : 0.0f;
+		float fallbackY = Float.isFinite(ironU[1]) ? -ironU[1] * invU : -0.115f * WEAPON_1P_SCALE;
+		float fallbackZ = -WeaponSpecLoader.DEFAULT_ADS_EYE_RELIEF_Z_M;
+
+		if (rifleAssets == null || opticAssets == null || opticDef == null) {
+			return new Vector3f(fallbackX, fallbackY, fallbackZ);
 		}
-		return switch (opticId) {
-			case "optic_1p87" -> (3.10f + 1.30f) * invU;
-			case "optic_eotech_exps3" -> (3.10f + 1.30f) * invU;
-			case "optic_1p78_kashtan" -> (3.10f + 1.38f) * invU;
-			case "optic_acog_ta31" -> backupIrons ? ((3.10f + 2.05f) * invU) : ((3.10f + 1.38f) * invU);
-			default -> ironY + 0.025f;
-		};
+
+		Map<String, Matrix4f> rifleBones = resolveRawGeoBones(rifleAssets.geo(), Map.of());
+		Matrix4f slotOpticGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rifleBones, AttachSlotKind.OPTIC.anchorBoneName());
+		if (slotOpticGeo == null) {
+			return new Vector3f(fallbackX, fallbackY, fallbackZ);
+		}
+
+		Map<String, Matrix4f> opticBones = resolveRawGeoBones(opticAssets.geo(), Map.of());
+		boolean useBackup = backupIrons && opticDef.hasBackupIrons();
+		Matrix4f eyeGeo = null;
+		if (useBackup) {
+			eyeGeo = resolveAnchorFrameGeo(opticAssets.geo(), opticBones, "backup_eye_anchor");
+		}
+		if (eyeGeo == null) {
+			eyeGeo = resolveAnchorFrameGeo(opticAssets.geo(), opticBones, "eye_anchor");
+		}
+		if (eyeGeo == null) {
+			eyeGeo = resolveAnchorFrameGeo(opticAssets.geo(), opticBones, "lens_rear");
+		}
+		if (eyeGeo == null) {
+			eyeGeo = resolveAnchorFrameGeo(opticAssets.geo(), opticBones, "reticle_plane");
+		}
+		if (eyeGeo == null) {
+			return new Vector3f(fallbackX, fallbackY, fallbackZ);
+		}
+
+		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
+		Vector3f eyeLocalM = new Vector3f();
+		new Matrix4f(mirrorScale).mul(slotOpticGeo).mul(eyeGeo).transformPosition(eyeLocalM);
+		if (!eyeLocalM.isFinite()) {
+			return new Vector3f(fallbackX, fallbackY, fallbackZ);
+		}
+
+		float targetReliefZ = useBackup
+			? 0.215f
+			: Math.clamp(opticDef.adsEyeReliefZM(), 0.06f, 0.45f);
+		return new Vector3f(
+			-eyeLocalM.x,
+			-eyeLocalM.y,
+			-targetReliefZ - eyeLocalM.z
+		);
+	}
+
+	private static boolean projectViewOcularLensCircle(
+		Minecraft mc,
+		Matrix4f weaponViewPose,
+		Matrix4f attRootMeterMat,
+		Matrix4f lensRearGeo,
+		float lensRadiusM,
+		WeaponClientState ws
+	) {
+		Matrix4f viewFromLens = new Matrix4f(weaponViewPose).mul(attRootMeterMat).mul(lensRearGeo);
+		Vector3f centerV = viewFromLens.transformPosition(new Vector3f(0.0f, 0.0f, 0.0f));
+		if (!centerV.isFinite() || centerV.z >= -0.02f) {
+			return false;
+		}
+		Vector3f upV = viewFromLens.transformDirection(new Vector3f(0.0f, 1.0f, 0.0f));
+		if (upV.lengthSquared() < 1e-6f) {
+			return false;
+		}
+		upV.normalize();
+		Vector3f topV = new Vector3f(centerV).fma(lensRadiusM, upV);
+		if (!topV.isFinite() || topV.z >= -0.02f) {
+			return false;
+		}
+		var win = mc.getWindow();
+		float fbW = Math.max(1.0f, win.getWidth());
+		float fbH = Math.max(1.0f, win.getHeight());
+		float aspect = fbW / fbH;
+		// 1P weapon renders in fixed 70-degree vertical hand FOV
+		float tanHalfHand = (float) Math.tan(Math.toRadians(35.0));
+
+		float ndcX = centerV.x / (-centerV.z * tanHalfHand * aspect);
+		float ndcY = centerV.y / (-centerV.z * tanHalfHand);
+		float topNdcY = topV.y / (-topV.z * tanHalfHand);
+
+		// OpenGL bottom-left UV space matching s0_weapon_fx.fsh texCoord
+		float lensU = ndcX * 0.5f + 0.5f;
+		float lensV = ndcY * 0.5f + 0.5f;
+		float lensRadiusNormY = Math.abs(topNdcY - ndcY) * 0.5f;
+		if (!Float.isFinite(lensU) || !Float.isFinite(lensV) || !Float.isFinite(lensRadiusNormY) || lensRadiusNormY <= 0.02f) {
+			return false;
+		}
+		ws.updateProjectedOcularLens(lensU, lensV, lensRadiusNormY, true);
+		return true;
 	}
 
 	private static void submitFirstPersonWeaponHands(

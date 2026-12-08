@@ -183,6 +183,12 @@ public final class WeaponClientState {
 	private final double[] lastEjectPortWorldPos = new double[3];
 	private boolean hasLastEjectPortPos;
 
+	// Projected 3D magnified ocular lens screen circle (OpenGL bottom-left UV space) for s0_weapon_fx.fsh
+	private float lensScreenU = 0.5f;
+	private float lensScreenV = 0.5f;
+	private float lensScreenRadiusY;
+	private boolean lensProjectedVisible;
+
 	private DiegeticToast activeToast;
 	private String pendingRejectToast;
 
@@ -260,6 +266,10 @@ public final class WeaponClientState {
 		lastSyncedTacFlags = -1;
 		hasLastMuzzleTransform = false;
 		hasLastEjectPortPos = false;
+		lensScreenU = 0.5f;
+		lensScreenV = 0.5f;
+		lensScreenRadiusY = 0.0f;
+		lensProjectedVisible = false;
 		activeToast = null;
 		pendingRejectToast = null;
 		lastRenderFrameNs = 0L;
@@ -947,6 +957,49 @@ public final class WeaponClientState {
 
 	public synchronized Map<AttachSlotKind, ProjectedSlotAnchor> slotAnchors() {
 		return Collections.unmodifiableMap(new EnumMap<>(slotAnchors));
+	}
+
+	public synchronized void updateProjectedOcularLens(
+		float screenU,
+		float screenV,
+		float radiusNormY,
+		boolean visible
+	) {
+		if (!visible
+			|| !Float.isFinite(screenU)
+			|| !Float.isFinite(screenV)
+			|| !Float.isFinite(radiusNormY)
+			|| radiusNormY <= 0.01f) {
+			clearProjectedOcularLens();
+			return;
+		}
+		this.lensScreenU = Math.clamp(screenU, 0.05f, 0.95f);
+		this.lensScreenV = Math.clamp(screenV, 0.05f, 0.95f);
+		this.lensScreenRadiusY = Math.clamp(radiusNormY, 0.04f, 0.45f);
+		this.lensProjectedVisible = true;
+	}
+
+	public synchronized void clearProjectedOcularLens() {
+		this.lensScreenU = 0.5f;
+		this.lensScreenV = 0.5f;
+		this.lensScreenRadiusY = 0.0f;
+		this.lensProjectedVisible = false;
+	}
+
+	public synchronized float lensScreenU() {
+		return lensScreenU;
+	}
+
+	public synchronized float lensScreenV() {
+		return lensScreenV;
+	}
+
+	public synchronized float lensScreenRadiusY() {
+		return lensScreenRadiusY;
+	}
+
+	public synchronized boolean isLensProjectedVisible() {
+		return lensProjectedVisible;
 	}
 
 	/**

@@ -39,6 +39,20 @@ public final class WeaponOpticReticleRenderer {
 		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "textures/vfx/glare_starburst.png");
 
 	public static final float MAGNIFIED_SCOPE_ADS_THRESHOLD = 0.72f;
+	public static final float MAGNIFIED_OCULAR_3D_ADS_THRESHOLD = 0.15f;
+	private static final int OCULAR_RETICLE_SEGMENTS = 16;
+	private static final int OCULAR_SHADOW_SEGMENTS = 24;
+
+	/**
+	 * Clamped eye-relief scope shadow parameters inside the 3D ocular lens plane (meters).
+	 */
+	public record EyeReliefShadowParams(
+		float offXM,
+		float offYM,
+		float innerClearRadiusM,
+		float alpha01
+	) {
+	}
 
 	private WeaponOpticReticleRenderer() {
 	}
@@ -52,11 +66,23 @@ public final class WeaponOpticReticleRenderer {
 	}
 
 	/**
-	 * True once a magnified ocular scope ({@code 1P78} / {@code ACOG}) is fully engaged in ADS
-	 * (not backup 1x irons, not customize mode) so the 2D ocular reticle &amp; vignette take over cleanly
-	 * and the 3D 1st-person rifle/scope mesh hides instead of blocking the sight picture.
+	 * Always {@code false}: Sector-0 uses non-fullscreen 3D ocular scopes (Approach A) so the 3D rifle,
+	 * hollow scope housing, and hands NEVER disappear in ADS.
 	 */
 	public static boolean isMagnifiedScopeOverlayActive(
+		String opticId,
+		boolean backupIronsActive,
+		float adsProgress01,
+		boolean customizeMode
+	) {
+		return false;
+	}
+
+	/**
+	 * True when a magnified optic ({@code 1P78} / {@code ACOG}) should render its 3D circularly clipped
+	 * reticle and dynamic eye-relief shadow directly inside its hollow 3D scope tube.
+	 */
+	public static boolean isMagnifiedOcular3DActive(
 		String opticId,
 		boolean backupIronsActive,
 		float adsProgress01,
@@ -65,7 +91,54 @@ public final class WeaponOpticReticleRenderer {
 		return !customizeMode
 			&& isMagnifiedScope(opticId)
 			&& !backupIronsActive
-			&& adsProgress01 >= MAGNIFIED_SCOPE_ADS_THRESHOLD;
+			&& Float.isFinite(adsProgress01)
+			&& adsProgress01 > MAGNIFIED_OCULAR_3D_ADS_THRESHOLD;
+	}
+
+	/**
+	 * Computes dynamically shifted crescent eye-relief scope shadow parameters inside the circular 3D lens.
+	 * Guards non-finite inputs and clamps offset {@code <= 0.65 * lensRadiusM} so extreme recoil never locks black.
+	 */
+	public static EyeReliefShadowParams computeEyeReliefShadowOffset(
+		float lagYawDeg,
+		float lagPitchDeg,
+		float springYawDeg,
+		float springPitchDeg,
+		float adsProgress01,
+		float lensRadiusM
+	) {
+		float lensR = (Float.isFinite(lensRadiusM) && lensRadiusM > 0.0f)
+			? Math.clamp(lensRadiusM, 0.005f, 0.08f)
+			: 0.022f;
+		float safeLagYaw = Float.isFinite(lagYawDeg) ? lagYawDeg : 0.0f;
+		float safeLagPitch = Float.isFinite(lagPitchDeg) ? lagPitchDeg : 0.0f;
+		float safeSpringYaw = Float.isFinite(springYawDeg) ? springYawDeg : 0.0f;
+		float safeSpringPitch = Float.isFinite(springPitchDeg) ? springPitchDeg : 0.0f;
+		float ads = Float.isFinite(adsProgress01) ? Math.clamp(adsProgress01, 0.0f, 1.0f) : 0.0f;
+
+		float rawX = (-safeLagYaw * 0.085f + safeSpringYaw * 0.11f) * lensR;
+		float rawY = (safeSpringPitch * 0.14f - safeLagPitch * 0.085f) * lensR;
+		float maxOff = lensR * 0.65f;
+		float mag = (float) Math.hypot(rawX, rawY);
+		float offX = rawX;
+		float offY = rawY;
+		if (mag > maxOff && mag > 1e-6f) {
+			float s = maxOff / mag;
+			offX *= s;
+			offY *= s;
+			mag = maxOff;
+		}
+
+		float adsT = Math.clamp((ads - MAGNIFIED_OCULAR_3D_ADS_THRESHOLD) / 0.72f, 0.0f, 1.0f);
+		float adsOpen = adsT * adsT * (3.0f - 2.0f * adsT);
+		float disp01 = Math.clamp(mag / Math.max(maxOff, 1e-5f), 0.0f, 1.0f);
+		float innerRatio = Math.clamp(
+			(0.42f + (0.96f - 0.42f) * adsOpen) - disp01 * 0.24f,
+			0.38f,
+			0.96f
+		);
+		float alpha01 = Math.clamp(0.45f + 0.55f * (1.0f - adsOpen) + 0.35f * disp01, 0.45f, 0.98f);
+		return new EyeReliefShadowParams(offX, offY, lensR * innerRatio, alpha01);
 	}
 
 	public static Identifier reticleTextureFor(String opticId) {
@@ -179,8 +252,202 @@ public final class WeaponOpticReticleRenderer {
 	}
 
 	/**
-	 * Renders HUD-layer magnified scope BDC reticle ({@code 1P78} / {@code ACOG} when ADS {@code > 0.72}
-	 * and backup 1× irons are NOT active) AND the anti-cheat Iris 2D HUD blinding glare + starburst fallback.
+	 * Renders a circularly clipped 16-segment 3D BDC reticle and a dynamic 24-segment eye-relief scope shadow
+	 * annulus directly inside the hollow 3D ocular tube of {@code 1P78} / {@code ACOG} (zero GL11 stencil).
+	 */
+	public static void submitFirstPersonMagnifiedOcularScope(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		String opticId,
+		Matrix4f opticRootMeterMat,
+		Matrix4f lensRearGeo,
+		Matrix4f reticleGeo,
+		float lensRadiusM,
+		EyeReliefShadowParams shadow,
+		boolean nvgActive,
+		float adsProgress01
+	) {
+		if (!isMagnifiedScope(opticId)
+			|| opticRootMeterMat == null
+			|| lensRearGeo == null
+			|| !Float.isFinite(lensRadiusM)
+			|| lensRadiusM <= 0.002f) {
+			return;
+		}
+		Identifier reticleTex = reticleTextureFor(opticId);
+		if (reticleTex == null) {
+			return;
+		}
+		EyeReliefShadowParams safeShadow = shadow != null
+			? shadow
+			: computeEyeReliefShadowOffset(0.0f, 0.0f, 0.0f, 0.0f, adsProgress01, lensRadiusM);
+		final float radiusM = Math.clamp(lensRadiusM, 0.005f, 0.08f);
+		final Matrix4f lensLocal = new Matrix4f(opticRootMeterMat).mul(lensRearGeo);
+		final Matrix4f reticleLocal = new Matrix4f(opticRootMeterMat).mul(reticleGeo != null ? reticleGeo : lensRearGeo);
+
+		float fade01 = Math.clamp((adsProgress01 - MAGNIFIED_OCULAR_3D_ADS_THRESHOLD) / 0.35f, 0.0f, 1.0f);
+		int retAlpha = Math.clamp(Math.round((0.18f + 0.82f * fade01) * 255.0f), 0, 255);
+		final int reticleArgb = nvgActive
+			? ((Math.round(retAlpha * 0.78f) << 24) | 0x90FFA0)
+			: ((retAlpha << 24) | 0xFFFFFF);
+
+		// 1) Circularly clipped 16-segment BDC reticle (alpha-blended so black stadia AND lit chevron both render crisp)
+		if (retAlpha > 4) {
+			collector.submitCustomGeometry(
+				poseStack,
+				Sector0VfxRenderer.translucentNoDepthWriteQuads(reticleTex),
+				(pose, vc) -> {
+					Matrix4f viewFromRet = new Matrix4f(pose.pose()).mul(reticleLocal);
+					Vector3f centerV = viewFromRet.transformPosition(new Vector3f(0.0f, 0.0f, 0.0f));
+					if (!centerV.isFinite() || centerV.z >= -0.02f) {
+						return;
+					}
+					Vector3f rightV = viewFromRet.transformDirection(new Vector3f(1.0f, 0.0f, 0.0f));
+					Vector3f upV = viewFromRet.transformDirection(new Vector3f(0.0f, 1.0f, 0.0f));
+					if (rightV.lengthSquared() < 1e-6f || upV.lengthSquared() < 1e-6f) {
+						return;
+					}
+					rightV.normalize();
+					upV.normalize();
+
+					// Gentle parallax lock to bore clamped strictly inside safe UV margin (zero texture tiling!)
+					float clipR = radiusM * 0.97f;
+					float maxShift = radiusM * 0.16f;
+					float parallaxX = Math.clamp(-centerV.dot(rightV) * 0.35f, -maxShift, maxShift);
+					float parallaxY = Math.clamp(-centerV.dot(upV) * 0.35f, -maxShift, maxShift);
+					float invSpan = 1.0f / (2.0f * radiusM * 1.18f);
+
+					float cu = Math.clamp(0.5f - parallaxX * invSpan, 0.01f, 0.99f);
+					float cv = Math.clamp(0.5f + parallaxY * invSpan, 0.01f, 0.99f);
+
+					Vector3f pA = new Vector3f();
+					Vector3f pB = new Vector3f();
+					for (int i = 0; i < OCULAR_RETICLE_SEGMENTS; i++) {
+						double a0 = (2.0 * Math.PI * i) / OCULAR_RETICLE_SEGMENTS;
+						double a1 = (2.0 * Math.PI * (i + 1)) / OCULAR_RETICLE_SEGMENTS;
+						float x0 = (float) Math.cos(a0) * clipR;
+						float y0 = (float) Math.sin(a0) * clipR;
+						float x1 = (float) Math.cos(a1) * clipR;
+						float y1 = (float) Math.sin(a1) * clipR;
+
+						float u0 = Math.clamp(0.5f + (x0 - parallaxX) * invSpan, 0.01f, 0.99f);
+						float v0 = Math.clamp(0.5f - (y0 - parallaxY) * invSpan, 0.01f, 0.99f);
+						float u1 = Math.clamp(0.5f + (x1 - parallaxX) * invSpan, 0.01f, 0.99f);
+						float v1 = Math.clamp(0.5f - (y1 - parallaxY) * invSpan, 0.01f, 0.99f);
+
+						pA.set(centerV).fma(x0, rightV).fma(y0, upV);
+						pB.set(centerV).fma(x1, rightV).fma(y1, upV);
+
+						vc.addVertex(centerV.x, centerV.y, centerV.z, reticleArgb, cu, cv, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+						vc.addVertex(pA.x, pA.y, pA.z, reticleArgb, u0, v0, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+						vc.addVertex(pB.x, pB.y, pB.z, reticleArgb, u1, v1, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+						vc.addVertex(pB.x, pB.y, pB.z, reticleArgb, u1, v1, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+					}
+				}
+			);
+		}
+
+		// 2) Dynamic 24-segment eye-relief crescent scope shadow inside lens_rear (+0.001m toward eye to avoid z-fight)
+		Sector0ClientMod.decalAtlas().ensureUploaded();
+		Identifier whiteTex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
+		int shadowAlpha = Math.clamp(Math.round(safeShadow.alpha01() * 255.0f), 0, 252);
+		if (shadowAlpha <= 4) {
+			return;
+		}
+		final int outerShadowArgb = (shadowAlpha << 24) | 0x040507;
+		final int softZeroArgb = 0x00040507;
+
+		collector.submitCustomGeometry(
+			poseStack,
+			Sector0VfxRenderer.translucentNoDepthWriteQuads(whiteTex),
+			(pose, vc) -> {
+				Matrix4f viewFromLens = new Matrix4f(pose.pose()).mul(lensLocal);
+				Vector3f centerV = viewFromLens.transformPosition(new Vector3f(0.0f, 0.0f, 0.0f));
+				if (!centerV.isFinite() || centerV.z >= -0.02f) {
+					return;
+				}
+				Vector3f rightV = viewFromLens.transformDirection(new Vector3f(1.0f, 0.0f, 0.0f));
+				Vector3f upV = viewFromLens.transformDirection(new Vector3f(0.0f, 1.0f, 0.0f));
+				Vector3f backV = viewFromLens.transformDirection(new Vector3f(0.0f, 0.0f, 1.0f));
+				if (rightV.lengthSquared() < 1e-6f || upV.lengthSquared() < 1e-6f || backV.lengthSquared() < 1e-6f) {
+					return;
+				}
+				rightV.normalize();
+				upV.normalize();
+				backV.normalize();
+				centerV.fma(0.0012f, backV);
+
+				float outerR = radiusM * 1.02f;
+				float innerR = Math.min(safeShadow.innerClearRadiusM(), outerR * 0.99f);
+				float softR = innerR * 0.84f;
+				float cx = safeShadow.offXM();
+				float cy = safeShadow.offYM();
+
+				Vector3f o0 = new Vector3f(), o1 = new Vector3f();
+				Vector3f i0 = new Vector3f(), i1 = new Vector3f();
+				Vector3f s0 = new Vector3f(), s1 = new Vector3f();
+
+				for (int seg = 0; seg < OCULAR_SHADOW_SEGMENTS; seg++) {
+					double a0 = (2.0 * Math.PI * seg) / OCULAR_SHADOW_SEGMENTS;
+					double a1 = (2.0 * Math.PI * (seg + 1)) / OCULAR_SHADOW_SEGMENTS;
+					float c0 = (float) Math.cos(a0), sn0 = (float) Math.sin(a0);
+					float c1 = (float) Math.cos(a1), sn1 = (float) Math.sin(a1);
+
+					float ox0 = c0 * outerR, oy0 = sn0 * outerR;
+					float ox1 = c1 * outerR, oy1 = sn1 * outerR;
+
+					float ix0 = cx + c0 * innerR, iy0 = cy + sn0 * innerR;
+					float d0 = (float) Math.hypot(ix0, iy0);
+					if (d0 > outerR && d0 > 1e-6f) {
+						ix0 *= outerR / d0;
+						iy0 *= outerR / d0;
+					}
+					float ix1 = cx + c1 * innerR, iy1 = cy + sn1 * innerR;
+					float d1 = (float) Math.hypot(ix1, iy1);
+					if (d1 > outerR && d1 > 1e-6f) {
+						ix1 *= outerR / d1;
+						iy1 *= outerR / d1;
+					}
+
+					float sx0 = cx + c0 * softR, sy0 = cy + sn0 * softR;
+					float sd0 = (float) Math.hypot(sx0, sy0);
+					if (sd0 > outerR && sd0 > 1e-6f) {
+						sx0 *= outerR / sd0;
+						sy0 *= outerR / sd0;
+					}
+					float sx1 = cx + c1 * softR, sy1 = cy + sn1 * softR;
+					float sd1 = (float) Math.hypot(sx1, sy1);
+					if (sd1 > outerR && sd1 > 1e-6f) {
+						sx1 *= outerR / sd1;
+						sy1 *= outerR / sd1;
+					}
+
+					o0.set(centerV).fma(ox0, rightV).fma(oy0, upV);
+					o1.set(centerV).fma(ox1, rightV).fma(oy1, upV);
+					i0.set(centerV).fma(ix0, rightV).fma(iy0, upV);
+					i1.set(centerV).fma(ix1, rightV).fma(iy1, upV);
+					s0.set(centerV).fma(sx0, rightV).fma(sy0, upV);
+					s1.set(centerV).fma(sx1, rightV).fma(sy1, upV);
+
+					// Outer solid eye-relief crescent ring (CCW facing camera +Z)
+					vc.addVertex(i0.x, i0.y, i0.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+					vc.addVertex(o0.x, o0.y, o0.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+					vc.addVertex(o1.x, o1.y, o1.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+					vc.addVertex(i1.x, i1.y, i1.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+
+					// Soft optical penumbra strip fading smoothly into clear lens center
+					vc.addVertex(s0.x, s0.y, s0.z, softZeroArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+					vc.addVertex(i0.x, i0.y, i0.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+					vc.addVertex(i1.x, i1.y, i1.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+					vc.addVertex(s1.x, s1.y, s1.z, softZeroArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+				}
+			}
+		);
+	}
+
+	/**
+	 * Renders compact ACOG 1× backup hint (zero 2D scope overlay!) and the anti-cheat Iris 2D HUD
+	 * blinding glare + starburst fallback.
 	 */
 	public static void renderHudScopeAndIrisFallback(GuiGraphicsExtractor gfx, Minecraft mc, int screenW, int screenH) {
 		if (gfx == null || mc == null || UavCameraState.shared().isActive()) {
@@ -192,60 +459,17 @@ public final class WeaponOpticReticleRenderer {
 			&& Sector0ClientMod.worldState().localSeat().isEmpty();
 		if (holding) {
 			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
-			if (isMagnifiedScopeOverlayActive(opticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode())) {
-				renderMagnifiedScopeReticle(gfx, ws, opticId, screenW, screenH);
+			if ("optic_acog_ta31".equals(opticId)
+				&& isMagnifiedOcular3DActive(opticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode())
+				&& ws.adsProgress01() >= MAGNIFIED_SCOPE_ADS_THRESHOLD) {
+				String hint = "4×  [Колесо / LCtrl+ПКМ: 1×]";
+				gfx.centeredText(mc.font, hint, screenW / 2, screenH - 22, 0x99CBD6E2);
 			}
 		}
 
 		// Anti-cheat Iris fallback: when Iris shader pack disables post-passes, draw equivalent 2D glare + starburst!
 		if (WeaponShaderBridge.shouldUseIrisHudGlareFallback()) {
 			renderIrisHudGlareFallback(gfx, screenW, screenH);
-		}
-	}
-
-	private static void renderMagnifiedScopeReticle(
-		GuiGraphicsExtractor gfx,
-		WeaponClientState ws,
-		String opticId,
-		int screenW,
-		int screenH
-	) {
-		Identifier reticleTex = reticleTextureFor(opticId);
-		if (reticleTex == null) {
-			return;
-		}
-		float alpha01 = Math.clamp((ws.adsProgress01() - MAGNIFIED_SCOPE_ADS_THRESHOLD) / (1.0f - MAGNIFIED_SCOPE_ADS_THRESHOLD), 0.0f, 1.0f);
-		if (alpha01 <= 0.02f) {
-			return;
-		}
-		WeaponProceduralPhysics phys = ws.physics();
-		int shiftX = Math.round(Math.clamp(phys.lagYawDeg() * 1.1f + phys.springRollDeg() * 1.4f, -18.0f, 18.0f));
-		int shiftY = Math.round(Math.clamp(phys.springPitchDeg() * 2.4f + phys.lagPitchDeg() * 1.0f, -18.0f, 18.0f));
-
-		int size = Math.max(64, Math.round(Math.min(screenW, screenH) * 0.74f));
-		int x0 = (screenW - size) / 2 + shiftX;
-		int y0 = (screenH - size) / 2 + shiftY;
-
-		int alpha = Math.clamp(Math.round(alpha01 * 255.0f), 0, 255);
-		int tint = ws.isInfantryNvgActive()
-			? ((Math.round(alpha * 0.75f) << 24) | 0x98FFA8)
-			: ((alpha << 24) | 0xFFFFFF);
-
-		gfx.blit(
-			GuiPipeline.TEXTURED,
-			reticleTex,
-			x0, y0,
-			0.0f, 0.0f,
-			size, size,
-			size, size,
-			size, size,
-			tint
-		);
-
-		// Compact backup 1× reminder for ACOG TA31 when magnified
-		if ("optic_acog_ta31".equals(opticId) && alpha01 > 0.6f) {
-			String hint = "4×  [Колесо / LCtrl+ПКМ: 1×]";
-			gfx.centeredText(Minecraft.getInstance().font, hint, screenW / 2, screenH - 22, 0x99CBD6E2);
 		}
 	}
 

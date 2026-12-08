@@ -183,16 +183,19 @@ class WeaponCustomizeSlotResolverTest {
 			assertTrue(crawlProne.yawDeg() * armSign < -20.0f, "crawling muzzle must sweep inward across forearms, not outward");
 		}
 
-		// 3) Magnified ocular scope hides 3D rifle/housing ONLY when scoped (ACOG / 1P78 >= 0.72 ADS, no backup irons, not customize).
-		assertTrue(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_acog_ta31", false, 0.85f, false));
-		assertTrue(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_1p78_kashtan", false, 0.72f, false));
-		assertFalse(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_acog_ta31", true, 1.0f, false),
-			"ACOG 1x backup irons must keep 3D rifle visible");
-		assertFalse(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_acog_ta31", false, 1.0f, true),
-			"customize mode must keep 3D rifle visible");
-		assertFalse(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_eotech_exps3", false, 1.0f, false),
-			"1x collimator must keep 3D rifle and lens reticle visible");
-		assertFalse(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_1p78_kashtan", false, 0.50f, false),
-			"below ADS threshold 3D rifle stays visible during raise");
+		// 3) Non-fullscreen 3D ocular scope activates cleanly for magnified optics (never hiding 3D rifle!),
+		// disabled for ACOG 1x backup irons, customize mode, 1x collimators, and low ADS raise.
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedScopeOverlayActive("optic_acog_ta31", false, 1.0f, false),
+			"fullscreen 2D scope hide overlay must never hide 3D rifle");
+		assertTrue(WeaponOpticReticleRenderer.isMagnifiedOcular3DActive("optic_acog_ta31", false, 0.85f, false));
+		assertTrue(WeaponOpticReticleRenderer.isMagnifiedOcular3DActive("optic_1p78_kashtan", false, 0.72f, false));
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedOcular3DActive("optic_acog_ta31", true, 1.0f, false),
+			"ACOG 1x backup irons must disable magnified 3D ocular scope");
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedOcular3DActive("optic_acog_ta31", false, 1.0f, true),
+			"customize mode must disable magnified 3D ocular scope");
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedOcular3DActive("optic_eotech_exps3", false, 1.0f, false),
+			"1x collimator must not activate magnified 3D ocular scope");
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedOcular3DActive("optic_1p78_kashtan", false, 0.10f, false),
+			"below ADS engage threshold magnified 3D ocular stays inactive");
 	}
 }
