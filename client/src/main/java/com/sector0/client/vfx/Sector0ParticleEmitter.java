@@ -24,6 +24,7 @@ import com.sector0.client.model.VehicleSpec.WheelSide;
 import com.sector0.client.model.VehicleSpec.WheeledChassisDef;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.BackblastEvent;
+import com.sector0.client.protocol.Sector0Messages.CorpsePostMortemUpdate;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
 import com.sector0.client.protocol.Sector0Messages.ModuleStatusEntry;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
@@ -45,9 +46,15 @@ import java.util.Objects;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.Identifier;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.PlayerModelType;
+import net.minecraft.world.entity.player.PlayerSkin;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -121,7 +128,7 @@ public final class Sector0ParticleEmitter {
 	private final ClientWorldState worldState;
 	private final VehicleAssetRegistry assets;
 	private final ShellCasingPool casingPool;
-	private final CorpseRagdollPool ragdollPool;
+	private final HumanoidRagdollSolver ragdollSolver;
 	private final MuzzleBlastPool muzzleBlastPool;
 	private final RagdollNpcManager ragdollNpcManager;
 	private final Map<Integer, Float> prevVelYByVehicle = new HashMap<>();
@@ -138,33 +145,33 @@ public final class Sector0ParticleEmitter {
 		ClientWorldState worldState,
 		VehicleAssetRegistry assets,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool
+		HumanoidRagdollSolver ragdollSolver
 	) {
-		this(worldState, assets, casingPool, ragdollPool, new MuzzleBlastPool());
+		this(worldState, assets, casingPool, ragdollSolver, new MuzzleBlastPool());
 	}
 
 	public Sector0ParticleEmitter(
 		ClientWorldState worldState,
 		VehicleAssetRegistry assets,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool,
+		HumanoidRagdollSolver ragdollSolver,
 		MuzzleBlastPool muzzleBlastPool
 	) {
-		this(worldState, assets, casingPool, ragdollPool, muzzleBlastPool, null);
+		this(worldState, assets, casingPool, ragdollSolver, muzzleBlastPool, null);
 	}
 
 	public Sector0ParticleEmitter(
 		ClientWorldState worldState,
 		VehicleAssetRegistry assets,
 		ShellCasingPool casingPool,
-		CorpseRagdollPool ragdollPool,
+		HumanoidRagdollSolver ragdollSolver,
 		MuzzleBlastPool muzzleBlastPool,
 		RagdollNpcManager ragdollNpcManager
 	) {
 		this.worldState = Objects.requireNonNull(worldState, "worldState");
 		this.assets = Objects.requireNonNull(assets, "assets");
 		this.casingPool = Objects.requireNonNull(casingPool, "casingPool");
-		this.ragdollPool = Objects.requireNonNull(ragdollPool, "ragdollPool");
+		this.ragdollSolver = Objects.requireNonNull(ragdollSolver, "ragdollSolver");
 		this.muzzleBlastPool = Objects.requireNonNull(muzzleBlastPool, "muzzleBlastPool");
 		this.ragdollNpcManager = ragdollNpcManager;
 	}
@@ -196,7 +203,22 @@ public final class Sector0ParticleEmitter {
 			handleBackblast(level, backblast);
 		}
 		for (CorpseRagdoll ragdoll : worldState.drainPendingRagdolls()) {
-			ragdollPool.spawn(ragdoll).ifPresent(worldState::addDecal);
+			Identifier skinTex = DefaultPlayerSkin.getDefaultTexture();
+			boolean slim = false;
+			Entity ent = level.getEntity(ragdoll.entityId());
+			if (ent instanceof AbstractClientPlayer acp) {
+				PlayerSkin skin = acp.getSkin();
+				if (skin != null) {
+					if (skin.body() != null && skin.body().texturePath() != null) {
+						skinTex = skin.body().texturePath();
+					}
+					slim = skin.model() == PlayerModelType.SLIM;
+				}
+			}
+			ragdollSolver.spawnCorpse(ragdoll, skinTex, slim).ifPresent(worldState::addDecal);
+		}
+		for (CorpsePostMortemUpdate upd : worldState.drainPendingCorpseUpdates()) {
+			ragdollSolver.applyPostMortemUpdate(upd);
 		}
 
 		for (VehicleClientEntity entity : worldState.vehicles()) {
@@ -327,13 +349,14 @@ public final class Sector0ParticleEmitter {
 		prevDestroyedDecoMaskByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		lastTrackStampByKey.keySet().removeIf(key -> worldState.vehicle((int) (key >> 1)).isEmpty());
 
-		List<WorldObb> casingColliders = collectCasingSolidColliders(nowMs);
+		List<WorldObb> vehicleObbs = collectVehicleSolidColliders(nowMs);
+		List<WorldObb> casingColliders = collectCasingSolidColliders(vehicleObbs);
 		casingPool.step(TICK_DT_S, solidQuery, casingColliders);
-		ragdollPool.step(TICK_DT_S, solidQuery);
+		ragdollSolver.step(TICK_DT_S, solidQuery, vehicleObbs);
 	}
 
-	private List<WorldObb> collectCasingSolidColliders(long nowMs) {
-		if (casingPool.isEmpty()) {
+	private List<WorldObb> collectVehicleSolidColliders(long nowMs) {
+		if (casingPool.isEmpty() && ragdollSolver.isEmpty()) {
 			return List.of();
 		}
 		List<WorldObb> out = new ArrayList<>(24);
@@ -347,11 +370,20 @@ public final class Sector0ParticleEmitter {
 			} catch (RuntimeException ignored) {
 			}
 		}
+		return out;
+	}
+
+	private List<WorldObb> collectCasingSolidColliders(List<WorldObb> vehicleObbs) {
+		if (casingPool.isEmpty()) {
+			return List.of();
+		}
+		List<WorldObb> out = new ArrayList<>(vehicleObbs.size() + 16);
+		out.addAll(vehicleObbs);
 		if (ragdollNpcManager != null && !ragdollNpcManager.isEmpty()) {
 			ragdollNpcManager.collectCollisionObbs(out);
 		}
-		if (!ragdollPool.active().isEmpty()) {
-			ragdollPool.collectCollisionObbs(out);
+		if (!ragdollSolver.isEmpty()) {
+			ragdollSolver.collectCollisionObbs(out);
 		}
 		return out;
 	}

@@ -16,7 +16,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class KeyboardInputMixin extends ClientInput {
 	@Inject(method = "tick()V", at = @At("TAIL"))
 	private void sector0$suppressVanillaMovementWhileSeated(CallbackInfo ci) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent()) {
+		var worldState = Sector0ClientMod.worldState();
+		boolean lockedMedical = worldState.localDetailedMedical()
+			.map(det -> det.lifeState() == com.sector0.client.protocol.Sector0Messages.LifeStateKind.DEAD
+				|| det.posture() != com.sector0.client.vfx.HumanoidRagdollSolver.POSTURE_NORMAL)
+			.orElse(false);
+		if (worldState.localSeat().isPresent() || lockedMedical) {
 			this.keyPresses = Input.EMPTY;
 			this.moveVector = Vec2.ZERO;
 			return;

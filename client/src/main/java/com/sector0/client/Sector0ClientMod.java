@@ -9,13 +9,17 @@ import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.input.VehicleInputController;
 import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.map.SatelliteTileCache;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.ui.MedicalDeathOverlay;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.RadioUdpSession;
@@ -43,8 +47,8 @@ import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.vfx.BlastWaveScheduler;
 import com.sector0.client.vfx.ConcussionController;
-import com.sector0.client.vfx.CorpseRagdollPool;
 import com.sector0.client.vfx.DecalTextureAtlas;
+import com.sector0.client.vfx.HumanoidRagdollSolver;
 import com.sector0.client.vfx.MuzzleBlastPool;
 import com.sector0.client.vfx.RagdollNpcManager;
 import com.sector0.client.vfx.Sector0ParticleEmitter;
@@ -67,10 +71,15 @@ import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.fabricmc.fabric.api.creativetab.v1.FabricCreativeModeTab;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.PlayerModelType;
+import net.minecraft.world.entity.player.PlayerSkin;
 import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
@@ -87,15 +96,15 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE, ASSET_REGISTRY, OPTICS_STATE, Sector0Network::send
 	);
 	private static final ShellCasingPool SHELL_CASING_POOL = new ShellCasingPool();
-	private static final CorpseRagdollPool CORPSE_RAGDOLL_POOL = new CorpseRagdollPool();
+	private static final HumanoidRagdollSolver HUMANOID_RAGDOLL_SOLVER = new HumanoidRagdollSolver();
 	private static final MuzzleBlastPool MUZZLE_BLAST_POOL = new MuzzleBlastPool();
 	private static final RagdollNpcManager RAGDOLL_NPC_MANAGER = new RagdollNpcManager();
 	private static final DecalTextureAtlas DECAL_ATLAS = new DecalTextureAtlas();
 	private static final Sector0VfxRenderer VFX_RENDERER = new Sector0VfxRenderer(
-		DECAL_ATLAS, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
+		DECAL_ATLAS, SHELL_CASING_POOL, HUMANOID_RAGDOLL_SOLVER, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
 	);
 	private static final Sector0ParticleEmitter PARTICLE_EMITTER = new Sector0ParticleEmitter(
-		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, CORPSE_RAGDOLL_POOL, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
+		WORLD_STATE, ASSET_REGISTRY, SHELL_CASING_POOL, HUMANOID_RAGDOLL_SOLVER, MUZZLE_BLAST_POOL, RAGDOLL_NPC_MANAGER
 	);
 	private static final Sector0AudioEngine AUDIO_ENGINE = new Sector0AudioEngine(WORLD_STATE, ASSET_REGISTRY);
 	private static final SatelliteTileCache SATELLITE_TILE_CACHE = new SatelliteTileCache();
@@ -104,6 +113,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final RadioOpenAlMixer RADIO_AUDIO_MIXER = new RadioOpenAlMixer();
 	private static final MicrophoneCapture MICROPHONE_CAPTURE = new MicrophoneCapture();
 	private static final EquipmentAssetRegistry EQUIPMENT_ASSET_REGISTRY = new EquipmentAssetRegistry();
+	private static final MedicalAssetRegistry MEDICAL_ASSET_REGISTRY = new MedicalAssetRegistry();
 
 	@FunctionalInterface
 	public interface VehicleRadioScreenOpener {
@@ -150,8 +160,12 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return SHELL_CASING_POOL;
 	}
 
-	public static CorpseRagdollPool corpseRagdollPool() {
-		return CORPSE_RAGDOLL_POOL;
+	public static HumanoidRagdollSolver humanoidRagdollSolver() {
+		return HUMANOID_RAGDOLL_SOLVER;
+	}
+
+	public static MedicalAssetRegistry medicalAssetRegistry() {
+		return MEDICAL_ASSET_REGISTRY;
 	}
 
 	public static MuzzleBlastPool muzzleBlastPool() {
@@ -278,7 +292,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			DETACHED_TURRET_SHAKE_SEEN.clear();
 		});
 		WORLD_STATE.addClearListener(SHELL_CASING_POOL::clear);
-		WORLD_STATE.addClearListener(CORPSE_RAGDOLL_POOL::clear);
+		WORLD_STATE.addClearListener(HUMANOID_RAGDOLL_SOLVER::clear);
 		WORLD_STATE.addClearListener(MUZZLE_BLAST_POOL::clear);
 		WORLD_STATE.addClearListener(RAGDOLL_NPC_MANAGER::clear);
 		WORLD_STATE.addClearListener(AUDIO_ENGINE::clear);
@@ -310,6 +324,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			if (client.level != null && !client.isPaused()) {
 				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
+				syncLivePlayerRagdollsAndDeathScreen(client);
 				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				PARTICLE_EMITTER.tick(client.level);
 
@@ -360,6 +375,59 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		});
 		QaBridgeServer.startIfEnabled();
 		LOGGER.info("Sector-0 Fabric client initialized");
+	}
+
+	private static void syncLivePlayerRagdollsAndDeathScreen(Minecraft client) {
+		if (client == null || client.level == null) {
+			return;
+		}
+		if (client.player != null) {
+			MedicalDetailedState det = WORLD_STATE.localDetailedMedical().orElse(null);
+			int posture = (det != null && det.lifeState() != LifeStateKind.DEAD)
+				? det.posture()
+				: HumanoidRagdollSolver.POSTURE_NORMAL;
+			syncPlayerRagdollFromEntity(client.player, posture);
+			if (det != null && det.lifeState() == LifeStateKind.DEAD) {
+				if (!(client.gui.screen() instanceof MedicalDeathOverlay)) {
+					client.gui.setScreen(new MedicalDeathOverlay());
+				}
+			} else if (client.gui.screen() instanceof MedicalDeathOverlay) {
+				client.gui.setScreen(null);
+			}
+		}
+		int localId = client.player != null ? client.player.getId() : Integer.MIN_VALUE;
+		for (PeerMedicalVisualSync peer : WORLD_STATE.peerMedicalVisuals().values()) {
+			if (peer.entityId() == localId) {
+				continue;
+			}
+			Entity ent = client.level.getEntity(peer.entityId());
+			if (ent instanceof AbstractClientPlayer acp) {
+				syncPlayerRagdollFromEntity(acp, peer.posture());
+			}
+		}
+	}
+
+	private static void syncPlayerRagdollFromEntity(AbstractClientPlayer player, int posture) {
+		Identifier skinTex = DefaultPlayerSkin.getDefaultTexture();
+		boolean slim = false;
+		PlayerSkin skin = player.getSkin();
+		if (skin != null) {
+			if (skin.body() != null && skin.body().texturePath() != null) {
+				skinTex = skin.body().texturePath();
+			}
+			slim = skin.model() == PlayerModelType.SLIM;
+		}
+		Vec3 vel = player.getDeltaMovement();
+		float[] imp = new float[] {(float) vel.x * 10.0f, Math.max(0.8f, (float) vel.y * 8.0f), (float) vel.z * 10.0f};
+		HUMANOID_RAGDOLL_SOLVER.syncLivePlayerPosture(
+			player.getId(),
+			player.getX(), player.getY(), player.getZ(),
+			(float) Math.toRadians(player.getYRot()),
+			posture,
+			imp,
+			skinTex,
+			slim
+		);
 	}
 
 	private static void registerEquipmentCreativeTab() {

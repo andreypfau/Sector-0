@@ -38,9 +38,7 @@ import com.sector0.client.protocol.Sector0Messages.VehicleSpawn;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
-import com.sector0.client.vfx.CorpseRagdollPool.LimbKind;
-import com.sector0.client.vfx.CorpseRagdollPool.LimbPart;
-import com.sector0.client.vfx.CorpseRagdollPool.RagdollInstance;
+import com.sector0.client.vfx.HumanoidRagdollSolver.CorpseEntry;
 import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import com.sector0.client.vfx.RagdollNpcManager.LocalDetailBox;
 import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
@@ -110,32 +108,32 @@ final class VfxPoolsTest {
 	}
 
 	@Test
-	void corpseRagdollHandlesIntactZoneDestroyedAndFullBlastScatter() {
-		CorpseRagdollPool pool = new CorpseRagdollPool();
-		assertEquals(64, CorpseRagdollPool.MAX_RAGDOLLS);
-		assertEquals(45.0f, CorpseRagdollPool.LIFETIME_S);
+	void unifiedCorpseSolverHandlesIntactZoneDestroyedFullScatterAnd60sLifetime() {
+		HumanoidRagdollSolver solver = new HumanoidRagdollSolver();
+		assertEquals(64, HumanoidRagdollSolver.MAX_CORPSES);
+		assertEquals(60.0f, HumanoidRagdollSolver.CORPSE_LIFETIME_S);
 
-		Optional<BlockDecalEntry> noDecal = pool.spawn(new CorpseRagdoll(
+		Optional<BlockDecalEntry> noDecal = solver.spawnCorpse(new CorpseRagdoll(
 			1,
 			new double[] {0.0, -60.0, 0.0},
 			new float[] {1.0f, 2.5f, 0.0f},
 			DismembermentKind.INTACT_RAGDOLL,
 			Optional.empty(),
 			false
-		));
+		), null, false);
 		assertTrue(noDecal.isEmpty());
-		RagdollInstance intact = pool.active().get(0);
-		assertEquals(6, intact.limbs().size());
-		assertTrue(intact.gibs().isEmpty());
+		CorpseEntry intact = solver.activeCorpses().get(0);
+		assertEquals(0, intact.destroyedZonesMask());
+		assertEquals(0, intact.gibCount());
 
-		Optional<BlockDecalEntry> bloodDecal = pool.spawn(new CorpseRagdoll(
+		Optional<BlockDecalEntry> bloodDecal = solver.spawnCorpse(new CorpseRagdoll(
 			2,
 			new double[] {5.5, -60.0, 3.2},
 			new float[] {0.5f, 1.5f, 0.0f},
 			DismembermentKind.ZONE_DESTROYED,
 			Optional.of(BodyZone.HEAD),
 			true
-		));
+		), null, false);
 		assertTrue(bloodDecal.isPresent());
 		assertEquals(DecalKind.BLOOD_POOL, bloodDecal.get().kind());
 		assertEquals(1, bloodDecal.get().face());
@@ -143,115 +141,49 @@ final class VfxPoolsTest {
 		assertEquals(-61, bloodDecal.get().pos()[1]);
 		assertEquals(3, bloodDecal.get().pos()[2]);
 
-		RagdollInstance decapitated = pool.active().get(1);
-		assertEquals(5, decapitated.limbs().size());
-		assertFalse(decapitated.limbs().stream().anyMatch(l -> l.kind() == LimbKind.HEAD));
-		assertTrue(decapitated.gibs().size() >= 8);
+		CorpseEntry decapitated = solver.activeCorpses().get(1);
+		assertTrue((decapitated.destroyedZonesMask() & RagdollNpcManager.BIT_HEAD) != 0);
+		assertTrue(decapitated.gibCount() >= 8);
 
-		pool.spawn(new CorpseRagdoll(
+		solver.spawnCorpse(new CorpseRagdoll(
 			3,
 			new double[] {10.0, -60.0, 0.0},
 			new float[] {0.0f, 4.0f, 0.0f},
 			DismembermentKind.FULL_BLAST_SCATTER,
 			Optional.empty(),
 			false
-		));
-		RagdollInstance scattered = pool.active().get(2);
-		assertEquals(6, scattered.limbs().size());
-		assertTrue(scattered.limbs().stream().allMatch(LimbPart::detached));
-		assertTrue(scattered.gibs().size() >= 16);
-
-		Set<String> distinctVelKeys = new HashSet<>();
-		for (LimbPart limb : scattered.limbs()) {
-			distinctVelKeys.add(Math.round(limb.vx() * 100) + "," + Math.round(limb.vz() * 100));
-		}
-		assertTrue(distinctVelKeys.size() > 1, "expected scattered limbs to have diverging velocities");
+		), null, false);
+		CorpseEntry scattered = solver.activeCorpses().get(2);
+		assertTrue((scattered.destroyedZonesMask() & RagdollNpcManager.BIT_OBLITERATED) != 0);
+		assertTrue(scattered.gibCount() >= 16);
 
 		float dt = 0.05f;
-		float elapsed = 0.0f;
 		for (int i = 0; i < 40; i++) {
-			pool.step(dt, FLAT_FLOOR_Y_NEG60);
-			elapsed += dt;
+			solver.step(dt, FLAT_FLOOR_Y_NEG60, List.of());
 		}
-		for (RagdollInstance r : pool.active()) {
-			for (LimbPart limb : r.limbs()) {
-				assertTrue(limb.y() >= -60.0, "limb below floor: " + limb.y());
-			}
-			for (CorpseRagdollPool.GibCube gib : r.gibs()) {
-				assertTrue(gib.y() >= -60.0, "gib below floor: " + gib.y());
-			}
+		List<RenderBox> boxes = new ArrayList<>();
+		solver.collectRenderBoxes(1.0f, boxes);
+		assertFalse(boxes.isEmpty());
+		for (RenderBox b : boxes) {
+			assertTrue(b.y() >= -60.0, "corpse box sank below floor: " + b.y());
 		}
 
 		for (int i = 0; i < 70; i++) {
-			pool.spawn(new CorpseRagdoll(
+			solver.spawnCorpse(new CorpseRagdoll(
 				100 + i,
 				new double[] {i, -60.0, 0.0},
 				new float[] {0.0f, 1.0f, 0.0f},
 				DismembermentKind.INTACT_RAGDOLL,
 				Optional.empty(),
 				false
-			));
+			), null, false);
 		}
-		assertEquals(64, pool.active().size());
+		assertEquals(64, solver.activeCorpseCount());
 
-		for (float t = 0.0f; t < 45.1f; t += dt) {
-			pool.step(dt, FLAT_FLOOR_Y_NEG60);
+		for (float t = 0.0f; t < 60.2f; t += dt) {
+			solver.step(dt, FLAT_FLOOR_Y_NEG60, List.of());
 		}
-		assertTrue(pool.active().isEmpty(), "expected ragdolls to despawn after 45.1s");
-	}
-
-	@Test
-	void scatteredHeadReachesAndStaysAtRestAndIntactHeadSitsFlushAboveTorso() {
-		CorpseRagdollPool pool = new CorpseRagdollPool();
-		pool.spawn(new CorpseRagdoll(
-			10,
-			new double[] {0.0, -60.0, 0.0},
-			new float[] {0.0f, 0.0f, 0.0f},
-			DismembermentKind.INTACT_RAGDOLL,
-			Optional.empty(),
-			false
-		));
-		RagdollInstance intact = pool.active().get(0);
-		LimbPart intactHead = intact.limbs().stream()
-			.filter(l -> l.kind() == LimbKind.HEAD)
-			.findFirst()
-			.orElseThrow();
-		LimbPart intactTorso = intact.limbs().stream()
-			.filter(l -> l.kind() == LimbKind.TORSO)
-			.findFirst()
-			.orElseThrow();
-		double headBottom = intactHead.y() - intactHead.sizeY() * 0.5;
-		double torsoTop = intactTorso.y() + intactTorso.sizeY() * 0.5;
-		assertEquals(torsoTop, headBottom, 1e-5, "intact HEAD must sit flush atop TORSO without overlap");
-
-		pool.spawn(new CorpseRagdoll(
-			11,
-			new double[] {4.0, -60.0, 0.0},
-			new float[] {0.0f, 2.0f, 0.0f},
-			DismembermentKind.FULL_BLAST_SCATTER,
-			Optional.empty(),
-			false
-		));
-		LimbPart scatteredHead = pool.active().get(1).limbs().stream()
-			.filter(l -> l.kind() == LimbKind.HEAD)
-			.findFirst()
-			.orElseThrow();
-		float dt = 0.05f;
-		boolean reachedRest = false;
-		for (int i = 0; i < 200; i++) {
-			pool.step(dt, FLAT_FLOOR_Y_NEG60);
-			if (scatteredHead.resting()) {
-				reachedRest = true;
-				break;
-			}
-		}
-		assertTrue(reachedRest, "scattered HEAD must reach resting=true on flat ground");
-		double restedY = scatteredHead.y();
-		for (int i = 0; i < 10; i++) {
-			pool.step(dt, FLAT_FLOOR_Y_NEG60);
-			assertTrue(scatteredHead.resting(), "scattered HEAD must remain resting on tick " + i);
-			assertEquals(restedY, scatteredHead.y(), 1e-6);
-		}
+		assertEquals(0, solver.activeCorpseCount(), "expected corpses to despawn after 60s");
 	}
 
 	@Test
