@@ -977,6 +977,9 @@ public final class UavMissionScreen extends Screen {
 				UavLaunchOrder order = plan.buildLaunchOrder(LAUNCHER_ID_HAND_RQ20, refGroundY);
 				persistActiveLauncherPlan();
 				packetSender.accept(order);
+				if (Objects.equals(EquipmentAssetRegistry.ID_RQ20_PUMA, Sector0ClientMod.localPreppedDroneId())) {
+					Sector0ClientMod.clearLocalPreppedDroneConfig();
+				}
 				Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.UI_UAV_LAUNCH_BEEP, 0.85f, 1.0f);
 				return true;
 			}

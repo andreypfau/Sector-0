@@ -120,9 +120,11 @@ const UAV_CMD_RETARGET: u8 = 1;
 const UAV_CMD_ABORT_SELF_DESTRUCT: u8 = 2;
 const UAV_CMD_RTH: u8 = 3;
 
-const UAV_CAMERA_STREAM_RADIUS: u8 = 8;
-const UAV_CAMERA_STREAM_HYSTERESIS_CHUNKS: i32 = 2;
+const UAV_CAMERA_STREAM_RADIUS: u8 = 7;
+const UAV_CAMERA_STREAM_HYSTERESIS_CHUNKS: i32 = 3;
 const FIBER_GROUND_SCAN_MAX_M: f64 = 64.0;
+const MAX_FIBER_DRAPE_RAYS_PER_TICK: usize = 6;
+const TELEMETRY_AGL_SCAN_MAX_M: f64 = 220.0;
 const RF_OCCLUSION_CACHE_TICKS: u32 = 5;
 
 const GIMBAL_ACTION_UPDATE: u8 = 0;
@@ -347,6 +349,7 @@ pub struct FiberFilamentTrack {
     pub tension_01: f32,
     pub nodes: Vec<[f32; 3]>,
     pub grounded: Vec<bool>,
+    pub drape_cursor: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -859,8 +862,25 @@ impl UavChunkTicketTracker {
         }
     }
 
+    fn for_each_ring_col(center: ColumnPos, mut f: impl FnMut(ColumnPos)) {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                f(ColumnPos::new(center.x + dx, center.z + dz));
+            }
+        }
+    }
+
+    fn increment_ring(&mut self, center: ColumnPos, loading: &mut ColumnLoading) {
+        Self::for_each_ring_col(center, |col| self.increment_column(col, loading));
+    }
+
+    fn decrement_ring(&mut self, center: ColumnPos, loading: &mut ColumnLoading) {
+        Self::for_each_ring_col(center, |col| self.decrement_column(col, loading));
+    }
+
     /// Synchronizes `ColumnLoading` tickets with all active `(uav_id, world_pos)` pairs.
-    /// Always adds new chunk tickets before removing old ones when crossing boundaries.
+    /// Maintains a ref-counted 3x3 ring around each UAV's anchored chunk, re-anchoring only
+    /// on >= 2-chunk displacement (1-chunk hysteresis) and always adding new tickets before removing old ones.
     pub fn sync_uavs(
         &mut self,
         active_positions: impl Iterator<Item = (u32, DVec3)>,
@@ -875,14 +895,18 @@ impl UavChunkTicketTracker {
 
         for (&uav_id, &new_col) in &desired {
             match self.uav_columns.get(&uav_id).copied() {
-                Some(old_col) if old_col == new_col => {}
+                Some(old_col)
+                    if (new_col.x - old_col.x)
+                        .abs()
+                        .max((new_col.z - old_col.z).abs())
+                        < 2 => {}
                 Some(old_col) => {
-                    self.increment_column(new_col, loading);
-                    self.decrement_column(old_col, loading);
+                    self.increment_ring(new_col, loading);
+                    self.decrement_ring(old_col, loading);
                     self.uav_columns.insert(uav_id, new_col);
                 }
                 None => {
-                    self.increment_column(new_col, loading);
+                    self.increment_ring(new_col, loading);
                     self.uav_columns.insert(uav_id, new_col);
                 }
             }
@@ -896,7 +920,7 @@ impl UavChunkTicketTracker {
             .collect();
         for (uav_id, old_col) in removed {
             self.uav_columns.remove(&uav_id);
-            self.decrement_column(old_col, loading);
+            self.decrement_ring(old_col, loading);
         }
     }
 }
@@ -3291,6 +3315,7 @@ fn spawn_quad_uav(
             tension_01: 0.0,
             nodes: vec![origin.as_vec3().to_array()],
             grounded: vec![true],
+            drape_cursor: 0,
         })
     } else {
         None
@@ -4600,12 +4625,22 @@ fn step_fiber_node_ground_drape<F>(
 where
     F: FnMut(DVec3) -> f64,
 {
-    if track.grounded.len() < track.nodes.len() {
-        track.grounded.resize(track.nodes.len(), false);
+    let len = track.nodes.len();
+    if len <= 1 {
+        return (false, 0);
     }
+    if track.grounded.len() < len {
+        track.grounded.resize(len, false);
+    }
+    let count = len - 1;
+    let start = track.drape_cursor % count;
     let mut draped_moved = false;
     let mut scans = 0_usize;
-    for n_idx in 1..track.nodes.len() {
+    let mut last_offset = start;
+    for step in 0..count {
+        let offset = (start + step) % count;
+        let n_idx = 1 + offset;
+        last_offset = offset;
         if track.grounded[n_idx] {
             continue;
         }
@@ -4627,7 +4662,11 @@ where
         } else {
             track.grounded[n_idx] = true;
         }
+        if scans >= MAX_FIBER_DRAPE_RAYS_PER_TICK {
+            break;
+        }
     }
+    track.drape_cursor = (last_offset + 1) % count;
     (draped_moved, scans)
 }
 
@@ -6646,7 +6685,7 @@ fn uav_post_tick_sync(
         );
     }
 
-    // Update StrategicCameraView center only when crossing the 2-chunk hysteresis deadband.
+    // Update StrategicCameraView center only when crossing the 3-chunk hysteresis deadband.
     let live_pairs: Vec<(Entity, u32)> = registry
         .live_cameras
         .iter()
@@ -6744,8 +6783,9 @@ fn uav_post_tick_sync(
         if (due_10hz || dropped_to_zero)
             && let Some(spec) = catalog.get_uav(&uav.spec_id)
         {
-            let surf_y = raycast_ground_surface_y(
+            let surf_y = raycast_ground_surface_y_bounded(
                 uav.pos(),
+                TELEMETRY_AGL_SCAN_MAX_M,
                 view.as_ref(),
                 blocks.as_deref(),
                 &tick_broken.0,
@@ -7497,6 +7537,7 @@ mod tests {
             tension_01: 0.1,
             nodes: vec![[0.0, 0.02, 0.0], [15.0, 0.5, 0.0]],
             grounded: vec![true, false],
+            drape_cursor: 0,
         };
         // First pass scans the ungrounded node and settles it onto ground (`y = 0.02`).
         let (moved1, scans1) =
@@ -7512,6 +7553,51 @@ mod tests {
             step_fiber_node_ground_drape(&mut track, DVec3::new(40.0, 5.0, 0.0), 0.05, |_| 0.0);
         assert!(!moved2);
         assert_eq!(scans2, 0, "grounded fiber nodes must not rescan terrain");
+
+        // High-altitude fiber track with 15 ungrounded nodes must cap per-tick scans at <= 6 and round-robin all nodes.
+        let mut high_nodes = vec![[0.0_f32, 0.02, 0.0]];
+        let mut high_grounded = vec![true];
+        for i in 1..=15 {
+            high_nodes.push([i as f32 * 14.0, 20.0, 0.0]);
+            high_grounded.push(false);
+        }
+        let mut high_track = FiberFilamentTrack {
+            snapped: false,
+            total_length_m: 220.0,
+            tension_01: 0.1,
+            nodes: high_nodes,
+            grounded: high_grounded,
+            ..Default::default()
+        };
+        let mut total_scans = 0_usize;
+        for tick in 0..3 {
+            let (moved, scans) = step_fiber_node_ground_drape(
+                &mut high_track,
+                DVec3::new(500.0, 20.0, 0.0),
+                0.05,
+                |_| 0.0,
+            );
+            assert!(
+                moved,
+                "tick {tick} must drape ungrounded high-altitude nodes"
+            );
+            assert!(
+                scans <= 6,
+                "tick {tick} must cap fiber drape scans to <= 6, got {scans}"
+            );
+            total_scans += scans;
+        }
+        assert!(
+            total_scans >= 15,
+            "round-robin draping across 3 ticks must scan all 15 nodes, got {total_scans}"
+        );
+        for (idx, n) in high_track.nodes.iter().enumerate().skip(1) {
+            assert!(
+                n[1] < 20.0,
+                "node {idx} must have been draped across 3 round-robin ticks, got y={}",
+                n[1]
+            );
+        }
 
         // Verify fiber-optic UAV skips RF LOS occlusion completely while RF UAV caches for 5 ticks.
         let cat = UavCatalog::load_default();

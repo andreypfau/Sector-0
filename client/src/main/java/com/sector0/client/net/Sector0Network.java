@@ -41,9 +41,7 @@ public final class Sector0Network {
 				LOGGER.warn("Dropping malformed sector0:v1 frame ({} bytes): {}", bytes.length, e.getMessage());
 				return;
 			}
-			long arrivalMs = System.currentTimeMillis();
-			long arrivalNs = System.nanoTime();
-			Runnable apply = () -> state.apply(msg, arrivalMs, arrivalNs);
+			Runnable apply = () -> state.apply(msg, System.currentTimeMillis(), System.nanoTime());
 			if (context.client().isSameThread()) {
 				apply.run();
 			} else {

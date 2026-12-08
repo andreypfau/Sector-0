@@ -17,6 +17,18 @@ default-members = ["crates/sector0_server"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+# Optimize external dependencies in dev builds so chunk-gen, light, and voxel code never stalls server ticks.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev.package.mcrs_minecraft_vanilla_worldgen]
+opt-level = 3
+[profile.dev.package.mcrs_minecraft_light_engine]
+opt-level = 3
+[profile.dev.package.mcrs_voxel]
+opt-level = 3
+[profile.dev.package.mcrs_minecraft_chunk]
+opt-level = 3
+
 # Keep audio decoding fast even in dev server builds so large MP3 playlists never stall.
 [profile.dev.package.symphonia]
 opt-level = 3

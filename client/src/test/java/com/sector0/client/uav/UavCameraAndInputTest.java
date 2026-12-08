@@ -3,15 +3,19 @@ package com.sector0.client.uav;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.CameraShakeController;
 import com.sector0.client.input.CameraShakeController.ShakeOffset;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.map.ArtilleryStrategicCamera;
+import com.sector0.client.map.SatelliteTileCache;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
+import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
 import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
@@ -20,7 +24,9 @@ import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.WeaponModsWire;
 import com.sector0.client.protocol.Sector0Messages.ThrowGrenade;
 import com.sector0.client.protocol.Sector0Messages.UavDespawn;
+import com.sector0.client.protocol.Sector0Messages.UavEquipmentAction;
 import com.sector0.client.protocol.Sector0Messages.UavFlightPhase;
+import com.sector0.client.protocol.Sector0Messages.UavLaunchOrder;
 import com.sector0.client.protocol.Sector0Messages.UavSpawn;
 import com.sector0.client.protocol.Sector0Messages.UavStateBatch;
 import com.sector0.client.protocol.Sector0Messages.UavStateEntry;
@@ -31,10 +37,12 @@ import com.sector0.client.radio.EquipmentWorldRenderer.GrenadeHandPose;
 import com.sector0.client.radio.RadioInteractionResolver;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.ClientWorldState.UavClientEntity;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.UavCameraState.CameraFeedMode;
 import com.sector0.client.uav.UavCameraState.CameraPose;
 import com.sector0.client.uav.UavCameraState.PilotControlAxes;
+import com.sector0.client.uav.UavMissionScreen.MissionController;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -577,6 +585,163 @@ class UavCameraAndInputTest {
 		} finally {
 			Sector0Keybinds.clearGrenadeLocalState();
 			EquipmentWorldRenderer.clearEphemeralState();
+		}
+	}
+
+	private static UavStateEntry movingEntry(int id, double x, float vx) {
+		return new UavStateEntry(
+			id,
+			new double[] {x, 90.0, 0.0},
+			new float[] {vx, 0.0f, 0.0f},
+			0.25f,
+			-0.10f,
+			0.15f,
+			0.0f,
+			0.0f,
+			0.25f,
+			-0.10f,
+			4200.0f,
+			UavFlightPhase.MANUAL_FPV_FLIGHT,
+			Sector0Flags.UAV_FLAG_OPERATOR_LIVE,
+			160.0f,
+			0
+		);
+	}
+
+	@Test
+	void uavClientEntityExtrapolatesSmoothlyDuringPacketStallAndSurvives350msJitterWithoutRingWipe() {
+		ClientWorldState world = new ClientWorldState();
+		long t0 = 1_000_000_000L;
+		world.apply(spawnUav(81, UavAssetRegistry.ID_FPV_QUAD_10, 9.0, 90.0, 0.0, 0.25f, -0.10f, 0.15f, Sector0Flags.UAV_FLAG_OPERATOR_LIVE), 1000L, t0);
+		UavClientEntity entity = world.activeUav(81).orElseThrow();
+
+		// Steady 20 Hz ticks at +20 m/s (+1.0 m per 50 ms tick).
+		long t100 = 1_050_000_000L;
+		long t101 = 1_100_000_000L;
+		entity.applyState(100, movingEntry(81, 10.0, 20.0f), t100);
+		entity.applyState(101, movingEntry(81, 11.0, 20.0f), t101);
+
+		// 1) Packet stall: renderTimeNs moves past last.timelineNs() -> damped extrapolation up to 160 ms, then clamped.
+		var bAtLast = entity.sampleAtRenderNs(t101);
+		double x0 = InterpolationMath.lerp(bAtLast.prev().pos()[0], bAtLast.next().pos()[0], bAtLast.alpha());
+		assertEquals(11.0, x0, 1e-4);
+
+		var b80 = entity.sampleAtRenderNs(t101 + 80_000_000L);
+		double x80 = InterpolationMath.lerp(b80.prev().pos()[0], b80.next().pos()[0], b80.alpha());
+		assertTrue(Double.isFinite(x80) && Float.isFinite(b80.next().vel()[0]) && Float.isFinite(b80.next().yawRad()));
+		assertEquals(11.0 + 20.0 * (0.08 * (1.0 - 0.35 * 0.5)), x80, 1e-3,
+			"80 ms packet stall must extrapolate smoothly with velocity damping");
+
+		var b160 = entity.sampleAtRenderNs(t101 + 160_000_000L);
+		double x160 = InterpolationMath.lerp(b160.prev().pos()[0], b160.next().pos()[0], b160.alpha());
+		assertEquals(11.0 + 20.0 * (0.16 * 0.65), x160, 1e-3,
+			"160 ms packet stall must reach damped extrapolation cap");
+		assertTrue(x160 > x80, "extrapolation must advance monotonically up to 160 ms");
+
+		var b320 = entity.sampleAtRenderNs(t101 + 320_000_000L);
+		double x320 = InterpolationMath.lerp(b320.prev().pos()[0], b320.next().pos()[0], b320.alpha());
+		assertEquals(x160, x320, 1e-4, "extrapolation past 160 ms must clamp cleanly without runaway");
+
+		// 2) 350 ms server hitch arrives on tick 102 -> must NOT wipe buffered snapshots (100..101 stay intact).
+		entity.applyState(102, movingEntry(81, 12.0, 20.0f), t101 + 400_000_000L);
+		var midOld = entity.sampleAtRenderNs(t100 + 25_000_000L);
+		double xMidOld = InterpolationMath.lerp(midOld.prev().pos()[0], midOld.next().pos()[0], midOld.alpha());
+		assertEquals(10.5, xMidOld, 1e-3,
+			"350 ms jitter must slew clock without wiping pre-stall snapshot ring");
+
+		// 3) Burst of 3 ticks arriving after a sudden -600 ms latency drop must NOT squash into 1 ms teleports.
+		world.apply(spawnUav(82, UavAssetRegistry.ID_FPV_QUAD_10, 9.0, 90.0, 0.0, 0.0f, 0.0f, 0.0f, Sector0Flags.UAV_FLAG_OPERATOR_LIVE), 2000L, 2_000_000_000L);
+		UavClientEntity burstEntity = world.activeUav(82).orElseThrow();
+		long anchorNs = 2_050_000_000L;
+		burstEntity.applyState(200, movingEntry(82, 10.0, 20.0f), anchorNs);
+		long burstArrivalNs = anchorNs - 550_000_000L; // -600 ms raw clock offset drop!
+		burstEntity.applyState(201, movingEntry(82, 11.0, 20.0f), burstArrivalNs);
+		burstEntity.applyState(202, movingEntry(82, 12.0, 20.0f), burstArrivalNs);
+		burstEntity.applyState(203, movingEntry(82, 13.0, 20.0f), burstArrivalNs);
+
+		// Sample across the burst at uniform 10 ms intervals starting at anchorNs: must progress smoothly (~0.4 m/10 ms), never jumping 3 m in 3 ms.
+		double prevX = 10.0;
+		for (int i = 1; i <= 7; i++) {
+			var b = burstEntity.sampleAtRenderNs(anchorNs + i * 10_000_000L);
+			double curX = InterpolationMath.lerp(b.prev().pos()[0], b.next().pos()[0], b.alpha());
+			double step = curX - prevX;
+			assertTrue(step > 0.15 && step < 0.55,
+				"burst playback must preserve smooth spacing without 1 ms teleport, got step=" + step + " at i=" + i);
+			prevX = curX;
+		}
+	}
+
+	@Test
+	void groundPlacementAndHandLaunchClearLocalPreppedDroneConfig() {
+		List<ClientMessage> sent = new ArrayList<>();
+		double[] eye = {0.0, 65.62, 0.0};
+		float[] look = {0.0f, 0.0f, -1.0f};
+		try {
+			// 1) Drone-item ground placement clears matching prepped FPV config immediately.
+			Sector0ClientMod.setLocalPreppedDroneConfig(
+				EquipmentAssetRegistry.ID_FPV_QUAD_10, true, EquipmentAssetRegistry.ID_PG7VL_WARHEAD, 1, true
+			);
+			assertTrue(Sector0ClientMod.isLocalDronePrepped(EquipmentAssetRegistry.ID_FPV_QUAD_10));
+			Sector0Keybinds.sendGroundQuadPlaceAndClearPrep(EquipmentAssetRegistry.ID_FPV_QUAD_10, eye, look, true, sent::add);
+			assertEquals(1, sent.size());
+			UavEquipmentAction fpvPlace = (UavEquipmentAction) sent.getFirst();
+			assertEquals(Sector0Flags.UAV_ACTION_PLACE_QUAD_GROUND, fpvPlace.action());
+			assertEquals(EquipmentAssetRegistry.ID_PG7VL_WARHEAD, fpvPlace.payloadId());
+			assertTrue(fpvPlace.fiberSpool());
+			assertNull(Sector0ClientMod.localPreppedDroneId(), "ground placement must clear localPreppedDroneId immediately");
+			assertFalse(Sector0ClientMod.isLocalDronePrepped(EquipmentAssetRegistry.ID_FPV_QUAD_10));
+			assertEquals("", Sector0ClientMod.localPreppedPayloadId());
+			assertFalse(Sector0ClientMod.localPreppedFiberSpool());
+
+			// 2) RC-item ground placement clears matching prepped Mavic config immediately.
+			sent.clear();
+			Sector0ClientMod.setLocalPreppedDroneConfig(
+				EquipmentAssetRegistry.ID_MAVIC_3T, true, EquipmentAssetRegistry.ID_VOG_17_DROP, 2, false
+			);
+			Sector0Keybinds.sendGroundQuadPlaceAndClearPrep(EquipmentAssetRegistry.ID_MAVIC_3T, eye, look, true, sent::add);
+			assertEquals(1, sent.size());
+			UavEquipmentAction mavicPlace = (UavEquipmentAction) sent.getFirst();
+			assertEquals(Sector0Flags.UAV_ACTION_PLACE_QUAD_GROUND, mavicPlace.action());
+			assertEquals(EquipmentAssetRegistry.ID_VOG_17_DROP, mavicPlace.payloadId());
+			assertNull(Sector0ClientMod.localPreppedDroneId(), "RC ground placement must clear localPreppedDroneId immediately");
+
+			// 3) Direct Puma hand-launch (action = 2) clears matching prepped RQ-20 Puma config immediately.
+			sent.clear();
+			Sector0ClientMod.setLocalPreppedDroneConfig(EquipmentAssetRegistry.ID_RQ20_PUMA, true, "", 0, false);
+			Sector0Keybinds.sendHandLaunchPumaAndClearPrep(eye, look, sent::add);
+			assertEquals(1, sent.size());
+			UavEquipmentAction pumaHand = (UavEquipmentAction) sent.getFirst();
+			assertEquals(2, pumaHand.action());
+			assertNull(Sector0ClientMod.localPreppedDroneId(), "HandLaunchPuma must clear localPreppedDroneId immediately");
+
+			// 4) UavMissionScreen RQ-20 Puma hand-launch (launcher_id == 0) clears matching prepped RQ-20 config immediately.
+			sent.clear();
+			UavMissionScreen.clearAllSavedPlans();
+			Sector0ClientMod.setLocalPreppedDroneConfig(EquipmentAssetRegistry.ID_RQ20_PUMA, true, "", 0, false);
+			ClientWorldState world = new ClientWorldState();
+			MissionController ctrl = new MissionController(
+				world, new SatelliteTileCache(), sent::add, new ArtilleryStrategicCamera(),
+				-1, UavMissionScreen.MODE_UAV_STRIKE, () -> true
+			);
+			ctrl.activateStrategicCamera(0.0, 64.0, 0.0);
+			ctrl.plan().setTarget(180.0, 64.0, -220.0);
+			assertTrue(ctrl.executePrimaryAction());
+			assertEquals(1, sent.size());
+			UavLaunchOrder order = (UavLaunchOrder) sent.getFirst();
+			assertEquals(0, order.launcherId());
+			assertNull(Sector0ClientMod.localPreppedDroneId(), "UavMissionScreen Puma hand-launch must clear localPreppedDroneId immediately");
+
+			// 5) Cross-drone safety: hand-launching Puma while FPV is prepped preserves FPV prep (matching server).
+			sent.clear();
+			Sector0ClientMod.setLocalPreppedDroneConfig(
+				EquipmentAssetRegistry.ID_FPV_QUAD_10, true, EquipmentAssetRegistry.ID_PG7VL_WARHEAD, 1, false
+			);
+			Sector0Keybinds.sendHandLaunchPumaAndClearPrep(eye, look, sent::add);
+			assertEquals(EquipmentAssetRegistry.ID_FPV_QUAD_10, Sector0ClientMod.localPreppedDroneId(),
+				"launching Puma must not clear unrelated prepped FPV config");
+		} finally {
+			Sector0ClientMod.clearLocalPreppedDroneConfig();
+			UavMissionScreen.clearAllSavedPlans();
 		}
 	}
 }

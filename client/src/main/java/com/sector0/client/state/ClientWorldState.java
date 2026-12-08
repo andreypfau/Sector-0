@@ -740,9 +740,13 @@ public final class ClientWorldState {
 	public static final class UavClientEntity {
 		private static final int SNAPSHOT_CAPACITY = 8;
 		private static final long SERVER_TICK_NS = 50_000_000L;
-		private static final long CLOCK_RESET_THRESHOLD_NS = 250_000_000L;
+		private static final long CLOCK_RESET_THRESHOLD_NS = 1_500_000_000L;
+		private static final long CLOCK_FAST_SLEW_ERR_NS = 40_000_000L;
+		private static final double CLOCK_SLEW_ALPHA_SLOW = 0.06;
+		private static final double CLOCK_SLEW_ALPHA_FAST = 0.14;
 		private static final long MIN_SNAPSHOT_STEP_NS = 1_000_000L;
-		private static final double CLOCK_DRIFT_ALPHA = 0.08;
+		private static final float MAX_EXTRAPOLATION_S = 0.16f;
+		private static final float EXTRAPOLATION_DAMPING = 0.35f;
 
 		public record TimedUavSnapshot(UavStateEntry entry, long timelineNs) {
 			public TimedUavSnapshot {
@@ -863,12 +867,18 @@ public final class ClientWorldState {
 				if (!clockAnchored) {
 					clockOffsetNs = rawOffsetNs;
 					clockAnchored = true;
-				} else if (Math.abs(rawOffsetNs - clockOffsetNs) > CLOCK_RESET_THRESHOLD_NS) {
-					clockOffsetNs = rawOffsetNs;
-					ringHead = 0;
-					ringSize = 0;
 				} else {
-					clockOffsetNs += Math.round((rawOffsetNs - clockOffsetNs) * CLOCK_DRIFT_ALPHA);
+					long errNs = rawOffsetNs - clockOffsetNs;
+					if (Math.abs(errNs) > CLOCK_RESET_THRESHOLD_NS) {
+						clockOffsetNs = rawOffsetNs;
+						ringHead = 0;
+						ringSize = 0;
+					} else {
+						double alpha = Math.abs(errNs) > CLOCK_FAST_SLEW_ERR_NS
+							? CLOCK_SLEW_ALPHA_FAST
+							: CLOCK_SLEW_ALPHA_SLOW;
+						clockOffsetNs += Math.round(errNs * alpha);
+					}
 				}
 				timelineNs = serverTimeNs + clockOffsetNs;
 			}
@@ -879,7 +889,11 @@ public final class ClientWorldState {
 					setRing(ringSize - 1, new TimedUavSnapshot(next, Math.max(timelineNs, last.timelineNs())));
 					return ratoJettisoned;
 				}
-				if (timelineNs <= last.timelineNs()) {
+				if (hadBatch && serverTick != 0 && prevTick != 0 && Integer.compareUnsigned(serverTick, prevTick) > 0) {
+					long tickDelta = Integer.toUnsignedLong(serverTick) - Integer.toUnsignedLong(prevTick);
+					long minStepNs = (Math.min(tickDelta, 2L) * SERVER_TICK_NS) / 2L;
+					timelineNs = Math.max(timelineNs, last.timelineNs() + minStepNs);
+				} else if (timelineNs <= last.timelineNs()) {
 					timelineNs = last.timelineNs() + MIN_SNAPSHOT_STEP_NS;
 				}
 			}
@@ -916,7 +930,8 @@ public final class ClientWorldState {
 			}
 			TimedUavSnapshot last = getRing(ringSize - 1);
 			if (renderTimeNs >= last.timelineNs()) {
-				return new UavSnapshotBracket(last.entry(), last.entry(), 1.0f);
+				UavStateEntry extrapolated = extrapolateEntry(last.entry(), renderTimeNs - last.timelineNs());
+				return new UavSnapshotBracket(extrapolated, extrapolated, 1.0f);
 			}
 			for (int i = 0; i < ringSize - 1; i++) {
 				TimedUavSnapshot a = getRing(i);
@@ -927,6 +942,43 @@ public final class ClientWorldState {
 				}
 			}
 			return new UavSnapshotBracket(last.entry(), last.entry(), 1.0f);
+		}
+
+		private static UavStateEntry extrapolateEntry(UavStateEntry base, long deltaNs) {
+			if (deltaNs <= 0L || base.flightPhase() == UavFlightPhase.GROUNDED_IDLE) {
+				return base;
+			}
+			float[] vel = base.vel();
+			float vx = Float.isFinite(vel[0]) ? vel[0] : 0.0f;
+			float vy = Float.isFinite(vel[1]) ? vel[1] : 0.0f;
+			float vz = Float.isFinite(vel[2]) ? vel[2] : 0.0f;
+			if (vx == 0.0f && vy == 0.0f && vz == 0.0f) {
+				return base;
+			}
+			float dt = (float) Math.min((double) deltaNs * 1e-9, MAX_EXTRAPOLATION_S);
+			float u = dt / MAX_EXTRAPOLATION_S;
+			float effDt = dt * (1.0f - EXTRAPOLATION_DAMPING * u);
+			double[] pos = base.pos();
+			double ex = (Double.isFinite(pos[0]) ? pos[0] : 0.0) + (double) vx * effDt;
+			double ey = (Double.isFinite(pos[1]) ? pos[1] : 0.0) + (double) vy * effDt;
+			double ez = (Double.isFinite(pos[2]) ? pos[2] : 0.0) + (double) vz * effDt;
+			return new UavStateEntry(
+				base.uavId(),
+				new double[] {ex, ey, ez},
+				new float[] {vx, vy, vz},
+				Float.isFinite(base.yawRad()) ? base.yawRad() : 0.0f,
+				Float.isFinite(base.pitchRad()) ? base.pitchRad() : 0.0f,
+				Float.isFinite(base.rollRad()) ? base.rollRad() : 0.0f,
+				base.elevonLeftRad(),
+				base.elevonRightRad(),
+				Float.isFinite(base.gimbalYawRad()) ? base.gimbalYawRad() : 0.0f,
+				Float.isFinite(base.gimbalPitchRad()) ? base.gimbalPitchRad() : 0.0f,
+				base.propRpm(),
+				base.flightPhase(),
+				base.flags(),
+				base.remainingFuelS(),
+				base.activeWaypointIdx()
+			);
 		}
 
 		public float propPhaseAtNs(long frameNs) {

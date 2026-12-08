@@ -21,6 +21,7 @@ import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
+import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
 import com.sector0.client.protocol.Sector0Messages.FpvControlInput;
@@ -2865,7 +2866,7 @@ public final class Sector0Keybinds {
 				if (shiftDown || Sector0ClientMod.isLocalPumaDepletedOfBattery()) {
 					Sector0ClientMod.openUavWorkbenchScreen(EquipmentAssetRegistry.ID_RQ20_PUMA);
 				} else {
-					Sector0Network.send(new UavEquipmentAction(2, 0, eyeArr, lookArr, EquipmentAssetRegistry.ID_RQ20_PUMA, true, "", false));
+					sendHandLaunchPumaAndClearPrep(eyeArr, lookArr, Sector0Network::send);
 				}
 				return true;
 			}
@@ -2873,13 +2874,8 @@ public final class Sector0Keybinds {
 				if (shiftDown) {
 					Sector0ClientMod.openUavWorkbenchScreen(heldItemId);
 				} else {
-					boolean prepped = Sector0ClientMod.isLocalDronePrepped(heldItemId);
 					boolean hasBatOrCreative = player.isCreative() || hasItemInInventory(player, EquipmentAssetRegistry.ID_UAV_BATTERY);
-					Sector0Network.send(UavLookTargetResolver.buildGroundQuadPlaceAction(
-						heldItemId, eyeArr, lookArr, prepped,
-						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool(),
-						hasBatOrCreative
-					));
+					sendGroundQuadPlaceAndClearPrep(heldItemId, eyeArr, lookArr, hasBatOrCreative, Sector0Network::send);
 				}
 				return true;
 			}
@@ -2895,11 +2891,7 @@ public final class Sector0Keybinds {
 					return true;
 				}
 				if (Sector0ClientMod.isLocalDronePrepped(droneSpec)) {
-					Sector0Network.send(UavLookTargetResolver.buildGroundQuadPlaceAction(
-						droneSpec, eyeArr, lookArr, true,
-						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool(),
-						true
-					));
+					sendGroundQuadPlaceAndClearPrep(droneSpec, eyeArr, lookArr, true, Sector0Network::send);
 					return true;
 				}
 				if (player.isCreative() || hasItemInInventory(player, droneSpec)) {
@@ -2912,6 +2904,37 @@ public final class Sector0Keybinds {
 				return false;
 			}
 		}
+	}
+
+	public static boolean sendGroundQuadPlaceAndClearPrep(
+		String droneSpec,
+		double[] eyeArr,
+		float[] lookArr,
+		boolean hasBatteryOrCreative,
+		Consumer<ClientMessage> sender
+	) {
+		boolean prepped = Sector0ClientMod.isLocalDronePrepped(droneSpec);
+		sender.accept(UavLookTargetResolver.buildGroundQuadPlaceAction(
+			droneSpec, eyeArr, lookArr, prepped,
+			Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool(),
+			hasBatteryOrCreative
+		));
+		if (Objects.equals(droneSpec, Sector0ClientMod.localPreppedDroneId())) {
+			Sector0ClientMod.clearLocalPreppedDroneConfig();
+		}
+		return true;
+	}
+
+	public static boolean sendHandLaunchPumaAndClearPrep(
+		double[] eyeArr,
+		float[] lookArr,
+		Consumer<ClientMessage> sender
+	) {
+		sender.accept(new UavEquipmentAction(2, 0, eyeArr, lookArr, EquipmentAssetRegistry.ID_RQ20_PUMA, true, "", false));
+		if (Objects.equals(EquipmentAssetRegistry.ID_RQ20_PUMA, Sector0ClientMod.localPreppedDroneId())) {
+			Sector0ClientMod.clearLocalPreppedDroneConfig();
+		}
+		return true;
 	}
 
 	private static UavLauncherClientState findNearestFriendlyLauncher(

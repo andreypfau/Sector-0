@@ -1183,7 +1183,9 @@ fn uav_chunk_ticket_tracker_adds_migrates_shares_and_releases_tickets() {
     let mut loading = ColumnLoading::bounded(-4..=19);
 
     let col0 = ColumnPos::new(0, 0);
-    let col1 = ColumnPos::new(1, 0);
+    let col3 = ColumnPos::new(3, 0);
+    let col4 = ColumnPos::new(4, 0);
+    let col5 = ColumnPos::new(5, 0);
     let col_far = ColumnPos::new(20, 0);
 
     // 1) Spawn UAV 1 in (0, 0).
@@ -1207,46 +1209,46 @@ fn uav_chunk_ticket_tracker_adds_migrates_shares_and_releases_tickets() {
     assert_eq!(tracker.column_refcount(col0), 2);
     assert!(loading.is_column_loaded(col0));
 
-    // 3) Move UAV 1 to (1, 0) while UAV 2 stays in (0, 0) -> both refcount 1, both loaded!
+    // 3) Move UAV 1 to (3, 0) (disjoint 3x3 ring) while UAV 2 stays in (0, 0) -> both refcount 1, both loaded!
     tracker.sync_uavs(
         [
-            (1, GlamDVec3::new(16.5, 64.0, 5.0)),
+            (1, GlamDVec3::new(48.5, 64.0, 5.0)),
             (2, GlamDVec3::new(15.9, 64.0, 15.9)),
         ]
         .into_iter(),
         &mut loading,
     );
     assert_eq!(tracker.column_refcount(col0), 1);
-    assert_eq!(tracker.column_refcount(col1), 1);
+    assert_eq!(tracker.column_refcount(col3), 1);
     assert!(loading.is_column_loaded(col0));
-    assert!(loading.is_column_loaded(col1));
+    assert!(loading.is_column_loaded(col3));
 
-    // 4) Move UAV 1 alone from (1, 0) -> (2, 0) while UAV 2 moves to (20, 0):
-    //    verify overlapping neighbor columns between (1,0) and (2,0) never enter `cooling`!
+    // 4) Move UAV 1 alone from (3, 0) -> (5, 0):
+    //    verify overlapping column (4, 0) between their 3x3 rings never enters `cooling`!
     tracker.sync_uavs(
-        [(1, GlamDVec3::new(16.5, 64.0, 5.0))].into_iter(),
+        [(1, GlamDVec3::new(48.5, 64.0, 5.0))].into_iter(),
         &mut loading,
     );
     assert!(!loading.is_column_loaded(col_far));
     loading.cool_and_release(|_| true);
     tracker.sync_uavs(
-        [(1, GlamDVec3::new(32.5, 64.0, 5.0))].into_iter(),
+        [(1, GlamDVec3::new(80.5, 64.0, 5.0))].into_iter(),
         &mut loading,
     );
     assert!(
-        !loading.cooling().contains(&col1),
-        "add-before-remove migration across (1,0)->(2,0) must not put shared column into cooling"
+        !loading.cooling().contains(&col4),
+        "add-before-remove migration across (3,0)->(5,0) must not put shared column (4,0) into cooling"
     );
 
-    // 5) Move UAV 1 to far column (20, 0) -> old (2, 0) unloads, (20, 0) loads.
+    // 5) Move UAV 1 to far column (20, 0) -> old (5, 0) unloads, (20, 0) loads.
     tracker.sync_uavs(
         [(1, GlamDVec3::new(320.0, 64.0, 0.0))].into_iter(),
         &mut loading,
     );
-    assert_eq!(tracker.column_refcount(ColumnPos::new(2, 0)), 0);
+    assert_eq!(tracker.column_refcount(col5), 0);
     assert_eq!(tracker.column_refcount(col_far), 1);
     assert!(loading.is_column_loaded(col_far));
-    assert!(!loading.is_column_loaded(ColumnPos::new(2, 0)));
+    assert!(!loading.is_column_loaded(col5));
 
     // 6) Despawn all UAVs + repeated empty sync -> zero leak and zero underflow.
     tracker.sync_uavs(std::iter::empty(), &mut loading);
@@ -1254,6 +1256,104 @@ fn uav_chunk_ticket_tracker_adds_migrates_shares_and_releases_tickets() {
     assert_eq!(tracker.tracked_uav_count(), 0);
     assert_eq!(tracker.column_refcount(col_far), 0);
     assert!(!loading.is_column_loaded(col_far));
+}
+
+#[test]
+fn uav_chunk_ticket_tracker_uses_hysteresis_and_3x3_ring() {
+    let mut tracker = UavChunkTicketTracker::default();
+    let mut loading = ColumnLoading::bounded(-4..=19);
+
+    // 1) Spawn UAV 1 in (0, 0) -> loads full 3x3 ring (-1..=1, -1..=1).
+    tracker.sync_uavs(
+        [(1, GlamDVec3::new(5.0, 64.0, 5.0))].into_iter(),
+        &mut loading,
+    );
+    assert_eq!(tracker.uav_column(1), Some(ColumnPos::new(0, 0)));
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let col = ColumnPos::new(dx, dz);
+            assert!(
+                loading.is_column_loaded(col),
+                "3x3 ring column ({dx}, {dz}) must be loaded"
+            );
+            assert_eq!(tracker.column_refcount(col), 1);
+        }
+    }
+    assert_eq!(tracker.column_refcount(ColumnPos::new(2, 0)), 0);
+    assert!(!loading.is_column_loaded(ColumnPos::new(4, 0)));
+
+    // 2) Move within 1 chunk of anchor (to (1, 1)) -> 1-chunk hysteresis means 0 ticket churn!
+    tracker.sync_uavs(
+        [(1, GlamDVec3::new(20.0, 64.0, 20.0))].into_iter(),
+        &mut loading,
+    );
+    assert_eq!(
+        tracker.uav_column(1),
+        Some(ColumnPos::new(0, 0)),
+        "moving 1 chunk diagonally must remain anchored at (0, 0)"
+    );
+    assert!(
+        loading.cooling().is_empty(),
+        "1-chunk hysteresis move must perform zero ticket removals/churn"
+    );
+    assert_eq!(tracker.column_refcount(ColumnPos::new(2, 1)), 0);
+    assert!(!loading.is_column_loaded(ColumnPos::new(4, 1)));
+    assert_eq!(tracker.column_refcount(ColumnPos::new(-1, -1)), 1);
+
+    // 3) Move 2 chunks from anchor (to (2, 0)) -> re-anchors to (2, 0), adds new 3x3 BEFORE removing old!
+    tracker.sync_uavs(
+        [(1, GlamDVec3::new(36.0, 64.0, 5.0))].into_iter(),
+        &mut loading,
+    );
+    assert_eq!(tracker.uav_column(1), Some(ColumnPos::new(2, 0)));
+    for dz in -1..=1 {
+        for dx in 1..=3 {
+            let col = ColumnPos::new(dx, dz);
+            assert!(
+                loading.is_column_loaded(col),
+                "re-anchored 3x3 column ({dx}, {dz}) must be loaded"
+            );
+            assert_eq!(tracker.column_refcount(col), 1);
+        }
+        // Overlapping border column x=1 must never have dipped into cooling.
+        assert!(
+            !loading.cooling().contains(&ColumnPos::new(1, dz)),
+            "add-before-remove re-anchor must not cool overlapping column (1, {dz})"
+        );
+        // Expired ticket columns x=-1, 0 must have zero refcount, and outer halo x=-2, -3 must unload.
+        assert_eq!(tracker.column_refcount(ColumnPos::new(-1, dz)), 0);
+        assert_eq!(tracker.column_refcount(ColumnPos::new(0, dz)), 0);
+        assert!(!loading.is_column_loaded(ColumnPos::new(-2, dz)));
+        assert!(!loading.is_column_loaded(ColumnPos::new(-3, dz)));
+    }
+
+    // 4) Second UAV shares the same 3x3 anchor; despawning both leaks zero tickets and never underflows.
+    tracker.sync_uavs(
+        [
+            (1, GlamDVec3::new(36.0, 64.0, 5.0)),
+            (2, GlamDVec3::new(38.0, 70.0, 8.0)),
+        ]
+        .into_iter(),
+        &mut loading,
+    );
+    assert_eq!(tracker.column_refcount(ColumnPos::new(2, 0)), 2);
+    tracker.sync_uavs(
+        [(2, GlamDVec3::new(38.0, 70.0, 8.0))].into_iter(),
+        &mut loading,
+    );
+    assert_eq!(tracker.column_refcount(ColumnPos::new(2, 0)), 1);
+    assert!(loading.is_column_loaded(ColumnPos::new(2, 0)));
+
+    tracker.sync_uavs(std::iter::empty(), &mut loading);
+    tracker.sync_uavs(std::iter::empty(), &mut loading);
+    assert_eq!(tracker.tracked_uav_count(), 0);
+    for dz in -1..=1 {
+        for dx in 1..=3 {
+            let col = ColumnPos::new(dx, dz);
+            assert_eq!(tracker.column_refcount(col), 0);
+            assert!(!loading.is_column_loaded(col));
+        }
+    }
 }
 
 #[test]
@@ -1784,32 +1884,8 @@ fn strategic_camera_view_hysteresis_skips_redundant_inserts() {
             .expect("StrategicCameraView attached");
         (*view_ref, view_ref.last_changed())
     };
-    assert_eq!(init_view.radius, 8);
+    assert_eq!(init_view.radius, 7);
     assert_eq!((init_view.center.x, init_view.center.z), (0, -1));
-
-    {
-        let world = s.dim_world();
-        let mut reg = world.resource_mut::<UavRegistry>();
-        if let UavFlightDynamics::Quad(q) = &mut reg.find_uav_mut(uav_id).unwrap().dynamics {
-            q.pos = GlamDVec3::new(18.0, ground_y + 15.0, -0.75);
-            q.prev_pos = q.pos;
-        }
-    }
-    s.ticks_all(4);
-    let (after_1_chunk, after_1_tick) = {
-        let world = s.dim_world();
-        let view_ref = world.entity(op).get_ref::<StrategicCameraView>().unwrap();
-        (*view_ref, view_ref.last_changed())
-    };
-    assert_eq!(
-        (after_1_chunk.center.x, after_1_chunk.center.z),
-        (0, -1),
-        "1-chunk UAV shift must stay inside hysteresis deadband without shifting StrategicCameraView"
-    );
-    assert_eq!(
-        after_1_tick, init_change_tick,
-        "1-chunk UAV shift must NOT redundantly re-insert / trigger Changed<StrategicCameraView>"
-    );
 
     {
         let world = s.dim_world();
@@ -1819,7 +1895,7 @@ fn strategic_camera_view_hysteresis_skips_redundant_inserts() {
             q.prev_pos = q.pos;
         }
     }
-    s.ticks_all(2);
+    s.ticks_all(4);
     let (after_2_chunks, after_2_tick) = {
         let world = s.dim_world();
         let view_ref = world.entity(op).get_ref::<StrategicCameraView>().unwrap();
@@ -1827,12 +1903,36 @@ fn strategic_camera_view_hysteresis_skips_redundant_inserts() {
     };
     assert_eq!(
         (after_2_chunks.center.x, after_2_chunks.center.z),
-        (2, -1),
-        "2-chunk UAV shift must update StrategicCameraView center"
+        (0, -1),
+        "2-chunk UAV shift must stay inside 3-chunk hysteresis deadband without shifting StrategicCameraView"
+    );
+    assert_eq!(
+        after_2_tick, init_change_tick,
+        "2-chunk UAV shift must NOT redundantly re-insert / trigger Changed<StrategicCameraView>"
+    );
+
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        if let UavFlightDynamics::Quad(q) = &mut reg.find_uav_mut(uav_id).unwrap().dynamics {
+            q.pos = GlamDVec3::new(52.0, ground_y + 15.0, -0.75);
+            q.prev_pos = q.pos;
+        }
+    }
+    s.ticks_all(2);
+    let (after_3_chunks, after_3_tick) = {
+        let world = s.dim_world();
+        let view_ref = world.entity(op).get_ref::<StrategicCameraView>().unwrap();
+        (*view_ref, view_ref.last_changed())
+    };
+    assert_eq!(
+        (after_3_chunks.center.x, after_3_chunks.center.z),
+        (3, -1),
+        "3-chunk UAV shift must update StrategicCameraView center"
     );
     assert_ne!(
-        after_2_tick, init_change_tick,
-        "2-chunk UAV shift must update StrategicCameraView and advance its change tick"
+        after_3_tick, init_change_tick,
+        "3-chunk UAV shift must update StrategicCameraView and advance its change tick"
     );
 }
 
