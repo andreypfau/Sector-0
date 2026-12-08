@@ -16,6 +16,7 @@ import java.util.Collection;
  */
 public final class UavLookTargetResolver {
 	public static final double LAUNCHER_LOOK_MAX_RANGE_M = 4.5;
+	public static final double LAUNCHER_SERVER_INTERACT_MAX_CENTER_M = 4.95;
 	public static final double RECOVERABLE_UAV_LOOK_MAX_RANGE_M = 5.0;
 	public static final double RECOVERABLE_UAV_HIT_RADIUS_M = 0.55;
 	public static final double RECOVERABLE_UAV_MAX_SPEED_MPS = 3.5;
@@ -51,7 +52,8 @@ public final class UavLookTargetResolver {
 
 	/**
 	 * Raycasts the player's look vector against all friendly non-despawned launchers' oriented
-	 * bounding boxes, rejecting anything beyond {@code maxRangeM} or occluded by a closer block.
+	 * bounding boxes, rejecting anything beyond {@code maxRangeM}, beyond the server's 5 m center
+	 * interact radius ({@value #LAUNCHER_SERVER_INTERACT_MAX_CENTER_M} m), or occluded by a closer block.
 	 */
 	public static AimedLauncherTarget raycastLookTargetLauncher(
 		Collection<UavLauncherClientState> launchers,
@@ -63,6 +65,36 @@ public final class UavLookTargetResolver {
 		double dirZ,
 		double maxRangeM,
 		double blockOcclusionDistM
+	) {
+		return raycastLookTargetLauncher(
+			launchers,
+			eyeX, eyeY, eyeZ,
+			dirX, dirY, dirZ,
+			maxRangeM, blockOcclusionDistM,
+			eyeX, eyeY - 1.62, eyeZ,
+			LAUNCHER_SERVER_INTERACT_MAX_CENTER_M
+		);
+	}
+
+	/**
+	 * Raycasts the player's look vector against friendly non-despawned launchers' OBBs while also
+	 * gating on player-feet-to-launcher-center distance ({@code maxCenterDistM}) to match server
+	 * {@code handle_launcher_interact} range checks.
+	 */
+	public static AimedLauncherTarget raycastLookTargetLauncher(
+		Collection<UavLauncherClientState> launchers,
+		double eyeX,
+		double eyeY,
+		double eyeZ,
+		double dirX,
+		double dirY,
+		double dirZ,
+		double maxRangeM,
+		double blockOcclusionDistM,
+		double playerFeetX,
+		double playerFeetY,
+		double playerFeetZ,
+		double maxCenterDistM
 	) {
 		if (launchers == null || launchers.isEmpty()
 			|| !isFiniteVec3(eyeX, eyeY, eyeZ)
@@ -84,6 +116,10 @@ public final class UavLookTargetResolver {
 		if (limitDist <= 0.0) {
 			return null;
 		}
+		boolean checkCenterDist = Double.isFinite(maxCenterDistM)
+			&& maxCenterDistM > 0.0
+			&& isFiniteVec3(playerFeetX, playerFeetY, playerFeetZ);
+		double maxCenterDistSq = checkCenterDist ? maxCenterDistM * maxCenterDistM : Double.POSITIVE_INFINITY;
 
 		AimedLauncherTarget best = null;
 		double bestDist = limitDist;
@@ -96,6 +132,14 @@ public final class UavLookTargetResolver {
 			double[] pos = launcher.pos();
 			if (pos == null || pos.length != 3 || !isFiniteVec3(pos[0], pos[1], pos[2])) {
 				continue;
+			}
+			if (checkCenterDist) {
+				double cdx = pos[0] - playerFeetX;
+				double cdy = pos[1] - playerFeetY;
+				double cdz = pos[2] - playerFeetZ;
+				if (cdx * cdx + cdy * cdy + cdz * cdz > maxCenterDistSq) {
+					continue;
+				}
 			}
 			boolean isLancet = UavAssetRegistry.ID_LANCET_3_CATAPULT.equals(launcher.specId());
 			double halfW = isLancet ? LANCET_HALF_W : SHAHED_HALF_W;
@@ -251,8 +295,7 @@ public final class UavLookTargetResolver {
 
 	public static boolean isRecoverableSpec(String specId) {
 		return UavAssetRegistry.ID_FPV_QUAD_10.equals(specId)
-			|| UavAssetRegistry.ID_MAVIC_3T.equals(specId)
-			|| UavAssetRegistry.ID_RQ20_PUMA.equals(specId);
+			|| UavAssetRegistry.ID_MAVIC_3T.equals(specId);
 	}
 
 	public static boolean isMatchingDroneItemForLauncher(String itemId, String launcherSpecId) {

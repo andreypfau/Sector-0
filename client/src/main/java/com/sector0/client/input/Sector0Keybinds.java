@@ -920,10 +920,12 @@ public final class Sector0Keybinds {
 				eyePos.x, eyePos.y, eyePos.z,
 				lookVec.x, lookVec.y, lookVec.z,
 				UavLookTargetResolver.LAUNCHER_LOOK_MAX_RANGE_M,
-				blockHitDist
+				blockHitDist,
+				player.getX(), player.getY(), player.getZ(),
+				UavLookTargetResolver.LAUNCHER_SERVER_INTERACT_MAX_CENTER_M
 			)
 			: null;
-		AimedUavTarget aimedRecoverableUav = (!seatedBefore && !incapacitated && aimedLauncher == null)
+		AimedUavTarget aimedRecoverableUav = (!seatedBefore && !incapacitated)
 			? UavLookTargetResolver.raycastLookTargetRecoverableUav(
 				worldState.activeUavs(),
 				eyePos.x, eyePos.y, eyePos.z,
@@ -932,6 +934,13 @@ public final class Sector0Keybinds {
 				blockHitDist
 			)
 			: null;
+		if (aimedLauncher != null && aimedRecoverableUav != null) {
+			if (aimedRecoverableUav.distM() < aimedLauncher.distM()) {
+				aimedLauncher = null;
+			} else {
+				aimedRecoverableUav = null;
+			}
+		}
 		cachedAimedLauncher = aimedLauncher;
 		cachedAimedRecoverableUav = aimedRecoverableUav;
 		cachedHeldEquipmentId = (!seatedBefore && !incapacitated) ? heldItemId : null;
@@ -1091,6 +1100,9 @@ public final class Sector0Keybinds {
 			}
 			drainKeyClicks(uavPayloadDrop);
 		} else {
+			if (!seatedBefore) {
+				drainKeyClicks(lrfPing);
+			}
 			drainKeyClicks(uavTablet);
 			drainKeyClicks(uavCameraFeed);
 			drainKeyClicks(uavNext);

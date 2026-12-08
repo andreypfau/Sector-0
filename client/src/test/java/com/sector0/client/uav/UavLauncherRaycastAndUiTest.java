@@ -433,4 +433,97 @@ final class UavLauncherRaycastAndUiTest {
 		assertEquals((960 - 240) / 2, wide.x());
 		assertEquals(240, wide.w());
 	}
+
+	@Test
+	void launcherCenterRangeMatchesServer5mAndAutoCloseDoesNotFlashClose() {
+		// Player feet at (0, 64.0, 0), eyes at (0, 65.62, 0), looking straight north (-Z).
+		double feetX = 0.0, feetY = 64.0, feetZ = 0.0;
+		double eyeX = 0.0, eyeY = 65.62, eyeZ = 0.0;
+
+		// (a) Shahed launcher centered at z = -5.2 m (yaw = 0, halfLength = 1.6 m):
+		// Front OBB face is at 3.6 m <= 4.5 m from eye, BUT center is 5.2 m > 5.0 m from player feet -> rejected!
+		ClientWorldState farWorld = new ClientWorldState();
+		farWorld.apply(new UavLauncherState(
+			91, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {0.0, 64.0, -5.2}, 0.0f,
+			UavLauncherClientState.STATE_EMPTY, 0.0f, 0
+		), 100L, 100_000_000L);
+		assertNull(
+			UavLookTargetResolver.raycastLookTargetLauncher(
+				farWorld.uavLaunchers(),
+				eyeX, eyeY, eyeZ, 0.0, 0.0, -1.0,
+				UavLookTargetResolver.LAUNCHER_LOOK_MAX_RANGE_M,
+				Double.POSITIVE_INFINITY,
+				feetX, feetY, feetZ,
+				UavLookTargetResolver.LAUNCHER_SERVER_INTERACT_MAX_CENTER_M
+			),
+			"launcher whose center exceeds 5.0 m from player feet must be rejected even if rail end is within 4.5 m"
+		);
+
+		// (b) Same launcher centered at z = -4.9 m (strictly inside 4.95 m open cap & 5.0 m server interact radius):
+		// Raycast hits AND UavLauncherControlScreen.isWithinAutoCloseRange stays true (zero tick-1 flash-close!).
+		ClientWorldState okWorld = new ClientWorldState();
+		okWorld.apply(new UavLauncherState(
+			92, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {0.0, 64.0, -4.9}, 0.0f,
+			UavLauncherClientState.STATE_ARMED, 0.0f, 0
+		), 110L, 110_000_000L);
+		AimedLauncherTarget validHit = UavLookTargetResolver.raycastLookTargetLauncher(
+			okWorld.uavLaunchers(),
+			eyeX, eyeY, eyeZ, 0.0, 0.0, -1.0,
+			UavLookTargetResolver.LAUNCHER_LOOK_MAX_RANGE_M,
+			Double.POSITIVE_INFINITY,
+			feetX, feetY, feetZ,
+			UavLookTargetResolver.LAUNCHER_SERVER_INTERACT_MAX_CENTER_M
+		);
+		assertNotNull(validHit, "launcher at 4.9 m feet-to-center distance must match look raycast");
+		assertEquals(92, validHit.launcher().launcherId());
+		assertTrue(
+			UavLauncherControlScreen.isWithinAutoCloseRange(okWorld.uavLauncher(92).orElseThrow(), feetX, feetY, feetZ),
+			"launcher deck must stay open at 4.9 m feet-to-center distance (no tick-1 flash-close)"
+		);
+		assertFalse(
+			UavLauncherControlScreen.isWithinAutoCloseRange(okWorld.uavLauncher(92).orElseThrow(), feetX, feetY, 0.8),
+			"launcher deck must auto-close once feet-to-center distance exceeds 5.5 m hysteresis"
+		);
+
+		// (c) Only server-recoverable quads (fpv_quad_10, mavic_3t) are recoverable — never rq20_puma.
+		assertTrue(UavLookTargetResolver.isRecoverableSpec(UavAssetRegistry.ID_FPV_QUAD_10));
+		assertTrue(UavLookTargetResolver.isRecoverableSpec(UavAssetRegistry.ID_MAVIC_3T));
+		assertFalse(UavLookTargetResolver.isRecoverableSpec(UavAssetRegistry.ID_RQ20_PUMA));
+
+		ClientWorldState pumaWorld = new ClientWorldState();
+		pumaWorld.apply(new UavSpawn(
+			601, 0, 10, 1, UavAssetRegistry.ID_RQ20_PUMA, "", 0,
+			new double[] {0.0, 65.5, -3.0}, new float[] {0.0f, 0.0f, 0.0f},
+			0.0f, 0.0f, 0.0f, 1, 90.0f, List.of(), new double[] {0.0, 64.0, -3.0}
+		), 120L, 120_000_000L);
+		assertNull(
+			UavLookTargetResolver.raycastLookTargetRecoverableUav(
+				pumaWorld.activeUavs(),
+				eyeX, eyeY, eyeZ, 0.0, 0.0, -1.0,
+				UavLookTargetResolver.RECOVERABLE_UAV_LOOK_MAX_RANGE_M,
+				Double.POSITIVE_INFINITY
+			),
+			"rq20_puma must never match recoverable UAV raycast"
+		);
+
+		// (d) Closer grounded quad directly in front of a launcher has strictly smaller distM for tie-breaking.
+		okWorld.apply(new UavSpawn(
+			602, 0, 10, 1, UavAssetRegistry.ID_FPV_QUAD_10, "", 0,
+			new double[] {0.0, 65.5, -2.0}, new float[] {0.0f, 0.0f, 0.0f},
+			0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), new double[] {0.0, 64.0, -2.0}
+		), 130L, 130_000_000L);
+		AimedUavTarget frontQuad = UavLookTargetResolver.raycastLookTargetRecoverableUav(
+			okWorld.activeUavs(),
+			eyeX, eyeY, eyeZ, 0.0, 0.0, -1.0,
+			UavLookTargetResolver.RECOVERABLE_UAV_LOOK_MAX_RANGE_M,
+			Double.POSITIVE_INFINITY
+		);
+		assertNotNull(frontQuad);
+		assertTrue(
+			frontQuad.distM() < validHit.distM(),
+			"grounded quad in front of launcher must resolve closer (" + frontQuad.distM() + " < " + validHit.distM() + ")"
+		);
+	}
 }

@@ -45,7 +45,8 @@ public final class UavLauncherControlScreen extends Screen {
 	public static final int PANEL_H = 216;
 	public static final float OPEN_DURATION_S = 0.30f;
 	public static final float CLOSE_DURATION_S = 0.22f;
-	public static final double AUTO_CLOSE_RANGE_SQ_M = 4.5 * 4.5;
+	public static final double AUTO_CLOSE_RANGE_M = 5.5;
+	public static final double AUTO_CLOSE_RANGE_SQ_M = AUTO_CLOSE_RANGE_M * AUTO_CLOSE_RANGE_M;
 
 	private static final float YAW_STEP_RAD = (float) Math.toRadians(15.0);
 	private static final float ALT_STEP_M = 10.0f;
@@ -61,6 +62,29 @@ public final class UavLauncherControlScreen extends Screen {
 
 	public static boolean canPackUp(UavLauncherClientState launcher) {
 		return launcher != null && canPackUp(launcher.state());
+	}
+
+	/**
+	 * Checks player-feet-to-launcher-center distance against {@link #AUTO_CLOSE_RANGE_M} (matching
+	 * server {@code player_body_pos} with hysteresis above the 4.95 m open cap so tick 1 never flash-closes).
+	 */
+	public static boolean isWithinAutoCloseRange(
+		UavLauncherClientState launcher,
+		double playerFeetX,
+		double playerFeetY,
+		double playerFeetZ
+	) {
+		if (launcher == null || launcher.state() == UavLauncherClientState.STATE_DESPAWNED) {
+			return false;
+		}
+		double[] pos = launcher.pos();
+		if (pos == null || pos.length != 3) {
+			return false;
+		}
+		double dx = pos[0] - playerFeetX;
+		double dy = pos[1] - playerFeetY;
+		double dz = pos[2] - playerFeetZ;
+		return dx * dx + dy * dy + dz * dz <= AUTO_CLOSE_RANGE_SQ_M;
 	}
 
 	public static String requiredDroneItemForLauncher(String launcherSpecId) {
@@ -458,15 +482,7 @@ public final class UavLauncherControlScreen extends Screen {
 			return;
 		}
 		UavLauncherClientState launcher = controller.resolveLauncher();
-		if (launcher == null || launcher.state() == UavLauncherClientState.STATE_DESPAWNED) {
-			closeNow();
-			return;
-		}
-		double[] pos = launcher.pos();
-		double dx = pos[0] - mc.player.getX();
-		double dy = pos[1] - mc.player.getEyeY();
-		double dz = pos[2] - mc.player.getZ();
-		if (dx * dx + dy * dy + dz * dz > AUTO_CLOSE_RANGE_SQ_M) {
+		if (!isWithinAutoCloseRange(launcher, mc.player.getX(), mc.player.getY(), mc.player.getZ())) {
 			closeNow();
 			return;
 		}
