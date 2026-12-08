@@ -19,10 +19,11 @@ use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
+use mcrs_minecraft_engine_world::world::lifecycle::column_loading::ColumnLoading;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_item_component::{Count, CustomData};
-use mcrs_voxel::SectionPos;
+use mcrs_voxel::{ColumnPos, SectionPos};
 use sector0_ballistics::ew_signal::{UavLinkQuery, compute_uav_link_quality, smooth_link_quality};
 use sector0_ballistics::quad_flight::{
     QuadFlightMode, QuadPilotInput, QuadUavState, step_quad_uav,
@@ -68,23 +69,22 @@ use crate::destruct_plugin::{
 };
 use crate::equipment_items::{
     ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_FIBER_SPOOL_MODULE, ITEM_ID_FPV_CONTROLLER,
-    ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10, ITEM_ID_HEDP_DROP_MUN, ITEM_ID_LANCET_3_CATAPULT,
-    ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC, ITEM_ID_RQ20_PUMA, ITEM_ID_SHAHED_LAUNCHER_RAIL,
-    ITEM_ID_UAV_BATTERY, ITEM_ID_VOG_17_DROP, OFFHAND_SLOT, canonical_equipment_id,
-    consume_equipment_item_with_overlay, equipment_max_stack_size,
-    place_equipment_in_slot_with_count, player_count_item_with_overlay, player_has_goggles_worn,
-    stack_equipment_id_from_custom_data,
+    ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10, ITEM_ID_HEDP_DROP_MUN, ITEM_ID_LANCET_3,
+    ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC, ITEM_ID_RQ20_PUMA,
+    ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_UAV_BATTERY, ITEM_ID_VOG_17_DROP,
+    OFFHAND_SLOT, canonical_equipment_id, consume_equipment_item_with_overlay,
+    equipment_max_stack_size, place_equipment_in_slot_with_count, player_count_item_with_overlay,
+    player_has_goggles_worn, stack_equipment_id_from_custom_data,
 };
 use crate::ew_jammer_plugin::{EwJammerRegistry, ray_aabb_with_normal};
 use crate::grenade_plugin::{
     GRENADE_RADIUS_M, GRENADE_RESTITUTION, HandGrenadePhase, PlayerGrenadeHands,
 };
-use crate::indirect_fire::is_near_supply_zone;
 use crate::intel_plugin::{TEAM_FRIENDLY, TEAM_NEUTRAL, TacticalIntelState};
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
-use crate::proving_ground::{GROUND_SURFACE_Y, SupplyZones};
+use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::vehicle_plugin::{
     NextIds, SmokeCloudEntry, SmokeClouds, StrategicCameraView, Vehicle, VehicleCatalog,
     VehicleIndex, VehicleOccupant, compute_vehicle_bones,
@@ -106,6 +106,7 @@ const UAV_ACTION_HAND_LAUNCH_PUMA: u8 = 2;
 const UAV_ACTION_LAUNCH_QUAD: u8 = 3;
 const UAV_ACTION_RECOVER_UAV: u8 = 4;
 const UAV_ACTION_CONFIGURE_DRONE_LOADOUT: u8 = 5;
+const UAV_ACTION_PLACE_QUAD_GROUND: u8 = 6;
 
 const LAUNCHER_INTERACT_OPEN_TABLET: u8 = 0;
 const LAUNCHER_INTERACT_ROTATE_YAW: u8 = 1;
@@ -658,10 +659,11 @@ impl DeployedLauncher {
     }
 
     pub fn reload_progress(&self, spec: &LauncherSpec) -> f32 {
+        let reload_dur = launcher_reload_duration_s(spec);
         if self.deploy_remaining_s > 0.0 && spec.operation.deploy_time_s > 0.0 {
             (1.0 - self.deploy_remaining_s / spec.operation.deploy_time_s).clamp(0.0, 1.0)
-        } else if self.reload_remaining_s > 0.0 && spec.operation.reload_time_s > 0.0 {
-            (1.0 - self.reload_remaining_s / spec.operation.reload_time_s).clamp(0.0, 1.0)
+        } else if self.reload_remaining_s > 0.0 && reload_dur > 0.0 {
+            (1.0 - self.reload_remaining_s / reload_dur).clamp(0.0, 1.0)
         } else if self.loaded_drone {
             1.0
         } else {
@@ -777,15 +779,109 @@ impl UavRegistry {
         self.find_uav_mut(uav_id)
     }
 
-    pub fn detach_operator_camera(&mut self, player: Entity) -> Option<u32> {
+    pub fn detach_operator_camera(
+        &mut self,
+        player: Entity,
+        intentional_exit: bool,
+    ) -> Option<u32> {
         let prev_id = self.live_cameras.remove(&player)?;
         if let Some(uav) = self.find_uav_mut(prev_id) {
             if uav.operator_live == Some(player) {
                 uav.operator_live = None;
             }
-            safe_transition_uav_on_detach(uav);
+            safe_transition_uav_on_detach(uav, intentional_exit);
         }
         Some(prev_id)
+    }
+}
+
+#[inline]
+pub fn column_pos_from_world(pos: DVec3) -> Option<ColumnPos> {
+    if !pos.is_finite() {
+        return None;
+    }
+    let bx = pos.x.clamp(-30_000_000.0, 30_000_000.0).floor() as i32;
+    let bz = pos.z.clamp(-30_000_000.0, 30_000_000.0).floor() as i32;
+    Some(ColumnPos::new(bx >> 4, bz >> 4))
+}
+
+/// Ref-counted chunk ticket tracker keeping `ColumnLoading` active around every active UAV.
+#[derive(Resource, Default, Debug)]
+pub struct UavChunkTicketTracker {
+    uav_columns: HashMap<u32, ColumnPos>,
+    column_counts: HashMap<ColumnPos, usize>,
+}
+
+impl UavChunkTicketTracker {
+    pub fn tracked_uav_count(&self) -> usize {
+        self.uav_columns.len()
+    }
+
+    pub fn uav_column(&self, uav_id: u32) -> Option<ColumnPos> {
+        self.uav_columns.get(&uav_id).copied()
+    }
+
+    pub fn column_refcount(&self, col: ColumnPos) -> usize {
+        self.column_counts.get(&col).copied().unwrap_or(0)
+    }
+
+    fn increment_column(&mut self, col: ColumnPos, loading: &mut ColumnLoading) {
+        let count = self.column_counts.entry(col).or_insert(0);
+        if *count == 0 {
+            loading.add_ticket(col);
+        }
+        *count += 1;
+    }
+
+    fn decrement_column(&mut self, col: ColumnPos, loading: &mut ColumnLoading) {
+        if let Some(count) = self.column_counts.get_mut(&col) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.column_counts.remove(&col);
+                loading.remove_ticket(col);
+            }
+        }
+    }
+
+    /// Synchronizes `ColumnLoading` tickets with all active `(uav_id, world_pos)` pairs.
+    /// Always adds new chunk tickets before removing old ones when crossing boundaries.
+    pub fn sync_uavs(
+        &mut self,
+        active_positions: impl Iterator<Item = (u32, DVec3)>,
+        loading: &mut ColumnLoading,
+    ) {
+        let mut desired: HashMap<u32, ColumnPos> = HashMap::new();
+        for (uav_id, pos) in active_positions {
+            if let Some(col) = column_pos_from_world(pos) {
+                desired.insert(uav_id, col);
+            }
+        }
+
+        for (&uav_id, &new_col) in &desired {
+            match self.uav_columns.get(&uav_id).copied() {
+                Some(old_col) if old_col == new_col => {}
+                Some(old_col) => {
+                    self.increment_column(new_col, loading);
+                    self.decrement_column(old_col, loading);
+                    self.uav_columns.insert(uav_id, new_col);
+                }
+                None => {
+                    self.increment_column(new_col, loading);
+                    self.uav_columns.insert(uav_id, new_col);
+                }
+            }
+        }
+
+        let removed: Vec<(u32, ColumnPos)> = self
+            .uav_columns
+            .iter()
+            .filter(|(id, _)| !desired.contains_key(id))
+            .map(|(&id, &col)| (id, col))
+            .collect();
+        for (uav_id, old_col) in removed {
+            self.uav_columns.remove(&uav_id);
+            self.decrement_column(old_col, loading);
+        }
     }
 }
 
@@ -810,6 +906,7 @@ impl Plugin for Sector0UavPlugin {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.insert_resource(UavCatalog::load_default());
             sub_app.init_resource::<UavRegistry>();
+            sub_app.init_resource::<UavChunkTicketTracker>();
             sub_app.init_resource::<PreppedDroneLoadouts>();
             sub_app.init_resource::<ActiveDroppedMunitions>();
             sub_app.init_resource::<PlayerPrevHpSnapshot>();
@@ -948,8 +1045,10 @@ pub fn segment_intersects_smoke_clouds(
     })
 }
 
-pub(crate) fn safe_transition_uav_on_detach(uav: &mut ActiveUav) {
+pub(crate) fn safe_transition_uav_on_detach(uav: &mut ActiveUav, intentional_exit: bool) {
     uav.last_fpv_input = None;
+    let fiber_snapped = uav.fiber_track.as_ref().is_some_and(|f| f.snapped);
+    let signal_lost = uav.link_q < 0.05 || fiber_snapped;
     match &mut uav.dynamics {
         UavFlightDynamics::FixedWing(fw) => {
             if fw.phase == UavFlightPhase::ManualFpvFlight && uav.optical_lock_vehicle_id == 0 {
@@ -960,16 +1059,37 @@ pub(crate) fn safe_transition_uav_on_detach(uav: &mut ActiveUav) {
         }
         UavFlightDynamics::Quad(q) => {
             if q.engine_damaged {
+                q.detached_hover = false;
                 q.mode = QuadFlightMode::FailsafeRthOrHover;
                 q.phase = UavFlightPhase::BurningSpiral;
                 q.rotor_rpm = 0.0;
+            } else if q.grounded_idle {
+                q.detached_hover = false;
+                q.mode = if q.params.supports_hover_hold {
+                    QuadFlightMode::HoverRecon
+                } else {
+                    QuadFlightMode::Stabilized
+                };
+                q.phase = UavFlightPhase::GroundedIdle;
+                q.rotor_rpm = 0.0;
+            } else if intentional_exit
+                && !signal_lost
+                && !uav.rth_latched
+                && q.remaining_battery_s > 0.0
+            {
+                q.detached_hover = true;
+                q.mode = QuadFlightMode::HoverRecon;
+                q.phase = UavFlightPhase::ManualHoverRecon;
             } else if q.params.supports_hover_hold
                 && q.remaining_battery_s > 0.0
                 && !uav.rth_latched
+                && !signal_lost
             {
+                q.detached_hover = false;
                 q.mode = QuadFlightMode::HoverRecon;
                 q.phase = UavFlightPhase::ManualHoverRecon;
             } else {
+                q.detached_hover = false;
                 q.mode = QuadFlightMode::FailsafeRthOrHover;
                 q.phase = UavFlightPhase::FailsafeRthOrHover;
                 if !q.params.supports_rth {
@@ -1536,13 +1656,16 @@ fn attach_operator_live_camera(
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
     if registry.live_cameras.get(&player).copied() != Some(target_id) {
-        registry.detach_operator_camera(player);
+        registry.detach_operator_camera(player, true);
     }
     let focus = {
         let Some(uav) = registry.find_uav_mut(target_id) else {
             return;
         };
         uav.operator_live = Some(player);
+        if let UavFlightDynamics::Quad(q) = &mut uav.dynamics {
+            q.detached_hover = false;
+        }
         uav.ground_lock_pos.unwrap_or_else(|| uav.pos())
     };
     let sec = SectionPos::from(bevy_math::DVec3::new(focus.x, 0.0, focus.z));
@@ -1593,15 +1716,17 @@ fn detach_telemetry_msg() -> FpvLinkTelemetryMsg {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn force_detach_player_camera(
     player: Entity,
     session: Option<PlayerSession>,
     has_stream_marker: bool,
+    intentional_exit: bool,
     registry: &mut UavRegistry,
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Some(_prev) = registry.detach_operator_camera(player) else {
+    let Some(_prev) = registry.detach_operator_camera(player, intentional_exit) else {
         if has_stream_marker {
             commands
                 .entity(player)
@@ -1648,7 +1773,6 @@ struct UavPacketAux<'w, 's> {
     tick_broken: Res<'w, TickBrokenBlocks>,
     smoke_clouds: Res<'w, SmokeClouds>,
     intel: Option<ResMut<'w, TacticalIntelState>>,
-    supply_zones: Option<Res<'w, SupplyZones>>,
     vehicles: Query<'w, 's, &'static Vehicle>,
     vehicle_catalog: Res<'w, VehicleCatalog>,
     custom_data: Query<'w, 's, &'static CustomData>,
@@ -2274,10 +2398,27 @@ fn process_uav_packets(
 
 fn canonical_launcher_id(raw: &str) -> Option<&'static str> {
     match raw {
-        "shahed_launcher_rail" | "shahed_136" => Some(ITEM_ID_SHAHED_LAUNCHER_RAIL),
-        "lancet_3_catapult" | "lancet_3" => Some(ITEM_ID_LANCET_3_CATAPULT),
+        "shahed_launcher_rail" => Some(ITEM_ID_SHAHED_LAUNCHER_RAIL),
+        "lancet_3_catapult" => Some(ITEM_ID_LANCET_3_CATAPULT),
         _ => None,
     }
+}
+
+pub(crate) fn required_drone_item_for_launcher(launcher_spec_id: &str) -> Option<&'static str> {
+    match launcher_spec_id {
+        ITEM_ID_SHAHED_LAUNCHER_RAIL => Some(ITEM_ID_SHAHED_136),
+        ITEM_ID_LANCET_3_CATAPULT => Some(ITEM_ID_LANCET_3),
+        _ => None,
+    }
+}
+
+fn launcher_reload_duration_s(spec: &LauncherSpec) -> f32 {
+    let cap = match spec.id.as_str() {
+        ITEM_ID_SHAHED_LAUNCHER_RAIL => 6.0,
+        ITEM_ID_LANCET_3_CATAPULT => 4.0,
+        _ => 6.0,
+    };
+    spec.operation.reload_time_s.clamp(0.1, cap)
 }
 
 fn validate_workbench_loadout(
@@ -2345,6 +2486,7 @@ fn handle_equipment_action(
             | UAV_ACTION_LAUNCH_QUAD
             | UAV_ACTION_RECOVER_UAV
             | UAV_ACTION_CONFIGURE_DRONE_LOADOUT
+            | UAV_ACTION_PLACE_QUAD_GROUND
     ) {
         return;
     }
@@ -2504,18 +2646,32 @@ fn handle_equipment_action(
         }) else {
             return;
         };
-        let (spec_id, pos, vel, payload_id, rem_drops, fiber_intact_unspooled, op_live) = {
+        let (
+            spec_id,
+            pos,
+            vel,
+            payload_id,
+            rem_drops,
+            has_battery,
+            fiber_intact_unspooled,
+            op_live,
+        ) = {
             let u = &registry.active_uavs[u_idx];
             let fib = u
                 .fiber_track
                 .as_ref()
                 .is_some_and(|f| !f.snapped && f.total_length_m < 1.0);
+            let bat = matches!(
+                &u.dynamics,
+                UavFlightDynamics::Quad(q) if !q.grounded_idle || q.remaining_battery_s > 0.0
+            );
             (
                 u.spec_id.clone(),
                 u.pos(),
                 u.vel(),
                 u.payload_id.clone(),
                 u.remaining_drops,
+                bat,
                 fib,
                 u.operator_live,
             )
@@ -2529,7 +2685,10 @@ fn handle_equipment_action(
         let Some(can_drone) = canonical_equipment_id(&spec_id) else {
             return;
         };
-        let mut gives: Vec<(&'static str, u8)> = vec![(can_drone, 1), (ITEM_ID_UAV_BATTERY, 1)];
+        let mut gives: Vec<(&'static str, u8)> = vec![(can_drone, 1)];
+        if has_battery {
+            gives.push((ITEM_ID_UAV_BATTERY, 1));
+        }
         if !payload_id.is_empty()
             && rem_drops > 0
             && let Some(c) = canonical_equipment_id(&payload_id)
@@ -2555,12 +2714,13 @@ fn handle_equipment_action(
         if let Some(op) = op_live {
             let op_sess = players.get(op).ok().map(|p| p.1.0);
             let op_marker = players.get(op).ok().is_some_and(|p| p.8.is_some());
-            force_detach_player_camera(op, op_sess, op_marker, registry, commands, packets);
+            force_detach_player_camera(op, op_sess, op_marker, false, registry, commands, packets);
         } else if registry.live_cameras.get(&player).copied() == Some(msg.target_uav_id) {
             force_detach_player_camera(
                 player,
                 Some(owner.0),
                 marker.is_some(),
+                false,
                 registry,
                 commands,
                 packets,
@@ -2710,8 +2870,8 @@ fn handle_equipment_action(
                 deploy_remaining_s: spec.operation.deploy_time_s.max(0.0),
                 reload_remaining_s: 0.0,
                 firing_remaining_s: 0.0,
-                loaded_drone: true,
-                reserve_drones: spec.operation.field_ammo_capacity.saturating_sub(1),
+                loaded_drone: false,
+                reserve_drones: 0,
                 hp: spec.operation.hp.max(10.0),
                 max_hp: spec.operation.hp.max(10.0),
                 despawned: false,
@@ -2903,72 +3063,20 @@ fn handle_equipment_action(
             };
             let origin = eye + fwd_h * fwd_offset + DVec3::Y * 0.15;
             let q_state = QuadUavState::from_spec(quad_spec, origin, launch_yaw, cfg.fiber_spool);
-            let init_cam_pitch = quad_spec
-                .quad
-                .as_ref()
-                .map_or(-0.4, |q| q.cam_tilt_default_deg.to_radians());
-            let fiber_track = if q_state.fiber_optic {
-                Some(FiberFilamentTrack {
-                    snapped: false,
-                    total_length_m: 0.0,
-                    tension_01: 0.0,
-                    nodes: vec![origin.as_vec3().to_array()],
-                })
-            } else {
-                None
-            };
-            let uav_id = registry.alloc_uav_id();
-            let sync_msg = fiber_track.as_ref().map(|f| FiberFilamentSyncMsg {
-                uav_id,
-                snapped: f.snapped,
-                total_length_m: f.total_length_m,
-                nodes: f.nodes.clone(),
-            });
-            let uav = ActiveUav {
-                uav_id,
-                owner_launcher_id: 0,
-                owner_entity: Some(player),
-                owner_entity_id: net_id,
-                team_id: TEAM_FRIENDLY,
-                spec_id: quad_spec.id.clone(),
-                payload_id: cfg.payload_id,
-                dynamics: UavFlightDynamics::Quad(q_state),
-                launch_origin: origin,
-                gimbal_yaw_rad: launch_yaw,
-                gimbal_pitch_rad: init_cam_pitch,
-                zoom_index: 0,
-                sensor_mode: 0,
-                ground_lock_pos: None,
-                nadir_mode: false,
-                optical_lock_vehicle_id: 0,
-                optical_lock_point: None,
-                gimbal_destroyed: false,
-                fire_timer_s: None,
-                remaining_drops: pay_count,
-                operator_live: Some(player),
-                link_q: 1.0,
-                jammer_intensity: 0.0,
-                last_sent_link_q: 1.0,
-                last_fpv_input: None,
-                hit_zones: runtime_hit_zones(quad_spec),
-                fiber_track,
-                rth_latched: false,
-                fiber_sync_dirty: false,
-                flight_tick: 0,
-            };
-            broadcast_sector0(
+            let uav_id = spawn_quad_uav(
+                registry,
+                quad_spec,
+                q_state,
+                origin,
+                launch_yaw,
+                cfg.payload_id,
+                pay_count,
+                player,
+                net_id,
+                Some(player),
+                sessions,
                 packets,
-                sessions.iter().copied(),
-                &ServerMessage::UavSpawn(uav.to_spawn_msg()),
             );
-            if let Some(fmsg) = sync_msg {
-                broadcast_sector0(
-                    packets,
-                    sessions.iter().copied(),
-                    &ServerMessage::FiberFilamentSync(fmsg),
-                );
-            }
-            registry.active_uavs.push(uav);
             attach_operator_live_camera(
                 player,
                 owner.0,
@@ -2982,8 +3090,231 @@ fn handle_equipment_action(
                 packets,
             );
         }
+        UAV_ACTION_PLACE_QUAD_GROUND => {
+            if !registry.can_spawn_for_team(TEAM_FRIENDLY) {
+                return;
+            }
+            let Some(slots) = slots else {
+                return;
+            };
+            let held = tick_slots.held_item(player, Some(slots), selected, aux);
+            let canonical_drone = match msg.drone_id.as_str() {
+                ITEM_ID_FPV_QUAD_10 => ITEM_ID_FPV_QUAD_10,
+                ITEM_ID_MAVIC_3T => ITEM_ID_MAVIC_3T,
+                "" => match held.map(|(_, id)| id) {
+                    Some(ITEM_ID_FPV_QUAD_10) => ITEM_ID_FPV_QUAD_10,
+                    Some(ITEM_ID_MAVIC_3T) => ITEM_ID_MAVIC_3T,
+                    _ => return,
+                },
+                _ => return,
+            };
+            let Some(quad_spec) = catalog.get_uav(canonical_drone) else {
+                return;
+            };
+            let pref = held
+                .filter(|(_, id)| *id == canonical_drone)
+                .map(|(s, _)| s);
+            let matching_prepped = prepped_loadouts
+                .0
+                .get(&player)
+                .filter(|c| c.drone_id == canonical_drone)
+                .cloned();
+            let (has_battery, fiber_spool, payload_id, pay_count) = if let Some(cfg) =
+                matching_prepped
+            {
+                if !tick_slots.plan_and_apply_delta(
+                    player,
+                    invuln,
+                    slots,
+                    gm,
+                    aux,
+                    &[(canonical_drone, 1)],
+                    pref,
+                    &[],
+                    commands,
+                ) {
+                    return;
+                }
+                let cfg = prepped_loadouts.0.remove(&player).unwrap_or(cfg);
+                let pay_cnt = registry
+                    .prepped_payload_counts
+                    .remove(&player)
+                    .unwrap_or(if cfg.payload_id.is_empty() { 0 } else { 1 });
+                (
+                    cfg.battery_installed,
+                    cfg.fiber_spool,
+                    cfg.payload_id,
+                    pay_cnt,
+                )
+            } else {
+                let Some((can_drone, can_pay, use_fiber, _max_qty)) = validate_workbench_loadout(
+                    canonical_drone,
+                    &msg.payload_id,
+                    msg.fiber_spool,
+                    catalog,
+                ) else {
+                    return;
+                };
+                let mut takes: Vec<(&'static str, u8)> = vec![(can_drone, 1)];
+                if msg.battery_installed {
+                    takes.push((ITEM_ID_UAV_BATTERY, 1));
+                }
+                if use_fiber {
+                    takes.push((ITEM_ID_FIBER_SPOOL_MODULE, 1));
+                }
+                let pay_cnt = if can_pay.is_empty() {
+                    0
+                } else {
+                    takes.push((can_pay, 1));
+                    1
+                };
+                if !tick_slots.plan_and_apply_delta(
+                    player,
+                    invuln,
+                    slots,
+                    gm,
+                    aux,
+                    &takes,
+                    pref,
+                    &[],
+                    commands,
+                ) {
+                    return;
+                }
+                (
+                    msg.battery_installed,
+                    use_fiber,
+                    can_pay.to_owned(),
+                    pay_cnt,
+                )
+            };
+
+            let fwd_h =
+                DVec3::new(f64::from(look.x), 0.0, f64::from(look.z)).normalize_or(DVec3::NEG_Z);
+            let place_pos = if let (Some(dv), Some(b)) = (view, aux.blocks.as_deref())
+                && let Some(vhit) =
+                    raycast_voxels(dv, b, Some(&aux.tick_broken.0), eye, look.as_dvec3(), 6.0)
+                && vhit.normal.y > 0.5
+            {
+                vhit.pos + DVec3::Y * 0.08
+            } else {
+                let mut ahead_dist = 1.8_f64;
+                if let (Some(dv), Some(b)) = (view, aux.blocks.as_deref())
+                    && let Some(wall) =
+                        raycast_voxels(dv, b, Some(&aux.tick_broken.0), eye, fwd_h, 2.2)
+                {
+                    ahead_dist = (wall.dist - 0.35).clamp(0.4, 1.8);
+                }
+                let feet_y = player_body_pos(tf).y;
+                let fallback_xz = player_body_pos(tf) + fwd_h * ahead_dist;
+                let probe = DVec3::new(fallback_xz.x, feet_y + 2.0, fallback_xz.z);
+                let surf_y = if view.is_some_and(|dv| is_pos_chunk_loaded(dv, probe)) {
+                    raycast_ground_surface_y(probe, view, aux.blocks.as_deref(), &aux.tick_broken.0)
+                        .clamp(feet_y - 3.0, feet_y + 3.0)
+                } else {
+                    feet_y
+                };
+                DVec3::new(fallback_xz.x, surf_y + 0.08, fallback_xz.z)
+            };
+            let place_yaw = look_dir_to_yaw(look);
+            let q_state = QuadUavState::from_spec_grounded(
+                quad_spec,
+                place_pos,
+                place_yaw,
+                has_battery,
+                fiber_spool,
+            );
+            spawn_quad_uav(
+                registry, quad_spec, q_state, place_pos, place_yaw, payload_id, pay_count, player,
+                net_id, None, sessions, packets,
+            );
+        }
         _ => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_quad_uav(
+    registry: &mut UavRegistry,
+    quad_spec: &UavSpec,
+    q_state: QuadUavState,
+    origin: DVec3,
+    launch_yaw: f32,
+    payload_id: String,
+    pay_count: u8,
+    owner_entity: Entity,
+    owner_entity_id: u32,
+    operator_live: Option<Entity>,
+    sessions: &[PlayerSession],
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) -> u32 {
+    let init_cam_pitch = quad_spec
+        .quad
+        .as_ref()
+        .map_or(-0.4, |q| q.cam_tilt_default_deg.to_radians());
+    let fiber_track = if q_state.fiber_optic {
+        Some(FiberFilamentTrack {
+            snapped: false,
+            total_length_m: 0.0,
+            tension_01: 0.0,
+            nodes: vec![origin.as_vec3().to_array()],
+        })
+    } else {
+        None
+    };
+    let uav_id = registry.alloc_uav_id();
+    let sync_msg = fiber_track.as_ref().map(|f| FiberFilamentSyncMsg {
+        uav_id,
+        snapped: f.snapped,
+        total_length_m: f.total_length_m,
+        nodes: f.nodes.clone(),
+    });
+    let uav = ActiveUav {
+        uav_id,
+        owner_launcher_id: 0,
+        owner_entity: Some(owner_entity),
+        owner_entity_id,
+        team_id: TEAM_FRIENDLY,
+        spec_id: quad_spec.id.clone(),
+        payload_id,
+        dynamics: UavFlightDynamics::Quad(q_state),
+        launch_origin: origin,
+        gimbal_yaw_rad: launch_yaw,
+        gimbal_pitch_rad: init_cam_pitch,
+        zoom_index: 0,
+        sensor_mode: 0,
+        ground_lock_pos: None,
+        nadir_mode: false,
+        optical_lock_vehicle_id: 0,
+        optical_lock_point: None,
+        gimbal_destroyed: false,
+        fire_timer_s: None,
+        remaining_drops: pay_count,
+        operator_live,
+        link_q: 1.0,
+        jammer_intensity: 0.0,
+        last_sent_link_q: 1.0,
+        last_fpv_input: None,
+        hit_zones: runtime_hit_zones(quad_spec),
+        fiber_track,
+        rth_latched: false,
+        fiber_sync_dirty: false,
+        flight_tick: 0,
+    };
+    broadcast_sector0(
+        packets,
+        sessions.iter().copied(),
+        &ServerMessage::UavSpawn(uav.to_spawn_msg()),
+    );
+    if let Some(fmsg) = sync_msg {
+        broadcast_sector0(
+            packets,
+            sessions.iter().copied(),
+            &ServerMessage::FiberFilamentSync(fmsg),
+        );
+    }
+    registry.active_uavs.push(uav);
+    uav_id
 }
 
 fn runtime_hit_zones(spec: &UavSpec) -> Vec<UavHitZoneRuntime> {
@@ -3014,7 +3345,7 @@ fn handle_launcher_interact(
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, owner, tf, occ, med, slots, _, gm, _)) = players.get(player) else {
+    let Ok((_, owner, tf, occ, med, slots, selected, gm, _)) = players.get(player) else {
         return;
     };
     if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -3071,17 +3402,42 @@ fn handle_launcher_interact(
             {
                 return;
             }
-            let near_supply = aux
-                .supply_zones
-                .as_deref()
-                .is_some_and(|sz| is_near_supply_zone(launcher.pos, &sz.0, 15.0));
-            if launcher.reserve_drones == 0 && !near_supply {
+            let Some(drone_item_id) = required_drone_item_for_launcher(&launcher.spec_id) else {
+                return;
+            };
+            let invuln = matches!(
+                gm,
+                Some(PlayerGameMode(GameMode::Creative | GameMode::Spectator))
+            );
+            let has_inv_drone =
+                slots.is_some_and(|s| tick_slots.has_item(player, s, aux, drone_item_id));
+            if has_inv_drone {
+                if !invuln {
+                    let Some(slots_ref) = slots else {
+                        return;
+                    };
+                    let pref = tick_slots
+                        .held_item(player, Some(slots_ref), selected, aux)
+                        .filter(|(_, id)| *id == drone_item_id)
+                        .map(|(s, _)| s);
+                    if !tick_slots.consume_item(
+                        player,
+                        drone_item_id,
+                        1,
+                        pref,
+                        slots_ref,
+                        aux,
+                        commands,
+                    ) {
+                        return;
+                    }
+                }
+            } else if launcher.reserve_drones > 0 {
+                launcher.reserve_drones = launcher.reserve_drones.saturating_sub(1);
+            } else {
                 return;
             }
-            if !near_supply {
-                launcher.reserve_drones = launcher.reserve_drones.saturating_sub(1);
-            }
-            launcher.reload_remaining_s = spec.operation.reload_time_s.max(0.1);
+            launcher.reload_remaining_s = launcher_reload_duration_s(spec);
             launcher.dirty = true;
             broadcast_sector0(
                 packets,
@@ -3090,13 +3446,10 @@ fn handle_launcher_interact(
             );
         }
         LAUNCHER_INTERACT_PACK_UP => {
-            let full_reserve = spec.operation.field_ammo_capacity.saturating_sub(1);
             if launcher.deploy_remaining_s > 0.0
                 || launcher.reload_remaining_s > 0.0
                 || launcher.firing_remaining_s > 0.0
                 || launcher.pending_launch.is_some()
-                || !launcher.loaded_drone
-                || launcher.reserve_drones != full_reserve
             {
                 return;
             }
@@ -3110,6 +3463,12 @@ fn handle_launcher_interact(
             let Some(item_id) = canonical_equipment_id(&spec.id) else {
                 return;
             };
+            let mut gives: Vec<(&'static str, u8)> = vec![(item_id, 1)];
+            if launcher.loaded_drone
+                && let Some(drone_item_id) = required_drone_item_for_launcher(&launcher.spec_id)
+            {
+                gives.push((drone_item_id, 1));
+            }
             if !tick_slots.plan_and_apply_delta(
                 player,
                 invuln,
@@ -3118,7 +3477,7 @@ fn handle_launcher_interact(
                 aux,
                 &[],
                 None,
-                &[(item_id, 1)],
+                &gives,
                 commands,
             ) {
                 return;
@@ -3469,7 +3828,9 @@ fn handle_uav_command(
             if let Some(op) = uav.operator_live {
                 let op_sess = players.get(op).ok().map(|p| p.1.0);
                 let has_marker = players.get(op).ok().is_some_and(|p| p.8.is_some());
-                force_detach_player_camera(op, op_sess, has_marker, registry, commands, packets);
+                force_detach_player_camera(
+                    op, op_sess, has_marker, false, registry, commands, packets,
+                );
             }
             broadcast_sector0(
                 packets,
@@ -3586,6 +3947,7 @@ fn handle_camera_switch(
             player,
             Some(owner.0),
             marker.is_some(),
+            true,
             registry,
             commands,
             packets,
@@ -3946,6 +4308,7 @@ fn raycast_gimbal_world_hit<'a>(
 struct UavStepContext<'w, 's> {
     dimension: Single<'w, 's, Entity, With<Dimension>>,
     world_view: WorldView<'w, 's>,
+    column_loading: Query<'w, 's, &'static mut ColumnLoading>,
     blocks: Option<Res<'w, Blocks>>,
     tick_broken: Res<'w, TickBrokenBlocks>,
     ew_jammers: Option<Res<'w, EwJammerRegistry>>,
@@ -4118,6 +4481,7 @@ fn vehicle_track_half_extents(spec: &sector0_data::vehicle::VehicleSpec) -> (f64
 fn step_launchers_and_uavs(
     catalog: Res<UavCatalog>,
     mut registry: ResMut<UavRegistry>,
+    mut ticket_tracker: ResMut<UavChunkTicketTracker>,
     mut drops: ResMut<ActiveDroppedMunitions>,
     players: Query<(Entity, &Owner, &Transform, Option<&VehicleOccupant>), With<Player>>,
     mut ctx: UavStepContext<'_, '_>,
@@ -4463,12 +4827,23 @@ fn step_launchers_and_uavs(
                             };
                             (m, 0.0, 0.0, 0.0, 0.0, None)
                         }
+                    } else if q.grounded_idle {
+                        let m = if q.params.supports_hover_hold {
+                            QuadFlightMode::HoverRecon
+                        } else {
+                            QuadFlightMode::Stabilized
+                        };
+                        (m, 0.0, 0.0, 0.0, 0.0, None)
+                    } else if q.detached_hover && q.remaining_battery_s > 0.0 && !link_lost {
+                        // Intentional disconnect hold for both FPV & Mavic while RF/fiber link & battery hold.
+                        (QuadFlightMode::HoverRecon, 0.0, 0.0, 0.0, 0.0, None)
                     } else if q.params.supports_hover_hold && q.remaining_battery_s > 0.0 {
                         // Detached Mavic maintains safe GPS hover rather than falling out of the sky.
                         link_lost = false;
                         (QuadFlightMode::HoverRecon, 0.0, 0.0, 0.0, 0.0, None)
                     } else {
                         // Detached FPV quad loses operator feed and drops ballistically.
+                        q.detached_hover = false;
                         link_lost = true;
                         (QuadFlightMode::FailsafeRthOrHover, 0.0, 0.0, 0.0, 0.0, None)
                     };
@@ -4489,7 +4864,7 @@ fn step_launchers_and_uavs(
                         throttle = (throttle + (phase_f * 1.9).cos() * amp * 0.4).clamp(0.0, 1.0);
                     }
                 }
-                if link_lost && !q.params.supports_rth {
+                if link_lost && !q.params.supports_rth && !q.grounded_idle {
                     mode = QuadFlightMode::FailsafeRthOrHover;
                 }
                 if q.params.supports_rth && (uav.rth_latched || link_lost) {
@@ -4667,6 +5042,9 @@ fn step_launchers_and_uavs(
         }
 
         // Swept vehicle / voxel / ground impact resolution.
+        if matches!(&uav.dynamics, UavFlightDynamics::Quad(q) if q.grounded_idle) {
+            continue;
+        }
         let prev = uav.prev_pos();
         let pos = uav.pos();
         let seg = pos - prev;
@@ -5008,6 +5386,13 @@ fn step_launchers_and_uavs(
         );
     }
 
+    if let Ok(mut loading) = ctx.column_loading.get_mut(*ctx.dimension) {
+        ticket_tracker.sync_uavs(
+            registry.active_uavs.iter().map(|u| (u.uav_id, u.pos())),
+            &mut loading,
+        );
+    }
+
     // 3) Step dropped aerial munitions (`vog_17_drop`, `hedp_drop_mun`, `m67`, `f1`).
     let mut d_idx = 0_usize;
     while d_idx < drops.0.len() {
@@ -5288,6 +5673,7 @@ fn step_manual_lancet_kinematics(
 struct UavPostSyncContext<'w, 's> {
     dimension: Single<'w, 's, Entity, With<Dimension>>,
     world_view: WorldView<'w, 's>,
+    column_loading: Query<'w, 's, &'static mut ColumnLoading>,
     blocks: Option<Res<'w, Blocks>>,
     tick_broken: Res<'w, TickBrokenBlocks>,
     catalog: Res<'w, UavCatalog>,
@@ -5300,8 +5686,9 @@ struct UavPostSyncContext<'w, 's> {
 
 #[allow(clippy::too_many_arguments)]
 fn uav_post_tick_sync(
-    sync_ctx: UavPostSyncContext<'_, '_>,
+    mut sync_ctx: UavPostSyncContext<'_, '_>,
     mut registry: ResMut<UavRegistry>,
+    mut ticket_tracker: ResMut<UavChunkTicketTracker>,
     mut prev_hps: ResMut<PlayerPrevHpSnapshot>,
     mut telemetry_timer: ResMut<TelemetryCadenceTimer>,
     mut fallback_tick: Local<u32>,
@@ -5470,7 +5857,7 @@ fn uav_post_tick_sync(
     for (player, cam_uav_id) in active_camera_players {
         let Some(&(sess, pos, seated, not_alive, has_marker)) = online_map.get(&player) else {
             // Player disconnected.
-            registry.detach_operator_camera(player);
+            registry.detach_operator_camera(player, false);
             any_detached = true;
             continue;
         };
@@ -5527,11 +5914,19 @@ fn uav_post_tick_sync(
                 player,
                 Some(sess),
                 has_marker,
+                false,
                 &mut registry,
                 &mut commands,
                 &mut packets,
             );
         }
+    }
+
+    if let Ok(mut loading) = sync_ctx.column_loading.get_mut(*sync_ctx.dimension) {
+        ticket_tracker.sync_uavs(
+            registry.active_uavs.iter().map(|u| (u.uav_id, u.pos())),
+            &mut loading,
+        );
     }
 
     // Update StrategicCameraView center dynamically while operator watches live UAV camera.

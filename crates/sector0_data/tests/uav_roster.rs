@@ -178,7 +178,8 @@ fn uav_launcher_and_ordnance_match_specification_invariants() {
     assert!(puma.warhead.is_none());
     assert!((puma.flight.cruise_speed_mps - 18.5).abs() < 1e-4);
     assert!((puma.flight.max_fuel_s - 240.0).abs() < 1e-4);
-    assert!((puma.flight.loiter_orbit_radius_m - 170.0).abs() < 1e-4);
+    assert!((puma.flight.cruise_alt_default_m - 75.0).abs() < 1e-4);
+    assert!((puma.flight.loiter_orbit_radius_m - 90.0).abs() < 1e-4);
     assert!((puma.model.flir_engine_heat - 0.22).abs() < 1e-4);
     assert!((puma.radio_range_m - 6000.0).abs() < 1e-4);
     assert!((puma.ew_susceptibility - 0.55).abs() < 1e-4);
@@ -236,6 +237,7 @@ fn uav_launcher_and_ordnance_match_specification_invariants() {
         UavSignalMode::AnalogFpv
     );
     let fpv_q = fpv.quad.as_ref().unwrap();
+    assert!((fpv_q.arming_min_dist_m - 2.5).abs() < 1e-4);
     assert!((fpv_q.max_speed_mps - 34.0).abs() < 1e-4);
     assert!((fpv_q.fiber_max_speed_mps - 26.0).abs() < 1e-4);
     assert!((fpv_q.fiber_max_length_m - 1800.0).abs() < 1e-4);

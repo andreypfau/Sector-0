@@ -1383,15 +1383,15 @@ fn fpv_arming_gate_blocks_5m_detonation_and_og7v_spawns_60_frags() {
     assert!(s.give_item_count(op_ent, ITEM_ID_PG7VL_WARHEAD, 1, None));
     assert!(s.give_item_count(op_ent, ITEM_ID_OG7V_WARHEAD, 2, None));
 
-    // Brick wall just 5.0 m in front of launch point (z = -5.0).
+    // Brick wall 1.25 m in front of launch point (z = -3 => face at z = -2.0; < 2.5 m arming fuse).
     for bx in -2..=2 {
         for by in GROUND_SURFACE_Y..=(GROUND_SURFACE_Y + 4) {
-            s.set_block(bx, by, -5, "minecraft:bricks");
+            s.set_block(bx, by, -3, "minecraft:bricks");
         }
     }
     s.ticks_all(2);
 
-    // 1) Launch PG-7VL FPV directly into wall at 5.0 m (< 15.0 m safety fuse!).
+    // 1) Launch PG-7VL FPV directly into wall at ~1.25 m (< 2.5 m safety fuse!).
     s.send_sector0(
         op_sess,
         &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
@@ -1455,10 +1455,10 @@ fn fpv_arming_gate_blocks_5m_detonation_and_og7v_spawns_60_frags() {
             break;
         }
     }
-    let crash = wall_crash.expect("FPV hitting brick wall at 5 m must despawn");
+    let crash = wall_crash.expect("FPV hitting brick wall at 1.25 m must despawn");
     assert!(
         !crash.warhead_detonated,
-        "FPV colliding at 5 m (< 15 m arming fuse!) MUST NOT detonate warhead"
+        "FPV colliding at 1.25 m (< 2.5 m arming fuse!) MUST NOT detonate warhead"
     );
 
     // 2) Fly OG-7V FPV at >= 15 m east over NPCs and trigger detonation -> 60 fragments!

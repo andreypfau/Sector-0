@@ -1,0 +1,1204 @@
+#![recursion_limit = "256"]
+
+use std::path::PathBuf;
+
+use bevy_app::{App, SubApp, TaskPoolOptions, TaskPoolPlugin};
+use bevy_asset::AssetPlugin;
+use bevy_ecs::entity::Entity;
+use bevy_ecs::message::Messages;
+use bevy_ecs::prelude::With;
+use bevy_ecs::system::RunSystemOnce;
+use bevy_ecs::world::World;
+use bevy_math::{DVec3, Vec2};
+use bevy_state::app::{AppExtStates, StatesPlugin};
+use bevy_state::prelude::NextState;
+use bevy_time::{Fixed, Time, TimePlugin};
+use bytes::Bytes;
+use glam::DVec3 as GlamDVec3;
+use mcrs_minecraft_assets::AppState;
+use mcrs_minecraft_assets::packs::{PackLayering, PackRoots, register_pack_sources};
+use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_chunk::ColumnHeights;
+use mcrs_minecraft_command_engine::CommandPlugin;
+use mcrs_minecraft_command_vanilla::{VanillaCommands, VanillaCommandsPlugin};
+use mcrs_minecraft_dimension::Dimension as DimKey;
+use mcrs_minecraft_engine::drain_dim_spawn_queue;
+use mcrs_minecraft_engine_edge::{
+    Answers, DimInputs, DimInputsPlugin, HostAnchorRef, SessionBundle, deliver_answers,
+};
+use mcrs_minecraft_engine_host::{
+    DimCells, DimCellsPlugin, DimSubAppHandle, JoinPlaced, JoinRequested, ToDim,
+};
+use mcrs_minecraft_engine_item::{ItemPlugin, Slots};
+use mcrs_minecraft_engine_player::{PersistedSnapshotExt, PlayerPersistencePlugin};
+use mcrs_minecraft_engine_registries::{
+    install_item_table, install_registries, test_corpus, test_item_table,
+};
+use mcrs_minecraft_engine_server::Placement;
+use mcrs_minecraft_engine_shared::{
+    DefaultGameMode, DefaultOpLevel, GameProfile, InboundPlayerDespawn, InboundPlayerPacket,
+    InboundPlayerSpawn, OpList, OpListEntry, OutboundPlayerAttached, OutboundPlayerPacket,
+    PacketPayload, PersistedSnapshot, PlayerOpLevel,
+};
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+use mcrs_minecraft_engine_world::session::{
+    Owner, Place, PlayerSession, PlayerSessionCounter, SessionPlacement,
+};
+use mcrs_minecraft_engine_world::world::dimension::{Dimension as WorldDim, DimensionTypeConfig};
+use mcrs_minecraft_engine_world::world::dimension_builders::{DimensionBuild, DimensionBuilders};
+use mcrs_minecraft_engine_world::world::lifecycle::column_loading::ColumnLoading;
+use mcrs_minecraft_engine_world::world::storage::column::{
+    ColumnIndex, ColumnPos, ColumnSections, ColumnSlot,
+};
+use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+use mcrs_minecraft_engine_world::world::storage::section_stage::SectionStage;
+use mcrs_minecraft_engine_world::world::sub_app::{
+    DimDespawnQueue, DimSpawnQueue, DimSpawnRequest,
+};
+use mcrs_minecraft_engine_world::world_placement::WorldPlacement;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
+use mcrs_minecraft_game_registries::registry_load::test_registries;
+use mcrs_minecraft_heightmap::{
+    MotionHeightmap, NoLeavesHeightmap, SolidHeightmap, SurfaceHeightmap,
+};
+use mcrs_minecraft_inventory_server::InventoryServerPlugin;
+use mcrs_minecraft_item_component::{Count, CustomData};
+use mcrs_minecraft_item_table::ItemTable;
+use mcrs_minecraft_network::metrics::PacketDispatcher;
+use mcrs_minecraft_network::{ConnectionState, Instant};
+use mcrs_minecraft_protocol::packets::common;
+use mcrs_minecraft_protocol::packets::table::row_of;
+use mcrs_minecraft_protocol::uuid::Uuid;
+use mcrs_minecraft_protocol::{Bounded, Decode, Encode, Packet, VarInt};
+use mcrs_minecraft_protocol_game::serverbound::ServerboundPlayerLoaded;
+use mcrs_minecraft_protocol_game::table::game_clientbound;
+use mcrs_minecraft_registries::Resolver;
+use mcrs_minecraft_resource::{ResourceKeyBuf, rl};
+use mcrs_minecraft_vanilla_inventory::{VanillaInventoryPlugin, VanillaInventoryRequests};
+use mcrs_voxel::{BlockStateId, LocalPos, SectionPos};
+use sector0_protocol::messages::{
+    ClientMessage, FPV_INPUT_FLAG_MOTORS_ARMED, FpvControlInputMsg, ServerMessage,
+    UAV_FLAG_OPERATOR_LIVE, UavCameraSwitchMsg, UavEquipmentActionMsg, UavFlightPhase,
+    UavLaunchOrderMsg, UavLauncherInteractMsg, UavStateEntry,
+};
+use sector0_protocol::{decode_server, encode_client};
+use sector0_server::Sector0ServerPlugin;
+use sector0_server::equipment_items::{
+    EquipmentRequestSource, ITEM_ID_FPV_CONTROLLER, ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10,
+    ITEM_ID_LANCET_3, ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC,
+    ITEM_ID_PG7VL_WARHEAD, ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL,
+    ITEM_ID_TACTICAL_RADIO, ITEM_ID_UAV_BATTERY, give_equipment_item_with_count,
+    place_equipment_in_slot, player_count_item_anywhere,
+};
+use sector0_server::proving_ground::GROUND_SURFACE_Y;
+use sector0_server::uav_plugin::{UavChunkTicketTracker, UavFlightDynamics, UavRegistry};
+
+const OP_UUID: Uuid = Uuid::from_u128(0x000F_8001_0001);
+
+fn build_dimension_inventory(host: &World, _: &DimensionBuild<'_>, sub_app: &mut SubApp) {
+    if let Some(table) = host.get_resource::<ItemTable>().copied() {
+        sub_app.insert_resource(table);
+    }
+    sub_app.add_plugins((
+        ItemPlugin::default(),
+        VanillaInventoryPlugin,
+        InventoryServerPlugin,
+    ));
+}
+
+struct TestServer {
+    app: App,
+    dim: Entity,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin {
+            task_pool_options: TaskPoolOptions::with_num_threads(2),
+        });
+        register_pack_sources(
+            &mut app,
+            &PackRoots {
+                assets: ".".to_owned(),
+                vanilla: PathBuf::from("."),
+            },
+            PackLayering {
+                local_packs: Vec::new(),
+                builtin: |_| None,
+            },
+        );
+        app.add_plugins(AssetPlugin {
+            watch_for_changes_override: Some(false),
+            file_path: ".".to_owned(),
+            ..Default::default()
+        });
+        app.add_plugins(TimePlugin);
+        app.insert_resource(Time::<Fixed>::from_hz(20.0));
+        app.add_plugins(StatesPlugin);
+        app.add_plugins(PlayerPersistencePlugin);
+        app.init_state::<AppState>();
+
+        app.add_message::<OutboundPlayerPacket>();
+        app.add_message::<InboundPlayerPacket>();
+        app.add_message::<OutboundPlayerAttached>();
+        app.add_message::<InboundPlayerDespawn>();
+        app.add_message::<JoinRequested>();
+        app.add_message::<JoinPlaced>();
+        app.init_resource::<DimSpawnQueue>();
+        app.init_resource::<DimDespawnQueue>();
+        app.init_resource::<PlayerSessionCounter>();
+        app.insert_resource(WorldPlacement(Placement::Inline));
+        app.add_plugins((DimCellsPlugin, DimInputsPlugin));
+
+        let registries = test_registries().clone();
+        let (blocks, items) = test_corpus();
+        install_registries(
+            app.world_mut(),
+            registries.clone(),
+            blocks.clone(),
+            items.clone(),
+        );
+        install_item_table(app.world_mut(), test_item_table()).expect("item table installs");
+
+        app.world_mut()
+            .get_resource_or_init::<DimensionBuilders>()
+            .add(build_dimension_inventory);
+
+        app.add_plugins(CommandPlugin::<VanillaCommands>::new());
+        app.add_plugins(VanillaCommandsPlugin);
+        app.add_plugins(Sector0ServerPlugin);
+
+        app.insert_resource(OpList::new([OpListEntry {
+            uuid: OP_UUID,
+            name: "Operator".into(),
+            level: 4,
+            bypasses_player_limit: false,
+        }]));
+        app.insert_resource(DefaultOpLevel(PlayerOpLevel(0)));
+        app.insert_resource(DefaultGameMode(GameMode::Survival));
+
+        app.finish();
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Playing);
+        app.update();
+
+        for _ in 0..16 {
+            app.world_mut().spawn_empty();
+        }
+        let dim_type = Resolver::id(
+            &registries,
+            &ResourceKeyBuf::from_location(rl!("minecraft:overworld").into()),
+        )
+        .expect("overworld dimension type exists");
+        app.world_mut()
+            .resource_mut::<DimSpawnQueue>()
+            .0
+            .push(DimSpawnRequest {
+                dimension: ResourceKeyBuf::from_location(rl!("minecraft:overworld").into()),
+                dimension_type: dim_type,
+            });
+        drain_dim_spawn_queue(&mut app);
+
+        let dim = app
+            .world()
+            .try_query::<(Entity, &DimSubAppHandle, &ResourceKeyBuf<DimKey>)>()
+            .expect("dim handle query")
+            .iter(app.world())
+            .find(|(_, _, key)| key.as_str() == "minecraft:overworld")
+            .map(|(entity, _, _)| entity)
+            .expect("overworld spawned");
+
+        let mut server = Self { app, dim };
+        server.load_flat_columns(-3..=3, -4..=3);
+        server.ticks_all(2);
+        server
+    }
+
+    fn dim_world(&mut self) -> &mut World {
+        self.app
+            .world_mut()
+            .resource_mut::<DimCells>()
+            .into_inner()
+            .cell_sub_apps_mut(self.dim)
+            .next()
+            .expect("dim sub_app")
+            .world_mut()
+    }
+
+    fn load_flat_columns(
+        &mut self,
+        cx_range: std::ops::RangeInclusive<i32>,
+        cz_range: std::ops::RangeInclusive<i32>,
+    ) {
+        let world = self.dim_world();
+        let blocks = world.resource::<Blocks>().clone();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let dirt = blocks.default_state("minecraft:dirt").unwrap();
+        let grass = blocks.default_state("minecraft:grass_block").unwrap();
+        let bedrock = blocks.default_state("minecraft:bedrock").unwrap();
+
+        let (dimension, config) = world
+            .query_filtered::<(Entity, &DimensionTypeConfig), With<WorldDim>>()
+            .single(world)
+            .map(|(e, c)| (e, *c))
+            .unwrap();
+        let min_section = config.min_y >> 4;
+        let section_count = config.section_count as usize;
+        let flat_section = GROUND_SURFACE_Y >> 4;
+
+        for cx in cx_range {
+            for cz in cz_range.clone() {
+                let mut sections = ColumnSections::new(min_section, section_count);
+                for chunk_y in min_section..min_section + config.section_count as i32 {
+                    let states = if chunk_y < flat_section {
+                        SectionStates::homogeneous(stone)
+                    } else if chunk_y == flat_section {
+                        let mut s = SectionStates::homogeneous(BlockStateId::AIR);
+                        for lx in 0..16_u8 {
+                            for lz in 0..16_u8 {
+                                s.set(LocalPos::new(lx, 0, lz), bedrock);
+                                s.set(LocalPos::new(lx, 1, lz), dirt);
+                                s.set(LocalPos::new(lx, 2, lz), dirt);
+                                s.set(LocalPos::new(lx, 3, lz), grass);
+                            }
+                        }
+                        s
+                    } else {
+                        SectionStates::homogeneous(BlockStateId::AIR)
+                    };
+                    let section = world.spawn(SectionStage::Loaded).id();
+                    let pos = SectionPos::new(cx, chunk_y, cz);
+                    let mut index = world.get_mut::<SectionIndex>(dimension).unwrap();
+                    index.insert(pos, section);
+                    index.land(pos, section, ChunkBlocks::new(states), None, false);
+                    sections.set_loaded(chunk_y, section);
+                }
+                let mut surface = ColumnHeights::new(config.height, config.min_y);
+                for x in 0..16 {
+                    for z in 0..16 {
+                        surface.set(x, z, GROUND_SURFACE_Y);
+                    }
+                }
+                let col = world
+                    .spawn((
+                        sections,
+                        SurfaceHeightmap(surface.clone()),
+                        SolidHeightmap(surface.clone()),
+                        MotionHeightmap(surface.clone()),
+                        NoLeavesHeightmap(surface),
+                    ))
+                    .id();
+                world.get_mut::<ColumnIndex>(dimension).unwrap().insert(
+                    ColumnPos::new(cx, cz),
+                    ColumnSlot {
+                        entity: col,
+                        section_count: config.section_count,
+                    },
+                );
+            }
+        }
+    }
+
+    fn join_player_facing(
+        &mut self,
+        uuid: Uuid,
+        name: &str,
+        pos: DVec3,
+        yaw_deg: f32,
+        pitch_deg: f32,
+    ) -> (Entity, PlayerSession) {
+        let session = self
+            .app
+            .world_mut()
+            .resource_mut::<PlayerSessionCounter>()
+            .next();
+        let anchor = self
+            .app
+            .world_mut()
+            .spawn((
+                GameProfile {
+                    id: uuid,
+                    username: name.into(),
+                    properties: Vec::new(),
+                },
+                SessionBundle::placed(session, SessionPlacement::new(Place::Joining(self.dim), 0)),
+            ))
+            .id();
+        self.app.world_mut().spawn(HostAnchorRef(anchor));
+        let snapshot = PersistedSnapshot::joining_player(
+            uuid,
+            name.into(),
+            pos,
+            Vec2::new(yaw_deg, pitch_deg),
+            None,
+        );
+        let sent = self
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .send_control(
+                self.dim,
+                ToDim::Spawn(InboundPlayerSpawn {
+                    session,
+                    snapshot,
+                    dimensions: Vec::new().into(),
+                }),
+            );
+        assert!(sent);
+        self.ticks_all(2);
+        self.send_packet(session, &ServerboundPlayerLoaded);
+        self.ticks_all(1);
+        (anchor, session)
+    }
+
+    fn send_packet<P: Packet + Encode>(&mut self, session: PlayerSession, packet: &P) {
+        let mut data = Vec::new();
+        packet.encode(&mut data).unwrap();
+        let data = Bytes::from(data);
+        let trigger = PacketDispatcher::serverbound()
+            .with_play(mcrs_minecraft_engine_edge::GAME_SERVERBOUND)
+            .dispatch(ConnectionState::Game, P::ID, &data)
+            .unwrap();
+        let sent = self
+            .app
+            .world_mut()
+            .resource_mut::<DimInputs>()
+            .try_send_serverbound(
+                self.dim,
+                InboundPlayerPacket {
+                    session,
+                    id: P::ID,
+                    data,
+                    trigger,
+                    acknowledged_tick: 0,
+                    arrival: Instant::now(),
+                },
+            );
+        assert!(sent.is_ok());
+    }
+
+    fn send_sector0(&mut self, session: PlayerSession, msg: &ClientMessage) {
+        let bytes = encode_client(msg).expect("client msg encodes");
+        let channel = rl!("sector0:v1");
+        let pkt = mcrs_minecraft_protocol_game::serverbound::ServerboundCustomPayload(
+            common::serverbound::Payload::Raw(common::serverbound::CustomPayload {
+                channel,
+                data: Bounded(mcrs_minecraft_protocol::RawBytes(&bytes)),
+            }),
+        );
+        self.send_packet(session, &pkt);
+    }
+
+    fn ticks_all(&mut self, n: usize) -> Vec<OutboundPlayerPacket> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            self.app.update();
+            mcrs_minecraft_engine_server::runner::between_ticks(&mut self.app);
+            deliver_answers(self.app.world_mut(), Answers::All);
+            out.extend(
+                self.app
+                    .world_mut()
+                    .resource_mut::<Messages<OutboundPlayerPacket>>()
+                    .drain(),
+            );
+        }
+        out
+    }
+
+    fn player_entity(&mut self, session: PlayerSession) -> Entity {
+        let world = self.dim_world();
+        world
+            .query_filtered::<(Entity, &Owner), With<Player>>()
+            .iter(world)
+            .find(|(_, owner)| owner.0 == session)
+            .map(|(e, _)| e)
+            .expect("player exists in dim")
+    }
+
+    fn give_item(&mut self, player: Entity, item_id: &str, count: u8, slot: Option<u8>) -> bool {
+        let item_id = item_id.to_owned();
+        let world = self.dim_world();
+        let ok = world
+            .run_system_once(
+                move |mut commands: bevy_ecs::prelude::Commands,
+                      players: bevy_ecs::prelude::Query<(&Slots, Option<&PlayerGameMode>)>,
+                      custom_data: bevy_ecs::prelude::Query<&CustomData>,
+                      counts: bevy_ecs::prelude::Query<&Count>,
+                      table: Option<bevy_ecs::prelude::Res<ItemTable>>,
+                      vanilla_req: Option<bevy_ecs::prelude::Res<VanillaInventoryRequests>>,
+                      eq_src: Option<bevy_ecs::prelude::Res<EquipmentRequestSource>>| {
+                    let Ok((slots, gm)) = players.get(player) else {
+                        return false;
+                    };
+                    give_equipment_item_with_count(
+                        player,
+                        &item_id,
+                        count,
+                        slot,
+                        true,
+                        slots,
+                        gm,
+                        &custom_data,
+                        Some(&counts),
+                        table.as_deref(),
+                        vanilla_req.is_some(),
+                        eq_src.map(|s| s.0),
+                        &mut commands,
+                    )
+                },
+            )
+            .expect("give_equipment_item_with_count runs");
+        self.ticks_all(1);
+        ok
+    }
+
+    fn count_item(&mut self, player: Entity, item_id: &str) -> u32 {
+        let item_id = item_id.to_owned();
+        let world = self.dim_world();
+        world
+            .run_system_once(
+                move |players: bevy_ecs::prelude::Query<&Slots>,
+                      custom_data: bevy_ecs::prelude::Query<&CustomData>,
+                      counts: bevy_ecs::prelude::Query<&Count>| {
+                    let Ok(slots) = players.get(player) else {
+                        return 0;
+                    };
+                    player_count_item_anywhere(slots, &custom_data, &counts, &item_id)
+                },
+            )
+            .expect("player_count_item_anywhere runs")
+    }
+
+    fn fill_all_main_slots_except(&mut self, player: Entity, leave_free: usize) {
+        let world = self.dim_world();
+        world
+            .run_system_once(
+                move |mut commands: bevy_ecs::prelude::Commands,
+                      players: bevy_ecs::prelude::Query<(&Slots, Option<&PlayerGameMode>)>,
+                      table: Option<bevy_ecs::prelude::Res<ItemTable>>,
+                      vanilla_req: Option<bevy_ecs::prelude::Res<VanillaInventoryRequests>>,
+                      eq_src: Option<bevy_ecs::prelude::Res<EquipmentRequestSource>>| {
+                    let Ok((slots, gm)) = players.get(player) else {
+                        return;
+                    };
+                    let mut free_left = leave_free;
+                    for idx in 0..36_u16 {
+                        if slots.get(usize::from(idx)).is_none() {
+                            if free_left > 0 {
+                                free_left -= 1;
+                                continue;
+                            }
+                            let ok = place_equipment_in_slot(
+                                player,
+                                ITEM_ID_TACTICAL_RADIO,
+                                idx,
+                                gm,
+                                table.as_deref(),
+                                vanilla_req.is_some(),
+                                eq_src.as_deref().map(|s| s.0),
+                                &mut commands,
+                            );
+                            assert!(ok, "place_equipment_in_slot failed for slot {idx}");
+                        }
+                    }
+                },
+            )
+            .expect("fill_all_main_slots_except runs");
+        self.ticks_all(1);
+    }
+
+    fn is_dim_column_loaded(&mut self, col: ColumnPos) -> bool {
+        let world = self.dim_world();
+        world
+            .query_filtered::<&ColumnLoading, With<WorldDim>>()
+            .single(world)
+            .map(|cl| cl.is_column_loaded(col))
+            .unwrap_or(false)
+    }
+}
+
+fn decode_all_packets(packets: &[OutboundPlayerPacket]) -> Vec<ServerMessage> {
+    let custom_payload_id = row_of(game_clientbound::NAMES, "custom_payload").unwrap();
+    let mut out = Vec::new();
+    for pkt in packets {
+        if let PacketPayload::OwnEntityState(bytes) = &pkt.data {
+            let mut slice = bytes.as_ref();
+            if let Ok(id) = VarInt::decode(&mut slice)
+                && id.0 == custom_payload_id
+                && let Ok(common::clientbound::Payload::Raw(raw)) =
+                    common::clientbound::Payload::decode(&mut slice)
+                && raw.channel == rl!("sector0:v1")
+            {
+                out.push(decode_server(raw.data.0.0).expect("valid server message"));
+            }
+        }
+    }
+    out
+}
+
+fn latest_uav_state(msgs: &[ServerMessage], uav_id: u32) -> Option<UavStateEntry> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            ServerMessage::UavStateBatch(b) => b.entries.iter().find(|e| e.uav_id == uav_id),
+            _ => None,
+        })
+        .next_back()
+        .cloned()
+}
+
+#[test]
+fn empty_launcher_placement_inventory_reload_and_pack_up_returns_loaded_drone() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op_ent = s.player_entity(op_sess);
+
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_LAUNCHER_RAIL, 1, Some(1)));
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3_CATAPULT, 1, Some(2)));
+
+    // 1) Aliasing "shahed_136" as a launcher ID for PlaceLauncher must be rejected.
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_136, 1, Some(3)));
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_SHAHED_136.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let alias_pkts = s.ticks_all(2);
+    assert!(
+        decode_all_packets(&alias_pkts)
+            .iter()
+            .all(|m| !matches!(m, ServerMessage::UavLauncherState(_))),
+        "standalone shahed_136 item must NOT place a launcher"
+    );
+    assert_eq!(s.count_item(op_ent, ITEM_ID_SHAHED_136), 1);
+
+    // 2) Place Shahed rail -> spawns EMPTY (state == 3 = LAUNCHER_STATE_EMPTY, reserve_drones == 0).
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_SHAHED_LAUNCHER_RAIL.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let rail_state = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == ITEM_ID_SHAHED_LAUNCHER_RAIL => {
+                Some(ls)
+            }
+            _ => None,
+        })
+        .expect("PlaceLauncher emits UavLauncherState");
+    assert_eq!(
+        rail_state.state, 3,
+        "player-placed rail must spawn EMPTY (state=3)"
+    );
+    assert_eq!(rail_state.reserve_drones, 0);
+
+    // Cannot launch from empty rail.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: rail_state.launcher_id,
+            uav_spec_id: ITEM_ID_SHAHED_136.into(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 120.0,
+            dive_angle_deg: 48.0,
+            orbit_radius_m: 120.0,
+            waypoints: Vec::new(),
+            target_pos: [0.0, ground_y, -400.0],
+        }),
+    );
+    assert!(
+        decode_all_packets(&s.ticks_all(2))
+            .iter()
+            .all(|m| !matches!(m, ServerMessage::UavSpawn(_))),
+        "empty launcher must refuse launch"
+    );
+
+    // 3) Place Lancet catapult -> wait 3s deploy -> transitions to EMPTY (state=3), reload denied without lancet_3.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.7, -0.5, -0.5],
+            drone_id: ITEM_ID_LANCET_3_CATAPULT.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let cat_msgs = decode_all_packets(&s.ticks_all(62));
+    let cat_final = cat_msgs
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == ITEM_ID_LANCET_3_CATAPULT => {
+                Some(ls)
+            }
+            _ => None,
+        })
+        .next_back()
+        .expect("catapult finishes deploy");
+    assert_eq!(cat_final.state, 3, "deployed catapult must be EMPTY");
+    assert_eq!(cat_final.reserve_drones, 0);
+
+    // Reload denied without lancet_3 in inventory.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat_final.launcher_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(2);
+    {
+        let world = s.dim_world();
+        let cat = world
+            .resource::<UavRegistry>()
+            .find_launcher(cat_final.launcher_id)
+            .unwrap();
+        assert!(!cat.loaded_drone && cat.reload_remaining_s <= 0.0);
+    }
+
+    // 4) Reload Shahed rail with carried shahed_136 -> consumes 1 shahed_136, arms after 6.0 s!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_state.launcher_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(2);
+    assert_eq!(s.count_item(op_ent, ITEM_ID_SHAHED_136), 0);
+    // Still reloading at 2.0 s, armed by 6.1 s (122 ticks total).
+    s.ticks_all(40);
+    assert_eq!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(rail_state.launcher_id)
+            .unwrap()
+            .state_code(),
+        2
+    );
+    s.ticks_all(85);
+    assert_eq!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(rail_state.launcher_id)
+            .unwrap()
+            .state_code(),
+        0
+    );
+
+    // 5) Pack up empty catapult -> succeeds and returns lancet_3_catapult without lancet_3!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat_final.launcher_id,
+            action: 3,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(2);
+    assert!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(cat_final.launcher_id)
+            .is_none()
+    );
+    assert_eq!(s.count_item(op_ent, ITEM_ID_LANCET_3_CATAPULT), 1);
+    assert_eq!(s.count_item(op_ent, ITEM_ID_LANCET_3), 0);
+
+    // 6) Pack up armed rail with only 1 free slot fails atomically; with >= 2 free slots returns BOTH rail + shahed_136!
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3, 1, None));
+    s.fill_all_main_slots_except(op_ent, 1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_state.launcher_id,
+            action: 3,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(2);
+    assert!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(rail_state.launcher_id)
+            .is_some(),
+        "armed PackUp with only 1 free slot must fail atomically without losing drone"
+    );
+
+    // Clear 2 slots by placing catapult again -> wait 62 ticks -> pack up armed rail -> returns rail + shahed_136!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.7, -0.5, -0.5],
+            drone_id: ITEM_ID_LANCET_3_CATAPULT.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let cat2_id = decode_all_packets(&s.ticks_all(62))
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == ITEM_ID_LANCET_3_CATAPULT => {
+                Some(ls.launcher_id)
+            }
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    // Free 1 more slot by reloading lancet_3 into cat2.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat2_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(85);
+    assert_eq!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(cat2_id)
+            .unwrap()
+            .state_code(),
+        0,
+        "Lancet catapult must finish 4.0 s reload when loaded with lancet_3"
+    );
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_state.launcher_id,
+            action: 3,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(2);
+    assert!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(rail_state.launcher_id)
+            .is_none()
+    );
+    assert_eq!(s.count_item(op_ent, ITEM_ID_SHAHED_LAUNCHER_RAIL), 1);
+    assert_eq!(s.count_item(op_ent, ITEM_ID_SHAHED_136), 1);
+}
+
+#[test]
+fn place_quad_ground_connect_arm_takeoff_disconnect_hover_and_reconnect() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op_ent = s.player_entity(op_sess);
+
+    assert!(s.give_item(op_ent, ITEM_ID_FPV_QUAD_10, 2, None));
+    assert!(s.give_item(op_ent, ITEM_ID_UAV_BATTERY, 1, None));
+    assert!(s.give_item(op_ent, ITEM_ID_PG7VL_WARHEAD, 1, None));
+    assert!(s.give_item(op_ent, ITEM_ID_FPV_CONTROLLER, 1, None));
+    assert!(s.give_item(op_ent, ITEM_ID_FPV_GOGGLES, 1, None));
+    assert!(s.give_item(op_ent, ITEM_ID_MAVIC_3T, 1, None));
+    assert!(s.give_item(op_ent, ITEM_ID_MAVIC_RC, 1, None));
+
+    // 1) Place FPV on ground WITHOUT battery -> spawns in GroundedIdle, 0 battery, recovery gives NO free battery.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 6, // PlaceQuadGround
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.5, -0.866],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let nobat_spawn = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) => Some(u),
+            _ => None,
+        })
+        .expect("PlaceQuadGround spawns unbatteried FPV on ground");
+    assert_eq!(nobat_spawn.flags & UAV_FLAG_OPERATOR_LIVE, 0);
+    {
+        let world = s.dim_world();
+        let u = world
+            .resource::<UavRegistry>()
+            .find_uav(nobat_spawn.uav_id)
+            .unwrap();
+        assert_eq!(u.phase(), UavFlightPhase::GroundedIdle);
+        assert_eq!(u.operator_live, None);
+        assert_eq!(u.remaining_fuel_s(), 0.0);
+    }
+    // Recover unbatteried quad -> battery count stays 1 (no free battery).
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 4,
+            target_uav_id: nobat_spawn.uav_id,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.5, -0.866],
+            drone_id: String::new(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(2);
+    assert_eq!(s.count_item(op_ent, ITEM_ID_FPV_QUAD_10), 2);
+    assert_eq!(s.count_item(op_ent, ITEM_ID_UAV_BATTERY), 1);
+
+    // 2) Place FPV on ground WITH battery + PG-7VL warhead -> spawns GroundedIdle, operator_live == None.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 6, // PlaceQuadGround
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.5, -0.866],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: false,
+        }),
+    );
+    let place_pkts = s.ticks_all(4);
+    let place_msgs = decode_all_packets(&place_pkts);
+    let fpv_spawn = place_msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) => Some(u.clone()),
+            _ => None,
+        })
+        .expect("PlaceQuadGround emits UavSpawn");
+    assert_eq!(fpv_spawn.flags & UAV_FLAG_OPERATOR_LIVE, 0);
+    assert_eq!(s.count_item(op_ent, ITEM_ID_FPV_QUAD_10), 1);
+    assert_eq!(s.count_item(op_ent, ITEM_ID_UAV_BATTERY), 0);
+    assert_eq!(s.count_item(op_ent, ITEM_ID_PG7VL_WARHEAD), 0);
+    let fpv_id = fpv_spawn.uav_id;
+    let initial_batt = {
+        let world = s.dim_world();
+        let u = world.resource::<UavRegistry>().find_uav(fpv_id).unwrap();
+        assert_eq!(u.phase(), UavFlightPhase::GroundedIdle);
+        assert_eq!(u.operator_live, None);
+        assert!((u.pos().y - (ground_y + 0.08)).abs() < 0.05);
+        u.remaining_fuel_s()
+    };
+
+    // Wait 10 ticks parked -> stays GroundedIdle with 0 battery drain and 0 rpm.
+    let parked_msgs = decode_all_packets(&s.ticks_all(10));
+    let parked_st = latest_uav_state(&parked_msgs, fpv_id).unwrap();
+    assert_eq!(parked_st.flight_phase, UavFlightPhase::GroundedIdle);
+    assert_eq!(parked_st.prop_rpm, 0.0);
+    assert_eq!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_uav(fpv_id)
+            .unwrap()
+            .remaining_fuel_s(),
+        initial_batt
+    );
+
+    // 3) Connect via EnterFeed -> still GroundedIdle until motors armed + throttle!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0, // EnterFeed
+            uav_id: fpv_id,
+        }),
+    );
+    s.ticks_all(2);
+    assert_eq!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_uav(fpv_id)
+            .unwrap()
+            .operator_live,
+        Some(op_ent)
+    );
+
+    // Arm & climb for 20 ticks (1.0 s) to gain altitude.
+    for seq in 1..=20_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: fpv_id,
+                seq,
+                flight_mode: 0,
+                throttle: 0.75,
+                pitch: 0.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: FPV_INPUT_FLAG_MOTORS_ARMED,
+            }),
+        );
+        s.ticks_all(1);
+    }
+    let airborne_y = {
+        let world = s.dim_world();
+        let u = world.resource::<UavRegistry>().find_uav(fpv_id).unwrap();
+        assert_eq!(u.phase(), UavFlightPhase::ManualFpvFlight);
+        assert!(
+            u.pos().y > ground_y + 3.0,
+            "armed throttle must lift off ground, got y={}",
+            u.pos().y
+        );
+        u.pos().y
+    };
+
+    // 4) Intentional ExitFeed -> airborne FPV stays hovering (`detached_hover == true`) for 3.0 s!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 1, // ExitFeed
+            uav_id: 0,
+        }),
+    );
+    s.ticks_all(2);
+    {
+        let world = s.dim_world();
+        let u = world.resource::<UavRegistry>().find_uav(fpv_id).unwrap();
+        assert_eq!(u.operator_live, None);
+        let UavFlightDynamics::Quad(q) = &u.dynamics else {
+            panic!("expected quad");
+        };
+        assert!(
+            q.detached_hover,
+            "intentional ExitFeed must engage detached_hover on airborne FPV"
+        );
+    }
+
+    // Allow initial upward climb velocity from throttle=0.75 to damp out into hover,
+    // then verify detached FPV holds altitude within 0.1 m over 3.0 full seconds.
+    s.ticks_all(20);
+    let hover_settled_y = s
+        .dim_world()
+        .resource::<UavRegistry>()
+        .find_uav(fpv_id)
+        .unwrap()
+        .pos()
+        .y;
+    s.ticks_all(60); // 3.0 s
+    {
+        let world = s.dim_world();
+        let u = world
+            .resource::<UavRegistry>()
+            .find_uav(fpv_id)
+            .expect("airborne FPV must survive 3 s after intentional disconnect");
+        assert!(
+            u.pos().y > airborne_y && (u.pos().y - hover_settled_y).abs() <= 0.1,
+            "detached FPV hover must hold settled altitude within 0.1 m over 3 s (climb={airborne_y:.2}, settled={hover_settled_y:.2}, after={:.2})",
+            u.pos().y
+        );
+        assert!(
+            u.vel().length() < 0.05,
+            "detached FPV hover must damp velocity near 0, got {:.3}",
+            u.vel().length()
+        );
+    }
+
+    // 5) Reconnect via EnterFeed -> clears detached_hover and resumes full manual control!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0,
+            uav_id: fpv_id,
+        }),
+    );
+    s.ticks_all(1);
+    {
+        let world = s.dim_world();
+        let u = world.resource::<UavRegistry>().find_uav(fpv_id).unwrap();
+        assert_eq!(u.operator_live, Some(op_ent));
+        let UavFlightDynamics::Quad(q) = &u.dynamics else {
+            panic!("expected quad");
+        };
+        assert!(
+            !q.detached_hover,
+            "reconnecting via EnterFeed must clear detached_hover"
+        );
+    }
+    let y_before_resume = s
+        .dim_world()
+        .resource::<UavRegistry>()
+        .find_uav(fpv_id)
+        .unwrap()
+        .pos()
+        .y;
+    for seq in 21..=30_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: fpv_id,
+                seq,
+                flight_mode: 0,
+                throttle: 0.85,
+                pitch: 0.4,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: FPV_INPUT_FLAG_MOTORS_ARMED,
+            }),
+        );
+        s.ticks_all(1);
+    }
+    let u_resumed = s
+        .dim_world()
+        .resource::<UavRegistry>()
+        .find_uav(fpv_id)
+        .unwrap()
+        .clone();
+    assert_eq!(u_resumed.phase(), UavFlightPhase::ManualFpvFlight);
+    assert!(u_resumed.pos().y > y_before_resume + 0.5);
+
+    // 6) Dimension ColumnLoading ticket integration check: spawn far UAV at x=400 (col 25,0) -> ColumnLoading marks col (25,0) loaded, and unloads after abort!
+    assert!(!s.is_dim_column_loaded(ColumnPos::new(25, 0)));
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(fpv_id).unwrap();
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.pos = GlamDVec3::new(400.0, ground_y + 20.0, 0.0);
+            q.prev_pos = q.pos;
+        }
+    }
+    s.ticks_all(2);
+    assert!(
+        s.is_dim_column_loaded(ColumnPos::new(25, 0)),
+        "active UAV at x=400 must add ColumnLoading ticket on Dimension for ColumnPos(25, 0)"
+    );
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCommand(sector0_protocol::messages::UavCommandMsg {
+            uav_id: fpv_id,
+            action: 2, // AbortSelfDestruct
+            new_target_pos: None,
+        }),
+    );
+    s.ticks_all(2);
+    assert!(
+        !s.is_dim_column_loaded(ColumnPos::new(25, 0)),
+        "despawned UAV must release ColumnLoading ticket on Dimension for ColumnPos(25, 0)"
+    );
+}
+
+#[test]
+fn uav_chunk_ticket_tracker_adds_migrates_shares_and_releases_tickets() {
+    let mut tracker = UavChunkTicketTracker::default();
+    let mut loading = ColumnLoading::bounded(-4..=19);
+
+    let col0 = ColumnPos::new(0, 0);
+    let col1 = ColumnPos::new(1, 0);
+    let col_far = ColumnPos::new(20, 0);
+
+    // 1) Spawn UAV 1 in (0, 0).
+    tracker.sync_uavs(
+        [(1, GlamDVec3::new(5.0, 64.0, 5.0))].into_iter(),
+        &mut loading,
+    );
+    assert!(loading.is_column_loaded(col0));
+    assert_eq!(tracker.column_refcount(col0), 1);
+    assert_eq!(tracker.uav_column(1), Some(col0));
+
+    // 2) Spawn UAV 2 in same column (0, 0) -> shared refcount 2.
+    tracker.sync_uavs(
+        [
+            (1, GlamDVec3::new(5.0, 64.0, 5.0)),
+            (2, GlamDVec3::new(15.9, 64.0, 15.9)),
+        ]
+        .into_iter(),
+        &mut loading,
+    );
+    assert_eq!(tracker.column_refcount(col0), 2);
+    assert!(loading.is_column_loaded(col0));
+
+    // 3) Move UAV 1 to (1, 0) while UAV 2 stays in (0, 0) -> both refcount 1, both loaded!
+    tracker.sync_uavs(
+        [
+            (1, GlamDVec3::new(16.5, 64.0, 5.0)),
+            (2, GlamDVec3::new(15.9, 64.0, 15.9)),
+        ]
+        .into_iter(),
+        &mut loading,
+    );
+    assert_eq!(tracker.column_refcount(col0), 1);
+    assert_eq!(tracker.column_refcount(col1), 1);
+    assert!(loading.is_column_loaded(col0));
+    assert!(loading.is_column_loaded(col1));
+
+    // 4) Move UAV 1 alone from (1, 0) -> (2, 0) while UAV 2 moves to (20, 0):
+    //    verify overlapping neighbor columns between (1,0) and (2,0) never enter `cooling`!
+    tracker.sync_uavs(
+        [(1, GlamDVec3::new(16.5, 64.0, 5.0))].into_iter(),
+        &mut loading,
+    );
+    assert!(!loading.is_column_loaded(col_far));
+    loading.cool_and_release(|_| true);
+    tracker.sync_uavs(
+        [(1, GlamDVec3::new(32.5, 64.0, 5.0))].into_iter(),
+        &mut loading,
+    );
+    assert!(
+        !loading.cooling().contains(&col1),
+        "add-before-remove migration across (1,0)->(2,0) must not put shared column into cooling"
+    );
+
+    // 5) Move UAV 1 to far column (20, 0) -> old (2, 0) unloads, (20, 0) loads.
+    tracker.sync_uavs(
+        [(1, GlamDVec3::new(320.0, 64.0, 0.0))].into_iter(),
+        &mut loading,
+    );
+    assert_eq!(tracker.column_refcount(ColumnPos::new(2, 0)), 0);
+    assert_eq!(tracker.column_refcount(col_far), 1);
+    assert!(loading.is_column_loaded(col_far));
+    assert!(!loading.is_column_loaded(ColumnPos::new(2, 0)));
+
+    // 6) Despawn all UAVs + repeated empty sync -> zero leak and zero underflow.
+    tracker.sync_uavs(std::iter::empty(), &mut loading);
+    tracker.sync_uavs(std::iter::empty(), &mut loading);
+    assert_eq!(tracker.tracked_uav_count(), 0);
+    assert_eq!(tracker.column_refcount(col_far), 0);
+    assert!(!loading.is_column_loaded(col_far));
+}

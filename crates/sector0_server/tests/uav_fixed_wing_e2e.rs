@@ -97,9 +97,9 @@ use sector0_server::Sector0ServerPlugin;
 use sector0_server::ballistics_plugin::{ActiveProjectiles, PendingProjectileSpawn};
 use sector0_server::destruct_plugin::{ActiveFuelFirePatches, ExplosionRequest};
 use sector0_server::equipment_items::{
-    EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_RQ20_PUMA,
-    ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_TACTICAL_RADIO, give_equipment_item_with_count,
-    place_equipment_in_slot, player_has_item_anywhere,
+    EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME, ITEM_ID_LANCET_3, ITEM_ID_LANCET_3_CATAPULT,
+    ITEM_ID_RQ20_PUMA, ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_TACTICAL_RADIO,
+    give_equipment_item_with_count, place_equipment_in_slot, player_has_item_anywhere,
 };
 use sector0_server::intel_plugin::{
     TEAM_ENEMY, TEAM_FRIENDLY, TacticalIntelState, UNIT_KIND_EW_JAMMER, UNIT_KIND_LOITERING_UAV,
@@ -829,11 +829,23 @@ fn shahed_launcher_rato_mission_loiter_dive_and_45kg_strike() {
         })
         .expect("clean PlaceLauncher emits UavLauncherState");
     assert_eq!(launcher_state.spec_id, "shahed_launcher_rail");
-    assert_eq!(launcher_state.state, 0);
-    assert_eq!(launcher_state.reserve_drones, 2);
+    assert_eq!(launcher_state.state, 3);
+    assert_eq!(launcher_state.reserve_drones, 0);
     assert!(!s.has_item_anywhere(op_ent, ITEM_ID_SHAHED_LAUNCHER_RAIL));
 
-    // Spawn an NPC directly in the RATO rear backblast cone (5 m behind launcher).
+    // Load a standalone Shahed-136 item into the empty rail (6.0 s field reload).
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_136, None));
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: launcher_state.launcher_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(125);
+
+    // Spawn an NPC directly in the RATO rear backblast cone (4.5 m behind launcher).
     let launcher_pos = GlamDVec3::from_array(launcher_state.pos);
     let back_npc = s.spawn_npc(launcher_pos + GlamDVec3::new(0.0, 0.0, 4.5), 0.0);
 
@@ -1007,6 +1019,9 @@ fn shahed_aa_hitboxes_airburst_warhead_and_burning_spiral() {
     );
     let op_ent = s.player_entity(op_sess);
     assert!(s.give_item(op_ent, ITEM_ID_SHAHED_LAUNCHER_RAIL, Some(1)));
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_136, None));
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_136, None));
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_136, None));
     s.select_slot(op_ent, 1);
 
     s.send_sector0(
@@ -1031,7 +1046,16 @@ fn shahed_aa_hitboxes_airburst_warhead_and_burning_spiral() {
         })
         .unwrap();
 
-    // Launch Shahed #1 and climb into cruise.
+    // Load Shahed #1 from player inventory (6.0 s) and launch into cruise.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(125);
     s.send_sector0(
         op_sess,
         &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
@@ -1335,8 +1359,9 @@ fn puma_hand_launch_lrf_laser_spot_and_gimbal_recon_spot() {
     );
     s.ticks_all(2);
 
-    // Also place & fire Shahed launcher briefly to verify UNIT_KIND_LOITERING_UAV = 5 on snapshot.
+    // Also place, reload & fire Shahed launcher briefly to verify UNIT_KIND_LOITERING_UAV = 5 on snapshot.
     assert!(s.give_item(op_ent, ITEM_ID_SHAHED_LAUNCHER_RAIL, Some(3)));
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_136, None));
     s.select_slot(op_ent, 3);
     s.send_sector0(
         op_sess,
@@ -1359,6 +1384,15 @@ fn puma_hand_launch_lrf_laser_spot_and_gimbal_recon_spot() {
             _ => None,
         })
         .unwrap();
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(125);
     s.send_sector0(
         op_sess,
         &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
@@ -1611,9 +1645,11 @@ fn lancet_catapult_zero_backblast_and_optical_lock_ew_vs_smoke() {
     );
     let op_ent = s.player_entity(op_sess);
     assert!(s.give_item(op_ent, ITEM_ID_LANCET_3_CATAPULT, Some(1)));
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3, None));
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3, None));
     s.select_slot(op_ent, 1);
 
-    // Place lancet_3_catapult and wait 3.0 s (60 ticks) deploy time.
+    // Place lancet_3_catapult and wait 3.0 s (60 ticks) deploy time, then load lancet_3 (4.0 s).
     s.send_sector0(
         op_sess,
         &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
@@ -1638,6 +1674,15 @@ fn lancet_catapult_zero_backblast_and_optical_lock_ew_vs_smoke() {
         })
         .next_back()
         .expect("Lancet catapult deploys cleanly");
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(85);
 
     // Spawn enemy M1A2 SEPv3 Abrams with an active mounted EW jammer dome!
     let abrams_pos = GlamDVec3::new(0.0, ground_y, -180.0);
@@ -2030,6 +2075,7 @@ fn operator_forced_camera_detach_on_damage_concussion_downed_and_vehicle_entry()
     let op_ent = s.player_entity(op_sess);
     assert!(s.give_item(op_ent, ITEM_ID_RQ20_PUMA, Some(1)));
     assert!(s.give_item(op_ent, ITEM_ID_LANCET_3_CATAPULT, Some(2)));
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3, None));
 
     // 1) Puma active camera -> PlayerMedicalDamageEvent -> detach & Puma keeps orbiting.
     s.select_slot(op_ent, 1);
@@ -2147,6 +2193,15 @@ fn operator_forced_camera_detach_on_damage_concussion_downed_and_vehicle_entry()
         })
         .next_back()
         .unwrap();
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(85);
 
     let enemy_t55 = s.spawn_vehicle(
         "t55am",
@@ -2409,7 +2464,72 @@ fn launcher_pack_up_inventory_safety_rotate_clears_pending_and_concurrent_cap() 
         "launcher must stay deployed when PackUp fails due to full inventory"
     );
 
-    // 2) Finding #2B: Fire 1 Shahed from rail -> spent/partial launcher MUST refuse PackUp (no free ammo exploit).
+    // 2) Armed PackUp returns rail + shahed_136 atomically; empty PackUp after firing returns rail only (no free drone).
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_136, None));
+    assert!(s.give_item(op_ent, ITEM_ID_SHAHED_136, None));
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_id,
+            action: 2, // ReloadDrone
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(125);
+    // PackUp armed rail -> returns rail + shahed_136 cleanly.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_id,
+            action: 3, // PackUp armed launcher
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(2);
+    assert!(
+        s.dim_world()
+            .resource::<UavRegistry>()
+            .find_launcher(rail_id)
+            .is_none(),
+        "armed PackUp with space must return rail + drone"
+    );
+    assert!(s.has_item_anywhere(op_ent, ITEM_ID_SHAHED_LAUNCHER_RAIL));
+    assert!(s.has_item_anywhere(op_ent, ITEM_ID_SHAHED_136));
+
+    // Place rail again, reload, fire Shahed #1 -> rail becomes empty.
+    s.select_slot(op_ent, 1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_SHAHED_LAUNCHER_RAIL.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let rail_pkts2 = s.ticks_all(2);
+    let mut rail_id = decode_all_packets(&rail_pkts2)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == "shahed_launcher_rail" => {
+                Some(ls.launcher_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(125);
     s.send_sector0(
         op_sess,
         &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
@@ -2423,12 +2543,13 @@ fn launcher_pack_up_inventory_safety_rotate_clears_pending_and_concurrent_cap() 
             target_pos: [0.0, ground_y, -600.0],
         }),
     );
-    s.ticks_all(10); // firing complete; loaded_drone=false, reserve_drones=2
+    s.ticks_all(10); // firing complete; loaded_drone=false, reserve_drones=0
+    // PackUp empty launcher -> succeeds & returns rail without creating any free drone; re-place for Step 5.
     s.send_sector0(
         op_sess,
         &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
             launcher_id: rail_id,
-            action: 3, // PackUp empty launcher
+            action: 3,
             target_yaw_rad: 0.0,
         }),
     );
@@ -2437,35 +2558,32 @@ fn launcher_pack_up_inventory_safety_rotate_clears_pending_and_concurrent_cap() 
         s.dim_world()
             .resource::<UavRegistry>()
             .find_launcher(rail_id)
-            .is_some(),
-        "empty launcher must refuse PackUp"
+            .is_none(),
+        "empty launcher must pack up cleanly"
     );
-    // Reload rail -> reserve drops 2->1 -> partially spent launcher must ALSO refuse PackUp!
+    assert!(s.has_item_anywhere(op_ent, ITEM_ID_SHAHED_LAUNCHER_RAIL));
     s.send_sector0(
         op_sess,
-        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
-            launcher_id: rail_id,
-            action: 2, // ReloadDrone
-            target_yaw_rad: 0.0,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 1,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.65, -0.76],
+            drone_id: ITEM_ID_SHAHED_LAUNCHER_RAIL.into(),
+            battery_installed: false,
+            payload_id: String::new(),
+            fiber_spool: false,
         }),
     );
-    s.ticks_all(285);
-    s.send_sector0(
-        op_sess,
-        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
-            launcher_id: rail_id,
-            action: 3, // PackUp with reserve < capacity-1
-            target_yaw_rad: 0.0,
-        }),
-    );
-    s.ticks_all(2);
-    assert!(
-        s.dim_world()
-            .resource::<UavRegistry>()
-            .find_launcher(rail_id)
-            .is_some(),
-        "partially spent launcher must refuse PackUp"
-    );
+    rail_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavLauncherState(ls) if ls.spec_id == "shahed_launcher_rail" => {
+                Some(ls.launcher_id)
+            }
+            _ => None,
+        })
+        .unwrap();
 
     // 3) Finding #2C: PackUp on lancet_3_catapult rejected during 3.0s deploy, succeeds once idle & full.
     assert!(s.give_item(op_ent, ITEM_ID_LANCET_3_CATAPULT, Some(2)));
@@ -2531,6 +2649,8 @@ fn launcher_pack_up_inventory_safety_rotate_clears_pending_and_concurrent_cap() 
     assert!(s.has_item_anywhere(op_ent, ITEM_ID_LANCET_3_CATAPULT));
 
     // 4) Finding #5A: Manual RotateYaw clears stale pending_launch on auto-turn catapult.
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3, None));
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3, None));
     s.select_slot(op_ent, 2);
     s.send_sector0(
         op_sess,
@@ -2556,6 +2676,15 @@ fn launcher_pack_up_inventory_safety_rotate_clears_pending_and_concurrent_cap() 
         })
         .next_back()
         .unwrap();
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat_a,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(85);
     // Issue off-azimuth launch (+X = 500 -> ~90 deg turn required), then immediately override with RotateYaw!
     s.send_sector0(
         op_sess,
@@ -2610,7 +2739,16 @@ fn launcher_pack_up_inventory_safety_rotate_clears_pending_and_concurrent_cap() 
         }),
     );
     s.ticks_all(2);
-    // Fire rail_id's 2nd Shahed -> now 3 friendly UAVs active (2 Shaheds + 1 Puma).
+    // Reload & fire rail_id's 2nd Shahed -> now 3 friendly UAVs active (2 Shaheds + 1 Puma).
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: rail_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(125);
     s.send_sector0(
         op_sess,
         &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
@@ -2658,6 +2796,15 @@ fn launcher_pack_up_inventory_safety_rotate_clears_pending_and_concurrent_cap() 
         })
         .next_back()
         .unwrap();
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat_b,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(85);
     // Reset both cat_a and cat_b yaw to 0.0 before simultaneous off-azimuth launch orders.
     s.send_sector0(
         op_sess,
@@ -2732,6 +2879,7 @@ fn camera_switch_occupancy_isolation_puma_zero_aim_closest_lrf_and_lancet_manual
 
     assert!(s.give_item(op_ent, ITEM_ID_RQ20_PUMA, Some(1)));
     assert!(s.give_item(op_ent, ITEM_ID_LANCET_3_CATAPULT, Some(2)));
+    assert!(s.give_item(op_ent, ITEM_ID_LANCET_3, None));
 
     // Hand-launch Puma and deploy Lancet catapult.
     s.select_slot(op_ent, 1);
@@ -2781,6 +2929,15 @@ fn camera_switch_occupancy_isolation_puma_zero_aim_closest_lrf_and_lancet_manual
             _ => None,
         })
         .unwrap();
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+            launcher_id: cat_id,
+            action: 2,
+            target_yaw_rad: 0.0,
+        }),
+    );
+    s.ticks_all(85);
     s.send_sector0(
         op_sess,
         &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {

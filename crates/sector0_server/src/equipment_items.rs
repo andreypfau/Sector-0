@@ -42,6 +42,8 @@ pub const ITEM_ID_FIBER_SPOOL_MODULE: &str = "fiber_spool_module";
 pub const ITEM_ID_VOG_17_DROP: &str = "vog_17_drop";
 pub const ITEM_ID_HEDP_DROP_MUN: &str = "hedp_drop_mun";
 pub const ITEM_ID_UAV_BATTERY: &str = "uav_battery";
+pub const ITEM_ID_SHAHED_136: &str = "shahed_136";
+pub const ITEM_ID_LANCET_3: &str = "lancet_3";
 
 pub const ALL_EQUIPMENT_ITEM_IDS: &[&str] = &[
     ITEM_ID_TACTICAL_RADIO,
@@ -63,6 +65,8 @@ pub const ALL_EQUIPMENT_ITEM_IDS: &[&str] = &[
     ITEM_ID_VOG_17_DROP,
     ITEM_ID_HEDP_DROP_MUN,
     ITEM_ID_UAV_BATTERY,
+    ITEM_ID_SHAHED_136,
+    ITEM_ID_LANCET_3,
 ];
 
 pub const SECTOR0_ITEM_TAG_KEY: &str = "sector0_item_id";
@@ -218,6 +222,20 @@ const EQUIPMENT_META: &[EquipmentItemMeta] = &[
         fallback_kind: 1058,
         vanilla_item: rl!("minecraft:redstone"),
     },
+    EquipmentItemMeta {
+        id: ITEM_ID_SHAHED_136,
+        display_name: "БПЛА Shahed-136",
+        max_stack: 1,
+        fallback_kind: 1059,
+        vanilla_item: rl!("minecraft:phantom_membrane"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_LANCET_3,
+        display_name: "БПЛА Lancet-3",
+        max_stack: 1,
+        fallback_kind: 1060,
+        vanilla_item: rl!("minecraft:feather"),
+    },
 ];
 
 fn lookup_meta(item_id: &str) -> Option<&'static EquipmentItemMeta> {
@@ -265,6 +283,8 @@ pub fn equipment_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_VOG_17_DROP => "item.sector0.vog_17_drop",
         ITEM_ID_HEDP_DROP_MUN => "item.sector0.hedp_drop_mun",
         ITEM_ID_UAV_BATTERY => "item.sector0.uav_battery",
+        ITEM_ID_SHAHED_136 => "item.sector0.shahed_136",
+        ITEM_ID_LANCET_3 => "item.sector0.lancet_3",
         _ => "item.sector0.tactical_radio",
     }
 }
@@ -290,6 +310,8 @@ pub fn equipment_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_VOG_17_DROP => rl!("sector0:vog_17_drop"),
         ITEM_ID_HEDP_DROP_MUN => rl!("sector0:hedp_drop_mun"),
         ITEM_ID_UAV_BATTERY => rl!("sector0:uav_battery"),
+        ITEM_ID_SHAHED_136 => rl!("sector0:shahed_136"),
+        ITEM_ID_LANCET_3 => rl!("sector0:lancet_3"),
         _ => rl!("sector0:tactical_radio"),
     }
 }
@@ -1108,8 +1130,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_19_equipment_ids_resolve_distinct_metadata_and_head_slot_goggles() {
-        assert_eq!(ALL_EQUIPMENT_ITEM_IDS.len(), 19);
+    fn all_21_equipment_ids_resolve_distinct_metadata_and_head_slot_goggles() {
+        assert_eq!(ALL_EQUIPMENT_ITEM_IDS.len(), 21);
+        assert!(ALL_EQUIPMENT_ITEM_IDS.contains(&ITEM_ID_SHAHED_136));
+        assert!(ALL_EQUIPMENT_ITEM_IDS.contains(&ITEM_ID_LANCET_3));
+        assert_eq!(equipment_max_stack_size(ITEM_ID_SHAHED_136), 1);
+        assert_eq!(equipment_max_stack_size(ITEM_ID_LANCET_3), 1);
         for &id in ALL_EQUIPMENT_ITEM_IDS {
             assert_eq!(canonical_equipment_id(id), Some(id));
             assert_eq!(equipment_translation_key(id), format!("item.sector0.{id}"));
