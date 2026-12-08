@@ -44,6 +44,11 @@ processResources {
 		into "assets/sector0/equipment_models"
 		exclude "**/*.bbmodel"
 	}
+
+	from(file("../assets/uav")) {
+		into "assets/sector0/uav"
+		exclude "**/*.bbmodel"
+	}
 }
 
 tasks.withType(JavaCompile).configureEach {

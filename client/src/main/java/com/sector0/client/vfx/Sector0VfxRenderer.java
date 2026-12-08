@@ -799,7 +799,7 @@ public final class Sector0VfxRenderer {
 		}
 	}
 
-	static RenderType translucentNoDepthWriteQuads(Identifier textureId) {
+	public static RenderType translucentNoDepthWriteQuads(Identifier textureId) {
 		return TRANSLUCENT_NO_DEPTH_WRITE_TYPES.computeIfAbsent(
 			Objects.requireNonNull(textureId, "textureId"),
 			id -> RenderType.create(

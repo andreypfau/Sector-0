@@ -54,6 +54,8 @@ import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.state.VehicleClientEntity.SnapshotBracket;
 import com.sector0.client.state.VehicleClientEntity.TimedHitDecal;
+import com.sector0.client.uav.UavAssetRegistry;
+import com.sector0.client.uav.UavWorldRenderer;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -481,6 +483,11 @@ public final class Sector0WorldRenderer {
 				poseStack, collector, translucentOrder, worldState, assets, cam, frameNs, flirActive, level
 			);
 		}
+		submitPreVehicleGuardWorldEntities(
+			poseStack, collector, translucentOrder, worldState,
+			Sector0ClientMod.uavAssetRegistry(), OrdnanceAssetRegistry.shared(),
+			cam, partialTick, frameNs, flirActive, level, strategicViewActive
+		);
 		if (vehicles.isEmpty() && projectiles.isEmpty()) {
 			return;
 		}
@@ -4520,7 +4527,34 @@ public final class Sector0WorldRenderer {
 		return Math.clamp(1.0f - openDaylight + rainScatter, 0.0f, 1.0f);
 	}
 
-	private static int sampleWorldLight(ClientLevel level, double x, double y, double z) {
+	/**
+	 * Submits world UAVs, launchers, grenades, and drop munitions before the vehicle/projectile early
+	 * return guard so aerial and infantry-launched ordnance renders even with 0 vehicles present.
+	 */
+	public static void submitPreVehicleGuardWorldEntities(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		OrderedSubmitNodeCollector translucentOrder,
+		ClientWorldState worldState,
+		UavAssetRegistry uavAssets,
+		OrdnanceAssetRegistry ordnanceAssets,
+		Vec3 cam,
+		float partialTick,
+		long frameNs,
+		boolean flirActive,
+		ClientLevel level,
+		boolean strategicViewActive
+	) {
+		if (strategicViewActive) {
+			return;
+		}
+		UavWorldRenderer.renderWorldUavs(
+			poseStack, collector, translucentOrder, worldState, uavAssets, ordnanceAssets,
+			cam, partialTick, frameNs, flirActive, level
+		);
+	}
+
+	public static int sampleWorldLight(ClientLevel level, double x, double y, double z) {
 		if (level == null || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
 			return LightCoordsUtil.FULL_SKY;
 		}

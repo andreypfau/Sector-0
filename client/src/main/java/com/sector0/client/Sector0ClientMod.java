@@ -41,6 +41,7 @@ import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
+import com.sector0.client.uav.UavAssetRegistry;
 import com.sector0.client.vfx.BlastWaveScheduler;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.CorpseRagdollPool;
@@ -97,6 +98,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final RadioOpenAlMixer RADIO_AUDIO_MIXER = new RadioOpenAlMixer();
 	private static final MicrophoneCapture MICROPHONE_CAPTURE = new MicrophoneCapture();
 	private static final EquipmentAssetRegistry EQUIPMENT_ASSET_REGISTRY = new EquipmentAssetRegistry();
+	private static final UavAssetRegistry UAV_ASSET_REGISTRY = UavAssetRegistry.shared();
 
 	@FunctionalInterface
 	public interface VehicleRadioScreenOpener {
@@ -185,6 +187,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static EquipmentAssetRegistry equipmentAssetRegistry() {
 		return EQUIPMENT_ASSET_REGISTRY;
+	}
+
+	public static UavAssetRegistry uavAssetRegistry() {
+		return UAV_ASSET_REGISTRY;
 	}
 
 	public static void setVehicleRadioScreenOpener(VehicleRadioScreenOpener opener) {

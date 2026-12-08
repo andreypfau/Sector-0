@@ -29,21 +29,36 @@ import org.slf4j.LoggerFactory;
  * with automatic fallback resolvers so all MBTs and artillery/MLRS vehicles work without spec edits.
  */
 public final class OrdnanceAssetRegistry {
+	public static final String ID_PG7VL_WARHEAD = "pg7vl_warhead";
+	public static final String ID_OG7V_WARHEAD = "og7v_warhead";
+	public static final String ID_FIBER_SPOOL_MODULE = "fiber_spool_module";
+	public static final String ID_VOG_17_DROP = "vog_17_drop";
+	public static final String ID_HEDP_DROP_MUN = "hedp_drop_mun";
+	public static final String ID_M67_FRAG_GRENADE = "m67_frag_grenade";
+	public static final String ID_F1_FRAG_GRENADE = "f1_frag_grenade";
+
 	private static final Logger LOGGER = LoggerFactory.getLogger(Sector0ClientMod.MOD_ID);
 	private static final Pattern SAFE_ID = Pattern.compile("[a-z0-9_.-]+");
 	private static final OrdnanceMeta DEFAULT_META = new OrdnanceMeta(16.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 	private static final OrdnanceAssetRegistry SHARED = new OrdnanceAssetRegistry();
 
-	// Physical 1:1 meter calibration for the 8 ordnance/casing models (nose -Z, tail/nozzle +Z).
-	private static final Map<String, OrdnanceMeta> CALIBRATION = Map.of(
-		"apfsds_120_125",   new OrdnanceMeta(28.2f,  0.42f, 0.00f, 0.0f, 18.0f),
-		"heat_he_120_125",  new OrdnanceMeta(30.1f,  0.37f, 0.00f, 0.0f, 32.0f),
-		"artillery_155_he", new OrdnanceMeta(29.0f,  0.45f, 0.00f, 0.0f, 45.0f),
-		"rocket_122_grad",  new OrdnanceMeta(16.0f,  1.43f, 0.22f, 3.4f, 12.0f),
-		"rocket_227_gmlrs", new OrdnanceMeta(16.05f, 1.98f, 0.36f, 5.2f,  8.0f),
-		"casing_120_stub",  new OrdnanceMeta(58.2f,  0.00f, 0.00f, 0.0f,  0.0f),
-		"casing_152_brass", new OrdnanceMeta(35.6f,  0.00f, 0.00f, 0.0f,  0.0f),
-		"casing_127_brass", new OrdnanceMeta(100.0f, 0.00f, 0.00f, 0.0f,  0.0f)
+	// Physical 1:1 meter calibration for the 8 ordnance/casing models + 7 UAV/grenade ordnance models.
+	private static final Map<String, OrdnanceMeta> CALIBRATION = Map.ofEntries(
+		Map.entry("apfsds_120_125",     new OrdnanceMeta(28.2f,  0.42f, 0.00f, 0.0f, 18.0f)),
+		Map.entry("heat_he_120_125",    new OrdnanceMeta(30.1f,  0.37f, 0.00f, 0.0f, 32.0f)),
+		Map.entry("artillery_155_he",   new OrdnanceMeta(29.0f,  0.45f, 0.00f, 0.0f, 45.0f)),
+		Map.entry("rocket_122_grad",    new OrdnanceMeta(16.0f,  1.43f, 0.22f, 3.4f, 12.0f)),
+		Map.entry("rocket_227_gmlrs",   new OrdnanceMeta(16.05f, 1.98f, 0.36f, 5.2f,  8.0f)),
+		Map.entry("casing_120_stub",    new OrdnanceMeta(58.2f,  0.00f, 0.00f, 0.0f,  0.0f)),
+		Map.entry("casing_152_brass",   new OrdnanceMeta(35.6f,  0.00f, 0.00f, 0.0f,  0.0f)),
+		Map.entry("casing_127_brass",   new OrdnanceMeta(100.0f, 0.00f, 0.00f, 0.0f,  0.0f)),
+		Map.entry(ID_PG7VL_WARHEAD,     DEFAULT_META),
+		Map.entry(ID_OG7V_WARHEAD,      DEFAULT_META),
+		Map.entry(ID_FIBER_SPOOL_MODULE, DEFAULT_META),
+		Map.entry(ID_VOG_17_DROP,       DEFAULT_META),
+		Map.entry(ID_HEDP_DROP_MUN,     DEFAULT_META),
+		Map.entry(ID_M67_FRAG_GRENADE,  DEFAULT_META),
+		Map.entry(ID_F1_FRAG_GRENADE,   DEFAULT_META)
 	);
 
 	public record OrdnanceMeta(
@@ -92,6 +107,10 @@ public final class OrdnanceAssetRegistry {
 			return Optional.empty();
 		}
 		return cache.computeIfAbsent(id, OrdnanceAssetRegistry::loadFromClasspath);
+	}
+
+	public Optional<OrdnanceAssets> tryGet(String ordnanceId) {
+		return get(ordnanceId);
 	}
 
 	public static OrdnanceMeta calibrationOrDefault(String ordnanceId) {

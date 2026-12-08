@@ -65,6 +65,16 @@ public final class ThermalGlowColor {
 		return Math.clamp(baseHeat * profile, 0.0f, 1.0f);
 	}
 
+	/**
+	 * Maps normalized thermal intensity {@code [0..1]} to an opaque grayscale FLIR vertex tint
+	 * ({@code 0xFF484848} cool ambient up to {@code 0xFFFFFFFF} white-hot) for {@code flir.json}.
+	 */
+	public static int fromHeat(float heat01) {
+		float h = Float.isFinite(heat01) ? Math.clamp(heat01, 0.0f, 1.0f) : 0.0f;
+		int lum = lerpByte(0x48, 0xFF, h);
+		return 0xFF000000 | (lum << 16) | (lum << 8) | lum;
+	}
+
 	private static int lerpByte(int a, int b, float t) {
 		return Math.clamp(Math.round(a + (b - a) * Math.clamp(t, 0.0f, 1.0f)), 0, 255);
 	}
